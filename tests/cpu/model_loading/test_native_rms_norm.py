@@ -122,7 +122,10 @@ def test_the_casting_mode_is_observable_in_bf16():
 def test_the_applier_installs_each_familys_casting_mode(spec):
     """Runs on a stand-in for the modeling module, leaving transformers' classes untouched."""
     module = importlib.import_module(spec.modeling_module)
-    staged = SimpleNamespace(__name__=module.__name__, **{name: getattr(module, name) for name in spec.rms_norm})
+    staged = SimpleNamespace(
+        __name__=module.__name__,
+        **{name: getattr(module, name) for name in spec.rms_norm + spec.gated_rms_norm},
+    )
     apply_fused_modules(staged, spec, {"rms_norm": True})
     other_mode = "llama" if spec.rms_norm_casting_mode == "gemma" else "gemma"
     torch.manual_seed(0)
