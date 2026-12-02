@@ -15,15 +15,18 @@ from torch.autograd.function import once_differentiable
 _PROJECTION_TOKENS = 64
 _PROJECTION_COLUMNS = 64
 _PROJECTION_WARPS = 8
+_PROJECTION_FN_BWD_MAX_SPLITS = 8
 # ``tl.dot`` takes no inner dimension under this.
 _MIN_DOT_LANES = 16
 # Elements of one Sinkhorn program's matrices.
 _SINKHORN_TILE = 512
-# Elements of a stream program's ``[N, N, columns]`` products. Each token's lanes and columns sit in one program, so the
-# reductions over them need no atomic, on one warp as the products cross lanes on every pass: a mix backward on four
-# takes four times as long, through shared memory.
+# Elements of a stream program's ``[N, N, columns]`` products. ``_mix_bwd_kernel`` stays on one warp with a narrower
+# column tile so its 3-D ``[N, N, columns]`` accumulator avoids register spills; the lighter 2-D stream kernels run at
+# four warps for higher SM occupancy.
 _STREAM_TILE = 4096
-_STREAM_WARPS = 1
+_STREAM_WARPS = 4
+_MIX_BWD_MAX_COLUMNS = 64
+_MIX_BWD_WARPS = 1
 # A batch of ``[N, N]`` matrices: axis 1 sums a column's rows, axis 2 a row's columns.
 _COLUMN_SUM = tl.constexpr(1)
 _ROW_SUM = tl.constexpr(2)
@@ -107,40 +110,46 @@ def _projection_stream_bwd_kernel(
     grad = tl.load(grad_ptr + out_cells, mask=in_out, other=0.0)
     inv_rms = tl.load(inv_rms_ptr + tokens, mask=in_token, other=0.0)
     norm_term = inv_rms * inv_rms * tl.sum(grad * tl.load(out_ptr + out_cells, mask=in_out, other=0.0), axis=1) / width
+    scaled_grad = grad * inv_rms[:, None]
     for start in range(0, width, COLUMNS):
         stream_cells, in_stream, fn_cells, in_fn = _projection_columns(
             tokens, in_token, start, width, lane, in_lane, COLUMNS
         )
         stream = tl.load(stream_ptr + stream_cells, mask=in_stream, other=0.0).to(tl.float32)
         fn = tl.load(fn_ptr + fn_cells, mask=in_fn, other=0.0).to(tl.float32)
-        dstream = inv_rms[:, None] * tl.dot(grad, fn, input_precision="ieee") - norm_term[:, None] * stream
+        dstream = tl.dot(scaled_grad, fn, input_precision="ieee") - norm_term[:, None] * stream
         tl.store(dstream_ptr + stream_cells, dstream, mask=in_stream)
 
 
-@triton.jit(do_not_specialize=["n_tokens"])
+@triton.jit(do_not_specialize=["n_tokens", "tokens_per_split"])
 def _projection_fn_bwd_kernel(
     grad_ptr,
     stream_ptr,
     inv_rms_ptr,
     dfn_ptr,
     n_tokens,
+    tokens_per_split,
     width,
     K: tl.constexpr,
     K_PAD: tl.constexpr,
     TOKENS: tl.constexpr,
     COLUMNS: tl.constexpr,
 ):
-    # dfn = (r * dw)^T @ x, one program per block of columns over every token, as these sum across the tokens.
+    # dfn = (r * dw)^T @ x, split across token chunks so both wide and long-sequence backward fill SMs with coalesced
+    # [TOKENS, K_PAD] gradient loads.
     cols = tl.program_id(0) * COLUMNS + tl.arange(0, COLUMNS)
+    split_id = tl.program_id(1).to(tl.int64)
     in_col = cols < width
     lane = tl.arange(0, K_PAD)
     in_lane = lane < K
+    start_tok = split_id * tokens_per_split
+    end_tok = tl.minimum(start_tok + tokens_per_split, n_tokens)
     dfn = tl.zeros((K_PAD, COLUMNS), dtype=tl.float32)
-    for start in range(0, n_tokens, TOKENS):
+    for start in range(start_tok, end_tok, TOKENS):
         tokens = start.to(tl.int64) + tl.arange(0, TOKENS)
-        in_token = tokens < n_tokens
+        in_token = tokens < end_tok
         grad = tl.load(
-            grad_ptr + lane[:, None] + tokens[None, :] * K, mask=in_lane[:, None] & in_token[None, :], other=0.0
+            grad_ptr + tokens[:, None] * K + lane[None, :], mask=in_token[:, None] & in_lane[None, :], other=0.0
         )
         inv_rms = tl.load(inv_rms_ptr + tokens, mask=in_token, other=0.0)
         stream = tl.load(
@@ -148,8 +157,9 @@ def _projection_fn_bwd_kernel(
             mask=in_token[:, None] & in_col[None, :],
             other=0.0,
         ).to(tl.float32)
-        dfn = tl.dot(grad * inv_rms[None, :], stream, dfn, input_precision="ieee")
-    tl.store(dfn_ptr + lane[:, None] * width + cols[None, :], dfn, mask=in_lane[:, None] & in_col[None, :])
+        dfn = tl.dot(tl.trans(grad * inv_rms[:, None]), stream, dfn, input_precision="ieee")
+    out_base = split_id * K * width
+    tl.store(dfn_ptr + out_base + lane[:, None] * width + cols[None, :], dfn, mask=in_lane[:, None] & in_col[None, :])
 
 
 def _projection_launch(fn: torch.Tensor) -> dict:
@@ -197,10 +207,18 @@ class _StreamProjection(torch.autograd.Function):
                 grad_out, stream, fn, out, inv_rms, dstream, n_tokens, width, **tile
             )
         if need_fn:
-            dfn = torch.empty_like(fn, memory_format=torch.contiguous_format)
-            _projection_fn_bwd_kernel[(triton.cdiv(width, _PROJECTION_COLUMNS),)](
-                grad_out, stream, inv_rms, dfn, n_tokens, width, **tile
+            split_k = min(_PROJECTION_FN_BWD_MAX_SPLITS, max(1, triton.cdiv(n_tokens, _PROJECTION_TOKENS)))
+            tokens_per_split = (
+                triton.cdiv(triton.cdiv(n_tokens, split_k), _PROJECTION_TOKENS) * _PROJECTION_TOKENS
+                if n_tokens > 0
+                else _PROJECTION_TOKENS
             )
+            split_k = max(1, triton.cdiv(n_tokens, tokens_per_split)) if n_tokens > 0 else 1
+            dfn_part = torch.empty((split_k, fn.shape[0], width), device=fn.device, dtype=torch.float32)
+            _projection_fn_bwd_kernel[(triton.cdiv(width, _PROJECTION_COLUMNS), split_k)](
+                grad_out, stream, inv_rms, dfn_part, n_tokens, tokens_per_split, width, **tile
+            )
+            dfn = (dfn_part[0] if split_k == 1 else dfn_part.sum(dim=0)).to(fn.dtype)
         return dstream, dfn, None
 
 
@@ -213,12 +231,13 @@ def project_streams(stream: torch.Tensor, fn: torch.Tensor, norm_eps: float) -> 
 
 
 @triton.jit
-def _sinkhorn_cells(n_tokens, N: tl.constexpr, N_PAD: tl.constexpr, BLOCK: tl.constexpr, STEPS: tl.constexpr):
+def _sinkhorn_cells(n_tokens, N: tl.constexpr, N_PAD: tl.constexpr, BLOCK: tl.constexpr):
     tokens = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
     lane = tl.arange(0, N_PAD)
     cells = tokens[:, None, None] * (N * N) + lane[None, :, None] * N + lane[None, None, :]
     exists = (tokens[:, None, None] < n_tokens) & (lane[None, :, None] < N) & (lane[None, None, :] < N)
-    scale_cells = tokens[:, None] * (STEPS * N) + lane[None, :]
+    # Scales are laid out as [STEPS, n_tokens, N] so adjacent tokens are contiguous in memory across every step.
+    scale_cells = tokens[:, None] * N + lane[None, :]
     scale_exists = (tokens[:, None] < n_tokens) & (lane[None, :] < N)
     return cells, exists, scale_cells, scale_exists
 
@@ -246,14 +265,15 @@ def _sinkhorn_fwd_kernel(
     STEPS: tl.constexpr,
     SAVE: tl.constexpr,
 ):
-    cells, exists, scale_cells, scale_exists = _sinkhorn_cells(n_tokens, N, N_PAD, BLOCK, STEPS)
+    cells, exists, scale_cells, scale_exists = _sinkhorn_cells(n_tokens, N, N_PAD, BLOCK)
+    step_stride = n_tokens.to(tl.int64) * N
     scale = scales_ptr + scale_cells
     matrix = tl.load(comb_ptr + cells, mask=exists, other=0.0)
     matrix = _normalize_step(matrix, scale, scale_exists, eps, _COLUMN_SUM, SAVE)
     for loop in range(LOOPS):
         step = 2 * loop + 1
-        matrix = _normalize_step(matrix, scale + step * N, scale_exists, eps, _ROW_SUM, SAVE)
-        matrix = _normalize_step(matrix, scale + (step + 1) * N, scale_exists, eps, _COLUMN_SUM, SAVE)
+        matrix = _normalize_step(matrix, scale + step * step_stride, scale_exists, eps, _ROW_SUM, SAVE)
+        matrix = _normalize_step(matrix, scale + (step + 1) * step_stride, scale_exists, eps, _COLUMN_SUM, SAVE)
     tl.store(out_ptr + cells, matrix, mask=exists)
 
 
@@ -278,14 +298,15 @@ def _sinkhorn_bwd_kernel(
     LOOPS: tl.constexpr,
     STEPS: tl.constexpr,
 ):
-    cells, exists, scale_cells, scale_exists = _sinkhorn_cells(n_tokens, N, N_PAD, BLOCK, STEPS)
+    cells, exists, scale_cells, scale_exists = _sinkhorn_cells(n_tokens, N, N_PAD, BLOCK)
+    step_stride = n_tokens.to(tl.int64) * N
     scale = scales_ptr + scale_cells
     matrix = tl.load(out_ptr + cells, mask=exists, other=0.0)
     grad = tl.load(grad_ptr + cells, mask=exists, other=0.0)
     for loop in range(LOOPS):
         step = STEPS - 1 - 2 * loop
-        grad, matrix = _reverse_step(grad, matrix, scale + step * N, scale_exists, _COLUMN_SUM)
-        grad, matrix = _reverse_step(grad, matrix, scale + (step - 1) * N, scale_exists, _ROW_SUM)
+        grad, matrix = _reverse_step(grad, matrix, scale + step * step_stride, scale_exists, _COLUMN_SUM)
+        grad, matrix = _reverse_step(grad, matrix, scale + (step - 1) * step_stride, scale_exists, _ROW_SUM)
     grad, _ = _reverse_step(grad, matrix, scale, scale_exists, _COLUMN_SUM)
     tl.store(dcomb_ptr + cells, grad, mask=exists)
 
@@ -304,13 +325,13 @@ def _sinkhorn_forward(comb: torch.Tensor, iters: int, eps: float, save: bool) ->
     grid, tile = _sinkhorn_launch(n_tokens, n, iters)
     out = torch.empty_like(comb, memory_format=torch.contiguous_format)
     # Unwritten without ``save``.
-    scales = torch.empty((n_tokens, tile["STEPS"], n), device=comb.device, dtype=comb.dtype) if save else out
+    scales = torch.empty((tile["STEPS"], n_tokens, n), device=comb.device, dtype=comb.dtype) if save else out
     _sinkhorn_fwd_kernel[grid](comb.contiguous(), out, scales, n_tokens, eps, SAVE=save, **tile)
     return out, scales
 
 
 class _SinkhornKnopp(torch.autograd.Function):
-    """Saves the final matrix and each step's scale, ``[T, 2 * iters - 1, N]``: every earlier matrix follows from them
+    """Saves the final matrix and each step's scale, ``[2 * iters - 1, T, N]``: every earlier matrix follows from them
     in reverse."""
 
     @staticmethod
@@ -324,7 +345,7 @@ class _SinkhornKnopp(torch.autograd.Function):
     @once_differentiable
     def backward(ctx, grad_out: torch.Tensor):
         out, scales = ctx.saved_tensors
-        n_tokens = scales.shape[0]
+        n_tokens = scales.shape[1]
         grid, tile = _sinkhorn_launch(n_tokens, out.shape[-1], ctx.iters)
         dcomb = torch.empty_like(out, memory_format=torch.contiguous_format)
         _sinkhorn_bwd_kernel[grid](grad_out.contiguous(), out, scales, dcomb, n_tokens, **tile)
@@ -362,15 +383,18 @@ def _lane_product(lanes, columns):
     return tl.sum(lanes[:, :, None] * columns[None, :, :], axis=1)
 
 
-def _stream_launch(stream: torch.Tensor) -> tuple[tuple[int], dict]:
+def _stream_launch(stream: torch.Tensor, *, mix_bwd: bool = False) -> tuple[tuple[int], dict]:
     n, width = stream.shape[-2:]
     n_pad = triton.next_power_of_2(n)
     grid = (stream.numel() // (n * width),)
+    columns = _STREAM_TILE // (n_pad * n_pad)
+    if mix_bwd:
+        columns = min(columns, _MIX_BWD_MAX_COLUMNS)
     return grid, {
         "N": n,
         "N_PAD": n_pad,
-        "COLUMNS": _STREAM_TILE // (n_pad * n_pad),
-        "num_warps": _STREAM_WARPS,
+        "COLUMNS": columns,
+        "num_warps": _MIX_BWD_WARPS if mix_bwd else _STREAM_WARPS,
     }
 
 
@@ -533,7 +557,7 @@ class _StreamMix(torch.autograd.Function):
     @once_differentiable
     def backward(ctx, grad_out: torch.Tensor):
         block, residual, post, comb = ctx.saved_tensors
-        grid, tile = _stream_launch(residual)
+        grid, tile = _stream_launch(residual, mix_bwd=True)
         grads = _empty_grads(block, residual, post, comb)
         _mix_bwd_kernel[grid](grad_out.contiguous(), block, residual, post, comb, *grads, residual.shape[-1], **tile)
         return _requested(ctx, grads)
