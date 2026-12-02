@@ -32,7 +32,7 @@ def decode_e2m1(code):
 # neither compiles another.
 @triton.jit(
     do_not_specialize=["rows_per_expert"],
-    do_not_specialize_on_alignment=["data_ptr", "scales_ptr", "global_ptr", "out_ptr"],
+    do_not_specialize_on_alignment=["data_ptr", "scales_ptr", "global_ptr"],
 )
 def _nvfp4_bank_kernel(
     data_ptr,
@@ -76,7 +76,7 @@ def _nvfp4_bank_kernel(
 # A one-expert slice's scales start at a multiple of 8 bytes, off 16-byte alignment at an odd row count.
 @triton.jit(
     do_not_specialize=["rows_per_expert"],
-    do_not_specialize_on_alignment=["data_ptr", "scales_ptr", "out_ptr"],
+    do_not_specialize_on_alignment=["data_ptr", "scales_ptr"],
 )
 def _mxfp8_bank_kernel(
     data_ptr,

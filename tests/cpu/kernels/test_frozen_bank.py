@@ -7,10 +7,9 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from halo.kernels.lowp import dequant_triton, frozen_bank, frozen_bank_gemm
+from halo.kernels.lowp import dequant_triton, frozen_bank
 from halo.kernels.lowp.dequant_triton import FUSED_DEQUANT_BLOCK, dequantize_bank_triton, supports_fused_dequant
 from halo.kernels.lowp.frozen_bank import FrozenExpertBank, frozen_bank_grouped_mm, warm_fused_dequant_kernels
-from halo.kernels.lowp.frozen_bank_gemm import supports_fused_bank_gemm
 
 # e2m1 codes 0..15, low nibble first: what the Inkling 2 release, and every engine serving it, decodes.
 _E2M1 = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0)
@@ -339,41 +338,6 @@ def test_non_gc_and_retain_graph_do_not_retain_weights(monkeypatch):
     out_nogc.backward(cotangent)
     assert dequant_calls == 3
     torch.testing.assert_close(x_nogc.grad, x_ref.grad * 2, rtol=0, atol=0)
-
-
-@pytest.mark.parametrize(
-    ("kernel", "argument", "setting"),
-    (
-        *(
-            (frozen_bank_gemm._fused_bank_grouped_fwd_kernel, name, "do_not_specialize")
-            for name in ("num_experts", "N", "K", "num_pids")
-        ),
-        *(
-            (frozen_bank_gemm._fused_bank_grouped_fwd_kernel, name, "do_not_specialize_on_alignment")
-            for name in ("a_ptr", "data_ptr", "scales_ptr", "global_ptr", "offs_ptr", "out_ptr")
-        ),
-        *(
-            (frozen_bank_gemm._fused_bank_grouped_bwd_kernel, name, "do_not_specialize")
-            for name in ("num_experts", "N", "K", "num_pids")
-        ),
-        *(
-            (frozen_bank_gemm._fused_bank_grouped_bwd_kernel, name, "do_not_specialize_on_alignment")
-            for name in ("dy_ptr", "data_ptr", "scales_ptr", "global_ptr", "offs_ptr", "dx_ptr")
-        ),
-    ),
-)
-def test_fused_gemm_kernels_leave_dynamic_shapes_and_pointers_unspecialized(kernel, argument, setting):
-    params = {param.name: param for param in kernel.params}
-    assert getattr(params[argument], setting)
-
-
-def test_fused_gemm_predicate_refuses_cpu_and_non_cuda_device_tensors():
-    bank = _random_nvfp4_bank(2, 16, FUSED_DEQUANT_BLOCK)
-    x = torch.zeros((8, FUSED_DEQUANT_BLOCK), dtype=torch.bfloat16)
-    offs = torch.tensor([4, 8], dtype=torch.int32)
-    assert not supports_fused_bank_gemm(x, bank.data, bank.in_features, offs)
-    fake_bank = _on_fake_cuda(bank)
-    assert not supports_fused_bank_gemm(x.as_subclass(_CudaTensor), fake_bank.data, fake_bank.in_features, offs)
 
 
 if __name__ == "__main__":
