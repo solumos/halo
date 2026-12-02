@@ -511,8 +511,8 @@ class _FusedGLU(torch.autograd.Function):
             torch.empty_like(up, memory_format=torch.contiguous_format),
         )
         _glu_backward(gate, up, grad_out, dgate, dup, ctx.combine, gate_bias=gb, up_bias=ub, eids=eids)
-        dgb = sum_by_expert_offs(dgate, offs, out_dtype=ctx.gb_dtype) if ctx.gb_grad else None
-        dub = sum_by_expert_offs(dup, offs, out_dtype=ctx.ub_dtype) if ctx.ub_grad else None
+        dgb = sum_by_expert_offs(dgate, offs, eids=eids, out_dtype=ctx.gb_dtype) if ctx.gb_grad else None
+        dub = sum_by_expert_offs(dup, offs, eids=eids, out_dtype=ctx.ub_dtype) if ctx.ub_grad else None
         return dgate.view(ctx.shape), dup.view(ctx.shape), None, dgb, dub, None, None
 
 
@@ -571,7 +571,7 @@ class _FusedInterleavedGLU(torch.autograd.Function):
         rows2d, bias, eids, offs = ctx.saved_tensors
         grad = torch.empty(rows2d.shape, device=rows2d.device, dtype=rows2d.dtype)
         _glu_interleaved_backward(rows2d, grad_out, grad, ctx.combine, bias=bias, eids=eids)
-        grad_bias = sum_by_expert_offs(grad, offs, out_dtype=ctx.bias_dtype) if ctx.bias_grad else None
+        grad_bias = sum_by_expert_offs(grad, offs, eids=eids, out_dtype=ctx.bias_dtype) if ctx.bias_grad else None
         return grad.view(ctx.shape), None, grad_bias, None, None
 
 

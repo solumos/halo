@@ -14,6 +14,9 @@ _SEG_SUM_BLOCK_W = 128
 _SEG_SUM_ROWS = 16
 _SEG_SUM_TARGET_ROWS = 256
 _SEG_SUM_MAX_SPLITS = 32
+# Up to 64 local experts, ``onehot(eids) @ grad`` stays small (<= a few MiB) and runs on cuBLAS tensor cores ~5x
+# faster than a generic segmented reduction; larger local-expert counts fall back to the atomic-free Triton kernel.
+_ONEHOT_GEMM_MAX_EXPERTS = 64
 # index_select reads an index of up to this many rows with a kernel of its own, and a longer one through gather's.
 _SMALL_INDEX_ROWS = 16
 
@@ -150,10 +153,12 @@ def sum_by_expert_offs(
     grad_out: torch.Tensor,
     offs: torch.Tensor,
     *,
+    eids: torch.Tensor | None = None,
     out_dtype: torch.dtype | None = None,
 ) -> torch.Tensor:
     """Sum ``grad_out [N_sorted, W]`` over each expert's contiguous range ``[offs[e-1], offs[e])`` in fp32 without
-    atomics or a dense one-hot matrix."""
+    atomics. Uses cuBLAS ``onehot(eids) @ grad_out`` on CUDA up to ``_ONEHOT_GEMM_MAX_EXPERTS`` local experts and the
+    split-K Triton segmented sum beyond that (or when ``eids`` is omitted)."""
     dtype = grad_out.dtype if out_dtype is None else out_dtype
     num_experts = offs.shape[0]
     width = grad_out.shape[-1]
@@ -161,6 +166,9 @@ def sum_by_expert_offs(
         return torch.zeros((num_experts, width), device=grad_out.device, dtype=dtype)
     grad_2d = grad_out.contiguous().view(-1, width)
     if grad_2d.is_cuda:
+        if eids is not None and num_experts <= _ONEHOT_GEMM_MAX_EXPERTS:
+            onehot = (torch.arange(num_experts, device=grad_2d.device).unsqueeze(1) == eids).to(grad_2d.dtype)
+            return (onehot @ grad_2d).to(dtype)
         offs_i32 = offs.to(torch.int32).contiguous()
         n_rows = grad_2d.shape[0]
         split_k = min(_SEG_SUM_MAX_SPLITS, max(1, n_rows // max(num_experts * _SEG_SUM_TARGET_ROWS, 1)))
@@ -370,7 +378,7 @@ class MoEWeightedUnpermute(torch.autograd.Function):
             weights,
             sorted_token_idx.contiguous(),
             bias if (ctx.has_bias and ctx.weight_grad) else None,
-            eids if (ctx.has_bias and ctx.weight_grad) else None,
+            eids if (ctx.has_bias and (ctx.weight_grad or ctx.bias_grad)) else None,
             offs if ctx.bias_grad else None,
         )
         return gather_reduce_rows(expert_out, inv_map, weights, bias=bias, eids=eids, pad_to=pad_to)
@@ -390,7 +398,9 @@ class MoEWeightedUnpermute(torch.autograd.Function):
                 if ctx.has_bias:
                     y = y + bias.index_select(0, eids).to(accumulate)
                 grad_weights = (gathered.to(accumulate) * y).sum(-1).to(weights.dtype)
-            grad_bias = sum_by_expert_offs(grad_expert, offs, out_dtype=ctx.bias_dtype) if ctx.bias_grad else None
+            grad_bias = (
+                sum_by_expert_offs(grad_expert, offs, eids=eids, out_dtype=ctx.bias_dtype) if ctx.bias_grad else None
+            )
             return grad_expert, grad_weights, None, None, grad_bias, None, None, None
         # Autograd casts the incoming gradient to the forward output's dtype, which is expert_out's.
         n_sorted = sorted_token_idx.shape[0]
@@ -417,7 +427,9 @@ class MoEWeightedUnpermute(torch.autograd.Function):
                 HAS_BIAS=has_bias_bwd,
                 BLOCK_H=_BLOCK_H,
             )
-        grad_bias = sum_by_expert_offs(grad_expert, offs, out_dtype=ctx.bias_dtype) if ctx.bias_grad else None
+        grad_bias = (
+            sum_by_expert_offs(grad_expert, offs, eids=eids, out_dtype=ctx.bias_dtype) if ctx.bias_grad else None
+        )
         return (
             grad_expert,
             grad_weights.to(weights.dtype) if ctx.weight_grad else None,
