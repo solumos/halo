@@ -387,7 +387,7 @@ def test_persistent_cache_admits_after_warmup_pins_prefix_and_invalidates_on_mut
             for _ in range(5):
                 frozen_bank_grouped_mm(x, banks[0], offs=offs)
         assert not frozen_bank._persistent_cache
-        assert not frozen_bank._bank_step_state
+        assert all(completed == 0 for _, completed, _ in frozen_bank._bank_step_state.values())
 
         out_loop = None
         for _ in range(3):

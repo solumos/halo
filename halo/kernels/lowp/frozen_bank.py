@@ -413,7 +413,7 @@ def _lookup_persistent_weight(bank: FrozenExpertBank, out_dtype: torch.dtype) ->
 
 def _maybe_store_persistent_weight(bank: FrozenExpertBank, weight: torch.Tensor, out_dtype: torch.dtype) -> None:
     """Pin ``weight`` in the persistent bank cache once two full training steps have completed and budget allows."""
-    if not _uses_persistent_bank_cache() or not torch.is_grad_enabled():
+    if not _uses_persistent_bank_cache():
         return
     key = _persistent_cache_key(bank, out_dtype)
     data_id = id(bank.data)
