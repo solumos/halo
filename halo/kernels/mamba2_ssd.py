@@ -647,7 +647,7 @@ def _state_passing_bwd_kernel(
         ddA_part = tl.sum(dstate * prev_s * scale, axis=0)
         dprev_total = dprev_from_out + scale * dstate
 
-        tl.store(ddA_last_parts_ptr + ddA_base + c64 * K_LAST, ddA_part)
+        tl.store(ddA_last_parts_ptr + ddA_base + c64 * K_LAST, ddA_part.to(ddA_last_parts_ptr.dtype.element_ty))
 
         if HAS_INITSTATES:
             tl.store(dinit_ptr + bh_d_base, dprev_total.to(dinit_ptr.dtype.element_ty), mask=mask_d & (c64 == 0))
@@ -707,15 +707,17 @@ def _chunk_scan_bwd_dcb_kernel(
 
     if pid_m * BLOCK_M + BLOCK_M - 1 < pid_n * BLOCK_N:
         # Zero-fill this tile's slices in the empty partial buffers so no torch.zeros kernel is needed.
-        z_m = tl.zeros((BLOCK_M,), dtype=tl.float32)
-        z_n = tl.zeros((BLOCK_N,), dtype=tl.float32)
+        da_dtype = ddA_cs_parts_ptr.dtype.element_ty
+        z_m = tl.zeros((BLOCK_M,), dtype=da_dtype)
+        z_n = tl.zeros((BLOCK_N,), dtype=da_dtype)
+        z_dt = tl.zeros((BLOCK_N,), dtype=tl.float32)
         for h_off in range(0, heads_per_group):
             h = pid_g * heads_per_group + h_off
             da_base = ((pid_b * nheads + h) * nchunks + pid_c) * K_DA * CHUNK_SIZE
             dt_pbase = ((pid_b * nheads + h) * nchunks + pid_c) * K_DT * CHUNK_SIZE
             tl.store(ddA_cs_parts_ptr + da_base + pid_n * CHUNK_SIZE + offs_m, z_m, mask=mask_m_chunk)
             tl.store(ddA_cs_parts_ptr + da_base + (K_OFF_S + pid_m) * CHUNK_SIZE + offs_n, z_n, mask=mask_n_chunk)
-            tl.store(ddt_parts_ptr + dt_pbase + pid_m * CHUNK_SIZE + offs_n, z_n, mask=mask_n_chunk)
+            tl.store(ddt_parts_ptr + dt_pbase + pid_m * CHUNK_SIZE + offs_n, z_dt, mask=mask_n_chunk)
         return
 
     chunk_start = pid_c * CHUNK_SIZE
@@ -772,14 +774,29 @@ def _chunk_scan_bwd_dcb_kernel(
 
         w_mn = tl.where(valid_mn, dx_dot * cb_tile * decay, 0.0)
         ddt_n = tl.sum(w_mn, axis=0)
-        ddA_mn = w_mn * dt_n[None, :]
-        ddA_l = tl.sum(ddA_mn, axis=1)
-        ddA_s = -tl.sum(ddA_mn, axis=0)
+        # m == n has dA_cs[m] - dA_cs[n] == 0 identically; excluding it avoids (+w_mm) + (-w_mm) self-cancellation.
+        strict_mn = valid_mn & (offs_m[:, None] > offs_n[None, :])
+        ddA_mn = tl.where(strict_mn, w_mn * dt_n[None, :], 0.0)
+        if IS_FP32:
+            ddA_mn64 = ddA_mn.to(tl.float64)
+            ddA_l = tl.sum(ddA_mn64, axis=1)
+            ddA_s = -tl.sum(ddA_mn64, axis=0)
+        else:
+            ddA_l = tl.sum(ddA_mn, axis=1)
+            ddA_s = -tl.sum(ddA_mn, axis=0)
 
         da_base = ((pid_b * nheads + h) * nchunks + pid_c) * K_DA * CHUNK_SIZE
         dt_pbase = ((pid_b * nheads + h) * nchunks + pid_c) * K_DT * CHUNK_SIZE
-        tl.store(ddA_cs_parts_ptr + da_base + pid_n * CHUNK_SIZE + offs_m, ddA_l, mask=mask_m_chunk)
-        tl.store(ddA_cs_parts_ptr + da_base + (K_OFF_S + pid_m) * CHUNK_SIZE + offs_n, ddA_s, mask=mask_n_chunk)
+        tl.store(
+            ddA_cs_parts_ptr + da_base + pid_n * CHUNK_SIZE + offs_m,
+            ddA_l.to(ddA_cs_parts_ptr.dtype.element_ty),
+            mask=mask_m_chunk,
+        )
+        tl.store(
+            ddA_cs_parts_ptr + da_base + (K_OFF_S + pid_m) * CHUNK_SIZE + offs_n,
+            ddA_s.to(ddA_cs_parts_ptr.dtype.element_ty),
+            mask=mask_n_chunk,
+        )
         tl.store(ddt_parts_ptr + dt_pbase + pid_m * CHUNK_SIZE + offs_n, ddt_n, mask=mask_n_chunk)
 
     tl.store(dCB_ptr + cb_ptrs, dCB_acc, mask=mask_m_chunk[:, None] & mask_n_chunk[None, :])
@@ -913,7 +930,7 @@ def _chunk_scan_bwd_dc_kernel(
         da_base = ((pid_b * nheads + h) * nchunks + pid_c) * K_DA * CHUNK_SIZE
         tl.store(
             ddA_cs_parts_ptr + da_base + (K_OFF_OFF + pid_n) * CHUNK_SIZE + offs_m,
-            ddA_off,
+            ddA_off.to(ddA_cs_parts_ptr.dtype.element_ty),
             mask=offs_m < CHUNK_SIZE,
         )
 
@@ -1064,16 +1081,23 @@ def _chunk_state_bwd_db_kernel(
 
         dB_acc += xdc * (decay_m * dt_m)[:, None]
         w_m = tl.sum(xdc * B_tile, axis=1) * decay_m
-        ddA_m = w_m * dt_m
+        # m == last_q has dA_cs[last_q] - dA_cs[m] == 0 identically; excluding it avoids (+ddA) + (-ddA) cancellation.
+        ddA_m = tl.where(offs_m < last_q, w_m * dt_m, 0.0)
 
         da_base = ((pid_b * nheads + h) * nchunks + pid_c) * K_DA * CHUNK_SIZE
         dt_pbase = ((pid_b * nheads + h) * nchunks + pid_c) * K_DT * CHUNK_SIZE
         last_base = ((pid_b * nheads + h) * nchunks + pid_c) * K_LAST
         tl.store(ddt_parts_ptr + dt_pbase + (K_OFF_DT_ST + pid_n) * CHUNK_SIZE + offs_m, w_m, mask=offs_m < CHUNK_SIZE)
         tl.store(
-            ddA_cs_parts_ptr + da_base + (K_OFF_ST + pid_n) * CHUNK_SIZE + offs_m, -ddA_m, mask=offs_m < CHUNK_SIZE
+            ddA_cs_parts_ptr + da_base + (K_OFF_ST + pid_n) * CHUNK_SIZE + offs_m,
+            (-ddA_m).to(ddA_cs_parts_ptr.dtype.element_ty),
+            mask=offs_m < CHUNK_SIZE,
         )
-        tl.store(ddA_last_parts_ptr + last_base + K_OFF_LAST_ST + pid_mn, tl.sum(ddA_m, axis=0))
+        ddA_last_val = tl.sum(ddA_m.to(tl.float64), axis=0) if IS_FP32 else tl.sum(ddA_m, axis=0)
+        tl.store(
+            ddA_last_parts_ptr + last_base + K_OFF_LAST_ST + pid_mn,
+            ddA_last_val.to(ddA_last_parts_ptr.dtype.element_ty),
+        )
 
     tl.store(
         dB_ptr + (tok_m[:, None] * ngroups + pid_g) * dstate + offs_n[None, :],
@@ -1584,9 +1608,10 @@ def _ssd_backward_impl(
     k_off_last_st = n_blocks_d
     k_last = k_off_last_st + n_bm4 * n_bn4
 
-    ddA_cs_parts = torch.empty((batch, nheads, nchunks, k_da, chunk_size), device=device, dtype=torch.float32)
+    da_part_dtype = torch.float64 if is_fp32 else torch.float32
+    ddA_cs_parts = torch.empty((batch, nheads, nchunks, k_da, chunk_size), device=device, dtype=da_part_dtype)
     ddt_parts = torch.empty((batch, nheads, nchunks, k_dt, chunk_size), device=device, dtype=torch.float32)
-    ddA_last_parts = torch.empty((batch, nheads, nchunks, k_last), device=device, dtype=torch.float32)
+    ddA_last_parts = torch.empty((batch, nheads, nchunks, k_last), device=device, dtype=da_part_dtype)
 
     # B1: dprev_states from off-diagonal output (fp32 into B2 recurrence)
     dprev_states = torch.empty(prev_states.shape, device=device, dtype=torch.float32)
