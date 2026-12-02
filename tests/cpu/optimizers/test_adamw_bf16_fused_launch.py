@@ -29,6 +29,7 @@ from halo.optimizers.adamw_bf16 import (
     _SR_KEY,
     AdamWBF16,
     _adam_bf16_sr_kernel,
+    _adam_fp32_kernel,
     _divisibility,
     _fused_update,
     _FusedUpdate,
@@ -72,6 +73,64 @@ import os
 os.environ["TRITON_INTERPRET"] = "1"
 from tests.common.adamw_bf16_reference import first_step_eager_mismatches
 print({_FIRST_STEP_MARKER!r} + "|".join(first_step_eager_mismatches()))
+"""
+_FP32_MARKER = "FUSED_FP32_ADAMW_MISMATCHES:"
+_FP32_PROBE = f"""
+import os
+os.environ["TRITON_INTERPRET"] = "1"
+import torch
+import torch.nn as nn
+from halo.optimizers import adamw_bf16
+
+
+class CudaParameter(nn.Parameter):
+    @property
+    def is_cuda(self):
+        return True
+
+
+torch.Tensor.pin_memory = lambda self: self
+adamw_bf16._tensors_per_launch = lambda device: adamw_bf16._MAX_TENSORS_PER_LAUNCH
+gen = torch.Generator().manual_seed(7)
+specs = [
+    ((32,), torch.float32, 0.1),
+    ((1025,), torch.float32, 0.0),
+    ((17,), torch.bfloat16, 0.05),
+    ((0,), torch.float32, 0.0),
+]
+base = [torch.randn(shape, generator=gen, dtype=torch.float32) for shape, _, _ in specs]
+fused_params = [CudaParameter(t.clone()) for t in base]
+eager_params = [nn.Parameter(t.clone()) for t in base]
+
+def make_groups(params):
+    return [
+        {{"params": [params[i]], "param_names": [f"p{{i}}"], "weight_decay": wd}}
+        for i, (_, _, wd) in enumerate(specs)
+    ]
+
+fused_opt = adamw_bf16.AdamWBF16(make_groups(fused_params), lr=1e-2, betas=(0.9, 0.999), eps=1e-8)
+eager_opt = adamw_bf16.AdamWBF16(make_groups(eager_params), lr=1e-2, betas=(0.9, 0.999), eps=1e-8, use_triton=False)
+findings = []
+for step, scale in enumerate((None, 0.3, None), start=1):
+    versions = [p._version for p in fused_params]
+    for fp, ep, (_, grad_dtype, _) in zip(fused_params, eager_params, specs, strict=True):
+        g = torch.randn(fp.shape, generator=gen, dtype=torch.float32).to(grad_dtype)
+        fp.grad = g.clone()
+        ep.grad = g.clone()
+    if scale is not None:
+        fused_opt.defer_grad_scale(torch.tensor(scale))
+        eager_opt.defer_grad_scale(torch.tensor(scale))
+    fused_opt.step()
+    eager_opt.step()
+    for i, (fp, ep, v) in enumerate(zip(fused_params, eager_params, versions, strict=True)):
+        if fp._version != v + 1:
+            findings.append(f"step {{step}} param {{i}}: _version did not advance")
+        if not torch.allclose(fp.detach(), ep.detach(), rtol=1e-6, atol=1e-7):
+            findings.append(f"step {{step}} param {{i}}: weight mismatch")
+        for key in ("exp_avg", "exp_avg_sq"):
+            if not torch.allclose(fused_opt.state[fp][key], eager_opt.state[ep][key], rtol=1e-6, atol=1e-7):
+                findings.append(f"step {{step}} param {{i}}: {{key}} mismatch")
+print({_FP32_MARKER!r} + "|".join(findings))
 """
 _TARGETS = tuple(GPUTarget("cuda", arch, 32) for arch in (90, 100, 103))
 # Hopper, the two Blackwell capabilities the multi-tensor launch is gated to, and two Blackwell ones outside it.
@@ -581,6 +640,52 @@ def test_fused_first_step_lands_where_float64_adamw_does_interpreted():
 def test_fused_first_step_matches_the_eager_step_interpreted():
     """At beta2 0.99999, against the eager step, which takes 1 - beta from the float64 betas."""
     assert probe_findings(_FUSED_VS_EAGER_PROBE, _FIRST_STEP_MARKER) == []
+
+
+def test_fused_fp32_kernel_matches_eager_step_interpreted():
+    """Fused multi-tensor fp32 AdamW matches eager fp32 AdamW across wd, grad dtypes, deferred scale and empty shards."""
+    assert probe_findings(_FP32_PROBE, _FP32_MARKER) == []
+
+
+@pytest.mark.parametrize("target", _TARGETS, ids=lambda t: f"sm{t.arch}")
+@pytest.mark.parametrize("grad_dtype", ["fp32", "bf16"])
+def test_compiled_fp32_kernel_vectorizes_aligned_accesses(target, grad_dtype):
+    """Aligned fp32 launches emit 128-bit vector loads/stores and carry the single skip flag load."""
+    specialization = _specialization([(True, True, True, True, True)])
+    signature = {
+        "p_base": "*fp32",
+        "grad_base": f"*{grad_dtype}",
+        **dict.fromkeys(("ea_base", "easq_base"), "*fp32"),
+        "index_table": "*i64",
+        "hparam_table": "*fp32",
+        "num_tensors": "i32",
+        "grad_scale_ptr": "*fp32",
+        "skip_ptr": "*i1",
+        **dict.fromkeys(
+            ("HAS_GRAD_SCALE", "HAS_SKIP", *specialization, "TABLE_SIZE", "BLOCKS_PER_PROGRAM", "BLOCK_SIZE"),
+            "constexpr",
+        ),
+    }
+    asm = _compiled_asm(
+        _adam_fp32_kernel,
+        target,
+        signature,
+        {
+            "HAS_GRAD_SCALE": True,
+            "HAS_SKIP": True,
+            "TABLE_SIZE": _MAX_TENSORS_PER_LAUNCH
+            if divmod(target.arch, 10) in _MULTI_TENSOR_LAUNCH_CAPABILITIES
+            else 1,
+            "BLOCKS_PER_PROGRAM": _BLOCKS_PER_PROGRAM,
+            "BLOCK_SIZE": SR_BLOCK_SIZE,
+            **specialization,
+        },
+        ("p_base", "grad_base", "ea_base", "easq_base", "index_table", "hparam_table", "grad_scale_ptr"),
+        maxnreg=_ADAM_MAX_REGISTERS,
+    )
+    accesses = [op for op in _GLOBAL_ACCESS.findall(asm["ptx"]) if op not in _TABLE_LOADS and op != _SKIP_FLAG_LOAD]
+    assert any(".v4." in op for op in accesses), f"expected 128-bit fp32 vector accesses on sm_{target.arch}: {accesses}"
+    assert _GLOBAL_ACCESS.findall(asm["ptx"]).count(_SKIP_FLAG_LOAD) == 1
 
 
 if __name__ == "__main__":
