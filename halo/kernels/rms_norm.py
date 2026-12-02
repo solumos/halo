@@ -83,7 +83,8 @@ def _llama_rms_norm_fwd_kernel(
     eps,
     BLOCK_H: tl.constexpr,
 ):
-    pid = tl.program_id(0).to(tl.int64)
+    pid = tl.program_id(0)
+    zero64 = tl.zeros((), dtype=tl.int64)
     cols = tl.arange(0, BLOCK_H)
     mask = cols < hidden_size
     x_dtype = x_ptr.dtype.element_ty
@@ -91,14 +92,13 @@ def _llama_rms_norm_fwd_kernel(
     inv_h = 1.0 / hidden_size
 
     w = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
-    row = pid
-    while row < n_rows:
-        x = tl.load(x_ptr + row * x_row_stride + cols, mask=mask, other=0.0).to(tl.float32)
+    for row in range(pid, n_rows, n_programs):
+        row64 = row + zero64
+        x = tl.load(x_ptr + row64 * x_row_stride + cols, mask=mask, other=0.0).to(tl.float32)
         rstd = tl.math.rsqrt(tl.sum(x * x, axis=0) * inv_h + eps)
-        tl.store(rstd_ptr + row, rstd)
+        tl.store(rstd_ptr + row64, rstd)
         normed = (x * rstd).to(x_dtype).to(tl.float32)
-        tl.store(y_ptr + row * hidden_size + cols, (normed * w).to(y_dtype), mask=mask)
-        row += n_programs
+        tl.store(y_ptr + row64 * hidden_size + cols, (normed * w).to(y_dtype), mask=mask)
 
 
 @triton.jit(do_not_specialize=["n_rows", "n_programs"])
@@ -115,7 +115,8 @@ def _residual_add_llama_rms_norm_fwd_kernel(
     eps,
     BLOCK_H: tl.constexpr,
 ):
-    pid = tl.program_id(0).to(tl.int64)
+    pid = tl.program_id(0)
+    zero64 = tl.zeros((), dtype=tl.int64)
     cols = tl.arange(0, BLOCK_H)
     mask = cols < hidden_size
     x_dtype = res_out_ptr.dtype.element_ty
@@ -123,9 +124,9 @@ def _residual_add_llama_rms_norm_fwd_kernel(
     inv_h = 1.0 / hidden_size
 
     w = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
-    row = pid
-    while row < n_rows:
-        off = row * hidden_size + cols
+    for row in range(pid, n_rows, n_programs):
+        row64 = row + zero64
+        off = row64 * hidden_size + cols
         r = tl.load(res_ptr + off, mask=mask, other=0.0).to(tl.float32)
         d = tl.load(delta_ptr + off, mask=mask, other=0.0).to(tl.float32)
         res_val = (r + d).to(x_dtype)
@@ -133,10 +134,9 @@ def _residual_add_llama_rms_norm_fwd_kernel(
 
         x = res_val.to(tl.float32)
         rstd = tl.math.rsqrt(tl.sum(x * x, axis=0) * inv_h + eps)
-        tl.store(rstd_ptr + row, rstd)
+        tl.store(rstd_ptr + row64, rstd)
         normed = (x * rstd).to(x_dtype).to(tl.float32)
         tl.store(norm_out_ptr + off, (normed * w).to(y_dtype), mask=mask)
-        row += n_programs
 
 
 @triton.jit(do_not_specialize=["n_rows", "n_programs", "x_row_stride"])
@@ -156,7 +156,9 @@ def _llama_rms_norm_bwd_kernel(
     COMPUTE_DW: tl.constexpr,
     BLOCK_H: tl.constexpr,
 ):
-    pid = tl.program_id(0).to(tl.int64)
+    pid = tl.program_id(0)
+    pid64 = pid.to(tl.int64)
+    zero64 = tl.zeros((), dtype=tl.int64)
     cols = tl.arange(0, BLOCK_H)
     mask = cols < hidden_size
     x_dtype = x_ptr.dtype.element_ty
@@ -166,11 +168,11 @@ def _llama_rms_norm_bwd_kernel(
         dw_acc = tl.zeros((BLOCK_H,), dtype=tl.float32)
 
     inv_h = 1.0 / hidden_size
-    row = pid
-    while row < n_rows:
-        rstd = tl.load(rstd_ptr + row)
-        x = tl.load(x_ptr + row * x_row_stride + cols, mask=mask, other=0.0).to(tl.float32)
-        dy = tl.load(dy_ptr + row * hidden_size + cols, mask=mask, other=0.0).to(tl.float32)
+    for row in range(pid, n_rows, n_programs):
+        row64 = row + zero64
+        rstd = tl.load(rstd_ptr + row64)
+        x = tl.load(x_ptr + row64 * x_row_stride + cols, mask=mask, other=0.0).to(tl.float32)
+        dy = tl.load(dy_ptr + row64 * hidden_size + cols, mask=mask, other=0.0).to(tl.float32)
         if COMPUTE_DW:
             normed = (x * rstd).to(x_dtype).to(tl.float32)
             dw_acc += dy * normed
@@ -178,13 +180,12 @@ def _llama_rms_norm_bwd_kernel(
         c = tl.sum(m * x, axis=0) * (rstd * rstd * inv_h)
         dx = ((m - x * c) * rstd).to(x_dtype)
         if HAS_D_RES:
-            dres = tl.load(dres_ptr + row * hidden_size + cols, mask=mask, other=0.0).to(tl.float32)
+            dres = tl.load(dres_ptr + row64 * hidden_size + cols, mask=mask, other=0.0).to(tl.float32)
             dx = (dx.to(tl.float32) + dres).to(x_dtype)
-        tl.store(dx_ptr + row * hidden_size + cols, dx, mask=mask)
-        row += n_programs
+        tl.store(dx_ptr + row64 * hidden_size + cols, dx, mask=mask)
 
     if COMPUTE_DW:
-        tl.store(dw_partial_ptr + pid * hidden_size + cols, dw_acc, mask=mask)
+        tl.store(dw_partial_ptr + pid64 * hidden_size + cols, dw_acc, mask=mask)
 
 
 @triton.jit(do_not_specialize=["n_partials", "hidden_size"])
@@ -199,10 +200,8 @@ def _sum_dw_partial_kernel(
     cols = pid * BLOCK_C + tl.arange(0, BLOCK_C)
     mask = cols < hidden_size
     acc = tl.zeros((BLOCK_C,), dtype=tl.float32)
-    p = 0
-    while p < n_partials:
+    for p in range(0, n_partials):
         acc += tl.load(dw_partial_ptr + p * hidden_size + cols, mask=mask, other=0.0)
-        p += 1
     tl.store(dw_out_ptr + cols, acc.to(dw_out_ptr.dtype.element_ty), mask=mask)
 
 
