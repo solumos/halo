@@ -32,9 +32,7 @@ def supports_fused_qk_norm_rope(
         return False
     if x.dtype not in _SUPPORTED_DTYPES or weight.dtype not in _SUPPORTED_DTYPES or cos.dtype not in _SUPPORTED_DTYPES:
         return False
-    if cos.dtype != sin.dtype or cos.requires_grad or sin.requires_grad:
-        return False
-    return True
+    return cos.dtype == sin.dtype and not cos.requires_grad and not sin.requires_grad
 
 
 @triton.jit(
