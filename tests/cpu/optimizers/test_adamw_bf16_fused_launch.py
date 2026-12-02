@@ -684,7 +684,9 @@ def test_compiled_fp32_kernel_vectorizes_aligned_accesses(target, grad_dtype):
         maxnreg=_ADAM_MAX_REGISTERS,
     )
     accesses = [op for op in _GLOBAL_ACCESS.findall(asm["ptx"]) if op not in _TABLE_LOADS and op != _SKIP_FLAG_LOAD]
-    assert any(".v4." in op for op in accesses), f"expected 128-bit fp32 vector accesses on sm_{target.arch}: {accesses}"
+    assert any(".v4." in op for op in accesses), (
+        f"expected 128-bit fp32 vector accesses on sm_{target.arch}: {accesses}"
+    )
     assert _GLOBAL_ACCESS.findall(asm["ptx"]).count(_SKIP_FLAG_LOAD) == 1
 
 

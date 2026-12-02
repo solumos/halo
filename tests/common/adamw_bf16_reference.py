@@ -155,8 +155,90 @@ def per_parameter_step(
     torch.autograd.graph.increment_version(p)
 
 
+@triton.jit
+def _per_parameter_fp32_kernel(
+    p_ptr,
+    grad_ptr,
+    ea_ptr,
+    easq_ptr,
+    beta1,
+    beta2,
+    step_size,
+    bc2_sqrt,
+    eps,
+    wd_factor,
+    one_minus_beta1,
+    one_minus_beta2,
+    n_elements,
+    grad_scale_ptr,
+    HAS_GRAD_SCALE: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+):
+    pid = tl.program_id(0).to(tl.int64)
+    offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    mask = offsets < n_elements
+
+    grad_raw = tl.load(grad_ptr + offsets, mask=mask)
+    grad = grad_raw.to(tl.float32)
+    if HAS_GRAD_SCALE:
+        scale = tl.load(grad_scale_ptr).to(grad_ptr.dtype.element_ty).to(tl.float32)
+        grad = (grad * scale).to(grad_raw.dtype).to(tl.float32)
+
+    ea = tl.load(ea_ptr + offsets, mask=mask)
+    ea = tl.fma(one_minus_beta1, grad, beta1 * ea)
+    tl.store(ea_ptr + offsets, ea, mask=mask)
+
+    easq = tl.load(easq_ptr + offsets, mask=mask)
+    easq = tl.fma(one_minus_beta2, grad * grad, beta2 * easq)
+    tl.store(easq_ptr + offsets, easq, mask=mask)
+
+    denom = tl.math.sqrt(easq) / bc2_sqrt + eps
+    p = tl.load(p_ptr + offsets, mask=mask) * wd_factor
+    p = tl.fma(-step_size, ea / denom, p)
+    tl.store(p_ptr + offsets, p, mask=mask)
+
+
+def per_parameter_fp32_step(
+    p: Tensor,
+    grad: Tensor,
+    exp_avg: Tensor,
+    exp_avg_sq: Tensor,
+    step_size: float,
+    bc2_sqrt: float,
+    eps: float,
+    wd_factor: float,
+    beta1: float,
+    beta2: float,
+    grad_scale: Tensor | None = None,
+) -> None:
+    p_flat = to_local(p.detach()).view(-1)
+    grad_flat = to_local(grad).view(-1)
+    n = p_flat.numel()
+    if n:
+        _per_parameter_fp32_kernel[(triton.cdiv(n, SR_BLOCK_SIZE),)](
+            p_flat,
+            grad_flat,
+            to_local(exp_avg).view(-1),
+            to_local(exp_avg_sq).view(-1),
+            _fp32(beta1),
+            _fp32(beta2),
+            _fp32(step_size),
+            _fp32(bc2_sqrt),
+            _fp32(eps),
+            _fp32(wd_factor),
+            _fp32(1.0 - beta1),
+            _fp32(1.0 - beta2),
+            n,
+            grad_scale if grad_scale is not None else grad_flat,
+            HAS_GRAD_SCALE=grad_scale is not None,
+            BLOCK_SIZE=SR_BLOCK_SIZE,
+            num_warps=_ADAM_NUM_WARPS,
+        )
+    torch.autograd.graph.increment_version(p)
+
+
 class PerParameterAdamWBF16(AdamWBF16):
-    """AdamWBF16 stepping each bf16 CUDA parameter with its own per-parameter launch."""
+    """AdamWBF16 stepping each bf16 or fp32 CUDA parameter with its own per-parameter launch."""
 
     @torch.no_grad()
     def step(self, closure=None):
@@ -189,6 +271,28 @@ class PerParameterAdamWBF16(AdamWBF16):
                 p_data = to_local(p.detach())
                 exp_avg = to_local(state["exp_avg"])
                 exp_avg_sq = to_local(state["exp_avg_sq"])
+                if (
+                    self._use_triton
+                    and p.is_cuda
+                    and p.dtype == torch.float32
+                    and exp_avg.dtype == torch.float32
+                    and exp_avg_sq.dtype == torch.float32
+                    and all(t.is_contiguous() for t in (p_data, to_local(p.grad), exp_avg, exp_avg_sq))
+                ):
+                    per_parameter_fp32_step(
+                        p,
+                        p.grad,
+                        state["exp_avg"],
+                        state["exp_avg_sq"],
+                        step_size,
+                        bc2_sqrt,
+                        eps,
+                        1.0 - lr * wd,
+                        beta1,
+                        beta2,
+                        grad_scale,
+                    )
+                    continue
                 grad_fp32 = _scaled_grad(to_local(p.grad), grad_scale).float()
                 exp_avg.mul_(beta1).add_(grad_fp32, alpha=1.0 - beta1)
                 exp_avg_sq.mul_(beta2).addcmul_(grad_fp32, grad_fp32, value=1.0 - beta2)

@@ -245,6 +245,9 @@ def _adam_fp32_kernel(
     if EASQ_ALIGNED:
         easq_off = tl.multiple_of(easq_off, _DIVISIBILITY // easq_base.dtype.element_ty.itemsize)
 
+    if HAS_GRAD_SCALE:
+        scale = tl.load(grad_scale_ptr).to(grad_base.dtype.element_ty).to(tl.float32)
+
     for block in range(first_block, end_block):
         offsets = block * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
         mask = offsets < n_elements
@@ -252,7 +255,6 @@ def _adam_fp32_kernel(
         grad_raw = tl.load(grad_base + grad_off + offsets, mask=mask)
         grad = grad_raw.to(tl.float32)
         if HAS_GRAD_SCALE:
-            scale = tl.load(grad_scale_ptr).to(grad_raw.dtype).to(tl.float32)
             grad = (grad * scale).to(grad_raw.dtype).to(tl.float32)
         ea = tl.load(ea_base + ea_off + offsets, mask=mask)
         ea = tl.fma(one_minus_beta1, grad, beta1 * ea)
@@ -529,6 +531,18 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                     and p.dtype in (torch.bfloat16, torch.float32)
                     and state["exp_avg"].dtype == p.dtype
                     and state["exp_avg_sq"].dtype == p.dtype
+                    and (
+                        p.dtype == torch.bfloat16
+                        or all(
+                            t.is_contiguous()
+                            for t in (
+                                to_local(p.detach()),
+                                to_local(p.grad),
+                                to_local(state["exp_avg"]),
+                                to_local(state["exp_avg_sq"]),
+                            )
+                        )
+                    )
                 )
                 if can_fuse_triton:
                     fused_params.append(p)
