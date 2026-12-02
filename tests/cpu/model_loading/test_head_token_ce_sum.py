@@ -77,7 +77,9 @@ def test_the_fused_kernel_runs_on_a_gpu_tensor_and_leaves_a_frozen_head_out(mode
 
     def kernel(hidden, weight, targets, bias, **kwargs):
         seen.append((weight.requires_grad, targets.numel(), kwargs.get("return_predicted_tokens")))
-        return type("Result", (), {"loss": hidden.sum() * 0, "predicted_tokens": None})()
+        if kwargs.get("return_predicted_tokens"):
+            return type("Result", (), {"loss": hidden.sum() * 0, "predicted_tokens": targets})()
+        return hidden.sum() * 0
 
     monkeypatch.setattr(cross_entropy, "liger_fused_linear_cross_entropy", kernel)
     hidden, targets = _rows(model)
