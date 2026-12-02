@@ -8,6 +8,58 @@ import pytest
 import torch
 
 from halo.kernels.histogram import accumulate_bincount, sync_free_bincount
+from tests.common.repo import probe_findings
+
+_HIST_MARKER = "HISTOGRAM_TRITON_MISMATCHES:"
+_HIST_PROBE = f"""
+import os
+os.environ["TRITON_INTERPRET"] = "1"
+import torch
+from halo.kernels.histogram import _triton_histogram_into
+
+findings = []
+gen = torch.Generator().manual_seed(17)
+
+# 1. Privatized path (size <= 512, unweighted) across index & output dtypes and non-power-of-2 sizes.
+for size in (3, 17, 64, 130):
+    for idtype in (torch.int16, torch.int32, torch.int64):
+        for odtype in (torch.int64, torch.float32):
+            idx = torch.randint(0, size, (37, 5), generator=gen).to(idtype)
+            out = torch.zeros(size, dtype=odtype)
+            _triton_histogram_into(out, idx, size, None)
+            ref = torch.bincount(idx.flatten().long(), minlength=size).to(odtype)
+            if not torch.equal(out, ref):
+                findings.append(f"priv size={{size}} {{idtype}}->{{odtype}} mismatch")
+
+# 2. In-place accumulation on existing counter (non-zero initial values).
+init = torch.arange(17, dtype=torch.float32)
+out = init.clone()
+idx = torch.randint(0, 17, (123,), generator=gen, dtype=torch.int32)
+_triton_histogram_into(out, idx, 17, None)
+ref = init + torch.bincount(idx.long(), minlength=17).float()
+if not torch.equal(out, ref):
+    findings.append("priv in-place accumulate mismatch")
+
+# 3. Scatter path: weighted small-size AND unweighted large-size (> 512), including non-contiguous indices.
+idx_w = torch.randint(0, 19, (24, 4), generator=gen, dtype=torch.int32).t()
+w = torch.randint(1, 7, (4, 24), generator=gen, dtype=torch.int32)
+assert not idx_w.is_contiguous()
+out_w = torch.ones(19, dtype=torch.float32)
+_triton_histogram_into(out_w, idx_w, 19, w)
+ref_w = torch.ones(19, dtype=torch.float32)
+ref_w.scatter_add_(0, idx_w.contiguous().flatten().long(), w.contiguous().flatten().float())
+if not torch.equal(out_w, ref_w):
+    findings.append("scatter weighted non-contiguous mismatch")
+
+idx_big = torch.randint(0, 600, (513,), generator=gen, dtype=torch.int32)
+out_big = torch.zeros(600, dtype=torch.int64)
+_triton_histogram_into(out_big, idx_big, 600, None)
+ref_big = torch.bincount(idx_big.long(), minlength=600)
+if not torch.equal(out_big, ref_big):
+    findings.append("scatter large-size mismatch")
+
+print({_HIST_MARKER!r} + "|".join(findings))
+"""
 
 
 def test_counts_match_bincount():
@@ -64,6 +116,10 @@ def test_weights_count_an_occurrence_that_many_times():
     assert sync_free_bincount(indices, 4, weights=weights).tolist() == [3.0, 1.0, 4.0, 0.0]
     counter = accumulate_bincount(torch.ones(4), indices, 4, weights=weights)
     assert counter.tolist() == [4.0, 2.0, 5.0, 1.0]
+
+
+def test_triton_histogram_kernels_match_reference_interpreted():
+    assert probe_findings(_HIST_PROBE, _HIST_MARKER) == []
 
 
 if __name__ == "__main__":
