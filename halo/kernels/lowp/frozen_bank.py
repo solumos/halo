@@ -46,8 +46,13 @@ _MAX_RECOMPUTE_CACHE_ENTRIES = 2
 
 # (format, K) of the CUDA banks already reported on the eager path.
 _eager_cuda_banks_warned: set[tuple[QuantFormat, int]] = set()
-# Per-autograd-thread bounded weight cache shared from checkpoint recompute into immediate backward.
-_recompute_cache_state = threading.local()
+# Bounded weight cache shared from checkpoint recompute into immediate backward (process-wide with lock so reentrant
+# nested autograd tasks and CUDA worker threads share the slot; cleared on backward exit).
+_recompute_cache_lock = threading.Lock()
+_recompute_cache: dict[
+    tuple[int, int, int, QuantFormat, tuple[int, ...]], tuple[weakref.ReferenceType, torch.Tensor]
+] = {}
+_recompute_callbacks_queued: set[int] = set()
 
 
 @dataclass(frozen=True)
@@ -199,43 +204,41 @@ def _recompute_cache_key(bank: FrozenExpertBank) -> tuple[int, int, int, QuantFo
     return (id(bank.data), bank.data.data_ptr(), bank.scales.data_ptr(), bank.quant_format, tuple(bank.data.shape))
 
 
-def _clear_recompute_cache_for_task(expected_task_id: int) -> None:
-    if getattr(_recompute_cache_state, "task_id", -1) == expected_task_id:
-        entries = getattr(_recompute_cache_state, "entries", None)
-        if entries is not None:
-            entries.clear()
-        _recompute_cache_state.task_id = -1
+def _clear_recompute_cache_for_task(task_id: int) -> None:
+    with _recompute_cache_lock:
+        _recompute_callbacks_queued.discard(task_id)
+        _recompute_cache.clear()
 
 
 def _store_recompute_weight(bank: FrozenExpertBank, weight: torch.Tensor) -> None:
-    """Hold at most :data:`_MAX_RECOMPUTE_CACHE_ENTRIES` weights on this autograd thread for the current backward task,
-    works for both reentrant and non-reentrant checkpointing, and clears automatically when backward exits."""
+    """Hold at most :data:`_MAX_RECOMPUTE_CACHE_ENTRIES` weights across checkpoint recompute into the layer's
+    immediate backward (covering both reentrant nested graph tasks and non-reentrant checkpoints), clearing when
+    backward exits."""
     task_id = _current_graph_task_id()
     if task_id == -1:
         return
-    entries = getattr(_recompute_cache_state, "entries", None)
-    if entries is None or getattr(_recompute_cache_state, "task_id", -1) != task_id:
-        entries = {}
-        _recompute_cache_state.entries = entries
-        _recompute_cache_state.task_id = task_id
+    need_callback = False
+    key = _recompute_cache_key(bank)
+    with _recompute_cache_lock:
+        if task_id not in _recompute_callbacks_queued:
+            _recompute_callbacks_queued.add(task_id)
+            need_callback = True
+        _recompute_cache.pop(key, None)
+        _recompute_cache[key] = (weakref.ref(bank.data), weight)
+        while len(_recompute_cache) > _MAX_RECOMPUTE_CACHE_ENTRIES:
+            _recompute_cache.pop(next(iter(_recompute_cache)))
+    if need_callback:
         torch.autograd.Variable._execution_engine.queue_callback(
             lambda tid=task_id: _clear_recompute_cache_for_task(tid)
         )
-    key = _recompute_cache_key(bank)
-    entries.pop(key, None)
-    entries[key] = (weakref.ref(bank.data), weight)
-    while len(entries) > _MAX_RECOMPUTE_CACHE_ENTRIES:
-        entries.pop(next(iter(entries)))
 
 
 def _pop_recompute_weight(bank: FrozenExpertBank) -> torch.Tensor | None:
-    task_id = _current_graph_task_id()
-    if task_id == -1 or getattr(_recompute_cache_state, "task_id", -1) != task_id:
+    if _current_graph_task_id() == -1:
         return None
-    entries = getattr(_recompute_cache_state, "entries", None)
-    if not entries:
-        return None
-    entry = entries.pop(_recompute_cache_key(bank), None)
+    key = _recompute_cache_key(bank)
+    with _recompute_cache_lock:
+        entry = _recompute_cache.pop(key, None)
     if entry is None:
         return None
     data_ref, weight = entry

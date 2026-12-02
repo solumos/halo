@@ -295,7 +295,7 @@ def test_recompute_reuses_dequantized_weight_into_backward(make_bank, use_reentr
     assert dequant_calls == 1
     out_gc.backward(cotangent)
     assert dequant_calls == 2
-    assert not getattr(frozen_bank._recompute_cache_state, "entries", None)
+    assert not frozen_bank._recompute_cache
     torch.testing.assert_close(out_gc, out_ref, rtol=0, atol=0)
     torch.testing.assert_close(x_gc.grad, x_ref.grad, rtol=0, atol=0)
 
