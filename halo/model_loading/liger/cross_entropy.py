@@ -4,6 +4,7 @@ toolkit causal-LM spec installs, and the fused head loss a caller scoring hidden
 from __future__ import annotations
 
 import functools
+import inspect
 from collections.abc import Callable
 
 import torch
@@ -233,7 +234,7 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
                 )
 
         # Liger's own output class: TRL reads token_accuracy off it whenever use_liger_kernel is on.
-        return LigerMoeCausalLMOutputWithPast(
+        result = LigerMoeCausalLMOutputWithPast(
             loss=loss,
             aux_loss=None,
             token_accuracy=token_accuracy,
@@ -243,8 +244,48 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
             attentions=outputs.attentions,
             router_logits=getattr(outputs, "router_logits", None),
         )
+        if hasattr(outputs, "image_outputs"):
+            result.image_outputs = outputs.image_outputs
+        return result
 
     return lce_forward
+
+
+def build_wrapper_lce_forward(
+    orig_forward: Callable,
+    router_aux_loss_in_head: bool = False,
+    fp32_logits: bool = False,
+) -> Callable:
+    """Wrap :func:`build_lce_forward` while keeping ``orig_forward``'s parameters (such as ``pixel_values`` and
+    ``image_sizes``) plus ``skip_logits`` in ``inspect.signature`` and preserving this module on ``__module__``."""
+    orig_sig = inspect.signature(orig_forward)
+    lce_forward = build_lce_forward(router_aux_loss_in_head, fp32_logits)
+    params = list(orig_sig.parameters.values())
+    if "skip_logits" not in orig_sig.parameters:
+        skip_param = inspect.Parameter("skip_logits", inspect.Parameter.KEYWORD_ONLY, default=None)
+        if params and params[-1].kind is inspect.Parameter.VAR_KEYWORD:
+            params.insert(-1, skip_param)
+        else:
+            params.append(skip_param)
+    wrapper_sig = orig_sig.replace(parameters=params)
+
+    @takes_legacy_cache_names
+    def wrapper_lce_forward(self, *args, **kwargs):
+        skip_logits = kwargs.pop("skip_logits", None)
+        bound = orig_sig.bind(self, *args, **kwargs)
+        bound.apply_defaults()
+        call_kwargs = {}
+        for name, value in bound.arguments.items():
+            if name == "self":
+                continue
+            if orig_sig.parameters[name].kind is inspect.Parameter.VAR_KEYWORD:
+                call_kwargs.update(value)
+            else:
+                call_kwargs[name] = value
+        return lce_forward(self, skip_logits=skip_logits, **call_kwargs)
+
+    wrapper_lce_forward.__signature__ = wrapper_sig
+    return wrapper_lce_forward
 
 
 class FusedHeadLossUnavailable(ValueError):

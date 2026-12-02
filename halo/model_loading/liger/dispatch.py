@@ -400,11 +400,14 @@ def _run_resolved_applier(
     if is_global_main_process():
         logger.info(f"Applying Liger Kernel for {model_type}: {filtered_config}")
     apply_fn(**call_config)
-    if wrapper_head_target is not None and filtered_config.get("fused_linear_cross_entropy"):
-        if isinstance(apply_fn, LigerApplier):
-            patched_head = apply_wrapper_lce_head(wrapper_head_target, apply_fn.spec)
-            if is_global_main_process():
-                logger.info(f"Liger Kernel applied to {wrapper_model_type} wrapper head: {patched_head}")
+    if (
+        wrapper_head_target is not None
+        and filtered_config.get("fused_linear_cross_entropy")
+        and isinstance(apply_fn, LigerApplier)
+    ):
+        patched_head = apply_wrapper_lce_head(wrapper_head_target, apply_fn.spec)
+        if is_global_main_process():
+            logger.info(f"Liger Kernel applied to {wrapper_model_type} wrapper head: {patched_head}")
     if torch.nn.LayerNorm is not torch.nn.modules.normalization.LayerNorm:
         raise RuntimeError(
             f"The Liger applier for {model_type} rebound torch.nn.LayerNorm to {torch.nn.LayerNorm.__name__} for "
