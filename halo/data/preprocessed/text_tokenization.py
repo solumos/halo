@@ -10,7 +10,9 @@ import os
 import queue
 import sys
 import tempfile
+import threading
 import traceback
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any
 
@@ -29,7 +31,7 @@ from halo.data.pipeline.coordinated_map import (
     run_load_rank_first,
 )
 from halo.data.pipeline.rejected_rows import report_rejected_rows
-from halo.data.preprocessed.bpe_encoder import NativeBpeEncoder, build_native_bpe_encoder
+from halo.data.preprocessed.bpe_encoder import NativeBpeEncoder, build_native_bpe_encoder, pack_bfd_list_array
 from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.model_loading.tokenizer_backend import GigatokenTokenizerProxy, resolve_tokenizer_backend
 from halo.model_loading.tokenizer_setup import reject_unrendered_reasoning_effort
@@ -181,6 +183,10 @@ def _ids_array_to_table(
     if len(ids_array) == 0:
         return None
     if packing_strategy is not None:
+        if packing_strategy in ("bfd", "bfd_split"):
+            packed = pack_bfd_list_array(ids_array, max_length, split_overflow=(packing_strategy == "bfd_split"))
+            if packed is not None:
+                return packed
         return pack_arrow_table(pa.Table.from_arrays([ids_array], names=["input_ids"]), max_length, packing_strategy)
     if not include_attention_mask:
         return pa.Table.from_arrays([ids_array], names=["input_ids"])
@@ -383,6 +389,69 @@ def _assemble_worker_tables(
     return pa.Table.from_batches(batches, schema=schema)
 
 
+def _can_thread_native(state: _TextWorkState, num_proc: int) -> bool:
+    """Whether chunks can run in GIL-releasing C99 threads in-memory, skipping ``fork()`` and disk IPC."""
+    return (
+        state.native_encoder is not None
+        and num_proc > 1
+        and state.num_chunks > 1
+        and state.packing_strategy in (None, "bfd", "bfd_split")
+    )
+
+
+def _run_threaded_workers(state: _TextWorkState, num_proc: int) -> tuple[pa.Table, int]:
+    """Run GIL-releasing native C99 encoding (and optional C99 BFD packing) across worker threads in memory."""
+    assert state.native_encoder is not None
+    workers = min(num_proc, state.num_chunks)
+    total_rows = len(state.text_column)
+    chunk_tables: list[pa.Table | None] = [None] * state.num_chunks
+    chunk_kept = [0] * state.num_chunks
+    next_chunk_lock = threading.Lock()
+    next_chunk_idx = 0
+
+    def worker_fn() -> None:
+        nonlocal next_chunk_idx
+        assert state.native_encoder is not None
+        with state.native_encoder.worker_cache() as cache_ptr:
+            while True:
+                with next_chunk_lock:
+                    chunk_idx = next_chunk_idx
+                    if chunk_idx >= state.num_chunks:
+                        break
+                    next_chunk_idx = chunk_idx + 1
+                start = chunk_idx * state.chunk_size
+                length = min(state.chunk_size, total_rows - start)
+                ids_array = _encode_chunk_to_ids_array(state, start, length, cache_ptr)
+                if ids_array is None:
+                    continue
+                chunk_kept[chunk_idx] = len(ids_array)
+                table = _ids_array_to_table(
+                    ids_array,
+                    include_attention_mask=state.include_attention_mask,
+                    packing_strategy=state.packing_strategy,
+                    max_length=state.max_length,
+                )
+                if table is not None and table.num_rows > 0:
+                    chunk_tables[chunk_idx] = table
+
+    with _unpadded_untruncated(state.backend), ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = [pool.submit(worker_fn) for _ in range(workers)]
+        for future in futures:
+            future.result()
+
+    tables = [table for table in chunk_tables if table is not None]
+    kept_rows = sum(chunk_kept)
+    if not tables:
+        return (
+            _empty_output_table(
+                include_attention_mask=state.include_attention_mask,
+                packing_strategy=state.packing_strategy,
+            ),
+            kept_rows,
+        )
+    return pa.concat_tables(tables), kept_rows
+
+
 def _run_fork_workers(state: _TextWorkState, num_proc: int) -> tuple[pa.Table, int]:
     """Run ``num_proc`` COW-forked workers writing one Arrow IPC file per worker, then assemble in chunk order."""
     global _fork_state
@@ -508,7 +577,9 @@ def _run_text_pipeline(
                 include_attention_mask=include_attention_mask,
                 packing_strategy=packing_strategy,
             )
-            if _can_fork(num_proc, valid_count, tokenizer):
+            if _can_thread_native(state, num_proc):
+                table, kept_rows = _run_threaded_workers(state, num_proc)
+            elif _can_fork(num_proc, valid_count, tokenizer):
                 table, kept_rows = _run_fork_workers(state, num_proc)
             else:
                 table, kept_rows = _run_in_process(state)

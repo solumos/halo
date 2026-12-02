@@ -78,6 +78,18 @@ class _BpeChunkResult(ctypes.Structure):
     ]
 
 
+class _BpePackedResult(ctypes.Structure):
+    _fields_ = [
+        ("ids", ctypes.POINTER(ctypes.c_int32)),
+        ("offsets", ctypes.POINTER(ctypes.c_int32)),
+        ("seq_lengths", ctypes.POINTER(ctypes.c_int32)),
+        ("seq_offsets", ctypes.POINTER(ctypes.c_int32)),
+        ("num_ids", ctypes.c_int64),
+        ("num_frags", ctypes.c_int32),
+        ("num_bins", ctypes.c_int32),
+    ]
+
+
 def _configure_signatures(lib: ctypes.CDLL) -> None:
     c_i32_p = ctypes.POINTER(ctypes.c_int32)
     c_i64_p = ctypes.POINTER(ctypes.c_int64)
@@ -138,6 +150,28 @@ def _configure_signatures(lib: ctypes.CDLL) -> None:
         c_i64_p,
     ]
     lib.bpe_splice_fallbacks.restype = ctypes.c_int32
+
+    lib.bpe_pack_bfd.argtypes = [
+        c_i32_p,
+        c_i32_p,
+        ctypes.c_int64,
+        ctypes.c_int32,
+        ctypes.c_int32,
+        ctypes.c_int32,
+    ]
+    lib.bpe_pack_bfd.restype = ctypes.POINTER(_BpePackedResult)
+
+    lib.bpe_packed_result_free.argtypes = [ctypes.POINTER(_BpePackedResult)]
+    lib.bpe_packed_result_free.restype = None
+
+    lib.bpe_copy_packed_result.argtypes = [
+        ctypes.POINTER(_BpePackedResult),
+        c_i32_p,
+        c_i32_p,
+        c_i32_p,
+        c_i32_p,
+    ]
+    lib.bpe_copy_packed_result.restype = None
 
 
 def _load_native_library() -> ctypes.CDLL | None:
@@ -445,6 +479,66 @@ class NativeBpeEncoder:
         if len(encoded_chunks) == 1:
             return encoded_chunks[0]
         return pa.concat_arrays(encoded_chunks)
+
+
+def pack_bfd_list_array(
+    ids_array: pa.ListArray, seq_length: int, *, split_overflow: bool = False
+) -> pa.Table | None:
+    """Pack one ``list<int32>`` Arrow array via C99 BFD matching ``trl.data_utils._pack_bfd`` bit-for-bit."""
+    if seq_length <= 0 or not isinstance(ids_array, pa.ListArray):
+        return None
+    if ids_array.null_count != 0 or ids_array.value_type != pa.int32():
+        return None
+    values = ids_array.values
+    if values.null_count != 0:
+        return None
+    lib = _load_native_library()
+    if lib is None:
+        return None
+
+    num_rows = len(ids_array)
+    if num_rows == 0:
+        return pa.Table.from_arrays([_EMPTY_IDS_ARRAY, _EMPTY_IDS_ARRAY], names=["input_ids", "seq_lengths"])
+
+    offsets_buf = ids_array.offsets.buffers()[1]
+    values_buf = values.buffers()[1]
+    offsets_ptr = ctypes.cast(offsets_buf.address, ctypes.POINTER(ctypes.c_int32))
+    values_addr = values_buf.address + int(values.offset) * 4 if values_buf is not None and values_buf.size > 0 else 0
+    values_ptr = ctypes.cast(values_addr, ctypes.POINTER(ctypes.c_int32)) if values_addr else None
+
+    res_ptr = lib.bpe_pack_bfd(
+        values_ptr,
+        offsets_ptr,
+        int(ids_array.offset),
+        num_rows,
+        int(seq_length),
+        1 if split_overflow else 0,
+    )
+    if not res_ptr:
+        return None
+    try:
+        res = res_ptr.contents
+        num_bins = int(res.num_bins)
+        num_frags = int(res.num_frags)
+        num_ids = int(res.num_ids)
+        if num_bins == 0:
+            return pa.Table.from_arrays([_EMPTY_IDS_ARRAY, _EMPTY_IDS_ARRAY], names=["input_ids", "seq_lengths"])
+        out_ids = np.empty(num_ids, dtype=np.int32)
+        out_offsets = np.empty(num_bins + 1, dtype=np.int32)
+        out_seq_lengths = np.empty(num_frags, dtype=np.int32)
+        out_seq_offsets = np.empty(num_bins + 1, dtype=np.int32)
+        lib.bpe_copy_packed_result(
+            res_ptr,
+            out_ids.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+            out_offsets.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+            out_seq_lengths.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+            out_seq_offsets.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+        )
+        packed_ids = pa.ListArray.from_arrays(pa.array(out_offsets), pa.array(out_ids))
+        packed_lens = pa.ListArray.from_arrays(pa.array(out_seq_offsets), pa.array(out_seq_lengths))
+        return pa.Table.from_arrays([packed_ids, packed_lens], names=["input_ids", "seq_lengths"])
+    finally:
+        lib.bpe_packed_result_free(res_ptr)
 
 
 def build_native_bpe_encoder(backend: Any) -> NativeBpeEncoder | None:

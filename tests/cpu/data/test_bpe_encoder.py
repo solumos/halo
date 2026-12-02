@@ -10,9 +10,14 @@ import pytest
 from datasets import Dataset
 from tokenizers import AddedToken, Regex, Tokenizer, decoders, models, normalizers, pre_tokenizers
 from transformers import PreTrainedTokenizerFast
+from trl.data_utils import _pack_bfd
 
 from halo.data.pipeline.text_rows import build_text_row_processor
-from halo.data.preprocessed.bpe_encoder import _SUPPORTED_REGEX_MODES, build_native_bpe_encoder
+from halo.data.preprocessed.bpe_encoder import (
+    _SUPPORTED_REGEX_MODES,
+    build_native_bpe_encoder,
+    pack_bfd_list_array,
+)
 from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.preprocessed.text_tokenization import tokenize_and_pack_text_dataset, tokenize_text_dataset
 
@@ -319,6 +324,71 @@ def test_text_pipeline_uses_native_bpe_with_exact_parity(regex_name: str):
     got_packed = tokenize_and_pack_text_dataset(ds, tokenizer, cfg_packed, split_name="train")
     assert len(got_packed) > 0
     assert set(got_packed.column_names) == {"input_ids", "seq_lengths"}
+
+
+@pytest.mark.parametrize("seq_length", [7, 64, 512])
+@pytest.mark.parametrize("split_overflow", [False, True])
+def test_native_pack_bfd_matches_trl_bit_for_bit(seq_length: int, split_overflow: bool):
+    """C99 BFD packer matches ``trl.data_utils._pack_bfd`` bit-for-bit on truncate, split, ties, and slices."""
+    rng = random.Random(100 + seq_length + int(split_overflow))
+    rows: list[list[int]] = [[], [1] * seq_length, [2] * (seq_length * 3 + 2), [3] * seq_length, []]
+    tok = 10
+    for _ in range(250):
+        n = rng.choice([0, 1, 2, seq_length // 2, seq_length, seq_length + 5, rng.randint(1, seq_length * 2)])
+        rows.append(list(range(tok, tok + n)))
+        tok += n
+
+    padded = pa.array([[99, 98], [97], *rows], type=pa.list_(pa.int32()))
+    sliced = padded.slice(2, len(rows))
+    got = pack_bfd_list_array(sliced, seq_length, split_overflow=split_overflow)
+    assert got is not None
+
+    overflow = "split" if split_overflow else "truncate"
+    expected = _pack_bfd(pa.Table.from_arrays([sliced], names=["input_ids"]), seq_length, overflow)
+    assert got.column("input_ids").to_pylist() == expected.column("input_ids").to_pylist()
+    assert got.column("seq_lengths").to_pylist() == expected.column("seq_lengths").to_pylist()
+
+
+@pytest.mark.parametrize("packing_strategy", ["bfd", "bfd_split"])
+def test_threaded_native_pipeline_matches_single_process_bit_for_bit(packing_strategy: str):
+    """Multi-threaded GIL-free C99 encode + BFD pack matches single-process reference across multiple chunks."""
+    backend = _build_real_bpe_backend(_REGEX_BY_NAME["qwen3"], nfc=True)
+    tokenizer = PreTrainedTokenizerFast(tokenizer_object=backend, eos_token="<|endoftext|>", pad_token="<|endoftext|>")
+    base_texts = _edge_case_corpus(seed=99)
+    # 2,500 rows spans 3 PACK_BATCH_ROWS chunks so multi-threaded work-stealing executes concurrently.
+    texts = (base_texts * (2500 // len(base_texts) + 1))[:2500]
+    ds = Dataset.from_dict({"text": texts})
+
+    cfg_1 = PreprocessingConfig(
+        model_name_or_path="fake/qwen3",
+        mode="text",
+        text_field="text",
+        max_length=128,
+        append_eos=True,
+        pack_sequences=True,
+        packing_strategy=packing_strategy,
+        train_on_completions_only=False,
+        num_proc=1,
+    )
+    cfg_4 = PreprocessingConfig(
+        model_name_or_path="fake/qwen3",
+        mode="text",
+        text_field="text",
+        max_length=128,
+        append_eos=True,
+        pack_sequences=True,
+        packing_strategy=packing_strategy,
+        train_on_completions_only=False,
+        num_proc=4,
+    )
+    ref_tok = tokenize_text_dataset(ds, tokenizer, cfg_1, split_name="train")
+    got_tok = tokenize_text_dataset(ds, tokenizer, cfg_4, split_name="train")
+    assert got_tok["input_ids"] == ref_tok["input_ids"]
+
+    ref_packed = tokenize_and_pack_text_dataset(ds, tokenizer, cfg_1, split_name="train")
+    got_packed = tokenize_and_pack_text_dataset(ds, tokenizer, cfg_4, split_name="train")
+    assert got_packed["input_ids"] == ref_packed["input_ids"]
+    assert got_packed["seq_lengths"] == ref_packed["seq_lengths"]
 
 
 if __name__ == "__main__":
