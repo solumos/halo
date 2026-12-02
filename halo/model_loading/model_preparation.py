@@ -185,11 +185,12 @@ def apply_family_patches(model_config, attn_implementation: str | None) -> str |
     # Else each forward's mask construction reads whether position_ids hold packed documents, for a mask flash ignores.
     if is_flash_attn_implementation(attn_implementation):
         patch_transformers_packed_sequence_probe()
-    # Else every attention layer of a padded or packed batch re-derives its unpad/varlen bounds, a device sync each,
-    # and again in the checkpoint recompute.
+    # Else every attention layer of a padded or packed batch re-derives its unpad/varlen bounds and reads 0-dim
+    # max_seqlen tensors back to host, a device sync each, and again in the checkpoint recompute.
     if is_flash_attn_implementation(attn_implementation):
         patch_transformers_flash_unpad_memo()
         patch_transformers_flash_posids_memo()
+        patch_transformers_flash_varlen_int_seqlen()
     # Load recording for the native balancing buffer, the GC refusal, and the packed-document plumbing
     # its model forward lacks (it never passes position_ids down to attention or the CCA convs).
     if model_type_matches(model_config, "zaya"):
@@ -220,12 +221,9 @@ def apply_family_patches(model_config, attn_implementation: str | None) -> str |
     apply_hyper_connection_patches(model_config)
     # Else Gemma 4, Qwen3.5, Qwen3-Next, Zaya and Laguna run eager 7-kernel rotate_half + cat RoPE on every layer.
     apply_fused_rotary_patches(model_config)
-    # Else transformers' 0-dim max_seqlen tensor runs FA4's head_dim-256 varlen kernels on a variant the warm-up does
-    # not compile, and a softcapped batch that unpads reaches its varlen kernels.
-    if attn_implementation == "flash_attention_4":
-        patch_transformers_flash_varlen_int_seqlen()
-        if fa4_varlen_refusal(model_config):
-            install_fa4_varlen_softcap_refusal()
+    # Else a softcapped batch that unpads reaches FA4's varlen kernels.
+    if attn_implementation == "flash_attention_4" and fa4_varlen_refusal(model_config):
+        install_fa4_varlen_softcap_refusal()
     return resolve_flex_sliding_attn_implementation(model_config, attn_implementation)
 
 
