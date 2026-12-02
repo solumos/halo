@@ -425,7 +425,8 @@ def fused_fp32_kernel_mismatches(device: str) -> list[str]:
     mismatches = []
     scenarios = (
         ("unscaled", None, None),
-        ("scaled", torch.tensor(0.3, device=device, dtype=torch.float32), None),
+        # Power-of-two scale avoids TRITON_INTERPRET's RTZ vs PyTorch's RNE bf16 rounding drift on CPU.
+        ("scaled", torch.tensor(0.25, device=device, dtype=torch.float32), None),
         ("skip_true", None, torch.tensor(True, device=device, dtype=torch.bool)),
         ("skip_false", None, torch.tensor(False, device=device, dtype=torch.bool)),
     )
