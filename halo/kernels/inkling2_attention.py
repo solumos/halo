@@ -228,9 +228,8 @@ def _inkling2_attn_fwd_kernel(
         k0 += BLOCK_N
 
     # Near keys: overlap 0 <= q - k < extent and/or causal diagonal.
-    offs_j = tl.arange(0, BLOCK_N)
     while k0 < k_end:
-        offs_n = k0 + offs_j
+        offs_n = k0 + tl.arange(0, BLOCK_N)
         k_in = offs_n < seq_len
         k_off = offs_n[:, None].to(tl.int64) * stride_kl + offs_d[None, :]
         v_off = offs_n[:, None].to(tl.int64) * stride_vl + offs_d[None, :]
@@ -248,12 +247,9 @@ def _inkling2_attn_fwd_kernel(
             valid_k = tl.load(valid_base + offs_n, mask=k_in, other=0) > 0
             valid_pair = valid_pair & valid_k[None, :]
 
-        # Read position_bias along ascending distance (+1 stride) for coalesced loads, then flip in registers.
-        d_inc = offs_m[:, None] - (k0 + BLOCK_N - 1) + offs_j[None, :]
-        bias_inc_mask = q_in[:, None] & (d_inc >= 0) & (d_inc < extent)
-        bias_ptrs = bias_base + offs_m[:, None].to(tl.int64) * stride_bq + d_inc.to(tl.int64)
-        bias_inc = tl.load(bias_ptrs, mask=bias_inc_mask, other=0.0, eviction_policy="evict_first")
-        bias = tl.flip(bias_inc, dim=1).to(tl.float32)
+        bias_mask = valid_pair & (dist < extent)
+        bias_ptrs = bias_base + offs_m[:, None].to(tl.int64) * stride_bq + dist.to(tl.int64)
+        bias = tl.load(bias_ptrs, mask=bias_mask, other=0.0).to(tl.float32)
 
         s_log2 = tl.where(valid_pair, (qk * scaling + bias) * _RCP_LN2, float("-inf"))
         m_ij = tl.maximum(m_i, tl.max(s_log2, axis=1))
@@ -472,9 +468,8 @@ def _inkling2_attn_bwd_dq_dbias_kernel(
         k0 = k0 + steps * BLOCK_N
 
     k0_near = k0
-    offs_j = tl.arange(0, BLOCK_N)
     while k0 < k_end:
-        offs_n = k0 + offs_j
+        offs_n = k0 + tl.arange(0, BLOCK_N)
         k_in = offs_n < seq_len
         k_off = offs_n[:, None].to(tl.int64) * stride_kl + offs_d[None, :]
         v_off = offs_n[:, None].to(tl.int64) * stride_vl + offs_d[None, :]
@@ -492,11 +487,9 @@ def _inkling2_attn_bwd_dq_dbias_kernel(
             valid_k = tl.load(valid_base + offs_n, mask=k_in, other=0) > 0
             valid_pair = valid_pair & valid_k[None, :]
 
-        d_inc = offs_m[:, None] - (k0 + BLOCK_N - 1) + offs_j[None, :]
-        bias_inc_mask = q_in[:, None] & (d_inc >= 0) & (d_inc < extent)
-        bias_ptrs = bias_base + offs_m[:, None].to(tl.int64) * stride_bq + d_inc.to(tl.int64)
-        bias_inc = tl.load(bias_ptrs, mask=bias_inc_mask, other=0.0, eviction_policy="evict_first")
-        bias = tl.flip(bias_inc, dim=1).to(tl.float32)
+        bias_mask = valid_pair & (dist < extent)
+        bias_ptrs = bias_base + offs_m[:, None].to(tl.int64) * stride_bq + dist.to(tl.int64)
+        bias = tl.load(bias_ptrs, mask=bias_mask, other=0.0).to(tl.float32)
 
         s_log2 = (qk * scaling + bias) * _RCP_LN2
         p = tl.math.exp2(tl.where(valid_pair, s_log2 - lse_log2[:, None], float("-inf")))
@@ -504,11 +497,12 @@ def _inkling2_attn_bwd_dq_dbias_kernel(
         ds = tl.where(valid_pair, p * (dp - delta[:, None]), 0.0)
 
         if COMPUTE_DBIAS:
-            # Flip in registers so stores run along ascending distance (+1 stride) with zero atomics and no memset.
-            db_val = tl.where(valid_pair & (dist < extent), ds, 0.0).to(dbias_ptr.dtype.element_ty)
-            db_inc = tl.flip(db_val, dim=1)
-            dbias_ptrs = dbias_base + offs_m[:, None].to(tl.int64) * stride_dbq + d_inc.to(tl.int64)
-            tl.store(dbias_ptrs, db_inc, mask=bias_inc_mask, eviction_policy="evict_first")
+            # Each (b, h, q, q - k) maps 1-to-1 to a unique (b, h, q, k): plain coalesced store, zero atomics.
+            # Write zeros for masked positions in-tile so grad_bias needs no full-buffer torch.zeros memset.
+            store_mask = q_in[:, None] & (dist >= 0) & (dist < extent)
+            db_val = tl.where(bias_mask, ds, 0.0)
+            dbias_ptrs = dbias_base + offs_m[:, None].to(tl.int64) * stride_dbq + dist.to(tl.int64)
+            tl.store(dbias_ptrs, db_val.to(dbias_ptr.dtype.element_ty), mask=store_mask)
         if COMPUTE_DQ:
             dq += tl.dot(ds.to(k.dtype), k, input_precision=INPUT_PRECISION)
         k0 += BLOCK_N
@@ -521,10 +515,10 @@ def _inkling2_attn_bwd_dq_dbias_kernel(
             zeros_tile = tl.zeros([BLOCK_M, BLOCK_N], dtype=dbias_ptr.dtype.element_ty)
             row_tail_start = offs_m[:, None] - k0_near + 1
             while d0 < extent:
-                offs_e = d0 + offs_j
+                offs_e = d0 + tl.arange(0, BLOCK_N)
                 zero_mask = q_in[:, None] & (offs_e[None, :] >= row_tail_start) & (offs_e[None, :] < extent)
                 zero_ptrs = dbias_base + offs_m[:, None].to(tl.int64) * stride_dbq + offs_e[None, :].to(tl.int64)
-                tl.store(zero_ptrs, zeros_tile, mask=zero_mask, eviction_policy="evict_first")
+                tl.store(zero_ptrs, zeros_tile, mask=zero_mask)
                 d0 += BLOCK_N
 
     if COMPUTE_DQ:
@@ -645,7 +639,6 @@ def _inkling2_attn_bwd_dkv_kernel(
 
         # Near Q blocks: overlap 0 <= q - k < extent and/or causal diagonal.
         q0 = q_start
-        offs_j = tl.arange(0, BLOCK_N)
         while q0 < near_q_end:
             offs_m = q0 + tl.arange(0, BLOCK_M)
             q_in = offs_m < seq_len
@@ -665,11 +658,9 @@ def _inkling2_attn_bwd_dkv_kernel(
             dist = offs_m[:, None] - offs_n[None, :]
             valid_pair = q_in[:, None] & k_active[None, :] & (dist >= 0) & (offs_n[None, :] >= first_q[:, None])
 
-            d_inc = offs_m[:, None] - (k0 + BLOCK_N - 1) + offs_j[None, :]
-            bias_inc_mask = q_in[:, None] & (d_inc >= 0) & (d_inc < extent)
-            bias_ptrs = bias_base + offs_m[:, None].to(tl.int64) * stride_bq + d_inc.to(tl.int64)
-            bias_inc = tl.load(bias_ptrs, mask=bias_inc_mask, other=0.0, eviction_policy="evict_first")
-            bias = tl.flip(bias_inc, dim=1).to(tl.float32)
+            bias_mask = valid_pair & (dist < extent)
+            bias_ptrs = bias_base + offs_m[:, None].to(tl.int64) * stride_bq + dist.to(tl.int64)
+            bias = tl.load(bias_ptrs, mask=bias_mask, other=0.0).to(tl.float32)
 
             s_log2 = (qk * scaling + bias) * _RCP_LN2
             p = tl.math.exp2(tl.where(valid_pair, s_log2 - lse_log2[:, None], float("-inf")))
