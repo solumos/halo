@@ -65,6 +65,17 @@ def test_closure_inspection_distinguishes_pure_unpadded_and_constrained_masks():
 
     assert sdpa_flex_sliding._is_pure_or_unpadded_mask_fn(packed_fn, 2, 256, dev) == (False, True)
 
+    class _StatefulMask:
+        def __init__(self, t):
+            self.t = t
+
+        def __call__(self, b, h, q_idx, kv_idx):
+            return (kv_idx <= q_idx) & self.t[b, kv_idx]
+
+    stateful = _StatefulMask(all_true)
+    assert sdpa_flex_sliding._is_pure_or_unpadded_mask_fn(stateful, 2, 256, dev) == (False, True)
+    assert sdpa_flex_sliding._is_pure_or_unpadded_mask_fn(stateful.__call__, 2, 256, dev) == (False, True)
+
 
 def test_exact_sliding_causal_probe_accepts_only_matching_window():
     dev = torch.device("cpu")
@@ -77,6 +88,8 @@ def test_exact_sliding_causal_probe_accepts_only_matching_window():
     assert not probe(lambda b, h, q, kv: kv <= q, 200, 64, dev)  # full causal misses window
     assert not probe(_sliding_fn(63), 200, 64, dev)  # window too narrow
     assert not probe(_sliding_fn(65), 200, 64, dev)  # window too wide
+    # Chunked causal at seq == 2 * window must be rejected despite matching window boundaries at 0 and seq - 1.
+    assert not probe(lambda b, h, q, kv: (kv <= q) & ((q // 64) == (kv // 64)), 128, 64, dev)
     assert not probe(lambda b, h, q, kv: torch.ones_like(q, dtype=torch.bool), 64, 64, dev)  # bidirectional
     assert not probe(lambda b, h, q, kv: torch.zeros_like(q, dtype=torch.bool), 64, 64, dev)  # all-false
     assert not probe(lambda b, h, q, kv: kv >= q, 64, 64, dev)  # anti-causal
@@ -128,12 +141,18 @@ def test_flex_sliding_mask_routes_pure_sliding_and_delegates_everything_else():
         assert sdpa_flex_sliding.flex_sliding_mask(4, 64, 64, **base_kw) is None
         assert sdpa_flex_sliding.flex_sliding_mask(4, 32, 32, **base_kw) is None
         assert sdpa_flex_sliding.flex_sliding_mask(4, 200, 200, **base_kw) is cached_sentinel
+        # Sliding calls with allow_is_causal_skip=True still take the analytic path.
+        assert (
+            sdpa_flex_sliding.flex_sliding_mask(4, 200, 200, **{**base_kw, "allow_is_causal_skip": True})
+            is cached_sentinel
+        )
+        # Full-attention calls (local_size=None) always delegate to sdpa_mask, even if config.sliding_window is set.
+        assert sdpa_flex_sliding.flex_sliding_mask(4, 64, 64, **{**base_kw, "local_size": None}) is sentinel
 
         # Every non-eligible case delegates to sdpa_mask.
         assert (
             sdpa_flex_sliding.flex_sliding_mask(4, 200, 200, **{**base_kw, "device": torch.device("cpu")}) is sentinel
         )
-        assert sdpa_flex_sliding.flex_sliding_mask(4, 200, 200, **{**base_kw, "allow_is_causal_skip": True}) is sentinel
         assert (
             sdpa_flex_sliding.flex_sliding_mask(4, 200, 200, **{**base_kw, "allow_is_bidirectional_skip": True})
             is sentinel

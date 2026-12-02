@@ -623,6 +623,42 @@ def test_batched_shared_block_mask_launches_once_and_matches_sdpa():
         assert fro_rel_err(got, want) < 2e-2
 
 
+def test_end_to_end_unpadded_model_uses_analytic_mask_and_batched_flex():
+    """End-to-end B=2 Gemma4 forward with all-ones 2D attention_mask (as DataCollatorForCompletionOnlyLM emits):
+    within the window takes dense FlashAttention (zero dense mask); past it takes batched FlexAttention once per
+    sliding layer with zero recompiles."""
+    patch_sdpa_for_wide_heads()
+    name = register_flex_sliding_attention()
+    torch.manual_seed(0)
+    cfg = _config(name)
+    cfg.sliding_window = 256
+    model = Gemma4ForCausalLM(cfg).cuda().to(torch.bfloat16)
+    torch._dynamo.reset()
+    warm_flex_sliding_kernels(model, dtype=torch.bfloat16)
+    flash_calls, batched_calls = [], []
+    with (
+        patch.object(torch._dynamo.config, "error_on_recompile", True),
+        patch.object(
+            sdpa_flex_sliding,
+            "_flash_causal_attention",
+            _counting(sdpa_flex_sliding._flash_causal_attention, flash_calls),
+        ),
+        patch.object(
+            sdpa_flex_sliding,
+            "_compiled_flex_batched",
+            _counting(sdpa_flex_sliding._compiled_flex_batched, batched_calls),
+        ),
+    ):
+        for seq in (128, 384):
+            ids = torch.randint(3, 256, (2, seq), device="cuda")
+            attn_mask = torch.ones_like(ids)
+            model.zero_grad(set_to_none=True)
+            out = model(input_ids=ids, attention_mask=attn_mask, labels=ids, use_cache=False)
+            out.loss.backward()
+    assert len(flash_calls) == 2, f"expected 2 short-window flash calls at seq=128, got {len(flash_calls)}"
+    assert len(batched_calls) == 2, f"expected 2 batched flex calls at seq=384, got {len(batched_calls)}"
+
+
 def test_short_sliding_window_uses_flash_and_matches_sdpa():
     """Unmasked sliding calls within the window (e.g. Gemma 4 at seq <= 1,024) run dense FlashAttention directly."""
     torch.manual_seed(0)
@@ -832,6 +868,11 @@ def run(ctx) -> dict:
         checks,
         "batched_shared_block_mask_launches_once_and_matches_sdpa",
         test_batched_shared_block_mask_launches_once_and_matches_sdpa,
+    )
+    record_check(
+        checks,
+        "end_to_end_unpadded_model_uses_analytic_mask_and_batched_flex",
+        test_end_to_end_unpadded_model_uses_analytic_mask_and_batched_flex,
     )
     record_check(
         checks,

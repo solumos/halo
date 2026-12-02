@@ -221,11 +221,19 @@ def _pad_batch(tensor: torch.Tensor) -> torch.Tensor:
     return torch.nn.functional.pad(tensor, (0, 0, 0, padding)).contiguous() if padding else tensor.contiguous()
 
 
+def _normalize_device(device: torch.device) -> torch.device:
+    if device.type == "cuda" and device.index is None:
+        return torch.device("cuda", torch.cuda.current_device())
+    return device
+
+
 def _cached_sliding_block_mask(seq: int, window: int, device: torch.device) -> BlockMask:
     """Analytic O(S) pure causal sliding-window ``BlockMask`` cached by ``(seq, window, device)``."""
+    device = _normalize_device(device)
     key = (seq, window, device)
-    cached = _sliding_block_mask_cache.get(key)
+    cached = _sliding_block_mask_cache.pop(key, None)
     if cached is not None:
+        _sliding_block_mask_cache[key] = cached
         return cached
     with torch.inference_mode(False), torch.no_grad():
         positions = torch.arange(seq, dtype=torch.int32, device=device)
@@ -270,6 +278,9 @@ def _captured_tensors(fn) -> list[tuple[object, torch.Tensor]]:
                     walk(val, obj.func)
             return
         if callable(obj):
+            bound_self = getattr(obj, "__self__", None)
+            if bound_self is not None:
+                walk(bound_self, obj)
             wrapped = getattr(obj, "__wrapped__", None)
             if wrapped is not None:
                 walk(wrapped, wrapped)
@@ -281,6 +292,11 @@ def _captured_tensors(fn) -> list[tuple[object, torch.Tensor]]:
                     except ValueError:
                         continue
                     walk(value, obj)
+            if not isinstance(obj, type):
+                obj_dict = getattr(obj, "__dict__", None)
+                if obj_dict:
+                    for val in obj_dict.values():
+                        walk(val, obj)
             return
         if isinstance(obj, (tuple, list, set, frozenset)):
             for item in obj:
@@ -288,13 +304,22 @@ def _captured_tensors(fn) -> list[tuple[object, torch.Tensor]]:
         elif isinstance(obj, dict):
             for val in obj.values():
                 walk(val, owner)
+        else:
+            obj_dict = getattr(obj, "__dict__", None)
+            if obj_dict:
+                for val in obj_dict.values():
+                    walk(val, owner)
 
     walk(fn, fn)
     return found
 
 
 def _is_pure_or_unpadded_mask_fn(
-    mask_function, batch_size: int, kv_length: int, device: torch.device
+    mask_function,
+    batch_size: int,
+    kv_length: int,
+    device: torch.device,
+    verified_padding_mask: torch.Tensor | None = None,
 ) -> tuple[bool, bool]:
     """``(eligible, has_tensors)``: eligible when ``mask_function`` captures no tensor, or only an all-True 2D
     padding mask inside transformers' ``padding_mask_function``."""
@@ -310,9 +335,10 @@ def _is_pure_or_unpadded_mask_fn(
             or tensor.ndim != 2
             or tensor.shape != (batch_size, kv_length)
             or tensor.dtype not in (torch.bool, torch.int64, torch.int32, torch.uint8)
-            or tensor.device != device
-            or not bool(tensor.bool().all())
+            or _normalize_device(tensor.device) != device
         ):
+            return False, True
+        if tensor is not verified_padding_mask and not bool(tensor.bool().all()):
             return False, True
     return True, True
 
@@ -334,10 +360,13 @@ def _is_exact_sliding_causal_fn(mask_function, seq: int, window: int, device: to
             [
                 (window - 1, 0),
                 (window, 0),
+                (window, window - 1),
                 (seq - 1, seq - window),
                 (seq - 1, seq - window - 1),
             ]
         )
+        if window > 1:
+            coords.append((window, 1))
     q_idx = torch.tensor([q for q, _ in coords], dtype=torch.int64, device=device)
     kv_idx = torch.tensor([kv for _, kv in coords], dtype=torch.int64, device=device)
     zero = torch.zeros_like(q_idx)
@@ -349,61 +378,60 @@ def _is_exact_sliding_causal_fn(mask_function, seq: int, window: int, device: to
     return isinstance(got, torch.Tensor) and got.shape == expected.shape and bool(torch.equal(got.bool(), expected))
 
 
-def _zero_offset(value) -> bool:
+def _is_zero_offset(value) -> bool:
     return value is None or (isinstance(value, int) and value == 0)
-
-
-def _resolve_mask_window(local_size: int | None, config) -> int | None:
-    if local_size is not None:
-        return local_size
-    return None if config is None else getattr(config, "sliding_window", None)
 
 
 def _resolve_mask_device(device, padding_mask: torch.Tensor | None) -> torch.device | None:
     if device is not None:
-        return device if isinstance(device, torch.device) else torch.device(device)
-    return padding_mask.device if isinstance(padding_mask, torch.Tensor) else None
+        resolved = device if isinstance(device, torch.device) else torch.device(device)
+        return _normalize_device(resolved)
+    return _normalize_device(padding_mask.device) if isinstance(padding_mask, torch.Tensor) else None
 
 
 def flex_sliding_mask(batch_size: int, q_length: int, kv_length: int, **kwargs) -> torch.Tensor | BlockMask | None:
     """Return ``None`` (short causal within window) or a cached O(S) ``BlockMask`` for pure causal sliding-window
-    masks on CUDA; delegate every packed, padded, vision, KV-cache or non-sliding mask to :func:`sdpa_mask`."""
+    masks on CUDA; delegate every full-attention, packed, padded, vision or KV-cache mask to :func:`sdpa_mask`."""
     padding_mask = kwargs.get("attention_mask")
     mask_device = _resolve_mask_device(kwargs.get("device"), padding_mask)
     config = kwargs.get("config")
-    window = _resolve_mask_window(kwargs.get("local_size"), config)
+    # Only sliding-window calls declare ``local_size``; never fall back to ``config.sliding_window`` on full layers.
+    window = kwargs.get("local_size")
     mask_function = kwargs.get("mask_function")
     if (
         mask_device is not None
         and mask_device.type == "cuda"
-        and not kwargs.get("allow_is_causal_skip", True)
         and not kwargs.get("allow_is_bidirectional_skip", False)
         and q_length == kv_length > 1
-        and window is not None
+        and isinstance(window, int)
         and window >= 1
-        and _zero_offset(kwargs.get("q_offset", 0))
-        and _zero_offset(kwargs.get("kv_offset", 0))
+        and _is_zero_offset(kwargs.get("q_offset", 0))
+        and _is_zero_offset(kwargs.get("kv_offset", 0))
         and kwargs.get("cache_position") is None
         and mask_function is not None
-        and (
-            padding_mask is None
-            or (
-                isinstance(padding_mask, torch.Tensor)
-                and padding_mask.ndim == 2
-                and padding_mask.shape == (batch_size, kv_length)
-                and bool(padding_mask.bool().all())
-            )
-        )
         and not getattr(config, "output_attentions", False)
         and not getattr(config, "attention_dropout", 0.0)
     ):
-        pure_or_unpadded, has_tensors = _is_pure_or_unpadded_mask_fn(mask_function, batch_size, kv_length, mask_device)
-        probe_device = mask_device if has_tensors else torch.device("cpu")
-        if pure_or_unpadded and _is_exact_sliding_causal_fn(mask_function, q_length, window, probe_device):
-            if q_length <= window:
-                return None
-            if q_length > _TILE:
-                return _cached_sliding_block_mask(q_length, window, mask_device)
+        verified_pad: torch.Tensor | None = None
+        padding_ok = padding_mask is None
+        if not padding_ok and (
+            isinstance(padding_mask, torch.Tensor)
+            and padding_mask.ndim == 2
+            and padding_mask.shape == (batch_size, kv_length)
+            and bool(padding_mask.bool().all())
+        ):
+            padding_ok = True
+            verified_pad = padding_mask
+        if padding_ok:
+            pure_or_unpadded, has_tensors = _is_pure_or_unpadded_mask_fn(
+                mask_function, batch_size, kv_length, mask_device, verified_padding_mask=verified_pad
+            )
+            probe_device = mask_device if has_tensors else torch.device("cpu")
+            if pure_or_unpadded and _is_exact_sliding_causal_fn(mask_function, q_length, window, probe_device):
+                if q_length <= window:
+                    return None
+                if q_length > _TILE:
+                    return _cached_sliding_block_mask(q_length, window, mask_device)
     return sdpa_mask(batch_size=batch_size, q_length=q_length, kv_length=kv_length, **kwargs)
 
 
@@ -885,19 +913,23 @@ def _warm_dense_flash_call(call: AttentionCall, *, dtype: torch.dtype, device: t
     pinned = os.environ.get(FA4_BWD_PACK_GQA_ENV)
     pack_choices = (pinned,) if pinned in ("0", "1") else ("0", "1")
     lengths = tuple(dict.fromkeys((min(call.window, WARMUP_MIN_SEQ_LEN), min(call.window, _TILE))))
-    for length in lengths:
-        if length <= 1:
-            continue
-        q = torch.zeros(1, length, call.heads, call.head_dim, device=device, dtype=dtype)
-        k = torch.zeros(1, length, call.kv_heads, call.head_dim, device=device, dtype=dtype)
-        v = torch.zeros(1, length, call.kv_heads, call.head_dim, device=device, dtype=dtype)
-        with torch.no_grad():
-            flash_fn(q, k, v, softmax_scale=scale, causal=True, deterministic=deterministic)
-        q, k, v = (t.requires_grad_() for t in (q, k, v))
-        for choice in pack_choices:
-            with env_pinned(FA4_BWD_PACK_GQA_ENV, choice):
-                out = flash_fn(q, k, v, softmax_scale=scale, causal=True, deterministic=deterministic)
-                (out[0] if isinstance(out, tuple) else out).sum().backward()
+    try:
+        for length in lengths:
+            if length <= 1:
+                continue
+            q = torch.zeros(1, length, call.heads, call.head_dim, device=device, dtype=dtype)
+            k = torch.zeros(1, length, call.kv_heads, call.head_dim, device=device, dtype=dtype)
+            v = torch.zeros(1, length, call.kv_heads, call.head_dim, device=device, dtype=dtype)
+            with torch.no_grad():
+                flash_fn(q, k, v, softmax_scale=scale, causal=True, deterministic=deterministic)
+            q, k, v = (t.requires_grad_() for t in (q, k, v))
+            for choice in pack_choices:
+                with env_pinned(FA4_BWD_PACK_GQA_ENV, choice):
+                    out = flash_fn(q, k, v, softmax_scale=scale, causal=True, deterministic=deterministic)
+                    (out[0] if isinstance(out, tuple) else out).sum().backward()
+        torch.cuda.synchronize()
+    except Exception as error:
+        logger.warning(f"Short-window FA4 warmup skipped (non-fatal): {type(error).__name__}: {error}")
 
 
 def warm_flex_sliding_kernels(
