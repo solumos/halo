@@ -192,7 +192,7 @@ def check_speed_and_memory() -> None:
 
 def check_bf16_against_fp64() -> None:
     """One full-attention call at Inkling-2-Small's head shape (48 query and 8 KV heads of 128, relative extent 1024),
-    2,048 tokens. The bf16 kernel call takes ``_KERNEL_OPTIONS``, which the fp32 tiny model does not reach."""
+    2,048 tokens, checking bf16 Triton attention output and gradients against fp64 eager."""
     heads, kv_heads, head_dim, extent, length = 48, 8, 128, 1024, 2048
     generator = torch.Generator(device=DEV).manual_seed(4)
     shapes = {
@@ -402,21 +402,21 @@ def check_triton_attention_edge_cases_and_speed() -> None:
     gen = torch.Generator(device=DEV).manual_seed(41)
     layer = _Layer()
 
-    # 1. Non-power-of-2 head_dim=48, B=2 with left padding (including all-masked leading queries), sliding & full.
-    batch, heads, kv_heads, head_dim, extent, length = 2, 6, 2, 48, 32, 173
+    # 1. Non-power-of-2 head_dim=48, B=2 with left padding (including all-masked leading queries),
+    # off-tile extent=33 (crosses far/near boundary), sliding_window < extent, sliding_window > extent, and full.
+    batch, heads, kv_heads, head_dim = 2, 6, 2, 48
     layer.num_key_value_groups = heads // kv_heads
-    q_bshd = torch.randn((batch, length, heads, head_dim), device=DEV, generator=gen)
-    k_bshd = torch.randn((batch, length, kv_heads, head_dim), device=DEV, generator=gen)
-    v_bshd = torch.randn((batch, length, kv_heads, head_dim), device=DEV, generator=gen)
-    rel_base = torch.randn((batch, heads, length, extent), device=DEV, generator=gen)
-    sinks_base = torch.randn((batch, heads, length, 1), device=DEV, generator=gen)
-    pad_mask = torch.ones((batch, length), device=DEV, dtype=torch.long)
-    pad_mask[1, :19] = 0  # queries 0..18 in row 1 have ZERO valid keys (all-masked!)
-    pos = torch.arange(length, device=DEV).unsqueeze(0).expand(batch, -1).contiguous()
-    dy = torch.randn((batch, length, heads, head_dim), device=DEV, generator=gen)
+    for length, extent, window in ((173, 33, None), (173, 33, 24), (173, 33, 40), (53, 96, None)):
+        q_bshd = torch.randn((batch, length, heads, head_dim), device=DEV, generator=gen)
+        k_bshd = torch.randn((batch, length, kv_heads, head_dim), device=DEV, generator=gen)
+        v_bshd = torch.randn((batch, length, kv_heads, head_dim), device=DEV, generator=gen)
+        rel_base = torch.randn((batch, heads, length, extent), device=DEV, generator=gen)
+        sinks_base = torch.randn((batch, heads, length, 1), device=DEV, generator=gen)
+        pad_mask = torch.ones((batch, length), device=DEV, dtype=torch.long)
+        pad_mask[1, :19] = 0  # queries 0..18 in row 1 have ZERO valid keys (all-masked!)
+        pos = torch.arange(length, device=DEV).unsqueeze(0).expand(batch, -1).contiguous()
+        dy = torch.randn((batch, length, heads, head_dim), device=DEV, generator=gen)
 
-    for window in (None, 40):
-        # Eager reference (dense mask + dense bias + sink).
         q_r = q_bshd.clone().requires_grad_(True)
         k_r = k_bshd.clone().requires_grad_(True)
         v_r = v_bshd.clone().requires_grad_(True)
@@ -461,7 +461,6 @@ def check_triton_attention_edge_cases_and_speed() -> None:
         )
         out_t.backward(dy)
 
-        # All-masked rows must be strictly 0 with zero sink grad and finite everywhere.
         assert torch.equal(out_t[1, :19], torch.zeros_like(out_t[1, :19]))
         assert torch.equal(sinks_t.grad[1, :, :19], torch.zeros_like(sinks_t.grad[1, :, :19]))
         torch.testing.assert_close(out_t, out_r, rtol=1e-4, atol=1e-4)
@@ -472,22 +471,59 @@ def check_triton_attention_edge_cases_and_speed() -> None:
             ("bias", rel_t.grad, rel_r.grad),
             ("sinks", sinks_t.grad, sinks_r.grad),
         ):
-            torch.testing.assert_close(got, ref, rtol=1e-4, atol=1e-4, msg=f"window={window} grad_{name} mismatch")
+            torch.testing.assert_close(
+                got, ref, rtol=1e-4, atol=1e-4, msg=f"L={length} E={extent} W={window} grad_{name} mismatch"
+            )
 
-    # 2. Partial grads (frozen sinks as in LoRA, frozen bias, frozen k/v) and empty sequence.
-    for req_flags in ((True, True, True, True, False), (True, False, True, False, True), (False, False, False, True, False)):
-        q_p = q_bshd.to(torch.bfloat16).transpose(1, 2).detach().requires_grad_(req_flags[0])
-        k_p = k_bshd.to(torch.bfloat16).transpose(1, 2).detach().requires_grad_(req_flags[1])
-        v_p = v_bshd.to(torch.bfloat16).transpose(1, 2).detach().requires_grad_(req_flags[2])
-        b_p = rel_base.to(torch.bfloat16).detach().requires_grad_(req_flags[3])
-        s_p = sinks_base.to(torch.bfloat16).detach().requires_grad_(req_flags[4])
+    # 2. Partial grads verified numerically against an all-True reference (exercises dbias-only fast-forward & dV-only).
+    length, extent = 173, 65
+    q_bf = torch.randn((batch, length, heads, head_dim), device=DEV, dtype=torch.bfloat16, generator=gen)
+    k_bf = torch.randn((batch, length, kv_heads, head_dim), device=DEV, dtype=torch.bfloat16, generator=gen)
+    v_bf = torch.randn((batch, length, kv_heads, head_dim), device=DEV, dtype=torch.bfloat16, generator=gen)
+    b_bf = torch.randn((batch, heads, length, extent), device=DEV, dtype=torch.bfloat16, generator=gen)
+    s_bf = torch.randn((batch, heads, length, 1), device=DEV, dtype=torch.bfloat16, generator=gen)
+    pos_bf = torch.arange(length, device=DEV).unsqueeze(0).expand(batch, -1).contiguous()
+    dy_bf = torch.randn((batch, length, heads, head_dim), device=DEV, dtype=torch.bfloat16, generator=gen)
+
+    ref_inputs = [
+        q_bf.transpose(1, 2).detach().requires_grad_(True),
+        k_bf.transpose(1, 2).detach().requires_grad_(True),
+        v_bf.transpose(1, 2).detach().requires_grad_(True),
+        b_bf.detach().requires_grad_(True),
+        s_bf.detach().requires_grad_(True),
+    ]
+    out_ref, _ = inkling2_relative_flex_attention(
+        layer,
+        ref_inputs[0],
+        ref_inputs[1],
+        ref_inputs[2],
+        None,
+        scaling=head_dim**-0.5,
+        position_bias=ref_inputs[3],
+        sinks=ref_inputs[4],
+        position_ids=pos_bf,
+    )
+    out_ref.backward(dy_bf)
+    ref_grads = [t.grad.detach().clone() for t in ref_inputs]
+
+    partial_cases = (
+        (True, True, True, True, False),
+        (True, False, True, False, True),
+        (False, False, False, True, False),
+    )
+    for req_flags in partial_cases:
+        q_p = q_bf.transpose(1, 2).detach().requires_grad_(req_flags[0])
+        k_p = k_bf.transpose(1, 2).detach().requires_grad_(req_flags[1])
+        v_p = v_bf.transpose(1, 2).detach().requires_grad_(req_flags[2])
+        b_p = b_bf.detach().requires_grad_(req_flags[3])
+        s_p = s_bf.detach().requires_grad_(req_flags[4])
         out_p, _ = inkling2_relative_flex_attention(
-            layer, q_p, k_p, v_p, None, scaling=head_dim**-0.5, position_bias=b_p, sinks=s_p, position_ids=pos
+            layer, q_p, k_p, v_p, None, scaling=head_dim**-0.5, position_bias=b_p, sinks=s_p, position_ids=pos_bf
         )
-        out_p.sum().backward()
-        for tensor, expected_grad in zip((q_p, k_p, v_p, b_p, s_p), req_flags, strict=True):
+        out_p.backward(dy_bf)
+        for tensor, ref_g, expected_grad in zip((q_p, k_p, v_p, b_p, s_p), ref_grads, req_flags, strict=True):
             if expected_grad:
-                assert tensor.grad is not None and torch.isfinite(tensor.grad).all()
+                torch.testing.assert_close(tensor.grad, ref_g, rtol=0, atol=0)
             else:
                 assert tensor.grad is None
 

@@ -304,7 +304,14 @@ def inkling2_relative_flex_attention(
     if attention_mask is not None and attention_mask.dim() != 2:
         raise ValueError(f"{INKLING2_RELATIVE_FLEX} takes a 2D padding mask, got shape {tuple(attention_mask.shape)}.")
 
-    if supports_fused_inkling2_attention(query, key, value, position_bias, sinks):
+    triton_mask_ok = attention_mask is None or (
+        attention_mask.device == query.device and attention_mask.shape == (batch, length)
+    )
+    if (
+        position_ids.device == query.device
+        and triton_mask_ok
+        and supports_fused_inkling2_attention(query, key, value, position_bias, sinks)
+    ):
         block_n = resolve_inkling2_attention_block_n(query.dtype, query.shape[3])
         first, valid, kv_q_end = _triton_attention_schedule(
             position_ids, attention_mask, sliding_window, batch, length, block_n

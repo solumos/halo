@@ -33,27 +33,51 @@ def supports_fused_inkling2_attention(
         return False
     if not query.is_cuda:
         return False
-    if any(t.device != query.device for t in (key, value, position_bias, sinks)):
+    if any(t.ndim != 4 or t.device != query.device for t in (query, key, value, position_bias, sinks)):
         return False
     if query.dtype not in _SUPPORTED_DTYPES or key.dtype != query.dtype or value.dtype != query.dtype:
         return False
     if position_bias.dtype not in _SUPPORTED_DTYPES or sinks.dtype not in _SUPPORTED_DTYPES:
         return False
-    heads, kv_heads, head_dim = query.shape[1], key.shape[1], query.shape[3]
+    batch, heads, seq_len, head_dim = query.shape
+    kv_heads = key.shape[1]
     extent = position_bias.shape[-1]
+    if key.shape != (batch, kv_heads, seq_len, head_dim) or value.shape != key.shape:
+        return False
+    if position_bias.shape[:3] != (batch, heads, seq_len) or sinks.shape != (batch, heads, seq_len, 1):
+        return False
     return 0 < head_dim <= _MAX_HEAD_DIM and heads > 0 and kv_heads > 0 and heads % kv_heads == 0 and extent > 0
+
+
+def _resolve_fwd_config(dtype: torch.dtype, head_dim_padded: int) -> tuple[int, int, int, int]:
+    """Forward tile sizes kept <= 112 KiB shared memory per CTA so SM90 and SM100 both sustain 2 CTAs/SM."""
+    if dtype == torch.float32 and head_dim_padded > 128:
+        return 32, 32, 4, 1
+    if dtype == torch.float32 or head_dim_padded > 128:
+        return 32, 32, 4, 2
+    return 128, 64, 8, 2
+
+
+def _resolve_bwd_dq_config(dtype: torch.dtype, head_dim_padded: int) -> tuple[int, int, int, int]:
+    if dtype == torch.float32 and head_dim_padded > 128:
+        return 32, 32, 4, 1
+    if dtype == torch.float32 or head_dim_padded > 128:
+        return 32, 32, 4, 2
+    return 64, 64, 4, 2
+
+
+def _resolve_bwd_dkv_config(dtype: torch.dtype, head_dim_padded: int) -> tuple[int, int, int, int]:
+    """8 warps on bf16/fp16 D<=128 halves per-thread register pressure for dual dK/dV accumulators."""
+    if dtype == torch.float32 and head_dim_padded > 128:
+        return 32, 32, 4, 1
+    if dtype == torch.float32 or head_dim_padded > 128:
+        return 32, 32, 4, 2
+    return 64, 64, 8, 2
 
 
 def resolve_inkling2_attention_block_n(dtype: torch.dtype, head_dim: int) -> int:
     head_dim_padded = max(16, triton.next_power_of_2(head_dim))
-    return 32 if (dtype == torch.float32 or head_dim_padded > 128) else 64
-
-
-def _resolve_block_config(dtype: torch.dtype, head_dim_padded: int) -> tuple[int, int, int, int]:
-    """Tile sizes kept under ~110 KiB shared memory per CTA so SM90 and SM100 both sustain 2 CTAs/SM."""
-    if dtype == torch.float32 or head_dim_padded > 128:
-        return 32, 32, 4, 2
-    return 64, 64, 4, 2
+    return _resolve_bwd_dkv_config(dtype, head_dim_padded)[1]
 
 
 def resolve_kv_q_end(first: torch.Tensor, block_n: int) -> torch.Tensor:
@@ -87,24 +111,9 @@ def _alloc_grad_matching_layout(tensor: torch.Tensor) -> torch.Tensor:
         "head_dim",
         "extent",
         "scaling",
-        "stride_qb",
-        "stride_qh",
-        "stride_ql",
-        "stride_kb",
-        "stride_kh",
-        "stride_kl",
-        "stride_vb",
-        "stride_vh",
-        "stride_vl",
-        "stride_bb",
-        "stride_bh",
-        "stride_bq",
         "stride_sb",
         "stride_sh",
         "stride_sq",
-        "stride_ob",
-        "stride_oh",
-        "stride_ol",
     ]
 )
 def _inkling2_attn_fwd_kernel(
@@ -148,9 +157,9 @@ def _inkling2_attn_fwd_kernel(
     BLOCK_N: tl.constexpr,
     HEAD_DIM_PADDED: tl.constexpr,
 ):
-    # Schedule the longest causal rows first to minimize tail stragglers on full-attention layers.
-    pid_m = tl.num_programs(0) - 1 - tl.program_id(0)
-    pid_bh = tl.program_id(1).to(tl.int64)
+    # Launch all heads' longest causal rows together in wave 0 (blockIdx.x = head, blockIdx.y = reversed q-block).
+    pid_bh = tl.program_id(0).to(tl.int64)
+    pid_m = tl.num_programs(1) - 1 - tl.program_id(1)
     h = pid_bh % heads
     b = pid_bh // heads
     kv_h = h // group_size
@@ -268,12 +277,6 @@ def _inkling2_attn_fwd_kernel(
         "heads",
         "seq_len",
         "head_dim",
-        "stride_ob",
-        "stride_oh",
-        "stride_ol",
-        "stride_dob",
-        "stride_doh",
-        "stride_dol",
         "stride_sb",
         "stride_sh",
         "stride_sq",
@@ -303,8 +306,8 @@ def _inkling2_attn_bwd_preprocess_kernel(
     BLOCK_M: tl.constexpr,
     HEAD_DIM_PADDED: tl.constexpr,
 ):
-    pid_m = tl.program_id(0)
-    pid_bh = tl.program_id(1).to(tl.int64)
+    pid_bh = tl.program_id(0).to(tl.int64)
+    pid_m = tl.program_id(1)
     h = pid_bh % heads
     b = pid_bh // heads
 
@@ -342,27 +345,6 @@ def _inkling2_attn_bwd_preprocess_kernel(
         "head_dim",
         "extent",
         "scaling",
-        "stride_qb",
-        "stride_qh",
-        "stride_ql",
-        "stride_kb",
-        "stride_kh",
-        "stride_kl",
-        "stride_vb",
-        "stride_vh",
-        "stride_vl",
-        "stride_bb",
-        "stride_bh",
-        "stride_bq",
-        "stride_dob",
-        "stride_doh",
-        "stride_dol",
-        "stride_dqb",
-        "stride_dqh",
-        "stride_dql",
-        "stride_dbb",
-        "stride_dbh",
-        "stride_dbq",
     ]
 )
 def _inkling2_attn_bwd_dq_dbias_kernel(
@@ -413,8 +395,8 @@ def _inkling2_attn_bwd_dq_dbias_kernel(
     BLOCK_N: tl.constexpr,
     HEAD_DIM_PADDED: tl.constexpr,
 ):
-    pid_m = tl.num_programs(0) - 1 - tl.program_id(0)
-    pid_bh = tl.program_id(1).to(tl.int64)
+    pid_bh = tl.program_id(0).to(tl.int64)
+    pid_m = tl.num_programs(1) - 1 - tl.program_id(1)
     h = pid_bh % heads
     b = pid_bh // heads
     kv_h = h // group_size
@@ -485,6 +467,7 @@ def _inkling2_attn_bwd_dq_dbias_kernel(
         steps = (far_end - k0 + BLOCK_N - 1) // BLOCK_N
         k0 = k0 + steps * BLOCK_N
 
+    k0_near = k0
     while k0 < k_end:
         offs_n = k0 + tl.arange(0, BLOCK_N)
         k_in = offs_n < seq_len
@@ -515,15 +498,34 @@ def _inkling2_attn_bwd_dq_dbias_kernel(
 
         if COMPUTE_DBIAS:
             # Each (b, h, q, q - k) maps 1-to-1 to a unique (b, h, q, k): plain coalesced store, zero atomics.
+            # Write zeros for masked positions in-tile so grad_bias needs no full-buffer torch.zeros memset.
+            store_mask = q_in[:, None] & (dist >= 0) & (dist < extent)
+            db_val = tl.where(bias_mask, ds, 0.0)
             dbias_ptrs = dbias_base + offs_m[:, None].to(tl.int64) * stride_dbq + dist.to(tl.int64)
-            tl.store(dbias_ptrs, ds.to(dbias_ptr.dtype.element_ty), mask=bias_mask)
+            tl.store(dbias_ptrs, db_val.to(dbias_ptr.dtype.element_ty), mask=store_mask)
         if COMPUTE_DQ:
             dq += tl.dot(ds.to(k.dtype), k, input_precision=INPUT_PRECISION)
         k0 += BLOCK_N
 
+    if COMPUTE_DBIAS:
+        # Zero only unvisited tail distances d >= q - k0_near + 1 (skipped on ~95%+ of blocks where k0_near <= q0-E+1).
+        unvisited_start = q0 - k0_near + 1
+        if unvisited_start < extent:
+            d0 = (unvisited_start // BLOCK_N) * BLOCK_N
+            zeros_tile = tl.zeros([BLOCK_M, BLOCK_N], dtype=dbias_ptr.dtype.element_ty)
+            row_tail_start = offs_m[:, None] - k0_near + 1
+            while d0 < extent:
+                offs_e = d0 + tl.arange(0, BLOCK_N)
+                zero_mask = q_in[:, None] & (offs_e[None, :] >= row_tail_start) & (offs_e[None, :] < extent)
+                zero_ptrs = dbias_base + offs_m[:, None].to(tl.int64) * stride_dbq + offs_e[None, :].to(tl.int64)
+                tl.store(zero_ptrs, zeros_tile, mask=zero_mask)
+                d0 += BLOCK_N
+
     if COMPUTE_DQ:
         dq = dq * scaling
-        dq_ptrs = dq_ptr + b * stride_dqb + h * stride_dqh + offs_m[:, None].to(tl.int64) * stride_dql + offs_d[None, :]
+        dq_ptrs = (
+            dq_ptr + b * stride_dqb + h * stride_dqh + offs_m[:, None].to(tl.int64) * stride_dql + offs_d[None, :]
+        )
         if EVEN_D:
             tl.store(dq_ptrs, dq.to(dq_ptr.dtype.element_ty), mask=q_in[:, None])
         else:
@@ -540,27 +542,6 @@ def _inkling2_attn_bwd_dq_dbias_kernel(
         "extent",
         "scaling",
         "num_kv_blocks",
-        "stride_qb",
-        "stride_qh",
-        "stride_ql",
-        "stride_kb",
-        "stride_kh",
-        "stride_kl",
-        "stride_vb",
-        "stride_vh",
-        "stride_vl",
-        "stride_bb",
-        "stride_bh",
-        "stride_bq",
-        "stride_dob",
-        "stride_doh",
-        "stride_dol",
-        "stride_dkb",
-        "stride_dkh",
-        "stride_dkl",
-        "stride_dvb",
-        "stride_dvh",
-        "stride_dvl",
     ]
 )
 def _inkling2_attn_bwd_dkv_kernel(
@@ -614,8 +595,8 @@ def _inkling2_attn_bwd_dkv_kernel(
     BLOCK_N: tl.constexpr,
     HEAD_DIM_PADDED: tl.constexpr,
 ):
-    pid_n = tl.program_id(0)
-    pid_bkv = tl.program_id(1).to(tl.int64)
+    pid_bkv = tl.program_id(0).to(tl.int64)
+    pid_n = tl.program_id(1)
     kv_h = pid_bkv % kv_heads
     b = pid_bkv // kv_heads
 
@@ -764,6 +745,7 @@ class _FusedInkling2Attention(torch.autograd.Function):
             position_bias = position_bias.contiguous()
         sinks_3d = sinks.squeeze(-1)
         first = first.contiguous()
+        kv_q_end = kv_q_end.contiguous()
         if valid is not None:
             valid = valid.contiguous()
 
@@ -774,12 +756,12 @@ class _FusedInkling2Attention(torch.autograd.Function):
         lse_log2 = torch.empty((batch, heads, seq_len), device=query.device, dtype=torch.float32)
 
         head_dim_padded = max(16, triton.next_power_of_2(head_dim))
-        block_m, block_n, num_warps, num_stages = _resolve_block_config(query.dtype, head_dim_padded)
+        fwd_bm, fwd_bn, fwd_warps, fwd_stages = _resolve_fwd_config(query.dtype, head_dim_padded)
         input_precision = "ieee" if query.dtype == torch.float32 else "tf32"
         even_d = head_dim == head_dim_padded
 
         if batch > 0 and seq_len > 0:
-            grid = (triton.cdiv(seq_len, block_m), batch * heads)
+            grid = (batch * heads, triton.cdiv(seq_len, fwd_bm))
             _inkling2_attn_fwd_kernel[grid](
                 query,
                 key,
@@ -817,17 +799,17 @@ class _FusedInkling2Attention(torch.autograd.Function):
                 HAS_PAD_MASK=valid is not None,
                 EVEN_D=even_d,
                 INPUT_PRECISION=input_precision,
-                BLOCK_M=block_m,
-                BLOCK_N=block_n,
+                BLOCK_M=fwd_bm,
+                BLOCK_N=fwd_bn,
                 HEAD_DIM_PADDED=head_dim_padded,
-                num_warps=num_warps,
-                num_stages=num_stages,
+                num_warps=fwd_warps,
+                num_stages=fwd_stages,
             )
 
         ctx.save_for_backward(query, key, value, position_bias, sinks_3d, out, lse_log2, first, kv_q_end, valid)
         ctx.sinks_shape = sinks.shape
         ctx.scaling = float(scaling)
-        ctx.block_cfg = (block_m, block_n, num_warps, num_stages, head_dim_padded, even_d, input_precision)
+        ctx.meta = (head_dim_padded, even_d, input_precision)
         return out
 
     @staticmethod
@@ -835,12 +817,14 @@ class _FusedInkling2Attention(torch.autograd.Function):
     def backward(ctx, grad_out: torch.Tensor):
         query, key, value, position_bias, sinks_3d, out, lse_log2, first, kv_q_end, valid = ctx.saved_tensors
         scaling = ctx.scaling
-        block_m, block_n, num_warps, num_stages, head_dim_padded, even_d, input_precision = ctx.block_cfg
+        head_dim_padded, even_d, input_precision = ctx.meta
 
         need_dq, need_dk, need_dv, need_dbias, need_dsink = ctx.needs_input_grad[:5]
         if not (need_dq or need_dk or need_dv or need_dbias or need_dsink):
             return None, None, None, None, None, None, None, None, None
 
+        if grad_out.dtype != query.dtype:
+            grad_out = grad_out.to(query.dtype)
         if grad_out.stride(-1) != 1:
             grad_out = grad_out.contiguous()
 
@@ -849,11 +833,14 @@ class _FusedInkling2Attention(torch.autograd.Function):
         group_size = heads // kv_heads
         extent = position_bias.shape[-1]
 
+        dq_bm, dq_bn, dq_warps, dq_stages = _resolve_bwd_dq_config(query.dtype, head_dim_padded)
+        dkv_bm, dkv_bn, dkv_warps, dkv_stages = _resolve_bwd_dkv_config(query.dtype, head_dim_padded)
+
         grad_q = _alloc_grad_matching_layout(query) if need_dq else None
         grad_k = _alloc_grad_matching_layout(key) if need_dk else None
         grad_v = _alloc_grad_matching_layout(value) if need_dv else None
         grad_bias = (
-            torch.zeros((batch, heads, seq_len, extent), device=position_bias.device, dtype=position_bias.dtype)
+            torch.empty((batch, heads, seq_len, extent), device=position_bias.device, dtype=position_bias.dtype)
             if need_dbias
             else None
         )
@@ -863,7 +850,7 @@ class _FusedInkling2Attention(torch.autograd.Function):
 
         if batch > 0 and seq_len > 0:
             delta = torch.empty((batch, heads, seq_len), device=query.device, dtype=torch.float32)
-            grid_q = (triton.cdiv(seq_len, block_m), batch * heads)
+            grid_q = (batch * heads, triton.cdiv(seq_len, dq_bm))
             _inkling2_attn_bwd_preprocess_kernel[grid_q](
                 out,
                 grad_out,
@@ -885,9 +872,9 @@ class _FusedInkling2Attention(torch.autograd.Function):
                 sinks_3d.stride(2),
                 COMPUTE_DSINK=need_dsink,
                 EVEN_D=even_d,
-                BLOCK_M=block_m,
+                BLOCK_M=dq_bm,
                 HEAD_DIM_PADDED=head_dim_padded,
-                num_warps=num_warps,
+                num_warps=dq_warps,
             )
 
             if need_dq or need_dbias:
@@ -937,18 +924,18 @@ class _FusedInkling2Attention(torch.autograd.Function):
                     COMPUTE_DBIAS=need_dbias,
                     EVEN_D=even_d,
                     INPUT_PRECISION=input_precision,
-                    BLOCK_M=block_m,
-                    BLOCK_N=block_n,
+                    BLOCK_M=dq_bm,
+                    BLOCK_N=dq_bn,
                     HEAD_DIM_PADDED=head_dim_padded,
-                    num_warps=num_warps,
-                    num_stages=num_stages,
+                    num_warps=dq_warps,
+                    num_stages=dq_stages,
                 )
 
             if need_dk or need_dv:
                 num_kv_blocks = kv_q_end.shape[1]
                 dk_buf = grad_k if grad_k is not None else key
                 dv_buf = grad_v if grad_v is not None else value
-                grid_kv = (num_kv_blocks, batch * kv_heads)
+                grid_kv = (batch * kv_heads, num_kv_blocks)
                 _inkling2_attn_bwd_dkv_kernel[grid_kv](
                     query,
                     key,
@@ -996,11 +983,11 @@ class _FusedInkling2Attention(torch.autograd.Function):
                     COMPUTE_DV=need_dv,
                     EVEN_D=even_d,
                     INPUT_PRECISION=input_precision,
-                    BLOCK_M=block_m,
-                    BLOCK_N=block_n,
+                    BLOCK_M=dkv_bm,
+                    BLOCK_N=dkv_bn,
                     HEAD_DIM_PADDED=head_dim_padded,
-                    num_warps=num_warps,
-                    num_stages=num_stages,
+                    num_warps=dkv_warps,
+                    num_stages=dkv_stages,
                 )
 
         return (
@@ -1038,8 +1025,8 @@ def warm_inkling2_attention_kernels(
     dtype: torch.dtype,
     signatures: set[tuple[int, int, int, int, float]],
 ) -> None:
-    """Precompile forward and backward Triton attention kernels for every ``(heads, kv_heads, head_dim, extent, scaling)``
-    signature on ``device`` (both packed and padded, frozen and trainable sinks)."""
+    """Precompile forward and backward Triton attention kernels for every ``(heads, kv_heads, head_dim, extent,
+    scaling)`` signature on ``device`` (both packed and padded, frozen and trainable bias/sinks)."""
     if device.type != "cuda" or dtype not in _SUPPORTED_DTYPES or not uses_fused_inkling2_attention():
         return
     # Kernel compilation specializes only on (head_dim_padded, even_d, dtype), not heads/kv_heads/extent/scaling.
@@ -1068,7 +1055,7 @@ def warm_inkling2_attention_kernels(
         valid_mask = torch.ones((1, seq_len), device=device, dtype=torch.int8)
 
         for valid in (None, valid_mask):
-            for sink_grad in (False, True):
+            for bias_grad, sink_grad in ((True, False), (True, True), (False, False)):
                 q = torch.zeros((1, seq_len, heads, head_dim), device=device, dtype=dtype).transpose(1, 2)
                 k = torch.zeros((1, seq_len, kv_heads, head_dim), device=device, dtype=dtype).transpose(1, 2)
                 v = torch.zeros((1, seq_len, kv_heads, head_dim), device=device, dtype=dtype).transpose(1, 2)
@@ -1077,7 +1064,7 @@ def warm_inkling2_attention_kernels(
                 q.requires_grad_(True)
                 k.requires_grad_(True)
                 v.requires_grad_(True)
-                bias.requires_grad_(True)
+                bias.requires_grad_(bias_grad)
                 sinks.requires_grad_(sink_grad)
                 out = fused_inkling2_attention(q, k, v, bias, sinks, first, valid, kv_q_end, scaling)
                 out.sum().backward()
