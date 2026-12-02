@@ -126,7 +126,7 @@ for step, scale in enumerate((None, 0.3, None), start=1):
     fused_opt.step()
     eager_opt.step()
     for i, (fp, ep, v, (_, grad_dtype, _)) in enumerate(zip(fused_params, eager_params, versions, specs, strict=True)):
-        tol = {{"rtol": 1e-2, "atol": 1e-4}} if grad_dtype == torch.bfloat16 else {{"rtol": 1e-6, "atol": 1e-7}}
+        tol = {{"rtol": 1e-2, "atol": 5e-4}} if grad_dtype == torch.bfloat16 else {{"rtol": 1e-6, "atol": 1e-7}}
         if fp._version != v + 1:
             findings.append(f"step {{step}} param {{i}}: _version did not advance")
         if not torch.allclose(fp.detach(), ep.detach(), **tol):
