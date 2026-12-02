@@ -487,7 +487,7 @@ def pack_bfd_list_array(
     """Pack one ``list<int32>`` Arrow array via C99 BFD matching ``trl.data_utils._pack_bfd`` bit-for-bit."""
     if seq_length <= 0 or not isinstance(ids_array, pa.ListArray):
         return None
-    if ids_array.null_count != 0 or ids_array.value_type != pa.int32():
+    if ids_array.null_count != 0 or ids_array.type.value_type != pa.int32():
         return None
     values = ids_array.values
     if values.null_count != 0:
