@@ -25,6 +25,7 @@ from halo.models.attention.backend_setup import (
     ensure_cudnn_sdpa_off_on_affected_hopper,
     install_fa4_varlen_softcap_refusal,
     patch_sdpa_for_wide_heads,
+    patch_transformers_flash_posids_memo,
     patch_transformers_flash_unpad_memo,
     patch_transformers_flash_varlen_int_seqlen,
     patch_transformers_packed_sequence_probe,
@@ -184,10 +185,11 @@ def apply_family_patches(model_config, attn_implementation: str | None) -> str |
     # Else each forward's mask construction reads whether position_ids hold packed documents, for a mask flash ignores.
     if is_flash_attn_implementation(attn_implementation):
         patch_transformers_packed_sequence_probe()
-    # Else every attention layer of a padded batch re-derives the unpad set, a nonzero and a host read each, and
-    # again in the checkpoint recompute.
+    # Else every attention layer of a padded or packed batch re-derives its unpad/varlen bounds, a device sync each,
+    # and again in the checkpoint recompute.
     if is_flash_attn_implementation(attn_implementation):
         patch_transformers_flash_unpad_memo()
+        patch_transformers_flash_posids_memo()
     # Load recording for the native balancing buffer, the GC refusal, and the packed-document plumbing
     # its model forward lacks (it never passes position_ids down to attention or the CCA convs).
     if model_type_matches(model_config, "zaya"):
