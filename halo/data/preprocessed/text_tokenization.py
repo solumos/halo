@@ -76,23 +76,31 @@ def _fast_backend_tokenizer(tokenizer: Any) -> Any | None:
     if getattr(tokenizer, "split_special_tokens", False):
         return None
     backend = getattr(tokenizer, "backend_tokenizer", None)
-    if backend is None or type(tokenizer)._batch_encode_plus is not PreTrainedTokenizerFast._batch_encode_plus:
+    if backend is None:
         return None
+    # Transformers 5.x implements fast encoding in ``_encode_plus`` (4.x used ``_batch_encode_plus``).
+    for attr in ("_encode_plus", "_batch_encode_plus"):
+        base_fn = getattr(PreTrainedTokenizerFast, attr, None)
+        if base_fn is not None and getattr(type(tokenizer), attr, None) is not base_fn:
+            return None
     return backend
 
 
 @contextlib.contextmanager
 def _unpadded_untruncated(backend: Any | None):
-    """Disable padding and truncation on a Rust backend tokenizer for raw-text encoding, then restore both."""
+    """Disable padding, truncation, and special-token splitting on a Rust backend tokenizer, then restore."""
     if backend is None:
         yield
         return
     saved_padding = backend.padding
     saved_truncation = backend.truncation
+    saved_encode_special = getattr(backend, "encode_special_tokens", False)
     if saved_padding is not None:
         backend.no_padding()
     if saved_truncation is not None:
         backend.no_truncation()
+    if saved_encode_special:
+        backend.encode_special_tokens = False
     try:
         yield
     finally:
@@ -100,6 +108,8 @@ def _unpadded_untruncated(backend: Any | None):
             backend.enable_padding(**saved_padding)
         if saved_truncation is not None:
             backend.enable_truncation(**saved_truncation)
+        if saved_encode_special:
+            backend.encode_special_tokens = saved_encode_special
 
 
 def _extract_valid_texts(dataset: Dataset, text_field: str) -> pa.ChunkedArray | pa.Array:
