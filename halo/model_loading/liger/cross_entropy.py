@@ -11,7 +11,6 @@ import torch.nn as nn
 import torch.nn.functional as F
 import triton
 from liger_kernel.ops.cross_entropy import MAX_FUSED_SIZE, element_mul_kernel, liger_cross_entropy_kernel
-from liger_kernel.ops.utils import infer_device_arch, is_hip
 from liger_kernel.transformers import LigerCrossEntropyLoss
 from liger_kernel.transformers.functional import liger_fused_linear_cross_entropy
 from liger_kernel.transformers.model.loss_utils import LigerForCausalLMLoss, unpack_cross_entropy_result
@@ -29,14 +28,11 @@ _TORCH_CROSS_ENTROPY = F.cross_entropy
 
 
 @functools.cache
-def _is_blackwell() -> bool:
-    return infer_device_arch().startswith("blackwell")
-
-
-def _ce_num_warps(element_size: int) -> int:
-    if is_hip():
+def _ce_num_warps(device_index: int, element_size: int) -> int:
+    if getattr(torch.version, "hip", None) is not None:
         return 16
-    return 8 if (element_size == 2 and _is_blackwell()) else 32
+    is_blackwell = torch.cuda.get_device_capability(device_index)[0] >= 10
+    return 8 if (element_size == 2 and is_blackwell) else 32
 
 
 class _SyncFreeLigerCrossEntropy(torch.autograd.Function):
@@ -52,7 +48,7 @@ class _SyncFreeLigerCrossEntropy(torch.autograd.Function):
             target = target.contiguous()
         n_rows, vocab_size = logits.shape
         block_size = min(MAX_FUSED_SIZE, triton.next_power_of_2(vocab_size))
-        num_warps = _ce_num_warps(logits.element_size())
+        num_warps = _ce_num_warps(logits.device.index or 0, logits.element_size())
         loss_1d = torch.zeros(n_rows, dtype=torch.float32, device=logits.device)
         requires_grad = logits.requires_grad
 
