@@ -37,9 +37,9 @@ for act_dtype, w_dtype, atol, rtol in (
         bf, be = base.clone().requires_grad_(True), base.clone().requires_grad_(True)
         xf, xe = (bf[..., :hidden], be[..., :hidden]) if strided else (bf, be)
         wf = eager.weight.detach().clone().requires_grad_(True)
-        we = eager.weight.detach().clone().requires_grad_(True)
         eager_w = Mistral4RMSNorm(hidden, eps=1e-6).to(w_dtype)
-        eager_w.weight = torch.nn.Parameter(we)
+        with torch.no_grad():
+            eager_w.weight.copy_(eager.weight)
 
         yf = llama_rms_norm(xf, wf, 1e-6)
         ye = eager_w(xe)
@@ -52,7 +52,7 @@ for act_dtype, w_dtype, atol, rtol in (
             findings.append(f"norm fwd mismatch {{act_dtype}}/{{w_dtype}} strided={{strided}}")
         if not torch.allclose(bf.grad, be.grad, atol=atol, rtol=rtol):
             findings.append(f"norm dx mismatch {{act_dtype}}/{{w_dtype}} strided={{strided}}")
-        if not torch.allclose(wf.grad, we.grad, atol=atol, rtol=rtol):
+        if not torch.allclose(wf.grad, eager_w.weight.grad, atol=atol, rtol=rtol):
             findings.append(f"norm dw mismatch {{act_dtype}}/{{w_dtype}} strided={{strided}}")
 
     # Fused residual-add + Llama-RMSNorm: both grads, norm-only grad, and res-only grad.
@@ -62,9 +62,9 @@ for act_dtype, w_dtype, atol, rtol in (
         rf, re = r0.clone().requires_grad_(True), r0.clone().requires_grad_(True)
         df, de = d0.clone().requires_grad_(True), d0.clone().requires_grad_(True)
         wf = eager.weight.detach().clone().requires_grad_(True)
-        we = eager.weight.detach().clone().requires_grad_(True)
         eager_w = Mistral4RMSNorm(hidden, eps=1e-6).to(w_dtype)
-        eager_w.weight = torch.nn.Parameter(we)
+        with torch.no_grad():
+            eager_w.weight.copy_(eager.weight)
 
         res_f, norm_f = residual_add_llama_rms_norm(rf, df, wf, 1e-6)
         res_e = re + de
@@ -93,7 +93,7 @@ for act_dtype, w_dtype, atol, rtol in (
         if mode == "res_only":
             if wf.grad is not None:
                 findings.append(f"res_only unexpected dw {{act_dtype}}/{{w_dtype}}")
-        elif not torch.allclose(wf.grad, we.grad, atol=atol, rtol=rtol):
+        elif not torch.allclose(wf.grad, eager_w.weight.grad, atol=atol, rtol=rtol):
             findings.append(f"res dw mismatch {{act_dtype}}/{{w_dtype}} mode={{mode}}")
 
 print({_MARKER!r} + "|".join(findings))

@@ -363,11 +363,12 @@ def test_flce_chunk_mem_const_bounds_transient_logits(tokens, expected_const):
 
 def test_wrapper_lce_head_preserves_multimodal_signature_and_image_outputs():
     """Patching ``Mistral3ForConditionalGeneration`` keeps VLM args visible, is idempotent, and keeps image outputs."""
+    mistral4_spec = next(spec for spec in LIGER_FAMILY_SPECS if "mistral4" in spec.model_types)
     original_forward = Mistral3ForConditionalGeneration.forward
     try:
-        apply_wrapper_lce_head(WRAPPER_CAUSAL_LM_HEADS["mistral3"], LIGER_FAMILY_SPECS["mistral4"])
+        apply_wrapper_lce_head(WRAPPER_CAUSAL_LM_HEADS["mistral3"], mistral4_spec)
         patched = Mistral3ForConditionalGeneration.forward
-        apply_wrapper_lce_head(WRAPPER_CAUSAL_LM_HEADS["mistral3"], LIGER_FAMILY_SPECS["mistral4"])
+        apply_wrapper_lce_head(WRAPPER_CAUSAL_LM_HEADS["mistral3"], mistral4_spec)
         assert Mistral3ForConditionalGeneration.forward is patched
         params = inspect.signature(patched).parameters
         for expected in ("pixel_values", "image_sizes", "mm_encoder_outputs", "skip_logits"):

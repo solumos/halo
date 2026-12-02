@@ -101,6 +101,9 @@ specs = [
 base = [torch.randn(shape, generator=gen, dtype=torch.float32) for shape, _, _ in specs]
 fused_params = [CudaParameter(t.clone()) for t in base]
 eager_params = [nn.Parameter(t.clone()) for t in base]
+for fp, ep in zip(fused_params, eager_params, strict=True):
+    fp.grad_dtype = None
+    ep.grad_dtype = None
 
 def make_groups(params):
     return [
