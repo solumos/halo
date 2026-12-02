@@ -253,7 +253,7 @@ def _inkling2_attn_fwd_kernel(
         bias_inc_mask = q_in[:, None] & (d_inc >= 0) & (d_inc < extent)
         bias_ptrs = bias_base + offs_m[:, None].to(tl.int64) * stride_bq + d_inc.to(tl.int64)
         bias_inc = tl.load(bias_ptrs, mask=bias_inc_mask, other=0.0, eviction_policy="evict_first")
-        bias = tl.flip(bias_inc).to(tl.float32)
+        bias = tl.flip(bias_inc, dim=1).to(tl.float32)
 
         s_log2 = tl.where(valid_pair, (qk * scaling + bias) * _RCP_LN2, float("-inf"))
         m_ij = tl.maximum(m_i, tl.max(s_log2, axis=1))
@@ -496,7 +496,7 @@ def _inkling2_attn_bwd_dq_dbias_kernel(
         bias_inc_mask = q_in[:, None] & (d_inc >= 0) & (d_inc < extent)
         bias_ptrs = bias_base + offs_m[:, None].to(tl.int64) * stride_bq + d_inc.to(tl.int64)
         bias_inc = tl.load(bias_ptrs, mask=bias_inc_mask, other=0.0, eviction_policy="evict_first")
-        bias = tl.flip(bias_inc).to(tl.float32)
+        bias = tl.flip(bias_inc, dim=1).to(tl.float32)
 
         s_log2 = (qk * scaling + bias) * _RCP_LN2
         p = tl.math.exp2(tl.where(valid_pair, s_log2 - lse_log2[:, None], float("-inf")))
@@ -506,7 +506,7 @@ def _inkling2_attn_bwd_dq_dbias_kernel(
         if COMPUTE_DBIAS:
             # Flip in registers so stores run along ascending distance (+1 stride) with zero atomics and no memset.
             db_val = tl.where(valid_pair & (dist < extent), ds, 0.0).to(dbias_ptr.dtype.element_ty)
-            db_inc = tl.flip(db_val)
+            db_inc = tl.flip(db_val, dim=1)
             dbias_ptrs = dbias_base + offs_m[:, None].to(tl.int64) * stride_dbq + d_inc.to(tl.int64)
             tl.store(dbias_ptrs, db_inc, mask=bias_inc_mask, eviction_policy="evict_first")
         if COMPUTE_DQ:
@@ -669,7 +669,7 @@ def _inkling2_attn_bwd_dkv_kernel(
             bias_inc_mask = q_in[:, None] & (d_inc >= 0) & (d_inc < extent)
             bias_ptrs = bias_base + offs_m[:, None].to(tl.int64) * stride_bq + d_inc.to(tl.int64)
             bias_inc = tl.load(bias_ptrs, mask=bias_inc_mask, other=0.0, eviction_policy="evict_first")
-            bias = tl.flip(bias_inc).to(tl.float32)
+            bias = tl.flip(bias_inc, dim=1).to(tl.float32)
 
             s_log2 = (qk * scaling + bias) * _RCP_LN2
             p = tl.math.exp2(tl.where(valid_pair, s_log2 - lse_log2[:, None], float("-inf")))
