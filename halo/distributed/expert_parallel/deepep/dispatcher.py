@@ -6,6 +6,7 @@ import contextlib
 import logging
 import sys
 import weakref
+from collections.abc import Callable
 
 import torch
 import torch.nn as nn
@@ -237,19 +238,30 @@ class DeepEPDispatcher:
             self._live = True
 
     def combine(
-        self, x: torch.Tensor, topk_weights: torch.Tensor, handle: object, *, owner: nn.Module
+        self,
+        x: torch.Tensor,
+        topk_weights: torch.Tensor,
+        handle: object,
+        *,
+        owner: nn.Module,
+        post_combine: Callable[[torch.Tensor], torch.Tensor] | None = None,
     ) -> torch.Tensor:
         """Combine expert outputs back to their tokens' positions; the identity in no-op mode. Replayed under
-        ``owner`` in a recompute like :meth:`dispatch`, since the combine writes the same shared buffer."""
+        ``owner`` in a recompute like :meth:`dispatch`, since the combine writes the same shared buffer. When
+        ``post_combine`` (an identity-backward linear transform such as the ETP sum) is given, the replay slot caches
+        its result so recompute replays it without re-running the collective."""
         if self._noop:
-            return x
+            return post_combine(x) if post_combine is not None else x
         scope = active_recompute_scope()
         if scope is None:
-            return DeepEPCombineFunction.apply(x, topk_weights, handle, self)
+            combined = DeepEPCombineFunction.apply(x, topk_weights, handle, self)
+            return post_combine(combined) if post_combine is not None else combined
         slot = scope.slot(owner, "combine")
         if scope.is_recompute:
             return ReplayCombineFunction.apply(x, topk_weights, handle, self, slot["combined"])
         combined = DeepEPCombineFunction.apply(x, topk_weights, handle, self)
+        if post_combine is not None:
+            combined = post_combine(combined)
         slot["combined"] = combined.detach()
         return combined
 

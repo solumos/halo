@@ -16,6 +16,19 @@ from halo.hardware import current_device
 from halo.trainers.parallelism.ep_layers import require_ep_config
 
 
+def _same_process_group(group_a, group_b) -> bool:
+    """Whether two process groups span the exact same ranks (including both being the default world group)."""
+    if group_a is group_b:
+        return True
+    if not dist.is_initialized():
+        return False
+    if not isinstance(group_a, (dist.ProcessGroup, type(None))) or not isinstance(
+        group_b, (dist.ProcessGroup, type(None))
+    ):
+        return False
+    return dist.get_process_group_ranks(group_a) == dist.get_process_group_ranks(group_b)
+
+
 def require_l2(norm_type, path: str) -> None:
     """Every distributed clip sums squared L2 shard norms across ranks, so any other norm would come back silently
     wrong."""
@@ -167,6 +180,8 @@ class GradientClippingMixin:
             for name, shards in self._bucket_grad_shards(params).items()
         }
         total_norm_sq = norm_sq["other"]
+        ep_cfg = self._ep_config
+        ep_norm_reduced = False
         if self._device_mesh is not None:
             total_norm_sq = total_norm_sq + self._reduce_shard_norm_buckets(
                 norm_sq["tp1d"], norm_sq["tp2d"], norm_sq["dp"]
@@ -174,22 +189,35 @@ class GradientClippingMixin:
         elif self._fsdp_wrapped:
             # Off the first non-expert DTensor *parameter*, which exists in identical order on every rank
             # (unlike the first non-None grad); without one, the stage group, never a cross-stage reduce.
-            expert_ids = self._get_sharded_expert_param_ids()
-            sharded = next(
-                (
-                    p
-                    for p in self._top_level_model().parameters()
-                    if id(p) not in expert_ids and isinstance(p, DTensor)
-                ),
-                None,
-            )
-            group = self._pp_stage_group if sharded is None else self._fsdp_shard_group(sharded.device_mesh)
-            dist.all_reduce(norm_sq["fsdp_full"], op=dist.ReduceOp.SUM, group=group)
-            total_norm_sq = total_norm_sq + norm_sq["fsdp_full"]
+            model = self._top_level_model()
+            cached = getattr(self, "_fsdp_norm_group_cache", None)
+            if cached is not None and cached[0] is model:
+                group = cached[1]
+            else:
+                expert_ids = self._get_sharded_expert_param_ids()
+                sharded = next(
+                    (p for p in model.parameters() if id(p) not in expert_ids and isinstance(p, DTensor)),
+                    None,
+                )
+                group = self._pp_stage_group if sharded is None else self._fsdp_shard_group(sharded.device_mesh)
+                self._fsdp_norm_group_cache = (model, group)
+            if (
+                ep_cfg is not None
+                and ep_cfg.expert_tp_size <= 1
+                and ep_cfg.dispatch_ep_group is not None
+                and _same_process_group(group, ep_cfg.dispatch_ep_group)
+            ):
+                # Same rank set for FSDP shards and EP experts (e.g. single-node ep8): one collective instead of two.
+                combined_sq = norm_sq["fsdp_full"] + norm_sq["expert"]
+                dist.all_reduce(combined_sq, op=dist.ReduceOp.SUM, group=group)
+                total_norm_sq = total_norm_sq + combined_sq
+                ep_norm_reduced = True
+            else:
+                dist.all_reduce(norm_sq["fsdp_full"], op=dist.ReduceOp.SUM, group=group)
+                total_norm_sq = total_norm_sq + norm_sq["fsdp_full"]
 
         # The EP config holds the expert groups; a dense TP run has none and no expert bucket.
-        ep_cfg = self._ep_config
-        if ep_cfg is not None:
+        if ep_cfg is not None and not ep_norm_reduced:
             expert_norm_sq = norm_sq["expert"]
             if ep_cfg.expert_tp_size > 1 and ep_cfg.expert_tp_group is not None:
                 dist.all_reduce(expert_norm_sq, op=dist.ReduceOp.SUM, group=ep_cfg.expert_tp_group)

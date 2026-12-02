@@ -177,11 +177,11 @@ class GradientSyncMixin:
 
         if not ep_cfg.sweep_reduces_across_replicas:
             # One EP group, its router averaged by the in-backward hook: the combine already summed every rank's
-            # tokens, so the experts take only the divide, with no collective. Per-tensor div_, whose CUDA kernel
-            # multiplies by the reciprocal unlike _foreach_div_'s true divide, is the rounding single-group expert
-            # grads train with.
-            for grad in (param.grad for param in expert_params if param.grad is not None):
-                grad.div_(expert_divisor)
+            # tokens, so the experts take only the divide, with no collective. ``_foreach_mul_`` by the reciprocal
+            # matches per-tensor ``div_``'s CUDA reciprocal rounding (exact for power-of-2 divisors) in one launch.
+            expert_grads = [param.grad for param in expert_params if param.grad is not None]
+            if expert_grads:
+                torch._foreach_mul_(expert_grads, 1.0 / expert_divisor)
             return
 
         if replica_group is not None:

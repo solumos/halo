@@ -346,12 +346,22 @@ class EPMoELayerBase(
             )
 
         with self._perf("ep.combine"):
-            combined = self.dispatcher.combine(output, recv_topk_weights, handle, owner=self)
-
-        if self.expert_tp_size > 1:
-            # The partners' partial outputs summed in token space: exact because the combine is linear, and the
-            # identity backward is right because SumGradAcrossGroup reduces the input grad before the dispatch.
-            combined = SumAcrossGroup.apply(combined.clone(), self.expert_tp_group)
+            if self.expert_tp_size > 1 and isinstance(self.dispatcher, DeepEPDispatcher):
+                # The partners' partial outputs summed in token space: exact because the combine is linear, and the
+                # identity backward is right because SumGradAcrossGroup reduces the input grad before the dispatch.
+                # Passed as post_combine so GC recompute replays the summed tensor without a second all-reduce.
+                etp_group = self.expert_tp_group
+                combined = self.dispatcher.combine(
+                    output,
+                    recv_topk_weights,
+                    handle,
+                    owner=self,
+                    post_combine=lambda t: SumAcrossGroup.apply(t.clone(), etp_group),
+                )
+            else:
+                combined = self.dispatcher.combine(output, recv_topk_weights, handle, owner=self)
+                if self.expert_tp_size > 1:
+                    combined = SumAcrossGroup.apply(combined.clone(), self.expert_tp_group)
 
         return combined
 

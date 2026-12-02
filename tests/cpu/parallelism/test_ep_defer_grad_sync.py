@@ -397,5 +397,49 @@ def test_restore_time_zero_lr_step_does_not_run_the_sweep():
     assert calls == [1], "the first real step's sweep must still run exactly once"
 
 
+def test_single_group_ep_norm_coalesces_fsdp_and_expert_all_reduce():
+    """When FSDP and EP dispatch share one rank group (single-node ep8), their squared norms reduce in one
+    collective; when they span different groups (ep2), both collectives run."""
+    shared_group = object()
+    other_group = object()
+    expert = nn.Parameter(torch.zeros(2))
+    expert.grad = torch.tensor([3.0, 4.0])  # norm_sq = 25
+    non_expert = nn.Parameter(torch.zeros(2))
+    non_expert.grad = torch.tensor([1.0, 2.0])  # norm_sq = 5
+
+    for ep_group, expected_groups in ((shared_group, [shared_group]), (other_group, [shared_group, other_group])):
+        model = nn.Module()
+        model.expert = expert
+        model.non_expert = non_expert
+        host = SimpleNamespace(
+            _device_mesh=None,
+            _fsdp_wrapped=True,
+            _ep_config=SimpleNamespace(expert_tp_size=1, expert_tp_group=None, dispatch_ep_group=ep_group),
+            _pp_stage_group=shared_group,
+            _pp_chain_group=None,
+            _top_level_model=lambda m=model: m,
+            _get_sharded_expert_param_ids=lambda: {id(expert)},
+            _tp_sharded_plain_param_ids=lambda: set(),
+        )
+        host._bucket_grad_shards = lambda _params: {
+            "expert": [expert.grad],
+            "fsdp_full": [non_expert.grad],
+            "tp1d": [],
+            "tp2d": [],
+            "dp": [],
+            "other": [],
+        }
+        calls: list = []
+
+        def fake_all_reduce(tensor, op=None, group=None):
+            calls.append(group)
+            tensor.mul_(2.0)  # simulate 2 identical ranks
+
+        with patch("halo.trainers.parallelism.grad_clipping.dist.all_reduce", fake_all_reduce):
+            got = DistributedTrainerMixin._compute_global_grad_norm(host, list(model.parameters()))
+        assert calls == expected_groups
+        assert got.item() == pytest.approx((2.0 * (25.0 + 5.0)) ** 0.5, rel=1e-6)
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
