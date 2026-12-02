@@ -387,18 +387,17 @@ def test_the_backward_check_fails_without_the_permute_warm_up(monkeypatch, layou
     assert cold == {"MoEGatherPermute", "MoEWeightedUnpermute"}, cold
 
 
-def test_the_backward_check_fails_with_the_tokens_gradient_only(monkeypatch):
-    """GptOss's expert-bias gather takes the bias parameter as input, so the tokens' gradient never reaches it."""
+def test_the_backward_check_fails_with_the_tokens_gradient_only():
+    """Differentiating with respect to tokens alone skips expert weight/bias gradients, leaving weight-gradient
+    grouped_mm kernels cold."""
     layer = gemm_layer("gpt_oss", "ep2", "defaults")
-
-    def without_parameters(warmed):
-        warmed.expert_named_params = lambda: []
-        try:
-            _warm_up_launches(warmed)
-        finally:
-            del warmed.expert_named_params
-
-    assert _cold_backwards(monkeypatch, layer, without_parameters) == {"MoEExpertBiasGather"}
+    compute_kernels = _compute_gemm_kernels(layer)
+    layer.expert_named_params = lambda: []
+    try:
+        warm = _warm_up_launches(layer).kernels
+    finally:
+        del layer.expert_named_params
+    assert compute_kernels - warm, "dropping trainable expert parameters must leave weight-gradient GEMMs cold"
 
 
 def _adapters_off_warm_up_kernels(layer) -> set[tuple]:

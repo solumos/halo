@@ -171,7 +171,15 @@ class EPExpertComputeMixin:
                 if grouped:
                     self._warm_expert_gemm(device, dtype, hidden)
                     warm_route_sort_kernels(top_k, self.experts_per_rank, device)
-                    warm_permute_kernels(_WARMUP_TOKENS, hidden, top_k, device, dtype)
+                    warm_permute_kernels(
+                        _WARMUP_TOKENS,
+                        hidden,
+                        top_k,
+                        device,
+                        dtype,
+                        num_experts=self.experts_per_rank,
+                        with_bias=self._grouped_down_bias(dtype) is not None,
+                    )
                 if dispatched:
                     gate_up = torch.zeros((_WARMUP_TOKENS, width), device=device, dtype=dtype, requires_grad=True)
                     torch.autograd.grad(self._warm_expert_activation(gate_up).sum(), gate_up)
@@ -251,9 +259,24 @@ class EPExpertComputeMixin:
         with torch.amp.autocast("cuda", dtype=output_dtype):
             expert_out = self._grouped_expert_ffn(sorted_tokens, offs, sorted_expert_ids, output_dtype)
 
+        down_bias = self._grouped_down_bias(output_dtype)
+        if down_bias is not None:
+            return MoEWeightedUnpermute.apply(
+                expert_out.to(output_dtype).contiguous(),
+                sorted_weights.to(output_dtype),
+                sorted_token_idx,
+                inv_map,
+                down_bias,
+                sorted_expert_ids,
+                offs,
+            )
         return MoEWeightedUnpermute.apply(
             expert_out.to(output_dtype).contiguous(), sorted_weights.to(output_dtype), sorted_token_idx, inv_map
         )
+
+    def _grouped_down_bias(self, out_dtype: torch.dtype) -> torch.Tensor | None:
+        """Optional ``[E_local, H]`` down-projection bias fused into :class:`MoEWeightedUnpermute`."""
+        return None
 
     def _grouped_expert_ffn(
         self,
