@@ -26,26 +26,38 @@ def _rms_norm_fwd_kernel(
     BLOCK_H: tl.constexpr,
     LLAMA_CAST: tl.constexpr,
 ):
-    """Process ``BLOCK_M`` rows per CTA (8 for narrow QK-norms, 1 for hidden norms) in one HBM pass."""
+    """Single-pass forward: 1-D row path for hidden norms (``BLOCK_M == 1``) and 2-D multi-row tiling for narrow
+    QK-norms (``BLOCK_M > 1``)."""
     pid = tl.program_id(0).to(tl.int64)
-    rows = pid * BLOCK_M + tl.arange(0, BLOCK_M)
-    row_mask = rows < n_rows
     cols = tl.arange(0, BLOCK_H)
     col_mask = cols < hidden
-    mask = row_mask[:, None] & col_mask[None, :]
+    w = tl.load(w_ptr + cols, mask=col_mask, other=0.0)
 
+    if BLOCK_M == 1:
+        x_raw = tl.load(x_ptr + pid * hidden + cols, mask=col_mask, other=0.0)
+        x = x_raw.to(tl.float32)
+        rstd = tl.math.rsqrt(tl.sum(x * x, axis=0) / hidden + eps)
+        tl.store(rstd_ptr + pid, rstd)
+        normed = x * rstd
+        if LLAMA_CAST:
+            normed_cast = normed.to(x_raw.dtype)
+            y = (normed_cast.to(tl.float32) * w.to(tl.float32)).to(y_ptr.dtype.element_ty)
+        else:
+            y = (normed * w.to(tl.float32)).to(x_raw.dtype)
+        tl.store(y_ptr + pid * hidden + cols, y, mask=col_mask)
+        return
+
+    rows = pid * BLOCK_M + tl.arange(0, BLOCK_M)
+    row_mask = rows < n_rows
+    mask = row_mask[:, None] & col_mask[None, :]
     x_raw = tl.load(x_ptr + rows[:, None] * hidden + cols[None, :], mask=mask, other=0.0)
     x = x_raw.to(tl.float32)
-    var = tl.sum(x * x, axis=1) / hidden
-    rstd = tl.math.rsqrt(var + eps)
+    rstd = tl.math.rsqrt(tl.sum(x * x, axis=1) / hidden + eps)
     tl.store(rstd_ptr + rows, rstd, mask=row_mask)
-
     normed = x * rstd[:, None]
-    w = tl.load(w_ptr + cols, mask=col_mask, other=0.0)
     if LLAMA_CAST:
-        # Match ``weight * F.rms_norm(x, shape, None, eps)``: cast normed to x.dtype first, then promote with weight.
         normed_cast = normed.to(x_raw.dtype)
-        y = normed_cast.to(w.dtype) * w[None, :] if w.dtype == tl.float32 else normed_cast * w[None, :]
+        y = (normed_cast.to(tl.float32) * w[None, :].to(tl.float32)).to(y_ptr.dtype.element_ty)
     else:
         y = (normed * w[None, :].to(tl.float32)).to(x_raw.dtype)
     tl.store(y_ptr + rows[:, None] * hidden + cols[None, :], y, mask=mask)
@@ -62,6 +74,7 @@ def _rms_norm_bwd_kernel(
     n_rows,
     hidden,
     rows_per_cta,
+    BLOCK_M: tl.constexpr,
     BLOCK_H: tl.constexpr,
     LLAMA_CAST: tl.constexpr,
     COMPUTE_DX: tl.constexpr,
@@ -76,20 +89,39 @@ def _rms_norm_bwd_kernel(
 
     start_row = pid * rows_per_cta
     end_row = tl.minimum(start_row + rows_per_cta, n_rows)
-    for row in range(start_row, end_row):
-        x_raw = tl.load(x_ptr + row * hidden + cols, mask=col_mask, other=0.0)
-        dy_raw = tl.load(dy_ptr + row * hidden + cols, mask=col_mask, other=0.0)
-        rstd = tl.load(rstd_ptr + row)
-        x = x_raw.to(tl.float32)
-        dy = dy_raw.to(tl.float32)
-        if COMPUTE_DW:
-            normed = (x * rstd).to(x_raw.dtype).to(tl.float32) if LLAMA_CAST else (x * rstd)
-            dw_acc += dy * normed
-        if COMPUTE_DX:
-            m = dy * w
-            dot = tl.sum(m * x, axis=0)
-            dx = rstd * (m - x * (rstd * rstd * dot / hidden))
-            tl.store(dx_ptr + row * hidden + cols, dx.to(x_raw.dtype), mask=col_mask)
+    if BLOCK_M == 1:
+        for row in range(start_row, end_row):
+            x_raw = tl.load(x_ptr + row * hidden + cols, mask=col_mask, other=0.0)
+            dy_raw = tl.load(dy_ptr + row * hidden + cols, mask=col_mask, other=0.0)
+            rstd = tl.load(rstd_ptr + row)
+            x = x_raw.to(tl.float32)
+            dy = dy_raw.to(tl.float32)
+            if COMPUTE_DW:
+                normed = (x * rstd).to(x_raw.dtype).to(tl.float32) if LLAMA_CAST else (x * rstd)
+                dw_acc += dy * normed
+            if COMPUTE_DX:
+                m = dy * w
+                dot = tl.sum(m * x, axis=0)
+                dx = rstd * (m - x * (rstd * rstd * dot / hidden))
+                tl.store(dx_ptr + row * hidden + cols, dx.to(x_raw.dtype), mask=col_mask)
+    else:
+        for row_base in range(start_row, end_row, BLOCK_M):
+            rows = row_base + tl.arange(0, BLOCK_M)
+            row_mask = rows < end_row
+            mask = row_mask[:, None] & col_mask[None, :]
+            x_raw = tl.load(x_ptr + rows[:, None] * hidden + cols[None, :], mask=mask, other=0.0)
+            dy_raw = tl.load(dy_ptr + rows[:, None] * hidden + cols[None, :], mask=mask, other=0.0)
+            rstd = tl.load(rstd_ptr + rows, mask=row_mask, other=0.0)
+            x = x_raw.to(tl.float32)
+            dy = dy_raw.to(tl.float32)
+            if COMPUTE_DW:
+                normed = (x * rstd[:, None]).to(x_raw.dtype).to(tl.float32) if LLAMA_CAST else (x * rstd[:, None])
+                dw_acc += tl.sum(dy * normed, axis=0)
+            if COMPUTE_DX:
+                m = dy * w[None, :]
+                dot = tl.sum(m * x, axis=1)
+                dx = rstd[:, None] * (m - x * (rstd * rstd * dot / hidden)[:, None])
+                tl.store(dx_ptr + rows[:, None] * hidden + cols[None, :], dx.to(x_raw.dtype), mask=mask)
 
     if COMPUTE_DW:
         tl.store(dw_part_ptr + pid * hidden + cols, dw_acc, mask=col_mask)
@@ -102,7 +134,7 @@ def _sm_count(device_index: int) -> int:
 
 def _launch_shape(hidden: int) -> tuple[int, int, int]:
     block_h = max(32, triton.next_power_of_2(hidden))
-    block_m = 8 if block_h <= 256 else 1
+    block_m = 16 if block_h <= 256 else 1
     num_warps = 4 if block_h <= 1024 else 8
     return block_m, block_h, num_warps
 
@@ -156,9 +188,9 @@ class _FusedRMSNorm(torch.autograd.Function):
         dy2d = grad_out.reshape(n_rows, hidden)
         if not dy2d.is_contiguous():
             dy2d = dy2d.contiguous()
-        _, block_h, num_warps = _launch_shape(hidden)
+        block_m, block_h, num_warps = _launch_shape(hidden)
         sm_count = _sm_count(x2d.device.index or 0) if x2d.is_cuda else 1
-        rows_per_cta = max(1, triton.cdiv(n_rows, sm_count * 2))
+        rows_per_cta = max(block_m, triton.cdiv(n_rows, sm_count * 2))
         n_ctas = triton.cdiv(n_rows, rows_per_cta)
         dx = torch.empty_like(x2d) if compute_dx else x2d
         dw_part = torch.empty((n_ctas, hidden), device=x2d.device, dtype=torch.float32) if compute_dw else x2d
@@ -172,6 +204,7 @@ class _FusedRMSNorm(torch.autograd.Function):
             n_rows,
             hidden,
             rows_per_cta,
+            BLOCK_M=block_m,
             BLOCK_H=block_h,
             LLAMA_CAST=ctx.llama_cast,
             COMPUTE_DX=compute_dx,
