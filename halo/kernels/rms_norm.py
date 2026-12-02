@@ -1,6 +1,6 @@
-"""Single-pass Triton Llama-mode RMSNorm and fused residual-add RMSNorm kernels. Backward uses a fixed grid of
-persistent programs with partial-sum reduction (no atomics), so runs stay deterministic and one compile per
-``(act_dtype, weight_dtype, BLOCK_H)`` serves every sequence length and row stride."""
+"""Single-pass Triton Llama-mode RMSNorm and fused residual-add RMSNorm kernels. Forward and backward use fixed
+grids of persistent programs (loading the weight once per program, with atomic-free partial-sum reduction in
+backward), so runs stay deterministic and one compile per ``(act_dtype, weight_dtype, BLOCK_H)`` serves every shape."""
 
 from __future__ import annotations
 
@@ -13,7 +13,9 @@ from halo.env import env_flag
 
 _SUPPORTED_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 _MAX_HIDDEN_SIZE = 8192
-_BWD_MAX_PROGRAMS = 128
+_FWD_MAX_PROGRAMS = 512
+_BWD_MAX_PROGRAMS = 256
+_DW_REDUCE_BLOCK_C = 256
 
 
 def uses_triton_llama_rms_norm() -> bool:
@@ -27,6 +29,10 @@ def _num_warps(block_h: int) -> int:
     if block_h <= 1024:
         return 4
     return 8
+
+
+def _is_plain_tensor(tensor: torch.Tensor) -> bool:
+    return type(tensor.data) is torch.Tensor and not hasattr(tensor, "_local_tensor")
 
 
 def _as_strided_2d(x: torch.Tensor) -> tuple[torch.Tensor, int] | None:
@@ -47,10 +53,6 @@ def _as_strided_2d(x: torch.Tensor) -> tuple[torch.Tensor, int] | None:
     return x.as_strided((x.numel() // hidden, hidden), (row_stride, 1)), row_stride
 
 
-def _is_plain_tensor(tensor: torch.Tensor) -> bool:
-    return type(tensor.data) is torch.Tensor and not hasattr(tensor, "_local_tensor")
-
-
 def supports_triton_llama_rms_norm(x: torch.Tensor, weight: torch.Tensor | None) -> bool:
     """Whether ``(x, weight)`` can run on the single-pass Triton Llama-mode RMSNorm kernel."""
     if not uses_triton_llama_rms_norm() or weight is None:
@@ -64,37 +66,38 @@ def supports_triton_llama_rms_norm(x: torch.Tensor, weight: torch.Tensor | None)
     return 0 < x.shape[-1] <= _MAX_HIDDEN_SIZE and _as_strided_2d(x) is not None
 
 
-@triton.jit(do_not_specialize=["n_rows", "x_row_stride"])
+@triton.jit(do_not_specialize=["n_rows", "n_programs", "x_row_stride"])
 def _llama_rms_norm_fwd_kernel(
     x_ptr,
     w_ptr,
     y_ptr,
     rstd_ptr,
     n_rows,
+    n_programs,
     x_row_stride,
     hidden_size,
     eps,
     BLOCK_H: tl.constexpr,
 ):
-    row = tl.program_id(0).to(tl.int64)
-    if row >= n_rows:
-        return
+    pid = tl.program_id(0).to(tl.int64)
     cols = tl.arange(0, BLOCK_H)
     mask = cols < hidden_size
     x_dtype = x_ptr.dtype.element_ty
     y_dtype = y_ptr.dtype.element_ty
-
-    x = tl.load(x_ptr + row * x_row_stride + cols, mask=mask, other=0.0).to(tl.float32)
-    mean_sq = tl.sum(x * x, axis=0) / hidden_size
-    rstd = tl.math.rsqrt(mean_sq + eps)
-    tl.store(rstd_ptr + row, rstd)
+    inv_h = 1.0 / hidden_size
 
     w = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
-    normed = (x * rstd).to(x_dtype).to(tl.float32)
-    tl.store(y_ptr + row * hidden_size + cols, (normed * w).to(y_dtype), mask=mask)
+    row = pid
+    while row < n_rows:
+        x = tl.load(x_ptr + row * x_row_stride + cols, mask=mask, other=0.0).to(tl.float32)
+        rstd = tl.math.rsqrt(tl.sum(x * x, axis=0) * inv_h + eps)
+        tl.store(rstd_ptr + row, rstd)
+        normed = (x * rstd).to(x_dtype).to(tl.float32)
+        tl.store(y_ptr + row * hidden_size + cols, (normed * w).to(y_dtype), mask=mask)
+        row += n_programs
 
 
-@triton.jit(do_not_specialize=["n_rows"])
+@triton.jit(do_not_specialize=["n_rows", "n_programs"])
 def _residual_add_llama_rms_norm_fwd_kernel(
     res_ptr,
     delta_ptr,
@@ -103,32 +106,33 @@ def _residual_add_llama_rms_norm_fwd_kernel(
     norm_out_ptr,
     rstd_ptr,
     n_rows,
+    n_programs,
     hidden_size,
     eps,
     BLOCK_H: tl.constexpr,
 ):
-    row = tl.program_id(0).to(tl.int64)
-    if row >= n_rows:
-        return
+    pid = tl.program_id(0).to(tl.int64)
     cols = tl.arange(0, BLOCK_H)
     mask = cols < hidden_size
-    off = row * hidden_size + cols
     x_dtype = res_out_ptr.dtype.element_ty
     y_dtype = norm_out_ptr.dtype.element_ty
-
-    r = tl.load(res_ptr + off, mask=mask, other=0.0).to(tl.float32)
-    d = tl.load(delta_ptr + off, mask=mask, other=0.0).to(tl.float32)
-    res_val = (r + d).to(x_dtype)
-    tl.store(res_out_ptr + off, res_val, mask=mask)
-
-    x = res_val.to(tl.float32)
-    mean_sq = tl.sum(x * x, axis=0) / hidden_size
-    rstd = tl.math.rsqrt(mean_sq + eps)
-    tl.store(rstd_ptr + row, rstd)
+    inv_h = 1.0 / hidden_size
 
     w = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
-    normed = (x * rstd).to(x_dtype).to(tl.float32)
-    tl.store(norm_out_ptr + off, (normed * w).to(y_dtype), mask=mask)
+    row = pid
+    while row < n_rows:
+        off = row * hidden_size + cols
+        r = tl.load(res_ptr + off, mask=mask, other=0.0).to(tl.float32)
+        d = tl.load(delta_ptr + off, mask=mask, other=0.0).to(tl.float32)
+        res_val = (r + d).to(x_dtype)
+        tl.store(res_out_ptr + off, res_val, mask=mask)
+
+        x = res_val.to(tl.float32)
+        rstd = tl.math.rsqrt(tl.sum(x * x, axis=0) * inv_h + eps)
+        tl.store(rstd_ptr + row, rstd)
+        normed = (x * rstd).to(x_dtype).to(tl.float32)
+        tl.store(norm_out_ptr + off, (normed * w).to(y_dtype), mask=mask)
+        row += n_programs
 
 
 @triton.jit(do_not_specialize=["n_rows", "n_programs", "x_row_stride"])
@@ -179,6 +183,25 @@ def _llama_rms_norm_bwd_kernel(
         tl.store(dw_partial_ptr + pid * hidden_size + cols, dw_acc, mask=mask)
 
 
+@triton.jit(do_not_specialize=["n_partials", "hidden_size"])
+def _sum_dw_partial_kernel(
+    dw_partial_ptr,
+    dw_out_ptr,
+    n_partials,
+    hidden_size,
+    BLOCK_C: tl.constexpr,
+):
+    pid = tl.program_id(0).to(tl.int64)
+    cols = pid * BLOCK_C + tl.arange(0, BLOCK_C)
+    mask = cols < hidden_size
+    acc = tl.zeros((BLOCK_C,), dtype=tl.float32)
+    p = 0
+    while p < n_partials:
+        acc += tl.load(dw_partial_ptr + p * hidden_size + cols, mask=mask, other=0.0)
+        p += 1
+    tl.store(dw_out_ptr + cols, acc.to(dw_out_ptr.dtype.element_ty), mask=mask)
+
+
 def _run_backward(
     x_2d: torch.Tensor,
     x_row_stride: int,
@@ -216,7 +239,17 @@ def _run_backward(
         BLOCK_H=block_h,
         num_warps=_num_warps(block_h),
     )
-    dw = dw_partial.sum(dim=0).to(weight.dtype) if need_dw else None
+    if not need_dw:
+        return dx_2d, None
+    dw = torch.empty_like(weight)
+    _sum_dw_partial_kernel[(triton.cdiv(hidden, _DW_REDUCE_BLOCK_C),)](
+        dw_partial,
+        dw,
+        n_programs,
+        hidden,
+        BLOCK_C=_DW_REDUCE_BLOCK_C,
+        num_warps=4,
+    )
     return dx_2d, dw
 
 
@@ -236,12 +269,14 @@ class _LlamaRmsNorm(torch.autograd.Function):
         y_2d = torch.empty((n_rows, hidden), device=x.device, dtype=out_dtype)
         rstd = torch.empty((n_rows,), device=x.device, dtype=torch.float32)
         block_h = triton.next_power_of_2(hidden)
-        _llama_rms_norm_fwd_kernel[(n_rows,)](
+        n_programs = min(n_rows, _FWD_MAX_PROGRAMS)
+        _llama_rms_norm_fwd_kernel[(n_programs,)](
             x_2d,
             weight,
             y_2d,
             rstd,
             n_rows,
+            n_programs,
             row_stride,
             hidden,
             float(eps),
@@ -279,7 +314,8 @@ class _ResidualAddLlamaRmsNorm(torch.autograd.Function):
         norm_out = torch.empty(res_c.shape, device=res_c.device, dtype=out_dtype)
         rstd = torch.empty((n_rows,), device=res_c.device, dtype=torch.float32)
         block_h = triton.next_power_of_2(hidden)
-        _residual_add_llama_rms_norm_fwd_kernel[(n_rows,)](
+        n_programs = min(n_rows, _FWD_MAX_PROGRAMS)
+        _residual_add_llama_rms_norm_fwd_kernel[(n_programs,)](
             res_c.view(n_rows, hidden),
             delta_c.view(n_rows, hidden),
             weight,
@@ -287,6 +323,7 @@ class _ResidualAddLlamaRmsNorm(torch.autograd.Function):
             norm_out.view(n_rows, hidden),
             rstd,
             n_rows,
+            n_programs,
             hidden,
             float(eps),
             BLOCK_H=block_h,
