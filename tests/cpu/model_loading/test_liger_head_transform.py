@@ -2,6 +2,7 @@
 """Liger's fused loss trains the head transform each family declares on its ``HeadTransformSpec``, or refuses it.
 The kernel is Triton-only, so torch computes the same contraction here."""
 
+import inspect
 import types
 
 import pytest
@@ -10,12 +11,16 @@ from transformers import Cohere2Config, Cohere2ForCausalLM, NemotronHConfig, Nem
 from transformers.loss.loss_utils import ForCausalLMLoss
 from transformers.models.cohere2_moe import Cohere2MoeConfig, Cohere2MoeForCausalLM
 from transformers.models.glm4_moe_lite import Glm4MoeLiteConfig, Glm4MoeLiteForCausalLM
+from transformers.models.inkling2.modeling_inkling2 import Inkling2ForConditionalGeneration
+from transformers.models.inkling2_loop.modeling_inkling2_loop import Inkling2LoopForConditionalGeneration
 
 from halo.model_loading.liger import cross_entropy
 from halo.model_loading.liger.family_specs import LIGER_FAMILY_SPECS
 from halo.model_loading.liger.fused_modules import apply_fused_modules_to_model
+from halo.models.families.inkling2 import apply_inkling2_patches
 from halo.models.families.nemotron_h import apply_nemotron_h_patches
 from halo.models.head_transform import HeadTransform
+from tests.common.inkling2 import tiny_inkling2_config, tiny_inkling2_loop_config
 from tests.common.models import (
     TINY_ALTERNATING_SLIDING_CONFIG,
     TINY_COHERE2_MOE_CONFIG,
@@ -125,6 +130,49 @@ def test_nemotrons_unfused_logits_stay_in_the_dtype_its_head_returns(monkeypatch
     assert native.logits.dtype == unfused.logits.dtype == torch.float32
     assert torch.equal(unfused.logits, native.logits)
     assert uncast.logits.dtype == torch.bfloat16, "the cast is not what keeps them in fp32"
+
+
+@pytest.mark.parametrize(
+    ("model_type", "model_cls", "config_fn"),
+    [
+        ("inkling2", Inkling2ForConditionalGeneration, tiny_inkling2_config),
+        ("inkling2_loop", Inkling2LoopForConditionalGeneration, tiny_inkling2_loop_config),
+    ],
+)
+def test_inkling2_composite_flce_matches_unfused_and_keeps_pixel_values(model_type, model_cls, config_fn):
+    apply_inkling2_patches()
+    torch.manual_seed(0)
+    config = config_fn()
+    config.text_config._attn_implementation = "eager"
+    model = model_cls(config).train()
+    spec = next(spec for spec in LIGER_FAMILY_SPECS if model_type in spec.model_types)
+    assert spec.flce_default is True
+    apply_fused_modules_to_model(model, spec, {"fused_linear_cross_entropy": True})
+    assert "pixel_values" in inspect.signature(model.forward).parameters
+
+    vocab = config.text_config.unpadded_vocab_size
+    generator = torch.Generator().manual_seed(2)
+    input_ids = torch.randint(0, vocab, (2, 10), generator=generator)
+    labels = input_ids.clone()
+    labels[:, :3] = -100
+    num_items = (labels[:, 1:] != -100).sum()
+
+    model.lm_head.weight.requires_grad_(False)
+    model.zero_grad(set_to_none=True)
+    unfused = model(input_ids=input_ids, labels=labels, skip_logits=False, num_items_in_batch=num_items)
+    unfused.loss.backward()
+    unfused_grads = {n: p.grad.clone() for n, p in model.named_parameters() if p.grad is not None}
+
+    model.zero_grad(set_to_none=True)
+    fused = model(input_ids=input_ids, labels=labels, return_token_accuracy=True, num_items_in_batch=num_items)
+    assert fused.logits is None
+    assert fused.token_accuracy is not None
+    torch.testing.assert_close(fused.loss, unfused.loss, rtol=1e-5, atol=1e-6)
+    fused.loss.backward()
+    fused_grads = {n: p.grad.clone() for n, p in model.named_parameters() if p.grad is not None}
+    assert fused_grads.keys() == unfused_grads.keys()
+    for name in unfused_grads:
+        torch.testing.assert_close(fused_grads[name], unfused_grads[name], rtol=1e-4, atol=1e-5)
 
 
 if __name__ == "__main__":
