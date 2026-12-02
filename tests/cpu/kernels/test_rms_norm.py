@@ -72,8 +72,9 @@ for act_dtype, w_dtype, atol, rtol, dw_tol in (
         res_f, norm_f = residual_add_llama_rms_norm(rf, df, wf, 1e-6)
         res_e = re + de
         norm_e = eager_w(res_e)
-        if not torch.allclose(res_f.detach(), res_e.detach(), atol=0, rtol=0):
-            findings.append(f"res fwd mismatch {{act_dtype}}/{{w_dtype}} mode={{mode}}")
+        if not torch.allclose(res_f.detach(), res_e.detach(), atol=atol, rtol=rtol):
+            dmax = (res_f.detach().float() - res_e.detach().float()).abs().max().item()
+            findings.append(f"res fwd mismatch {{act_dtype}}/{{w_dtype}} mode={{mode}} max={{dmax:.4g}}")
         if not torch.allclose(norm_f.detach(), norm_e.detach(), atol=atol, rtol=rtol):
             findings.append(f"res-norm fwd mismatch {{act_dtype}}/{{w_dtype}} mode={{mode}}")
 

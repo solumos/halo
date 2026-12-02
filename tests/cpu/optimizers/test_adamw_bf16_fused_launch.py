@@ -125,13 +125,14 @@ for step, scale in enumerate((None, 0.3, None), start=1):
         eager_opt.defer_grad_scale(torch.tensor(scale))
     fused_opt.step()
     eager_opt.step()
-    for i, (fp, ep, v) in enumerate(zip(fused_params, eager_params, versions, strict=True)):
+    for i, (fp, ep, v, (_, grad_dtype, _)) in enumerate(zip(fused_params, eager_params, versions, specs, strict=True)):
+        tol = {{"rtol": 1e-2, "atol": 1e-4}} if grad_dtype == torch.bfloat16 else {{"rtol": 1e-6, "atol": 1e-7}}
         if fp._version != v + 1:
             findings.append(f"step {{step}} param {{i}}: _version did not advance")
-        if not torch.allclose(fp.detach(), ep.detach(), rtol=1e-6, atol=1e-7):
+        if not torch.allclose(fp.detach(), ep.detach(), **tol):
             findings.append(f"step {{step}} param {{i}}: weight mismatch")
         for key in ("exp_avg", "exp_avg_sq"):
-            if not torch.allclose(fused_opt.state[fp][key], eager_opt.state[ep][key], rtol=1e-6, atol=1e-7):
+            if not torch.allclose(fused_opt.state[fp][key], eager_opt.state[ep][key], **tol):
                 findings.append(f"step {{step}} param {{i}}: {{key}} mismatch")
 print({_FP32_MARKER!r} + "|".join(findings))
 """

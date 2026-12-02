@@ -178,10 +178,11 @@ def _per_parameter_fp32_kernel(
     offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     mask = offsets < n_elements
 
-    grad = tl.load(grad_ptr + offsets, mask=mask).to(tl.float32)
+    grad_raw = tl.load(grad_ptr + offsets, mask=mask)
+    grad = grad_raw.to(tl.float32)
     if HAS_GRAD_SCALE:
-        scale = tl.load(grad_scale_ptr).to(tl.float32)
-        grad = grad * scale
+        scale = tl.load(grad_scale_ptr).to(grad_ptr.dtype.element_ty).to(tl.float32)
+        grad = (grad * scale).to(grad_raw.dtype).to(tl.float32)
 
     ea = tl.load(ea_ptr + offsets, mask=mask)
     ea = tl.fma(one_minus_beta1, grad, beta1 * ea)
