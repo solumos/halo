@@ -43,14 +43,28 @@ FA4_BWD_PACK_GQA_ENV = "FLASH_ATTENTION_BWD_PACK_GQA"
 _FA4_VARLEN_SOFTCAP_ATTR = "_halo_fa4_varlen_softcap_refusal"
 # On the padding mask, as ``(version, set)``.
 _UNPAD_MEMO_ATTR = "_halo_unpad_data"
+# On ``position_ids`` and 0-dim ``max_seqlen`` tensors, keyed on ``_version``.
+_PACKED_SEQ_MEMO_ATTR = "_halo_is_packed_sequence"
+_POSIDS_VARLEN_MEMO_ATTR = "_halo_posids_varlen"
+_INT_SEQLEN_MEMO_ATTR = "_halo_int_seqlen_val"
 CUDNN_SDPA_HOPPER_ISSUE = "pytorch/pytorch#196678"
 # The cuDNN whose SM90 SDPA backward is fixed, as ``torch.backends.cudnn.version()`` spells 9.26.0.
 CUDNN_SDPA_HOPPER_FIXED_VERSION = 92600
 
 
+def _cached_int_scalar(tensor: torch.Tensor) -> int:
+    if tensor.is_inference():
+        return int(tensor)
+    memo = getattr(tensor, _INT_SEQLEN_MEMO_ATTR, None)
+    if memo is None or memo[0] != tensor._version:
+        memo = (tensor._version, int(tensor))
+        setattr(tensor, _INT_SEQLEN_MEMO_ATTR, memo)
+    return memo[1]
+
+
 def patch_transformers_flash_varlen_int_seqlen() -> None:
-    """Pass varlen ``max_seqlen_{q,k}`` as python ints. FA4 compiles its head_dim-256 varlen kernels one way for a
-    host-int bound and another for a tensor one; the warm-up warms the int variant, at one ``.item()`` per call."""
+    """Pass varlen ``max_seqlen_{q,k}`` as python ints, caching the host read on each 0-dim tensor's version so repeated
+    layers and checkpoint recompute sync at most once per step."""
     fn = flash_utils._process_flash_attention_kwargs
     if getattr(fn, "_halo_int_seqlen", False):
         return
@@ -61,17 +75,71 @@ def patch_transformers_flash_varlen_int_seqlen() -> None:
         mq = flash_kwargs.get("max_seqlen_q")
         mk = flash_kwargs.get("max_seqlen_k")
         if torch.is_tensor(mq):
-            flash_kwargs["max_seqlen_q"] = int(mq)
+            flash_kwargs["max_seqlen_q"] = _cached_int_scalar(mq)
             # transformers aliases max_seqlen_k to the same tensor to save a sync; keep the alias.
             if mk is mq:
                 flash_kwargs["max_seqlen_k"] = flash_kwargs["max_seqlen_q"]
                 return flash_kwargs
         if torch.is_tensor(mk):
-            flash_kwargs["max_seqlen_k"] = int(mk)
+            flash_kwargs["max_seqlen_k"] = _cached_int_scalar(mk)
         return flash_kwargs
 
     wrapped._halo_int_seqlen = True
     flash_utils._process_flash_attention_kwargs = wrapped
+
+
+def patch_transformers_flash_posids_memo() -> None:
+    """Memoize ``_is_packed_sequence`` and ``prepare_fa_kwargs_from_position_ids`` on ``position_ids`` (keyed on
+    ``_version``) so every attention layer and checkpoint recompute avoid per-layer device syncs."""
+    is_packed_fn = flash_utils._is_packed_sequence
+    prepare_fn = flash_utils.prepare_fa_kwargs_from_position_ids
+    if getattr(is_packed_fn, "_halo_posids_memo", False) and getattr(prepare_fn, "_halo_posids_memo", False):
+        return
+    if "_is_packed_sequence" not in flash_utils._flash_attention_forward.__code__.co_names:
+        raise RuntimeError(
+            "transformers' _flash_attention_forward no longer reads the module-level _is_packed_sequence, "
+            "so patch_transformers_flash_posids_memo cannot reach it."
+        )
+    if "prepare_fa_kwargs_from_position_ids" not in flash_utils._prepare_from_posids.__code__.co_names:
+        raise RuntimeError(
+            "transformers' _prepare_from_posids no longer calls the module-level prepare_fa_kwargs_from_position_ids, "
+            "so patch_transformers_flash_posids_memo cannot reach it."
+        )
+
+    if not getattr(is_packed_fn, "_halo_posids_memo", False):
+
+        @torch.compiler.disable
+        @functools.wraps(is_packed_fn)
+        def memoized_is_packed(position_ids, batch_size):
+            if position_ids is None or batch_size != 1 or position_ids.shape[-1] == 1:
+                return False
+            if position_ids.is_inference():
+                return is_packed_fn(position_ids, batch_size)
+            key = (position_ids._version, batch_size)
+            memo = getattr(position_ids, _PACKED_SEQ_MEMO_ATTR, None)
+            if memo is None or memo[0] != key:
+                memo = (key, bool(is_packed_fn(position_ids, batch_size)))
+                setattr(position_ids, _PACKED_SEQ_MEMO_ATTR, memo)
+            return memo[1]
+
+        memoized_is_packed._halo_posids_memo = True
+        flash_utils._is_packed_sequence = memoized_is_packed
+
+    if not getattr(prepare_fn, "_halo_posids_memo", False):
+
+        @torch.compiler.disable
+        @functools.wraps(prepare_fn)
+        def memoized_prepare(position_ids):
+            if position_ids.is_inference():
+                return prepare_fn(position_ids)
+            memo = getattr(position_ids, _POSIDS_VARLEN_MEMO_ATTR, None)
+            if memo is None or memo[0] != position_ids._version:
+                memo = (position_ids._version, prepare_fn(position_ids))
+                setattr(position_ids, _POSIDS_VARLEN_MEMO_ATTR, memo)
+            return memo[1]
+
+        memoized_prepare._halo_posids_memo = True
+        flash_utils.prepare_fa_kwargs_from_position_ids = memoized_prepare
 
 
 def patch_transformers_flash_unpad_memo() -> None:
