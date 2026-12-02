@@ -20,13 +20,11 @@ _PROJECTION_FN_BWD_MAX_SPLITS = 8
 _MIN_DOT_LANES = 16
 # Elements of one Sinkhorn program's matrices.
 _SINKHORN_TILE = 512
-# Elements of a stream program's ``[N, N, columns]`` products. ``_mix_bwd_kernel`` stays on one warp with a narrower
-# column tile so its 3-D ``[N, N, columns]`` accumulator avoids register spills; the lighter 2-D stream kernels run at
-# four warps for higher SM occupancy.
+# Elements of a stream program's ``[N, N, columns]`` products. Each token's lanes and columns sit in one program, so the
+# reductions over them need no atomic, on one warp as the products cross lanes on every pass: a mix backward on four
+# takes four times as long, through shared memory.
 _STREAM_TILE = 4096
-_STREAM_WARPS = 4
-_MIX_BWD_MAX_COLUMNS = 64
-_MIX_BWD_WARPS = 1
+_STREAM_WARPS = 1
 # A batch of ``[N, N]`` matrices: axis 1 sums a column's rows, axis 2 a row's columns.
 _COLUMN_SUM = tl.constexpr(1)
 _ROW_SUM = tl.constexpr(2)
@@ -383,18 +381,15 @@ def _lane_product(lanes, columns):
     return tl.sum(lanes[:, :, None] * columns[None, :, :], axis=1)
 
 
-def _stream_launch(stream: torch.Tensor, *, mix_bwd: bool = False) -> tuple[tuple[int], dict]:
+def _stream_launch(stream: torch.Tensor) -> tuple[tuple[int], dict]:
     n, width = stream.shape[-2:]
     n_pad = triton.next_power_of_2(n)
     grid = (stream.numel() // (n * width),)
-    columns = _STREAM_TILE // (n_pad * n_pad)
-    if mix_bwd:
-        columns = min(columns, _MIX_BWD_MAX_COLUMNS)
     return grid, {
         "N": n,
         "N_PAD": n_pad,
-        "COLUMNS": columns,
-        "num_warps": _MIX_BWD_WARPS if mix_bwd else _STREAM_WARPS,
+        "COLUMNS": _STREAM_TILE // (n_pad * n_pad),
+        "num_warps": _STREAM_WARPS,
     }
 
 
@@ -557,7 +552,7 @@ class _StreamMix(torch.autograd.Function):
     @once_differentiable
     def backward(ctx, grad_out: torch.Tensor):
         block, residual, post, comb = ctx.saved_tensors
-        grid, tile = _stream_launch(residual, mix_bwd=True)
+        grid, tile = _stream_launch(residual)
         grads = _empty_grads(block, residual, post, comb)
         _mix_bwd_kernel[grid](grad_out.contiguous(), block, residual, post, comb, *grads, residual.shape[-1], **tile)
         return _requested(ctx, grads)
