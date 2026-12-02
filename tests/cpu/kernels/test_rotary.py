@@ -9,6 +9,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from liger_kernel.transformers import rope as liger_rope_mod
 from transformers.models.glm4_moe_lite import modeling_glm4_moe_lite
 from transformers.models.mistral4 import modeling_mistral4
 from transformers.models.muse_glimmer import modeling_muse_glimmer
@@ -21,6 +22,7 @@ from halo.kernels.rotary import (
     fused_rotary_pos_emb_single,
     supports_fused_rotary,
 )
+from halo.model_loading.liger.fused_modules import patch_liger_rope
 from halo.models.attention.rotary import apply_fused_rotary_patches
 from tests.common.repo import probe_findings
 
@@ -198,6 +200,19 @@ def test_apply_fused_rotary_patches_installs_interleaved_and_muse_families():
         modeling_muse_spark.apply_rotary_pos_emb = orig[4]
         modeling_muse_glimmer.apply_rotary_pos_emb = orig[5]
         modeling_step3p7.apply_rotary_pos_emb = orig[6]
+
+
+def test_patch_liger_rope_keeps_function_identity():
+    orig_apply = liger_rope_mod.liger_rotary_pos_emb
+    orig_fn = liger_rope_mod.LigerRopeFunction
+    try:
+        patch_liger_rope()
+        assert liger_rope_mod.liger_rotary_pos_emb is orig_apply
+        patched_fn = liger_rope_mod.LigerRopeFunction
+        patch_liger_rope()
+        assert liger_rope_mod.LigerRopeFunction is patched_fn
+    finally:
+        liger_rope_mod.LigerRopeFunction = orig_fn
 
 
 def test_fused_rotary_matches_upstream_interpreted():

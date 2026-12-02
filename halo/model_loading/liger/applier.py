@@ -23,6 +23,7 @@ from halo.model_loading.liger.fused_modules import (
     apply_fused_modules,
     apply_fused_modules_to_model,
     patch_liger_rms_norm,
+    patch_liger_rope,
 )
 from halo.model_loading.liger.upstream_outputs import ensure_folded_output_classes
 from halo.model_loading.remote_code import register_remote_class_hook
@@ -140,6 +141,8 @@ class LigerApplier:
             patch_liger_fused_linear_cross_entropy()
         if flags.get("rms_norm"):
             patch_liger_rms_norm()
+        if flags.get("rope"):
+            patch_liger_rope()
 
         if model is not None:
             apply_fused_modules_to_model(model, spec, flags)

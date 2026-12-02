@@ -11,10 +11,12 @@ import torch.nn as nn
 from fla.modules import FusedRMSNormGated
 from liger_kernel.transformers import LigerRMSNorm
 from liger_kernel.transformers import rms_norm as liger_rms_norm_mod
+from liger_kernel.transformers import rope as liger_rope_mod
 from liger_kernel.transformers.rope import liger_rotary_pos_emb
 
 from halo.kernels.fused_glu import resolve_fused_glu_mul
 from halo.kernels.rms_norm import fused_rms_norm, is_narrow_rms_norm, supports_fused_rms_norm
+from halo.kernels.rotary import fused_rotary_pos_emb, supports_fused_rotary_pair
 from halo.model_loading.liger.cross_entropy import build_lce_forward
 from halo.model_loading.liger.family_specs import LigerFamilySpec
 from halo.models.gradient_checkpointing import patch_layer_forward
@@ -77,13 +79,14 @@ def _norm_epsilon(module: nn.Module) -> float:
     return eps
 
 
-# Captured before any patch so the fallback below cannot recurse.
+# Captured before any patch so the fallbacks below cannot recurse.
 _UPSTREAM_LIGER_RMS_NORM_FN = liger_rms_norm_mod.LigerRMSNormFunction
+_UPSTREAM_LIGER_ROPE_FN = liger_rope_mod.LigerRopeFunction
 
 
 class _FusedLigerRMSNormDispatch:
-    """Drop-in ``LigerRMSNormFunction`` routing plain CUDA calls (``offset=0`` llama/gemma and ``offset=1`` gemma)
-    through our faster 1-D/2-D single-pass Triton RMSNorm or ``F.rms_norm``, leaving ``LigerRMSNorm.forward`` intact."""
+    """Drop-in ``LigerRMSNormFunction`` routing plain CUDA calls (``offset=0``/``1`` llama/gemma) through our faster
+    1-D/2-D single-pass Triton RMSNorm or ``F.rms_norm``, leaving ``LigerRMSNorm.forward`` intact."""
 
     @staticmethod
     def apply(
@@ -95,15 +98,20 @@ class _FusedLigerRMSNormDispatch:
         in_place: bool = True,
         row_mode=None,
     ) -> torch.Tensor:
-        if row_mode is None and supports_fused_rms_norm(hidden_states, weight):
-            if casting_mode == "gemma" and offset == 0.0:
-                if weight.dtype == hidden_states.dtype and not is_narrow_rms_norm(hidden_states):
-                    return torch.nn.functional.rms_norm(hidden_states, (hidden_states.shape[-1],), weight, eps)
-                return fused_rms_norm(hidden_states, weight, eps, casting_mode="gemma", offset=0.0)
-            if casting_mode == "llama" and offset == 0.0:
-                return fused_rms_norm(hidden_states, weight, eps, casting_mode="llama", offset=0.0)
-            if casting_mode == "gemma" and offset == 1.0:
-                return fused_rms_norm(hidden_states, weight, eps, casting_mode="gemma", offset=1.0)
+        if (
+            row_mode is None
+            and casting_mode in ("llama", "gemma")
+            and offset in (0.0, 1.0)
+            and supports_fused_rms_norm(hidden_states, weight)
+        ):
+            if (
+                casting_mode == "gemma"
+                and offset == 0.0
+                and weight.dtype == hidden_states.dtype
+                and not is_narrow_rms_norm(hidden_states)
+            ):
+                return torch.nn.functional.rms_norm(hidden_states, (hidden_states.shape[-1],), weight, eps)
+            return fused_rms_norm(hidden_states, weight, eps, casting_mode=casting_mode, offset=offset)
         return _UPSTREAM_LIGER_RMS_NORM_FN.apply(hidden_states, weight, eps, offset, casting_mode, in_place, row_mode)
 
 
@@ -111,6 +119,40 @@ def patch_liger_rms_norm() -> None:
     """Route ``LigerRMSNorm.forward`` through :class:`_FusedLigerRMSNormDispatch` while keeping
     ``LigerRMSNorm.forward`` identity intact. Idempotent."""
     liger_rms_norm_mod.LigerRMSNormFunction = _FusedLigerRMSNormDispatch
+
+
+class _FusedLigerRopeDispatch:
+    """Drop-in ``LigerRopeFunction`` routing BSHD-layout full-width CUDA Q/K pairs through our BSHD-preserving
+    single-launch Triton RoPE (avoiding BSHD→BHSD→BSHD transpose copies around FlashAttention) while keeping
+    already-BHSD inputs on upstream in-place Liger RoPE."""
+
+    @staticmethod
+    def apply(
+        q: torch.Tensor,
+        k: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        position_ids: torch.Tensor | None = None,
+        unsqueeze_dim: int = 1,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if (
+            position_ids is None
+            and supports_fused_rotary_pair(q, k, cos, sin, unsqueeze_dim)
+            and cos.shape[-1] == q.shape[-1]
+            and (
+                unsqueeze_dim == 2
+                or (q.shape[1] > 1 and q.shape[2] > 1 and q.stride(1) < q.stride(2))
+                or (k.shape[1] > 1 and k.shape[2] > 1 and k.stride(1) < k.stride(2))
+            )
+        ):
+            return fused_rotary_pos_emb(q, k, cos, sin, unsqueeze_dim=unsqueeze_dim)
+        return _UPSTREAM_LIGER_ROPE_FN.apply(q, k, cos, sin, position_ids, unsqueeze_dim)
+
+
+def patch_liger_rope() -> None:
+    """Route ``liger_rotary_pos_emb`` through :class:`_FusedLigerRopeDispatch` while keeping
+    ``liger_rotary_pos_emb`` identity intact. Idempotent."""
+    liger_rope_mod.LigerRopeFunction = _FusedLigerRopeDispatch
 
 
 def native_rms_norm_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:

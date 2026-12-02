@@ -10,7 +10,6 @@ import triton.language as tl
 
 _MAX_ROTARY_DIM = 512
 _MAX_HEAD_DIM = 1024
-_HEADS_PER_CTA = 4
 _TRITON_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 
 
@@ -53,8 +52,8 @@ def _rotary_qk_kernel(
     INTERLEAVED_IN: tl.constexpr,
     IS_BWD: tl.constexpr,
 ):
-    """Applies forward or backward ``rotate_half`` (split-half or interleaved-in de-interleaving) over
-    ``[0, 2*rotary_half)`` and copies ``[2*rotary_half, head_dim)`` in one pass across ``HEADS_PER_CTA`` heads."""
+    """Applies forward or backward ``rotate_half`` (split-half or coalesced interleaved-in) over
+    ``[0, 2*rotary_half)`` and copies ``[2*rotary_half, head_dim)`` in one 2-D head-tiled pass."""
     bs = tl.program_id(0).to(tl.int64)
     pid_h = tl.program_id(1)
     b = bs // seq_len
@@ -94,35 +93,51 @@ def _rotary_qk_kernel(
         in_sh = k_sh
         out_sh = ok_sh
 
-    for h_off in tl.static_range(HEADS_PER_CTA):
-        h = h_base + h_off
-        if h < h_lim:
-            row_in = in_base + h * in_sh
-            row_out = out_base + h * out_sh
-            if INTERLEAVED_IN and (not IS_BWD):
-                x1 = tl.load(in_ptr + row_in + 2 * half_cols, mask=half_mask, other=0.0).to(tl.float32)
-                x2 = tl.load(in_ptr + row_in + 2 * half_cols + 1, mask=half_mask, other=0.0).to(tl.float32)
-            else:
-                x1 = tl.load(in_ptr + row_in + half_cols, mask=half_mask, other=0.0).to(tl.float32)
-                x2 = tl.load(in_ptr + row_in + rotary_half + half_cols, mask=half_mask, other=0.0).to(tl.float32)
-            if IS_BWD:
-                y1 = x1 * cos1 + x2 * sin2
-                y2 = x2 * cos2 - x1 * sin1
-            else:
-                y1 = x1 * cos1 - x2 * sin1
-                y2 = x2 * cos2 + x1 * sin2
-            if INTERLEAVED_IN and IS_BWD:
-                tl.store(out_ptr + row_out + 2 * half_cols, y1.to(out_ptr.dtype.element_ty), mask=half_mask)
-                tl.store(out_ptr + row_out + 2 * half_cols + 1, y2.to(out_ptr.dtype.element_ty), mask=half_mask)
-            else:
-                tl.store(out_ptr + row_out + half_cols, y1.to(out_ptr.dtype.element_ty), mask=half_mask)
-                tl.store(out_ptr + row_out + rotary_half + half_cols, y2.to(out_ptr.dtype.element_ty), mask=half_mask)
-            if HAS_PASS:
-                rot_dim = 2 * rotary_half
-                pass_cols = tl.arange(0, BLOCK_PASS)
-                pass_mask = pass_cols < pass_dim
-                xp = tl.load(in_ptr + row_in + rot_dim + pass_cols, mask=pass_mask, other=0.0)
-                tl.store(out_ptr + row_out + rot_dim + pass_cols, xp.to(out_ptr.dtype.element_ty), mask=pass_mask)
+    heads = h_base + tl.arange(0, HEADS_PER_CTA)
+    h_mask = heads < h_lim
+    rows_in = in_base + heads[:, None] * in_sh
+    rows_out = out_base + heads[:, None] * out_sh
+    half_mask_2d = h_mask[:, None] & half_mask[None, :]
+
+    if INTERLEAVED_IN and (not IS_BWD):
+        rot_cols = tl.arange(0, 2 * BLOCK_HALF)
+        rot_mask_2d = h_mask[:, None] & (rot_cols < 2 * rotary_half)[None, :]
+        x_pair = tl.load(in_ptr + rows_in + rot_cols[None, :], mask=rot_mask_2d, other=0.0).to(tl.float32)
+        x1, x2 = tl.split(tl.reshape(x_pair, (HEADS_PER_CTA, BLOCK_HALF, 2)))
+    else:
+        x1 = tl.load(in_ptr + rows_in + half_cols[None, :], mask=half_mask_2d, other=0.0).to(tl.float32)
+        x2 = tl.load(in_ptr + rows_in + rotary_half + half_cols[None, :], mask=half_mask_2d, other=0.0).to(tl.float32)
+
+    if IS_BWD:
+        y1 = x1 * cos1[None, :] + x2 * sin2[None, :]
+        y2 = x2 * cos2[None, :] - x1 * sin1[None, :]
+    else:
+        y1 = x1 * cos1[None, :] - x2 * sin1[None, :]
+        y2 = x2 * cos2[None, :] + x1 * sin2[None, :]
+
+    if INTERLEAVED_IN and IS_BWD:
+        rot_cols = tl.arange(0, 2 * BLOCK_HALF)
+        rot_mask_2d = h_mask[:, None] & (rot_cols < 2 * rotary_half)[None, :]
+        y_pair = tl.reshape(tl.join(y1, y2), (HEADS_PER_CTA, 2 * BLOCK_HALF))
+        tl.store(out_ptr + rows_out + rot_cols[None, :], y_pair.to(out_ptr.dtype.element_ty), mask=rot_mask_2d)
+    else:
+        tl.store(out_ptr + rows_out + half_cols[None, :], y1.to(out_ptr.dtype.element_ty), mask=half_mask_2d)
+        tl.store(
+            out_ptr + rows_out + rotary_half + half_cols[None, :],
+            y2.to(out_ptr.dtype.element_ty),
+            mask=half_mask_2d,
+        )
+
+    if HAS_PASS:
+        rot_dim = 2 * rotary_half
+        pass_cols = tl.arange(0, BLOCK_PASS)
+        pass_mask_2d = h_mask[:, None] & (pass_cols < pass_dim)[None, :]
+        xp = tl.load(in_ptr + rows_in + rot_dim + pass_cols[None, :], mask=pass_mask_2d, other=0.0)
+        tl.store(
+            out_ptr + rows_out + rot_dim + pass_cols[None, :],
+            xp.to(out_ptr.dtype.element_ty),
+            mask=pass_mask_2d,
+        )
 
 
 def _rotate_half_eager(x: torch.Tensor) -> torch.Tensor:
@@ -183,14 +198,16 @@ def _launch_rotary(
     has_pass = pass_dim > 0
     block_half = max(16, triton.next_power_of_2(rotary_half))
     block_pass = max(16, triton.next_power_of_2(pass_dim)) if has_pass else 16
-    num_warps = 4 if max(block_half, block_pass) <= 256 else 8
+    tile_cols = max(block_half, block_pass)
+    heads_per_cta = 4 if tile_cols <= 128 else 2
+    num_warps = 4 if heads_per_cta * tile_cols <= 512 else 8
 
     out_q = _alloc_matching_4d(q, out_q_dtype)
-    q_blocks = triton.cdiv(h_q, _HEADS_PER_CTA)
+    q_blocks = triton.cdiv(h_q, heads_per_cta)
     if k is not None:
         h_k = k.shape[1]
         out_k = _alloc_matching_4d(k, out_k_dtype)
-        k_blocks = triton.cdiv(h_k, _HEADS_PER_CTA)
+        k_blocks = triton.cdiv(h_k, heads_per_cta)
         k_sb, k_sh, k_ss, _ = k.stride()
         ok_sb, ok_sh, ok_ss, _ = out_k.stride()
         has_k = True
@@ -235,7 +252,7 @@ def _launch_rotary(
         pass_dim=pass_dim,
         BLOCK_HALF=block_half,
         BLOCK_PASS=block_pass,
-        HEADS_PER_CTA=_HEADS_PER_CTA,
+        HEADS_PER_CTA=heads_per_cta,
         HAS_K=has_k,
         HAS_PASS=has_pass,
         INTERLEAVED_IN=interleaved_in,
@@ -380,9 +397,10 @@ def supports_fused_rotary(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor,
     )
 
 
-def _supports_fused_rotary_pair(
+def supports_fused_rotary_pair(
     q: torch.Tensor, k: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, unsqueeze_dim: int
 ) -> bool:
+    """True when a Q/K pair meets all constraints for single-launch fused Triton RoPE."""
     return (
         supports_fused_rotary(q, cos, sin, unsqueeze_dim)
         and supports_fused_rotary(k, cos, sin, unsqueeze_dim)
@@ -411,7 +429,7 @@ def fused_rotary_pos_emb(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Fused Q/K ``rotate_half`` RoPE (full or leading-partial) in one Triton launch, matching Qwen3.5, Qwen3-Next,
     Zaya, Laguna, Mistral 4, and GLM-4.7-Flash's ``apply_rotary_pos_emb``."""
-    if _supports_fused_rotary_pair(q, k, cos, sin, unsqueeze_dim):
+    if supports_fused_rotary_pair(q, k, cos, sin, unsqueeze_dim):
         return _FusedRotaryQK.apply(q, k, cos, sin, unsqueeze_dim, False)
     return _eager_single(q, cos, sin, unsqueeze_dim), _eager_single(k, cos, sin, unsqueeze_dim)
 
@@ -427,6 +445,6 @@ def fused_rotary_pos_emb_interleave(
     """Fused Q/K interleaved-in de-interleaving RoPE in one Triton launch, matching Mistral 4 and GLM-4.7-Flash's
     ``apply_rotary_pos_emb_interleave``."""
     del position_ids
-    if _supports_fused_rotary_pair(q, k, cos, sin, unsqueeze_dim) and cos.shape[-1] == q.shape[-1]:
+    if supports_fused_rotary_pair(q, k, cos, sin, unsqueeze_dim) and cos.shape[-1] == q.shape[-1]:
         return _FusedRotaryQK.apply(q, k, cos, sin, unsqueeze_dim, True)
     return _eager_interleave_single(q, cos, sin, unsqueeze_dim), _eager_interleave_single(k, cos, sin, unsqueeze_dim)
