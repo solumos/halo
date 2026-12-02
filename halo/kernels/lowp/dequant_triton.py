@@ -19,7 +19,7 @@ _E8M0_NAN = tl.constexpr(E8M0_NAN)
 
 
 @triton.jit
-def decode_e2m1(code):
+def _decode_e2m1(code):
     """fp32 value of each e2m1 code (bit 3 the sign): 0, 0.5, 1, 1.5, 2, 3, 4, 6 (code 8 is -0.0)."""
     c = code.to(tl.int32)
     mag = c & 7
@@ -58,7 +58,7 @@ def _nvfp4_bank_kernel(
         mask=row_mask[:, None],
         other=0,
     ).to(tl.int32)
-    elements = tl.reshape(tl.join(decode_e2m1(packed & 0x0F), decode_e2m1(packed >> 4)), [BLOCK_M, BLOCK_K // 16, 16])
+    elements = tl.reshape(tl.join(_decode_e2m1(packed & 0x0F), _decode_e2m1(packed >> 4)), [BLOCK_M, BLOCK_K // 16, 16])
 
     scale_cols = col0 // 16 + tl.arange(0, BLOCK_K // 16)
     scales = tl.load(
@@ -116,8 +116,8 @@ def _mxfp8_bank_kernel(
 
 def supports_fused_dequant(data: torch.Tensor, in_features: int) -> bool:
     """Whether :func:`dequantize_bank_triton` takes a bank of packed ``data`` and ``in_features`` (``K``) columns:
-    on CUDA, at ``K`` a multiple of :data:`FUSED_DEQUANT_BLOCK`."""
-    return data.is_cuda and in_features % FUSED_DEQUANT_BLOCK == 0
+    on CUDA, at a positive ``K`` multiple of :data:`FUSED_DEQUANT_BLOCK`."""
+    return data.is_cuda and in_features > 0 and in_features % FUSED_DEQUANT_BLOCK == 0
 
 
 def dequantize_bank_triton(
@@ -126,6 +126,8 @@ def dequantize_bank_triton(
     """bf16 ``[E, N, K]`` of a bank's contiguous CUDA ``data`` (``[E, N, K/2]`` nibbles or ``[E, N, K]`` e4m3) and
     ``scales`` (one per block along ``K``); NVFP4 takes its per-expert ``global_scale`` ``[E]``. Raises off
     :func:`supports_fused_dequant`."""
+    if quant_format not in ("nvfp4", "mxfp8"):
+        raise ValueError(f"the fused dequant takes nvfp4 or mxfp8, got {quant_format!r}")
     num_experts, rows_per_expert = data.shape[:2]
     in_features = data.shape[2] * (2 if quant_format == "nvfp4" else 1)
     if not supports_fused_dequant(data, in_features):
@@ -133,7 +135,11 @@ def dequantize_bank_triton(
             f"the fused dequant takes a CUDA bank at K a multiple of {FUSED_DEQUANT_BLOCK}, got K={in_features} on "
             f"{data.device}"
         )
+    if quant_format == "nvfp4" and global_scale is None:
+        raise ValueError("nvfp4 fused dequant requires a per-expert global_scale tensor")
     out = torch.empty((num_experts, rows_per_expert, in_features), dtype=torch.bfloat16, device=data.device)
+    if out.numel() == 0:
+        return out
     grid = (num_experts, triton.cdiv(rows_per_expert, _DEQUANT_BLOCK_M), in_features // FUSED_DEQUANT_BLOCK)
     if quant_format == "nvfp4":
         _nvfp4_bank_kernel[grid](

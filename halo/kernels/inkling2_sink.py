@@ -62,7 +62,8 @@ def _sink_scale_transpose_fwd_kernel(
 
     lse = tl.load(lse_ptr + b * lse_stride_b + h * lse_stride_h + q * lse_stride_q).to(tl.float32)
     sink = tl.load(sinks_ptr + b * sink_stride_b + h * sink_stride_h + q * sink_stride_q).to(tl.float32)
-    share = tl.where(lse == float("-inf"), 0.0, tl.sigmoid(lse - sink))
+    is_neg_inf = lse == float("-inf")
+    share = tl.where(is_neg_inf, 0.0, tl.sigmoid(lse - sink))
 
     d = tl.arange(0, BLOCK_D)
     d_in = d < head_dim
@@ -70,7 +71,8 @@ def _sink_scale_transpose_fwd_kernel(
         tl.float32
     )
     res_off = ((b * seq_len + q) * heads + h) * head_dim + d
-    tl.store(res_ptr + res_off, (val * share).to(res_ptr.dtype.element_ty), mask=d_in)
+    scaled = tl.where(is_neg_inf, 0.0, val * share)
+    tl.store(res_ptr + res_off, scaled.to(res_ptr.dtype.element_ty), mask=d_in)
 
 
 @triton.jit(
@@ -124,7 +126,8 @@ def _sink_scale_transpose_bwd_kernel(
 
     lse = tl.load(lse_ptr + b * lse_stride_b + h * lse_stride_h + q * lse_stride_q).to(tl.float32)
     sink = tl.load(sinks_ptr + b * sink_stride_b + h * sink_stride_h + q * sink_stride_q).to(tl.float32)
-    share = tl.where(lse == float("-inf"), 0.0, tl.sigmoid(lse - sink))
+    is_neg_inf = lse == float("-inf")
+    share = tl.where(is_neg_inf, 0.0, tl.sigmoid(lse - sink))
 
     d = tl.arange(0, BLOCK_D)
     d_in = d < head_dim
@@ -133,14 +136,15 @@ def _sink_scale_transpose_bwd_kernel(
 
     if COMPUTE_DOUT:
         out_off = ((b * heads + h) * seq_len + q) * head_dim + d
-        tl.store(grad_out_ptr + out_off, (dy * share).to(grad_out_ptr.dtype.element_ty), mask=d_in)
+        dout = tl.where(is_neg_inf, 0.0, dy * share)
+        tl.store(grad_out_ptr + out_off, dout.to(grad_out_ptr.dtype.element_ty), mask=d_in)
 
     if COMPUTE_DLSE or COMPUTE_DSINK:
         val = tl.load(out_ptr + b * out_stride_b + h * out_stride_h + q * out_stride_q + d, mask=d_in, other=0.0).to(
             tl.float32
         )
         dot = tl.sum(dy * val, axis=0)
-        ds = dot * share * (1.0 - share)
+        ds = tl.where(is_neg_inf, 0.0, dot * share * (1.0 - share))
         scalar_off = (b * heads + h) * seq_len + q
         if COMPUTE_DLSE:
             tl.store(grad_lse_ptr + scalar_off, ds.to(grad_lse_ptr.dtype.element_ty))
@@ -192,15 +196,16 @@ class _FusedSinkScaleTranspose(torch.autograd.Function):
         need_dlse = ctx.needs_input_grad[1]
         need_dsink = ctx.needs_input_grad[2]
 
+        total = batch * heads * seq_len
+        alloc_scalar = torch.empty if (total > 0 and head_dim > 0) else torch.zeros
         grad_out = (
             torch.empty((batch, heads, seq_len, head_dim), device=out.device, dtype=out.dtype) if need_dout else None
         )
-        grad_lse = torch.empty((batch, heads, seq_len), device=lse.device, dtype=lse.dtype) if need_dlse else None
+        grad_lse = alloc_scalar((batch, heads, seq_len), device=lse.device, dtype=lse.dtype) if need_dlse else None
         grad_sinks = (
-            torch.empty((batch, heads, seq_len), device=sinks_3d.device, dtype=sinks_3d.dtype) if need_dsink else None
+            alloc_scalar((batch, heads, seq_len), device=sinks_3d.device, dtype=sinks_3d.dtype) if need_dsink else None
         )
 
-        total = batch * heads * seq_len
         if (need_dout or need_dlse or need_dsink) and total > 0 and head_dim > 0:
             _sink_scale_transpose_bwd_kernel[(total,)](
                 out,

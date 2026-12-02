@@ -124,48 +124,51 @@ def _fused_transform_causal_lm_loss(
     model: nn.Module, transform: HeadTransform, hidden_states: torch.Tensor, labels, shift_labels, kwargs: dict
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Fused linear cross-entropy for a head with ``softcap`` or ``vocab_size`` truncation via
-    :func:`fused_head_ce_sum` on CUDA (or chunked torch logits on CPU)."""
-    if transform.logit_scale is not None and getattr(model.lm_head, "bias", None) is not None:
+    :func:`fused_head_ce_sum` on CUDA when ``lm_head`` is a plain ``nn.Linear``, else eager head projection."""
+    lm_head = model.lm_head
+    is_plain_linear = isinstance(lm_head, nn.Linear) and type(lm_head).forward is nn.Linear.forward
+    if is_plain_linear and transform.logit_scale is not None and lm_head.bias is not None:
         raise ValueError(
             f"Liger fused_linear_cross_entropy folds logit_scale onto the hidden states, but "
             f"{type(model).__name__} carries an lm_head bias — the fused loss would silently "
             f"differ from the unfused one. Set fused_linear_cross_entropy: false for this "
             f"checkpoint."
         )
+    ignore_index = kwargs.get("ignore_index", LABEL_IGNORE_INDEX)
     if shift_labels is None:
-        shift_labels = F.pad(labels, (0, 1), value=LABEL_IGNORE_INDEX)[..., 1:].contiguous()
+        shift_labels = F.pad(labels, (0, 1), value=ignore_index)[..., 1:].contiguous()
     else:
         shift_labels = shift_labels.contiguous()
 
     flat_hidden = hidden_states.reshape(-1, hidden_states.shape[-1])
     flat_targets = shift_labels.reshape(-1).to(flat_hidden.device)
-    valid_mask = flat_targets != LABEL_IGNORE_INDEX
+    valid_mask = flat_targets != ignore_index
     num_items_in_batch = kwargs.get("num_items_in_batch")
     return_token_accuracy = bool(kwargs.get("return_token_accuracy", False))
-    frozen_head = (not torch.is_grad_enabled()) or (
-        not model.lm_head.weight.requires_grad and (model.lm_head.bias is None or not model.lm_head.bias.requires_grad)
-    )
 
-    if flat_hidden.is_cuda and flat_targets.numel() > 0:
+    if is_plain_linear and flat_hidden.is_cuda and flat_targets.numel() > 0:
+        frozen_head = (not torch.is_grad_enabled()) or (
+            not lm_head.weight.requires_grad and (lm_head.bias is None or not lm_head.bias.requires_grad)
+        )
         loss_sum, predicted_tokens = fused_head_ce_sum(
-            model.lm_head, transform, flat_hidden, flat_targets, frozen_head=frozen_head
+            lm_head, transform, flat_hidden, flat_targets, frozen_head=frozen_head, ignore_index=ignore_index
         )
     else:
-        weight, bias = transform.kept_rows(model.lm_head.weight, model.lm_head.bias)
-        if frozen_head:
-            weight, bias = weight.detach(), None if bias is None else bias.detach()
-        logits = F.linear(transform.scale_hidden(flat_hidden), weight, bias)
-        logits = transform.scale_logits(logits.float())
-        loss_sum = cross_entropy_sum(logits, flat_targets)
+        logits = transform.project(lm_head, flat_hidden)
+        loss_sum = (
+            cross_entropy_sum(logits, flat_targets)
+            if ignore_index == LABEL_IGNORE_INDEX
+            else F.cross_entropy(logits.float(), flat_targets, ignore_index=ignore_index, reduction="sum")
+        )
         predicted_tokens = logits.detach().argmax(dim=-1) if return_token_accuracy else None
 
     if num_items_in_batch is not None:
         denom = (
             num_items_in_batch.to(device=loss_sum.device, dtype=loss_sum.dtype)
             if torch.is_tensor(num_items_in_batch)
-            else float(num_items_in_batch)
+            else torch.tensor(float(num_items_in_batch), device=loss_sum.device, dtype=loss_sum.dtype)
         )
-        loss = loss_sum / denom
+        loss = torch.where(denom > 0, loss_sum / denom.clamp(min=1), loss_sum * 0.0)
     else:
         valid_count = valid_mask.sum().to(dtype=loss_sum.dtype)
         loss = torch.where(valid_count > 0, loss_sum / valid_count.clamp(min=1), loss_sum * 0.0)
@@ -305,6 +308,7 @@ def fused_head_ce_sum(
     targets: torch.Tensor,
     *,
     frozen_head: bool = False,
+    ignore_index: int = LABEL_IGNORE_INDEX,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """The fp32 cross-entropy summed over the rows of ``hidden`` under ``transform.project(head, hidden)``, and each
     supervised row's argmax (``-1`` when ignored), through Liger's fused linear cross-entropy: a loop over row chunks,
@@ -317,12 +321,16 @@ def fused_head_ce_sum(
     fused_hidden = transform.scale_hidden(hidden)
     if transform.logit_scale is not None:
         fused_hidden = fused_hidden * transform.logit_scale
+    if weight.dtype != fused_hidden.dtype:
+        weight = weight.to(fused_hidden.dtype)
+        if bias is not None and bias.dtype != fused_hidden.dtype:
+            bias = bias.to(fused_hidden.dtype)
     result = liger_fused_linear_cross_entropy(
         fused_hidden,
         weight,
         targets,
         bias,
-        ignore_index=LABEL_IGNORE_INDEX,
+        ignore_index=ignore_index,
         reduction="sum",
         softcap=transform.softcap,
         accum_dtype=torch.float32,

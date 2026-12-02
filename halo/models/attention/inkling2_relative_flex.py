@@ -277,9 +277,9 @@ def inkling2_relative_flex_attention(
         heads, kv_heads, head_dim = query.shape[1], key.shape[1], query.shape[3]
         total = batch * length
         block_mask = _packed_batch_block_mask(position_ids, attention_mask, sliding_window, batch, length)
-        query_p = query.transpose(0, 1).reshape(1, heads, total, head_dim)
-        key_p = key.transpose(0, 1).reshape(1, kv_heads, total, head_dim)
-        value_p = value.transpose(0, 1).reshape(1, kv_heads, total, head_dim)
+        query_p = query.transpose(0, 1).reshape(1, heads, total, head_dim).contiguous()
+        key_p = key.transpose(0, 1).reshape(1, kv_heads, total, head_dim).contiguous()
+        value_p = value.transpose(0, 1).reshape(1, kv_heads, total, head_dim).contiguous()
         # position_bias is emitted as [B, L, H, E].transpose(1, 2); transpose back for a zero-copy pack in token-major.
         bias_p = position_bias.transpose(1, 2).reshape(1, total, heads, extent).transpose(1, 2)
         padding = max(_MIN_ROW_LENGTH - total, 0)
@@ -443,9 +443,12 @@ def _warm_family_triton_kernels(model: torch.nn.Module, *, dtype: torch.dtype, d
             warm_inkling2_residual_kernels(
                 device, dtype, q_dtype, hidden, tuple(sorted(query_counts)), eps, with_message_gate=has_message_gate
             )
-    if hidden is not None and conv_kernels and kv_heads_dims:
-        for kv_heads, head_dim in sorted(kv_heads_dims):
-            warm_inkling2_conv_kernels(device, dtype, hidden, kv_heads, head_dim, tuple(sorted(conv_kernels)))
+    if hidden is not None and conv_kernels:
+        if kv_heads_dims:
+            for kv_heads, head_dim in sorted(kv_heads_dims):
+                warm_inkling2_conv_kernels(device, dtype, hidden, kv_heads, head_dim, tuple(sorted(conv_kernels)))
+        else:
+            warm_inkling2_conv_kernels(device, dtype, hidden, 0, 0, tuple(sorted(conv_kernels)))
     warm_inkling2_glu_kernels(device, dtype)
     if norm_dims:
         warm_inkling2_norm_kernels(device, dtype, norm_dims, scale_dtypes | {dtype})
@@ -484,6 +487,12 @@ def warm_inkling2_relative_flex_kernels(
             )
             if records_grad:
                 out.sum().backward()
+                # Also warm sink kernel backward with frozen sinks (attention LoRA without sink_proj).
+                out_fs = torch.zeros(1, call.heads, seq, call.head_dim, device=device, dtype=dtype, requires_grad=True)
+                lse_fs = torch.zeros(1, call.heads, seq, device=device, dtype=torch.float32, requires_grad=True)
+                sinks_fs = torch.zeros(1, call.heads, seq, 1, device=device, dtype=dtype)
+                if supports_fused_sink_scale(out_fs, lse_fs, sinks_fs):
+                    torch.autograd.grad(fused_sink_scale_transpose(out_fs, lse_fs, sinks_fs).sum(), (out_fs, lse_fs))
     _warm_family_triton_kernels(model, dtype=dtype, device=device)
     logger.info(
         f"Compiled the {INKLING2_RELATIVE_FLEX} FlexAttention kernels of {len(calls)} call(s) (training and "

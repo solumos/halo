@@ -382,6 +382,22 @@ def test_persistent_cache_admits_after_warmup_pins_prefix_and_invalidates_on_mut
 
         monkeypatch.setattr(FrozenExpertBank, "dequantize_linear", counted)
 
+        # Inference (no_grad) forwards and repeated passes inside one forward must not advance the warmup step count.
+        with torch.no_grad():
+            for _ in range(5):
+                frozen_bank_grouped_mm(x, banks[0], offs=offs)
+        assert not frozen_bank._persistent_cache
+        assert not frozen_bank._bank_step_state
+
+        out_loop = None
+        for _ in range(3):
+            x_loop = x.clone().requires_grad_(True)
+            out_loop = frozen_bank_grouped_mm(x_loop, banks[0], offs=offs)
+        out_loop.backward(cotangent)
+        out_loop = None
+        assert not frozen_bank._persistent_cache
+        clear_persistent_bank_cache()
+
         per_step_a, per_step_b = [], []
         for _step in range(4):
             calls["a"] = calls["b"] = 0
@@ -432,7 +448,7 @@ def test_persistent_cache_admits_after_warmup_pins_prefix_and_invalidates_on_mut
         gc.collect()
         assert not frozen_bank._persistent_cache
         assert not frozen_bank._persistent_cache_bytes
-        assert not frozen_bank._bank_forward_hits
+        assert not frozen_bank._bank_step_state
     finally:
         clear_persistent_bank_cache()
 

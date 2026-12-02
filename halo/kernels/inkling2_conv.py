@@ -213,7 +213,7 @@ class _FusedStaticShortConv(torch.autograd.Function):
         x_c = hidden_states.contiguous()
         w_c = weight.contiguous()
         b_c = None if bias is None else bias.contiguous()
-        m_c = None if conv_mask is None else conv_mask.contiguous().reshape(batch, seq_len)
+        m_c = None if conv_mask is None else conv_mask.bool().contiguous().reshape(batch, seq_len)
         p_c = None if position_ids is None else position_ids.contiguous()
         pos_batch_stride = 0 if (p_c is None or p_c.shape[0] == 1) else seq_len
 
@@ -530,7 +530,7 @@ class _FusedDynamicShortConv(torch.autograd.Function):
         x_c = hidden_states.contiguous()
         sw_c = static_weight.contiguous()
         dw_c = dynamic_weights.contiguous().reshape(batch, seq_len, num_heads, kernel_size)
-        m_c = None if conv_mask is None else conv_mask.contiguous().reshape(batch, seq_len)
+        m_c = None if conv_mask is None else conv_mask.bool().contiguous().reshape(batch, seq_len)
         p_c = None if position_ids is None else position_ids.contiguous()
         pos_batch_stride = 0 if (p_c is None or p_c.shape[0] == 1) else seq_len
 
@@ -705,17 +705,20 @@ def warm_inkling2_conv_kernels(
         return
     seq = 8
     pos = torch.arange(seq, device=device).unsqueeze(0)
-    mask = torch.ones(1, seq, device=device, dtype=torch.long)
+    mask = torch.ones(1, seq, device=device, dtype=torch.bool)
     for k in sorted(set(kernel_sizes)):
         x = torch.zeros(1, seq, hidden, device=device, dtype=dtype, requires_grad=True)
-        w = torch.zeros(hidden, k, device=device, dtype=dtype, requires_grad=True)
-        b = torch.zeros(hidden, device=device, dtype=dtype, requires_grad=True)
-        for p in (pos, None):
-            for m in (None, mask):
-                for bias in (b, None):
-                    out = fused_static_short_conv(x, w, bias, m, p)
-                    inputs = (x, w, bias) if bias is not None else (x, w)
-                    torch.autograd.grad(out.sum(), inputs)
+        for w_dtype in {dtype, torch.float32}:
+            w = torch.zeros(hidden, k, device=device, dtype=w_dtype, requires_grad=True)
+            b = torch.zeros(hidden, device=device, dtype=w_dtype, requires_grad=True)
+            for p in (pos, None):
+                for m in (None, mask):
+                    for bias in (b, None):
+                        out = fused_static_short_conv(x, w, bias, m, p)
+                        inputs = (x, w, bias) if bias is not None else (x, w)
+                        torch.autograd.grad(out.sum(), inputs)
+        if kv_heads <= 0 or head_dim <= 0:
+            continue
         kv_hidden = kv_heads * head_dim
         xk = torch.zeros(1, seq, kv_hidden, device=device, dtype=dtype, requires_grad=True)
         sw = torch.zeros(k, kv_hidden, device=device, dtype=dtype, requires_grad=True)

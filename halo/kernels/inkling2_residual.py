@@ -29,10 +29,6 @@ def _q_pad(num_queries: int) -> int:
     return 2 if num_queries <= 1 else triton.next_power_of_2(num_queries)
 
 
-def _supports_fused(*tensors: torch.Tensor) -> bool:
-    return all(t.is_cuda and t.dtype in _SUPPORTED_DTYPES for t in tensors)
-
-
 @triton.jit(do_not_specialize=["num_rows", "num_blocks", "hidden"])
 def _residual_stats_fwd_kernel(
     block_ptr,
@@ -667,10 +663,8 @@ class _TanhGateBlendFunction(torch.autograd.Function):
         )
 
 
-def supports_fused_attention_residual(
-    block_states: torch.Tensor, partial_block_states: torch.Tensor, queries: torch.Tensor
-) -> bool:
-    return _supports_fused(block_states, partial_block_states, queries)
+def supports_fused_attention_residual(*tensors: torch.Tensor) -> bool:
+    return all(t.is_cuda and t.dtype in _SUPPORTED_DTYPES for t in tensors)
 
 
 def fused_attention_residual(
@@ -707,17 +701,19 @@ def warm_inkling2_residual_kernels(
         return
     for num_q in sorted(set(query_counts)):
         block = torch.zeros(1, 1, hidden, device=device, dtype=block_dtype, requires_grad=True)
-        partial = torch.zeros(1, hidden, device=device, dtype=torch.float32, requires_grad=True)
         queries = torch.zeros(num_q, hidden, device=device, dtype=query_dtype, requires_grad=True)
-        out = fused_attention_residual(block, partial, queries, eps)
-        torch.autograd.grad(out.sum(), (block, partial, queries))
+        for partial_dtype in {block_dtype, torch.float32}:
+            partial = torch.zeros(1, hidden, device=device, dtype=partial_dtype, requires_grad=True)
+            out = fused_attention_residual(block, partial, queries, eps)
+            torch.autograd.grad(out.sum(), (block, partial, queries))
     if with_message_gate:
         for h_dtype in {block_dtype, torch.float32}:
             h = torch.zeros(1, hidden, device=device, dtype=h_dtype, requires_grad=True)
             msg = torch.zeros(1, hidden, device=device, dtype=torch.float32, requires_grad=True)
-            normed = fused_dual_norm_cat(h, msg, eps, block_dtype)
-            torch.autograd.grad(normed.sum(), (h, msg))
-            f_log = torch.zeros(1, hidden, device=device, dtype=block_dtype, requires_grad=True)
-            m_log = torch.zeros(1, hidden, device=device, dtype=block_dtype, requires_grad=True)
-            blended = fused_tanh_gate_blend(h, msg, f_log, m_log)
-            torch.autograd.grad(blended.sum(), (h, msg, f_log, m_log))
+            for proj_dtype in {block_dtype, torch.float32}:
+                normed = fused_dual_norm_cat(h, msg, eps, proj_dtype)
+                torch.autograd.grad(normed.sum(), (h, msg))
+                f_log = torch.zeros(1, hidden, device=device, dtype=proj_dtype, requires_grad=True)
+                m_log = torch.zeros(1, hidden, device=device, dtype=proj_dtype, requires_grad=True)
+                blended = fused_tanh_gate_blend(h, msg, f_log, m_log)
+                torch.autograd.grad(blended.sum(), (h, msg, f_log, m_log))

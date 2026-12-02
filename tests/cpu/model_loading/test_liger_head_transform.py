@@ -174,6 +174,27 @@ def test_inkling2_composite_flce_matches_unfused_and_keeps_pixel_values(model_ty
     for name in unfused_grads:
         torch.testing.assert_close(fused_grads[name], unfused_grads[name], rtol=1e-4, atol=1e-5)
 
+    # All-masked batch with num_items_in_batch == 0 must yield finite zero loss, not NaN.
+    all_masked = torch.full_like(labels, -100)
+    zero_out = model(input_ids=input_ids, labels=all_masked, num_items_in_batch=0)
+    assert torch.isfinite(zero_out.loss) and zero_out.loss.item() == 0.0
+
+    # A wrapped lm_head (like PEFT lora.Linear or ModulesToSaveWrapper) must run its own forward and train its delta.
+    class _WrappedHead(torch.nn.Module):
+        def __init__(self, base_head: torch.nn.Linear):
+            super().__init__()
+            self.base = base_head
+            self.delta = torch.nn.Parameter(torch.full((base_head.out_features,), 0.25))
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.base(x) + self.delta
+
+    model.lm_head = _WrappedHead(model.lm_head)
+    model.zero_grad(set_to_none=True)
+    wrapped_out = model(input_ids=input_ids, labels=labels, num_items_in_batch=num_items)
+    wrapped_out.loss.backward()
+    assert model.lm_head.delta.grad is not None and model.lm_head.delta.grad.abs().max() > 0
+
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

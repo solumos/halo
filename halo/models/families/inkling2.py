@@ -102,7 +102,9 @@ def _message_gate_forward(self, hidden_states: torch.Tensor, message: torch.Tens
     inputs against the weights it pins to fp32, which the run dtype casts."""
     eps = _unweighted_norm_eps(self.norm)
     down_dtype = self.down_proj.weight.dtype
-    if eps is not None and supports_fused_attention_residual(hidden_states, message, self.down_proj.weight):
+    if eps is not None and supports_fused_attention_residual(
+        hidden_states, message, self.down_proj.weight, self.forget_gate_proj.weight, self.message_gate_proj.weight
+    ):
         gate_hidden = self.down_proj(fused_dual_norm_cat(hidden_states, message, eps, down_dtype))
         forget_in = (
             gate_hidden
@@ -235,65 +237,46 @@ def _has_restart(position_ids: torch.Tensor) -> bool:
     return restarts
 
 
-def _layer_crossing_taps(convolution, hidden_states: torch.Tensor) -> tuple[tuple[int, torch.Tensor], ...]:
+def _resolve_conv_positions(convolution, hidden_states: torch.Tensor) -> torch.Tensor | None:
+    """Validate ``document_positions`` against the packed-row contract and return the single ``[1, N]`` row when
+    document-boundary masking applies, else None."""
     positions = getattr(convolution, "document_positions", None)
     if positions is None or positions.dim() != 2:
-        return ()
+        return None
     if positions.shape[0] != 1:
         if _has_restart(positions):
             raise ValueError(
                 f"position_ids of shape {tuple(positions.shape)} restart inside a row: the short convolutions stop "
                 "their taps at document starts on one [1, N] row only; packed documents run as one [1, N] row."
             )
-        return ()
-    taps = crossing_taps(positions, convolution.conv_kernel_size)
-    if taps and hidden_states.shape[0] != 1:
-        raise ValueError(
-            f"A batch of {hidden_states.shape[0]} rows shares one position_ids row that restarts; packed documents "
-            "run as one [1, N] row."
-        )
-    return taps
-
-
-def _resolve_conv_positions(convolution, hidden_states: torch.Tensor) -> tuple[torch.Tensor | None, bool]:
-    """Validate ``document_positions`` against the packed-row contract and return ``(position_ids, use_pos_mask)``."""
-    positions = getattr(convolution, "document_positions", None)
-    if positions is None or positions.dim() != 2:
-        return None, False
-    if positions.shape[0] != 1:
-        if _has_restart(positions):
-            raise ValueError(
-                f"position_ids of shape {tuple(positions.shape)} restart inside a row: the short convolutions stop "
-                "their taps at document starts on one [1, N] row only; packed documents run as one [1, N] row."
-            )
-        return None, False
+        return None
     if hidden_states.shape[0] != 1:
         if _has_restart(positions):
             raise ValueError(
                 f"A batch of {hidden_states.shape[0]} rows shares one position_ids row that restarts; packed documents "
                 "run as one [1, N] row."
             )
-        return None, False
-    return positions, True
+        return None
+    return positions
 
 
 def _short_convolution_forward(upstream):
     """Fused Triton depthwise causal short convolution on CUDA (handling both packed and unpacked rows without host
-    syncs or ``index_add`` copies); CPU / cached / unsupported dtypes run the eager path."""
+    syncs or ``index_add`` copies); CPU / cached / ``seq_idx`` / unsupported dtypes run the eager path."""
 
     @takes_legacy_cache_names
     def forward(self, hidden_states, dynamic_input=None, cache=None, conv_mask=None, cache_offset=0, **kwargs):
-        if cache is None:
-            positions, use_pos = _resolve_conv_positions(self, hidden_states)
+        positions = None if cache is not None else _resolve_conv_positions(self, hidden_states)
+        if cache is None and kwargs.get("seq_idx") is None:
             weight = self.conv1d.weight.squeeze(1)
             bias = self.conv1d.bias
             mask_ok = (
                 conv_mask is None
                 or (conv_mask.is_cuda and conv_mask.numel() == hidden_states.shape[0] * hidden_states.shape[1])
-            ) and (not use_pos or positions.is_cuda)
+            ) and (positions is None or positions.is_cuda)
             if mask_ok and supports_fused_short_conv(hidden_states, weight, *(() if bias is None else (bias,))):
-                return fused_static_short_conv(hidden_states, weight, bias, conv_mask, positions if use_pos else None)
-        taps = () if cache is not None else _layer_crossing_taps(self, hidden_states)
+                return fused_static_short_conv(hidden_states, weight, bias, conv_mask, positions)
+        taps = () if positions is None else crossing_taps(positions, self.conv_kernel_size)
         if not taps:
             return upstream(
                 self,
@@ -321,28 +304,27 @@ def _short_convolution_forward(upstream):
 
 def _dynamic_short_convolution_forward(upstream):
     """Fused Triton dynamic depthwise causal short convolution on CUDA (no ``[B, L, H_kv, D, K]`` allocations, for both
-    packed and unpacked rows); CPU / cached / unsupported dtypes run the eager path."""
+    packed and unpacked rows); CPU / cached / ``seq_idx`` / unsupported dtypes run the eager path."""
 
     @takes_legacy_cache_names
     def forward(self, hidden_states, dynamic_input, cache=None, conv_mask=None, cache_offset=0, **kwargs):
-        if cache is None:
-            positions, use_pos = _resolve_conv_positions(self, hidden_states)
+        positions = None if cache is not None else _resolve_conv_positions(self, hidden_states)
+        if cache is None and kwargs.get("seq_idx") is None:
             mask_ok = (
                 conv_mask is None
                 or (conv_mask.is_cuda and conv_mask.numel() == hidden_states.shape[0] * hidden_states.shape[1])
-            ) and (not use_pos or positions.is_cuda)
-            if mask_ok and supports_fused_short_conv(hidden_states, self.static_weight):
+            ) and (positions is None or positions.is_cuda)
+            if mask_ok and supports_fused_short_conv(hidden_states, self.static_weight, self.weight_proj.weight):
                 dynamic_weights = self.weight_proj(dynamic_input)
-                if supports_fused_short_conv(dynamic_weights):
-                    return fused_dynamic_short_conv(
-                        hidden_states,
-                        self.static_weight,
-                        dynamic_weights,
-                        conv_mask,
-                        positions if use_pos else None,
-                        self.num_heads,
-                    )
-        taps = () if cache is not None else _layer_crossing_taps(self, hidden_states)
+                return fused_dynamic_short_conv(
+                    hidden_states,
+                    self.static_weight,
+                    dynamic_weights,
+                    conv_mask,
+                    positions,
+                    self.num_heads,
+                )
+        taps = () if positions is None else crossing_taps(positions, self.conv_kernel_size)
         if not taps:
             return upstream(
                 self,
