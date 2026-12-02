@@ -76,8 +76,8 @@ def test_the_fused_kernel_runs_on_a_gpu_tensor_and_leaves_a_frozen_head_out(mode
     seen = []
 
     def kernel(hidden, weight, targets, bias, **kwargs):
-        seen.append((weight.requires_grad, targets.numel()))
-        return type("Result", (), {"loss": hidden.sum() * 0, "predicted_tokens": targets})()
+        seen.append((weight.requires_grad, targets.numel(), kwargs.get("return_predicted_tokens")))
+        return type("Result", (), {"loss": hidden.sum() * 0, "predicted_tokens": None})()
 
     monkeypatch.setattr(cross_entropy, "liger_fused_linear_cross_entropy", kernel)
     hidden, targets = _rows(model)
@@ -89,7 +89,7 @@ def test_the_fused_kernel_runs_on_a_gpu_tensor_and_leaves_a_frozen_head_out(mode
     score = head_token_ce_sum(model, fused=True)
     score(plane, targets, frozen_head=True)
     score(plane, targets)
-    assert seen == [(False, _ROWS), (True, _ROWS)]
+    assert seen == [(False, _ROWS, False), (True, _ROWS, False)]
     empty = torch.empty(0, model.config.hidden_size).as_subclass(_OnGpu)
     score(empty, torch.empty(0, dtype=torch.long))
     assert len(seen) == 2

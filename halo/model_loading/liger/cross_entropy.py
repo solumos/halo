@@ -9,6 +9,9 @@ from collections.abc import Callable
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+import triton
+from liger_kernel.ops.cross_entropy import MAX_FUSED_SIZE, element_mul_kernel, liger_cross_entropy_kernel
+from liger_kernel.ops.utils import infer_device_arch, is_hip
 from liger_kernel.transformers import LigerCrossEntropyLoss
 from liger_kernel.transformers.functional import liger_fused_linear_cross_entropy
 from liger_kernel.transformers.model.loss_utils import LigerForCausalLMLoss, unpack_cross_entropy_result
@@ -23,6 +26,101 @@ from halo.models.upstream.upstream_guard import resolve_cache_name, takes_legacy
 
 # Captured before any patch so the CPU / unsupported-kwarg fallback below cannot recurse.
 _TORCH_CROSS_ENTROPY = F.cross_entropy
+
+
+@functools.cache
+def _is_blackwell() -> bool:
+    return infer_device_arch().startswith("blackwell")
+
+
+def _ce_num_warps(element_size: int) -> int:
+    if is_hip():
+        return 16
+    return 8 if (element_size == 2 and _is_blackwell()) else 32
+
+
+class _SyncFreeLigerCrossEntropy(torch.autograd.Function):
+    """Runs Liger's Triton cross-entropy kernel without the four CUDA→host syncs in upstream
+    ``LigerCrossEntropyFunction`` (``target_mask.sum().item()``, min/max bounds asserts, and ``torch.equal`` in
+    backward). Caller guarantees ``weight is None``, ``label_smoothing == 0.0``, and 2-D CUDA logits."""
+
+    @staticmethod
+    def forward(ctx, logits: torch.Tensor, target: torch.Tensor, ignore_index: int, reduction: str) -> torch.Tensor:
+        if logits.stride(-1) != 1:
+            logits = logits.contiguous()
+        if target.stride(-1) != 1:
+            target = target.contiguous()
+        n_rows, vocab_size = logits.shape
+        block_size = min(MAX_FUSED_SIZE, triton.next_power_of_2(vocab_size))
+        num_warps = _ce_num_warps(logits.element_size())
+        loss_1d = torch.zeros(n_rows, dtype=torch.float32, device=logits.device)
+        requires_grad = logits.requires_grad
+
+        liger_cross_entropy_kernel[(n_rows,)](
+            X_ptr=logits,
+            X_stride=logits.stride(-2),
+            Y_ptr=target,
+            Y_stride=target.stride(-1),
+            weight_ptr=None,
+            loss_ptr=loss_1d,
+            z_loss_ptr=None,
+            loss_stride=loss_1d.stride(-1),
+            token_accuracy_ptr=None,
+            token_accuracy_stride=0,
+            predicted_tokens_ptr=None,
+            predicted_tokens_stride=0,
+            n_cols=vocab_size,
+            n_non_ignore=1,
+            sum_non_ignore_weight=1,
+            ignore_index=ignore_index,
+            weight_sum=0.0,
+            lse_square_scale=0.0,
+            label_smoothing=0.0,
+            reduction="sum",
+            softcap=None,
+            RETURN_Z_LOSS=False,
+            RETURN_TOKEN_ACCURACY=False,
+            RETURN_PREDICTED_TOKENS=False,
+            BLOCK_SIZE=block_size,
+            HAS_WEIGHT=False,
+            HAS_SOFTCAPPING=False,
+            HAS_GRADIENTS=requires_grad,
+            num_warps=num_warps,
+        )
+
+        denom: torch.Tensor | None = None
+        if reduction == "none":
+            loss = loss_1d.to(logits.dtype)
+        elif reduction == "sum":
+            loss = torch.sum(loss_1d).to(logits.dtype)
+        else:
+            denom = (target != ignore_index).sum().clamp(min=1).to(torch.float32)
+            loss = (torch.sum(loss_1d) / denom).to(logits.dtype)
+
+        if requires_grad:
+            ctx.save_for_backward(logits.detach(), denom)
+        ctx.reduction = reduction
+        ctx.block_size = block_size
+        ctx.num_warps = num_warps
+        return loss
+
+    @staticmethod
+    def backward(ctx, grad_output: torch.Tensor):
+        grad_logits, denom = ctx.saved_tensors
+        if ctx.reduction == "none":
+            grad_logits = grad_logits * grad_output.unsqueeze(dim=1)
+        else:
+            scale = grad_output.float() if denom is None else (grad_output.float() / denom)
+            n_rows, vocab_size = grad_logits.shape
+            element_mul_kernel[(n_rows,)](
+                grad_logits,
+                grad_logits.stride(-2),
+                scale,
+                vocab_size,
+                BLOCK_SIZE=ctx.block_size,
+                num_warps=ctx.num_warps,
+            )
+        return grad_logits, None, None, None
 
 
 @functools.lru_cache(maxsize=1)
@@ -53,6 +151,19 @@ def liger_cross_entropy(
             reduction=reduction,
             label_smoothing=label_smoothing,
         )
+    if (
+        weight is None
+        and label_smoothing == 0.0
+        and reduction in ("sum", "mean", "none")
+        and target.is_cuda
+        and type(input) is torch.Tensor
+        and input.dim() == 2
+        and target.dim() == 1
+        and target.dtype in (torch.int64, torch.int32)
+        and input.size(0) > 0
+    ):
+        logits = input if torch.is_grad_enabled() else input.detach()
+        return _SyncFreeLigerCrossEntropy.apply(logits, target, ignore_index, reduction)
     if weight is not None or (ignore_index, reduction, label_smoothing) != (LABEL_IGNORE_INDEX, "mean", 0.0):
         return LigerCrossEntropyLoss(
             weight=weight,
@@ -242,12 +353,14 @@ def fused_head_ce_sum(
     targets: torch.Tensor,
     *,
     frozen_head: bool = False,
-) -> tuple[torch.Tensor, torch.Tensor]:
+    return_predicted_tokens: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
     """The fp32 cross-entropy summed over the rows of ``hidden`` under ``transform.project(head, hidden)``, and each
-    supervised row's argmax (``-1`` when ignored), through Liger's fused linear cross-entropy: a loop over row chunks,
-    each a head GEMM and a Triton cross-entropy kernel that writes the gradients in the forward, so no ``[N, V]`` logits
-    plane exists. A logit scale needs a bias-free head; the softcap runs in the cross-entropy kernel. ``frozen_head``
-    leaves the head out of the graph, as Liger keys the weight gradient on the weight's ``requires_grad``."""
+    supervised row's argmax (``-1`` when ignored, or ``None`` when ``return_predicted_tokens=False``), through Liger's
+    fused linear cross-entropy: a loop over row chunks, each a head GEMM and a Triton cross-entropy kernel that writes
+    the gradients in the forward, so no ``[N, V]`` logits plane exists. A logit scale needs a bias-free head; the
+    softcap runs in the cross-entropy kernel. ``frozen_head`` leaves the head out of the graph, as Liger keys the weight
+    gradient on the weight's ``requires_grad``."""
     weight, bias = transform.kept_rows(head.weight, head.bias)
     if frozen_head:
         weight, bias = weight.detach(), None if bias is None else bias.detach()
@@ -263,7 +376,7 @@ def fused_head_ce_sum(
         reduction="sum",
         softcap=transform.softcap,
         accum_dtype=torch.float32,
-        return_predicted_tokens=True,
+        return_predicted_tokens=return_predicted_tokens,
     )
     return result.loss, result.predicted_tokens
 
@@ -312,7 +425,7 @@ def head_token_ce_sum(model: nn.Module, *, fused: bool) -> Callable[..., torch.T
 
     def score(hidden: torch.Tensor, targets: torch.Tensor, *, frozen_head: bool = False) -> torch.Tensor:
         if fused_loss is not None and hidden.is_cuda and targets.numel() > 0:
-            return fused_loss(hidden, targets, frozen_head=frozen_head)[0]
+            return fused_loss(hidden, targets, frozen_head=frozen_head, return_predicted_tokens=False)[0]
         return chunked_token_sum(functools.partial(chunk_ce, frozen_head), hidden, targets, chunk_rows)
 
     return score
