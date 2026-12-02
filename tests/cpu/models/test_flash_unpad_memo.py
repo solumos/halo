@@ -1,6 +1,7 @@
 """``patch_transformers_flash_unpad_memo``: a padded batch on a flash backend derives its unpad set once per mask kind
 per forward and none on checkpoint recompute, with logits and gradients bitwise equal to transformers' derivation."""
 
+import functools
 import inspect
 from dataclasses import dataclass
 
@@ -201,6 +202,7 @@ def test_flash_mask_memo_deduplicates_hybrid_mask_checks_and_invalidates_on_muta
     orig = masking_utils.flash_attention_mask
     calls = 0
 
+    @functools.wraps(orig)
     def counted(*args, **kwargs):
         nonlocal calls
         calls += 1
