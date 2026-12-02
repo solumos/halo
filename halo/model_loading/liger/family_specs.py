@@ -126,6 +126,7 @@ LIGER_FAMILY_SPECS: tuple[LigerFamilySpec, ...] = (
         model_types=("mistral4",),
         modeling_module="transformers.models.mistral4.modeling_mistral4",
         rms_norm=("Mistral4RMSNorm",),
+        rms_norm_kernel="native",
         glu_mlp=("Mistral4MLP",),
         causal_lm=("Mistral4ForCausalLM",),
     ),

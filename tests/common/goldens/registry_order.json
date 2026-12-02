@@ -328,7 +328,7 @@
    ],
    "rms_norm_casting_mode": "llama",
    "rms_norm_offset": 0.0,
-   "rms_norm_kernel": "liger",
+   "rms_norm_kernel": "native",
    "gated_rms_norm": [],
    "glu_mlp": [
     "Mistral4MLP"
