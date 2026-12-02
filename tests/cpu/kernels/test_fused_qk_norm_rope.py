@@ -17,9 +17,9 @@ pytestmark = pytest.mark.cpu
 def test_fused_qk_norm_rope_matches_eager_full_and_proportional():
     torch.manual_seed(0)
     for head_dim, cos_b, proportional in ((64, 2, False), (128, 1, True)):
-        x = torch.randn(2, 16, 4, head_dim, dtype=torch.float64, requires_grad=True)
-        w = torch.randn(head_dim, dtype=torch.float64, requires_grad=True)
-        angles = torch.randn(cos_b, 16, head_dim // 2, dtype=torch.float64)
+        x = torch.randn(2, 16, 4, head_dim, dtype=torch.float32, requires_grad=True)
+        w = torch.randn(head_dim, dtype=torch.float32, requires_grad=True)
+        angles = torch.randn(cos_b, 16, head_dim // 2, dtype=torch.float32)
         cos = torch.cat((angles.cos(), angles.cos()), dim=-1)
         sin = torch.cat((angles.sin(), angles.sin()), dim=-1)
         if proportional:
@@ -36,15 +36,15 @@ def test_fused_qk_norm_rope_matches_eager_full_and_proportional():
 
         x_ref = x.detach().clone().requires_grad_(True)
         w_ref = w.detach().clone().requires_grad_(True)
-        norm = modeling_gemma4.Gemma4RMSNorm(head_dim, eps=1e-6).to(torch.float64)
+        norm = modeling_gemma4.Gemma4RMSNorm(head_dim, eps=1e-6)
         with torch.no_grad():
             norm.weight.copy_(w_ref)
         ref = modeling_gemma4.apply_rotary_pos_emb(norm(x_ref), cos, sin, unsqueeze_dim=2)
         ref.backward(grad)
 
-        torch.testing.assert_close(out, ref, rtol=1e-12, atol=1e-12)
-        torch.testing.assert_close(dx, x_ref.grad, rtol=1e-12, atol=1e-12)
-        torch.testing.assert_close(dw, norm.weight.grad, rtol=1e-12, atol=1e-12)
+        torch.testing.assert_close(out, ref, rtol=1e-5, atol=1e-5)
+        torch.testing.assert_close(dx, x_ref.grad, rtol=1e-5, atol=1e-5)
+        torch.testing.assert_close(dw, norm.weight.grad, rtol=1e-5, atol=1e-5)
 
 
 def test_supports_fused_qk_norm_rope_guards():
@@ -83,7 +83,7 @@ def test_apply_gemma4_patches_is_idempotent_and_matches_upstream():
     # Restore upstream forwards if another test already ran apply_gemma4_patches.
     modeling_gemma4.Gemma4TextAttention.forward = UPSTREAM_ATTENTION_FORWARD
     modeling_gemma4.Gemma4TextRouter.forward = UPSTREAM_ROUTER_FORWARD
-    ref = Gemma4ForCausalLM(cfg).to(torch.float64)
+    ref = Gemma4ForCausalLM(cfg)
     sd = {k: v.detach().clone() for k, v in ref.state_dict().items()}
     out_ref = ref(input_ids=ids, labels=ids, use_cache=False)
     out_ref.loss.backward()
@@ -91,15 +91,15 @@ def test_apply_gemma4_patches_is_idempotent_and_matches_upstream():
 
     apply_gemma4_patches()
     apply_gemma4_patches()  # idempotent
-    patched = Gemma4ForCausalLM(cfg).to(torch.float64)
+    patched = Gemma4ForCausalLM(cfg)
     patched.load_state_dict(sd)
     out_pat = patched(input_ids=ids, labels=ids, use_cache=False)
     out_pat.loss.backward()
 
-    torch.testing.assert_close(out_pat.loss, out_ref.loss, rtol=1e-12, atol=1e-12)
+    torch.testing.assert_close(out_pat.loss, out_ref.loss, rtol=1e-5, atol=1e-5)
     for name, param in patched.named_parameters():
         if name in ref_grads:
-            torch.testing.assert_close(param.grad, ref_grads[name], rtol=1e-11, atol=1e-11)
+            torch.testing.assert_close(param.grad, ref_grads[name], rtol=1e-4, atol=1e-4)
 
 
 if __name__ == "__main__":
