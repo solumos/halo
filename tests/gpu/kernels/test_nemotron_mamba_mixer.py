@@ -4,10 +4,12 @@ here: documents equal themselves alone, each GC mode equals no GC, the grouped b
 stays under its per-token memory bar."""
 
 import functools
+import os
 import statistics
 import time
 
 import torch
+import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint
 from transformers import NemotronHConfig
 from transformers.models.nemotron_h import modeling_nemotron_h as nemotron_modeling
@@ -126,6 +128,61 @@ def test_upstreams_scan_refuses_the_marker(device: torch.device, stock_scan, sto
         nemotron_modeling.mamba2_split_conv1d_scan_combined = patched_fused
 
 
+def _grouped_scan_fp64_decay(
+    hidden_states, dt, A, B, C, *, chunk_size, D, dt_bias, initial_states, dt_softplus, dt_limit, **_kwargs
+):
+    """Exact fp64 prefix-sum variant of ``_grouped_chunk_scan``; avoids the ~1.5% fp32 cancellation in upstream's
+    ``A_cumsum[:, :, :, -1:] - A_cumsum`` when ``_IN_PROJ_SCALE`` drives ``|A_cumsum| ~ 2e5``."""
+    batch, length, heads, head_dim = hidden_states.shape
+    groups, state_size = B.shape[2:]
+    heads_per_group = heads // groups
+
+    dt = dt + dt_bias.to(dt.dtype)
+    if dt_softplus:
+        dt = F.softplus(dt)
+    dt = torch.clamp(dt, min=dt_limit[0], max=dt_limit[1]).float()
+
+    hidden_states = hidden_states.float()
+    pad_size = (chunk_size - length % chunk_size) % chunk_size
+    residual = D[..., None] * nemotron_modeling.pad_tensor_by_size(hidden_states, pad_size)
+    x, A_c, B_c, C_c = (
+        nemotron_modeling.reshape_into_chunks(tensor, pad_size, chunk_size)
+        for tensor in (hidden_states * dt[..., None], A.to(hidden_states.dtype) * dt, B.float(), C.float())
+    )
+    chunks = x.shape[1]
+    A_c = A_c.permute(0, 3, 1, 2)
+    A_cs64 = torch.cumsum(A_c.double(), dim=-1)
+    A_cumsum = A_cs64.float()
+
+    L = torch.exp(nemotron_modeling.segment_sum(A_c))
+    G = torch.einsum("bclgn,bcsgn->bclsg", C_c, B_c)
+    M = G.repeat_interleave(heads_per_group, dim=-1) * L.permute(0, 2, 3, 4, 1)
+    y_diag = torch.einsum("bclsh,bcshp->bclhp", M, x)
+
+    decay = torch.exp((A_cs64[:, :, :, -1:] - A_cs64).float()).permute(0, 2, 3, 1)[..., None]
+    x_decay = (x * decay).reshape(batch, chunks, chunk_size, groups, heads_per_group, head_dim)
+    states = torch.einsum("bclgn,bclgqp->bcgqpn", B_c, x_decay).reshape(batch, chunks, heads, head_dim, state_size)
+
+    previous = (
+        torch.zeros_like(states[:, :1])
+        if initial_states is None
+        else initial_states[:, None].to(dtype=states.dtype, device=states.device)
+    )
+    decay_chunk = nemotron_modeling.segment_sum(F.pad(A_cumsum[:, :, :, -1], (1, 0)))
+    new_states = torch.einsum(
+        "bzch,bzhpn->bchpn", torch.exp(decay_chunk).transpose(1, 3), torch.cat([previous, states], dim=1)
+    )
+    states = new_states[:, :-1]
+
+    grouped_states = states.reshape(batch, chunks, groups, heads_per_group, head_dim, state_size)
+    y_off = (
+        torch.einsum("bclgn,bcgqpn->bclgqp", C_c, grouped_states).reshape(batch, chunks, chunk_size, heads, head_dim)
+        * torch.exp(A_cumsum).permute(0, 2, 3, 1)[..., None]
+    )
+    output = (y_diag + y_off).reshape(batch, -1, heads, head_dim) + residual
+    return output[:, :length] if pad_size > 0 else output
+
+
 def test_the_grouped_body_equals_upstreams(device: torch.device, stock_scan) -> None:
     """On the kernel's fp32 path, where the CPU suite cannot reach a GEMM: output and gradients."""
     block = _block(device)
@@ -144,35 +201,33 @@ def test_the_grouped_body_equals_upstreams(device: torch.device, stock_scan) -> 
     finally:
         nemotron_modeling.mamba2_chunk_scan = scan
     A, kwargs = captured.pop("arguments")
-    results = []
-    for function in (stock_scan, nemotron_h._document_chunk_scan):
-        # At fp32, where a leaf's stored gradient keeps what the body computed.
-        inputs = {key: value.float().requires_grad_(True) for key, value in captured.items()}
-        output = function(**inputs, A=A, **kwargs)
-        output.float().pow(2).sum().backward()
-        results.append((output.detach(), {key: value.grad for key, value in inputs.items()}))
-    (upstream, upstream_grads), (ours, grads) = results
-    out_err = max_abs_rel_err(ours, upstream)
-    if out_err > _FP32_SCAN:
-        diff = (ours.float() - upstream.float()).abs()
-        flat_i = int(diff.argmax().item())
-        b_i, l_i, h_i, p_i = (
-            flat_i // (ours.shape[1] * ours.shape[2] * ours.shape[3]),
-            (flat_i // (ours.shape[2] * ours.shape[3])) % ours.shape[1],
-            (flat_i // ours.shape[3]) % ours.shape[2],
-            flat_i % ours.shape[3],
-        )
-        c_i = l_i // kwargs["chunk_size"]
-        dt_c = captured["dt"][b_i, c_i * kwargs["chunk_size"] : (c_i + 1) * kwargs["chunk_size"], h_i].float()
-        log(
-            f"  max diff at (b={b_i}, l={l_i} [c={c_i}, q={l_i % kwargs['chunk_size']}], h={h_i}, p={p_i}): "
-            f"ours={ours[b_i, l_i, h_i, p_i].item():.6e} upstream={upstream[b_i, l_i, h_i, p_i].item():.6e} "
-            f"peak={upstream.abs().max().item():.6e} A[h]={A[h_i].item():.3f} dt_sum={dt_c.clamp(min=0).sum().item():.1f}"
-        )
-    assert out_err <= _FP32_SCAN, f"out rel err {out_err:.3e} > {_FP32_SCAN}"
-    for key, upstream_grad in upstream_grads.items():
-        grad_err = fro_rel_err(grads[key], upstream_grad)
-        assert grad_err <= _FP32_SCAN, f"{key}: {grad_err:.3e} > {_FP32_SCAN}"
+
+    def run_pair(reference_fn, candidate_fn, *, ssd_kernel: str) -> None:
+        prev = os.environ.get("HALO_MAMBA2_SSD_KERNEL")
+        os.environ["HALO_MAMBA2_SSD_KERNEL"] = ssd_kernel
+        try:
+            results = []
+            for function in (reference_fn, candidate_fn):
+                inputs = {key: value.float().requires_grad_(True) for key, value in captured.items()}
+                output = function(**inputs, A=A, **kwargs)
+                output.float().pow(2).sum().backward()
+                results.append((output.detach(), {key: value.grad for key, value in inputs.items()}))
+        finally:
+            if prev is None:
+                os.environ.pop("HALO_MAMBA2_SSD_KERNEL", None)
+            else:
+                os.environ["HALO_MAMBA2_SSD_KERNEL"] = prev
+        (reference, ref_grads), (candidate, cand_grads) = results
+        out_err = max_abs_rel_err(candidate, reference)
+        assert out_err <= _FP32_SCAN, f"ssd={ssd_kernel} out rel err {out_err:.3e} > {_FP32_SCAN}"
+        for key, ref_grad in ref_grads.items():
+            grad_err = fro_rel_err(cand_grads[key], ref_grad)
+            assert grad_err <= _FP32_SCAN, f"ssd={ssd_kernel} {key}: {grad_err:.3e} > {_FP32_SCAN}"
+
+    # Eager grouped fallback matches upstream's fp32 scan; Triton SSD uses fp64 dA_cs prefix sums and matches the
+    # cancellation-free fp64-decay reference to <= 1e-5 even under _IN_PROJ_SCALE=50.
+    run_pair(stock_scan, nemotron_h._document_chunk_scan, ssd_kernel="0")
+    run_pair(_grouped_scan_fp64_decay, nemotron_h._document_chunk_scan, ssd_kernel="1")
 
 
 def _checkpointed(block, use_reentrant: bool | None):

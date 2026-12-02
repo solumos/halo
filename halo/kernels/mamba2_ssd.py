@@ -186,8 +186,8 @@ def _chunk_state_fwd_kernel(
 ):
     """Stage 2: intra-chunk final states [B, C, H, P, N] in fp32."""
     pid_mn = tl.program_id(0)
-    pid_c = tl.program_id(1).to(tl.int64)
-    pid_bh = tl.program_id(2).to(tl.int64)
+    pid_bh = tl.program_id(1).to(tl.int64)
+    pid_c = tl.program_id(2).to(tl.int64)
     pid_b = pid_bh // nheads
     pid_h = pid_bh % nheads
     pid_g = pid_h // heads_per_group
@@ -415,8 +415,8 @@ def _chunk_scan_fwd_kernel(
 ):
     """Stage 5: fused intra-chunk + off-diagonal + skip output [B, L, H, P]."""
     pid_mn = tl.program_id(0)
-    pid_c = tl.program_id(1).to(tl.int64)
-    pid_bh = tl.program_id(2).to(tl.int64)
+    pid_bh = tl.program_id(1).to(tl.int64)
+    pid_c = tl.program_id(2).to(tl.int64)
     pid_b = pid_bh // nheads
     pid_h = pid_bh % nheads
     pid_g = pid_h // heads_per_group
@@ -530,8 +530,8 @@ def _chunk_scan_bwd_dstates_kernel(
 ):
     """B1: dprev_states [B, C, H, P, N] = sum_l dout[l] * exp(dA_cs[l]) * C[l]."""
     pid_mn = tl.program_id(0)
-    pid_c = tl.program_id(1).to(tl.int64)
-    pid_bh = tl.program_id(2).to(tl.int64)
+    pid_bh = tl.program_id(1).to(tl.int64)
+    pid_c = tl.program_id(2).to(tl.int64)
     pid_b = pid_bh // nheads
     pid_h = pid_bh % nheads
     pid_g = pid_h // heads_per_group
@@ -1127,8 +1127,8 @@ def _chunk_scan_bwd_dx_kernel(
 ):
     """B5: dx [B, L, H, P] (diagonal + chunk-state + skip) and partial dD [B, C, n_bm, n_bn, H]."""
     pid_mn = tl.program_id(0)
-    pid_c = tl.program_id(1).to(tl.int64)
-    pid_bh = tl.program_id(2).to(tl.int64)
+    pid_bh = tl.program_id(1).to(tl.int64)
+    pid_c = tl.program_id(2).to(tl.int64)
     pid_b = pid_bh // nheads
     pid_h = pid_bh % nheads
     pid_g = pid_h // heads_per_group
@@ -1416,7 +1416,7 @@ def _ssd_forward_impl(
     # Stage 2: intra-chunk final states
     chunk_states = torch.empty((batch, nchunks, nheads, headdim, dstate), device=device, dtype=torch.float32)
     bm2, bn2, bk2 = _tile_dim(headdim), _tile_dim(dstate, dstate_cap), _tile_dim(chunk_size)
-    _chunk_state_fwd_kernel[(triton.cdiv(headdim, bm2) * triton.cdiv(dstate, bn2), nchunks, batch * nheads)](
+    _chunk_state_fwd_kernel[(triton.cdiv(headdim, bm2) * triton.cdiv(dstate, bn2), batch * nheads, nchunks)](
         x,
         B,
         dt_out,
@@ -1496,7 +1496,7 @@ def _ssd_forward_impl(
     out = torch.empty((batch, seqlen, nheads, headdim), device=device, dtype=x.dtype)
     bm5, bn5 = _tile_dim(chunk_size, 64), _tile_dim(headdim)
     bk5, bds5 = _tile_dim(chunk_size), _tile_dim(dstate)
-    _chunk_scan_fwd_kernel[(triton.cdiv(chunk_size, bm5) * triton.cdiv(headdim, bn5), nchunks, batch * nheads)](
+    _chunk_scan_fwd_kernel[(triton.cdiv(chunk_size, bm5) * triton.cdiv(headdim, bn5), batch * nheads, nchunks)](
         CB,
         x,
         dt_out,
@@ -1591,7 +1591,7 @@ def _ssd_backward_impl(
     # B1: dprev_states from off-diagonal output (fp32 into B2 recurrence)
     dprev_states = torch.empty(prev_states.shape, device=device, dtype=torch.float32)
     bm1, bn1, bk1 = _tile_dim(headdim), _tile_dim(dstate, dstate_cap), _tile_dim(chunk_size)
-    _chunk_scan_bwd_dstates_kernel[(triton.cdiv(headdim, bm1) * triton.cdiv(dstate, bn1), nchunks, batch * nheads)](
+    _chunk_scan_bwd_dstates_kernel[(triton.cdiv(headdim, bm1) * triton.cdiv(dstate, bn1), batch * nheads, nchunks)](
         dout,
         C,
         dA_cs,
@@ -1759,7 +1759,7 @@ def _ssd_backward_impl(
     dD_part = (
         torch.empty((batch, nchunks, n_bm5, n_bn5, nheads), device=device, dtype=torch.float32) if has_D else A_fp32
     )
-    _chunk_scan_bwd_dx_kernel[(n_bm5 * n_bn5, nchunks, batch * nheads)](
+    _chunk_scan_bwd_dx_kernel[(n_bm5 * n_bn5, batch * nheads, nchunks)](
         CB,
         dout,
         x,
