@@ -1,6 +1,6 @@
-"""Mistral4 MLA attention on the fused BSHD Triton kernels of ``halo/kernels/mla_rotary.py``, behind
-``HALO_MISTRAL4_MLA_KERNELS``. Unsupported calls (CPU, KV cache, unsupported dtypes or missing llama-4 scale keys)
-fall back to upstream's ``Mistral4Attention.forward``."""
+"""Mistral4 MLA attention and fused residual-add RMSNorm on Triton kernels (``halo/kernels/mla_rotary.py``,
+``halo/kernels/rms_norm.py``), behind ``HALO_MISTRAL4_MLA_KERNELS`` and ``HALO_TRITON_LLAMA_RMS_NORM``.
+Unsupported calls fall back cleanly to upstream's forwards."""
 
 from __future__ import annotations
 
@@ -13,6 +13,12 @@ from torch import nn
 
 from halo.env import env_flag
 from halo.kernels.mla_rotary import mla_kv_rope_expand, mla_q_rope_scale, warm_mla_rotary_kernels
+from halo.kernels.rms_norm import (
+    residual_add_llama_rms_norm,
+    supports_triton_llama_rms_norm,
+    uses_triton_llama_rms_norm,
+    warm_llama_rms_norm_kernels,
+)
 from halo.log import warn_once
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.kernel_warmups import register_kernel_warmup
@@ -23,6 +29,7 @@ logger = logging.getLogger(__name__)
 
 _SUPPORTED_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 _FORWARD_ATTR = "_halo_mistral4_mla_kernels"
+_DECODER_FORWARD_ATTR = "_halo_mistral4_residual_rms_norm"
 _EXPECTED_FALLBACK = "off CUDA, empty input, or active KV cache"
 _warned_fallbacks: set[str] = set()
 
@@ -217,7 +224,133 @@ def warm_mistral4_mla(model: nn.Module) -> None:
             warm_mla_rotary_kernels(device, dtype, num_heads, d_nope, d_rope, d_v, interleave)
 
 
+def _has_no_hooks(module: nn.Module) -> bool:
+    return not (
+        module._forward_hooks
+        or module._forward_pre_hooks
+        or module._backward_hooks
+        or module._full_backward_hooks
+        or module._full_backward_pre_hooks
+    )
+
+
+def _can_fuse_post_attention_norm(norm: nn.Module, residual: torch.Tensor, delta: torch.Tensor) -> bool:
+    if not isinstance(norm, mistral4_modeling.Mistral4RMSNorm) or not getattr(norm, "with_scale", True):
+        return False
+    if not _has_no_hooks(norm) or residual.dtype != delta.dtype or residual.shape != delta.shape:
+        return False
+    return supports_triton_llama_rms_norm(residual, getattr(norm, "weight", None))
+
+
+def _build_decoder_forward(original):
+    @takes_legacy_cache_names
+    @functools.wraps(original)
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        attention_mask: torch.Tensor | None = None,
+        position_ids: torch.LongTensor | None = None,
+        cache=None,
+        use_cache: bool | None = False,
+        position_embeddings: tuple[torch.Tensor, torch.Tensor] | None = None,
+        **kwargs,
+    ) -> torch.Tensor:
+        if not uses_triton_llama_rms_norm():
+            return original(
+                self,
+                hidden_states,
+                attention_mask=attention_mask,
+                position_ids=position_ids,
+                cache=cache,
+                use_cache=use_cache,
+                position_embeddings=position_embeddings,
+                **kwargs,
+            )
+        residual = hidden_states
+        hidden_states = self.input_layernorm(hidden_states)
+        hidden_states, _ = self.self_attn(
+            hidden_states=hidden_states,
+            attention_mask=attention_mask,
+            position_ids=position_ids,
+            cache=cache,
+            use_cache=use_cache,
+            position_embeddings=position_embeddings,
+            **kwargs,
+        )
+        post_norm = self.post_attention_layernorm
+        if _can_fuse_post_attention_norm(post_norm, residual, hidden_states):
+            eps = getattr(post_norm, "variance_epsilon", getattr(post_norm, "eps", 1e-6))
+            residual, hidden_states = residual_add_llama_rms_norm(residual, hidden_states, post_norm.weight, eps)
+        else:
+            hidden_states = residual + hidden_states
+            residual = hidden_states
+            hidden_states = post_norm(hidden_states)
+        hidden_states = self.mlp(hidden_states)
+        return residual + hidden_states
+
+    setattr(forward, _DECODER_FORWARD_ATTR, True)
+    return forward
+
+
+def patch_mistral4_decoder_layer() -> None:
+    """Idempotent. Fuse ``residual + attn_out`` with ``post_attention_layernorm`` in ``Mistral4DecoderLayer``."""
+    layer_cls = mistral4_modeling.Mistral4DecoderLayer
+    if getattr(layer_cls.forward, _DECODER_FORWARD_ATTR, False):
+        return
+    verify_upstream_parameters(
+        layer_cls.forward,
+        (
+            "self",
+            "hidden_states",
+            "attention_mask",
+            "position_ids",
+            "cache",
+            "use_cache",
+            "position_embeddings",
+            "kwargs",
+        ),
+        "patch_mistral4_decoder_layer",
+    )
+    patch_layer_forward(layer_cls, _build_decoder_forward(layer_cls.forward))
+
+
+def _rms_norm_layouts(model: nn.Module) -> set[tuple]:
+    layouts = set()
+    post_norms = {
+        module.post_attention_layernorm
+        for module in model.modules()
+        if isinstance(module, mistral4_modeling.Mistral4DecoderLayer)
+    }
+    for module in model.modules():
+        if not isinstance(module, mistral4_modeling.Mistral4RMSNorm):
+            continue
+        weight = getattr(module, "weight", None)
+        if weight is None or not weight.is_cuda:
+            continue
+        hidden = weight.shape[0]
+        fused = module in post_norms
+        # fp32_non_ep_params holds fp32 masters while FSDP2 mixed precision casts forward weights to bf16; warm both.
+        pairs = (
+            ((torch.bfloat16, torch.bfloat16), (torch.bfloat16, torch.float32), (torch.float32, torch.float32))
+            if weight.dtype == torch.float32
+            else ((weight.dtype, weight.dtype),)
+        )
+        for act_dtype, weight_dtype in pairs:
+            layouts.add((weight.device, act_dtype, weight_dtype, hidden, fused))
+    return layouts
+
+
+def warm_mistral4_rms_norm(model: nn.Module) -> None:
+    """Compile Triton Llama-RMSNorm and fused residual-add RMSNorm kernels for every CUDA ``Mistral4RMSNorm``."""
+    if not uses_triton_llama_rms_norm() or not torch.cuda.is_available():
+        return
+    for device, act_dtype, weight_dtype, hidden, fused in sorted(_rms_norm_layouts(model), key=str):
+        warm_llama_rms_norm_kernels(device, act_dtype, weight_dtype, hidden, fused_residual=fused)
+
+
 def apply_mistral4_patches() -> None:
-    """Install the fused Mistral4 MLA attention forward and register its load-time kernel warm-up."""
+    """Install the fused Mistral4 MLA attention and residual-add RMSNorm forwards and register kernel warm-ups."""
     patch_mistral4_attention()
+    patch_mistral4_decoder_layer()
     register_kernel_warmup(warm_mistral4_mla)
+    register_kernel_warmup(warm_mistral4_rms_norm)
