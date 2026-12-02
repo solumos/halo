@@ -39,9 +39,9 @@ from halo.models.upstream.upstream_guard import resolve_cache_name, takes_legacy
 
 # Captured before any patch so the CPU / unsupported-kwarg fallback below cannot recurse.
 _TORCH_CROSS_ENTROPY = F.cross_entropy
-# Transient logits budget for sync-free FLCE: bounded <= 320 MiB while keeping chunk sizes at 512-1024 rows on
-# 131k-262k vocabularies (4-8x fewer grad_weight HBM passes than upstream's chunk_mem_const=1).
-_FLCE_LOGITS_BUDGET_BYTES = 320 * 1024 * 1024
+# Transient logits budget for sync-free FLCE: bounded <= 512 MiB so 131k-262k vocabularies run 1024-2048-row chunks
+# (8-16x fewer grad_weight HBM passes than upstream's chunk_mem_const=1 while staying <=0.5 GiB transient peak).
+_FLCE_LOGITS_BUDGET_BYTES = 512 * 1024 * 1024
 _FLCE_APPLICABLE_PARAMS = frozenset(inspect.signature(_UPSTREAM_FLCE).parameters)
 
 
@@ -208,15 +208,20 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
 
         grad_input = torch.empty_like(hidden) if input_requires_grad else None
         grad_weight = (
-            torch.zeros_like(weight, dtype=accum_dtype or weight.dtype, device=device)
+            torch.empty_like(weight, dtype=accum_dtype or weight.dtype, device=device)
             if (weight_needs_grad and needs_any_grad)
             else None
         )
         grad_bias = (
-            torch.zeros_like(bias, dtype=accum_dtype or bias.dtype, device=device)
+            torch.empty_like(bias, dtype=accum_dtype or bias.dtype, device=device)
             if (bias_needs_grad and needs_any_grad)
             else None
         )
+        if n_rows == 0:
+            if grad_weight is not None:
+                grad_weight.zero_()
+            if grad_bias is not None:
+                grad_bias.zero_()
 
         loss_1d = torch.zeros(n_rows, dtype=torch.float32, device=device)
         token_accuracy_1d = torch.zeros(n_rows, dtype=torch.float32, device=device) if return_token_accuracy else None
@@ -295,6 +300,7 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
 
             if grad_weight is not None:
                 grad_logits_t = logits_chunk.t()
+                is_first = start_idx == 0
                 if (
                     sm_major >= 8
                     and grad_weight.dtype == torch.float32
@@ -305,7 +311,10 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
                         if hidden_chunk.dtype == grad_logits_t.dtype
                         else hidden_chunk.to(grad_logits_t.dtype)
                     )
-                    torch.addmm(grad_weight, grad_logits_t, h_in, out_dtype=torch.float32, out=grad_weight)
+                    if is_first:
+                        torch.mm(grad_logits_t, h_in, out_dtype=torch.float32, out=grad_weight)
+                    else:
+                        torch.addmm(grad_weight, grad_logits_t, h_in, out_dtype=torch.float32, out=grad_weight)
                 elif (
                     sm_major >= 8
                     and grad_logits_t.dtype in (torch.float16, torch.bfloat16)
@@ -316,12 +325,22 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
                         if hidden_chunk.dtype == grad_logits_t.dtype
                         else hidden_chunk.to(grad_logits_t.dtype)
                     )
-                    torch.addmm(grad_weight, grad_logits_t, h_in, out=grad_weight)
+                    if is_first:
+                        torch.mm(grad_logits_t, h_in, out=grad_weight)
+                    else:
+                        torch.addmm(grad_weight, grad_logits_t, h_in, out=grad_weight)
                 else:
-                    grad_weight += torch.mm(grad_logits_t, hidden_chunk).to(grad_weight.dtype)
+                    prod = torch.mm(grad_logits_t, hidden_chunk).to(grad_weight.dtype)
+                    if is_first:
+                        grad_weight.copy_(prod)
+                    else:
+                        grad_weight.add_(prod)
 
             if grad_bias is not None:
-                torch.add(grad_bias, logits_chunk.sum(dim=0).to(grad_bias.dtype), out=grad_bias)
+                if start_idx == 0:
+                    torch.sum(logits_chunk, dim=0, dtype=grad_bias.dtype, out=grad_bias)
+                else:
+                    torch.add(grad_bias, logits_chunk.sum(dim=0, dtype=grad_bias.dtype), out=grad_bias)
 
         del logits_storage
 
