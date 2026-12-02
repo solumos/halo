@@ -83,7 +83,7 @@ w_s_ref = torch.randn(96, dtype=torch.float32, requires_grad=True)
 w_s_got = w_s_ref.detach().clone().requires_grad_()
 dy_parent = torch.randn(2, 5, 160, dtype=torch.bfloat16)
 dy_strided = dy_parent[..., :96]
-y_s_ref = _eager_rms_norm(x_strided_ref, w_s_ref, 1e-6, "gemma", 0.0)
+y_s_ref = F.rms_norm(x_strided_ref.float(), (96,), w_s_ref.float(), 1e-6).type_as(x_strided_ref)
 y_s_got = fused_rms_norm(x_strided_got, w_s_got, 1e-6, casting_mode="gemma")
 (y_s_ref * dy_strided).sum().backward()
 (y_s_got * dy_strided).sum().backward()

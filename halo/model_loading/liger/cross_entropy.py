@@ -904,8 +904,9 @@ def fused_head_ce_sum(
         accum_dtype=torch.float32,
         return_predicted_tokens=return_predicted_tokens,
     )
-    loss, _, _, predicted_tokens = unpack_cross_entropy_result(result)
-    return loss, predicted_tokens
+    if isinstance(result, CrossEntropyOutput):
+        return result.loss, result.predicted_tokens
+    return result, None
 
 
 def fused_head_loss(model: nn.Module) -> Callable[[torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor]]:
