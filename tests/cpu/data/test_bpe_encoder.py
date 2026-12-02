@@ -11,10 +11,10 @@ from datasets import Dataset
 from tokenizers import AddedToken, Regex, Tokenizer, decoders, models, normalizers, pre_tokenizers
 from transformers import PreTrainedTokenizerFast
 
+from halo.data.pipeline.text_rows import build_text_row_processor
 from halo.data.preprocessed.bpe_encoder import _SUPPORTED_REGEX_MODES, build_native_bpe_encoder
 from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.preprocessed.text_tokenization import tokenize_and_pack_text_dataset, tokenize_text_dataset
-from halo.data.preprocessed.tokenization import build_text_row_processor
 
 _REGEX_BY_NAME = dict(
     zip(("qwen3", "llama3", "o200k", "tekken"), _SUPPORTED_REGEX_MODES.keys(), strict=True)
@@ -248,7 +248,7 @@ def test_text_pipeline_uses_native_bpe_with_exact_parity(regex_name: str):
         num_proc=1,
     )
     got_unpacked = tokenize_text_dataset(ds, tokenizer, cfg_unpacked, split_name="train")
-    ref_fn = build_text_row_processor(tokenizer, "text", max_length=64, append_eos=True, truncate=True)
+    ref_fn = build_text_row_processor(tokenizer, max_length=64, text_field="text", append_eos=True, truncate=True)
     ref_rows = [ref_fn({"text": t}) for t in texts]
     assert got_unpacked["input_ids"] == [r["input_ids"] for r in ref_rows if r["input_ids"]]
     assert got_unpacked["attention_mask"] == [r["attention_mask"] for r in ref_rows if r["input_ids"]]
