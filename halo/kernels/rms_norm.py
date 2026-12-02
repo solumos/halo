@@ -15,8 +15,6 @@ _NARROW_512_MAX = 512
 _NARROW_256_BLOCK_M = 16
 _NARROW_512_BLOCK_M = 8
 _NARROW_MIN_ROWS = 4096
-_DW_REDUCE_BLOCK_R = 32
-_DW_REDUCE_BLOCK_C = 128
 _TRITON_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 
 
@@ -187,29 +185,6 @@ def _rms_norm_bwd_2d_kernel(
             tl.store(dx_ptr + rows[:, None] * hidden + cols[None, :], dx.to(x_raw.dtype), mask=mask)
     if COMPUTE_DW:
         tl.store(dw_part_ptr + pid * hidden + cols, dw_acc, mask=col_mask)
-
-
-@triton.jit
-def _rms_norm_dw_reduce_kernel(
-    dw_part_ptr,
-    dw_ptr,
-    n_ctas,
-    hidden,
-    BLOCK_R: tl.constexpr,
-    BLOCK_C: tl.constexpr,
-):
-    """Single-launch fp32 reduction + cast of partial CTA weight gradients into ``dw_ptr.dtype``."""
-    col_start = tl.program_id(0) * BLOCK_C
-    cols = col_start + tl.arange(0, BLOCK_C)
-    col_mask = cols < hidden
-    acc = tl.zeros([BLOCK_C], dtype=tl.float32)
-    for r_base in range(0, n_ctas, BLOCK_R):
-        rows = r_base + tl.arange(0, BLOCK_R)
-        row_mask = rows < n_ctas
-        mask = row_mask[:, None] & col_mask[None, :]
-        tile = tl.load(dw_part_ptr + rows[:, None] * hidden + cols[None, :], mask=mask, other=0.0)
-        acc += tl.sum(tile, axis=0)
-    tl.store(dw_ptr + cols, acc.to(dw_ptr.dtype.element_ty), mask=col_mask)
 
 
 @functools.cache
@@ -384,17 +359,9 @@ class _FusedRMSNorm(torch.autograd.Function):
             )
         out_dx = dx.view(grad_out.shape) if compute_dx else None
         if compute_dw:
-            out_dw = torch.empty_like(w)
-            block_c = min(_DW_REDUCE_BLOCK_C, max(32, triton.next_power_of_2(hidden)))
-            _rms_norm_dw_reduce_kernel[(triton.cdiv(hidden, block_c),)](
-                dw_part,
-                out_dw,
-                n_ctas,
-                hidden,
-                BLOCK_R=_DW_REDUCE_BLOCK_R,
-                BLOCK_C=block_c,
-                num_warps=4,
-            )
+            out_dw = dw_part.sum(dim=0)
+            if out_dw.dtype != w.dtype:
+                out_dw = out_dw.to(w.dtype)
         else:
             out_dw = None
         return out_dx, out_dw, None, None, None
