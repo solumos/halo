@@ -15,7 +15,8 @@ _SUPPORTED_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 _MAX_HIDDEN_SIZE = 8192
 _FWD_MAX_PROGRAMS = 512
 _BWD_MAX_PROGRAMS = 256
-_DW_REDUCE_BLOCK_C = 256
+# Below ~32 MiB (e.g. short sequences or low-rank MLA norms), Python Triton launch overhead exceeds C++ F.rms_norm.
+_MIN_TRITON_BYTES = 32 * 1024 * 1024
 
 
 def uses_triton_llama_rms_norm() -> bool:
@@ -62,6 +63,8 @@ def supports_triton_llama_rms_norm(x: torch.Tensor, weight: torch.Tensor | None)
     if x.dtype not in _SUPPORTED_DTYPES or weight.dtype not in _SUPPORTED_DTYPES:
         return False
     if not weight.is_contiguous() or weight.ndim != 1 or x.shape[-1] != weight.shape[0]:
+        return False
+    if x.numel() * x.element_size() < _MIN_TRITON_BYTES:
         return False
     return 0 < x.shape[-1] <= _MAX_HIDDEN_SIZE and _as_strided_2d(x) is not None
 
@@ -183,25 +186,6 @@ def _llama_rms_norm_bwd_kernel(
         tl.store(dw_partial_ptr + pid * hidden_size + cols, dw_acc, mask=mask)
 
 
-@triton.jit(do_not_specialize=["n_partials", "hidden_size"])
-def _sum_dw_partial_kernel(
-    dw_partial_ptr,
-    dw_out_ptr,
-    n_partials,
-    hidden_size,
-    BLOCK_C: tl.constexpr,
-):
-    pid = tl.program_id(0).to(tl.int64)
-    cols = pid * BLOCK_C + tl.arange(0, BLOCK_C)
-    mask = cols < hidden_size
-    acc = tl.zeros((BLOCK_C,), dtype=tl.float32)
-    p = 0
-    while p < n_partials:
-        acc += tl.load(dw_partial_ptr + p * hidden_size + cols, mask=mask, other=0.0)
-        p += 1
-    tl.store(dw_out_ptr + cols, acc.to(dw_out_ptr.dtype.element_ty), mask=mask)
-
-
 def _run_backward(
     x_2d: torch.Tensor,
     x_row_stride: int,
@@ -239,17 +223,7 @@ def _run_backward(
         BLOCK_H=block_h,
         num_warps=_num_warps(block_h),
     )
-    if not need_dw:
-        return dx_2d, None
-    dw = torch.empty_like(weight)
-    _sum_dw_partial_kernel[(triton.cdiv(hidden, _DW_REDUCE_BLOCK_C),)](
-        dw_partial,
-        dw,
-        n_programs,
-        hidden,
-        BLOCK_C=_DW_REDUCE_BLOCK_C,
-        num_warps=4,
-    )
+    dw = dw_partial.sum(dim=0).to(weight.dtype) if need_dw else None
     return dx_2d, dw
 
 
