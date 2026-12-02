@@ -262,5 +262,43 @@ def test_short_sliding_window_dispatches_to_dense_flash_and_block_mask_fallback_
     assert seen_mask[0].shape == (2, 1, 200, 200)
 
 
+def test_windowed_sliding_flash_routes_hopper_and_skips_blackwell_hd256():
+    """Analytic sliding BlockMasks past the window route to windowed FlashAttention on Hopper/Ampere and
+    Blackwell head_dim<=128, while leaving Blackwell head_dim=256 to batched FlexAttention."""
+    sdpa_flex_sliding._sliding_block_mask_cache.clear()
+    batch, heads, kv_heads, seq, window = 2, 4, 2, 200, 64
+    bm = sdpa_flex_sliding._cached_sliding_block_mask(seq, window, torch.device("cpu"))
+    q256 = torch.randn(batch, heads, seq, 256, dtype=torch.bfloat16).as_subclass(CudaLike)
+    k256 = torch.randn(batch, kv_heads, seq, 256, dtype=torch.bfloat16).as_subclass(CudaLike)
+    q128 = torch.randn(batch, heads, seq, 128, dtype=torch.bfloat16).as_subclass(CudaLike)
+    k128 = torch.randn(batch, kv_heads, seq, 128, dtype=torch.bfloat16).as_subclass(CudaLike)
+    module256 = causal_attention(heads, kv_heads, 256, scaling=1.0, sliding_window=window)
+
+    flash_calls = []
+
+    def fake_flash(qf, kf, vf, *, softmax_scale, causal, deterministic, window_size=None):
+        flash_calls.append((qf.shape[-1], window_size))
+        return qf
+
+    with patch.object(sdpa_flex_sliding, "_resolve_dense_flash_kernel", lambda allow_fa4=True: ("fa3", fake_flash)):
+        with patch.object(sdpa_flex_sliding, "is_blackwell_gpu", lambda: False):
+            sdpa_flex_sliding.flex_sliding_attention(
+                module256, q256, k256, k256, bm, scaling=1.0, sliding_window=window
+            )
+            assert flash_calls == [(256, (window - 1, 0))]
+
+        # Blackwell head_dim=256 skips windowed flash (FA4 asserts on window_size at head_dim=256);
+        # head_dim=128 still qualifies.
+        with patch.object(sdpa_flex_sliding, "is_blackwell_gpu", lambda: True):
+            assert sdpa_flex_sliding._sliding_flash_kernel(q256, k256, k256, window, True, windowed=True) is None
+            assert sdpa_flex_sliding._sliding_flash_kernel(q128, k128, k128, window, True, windowed=True) is fake_flash
+
+    # A non-analytic BlockMask (e.g., packed/custom) is never sent to windowed flash.
+    custom_bm = sdpa_flex_sliding.interval_block_mask(
+        torch.zeros(seq, dtype=torch.int32), torch.arange(seq, dtype=torch.int32), seq
+    )
+    assert custom_bm not in sdpa_flex_sliding._analytic_sliding_windows
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
