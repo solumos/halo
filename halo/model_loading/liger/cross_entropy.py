@@ -100,13 +100,6 @@ def _resolve_fused_scoring(model: nn.Module, skip_logits: bool | None, has_label
     if skip_logits is None:
         skip_logits = model.training and has_labels
     transform = resolve_head_transform_spec(type(model)).transform(model.config)
-    if skip_logits and (transform.softcap is not None or transform.vocab_size is not None):
-        raise ValueError(
-            f"Liger fused_linear_cross_entropy cannot reproduce the head of {type(model).__name__} "
-            f"({transform}): the fused loss contracts the hidden states with lm_head.weight directly, "
-            f"so a softcap or a vocabulary cut would be dropped. Set fused_linear_cross_entropy: false "
-            f"in liger_kernel_config."
-        )
     return skip_logits, transform
 
 
@@ -127,10 +120,74 @@ def _resolve_router_logits_flag(model: nn.Module, explicit: bool | None, router_
     return True if requested else None
 
 
-def _fused_causal_lm_loss(
-    model: nn.Module, transform, hidden_states: torch.Tensor, labels, shift_labels, kwargs: dict
+def _fused_transform_causal_lm_loss(
+    model: nn.Module, transform: HeadTransform, hidden_states: torch.Tensor, labels, shift_labels, kwargs: dict
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
-    """The fused loss and token accuracy over the kept hidden states, the logit scale folded onto them."""
+    """Fused linear cross-entropy for a head with ``softcap`` or ``vocab_size`` truncation via
+    :func:`fused_head_ce_sum` on CUDA (or chunked torch logits on CPU)."""
+    if transform.logit_scale is not None and getattr(model.lm_head, "bias", None) is not None:
+        raise ValueError(
+            f"Liger fused_linear_cross_entropy folds logit_scale onto the hidden states, but "
+            f"{type(model).__name__} carries an lm_head bias — the fused loss would silently "
+            f"differ from the unfused one. Set fused_linear_cross_entropy: false for this "
+            f"checkpoint."
+        )
+    if shift_labels is None:
+        shift_labels = F.pad(labels, (0, 1), value=LABEL_IGNORE_INDEX)[..., 1:].contiguous()
+    else:
+        shift_labels = shift_labels.contiguous()
+
+    flat_hidden = hidden_states.reshape(-1, hidden_states.shape[-1])
+    flat_targets = shift_labels.reshape(-1).to(flat_hidden.device)
+    valid_mask = flat_targets != LABEL_IGNORE_INDEX
+    num_items_in_batch = kwargs.get("num_items_in_batch")
+    return_token_accuracy = bool(kwargs.get("return_token_accuracy", False))
+    frozen_head = (not torch.is_grad_enabled()) or (
+        not model.lm_head.weight.requires_grad and (model.lm_head.bias is None or not model.lm_head.bias.requires_grad)
+    )
+
+    if flat_hidden.is_cuda and flat_targets.numel() > 0:
+        loss_sum, predicted_tokens = fused_head_ce_sum(
+            model.lm_head, transform, flat_hidden, flat_targets, frozen_head=frozen_head
+        )
+    else:
+        weight, bias = transform.kept_rows(model.lm_head.weight, model.lm_head.bias)
+        if frozen_head:
+            weight, bias = weight.detach(), None if bias is None else bias.detach()
+        logits = F.linear(transform.scale_hidden(flat_hidden), weight, bias)
+        logits = transform.scale_logits(logits.float())
+        loss_sum = cross_entropy_sum(logits, flat_targets)
+        predicted_tokens = logits.detach().argmax(dim=-1) if return_token_accuracy else None
+
+    if num_items_in_batch is not None:
+        denom = (
+            num_items_in_batch.to(device=loss_sum.device, dtype=loss_sum.dtype)
+            if torch.is_tensor(num_items_in_batch)
+            else float(num_items_in_batch)
+        )
+        loss = loss_sum / denom
+    else:
+        valid_count = valid_mask.sum().to(dtype=loss_sum.dtype)
+        loss = torch.where(valid_count > 0, loss_sum / valid_count.clamp(min=1), loss_sum * 0.0)
+
+    token_accuracy = None
+    if return_token_accuracy and predicted_tokens is not None:
+        valid_count = valid_mask.sum()
+        correct = ((predicted_tokens == flat_targets) & valid_mask).sum()
+        token_accuracy = torch.where(
+            valid_count > 0,
+            correct.to(torch.float32) / valid_count.clamp(min=1).to(torch.float32),
+            torch.zeros((), device=loss_sum.device, dtype=torch.float32),
+        )
+    return loss, token_accuracy
+
+
+def _fused_causal_lm_loss(
+    model: nn.Module, transform: HeadTransform, hidden_states: torch.Tensor, labels, shift_labels, kwargs: dict
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """The fused loss and token accuracy over the kept hidden states, applying ``transform``."""
+    if transform.softcap is not None or transform.vocab_size is not None:
+        return _fused_transform_causal_lm_loss(model, transform, hidden_states, labels, shift_labels, kwargs)
     if getattr(model.lm_head, "bias", None) is not None:
         raise ValueError(
             f"Liger fused_linear_cross_entropy computes logits from lm_head.weight alone, but "
@@ -158,11 +215,10 @@ def _fused_causal_lm_loss(
 
 
 def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool = False) -> Callable:
-    """A fused-loss ``forward`` applying the family's head transform. A logit scale folds onto the hidden states
-    (``(s·h) @ Wᵀ == s·(h @ Wᵀ)``), bit-exact in bf16 for power-of-two scales; a softcap or vocabulary cut is refused.
-    ``router_aux_loss_in_head`` refuses ``output_router_logits``, since nothing would add that term to the
-    objective. ``fp32_logits`` casts the logits of a forward that returns them, as the family's own head does. The
-    backbone takes and returns the cache under the name its forward declares, since remote code keeps the legacy one."""
+    """A fused-loss ``forward`` applying the family's head transform, including softcap and vocabulary truncation via
+    :func:`fused_head_ce_sum`. ``router_aux_loss_in_head`` refuses ``output_router_logits``, since nothing would add
+    that term to the objective. ``fp32_logits`` casts the logits of a forward that returns them before softcap, as the
+    family's own head does."""
 
     @takes_legacy_cache_names
     def lce_forward(
@@ -189,6 +245,8 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
         if router_logits_flag is not None:
             kwargs["output_router_logits"] = router_logits_flag
 
+        loss_only = {k: kwargs.pop(k) for k in ("num_items_in_batch", "return_token_accuracy") if k in kwargs}
+
         cache_name = resolve_cache_name(self.model.forward)
         outputs = self.model(
             input_ids=input_ids,
@@ -202,18 +260,23 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
 
         slice_indices = slice(-logits_to_keep, None) if isinstance(logits_to_keep, int) else logits_to_keep
         kept_hidden_states = outputs.last_hidden_state[:, slice_indices, :]
+        loss_kwargs = {**kwargs, **loss_only}
         logits = loss = token_accuracy = None
         if skip_logits:
             loss, token_accuracy = _fused_causal_lm_loss(
-                self, transform, kept_hidden_states, labels, shift_labels, kwargs
+                self, transform, kept_hidden_states, labels, shift_labels, loss_kwargs
             )
         else:
-            logits = transform.project(self.lm_head, kept_hidden_states)
             if fp32_logits:
-                logits = logits.float()
+                logits = self.lm_head(transform.scale_hidden(kept_hidden_states))
+                if transform.vocab_size is not None:
+                    logits = logits[..., : transform.vocab_size]
+                logits = transform.scale_logits(logits.float())
+            else:
+                logits = transform.project(self.lm_head, kept_hidden_states)
             if labels is not None or shift_labels is not None:
                 loss = self.loss_function(
-                    logits=logits, labels=labels, shift_labels=shift_labels, vocab_size=logits.shape[-1], **kwargs
+                    logits=logits, labels=labels, shift_labels=shift_labels, vocab_size=logits.shape[-1], **loss_kwargs
                 )
 
         # Liger's own output class: TRL reads token_accuracy off it whenever use_liger_kernel is on.
