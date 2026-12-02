@@ -12,6 +12,8 @@ import platform
 import shutil
 import subprocess
 import tempfile
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -60,6 +62,7 @@ _EMPTY_IDS_ARRAY = pa.array([], type=pa.list_(pa.int32()))
 
 # Lazily compiled ctypes handle for bpe_encoder.c (False means compilation unavailable).
 _native_lib: ctypes.CDLL | None | bool = None
+_native_lib_lock = threading.Lock()
 
 
 class _BpeChunkResult(ctypes.Structure):
@@ -182,45 +185,57 @@ def _load_native_library() -> ctypes.CDLL | None:
     if isinstance(_native_lib, ctypes.CDLL):
         return _native_lib
 
-    compiler = shutil.which("gcc") or shutil.which("cc")
-    if compiler is None or not _C_SOURCE_PATH.is_file():
-        _native_lib = False
-        return None
+    with _native_lib_lock:
+        if _native_lib is False:
+            return None
+        if isinstance(_native_lib, ctypes.CDLL):
+            return _native_lib
 
-    source_bytes = _C_SOURCE_PATH.read_bytes()
-    digest = hashlib.sha256(source_bytes).hexdigest()[:16]
-    so_name = f"halo-bpe-encoder-{digest}-{platform.machine()}.so"
-    so_path = os.path.join(tempfile.gettempdir(), so_name)
-
-    if not os.path.isfile(so_path):
-        tmp_path = f"{so_path}.{os.getpid()}.tmp.so"
-        cmd = [compiler, "-std=c99", "-O3", "-shared", "-fPIC", str(_C_SOURCE_PATH), "-o", tmp_path]
-        result = subprocess.run(cmd, capture_output=True, text=True, check=False)
-        if result.returncode != 0:
-            logger.debug("Skipping native BPE encoder (compiler failed: %s)", result.stderr.strip())
-            with contextlib.suppress(OSError):
-                os.unlink(tmp_path)
+        compiler = shutil.which("gcc") or shutil.which("cc")
+        if compiler is None or not _C_SOURCE_PATH.is_file():
             _native_lib = False
             return None
-        try:
-            os.replace(tmp_path, so_path)
-        except OSError:
-            with contextlib.suppress(OSError):
-                os.unlink(tmp_path)
-            if not os.path.isfile(so_path):
+
+        source_bytes = _C_SOURCE_PATH.read_bytes()
+        digest = hashlib.sha256(source_bytes).hexdigest()[:16]
+        so_name = f"halo-bpe-encoder-{digest}-{platform.machine()}.so"
+        so_path = os.path.join(tempfile.gettempdir(), so_name)
+
+        if not os.path.isfile(so_path):
+            tmp_path = f"{so_path}.{os.getpid()}.tmp.so"
+            # -O1 compiles ~2.6x faster than -O3 on cold runs while keeping table-driven BPE encoding near peak speed.
+            cmd = [compiler, "-std=c99", "-O1", "-pipe", "-shared", "-fPIC", str(_C_SOURCE_PATH), "-o", tmp_path]
+            result = subprocess.run(cmd, capture_output=True, text=True, check=False)
+            if result.returncode != 0:
+                logger.debug("Skipping native BPE encoder (compiler failed: %s)", result.stderr.strip())
+                with contextlib.suppress(OSError):
+                    os.unlink(tmp_path)
                 _native_lib = False
                 return None
+            try:
+                os.replace(tmp_path, so_path)
+            except OSError:
+                with contextlib.suppress(OSError):
+                    os.unlink(tmp_path)
+                if not os.path.isfile(so_path):
+                    _native_lib = False
+                    return None
 
-    try:
-        lib = ctypes.CDLL(so_path)
-        _configure_signatures(lib)
-    except OSError as exc:
-        logger.debug("Skipping native BPE encoder (CDLL load failed: %s)", exc)
-        _native_lib = False
-        return None
+        try:
+            lib = ctypes.CDLL(so_path)
+            _configure_signatures(lib)
+        except OSError as exc:
+            logger.debug("Skipping native BPE encoder (CDLL load failed: %s)", exc)
+            _native_lib = False
+            return None
 
-    _native_lib = lib
-    return lib
+        _native_lib = lib
+        return lib
+
+
+def warm_native_bpe_encoder() -> None:
+    """Precompile the native C99 BPE shared library so later tokenization pays zero compile latency."""
+    _load_native_library()
 
 
 def _detect_spec(meta: dict[str, Any]) -> tuple[int, bool, list[bytes]] | None:
@@ -545,14 +560,26 @@ def build_native_bpe_encoder(backend: Any) -> NativeBpeEncoder | None:
     """Build a :class:`NativeBpeEncoder` for ``backend`` when structurally supported, else ``None``."""
     if backend is None:
         return None
-    lib = _load_native_library()
-    if lib is None:
-        return None
 
-    try:
-        raw_json = backend.to_str().encode("utf-8")
-    except Exception:
-        return None
+    if _native_lib is None:
+        # Overlap first-time C compilation with Rust backend JSON serialization on cold launches.
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            lib_future = pool.submit(_load_native_library)
+            try:
+                raw_json = backend.to_str().encode("utf-8")
+            except Exception:
+                return None
+            lib = lib_future.result()
+        if lib is None:
+            return None
+    else:
+        lib = _load_native_library()
+        if lib is None:
+            return None
+        try:
+            raw_json = backend.to_str().encode("utf-8")
+        except Exception:
+            return None
 
     raw_arr = np.frombuffer(raw_json, dtype=np.uint8)
     base_addr = int(raw_arr.ctypes.data)

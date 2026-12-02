@@ -228,11 +228,13 @@ def test_native_bpe_matches_rust_backend_bit_for_bit(regex_name: str, ignore_mer
         encoder.close()
 
 
-def _all_handled_utf8_chars() -> list[str]:
-    ranges = [
+def _all_handled_utf8_chars(include_cjk: bool = False) -> list[str]:
+    ranges: list[object] = [
         range(0x00A0, 0x0100),
+        range(0x0100, 0x0180),
         range(0x0391, 0x03AA),
         range(0x03B1, 0x03CA),
+        range(0x0410, 0x0450),
         range(0x2002, 0x200B),
         range(0x2010, 0x2028),
         range(0x2030, 0x2047),
@@ -241,6 +243,8 @@ def _all_handled_utf8_chars() -> list[str]:
         range(0x2200, 0x2300),
         range(0x2500, 0x2600),
     ]
+    if include_cjk:
+        ranges.extend([range(0x4E00, 0x4E40), (0x795E, 0x9FFF)])
     excluded = {0x00AA, 0x00AD, 0x00B5, 0x00BA, 0x03A2}
     return [chr(cp) for seq in ranges for cp in seq if cp not in excluded]
 
@@ -251,7 +255,7 @@ def test_native_bpe_matches_rust_on_every_handled_utf8_codepoint(regex_name: str
     backend = _build_real_bpe_backend(_REGEX_BY_NAME[regex_name], nfc=(regex_name == "qwen3"))
     encoder = build_native_bpe_encoder(backend)
     assert encoder is not None
-    chars = _all_handled_utf8_chars()
+    chars = _all_handled_utf8_chars(include_cjk=(regex_name in ("qwen3", "llama3")))
     # Pack contexts per character so every transition (letter/digit/space/punct/newline) is exercised.
     texts = [f"a{ch}b {ch}a  {ch}1{ch}A{ch}b{ch}\n/{ch}" for ch in chars]
     expected = [enc.ids for enc in backend.encode_batch_fast(texts, add_special_tokens=False)]

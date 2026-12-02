@@ -185,9 +185,31 @@ static const uint8_t LATIN1_CLASS[96] = {
     /* F8..FF */ CC_LOWER, CC_LOWER, CC_LOWER, CC_LOWER, CC_LOWER, CC_LOWER, CC_LOWER, CC_LOWER
 };
 
+/* Exact NFC-invariant classes for Latin Extended-A U+0100..U+017F. */
+static const uint8_t LATIN_EXT_A_CLASS[128] = {
+    CC_UPPER, CC_LOWER, CC_UPPER, CC_LOWER, CC_UPPER, CC_LOWER, CC_UPPER, CC_LOWER,
+    CC_UPPER, CC_LOWER, CC_UPPER, CC_LOWER, CC_UPPER, CC_LOWER, CC_UPPER, CC_LOWER,
+    CC_UPPER, CC_LOWER, CC_UPPER, CC_LOWER, CC_UPPER, CC_LOWER, CC_UPPER, CC_LOWER,
+    CC_UPPER, CC_LOWER, CC_UPPER, CC_LOWER, CC_UPPER, CC_LOWER, CC_UPPER, CC_LOWER,
+    CC_UPPER, CC_LOWER, CC_UPPER, CC_LOWER, CC_UPPER, CC_LOWER, CC_UPPER, CC_LOWER,
+    CC_UPPER, CC_LOWER, CC_UPPER, CC_LOWER, CC_UPPER, CC_LOWER, CC_UPPER, CC_LOWER,
+    CC_UPPER, CC_LOWER, CC_UPPER, CC_LOWER, CC_UPPER, CC_LOWER, CC_UPPER, CC_LOWER,
+    CC_LOWER, CC_UPPER, CC_LOWER, CC_UPPER, CC_LOWER, CC_UPPER, CC_LOWER, CC_UPPER,
+    CC_LOWER, CC_UPPER, CC_LOWER, CC_UPPER, CC_LOWER, CC_UPPER, CC_LOWER, CC_UPPER,
+    CC_LOWER, CC_LOWER, CC_UPPER, CC_LOWER, CC_UPPER, CC_LOWER, CC_UPPER, CC_LOWER,
+    CC_UPPER, CC_LOWER, CC_UPPER, CC_LOWER, CC_UPPER, CC_LOWER, CC_UPPER, CC_LOWER,
+    CC_UPPER, CC_LOWER, CC_UPPER, CC_LOWER, CC_UPPER, CC_LOWER, CC_UPPER, CC_LOWER,
+    CC_UPPER, CC_LOWER, CC_UPPER, CC_LOWER, CC_UPPER, CC_LOWER, CC_UPPER, CC_LOWER,
+    CC_UPPER, CC_LOWER, CC_UPPER, CC_LOWER, CC_UPPER, CC_LOWER, CC_UPPER, CC_LOWER,
+    CC_UPPER, CC_LOWER, CC_UPPER, CC_LOWER, CC_UPPER, CC_LOWER, CC_UPPER, CC_LOWER,
+    CC_UPPER, CC_UPPER, CC_LOWER, CC_UPPER, CC_LOWER, CC_UPPER, CC_LOWER, CC_LOWER
+};
+
 /* Classify a UTF-8 codepoint starting at s[p..end) with s[p] >= 0x80.
  * Returns class (> 0) and sets *out_len (2 or 3) if NFC-invariant and handled, else 0. */
-static inline uint8_t classify_utf8_non_ascii(const uint8_t *s, size_t p, size_t end, size_t *out_len) {
+static uint8_t classify_utf8_non_ascii(
+    const uint8_t *s, size_t p, size_t end, int allow_lo, size_t *out_len
+) {
     uint8_t b0 = s[p];
     if (b0 >= 0xC2 && b0 <= 0xDF) {
         if (p + 1 >= end) return 0;
@@ -196,8 +218,11 @@ static inline uint8_t classify_utf8_non_ascii(const uint8_t *s, size_t p, size_t
         uint32_t cp = ((uint32_t)(b0 & 0x1Fu) << 6) | (uint32_t)(b1 & 0x3Fu);
         *out_len = 2;
         if (cp >= 0x00A0u && cp <= 0x00FFu) return LATIN1_CLASS[cp - 0x00A0u];
+        if (cp >= 0x0100u && cp <= 0x017Fu) return LATIN_EXT_A_CLASS[cp - 0x0100u];
         if ((cp >= 0x0391u && cp <= 0x03A1u) || (cp >= 0x03A3u && cp <= 0x03A9u)) return CC_UPPER;
         if (cp >= 0x03B1u && cp <= 0x03C9u) return CC_LOWER;
+        if (cp >= 0x0410u && cp <= 0x042Fu) return CC_UPPER;
+        if (cp >= 0x0430u && cp <= 0x044Fu) return CC_LOWER;
         return 0;
     }
     if (b0 == 0xE2) {
@@ -219,18 +244,29 @@ static inline uint8_t classify_utf8_non_ascii(const uint8_t *s, size_t p, size_t
         }
         return 0;
     }
+    if (allow_lo && b0 >= 0xE4 && b0 <= 0xE9) {
+        if (p + 2 >= end) return 0;
+        uint8_t b1 = s[p + 1];
+        uint8_t b2 = s[p + 2];
+        if ((b1 & 0xC0u) != 0x80u || (b2 & 0xC0u) != 0x80u) return 0;
+        uint32_t cp = ((uint32_t)(b0 & 0x0Fu) << 12) | ((uint32_t)(b1 & 0x3Fu) << 6) | (uint32_t)(b2 & 0x3Fu);
+        if (cp >= 0x4E00u && cp <= 0x9FFFu) {
+            *out_len = 3;
+            return CC_LETTER;
+        }
+    }
     return 0;
 }
 
 /* Decode one verified handled UTF-8 codepoint at s[p..end). */
-static inline size_t decode_cls(const uint8_t *s, size_t p, size_t end, uint8_t *out_cls) {
+static inline size_t decode_cls(const uint8_t *s, size_t p, size_t end, int allow_lo, uint8_t *out_cls) {
     uint8_t b0 = s[p];
     if (b0 < 0x80u) {
         *out_cls = ASCII_CLASS[b0];
         return 1;
     }
     size_t clen = 1;
-    *out_cls = classify_utf8_non_ascii(s, p, end, &clen);
+    *out_cls = classify_utf8_non_ascii(s, p, end, allow_lo, &clen);
     return clen;
 }
 
@@ -1185,21 +1221,21 @@ static int encode_word(const BpeModel *m, BpeWorkerCache *cache, const uint8_t *
 
 /* ---------------------- UTF-8 Pre-Tokenizer DFAs ------------------------- */
 
-static inline size_t next_pretoken_qwen3_llama3(const uint8_t *s, size_t p, size_t end, int max_digits) {
+static size_t next_pretoken_qwen3_llama3(const uint8_t *s, size_t p, size_t end, int max_digits) {
     /* Branch 1: (?i:'s|'t|'re|'ve|'m|'ll|'d) */
     if (s[p] == '\'') {
         size_t clen = match_contraction(s, p, end);
         if (clen) return p + clen;
     }
     uint8_t cls0;
-    size_t len0 = decode_cls(s, p, end, &cls0);
+    size_t len0 = decode_cls(s, p, end, 1, &cls0);
 
     /* Branch 2: [^\r\n\p{L}\p{N}]?\p{L}+ */
     if (cls0 & CC_LETTER) {
         size_t q = p + len0;
         while (q < end) {
             uint8_t cq;
-            size_t lq = decode_cls(s, q, end, &cq);
+            size_t lq = decode_cls(s, q, end, 1, &cq);
             if (!(cq & CC_LETTER)) break;
             q += lq;
         }
@@ -1207,12 +1243,12 @@ static inline size_t next_pretoken_qwen3_llama3(const uint8_t *s, size_t p, size
     }
     if (!(cls0 & (CC_NL | CC_DIGIT)) && p + len0 < end) {
         uint8_t cls1;
-        size_t len1 = decode_cls(s, p + len0, end, &cls1);
+        size_t len1 = decode_cls(s, p + len0, end, 1, &cls1);
         if (cls1 & CC_LETTER) {
             size_t q = p + len0 + len1;
             while (q < end) {
                 uint8_t cq;
-                size_t lq = decode_cls(s, q, end, &cq);
+                size_t lq = decode_cls(s, q, end, 1, &cq);
                 if (!(cq & CC_LETTER)) break;
                 q += lq;
             }
@@ -1225,7 +1261,7 @@ static inline size_t next_pretoken_qwen3_llama3(const uint8_t *s, size_t p, size
         int taken = 1;
         while (taken < max_digits && q < end) {
             uint8_t cq;
-            size_t lq = decode_cls(s, q, end, &cq);
+            size_t lq = decode_cls(s, q, end, 1, &cq);
             if (!(cq & CC_DIGIT)) break;
             q += lq;
             taken++;
@@ -1237,7 +1273,7 @@ static inline size_t next_pretoken_qwen3_llama3(const uint8_t *s, size_t p, size
         size_t q = p + len0;
         while (q < end) {
             uint8_t cq;
-            size_t lq = decode_cls(s, q, end, &cq);
+            size_t lq = decode_cls(s, q, end, 1, &cq);
             if (!(cq & CC_PUNCT)) break;
             q += lq;
         }
@@ -1246,12 +1282,12 @@ static inline size_t next_pretoken_qwen3_llama3(const uint8_t *s, size_t p, size
     }
     if (s[p] == ' ' && p + 1 < end) {
         uint8_t cls1;
-        size_t len1 = decode_cls(s, p + 1, end, &cls1);
+        size_t len1 = decode_cls(s, p + 1, end, 1, &cls1);
         if (cls1 & CC_PUNCT) {
             size_t q = p + 1 + len1;
             while (q < end) {
                 uint8_t cq;
-                size_t lq = decode_cls(s, q, end, &cq);
+                size_t lq = decode_cls(s, q, end, 1, &cq);
                 if (!(cq & CC_PUNCT)) break;
                 q += lq;
             }
@@ -1266,7 +1302,7 @@ static inline size_t next_pretoken_qwen3_llama3(const uint8_t *s, size_t p, size
     size_t last_nl_end = 0;
     while (q < end) {
         uint8_t cq;
-        size_t lq = decode_cls(s, q, end, &cq);
+        size_t lq = decode_cls(s, q, end, 1, &cq);
         if (!(cq & CC_SPACE)) break;
         if (cq & CC_NL) last_nl_end = q + lq;
         prev_q = q;
@@ -1279,11 +1315,11 @@ static inline size_t next_pretoken_qwen3_llama3(const uint8_t *s, size_t p, size
     return q;
 }
 
-static inline size_t next_pretoken_o200k_tekken(
+static size_t next_pretoken_o200k_tekken(
     const uint8_t *s, size_t p, size_t end, int allow_contraction, int max_digits
 ) {
     uint8_t cls0;
-    size_t len0 = decode_cls(s, p, end, &cls0);
+    size_t len0 = decode_cls(s, p, end, 0, &cls0);
 
     /* Branches 1 & 2: optional prefix + [Lu]*[Ll]* (>=1 letter) + optional contraction. */
     size_t letter_start = end;
@@ -1291,20 +1327,20 @@ static inline size_t next_pretoken_o200k_tekken(
         letter_start = p;
     } else if (!(cls0 & (CC_NL | CC_DIGIT)) && p + len0 < end) {
         uint8_t cls1;
-        (void)decode_cls(s, p + len0, end, &cls1);
+        (void)decode_cls(s, p + len0, end, 0, &cls1);
         if (cls1 & CC_LETTER) letter_start = p + len0;
     }
     if (letter_start < end) {
         size_t q = letter_start;
         while (q < end) {
             uint8_t cq;
-            size_t lq = decode_cls(s, q, end, &cq);
+            size_t lq = decode_cls(s, q, end, 0, &cq);
             if (!(cq & CC_UPPER)) break;
             q += lq;
         }
         while (q < end) {
             uint8_t cq;
-            size_t lq = decode_cls(s, q, end, &cq);
+            size_t lq = decode_cls(s, q, end, 0, &cq);
             if (!(cq & CC_LOWER)) break;
             q += lq;
         }
@@ -1317,7 +1353,7 @@ static inline size_t next_pretoken_o200k_tekken(
         int taken = 1;
         while (taken < max_digits && q < end) {
             uint8_t cq;
-            size_t lq = decode_cls(s, q, end, &cq);
+            size_t lq = decode_cls(s, q, end, 0, &cq);
             if (!(cq & CC_DIGIT)) break;
             q += lq;
             taken++;
@@ -1329,7 +1365,7 @@ static inline size_t next_pretoken_o200k_tekken(
         size_t q = p + len0;
         while (q < end) {
             uint8_t cq;
-            size_t lq = decode_cls(s, q, end, &cq);
+            size_t lq = decode_cls(s, q, end, 0, &cq);
             if (!(cq & CC_PUNCT)) break;
             q += lq;
         }
@@ -1338,12 +1374,12 @@ static inline size_t next_pretoken_o200k_tekken(
     }
     if (s[p] == ' ' && p + 1 < end) {
         uint8_t cls1;
-        size_t len1 = decode_cls(s, p + 1, end, &cls1);
+        size_t len1 = decode_cls(s, p + 1, end, 0, &cls1);
         if (cls1 & CC_PUNCT) {
             size_t q = p + 1 + len1;
             while (q < end) {
                 uint8_t cq;
-                size_t lq = decode_cls(s, q, end, &cq);
+                size_t lq = decode_cls(s, q, end, 0, &cq);
                 if (!(cq & CC_PUNCT)) break;
                 q += lq;
             }
@@ -1358,7 +1394,7 @@ static inline size_t next_pretoken_o200k_tekken(
     size_t last_nl_end = 0;
     while (q < end) {
         uint8_t cq;
-        size_t lq = decode_cls(s, q, end, &cq);
+        size_t lq = decode_cls(s, q, end, 0, &cq);
         if (!(cq & CC_SPACE)) break;
         if (cq & CC_NL) last_nl_end = q + lq;
         prev_q = q;
@@ -1415,6 +1451,7 @@ static inline int match_added_at(const BpeModel *m, const uint8_t *s, size_t i, 
 static int scan_document(const BpeModel *m, const uint8_t *s, size_t len, size_t *first_unhandled) {
     size_t unhandled = len;
     const uint8_t *flags = m->scan_flags;
+    int allow_lo = (m->regex_mode <= BPE_REGEX_LLAMA3);
     size_t i = 0;
     while (i < len) {
         uint8_t f = flags[s[i]];
@@ -1422,8 +1459,7 @@ static int scan_document(const BpeModel *m, const uint8_t *s, size_t len, size_t
         if ((f & 1u) && match_added_at(m, s, i, len)) return 1;
         if (f & 2u) {
             size_t clen = 0;
-            if (classify_utf8_non_ascii(s, i, len, &clen) != 0) {
-                /* Verify no added token starts on continuation bytes (only possible if added token starts >= 0x80). */
+            if (classify_utf8_non_ascii(s, i, len, allow_lo, &clen) != 0) {
                 i += clen;
                 continue;
             }
@@ -1438,7 +1474,7 @@ static int scan_document(const BpeModel *m, const uint8_t *s, size_t len, size_t
     return 0;
 }
 
-static size_t find_next_unhandled(const uint8_t *s, size_t start, size_t end) {
+static size_t find_next_unhandled(const uint8_t *s, size_t start, size_t end, int allow_lo) {
     size_t i = start;
     while (i < end) {
         while (i + 8 <= end) {
@@ -1450,7 +1486,7 @@ static size_t find_next_unhandled(const uint8_t *s, size_t start, size_t end) {
         while (i < end && s[i] < 0x80u) i++;
         if (i >= end) break;
         size_t clen = 0;
-        if (classify_utf8_non_ascii(s, i, end, &clen) != 0) {
+        if (classify_utf8_non_ascii(s, i, end, allow_lo, &clen) != 0) {
             i += clen;
             continue;
         }
@@ -1601,7 +1637,7 @@ BpeChunkResult *bpe_encode_chunk(
             int32_t ins_pos = (int32_t)(ids.len - doc_id_start);
             if (fbvec_push(&fb, d, ins_pos, b0 + (int64_t)b_lo, b0 + (int64_t)b_hi) != 0) goto fail;
             seg_start = b_hi;
-            if (seg_start < dlen) k = find_next_unhandled(s, seg_start, dlen);
+            if (seg_start < dlen) k = find_next_unhandled(s, seg_start, dlen, m->regex_mode <= BPE_REGEX_LLAMA3);
         }
         if (ids.len > INT32_MAX - 16) goto fail;
         res->doc_offsets[d + 1] = (int32_t)ids.len;
