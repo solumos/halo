@@ -31,7 +31,21 @@ def _require_grouped_shape(hidden: int, group_size: int) -> int:
     return hidden // group_size
 
 
-@triton.jit(do_not_specialize=["n_rows", "n_groups", "group_size", "eps"])
+def _as_row_strided(tensor: torch.Tensor, hidden: int) -> tuple[torch.Tensor, int]:
+    """Return ``(tensor, row_stride)`` without copying when rows are uniformly strided and cols are contiguous."""
+    if tensor.ndim >= 2 and tensor.stride(-1) == 1:
+        row_stride = tensor.stride(-2)
+        expected = tensor.shape[-2] * row_stride
+        for dim in range(tensor.ndim - 3, -1, -1):
+            if tensor.shape[dim] > 1 and tensor.stride(dim) != expected:
+                break
+            expected *= tensor.shape[dim]
+        else:
+            return tensor, row_stride
+    return tensor.contiguous(), hidden
+
+
+@triton.jit(do_not_specialize=["n_rows", "n_groups", "group_size", "gate_stride_row", "eps"])
 def _grouped_gated_rmsnorm_fwd_kernel(
     x_ptr,
     gate_ptr,
@@ -41,6 +55,7 @@ def _grouped_gated_rmsnorm_fwd_kernel(
     n_rows,
     n_groups,
     group_size,
+    gate_stride_row,
     eps,
     HAS_GATE: tl.constexpr,
     SINGLE_TILE: tl.constexpr,
@@ -51,13 +66,14 @@ def _grouped_gated_rmsnorm_fwd_kernel(
     group = pid % n_groups
     base = (row * n_groups + group) * group_size
     w_base = group * group_size
+    g_base = row * gate_stride_row + w_base
 
     if SINGLE_TILE:
         cols = tl.arange(0, BLOCK)
         mask = cols < group_size
         x = tl.load(x_ptr + base + cols, mask=mask, other=0.0).to(tl.float32)
         if HAS_GATE:
-            g = tl.load(gate_ptr + base + cols, mask=mask, other=0.0).to(tl.float32)
+            g = tl.load(gate_ptr + g_base + cols, mask=mask, other=0.0).to(tl.float32)
             u = x * (g * tl.sigmoid(g))
         else:
             u = x
@@ -72,7 +88,7 @@ def _grouped_gated_rmsnorm_fwd_kernel(
             mask = cols < group_size
             x = tl.load(x_ptr + base + cols, mask=mask, other=0.0).to(tl.float32)
             if HAS_GATE:
-                g = tl.load(gate_ptr + base + cols, mask=mask, other=0.0).to(tl.float32)
+                g = tl.load(gate_ptr + g_base + cols, mask=mask, other=0.0).to(tl.float32)
                 u = x * (g * tl.sigmoid(g))
             else:
                 u = x
@@ -84,7 +100,7 @@ def _grouped_gated_rmsnorm_fwd_kernel(
             mask = cols < group_size
             x = tl.load(x_ptr + base + cols, mask=mask, other=0.0).to(tl.float32)
             if HAS_GATE:
-                g = tl.load(gate_ptr + base + cols, mask=mask, other=0.0).to(tl.float32)
+                g = tl.load(gate_ptr + g_base + cols, mask=mask, other=0.0).to(tl.float32)
                 u = x * (g * tl.sigmoid(g))
             else:
                 u = x
@@ -92,7 +108,7 @@ def _grouped_gated_rmsnorm_fwd_kernel(
             tl.store(out_ptr + base + cols, (u * rstd * w).to(out_ptr.dtype.element_ty), mask=mask)
 
 
-@triton.jit(do_not_specialize=["n_rows", "n_groups", "group_size", "rows_per_block"])
+@triton.jit(do_not_specialize=["n_rows", "n_groups", "group_size", "gate_stride_row", "rows_per_block"])
 def _grouped_gated_rmsnorm_bwd_single_kernel(
     dy_ptr,
     x_ptr,
@@ -105,6 +121,7 @@ def _grouped_gated_rmsnorm_bwd_single_kernel(
     n_rows,
     n_groups,
     group_size,
+    gate_stride_row,
     rows_per_block,
     HAS_GATE: tl.constexpr,
     NEEDS_DW: tl.constexpr,
@@ -130,7 +147,8 @@ def _grouped_gated_rmsnorm_bwd_single_kernel(
         dy = tl.load(dy_ptr + base + cols, mask=mask, other=0.0).to(tl.float32)
         x = tl.load(x_ptr + base + cols, mask=mask, other=0.0).to(tl.float32)
         if HAS_GATE:
-            g = tl.load(gate_ptr + base + cols, mask=mask, other=0.0).to(tl.float32)
+            g_base = r64 * gate_stride_row + w_base
+            g = tl.load(gate_ptr + g_base + cols, mask=mask, other=0.0).to(tl.float32)
             sig = tl.sigmoid(g)
             silu_g = g * sig
             u = x * silu_g
@@ -159,7 +177,7 @@ def _grouped_gated_rmsnorm_bwd_single_kernel(
         tl.store(dw_part_ptr + rb * hidden + w_base + cols, dw_acc, mask=mask)
 
 
-@triton.jit(do_not_specialize=["n_rows", "n_groups", "group_size"])
+@triton.jit(do_not_specialize=["n_rows", "n_groups", "group_size", "gate_stride_row"])
 def _grouped_gated_rmsnorm_bwd_wide_kernel(
     dy_ptr,
     x_ptr,
@@ -171,6 +189,7 @@ def _grouped_gated_rmsnorm_bwd_wide_kernel(
     n_rows,
     n_groups,
     group_size,
+    gate_stride_row,
     HAS_GATE: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
@@ -180,6 +199,7 @@ def _grouped_gated_rmsnorm_bwd_wide_kernel(
     group = pid % n_groups
     base = (row * n_groups + group) * group_size
     w_base = group * group_size
+    g_base = row * gate_stride_row + w_base
     rstd = tl.load(rstd_ptr + pid)
 
     dot = tl.zeros((BLOCK,), dtype=tl.float32)
@@ -190,7 +210,7 @@ def _grouped_gated_rmsnorm_bwd_wide_kernel(
         x = tl.load(x_ptr + base + cols, mask=mask, other=0.0).to(tl.float32)
         w = tl.load(weight_ptr + w_base + cols, mask=mask, other=0.0).to(tl.float32)
         if HAS_GATE:
-            g = tl.load(gate_ptr + base + cols, mask=mask, other=0.0).to(tl.float32)
+            g = tl.load(gate_ptr + g_base + cols, mask=mask, other=0.0).to(tl.float32)
             u = x * (g * tl.sigmoid(g))
         else:
             u = x
@@ -204,7 +224,7 @@ def _grouped_gated_rmsnorm_bwd_wide_kernel(
         x = tl.load(x_ptr + base + cols, mask=mask, other=0.0).to(tl.float32)
         w = tl.load(weight_ptr + w_base + cols, mask=mask, other=0.0).to(tl.float32)
         if HAS_GATE:
-            g = tl.load(gate_ptr + base + cols, mask=mask, other=0.0).to(tl.float32)
+            g = tl.load(gate_ptr + g_base + cols, mask=mask, other=0.0).to(tl.float32)
             sig = tl.sigmoid(g)
             silu_g = g * sig
             u = x * silu_g
@@ -236,7 +256,7 @@ class _GroupedGatedRMSNorm(torch.autograd.Function):
         n_groups = _require_grouped_shape(hidden, group_size)
         n_rows = x.numel() // hidden
         x_2d = x.contiguous().view(n_rows, hidden)
-        gate_2d = gate.contiguous().view(n_rows, hidden) if gate is not None else None
+        gate_strided, gate_stride_row = _as_row_strided(gate, hidden) if gate is not None else (None, hidden)
         weight_c = weight.contiguous()
         out_dtype = torch.promote_types(x_2d.dtype, weight_c.dtype)
         out = torch.empty((n_rows, hidden), device=x.device, dtype=out_dtype)
@@ -246,39 +266,42 @@ class _GroupedGatedRMSNorm(torch.autograd.Function):
             block = _block(group_size)
             _grouped_gated_rmsnorm_fwd_kernel[(n_rows * n_groups,)](
                 x_2d,
-                gate_2d if gate_2d is not None else x_2d,
+                gate_strided if gate_strided is not None else x_2d,
                 weight_c,
                 out,
                 rstd,
                 n_rows,
                 n_groups,
                 group_size,
+                gate_stride_row,
                 eps,
-                HAS_GATE=gate_2d is not None,
+                HAS_GATE=gate_strided is not None,
                 SINGLE_TILE=group_size <= block,
                 BLOCK=block,
                 num_warps=4,
             )
 
-        ctx.save_for_backward(x_2d, gate_2d, weight_c, rstd)
+        ctx.save_for_backward(x_2d, gate_strided, weight_c, rstd)
         ctx.group_size = group_size
+        ctx.gate_stride_row = gate_stride_row
         ctx.orig_shape = orig_shape
         return out.view(orig_shape)
 
     @staticmethod
     @once_differentiable
     def backward(ctx, grad_out: torch.Tensor):
-        x_2d, gate_2d, weight_c, rstd = ctx.saved_tensors
+        x_2d, gate_strided, weight_c, rstd = ctx.saved_tensors
         group_size = ctx.group_size
+        gate_stride_row = ctx.gate_stride_row
         orig_shape = ctx.orig_shape
         n_rows, hidden = x_2d.shape
         n_groups = hidden // group_size
-        has_gate = gate_2d is not None
+        has_gate = gate_strided is not None
         needs_dw = ctx.needs_input_grad[2]
 
         dy_2d = grad_out.contiguous().view(n_rows, hidden)
         dx = torch.empty_like(x_2d)
-        dgate = torch.empty_like(gate_2d) if has_gate else None
+        dgate = torch.empty((n_rows, hidden), device=x_2d.device, dtype=gate_strided.dtype) if has_gate else None
         dw: torch.Tensor | None = None
 
         if n_rows == 0:
@@ -297,7 +320,7 @@ class _GroupedGatedRMSNorm(torch.autograd.Function):
             _grouped_gated_rmsnorm_bwd_single_kernel[(n_groups, n_row_blocks)](
                 dy_2d,
                 x_2d,
-                gate_2d if has_gate else x_2d,
+                gate_strided if has_gate else x_2d,
                 weight_c,
                 rstd,
                 dx,
@@ -306,6 +329,7 @@ class _GroupedGatedRMSNorm(torch.autograd.Function):
                 n_rows,
                 n_groups,
                 group_size,
+                gate_stride_row,
                 rows_per_block,
                 HAS_GATE=has_gate,
                 NEEDS_DW=needs_dw,
@@ -318,7 +342,7 @@ class _GroupedGatedRMSNorm(torch.autograd.Function):
             _grouped_gated_rmsnorm_bwd_wide_kernel[(n_rows * n_groups,)](
                 dy_2d,
                 x_2d,
-                gate_2d if has_gate else x_2d,
+                gate_strided if has_gate else x_2d,
                 weight_c,
                 rstd,
                 dx,
@@ -326,17 +350,19 @@ class _GroupedGatedRMSNorm(torch.autograd.Function):
                 n_rows,
                 n_groups,
                 group_size,
+                gate_stride_row,
                 HAS_GATE=has_gate,
                 BLOCK=block,
                 num_warps=4,
             )
             if needs_dw:
+                gate_flat = gate_strided.reshape(n_rows, hidden) if has_gate else None
                 dw_acc = torch.zeros(hidden, device=x_2d.device, dtype=torch.float32)
                 for start in range(0, n_rows, 4096):
                     stop = start + 4096
                     u = x_2d[start:stop].float()
-                    if has_gate:
-                        u = u * torch.nn.functional.silu(gate_2d[start:stop].float())
+                    if gate_flat is not None:
+                        u = u * torch.nn.functional.silu(gate_flat[start:stop].float())
                     u_norm = (u.view(-1, n_groups, group_size) * rstd[start:stop, :, None]).view(-1, hidden)
                     dw_acc += (dy_2d[start:stop].float() * u_norm).sum(dim=0)
                 dw = dw_acc.to(weight_c.dtype)

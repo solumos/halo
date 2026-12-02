@@ -379,10 +379,20 @@ def test_grouped_gated_rmsnorm_parity(device: torch.device) -> None:
 
                 w_tri = ref_mod.weight.detach().clone().requires_grad_(weight_grad)
                 x_tri = x0.clone().requires_grad_(True)
-                g_tri = g0.clone().requires_grad_(True) if g0 is not None else None
+                if g0 is not None:
+                    # Exercise non-contiguous split(..., dim=-1) gate views like NemotronHMamba2Mixer.in_proj.
+                    pad_tail = torch.randn(2, 64, 128, generator=gen, device=device, dtype=x_dtype)
+                    g_buf = torch.cat([g0, pad_tail], dim=-1).requires_grad_(True)
+                    g_tri = g_buf[..., :hidden]
+                else:
+                    g_buf = None
+                    g_tri = None
                 out_tri = grouped_gated_rmsnorm(x_tri, g_tri, w_tri, group_size, 1e-5)
-                tri_targets = [t for t in (x_tri, g_tri, w_tri if weight_grad else None) if t is not None]
-                tri_grads = torch.autograd.grad((out_tri * dy).sum(), tri_targets)
+                tri_targets = [t for t in (x_tri, g_buf, w_tri if weight_grad else None) if t is not None]
+                raw_grads = torch.autograd.grad((out_tri * dy).sum(), tri_targets)
+                tri_grads = list(raw_grads)
+                if g_buf is not None:
+                    tri_grads[1] = tri_grads[1][..., :hidden]
 
                 assert out_tri.dtype == out_ref.dtype
                 assert max_abs_rel_err(out_tri.float(), out_ref.float()) <= tol
@@ -444,14 +454,15 @@ def test_warmups_run_cleanly(device: torch.device) -> None:
             active = [v for v in inps.values() if v is not None]
             torch.autograd.grad(out, active, torch.ones_like(out))
 
-        # Gated norm at novel n_rows=622, both bf16 and fp32 weights, trainable and frozen (LoRA).
+        # Gated norm at novel n_rows=622 with non-contiguous split gate, both bf16 and fp32 weights, full and LoRA.
         for w_dtype in (torch.bfloat16, torch.float32):
             for weight_grad in (True, False):
                 x = torch.randn(2, 311, 4096, device=device, dtype=torch.bfloat16, requires_grad=True)
-                g = torch.randn(2, 311, 4096, device=device, dtype=torch.bfloat16, requires_grad=True)
+                proj = torch.randn(2, 311, 10304, device=device, dtype=torch.bfloat16, requires_grad=True)
+                g = proj[..., :4096]
                 w = torch.ones(4096, device=device, dtype=w_dtype, requires_grad=weight_grad)
                 out = grouped_gated_rmsnorm(x, g, w, 512, 1e-5)
-                targets = (x, g, w) if weight_grad else (x, g)
+                targets = (x, proj, w) if weight_grad else (x, proj)
                 torch.autograd.grad(out, targets, torch.ones_like(out))
 
         # Fused relu2 at novel shape.
