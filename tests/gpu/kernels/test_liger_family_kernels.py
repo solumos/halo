@@ -18,8 +18,10 @@ from transformers.models.auto.configuration_auto import CONFIG_MAPPING
 from halo.distributed.expert_parallel.config import EPConfig
 from halo.distributed.expert_parallel.parallelize import apply_ep_layers
 from halo.model_loading.liger.family_specs import LIGER_FAMILY_SPECS
+from halo.models.families.inkling2 import apply_inkling2_patches
 from tests.common.ep_reference import compare_grad, ep_layers
 from tests.common.harness import gpu_test_main, record_check
+from tests.common.inkling2 import TINY_INKLING2_LOOP_TEXT, TINY_INKLING2_TEXT
 from tests.common.liger_appliers import liger_applier
 from tests.common.models import (
     TINY_COHERE2_MOE_CONFIG,
@@ -64,6 +66,8 @@ FUSED_HEAD_FAMILIES = {
     "cohere2_moe": TINY_COHERE2_MOE_CONFIG,
     "glm4_moe_lite": TINY_GLM4_MOE_LITE_CONFIG,
     "nemotron_h": TINY_NEMOTRON_H_CONFIG,
+    "inkling2_text": TINY_INKLING2_TEXT,
+    "inkling2_loop_text": TINY_INKLING2_LOOP_TEXT,
 }
 
 # Keyed by the text model_type: the composite config ignores flat decoder kwargs, so only the text one builds tiny.
@@ -375,12 +379,15 @@ def _check_rope(spec, device) -> None:
 
 
 def _check_fused_head(model_type, tiny_config, device) -> None:
+    if model_type.startswith("inkling2"):
+        apply_inkling2_patches()
     config = CONFIG_MAPPING[model_type](**{**tiny_config, "attn_implementation": "eager"})
     torch.manual_seed(SEED)
     reference = AutoModelForCausalLM.from_config(config).to(device=device, dtype=torch.bfloat16)
     reference.train()
 
-    input_ids = torch.randint(0, config.vocab_size, (BATCH, SEQ), device=device)
+    vocab_limit = getattr(config, "unpadded_vocab_size", config.vocab_size)
+    input_ids = torch.randint(0, vocab_limit, (BATCH, SEQ), device=device)
     labels = input_ids.clone()
     reference_output = reference(input_ids=input_ids, labels=labels)
     reference_output.loss.backward()
