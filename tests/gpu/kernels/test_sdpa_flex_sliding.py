@@ -555,10 +555,99 @@ def test_one_warmup_serves_every_later_call():
                 scale=1.0,
             ).transpose(1, 2)
             assert fro_rel_err(out.detach()[live], ref[live]) < 2e-2, f"{lengths} x{batch}: differs from SDPA"
+    # Also cover batched B >= 2 shared BlockMask calls (via flex_sliding_mask) under error_on_recompile.
+    with patch.object(torch._dynamo.config, "error_on_recompile", True):
+        for batch, seq, trainable in ((1, 200, "qkv"), (2, 200, "qkv"), (4, 256, "qkv"), (3, 300, None)):
+            generator = torch.Generator(device="cuda").manual_seed(batch * 1000 + seq)
+            shape = {"device": "cuda", "dtype": torch.bfloat16, "generator": generator}
+            q = torch.randn(batch, heads, seq, dim, **shape).requires_grad_("q" in (trainable or ""))
+            k = torch.randn(batch, kv_heads, seq, dim, **shape).requires_grad_("k" in (trainable or ""))
+            v = torch.randn(batch, kv_heads, seq, dim, **shape).requires_grad_("v" in (trainable or ""))
+            bm = sdpa_flex_sliding._cached_sliding_block_mask(seq, WINDOW, torch.device("cuda"))
+            with torch.set_grad_enabled(trainable is not None):
+                out, _ = sdpa_flex_sliding.flex_sliding_attention(
+                    causal_attention(heads, kv_heads, dim, sliding_window=WINDOW),
+                    q,
+                    k,
+                    v,
+                    bm,
+                    scaling=1.0,
+                    sliding_window=WINDOW,
+                )
+            if trainable:
+                out.sum().backward()
+            dense = _sliding_mask([seq], WINDOW).expand(batch, 1, seq, seq)
+            ref = torch.nn.functional.scaled_dot_product_attention(
+                q.detach(),
+                k.detach().repeat_interleave(2, 1),
+                v.detach().repeat_interleave(2, 1),
+                attn_mask=dense,
+                scale=1.0,
+            ).transpose(1, 2)
+            assert fro_rel_err(out.detach(), ref) < 2e-2, f"shared BlockMask {seq} x{batch}: differs from SDPA"
     graphs = counters["stats"]["unique_graphs"]
-    signatures = len(sdpa_flex_sliding.flex_attention_calls(model))
+    warmed_calls = sdpa_flex_sliding.flex_attention_calls(model)
+    signatures = len(warmed_calls)
+    sliding_signatures = sum(1 for call in warmed_calls if call.window is not None)
     assert signatures == 2, "premise: a sliding call and the 128-wide global layers' call"
-    assert graphs == 2 * signatures, f"{graphs} compiled graphs; the warm-up compiles two per call"
+    expected_graphs = 2 * signatures + 2 * sliding_signatures
+    assert graphs == expected_graphs, f"{graphs} compiled graphs; expected {expected_graphs}"
+
+
+def test_batched_shared_block_mask_launches_once_and_matches_sdpa():
+    """Multi-row pure sliding calls share one analytic BlockMask and launch ``_compiled_flex_batched`` once."""
+    torch.manual_seed(0)
+    batch, seq, window = 4, 2048, 1024
+    q = torch.randn(batch, 16, seq, 256, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    k = torch.randn(batch, 8, seq, 256, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    v = torch.randn(batch, 8, seq, 256, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    grad = torch.randn_like(q)
+    bm = sdpa_flex_sliding._cached_sliding_block_mask(seq, window, q.device)
+    calls = []
+    with patch.object(
+        sdpa_flex_sliding, "_compiled_flex_batched", _counting(sdpa_flex_sliding._compiled_flex_batched, calls)
+    ):
+        out, _ = sdpa_flex_sliding.flex_sliding_attention(
+            causal_attention(16, 8, 256, sliding_window=window), q, k, v, bm, scaling=1.0, sliding_window=window
+        )
+    assert calls == [1], f"expected 1 batched FlexAttention launch for B={batch}, got {len(calls)}"
+    out.backward(grad.transpose(1, 2))
+    dense = _sliding_mask([seq], window).expand(batch, 1, seq, seq)
+    q2, k2, v2 = (t.detach().clone().requires_grad_(True) for t in (q, k, v))
+    expected = torch.nn.functional.scaled_dot_product_attention(
+        q2, k2.repeat_interleave(2, 1), v2.repeat_interleave(2, 1), attn_mask=dense, scale=1.0
+    )
+    expected.backward(grad)
+    assert fro_rel_err(out, expected.transpose(1, 2)) < 2e-2
+    for got, want in ((q.grad, q2.grad), (k.grad, k2.grad), (v.grad, v2.grad)):
+        assert fro_rel_err(got, want) < 2e-2
+
+
+def test_short_sliding_window_uses_flash_and_matches_sdpa():
+    """Unmasked sliding calls within the window (e.g. Gemma 4 at seq <= 1,024) run dense FlashAttention directly."""
+    torch.manual_seed(0)
+    batch, seq, window = 2, 1024, 1024
+    q = torch.randn(batch, 16, seq, 256, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    k = torch.randn(batch, 8, seq, 256, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    v = torch.randn(batch, 8, seq, 256, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    grad = torch.randn(batch, seq, 16, 256, device="cuda", dtype=torch.bfloat16)
+    calls = []
+    real = sdpa_flex_sliding._flash_causal_attention
+    with patch.object(sdpa_flex_sliding, "_flash_causal_attention", _counting(real, calls)):
+        out, _ = sdpa_flex_sliding.flex_sliding_attention(
+            causal_attention(16, 8, 256, sliding_window=window), q, k, v, None, scaling=1.0, sliding_window=window
+        )
+    assert calls == [1], "expected short causal sliding call to take dense FlashAttention"
+    out.backward(grad)
+    q2, k2, v2 = (t.detach().clone().requires_grad_(True) for t in (q, k, v))
+    with sdpa_kernel([SDPBackend.EFFICIENT_ATTENTION]):
+        expected = torch.nn.functional.scaled_dot_product_attention(
+            q2, k2.repeat_interleave(2, 1), v2.repeat_interleave(2, 1), is_causal=True, scale=1.0
+        ).transpose(1, 2)
+    expected.backward(grad)
+    assert fro_rel_err(out, expected) < 2e-2
+    for got, want in ((q.grad, q2.grad), (k.grad, k2.grad), (v.grad, v2.grad)):
+        assert fro_rel_err(got, want) < 2e-2
 
 
 def test_a_warmed_gemma4_model_runs_without_compiling():
@@ -739,6 +828,16 @@ def run(ctx) -> dict:
         checks, "the_resolver_picks_sliding_and_wide_head_models", test_the_resolver_picks_sliding_and_wide_head_models
     )
     record_check(checks, "one_warmup_serves_every_later_call", test_one_warmup_serves_every_later_call)
+    record_check(
+        checks,
+        "batched_shared_block_mask_launches_once_and_matches_sdpa",
+        test_batched_shared_block_mask_launches_once_and_matches_sdpa,
+    )
+    record_check(
+        checks,
+        "short_sliding_window_uses_flash_and_matches_sdpa",
+        test_short_sliding_window_uses_flash_and_matches_sdpa,
+    )
     record_check(
         checks, "a_warmed_gemma4_model_runs_without_compiling", test_a_warmed_gemma4_model_runs_without_compiling
     )
