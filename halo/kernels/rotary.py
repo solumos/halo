@@ -1,6 +1,6 @@
-"""Single-launch Triton rotary position embeddings supporting full and leading-partial ``rotate_half`` layouts
-for both single-tensor (Gemma 4) and fused Q/K pairs (Qwen3.5, Qwen3-Next, Zaya, Laguna) without ``rotate_half``,
-``cat``, or ``contiguous`` copies."""
+"""Single-launch Triton rotary position embeddings supporting full, leading-partial, and interleaved-in ``rotate_half``
+layouts for single-tensor (Gemma 4) and fused Q/K pairs (Qwen3.5, Qwen3-Next, Zaya, Laguna, Mistral 4, GLM-4.7-Flash)
+while preserving BSHD memory layout for zero-copy FlashAttention."""
 
 from __future__ import annotations
 
@@ -50,10 +50,11 @@ def _rotary_qk_kernel(
     HEADS_PER_CTA: tl.constexpr,
     HAS_K: tl.constexpr,
     HAS_PASS: tl.constexpr,
+    INTERLEAVED_IN: tl.constexpr,
     IS_BWD: tl.constexpr,
 ):
-    """Applies forward or backward ``rotate_half`` over ``[0, 2*rotary_half)`` and copies ``[2*rotary_half, head_dim)``
-    in one pass, reusing L1-cached ``cos``/``sin`` across ``HEADS_PER_CTA`` heads."""
+    """Applies forward or backward ``rotate_half`` (split-half or interleaved-in de-interleaving) over
+    ``[0, 2*rotary_half)`` and copies ``[2*rotary_half, head_dim)`` in one pass across ``HEADS_PER_CTA`` heads."""
     bs = tl.program_id(0).to(tl.int64)
     pid_h = tl.program_id(1)
     b = bs // seq_len
@@ -65,9 +66,13 @@ def _rotary_qk_kernel(
     cos_base = b_cos * cos_sb + s * cos_ss
     sin_base = b_cos * sin_sb + s * sin_ss
     cos1 = tl.load(cos_ptr + cos_base + half_cols, mask=half_mask, other=1.0).to(tl.float32)
-    cos2 = tl.load(cos_ptr + cos_base + rotary_half + half_cols, mask=half_mask, other=1.0).to(tl.float32)
     sin1 = tl.load(sin_ptr + sin_base + half_cols, mask=half_mask, other=0.0).to(tl.float32)
-    sin2 = tl.load(sin_ptr + sin_base + rotary_half + half_cols, mask=half_mask, other=0.0).to(tl.float32)
+    if INTERLEAVED_IN:
+        cos2 = cos1
+        sin2 = sin1
+    else:
+        cos2 = tl.load(cos_ptr + cos_base + rotary_half + half_cols, mask=half_mask, other=1.0).to(tl.float32)
+        sin2 = tl.load(sin_ptr + sin_base + rotary_half + half_cols, mask=half_mask, other=0.0).to(tl.float32)
 
     is_q = (not HAS_K) or (pid_h < q_blocks)
     if is_q:
@@ -94,16 +99,24 @@ def _rotary_qk_kernel(
         if h < h_lim:
             row_in = in_base + h * in_sh
             row_out = out_base + h * out_sh
-            x1 = tl.load(in_ptr + row_in + half_cols, mask=half_mask, other=0.0).to(tl.float32)
-            x2 = tl.load(in_ptr + row_in + rotary_half + half_cols, mask=half_mask, other=0.0).to(tl.float32)
+            if INTERLEAVED_IN and (not IS_BWD):
+                x1 = tl.load(in_ptr + row_in + 2 * half_cols, mask=half_mask, other=0.0).to(tl.float32)
+                x2 = tl.load(in_ptr + row_in + 2 * half_cols + 1, mask=half_mask, other=0.0).to(tl.float32)
+            else:
+                x1 = tl.load(in_ptr + row_in + half_cols, mask=half_mask, other=0.0).to(tl.float32)
+                x2 = tl.load(in_ptr + row_in + rotary_half + half_cols, mask=half_mask, other=0.0).to(tl.float32)
             if IS_BWD:
                 y1 = x1 * cos1 + x2 * sin2
                 y2 = x2 * cos2 - x1 * sin1
             else:
                 y1 = x1 * cos1 - x2 * sin1
                 y2 = x2 * cos2 + x1 * sin2
-            tl.store(out_ptr + row_out + half_cols, y1.to(out_ptr.dtype.element_ty), mask=half_mask)
-            tl.store(out_ptr + row_out + rotary_half + half_cols, y2.to(out_ptr.dtype.element_ty), mask=half_mask)
+            if INTERLEAVED_IN and IS_BWD:
+                tl.store(out_ptr + row_out + 2 * half_cols, y1.to(out_ptr.dtype.element_ty), mask=half_mask)
+                tl.store(out_ptr + row_out + 2 * half_cols + 1, y2.to(out_ptr.dtype.element_ty), mask=half_mask)
+            else:
+                tl.store(out_ptr + row_out + half_cols, y1.to(out_ptr.dtype.element_ty), mask=half_mask)
+                tl.store(out_ptr + row_out + rotary_half + half_cols, y2.to(out_ptr.dtype.element_ty), mask=half_mask)
             if HAS_PASS:
                 rot_dim = 2 * rotary_half
                 pass_cols = tl.arange(0, BLOCK_PASS)
@@ -127,10 +140,29 @@ def _eager_single(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, unsquee
     return torch.cat([(x_rot * cos_u) + (_rotate_half_eager(x_rot) * sin_u), x_pass], dim=-1)
 
 
+def _eager_interleave_single(
+    x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, unsqueeze_dim: int
+) -> torch.Tensor:
+    half = cos.shape[-1] // 2
+    cos_h = cos[..., :half].unsqueeze(unsqueeze_dim)
+    sin_h = sin[..., :half].unsqueeze(unsqueeze_dim)
+    x1, x2 = x[..., 0::2], x[..., 1::2]
+    return torch.cat([x1 * cos_h - x2 * sin_h, x2 * cos_h + x1 * sin_h], dim=-1)
+
+
 def _prepare_4d(t: torch.Tensor, unsqueeze_dim: int) -> torch.Tensor:
     if unsqueeze_dim == 2:
         t = t.transpose(1, 2)
     return t if t.stride(-1) == 1 else t.contiguous()
+
+
+def _alloc_matching_4d(ref: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+    """Match ``ref``'s ``(H, S)`` memory order so BSHD-transposed inputs stay BSHD-contiguous (coalesced across heads
+    inside the kernel and zero-copy in FlashAttention's ``transpose(1, 2).contiguous()``)."""
+    bsz, n_heads, seq_len, head_dim = ref.shape
+    if n_heads > 1 and seq_len > 1 and ref.stride(1) < ref.stride(2):
+        return torch.empty((bsz, seq_len, n_heads, head_dim), device=ref.device, dtype=dtype).transpose(1, 2)
+    return torch.empty((bsz, n_heads, seq_len, head_dim), device=ref.device, dtype=dtype)
 
 
 def _launch_rotary(
@@ -141,6 +173,7 @@ def _launch_rotary(
     *,
     out_q_dtype: torch.dtype,
     out_k_dtype: torch.dtype | None,
+    interleaved_in: bool = False,
     is_bwd: bool,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     bsz, h_q, seq_len, head_dim = q.shape
@@ -152,11 +185,11 @@ def _launch_rotary(
     block_pass = max(16, triton.next_power_of_2(pass_dim)) if has_pass else 16
     num_warps = 4 if max(block_half, block_pass) <= 256 else 8
 
-    out_q = torch.empty((bsz, h_q, seq_len, head_dim), device=q.device, dtype=out_q_dtype)
+    out_q = _alloc_matching_4d(q, out_q_dtype)
     q_blocks = triton.cdiv(h_q, _HEADS_PER_CTA)
     if k is not None:
         h_k = k.shape[1]
-        out_k = torch.empty((bsz, h_k, seq_len, head_dim), device=k.device, dtype=out_k_dtype)
+        out_k = _alloc_matching_4d(k, out_k_dtype)
         k_blocks = triton.cdiv(h_k, _HEADS_PER_CTA)
         k_sb, k_sh, k_ss, _ = k.stride()
         ok_sb, ok_sh, ok_ss, _ = out_k.stride()
@@ -205,6 +238,7 @@ def _launch_rotary(
         HEADS_PER_CTA=_HEADS_PER_CTA,
         HAS_K=has_k,
         HAS_PASS=has_pass,
+        INTERLEAVED_IN=interleaved_in,
         IS_BWD=is_bwd,
         num_warps=num_warps,
     )
@@ -233,15 +267,31 @@ class _FusedRotarySingle(torch.autograd.Function):
 class _FusedRotaryQK(torch.autograd.Function):
     @staticmethod
     def forward(
-        ctx, q: torch.Tensor, k: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, unsqueeze_dim: int
+        ctx,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        unsqueeze_dim: int,
+        interleaved_in: bool,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         q4 = _prepare_4d(q, unsqueeze_dim)
         k4 = _prepare_4d(k, unsqueeze_dim)
         out_q_dtype = torch.promote_types(q4.dtype, cos.dtype)
         out_k_dtype = torch.promote_types(k4.dtype, cos.dtype)
-        out_q, out_k = _launch_rotary(q4, k4, cos, sin, out_q_dtype=out_q_dtype, out_k_dtype=out_k_dtype, is_bwd=False)
+        out_q, out_k = _launch_rotary(
+            q4,
+            k4,
+            cos,
+            sin,
+            out_q_dtype=out_q_dtype,
+            out_k_dtype=out_k_dtype,
+            interleaved_in=interleaved_in,
+            is_bwd=False,
+        )
         ctx.save_for_backward(cos, sin)
         ctx.unsqueeze_dim = unsqueeze_dim
+        ctx.interleaved_in = interleaved_in
         ctx.q_dtype = q4.dtype
         ctx.k_dtype = k4.dtype
         if unsqueeze_dim == 2:
@@ -255,19 +305,46 @@ class _FusedRotaryQK(torch.autograd.Function):
         if need_q and need_k:
             dq4 = _prepare_4d(grad_q, ctx.unsqueeze_dim)
             dk4 = _prepare_4d(grad_k, ctx.unsqueeze_dim)
-            dq, dk = _launch_rotary(dq4, dk4, cos, sin, out_q_dtype=ctx.q_dtype, out_k_dtype=ctx.k_dtype, is_bwd=True)
+            dq, dk = _launch_rotary(
+                dq4,
+                dk4,
+                cos,
+                sin,
+                out_q_dtype=ctx.q_dtype,
+                out_k_dtype=ctx.k_dtype,
+                interleaved_in=ctx.interleaved_in,
+                is_bwd=True,
+            )
         elif need_q:
             dq4 = _prepare_4d(grad_q, ctx.unsqueeze_dim)
-            dq, dk = _launch_rotary(dq4, None, cos, sin, out_q_dtype=ctx.q_dtype, out_k_dtype=None, is_bwd=True)
+            dq, dk = _launch_rotary(
+                dq4,
+                None,
+                cos,
+                sin,
+                out_q_dtype=ctx.q_dtype,
+                out_k_dtype=None,
+                interleaved_in=ctx.interleaved_in,
+                is_bwd=True,
+            )
         elif need_k:
             dk4 = _prepare_4d(grad_k, ctx.unsqueeze_dim)
-            dk, dq = _launch_rotary(dk4, None, cos, sin, out_q_dtype=ctx.k_dtype, out_k_dtype=None, is_bwd=True)
+            dk, dq = _launch_rotary(
+                dk4,
+                None,
+                cos,
+                sin,
+                out_q_dtype=ctx.k_dtype,
+                out_k_dtype=None,
+                interleaved_in=ctx.interleaved_in,
+                is_bwd=True,
+            )
         else:
             dq = dk = None
         if ctx.unsqueeze_dim == 2:
             dq = None if dq is None else dq.transpose(1, 2)
             dk = None if dk is None else dk.transpose(1, 2)
-        return dq, dk, None, None, None
+        return dq, dk, None, None, None, None
 
 
 def supports_fused_rotary(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, unsqueeze_dim: int) -> bool:
@@ -303,6 +380,18 @@ def supports_fused_rotary(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor,
     )
 
 
+def _supports_fused_rotary_pair(
+    q: torch.Tensor, k: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, unsqueeze_dim: int
+) -> bool:
+    return (
+        supports_fused_rotary(q, cos, sin, unsqueeze_dim)
+        and supports_fused_rotary(k, cos, sin, unsqueeze_dim)
+        and q.shape[0] == k.shape[0]
+        and q.shape[-1] == k.shape[-1]
+        and q.shape[2 if unsqueeze_dim == 1 else 1] == k.shape[2 if unsqueeze_dim == 1 else 1]
+    )
+
+
 def fused_rotary_pos_emb_single(
     x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, unsqueeze_dim: int = 1
 ) -> torch.Tensor:
@@ -321,13 +410,23 @@ def fused_rotary_pos_emb(
     unsqueeze_dim: int = 1,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Fused Q/K ``rotate_half`` RoPE (full or leading-partial) in one Triton launch, matching Qwen3.5, Qwen3-Next,
-    Zaya, and Laguna's ``apply_rotary_pos_emb``."""
-    if (
-        supports_fused_rotary(q, cos, sin, unsqueeze_dim)
-        and supports_fused_rotary(k, cos, sin, unsqueeze_dim)
-        and q.shape[0] == k.shape[0]
-        and q.shape[-1] == k.shape[-1]
-        and q.shape[2 if unsqueeze_dim == 1 else 1] == k.shape[2 if unsqueeze_dim == 1 else 1]
-    ):
-        return _FusedRotaryQK.apply(q, k, cos, sin, unsqueeze_dim)
+    Zaya, Laguna, Mistral 4, and GLM-4.7-Flash's ``apply_rotary_pos_emb``."""
+    if _supports_fused_rotary_pair(q, k, cos, sin, unsqueeze_dim):
+        return _FusedRotaryQK.apply(q, k, cos, sin, unsqueeze_dim, False)
     return _eager_single(q, cos, sin, unsqueeze_dim), _eager_single(k, cos, sin, unsqueeze_dim)
+
+
+def fused_rotary_pos_emb_interleave(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    position_ids=None,
+    unsqueeze_dim: int = 1,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Fused Q/K interleaved-in de-interleaving RoPE in one Triton launch, matching Mistral 4 and GLM-4.7-Flash's
+    ``apply_rotary_pos_emb_interleave``."""
+    del position_ids
+    if _supports_fused_rotary_pair(q, k, cos, sin, unsqueeze_dim) and cos.shape[-1] == q.shape[-1]:
+        return _FusedRotaryQK.apply(q, k, cos, sin, unsqueeze_dim, True)
+    return _eager_interleave_single(q, cos, sin, unsqueeze_dim), _eager_interleave_single(k, cos, sin, unsqueeze_dim)
