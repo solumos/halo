@@ -257,18 +257,18 @@ LIGER_FAMILY_SPECS: tuple[LigerFamilySpec, ...] = (
         delegates_to_upstream=True,
         upstream_off=("rms_norm",),
     ),
-    # Gemma 4: the norms (fp32 normalize and weight multiply, some weightless) take torch's fused kernel.
-    # Upstream owns the rotary (off) and the head. `geglu` is taken over for `Gemma4TextMLP`, the dense
-    # MLP beside every layer's experts: upstream's swap never checks the activation.
+    # Gemma 4: native torch RMSNorm (fp32 normalize and weight multiply, some weightless), toolkit fused GeGLU on
+    # `Gemma4TextMLP`, and coarse-chunk FLCE with `final_logit_softcapping` on both the text causal LM and the
+    # multimodal wrapper (`[B*S, 262144]` logits plane binds memory). Rotary stays eager (dual-dim / partial).
     LigerFamilySpec(
-        model_types=("gemma4_text",),
+        model_types=("gemma4", "gemma4_text"),
         modeling_module="transformers.models.gemma4.modeling_gemma4",
         rms_norm=("Gemma4RMSNorm",),
         rms_norm_casting_mode="gemma",
         rms_norm_kernel="native",
         glu_mlp=("Gemma4TextMLP",),
-        delegates_to_upstream=True,
-        upstream_off=("geglu", "rms_norm"),
+        causal_lm=("Gemma4ForCausalLM", "Gemma4ForConditionalGeneration"),
+        flce_default=True,
     ),
     # Inkling. `InklingMLP` scales its output by a trained `global_scale`, so the fused GLU would
     # drop a parameter; positions enter as a learned relative-logit bias, so there is no rotary.

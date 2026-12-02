@@ -6,7 +6,14 @@ import types
 
 import pytest
 import torch
-from transformers import Cohere2Config, Cohere2ForCausalLM, NemotronHConfig, NemotronHForCausalLM
+from transformers import (
+    Cohere2Config,
+    Cohere2ForCausalLM,
+    Gemma4Config,
+    Gemma4ForConditionalGeneration,
+    NemotronHConfig,
+    NemotronHForCausalLM,
+)
 from transformers.loss.loss_utils import ForCausalLMLoss
 from transformers.models.cohere2_moe import Cohere2MoeConfig, Cohere2MoeForCausalLM
 from transformers.models.glm4_moe_lite import Glm4MoeLiteConfig, Glm4MoeLiteForCausalLM
@@ -19,6 +26,7 @@ from halo.models.head_transform import HeadTransform
 from tests.common.models import (
     TINY_ALTERNATING_SLIDING_CONFIG,
     TINY_COHERE2_MOE_CONFIG,
+    TINY_GEMMA4_MOE_CONFIG,
     TINY_GLM4_MOE_LITE_CONFIG,
     TINY_NEMOTRON_H_CONFIG,
 )
@@ -74,11 +82,26 @@ def test_fused_loss_trains_the_configured_logit_scale(family, monkeypatch):
     torch.testing.assert_close(unfused.loss, native.loss)
 
 
-def test_fused_loss_refuses_a_softcapped_head(monkeypatch):
-    model = _tiny_fused_model("glm4_moe_lite", monkeypatch, final_logit_softcapping=30.0)
-    input_ids, labels = _batch(model)
-    with pytest.raises(ValueError, match="fused_linear_cross_entropy: false"):
-        model(input_ids=input_ids, labels=labels)
+def test_fused_loss_trains_the_configured_softcap():
+    """Gemma 4's softcapped multimodal wrapper runs through the coarse-chunk fused linear CE and matches native."""
+    torch.manual_seed(0)
+    config = Gemma4Config(text_config={**TINY_GEMMA4_MOE_CONFIG, "final_logit_softcapping": 30.0})
+    model = Gemma4ForConditionalGeneration(config).train()
+    spec = next(spec for spec in LIGER_FAMILY_SPECS if "gemma4" in spec.model_types)
+    apply_fused_modules_to_model(model, spec, {"fused_linear_cross_entropy": True})
+    generator = torch.Generator().manual_seed(1)
+    input_ids = torch.randint(0, config.text_config.vocab_size, (2, 12), generator=generator)
+    labels = input_ids.clone()
+    labels[:, :3] = -100
+    with torch.no_grad():
+        native = type(model).forward(model, input_ids=input_ids, labels=labels)
+        fused = model(input_ids=input_ids, labels=labels, return_token_accuracy=True)
+        unfused = model(input_ids=input_ids, labels=labels, skip_logits=False)
+    assert fused.logits is None, "the forward did not take the fused path"
+    assert fused.token_accuracy is not None, "return_token_accuracy did not populate token_accuracy"
+    torch.testing.assert_close(fused.loss, native.loss, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(unfused.logits, native.logits)
+    torch.testing.assert_close(unfused.loss, native.loss)
 
 
 def test_fused_loss_refuses_a_vocabulary_cut(monkeypatch):

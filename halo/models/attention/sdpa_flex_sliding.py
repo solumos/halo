@@ -13,6 +13,7 @@ from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 from halo.env import env_flag
 from halo.hardware import is_blackwell_gpu
 from halo.kernels.fp32_matmul import bmm_fp32, to_autocast_dtype
+from halo.kernels.tiled_gqa_causal_attention import tiled_gqa_causal_attention, warm_tiled_gqa_causal_kernels
 from halo.log import warn_once
 from halo.models.attention.gpt_oss_sinks import uses_gpt_oss_sinks
 from halo.models.attention.layout import AttentionCall, attention_call, attention_calls, has_sliding_window_layers
@@ -61,6 +62,9 @@ _INTERVAL_ROWS = 256
 # On the dense mask (empty for a mask SDPA serves), so every layer of a forward shares them and they are freed with it.
 _BLOCK_MASKS_ATTR = "_flex_sliding_block_masks"
 _DOCUMENTS_ATTR = "_flex_sliding_documents"
+_DOC_IDS_ATTR = "_flex_sliding_doc_ids"
+# Minimum sequence length where tiled GQA causal attention beats the un-tiled matmul path on wide-head global layers.
+_TILED_WIDE_MIN_SEQ = 512
 # ``custom_mask_type`` of the mem-efficient kernel: causal from each document's first query and key.
 _CAUSAL_FROM_TOP_LEFT = 1
 
@@ -167,6 +171,24 @@ def causal_documents(attention_mask: torch.Tensor) -> tuple[torch.Tensor, int] |
             documents = cu_seqlens, int(cu_seqlens.diff().max())
     setattr(attention_mask, _DOCUMENTS_ATTR, documents)
     return documents
+
+
+def _document_ids(attention_mask: torch.Tensor) -> torch.Tensor | None:
+    """``[B, S]`` int32 document ids derived from :func:`causal_documents`, cached on ``attention_mask``."""
+    if hasattr(attention_mask, _DOC_IDS_ATTR):
+        return getattr(attention_mask, _DOC_IDS_ATTR)
+    documents = causal_documents(attention_mask)
+    if documents is None:
+        doc_ids = None
+    else:
+        cu_seqlens, _ = documents
+        lengths = cu_seqlens.diff()
+        doc_ids = torch.repeat_interleave(
+            torch.arange(lengths.numel(), dtype=torch.int32, device=cu_seqlens.device),
+            lengths,
+        ).view(attention_mask.shape[0], attention_mask.shape[-2])
+    setattr(attention_mask, _DOC_IDS_ATTR, doc_ids)
+    return doc_ids
 
 
 def _padded_rows(tensor: torch.Tensor) -> list[torch.Tensor]:
@@ -407,6 +429,21 @@ def _varlen_serves(query: torch.Tensor, key: torch.Tensor, attention_mask: torch
     )
 
 
+def tiled_wide_attn_enabled() -> bool:
+    return env_flag("HALO_TILED_WIDE_ATTN", True)
+
+
+def _tiled_wide_serves(query: torch.Tensor, key: torch.Tensor) -> bool:
+    return (
+        tiled_wide_attn_enabled()
+        and query.shape[-1] > FLASH_MAX_HEAD_DIM
+        and query.shape[-2] == key.shape[-2]
+        and query.shape[-2] >= _TILED_WIDE_MIN_SEQ
+        and query.shape[1] % key.shape[1] == 0
+        and (query.dtype in (torch.bfloat16, torch.float16) or torch.is_autocast_enabled(query.device.type))
+    )
+
+
 def flex_sliding_attention(
     module: torch.nn.Module,
     query: torch.Tensor,
@@ -419,8 +456,9 @@ def flex_sliding_attention(
     is_causal: bool | None = None,
     **kwargs,
 ) -> tuple[torch.Tensor, None]:
-    """Mem-efficient-only causal global calls within the budget on matmul attention, masked causal calls on
-    FlexAttention, wide-head ones past the budget on mem-efficient attention per document, the rest on ``sdpa``."""
+    """Wide-head causal global calls on query-tiled GQA attention (O(B*H*S) memory, zero KV repeat), short or
+    non-tiled mem-efficient-only global calls within the budget on matmul attention, masked causal calls on
+    FlexAttention, wide-head packed rows on per-document mem-efficient attention if tiling is off, else ``sdpa``."""
     boolean_mask = attention_mask is None or attention_mask.dtype == torch.bool
     eligible = (
         query.is_cuda
@@ -438,6 +476,14 @@ def flex_sliding_attention(
         and (query.shape[-1] > FLASH_MAX_HEAD_DIM or not torch.backends.cuda.flash_sdp_enabled())
     )
     scale = query.shape[-1] ** -0.5 if scaling is None else scaling
+    if mem_efficient_only and _tiled_wide_serves(query, key):
+        causal = module.is_causal if is_causal is None else is_causal
+        if attention_mask is None and causal:
+            return tiled_gqa_causal_attention(query, key, value, scale), None
+        if _varlen_serves(query, key, attention_mask):
+            doc_ids = _document_ids(attention_mask)
+            if doc_ids is not None:
+                return tiled_gqa_causal_attention(query, key, value, scale, doc_ids=doc_ids), None
     if (
         mem_efficient_only
         and query.shape[:-1].numel() * key.shape[-2] * _SAVED_BYTES_PER_SCORE <= MATMUL_GLOBAL_BUDGET_BYTES
@@ -510,10 +556,15 @@ def warm_flex_sliding_kernels(
     if effective_attn_implementation(model.config) != SDPA_FLEX_SLIDING:
         return
     calls = flex_attention_calls(model)
-    if not calls:  # no graph for a later mode to miss
+    warm_wide = tiled_wide_attn_enabled() and has_head_dim_beyond_flash(model.config)
+    if not calls and not warm_wide:  # no graph for a later mode to miss
         return
     if device is None:
         device = torch.device(f"cuda:{torch.cuda.current_device()}")
+    if warm_wide:
+        warm_tiled_gqa_causal_kernels(dtype=dtype, device=device)
+    if not calls:
+        return
     for call in sorted(calls, key=str):
         span = max(call.window or 0, _TILE)
         seq = 2 * span + 3  # past the window and a tile, off the tile edge (the padded path)

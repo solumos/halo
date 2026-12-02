@@ -15,6 +15,7 @@ from liger_kernel.transformers.model.loss_utils import LigerForCausalLMLoss, unp
 from liger_kernel.transformers.model.output_classes import LigerMoeCausalLMOutputWithPast
 from transformers.loss import loss_utils
 
+from halo.kernels.fused_linear_ce import coarse_chunk_fused_linear_cross_entropy
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX, chunked_token_sum, cross_entropy_sum, logit_chunk_rows
 from halo.models.head_transform import HeadTransform, resolve_head_transform, resolve_head_transform_spec
 from halo.models.introspection.config_access import get_config_field
@@ -23,6 +24,10 @@ from halo.models.upstream.upstream_guard import resolve_cache_name, takes_legacy
 
 # Captured before any patch so the CPU / unsupported-kwarg fallback below cannot recurse.
 _TORCH_CROSS_ENTROPY = F.cross_entropy
+# Vocabularies at or above this width trigger tiny-M chunking in stock Liger FLCE (inc_factor = ceil(V / H)); routing
+# them through the coarse-chunk fused kernel keeps head GEMMs compute-bound while bounding peak logits memory.
+_COARSE_FLCE_MIN_VOCAB = 131_072
+_LOSS_ONLY_KWARGS = ("num_items_in_batch", "ignore_index", "return_token_accuracy", "use_token_scaling")
 
 
 @functools.lru_cache(maxsize=1)
@@ -100,11 +105,11 @@ def _resolve_fused_scoring(model: nn.Module, skip_logits: bool | None, has_label
     if skip_logits is None:
         skip_logits = model.training and has_labels
     transform = resolve_head_transform_spec(type(model)).transform(model.config)
-    if skip_logits and (transform.softcap is not None or transform.vocab_size is not None):
+    if skip_logits and transform.vocab_size is not None:
         raise ValueError(
             f"Liger fused_linear_cross_entropy cannot reproduce the head of {type(model).__name__} "
             f"({transform}): the fused loss contracts the hidden states with lm_head.weight directly, "
-            f"so a softcap or a vocabulary cut would be dropped. Set fused_linear_cross_entropy: false "
+            f"so a vocabulary cut would be dropped. Set fused_linear_cross_entropy: false "
             f"in liger_kernel_config."
         )
     return skip_logits, transform
@@ -144,6 +149,25 @@ def _fused_causal_lm_loss(
     fused_hidden_states = transform.scale_hidden(hidden_states)
     if transform.logit_scale is not None:
         fused_hidden_states = fused_hidden_states * transform.logit_scale
+    use_token_scaling = bool(kwargs.get("use_token_scaling", False))
+    if transform.softcap is not None and use_token_scaling:
+        raise ValueError(
+            f"Liger fused_linear_cross_entropy with use_token_scaling=True does not support softcap "
+            f"({transform.softcap}) on {type(model).__name__}. Set fused_linear_cross_entropy: false."
+        )
+    if (
+        transform.softcap is not None or model.lm_head.weight.shape[0] >= _COARSE_FLCE_MIN_VOCAB
+    ) and not use_token_scaling:
+        return coarse_chunk_fused_linear_cross_entropy(
+            fused_hidden_states,
+            model.lm_head.weight,
+            labels=labels,
+            shift_labels=shift_labels,
+            softcap=transform.softcap,
+            ignore_index=kwargs.get("ignore_index", LABEL_IGNORE_INDEX),
+            num_items_in_batch=kwargs.get("num_items_in_batch"),
+            return_token_accuracy=bool(kwargs.get("return_token_accuracy", False)),
+        )
     result = LigerForCausalLMLoss(
         hidden_states=fused_hidden_states,
         lm_head_weight=model.lm_head.weight,
@@ -159,9 +183,9 @@ def _fused_causal_lm_loss(
 
 def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool = False) -> Callable:
     """A fused-loss ``forward`` applying the family's head transform. A logit scale folds onto the hidden states
-    (``(s·h) @ Wᵀ == s·(h @ Wᵀ)``), bit-exact in bf16 for power-of-two scales; a softcap or vocabulary cut is refused.
-    ``router_aux_loss_in_head`` refuses ``output_router_logits``, since nothing would add that term to the
-    objective. ``fp32_logits`` casts the logits of a forward that returns them, as the family's own head does. The
+    (``(s·h) @ Wᵀ == s·(h @ Wᵀ)``), a softcap runs in the coarse-chunk Triton cross-entropy kernel, and a vocabulary
+    cut is refused. ``router_aux_loss_in_head`` refuses ``output_router_logits``, since nothing would add that term to
+    the objective. ``fp32_logits`` casts the logits of a forward that returns them, as the family's own head does. The
     backbone takes and returns the cache under the name its forward declares, since remote code keeps the legacy one."""
 
     @takes_legacy_cache_names
@@ -179,6 +203,7 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
         **kwargs,
     ) -> LigerMoeCausalLMOutputWithPast:
         shift_labels = kwargs.pop("shift_labels", None)
+        loss_kwargs = {name: kwargs.pop(name) for name in _LOSS_ONLY_KWARGS if name in kwargs}
         # From kwargs: `honors_router_logits_flag` looks for this parameter on the forward, and declaring it would
         # report that a family whose head lacks it honors the flag, moving its router balancing off `bias_update`.
         explicit_router_logits = kwargs.pop("output_router_logits", None)
@@ -205,15 +230,22 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
         logits = loss = token_accuracy = None
         if skip_logits:
             loss, token_accuracy = _fused_causal_lm_loss(
-                self, transform, kept_hidden_states, labels, shift_labels, kwargs
+                self, transform, kept_hidden_states, labels, shift_labels, loss_kwargs
             )
         else:
             logits = transform.project(self.lm_head, kept_hidden_states)
             if fp32_logits:
                 logits = logits.float()
             if labels is not None or shift_labels is not None:
+                unfused_loss_kwargs = {
+                    k: v for k, v in loss_kwargs.items() if k not in ("return_token_accuracy", "use_token_scaling")
+                }
                 loss = self.loss_function(
-                    logits=logits, labels=labels, shift_labels=shift_labels, vocab_size=logits.shape[-1], **kwargs
+                    logits=logits,
+                    labels=labels,
+                    shift_labels=shift_labels,
+                    vocab_size=logits.shape[-1],
+                    **unfused_loss_kwargs,
                 )
 
         # Liger's own output class: TRL reads token_accuracy off it whenever use_liger_kernel is on.

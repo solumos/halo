@@ -1,0 +1,118 @@
+#!/usr/bin/env python
+"""Query-tiled GQA causal attention parity against an fp64 reference on CPU across tile budgets, GQA groups, batched
+inputs, packed multi-document masks and partial input-gradient requirements."""
+
+from __future__ import annotations
+
+import pytest
+import torch
+
+from halo.kernels import tiled_gqa_causal_attention as tiled_attn
+
+
+def _reference_attention(
+    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, scale: float, doc_ids: torch.Tensor | None
+) -> torch.Tensor:
+    batch, heads, seq, _ = q.shape
+    group = heads // k.shape[1]
+    k_rep = k.repeat_interleave(group, dim=1)
+    v_rep = v.repeat_interleave(group, dim=1)
+    scores = (q @ k_rep.transpose(-1, -2)) * scale
+    pos = torch.arange(seq, device=q.device)
+    allowed = pos[None, :] <= pos[:, None]
+    if doc_ids is None:
+        mask = allowed[None, None, :, :]
+    else:
+        mask = (doc_ids[:, :, None] == doc_ids[:, None, :]) & allowed[None, :, :]
+        mask = mask[:, None, :, :]
+    probs = torch.softmax(scores.masked_fill(~mask, float("-inf")), dim=-1)
+    return (probs @ v_rep).transpose(1, 2)
+
+
+@pytest.mark.parametrize("packed", [False, True], ids=["causal", "packed"])
+@pytest.mark.parametrize("batch,seq", [(1, 150), (3, 73)], ids=["b1_s150", "b3_s73"])
+@pytest.mark.parametrize("budget", [1 << 14, 1 << 26], ids=["multi_tile", "single_tile"])
+def test_tiled_gqa_causal_attention_matches_fp64_reference(monkeypatch, packed, batch, seq, budget):
+    monkeypatch.setattr(tiled_attn, "TILE_SCORE_ELEMENTS", budget)
+    monkeypatch.setattr(tiled_attn, "_MIN_TILE_Q", 16)
+    monkeypatch.setattr(tiled_attn, "_MAX_TILE_Q", 64)
+
+    torch.manual_seed(0)
+    heads, kv_heads, dim, scale = 8, 2, 32, 1.0
+    q = torch.randn(batch, heads, seq, dim, dtype=torch.float64, requires_grad=True)
+    k = torch.randn(batch, kv_heads, seq, dim, dtype=torch.float64, requires_grad=True)
+    v = torch.randn(batch, kv_heads, seq, dim, dtype=torch.float64, requires_grad=True)
+    grad = torch.randn(batch, seq, heads, dim, dtype=torch.float64)
+
+    if packed:
+        doc_ids = torch.zeros(batch, seq, dtype=torch.int32)
+        for row in range(batch):
+            cut1 = seq // 3 + row
+            cut2 = (2 * seq) // 3
+            doc_ids[row, cut1:cut2] = 1
+            doc_ids[row, cut2:] = 2
+    else:
+        doc_ids = None
+
+    q_ref, k_ref, v_ref = (t.detach().clone().requires_grad_(True) for t in (q, k, v))
+    expected = _reference_attention(q_ref, k_ref, v_ref, scale, doc_ids)
+    expected.backward(grad)
+
+    out = tiled_attn.tiled_gqa_causal_attention(q, k, v, scale, doc_ids=doc_ids)
+    out.backward(grad)
+
+    torch.testing.assert_close(out, expected, rtol=1e-11, atol=1e-11)
+    torch.testing.assert_close(q.grad, q_ref.grad, rtol=1e-10, atol=1e-10)
+    torch.testing.assert_close(k.grad, k_ref.grad, rtol=1e-10, atol=1e-10)
+    torch.testing.assert_close(v.grad, v_ref.grad, rtol=1e-10, atol=1e-10)
+
+
+@pytest.mark.parametrize("trainable", [(True, False, False), (False, True, False), (False, False, True)])
+def test_tiled_gqa_causal_attention_respects_partial_grad_flags(monkeypatch, trainable):
+    monkeypatch.setattr(tiled_attn, "TILE_SCORE_ELEMENTS", 1 << 13)
+    monkeypatch.setattr(tiled_attn, "_MIN_TILE_Q", 16)
+    monkeypatch.setattr(tiled_attn, "_MAX_TILE_Q", 32)
+
+    torch.manual_seed(3)
+    q = torch.randn(2, 4, 48, 16, dtype=torch.float64, requires_grad=trainable[0])
+    k = torch.randn(2, 1, 48, 16, dtype=torch.float64, requires_grad=trainable[1])
+    v = torch.randn(2, 1, 48, 16, dtype=torch.float64, requires_grad=trainable[2])
+    grad = torch.randn(2, 48, 4, 16, dtype=torch.float64)
+
+    q_ref = q.detach().clone().requires_grad_(trainable[0])
+    k_ref = k.detach().clone().requires_grad_(trainable[1])
+    v_ref = v.detach().clone().requires_grad_(trainable[2])
+
+    expected = _reference_attention(q_ref, k_ref, v_ref, 0.25, None)
+    expected.backward(grad)
+    out = tiled_attn.tiled_gqa_causal_attention(q, k, v, 0.25)
+    out.backward(grad)
+
+    torch.testing.assert_close(out, expected, rtol=1e-11, atol=1e-11)
+    for got, want, req in (
+        (q.grad, q_ref.grad, trainable[0]),
+        (k.grad, k_ref.grad, trainable[1]),
+        (v.grad, v_ref.grad, trainable[2]),
+    ):
+        if req:
+            torch.testing.assert_close(got, want, rtol=1e-10, atol=1e-10)
+        else:
+            assert got is None
+
+
+def test_plan_query_tiles_covers_sequence_and_bounds_score_elements():
+    for batch, heads, seq in ((1, 16, 1024), (48, 16, 1024), (12, 16, 4096), (1, 16, 16384), (1, 16, 32768)):
+        tiles = tiled_attn._plan_query_tiles(batch, heads, seq)
+        covered: set[tuple[int, int]] = set()
+        for tile in tiles:
+            assert 0 <= tile.b_start < tile.b_end <= batch
+            assert 0 <= tile.q_start < tile.q_end <= seq
+            score_elems = (tile.b_end - tile.b_start) * heads * (tile.q_end - tile.q_start) * tile.q_end
+            assert score_elems <= tiled_attn.TILE_SCORE_ELEMENTS
+            for b in range(tile.b_start, tile.b_end):
+                covered.add((b, tile.q_start))
+        assert len({b for b, _ in covered}) == batch
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

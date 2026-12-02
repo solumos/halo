@@ -250,23 +250,37 @@ def test_global_logits_stay_fp32_at_gemma4_scale():
             t.grad = None
         return errs
 
+    tiled_calls = []
+    tiled_path = _counting(sdpa_flex_sliding.tiled_gqa_causal_attention, tiled_calls)
+    with patch.object(sdpa_flex_sliding, "tiled_gqa_causal_attention", tiled_path):
+        tiled = errors(
+            sdpa_flex_sliding.flex_sliding_attention(
+                causal_attention(heads, kv_heads, dim), q, k, v, None, scaling=1.0
+            )[0]
+        )
+    assert tiled_calls == [1], "the call must take the tiled GQA causal path by default"
+
     calls = []
     matmul_path = _counting(sdpa_flex_sliding._matmul_global_attention, calls)
-    with patch.object(sdpa_flex_sliding, "_matmul_global_attention", matmul_path):
+    with (
+        patch.dict(os.environ, {"HALO_TILED_WIDE_ATTN": "0"}),
+        patch.object(sdpa_flex_sliding, "_matmul_global_attention", matmul_path),
+    ):
         matmul = errors(
             sdpa_flex_sliding.flex_sliding_attention(
                 causal_attention(heads, kv_heads, dim), q, k, v, None, scaling=1.0
             )[0]
         )
-    assert calls == [1], "the call must take the matmul path"
+    assert calls == [1], "with HALO_TILED_WIDE_ATTN=0 the call must take the matmul path"
     with sdpa_kernel([SDPBackend.EFFICIENT_ATTENTION]):
         sdpa = errors(
             torch.nn.functional.scaled_dot_product_attention(
                 q, k.repeat_interleave(group, 1), v.repeat_interleave(group, 1), is_causal=True, scale=1.0
             ).transpose(1, 2)
         )
-    for name, got, floor in zip(("output", "query grad", "key grad", "value grad"), matmul, sdpa, strict=True):
-        assert got <= 1.5 * floor, f"{name}: matmul error {got:.2e} against mem-efficient SDPA's {floor:.2e}"
+    for label, candidate in (("tiled", tiled), ("matmul", matmul)):
+        for name, got, floor in zip(("output", "query grad", "key grad", "value grad"), candidate, sdpa, strict=True):
+            assert got <= 1.5 * floor, f"{label} {name}: error {got:.2e} against mem-efficient SDPA's {floor:.2e}"
 
 
 def test_global_matmul_saves_the_budgeted_bytes():
