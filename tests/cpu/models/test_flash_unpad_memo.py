@@ -14,6 +14,7 @@ from halo.model_loading import model_preparation
 from halo.models.attention.backend_setup import (
     patch_transformers_flash_mask_memo,
     patch_transformers_flash_unpad_memo,
+    patch_transformers_packed_sequence_probe,
 )
 from halo.models.gradient_checkpointing import enable_scoped_gradient_checkpointing
 from tests.common.packed_flash_varlen import AttentionHostReads, ReferenceFlash, hide_kernels
@@ -53,6 +54,9 @@ def flash_path(monkeypatch) -> FlashPath:
     for name in _FLASH_STATE:
         monkeypatch.setattr(flash_utils, name, getattr(flash_utils, name))
     monkeypatch.setattr(masking_utils, "flash_attention_mask", masking_utils.flash_attention_mask)
+    monkeypatch.setattr(masking_utils, "_preprocess_mask_arguments", masking_utils._preprocess_mask_arguments)
+    if getattr(masking_utils._preprocess_mask_arguments, "_halo_packed_probe_skip", False):
+        masking_utils._preprocess_mask_arguments = inspect.unwrap(masking_utils._preprocess_mask_arguments)
     monkeypatch.setattr(
         masking_utils.ALL_MASK_ATTENTION_FUNCTIONS,
         "_global_mapping",
@@ -237,6 +241,23 @@ def test_flash_mask_memo_deduplicates_hybrid_mask_checks_and_invalidates_on_muta
         assert masking_utils.flash_attention_mask(2, 8, 8, attention_mask=inf_mask) is None
         assert masking_utils.flash_attention_mask(2, 8, 8, attention_mask=inf_mask) is None
     assert calls == 5
+
+
+@pytest.mark.parametrize("reentrant", [True, False], ids=["reentrant", "non_reentrant"])
+def test_hybrid_full_and_sliding_shares_one_flash_mask_and_unpad_derivation(flash_path, reentrant):
+    """With the flash-mask memo and bool-cast memo installed, Gemma 2's full and sliding layers share a single
+    all-ones check and a single unpad derivation (3 host reads instead of 6) with bitwise-equal logits and grads."""
+    tiny, _ = _FAMILIES["gemma2"]
+    base = _step(flash_path, tiny, layers=4, reentrant=reentrant)
+    patch_transformers_packed_sequence_probe()
+    patch_transformers_flash_mask_memo()
+    patch_transformers_flash_unpad_memo()
+    memo = _step(flash_path, tiny, layers=4, reentrant=reentrant)
+    assert (memo.forward_derivations, memo.recompute_derivations) == (1, 0), memo
+    assert len(memo.forward_reads) == _MASK_CHECK_READS + _DERIVATION_READS, memo.forward_reads
+    assert torch.equal(memo.logits, base.logits)
+    assert memo.grads.keys() == base.grads.keys()
+    assert all(torch.equal(memo.grads[name], grad) for name, grad in base.grads.items())
 
 
 if __name__ == "__main__":
