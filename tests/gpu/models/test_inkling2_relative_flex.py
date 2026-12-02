@@ -243,9 +243,8 @@ def check_fused_glu_and_norms() -> None:
         dy = torch.randn((257, 2304), device=DEV, generator=gen).to(dtype)
 
         g_r, u_r = gu_ref.chunk(2, dim=-1)
-        out_r = (
-            torch.tanh(g_r.float() / 4.0) * 4.0 * torch.sigmoid(g_r.float()) * (torch.tanh(u_r.float() / 25.0) * 25.0)
-        ).to(dtype)
+        g_rf, u_rf = g_r.float(), u_r.float()
+        out_r = (torch.tanh(g_rf / 4.0) * 4.0 * torch.sigmoid(g_rf) * (torch.tanh(u_rf / 25.0) * 25.0)).to(dtype)
         out_r.backward(dy)
 
         g_f, u_f = gu_fus.chunk(2, dim=-1)
