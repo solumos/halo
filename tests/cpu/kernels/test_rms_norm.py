@@ -75,6 +75,22 @@ y_lo.sum().backward()
 if x_lo.grad is None or w_lo.grad is not None:
     findings.append("frozen_weight grad mask mismatch")
 
+# Uniformly row-strided inputs (e.g. MLA compressed_kv split [512, 64] or Qwen3.5 q_norm chunk) run zero-copy.
+parent = torch.randn(2, 5, 160, dtype=torch.bfloat16)
+x_strided_ref = parent[..., :96].detach().clone().requires_grad_()
+x_strided_got = parent[..., :96].detach().requires_grad_()
+w_s_ref = torch.randn(96, dtype=torch.float32, requires_grad=True)
+w_s_got = w_s_ref.detach().clone().requires_grad_()
+dy_parent = torch.randn(2, 5, 160, dtype=torch.bfloat16)
+dy_strided = dy_parent[..., :96]
+y_s_ref = _eager_rms_norm(x_strided_ref, w_s_ref, 1e-6, "gemma", 0.0)
+y_s_got = fused_rms_norm(x_strided_got, w_s_got, 1e-6, casting_mode="gemma")
+(y_s_ref * dy_strided).sum().backward()
+(y_s_got * dy_strided).sum().backward()
+for label, a, b in (("y", y_s_got, y_s_ref), ("dx", x_strided_got.grad, x_strided_ref.grad), ("dw", w_s_got.grad, w_s_ref.grad)):
+    if not torch.allclose(a, b, rtol=2e-2, atol=2e-2):
+        findings.append(f"strided {{label}}: max_diff={{(a.float() - b.float()).abs().max().item():.4e}}")
+
 # Empty rows must return empty output with zero weight grad.
 x_empty = torch.empty(0, 96, dtype=torch.bfloat16, requires_grad=True)
 w_empty = torch.ones(96, dtype=torch.float32, requires_grad=True)
