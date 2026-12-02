@@ -1,0 +1,218 @@
+#!/usr/bin/env python
+"""Microbenchmark of Muse Spark's release-shaped eager vs fused layer kernels and 202k-vocab head FLCE on one GPU:
+forward/backward ms per call, saved graph MiB, and peak MiB under frozen-base LoRA settings.
+
+    python tests/gpu/profiling/benchmark_muse_spark.py --tokens 4096 8192
+"""
+
+from __future__ import annotations
+
+import argparse
+import functools
+import os
+import time
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from liger_kernel.transformers.functional import liger_fused_linear_cross_entropy
+from transformers.models.muse_spark.configuration_muse_spark import MuseSparkTextConfig
+from transformers.models.muse_spark.modeling_muse_spark import (
+    MuseSparkResidualGate,
+    MuseSparkRMSNorm,
+    MuseSparkTextCenteredRMSNorm,
+    MuseSparkTextInputScaledRMSNorm,
+)
+
+from halo.kernels.muse_spark import (
+    input_scaled_rms_norm_residual_gate,
+    rms_norm_residual_gate,
+    rms_norm_scale_bthd_to_bhtd,
+    rms_norm_sigmoid_gate,
+)
+from halo.models.families.muse_spark import apply_muse_spark_patches
+
+KNOB = "HALO_MUSE_SPARK_KERNELS"
+_MIB = 2**20
+
+
+def _time_fwd_bwd(fn, inputs, calls: int) -> dict[str, float]:
+    out = fn()
+    cotangent = torch.randn_like(out) if out.ndim > 0 else None
+    for _ in range(3):
+        y = fn()
+        if cotangent is None:
+            torch.autograd.grad(y, inputs)
+        else:
+            torch.autograd.grad(y, inputs, cotangent)
+    torch.cuda.synchronize()
+    t0 = time.perf_counter()
+    for _ in range(calls):
+        fn()
+    torch.cuda.synchronize()
+    fwd_ms = (time.perf_counter() - t0) / calls * 1e3
+    bwd_s = 0.0
+    for _ in range(calls):
+        y = fn()
+        torch.cuda.synchronize()
+        t1 = time.perf_counter()
+        if cotangent is None:
+            torch.autograd.grad(y, inputs)
+        else:
+            torch.autograd.grad(y, inputs, cotangent)
+        torch.cuda.synchronize()
+        bwd_s += time.perf_counter() - t1
+    torch.cuda.empty_cache()
+    base = torch.cuda.memory_allocated()
+    torch.cuda.reset_peak_memory_stats()
+    y = fn()
+    torch.cuda.synchronize()
+    graph_mib = (torch.cuda.memory_allocated() - base) / _MIB
+    if cotangent is None:
+        torch.autograd.grad(y, inputs)
+    else:
+        torch.autograd.grad(y, inputs, cotangent)
+    peak_mib = (torch.cuda.max_memory_allocated() - base) / _MIB
+    return {"fwd_ms": fwd_ms, "bwd_ms": bwd_s / calls * 1e3, "graph_mib": graph_mib, "peak_mib": peak_mib}
+
+
+def _report(name: str, eager: dict[str, float], fused: dict[str, float], count: int) -> None:
+    e_tot = eager["fwd_ms"] + eager["bwd_ms"]
+    f_tot = fused["fwd_ms"] + fused["bwd_ms"]
+    spd = e_tot / max(f_tot, 1e-6)
+    saved_ms = (e_tot - f_tot) * count
+    print(
+        f"{name:34s}  eager {e_tot:6.2f} ms (peak {eager['peak_mib']:7.1f} MiB)  "
+        f"fused {f_tot:6.2f} ms (peak {fused['peak_mib']:7.1f} MiB)  "
+        f"{spd:4.2f}x  62L_delta {saved_ms:+7.1f} ms",
+        flush=True,
+    )
+
+
+def _eager_post_attn_res(res_gate, post_attn, res_h, x_h):
+    return res_gate(res_h, post_attn(x_h))
+
+
+def _eager_post_ffn_res(res_gate, post_ffn, res_h, x_h):
+    return res_gate(res_h, post_ffn(x_h))
+
+
+def _eager_qk_norm(post_attn, q_raw):
+    return post_attn(q_raw.transpose(1, 2)) * 5.473
+
+
+def _eager_o_norm_gate(post_attn, q_raw, g_raw, tokens):
+    return post_attn(q_raw).reshape(1, tokens, -1) * torch.sigmoid(g_raw)
+
+
+def _eager_head(lm_head, x_h, targets):
+    logits = lm_head(x_h) * 0.17677669529663687
+    logits = torch.tanh(logits / 20.0) * 20.0
+    return F.cross_entropy(logits.float(), targets)
+
+
+def _fused_head(lm_head, x_h, targets):
+    return liger_fused_linear_cross_entropy(
+        (x_h * 0.17677669529663687).contiguous(),
+        lm_head.weight,
+        targets,
+        None,
+        ignore_index=-100,
+        reduction="mean",
+        softcap=20.0,
+        accum_dtype=torch.float32,
+    ).loss
+
+
+def _bench_for_tokens(tokens: int, calls: int, modules: dict[str, nn.Module], dtype: torch.dtype) -> None:
+    post_exp = modules["post_exp"]
+    centered = modules["centered"]
+    post_attn = modules["post_attn"]
+    post_ffn = modules["post_ffn"]
+    res_gate = modules["res_gate"]
+    lm_head = modules["lm_head"]
+
+    print(f"\n=== Muse Spark Open release shapes: T={tokens} (bf16, frozen base / LoRA) ===", flush=True)
+
+    x_exp = torch.randn(tokens * 8, 4096, device="cuda", dtype=dtype, requires_grad=True)
+    os.environ[KNOB] = "0"
+    e1 = _time_fwd_bwd(functools.partial(post_exp, x_exp), (x_exp,), calls)
+    os.environ[KNOB] = "1"
+    f1 = _time_fwd_bwd(functools.partial(post_exp, x_exp), (x_exp,), calls)
+    _report("post_expert_norm [8T,4096]", e1, f1, 62)
+
+    x_h = torch.randn(tokens, 8192, device="cuda", dtype=dtype, requires_grad=True)
+    os.environ[KNOB] = "0"
+    e2 = _time_fwd_bwd(functools.partial(centered, x_h), (x_h,), calls)
+    os.environ[KNOB] = "1"
+    f2 = _time_fwd_bwd(functools.partial(centered, x_h), (x_h,), calls)
+    _report("centered_rms_norm [T,8192]", e2, f2, 124)
+
+    res_h = torch.randn(tokens, 8192, device="cuda", dtype=dtype, requires_grad=True)
+    os.environ[KNOB] = "0"
+    e3 = _time_fwd_bwd(functools.partial(_eager_post_attn_res, res_gate, post_attn, res_h, x_h), (res_h, x_h), calls)
+    f3 = _time_fwd_bwd(
+        functools.partial(rms_norm_residual_gate, res_h, x_h, res_gate.gate, res_gate.temperature, res_gate.eps, 1e-8),
+        (res_h, x_h),
+        calls,
+    )
+    _report("post_attn_norm+res_gate [T,8192]", e3, f3, 62)
+
+    os.environ[KNOB] = "0"
+    e4 = _time_fwd_bwd(functools.partial(_eager_post_ffn_res, res_gate, post_ffn, res_h, x_h), (res_h, x_h), calls)
+    f4 = _time_fwd_bwd(
+        functools.partial(
+            input_scaled_rms_norm_residual_gate,
+            res_h,
+            x_h,
+            post_ffn.weight,
+            res_gate.gate,
+            res_gate.temperature,
+            res_gate.eps,
+            1e-8,
+        ),
+        (res_h, x_h),
+        calls,
+    )
+    _report("post_ffn_norm+res_gate [T,8192]", e4, f4, 62)
+
+    q_raw = torch.randn(1, tokens, 128, 64, device="cuda", dtype=dtype, requires_grad=True)
+    e5 = _time_fwd_bwd(functools.partial(_eager_qk_norm, post_attn, q_raw), (q_raw,), calls)
+    f5 = _time_fwd_bwd(functools.partial(rms_norm_scale_bthd_to_bhtd, q_raw, 1e-5, 5.473), (q_raw,), calls)
+    _report("q_norm+scale+transpose [T,128,64]", e5, f5, 62)
+
+    g_raw = torch.randn(1, tokens, 8192, device="cuda", dtype=dtype, requires_grad=True)
+    e6 = _time_fwd_bwd(functools.partial(_eager_o_norm_gate, post_attn, q_raw, g_raw, tokens), (q_raw, g_raw), calls)
+    f6 = _time_fwd_bwd(functools.partial(rms_norm_sigmoid_gate, q_raw, g_raw, 1e-5), (q_raw, g_raw), calls)
+    _report("o_norm+sigmoid_gate [T,128,64]", e6, f6, 62)
+
+    targets = torch.randint(0, 202048, (tokens,), device="cuda")
+    e7 = _time_fwd_bwd(functools.partial(_eager_head, lm_head, x_h, targets), (x_h,), max(3, calls // 3))
+    f7 = _time_fwd_bwd(functools.partial(_fused_head, lm_head, x_h, targets), (x_h,), max(3, calls // 3))
+    _report("lm_head_softcap_ce [T,202048]", e7, f7, 1)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--tokens", type=int, nargs="+", default=[4096, 8192])
+    parser.add_argument("--calls", type=int, default=15)
+    args = parser.parse_args()
+
+    apply_muse_spark_patches()
+    dtype = torch.bfloat16
+    cfg = MuseSparkTextConfig(hidden_size=8192)
+    modules = {
+        "post_exp": MuseSparkTextInputScaledRMSNorm(4096, eps=1e-8).cuda().to(dtype).requires_grad_(False),
+        "centered": MuseSparkTextCenteredRMSNorm(8192, eps=1e-5).cuda().to(dtype).requires_grad_(False),
+        "post_attn": MuseSparkRMSNorm(eps=1e-8, with_scale=False).cuda(),
+        "post_ffn": MuseSparkTextInputScaledRMSNorm(8192, eps=1e-8).cuda().to(dtype).requires_grad_(False),
+        "res_gate": MuseSparkResidualGate(cfg).cuda().to(dtype).requires_grad_(False),
+        "lm_head": nn.Linear(8192, 202048, bias=False, device="cuda", dtype=dtype).requires_grad_(False),
+    }
+    for tokens in args.tokens:
+        _bench_for_tokens(tokens, args.calls, modules, dtype)
+        torch.cuda.empty_cache()
+
+
+if __name__ == "__main__":
+    main()

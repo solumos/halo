@@ -3139,6 +3139,7 @@ _UNMANIFESTED_BENCHMARKS = {
     "profiling/benchmark_matmul_precision.py",
     "profiling/benchmark_memory_hierarchy.py",
     "profiling/benchmark_moe_block.py",
+    "profiling/benchmark_muse_spark.py",
     "profiling/benchmark_roofline.py",
     "profiling/benchmark_sft_dense.py",
     "profiling/benchmark_sft_ep.py",

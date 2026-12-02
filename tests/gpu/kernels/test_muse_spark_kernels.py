@@ -17,6 +17,12 @@ from transformers.models.muse_spark.modeling_muse_spark import (
     MuseSparkTextInputScaledRMSNorm,
 )
 
+from halo.kernels.muse_spark import (
+    input_scaled_rms_norm_residual_gate,
+    rms_norm_residual_gate,
+    rms_norm_scale_bthd_to_bhtd,
+    rms_norm_sigmoid_gate,
+)
 from halo.model_loading.liger.family_specs import LIGER_FAMILY_SPECS
 from halo.model_loading.liger.fused_modules import apply_fused_modules_to_model
 from halo.models.families.muse_spark import apply_muse_spark_patches, warm_muse_spark
@@ -200,6 +206,130 @@ def _check_muse_spark_flce_cuda():
     torch.testing.assert_close(fused_out.loss.float(), ref_out.loss.float(), rtol=5e-3, atol=5e-3)
 
 
+def _check_fused_decoder_and_attention_kernels():
+    """Fused post-norm+residual-gate and attention QK-norm/O-norm-sigmoid-gate kernels match eager PyTorch."""
+    for dtype in (torch.float32, torch.bfloat16):
+        torch.manual_seed(13)
+        res0 = torch.randn(64, 4096, device="cuda", dtype=dtype)
+        x0 = torch.randn(64, 4096, device="cuda", dtype=dtype)
+        w0 = torch.randn(4096, device="cuda", dtype=dtype) * 0.2
+        g0 = torch.randn(4096, device="cuda", dtype=dtype) * 0.5
+        dy0 = torch.randn(64, 4096, device="cuda", dtype=dtype)
+
+        # 1. rms_norm_residual_gate (weightless post_attention_layernorm + post_attention_residual_gate)
+        for trained in (False, True):
+            r_ref, x_ref = res0.double().requires_grad_(True), x0.double().requires_grad_(True)
+            g_ref = g0.double().requires_grad_(trained)
+            w_tmp = g_ref / 0.3
+            b_ref = torch.sigmoid(w_tmp)
+            a_ref = torch.sqrt(torch.clamp(torch.sigmoid(-w_tmp) * (1.0 + b_ref), min=1e-3))
+            n_ref = x_ref * torch.rsqrt(x_ref.pow(2).mean(-1, keepdim=True) + 1e-8)
+            y_ref = a_ref * r_ref + b_ref * n_ref
+            y_ref.backward(dy0.double())
+
+            r_e, x_e, g_e = (
+                res0.clone().requires_grad_(True),
+                x0.clone().requires_grad_(True),
+                g0.clone().requires_grad_(trained),
+            )
+            n_e = (x_e.float() * torch.rsqrt(x_e.float().pow(2).mean(-1, keepdim=True) + 1e-8)).to(dtype)
+            we = g_e.float() / 0.3
+            be = torch.sigmoid(we)
+            ae = torch.sqrt(torch.clamp(torch.sigmoid(-we) * (1.0 + be), min=1e-3))
+            y_e = (ae * r_e + be * n_e).to(dtype)
+            y_e.backward(dy0)
+
+            r_k, x_k, g_k = (
+                res0.clone().requires_grad_(True),
+                x0.clone().requires_grad_(True),
+                g0.clone().requires_grad_(trained),
+            )
+            y_k = rms_norm_residual_gate(r_k, x_k, g_k, 0.3, 1e-3, 1e-8)
+            y_k.backward(dy0)
+
+            _assert_within_stock("attn_res out", y_k.detach(), y_e.detach(), y_ref.detach(), dtype)
+            _assert_within_stock("attn_res dres", r_k.grad, r_e.grad, r_ref.grad, dtype)
+            _assert_within_stock("attn_res dx", x_k.grad, x_e.grad, x_ref.grad, dtype)
+            if trained:
+                _assert_within_stock("attn_res dg", g_k.grad, g_e.grad, g_ref.grad, dtype)
+
+        # 2. input_scaled_rms_norm_residual_gate (post_feedforward_layernorm + post_feedforward_residual_gate)
+        for trained in (False, True):
+            r_ref, x_ref = res0.double().requires_grad_(True), x0.double().requires_grad_(True)
+            w_ref, g_ref = w0.double().requires_grad_(trained), g0.double().requires_grad_(trained)
+            z_ref = x_ref * (1.0 + w_ref)
+            n_ref = z_ref * torch.rsqrt(z_ref.pow(2).mean(-1, keepdim=True) + 1e-8)
+            w_tmp = g_ref / 0.3
+            b_ref = torch.sigmoid(w_tmp)
+            a_ref = torch.sqrt(torch.clamp(torch.sigmoid(-w_tmp) * (1.0 + b_ref), min=1e-3))
+            y_ref = a_ref * r_ref + b_ref * n_ref
+            y_ref.backward(dy0.double())
+
+            r_e, x_e = res0.clone().requires_grad_(True), x0.clone().requires_grad_(True)
+            w_e, g_e = w0.clone().requires_grad_(trained), g0.clone().requires_grad_(trained)
+            z_e = (x_e.float() * (1.0 + w_e).float()).to(dtype).float()
+            n_e = (z_e * torch.rsqrt(z_e.pow(2).mean(-1, keepdim=True) + 1e-8)).to(dtype)
+            we = g_e.float() / 0.3
+            be = torch.sigmoid(we)
+            ae = torch.sqrt(torch.clamp(torch.sigmoid(-we) * (1.0 + be), min=1e-3))
+            y_e = (ae * r_e + be * n_e).to(dtype)
+            y_e.backward(dy0)
+
+            r_k, x_k = res0.clone().requires_grad_(True), x0.clone().requires_grad_(True)
+            w_k, g_k = w0.clone().requires_grad_(trained), g0.clone().requires_grad_(trained)
+            y_k = input_scaled_rms_norm_residual_gate(r_k, x_k, w_k, g_k, 0.3, 1e-3, 1e-8)
+            y_k.backward(dy0)
+
+            _assert_within_stock("ffn_res out", y_k.detach(), y_e.detach(), y_ref.detach(), dtype)
+            _assert_within_stock("ffn_res dres", r_k.grad, r_e.grad, r_ref.grad, dtype)
+            _assert_within_stock("ffn_res dx", x_k.grad, x_e.grad, x_ref.grad, dtype)
+            if trained:
+                _assert_within_stock("ffn_res dw", w_k.grad, w_e.grad, w_ref.grad, dtype)
+                _assert_within_stock("ffn_res dg", g_k.grad, g_e.grad, g_ref.grad, dtype)
+
+        # 3. rms_norm_scale_bthd_to_bhtd + rms_norm_sigmoid_gate
+        q0 = torch.randn(2, 37, 16, 64, device="cuda", dtype=dtype)
+        dq0 = torch.randn(2, 16, 37, 64, device="cuda", dtype=dtype)
+        q_ref = q0.double().requires_grad_(True)
+        qt_ref = q_ref.transpose(1, 2)
+        qo_ref = (qt_ref * torch.rsqrt(qt_ref.pow(2).mean(-1, keepdim=True) + 1e-5)) * 5.473
+        qo_ref.backward(dq0.double())
+
+        q_e = q0.clone().requires_grad_(True)
+        qt_e = q_e.transpose(1, 2)
+        qo_e = (qt_e.float() * torch.rsqrt(qt_e.float().pow(2).mean(-1, keepdim=True) + 1e-5)).to(dtype) * 5.473
+        qo_e.backward(dq0)
+
+        q_k = q0.clone().requires_grad_(True)
+        qo_k = rms_norm_scale_bthd_to_bhtd(q_k, 1e-5, 5.473)
+        qo_k.backward(dq0)
+        assert qo_k.is_contiguous()
+        _assert_within_stock("qk_norm_transpose out", qo_k.detach(), qo_e.detach(), qo_ref.detach(), dtype)
+        _assert_within_stock("qk_norm_transpose dq", q_k.grad, q_e.grad, q_ref.grad, dtype)
+
+        a0 = torch.randn(2, 37, 16, 64, device="cuda", dtype=dtype)
+        gl0 = torch.randn(2, 37, 16 * 64, device="cuda", dtype=dtype)
+        da0 = torch.randn_like(a0)
+        a_ref, gl_ref = a0.double().requires_grad_(True), gl0.double().requires_grad_(True)
+        o_ref = (a_ref * torch.rsqrt(a_ref.pow(2).mean(-1, keepdim=True) + 1e-5)) * torch.sigmoid(
+            gl_ref.view_as(a_ref)
+        )
+        o_ref.backward(da0.double())
+
+        a_e, gl_e = a0.clone().requires_grad_(True), gl0.clone().requires_grad_(True)
+        o_e = (a_e.float() * torch.rsqrt(a_e.float().pow(2).mean(-1, keepdim=True) + 1e-5)).to(dtype) * torch.sigmoid(
+            gl_e.view_as(a_e)
+        )
+        o_e.backward(da0)
+
+        a_k, gl_k = a0.clone().requires_grad_(True), gl0.clone().requires_grad_(True)
+        o_k = rms_norm_sigmoid_gate(a_k, gl_k, 1e-5)
+        o_k.backward(da0)
+        _assert_within_stock("o_norm_sigmoid out", o_k.detach(), o_e.detach(), o_ref.detach(), dtype)
+        _assert_within_stock("o_norm_sigmoid da", a_k.grad, a_e.grad, a_ref.grad, dtype)
+        _assert_within_stock("o_norm_sigmoid dg", gl_k.grad, gl_e.grad, gl_ref.grad, dtype)
+
+
 def main():
     apply_muse_spark_patches()
     checks: dict[str, bool] = {}
@@ -212,6 +342,7 @@ def main():
         lambda: _check_norm_parity(MuseSparkTextInputScaledRMSNorm, 1e-8, "input_scaled"),
     )
     record_check(checks, "residual_gate_parity", _check_residual_gate_parity)
+    record_check(checks, "fused_decoder_and_attention_kernels", _check_fused_decoder_and_attention_kernels)
     record_check(checks, "determinism", _check_determinism)
     record_check(checks, "input_scaled_memory_savings", _check_input_scaled_memory_savings)
     record_check(checks, "muse_spark_flce_cuda", _check_muse_spark_flce_cuda)
