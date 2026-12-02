@@ -7,6 +7,8 @@ weight no gradient: a bank is the frozen base under LoRA."""
 from __future__ import annotations
 
 import logging
+import threading
+import weakref
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
@@ -18,6 +20,12 @@ from torch.autograd import Function
 
 from halo.kernels.grouped_mm import grouped_mm_grads
 from halo.kernels.lowp.dequant_triton import FUSED_DEQUANT_BLOCK, dequantize_bank_triton, supports_fused_dequant
+from halo.kernels.lowp.frozen_bank_gemm import (
+    fused_bank_grouped_mm_bwd,
+    fused_bank_grouped_mm_fwd,
+    supports_fused_bank_gemm,
+    warm_fused_bank_gemm_kernels,
+)
 from halo.kernels.lowp.quantization import FORMAT_BLOCK_SIZE, BlockScaledTensor, dequantize
 from halo.kernels.lowp.spec import QuantFormat
 from halo.log import warn_once
@@ -29,9 +37,17 @@ if TYPE_CHECKING:
 
 # ``dequantize`` holds int64 nibble indices and fp32 elements, ~15x its bf16 output, so it runs a few experts at a time.
 _DEQUANT_EXPERT_CHUNK = 4
+# Mean tokens per expert below which in-register fused GEMM beats materializing bf16 weights + cuBLAS F.grouped_mm.
+_FUSED_GEMM_MAX_MEAN_ROWS = 256
+# Extra free GPU memory reserved beyond the sibling projection before holding a recomputed weight into backward.
+_RECOMPUTE_CACHE_HEADROOM_BYTES = 2 << 30
+# At most one layer's gate/up + down weights stay live between recompute and immediate backward.
+_MAX_RECOMPUTE_CACHE_ENTRIES = 2
 
 # (format, K) of the CUDA banks already reported on the eager path.
 _eager_cuda_banks_warned: set[tuple[QuantFormat, int]] = set()
+# Per-autograd-thread bounded weight cache shared from checkpoint recompute into immediate backward.
+_recompute_cache_state = threading.local()
 
 
 @dataclass(frozen=True)
@@ -109,15 +125,49 @@ class FrozenExpertBank:
         return out
 
 
+def _warm_cutlass_large_tile_grouped_mm(
+    weight_1e: torch.Tensor, out_features: int, in_features: int, device: torch.device
+) -> None:
+    """Warm CUTLASS ``F.grouped_mm`` fwd + bwd above :data:`_FUSED_GEMM_MAX_MEAN_ROWS` so the first large-M step does
+    not lazy-init a new tile kernel inside a DeepEP dispatch/combine span."""
+    rows = _FUSED_GEMM_MAX_MEAN_ROWS + 1
+    offs = torch.tensor([rows], dtype=torch.int32, device=device)
+    tokens = torch.zeros((rows, in_features), dtype=torch.bfloat16, device=device)
+    grad_out = torch.zeros((rows, out_features), dtype=torch.bfloat16, device=device)
+    w_t = weight_1e.transpose(1, 2)
+    F.grouped_mm(tokens, w_t, offs=offs)
+    grouped_mm_grads(None, w_t, grad_out, offs, needs_a=True, needs_b=False)
+
+
 def warm_fused_dequant_kernels(banks: Iterable[FrozenExpertBank]) -> None:
-    """Launch the fused dequant on one expert of each format and ``K`` among ``banks``, as a kernel's first launch
-    compiles it. A bank on the eager path launches nothing."""
-    warmed = set()
+    """Launch the fused dequant on one expert of each format and ``K`` among ``banks``, plus the fused in-register
+    grouped GEMM once per real-CUDA format and large-tile CUTLASS ``F.grouped_mm`` once per shape, as each kernel's
+    first launch compiles it. A bank on the eager path launches nothing."""
+    warmed_dequant: set[tuple[QuantFormat, int]] = set()
+    warmed_gemm: set[QuantFormat] = set()
+    warmed_cutlass: set[tuple[int, int]] = set()
     for bank in banks:
         variant = (bank.quant_format, bank.in_features)
-        if variant not in warmed and supports_fused_dequant(bank.data, bank.in_features):
-            warmed.add(variant)
-            bank.dequantize_linear(0, 1)
+        one_expert_w: torch.Tensor | None = None
+        if variant not in warmed_dequant and supports_fused_dequant(bank.data, bank.in_features):
+            warmed_dequant.add(variant)
+            one_expert_w = bank.dequantize_linear(0, 1)
+        if bank.data.device.type != "cuda" or not supports_fused_dequant(bank.data, bank.in_features):
+            continue
+        if bank.quant_format not in warmed_gemm:
+            warmed_gemm.add(bank.quant_format)
+            warm_fused_bank_gemm_kernels(bank.data, bank.scales, bank.global_scale, bank.quant_format)
+        shape_key = (bank.out_features, bank.in_features)
+        if shape_key not in warmed_cutlass:
+            warmed_cutlass.add(shape_key)
+            w_1e = (
+                one_expert_w
+                if one_expert_w is not None and one_expert_w.shape[1] == bank.out_features
+                else torch.zeros(
+                    (1, bank.out_features, bank.in_features), dtype=torch.bfloat16, device=bank.data.device
+                )
+            )
+            _warm_cutlass_large_tile_grouped_mm(w_1e, bank.out_features, bank.in_features, bank.data.device)
 
 
 def build_frozen_banks(
@@ -140,19 +190,117 @@ def build_frozen_banks(
     return banks
 
 
+def _current_graph_task_id() -> int:
+    """``-1`` outside autograd backward; matches ``torch`` FSDP2 and ``gradient_checkpointing``."""
+    return torch._C._current_graph_task_id()
+
+
+def _recompute_cache_key(bank: FrozenExpertBank) -> tuple[int, int, int, QuantFormat, tuple[int, ...]]:
+    return (id(bank.data), bank.data.data_ptr(), bank.scales.data_ptr(), bank.quant_format, tuple(bank.data.shape))
+
+
+def _clear_recompute_cache_for_task(expected_task_id: int) -> None:
+    if getattr(_recompute_cache_state, "task_id", -1) == expected_task_id:
+        entries = getattr(_recompute_cache_state, "entries", None)
+        if entries is not None:
+            entries.clear()
+        _recompute_cache_state.task_id = -1
+
+
+def _store_recompute_weight(bank: FrozenExpertBank, weight: torch.Tensor) -> None:
+    """Hold at most :data:`_MAX_RECOMPUTE_CACHE_ENTRIES` weights on this autograd thread for the current backward task,
+    works for both reentrant and non-reentrant checkpointing, and clears automatically when backward exits."""
+    task_id = _current_graph_task_id()
+    if task_id == -1:
+        return
+    entries = getattr(_recompute_cache_state, "entries", None)
+    if entries is None or getattr(_recompute_cache_state, "task_id", -1) != task_id:
+        entries = {}
+        _recompute_cache_state.entries = entries
+        _recompute_cache_state.task_id = task_id
+        torch.autograd.Variable._execution_engine.queue_callback(
+            lambda tid=task_id: _clear_recompute_cache_for_task(tid)
+        )
+    key = _recompute_cache_key(bank)
+    entries.pop(key, None)
+    entries[key] = (weakref.ref(bank.data), weight)
+    while len(entries) > _MAX_RECOMPUTE_CACHE_ENTRIES:
+        entries.pop(next(iter(entries)))
+
+
+def _pop_recompute_weight(bank: FrozenExpertBank) -> torch.Tensor | None:
+    task_id = _current_graph_task_id()
+    if task_id == -1 or getattr(_recompute_cache_state, "task_id", -1) != task_id:
+        return None
+    entries = getattr(_recompute_cache_state, "entries", None)
+    if not entries:
+        return None
+    entry = entries.pop(_recompute_cache_key(bank), None)
+    if entry is None:
+        return None
+    data_ref, weight = entry
+    return weight if data_ref() is bank.data else None
+
+
+def _has_recompute_cache_headroom(weight: torch.Tensor) -> bool:
+    """Whether the device has ``weight.nbytes + _RECOMPUTE_CACHE_HEADROOM_BYTES`` of additional free memory (``weight``
+    is already counted in ``memory_allocated``) to cover the sibling projection and layer activations without OOM."""
+    if weight.device.type != "cuda":
+        return True
+    required = weight.nbytes + _RECOMPUTE_CACHE_HEADROOM_BYTES
+    device = weight.device
+    cached_free = torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device)
+    if cached_free >= required:
+        return True
+    cuda_free, _ = torch.cuda.mem_get_info(device)
+    return cached_free + cuda_free >= required
+
+
+def _should_use_fused_bank_gemm(mat_a: torch.Tensor, bank: FrozenExpertBank, offs: torch.Tensor | None) -> bool:
+    if not supports_fused_bank_gemm(mat_a, bank.data, bank.in_features, offs):
+        return False
+    return mat_a.shape[0] <= bank.num_experts * _FUSED_GEMM_MAX_MEAN_ROWS
+
+
 class _FrozenBankGroupedMM(Function):
     @staticmethod
     def forward(ctx, mat_a: torch.Tensor, offs: torch.Tensor | None, bank: FrozenExpertBank) -> torch.Tensor:
         offs = None if offs is None else offs.to(torch.int32)
         ctx.bank = bank
+        ctx._use_fused_gemm = False
         ctx.save_for_backward(offs)
-        return F.grouped_mm(mat_a, bank.dequantize_linear().to(mat_a.dtype).transpose(1, 2), offs=offs)
+        if _should_use_fused_bank_gemm(mat_a, bank, offs):
+            ctx._use_fused_gemm = True
+            with torch.profiler.record_function(f"frozen_bank.fused_gemm_fwd[{bank.quant_format}]"):
+                return fused_bank_grouped_mm_fwd(
+                    mat_a, bank.data, bank.scales, bank.global_scale, offs, bank.quant_format
+                )
+        weight = bank.dequantize_linear().to(mat_a.dtype).transpose(1, 2)
+        # During checkpoint recompute inside backward, this layer's backward runs next: hold the weight in a bounded
+        # thread-local slot (covering both reentrant and non-reentrant checkpoints) so backward skips a 3rd dequant.
+        if ctx.needs_input_grad[0] and _current_graph_task_id() != -1 and _has_recompute_cache_headroom(weight):
+            _store_recompute_weight(bank, weight)
+        return F.grouped_mm(mat_a, weight, offs=offs)
 
     @staticmethod
     def backward(ctx, grad_output: torch.Tensor):
         (offs,) = ctx.saved_tensors
+        weight = _pop_recompute_weight(ctx.bank)
+        if not ctx.needs_input_grad[0]:
+            return None, None, None
+        if weight is not None:
+            grad_a, _ = grouped_mm_grads(
+                None, weight.to(grad_output.dtype), grad_output, offs, needs_a=True, needs_b=False
+            )
+            return grad_a, None, None
+        if ctx._use_fused_gemm and supports_fused_bank_gemm(grad_output, ctx.bank.data, ctx.bank.in_features, offs):
+            with torch.profiler.record_function(f"frozen_bank.fused_gemm_bwd[{ctx.bank.quant_format}]"):
+                grad_a = fused_bank_grouped_mm_bwd(
+                    grad_output, ctx.bank.data, ctx.bank.scales, ctx.bank.global_scale, offs, ctx.bank.quant_format
+                )
+            return grad_a, None, None
         weight = ctx.bank.dequantize_linear().to(grad_output.dtype).transpose(1, 2)
-        grad_a, _ = grouped_mm_grads(None, weight, grad_output, offs, needs_a=ctx.needs_input_grad[0], needs_b=False)
+        grad_a, _ = grouped_mm_grads(None, weight, grad_output, offs, needs_a=True, needs_b=False)
         return grad_a, None, None
 
 

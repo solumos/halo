@@ -7,9 +7,10 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from halo.kernels.lowp import dequant_triton, frozen_bank
+from halo.kernels.lowp import dequant_triton, frozen_bank, frozen_bank_gemm
 from halo.kernels.lowp.dequant_triton import FUSED_DEQUANT_BLOCK, dequantize_bank_triton, supports_fused_dequant
 from halo.kernels.lowp.frozen_bank import FrozenExpertBank, frozen_bank_grouped_mm, warm_fused_dequant_kernels
+from halo.kernels.lowp.frozen_bank_gemm import supports_fused_bank_gemm
 
 # e2m1 codes 0..15, low nibble first: what the Inkling 2 release, and every engine serving it, decodes.
 _E2M1 = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0)
@@ -257,6 +258,122 @@ def test_grouped_mm_matches_the_dequantized_weight_forward_and_input_grad(make_b
     assert x_ref.grad.abs().max() > 0
     torch.testing.assert_close(x_bank.grad, x_ref.grad, rtol=0, atol=0)
     assert not bank.data.requires_grad and bank.data.grad is None
+
+
+@pytest.mark.parametrize("make_bank", [_random_nvfp4_bank, _random_mxfp8_bank], ids=["nvfp4", "mxfp8"])
+@pytest.mark.parametrize("use_reentrant", [True, False], ids=["reentrant", "non_reentrant"])
+def test_recompute_reuses_dequantized_weight_into_backward(make_bank, use_reentrant, monkeypatch):
+    """Under both reentrant and non-reentrant gradient checkpointing, Pass 2 recompute keeps the dequantized weight
+    for the layer's immediate backward, cutting dequantizations from 3 to 2 while staying bitwise identical and
+    leaving zero retained entries after backward."""
+    bank = make_bank(4, 16, 64)
+    x, offs = _grouped_inputs(bank, (3, 0, 5, 2))
+    cotangent = torch.randn((x.shape[0], bank.out_features), generator=torch.Generator().manual_seed(3)).to(
+        torch.bfloat16
+    )
+
+    weight = bank.dequantize_linear().transpose(1, 2)
+    x_ref = x.clone().requires_grad_(True)
+    out_ref = F.grouped_mm(x_ref, weight, offs=offs)
+    out_ref.backward(cotangent)
+
+    dequant_calls = 0
+    original = FrozenExpertBank.dequantize_linear
+
+    def counted(self, start=0, end=None):
+        nonlocal dequant_calls
+        dequant_calls += 1
+        return original(self, start, end)
+
+    monkeypatch.setattr(FrozenExpertBank, "dequantize_linear", counted)
+
+    # Checkpoint: Pass 1 forward (1) + Pass 2 recompute (1) + backward reuse (0) = 2.
+    x_gc = x.clone().requires_grad_(True)
+    out_gc = torch.utils.checkpoint.checkpoint(
+        lambda t: frozen_bank_grouped_mm(t, bank, offs=offs), x_gc, use_reentrant=use_reentrant
+    )
+    assert dequant_calls == 1
+    out_gc.backward(cotangent)
+    assert dequant_calls == 2
+    assert not getattr(frozen_bank._recompute_cache_state, "entries", None)
+    torch.testing.assert_close(out_gc, out_ref, rtol=0, atol=0)
+    torch.testing.assert_close(x_gc.grad, x_ref.grad, rtol=0, atol=0)
+
+    # When memory headroom is tight, recompute cleanly falls back to a 3rd dequant in backward.
+    dequant_calls = 0
+    monkeypatch.setattr(frozen_bank, "_has_recompute_cache_headroom", lambda _w: False)
+    x_tight = x.clone().requires_grad_(True)
+    out_tight = torch.utils.checkpoint.checkpoint(
+        lambda t: frozen_bank_grouped_mm(t, bank, offs=offs), x_tight, use_reentrant=use_reentrant
+    )
+    out_tight.backward(cotangent)
+    assert dequant_calls == 3
+    torch.testing.assert_close(x_tight.grad, x_ref.grad, rtol=0, atol=0)
+
+
+def test_non_gc_and_retain_graph_do_not_retain_weights(monkeypatch):
+    """Outside checkpoint recompute, forward never retains weights; ``retain_graph=True`` re-dequantizes cleanly."""
+    bank = _random_nvfp4_bank(4, 16, 64)
+    x, offs = _grouped_inputs(bank, (3, 0, 5, 2))
+    cotangent = torch.randn((x.shape[0], bank.out_features), generator=torch.Generator().manual_seed(4)).to(
+        torch.bfloat16
+    )
+    weight = bank.dequantize_linear().transpose(1, 2)
+    x_ref = x.clone().requires_grad_(True)
+    F.grouped_mm(x_ref, weight, offs=offs).backward(cotangent)
+
+    dequant_calls = 0
+    original = FrozenExpertBank.dequantize_linear
+
+    def counted(self, start=0, end=None):
+        nonlocal dequant_calls
+        dequant_calls += 1
+        return original(self, start, end)
+
+    monkeypatch.setattr(FrozenExpertBank, "dequantize_linear", counted)
+    x_nogc = x.clone().requires_grad_(True)
+    out_nogc = frozen_bank_grouped_mm(x_nogc, bank, offs=offs)
+    assert dequant_calls == 1
+    out_nogc.backward(cotangent, retain_graph=True)
+    assert dequant_calls == 2
+    out_nogc.backward(cotangent)
+    assert dequant_calls == 3
+    torch.testing.assert_close(x_nogc.grad, x_ref.grad * 2, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(
+    ("kernel", "argument", "setting"),
+    (
+        *(
+            (frozen_bank_gemm._fused_bank_grouped_fwd_kernel, name, "do_not_specialize")
+            for name in ("num_experts", "N", "K", "num_pids")
+        ),
+        *(
+            (frozen_bank_gemm._fused_bank_grouped_fwd_kernel, name, "do_not_specialize_on_alignment")
+            for name in ("a_ptr", "data_ptr", "scales_ptr", "global_ptr", "offs_ptr", "out_ptr")
+        ),
+        *(
+            (frozen_bank_gemm._fused_bank_grouped_bwd_kernel, name, "do_not_specialize")
+            for name in ("num_experts", "N", "K", "num_pids")
+        ),
+        *(
+            (frozen_bank_gemm._fused_bank_grouped_bwd_kernel, name, "do_not_specialize_on_alignment")
+            for name in ("dy_ptr", "data_ptr", "scales_ptr", "global_ptr", "offs_ptr", "dx_ptr")
+        ),
+    ),
+)
+def test_fused_gemm_kernels_leave_dynamic_shapes_and_pointers_unspecialized(kernel, argument, setting):
+    params = {param.name: param for param in kernel.params}
+    assert getattr(params[argument], setting)
+
+
+def test_fused_gemm_predicate_refuses_cpu_and_non_cuda_device_tensors():
+    bank = _random_nvfp4_bank(2, 16, FUSED_DEQUANT_BLOCK)
+    x = torch.zeros((8, FUSED_DEQUANT_BLOCK), dtype=torch.bfloat16)
+    offs = torch.tensor([4, 8], dtype=torch.int32)
+    assert not supports_fused_bank_gemm(x, bank.data, bank.in_features, offs)
+    fake_bank = _on_fake_cuda(bank)
+    assert not supports_fused_bank_gemm(x.as_subclass(_CudaTensor), fake_bank.data, fake_bank.in_features, offs)
 
 
 if __name__ == "__main__":

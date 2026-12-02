@@ -19,14 +19,13 @@ _E8M0_NAN = tl.constexpr(E8M0_NAN)
 
 
 @triton.jit
-def _e2m1(code):
-    """fp32 value of each e2m1 code (bit 3 the sign): 0, 0.5, 1, 1.5, 2, 3, 4, 6."""
-    magnitude = code & 7
-    exponent = magnitude >> 1
-    mantissa = (magnitude & 1).to(tl.float32)
-    value = tl.where(exponent == 0, mantissa * 0.5, (1.0 + mantissa * 0.5) * pow2(exponent - 1))
-    # A multiply by the sign, as eager applies it: code 8 is -0.
-    return value * tl.where(code >= 8, -1.0, 1.0)
+def decode_e2m1(code):
+    """fp32 value of each e2m1 code (bit 3 the sign): 0, 0.5, 1, 1.5, 2, 3, 4, 6 (code 8 is -0.0)."""
+    c = code.to(tl.int32)
+    mag = c & 7
+    bits = tl.where(mag == 0, 0, tl.where(mag == 1, 0x3F000000, 0x3F000000 + (mag << 22)))
+    bits = bits | ((c & 8) << 28)
+    return bits.to(tl.float32, bitcast=True)
 
 
 # One binary per ``K``: a one-expert slice hands in a 1-row count or pointers off 16-byte alignment, and
@@ -59,7 +58,7 @@ def _nvfp4_bank_kernel(
         mask=row_mask[:, None],
         other=0,
     ).to(tl.int32)
-    elements = tl.reshape(tl.join(_e2m1(packed & 0x0F), _e2m1(packed >> 4)), [BLOCK_M, BLOCK_K // 16, 16])
+    elements = tl.reshape(tl.join(decode_e2m1(packed & 0x0F), decode_e2m1(packed >> 4)), [BLOCK_M, BLOCK_K // 16, 16])
 
     scale_cols = col0 // 16 + tl.arange(0, BLOCK_K // 16)
     scales = tl.load(
