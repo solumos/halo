@@ -90,5 +90,22 @@ def test_non_logging_step_issues_no_collective_on_any_rank(recording_dist):
     assert torch.equal(cb._counters[0], torch.zeros(4)), "counters must still be zeroed each step"
 
 
+def test_wired_callback_caches_agreed_shape_and_batches_counts(recording_dist):
+    """Once wired hooks agree on a positive shape, later steps skip rank_max while keeping exact running totals."""
+    cb = _callback([torch.tensor([1.0, 2.0, 3.0, 4.0]), torch.tensor([4.0, 3.0, 2.0, 1.0])])
+    cb._hook_handles = [object()]
+
+    cb.on_step_end(args=None, state=_State(global_step=1), control=None)
+    assert recording_dist.calls == [(2,), (2, 4)], "step 1 agrees shape then reduces payload"
+    assert all(torch.equal(c, torch.zeros(4)) for c in cb._counters)
+
+    cb._counters[0].copy_(torch.tensor([2.0, 0.0, 1.0, 0.0]))
+    cb._counters[1].copy_(torch.tensor([0.0, 1.0, 0.0, 2.0]))
+    cb.on_step_end(args=None, state=_State(global_step=2), control=None)
+    assert recording_dist.calls == [(2,), (2, 4), (2, 4)], "step 2 reuses agreed shape without rank_max"
+    assert [c.tolist() for c in cb._run_counts] == [[3, 2, 4, 4], [4, 4, 2, 3]]
+    assert all(c.dtype == torch.int64 for c in cb._run_counts)
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
