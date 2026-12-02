@@ -155,7 +155,8 @@ class EPMoELayerBase(
         self._grad_sync_hooks = []
 
         self._use_grouped_mm = ep_config.grouped_gemm_enabled
-        self.dispatcher.set_padded_wire(self._use_grouped_mm)
+        if hasattr(self.dispatcher, "set_padded_wire"):
+            self.dispatcher.set_padded_wire(self._use_grouped_mm)
 
         # Latched on the first forward: at init the eager loader may still hold this layer on CPU.
         self._expert_kernels_warmed = False
@@ -308,14 +309,14 @@ class EPMoELayerBase(
         return routed + shared_fn()
 
     def _wire_hidden(self) -> int:
-        return self.dispatcher.wire_hidden if isinstance(self.dispatcher, DeepEPDispatcher) else self.hidden_dim
+        return getattr(self.dispatcher, "wire_hidden", getattr(self, "hidden_dim", 0))
 
     def _dispatch_compute_combine(
         self, flat: torch.Tensor, experts: torch.Tensor, weights: torch.Tensor, input_dtype: torch.dtype
     ) -> torch.Tensor:
         """Dispatch -> expert compute -> combine, with the expert-TP sum in token space outside that span:
         inside it, the strided ETP all-reduce couples DeepEP dispatch groups and times out their barrier."""
-        if isinstance(self.dispatcher, DeepEPDispatcher):
+        if hasattr(self.dispatcher, "set_padded_wire"):
             self.dispatcher.set_padded_wire(self._use_grouped_mm)
         # Before the dispatch, not inside the span: a first-call trace between dispatch and combine
         # stalls every peer in DeepEP's barrier.
@@ -346,7 +347,7 @@ class EPMoELayerBase(
             )
 
         with self._perf("ep.combine"):
-            if self.expert_tp_size > 1 and isinstance(self.dispatcher, DeepEPDispatcher):
+            if self.expert_tp_size > 1 and getattr(self.dispatcher, "supports_post_combine", False):
                 # The partners' partial outputs summed in token space: exact because the combine is linear, and the
                 # identity backward is right because SumGradAcrossGroup reduces the input grad before the dispatch.
                 # Passed as post_combine so GC recompute replays the summed tensor without a second all-reduce.

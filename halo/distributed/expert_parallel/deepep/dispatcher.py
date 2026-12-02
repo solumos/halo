@@ -153,6 +153,8 @@ class DeepEPDispatcher:
     """One MoE layer's token dispatcher. At ``ep_size <= 1`` every expert is local (and DeepEP cannot run), so dispatch
     and combine are the identity and no backend is built."""
 
+    supports_post_combine: bool = True
+
     def __init__(self, ep_config: EPConfig, num_experts: int, hidden_dim: int):
         self.ep_config = ep_config
         self.num_experts = num_experts
