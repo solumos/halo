@@ -1,0 +1,312 @@
+#!/usr/bin/env python
+"""Fused interleaved/biased GLU, biased weighted unpermute, and ``offs``-segmented bias reduction: CPU fallbacks,
+interpreted Triton kernels against float64 eager references, and offline compilation for SM90/100/103."""
+
+from __future__ import annotations
+
+import pytest
+import torch
+import triton
+from triton.backends.compiler import GPUTarget
+from triton.compiler import ASTSource
+
+from halo.kernels import fused_glu, moe_permute
+from halo.kernels.fused_glu import GluCombine
+from halo.kernels.moe_permute import MoEWeightedUnpermute, build_inv_map, sum_by_expert_offs
+from tests.common.repo import probe_findings
+
+ALPHA = 1.702
+LIMIT = 7.0
+_MARKER = "INTERLEAVED_BIAS_MISMATCHES:"
+_TARGETS = tuple(GPUTarget("cuda", arch, 32) for arch in (90, 100, 103))
+
+_INTERP_PROBE = """
+import os
+os.environ["TRITON_INTERPRET"] = "1"
+import torch
+import triton
+from halo.kernels import fused_glu, moe_permute
+from halo.kernels.fused_glu import GluCombine, gptoss_glu_eager
+
+mismatches = []
+torch.manual_seed(0)
+alpha, limit = 1.702, 7.0
+combine = GluCombine.gptoss(alpha, limit)
+args = fused_glu._kernel_args(combine)
+
+# 1. Segmented offs sum with uneven counts, an empty expert (e=1), and non-power-of-2 width.
+counts = [5, 0, 19, 3]
+offs = torch.tensor(counts, dtype=torch.int32).cumsum(0)
+eids = torch.repeat_interleave(torch.arange(len(counts), dtype=torch.long), torch.tensor(counts))
+n_rows = int(offs[-1].item())
+width = 70  # non-power-of-2; 2 * width = 140
+grad = torch.randn((n_rows, 2 * width), dtype=torch.float32)
+got_sum = torch.empty((len(counts), 2 * width), dtype=torch.float32)
+moe_permute._segmented_sum_offs_kernel[(len(counts), triton.cdiv(2 * width, 64))](
+    grad, offs, got_sum, n_rows, 2 * width, BLOCK_W=64, ROWS=16
+)
+ref_sum = torch.zeros_like(got_sum)
+start = 0
+for e, end in enumerate(offs.tolist()):
+    if end > start:
+        ref_sum[e] = grad[start:end].double().sum(0).float()
+    start = end
+if not torch.allclose(got_sum, ref_sum, rtol=1e-5, atol=1e-5):
+    mismatches.append(f"segmented_sum max diff {(got_sum - ref_sum).abs().max().item():.2e}")
+
+# 2. Interleaved GLU + bias forward & backward.
+gu = torch.randn((n_rows, 2 * width), dtype=torch.float32) * 3.0
+bias = torch.randn((len(counts), 2 * width), dtype=torch.float32) * 0.5
+dout = torch.randn((n_rows, width), dtype=torch.float32)
+out = torch.empty((n_rows, width), dtype=torch.float32)
+dgu = torch.empty_like(gu)
+grid = (triton.cdiv(n_rows, 4), triton.cdiv(width, 64))
+fused_glu._glu_interleaved_fwd_kernel[grid](
+    gu, bias, eids, out, n_rows, width, gu.stride(0), bias.stride(0), **args, HAS_BIAS=True, BLOCK_M=64, ROWS=4
+)
+fused_glu._glu_interleaved_bwd_kernel[grid](
+    gu, bias, eids, dout, dgu, n_rows, width, gu.stride(0), bias.stride(0), dgu.stride(0),
+    **args, HAS_BIAS=True, BLOCK_M=64, ROWS=4
+)
+gu_ref = gu.double().requires_grad_(True)
+bias_ref = bias.double().requires_grad_(True)
+x_ref = gu_ref + bias_ref.index_select(0, eids)
+out_ref = gptoss_glu_eager(x_ref[..., ::2], x_ref[..., 1::2], alpha, limit)
+out_ref.backward(dout.double())
+if not torch.allclose(out, out_ref.detach().float(), rtol=1e-5, atol=1e-5):
+    mismatches.append(f"interleaved_fwd max diff {(out - out_ref.detach().float()).abs().max().item():.2e}")
+if not torch.allclose(dgu, gu_ref.grad.float(), rtol=1e-5, atol=1e-5):
+    mismatches.append(f"interleaved_bwd max diff {(dgu - gu_ref.grad.float()).abs().max().item():.2e}")
+dbias_got = torch.empty_like(bias)
+moe_permute._segmented_sum_offs_kernel[(len(counts), triton.cdiv(2 * width, 64))](
+    dgu, offs, dbias_got, n_rows, 2 * width, BLOCK_W=64, ROWS=16
+)
+if not torch.allclose(dbias_got, bias_ref.grad.float(), rtol=1e-5, atol=1e-5):
+    mismatches.append(f"interleaved_dbias max diff {(dbias_got - bias_ref.grad.float()).abs().max().item():.2e}")
+
+# 3. Separate GLU + bias forward & backward (ETP path).
+gate, up = gu[..., ::2].contiguous(), gu[..., 1::2].contiguous()
+gb, ub = bias[..., ::2].contiguous(), bias[..., 1::2].contiguous()
+out_sep = torch.empty((n_rows, width), dtype=torch.float32)
+dgate, dup = torch.empty_like(gate), torch.empty_like(up)
+fused_glu._glu_fwd_kernel[grid](
+    gate, up, gb, ub, eids, out_sep, n_rows, width, gate.stride(0), up.stride(0), gb.stride(0), ub.stride(0),
+    **args, HAS_BIAS=True, BLOCK_M=64, ROWS=4
+)
+fused_glu._glu_bwd_kernel[grid](
+    gate, up, gb, ub, eids, dout, dgate, dup, n_rows, width,
+    gate.stride(0), up.stride(0), gb.stride(0), ub.stride(0), dgate.stride(0), dup.stride(0),
+    **args, HAS_BIAS=True, BLOCK_M=64, ROWS=4
+)
+if not torch.allclose(out_sep, out_ref.detach().float(), rtol=1e-5, atol=1e-5):
+    mismatches.append(f"sep_bias_fwd max diff {(out_sep - out_ref.detach().float()).abs().max().item():.2e}")
+if not torch.allclose(dgate, gu_ref.grad[..., ::2].float(), rtol=1e-5, atol=1e-5):
+    mismatches.append(f"sep_bias_dgate max diff {(dgate - gu_ref.grad[..., ::2].float()).abs().max().item():.2e}")
+if not torch.allclose(dup, gu_ref.grad[..., 1::2].float(), rtol=1e-5, atol=1e-5):
+    mismatches.append(f"sep_bias_dup max diff {(dup - gu_ref.grad[..., 1::2].float()).abs().max().item():.2e}")
+
+# 4. Biased weighted unpermute forward & backward.
+n_recv, top_k, hidden = 12, 4, 70
+tok_idx = torch.randint(0, n_recv, (n_rows,), dtype=torch.long)
+# Cap slots per recv token to <= top_k by constructing valid routing slots.
+slot_tok = torch.arange(n_recv, dtype=torch.long).repeat_interleave(top_k)[:n_rows]
+perm = torch.randperm(n_rows)
+sorted_tok = slot_tok[perm]
+inv_map = moe_permute.build_inv_map(sorted_tok, n_recv, top_k)
+exp_out = torch.randn((n_rows, hidden), dtype=torch.float32)
+weights = torch.randn((n_rows,), dtype=torch.float32)
+down_bias = torch.randn((len(counts), hidden), dtype=torch.float32)
+grad_comb = torch.randn((n_recv, hidden), dtype=torch.float32)
+
+unperm_out = torch.empty((n_recv, hidden), dtype=torch.float32)
+moe_permute._gather_reduce_kernel[(n_recv, triton.cdiv(hidden, 64))](
+    exp_out, weights, inv_map, down_bias, eids, unperm_out, n_rows, hidden,
+    TOP_K=top_k, HAS_WEIGHT=True, HAS_BIAS=True, BLOCK_H=64
+)
+grad_exp = torch.empty_like(exp_out)
+grad_w = torch.empty((n_rows,), dtype=torch.float32)
+moe_permute._weighted_unpermute_bwd_kernel[(n_rows,)](
+    grad_comb, exp_out, weights, sorted_tok, down_bias, eids, grad_exp, grad_w,
+    hidden, grad_comb.stride(0), 1, HAS_BIAS=True, BLOCK_H=64
+)
+exp_ref = exp_out.double().requires_grad_(True)
+w_ref = weights.double().requires_grad_(True)
+db_ref = down_bias.double().requires_grad_(True)
+weighted = (exp_ref + db_ref.index_select(0, eids)) * w_ref.unsqueeze(-1)
+comb_ref = torch.zeros((n_recv, hidden), dtype=torch.float64)
+comb_ref.index_add_(0, sorted_tok, weighted)
+comb_ref.backward(grad_comb.double())
+if not torch.allclose(unperm_out, comb_ref.detach().float(), rtol=1e-5, atol=1e-5):
+    mismatches.append(f"unperm_bias_fwd max diff {(unperm_out - comb_ref.detach().float()).abs().max().item():.2e}")
+if not torch.allclose(grad_exp, exp_ref.grad.float(), rtol=1e-5, atol=1e-5):
+    mismatches.append(f"unperm_bias_dexp max diff {(grad_exp - exp_ref.grad.float()).abs().max().item():.2e}")
+if not torch.allclose(grad_w, w_ref.grad.float(), rtol=1e-5, atol=1e-5):
+    mismatches.append(f"unperm_bias_dw max diff {(grad_w - w_ref.grad.float()).abs().max().item():.2e}")
+
+print("INTERLEAVED_BIAS_MISMATCHES:" + "|".join(mismatches))
+"""
+
+
+def _routing(counts: list[int]) -> tuple[torch.Tensor, torch.Tensor]:
+    offs = torch.tensor(counts, dtype=torch.int32).cumsum(0)
+    eids = torch.repeat_interleave(torch.arange(len(counts), dtype=torch.long), torch.tensor(counts))
+    return eids, offs
+
+
+def test_interpreted_triton_kernels_match_float64_reference():
+    assert probe_findings(_INTERP_PROBE, _MARKER) == []
+
+
+@pytest.mark.parametrize("counts", [[5, 0, 12, 3], [0, 0, 0, 0]], ids=["uneven-with-empty", "all-empty"])
+def test_sum_by_expert_offs_cpu_matches_reference(counts):
+    eids, offs = _routing(counts)
+    n_rows, width = int(offs[-1].item()), 37
+    grad = torch.randn((n_rows, width), dtype=torch.bfloat16)
+    got = sum_by_expert_offs(grad, offs, out_dtype=torch.float32)
+    expected = torch.zeros((len(counts), width), dtype=torch.float32)
+    for row in range(n_rows):
+        expected[eids[row]] += grad[row].float()
+    torch.testing.assert_close(got, expected, rtol=1e-4, atol=1e-4)
+
+
+def test_interleaved_and_with_bias_cpu_match_float64_reference():
+    torch.manual_seed(1)
+    combine = GluCombine.gptoss(ALPHA, LIMIT)
+    eids, offs = _routing([4, 0, 7, 2])
+    n_rows, width = int(offs[-1].item()), 35
+    gu = torch.randn((n_rows, 2 * width), dtype=torch.float64, requires_grad=True)
+    bias = torch.randn((4, 2 * width), dtype=torch.float64, requires_grad=True)
+    dout = torch.randn((n_rows, width), dtype=torch.float64)
+
+    out_interleaved = combine.interleaved(gu, bias=bias, eids=eids, offs=offs)
+    out_interleaved.backward(dout)
+
+    gate_ref = gu.detach()[..., ::2].clone().requires_grad_(True)
+    up_ref = gu.detach()[..., 1::2].clone().requires_grad_(True)
+    gb_ref = bias.detach()[..., ::2].clone().requires_grad_(True)
+    ub_ref = bias.detach()[..., 1::2].clone().requires_grad_(True)
+    out_sep = combine.with_bias(gate_ref, up_ref, gate_bias=gb_ref, up_bias=ub_ref, eids=eids, offs=offs)
+    out_sep.backward(dout)
+
+    torch.testing.assert_close(out_interleaved, out_sep, rtol=0, atol=1e-12)
+    torch.testing.assert_close(gu.grad[..., ::2], gate_ref.grad, rtol=0, atol=1e-12)
+    torch.testing.assert_close(gu.grad[..., 1::2], up_ref.grad, rtol=0, atol=1e-12)
+    torch.testing.assert_close(bias.grad[..., ::2], gb_ref.grad, rtol=0, atol=1e-12)
+    torch.testing.assert_close(bias.grad[..., 1::2], ub_ref.grad, rtol=0, atol=1e-12)
+
+
+@pytest.mark.parametrize("weight_grad", [True, False], ids=["grad-weights", "frozen-weights"])
+def test_weighted_unpermute_with_bias_cpu_matches_reference(weight_grad):
+    torch.manual_seed(2)
+    eids, offs = _routing([5, 0, 6, 3])
+    n_rows, n_recv, top_k, hidden = int(offs[-1].item()), 6, 4, 29
+    sorted_tok = torch.arange(n_recv, dtype=torch.long).repeat_interleave(top_k)[:n_rows]
+    inv_map = build_inv_map(sorted_tok, n_recv, top_k)
+
+    exp_out = torch.randn((n_rows, hidden), dtype=torch.float64, requires_grad=True)
+    weights = torch.randn((n_rows,), dtype=torch.float64, requires_grad=weight_grad)
+    bias = torch.randn((4, hidden), dtype=torch.float64, requires_grad=True)
+    cotangent = torch.randn((n_recv, hidden), dtype=torch.float64)
+
+    out = MoEWeightedUnpermute.apply(exp_out, weights, sorted_tok, inv_map, bias, eids, offs)
+    out.backward(cotangent)
+
+    exp_ref = exp_out.detach().clone().requires_grad_(True)
+    w_ref = weights.detach().clone().requires_grad_(weight_grad)
+    b_ref = bias.detach().clone().requires_grad_(True)
+    ref = torch.zeros((n_recv, hidden), dtype=torch.float64)
+    ref.index_add_(0, sorted_tok, (exp_ref + b_ref.index_select(0, eids)) * w_ref.unsqueeze(-1))
+    ref.backward(cotangent)
+
+    torch.testing.assert_close(out, ref, rtol=0, atol=1e-12)
+    torch.testing.assert_close(exp_out.grad, exp_ref.grad, rtol=0, atol=1e-12)
+    torch.testing.assert_close(bias.grad, b_ref.grad, rtol=0, atol=1e-12)
+    if weight_grad:
+        torch.testing.assert_close(weights.grad, w_ref.grad, rtol=0, atol=1e-12)
+    else:
+        assert weights.grad is None
+
+
+def test_bias_without_routing_metadata_raises():
+    combine = GluCombine.gptoss(ALPHA, LIMIT)
+    x = torch.zeros((4, 8))
+    b = torch.zeros((2, 8))
+    with pytest.raises(ValueError, match="eids and offs"):
+        combine.interleaved(x, bias=b)
+    with pytest.raises(ValueError, match="eids and offs"):
+        combine.with_bias(x[:, :4], x[:, 4:], gate_bias=b[:, :4], up_bias=b[:, 4:])
+    with pytest.raises(ValueError, match="eids and offs"):
+        MoEWeightedUnpermute.apply(
+            torch.zeros((4, 8)),
+            torch.ones(4),
+            torch.zeros(4, dtype=torch.long),
+            torch.zeros((2, 2), dtype=torch.long),
+            b,
+        )
+
+
+@pytest.mark.parametrize("target", _TARGETS, ids=lambda t: f"sm_{t.arch}")
+def test_new_triton_kernels_compile_offline(target):
+    """Offline PTX compilation guards against architecture-specific Triton lowering bugs on Hopper and Blackwell."""
+    common_glu = {
+        "ACTIVATION": fused_glu._CLAMPED_SILU,
+        "CLAMP_ACTIVATED": False,
+        "UP_PLUS_ONE": True,
+        "HAS_BIAS": True,
+        "BLOCK_M": 512,
+        "ROWS": 8,
+    }
+    sources = [
+        ASTSource(
+            moe_permute._segmented_sum_offs_kernel,
+            signature={
+                "grad_ptr": "*bf16",
+                "offs_ptr": "*i32",
+                "out_ptr": "*bf16",
+                "n_rows": "i32",
+                "width": "i32",
+            },
+            constexprs={"BLOCK_W": 128, "ROWS": 16},
+        ),
+        ASTSource(
+            fused_glu._glu_interleaved_fwd_kernel,
+            signature={
+                "gate_up_ptr": "*bf16",
+                "bias_ptr": "*bf16",
+                "eids_ptr": "*i64",
+                "out_ptr": "*bf16",
+                "n_rows": "i32",
+                "width": "i32",
+                "stride_gu": "i32",
+                "stride_bias": "i32",
+                "alpha": "fp32",
+                "limit": "fp32",
+            },
+            constexprs=common_glu,
+        ),
+        ASTSource(
+            fused_glu._glu_interleaved_bwd_kernel,
+            signature={
+                "gate_up_ptr": "*bf16",
+                "bias_ptr": "*bf16",
+                "eids_ptr": "*i64",
+                "dout_ptr": "*bf16",
+                "dgate_up_ptr": "*bf16",
+                "n_rows": "i32",
+                "width": "i32",
+                "stride_gu": "i32",
+                "stride_bias": "i32",
+                "stride_dgu": "i32",
+                "alpha": "fp32",
+                "limit": "fp32",
+            },
+            constexprs=common_glu,
+        ),
+    ]
+    for source in sources:
+        compiled = triton.compile(source, target=target)
+        assert compiled.asm.get("ptx"), f"{source.fn.__name__} emitted no PTX for sm_{target.arch}"
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
