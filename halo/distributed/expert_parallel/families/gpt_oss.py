@@ -163,8 +163,9 @@ class EPGptOssMoELayer(EPMoELayerBase):
     def _warm_expert_activation(self, gate_up: torch.Tensor) -> torch.Tensor:
         """Warm the exact GLU variant the compute path runs, matching its operand layout and bias flag."""
         if self._use_grouped_mm:
+            experts = getattr(self, "experts_per_rank", 1)
             eids = torch.zeros(gate_up.shape[0], device=gate_up.device, dtype=torch.long)
-            offs = torch.full((self.experts_per_rank,), gate_up.shape[0], device=gate_up.device, dtype=torch.int32)
+            offs = torch.full((experts,), gate_up.shape[0], device=gate_up.device, dtype=torch.int32)
             if self.expert_tp_size > 1:
                 gate, up = (half.contiguous() for half in gate_up.chunk(2, dim=-1))
                 gate_bias = getattr(self, "gate_proj_bias", None)
