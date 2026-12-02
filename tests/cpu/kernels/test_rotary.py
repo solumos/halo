@@ -204,15 +204,15 @@ def test_apply_fused_rotary_patches_installs_interleaved_and_muse_families():
 
 def test_patch_liger_rope_keeps_function_identity():
     orig_apply = liger_rope_mod.liger_rotary_pos_emb
-    orig_fn = liger_rope_mod.LigerRopeFunction
+    orig_dispatch = liger_rope_mod.dispatch
     try:
         patch_liger_rope()
         assert liger_rope_mod.liger_rotary_pos_emb is orig_apply
-        patched_fn = liger_rope_mod.LigerRopeFunction
+        patched_dispatch = liger_rope_mod.dispatch
         patch_liger_rope()
-        assert liger_rope_mod.LigerRopeFunction is patched_fn
+        assert liger_rope_mod.dispatch is patched_dispatch
     finally:
-        liger_rope_mod.LigerRopeFunction = orig_fn
+        liger_rope_mod.dispatch = orig_dispatch
 
 
 def test_fused_rotary_matches_upstream_interpreted():
