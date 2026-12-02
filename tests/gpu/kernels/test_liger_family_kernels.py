@@ -11,18 +11,21 @@ import inspect
 import time
 
 import torch
+import torch.nn.functional as F
 from liger_kernel.transformers.swiglu import LigerExperts
 from transformers import AutoModelForCausalLM
 from transformers.models.auto.configuration_auto import CONFIG_MAPPING
 
 from halo.distributed.expert_parallel.config import EPConfig
 from halo.distributed.expert_parallel.parallelize import apply_ep_layers
+from halo.kernels.fused_linear_ce import coarse_chunk_fused_linear_cross_entropy
 from halo.model_loading.liger.family_specs import LIGER_FAMILY_SPECS
 from tests.common.ep_reference import compare_grad, ep_layers
 from tests.common.harness import gpu_test_main, record_check
 from tests.common.liger_appliers import liger_applier
 from tests.common.models import (
     TINY_COHERE2_MOE_CONFIG,
+    TINY_GEMMA4_WIDE_HEAD_CONFIG,
     TINY_GLM4_MOE_LITE_CONFIG,
     TINY_NEMOTRON_H_CONFIG,
     TINY_QWEN35_MOE_CONFIG,
@@ -58,10 +61,16 @@ GRAD_COS_MIN = 0.99
 
 NATIVE_SPECS = [spec for spec in LIGER_FAMILY_SPECS if spec.modeling_module]
 
-# Buildable from a tiny config in this repo. Cohere2 MoE carries a `logit_scale`; GLM-4.7-Flash's and Nemotron-H's FLCE
-# defaults are what production relies on for long-context runs.
+# Buildable from a tiny config in this repo. Cohere2 MoE carries a `logit_scale`; Gemma 4 carries
+# `final_logit_softcapping`; GLM-4.7-Flash's and Nemotron-H's FLCE defaults are what production relies on for
+# long-context runs.
 FUSED_HEAD_FAMILIES = {
     "cohere2_moe": TINY_COHERE2_MOE_CONFIG,
+    "gemma4_text": {
+        **TINY_GEMMA4_WIDE_HEAD_CONFIG,
+        "layer_types": ["sliding_attention", "full_attention"],
+        "final_logit_softcapping": 30.0,
+    },
     "glm4_moe_lite": TINY_GLM4_MOE_LITE_CONFIG,
     "nemotron_h": TINY_NEMOTRON_H_CONFIG,
 }
@@ -415,6 +424,47 @@ def _check_fused_head(model_type, tiny_config, device) -> None:
     assert worst_cos > GRAD_COS_MIN, f"{model_type} gradient {worst_name} diverged (cos={worst_cos:.5f})"
 
 
+def _check_coarse_flce(device) -> None:
+    """Coarse-chunk FLCE CUDA kernel matches fp32-softcapped F.cross_entropy across single-chunk, multi-chunk,
+    softcapped and uncapped paths with prompt-masked targets and token accuracy."""
+    torch.manual_seed(SEED)
+    n_rows, hidden_dim, vocab_size = 1500, 256, 8192
+    for softcap, chunk_rows in ((30.0, 2048), (30.0, 512), (None, 512)):
+        hidden = torch.randn(n_rows, hidden_dim, device=device, dtype=torch.bfloat16, requires_grad=True)
+        weight = torch.randn(vocab_size, hidden_dim, device=device, dtype=torch.bfloat16, requires_grad=True)
+        targets = torch.randint(0, vocab_size, (n_rows,), device=device)
+        targets[:700] = -100
+
+        loss_fused, acc_fused = coarse_chunk_fused_linear_cross_entropy(
+            hidden, weight, shift_labels=targets, softcap=softcap, chunk_rows=chunk_rows, return_token_accuracy=True
+        )
+        loss_fused.backward()
+        dh_fused, dw_fused = hidden.grad.clone(), weight.grad.clone()
+        hidden.grad = weight.grad = None
+
+        logits = F.linear(hidden, weight)
+        if softcap is not None:
+            logits = torch.tanh(logits.float() / softcap) * softcap
+        loss_ref = F.cross_entropy(logits.float(), targets, ignore_index=-100)
+        loss_ref.backward()
+        dh_ref, dw_ref = hidden.grad.clone(), weight.grad.clone()
+        valid = targets != -100
+        acc_ref = (logits.float().argmax(-1)[valid] == targets[valid]).float().mean()
+
+        loss_delta = abs(loss_fused.item() - loss_ref.item())
+        acc_delta = abs(acc_fused.item() - acc_ref.item())
+        dh_err = ((dh_fused.float() - dh_ref.float()).norm() / dh_ref.float().norm()).item()
+        dw_err = ((dw_fused.float() - dw_ref.float()).norm() / dw_ref.float().norm()).item()
+        log(
+            f"  coarse_flce(softcap={softcap}, chunk={chunk_rows}): "
+            f"loss_delta={loss_delta:.2e} acc_delta={acc_delta:.2e} dH_err={dh_err:.2e} dW_err={dw_err:.2e}"
+        )
+        assert loss_delta < LOSS_ATOL, f"coarse FLCE loss diverged by {loss_delta:.3e}"
+        assert acc_delta < 1e-4, f"coarse FLCE token_accuracy diverged by {acc_delta:.3e}"
+        assert dh_err < TOL_BF16, f"coarse FLCE dH rel err {dh_err:.3e} exceeds {TOL_BF16:.2e}"
+        assert dw_err < TOL_BF16, f"coarse FLCE dW rel err {dw_err:.3e} exceeds {TOL_BF16:.2e}"
+
+
 @gpu_test_main(min_world_size=1, prefix="test_liger_family_kernels")
 def run(ctx) -> dict:
     checks: dict[str, bool] = {}
@@ -422,6 +472,9 @@ def run(ctx) -> dict:
 
     # Class swaps are process-global and irreversible, so capture the stock classes before the first applier runs.
     stock = {spec.model_types[0]: _snapshot_stock_classes(spec) for spec in NATIVE_SPECS}
+
+    log("\n--- coarse-chunk fused linear CE ---")
+    record_check(checks, "coarse_flce", lambda: _check_coarse_flce(ctx.device))
 
     log("\n--- fused head (whole model) ---")
     for model_type, tiny_config in FUSED_HEAD_FAMILIES.items():
