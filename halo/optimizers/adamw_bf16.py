@@ -232,7 +232,7 @@ def _adam_fp32_kernel(
     beta1 = tl.load(hparam_table + _ROW_BETA1 * num_tensors + tensor)
     beta2 = tl.load(hparam_table + _ROW_BETA2 * num_tensors + tensor)
     step_size = tl.load(hparam_table + _ROW_STEP_SIZE * num_tensors + tensor)
-    bc2_sqrt = tl.load(hparam_table + _ROW_BC2_SQRT * num_tensors + tensor)
+    inv_bc2_sqrt = tl.load(hparam_table + _ROW_BC2_SQRT * num_tensors + tensor)
     eps = tl.load(hparam_table + _ROW_EPS * num_tensors + tensor)
     wd_factor = tl.load(hparam_table + _ROW_WD_FACTOR * num_tensors + tensor)
     one_minus_beta1 = tl.load(hparam_table + _ROW_ONE_MINUS_BETA1 * num_tensors + tensor)
@@ -266,7 +266,8 @@ def _adam_fp32_kernel(
         tl.store(easq_base + easq_off + offsets, easq, mask=mask)
 
         p = p * wd_factor
-        denom = tl.math.div_rn(tl.math.sqrt_rn(easq), bc2_sqrt) + eps
+        # Match PyTorch CUDA's scalar division (mul by fp32(1 / bc2_sqrt)); fma(..., 0.0) blocks contraction with + eps.
+        denom = tl.fma(tl.math.sqrt_rn(easq), inv_bc2_sqrt, 0.0) + eps
         p = tl.fma(-step_size, tl.math.div_rn(ea, denom), p)
         tl.store(p_base + p_off + offsets, p, mask=mask)
 
@@ -326,8 +327,10 @@ def _fused_update(p: Tensor, name: str, state: dict, group: dict) -> _FusedUpdat
     step = state["step"]
     # The bf16 kernel derives both noise streams from the first seed; fp32 uses no stochastic rounding.
     seed = sr_seed_pair(_SR_KEY, step, sr_param_index(name))[0] if p.dtype == torch.bfloat16 else 0
-    beta1, beta2 = group["betas"]
-    hparams = (*_step_hparams(group, step), 1.0 - beta1, 1.0 - beta2)
+    beta1, beta2, step_size, bc2_sqrt, eps, wd_factor = _step_hparams(group, step)
+    # The fp32 kernel matches PyTorch CUDA's scalar division by multiplying by fp32(1 / bc2_sqrt).
+    bc2_term = 1.0 / bc2_sqrt if p.dtype == torch.float32 else bc2_sqrt
+    hparams = (beta1, beta2, step_size, bc2_term, eps, wd_factor, 1.0 - beta1, 1.0 - beta2)
     return _FusedUpdate(p, tensors, hparams, seed, _divisibility(tensors))
 
 
