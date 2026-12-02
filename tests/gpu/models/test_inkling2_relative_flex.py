@@ -563,6 +563,12 @@ def check_triton_attention_edge_cases_and_speed() -> None:
         p_s = torch.arange(seq_len, device=DEV).unsqueeze(0)
         dy_s = torch.randn((1, seq_len, 48, 128), device=DEV, dtype=torch.bfloat16)
 
+        def run_fwd(q=q_s, k=k_s, v=v_s, b=b_s, s=s_s, p=p_s, w=window):
+            with torch.no_grad():
+                inkling2_relative_flex_attention(
+                    layer, q, k, v, None, scaling=128**-0.5, sliding_window=w, position_bias=b, sinks=s, position_ids=p
+                )
+
         def run_once(q=q_s, k=k_s, v=v_s, b=b_s, s=s_s, p=p_s, dy=dy_s, w=window):
             out, _ = inkling2_relative_flex_attention(
                 layer, q, k, v, None, scaling=128**-0.5, sliding_window=w, position_bias=b, sinks=s, position_ids=p
@@ -570,12 +576,16 @@ def check_triton_attention_edge_cases_and_speed() -> None:
             out.backward(dy)
             q.grad = k.grad = v.grad = b.grad = None
 
+        t_triton_fwd, _ = _time_and_peak(run_fwd)
         t_triton, mem_triton = _time_and_peak(run_once)
         with env_pinned("HALO_INKLING2_TRITON_ATTN", "0"):
+            t_flex_fwd, _ = _time_and_peak(run_fwd)
             t_flex, mem_flex = _time_and_peak(run_once)
         log(
-            f"  [Small L={seq_len} W={window}] triton {t_triton:.2f} ms ({mem_triton:.2f} GiB) vs "
-            f"flex {t_flex:.2f} ms ({mem_flex:.2f} GiB) -> {t_flex / t_triton:.2f}x"
+            f"  [Small L={seq_len} W={window}] triton {t_triton:.2f} ms "
+            f"(fwd {t_triton_fwd:.2f} / bwd {t_triton - t_triton_fwd:.2f}, {mem_triton:.2f} GiB) vs "
+            f"flex {t_flex:.2f} ms (fwd {t_flex_fwd:.2f} / bwd {t_flex - t_flex_fwd:.2f}, {mem_flex:.2f} GiB) "
+            f"-> {t_flex / t_triton:.2f}x"
         )
         assert t_triton < t_flex, f"Triton attention slower than FlexAttention at L={seq_len}, W={window}"
 
