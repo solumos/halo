@@ -41,8 +41,9 @@ _FA4_QUERY_TILE_ROWS = 128
 FA4_BWD_PACK_GQA_ENV = "FLASH_ATTENTION_BWD_PACK_GQA"
 
 _FA4_VARLEN_SOFTCAP_ATTR = "_halo_fa4_varlen_softcap_refusal"
-# On the padding mask, as ``(version, set)``.
+# On the padding mask, as ``(version, set)`` and ``(version, {kv_length: mask_or_none})``.
 _UNPAD_MEMO_ATTR = "_halo_unpad_data"
+_FLASH_MASK_MEMO_ATTR = "_halo_flash_mask"
 # On ``position_ids`` and 0-dim ``max_seqlen`` tensors, keyed on ``_version``.
 _PACKED_SEQ_MEMO_ATTR = "_halo_is_packed_sequence"
 _POSIDS_VARLEN_MEMO_ATTR = "_halo_posids_varlen"
@@ -168,6 +169,71 @@ def patch_transformers_flash_unpad_memo() -> None:
 
     memoized._halo_unpad_memo = True
     flash_utils._get_unpad_data = memoized
+
+
+def patch_transformers_flash_mask_memo() -> None:
+    """Memoize ``masking_utils.flash_attention_mask`` on ``attention_mask`` (keyed on ``(_version, kv_length)``) so a
+    hybrid model alternating full and sliding-window layers avoids repeating the all-ones device sync and hands
+    :func:`patch_transformers_flash_unpad_memo` one shared mask tensor."""
+    fn = masking_utils.flash_attention_mask
+    if getattr(fn, "_halo_flash_mask_memo", False):
+        return
+    expected = ("batch_size", "q_length", "kv_length", "q_offset", "kv_offset", "mask_function", "attention_mask")
+    found = tuple(inspect.signature(fn).parameters)
+    if found[: len(expected)] != expected:
+        raise RuntimeError(
+            f"transformers' flash_attention_mask takes ({', '.join(found)}), not the ({', '.join(expected)}, ...) "
+            "patch_transformers_flash_mask_memo forwards; update its replacement."
+        )
+
+    @torch.compiler.disable
+    @functools.wraps(fn)
+    def memoized(
+        batch_size,
+        q_length,
+        kv_length,
+        q_offset=0,
+        kv_offset=0,
+        mask_function=masking_utils.causal_mask_function,
+        attention_mask=None,
+        **kwargs,
+    ):
+        if attention_mask is None or not torch.is_tensor(attention_mask) or attention_mask.is_inference():
+            return fn(
+                batch_size,
+                q_length,
+                kv_length,
+                q_offset=q_offset,
+                kv_offset=kv_offset,
+                mask_function=mask_function,
+                attention_mask=attention_mask,
+                **kwargs,
+            )
+        version = attention_mask._version
+        memo = getattr(attention_mask, _FLASH_MASK_MEMO_ATTR, None)
+        if memo is None or memo[0] != version:
+            memo = (version, {})
+            setattr(attention_mask, _FLASH_MASK_MEMO_ATTR, memo)
+        cache = memo[1]
+        if kv_length not in cache:
+            cache[kv_length] = fn(
+                batch_size,
+                q_length,
+                kv_length,
+                q_offset=q_offset,
+                kv_offset=kv_offset,
+                mask_function=mask_function,
+                attention_mask=attention_mask,
+                **kwargs,
+            )
+        return cache[kv_length]
+
+    memoized._halo_flash_mask_memo = True
+    masking_utils.flash_attention_mask = memoized
+    mapping = masking_utils.ALL_MASK_ATTENTION_FUNCTIONS._global_mapping
+    for impl, registered in list(mapping.items()):
+        if registered is fn:
+            mapping[impl] = memoized
 
 
 def _with_varlen_softcap_refusal(fn, varlen: bool):
