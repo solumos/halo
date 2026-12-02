@@ -352,21 +352,21 @@ def test_persistent_cache_admits_after_warmup_pins_prefix_and_invalidates_on_mut
     zero dequants; in-place buffer mutations invalidate immediately; GC drops the cached tensor and hit count."""
     clear_persistent_bank_cache()
     try:
-        bank_a = make_bank(4, 16, 64, seed=10)
-        bank_b = make_bank(4, 16, 64, seed=11)
-        x, offs = _grouped_inputs(bank_a, (3, 0, 5, 2))
-        cotangent = torch.randn((x.shape[0], bank_a.out_features), generator=torch.Generator().manual_seed(5)).to(
+        banks = [make_bank(4, 16, 64, seed=10), make_bank(4, 16, 64, seed=11)]
+        bank_a_id, bank_b_id = id(banks[0].data), id(banks[1].data)
+        x, offs = _grouped_inputs(banks[0], (3, 0, 5, 2))
+        cotangent = torch.randn((x.shape[0], banks[0].out_features), generator=torch.Generator().manual_seed(5)).to(
             torch.bfloat16
         )
 
-        w_a = bank_a.dequantize_linear().transpose(1, 2)
-        w_b = bank_b.dequantize_linear().transpose(1, 2)
+        w_a = banks[0].dequantize_linear().transpose(1, 2)
+        w_b = banks[1].dequantize_linear().transpose(1, 2)
         x_ref = x.clone().requires_grad_(True)
         out_ref_a = F.grouped_mm(x_ref, w_a, offs=offs)
         out_ref_a.backward(cotangent)
         grad_ref_a = x_ref.grad.clone()
 
-        # Budget fits exactly one bank (bank_a) so bank_b stays uncached and never evicts bank_a.
+        # Budget fits exactly one bank (banks[0]) so banks[1] stays uncached and never evicts banks[0].
         bank_nbytes = w_a.numel() * w_a.element_size()
         monkeypatch.setattr(frozen_bank, "_resolve_persistent_budget", lambda _dev: (bank_nbytes, 0))
 
@@ -374,9 +374,9 @@ def test_persistent_cache_admits_after_warmup_pins_prefix_and_invalidates_on_mut
         original = FrozenExpertBank.dequantize_linear
 
         def counted(self, start=0, end=None):
-            if self.data is bank_a.data:
+            if id(self.data) == bank_a_id:
                 calls["a"] += 1
-            elif self.data is bank_b.data:
+            elif id(self.data) == bank_b_id:
                 calls["b"] += 1
             return original(self, start, end)
 
@@ -387,7 +387,7 @@ def test_persistent_cache_admits_after_warmup_pins_prefix_and_invalidates_on_mut
             calls["a"] = calls["b"] = 0
             xa = x.clone().requires_grad_(True)
             out_a = torch.utils.checkpoint.checkpoint(
-                lambda t: frozen_bank_grouped_mm(t, bank_a, offs=offs), xa, use_reentrant=True
+                lambda t, b=banks[0]: frozen_bank_grouped_mm(t, b, offs=offs), xa, use_reentrant=True
             )
             out_a.backward(cotangent)
             torch.testing.assert_close(out_a, out_ref_a, rtol=0, atol=0)
@@ -395,7 +395,7 @@ def test_persistent_cache_admits_after_warmup_pins_prefix_and_invalidates_on_mut
 
             xb = x.clone().requires_grad_(True)
             out_b = torch.utils.checkpoint.checkpoint(
-                lambda t: frozen_bank_grouped_mm(t, bank_b, offs=offs), xb, use_reentrant=True
+                lambda t, b=banks[1]: frozen_bank_grouped_mm(t, b, offs=offs), xb, use_reentrant=True
             )
             out_b.backward(cotangent)
             torch.testing.assert_close(out_b, F.grouped_mm(x, w_b, offs=offs), rtol=0, atol=0)
@@ -408,26 +408,27 @@ def test_persistent_cache_admits_after_warmup_pins_prefix_and_invalidates_on_mut
         assert len(frozen_bank._persistent_cache) == 1
 
         # In-place mutation of data (nvfp4) or scales (mxfp8) invalidates the pinned entry immediately.
-        if bank_a.quant_format == "nvfp4":
-            bank_a.data.bitwise_xor_(1)
+        if banks[0].quant_format == "nvfp4":
+            banks[0].data.bitwise_xor_(1)
         else:
-            bank_a.scales.add_(1)
-        expected_mut = F.grouped_mm(x, bank_a.dequantize_linear().transpose(1, 2), offs=offs)
+            banks[0].scales.add_(1)
+        expected_mut = F.grouped_mm(x, banks[0].dequantize_linear().transpose(1, 2), offs=offs)
         calls["a"] = 0
-        out_mut = frozen_bank_grouped_mm(x, bank_a, offs=offs)
+        out_mut = frozen_bank_grouped_mm(x, banks[0], offs=offs)
         assert calls["a"] == 1
         torch.testing.assert_close(out_mut, expected_mut, rtol=0, atol=0)
 
         # HALO_FROZEN_BANK_CACHE=0 bypasses the pinned entry.
         monkeypatch.setenv("HALO_FROZEN_BANK_CACHE", "0")
         calls["a"] = 0
-        out_off = frozen_bank_grouped_mm(x, bank_a, offs=offs)
+        out_off = frozen_bank_grouped_mm(x, banks[0], offs=offs)
         assert calls["a"] == 1
         torch.testing.assert_close(out_off, expected_mut, rtol=0, atol=0)
         monkeypatch.delenv("HALO_FROZEN_BANK_CACHE")
 
-        # Collecting the bank drops its cached weight and hit counter via weakref finalizer.
-        del bank_a, bank_b
+        # Collecting the banks drops cached weights and hit counters via weakref finalizer.
+        out_a = out_b = out_mut = out_off = None
+        banks.clear()
         gc.collect()
         assert not frozen_bank._persistent_cache
         assert not frozen_bank._persistent_cache_bytes
