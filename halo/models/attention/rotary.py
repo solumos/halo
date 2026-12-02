@@ -1,5 +1,6 @@
 """Installs single-launch Triton RoPE on families whose rotary Liger leaves eager (single-tensor Gemma 4, leading-partial
-Qwen3.5 / Qwen3-Next / Zaya / Laguna, and MLA split/interleaved Mistral 4 / GLM-4.7-Flash)."""
+Qwen3.5 / Qwen3-Next / Zaya / Laguna / Step-3.7, full-width Muse Spark / Muse Glimmer, and MLA Mistral 4 /
+GLM-4.7-Flash)."""
 
 from __future__ import annotations
 
@@ -43,6 +44,24 @@ _ROTARY_PATCH_SPECS: tuple[tuple[frozenset[str], str, str, object], ...] = (
     (
         frozenset({"laguna"}),
         "transformers.models.laguna.modeling_laguna",
+        "apply_rotary_pos_emb",
+        fused_rotary_pos_emb,
+    ),
+    (
+        frozenset({"muse_spark", "muse_spark_text"}),
+        "transformers.models.muse_spark.modeling_muse_spark",
+        "apply_rotary_pos_emb",
+        fused_rotary_pos_emb,
+    ),
+    (
+        frozenset({"muse_glimmer", "muse_glimmer_text"}),
+        "transformers.models.muse_glimmer.modeling_muse_glimmer",
+        "apply_rotary_pos_emb",
+        fused_rotary_pos_emb,
+    ),
+    (
+        frozenset({"step3p7", "step3p5"}),
+        "transformers.models.step3p7.modeling_step3p7",
         "apply_rotary_pos_emb",
         fused_rotary_pos_emb,
     ),

@@ -11,6 +11,9 @@ import pytest
 import torch
 from transformers.models.glm4_moe_lite import modeling_glm4_moe_lite
 from transformers.models.mistral4 import modeling_mistral4
+from transformers.models.muse_glimmer import modeling_muse_glimmer
+from transformers.models.muse_spark import modeling_muse_spark
+from transformers.models.step3p7 import modeling_step3p7
 
 from halo.kernels.rotary import (
     fused_rotary_pos_emb,
@@ -162,12 +165,15 @@ def test_cpu_tensors_fall_back_to_eager_rotary():
     assert qi.grad is not None and ki.grad is not None
 
 
-def test_apply_fused_rotary_patches_installs_interleaved_families():
+def test_apply_fused_rotary_patches_installs_interleaved_and_muse_families():
     orig = (
         modeling_mistral4.apply_rotary_pos_emb,
         modeling_mistral4.apply_rotary_pos_emb_interleave,
         modeling_glm4_moe_lite.apply_rotary_pos_emb,
         modeling_glm4_moe_lite.apply_rotary_pos_emb_interleave,
+        modeling_muse_spark.apply_rotary_pos_emb,
+        modeling_muse_glimmer.apply_rotary_pos_emb,
+        modeling_step3p7.apply_rotary_pos_emb,
     )
     try:
         apply_fused_rotary_patches(SimpleNamespace(model_type="mistral4"))
@@ -177,12 +183,21 @@ def test_apply_fused_rotary_patches_installs_interleaved_families():
         apply_fused_rotary_patches(SimpleNamespace(model_type="glm4_moe_lite"))
         assert modeling_glm4_moe_lite.apply_rotary_pos_emb is fused_rotary_pos_emb
         assert modeling_glm4_moe_lite.apply_rotary_pos_emb_interleave is fused_rotary_pos_emb_interleave
+        apply_fused_rotary_patches(SimpleNamespace(model_type="muse_spark"))
+        assert modeling_muse_spark.apply_rotary_pos_emb is fused_rotary_pos_emb
+        apply_fused_rotary_patches(SimpleNamespace(model_type="muse_glimmer"))
+        assert modeling_muse_glimmer.apply_rotary_pos_emb is fused_rotary_pos_emb
+        apply_fused_rotary_patches(SimpleNamespace(model_type="step3p7"))
+        assert modeling_step3p7.apply_rotary_pos_emb is fused_rotary_pos_emb
     finally:
         modeling_mistral4.apply_rotary_pos_emb, modeling_mistral4.apply_rotary_pos_emb_interleave = orig[0], orig[1]
         modeling_glm4_moe_lite.apply_rotary_pos_emb, modeling_glm4_moe_lite.apply_rotary_pos_emb_interleave = (
             orig[2],
             orig[3],
         )
+        modeling_muse_spark.apply_rotary_pos_emb = orig[4]
+        modeling_muse_glimmer.apply_rotary_pos_emb = orig[5]
+        modeling_step3p7.apply_rotary_pos_emb = orig[6]
 
 
 def test_fused_rotary_matches_upstream_interpreted():
