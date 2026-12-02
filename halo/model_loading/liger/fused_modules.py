@@ -11,12 +11,10 @@ import torch.nn as nn
 from fla.modules import FusedRMSNormGated
 from liger_kernel.transformers import LigerRMSNorm
 from liger_kernel.transformers import rms_norm as liger_rms_norm_mod
-from liger_kernel.transformers import rope as liger_rope_mod
 from liger_kernel.transformers.rope import liger_rotary_pos_emb
 
 from halo.kernels.fused_glu import resolve_fused_glu_mul
 from halo.kernels.rms_norm import fused_rms_norm, is_narrow_rms_norm, supports_fused_rms_norm
-from halo.kernels.rotary import fused_rotary_pos_emb, supports_fused_rotary_pair
 from halo.model_loading.liger.cross_entropy import build_lce_forward
 from halo.model_loading.liger.family_specs import LigerFamilySpec
 from halo.models.gradient_checkpointing import patch_layer_forward
@@ -79,9 +77,8 @@ def _norm_epsilon(module: nn.Module) -> float:
     return eps
 
 
-# Captured before any patch so the fallbacks below cannot recurse.
+# Captured before any patch so the fallback below cannot recurse.
 _UPSTREAM_LIGER_RMS_NORM_FN = liger_rms_norm_mod.LigerRMSNormFunction
-_UPSTREAM_LIGER_ROPE_DISPATCH = liger_rope_mod.dispatch
 
 
 class _FusedLigerRMSNormDispatch:
@@ -119,38 +116,6 @@ def patch_liger_rms_norm() -> None:
     """Route ``LigerRMSNorm.forward`` through :class:`_FusedLigerRMSNormDispatch` while keeping
     ``LigerRMSNorm.forward`` identity intact. Idempotent."""
     liger_rms_norm_mod.LigerRMSNormFunction = _FusedLigerRMSNormDispatch
-
-
-def _fused_liger_rope_dispatch(
-    op: str,
-    q: torch.Tensor,
-    k: torch.Tensor,
-    cos: torch.Tensor,
-    sin: torch.Tensor,
-    position_ids: torch.Tensor | None = None,
-    unsqueeze_dim: int = 1,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Route BSHD-layout full-width CUDA Q/K pairs through our BSHD-preserving single-launch Triton RoPE (avoiding
-    BSHD→BHSD→BSHD transpose copies around FlashAttention) while keeping already-BHSD inputs on upstream Liger RoPE."""
-    if (
-        op == "rope"
-        and position_ids is None
-        and supports_fused_rotary_pair(q, k, cos, sin, unsqueeze_dim)
-        and cos.shape[-1] == q.shape[-1]
-        and (
-            unsqueeze_dim == 2
-            or (q.shape[1] > 1 and q.shape[2] > 1 and q.stride(1) < q.stride(2))
-            or (k.shape[1] > 1 and k.shape[2] > 1 and k.stride(1) < k.stride(2))
-        )
-    ):
-        return fused_rotary_pos_emb(q, k, cos, sin, unsqueeze_dim=unsqueeze_dim)
-    return _UPSTREAM_LIGER_ROPE_DISPATCH(op, q, k, cos, sin, position_ids, unsqueeze_dim)
-
-
-def patch_liger_rope() -> None:
-    """Route ``liger_rotary_pos_emb`` through :func:`_fused_liger_rope_dispatch` while keeping
-    ``liger_rotary_pos_emb`` identity intact. Idempotent."""
-    liger_rope_mod.dispatch = _fused_liger_rope_dispatch
 
 
 def native_rms_norm_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
