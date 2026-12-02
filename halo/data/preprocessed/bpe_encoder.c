@@ -1,7 +1,8 @@
 /*
- * Zero-copy C99 ASCII ByteLevel-BPE accelerator operating directly over PyArrow
- * UTF-8 string buffers. Non-ASCII spans and added tokens fall back cleanly to
- * the caller's HuggingFace Rust tokenizer at guaranteed pre-token boundaries.
+ * Zero-copy C99 ByteLevel-BPE accelerator over PyArrow UTF-8 string buffers.
+ * Handles ASCII and common NFC-invariant UTF-8 blocks directly in C99; any
+ * unhandled Unicode codepoint or added token falls back to the Rust tokenizer
+ * at guaranteed pre-token boundaries.
  */
 
 #include <stdint.h>
@@ -14,17 +15,15 @@
 #define BPE_REGEX_O200K  3
 #define BPE_REGEX_TEKKEN 4
 
-/* Sentinel for empty open-addressed merge hash slot (token IDs are non-negative). */
 #define MERGE_EMPTY_KEY UINT64_MAX
 
-/* Per-worker word cache parameters (power-of-two slots; bounded RSS per worker). */
-#define WORD_CACHE_SLOTS     65536u
-#define WORD_CACHE_MASK      (WORD_CACHE_SLOTS - 1u)
-#define WORD_CACHE_KEY_CAP   (2u * 1024u * 1024u)
-#define WORD_CACHE_VAL_CAP   (256u * 1024u)
-#define WORD_CACHE_MAX_WORD  64u
+/* Per-worker word cache: large enough to avoid resets over 6k-doc worker slices. */
+#define WORD_CACHE_SLOTS    262144u
+#define WORD_CACHE_MASK     (WORD_CACHE_SLOTS - 1u)
+#define WORD_CACHE_KEY_CAP  (6u * 1024u * 1024u)
+#define WORD_CACHE_VAL_CAP  (1024u * 1024u)
+#define WORD_CACHE_MAX_WORD 64u
 
-/* Stack fast-path limit for BPE merging before switching to O(n log n) min-heap. */
 #define STACK_BPE_LIMIT 64
 
 typedef struct {
@@ -49,22 +48,22 @@ typedef struct {
 typedef struct {
     int32_t    regex_mode;
     int32_t    ignore_merges;
-    int32_t    byte_to_id[128];
+    int32_t    byte_to_id[256];
 
-    /* Pair merge table: ((uint64_t)left << 32) | right -> (rank, merged). */
     MergeSlot *merges;
     uint32_t   merge_mask;
 
-    /* Direct raw-ASCII vocab map (populated only when ignore_merges != 0). */
-    VocabSlot *ascii_vocab;
-    uint32_t   ascii_vocab_mask;
-    uint8_t   *ascii_arena;
-    size_t     ascii_arena_len;
+    /* Direct raw-byte vocab map (populated only when ignore_merges != 0). */
+    VocabSlot *direct_vocab;
+    uint32_t   direct_vocab_mask;
+    uint8_t   *direct_arena;
+    size_t     direct_arena_len;
 
-    /* Added-token exact-match detector. */
+    /* Fused per-byte fast scan flags: bit 0 = added-token start, bit 1 = byte >= 0x80. */
+    uint8_t    scan_flags[256];
     uint8_t    trig1[256];       /* bit 0: len==1 exact match; bit 1: len>=2 first byte */
     uint8_t    trig2_bits[8192]; /* 65536-bit bitmap indexed by (b0 << 8) | b1 */
-    int32_t    added_head[256];  /* bucket head by first byte for len>=2 added tokens */
+    int32_t    added_head[256];
     AddedEntry *added_entries;
     uint8_t   *added_arena;
     int32_t    num_added;
@@ -113,9 +112,26 @@ static inline uint64_t hash_u64(uint64_t k) {
 }
 
 static inline uint64_t hash_bytes(const uint8_t *p, size_t len) {
-    uint64_t h = 0xcbf29ce484222325ULL ^ (uint64_t)len;
-    for (size_t i = 0; i < len; i++) {
-        h ^= (uint64_t)p[i];
+    uint64_t h = 0x9e3779b97f4a7c15ULL ^ ((uint64_t)len * 0xbf58476d1ce4e5b9ULL);
+    size_t i = 0;
+    while (i + 8 <= len) {
+        uint64_t w;
+        memcpy(&w, p + i, 8);
+        h ^= w;
+        h *= 0x94d049bb133111ebULL;
+        h ^= h >> 31;
+        i += 8;
+    }
+    if (i + 4 <= len) {
+        uint32_t w32;
+        memcpy(&w32, p + i, 4);
+        h ^= (uint64_t)w32;
+        h *= 0x94d049bb133111ebULL;
+        h ^= h >> 31;
+        i += 4;
+    }
+    while (i < len) {
+        h ^= (uint64_t)p[i++];
         h *= 0x100000001b3ULL;
     }
     h ^= h >> 33;
@@ -124,42 +140,100 @@ static inline uint64_t hash_bytes(const uint8_t *p, size_t len) {
     return h | 1ULL; /* reserve 0 for empty slot */
 }
 
-/* ASCII byte classification flags. */
+/* Character class flags (0 = unhandled Unicode codepoint). */
 #define CC_UPPER  1u
 #define CC_LOWER  2u
-#define CC_LETTER 3u /* CC_UPPER | CC_LOWER */
+#define CC_LETTER 3u
 #define CC_DIGIT  4u
-#define CC_ALNUM  7u /* CC_LETTER | CC_DIGIT */
-#define CC_SPACE  8u /* Unicode White_Space in ASCII: 0x09..0x0D, 0x20 */
-#define CC_NL     16u /* '\r' or '\n' */
+#define CC_ALNUM  7u
+#define CC_SPACE  8u
+#define CC_NL     16u
+#define CC_PUNCT  32u
 
 static const uint8_t ASCII_CLASS[128] = {
-    /* 0x00..0x07 */ 0, 0, 0, 0, 0, 0, 0, 0,
-    /* 0x08..0x0F */ 0, CC_SPACE, CC_SPACE | CC_NL, CC_SPACE, CC_SPACE, CC_SPACE | CC_NL, 0, 0,
-    /* 0x10..0x17 */ 0, 0, 0, 0, 0, 0, 0, 0,
-    /* 0x18..0x1F */ 0, 0, 0, 0, 0, 0, 0, 0,
-    /* 0x20..0x27 */ CC_SPACE, 0, 0, 0, 0, 0, 0, 0,
-    /* 0x28..0x2F */ 0, 0, 0, 0, 0, 0, 0, 0,
+    /* 0x00..0x07 */ CC_PUNCT, CC_PUNCT, CC_PUNCT, CC_PUNCT, CC_PUNCT, CC_PUNCT, CC_PUNCT, CC_PUNCT,
+    /* 0x08..0x0F */ CC_PUNCT, CC_SPACE, CC_SPACE | CC_NL, CC_SPACE, CC_SPACE, CC_SPACE | CC_NL, CC_PUNCT, CC_PUNCT,
+    /* 0x10..0x17 */ CC_PUNCT, CC_PUNCT, CC_PUNCT, CC_PUNCT, CC_PUNCT, CC_PUNCT, CC_PUNCT, CC_PUNCT,
+    /* 0x18..0x1F */ CC_PUNCT, CC_PUNCT, CC_PUNCT, CC_PUNCT, CC_PUNCT, CC_PUNCT, CC_PUNCT, CC_PUNCT,
+    /* 0x20..0x27 */ CC_SPACE, CC_PUNCT, CC_PUNCT, CC_PUNCT, CC_PUNCT, CC_PUNCT, CC_PUNCT, CC_PUNCT,
+    /* 0x28..0x2F */ CC_PUNCT, CC_PUNCT, CC_PUNCT, CC_PUNCT, CC_PUNCT, CC_PUNCT, CC_PUNCT, CC_PUNCT,
     /* 0x30..0x37 */ CC_DIGIT, CC_DIGIT, CC_DIGIT, CC_DIGIT, CC_DIGIT, CC_DIGIT, CC_DIGIT, CC_DIGIT,
-    /* 0x38..0x3F */ CC_DIGIT, CC_DIGIT, 0, 0, 0, 0, 0, 0,
-    /* 0x40..0x47 */ 0, CC_UPPER, CC_UPPER, CC_UPPER, CC_UPPER, CC_UPPER, CC_UPPER, CC_UPPER,
+    /* 0x38..0x3F */ CC_DIGIT, CC_DIGIT, CC_PUNCT, CC_PUNCT, CC_PUNCT, CC_PUNCT, CC_PUNCT, CC_PUNCT,
+    /* 0x40..0x47 */ CC_PUNCT, CC_UPPER, CC_UPPER, CC_UPPER, CC_UPPER, CC_UPPER, CC_UPPER, CC_UPPER,
     /* 0x48..0x4F */ CC_UPPER, CC_UPPER, CC_UPPER, CC_UPPER, CC_UPPER, CC_UPPER, CC_UPPER, CC_UPPER,
     /* 0x50..0x57 */ CC_UPPER, CC_UPPER, CC_UPPER, CC_UPPER, CC_UPPER, CC_UPPER, CC_UPPER, CC_UPPER,
-    /* 0x58..0x5F */ CC_UPPER, CC_UPPER, CC_UPPER, 0, 0, 0, 0, 0,
-    /* 0x60..0x67 */ 0, CC_LOWER, CC_LOWER, CC_LOWER, CC_LOWER, CC_LOWER, CC_LOWER, CC_LOWER,
+    /* 0x58..0x5F */ CC_UPPER, CC_UPPER, CC_UPPER, CC_PUNCT, CC_PUNCT, CC_PUNCT, CC_PUNCT, CC_PUNCT,
+    /* 0x60..0x67 */ CC_PUNCT, CC_LOWER, CC_LOWER, CC_LOWER, CC_LOWER, CC_LOWER, CC_LOWER, CC_LOWER,
     /* 0x68..0x6F */ CC_LOWER, CC_LOWER, CC_LOWER, CC_LOWER, CC_LOWER, CC_LOWER, CC_LOWER, CC_LOWER,
     /* 0x70..0x77 */ CC_LOWER, CC_LOWER, CC_LOWER, CC_LOWER, CC_LOWER, CC_LOWER, CC_LOWER, CC_LOWER,
-    /* 0x78..0x7F */ CC_LOWER, CC_LOWER, CC_LOWER, 0, 0, 0, 0, 0
+    /* 0x78..0x7F */ CC_LOWER, CC_LOWER, CC_LOWER, CC_PUNCT, CC_PUNCT, CC_PUNCT, CC_PUNCT, CC_PUNCT
 };
 
-static inline int is_ascii_letter(uint8_t c) { return (ASCII_CLASS[c] & CC_LETTER) != 0; }
-static inline int is_ascii_upper(uint8_t c)  { return (ASCII_CLASS[c] & CC_UPPER) != 0; }
-static inline int is_ascii_lower(uint8_t c)  { return (ASCII_CLASS[c] & CC_LOWER) != 0; }
-static inline int is_ascii_digit(uint8_t c)  { return (ASCII_CLASS[c] & CC_DIGIT) != 0; }
-static inline int is_ascii_alnum(uint8_t c)  { return (ASCII_CLASS[c] & CC_ALNUM) != 0; }
-static inline int is_ascii_space(uint8_t c)  { return (ASCII_CLASS[c] & CC_SPACE) != 0; }
-static inline int is_ascii_nl(uint8_t c)     { return (ASCII_CLASS[c] & CC_NL) != 0; }
-static inline int is_ascii_punct(uint8_t c)  { return (ASCII_CLASS[c] & (CC_ALNUM | CC_SPACE)) == 0; }
+/* Exact NFC-invariant classes for U+00A0..U+00FF (0 = fallback to Rust). */
+static const uint8_t LATIN1_CLASS[96] = {
+    /* A0..A7 */ CC_SPACE, CC_PUNCT, CC_PUNCT, CC_PUNCT, CC_PUNCT, CC_PUNCT, CC_PUNCT, CC_PUNCT,
+    /* A8..AF */ CC_PUNCT, CC_PUNCT, 0,        CC_PUNCT, CC_PUNCT, 0,        CC_PUNCT, CC_PUNCT,
+    /* B0..B7 */ CC_PUNCT, CC_PUNCT, CC_DIGIT, CC_DIGIT, CC_PUNCT, 0,        CC_PUNCT, CC_PUNCT,
+    /* B8..BF */ CC_PUNCT, CC_DIGIT, 0,        CC_PUNCT, CC_DIGIT, CC_DIGIT, CC_DIGIT, CC_PUNCT,
+    /* C0..C7 */ CC_UPPER, CC_UPPER, CC_UPPER, CC_UPPER, CC_UPPER, CC_UPPER, CC_UPPER, CC_UPPER,
+    /* C8..CF */ CC_UPPER, CC_UPPER, CC_UPPER, CC_UPPER, CC_UPPER, CC_UPPER, CC_UPPER, CC_UPPER,
+    /* D0..D7 */ CC_UPPER, CC_UPPER, CC_UPPER, CC_UPPER, CC_UPPER, CC_UPPER, CC_UPPER, CC_PUNCT,
+    /* D8..DF */ CC_UPPER, CC_UPPER, CC_UPPER, CC_UPPER, CC_UPPER, CC_UPPER, CC_UPPER, CC_LOWER,
+    /* E0..E7 */ CC_LOWER, CC_LOWER, CC_LOWER, CC_LOWER, CC_LOWER, CC_LOWER, CC_LOWER, CC_LOWER,
+    /* E8..EF */ CC_LOWER, CC_LOWER, CC_LOWER, CC_LOWER, CC_LOWER, CC_LOWER, CC_LOWER, CC_LOWER,
+    /* F0..F7 */ CC_LOWER, CC_LOWER, CC_LOWER, CC_LOWER, CC_LOWER, CC_LOWER, CC_LOWER, CC_PUNCT,
+    /* F8..FF */ CC_LOWER, CC_LOWER, CC_LOWER, CC_LOWER, CC_LOWER, CC_LOWER, CC_LOWER, CC_LOWER
+};
+
+/* Classify a UTF-8 codepoint starting at s[p..end) with s[p] >= 0x80.
+ * Returns class (> 0) and sets *out_len (2 or 3) if NFC-invariant and handled, else 0. */
+static inline uint8_t classify_utf8_non_ascii(const uint8_t *s, size_t p, size_t end, size_t *out_len) {
+    uint8_t b0 = s[p];
+    if (b0 >= 0xC2 && b0 <= 0xDF) {
+        if (p + 1 >= end) return 0;
+        uint8_t b1 = s[p + 1];
+        if ((b1 & 0xC0u) != 0x80u) return 0;
+        uint32_t cp = ((uint32_t)(b0 & 0x1Fu) << 6) | (uint32_t)(b1 & 0x3Fu);
+        *out_len = 2;
+        if (cp >= 0x00A0u && cp <= 0x00FFu) return LATIN1_CLASS[cp - 0x00A0u];
+        if ((cp >= 0x0391u && cp <= 0x03A1u) || (cp >= 0x03A3u && cp <= 0x03A9u)) return CC_UPPER;
+        if (cp >= 0x03B1u && cp <= 0x03C9u) return CC_LOWER;
+        return 0;
+    }
+    if (b0 == 0xE2) {
+        if (p + 2 >= end) return 0;
+        uint8_t b1 = s[p + 1];
+        uint8_t b2 = s[p + 2];
+        if ((b1 & 0xC0u) != 0x80u || (b2 & 0xC0u) != 0x80u) return 0;
+        uint32_t cp = ((uint32_t)(b0 & 0x0Fu) << 12) | ((uint32_t)(b1 & 0x3Fu) << 6) | (uint32_t)(b2 & 0x3Fu);
+        *out_len = 3;
+        if (cp >= 0x2002u && cp <= 0x200Au) return CC_SPACE;
+        if ((cp >= 0x2010u && cp <= 0x2027u) ||
+            (cp >= 0x2030u && cp <= 0x2046u) ||
+            cp == 0x20ACu ||
+            cp == 0x2122u ||
+            (cp >= 0x2190u && cp <= 0x21FFu) ||
+            (cp >= 0x2200u && cp <= 0x22FFu) ||
+            (cp >= 0x2500u && cp <= 0x25FFu)) {
+            return CC_PUNCT;
+        }
+        return 0;
+    }
+    return 0;
+}
+
+/* Decode one verified handled UTF-8 codepoint at s[p..end). */
+static inline size_t decode_cls(const uint8_t *s, size_t p, size_t end, uint8_t *out_cls) {
+    uint8_t b0 = s[p];
+    if (b0 < 0x80u) {
+        *out_cls = ASCII_CLASS[b0];
+        return 1;
+    }
+    size_t clen = 1;
+    *out_cls = classify_utf8_non_ascii(s, p, end, &clen);
+    return clen;
+}
+
 static inline uint8_t tolower_ascii(uint8_t c) { return (c >= 'A' && c <= 'Z') ? (uint8_t)(c + 32) : c; }
 
 static inline size_t match_contraction(const uint8_t *s, size_t p, size_t end) {
@@ -180,21 +254,15 @@ static inline int is_safe_boundary(const uint8_t *s, size_t b, size_t end) {
     uint8_t prev = s[b - 1];
     uint8_t curr = s[b];
     uint8_t next = s[b + 1];
-    return curr == ' ' && prev < 0x80 && next < 0x80 && is_ascii_alnum(prev) && is_ascii_letter(next);
+    return curr == ' ' && prev < 0x80u && next < 0x80u &&
+           (ASCII_CLASS[prev] & CC_ALNUM) != 0 && (ASCII_CLASS[next] & CC_LETTER) != 0;
 }
 
 /* ---------------------- Minimal RFC-8259 JSON parser --------------------- */
 
 static inline void skip_ws(const uint8_t *s, size_t len, size_t *pos) {
     size_t i = *pos;
-    while (i < len) {
-        uint8_t c = s[i];
-        if (c == ' ' || c == '\t' || c == '\n' || c == '\r') {
-            i++;
-        } else {
-            break;
-        }
-    }
+    while (i < len && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r')) i++;
     *pos = i;
 }
 
@@ -221,22 +289,23 @@ static size_t encode_utf8(uint32_t cp, uint8_t *dst) {
     if (cp <= 0x7Fu) {
         dst[0] = (uint8_t)cp;
         return 1;
-    } else if (cp <= 0x7FFu) {
+    }
+    if (cp <= 0x7FFu) {
         dst[0] = (uint8_t)(0xC0u | (cp >> 6));
         dst[1] = (uint8_t)(0x80u | (cp & 0x3Fu));
         return 2;
-    } else if (cp <= 0xFFFFu) {
+    }
+    if (cp <= 0xFFFFu) {
         dst[0] = (uint8_t)(0xE0u | (cp >> 12));
         dst[1] = (uint8_t)(0x80u | ((cp >> 6) & 0x3Fu));
         dst[2] = (uint8_t)(0x80u | (cp & 0x3Fu));
         return 3;
-    } else {
-        dst[0] = (uint8_t)(0xF0u | (cp >> 18));
-        dst[1] = (uint8_t)(0x80u | ((cp >> 12) & 0x3Fu));
-        dst[2] = (uint8_t)(0x80u | ((cp >> 6) & 0x3Fu));
-        dst[3] = (uint8_t)(0x80u | (cp & 0x3Fu));
-        return 4;
     }
+    dst[0] = (uint8_t)(0xF0u | (cp >> 18));
+    dst[1] = (uint8_t)(0x80u | ((cp >> 12) & 0x3Fu));
+    dst[2] = (uint8_t)(0x80u | ((cp >> 6) & 0x3Fu));
+    dst[3] = (uint8_t)(0x80u | (cp & 0x3Fu));
+    return 4;
 }
 
 typedef struct {
@@ -256,17 +325,13 @@ static int bytebuf_reserve(ByteBuf *b, size_t extra) {
     return 0;
 }
 
-/* Parse a JSON string at *pos (starting with '"') and append UTF-8 bytes to out. */
 static int parse_json_string(const uint8_t *s, size_t len, size_t *pos, ByteBuf *out) {
     size_t i = *pos;
     if (i >= len || s[i] != '"') return -1;
     i++;
     while (i < len) {
         uint8_t c = s[i];
-        if (c == '"') {
-            *pos = i + 1;
-            return 0;
-        }
+        if (c == '"') { *pos = i + 1; return 0; }
         if (c != '\\') {
             size_t run = i;
             while (run < len && s[run] != '"' && s[run] != '\\') run++;
@@ -294,21 +359,46 @@ static int parse_json_string(const uint8_t *s, size_t len, size_t *pos, ByteBuf 
                 uint32_t cp = 0;
                 if (parse_hex4(s, len, i, &cp) != 0) return -1;
                 i += 4;
-                if (cp >= 0xD800u && cp <= 0xDBFFu) {
-                    if (i + 6 <= len && s[i] == '\\' && s[i + 1] == 'u') {
-                        uint32_t lo = 0;
-                        if (parse_hex4(s, len, i + 2, &lo) == 0 && lo >= 0xDC00u && lo <= 0xDFFFu) {
-                            cp = 0x10000u + (((cp - 0xD800u) << 10) | (lo - 0xDC00u));
-                            i += 6;
-                        }
+                if (cp >= 0xD800u && cp <= 0xDBFFu && i + 6 <= len && s[i] == '\\' && s[i + 1] == 'u') {
+                    uint32_t lo = 0;
+                    if (parse_hex4(s, len, i + 2, &lo) == 0 && lo >= 0xDC00u && lo <= 0xDFFFu) {
+                        cp = 0x10000u + (((cp - 0xD800u) << 10) | (lo - 0xDC00u));
+                        i += 6;
                     }
                 }
                 out->len += encode_utf8(cp, out->buf + out->len);
                 break;
             }
-            default:
-                return -1;
+            default: return -1;
         }
+    }
+    return -1;
+}
+
+/* Zero-copy view for unescaped JSON strings; falls back to scratch ByteBuf on escapes. */
+static int parse_json_string_view(
+    const uint8_t *s, size_t len, size_t *pos, const uint8_t **out_ptr, size_t *out_len, ByteBuf *scratch
+) {
+    size_t i = *pos;
+    if (i >= len || s[i] != '"') return -1;
+    size_t start = i + 1;
+    size_t p = start;
+    while (p < len) {
+        uint8_t c = s[p];
+        if (c == '"') {
+            *out_ptr = s + start;
+            *out_len = p - start;
+            *pos = p + 1;
+            return 0;
+        }
+        if (c == '\\') {
+            scratch->len = 0;
+            if (parse_json_string(s, len, pos, scratch) != 0) return -1;
+            *out_ptr = scratch->buf;
+            *out_len = scratch->len;
+            return 0;
+        }
+        p++;
     }
     return -1;
 }
@@ -319,14 +409,8 @@ static int skip_json_string(const uint8_t *s, size_t len, size_t *pos) {
     i++;
     while (i < len) {
         uint8_t c = s[i++];
-        if (c == '"') {
-            *pos = i;
-            return 0;
-        }
-        if (c == '\\') {
-            if (i >= len) return -1;
-            i++;
-        }
+        if (c == '"') { *pos = i; return 0; }
+        if (c == '\\') { if (i >= len) return -1; i++; }
     }
     return -1;
 }
@@ -413,23 +497,16 @@ static int find_object_field(
             break;
         }
         skip_ws(s, end, &pos);
-        if (pos < end && s[pos] == ',') {
-            pos++;
-        } else {
-            break;
-        }
+        if (pos < end && s[pos] == ',') pos++;
+        else break;
     }
     free(key.buf);
     return rc;
 }
 
 int bpe_locate_model_fields(
-    const uint8_t *json,
-    size_t json_len,
-    size_t *vocab_start,
-    size_t *vocab_end,
-    size_t *merges_start,
-    size_t *merges_end
+    const uint8_t *json, size_t json_len,
+    size_t *vocab_start, size_t *vocab_end, size_t *merges_start, size_t *merges_end
 ) {
     size_t ms = 0, me = 0;
     if (find_object_field(json, 0, json_len, "model", &ms, &me) != 0) return -1;
@@ -438,7 +515,7 @@ int bpe_locate_model_fields(
     return 0;
 }
 
-/* ---------------------- Temporary string -> id map ----------------------- */
+/* ---------------------- Vocab maps & ByteLevel bijection ----------------- */
 
 static uint32_t next_pow2_u32(size_t n) {
     uint32_t p = 64u;
@@ -446,7 +523,7 @@ static uint32_t next_pow2_u32(size_t n) {
     return p;
 }
 
-static int vocab_map_insert(
+static void vocab_map_insert(
     VocabSlot *slots, uint32_t mask, const uint8_t *arena, uint32_t off, uint32_t len, int32_t id
 ) {
     uint64_t h = hash_bytes(arena + off, len);
@@ -457,12 +534,12 @@ static int vocab_map_insert(
             slots[idx].off = off;
             slots[idx].len = len;
             slots[idx].id = id;
-            return 0;
+            return;
         }
         if (slots[idx].hash == h && slots[idx].len == len &&
             memcmp(arena + slots[idx].off, arena + off, len) == 0) {
             slots[idx].id = id;
-            return 0;
+            return;
         }
         idx = (idx + 1u) & mask;
     }
@@ -485,42 +562,44 @@ static inline int vocab_map_lookup(
     }
 }
 
-/* Decode a ByteLevel UTF-8 token back to raw ASCII bytes (0..127).
- * Returns decoded length (>= 0) if every decoded byte is ASCII (< 0x80), else -1. */
-static int decode_bytelevel_ascii(const uint8_t *src, size_t src_len, uint8_t *dst, size_t dst_cap) {
+/* Exact GPT-2 ByteLevel bijection: raw byte (0..255) <-> Unicode codepoint (<= 0x143). */
+static void init_bytelevel_tables(uint16_t byte_to_cp[256], int16_t cp_to_byte[324]) {
+    for (int i = 0; i < 324; i++) cp_to_byte[i] = -1;
+    uint16_t extra = 256;
+    for (int b = 0; b < 256; b++) {
+        uint16_t cp;
+        if ((b >= 33 && b <= 126) || (b >= 161 && b <= 172) || (b >= 174 && b <= 255)) {
+            cp = (uint16_t)b;
+        } else {
+            cp = extra++;
+        }
+        byte_to_cp[b] = cp;
+        cp_to_byte[cp] = (int16_t)b;
+    }
+}
+
+/* Decode a ByteLevel UTF-8 vocab token into raw bytes (0..255). Returns length, or -1 if non-ByteLevel. */
+static int decode_bytelevel_bytes(
+    const int16_t cp_to_byte[324], const uint8_t *src, size_t src_len, uint8_t *dst, size_t dst_cap
+) {
     size_t i = 0, out = 0;
     while (i < src_len) {
         if (out >= dst_cap) return -1;
+        uint32_t cp;
         uint8_t c = src[i];
-        if (c >= 33 && c <= 126) {
-            dst[out++] = c;
+        if (c < 0x80u) {
+            cp = c;
             i++;
-        } else if (c == 0xC4 && i + 1 < src_len) {
-            uint8_t c2 = src[i + 1];
-            if (c2 >= 0x80 && c2 <= 0xA0) {
-                dst[out++] = (uint8_t)(c2 - 0x80);
-                i += 2;
-            } else if (c2 == 0xA1) {
-                dst[out++] = 127;
-                i += 2;
-            } else {
-                return -1;
-            }
+        } else if ((c & 0xE0u) == 0xC0u && i + 1 < src_len && (src[i + 1] & 0xC0u) == 0x80u) {
+            cp = ((uint32_t)(c & 0x1Fu) << 6) | (uint32_t)(src[i + 1] & 0x3Fu);
+            i += 2;
         } else {
             return -1;
         }
+        if (cp >= 324u || cp_to_byte[cp] < 0) return -1;
+        dst[out++] = (uint8_t)cp_to_byte[cp];
     }
     return (int)out;
-}
-
-static size_t encode_bytelevel_ascii_byte(uint8_t b, uint8_t out[2]) {
-    if (b >= 33 && b <= 126) {
-        out[0] = b;
-        return 1;
-    }
-    out[0] = 0xC4;
-    out[1] = (b <= 32) ? (uint8_t)(0x80 + b) : 0xA1;
-    return 2;
 }
 
 /* ---------------------- Model creation & teardown ------------------------ */
@@ -528,8 +607,8 @@ static size_t encode_bytelevel_ascii_byte(uint8_t b, uint8_t out[2]) {
 void bpe_model_free(BpeModel *m) {
     if (!m) return;
     free(m->merges);
-    free(m->ascii_vocab);
-    free(m->ascii_arena);
+    free(m->direct_vocab);
+    free(m->direct_arena);
     free(m->added_entries);
     free(m->added_arena);
     free(m);
@@ -542,48 +621,39 @@ typedef struct {
 } RawVocabRec;
 
 BpeModel *bpe_model_create(
-    const uint8_t *vocab_json,
-    size_t vocab_len,
-    const uint8_t *merges_json,
-    size_t merges_len,
-    int32_t regex_mode,
-    int32_t ignore_merges,
-    const uint8_t *added_data,
-    const int32_t *added_offsets,
-    int32_t num_added
+    const uint8_t *vocab_json, size_t vocab_len,
+    const uint8_t *merges_json, size_t merges_len,
+    int32_t regex_mode, int32_t ignore_merges,
+    const uint8_t *added_data, const int32_t *added_offsets, int32_t num_added
 ) {
     if (regex_mode < BPE_REGEX_QWEN3 || regex_mode > BPE_REGEX_TEKKEN) return NULL;
     BpeModel *m = (BpeModel *)calloc(1, sizeof(BpeModel));
     if (!m) return NULL;
     m->regex_mode = regex_mode;
     m->ignore_merges = ignore_merges ? 1 : 0;
-    for (int i = 0; i < 128; i++) m->byte_to_id[i] = -1;
-    for (int i = 0; i < 256; i++) m->added_head[i] = -1;
+    for (int i = 0; i < 256; i++) {
+        m->byte_to_id[i] = -1;
+        m->added_head[i] = -1;
+        m->scan_flags[i] = (i >= 0x80) ? 2u : 0u;
+    }
 
     /* 1. Build added-token matcher. */
     if (num_added > 0) {
         int32_t total_bytes = added_offsets[num_added];
         m->added_entries = (AddedEntry *)calloc((size_t)num_added, sizeof(AddedEntry));
         m->added_arena = (uint8_t *)malloc((size_t)(total_bytes > 0 ? total_bytes : 1));
-        if (!m->added_entries || !m->added_arena) {
-            bpe_model_free(m);
-            return NULL;
-        }
+        if (!m->added_entries || !m->added_arena) { bpe_model_free(m); return NULL; }
         if (total_bytes > 0) memcpy(m->added_arena, added_data, (size_t)total_bytes);
         m->num_added = num_added;
         for (int32_t i = 0; i < num_added; i++) {
-            int32_t s0 = added_offsets[i];
-            int32_t s1 = added_offsets[i + 1];
-            if (s1 <= s0) {
-                /* Empty added token cannot be safely skipped; reject fast path. */
-                bpe_model_free(m);
-                return NULL;
-            }
+            int32_t s0 = added_offsets[i], s1 = added_offsets[i + 1];
+            if (s1 <= s0) { bpe_model_free(m); return NULL; }
             uint32_t alen = (uint32_t)(s1 - s0);
             uint8_t b0 = m->added_arena[s0];
             m->added_entries[i].off = (uint32_t)s0;
             m->added_entries[i].len = alen;
             m->added_entries[i].next = -1;
+            m->scan_flags[b0] |= 1u;
             if (alen == 1) {
                 m->trig1[b0] |= 1u;
             } else {
@@ -599,8 +669,12 @@ BpeModel *bpe_model_create(
 
     /* 2. Parse vocab JSON into temporary arena + record list. */
     ByteBuf v_arena = {0};
-    RawVocabRec *v_recs = NULL;
-    size_t v_count = 0, v_cap = 0;
+    size_t v_cap = vocab_len / 14 + 1024;
+    RawVocabRec *v_recs = (RawVocabRec *)malloc(v_cap * sizeof(RawVocabRec));
+    size_t v_count = 0;
+    if (!v_recs) { bpe_model_free(m); return NULL; }
+    if (bytebuf_reserve(&v_arena, vocab_len / 2 + 1024) != 0) goto fail_vocab;
+
     size_t pos = 0;
     skip_ws(vocab_json, vocab_len, &pos);
     if (pos >= vocab_len || vocab_json[pos] != '{') goto fail_vocab;
@@ -618,7 +692,7 @@ BpeModel *bpe_model_create(
         if (parse_json_int32(vocab_json, vocab_len, &pos, &tid) != 0 || tid < 0) goto fail_vocab;
 
         if (v_count == v_cap) {
-            size_t ncap = v_cap ? v_cap * 2 : 65536;
+            size_t ncap = v_cap * 2;
             RawVocabRec *nr = (RawVocabRec *)realloc(v_recs, ncap * sizeof(RawVocabRec));
             if (!nr) goto fail_vocab;
             v_recs = nr;
@@ -630,17 +704,11 @@ BpeModel *bpe_model_create(
         v_count++;
 
         skip_ws(vocab_json, vocab_len, &pos);
-        if (pos < vocab_len && vocab_json[pos] == ',') {
-            pos++;
-        } else if (pos < vocab_len && vocab_json[pos] == '}') {
-            pos++;
-            break;
-        } else {
-            goto fail_vocab;
-        }
+        if (pos < vocab_len && vocab_json[pos] == ',') pos++;
+        else if (pos < vocab_len && vocab_json[pos] == '}') { pos++; break; }
+        else goto fail_vocab;
     }
 
-    /* Build temporary full vocab string -> id hash table. */
     uint32_t v_slots_n = next_pow2_u32(v_count * 2 + 64);
     uint32_t v_mask = v_slots_n - 1u;
     VocabSlot *v_map = (VocabSlot *)calloc(v_slots_n, sizeof(VocabSlot));
@@ -649,10 +717,13 @@ BpeModel *bpe_model_create(
         vocab_map_insert(v_map, v_mask, v_arena.buf, v_recs[i].off, v_recs[i].len, v_recs[i].id);
     }
 
-    /* Populate byte_to_id[0..127] and verify all ASCII bytes exist in vocab. */
-    for (int b = 0; b < 128; b++) {
-        uint8_t enc[2];
-        size_t elen = encode_bytelevel_ascii_byte((uint8_t)b, enc);
+    /* Populate byte_to_id[0..255] via exact GPT-2 ByteLevel bijection. */
+    uint16_t byte_to_cp[256];
+    int16_t cp_to_byte[324];
+    init_bytelevel_tables(byte_to_cp, cp_to_byte);
+    for (int b = 0; b < 256; b++) {
+        uint8_t enc[4];
+        size_t elen = encode_utf8(byte_to_cp[b], enc);
         int32_t tid = -1;
         if (!vocab_map_lookup(v_map, v_mask, v_arena.buf, enc, elen, &tid)) {
             free(v_map);
@@ -661,65 +732,70 @@ BpeModel *bpe_model_create(
         m->byte_to_id[b] = tid;
     }
 
-    /* If ignore_merges, build compact read-only raw-ASCII vocab hash table. */
+    /* If ignore_merges, build COW-shared direct raw-byte vocab map for ALL ByteLevel tokens. */
     if (m->ignore_merges) {
-        ByteBuf a_arena = {0};
-        RawVocabRec *a_recs = (RawVocabRec *)malloc((v_count ? v_count : 1) * sizeof(RawVocabRec));
-        size_t a_count = 0;
+        ByteBuf d_arena = {0};
+        RawVocabRec *d_recs = (RawVocabRec *)malloc((v_count ? v_count : 1) * sizeof(RawVocabRec));
+        size_t d_count = 0;
         uint8_t dec_tmp[1024];
-        if (!a_recs) {
+        if (!d_recs) { free(v_map); goto fail_vocab; }
+        if (bytebuf_reserve(&d_arena, v_arena.len + 1024) != 0) {
+            free(d_recs);
             free(v_map);
             goto fail_vocab;
         }
         for (size_t i = 0; i < v_count; i++) {
             if (v_recs[i].len == 0 || v_recs[i].len > 2048) continue;
-            int dlen = decode_bytelevel_ascii(v_arena.buf + v_recs[i].off, v_recs[i].len, dec_tmp, sizeof(dec_tmp));
+            int dlen = decode_bytelevel_bytes(cp_to_byte, v_arena.buf + v_recs[i].off, v_recs[i].len, dec_tmp, sizeof(dec_tmp));
             if (dlen > 0) {
-                size_t aoff = a_arena.len;
-                if (bytebuf_reserve(&a_arena, (size_t)dlen) != 0) {
-                    free(a_recs);
-                    free(a_arena.buf);
+                size_t doff = d_arena.len;
+                if (bytebuf_reserve(&d_arena, (size_t)dlen) != 0) {
+                    free(d_recs);
+                    free(d_arena.buf);
                     free(v_map);
                     goto fail_vocab;
                 }
-                memcpy(a_arena.buf + aoff, dec_tmp, (size_t)dlen);
-                a_arena.len += (size_t)dlen;
-                a_recs[a_count].off = (uint32_t)aoff;
-                a_recs[a_count].len = (uint32_t)dlen;
-                a_recs[a_count].id = v_recs[i].id;
-                a_count++;
+                memcpy(d_arena.buf + doff, dec_tmp, (size_t)dlen);
+                d_arena.len += (size_t)dlen;
+                d_recs[d_count].off = (uint32_t)doff;
+                d_recs[d_count].len = (uint32_t)dlen;
+                d_recs[d_count].id = v_recs[i].id;
+                d_count++;
             }
         }
-        uint32_t a_slots_n = next_pow2_u32(a_count * 2 + 64);
-        m->ascii_vocab = (VocabSlot *)calloc(a_slots_n, sizeof(VocabSlot));
-        if (!m->ascii_vocab) {
-            free(a_recs);
-            free(a_arena.buf);
+        uint32_t d_slots_n = next_pow2_u32(d_count * 2 + 64);
+        m->direct_vocab = (VocabSlot *)calloc(d_slots_n, sizeof(VocabSlot));
+        if (!m->direct_vocab) {
+            free(d_recs);
+            free(d_arena.buf);
             free(v_map);
             goto fail_vocab;
         }
-        m->ascii_vocab_mask = a_slots_n - 1u;
-        m->ascii_arena = a_arena.buf;
-        m->ascii_arena_len = a_arena.len;
-        for (size_t i = 0; i < a_count; i++) {
-            vocab_map_insert(m->ascii_vocab, m->ascii_vocab_mask, m->ascii_arena, a_recs[i].off, a_recs[i].len, a_recs[i].id);
+        m->direct_vocab_mask = d_slots_n - 1u;
+        m->direct_arena = d_arena.buf;
+        m->direct_arena_len = d_arena.len;
+        for (size_t i = 0; i < d_count; i++) {
+            vocab_map_insert(
+                m->direct_vocab, m->direct_vocab_mask, m->direct_arena, d_recs[i].off, d_recs[i].len, d_recs[i].id
+            );
         }
-        free(a_recs);
+        free(d_recs);
     }
 
     free(v_recs);
     v_recs = NULL;
 
-    /* 3. Parse merges JSON (supports both "a b" strings and ["a", "b"] arrays). */
-    /* First estimate capacity from byte size (~12 bytes/merge) and dynamically grow if needed. */
+    /* 3. Parse merges JSON with zero-copy unescaped string views. */
     typedef struct {
         uint64_t key;
         uint32_t rank;
         int32_t  merged;
     } MergeRec;
-    MergeRec *m_recs = NULL;
-    size_t m_count = 0, m_cap = 0;
-    ByteBuf s1 = {0}, s2 = {0}, combined = {0};
+    size_t m_cap = merges_len / 10 + 1024;
+    MergeRec *m_recs = (MergeRec *)malloc(m_cap * sizeof(MergeRec));
+    size_t m_count = 0;
+    ByteBuf sc1 = {0}, sc2 = {0}, combined = {0};
+    if (!m_recs) goto fail_merges;
 
     pos = 0;
     skip_ws(merges_json, merges_len, &pos);
@@ -729,48 +805,49 @@ BpeModel *bpe_model_create(
     while (pos < merges_len) {
         skip_ws(merges_json, merges_len, &pos);
         if (pos < merges_len && merges_json[pos] == ']') { pos++; break; }
-        s1.len = 0;
-        s2.len = 0;
+        const uint8_t *p1 = NULL, *p2 = NULL;
+        size_t l1 = 0, l2 = 0;
         if (merges_json[pos] == '[') {
             pos++;
             skip_ws(merges_json, merges_len, &pos);
-            if (parse_json_string(merges_json, merges_len, &pos, &s1) != 0) goto fail_merges;
+            if (parse_json_string_view(merges_json, merges_len, &pos, &p1, &l1, &sc1) != 0) goto fail_merges;
             skip_ws(merges_json, merges_len, &pos);
             if (pos >= merges_len || merges_json[pos] != ',') goto fail_merges;
             pos++;
             skip_ws(merges_json, merges_len, &pos);
-            if (parse_json_string(merges_json, merges_len, &pos, &s2) != 0) goto fail_merges;
+            if (parse_json_string_view(merges_json, merges_len, &pos, &p2, &l2, &sc2) != 0) goto fail_merges;
             skip_ws(merges_json, merges_len, &pos);
             if (pos >= merges_len || merges_json[pos] != ']') goto fail_merges;
             pos++;
         } else if (merges_json[pos] == '"') {
-            combined.len = 0;
-            if (parse_json_string(merges_json, merges_len, &pos, &combined) != 0) goto fail_merges;
-            /* Split on single ASCII space separating the two tokens. */
-            const uint8_t *sp = (const uint8_t *)memchr(combined.buf, ' ', combined.len);
+            const uint8_t *p_all = NULL;
+            size_t l_all = 0;
+            if (parse_json_string_view(merges_json, merges_len, &pos, &p_all, &l_all, &sc1) != 0) goto fail_merges;
+            const uint8_t *sp = (const uint8_t *)memchr(p_all, ' ', l_all);
             if (!sp) goto fail_merges;
-            size_t l1 = (size_t)(sp - combined.buf);
-            size_t l2 = combined.len - l1 - 1;
-            if (bytebuf_reserve(&s1, l1) != 0 || bytebuf_reserve(&s2, l2) != 0) goto fail_merges;
-            memcpy(s1.buf, combined.buf, l1);
-            s1.len = l1;
-            memcpy(s2.buf, sp + 1, l2);
-            s2.len = l2;
+            p1 = p_all;
+            l1 = (size_t)(sp - p_all);
+            p2 = sp + 1;
+            l2 = l_all - l1 - 1;
         } else {
             goto fail_merges;
         }
 
         int32_t id1 = -1, id2 = -1, id12 = -1;
-        if (vocab_map_lookup(v_map, v_mask, v_arena.buf, s1.buf, s1.len, &id1) &&
-            vocab_map_lookup(v_map, v_mask, v_arena.buf, s2.buf, s2.len, &id2)) {
-            combined.len = 0;
-            if (bytebuf_reserve(&combined, s1.len + s2.len) != 0) goto fail_merges;
-            memcpy(combined.buf, s1.buf, s1.len);
-            memcpy(combined.buf + s1.len, s2.buf, s2.len);
-            combined.len = s1.len + s2.len;
-            if (vocab_map_lookup(v_map, v_mask, v_arena.buf, combined.buf, combined.len, &id12)) {
+        if (vocab_map_lookup(v_map, v_mask, v_arena.buf, p1, l1, &id1) &&
+            vocab_map_lookup(v_map, v_mask, v_arena.buf, p2, l2, &id2)) {
+            uint8_t stack_comb[256];
+            uint8_t *cbuf = stack_comb;
+            if (l1 + l2 > sizeof(stack_comb)) {
+                combined.len = 0;
+                if (bytebuf_reserve(&combined, l1 + l2) != 0) goto fail_merges;
+                cbuf = combined.buf;
+            }
+            memcpy(cbuf, p1, l1);
+            memcpy(cbuf + l1, p2, l2);
+            if (vocab_map_lookup(v_map, v_mask, v_arena.buf, cbuf, l1 + l2, &id12)) {
                 if (m_count == m_cap) {
-                    size_t ncap = m_cap ? m_cap * 2 : 131072;
+                    size_t ncap = m_cap * 2;
                     MergeRec *nm = (MergeRec *)realloc(m_recs, ncap * sizeof(MergeRec));
                     if (!nm) goto fail_merges;
                     m_recs = nm;
@@ -785,14 +862,9 @@ BpeModel *bpe_model_create(
         rank++;
 
         skip_ws(merges_json, merges_len, &pos);
-        if (pos < merges_len && merges_json[pos] == ',') {
-            pos++;
-        } else if (pos < merges_len && merges_json[pos] == ']') {
-            pos++;
-            break;
-        } else {
-            goto fail_merges;
-        }
+        if (pos < merges_len && merges_json[pos] == ',') pos++;
+        else if (pos < merges_len && merges_json[pos] == ']') { pos++; break; }
+        else goto fail_merges;
     }
 
     uint32_t m_slots_n = next_pow2_u32(m_count * 2 + 64);
@@ -811,7 +883,6 @@ BpeModel *bpe_model_create(
                 break;
             }
             if (m->merges[idx].key == k) {
-                /* Keep earliest (lowest) rank on duplicate pair. */
                 if (m_recs[i].rank < m->merges[idx].rank) {
                     m->merges[idx].rank = m_recs[i].rank;
                     m->merges[idx].merged = m_recs[i].merged;
@@ -823,8 +894,8 @@ BpeModel *bpe_model_create(
     }
 
     free(m_recs);
-    free(s1.buf);
-    free(s2.buf);
+    free(sc1.buf);
+    free(sc2.buf);
     free(combined.buf);
     free(v_map);
     free(v_arena.buf);
@@ -832,8 +903,8 @@ BpeModel *bpe_model_create(
 
 fail_merges:
     free(m_recs);
-    free(s1.buf);
-    free(s2.buf);
+    free(sc1.buf);
+    free(sc2.buf);
     free(combined.buf);
     free(v_map);
 fail_vocab:
@@ -894,7 +965,6 @@ static inline int merge_lookup(
     }
 }
 
-/* Dynamic int32 output array helper. */
 typedef struct {
     int32_t *data;
     int64_t  len;
@@ -912,7 +982,6 @@ static int idvec_reserve(IdVec *v, int64_t extra) {
     return 0;
 }
 
-/* O(n log n) min-heap BPE for long pre-tokens (> STACK_BPE_LIMIT bytes). */
 typedef struct {
     int32_t id;
     int32_t prev;
@@ -986,11 +1055,7 @@ static int bpe_merge_long(const BpeModel *m, const uint8_t *word, size_t wlen, I
         int32_t nid;
         if (merge_lookup(m, nodes[i].id, nodes[i + 1].id, &r, &nid)) {
             HeapItem it = {r, (int32_t)i, (int32_t)(i + 1), nodes[i].id, nodes[i + 1].id, nid};
-            if (heap_push(&heap, &hlen, &hcap, it) != 0) {
-                free(heap);
-                free(nodes);
-                return -1;
-            }
+            if (heap_push(&heap, &hlen, &hcap, it) != 0) { free(heap); free(nodes); return -1; }
         }
     }
     while (hlen > 0) {
@@ -1012,11 +1077,7 @@ static int bpe_merge_long(const BpeModel *m, const uint8_t *word, size_t wlen, I
             int32_t nid;
             if (merge_lookup(m, nodes[lp].id, nodes[p].id, &r, &nid)) {
                 HeapItem nit = {r, lp, p, nodes[lp].id, nodes[p].id, nid};
-                if (heap_push(&heap, &hlen, &hcap, nit) != 0) {
-                    free(heap);
-                    free(nodes);
-                    return -1;
-                }
+                if (heap_push(&heap, &hlen, &hcap, nit) != 0) { free(heap); free(nodes); return -1; }
             }
         }
         if (rn >= 0) {
@@ -1024,11 +1085,7 @@ static int bpe_merge_long(const BpeModel *m, const uint8_t *word, size_t wlen, I
             int32_t nid;
             if (merge_lookup(m, nodes[p].id, nodes[rn].id, &r, &nid)) {
                 HeapItem nit = {r, p, rn, nodes[p].id, nodes[rn].id, nid};
-                if (heap_push(&heap, &hlen, &hcap, nit) != 0) {
-                    free(heap);
-                    free(nodes);
-                    return -1;
-                }
+                if (heap_push(&heap, &hlen, &hcap, nit) != 0) { free(heap); free(nodes); return -1; }
             }
         }
     }
@@ -1036,21 +1093,13 @@ static int bpe_merge_long(const BpeModel *m, const uint8_t *word, size_t wlen, I
 
     size_t count = 0;
     for (int32_t p = 0; p >= 0; p = nodes[p].next) count++;
-    if (idvec_reserve(out, (int64_t)count) != 0) {
-        free(nodes);
-        return -1;
-    }
-    for (int32_t p = 0; p >= 0; p = nodes[p].next) {
-        out->data[out->len++] = nodes[p].id;
-    }
+    if (idvec_reserve(out, (int64_t)count) != 0) { free(nodes); return -1; }
+    for (int32_t p = 0; p >= 0; p = nodes[p].next) out->data[out->len++] = nodes[p].id;
     free(nodes);
     return 0;
 }
 
-/* Encode one pure-ASCII pre-token into `out`. */
-static int encode_ascii_word(
-    const BpeModel *m, BpeWorkerCache *cache, const uint8_t *word, size_t wlen, IdVec *out
-) {
+static int encode_word(const BpeModel *m, BpeWorkerCache *cache, const uint8_t *word, size_t wlen, IdVec *out) {
     if (wlen == 0) return 0;
     if (wlen == 1) {
         if (idvec_reserve(out, 1) != 0) return -1;
@@ -1058,21 +1107,17 @@ static int encode_ascii_word(
         return 0;
     }
 
-    /* Fast path for ignore_merges=True: direct lookup in COW-shared ASCII vocab map. */
-    if (m->ignore_merges && m->ascii_vocab != NULL) {
+    if (m->ignore_merges && m->direct_vocab != NULL) {
         int32_t direct_id = -1;
-        if (vocab_map_lookup(m->ascii_vocab, m->ascii_vocab_mask, m->ascii_arena, word, wlen, &direct_id)) {
+        if (vocab_map_lookup(m->direct_vocab, m->direct_vocab_mask, m->direct_arena, word, wlen, &direct_id)) {
             if (idvec_reserve(out, 1) != 0) return -1;
             out->data[out->len++] = direct_id;
             return 0;
         }
     }
 
-    if (wlen > WORD_CACHE_MAX_WORD) {
-        return bpe_merge_long(m, word, wlen, out);
-    }
+    if (wlen > WORD_CACHE_MAX_WORD) return bpe_merge_long(m, word, wlen, out);
 
-    /* Per-worker word cache lookup. */
     uint64_t h = hash_bytes(word, wlen);
     uint32_t slot_idx = (uint32_t)h & WORD_CACHE_MASK;
     if (cache != NULL) {
@@ -1089,7 +1134,6 @@ static int encode_ascii_word(
         }
     }
 
-    /* Stack BPE merge loop: strictly merge leftmost minimum-rank pair each iteration. */
     int32_t syms[STACK_BPE_LIMIT];
     int n = (int)wlen;
     for (int i = 0; i < n; i++) syms[i] = m->byte_to_id[word[i]];
@@ -1116,7 +1160,6 @@ static int encode_ascii_word(
     memcpy(out->data + out->len, syms, (size_t)n * sizeof(int32_t));
     out->len += (int64_t)n;
 
-    /* Insert into per-worker word cache (bounded arena, 8-way bounded probe). */
     if (cache != NULL) {
         if (cache->key_used + wlen > WORD_CACHE_KEY_CAP || cache->val_used + (size_t)n > WORD_CACHE_VAL_CAP) {
             bpe_cache_reset(cache);
@@ -1124,10 +1167,7 @@ static int encode_ascii_word(
         uint32_t target = slot_idx;
         for (int probe = 0; probe < 8; probe++) {
             uint32_t cand = (slot_idx + (uint32_t)probe) & WORD_CACHE_MASK;
-            if (cache->slots[cand].hash == 0) {
-                target = cand;
-                break;
-            }
+            if (cache->slots[cand].hash == 0) { target = cand; break; }
         }
         WordCacheSlot *sl = &cache->slots[target];
         sl->hash = h;
@@ -1143,165 +1183,226 @@ static int encode_ascii_word(
     return 0;
 }
 
-/* ---------------------- ASCII Pre-Tokenizer DFAs ------------------------- */
+/* ---------------------- UTF-8 Pre-Tokenizer DFAs ------------------------- */
 
-static inline size_t next_pretoken_qwen3_llama3(
-    const uint8_t *s, size_t p, size_t end, int max_digits
-) {
-    uint8_t c = s[p];
+static inline size_t next_pretoken_qwen3_llama3(const uint8_t *s, size_t p, size_t end, int max_digits) {
     /* Branch 1: (?i:'s|'t|'re|'ve|'m|'ll|'d) */
-    if (c == '\'') {
+    if (s[p] == '\'') {
         size_t clen = match_contraction(s, p, end);
         if (clen) return p + clen;
     }
+    uint8_t cls0;
+    size_t len0 = decode_cls(s, p, end, &cls0);
+
     /* Branch 2: [^\r\n\p{L}\p{N}]?\p{L}+ */
-    if (is_ascii_letter(c)) {
-        size_t q = p + 1;
-        while (q < end && is_ascii_letter(s[q])) q++;
+    if (cls0 & CC_LETTER) {
+        size_t q = p + len0;
+        while (q < end) {
+            uint8_t cq;
+            size_t lq = decode_cls(s, q, end, &cq);
+            if (!(cq & CC_LETTER)) break;
+            q += lq;
+        }
         return q;
     }
-    if (!is_ascii_nl(c) && !is_ascii_digit(c) && p + 1 < end && is_ascii_letter(s[p + 1])) {
-        size_t q = p + 2;
-        while (q < end && is_ascii_letter(s[q])) q++;
-        return q;
+    if (!(cls0 & (CC_NL | CC_DIGIT)) && p + len0 < end) {
+        uint8_t cls1;
+        size_t len1 = decode_cls(s, p + len0, end, &cls1);
+        if (cls1 & CC_LETTER) {
+            size_t q = p + len0 + len1;
+            while (q < end) {
+                uint8_t cq;
+                size_t lq = decode_cls(s, q, end, &cq);
+                if (!(cq & CC_LETTER)) break;
+                q += lq;
+            }
+            return q;
+        }
     }
     /* Branch 3: \p{N} or \p{N}{1,3} */
-    if (is_ascii_digit(c)) {
-        size_t q = p + 1;
+    if (cls0 & CC_DIGIT) {
+        size_t q = p + len0;
         int taken = 1;
-        while (taken < max_digits && q < end && is_ascii_digit(s[q])) {
-            q++;
+        while (taken < max_digits && q < end) {
+            uint8_t cq;
+            size_t lq = decode_cls(s, q, end, &cq);
+            if (!(cq & CC_DIGIT)) break;
+            q += lq;
             taken++;
         }
         return q;
     }
-    /* Branch 4: ' '?[^\s\p{L}\p{N}]+[\r\n]* */
-    if (is_ascii_punct(c) || (c == ' ' && p + 1 < end && is_ascii_punct(s[p + 1]))) {
-        size_t q = (c == ' ') ? p + 2 : p + 1;
-        while (q < end && is_ascii_punct(s[q])) q++;
-        while (q < end && is_ascii_nl(s[q])) q++;
+    /* Branch 4: ' '?[^\s\p{L}\p{N}]+[\r\n]* (leading space is literal ASCII 0x20) */
+    if (cls0 & CC_PUNCT) {
+        size_t q = p + len0;
+        while (q < end) {
+            uint8_t cq;
+            size_t lq = decode_cls(s, q, end, &cq);
+            if (!(cq & CC_PUNCT)) break;
+            q += lq;
+        }
+        while (q < end && (s[q] == '\r' || s[q] == '\n')) q++;
         return q;
     }
-    /* Remaining bytes are strictly \s. Scan full whitespace run. */
-    size_t q = p;
-    size_t last_nl_plus_1 = 0;
-    while (q < end && is_ascii_space(s[q])) {
-        if (is_ascii_nl(s[q])) last_nl_plus_1 = q + 1;
-        q++;
+    if (s[p] == ' ' && p + 1 < end) {
+        uint8_t cls1;
+        size_t len1 = decode_cls(s, p + 1, end, &cls1);
+        if (cls1 & CC_PUNCT) {
+            size_t q = p + 1 + len1;
+            while (q < end) {
+                uint8_t cq;
+                size_t lq = decode_cls(s, q, end, &cq);
+                if (!(cq & CC_PUNCT)) break;
+                q += lq;
+            }
+            while (q < end && (s[q] == '\r' || s[q] == '\n')) q++;
+            return q;
+        }
     }
-    /* Branch 5: \s*[\r\n]+ */
-    if (last_nl_plus_1 > 0) return last_nl_plus_1;
-    /* Branch 6: \s+(?!\S) */
+    /* Branches 5, 6, 7: \s*[\r\n]+ | \s+(?!\S) | \s+ */
+    size_t q = p;
+    size_t prev_q = p;
+    size_t count = 0;
+    size_t last_nl_end = 0;
+    while (q < end) {
+        uint8_t cq;
+        size_t lq = decode_cls(s, q, end, &cq);
+        if (!(cq & CC_SPACE)) break;
+        if (cq & CC_NL) last_nl_end = q + lq;
+        prev_q = q;
+        q += lq;
+        count++;
+    }
+    if (last_nl_end > 0) return last_nl_end;
     if (q == end) return q;
-    if (q - p > 1) return q - 1;
-    /* Branch 7: \s+ */
+    if (count > 1) return prev_q;
     return q;
 }
 
 static inline size_t next_pretoken_o200k_tekken(
     const uint8_t *s, size_t p, size_t end, int allow_contraction, int max_digits
 ) {
-    uint8_t c = s[p];
-    /* Branches 1 & 2 (exact ASCII equivalence):
-     * optional prefix (not \r,\n,letter,digit) if followed by letter,
-     * then [A-Z]* then [a-z]* (with >= 1 letter), then optional contraction (O200K). */
-    size_t letter_start = p;
-    if (!is_ascii_letter(c)) {
-        if (!is_ascii_nl(c) && !is_ascii_digit(c) && p + 1 < end && is_ascii_letter(s[p + 1])) {
-            letter_start = p + 1;
-        } else {
-            letter_start = end; /* no match */
-        }
+    uint8_t cls0;
+    size_t len0 = decode_cls(s, p, end, &cls0);
+
+    /* Branches 1 & 2: optional prefix + [Lu]*[Ll]* (>=1 letter) + optional contraction. */
+    size_t letter_start = end;
+    if (cls0 & CC_LETTER) {
+        letter_start = p;
+    } else if (!(cls0 & (CC_NL | CC_DIGIT)) && p + len0 < end) {
+        uint8_t cls1;
+        (void)decode_cls(s, p + len0, end, &cls1);
+        if (cls1 & CC_LETTER) letter_start = p + len0;
     }
     if (letter_start < end) {
         size_t q = letter_start;
-        while (q < end && is_ascii_upper(s[q])) q++;
-        while (q < end && is_ascii_lower(s[q])) q++;
-        if (allow_contraction) {
-            q += match_contraction(s, q, end);
+        while (q < end) {
+            uint8_t cq;
+            size_t lq = decode_cls(s, q, end, &cq);
+            if (!(cq & CC_UPPER)) break;
+            q += lq;
         }
+        while (q < end) {
+            uint8_t cq;
+            size_t lq = decode_cls(s, q, end, &cq);
+            if (!(cq & CC_LOWER)) break;
+            q += lq;
+        }
+        if (allow_contraction) q += match_contraction(s, q, end);
         return q;
     }
-    /* Branch 3: \p{N}{1,3} (O200K) or \p{N} (Tekken) */
-    if (is_ascii_digit(c)) {
-        size_t q = p + 1;
+    /* Branch 3: \p{N}{1,3} or \p{N} */
+    if (cls0 & CC_DIGIT) {
+        size_t q = p + len0;
         int taken = 1;
-        while (taken < max_digits && q < end && is_ascii_digit(s[q])) {
-            q++;
+        while (taken < max_digits && q < end) {
+            uint8_t cq;
+            size_t lq = decode_cls(s, q, end, &cq);
+            if (!(cq & CC_DIGIT)) break;
+            q += lq;
             taken++;
         }
         return q;
     }
     /* Branch 4: ' '?[^\s\p{L}\p{N}]+[\r\n/]* */
-    if (is_ascii_punct(c) || (c == ' ' && p + 1 < end && is_ascii_punct(s[p + 1]))) {
-        size_t q = (c == ' ') ? p + 2 : p + 1;
-        while (q < end && is_ascii_punct(s[q])) q++;
-        while (q < end && (is_ascii_nl(s[q]) || s[q] == '/')) q++;
+    if (cls0 & CC_PUNCT) {
+        size_t q = p + len0;
+        while (q < end) {
+            uint8_t cq;
+            size_t lq = decode_cls(s, q, end, &cq);
+            if (!(cq & CC_PUNCT)) break;
+            q += lq;
+        }
+        while (q < end && (s[q] == '\r' || s[q] == '\n' || s[q] == '/')) q++;
         return q;
     }
-    /* Remaining bytes are strictly \s. Scan full whitespace run. */
-    size_t q = p;
-    size_t last_nl_plus_1 = 0;
-    while (q < end && is_ascii_space(s[q])) {
-        if (is_ascii_nl(s[q])) last_nl_plus_1 = q + 1;
-        q++;
+    if (s[p] == ' ' && p + 1 < end) {
+        uint8_t cls1;
+        size_t len1 = decode_cls(s, p + 1, end, &cls1);
+        if (cls1 & CC_PUNCT) {
+            size_t q = p + 1 + len1;
+            while (q < end) {
+                uint8_t cq;
+                size_t lq = decode_cls(s, q, end, &cq);
+                if (!(cq & CC_PUNCT)) break;
+                q += lq;
+            }
+            while (q < end && (s[q] == '\r' || s[q] == '\n' || s[q] == '/')) q++;
+            return q;
+        }
     }
-    /* Branch 5: \s*[\r\n]+ */
-    if (last_nl_plus_1 > 0) return last_nl_plus_1;
-    /* Branch 6: \s+(?!\S) */
+    /* Branches 5, 6, 7: \s*[\r\n]+ | \s+(?!\S) | \s+ */
+    size_t q = p;
+    size_t prev_q = p;
+    size_t count = 0;
+    size_t last_nl_end = 0;
+    while (q < end) {
+        uint8_t cq;
+        size_t lq = decode_cls(s, q, end, &cq);
+        if (!(cq & CC_SPACE)) break;
+        if (cq & CC_NL) last_nl_end = q + lq;
+        prev_q = q;
+        q += lq;
+        count++;
+    }
+    if (last_nl_end > 0) return last_nl_end;
     if (q == end) return q;
-    if (q - p > 1) return q - 1;
-    /* Branch 7: \s+ */
+    if (count > 1) return prev_q;
     return q;
 }
 
-static int encode_ascii_segment(
-    const BpeModel *m,
-    BpeWorkerCache *cache,
-    const uint8_t *s,
-    size_t start,
-    size_t end,
-    IdVec *out,
-    int64_t stop_at_len
+static int encode_segment(
+    const BpeModel *m, BpeWorkerCache *cache,
+    const uint8_t *s, size_t start, size_t end, IdVec *out, int64_t stop_at_len
 ) {
     size_t p = start;
     int mode = m->regex_mode;
     while (p < end) {
         if (stop_at_len >= 0 && out->len >= stop_at_len) break;
         size_t q;
-        if (mode == BPE_REGEX_QWEN3) {
-            q = next_pretoken_qwen3_llama3(s, p, end, 1);
-        } else if (mode == BPE_REGEX_LLAMA3) {
-            q = next_pretoken_qwen3_llama3(s, p, end, 3);
-        } else if (mode == BPE_REGEX_O200K) {
-            q = next_pretoken_o200k_tekken(s, p, end, 1, 3);
-        } else {
-            q = next_pretoken_o200k_tekken(s, p, end, 0, 1);
-        }
-        if (encode_ascii_word(m, cache, s + p, q - p, out) != 0) return -1;
+        if (mode == BPE_REGEX_QWEN3) q = next_pretoken_qwen3_llama3(s, p, end, 1);
+        else if (mode == BPE_REGEX_LLAMA3) q = next_pretoken_qwen3_llama3(s, p, end, 3);
+        else if (mode == BPE_REGEX_O200K) q = next_pretoken_o200k_tekken(s, p, end, 1, 3);
+        else q = next_pretoken_o200k_tekken(s, p, end, 0, 1);
+        if (encode_word(m, cache, s + p, q - p, out) != 0) return -1;
         p = q;
     }
     return 0;
 }
 
-/* ---------------------- Added-token & non-ASCII scan --------------------- */
+/* ---------------------- Fused added-token & UTF-8 scan ------------------- */
 
-static int contains_added_token(const BpeModel *m, const uint8_t *s, size_t len) {
-    if (m->num_added == 0) return 0;
-    for (size_t i = 0; i < len; i++) {
-        uint8_t b0 = s[i];
-        uint8_t t = m->trig1[b0];
-        if (!t) continue;
-        if (t & 1u) return 1;
-        if ((t & 2u) && i + 1 < len) {
-            uint32_t pair = ((uint32_t)b0 << 8) | (uint32_t)s[i + 1];
-            if (m->trig2_bits[pair >> 3] & (uint8_t)(1u << (pair & 7u))) {
-                for (int32_t e = m->added_head[b0]; e >= 0; e = m->added_entries[e].next) {
-                    uint32_t alen = m->added_entries[e].len;
-                    if (i + alen <= len &&
-                        memcmp(s + i, m->added_arena + m->added_entries[e].off, alen) == 0) {
-                        return 1;
-                    }
+static inline int match_added_at(const BpeModel *m, const uint8_t *s, size_t i, size_t len) {
+    uint8_t b0 = s[i];
+    uint8_t t = m->trig1[b0];
+    if (t & 1u) return 1;
+    if ((t & 2u) && i + 1 < len) {
+        uint32_t pair = ((uint32_t)b0 << 8) | (uint32_t)s[i + 1];
+        if (m->trig2_bits[pair >> 3] & (uint8_t)(1u << (pair & 7u))) {
+            for (int32_t e = m->added_head[b0]; e >= 0; e = m->added_entries[e].next) {
+                uint32_t alen = m->added_entries[e].len;
+                if (i + alen <= len && memcmp(s + i, m->added_arena + m->added_entries[e].off, alen) == 0) {
+                    return 1;
                 }
             }
         }
@@ -1309,19 +1410,56 @@ static int contains_added_token(const BpeModel *m, const uint8_t *s, size_t len)
     return 0;
 }
 
-static size_t find_first_non_ascii(const uint8_t *s, size_t start, size_t end) {
-    size_t i = start;
-    while (i + 8 <= end) {
-        uint64_t w;
-        memcpy(&w, s + i, 8);
-        if (w & 0x8080808080808080ULL) break;
-        i += 8;
+/* Scan s[0..len) once: returns 1 if an added token matched (whole doc falls back),
+ * else 0 with *first_unhandled set to the first unhandled UTF-8 byte (or len if none). */
+static int scan_document(const BpeModel *m, const uint8_t *s, size_t len, size_t *first_unhandled) {
+    size_t unhandled = len;
+    const uint8_t *flags = m->scan_flags;
+    size_t i = 0;
+    while (i < len) {
+        uint8_t f = flags[s[i]];
+        if (!f) { i++; continue; }
+        if ((f & 1u) && match_added_at(m, s, i, len)) return 1;
+        if (f & 2u) {
+            size_t clen = 0;
+            if (classify_utf8_non_ascii(s, i, len, &clen) != 0) {
+                /* Verify no added token starts on continuation bytes (only possible if added token starts >= 0x80). */
+                i += clen;
+                continue;
+            }
+            if (unhandled == len) {
+                unhandled = i;
+                if (m->num_added == 0) break;
+            }
+        }
+        i++;
     }
-    while (i < end && s[i] < 0x80) i++;
-    return i;
+    *first_unhandled = unhandled;
+    return 0;
 }
 
-/* ---------------------- Fallback vector helper --------------------------- */
+static size_t find_next_unhandled(const uint8_t *s, size_t start, size_t end) {
+    size_t i = start;
+    while (i < end) {
+        while (i + 8 <= end) {
+            uint64_t w;
+            memcpy(&w, s + i, 8);
+            if (w & 0x8080808080808080ULL) break;
+            i += 8;
+        }
+        while (i < end && s[i] < 0x80u) i++;
+        if (i >= end) break;
+        size_t clen = 0;
+        if (classify_utf8_non_ascii(s, i, end, &clen) != 0) {
+            i += clen;
+            continue;
+        }
+        return i;
+    }
+    return end;
+}
+
+/* ---------------------- Fallback vector & chunk encode ------------------- */
 
 typedef struct {
     int32_t *doc_idx;
@@ -1334,7 +1472,7 @@ typedef struct {
 
 static int fbvec_push(FbVec *f, int32_t doc, int32_t ins, int64_t b0, int64_t b1) {
     if (f->len == f->cap) {
-        int32_t ncap = f->cap ? f->cap * 2 : 256;
+        int32_t ncap = f->cap ? f->cap * 2 : 128;
         int32_t *nd = (int32_t *)realloc(f->doc_idx, (size_t)ncap * sizeof(int32_t));
         int32_t *ni = (int32_t *)realloc(f->insert_pos, (size_t)ncap * sizeof(int32_t));
         int64_t *ns = (int64_t *)realloc(f->byte_start, (size_t)ncap * sizeof(int64_t));
@@ -1360,8 +1498,6 @@ static int fbvec_push(FbVec *f, int32_t doc, int32_t ins, int64_t b0, int64_t b1
     return 0;
 }
 
-/* ---------------------- Chunk encoding & splicing ------------------------ */
-
 void bpe_chunk_result_free(BpeChunkResult *res) {
     if (!res) return;
     free(res->ids);
@@ -1374,24 +1510,15 @@ void bpe_chunk_result_free(BpeChunkResult *res) {
 }
 
 BpeChunkResult *bpe_encode_chunk(
-    const BpeModel *m,
-    BpeWorkerCache *cache,
-    const uint8_t *data,
-    const void *offsets_ptr,
-    int32_t is_large_offsets,
-    int64_t arr_offset,
-    int32_t num_docs,
-    int32_t eos_id,
-    int32_t cap
+    const BpeModel *m, BpeWorkerCache *cache,
+    const uint8_t *data, const void *offsets_ptr, int32_t is_large_offsets,
+    int64_t arr_offset, int32_t num_docs, int32_t eos_id, int32_t cap
 ) {
     BpeChunkResult *res = (BpeChunkResult *)calloc(1, sizeof(BpeChunkResult));
     if (!res) return NULL;
     res->num_docs = num_docs;
     res->doc_offsets = (int32_t *)malloc((size_t)(num_docs + 1) * sizeof(int32_t));
-    if (!res->doc_offsets) {
-        free(res);
-        return NULL;
-    }
+    if (!res->doc_offsets) { free(res); return NULL; }
     res->doc_offsets[0] = 0;
 
     IdVec ids = {0};
@@ -1399,7 +1526,6 @@ BpeChunkResult *bpe_encode_chunk(
     const int32_t *off32 = is_large_offsets ? NULL : (const int32_t *)offsets_ptr;
     const int64_t *off64 = is_large_offsets ? (const int64_t *)offsets_ptr : NULL;
 
-    /* Pre-size output buffer roughly at bytes / 3.5. */
     if (num_docs > 0) {
         int64_t b_first = is_large_offsets ? off64[arr_offset] : (int64_t)off32[arr_offset];
         int64_t b_last = is_large_offsets ? off64[arr_offset + num_docs] : (int64_t)off32[arr_offset + num_docs];
@@ -1422,21 +1548,21 @@ BpeChunkResult *bpe_encode_chunk(
             } else {
                 has_empty_doc = 1;
             }
+            if (ids.len > INT32_MAX - 16) goto fail;
             res->doc_offsets[d + 1] = (int32_t)ids.len;
             continue;
         }
 
-        if (contains_added_token(m, s, dlen)) {
+        size_t first_uh = dlen;
+        if (scan_document(m, s, dlen, &first_uh)) {
             if (fbvec_push(&fb, d, 0, b0, b1) != 0) goto fail;
             res->doc_offsets[d + 1] = (int32_t)ids.len;
             continue;
         }
 
-        size_t first_na = find_first_non_ascii(s, 0, dlen);
-        if (first_na == dlen) {
-            /* Fast path: 100% pure-ASCII document, no added tokens. */
+        if (first_uh == dlen) {
             int64_t stop_at = (cap >= 0) ? (doc_id_start + (int64_t)cap) : -1;
-            if (encode_ascii_segment(m, cache, s, 0, dlen, &ids, stop_at) != 0) goto fail;
+            if (encode_segment(m, cache, s, 0, dlen, &ids, stop_at) != 0) goto fail;
             if (cap >= 0 && ids.len > doc_id_start + (int64_t)cap) {
                 ids.len = doc_id_start + (int64_t)cap;
             }
@@ -1450,45 +1576,32 @@ BpeChunkResult *bpe_encode_chunk(
             continue;
         }
 
-        /* Mixed ASCII + non-ASCII document: splice at guaranteed safe boundaries. */
+        /* Document contains an unhandled Unicode codepoint: splice at safe ASCII boundaries. */
         size_t seg_start = 0;
-        size_t k = first_na;
+        size_t k = first_uh;
         while (seg_start < dlen) {
             if (k >= dlen) {
-                if (encode_ascii_segment(m, cache, s, seg_start, dlen, &ids, -1) != 0) goto fail;
+                if (encode_segment(m, cache, s, seg_start, dlen, &ids, -1) != 0) goto fail;
                 break;
             }
-            /* Walk backward from k to nearest safe boundary > seg_start. */
             size_t b_lo = seg_start;
             for (size_t b = k; b > seg_start; b--) {
-                if (is_safe_boundary(s, b, dlen)) {
-                    b_lo = b;
-                    break;
-                }
+                if (is_safe_boundary(s, b, dlen)) { b_lo = b; break; }
             }
             if (b_lo > seg_start) {
-                if (encode_ascii_segment(m, cache, s, seg_start, b_lo, &ids, -1) != 0) goto fail;
+                if (encode_segment(m, cache, s, seg_start, b_lo, &ids, -1) != 0) goto fail;
             }
-            /* Walk forward past non-ASCII bytes until a safe boundary (or end of doc). */
             size_t b_hi = dlen;
             size_t scan = k + 1;
             while (scan < dlen) {
-                if (s[scan] >= 0x80) {
-                    scan++;
-                    continue;
-                }
-                if (is_safe_boundary(s, scan, dlen)) {
-                    b_hi = scan;
-                    break;
-                }
+                if (s[scan] >= 0x80u) { scan++; continue; }
+                if (is_safe_boundary(s, scan, dlen)) { b_hi = scan; break; }
                 scan++;
             }
             int32_t ins_pos = (int32_t)(ids.len - doc_id_start);
             if (fbvec_push(&fb, d, ins_pos, b0 + (int64_t)b_lo, b0 + (int64_t)b_hi) != 0) goto fail;
             seg_start = b_hi;
-            if (seg_start < dlen) {
-                k = find_first_non_ascii(s, seg_start, dlen);
-            }
+            if (seg_start < dlen) k = find_next_unhandled(s, seg_start, dlen);
         }
         if (ids.len > INT32_MAX - 16) goto fail;
         res->doc_offsets[d + 1] = (int32_t)ids.len;
@@ -1503,12 +1616,10 @@ BpeChunkResult *bpe_encode_chunk(
     res->num_fallbacks = fb.len;
     res->out_docs = num_docs;
 
-    /* When there are no fallbacks, drop any empty rows right now so output is final. */
     if (fb.len == 0 && has_empty_doc) {
         int32_t out_d = 0;
         for (int32_t d = 0; d < num_docs; d++) {
-            int32_t s0 = res->doc_offsets[d];
-            int32_t s1 = res->doc_offsets[d + 1];
+            int32_t s0 = res->doc_offsets[d], s1 = res->doc_offsets[d + 1];
             if (s1 > s0) {
                 res->doc_offsets[out_d + 1] = s1;
                 out_d++;
@@ -1530,35 +1641,23 @@ fail:
 }
 
 void bpe_copy_result(const BpeChunkResult *res, int32_t *out_ids, int32_t *out_offsets) {
-    if (res->num_ids > 0) {
-        memcpy(out_ids, res->ids, (size_t)res->num_ids * sizeof(int32_t));
-    }
+    if (res->num_ids > 0) memcpy(out_ids, res->ids, (size_t)res->num_ids * sizeof(int32_t));
     memcpy(out_offsets, res->doc_offsets, (size_t)(res->out_docs + 1) * sizeof(int32_t));
 }
 
 int32_t bpe_splice_fallbacks(
-    const BpeChunkResult *res,
-    const int32_t *fb_ids,
-    const int32_t *fb_id_offsets,
-    int32_t eos_id,
-    int32_t cap,
-    int32_t *out_ids,
-    int32_t *out_offsets,
-    int64_t *out_num_ids
+    const BpeChunkResult *res, const int32_t *fb_ids, const int32_t *fb_id_offsets,
+    int32_t eos_id, int32_t cap, int32_t *out_ids, int32_t *out_offsets, int64_t *out_num_ids
 ) {
-    int32_t fb_cur = 0;
-    int32_t nfb = res->num_fallbacks;
-    int32_t out_d = 0;
+    int32_t fb_cur = 0, nfb = res->num_fallbacks, out_d = 0;
     int64_t w = 0;
     out_offsets[0] = 0;
 
     for (int32_t d = 0; d < res->num_docs; d++) {
-        int32_t b0 = res->doc_offsets[d];
-        int32_t b1 = res->doc_offsets[d + 1];
+        int32_t b0 = res->doc_offsets[d], b1 = res->doc_offsets[d + 1];
         int32_t blen = b1 - b0;
 
         if (fb_cur >= nfb || res->fb_doc_idx[fb_cur] != d) {
-            /* Pure-ASCII doc: cap and EOS were already applied in Pass 1. */
             if (blen > 0) {
                 memcpy(out_ids + w, res->ids + b0, (size_t)blen * sizeof(int32_t));
                 w += blen;
@@ -1567,7 +1666,6 @@ int32_t bpe_splice_fallbacks(
             continue;
         }
 
-        /* Mixed or added-token doc: interleave C99 segments with Rust fallback IDs. */
         int64_t doc_start = w;
         int32_t rel = 0;
         while (fb_cur < nfb && res->fb_doc_idx[fb_cur] == d) {
@@ -1585,8 +1683,7 @@ int32_t bpe_splice_fallbacks(
                 }
                 rel = ins;
             }
-            int32_t f0 = fb_id_offsets[fb_cur];
-            int32_t f1 = fb_id_offsets[fb_cur + 1];
+            int32_t f0 = fb_id_offsets[fb_cur], f1 = fb_id_offsets[fb_cur + 1];
             int32_t flen = f1 - f0;
             if (flen > 0) {
                 if (cap >= 0) {
@@ -1613,14 +1710,9 @@ int32_t bpe_splice_fallbacks(
                 w += tail;
             }
         }
-        if (eos_id >= 0) {
-            out_ids[w++] = eos_id;
-        }
-        if (w > doc_start) {
-            out_offsets[++out_d] = (int32_t)w;
-        }
+        if (eos_id >= 0) out_ids[w++] = eos_id;
+        if (w > doc_start) out_offsets[++out_d] = (int32_t)w;
     }
-
     *out_num_ids = w;
     return out_d;
 }

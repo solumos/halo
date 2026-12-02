@@ -143,14 +143,23 @@ def _edge_case_corpus(seed: int) -> list[str]:
         "a" * 160,
         "ab" * 80,
         "the" * 50 + " " + "abc" * 45,
-        # Mixed ASCII + non-ASCII + combining marks + emojis + smart punctuation.
-        "Hello café world today",
-        "café au naïve today",
+        # Handled NFC-invariant UTF-8 blocks (Latin-1, Greek, smart punctuation, math, arrows, spaces).
+        "Don’t stop — “quoted” ‘single’ … café Éclair naïve ß",
+        "x² + y³ = ½ × α + Ω → ∞ ≤ ≥ ≠ ≈ € ™ ■ ●",
+        " \u00a0a \u00a0\u00a0b \u2009 \u2003\ncafé \u00a0—\n/!",
+        "\u00a0",
+        " \u00a0",
+        "\u00a0 ",
+        "\u00a0—",
+        " —",
+        "12²3 ¼½¾ 9¹",
+        # Mixed ASCII + unhandled UTF-8 (combining marks, emojis, CJK, soft hyphen, en-quad).
         "Hello a\u0301 world and e\u0301clair today",
-        "“smart quotes” — em-dash… and 🚀🔥 emoji!",
-        "a   café   b   naïve   c",
-        "leading café",
-        "trailing café",
+        "“smart quotes” — em-dash… and 🚀🔥 漢字 emoji!",
+        "a   café   b   🚀   c",
+        "leading 🚀",
+        "trailing 🚀",
+        "en\u2000quad and soft\u00adhyphen and \u00aaordinal",
         # Added tokens (special, non-special, and lstrip).
         "start <|endoftext|> middle [INST] end",
         "before   <s>after",
@@ -210,6 +219,49 @@ def test_native_bpe_matches_rust_backend_bit_for_bit(regex_name: str, ignore_mer
                         if out:
                             expected.append(out)
                     assert got == expected
+    finally:
+        encoder.close()
+
+
+def _all_handled_utf8_chars() -> list[str]:
+    ranges = [
+        range(0x00A0, 0x0100),
+        range(0x0391, 0x03AA),
+        range(0x03B1, 0x03CA),
+        range(0x2002, 0x200B),
+        range(0x2010, 0x2028),
+        range(0x2030, 0x2047),
+        (0x20AC, 0x2122),
+        range(0x2190, 0x2200),
+        range(0x2200, 0x2300),
+        range(0x2500, 0x2600),
+    ]
+    excluded = {0x00AA, 0x00AD, 0x00B5, 0x00BA, 0x03A2}
+    return [chr(cp) for seq in ranges for cp in seq if cp not in excluded]
+
+
+@pytest.mark.parametrize("regex_name", ["qwen3", "llama3", "o200k", "tekken"])
+def test_native_bpe_matches_rust_on_every_handled_utf8_codepoint(regex_name: str):
+    """Every NFC-invariant UTF-8 codepoint handled in C99 matches Rust tokenizers across all boundary contexts."""
+    backend = _build_real_bpe_backend(_REGEX_BY_NAME[regex_name], nfc=(regex_name == "qwen3"))
+    encoder = build_native_bpe_encoder(backend)
+    assert encoder is not None
+    chars = _all_handled_utf8_chars()
+    # Pack contexts per character so every transition (letter/digit/space/punct/newline) is exercised.
+    texts = [f"a{ch}b {ch}a  {ch}1{ch}A{ch}b{ch}\n/{ch}" for ch in chars]
+    expected = [enc.ids for enc in backend.encode_batch_fast(texts, add_special_tokens=False)]
+    try:
+        with encoder.worker_cache() as cache_ptr:
+            got = encoder.encode_arrow_column(
+                pa.array(texts, type=pa.string()),
+                backend,
+                cache_ptr,
+                eos_id=None,
+                append_eos=False,
+                truncate=False,
+                max_length=4096,
+            ).to_pylist()
+        assert got == expected
     finally:
         encoder.close()
 

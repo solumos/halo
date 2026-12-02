@@ -1,4 +1,4 @@
-"""Zero-copy C99 ASCII ByteLevel-BPE encoder over PyArrow string arrays with exact Rust fallback."""
+"""Zero-copy C99 UTF-8 ByteLevel-BPE encoder over PyArrow string arrays with exact Rust fallback."""
 
 from __future__ import annotations
 
