@@ -25,6 +25,7 @@ from halo.models.attention.backend_setup import (
     ensure_cudnn_sdpa_off_on_affected_hopper,
     install_fa4_varlen_softcap_refusal,
     patch_sdpa_for_wide_heads,
+    patch_transformers_flash_mask_memo,
     patch_transformers_flash_posids_memo,
     patch_transformers_flash_unpad_memo,
     patch_transformers_flash_varlen_int_seqlen,
@@ -188,6 +189,7 @@ def apply_family_patches(model_config, attn_implementation: str | None) -> str |
     # Else every attention layer of a padded or packed batch re-derives its unpad/varlen bounds and reads 0-dim
     # max_seqlen tensors back to host, a device sync each, and again in the checkpoint recompute.
     if is_flash_attn_implementation(attn_implementation):
+        patch_transformers_flash_mask_memo()
         patch_transformers_flash_unpad_memo()
         patch_transformers_flash_posids_memo()
         patch_transformers_flash_varlen_int_seqlen()
