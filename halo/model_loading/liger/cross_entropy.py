@@ -14,12 +14,14 @@ import triton
 from liger_kernel.ops.cross_entropy import MAX_FUSED_SIZE, element_mul_kernel, liger_cross_entropy_kernel
 from liger_kernel.ops.utils import amp_custom_bwd, amp_custom_fwd
 from liger_kernel.transformers import LigerCrossEntropyLoss
+from liger_kernel.transformers import functional as liger_functional
 from liger_kernel.transformers.functional import (
     CrossEntropyOutput,
 )
 from liger_kernel.transformers.functional import (
     liger_fused_linear_cross_entropy as _UPSTREAM_FLCE,
 )
+from liger_kernel.transformers.model import loss_utils as liger_loss_utils
 from liger_kernel.transformers.model.loss_utils import (
     LigerForCausalLMLoss as _UPSTREAM_CAUSAL_LM_LOSS,
 )
@@ -588,10 +590,23 @@ _LOSS_UTILS_NN = _AttributeOverride(
     nn, functional=_AttributeOverride(nn.functional, cross_entropy=liger_cross_entropy)
 )
 
+# Upstream Liger causal-LM forwards reach FLCE through ``liger_loss_utils.F.liger_fused_linear_cross_entropy``, so
+# overriding ``F`` there routes delegating and upstream families through the sync-free FLCE without rebinding
+# ``liger_kernel.transformers.functional``.
+_LIGER_LOSS_UTILS_F = _AttributeOverride(
+    liger_functional, liger_fused_linear_cross_entropy=liger_fused_linear_cross_entropy
+)
+
 
 def patch_loss_utils_cross_entropy() -> None:
     """Route ``transformers.loss.loss_utils``' cross-entropy through Liger. Idempotent."""
     loss_utils.nn = _LOSS_UTILS_NN
+
+
+def patch_liger_fused_linear_cross_entropy() -> None:
+    """Route upstream ``liger_kernel.transformers.model.loss_utils``'s FLCE through the sync-free wrapper.
+    Idempotent."""
+    liger_loss_utils.F = _LIGER_LOSS_UTILS_F
 
 
 def _resolve_fused_scoring(model: nn.Module, skip_logits: bool | None, has_labels: bool) -> tuple[bool, HeadTransform]:
