@@ -10,7 +10,22 @@ import triton.language as tl
 from torch.autograd.function import once_differentiable
 
 
-@triton.jit(do_not_specialize=["n_tokens", "num_heads"])
+_KV_HEAD_TILE = 4
+
+
+@triton.jit(
+    do_not_specialize=[
+        "n_tokens",
+        "seq_len",
+        "num_heads",
+        "cos_b_stride",
+        "cos_s_stride",
+        "sin_b_stride",
+        "sin_s_stride",
+        "pos_b_stride",
+        "pos_s_stride",
+    ]
+)
 def _mla_q_rope_scale_fwd_kernel(
     q_ptr,
     cos_ptr,
@@ -18,7 +33,14 @@ def _mla_q_rope_scale_fwd_kernel(
     pos_ptr,
     out_ptr,
     n_tokens,
+    seq_len,
     num_heads,
+    cos_b_stride,
+    cos_s_stride,
+    sin_b_stride,
+    sin_s_stride,
+    pos_b_stride,
+    pos_s_stride,
     d_nope,
     d_rope,
     beta,
@@ -31,13 +53,17 @@ def _mla_q_rope_scale_fwd_kernel(
     token = pid // num_heads
     if token >= n_tokens:
         return
+    batch_idx = token // seq_len
+    seq_idx = token - batch_idx * seq_len
     d_q = d_nope + d_rope
     half_rope = d_rope // 2
     q_row = pid * d_q
-    cs_row = token * d_rope
+    cos_row = batch_idx * cos_b_stride + seq_idx * cos_s_stride
+    sin_row = batch_idx * sin_b_stride + seq_idx * sin_s_stride
+    pos_off = batch_idx * pos_b_stride + seq_idx * pos_s_stride
     out_dtype = out_ptr.dtype.element_ty
 
-    pos_val = tl.load(pos_ptr + token).to(tl.float32)
+    pos_val = tl.load(pos_ptr + pos_off).to(tl.float32)
     scale = (1.0 + beta * tl.math.log(1.0 + tl.math.floor(pos_val / orig_max_pe))).to(out_dtype).to(tl.float32)
 
     nope_off = tl.arange(0, BLOCK_NOPE)
@@ -50,24 +76,36 @@ def _mla_q_rope_scale_fwd_kernel(
     if INTERLEAVE:
         q1 = tl.load(q_ptr + q_row + d_nope + 2 * j, mask=j_mask, other=0.0).to(tl.float32)
         q2 = tl.load(q_ptr + q_row + d_nope + 2 * j + 1, mask=j_mask, other=0.0).to(tl.float32)
-        c = tl.load(cos_ptr + cs_row + j, mask=j_mask, other=0.0).to(tl.float32)
-        s = tl.load(sin_ptr + cs_row + j, mask=j_mask, other=0.0).to(tl.float32)
+        c = tl.load(cos_ptr + cos_row + j, mask=j_mask, other=0.0).to(tl.float32)
+        s = tl.load(sin_ptr + sin_row + j, mask=j_mask, other=0.0).to(tl.float32)
         r1 = (q1 * c - q2 * s).to(out_dtype).to(tl.float32)
         r2 = (q2 * c + q1 * s).to(out_dtype).to(tl.float32)
     else:
         q1 = tl.load(q_ptr + q_row + d_nope + j, mask=j_mask, other=0.0).to(tl.float32)
         q2 = tl.load(q_ptr + q_row + d_nope + half_rope + j, mask=j_mask, other=0.0).to(tl.float32)
-        c1 = tl.load(cos_ptr + cs_row + j, mask=j_mask, other=0.0).to(tl.float32)
-        s1 = tl.load(sin_ptr + cs_row + j, mask=j_mask, other=0.0).to(tl.float32)
-        c2 = tl.load(cos_ptr + cs_row + half_rope + j, mask=j_mask, other=0.0).to(tl.float32)
-        s2 = tl.load(sin_ptr + cs_row + half_rope + j, mask=j_mask, other=0.0).to(tl.float32)
+        c1 = tl.load(cos_ptr + cos_row + j, mask=j_mask, other=0.0).to(tl.float32)
+        s1 = tl.load(sin_ptr + sin_row + j, mask=j_mask, other=0.0).to(tl.float32)
+        c2 = tl.load(cos_ptr + cos_row + half_rope + j, mask=j_mask, other=0.0).to(tl.float32)
+        s2 = tl.load(sin_ptr + sin_row + half_rope + j, mask=j_mask, other=0.0).to(tl.float32)
         r1 = (q1 * c1 - q2 * s1).to(out_dtype).to(tl.float32)
         r2 = (q2 * c2 + q1 * s2).to(out_dtype).to(tl.float32)
     tl.store(out_ptr + q_row + d_nope + j, (r1 * scale).to(out_dtype), mask=j_mask)
     tl.store(out_ptr + q_row + d_nope + half_rope + j, (r2 * scale).to(out_dtype), mask=j_mask)
 
 
-@triton.jit(do_not_specialize=["n_tokens", "num_heads"])
+@triton.jit(
+    do_not_specialize=[
+        "n_tokens",
+        "seq_len",
+        "num_heads",
+        "cos_b_stride",
+        "cos_s_stride",
+        "sin_b_stride",
+        "sin_s_stride",
+        "pos_b_stride",
+        "pos_s_stride",
+    ]
+)
 def _mla_q_rope_scale_bwd_kernel(
     dy_ptr,
     cos_ptr,
@@ -75,7 +113,14 @@ def _mla_q_rope_scale_bwd_kernel(
     pos_ptr,
     dq_ptr,
     n_tokens,
+    seq_len,
     num_heads,
+    cos_b_stride,
+    cos_s_stride,
+    sin_b_stride,
+    sin_s_stride,
+    pos_b_stride,
+    pos_s_stride,
     d_nope,
     d_rope,
     beta,
@@ -88,13 +133,17 @@ def _mla_q_rope_scale_bwd_kernel(
     token = pid // num_heads
     if token >= n_tokens:
         return
+    batch_idx = token // seq_len
+    seq_idx = token - batch_idx * seq_len
     d_q = d_nope + d_rope
     half_rope = d_rope // 2
     q_row = pid * d_q
-    cs_row = token * d_rope
+    cos_row = batch_idx * cos_b_stride + seq_idx * cos_s_stride
+    sin_row = batch_idx * sin_b_stride + seq_idx * sin_s_stride
+    pos_off = batch_idx * pos_b_stride + seq_idx * pos_s_stride
     out_dtype = dq_ptr.dtype.element_ty
 
-    pos_val = tl.load(pos_ptr + token).to(tl.float32)
+    pos_val = tl.load(pos_ptr + pos_off).to(tl.float32)
     scale = (1.0 + beta * tl.math.log(1.0 + tl.math.floor(pos_val / orig_max_pe))).to(out_dtype).to(tl.float32)
 
     nope_off = tl.arange(0, BLOCK_NOPE)
@@ -110,24 +159,36 @@ def _mla_q_rope_scale_bwd_kernel(
     )
     dy1_f, dy2_f = dy1.to(tl.float32), dy2.to(tl.float32)
     if INTERLEAVE:
-        c = tl.load(cos_ptr + cs_row + j, mask=j_mask, other=0.0).to(tl.float32)
-        s = tl.load(sin_ptr + cs_row + j, mask=j_mask, other=0.0).to(tl.float32)
+        c = tl.load(cos_ptr + cos_row + j, mask=j_mask, other=0.0).to(tl.float32)
+        s = tl.load(sin_ptr + sin_row + j, mask=j_mask, other=0.0).to(tl.float32)
         dq1 = (dy1_f * c + dy2_f * s).to(out_dtype)
         dq2 = (-dy1_f * s + dy2_f * c).to(out_dtype)
         tl.store(dq_ptr + q_row + d_nope + 2 * j, dq1, mask=j_mask)
         tl.store(dq_ptr + q_row + d_nope + 2 * j + 1, dq2, mask=j_mask)
     else:
-        c1 = tl.load(cos_ptr + cs_row + j, mask=j_mask, other=0.0).to(tl.float32)
-        s1 = tl.load(sin_ptr + cs_row + j, mask=j_mask, other=0.0).to(tl.float32)
-        c2 = tl.load(cos_ptr + cs_row + half_rope + j, mask=j_mask, other=0.0).to(tl.float32)
-        s2 = tl.load(sin_ptr + cs_row + half_rope + j, mask=j_mask, other=0.0).to(tl.float32)
+        c1 = tl.load(cos_ptr + cos_row + j, mask=j_mask, other=0.0).to(tl.float32)
+        s1 = tl.load(sin_ptr + sin_row + j, mask=j_mask, other=0.0).to(tl.float32)
+        c2 = tl.load(cos_ptr + cos_row + half_rope + j, mask=j_mask, other=0.0).to(tl.float32)
+        s2 = tl.load(sin_ptr + sin_row + half_rope + j, mask=j_mask, other=0.0).to(tl.float32)
         dq1 = (dy1_f * c1 + dy2_f * s2).to(out_dtype)
         dq2 = (-dy1_f * s1 + dy2_f * c2).to(out_dtype)
         tl.store(dq_ptr + q_row + d_nope + j, dq1, mask=j_mask)
         tl.store(dq_ptr + q_row + d_nope + half_rope + j, dq2, mask=j_mask)
 
 
-@triton.jit(do_not_specialize=["n_tokens", "num_heads"])
+@triton.jit(
+    do_not_specialize=[
+        "n_tokens",
+        "seq_len",
+        "num_heads",
+        "kr_b_stride",
+        "kr_s_stride",
+        "cos_b_stride",
+        "cos_s_stride",
+        "sin_b_stride",
+        "sin_s_stride",
+    ]
+)
 def _mla_kv_rope_expand_fwd_kernel(
     kv_b_ptr,
     k_rot_ptr,
@@ -136,40 +197,53 @@ def _mla_kv_rope_expand_fwd_kernel(
     k_out_ptr,
     v_out_ptr,
     n_tokens,
+    seq_len,
     num_heads,
+    kr_b_stride,
+    kr_s_stride,
+    cos_b_stride,
+    cos_s_stride,
+    sin_b_stride,
+    sin_s_stride,
     d_nope,
     d_rope,
     d_v,
     INTERLEAVE: tl.constexpr,
+    HEAD_TILE: tl.constexpr,
     BLOCK_NOPE: tl.constexpr,
     BLOCK_ROPE_HALF: tl.constexpr,
     BLOCK_V: tl.constexpr,
 ):
     token = tl.program_id(0).to(tl.int64)
-    if token >= n_tokens:
+    head_start = tl.program_id(1).to(tl.int64) * HEAD_TILE
+    if token >= n_tokens or head_start >= num_heads:
         return
+    batch_idx = token // seq_len
+    seq_idx = token - batch_idx * seq_len
     half_rope = d_rope // 2
     d_kv = d_nope + d_v
     d_k = d_nope + d_rope
-    cs_row = token * d_rope
+    kr_row = batch_idx * kr_b_stride + seq_idx * kr_s_stride
+    cos_row = batch_idx * cos_b_stride + seq_idx * cos_s_stride
+    sin_row = batch_idx * sin_b_stride + seq_idx * sin_s_stride
     out_dtype = k_out_ptr.dtype.element_ty
 
     j = tl.arange(0, BLOCK_ROPE_HALF)
     j_mask = j < half_rope
     if INTERLEAVE:
-        k1 = tl.load(k_rot_ptr + cs_row + 2 * j, mask=j_mask, other=0.0).to(tl.float32)
-        k2 = tl.load(k_rot_ptr + cs_row + 2 * j + 1, mask=j_mask, other=0.0).to(tl.float32)
-        c = tl.load(cos_ptr + cs_row + j, mask=j_mask, other=0.0).to(tl.float32)
-        s = tl.load(sin_ptr + cs_row + j, mask=j_mask, other=0.0).to(tl.float32)
+        k1 = tl.load(k_rot_ptr + kr_row + 2 * j, mask=j_mask, other=0.0).to(tl.float32)
+        k2 = tl.load(k_rot_ptr + kr_row + 2 * j + 1, mask=j_mask, other=0.0).to(tl.float32)
+        c = tl.load(cos_ptr + cos_row + j, mask=j_mask, other=0.0).to(tl.float32)
+        s = tl.load(sin_ptr + sin_row + j, mask=j_mask, other=0.0).to(tl.float32)
         kr1 = (k1 * c - k2 * s).to(out_dtype)
         kr2 = (k2 * c + k1 * s).to(out_dtype)
     else:
-        k1 = tl.load(k_rot_ptr + cs_row + j, mask=j_mask, other=0.0).to(tl.float32)
-        k2 = tl.load(k_rot_ptr + cs_row + half_rope + j, mask=j_mask, other=0.0).to(tl.float32)
-        c1 = tl.load(cos_ptr + cs_row + j, mask=j_mask, other=0.0).to(tl.float32)
-        s1 = tl.load(sin_ptr + cs_row + j, mask=j_mask, other=0.0).to(tl.float32)
-        c2 = tl.load(cos_ptr + cs_row + half_rope + j, mask=j_mask, other=0.0).to(tl.float32)
-        s2 = tl.load(sin_ptr + cs_row + half_rope + j, mask=j_mask, other=0.0).to(tl.float32)
+        k1 = tl.load(k_rot_ptr + kr_row + j, mask=j_mask, other=0.0).to(tl.float32)
+        k2 = tl.load(k_rot_ptr + kr_row + half_rope + j, mask=j_mask, other=0.0).to(tl.float32)
+        c1 = tl.load(cos_ptr + cos_row + j, mask=j_mask, other=0.0).to(tl.float32)
+        s1 = tl.load(sin_ptr + sin_row + j, mask=j_mask, other=0.0).to(tl.float32)
+        c2 = tl.load(cos_ptr + cos_row + half_rope + j, mask=j_mask, other=0.0).to(tl.float32)
+        s2 = tl.load(sin_ptr + sin_row + half_rope + j, mask=j_mask, other=0.0).to(tl.float32)
         kr1 = (k1 * c1 - k2 * s1).to(out_dtype)
         kr2 = (k2 * c2 + k1 * s2).to(out_dtype)
 
@@ -178,8 +252,9 @@ def _mla_kv_rope_expand_fwd_kernel(
     v_off = tl.arange(0, BLOCK_V)
     v_mask = v_off < d_v
 
+    head_end = tl.minimum(head_start + HEAD_TILE, num_heads)
     head_base = token * num_heads
-    for h in range(0, num_heads):
+    for h in range(head_start, head_end):
         idx = head_base + h
         kv_row = idx * d_kv
         k_row = idx * d_k
@@ -192,7 +267,17 @@ def _mla_kv_rope_expand_fwd_kernel(
         tl.store(v_out_ptr + v_row + v_off, v_vals, mask=v_mask)
 
 
-@triton.jit(do_not_specialize=["n_tokens", "num_heads"])
+@triton.jit(
+    do_not_specialize=[
+        "n_tokens",
+        "seq_len",
+        "num_heads",
+        "cos_b_stride",
+        "cos_s_stride",
+        "sin_b_stride",
+        "sin_s_stride",
+    ]
+)
 def _mla_kv_rope_expand_bwd_kernel(
     dk_ptr,
     dv_ptr,
@@ -201,7 +286,12 @@ def _mla_kv_rope_expand_bwd_kernel(
     dkv_b_ptr,
     dk_rot_ptr,
     n_tokens,
+    seq_len,
     num_heads,
+    cos_b_stride,
+    cos_s_stride,
+    sin_b_stride,
+    sin_s_stride,
     d_nope,
     d_rope,
     d_v,
@@ -213,10 +303,14 @@ def _mla_kv_rope_expand_bwd_kernel(
     token = tl.program_id(0).to(tl.int64)
     if token >= n_tokens:
         return
+    batch_idx = token // seq_len
+    seq_idx = token - batch_idx * seq_len
     half_rope = d_rope // 2
     d_kv = d_nope + d_v
     d_k = d_nope + d_rope
-    cs_row = token * d_rope
+    cos_row = batch_idx * cos_b_stride + seq_idx * cos_s_stride
+    sin_row = batch_idx * sin_b_stride + seq_idx * sin_s_stride
+    dk_rot_row = token * d_rope
     out_dtype = dk_rot_ptr.dtype.element_ty
 
     nope_off = tl.arange(0, BLOCK_NOPE)
@@ -243,27 +337,30 @@ def _mla_kv_rope_expand_bwd_kernel(
         acc2 += tl.load(dk_ptr + k_row + d_nope + half_rope + j, mask=j_mask, other=0.0).to(tl.float32)
 
     if INTERLEAVE:
-        c = tl.load(cos_ptr + cs_row + j, mask=j_mask, other=0.0).to(tl.float32)
-        s = tl.load(sin_ptr + cs_row + j, mask=j_mask, other=0.0).to(tl.float32)
+        c = tl.load(cos_ptr + cos_row + j, mask=j_mask, other=0.0).to(tl.float32)
+        s = tl.load(sin_ptr + sin_row + j, mask=j_mask, other=0.0).to(tl.float32)
         dk1 = (acc1 * c + acc2 * s).to(out_dtype)
         dk2 = (-acc1 * s + acc2 * c).to(out_dtype)
-        tl.store(dk_rot_ptr + cs_row + 2 * j, dk1, mask=j_mask)
-        tl.store(dk_rot_ptr + cs_row + 2 * j + 1, dk2, mask=j_mask)
+        tl.store(dk_rot_ptr + dk_rot_row + 2 * j, dk1, mask=j_mask)
+        tl.store(dk_rot_ptr + dk_rot_row + 2 * j + 1, dk2, mask=j_mask)
     else:
-        c1 = tl.load(cos_ptr + cs_row + j, mask=j_mask, other=0.0).to(tl.float32)
-        s1 = tl.load(sin_ptr + cs_row + j, mask=j_mask, other=0.0).to(tl.float32)
-        c2 = tl.load(cos_ptr + cs_row + half_rope + j, mask=j_mask, other=0.0).to(tl.float32)
-        s2 = tl.load(sin_ptr + cs_row + half_rope + j, mask=j_mask, other=0.0).to(tl.float32)
+        c1 = tl.load(cos_ptr + cos_row + j, mask=j_mask, other=0.0).to(tl.float32)
+        s1 = tl.load(sin_ptr + sin_row + j, mask=j_mask, other=0.0).to(tl.float32)
+        c2 = tl.load(cos_ptr + cos_row + half_rope + j, mask=j_mask, other=0.0).to(tl.float32)
+        s2 = tl.load(sin_ptr + sin_row + half_rope + j, mask=j_mask, other=0.0).to(tl.float32)
         dk1 = (acc1 * c1 + acc2 * s2).to(out_dtype)
         dk2 = (-acc1 * s1 + acc2 * c2).to(out_dtype)
-        tl.store(dk_rot_ptr + cs_row + j, dk1, mask=j_mask)
-        tl.store(dk_rot_ptr + cs_row + half_rope + j, dk2, mask=j_mask)
+        tl.store(dk_rot_ptr + dk_rot_row + j, dk1, mask=j_mask)
+        tl.store(dk_rot_ptr + dk_rot_row + half_rope + j, dk2, mask=j_mask)
 
 
-def _expand_batch_dim(tensor: torch.Tensor, batch_size: int) -> torch.Tensor:
-    if tensor.shape[0] == 1 and batch_size > 1:
-        return tensor.expand(batch_size, *tensor.shape[1:])
-    return tensor
+def _prepare_bs_strides(tensor: torch.Tensor) -> tuple[torch.Tensor, int, int]:
+    """Keep a ``[B_or_1, S, ...]`` tensor zero-copy when its inner dim is contiguous, returning ``(tensor, b_stride,
+    s_stride)`` with ``b_stride=0`` for broadcast batch-1 inputs."""
+    t = tensor if tensor.stride(-1) == 1 else tensor.contiguous()
+    if t.ndim == 1:
+        return t, 0, t.stride(0)
+    return t, (0 if t.shape[0] == 1 else t.stride(0)), t.stride(1)
 
 
 class _MlaQRopeScale(torch.autograd.Function):
@@ -283,18 +380,25 @@ class _MlaQRopeScale(torch.autograd.Function):
         batch_size, seq_len, num_heads, _ = q.shape
         n_tokens = batch_size * seq_len
         q_c = q.contiguous()
-        cos_c = _expand_batch_dim(cos, batch_size).reshape(n_tokens, d_rope).contiguous()
-        sin_c = _expand_batch_dim(sin, batch_size).reshape(n_tokens, d_rope).contiguous()
-        pos_c = _expand_batch_dim(position_ids, batch_size).reshape(n_tokens).contiguous()
+        cos_t, cos_b_s, cos_s_s = _prepare_bs_strides(cos)
+        sin_t, sin_b_s, sin_s_s = _prepare_bs_strides(sin)
+        pos_t, pos_b_s, pos_s_s = _prepare_bs_strides(position_ids)
         out = torch.empty_like(q_c)
         _mla_q_rope_scale_fwd_kernel[(n_tokens * num_heads,)](
             q_c,
-            cos_c,
-            sin_c,
-            pos_c,
+            cos_t,
+            sin_t,
+            pos_t,
             out,
             n_tokens,
+            seq_len,
             num_heads,
+            cos_b_s,
+            cos_s_s,
+            sin_b_s,
+            sin_s_s,
+            pos_b_s,
+            pos_s_s,
             d_nope,
             d_rope,
             float(beta),
@@ -304,14 +408,16 @@ class _MlaQRopeScale(torch.autograd.Function):
             BLOCK_ROPE_HALF=triton.next_power_of_2(d_rope // 2),
             num_warps=2,
         )
-        ctx.save_for_backward(cos_c, sin_c, pos_c)
+        ctx.save_for_backward(cos_t, sin_t, pos_t)
+        ctx.strides = (cos_b_s, cos_s_s, sin_b_s, sin_s_s, pos_b_s, pos_s_s)
         ctx.dims = (d_nope, d_rope, float(beta), float(orig_max_pe), interleave)
         return out
 
     @staticmethod
     @once_differentiable
     def backward(ctx, grad_out: torch.Tensor):
-        cos_c, sin_c, pos_c = ctx.saved_tensors
+        cos_t, sin_t, pos_t = ctx.saved_tensors
+        cos_b_s, cos_s_s, sin_b_s, sin_s_s, pos_b_s, pos_s_s = ctx.strides
         d_nope, d_rope, beta, orig_max_pe, interleave = ctx.dims
         batch_size, seq_len, num_heads, _ = grad_out.shape
         n_tokens = batch_size * seq_len
@@ -319,12 +425,19 @@ class _MlaQRopeScale(torch.autograd.Function):
         dq = torch.empty_like(dy)
         _mla_q_rope_scale_bwd_kernel[(n_tokens * num_heads,)](
             dy,
-            cos_c,
-            sin_c,
-            pos_c,
+            cos_t,
+            sin_t,
+            pos_t,
             dq,
             n_tokens,
+            seq_len,
             num_heads,
+            cos_b_s,
+            cos_s_s,
+            sin_b_s,
+            sin_s_s,
+            pos_b_s,
+            pos_s_s,
             d_nope,
             d_rope,
             beta,
@@ -353,30 +466,39 @@ class _MlaKvRopeExpand(torch.autograd.Function):
         batch_size, seq_len, num_heads, _ = kv_b.shape
         n_tokens = batch_size * seq_len
         kv_b_c = kv_b.contiguous()
-        k_rot_c = k_rot.reshape(n_tokens, d_rope).contiguous()
-        cos_c = _expand_batch_dim(cos, batch_size).reshape(n_tokens, d_rope).contiguous()
-        sin_c = _expand_batch_dim(sin, batch_size).reshape(n_tokens, d_rope).contiguous()
+        k_rot_t, kr_b_s, kr_s_s = _prepare_bs_strides(k_rot)
+        cos_t, cos_b_s, cos_s_s = _prepare_bs_strides(cos)
+        sin_t, sin_b_s, sin_s_s = _prepare_bs_strides(sin)
         k_out = kv_b_c.new_empty(batch_size, seq_len, num_heads, d_nope + d_rope)
         v_out = kv_b_c.new_empty(batch_size, seq_len, num_heads, d_v)
-        _mla_kv_rope_expand_fwd_kernel[(n_tokens,)](
+        _mla_kv_rope_expand_fwd_kernel[(n_tokens, triton.cdiv(num_heads, _KV_HEAD_TILE))](
             kv_b_c,
-            k_rot_c,
-            cos_c,
-            sin_c,
+            k_rot_t,
+            cos_t,
+            sin_t,
             k_out,
             v_out,
             n_tokens,
+            seq_len,
             num_heads,
+            kr_b_s,
+            kr_s_s,
+            cos_b_s,
+            cos_s_s,
+            sin_b_s,
+            sin_s_s,
             d_nope,
             d_rope,
             d_v,
             INTERLEAVE=interleave,
+            HEAD_TILE=_KV_HEAD_TILE,
             BLOCK_NOPE=triton.next_power_of_2(d_nope),
             BLOCK_ROPE_HALF=triton.next_power_of_2(d_rope // 2),
             BLOCK_V=triton.next_power_of_2(d_v),
-            num_warps=4,
+            num_warps=2,
         )
-        ctx.save_for_backward(cos_c, sin_c)
+        ctx.save_for_backward(cos_t, sin_t)
+        ctx.strides = (cos_b_s, cos_s_s, sin_b_s, sin_s_s)
         ctx.dims = (d_nope, d_rope, d_v, interleave)
         ctx.k_rot_shape = k_rot.shape
         return k_out, v_out
@@ -384,7 +506,8 @@ class _MlaKvRopeExpand(torch.autograd.Function):
     @staticmethod
     @once_differentiable
     def backward(ctx, grad_k: torch.Tensor, grad_v: torch.Tensor):
-        cos_c, sin_c = ctx.saved_tensors
+        cos_t, sin_t = ctx.saved_tensors
+        cos_b_s, cos_s_s, sin_b_s, sin_s_s = ctx.strides
         d_nope, d_rope, d_v, interleave = ctx.dims
         batch_size, seq_len, num_heads, _ = grad_k.shape
         n_tokens = batch_size * seq_len
@@ -395,12 +518,17 @@ class _MlaKvRopeExpand(torch.autograd.Function):
         _mla_kv_rope_expand_bwd_kernel[(n_tokens,)](
             dk,
             dv,
-            cos_c,
-            sin_c,
+            cos_t,
+            sin_t,
             dkv_b,
             dk_rot,
             n_tokens,
+            seq_len,
             num_heads,
+            cos_b_s,
+            cos_s_s,
+            sin_b_s,
+            sin_s_s,
             d_nope,
             d_rope,
             d_v,

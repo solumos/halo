@@ -5,6 +5,7 @@ backward, under Triton's interpreter in a fresh process."""
 from __future__ import annotations
 
 import pytest
+from transformers.models.mistral4.modeling_mistral4 import Mistral4Attention
 
 from halo.models.families.mistral4 import patch_mistral4_attention
 from tests.common.repo import probe_findings
@@ -55,11 +56,14 @@ d_nope, d_rope, d_v = 16, 16, 24
 beta, orig_max_pe = 0.1, 8
 for interleave in (True, False):
     for dtype, atol, rtol in ((torch.float32, 1e-5, 1e-5), (torch.bfloat16, 2e-2, 2e-2)):
-        bsz, seq, heads = 2, 19, 4
+        bsz, seq, heads = 2, 19, 6
         q0 = torch.randn(bsz, seq, heads, d_nope + d_rope, dtype=dtype)
         kv0 = torch.randn(bsz, seq, heads, d_nope + d_v, dtype=dtype)
-        kr0 = torch.randn(bsz, seq, d_rope, dtype=dtype)
-        angles = torch.randn(bsz, seq, d_rope // 2, dtype=torch.float32)
+        # Non-contiguous slice mirroring `torch.split(compressed_kv, ...)` in Mistral4Attention.
+        compressed = torch.randn(bsz, seq, 32 + d_rope, dtype=dtype)
+        kr0 = compressed[..., 32:]
+        assert not kr0.is_contiguous()
+        angles = torch.randn(1, seq, d_rope // 2, dtype=torch.float32)
         emb = torch.cat((angles, angles), dim=-1)
         cos, sin = emb.cos().to(dtype), emb.sin().to(dtype)
         # Span both inside and past orig_max_pe so llama-4 scale != 1.0 is exercised.
@@ -80,7 +84,8 @@ for interleave in (True, False):
             findings.append(f"q bwd mismatch interleave={{interleave}} dtype={{dtype}}")
 
         kvf, kve = kv0.clone().requires_grad_(True), kv0.clone().requires_grad_(True)
-        krf, kre = kr0.clone().requires_grad_(True), kr0.clone().requires_grad_(True)
+        cf, ce = compressed.clone().requires_grad_(True), compressed.clone().requires_grad_(True)
+        krf, kre = cf[..., 32:], ce[..., 32:]
         kf, vf = mla_kv_rope_expand(
             kvf, krf, cos, sin, d_nope=d_nope, d_rope=d_rope, d_v=d_v, interleave=interleave
         )
@@ -94,7 +99,7 @@ for interleave in (True, False):
             findings.append(f"v fwd mismatch interleave={{interleave}} dtype={{dtype}}")
         if not torch.allclose(kvf.grad, kve.grad, atol=atol, rtol=rtol):
             findings.append(f"kv_b bwd mismatch interleave={{interleave}} dtype={{dtype}}")
-        if not torch.allclose(krf.grad, kre.grad, atol=atol, rtol=rtol):
+        if not torch.allclose(cf.grad[..., 32:], ce.grad[..., 32:], atol=atol, rtol=rtol):
             findings.append(f"k_rot bwd mismatch interleave={{interleave}} dtype={{dtype}}")
 
 print({_MARKER!r} + "|".join(findings))
@@ -106,8 +111,16 @@ def test_mla_rotary_kernels_match_mistral4_eager_interpreted():
 
 
 def test_patch_mistral4_attention_is_idempotent():
-    patch_mistral4_attention()
-    patch_mistral4_attention()
+    original_forward = Mistral4Attention.forward
+    try:
+        patch_mistral4_attention()
+        patched = Mistral4Attention.forward
+        assert patched is not original_forward
+        assert getattr(patched, "_halo_mistral4_mla_kernels", False)
+        patch_mistral4_attention()
+        assert Mistral4Attention.forward is patched
+    finally:
+        Mistral4Attention.forward = original_forward
 
 
 if __name__ == "__main__":

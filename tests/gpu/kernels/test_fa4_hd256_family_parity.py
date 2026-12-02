@@ -49,9 +49,10 @@ FA2_LOGITS_ERROR_MAX = 0.2
 # Transformers' position_ids-only and unpad paths copy q/k/v; these rows hand them strided.
 STRIDED_ROWS = ("unpacked", "packed_cu_seq_lens")
 # Contiguous at every shape: they rotate the whole head element by element, which keeps q's memory order, where the
-# others' partial rotary rebuilds q and k with a ``torch.cat``; Cohere2's global layers skip the rotary too.
+# others' partial rotary rebuilds q and k with a ``torch.cat``; Cohere2's global layers skip the rotary too, and
+# Mistral4's fused MLA rotary kernels emit contiguous BSHD directly.
 CONTIGUOUS_QKV_FAMILIES = frozenset(
-    {"cohere2_moe", "gemma", "gemma3_text_hd128", "lfm2_moe", "llama", "mistral", "qwen2"}
+    {"cohere2_moe", "gemma", "gemma3_text_hd128", "lfm2_moe", "llama", "mistral", "mistral4", "qwen2"}
 )
 
 _GQA_256 = {"num_hidden_layers": 2, "num_attention_heads": 16, "num_key_value_heads": 2, "head_dim": 256}

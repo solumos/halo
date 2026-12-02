@@ -36,7 +36,7 @@ def _scale_params(module: nn.Module) -> tuple[float, int] | None:
     rope_params = getattr(module.config, "rope_parameters", None) or {}
     beta = rope_params.get("llama_4_scaling_beta")
     orig_max_pe = rope_params.get("original_max_position_embeddings")
-    if beta is None or orig_max_pe is None:
+    if beta is None or orig_max_pe is None or int(orig_max_pe) <= 0:
         return None
     return float(beta), int(orig_max_pe)
 
@@ -44,6 +44,7 @@ def _scale_params(module: nn.Module) -> tuple[float, int] | None:
 def _unfusable_reason(
     module: nn.Module,
     hidden_states: torch.Tensor,
+    position_embeddings: tuple[torch.Tensor, torch.Tensor],
     position_ids: torch.Tensor | None,
     cache,
 ) -> str | None:
@@ -52,11 +53,21 @@ def _unfusable_reason(
     if position_ids is None:
         return "missing position_ids"
     if _scale_params(module) is None:
-        return "rope_parameters without llama_4_scaling_beta or original_max_position_embeddings"
-    if module.qk_rope_head_dim % 2 != 0 or module.qk_nope_head_dim <= 0 or module.v_head_dim <= 0:
-        return f"odd or empty MLA dims (nope={module.qk_nope_head_dim}, rope={module.qk_rope_head_dim}, v={module.v_head_dim})"
-    if hidden_states.dtype not in _SUPPORTED_DTYPES:
-        return f"hidden_states dtype {hidden_states.dtype}"
+        return "rope_parameters without llama_4_scaling_beta or positive original_max_position_embeddings"
+    if (
+        module.qk_rope_head_dim <= 0
+        or module.qk_rope_head_dim % 2 != 0
+        or module.qk_nope_head_dim <= 0
+        or module.v_head_dim <= 0
+    ):
+        return (
+            f"odd or empty MLA dims (nope={module.qk_nope_head_dim}, "
+            f"rope={module.qk_rope_head_dim}, v={module.v_head_dim})"
+        )
+    compute_dtype = torch.get_autocast_dtype("cuda") if torch.is_autocast_enabled() else hidden_states.dtype
+    cos, sin = position_embeddings
+    if compute_dtype not in _SUPPORTED_DTYPES or cos.dtype != compute_dtype or sin.dtype != compute_dtype:
+        return f"dtype mismatch (compute={compute_dtype}, cos={cos.dtype}, sin={sin.dtype})"
     return None
 
 
@@ -84,11 +95,15 @@ def _build_forward(original):
         **kwargs,
     ):
         if not uses_mistral4_mla_kernels():
-            return original(self, hidden_states, position_embeddings, attention_mask, position_ids, cache=cache, **kwargs)
-        reason = _unfusable_reason(self, hidden_states, position_ids, cache)
+            return original(
+                self, hidden_states, position_embeddings, attention_mask, position_ids, cache=cache, **kwargs
+            )
+        reason = _unfusable_reason(self, hidden_states, position_embeddings, position_ids, cache)
         if reason is not None:
             _log_fallback(reason)
-            return original(self, hidden_states, position_embeddings, attention_mask, position_ids, cache=cache, **kwargs)
+            return original(
+                self, hidden_states, position_embeddings, attention_mask, position_ids, cache=cache, **kwargs
+            )
 
         batch_size, seq_length = hidden_states.shape[:-1]
         if self.q_lora_rank is None:
@@ -107,7 +122,7 @@ def _build_forward(original):
         beta, orig_max_pe = _scale_params(self)
         interleave = bool(self.config.rope_interleave)
 
-        # Produced in contiguous BSHD; `.transpose(1, 2)` presents BHSD to the interface so flash recovers BSHD zero-copy.
+        # Emitted in contiguous BSHD; `.transpose(1, 2)` presents BHSD so flash recovers BSHD zero-copy.
         query_states = mla_q_rope_scale(
             q_states,
             cos,
@@ -154,7 +169,7 @@ def _build_forward(original):
 
 
 def patch_mistral4_attention() -> None:
-    """Idempotent. Replace ``Mistral4Attention.forward`` with the fused MLA kernel forward; raises on signature drift."""
+    """Idempotent. Replace ``Mistral4Attention.forward`` with the fused MLA forward; raises on signature drift."""
     attn_cls = mistral4_modeling.Mistral4Attention
     if getattr(attn_cls.forward, _FORWARD_ATTR, False):
         return
@@ -198,7 +213,7 @@ def warm_mistral4_mla(model: nn.Module) -> None:
     if not uses_mistral4_mla_kernels() or not torch.cuda.is_available():
         return
     for device, dtype, num_heads, d_nope, d_rope, d_v, interleave in sorted(_mla_layouts(model), key=str):
-        if dtype in _SUPPORTED_DTYPES and d_rope % 2 == 0 and d_nope > 0 and d_v > 0:
+        if dtype in _SUPPORTED_DTYPES and d_rope > 0 and d_rope % 2 == 0 and d_nope > 0 and d_v > 0:
             warm_mla_rotary_kernels(device, dtype, num_heads, d_nope, d_rope, d_v, interleave)
 
 
