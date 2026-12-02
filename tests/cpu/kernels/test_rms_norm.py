@@ -91,6 +91,30 @@ for label, a, b in (("y", y_s_got, y_s_ref), ("dx", x_strided_got.grad, x_stride
     if not torch.allclose(a, b, rtol=2e-2, atol=2e-2):
         findings.append(f"strided {{label}}: max_diff={{(a.float() - b.float()).abs().max().item():.4e}}")
 
+# Weightless norms (Gemma 4 v_norm, Muse Spark QK/V, Inkling 2 unweighted): 2-D narrow, 1-D wide, and strided.
+for w_name, w_shape, w_stride in (
+    ("weightless_narrow256", (2, 9, 96), None),
+    ("weightless_narrow512", (2, 5, 300), None),
+    ("weightless_wide", (2, 4, 600), None),
+    ("weightless_strided", (2, 5, 96), 160),
+):
+    if w_stride is None:
+        xw0 = (torch.randn(w_shape) * 3.0).to(torch.bfloat16)
+        xw_ref = xw0.clone().requires_grad_()
+        xw_got = xw0.clone().requires_grad_()
+    else:
+        p0 = (torch.randn(*w_shape[:-1], w_stride) * 3.0).to(torch.bfloat16)
+        xw_ref = p0[..., : w_shape[-1]].detach().clone().requires_grad_()
+        xw_got = p0[..., : w_shape[-1]].detach().requires_grad_()
+    dy_w = torch.randn_like(xw_ref)
+    yw_ref = F.rms_norm(xw_ref, (w_shape[-1],), None, 1e-6)
+    yw_got = fused_rms_norm(xw_got, None, 1e-6, casting_mode="gemma")
+    yw_ref.backward(dy_w)
+    yw_got.backward(dy_w)
+    for label, a, b in (("y", yw_got, yw_ref), ("dx", xw_got.grad, xw_ref.grad)):
+        if not torch.allclose(a, b, rtol=2e-2, atol=2e-2):
+            findings.append(f"{{w_name}} {{label}}: max_diff={{(a.float() - b.float()).abs().max().item():.4e}}")
+
 # Empty rows must return empty output with zero weight grad.
 x_empty = torch.empty(0, 96, dtype=torch.bfloat16, requires_grad=True)
 w_empty = torch.ones(96, dtype=torch.float32, requires_grad=True)
@@ -99,12 +123,19 @@ y_empty.sum().backward()
 if y_empty.shape != (0, 96) or y_empty.dtype != torch.float32 or not torch.equal(w_empty.grad, torch.zeros_like(w_empty)):
     findings.append("empty_rows mismatch")
 
+x_empty_wl = torch.empty(0, 96, dtype=torch.bfloat16, requires_grad=True)
+y_empty_wl = fused_rms_norm(x_empty_wl, None, 1e-6, casting_mode="gemma")
+y_empty_wl.sum().backward()
+if y_empty_wl.shape != (0, 96) or y_empty_wl.dtype != torch.bfloat16 or x_empty_wl.grad is None:
+    findings.append("empty_rows_weightless mismatch")
+
 print({_MARKER!r} + "|".join(findings))
 """
 
 
 def test_cpu_tensors_decline_fused_triton_path():
     assert not supports_fused_rms_norm(torch.randn(2, 64), torch.ones(64))
+    assert not supports_fused_rms_norm(torch.randn(2, 64), None)
     assert is_narrow_rms_norm(torch.empty(1, 16, 4096, 512, device="meta"))
     assert not is_narrow_rms_norm(torch.empty(1, 4096, 2816, device="meta"))
     assert not is_narrow_rms_norm(torch.empty(2, 16, 256, device="meta"))
