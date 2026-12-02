@@ -11,6 +11,8 @@ import time
 import torch
 import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
 
+from halo.kernels.inkling2_glu import fused_sigmoid_gate_mul, fused_softcapped_swiglu
+from halo.kernels.inkling2_norm import fused_l2_clip, fused_unweighted_rms_norm
 from halo.models.attention.inkling2_relative_flex import (
     INKLING2_RELATIVE_FLEX,
     inkling2_relative_flex_attention,
@@ -229,6 +231,168 @@ def check_bf16_against_fp64() -> None:
     )
 
 
+def check_fused_glu_and_norms() -> None:
+    """Fused SoftcappedSwiGLU, sigmoid gate mul, unweighted RMSNorm, and L2Clip/ScaledL2Clip/LogScaledL2Clip match
+    upstream fp32/bf16 eager outputs and gradients (both frozen and trainable scales), and beat eager on speed."""
+    gen = torch.Generator(device=DEV).manual_seed(29)
+
+    # 1. Softcapped SwiGLU on strided gate_up.chunk(2, dim=-1), fp32 exactness + bf16 parity.
+    for dtype, tol in ((torch.float32, 1e-5), (torch.bfloat16, 2e-2)):
+        gu_ref = (torch.randn((257, 2 * 2304), device=DEV, generator=gen) * 3.0).to(dtype).requires_grad_(True)
+        gu_fus = gu_ref.detach().clone().requires_grad_(True)
+        dy = torch.randn((257, 2304), device=DEV, generator=gen).to(dtype)
+
+        g_r, u_r = gu_ref.chunk(2, dim=-1)
+        out_r = (
+            torch.tanh(g_r.float() / 4.0) * 4.0 * torch.sigmoid(g_r.float()) * (torch.tanh(u_r.float() / 25.0) * 25.0)
+        ).to(dtype)
+        out_r.backward(dy)
+
+        g_f, u_f = gu_fus.chunk(2, dim=-1)
+        out_f = fused_softcapped_swiglu(g_f, u_f, 4.0, 25.0)
+        out_f.backward(dy)
+        torch.testing.assert_close(out_f, out_r, rtol=tol, atol=tol)
+        torch.testing.assert_close(gu_fus.grad, gu_ref.grad, rtol=tol, atol=tol)
+
+    # 2. Sigmoid gate mul.
+    for dtype, tol in ((torch.float32, 1e-5), (torch.bfloat16, 2e-2)):
+        a_r = torch.randn((2, 67, 512), device=DEV, generator=gen).to(dtype).requires_grad_(True)
+        g_r = torch.randn((2, 67, 512), device=DEV, generator=gen).to(dtype).requires_grad_(True)
+        a_f = a_r.detach().clone().requires_grad_(True)
+        g_f = g_r.detach().clone().requires_grad_(True)
+        dy = torch.randn((2, 67, 512), device=DEV, generator=gen).to(dtype)
+        (a_r.float() * torch.sigmoid(g_r.float())).to(dtype).backward(dy)
+        out_f = fused_sigmoid_gate_mul(a_f, g_f)
+        out_f.backward(dy)
+        torch.testing.assert_close(out_f, (a_r.float() * torch.sigmoid(g_r.float())).to(dtype), rtol=tol, atol=tol)
+        torch.testing.assert_close(a_f.grad, a_r.grad, rtol=tol, atol=tol)
+        torch.testing.assert_close(g_f.grad, g_r.grad, rtol=tol, atol=tol)
+
+    # 3. UnweightedRMSNorm + L2Clip + ScaledL2Clip + LogScaledL2Clip (frozen & trainable scale, broadcast pos).
+    for dtype, tol in ((torch.float32, 1e-5), (torch.bfloat16, 2e-2)):
+        x_base = (torch.randn((2, 73, 8, 128), device=DEV, generator=gen) * 2.5).to(dtype)
+        dy = torch.randn_like(x_base)
+        pos = torch.arange(73, device=DEV).unsqueeze(0).expand(2, 73)
+
+        # UnweightedRMSNorm
+        xr = x_base.clone().requires_grad_(True)
+        xf = x_base.clone().requires_grad_(True)
+        yr = (xr.float() * torch.rsqrt(xr.float().square().mean(-1, keepdim=True) + 1e-6)).to(dtype)
+        yr.backward(dy)
+        yf = fused_unweighted_rms_norm(xf, 1e-6)
+        yf.backward(dy)
+        torch.testing.assert_close(yf, yr, rtol=tol, atol=tol)
+        torch.testing.assert_close(xf.grad, xr.grad, rtol=tol, atol=tol)
+
+        # Plain L2Clip (threshold chosen so both clipped and unclipped rows occur)
+        plain_threshold = 28.0
+        xr = x_base.clone().requires_grad_(True)
+        xf = x_base.clone().requires_grad_(True)
+        nr = torch.linalg.vector_norm(xr.float(), dim=-1, keepdim=True)
+        assert (nr > plain_threshold).any() and (nr < plain_threshold).any(), (
+            "premise: both clipped and unclipped rows"
+        )
+        yr = (xr.float() * (plain_threshold / (nr + 1e-6)).clamp(max=1.0)).to(dtype)
+        yr.backward(dy)
+        yf = fused_l2_clip(xf, plain_threshold)
+        yf.backward(dy)
+        torch.testing.assert_close(yf, yr, rtol=tol, atol=tol)
+        torch.testing.assert_close(xf.grad, xr.grad, rtol=tol, atol=tol)
+
+        # ScaledL2Clip (position_ids=None) & LogScaledL2Clip (trainable/frozen scale, full & broadcast [1, L] pos)
+        scaled_threshold = 37.0
+        for req_s in (True, False):
+            scale_base = (torch.rand((8, 128), device=DEV, generator=gen) * 1.5 + 0.5).to(dtype)
+
+            # ScaledL2Clip without log_scale
+            xr = x_base.clone().requires_grad_(True)
+            sr = scale_base.clone().requires_grad_(req_s)
+            xf = x_base.clone().requires_grad_(True)
+            sf = scale_base.clone().requires_grad_(req_s)
+            ur = xr.float() * sr.float()
+            nr = torch.linalg.vector_norm(ur, dim=-1, keepdim=True)
+            assert (nr > scaled_threshold).any() and (nr < scaled_threshold).any()
+            yr = (ur * (scaled_threshold / (nr + 1e-6)).clamp(max=1.0)).to(dtype)
+            yr.backward(dy)
+            yf = fused_l2_clip(xf, scaled_threshold, sf)
+            yf.backward(dy)
+            torch.testing.assert_close(yf, yr, rtol=tol, atol=tol)
+            torch.testing.assert_close(xf.grad, xr.grad, rtol=tol, atol=tol)
+            if req_s:
+                torch.testing.assert_close(sf.grad, sr.grad, rtol=tol, atol=tol)
+            else:
+                assert sf.grad is None
+
+            # LogScaledL2Clip with both [B, L] and broadcast [1, L] position_ids
+            for pos_in in (pos, pos[:1]):
+                xr = x_base.clone().requires_grad_(True)
+                sr = scale_base.clone().requires_grad_(req_s)
+                xf = x_base.clone().requires_grad_(True)
+                sf = scale_base.clone().requires_grad_(req_s)
+                ur = xr.float() * sr.float()
+                nr = torch.linalg.vector_norm(ur, dim=-1, keepdim=True)
+                y1r = (ur * (scaled_threshold / (nr + 1e-6)).clamp(max=1.0)).to(dtype)
+                tau = 1.0 + 0.1 * torch.log(((pos_in + 1).float() / 16.0).clamp(min=1.0))
+                yr = (y1r.float() * tau[..., None, None]).to(dtype)
+                yr.backward(dy)
+
+                yf = fused_l2_clip(xf, scaled_threshold, sf, pos_in, 0.1, 16.0)
+                yf.backward(dy)
+                torch.testing.assert_close(yf, yr, rtol=tol, atol=tol)
+                torch.testing.assert_close(xf.grad, xr.grad, rtol=tol, atol=tol)
+                if req_s:
+                    torch.testing.assert_close(sf.grad, sr.grad, rtol=tol, atol=tol)
+                else:
+                    assert sf.grad is None
+
+    # 3b. Non-power-of-2 dim (d_rel=24), mixed bf16 input + fp32 scale, and empty-row edge case.
+    x_odd = (torch.randn((2, 19, 4, 24), device=DEV, generator=gen) * 2.5).to(torch.bfloat16)
+    s_fp32 = (torch.rand((4, 24), device=DEV, generator=gen) + 0.5).float()
+    dy_odd = torch.randn_like(x_odd)
+    xr = x_odd.clone().requires_grad_(True)
+    sr = s_fp32.clone().requires_grad_(True)
+    xf = x_odd.clone().requires_grad_(True)
+    sf = s_fp32.clone().requires_grad_(True)
+    ur = xr.float() * sr.float()
+    nr = torch.linalg.vector_norm(ur, dim=-1, keepdim=True)
+    yr = (ur * (12.0 / (nr + 1e-6)).clamp(max=1.0)).to(torch.bfloat16)
+    yr.backward(dy_odd)
+    yf = fused_l2_clip(xf, 12.0, sf)
+    yf.backward(dy_odd)
+    torch.testing.assert_close(yf, yr, rtol=2e-2, atol=2e-2)
+    torch.testing.assert_close(xf.grad, xr.grad, rtol=2e-2, atol=2e-2)
+    torch.testing.assert_close(sf.grad, sr.grad, rtol=2e-2, atol=2e-2)
+    empty_x = torch.empty((0, 16), device=DEV, dtype=torch.bfloat16, requires_grad=True)
+    fused_softcapped_swiglu(empty_x, empty_x, 4.0, 25.0).sum().backward()
+    fused_unweighted_rms_norm(empty_x, 1e-6).sum().backward()
+    assert empty_x.grad.shape == (0, 16)
+
+    # 4. Speed check on SoftcappedSwiGLU at Inkling-2-Small expert shape (32k tokens = 4k x 1 top-8).
+    gu = torch.randn((32768, 4608), device=DEV, dtype=torch.bfloat16, requires_grad=True)
+    dy = torch.randn((32768, 2304), device=DEV, dtype=torch.bfloat16)
+
+    def eager_glu():
+        g, u = gu.chunk(2, dim=-1)
+        out = (
+            torch.tanh(g.float() / 4.0) * 4.0 * torch.sigmoid(g.float()) * (torch.tanh(u.float() / 25.0) * 25.0)
+        ).to(torch.bfloat16)
+        out.backward(dy)
+        gu.grad = None
+
+    def fused_glu():
+        g, u = gu.chunk(2, dim=-1)
+        fused_softcapped_swiglu(g, u, 4.0, 25.0).backward(dy)
+        gu.grad = None
+
+    t_eager = _time_and_peak(eager_glu)
+    t_fused = _time_and_peak(fused_glu)
+    log(
+        f"  [softcapped_swiglu 32k x 2304] eager {t_eager[0]:.2f} ms / {t_eager[1]:.2f} GiB vs "
+        f"fused {t_fused[0]:.2f} ms / {t_fused[1]:.2f} GiB ({t_eager[0] / t_fused[0]:.2f}x)"
+    )
+    assert t_fused[0] < t_eager[0], "fused softcapped SwiGLU slower than eager"
+
+
 @gpu_test_main(exact_world_size=1, prefix="inkling2_relative_flex", partial_state=False)
 def run(ctx) -> dict:
     apply_inkling2_patches()
@@ -243,6 +407,7 @@ def run(ctx) -> dict:
     )
     record_check(checks, "speed_and_memory", check_speed_and_memory)
     record_check(checks, "bf16_against_fp64", check_bf16_against_fp64)
+    record_check(checks, "fused_glu_and_norms", check_fused_glu_and_norms)
     return {"checks": checks}
 
 

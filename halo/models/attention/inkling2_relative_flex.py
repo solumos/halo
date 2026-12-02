@@ -16,6 +16,8 @@ from transformers.masking_utils import ALL_MASK_ATTENTION_FUNCTIONS, eager_mask,
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
 from halo.kernels.inkling2_conv import warm_inkling2_conv_kernels
+from halo.kernels.inkling2_glu import warm_inkling2_glu_kernels
+from halo.kernels.inkling2_norm import warm_inkling2_norm_kernels
 from halo.kernels.inkling2_residual import warm_inkling2_residual_kernels
 from halo.kernels.inkling2_sink import fused_sink_scale_transpose, supports_fused_sink_scale
 
@@ -381,7 +383,7 @@ def _warmup_calls(model: torch.nn.Module) -> set[_WarmupCall]:
 
 
 def _warm_family_triton_kernels(model: torch.nn.Module, *, dtype: torch.dtype, device: torch.device) -> None:
-    """Precompile the fused Inkling 2 residual, message-gate and short-convolution Triton kernels at load."""
+    """Precompile the fused Inkling 2 residual, message-gate, short-conv, GLU and norm Triton kernels at load."""
     if device.type != "cuda":
         return
     residual_classes = (
@@ -397,6 +399,12 @@ def _warm_family_triton_kernels(model: torch.nn.Module, *, dtype: torch.dtype, d
         inkling2_modeling.Inkling2DynamicShortConvolution,
         inkling2_loop_modeling.Inkling2LoopDynamicShortConvolution,
     )
+    scaled_clip_classes = (
+        inkling2_modeling.Inkling2ScaledL2Clip,
+        inkling2_modeling.Inkling2LogScaledL2Clip,
+        inkling2_loop_modeling.Inkling2LoopScaledL2Clip,
+        inkling2_loop_modeling.Inkling2LoopLogScaledL2Clip,
+    )
     query_counts: set[int] = set()
     query_dtypes: set[torch.dtype] = set()
     hidden: int | None = None
@@ -404,6 +412,8 @@ def _warm_family_triton_kernels(model: torch.nn.Module, *, dtype: torch.dtype, d
     has_message_gate = False
     conv_kernels: set[int] = set()
     kv_heads_dims: set[tuple[int, int]] = set()
+    norm_dims: set[int] = set()
+    scale_dtypes: set[torch.dtype] = set()
 
     for module in model.modules():
         if isinstance(module, residual_classes):
@@ -424,6 +434,9 @@ def _warm_family_triton_kernels(model: torch.nn.Module, *, dtype: torch.dtype, d
         elif isinstance(module, dyn_conv_classes):
             conv_kernels.add(module.conv_kernel_size)
             kv_heads_dims.add((module.num_heads, module.static_weight.shape[-1] // module.num_heads))
+        elif isinstance(module, scaled_clip_classes):
+            norm_dims.add(module.scale.shape[-1])
+            scale_dtypes.add(module.scale.dtype)
 
     if hidden is not None and query_counts:
         for q_dtype in sorted(query_dtypes, key=str):
@@ -433,6 +446,9 @@ def _warm_family_triton_kernels(model: torch.nn.Module, *, dtype: torch.dtype, d
     if hidden is not None and conv_kernels and kv_heads_dims:
         for kv_heads, head_dim in sorted(kv_heads_dims):
             warm_inkling2_conv_kernels(device, dtype, hidden, kv_heads, head_dim, tuple(sorted(conv_kernels)))
+    warm_inkling2_glu_kernels(device, dtype)
+    if norm_dims:
+        warm_inkling2_norm_kernels(device, dtype, norm_dims, scale_dtypes | {dtype})
 
 
 def warm_inkling2_relative_flex_kernels(

@@ -18,6 +18,17 @@ from halo.kernels.inkling2_conv import (
     fused_static_short_conv,
     supports_fused_short_conv,
 )
+from halo.kernels.inkling2_glu import (
+    fused_sigmoid_gate_mul,
+    fused_softcapped_swiglu,
+    supports_fused_sigmoid_gate_mul,
+    supports_fused_softcapped_swiglu,
+)
+from halo.kernels.inkling2_norm import (
+    fused_l2_clip,
+    fused_unweighted_rms_norm,
+    supports_fused_inkling2_norm,
+)
 from halo.kernels.inkling2_residual import (
     fused_attention_residual,
     fused_dual_norm_cat,
@@ -364,6 +375,85 @@ def _dynamic_short_convolution_forward(upstream):
     return forward
 
 
+def _softcapped_swiglu_forward(upstream):
+    """Fused Triton softcapped SwiGLU on CUDA (reading strided ``gate_up.chunk(2)`` in place), eager otherwise."""
+
+    def forward(self, gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
+        if supports_fused_softcapped_swiglu(gate, up):
+            return fused_softcapped_swiglu(gate, up, self.gate_softcap.softcap, self.up_softcap.softcap)
+        return upstream(self, gate, up)
+
+    return forward
+
+
+def _gated_output_projection_forward(upstream):
+    """Keeps ``gate_proj`` and ``linear`` as direct module calls (for PEFT/FSDP2) while fusing the fp32 sigmoid gate."""
+
+    def forward(self, attn_output: torch.Tensor, hidden_states: torch.Tensor) -> torch.Tensor:
+        if attn_output.device.type == "cuda" and hidden_states.device == attn_output.device:
+            gate_logits = self.gate_proj(hidden_states)
+            if supports_fused_sigmoid_gate_mul(attn_output, gate_logits):
+                return self.linear(fused_sigmoid_gate_mul(attn_output, gate_logits))
+            gate = torch.sigmoid(gate_logits.float())
+            return self.linear((attn_output.float() * gate).to(attn_output.dtype))
+        return upstream(self, attn_output, hidden_states)
+
+    return forward
+
+
+def _unweighted_rms_norm_forward(upstream):
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        if supports_fused_inkling2_norm(hidden_states):
+            return fused_unweighted_rms_norm(hidden_states, self.eps)
+        return upstream(self, hidden_states)
+
+    return forward
+
+
+def _l2_clip_forward(upstream):
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        if supports_fused_inkling2_norm(hidden_states):
+            return fused_l2_clip(hidden_states, self.threshold)
+        return upstream(self, hidden_states)
+
+    return forward
+
+
+def _scaled_l2_clip_forward(upstream):
+    def forward(self, hidden_states: torch.Tensor, position_ids: torch.Tensor | None = None) -> torch.Tensor:
+        if supports_fused_inkling2_norm(hidden_states, self.scale) and tuple(hidden_states.shape[-2:]) == tuple(
+            self.scale.shape
+        ):
+            return fused_l2_clip(hidden_states, self.threshold, self.scale)
+        return upstream(self, hidden_states, position_ids)
+
+    return forward
+
+
+def _log_scaled_l2_clip_forward(upstream):
+    def forward(self, hidden_states: torch.Tensor, position_ids: torch.Tensor) -> torch.Tensor:
+        if (
+            supports_fused_inkling2_norm(hidden_states, self.scale, position_ids)
+            and hidden_states.ndim == 4
+            and tuple(hidden_states.shape[-2:]) == tuple(self.scale.shape)
+            and position_ids is not None
+            and position_ids.ndim == 2
+            and position_ids.shape[1] == hidden_states.shape[1]
+            and position_ids.shape[0] in (1, hidden_states.shape[0])
+        ):
+            return fused_l2_clip(
+                hidden_states,
+                self.l2_clip.threshold,
+                self.scale,
+                position_ids,
+                self.log_scale.log_scaling_alpha,
+                self.log_scale.log_scaling_n_floor,
+            )
+        return upstream(self, hidden_states, position_ids)
+
+    return forward
+
+
 _CONVOLUTION_PARAMETERS = ("self", "hidden_states", "dynamic_input", "cache", "conv_mask", "cache_offset", "kwargs")
 
 
@@ -381,6 +471,12 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
         "relative_position_bias": cls("RelativePositionBias").forward,
         "short_convolution": cls("ShortConvolution").forward,
         "dynamic_short_convolution": cls("DynamicShortConvolution").forward,
+        "softcapped_swiglu": cls("SoftcappedSwiGLU").forward,
+        "gated_output_projection": cls("GatedOutputProjection").forward,
+        "unweighted_rms_norm": cls("UnweightedRMSNorm").forward,
+        "l2_clip": cls("L2Clip").forward,
+        "scaled_l2_clip": cls("ScaledL2Clip").forward,
+        "log_scaled_l2_clip": cls("LogScaledL2Clip").forward,
     }
     verify_upstream_parameters(router.forward, ("self", "hidden_states"), "_router_forward")
     verify_upstream_parameters(
@@ -400,6 +496,22 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
         ("self", "block_states", "partial_block_states"),
         "_block_attention_residual_forward",
     )
+    verify_upstream_parameters(upstream["softcapped_swiglu"], ("self", "gate", "up"), "_softcapped_swiglu_forward")
+    verify_upstream_parameters(
+        upstream["gated_output_projection"],
+        ("self", "attn_output", "hidden_states"),
+        "_gated_output_projection_forward",
+    )
+    verify_upstream_parameters(
+        upstream["unweighted_rms_norm"], ("self", "hidden_states"), "_unweighted_rms_norm_forward"
+    )
+    verify_upstream_parameters(upstream["l2_clip"], ("self", "hidden_states"), "_l2_clip_forward")
+    verify_upstream_parameters(
+        upstream["scaled_l2_clip"], ("self", "hidden_states", "position_ids"), "_scaled_l2_clip_forward"
+    )
+    verify_upstream_parameters(
+        upstream["log_scaled_l2_clip"], ("self", "hidden_states", "position_ids"), "_log_scaled_l2_clip_forward"
+    )
     patch_layer_forward(router, _router_forward)
     modeling.get_relative_distance = _relative_distance_forward(upstream["relative_distance"])
     patch_layer_forward(cls("BlockAttentionResidual"), _block_attention_residual_forward)
@@ -410,6 +522,14 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
     patch_layer_forward(
         cls("DynamicShortConvolution"), _dynamic_short_convolution_forward(upstream["dynamic_short_convolution"])
     )
+    patch_layer_forward(cls("SoftcappedSwiGLU"), _softcapped_swiglu_forward(upstream["softcapped_swiglu"]))
+    patch_layer_forward(
+        cls("GatedOutputProjection"), _gated_output_projection_forward(upstream["gated_output_projection"])
+    )
+    patch_layer_forward(cls("UnweightedRMSNorm"), _unweighted_rms_norm_forward(upstream["unweighted_rms_norm"]))
+    patch_layer_forward(cls("L2Clip"), _l2_clip_forward(upstream["l2_clip"]))
+    patch_layer_forward(cls("ScaledL2Clip"), _scaled_l2_clip_forward(upstream["scaled_l2_clip"]))
+    patch_layer_forward(cls("LogScaledL2Clip"), _log_scaled_l2_clip_forward(upstream["log_scaled_l2_clip"]))
     for name in decoder_layers:
         layer = cls(name)
         patch_layer_forward(layer, _decoder_layer_forward(layer.forward))
