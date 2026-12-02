@@ -346,11 +346,13 @@ def test_the_glu_check_rejects_a_scaled_or_clamped_body():
 def _declared_head_attributes(spec, head_class_name: str) -> set[str]:
     """Specs resolve by class name, so a bare class of that name stands in for the native or remote head."""
     head_class = type(head_class_name, (), {})
-    transform = resolve_head_transform_spec(head_class).transform(CONFIG_MAPPING[spec.model_types[0]]())
+    config = CONFIG_MAPPING[spec.model_types[0]]()
+    transform = resolve_head_transform_spec(head_class).transform(config)
     allowed: set[str] = set()
     if transform.logit_scale is not None:
         allowed.add("logit_scale")
-    if transform.softcap is not None:
+    text = config.get_text_config() if hasattr(config, "get_text_config") else config
+    if transform.softcap is not None or hasattr(text, "final_logit_softcapping"):
         allowed.add("tanh")
     return allowed
 
