@@ -33,6 +33,7 @@ from halo.models.attention.dsa_indexer import patch_glm5_next_indexer
 from halo.models.attention.gpt_oss_sinks import SinksPolicy, apply_sinks_policy
 from halo.models.attention.masked_matmul import dsa_matmul_enabled, install_glm5_next_masked_matmul
 from halo.models.attention.prefix_lm import apply_prefix_lm_causal_decoder
+from halo.models.attention.rotary import apply_fused_rotary_patches
 from halo.models.attention.sdpa_flex_sliding import resolve_flex_sliding_attn_implementation
 from halo.models.attention.selection import (
     fa4_varlen_refusal,
@@ -215,6 +216,8 @@ def apply_family_patches(model_config, attn_implementation: str | None) -> str |
     # Else each hyper-connection and its mix launch some 450 kernels a forward and backward, most of them on a Sinkhorn
     # matrix of 64 bytes a token, and copy the residual streams into fp32 several times over.
     apply_hyper_connection_patches(model_config)
+    # Else Gemma 4, Qwen3.5, Qwen3-Next, Zaya and Laguna run eager 7-kernel rotate_half + cat RoPE on every layer.
+    apply_fused_rotary_patches(model_config)
     # Else transformers' 0-dim max_seqlen tensor runs FA4's head_dim-256 varlen kernels on a variant the warm-up does
     # not compile, and a softcapped batch that unpads reaches its varlen kernels.
     if attn_implementation == "flash_attention_4":
