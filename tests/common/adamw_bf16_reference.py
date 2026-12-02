@@ -443,7 +443,16 @@ def fused_fp32_kernel_mismatches(device: str) -> list[str]:
             bc2_sqrt = math.sqrt(1.0 - BETAS[1] ** step)
             step_size = LR / (1.0 - BETAS[0] ** step)
             tensors = tuple(role[i] for role in fused_roles)
-            hparams = (BETAS[0], BETAS[1], step_size, bc2_sqrt, EPS, 1.0 - LR * wd, 1.0 - BETAS[0], 1.0 - BETAS[1])
+            hparams = (
+                BETAS[0],
+                BETAS[1],
+                step_size,
+                1.0 / bc2_sqrt,
+                EPS,
+                1.0 - LR * wd,
+                1.0 - BETAS[0],
+                1.0 - BETAS[1],
+            )
             update = _FusedUpdate(tensors[0], tensors, hparams, 0, _divisibility(tensors))
             if n:
                 launches[update.group_key].append(update)
