@@ -66,7 +66,7 @@ def _logits_accuracy_entropy_kernel(
         delta = tl.where(has_prev, m - m_new, 0.0)
         alpha = tl.where(has_prev, tl.math.exp2(delta * log2e), 0.0)
         # Guard m_new > -inf so (-inf) - (-inf) never turns masked tiles into NaN, while real NaN propagates.
-        u = tl.where(m_new > neg_inf, x - m_new, neg_inf)
+        u = tl.where(m_new == neg_inf, neg_inf, x - m_new)
         e = tl.math.exp2(u * log2e)
         ue = tl.where(e == 0.0, 0.0, u * e)
         weighted = alpha * (weighted + delta * d) + tl.sum(ue, axis=0)
@@ -133,7 +133,7 @@ def _logits_metrics_split_v_kernel(
         has_prev = d > 0.0
         delta = tl.where(has_prev, m - m_new, 0.0)
         alpha = tl.where(has_prev, tl.math.exp2(delta * log2e), 0.0)
-        u = tl.where(m_new > neg_inf, x - m_new, neg_inf)
+        u = tl.where(m_new == neg_inf, neg_inf, x - m_new)
         e = tl.math.exp2(u * log2e)
         ue = tl.where(e == 0.0, 0.0, u * e)
         weighted = alpha * (weighted + delta * d) + tl.sum(ue, axis=0)
