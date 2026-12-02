@@ -1,6 +1,6 @@
-"""Toolkit patches for upstream Nemotron-H and its Radio vision tower: the Mamba scan rewritten per group and per
-document, and the two values no serving engine reads the way upstream's trainer does. Idempotent; a moved upstream
-signature fails loud. The composite's head accessors, which change no forward, are set at import."""
+"""Toolkit patches for upstream Nemotron-H and its Radio vision tower: the Mamba scan (Triton SSD on CUDA, per-group
+and per-document eager fallback), fused grouped gated RMSNorm and ``relu2``, and the two values no serving engine reads
+the way upstream's trainer does. Idempotent; a moved upstream signature fails loud."""
 
 import functools
 import logging
@@ -15,8 +15,22 @@ import transformers.models.nemotron_h_omni.modeling_nemotron_h_omni as omni_mode
 import transformers.models.radio.modeling_radio as radio_modeling
 from torch import nn
 
+from halo.kernels.grouped_gated_rmsnorm import (
+    grouped_gated_rmsnorm,
+    is_grouped_gated_rmsnorm_supported,
+    uses_grouped_gated_rmsnorm_kernel,
+    warm_grouped_gated_rmsnorm_kernels,
+)
+from halo.kernels.mamba2_ssd import (
+    is_mamba2_ssd_supported,
+    mamba2_chunk_scan_ssd,
+    uses_mamba2_ssd_kernel,
+    warm_mamba2_ssd_kernels,
+)
+from halo.kernels.relu2 import fused_relu2, is_relu2_activation, uses_fused_relu2_kernel, warm_relu2_kernels
 from halo.models.attention.tensor_memo import TensorMemo
 from halo.models.gradient_checkpointing import patch_layer_forward
+from halo.models.kernel_warmups import register_kernel_warmup
 from halo.models.row_documents import row_documents
 from halo.models.upstream.conversion_overrides import NEMOTRON_H_COMPOSITE_CLASS
 from halo.models.upstream.upstream_guard import verify_upstream_parameters
@@ -27,6 +41,9 @@ logger = logging.getLogger(__name__)
 # Documents share a scan while the padded batch they make costs at most this over their tokens. A short document's cost
 # is mostly the scan's own, so a row of them gains from sharing, and a skewed row pays the longest for every member.
 _MAX_PADDED_AREA = 1.25
+_FUSED_FORWARD_ATTR = "_halo_nemotron_h_fused"
+_IS_RELU2_ATTR = "_halo_nemotron_h_is_relu2"
+_WARM_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 
 
 class _RowLayout(NamedTuple):
@@ -182,6 +199,40 @@ def _document_chunk_scan(
         "dt_limit": dt_limit,
     }
     with torch.autocast(hidden_states.device.type, enabled=False):
+        if is_mamba2_ssd_supported(
+            hidden_states,
+            dt,
+            A,
+            B,
+            C,
+            chunk_size,
+            D=D,
+            dt_bias=dt_bias,
+            initial_states=initial_states,
+            seq_idx=seq_idx,
+        ):
+            if seq_idx is not None and (initial_states is not None or return_final_states):
+                layout = _row_layout(seq_idx)
+                if sum(map(len, layout.lengths_per_row)) > hidden_states.shape[0]:
+                    raise ValueError(
+                        "A row holding several documents has no one state to carry through a cache; seq_idx marks "
+                        "training rows, which take none."
+                    )
+            return mamba2_chunk_scan_ssd(
+                hidden_states,
+                dt,
+                A,
+                B,
+                C,
+                chunk_size=chunk_size,
+                D=D,
+                dt_bias=dt_bias,
+                initial_states=initial_states,
+                dt_softplus=dt_softplus,
+                dt_limit=dt_limit,
+                return_final_states=return_final_states,
+                seq_idx=seq_idx,
+            )
         layout = None if seq_idx is None else _row_layout(seq_idx)
         if layout is not None and sum(map(len, layout.lengths_per_row)) > hidden_states.shape[0]:
             if initial_states is not None or return_final_states:
@@ -263,6 +314,93 @@ def _patch_radio_layer_scale() -> None:
     scale_cls.__init__ = __init__
 
 
+def _patch_gated_rms_norm() -> None:
+    """Fused per-group gated RMSNorm for ``NemotronHRMSNormGated`` on CUDA; falls back to upstream off CUDA, on
+    DTensor weights, or when ``HALO_GROUPED_GATED_RMSNORM=0``."""
+    norm_cls = nemotron_modeling.NemotronHRMSNormGated
+    if getattr(norm_cls.forward, _FUSED_FORWARD_ATTR, False):
+        return
+    original_forward = norm_cls.forward
+
+    @functools.wraps(original_forward)
+    def forward(self, hidden_states, gate=None):
+        if is_grouped_gated_rmsnorm_supported(hidden_states, gate, self.weight, self.group_size):
+            return grouped_gated_rmsnorm(hidden_states, gate, self.weight, self.group_size, self.variance_epsilon)
+        return original_forward(self, hidden_states, gate)
+
+    setattr(forward, _FUSED_FORWARD_ATTR, True)
+    patch_layer_forward(norm_cls, forward)
+
+
+def _patch_mlp_relu2() -> None:
+    """Fused ``relu2`` for ``NemotronHMLP`` (shared expert and dense MLP blocks) on CUDA."""
+    mlp_cls = nemotron_modeling.NemotronHMLP
+    if getattr(mlp_cls.forward, _FUSED_FORWARD_ATTR, False):
+        return
+    original_forward = mlp_cls.forward
+
+    @functools.wraps(original_forward)
+    def forward(self, x):
+        use_relu2 = getattr(self, _IS_RELU2_ATTR, None)
+        if use_relu2 is None:
+            use_relu2 = is_relu2_activation(getattr(self, "act_fn", None))
+            setattr(self, _IS_RELU2_ATTR, use_relu2)
+        if use_relu2 and x.is_cuda and uses_fused_relu2_kernel():
+            return self.down_proj(fused_relu2(self.up_proj(x)))
+        return original_forward(self, x)
+
+    setattr(forward, _FUSED_FORWARD_ATTR, True)
+    patch_layer_forward(mlp_cls, forward)
+
+
+def _warm_nemotron_h_kernels(model: nn.Module) -> None:
+    """Compile Mamba-2 SSD, grouped gated RMSNorm and ``relu2`` Triton kernels for every CUDA layout ``model`` holds.
+    Rank-local, no collective."""
+    if not torch.cuda.is_available():
+        return
+    mixer_cls = nemotron_modeling.NemotronHMamba2Mixer
+    norm_cls = nemotron_modeling.NemotronHRMSNormGated
+    mlp_cls = nemotron_modeling.NemotronHMLP
+
+    ssd_layouts: set[tuple] = set()
+    norm_layouts: set[tuple] = set()
+    relu2_layouts: set[tuple] = set()
+
+    bf16_ok = torch.cuda.is_bf16_supported()
+    for module in model.modules():
+        if isinstance(module, mixer_cls) and uses_mamba2_ssd_kernel():
+            dev = module.conv1d.weight.device
+            dtype = module.conv1d.weight.dtype
+            if dev.type == "cuda" and dtype in _WARM_DTYPES:
+                dims = (module.num_heads, module.head_dim, module.n_groups, module.ssm_state_size, module.chunk_size)
+                ssd_layouts.add((dev, dtype, *dims))
+                if dtype == torch.float32 and bf16_ok:
+                    ssd_layouts.add((dev, torch.bfloat16, *dims))
+        elif isinstance(module, norm_cls) and uses_grouped_gated_rmsnorm_kernel():
+            dev = module.weight.device
+            w_dtype = module.weight.dtype
+            if dev.type == "cuda" and w_dtype in _WARM_DTYPES:
+                norm_dims = (module.weight.shape[0], module.group_size, module.variance_epsilon)
+                norm_layouts.add((dev, w_dtype, w_dtype, *norm_dims))
+                if w_dtype == torch.float32 and bf16_ok:
+                    norm_layouts.add((dev, torch.bfloat16, w_dtype, *norm_dims))
+                    norm_layouts.add((dev, torch.bfloat16, torch.bfloat16, *norm_dims))
+        elif isinstance(module, mlp_cls) and uses_fused_relu2_kernel():
+            dev = module.up_proj.weight.device
+            dtype = module.up_proj.weight.dtype
+            if dev.type == "cuda" and dtype in _WARM_DTYPES and is_relu2_activation(getattr(module, "act_fn", None)):
+                relu2_layouts.add((dev, dtype))
+                if dtype == torch.float32 and bf16_ok:
+                    relu2_layouts.add((dev, torch.bfloat16))
+
+    for layout in sorted(ssd_layouts, key=str):
+        warm_mamba2_ssd_kernels(*layout)
+    for layout in sorted(norm_layouts, key=str):
+        warm_grouped_gated_rmsnorm_kernels(*layout)
+    for device, dtype in sorted(relu2_layouts, key=str):
+        warm_relu2_kernels(device, dtype)
+
+
 def _composite_output_embeddings(self) -> nn.Module:
     return self.language_model.get_output_embeddings()
 
@@ -313,16 +451,23 @@ def apply_nemotron_h_patches() -> None:
     verify_upstream_parameters(
         mixer_cls.forward, ("self", "hidden_states", "cache", "attention_mask", "kwargs"), patch
     )
+    verify_upstream_parameters(
+        nemotron_modeling.NemotronHRMSNormGated.forward, ("self", "hidden_states", "gate"), patch
+    )
+    verify_upstream_parameters(nemotron_modeling.NemotronHMLP.forward, ("self", "x"), patch)
     verify_upstream_parameters(radio_modeling.RadioLayerScale.__init__, ("self", "config"), patch)
     peft_mamba_check = _require_peft_mamba_target_check()
     verify_upstream_parameters(peft_mamba_check, ("peft_config", "model", "target_name"), patch)
     nemotron_modeling.mamba2_chunk_scan = _document_chunk_scan
     nemotron_modeling.mamba2_split_conv1d_scan_combined = _no_fused_scan
     _patch_mamba_mixer()
+    _patch_gated_rms_norm()
+    _patch_mlp_relu2()
     _patch_radio_layer_scale()
     _patch_peft_mamba_target_check(peft_mamba_check)
+    register_kernel_warmup(_warm_nemotron_h_kernels)
     if is_global_main_process():
         logger.info(
-            "Patched Nemotron-H's Mamba scan per group and document, its time-step limit, Radio's lambda1, and PEFT's "
-            "Mamba target check to admit out_proj"
+            "Patched Nemotron-H's Mamba scan (Triton SSD on CUDA), grouped gated RMSNorm, relu2 MLP, time-step limit, "
+            "Radio's lambda1, and PEFT's Mamba target check to admit out_proj"
         )

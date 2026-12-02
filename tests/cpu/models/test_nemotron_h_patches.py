@@ -21,9 +21,13 @@ from transformers.models.radio.configuration_radio import RadioConfig
 from halo.checkpoint.tools import adapter_merge
 from halo.data.collators.collator_rules import reject_multi_document_rows
 from halo.data.collators.factory import select_data_collator
+from halo.kernels.grouped_gated_rmsnorm import is_grouped_gated_rmsnorm_supported
+from halo.kernels.mamba2_ssd import is_mamba2_ssd_supported
+from halo.kernels.relu2 import fused_relu2, is_relu2_activation
 from halo.model_loading.checkpoint_coverage import from_pretrained_verified
 from halo.model_loading.lazy_safetensors.materialization import init_checkpoint_absent_modules
 from halo.model_loading.model_preparation import apply_family_patches, auto_load_model
+from halo.models import kernel_warmups
 from halo.models.attention.tree import resolve_tree_plan_options
 from halo.models.families import nemotron_h
 from halo.models.families.nemotron_h import apply_nemotron_h_patches
@@ -36,6 +40,8 @@ from tests.common.tiny_models import TINY_MOE_VLM_FAMILIES, tiny_family_model, w
 _SEED = 1234
 _COMPOSITE = TINY_MOE_VLM_FAMILIES["nemotron_h_omni"]
 _MIXER = nemotron_modeling.NemotronHMamba2Mixer
+_NORM_GATED = nemotron_modeling.NemotronHRMSNormGated
+_MLP = nemotron_modeling.NemotronHMLP
 _SCALE = radio_modeling.RadioLayerScale
 # The module's attributes as a fresh process holds them; workers collect before any test runs a patch.
 _STOCK_ATTRIBUTES = {
@@ -43,6 +49,8 @@ _STOCK_ATTRIBUTES = {
     (nemotron_modeling, "mamba2_split_conv1d_scan_combined"): nemotron_modeling.mamba2_split_conv1d_scan_combined,
     (_MIXER, "__init__"): _MIXER.__init__,
     (_MIXER, "forward"): _MIXER.forward,
+    (_NORM_GATED, "forward"): _NORM_GATED.forward,
+    (_MLP, "forward"): _MLP.forward,
     (_SCALE, "__init__"): _SCALE.__init__,
     (peft_tuners_utils, "_check_lora_target_modules_mamba"): peft_tuners_utils._check_lora_target_modules_mamba,
 }
@@ -580,10 +588,20 @@ def test_a_training_step_leaves_the_layer_scale_alone(patched):
         (nemotron_modeling, "mamba2_chunk_scan"),
         (_MIXER, "__init__"),
         (_MIXER, "forward"),
+        (_NORM_GATED, "forward"),
+        (_MLP, "forward"),
         (_SCALE, "__init__"),
         (peft_tuners_utils, "_check_lora_target_modules_mamba"),
     ],
-    ids=["chunk_scan", "mixer_init", "mixer_forward", "layer_scale_init", "peft_mamba_check"],
+    ids=[
+        "chunk_scan",
+        "mixer_init",
+        "mixer_forward",
+        "norm_gated_forward",
+        "mlp_forward",
+        "layer_scale_init",
+        "peft_mamba_check",
+    ],
 )
 def test_a_moved_upstream_signature_refuses_every_patch(stock, monkeypatch, owner_name):
     owner, name = owner_name
@@ -609,14 +627,44 @@ def test_a_peft_release_without_the_mamba_target_check_refuses_every_patch(stock
 
 def test_the_patches_apply_once(stock):
     apply_nemotron_h_patches()
-    patched = (_MIXER.forward, _MIXER.__init__, _SCALE.__init__, peft_tuners_utils._check_lora_target_modules_mamba)
+    patched = (
+        _MIXER.forward,
+        _MIXER.__init__,
+        _NORM_GATED.forward,
+        _MLP.forward,
+        _SCALE.__init__,
+        peft_tuners_utils._check_lora_target_modules_mamba,
+    )
     apply_nemotron_h_patches()
     assert (
         _MIXER.forward,
         _MIXER.__init__,
+        _NORM_GATED.forward,
+        _MLP.forward,
         _SCALE.__init__,
         peft_tuners_utils._check_lora_target_modules_mamba,
     ) == patched
+
+
+def test_fused_kernel_gates_and_warmup_registration(patched, monkeypatch):
+    assert nemotron_h._warm_nemotron_h_kernels in kernel_warmups._warmups
+    inputs = _scan_inputs(1, 16)
+    args = _scan_arguments()
+    assert not is_mamba2_ssd_supported(inputs["hidden_states"], inputs["dt"], args["A"], inputs["B"], inputs["C"], 8)
+    x = torch.randn(2, 16, requires_grad=True)
+    w = torch.ones(16)
+    assert not is_grouped_gated_rmsnorm_supported(x, x, w, 8)
+    assert is_relu2_activation(nemotron_modeling.ACT2FN["relu2"])
+    assert not is_relu2_activation(nemotron_modeling.ACT2FN["silu"])
+    assert not is_relu2_activation(torch.nn.functional.relu)
+    out = fused_relu2(x)
+    expected = torch.nn.functional.relu(x).pow(2)
+    assert torch.equal(out, expected)
+    (grad_fused,) = torch.autograd.grad(out.sum(), x, retain_graph=True)
+    (grad_expected,) = torch.autograd.grad(expected.sum(), x)
+    assert torch.equal(grad_fused, grad_expected)
+    monkeypatch.setenv("HALO_FUSED_RELU2", "0")
+    assert torch.equal(fused_relu2(x), expected)
 
 
 @pytest.mark.parametrize(
