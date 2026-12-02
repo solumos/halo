@@ -30,7 +30,6 @@ def _rms_norm_fwd_1d_kernel(
     hidden,
     eps,
     BLOCK_H: tl.constexpr,
-    HAS_WEIGHT: tl.constexpr,
     LLAMA_CAST: tl.constexpr,
     OFFSET_ONE: tl.constexpr,
 ):
@@ -43,17 +42,14 @@ def _rms_norm_fwd_1d_kernel(
     rstd = tl.math.rsqrt(tl.sum(x * x, axis=0) / hidden + eps)
     tl.store(rstd_ptr + row, rstd)
     normed = x * rstd
-    if HAS_WEIGHT:
-        w = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
-        if OFFSET_ONE:
-            w = w + 1.0
-        if LLAMA_CAST:
-            normed_cast = normed.to(x_raw.dtype)
-            y = (normed_cast.to(tl.float32) * w).to(y_ptr.dtype.element_ty)
-        else:
-            y = (normed * w).to(x_raw.dtype)
+    w = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+    if OFFSET_ONE:
+        w = w + 1.0
+    if LLAMA_CAST:
+        normed_cast = normed.to(x_raw.dtype)
+        y = (normed_cast.to(tl.float32) * w).to(y_ptr.dtype.element_ty)
     else:
-        y = normed.to(x_raw.dtype)
+        y = (normed * w).to(x_raw.dtype)
     tl.store(y_ptr + row * hidden + cols, y, mask=mask)
 
 
@@ -69,7 +65,6 @@ def _rms_norm_fwd_2d_kernel(
     eps,
     BLOCK_M: tl.constexpr,
     BLOCK_H: tl.constexpr,
-    HAS_WEIGHT: tl.constexpr,
     LLAMA_CAST: tl.constexpr,
     OFFSET_ONE: tl.constexpr,
 ):
@@ -85,17 +80,14 @@ def _rms_norm_fwd_2d_kernel(
     rstd = tl.math.rsqrt(tl.sum(x * x, axis=1) / hidden + eps)
     tl.store(rstd_ptr + rows, rstd, mask=row_mask)
     normed = x * rstd[:, None]
-    if HAS_WEIGHT:
-        w = tl.load(w_ptr + cols, mask=col_mask, other=0.0).to(tl.float32)
-        if OFFSET_ONE:
-            w = w + 1.0
-        if LLAMA_CAST:
-            normed_cast = normed.to(x_raw.dtype)
-            y = (normed_cast.to(tl.float32) * w[None, :]).to(y_ptr.dtype.element_ty)
-        else:
-            y = (normed * w[None, :]).to(x_raw.dtype)
+    w = tl.load(w_ptr + cols, mask=col_mask, other=0.0).to(tl.float32)
+    if OFFSET_ONE:
+        w = w + 1.0
+    if LLAMA_CAST:
+        normed_cast = normed.to(x_raw.dtype)
+        y = (normed_cast.to(tl.float32) * w[None, :]).to(y_ptr.dtype.element_ty)
     else:
-        y = normed.to(x_raw.dtype)
+        y = (normed * w[None, :]).to(x_raw.dtype)
     tl.store(y_ptr + rows[:, None] * hidden + cols[None, :], y, mask=mask)
 
 
@@ -113,7 +105,6 @@ def _rms_norm_bwd_1d_kernel(
     hidden,
     rows_per_cta,
     BLOCK_H: tl.constexpr,
-    HAS_WEIGHT: tl.constexpr,
     LLAMA_CAST: tl.constexpr,
     OFFSET_ONE: tl.constexpr,
     COMPUTE_DX: tl.constexpr,
@@ -123,10 +114,9 @@ def _rms_norm_bwd_1d_kernel(
     pid = tl.program_id(0).to(tl.int64)
     cols = tl.arange(0, BLOCK_H)
     col_mask = cols < hidden
-    if HAS_WEIGHT:
-        w = tl.load(w_ptr + cols, mask=col_mask, other=0.0).to(tl.float32)
-        if OFFSET_ONE:
-            w = w + 1.0
+    w = tl.load(w_ptr + cols, mask=col_mask, other=0.0).to(tl.float32)
+    if OFFSET_ONE:
+        w = w + 1.0
     dw_acc = tl.zeros([BLOCK_H], dtype=tl.float32)
     start_row = pid * rows_per_cta
     end_row = tl.minimum(start_row + rows_per_cta, n_rows)
@@ -140,7 +130,7 @@ def _rms_norm_bwd_1d_kernel(
             normed = (x * rstd).to(x_raw.dtype).to(tl.float32) if LLAMA_CAST else (x * rstd)
             dw_acc += dy * normed
         if COMPUTE_DX:
-            m = dy * w if HAS_WEIGHT else dy
+            m = dy * w
             dot = tl.sum(m * x, axis=0)
             dx = rstd * (m - x * (rstd * rstd * dot / hidden))
             tl.store(dx_ptr + row * hidden + cols, dx.to(x_raw.dtype), mask=col_mask)
@@ -163,7 +153,6 @@ def _rms_norm_bwd_2d_kernel(
     rows_per_cta,
     BLOCK_M: tl.constexpr,
     BLOCK_H: tl.constexpr,
-    HAS_WEIGHT: tl.constexpr,
     LLAMA_CAST: tl.constexpr,
     OFFSET_ONE: tl.constexpr,
     COMPUTE_DX: tl.constexpr,
@@ -173,10 +162,9 @@ def _rms_norm_bwd_2d_kernel(
     pid = tl.program_id(0).to(tl.int64)
     cols = tl.arange(0, BLOCK_H)
     col_mask = cols < hidden
-    if HAS_WEIGHT:
-        w = tl.load(w_ptr + cols, mask=col_mask, other=0.0).to(tl.float32)
-        if OFFSET_ONE:
-            w = w + 1.0
+    w = tl.load(w_ptr + cols, mask=col_mask, other=0.0).to(tl.float32)
+    if OFFSET_ONE:
+        w = w + 1.0
     dw_acc = tl.zeros([BLOCK_H], dtype=tl.float32)
     start_row = pid * rows_per_cta
     end_row = tl.minimum(start_row + rows_per_cta, n_rows)
@@ -193,7 +181,7 @@ def _rms_norm_bwd_2d_kernel(
             normed = (x * rstd[:, None]).to(x_raw.dtype).to(tl.float32) if LLAMA_CAST else (x * rstd[:, None])
             dw_acc += tl.sum(dy * normed, axis=0)
         if COMPUTE_DX:
-            m = dy * w[None, :] if HAS_WEIGHT else dy
+            m = dy * w[None, :]
             dot = tl.sum(m * x, axis=1)
             dx = rstd[:, None] * (m - x * (rstd * rstd * dot / hidden)[:, None])
             tl.store(dx_ptr + rows[:, None] * hidden + cols[None, :], dx.to(x_raw.dtype), mask=mask)
@@ -275,38 +263,34 @@ def _launch_shape(hidden: int) -> tuple[int, int, int]:
 class _FusedRMSNorm(torch.autograd.Function):
     @staticmethod
     def forward(
-        ctx, x: torch.Tensor, weight: torch.Tensor | None, eps: float, llama_cast: bool, offset_one: bool
+        ctx, x: torch.Tensor, weight: torch.Tensor, eps: float, llama_cast: bool, offset_one: bool
     ) -> torch.Tensor:
         shape = x.shape
         hidden = shape[-1]
         x2d, x_row_stride = _as_strided_2d(x)
-        has_weight = weight is not None
-        w = (weight if weight.is_contiguous() else weight.contiguous()) if has_weight else None
+        w = weight if weight.is_contiguous() else weight.contiguous()
         n_rows = x2d.shape[0]
-        out_dtype = torch.promote_types(x2d.dtype, w.dtype) if (has_weight and llama_cast) else x2d.dtype
+        out_dtype = torch.promote_types(x2d.dtype, w.dtype) if llama_cast else x2d.dtype
         if n_rows == 0 or hidden == 0:
             ctx.save_for_backward(x2d, w, x2d.new_empty((0,), dtype=torch.float32))
             ctx.x_row_stride = x_row_stride
-            ctx.has_weight = has_weight
             ctx.llama_cast = llama_cast
             ctx.offset_one = offset_one
             return x2d.new_empty(shape, dtype=out_dtype)
 
         y = torch.empty((n_rows, hidden), device=x2d.device, dtype=out_dtype)
         rstd = torch.empty((n_rows,), device=x2d.device, dtype=torch.float32)
-        w_ptr = w if has_weight else x2d
         block_m, block_h, num_warps = _launch_shape(hidden)
         if block_m == 1:
             _rms_norm_fwd_1d_kernel[(n_rows,)](
                 x2d,
-                w_ptr,
+                w,
                 y,
                 rstd,
                 x_row_stride,
                 hidden,
                 eps,
                 BLOCK_H=block_h,
-                HAS_WEIGHT=has_weight,
                 LLAMA_CAST=llama_cast,
                 OFFSET_ONE=offset_one,
                 num_warps=num_warps,
@@ -314,7 +298,7 @@ class _FusedRMSNorm(torch.autograd.Function):
         else:
             _rms_norm_fwd_2d_kernel[(triton.cdiv(n_rows, block_m),)](
                 x2d,
-                w_ptr,
+                w,
                 y,
                 rstd,
                 n_rows,
@@ -323,14 +307,12 @@ class _FusedRMSNorm(torch.autograd.Function):
                 eps,
                 BLOCK_M=block_m,
                 BLOCK_H=block_h,
-                HAS_WEIGHT=has_weight,
                 LLAMA_CAST=llama_cast,
                 OFFSET_ONE=offset_one,
                 num_warps=num_warps,
             )
         ctx.save_for_backward(x2d, w, rstd)
         ctx.x_row_stride = x_row_stride
-        ctx.has_weight = has_weight
         ctx.llama_cast = llama_cast
         ctx.offset_one = offset_one
         return y.view(shape)
@@ -338,9 +320,7 @@ class _FusedRMSNorm(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_out: torch.Tensor):
         x2d, w, rstd = ctx.saved_tensors
-        has_weight = ctx.has_weight
-        compute_dx = ctx.needs_input_grad[0]
-        compute_dw = has_weight and ctx.needs_input_grad[1]
+        compute_dx, compute_dw = ctx.needs_input_grad[0], ctx.needs_input_grad[1]
         n_rows, hidden = x2d.shape
         if n_rows == 0 or hidden == 0 or not (compute_dx or compute_dw):
             dx = torch.zeros(grad_out.shape, device=x2d.device, dtype=x2d.dtype) if compute_dx else None
@@ -349,7 +329,6 @@ class _FusedRMSNorm(torch.autograd.Function):
 
         dy2d, dy_row_stride = _as_strided_2d(grad_out)
         x_row_stride = ctx.x_row_stride
-        w_ptr = w if has_weight else x2d
         block_m, block_h, num_warps = _launch_shape(hidden)
         if not compute_dw:
             rows_per_cta = block_m
@@ -366,7 +345,7 @@ class _FusedRMSNorm(torch.autograd.Function):
             _rms_norm_bwd_1d_kernel[(n_ctas,)](
                 dy2d,
                 x2d,
-                w_ptr,
+                w,
                 rstd,
                 dx,
                 dw_part,
@@ -376,7 +355,6 @@ class _FusedRMSNorm(torch.autograd.Function):
                 hidden,
                 rows_per_cta,
                 BLOCK_H=block_h,
-                HAS_WEIGHT=has_weight,
                 LLAMA_CAST=ctx.llama_cast,
                 OFFSET_ONE=ctx.offset_one,
                 COMPUTE_DX=compute_dx,
@@ -387,7 +365,7 @@ class _FusedRMSNorm(torch.autograd.Function):
             _rms_norm_bwd_2d_kernel[(n_ctas,)](
                 dy2d,
                 x2d,
-                w_ptr,
+                w,
                 rstd,
                 dx,
                 dw_part,
@@ -398,7 +376,6 @@ class _FusedRMSNorm(torch.autograd.Function):
                 rows_per_cta,
                 BLOCK_M=block_m,
                 BLOCK_H=block_h,
-                HAS_WEIGHT=has_weight,
                 LLAMA_CAST=ctx.llama_cast,
                 OFFSET_ONE=ctx.offset_one,
                 COMPUTE_DX=compute_dx,
@@ -430,28 +407,27 @@ def is_narrow_rms_norm(hidden_states: torch.Tensor) -> bool:
     return 0 < hidden <= _NARROW_512_MAX and (hidden_states.numel() // hidden) >= _NARROW_MIN_ROWS
 
 
-def supports_fused_rms_norm(hidden_states: torch.Tensor, weight: torch.Tensor | None) -> bool:
-    """Plain CUDA tensors within the single-block hidden width ceiling (``weight=None`` for weightless norms)."""
-    if not (
+def supports_fused_rms_norm(hidden_states: torch.Tensor, weight: torch.Tensor) -> bool:
+    """Plain CUDA tensors within the single-block hidden width ceiling."""
+    return (
         hidden_states.is_cuda
+        and weight.is_cuda
         and type(hidden_states) is torch.Tensor
+        and type(weight) in (torch.Tensor, torch.nn.Parameter)
         and hidden_states.dtype in _TRITON_DTYPES
+        and weight.dtype in _TRITON_DTYPES
         and 0 < hidden_states.shape[-1] <= _MAX_FUSED_HIDDEN
-    ):
-        return False
-    if weight is None:
-        return True
-    return weight.is_cuda and type(weight) in (torch.Tensor, torch.nn.Parameter) and weight.dtype in _TRITON_DTYPES
+    )
 
 
 def fused_rms_norm(
     hidden_states: torch.Tensor,
-    weight: torch.Tensor | None,
+    weight: torch.Tensor,
     eps: float,
     *,
     casting_mode: str,
     offset: float = 0.0,
 ) -> torch.Tensor:
     """Single-pass Triton RMSNorm matching ``native_rms_norm_forward`` under ``casting_mode`` (``'llama'`` or
-    ``'gemma'``) and ``offset`` (``0.0`` or ``1.0``); ``weight=None`` runs weightless RMSNorm."""
+    ``'gemma'``) and ``offset`` (``0.0`` or ``1.0``)."""
     return _FusedRMSNorm.apply(hidden_states, weight, eps, casting_mode == "llama", offset == 1.0)

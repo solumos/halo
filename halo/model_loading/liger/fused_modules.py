@@ -106,8 +106,6 @@ class _FusedLigerRMSNormDispatch:
                 and offset == 0.0
                 and weight.dtype == hidden_states.dtype
                 and not is_narrow_rms_norm(hidden_states)
-                and hidden_states.is_contiguous()
-                and weight.requires_grad
             ):
                 return torch.nn.functional.rms_norm(hidden_states, (hidden_states.shape[-1],), weight, eps)
             return fused_rms_norm(hidden_states, weight, eps, casting_mode=casting_mode, offset=offset)
@@ -121,27 +119,16 @@ def patch_liger_rms_norm() -> None:
 
 
 def native_rms_norm_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-    """``x * rsqrt(mean(x²) + eps) * w`` through torch's fused kernel (same-dtype wide gemma / wide contiguous
-    weightless) or our single-pass Triton kernel (llama mode, mixed-dtype / frozen-weight / non-contiguous gemma,
-    and narrow multi-row weighted or weightless QK/V-norms)."""
+    """``x * rsqrt(mean(x²) + eps) * w`` through torch's fused kernel (same-dtype wide gemma / weightless) or our
+    single-pass Triton kernel (llama mode, mixed-dtype gemma, and narrow multi-row gemma QK-norms)."""
     weight = self.weight if getattr(self, "with_scale", True) else None
     shape, eps = (hidden_states.shape[-1],), _norm_epsilon(self)
-    if weight is None:
-        if (is_narrow_rms_norm(hidden_states) or not hidden_states.is_contiguous()) and supports_fused_rms_norm(
-            hidden_states, None
-        ):
-            return fused_rms_norm(hidden_states, None, eps, casting_mode="gemma")
-        return torch.nn.functional.rms_norm(hidden_states, shape, None, eps)
     if self.native_rms_casting_mode == "llama":
-        if supports_fused_rms_norm(hidden_states, weight):
+        if weight is not None and supports_fused_rms_norm(hidden_states, weight):
             return fused_rms_norm(hidden_states, weight, eps, casting_mode="llama")
-        return weight * torch.nn.functional.rms_norm(hidden_states, shape, None, eps)
-    if (
-        weight.dtype != hidden_states.dtype
-        or is_narrow_rms_norm(hidden_states)
-        or not hidden_states.is_contiguous()
-        or not weight.requires_grad
-    ):
+        normed = torch.nn.functional.rms_norm(hidden_states, shape, None, eps)
+        return normed if weight is None else weight * normed
+    if weight is not None and (weight.dtype != hidden_states.dtype or is_narrow_rms_norm(hidden_states)):
         if supports_fused_rms_norm(hidden_states, weight):
             return fused_rms_norm(hidden_states, weight, eps, casting_mode="gemma")
         if weight.dtype != hidden_states.dtype:
