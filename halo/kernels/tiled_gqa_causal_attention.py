@@ -102,7 +102,11 @@ def _causal_softmax_fwd_kernel(
             s = tl.where(valid, s, -float("inf"))
             block_max = tl.max(s, axis=0)
             new_max = tl.maximum(m_i, block_max)
-            d_i = tl.where(d_i == 0.0, 0.0, d_i * tl.exp(m_i - new_max)) + tl.sum(tl.exp(s - new_max), axis=0)
+            # An all-masked K block (earlier packed document) leaves new_max == -inf; avoid (-inf) - (-inf) = NaN.
+            safe_max = tl.where(new_max > -float("inf"), new_max, 0.0)
+            d_i = tl.where(d_i == 0.0, 0.0, d_i * tl.exp(m_i - safe_max)) + tl.sum(
+                tl.where(valid, tl.exp(s - safe_max), 0.0), axis=0
+            )
             m_i = new_max
 
     lse = m_i + tl.log(d_i)
