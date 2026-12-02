@@ -47,6 +47,17 @@ def flatten_packed_batch(batch: dict[str, Any], real_lengths: list[int]) -> dict
     Each pad would be its own length-1 segment (a final partial pack contributes tens of thousands), and dropping them
     changes no trained value."""
     rows, cols = batch["input_ids"].shape
+    if all(n == cols for n in real_lengths):
+        return {
+            k: v.reshape(1, -1) if isinstance(v, torch.Tensor) and v.ndim == 2 and v.shape == (rows, cols) else v
+            for k, v in batch.items()
+        }
+    if rows == 1:
+        end = real_lengths[0]
+        return {
+            k: v[:, :end] if isinstance(v, torch.Tensor) and v.ndim == 2 and v.shape == (rows, cols) else v
+            for k, v in batch.items()
+        }
     keep = torch.cat([torch.arange(n, dtype=torch.long) + i * cols for i, n in enumerate(real_lengths)])
     # ndim == 2 exactly: the gather indexes with token strides, so [B, L, X] would be misindexed.
     return {
@@ -58,18 +69,20 @@ def flatten_packed_batch(batch: dict[str, Any], real_lengths: list[int]) -> dict
 def _packed_position_ids(input_ids: torch.Tensor, examples: list[Any]) -> torch.Tensor:
     """Restart at 0 at each document of a row's ``seq_lengths``; a row without them is one document over its width."""
     seq_len = input_ids.shape[1]
+    arange = torch.arange(seq_len, dtype=input_ids.dtype)
     position_ids = torch.zeros_like(input_ids)
     for i, example in enumerate(examples):
         seq_lengths = example.get("seq_lengths") if isinstance(example, dict) else None
         if not isinstance(seq_lengths, list):
-            position_ids[i] = torch.arange(seq_len)
+            position_ids[i] = arange
             continue
         offset = 0
         for length in seq_lengths:
-            position_ids[i, offset : offset + length] = torch.arange(length)
+            position_ids[i, offset : offset + length] = arange[:length]
             offset += length
         # The kept-rows (PP) path ships this tail to the kernels, so it must be chunked.
-        position_ids[i, offset:] = pad_tail_positions(seq_len - offset)
+        if offset < seq_len:
+            position_ids[i, offset:] = pad_tail_positions(seq_len - offset)
     return position_ids
 
 
@@ -285,33 +298,73 @@ class DataCollatorWithFlattening(DefaultDataCollator):
 
     def __call__(self, features: list[dict[str, Any]]) -> dict[str, Any]:
         is_labels_provided = "labels" in features[0]
+        custom_labels = type(self)._sample_labels is not DataCollatorWithFlattening._sample_labels
+        lengths = [len(sample["input_ids"]) for sample in features]
+        total = sum(lengths)
+        max_len = max(lengths, default=0)
 
-        batch = {"input_ids": [], "labels": [], "position_ids": []}
+        input_ids_out = torch.empty((1, total), dtype=torch.int64)
+        labels_out = torch.empty((1, total), dtype=torch.int64)
+        position_ids_out = torch.empty((1, total), dtype=torch.int64)
+        arange = torch.arange(max_len, dtype=torch.int64)
+        cu = [0]
+        offset = 0
 
-        for sample in features:
-            input_ids = sample["input_ids"]
-            if isinstance(input_ids, torch.Tensor):
-                input_ids = input_ids.tolist()
-
-            batch["input_ids"] += input_ids
-
-            if is_labels_provided:
-                labels = sample["labels"]
-                if isinstance(labels, torch.Tensor):
-                    labels = labels.tolist()
+        for sample, length in zip(features, lengths, strict=True):
+            raw_ids = sample["input_ids"]
+            if custom_labels:
+                ids_list = raw_ids.tolist() if isinstance(raw_ids, torch.Tensor) else raw_ids
+                if is_labels_provided:
+                    raw_labels = sample["labels"]
+                    lbl_list = raw_labels.tolist() if isinstance(raw_labels, torch.Tensor) else raw_labels
+                else:
+                    lbl_list = ids_list.copy()
+                lbl_list = self._sample_labels(lbl_list, ids_list)
+                ids_t = raw_ids if isinstance(raw_ids, torch.Tensor) else torch.as_tensor(ids_list, dtype=torch.int64)
+                lbl_t = torch.as_tensor(lbl_list, dtype=torch.int64)
             else:
-                labels = input_ids.copy()
+                ids_t = raw_ids if isinstance(raw_ids, torch.Tensor) else torch.as_tensor(raw_ids, dtype=torch.int64)
+                if is_labels_provided:
+                    raw_labels = sample["labels"]
+                    lbl_t = (
+                        raw_labels
+                        if isinstance(raw_labels, torch.Tensor)
+                        else torch.as_tensor(raw_labels, dtype=torch.int64)
+                    )
+                else:
+                    lbl_t = ids_t
 
-            labels = self._sample_labels(labels, input_ids)
+            end = offset + length
+            if length > 0:
+                input_ids_out[0, offset:end] = ids_t
+                # A flattened row has no preceding token for the first label, and the shift would read across documents.
+                labels_out[0, offset] = LABEL_IGNORE_INDEX
+                if length > 1:
+                    labels_out[0, offset + 1 : end] = lbl_t[1:]
+                position_ids_out[0, offset:end] = arange[:length]
+                offset = end
+                cu.append(offset)
 
-            # A flattened row has no preceding token for the first label, and the shift would read across documents.
-            batch["labels"] += [LABEL_IGNORE_INDEX] + labels[1:]
-
-            batch["position_ids"] += list(range(len(input_ids)))
-
-        batch = {key: torch.tensor([value], dtype=torch.int64) for key, value in batch.items()}
-        markers = SegmentMarkers(seq_idx=self.return_seq_idx, cu_seq_lens=True)
-        batch.update(segment_marker_kwargs(batch["position_ids"], markers))
+        cu_seq_lens = torch.tensor(cu, dtype=torch.int32)
+        batch: dict[str, Any] = {
+            "input_ids": input_ids_out,
+            "labels": labels_out,
+            "position_ids": position_ids_out,
+            "cu_seq_lens_q": cu_seq_lens,
+            "cu_seq_lens_k": cu_seq_lens,
+            "max_length_q": max_len,
+            "max_length_k": max_len,
+        }
+        if self.return_seq_idx:
+            seq_idx = torch.empty((1, total), dtype=torch.int32)
+            pos = 0
+            doc_id = 0
+            for length in lengths:
+                if length > 0:
+                    seq_idx[0, pos : pos + length] = doc_id
+                    pos += length
+                    doc_id += 1
+            batch["seq_idx"] = seq_idx
         return batch
 
     def _sample_labels(self, labels: list[int], input_ids: list[int]) -> list[int]:
