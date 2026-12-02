@@ -247,7 +247,7 @@ def test_bias_without_routing_metadata_raises():
 
 @pytest.mark.parametrize("target", _TARGETS, ids=lambda t: f"sm_{t.arch}")
 def test_new_triton_kernels_compile_offline(target):
-    """Offline PTX compilation guards against architecture-specific Triton lowering bugs on Hopper and Blackwell."""
+    """Offline compilation guards against architecture-specific Triton lowering bugs on Hopper and Blackwell."""
     common_glu = {
         "ACTIVATION": fused_glu._CLAMPED_SILU,
         "CLAMP_ACTIVATED": False,
@@ -256,56 +256,71 @@ def test_new_triton_kernels_compile_offline(target):
         "BLOCK_M": 512,
         "ROWS": 8,
     }
-    sources = [
-        ASTSource(
+    cases = (
+        (
             moe_permute._segmented_sum_offs_kernel,
-            signature={
-                "grad_ptr": "*bf16",
-                "offs_ptr": "*i32",
-                "out_ptr": "*bf16",
-                "n_rows": "i32",
-                "width": "i32",
-            },
-            constexprs={"BLOCK_W": 128, "ROWS": 16},
+            {"grad_ptr": "*bf16", "offs_ptr": "*i32", "out_ptr": "*bf16"},
+            {"BLOCK_W": 128, "ROWS": 16},
         ),
-        ASTSource(
+        (
             fused_glu._glu_interleaved_fwd_kernel,
-            signature={
+            {
                 "gate_up_ptr": "*bf16",
                 "bias_ptr": "*bf16",
                 "eids_ptr": "*i64",
                 "out_ptr": "*bf16",
-                "n_rows": "i32",
-                "width": "i32",
-                "stride_gu": "i32",
-                "stride_bias": "i32",
                 "alpha": "fp32",
                 "limit": "fp32",
             },
-            constexprs=common_glu,
+            common_glu,
         ),
-        ASTSource(
+        (
             fused_glu._glu_interleaved_bwd_kernel,
-            signature={
+            {
                 "gate_up_ptr": "*bf16",
                 "bias_ptr": "*bf16",
                 "eids_ptr": "*i64",
                 "dout_ptr": "*bf16",
                 "dgate_up_ptr": "*bf16",
-                "n_rows": "i32",
-                "width": "i32",
-                "stride_gu": "i32",
-                "stride_bias": "i32",
-                "stride_dgu": "i32",
                 "alpha": "fp32",
                 "limit": "fp32",
             },
-            constexprs=common_glu,
+            common_glu,
         ),
-    ]
-    for source in sources:
-        compiled = triton.compile(source, target=target)
-        assert compiled.asm.get("ptx"), f"{source.fn.__name__} emitted no PTX for sm_{target.arch}"
+        (
+            moe_permute._gather_reduce_kernel,
+            {
+                "src_ptr": "*bf16",
+                "weight_ptr": "*bf16",
+                "inv_map_ptr": "*i64",
+                "bias_ptr": "*bf16",
+                "eids_ptr": "*i64",
+                "out_ptr": "*bf16",
+            },
+            {"TOP_K": 4, "HAS_WEIGHT": True, "HAS_BIAS": True, "BLOCK_H": 1024},
+        ),
+        (
+            moe_permute._weighted_unpermute_bwd_kernel,
+            {
+                "grad_out_ptr": "*bf16",
+                "expert_out_ptr": "*bf16",
+                "weight_ptr": "*bf16",
+                "token_idx_ptr": "*i64",
+                "bias_ptr": "*bf16",
+                "eids_ptr": "*i64",
+                "grad_expert_ptr": "*bf16",
+                "grad_weight_ptr": "*fp32",
+            },
+            {"HAS_BIAS": True, "BLOCK_H": 1024},
+        ),
+    )
+    for kernel, types, constexprs in cases:
+        signature = {name: "constexpr" if name in constexprs else types.get(name, "i32") for name in kernel.arg_names}
+        asm = triton.compile(ASTSource(fn=kernel, signature=signature, constexprs=constexprs), target=target).asm
+        assert f'ttg.target = "cuda:{target.arch}"' in asm["ttgir"], (
+            f"{kernel.__name__} not compiled for sm_{target.arch}"
+        )
+        assert asm.get("ptx"), f"{kernel.__name__} emitted no PTX for sm_{target.arch}"
 
 
 if __name__ == "__main__":
