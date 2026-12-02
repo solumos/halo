@@ -8,7 +8,6 @@ import torch
 import triton
 import triton.language as tl
 from torch.autograd.function import once_differentiable
-from torch.distributed.tensor import DTensor
 
 from halo.env import env_flag
 
@@ -48,11 +47,15 @@ def _as_strided_2d(x: torch.Tensor) -> tuple[torch.Tensor, int] | None:
     return x.as_strided((x.numel() // hidden, hidden), (row_stride, 1)), row_stride
 
 
+def _is_plain_tensor(tensor: torch.Tensor) -> bool:
+    return type(tensor.data) is torch.Tensor and not hasattr(tensor, "_local_tensor")
+
+
 def supports_triton_llama_rms_norm(x: torch.Tensor, weight: torch.Tensor | None) -> bool:
     """Whether ``(x, weight)`` can run on the single-pass Triton Llama-mode RMSNorm kernel."""
     if not uses_triton_llama_rms_norm() or weight is None:
         return False
-    if not x.is_cuda or x.numel() == 0 or isinstance(x, DTensor) or isinstance(weight, DTensor):
+    if not x.is_cuda or x.numel() == 0 or not _is_plain_tensor(x) or not _is_plain_tensor(weight):
         return False
     if x.dtype not in _SUPPORTED_DTYPES or weight.dtype not in _SUPPORTED_DTYPES:
         return False
