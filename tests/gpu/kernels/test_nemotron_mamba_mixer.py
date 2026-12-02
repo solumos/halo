@@ -153,6 +153,22 @@ def test_the_grouped_body_equals_upstreams(device: torch.device, stock_scan) -> 
         results.append((output.detach(), {key: value.grad for key, value in inputs.items()}))
     (upstream, upstream_grads), (ours, grads) = results
     out_err = max_abs_rel_err(ours, upstream)
+    if out_err > _FP32_SCAN:
+        diff = (ours.float() - upstream.float()).abs()
+        flat_i = int(diff.argmax().item())
+        b_i, l_i, h_i, p_i = (
+            flat_i // (ours.shape[1] * ours.shape[2] * ours.shape[3]),
+            (flat_i // (ours.shape[2] * ours.shape[3])) % ours.shape[1],
+            (flat_i // ours.shape[3]) % ours.shape[2],
+            flat_i % ours.shape[3],
+        )
+        c_i = l_i // kwargs["chunk_size"]
+        dt_c = captured["dt"][b_i, c_i * kwargs["chunk_size"] : (c_i + 1) * kwargs["chunk_size"], h_i].float()
+        log(
+            f"  max diff at (b={b_i}, l={l_i} [c={c_i}, q={l_i % kwargs['chunk_size']}], h={h_i}, p={p_i}): "
+            f"ours={ours[b_i, l_i, h_i, p_i].item():.6e} upstream={upstream[b_i, l_i, h_i, p_i].item():.6e} "
+            f"peak={upstream.abs().max().item():.6e} A[h]={A[h_i].item():.3f} dt_sum={dt_c.clamp(min=0).sum().item():.1f}"
+        )
     assert out_err <= _FP32_SCAN, f"out rel err {out_err:.3e} > {_FP32_SCAN}"
     for key, upstream_grad in upstream_grads.items():
         grad_err = fro_rel_err(grads[key], upstream_grad)
