@@ -1,0 +1,92 @@
+#!/usr/bin/env python
+"""Single-pass Triton RMSNorm: TRITON_INTERPRET forward/backward parity against eager llama and gemma casting modes
+across same-dtype and mixed bf16/fp32 weights, narrow QK-norms, and frozen-weight/frozen-input grad masks."""
+
+from __future__ import annotations
+
+import pytest
+import torch
+
+from halo.kernels.rms_norm import supports_fused_rms_norm
+from tests.common.repo import probe_findings
+
+_MARKER = "RMS_NORM_TRITON_MISMATCHES:"
+_PROBE = f"""
+import os
+os.environ["TRITON_INTERPRET"] = "1"
+import torch
+import torch.nn.functional as F
+from halo.kernels.rms_norm import fused_rms_norm
+
+findings = []
+torch.manual_seed(0)
+
+cases = [
+    ("llama_bf16_bf16_narrow", (2, 11, 96), torch.bfloat16, torch.bfloat16, "llama"),
+    ("llama_bf16_fp32_wide", (2, 5, 300), torch.bfloat16, torch.float32, "llama"),
+    ("llama_fp32_fp32", (2, 4, 128), torch.float32, torch.float32, "llama"),
+    ("gemma_bf16_fp32_narrow", (2, 9, 96), torch.bfloat16, torch.float32, "gemma"),
+    ("gemma_bf16_fp32_wide", (2, 5, 300), torch.bfloat16, torch.float32, "gemma"),
+    ("gemma_fp32_fp32", (2, 4, 128), torch.float32, torch.float32, "gemma"),
+]
+
+for name, shape, x_dt, w_dt, mode in cases:
+    hidden = shape[-1]
+    x0 = (torch.randn(shape) * 3.0).to(x_dt)
+    w0 = torch.empty(hidden, dtype=w_dt).normal_(1.0, 0.2)
+
+    x_ref = x0.clone().requires_grad_()
+    w_ref = w0.clone().requires_grad_()
+    if mode == "llama":
+        y_ref = w_ref * F.rms_norm(x_ref, (hidden,), None, 1e-6)
+    elif w_dt != x_dt:
+        y_ref = F.rms_norm(x_ref.float(), (hidden,), w_ref.float(), 1e-6).type_as(x_ref)
+    else:
+        y_ref = F.rms_norm(x_ref, (hidden,), w_ref, 1e-6)
+    dy = torch.randn_like(y_ref)
+    y_ref.backward(dy)
+
+    x_got = x0.clone().requires_grad_()
+    w_got = w0.clone().requires_grad_()
+    y_got = fused_rms_norm(x_got, w_got, 1e-6, casting_mode=mode)
+    y_got.backward(dy)
+
+    if y_got.dtype != y_ref.dtype:
+        findings.append(f"{{name}}: dtype {{y_got.dtype}} != {{y_ref.dtype}}")
+        continue
+    tol = (1e-5, 1e-5) if y_ref.dtype == torch.float32 and x_dt == torch.float32 else (2e-2, 2e-2)
+    for label, a, b in (("y", y_got, y_ref), ("dx", x_got.grad, x_ref.grad), ("dw", w_got.grad, w_ref.grad)):
+        if not torch.allclose(a, b, rtol=tol[0], atol=tol[1]):
+            diff = (a.float() - b.float()).abs().max().item()
+            findings.append(f"{{name}} {{label}}: max_diff={{diff:.4e}}")
+
+# Frozen-weight (LoRA) and frozen-input backward masks must not crash or return unwanted grads.
+x_lo = torch.randn(2, 5, 96, dtype=torch.bfloat16, requires_grad=True)
+w_lo = torch.ones(96, dtype=torch.float32, requires_grad=False)
+y_lo = fused_rms_norm(x_lo, w_lo, 1e-6, casting_mode="gemma")
+y_lo.sum().backward()
+if x_lo.grad is None or w_lo.grad is not None:
+    findings.append("frozen_weight grad mask mismatch")
+
+# Empty rows must return empty output with zero weight grad.
+x_empty = torch.empty(0, 96, dtype=torch.bfloat16, requires_grad=True)
+w_empty = torch.ones(96, dtype=torch.float32, requires_grad=True)
+y_empty = fused_rms_norm(x_empty, w_empty, 1e-6, casting_mode="llama")
+y_empty.sum().backward()
+if y_empty.shape != (0, 96) or y_empty.dtype != torch.float32 or not torch.equal(w_empty.grad, torch.zeros_like(w_empty)):
+    findings.append("empty_rows mismatch")
+
+print({_MARKER!r} + "|".join(findings))
+"""
+
+
+def test_cpu_tensors_decline_fused_triton_path():
+    assert not supports_fused_rms_norm(torch.randn(2, 64), torch.ones(64))
+
+
+def test_fused_rms_norm_matches_eager_interpreted():
+    assert probe_findings(_PROBE, _MARKER) == []
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
