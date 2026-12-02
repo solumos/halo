@@ -1,6 +1,7 @@
 """Frozen NVFP4/MXFP8 expert banks: dequantization against the release's own arithmetic, and the grouped GEMM against
 the same GEMM over the dequantized bf16 weight, forward and input gradient, bitwise."""
 
+import gc
 import logging
 
 import pytest
@@ -9,7 +10,12 @@ import torch.nn.functional as F
 
 from halo.kernels.lowp import dequant_triton, frozen_bank
 from halo.kernels.lowp.dequant_triton import FUSED_DEQUANT_BLOCK, dequantize_bank_triton, supports_fused_dequant
-from halo.kernels.lowp.frozen_bank import FrozenExpertBank, frozen_bank_grouped_mm, warm_fused_dequant_kernels
+from halo.kernels.lowp.frozen_bank import (
+    FrozenExpertBank,
+    clear_persistent_bank_cache,
+    frozen_bank_grouped_mm,
+    warm_fused_dequant_kernels,
+)
 
 # e2m1 codes 0..15, low nibble first: what the Inkling 2 release, and every engine serving it, decodes.
 _E2M1 = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0)
@@ -338,6 +344,96 @@ def test_non_gc_and_retain_graph_do_not_retain_weights(monkeypatch):
     out_nogc.backward(cotangent)
     assert dequant_calls == 3
     torch.testing.assert_close(x_nogc.grad, x_ref.grad * 2, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("make_bank", [_random_nvfp4_bank, _random_mxfp8_bank], ids=["nvfp4", "mxfp8"])
+def test_persistent_cache_admits_after_warmup_pins_prefix_and_invalidates_on_mutation_or_gc(make_bank, monkeypatch):
+    """Steps 1-2 run uncached; step 3 admits banks inside budget (prefix pinned without thrashing); step 4 hits with
+    zero dequants; in-place buffer mutations invalidate immediately; GC drops the cached tensor and hit count."""
+    clear_persistent_bank_cache()
+    try:
+        bank_a = make_bank(4, 16, 64, seed=10)
+        bank_b = make_bank(4, 16, 64, seed=11)
+        x, offs = _grouped_inputs(bank_a, (3, 0, 5, 2))
+        cotangent = torch.randn((x.shape[0], bank_a.out_features), generator=torch.Generator().manual_seed(5)).to(
+            torch.bfloat16
+        )
+
+        w_a = bank_a.dequantize_linear().transpose(1, 2)
+        w_b = bank_b.dequantize_linear().transpose(1, 2)
+        x_ref = x.clone().requires_grad_(True)
+        out_ref_a = F.grouped_mm(x_ref, w_a, offs=offs)
+        out_ref_a.backward(cotangent)
+        grad_ref_a = x_ref.grad.clone()
+
+        # Budget fits exactly one bank (bank_a) so bank_b stays uncached and never evicts bank_a.
+        bank_nbytes = w_a.numel() * w_a.element_size()
+        monkeypatch.setattr(frozen_bank, "_resolve_persistent_budget", lambda _dev: (bank_nbytes, 0))
+
+        calls = {"a": 0, "b": 0}
+        original = FrozenExpertBank.dequantize_linear
+
+        def counted(self, start=0, end=None):
+            if self.data is bank_a.data:
+                calls["a"] += 1
+            elif self.data is bank_b.data:
+                calls["b"] += 1
+            return original(self, start, end)
+
+        monkeypatch.setattr(FrozenExpertBank, "dequantize_linear", counted)
+
+        per_step_a, per_step_b = [], []
+        for _step in range(4):
+            calls["a"] = calls["b"] = 0
+            xa = x.clone().requires_grad_(True)
+            out_a = torch.utils.checkpoint.checkpoint(
+                lambda t: frozen_bank_grouped_mm(t, bank_a, offs=offs), xa, use_reentrant=True
+            )
+            out_a.backward(cotangent)
+            torch.testing.assert_close(out_a, out_ref_a, rtol=0, atol=0)
+            torch.testing.assert_close(xa.grad, grad_ref_a, rtol=0, atol=0)
+
+            xb = x.clone().requires_grad_(True)
+            out_b = torch.utils.checkpoint.checkpoint(
+                lambda t: frozen_bank_grouped_mm(t, bank_b, offs=offs), xb, use_reentrant=True
+            )
+            out_b.backward(cotangent)
+            torch.testing.assert_close(out_b, F.grouped_mm(x, w_b, offs=offs), rtol=0, atol=0)
+            per_step_a.append(calls["a"])
+            per_step_b.append(calls["b"])
+
+        # Steps 1-2: 2 dequants each (fwd + recompute reuse). Step 3: 1 (admits in fwd, hits in recompute+bwd). Step 4: 0.
+        assert per_step_a == [2, 2, 1, 0], f"unexpected bank_a dequant schedule: {per_step_a}"
+        assert per_step_b == [2, 2, 2, 2], f"bank_b should stay uncached outside budget: {per_step_b}"
+        assert len(frozen_bank._persistent_cache) == 1
+
+        # In-place mutation of data (nvfp4) or scales (mxfp8) invalidates the pinned entry immediately.
+        if bank_a.quant_format == "nvfp4":
+            bank_a.data.bitwise_xor_(1)
+        else:
+            bank_a.scales.add_(1)
+        expected_mut = F.grouped_mm(x, bank_a.dequantize_linear().transpose(1, 2), offs=offs)
+        calls["a"] = 0
+        out_mut = frozen_bank_grouped_mm(x, bank_a, offs=offs)
+        assert calls["a"] == 1
+        torch.testing.assert_close(out_mut, expected_mut, rtol=0, atol=0)
+
+        # HALO_FROZEN_BANK_CACHE=0 bypasses the pinned entry.
+        monkeypatch.setenv("HALO_FROZEN_BANK_CACHE", "0")
+        calls["a"] = 0
+        out_off = frozen_bank_grouped_mm(x, bank_a, offs=offs)
+        assert calls["a"] == 1
+        torch.testing.assert_close(out_off, expected_mut, rtol=0, atol=0)
+        monkeypatch.delenv("HALO_FROZEN_BANK_CACHE")
+
+        # Collecting the bank drops its cached weight and hit counter via weakref finalizer.
+        del bank_a, bank_b
+        gc.collect()
+        assert not frozen_bank._persistent_cache
+        assert not frozen_bank._persistent_cache_bytes
+        assert not frozen_bank._bank_forward_hits
+    finally:
+        clear_persistent_bank_cache()
 
 
 if __name__ == "__main__":

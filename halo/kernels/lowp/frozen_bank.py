@@ -18,6 +18,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.autograd import Function
 
+from halo.env import env_flag
 from halo.kernels.grouped_mm import grouped_mm_grads
 from halo.kernels.lowp.dequant_triton import FUSED_DEQUANT_BLOCK, dequantize_bank_triton, supports_fused_dequant
 from halo.kernels.lowp.quantization import FORMAT_BLOCK_SIZE, BlockScaledTensor, dequantize
@@ -35,16 +36,50 @@ _DEQUANT_EXPERT_CHUNK = 4
 _RECOMPUTE_CACHE_HEADROOM_BYTES = 2 << 30
 # At most one layer's gate/up + down weights stay live between recompute and immediate backward.
 _MAX_RECOMPUTE_CACHE_ENTRIES = 2
+# Persistent dequantized bank cache waits for two full steps so peak reserved memory captures steady-state activations
+# and optimizer states before budgeting spare VRAM.
+_PERSISTENT_CACHE_MIN_STEP = 3
+_PERSISTENT_CACHE_MIN_HEADROOM_BYTES = 8 << 30
+_PERSISTENT_CACHE_HEADROOM_FRACTION = 0.08
+_PERSISTENT_CACHE_EVICT_RATIO = 0.5
 
 # (format, K) of the CUDA banks already reported on the eager path.
 _eager_cuda_banks_warned: set[tuple[QuantFormat, int]] = set()
 # Bounded weight cache shared from checkpoint recompute into immediate backward (process-wide with lock so reentrant
 # nested autograd tasks and CUDA worker threads share the slot; cleared on backward exit).
-_recompute_cache_lock = threading.Lock()
+_recompute_cache_lock = threading.RLock()
 _recompute_cache: dict[
     tuple[int, int, int, QuantFormat, tuple[int, ...]], tuple[weakref.ReferenceType, torch.Tensor]
 ] = {}
 _recompute_callbacks_queued: set[int] = set()
+# Pinned VRAM-budgeted cache of immutable dequantized banks across steps (prefix admission, evicts only on low VRAM,
+# version-checked on lookup and finalized when the source buffer is collected).
+_persistent_cache_lock = threading.RLock()
+_persistent_cache: dict[_PersistentKey, _PersistentEntry] = {}
+_persistent_cache_bytes: dict[int, int] = {}
+_persistent_device_peak_reserved: dict[int, int] = {}
+_persistent_device_budget: dict[int, int] = {}
+_persistent_device_usable_total: dict[int, int] = {}
+_persistent_device_headroom: dict[int, int] = {}
+_bank_forward_hits: dict[_PersistentKey, tuple[int, int]] = {}
+_bank_hit_finalizers: dict[_PersistentKey, weakref.finalize] = {}
+
+_PersistentKey = tuple[int, int, int, int, QuantFormat, tuple[int, ...], torch.dtype]
+
+
+@dataclass
+class _PersistentEntry:
+    data_id: int
+    data_ref: weakref.ReferenceType
+    scales_ref: weakref.ReferenceType
+    global_ref: weakref.ReferenceType | None
+    data_ver: int
+    scales_ver: int
+    global_ver: int
+    weight: torch.Tensor
+    nbytes: int
+    device_index: int
+    finalizer: weakref.finalize
 
 
 @dataclass(frozen=True)
@@ -217,29 +252,237 @@ def _has_recompute_cache_headroom(weight: torch.Tensor) -> bool:
     return cached_free + cuda_free >= required
 
 
+def _device_key(device: torch.device) -> int:
+    if device.type != "cuda":
+        return -1
+    return device.index if device.index is not None else torch.cuda.current_device()
+
+
+def _uses_persistent_bank_cache() -> bool:
+    return env_flag("HALO_FROZEN_BANK_CACHE", default=True)
+
+
+def _persistent_cache_key(bank: FrozenExpertBank, out_dtype: torch.dtype) -> _PersistentKey:
+    return (
+        _device_key(bank.data.device),
+        bank.data.data_ptr(),
+        bank.scales.data_ptr(),
+        0 if bank.global_scale is None else bank.global_scale.data_ptr(),
+        bank.quant_format,
+        tuple(bank.data.shape),
+        out_dtype,
+    )
+
+
+def _remove_persistent_entry_locked(key: _PersistentKey) -> _PersistentEntry | None:
+    entry = _persistent_cache.pop(key, None)
+    if entry is None:
+        return None
+    entry.finalizer.detach()
+    dev = entry.device_index
+    remaining = max(0, _persistent_cache_bytes.get(dev, 0) - entry.nbytes)
+    if remaining:
+        _persistent_cache_bytes[dev] = remaining
+    else:
+        _persistent_cache_bytes.pop(dev, None)
+    return entry
+
+
+def _finalize_persistent_entry(key: _PersistentKey, expected_data_id: int) -> None:
+    with _persistent_cache_lock:
+        entry = _persistent_cache.get(key)
+        if entry is not None and entry.data_id == expected_data_id:
+            _remove_persistent_entry_locked(key)
+
+
+def _finalize_bank_hits(key: _PersistentKey, expected_data_id: int) -> None:
+    with _persistent_cache_lock:
+        current = _bank_forward_hits.get(key)
+        if current is not None and current[0] == expected_data_id:
+            _bank_forward_hits.pop(key, None)
+            _bank_hit_finalizers.pop(key, None)
+
+
+def _resolve_persistent_budget(device: torch.device) -> tuple[int, int]:
+    """``(budget_bytes, headroom_bytes)`` for ``device`` on CUDA (``(0, 0)`` off CUDA), computed once after warmup
+    from usable GPU memory minus the observed non-cache peak reserved memory and safety headroom."""
+    if device.type != "cuda":
+        return 0, 0
+    dev = _device_key(device)
+    if dev in _persistent_device_budget:
+        return _persistent_device_budget[dev], _persistent_device_headroom[dev]
+    cuda_free, _ = torch.cuda.mem_get_info(device)
+    reserved = torch.cuda.memory_reserved(device)
+    usable_total = cuda_free + reserved
+    headroom = max(_PERSISTENT_CACHE_MIN_HEADROOM_BYTES, int(usable_total * _PERSISTENT_CACHE_HEADROOM_FRACTION))
+    peak = max(_persistent_device_peak_reserved.get(dev, 0), torch.cuda.max_memory_reserved(device), reserved)
+    budget = max(0, usable_total - peak - headroom)
+    _persistent_device_usable_total[dev] = usable_total
+    _persistent_device_headroom[dev] = headroom
+    _persistent_device_budget[dev] = budget
+    return budget, headroom
+
+
+def _has_persistent_admission_headroom(device: torch.device, headroom: int) -> bool:
+    if device.type != "cuda":
+        return True
+    cuda_free, _ = torch.cuda.mem_get_info(device)
+    cached_free = max(0, torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device))
+    return cuda_free + cached_free >= headroom
+
+
+def _observe_and_evict_persistent(device: torch.device) -> None:
+    """Track non-cache peak reserved VRAM during warmup steps, and evict newest cached banks immediately if live free
+    VRAM ever dips below the eviction threshold (for example when a longer sequence arrives)."""
+    if device.type != "cuda":
+        return
+    dev = _device_key(device)
+    with _persistent_cache_lock:
+        if _persistent_cache_bytes.get(dev, 0) == 0:
+            peak = torch.cuda.max_memory_reserved(device)
+            if peak > _persistent_device_peak_reserved.get(dev, 0):
+                _persistent_device_peak_reserved[dev] = peak
+            return
+        usable = _persistent_device_usable_total.get(dev, 0)
+        headroom = _persistent_device_headroom.get(dev, _PERSISTENT_CACHE_MIN_HEADROOM_BYTES)
+        allocated = torch.cuda.memory_allocated(device)
+        if usable - allocated >= headroom:
+            return
+        cuda_free, _ = torch.cuda.mem_get_info(device)
+        reserved = torch.cuda.memory_reserved(device)
+        live_free = cuda_free + max(0, reserved - allocated)
+        if live_free >= int(headroom * _PERSISTENT_CACHE_EVICT_RATIO):
+            return
+        evict_keys = [key for key, entry in reversed(_persistent_cache.items()) if entry.device_index == dev]
+        for key in evict_keys:
+            if live_free >= headroom:
+                break
+            removed = _remove_persistent_entry_locked(key)
+            if removed is not None:
+                live_free += removed.nbytes
+        _persistent_device_budget[dev] = _persistent_cache_bytes.get(dev, 0)
+
+
+def _lookup_persistent_weight(bank: FrozenExpertBank, out_dtype: torch.dtype) -> torch.Tensor | None:
+    if not _uses_persistent_bank_cache():
+        return None
+    key = _persistent_cache_key(bank, out_dtype)
+    with _persistent_cache_lock:
+        entry = _persistent_cache.get(key)
+        if entry is None:
+            return None
+        global_ok = (entry.global_ref is None and bank.global_scale is None) or (
+            entry.global_ref is not None
+            and entry.global_ref() is bank.global_scale
+            and bank.global_scale._version == entry.global_ver
+        )
+        if (
+            entry.data_ref() is bank.data
+            and bank.data._version == entry.data_ver
+            and entry.scales_ref() is bank.scales
+            and bank.scales._version == entry.scales_ver
+            and global_ok
+        ):
+            return entry.weight
+        _remove_persistent_entry_locked(key)
+        return None
+
+
+def _maybe_store_persistent_weight(bank: FrozenExpertBank, weight: torch.Tensor, out_dtype: torch.dtype) -> None:
+    """Pin ``weight`` in the persistent bank cache once steady-state peak memory is observed and budget allows."""
+    if not _uses_persistent_bank_cache():
+        return
+    key = _persistent_cache_key(bank, out_dtype)
+    data_id = id(bank.data)
+    dev = _device_key(bank.data.device)
+    nbytes = weight.numel() * weight.element_size()
+    with _persistent_cache_lock:
+        prev = _bank_forward_hits.get(key)
+        if prev is None or prev[0] != data_id:
+            old_fin = _bank_hit_finalizers.pop(key, None)
+            if old_fin is not None:
+                old_fin.detach()
+            hits = 1
+            _bank_forward_hits[key] = (data_id, hits)
+            _bank_hit_finalizers[key] = weakref.finalize(bank.data, _finalize_bank_hits, key, data_id)
+        else:
+            hits = prev[1] + 1
+            _bank_forward_hits[key] = (data_id, hits)
+        if hits < _PERSISTENT_CACHE_MIN_STEP or key in _persistent_cache:
+            return
+        budget, headroom = _resolve_persistent_budget(bank.data.device)
+        used = _persistent_cache_bytes.get(dev, 0)
+        if used + nbytes > budget or not _has_persistent_admission_headroom(bank.data.device, headroom):
+            return
+        global_ref = None if bank.global_scale is None else weakref.ref(bank.global_scale)
+        global_ver = 0 if bank.global_scale is None else bank.global_scale._version
+        finalizer = weakref.finalize(bank.data, _finalize_persistent_entry, key, data_id)
+        _persistent_cache[key] = _PersistentEntry(
+            data_id=data_id,
+            data_ref=weakref.ref(bank.data),
+            scales_ref=weakref.ref(bank.scales),
+            global_ref=global_ref,
+            data_ver=bank.data._version,
+            scales_ver=bank.scales._version,
+            global_ver=global_ver,
+            weight=weight,
+            nbytes=nbytes,
+            device_index=dev,
+            finalizer=finalizer,
+        )
+        _persistent_cache_bytes[dev] = used + nbytes
+
+
+def clear_persistent_bank_cache() -> None:
+    """Drop every pinned dequantized frozen bank and reset per-device VRAM budget state."""
+    with _persistent_cache_lock:
+        for entry in _persistent_cache.values():
+            entry.finalizer.detach()
+        for fin in _bank_hit_finalizers.values():
+            fin.detach()
+        _persistent_cache.clear()
+        _persistent_cache_bytes.clear()
+        _persistent_device_peak_reserved.clear()
+        _persistent_device_budget.clear()
+        _persistent_device_usable_total.clear()
+        _persistent_device_headroom.clear()
+        _bank_forward_hits.clear()
+        _bank_hit_finalizers.clear()
+
+
 class _FrozenBankGroupedMM(Function):
     @staticmethod
     def forward(ctx, mat_a: torch.Tensor, offs: torch.Tensor | None, bank: FrozenExpertBank) -> torch.Tensor:
         offs = None if offs is None else offs.to(torch.int32)
         ctx.bank = bank
         ctx.save_for_backward(offs)
-        weight = bank.dequantize_linear().to(mat_a.dtype).transpose(1, 2)
+        in_backward = _current_graph_task_id() != -1
+        _observe_and_evict_persistent(bank.data.device)
+        weight = _lookup_persistent_weight(bank, mat_a.dtype)
+        from_persistent = weight is not None
+        if weight is None:
+            weight = bank.dequantize_linear().to(mat_a.dtype).transpose(1, 2)
+            if not in_backward:
+                _maybe_store_persistent_weight(bank, weight, mat_a.dtype)
         # During checkpoint recompute inside backward, this layer's backward runs next: hold the weight in a bounded
         # slot (covering both reentrant and non-reentrant checkpoints) so backward skips a 3rd dequantization.
-        if ctx.needs_input_grad[0] and _current_graph_task_id() != -1 and _has_recompute_cache_headroom(weight):
+        if not from_persistent and ctx.needs_input_grad[0] and in_backward and _has_recompute_cache_headroom(weight):
             _store_recompute_weight(bank, weight)
         return F.grouped_mm(mat_a, weight, offs=offs)
 
     @staticmethod
     def backward(ctx, grad_output: torch.Tensor):
         (offs,) = ctx.saved_tensors
-        weight = _pop_recompute_weight(ctx.bank)
+        recompute_weight = _pop_recompute_weight(ctx.bank)
         if not ctx.needs_input_grad[0]:
             return None, None, None
+        _observe_and_evict_persistent(ctx.bank.data.device)
+        weight = _lookup_persistent_weight(ctx.bank, grad_output.dtype)
         if weight is None:
-            weight = ctx.bank.dequantize_linear().to(grad_output.dtype).transpose(1, 2)
-        else:
-            weight = weight.to(grad_output.dtype)
+            if recompute_weight is not None:
+                weight = recompute_weight.to(grad_output.dtype)
+            else:
+                weight = ctx.bank.dequantize_linear().to(grad_output.dtype).transpose(1, 2)
         grad_a, _ = grouped_mm_grads(None, weight, grad_output, offs, needs_a=True, needs_b=False)
         return grad_a, None, None
 

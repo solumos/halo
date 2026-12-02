@@ -14,7 +14,12 @@ from halo.kernels.lowp.dequant_triton import (
     dequantize_bank_triton,
     supports_fused_dequant,
 )
-from halo.kernels.lowp.frozen_bank import FrozenExpertBank, frozen_bank_grouped_mm, warm_fused_dequant_kernels
+from halo.kernels.lowp.frozen_bank import (
+    FrozenExpertBank,
+    clear_persistent_bank_cache,
+    frozen_bank_grouped_mm,
+    warm_fused_dequant_kernels,
+)
 from halo.kernels.lowp.quantization import FORMAT_BLOCK_SIZE, BlockScaledTensor, dequantize
 from tests.common.harness import gpu_test_main, record_check
 from tests.common.rank_log import log
@@ -226,6 +231,54 @@ def check_recompute_reuse() -> None:
     log("  [recompute_reuse] CUDA reentrant GC: 2 dequants (down from 3), bit-identical fwd + bwd")
 
 
+def check_persistent_cache() -> None:
+    """Across multi-step CUDA training with spare VRAM, steps 1-2 run uncached (2 dequants/step via recompute reuse),
+    step 3 pins the dequantized weight (1 dequant), and step 4 runs with 0 dequants while staying bitwise identical."""
+    clear_persistent_bank_cache()
+    generator = torch.Generator(device=DEV).manual_seed(29)
+    experts = 4
+    n, k = 512, 512
+    bank = _finite_bank("nvfp4", experts, n, k, generator)
+    rows_per_expert = 64
+    total_tokens = experts * rows_per_expert
+    offs = torch.arange(1, experts + 1, dtype=torch.int32, device=DEV) * rows_per_expert
+    x = (torch.randn((total_tokens, k), device=DEV, generator=generator) * 0.25).to(torch.bfloat16)
+    dy = (torch.randn((total_tokens, n), device=DEV, generator=generator) * 0.25).to(torch.bfloat16)
+
+    weight = bank.dequantize_linear().transpose(1, 2)
+    x_ref = x.clone().requires_grad_(True)
+    out_ref = F.grouped_mm(x_ref, weight, offs=offs)
+    out_ref.backward(dy)
+
+    dequant_calls = 0
+    original = frozen_bank.dequantize_bank_triton
+
+    def counted(*args, **kwargs):
+        nonlocal dequant_calls
+        dequant_calls += 1
+        return original(*args, **kwargs)
+
+    frozen_bank.dequantize_bank_triton = counted
+    schedule = []
+    try:
+        for _step in range(4):
+            dequant_calls = 0
+            x_gc = x.clone().requires_grad_(True)
+            out_gc = torch.utils.checkpoint.checkpoint(
+                lambda t: frozen_bank_grouped_mm(t, bank, offs=offs), x_gc, use_reentrant=True
+            )
+            out_gc.backward(dy)
+            torch.testing.assert_close(out_gc, out_ref, rtol=0, atol=0)
+            torch.testing.assert_close(x_gc.grad, x_ref.grad, rtol=0, atol=0)
+            schedule.append(dequant_calls)
+    finally:
+        frozen_bank.dequantize_bank_triton = original
+        clear_persistent_bank_cache()
+
+    assert schedule == [2, 2, 1, 0], f"expected CUDA dequant schedule [2, 2, 1, 0], got {schedule}"
+    log(f"  [persistent_cache] CUDA multi-step GC dequant schedule: {schedule} (bit-identical fwd + bwd)")
+
+
 @gpu_test_main(exact_world_size=1, prefix="frozen_bank_fused_dequant", partial_state=False)
 def run(ctx) -> dict:
     checks: dict[str, bool] = {}
@@ -234,6 +287,7 @@ def run(ctx) -> dict:
     record_check(checks, "warm_up_leaves_no_compile", check_warm_up_leaves_no_compile)
     record_check(checks, "speed", check_speed)
     record_check(checks, "recompute_reuse", check_recompute_reuse)
+    record_check(checks, "persistent_cache", check_persistent_cache)
     return {"checks": checks}
 
 
