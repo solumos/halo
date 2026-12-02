@@ -73,9 +73,16 @@ os.environ["TRITON_INTERPRET"] = "1"
 from tests.common.adamw_bf16_reference import first_step_eager_mismatches
 print({_FIRST_STEP_MARKER!r} + "|".join(first_step_eager_mismatches()))
 """
+_FP32_MARKER = "FUSED_FP32_ADAMW_MISMATCHES:"
+_FP32_PROBE = f"""
+import os
+os.environ["TRITON_INTERPRET"] = "1"
+from tests.common.adamw_bf16_reference import fused_fp32_kernel_mismatches
+print({_FP32_MARKER!r} + "|".join(fused_fp32_kernel_mismatches("cpu")))
+"""
 _TARGETS = tuple(GPUTarget("cuda", arch, 32) for arch in (90, 100, 103))
-# Hopper and the two datacenter Blackwell capabilities the multi-tensor launch covers, plus two outside it.
-_CAPABILITIES = ((8, 9), (9, 0), (10, 0), (10, 3), (11, 0), (12, 0))
+# Ampere (outside), Hopper/Blackwell capabilities with multi-tensor launch, and one other outside capability.
+_CAPABILITIES = ((8, 0), (9, 0), (10, 0), (10, 3), (11, 0), (12, 0))
 _LAYOUT_DEF = re.compile(r"^(#\w+) = (#ttg\.\w+<.*>)$", re.M)
 _TENSOR_OP = re.compile(r"^\s*(?:(%[\w.]+) = )?(\w+\.\w+)\b(.*)$")
 _SSA_NAME = re.compile(r"%[\w.]+")
@@ -342,9 +349,9 @@ def test_fused_update_carries_its_param_step_scalars_and_seed():
 
 
 @pytest.mark.parametrize("major_minor", _CAPABILITIES, ids=lambda c: f"sm{c[0]}{c[1]}")
-def test_only_sm90_sm100_and_sm103_launch_many_tensors_at_once(capability, major_minor):
+def test_hopper_and_blackwell_launch_many_tensors_at_once(capability, major_minor):
     capability(major_minor)
-    expected = _MAX_TENSORS_PER_LAUNCH if major_minor in {(9, 0), (10, 0), (10, 3)} else 1
+    expected = _MAX_TENSORS_PER_LAUNCH if major_minor in _MULTI_TENSOR_LAUNCH_CAPABILITIES else 1
     assert _tensors_per_launch(torch.device("cuda", 0)) == expected
 
 
@@ -353,10 +360,10 @@ def test_only_sm90_sm100_and_sm103_launch_many_tensors_at_once(capability, major
     [
         (_CudaParameter, (10, 3), f"(SR, fused Triton step, up to {_MAX_TENSORS_PER_LAUNCH} per launch)"),
         (_CudaParameter, (9, 0), f"(SR, fused Triton step, up to {_MAX_TENSORS_PER_LAUNCH} per launch)"),
-        (_CudaParameter, (12, 0), "(SR, fused Triton step, up to 1 per launch)"),
+        (_CudaParameter, (8, 0), "(SR, fused Triton step, up to 1 per launch)"),
         (nn.Parameter, (10, 3), "(SR, eager step)"),
     ],
-    ids=["sm103", "sm90", "sm120", "off_cuda"],
+    ids=["sm103", "sm90", "sm80", "off_cuda"],
 )
 def test_the_build_line_names_the_step_the_bf16_params_take(capability, caplog, parameter, major_minor, named_step):
     """The launch width moves step time between GPUs."""
@@ -372,7 +379,7 @@ def test_the_build_line_names_the_step_the_bf16_params_take(capability, caplog, 
     assert named_step in line, line
 
 
-@pytest.mark.parametrize("major_minor", [(10, 0), (9, 0), (12, 0)], ids=["sm100", "sm90", "sm120"])
+@pytest.mark.parametrize("major_minor", [(10, 0), (9, 0), (8, 0)], ids=["sm100", "sm90", "sm80"])
 def test_step_launches_full_chunks_from_each_steps_tensors(monkeypatch, capability, major_minor):
     """Grads reallocated between steps (an FSDP2 reshard) are addressed where they now live."""
     capability(major_minor)
@@ -582,6 +589,31 @@ def test_fused_first_step_lands_where_float64_adamw_does_interpreted():
 def test_fused_first_step_matches_the_eager_step_interpreted():
     """At beta2 0.99999, against the eager step, which takes 1 - beta from the float64 betas."""
     assert probe_findings(_FUSED_VS_EAGER_PROBE, _FIRST_STEP_MARKER) == []
+
+
+def test_fused_fp32_kernel_matches_eager_step_interpreted():
+    assert probe_findings(_FP32_PROBE, _FP32_MARKER) == []
+
+
+def test_step_routes_cuda_fp32_and_bf16_params_to_separate_fused_launches(monkeypatch, capability):
+    capability((9, 0))
+    launches = []
+    monkeypatch.setattr(
+        adamw_bf16,
+        "_launch_fused",
+        lambda updates, *_: launches.append([u.tensors[0].dtype for u in updates]),
+    )
+    monkeypatch.setattr(torch.Tensor, "pin_memory", lambda self: self)
+    bf16_params = [_CudaParameter(torch.zeros(32, dtype=torch.bfloat16)) for _ in range(3)]
+    fp32_params = [_CudaParameter(torch.zeros(32, dtype=torch.float32)) for _ in range(4)]
+    all_params = bf16_params + fp32_params
+    for p in all_params:
+        p.grad = torch.ones_like(p)
+    optimizer = AdamWBF16([(f"w{i}", p) for i, p in enumerate(all_params)], lr=1e-2)
+    versions = [p._version for p in all_params]
+    optimizer.step()
+    assert sorted(launches, key=len) == [[torch.bfloat16] * 3, [torch.float32] * 4]
+    assert [p._version for p in all_params] == [v + 1 for v in versions]
 
 
 if __name__ == "__main__":
