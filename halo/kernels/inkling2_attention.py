@@ -50,29 +50,30 @@ def supports_fused_inkling2_attention(
 
 
 def _resolve_fwd_config(dtype: torch.dtype, head_dim_padded: int) -> tuple[int, int, int, int]:
-    """Forward tile sizes kept <= 112 KiB shared memory per CTA so SM90 and SM100 both sustain 2 CTAs/SM."""
+    """Forward tiles: (64, 32, 4w, 2s) uses ~48 KiB smem/CTA for high occupancy on SM90 and SM100."""
+    if dtype == torch.float32 and head_dim_padded > 128:
+        return 32, 32, 4, 1
+    if dtype == torch.float32 or head_dim_padded > 128:
+        return 32, 32, 4, 2
+    return 64, 32, 4, 2
+
+
+def _resolve_bwd_dq_config(dtype: torch.dtype, head_dim_padded: int) -> tuple[int, int, int, int]:
+    """dQ+dBias tiles: (64, 32, 4w, 2s) uses ~64 KiB smem/CTA and keeps register count low."""
+    if dtype == torch.float32 and head_dim_padded > 128:
+        return 32, 32, 4, 1
+    if dtype == torch.float32 or head_dim_padded > 128:
+        return 32, 32, 4, 2
+    return 64, 32, 4, 2
+
+
+def _resolve_bwd_dkv_config(dtype: torch.dtype, head_dim_padded: int) -> tuple[int, int, int, int]:
+    """dKV tiles: (128, 64, 8w, 2s) fits in ~160 KiB (<227 KiB SM90/SM100 cap) with 8 warps for dual dK/dV."""
     if dtype == torch.float32 and head_dim_padded > 128:
         return 32, 32, 4, 1
     if dtype == torch.float32 or head_dim_padded > 128:
         return 32, 32, 4, 2
     return 128, 64, 8, 2
-
-
-def _resolve_bwd_dq_config(dtype: torch.dtype, head_dim_padded: int) -> tuple[int, int, int, int]:
-    if dtype == torch.float32 and head_dim_padded > 128:
-        return 32, 32, 4, 1
-    if dtype == torch.float32 or head_dim_padded > 128:
-        return 32, 32, 4, 2
-    return 64, 64, 4, 2
-
-
-def _resolve_bwd_dkv_config(dtype: torch.dtype, head_dim_padded: int) -> tuple[int, int, int, int]:
-    """8 warps on bf16/fp16 D<=128 halves per-thread register pressure for dual dK/dV accumulators."""
-    if dtype == torch.float32 and head_dim_padded > 128:
-        return 32, 32, 4, 1
-    if dtype == torch.float32 or head_dim_padded > 128:
-        return 32, 32, 4, 2
-    return 64, 64, 8, 2
 
 
 def resolve_inkling2_attention_block_n(dtype: torch.dtype, head_dim: int) -> int:
