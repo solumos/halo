@@ -653,7 +653,13 @@ def _fused_transform_causal_lm_loss(
             not lm_head.weight.requires_grad and (lm_head.bias is None or not lm_head.bias.requires_grad)
         )
         loss_sum, predicted_tokens = fused_head_ce_sum(
-            lm_head, transform, flat_hidden, flat_targets, frozen_head=frozen_head, ignore_index=ignore_index
+            lm_head,
+            transform,
+            flat_hidden,
+            flat_targets,
+            frozen_head=frozen_head,
+            ignore_index=ignore_index,
+            return_predicted_tokens=return_token_accuracy,
         )
     else:
         logits = transform.project(lm_head, flat_hidden)
