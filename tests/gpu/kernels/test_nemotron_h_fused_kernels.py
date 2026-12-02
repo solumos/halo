@@ -183,8 +183,12 @@ def _compare_ssd_case(
         fin_err = max_abs_rel_err(tri_final, ref_final)
         assert fin_err <= fwd_tol, f"final_state rel err {fin_err:.3e} > {fwd_tol}"
     for name, ref_g in ref_grads.items():
-        err = fro_rel_err(tri_grads[name], ref_g)
-        assert err <= grad_tol, f"grad[{name}] fro rel err {err:.3e} > {grad_tol}"
+        if ref_g.abs().max().item() == 0.0:
+            err = tri_grads[name].abs().max().item()
+            assert err <= grad_tol, f"grad[{name}] abs err {err:.3e} > {grad_tol} against zero ref"
+        else:
+            err = fro_rel_err(tri_grads[name], ref_g)
+            assert err <= grad_tol, f"grad[{name}] fro rel err {err:.3e} > {grad_tol}"
 
 
 def test_ssd_fp32_shapes_and_options(device: torch.device) -> None:
@@ -300,47 +304,66 @@ def test_ssd_lightning_bf16_parity_and_speedup(device: torch.device) -> dict[str
         doc_rows=((190, 66, 130, 126, 256, 256),),
     )
 
-    # Benchmark 8192-token Lightning scan (eager vs Triton SSD)
-    inps = _ssd_inputs(1, 8192, 64, 64, 8, 128, device, torch.bfloat16, requires_grad=True)
-    active_inps = [v for v in inps.values() if v is not None]
-    dout = torch.randn(1, 8192, 64, 64, device=device, dtype=torch.bfloat16)
+    def bench_len(seqlen: int):
+        inps = _ssd_inputs(1, seqlen, 64, 64, 8, 128, device, torch.bfloat16, requires_grad=True)
+        active_inps = [v for v in inps.values() if v is not None]
+        dout = torch.randn(1, seqlen, 64, 64, device=device, dtype=torch.bfloat16)
 
-    def bench(fn):
-        times = []
-        peak_mib = 0.0
-        for i in range(6):
-            torch.cuda.synchronize()
-            if i == 1:
-                torch.cuda.reset_peak_memory_stats(device)
-                base_mem = torch.cuda.memory_allocated(device)
-            t0 = time.perf_counter()
-            out = fn(
-                **inps,
-                chunk_size=128,
-                dt_softplus=True,
-                dt_limit=(0.0, float("inf")),
-                return_final_states=False,
+        def bench(fn):
+            fwd_times, bwd_times, tot_times = [], [], []
+            peak_mib = 0.0
+            for i in range(6):
+                torch.cuda.synchronize()
+                if i == 1:
+                    torch.cuda.reset_peak_memory_stats(device)
+                    base_mem = torch.cuda.memory_allocated(device)
+                t0 = time.perf_counter()
+                out = fn(
+                    **inps,
+                    chunk_size=128,
+                    dt_softplus=True,
+                    dt_limit=(0.0, float("inf")),
+                    return_final_states=False,
+                )
+                torch.cuda.synchronize()
+                t1 = time.perf_counter()
+                torch.autograd.grad(out, active_inps, dout.to(out.dtype))
+                torch.cuda.synchronize()
+                t2 = time.perf_counter()
+                fwd_times.append((t1 - t0) * 1e3)
+                bwd_times.append((t2 - t1) * 1e3)
+                tot_times.append((t2 - t0) * 1e3)
+                if i == 1:
+                    peak_mib = (torch.cuda.max_memory_allocated(device) - base_mem) / 2**20
+            return (
+                statistics.median(fwd_times[1:]),
+                statistics.median(bwd_times[1:]),
+                statistics.median(tot_times[1:]),
+                peak_mib,
             )
-            torch.autograd.grad(out, active_inps, dout.to(out.dtype))
-            torch.cuda.synchronize()
-            times.append((time.perf_counter() - t0) * 1e3)
-            if i == 1:
-                peak_mib = (torch.cuda.max_memory_allocated(device) - base_mem) / 2**20
-        return statistics.median(times[1:]), peak_mib
 
-    eager_ms, eager_mib = bench(_eager_scan_ref)
-    triton_ms, triton_mib = bench(mamba2_chunk_scan_ssd)
+        ef, eb, et, em = bench(_eager_scan_ref)
+        tf, tb, tt, tm = bench(mamba2_chunk_scan_ssd)
+        log(
+            f"  Lightning {seqlen} scan: eager={et:.2f} ms (fwd {ef:.2f}, bwd {eb:.2f}, {em:.0f} MiB) vs "
+            f"triton={tt:.2f} ms (fwd {tf:.2f}, bwd {tb:.2f}, {tm:.0f} MiB) -> {et / tt:.2f}x"
+        )
+        return ef, eb, et, em, tf, tb, tt, tm
+
+    _, _, eager_1k_ms, _, _, _, triton_1k_ms, _ = bench_len(1024)
+    _, _, eager_ms, eager_mib, triton_fwd_ms, triton_bwd_ms, triton_ms, triton_mib = bench_len(8192)
     speedup = eager_ms / triton_ms
-    log(
-        f"  Lightning 8k scan fwd+bwd: eager={eager_ms:.2f} ms ({eager_mib:.0f} MiB) vs "
-        f"triton={triton_ms:.2f} ms ({triton_mib:.0f} MiB) -> {speedup:.2f}x"
-    )
     assert triton_ms < eager_ms, f"Triton SSD ({triton_ms:.2f} ms) was not faster than eager ({eager_ms:.2f} ms)"
     assert triton_mib < eager_mib, (
         f"Triton SSD ({triton_mib:.0f} MiB) did not reduce peak memory ({eager_mib:.0f} MiB)"
     )
     return {
+        "ssd_eager_1k_ms": eager_1k_ms,
+        "ssd_triton_1k_ms": triton_1k_ms,
+        "ssd_speedup_1k": eager_1k_ms / triton_1k_ms,
         "ssd_eager_8k_ms": eager_ms,
+        "ssd_triton_8k_fwd_ms": triton_fwd_ms,
+        "ssd_triton_8k_bwd_ms": triton_bwd_ms,
         "ssd_triton_8k_ms": triton_ms,
         "ssd_speedup": speedup,
         "ssd_eager_8k_mib": eager_mib,
@@ -437,22 +460,33 @@ def test_warmups_run_cleanly(device: torch.device) -> None:
 
     triton.compiler.compile = _counting_compile
     try:
-        # Novel batch=2, non-multiple seqlen=311, int64 packed seq_idx, fp32 D/dt_bias on bf16 activations.
+        # Novel batch=2, non-multiple seqlen=311, int64 packed seq_idx, fp32 D/dt_bias, and strided split(..., dim=-1)
+        # x/B/C/dt views (matching NemotronHMamba2Mixer.in_proj + conv1d split) with zero mid-run compiles.
         for with_seq in (False, True):
-            inps = _ssd_inputs(2, 311, 64, 64, 8, 128, device, torch.bfloat16, requires_grad=True)
-            inps["D"] = inps["D"].detach().float().requires_grad_(True)
-            inps["dt_bias"] = inps["dt_bias"].detach().float().requires_grad_(True)
+            xBC = torch.randn(2, 311, 6144, device=device, dtype=torch.bfloat16, requires_grad=True)
+            x_v, B_v, C_v = xBC.split([4096, 1024, 1024], dim=-1)
+            proj = torch.randn(2, 311, 10304, device=device, dtype=torch.bfloat16, requires_grad=True)
+            dt_v = proj[..., -64:]
+            A_v = torch.full((64,), -1.0, device=device, dtype=torch.float32, requires_grad=True)
+            D_v = torch.ones((64,), device=device, dtype=torch.float32, requires_grad=True)
+            bias_v = torch.zeros((64,), device=device, dtype=torch.float32, requires_grad=True)
             seq = _seq_idx(((100, 211), (150, 161)), device).to(torch.int64) if with_seq else None
             out = mamba2_chunk_scan_ssd(
-                **inps,
+                x_v.view(2, 311, 64, 64),
+                dt_v,
+                A_v,
+                B_v.view(2, 311, 8, 128),
+                C_v.view(2, 311, 8, 128),
                 chunk_size=128,
+                D=D_v,
+                dt_bias=bias_v,
+                initial_states=None,
                 dt_softplus=True,
                 dt_limit=(0.0, float("inf")),
                 return_final_states=False,
                 seq_idx=seq,
             )
-            active = [v for v in inps.values() if v is not None]
-            torch.autograd.grad(out, active, torch.ones_like(out))
+            torch.autograd.grad(out, (xBC, proj, A_v, D_v, bias_v), torch.ones_like(out))
 
         # Gated norm at novel n_rows=622 with non-contiguous split gate, both bf16 and fp32 weights, full and LoRA.
         for w_dtype in (torch.bfloat16, torch.float32):
