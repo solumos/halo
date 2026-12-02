@@ -13,6 +13,7 @@ import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
 from torch.nn.attention import flex_attention as flex_attention_module
 from torch.nn.attention.flex_attention import create_block_mask, create_mask, flex_attention
 
+from halo.kernels.inkling2_attention import resolve_kv_q_end, supports_fused_inkling2_attention
 from halo.model_loading.parallel import whole_model
 from halo.models.attention import inkling2_relative_flex as kernel
 from halo.models.attention import selection
@@ -172,6 +173,43 @@ def test_one_forward_builds_each_block_mask_once():
     first = kernel._row_block_masks(position_ids, None, 16, 1, sum(DOCUMENTS))
     assert kernel._row_block_masks(position_ids, None, 16, 1, sum(DOCUMENTS)) is first
     assert kernel._row_block_masks(position_ids, None, None, 1, sum(DOCUMENTS)) is not first
+
+
+@pytest.mark.parametrize("block_n", [32, 64])
+@pytest.mark.parametrize("case", list(_MASK_CASES))
+def test_triton_kv_q_end_bounds_every_reachable_query(case, block_n):
+    position_ids, _, window, batch = _MASK_CASES[case]
+    first = kernel._first_keys(position_ids, window, batch, _MASK_LENGTH)
+    kv_q_end = resolve_kv_q_end(first, block_n)
+    reference = _dense_reference(position_ids, None, window, batch, _MASK_LENGTH)
+    num_blocks = (first.shape[1] + block_n - 1) // block_n
+    assert kv_q_end.shape == (batch, num_blocks)
+    for b in range(batch):
+        for blk in range(num_blocks):
+            k0, k1 = blk * block_n, min((blk + 1) * block_n, _MASK_LENGTH)
+            q_end = int(kv_q_end[b, blk].item())
+            # Every query at or past q_end must have zero reach into [k0, k1).
+            assert not reference[b, q_end:, k0:k1].any(), f"missed reachable query in block {blk}"
+            # Tightness: when q_end > k0, query q_end - 1 must have first <= k1 - 1.
+            if q_end > k0:
+                assert first[b, q_end - 1].item() <= k1 - 1
+
+
+def test_triton_attention_schedule_caches_and_guard_rejects_cpu(monkeypatch):
+    position_ids = _packed_positions()
+    first, valid, kv_q_end = kernel._triton_attention_schedule(position_ids, None, 16, 1, sum(DOCUMENTS), 64)
+    again = kernel._triton_attention_schedule(position_ids, None, 16, 1, sum(DOCUMENTS), 64)
+    assert again[0] is first and again[1] is valid and again[2] is kv_q_end
+    mask = torch.ones(1, sum(DOCUMENTS), dtype=torch.long)
+    masked = kernel._triton_attention_schedule(position_ids, mask, 16, 1, sum(DOCUMENTS), 64)
+    assert masked[1] is not None and masked[1].dtype == torch.int8
+    q = torch.zeros(1, 4, 8, 16)
+    k = torch.zeros(1, 2, 8, 16)
+    b = torch.zeros(1, 4, 8, 8)
+    s = torch.zeros(1, 4, 8, 1)
+    assert not supports_fused_inkling2_attention(q, k, k, b, s)
+    monkeypatch.setenv("HALO_INKLING2_TRITON_ATTN", "0")
+    assert not supports_fused_inkling2_attention(q, k, k, b, s)
 
 
 def test_a_padded_batch_matches_eager():

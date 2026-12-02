@@ -15,6 +15,14 @@ from torch.nn.attention.flex_attention import AuxRequest, BlockMask, flex_attent
 from transformers.masking_utils import ALL_MASK_ATTENTION_FUNCTIONS, eager_mask, flash_attention_mask
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
+from halo.kernels.inkling2_attention import (
+    fused_inkling2_attention,
+    resolve_inkling2_attention_block_n,
+    resolve_kv_q_end,
+    supports_fused_inkling2_attention,
+    uses_fused_inkling2_attention,
+    warm_inkling2_attention_kernels,
+)
 from halo.kernels.inkling2_conv import warm_inkling2_conv_kernels
 from halo.kernels.inkling2_glu import warm_inkling2_glu_kernels
 from halo.kernels.inkling2_norm import warm_inkling2_norm_kernels
@@ -29,6 +37,7 @@ INKLING2_RELATIVE_FLEX = "inkling2_relative_flex"
 # with the forward.
 _BLOCK_MASKS_ATTR = "_inkling2_relative_flex_block_masks"
 _PACKED_BLOCK_MASK_ATTR = "_inkling2_relative_flex_packed_block_mask"
+_TRITON_SCHEDULE_ATTR = "_inkling2_triton_attn_schedule"
 
 # Inkling-2-Mini's are transformers' copies of Inkling 2's, classes of their own.
 _ATTENTION_CLASSES = (
@@ -72,6 +81,31 @@ def _first_keys(position_ids: torch.Tensor, window: int | None, batch: int, leng
     if window is not None:
         first = torch.maximum(first, index - (window - 1))
     return first
+
+
+def _triton_attention_schedule(
+    position_ids: torch.Tensor,
+    padding_mask: torch.Tensor | None,
+    window: int | None,
+    batch: int,
+    length: int,
+    block_n: int,
+) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor]:
+    """Cached ``(first, valid, kv_q_end)`` on ``position_ids`` so all layers and recomputes share one index pass."""
+    cache = getattr(position_ids, _TRITON_SCHEDULE_ATTR, None)
+    if cache is None:
+        cache = {}
+        setattr(position_ids, _TRITON_SCHEDULE_ATTR, cache)
+    key = (window, batch, length, block_n)
+    entry = cache.get(key)
+    if entry is not None and entry[0] is padding_mask:
+        return entry[1], entry[2], entry[3]
+
+    first = _first_keys(position_ids, window, batch, length).contiguous()
+    valid = None if padding_mask is None else padding_mask.bool().to(torch.int8).contiguous()
+    kv_q_end = resolve_kv_q_end(first, block_n)
+    cache[key] = (padding_mask, first, valid, kv_q_end)
+    return first, valid, kv_q_end
 
 
 def _row_block_mask(first: torch.Tensor, valid: torch.Tensor) -> BlockMask:
@@ -270,6 +304,15 @@ def inkling2_relative_flex_attention(
     if attention_mask is not None and attention_mask.dim() != 2:
         raise ValueError(f"{INKLING2_RELATIVE_FLEX} takes a 2D padding mask, got shape {tuple(attention_mask.shape)}.")
 
+    if supports_fused_inkling2_attention(query, key, value, position_bias, sinks):
+        block_n = resolve_inkling2_attention_block_n(query.dtype, query.shape[3])
+        first, valid, kv_q_end = _triton_attention_schedule(
+            position_ids, attention_mask, sliding_window, batch, length, block_n
+        )
+        return fused_inkling2_attention(
+            query, key, value, position_bias, sinks, first, valid, kv_q_end, scaling
+        ), None
+
     # On CUDA with batch > 1, pack all batch rows along the sequence axis so FlexAttention runs once with B=1 (reusing
     # the exact warmed graph and position_bias strides) instead of launching B sequential calls.
     pack_batch = query.is_cuda and batch > 1
@@ -280,14 +323,13 @@ def inkling2_relative_flex_attention(
         query_p = query.transpose(0, 1).reshape(1, heads, total, head_dim).contiguous()
         key_p = key.transpose(0, 1).reshape(1, kv_heads, total, head_dim).contiguous()
         value_p = value.transpose(0, 1).reshape(1, kv_heads, total, head_dim).contiguous()
-        # position_bias is emitted as [B, L, H, E].transpose(1, 2); transpose back for a zero-copy pack in token-major.
-        bias_p = position_bias.transpose(1, 2).reshape(1, total, heads, extent).transpose(1, 2)
+        bias_p = position_bias.transpose(0, 1).reshape(1, heads, total, extent).contiguous()
         padding = max(_MIN_ROW_LENGTH - total, 0)
         if padding:
             query_p, key_p, value_p = (
                 torch.nn.functional.pad(t, (0, 0, 0, padding)) for t in (query_p, key_p, value_p)
             )
-            bias_p = torch.nn.functional.pad(bias_p.transpose(1, 2), (0, 0, 0, 0, 0, padding)).transpose(1, 2)
+            bias_p = torch.nn.functional.pad(bias_p, (0, 0, 0, padding))
         records_grad = torch.is_grad_enabled() and any(t.requires_grad for t in (query_p, key_p, value_p, bias_p))
         if records_grad:
             query_p, key_p, value_p, bias_p = (
@@ -318,13 +360,15 @@ def inkling2_relative_flex_attention(
     padding = max(_MIN_ROW_LENGTH - length, 0)
     if padding:
         query, key, value = (torch.nn.functional.pad(t, (0, 0, 0, padding)) for t in (query, key, value))
-        # Padded in the layout the relative-logits patch emits, a transposed [batch, q_len, heads, rel_extent].
-        position_bias = torch.nn.functional.pad(position_bias.transpose(1, 2), (0, 0, 0, 0, 0, padding)).transpose(
-            1, 2
-        )
+        position_bias = torch.nn.functional.pad(position_bias.contiguous(), (0, 0, 0, padding))
     else:
         # The compiled graph guards on strides, and the layers hand over transposed views and copies alike.
-        query, key, value = query.contiguous(), key.contiguous(), value.contiguous()
+        query, key, value, position_bias = (
+            query.contiguous(),
+            key.contiguous(),
+            value.contiguous(),
+            position_bias.contiguous(),
+        )
     records_grad = torch.is_grad_enabled() and any(t.requires_grad for t in (query, key, value, position_bias))
     if records_grad:
         # A frozen input joins as a detached leaf, so the graph never depends on which projections train.
@@ -464,6 +508,15 @@ def warm_inkling2_relative_flex_kernels(
         return
     if device is None:
         device = torch.device(f"cuda:{torch.cuda.current_device()}")
+    if device.type == "cuda" and uses_fused_inkling2_attention():
+        warm_inkling2_attention_kernels(
+            device,
+            dtype,
+            {(c.heads, c.kv_heads, c.head_dim, c.extent, c.scaling) for c in calls},
+        )
+        _warm_family_triton_kernels(model, dtype=dtype, device=device)
+        logger.info(f"Compiled the {INKLING2_RELATIVE_FLEX} Triton attention kernels of {len(calls)} call(s)")
+        return
     for call in sorted(calls, key=str):
         span = max(call.extent, _TILE)
         seq = 2 * span + 3  # past the relative extent (a sliding layer's window), off the tile edge; two documents
@@ -480,8 +533,7 @@ def warm_inkling2_relative_flex_kernels(
                 zeros(1, call.kv_heads, seq, call.head_dim),
                 None,
                 call.scaling,
-                # Laid out as the relative-logits patch emits it: the compiled graph guards on the strides.
-                position_bias=zeros(1, seq, call.heads, call.extent).transpose(1, 2),
+                position_bias=zeros(1, call.heads, seq, call.extent),
                 sinks=zeros(1, call.heads, seq, 1),
                 position_ids=position_ids,
             )

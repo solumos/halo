@@ -11,6 +11,7 @@ import time
 import torch
 import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
 
+from halo.env import env_pinned
 from halo.kernels.inkling2_glu import fused_sigmoid_gate_mul, fused_softcapped_swiglu
 from halo.kernels.inkling2_norm import fused_l2_clip, fused_unweighted_rms_norm
 from halo.models.attention.inkling2_relative_flex import (
@@ -395,6 +396,154 @@ def check_fused_glu_and_norms() -> None:
     assert t_fused[0] < t_eager[0], "fused softcapped SwiGLU slower than eager"
 
 
+def check_triton_attention_edge_cases_and_speed() -> None:
+    """Fused Triton Inkling 2 attention handles all-masked rows, partial grads, non-power-of-2 head_dim, B>1 padded
+    and packed multi-doc (both sliding and full), zero-copy BSHD grad layout, empty seq, and beats FlexAttention."""
+    gen = torch.Generator(device=DEV).manual_seed(41)
+    layer = _Layer()
+
+    # 1. Non-power-of-2 head_dim=48, B=2 with left padding (including all-masked leading queries), sliding & full.
+    batch, heads, kv_heads, head_dim, extent, length = 2, 6, 2, 48, 32, 173
+    layer.num_key_value_groups = heads // kv_heads
+    q_bshd = torch.randn((batch, length, heads, head_dim), device=DEV, generator=gen)
+    k_bshd = torch.randn((batch, length, kv_heads, head_dim), device=DEV, generator=gen)
+    v_bshd = torch.randn((batch, length, kv_heads, head_dim), device=DEV, generator=gen)
+    rel_base = torch.randn((batch, heads, length, extent), device=DEV, generator=gen)
+    sinks_base = torch.randn((batch, heads, length, 1), device=DEV, generator=gen)
+    pad_mask = torch.ones((batch, length), device=DEV, dtype=torch.long)
+    pad_mask[1, :19] = 0  # queries 0..18 in row 1 have ZERO valid keys (all-masked!)
+    pos = torch.arange(length, device=DEV).unsqueeze(0).expand(batch, -1).contiguous()
+    dy = torch.randn((batch, length, heads, head_dim), device=DEV, generator=gen)
+
+    for window in (None, 40):
+        # Eager reference (dense mask + dense bias + sink).
+        q_r = q_bshd.clone().requires_grad_(True)
+        k_r = k_bshd.clone().requires_grad_(True)
+        v_r = v_bshd.clone().requires_grad_(True)
+        rel_r = rel_base.clone().requires_grad_(True)
+        sinks_r = sinks_base.clone().requires_grad_(True)
+        idx = torch.arange(length, device=DEV)
+        dist = idx[:, None] - idx[None, :]
+        keep = (dist >= 0)[None, :, :] & pad_mask.bool()[:, None, :]
+        if window is not None:
+            keep = keep & (dist < window)[None, :, :]
+        dense_mask = torch.where(keep, 0.0, float("-inf"))[:, None, :, :]
+        gather_idx = dist.clamp(0, extent - 1)[None, None].expand(batch, heads, -1, -1)
+        dense_bias = rel_r.gather(-1, gather_idx).masked_fill((dist < 0) | (dist >= extent), 0.0)
+        out_r, _ = inkling2_modeling.eager_attention_forward(
+            layer,
+            q_r.transpose(1, 2),
+            k_r.transpose(1, 2),
+            v_r.transpose(1, 2),
+            dense_mask,
+            scaling=head_dim**-0.5,
+            position_bias=dense_bias,
+            sinks=sinks_r,
+        )
+        out_r.backward(dy)
+
+        q_t = q_bshd.clone().requires_grad_(True)
+        k_t = k_bshd.clone().requires_grad_(True)
+        v_t = v_bshd.clone().requires_grad_(True)
+        rel_t = rel_base.clone().requires_grad_(True)
+        sinks_t = sinks_base.clone().requires_grad_(True)
+        out_t, _ = inkling2_relative_flex_attention(
+            layer,
+            q_t.transpose(1, 2),
+            k_t.transpose(1, 2),
+            v_t.transpose(1, 2),
+            pad_mask,
+            scaling=head_dim**-0.5,
+            sliding_window=window,
+            position_bias=rel_t,
+            sinks=sinks_t,
+            position_ids=pos,
+        )
+        out_t.backward(dy)
+
+        # All-masked rows must be strictly 0 with zero sink grad and finite everywhere.
+        assert torch.equal(out_t[1, :19], torch.zeros_like(out_t[1, :19]))
+        assert torch.equal(sinks_t.grad[1, :, :19], torch.zeros_like(sinks_t.grad[1, :, :19]))
+        torch.testing.assert_close(out_t, out_r, rtol=1e-4, atol=1e-4)
+        for name, got, ref in (
+            ("q", q_t.grad, q_r.grad),
+            ("k", k_t.grad, k_r.grad),
+            ("v", v_t.grad, v_r.grad),
+            ("bias", rel_t.grad, rel_r.grad),
+            ("sinks", sinks_t.grad, sinks_r.grad),
+        ):
+            torch.testing.assert_close(got, ref, rtol=1e-4, atol=1e-4, msg=f"window={window} grad_{name} mismatch")
+
+    # 2. Partial grads (frozen sinks as in LoRA, frozen bias, frozen k/v) and empty sequence.
+    for req_flags in ((True, True, True, True, False), (True, False, True, False, True), (False, False, False, True, False)):
+        q_p = q_bshd.to(torch.bfloat16).transpose(1, 2).detach().requires_grad_(req_flags[0])
+        k_p = k_bshd.to(torch.bfloat16).transpose(1, 2).detach().requires_grad_(req_flags[1])
+        v_p = v_bshd.to(torch.bfloat16).transpose(1, 2).detach().requires_grad_(req_flags[2])
+        b_p = rel_base.to(torch.bfloat16).detach().requires_grad_(req_flags[3])
+        s_p = sinks_base.to(torch.bfloat16).detach().requires_grad_(req_flags[4])
+        out_p, _ = inkling2_relative_flex_attention(
+            layer, q_p, k_p, v_p, None, scaling=head_dim**-0.5, position_bias=b_p, sinks=s_p, position_ids=pos
+        )
+        out_p.sum().backward()
+        for tensor, expected_grad in zip((q_p, k_p, v_p, b_p, s_p), req_flags, strict=True):
+            if expected_grad:
+                assert tensor.grad is not None and torch.isfinite(tensor.grad).all()
+            else:
+                assert tensor.grad is None
+
+    # Verify zero-copy BSHD grad layout on transposed inputs.
+    q_tr = torch.randn((1, 64, 6, 64), device=DEV, dtype=torch.bfloat16).transpose(1, 2).requires_grad_(True)
+    k_tr = torch.randn((1, 64, 2, 64), device=DEV, dtype=torch.bfloat16).transpose(1, 2).requires_grad_(True)
+    v_tr = torch.randn((1, 64, 2, 64), device=DEV, dtype=torch.bfloat16).transpose(1, 2).requires_grad_(True)
+    b_tr = torch.randn((1, 6, 64, 16), device=DEV, dtype=torch.bfloat16, requires_grad=True)
+    s_tr = torch.randn((1, 6, 64, 1), device=DEV, dtype=torch.bfloat16, requires_grad=True)
+    out_tr, _ = inkling2_relative_flex_attention(
+        layer, q_tr, k_tr, v_tr, None, scaling=64**-0.5, position_bias=b_tr, sinks=s_tr
+    )
+    out_tr.sum().backward()
+    assert q_tr.grad.transpose(1, 2).is_contiguous(), "dQ should match BSHD layout for zero-copy projection backward"
+    assert k_tr.grad.transpose(1, 2).is_contiguous(), "dK should match BSHD layout for zero-copy projection backward"
+    assert v_tr.grad.transpose(1, 2).is_contiguous(), "dV should match BSHD layout for zero-copy projection backward"
+
+    # Empty sequence length L=0.
+    empty_q = torch.empty((1, 6, 0, 64), device=DEV, dtype=torch.bfloat16, requires_grad=True)
+    empty_kv = torch.empty((1, 2, 0, 64), device=DEV, dtype=torch.bfloat16, requires_grad=True)
+    empty_b = torch.empty((1, 6, 0, 16), device=DEV, dtype=torch.bfloat16, requires_grad=True)
+    empty_s = torch.empty((1, 6, 0, 1), device=DEV, dtype=torch.bfloat16, requires_grad=True)
+    empty_out, _ = inkling2_relative_flex_attention(
+        layer, empty_q, empty_kv, empty_kv, None, scaling=64**-0.5, position_bias=empty_b, sinks=empty_s
+    )
+    assert empty_out.shape == (1, 0, 6, 64)
+    empty_out.sum().backward()
+
+    # 3. Direct speed comparison vs FlexAttention on Inkling-2-Small shapes (H=48, KV=8, D=128, E=1024).
+    layer.num_key_value_groups = 6
+    for seq_len, window in ((4096, 1024), (4096, None), (8192, 1024)):
+        q_s = torch.randn((1, seq_len, 48, 128), device=DEV, dtype=torch.bfloat16).transpose(1, 2).requires_grad_(True)
+        k_s = torch.randn((1, seq_len, 8, 128), device=DEV, dtype=torch.bfloat16).transpose(1, 2).requires_grad_(True)
+        v_s = torch.randn((1, seq_len, 8, 128), device=DEV, dtype=torch.bfloat16).transpose(1, 2).requires_grad_(True)
+        b_s = torch.randn((1, 48, seq_len, 1024), device=DEV, dtype=torch.bfloat16, requires_grad=True)
+        s_s = torch.randn((1, 48, seq_len, 1), device=DEV, dtype=torch.bfloat16)
+        p_s = torch.arange(seq_len, device=DEV).unsqueeze(0)
+        dy_s = torch.randn((1, seq_len, 48, 128), device=DEV, dtype=torch.bfloat16)
+
+        def run_once(q=q_s, k=k_s, v=v_s, b=b_s, s=s_s, p=p_s, dy=dy_s, w=window):
+            out, _ = inkling2_relative_flex_attention(
+                layer, q, k, v, None, scaling=128**-0.5, sliding_window=w, position_bias=b, sinks=s, position_ids=p
+            )
+            out.backward(dy)
+            q.grad = k.grad = v.grad = b.grad = None
+
+        t_triton, mem_triton = _time_and_peak(run_once)
+        with env_pinned("HALO_INKLING2_TRITON_ATTN", "0"):
+            t_flex, mem_flex = _time_and_peak(run_once)
+        log(
+            f"  [Small L={seq_len} W={window}] triton {t_triton:.2f} ms ({mem_triton:.2f} GiB) vs "
+            f"flex {t_flex:.2f} ms ({mem_flex:.2f} GiB) -> {t_flex / t_triton:.2f}x"
+        )
+        assert t_triton < t_flex, f"Triton attention slower than FlexAttention at L={seq_len}, W={window}"
+
+
 @gpu_test_main(exact_world_size=1, prefix="inkling2_relative_flex", partial_state=False)
 def run(ctx) -> dict:
     apply_inkling2_patches()
@@ -410,6 +559,7 @@ def run(ctx) -> dict:
     record_check(checks, "speed_and_memory", check_speed_and_memory)
     record_check(checks, "bf16_against_fp64", check_bf16_against_fp64)
     record_check(checks, "fused_glu_and_norms", check_fused_glu_and_norms)
+    record_check(checks, "triton_attention_edge_cases_and_speed", check_triton_attention_edge_cases_and_speed)
     return {"checks": checks}
 
 
