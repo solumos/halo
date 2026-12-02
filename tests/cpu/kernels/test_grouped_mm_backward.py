@@ -46,5 +46,26 @@ def test_int64_offsets_are_normalized_and_grads_keep_input_dtype():
     assert mat_b.grad is not None and mat_b.grad.dtype == torch.bfloat16
 
 
+def test_frozen_weight_does_not_save_input_activations():
+    """Under LoRA with frozen expert weights, saving mat_a would retain [N_sorted, H] per MoE layer unnecessarily."""
+    mat_a, mat_b, offs = _inputs()
+    mat_b = mat_b.detach().requires_grad_(False)
+    saved: list[torch.Tensor] = []
+
+    def _pack(tensor):
+        saved.append(tensor)
+        return tensor
+
+    with torch.autograd.graph.saved_tensors_hooks(_pack, lambda t: t):
+        out = grouped_mm(mat_a, mat_b, offs=offs)
+    assert all(tensor is not mat_a for tensor in saved), "mat_a was saved even though mat_b is frozen"
+    assert any(tensor is mat_b for tensor in saved), "mat_b must still be saved to compute mat_a.grad"
+    out.float().sum().backward()
+
+    ref_a = mat_a.detach().clone().requires_grad_(True)
+    _reference_grouped_mm(ref_a, mat_b, offs=offs.to(torch.int32)).float().sum().backward()
+    assert mat_a.grad is not None and torch.equal(mat_a.grad, ref_a.grad)
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

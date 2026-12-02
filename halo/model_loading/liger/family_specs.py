@@ -271,11 +271,13 @@ LIGER_FAMILY_SPECS: tuple[LigerFamilySpec, ...] = (
         upstream_off=("geglu", "rms_norm"),
     ),
     # Muse Glimmer. Upstream's applier swaps the `1 + w` sandwich norms, the rotary, the SwiGLU and the tower's
-    # LayerNorm, and no GPU row has compared those swaps with the eager forward, so this spec, which replaces it,
-    # declares no role: the run keeps the scoped cross-entropy. The composite's own head scales and softcaps.
+    # LayerNorm, and no GPU row has compared those swaps with the eager forward, so this spec keeps only the fused
+    # head loss (FLCE with `output_multiplier` and `final_logit_softcapping`, avoiding the `[B*S, 202048]` plane).
     LigerFamilySpec(
         model_types=("muse_glimmer", "muse_glimmer_text"),
         modeling_module="transformers.models.muse_glimmer.modeling_muse_glimmer",
+        causal_lm=("MuseGlimmerForConditionalGeneration",),
+        flce_default=True,
     ),
     # Inkling. `InklingMLP` scales its output by a trained `global_scale`, so the fused GLU would
     # drop a parameter; positions enter as a learned relative-logit bias, so there is no rotary.
@@ -347,14 +349,18 @@ LIGER_FAMILY_SPECS: tuple[LigerFamilySpec, ...] = (
     ),
     # Muse Spark. `MuseSparkRMSNorm` multiplies its weight in fp32, and runs weightless (`with_scale`) on the q/k,
     # attention-output, embedding and post-attention norms, which torch's fused kernel serves. The centered norm adds its
-    # `1 + w` in the weight's dtype, the post-FFN and post-expert norms scale before they normalize, the dense
-    # `MuseSparkTextMLP` is built on no released layer, and the head scales its logits before the softcap.
+    # `1 + w` in the weight's dtype, the post-FFN and post-expert norms scale before they normalize, and the dense
+    # `MuseSparkTextMLP` is built on no released layer (all covered by `halo/models/families/muse_spark.py`). FLCE by
+    # default with `output_multiplier` and `final_logit_softcapping`, as the `[B*S, 202048]` logits plane binds memory.
     LigerFamilySpec(
         model_types=("muse_spark", "muse_spark_text"),
         modeling_module="transformers.models.muse_spark.modeling_muse_spark",
         rms_norm=("MuseSparkRMSNorm",),
         rms_norm_casting_mode="gemma",
         rms_norm_kernel="native",
+        causal_lm=("MuseSparkForConditionalGeneration",),
+        rope=True,
+        flce_default=True,
     ),
     # Ling / Ring 2.0 (remote code). One spec, as the linear-attention variant reuses the V2 class names. No
     # `BailingMoeV2GroupRMSNorm`: it normalizes over `hidden_size // group_norm_size`, so LigerRMSNorm would reduce the
