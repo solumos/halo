@@ -68,13 +68,16 @@ _BLOCKS_PER_PROGRAM = 16
 # 64K registers over 2,048 threads, a lone tensor's launch's count. Uncapped, the per-tensor scalars a program holds
 # across its blocks take 48, and an SM fits 5 programs instead of 8.
 _ADAM_MAX_REGISTERS = 32
+# fp32 AdamW holds wider 32-bit vectors plus 4 base pointers; 64 regs fits 4 programs/SM without local-memory spills.
+_ADAM_FP32_MAX_REGISTERS = 64
 # Triton's launcher specializes an integer argument as divisible when it is a multiple of this, and a pointer
 # argument when its address is.
 _DIVISIBILITY = tl.constexpr(16)
 _DIVISIBILITY_FLAGS = ("NUMEL_DIVISIBLE", "P_ALIGNED", "GRAD_ALIGNED", "EA_ALIGNED", "EASQ_ALIGNED")
 _HPARAM_ROWS = _ROW_ONE_MINUS_BETA2.value + 1
+_PACKED_INT64_ROWS = _INDEX_ROWS + _HPARAM_ROWS // 2
 # Ring of pre-allocated pinned staging buffers so async H2D copies across launches never alias.
-_PINNED_RING_SLOTS = 16
+_PINNED_RING_SLOTS = 64
 
 
 @triton.constexpr_function
@@ -250,6 +253,10 @@ def _adam_fp32_kernel(
         ea_off = tl.multiple_of(ea_off, _DIVISIBILITY // ea_base.dtype.element_ty.itemsize)
     if EASQ_ALIGNED:
         easq_off = tl.multiple_of(easq_off, _DIVISIBILITY // easq_base.dtype.element_ty.itemsize)
+    p_ptr = p_base + p_off
+    grad_ptr = grad_base + grad_off
+    ea_ptr = ea_base + ea_off
+    easq_ptr = easq_base + easq_off
     if HAS_GRAD_SCALE:
         grad_scale = tl.load(grad_scale_ptr).to(grad_base.dtype.element_ty).to(tl.float32)
 
@@ -257,25 +264,24 @@ def _adam_fp32_kernel(
         offsets = block * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
         mask = offsets < n_elements
 
-        p = tl.load(p_base + p_off + offsets, mask=mask)
-        grad_raw = tl.load(grad_base + grad_off + offsets, mask=mask)
+        grad_raw = tl.load(grad_ptr + offsets, mask=mask)
         grad = grad_raw.to(tl.float32)
         if HAS_GRAD_SCALE:
             grad = (grad * grad_scale).to(grad_raw.dtype).to(tl.float32)
-        ea = tl.load(ea_base + ea_off + offsets, mask=mask)
-        easq = tl.load(easq_base + easq_off + offsets, mask=mask)
+        ea = tl.load(ea_ptr + offsets, mask=mask)
+        easq = tl.load(easq_ptr + offsets, mask=mask)
 
         ea = tl.fma(one_minus_beta1, grad, beta1 * ea)
         easq = tl.fma(one_minus_beta2, grad * grad, beta2 * easq)
 
-        tl.store(ea_base + ea_off + offsets, ea, mask=mask)
-        tl.store(easq_base + easq_off + offsets, easq, mask=mask)
+        tl.store(ea_ptr + offsets, ea, mask=mask)
+        tl.store(easq_ptr + offsets, easq, mask=mask)
 
-        p = p * wd_factor
+        p = tl.load(p_ptr + offsets, mask=mask) * wd_factor
         # Match PyTorch CUDA's scalar division (mul by fp32(1 / bc2_sqrt)); fma(..., 0.0) blocks contraction with + eps.
         denom = tl.fma(tl.math.sqrt_rn(easq), inv_bc2_sqrt, 0.0) + eps
         p = tl.fma(-step_size, tl.math.div_rn(ea, denom), p)
-        tl.store(p_base + p_off + offsets, p, mask=mask)
+        tl.store(p_ptr + offsets, p, mask=mask)
 
 
 class _FusedUpdate(NamedTuple):
@@ -322,23 +328,20 @@ class _CachedParam(NamedTuple):
 
 
 class _PinnedTableRing:
-    """Reusable pinned host staging buffers for fused launch index/hparam tables."""
+    """Reusable packed pinned host staging buffers (index + 16-byte-aligned hparams in one DMA) for fused launches."""
 
     def __init__(self) -> None:
-        self._index = [
-            torch.empty((_INDEX_ROWS, _MAX_TENSORS_PER_LAUNCH), dtype=torch.int64, pin_memory=True)
-            for _ in range(_PINNED_RING_SLOTS)
-        ]
-        self._hparams = [
-            torch.empty((_HPARAM_ROWS, _MAX_TENSORS_PER_LAUNCH), dtype=torch.float32, pin_memory=True)
+        # +1 int64 slack keeps the float32 hparams slice 16-byte aligned even when n_upd is odd.
+        self._packed = [
+            torch.empty(_PACKED_INT64_ROWS * _MAX_TENSORS_PER_LAUNCH + 1, dtype=torch.int64, pin_memory=True)
             for _ in range(_PINNED_RING_SLOTS)
         ]
         self._cursor = 0
 
-    def next_pair(self) -> tuple[Tensor, Tensor]:
+    def next_buffer(self) -> Tensor:
         slot = self._cursor
         self._cursor = (slot + 1) % _PINNED_RING_SLOTS
-        return self._index[slot], self._hparams[slot]
+        return self._packed[slot]
 
 
 def _step_hparams(group: dict, step: int) -> tuple[float, float, float, float, float, float]:
@@ -396,27 +399,26 @@ def _fused_update(p: Tensor, name: str, state: dict, group: dict) -> _FusedUpdat
     return _FusedUpdate(p, tensors, hparams, seed, _divisibility(tensors))
 
 
-def _fill_launch_rows(updates: Sequence[_FusedUpdate]) -> tuple[list[list[int]], int]:
-    """Build the 7 index rows and total program count, validating contiguity and element alignment."""
+def _fill_packed_tables(updates: Sequence[_FusedUpdate], packed_buf: Tensor) -> tuple[Tensor, int, int]:
+    """Pack index and 16-byte-aligned hparam tables into ``packed_buf`` and return ``(used_slice, hp_start,
+    num_programs)``."""
+    n_upd = len(updates)
+    idx_elems = _INDEX_ROWS * n_upd
+    # Pad to an even number of int64s so the float32 hparams view starts at a 16-byte boundary regardless of n_upd
+    # parity, preventing Triton from compiling a second unaligned hparam_table variant on odd tensor counts.
+    hp_start = (idx_elems + 1) & ~1
+    total_elems = hp_start + (_HPARAM_ROWS // 2) * n_upd
     p0, g0, ea0, easq0 = updates[0].tensors
     b_p, b_g, b_ea, b_easq = p0.data_ptr(), g0.data_ptr(), ea0.data_ptr(), easq0.data_ptr()
     s_p, s_g, s_ea, s_easq = p0.element_size(), g0.element_size(), ea0.element_size(), easq0.element_size()
     per_program = SR_BLOCK_SIZE * _BLOCKS_PER_PROGRAM
-    first_programs: list[int] = []
-    numels: list[int] = []
-    seeds: list[int] = []
-    p_offs: list[int] = []
-    g_offs: list[int] = []
-    ea_offs: list[int] = []
-    easq_offs: list[int] = []
+
+    idx_np = packed_buf[:idx_elems].view(_INDEX_ROWS, n_upd).numpy()
+    hp_np = packed_buf[hp_start:total_elems].view(torch.float32).view(_HPARAM_ROWS, n_upd).numpy()
     num_programs = 0
-    for update in updates:
+    for col, update in enumerate(updates):
         p_t, g_t, ea_t, easq_t = update.tensors
         n = p_t.numel()
-        first_programs.append(num_programs)
-        numels.append(n)
-        seeds.append(update.seed)
-
         p_bo = p_t.data_ptr() - b_p
         g_bo = g_t.data_ptr() - b_g
         ea_bo = ea_t.data_ptr() - b_ea
@@ -447,27 +449,40 @@ def _fill_launch_rows(updates: Sequence[_FusedUpdate]) -> tuple[list[list[int]],
                         f"tensor with strides {tensor.stride()} at byte offset {byte_offset} beside a "
                         f"{n}-element parameter"
                     )
-        p_offs.append(p_bo // s_p)
-        g_offs.append(g_bo // s_g)
-        ea_offs.append(ea_bo // s_ea)
-        easq_offs.append(easq_bo // s_easq)
+        idx_np[0, col] = num_programs
+        idx_np[1, col] = n
+        idx_np[2, col] = update.seed
+        idx_np[3, col] = p_bo // s_p
+        idx_np[4, col] = g_bo // s_g
+        idx_np[5, col] = ea_bo // s_ea
+        idx_np[6, col] = easq_bo // s_easq
         num_programs += (n + per_program - 1) // per_program
-    return [first_programs, numels, seeds, p_offs, g_offs, ea_offs, easq_offs], num_programs
+
+    start = 0
+    while start < n_upd:
+        cur_h = updates[start].hparams
+        end = start + 1
+        while end < n_upd and updates[end].hparams is cur_h:
+            end += 1
+        for r in range(_HPARAM_ROWS):
+            hp_np[r, start:end] = cur_h[r]
+        start = end
+    return packed_buf[:total_elems], hp_start, num_programs
 
 
 def _launch_tables(updates: Sequence[_FusedUpdate]) -> tuple[Tensor, Tensor, int]:
     """The int64 index table, the fp32 scalar table (rounded from Python floats as the launcher rounds a float
     argument) and the total program count. An empty update owns no program."""
-    rows, num_programs = _fill_launch_rows(updates)
-    index = torch.tensor(rows, dtype=torch.int64)
-    first_h = updates[0].hparams
-    if all(update.hparams is first_h for update in updates):
-        hparams = (
-            torch.tensor(first_h, dtype=torch.float32).unsqueeze(1).expand(_HPARAM_ROWS, len(updates)).contiguous()
-        )
-    else:
-        hparams = torch.tensor(list(zip(*(update.hparams for update in updates), strict=True)), dtype=torch.float32)
-    return index, hparams, num_programs
+    n_upd = len(updates)
+    idx_elems = _INDEX_ROWS * n_upd
+    hp_start = (idx_elems + 1) & ~1
+    packed = torch.empty(hp_start + (_HPARAM_ROWS // 2) * n_upd, dtype=torch.int64)
+    _, _, num_programs = _fill_packed_tables(updates, packed)
+    return (
+        packed[:idx_elems].view(_INDEX_ROWS, n_upd),
+        packed[hp_start:].view(torch.float32).view(_HPARAM_ROWS, n_upd),
+        num_programs,
+    )
 
 
 def _launch_fused(
@@ -502,7 +517,7 @@ def _launch_fused(
         BLOCKS_PER_PROGRAM=_BLOCKS_PER_PROGRAM,
         BLOCK_SIZE=SR_BLOCK_SIZE,
         num_warps=_ADAM_NUM_WARPS,
-        maxnreg=_ADAM_MAX_REGISTERS,
+        maxnreg=_ADAM_FP32_MAX_REGISTERS if p.dtype == torch.float32 else _ADAM_MAX_REGISTERS,
         **_specialization(update.divisible for update in updates),
     )
 
@@ -524,20 +539,11 @@ def _fused_adam_bf16_step(
     device = updates[0].tensors[0].device
     n_upd = len(updates)
     if device.type == "cuda" and table_ring is not None and n_upd <= _MAX_TENSORS_PER_LAUNCH:
-        rows, num_programs = _fill_launch_rows(updates)
-        idx_buf, hp_buf = table_ring.next_pair()
-        idx_slice = idx_buf[:, :n_upd]
-        idx_slice.numpy()[:] = rows
-        hp_slice = hp_buf[:, :n_upd]
-        first_h = updates[0].hparams
-        if all(update.hparams is first_h for update in updates):
-            hp_np = hp_slice.numpy()
-            for r in range(_HPARAM_ROWS):
-                hp_np[r, :] = first_h[r]
-        else:
-            hp_slice.numpy()[:] = list(zip(*(update.hparams for update in updates), strict=True))
-        index = idx_slice.to(device, non_blocking=True)
-        hparams = hp_slice.to(device, non_blocking=True)
+        used_buf, hp_start, num_programs = _fill_packed_tables(updates, table_ring.next_buffer())
+        dev_buf = used_buf.to(device, non_blocking=True)
+        idx_elems = _INDEX_ROWS * n_upd
+        index = dev_buf[:idx_elems].view(_INDEX_ROWS, n_upd)
+        hparams = dev_buf[hp_start:].view(torch.float32).view(_HPARAM_ROWS, n_upd)
     else:
         index, hparams, num_programs = _launch_tables(updates)
         # A pageable copy would synchronize the stream at the step's head.
