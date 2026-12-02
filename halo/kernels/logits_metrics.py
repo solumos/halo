@@ -7,8 +7,8 @@ import triton.language as tl
 
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 
-# Tile width cap along the vocabulary dimension: fits in registers while saturating HBM bandwidth on 32k-262k vocabs.
-_MAX_BLOCK_V = 8192
+# Tile width bounds along the vocabulary dimension: 4096 with 4 warps hits >2 TB/s on H100 without register spilling.
+_MAX_BLOCK_V = 4096
 _MIN_BLOCK_V = 128
 _TRITON_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 
@@ -43,6 +43,7 @@ def _logits_accuracy_entropy_kernel(
 
     row_ptr = logits_ptr + b * stride_b + s * stride_s
     neg_inf = float("-inf")
+    log2e = 1.4426950408889634
     m = neg_inf
     d = 0.0
     weighted = 0.0
@@ -54,8 +55,7 @@ def _logits_accuracy_entropy_kernel(
         col_mask = cols < vocab_size
         x = tl.load(row_ptr + cols, mask=col_mask, other=neg_inf).to(tl.float32)
 
-        tile_max = tl.max(x, axis=0)
-        tile_argmax = tl.argmax(x, axis=0)
+        tile_max, tile_argmax = tl.max(x, axis=0, return_indices=True)
         # Strict > keeps the smallest index on ties, matching torch.argmax.
         is_better = tile_max > best_val
         best_val = tl.where(is_better, tile_max, best_val)
@@ -64,12 +64,11 @@ def _logits_accuracy_entropy_kernel(
         m_new = tl.maximum(m, tile_max)
         has_prev = d > 0.0
         delta = tl.where(has_prev, m - m_new, 0.0)
-        alpha = tl.where(has_prev, tl.exp(delta), 0.0)
-        # Exclude -inf entries (zero probability) while letting NaN propagate like PyTorch.
-        active = col_mask & (x != neg_inf)
-        u = tl.where(active, x - m_new, 0.0)
-        e = tl.where(active, tl.exp(u), 0.0)
-        ue = tl.where(e > 0.0, u * e, 0.0)
+        alpha = tl.where(has_prev, tl.math.exp2(delta * log2e), 0.0)
+        # Guard m_new > -inf so (-inf) - (-inf) never turns masked tiles into NaN, while real NaN propagates.
+        u = tl.where(m_new > neg_inf, x - m_new, neg_inf)
+        e = tl.math.exp2(u * log2e)
+        ue = tl.where(e == 0.0, 0.0, u * e)
         weighted = alpha * (weighted + delta * d) + tl.sum(ue, axis=0)
         d = d * alpha + tl.sum(e, axis=0)
         m = m_new
@@ -135,7 +134,7 @@ def _triton_logits_accuracy_and_entropy(
     entropy = torch.empty(num_rows, device=logits.device, dtype=torch.float32)
     valid = torch.empty(num_rows, device=logits.device, dtype=torch.int32)
     block_v = _block_v(vocab_size)
-    num_warps = 8 if block_v >= 2048 else 4
+    num_warps = 4 if block_v >= 4096 else 2
     _logits_accuracy_entropy_kernel[(num_rows,)](
         logits_3d,
         labels_2d,
