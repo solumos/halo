@@ -90,5 +90,22 @@ def test_non_logging_step_issues_no_collective_on_any_rank(recording_dist):
     assert torch.equal(cb._counters[0], torch.zeros(4)), "counters must still be zeroed each step"
 
 
+def test_subsequent_logging_steps_reuse_agreed_shape_without_rank_max(recording_dist):
+    """After step 1 agrees a non-empty (num_layers, max_e) across ranks, later steps skip the extra rank_max sync."""
+    cb = _callback([torch.tensor([3.0, 1.0, 2.0, 2.0]), torch.tensor([2.0, 2.0, 2.0, 2.0])])
+
+    cb.on_step_end(args=None, state=_State(global_step=1), control=None)
+    assert recording_dist.calls == [(2,), (2, 4)], "step 1 must agree shape then all-reduce payload"
+
+    cb._counters = [torch.tensor([4.0, 0.0, 2.0, 2.0]), torch.tensor([1.0, 3.0, 2.0, 2.0])]
+    cb.on_step_end(args=None, state=_State(global_step=2), control=None)
+    assert recording_dist.calls == [(2,), (2, 4), (2, 4)], "step 2 must reuse agreed shape without a second rank_max"
+    assert [row.tolist() for row in cb._run_counts] == [[7, 1, 4, 4], [3, 5, 4, 4]]
+
+    cb._counters = [torch.ones(5), torch.ones(5)]
+    with pytest.raises(RuntimeError, match="router counts grew mid-run"):
+        cb.on_step_end(args=None, state=_State(global_step=3), control=None)
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
