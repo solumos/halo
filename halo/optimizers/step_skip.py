@@ -18,6 +18,8 @@ class DeviceStepSkipMixin:
     _armed_skip: Tensor | None = None
     # Shallow copies, None where a parameter had no entry.
     _state_before_step: list[tuple[Tensor, dict | None]] | None = None
+    # Fast path once every param has initialized tensor state: only state["step"] advances on host.
+    _step_only_groups: list[dict] | None = None
 
     def skip_next_step_if(self, flag: Tensor) -> None:
         """``flag`` is a 0-dim bool on the parameters' device."""
@@ -27,7 +29,13 @@ class DeviceStepSkipMixin:
         """Where ``skipped``, return every step count and state entry to its value before the step. Either way drop the
         recorded state, which would keep tensors a later ``load_state_dict`` replaces alive until the next step."""
         before_step, self._state_before_step = self._state_before_step, None
+        step_only_groups, self._step_only_groups = self._step_only_groups, None
         if not skipped:
+            return
+        if step_only_groups is not None:
+            for group in step_only_groups:
+                for p in group["params"]:
+                    self.state[p]["step"] -= 1
             return
         if before_step is None:
             raise RuntimeError(
@@ -43,13 +51,21 @@ class DeviceStepSkipMixin:
     def _take_step_skip(self, param_groups: list[dict]) -> Tensor | None:
         """A flagged step first records the state of ``param_groups``' parameters for :meth:`settle_step`."""
         flag, self._armed_skip = self._armed_skip, None
-        self._state_before_step = (
-            None
-            if flag is None
-            else [
-                (p, dict(self.state[p]) if p in self.state else None)
-                for group in param_groups
-                for p in group["params"]
-            ]
-        )
+        if flag is None:
+            self._state_before_step = None
+            self._step_only_groups = None
+            return None
+        state = self.state
+        if all(
+            (st := state.get(p)) is not None and len(st) > 1 and "step" in st
+            for group in param_groups
+            for p in group["params"]
+        ):
+            self._state_before_step = None
+            self._step_only_groups = param_groups
+            return flag
+        self._step_only_groups = None
+        self._state_before_step = [
+            (p, dict(state[p]) if p in state else None) for group in param_groups for p in group["params"]
+        ]
         return flag
