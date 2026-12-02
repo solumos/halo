@@ -66,9 +66,7 @@ def _triton_dtype(dtype: torch.dtype):
     return tl.int32
 
 
-def _can_use_triton(
-    indices: torch.Tensor, out: torch.Tensor, size: int, weights: torch.Tensor | None
-) -> bool:
+def _supports_triton(indices: torch.Tensor, out: torch.Tensor, size: int, weights: torch.Tensor | None) -> bool:
     if not indices.is_cuda or not out.is_cuda or size <= 0 or not out.is_contiguous():
         return False
     if indices.dtype not in _TRITON_INDEX_DTYPES or out.dtype not in _TRITON_OUT_DTYPES:
@@ -130,7 +128,7 @@ def sync_free_bincount(
     """The caller filters out-of-range values, which ``scatter_add_`` would write out of bounds. ``dtype`` is fp32
     where counts feed metric math, int64 where they become offsets (integer adds are exactly associative)."""
     counts = torch.zeros(size, dtype=dtype, device=indices.device)
-    if _can_use_triton(indices, counts, size, weights):
+    if _supports_triton(indices, counts, size, weights):
         return _triton_histogram_into(counts, indices, size, weights)
     if indices.numel() == 0:
         return counts
@@ -143,7 +141,7 @@ def accumulate_bincount(
     """``counter`` is ``None`` until the first forward that routes and is added into in place afterwards."""
     if counter is None:
         return sync_free_bincount(indices, size, weights=weights)
-    if _can_use_triton(indices, counter, size, weights):
+    if _supports_triton(indices, counter, size, weights):
         return _triton_histogram_into(counter, indices, size, weights)
     counts = _eager_bincount(indices, size, counter.dtype, weights)
     return counter.add_(counts)
