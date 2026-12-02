@@ -23,6 +23,19 @@ from halo.models.upstream.upstream_guard import resolve_cache_name, takes_legacy
 
 # Captured before any patch so the CPU / unsupported-kwarg fallback below cannot recurse.
 _TORCH_CROSS_ENTROPY = F.cross_entropy
+# Transient logits budget per FLCE chunk (1 GiB = 4,096 bf16 rows at V=131,072), keeping small/medium batches in
+# full Tensor-Core-saturating chunks instead of Liger's default chunk_mem_const=1 (~32 tiny chunks).
+_FLCE_LOGIT_BUDGET_BYTES = 1024 * 1024 * 1024
+
+
+def _flce_chunk_mem_const(hidden_states: torch.Tensor, vocab_size: int) -> int:
+    """``chunk_mem_const`` capping each FLCE chunk's transient logits near :data:`_FLCE_LOGIT_BUDGET_BYTES`."""
+    hidden_size = max(hidden_states.shape[-1], 1)
+    n_tokens = hidden_states.numel() // hidden_size
+    elem_size = max(hidden_states.element_size(), 1)
+    target_rows = max(1, _FLCE_LOGIT_BUDGET_BYTES // (max(vocab_size, 1) * elem_size))
+    target_chunks = max(1, (n_tokens + target_rows - 1) // target_rows)
+    return max(1, vocab_size // (target_chunks * hidden_size))
 
 
 @functools.lru_cache(maxsize=1)
@@ -144,6 +157,9 @@ def _fused_causal_lm_loss(
     fused_hidden_states = transform.scale_hidden(hidden_states)
     if transform.logit_scale is not None:
         fused_hidden_states = fused_hidden_states * transform.logit_scale
+    loss_kwargs = dict(kwargs)
+    if "chunk_mem_const" not in loss_kwargs:
+        loss_kwargs["chunk_mem_const"] = _flce_chunk_mem_const(fused_hidden_states, model.lm_head.weight.shape[0])
     result = LigerForCausalLMLoss(
         hidden_states=fused_hidden_states,
         lm_head_weight=model.lm_head.weight,
@@ -151,7 +167,7 @@ def _fused_causal_lm_loss(
         shift_labels=shift_labels,
         # Off the head, as a composite wrapper's `config.hidden_size` is the wrapper's.
         hidden_size=model.lm_head.weight.shape[-1],
-        **kwargs,
+        **loss_kwargs,
     )
     loss, _, token_accuracy, _ = unpack_cross_entropy_result(result)
     return loss, token_accuracy
@@ -264,6 +280,7 @@ def fused_head_ce_sum(
         softcap=transform.softcap,
         accum_dtype=torch.float32,
         return_predicted_tokens=True,
+        chunk_mem_const=_flce_chunk_mem_const(fused_hidden, weight.shape[0]),
     )
     return result.loss, result.predicted_tokens
 

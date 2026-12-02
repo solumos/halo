@@ -122,6 +122,7 @@ class LigerFamilySpec:
 LIGER_FAMILY_SPECS: tuple[LigerFamilySpec, ...] = (
     # Mistral 4, the text tower of `mistral3` checkpoints such as Mistral Small 4. Rotary is
     # interleaved (`rope_interleave`) YARN; the llama-4 log scale is applied to the queries after it.
+    # FLCE by default, as the `[B*S, 131072]` logits plane binds memory and bandwidth.
     LigerFamilySpec(
         model_types=("mistral4",),
         modeling_module="transformers.models.mistral4.modeling_mistral4",
@@ -129,6 +130,7 @@ LIGER_FAMILY_SPECS: tuple[LigerFamilySpec, ...] = (
         rms_norm_kernel="native",
         glu_mlp=("Mistral4MLP",),
         causal_lm=("Mistral4ForCausalLM",),
+        flce_default=True,
     ),
     # Zaya. RMSNorm only besides the loss: the EP layer replaces `ZayaSparseMoeBlock`, and the
     # rotary is partial. FLCE by default, as the `[B*S, 262272]` logits plane is the binding limit.
@@ -358,3 +360,9 @@ LIGER_FAMILY_SPECS: tuple[LigerFamilySpec, ...] = (
         glu_mlp=("BailingMoeV3MLP",),
     ),
 )
+
+# Composite wrappers whose `*ForConditionalGeneration.forward` runs `self.model(...) -> lm_head -> loss_function`
+# directly with no extra post-head terms, so `build_lce_forward` can patch the wrapper head itself.
+WRAPPER_CAUSAL_LM_HEADS: dict[str, tuple[str, str]] = {
+    "mistral3": ("transformers.models.mistral3.modeling_mistral3", "Mistral3ForConditionalGeneration"),
+}

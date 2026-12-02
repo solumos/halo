@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import functools
+import importlib
 from collections.abc import Callable
 from types import MethodType, ModuleType
 
@@ -220,6 +221,15 @@ def apply_fused_modules(module: ModuleType, spec: LigerFamilySpec, flags: dict) 
         patched.append(f"FusedLinearCrossEntropy({', '.join(spec.causal_lm)})")
 
     return patched
+
+
+def apply_wrapper_lce_head(wrapper_target: tuple[str, str], spec: LigerFamilySpec) -> str:
+    """Patch a composite wrapper's ``*ForConditionalGeneration.forward`` with :func:`build_lce_forward`. Idempotent."""
+    module_path, class_name = wrapper_target
+    module = importlib.import_module(module_path)
+    cls = _named_class(module, class_name, spec)
+    patch_layer_forward(cls, build_lce_forward(spec.router_aux_loss_in_head, spec.fp32_logits))
+    return f"FusedLinearCrossEntropy({class_name})"
 
 
 def _bind_forward(module: nn.Module, forward: Callable) -> None:

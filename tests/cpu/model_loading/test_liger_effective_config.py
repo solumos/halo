@@ -19,7 +19,7 @@ from transformers.utils import CONFIG_NAME
 from halo.checkpoint.config_export import save_model_config
 from halo.model_loading.liger import dispatch
 from halo.model_loading.liger.applier import LigerApplier
-from halo.model_loading.liger.cross_entropy import _TORCH_CROSS_ENTROPY, liger_cross_entropy
+from halo.model_loading.liger.cross_entropy import _TORCH_CROSS_ENTROPY, _flce_chunk_mem_const, liger_cross_entropy
 from halo.model_loading.liger.dispatch import finalize_liger_after_direct_load
 from halo.model_loading.liger.family_specs import LIGER_FAMILY_SPECS
 from halo.models.attention.gpt_oss_sinks import RESOLVED_SINKS_RESET_ATTR, SinksPolicy
@@ -328,10 +328,30 @@ def test_user_requested_flce_yields_the_defaulted_cross_entropy(monkeypatch):
 
 def test_cross_entropy_default_stays_on_without_an_flce_request(monkeypatch):
     applier = _RecordingApplier()
-    monkeypatch.setitem(dispatch._TOOLKIT_LIGER_APPLIERS, "mistral4", applier)
-    config = types.SimpleNamespace(model_type="mistral4", text_config=None)
+    monkeypatch.setitem(dispatch._TOOLKIT_LIGER_APPLIERS, "laguna", applier)
+    config = types.SimpleNamespace(model_type="laguna", text_config=None)
     applied = dispatch.apply_liger_kernel(config, None)
     assert applied["cross_entropy"] is True and applied["fused_linear_cross_entropy"] is False
+
+
+def test_mistral3_wrapper_with_mistral4_tower_defaults_to_flce(monkeypatch):
+    """``WRAPPER_CAUSAL_LM_HEADS`` covers ``mistral3``, so FLCE resolves on for a ``mistral4`` composite."""
+    applier = _RecordingApplier()
+    monkeypatch.setitem(dispatch._TOOLKIT_LIGER_APPLIERS, "mistral4", applier)
+    applied = dispatch.apply_liger_kernel(_wrapper_config("mistral3", "mistral4"), None)
+    assert applied["fused_linear_cross_entropy"] is True
+    assert applied["cross_entropy"] is False
+    assert applier.calls == [applied]
+
+
+@pytest.mark.parametrize(
+    ("tokens", "expected_const"),
+    [(1024, 32), (4096, 32), (8192, 16), (16384, 8), (32768, 4), (49152, 2)],
+)
+def test_flce_chunk_mem_const_bounds_transient_logits(tokens, expected_const):
+    """At V=131,072 and H=4,096 bf16, each chunk stays within ~1 GiB instead of Liger's 32 tiny micro-chunks."""
+    hidden = torch.empty((1, tokens, 4096), dtype=torch.bfloat16)
+    assert _flce_chunk_mem_const(hidden, 131072) == expected_const
 
 
 def test_user_setting_both_loss_kernels_is_refused_by_name(monkeypatch):
@@ -462,9 +482,9 @@ def test_an_export_carries_no_run_scoped_halo_keys(monkeypatch, tmp_path, family
 
 
 def test_the_large_vocab_families_still_default_to_flce(subtests):
-    """Losing the default silently puts GLM-4.7-Flash, DeepSeek-V4 and Zaya back on the full ``[seq, vocab]`` logits
-    plane."""
-    for model_type in ["deepseek_v4", "glm4_moe_lite", "zaya"]:
+    """Losing the default silently puts GLM-4.7-Flash, DeepSeek-V4, Mistral 4 and Zaya back on the full
+    ``[seq, vocab]`` logits plane."""
+    for model_type in ["deepseek_v4", "glm4_moe_lite", "mistral4", "zaya"]:
         with subtests.test(model_type):
             defaults = dispatch._PER_MODEL_DEFAULTS[model_type]
             assert defaults == {"cross_entropy": False, "fused_linear_cross_entropy": True}
