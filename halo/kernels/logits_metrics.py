@@ -7,19 +7,21 @@ import triton.language as tl
 
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 
-# Tile width bounds along the vocabulary dimension: 4096 with 4 warps hits >2 TB/s on H100 without register spilling.
+# Tile width bounds along the vocabulary dimension: 4096 with 8 warps keeps ~64 regs/thread for high H100/B300 occupancy.
 _MAX_BLOCK_V = 4096
 _MIN_BLOCK_V = 128
+_SPLIT_V_MAX_ROWS = 1024
+_SPLIT_V_MIN_VOCAB = 65536
+_SPLIT_V_COUNT = 8
 _TRITON_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["seq_len", "stride_b", "label_stride_b"])
 def _logits_accuracy_entropy_kernel(
     logits_ptr,
     labels_ptr,
-    correct_ptr,
+    counts_ptr,
     entropy_ptr,
-    valid_ptr,
     seq_len,
     vocab_size,
     stride_b,
@@ -36,9 +38,7 @@ def _logits_accuracy_entropy_kernel(
     s = pid - b * seq_len
     label = tl.load(labels_ptr + b * label_stride_b + s * label_stride_s)
     if label == ignore_index:
-        tl.store(correct_ptr + pid, 0)
         tl.store(entropy_ptr + pid, 0.0)
-        tl.store(valid_ptr + pid, 0)
         return
 
     row_ptr = logits_ptr + b * stride_b + s * stride_s
@@ -74,13 +74,152 @@ def _logits_accuracy_entropy_kernel(
         m = m_new
 
     entropy = tl.log(d) - weighted / d
-    tl.store(correct_ptr + pid, (best_idx == label).to(tl.int32))
     tl.store(entropy_ptr + pid, entropy)
-    tl.store(valid_ptr + pid, 1)
+    tl.atomic_add(counts_ptr + 1, 1)
+    if best_idx == label:
+        tl.atomic_add(counts_ptr, 1)
+
+
+@triton.jit(do_not_specialize=["seq_len", "stride_b", "label_stride_b"])
+def _logits_metrics_split_v_kernel(
+    logits_ptr,
+    labels_ptr,
+    part_m_ptr,
+    part_d_ptr,
+    part_w_ptr,
+    part_val_ptr,
+    part_idx_ptr,
+    seq_len,
+    vocab_size,
+    stride_b,
+    stride_s,
+    label_stride_b,
+    label_stride_s,
+    ignore_index,
+    chunk_cols,
+    SPLIT_V: tl.constexpr,
+    BLOCK_V: tl.constexpr,
+):
+    """Short-sequence 2-D split-V stage filling SMs across ``(num_rows, SPLIT_V)`` before the tiny combine pass."""
+    pid = tl.program_id(0).to(tl.int64)
+    split_id = tl.program_id(1)
+    b = pid // seq_len
+    s = pid - b * seq_len
+    if tl.load(labels_ptr + b * label_stride_b + s * label_stride_s) == ignore_index:
+        return
+
+    col_begin = split_id * chunk_cols
+    col_end = tl.minimum(col_begin + chunk_cols, vocab_size)
+    row_ptr = logits_ptr + b * stride_b + s * stride_s
+    neg_inf = float("-inf")
+    log2e = 1.4426950408889634
+    m = neg_inf
+    d = 0.0
+    weighted = 0.0
+    best_val = neg_inf
+    best_idx = 0
+
+    for col_start in range(col_begin, col_end, BLOCK_V):
+        cols = col_start + tl.arange(0, BLOCK_V)
+        col_mask = cols < col_end
+        x = tl.load(row_ptr + cols, mask=col_mask, other=neg_inf).to(tl.float32)
+
+        tile_max, tile_argmax = tl.max(x, axis=0, return_indices=True)
+        is_better = tile_max > best_val
+        best_val = tl.where(is_better, tile_max, best_val)
+        best_idx = tl.where(is_better, col_start + tile_argmax, best_idx)
+
+        m_new = tl.maximum(m, tile_max)
+        has_prev = d > 0.0
+        delta = tl.where(has_prev, m - m_new, 0.0)
+        alpha = tl.where(has_prev, tl.math.exp2(delta * log2e), 0.0)
+        u = tl.where(m_new > neg_inf, x - m_new, neg_inf)
+        e = tl.math.exp2(u * log2e)
+        ue = tl.where(e == 0.0, 0.0, u * e)
+        weighted = alpha * (weighted + delta * d) + tl.sum(ue, axis=0)
+        d = d * alpha + tl.sum(e, axis=0)
+        m = m_new
+
+    out_slot = pid * SPLIT_V + split_id
+    tl.store(part_m_ptr + out_slot, m)
+    tl.store(part_d_ptr + out_slot, d)
+    tl.store(part_w_ptr + out_slot, weighted)
+    tl.store(part_val_ptr + out_slot, best_val)
+    tl.store(part_idx_ptr + out_slot, best_idx)
+
+
+@triton.jit(do_not_specialize=["seq_len", "label_stride_b"])
+def _logits_metrics_combine_kernel(
+    labels_ptr,
+    part_m_ptr,
+    part_d_ptr,
+    part_w_ptr,
+    part_val_ptr,
+    part_idx_ptr,
+    counts_ptr,
+    entropy_ptr,
+    seq_len,
+    label_stride_b,
+    label_stride_s,
+    ignore_index,
+    SPLIT_V: tl.constexpr,
+):
+    """Combine ``SPLIT_V`` shifted online-LSE and left-tie-broken argmax partials per supervised row."""
+    pid = tl.program_id(0).to(tl.int64)
+    b = pid // seq_len
+    s = pid - b * seq_len
+    label = tl.load(labels_ptr + b * label_stride_b + s * label_stride_s)
+    if label == ignore_index:
+        tl.store(entropy_ptr + pid, 0.0)
+        return
+
+    base = pid * SPLIT_V
+    neg_inf = float("-inf")
+    log2e = 1.4426950408889634
+    m = neg_inf
+    d = 0.0
+    weighted = 0.0
+    best_val = neg_inf
+    best_idx = 0
+
+    for k in tl.static_range(SPLIT_V):
+        slot = base + k
+        vk = tl.load(part_val_ptr + slot)
+        ik = tl.load(part_idx_ptr + slot)
+        is_better = vk > best_val
+        best_val = tl.where(is_better, vk, best_val)
+        best_idx = tl.where(is_better, ik, best_idx)
+
+        mk = tl.load(part_m_ptr + slot)
+        dk = tl.load(part_d_ptr + slot)
+        wk = tl.load(part_w_ptr + slot)
+        # Keep NaN in dk/wk alive while skipping empty chunks (dk == 0.0).
+        has_k = ~(dk == 0.0)
+        m_new = tl.where(has_k, tl.maximum(m, mk), m)
+        has_prev = ~(d == 0.0)
+        delta_prev = tl.where(has_prev, m - m_new, 0.0)
+        alpha_prev = tl.where(has_prev, tl.math.exp2(delta_prev * log2e), 0.0)
+        delta_k = tl.where(has_k, mk - m_new, 0.0)
+        alpha_k = tl.where(has_k, tl.math.exp2(delta_k * log2e), 0.0)
+        weighted = alpha_prev * (weighted + delta_prev * d) + tl.where(has_k, alpha_k * (wk + delta_k * dk), 0.0)
+        d = d * alpha_prev + tl.where(has_k, dk * alpha_k, 0.0)
+        m = m_new
+
+    entropy = tl.log(d) - weighted / d
+    tl.store(entropy_ptr + pid, entropy)
+    tl.atomic_add(counts_ptr + 1, 1)
+    if best_idx == label:
+        tl.atomic_add(counts_ptr, 1)
 
 
 def _block_v(vocab_size: int) -> int:
     return max(_MIN_BLOCK_V, min(_MAX_BLOCK_V, triton.next_power_of_2(vocab_size)))
+
+
+def _num_warps_for_block(block_v: int) -> int:
+    if block_v >= 4096:
+        return 8
+    return 4 if block_v >= 1024 else 2
 
 
 def _eager_logits_accuracy_and_entropy(
@@ -130,28 +269,71 @@ def _triton_logits_accuracy_and_entropy(
         zero_i = logits.new_zeros((), dtype=torch.int64)
         zero_f = logits.new_zeros((), dtype=torch.float32)
         return zero_i, zero_f, zero_i
-    correct = torch.empty(num_rows, device=logits.device, dtype=torch.int32)
+    counts = torch.zeros(2, device=logits.device, dtype=torch.int32)
     entropy = torch.empty(num_rows, device=logits.device, dtype=torch.float32)
-    valid = torch.empty(num_rows, device=logits.device, dtype=torch.int32)
     block_v = _block_v(vocab_size)
-    num_warps = 4 if block_v >= 4096 else 2
-    _logits_accuracy_entropy_kernel[(num_rows,)](
-        logits_3d,
-        labels_2d,
-        correct,
-        entropy,
-        valid,
-        seq_len,
-        vocab_size,
-        logits_3d.stride(0),
-        logits_3d.stride(1),
-        labels_2d.stride(0),
-        labels_2d.stride(1),
-        ignore_index,
-        BLOCK_V=block_v,
-        num_warps=num_warps,
-    )
-    return correct.sum(dtype=torch.int64), entropy.sum(dtype=torch.float32), valid.sum(dtype=torch.int64)
+    num_warps = _num_warps_for_block(block_v)
+    if num_rows < _SPLIT_V_MAX_ROWS and vocab_size >= _SPLIT_V_MIN_VOCAB:
+        split_v = _SPLIT_V_COUNT
+        chunk_cols = triton.cdiv(triton.cdiv(vocab_size, split_v), block_v) * block_v
+        part_m = torch.empty((num_rows, split_v), device=logits.device, dtype=torch.float32)
+        part_d = torch.empty((num_rows, split_v), device=logits.device, dtype=torch.float32)
+        part_w = torch.empty((num_rows, split_v), device=logits.device, dtype=torch.float32)
+        part_val = torch.empty((num_rows, split_v), device=logits.device, dtype=torch.float32)
+        part_idx = torch.empty((num_rows, split_v), device=logits.device, dtype=torch.int32)
+        _logits_metrics_split_v_kernel[(num_rows, split_v)](
+            logits_3d,
+            labels_2d,
+            part_m,
+            part_d,
+            part_w,
+            part_val,
+            part_idx,
+            seq_len,
+            vocab_size,
+            logits_3d.stride(0),
+            logits_3d.stride(1),
+            labels_2d.stride(0),
+            labels_2d.stride(1),
+            ignore_index,
+            chunk_cols,
+            SPLIT_V=split_v,
+            BLOCK_V=block_v,
+            num_warps=num_warps,
+        )
+        _logits_metrics_combine_kernel[(num_rows,)](
+            labels_2d,
+            part_m,
+            part_d,
+            part_w,
+            part_val,
+            part_idx,
+            counts,
+            entropy,
+            seq_len,
+            labels_2d.stride(0),
+            labels_2d.stride(1),
+            ignore_index,
+            SPLIT_V=split_v,
+            num_warps=1,
+        )
+    else:
+        _logits_accuracy_entropy_kernel[(num_rows,)](
+            logits_3d,
+            labels_2d,
+            counts,
+            entropy,
+            seq_len,
+            vocab_size,
+            logits_3d.stride(0),
+            logits_3d.stride(1),
+            labels_2d.stride(0),
+            labels_2d.stride(1),
+            ignore_index,
+            BLOCK_V=block_v,
+            num_warps=num_warps,
+        )
+    return counts[0].to(torch.int64), entropy.sum(dtype=torch.float32), counts[1].to(torch.int64)
 
 
 @torch.no_grad()

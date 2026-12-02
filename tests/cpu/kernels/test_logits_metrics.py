@@ -97,6 +97,14 @@ _, nan_ent, nan_tok = _triton_logits_accuracy_and_entropy(nan_logits, nan_labels
 if int(nan_tok.item()) != 1 or not math.isnan(float(nan_ent.item())):
     findings.append(f"nan_propagation: ent={{nan_ent.item()}} tok={{nan_tok.item()}}")
 
+# 6. Exercise the short-seq split-V combine path (ties across chunks + ignored rows + NaN propagation).
+logits_metrics._SPLIT_V_MIN_VOCAB = 128
+check_case("split_v_ties", tie_logits, tie_labels)
+check_case("split_v_large_offset", shifted, shifted_labels, ref_logits=ref_shifted)
+_, nan_ent_sv, nan_tok_sv = _triton_logits_accuracy_and_entropy(nan_logits, nan_labels, LABEL_IGNORE_INDEX)
+if int(nan_tok_sv.item()) != 1 or not math.isnan(float(nan_ent_sv.item())):
+    findings.append(f"split_v_nan_propagation: ent={{nan_ent_sv.item()}} tok={{nan_tok_sv.item()}}")
+
 print({_MARKER!r} + "|".join(findings))
 """
 
