@@ -33,7 +33,7 @@ and is clean to grouped-GEMM reduction noise.
 - The shared rope head. `kv_a_proj_with_mqa` produces one rotary K vector broadcast to all heads. The broadcast is materialized before the Ulysses all-to-all so the head-dim scatter has a contiguous tensor.
 - The llama-4 position scale. transformers' own `get_llama_4_attn_scale` multiplies Q after RoPE, in `_apply_rotary` on the local chunk before the all-to-all, read off the `position_ids` the decoder hands the attention. A `rope_parameters` without `llama_4_scaling_beta` or `original_max_position_embeddings` is refused at construction rather than trained unscaled.
 
-RoPE follows `config.rope_interleave`: rotate-half (`apply_rotary_pos_emb`) or interleaved pairs (`apply_rotary_pos_emb_interleave`).
+RoPE follows `config.rope_interleave`: rotate-half (`apply_rotary_pos_emb`) or interleaved pairs (`apply_rotary_pos_emb_interleave`). On CUDA without an active KV cache, `apply_mistral4_patches` runs MLA Q-RoPE + llama-4 scaling and KV-RoPE + head expansion on fused BSHD Triton kernels (`halo/kernels/mla_rotary.py`); set `HALO_MISTRAL4_MLA_KERNELS=0` to restore upstream's eager forward.
 
 ## TP
 

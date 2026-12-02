@@ -1,0 +1,114 @@
+#!/usr/bin/env python
+"""Fused MLA Q-RoPE + llama-4 scale and KV-RoPE + expand kernels against Mistral4's eager upstream ops, forward and
+backward, under Triton's interpreter in a fresh process."""
+
+from __future__ import annotations
+
+import pytest
+
+from halo.models.families.mistral4 import patch_mistral4_attention
+from tests.common.repo import probe_findings
+
+_MARKER = "MLA_ROTARY_MISMATCHES:"
+_PROBE = f"""
+import os
+os.environ["TRITON_INTERPRET"] = "1"
+import torch
+from transformers.models.mistral4.modeling_mistral4 import (
+    apply_rotary_pos_emb,
+    apply_rotary_pos_emb_interleave,
+    get_llama_4_attn_scale,
+)
+from halo.kernels.mla_rotary import mla_kv_rope_expand, mla_q_rope_scale
+
+
+def eager_q_rope_scale(q, cos, sin, pos, d_nope, d_rope, beta, orig_max_pe, interleave):
+    q_bhsd = q.transpose(1, 2)
+    q_pass, q_rot = torch.split(q_bhsd, [d_nope, d_rope], dim=-1)
+    dummy_k = torch.zeros_like(q_rot[:, :1])
+    if interleave:
+        q_rot, _ = apply_rotary_pos_emb_interleave(q_rot, dummy_k, cos, sin)
+    else:
+        q_rot, _ = apply_rotary_pos_emb(q_rot, dummy_k, cos, sin)
+    out = torch.cat((q_pass, q_rot), dim=-1)
+    out = out * get_llama_4_attn_scale(pos, beta, orig_max_pe).to(out.dtype)
+    return out.transpose(1, 2)
+
+
+def eager_kv_rope_expand(kv_b, k_rot, cos, sin, d_nope, d_rope, d_v, interleave):
+    bsz, seq, heads, _ = kv_b.shape
+    k_rot_4d = k_rot.view(bsz, 1, seq, d_rope)
+    dummy_q = torch.zeros_like(k_rot_4d)
+    if interleave:
+        _, k_rot_emb = apply_rotary_pos_emb_interleave(dummy_q, k_rot_4d, cos, sin)
+    else:
+        _, k_rot_emb = apply_rotary_pos_emb(dummy_q, k_rot_4d, cos, sin)
+    kv_bhsd = kv_b.transpose(1, 2)
+    k_nope, v = torch.split(kv_bhsd, [d_nope, d_v], dim=-1)
+    k = torch.cat((k_nope, k_rot_emb.expand(-1, heads, -1, -1)), dim=-1)
+    return k.transpose(1, 2), v.transpose(1, 2)
+
+
+findings = []
+torch.manual_seed(0)
+d_nope, d_rope, d_v = 16, 16, 24
+beta, orig_max_pe = 0.1, 8
+for interleave in (True, False):
+    for dtype, atol, rtol in ((torch.float32, 1e-5, 1e-5), (torch.bfloat16, 2e-2, 2e-2)):
+        bsz, seq, heads = 2, 19, 4
+        q0 = torch.randn(bsz, seq, heads, d_nope + d_rope, dtype=dtype)
+        kv0 = torch.randn(bsz, seq, heads, d_nope + d_v, dtype=dtype)
+        kr0 = torch.randn(bsz, seq, d_rope, dtype=dtype)
+        angles = torch.randn(bsz, seq, d_rope // 2, dtype=torch.float32)
+        emb = torch.cat((angles, angles), dim=-1)
+        cos, sin = emb.cos().to(dtype), emb.sin().to(dtype)
+        # Span both inside and past orig_max_pe so llama-4 scale != 1.0 is exercised.
+        pos = torch.arange(seq, dtype=torch.long).unsqueeze(0).expand(bsz, seq).contiguous()
+        pos[1] += orig_max_pe
+
+        qf, qe = q0.clone().requires_grad_(True), q0.clone().requires_grad_(True)
+        out_f = mla_q_rope_scale(
+            qf, cos, sin, pos, d_nope=d_nope, d_rope=d_rope, beta=beta, orig_max_pe=orig_max_pe, interleave=interleave
+        )
+        out_e = eager_q_rope_scale(qe, cos, sin, pos, d_nope, d_rope, beta, orig_max_pe, interleave)
+        dy = torch.randn_like(out_e)
+        out_f.backward(dy)
+        out_e.backward(dy)
+        if not torch.allclose(out_f.detach(), out_e.detach(), atol=atol, rtol=rtol):
+            findings.append(f"q fwd mismatch interleave={{interleave}} dtype={{dtype}}")
+        if not torch.allclose(qf.grad, qe.grad, atol=atol, rtol=rtol):
+            findings.append(f"q bwd mismatch interleave={{interleave}} dtype={{dtype}}")
+
+        kvf, kve = kv0.clone().requires_grad_(True), kv0.clone().requires_grad_(True)
+        krf, kre = kr0.clone().requires_grad_(True), kr0.clone().requires_grad_(True)
+        kf, vf = mla_kv_rope_expand(
+            kvf, krf, cos, sin, d_nope=d_nope, d_rope=d_rope, d_v=d_v, interleave=interleave
+        )
+        ke, ve = eager_kv_rope_expand(kve, kre, cos, sin, d_nope, d_rope, d_v, interleave)
+        dk, dv = torch.randn_like(ke), torch.randn_like(ve)
+        (kf * dk).sum().add((vf * dv).sum()).backward()
+        (ke * dk).sum().add((ve * dv).sum()).backward()
+        if not torch.allclose(kf.detach(), ke.detach(), atol=atol, rtol=rtol):
+            findings.append(f"k fwd mismatch interleave={{interleave}} dtype={{dtype}}")
+        if not torch.allclose(vf.detach(), ve.detach(), atol=0, rtol=0):
+            findings.append(f"v fwd mismatch interleave={{interleave}} dtype={{dtype}}")
+        if not torch.allclose(kvf.grad, kve.grad, atol=atol, rtol=rtol):
+            findings.append(f"kv_b bwd mismatch interleave={{interleave}} dtype={{dtype}}")
+        if not torch.allclose(krf.grad, kre.grad, atol=atol, rtol=rtol):
+            findings.append(f"k_rot bwd mismatch interleave={{interleave}} dtype={{dtype}}")
+
+print({_MARKER!r} + "|".join(findings))
+"""
+
+
+def test_mla_rotary_kernels_match_mistral4_eager_interpreted():
+    assert probe_findings(_PROBE, _MARKER) == []
+
+
+def test_patch_mistral4_attention_is_idempotent():
+    patch_mistral4_attention()
+    patch_mistral4_attention()
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
