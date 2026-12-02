@@ -1,14 +1,17 @@
 #!/usr/bin/env python
-"""Inkling 2's block attention residual at Inkling-2-Small's width (4608), over the eight finished blocks of the final
-residual, 8,192 tokens, one and three queries: the toolkit's matmul forward matches upstream's residual, which
-transformers 5.24 runs as the eager attention, and peaks no higher in its forward and backward."""
+"""Inkling 2's block attention residual, dual-norm-cat, and short-convolution Triton kernels: parity against upstream
+eager math across partial-grad/zero-block/single-pass/multi-pass/packed-doc edge cases and peak memory/speed."""
 
+import math
 import time
 from types import SimpleNamespace
 
 import torch
+import torch.nn.functional as F
 from transformers.models.inkling2.modeling_inkling2 import Inkling2BlockAttentionResidual
 
+from halo.kernels.inkling2_conv import fused_dynamic_short_conv, fused_static_short_conv
+from halo.kernels.inkling2_residual import fused_attention_residual, fused_dual_norm_cat
 from halo.models.families.inkling2 import UPSTREAM_BLOCK_ATTENTION_RESIDUAL_FORWARD, _block_attention_residual_forward
 from tests.common.harness import gpu_test_main, record_check
 from tests.common.rank_log import log
@@ -62,11 +65,157 @@ def check_matches_upstream_in_no_more_memory(num_queries: int) -> None:
     assert toolkit[3] <= upstream[3], f"the toolkit residual peaks at {toolkit[3]:.2f} GiB, upstream {upstream[3]:.2f}"
 
 
+def check_residual_edge_cases_and_dual_norm() -> None:
+    """Zero-block residual, partial-grad flags (LoRA WRITE_DA=False & query-only WRITE_DX=False), and both
+    single-pass (H=2304) and multi-pass (H=4608) ``fused_dual_norm_cat`` match fp32 eager references."""
+    gen = torch.Generator(device=DEV).manual_seed(17)
+    eps = 1e-6
+
+    # 1. Attention residual: num_blocks=0 and 4, num_q=1 and 3, all grad combinations.
+    for num_blocks in (0, 4):
+        for num_q in (1, 3):
+            b0 = torch.randn(1, 37, num_blocks, 1536, device=DEV, dtype=torch.bfloat16, generator=gen)
+            p0 = torch.randn(1, 37, 1536, device=DEV, dtype=torch.float32, generator=gen)
+            q0 = torch.randn(num_q, 1536, device=DEV, dtype=torch.bfloat16, generator=gen)
+            dy = torch.randn(1, 37, num_q, 1536, device=DEV, dtype=torch.float32, generator=gen)
+
+            for req_x, req_q in ((True, True), (True, False), (False, True)):
+                b_ref = b0.clone().requires_grad_(req_x)
+                p_ref = p0.clone().requires_grad_(req_x)
+                q_ref = q0.clone().requires_grad_(req_q)
+                stacked = torch.cat([b_ref.float(), p_ref.unsqueeze(-2).float()], dim=-2)
+                normed = stacked * torch.rsqrt(stacked.square().mean(-1, keepdim=True) + eps)
+                w = (normed @ q_ref.float().T * (1536**-0.5)).softmax(dim=-2)
+                y_ref = w.transpose(-1, -2) @ normed
+                y_ref.backward(dy)
+
+                b_f = b0.clone().requires_grad_(req_x)
+                p_f = p0.clone().requires_grad_(req_x)
+                q_f = q0.clone().requires_grad_(req_q)
+                y_f = fused_attention_residual(b_f, p_f, q_f, eps)
+                y_f.backward(dy)
+
+                torch.testing.assert_close(y_f, y_ref, rtol=1e-4, atol=1e-4)
+                if req_x:
+                    if num_blocks > 0:
+                        torch.testing.assert_close(b_f.grad, b_ref.grad, rtol=2e-2, atol=2e-2)
+                    torch.testing.assert_close(p_f.grad, p_ref.grad, rtol=1e-4, atol=1e-4)
+                else:
+                    assert b_f.grad is None and p_f.grad is None
+                if req_q:
+                    torch.testing.assert_close(q_f.grad, q_ref.grad, rtol=2e-2, atol=2e-2)
+                else:
+                    assert q_f.grad is None
+
+    # 2. DualNormCat: single-pass (2304 <= 4096) and multi-pass (4608 > 4096).
+    for hidden in (2304, 4608):
+        a0 = torch.randn(1, 53, hidden, device=DEV, dtype=torch.float32, generator=gen)
+        b0 = torch.randn(1, 53, hidden, device=DEV, dtype=torch.bfloat16, generator=gen)
+        dy = torch.randn(1, 53, 2 * hidden, device=DEV, dtype=torch.bfloat16, generator=gen)
+        a_ref = a0.clone().requires_grad_(True)
+        b_ref = b0.clone().requires_grad_(True)
+        na = a_ref.float() * torch.rsqrt(a_ref.float().square().mean(-1, keepdim=True) + eps)
+        nb = b_ref.float() * torch.rsqrt(b_ref.float().square().mean(-1, keepdim=True) + eps)
+        y_ref = torch.cat([na, nb], dim=-1).to(torch.bfloat16)
+        y_ref.backward(dy)
+
+        a_f = a0.clone().requires_grad_(True)
+        b_f = b0.clone().requires_grad_(True)
+        y_f = fused_dual_norm_cat(a_f, b_f, eps, torch.bfloat16)
+        y_f.backward(dy)
+        torch.testing.assert_close(y_f, y_ref, rtol=2e-2, atol=2e-2)
+        torch.testing.assert_close(a_f.grad, a_ref.grad, rtol=1e-4, atol=1e-4)
+        torch.testing.assert_close(b_f.grad, b_ref.grad, rtol=2e-2, atol=2e-2)
+
+
+def check_short_conv_parity() -> None:
+    """Static and dynamic short-conv kernels match eager fp32 reference on packed-doc restarts, masks, and
+    non-tile-aligned sequence lengths."""
+    gen = torch.Generator(device=DEV).manual_seed(23)
+    seq_len, k = 73, 4
+    # Packed sequence with 3 documents starting at 0, 29, 55.
+    pos = torch.cat([torch.arange(29, device=DEV), torch.arange(26, device=DEV), torch.arange(18, device=DEV)])
+    pos = pos.unsqueeze(0)
+    mask = torch.ones((1, seq_len), device=DEV, dtype=torch.bool)
+    mask[0, 11] = False
+    mask[0, 41] = False
+
+    # 1. Static short conv (hidden=2304, lag=0 reuse, mask + packed pos + bias).
+    hidden = 2304
+    x0 = torch.randn(1, seq_len, hidden, device=DEV, dtype=torch.float32, generator=gen)
+    w0 = torch.randn(hidden, k, device=DEV, dtype=torch.float32, generator=gen)
+    b0 = torch.randn(hidden, device=DEV, dtype=torch.float32, generator=gen)
+    dy = torch.randn_like(x0)
+
+    for use_mask in (False, True):
+        m = mask if use_mask else None
+        xr = x0.clone().requires_grad_(True)
+        wr = w0.clone().requires_grad_(True)
+        br = b0.clone().requires_grad_(True)
+        xm = xr * m.unsqueeze(-1).float() if m is not None else xr
+        acc = xr + br
+        for lag in range(k):
+            shifted = F.pad(xm[:, : seq_len - lag], (0, 0, lag, 0)) if lag > 0 else xm
+            valid = (pos >= lag).unsqueeze(-1).float()
+            acc = acc + shifted * valid * wr[:, k - 1 - lag]
+        yr = acc / math.sqrt(k + 1)
+        yr.backward(dy)
+
+        xf = x0.clone().requires_grad_(True)
+        wf = w0.clone().requires_grad_(True)
+        bf = b0.clone().requires_grad_(True)
+        yf = fused_static_short_conv(xf, wf, bf, m, pos)
+        yf.backward(dy)
+        torch.testing.assert_close(yf, yr, rtol=1e-4, atol=1e-4)
+        torch.testing.assert_close(xf.grad, xr.grad, rtol=1e-4, atol=1e-4)
+        torch.testing.assert_close(wf.grad, wr.grad, rtol=1e-4, atol=1e-4)
+        torch.testing.assert_close(bf.grad, br.grad, rtol=1e-4, atol=1e-4)
+
+    # 2. Dynamic short conv (kv_heads=8, head_dim=128, BLOCK_T=16 tiled, packed pos + mask).
+    kv_heads, head_dim = 8, 128
+    kv_hidden = kv_heads * head_dim
+    xk0 = torch.randn(1, seq_len, kv_hidden, device=DEV, dtype=torch.float32, generator=gen)
+    sw0 = torch.randn(k, kv_hidden, device=DEV, dtype=torch.float32, generator=gen)
+    dw0 = torch.randn(1, seq_len, kv_heads * k, device=DEV, dtype=torch.float32, generator=gen)
+    dyk = torch.randn_like(xk0)
+
+    for use_mask in (False, True):
+        m = mask if use_mask else None
+        xr = xk0.clone().requires_grad_(True)
+        swr = sw0.clone().requires_grad_(True)
+        dwr = dw0.clone().requires_grad_(True)
+        xm = xr * m.unsqueeze(-1).float() if m is not None else xr
+        dw_view = dwr.view(1, seq_len, kv_heads, 1, k)
+        sw_view = swr.T.view(1, 1, kv_heads, head_dim, k)
+        w_tot = sw_view + dw_view
+        acc = xr.view(1, seq_len, kv_heads, head_dim)
+        for lag in range(k):
+            shifted = (F.pad(xm[:, : seq_len - lag], (0, 0, lag, 0)) if lag > 0 else xm).view(
+                1, seq_len, kv_heads, head_dim
+            )
+            valid = (pos >= lag)[..., None, None].float()
+            acc = acc + shifted * valid * w_tot[..., lag]
+        yr = acc.reshape(1, seq_len, kv_hidden) / math.sqrt(2 * k + 1)
+        yr.backward(dyk)
+
+        xf = xk0.clone().requires_grad_(True)
+        swf = sw0.clone().requires_grad_(True)
+        dwf = dw0.clone().requires_grad_(True)
+        yf = fused_dynamic_short_conv(xf, swf, dwf, m, pos, kv_heads)
+        yf.backward(dyk)
+        torch.testing.assert_close(yf, yr, rtol=1e-4, atol=1e-4)
+        torch.testing.assert_close(xf.grad, xr.grad, rtol=1e-4, atol=1e-4)
+        torch.testing.assert_close(swf.grad, swr.grad, rtol=1e-4, atol=1e-4)
+        torch.testing.assert_close(dwf.grad, dwr.grad, rtol=1e-4, atol=1e-4)
+
+
 @gpu_test_main(exact_world_size=1, prefix="inkling2_block_residual", partial_state=False)
 def run(ctx) -> dict:
     checks: dict[str, bool] = {}
     record_check(checks, "one_query", lambda: check_matches_upstream_in_no_more_memory(1))
     record_check(checks, "three_queries", lambda: check_matches_upstream_in_no_more_memory(3))
+    record_check(checks, "residual_edge_cases_and_dual_norm", check_residual_edge_cases_and_dual_norm)
+    record_check(checks, "short_conv_parity", check_short_conv_parity)
     return {"checks": checks}
 
 

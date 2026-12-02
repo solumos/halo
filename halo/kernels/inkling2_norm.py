@@ -11,15 +11,19 @@ from torch.autograd.function import once_differentiable
 
 _SUPPORTED_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 _MAX_HEAD_DIM = 1024
-_BLOCK_ROWS = 16
 # A kernel reads a module-level value only as a constexpr.
 _L2_CLIP_EPS = tl.constexpr(1e-6)
 
 
-@triton.jit(
-    do_not_specialize=["n_rows", "dim"],
-    do_not_specialize_on_alignment=["x_ptr"],
-)
+def _block_rows(block_d: int) -> int:
+    if block_d <= 32:
+        return 64
+    if block_d <= 128:
+        return 32
+    return 16
+
+
+@triton.jit(do_not_specialize=["n_rows"])
 def _unweighted_rms_norm_fwd_kernel(x_ptr, out_ptr, n_rows, dim, eps, BLOCK_R: tl.constexpr, BLOCK_D: tl.constexpr):
     rows = tl.program_id(0).to(tl.int64) * BLOCK_R + tl.arange(0, BLOCK_R)
     cols = tl.arange(0, BLOCK_D)
@@ -33,10 +37,7 @@ def _unweighted_rms_norm_fwd_kernel(x_ptr, out_ptr, n_rows, dim, eps, BLOCK_R: t
     tl.store(out_ptr + rows[:, None] * dim + cols[None, :], out.to(out_ptr.dtype.element_ty), mask=mask)
 
 
-@triton.jit(
-    do_not_specialize=["n_rows", "dim"],
-    do_not_specialize_on_alignment=["x_ptr", "dy_ptr"],
-)
+@triton.jit(do_not_specialize=["n_rows"])
 def _unweighted_rms_norm_bwd_kernel(
     x_ptr, dy_ptr, dx_ptr, n_rows, dim, eps, BLOCK_R: tl.constexpr, BLOCK_D: tl.constexpr
 ):
@@ -54,17 +55,7 @@ def _unweighted_rms_norm_bwd_kernel(
     tl.store(dx_ptr + rows[:, None] * dim + cols[None, :], dx.to(dx_ptr.dtype.element_ty), mask=mask)
 
 
-@triton.jit(
-    do_not_specialize=[
-        "n_tokens",
-        "seq_len",
-        "num_heads",
-        "dim",
-        "pos_batch_stride",
-        "pos_seq_stride",
-    ],
-    do_not_specialize_on_alignment=["x_ptr", "scale_ptr", "pos_ptr"],
-)
+@triton.jit(do_not_specialize=["n_tokens", "seq_len", "num_heads", "pos_batch_stride", "pos_seq_stride"])
 def _l2_clip_fwd_kernel(
     x_ptr,
     scale_ptr,
@@ -115,17 +106,7 @@ def _l2_clip_fwd_kernel(
     tl.store(out_ptr + row_idx[:, None] * dim + cols[None, :], y.to(out_ptr.dtype.element_ty), mask=mask)
 
 
-@triton.jit(
-    do_not_specialize=[
-        "n_tokens",
-        "seq_len",
-        "num_heads",
-        "dim",
-        "pos_batch_stride",
-        "pos_seq_stride",
-    ],
-    do_not_specialize_on_alignment=["x_ptr", "scale_ptr", "pos_ptr", "dy_ptr"],
-)
+@triton.jit(do_not_specialize=["n_tokens", "seq_len", "num_heads", "pos_batch_stride", "pos_seq_stride"])
 def _l2_clip_bwd_kernel(
     x_ptr,
     scale_ptr,
@@ -207,13 +188,15 @@ class _FusedUnweightedRMSNorm(torch.autograd.Function):
         n_rows = x.shape[0]
         out = torch.empty_like(x)
         block_d = triton.next_power_of_2(max(dim, 16))
+        block_r = _block_rows(block_d)
         if n_rows > 0 and dim > 0:
-            grid = (triton.cdiv(n_rows, _BLOCK_ROWS),)
-            _unweighted_rms_norm_fwd_kernel[grid](x, out, n_rows, dim, eps, BLOCK_R=_BLOCK_ROWS, BLOCK_D=block_d)
+            grid = (triton.cdiv(n_rows, block_r),)
+            _unweighted_rms_norm_fwd_kernel[grid](x, out, n_rows, dim, eps, BLOCK_R=block_r, BLOCK_D=block_d)
         ctx.save_for_backward(x)
         ctx.orig_shape = orig_shape
         ctx.eps = eps
         ctx.block_d = block_d
+        ctx.block_r = block_r
         return out.view(orig_shape)
 
     @staticmethod
@@ -226,9 +209,9 @@ class _FusedUnweightedRMSNorm(torch.autograd.Function):
         dy = grad_output.contiguous().view(n_rows, dim)
         dx = torch.empty_like(x)
         if n_rows > 0 and dim > 0:
-            grid = (triton.cdiv(n_rows, _BLOCK_ROWS),)
+            grid = (triton.cdiv(n_rows, ctx.block_r),)
             _unweighted_rms_norm_bwd_kernel[grid](
-                x, dy, dx, n_rows, dim, ctx.eps, BLOCK_R=_BLOCK_ROWS, BLOCK_D=ctx.block_d
+                x, dy, dx, n_rows, dim, ctx.eps, BLOCK_R=ctx.block_r, BLOCK_D=ctx.block_d
             )
         return dx.view(ctx.orig_shape), None
 
@@ -275,8 +258,9 @@ class _FusedL2Clip(torch.autograd.Function):
         scale_c = scale.contiguous() if has_scale else None
         out = torch.empty_like(x)
         block_d = triton.next_power_of_2(max(dim, 16))
+        block_r = _block_rows(block_d)
         if n_tokens > 0 and num_heads > 0 and dim > 0:
-            grid = (triton.cdiv(n_tokens, _BLOCK_ROWS), num_heads)
+            grid = (triton.cdiv(n_tokens, block_r), num_heads)
             _l2_clip_fwd_kernel[grid](
                 x,
                 scale_c if has_scale else x,
@@ -293,7 +277,7 @@ class _FusedL2Clip(torch.autograd.Function):
                 n_floor,
                 HAS_SCALE=has_scale,
                 HAS_LOG_SCALE=has_log_scale,
-                BLOCK_R=_BLOCK_ROWS,
+                BLOCK_R=block_r,
                 BLOCK_D=block_d,
             )
         ctx.save_for_backward(x, scale_c, pos)
@@ -305,6 +289,7 @@ class _FusedL2Clip(torch.autograd.Function):
         ctx.alpha = alpha
         ctx.n_floor = n_floor
         ctx.block_d = block_d
+        ctx.block_r = block_r
         return out.view(orig_shape)
 
     @staticmethod
@@ -320,7 +305,7 @@ class _FusedL2Clip(torch.autograd.Function):
         has_log_scale = pos is not None
         dy = grad_output.contiguous().view(n_tokens, num_heads, dim)
         dx = torch.empty_like(x) if need_x else None
-        num_blocks = triton.cdiv(n_tokens, _BLOCK_ROWS) if n_tokens > 0 else 0
+        num_blocks = triton.cdiv(n_tokens, ctx.block_r) if n_tokens > 0 else 0
         ds_part = (
             torch.empty((num_blocks, num_heads, dim), dtype=torch.float32, device=x.device)
             if need_s and num_blocks > 0 and num_heads > 0
@@ -348,7 +333,7 @@ class _FusedL2Clip(torch.autograd.Function):
                 HAS_LOG_SCALE=has_log_scale,
                 WRITE_X=need_x,
                 WRITE_SCALE=need_s,
-                BLOCK_R=_BLOCK_ROWS,
+                BLOCK_R=ctx.block_r,
                 BLOCK_D=ctx.block_d,
             )
         ds = None
@@ -405,15 +390,16 @@ def warm_inkling2_norm_kernels(
     """Precompile Inkling 2's unweighted RMSNorm and L2-clip kernels for the model's ``head_dims`` at load."""
     if device.type != "cuda" or dtype not in _SUPPORTED_DTYPES:
         return
-    warmed_block_d: set[int] = set()
+    warmed_keys: set[tuple[int, bool, bool]] = set()
     with torch.enable_grad():
         for dim in sorted(head_dims):
             if dim <= 0 or dim > _MAX_HEAD_DIM:
                 continue
             block_d = triton.next_power_of_2(max(dim, 16))
-            if block_d in warmed_block_d:
+            key = (block_d, dim % 16 == 0, dim == 1)
+            if key in warmed_keys:
                 continue
-            warmed_block_d.add(block_d)
+            warmed_keys.add(key)
             x = torch.zeros((1, 2, 1, dim), device=device, dtype=dtype, requires_grad=True)
             pos = torch.arange(2, device=device).unsqueeze(0)
             torch.autograd.grad(fused_unweighted_rms_norm(x, 1e-6).sum(), x)
