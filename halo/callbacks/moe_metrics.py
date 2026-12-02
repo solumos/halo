@@ -156,6 +156,19 @@ def read_run_counts(path: str) -> dict:
     return record
 
 
+def _uniform_layer_spec(per_layer: Sequence[torch.Tensor | None]) -> tuple[int, int, torch.device] | None:
+    """``(layers, width, device)`` when ``per_layer`` has at least two non-None 1-D tensors of one shape and device."""
+    if len(per_layer) < 2:
+        return None
+    first = per_layer[0]
+    if first is None or first.ndim != 1:
+        return None
+    width, device = first.shape[0], first.device
+    if all(c is not None and c.ndim == 1 and c.shape[0] == width and c.device == device for c in per_layer[1:]):
+        return len(per_layer), width, device
+    return None
+
+
 class MoELoadMetricsBase(TrainerCallback):
     """Base for callbacks deriving ``moe/*`` from per-expert load counters; a summary waits in ``_pending`` until the
     next ``on_log``. ``reduce_group`` (``None`` = world) narrows to the stage under PP, where a world reduce would
@@ -175,6 +188,7 @@ class MoELoadMetricsBase(TrainerCallback):
         self._pending: dict[str, float] = {}
         # This rank's routed slots per layer since the first counted step, and the record a resume carried.
         self._run_counts: list[torch.Tensor | None] = []
+        self._run_counts_buf: torch.Tensor | None = None
         self._first_counted_step: int | None = None
         self._resumed: dict | None = None
         # Each counted layer's calls per forward where a looped model calls one more than once, else None.
@@ -197,6 +211,28 @@ class MoELoadMetricsBase(TrainerCallback):
         totals stay exact."""
         if self._first_counted_step is None:
             self._first_counted_step = int(global_step)
+        spec = _uniform_layer_spec(per_layer)
+        if spec is not None:
+            n_layers, width, device = spec
+            can_batch = len(self._run_counts) <= n_layers and all(
+                c is None or (c.ndim == 1 and c.shape[0] == width and c.device == device) for c in self._run_counts
+            )
+            if can_batch:
+                if (
+                    self._run_counts_buf is None
+                    or self._run_counts_buf.shape != (n_layers, width)
+                    or self._run_counts_buf.device != device
+                ):
+                    buf = torch.zeros(n_layers, width, dtype=torch.int64, device=device)
+                    for position, existing in enumerate(self._run_counts):
+                        if existing is not None:
+                            buf[position].copy_(existing)
+                    self._run_counts_buf = buf
+                    self._run_counts = [buf[i] for i in range(n_layers)]
+                stacked = torch.stack(tuple(c.detach() for c in per_layer))
+                self._run_counts_buf.add_(stacked.round().to(torch.int64))
+                return
+        self._run_counts_buf = None
         if len(self._run_counts) < len(per_layer):
             self._run_counts.extend([None] * (len(per_layer) - len(self._run_counts)))
         for position, counts in enumerate(per_layer):
@@ -259,6 +295,7 @@ class MoELoadMetricsBase(TrainerCallback):
         count from the first step after the resume."""
         self._resumed = record
         self._run_counts = []
+        self._run_counts_buf = None
         self._first_counted_step = None
 
 
@@ -282,6 +319,7 @@ class MoEMetricsCallback(MoELoadMetricsBase):
 
         self._counters: list[torch.Tensor | None] = []
         self._hook_handles: list = []
+        self._agreed_shape: tuple[int, int] | None = None
         self._model_type: str | None = None
         self._warned_logits_only: set = set()
         self._warned_empty = False
@@ -348,12 +386,18 @@ class MoEMetricsCallback(MoELoadMetricsBase):
             return
 
         # Rank-uniform: a rank whose hook captured nothing still joins with the same shape or its peers hang, and on
-        # its CUDA device since NCCL rejects CPU tensors.
+        # its CUDA device since NCCL rejects CPU tensors. Once wired hooks agree on a positive shape, reuse it to avoid
+        # a per-step NCCL all-reduce + host sync.
         active = [c for c in counters if c is not None]
         device = active[0].device if active else current_device()
-        num_layers, max_e = rank_max(
-            [len(counters), max((c.shape[0] for c in active), default=0)], group=self.reduce_group
-        )
+        if self._agreed_shape is not None:
+            num_layers, max_e = self._agreed_shape
+        else:
+            num_layers, max_e = rank_max(
+                [len(counters), max((c.shape[0] for c in active), default=0)], group=self.reduce_group
+            )
+            if self._hook_handles and num_layers > 0 and max_e > 0:
+                self._agreed_shape = (num_layers, max_e)
 
         if num_layers == 0 or max_e == 0:
             # Where wiring was declined the reason was logged at train begin, so this warning would misname the cause.
@@ -369,10 +413,15 @@ class MoEMetricsCallback(MoELoadMetricsBase):
                     )
             return
 
-        stacked = torch.zeros(num_layers, max_e, device=device, dtype=torch.float32)
-        for i, c in enumerate(counters):
-            if c is not None:
-                stacked[i, : c.shape[0]] = c
+        if len(counters) == num_layers and all(
+            c is not None and c.shape == (max_e,) and c.device == device for c in counters
+        ):
+            stacked = torch.stack(counters).to(dtype=torch.float32)
+        else:
+            stacked = torch.zeros(num_layers, max_e, device=device, dtype=torch.float32)
+            for i, c in enumerate(counters):
+                if c is not None:
+                    stacked[i, : c.shape[0]] = c
 
         if get_global_world_size() > 1:
             dist.all_reduce(stacked, op=dist.ReduceOp.SUM, group=self.reduce_group)
@@ -437,9 +486,13 @@ class MoEMetricsCallback(MoELoadMetricsBase):
         for handle in self._hook_handles:
             handle.remove()
         self._hook_handles = []
+        self._agreed_shape = None
 
     def _reset_counters(self) -> None:
         """Done each optimizer step, logged or not, so each metric covers one."""
-        for counter in self._counters:
-            if counter is not None:
-                counter.zero_()
+        active = [c for c in self._counters if c is not None]
+        if len(active) > 1 and all(c.device == active[0].device for c in active[1:]):
+            torch._foreach_zero_(active)
+            return
+        for counter in active:
+            counter.zero_()
