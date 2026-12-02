@@ -7,8 +7,9 @@ from __future__ import annotations
 import logging
 
 import torch
+import torch.nn.functional as F
 from torch import nn
-from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
+from transformers.integrations import flash_attention
 from transformers.models.muse_spark import modeling_muse_spark
 
 from halo.env import env_flag
@@ -16,9 +17,9 @@ from halo.kernels.muse_spark import (
     centered_rms_norm,
     input_scaled_rms_norm,
     input_scaled_rms_norm_residual_gate,
+    qk_rms_norm_rope_bthd,
     residual_gate_mix,
     rms_norm_residual_gate,
-    rms_norm_scale_bthd_to_bhtd,
     rms_norm_sigmoid_gate,
     warm_muse_spark_kernels,
 )
@@ -38,8 +39,155 @@ UPSTREAM_DECODER_LAYER_FORWARD = modeling_muse_spark.MuseSparkTextDecoderLayer.f
 UPSTREAM_ATTENTION_FORWARD = modeling_muse_spark.MuseSparkTextAttention.forward
 
 _SUPPORTED_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
+_MAX_QK_HALF_DIM = 1024
 _EXPECTED_FALLBACK = "off CUDA, empty or misshapen input"
 _warned_fallbacks: set[str] = set()
+
+
+class _FusedAttnProjLoRA(torch.autograd.Function):
+    """Fused Q/K/V/gate linear + single-adapter LoRA sharing one ``[4*r, H]`` ``lora_A`` GEMM and in-place ``addmm_``."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        x: torch.Tensor,
+        wq: torch.Tensor,
+        wk: torch.Tensor,
+        wv: torch.Tensor,
+        wg: torch.Tensor,
+        bq: torch.Tensor | None,
+        bk: torch.Tensor | None,
+        bv: torch.Tensor | None,
+        bg: torch.Tensor | None,
+        qa: torch.Tensor,
+        ka: torch.Tensor,
+        va: torch.Tensor,
+        ga: torch.Tensor,
+        qb: torch.Tensor,
+        kb: torch.Tensor,
+        vb: torch.Tensor,
+        gb: torch.Tensor,
+        scales: tuple[float, float, float, float],
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        x_shape = x.shape
+        x_2d = x.reshape(-1, x_shape[-1])
+        a_dtype = qa.dtype
+        x_lora = x_2d if x_2d.dtype == a_dtype else x_2d.to(a_dtype)
+        ranks = (qa.shape[0], ka.shape[0], va.shape[0], ga.shape[0])
+        a_cat = torch.cat((qa, ka, va, ga), dim=0)
+        h_all = F.linear(x_lora, a_cat)
+        h_parts = h_all.split(ranks, dim=-1)
+
+        outs = []
+        out_prefix = x_shape[:-1]
+        for w_base, b_base, h_i, b_w, scale_i in zip(
+            (wq, wk, wv, wg), (bq, bk, bv, bg), h_parts, (qb, kb, vb, gb), scales, strict=True
+        ):
+            out_i = F.linear(x_2d, w_base, b_base)
+            if b_w.dtype == out_i.dtype:
+                out_i.addmm_(h_i, b_w.t(), beta=1.0, alpha=scale_i)
+            else:
+                out_i = out_i + (F.linear(h_i, b_w) * scale_i).to(out_i.dtype)
+            outs.append(out_i.view(*out_prefix, w_base.shape[0]))
+
+        ctx.save_for_backward(x_lora, h_all, a_cat, wq, wk, wv, wg, qb, kb, vb, gb)
+        ctx.x_shape = x_shape
+        ctx.x_dtype = x.dtype
+        ctx.ranks = ranks
+        ctx.scales = scales
+        return outs[0], outs[1], outs[2], outs[3]
+
+    @staticmethod
+    def backward(ctx, grad_q, grad_k, grad_v, grad_g):
+        x_lora, h_all, a_cat, wq, wk, wv, wg, qb, kb, vb, gb = ctx.saved_tensors
+        ranks = ctx.ranks
+        scales = ctx.scales
+        a_dtype = a_cat.dtype
+        base_weights = (wq, wk, wv, wg)
+        b_weights = (qb, kb, vb, gb)
+        raw_grads = (grad_q, grad_k, grad_v, grad_g)
+        grads_2d = tuple(
+            None if g is None else g.reshape(-1, w.shape[0]) for g, w in zip(raw_grads, base_weights, strict=True)
+        )
+        grads_lora = tuple(None if g is None else (g if g.dtype == a_dtype else g.to(a_dtype)) for g in grads_2d)
+
+        need_x = ctx.needs_input_grad[0]
+        need_a = ctx.needs_input_grad[9:13]
+        need_b = ctx.needs_input_grad[13:17]
+        need_dh = need_x or any(need_a)
+        h_parts = h_all.split(ranks, dim=-1)
+
+        dh_cat = torch.empty_like(h_all) if need_dh else None
+        d_bs: list[torch.Tensor | None] = [None, None, None, None]
+        uniform_scale = len(set(scales)) == 1
+        offset = 0
+        for idx, (g_lora, b_w, h_i, r_i, scale_i) in enumerate(
+            zip(grads_lora, b_weights, h_parts, ranks, scales, strict=True)
+        ):
+            if dh_cat is not None:
+                dh_slice = dh_cat[:, offset : offset + r_i]
+                if g_lora is None:
+                    dh_slice.zero_()
+                else:
+                    torch.mm(g_lora, b_w, out=dh_slice)
+                    if not uniform_scale and scale_i != 1.0:
+                        dh_slice.mul_(scale_i)
+            offset += r_i
+            if need_b[idx] and g_lora is not None:
+                d_b = torch.mm(g_lora.t(), h_i)
+                if scale_i != 1.0:
+                    d_b.mul_(scale_i)
+                d_bs[idx] = d_b
+
+        if dh_cat is not None and uniform_scale and scales[0] != 1.0:
+            dh_cat.mul_(scales[0])
+
+        d_as: list[torch.Tensor | None] = [None, None, None, None]
+        if any(need_a) and dh_cat is not None:
+            d_a_parts = torch.mm(dh_cat.t(), x_lora).split(ranks, dim=0)
+            for idx, req in enumerate(need_a):
+                if req:
+                    d_as[idx] = d_a_parts[idx]
+
+        d_x = None
+        if need_x:
+            for g_i, w_i in zip(grads_2d, base_weights, strict=True):
+                if g_i is None:
+                    continue
+                if d_x is None:
+                    d_x = torch.mm(g_i, w_i)
+                else:
+                    d_x.addmm_(g_i, w_i)
+            if dh_cat is not None:
+                if d_x is None:
+                    d_x = torch.mm(dh_cat, a_cat).to(ctx.x_dtype)
+                elif a_dtype == d_x.dtype:
+                    d_x.addmm_(dh_cat, a_cat)
+                else:
+                    d_x.add_(torch.mm(dh_cat, a_cat).to(d_x.dtype))
+            if d_x is not None:
+                d_x = d_x.view(ctx.x_shape)
+
+        return (
+            d_x,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            d_as[0],
+            d_as[1],
+            d_as[2],
+            d_as[3],
+            d_bs[0],
+            d_bs[1],
+            d_bs[2],
+            d_bs[3],
+            None,
+        )
 
 
 def uses_muse_spark_kernels() -> bool:
@@ -154,17 +302,140 @@ def _can_fuse_ffn_residual(layer: nn.Module, residual: torch.Tensor, hidden_stat
     )
 
 
-def _can_fuse_attention(module: nn.Module, hidden_states: torch.Tensor) -> bool:
-    return (
-        uses_muse_spark_kernels()
-        and hidden_states.is_cuda
-        and hidden_states.numel() > 0
-        and hidden_states.dtype in _SUPPORTED_DTYPES
-        and not getattr(module.qk_norm, "with_scale", True)
-        and not getattr(module.o_norm, "with_scale", True)
-        and not _has_hooks(module.qk_norm)
-        and not _has_hooks(module.o_norm)
+def _extract_fusable_lora_proj(
+    proj: nn.Module,
+) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor, torch.Tensor, float] | None:
+    """Return ``(base_w, base_b, lora_a_w, lora_b_w, scaling)`` when ``proj`` is a plain single-adapter frozen-base
+    LoRA linear with Identity dropout, else ``None``."""
+    if getattr(proj, "disable_adapters", False) or getattr(proj, "merged", False):
+        return None
+    active = getattr(proj, "active_adapters", None)
+    if not isinstance(active, (list, tuple)) or len(active) != 1:
+        return None
+    adapter = active[0]
+    base_layer = getattr(proj, "base_layer", None)
+    lora_a_map = getattr(proj, "lora_A", None)
+    lora_b_map = getattr(proj, "lora_B", None)
+    dropout_map = getattr(proj, "lora_dropout", None)
+    scaling_map = getattr(proj, "scaling", None)
+    if (
+        type(base_layer) is not nn.Linear
+        or not isinstance(lora_a_map, nn.ModuleDict)
+        or not isinstance(lora_b_map, nn.ModuleDict)
+        or adapter not in lora_a_map
+        or adapter not in lora_b_map
+        or dropout_map is None
+        or scaling_map is None
+        or adapter not in dropout_map
+        or adapter not in scaling_map
+    ):
+        return None
+    if (
+        getattr(proj, "fan_in_fan_out", False)
+        or getattr(proj, "use_alora", False)
+        or (getattr(proj, "use_dora", None) or {}).get(adapter, False)
+        or (getattr(proj, "lora_variant", None) or {}).get(adapter) is not None
+        or adapter in (getattr(proj, "lora_magnitude_vector", None) or {})
+        or type(dropout_map[adapter]) is not nn.Identity
+    ):
+        return None
+    lora_a = lora_a_map[adapter]
+    lora_b = lora_b_map[adapter]
+    if (
+        type(lora_a) is not nn.Linear
+        or type(lora_b) is not nn.Linear
+        or lora_a.bias is not None
+        or lora_b.bias is not None
+        or _has_hooks(proj)
+        or _has_hooks(base_layer)
+        or _has_hooks(lora_a)
+        or _has_hooks(lora_b)
+    ):
+        return None
+    base_w, base_b = base_layer.weight, base_layer.bias
+    a_w, b_w = lora_a.weight, lora_b.weight
+    if (
+        base_w.requires_grad
+        or (base_b is not None and base_b.requires_grad)
+        or not (_is_plain_tensor(base_w) and _is_plain_tensor(a_w) and _is_plain_tensor(b_w))
+        or (base_b is not None and not _is_plain_tensor(base_b))
+        or a_w.dtype != b_w.dtype
+        or a_w.dtype not in _SUPPORTED_DTYPES
+        or base_w.dtype not in _SUPPORTED_DTYPES
+    ):
+        return None
+    return base_w, base_b, a_w, b_w, float(scaling_map[adapter])
+
+
+def _project_qkv_gate(
+    module: nn.Module, hidden_states: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    parts = tuple(
+        _extract_fusable_lora_proj(p) for p in (module.q_proj, module.k_proj, module.v_proj, module.gate_proj)
     )
+    if all(p is not None for p in parts):
+        q_p, k_p, v_p, g_p = parts
+        if (
+            q_p[2].dtype == k_p[2].dtype == v_p[2].dtype == g_p[2].dtype
+            and hidden_states.dtype == q_p[0].dtype == k_p[0].dtype == v_p[0].dtype == g_p[0].dtype
+        ):
+            return _FusedAttnProjLoRA.apply(
+                hidden_states,
+                q_p[0],
+                k_p[0],
+                v_p[0],
+                g_p[0],
+                q_p[1],
+                k_p[1],
+                v_p[1],
+                g_p[1],
+                q_p[2],
+                k_p[2],
+                v_p[2],
+                g_p[2],
+                q_p[3],
+                k_p[3],
+                v_p[3],
+                g_p[3],
+                (q_p[4], k_p[4], v_p[4], g_p[4]),
+            )
+    return (
+        module.q_proj(hidden_states),
+        module.k_proj(hidden_states),
+        module.v_proj(hidden_states),
+        module.gate_proj(hidden_states),
+    )
+
+
+def _can_fuse_attention(
+    module: nn.Module,
+    hidden_states: torch.Tensor,
+    position_embeddings: tuple[torch.Tensor, torch.Tensor] | None,
+) -> bool:
+    if (
+        not uses_muse_spark_kernels()
+        or not hidden_states.is_cuda
+        or hidden_states.numel() == 0
+        or hidden_states.dtype not in _SUPPORTED_DTYPES
+        or module.head_dim % 2 != 0
+        or module.head_dim // 2 > _MAX_QK_HALF_DIM
+        or getattr(module.qk_norm, "with_scale", True)
+        or getattr(module.o_norm, "with_scale", True)
+        or _has_hooks(module.qk_norm)
+        or _has_hooks(module.o_norm)
+    ):
+        return False
+    if position_embeddings is not None:
+        cos, sin = position_embeddings
+        if (
+            cos.requires_grad
+            or sin.requires_grad
+            or cos.shape != sin.shape
+            or cos.shape[-1] != module.head_dim
+            or cos.shape[-2] != hidden_states.shape[-2]
+        ):
+            return False
+    return True
 
 
 def _residual_gate_eager_fp32(self, residual: torch.Tensor, hidden_states: torch.Tensor) -> torch.Tensor:
@@ -276,7 +547,7 @@ def _attention_forward(
     cache=None,
     **kwargs,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
-    if not _can_fuse_attention(self, hidden_states):
+    if not _can_fuse_attention(self, hidden_states, position_embeddings):
         return UPSTREAM_ATTENTION_FORWARD(
             self,
             hidden_states=hidden_states,
@@ -288,35 +559,64 @@ def _attention_forward(
     input_shape = hidden_states.shape[:-1]
     hidden_shape = (*input_shape, -1, self.head_dim)
 
-    query_states = rms_norm_scale_bthd_to_bhtd(
-        self.q_proj(hidden_states).view(hidden_shape), self.qk_norm.eps, float(self.qk_scale_factor)
+    q_raw, k_raw, v_raw, gate_logits = _project_qkv_gate(self, hidden_states)
+    cos, sin = position_embeddings if position_embeddings is not None else (None, None)
+    query_states, key_states = qk_rms_norm_rope_bthd(
+        q_raw.view(hidden_shape),
+        k_raw.view(hidden_shape),
+        cos,
+        sin,
+        self.qk_norm.eps,
+        float(self.qk_scale_factor),
     )
-    key_states = rms_norm_scale_bthd_to_bhtd(self.k_proj(hidden_states).view(hidden_shape), self.qk_norm.eps, 1.0)
-    value_states = self.v_proj(hidden_states).view(hidden_shape).transpose(1, 2)
+    value_states = v_raw.view(hidden_shape)
 
-    if position_embeddings is not None:
-        cos, sin = position_embeddings
-        query_states, key_states = modeling_muse_spark.apply_rotary_pos_emb(query_states, key_states, cos, sin)
-
-    if cache is not None:
-        key_states, value_states = cache.update(key_states, value_states, self.layer_idx, kwargs=kwargs)
-
-    attention_interface = ALL_ATTENTION_FUNCTIONS.get_interface(
+    attention_interface = modeling_muse_spark.ALL_ATTENTION_FUNCTIONS.get_interface(
         self.config._attn_implementation, modeling_muse_spark.eager_attention_forward
     )
-    attn_output, attn_weights = attention_interface(
-        self,
-        query_states,
-        key_states,
-        value_states,
-        attention_mask,
-        dropout=self.attention_dropout if self.training else 0.0,
-        scaling=self.scaling,
-        sliding_window=self.sliding_window,
-        **kwargs,
-    )
+    if (
+        cache is None
+        and not kwargs.get("output_attentions", False)
+        and attention_interface is flash_attention.flash_attention_forward
+    ):
+        flash_kwargs = dict(kwargs)
+        is_causal = flash_kwargs.pop("is_causal", None)
+        is_causal = is_causal if is_causal is not None else self.is_causal
+        attn_output = flash_attention._flash_attention_forward(
+            query_states,
+            key_states,
+            value_states,
+            attention_mask,
+            query_length=query_states.shape[1],
+            is_causal=is_causal,
+            dropout=self.attention_dropout if self.training else 0.0,
+            softmax_scale=self.scaling,
+            sliding_window=self.sliding_window,
+            use_top_left_mask=flash_attention._use_top_left_mask,
+            target_dtype=flash_attention.get_target_dtype(query_states, self),
+            attn_implementation=self.config._attn_implementation,
+            layer_idx=self.layer_idx,
+            **flash_kwargs,
+        )
+        attn_weights = None
+    else:
+        query_states = query_states.transpose(1, 2)
+        key_states = key_states.transpose(1, 2)
+        value_states = value_states.transpose(1, 2)
+        if cache is not None:
+            key_states, value_states = cache.update(key_states, value_states, self.layer_idx, kwargs=kwargs)
+        attn_output, attn_weights = attention_interface(
+            self,
+            query_states,
+            key_states,
+            value_states,
+            attention_mask,
+            dropout=self.attention_dropout if self.training else 0.0,
+            scaling=self.scaling,
+            sliding_window=self.sliding_window,
+            **kwargs,
+        )
 
-    gate_logits = self.gate_proj(hidden_states)
     attn_output = rms_norm_sigmoid_gate(attn_output, gate_logits, self.o_norm.eps).reshape(*input_shape, -1)
     attn_output = self.o_proj(attn_output)
     return attn_output, attn_weights
@@ -369,14 +669,19 @@ def warm_muse_spark(model: nn.Module) -> None:
                     )
                 )
         elif isinstance(module, modeling_muse_spark.MuseSparkTextAttention):
-            q_weight = getattr(module.q_proj, "weight", None)
-            if q_weight is not None and q_weight.is_cuda and q_weight.dtype in _SUPPORTED_DTYPES:
+            q_base = getattr(module.q_proj, "base_layer", module.q_proj)
+            k_base = getattr(module.k_proj, "base_layer", module.k_proj)
+            q_weight = getattr(q_base, "weight", None)
+            k_weight = getattr(k_base, "weight", None)
+            if (
+                q_weight is not None
+                and k_weight is not None
+                and q_weight.is_cuda
+                and q_weight.dtype in _SUPPORTED_DTYPES
+            ):
                 n_q = q_weight.shape[0] // module.head_dim
-                _bucket(q_weight.device, q_weight.dtype)[5].add((n_q, module.head_dim, float(module.qk_norm.eps)))
-                k_weight = getattr(module.k_proj, "weight", None)
-                if k_weight is not None:
-                    n_k = k_weight.shape[0] // module.head_dim
-                    _bucket(q_weight.device, q_weight.dtype)[5].add((n_k, module.head_dim, float(module.qk_norm.eps)))
+                n_k = k_weight.shape[0] // module.head_dim
+                _bucket(q_weight.device, q_weight.dtype)[5].add((n_q, n_k, module.head_dim, float(module.qk_norm.eps)))
     for (device, dtype), (centered, input_scaled, residual, attn_res, ffn_res, attn_heads) in sorted(
         by_device.items(), key=str
     ):

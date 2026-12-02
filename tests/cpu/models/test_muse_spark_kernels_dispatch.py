@@ -6,10 +6,12 @@ from __future__ import annotations
 
 import pytest
 import torch
+from peft import LoraConfig, inject_adapter_in_model
 from torch import nn
 from transformers.models.muse_spark.configuration_muse_spark import MuseSparkTextConfig
 from transformers.models.muse_spark.modeling_muse_spark import (
     MuseSparkResidualGate,
+    MuseSparkTextAttention,
     MuseSparkTextCenteredRMSNorm,
     MuseSparkTextInputScaledRMSNorm,
 )
@@ -83,6 +85,55 @@ def test_hooked_and_dtensor_like_modules_are_marked_unfusable():
 
     norm.weight = _FakeDTensor(torch.zeros(16))
     assert "DTensor" in (family._norm_unfusable_reason(norm, x) or "")
+
+
+def test_fused_attn_lora_matches_peft_and_rejects_unsupported_variants():
+    torch.manual_seed(3)
+    cfg = MuseSparkTextConfig(**TINY_MUSE_SPARK_TEXT_CONFIG)
+    attn = MuseSparkTextAttention(cfg, layer_idx=0).float()
+    lora_cfg = LoraConfig(
+        r=4, lora_alpha=8, lora_dropout=0.0, target_modules=["q_proj", "k_proj", "v_proj", "gate_proj"]
+    )
+    peft_attn = inject_adapter_in_model(lora_cfg, attn)
+    for name, param in peft_attn.named_parameters():
+        param.requires_grad_("lora_" in name)
+    for proj in (peft_attn.q_proj, peft_attn.k_proj, peft_attn.v_proj, peft_attn.gate_proj):
+        with torch.no_grad():
+            proj.lora_B["default"].weight.normal_(std=0.2)
+
+    for req_x in (True, False):
+        x_ref = torch.randn(2, 7, cfg.hidden_size, requires_grad=req_x)
+        x_fus = x_ref.detach().clone().requires_grad_(req_x)
+        q_r, k_r, v_r, g_r = (
+            peft_attn.q_proj(x_ref),
+            peft_attn.k_proj(x_ref),
+            peft_attn.v_proj(x_ref),
+            peft_attn.gate_proj(x_ref),
+        )
+        cotangents = tuple(torch.randn_like(t) for t in (q_r, k_r, v_r, g_r))
+        peft_attn.zero_grad()
+        sum((o * c).sum() for o, c in zip((q_r, k_r, v_r, g_r), cotangents, strict=True)).backward()
+        ref_grads = {n: p.grad.clone() for n, p in peft_attn.named_parameters() if p.grad is not None}
+        ref_dx = x_ref.grad.clone() if req_x else None
+
+        peft_attn.zero_grad()
+        q_f, k_f, v_f, g_f = family._project_qkv_gate(peft_attn, x_fus)
+        sum((o * c).sum() for o, c in zip((q_f, k_f, v_f, g_f), cotangents, strict=True)).backward()
+        for out_f, out_r in zip((q_f, k_f, v_f, g_f), (q_r, k_r, v_r, g_r), strict=True):
+            torch.testing.assert_close(out_f, out_r, rtol=1e-5, atol=1e-5)
+        if req_x:
+            torch.testing.assert_close(x_fus.grad, ref_dx, rtol=1e-5, atol=1e-5)
+        for name, ref_g in ref_grads.items():
+            param = dict(peft_attn.named_parameters())[name]
+            torch.testing.assert_close(param.grad, ref_g, rtol=1e-5, atol=1e-5)
+
+    # Dropout > 0 and unfrozen base weights must decline fusion.
+    peft_attn.q_proj.lora_dropout["default"] = nn.Dropout(0.1)
+    assert family._extract_fusable_lora_proj(peft_attn.q_proj) is None
+    peft_attn.q_proj.lora_dropout["default"] = nn.Identity()
+    assert family._extract_fusable_lora_proj(peft_attn.q_proj) is not None
+    peft_attn.q_proj.base_layer.weight.requires_grad_(True)
+    assert family._extract_fusable_lora_proj(peft_attn.q_proj) is None
 
 
 if __name__ == "__main__":

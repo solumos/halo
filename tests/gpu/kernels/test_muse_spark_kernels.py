@@ -9,18 +9,21 @@ import copy
 import os
 
 import torch
+from peft import LoraConfig, inject_adapter_in_model
 from transformers import MuseSparkConfig, MuseSparkForConditionalGeneration
 from transformers.models.muse_spark.configuration_muse_spark import MuseSparkTextConfig
 from transformers.models.muse_spark.modeling_muse_spark import (
     MuseSparkResidualGate,
+    MuseSparkTextAttention,
     MuseSparkTextCenteredRMSNorm,
     MuseSparkTextInputScaledRMSNorm,
+    apply_rotary_pos_emb,
 )
 
 from halo.kernels.muse_spark import (
     input_scaled_rms_norm_residual_gate,
+    qk_rms_norm_rope_bthd,
     rms_norm_residual_gate,
-    rms_norm_scale_bthd_to_bhtd,
     rms_norm_sigmoid_gate,
 )
 from halo.model_loading.liger.family_specs import LIGER_FAMILY_SPECS
@@ -287,25 +290,53 @@ def _check_fused_decoder_and_attention_kernels():
                 _assert_within_stock("ffn_res dw", w_k.grad, w_e.grad, w_ref.grad, dtype)
                 _assert_within_stock("ffn_res dg", g_k.grad, g_e.grad, g_ref.grad, dtype)
 
-        # 3. rms_norm_scale_bthd_to_bhtd + rms_norm_sigmoid_gate
+        # 3. qk_rms_norm_rope_bthd (both RoPE and NoPE, contiguous BTHD) + rms_norm_sigmoid_gate
         q0 = torch.randn(2, 37, 16, 64, device="cuda", dtype=dtype)
-        dq0 = torch.randn(2, 16, 37, 64, device="cuda", dtype=dtype)
-        q_ref = q0.double().requires_grad_(True)
-        qt_ref = q_ref.transpose(1, 2)
-        qo_ref = (qt_ref * torch.rsqrt(qt_ref.pow(2).mean(-1, keepdim=True) + 1e-5)) * 5.473
-        qo_ref.backward(dq0.double())
+        k0 = torch.randn(2, 37, 4, 64, device="cuda", dtype=dtype)
+        dq0 = torch.randn_like(q0)
+        dk0 = torch.randn_like(k0)
+        angles = torch.randn(2, 37, 64, device="cuda", dtype=torch.float32)
+        cos0 = torch.cos(angles).to(dtype)
+        sin0 = torch.sin(angles).to(dtype)
 
-        q_e = q0.clone().requires_grad_(True)
-        qt_e = q_e.transpose(1, 2)
-        qo_e = (qt_e.float() * torch.rsqrt(qt_e.float().pow(2).mean(-1, keepdim=True) + 1e-5)).to(dtype) * 5.473
-        qo_e.backward(dq0)
+        for use_rope, cos_b in ((True, 2), (True, 1), (False, 0)):
+            c_in = cos0[:cos_b] if use_rope else None
+            s_in = sin0[:cos_b] if use_rope else None
 
-        q_k = q0.clone().requires_grad_(True)
-        qo_k = rms_norm_scale_bthd_to_bhtd(q_k, 1e-5, 5.473)
-        qo_k.backward(dq0)
-        assert qo_k.is_contiguous()
-        _assert_within_stock("qk_norm_transpose out", qo_k.detach(), qo_e.detach(), qo_ref.detach(), dtype)
-        _assert_within_stock("qk_norm_transpose dq", q_k.grad, q_e.grad, q_ref.grad, dtype)
+            q_ref = q0.double().requires_grad_(True)
+            k_ref = k0.double().requires_grad_(True)
+            qn_ref = (q_ref * torch.rsqrt(q_ref.pow(2).mean(-1, keepdim=True) + 1e-5)) * 5.473
+            kn_ref = k_ref * torch.rsqrt(k_ref.pow(2).mean(-1, keepdim=True) + 1e-5)
+            if use_rope:
+                qo_ref, ko_ref = apply_rotary_pos_emb(
+                    qn_ref.transpose(1, 2), kn_ref.transpose(1, 2), c_in.double(), s_in.double()
+                )
+                qo_ref, ko_ref = qo_ref.transpose(1, 2), ko_ref.transpose(1, 2)
+            else:
+                qo_ref, ko_ref = qn_ref, kn_ref
+            torch.autograd.backward((qo_ref, ko_ref), (dq0.double(), dk0.double()))
+
+            q_e = q0.clone().requires_grad_(True)
+            k_e = k0.clone().requires_grad_(True)
+            qn_e = (q_e.float() * torch.rsqrt(q_e.float().pow(2).mean(-1, keepdim=True) + 1e-5)).to(dtype) * 5.473
+            kn_e = (k_e.float() * torch.rsqrt(k_e.float().pow(2).mean(-1, keepdim=True) + 1e-5)).to(dtype)
+            if use_rope:
+                qo_e, ko_e = apply_rotary_pos_emb(qn_e.transpose(1, 2), kn_e.transpose(1, 2), c_in, s_in)
+                qo_e, ko_e = qo_e.transpose(1, 2), ko_e.transpose(1, 2)
+            else:
+                qo_e, ko_e = qn_e, kn_e
+            torch.autograd.backward((qo_e, ko_e), (dq0, dk0))
+
+            q_k = q0.clone().requires_grad_(True)
+            k_k = k0.clone().requires_grad_(True)
+            qo_k, ko_k = qk_rms_norm_rope_bthd(q_k, k_k, c_in, s_in, 1e-5, 5.473)
+            torch.autograd.backward((qo_k, ko_k), (dq0, dk0))
+            assert qo_k.is_contiguous() and ko_k.is_contiguous()
+            tag = f"qk_bthd[rope={use_rope},cb={cos_b}]"
+            _assert_within_stock(f"{tag} q_out", qo_k.detach(), qo_e.detach(), qo_ref.detach(), dtype)
+            _assert_within_stock(f"{tag} k_out", ko_k.detach(), ko_e.detach(), ko_ref.detach(), dtype)
+            _assert_within_stock(f"{tag} dq", q_k.grad, q_e.grad, q_ref.grad, dtype)
+            _assert_within_stock(f"{tag} dk", k_k.grad, k_e.grad, k_ref.grad, dtype)
 
         a0 = torch.randn(2, 37, 16, 64, device="cuda", dtype=dtype)
         gl0 = torch.randn(2, 37, 16 * 64, device="cuda", dtype=dtype)
@@ -330,7 +361,62 @@ def _check_fused_decoder_and_attention_kernels():
         _assert_within_stock("o_norm_sigmoid dg", gl_k.grad, gl_e.grad, gl_ref.grad, dtype)
 
 
-def main():
+def _check_fused_attention_lora_and_bthd_flash():
+    """End-to-end ``MuseSparkTextAttention`` with single-adapter LoRA matches eager on both flash (BTHD) and sdpa,
+    including Layer-0 frozen input (``requires_grad=False``) and trainable input (``requires_grad=True``)."""
+    for dtype in (torch.bfloat16, torch.float32):
+        torch.manual_seed(23)
+        cfg = MuseSparkTextConfig(
+            **{
+                **TINY_MUSE_SPARK_TEXT_CONFIG,
+                "hidden_size": 256,
+                "num_attention_heads": 8,
+                "num_key_value_heads": 2,
+                "head_dim": 32,
+            }
+        )
+        cfg._attn_implementation = "flash_attention_2" if dtype == torch.bfloat16 else "sdpa"
+        base_attn = MuseSparkTextAttention(cfg, layer_idx=0).cuda().to(dtype)
+        lora_cfg = LoraConfig(
+            r=8, lora_alpha=16, lora_dropout=0.0, target_modules=["q_proj", "k_proj", "v_proj", "gate_proj", "o_proj"]
+        )
+        peft_attn = inject_adapter_in_model(lora_cfg, base_attn).cuda().to(dtype)
+        for name, param in peft_attn.named_parameters():
+            param.requires_grad_("lora_" in name)
+            if "lora_B" in name:
+                with torch.no_grad():
+                    param.normal_(std=0.1)
+        warm_muse_spark(peft_attn)
+
+        x0 = torch.randn(2, 33, cfg.hidden_size, device="cuda", dtype=dtype)
+        dy0 = torch.randn_like(x0)
+        angles = torch.randn(2, 33, cfg.head_dim, device="cuda", dtype=torch.float32)
+        pos_emb = (torch.cos(angles).to(dtype), torch.sin(angles).to(dtype))
+
+        for use_rope in (True, False):
+            for req_x in (True, False):
+                results = {}
+                for mode in ("0", "1"):
+                    mod = copy.deepcopy(peft_attn)
+                    x = x0.detach().clone().requires_grad_(req_x)
+                    with _knob(mode):
+                        out, _ = mod(x, position_embeddings=pos_emb if use_rope else None)
+                        out.backward(dy0)
+                    grads = {n: p.grad.detach() for n, p in mod.named_parameters() if p.grad is not None}
+                    results[mode] = (out.detach(), x.grad.detach() if req_x else None, grads)
+
+                tol = 3e-2 if dtype == torch.bfloat16 else 2e-5
+                assert fro_rel_err(results["1"][0], results["0"][0]) < tol
+                if req_x:
+                    assert fro_rel_err(results["1"][1], results["0"][1]) < tol
+                assert results["1"][2].keys() == results["0"][2].keys()
+                for name, g_ref in results["0"][2].items():
+                    if g_ref.norm() > 0:
+                        assert fro_rel_err(results["1"][2][name], g_ref) < tol, f"{name} ({dtype}, rope={use_rope})"
+
+
+@gpu_test_main(exact_world_size=1, prefix="muse_spark_kernels", partial_state=False)
+def run(ctx) -> dict:
     apply_muse_spark_patches()
     checks: dict[str, bool] = {}
     record_check(
@@ -343,11 +429,12 @@ def main():
     )
     record_check(checks, "residual_gate_parity", _check_residual_gate_parity)
     record_check(checks, "fused_decoder_and_attention_kernels", _check_fused_decoder_and_attention_kernels)
+    record_check(checks, "fused_attention_lora_and_bthd_flash", _check_fused_attention_lora_and_bthd_flash)
     record_check(checks, "determinism", _check_determinism)
     record_check(checks, "input_scaled_memory_savings", _check_input_scaled_memory_savings)
     record_check(checks, "muse_spark_flce_cuda", _check_muse_spark_flce_cuda)
-    return checks
+    return {"checks": checks}
 
 
 if __name__ == "__main__":
-    gpu_test_main(main)
+    run()

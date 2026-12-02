@@ -16,21 +16,23 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from liger_kernel.transformers.functional import liger_fused_linear_cross_entropy
+from peft import LoraConfig, inject_adapter_in_model
 from transformers.models.muse_spark.configuration_muse_spark import MuseSparkTextConfig
 from transformers.models.muse_spark.modeling_muse_spark import (
     MuseSparkResidualGate,
     MuseSparkRMSNorm,
     MuseSparkTextCenteredRMSNorm,
     MuseSparkTextInputScaledRMSNorm,
+    apply_rotary_pos_emb,
 )
 
 from halo.kernels.muse_spark import (
     input_scaled_rms_norm_residual_gate,
+    qk_rms_norm_rope_bthd,
     rms_norm_residual_gate,
-    rms_norm_scale_bthd_to_bhtd,
     rms_norm_sigmoid_gate,
 )
-from halo.models.families.muse_spark import apply_muse_spark_patches
+from halo.models.families import muse_spark as muse_spark_family
 
 KNOB = "HALO_MUSE_SPARK_KERNELS"
 _MIB = 2**20
@@ -97,8 +99,25 @@ def _eager_post_ffn_res(res_gate, post_ffn, res_h, x_h):
     return res_gate(res_h, post_ffn(x_h))
 
 
-def _eager_qk_norm(post_attn, q_raw):
-    return post_attn(q_raw.transpose(1, 2)) * 5.473
+def _eager_qk_norm_rope(post_attn, q_raw, k_raw, cos, sin):
+    q = post_attn(q_raw.transpose(1, 2)) * 5.473
+    k = post_attn(k_raw.transpose(1, 2))
+    q, k = apply_rotary_pos_emb(q, k, cos, sin)
+    return q.transpose(1, 2).contiguous(), k.transpose(1, 2).contiguous()
+
+
+def _sum_pair(fn):
+    a, b = fn()
+    return a.sum() + b.sum()
+
+
+def _eager_qkv_gate_lora(projs, x_h):
+    return projs.q_proj(x_h), projs.k_proj(x_h), projs.v_proj(x_h), projs.gate_proj(x_h)
+
+
+def _sum_quad(fn):
+    a, b, c, d = fn()
+    return a.sum() + b.sum() + c.sum() + d.sum()
 
 
 def _eager_o_norm_gate(post_attn, q_raw, g_raw, tokens):
@@ -177,14 +196,39 @@ def _bench_for_tokens(tokens: int, calls: int, modules: dict[str, nn.Module], dt
     _report("post_ffn_norm+res_gate [T,8192]", e4, f4, 62)
 
     q_raw = torch.randn(1, tokens, 128, 64, device="cuda", dtype=dtype, requires_grad=True)
-    e5 = _time_fwd_bwd(functools.partial(_eager_qk_norm, post_attn, q_raw), (q_raw,), calls)
-    f5 = _time_fwd_bwd(functools.partial(rms_norm_scale_bthd_to_bhtd, q_raw, 1e-5, 5.473), (q_raw,), calls)
-    _report("q_norm+scale+transpose [T,128,64]", e5, f5, 62)
+    k_raw = torch.randn(1, tokens, 16, 64, device="cuda", dtype=dtype, requires_grad=True)
+    cos = torch.ones(1, tokens, 64, device="cuda", dtype=dtype)
+    sin = torch.zeros(1, tokens, 64, device="cuda", dtype=dtype)
+    e5 = _time_fwd_bwd(
+        functools.partial(_sum_pair, functools.partial(_eager_qk_norm_rope, post_attn, q_raw, k_raw, cos, sin)),
+        (q_raw, k_raw),
+        calls,
+    )
+    f5 = _time_fwd_bwd(
+        functools.partial(_sum_pair, functools.partial(qk_rms_norm_rope_bthd, q_raw, k_raw, cos, sin, 1e-5, 5.473)),
+        (q_raw, k_raw),
+        calls,
+    )
+    _report("qk_norm+rope_bthd [T,128+16,64]", e5, f5, 46)
 
     g_raw = torch.randn(1, tokens, 8192, device="cuda", dtype=dtype, requires_grad=True)
     e6 = _time_fwd_bwd(functools.partial(_eager_o_norm_gate, post_attn, q_raw, g_raw, tokens), (q_raw, g_raw), calls)
     f6 = _time_fwd_bwd(functools.partial(rms_norm_sigmoid_gate, q_raw, g_raw, 1e-5), (q_raw, g_raw), calls)
     _report("o_norm+sigmoid_gate [T,128,64]", e6, f6, 62)
+
+    attn_lora = modules["attn_lora"]
+    lora_params = tuple(p for p in attn_lora.parameters() if p.requires_grad)
+    e_lora = _time_fwd_bwd(
+        functools.partial(_sum_quad, functools.partial(_eager_qkv_gate_lora, attn_lora, x_h)),
+        (x_h, *lora_params),
+        calls,
+    )
+    f_lora = _time_fwd_bwd(
+        functools.partial(_sum_quad, functools.partial(muse_spark_family._project_qkv_gate, attn_lora, x_h)),
+        (x_h, *lora_params),
+        calls,
+    )
+    _report("attn_qkv_gate_lora [T,8192,r=32]", e_lora, f_lora, 62)
 
     targets = torch.randint(0, 202048, (tokens,), device="cuda")
     e7 = _time_fwd_bwd(functools.partial(_eager_head, lm_head, x_h, targets), (x_h,), max(3, calls // 3))
@@ -198,9 +242,25 @@ def main() -> None:
     parser.add_argument("--calls", type=int, default=15)
     args = parser.parse_args()
 
-    apply_muse_spark_patches()
+    muse_spark_family.apply_muse_spark_patches()
     dtype = torch.bfloat16
     cfg = MuseSparkTextConfig(hidden_size=8192)
+
+    class _QKVGate(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.q_proj = nn.Linear(8192, 8192, bias=False, device="cuda", dtype=dtype)
+            self.k_proj = nn.Linear(8192, 1024, bias=False, device="cuda", dtype=dtype)
+            self.v_proj = nn.Linear(8192, 1024, bias=False, device="cuda", dtype=dtype)
+            self.gate_proj = nn.Linear(8192, 8192, bias=False, device="cuda", dtype=dtype)
+
+    lora_cfg = LoraConfig(
+        r=32, lora_alpha=64, lora_dropout=0.0, target_modules=["q_proj", "k_proj", "v_proj", "gate_proj"]
+    )
+    attn_lora = inject_adapter_in_model(lora_cfg, _QKVGate()).cuda().to(dtype)
+    for name, param in attn_lora.named_parameters():
+        param.requires_grad_("lora_" in name)
+
     modules = {
         "post_exp": MuseSparkTextInputScaledRMSNorm(4096, eps=1e-8).cuda().to(dtype).requires_grad_(False),
         "centered": MuseSparkTextCenteredRMSNorm(8192, eps=1e-5).cuda().to(dtype).requires_grad_(False),
@@ -208,6 +268,7 @@ def main() -> None:
         "post_ffn": MuseSparkTextInputScaledRMSNorm(8192, eps=1e-8).cuda().to(dtype).requires_grad_(False),
         "res_gate": MuseSparkResidualGate(cfg).cuda().to(dtype).requires_grad_(False),
         "lm_head": nn.Linear(8192, 202048, bias=False, device="cuda", dtype=dtype).requires_grad_(False),
+        "attn_lora": attn_lora,
     }
     for tokens in args.tokens:
         _bench_for_tokens(tokens, args.calls, modules, dtype)

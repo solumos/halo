@@ -1,6 +1,6 @@
 """Triton kernels for Muse Spark's centered and input-scaled RMSNorms, fp32-mixed residual gates, fused post-norm +
-residual-gate blocks, and fused attention QK-norm/transpose and O-norm/sigmoid-gate ops. Every program is atomic-free
-(deterministic) with dynamic row/sequence counts unspecialized so variable shapes never recompile mid-run."""
+residual-gate blocks, and fused attention QK-norm/RoPE (contiguous BTHD) and O-norm/sigmoid-gate ops. Every program is
+atomic-free (deterministic) with dynamic row/sequence counts unspecialized so variable shapes never recompile mid-run."""
 
 from __future__ import annotations
 
@@ -496,82 +496,147 @@ def _rms_norm_sigmoid_gate_bwd_kernel(
             tl.store(dgate_ptr + base + cols, dgate.to(dgate_ptr.dtype.element_ty), mask=in_col)
 
 
-@triton.jit(do_not_specialize=["n_items", "seq_len"])
-def _rms_norm_scale_bthd_to_bhtd_fwd_kernel(
-    x_ptr,
-    out_ptr,
+@triton.jit(do_not_specialize=["n_items", "seq_len", "cos_batch"])
+def _qk_rms_norm_rope_bthd_fwd_kernel(
+    q_ptr,
+    k_ptr,
+    cos_ptr,
+    sin_ptr,
+    q_out_ptr,
+    k_out_ptr,
     rstd_ptr,
     n_items,
     seq_len,
-    n_heads,
+    cos_batch,
+    n_q_heads,
+    n_k_heads,
     head_dim,
+    half_dim,
     eps,
-    scale,
-    BLOCK: tl.constexpr,
+    q_scale,
+    APPLY_ROPE: tl.constexpr,
+    HALF_BLOCK: tl.constexpr,
 ):
     pid = tl.program_id(0).to(tl.int64)
     if pid >= n_items:
         return
-    h = pid % n_heads
-    bt = pid // n_heads
-    t = bt % seq_len
-    b = bt // seq_len
-    in_base = pid * head_dim
-    out_base = ((b * n_heads + h) * seq_len + t) * head_dim
-    out_dtype = out_ptr.dtype.element_ty
-    squares = tl.zeros((BLOCK,), dtype=tl.float32)
-    for start in range(0, head_dim, BLOCK):
-        cols = start + tl.arange(0, BLOCK)
-        x = tl.load(x_ptr + in_base + cols, mask=cols < head_dim, other=0.0).to(tl.float32)
-        squares += x * x
-    rstd = tl.rsqrt(tl.sum(squares, axis=0) / head_dim + eps)
+    total_heads = n_q_heads + n_k_heads
+    tok = pid // total_heads
+    h = pid % total_heads
+    is_q = h < n_q_heads
+    cols = tl.arange(0, HALF_BLOCK)
+    in_col = cols < half_dim
+    out_dtype = q_out_ptr.dtype.element_ty
+    if is_q:
+        base = (tok * n_q_heads + h) * head_dim
+        x1 = tl.load(q_ptr + base + cols, mask=in_col, other=0.0).to(tl.float32)
+        x2 = tl.load(q_ptr + base + half_dim + cols, mask=in_col, other=0.0).to(tl.float32)
+        scale = q_scale
+    else:
+        base = (tok * n_k_heads + (h - n_q_heads)) * head_dim
+        x1 = tl.load(k_ptr + base + cols, mask=in_col, other=0.0).to(tl.float32)
+        x2 = tl.load(k_ptr + base + half_dim + cols, mask=in_col, other=0.0).to(tl.float32)
+        scale = 1.0
+    rstd = tl.rsqrt(tl.sum(x1 * x1 + x2 * x2, axis=0) / head_dim + eps)
     tl.store(rstd_ptr + pid, rstd)
-    for start in range(0, head_dim, BLOCK):
-        cols = start + tl.arange(0, BLOCK)
-        in_col = cols < head_dim
-        x = tl.load(x_ptr + in_base + cols, mask=in_col, other=0.0).to(tl.float32)
-        normed = (x * rstd).to(out_dtype).to(tl.float32)
-        tl.store(out_ptr + out_base + cols, (normed * scale).to(out_dtype), mask=in_col)
+    y1 = ((x1 * rstd).to(out_dtype).to(tl.float32) * scale).to(out_dtype).to(tl.float32)
+    y2 = ((x2 * rstd).to(out_dtype).to(tl.float32) * scale).to(out_dtype).to(tl.float32)
+    if APPLY_ROPE:
+        b = tok // seq_len
+        t = tok % seq_len
+        cos_base = ((b % cos_batch) * seq_len + t) * head_dim
+        c1 = tl.load(cos_ptr + cos_base + cols, mask=in_col, other=0.0).to(tl.float32)
+        c2 = tl.load(cos_ptr + cos_base + half_dim + cols, mask=in_col, other=0.0).to(tl.float32)
+        s1 = tl.load(sin_ptr + cos_base + cols, mask=in_col, other=0.0).to(tl.float32)
+        s2 = tl.load(sin_ptr + cos_base + half_dim + cols, mask=in_col, other=0.0).to(tl.float32)
+        out1 = (y1 * c1 - y2 * s1).to(out_dtype)
+        out2 = (y2 * c2 + y1 * s2).to(out_dtype)
+    else:
+        out1 = y1.to(out_dtype)
+        out2 = y2.to(out_dtype)
+    if is_q:
+        tl.store(q_out_ptr + base + cols, out1, mask=in_col)
+        tl.store(q_out_ptr + base + half_dim + cols, out2, mask=in_col)
+    else:
+        tl.store(k_out_ptr + base + cols, out1, mask=in_col)
+        tl.store(k_out_ptr + base + half_dim + cols, out2, mask=in_col)
 
 
-@triton.jit(do_not_specialize=["n_items", "seq_len"])
-def _rms_norm_scale_bhtd_to_bthd_bwd_kernel(
-    grad_ptr,
-    x_ptr,
+@triton.jit(do_not_specialize=["n_items", "seq_len", "cos_batch"])
+def _qk_rms_norm_rope_bthd_bwd_kernel(
+    grad_q_ptr,
+    grad_k_ptr,
+    q_ptr,
+    k_ptr,
+    cos_ptr,
+    sin_ptr,
     rstd_ptr,
-    dx_ptr,
+    dq_ptr,
+    dk_ptr,
     n_items,
     seq_len,
-    n_heads,
+    cos_batch,
+    n_q_heads,
+    n_k_heads,
     head_dim,
-    scale,
-    BLOCK: tl.constexpr,
+    half_dim,
+    q_scale,
+    APPLY_ROPE: tl.constexpr,
+    WRITE_Q: tl.constexpr,
+    WRITE_K: tl.constexpr,
+    HALF_BLOCK: tl.constexpr,
 ):
     pid = tl.program_id(0).to(tl.int64)
     if pid >= n_items:
         return
-    h = pid % n_heads
-    bt = pid // n_heads
-    t = bt % seq_len
-    b = bt // seq_len
-    in_base = pid * head_dim
-    out_base = ((b * n_heads + h) * seq_len + t) * head_dim
+    total_heads = n_q_heads + n_k_heads
+    tok = pid // total_heads
+    h = pid % total_heads
+    is_q = h < n_q_heads
+    if is_q and not WRITE_Q:
+        return
+    if not is_q and not WRITE_K:
+        return
+    cols = tl.arange(0, HALF_BLOCK)
+    in_col = cols < half_dim
+    dx_dtype = dq_ptr.dtype.element_ty
+    if is_q:
+        base = (tok * n_q_heads + h) * head_dim
+        g1 = tl.load(grad_q_ptr + base + cols, mask=in_col, other=0.0).to(tl.float32)
+        g2 = tl.load(grad_q_ptr + base + half_dim + cols, mask=in_col, other=0.0).to(tl.float32)
+        x1 = tl.load(q_ptr + base + cols, mask=in_col, other=0.0).to(tl.float32)
+        x2 = tl.load(q_ptr + base + half_dim + cols, mask=in_col, other=0.0).to(tl.float32)
+        scale = q_scale
+    else:
+        base = (tok * n_k_heads + (h - n_q_heads)) * head_dim
+        g1 = tl.load(grad_k_ptr + base + cols, mask=in_col, other=0.0).to(tl.float32)
+        g2 = tl.load(grad_k_ptr + base + half_dim + cols, mask=in_col, other=0.0).to(tl.float32)
+        x1 = tl.load(k_ptr + base + cols, mask=in_col, other=0.0).to(tl.float32)
+        x2 = tl.load(k_ptr + base + half_dim + cols, mask=in_col, other=0.0).to(tl.float32)
+        scale = 1.0
+    if APPLY_ROPE:
+        b = tok // seq_len
+        t = tok % seq_len
+        cos_base = ((b % cos_batch) * seq_len + t) * head_dim
+        c1 = tl.load(cos_ptr + cos_base + cols, mask=in_col, other=0.0).to(tl.float32)
+        c2 = tl.load(cos_ptr + cos_base + half_dim + cols, mask=in_col, other=0.0).to(tl.float32)
+        s1 = tl.load(sin_ptr + cos_base + cols, mask=in_col, other=0.0).to(tl.float32)
+        s2 = tl.load(sin_ptr + cos_base + half_dim + cols, mask=in_col, other=0.0).to(tl.float32)
+        dy1 = (g1 * c1 + g2 * s2) * scale
+        dy2 = (g2 * c2 - g1 * s1) * scale
+    else:
+        dy1 = g1 * scale
+        dy2 = g2 * scale
     rstd = tl.load(rstd_ptr + pid)
-    dot = tl.zeros((BLOCK,), dtype=tl.float32)
-    for start in range(0, head_dim, BLOCK):
-        cols = start + tl.arange(0, BLOCK)
-        in_col = cols < head_dim
-        grad = tl.load(grad_ptr + out_base + cols, mask=in_col, other=0.0).to(tl.float32)
-        x = tl.load(x_ptr + in_base + cols, mask=in_col, other=0.0).to(tl.float32)
-        dot += (grad * scale) * x
-    coeff = rstd * rstd * rstd * (tl.sum(dot, axis=0) / head_dim)
-    for start in range(0, head_dim, BLOCK):
-        cols = start + tl.arange(0, BLOCK)
-        in_col = cols < head_dim
-        grad = tl.load(grad_ptr + out_base + cols, mask=in_col, other=0.0).to(tl.float32)
-        x = tl.load(x_ptr + in_base + cols, mask=in_col, other=0.0).to(tl.float32)
-        dx = (grad * scale) * rstd - x * coeff
-        tl.store(dx_ptr + in_base + cols, dx.to(dx_ptr.dtype.element_ty), mask=in_col)
+    coeff = rstd * rstd * rstd * (tl.sum(dy1 * x1 + dy2 * x2, axis=0) / head_dim)
+    dx1 = (dy1 * rstd - x1 * coeff).to(dx_dtype)
+    dx2 = (dy2 * rstd - x2 * coeff).to(dx_dtype)
+    if is_q:
+        tl.store(dq_ptr + base + cols, dx1, mask=in_col)
+        tl.store(dq_ptr + base + half_dim + cols, dx2, mask=in_col)
+    else:
+        tl.store(dk_ptr + base + cols, dx1, mask=in_col)
+        tl.store(dk_ptr + base + half_dim + cols, dx2, mask=in_col)
 
 
 class _CenteredRMSNorm(torch.autograd.Function):
@@ -948,35 +1013,111 @@ class _RMSNormSigmoidGate(torch.autograd.Function):
         )
 
 
-class _RMSNormScaleBTHDToBHTD(torch.autograd.Function):
+class _QKRMSNormRopeBTHD(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, x: torch.Tensor, eps: float, scale: float) -> torch.Tensor:
-        batch, seq_len, n_heads, head_dim = x.shape
-        x_4d = x.contiguous()
-        n_items = batch * seq_len * n_heads
-        out = torch.empty((batch, n_heads, seq_len, head_dim), device=x_4d.device, dtype=x_4d.dtype)
-        rstd = torch.empty(n_items, device=x_4d.device, dtype=torch.float32)
-        _rms_norm_scale_bthd_to_bhtd_fwd_kernel[(n_items,)](
-            x_4d, out, rstd, n_items, seq_len, n_heads, head_dim, eps, scale, BLOCK=_norm_block(head_dim)
+    def forward(
+        ctx,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        cos: torch.Tensor | None,
+        sin: torch.Tensor | None,
+        eps: float,
+        q_scale: float,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        batch, seq_len, n_q_heads, head_dim = q.shape
+        n_k_heads = k.shape[2]
+        half_dim = head_dim // 2
+        q_4d = q.contiguous()
+        k_4d = k.contiguous()
+        apply_rope = cos is not None and sin is not None
+        if apply_rope:
+            cos_3d = (cos.unsqueeze(0) if cos.ndim == 2 else cos).contiguous()
+            sin_3d = (sin.unsqueeze(0) if sin.ndim == 2 else sin).contiguous()
+            cos_batch = cos_3d.shape[0]
+        else:
+            cos_3d = q_4d
+            sin_3d = q_4d
+            cos_batch = 1
+        n_items = batch * seq_len * (n_q_heads + n_k_heads)
+        q_out = torch.empty_like(q_4d)
+        k_out = torch.empty_like(k_4d)
+        rstd = torch.empty(n_items, device=q_4d.device, dtype=torch.float32)
+        half_block = triton.next_power_of_2(half_dim)
+        _qk_rms_norm_rope_bthd_fwd_kernel[(n_items,)](
+            q_4d,
+            k_4d,
+            cos_3d,
+            sin_3d,
+            q_out,
+            k_out,
+            rstd,
+            n_items,
+            seq_len,
+            cos_batch,
+            n_q_heads,
+            n_k_heads,
+            head_dim,
+            half_dim,
+            eps,
+            q_scale,
+            APPLY_ROPE=apply_rope,
+            HALF_BLOCK=half_block,
         )
-        ctx.save_for_backward(x_4d, rstd)
-        ctx.scale = scale
-        return out
+        if apply_rope:
+            ctx.save_for_backward(q_4d, k_4d, rstd, cos_3d, sin_3d)
+        else:
+            ctx.save_for_backward(q_4d, k_4d, rstd)
+        ctx.apply_rope = apply_rope
+        ctx.q_scale = q_scale
+        return q_out, k_out
 
     @staticmethod
     @once_differentiable
-    def backward(ctx, grad_out: torch.Tensor):
-        x_4d, rstd = ctx.saved_tensors
-        batch, seq_len, n_heads, head_dim = x_4d.shape
-        n_items = batch * seq_len * n_heads
-        dx = None
-        if ctx.needs_input_grad[0]:
-            grad_4d = grad_out.contiguous()
-            dx = torch.empty_like(x_4d)
-            _rms_norm_scale_bhtd_to_bthd_bwd_kernel[(n_items,)](
-                grad_4d, x_4d, rstd, dx, n_items, seq_len, n_heads, head_dim, ctx.scale, BLOCK=_norm_block(head_dim)
+    def backward(ctx, grad_q: torch.Tensor, grad_k: torch.Tensor):
+        saved = ctx.saved_tensors
+        q_4d, k_4d, rstd = saved[0], saved[1], saved[2]
+        batch, seq_len, n_q_heads, head_dim = q_4d.shape
+        n_k_heads = k_4d.shape[2]
+        half_dim = head_dim // 2
+        n_items = batch * seq_len * (n_q_heads + n_k_heads)
+        write_q = ctx.needs_input_grad[0] and grad_q is not None
+        write_k = ctx.needs_input_grad[1] and grad_k is not None
+        dq = torch.empty_like(q_4d) if write_q else q_4d
+        dk = torch.empty_like(k_4d) if write_k else k_4d
+        if write_q or write_k:
+            gq_4d = grad_q.contiguous() if write_q else q_4d
+            gk_4d = grad_k.contiguous() if write_k else k_4d
+            if ctx.apply_rope:
+                cos_3d, sin_3d = saved[3], saved[4]
+                cos_batch = cos_3d.shape[0]
+            else:
+                cos_3d = q_4d
+                sin_3d = q_4d
+                cos_batch = 1
+            _qk_rms_norm_rope_bthd_bwd_kernel[(n_items,)](
+                gq_4d,
+                gk_4d,
+                q_4d,
+                k_4d,
+                cos_3d,
+                sin_3d,
+                rstd,
+                dq,
+                dk,
+                n_items,
+                seq_len,
+                cos_batch,
+                n_q_heads,
+                n_k_heads,
+                head_dim,
+                half_dim,
+                ctx.q_scale,
+                APPLY_ROPE=ctx.apply_rope,
+                WRITE_Q=write_q,
+                WRITE_K=write_k,
+                HALF_BLOCK=triton.next_power_of_2(half_dim),
             )
-        return dx, None, None
+        return (dq if write_q else None), (dk if write_k else None), None, None, None, None
 
 
 @torch.compiler.disable
@@ -1037,9 +1178,17 @@ def rms_norm_sigmoid_gate(x: torch.Tensor, gate_logits: torch.Tensor, eps: float
 
 
 @torch.compiler.disable
-def rms_norm_scale_bthd_to_bhtd(x: torch.Tensor, eps: float, scale: float = 1.0) -> torch.Tensor:
-    """Fused weightless per-head RMSNorm, scalar multiply, and ``[B, T, H, D] -> [B, H, T, D]`` layout transpose."""
-    return _RMSNormScaleBTHDToBHTD.apply(x, eps, scale)
+def qk_rms_norm_rope_bthd(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    cos: torch.Tensor | None,
+    sin: torch.Tensor | None,
+    eps: float,
+    q_scale: float = 1.0,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Fused Q+K weightless RMSNorm, ``q_scale`` multiply on Q, and optional concatenated-halves RoPE in contiguous
+    ``[B, T, H, D]`` layout."""
+    return _QKRMSNormRopeBTHD.apply(q, k, cos, sin, eps, q_scale)
 
 
 def warm_muse_spark_kernels(
@@ -1051,7 +1200,7 @@ def warm_muse_spark_kernels(
     residual_layouts: set[tuple[int, float, float]],
     fused_attn_res_layouts: set[tuple[int, float, float, float]] = frozenset(),
     fused_ffn_res_layouts: set[tuple[int, float, float, float]] = frozenset(),
-    attn_head_layouts: set[tuple[int, int, float]] = frozenset(),
+    attn_head_layouts: set[tuple[int, int, int, float]] = frozenset(),
 ) -> None:
     """Compile every Muse Spark Triton kernel forward and backward on one synthetic row. Rank-local."""
     for hidden, eps in sorted(centered_layouts):
@@ -1092,10 +1241,15 @@ def warm_muse_spark_kernels(
             res.detach(), x, w.detach(), gate.detach(), temperature, gate_eps, norm_eps
         )
         torch.autograd.grad(out_frozen_res, (x,), torch.ones_like(out_frozen_res))
-    for n_heads, head_dim, eps in sorted(attn_head_layouts):
-        q = torch.zeros(1, 1, n_heads, head_dim, device=device, dtype=dtype, requires_grad=True)
-        q_out = rms_norm_scale_bthd_to_bhtd(q, eps, 1.0)
-        torch.autograd.grad(q_out, (q,), torch.ones_like(q_out))
-        g = torch.zeros(1, 1, n_heads, head_dim, device=device, dtype=dtype, requires_grad=True)
+    for n_q_heads, n_k_heads, head_dim, eps in sorted(attn_head_layouts):
+        q = torch.zeros(1, 1, n_q_heads, head_dim, device=device, dtype=dtype, requires_grad=True)
+        k = torch.zeros(1, 1, n_k_heads, head_dim, device=device, dtype=dtype, requires_grad=True)
+        cos = torch.ones(1, 1, head_dim, device=device, dtype=dtype)
+        sin = torch.zeros(1, 1, head_dim, device=device, dtype=dtype)
+        q_out, k_out = qk_rms_norm_rope_bthd(q, k, cos, sin, eps, 1.0)
+        torch.autograd.grad((q_out, k_out), (q, k), (torch.ones_like(q_out), torch.ones_like(k_out)))
+        q_nope, k_nope = qk_rms_norm_rope_bthd(q, k, None, None, eps, 1.0)
+        torch.autograd.grad((q_nope, k_nope), (q, k), (torch.ones_like(q_nope), torch.ones_like(k_nope)))
+        g = torch.zeros(1, 1, n_q_heads, head_dim, device=device, dtype=dtype, requires_grad=True)
         og_out = rms_norm_sigmoid_gate(q, g, eps)
         torch.autograd.grad(og_out, (q, g), torch.ones_like(og_out))
