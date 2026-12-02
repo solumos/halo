@@ -288,7 +288,7 @@ def _state_passing_fwd_kernel(
             state = tl.where((c64 > 0) & (seq_start != seq_prev), tl.zeros((BLOCK_SIZE,), dtype=tl.float32), state)
 
         st_off = ((pid_b * nchunks + c64) * nheads + pid_h) * dim + offs_d
-        tl.store(prev_states_ptr + st_off, state, mask=mask_d)
+        tl.store(prev_states_ptr + st_off, state.to(prev_states_ptr.dtype.element_ty), mask=mask_d)
 
         chunk_s = tl.load(chunk_states_ptr + st_off, mask=mask_d, other=0.0)
         dA_cs_last = tl.load(dA_cs_ptr + dA_base + c64 * CHUNK_SIZE + last_q).to(tl.float32)
@@ -626,7 +626,7 @@ def _state_passing_bwd_kernel(
         last_q = chunk_last - chunk_start
 
         st_off = ((pid_b * nchunks + c64) * nheads + pid_h) * dim + offs_d
-        tl.store(dchunk_states_ptr + st_off, dstate, mask=mask_d)
+        tl.store(dchunk_states_ptr + st_off, dstate.to(dchunk_states_ptr.dtype.element_ty), mask=mask_d)
 
         dprev_from_out = tl.load(dprev_states_ptr + st_off, mask=mask_d, other=0.0)
         dA_cs_last = tl.load(dA_cs_ptr + dA_base + c64 * CHUNK_SIZE + last_q).to(tl.float32)
@@ -636,10 +636,10 @@ def _state_passing_bwd_kernel(
             seq_last = tl.load(seq_idx_ptr + seq_base + chunk_last)
             same_whole = seq_last == seq_start
             scale = tl.where(same_whole, tl.exp(tl.where(same_whole, dA_cs_last, 0.0)), 0.0)
-            prev_s = tl.load(prev_states_ptr + st_off, mask=mask_d & same_whole, other=0.0)
+            prev_s = tl.load(prev_states_ptr + st_off, mask=mask_d & same_whole, other=0.0).to(tl.float32)
         else:
             scale = tl.exp(dA_cs_last)
-            prev_s = tl.load(prev_states_ptr + st_off, mask=mask_d, other=0.0)
+            prev_s = tl.load(prev_states_ptr + st_off, mask=mask_d, other=0.0).to(tl.float32)
         ddA_part = tl.sum(dstate * prev_s * scale, axis=0)
         dprev_total = dprev_from_out + scale * dstate
 
@@ -1157,8 +1157,30 @@ def _chunk_scan_bwd_dx_kernel(
 
     x_dtype = x_ptr.dtype.element_ty
 
-    # 1. Diagonal: dt_m * sum_{k >= m, same_doc} CB[k, m] * exp(dA_k - dA_m) * dout[k]
-    acc_diag = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+    # 1. Chunk-state term first so only one (BLOCK_M, BLOCK_N) accumulator stays live.
+    acc_st = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+    dc_base = ((pid_b * nchunks + pid_c) * nheads + pid_h) * headdim * dstate
+    for start_d in range(0, dstate, BLOCK_DSTATE):
+        offs_d = start_d + tl.arange(0, BLOCK_DSTATE)
+        mask_d = offs_d < dstate
+        B_tile = tl.load(
+            B_ptr + tok_m[:, None] * stride_B_l + pid_g * dstate + offs_d[None, :],
+            mask=mask_m[:, None] & mask_d[None, :],
+            other=0.0,
+        )
+        dc_tile = tl.load(
+            dchunk_states_ptr + dc_base + offs_n[:, None] * dstate + offs_d[None, :],
+            mask=mask_n[:, None] & mask_d[None, :],
+            other=0.0,
+        )
+        dc_t = tl.trans(dc_tile)
+        acc_st += _dot_pair(B_tile if IS_FP32 else B_tile.to(x_dtype), dc_t if IS_FP32 else dc_t.to(x_dtype), IS_FP32)
+
+    diff_last = (dA_cs_last - dA_cs_m).to(tl.float32)
+    decay_last = tl.where(valid_last, tl.exp(tl.where(valid_last, diff_last, 0.0)), 0.0)
+    acc = acc_st * decay_last[:, None]
+
+    # 2. Diagonal: sum_{k >= m, same_doc} CB[k, m] * exp(dA_k - dA_m) * dout[k]
     k_start = (pid_m * BLOCK_M // BLOCK_K) * BLOCK_K
     cb_base = ((pid_b * nchunks + pid_c) * ngroups + pid_g) * CHUNK_SIZE * CHUNK_SIZE
     for start_k in range(k_start, CHUNK_SIZE, BLOCK_K):
@@ -1182,32 +1204,11 @@ def _chunk_scan_bwd_dx_kernel(
             mask=mask_k[:, None] & mask_n[None, :],
             other=0.0,
         )
-        acc_diag += _dot_pair(
+        acc += _dot_pair(
             scores if IS_FP32 else scores.to(x_dtype), dout_tile if IS_FP32 else dout_tile.to(x_dtype), IS_FP32
         )
 
-    # 2. Chunk-state: dt_m * exp(dA_last - dA_m) * (B[m] @ dchunk_states^T)
-    acc_st = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
-    dc_base = ((pid_b * nchunks + pid_c) * nheads + pid_h) * headdim * dstate
-    for start_d in range(0, dstate, BLOCK_DSTATE):
-        offs_d = start_d + tl.arange(0, BLOCK_DSTATE)
-        mask_d = offs_d < dstate
-        B_tile = tl.load(
-            B_ptr + tok_m[:, None] * stride_B_l + pid_g * dstate + offs_d[None, :],
-            mask=mask_m[:, None] & mask_d[None, :],
-            other=0.0,
-        )
-        dc_tile = tl.load(
-            dchunk_states_ptr + dc_base + offs_n[:, None] * dstate + offs_d[None, :],
-            mask=mask_n[:, None] & mask_d[None, :],
-            other=0.0,
-        )
-        dc_t = tl.trans(dc_tile)
-        acc_st += _dot_pair(B_tile if IS_FP32 else B_tile.to(x_dtype), dc_t if IS_FP32 else dc_t.to(x_dtype), IS_FP32)
-
-    diff_last = (dA_cs_last - dA_cs_m).to(tl.float32)
-    decay_last = tl.where(valid_last, tl.exp(tl.where(valid_last, diff_last, 0.0)), 0.0)
-    dx_val = (acc_diag + acc_st * decay_last[:, None]) * dt_m[:, None]
+    dx_val = acc * dt_m[:, None]
 
     # 3. Skip connection: D[h] * dout[m], plus dD partial
     if HAS_D:
@@ -1431,9 +1432,9 @@ def _ssd_forward_impl(
         num_stages=stages,
     )
 
-    # Stage 3: inter-chunk state passing
+    # Stage 3: inter-chunk state passing (recurrence in fp32, stored prev_states in x.dtype to halve HBM & VRAM)
     dim = headdim * dstate
-    prev_states = torch.empty_like(chunk_states)
+    prev_states = torch.empty_like(chunk_states, dtype=x.dtype)
     final_states = (
         torch.empty((batch, nheads, headdim, dstate), device=device, dtype=torch.float32)
         if return_final_states
@@ -1446,7 +1447,7 @@ def _ssd_forward_impl(
         init_c if init_c is not None else prev_states,
         seq_arg,
         prev_states,
-        final_states if final_states is not None else prev_states,
+        final_states if final_states is not None else chunk_states,
         seqlen,
         nchunks,
         nheads,
@@ -1484,8 +1485,9 @@ def _ssd_forward_impl(
 
     # Stage 5: fused intra-chunk + off-diagonal + skip scan output
     out = torch.empty((batch, seqlen, nheads, headdim), device=device, dtype=x.dtype)
-    bm5, bn5 = _tile_dim(chunk_size), _tile_dim(headdim)
+    bm5, bn5 = _tile_dim(chunk_size, 128 if not is_fp32 else 64), _tile_dim(headdim)
     bk5, bds5 = _tile_dim(chunk_size), _tile_dim(dstate)
+    warps5 = 8 if bm5 > 64 else 4
     _chunk_scan_fwd_kernel[(triton.cdiv(chunk_size, bm5) * triton.cdiv(headdim, bn5), nchunks, batch * nheads)](
         CB,
         x,
@@ -1513,7 +1515,7 @@ def _ssd_forward_impl(
         HAS_D=D_fp32 is not None,
         HAS_SEQ_IDX=has_seq,
         IS_FP32=is_fp32,
-        num_warps=4,
+        num_warps=warps5,
         num_stages=stages,
     )
     saved = (x, dt_raw, A_fp32, B, C, D_fp32, dt_bias_fp32, seq_c, dt_out, dA_cs, prev_states, CB)
@@ -1560,7 +1562,8 @@ def _ssd_backward_impl(
     n_blocks_d = triton.cdiv(dim, block_d)
     bm3, bn3, bk3 = _tile_dim(chunk_size), _tile_dim(chunk_size), _tile_dim(headdim)
     n_bm3, n_bn3 = triton.cdiv(chunk_size, bm3), triton.cdiv(chunk_size, bn3)
-    bm4, bn4 = _tile_dim(chunk_size), _tile_dim(dstate, dstate_cap)
+    # B4a/B4b hold four (BLOCK_M, BLOCK_N) fp32 tiles concurrently across the head loop; cap BLOCK_N=64 to avoid spills.
+    bm4, bn4 = _tile_dim(chunk_size), _tile_dim(dstate, 64)
     bk4, bp4 = _tile_dim(chunk_size), _tile_dim(headdim)
     n_bm4, n_bn4 = triton.cdiv(chunk_size, bm4), triton.cdiv(dstate, bn4)
 
@@ -1577,8 +1580,8 @@ def _ssd_backward_impl(
     ddt_parts = torch.empty((batch, nheads, nchunks, k_dt, chunk_size), device=device, dtype=torch.float32)
     ddA_last_parts = torch.empty((batch, nheads, nchunks, k_last), device=device, dtype=torch.float32)
 
-    # B1: dprev_states from off-diagonal output
-    dprev_states = torch.empty_like(prev_states)
+    # B1: dprev_states from off-diagonal output (fp32 into B2 recurrence)
+    dprev_states = torch.empty(prev_states.shape, device=device, dtype=torch.float32)
     bm1, bn1, bk1 = _tile_dim(headdim), _tile_dim(dstate, dstate_cap), _tile_dim(chunk_size)
     _chunk_scan_bwd_dstates_kernel[(triton.cdiv(headdim, bm1) * triton.cdiv(dstate, bn1), nchunks, batch * nheads)](
         dout,
@@ -1693,7 +1696,7 @@ def _ssd_backward_impl(
         K_OFF_OFF=k_off_off,
         HAS_SEQ_IDX=has_seq,
         IS_FP32=is_fp32,
-        num_warps=dstate_warps,
+        num_warps=4,
         num_stages=stages,
     )
 
@@ -1734,14 +1737,15 @@ def _ssd_backward_impl(
         K_OFF_LAST_ST=k_off_last_st,
         HAS_SEQ_IDX=has_seq,
         IS_FP32=is_fp32,
-        num_warps=dstate_warps,
+        num_warps=4,
         num_stages=stages,
     )
     del dCB
 
     # Backward stage 5: compute input gradient dx and skip gradient dD.
-    bm5, bn5 = _tile_dim(chunk_size), _tile_dim(headdim)
+    bm5, bn5 = _tile_dim(chunk_size, 128 if not is_fp32 else 64), _tile_dim(headdim)
     bk5, bds5 = _tile_dim(chunk_size), _tile_dim(dstate)
+    warps5 = 8 if bm5 > 64 else 4
     n_bm5, n_bn5 = triton.cdiv(chunk_size, bm5), triton.cdiv(headdim, bn5)
     dx = torch.empty((batch, seqlen, nheads, headdim), device=device, dtype=x.dtype)
     has_D = D_fp32 is not None
@@ -1777,7 +1781,7 @@ def _ssd_backward_impl(
         HAS_D=has_D,
         HAS_SEQ_IDX=has_seq,
         IS_FP32=is_fp32,
-        num_warps=4,
+        num_warps=warps5,
         num_stages=stages,
     )
     dD = dD_part.sum(dim=(0, 1, 2, 3)).to(D_dtype) if has_D and D_dtype is not None else None

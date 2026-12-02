@@ -13,6 +13,7 @@ from transformers.models.nemotron_h import modeling_nemotron_h as nemotron_model
 from halo.kernels.grouped_gated_rmsnorm import grouped_gated_rmsnorm, warm_grouped_gated_rmsnorm_kernels
 from halo.kernels.mamba2_ssd import mamba2_chunk_scan_ssd, warm_mamba2_ssd_kernels
 from halo.kernels.relu2 import fused_relu2, warm_relu2_kernels
+from halo.model_loading.dtype import configure_float32_matmul_precision
 from halo.models.families import nemotron_h
 from tests.common.harness import gpu_test_main, record_check
 from tests.common.numerics import fro_rel_err, max_abs_rel_err
@@ -240,6 +241,20 @@ def test_ssd_fp32_shapes_and_options(device: torch.device) -> None:
         with_D=False,
         with_bias=False,
     )
+    # Release-scale tile geometry (P=64, N=128, Q=128) in true fp32 (catches TF32/cancellation drift).
+    _compare_ssd_case(
+        device,
+        batch=1,
+        length=256,
+        nheads=16,
+        headdim=64,
+        ngroups=2,
+        dstate=128,
+        chunk_size=128,
+        dtype=torch.float32,
+        fwd_tol=_FP32_TOL,
+        grad_tol=_FP32_TOL,
+    )
 
 
 def test_ssd_fp32_packed_documents(device: torch.device) -> None:
@@ -348,6 +363,21 @@ def test_ssd_lightning_bf16_parity_and_speedup(device: torch.device) -> dict[str
             f"  Lightning {seqlen} scan: eager={et:.2f} ms (fwd {ef:.2f}, bwd {eb:.2f}, {em:.0f} MiB) vs "
             f"triton={tt:.2f} ms (fwd {tf:.2f}, bwd {tb:.2f}, {tm:.0f} MiB) -> {et / tt:.2f}x"
         )
+        if seqlen == 8192:
+            with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CUDA]) as prof:
+                out_p = mamba2_chunk_scan_ssd(
+                    **inps,
+                    chunk_size=128,
+                    dt_softplus=True,
+                    dt_limit=(0.0, float("inf")),
+                    return_final_states=False,
+                )
+                torch.autograd.grad(out_p, active_inps, dout.to(out_p.dtype))
+                torch.cuda.synchronize()
+            rows = sorted(prof.key_averages(), key=lambda e: e.self_device_time_total, reverse=True)[:14]
+            for row in rows:
+                if row.self_device_time_total > 0:
+                    log(f"    kernel {row.key[:48]:48s} {row.self_device_time_total / 1e3:6.3f} ms ({row.count}x)")
         return ef, eb, et, em, tf, tb, tt, tm
 
     _, _, eager_1k_ms, _, _, _, triton_1k_ms, _ = bench_len(1024)
@@ -511,6 +541,7 @@ def test_warmups_run_cleanly(device: torch.device) -> None:
 
 @gpu_test_main(exact_world_size=1, prefix="nemotron_h_fused_kernels")
 def run(ctx):
+    configure_float32_matmul_precision()
     device = ctx.device
     checks: dict[str, bool] = {}
     metrics: dict[str, float] = {}

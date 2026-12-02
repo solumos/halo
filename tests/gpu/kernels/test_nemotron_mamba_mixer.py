@@ -12,6 +12,7 @@ from torch.utils.checkpoint import checkpoint
 from transformers import NemotronHConfig
 from transformers.models.nemotron_h import modeling_nemotron_h as nemotron_modeling
 
+from halo.model_loading.dtype import configure_float32_matmul_precision
 from halo.models.families import nemotron_h
 from halo.models.families.nemotron_h import apply_nemotron_h_patches
 from tests.common.harness import gpu_test_main, record_check
@@ -151,9 +152,11 @@ def test_the_grouped_body_equals_upstreams(device: torch.device, stock_scan) -> 
         output.float().pow(2).sum().backward()
         results.append((output.detach(), {key: value.grad for key, value in inputs.items()}))
     (upstream, upstream_grads), (ours, grads) = results
-    assert max_abs_rel_err(ours, upstream) <= _FP32_SCAN
+    out_err = max_abs_rel_err(ours, upstream)
+    assert out_err <= _FP32_SCAN, f"out rel err {out_err:.3e} > {_FP32_SCAN}"
     for key, upstream_grad in upstream_grads.items():
-        assert fro_rel_err(grads[key], upstream_grad) <= _FP32_SCAN, key
+        grad_err = fro_rel_err(grads[key], upstream_grad)
+        assert grad_err <= _FP32_SCAN, f"{key}: {grad_err:.3e} > {_FP32_SCAN}"
 
 
 def _checkpointed(block, use_reentrant: bool | None):
@@ -220,6 +223,7 @@ def _layer_milliseconds(device: torch.device, lengths: tuple[int, ...] | None) -
 
 @gpu_test_main(exact_world_size=1, prefix="nemotron_mamba_mixer")
 def run(ctx):
+    configure_float32_matmul_precision()
     stock_scan = nemotron_modeling.mamba2_chunk_scan
     stock_fused = nemotron_modeling.mamba2_split_conv1d_scan_combined
     apply_nemotron_h_patches()
