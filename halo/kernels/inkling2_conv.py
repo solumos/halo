@@ -1,0 +1,729 @@
+"""Fused Triton kernels for Inkling 2's static and dynamic depthwise causal short convolutions.
+
+Both kernels enforce document starts directly from ``position_ids`` on GPU (no host syncs, no out-of-place
+``index_add`` clones, and no materialized ``[B, L, H_kv, D, K]`` dynamic-window tensors) and fuse the residual
+addition and ``1 / sqrt(...)`` scaling in fp32 registers."""
+
+from __future__ import annotations
+
+import math
+
+import torch
+import triton
+import triton.language as tl
+from torch.autograd.function import once_differentiable
+
+_STATIC_BLOCK_T = 32
+_STATIC_BLOCK_C = 64
+_WGRAD_BLOCK_T = 128
+_WGRAD_BLOCK_C = 64
+
+_SUPPORTED_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
+
+
+def supports_fused_short_conv(*tensors: torch.Tensor) -> bool:
+    return all(t.is_cuda and t.dtype in _SUPPORTED_DTYPES for t in tensors)
+
+
+@triton.jit(do_not_specialize=["batch", "seq_len", "hidden", "pos_batch_stride"])
+def _static_conv_fwd_kernel(
+    x_ptr,
+    weight_ptr,
+    bias_ptr,
+    mask_ptr,
+    pos_ptr,
+    out_ptr,
+    batch,
+    seq_len,
+    hidden,
+    pos_batch_stride,
+    inv_scale,
+    HAS_BIAS: tl.constexpr,
+    HAS_MASK: tl.constexpr,
+    HAS_POS: tl.constexpr,
+    KERNEL_SIZE: tl.constexpr,
+    BLOCK_T: tl.constexpr,
+    BLOCK_C: tl.constexpr,
+):
+    b = tl.program_id(0).to(tl.int64)
+    t = tl.program_id(1).to(tl.int64) * BLOCK_T + tl.arange(0, BLOCK_T)
+    c = tl.program_id(2).to(tl.int64) * BLOCK_C + tl.arange(0, BLOCK_C)
+    t_in = t < seq_len
+    c_in = c < hidden
+    tc_in = t_in[:, None] & c_in[None, :]
+
+    x_base = b * seq_len * hidden
+    res = tl.load(x_ptr + x_base + t[:, None] * hidden + c[None, :], mask=tc_in, other=0.0).to(tl.float32)
+    pos = tl.load(pos_ptr + b * pos_batch_stride + t, mask=t_in, other=0).to(tl.int64) if HAS_POS else t
+    acc = res + tl.load(bias_ptr + c, mask=c_in, other=0.0).to(tl.float32)[None, :] if HAS_BIAS else res
+
+    for lag in tl.static_range(KERNEL_SIZE):
+        src_t = t - lag
+        valid_t = t_in & (src_t >= 0) & (pos >= lag)
+        src_t_safe = tl.maximum(src_t, 0)
+        x_lag = tl.load(
+            x_ptr + x_base + src_t_safe[:, None] * hidden + c[None, :],
+            mask=valid_t[:, None] & c_in[None, :],
+            other=0.0,
+        ).to(tl.float32)
+        if HAS_MASK:
+            m_lag = tl.load(mask_ptr + b * seq_len + src_t_safe, mask=valid_t, other=0).to(tl.float32)
+            x_lag = tl.where(m_lag[:, None] != 0.0, x_lag, 0.0)
+        w = tl.load(weight_ptr + c * KERNEL_SIZE + (KERNEL_SIZE - 1 - lag), mask=c_in, other=0.0).to(tl.float32)
+        acc += x_lag * w[None, :]
+
+    tl.store(
+        out_ptr + x_base + t[:, None] * hidden + c[None, :],
+        (acc * inv_scale).to(out_ptr.dtype.element_ty),
+        mask=tc_in,
+    )
+
+
+@triton.jit(do_not_specialize=["batch", "seq_len", "hidden", "pos_batch_stride"])
+def _static_conv_dx_bwd_kernel(
+    dy_ptr,
+    weight_ptr,
+    mask_ptr,
+    pos_ptr,
+    dx_ptr,
+    batch,
+    seq_len,
+    hidden,
+    pos_batch_stride,
+    inv_scale,
+    HAS_MASK: tl.constexpr,
+    HAS_POS: tl.constexpr,
+    KERNEL_SIZE: tl.constexpr,
+    BLOCK_T: tl.constexpr,
+    BLOCK_C: tl.constexpr,
+):
+    b = tl.program_id(0).to(tl.int64)
+    t = tl.program_id(1).to(tl.int64) * BLOCK_T + tl.arange(0, BLOCK_T)
+    c = tl.program_id(2).to(tl.int64) * BLOCK_C + tl.arange(0, BLOCK_C)
+    t_in = t < seq_len
+    c_in = c < hidden
+    tc_in = t_in[:, None] & c_in[None, :]
+
+    x_base = b * seq_len * hidden
+    g0 = tl.load(dy_ptr + x_base + t[:, None] * hidden + c[None, :], mask=tc_in, other=0.0).to(tl.float32) * inv_scale
+    conv_dx = tl.zeros((BLOCK_T, BLOCK_C), dtype=tl.float32)
+
+    for lag in tl.static_range(KERNEL_SIZE):
+        dst_t = t + lag
+        dst_in = t_in & (dst_t < seq_len)
+        dst_t_safe = tl.minimum(dst_t, seq_len - 1)
+        if HAS_POS:
+            dst_pos = tl.load(pos_ptr + b * pos_batch_stride + dst_t_safe, mask=dst_in, other=0).to(tl.int64)
+            valid_dst = dst_in & (dst_pos >= lag)
+        else:
+            valid_dst = dst_in
+        g_dst = (
+            tl.load(
+                dy_ptr + x_base + dst_t_safe[:, None] * hidden + c[None, :],
+                mask=valid_dst[:, None] & c_in[None, :],
+                other=0.0,
+            ).to(tl.float32)
+            * inv_scale
+        )
+        w = tl.load(weight_ptr + c * KERNEL_SIZE + (KERNEL_SIZE - 1 - lag), mask=c_in, other=0.0).to(tl.float32)
+        conv_dx += g_dst * w[None, :]
+
+    if HAS_MASK:
+        m = tl.load(mask_ptr + b * seq_len + t, mask=t_in, other=0).to(tl.float32)
+        conv_dx = tl.where(m[:, None] != 0.0, conv_dx, 0.0)
+
+    tl.store(
+        dx_ptr + x_base + t[:, None] * hidden + c[None, :],
+        (g0 + conv_dx).to(dx_ptr.dtype.element_ty),
+        mask=tc_in,
+    )
+
+
+@triton.jit(do_not_specialize=["batch", "seq_len", "hidden", "pos_batch_stride", "num_t_blocks"])
+def _static_conv_wgrad_partial_kernel(
+    x_ptr,
+    dy_ptr,
+    mask_ptr,
+    pos_ptr,
+    dw_part_ptr,
+    db_part_ptr,
+    batch,
+    seq_len,
+    hidden,
+    pos_batch_stride,
+    num_t_blocks,
+    inv_scale,
+    HAS_BIAS: tl.constexpr,
+    HAS_MASK: tl.constexpr,
+    HAS_POS: tl.constexpr,
+    KERNEL_SIZE: tl.constexpr,
+    BLOCK_T: tl.constexpr,
+    BLOCK_C: tl.constexpr,
+):
+    """Per ``(b, t_block, c_block)`` partial sum for ``dw`` and ``db`` (reduced across blocks in torch, zero atomics)."""
+    b = tl.program_id(0).to(tl.int64)
+    tb = tl.program_id(1).to(tl.int64)
+    c = tl.program_id(2).to(tl.int64) * BLOCK_C + tl.arange(0, BLOCK_C)
+    c_in = c < hidden
+    t = tb * BLOCK_T + tl.arange(0, BLOCK_T)
+    t_in = t < seq_len
+    tc_in = t_in[:, None] & c_in[None, :]
+
+    x_base = b * seq_len * hidden
+    g = tl.load(dy_ptr + x_base + t[:, None] * hidden + c[None, :], mask=tc_in, other=0.0).to(tl.float32) * inv_scale
+    pos = tl.load(pos_ptr + b * pos_batch_stride + t, mask=t_in, other=0).to(tl.int64) if HAS_POS else t
+
+    part_row = b * num_t_blocks + tb
+    if HAS_BIAS:
+        tl.store(db_part_ptr + part_row * hidden + c, tl.sum(g, axis=0), mask=c_in)
+
+    for lag in tl.static_range(KERNEL_SIZE):
+        src_t = t - lag
+        valid_t = t_in & (src_t >= 0) & (pos >= lag)
+        src_t_safe = tl.maximum(src_t, 0)
+        x_lag = tl.load(
+            x_ptr + x_base + src_t_safe[:, None] * hidden + c[None, :],
+            mask=valid_t[:, None] & c_in[None, :],
+            other=0.0,
+        ).to(tl.float32)
+        if HAS_MASK:
+            m_lag = tl.load(mask_ptr + b * seq_len + src_t_safe, mask=valid_t, other=0).to(tl.float32)
+            x_lag = tl.where(m_lag[:, None] != 0.0, x_lag, 0.0)
+        dw_lag = tl.sum(g * x_lag, axis=0)
+        tl.store(
+            dw_part_ptr + (part_row * hidden + c) * KERNEL_SIZE + (KERNEL_SIZE - 1 - lag),
+            dw_lag,
+            mask=c_in,
+        )
+
+
+class _FusedStaticShortConv(torch.autograd.Function):
+    @staticmethod
+    def forward(
+        ctx,
+        hidden_states: torch.Tensor,
+        weight: torch.Tensor,
+        bias: torch.Tensor | None,
+        conv_mask: torch.Tensor | None,
+        position_ids: torch.Tensor | None,
+    ) -> torch.Tensor:
+        batch, seq_len, hidden = hidden_states.shape
+        kernel_size = weight.shape[-1]
+        inv_scale = 1.0 / math.sqrt(kernel_size + 1)
+        x_c = hidden_states.contiguous()
+        w_c = weight.contiguous()
+        b_c = None if bias is None else bias.contiguous()
+        m_c = None if conv_mask is None else conv_mask.contiguous().reshape(batch, seq_len)
+        p_c = None if position_ids is None else position_ids.contiguous()
+        pos_batch_stride = 0 if (p_c is None or p_c.shape[0] == 1) else seq_len
+
+        out = torch.empty_like(x_c)
+        if batch > 0 and seq_len > 0 and hidden > 0:
+            grid = (batch, triton.cdiv(seq_len, _STATIC_BLOCK_T), triton.cdiv(hidden, _STATIC_BLOCK_C))
+            _static_conv_fwd_kernel[grid](
+                x_c,
+                w_c,
+                b_c if b_c is not None else w_c,
+                m_c if m_c is not None else x_c,
+                p_c if p_c is not None else x_c,
+                out,
+                batch,
+                seq_len,
+                hidden,
+                pos_batch_stride,
+                inv_scale,
+                HAS_BIAS=b_c is not None,
+                HAS_MASK=m_c is not None,
+                HAS_POS=p_c is not None,
+                KERNEL_SIZE=kernel_size,
+                BLOCK_T=_STATIC_BLOCK_T,
+                BLOCK_C=_STATIC_BLOCK_C,
+            )
+
+        # Key on the original inputs: `.contiguous()` runs under no_grad inside Function.forward and clears requires_grad.
+        ctx.save_for_backward(
+            x_c if weight.requires_grad else None,
+            w_c if hidden_states.requires_grad else None,
+            m_c,
+            p_c,
+        )
+        ctx.meta = (
+            batch,
+            seq_len,
+            hidden,
+            kernel_size,
+            pos_batch_stride,
+            inv_scale,
+            b_c is not None,
+            None if b_c is None else b_c.dtype,
+            w_c.dtype,
+        )
+        return out
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_out: torch.Tensor):
+        x_c, w_c, m_c, p_c = ctx.saved_tensors
+        batch, seq_len, hidden, kernel_size, pos_batch_stride, inv_scale, has_bias, bias_dtype, weight_dtype = ctx.meta
+        dy_c = grad_out.contiguous()
+
+        grad_x = None
+        if ctx.needs_input_grad[0]:
+            grad_x = torch.empty_like(dy_c)
+            if batch > 0 and seq_len > 0 and hidden > 0:
+                grid = (batch, triton.cdiv(seq_len, _STATIC_BLOCK_T), triton.cdiv(hidden, _STATIC_BLOCK_C))
+                _static_conv_dx_bwd_kernel[grid](
+                    dy_c,
+                    w_c,
+                    m_c if m_c is not None else dy_c,
+                    p_c if p_c is not None else dy_c,
+                    grad_x,
+                    batch,
+                    seq_len,
+                    hidden,
+                    pos_batch_stride,
+                    inv_scale,
+                    HAS_MASK=m_c is not None,
+                    HAS_POS=p_c is not None,
+                    KERNEL_SIZE=kernel_size,
+                    BLOCK_T=_STATIC_BLOCK_T,
+                    BLOCK_C=_STATIC_BLOCK_C,
+                )
+
+        grad_w = None
+        grad_b = None
+        need_w = ctx.needs_input_grad[1]
+        need_b = has_bias and ctx.needs_input_grad[2]
+        if need_w or need_b:
+            if batch == 0 or seq_len == 0 or hidden == 0:
+                grad_w = torch.zeros((hidden, kernel_size), device=dy_c.device, dtype=weight_dtype) if need_w else None
+                grad_b = torch.zeros((hidden,), device=dy_c.device, dtype=bias_dtype) if need_b else None
+            elif need_w:
+                num_t_blocks = triton.cdiv(seq_len, _WGRAD_BLOCK_T)
+                dw_part = torch.empty(
+                    (batch * num_t_blocks, hidden, kernel_size), device=dy_c.device, dtype=torch.float32
+                )
+                db_part = (
+                    torch.empty((batch * num_t_blocks, hidden), device=dy_c.device, dtype=torch.float32)
+                    if need_b
+                    else dy_c.new_empty((1,), dtype=torch.float32)
+                )
+                grid = (batch, num_t_blocks, triton.cdiv(hidden, _WGRAD_BLOCK_C))
+                _static_conv_wgrad_partial_kernel[grid](
+                    x_c,
+                    dy_c,
+                    m_c if m_c is not None else dy_c,
+                    p_c if p_c is not None else dy_c,
+                    dw_part,
+                    db_part,
+                    batch,
+                    seq_len,
+                    hidden,
+                    pos_batch_stride,
+                    num_t_blocks,
+                    inv_scale,
+                    HAS_BIAS=need_b,
+                    HAS_MASK=m_c is not None,
+                    HAS_POS=p_c is not None,
+                    KERNEL_SIZE=kernel_size,
+                    BLOCK_T=_WGRAD_BLOCK_T,
+                    BLOCK_C=_WGRAD_BLOCK_C,
+                )
+                grad_w = dw_part.sum(dim=0).to(weight_dtype)
+                if need_b:
+                    grad_b = db_part.sum(dim=0).to(bias_dtype)
+            else:
+                grad_b = (dy_c.float().sum(dim=(0, 1)) * inv_scale).to(bias_dtype)
+
+        return grad_x, grad_w, grad_b, None, None
+
+
+@triton.jit(do_not_specialize=["batch", "seq_len", "num_heads", "head_dim", "pos_batch_stride"])
+def _dynamic_conv_fwd_kernel(
+    x_ptr,
+    static_w_ptr,
+    dyn_w_ptr,
+    mask_ptr,
+    pos_ptr,
+    out_ptr,
+    batch,
+    seq_len,
+    num_heads,
+    head_dim,
+    pos_batch_stride,
+    inv_scale,
+    HAS_MASK: tl.constexpr,
+    HAS_POS: tl.constexpr,
+    KERNEL_SIZE: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+):
+    """One ``(b, t, head)`` per CTA over ``head_dim`` (typically 128)."""
+    bt = tl.program_id(0).to(tl.int64)
+    h = tl.program_id(1).to(tl.int64)
+    b = bt // seq_len
+    t = bt - b * seq_len
+    d = tl.arange(0, BLOCK_D)
+    d_in = d < head_dim
+
+    hidden = num_heads * head_dim
+    c = h * head_dim + d
+    x_base = b * seq_len * hidden
+    res = tl.load(x_ptr + x_base + t * hidden + c, mask=d_in, other=0.0).to(tl.float32)
+    pos = tl.load(pos_ptr + b * pos_batch_stride + t).to(tl.int64) if HAS_POS else t
+
+    dyn_base = (bt * num_heads + h) * KERNEL_SIZE
+    acc = res
+    for lag in tl.static_range(KERNEL_SIZE):
+        valid = (t >= lag) & (pos >= lag)
+        src_t = tl.maximum(t - lag, 0)
+        x_lag = tl.load(x_ptr + x_base + src_t * hidden + c, mask=d_in & valid, other=0.0).to(tl.float32)
+        if HAS_MASK:
+            m_lag = tl.load(mask_ptr + b * seq_len + src_t, mask=valid, other=0).to(tl.float32)
+            x_lag = tl.where(m_lag != 0.0, x_lag, 0.0)
+        sw = tl.load(static_w_ptr + lag * hidden + c, mask=d_in, other=0.0).to(tl.float32)
+        dw = tl.load(dyn_w_ptr + dyn_base + lag).to(tl.float32)
+        acc += x_lag * (sw + dw)
+
+    tl.store(out_ptr + x_base + t * hidden + c, (acc * inv_scale).to(out_ptr.dtype.element_ty), mask=d_in)
+
+
+@triton.jit(do_not_specialize=["batch", "seq_len", "num_heads", "head_dim", "pos_batch_stride"])
+def _dynamic_conv_bwd_kernel(
+    x_ptr,
+    static_w_ptr,
+    dyn_w_ptr,
+    dy_ptr,
+    mask_ptr,
+    pos_ptr,
+    dx_ptr,
+    ddyn_w_ptr,
+    batch,
+    seq_len,
+    num_heads,
+    head_dim,
+    pos_batch_stride,
+    inv_scale,
+    HAS_MASK: tl.constexpr,
+    HAS_POS: tl.constexpr,
+    COMPUTE_DX: tl.constexpr,
+    COMPUTE_DDYN: tl.constexpr,
+    KERNEL_SIZE: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+):
+    """Fused ``dx`` and ``d_dyn_w`` backward for one ``(b, t, head)`` with zero atomics."""
+    bt = tl.program_id(0).to(tl.int64)
+    h = tl.program_id(1).to(tl.int64)
+    b = bt // seq_len
+    t = bt - b * seq_len
+    d = tl.arange(0, BLOCK_D)
+    d_in = d < head_dim
+
+    hidden = num_heads * head_dim
+    c = h * head_dim + d
+    x_base = b * seq_len * hidden
+    g0 = tl.load(dy_ptr + x_base + t * hidden + c, mask=d_in, other=0.0).to(tl.float32) * inv_scale
+
+    if COMPUTE_DDYN:
+        pos = tl.load(pos_ptr + b * pos_batch_stride + t).to(tl.int64) if HAS_POS else t
+        dyn_base = (bt * num_heads + h) * KERNEL_SIZE
+        for lag in tl.static_range(KERNEL_SIZE):
+            valid = (t >= lag) & (pos >= lag)
+            src_t = tl.maximum(t - lag, 0)
+            x_lag = tl.load(x_ptr + x_base + src_t * hidden + c, mask=d_in & valid, other=0.0).to(tl.float32)
+            if HAS_MASK:
+                m_lag = tl.load(mask_ptr + b * seq_len + src_t, mask=valid, other=0).to(tl.float32)
+                x_lag = tl.where(m_lag != 0.0, x_lag, 0.0)
+            val = tl.sum(g0 * x_lag, axis=0)
+            tl.store(ddyn_w_ptr + dyn_base + lag, val.to(ddyn_w_ptr.dtype.element_ty))
+
+    if COMPUTE_DX:
+        conv_dx = tl.zeros((BLOCK_D,), dtype=tl.float32)
+        for lag in tl.static_range(KERNEL_SIZE):
+            dst_t = t + lag
+            dst_in = dst_t < seq_len
+            dst_t_safe = tl.minimum(dst_t, seq_len - 1)
+            if HAS_POS:
+                dst_pos = tl.load(pos_ptr + b * pos_batch_stride + dst_t_safe, mask=dst_in, other=0).to(tl.int64)
+                valid_dst = dst_in & (dst_pos >= lag)
+            else:
+                valid_dst = dst_in
+            g_dst = (
+                tl.load(dy_ptr + x_base + dst_t_safe * hidden + c, mask=d_in & valid_dst, other=0.0).to(tl.float32)
+                * inv_scale
+            )
+            sw = tl.load(static_w_ptr + lag * hidden + c, mask=d_in, other=0.0).to(tl.float32)
+            dst_bt = b * seq_len + dst_t_safe
+            dw = tl.load(dyn_w_ptr + (dst_bt * num_heads + h) * KERNEL_SIZE + lag, mask=valid_dst, other=0.0).to(
+                tl.float32
+            )
+            conv_dx += g_dst * (sw + dw)
+        if HAS_MASK:
+            m = tl.load(mask_ptr + b * seq_len + t).to(tl.float32)
+            conv_dx = tl.where(m != 0.0, conv_dx, 0.0)
+        tl.store(dx_ptr + x_base + t * hidden + c, (g0 + conv_dx).to(dx_ptr.dtype.element_ty), mask=d_in)
+
+
+@triton.jit(do_not_specialize=["batch", "seq_len", "hidden", "pos_batch_stride", "num_t_blocks"])
+def _dynamic_static_wgrad_partial_kernel(
+    x_ptr,
+    dy_ptr,
+    mask_ptr,
+    pos_ptr,
+    dsw_part_ptr,
+    batch,
+    seq_len,
+    hidden,
+    pos_batch_stride,
+    num_t_blocks,
+    inv_scale,
+    HAS_MASK: tl.constexpr,
+    HAS_POS: tl.constexpr,
+    KERNEL_SIZE: tl.constexpr,
+    BLOCK_T: tl.constexpr,
+    BLOCK_C: tl.constexpr,
+):
+    """Partial sum for ``static_weight [K, H]`` gradient (only launched when ``static_weight.requires_grad``)."""
+    b = tl.program_id(0).to(tl.int64)
+    tb = tl.program_id(1).to(tl.int64)
+    c = tl.program_id(2).to(tl.int64) * BLOCK_C + tl.arange(0, BLOCK_C)
+    c_in = c < hidden
+    t = tb * BLOCK_T + tl.arange(0, BLOCK_T)
+    t_in = t < seq_len
+    tc_in = t_in[:, None] & c_in[None, :]
+
+    x_base = b * seq_len * hidden
+    g = tl.load(dy_ptr + x_base + t[:, None] * hidden + c[None, :], mask=tc_in, other=0.0).to(tl.float32) * inv_scale
+    pos = tl.load(pos_ptr + b * pos_batch_stride + t, mask=t_in, other=0).to(tl.int64) if HAS_POS else t
+
+    part_row = b * num_t_blocks + tb
+    for lag in tl.static_range(KERNEL_SIZE):
+        src_t = t - lag
+        valid_t = t_in & (src_t >= 0) & (pos >= lag)
+        src_t_safe = tl.maximum(src_t, 0)
+        x_lag = tl.load(
+            x_ptr + x_base + src_t_safe[:, None] * hidden + c[None, :],
+            mask=valid_t[:, None] & c_in[None, :],
+            other=0.0,
+        ).to(tl.float32)
+        if HAS_MASK:
+            m_lag = tl.load(mask_ptr + b * seq_len + src_t_safe, mask=valid_t, other=0).to(tl.float32)
+            x_lag = tl.where(m_lag[:, None] != 0.0, x_lag, 0.0)
+        tl.store(dsw_part_ptr + (part_row * KERNEL_SIZE + lag) * hidden + c, tl.sum(g * x_lag, axis=0), mask=c_in)
+
+
+class _FusedDynamicShortConv(torch.autograd.Function):
+    @staticmethod
+    def forward(
+        ctx,
+        hidden_states: torch.Tensor,
+        static_weight: torch.Tensor,
+        dynamic_weights: torch.Tensor,
+        conv_mask: torch.Tensor | None,
+        position_ids: torch.Tensor | None,
+        num_heads: int,
+    ) -> torch.Tensor:
+        batch, seq_len, hidden = hidden_states.shape
+        head_dim = hidden // num_heads
+        kernel_size = static_weight.shape[0]
+        inv_scale = 1.0 / math.sqrt(2 * kernel_size + 1)
+
+        x_c = hidden_states.contiguous()
+        sw_c = static_weight.contiguous()
+        dw_c = dynamic_weights.contiguous().reshape(batch, seq_len, num_heads, kernel_size)
+        m_c = None if conv_mask is None else conv_mask.contiguous().reshape(batch, seq_len)
+        p_c = None if position_ids is None else position_ids.contiguous()
+        pos_batch_stride = 0 if (p_c is None or p_c.shape[0] == 1) else seq_len
+
+        out = torch.empty_like(x_c)
+        block_d = triton.next_power_of_2(head_dim)
+        if batch > 0 and seq_len > 0 and num_heads > 0 and head_dim > 0:
+            _dynamic_conv_fwd_kernel[(batch * seq_len, num_heads)](
+                x_c,
+                sw_c,
+                dw_c,
+                m_c if m_c is not None else x_c,
+                p_c if p_c is not None else x_c,
+                out,
+                batch,
+                seq_len,
+                num_heads,
+                head_dim,
+                pos_batch_stride,
+                inv_scale,
+                HAS_MASK=m_c is not None,
+                HAS_POS=p_c is not None,
+                KERNEL_SIZE=kernel_size,
+                BLOCK_D=block_d,
+            )
+
+        # Key on the original inputs: `.contiguous().reshape(...)` under no_grad clears requires_grad on dw_c/x_c/sw_c.
+        ctx.save_for_backward(
+            x_c if (static_weight.requires_grad or dynamic_weights.requires_grad) else None,
+            sw_c if hidden_states.requires_grad else None,
+            dw_c if hidden_states.requires_grad else None,
+            m_c,
+            p_c,
+        )
+        ctx.meta = (
+            batch,
+            seq_len,
+            hidden,
+            num_heads,
+            head_dim,
+            kernel_size,
+            pos_batch_stride,
+            inv_scale,
+            dynamic_weights.shape,
+            dynamic_weights.dtype,
+            sw_c.dtype,
+        )
+        return out
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_out: torch.Tensor):
+        x_c, sw_c, dw_c, m_c, p_c = ctx.saved_tensors
+        (
+            batch,
+            seq_len,
+            hidden,
+            num_heads,
+            head_dim,
+            kernel_size,
+            pos_batch_stride,
+            inv_scale,
+            dyn_shape,
+            dyn_dtype,
+            sw_dtype,
+        ) = ctx.meta
+        dy_c = grad_out.contiguous()
+
+        need_dx = ctx.needs_input_grad[0]
+        need_dsw = ctx.needs_input_grad[1]
+        need_ddyn = ctx.needs_input_grad[2]
+
+        grad_x = torch.empty_like(dy_c) if need_dx else None
+        grad_dyn = (
+            torch.empty((batch, seq_len, num_heads, kernel_size), device=dy_c.device, dtype=dyn_dtype)
+            if need_ddyn
+            else None
+        )
+
+        if (need_dx or need_ddyn) and batch > 0 and seq_len > 0 and num_heads > 0 and head_dim > 0:
+            block_d = triton.next_power_of_2(head_dim)
+            _dynamic_conv_bwd_kernel[(batch * seq_len, num_heads)](
+                x_c if x_c is not None else dy_c,
+                sw_c if sw_c is not None else dy_c,
+                dw_c if dw_c is not None else dy_c,
+                dy_c,
+                m_c if m_c is not None else dy_c,
+                p_c if p_c is not None else dy_c,
+                grad_x if grad_x is not None else dy_c,
+                grad_dyn if grad_dyn is not None else dy_c,
+                batch,
+                seq_len,
+                num_heads,
+                head_dim,
+                pos_batch_stride,
+                inv_scale,
+                HAS_MASK=m_c is not None,
+                HAS_POS=p_c is not None,
+                COMPUTE_DX=need_dx,
+                COMPUTE_DDYN=need_ddyn,
+                KERNEL_SIZE=kernel_size,
+                BLOCK_D=block_d,
+            )
+
+        grad_sw = None
+        if need_dsw:
+            if batch == 0 or seq_len == 0 or hidden == 0:
+                grad_sw = torch.zeros((kernel_size, hidden), device=dy_c.device, dtype=sw_dtype)
+            else:
+                num_t_blocks = triton.cdiv(seq_len, _WGRAD_BLOCK_T)
+                dsw_part = torch.empty(
+                    (batch * num_t_blocks, kernel_size, hidden), device=dy_c.device, dtype=torch.float32
+                )
+                grid = (batch, num_t_blocks, triton.cdiv(hidden, _WGRAD_BLOCK_C))
+                _dynamic_static_wgrad_partial_kernel[grid](
+                    x_c,
+                    dy_c,
+                    m_c if m_c is not None else dy_c,
+                    p_c if p_c is not None else dy_c,
+                    dsw_part,
+                    batch,
+                    seq_len,
+                    hidden,
+                    pos_batch_stride,
+                    num_t_blocks,
+                    inv_scale,
+                    HAS_MASK=m_c is not None,
+                    HAS_POS=p_c is not None,
+                    KERNEL_SIZE=kernel_size,
+                    BLOCK_T=_WGRAD_BLOCK_T,
+                    BLOCK_C=_WGRAD_BLOCK_C,
+                )
+                grad_sw = dsw_part.sum(dim=0).to(sw_dtype)
+
+        return grad_x, grad_sw, None if grad_dyn is None else grad_dyn.reshape(dyn_shape), None, None, None
+
+
+def fused_static_short_conv(
+    hidden_states: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor | None,
+    conv_mask: torch.Tensor | None,
+    position_ids: torch.Tensor | None,
+) -> torch.Tensor:
+    """``(causal_conv1d(masked(x), weight, bias) + x) / sqrt(K + 1)`` respecting document starts in ``position_ids``."""
+    return _FusedStaticShortConv.apply(hidden_states, weight, bias, conv_mask, position_ids)
+
+
+def fused_dynamic_short_conv(
+    hidden_states: torch.Tensor,
+    static_weight: torch.Tensor,
+    dynamic_weights: torch.Tensor,
+    conv_mask: torch.Tensor | None,
+    position_ids: torch.Tensor | None,
+    num_heads: int,
+) -> torch.Tensor:
+    """Dynamic depthwise causal short convolution respecting document starts in ``position_ids``."""
+    return _FusedDynamicShortConv.apply(
+        hidden_states, static_weight, dynamic_weights, conv_mask, position_ids, num_heads
+    )
+
+
+def warm_inkling2_conv_kernels(
+    device: torch.device,
+    dtype: torch.dtype,
+    hidden: int,
+    kv_heads: int,
+    head_dim: int,
+    kernel_sizes: tuple[int, ...],
+) -> None:
+    """Compile static and dynamic short-conv kernels (masked/unmasked, biased/unbiased, with/without dx) at load."""
+    if device.type != "cuda" or dtype not in _SUPPORTED_DTYPES:
+        return
+    seq = 8
+    pos = torch.arange(seq, device=device).unsqueeze(0)
+    mask = torch.ones(1, seq, device=device, dtype=torch.long)
+    for k in sorted(set(kernel_sizes)):
+        x = torch.zeros(1, seq, hidden, device=device, dtype=dtype, requires_grad=True)
+        w = torch.zeros(hidden, k, device=device, dtype=dtype, requires_grad=True)
+        b = torch.zeros(hidden, device=device, dtype=dtype, requires_grad=True)
+        for p in (pos, None):
+            for m in (None, mask):
+                for bias in (b, None):
+                    out = fused_static_short_conv(x, w, bias, m, p)
+                    inputs = (x, w, bias) if bias is not None else (x, w)
+                    torch.autograd.grad(out.sum(), inputs)
+        kv_hidden = kv_heads * head_dim
+        xk = torch.zeros(1, seq, kv_hidden, device=device, dtype=dtype, requires_grad=True)
+        sw = torch.zeros(k, kv_hidden, device=device, dtype=dtype, requires_grad=True)
+        dw = torch.zeros(1, seq, kv_heads * k, device=device, dtype=dtype, requires_grad=True)
+        for p in (pos, None):
+            for m in (None, mask):
+                out = fused_dynamic_short_conv(xk, sw, dw, m, p, kv_heads)
+                torch.autograd.grad(out.sum(), (xk, sw, dw))
+                # Frozen-input layer 0 under attention-only LoRA (COMPUTE_DX=False, COMPUTE_DDYN=True).
+                out_nodx = fused_dynamic_short_conv(xk.detach(), sw.detach(), dw, m, p, kv_heads)
+                torch.autograd.grad(out_nodx.sum(), (dw,))
