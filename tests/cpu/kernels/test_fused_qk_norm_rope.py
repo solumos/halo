@@ -9,7 +9,7 @@ from transformers import Gemma4ForCausalLM, Gemma4TextConfig
 from transformers.models.gemma4 import modeling_gemma4
 
 from halo.kernels.fused_qk_norm_rope import fused_qk_norm_rope, supports_fused_qk_norm_rope
-from halo.models.families.gemma4 import UPSTREAM_ATTENTION_FORWARD, UPSTREAM_ROUTER_FORWARD, apply_gemma4_patches
+from halo.models.families.gemma4 import UPSTREAM_ATTENTION_FORWARD, apply_gemma4_patches
 
 pytestmark = pytest.mark.cpu
 
@@ -80,9 +80,8 @@ def test_apply_gemma4_patches_is_idempotent_and_matches_upstream():
     torch.manual_seed(7)
     ids = torch.randint(3, 128, (2, 12))
 
-    # Restore upstream forwards if another test already ran apply_gemma4_patches.
+    # Restore upstream forward if another test already ran apply_gemma4_patches.
     modeling_gemma4.Gemma4TextAttention.forward = UPSTREAM_ATTENTION_FORWARD
-    modeling_gemma4.Gemma4TextRouter.forward = UPSTREAM_ROUTER_FORWARD
     ref = Gemma4ForCausalLM(cfg)
     sd = {k: v.detach().clone() for k, v in ref.state_dict().items()}
     out_ref = ref(input_ids=ids, labels=ids, use_cache=False)

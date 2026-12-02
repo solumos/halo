@@ -1,5 +1,4 @@
-"""Gemma 4 family patches: fused single-pass Triton QK-norm + RoPE on ``Gemma4TextAttention`` and privatized
-atomic-free ``per_expert_scale`` gather/backward on ``Gemma4TextRouter``."""
+"""Gemma 4 family patches: fused single-pass Triton QK-norm + RoPE on ``Gemma4TextAttention``."""
 
 from __future__ import annotations
 
@@ -12,13 +11,11 @@ from halo.kernels.fused_qk_norm_rope import (
     supports_fused_qk_norm_rope,
     warm_fused_qk_norm_rope_kernels,
 )
-from halo.kernels.indexed_scale import indexed_scale, warm_indexed_scale_kernels
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.kernel_warmups import register_kernel_warmup
 from halo.models.upstream.upstream_guard import takes_legacy_cache_names, verify_upstream_parameters
 
 UPSTREAM_ATTENTION_FORWARD = modeling_gemma4.Gemma4TextAttention.forward
-UPSTREAM_ROUTER_FORWARD = modeling_gemma4.Gemma4TextRouter.forward
 
 
 def _apply_norm_and_rope(
@@ -86,47 +83,25 @@ def _gemma4_attention_forward(
     return attn_output, attn_weights
 
 
-def _gemma4_router_forward(self, hidden_states: torch.Tensor):
-    """Upstream ``Gemma4TextRouter.forward`` with privatized Triton ``per_expert_scale`` gather/backward."""
-    hidden_states = self.norm(hidden_states)
-    hidden_states = hidden_states * self.scale * self.scalar_root_size
-    expert_scores = self.proj(hidden_states)
-    router_probabilities = torch.nn.functional.softmax(expert_scores, dim=-1, dtype=torch.float32)
-    top_k_weights, top_k_index = torch.topk(router_probabilities, k=self.config.top_k_experts, dim=-1)
-    top_k_weights = top_k_weights / top_k_weights.sum(dim=-1, keepdim=True)
-    top_k_weights = indexed_scale(top_k_weights, self.per_expert_scale, top_k_index)
-    return router_probabilities, top_k_weights, top_k_index
-
-
 def _warm_gemma4_kernels(model: torch.nn.Module) -> None:
     if not torch.cuda.is_available():
         return
     attn_cls = modeling_gemma4.Gemma4TextAttention
-    router_cls = modeling_gemma4.Gemma4TextRouter
     head_dims: set[int] = set()
     dtype: torch.dtype | None = None
     device: torch.device | None = None
-    has_router = False
     for module in model.modules():
         if isinstance(module, attn_cls):
             head_dims.add(int(module.head_dim))
             weight = getattr(module.q_norm, "weight", None)
             if dtype is None and weight is not None and weight.is_cuda:
                 dtype, device = weight.dtype, weight.device
-        elif isinstance(module, router_cls):
-            has_router = True
-            if dtype is None and module.per_expert_scale.is_cuda:
-                dtype, device = module.per_expert_scale.dtype, module.per_expert_scale.device
-    if device is None or dtype is None:
-        return
-    if head_dims:
+    if device is not None and dtype is not None and head_dims:
         warm_fused_qk_norm_rope_kernels(tuple(head_dims), dtype=dtype, device=device)
-    if has_router:
-        warm_indexed_scale_kernels(dtype=dtype, device=device)
 
 
 def apply_gemma4_patches() -> None:
-    """Install Gemma 4's fused QK-norm+RoPE attention and privatized router scale forwards. Idempotent."""
+    """Install Gemma 4's fused QK-norm + RoPE attention forward. Idempotent."""
     attn_cls = modeling_gemma4.Gemma4TextAttention
     if attn_cls.forward is not _gemma4_attention_forward:
         verify_upstream_parameters(
@@ -135,10 +110,4 @@ def apply_gemma4_patches() -> None:
             "_gemma4_attention_forward",
         )
         patch_layer_forward(attn_cls, _gemma4_attention_forward)
-
-    router_cls = modeling_gemma4.Gemma4TextRouter
-    if router_cls.forward is not _gemma4_router_forward:
-        verify_upstream_parameters(router_cls.forward, ("self", "hidden_states"), "_gemma4_router_forward")
-        patch_layer_forward(router_cls, _gemma4_router_forward)
-
     register_kernel_warmup(_warm_gemma4_kernels)

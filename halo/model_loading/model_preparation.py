@@ -198,7 +198,7 @@ def apply_family_patches(model_config, attn_implementation: str | None) -> str |
     # Else its residual gates, which transformers keeps in fp32, mix the residual stream in bf16 after the run dtype cast.
     if model_type_matches(model_config, "muse_spark"):
         apply_muse_spark_patches()
-    # Else QK-norm + RoPE run as separate eager passes and per_expert_scale[top_k_index] hits bf16 atomic contention.
+    # Else QK-norm and RoPE run as separate eager passes across all 30 attention layers.
     if model_type_matches(model_config, "gemma4"):
         apply_gemma4_patches()
     # Else packed documents cross the Mamba scan, autocast runs its fp32 body in bf16, the trainer clamps a time step
