@@ -194,8 +194,12 @@ def patch_transformers_packed_sequence_probe() -> None:
         interfaces = masking_utils.ALL_MASK_ATTENTION_FUNCTIONS
         impl = config._attn_implementation
         # An implementation outside the global table exits before the probe, and indexing it would raise.
-        if impl in interfaces._global_mapping and interfaces[impl] is masking_utils.flash_attention_mask:
-            position_ids = None
+        if impl in interfaces._global_mapping:
+            mask_fn = interfaces[impl]
+            if mask_fn is masking_utils.flash_attention_mask or (
+                cache is None and getattr(mask_fn, "_halo_skips_packed_probe", False)
+            ):
+                position_ids = None
         return fn(config, inputs_embeds, attention_mask, cache, position_ids, layer_idx, encoder_hidden_states)
 
     expected, found = inspect.signature(preprocess).parameters, inspect.signature(fn).parameters
