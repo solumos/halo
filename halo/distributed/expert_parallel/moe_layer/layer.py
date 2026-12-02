@@ -155,6 +155,7 @@ class EPMoELayerBase(
         self._grad_sync_hooks = []
 
         self._use_grouped_mm = ep_config.grouped_gemm_enabled
+        self.dispatcher.set_padded_wire(self._use_grouped_mm)
 
         # Latched on the first forward: at init the eager loader may still hold this layer on CPU.
         self._expert_kernels_warmed = False
@@ -306,11 +307,16 @@ class EPMoELayerBase(
         routed = self._dispatch_compute_combine(flat, experts, weights, input_dtype).view(*orig_shape)
         return routed + shared_fn()
 
+    def _wire_hidden(self) -> int:
+        return self.dispatcher.wire_hidden if isinstance(self.dispatcher, DeepEPDispatcher) else self.hidden_dim
+
     def _dispatch_compute_combine(
         self, flat: torch.Tensor, experts: torch.Tensor, weights: torch.Tensor, input_dtype: torch.dtype
     ) -> torch.Tensor:
         """Dispatch -> expert compute -> combine, with the expert-TP sum in token space outside that span:
         inside it, the strided ETP all-reduce couples DeepEP dispatch groups and times out their barrier."""
+        if isinstance(self.dispatcher, DeepEPDispatcher):
+            self.dispatcher.set_padded_wire(self._use_grouped_mm)
         # Before the dispatch, not inside the span: a first-call trace between dispatch and combine
         # stalls every peer in DeepEP's barrier.
         self._warm_expert_kernels(flat.device, input_dtype, flat.shape[-1], experts.shape[1])

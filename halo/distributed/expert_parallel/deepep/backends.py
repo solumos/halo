@@ -32,6 +32,7 @@ from halo.distributed.expert_parallel.deepep.settings import (
     DEEPEP_NUM_SMS,
     EP_CAPACITY_DEDUP,
 )
+from halo.kernels.moe_permute import pad_last_dim
 from halo.log import warn_once
 from halo.runtime.consensus import rank_consensus
 from halo.runtime.ranks import get_local_world_size, has_process_group, is_global_main_process
@@ -236,6 +237,15 @@ class DeepEPBackend(ABC):
     def buffer(self):
         return self._arena.buffer if self._arena is not None else None
 
+    @property
+    def wire_hidden(self) -> int:
+        """Feature width carried on the transport wire (padded on ``elastic`` when ``hidden_dim`` is unaligned)."""
+        return self._d.hidden_dim
+
+    def set_padded_wire(self, enabled: bool) -> None:
+        """Allow grouped expert compute to consume and produce wire-padded rows without intermediate pad copies."""
+        return None
+
     @abstractmethod
     def ensure(self, num_tokens: int, num_topk: int, *, deterministic: bool) -> None:
         """COLLECTIVE over the EP group. Build or grow the buffer to serve ``num_tokens`` per rank."""
@@ -275,6 +285,14 @@ class _ElasticBackend(DeepEPBackend):
         self._resolved_num_sms = 0
         self._padded_hidden = padded_wire_hidden(dispatcher.hidden_dim)
         self._needs_pad = self._padded_hidden != dispatcher.hidden_dim
+        self._keep_padded = False
+
+    @property
+    def wire_hidden(self) -> int:
+        return self._padded_hidden
+
+    def set_padded_wire(self, enabled: bool) -> None:
+        self._keep_padded = bool(enabled) and self._needs_pad
 
     def ensure(self, num_tokens: int, num_topk: int, *, deterministic: bool) -> None:
         d = self._d
@@ -368,7 +386,8 @@ class _ElasticBackend(DeepEPBackend):
             num_qps=DEEPEP_NUM_QPS,
         )
         recv_counts = tuple(handle.num_recv_tokens_per_expert_list)
-        return self._slice(recv_x), recv_topk_idx, recv_topk_weights, handle, recv_counts
+        out = recv_x if self._keep_padded else self._slice(recv_x)
+        return out, recv_topk_idx, recv_topk_weights, handle, recv_counts
 
     # ``num_qps`` is passed on the combines too: a combine inherits only ``num_sms`` from the handle and
     # recomputes the QP count, so without it the knob would cover only the dispatch half.
@@ -390,17 +409,13 @@ class _ElasticBackend(DeepEPBackend):
         grad_x, _, _, _, _ = self.buffer.dispatch(
             self._pad(grad_combined_x), handle=handle, num_sms=self._resolved_num_sms, num_qps=DEEPEP_NUM_QPS
         )
-        return self._slice(grad_x)
+        return grad_x if self._keep_padded else self._slice(grad_x)
 
     def _pad(self, t: torch.Tensor) -> torch.Tensor:
-        """Zero-pad the feature dim to the wire width in one pass (``F.pad`` makes two)."""
-        if not self._needs_pad:
+        """Zero-pad the feature dim to the wire width in one pass; zero-copy when already wire-padded."""
+        if not self._needs_pad or t.shape[-1] == self._padded_hidden:
             return t
-        hidden = self._d.hidden_dim
-        out = t.new_empty((*t.shape[:-1], self._padded_hidden))
-        out[..., :hidden].copy_(t)
-        out[..., hidden:].zero_()
-        return out
+        return pad_last_dim(t, self._padded_hidden)
 
     def _slice(self, t: torch.Tensor) -> torch.Tensor:
         """Drop the wire padding as a view: every consumer reads the padded row stride like a contiguous row."""

@@ -4,15 +4,25 @@ interpreted Triton kernels against float64 eager references, and offline compila
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 import triton
 from triton.backends.compiler import GPUTarget
 from triton.compiler import ASTSource
 
+from halo.distributed.expert_parallel.deepep.backends import _ElasticBackend
 from halo.kernels import fused_glu, moe_permute
 from halo.kernels.fused_glu import GluCombine
-from halo.kernels.moe_permute import MoEWeightedUnpermute, build_inv_map, sum_by_expert_offs
+from halo.kernels.moe_permute import (
+    MoEGatherPermute,
+    MoEWeightedUnpermute,
+    build_inv_map,
+    gather_reduce_rows,
+    pad_last_dim,
+    sum_by_expert_offs,
+)
 from tests.common.repo import probe_findings
 
 ALPHA = 1.702
@@ -34,25 +44,27 @@ alpha, limit = 1.702, 7.0
 combine = GluCombine.gptoss(alpha, limit)
 args = fused_glu._kernel_args(combine)
 
-# 1. Segmented offs sum with uneven counts, an empty expert (e=1), and non-power-of-2 width.
-counts = [5, 0, 19, 3]
+# 1. Segmented offs sum (both split_k=1 and split_k=4) with uneven counts, an empty expert (e=1), and tiny expert (<split_k).
+counts = [5, 0, 19, 2]
 offs = torch.tensor(counts, dtype=torch.int32).cumsum(0)
 eids = torch.repeat_interleave(torch.arange(len(counts), dtype=torch.long), torch.tensor(counts))
 n_rows = int(offs[-1].item())
 width = 70  # non-power-of-2; 2 * width = 140
 grad = torch.randn((n_rows, 2 * width), dtype=torch.float32)
-got_sum = torch.empty((len(counts), 2 * width), dtype=torch.float32)
-moe_permute._segmented_sum_offs_kernel[(len(counts), triton.cdiv(2 * width, 64))](
-    grad, offs, got_sum, n_rows, 2 * width, BLOCK_W=64, ROWS=16
-)
-ref_sum = torch.zeros_like(got_sum)
+ref_sum = torch.zeros((len(counts), 2 * width), dtype=torch.float32)
 start = 0
 for e, end in enumerate(offs.tolist()):
     if end > start:
         ref_sum[e] = grad[start:end].double().sum(0).float()
     start = end
-if not torch.allclose(got_sum, ref_sum, rtol=1e-5, atol=1e-5):
-    mismatches.append(f"segmented_sum max diff {(got_sum - ref_sum).abs().max().item():.2e}")
+for split_k in (1, 4):
+    partials = torch.empty((len(counts), split_k, 2 * width), dtype=torch.float32)
+    moe_permute._segmented_sum_offs_kernel[(len(counts), split_k, triton.cdiv(2 * width, 64))](
+        grad, offs, partials, n_rows, 2 * width, split_k, BLOCK_W=64, ROWS=16
+    )
+    got_sum = partials.sum(dim=1)
+    if not torch.allclose(got_sum, ref_sum, rtol=1e-5, atol=1e-5):
+        mismatches.append(f"segmented_sum_k{split_k} max diff {(got_sum - ref_sum).abs().max().item():.2e}")
 
 # 2. Interleaved GLU + bias forward & backward.
 gu = torch.randn((n_rows, 2 * width), dtype=torch.float32) * 3.0
@@ -77,10 +89,11 @@ if not torch.allclose(out, out_ref.detach().float(), rtol=1e-5, atol=1e-5):
     mismatches.append(f"interleaved_fwd max diff {(out - out_ref.detach().float()).abs().max().item():.2e}")
 if not torch.allclose(dgu, gu_ref.grad.float(), rtol=1e-5, atol=1e-5):
     mismatches.append(f"interleaved_bwd max diff {(dgu - gu_ref.grad.float()).abs().max().item():.2e}")
-dbias_got = torch.empty_like(bias)
-moe_permute._segmented_sum_offs_kernel[(len(counts), triton.cdiv(2 * width, 64))](
-    dgu, offs, dbias_got, n_rows, 2 * width, BLOCK_W=64, ROWS=16
+dbias_partials = torch.empty((len(counts), 2, 2 * width), dtype=torch.float32)
+moe_permute._segmented_sum_offs_kernel[(len(counts), 2, triton.cdiv(2 * width, 64))](
+    dgu, offs, dbias_partials, n_rows, 2 * width, 2, BLOCK_W=64, ROWS=16
 )
+dbias_got = dbias_partials.sum(dim=1)
 if not torch.allclose(dbias_got, bias_ref.grad.float(), rtol=1e-5, atol=1e-5):
     mismatches.append(f"interleaved_dbias max diff {(dbias_got - bias_ref.grad.float()).abs().max().item():.2e}")
 
@@ -105,10 +118,8 @@ if not torch.allclose(dgate, gu_ref.grad[..., ::2].float(), rtol=1e-5, atol=1e-5
 if not torch.allclose(dup, gu_ref.grad[..., 1::2].float(), rtol=1e-5, atol=1e-5):
     mismatches.append(f"sep_bias_dup max diff {(dup - gu_ref.grad[..., 1::2].float()).abs().max().item():.2e}")
 
-# 4. Biased weighted unpermute forward & backward.
-n_recv, top_k, hidden = 12, 4, 70
-tok_idx = torch.randint(0, n_recv, (n_rows,), dtype=torch.long)
-# Cap slots per recv token to <= top_k by constructing valid routing slots.
+# 4. Biased weighted unpermute forward & backward, including wire-padded output and single-pass pad kernel.
+n_recv, top_k, hidden, wire_width = 12, 4, 70, 96
 slot_tok = torch.arange(n_recv, dtype=torch.long).repeat_interleave(top_k)[:n_rows]
 perm = torch.randperm(n_rows)
 sorted_tok = slot_tok[perm]
@@ -116,18 +127,19 @@ inv_map = moe_permute.build_inv_map(sorted_tok, n_recv, top_k)
 exp_out = torch.randn((n_rows, hidden), dtype=torch.float32)
 weights = torch.randn((n_rows,), dtype=torch.float32)
 down_bias = torch.randn((len(counts), hidden), dtype=torch.float32)
-grad_comb = torch.randn((n_recv, hidden), dtype=torch.float32)
+grad_comb_padded = torch.randn((n_recv, wire_width), dtype=torch.float32)
+grad_comb = grad_comb_padded[:, :hidden]
 
-unperm_out = torch.empty((n_recv, hidden), dtype=torch.float32)
-moe_permute._gather_reduce_kernel[(n_recv, triton.cdiv(hidden, 64))](
-    exp_out, weights, inv_map, down_bias, eids, unperm_out, n_rows, hidden,
+unperm_out = torch.empty((n_recv, wire_width), dtype=torch.float32)
+moe_permute._gather_reduce_kernel[(n_recv, triton.cdiv(wire_width, 64))](
+    exp_out, weights, inv_map, down_bias, eids, unperm_out, n_rows, hidden, wire_width,
     TOP_K=top_k, HAS_WEIGHT=True, HAS_BIAS=True, BLOCK_H=64
 )
 grad_exp = torch.empty_like(exp_out)
 grad_w = torch.empty((n_rows,), dtype=torch.float32)
 moe_permute._weighted_unpermute_bwd_kernel[(n_rows,)](
-    grad_comb, exp_out, weights, sorted_tok, down_bias, eids, grad_exp, grad_w,
-    hidden, grad_comb.stride(0), 1, HAS_BIAS=True, BLOCK_H=64
+    grad_comb_padded, exp_out, weights, sorted_tok, down_bias, eids, grad_exp, grad_w,
+    hidden, grad_comb_padded.stride(0), 1, HAS_BIAS=True, BLOCK_H=64
 )
 exp_ref = exp_out.double().requires_grad_(True)
 w_ref = weights.double().requires_grad_(True)
@@ -136,12 +148,26 @@ weighted = (exp_ref + db_ref.index_select(0, eids)) * w_ref.unsqueeze(-1)
 comb_ref = torch.zeros((n_recv, hidden), dtype=torch.float64)
 comb_ref.index_add_(0, sorted_tok, weighted)
 comb_ref.backward(grad_comb.double())
-if not torch.allclose(unperm_out, comb_ref.detach().float(), rtol=1e-5, atol=1e-5):
-    mismatches.append(f"unperm_bias_fwd max diff {(unperm_out - comb_ref.detach().float()).abs().max().item():.2e}")
+if not torch.allclose(unperm_out[:, :hidden], comb_ref.detach().float(), rtol=1e-5, atol=1e-5):
+    mismatches.append(
+        f"unperm_bias_fwd max diff {(unperm_out[:, :hidden] - comb_ref.detach().float()).abs().max().item():.2e}"
+    )
+if not torch.equal(unperm_out[:, hidden:], torch.zeros((n_recv, wire_width - hidden), dtype=torch.float32)):
+    mismatches.append("unperm_bias_fwd tail not zero")
 if not torch.allclose(grad_exp, exp_ref.grad.float(), rtol=1e-5, atol=1e-5):
     mismatches.append(f"unperm_bias_dexp max diff {(grad_exp - exp_ref.grad.float()).abs().max().item():.2e}")
 if not torch.allclose(grad_w, w_ref.grad.float(), rtol=1e-5, atol=1e-5):
     mismatches.append(f"unperm_bias_dw max diff {(grad_w - w_ref.grad.float()).abs().max().item():.2e}")
+
+pad_src = torch.randn((n_recv, hidden), dtype=torch.float32)
+pad_got = torch.empty((n_recv, wire_width), dtype=torch.float32)
+moe_permute._pad_last_dim_kernel[(n_recv, triton.cdiv(wire_width, 64))](
+    pad_src, pad_got, n_recv, hidden, wire_width, pad_src.stride(0), BLOCK_H=64
+)
+if not torch.equal(pad_got[:, :hidden], pad_src) or not torch.equal(
+    pad_got[:, hidden:], torch.zeros((n_recv, wire_width - hidden), dtype=torch.float32)
+):
+    mismatches.append("pad_last_dim_kernel mismatch")
 
 print("INTERLEAVED_BIAS_MISMATCHES:" + "|".join(mismatches))
 """
@@ -243,6 +269,58 @@ def test_bias_without_routing_metadata_raises():
             torch.zeros((2, 2), dtype=torch.long),
             b,
         )
+    with pytest.raises(ValueError, match="out_width"):
+        pad_last_dim(x, 4)
+    with pytest.raises(ValueError, match="pad_to"):
+        gather_reduce_rows(x, torch.zeros((2, 2), dtype=torch.long), pad_to=4)
+
+
+def test_wire_padded_permute_and_elastic_backend_skip_redundant_copies():
+    torch.manual_seed(3)
+    eids, offs = _routing([5, 0, 6, 3])
+    n_rows, n_recv, top_k, hidden, wire = int(offs[-1].item()), 6, 4, 28, 32
+    sorted_tok = torch.arange(n_recv, dtype=torch.long).repeat_interleave(top_k)[:n_rows]
+    inv_map = build_inv_map(sorted_tok, n_recv, top_k)
+
+    # Wire-padded MoEGatherPermute strips padding forward and zero-pads its gradient backward.
+    tokens = torch.randn((n_recv, wire), dtype=torch.float64, requires_grad=True)
+    gathered = MoEGatherPermute.apply(tokens, sorted_tok, inv_map, hidden)
+    assert gathered.shape == (n_rows, hidden)
+    grad_gathered = torch.randn_like(gathered)
+    gathered.backward(grad_gathered)
+    assert tokens.grad.shape == (n_recv, wire)
+    assert torch.equal(tokens.grad[:, hidden:], torch.zeros((n_recv, wire - hidden), dtype=torch.float64))
+
+    # Wire-padded MoEWeightedUnpermute emits zero-padded rows forward and ignores tail cotangents backward.
+    exp_out = torch.randn((n_rows, hidden), dtype=torch.float64, requires_grad=True)
+    weights = torch.randn((n_rows,), dtype=torch.float64, requires_grad=True)
+    bias = torch.randn((4, hidden), dtype=torch.float64, requires_grad=True)
+    out = MoEWeightedUnpermute.apply(exp_out, weights, sorted_tok, inv_map, bias, eids, offs, wire)
+    assert out.shape == (n_recv, wire)
+    assert torch.equal(out[:, hidden:], torch.zeros((n_recv, wire - hidden), dtype=torch.float64))
+    cotangent = torch.randn((n_recv, wire), dtype=torch.float64)
+    out.backward(cotangent)
+
+    exp_ref = exp_out.detach().clone().requires_grad_(True)
+    w_ref = weights.detach().clone().requires_grad_(True)
+    b_ref = bias.detach().clone().requires_grad_(True)
+    ref = MoEWeightedUnpermute.apply(exp_ref, w_ref, sorted_tok, inv_map, b_ref, eids, offs)
+    ref.backward(cotangent[:, :hidden])
+    torch.testing.assert_close(out[:, :hidden], ref, rtol=0, atol=1e-12)
+    torch.testing.assert_close(exp_out.grad, exp_ref.grad, rtol=0, atol=1e-12)
+    torch.testing.assert_close(weights.grad, w_ref.grad, rtol=0, atol=1e-12)
+    torch.testing.assert_close(bias.grad, b_ref.grad, rtol=0, atol=1e-12)
+
+    # _ElasticBackend passes already-padded tensors straight through without allocating a copy.
+    backend = _ElasticBackend(SimpleNamespace(hidden_dim=2880, num_experts=32))
+    assert backend.wire_hidden == 3072
+    padded = torch.zeros((4, 3072))
+    assert backend._pad(padded) is padded
+    unpadded = torch.ones((4, 2880))
+    got_padded = backend._pad(unpadded)
+    assert got_padded.shape == (4, 3072)
+    assert torch.equal(got_padded[:, :2880], unpadded)
+    assert torch.equal(got_padded[:, 2880:], torch.zeros((4, 192)))
 
 
 @pytest.mark.parametrize("target", _TARGETS, ids=lambda t: f"sm_{t.arch}")
@@ -259,8 +337,13 @@ def test_new_triton_kernels_compile_offline(target):
     cases = (
         (
             moe_permute._segmented_sum_offs_kernel,
-            {"grad_ptr": "*bf16", "offs_ptr": "*i32", "out_ptr": "*bf16"},
+            {"grad_ptr": "*bf16", "offs_ptr": "*i32", "out_ptr": "*fp32"},
             {"BLOCK_W": 128, "ROWS": 16},
+        ),
+        (
+            moe_permute._pad_last_dim_kernel,
+            {"src_ptr": "*bf16", "out_ptr": "*bf16"},
+            {"BLOCK_H": 1024},
         ),
         (
             fused_glu._glu_interleaved_fwd_kernel,

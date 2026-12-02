@@ -175,6 +175,15 @@ class DeepEPDispatcher:
             )
         self.backend = build_ep_backend(self, ep_config.ep_buffer_backend)
 
+    @property
+    def wire_hidden(self) -> int:
+        """Feature width on the transport wire (equals ``hidden_dim`` in no-op or legacy mode)."""
+        return self.backend.wire_hidden if self.backend is not None else self.hidden_dim
+
+    def set_padded_wire(self, enabled: bool) -> None:
+        if self.backend is not None:
+            self.backend.set_padded_wire(enabled)
+
     def dispatch(self, x: torch.Tensor, topk_idx: torch.Tensor, topk_weights: torch.Tensor, *, owner: nn.Module):
         """Dispatch tokens to their experts' ranks →
         ``(recv_x, recv_topk_idx, recv_topk_weights, handle, recv_counts)``; the identity in no-op mode. In a recompute

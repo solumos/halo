@@ -207,7 +207,11 @@ behind one interface (`DeepEPBackend`, built by `build_ep_backend` in
 | `legacy` | `deep_ep.Buffer` (V1) | CUDA IPC P2P over NVLink | fixed-size chunked pipeline sized by hidden, streams any length | **No** (rejected at config time) |
 
 The two are numerically identical (bit-identical loss and matching expert/router gradients on
-gpt-oss-20b `ep2`). Legacy runs 9,826 tok/s/GPU against elastic's 11,896 at `ep8` (gpt-oss-20b, seq 4096, batch 1,
+gpt-oss-20b `ep2`). On unaligned hidden widths (such as gpt-oss-20b `2880 -> 3072` and Gemma 4), `elastic` pads the
+token feature dim to a multiple of 256 on the wire: grouped expert compute keeps received rows wire-padded through
+`MoEGatherPermute` and emits zero-padded rows directly from `MoEWeightedUnpermute` so neither `combine_forward` nor
+`dispatch_backward` copies the received buffer, while `dispatch_forward` and `combine_backward` pad token rows in one
+fused Triton pass (`pad_last_dim`). Legacy runs 9,826 tok/s/GPU against elastic's 11,896 at `ep8` (gpt-oss-20b, seq 4096, batch 1,
 GC on, 8× B300, [1.2.0](../optimization/throughput-benchmarks.md#120-against-110));
 `tests/gpu/profiling/bench_ep_buffer_backends.py` A/Bs the two.
 
