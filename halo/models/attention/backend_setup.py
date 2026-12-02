@@ -41,9 +41,10 @@ _FA4_QUERY_TILE_ROWS = 128
 FA4_BWD_PACK_GQA_ENV = "FLASH_ATTENTION_BWD_PACK_GQA"
 
 _FA4_VARLEN_SOFTCAP_ATTR = "_halo_fa4_varlen_softcap_refusal"
-# On the padding mask, as ``(version, set)`` and ``(version, {kv_length: mask_or_none})``.
+# On the padding mask, as ``(version, set)``, ``(version, {kv_length: mask_or_none})``, and ``((version, device), bool_mask)``.
 _UNPAD_MEMO_ATTR = "_halo_unpad_data"
 _FLASH_MASK_MEMO_ATTR = "_halo_flash_mask"
+_BOOL_MASK_MEMO_ATTR = "_halo_bool_mask"
 # On ``position_ids`` and 0-dim ``max_seqlen`` tensors, keyed on ``_version``.
 _PACKED_SEQ_MEMO_ATTR = "_halo_is_packed_sequence"
 _POSIDS_VARLEN_MEMO_ATTR = "_halo_posids_varlen"
@@ -330,6 +331,18 @@ def patch_transformers_packed_sequence_probe() -> None:
         # An implementation outside the global table exits before the probe, and indexing it would raise.
         if impl in interfaces._global_mapping and interfaces[impl] is masking_utils.flash_attention_mask:
             position_ids = None
+            if (
+                torch.is_tensor(attention_mask)
+                and attention_mask.ndim == 2
+                and not attention_mask.is_inference()
+                and (attention_mask.dtype != torch.bool or attention_mask.device != inputs_embeds.device)
+            ):
+                key = (attention_mask._version, inputs_embeds.device)
+                memo = getattr(attention_mask, _BOOL_MASK_MEMO_ATTR, None)
+                if memo is None or memo[0] != key:
+                    memo = (key, attention_mask.to(device=inputs_embeds.device, dtype=torch.bool))
+                    setattr(attention_mask, _BOOL_MASK_MEMO_ATTR, memo)
+                attention_mask = memo[1]
         return fn(config, inputs_embeds, attention_mask, cache, position_ids, layer_idx, encoder_hidden_states)
 
     expected, found = inspect.signature(preprocess).parameters, inspect.signature(fn).parameters
