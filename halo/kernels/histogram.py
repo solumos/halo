@@ -76,9 +76,7 @@ def _can_use_triton(
     if weights is not None and (not weights.is_cuda or weights.numel() != indices.numel()):
         return False
     # Weighted fp32 atomic adds are non-associative; fall back in deterministic mode.
-    if torch.are_deterministic_algorithms_enabled() and weights is not None and out.dtype.is_floating_point:
-        return False
-    return True
+    return not (torch.are_deterministic_algorithms_enabled() and weights is not None and out.dtype.is_floating_point)
 
 
 def _triton_histogram_into(
