@@ -347,7 +347,11 @@ def run_dataset_preparation(args: PrepareDatasetArguments, config: Preprocessing
         else:
             staged = stage_remote_output(output_type, output_key, scratch, args)
         load_tok = load_vlm_processor if config.is_vlm else load_tokenizer
-        warm_native = config.mode == "text" and not config.is_vlm and config.tokenizer_backend == "hf"
+        warm_native = (
+            getattr(config, "mode", None) == "text"
+            and not config.is_vlm
+            and getattr(config, "tokenizer_backend", "hf") == "hf"
+        )
         # Overlap tokenizer loading, Parquet/disk decoding, and native BPE compilation; threads join before bake().
         with ThreadPoolExecutor(max_workers=3 if warm_native else 2) as pool:
             tok_future = pool.submit(load_tok, config)
