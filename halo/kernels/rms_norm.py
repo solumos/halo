@@ -332,6 +332,7 @@ class _ResidualAddLlamaRmsNorm(torch.autograd.Function):
             BLOCK_H=block_h,
             num_warps=_num_warps(block_h),
         )
+        ctx.set_materialize_grads(False)
         ctx.save_for_backward(res_out, weight, rstd)
         return res_out, norm_out
 

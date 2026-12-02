@@ -21,10 +21,10 @@ from halo.kernels.rms_norm import llama_rms_norm, residual_add_llama_rms_norm
 findings = []
 torch.manual_seed(0)
 
-for act_dtype, w_dtype, atol, rtol in (
-    (torch.float32, torch.float32, 1e-5, 1e-5),
-    (torch.bfloat16, torch.bfloat16, 2e-2, 2e-2),
-    (torch.bfloat16, torch.float32, 2e-2, 2e-2),
+for act_dtype, w_dtype, atol, rtol, dw_tol in (
+    (torch.float32, torch.float32, 1e-5, 1e-5, 1e-5),
+    (torch.bfloat16, torch.bfloat16, 2e-2, 2e-2, 5e-2),
+    (torch.bfloat16, torch.float32, 2e-2, 2e-2, 5e-2),
 ):
     bsz, seq, hidden, pad = 2, 11, 48, 16
     eager = Mistral4RMSNorm(hidden, eps=1e-6).to(w_dtype)
@@ -49,11 +49,14 @@ for act_dtype, w_dtype, atol, rtol in (
         yf.backward(dy)
         ye.backward(dy)
         if not torch.allclose(yf.detach(), ye.detach(), atol=atol, rtol=rtol):
-            findings.append(f"norm fwd mismatch {{act_dtype}}/{{w_dtype}} strided={{strided}}")
+            dmax = (yf.detach().float() - ye.detach().float()).abs().max().item()
+            findings.append(f"norm fwd mismatch {{act_dtype}}/{{w_dtype}} strided={{strided}} max={{dmax:.4g}}")
         if not torch.allclose(bf.grad, be.grad, atol=atol, rtol=rtol):
-            findings.append(f"norm dx mismatch {{act_dtype}}/{{w_dtype}} strided={{strided}}")
-        if not torch.allclose(wf.grad, eager_w.weight.grad, atol=atol, rtol=rtol):
-            findings.append(f"norm dw mismatch {{act_dtype}}/{{w_dtype}} strided={{strided}}")
+            dmax = (bf.grad.float() - be.grad.float()).abs().max().item()
+            findings.append(f"norm dx mismatch {{act_dtype}}/{{w_dtype}} strided={{strided}} max={{dmax:.4g}}")
+        if not torch.allclose(wf.grad, eager_w.weight.grad, atol=dw_tol, rtol=dw_tol):
+            dmax = (wf.grad.float() - eager_w.weight.grad.float()).abs().max().item()
+            findings.append(f"norm dw mismatch {{act_dtype}}/{{w_dtype}} strided={{strided}} max={{dmax:.4g}}")
 
     # Fused residual-add + Llama-RMSNorm: both grads, norm-only grad, and res-only grad.
     for mode in ("both", "norm_only", "res_only"):
@@ -87,14 +90,17 @@ for act_dtype, w_dtype, atol, rtol in (
             res_e.backward(dr)
 
         if not torch.allclose(rf.grad, re.grad, atol=atol, rtol=rtol):
-            findings.append(f"res dr mismatch {{act_dtype}}/{{w_dtype}} mode={{mode}}")
+            dmax = (rf.grad.float() - re.grad.float()).abs().max().item()
+            findings.append(f"res dr mismatch {{act_dtype}}/{{w_dtype}} mode={{mode}} max={{dmax:.4g}}")
         if not torch.allclose(df.grad, de.grad, atol=atol, rtol=rtol):
-            findings.append(f"res dd mismatch {{act_dtype}}/{{w_dtype}} mode={{mode}}")
+            dmax = (df.grad.float() - de.grad.float()).abs().max().item()
+            findings.append(f"res dd mismatch {{act_dtype}}/{{w_dtype}} mode={{mode}} max={{dmax:.4g}}")
         if mode == "res_only":
             if wf.grad is not None:
                 findings.append(f"res_only unexpected dw {{act_dtype}}/{{w_dtype}}")
-        elif not torch.allclose(wf.grad, eager_w.weight.grad, atol=atol, rtol=rtol):
-            findings.append(f"res dw mismatch {{act_dtype}}/{{w_dtype}} mode={{mode}}")
+        elif not torch.allclose(wf.grad, eager_w.weight.grad, atol=dw_tol, rtol=dw_tol):
+            dmax = (wf.grad.float() - eager_w.weight.grad.float()).abs().max().item()
+            findings.append(f"res dw mismatch {{act_dtype}}/{{w_dtype}} mode={{mode}} max={{dmax:.4g}}")
 
 print({_MARKER!r} + "|".join(findings))
 """

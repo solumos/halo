@@ -246,16 +246,15 @@ def _adam_fp32_kernel(
         easq_off = tl.multiple_of(easq_off, _DIVISIBILITY // easq_base.dtype.element_ty.itemsize)
 
     if HAS_GRAD_SCALE:
-        scale = tl.load(grad_scale_ptr).to(grad_base.dtype.element_ty).to(tl.float32)
+        scale = tl.load(grad_scale_ptr).to(tl.float32)
 
     for block in range(first_block, end_block):
         offsets = block * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
         mask = offsets < n_elements
 
-        grad_raw = tl.load(grad_base + grad_off + offsets, mask=mask)
-        grad = grad_raw.to(tl.float32)
+        grad = tl.load(grad_base + grad_off + offsets, mask=mask).to(tl.float32)
         if HAS_GRAD_SCALE:
-            grad = (grad * scale).to(grad_raw.dtype).to(tl.float32)
+            grad = grad * scale
         ea = tl.load(ea_base + ea_off + offsets, mask=mask)
         ea = tl.fma(one_minus_beta1, grad, beta1 * ea)
         tl.store(ea_base + ea_off + offsets, ea, mask=mask)
