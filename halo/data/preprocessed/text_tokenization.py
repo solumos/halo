@@ -29,6 +29,7 @@ from halo.data.pipeline.coordinated_map import (
     run_load_rank_first,
 )
 from halo.data.pipeline.rejected_rows import report_rejected_rows
+from halo.data.preprocessed.bpe_encoder import NativeBpeEncoder, build_native_bpe_encoder
 from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.model_loading.tokenizer_backend import GigatokenTokenizerProxy, resolve_tokenizer_backend
 from halo.model_loading.tokenizer_setup import reject_unrendered_reasoning_effort
@@ -54,6 +55,7 @@ class _TextWorkState:
     num_chunks: int
     tokenizer: Any
     backend: Any | None
+    native_encoder: NativeBpeEncoder | None
     eos_id: int | None
     append_eos: bool
     truncate: bool
@@ -119,7 +121,11 @@ def _extract_valid_texts(dataset: Dataset, text_field: str) -> pa.ChunkedArray |
         indices = dataset._indices.column(0).combine_chunks()
         column = column.take(indices)
     if pa.types.is_string(column.type) or pa.types.is_large_string(column.type):
+        if len(column) == 0:
+            return column
         valid_mask = pc.and_(pc.is_valid(column), pc.greater(pc.utf8_length(column), 0))
+        if pc.all(valid_mask).as_py():
+            return column
         return pc.filter(column, valid_mask)
     if pa.types.is_null(column.type):
         return pa.array([], type=pa.string())
@@ -164,17 +170,16 @@ def _encode_chunk_ids(
     return out_ids
 
 
-def _ids_to_table(
-    rows_ids: list[list[int]],
+def _ids_array_to_table(
+    ids_array: pa.ListArray,
     *,
     include_attention_mask: bool,
     packing_strategy: str | None,
     max_length: int,
 ) -> pa.Table | None:
-    """Convert one chunk of token-id lists to its Arrow table, optionally running TRL's packer in place."""
-    if not rows_ids:
+    """Convert one chunk's ``list<int32>`` array to its Arrow table, optionally running TRL's packer in place."""
+    if len(ids_array) == 0:
         return None
-    ids_array = pa.array(rows_ids, type=_IDS_TYPE)
     if packing_strategy is not None:
         return pack_arrow_table(pa.Table.from_arrays([ids_array], names=["input_ids"]), max_length, packing_strategy)
     if not include_attention_mask:
@@ -185,6 +190,37 @@ def _ids_to_table(
     np.cumsum(lengths, out=offsets[1:])
     mask_array = pa.ListArray.from_arrays(offsets, pa.array(np.ones(int(offsets[-1]), dtype=np.int8)))
     return pa.Table.from_arrays([ids_array, mask_array], names=["input_ids", "attention_mask"])
+
+
+def _encode_chunk_to_ids_array(
+    state: _TextWorkState, start: int, length: int, cache_ptr: int | None
+) -> pa.ListArray | None:
+    """Encode one chunk slice of ``state.text_column`` into a ``list<int32>`` Arrow array."""
+    chunk_col = state.text_column.slice(start, length)
+    if state.native_encoder is not None:
+        ids_array = state.native_encoder.encode_arrow_column(
+            chunk_col,
+            state.backend,
+            cache_ptr,
+            eos_id=state.eos_id,
+            append_eos=state.append_eos,
+            truncate=state.truncate,
+            max_length=state.max_length,
+        )
+        return ids_array if len(ids_array) > 0 else None
+    texts = chunk_col.to_pylist()
+    rows_ids = _encode_chunk_ids(
+        texts,
+        state.tokenizer,
+        state.backend,
+        eos_id=state.eos_id,
+        append_eos=state.append_eos,
+        truncate=state.truncate,
+        max_length=state.max_length,
+    )
+    if not rows_ids:
+        return None
+    return pa.array(rows_ids, type=_IDS_TYPE)
 
 
 def _empty_output_table(*, include_attention_mask: bool, packing_strategy: str | None) -> pa.Table:
@@ -222,7 +258,12 @@ def _fork_worker_main(worker_id: int, output_path: str, next_chunk: Any, result_
     kept_rows = 0
     try:
         assert state is not None
-        with _unpadded_untruncated(state.backend):
+        cache_ctx = (
+            state.native_encoder.worker_cache()
+            if state.native_encoder is not None
+            else contextlib.nullcontext(None)
+        )
+        with _unpadded_untruncated(state.backend), cache_ctx as cache_ptr:
             total_rows = len(state.text_column)
             while True:
                 with next_chunk.get_lock():
@@ -232,21 +273,12 @@ def _fork_worker_main(worker_id: int, output_path: str, next_chunk: Any, result_
                     next_chunk.value = chunk_idx + 1
                 start = chunk_idx * state.chunk_size
                 length = min(state.chunk_size, total_rows - start)
-                texts = state.text_column.slice(start, length).to_pylist()
-                rows_ids = _encode_chunk_ids(
-                    texts,
-                    state.tokenizer,
-                    state.backend,
-                    eos_id=state.eos_id,
-                    append_eos=state.append_eos,
-                    truncate=state.truncate,
-                    max_length=state.max_length,
-                )
-                if not rows_ids:
+                ids_array = _encode_chunk_to_ids_array(state, start, length, cache_ptr)
+                if ids_array is None:
                     continue
-                kept_rows += len(rows_ids)
-                table = _ids_to_table(
-                    rows_ids,
+                kept_rows += len(ids_array)
+                table = _ids_array_to_table(
+                    ids_array,
                     include_attention_mask=state.include_attention_mask,
                     packing_strategy=state.packing_strategy,
                     max_length=state.max_length,
@@ -275,25 +307,21 @@ def _run_in_process(state: _TextWorkState) -> tuple[pa.Table, int]:
     tables: list[pa.Table] = []
     kept_rows = 0
     total_rows = len(state.text_column)
-    with _unpadded_untruncated(state.backend):
+    cache_ctx = (
+        state.native_encoder.worker_cache()
+        if state.native_encoder is not None
+        else contextlib.nullcontext(None)
+    )
+    with _unpadded_untruncated(state.backend), cache_ctx as cache_ptr:
         for chunk_idx in range(state.num_chunks):
             start = chunk_idx * state.chunk_size
             length = min(state.chunk_size, total_rows - start)
-            texts = state.text_column.slice(start, length).to_pylist()
-            rows_ids = _encode_chunk_ids(
-                texts,
-                state.tokenizer,
-                state.backend,
-                eos_id=state.eos_id,
-                append_eos=state.append_eos,
-                truncate=state.truncate,
-                max_length=state.max_length,
-            )
-            if not rows_ids:
+            ids_array = _encode_chunk_to_ids_array(state, start, length, cache_ptr)
+            if ids_array is None:
                 continue
-            kept_rows += len(rows_ids)
-            table = _ids_to_table(
-                rows_ids,
+            kept_rows += len(ids_array)
+            table = _ids_array_to_table(
+                ids_array,
                 include_attention_mask=state.include_attention_mask,
                 packing_strategy=state.packing_strategy,
                 max_length=state.max_length,
@@ -463,23 +491,30 @@ def _run_text_pipeline(
 
         chunk_size = PACK_BATCH_ROWS
         num_chunks = (valid_count + chunk_size - 1) // chunk_size
-        state = _TextWorkState(
-            text_column=valid_texts,
-            chunk_size=chunk_size,
-            num_chunks=num_chunks,
-            tokenizer=tokenizer,
-            backend=_fast_backend_tokenizer(tokenizer),
-            eos_id=tokenizer.eos_token_id,
-            append_eos=config.append_eos,
-            truncate=not config.pack_sequences,
-            max_length=config.max_length,
-            include_attention_mask=include_attention_mask,
-            packing_strategy=packing_strategy,
-        )
-        if _can_fork(num_proc, valid_count, tokenizer):
-            table, kept_rows = _run_fork_workers(state, num_proc)
-        else:
-            table, kept_rows = _run_in_process(state)
+        backend = _fast_backend_tokenizer(tokenizer)
+        native_encoder = build_native_bpe_encoder(backend)
+        try:
+            state = _TextWorkState(
+                text_column=valid_texts,
+                chunk_size=chunk_size,
+                num_chunks=num_chunks,
+                tokenizer=tokenizer,
+                backend=backend,
+                native_encoder=native_encoder,
+                eos_id=tokenizer.eos_token_id,
+                append_eos=config.append_eos,
+                truncate=not config.pack_sequences,
+                max_length=config.max_length,
+                include_attention_mask=include_attention_mask,
+                packing_strategy=packing_strategy,
+            )
+            if _can_fork(num_proc, valid_count, tokenizer):
+                table, kept_rows = _run_fork_workers(state, num_proc)
+            else:
+                table, kept_rows = _run_in_process(state)
+        finally:
+            if native_encoder is not None:
+                native_encoder.close()
 
         if kept_rows == 0:
             raise ValueError(
