@@ -13,7 +13,7 @@ from torch.autograd.function import once_differentiable
 
 from halo.env import env_flag
 
-_RCP_LN2 = 1.4426950408889634
+_RCP_LN2 = tl.constexpr(1.4426950408889634)
 _SUPPORTED_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 _MAX_HEAD_DIM = 256
 
@@ -64,7 +64,11 @@ def resolve_kv_q_end(first: torch.Tensor, block_n: int) -> torch.Tensor:
         return torch.empty((batch, num_kv_blocks), device=first.device, dtype=torch.int32)
     k_ends = torch.arange(1, num_kv_blocks + 1, device=first.device, dtype=torch.int32) * block_n
     k_ends = torch.clamp(k_ends, max=length)
-    return torch.searchsorted(first, k_ends.unsqueeze(0).expand(batch, -1), right=False).to(torch.int32).contiguous()
+    return (
+        torch.searchsorted(first, k_ends.unsqueeze(0).expand(batch, -1).contiguous(), right=False)
+        .to(torch.int32)
+        .contiguous()
+    )
 
 
 def _alloc_grad_matching_layout(tensor: torch.Tensor) -> torch.Tensor:
@@ -645,7 +649,7 @@ def _inkling2_attn_bwd_dkv_kernel(
     first_base = first_ptr + b * seq_len
     scale_log2 = scaling * _RCP_LN2
 
-    for g in range(group_size):
+    for g in range(0, group_size):
         h = kv_h * group_size + g
         q_base = q_ptr + b * stride_qb + h * stride_qh
         do_base = do_ptr + b * stride_dob + h * stride_doh
