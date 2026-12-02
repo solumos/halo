@@ -5,7 +5,9 @@ import os
 import pickle
 from collections.abc import Mapping
 
+import pyarrow.parquet as pq
 from datasets import Dataset, DatasetDict, concatenate_datasets, load_dataset, load_from_disk
+from datasets.table import InMemoryTable
 
 from halo.data.pipeline.coordinated_map import datasets_cache_dir, run_load_rank_first
 from halo.data.pipeline.map_cache_key import stamp_cache_key
@@ -34,6 +36,7 @@ from halo.data.sources.paths import (
 from halo.data.sources.replica_identity import reject_divergent_replicas
 from halo.data.sources.s3_dataset_store import load_dataset_from_s3_uri, share_control_files
 from halo.data.sources.sharded_dataset import ShardedDatasetLoader
+from halo.hardware import available_host_ram_bytes
 from halo.log import info_logger
 from halo.runtime.collectives import combine_across_ranks
 from halo.runtime.consensus import (
@@ -56,6 +59,29 @@ _DEFAULT_DATA_SEED = 42
 
 # Separates the ``conversation`` fallback from a declared column, the only one worth failing on.
 _UNDECLARED = object()
+
+# A local Parquet file whose uncompressed bytes stay below 1 / divisor of available host RAM reads directly into
+# memory via PyArrow, skipping HF datasets' redundant full-file Arrow cache copy on disk.
+_LOCAL_PARQUET_RAM_DIVISOR = 8
+
+
+def _load_local_parquet(key: str) -> DatasetDict | None:
+    """Read a local Parquet file directly into an in-memory ``DatasetDict`` when it fits safely in host RAM, else
+    ``None`` so the caller falls back to disk-backed ``load_dataset``."""
+    if not os.path.isfile(key):
+        return None
+    available_ram = available_host_ram_bytes()
+    if available_ram is None:
+        return None
+    metadata = pq.ParquetFile(key).metadata
+    uncompressed = sum(metadata.row_group(i).total_byte_size for i in range(metadata.num_row_groups))
+    if uncompressed >= available_ram // _LOCAL_PARQUET_RAM_DIVISOR:
+        return None
+    table = pq.read_table(key)
+    stat = os.stat(key)
+    key_id = f"parquet:{os.path.realpath(key)}:{stat.st_size}:{stat.st_mtime_ns}"
+    fingerprint = hashlib.md5(key_id.encode()).hexdigest()[:16]
+    return DatasetDict({"train": Dataset(InMemoryTable(table), fingerprint=fingerprint)})
 
 
 def load_dataset_from_source(path: str) -> Dataset | DatasetDict:
@@ -90,6 +116,10 @@ def load_dataset_from_source(path: str) -> Dataset | DatasetDict:
         if is_global_main_process():
             logger.info(f"Loading dataset from local {'file' if builder else 'path'}: {key}")
         try:
+            if builder == "parquet":
+                loaded_parquet = _load_local_parquet(key)
+                if loaded_parquet is not None:
+                    return loaded_parquet
             if builder is not None:
                 return load_dataset(builder, data_files=key, keep_in_memory=False)
             return load_from_disk(key, keep_in_memory=False)
