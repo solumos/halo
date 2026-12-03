@@ -1,4 +1,4 @@
-"""Gemma 4 family patches: fused single-pass Triton QK-norm + RoPE on ``Gemma4TextAttention``."""
+"""Gemma 4 family patches: bit-exact single-pass Triton RoPE with fused ``[B, S, H, D] -> [B, H, S, D]`` transpose."""
 
 from __future__ import annotations
 
@@ -6,11 +6,7 @@ import torch
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 from transformers.models.gemma4 import modeling_gemma4
 
-from halo.kernels.fused_qk_norm_rope import (
-    fused_qk_norm_rope,
-    supports_fused_qk_norm_rope,
-    warm_fused_qk_norm_rope_kernels,
-)
+from halo.kernels.fused_rotary import fused_rotary_bshd_to_bhsd, supports_fused_rotary, warm_fused_rotary_kernels
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.kernel_warmups import register_kernel_warmup
 from halo.models.upstream.upstream_guard import takes_legacy_cache_names, verify_upstream_parameters
@@ -18,17 +14,10 @@ from halo.models.upstream.upstream_guard import takes_legacy_cache_names, verify
 UPSTREAM_ATTENTION_FORWARD = modeling_gemma4.Gemma4TextAttention.forward
 
 
-def _apply_norm_and_rope(
-    states: torch.Tensor,
-    norm: torch.nn.Module,
-    cos: torch.Tensor,
-    sin: torch.Tensor,
-) -> torch.Tensor:
-    weight = getattr(norm, "weight", None) if getattr(norm, "with_scale", True) else None
-    if weight is not None and supports_fused_qk_norm_rope(states, weight, cos, sin):
-        eps = float(getattr(norm, "eps", getattr(norm, "variance_epsilon", 1e-6)))
-        return fused_qk_norm_rope(states, weight, cos, sin, eps)
-    return modeling_gemma4.apply_rotary_pos_emb(norm(states), cos, sin, unsqueeze_dim=2)
+def _apply_rotary_bshd_to_bhsd(states: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+    if supports_fused_rotary(states, cos, sin):
+        return fused_rotary_bshd_to_bhsd(states, cos, sin)
+    return modeling_gemma4.apply_rotary_pos_emb(states, cos, sin, unsqueeze_dim=2).transpose(1, 2)
 
 
 @takes_legacy_cache_names
@@ -41,13 +30,13 @@ def _gemma4_attention_forward(
     cache=None,
     **kwargs,
 ):
-    """Upstream ``Gemma4TextAttention.forward`` with fused single-pass QK-norm + RoPE on CUDA."""
+    """Upstream ``Gemma4TextAttention.forward`` with bit-exact fused RoPE + transpose on CUDA."""
     input_shape = hidden_states.shape[:-1]
     hidden_shape = (*input_shape, -1, self.head_dim)
     cos, sin = position_embeddings
 
-    query_states = self.q_proj(hidden_states).view(hidden_shape)
-    query_states = _apply_norm_and_rope(query_states, self.q_norm, cos, sin).transpose(1, 2)
+    query_states = self.q_norm(self.q_proj(hidden_states).view(hidden_shape))
+    query_states = _apply_rotary_bshd_to_bhsd(query_states, cos, sin)
 
     if self.is_kv_shared_layer:
         key_states, value_states = shared_kv_states[self.layer_type]
@@ -55,7 +44,7 @@ def _gemma4_attention_forward(
         key_states = self.k_proj(hidden_states).view(hidden_shape)
         value_states = self.v_proj(hidden_states).view(hidden_shape) if self.v_proj is not None else key_states
 
-        key_states = _apply_norm_and_rope(key_states, self.k_norm, cos, sin).transpose(1, 2)
+        key_states = _apply_rotary_bshd_to_bhsd(self.k_norm(key_states), cos, sin)
         value_states = self.v_norm(value_states).transpose(1, 2)
 
         if cache is not None:
@@ -97,11 +86,11 @@ def _warm_gemma4_kernels(model: torch.nn.Module) -> None:
             if dtype is None and weight is not None and weight.is_cuda:
                 dtype, device = weight.dtype, weight.device
     if device is not None and dtype is not None and head_dims:
-        warm_fused_qk_norm_rope_kernels(tuple(head_dims), dtype=dtype, device=device)
+        warm_fused_rotary_kernels(tuple(head_dims), dtype=dtype, device=device)
 
 
 def apply_gemma4_patches() -> None:
-    """Install Gemma 4's fused QK-norm + RoPE attention forward. Idempotent."""
+    """Install Gemma 4's bit-exact fused RoPE attention forward. Idempotent."""
     attn_cls = modeling_gemma4.Gemma4TextAttention
     if attn_cls.forward is not _gemma4_attention_forward:
         verify_upstream_parameters(
