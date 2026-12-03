@@ -286,7 +286,7 @@ def check_dead_expert_skip() -> None:
     generator = torch.Generator(device=DEV).manual_seed(37)
     n, k = 512, 512
     counts = (0, 48, 0, 32, 0, 16)
-    offs = torch.tensor(counts, dtype=torch.int32, device=DEV).cumsum(0)
+    offs = torch.tensor(counts, dtype=torch.int32, device=DEV).cumsum(0, dtype=torch.int32)
     total_tokens = sum(counts)
     x = (torch.randn((total_tokens, k), device=DEV, generator=generator) * 0.25).to(torch.bfloat16)
     dy = (torch.randn((total_tokens, n), device=DEV, generator=generator) * 0.25).to(torch.bfloat16)
