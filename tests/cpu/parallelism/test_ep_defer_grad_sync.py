@@ -552,5 +552,96 @@ def test_install_ep_layer_hooks_honors_bucketed_router_sync_flag(monkeypatch, fl
     assert len(peft_layer._grad_sync_hooks) == 2
 
 
+def test_global_grad_norm_coalesces_identical_fsdp_and_ep_groups_only():
+    """FSDP and EP scalar norm-squared SUMs coalesce into one 2-element collective iff both groups share identical
+    global ranks; distinct groups keep separate collectives."""
+    fsdp_group, ep_group = object(), object()
+    other = nn.Parameter(torch.zeros(2, dtype=torch.float32))
+    expert = nn.Parameter(torch.zeros(2, dtype=torch.float32))
+    other.grad = torch.tensor([3.0, 4.0])  # sq = 25
+    expert.grad = torch.tensor([1.0, 2.0])  # sq = 5
+    model = nn.Module()
+    model.other = other
+    model.expert = expert
+
+    def _run(same_ranks: bool):
+        calls: list[tuple[tuple[int, ...], object]] = []
+
+        def _fake_all_reduce(tensor, op=None, group=None):
+            calls.append((tuple(tensor.shape), group))
+            tensor.mul_(2.0)
+
+        host = SimpleNamespace(
+            _pp_stage_group=fsdp_group,
+            _pp_chain_group=None,
+            _device_mesh=None,
+            _fsdp_wrapped=True,
+            _ep_config=SimpleNamespace(expert_tp_size=1, expert_tp_group=None, dispatch_ep_group=ep_group),
+            _top_level_model=lambda: model,
+            _get_sharded_expert_param_ids=lambda: {id(expert)},
+            _tp_sharded_plain_param_ids=lambda: set(),
+            _fsdp_shard_group=lambda mesh: fsdp_group,
+        )
+        host._bucket_grad_shards = MethodType(DistributedTrainerMixin._bucket_grad_shards, host)
+        with (
+            patch("halo.trainers.parallelism.grad_clipping.current_device", return_value=torch.device("cpu")),
+            patch("halo.trainers.parallelism.grad_clipping._same_process_group_ranks", return_value=same_ranks),
+            patch("halo.trainers.parallelism.grad_clipping.dist.all_reduce", side_effect=_fake_all_reduce),
+        ):
+            norm = DistributedTrainerMixin._compute_global_grad_norm(host, [other, expert])
+        return norm, calls
+
+    coalesced_norm, coalesced_calls = _run(same_ranks=True)
+    separate_norm, separate_calls = _run(same_ranks=False)
+
+    assert coalesced_calls == [((2,), ep_group)], coalesced_calls
+    assert separate_calls == [((), fsdp_group), ((), ep_group)], separate_calls
+    assert torch.equal(coalesced_norm, separate_norm)
+    assert float(coalesced_norm) == pytest.approx((25.0 + 2.0 * 5.0) ** 0.5)
+
+
+def test_single_group_expert_sweep_scales_all_expert_grads_via_foreach_mul():
+    """Single-group expert divide fuses all expert banks into one ``_foreach_mul_(..., 1.0 / divisor)`` launch."""
+    e0 = nn.Parameter(torch.zeros(4, 4, dtype=torch.bfloat16))
+    e1 = nn.Parameter(torch.zeros(4, 4, dtype=torch.float32))
+    torch.manual_seed(9)
+    g0 = torch.randn_like(e0)
+    g1 = torch.randn_like(e1)
+    e0.grad = g0.clone()
+    e1.grad = g1.clone()
+    model = nn.Module()
+    model.e0 = e0
+    model.e1 = e1
+    host = SimpleNamespace(
+        _ep_config=SimpleNamespace(
+            sweep_reduces_across_replicas=False,
+            runs_post_backward_sweep=True,
+            expert_replica_group=None,
+            stage_world_size=8,
+            expert_tp_size=1,
+            fp32_grad_reduce=False,
+        ),
+        state=SimpleNamespace(global_step=0),
+        _get_sharded_expert_param_ids=lambda: {id(e0), id(e1)},
+        _get_ep_param_ids=lambda: {id(e0), id(e1)},
+        _top_level_model=lambda: model,
+    )
+    host._classify_deferred_params = MethodType(DistributedTrainerMixin._classify_deferred_params, host)
+
+    seen_calls: list[tuple[int, float]] = []
+    real_foreach_mul = torch._foreach_mul_
+
+    def _spy(tensors, scalar):
+        seen_calls.append((len(tensors), scalar))
+        return real_foreach_mul(tensors, scalar)
+
+    with patch("halo.trainers.parallelism.grad_sync.torch._foreach_mul_", side_effect=_spy):
+        DistributedTrainerMixin._run_deferred_grad_sweep(host)
+
+    assert seen_calls == [(2, 0.125)], seen_calls
+    assert torch.equal(e0.grad, g0.clone().div_(8))
+    assert torch.equal(e1.grad, g1.clone().div_(8))
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
