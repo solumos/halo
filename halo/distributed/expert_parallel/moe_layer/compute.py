@@ -34,6 +34,10 @@ logger = logging.getLogger(__name__)
 # (``do_not_specialize``), so one count compiles the binary every dispatch size runs.
 _WARMUP_TOKENS = 16
 _GIB = 2**30
+# Sorted-row threshold above which Pass-1 no_grad MoE compute chunks local experts into 4 groups (IN2_COMPACT) to cut
+# transient [n_sorted, 2M] + [n_sorted, M] peak HBM at 16k-32k without hurting tile utilization at <=8k.
+_CHUNK_EXPERT_SORTED_THRESHOLD = 65_536
+_EXPERT_CHUNK_COUNT = 4
 
 
 def uses_ep_retain_activations() -> bool:
@@ -350,6 +354,46 @@ class EPExpertComputeMixin:
             expert_out.to(output_dtype).contiguous(), sorted_weights.to(output_dtype), sorted_token_idx, inv_map
         )
 
+    def _needs_sorted_expert_ids(self) -> bool:
+        """Only families with per-expert biases or a custom ``_grouped_expert_ffn`` read ``sorted_expert_ids``."""
+        return (
+            type(self)._grouped_expert_ffn is not EPExpertComputeMixin._grouped_expert_ffn
+            or getattr(self, "gate_up_bias", None) is not None
+            or getattr(self, "down_bias", None) is not None
+        )
+
+    def _chunked_no_grad_grouped_ffn(
+        self,
+        sorted_tokens: torch.Tensor,
+        offs: torch.Tensor,
+        counts: tuple[int, ...],
+        output_dtype: torch.dtype,
+    ) -> torch.Tensor:
+        """Slice local experts into ``_EXPERT_CHUNK_COUNT`` chunks during Pass-1 ``no_grad`` when ``n_sorted`` is large
+        (16k-32k), slashing transient ``gate_up`` + ``glu_out`` buffers by ~4x with zero host syncs."""
+        y_raw = torch.empty(
+            (sorted_tokens.shape[0], self.down_proj.shape[2]), device=sorted_tokens.device, dtype=output_dtype
+        )
+        n_local = self.experts_per_rank
+        chunk_experts = max(1, (n_local + _EXPERT_CHUNK_COUNT - 1) // _EXPERT_CHUNK_COUNT)
+        row_start = 0
+        for e0 in range(0, n_local, chunk_experts):
+            e1 = min(n_local, e0 + chunk_experts)
+            row_count = sum(counts[e0:e1])
+            if row_count == 0:
+                continue
+            row_end = row_start + row_count
+            chunk_offs = offs[e0:e1] - row_start
+            w_gu = self.gate_up_proj[e0:e1].to(output_dtype)
+            w_dn = self.down_proj[e0:e1].to(output_dtype)
+            gate_up = self._grouped_mm(sorted_tokens[row_start:row_end], w_gu, offs=chunk_offs)
+            glu_out = self._glu_combine_packed(gate_up)
+            del gate_up
+            y_raw[row_start:row_end] = self._grouped_mm(glu_out, w_dn, offs=chunk_offs)
+            del glu_out
+            row_start = row_end
+        return y_raw
+
     def _compute_experts_grouped(
         self,
         tokens: torch.Tensor,
@@ -363,12 +407,23 @@ class EPExpertComputeMixin:
         so the FFN casts its weights to ``output_dtype``. Inside a ``RecomputeScope`` with frozen experts and sufficient
         HBM headroom, Pass 1 retains ``(gate_up, y_raw)`` so Pass 2 skips the expert GEMMs bit-exactly."""
         scope = active_recompute_scope()
+        sort_slot = scope.slot(self, "route_sort") if scope is not None and scope.grad_enabled else None
+        is_recompute = scope is not None and scope.is_recompute
+        need_expert_ids = self._needs_sorted_expert_ids()
         can_retain = scope is not None and scope.grad_enabled and self._can_retain_frozen_expert_activations()
         if can_retain:
             slot = scope.slot(self, "moe_retain")
-            if scope.is_recompute and "gate_up" in slot:
+            if is_recompute and "gate_up" in slot:
                 counts = self._require_recv_counts(recv_counts) if self.ep_size > 1 else None
-                _, sorted_weights, _, _, _ = sort_routing_by_expert(experts, weights, self.experts_per_rank, counts)
+                _, sorted_weights, _, _, _ = sort_routing_by_expert(
+                    experts,
+                    weights,
+                    self.experts_per_rank,
+                    counts,
+                    need_expert_ids=False,
+                    replay_slot=sort_slot,
+                    is_recompute=True,
+                )
                 dummy_sorted = _ReplayGatherPermute.apply(tokens, slot["inv_map"])
                 y_raw = _ReplayFrozenGroupedFFN.apply(
                     dummy_sorted,
@@ -386,22 +441,46 @@ class EPExpertComputeMixin:
         else:
             slot = None
 
+        counts = self._require_recv_counts(recv_counts) if self.ep_size > 1 else None
         sorted_tokens, offs, sorted_token_idx, sorted_weights, sorted_expert_ids, inv_map = (
-            self._sort_tokens_for_grouped_mm(tokens, experts, weights, recv_counts=recv_counts)
+            self._sort_tokens_for_grouped_mm(
+                tokens,
+                experts,
+                weights,
+                recv_counts=recv_counts,
+                need_expert_ids=need_expert_ids,
+                replay_slot=sort_slot,
+                is_recompute=is_recompute,
+            )
         )
 
         can_fuse_post = type(self)._post_expert_and_unpermute is not EPExpertComputeMixin._post_expert_and_unpermute
-        if (slot is not None and not scope.is_recompute) or (
-            can_fuse_post
-            and self._stores_fused_glu
+        standard_fused_glu = (
+            self._stores_fused_glu
             and type(self)._grouped_expert_ffn is EPExpertComputeMixin._grouped_expert_ffn
             and type(self)._glu_ffn is EPExpertComputeMixin._glu_ffn
-        ):
+        )
+        can_chunk_no_grad = (
+            not torch.is_grad_enabled()
+            and standard_fused_glu
+            and self._lowp is None
+            and not self._expert_lora_attrs
+            and type(self)._expert_base_proj is EPExpertComputeMixin._expert_base_proj
+            and counts is not None
+            and self.experts_per_rank >= _EXPERT_CHUNK_COUNT
+            and sorted_tokens.shape[0] > getattr(self, "_chunk_sorted_threshold", _CHUNK_EXPERT_SORTED_THRESHOLD)
+        )
+        if can_chunk_no_grad:
+            with torch.amp.autocast("cuda", dtype=output_dtype):
+                y_raw = self._chunked_no_grad_grouped_ffn(sorted_tokens, offs, counts, output_dtype)
+            return self._post_expert_and_unpermute(y_raw, sorted_weights, sorted_token_idx, inv_map, output_dtype)
+
+        if (slot is not None and not is_recompute) or (can_fuse_post and standard_fused_glu):
             with torch.amp.autocast("cuda", dtype=output_dtype):
                 gate_up = self._expert_proj(sorted_tokens, "gate_up_proj", offs, output_dtype)
                 glu_out = self._glu_combine_packed(gate_up)
                 y_raw = self._expert_proj(glu_out, "down_proj", offs, output_dtype)
-            if slot is not None and not scope.is_recompute and gate_up.shape[0] > 0:
+            if slot is not None and not is_recompute and gate_up.shape[0] > 0:
                 needed = gate_up.numel() * gate_up.element_size() + y_raw.numel() * y_raw.element_size()
                 if _has_hbm_headroom(gate_up.device, needed):
                     slot.update(
@@ -446,13 +525,22 @@ class EPExpertComputeMixin:
         weights: torch.Tensor,
         *,
         recv_counts: tuple[int, ...] | None,
+        need_expert_ids: bool = True,
+        replay_slot: dict | None = None,
+        is_recompute: bool = False,
     ):
         """``(sorted_tokens, offs, sorted_token_idx, sorted_weights, sorted_expert_ids, inv_map)`` over the valid local
         assignments; DeepEP's -1 padding is dropped (it would misalign the groups). At ``ep_size > 1`` the host-side
         counts size the sort, so it reads nothing back from the device."""
         counts = self._require_recv_counts(recv_counts) if self.ep_size > 1 else None
         sorted_token_idx, sorted_weights, sorted_expert_ids, offs, inv_map = sort_routing_by_expert(
-            experts, weights, self.experts_per_rank, counts
+            experts,
+            weights,
+            self.experts_per_rank,
+            counts,
+            need_expert_ids=need_expert_ids,
+            replay_slot=replay_slot,
+            is_recompute=is_recompute,
         )
         # Atomic-free in both directions: the bf16 ``index_add_`` of the default gather backward and the
         # scatter-back is a CAS-loop atomic, ~1.5 ms per call on the gpt-oss-20b ep8 shape.

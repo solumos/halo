@@ -27,6 +27,7 @@ from transformers.models.muse_spark.modeling_muse_spark import (
 from halo.distributed.expert_parallel.config import EPConfig
 from halo.distributed.expert_parallel.families.muse_spark import EPMuseSparkMoELayer
 from halo.kernels.moe_permute import MoEWeightedUnpermute, build_inv_map
+from halo.kernels.moe_route_sort import sort_routing_by_expert
 from halo.kernels.muse_spark import (
     input_scaled_rms_norm,
     input_scaled_rms_norm_residual_gate,
@@ -647,6 +648,85 @@ def _check_split3_router_and_replay():
     assert fro_rel_err(results["1"][1], results["0"][1]) < 3e-3
 
 
+def _check_route_sort_replay_and_chunked_moe():
+    """Route-sort Pass-2 replay + dead ``sorted_expert_ids`` skip match full counting sort bit-for-bit (fwd & bwd),
+    and expert-group chunked Pass-1 MoE compute matches unchunked output bit-for-bit."""
+    torch.manual_seed(51)
+    n_rows, top_k, n_local = 64, 8, 16
+    experts = torch.randint(-1, n_local, (n_rows, top_k), device="cuda", dtype=torch.long)
+    weights0 = torch.randn(n_rows, top_k, device="cuda", dtype=torch.float32)
+    counts = tuple(int((experts == e).sum().item()) for e in range(n_local))
+
+    w_ref = weights0.clone().requires_grad_(True)
+    tok_r, sw_r, eids_r, offs_r, inv_r = sort_routing_by_expert(experts, w_ref, n_local, counts, need_expert_ids=True)
+    g_sw = torch.randn_like(sw_r)
+    sw_r.backward(g_sw)
+
+    slot: dict = {}
+    w_p1 = weights0.clone().requires_grad_(True)
+    tok_1, sw_1, eids_1, offs_1, inv_1 = sort_routing_by_expert(
+        experts, w_p1, n_local, counts, need_expert_ids=False, replay_slot=slot, is_recompute=False
+    )
+    assert eids_1.numel() == 0
+    assert (
+        torch.equal(tok_1, tok_r)
+        and torch.equal(sw_1, sw_r)
+        and torch.equal(offs_1, offs_r)
+        and torch.equal(inv_1, inv_r)
+    )
+
+    w_p2 = weights0.clone().requires_grad_(True)
+    tok_2, sw_2, eids_2, offs_2, inv_2 = sort_routing_by_expert(
+        experts, w_p2, n_local, counts, need_expert_ids=False, replay_slot=slot, is_recompute=True
+    )
+    sw_2.backward(g_sw)
+    assert (
+        torch.equal(tok_2, tok_r)
+        and torch.equal(sw_2, sw_r)
+        and torch.equal(offs_2, offs_r)
+        and torch.equal(inv_2, inv_r)
+    )
+    assert torch.equal(w_p2.grad, w_ref.grad)
+    assert eids_r.numel() == sum(counts) and eids_2.numel() == 0
+
+    # Chunked Pass-1 no_grad MoE compute parity vs unchunked.
+    cfg = MuseSparkTextConfig(
+        **{
+            **TINY_MUSE_SPARK_TEXT_CONFIG,
+            "hidden_size": 256,
+            "moe_hidden_size": 128,
+            "moe_intermediate_size": 128,
+            "num_local_experts": 16,
+            "num_experts_per_tok": 4,
+        }
+    )
+    orig = MuseSparkMoE(cfg).cuda().to(torch.bfloat16)
+    ep_cfg = EPConfig(
+        ep_size=1,
+        stage_world_size=1,
+        nvlink_domain_size=1,
+        num_experts=16,
+        experts_fsdp_managed=False,
+        fp32_router=True,
+    )
+    layer = EPMuseSparkMoELayer(orig, ep_cfg).cuda().eval()
+    tokens = torch.randn(32, 128, device="cuda", dtype=torch.bfloat16)
+    exp_local = torch.randint(0, 16, (32, 4), device="cuda", dtype=torch.long)
+    w_local = torch.rand(32, 4, device="cuda", dtype=torch.float32)
+    c_local = tuple(int((exp_local == e).sum().item()) for e in range(16))
+    with torch.no_grad():
+        s_tok, offs, _, _, _, _ = layer._sort_tokens_for_grouped_mm(tokens, exp_local, w_local, recv_counts=None)
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+            ref_y = layer._expert_proj(
+                layer._glu_combine_packed(layer._expert_proj(s_tok, "gate_up_proj", offs, torch.bfloat16)),
+                "down_proj",
+                offs,
+                torch.bfloat16,
+            )
+            chk_y = layer._chunked_no_grad_grouped_ffn(s_tok, offs, c_local, torch.bfloat16)
+    assert torch.equal(chk_y, ref_y), "chunked Pass-1 MoE compute diverged from unchunked"
+
+
 @gpu_test_main(exact_world_size=1, prefix="muse_spark_kernels", partial_state=False)
 def run(ctx) -> dict:
     apply_muse_spark_patches()
@@ -664,6 +744,7 @@ def run(ctx) -> dict:
     record_check(checks, "fused_attention_lora_and_bthd_flash", _check_fused_attention_lora_and_bthd_flash)
     record_check(checks, "fused_post_expert_unpermute", _check_fused_post_expert_unpermute)
     record_check(checks, "split3_router_and_replay", _check_split3_router_and_replay)
+    record_check(checks, "route_sort_replay_and_chunked_moe", _check_route_sort_replay_and_chunked_moe)
     record_check(checks, "determinism", _check_determinism)
     record_check(checks, "input_scaled_memory_savings", _check_input_scaled_memory_savings)
     record_check(checks, "muse_spark_flce_cuda", _check_muse_spark_flce_cuda)
