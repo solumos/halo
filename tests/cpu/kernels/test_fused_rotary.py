@@ -22,45 +22,46 @@ def test_fused_rotary_and_norm_cpu_fallbacks_match_eager():
     torch.manual_seed(0)
     for head_dim in (16, 64):
         for cos_b in (1, 2):
-            x = torch.randn(2, 13, 4, head_dim, dtype=torch.bfloat16, requires_grad=True)
-            w = torch.randn(head_dim, dtype=torch.bfloat16, requires_grad=True)
-            cos = torch.randn(cos_b, 13, head_dim, dtype=torch.bfloat16)
-            sin = torch.randn(cos_b, 13, head_dim, dtype=torch.bfloat16)
-            cos[..., head_dim // 4 : head_dim // 2] = 1.0
-            cos[..., 3 * head_dim // 4 :] = 1.0
-            sin[..., head_dim // 4 : head_dim // 2] = 0.0
-            sin[..., 3 * head_dim // 4 :] = 0.0
-            grad = torch.randn(2, 4, 13, head_dim, dtype=torch.bfloat16)
+            for scale in (0.01, 1.0, 50.0):
+                x = (torch.randn(2, 13, 4, head_dim, dtype=torch.bfloat16) * scale).detach().requires_grad_(True)
+                w = torch.randn(head_dim, dtype=torch.bfloat16, requires_grad=True)
+                cos = torch.randn(cos_b, 13, head_dim, dtype=torch.bfloat16)
+                sin = torch.randn(cos_b, 13, head_dim, dtype=torch.bfloat16)
+                cos[..., head_dim // 4 : head_dim // 2] = 1.0
+                cos[..., 3 * head_dim // 4 :] = 1.0
+                sin[..., head_dim // 4 : head_dim // 2] = 0.0
+                sin[..., 3 * head_dim // 4 :] = 0.0
+                grad = torch.randn(2, 4, 13, head_dim, dtype=torch.bfloat16)
 
-            out_r = fused_rotary_bshd_to_bhsd(x, cos, sin)
-            out_r.backward(grad)
-            x_ref = x.detach().clone().requires_grad_(True)
-            ref_r = modeling_gemma4.apply_rotary_pos_emb(x_ref, cos, sin, unsqueeze_dim=2).transpose(1, 2)
-            ref_r.backward(grad)
-            assert torch.equal(out_r, ref_r)
-            assert torch.equal(x.grad, x_ref.grad)
+                out_r = fused_rotary_bshd_to_bhsd(x, cos, sin)
+                out_r.backward(grad)
+                x_ref = x.detach().clone().requires_grad_(True)
+                ref_r = modeling_gemma4.apply_rotary_pos_emb(x_ref, cos, sin, unsqueeze_dim=2).transpose(1, 2)
+                ref_r.backward(grad)
+                assert torch.equal(out_r, ref_r)
+                assert torch.equal(x.grad, x_ref.grad)
 
-            x.grad = None
-            out_qk = fused_qk_norm_rotary_bshd_to_bhsd(x, w, cos, sin, 1e-6)
-            out_qk.backward(grad)
-            x_ref2 = x.detach().clone().requires_grad_(True)
-            w_ref2 = w.detach().clone().requires_grad_(True)
-            ref_qk = modeling_gemma4.apply_rotary_pos_emb(
-                torch.nn.functional.rms_norm(x_ref2, (head_dim,), w_ref2, 1e-6), cos, sin, unsqueeze_dim=2
-            ).transpose(1, 2)
-            ref_qk.backward(grad)
-            assert torch.equal(out_qk, ref_qk)
-            assert torch.equal(x.grad, x_ref2.grad)
-            assert torch.equal(w.grad, w_ref2.grad)
+                x.grad = None
+                out_qk = fused_qk_norm_rotary_bshd_to_bhsd(x, w, cos, sin, 1e-6)
+                out_qk.backward(grad)
+                x_ref2 = x.detach().clone().requires_grad_(True)
+                w_ref2 = w.detach().clone().requires_grad_(True)
+                ref_qk = modeling_gemma4.apply_rotary_pos_emb(
+                    torch.nn.functional.rms_norm(x_ref2, (head_dim,), w_ref2, 1e-6), cos, sin, unsqueeze_dim=2
+                ).transpose(1, 2)
+                ref_qk.backward(grad)
+                assert torch.equal(out_qk, ref_qk)
+                assert torch.equal(x.grad, x_ref2.grad)
+                assert torch.equal(w.grad, w_ref2.grad)
 
-            x.grad = None
-            out_v = fused_rms_norm_bshd_to_bhsd(x, 1e-6)
-            out_v.backward(grad)
-            x_ref3 = x.detach().clone().requires_grad_(True)
-            ref_v = torch.nn.functional.rms_norm(x_ref3, (head_dim,), None, 1e-6).transpose(1, 2)
-            ref_v.backward(grad)
-            assert torch.equal(out_v, ref_v)
-            assert torch.equal(x.grad, x_ref3.grad)
+                x.grad = None
+                out_v = fused_rms_norm_bshd_to_bhsd(x, 1e-6)
+                out_v.backward(grad)
+                x_ref3 = x.detach().clone().requires_grad_(True)
+                ref_v = torch.nn.functional.rms_norm(x_ref3, (head_dim,), None, 1e-6).transpose(1, 2)
+                ref_v.backward(grad)
+                assert torch.equal(out_v, ref_v)
+                assert torch.equal(x.grad, x_ref3.grad)
 
 
 def test_supports_guards_reject_cpu():

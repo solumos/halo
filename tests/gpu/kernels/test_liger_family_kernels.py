@@ -15,10 +15,16 @@ import torch.nn.functional as F
 from liger_kernel.transformers.swiglu import LigerExperts
 from transformers import AutoModelForCausalLM
 from transformers.models.auto.configuration_auto import CONFIG_MAPPING
+from transformers.models.gemma4 import modeling_gemma4
 
 from halo.distributed.expert_parallel.config import EPConfig
 from halo.distributed.expert_parallel.parallelize import apply_ep_layers
 from halo.kernels.fused_linear_ce import coarse_chunk_fused_linear_cross_entropy
+from halo.kernels.fused_rotary import (
+    fused_qk_norm_rotary_bshd_to_bhsd,
+    fused_rms_norm_bshd_to_bhsd,
+    fused_rotary_bshd_to_bhsd,
+)
 from halo.model_loading.liger.family_specs import LIGER_FAMILY_SPECS
 from tests.common.ep_reference import compare_grad, ep_layers
 from tests.common.harness import gpu_test_main, record_check
@@ -465,6 +471,64 @@ def _check_coarse_flce(device) -> None:
         assert dw_err < TOL_BF16, f"coarse FLCE dW rel err {dw_err:.3e} exceeds {TOL_BF16:.2e}"
 
 
+def _check_fused_rotary_and_qk_v_norm(device) -> None:
+    """Exact-IEEE fused RoPE, QK-norm+RoPE, and weightless V-norm+transpose match eager forward and backward across
+    non-unit activation scales (catches missing ``rstd`` factors masked by unit-variance inputs)."""
+    torch.manual_seed(SEED)
+    for head_dim in (256, 512):
+        for scale in (0.01, 1.0, 50.0):
+            x = (torch.randn(2, 64, 4, head_dim, device=device, dtype=torch.bfloat16) * scale).detach().requires_grad_(
+                True
+            )
+            w = torch.randn(head_dim, device=device, dtype=torch.bfloat16, requires_grad=True)
+            theta = torch.randn(1, 64, head_dim, device=device, dtype=torch.float32)
+            cos, sin = torch.cos(theta).to(torch.bfloat16), torch.sin(theta).to(torch.bfloat16)
+            grad = torch.randn(2, 4, 64, head_dim, device=device, dtype=torch.bfloat16)
+
+            out_r = fused_rotary_bshd_to_bhsd(x, cos, sin)
+            out_r.backward(grad)
+            dx_r = x.grad.clone()
+            x.grad = None
+            x_ref = x.detach().clone().requires_grad_(True)
+            ref_r = modeling_gemma4.apply_rotary_pos_emb(x_ref, cos, sin, unsqueeze_dim=2).transpose(1, 2)
+            ref_r.backward(grad)
+            assert torch.equal(out_r, ref_r), f"fused_rotary fwd mismatch (D={head_dim}, scale={scale})"
+            assert torch.equal(dx_r, x_ref.grad), f"fused_rotary bwd mismatch (D={head_dim}, scale={scale})"
+
+            out_qk = fused_qk_norm_rotary_bshd_to_bhsd(x, w, cos, sin, 1e-6)
+            out_qk.backward(grad)
+            dx_qk, dw_qk = x.grad.clone(), w.grad.clone()
+            x.grad = w.grad = None
+            x_ref2 = x.detach().clone().requires_grad_(True)
+            w_ref2 = w.detach().clone().requires_grad_(True)
+            ref_qk = modeling_gemma4.apply_rotary_pos_emb(
+                F.rms_norm(x_ref2, (head_dim,), w_ref2, 1e-6), cos, sin, unsqueeze_dim=2
+            ).transpose(1, 2)
+            ref_qk.backward(grad)
+            qk_fwd_err = ((out_qk.float() - ref_qk.float()).norm() / ref_qk.float().norm()).item()
+            qk_dx_err = ((dx_qk.float() - x_ref2.grad.float()).norm() / x_ref2.grad.float().norm()).item()
+            qk_dw_err = ((dw_qk.float() - w_ref2.grad.float()).norm() / w_ref2.grad.float().norm()).item()
+            assert qk_fwd_err < 1e-3, f"qk_norm_rotary fwd rel err {qk_fwd_err:.3e} (D={head_dim}, scale={scale})"
+            assert qk_dx_err < TOL_BF16, f"qk_norm_rotary dx rel err {qk_dx_err:.3e} (D={head_dim}, scale={scale})"
+            assert qk_dw_err < TOL_BF16, f"qk_norm_rotary dw rel err {qk_dw_err:.3e} (D={head_dim}, scale={scale})"
+
+            out_v = fused_rms_norm_bshd_to_bhsd(x, 1e-6)
+            out_v.backward(grad)
+            dx_v = x.grad.clone()
+            x.grad = None
+            x_ref3 = x.detach().clone().requires_grad_(True)
+            ref_v = F.rms_norm(x_ref3, (head_dim,), None, 1e-6).transpose(1, 2)
+            ref_v.backward(grad)
+            v_fwd_err = ((out_v.float() - ref_v.float()).norm() / ref_v.float().norm()).item()
+            v_dx_err = ((dx_v.float() - x_ref3.grad.float()).norm() / x_ref3.grad.float().norm()).item()
+            assert v_fwd_err < 1e-3, f"v_norm fwd rel err {v_fwd_err:.3e} (D={head_dim}, scale={scale})"
+            assert v_dx_err < TOL_BF16, f"v_norm dx rel err {v_dx_err:.3e} (D={head_dim}, scale={scale})"
+            log(
+                f"  fused_rotary_norm(D={head_dim}, scale={scale}): "
+                f"qk_dx={qk_dx_err:.2e} qk_dw={qk_dw_err:.2e} v_dx={v_dx_err:.2e}"
+            )
+
+
 @gpu_test_main(min_world_size=1, prefix="test_liger_family_kernels")
 def run(ctx) -> dict:
     checks: dict[str, bool] = {}
@@ -475,6 +539,9 @@ def run(ctx) -> dict:
 
     log("\n--- coarse-chunk fused linear CE ---")
     record_check(checks, "coarse_flce", lambda: _check_coarse_flce(ctx.device))
+
+    log("\n--- exact-IEEE fused rotary & QK/V-norm ---")
+    record_check(checks, "fused_rotary_qk_v_norm", lambda: _check_fused_rotary_and_qk_v_norm(ctx.device))
 
     log("\n--- fused head (whole model) ---")
     for model_type, tiny_config in FUSED_HEAD_FAMILIES.items():

@@ -368,17 +368,19 @@ def _qk_norm_rotary_bwd_kernel(
         x1 = tl.load(x_base + cols[None, :], mask=mask, other=0.0).to(tl.float32)
         x2 = tl.load(x_base + HALF_DIM + cols[None, :], mask=mask, other=0.0).to(tl.float32)
         rstd = tl.load(rstd_ptr + rows, mask=row_mask, other=0.0)
+        nx1 = x1 * rstd[:, None]
+        nx2 = x2 * rstd[:, None]
 
         if COMPUTE_DW:
-            dw1_acc += tl.sum(dn1 * (x1 * rstd[:, None]), axis=0)
-            dw2_acc += tl.sum(dn2 * (x2 * rstd[:, None]), axis=0)
+            dw1_acc += tl.sum(dn1 * nx1, axis=0)
+            dw2_acc += tl.sum(dn2 * nx2, axis=0)
 
         if COMPUTE_DX:
             m1 = dn1 * w1[None, :]
             m2 = dn2 * w2[None, :]
-            dot = tl.sum(m1 * x1 + m2 * x2, axis=1) * (rstd * rstd / HEAD_DIM)
-            dx1 = rstd[:, None] * m1 - dot[:, None] * x1
-            dx2 = rstd[:, None] * m2 - dot[:, None] * x2
+            dot = tl.sum(m1 * nx1 + m2 * nx2, axis=1) / HEAD_DIM
+            dx1 = rstd[:, None] * (m1 - dot[:, None] * nx1)
+            dx2 = rstd[:, None] * (m2 - dot[:, None] * nx2)
             dx_base = dx_ptr + (b * dx_sb + s * dx_ss + h * dx_sh)[:, None]
             tl.store(dx_base + cols[None, :], dx1.to(dx_ptr.dtype.element_ty), mask=mask)
             tl.store(dx_base + HALF_DIM + cols[None, :], dx2.to(dx_ptr.dtype.element_ty), mask=mask)
@@ -499,9 +501,10 @@ def _rms_norm_transpose_bwd_kernel(
     dy = tl.load(dy_base + cols[None, :], mask=mask, other=0.0).to(tl.float32)
     x = tl.load(x_base + cols[None, :], mask=mask, other=0.0).to(tl.float32)
     rstd = tl.load(rstd_ptr + rows, mask=row_mask, other=0.0)
+    nx = x * rstd[:, None]
 
-    dot = tl.sum(dy * x, axis=1) * (rstd * rstd / HEAD_DIM)
-    dx = rstd[:, None] * dy - dot[:, None] * x
+    dot = tl.sum(dy * nx, axis=1) / HEAD_DIM
+    dx = rstd[:, None] * (dy - dot[:, None] * nx)
     dx_base = dx_ptr + (b * dx_sb + s * dx_ss + h * dx_sh)[:, None]
     tl.store(dx_base + cols[None, :], dx.to(dx_ptr.dtype.element_ty), mask=mask)
 
