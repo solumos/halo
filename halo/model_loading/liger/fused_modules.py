@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import functools
+import importlib
+import inspect
 from collections.abc import Callable
 from types import MethodType, ModuleType
 
@@ -15,13 +17,15 @@ from liger_kernel.transformers.rope import liger_rotary_pos_emb
 
 from halo.kernels.fused_glu import resolve_fused_glu_mul
 from halo.kernels.rms_norm import fused_rms_norm, is_narrow_rms_norm, supports_fused_rms_norm
-from halo.model_loading.liger.cross_entropy import build_lce_forward
-from halo.model_loading.liger.family_specs import LigerFamilySpec
+from halo.model_loading.liger.cross_entropy import build_lce_forward, build_wrapper_lce_forward
+from halo.model_loading.liger.family_specs import WRAPPER_CAUSAL_LM_HEADS, LigerFamilySpec
 from halo.models.gradient_checkpointing import patch_layer_forward
 
 # Marks a class a role swap produced, so a second application (TRL re-applies after the load) is a no-op
 # instead of stacking subclasses.
 _PATCHED_MARKER = "_halo_liger_patched_role"
+_WRAPPER_LCE_MARKER = "_halo_wrapper_lce_head"
+_WRAPPER_HEAD_CLASS_NAMES = frozenset(class_name for _, class_name in WRAPPER_CAUSAL_LM_HEADS.values())
 
 # The resolved fused activation-and-multiply, latched per module at construction.
 _GLU_MUL_ATTR = "_halo_glu_mul"
@@ -236,6 +240,25 @@ def _fused_glu_mlp_class(original: type) -> type:
     return _rebrand(_FusedGluMLP, original, "glu_mlp")
 
 
+def _lce_forward_for_class(original: type, spec: LigerFamilySpec) -> Callable:
+    """Build ``lce_forward`` for ``original``, preserving vision-input parameters (``pixel_values``, etc.) on
+    multimodal ``*ForConditionalGeneration`` wrappers while never declaring ``output_router_logits``."""
+    forward = build_lce_forward(spec.router_aux_loss_in_head, spec.fp32_logits)
+    orig_params = inspect.signature(original.forward).parameters
+    if "pixel_values" not in orig_params:
+        return forward
+    sig = inspect.signature(forward)
+    base_params = list(sig.parameters.values())
+    existing = set(sig.parameters) | {"output_router_logits"}
+    extra = [
+        param.replace(kind=inspect.Parameter.KEYWORD_ONLY, default=None)
+        for name, param in orig_params.items()
+        if name not in existing and param.kind not in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)
+    ]
+    forward.__signature__ = sig.replace(parameters=[*base_params[:-1], *extra, base_params[-1]])
+    return forward
+
+
 def apply_fused_modules(module: ModuleType, spec: LigerFamilySpec, flags: dict) -> list[str]:
     """Swap every role the spec fills and the flags enable; idempotent, returns the roles patched."""
     patched: list[str] = []
@@ -264,12 +287,25 @@ def apply_fused_modules(module: ModuleType, spec: LigerFamilySpec, flags: dict) 
         patched.append("RoPE")
 
     if flags.get("fused_linear_cross_entropy") and spec.causal_lm:
-        lce_forward = build_lce_forward(spec.router_aux_loss_in_head, spec.fp32_logits)
         for name in spec.causal_lm:
-            patch_layer_forward(_named_class(module, name, spec), lce_forward)
+            original = _named_class(module, name, spec)
+            patch_layer_forward(original, _lce_forward_for_class(original, spec))
         patched.append(f"FusedLinearCrossEntropy({', '.join(spec.causal_lm)})")
 
     return patched
+
+
+def apply_wrapper_lce_head(wrapper_target: tuple[str, str], spec: LigerFamilySpec) -> str:
+    """Patch a composite wrapper's ``*ForConditionalGeneration.forward`` with :func:`build_wrapper_lce_forward`.
+    Idempotent."""
+    module_path, class_name = wrapper_target
+    module = importlib.import_module(module_path)
+    cls = _named_class(module, class_name, spec)
+    if not getattr(cls.forward, _WRAPPER_LCE_MARKER, False):
+        wrapper_forward = build_wrapper_lce_forward(cls.forward, spec.router_aux_loss_in_head, spec.fp32_logits)
+        setattr(wrapper_forward, _WRAPPER_LCE_MARKER, True)
+        patch_layer_forward(cls, wrapper_forward)
+    return f"FusedLinearCrossEntropy({class_name})"
 
 
 def _bind_forward(module: nn.Module, forward: Callable) -> None:
@@ -308,7 +344,15 @@ def apply_fused_modules_to_model(model, spec: LigerFamilySpec, flags: dict) -> N
             if fused_mul is not None:
                 setattr(module, _GLU_MUL_ATTR, fused_mul)
                 _bind_forward(module, _fused_glu_forward)
-    if flags.get("fused_linear_cross_entropy") and type(model).__name__ in spec.causal_lm:
+    if flags.get("fused_linear_cross_entropy"):
         # A bound method, not `_bind_forward`: the closure cannot be pickled by reference anyway, and
         # `_liger_fused_head_installed` detects the head by the function's module, which a partial hides.
-        model.forward = MethodType(build_lce_forward(spec.router_aux_loss_in_head, spec.fp32_logits), model)
+        model_cls_name = type(model).__name__
+        if model_cls_name in spec.causal_lm:
+            model.forward = MethodType(_lce_forward_for_class(type(model), spec), model)
+        elif model_cls_name in _WRAPPER_HEAD_CLASS_NAMES and not getattr(model.forward, _WRAPPER_LCE_MARKER, False):
+            wrapper_forward = build_wrapper_lce_forward(
+                type(model).forward, spec.router_aux_loss_in_head, spec.fp32_logits
+            )
+            setattr(wrapper_forward, _WRAPPER_LCE_MARKER, True)
+            model.forward = MethodType(wrapper_forward, model)
