@@ -179,7 +179,7 @@ def test_one_compile_serves_every_row_count():
 
 def test_padded_gather_reduce_matches_reference_and_zeroes_tail():
     """Fused wire-padded output (including pure-padding tiles and sparse sentinel-heavy top-6 routing) matches fp64
-    ``index_add_`` and unwraps zero-copy with exact zeros in ``[hidden:padded_hidden]``."""
+    ``index_add_`` and unwraps zero-copy with exact zeros in ``[hidden:padded_hidden]``, even on non-finite weights."""
     generator = torch.Generator(device="cuda").manual_seed(2688)
     for hidden, padded, top_k, fill in ((2688, 2816, 6, 0.22), (2048, 2304, 6, 0.25)):
         n_tokens = 257
@@ -199,29 +199,43 @@ def test_padded_gather_reduce_matches_reference_and_zeroes_tail():
         )
         assert max_abs_rel_err(out.detach(), ref_out) < 2e-2
 
-        tokens = torch.randn(
-            n_tokens, hidden, generator=generator, device="cuda", dtype=torch.bfloat16, requires_grad=True
+        # Non-finite weight must not poison the padding tail via 0.0 * NaN.
+        nan_weights = weights.detach().clone()
+        nan_weights[0] = float("nan")
+        nan_out = gather_reduce_rows(expert_out.detach(), inv_map, nan_weights, padded_hidden=padded)
+        nan_unwrapped = unwrap_padded_wire_tensor(nan_out, hidden, padded)
+        assert nan_unwrapped is not None and bool((nan_unwrapped[:, hidden:] == 0).all()), (
+            f"non-finite weight poisoned tail for {hidden}->{padded}"
         )
-        bwd_seen: list[torch.Tensor] = []
 
-        class _CaptureDispatchBwd(torch.autograd.Function):
+        # Route through a non-leaf autograd Function (mirroring DeepEPDispatchFunction): PyTorch's leaf
+        # AccumulateGrad clones/strips attrs on strided grads, whereas dispatch backward receives the tagged view.
+        bwd_seen: dict[str, bool] = {}
+
+        class _FakeDispatch(torch.autograd.Function):
             @staticmethod
             def forward(ctx, x):
                 return x.clone()
 
             @staticmethod
             def backward(ctx, grad_recv_x):
-                bwd_seen.append(grad_recv_x)
+                grad_unwrapped = unwrap_padded_wire_tensor(grad_recv_x, hidden, padded)
+                bwd_seen["zero_copy"] = (
+                    grad_unwrapped is not None and grad_unwrapped.data_ptr() == grad_recv_x.data_ptr()
+                )
+                bwd_seen["zero_tail"] = grad_unwrapped is not None and bool((grad_unwrapped[:, hidden:] == 0).all())
                 return grad_recv_x.clone()
 
-        recv_x = _CaptureDispatchBwd.apply(tokens)
+        tokens = torch.randn(
+            n_tokens, hidden, generator=generator, device="cuda", dtype=torch.bfloat16, requires_grad=True
+        )
+        recv_x = _FakeDispatch.apply(tokens)
         permuted = MoEGatherPermute.apply(recv_x, token_idx, inv_map, padded)
         grad_sorted = torch.randn_like(permuted)
         permuted.backward(grad_sorted)
-        assert len(bwd_seen) == 1
-        grad_unwrapped = unwrap_padded_wire_tensor(bwd_seen[0], hidden, padded)
-        assert grad_unwrapped is not None and grad_unwrapped.data_ptr() == bwd_seen[0].data_ptr()
-        assert bool((grad_unwrapped[:, hidden:] == 0).all()), f"non-zero bwd tail for {hidden}->{padded}"
+        assert bwd_seen == {"zero_copy": True, "zero_tail": True}, (
+            f"bwd unwrap failed for {hidden}->{padded}: {bwd_seen}"
+        )
         ref_grad = torch.zeros(n_tokens, hidden, dtype=torch.float64, device="cuda").index_add(
             0, token_idx, grad_sorted.double()
         )

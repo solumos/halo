@@ -67,7 +67,6 @@ def _gather_reduce_kernel(
                 if HAS_WEIGHT:
                     vals = vals * tl.load(weight_ptr + src_row).to(tl.float32)
                 acc += vals
-        # Keep the wire padding tail strictly 0 even if a non-finite weight multiplied a masked-out lane.
         acc = tl.where(col_mask, acc, 0.0)
     tl.store(out_ptr + row * out_cols + cols, acc, mask=out_mask)
 

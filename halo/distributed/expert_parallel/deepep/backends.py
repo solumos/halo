@@ -32,6 +32,7 @@ from halo.distributed.expert_parallel.deepep.settings import (
     DEEPEP_NUM_SMS,
     EP_CAPACITY_DEDUP,
 )
+from halo.env import env_flag
 from halo.kernels.moe_permute import unwrap_padded_wire_tensor
 from halo.log import warn_once
 from halo.runtime.consensus import rank_consensus
@@ -132,13 +133,23 @@ class _ElasticArena(_Arena):
     """A DeepEP V2 ``ElasticBuffer``: receive-side and grow-only, ``ep_size × tokens/rank × (2·hidden + 4·top_k)``;
     shared only under the capacity dedup, which fixes one capacity for the whole forward."""
 
-    def __init__(self, group, key: tuple, padded_hidden: int, num_topk: int, num_qps: int, deterministic: bool):
+    def __init__(
+        self,
+        group,
+        key: tuple,
+        padded_hidden: int,
+        num_topk: int,
+        num_qps: int,
+        deterministic: bool,
+        prefer_overlap_with_compute: bool = False,
+    ):
         super().__init__(group, key)
         self.padded_hidden = padded_hidden
         self.num_topk = num_topk
         self.num_qps = num_qps
         # DeepEP's deterministic mode places each received token by prefix sums, not an atomic claim.
         self.deterministic = deterministic
+        self.prefer_overlap_with_compute = prefer_overlap_with_compute
         self.capacity = 0
         # A grow retires the old buffer rather than freeing it: an in-flight microbatch's backward may still name
         # it until the optimizer step's backwards are done, where the trainer frees it (free_retired_ep_buffers).
@@ -171,6 +182,9 @@ class _ElasticArena(_Arena):
             # Dispatch asserts `num_qps <= num_allocated_qps`; 0 keeps DeepEP's automatic sizing.
             num_allocated_qps=self.num_qps,
             num_gpu_timeout_secs=DEEPEP_GPU_TIMEOUT_S,
+            # Intra-node synchronous dispatch/combine starves when SMs are reserved for compute overlap; keep
+            # overlap enabled across NVLink domains (RDMA/Gin) or when the shared-expert side stream is on.
+            prefer_overlap_with_compute=self.prefer_overlap_with_compute,
         )
         self.capacity = needed
         return True
@@ -293,7 +307,10 @@ class _ElasticBackend(DeepEPBackend):
 
         # A changed top-k reshapes the wire and a changed mode (a forward ahead of Trainer.__init__)
         # rebuilds the buffer, so this layer moves to the arena for the new kind.
-        mode_changed = self._arena is not None and self._arena.deterministic != deterministic
+        prefer_overlap = d.spans_domains or env_flag("HALO_EP_SHARED_OVERLAP")
+        mode_changed = self._arena is not None and (
+            self._arena.deterministic != deterministic or self._arena.prefer_overlap_with_compute != prefer_overlap
+        )
         new_kind = num_topk != self._num_topk or mode_changed
         if self.buffer is not None and needed <= self._arena.capacity and not new_kind:
             return
@@ -304,7 +321,7 @@ class _ElasticBackend(DeepEPBackend):
             self._arena = None
         if self._arena is None:
             self._arena = _ElasticArena.acquire(
-                d.dispatch_group, self._padded_hidden, num_topk, DEEPEP_NUM_QPS, deterministic
+                d.dispatch_group, self._padded_hidden, num_topk, DEEPEP_NUM_QPS, deterministic, prefer_overlap
             )
         # A shared arena already holding `needed` is reused as it is; only a build or grow takes headroom.
         target = needed
@@ -376,6 +393,8 @@ class _ElasticBackend(DeepEPBackend):
             num_max_tokens_per_rank=self._arena.capacity,
             num_sms=self._resolved_num_sms,
             num_qps=DEEPEP_NUM_QPS,
+            # Routing emits a fresh topk_idx per call and nothing mutates it after dispatch.
+            do_handle_copy=False,
         )
         recv_counts = tuple(handle.num_recv_tokens_per_expert_list)
         return self._slice(recv_x), recv_topk_idx, recv_topk_weights, handle, recv_counts
@@ -390,9 +409,9 @@ class _ElasticBackend(DeepEPBackend):
         return self._slice(grad_x), grad_w
 
     def combine_forward(self, x, topk_weights, handle):
-        combined_x, _, _ = self.buffer.combine(
-            self._pad(x), handle=handle, topk_weights=topk_weights, num_qps=DEEPEP_NUM_QPS
-        )
+        # MoEWeightedUnpermute already applied routing weights and combine_forward discards the returned
+        # combined_topk_weights; passing None skips reducing and writing an unused [T, top_k] fp32 tensor.
+        combined_x, _, _ = self.buffer.combine(self._pad(x), handle=handle, topk_weights=None, num_qps=DEEPEP_NUM_QPS)
         return self._slice(combined_x)
 
     def combine_backward(self, grad_combined_x, handle):
@@ -506,7 +525,7 @@ class _LegacyBackend(DeepEPBackend):
         return grad_x, grad_w
 
     def combine_forward(self, x, topk_weights, handle):
-        combined_x, _, _ = self.buffer.combine(x.contiguous(), handle=handle, topk_weights=topk_weights)
+        combined_x, _, _ = self.buffer.combine(x.contiguous(), handle=handle, topk_weights=None)
         return combined_x
 
     def combine_backward(self, grad_combined_x, handle):

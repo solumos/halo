@@ -29,7 +29,7 @@ logger = logging.getLogger(__name__)
 _WARMUP_TOKENS = 16
 
 
-def _wire_padded_hidden(layer, hidden: int) -> int | None:
+def _wire_padded_hidden(layer: object, hidden: int) -> int | None:
     """Padded DeepEP wire width when larger than ``hidden`` and fused wire padding is enabled, else ``None``."""
     dispatcher = getattr(layer, "dispatcher", None)
     if dispatcher is None or not uses_ep_fused_wire_pad():

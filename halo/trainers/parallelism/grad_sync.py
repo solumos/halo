@@ -2,6 +2,7 @@
 the step-pre-hooks that run them on a step that missed the clip."""
 
 import logging
+from collections import defaultdict
 from collections.abc import Callable
 
 import torch
@@ -56,6 +57,25 @@ def claim_optimizer_step(trainer, marker_attr: str) -> bool:
         return False
     setattr(trainer, marker_attr, (state, state.global_step))
     return True
+
+
+def _scale_grads_in_place(grads: list[torch.Tensor], divisor: int) -> None:
+    """Scale ``grads`` by ``1 / divisor`` in place, batching same-(device, dtype) tensors via ``_foreach_mul_`` so
+    multi-tensor launches match CUDA's reciprocal-multiply ``div_`` rounding without per-tensor kernel churn."""
+    if not grads or divisor == 1:
+        return
+    if len(grads) == 1:
+        grads[0].div_(divisor)
+        return
+    inv = 1.0 / divisor
+    by_bucket: dict[tuple[torch.device, torch.dtype], list[torch.Tensor]] = defaultdict(list)
+    for grad in grads:
+        by_bucket[(grad.device, grad.dtype)].append(grad)
+    for bucket in by_bucket.values():
+        if len(bucket) == 1:
+            bucket[0].div_(divisor)
+        else:
+            torch._foreach_mul_(bucket, inv)
 
 
 class GradientSyncMixin:
@@ -179,11 +199,9 @@ class GradientSyncMixin:
 
         if not ep_cfg.sweep_reduces_across_replicas:
             # One EP group: the combine already summed every rank's tokens, so the experts take only the divide, with
-            # no collective. Multiply by the reciprocal via _foreach_mul_ to fuse the per-bank passes into one
-            # multi-tensor launch while keeping per-tensor div_'s reciprocal rounding (unlike _foreach_div_).
-            expert_grads = [param.grad for param in expert_params if param.grad is not None]
-            if expert_grads:
-                torch._foreach_mul_(expert_grads, 1.0 / expert_divisor)
+            # no collective. Batched reciprocal multiply matches CUDA's per-tensor div_ rounding while collapsing
+            # per-expert kernels into one multi-tensor launch per (device, dtype).
+            _scale_grads_in_place([p.grad for p in expert_params if p.grad is not None], expert_divisor)
             if getattr(self, "_bucketed_ep_router_sync", False):
                 # Same SUM + /stage_world_size as router_grad_hook, coalesced into bucketed collectives.
                 router_params = self._dp_averaged_ep_params()
@@ -206,9 +224,7 @@ class GradientSyncMixin:
         else:
             # R==1: the combine already summed every replica, so only the storage-dtype divide remains,
             # and with no collective an expert this rank never touched keeps grad None.
-            expert_grads = [p.grad for p in expert_params if p.grad is not None]
-            if expert_grads:
-                torch._foreach_div_(expert_grads, expert_divisor)
+            _scale_grads_in_place([p.grad for p in expert_params if p.grad is not None], expert_divisor)
         # DP-scope AVG, not data_parallel_size: the per-rank loss is mean-normalized.
         world_grads = [p.grad for p in agree_grad_presence(world_params, ep_cfg.dp_scope_group)]
         reduce_grads_bucketed(world_grads, op=dist.ReduceOp.AVG, group=ep_cfg.dp_scope_group, fp32=fp32)

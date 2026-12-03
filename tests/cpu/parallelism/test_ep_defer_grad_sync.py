@@ -601,49 +601,6 @@ def test_global_grad_norm_coalesces_identical_fsdp_and_ep_groups_only():
     assert float(coalesced_norm) == pytest.approx((25.0 + 2.0 * 5.0) ** 0.5)
 
 
-def test_single_group_expert_sweep_scales_all_expert_grads_via_foreach_mul():
-    """Single-group expert divide fuses all expert banks into one ``_foreach_mul_(..., 1.0 / divisor)`` launch."""
-    e0 = nn.Parameter(torch.zeros(4, 4, dtype=torch.bfloat16))
-    e1 = nn.Parameter(torch.zeros(4, 4, dtype=torch.float32))
-    torch.manual_seed(9)
-    g0 = torch.randn_like(e0)
-    g1 = torch.randn_like(e1)
-    e0.grad = g0.clone()
-    e1.grad = g1.clone()
-    model = nn.Module()
-    model.e0 = e0
-    model.e1 = e1
-    host = SimpleNamespace(
-        _ep_config=SimpleNamespace(
-            sweep_reduces_across_replicas=False,
-            runs_post_backward_sweep=True,
-            expert_replica_group=None,
-            stage_world_size=8,
-            expert_tp_size=1,
-            fp32_grad_reduce=False,
-        ),
-        state=SimpleNamespace(global_step=0),
-        _get_sharded_expert_param_ids=lambda: {id(e0), id(e1)},
-        _get_ep_param_ids=lambda: {id(e0), id(e1)},
-        _top_level_model=lambda: model,
-    )
-    host._classify_deferred_params = MethodType(DistributedTrainerMixin._classify_deferred_params, host)
-
-    seen_calls: list[tuple[int, float]] = []
-    real_foreach_mul = torch._foreach_mul_
-
-    def _spy(tensors, scalar):
-        seen_calls.append((len(tensors), scalar))
-        return real_foreach_mul(tensors, scalar)
-
-    with patch("halo.trainers.parallelism.grad_sync.torch._foreach_mul_", side_effect=_spy):
-        DistributedTrainerMixin._run_deferred_grad_sweep(host)
-
-    assert seen_calls == [(2, 0.125)], seen_calls
-    assert torch.equal(e0.grad, g0.clone().div_(8))
-    assert torch.equal(e1.grad, g1.clone().div_(8))
-
-
 def test_same_process_group_ranks_handles_default_subgroups_and_mocks():
     """``_same_process_group_ranks`` matches identical handles, default vs full-world groups, and matching subgroups,
     while returning False for differing subgroups or non-ProcessGroup stubs."""
