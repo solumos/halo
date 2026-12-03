@@ -449,6 +449,39 @@ def test_persistent_cache_admits_after_warmup_pins_prefix_and_invalidates_on_mut
         assert not frozen_bank._persistent_cache
         assert not frozen_bank._persistent_cache_bytes
         assert not frozen_bank._bank_step_state
+        assert not frozen_bank._bank_registered_bytes
+    finally:
+        clear_persistent_bank_cache()
+
+
+def test_persistent_budget_gates_low_coverage_and_allows_high_coverage(monkeypatch):
+    """When spare VRAM covers under 25% of registered frozen banks, persistent budget resolves to 0 so tight-VRAM GPUs
+    keep headroom free; once spare VRAM reaches >=25%, the full budget is returned."""
+    clear_persistent_bank_cache()
+    try:
+        gib = 1 << 30
+        dev = torch.device("cuda:0")
+        total_banks_bytes = 300 * gib  # ~Inkling-2-Small EP4 (96 dequantized banks)
+        for i in range(4):
+            key = (0, i + 1, i + 101, 0, "nvfp4", (96, 4608, 2304), torch.bfloat16)
+            frozen_bank._bank_registered_bytes[key] = total_banks_bytes // 4
+
+        # Tight 141 GiB H200: 15 GiB spare (< 25% of 300 GiB = 75 GiB) -> gated to 0.
+        monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _d: (25 * gib, 141 * gib))
+        monkeypatch.setattr(torch.cuda, "memory_reserved", lambda _d: 116 * gib)
+        monkeypatch.setattr(torch.cuda, "max_memory_reserved", lambda _d: 116 * gib)
+        budget, headroom = frozen_bank._resolve_persistent_budget(dev)
+        assert headroom == int(141 * gib * frozen_bank._PERSISTENT_CACHE_HEADROOM_FRACTION)
+        assert budget == 0
+
+        # Spacious 288 GiB B300: ~149 GiB spare (>= 25% of 300 GiB) -> full budget admitted.
+        frozen_bank._persistent_device_budget.clear()
+        monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _d: (172 * gib, 288 * gib))
+        monkeypatch.setattr(torch.cuda, "memory_reserved", lambda _d: 116 * gib)
+        monkeypatch.setattr(torch.cuda, "max_memory_reserved", lambda _d: 116 * gib)
+        budget_b300, headroom_b300 = frozen_bank._resolve_persistent_budget(dev)
+        assert budget_b300 == 288 * gib - 116 * gib - headroom_b300
+        assert budget_b300 >= int(total_banks_bytes * frozen_bank._PERSISTENT_CACHE_MIN_COVERAGE)
     finally:
         clear_persistent_bank_cache()
 

@@ -279,6 +279,39 @@ def check_persistent_cache() -> None:
     log(f"  [persistent_cache] CUDA multi-step GC dequant schedule: {schedule} (bit-identical fwd + bwd)")
 
 
+def check_dead_expert_skip() -> None:
+    """Passing ``offs`` with empty experts (including expert 0) matches dense ``F.grouped_mm`` bit-for-bit in
+    forward and backward across both NVFP4 and MXFP8 without compiling an extra binary."""
+    clear_persistent_bank_cache()
+    generator = torch.Generator(device=DEV).manual_seed(37)
+    n, k = 512, 512
+    counts = (0, 48, 0, 32, 0, 16)
+    offs = torch.tensor(counts, dtype=torch.int32, device=DEV).cumsum(0)
+    total_tokens = sum(counts)
+    x = (torch.randn((total_tokens, k), device=DEV, generator=generator) * 0.25).to(torch.bfloat16)
+    dy = (torch.randn((total_tokens, n), device=DEV, generator=generator) * 0.25).to(torch.bfloat16)
+
+    for quant_format in ("nvfp4", "mxfp8"):
+        bank = _finite_bank(quant_format, len(counts), n, k, generator)
+        weight_full = bank.dequantize_linear().transpose(1, 2)
+        x_ref = x.clone().requires_grad_(True)
+        out_ref = F.grouped_mm(x_ref, weight_full, offs=offs)
+        out_ref.backward(dy)
+
+        # Warm on one expert with offs=None, then verify offs!=None adds zero binaries.
+        warm_fused_dequant_kernels([bank])
+        before = _compiled_binaries()
+        x_got = x.clone().requires_grad_(True)
+        out_got = frozen_bank_grouped_mm(x_got, bank, offs=offs)
+        out_got.backward(dy)
+        after = _compiled_binaries()
+        assert after == before, f"{quant_format}: offs!=None compiled {after - before} extra binaries"
+        torch.testing.assert_close(out_got, out_ref, rtol=0, atol=0)
+        torch.testing.assert_close(x_got.grad, x_ref.grad, rtol=0, atol=0)
+    clear_persistent_bank_cache()
+    log("  [dead_expert_skip] NVFP4 & MXFP8 with empty experts (incl. e=0): bitwise exact fwd+bwd, 0 extra binaries")
+
+
 @gpu_test_main(exact_world_size=1, prefix="frozen_bank_fused_dequant", partial_state=False)
 def run(ctx) -> dict:
     checks: dict[str, bool] = {}
@@ -288,6 +321,7 @@ def run(ctx) -> dict:
     record_check(checks, "speed", check_speed)
     record_check(checks, "recompute_reuse", check_recompute_reuse)
     record_check(checks, "persistent_cache", check_persistent_cache)
+    record_check(checks, "dead_expert_skip", check_dead_expert_skip)
     return {"checks": checks}
 
 

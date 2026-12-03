@@ -41,6 +41,9 @@ _MAX_RECOMPUTE_CACHE_ENTRIES = 2
 _PERSISTENT_CACHE_MIN_COMPLETED_STEPS = 2
 _PERSISTENT_CACHE_MIN_HEADROOM_BYTES = 8 << 30
 _PERSISTENT_CACHE_HEADROOM_FRACTION = 0.08
+# Only pin persistent dequantized banks when spare VRAM covers at least 25% of registered banks on the device;
+# otherwise keep VRAM free for longer sequences and larger batches rather than trading GiB for a tiny hit rate.
+_PERSISTENT_CACHE_MIN_COVERAGE = 0.25
 _PERSISTENT_CACHE_EVICT_RATIO = 0.75
 _PERSISTENT_MEM_POLL_INTERVAL = 64
 
@@ -65,6 +68,7 @@ _persistent_device_headroom: dict[int, int] = {}
 _persistent_device_poll_count: dict[int, int] = {}
 # Maps key -> (data_id, completed_backward_steps, awaiting_backward).
 _bank_step_state: dict[_PersistentKey, tuple[int, int, bool]] = {}
+_bank_registered_bytes: dict[_PersistentKey, int] = {}
 _bank_step_finalizers: dict[_PersistentKey, weakref.finalize] = {}
 
 _PersistentKey = tuple[int, int, int, int, QuantFormat, tuple[int, ...], torch.dtype]
@@ -119,13 +123,21 @@ class FrozenExpertBank:
     def in_features(self) -> int:
         return self.data.shape[2] * (2 if self.quant_format == "nvfp4" else 1)
 
-    def dequantize_linear(self, start: int = 0, end: int | None = None) -> torch.Tensor:
-        """Experts ``[start, end)`` as bf16 ``[E, N, K]``."""
+    def dequantize_linear(
+        self, start: int = 0, end: int | None = None, *, offs: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        """Experts ``[start, end)`` as bf16 ``[E, N, K]``; when ``offs`` is passed on the full bank, empty experts are
+        skipped on GPU without a host sync."""
         end = self.num_experts if end is None else end
         # One fused kernel on CUDA, bit-identical to the eager path below.
         if supports_fused_dequant(self.data, self.in_features):
             with torch.profiler.record_function(f"frozen_bank.dequantize_fused[{self.quant_format}]"):
                 global_scale = None if self.global_scale is None else self.global_scale[start:end]
+                full_bank = start == 0 and end == self.num_experts
+                if full_bank and offs is not None:
+                    return dequantize_bank_triton(
+                        self.data[start:end], self.scales[start:end], global_scale, self.quant_format, offs=offs
+                    )
                 return dequantize_bank_triton(
                     self.data[start:end], self.scales[start:end], global_scale, self.quant_format
                 )
@@ -303,6 +315,7 @@ def _finalize_bank_step_state(key: _PersistentKey, expected_data_id: int) -> Non
         current = _bank_step_state.get(key)
         if current is not None and current[0] == expected_data_id:
             _bank_step_state.pop(key, None)
+            _bank_registered_bytes.pop(key, None)
             _bank_step_finalizers.pop(key, None)
 
 
@@ -331,6 +344,9 @@ def _resolve_persistent_budget(device: torch.device) -> tuple[int, int]:
     headroom = max(_PERSISTENT_CACHE_MIN_HEADROOM_BYTES, int(usable_total * _PERSISTENT_CACHE_HEADROOM_FRACTION))
     peak = max(_persistent_device_peak_reserved.get(dev, 0), torch.cuda.max_memory_reserved(device), reserved)
     budget = max(0, usable_total - peak - headroom)
+    total_bank_bytes = sum(nbytes for k, nbytes in _bank_registered_bytes.items() if k[0] == dev)
+    if total_bank_bytes > 0 and budget < int(total_bank_bytes * _PERSISTENT_CACHE_MIN_COVERAGE):
+        budget = 0
     _persistent_device_usable_total[dev] = usable_total
     _persistent_device_headroom[dev] = headroom
     _persistent_device_budget[dev] = budget
@@ -411,6 +427,23 @@ def _lookup_persistent_weight(bank: FrozenExpertBank, out_dtype: torch.dtype) ->
         return None
 
 
+def _may_persist_bank(bank: FrozenExpertBank, out_dtype: torch.dtype) -> bool:
+    """Whether ``bank`` has completed warmup and could be admitted to the persistent cache on this forward pass."""
+    if not _uses_persistent_bank_cache():
+        return False
+    key = _persistent_cache_key(bank, out_dtype)
+    dev = _device_key(bank.data.device)
+    nbytes = bank.num_experts * bank.out_features * bank.in_features * out_dtype.itemsize
+    with _persistent_cache_lock:
+        prev = _bank_step_state.get(key)
+        if prev is None or prev[0] != id(bank.data) or prev[1] < _PERSISTENT_CACHE_MIN_COMPLETED_STEPS:
+            return False
+        if key in _persistent_cache:
+            return False
+        budget, _ = _resolve_persistent_budget(bank.data.device)
+        return _persistent_cache_bytes.get(dev, 0) + nbytes <= budget
+
+
 def _maybe_store_persistent_weight(bank: FrozenExpertBank, weight: torch.Tensor, out_dtype: torch.dtype) -> None:
     """Pin ``weight`` in the persistent bank cache once two full training steps have completed and budget allows."""
     if not _uses_persistent_bank_cache():
@@ -427,9 +460,11 @@ def _maybe_store_persistent_weight(bank: FrozenExpertBank, weight: torch.Tensor,
                 old_fin.detach()
             completed = 0
             _bank_step_state[key] = (data_id, completed, True)
+            _bank_registered_bytes[key] = nbytes
             _bank_step_finalizers[key] = weakref.finalize(bank.data, _finalize_bank_step_state, key, data_id)
         else:
             completed = prev[1]
+            _bank_registered_bytes[key] = nbytes
             if not prev[2]:
                 _bank_step_state[key] = (data_id, completed, True)
         if completed < _PERSISTENT_CACHE_MIN_COMPLETED_STEPS or key in _persistent_cache:
@@ -472,6 +507,7 @@ def clear_persistent_bank_cache() -> None:
         _persistent_device_headroom.clear()
         _persistent_device_poll_count.clear()
         _bank_step_state.clear()
+        _bank_registered_bytes.clear()
         _bank_step_finalizers.clear()
     if _current_graph_task_id() == -1:
         with _recompute_cache_lock:
@@ -489,7 +525,10 @@ class _FrozenBankGroupedMM(Function):
         weight = _lookup_persistent_weight(bank, mat_a.dtype)
         from_persistent = weight is not None
         if weight is None:
-            weight = bank.dequantize_linear().to(mat_a.dtype).transpose(1, 2)
+            can_persist = not in_backward and _may_persist_bank(bank, mat_a.dtype)
+            dequant_offs = None if (can_persist or offs is None or not bank.data.is_cuda) else offs
+            raw = bank.dequantize_linear(offs=dequant_offs) if dequant_offs is not None else bank.dequantize_linear()
+            weight = raw.to(mat_a.dtype).transpose(1, 2)
             if not in_backward:
                 _maybe_store_persistent_weight(bank, weight, mat_a.dtype)
         # During checkpoint recompute inside backward, this layer's backward runs next: hold the weight in a bounded
@@ -511,7 +550,13 @@ class _FrozenBankGroupedMM(Function):
             if recompute_weight is not None:
                 weight = recompute_weight.to(grad_output.dtype)
             else:
-                weight = ctx.bank.dequantize_linear().to(grad_output.dtype).transpose(1, 2)
+                dequant_offs = offs if (offs is not None and ctx.bank.data.is_cuda) else None
+                raw = (
+                    ctx.bank.dequantize_linear(offs=dequant_offs)
+                    if dequant_offs is not None
+                    else ctx.bank.dequantize_linear()
+                )
+                weight = raw.to(grad_output.dtype).transpose(1, 2)
         grad_a, _ = grouped_mm_grads(None, weight, grad_output, offs, needs_a=True, needs_b=False)
         return grad_a, None, None
 
