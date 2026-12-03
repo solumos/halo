@@ -28,11 +28,11 @@ def _decode_e2m1(code):
     return bits.to(tl.float32, bitcast=True)
 
 
-# One binary per ``K``: a one-expert slice hands in a 1-row count or pointers off 16-byte alignment, and
-# neither compiles another.
+# One binary per ``K``: K is a multiple of 256 so ``data_ptr`` and ``scales_ptr`` stay 16-byte aligned for every
+# slice (enabling 128-bit vectorized loads), while ``rows_per_expert``, ``global_ptr``, and ``offs_ptr`` may vary.
 @triton.jit(
     do_not_specialize=["rows_per_expert", "has_offs"],
-    do_not_specialize_on_alignment=["data_ptr", "scales_ptr", "global_ptr", "offs_ptr"],
+    do_not_specialize_on_alignment=["global_ptr", "offs_ptr"],
 )
 def _nvfp4_bank_kernel(
     data_ptr,
@@ -65,7 +65,9 @@ def _nvfp4_bank_kernel(
         mask=row_mask[:, None],
         other=0,
     ).to(tl.int32)
-    elements = tl.reshape(tl.join(_decode_e2m1(packed & 0x0F), _decode_e2m1(packed >> 4)), [BLOCK_M, BLOCK_K // 16, 16])
+    elements = tl.reshape(
+        tl.join(_decode_e2m1(packed & 0x0F), _decode_e2m1(packed >> 4)), [BLOCK_M, BLOCK_K // 16, 16]
+    )
 
     scale_cols = col0 // 16 + tl.arange(0, BLOCK_K // 16)
     scales = tl.load(
@@ -80,10 +82,11 @@ def _nvfp4_bank_kernel(
     tl.store(out_ptr + rows[:, None] * K + out_cols[None, :], out.to(tl.bfloat16), mask=row_mask[:, None])
 
 
-# A one-expert slice's scales start at a multiple of 8 bytes, off 16-byte alignment at an odd row count.
+# ``data_ptr`` stays 16-byte aligned (K % 256 == 0); a one-expert slice's scales start at a multiple of 8 bytes,
+# off 16-byte alignment at an odd row count.
 @triton.jit(
     do_not_specialize=["rows_per_expert", "has_offs"],
-    do_not_specialize_on_alignment=["data_ptr", "scales_ptr", "offs_ptr"],
+    do_not_specialize_on_alignment=["scales_ptr", "offs_ptr"],
 )
 def _mxfp8_bank_kernel(
     data_ptr,
@@ -144,7 +147,7 @@ def dequantize_bank_triton(
 ) -> torch.Tensor:
     """bf16 ``[E, N, K]`` of a bank's contiguous CUDA ``data`` (``[E, N, K/2]`` nibbles or ``[E, N, K]`` e4m3) and
     ``scales`` (one per block along ``K``); NVFP4 takes its per-expert ``global_scale`` ``[E]``. When int32 cumulative
-    token counts ``offs`` ``[E]`` are supplied, experts with zero routed rows are skipped on GPU without a host sync."""
+    token counts ``offs`` ``[E]`` are supplied, empty experts are skipped on GPU without a host sync."""
     if quant_format not in ("nvfp4", "mxfp8"):
         raise ValueError(f"the fused dequant takes nvfp4 or mxfp8, got {quant_format!r}")
     num_experts, rows_per_expert = data.shape[:2]
