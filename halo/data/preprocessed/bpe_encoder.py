@@ -19,6 +19,9 @@ from typing import Any
 
 import numpy as np
 import pyarrow as pa
+from tokenizers import Tokenizer as RustTokenizer
+
+from halo.hardware import available_cpu_count
 
 logger = logging.getLogger(__name__)
 
@@ -111,8 +114,12 @@ def _configure_signatures(lib: ctypes.CDLL) -> None:
         ctypes.c_void_p,
         c_i32_p,
         ctypes.c_int32,
+        ctypes.c_int32,
     ]
     lib.bpe_model_create.restype = ctypes.c_void_p
+
+    lib.bpe_model_vocab_size.argtypes = [ctypes.c_void_p]
+    lib.bpe_model_vocab_size.restype = ctypes.c_int32
 
     lib.bpe_model_free.argtypes = [ctypes.c_void_p]
     lib.bpe_model_free.restype = None
@@ -204,7 +211,18 @@ def _load_native_library() -> ctypes.CDLL | None:
         if not os.path.isfile(so_path):
             tmp_path = f"{so_path}.{os.getpid()}.tmp.so"
             # -O1 compiles ~2.6x faster than -O3 on cold runs while keeping table-driven BPE encoding near peak speed.
-            cmd = [compiler, "-std=c99", "-O1", "-pipe", "-shared", "-fPIC", str(_C_SOURCE_PATH), "-o", tmp_path]
+            cmd = [
+                compiler,
+                "-std=c99",
+                "-O1",
+                "-pipe",
+                "-pthread",
+                "-shared",
+                "-fPIC",
+                str(_C_SOURCE_PATH),
+                "-o",
+                tmp_path,
+            ]
             result = subprocess.run(cmd, capture_output=True, text=True, check=False)
             if result.returncode != 0:
                 logger.debug("Skipping native BPE encoder (compiler failed: %s)", result.stderr.strip())
@@ -334,6 +352,11 @@ class NativeBpeEncoder:
         self._lib = lib
         self._model_ptr = model_ptr
         self._owner_pid = os.getpid()
+        self._vocab_size = int(lib.bpe_model_vocab_size(model_ptr))
+
+    @property
+    def vocab_size(self) -> int:
+        return self._vocab_size
 
     def close(self) -> None:
         if self._model_ptr and os.getpid() == self._owner_pid:
@@ -556,31 +579,10 @@ def pack_bfd_list_array(
         lib.bpe_packed_result_free(res_ptr)
 
 
-def build_native_bpe_encoder(backend: Any) -> NativeBpeEncoder | None:
-    """Build a :class:`NativeBpeEncoder` for ``backend`` when structurally supported, else ``None``."""
-    if backend is None:
-        return None
-
-    if _native_lib is None:
-        # Overlap first-time C compilation with Rust backend JSON serialization on cold launches.
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            lib_future = pool.submit(_load_native_library)
-            try:
-                raw_json = backend.to_str().encode("utf-8")
-            except Exception:
-                return None
-            lib = lib_future.result()
-        if lib is None:
-            return None
-    else:
-        lib = _load_native_library()
-        if lib is None:
-            return None
-        try:
-            raw_json = backend.to_str().encode("utf-8")
-        except Exception:
-            return None
-
+def _parse_json_metadata(
+    lib: ctypes.CDLL, raw_json: bytes
+) -> tuple[np.ndarray, int, int, int, int, dict[str, Any]] | None:
+    """Locate ``vocab``/``merges`` spans in C and parse the tiny stripped JSON metadata."""
     raw_arr = np.frombuffer(raw_json, dtype=np.uint8)
     base_addr = int(raw_arr.ctypes.data)
 
@@ -601,7 +603,20 @@ def build_native_bpe_encoder(backend: Any) -> NativeBpeEncoder | None:
         meta = json.loads(_strip_large_fields(raw_json, v0.value, v1.value, m0.value, m1.value))
     except (ValueError, UnicodeDecodeError):
         return None
+    return raw_arr, v0.value, v1.value, m0.value, m1.value, meta
 
+
+def _build_from_parsed(
+    lib: ctypes.CDLL,
+    raw_arr: np.ndarray,
+    v0: int,
+    v1: int,
+    m0: int,
+    m1: int,
+    meta: dict[str, Any],
+    num_threads: int,
+) -> NativeBpeEncoder | None:
+    """Construct :class:`NativeBpeEncoder` from already-located JSON spans and parsed metadata."""
     spec = _detect_spec(meta)
     if spec is None:
         return None
@@ -616,18 +631,309 @@ def build_native_bpe_encoder(backend: Any) -> NativeBpeEncoder | None:
     added_blob = b"".join(added_bytes)
     added_arr = np.frombuffer(added_blob, dtype=np.uint8)
     added_addr = int(added_arr.ctypes.data) if len(added_arr) > 0 else 0
+    base_addr = int(raw_arr.ctypes.data)
 
     model_ptr = lib.bpe_model_create(
-        base_addr + v0.value,
-        v1.value - v0.value,
-        base_addr + m0.value,
-        m1.value - m0.value,
+        base_addr + v0,
+        v1 - v0,
+        base_addr + m0,
+        m1 - m0,
         regex_mode,
         1 if ignore_merges else 0,
         added_addr,
         added_offsets.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
         len(added_bytes),
+        num_threads,
     )
     if not model_ptr:
         return None
     return NativeBpeEncoder(lib, int(model_ptr))
+
+
+def _backend_matches_disk_meta(backend: Any, meta: dict[str, Any]) -> bool:
+    """Verify an in-memory Rust ``tokenizers.Tokenizer`` has not diverged from disk ``tokenizer.json`` metadata."""
+    try:
+        disk_added = meta.get("added_tokens") or []
+        mem_added = backend.get_added_tokens_decoder()
+        if len(mem_added) != len(disk_added):
+            return False
+        for entry in disk_added:
+            tid = entry.get("id")
+            tok = mem_added.get(tid)
+            if tok is None or tok.content != entry.get("content"):
+                return False
+        disk_norm = meta.get("normalizer")
+        if (disk_norm is None) != (backend.normalizer is None):
+            return False
+        return True
+    except Exception:
+        return False
+
+
+def build_native_bpe_encoder_from_json(
+    raw_json: bytes, *, num_threads: int | None = None
+) -> tuple[NativeBpeEncoder, dict[str, Any]] | None:
+    """Build a :class:`NativeBpeEncoder` directly from raw ``tokenizer.json`` bytes and return ``(encoder, meta)``."""
+    lib = _load_native_library()
+    if lib is None:
+        return None
+    parsed = _parse_json_metadata(lib, raw_json)
+    if parsed is None:
+        return None
+    raw_arr, v0, v1, m0, m1, meta = parsed
+    threads = num_threads if num_threads is not None else max(1, min(16, available_cpu_count()))
+    encoder = _build_from_parsed(lib, raw_arr, v0, v1, m0, m1, meta, threads)
+    if encoder is None:
+        return None
+    return encoder, meta
+
+
+def build_native_bpe_encoder(
+    backend: Any, *, tokenizer_file: str | None = None, num_threads: int | None = None
+) -> NativeBpeEncoder | None:
+    """Build a :class:`NativeBpeEncoder` for ``backend`` when structurally supported, else ``None``."""
+    if backend is None:
+        return None
+
+    threads = num_threads if num_threads is not None else max(1, min(16, available_cpu_count()))
+
+    # Fast path: read unmodified local tokenizer.json directly to avoid Rust->JSON serialization.
+    if tokenizer_file and os.path.isfile(tokenizer_file):
+        if _native_lib is None:
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                lib_future = pool.submit(_load_native_library)
+                try:
+                    disk_json = Path(tokenizer_file).read_bytes()
+                except OSError:
+                    disk_json = b""
+                lib = lib_future.result()
+        else:
+            lib = _load_native_library()
+            try:
+                disk_json = Path(tokenizer_file).read_bytes()
+            except OSError:
+                disk_json = b""
+        if lib is None:
+            return None
+        if disk_json:
+            parsed = _parse_json_metadata(lib, disk_json)
+            if parsed is not None and _backend_matches_disk_meta(backend, parsed[5]):
+                raw_arr, v0, v1, m0, m1, meta = parsed
+                encoder = _build_from_parsed(lib, raw_arr, v0, v1, m0, m1, meta, threads)
+                if encoder is not None:
+                    try:
+                        if encoder.vocab_size == backend.get_vocab_size(with_added_tokens=True):
+                            return encoder
+                    except Exception:
+                        pass
+                    encoder.close()
+        try:
+            raw_json = backend.to_str().encode("utf-8")
+        except Exception:
+            return None
+    elif _native_lib is None:
+        # Overlap first-time C compilation with Rust backend JSON serialization on cold launches.
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            lib_future = pool.submit(_load_native_library)
+            try:
+                raw_json = backend.to_str().encode("utf-8")
+            except Exception:
+                return None
+            lib = lib_future.result()
+        if lib is None:
+            return None
+    else:
+        lib = _load_native_library()
+        if lib is None:
+            return None
+        try:
+            raw_json = backend.to_str().encode("utf-8")
+        except Exception:
+            return None
+
+    parsed = _parse_json_metadata(lib, raw_json)
+    if parsed is None:
+        return None
+    raw_arr, v0, v1, m0, m1, meta = parsed
+    return _build_from_parsed(lib, raw_arr, v0, v1, m0, m1, meta, threads)
+
+
+def _extract_token_str(value: Any) -> str | None:
+    if isinstance(value, str) and value:
+        return value
+    if isinstance(value, dict):
+        content = value.get("content")
+        if isinstance(content, str) and content:
+            return content
+    return None
+
+
+class _LazyRustBackend:
+    """Thread-safe lazy ``tokenizers.Tokenizer`` materialized from raw JSON bytes only on a rare fallback."""
+
+    def __init__(self, raw_json: bytes) -> None:
+        self._raw_json = raw_json
+        self._backend: Any | None = None
+        self._lock = threading.Lock()
+        self._preload_thread: threading.Thread | None = None
+        self.padding = None
+        self.truncation = None
+        self.encode_special_tokens = False
+
+    def start_preload(self) -> None:
+        """Start materializing the Rust fallback tokenizer on a background thread (safe only after any fork)."""
+        if self._backend is not None or self._preload_thread is not None:
+            return
+        with self._lock:
+            if self._backend is not None or self._preload_thread is not None:
+                return
+            thread = threading.Thread(target=self._materialize, daemon=True)
+            self._preload_thread = thread
+            thread.start()
+
+    def _materialize(self) -> Any:
+        if self._backend is not None:
+            return self._backend
+        with self._lock:
+            if self._backend is None:
+                tok = RustTokenizer.from_buffer(self._raw_json)
+                if tok.padding is not None:
+                    tok.no_padding()
+                if tok.truncation is not None:
+                    tok.no_truncation()
+                if getattr(tok, "encode_special_tokens", False):
+                    tok.encode_special_tokens = False
+                self._backend = tok
+            return self._backend
+
+    def encode_batch_fast(self, texts: list[str], *, add_special_tokens: bool = False) -> Any:
+        tok = self._materialize()
+        encode_fn = getattr(tok, "encode_batch_fast", tok.encode_batch)
+        return encode_fn(texts, add_special_tokens=add_special_tokens)
+
+    def encode_batch(self, texts: list[str], *, add_special_tokens: bool = False) -> Any:
+        return self._materialize().encode_batch(texts, add_special_tokens=add_special_tokens)
+
+
+class DirectTextTokenizer:
+    """Lightweight text-only tokenizer backed by :class:`NativeBpeEncoder` and a lazy Rust fallback."""
+
+    def __init__(
+        self,
+        *,
+        name_or_path: str,
+        native_encoder: NativeBpeEncoder,
+        raw_json: bytes,
+        eos_token: str,
+        eos_token_id: int,
+        pad_token: str,
+        bos_token: str | None,
+    ) -> None:
+        self.name_or_path = name_or_path
+        self.native_encoder = native_encoder
+        self.backend_tokenizer = _LazyRustBackend(raw_json)
+        self.eos_token = eos_token
+        self.eos_token_id = eos_token_id
+        self.pad_token = pad_token
+        self.bos_token = bos_token
+        self.chat_template = None
+        self.split_special_tokens = False
+
+    def __len__(self) -> int:
+        return self.native_encoder.vocab_size
+
+    def close(self) -> None:
+        self.native_encoder.close()
+
+
+def load_direct_text_tokenizer(
+    model_dir: str, *, num_threads: int | None = None
+) -> DirectTextTokenizer | None:
+    """Load a local ByteLevel-BPE tokenizer directly from ``tokenizer.json`` for raw-text bakes, else ``None``."""
+    if not os.path.isdir(model_dir):
+        return None
+    tok_json_path = os.path.join(model_dir, "tokenizer.json")
+    tok_cfg_path = os.path.join(model_dir, "tokenizer_config.json")
+    if not os.path.isfile(tok_json_path) or not os.path.isfile(tok_cfg_path):
+        return None
+    if os.path.isfile(os.path.join(model_dir, "added_tokens.json")):
+        return None
+
+    try:
+        tok_cfg = json.loads(Path(tok_cfg_path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(tok_cfg, dict):
+        return None
+    if "auto_map" in tok_cfg or tok_cfg.get("split_special_tokens", False):
+        return None
+
+    eos_token = _extract_token_str(tok_cfg.get("eos_token"))
+    pad_token = _extract_token_str(tok_cfg.get("pad_token"))
+    bos_token = _extract_token_str(tok_cfg.get("bos_token"))
+    special_map_path = os.path.join(model_dir, "special_tokens_map.json")
+    if (eos_token is None or pad_token is None or bos_token is None) and os.path.isfile(special_map_path):
+        try:
+            smap = json.loads(Path(special_map_path).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        if isinstance(smap, dict):
+            if eos_token is None:
+                eos_token = _extract_token_str(smap.get("eos_token"))
+            if pad_token is None:
+                pad_token = _extract_token_str(smap.get("pad_token"))
+            if bos_token is None:
+                bos_token = _extract_token_str(smap.get("bos_token"))
+
+    if eos_token is None:
+        return None
+    if pad_token is None:
+        pad_token = eos_token
+
+    try:
+        raw_json = Path(tok_json_path).read_bytes()
+    except OSError:
+        return None
+
+    built = build_native_bpe_encoder_from_json(raw_json, num_threads=num_threads)
+    if built is None:
+        return None
+    encoder, meta = built
+
+    added_by_id: dict[int, str] = {}
+    added_by_content: dict[str, int] = {}
+    for entry in meta.get("added_tokens") or ():
+        tid = entry.get("id")
+        content = entry.get("content")
+        if isinstance(tid, int) and isinstance(content, str):
+            added_by_id[tid] = content
+            added_by_content[content] = tid
+
+    # Reject if tokenizer_config.json defines extra or conflicting added tokens not already in tokenizer.json.
+    cfg_added = tok_cfg.get("added_tokens_decoder")
+    if isinstance(cfg_added, dict):
+        for raw_tid, entry in cfg_added.items():
+            try:
+                tid = int(raw_tid)
+            except (TypeError, ValueError):
+                encoder.close()
+                return None
+            content = _extract_token_str(entry)
+            if content is None or added_by_id.get(tid) != content:
+                encoder.close()
+                return None
+
+    eos_token_id = added_by_content.get(eos_token)
+    if eos_token_id is None:
+        encoder.close()
+        return None
+
+    return DirectTextTokenizer(
+        name_or_path=model_dir,
+        native_encoder=encoder,
+        raw_json=raw_json,
+        eos_token=eos_token,
+        eos_token_id=eos_token_id,
+        pad_token=pad_token,
+        bos_token=bos_token,
+    )

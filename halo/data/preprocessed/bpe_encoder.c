@@ -5,9 +5,15 @@
  * at guaranteed pre-token boundaries.
  */
 
+#define _POSIX_C_SOURCE 200809L
+
+#include <pthread.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef __SSE2__
+#include <emmintrin.h>
+#endif
 
 /* Regex family identifiers (must match bpe_encoder.py). */
 #define BPE_REGEX_QWEN3  1
@@ -48,14 +54,19 @@ typedef struct {
 typedef struct {
     int32_t    regex_mode;
     int32_t    ignore_merges;
+    int32_t    vocab_size;
     int32_t    byte_to_id[256];
 
     MergeSlot *merges;
-    uint32_t   merge_mask;
+    uint32_t   merge_seg_mask;
+    uint32_t   merge_seg_shift;
+    uint32_t   merge_seg_and;
 
     /* Direct raw-byte vocab map (populated only when ignore_merges != 0). */
     VocabSlot *direct_vocab;
-    uint32_t   direct_vocab_mask;
+    uint32_t   direct_seg_mask;
+    uint32_t   direct_seg_shift;
+    uint32_t   direct_seg_and;
     uint8_t   *direct_arena;
     size_t     direct_arena_len;
 
@@ -63,7 +74,9 @@ typedef struct {
     uint8_t    scan_flags[256];
     uint8_t    trig1[256];       /* bit 0: len==1 exact match; bit 1: len>=2 first byte */
     uint8_t    trig2_bits[8192]; /* 65536-bit bitmap indexed by (b0 << 8) | b1 */
-    int32_t    added_head[256];
+    uint8_t    added_starts[2];
+    int32_t    num_added_starts;
+    int32_t    added_pair_head[1024];
     AddedEntry *added_entries;
     uint8_t   *added_arena;
     int32_t    num_added;
@@ -443,7 +456,23 @@ static int skip_json_string(const uint8_t *s, size_t len, size_t *pos) {
     size_t i = *pos;
     if (i >= len || s[i] != '"') return -1;
     i++;
+#ifdef __SSE2__
+    const __m128i v_quote = _mm_set1_epi8('"');
+    const __m128i v_slash = _mm_set1_epi8('\\');
+#endif
     while (i < len) {
+#ifdef __SSE2__
+        while (i + 16 <= len) {
+            __m128i v = _mm_loadu_si128((const __m128i *)(s + i));
+            int mask = _mm_movemask_epi8(_mm_or_si128(_mm_cmpeq_epi8(v, v_quote), _mm_cmpeq_epi8(v, v_slash)));
+            if (mask != 0) {
+                i += (size_t)__builtin_ctz((unsigned)mask);
+                break;
+            }
+            i += 16;
+        }
+        if (i >= len) break;
+#endif
         uint8_t c = s[i++];
         if (c == '"') { *pos = i; return 0; }
         if (c == '\\') { if (i >= len) return -1; i++; }
@@ -559,42 +588,50 @@ static uint32_t next_pow2_u32(size_t n) {
     return p;
 }
 
-static void vocab_map_insert(
-    VocabSlot *slots, uint32_t mask, const uint8_t *arena, uint32_t off, uint32_t len, int32_t id
+static uint32_t log2_pow2_u32(uint32_t p) {
+    uint32_t s = 0;
+    while (p > 1u) { p >>= 1; s++; }
+    return s;
+}
+
+static int vocab_seg_insert(
+    VocabSlot *slots, uint32_t seg_mask, uint32_t seg_shift, uint32_t seg_and,
+    const uint8_t *arena, uint32_t off, uint32_t len, int32_t id, uint64_t h
 ) {
-    uint64_t h = hash_bytes(arena + off, len);
-    uint32_t idx = (uint32_t)h & mask;
+    uint32_t base = ((uint32_t)(h >> 60) & seg_and) << seg_shift;
+    uint32_t pos = (uint32_t)h & seg_mask;
     for (;;) {
-        if (slots[idx].hash == 0) {
-            slots[idx].hash = h;
-            slots[idx].off = off;
-            slots[idx].len = len;
-            slots[idx].id = id;
-            return;
+        VocabSlot *sl = &slots[base + pos];
+        if (sl->hash == 0) {
+            sl->hash = h;
+            sl->off = off;
+            sl->len = len;
+            sl->id = id;
+            return 1;
         }
-        if (slots[idx].hash == h && slots[idx].len == len &&
-            memcmp(arena + slots[idx].off, arena + off, len) == 0) {
-            slots[idx].id = id;
-            return;
+        if (sl->hash == h && sl->len == len && memcmp(arena + sl->off, arena + off, len) == 0) {
+            sl->id = id;
+            return 0;
         }
-        idx = (idx + 1u) & mask;
+        pos = (pos + 1u) & seg_mask;
     }
 }
 
-static inline int vocab_map_lookup(
-    const VocabSlot *slots, uint32_t mask, const uint8_t *arena, const uint8_t *key, size_t len, int32_t *out_id
+static inline int vocab_seg_lookup(
+    const VocabSlot *slots, uint32_t seg_mask, uint32_t seg_shift, uint32_t seg_and,
+    const uint8_t *arena, const uint8_t *key, size_t len, int32_t *out_id
 ) {
     uint64_t h = hash_bytes(key, len);
-    uint32_t idx = (uint32_t)h & mask;
+    uint32_t base = ((uint32_t)(h >> 60) & seg_and) << seg_shift;
+    uint32_t pos = (uint32_t)h & seg_mask;
     for (;;) {
-        uint64_t sh = slots[idx].hash;
-        if (sh == 0) return 0;
-        if (sh == h && slots[idx].len == (uint32_t)len &&
-            memcmp(arena + slots[idx].off, key, len) == 0) {
-            *out_id = slots[idx].id;
+        const VocabSlot *sl = &slots[base + pos];
+        if (sl->hash == 0) return 0;
+        if (sl->hash == h && sl->len == (uint32_t)len && memcmp(arena + sl->off, key, len) == 0) {
+            *out_id = sl->id;
             return 1;
         }
-        idx = (idx + 1u) & mask;
+        pos = (pos + 1u) & seg_mask;
     }
 }
 
@@ -654,13 +691,351 @@ typedef struct {
     uint32_t off;
     uint32_t len;
     int32_t  id;
+    uint64_t hash;
 } RawVocabRec;
+
+typedef struct {
+    uint64_t key;
+    uint32_t rank;
+    int32_t  merged;
+} MergeRec;
+
+int32_t bpe_model_vocab_size(const BpeModel *m) {
+    return m ? m->vocab_size : 0;
+}
+
+static inline int is_unescaped_quote(const uint8_t *s, size_t p) {
+    if (s[p] != '"') return 0;
+    size_t bs = 0;
+    while (p > bs && s[p - 1 - bs] == '\\') bs++;
+    return (bs & 1u) == 0u;
+}
+
+typedef struct {
+    const uint8_t *buf;
+    size_t         start;
+    size_t         end;
+    size_t         quotes;
+} QuoteCountTask;
+
+static void *quote_count_worker(void *arg) {
+    QuoteCountTask *t = (QuoteCountTask *)arg;
+    const uint8_t *s = t->buf;
+    size_t q = 0;
+    for (size_t i = t->start; i < t->end; i++) {
+        if (s[i] == '"' && is_unescaped_quote(s, i)) q++;
+    }
+    t->quotes = q;
+    return NULL;
+}
+
+/* Split [inner_start, inner_end) into <= max_t slices synchronized to entry_marker outside JSON strings. */
+static int split_json_entries(
+    const uint8_t *s, size_t inner_start, size_t inner_end, uint8_t entry_marker,
+    int32_t max_t, size_t *out_cuts
+) {
+    int32_t T = max_t;
+    if (T < 1) T = 1;
+    if (T > 16) T = 16;
+    size_t span = inner_end - inner_start;
+    if (T == 1 || span < 65536u) {
+        out_cuts[0] = inner_start;
+        out_cuts[1] = inner_end;
+        return 1;
+    }
+
+    QuoteCountTask qtasks[16];
+    pthread_t qtids[16];
+    for (int32_t t = 0; t < T; t++) {
+        qtasks[t].buf = s;
+        qtasks[t].start = inner_start + (span * (size_t)t) / (size_t)T;
+        qtasks[t].end = inner_start + (span * (size_t)(t + 1)) / (size_t)T;
+        qtasks[t].quotes = 0;
+    }
+    int32_t spawned = 0;
+    for (int32_t t = 1; t < T; t++) {
+        if (pthread_create(&qtids[spawned], NULL, quote_count_worker, &qtasks[t]) == 0) spawned++;
+        else quote_count_worker(&qtasks[t]);
+    }
+    quote_count_worker(&qtasks[0]);
+    for (int32_t i = 0; i < spawned; i++) pthread_join(qtids[i], NULL);
+
+    int in_str[16];
+    in_str[0] = 0;
+    for (int32_t t = 1; t < T; t++) {
+        in_str[t] = in_str[t - 1] ^ (int)(qtasks[t - 1].quotes & 1u);
+    }
+
+    size_t synced[17];
+    synced[0] = inner_start;
+    int32_t n_slices = 1;
+    for (int32_t t = 1; t < T; t++) {
+        size_t p = qtasks[t].start;
+        int ins = in_str[t];
+        while (p < inner_end) {
+            if (!ins && s[p] == entry_marker) break;
+            if (s[p] == '"' && is_unescaped_quote(s, p)) ins ^= 1;
+            p++;
+        }
+        if (p < inner_end && p > synced[n_slices - 1]) {
+            synced[n_slices++] = p;
+        }
+    }
+    synced[n_slices] = inner_end;
+    for (int32_t i = 0; i <= n_slices; i++) out_cuts[i] = synced[i];
+    return n_slices;
+}
+
+typedef struct {
+    const uint8_t *json;
+    size_t         start;
+    size_t         end;
+    ByteBuf        arena;
+    RawVocabRec   *recs;
+    size_t         count;
+    size_t         cap;
+    size_t         seg_counts[16];
+    uint32_t       arena_base;
+    int            err;
+} VocabSliceTask;
+
+static void *vocab_parse_worker(void *arg) {
+    VocabSliceTask *t = (VocabSliceTask *)arg;
+    const uint8_t *s = t->json;
+    size_t pos = t->start;
+    size_t end = t->end;
+    t->cap = (end - pos) / 12 + 256;
+    t->recs = (RawVocabRec *)malloc(t->cap * sizeof(RawVocabRec));
+    if (!t->recs || bytebuf_reserve(&t->arena, (end - pos) / 2 + 256) != 0) {
+        t->err = -1;
+        return NULL;
+    }
+    while (pos < end) {
+        skip_ws(s, end, &pos);
+        if (pos >= end || s[pos] == '}') break;
+        size_t koff = t->arena.len;
+        if (parse_json_string(s, end, &pos, &t->arena) != 0) { t->err = -1; return NULL; }
+        size_t klen = t->arena.len - koff;
+        skip_ws(s, end, &pos);
+        if (pos >= end || s[pos] != ':') { t->err = -1; return NULL; }
+        pos++;
+        int32_t tid = 0;
+        if (parse_json_int32(s, end, &pos, &tid) != 0 || tid < 0) { t->err = -1; return NULL; }
+        if (t->count == t->cap) {
+            size_t ncap = t->cap * 2;
+            RawVocabRec *nr = (RawVocabRec *)realloc(t->recs, ncap * sizeof(RawVocabRec));
+            if (!nr) { t->err = -1; return NULL; }
+            t->recs = nr;
+            t->cap = ncap;
+        }
+        uint64_t h = hash_bytes(t->arena.buf + koff, klen);
+        t->recs[t->count].off = (uint32_t)koff;
+        t->recs[t->count].len = (uint32_t)klen;
+        t->recs[t->count].id = tid;
+        t->recs[t->count].hash = h;
+        t->count++;
+        t->seg_counts[(uint32_t)(h >> 60)]++;
+
+        skip_ws(s, end, &pos);
+        if (pos < end && s[pos] == ',') pos++;
+        else if (pos < end && s[pos] == '}') break;
+        else if (pos < end) { t->err = -1; return NULL; }
+    }
+    return NULL;
+}
+
+typedef struct {
+    VocabSlot      *v_map;
+    uint32_t        seg_mask;
+    uint32_t        seg_shift;
+    uint32_t        seg_and;
+    const uint8_t  *arena;
+    VocabSliceTask *slices;
+    int32_t         num_slices;
+    uint32_t        seg_id;
+    size_t          unique_inserted;
+} VocabInsertTask;
+
+static void *vocab_insert_worker(void *arg) {
+    VocabInsertTask *t = (VocabInsertTask *)arg;
+    uint32_t seg = t->seg_id;
+    size_t uniq = 0;
+    for (int32_t s = 0; s < t->num_slices; s++) {
+        VocabSliceTask *sl = &t->slices[s];
+        uint32_t base_off = sl->arena_base;
+        for (size_t i = 0; i < sl->count; i++) {
+            uint64_t h = sl->recs[i].hash;
+            if (((uint32_t)(h >> 60) & t->seg_and) != seg) continue;
+            uniq += (size_t)vocab_seg_insert(
+                t->v_map, t->seg_mask, t->seg_shift, t->seg_and,
+                t->arena, base_off + sl->recs[i].off, sl->recs[i].len, sl->recs[i].id, h
+            );
+        }
+    }
+    t->unique_inserted = uniq;
+    return NULL;
+}
+
+typedef struct {
+    const uint8_t  *json;
+    size_t          start;
+    size_t          end;
+    const VocabSlot *v_map;
+    uint32_t        v_seg_mask;
+    uint32_t        v_seg_shift;
+    uint32_t        v_seg_and;
+    const uint8_t  *v_arena;
+    MergeRec       *recs;
+    size_t          count;
+    size_t          cap;
+    uint32_t        entries_total;
+    size_t          seg_counts[16];
+    uint32_t        rank_base;
+    int             err;
+} MergeSliceTask;
+
+static void *merge_parse_worker(void *arg) {
+    MergeSliceTask *t = (MergeSliceTask *)arg;
+    const uint8_t *s = t->json;
+    size_t pos = t->start;
+    size_t end = t->end;
+    t->cap = (end - pos) / 10 + 256;
+    t->recs = (MergeRec *)malloc(t->cap * sizeof(MergeRec));
+    if (!t->recs) { t->err = -1; return NULL; }
+    ByteBuf sc1 = {0}, sc2 = {0}, combined = {0};
+    uint32_t local_rank = 0;
+
+    while (pos < end) {
+        skip_ws(s, end, &pos);
+        if (pos >= end || s[pos] == ']') break;
+        const uint8_t *p1 = NULL, *p2 = NULL;
+        size_t l1 = 0, l2 = 0;
+        if (s[pos] == '[') {
+            pos++;
+            skip_ws(s, end, &pos);
+            if (parse_json_string_view(s, end, &pos, &p1, &l1, &sc1) != 0) { t->err = -1; break; }
+            skip_ws(s, end, &pos);
+            if (pos >= end || s[pos] != ',') { t->err = -1; break; }
+            pos++;
+            skip_ws(s, end, &pos);
+            if (parse_json_string_view(s, end, &pos, &p2, &l2, &sc2) != 0) { t->err = -1; break; }
+            skip_ws(s, end, &pos);
+            if (pos >= end || s[pos] != ']') { t->err = -1; break; }
+            pos++;
+        } else if (s[pos] == '"') {
+            const uint8_t *p_all = NULL;
+            size_t l_all = 0;
+            if (parse_json_string_view(s, end, &pos, &p_all, &l_all, &sc1) != 0) { t->err = -1; break; }
+            const uint8_t *sp = (const uint8_t *)memchr(p_all, ' ', l_all);
+            if (!sp) { t->err = -1; break; }
+            p1 = p_all;
+            l1 = (size_t)(sp - p_all);
+            p2 = sp + 1;
+            l2 = l_all - l1 - 1;
+        } else {
+            t->err = -1;
+            break;
+        }
+
+        int32_t id1 = -1, id2 = -1, id12 = -1;
+        if (vocab_seg_lookup(t->v_map, t->v_seg_mask, t->v_seg_shift, t->v_seg_and, t->v_arena, p1, l1, &id1) &&
+            vocab_seg_lookup(t->v_map, t->v_seg_mask, t->v_seg_shift, t->v_seg_and, t->v_arena, p2, l2, &id2)) {
+            uint8_t stack_comb[256];
+            uint8_t *cbuf = stack_comb;
+            if (l1 + l2 > sizeof(stack_comb)) {
+                combined.len = 0;
+                if (bytebuf_reserve(&combined, l1 + l2) != 0) { t->err = -1; break; }
+                cbuf = combined.buf;
+            }
+            memcpy(cbuf, p1, l1);
+            memcpy(cbuf + l1, p2, l2);
+            if (vocab_seg_lookup(
+                    t->v_map, t->v_seg_mask, t->v_seg_shift, t->v_seg_and, t->v_arena, cbuf, l1 + l2, &id12
+                )) {
+                if (t->count == t->cap) {
+                    size_t ncap = t->cap * 2;
+                    MergeRec *nm = (MergeRec *)realloc(t->recs, ncap * sizeof(MergeRec));
+                    if (!nm) { t->err = -1; break; }
+                    t->recs = nm;
+                    t->cap = ncap;
+                }
+                uint64_t k = ((uint64_t)(uint32_t)id1 << 32) | (uint32_t)id2;
+                t->recs[t->count].key = k;
+                t->recs[t->count].rank = local_rank;
+                t->recs[t->count].merged = id12;
+                t->count++;
+                t->seg_counts[(uint32_t)(hash_u64(k) >> 60)]++;
+            }
+        }
+        local_rank++;
+
+        skip_ws(s, end, &pos);
+        if (pos < end && s[pos] == ',') pos++;
+        else if (pos < end && s[pos] == ']') break;
+        else if (pos < end) { t->err = -1; break; }
+    }
+
+    t->entries_total = local_rank;
+    free(sc1.buf);
+    free(sc2.buf);
+    free(combined.buf);
+    return NULL;
+}
+
+typedef struct {
+    MergeSlot      *merges;
+    uint32_t        seg_mask;
+    uint32_t        seg_shift;
+    uint32_t        seg_and;
+    MergeSliceTask *slices;
+    int32_t         num_slices;
+    uint32_t        seg_id;
+} MergeInsertTask;
+
+static void *merge_insert_worker(void *arg) {
+    MergeInsertTask *t = (MergeInsertTask *)arg;
+    uint32_t seg = t->seg_id;
+    uint32_t seg_sz = t->seg_mask + 1u;
+    uint32_t base = seg << t->seg_shift;
+    for (uint32_t i = 0; i < seg_sz; i++) t->merges[base + i].key = MERGE_EMPTY_KEY;
+
+    for (int32_t s = 0; s < t->num_slices; s++) {
+        MergeSliceTask *sl = &t->slices[s];
+        uint32_t rbase = sl->rank_base;
+        for (size_t i = 0; i < sl->count; i++) {
+            uint64_t k = sl->recs[i].key;
+            uint64_t h = hash_u64(k);
+            if (((uint32_t)(h >> 60) & t->seg_and) != seg) continue;
+            uint32_t pos = (uint32_t)h & t->seg_mask;
+            uint32_t rank = rbase + sl->recs[i].rank;
+            for (;;) {
+                MergeSlot *ms = &t->merges[base + pos];
+                if (ms->key == MERGE_EMPTY_KEY) {
+                    ms->key = k;
+                    ms->rank = rank;
+                    ms->merged = sl->recs[i].merged;
+                    break;
+                }
+                if (ms->key == k) {
+                    if (rank < ms->rank) {
+                        ms->rank = rank;
+                        ms->merged = sl->recs[i].merged;
+                    }
+                    break;
+                }
+                pos = (pos + 1u) & t->seg_mask;
+            }
+        }
+    }
+    return NULL;
+}
 
 BpeModel *bpe_model_create(
     const uint8_t *vocab_json, size_t vocab_len,
     const uint8_t *merges_json, size_t merges_len,
     int32_t regex_mode, int32_t ignore_merges,
-    const uint8_t *added_data, const int32_t *added_offsets, int32_t num_added
+    const uint8_t *added_data, const int32_t *added_offsets, int32_t num_added,
+    int32_t num_threads
 ) {
     if (regex_mode < BPE_REGEX_QWEN3 || regex_mode > BPE_REGEX_TEKKEN) return NULL;
     BpeModel *m = (BpeModel *)calloc(1, sizeof(BpeModel));
@@ -669,11 +1044,14 @@ BpeModel *bpe_model_create(
     m->ignore_merges = ignore_merges ? 1 : 0;
     for (int i = 0; i < 256; i++) {
         m->byte_to_id[i] = -1;
-        m->added_head[i] = -1;
         m->scan_flags[i] = (i >= 0x80) ? 2u : 0u;
     }
+    for (int i = 0; i < 1024; i++) m->added_pair_head[i] = -1;
 
-    /* 1. Build added-token matcher. */
+    int32_t threads = num_threads > 1 ? num_threads : 1;
+    if (threads > 16) threads = 16;
+
+    /* 1. Build added-token matcher (with 2-byte pair hash table and <=2 fast-start bytes). */
     if (num_added > 0) {
         int32_t total_bytes = added_offsets[num_added];
         m->added_entries = (AddedEntry *)calloc((size_t)num_added, sizeof(AddedEntry));
@@ -689,69 +1067,149 @@ BpeModel *bpe_model_create(
             m->added_entries[i].off = (uint32_t)s0;
             m->added_entries[i].len = alen;
             m->added_entries[i].next = -1;
-            m->scan_flags[b0] |= 1u;
+            if (!(m->scan_flags[b0] & 1u)) {
+                m->scan_flags[b0] |= 1u;
+                if (m->num_added_starts < 2) m->added_starts[m->num_added_starts] = b0;
+                m->num_added_starts++;
+            }
             if (alen == 1) {
                 m->trig1[b0] |= 1u;
             } else {
                 uint8_t b1 = m->added_arena[s0 + 1];
                 uint32_t pair = ((uint32_t)b0 << 8) | (uint32_t)b1;
+                uint32_t bucket = (((uint32_t)b0 * 257u) ^ (uint32_t)b1) & 1023u;
                 m->trig1[b0] |= 2u;
                 m->trig2_bits[pair >> 3] |= (uint8_t)(1u << (pair & 7u));
-                m->added_entries[i].next = m->added_head[b0];
-                m->added_head[b0] = i;
+                m->added_entries[i].next = m->added_pair_head[bucket];
+                m->added_pair_head[bucket] = i;
             }
         }
     }
 
-    /* 2. Parse vocab JSON into temporary arena + record list. */
-    ByteBuf v_arena = {0};
-    size_t v_cap = vocab_len / 14 + 1024;
-    RawVocabRec *v_recs = (RawVocabRec *)malloc(v_cap * sizeof(RawVocabRec));
-    size_t v_count = 0;
-    if (!v_recs) { bpe_model_free(m); return NULL; }
-    if (bytebuf_reserve(&v_arena, vocab_len / 2 + 1024) != 0) goto fail_vocab;
+    /* 2. Locate vocab inner bounds and parse in parallel across pthreads. */
+    size_t v_inner_start = 0, v_inner_end = vocab_len;
+    skip_ws(vocab_json, vocab_len, &v_inner_start);
+    if (v_inner_start >= vocab_len || vocab_json[v_inner_start] != '{') { bpe_model_free(m); return NULL; }
+    v_inner_start++;
+    while (v_inner_end > v_inner_start) {
+        uint8_t c = vocab_json[v_inner_end - 1];
+        if (c == ' ' || c == '\t' || c == '\n' || c == '\r') v_inner_end--;
+        else break;
+    }
+    if (v_inner_end <= v_inner_start || vocab_json[v_inner_end - 1] != '}') { bpe_model_free(m); return NULL; }
+    v_inner_end--;
 
-    size_t pos = 0;
-    skip_ws(vocab_json, vocab_len, &pos);
-    if (pos >= vocab_len || vocab_json[pos] != '{') goto fail_vocab;
-    pos++;
-    while (pos < vocab_len) {
-        skip_ws(vocab_json, vocab_len, &pos);
-        if (pos < vocab_len && vocab_json[pos] == '}') { pos++; break; }
-        size_t key_off = v_arena.len;
-        if (parse_json_string(vocab_json, vocab_len, &pos, &v_arena) != 0) goto fail_vocab;
-        size_t key_len = v_arena.len - key_off;
-        skip_ws(vocab_json, vocab_len, &pos);
-        if (pos >= vocab_len || vocab_json[pos] != ':') goto fail_vocab;
-        pos++;
-        int32_t tid = 0;
-        if (parse_json_int32(vocab_json, vocab_len, &pos, &tid) != 0 || tid < 0) goto fail_vocab;
+    size_t v_cuts[17];
+    int32_t v_nslices = split_json_entries(vocab_json, v_inner_start, v_inner_end, '"', threads, v_cuts);
+    VocabSliceTask vtasks[16];
+    memset(vtasks, 0, sizeof(vtasks));
+    pthread_t vtids[16];
+    int32_t v_spawned = 0;
+    for (int32_t t = 0; t < v_nslices; t++) {
+        vtasks[t].json = vocab_json;
+        vtasks[t].start = v_cuts[t];
+        vtasks[t].end = v_cuts[t + 1];
+    }
+    for (int32_t t = 1; t < v_nslices; t++) {
+        if (pthread_create(&vtids[v_spawned], NULL, vocab_parse_worker, &vtasks[t]) == 0) v_spawned++;
+        else vocab_parse_worker(&vtasks[t]);
+    }
+    vocab_parse_worker(&vtasks[0]);
+    for (int32_t i = 0; i < v_spawned; i++) pthread_join(vtids[i], NULL);
 
-        if (v_count == v_cap) {
-            size_t ncap = v_cap * 2;
-            RawVocabRec *nr = (RawVocabRec *)realloc(v_recs, ncap * sizeof(RawVocabRec));
-            if (!nr) goto fail_vocab;
-            v_recs = nr;
-            v_cap = ncap;
+    size_t v_total_arena = 0, v_count = 0;
+    size_t v_seg_totals[16] = {0};
+    int v_err = 0;
+    for (int32_t t = 0; t < v_nslices; t++) {
+        if (vtasks[t].err) v_err = 1;
+        vtasks[t].arena_base = (uint32_t)v_total_arena;
+        v_total_arena += vtasks[t].arena.len;
+        v_count += vtasks[t].count;
+        for (int s = 0; s < 16; s++) v_seg_totals[s] += vtasks[t].seg_counts[s];
+    }
+    uint8_t *v_arena_buf = NULL;
+    VocabSlot *v_map = NULL;
+    MergeSliceTask mtasks[16];
+    memset(mtasks, 0, sizeof(mtasks));
+    int32_t m_nslices = 0;
+
+    if (v_err || v_total_arena > UINT32_MAX - 16) goto fail_all;
+    v_arena_buf = (uint8_t *)malloc(v_total_arena ? v_total_arena : 1u);
+    if (!v_arena_buf) goto fail_all;
+    for (int32_t t = 0; t < v_nslices; t++) {
+        if (vtasks[t].arena.len > 0) {
+            memcpy(v_arena_buf + vtasks[t].arena_base, vtasks[t].arena.buf, vtasks[t].arena.len);
         }
-        v_recs[v_count].off = (uint32_t)key_off;
-        v_recs[v_count].len = (uint32_t)key_len;
-        v_recs[v_count].id = tid;
-        v_count++;
-
-        skip_ws(vocab_json, vocab_len, &pos);
-        if (pos < vocab_len && vocab_json[pos] == ',') pos++;
-        else if (pos < vocab_len && vocab_json[pos] == '}') { pos++; break; }
-        else goto fail_vocab;
+        free(vtasks[t].arena.buf);
+        vtasks[t].arena.buf = NULL;
     }
 
-    uint32_t v_slots_n = next_pow2_u32(v_count * 2 + 64);
-    uint32_t v_mask = v_slots_n - 1u;
-    VocabSlot *v_map = (VocabSlot *)calloc(v_slots_n, sizeof(VocabSlot));
-    if (!v_map) goto fail_vocab;
-    for (size_t i = 0; i < v_count; i++) {
-        vocab_map_insert(v_map, v_mask, v_arena.buf, v_recs[i].off, v_recs[i].len, v_recs[i].id);
+    int v_segmented = (v_count >= 4096u && threads > 1);
+    uint32_t v_seg_sz, v_seg_mask, v_seg_shift, v_seg_and;
+    if (v_segmented) {
+        size_t max_seg = 0;
+        for (int s = 0; s < 16; s++) if (v_seg_totals[s] > max_seg) max_seg = v_seg_totals[s];
+        v_seg_sz = next_pow2_u32(max_seg * 2u + 16u);
+        v_seg_mask = v_seg_sz - 1u;
+        v_seg_shift = log2_pow2_u32(v_seg_sz);
+        v_seg_and = 15u;
+        v_map = (VocabSlot *)calloc((size_t)v_seg_sz * 16u, sizeof(VocabSlot));
+    } else {
+        v_seg_sz = next_pow2_u32(v_count * 2u + 64u);
+        v_seg_mask = v_seg_sz - 1u;
+        v_seg_shift = 0u;
+        v_seg_and = 0u;
+        v_map = (VocabSlot *)calloc((size_t)v_seg_sz, sizeof(VocabSlot));
     }
+    if (!v_map) goto fail_all;
+
+    size_t v_unique_count = 0;
+    if (v_segmented) {
+        VocabInsertTask itasks[16];
+        pthread_t itids[16];
+        int32_t isp = 0;
+        for (uint32_t s = 0; s < 16u; s++) {
+            itasks[s].v_map = v_map;
+            itasks[s].seg_mask = v_seg_mask;
+            itasks[s].seg_shift = v_seg_shift;
+            itasks[s].seg_and = v_seg_and;
+            itasks[s].arena = v_arena_buf;
+            itasks[s].slices = vtasks;
+            itasks[s].num_slices = v_nslices;
+            itasks[s].seg_id = s;
+            itasks[s].unique_inserted = 0;
+        }
+        for (uint32_t s = 1; s < 16u; s++) {
+            if (pthread_create(&itids[isp], NULL, vocab_insert_worker, &itasks[s]) == 0) isp++;
+            else vocab_insert_worker(&itasks[s]);
+        }
+        vocab_insert_worker(&itasks[0]);
+        for (int32_t i = 0; i < isp; i++) pthread_join(itids[i], NULL);
+        for (uint32_t s = 0; s < 16u; s++) v_unique_count += itasks[s].unique_inserted;
+    } else {
+        for (int32_t t = 0; t < v_nslices; t++) {
+            for (size_t i = 0; i < vtasks[t].count; i++) {
+                v_unique_count += (size_t)vocab_seg_insert(
+                    v_map, v_seg_mask, v_seg_shift, v_seg_and, v_arena_buf,
+                    vtasks[t].arena_base + vtasks[t].recs[i].off, vtasks[t].recs[i].len,
+                    vtasks[t].recs[i].id, vtasks[t].recs[i].hash
+                );
+            }
+        }
+    }
+
+    /* Compute exact total vocab size matching PreTrainedTokenizerFast.__len__(). */
+    size_t added_extra = 0;
+    for (int32_t i = 0; i < m->num_added; i++) {
+        int32_t dummy = -1;
+        if (!vocab_seg_lookup(
+                v_map, v_seg_mask, v_seg_shift, v_seg_and, v_arena_buf,
+                m->added_arena + m->added_entries[i].off, m->added_entries[i].len, &dummy
+            )) {
+            added_extra++;
+        }
+    }
+    m->vocab_size = (int32_t)(v_unique_count + added_extra);
 
     /* Populate byte_to_id[0..255] via exact GPT-2 ByteLevel bijection. */
     uint16_t byte_to_cp[256];
@@ -761,9 +1219,8 @@ BpeModel *bpe_model_create(
         uint8_t enc[4];
         size_t elen = encode_utf8(byte_to_cp[b], enc);
         int32_t tid = -1;
-        if (!vocab_map_lookup(v_map, v_mask, v_arena.buf, enc, elen, &tid)) {
-            free(v_map);
-            goto fail_vocab;
+        if (!vocab_seg_lookup(v_map, v_seg_mask, v_seg_shift, v_seg_and, v_arena_buf, enc, elen, &tid)) {
+            goto fail_all;
         }
         m->byte_to_id[b] = tid;
     }
@@ -774,178 +1231,166 @@ BpeModel *bpe_model_create(
         RawVocabRec *d_recs = (RawVocabRec *)malloc((v_count ? v_count : 1) * sizeof(RawVocabRec));
         size_t d_count = 0;
         uint8_t dec_tmp[1024];
-        if (!d_recs) { free(v_map); goto fail_vocab; }
-        if (bytebuf_reserve(&d_arena, v_arena.len + 1024) != 0) {
+        if (!d_recs || bytebuf_reserve(&d_arena, v_total_arena + 1024) != 0) {
             free(d_recs);
-            free(v_map);
-            goto fail_vocab;
+            free(d_arena.buf);
+            goto fail_all;
         }
-        for (size_t i = 0; i < v_count; i++) {
-            if (v_recs[i].len == 0 || v_recs[i].len > 2048) continue;
-            int dlen = decode_bytelevel_bytes(cp_to_byte, v_arena.buf + v_recs[i].off, v_recs[i].len, dec_tmp, sizeof(dec_tmp));
-            if (dlen > 0) {
-                size_t doff = d_arena.len;
-                if (bytebuf_reserve(&d_arena, (size_t)dlen) != 0) {
-                    free(d_recs);
-                    free(d_arena.buf);
-                    free(v_map);
-                    goto fail_vocab;
+        for (int32_t t = 0; t < v_nslices; t++) {
+            uint32_t base_off = vtasks[t].arena_base;
+            for (size_t i = 0; i < vtasks[t].count; i++) {
+                uint32_t rlen = vtasks[t].recs[i].len;
+                if (rlen == 0 || rlen > 2048u) continue;
+                int dlen = decode_bytelevel_bytes(
+                    cp_to_byte, v_arena_buf + base_off + vtasks[t].recs[i].off, rlen, dec_tmp, sizeof(dec_tmp)
+                );
+                if (dlen > 0) {
+                    size_t doff = d_arena.len;
+                    if (bytebuf_reserve(&d_arena, (size_t)dlen) != 0) {
+                        free(d_recs);
+                        free(d_arena.buf);
+                        goto fail_all;
+                    }
+                    memcpy(d_arena.buf + doff, dec_tmp, (size_t)dlen);
+                    d_arena.len += (size_t)dlen;
+                    d_recs[d_count].off = (uint32_t)doff;
+                    d_recs[d_count].len = (uint32_t)dlen;
+                    d_recs[d_count].id = vtasks[t].recs[i].id;
+                    d_recs[d_count].hash = hash_bytes(dec_tmp, (size_t)dlen);
+                    d_count++;
                 }
-                memcpy(d_arena.buf + doff, dec_tmp, (size_t)dlen);
-                d_arena.len += (size_t)dlen;
-                d_recs[d_count].off = (uint32_t)doff;
-                d_recs[d_count].len = (uint32_t)dlen;
-                d_recs[d_count].id = v_recs[i].id;
-                d_count++;
             }
         }
-        uint32_t d_slots_n = next_pow2_u32(d_count * 2 + 64);
+        uint32_t d_slots_n = next_pow2_u32(d_count * 2u + 64u);
         m->direct_vocab = (VocabSlot *)calloc(d_slots_n, sizeof(VocabSlot));
         if (!m->direct_vocab) {
             free(d_recs);
             free(d_arena.buf);
-            free(v_map);
-            goto fail_vocab;
+            goto fail_all;
         }
-        m->direct_vocab_mask = d_slots_n - 1u;
+        m->direct_seg_mask = d_slots_n - 1u;
+        m->direct_seg_shift = 0u;
+        m->direct_seg_and = 0u;
         m->direct_arena = d_arena.buf;
         m->direct_arena_len = d_arena.len;
         for (size_t i = 0; i < d_count; i++) {
-            vocab_map_insert(
-                m->direct_vocab, m->direct_vocab_mask, m->direct_arena, d_recs[i].off, d_recs[i].len, d_recs[i].id
+            vocab_seg_insert(
+                m->direct_vocab, m->direct_seg_mask, 0u, 0u,
+                m->direct_arena, d_recs[i].off, d_recs[i].len, d_recs[i].id, d_recs[i].hash
             );
         }
         free(d_recs);
     }
 
-    free(v_recs);
-    v_recs = NULL;
+    for (int32_t t = 0; t < v_nslices; t++) {
+        free(vtasks[t].recs);
+        vtasks[t].recs = NULL;
+    }
 
-    /* 3. Parse merges JSON with zero-copy unescaped string views. */
-    typedef struct {
-        uint64_t key;
-        uint32_t rank;
-        int32_t  merged;
-    } MergeRec;
-    size_t m_cap = merges_len / 10 + 1024;
-    MergeRec *m_recs = (MergeRec *)malloc(m_cap * sizeof(MergeRec));
+    /* 3. Locate merges inner bounds and parse + lookup in parallel across pthreads. */
+    size_t m_inner_start = 0, m_inner_end = merges_len;
+    skip_ws(merges_json, merges_len, &m_inner_start);
+    if (m_inner_start >= merges_len || merges_json[m_inner_start] != '[') goto fail_all;
+    m_inner_start++;
+    while (m_inner_end > m_inner_start) {
+        uint8_t c = merges_json[m_inner_end - 1];
+        if (c == ' ' || c == '\t' || c == '\n' || c == '\r') m_inner_end--;
+        else break;
+    }
+    if (m_inner_end <= m_inner_start || merges_json[m_inner_end - 1] != ']') goto fail_all;
+    m_inner_end--;
+
+    size_t m_first = m_inner_start;
+    skip_ws(merges_json, m_inner_end, &m_first);
+    uint8_t m_marker = (m_first < m_inner_end && merges_json[m_first] == '[') ? '[' : '"';
+
+    size_t m_cuts[17];
+    m_nslices = split_json_entries(merges_json, m_inner_start, m_inner_end, m_marker, threads, m_cuts);
+    pthread_t mtids[16];
+    int32_t m_spawned = 0;
+    for (int32_t t = 0; t < m_nslices; t++) {
+        mtasks[t].json = merges_json;
+        mtasks[t].start = m_cuts[t];
+        mtasks[t].end = m_cuts[t + 1];
+        mtasks[t].v_map = v_map;
+        mtasks[t].v_seg_mask = v_seg_mask;
+        mtasks[t].v_seg_shift = v_seg_shift;
+        mtasks[t].v_seg_and = v_seg_and;
+        mtasks[t].v_arena = v_arena_buf;
+    }
+    for (int32_t t = 1; t < m_nslices; t++) {
+        if (pthread_create(&mtids[m_spawned], NULL, merge_parse_worker, &mtasks[t]) == 0) m_spawned++;
+        else merge_parse_worker(&mtasks[t]);
+    }
+    merge_parse_worker(&mtasks[0]);
+    for (int32_t i = 0; i < m_spawned; i++) pthread_join(mtids[i], NULL);
+
     size_t m_count = 0;
-    ByteBuf sc1 = {0}, sc2 = {0}, combined = {0};
-    if (!m_recs) goto fail_merges;
+    size_t m_seg_totals[16] = {0};
+    uint32_t rank_acc = 0;
+    int m_err = 0;
+    for (int32_t t = 0; t < m_nslices; t++) {
+        if (mtasks[t].err) m_err = 1;
+        mtasks[t].rank_base = rank_acc;
+        rank_acc += mtasks[t].entries_total;
+        m_count += mtasks[t].count;
+        for (int s = 0; s < 16; s++) m_seg_totals[s] += mtasks[t].seg_counts[s];
+    }
+    if (m_err) goto fail_all;
 
-    pos = 0;
-    skip_ws(merges_json, merges_len, &pos);
-    if (pos >= merges_len || merges_json[pos] != '[') goto fail_merges;
-    pos++;
-    uint32_t rank = 0;
-    while (pos < merges_len) {
-        skip_ws(merges_json, merges_len, &pos);
-        if (pos < merges_len && merges_json[pos] == ']') { pos++; break; }
-        const uint8_t *p1 = NULL, *p2 = NULL;
-        size_t l1 = 0, l2 = 0;
-        if (merges_json[pos] == '[') {
-            pos++;
-            skip_ws(merges_json, merges_len, &pos);
-            if (parse_json_string_view(merges_json, merges_len, &pos, &p1, &l1, &sc1) != 0) goto fail_merges;
-            skip_ws(merges_json, merges_len, &pos);
-            if (pos >= merges_len || merges_json[pos] != ',') goto fail_merges;
-            pos++;
-            skip_ws(merges_json, merges_len, &pos);
-            if (parse_json_string_view(merges_json, merges_len, &pos, &p2, &l2, &sc2) != 0) goto fail_merges;
-            skip_ws(merges_json, merges_len, &pos);
-            if (pos >= merges_len || merges_json[pos] != ']') goto fail_merges;
-            pos++;
-        } else if (merges_json[pos] == '"') {
-            const uint8_t *p_all = NULL;
-            size_t l_all = 0;
-            if (parse_json_string_view(merges_json, merges_len, &pos, &p_all, &l_all, &sc1) != 0) goto fail_merges;
-            const uint8_t *sp = (const uint8_t *)memchr(p_all, ' ', l_all);
-            if (!sp) goto fail_merges;
-            p1 = p_all;
-            l1 = (size_t)(sp - p_all);
-            p2 = sp + 1;
-            l2 = l_all - l1 - 1;
-        } else {
-            goto fail_merges;
+    int m_segmented = (m_count >= 4096u && threads > 1);
+    if (m_segmented) {
+        size_t max_seg = 0;
+        for (int s = 0; s < 16; s++) if (m_seg_totals[s] > max_seg) max_seg = m_seg_totals[s];
+        uint32_t seg_sz = next_pow2_u32(max_seg * 2u + 16u);
+        m->merges = (MergeSlot *)malloc((size_t)seg_sz * 16u * sizeof(MergeSlot));
+        if (!m->merges) goto fail_all;
+        m->merge_seg_mask = seg_sz - 1u;
+        m->merge_seg_shift = log2_pow2_u32(seg_sz);
+        m->merge_seg_and = 15u;
+
+        MergeInsertTask mitasks[16];
+        pthread_t mitids[16];
+        int32_t misp = 0;
+        for (uint32_t s = 0; s < 16u; s++) {
+            mitasks[s].merges = m->merges;
+            mitasks[s].seg_mask = m->merge_seg_mask;
+            mitasks[s].seg_shift = m->merge_seg_shift;
+            mitasks[s].seg_and = m->merge_seg_and;
+            mitasks[s].slices = mtasks;
+            mitasks[s].num_slices = m_nslices;
+            mitasks[s].seg_id = s;
         }
-
-        int32_t id1 = -1, id2 = -1, id12 = -1;
-        if (vocab_map_lookup(v_map, v_mask, v_arena.buf, p1, l1, &id1) &&
-            vocab_map_lookup(v_map, v_mask, v_arena.buf, p2, l2, &id2)) {
-            uint8_t stack_comb[256];
-            uint8_t *cbuf = stack_comb;
-            if (l1 + l2 > sizeof(stack_comb)) {
-                combined.len = 0;
-                if (bytebuf_reserve(&combined, l1 + l2) != 0) goto fail_merges;
-                cbuf = combined.buf;
-            }
-            memcpy(cbuf, p1, l1);
-            memcpy(cbuf + l1, p2, l2);
-            if (vocab_map_lookup(v_map, v_mask, v_arena.buf, cbuf, l1 + l2, &id12)) {
-                if (m_count == m_cap) {
-                    size_t ncap = m_cap * 2;
-                    MergeRec *nm = (MergeRec *)realloc(m_recs, ncap * sizeof(MergeRec));
-                    if (!nm) goto fail_merges;
-                    m_recs = nm;
-                    m_cap = ncap;
-                }
-                m_recs[m_count].key = ((uint64_t)(uint32_t)id1 << 32) | (uint32_t)id2;
-                m_recs[m_count].rank = rank;
-                m_recs[m_count].merged = id12;
-                m_count++;
-            }
+        for (uint32_t s = 1; s < 16u; s++) {
+            if (pthread_create(&mitids[misp], NULL, merge_insert_worker, &mitasks[s]) == 0) misp++;
+            else merge_insert_worker(&mitasks[s]);
         }
-        rank++;
-
-        skip_ws(merges_json, merges_len, &pos);
-        if (pos < merges_len && merges_json[pos] == ',') pos++;
-        else if (pos < merges_len && merges_json[pos] == ']') { pos++; break; }
-        else goto fail_merges;
+        merge_insert_worker(&mitasks[0]);
+        for (int32_t i = 0; i < misp; i++) pthread_join(mitids[i], NULL);
+    } else {
+        uint32_t m_slots_n = next_pow2_u32(m_count * 2u + 64u);
+        m->merges = (MergeSlot *)malloc((size_t)m_slots_n * sizeof(MergeSlot));
+        if (!m->merges) goto fail_all;
+        m->merge_seg_mask = m_slots_n - 1u;
+        m->merge_seg_shift = 0u;
+        m->merge_seg_and = 0u;
+        MergeInsertTask mitask = {m->merges, m->merge_seg_mask, 0u, 0u, mtasks, m_nslices, 0u};
+        merge_insert_worker(&mitask);
     }
 
-    uint32_t m_slots_n = next_pow2_u32(m_count * 2 + 64);
-    m->merges = (MergeSlot *)malloc(m_slots_n * sizeof(MergeSlot));
-    if (!m->merges) goto fail_merges;
-    m->merge_mask = m_slots_n - 1u;
-    for (uint32_t i = 0; i < m_slots_n; i++) m->merges[i].key = MERGE_EMPTY_KEY;
-    for (size_t i = 0; i < m_count; i++) {
-        uint64_t k = m_recs[i].key;
-        uint32_t idx = (uint32_t)hash_u64(k) & m->merge_mask;
-        for (;;) {
-            if (m->merges[idx].key == MERGE_EMPTY_KEY) {
-                m->merges[idx].key = k;
-                m->merges[idx].rank = m_recs[i].rank;
-                m->merges[idx].merged = m_recs[i].merged;
-                break;
-            }
-            if (m->merges[idx].key == k) {
-                if (m_recs[i].rank < m->merges[idx].rank) {
-                    m->merges[idx].rank = m_recs[i].rank;
-                    m->merges[idx].merged = m_recs[i].merged;
-                }
-                break;
-            }
-            idx = (idx + 1u) & m->merge_mask;
-        }
-    }
-
-    free(m_recs);
-    free(sc1.buf);
-    free(sc2.buf);
-    free(combined.buf);
+    for (int32_t t = 0; t < m_nslices; t++) free(mtasks[t].recs);
     free(v_map);
-    free(v_arena.buf);
+    free(v_arena_buf);
     return m;
 
-fail_merges:
-    free(m_recs);
-    free(sc1.buf);
-    free(sc2.buf);
-    free(combined.buf);
+fail_all:
+    for (int32_t t = 0; t < v_nslices; t++) {
+        free(vtasks[t].arena.buf);
+        free(vtasks[t].recs);
+    }
+    for (int32_t t = 0; t < m_nslices; t++) free(mtasks[t].recs);
     free(v_map);
-fail_vocab:
-    free(v_recs);
-    free(v_arena.buf);
+    free(v_arena_buf);
     bpe_model_free(m);
     return NULL;
 }
@@ -988,16 +1433,19 @@ static inline int merge_lookup(
     const BpeModel *m, int32_t left, int32_t right, uint32_t *out_rank, int32_t *out_merged
 ) {
     uint64_t k = ((uint64_t)(uint32_t)left << 32) | (uint32_t)right;
-    uint32_t idx = (uint32_t)hash_u64(k) & m->merge_mask;
+    uint64_t h = hash_u64(k);
+    uint32_t base = ((uint32_t)(h >> 60) & m->merge_seg_and) << m->merge_seg_shift;
+    uint32_t pos = (uint32_t)h & m->merge_seg_mask;
     for (;;) {
-        uint64_t sk = m->merges[idx].key;
+        const MergeSlot *ms = &m->merges[base + pos];
+        uint64_t sk = ms->key;
         if (sk == MERGE_EMPTY_KEY) return 0;
         if (sk == k) {
-            *out_rank = m->merges[idx].rank;
-            *out_merged = m->merges[idx].merged;
+            *out_rank = ms->rank;
+            *out_merged = ms->merged;
             return 1;
         }
-        idx = (idx + 1u) & m->merge_mask;
+        pos = (pos + 1u) & m->merge_seg_mask;
     }
 }
 
@@ -1143,16 +1591,20 @@ static int encode_word(const BpeModel *m, BpeWorkerCache *cache, const uint8_t *
         return 0;
     }
 
-    if (m->ignore_merges && m->direct_vocab != NULL) {
-        int32_t direct_id = -1;
-        if (vocab_map_lookup(m->direct_vocab, m->direct_vocab_mask, m->direct_arena, word, wlen, &direct_id)) {
-            if (idvec_reserve(out, 1) != 0) return -1;
-            out->data[out->len++] = direct_id;
-            return 0;
+    if (wlen > WORD_CACHE_MAX_WORD) {
+        if (m->ignore_merges && m->direct_vocab != NULL) {
+            int32_t direct_id = -1;
+            if (vocab_seg_lookup(
+                    m->direct_vocab, m->direct_seg_mask, m->direct_seg_shift, m->direct_seg_and,
+                    m->direct_arena, word, wlen, &direct_id
+                )) {
+                if (idvec_reserve(out, 1) != 0) return -1;
+                out->data[out->len++] = direct_id;
+                return 0;
+            }
         }
+        return bpe_merge_long(m, word, wlen, out);
     }
-
-    if (wlen > WORD_CACHE_MAX_WORD) return bpe_merge_long(m, word, wlen, out);
 
     uint64_t h = hash_bytes(word, wlen);
     uint32_t slot_idx = (uint32_t)h & WORD_CACHE_MASK;
@@ -1171,25 +1623,71 @@ static int encode_word(const BpeModel *m, BpeWorkerCache *cache, const uint8_t *
     }
 
     int32_t syms[STACK_BPE_LIMIT];
-    int n = (int)wlen;
-    for (int i = 0; i < n; i++) syms[i] = m->byte_to_id[word[i]];
-    while (n > 1) {
-        uint32_t best_rank = UINT32_MAX;
-        int best_pos = -1;
-        int32_t best_id = -1;
+    int n = 0;
+    if (m->ignore_merges && m->direct_vocab != NULL) {
+        int32_t direct_id = -1;
+        if (vocab_seg_lookup(
+                m->direct_vocab, m->direct_seg_mask, m->direct_seg_shift, m->direct_seg_and,
+                m->direct_arena, word, wlen, &direct_id
+            )) {
+            syms[0] = direct_id;
+            n = 1;
+        }
+    }
+
+    if (n == 0) {
+        uint32_t pair_rank[STACK_BPE_LIMIT];
+        int32_t pair_merged[STACK_BPE_LIMIT];
+        n = (int)wlen;
+        for (int i = 0; i < n; i++) syms[i] = m->byte_to_id[word[i]];
         for (int i = 0; i < n - 1; i++) {
             uint32_t r;
             int32_t nid;
-            if (merge_lookup(m, syms[i], syms[i + 1], &r, &nid) && r < best_rank) {
-                best_rank = r;
-                best_pos = i;
-                best_id = nid;
+            if (merge_lookup(m, syms[i], syms[i + 1], &r, &nid)) {
+                pair_rank[i] = r;
+                pair_merged[i] = nid;
+            } else {
+                pair_rank[i] = UINT32_MAX;
             }
         }
-        if (best_pos < 0) break;
-        syms[best_pos] = best_id;
-        for (int i = best_pos + 1; i < n - 1; i++) syms[i] = syms[i + 1];
-        n--;
+        while (n > 1) {
+            uint32_t best_rank = UINT32_MAX;
+            int best_pos = -1;
+            for (int i = 0; i < n - 1; i++) {
+                if (pair_rank[i] < best_rank) {
+                    best_rank = pair_rank[i];
+                    best_pos = i;
+                }
+            }
+            if (best_pos < 0) break;
+            syms[best_pos] = pair_merged[best_pos];
+            for (int i = best_pos + 1; i < n - 1; i++) syms[i] = syms[i + 1];
+            for (int i = best_pos; i < n - 2; i++) {
+                pair_rank[i] = pair_rank[i + 1];
+                pair_merged[i] = pair_merged[i + 1];
+            }
+            n--;
+            if (best_pos > 0) {
+                uint32_t r;
+                int32_t nid;
+                if (merge_lookup(m, syms[best_pos - 1], syms[best_pos], &r, &nid)) {
+                    pair_rank[best_pos - 1] = r;
+                    pair_merged[best_pos - 1] = nid;
+                } else {
+                    pair_rank[best_pos - 1] = UINT32_MAX;
+                }
+            }
+            if (best_pos < n - 1) {
+                uint32_t r;
+                int32_t nid;
+                if (merge_lookup(m, syms[best_pos], syms[best_pos + 1], &r, &nid)) {
+                    pair_rank[best_pos] = r;
+                    pair_merged[best_pos] = nid;
+                } else {
+                    pair_rank[best_pos] = UINT32_MAX;
+                }
+            }
+        }
     }
 
     if (idvec_reserve(out, (int64_t)n) != 0) return -1;
@@ -1433,9 +1931,11 @@ static inline int match_added_at(const BpeModel *m, const uint8_t *s, size_t i, 
     uint8_t t = m->trig1[b0];
     if (t & 1u) return 1;
     if ((t & 2u) && i + 1 < len) {
-        uint32_t pair = ((uint32_t)b0 << 8) | (uint32_t)s[i + 1];
+        uint8_t b1 = s[i + 1];
+        uint32_t pair = ((uint32_t)b0 << 8) | (uint32_t)b1;
         if (m->trig2_bits[pair >> 3] & (uint8_t)(1u << (pair & 7u))) {
-            for (int32_t e = m->added_head[b0]; e >= 0; e = m->added_entries[e].next) {
+            uint32_t bucket = (((uint32_t)b0 * 257u) ^ (uint32_t)b1) & 1023u;
+            for (int32_t e = m->added_pair_head[bucket]; e >= 0; e = m->added_entries[e].next) {
                 uint32_t alen = m->added_entries[e].len;
                 if (i + alen <= len && memcmp(s + i, m->added_arena + m->added_entries[e].off, alen) == 0) {
                     return 1;
@@ -1453,7 +1953,29 @@ static int scan_document(const BpeModel *m, const uint8_t *s, size_t len, size_t
     const uint8_t *flags = m->scan_flags;
     int allow_lo = (m->regex_mode <= BPE_REGEX_LLAMA3);
     size_t i = 0;
+#ifdef __SSE2__
+    int use_sse = (m->num_added_starts <= 2);
+    __m128i va0 = _mm_set1_epi8((char)(m->num_added_starts >= 1 ? m->added_starts[0] : 0));
+    __m128i va1 = _mm_set1_epi8((char)(m->num_added_starts >= 2 ? m->added_starts[1] : 0));
+#endif
     while (i < len) {
+#ifdef __SSE2__
+        if (use_sse) {
+            while (i + 16 <= len) {
+                __m128i v = _mm_loadu_si128((const __m128i *)(s + i));
+                __m128i hit = v;
+                if (m->num_added_starts >= 1) hit = _mm_or_si128(hit, _mm_cmpeq_epi8(v, va0));
+                if (m->num_added_starts == 2) hit = _mm_or_si128(hit, _mm_cmpeq_epi8(v, va1));
+                int mask = _mm_movemask_epi8(hit);
+                if (mask != 0) {
+                    i += (size_t)__builtin_ctz((unsigned)mask);
+                    break;
+                }
+                i += 16;
+            }
+            if (i >= len) break;
+        }
+#endif
         uint8_t f = flags[s[i]];
         if (!f) { i++; continue; }
         if ((f & 1u) && match_added_at(m, s, i, len)) return 1;
@@ -1850,8 +2372,6 @@ BpePackedResult *bpe_pack_bfd(
     int32_t *bin_sp_next = (int32_t *)malloc((size_t)num_frags * sizeof(int32_t));
     int32_t *bin_doc_head = (int32_t *)malloc((size_t)num_frags * sizeof(int32_t));
     int32_t *bin_doc_tail = (int32_t *)malloc((size_t)num_frags * sizeof(int32_t));
-    int32_t *bin_len = (int32_t *)malloc((size_t)num_frags * sizeof(int32_t));
-    int32_t *bin_cnt = (int32_t *)malloc((size_t)num_frags * sizeof(int32_t));
     int32_t *frag_next = (int32_t *)malloc((size_t)num_frags * sizeof(int32_t));
 
     int32_t tree_size = 1;
@@ -1859,7 +2379,7 @@ BpePackedResult *bpe_pack_bfd(
     int32_t *tree = (int32_t *)calloc((size_t)(2 * tree_size), sizeof(int32_t));
 
     if (!frag_start || !frag_len || !sorted_idx || !count || !sp_head || !sp_tail ||
-        !bin_sp_next || !bin_doc_head || !bin_doc_tail || !bin_len || !bin_cnt || !frag_next || !tree) {
+        !bin_sp_next || !bin_doc_head || !bin_doc_tail || !frag_next || !tree) {
         goto fail;
     }
 
@@ -1923,8 +2443,6 @@ BpePackedResult *bpe_pack_bfd(
             b = num_bins++;
             bin_doc_head[b] = -1;
             bin_doc_tail[b] = -1;
-            bin_len[b] = 0;
-            bin_cnt[b] = 0;
             bin_sp_next[b] = -1;
         }
 
@@ -1932,15 +2450,16 @@ BpePackedResult *bpe_pack_bfd(
         if (bin_doc_tail[b] < 0) bin_doc_head[b] = f;
         else frag_next[bin_doc_tail[b]] = f;
         bin_doc_tail[b] = f;
-        bin_len[b] += L;
-        bin_cnt[b]++;
 
         int32_t new_space = space - L;
         if (new_space > 0) {
-            if (sp_tail[new_space] < 0) sp_head[new_space] = b;
-            else bin_sp_next[sp_tail[new_space]] = b;
+            if (sp_tail[new_space] < 0) {
+                sp_head[new_space] = b;
+                seg_set(tree, tree_size, new_space, new_space);
+            } else {
+                bin_sp_next[sp_tail[new_space]] = b;
+            }
             sp_tail[new_space] = b;
-            seg_set(tree, tree_size, new_space, new_space);
         }
     }
 
@@ -1970,14 +2489,14 @@ BpePackedResult *bpe_pack_bfd(
 
     free(frag_start); free(frag_len); free(sorted_idx); free(count);
     free(sp_head); free(sp_tail); free(bin_sp_next);
-    free(bin_doc_head); free(bin_doc_tail); free(bin_len); free(bin_cnt);
+    free(bin_doc_head); free(bin_doc_tail);
     free(frag_next); free(tree);
     return res;
 
 fail:
     free(frag_start); free(frag_len); free(sorted_idx); free(count);
     free(sp_head); free(sp_tail); free(bin_sp_next);
-    free(bin_doc_head); free(bin_doc_tail); free(bin_len); free(bin_cnt);
+    free(bin_doc_head); free(bin_doc_tail);
     free(frag_next); free(tree);
     bpe_packed_result_free(res);
     return NULL;

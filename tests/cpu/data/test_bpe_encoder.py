@@ -15,7 +15,9 @@ from trl.data_utils import _pack_bfd
 from halo.data.pipeline.text_rows import build_text_row_processor
 from halo.data.preprocessed.bpe_encoder import (
     _SUPPORTED_REGEX_MODES,
+    DirectTextTokenizer,
     build_native_bpe_encoder,
+    load_direct_text_tokenizer,
     pack_bfd_list_array,
 )
 from halo.data.preprocessed.metadata import PreprocessingConfig
@@ -393,6 +395,69 @@ def test_threaded_native_pipeline_matches_single_process_bit_for_bit(packing_str
     got_packed = tokenize_and_pack_text_dataset(ds, tokenizer, cfg_4, split_name="train")
     assert got_packed["input_ids"] == ref_packed["input_ids"]
     assert got_packed["seq_lengths"] == ref_packed["seq_lengths"]
+
+
+def test_direct_text_tokenizer_matches_hf_and_rejects_divergent_configs(tmp_path) -> None:
+    """Direct tokenizer.json load matches HF vocab_size, ids, fallback spans, and refuses extra added_tokens."""
+    hf_tok = _make_bytelevel_fast_tokenizer("qwen3", ignore_merges=False, nfc=True)
+    tok_dir = tmp_path / "tok"
+    hf_tok.save_pretrained(str(tok_dir))
+
+    direct = load_direct_text_tokenizer(str(tok_dir), num_threads=4)
+    assert isinstance(direct, DirectTextTokenizer)
+    try:
+        assert len(direct) == len(hf_tok)
+        assert direct.eos_token == hf_tok.eos_token
+        assert direct.eos_token_id == hf_tok.eos_token_id
+        assert direct.pad_token == (hf_tok.pad_token or hf_tok.eos_token)
+
+        # Include ASCII, handled UTF-8, added tokens, and unhandled emoji to exercise lazy Rust fallback too.
+        docs = [
+            "Hello world, the quick brown fox jumps over 12345!",
+            "Café résumé — naïve 🚀 emoji and <|im_start|> special!",
+            "def f(x): return x + 1\n\n",
+        ] * 40
+        ds = Dataset.from_dict({"text": docs})
+        cfg = PreprocessingConfig(
+            model_name_or_path=str(tok_dir),
+            mode="text",
+            text_field="text",
+            max_length=64,
+            append_eos=True,
+            pack_sequences=True,
+            packing_strategy="bfd",
+            train_on_completions_only=False,
+            num_proc=4,
+        )
+        ref = tokenize_and_pack_text_dataset(ds, hf_tok, cfg, split_name="train")
+        got = tokenize_and_pack_text_dataset(ds, direct, cfg, split_name="train")
+        assert got["input_ids"] == ref["input_ids"]
+        assert got["seq_lengths"] == ref["seq_lengths"]
+    finally:
+        direct.close()
+
+    # Adding added_tokens.json must make load_direct_text_tokenizer refuse and fall back to AutoTokenizer.
+    (tok_dir / "added_tokens.json").write_text('{"<extra>": 99999}', encoding="utf-8")
+    assert load_direct_text_tokenizer(str(tok_dir)) is None
+
+
+def test_build_native_bpe_encoder_disk_path_detects_in_memory_mutation(tmp_path) -> None:
+    """Disk tokenizer.json fast path must reject mutated in-memory backends and fall back to to_str()."""
+    hf_tok = _make_bytelevel_fast_tokenizer("o200k", ignore_merges=True, nfc=False)
+    tok_dir = tmp_path / "tok_mut"
+    hf_tok.save_pretrained(str(tok_dir))
+    tok_json = str(tok_dir / "tokenizer.json")
+
+    enc_disk = build_native_bpe_encoder(hf_tok.backend_tokenizer, tokenizer_file=tok_json, num_threads=4)
+    assert enc_disk is not None
+    assert enc_disk.vocab_size == len(hf_tok)
+    enc_disk.close()
+
+    hf_tok.add_tokens([AddedToken("<|mutated_tok|>", special=True)])
+    enc_mut = build_native_bpe_encoder(hf_tok.backend_tokenizer, tokenizer_file=tok_json, num_threads=4)
+    assert enc_mut is not None
+    assert enc_mut.vocab_size == len(hf_tok)
+    enc_mut.close()
 
 
 if __name__ == "__main__":

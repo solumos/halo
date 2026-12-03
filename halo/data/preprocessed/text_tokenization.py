@@ -31,7 +31,12 @@ from halo.data.pipeline.coordinated_map import (
     run_load_rank_first,
 )
 from halo.data.pipeline.rejected_rows import report_rejected_rows
-from halo.data.preprocessed.bpe_encoder import NativeBpeEncoder, build_native_bpe_encoder, pack_bfd_list_array
+from halo.data.preprocessed.bpe_encoder import (
+    DirectTextTokenizer,
+    NativeBpeEncoder,
+    build_native_bpe_encoder,
+    pack_bfd_list_array,
+)
 from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.model_loading.tokenizer_backend import GigatokenTokenizerProxy, resolve_tokenizer_backend
 from halo.model_loading.tokenizer_setup import reject_unrendered_reasoning_effort
@@ -68,10 +73,43 @@ class _TextWorkState:
 
 # Populated strictly for the lifetime of a fork pool so children inherit it copy-on-write.
 _fork_state: _TextWorkState | None = None
+# Shared read-only int8 ones buffer reused zero-copy across unpacked attention_mask columns.
+_shared_ones_buf: pa.Buffer | None = None
+_shared_ones_len = 0
+_shared_ones_lock = threading.Lock()
+
+
+def _get_shared_ones_array(length: int) -> pa.Array:
+    """Return a zero-copy read-only ``int8`` Arrow array of ``length`` ones."""
+    global _shared_ones_buf, _shared_ones_len
+    if _shared_ones_buf is None or _shared_ones_len < length:
+        with _shared_ones_lock:
+            if _shared_ones_buf is None or _shared_ones_len < length:
+                alloc_len = max(length, 1 << 21)
+                _shared_ones_buf = pa.py_buffer(np.ones(alloc_len, dtype=np.int8))
+                _shared_ones_len = alloc_len
+    return pa.Array.from_buffers(pa.int8(), length, [None, _shared_ones_buf])
+
+
+def _resolve_tokenizer_json_path(tokenizer: Any) -> str | None:
+    """Path to the local ``tokenizer.json`` backing ``tokenizer``, or ``None`` if unavailable."""
+    init_kwargs = getattr(tokenizer, "init_kwargs", None)
+    if isinstance(init_kwargs, dict):
+        tok_file = init_kwargs.get("tokenizer_file")
+        if isinstance(tok_file, str) and os.path.isfile(tok_file):
+            return tok_file
+    name_or_path = getattr(tokenizer, "name_or_path", None)
+    if isinstance(name_or_path, str) and os.path.isdir(name_or_path):
+        candidate = os.path.join(name_or_path, "tokenizer.json")
+        if os.path.isfile(candidate):
+            return candidate
+    return None
 
 
 def _fast_backend_tokenizer(tokenizer: Any) -> Any | None:
     """Underlying Rust ``tokenizers.Tokenizer`` for an unmodified HF fast tokenizer, else ``None``."""
+    if isinstance(tokenizer, DirectTextTokenizer):
+        return tokenizer.backend_tokenizer
     # type(), not isinstance(): GigatokenTokenizerProxy spoofs __class__ and proxies __getattr__.
     if type(tokenizer) is GigatokenTokenizerProxy:
         return None
@@ -125,7 +163,8 @@ def _extract_valid_texts(dataset: Dataset, text_field: str) -> pa.ChunkedArray |
     if pa.types.is_string(column.type) or pa.types.is_large_string(column.type):
         if len(column) == 0:
             return column
-        valid_mask = pc.and_(pc.is_valid(column), pc.greater(pc.utf8_length(column), 0))
+        non_empty = pc.greater(pc.binary_length(column), 0)
+        valid_mask = non_empty if column.null_count == 0 else pc.and_(pc.is_valid(column), non_empty)
         if pc.all(valid_mask).as_py():
             return column
         return pc.filter(column, valid_mask)
@@ -190,11 +229,17 @@ def _ids_array_to_table(
         return pack_arrow_table(pa.Table.from_arrays([ids_array], names=["input_ids"]), max_length, packing_strategy)
     if not include_attention_mask:
         return pa.Table.from_arrays([ids_array], names=["input_ids"])
+    if ids_array.offset == 0 and ids_array.null_count == 0:
+        offsets_arr = ids_array.offsets
+        if int(offsets_arr[0].as_py()) == 0:
+            total_vals = int(offsets_arr[-1].as_py())
+            mask_array = pa.ListArray.from_arrays(offsets_arr, _get_shared_ones_array(total_vals))
+            return pa.Table.from_arrays([ids_array, mask_array], names=["input_ids", "attention_mask"])
     lengths = pc.list_value_length(ids_array).to_numpy(zero_copy_only=False)
     offsets = np.empty(len(lengths) + 1, dtype=np.int32)
     offsets[0] = 0
     np.cumsum(lengths, out=offsets[1:])
-    mask_array = pa.ListArray.from_arrays(offsets, pa.array(np.ones(int(offsets[-1]), dtype=np.int8)))
+    mask_array = pa.ListArray.from_arrays(offsets, _get_shared_ones_array(int(offsets[-1])))
     return pa.Table.from_arrays([ids_array, mask_array], names=["input_ids", "attention_mask"])
 
 
@@ -434,6 +479,10 @@ def _run_threaded_workers(state: _TextWorkState, num_proc: int) -> tuple[pa.Tabl
                 if table is not None and table.num_rows > 0:
                     chunk_tables[chunk_idx] = table
 
+    start_preload = getattr(state.backend, "start_preload", None)
+    if start_preload is not None:
+        start_preload()
+
     with _unpadded_untruncated(state.backend), ThreadPoolExecutor(max_workers=workers) as pool:
         futures = [pool.submit(worker_fn) for _ in range(workers)]
         for future in futures:
@@ -561,7 +610,16 @@ def _run_text_pipeline(
         chunk_size = PACK_BATCH_ROWS
         num_chunks = (valid_count + chunk_size - 1) // chunk_size
         backend = _fast_backend_tokenizer(tokenizer)
-        native_encoder = build_native_bpe_encoder(backend)
+        if isinstance(tokenizer, DirectTextTokenizer):
+            native_encoder: NativeBpeEncoder | None = tokenizer.native_encoder
+            owns_encoder = False
+        else:
+            native_encoder = build_native_bpe_encoder(
+                backend,
+                tokenizer_file=_resolve_tokenizer_json_path(tokenizer),
+                num_threads=num_proc,
+            )
+            owns_encoder = True
         try:
             state = _TextWorkState(
                 text_column=valid_texts,
@@ -584,7 +642,7 @@ def _run_text_pipeline(
             else:
                 table, kept_rows = _run_in_process(state)
         finally:
-            if native_encoder is not None:
+            if owns_encoder and native_encoder is not None:
                 native_encoder.close()
 
         if kept_rows == 0:

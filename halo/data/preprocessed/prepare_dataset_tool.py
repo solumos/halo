@@ -21,7 +21,7 @@ from halo.checkpoint.atomic import DISPLACED_SUFFIX, clear_staging_path
 from halo.data.collators.collator_rules import reject_unpackable_family
 from halo.data.conversation import TEMPLATE_COLUMN_KNOBS
 from halo.data.pipeline.coordinated_map import dataset_num_proc_override, ensure_cache_dir, scratch_dataset_maps
-from halo.data.preprocessed.bpe_encoder import warm_native_bpe_encoder
+from halo.data.preprocessed.bpe_encoder import DirectTextTokenizer, load_direct_text_tokenizer, warm_native_bpe_encoder
 from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.preprocessed.preparation import preprocess_dataset
 from halo.data.render_columns import reject_missing_render_column
@@ -93,6 +93,33 @@ def load_tokenizer(config: PreprocessingConfig) -> PreTrainedTokenizer:
     logger.info(f"EOS token: {tokenizer.eos_token}")
 
     return tokenizer
+
+
+_DEFAULT_LOAD_TOKENIZER = load_tokenizer
+
+
+def _load_text_tokenizer_fast(config: PreprocessingConfig):
+    """Use :func:`load_direct_text_tokenizer` for unmodified local raw-text bakes, else :func:`load_tokenizer`."""
+    if (
+        load_tokenizer is _DEFAULT_LOAD_TOKENIZER
+        and getattr(config, "mode", None) == "text"
+        and not config.is_vlm
+        and getattr(config, "tokenizer_backend", "hf") == "hf"
+        and not (
+            getattr(config, "pad_token", None)
+            or getattr(config, "eos_token", None)
+            or getattr(config, "bos_token", None)
+            or getattr(config, "chat_template", None)
+        )
+    ):
+        direct = load_direct_text_tokenizer(config.model_name_or_path, num_threads=getattr(config, "num_proc", None))
+        if direct is not None:
+            logger.info(f"Loading tokenizer from {config.model_name_or_path}")
+            logger.info(f"Tokenizer vocab size: {len(direct)}")
+            logger.info(f"Pad token: {direct.pad_token}")
+            logger.info(f"EOS token: {direct.eos_token}")
+            return direct
+    return load_tokenizer(config)
 
 
 def load_vlm_processor(config: PreprocessingConfig):
@@ -346,7 +373,7 @@ def run_dataset_preparation(args: PrepareDatasetArguments, config: Preprocessing
             staged = stage_local_output(destination, args.overwrite)
         else:
             staged = stage_remote_output(output_type, output_key, scratch, args)
-        load_tok = load_vlm_processor if config.is_vlm else load_tokenizer
+        load_tok = load_vlm_processor if config.is_vlm else _load_text_tokenizer_fast
         warm_native = (
             getattr(config, "mode", None) == "text"
             and not config.is_vlm
@@ -361,15 +388,19 @@ def run_dataset_preparation(args: PrepareDatasetArguments, config: Preprocessing
             dataset = ds_future.result()
             if warm_future is not None:
                 warm_future.result()
-        require_declared_columns(dataset, config, args.input)
         try:
-            bake(dataset, tokenizer_or_processor, config, staged, scratch)
-            if output_type == "local":
-                publish_local_output(staged, destination)
-        except BaseException:
-            shutil.rmtree(staged, ignore_errors=True)
-            raise
-        if output_type != "local":
-            publish_remote_output(staged, output_type, output_key, args)
+            require_declared_columns(dataset, config, args.input)
+            try:
+                bake(dataset, tokenizer_or_processor, config, staged, scratch)
+                if output_type == "local":
+                    publish_local_output(staged, destination)
+            except BaseException:
+                shutil.rmtree(staged, ignore_errors=True)
+                raise
+            if output_type != "local":
+                publish_remote_output(staged, output_type, output_key, args)
+        finally:
+            if isinstance(tokenizer_or_processor, DirectTextTokenizer):
+                tokenizer_or_processor.close()
 
     logger.info("Done!")
