@@ -51,16 +51,25 @@ class _ParquetChunkDesc(ctypes.Structure):
     ]
 
 
+class _ParquetOutChunk(ctypes.Structure):
+    _fields_ = [
+        ("col_idx", ctypes.c_int32),
+        ("is_large", ctypes.c_int32),
+        ("num_rows", ctypes.c_int64),
+        ("total_bytes", ctypes.c_int64),
+        ("null_count", ctypes.c_int64),
+        ("data", ctypes.c_void_p),
+        ("offsets", ctypes.c_void_p),
+        ("validity", ctypes.c_void_p),
+    ]
+
+
 class _ParquetReadResult(ctypes.Structure):
     _fields_ = [
         ("num_cols", ctypes.c_int32),
         ("num_rows", ctypes.c_int64),
-        ("col_is_large", ctypes.POINTER(ctypes.c_int32)),
-        ("col_total_bytes", ctypes.POINTER(ctypes.c_int64)),
-        ("col_null_counts", ctypes.POINTER(ctypes.c_int64)),
-        ("col_data", ctypes.POINTER(ctypes.c_void_p)),
-        ("col_offsets", ctypes.POINTER(ctypes.c_void_p)),
-        ("col_validity", ctypes.POINTER(ctypes.c_void_p)),
+        ("num_out_chunks", ctypes.c_int32),
+        ("out_chunks", ctypes.POINTER(_ParquetOutChunk)),
         ("error_code", ctypes.c_int32),
     ]
 
@@ -231,36 +240,43 @@ def _build_chunk_descriptors(
 def _wrap_native_columns(
     lib: ctypes.CDLL,
     res_ptr: ctypes.POINTER(_ParquetReadResult),
-    num_cols: int,
-    num_rows: int,
-) -> list[pa.Array]:
-    """Adopt C-allocated 64-byte-aligned column buffers into Arrow string/large_string arrays zero-copy."""
+    col_wants_large: list[int],
+) -> list[pa.Array | pa.ChunkedArray]:
+    """Adopt C-allocated 64-byte-aligned chunk buffers into Arrow string/large_string columns zero-copy."""
     res = res_ptr.contents
     owner = _NativeResultOwner(lib, res_ptr)
-    arrays: list[pa.Array] = []
-    bm_bytes = (num_rows + 7) // 8
-    for c in range(num_cols):
-        is_large = bool(res.col_is_large[c])
-        total_bytes = int(res.col_total_bytes[c])
-        null_count = int(res.col_null_counts[c])
-        data_addr = int(res.col_data[c])
-        off_addr = int(res.col_offsets[c])
-        val_addr = int(res.col_validity[c] or 0)
+    num_cols = len(col_wants_large)
+    col_chunks: list[list[pa.Array]] = [[] for _ in range(num_cols)]
+    for i in range(int(res.num_out_chunks)):
+        ch = res.out_chunks[i]
+        c = int(ch.col_idx)
+        is_large = bool(ch.is_large)
+        n_rows = int(ch.num_rows)
+        total_bytes = int(ch.total_bytes)
+        null_count = int(ch.null_count)
+        data_addr = int(ch.data or 0)
+        off_addr = int(ch.offsets or 0)
+        val_addr = int(ch.validity or 0)
 
-        off_bytes = (num_rows + 1) * (8 if is_large else 4)
+        off_bytes = (n_rows + 1) * (8 if is_large else 4)
+        bm_bytes = (n_rows + 7) // 8
         data_buf = pa.foreign_buffer(data_addr, total_bytes, base=owner)
         offsets_buf = pa.foreign_buffer(off_addr, off_bytes, base=owner)
         validity_buf = pa.foreign_buffer(val_addr, bm_bytes, base=owner) if null_count > 0 else None
         pa_type = pa.large_string() if is_large else pa.string()
-        arrays.append(
+        col_chunks[c].append(
             pa.Array.from_buffers(
                 pa_type,
-                num_rows,
+                n_rows,
                 [validity_buf, offsets_buf, data_buf],
                 null_count=null_count,
             )
         )
-    return arrays
+    out: list[pa.Array | pa.ChunkedArray] = []
+    for c, chunks in enumerate(col_chunks):
+        pa_type = pa.large_string() if col_wants_large[c] else pa.string()
+        out.append(chunks[0] if len(chunks) == 1 else pa.chunked_array(chunks, type=pa_type))
+    return out
 
 
 def warm_parallel_parquet_reader() -> None:
@@ -347,7 +363,7 @@ def read_parquet_table_parallel(
         lib.pq_result_free(res_ptr)
         return pq.read_table(path)
 
-    native_arrays = _wrap_native_columns(lib, res_ptr, len(c99_col_indices), meta.num_rows)
+    native_arrays = _wrap_native_columns(lib, res_ptr, col_wants_large)
     native_by_idx = dict(zip(c99_col_indices, native_arrays, strict=True))
     columns: list[pa.Array | pa.ChunkedArray] = []
     for col_idx, field in enumerate(arrow_schema):

@@ -35,6 +35,71 @@ void bpe_multi_packed_result_free(BpeMultiPackedResult *res) {
     free(res);
 }
 
+void bfd_scratch_free(BfdScratch *sc) {
+    if (!sc) return;
+    free(sc->frag_start);
+    free(sc->frag_len);
+    free(sc->bin_doc_head);
+    free(sc->frag_next);
+    free(sc->sorted_idx);
+    free(sc->count);
+    free(sc->sp_head);
+    free(sc->sp_tail);
+    free(sc->bin_sp_next);
+    free(sc->bin_doc_tail);
+    free(sc->tree);
+    memset(sc, 0, sizeof(*sc));
+}
+
+static int bfd_scratch_ensure(BfdScratch *sc, int32_t num_frags, int32_t seq_length, int32_t tree_size) {
+    if (num_frags > sc->frag_cap) {
+        int64_t ncap64 = sc->frag_cap ? (int64_t)sc->frag_cap * 2 : 2048;
+        while (ncap64 < (int64_t)num_frags) ncap64 *= 2;
+        if (ncap64 > INT32_MAX) ncap64 = INT32_MAX;
+        int32_t ncap = (int32_t)ncap64;
+        int32_t *a0 = (int32_t *)malloc((size_t)ncap * sizeof(int32_t));
+        int32_t *a1 = (int32_t *)malloc((size_t)ncap * sizeof(int32_t));
+        int32_t *a2 = (int32_t *)malloc((size_t)ncap * sizeof(int32_t));
+        int32_t *a3 = (int32_t *)malloc((size_t)ncap * sizeof(int32_t));
+        int32_t *a4 = (int32_t *)malloc((size_t)ncap * sizeof(int32_t));
+        int32_t *a5 = (int32_t *)malloc((size_t)ncap * sizeof(int32_t));
+        int32_t *a6 = (int32_t *)malloc((size_t)ncap * sizeof(int32_t));
+        if (!a0 || !a1 || !a2 || !a3 || !a4 || !a5 || !a6) {
+            free(a0); free(a1); free(a2); free(a3); free(a4); free(a5); free(a6);
+            return -1;
+        }
+        free(sc->frag_start); sc->frag_start = a0;
+        free(sc->frag_len); sc->frag_len = a1;
+        free(sc->bin_doc_head); sc->bin_doc_head = a2;
+        free(sc->frag_next); sc->frag_next = a3;
+        free(sc->sorted_idx); sc->sorted_idx = a4;
+        free(sc->bin_sp_next); sc->bin_sp_next = a5;
+        free(sc->bin_doc_tail); sc->bin_doc_tail = a6;
+        sc->frag_cap = ncap;
+    }
+    if (seq_length > sc->seq_cap) {
+        int32_t *c0 = (int32_t *)malloc((size_t)(seq_length + 1) * sizeof(int32_t));
+        int32_t *c1 = (int32_t *)malloc((size_t)(seq_length + 1) * sizeof(int32_t));
+        int32_t *c2 = (int32_t *)malloc((size_t)(seq_length + 1) * sizeof(int32_t));
+        if (!c0 || !c1 || !c2) {
+            free(c0); free(c1); free(c2);
+            return -1;
+        }
+        free(sc->count); sc->count = c0;
+        free(sc->sp_head); sc->sp_head = c1;
+        free(sc->sp_tail); sc->sp_tail = c2;
+        sc->seq_cap = seq_length;
+    }
+    if (tree_size > sc->tree_cap) {
+        int32_t *tr = (int32_t *)malloc((size_t)tree_size * 2u * sizeof(int32_t));
+        if (!tr) return -1;
+        free(sc->tree);
+        sc->tree = tr;
+        sc->tree_cap = tree_size;
+    }
+    return 0;
+}
+
 static inline void seg_set(int32_t *tree, int32_t tree_size, int32_t val, int32_t set_val) {
     int32_t i = tree_size + val - 1;
     tree[i] = set_val;
@@ -55,28 +120,18 @@ static inline int32_t seg_search(const int32_t *tree, int32_t tree_size, int32_t
 }
 
 typedef struct {
-    int32_t  num_frags;
-    int32_t  num_bins;
-    int64_t  total_ids;
-    int32_t *frag_start;
-    int32_t *frag_len;
-    int32_t *bin_doc_head;
-    int32_t *frag_next;
+    int32_t num_frags;
+    int32_t num_bins;
+    int64_t total_ids;
 } BfdPlan;
 
-static void bfd_plan_free(BfdPlan *p) {
-    free(p->frag_start);
-    free(p->frag_len);
-    free(p->bin_doc_head);
-    free(p->frag_next);
-}
-
-/* Plan BFD bin assignments matching trl.data_utils._pack_bfd bit-for-bit. Returns 0 on success, -1 on OOM/overflow. */
+/* Plan BFD bin assignments into sc's buffers matching trl.data_utils._pack_bfd bit-for-bit. */
 static int bfd_plan_bins(
     const int32_t *in_offsets, int64_t arr_offset, int32_t num_rows,
-    int32_t seq_length, int32_t split_overflow, BfdPlan *plan
+    int32_t seq_length, int32_t split_overflow, BfdScratch *sc, BfdPlan *plan
 ) {
     memset(plan, 0, sizeof(*plan));
+    if (seq_length <= 0 || seq_length > (1 << 30)) return -1;
     int64_t num_frags_64 = 0;
     int64_t total_ids = 0;
     for (int32_t i = 0; i < num_rows; i++) {
@@ -85,7 +140,7 @@ static int bfd_plan_bins(
         int32_t rlen = s1 - s0;
         if (rlen <= 0) continue;
         if (split_overflow) {
-            num_frags_64 += (int64_t)(rlen + seq_length - 1) / (int64_t)seq_length;
+            num_frags_64 += ((int64_t)rlen + (int64_t)seq_length - 1) / (int64_t)seq_length;
             total_ids += (int64_t)rlen;
         } else {
             int32_t flen = rlen < seq_length ? rlen : seq_length;
@@ -97,32 +152,24 @@ static int bfd_plan_bins(
     if (num_frags_64 > INT32_MAX - 1 || total_ids > INT32_MAX - 1) return -1;
 
     int32_t num_frags = (int32_t)num_frags_64;
-    plan->num_frags = num_frags;
-    plan->total_ids = total_ids;
-
-    plan->frag_start = (int32_t *)malloc((size_t)num_frags * sizeof(int32_t));
-    plan->frag_len = (int32_t *)malloc((size_t)num_frags * sizeof(int32_t));
-    plan->bin_doc_head = (int32_t *)malloc((size_t)num_frags * sizeof(int32_t));
-    plan->frag_next = (int32_t *)malloc((size_t)num_frags * sizeof(int32_t));
-
-    int32_t *sorted_idx = (int32_t *)malloc((size_t)num_frags * sizeof(int32_t));
-    int32_t *count = (int32_t *)calloc((size_t)(seq_length + 1), sizeof(int32_t));
-    int32_t *sp_head = (int32_t *)malloc((size_t)(seq_length + 1) * sizeof(int32_t));
-    int32_t *sp_tail = (int32_t *)malloc((size_t)(seq_length + 1) * sizeof(int32_t));
-    int32_t *bin_sp_next = (int32_t *)malloc((size_t)num_frags * sizeof(int32_t));
-    int32_t *bin_doc_tail = (int32_t *)malloc((size_t)num_frags * sizeof(int32_t));
-
     int32_t tree_size = 1;
     while (tree_size < seq_length) tree_size <<= 1;
-    int32_t *tree = (int32_t *)calloc((size_t)(2 * tree_size), sizeof(int32_t));
+    if (bfd_scratch_ensure(sc, num_frags, seq_length, tree_size) != 0) return -1;
 
-    if (!plan->frag_start || !plan->frag_len || !plan->bin_doc_head || !plan->frag_next ||
-        !sorted_idx || !count || !sp_head || !sp_tail || !bin_sp_next || !bin_doc_tail || !tree) {
-        free(sorted_idx); free(count); free(sp_head); free(sp_tail);
-        free(bin_sp_next); free(bin_doc_tail); free(tree);
-        bfd_plan_free(plan);
-        return -1;
-    }
+    int32_t *frag_start = sc->frag_start;
+    int32_t *frag_len = sc->frag_len;
+    int32_t *bin_doc_head = sc->bin_doc_head;
+    int32_t *frag_next = sc->frag_next;
+    int32_t *sorted_idx = sc->sorted_idx;
+    int32_t *count = sc->count;
+    int32_t *sp_head = sc->sp_head;
+    int32_t *sp_tail = sc->sp_tail;
+    int32_t *bin_sp_next = sc->bin_sp_next;
+    int32_t *bin_doc_tail = sc->bin_doc_tail;
+    int32_t *tree = sc->tree;
+
+    memset(count, 0, ((size_t)seq_length + 1u) * sizeof(int32_t));
+    memset(tree, 0, (size_t)tree_size * 2u * sizeof(int32_t));
 
     int32_t fcur = 0;
     for (int32_t i = 0; i < num_rows; i++) {
@@ -135,16 +182,16 @@ static int bfd_plan_bins(
             while (pos < s1) {
                 int32_t rem = s1 - pos;
                 int32_t flen = rem < seq_length ? rem : seq_length;
-                plan->frag_start[fcur] = pos;
-                plan->frag_len[fcur] = flen;
+                frag_start[fcur] = pos;
+                frag_len[fcur] = flen;
                 count[flen]++;
                 fcur++;
                 pos += flen;
             }
         } else {
             int32_t flen = rlen < seq_length ? rlen : seq_length;
-            plan->frag_start[fcur] = s0;
-            plan->frag_len[fcur] = flen;
+            frag_start[fcur] = s0;
+            frag_len[fcur] = flen;
             count[flen]++;
             fcur++;
         }
@@ -157,15 +204,16 @@ static int bfd_plan_bins(
         count[L] = acc;
         acc += c;
     }
-    for (int32_t f = 0; f < num_frags; f++) sorted_idx[count[plan->frag_len[f]]++] = f;
+    for (int32_t f = 0; f < num_frags; f++) sorted_idx[count[frag_len[f]]++] = f;
 
-    for (int32_t s = 0; s <= seq_length; s++) { sp_head[s] = -1; sp_tail[s] = -1; }
+    memset(sp_head, 0xFF, (size_t)(seq_length + 1) * sizeof(int32_t));
+    memset(sp_tail, 0xFF, (size_t)(seq_length + 1) * sizeof(int32_t));
     seg_set(tree, tree_size, seq_length, seq_length);
     int32_t num_bins = 0;
 
     for (int32_t k = 0; k < num_frags; k++) {
         int32_t f = sorted_idx[k];
-        int32_t L = plan->frag_len[f];
+        int32_t L = frag_len[f];
         int32_t space = seg_search(tree, tree_size, L);
         int32_t b;
         if (space < seq_length) {
@@ -178,14 +226,14 @@ static int bfd_plan_bins(
             bin_sp_next[b] = -1;
         } else {
             b = num_bins++;
-            plan->bin_doc_head[b] = -1;
+            bin_doc_head[b] = -1;
             bin_doc_tail[b] = -1;
             bin_sp_next[b] = -1;
         }
 
-        plan->frag_next[f] = -1;
-        if (bin_doc_tail[b] < 0) plan->bin_doc_head[b] = f;
-        else plan->frag_next[bin_doc_tail[b]] = f;
+        frag_next[f] = -1;
+        if (bin_doc_tail[b] < 0) bin_doc_head[b] = f;
+        else frag_next[bin_doc_tail[b]] = f;
         bin_doc_tail[b] = f;
 
         int32_t new_space = space - L;
@@ -200,26 +248,31 @@ static int bfd_plan_bins(
         }
     }
 
+    plan->num_frags = num_frags;
     plan->num_bins = num_bins;
-    free(sorted_idx); free(count); free(sp_head); free(sp_tail);
-    free(bin_sp_next); free(bin_doc_tail); free(tree);
+    plan->total_ids = total_ids;
     return 0;
 }
 
-BpePackedResult *bpe_pack_bfd(
+BpePackedResult *bpe_pack_bfd_with_scratch(
     const int32_t *in_ids, const int32_t *in_offsets, int64_t arr_offset,
-    int32_t num_rows, int32_t seq_length, int32_t split_overflow
+    int32_t num_rows, int32_t seq_length, int32_t split_overflow, BfdScratch *sc
 ) {
     if (seq_length <= 0 || num_rows < 0) return NULL;
     BpePackedResult *res = (BpePackedResult *)calloc(1, sizeof(BpePackedResult));
     if (!res) return NULL;
 
+    BfdScratch local_sc = {0};
+    BfdScratch *use_sc = sc ? sc : &local_sc;
+
     BfdPlan plan;
-    if (bfd_plan_bins(in_offsets, arr_offset, num_rows, seq_length, split_overflow, &plan) != 0) {
+    if (bfd_plan_bins(in_offsets, arr_offset, num_rows, seq_length, split_overflow, use_sc, &plan) != 0) {
+        if (!sc) bfd_scratch_free(&local_sc);
         bpe_packed_result_free(res);
         return NULL;
     }
     if (plan.num_frags == 0) {
+        if (!sc) bfd_scratch_free(&local_sc);
         res->offsets = (int32_t *)calloc(1, sizeof(int32_t));
         res->seq_offsets = (int32_t *)calloc(1, sizeof(int32_t));
         if (!res->offsets || !res->seq_offsets) { bpe_packed_result_free(res); return NULL; }
@@ -231,7 +284,7 @@ BpePackedResult *bpe_pack_bfd(
     res->seq_lengths = (int32_t *)malloc((size_t)plan.num_frags * sizeof(int32_t));
     res->seq_offsets = (int32_t *)malloc((size_t)(plan.num_bins + 1) * sizeof(int32_t));
     if (!res->ids || !res->offsets || !res->seq_lengths || !res->seq_offsets) {
-        bfd_plan_free(&plan);
+        if (!sc) bfd_scratch_free(&local_sc);
         bpe_packed_result_free(res);
         return NULL;
     }
@@ -239,10 +292,14 @@ BpePackedResult *bpe_pack_bfd(
     int32_t id_w = 0, sq_w = 0;
     res->offsets[0] = 0;
     res->seq_offsets[0] = 0;
+    const int32_t *bin_doc_head = use_sc->bin_doc_head;
+    const int32_t *frag_next = use_sc->frag_next;
+    const int32_t *frag_len = use_sc->frag_len;
+    const int32_t *frag_start = use_sc->frag_start;
     for (int32_t b = 0; b < plan.num_bins; b++) {
-        for (int32_t f = plan.bin_doc_head[b]; f >= 0; f = plan.frag_next[f]) {
-            int32_t flen = plan.frag_len[f];
-            memcpy(res->ids + id_w, in_ids + plan.frag_start[f], (size_t)flen * sizeof(int32_t));
+        for (int32_t f = bin_doc_head[b]; f >= 0; f = frag_next[f]) {
+            int32_t flen = frag_len[f];
+            memcpy(res->ids + id_w, in_ids + frag_start[f], (size_t)flen * sizeof(int32_t));
             id_w += flen;
             res->seq_lengths[sq_w++] = flen;
         }
@@ -252,8 +309,15 @@ BpePackedResult *bpe_pack_bfd(
     res->num_ids = (int64_t)id_w;
     res->num_frags = sq_w;
     res->num_bins = plan.num_bins;
-    bfd_plan_free(&plan);
+    if (!sc) bfd_scratch_free(&local_sc);
     return res;
+}
+
+BpePackedResult *bpe_pack_bfd(
+    const int32_t *in_ids, const int32_t *in_offsets, int64_t arr_offset,
+    int32_t num_rows, int32_t seq_length, int32_t split_overflow
+) {
+    return bpe_pack_bfd_with_scratch(in_ids, in_offsets, arr_offset, num_rows, seq_length, split_overflow, NULL);
 }
 
 BpeMultiPackedResult *bpe_pack_bfd_columns(
@@ -276,12 +340,15 @@ BpeMultiPackedResult *bpe_pack_bfd_columns(
     if (!res) return NULL;
     res->num_cols = num_cols;
 
+    BfdScratch sc = {0};
     BfdPlan plan;
-    if (bfd_plan_bins(in_offsets, arr_offset, num_rows, seq_length, split_overflow, &plan) != 0) {
+    if (bfd_plan_bins(in_offsets, arr_offset, num_rows, seq_length, split_overflow, &sc, &plan) != 0) {
+        bfd_scratch_free(&sc);
         bpe_multi_packed_result_free(res);
         return NULL;
     }
     if (plan.num_frags == 0) {
+        bfd_scratch_free(&sc);
         res->col_data = (uint8_t **)calloc((size_t)num_cols, sizeof(uint8_t *));
         res->offsets = (int32_t *)calloc(1, sizeof(int32_t));
         res->seq_offsets = (int32_t *)calloc(1, sizeof(int32_t));
@@ -297,7 +364,7 @@ BpeMultiPackedResult *bpe_pack_bfd_columns(
     res->seq_lengths = (int32_t *)malloc((size_t)plan.num_frags * sizeof(int32_t));
     res->seq_offsets = (int32_t *)malloc((size_t)(plan.num_bins + 1) * sizeof(int32_t));
     if (!res->col_data || !res->offsets || !res->seq_lengths || !res->seq_offsets) {
-        bfd_plan_free(&plan);
+        bfd_scratch_free(&sc);
         bpe_multi_packed_result_free(res);
         return NULL;
     }
@@ -305,7 +372,7 @@ BpeMultiPackedResult *bpe_pack_bfd_columns(
         size_t nbytes = (size_t)plan.total_ids * (size_t)col_elem_bytes[c];
         res->col_data[c] = (uint8_t *)malloc(nbytes ? nbytes : 1u);
         if (!res->col_data[c]) {
-            bfd_plan_free(&plan);
+            bfd_scratch_free(&sc);
             bpe_multi_packed_result_free(res);
             return NULL;
         }
@@ -315,9 +382,9 @@ BpeMultiPackedResult *bpe_pack_bfd_columns(
     res->offsets[0] = 0;
     res->seq_offsets[0] = 0;
     for (int32_t b = 0; b < plan.num_bins; b++) {
-        for (int32_t f = plan.bin_doc_head[b]; f >= 0; f = plan.frag_next[f]) {
-            int32_t flen = plan.frag_len[f];
-            int32_t fstart = plan.frag_start[f];
+        for (int32_t f = sc.bin_doc_head[b]; f >= 0; f = sc.frag_next[f]) {
+            int32_t flen = sc.frag_len[f];
+            int32_t fstart = sc.frag_start[f];
             for (int32_t c = 0; c < num_cols; c++) {
                 size_t eb = (size_t)col_elem_bytes[c];
                 memcpy(res->col_data[c] + (size_t)id_w * eb, col_vals[c] + (size_t)fstart * eb, (size_t)flen * eb);
@@ -331,6 +398,6 @@ BpeMultiPackedResult *bpe_pack_bfd_columns(
     res->num_ids = (int64_t)id_w;
     res->num_frags = sq_w;
     res->num_bins = plan.num_bins;
-    bfd_plan_free(&plan);
+    bfd_scratch_free(&sc);
     return res;
 }

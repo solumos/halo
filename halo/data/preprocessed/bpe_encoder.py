@@ -30,6 +30,7 @@ _C_DIR = Path(__file__).parent
 _C_UNITS: tuple[tuple[str, str], ...] = (
     ("bpe_model.c", "-O1"),
     ("bpe_encode.c", "-O1"),
+    ("bpe_batches.c", "-O1"),
     ("bpe_pack.c", "-O2"),
 )
 _H_FILES: tuple[str, ...] = ("bpe_types.h", "bpe_unicode_table.h")
@@ -664,6 +665,8 @@ class NativeBpeEncoder:
                     ctypes.byref(final_num_ids),
                 )
             )
+            if out_docs < 0:
+                raise OverflowError("Native BPE splice output exceeded int32 Arrow list offsets.")
             if out_docs == 0:
                 return _EMPTY_IDS_ARRAY
             return pa.ListArray.from_arrays(

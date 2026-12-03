@@ -21,11 +21,11 @@
 
 #define MERGE_EMPTY_KEY UINT64_MAX
 
-/* Per-worker word cache: large enough to avoid resets over 6k-doc worker slices. */
-#define WORD_CACHE_SLOTS    262144u
+/* Per-worker L2-resident word cache: 32K * 32B = 1 MiB fits in L2; <=16B keys and <=2-token vals sit inline. */
+#define WORD_CACHE_SLOTS    32768u
 #define WORD_CACHE_MASK     (WORD_CACHE_SLOTS - 1u)
-#define WORD_CACHE_KEY_CAP  (6u * 1024u * 1024u)
-#define WORD_CACHE_VAL_CAP  (1024u * 1024u)
+#define WORD_CACHE_KEY_CAP  (512u * 1024u)
+#define WORD_CACHE_VAL_CAP  (128u * 1024u)
 #define WORD_CACHE_MAX_WORD 64u
 
 #define STACK_BPE_LIMIT 64
@@ -65,6 +65,7 @@ typedef struct {
     int32_t    sp_ascii_to_id[128];
     int32_t    sp_byte_to_id[256];
     uint8_t    sp_u_left_ok[256];
+    uint64_t   sp_cross[128][2]; /* bit (a, b) = 1 if any merge has p1 ending in a and p2 starting in b (' ' = U+2581) */
     SpCpSlot  *sp_cp_map;
     uint32_t   sp_cp_mask;
 
@@ -93,12 +94,17 @@ typedef struct {
     int32_t    num_added;
 } BpeModel;
 
+/* 32-byte slot (2 slots per 64B cache line). For key_len <= 16, k0/k1 store the raw zero-padded key;
+ * for key_len > 16, k0 stores the 64-bit hash and k1 stores key_off in key_arena.
+ * For val_len <= 2, val0/val1 store token ids directly; for val_len > 2, val0 stores offset in val_arena. */
 typedef struct {
-    uint64_t hash;
-    uint32_t key_off;
+    uint64_t k0;
+    uint64_t k1;
+    uint32_t hash32;
+    int32_t  val0;
+    int32_t  val1;
     uint16_t key_len;
     uint16_t val_len;
-    uint32_t val_off;
 } WordCacheSlot;
 
 typedef struct {
@@ -108,6 +114,23 @@ typedef struct {
     int32_t       *val_arena;
     size_t         val_used;
 } BpeWorkerCache;
+
+typedef struct {
+    int32_t *data;
+    int64_t  len;
+    int64_t  cap;
+} IdVec;
+
+typedef struct {
+    int32_t *doc_idx;
+    int32_t *insert_pos;
+    int64_t *byte_start;
+    int64_t *byte_end;
+    int32_t *chunk_idx;
+    int32_t  len;
+    int32_t  cap;
+    int      track_chunk;
+} FbVec;
 
 typedef struct {
     int32_t *ids;
@@ -144,6 +167,23 @@ typedef struct {
     int32_t *seq_lengths;
     int32_t *seq_offsets;
 } BpeMultiPackedResult;
+
+typedef struct {
+    int32_t  frag_cap;
+    int32_t  seq_cap;
+    int32_t  tree_cap;
+    int32_t *frag_start;
+    int32_t *frag_len;
+    int32_t *bin_doc_head;
+    int32_t *frag_next;
+    int32_t *sorted_idx;
+    int32_t *count;
+    int32_t *sp_head;
+    int32_t *sp_tail;
+    int32_t *bin_sp_next;
+    int32_t *bin_doc_tail;
+    int32_t *tree;
+} BfdScratch;
 
 typedef struct {
     const uint8_t *data;
@@ -276,7 +316,28 @@ static inline size_t decode_utf8_cp(const uint8_t *s, size_t p, size_t end, uint
     return 0;
 }
 
-/* Cross-unit prototypes (bpe_pack.c -> bpe_encode.c). */
+/* Cross-unit prototypes. */
+int idvec_grow(IdVec *v, int64_t extra);
+
+static inline int idvec_reserve(IdVec *v, int64_t extra) {
+    if (__builtin_expect(v->len + extra <= v->cap, 1)) return 0;
+    return idvec_grow(v, extra);
+}
+
+BpeWorkerCache *bpe_cache_create(void);
+void bpe_cache_free(BpeWorkerCache *c);
+void fbvec_free(FbVec *f);
+int bpe_encode_one_doc(
+    const BpeModel *m, BpeWorkerCache *cache, const uint8_t *s, int64_t b0, int64_t b1,
+    int32_t doc_idx, int32_t chunk_id, int32_t eos_id, int32_t cap,
+    IdVec *ids, FbVec *fb, int32_t *doc_offs, int *has_empty_doc
+);
+
+void bfd_scratch_free(BfdScratch *sc);
+BpePackedResult *bpe_pack_bfd_with_scratch(
+    const int32_t *in_ids, const int32_t *in_offsets, int64_t arr_offset,
+    int32_t num_rows, int32_t seq_length, int32_t split_overflow, BfdScratch *sc
+);
 BpePackedResult *bpe_pack_bfd(
     const int32_t *in_ids, const int32_t *in_offsets, int64_t arr_offset,
     int32_t num_rows, int32_t seq_length, int32_t split_overflow

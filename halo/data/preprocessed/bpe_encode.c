@@ -1,6 +1,7 @@
 /*
- * Hot C99 ByteLevel-BPE & SentencePiece-BPE encoder: full Unicode 15.0 pre-tokenizer DFAs,
- * SSE2 added-token/UTF-8 scanner, per-worker word cache, fallback splicer, and pthread batch runner.
+ * Hot C99 ByteLevel-BPE & SentencePiece-BPE encoder compiled uniformly at -O1:
+ * full Unicode 15.0 pre-tokenizer DFAs with pure-ASCII fast paths, L2-resident
+ * inline-key/val word cache, exact SP pair-cut scanner, and SSE2 document scan.
  */
 #include "bpe_types.h"
 #include "bpe_unicode_table.h"
@@ -38,12 +39,16 @@ static const uint8_t ASCII_CLASS[128] = {
     /* 0x60..0x67 */ CC_PUNCT, CC_LOWER, CC_LOWER, CC_LOWER, CC_LOWER, CC_LOWER, CC_LOWER, CC_LOWER,
     /* 0x68..0x6F */ CC_LOWER, CC_LOWER, CC_LOWER, CC_LOWER, CC_LOWER, CC_LOWER, CC_LOWER, CC_LOWER,
     /* 0x70..0x77 */ CC_LOWER, CC_LOWER, CC_LOWER, CC_LOWER, CC_LOWER, CC_LOWER, CC_LOWER, CC_LOWER,
-    /* 0x78..0x7F */ CC_LOWER, CC_LOWER, CC_LOWER, CC_PUNCT, CC_PUNCT, CC_PUNCT, CC_PUNCT, CC_PUNCT
+    /* 0x78..0x7F */ CC_LOWER, CC_LOWER, CC_LOWER, CC_PUNCT, CC_PUNCT, CC_PUNCT, CC_PUNCT, CC_PUNCT,
 };
 
 static const uint8_t NIBBLE_TO_CC[8] = {
     0u, CC_UPPER, CC_LOWER, CC_OTHER_LETTER, CC_MARK, CC_DIGIT, CC_SPACE, CC_PUNCT
 };
+
+static inline int is_ascii_letter(uint8_t c) {
+    return (unsigned)((c | 0x20u) - 'a') <= 25u;
+}
 
 static inline uint8_t classify_utf8_non_ascii(
     const uint8_t *s, size_t p, size_t end, int has_nfc, size_t *out_len
@@ -63,7 +68,7 @@ static inline uint8_t classify_utf8_non_ascii(
 
 static inline size_t decode_cls(const uint8_t *s, size_t p, size_t end, int has_nfc, uint8_t *out_cls) {
     uint8_t b0 = s[p];
-    if (b0 < 0x80u) {
+    if (__builtin_expect(b0 < 0x80u, 1)) {
         *out_cls = ASCII_CLASS[b0];
         return 1;
     }
@@ -105,7 +110,59 @@ static inline int sp_cp_lookup(const BpeModel *m, uint32_t cp, int32_t *out_id) 
     }
 }
 
-/* ---------------------- Per-worker word cache ---------------------------- */
+/* ---------------------- IdVec & FbVec helpers ---------------------------- */
+
+int idvec_grow(IdVec *v, int64_t extra) {
+    int64_t ncap = v->cap ? v->cap * 2 : 4096;
+    while (ncap < v->len + extra) ncap *= 2;
+    int32_t *nd = (int32_t *)realloc(v->data, (size_t)ncap * sizeof(int32_t));
+    if (!nd) return -1;
+    v->data = nd;
+    v->cap = ncap;
+    return 0;
+}
+
+void fbvec_free(FbVec *f) {
+    free(f->doc_idx);
+    free(f->insert_pos);
+    free(f->byte_start);
+    free(f->byte_end);
+    free(f->chunk_idx);
+}
+
+static int fbvec_push(FbVec *f, int32_t doc, int32_t ins, int64_t b0, int64_t b1, int32_t chunk_id) {
+    if (f->len == f->cap) {
+        int32_t ncap = f->cap ? f->cap * 2 : 128;
+        int32_t *nd = (int32_t *)realloc(f->doc_idx, (size_t)ncap * sizeof(int32_t));
+        int32_t *ni = (int32_t *)realloc(f->insert_pos, (size_t)ncap * sizeof(int32_t));
+        int64_t *ns = (int64_t *)realloc(f->byte_start, (size_t)ncap * sizeof(int64_t));
+        int64_t *ne = (int64_t *)realloc(f->byte_end, (size_t)ncap * sizeof(int64_t));
+        int32_t *nc = f->track_chunk ? (int32_t *)realloc(f->chunk_idx, (size_t)ncap * sizeof(int32_t)) : NULL;
+        if (!nd || !ni || !ns || !ne || (f->track_chunk && !nc)) {
+            if (nd) f->doc_idx = nd;
+            if (ni) f->insert_pos = ni;
+            if (ns) f->byte_start = ns;
+            if (ne) f->byte_end = ne;
+            if (nc) f->chunk_idx = nc;
+            return -1;
+        }
+        f->doc_idx = nd;
+        f->insert_pos = ni;
+        f->byte_start = ns;
+        f->byte_end = ne;
+        if (f->track_chunk) f->chunk_idx = nc;
+        f->cap = ncap;
+    }
+    int32_t idx = f->len++;
+    f->doc_idx[idx] = doc;
+    f->insert_pos[idx] = ins;
+    f->byte_start[idx] = b0;
+    f->byte_end[idx] = b1;
+    if (f->track_chunk) f->chunk_idx[idx] = chunk_id;
+    return 0;
+}
+
+/* ---------------------- L2-resident inline word cache -------------------- */
 
 BpeWorkerCache *bpe_cache_create(void) {
     BpeWorkerCache *c = (BpeWorkerCache *)calloc(1, sizeof(BpeWorkerCache));
@@ -134,28 +191,120 @@ static void bpe_cache_reset(BpeWorkerCache *c) {
     c->val_used = 0;
 }
 
-static inline void word_cache_put(
-    BpeWorkerCache *cache, uint64_t h, uint32_t slot_idx,
-    const uint8_t *word, size_t wlen, const int32_t *syms, int n
+static inline void load_short_key16(
+    const uint8_t *p, size_t len, size_t avail, uint64_t *o0, uint64_t *o1
 ) {
-    if (cache->key_used + wlen > WORD_CACHE_KEY_CAP || cache->val_used + (size_t)n > WORD_CACHE_VAL_CAP) {
+    if (__builtin_expect(avail >= 16u, 1)) {
+        uint64_t a, b;
+        memcpy(&a, p, 8);
+        memcpy(&b, p + 8, 8);
+        if (len <= 8u) {
+            uint64_t mask = (len == 8u) ? ~0ULL : ((1ULL << (len * 8u)) - 1ULL);
+            *o0 = a & mask;
+            *o1 = 0ULL;
+        } else {
+            size_t rem = len - 8u;
+            uint64_t mask = (rem == 8u) ? ~0ULL : ((1ULL << (rem * 8u)) - 1ULL);
+            *o0 = a;
+            *o1 = b & mask;
+        }
+        return;
+    }
+    uint8_t buf[16] = {0};
+    for (size_t i = 0; i < len; i++) buf[i] = p[i];
+    memcpy(o0, buf, 8);
+    memcpy(o1, buf + 8, 8);
+}
+
+#ifdef __GNUC__
+static inline __attribute__((always_inline)) int emit_cache_slot(
+#else
+static inline int emit_cache_slot(
+#endif
+    const BpeWorkerCache *cache, const WordCacheSlot *sl, IdVec *out
+) {
+    uint16_t vn = sl->val_len;
+    if (idvec_reserve(out, (int64_t)vn) != 0) return -1;
+    if (__builtin_expect(vn == 1u, 1)) {
+        out->data[out->len++] = sl->val0;
+        return 0;
+    }
+    if (vn == 2u) {
+        out->data[out->len] = sl->val0;
+        out->data[out->len + 1] = sl->val1;
+        out->len += 2;
+        return 0;
+    }
+    memcpy(out->data + out->len, cache->val_arena + sl->val0, (size_t)vn * sizeof(int32_t));
+    out->len += (int64_t)vn;
+    return 0;
+}
+
+static inline void word_cache_put_short(
+    BpeWorkerCache *cache, uint64_t w0, uint64_t w1, uint32_t h32, uint32_t slot_idx,
+    size_t wlen, const int32_t *syms, int n
+) {
+    if (n > 2 && cache->val_used + (size_t)n > WORD_CACHE_VAL_CAP) {
         bpe_cache_reset(cache);
     }
     uint32_t target = slot_idx;
-    for (int probe = 0; probe < 8; probe++) {
+    for (int probe = 0; probe < 4; probe++) {
         uint32_t cand = (slot_idx + (uint32_t)probe) & WORD_CACHE_MASK;
-        if (cache->slots[cand].hash == 0) { target = cand; break; }
+        if (cache->slots[cand].hash32 == 0u) { target = cand; break; }
     }
     WordCacheSlot *sl = &cache->slots[target];
-    sl->hash = h;
-    sl->key_off = (uint32_t)cache->key_used;
+    sl->k0 = w0;
+    sl->k1 = w1;
+    sl->hash32 = h32;
     sl->key_len = (uint16_t)wlen;
-    sl->val_off = (uint32_t)cache->val_used;
+    sl->val_len = (uint16_t)n;
+    if (n == 1) {
+        sl->val0 = syms[0];
+        sl->val1 = 0;
+    } else if (n == 2) {
+        sl->val0 = syms[0];
+        sl->val1 = syms[1];
+    } else {
+        sl->val0 = (int32_t)cache->val_used;
+        sl->val1 = 0;
+        memcpy(cache->val_arena + cache->val_used, syms, (size_t)n * sizeof(int32_t));
+        cache->val_used += (size_t)n;
+    }
+}
+
+static inline void word_cache_put_long(
+    BpeWorkerCache *cache, uint64_t h, uint32_t h32, uint32_t slot_idx,
+    const uint8_t *word, size_t wlen, const int32_t *syms, int n
+) {
+    if (cache->key_used + wlen > WORD_CACHE_KEY_CAP ||
+        (n > 2 && cache->val_used + (size_t)n > WORD_CACHE_VAL_CAP)) {
+        bpe_cache_reset(cache);
+    }
+    uint32_t target = slot_idx;
+    for (int probe = 0; probe < 4; probe++) {
+        uint32_t cand = (slot_idx + (uint32_t)probe) & WORD_CACHE_MASK;
+        if (cache->slots[cand].hash32 == 0u) { target = cand; break; }
+    }
+    WordCacheSlot *sl = &cache->slots[target];
+    sl->k0 = h;
+    sl->k1 = (uint64_t)cache->key_used;
+    sl->hash32 = h32;
+    sl->key_len = (uint16_t)wlen;
     sl->val_len = (uint16_t)n;
     memcpy(cache->key_arena + cache->key_used, word, wlen);
     cache->key_used += wlen;
-    memcpy(cache->val_arena + cache->val_used, syms, (size_t)n * sizeof(int32_t));
-    cache->val_used += (size_t)n;
+    if (n == 1) {
+        sl->val0 = syms[0];
+        sl->val1 = 0;
+    } else if (n == 2) {
+        sl->val0 = syms[0];
+        sl->val1 = syms[1];
+    } else {
+        sl->val0 = (int32_t)cache->val_used;
+        sl->val1 = 0;
+        memcpy(cache->val_arena + cache->val_used, syms, (size_t)n * sizeof(int32_t));
+        cache->val_used += (size_t)n;
+    }
 }
 
 /* ---------------------- BPE merge engine --------------------------------- */
@@ -178,23 +327,6 @@ static inline int merge_lookup(
         }
         pos = (pos + 1u) & m->merge_seg_mask;
     }
-}
-
-typedef struct {
-    int32_t *data;
-    int64_t  len;
-    int64_t  cap;
-} IdVec;
-
-static int idvec_reserve(IdVec *v, int64_t extra) {
-    if (v->len + extra <= v->cap) return 0;
-    int64_t ncap = v->cap ? v->cap * 2 : 4096;
-    while (ncap < v->len + extra) ncap *= 2;
-    int32_t *nd = (int32_t *)realloc(v->data, (size_t)ncap * sizeof(int32_t));
-    if (!nd) return -1;
-    v->data = nd;
-    v->cap = ncap;
-    return 0;
 }
 
 typedef struct {
@@ -320,11 +452,6 @@ static int bpe_merge_long_ids(const BpeModel *m, const int32_t *init_ids, size_t
     return 0;
 }
 
-#if defined(__GNUC__) && !defined(__clang__)
-#pragma GCC push_options
-#pragma GCC optimize("O2")
-#endif
-
 static int bpe_merge_stack_ids(const BpeModel *m, int32_t *syms, int n) {
     if (n <= 1) return n;
     uint32_t pair_rank[STACK_BPE_LIMIT];
@@ -380,13 +507,53 @@ static int bpe_merge_stack_ids(const BpeModel *m, int32_t *syms, int n) {
     return n;
 }
 
-static int encode_word(const BpeModel *m, BpeWorkerCache *cache, const uint8_t *word, size_t wlen, IdVec *out) {
-    if (wlen == 0) return 0;
+static inline int encode_word(
+    const BpeModel *m, BpeWorkerCache *cache, const uint8_t *word, size_t wlen, size_t avail, IdVec *out
+) {
+    if (__builtin_expect(wlen == 0, 0)) return 0;
     if (wlen == 1) {
         if (idvec_reserve(out, 1) != 0) return -1;
         out->data[out->len++] = m->byte_to_id[word[0]];
         return 0;
     }
+    if (__builtin_expect(wlen <= 16u, 1)) {
+        uint64_t w0, w1;
+        load_short_key16(word, wlen, avail, &w0, &w1);
+        uint64_t h = hash_u64(w0 ^ (w1 * 0x9e3779b97f4a7c15ULL) ^ ((uint64_t)wlen << 56));
+        uint32_t h32 = (uint32_t)(h >> 32) | 1u;
+        uint32_t slot_idx = (uint32_t)h & WORD_CACHE_MASK;
+        if (__builtin_expect(cache != NULL, 1)) {
+            for (int probe = 0; probe < 4; probe++) {
+                const WordCacheSlot *sl = &cache->slots[(slot_idx + (uint32_t)probe) & WORD_CACHE_MASK];
+                if (sl->hash32 == 0u) break;
+                if (sl->k0 == w0 && sl->k1 == w1 && sl->key_len == (uint16_t)wlen) {
+                    return emit_cache_slot(cache, sl, out);
+                }
+            }
+        }
+        int32_t syms[16];
+        int n = 0;
+        if (m->ignore_merges && m->direct_vocab != NULL) {
+            int32_t direct_id = -1;
+            if (vocab_seg_lookup(
+                    m->direct_vocab, m->direct_seg_mask, m->direct_seg_shift, m->direct_seg_and,
+                    m->direct_arena, word, wlen, &direct_id
+                )) {
+                syms[0] = direct_id;
+                n = 1;
+            }
+        }
+        if (n == 0) {
+            for (size_t i = 0; i < wlen; i++) syms[i] = m->byte_to_id[word[i]];
+            n = bpe_merge_stack_ids(m, syms, (int)wlen);
+        }
+        if (idvec_reserve(out, (int64_t)n) != 0) return -1;
+        memcpy(out->data + out->len, syms, (size_t)n * sizeof(int32_t));
+        out->len += (int64_t)n;
+        if (cache != NULL) word_cache_put_short(cache, w0, w1, h32, slot_idx, wlen, syms, n);
+        return 0;
+    }
+
     if (wlen > WORD_CACHE_MAX_WORD) {
         if (m->ignore_merges && m->direct_vocab != NULL) {
             int32_t direct_id = -1;
@@ -408,17 +575,15 @@ static int encode_word(const BpeModel *m, BpeWorkerCache *cache, const uint8_t *
     }
 
     uint64_t h = hash_bytes(word, wlen);
+    uint32_t h32 = (uint32_t)(h >> 32) | 1u;
     uint32_t slot_idx = (uint32_t)h & WORD_CACHE_MASK;
     if (cache != NULL) {
-        for (int probe = 0; probe < 8; probe++) {
-            WordCacheSlot *sl = &cache->slots[(slot_idx + (uint32_t)probe) & WORD_CACHE_MASK];
-            if (sl->hash == 0) break;
-            if (sl->hash == h && sl->key_len == (uint16_t)wlen &&
-                memcmp(cache->key_arena + sl->key_off, word, wlen) == 0) {
-                if (idvec_reserve(out, (int64_t)sl->val_len) != 0) return -1;
-                memcpy(out->data + out->len, cache->val_arena + sl->val_off, (size_t)sl->val_len * sizeof(int32_t));
-                out->len += (int64_t)sl->val_len;
-                return 0;
+        for (int probe = 0; probe < 4; probe++) {
+            const WordCacheSlot *sl = &cache->slots[(slot_idx + (uint32_t)probe) & WORD_CACHE_MASK];
+            if (sl->hash32 == 0u) break;
+            if (sl->key_len == (uint16_t)wlen && sl->k0 == h &&
+                memcmp(cache->key_arena + sl->k1, word, wlen) == 0) {
+                return emit_cache_slot(cache, sl, out);
             }
         }
     }
@@ -443,7 +608,7 @@ static int encode_word(const BpeModel *m, BpeWorkerCache *cache, const uint8_t *
     if (idvec_reserve(out, (int64_t)n) != 0) return -1;
     memcpy(out->data + out->len, syms, (size_t)n * sizeof(int32_t));
     out->len += (int64_t)n;
-    if (cache != NULL) word_cache_put(cache, h, slot_idx, word, wlen, syms, n);
+    if (cache != NULL) word_cache_put_long(cache, h, h32, slot_idx, word, wlen, syms, n);
     return 0;
 }
 
@@ -451,7 +616,7 @@ static size_t sp_map_initial_symbols(const BpeModel *m, const uint8_t *word, siz
     size_t n = 0, i = 0;
     while (i < wlen) {
         uint8_t c = word[i];
-        if (c < 0x80u) {
+        if (__builtin_expect(c < 0x80u, 1)) {
             syms[n++] = m->sp_ascii_to_id[c];
             i++;
         } else {
@@ -471,13 +636,39 @@ static size_t sp_map_initial_symbols(const BpeModel *m, const uint8_t *word, siz
     return n;
 }
 
-static int encode_word_sp(const BpeModel *m, BpeWorkerCache *cache, const uint8_t *word, size_t wlen, IdVec *out) {
-    if (wlen == 0) return 0;
+static inline int encode_word_sp(
+    const BpeModel *m, BpeWorkerCache *cache, const uint8_t *word, size_t wlen, size_t avail, IdVec *out
+) {
+    if (__builtin_expect(wlen == 0, 0)) return 0;
     if (wlen == 1 && word[0] < 0x80u) {
         if (idvec_reserve(out, 1) != 0) return -1;
         out->data[out->len++] = m->sp_ascii_to_id[word[0]];
         return 0;
     }
+    if (__builtin_expect(wlen <= 16u, 1)) {
+        uint64_t w0, w1;
+        load_short_key16(word, wlen, avail, &w0, &w1);
+        uint64_t h = hash_u64(w0 ^ (w1 * 0x9e3779b97f4a7c15ULL) ^ ((uint64_t)wlen << 56));
+        uint32_t h32 = (uint32_t)(h >> 32) | 1u;
+        uint32_t slot_idx = (uint32_t)h & WORD_CACHE_MASK;
+        if (__builtin_expect(cache != NULL, 1)) {
+            for (int probe = 0; probe < 4; probe++) {
+                const WordCacheSlot *sl = &cache->slots[(slot_idx + (uint32_t)probe) & WORD_CACHE_MASK];
+                if (sl->hash32 == 0u) break;
+                if (sl->k0 == w0 && sl->k1 == w1 && sl->key_len == (uint16_t)wlen) {
+                    return emit_cache_slot(cache, sl, out);
+                }
+            }
+        }
+        int32_t syms[16];
+        int n = bpe_merge_stack_ids(m, syms, (int)sp_map_initial_symbols(m, word, wlen, syms));
+        if (idvec_reserve(out, (int64_t)n) != 0) return -1;
+        memcpy(out->data + out->len, syms, (size_t)n * sizeof(int32_t));
+        out->len += (int64_t)n;
+        if (cache != NULL) word_cache_put_short(cache, w0, w1, h32, slot_idx, wlen, syms, n);
+        return 0;
+    }
+
     if (wlen > WORD_CACHE_MAX_WORD) {
         int32_t *init_ids = (int32_t *)malloc(wlen * sizeof(int32_t));
         if (!init_ids) return -1;
@@ -488,17 +679,15 @@ static int encode_word_sp(const BpeModel *m, BpeWorkerCache *cache, const uint8_
     }
 
     uint64_t h = hash_bytes(word, wlen);
+    uint32_t h32 = (uint32_t)(h >> 32) | 1u;
     uint32_t slot_idx = (uint32_t)h & WORD_CACHE_MASK;
     if (cache != NULL) {
-        for (int probe = 0; probe < 8; probe++) {
-            WordCacheSlot *sl = &cache->slots[(slot_idx + (uint32_t)probe) & WORD_CACHE_MASK];
-            if (sl->hash == 0) break;
-            if (sl->hash == h && sl->key_len == (uint16_t)wlen &&
-                memcmp(cache->key_arena + sl->key_off, word, wlen) == 0) {
-                if (idvec_reserve(out, (int64_t)sl->val_len) != 0) return -1;
-                memcpy(out->data + out->len, cache->val_arena + sl->val_off, (size_t)sl->val_len * sizeof(int32_t));
-                out->len += (int64_t)sl->val_len;
-                return 0;
+        for (int probe = 0; probe < 4; probe++) {
+            const WordCacheSlot *sl = &cache->slots[(slot_idx + (uint32_t)probe) & WORD_CACHE_MASK];
+            if (sl->hash32 == 0u) break;
+            if (sl->key_len == (uint16_t)wlen && sl->k0 == h &&
+                memcmp(cache->key_arena + sl->k1, word, wlen) == 0) {
+                return emit_cache_slot(cache, sl, out);
             }
         }
     }
@@ -508,7 +697,7 @@ static int encode_word_sp(const BpeModel *m, BpeWorkerCache *cache, const uint8_
     if (idvec_reserve(out, (int64_t)n) != 0) return -1;
     memcpy(out->data + out->len, syms, (size_t)n * sizeof(int32_t));
     out->len += (int64_t)n;
-    if (cache != NULL) word_cache_put(cache, h, slot_idx, word, wlen, syms, n);
+    if (cache != NULL) word_cache_put_long(cache, h, h32, slot_idx, word, wlen, syms, n);
     return 0;
 }
 
@@ -519,16 +708,22 @@ static int encode_segment_sp(
     size_t p = start;
     while (p < end) {
         if (stop_at_len >= 0 && out->len >= stop_at_len) break;
-        size_t scan = p + 1;
-        size_t q = end;
-        while (scan < end) {
-            const uint8_t *sp = (const uint8_t *)memchr(s + scan, ' ', end - scan);
-            if (!sp) { q = end; break; }
-            size_t pos = (size_t)(sp - s);
-            if (!m->sp_u_left_ok[s[pos - 1]]) { q = pos; break; }
-            scan = pos + 1;
+        size_t q = p + 1;
+        uint8_t prev = s[p];
+        while (q < end) {
+            uint8_t cur = s[q];
+            if (cur == ' ') {
+                if (!m->sp_u_left_ok[prev]) break;
+            } else if (cur < 0x80u && prev < 0x80u) {
+                if ((!is_ascii_letter(prev) || !is_ascii_letter(cur) || q - p >= 16u) &&
+                    !(m->sp_cross[prev][cur >> 6] & (1ULL << (cur & 63u)))) {
+                    break;
+                }
+            }
+            prev = cur;
+            q++;
         }
-        if (encode_word_sp(m, cache, s + p, q - p, out) != 0) return -1;
+        if (encode_word_sp(m, cache, s + p, q - p, end - p, out) != 0) return -1;
         p = q;
     }
     return 0;
@@ -536,8 +731,22 @@ static int encode_segment_sp(
 
 /* ---------------------- UTF-8 Pre-Tokenizer DFAs ------------------------- */
 
-static size_t next_pretoken_qwen3_llama3(const uint8_t *s, size_t p, size_t end, int max_digits, int has_nfc) {
-    if (s[p] == '\'') {
+static inline size_t next_pretoken_qwen3_llama3(
+    const uint8_t *s, size_t p, size_t end, int max_digits, int has_nfc
+) {
+    uint8_t c0 = s[p];
+    if (c0 == ' ' && p + 1 < end) {
+        if (is_ascii_letter(s[p + 1])) {
+            size_t q = p + 2;
+            while (q < end && is_ascii_letter(s[q])) q++;
+            if (__builtin_expect(q >= end || s[q] < 0x80u, 1)) return q;
+        }
+    } else if (is_ascii_letter(c0)) {
+        size_t q = p + 1;
+        while (q < end && is_ascii_letter(s[q])) q++;
+        if (__builtin_expect(q >= end || s[q] < 0x80u, 1)) return q;
+    }
+    if (c0 == '\'') {
         size_t clen = match_contraction(s, p, end);
         if (clen) return p + clen;
     }
@@ -591,7 +800,7 @@ static size_t next_pretoken_qwen3_llama3(const uint8_t *s, size_t p, size_t end,
         while (q < end && (s[q] == '\r' || s[q] == '\n')) q++;
         return q;
     }
-    if (s[p] == ' ' && p + 1 < end) {
+    if (c0 == ' ' && p + 1 < end) {
         uint8_t cls1;
         size_t len1 = decode_cls(s, p + 1, end, has_nfc, &cls1);
         if (cls1 & CC_NON_WS_ALNUM) {
@@ -621,9 +830,37 @@ static size_t next_pretoken_qwen3_llama3(const uint8_t *s, size_t p, size_t end,
     return (count > 1) ? prev_q : q;
 }
 
-static size_t next_pretoken_o200k_tekken(
+static inline size_t next_pretoken_o200k_tekken(
     const uint8_t *s, size_t p, size_t end, int allow_contraction, int max_digits, int has_nfc
 ) {
+    uint8_t c0 = s[p];
+    if (c0 == ' ' && p + 1 < end) {
+        uint8_t c1 = s[p + 1];
+        if ((unsigned)(c1 - 'a') <= 25u) {
+            size_t q = p + 2;
+            while (q < end && (unsigned)(s[q] - 'a') <= 25u) q++;
+            if (__builtin_expect(q >= end || s[q] < 0x80u, 1)) {
+                if (allow_contraction && q < end && s[q] == '\'') q += match_contraction(s, q, end);
+                return q;
+            }
+        } else if ((unsigned)(c1 - 'A') <= 25u) {
+            size_t q = p + 2;
+            while (q < end && (unsigned)(s[q] - 'A') <= 25u) q++;
+            while (q < end && (unsigned)(s[q] - 'a') <= 25u) q++;
+            if (__builtin_expect(q >= end || s[q] < 0x80u, 1)) {
+                if (allow_contraction && q < end && s[q] == '\'') q += match_contraction(s, q, end);
+                return q;
+            }
+        }
+    } else if ((unsigned)(c0 - 'a') <= 25u) {
+        size_t q = p + 1;
+        while (q < end && (unsigned)(s[q] - 'a') <= 25u) q++;
+        if (__builtin_expect(q >= end || s[q] < 0x80u, 1)) {
+            if (allow_contraction && q < end && s[q] == '\'') q += match_contraction(s, q, end);
+            return q;
+        }
+    }
+
     const uint8_t ula = CC_LETTER | CC_MARK;
     uint8_t cls0;
     size_t len0 = decode_cls(s, p, end, has_nfc, &cls0);
@@ -683,7 +920,7 @@ static size_t next_pretoken_o200k_tekken(
         while (q < end && (s[q] == '\r' || s[q] == '\n' || s[q] == '/')) q++;
         return q;
     }
-    if (s[p] == ' ' && p + 1 < end) {
+    if (c0 == ' ' && p + 1 < end) {
         uint8_t cls1;
         size_t len1 = decode_cls(s, p + 1, end, has_nfc, &cls1);
         if (cls1 & CC_NON_WS_ALNUM) {
@@ -723,15 +960,34 @@ static int encode_segment(
     }
     size_t p = start;
     int has_nfc = m->has_nfc;
-    while (p < end) {
-        if (stop_at_len >= 0 && out->len >= stop_at_len) break;
-        size_t q;
-        if (mode == BPE_REGEX_QWEN3) q = next_pretoken_qwen3_llama3(s, p, end, 1, has_nfc);
-        else if (mode == BPE_REGEX_LLAMA3) q = next_pretoken_qwen3_llama3(s, p, end, 3, has_nfc);
-        else if (mode == BPE_REGEX_O200K) q = next_pretoken_o200k_tekken(s, p, end, 1, 3, has_nfc);
-        else q = next_pretoken_o200k_tekken(s, p, end, 0, 1, has_nfc);
-        if (encode_word(m, cache, s + p, q - p, out) != 0) return -1;
-        p = q;
+    if (mode == BPE_REGEX_QWEN3) {
+        while (p < end) {
+            if (stop_at_len >= 0 && out->len >= stop_at_len) break;
+            size_t q = next_pretoken_qwen3_llama3(s, p, end, 1, has_nfc);
+            if (encode_word(m, cache, s + p, q - p, end - p, out) != 0) return -1;
+            p = q;
+        }
+    } else if (mode == BPE_REGEX_LLAMA3) {
+        while (p < end) {
+            if (stop_at_len >= 0 && out->len >= stop_at_len) break;
+            size_t q = next_pretoken_qwen3_llama3(s, p, end, 3, has_nfc);
+            if (encode_word(m, cache, s + p, q - p, end - p, out) != 0) return -1;
+            p = q;
+        }
+    } else if (mode == BPE_REGEX_O200K) {
+        while (p < end) {
+            if (stop_at_len >= 0 && out->len >= stop_at_len) break;
+            size_t q = next_pretoken_o200k_tekken(s, p, end, 1, 3, has_nfc);
+            if (encode_word(m, cache, s + p, q - p, end - p, out) != 0) return -1;
+            p = q;
+        }
+    } else {
+        while (p < end) {
+            if (stop_at_len >= 0 && out->len >= stop_at_len) break;
+            size_t q = next_pretoken_o200k_tekken(s, p, end, 0, 1, has_nfc);
+            if (encode_word(m, cache, s + p, q - p, end - p, out) != 0) return -1;
+            p = q;
+        }
     }
     return 0;
 }
@@ -836,65 +1092,9 @@ static size_t find_next_unhandled(const uint8_t *s, size_t start, size_t end, in
     return end;
 }
 
-#if defined(__GNUC__) && !defined(__clang__)
-#pragma GCC pop_options
-#endif
+/* ---------------------- Shared single-document encoder ------------------- */
 
-/* ---------------------- Fallback vector & shared doc encoder ------------- */
-
-typedef struct {
-    int32_t *doc_idx;
-    int32_t *insert_pos;
-    int64_t *byte_start;
-    int64_t *byte_end;
-    int32_t *chunk_idx;
-    int32_t  len;
-    int32_t  cap;
-    int      track_chunk;
-} FbVec;
-
-static int fbvec_push(FbVec *f, int32_t doc, int32_t ins, int64_t b0, int64_t b1, int32_t chunk_id) {
-    if (f->len == f->cap) {
-        int32_t ncap = f->cap ? f->cap * 2 : 128;
-        int32_t *nd = (int32_t *)realloc(f->doc_idx, (size_t)ncap * sizeof(int32_t));
-        int32_t *ni = (int32_t *)realloc(f->insert_pos, (size_t)ncap * sizeof(int32_t));
-        int64_t *ns = (int64_t *)realloc(f->byte_start, (size_t)ncap * sizeof(int64_t));
-        int64_t *ne = (int64_t *)realloc(f->byte_end, (size_t)ncap * sizeof(int64_t));
-        int32_t *nc = f->track_chunk ? (int32_t *)realloc(f->chunk_idx, (size_t)ncap * sizeof(int32_t)) : NULL;
-        if (!nd || !ni || !ns || !ne || (f->track_chunk && !nc)) {
-            if (nd) f->doc_idx = nd;
-            if (ni) f->insert_pos = ni;
-            if (ns) f->byte_start = ns;
-            if (ne) f->byte_end = ne;
-            if (nc) f->chunk_idx = nc;
-            return -1;
-        }
-        f->doc_idx = nd;
-        f->insert_pos = ni;
-        f->byte_start = ns;
-        f->byte_end = ne;
-        if (f->track_chunk) f->chunk_idx = nc;
-        f->cap = ncap;
-    }
-    int32_t idx = f->len++;
-    f->doc_idx[idx] = doc;
-    f->insert_pos[idx] = ins;
-    f->byte_start[idx] = b0;
-    f->byte_end[idx] = b1;
-    if (f->track_chunk) f->chunk_idx[idx] = chunk_id;
-    return 0;
-}
-
-static void fbvec_free(FbVec *f) {
-    free(f->doc_idx);
-    free(f->insert_pos);
-    free(f->byte_start);
-    free(f->byte_end);
-    free(f->chunk_idx);
-}
-
-/* Encode one document s[0..dlen) (at byte offset b0 in chunk_id) into ids/fb. Returns 0 on success, -1 on error. */
-static int encode_one_doc(
+int bpe_encode_one_doc(
     const BpeModel *m, BpeWorkerCache *cache, const uint8_t *s, int64_t b0, int64_t b1,
     int32_t doc_idx, int32_t chunk_id, int32_t eos_id, int32_t cap,
     IdVec *ids, FbVec *fb, int32_t *doc_offs, int *has_empty_doc
@@ -964,543 +1164,5 @@ static int encode_one_doc(
     }
     if (ids->len > INT32_MAX - 16) return -1;
     doc_offs[doc_idx + 1] = (int32_t)ids->len;
-    return 0;
-}
-
-/* ---------------------- Single-chunk encode & splice --------------------- */
-
-void bpe_chunk_result_free(BpeChunkResult *res) {
-    if (!res) return;
-    free(res->ids);
-    free(res->doc_offsets);
-    free(res->fb_doc_idx);
-    free(res->fb_insert_pos);
-    free(res->fb_byte_start);
-    free(res->fb_byte_end);
-    free(res);
-}
-
-BpeChunkResult *bpe_encode_chunk(
-    const BpeModel *m, BpeWorkerCache *cache,
-    const uint8_t *data, const void *offsets_ptr, int32_t is_large_offsets,
-    int64_t arr_offset, int32_t num_docs, int32_t eos_id, int32_t cap
-) {
-    BpeChunkResult *res = (BpeChunkResult *)calloc(1, sizeof(BpeChunkResult));
-    if (!res) return NULL;
-    res->num_docs = num_docs;
-    res->doc_offsets = (int32_t *)malloc((size_t)(num_docs + 1) * sizeof(int32_t));
-    if (!res->doc_offsets) { free(res); return NULL; }
-    res->doc_offsets[0] = 0;
-
-    IdVec ids = {0};
-    FbVec fb = {0};
-    const int32_t *off32 = is_large_offsets ? NULL : (const int32_t *)offsets_ptr;
-    const int64_t *off64 = is_large_offsets ? (const int64_t *)offsets_ptr : NULL;
-
-    if (num_docs > 0) {
-        int64_t b_first = is_large_offsets ? off64[arr_offset] : (int64_t)off32[arr_offset];
-        int64_t b_last = is_large_offsets ? off64[arr_offset + num_docs] : (int64_t)off32[arr_offset + num_docs];
-        int64_t est = (b_last - b_first) / 3 + (int64_t)num_docs * 2 + 1024;
-        if (est > 0 && idvec_reserve(&ids, est) != 0) goto fail;
-    }
-
-    int has_empty_doc = 0;
-    for (int32_t d = 0; d < num_docs; d++) {
-        int64_t b0 = is_large_offsets ? off64[arr_offset + d] : (int64_t)off32[arr_offset + d];
-        int64_t b1 = is_large_offsets ? off64[arr_offset + d + 1] : (int64_t)off32[arr_offset + d + 1];
-        const uint8_t *s = (b1 > b0) ? (data + b0) : NULL;
-        if (encode_one_doc(m, cache, s, b0, b1, d, 0, eos_id, cap, &ids, &fb, res->doc_offsets, &has_empty_doc) != 0) {
-            goto fail;
-        }
-    }
-
-    res->ids = ids.data;
-    res->num_ids = ids.len;
-    res->fb_doc_idx = fb.doc_idx;
-    res->fb_insert_pos = fb.insert_pos;
-    res->fb_byte_start = fb.byte_start;
-    res->fb_byte_end = fb.byte_end;
-    res->num_fallbacks = fb.len;
-    res->out_docs = num_docs;
-
-    if (fb.len == 0 && has_empty_doc) {
-        int32_t out_d = 0;
-        for (int32_t d = 0; d < num_docs; d++) {
-            int32_t s0 = res->doc_offsets[d], s1 = res->doc_offsets[d + 1];
-            if (s1 > s0) res->doc_offsets[++out_d] = s1;
-        }
-        res->out_docs = out_d;
-    }
-    return res;
-
-fail:
-    free(ids.data);
-    fbvec_free(&fb);
-    free(res->doc_offsets);
-    free(res);
-    return NULL;
-}
-
-void bpe_copy_result(const BpeChunkResult *res, int32_t *out_ids, int32_t *out_offsets) {
-    if (res->num_ids > 0) memcpy(out_ids, res->ids, (size_t)res->num_ids * sizeof(int32_t));
-    memcpy(out_offsets, res->doc_offsets, (size_t)(res->out_docs + 1) * sizeof(int32_t));
-}
-
-int32_t bpe_splice_fallbacks(
-    const BpeChunkResult *res, const int32_t *fb_ids, const int32_t *fb_id_offsets,
-    int32_t eos_id, int32_t cap, int32_t *out_ids, int32_t *out_offsets, int64_t *out_num_ids
-) {
-    int32_t fb_cur = 0, nfb = res->num_fallbacks, out_d = 0;
-    int64_t w = 0;
-    out_offsets[0] = 0;
-
-    for (int32_t d = 0; d < res->num_docs; d++) {
-        int32_t b0 = res->doc_offsets[d], b1 = res->doc_offsets[d + 1];
-        int32_t blen = b1 - b0;
-
-        if (fb_cur >= nfb || res->fb_doc_idx[fb_cur] != d) {
-            if (blen > 0) {
-                memcpy(out_ids + w, res->ids + b0, (size_t)blen * sizeof(int32_t));
-                w += blen;
-                out_offsets[++out_d] = (int32_t)w;
-            }
-            continue;
-        }
-
-        int64_t doc_start = w;
-        int32_t rel = 0;
-        while (fb_cur < nfb && res->fb_doc_idx[fb_cur] == d) {
-            int32_t ins = res->fb_insert_pos[fb_cur];
-            if (ins > rel) {
-                int32_t copy_n = ins - rel;
-                if (cap >= 0) {
-                    int64_t rem = (int64_t)cap - (w - doc_start);
-                    if (rem <= 0) copy_n = 0;
-                    else if ((int64_t)copy_n > rem) copy_n = (int32_t)rem;
-                }
-                if (copy_n > 0) {
-                    memcpy(out_ids + w, res->ids + b0 + rel, (size_t)copy_n * sizeof(int32_t));
-                    w += copy_n;
-                }
-                rel = ins;
-            }
-            int32_t f0 = fb_id_offsets[fb_cur], f1 = fb_id_offsets[fb_cur + 1];
-            int32_t flen = f1 - f0;
-            if (flen > 0) {
-                if (cap >= 0) {
-                    int64_t rem = (int64_t)cap - (w - doc_start);
-                    if (rem <= 0) flen = 0;
-                    else if ((int64_t)flen > rem) flen = (int32_t)rem;
-                }
-                if (flen > 0) {
-                    memcpy(out_ids + w, fb_ids + f0, (size_t)flen * sizeof(int32_t));
-                    w += flen;
-                }
-            }
-            fb_cur++;
-        }
-        if (rel < blen) {
-            int32_t tail = blen - rel;
-            if (cap >= 0) {
-                int64_t rem = (int64_t)cap - (w - doc_start);
-                if (rem <= 0) tail = 0;
-                else if ((int64_t)tail > rem) tail = (int32_t)rem;
-            }
-            if (tail > 0) {
-                memcpy(out_ids + w, res->ids + b0 + rel, (size_t)tail * sizeof(int32_t));
-                w += tail;
-            }
-        }
-        if (eos_id >= 0) out_ids[w++] = eos_id;
-        if (w > doc_start) out_offsets[++out_d] = (int32_t)w;
-    }
-    *out_num_ids = w;
-    return out_d;
-}
-
-/* ---------------------- One-shot pthread batch runner -------------------- */
-
-void bpe_batches_result_free(BpeBatchesResult *r) {
-    if (!r) return;
-    if (r->batches) {
-        for (int32_t b = 0; b < r->num_batches; b++) {
-            free(r->batches[b].ids);
-            free(r->batches[b].offsets);
-            free(r->batches[b].seq_lengths);
-            free(r->batches[b].seq_offsets);
-            bpe_chunk_result_free(r->batches[b].pending_res);
-            free(r->batches[b].fb_chunk_idx);
-        }
-        free(r->batches);
-    }
-    free(r->fb_chunk_idx);
-    free(r->fb_byte_start);
-    free(r->fb_byte_end);
-    free(r);
-}
-
-typedef struct {
-    const BpeModel       *model;
-    const ArrowChunkDesc *chunks;
-    int32_t               num_chunks;
-    int64_t               total_rows;
-    int32_t               batch_size;
-    BpeBatchesResult     *res;
-    int32_t               next_batch;
-    int32_t               err;
-} BatchEncodeCtx;
-
-static int find_arrow_chunk(const ArrowChunkDesc *chunks, int32_t num_chunks, int64_t row) {
-    int32_t lo = 0, hi = num_chunks - 1;
-    while (lo <= hi) {
-        int32_t mid = lo + ((hi - lo) >> 1);
-        if (row < chunks[mid].row_start) hi = mid - 1;
-        else if (row >= chunks[mid].row_start + chunks[mid].num_rows) lo = mid + 1;
-        else return mid;
-    }
-    return 0;
-}
-
-static int pack_ids_into_slot(
-    BatchSlot *slot, const int32_t *in_ids, const int32_t *in_offsets,
-    int32_t num_docs, int32_t seq_length, int32_t split_overflow
-) {
-    BpePackedResult *pk = bpe_pack_bfd(in_ids, in_offsets, 0, num_docs, seq_length, split_overflow);
-    if (!pk) return -1;
-    slot->ids = pk->ids;
-    slot->offsets = pk->offsets;
-    slot->seq_lengths = pk->seq_lengths;
-    slot->seq_offsets = pk->seq_offsets;
-    slot->num_ids = pk->num_ids;
-    slot->num_rows = pk->num_bins;
-    slot->num_frags = pk->num_frags;
-    pk->ids = NULL;
-    pk->offsets = NULL;
-    pk->seq_lengths = NULL;
-    pk->seq_offsets = NULL;
-    bpe_packed_result_free(pk);
-    return 0;
-}
-
-static void *batch_encode_worker(void *arg) {
-    BatchEncodeCtx *ctx = (BatchEncodeCtx *)arg;
-    const BpeModel *m = ctx->model;
-    BpeBatchesResult *res = ctx->res;
-    BpeWorkerCache *cache = bpe_cache_create();
-    if (!cache) {
-        __atomic_store_n(&ctx->err, -1, __ATOMIC_RELEASE);
-        return NULL;
-    }
-
-    IdVec scratch_ids = {0};
-    int32_t *scratch_offs = (int32_t *)malloc((size_t)(ctx->batch_size + 1) * sizeof(int32_t));
-    if (!scratch_offs) {
-        bpe_cache_free(cache);
-        __atomic_store_n(&ctx->err, -1, __ATOMIC_RELEASE);
-        return NULL;
-    }
-
-    for (;;) {
-        if (__atomic_load_n(&ctx->err, __ATOMIC_ACQUIRE) != 0) break;
-        int32_t b = __atomic_fetch_add(&ctx->next_batch, 1, __ATOMIC_RELAXED);
-        if (b >= res->num_batches) break;
-
-        int64_t g_start = (int64_t)b * (int64_t)ctx->batch_size;
-        int32_t num_docs = (int32_t)((g_start + ctx->batch_size <= ctx->total_rows)
-                                         ? ctx->batch_size
-                                         : (ctx->total_rows - g_start));
-        int32_t ac = find_arrow_chunk(ctx->chunks, ctx->num_chunks, g_start);
-
-        IdVec local_ids = {0};
-        IdVec *ids_p = (res->pack_mode != 0) ? &scratch_ids : &local_ids;
-        ids_p->len = 0;
-
-        int32_t *doc_offs = (res->pack_mode != 0)
-            ? scratch_offs
-            : (int32_t *)malloc((size_t)(num_docs + 1) * sizeof(int32_t));
-        if (!doc_offs) {
-            free(local_ids.data);
-            __atomic_store_n(&ctx->err, -1, __ATOMIC_RELEASE);
-            break;
-        }
-        doc_offs[0] = 0;
-
-        FbVec fb = {0};
-        fb.track_chunk = 1;
-        int has_empty_doc = 0;
-        int failed = 0;
-
-        for (int32_t d = 0; d < num_docs; d++) {
-            int64_t g = g_start + d;
-            while (ac + 1 < ctx->num_chunks && g >= ctx->chunks[ac].row_start + ctx->chunks[ac].num_rows) ac++;
-            const ArrowChunkDesc *cd = &ctx->chunks[ac];
-            int64_t lidx = cd->arr_offset + (g - cd->row_start);
-            int64_t b0, b1;
-            if (cd->is_large) {
-                const int64_t *o64 = (const int64_t *)cd->offsets;
-                b0 = o64[lidx];
-                b1 = o64[lidx + 1];
-            } else {
-                const int32_t *o32 = (const int32_t *)cd->offsets;
-                b0 = (int64_t)o32[lidx];
-                b1 = (int64_t)o32[lidx + 1];
-            }
-            const uint8_t *s = (b1 > b0) ? (cd->data + b0) : NULL;
-            if (encode_one_doc(m, cache, s, b0, b1, d, ac, res->eos_id, res->cap, ids_p, &fb, doc_offs, &has_empty_doc) != 0) {
-                failed = 1;
-                break;
-            }
-        }
-
-        if (failed) {
-            fbvec_free(&fb);
-            if (res->pack_mode == 0) { free(local_ids.data); free(doc_offs); }
-            __atomic_store_n(&ctx->err, -1, __ATOMIC_RELEASE);
-            break;
-        }
-
-        BatchSlot *slot = &res->batches[b];
-        if (fb.len == 0) {
-            fbvec_free(&fb);
-            int32_t out_docs = num_docs;
-            if (has_empty_doc) {
-                int32_t out_d = 0;
-                for (int32_t d = 0; d < num_docs; d++) {
-                    int32_t s0 = doc_offs[d], s1 = doc_offs[d + 1];
-                    if (s1 > s0) doc_offs[++out_d] = s1;
-                }
-                out_docs = out_d;
-            }
-            slot->kept_rows = out_docs;
-            if (res->pack_mode != 0) {
-                if (pack_ids_into_slot(slot, ids_p->data, doc_offs, out_docs, res->seq_length, res->pack_mode == 2) != 0) {
-                    __atomic_store_n(&ctx->err, -1, __ATOMIC_RELEASE);
-                    break;
-                }
-            } else {
-                slot->ids = local_ids.data;
-                slot->offsets = doc_offs;
-                slot->num_ids = ids_p->len;
-                slot->num_rows = out_docs;
-            }
-        } else {
-            BpeChunkResult *cr = (BpeChunkResult *)calloc(1, sizeof(BpeChunkResult));
-            if (!cr) {
-                fbvec_free(&fb);
-                if (res->pack_mode == 0) { free(local_ids.data); free(doc_offs); }
-                __atomic_store_n(&ctx->err, -1, __ATOMIC_RELEASE);
-                break;
-            }
-            if (res->pack_mode != 0) {
-                cr->ids = ids_p->len ? (int32_t *)malloc((size_t)ids_p->len * sizeof(int32_t)) : NULL;
-                cr->doc_offsets = (int32_t *)malloc((size_t)(num_docs + 1) * sizeof(int32_t));
-                if ((ids_p->len && !cr->ids) || !cr->doc_offsets) {
-                    free(cr->ids); free(cr->doc_offsets); free(cr);
-                    fbvec_free(&fb);
-                    __atomic_store_n(&ctx->err, -1, __ATOMIC_RELEASE);
-                    break;
-                }
-                if (ids_p->len) memcpy(cr->ids, ids_p->data, (size_t)ids_p->len * sizeof(int32_t));
-                memcpy(cr->doc_offsets, doc_offs, (size_t)(num_docs + 1) * sizeof(int32_t));
-            } else {
-                cr->ids = local_ids.data;
-                cr->doc_offsets = doc_offs;
-            }
-            cr->num_ids = ids_p->len;
-            cr->num_docs = num_docs;
-            cr->out_docs = num_docs;
-            cr->fb_doc_idx = fb.doc_idx;
-            cr->fb_insert_pos = fb.insert_pos;
-            cr->fb_byte_start = fb.byte_start;
-            cr->fb_byte_end = fb.byte_end;
-            cr->num_fallbacks = fb.len;
-            slot->pending_res = cr;
-            slot->fb_chunk_idx = fb.chunk_idx;
-        }
-    }
-
-    free(scratch_ids.data);
-    free(scratch_offs);
-    bpe_cache_free(cache);
-    return NULL;
-}
-
-BpeBatchesResult *bpe_encode_batches_mt(
-    const BpeModel *m,
-    const ArrowChunkDesc *chunks,
-    int32_t num_chunks,
-    int64_t total_rows,
-    int32_t batch_size,
-    int32_t eos_id,
-    int32_t cap,
-    int32_t pack_mode,
-    int32_t seq_length,
-    int32_t num_threads
-) {
-    if (!m || num_chunks <= 0 || total_rows <= 0 || batch_size <= 0) return NULL;
-    BpeBatchesResult *res = (BpeBatchesResult *)calloc(1, sizeof(BpeBatchesResult));
-    if (!res) return NULL;
-    int64_t nb64 = (total_rows + batch_size - 1) / batch_size;
-    if (nb64 > INT32_MAX) { free(res); return NULL; }
-    res->num_batches = (int32_t)nb64;
-    res->pack_mode = pack_mode;
-    res->eos_id = eos_id;
-    res->cap = cap;
-    res->seq_length = seq_length;
-    res->num_threads = num_threads > 1 ? num_threads : 1;
-    res->batches = (BatchSlot *)calloc((size_t)res->num_batches, sizeof(BatchSlot));
-    if (!res->batches) { free(res); return NULL; }
-
-    int32_t workers = res->num_threads;
-    if (workers > res->num_batches) workers = res->num_batches;
-    if (workers > 64) workers = 64;
-
-    BatchEncodeCtx ctx = {m, chunks, num_chunks, total_rows, batch_size, res, 0, 0};
-    if (workers == 1) {
-        batch_encode_worker(&ctx);
-    } else {
-        pthread_t tids[64];
-        int32_t spawned = 0;
-        for (int32_t w = 0; w < workers - 1; w++) {
-            if (pthread_create(&tids[spawned], NULL, batch_encode_worker, &ctx) == 0) spawned++;
-        }
-        batch_encode_worker(&ctx);
-        for (int32_t w = 0; w < spawned; w++) pthread_join(tids[w], NULL);
-    }
-    if (ctx.err != 0) {
-        bpe_batches_result_free(res);
-        return NULL;
-    }
-
-    int32_t total_fb = 0;
-    int64_t kept = 0;
-    for (int32_t b = 0; b < res->num_batches; b++) {
-        BatchSlot *slot = &res->batches[b];
-        if (slot->pending_res != NULL) {
-            slot->fb_global_start = total_fb;
-            total_fb += slot->pending_res->num_fallbacks;
-        } else {
-            kept += slot->kept_rows;
-        }
-    }
-    res->kept_rows = kept;
-    res->total_fallbacks = total_fb;
-
-    if (total_fb > 0) {
-        res->fb_chunk_idx = (int32_t *)malloc((size_t)total_fb * sizeof(int32_t));
-        res->fb_byte_start = (int64_t *)malloc((size_t)total_fb * sizeof(int64_t));
-        res->fb_byte_end = (int64_t *)malloc((size_t)total_fb * sizeof(int64_t));
-        if (!res->fb_chunk_idx || !res->fb_byte_start || !res->fb_byte_end) {
-            bpe_batches_result_free(res);
-            return NULL;
-        }
-        for (int32_t b = 0; b < res->num_batches; b++) {
-            BatchSlot *slot = &res->batches[b];
-            if (slot->pending_res == NULL) continue;
-            int32_t nf = slot->pending_res->num_fallbacks;
-            int32_t base = slot->fb_global_start;
-            memcpy(res->fb_chunk_idx + base, slot->fb_chunk_idx, (size_t)nf * sizeof(int32_t));
-            memcpy(res->fb_byte_start + base, slot->pending_res->fb_byte_start, (size_t)nf * sizeof(int64_t));
-            memcpy(res->fb_byte_end + base, slot->pending_res->fb_byte_end, (size_t)nf * sizeof(int64_t));
-        }
-    }
-    return res;
-}
-
-typedef struct {
-    BpeBatchesResult *res;
-    const int32_t    *fb_ids;
-    const int32_t    *fb_offsets;
-    int32_t           next_batch;
-    int32_t           err;
-} BatchFinalizeCtx;
-
-static void *batch_finalize_worker(void *arg) {
-    BatchFinalizeCtx *ctx = (BatchFinalizeCtx *)arg;
-    BpeBatchesResult *res = ctx->res;
-    for (;;) {
-        if (__atomic_load_n(&ctx->err, __ATOMIC_ACQUIRE) != 0) break;
-        int32_t b = __atomic_fetch_add(&ctx->next_batch, 1, __ATOMIC_RELAXED);
-        if (b >= res->num_batches) break;
-        BatchSlot *slot = &res->batches[b];
-        if (slot->pending_res == NULL) continue;
-
-        BpeChunkResult *cr = slot->pending_res;
-        int32_t nf = cr->num_fallbacks;
-        int32_t gbase = slot->fb_global_start;
-        int32_t base_id_off = ctx->fb_offsets[gbase];
-        int32_t total_fb_ids = ctx->fb_offsets[gbase + nf] - base_id_off;
-
-        int32_t *local_fb_offs = (int32_t *)malloc((size_t)(nf + 1) * sizeof(int32_t));
-        if (!local_fb_offs) { __atomic_store_n(&ctx->err, -1, __ATOMIC_RELEASE); break; }
-        for (int32_t k = 0; k <= nf; k++) local_fb_offs[k] = ctx->fb_offsets[gbase + k] - base_id_off;
-
-        int64_t max_out = cr->num_ids + (int64_t)total_fb_ids + (int64_t)cr->num_docs + 16;
-        int32_t *spliced_ids = (int32_t *)malloc((size_t)(max_out > 0 ? max_out : 1) * sizeof(int32_t));
-        int32_t *spliced_offs = (int32_t *)malloc((size_t)(cr->num_docs + 1) * sizeof(int32_t));
-        if (!spliced_ids || !spliced_offs) {
-            free(local_fb_offs); free(spliced_ids); free(spliced_offs);
-            __atomic_store_n(&ctx->err, -1, __ATOMIC_RELEASE);
-            break;
-        }
-        int64_t out_nids = 0;
-        int32_t out_docs = bpe_splice_fallbacks(
-            cr, ctx->fb_ids + base_id_off, local_fb_offs,
-            res->eos_id, res->cap, spliced_ids, spliced_offs, &out_nids
-        );
-        free(local_fb_offs);
-        bpe_chunk_result_free(cr);
-        slot->pending_res = NULL;
-        free(slot->fb_chunk_idx);
-        slot->fb_chunk_idx = NULL;
-
-        if (out_docs < 0) {
-            free(spliced_ids); free(spliced_offs);
-            __atomic_store_n(&ctx->err, -1, __ATOMIC_RELEASE);
-            break;
-        }
-
-        slot->kept_rows = out_docs;
-        if (res->pack_mode != 0) {
-            int rc = pack_ids_into_slot(slot, spliced_ids, spliced_offs, out_docs, res->seq_length, res->pack_mode == 2);
-            free(spliced_ids);
-            free(spliced_offs);
-            if (rc != 0) { __atomic_store_n(&ctx->err, -1, __ATOMIC_RELEASE); break; }
-        } else {
-            slot->ids = spliced_ids;
-            slot->offsets = spliced_offs;
-            slot->num_ids = out_nids;
-            slot->num_rows = out_docs;
-        }
-    }
-    return NULL;
-}
-
-int32_t bpe_finalize_batches_mt(BpeBatchesResult *res, const int32_t *fb_ids, const int32_t *fb_offsets) {
-    if (!res) return -1;
-    if (res->total_fallbacks == 0) return 0;
-    if (!fb_offsets) return -1;
-
-    int32_t workers = res->num_threads;
-    if (workers > res->num_batches) workers = res->num_batches;
-    if (workers > 64) workers = 64;
-
-    BatchFinalizeCtx ctx = {res, fb_ids, fb_offsets, 0, 0};
-    if (workers == 1) {
-        batch_finalize_worker(&ctx);
-    } else {
-        pthread_t tids[64];
-        int32_t spawned = 0;
-        for (int32_t w = 0; w < workers - 1; w++) {
-            if (pthread_create(&tids[spawned], NULL, batch_finalize_worker, &ctx) == 0) spawned++;
-        }
-        batch_finalize_worker(&ctx);
-        for (int32_t w = 0; w < spawned; w++) pthread_join(tids[w], NULL);
-    }
-    if (ctx.err != 0) return -1;
-
-    int64_t kept = 0;
-    for (int32_t b = 0; b < res->num_batches; b++) kept += res->batches[b].kept_rows;
-    res->kept_rows = kept;
     return 0;
 }

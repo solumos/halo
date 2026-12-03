@@ -290,7 +290,7 @@ def test_fused_batched_chat_tokenization_matches_single_row_and_tensor_mask(bpe_
         model_name_or_path="synthetic",
         mode="chat",
         conversation_field="messages",
-        max_length=32,
+        max_length=64,
         train_on_completions_only=True,
         assistant_message_template=marker,
         pack_sequences=False,
@@ -328,6 +328,7 @@ def test_fused_batched_chat_tokenization_matches_single_row_and_tensor_mask(bpe_
         )
         expected_labels.append(masked["labels"][0].tolist())
 
+    assert len(got) == 25
     assert got["input_ids"] == expected_ids
     assert got["labels"] == expected_labels
     assert got.features["labels"] == got.features["input_ids"]

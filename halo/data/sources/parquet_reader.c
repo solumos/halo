@@ -1,8 +1,8 @@
 /*
- * Parallel C99 Parquet BYTE_ARRAY (UTF-8 string) column reader using POSIX pthreads.
+ * 1-pass parallel C99 Parquet BYTE_ARRAY (UTF-8 string) column reader using POSIX pthreads.
  * Decodes SNAPPY and UNCOMPRESSED DataPage v1/v2 pages (PLAIN and DICTIONARY) directly
- * into 64-byte-aligned Arrow string/large_string buffers; returns an error code on any
- * unsupported encoding or layout so Python falls back cleanly to PyArrow.
+ * into 64-byte-aligned Arrow string/large_string chunk buffers with zero second-pass copy;
+ * returns an error code on any unsupported encoding or layout so Python falls back to PyArrow.
  */
 
 #define _POSIX_C_SOURCE 200809L
@@ -68,18 +68,25 @@ typedef struct {
 } ParquetChunkDesc;
 
 typedef struct {
-    int32_t  num_cols;
+    int32_t  col_idx;
+    int32_t  is_large;
     int64_t  num_rows;
-    int32_t *col_is_large;
-    int64_t *col_total_bytes;
-    int64_t *col_null_counts;
-    uint8_t **col_data;
-    void    **col_offsets;
-    uint8_t **col_validity;
-    int32_t  error_code;
+    int64_t  total_bytes;
+    int64_t  null_count;
+    uint8_t *data;
+    void    *offsets;
+    uint8_t *validity;
+} ParquetOutChunk;
+
+typedef struct {
+    int32_t          num_cols;
+    int64_t          num_rows;
+    int32_t          num_out_chunks;
+    ParquetOutChunk *out_chunks;
+    int32_t          error_code;
 } ParquetReadResult;
 
-/* ---------------------- IEEE CRC-32 (slicing-by-1) ----------------------- */
+/* ---------------------- IEEE CRC-32 -------------------------------------- */
 
 static uint32_t crc32_table[256];
 static pthread_once_t crc32_once = PTHREAD_ONCE_INIT;
@@ -117,7 +124,7 @@ static inline uint32_t read_le32(const uint8_t *p) {
     return v;
 }
 
-static int read_varint_u64(const uint8_t *buf, size_t len, size_t *pos, uint64_t *out) {
+static inline int read_varint_u64(const uint8_t *buf, size_t len, size_t *pos, uint64_t *out) {
     uint64_t result = 0;
     unsigned shift = 0;
     while (*pos < len) {
@@ -133,7 +140,7 @@ static int read_varint_u64(const uint8_t *buf, size_t len, size_t *pos, uint64_t
     return -1;
 }
 
-static int read_varint_u32(const uint8_t *buf, size_t len, size_t *pos, uint32_t *out) {
+static inline int read_varint_u32(const uint8_t *buf, size_t len, size_t *pos, uint32_t *out) {
     uint64_t v = 0;
     if (read_varint_u64(buf, len, pos, &v) != 0 || v > UINT32_MAX) return -1;
     *out = (uint32_t)v;
@@ -289,7 +296,7 @@ static int parse_data_page_v1(const uint8_t *buf, size_t len, size_t *pos, Parse
 
 static int parse_data_page_v2(const uint8_t *buf, size_t len, size_t *pos, ParsedPageHeader *h) {
     int16_t last_id = 0;
-    h->is_compressed = 1; /* Parquet V2 spec default is true when omitted. */
+    h->is_compressed = 1;
     for (;;) {
         if (*pos >= len) return -1;
         uint8_t b = buf[(*pos)++];
@@ -409,12 +416,7 @@ static int parse_page_header(const uint8_t *buf, size_t len, size_t *pos, Parsed
     }
 }
 
-/* ---------------------- Raw Snappy Block Decompressor -------------------- */
-
-#if defined(__GNUC__) && !defined(__clang__)
-#pragma GCC push_options
-#pragma GCC optimize("O2")
-#endif
+/* ---------------------- Fast Raw Snappy Decompressor --------------------- */
 
 static int snappy_decompress(const uint8_t *src, size_t src_len, uint8_t *dst, size_t expected_len) {
     size_t sp = 0;
@@ -432,7 +434,7 @@ static int snappy_decompress(const uint8_t *src, size_t src_len, uint8_t *dst, s
         uint8_t t = tag & 3u;
         if (t == 0u) {
             size_t lit = (size_t)(tag >> 2);
-            if (lit < 60u) {
+            if (__builtin_expect(lit < 60u, 1)) {
                 lit += 1u;
             } else {
                 size_t extra = lit - 59u;
@@ -444,8 +446,14 @@ static int snappy_decompress(const uint8_t *src, size_t src_len, uint8_t *dst, s
                 in += extra;
                 lit = m1 + 1u;
             }
-            if (lit > (size_t)(in_end - in) || lit > (size_t)(out_end - out)) return -1;
-            memcpy(out, in, lit);
+            size_t in_rem = (size_t)(in_end - in);
+            size_t out_rem = (size_t)(out_end - out);
+            if (lit > in_rem || lit > out_rem) return -1;
+            if (__builtin_expect(lit <= 16u && in_rem >= 16u && out_rem >= 16u, 1)) {
+                memcpy(out, in, 16);
+            } else {
+                memcpy(out, in, lit);
+            }
             in += lit;
             out += lit;
         } else {
@@ -466,13 +474,17 @@ static int snappy_decompress(const uint8_t *src, size_t src_len, uint8_t *dst, s
                 off = (size_t)read_le32(in);
                 in += 4;
             }
-            if (off == 0 || off > (size_t)(out - dst) || clen > (size_t)(out_end - out)) return -1;
-            if (off >= clen) {
+            size_t out_rem = (size_t)(out_end - out);
+            if (off == 0 || off > (size_t)(out - dst) || clen > out_rem) return -1;
+            if (__builtin_expect(clen <= 16u && off >= 16u && out_rem >= 16u, 1)) {
+                memcpy(out, out - off, 16);
+            } else if (clen <= 8u && off >= 8u && out_rem >= 8u) {
+                memcpy(out, out - off, 8);
+            } else if (off >= clen) {
                 memcpy(out, out - off, clen);
             } else if (off == 1u) {
                 memset(out, out[-1], clen);
             } else {
-                /* Overlapping RLE copy (1 < off < clen). */
                 const uint8_t *src_p = out - off;
                 for (size_t k = 0; k < clen; k++) {
                     out[k] = src_p[k];
@@ -484,10 +496,6 @@ static int snappy_decompress(const uint8_t *src, size_t src_len, uint8_t *dst, s
     return (out == out_end) ? 0 : -1;
 }
 
-#if defined(__GNUC__) && !defined(__clang__)
-#pragma GCC pop_options
-#endif
-
 /* ---------------------- RLE / Bit-Packed Hybrid Decoders ----------------- */
 
 static inline int popcount8(uint8_t b) {
@@ -495,8 +503,6 @@ static inline int popcount8(uint8_t b) {
     return lut[b & 0x0Fu] + lut[b >> 4];
 }
 
-/* Decode bit_width=1 definition levels into an LSB-first Arrow validity bitmap.
- * Returns 0 on success. If null_count == 0, *out_bitmap is left NULL. */
 static int decode_def_levels_bit1(
     const uint8_t *src, size_t src_len, int32_t num_values, uint8_t **out_bitmap, int32_t *out_null_count
 ) {
@@ -504,7 +510,6 @@ static int decode_def_levels_bit1(
     *out_null_count = 0;
     if (num_values == 0) return 0;
 
-    /* Fast path: single RLE run of all-valid 1s covering all num_values. */
     size_t probe = 0;
     uint32_t first_hdr = 0;
     if (read_varint_u32(src, src_len, &probe, &first_hdr) == 0 && (first_hdr & 1u) == 0u) {
@@ -660,18 +665,18 @@ static int decode_rle_indices(
     return 0;
 }
 
-/* ---------------------- Dictionary & Page Task Types --------------------- */
+/* ---------------------- Dictionary, Page, and Chunk Types ---------------- */
 
 typedef struct {
-    uint8_t  *buf;        /* owns decompressed (or copied) dictionary buffer */
-    uint32_t *str_offs;   /* byte offset of each dict string inside buf */
-    uint32_t *str_lens;   /* byte length of each dict string */
+    uint8_t  *buf;
+    uint32_t *str_offs;
+    uint32_t *str_lens;
     int32_t   num_values;
 } DictTable;
 
 typedef struct {
     int32_t col_idx;
-    int32_t dict_idx;     /* -1 if no dictionary for this column chunk */
+    int32_t dict_idx;
     int32_t max_def_level;
     int32_t codec;
     int32_t page_type;
@@ -687,269 +692,354 @@ typedef struct {
     size_t  file_off;
     size_t  compressed_size;
     size_t  uncompressed_size;
-    int64_t global_row_start;
-
-    /* Pass 1 outputs (owned by page until freed in Pass 2). */
-    uint8_t  *utf8_buf;
-    size_t    utf8_len;
-    uint32_t *lens;       /* num_values entries (0 for nulls) */
-    uint8_t  *validity;   /* NULL when null_count == 0 */
-    int32_t   null_count;
-
-    /* Prefix-summed destination offset for Pass 2. */
-    int64_t   dst_byte_start;
-} PageTask;
+} PageDesc;
 
 typedef struct {
-    const uint8_t     *file_base;
-    PageTask          *pages;
-    int32_t            num_pages;
-    const DictTable   *dicts;
-    size_t             max_uncomp_size;
-    int32_t            next_page;
-    int32_t            error_code;
+    int32_t col_idx;
+    int32_t is_large;
+    int32_t page_begin; /* slice into sorted_page_ids */
+    int32_t page_end;
+    int64_t num_rows;
+    size_t  est_bytes;
+} ChunkJob;
 
-    /* Pass 2 targets. */
-    ParquetReadResult *res;
-    pthread_mutex_t    validity_lock;
+typedef struct {
+    const uint8_t    *file_base;
+    const PageDesc   *pages;
+    const int32_t    *sorted_page_ids;
+    const DictTable  *dicts;
+    const ChunkJob   *jobs;
+    int32_t           num_jobs;
+    size_t            max_uncomp_size;
+    ParquetOutChunk  *out_chunks;
+    int32_t           next_job;
+    int32_t           error_code;
 } WorkerCtx;
 
-static int decode_plain_page(
-    const uint8_t *vsrc, size_t vlen, int32_t num_values, const uint8_t *validity,
-    uint8_t **out_utf8, size_t *out_utf8_len, uint32_t **out_lens
-) {
-    uint32_t *lens = (uint32_t *)malloc((size_t)(num_values ? num_values : 1) * sizeof(uint32_t));
-    if (!lens) return PQ_ERR_OOM;
+static void *aligned_alloc_arrow(size_t nbytes) {
+    void *ptr = NULL;
+    size_t alloc_sz = nbytes ? nbytes : 64u;
+    if (posix_memalign(&ptr, 64u, alloc_sz) != 0) return NULL;
+    return ptr;
+}
 
-    /* First scan L2-hot decompressed buffer to compute exact total UTF-8 size & validate bounds. */
-    size_t pos = 0;
-    size_t total_utf8 = 0;
-    if (validity == NULL) {
-        for (int32_t i = 0; i < num_values; i++) {
-            if (vlen - pos < 4u) { free(lens); return PQ_ERR_CORRUPT; }
-            uint32_t slen = read_le32(vsrc + pos);
-            pos += 4u;
-            if (slen > vlen - pos) { free(lens); return PQ_ERR_CORRUPT; }
-            lens[i] = slen;
-            total_utf8 += slen;
-            pos += slen;
-        }
-    } else {
-        for (int32_t i = 0; i < num_values; i++) {
-            if (((validity[i >> 3] >> (i & 7)) & 1u) == 0u) {
-                lens[i] = 0u;
-                continue;
-            }
-            if (vlen - pos < 4u) { free(lens); return PQ_ERR_CORRUPT; }
-            uint32_t slen = read_le32(vsrc + pos);
-            pos += 4u;
-            if (slen > vlen - pos) { free(lens); return PQ_ERR_CORRUPT; }
-            lens[i] = slen;
-            total_utf8 += slen;
-            pos += slen;
-        }
+static int ensure_chunk_data_cap(uint8_t **buf, size_t *cap, size_t used, size_t extra) {
+    if (used + extra <= *cap) return PQ_OK;
+    size_t ncap = (*cap) ? (*cap) * 2u : 4096u;
+    while (ncap < used + extra) {
+        if (ncap > (SIZE_MAX >> 1)) { ncap = used + extra; break; }
+        ncap *= 2u;
     }
-
-    uint8_t *utf8 = total_utf8 ? (uint8_t *)malloc(total_utf8) : NULL;
-    if (total_utf8 && !utf8) { free(lens); return PQ_ERR_OOM; }
-
-    pos = 0;
-    size_t dst_off = 0;
-    if (validity == NULL) {
-        for (int32_t i = 0; i < num_values; i++) {
-            uint32_t slen = lens[i];
-            pos += 4u;
-            if (slen > 0) {
-                memcpy(utf8 + dst_off, vsrc + pos, slen);
-                dst_off += slen;
-                pos += slen;
-            }
-        }
-    } else {
-        for (int32_t i = 0; i < num_values; i++) {
-            if (((validity[i >> 3] >> (i & 7)) & 1u) == 0u) continue;
-            uint32_t slen = lens[i];
-            pos += 4u;
-            if (slen > 0) {
-                memcpy(utf8 + dst_off, vsrc + pos, slen);
-                dst_off += slen;
-                pos += slen;
-            }
-        }
-    }
-
-    *out_utf8 = utf8;
-    *out_utf8_len = total_utf8;
-    *out_lens = lens;
+    uint8_t *nb = (uint8_t *)aligned_alloc_arrow(ncap);
+    if (!nb) return PQ_ERR_OOM;
+    if (used > 0) memcpy(nb, *buf, used);
+    free(*buf);
+    *buf = nb;
+    *cap = ncap;
     return PQ_OK;
 }
 
-static int decode_dict_encoded_page(
-    const uint8_t *vsrc, size_t vlen, int32_t num_values, int32_t num_present, const uint8_t *validity,
-    const DictTable *dt, uint8_t **out_utf8, size_t *out_utf8_len, uint32_t **out_lens
-) {
-    uint32_t *indices = (uint32_t *)malloc((size_t)(num_present ? num_present : 1) * sizeof(uint32_t));
-    uint32_t *lens = (uint32_t *)malloc((size_t)(num_values ? num_values : 1) * sizeof(uint32_t));
-    if (!indices || !lens) {
-        free(indices);
-        free(lens);
+static void write_validity_bits_local(uint8_t *dst_bm, int64_t r0, int64_t num_values, const uint8_t *src_bm) {
+    if (num_values <= 0) return;
+    if (src_bm == NULL) {
+        int64_t bp = r0;
+        int64_t rem = num_values;
+        while (rem > 0 && (bp & 7) != 0) {
+            dst_bm[bp >> 3] |= (uint8_t)(1u << (bp & 7));
+            bp++;
+            rem--;
+        }
+        if (rem >= 8) {
+            int64_t full = rem >> 3;
+            memset(dst_bm + (bp >> 3), 0xFF, (size_t)full);
+            bp += full << 3;
+            rem -= full << 3;
+        }
+        while (rem > 0) {
+            dst_bm[bp >> 3] |= (uint8_t)(1u << (bp & 7));
+            bp++;
+            rem--;
+        }
+        return;
+    }
+    if ((r0 & 7) == 0) {
+        int64_t full = num_values >> 3;
+        if (full > 0) memcpy(dst_bm + (r0 >> 3), src_bm, (size_t)full);
+        int64_t tail = num_values & 7;
+        if (tail > 0) {
+            dst_bm[(r0 >> 3) + full] |= (uint8_t)(src_bm[full] & ((1u << tail) - 1u));
+        }
+        return;
+    }
+    for (int64_t i = 0; i < num_values; i++) {
+        if ((src_bm[i >> 3] >> (i & 7)) & 1u) {
+            int64_t db = r0 + i;
+            dst_bm[db >> 3] |= (uint8_t)(1u << (db & 7));
+        }
+    }
+}
+
+static int decode_chunk_job(const WorkerCtx *ctx, int32_t jid, uint8_t *scratch) {
+    const ChunkJob *job = &ctx->jobs[jid];
+    ParquetOutChunk *out = &ctx->out_chunks[jid];
+    out->col_idx = job->col_idx;
+    out->is_large = job->is_large;
+    out->num_rows = job->num_rows;
+    out->total_bytes = 0;
+    out->null_count = 0;
+
+    size_t data_cap = job->est_bytes ? job->est_bytes : 64u;
+    uint8_t *data = (uint8_t *)aligned_alloc_arrow(data_cap);
+    size_t off_elem = job->is_large ? sizeof(int64_t) : sizeof(int32_t);
+    void *offsets = aligned_alloc_arrow((size_t)(job->num_rows + 1) * off_elem);
+    if (!data || !offsets) {
+        free(data);
+        free(offsets);
         return PQ_ERR_OOM;
     }
+    uint8_t *validity = NULL;
+    size_t bm_bytes = ((size_t)job->num_rows + 7u) / 8u;
 
-    int rc = decode_rle_indices(vsrc, vlen, num_present, dt->num_values, indices);
-    if (rc != 0) {
-        free(indices);
-        free(lens);
-        return rc;
-    }
+    int32_t *offs32 = job->is_large ? NULL : (int32_t *)offsets;
+    int64_t *offs64 = job->is_large ? (int64_t *)offsets : NULL;
+    size_t write_off = 0;
+    int64_t row_cur = 0;
+    int64_t total_nulls = 0;
+    uint32_t *dict_idx_buf = NULL;
+    int32_t dict_idx_cap = 0;
+    int rc = PQ_OK;
 
-    size_t total_utf8 = 0;
-    int32_t pidx = 0;
-    if (validity == NULL) {
-        for (int32_t i = 0; i < num_values; i++) {
-            uint32_t slen = dt->str_lens[indices[i]];
-            lens[i] = slen;
-            total_utf8 += slen;
+    for (int32_t pi = job->page_begin; pi < job->page_end; pi++) {
+        const PageDesc *pt = &ctx->pages[ctx->sorted_page_ids[pi]];
+        const uint8_t *raw = ctx->file_base + pt->file_off;
+        if (pt->has_crc) {
+            uint32_t actual = crc32_ieee(raw, pt->compressed_size);
+            if ((int32_t)actual != pt->crc) { rc = PQ_ERR_CORRUPT; goto fail; }
         }
-    } else {
-        for (int32_t i = 0; i < num_values; i++) {
-            if (((validity[i >> 3] >> (i & 7)) & 1u) == 0u) {
-                lens[i] = 0u;
+
+        const uint8_t *vsrc = NULL;
+        size_t vlen = 0;
+        uint8_t *page_val = NULL;
+        int32_t page_nulls = 0;
+
+        if (pt->page_type == PQ_PAGE_DATA) {
+            const uint8_t *payload = raw;
+            if (pt->codec == PQ_CODEC_SNAPPY) {
+                if (snappy_decompress(raw, pt->compressed_size, scratch, pt->uncompressed_size) != 0) {
+                    rc = PQ_ERR_CORRUPT;
+                    goto fail;
+                }
+                payload = scratch;
+            } else if (pt->compressed_size != pt->uncompressed_size) {
+                rc = PQ_ERR_CORRUPT;
+                goto fail;
+            }
+            size_t off = 0;
+            if (pt->max_def_level == 1) {
+                if (pt->def_encoding != PQ_ENC_RLE) { rc = PQ_ERR_UNSUPPORTED; goto fail; }
+                if (pt->uncompressed_size < 4u) { rc = PQ_ERR_CORRUPT; goto fail; }
+                uint32_t rle_len = read_le32(payload);
+                off = 4u;
+                if ((size_t)rle_len > pt->uncompressed_size - off) { rc = PQ_ERR_CORRUPT; goto fail; }
+                rc = decode_def_levels_bit1(payload + off, rle_len, pt->num_values, &page_val, &page_nulls);
+                if (rc != PQ_OK) goto fail;
+                off += rle_len;
+            }
+            vsrc = payload + off;
+            vlen = pt->uncompressed_size - off;
+        } else {
+            if (pt->rep_len_v2 != 0) { rc = PQ_ERR_UNSUPPORTED; goto fail; }
+            size_t levels_len = (size_t)pt->def_len_v2;
+            if (levels_len > pt->compressed_size || levels_len > pt->uncompressed_size) {
+                rc = PQ_ERR_CORRUPT;
+                goto fail;
+            }
+            if (pt->max_def_level == 1 && levels_len > 0) {
+                rc = decode_def_levels_bit1(raw, levels_len, pt->num_values, &page_val, &page_nulls);
+                if (rc != PQ_OK) goto fail;
+            }
+            if (pt->max_def_level == 1 && page_nulls != pt->num_nulls_v2) {
+                free(page_val);
+                rc = PQ_ERR_CORRUPT;
+                goto fail;
+            }
+            const uint8_t *comp_vals = raw + levels_len;
+            size_t comp_vlen = pt->compressed_size - levels_len;
+            size_t uncomp_vlen = pt->uncompressed_size - levels_len;
+            if (uncomp_vlen == 0) {
+                vsrc = comp_vals;
+                vlen = 0;
+            } else if (pt->codec == PQ_CODEC_SNAPPY && pt->is_compressed) {
+                if (snappy_decompress(comp_vals, comp_vlen, scratch, uncomp_vlen) != 0) {
+                    free(page_val);
+                    rc = PQ_ERR_CORRUPT;
+                    goto fail;
+                }
+                vsrc = scratch;
+                vlen = uncomp_vlen;
             } else {
-                uint32_t slen = dt->str_lens[indices[pidx++]];
-                lens[i] = slen;
-                total_utf8 += slen;
+                if (comp_vlen != uncomp_vlen) {
+                    free(page_val);
+                    rc = PQ_ERR_CORRUPT;
+                    goto fail;
+                }
+                vsrc = comp_vals;
+                vlen = uncomp_vlen;
             }
         }
-    }
 
-    uint8_t *utf8 = total_utf8 ? (uint8_t *)malloc(total_utf8) : NULL;
-    if (total_utf8 && !utf8) {
-        free(indices);
-        free(lens);
-        return PQ_ERR_OOM;
-    }
-
-    size_t dst_off = 0;
-    for (int32_t i = 0; i < num_present; i++) {
-        uint32_t di = indices[i];
-        uint32_t slen = dt->str_lens[di];
-        if (slen > 0) {
-            memcpy(utf8 + dst_off, dt->buf + dt->str_offs[di], slen);
-            dst_off += slen;
+        if (page_nulls > 0 && validity == NULL) {
+            validity = (uint8_t *)aligned_alloc_arrow(bm_bytes);
+            if (!validity) { free(page_val); rc = PQ_ERR_OOM; goto fail; }
+            memset(validity, 0, bm_bytes);
+            if (row_cur > 0) write_validity_bits_local(validity, 0, row_cur, NULL);
         }
+        if (validity != NULL) {
+            write_validity_bits_local(validity, row_cur, pt->num_values, page_val);
+        }
+        total_nulls += (int64_t)page_nulls;
+
+        int32_t nv = pt->num_values;
+        if (pt->encoding == PQ_ENC_PLAIN) {
+            if (ensure_chunk_data_cap(&data, &data_cap, write_off, vlen) != PQ_OK) {
+                free(page_val);
+                rc = PQ_ERR_OOM;
+                goto fail;
+            }
+            size_t pos = 0;
+            if (page_val == NULL) {
+                if (job->is_large) {
+                    for (int32_t i = 0; i < nv; i++) {
+                        if (vlen - pos < 4u) { rc = PQ_ERR_CORRUPT; goto fail; }
+                        uint32_t slen = read_le32(vsrc + pos);
+                        pos += 4u;
+                        if (slen > vlen - pos) { rc = PQ_ERR_CORRUPT; goto fail; }
+                        offs64[row_cur + i] = (int64_t)write_off;
+                        if (slen > 0) {
+                            memcpy(data + write_off, vsrc + pos, slen);
+                            write_off += slen;
+                            pos += slen;
+                        }
+                    }
+                } else {
+                    for (int32_t i = 0; i < nv; i++) {
+                        if (vlen - pos < 4u) { rc = PQ_ERR_CORRUPT; goto fail; }
+                        uint32_t slen = read_le32(vsrc + pos);
+                        pos += 4u;
+                        if (slen > vlen - pos) { rc = PQ_ERR_CORRUPT; goto fail; }
+                        if (write_off + slen > (size_t)INT32_MAX) { rc = PQ_ERR_OVERFLOW; goto fail; }
+                        offs32[row_cur + i] = (int32_t)write_off;
+                        if (slen > 0) {
+                            memcpy(data + write_off, vsrc + pos, slen);
+                            write_off += slen;
+                            pos += slen;
+                        }
+                    }
+                }
+            } else {
+                for (int32_t i = 0; i < nv; i++) {
+                    if (job->is_large) offs64[row_cur + i] = (int64_t)write_off;
+                    else offs32[row_cur + i] = (int32_t)write_off;
+                    if (((page_val[i >> 3] >> (i & 7)) & 1u) == 0u) continue;
+                    if (vlen - pos < 4u) { free(page_val); rc = PQ_ERR_CORRUPT; goto fail; }
+                    uint32_t slen = read_le32(vsrc + pos);
+                    pos += 4u;
+                    if (slen > vlen - pos) { free(page_val); rc = PQ_ERR_CORRUPT; goto fail; }
+                    if (!job->is_large && write_off + slen > (size_t)INT32_MAX) {
+                        free(page_val);
+                        rc = PQ_ERR_OVERFLOW;
+                        goto fail;
+                    }
+                    if (slen > 0) {
+                        memcpy(data + write_off, vsrc + pos, slen);
+                        write_off += slen;
+                        pos += slen;
+                    }
+                }
+            }
+        } else if (pt->encoding == PQ_ENC_RLE_DICTIONARY || pt->encoding == PQ_ENC_PLAIN_DICTIONARY) {
+            if (pt->dict_idx < 0) { free(page_val); rc = PQ_ERR_CORRUPT; goto fail; }
+            const DictTable *dt = &ctx->dicts[pt->dict_idx];
+            int32_t num_present = nv - page_nulls;
+            if (num_present > dict_idx_cap) {
+                uint32_t *nb = (uint32_t *)realloc(dict_idx_buf, (size_t)num_present * sizeof(uint32_t));
+                if (!nb) { free(page_val); rc = PQ_ERR_OOM; goto fail; }
+                dict_idx_buf = nb;
+                dict_idx_cap = num_present;
+            }
+            rc = decode_rle_indices(vsrc, vlen, num_present, dt->num_values, dict_idx_buf);
+            if (rc != PQ_OK) { free(page_val); goto fail; }
+
+            size_t page_utf8 = 0;
+            for (int32_t i = 0; i < num_present; i++) page_utf8 += dt->str_lens[dict_idx_buf[i]];
+            if (!job->is_large && write_off + page_utf8 > (size_t)INT32_MAX) {
+                free(page_val);
+                rc = PQ_ERR_OVERFLOW;
+                goto fail;
+            }
+            if (ensure_chunk_data_cap(&data, &data_cap, write_off, page_utf8) != PQ_OK) {
+                free(page_val);
+                rc = PQ_ERR_OOM;
+                goto fail;
+            }
+
+            int32_t pidx = 0;
+            for (int32_t i = 0; i < nv; i++) {
+                if (job->is_large) offs64[row_cur + i] = (int64_t)write_off;
+                else offs32[row_cur + i] = (int32_t)write_off;
+                if (page_val != NULL && ((page_val[i >> 3] >> (i & 7)) & 1u) == 0u) continue;
+                uint32_t di = dict_idx_buf[pidx++];
+                uint32_t slen = dt->str_lens[di];
+                if (slen > 0) {
+                    memcpy(data + write_off, dt->buf + dt->str_offs[di], slen);
+                    write_off += slen;
+                }
+            }
+        } else {
+            free(page_val);
+            rc = PQ_ERR_UNSUPPORTED;
+            goto fail;
+        }
+
+        free(page_val);
+        row_cur += nv;
     }
 
-    free(indices);
-    *out_utf8 = utf8;
-    *out_utf8_len = total_utf8;
-    *out_lens = lens;
+    if (job->is_large) offs64[job->num_rows] = (int64_t)write_off;
+    else offs32[job->num_rows] = (int32_t)write_off;
+
+    free(dict_idx_buf);
+    out->total_bytes = (int64_t)write_off;
+    out->null_count = total_nulls;
+    out->data = data;
+    out->offsets = offsets;
+    out->validity = validity;
     return PQ_OK;
+
+fail:
+    free(dict_idx_buf);
+    free(data);
+    free(offsets);
+    free(validity);
+    return rc;
 }
 
-static int decode_single_page(
-    const WorkerCtx *ctx, PageTask *pt, uint8_t *scratch
-) {
-    const uint8_t *raw = ctx->file_base + pt->file_off;
-    if (pt->has_crc) {
-        uint32_t actual = crc32_ieee(raw, pt->compressed_size);
-        if ((int32_t)actual != pt->crc) return PQ_ERR_CORRUPT;
-    }
-
-    const uint8_t *vsrc = NULL;
-    size_t vlen = 0;
-
-    if (pt->page_type == PQ_PAGE_DATA) {
-        const uint8_t *payload = raw;
-        if (pt->codec == PQ_CODEC_SNAPPY) {
-            if (snappy_decompress(raw, pt->compressed_size, scratch, pt->uncompressed_size) != 0) {
-                return PQ_ERR_CORRUPT;
-            }
-            payload = scratch;
-        } else if (pt->compressed_size != pt->uncompressed_size) {
-            return PQ_ERR_CORRUPT;
-        }
-
-        size_t off = 0;
-        if (pt->max_def_level == 1) {
-            if (pt->def_encoding != PQ_ENC_RLE) return PQ_ERR_UNSUPPORTED;
-            if (pt->uncompressed_size < 4u) return PQ_ERR_CORRUPT;
-            uint32_t rle_len = read_le32(payload);
-            off = 4u;
-            if ((size_t)rle_len > pt->uncompressed_size - off) return PQ_ERR_CORRUPT;
-            int rc = decode_def_levels_bit1(
-                payload + off, rle_len, pt->num_values, &pt->validity, &pt->null_count
-            );
-            if (rc != 0) return rc;
-            off += rle_len;
-        }
-        vsrc = payload + off;
-        vlen = pt->uncompressed_size - off;
-    } else {
-        /* DATA_PAGE_V2: rep_levels + def_levels are uncompressed at the front of raw. */
-        if (pt->rep_len_v2 != 0) return PQ_ERR_UNSUPPORTED;
-        size_t levels_len = (size_t)pt->def_len_v2;
-        if (levels_len > pt->compressed_size || levels_len > pt->uncompressed_size) return PQ_ERR_CORRUPT;
-        if (pt->max_def_level == 1 && levels_len > 0) {
-            int rc = decode_def_levels_bit1(
-                raw, levels_len, pt->num_values, &pt->validity, &pt->null_count
-            );
-            if (rc != 0) return rc;
-        } else {
-            pt->validity = NULL;
-            pt->null_count = 0;
-        }
-        if (pt->max_def_level == 1 && pt->null_count != pt->num_nulls_v2) return PQ_ERR_CORRUPT;
-        const uint8_t *comp_vals = raw + levels_len;
-        size_t comp_vlen = pt->compressed_size - levels_len;
-        size_t uncomp_vlen = pt->uncompressed_size - levels_len;
-        if (uncomp_vlen == 0) {
-            vsrc = comp_vals;
-            vlen = 0;
-        } else if (pt->codec == PQ_CODEC_SNAPPY && pt->is_compressed) {
-            if (snappy_decompress(comp_vals, comp_vlen, scratch, uncomp_vlen) != 0) {
-                return PQ_ERR_CORRUPT;
-            }
-            vsrc = scratch;
-            vlen = uncomp_vlen;
-        } else {
-            if (comp_vlen != uncomp_vlen) return PQ_ERR_CORRUPT;
-            vsrc = comp_vals;
-            vlen = uncomp_vlen;
-        }
-    }
-
-    int32_t num_present = pt->num_values - pt->null_count;
-    if (pt->encoding == PQ_ENC_PLAIN) {
-        return decode_plain_page(
-            vsrc, vlen, pt->num_values, pt->validity, &pt->utf8_buf, &pt->utf8_len, &pt->lens
-        );
-    }
-    if (pt->encoding == PQ_ENC_RLE_DICTIONARY || pt->encoding == PQ_ENC_PLAIN_DICTIONARY) {
-        if (pt->dict_idx < 0) return PQ_ERR_CORRUPT;
-        return decode_dict_encoded_page(
-            vsrc, vlen, pt->num_values, num_present, pt->validity, &ctx->dicts[pt->dict_idx],
-            &pt->utf8_buf, &pt->utf8_len, &pt->lens
-        );
-    }
-    return PQ_ERR_UNSUPPORTED;
-}
-
-static void *pass1_worker(void *arg) {
+static void *chunk_worker(void *arg) {
     WorkerCtx *ctx = (WorkerCtx *)arg;
     size_t cap = ctx->max_uncomp_size ? ctx->max_uncomp_size : 1u;
     uint8_t *scratch = (uint8_t *)malloc(cap);
     if (!scratch) {
-        __atomic_compare_exchange_n(&ctx->error_code, &(int32_t){PQ_OK}, PQ_ERR_OOM, 0,
+        int32_t expected = PQ_OK;
+        __atomic_compare_exchange_n(&ctx->error_code, &expected, PQ_ERR_OOM, 0,
                                     __ATOMIC_RELEASE, __ATOMIC_RELAXED);
         return NULL;
     }
 
     for (;;) {
         if (__atomic_load_n(&ctx->error_code, __ATOMIC_ACQUIRE) != PQ_OK) break;
-        int32_t p = __atomic_fetch_add(&ctx->next_page, 1, __ATOMIC_RELAXED);
-        if (p >= ctx->num_pages) break;
-        int rc = decode_single_page(ctx, &ctx->pages[p], scratch);
+        int32_t j = __atomic_fetch_add(&ctx->next_job, 1, __ATOMIC_RELAXED);
+        if (j >= ctx->num_jobs) break;
+        int rc = decode_chunk_job(ctx, j, scratch);
         if (rc != PQ_OK) {
             int32_t expected = PQ_OK;
             __atomic_compare_exchange_n(&ctx->error_code, &expected, rc, 0,
@@ -962,162 +1052,18 @@ static void *pass1_worker(void *arg) {
     return NULL;
 }
 
-static void scatter_validity_bits(
-    WorkerCtx *ctx, uint8_t *dst_bm, int64_t row_start, int32_t num_values, const uint8_t *src_bm
-) {
-    if (num_values <= 0) return;
-    int64_t r0 = row_start;
-    int64_t r1 = row_start + num_values;
-    int64_t first_byte = r0 >> 3;
-    int64_t last_byte = (r1 - 1) >> 3;
-
-    if (src_bm == NULL) {
-        /* All-valid page inside a column that has nulls elsewhere: set bits [r0, r1) to 1. */
-        if (first_byte == last_byte) {
-            uint8_t mask = (uint8_t)(((1u << num_values) - 1u) << (r0 & 7));
-            pthread_mutex_lock(&ctx->validity_lock);
-            dst_bm[first_byte] |= mask;
-            pthread_mutex_unlock(&ctx->validity_lock);
-            return;
-        }
-        int64_t mid_start = first_byte;
-        if ((r0 & 7) != 0) {
-            uint8_t mask = (uint8_t)(0xFFu << (r0 & 7));
-            pthread_mutex_lock(&ctx->validity_lock);
-            dst_bm[first_byte] |= mask;
-            pthread_mutex_unlock(&ctx->validity_lock);
-            mid_start = first_byte + 1;
-        }
-        int64_t mid_end = last_byte;
-        if ((r1 & 7) != 0) {
-            uint8_t mask = (uint8_t)((1u << (r1 & 7)) - 1u);
-            pthread_mutex_lock(&ctx->validity_lock);
-            dst_bm[last_byte] |= mask;
-            pthread_mutex_unlock(&ctx->validity_lock);
-        } else {
-            mid_end = last_byte + 1;
-        }
-        if (mid_end > mid_start) {
-            memset(dst_bm + mid_start, 0xFF, (size_t)(mid_end - mid_start));
-        }
-        return;
-    }
-
-    if ((r0 & 7) == 0) {
-        int32_t full = num_values >> 3;
-        if (full > 0) memcpy(dst_bm + first_byte, src_bm, (size_t)full);
-        int32_t tail = num_values & 7;
-        if (tail > 0) {
-            uint8_t mask = (uint8_t)(src_bm[full] & ((1u << tail) - 1u));
-            pthread_mutex_lock(&ctx->validity_lock);
-            dst_bm[first_byte + full] |= mask;
-            pthread_mutex_unlock(&ctx->validity_lock);
-        }
-        return;
-    }
-
-    /* Non-byte-aligned page start with page nulls: lock boundary bytes, write interior lock-free. */
-    int32_t bit_off = (int32_t)(r0 & 7);
-    int32_t head_bits = 8 - bit_off;
-    if (head_bits > num_values) head_bits = num_values;
-    uint8_t head_byte = 0;
-    for (int32_t i = 0; i < head_bits; i++) {
-        if ((src_bm[i >> 3] >> (i & 7)) & 1u) head_byte |= (uint8_t)(1u << (bit_off + i));
-    }
-    pthread_mutex_lock(&ctx->validity_lock);
-    dst_bm[first_byte] |= head_byte;
-    pthread_mutex_unlock(&ctx->validity_lock);
-
-    int32_t i = head_bits;
-    int64_t dst_b = first_byte + 1;
-    while (i + 8 <= num_values) {
-        int32_t sb = i >> 3;
-        int32_t sh = i & 7;
-        uint8_t v = (uint8_t)((src_bm[sb] >> sh) | (src_bm[sb + 1] << (8 - sh)));
-        dst_bm[dst_b++] = v;
-        i += 8;
-    }
-    if (i < num_values) {
-        uint8_t tail_byte = 0;
-        for (int32_t k = 0; i + k < num_values; k++) {
-            int32_t si = i + k;
-            if ((src_bm[si >> 3] >> (si & 7)) & 1u) tail_byte |= (uint8_t)(1u << k);
-        }
-        pthread_mutex_lock(&ctx->validity_lock);
-        dst_bm[dst_b] |= tail_byte;
-        pthread_mutex_unlock(&ctx->validity_lock);
-    }
-}
-
-static void *pass2_worker(void *arg) {
-    WorkerCtx *ctx = (WorkerCtx *)arg;
-    ParquetReadResult *res = ctx->res;
-    for (;;) {
-        int32_t p = __atomic_fetch_add(&ctx->next_page, 1, __ATOMIC_RELAXED);
-        if (p >= ctx->num_pages) break;
-        PageTask *pt = &ctx->pages[p];
-        int32_t c = pt->col_idx;
-
-        if (pt->utf8_len > 0) {
-            memcpy(res->col_data[c] + pt->dst_byte_start, pt->utf8_buf, pt->utf8_len);
-        }
-
-        int64_t cur = pt->dst_byte_start;
-        int64_t r0 = pt->global_row_start;
-        if (res->col_is_large[c]) {
-            int64_t *offs = (int64_t *)res->col_offsets[c];
-            for (int32_t i = 0; i < pt->num_values; i++) {
-                offs[r0 + i] = cur;
-                cur += (int64_t)pt->lens[i];
-            }
-        } else {
-            int32_t *offs = (int32_t *)res->col_offsets[c];
-            for (int32_t i = 0; i < pt->num_values; i++) {
-                offs[r0 + i] = (int32_t)cur;
-                cur += (int64_t)pt->lens[i];
-            }
-        }
-
-        if (res->col_validity[c] != NULL) {
-            scatter_validity_bits(ctx, res->col_validity[c], r0, pt->num_values, pt->validity);
-        }
-
-        free(pt->utf8_buf);
-        pt->utf8_buf = NULL;
-        free(pt->lens);
-        pt->lens = NULL;
-        free(pt->validity);
-        pt->validity = NULL;
-    }
-    return NULL;
-}
-
-static void *aligned_alloc_arrow(size_t nbytes) {
-    void *ptr = NULL;
-    size_t alloc_sz = nbytes ? nbytes : 64u;
-    if (posix_memalign(&ptr, 64u, alloc_sz) != 0) return NULL;
-    return ptr;
-}
-
 /* ---------------------- Public C API ------------------------------------- */
 
 void pq_result_free(ParquetReadResult *res) {
     if (!res) return;
-    if (res->col_data) {
-        for (int32_t c = 0; c < res->num_cols; c++) free(res->col_data[c]);
+    if (res->out_chunks) {
+        for (int32_t i = 0; i < res->num_out_chunks; i++) {
+            free(res->out_chunks[i].data);
+            free(res->out_chunks[i].offsets);
+            free(res->out_chunks[i].validity);
+        }
+        free(res->out_chunks);
     }
-    if (res->col_offsets) {
-        for (int32_t c = 0; c < res->num_cols; c++) free(res->col_offsets[c]);
-    }
-    if (res->col_validity) {
-        for (int32_t c = 0; c < res->num_cols; c++) free(res->col_validity[c]);
-    }
-    free(res->col_is_large);
-    free(res->col_total_bytes);
-    free(res->col_null_counts);
-    free(res->col_data);
-    free(res->col_offsets);
-    free(res->col_validity);
     free(res);
 }
 
@@ -1142,10 +1088,7 @@ ParquetReadResult *pq_read_string_columns(
     }
 
     int fd = open(path, O_RDONLY);
-    if (fd < 0) {
-        res->error_code = PQ_ERR_IO;
-        return res;
-    }
+    if (fd < 0) { res->error_code = PQ_ERR_IO; return res; }
     struct stat st;
     if (fstat(fd, &st) != 0 || st.st_size <= 0) {
         close(fd);
@@ -1155,26 +1098,27 @@ ParquetReadResult *pq_read_string_columns(
     size_t file_size = (size_t)st.st_size;
     void *mapped = mmap(NULL, file_size, PROT_READ, MAP_PRIVATE, fd, 0);
     close(fd);
-    if (mapped == MAP_FAILED) {
-        res->error_code = PQ_ERR_IO;
-        return res;
-    }
+    if (mapped == MAP_FAILED) { res->error_code = PQ_ERR_IO; return res; }
     (void)posix_madvise(mapped, file_size, POSIX_MADV_WILLNEED);
     const uint8_t *file_base = (const uint8_t *)mapped;
 
     DictTable *dicts = NULL;
     int32_t num_dicts = 0;
-    PageTask *pages = NULL;
-    int32_t num_pages = 0;
-    int32_t pages_cap = 0;
+    PageDesc *pages = NULL;
+    int32_t num_pages = 0, pages_cap = 0;
+    int32_t *col_page_counts = (int32_t *)calloc((size_t)num_cols, sizeof(int32_t));
+    int32_t *col_page_starts = (int32_t *)calloc((size_t)(num_cols + 1), sizeof(int32_t));
+    int32_t *col_page_cur = (int32_t *)calloc((size_t)num_cols, sizeof(int32_t));
+    int32_t *sorted_page_ids = NULL;
+    ChunkJob *jobs = NULL;
+    int32_t num_jobs = 0;
     size_t max_uncomp_size = 0;
     int32_t rc = PQ_OK;
 
-    /* Count dictionary chunks so we allocate DictTable array once. */
+    if (!col_page_counts || !col_page_starts || !col_page_cur) { rc = PQ_ERR_OOM; goto cleanup; }
+
     int32_t max_dicts = 0;
-    for (int32_t i = 0; i < num_chunks; i++) {
-        if (chunks[i].has_dict) max_dicts++;
-    }
+    for (int32_t i = 0; i < num_chunks; i++) if (chunks[i].has_dict) max_dicts++;
     if (max_dicts > 0) {
         dicts = (DictTable *)calloc((size_t)max_dicts, sizeof(DictTable));
         if (!dicts) { rc = PQ_ERR_OOM; goto cleanup; }
@@ -1201,10 +1145,7 @@ ParquetReadResult *pq_read_string_columns(
             }
             size_t dpos = (size_t)cd->dict_offset;
             ParsedPageHeader dh;
-            if (parse_page_header(file_base, file_size, &dpos, &dh) != 0) {
-                rc = PQ_ERR_CORRUPT;
-                goto cleanup;
-            }
+            if (parse_page_header(file_base, file_size, &dpos, &dh) != 0) { rc = PQ_ERR_CORRUPT; goto cleanup; }
             if (dh.page_type != PQ_PAGE_DICTIONARY ||
                 (dh.encoding != PQ_ENC_PLAIN && dh.encoding != PQ_ENC_PLAIN_DICTIONARY) ||
                 dh.compressed_size < 0 || dh.uncompressed_size < 0 || dh.num_values < 0 ||
@@ -1254,10 +1195,7 @@ ParquetReadResult *pq_read_string_columns(
         int64_t values_seen = 0;
         while (values_seen < cd->num_values && cursor < chunk_end) {
             ParsedPageHeader ph;
-            if (parse_page_header(file_base, chunk_end, &cursor, &ph) != 0) {
-                rc = PQ_ERR_CORRUPT;
-                goto cleanup;
-            }
+            if (parse_page_header(file_base, chunk_end, &cursor, &ph) != 0) { rc = PQ_ERR_CORRUPT; goto cleanup; }
             if ((ph.page_type != PQ_PAGE_DATA && ph.page_type != PQ_PAGE_DATA_V2) ||
                 (ph.encoding != PQ_ENC_PLAIN && ph.encoding != PQ_ENC_RLE_DICTIONARY &&
                  ph.encoding != PQ_ENC_PLAIN_DICTIONARY) ||
@@ -1270,19 +1208,19 @@ ParquetReadResult *pq_read_string_columns(
                 rc = PQ_ERR_UNSUPPORTED;
                 goto cleanup;
             }
-            if (ph.page_type == PQ_PAGE_DATA_V2 && ph.rep_len_v2 != 0) {
+            if (ph.page_type == PQ_PAGE_DATA_V2 &&
+                (ph.rep_len_v2 != 0 || ph.def_len_v2 < 0 || ph.num_nulls_v2 < 0)) {
                 rc = PQ_ERR_UNSUPPORTED;
                 goto cleanup;
             }
             if (num_pages == pages_cap) {
                 int32_t ncap = pages_cap ? pages_cap * 2 : 512;
-                PageTask *np = (PageTask *)realloc(pages, (size_t)ncap * sizeof(PageTask));
+                PageDesc *np = (PageDesc *)realloc(pages, (size_t)ncap * sizeof(PageDesc));
                 if (!np) { rc = PQ_ERR_OOM; goto cleanup; }
                 pages = np;
                 pages_cap = ncap;
             }
-            PageTask *pt = &pages[num_pages++];
-            memset(pt, 0, sizeof(*pt));
+            PageDesc *pt = &pages[num_pages++];
             pt->col_idx = cd->col_idx;
             pt->dict_idx = dict_idx;
             pt->max_def_level = cd->max_def_level;
@@ -1300,146 +1238,125 @@ ParquetReadResult *pq_read_string_columns(
             pt->file_off = cursor;
             pt->compressed_size = (size_t)ph.compressed_size;
             pt->uncompressed_size = (size_t)ph.uncompressed_size;
-            pt->global_row_start = cd->row_start + values_seen;
-            if ((size_t)ph.uncompressed_size > max_uncomp_size) {
-                max_uncomp_size = (size_t)ph.uncompressed_size;
-            }
+            if ((size_t)ph.uncompressed_size > max_uncomp_size) max_uncomp_size = (size_t)ph.uncompressed_size;
+            col_page_counts[cd->col_idx]++;
 
             cursor += (size_t)ph.compressed_size;
             values_seen += ph.num_values;
         }
-        if (values_seen != cd->num_values) {
-            rc = PQ_ERR_CORRUPT;
-            goto cleanup;
+        if (values_seen != cd->num_values) { rc = PQ_ERR_CORRUPT; goto cleanup; }
+    }
+
+    if (num_pages == 0) { rc = PQ_ERR_UNSUPPORTED; goto cleanup; }
+
+    /* Group page indices per column preserving ascending row order. */
+    col_page_starts[0] = 0;
+    for (int32_t c = 0; c < num_cols; c++) {
+        col_page_starts[c + 1] = col_page_starts[c] + col_page_counts[c];
+        col_page_cur[c] = col_page_starts[c];
+    }
+    sorted_page_ids = (int32_t *)malloc((size_t)num_pages * sizeof(int32_t));
+    if (!sorted_page_ids) { rc = PQ_ERR_OOM; goto cleanup; }
+    for (int32_t p = 0; p < num_pages; p++) {
+        int32_t c = pages[p].col_idx;
+        sorted_page_ids[col_page_cur[c]++] = p;
+    }
+
+    /* Partition each column's pages into balanced contiguous ChunkJobs (<= workers chunks per column). */
+    int32_t workers = num_threads > 0 ? num_threads : 1;
+    if (workers > 64) workers = 64;
+    int32_t max_jobs = 0;
+    for (int32_t c = 0; c < num_cols; c++) {
+        int32_t k = col_page_counts[c] < workers ? col_page_counts[c] : workers;
+        if (k > 0) max_jobs += k;
+    }
+    jobs = (ChunkJob *)calloc((size_t)(max_jobs ? max_jobs : 1), sizeof(ChunkJob));
+    if (!jobs) { rc = PQ_ERR_OOM; goto cleanup; }
+
+    for (int32_t c = 0; c < num_cols; c++) {
+        int32_t p_start = col_page_starts[c];
+        int32_t p_end = col_page_starts[c + 1];
+        int32_t p_cnt = p_end - p_start;
+        if (p_cnt == 0) continue;
+        int32_t k = p_cnt < workers ? p_cnt : workers;
+        size_t col_bytes = 0;
+        for (int32_t i = p_start; i < p_end; i++) col_bytes += pages[sorted_page_ids[i]].uncompressed_size;
+        size_t target = (col_bytes + (size_t)k - 1u) / (size_t)k;
+
+        int32_t cur = p_start;
+        for (int32_t s = 0; s < k && cur < p_end; s++) {
+            int32_t begin = cur;
+            int64_t rows = 0;
+            size_t bytes = 0;
+            int32_t rem_slices = k - s - 1;
+            while (cur < p_end) {
+                const PageDesc *pt = &pages[sorted_page_ids[cur]];
+                rows += pt->num_values;
+                bytes += pt->uncompressed_size;
+                cur++;
+                if (rem_slices > 0 && bytes >= target && (p_end - cur) >= rem_slices) break;
+            }
+            if (s == k - 1) {
+                while (cur < p_end) {
+                    const PageDesc *pt = &pages[sorted_page_ids[cur]];
+                    rows += pt->num_values;
+                    bytes += pt->uncompressed_size;
+                    cur++;
+                }
+            }
+            ChunkJob *jb = &jobs[num_jobs++];
+            jb->col_idx = c;
+            jb->is_large = col_wants_large[c] ? 1 : 0;
+            jb->page_begin = begin;
+            jb->page_end = cur;
+            jb->num_rows = rows;
+            jb->est_bytes = bytes;
         }
     }
 
-    if (num_pages == 0) {
-        rc = PQ_ERR_UNSUPPORTED;
-        goto cleanup;
-    }
+    res->num_out_chunks = num_jobs;
+    res->out_chunks = (ParquetOutChunk *)calloc((size_t)num_jobs, sizeof(ParquetOutChunk));
+    if (!res->out_chunks) { rc = PQ_ERR_OOM; goto cleanup; }
 
-    /* Phase 2: Parallel pthread page decompression & decoding. */
-    int32_t workers = num_threads > 0 ? num_threads : 1;
-    if (workers > num_pages) workers = num_pages;
-    if (workers > 64) workers = 64;
-
+    /* Phase 2: Single-pass parallel pthread decode directly into Arrow chunk buffers. */
+    if (workers > num_jobs) workers = num_jobs;
     WorkerCtx ctx;
     memset(&ctx, 0, sizeof(ctx));
     ctx.file_base = file_base;
     ctx.pages = pages;
-    ctx.num_pages = num_pages;
+    ctx.sorted_page_ids = sorted_page_ids;
     ctx.dicts = dicts;
+    ctx.jobs = jobs;
+    ctx.num_jobs = num_jobs;
     ctx.max_uncomp_size = max_uncomp_size;
-    ctx.next_page = 0;
+    ctx.out_chunks = res->out_chunks;
+    ctx.next_job = 0;
     ctx.error_code = PQ_OK;
-    ctx.res = res;
-    pthread_mutex_init(&ctx.validity_lock, NULL);
 
     if (workers == 1) {
-        pass1_worker(&ctx);
+        chunk_worker(&ctx);
     } else {
         pthread_t tids[64];
         int32_t spawned = 0;
         for (int32_t w = 0; w < workers - 1; w++) {
-            if (pthread_create(&tids[spawned], NULL, pass1_worker, &ctx) == 0) {
-                spawned++;
-            }
+            if (pthread_create(&tids[spawned], NULL, chunk_worker, &ctx) == 0) spawned++;
         }
-        pass1_worker(&ctx);
+        chunk_worker(&ctx);
         for (int32_t w = 0; w < spawned; w++) pthread_join(tids[w], NULL);
     }
 
     if (ctx.error_code != PQ_OK) {
         rc = ctx.error_code;
-        pthread_mutex_destroy(&ctx.validity_lock);
         goto cleanup;
-    }
-
-    /* Phase 3: Prefix-sum per column & allocate 64-byte-aligned Arrow buffers. */
-    res->col_is_large = (int32_t *)calloc((size_t)num_cols, sizeof(int32_t));
-    res->col_total_bytes = (int64_t *)calloc((size_t)num_cols, sizeof(int64_t));
-    res->col_null_counts = (int64_t *)calloc((size_t)num_cols, sizeof(int64_t));
-    res->col_data = (uint8_t **)calloc((size_t)num_cols, sizeof(uint8_t *));
-    res->col_offsets = (void **)calloc((size_t)num_cols, sizeof(void *));
-    res->col_validity = (uint8_t **)calloc((size_t)num_cols, sizeof(uint8_t *));
-    if (!res->col_is_large || !res->col_total_bytes || !res->col_null_counts ||
-        !res->col_data || !res->col_offsets || !res->col_validity) {
-        rc = PQ_ERR_OOM;
-        pthread_mutex_destroy(&ctx.validity_lock);
-        goto cleanup;
-    }
-
-    for (int32_t p = 0; p < num_pages; p++) {
-        PageTask *pt = &pages[p];
-        int32_t c = pt->col_idx;
-        pt->dst_byte_start = res->col_total_bytes[c];
-        res->col_total_bytes[c] += (int64_t)pt->utf8_len;
-        res->col_null_counts[c] += (int64_t)pt->null_count;
-    }
-
-    for (int32_t c = 0; c < num_cols; c++) {
-        if (!col_wants_large[c] && res->col_total_bytes[c] > (int64_t)INT32_MAX) {
-            /* Fall back to PyArrow so >2 GiB pa.string() splits into multi-chunk pa.ChunkedArray. */
-            rc = PQ_ERR_OVERFLOW;
-            pthread_mutex_destroy(&ctx.validity_lock);
-            goto cleanup;
-        }
-        res->col_is_large[c] = col_wants_large[c] ? 1 : 0;
-        res->col_data[c] = (uint8_t *)aligned_alloc_arrow((size_t)res->col_total_bytes[c]);
-        size_t off_elem = res->col_is_large[c] ? sizeof(int64_t) : sizeof(int32_t);
-        res->col_offsets[c] = aligned_alloc_arrow((size_t)(num_rows + 1) * off_elem);
-        if (!res->col_data[c] || !res->col_offsets[c]) {
-            rc = PQ_ERR_OOM;
-            pthread_mutex_destroy(&ctx.validity_lock);
-            goto cleanup;
-        }
-        if (res->col_null_counts[c] > 0) {
-            size_t bm_bytes = ((size_t)num_rows + 7u) / 8u;
-            res->col_validity[c] = (uint8_t *)aligned_alloc_arrow(bm_bytes);
-            if (!res->col_validity[c]) {
-                rc = PQ_ERR_OOM;
-                pthread_mutex_destroy(&ctx.validity_lock);
-                goto cleanup;
-            }
-            memset(res->col_validity[c], 0, bm_bytes);
-        }
-    }
-
-    /* Phase 4: Parallel pthread scatter into Arrow buffers. */
-    ctx.next_page = 0;
-    if (workers == 1) {
-        pass2_worker(&ctx);
-    } else {
-        pthread_t tids[64];
-        int32_t spawned = 0;
-        for (int32_t w = 0; w < workers - 1; w++) {
-            if (pthread_create(&tids[spawned], NULL, pass2_worker, &ctx) == 0) {
-                spawned++;
-            }
-        }
-        pass2_worker(&ctx);
-        for (int32_t w = 0; w < spawned; w++) pthread_join(tids[w], NULL);
-    }
-    pthread_mutex_destroy(&ctx.validity_lock);
-
-    for (int32_t c = 0; c < num_cols; c++) {
-        if (res->col_is_large[c]) {
-            ((int64_t *)res->col_offsets[c])[num_rows] = res->col_total_bytes[c];
-        } else {
-            ((int32_t *)res->col_offsets[c])[num_rows] = (int32_t)res->col_total_bytes[c];
-        }
     }
 
 cleanup:
-    if (pages) {
-        for (int32_t p = 0; p < num_pages; p++) {
-            free(pages[p].utf8_buf);
-            free(pages[p].lens);
-            free(pages[p].validity);
-        }
-        free(pages);
-    }
+    free(jobs);
+    free(sorted_page_ids);
+    free(col_page_counts);
+    free(col_page_starts);
+    free(col_page_cur);
+    free(pages);
     if (dicts) {
         for (int32_t d = 0; d < num_dicts; d++) {
             free(dicts[d].buf);
@@ -1451,27 +1368,16 @@ cleanup:
     munmap(mapped, file_size);
 
     if (rc != PQ_OK) {
-        if (res->col_data) {
-            for (int32_t c = 0; c < num_cols; c++) free(res->col_data[c]);
-            free(res->col_data);
-            res->col_data = NULL;
+        if (res->out_chunks) {
+            for (int32_t i = 0; i < res->num_out_chunks; i++) {
+                free(res->out_chunks[i].data);
+                free(res->out_chunks[i].offsets);
+                free(res->out_chunks[i].validity);
+            }
+            free(res->out_chunks);
+            res->out_chunks = NULL;
         }
-        if (res->col_offsets) {
-            for (int32_t c = 0; c < num_cols; c++) free(res->col_offsets[c]);
-            free(res->col_offsets);
-            res->col_offsets = NULL;
-        }
-        if (res->col_validity) {
-            for (int32_t c = 0; c < num_cols; c++) free(res->col_validity[c]);
-            free(res->col_validity);
-            res->col_validity = NULL;
-        }
-        free(res->col_is_large);
-        res->col_is_large = NULL;
-        free(res->col_total_bytes);
-        res->col_total_bytes = NULL;
-        free(res->col_null_counts);
-        res->col_null_counts = NULL;
+        res->num_out_chunks = 0;
         res->error_code = rc;
     }
     return res;
