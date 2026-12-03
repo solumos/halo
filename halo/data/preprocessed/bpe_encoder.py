@@ -36,10 +36,12 @@ _C_UNITS: tuple[tuple[str, str], ...] = (
     ("bpe_json.c", "-O1"),
     ("bpe_model.c", "-O0"),
     ("bpe_tables.c", "-O1"),
+    ("bpe_word.c", "-O1"),
+    ("bpe_scan.c", "-O1"),
     ("bpe_encode_qwen.c", "-O1"),
     ("bpe_encode.c", "-O1"),
     ("bpe_encode_sp.c", "-O1"),
-    ("bpe_batches.c", "-O1"),
+    ("bpe_batches.c", "-O0"),
     ("bpe_pack.c", "-O1"),
 )
 _H_FILES: tuple[str, ...] = ("bpe_types.h", "bpe_cache.h", "bpe_utf8.h", "bpe_tables.h", "bpe_unicode_table.h")

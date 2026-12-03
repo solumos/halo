@@ -103,9 +103,10 @@ def _build_real_bpe_backend(
                 next_id += 1
         merges.append((left_s, right_s))
 
-    # Direct vocab entry without a merge path exercises ignore_merges=True vs False divergence.
-    vocab[_bl(b"direct")] = next_id
-    next_id += 1
+    # Direct vocab entries without a merge path exercise ignore_merges=True and digit/punct boundary splits.
+    for direct_bytes in (b"direct", "12\u0663".encode(), b". ", b"! "):
+        vocab[_bl(direct_bytes)] = next_id
+        next_id += 1
 
     tok = Tokenizer(
         models.BPE(
@@ -163,6 +164,14 @@ def _edge_case_corpus(seed: int) -> list[str]:
         "\u00a0—",
         " —",
         "12²3 ¼½¾ 9¹",
+        "12\u0663 1\u06623 123\u0664 0 99 1234567",
+        "a, the. a; the: a) the? a! the h' the i's j'k l.\nm./n/o.",
+        ".",
+        ",",
+        "'",
+        "! the",
+        ". the",
+        "' the",
         # Mixed ASCII + unhandled UTF-8 (combining marks, emojis, CJK, soft hyphen, en-quad).
         "Hello a\u0301 world and e\u0301clair today",
         "“smart quotes” — em-dash… and 🚀🔥 漢字 emoji!",

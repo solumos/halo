@@ -1,5 +1,5 @@
 /*
- * Inline hot-path BPE merge and L2-resident word-cache helpers shared by bpe_encode.c and bpe_encode_sp.c.
+ * Inline BPE merge and L2-resident word-cache helpers shared by bpe_word.c and bpe_encode_sp.c.
  */
 #ifndef HALO_BPE_CACHE_H
 #define HALO_BPE_CACHE_H
@@ -24,77 +24,6 @@ static inline int merge_lookup(
         }
         pos = (pos + 1u) & m->merge_seg_mask;
     }
-}
-
-static inline int bpe_merge_stack_ids(const BpeModel *m, int32_t *syms, int n) {
-    if (n <= 1) return n;
-    uint32_t pair_rank[STACK_BPE_LIMIT];
-    int32_t pair_merged[STACK_BPE_LIMIT];
-    for (int i = 0; i < n - 1; i++) {
-        uint32_t r;
-        int32_t nid;
-        if (merge_lookup(m, syms[i], syms[i + 1], &r, &nid)) {
-            pair_rank[i] = r;
-            pair_merged[i] = nid;
-        } else {
-            pair_rank[i] = UINT32_MAX;
-        }
-    }
-    while (n > 1) {
-        uint32_t best_rank = UINT32_MAX;
-        int best_pos = -1;
-        for (int i = 0; i < n - 1; i++) {
-            if (pair_rank[i] < best_rank) {
-                best_rank = pair_rank[i];
-                best_pos = i;
-            }
-        }
-        if (best_pos < 0) break;
-        syms[best_pos] = pair_merged[best_pos];
-        for (int i = best_pos + 1; i < n - 1; i++) syms[i] = syms[i + 1];
-        for (int i = best_pos; i < n - 2; i++) {
-            pair_rank[i] = pair_rank[i + 1];
-            pair_merged[i] = pair_merged[i + 1];
-        }
-        n--;
-        if (best_pos > 0) {
-            uint32_t r;
-            int32_t nid;
-            if (merge_lookup(m, syms[best_pos - 1], syms[best_pos], &r, &nid)) {
-                pair_rank[best_pos - 1] = r;
-                pair_merged[best_pos - 1] = nid;
-            } else {
-                pair_rank[best_pos - 1] = UINT32_MAX;
-            }
-        }
-        if (best_pos < n - 1) {
-            uint32_t r;
-            int32_t nid;
-            if (merge_lookup(m, syms[best_pos], syms[best_pos + 1], &r, &nid)) {
-                pair_rank[best_pos] = r;
-                pair_merged[best_pos] = nid;
-            } else {
-                pair_rank[best_pos] = UINT32_MAX;
-            }
-        }
-    }
-    return n;
-}
-
-static const uint64_t FAST_LEN_MASK[9] = {
-    0ULL,
-    0x00000000000000FFULL,
-    0x000000000000FFFFULL,
-    0x0000000000FFFFFFULL,
-    0x00000000FFFFFFFFULL,
-    0x000000FFFFFFFFFFULL,
-    0x0000FFFFFFFFFFFFULL,
-    0x00FFFFFFFFFFFFFFULL,
-    0xFFFFFFFFFFFFFFFFULL,
-};
-
-static inline uint32_t fast_cache_index(uint64_t w0, size_t wlen) {
-    return (uint32_t)(((w0 + (uint64_t)wlen * 0xbf58476d1ce4e5b9ULL) * 0x9e3779b97f4a7c15ULL) >> (64u - FAST_CACHE_BITS));
 }
 
 static inline void fast_cache_put(BpeWorkerCache *cache, uint64_t w0, size_t wlen, int32_t val) {

@@ -25,11 +25,12 @@ logger = logging.getLogger(__name__)
 
 _C_DIR = Path(__file__).parent
 _C_UNITS: tuple[tuple[str, str], ...] = (
-    ("parquet_reader.c", "-O1"),
+    ("parquet_reader.c", "-O0"),
+    ("parquet_pages.c", "-O1"),
     ("parquet_decode.c", "-O1"),
     ("parquet_thrift.c", "-O0"),
 )
-_H_FILES: tuple[str, ...] = ("parquet_thrift.h",)
+_H_FILES: tuple[str, ...] = ("parquet_thrift.h", "parquet_pages.h")
 _ARCH_FLAGS: tuple[str, ...] = ("-march=native",) if platform.machine() in ("x86_64", "AMD64") else ()
 
 _CODEC_CODES: dict[str, int] = {
@@ -111,7 +112,7 @@ def _configure_signatures(lib: ctypes.CDLL) -> None:
 
 
 def _load_native_library() -> ctypes.CDLL | None:
-    """Compile and load ``parquet_reader.c`` once per process; returns ``None`` if unavailable."""
+    """Compile and load the native Parquet reader library once per process; returns ``None`` if unavailable."""
     global _native_lib
     if _native_lib is False:
         return None

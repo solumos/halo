@@ -4,6 +4,88 @@
  */
 #include "bpe_types.h"
 
+/* ---------------------- IdVec, FbVec & WordCache lifecycle --------------- */
+
+int idvec_grow(IdVec *v, int64_t extra) {
+    int64_t ncap = v->cap ? v->cap * 2 : 4096;
+    while (ncap < v->len + extra) ncap *= 2;
+    int32_t *nd = (int32_t *)realloc(v->data, (size_t)ncap * sizeof(int32_t));
+    if (!nd) return -1;
+    v->data = nd;
+    v->cap = ncap;
+    return 0;
+}
+
+void fbvec_free(FbVec *f) {
+    free(f->doc_idx);
+    free(f->insert_pos);
+    free(f->byte_start);
+    free(f->byte_end);
+    free(f->chunk_idx);
+}
+
+int fbvec_push(FbVec *f, int32_t doc, int32_t ins, int64_t b0, int64_t b1, int32_t chunk_id) {
+    if (f->len == f->cap) {
+        int32_t ncap = f->cap ? f->cap * 2 : 128;
+        int32_t *nd = (int32_t *)realloc(f->doc_idx, (size_t)ncap * sizeof(int32_t));
+        int32_t *ni = (int32_t *)realloc(f->insert_pos, (size_t)ncap * sizeof(int32_t));
+        int64_t *ns = (int64_t *)realloc(f->byte_start, (size_t)ncap * sizeof(int64_t));
+        int64_t *ne = (int64_t *)realloc(f->byte_end, (size_t)ncap * sizeof(int64_t));
+        int32_t *nc = f->track_chunk ? (int32_t *)realloc(f->chunk_idx, (size_t)ncap * sizeof(int32_t)) : NULL;
+        if (!nd || !ni || !ns || !ne || (f->track_chunk && !nc)) {
+            if (nd) f->doc_idx = nd;
+            if (ni) f->insert_pos = ni;
+            if (ns) f->byte_start = ns;
+            if (ne) f->byte_end = ne;
+            if (nc) f->chunk_idx = nc;
+            return -1;
+        }
+        f->doc_idx = nd;
+        f->insert_pos = ni;
+        f->byte_start = ns;
+        f->byte_end = ne;
+        if (f->track_chunk) f->chunk_idx = nc;
+        f->cap = ncap;
+    }
+    int32_t idx = f->len++;
+    f->doc_idx[idx] = doc;
+    f->insert_pos[idx] = ins;
+    f->byte_start[idx] = b0;
+    f->byte_end[idx] = b1;
+    if (f->track_chunk) f->chunk_idx[idx] = chunk_id;
+    return 0;
+}
+
+BpeWorkerCache *bpe_cache_create(void) {
+    BpeWorkerCache *c = (BpeWorkerCache *)calloc(1, sizeof(BpeWorkerCache));
+    if (!c) return NULL;
+    c->fast = (FastWordSlot *)calloc(FAST_CACHE_SLOTS, sizeof(FastWordSlot));
+    c->slots = (WordCacheSlot *)calloc(WORD_CACHE_SLOTS, sizeof(WordCacheSlot));
+    c->key_arena = (uint8_t *)malloc(WORD_CACHE_KEY_CAP);
+    c->val_arena = (int32_t *)malloc(WORD_CACHE_VAL_CAP * sizeof(int32_t));
+    if (!c->fast || !c->slots || !c->key_arena || !c->val_arena) {
+        free(c->fast); free(c->slots); free(c->key_arena); free(c->val_arena); free(c);
+        return NULL;
+    }
+    return c;
+}
+
+void bpe_cache_free(BpeWorkerCache *c) {
+    if (!c) return;
+    free(c->fast);
+    free(c->slots);
+    free(c->key_arena);
+    free(c->val_arena);
+    free(c);
+}
+
+void bpe_cache_reset(BpeWorkerCache *c) {
+    memset(c->fast, 0, FAST_CACHE_SLOTS * sizeof(FastWordSlot));
+    memset(c->slots, 0, WORD_CACHE_SLOTS * sizeof(WordCacheSlot));
+    c->key_used = 0;
+    c->val_used = 0;
+}
+
 /* ---------------------- Single-chunk encode & splice --------------------- */
 
 void bpe_chunk_result_free(BpeChunkResult *res) {

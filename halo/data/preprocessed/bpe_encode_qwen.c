@@ -1,5 +1,5 @@
 /*
- * Qwen3 / Llama-3 UTF-8 pre-tokenizer DFA and segment encoder compiled at -O2 -march=native.
+ * Qwen3 / Llama-3 UTF-8 pre-tokenizer DFA and segment encoder compiled at -O1 -march=native.
  */
 #include "bpe_utf8.h"
 
@@ -17,6 +17,14 @@ static inline size_t next_pretoken_qwen3_llama3(
         size_t q = p + 1;
         while (q < end && is_ascii_letter(s[q])) q++;
         if (__builtin_expect(q >= end || s[q] < 0x80u, 1)) return q;
+    } else if ((unsigned)(c0 - '0') <= 9u) {
+        if (max_digits == 1) return p + 1;
+        size_t q = p + 1;
+        int taken = 1;
+        while (taken < max_digits && q < end && (unsigned)(s[q] - '0') <= 9u) { q++; taken++; }
+        if (__builtin_expect(taken == max_digits || q >= end || s[q] < 0x80u, 1)) return q;
+    } else if (c0 < 0x80u && c0 != '\'' && ASCII_CLASS[c0] == CC_PUNCT && (p + 1 >= end || s[p + 1] == ' ')) {
+        return p + 1;
     }
     if (c0 == '\'') {
         size_t clen = match_contraction(s, p, end);
@@ -129,7 +137,7 @@ int bpe_encode_segment_qwen3_llama3(
     while (p < end) {
         if (stop_at_len >= 0 && out->len >= stop_at_len) break;
         size_t q = next_pretoken_qwen3_llama3(s, p, end, max_digits, has_nfc);
-        if (encode_word(m, cache, s + p, q - p, end - p, out) != 0) return -1;
+        if (bpe_encode_word_slow(m, cache, s + p, q - p, end - p, out) != 0) return -1;
         p = q;
     }
     return 0;

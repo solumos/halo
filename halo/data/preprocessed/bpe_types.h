@@ -352,6 +352,23 @@ static inline int idvec_reserve(IdVec *v, int64_t extra) {
     return idvec_grow(v, extra);
 }
 
+static const uint64_t FAST_LEN_MASK[9] = {
+    0ULL,
+    0x00000000000000FFULL,
+    0x000000000000FFFFULL,
+    0x0000000000FFFFFFULL,
+    0x00000000FFFFFFFFULL,
+    0x000000FFFFFFFFFFULL,
+    0x0000FFFFFFFFFFFFULL,
+    0x00FFFFFFFFFFFFFFULL,
+    0xFFFFFFFFFFFFFFFFULL,
+};
+
+static inline uint32_t fast_cache_index(uint64_t w0, size_t wlen) {
+    uint64_t mixed = (w0 + (uint64_t)wlen * 0xbf58476d1ce4e5b9ULL) * 0x9e3779b97f4a7c15ULL;
+    return (uint32_t)(mixed >> (64u - FAST_CACHE_BITS));
+}
+
 void bpe_cache_reset(BpeWorkerCache *c);
 
 /* bpe_json.c */
@@ -367,12 +384,20 @@ int bpe_split_json_entries(
     int32_t max_t, size_t *out_cuts
 );
 
-/* bpe_encode_sp.c */
+/* bpe_word.c */
+int bpe_merge_stack_ids(const BpeModel *m, int32_t *syms, int n);
+int bpe_merge_long_ids(const BpeModel *m, const int32_t *init_ids, size_t n, IdVec *out);
+int bpe_encode_word_slow(
+    const BpeModel *m, BpeWorkerCache *cache, const uint8_t *word, size_t wlen, size_t avail, IdVec *out
+);
+
+/* bpe_batches.c */
 BpeWorkerCache *bpe_cache_create(void);
 void bpe_cache_free(BpeWorkerCache *c);
 void fbvec_free(FbVec *f);
 int fbvec_push(FbVec *f, int32_t doc, int32_t ins, int64_t b0, int64_t b1, int32_t chunk_id);
-int bpe_merge_long_ids(const BpeModel *m, const int32_t *init_ids, size_t n, IdVec *out);
+
+/* bpe_encode_sp.c */
 int bpe_encode_segment_sp(
     const BpeModel *m, BpeWorkerCache *cache,
     const uint8_t *s, size_t start, size_t end, IdVec *out, int64_t stop_at_len
@@ -385,6 +410,12 @@ int bpe_encode_segment_qwen3_llama3(
 );
 
 /* bpe_encode.c */
+int bpe_encode_segment_o200k_tekken(
+    const BpeModel *m, BpeWorkerCache *cache, const uint8_t *s, size_t start, size_t end,
+    IdVec *out, int64_t stop_at_len, int has_nfc, int allow_contraction, int max_digits
+);
+
+/* bpe_scan.c */
 int bpe_encode_one_doc_flags(
     const BpeModel *m, BpeWorkerCache *cache, const uint8_t *s, int64_t b0, int64_t b1,
     int32_t doc_idx, int32_t chunk_id, int32_t eos_id, int32_t cap, int32_t flags,
