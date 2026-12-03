@@ -33,7 +33,7 @@ from halo.models.families.muse_spark import apply_muse_spark_patches, warm_muse_
 from halo.models.gradient_checkpointing import enable_scoped_gradient_checkpointing
 from tests.common.harness import gpu_test_main, record_check
 from tests.common.numerics import fro_rel_err
-from tests.common.tiny_models import TINY_MOE_VLM_FAMILIES, tiny_family_model
+from tests.common.tiny_models import TINY_MOE_FAMILIES, tiny_family_model
 
 EP_SIZE = 2
 
@@ -59,7 +59,7 @@ def _build_muse_spark_ep2_lora(
     min_frozen_numel: int = 1,
 ):
     torch.manual_seed(41)
-    model = tiny_family_model(TINY_MOE_VLM_FAMILIES["muse_spark"]).to(device=device, dtype=torch.bfloat16)
+    model = tiny_family_model(TINY_MOE_FAMILIES["muse_spark"]).to(device=device, dtype=torch.bfloat16)
     spec = next(s for s in LIGER_FAMILY_SPECS if "muse_spark" in s.model_types)
     apply_fused_modules_to_model(model, spec, {"fused_linear_cross_entropy": True})
     ep_cfg = EPConfig(

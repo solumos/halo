@@ -1682,7 +1682,8 @@ class _InputScaledRMSNormWeightedUnpermute(torch.autograd.Function):
 
 class _ReplayInputScaledRMSNormWeightedUnpermute(torch.autograd.Function):
     """Zero-launch Pass-2 replay of ``_InputScaledRMSNormWeightedUnpermute`` when ``ReplayCombineFunction`` discards
-    the Pass-2 expert output: reuses Pass-1 ``rstd`` and executes the exact same backward kernel."""
+    the Pass-2 expert output: reuses Pass-1 ``rstd``, returns a 2-byte expanded view matching ``[n_out, hidden]`` for
+    PyTorch's autograd shape check, and executes the exact same backward kernel."""
 
     @staticmethod
     def forward(
@@ -1692,6 +1693,7 @@ class _ReplayInputScaledRMSNormWeightedUnpermute(torch.autograd.Function):
         sorted_weights: torch.Tensor,
         sorted_token_idx: torch.Tensor,
         rstd: torch.Tensor,
+        n_out: int | None = None,
     ) -> torch.Tensor:
         ctx.save_for_backward(
             y_raw.contiguous(),
@@ -1701,13 +1703,16 @@ class _ReplayInputScaledRMSNormWeightedUnpermute(torch.autograd.Function):
             sorted_token_idx.contiguous(),
         )
         ctx.weight_shape = norm_weight.shape
-        return y_raw.new_empty(0)
+        rows = 0 if n_out is None else n_out
+        if rows > 0:
+            return y_raw.new_empty(1).expand(rows, y_raw.shape[-1])
+        return y_raw.new_empty((0, y_raw.shape[-1]))
 
     @staticmethod
     @once_differentiable
     def backward(ctx, grad_out: torch.Tensor):
         dy_raw, d_nw, d_sw = _input_scaled_norm_unpermute_bwd_impl(ctx, grad_out)
-        return dy_raw, d_nw, d_sw, None, None
+        return dy_raw, d_nw, d_sw, None, None, None
 
 
 def split3_bf16_weight(weight_fp32: torch.Tensor) -> torch.Tensor:
@@ -1930,9 +1935,12 @@ def replay_input_scaled_rms_norm_weighted_unpermute(
     sorted_weights: torch.Tensor,
     sorted_token_idx: torch.Tensor,
     rstd: torch.Tensor,
+    n_out: int | None = None,
 ) -> torch.Tensor:
     """Pass-2 zero-launch replay for ``input_scaled_rms_norm_weighted_unpermute`` under ``ReplayCombineFunction``."""
-    return _ReplayInputScaledRMSNormWeightedUnpermute.apply(y_raw, norm_weight, sorted_weights, sorted_token_idx, rstd)
+    return _ReplayInputScaledRMSNormWeightedUnpermute.apply(
+        y_raw, norm_weight, sorted_weights, sorted_token_idx, rstd, n_out
+    )
 
 
 def warm_post_expert_unpermute(
