@@ -34,9 +34,10 @@ def _tiny_gpt_oss(attn_implementation: str = "eager"):
         layer_types=["sliding_attention", "full_attention"],
         output_router_logits=True,
     )
-    config._attn_implementation = attn_implementation
+    config._attn_implementation = "eager"
     torch.manual_seed(0)
     model = GptOssForCausalLM(config)
+    config._attn_implementation = attn_implementation
     with torch.no_grad():
         for layer in model.model.layers:
             layer.self_attn.sinks.normal_()

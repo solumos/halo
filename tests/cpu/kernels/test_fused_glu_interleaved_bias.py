@@ -268,14 +268,28 @@ def test_wire_padded_permute_and_elastic_backend_skip_redundant_copies():
     sorted_tok = torch.arange(n_recv, dtype=torch.long).repeat_interleave(top_k)[:n_rows]
     inv_map = build_inv_map(sorted_tok, n_recv, top_k)
 
-    # Wire-padded MoEGatherPermute emits a tagged zero-padded backing buffer in backward.
+    # Wire-padded MoEGatherPermute emits a tagged zero-padded backing buffer to its upstream autograd node (DeepEP
+    # dispatch backward in production; PyTorch's leaf AccumulateGrad clones non-contiguous grads and strips the tag).
+    captured_grad: list[torch.Tensor] = []
+
+    class _CaptureUpstream(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, x):
+            return x.clone()
+
+        @staticmethod
+        def backward(ctx, grad):
+            captured_grad.append(grad)
+            return grad
+
     tokens = torch.randn((n_recv, hidden), dtype=torch.float64, requires_grad=True)
-    gathered = MoEGatherPermute.apply(tokens, sorted_tok, inv_map, wire)
+    dispatched = _CaptureUpstream.apply(tokens)
+    gathered = MoEGatherPermute.apply(dispatched, sorted_tok, inv_map, wire)
     assert gathered.shape == (n_rows, hidden)
     grad_gathered = torch.randn_like(gathered)
     gathered.backward(grad_gathered)
-    assert tokens.grad.shape == (n_recv, hidden)
-    unwrapped_grad = unwrap_padded_wire_tensor(tokens.grad, hidden, wire)
+    assert len(captured_grad) == 1 and captured_grad[0].shape == (n_recv, hidden)
+    unwrapped_grad = unwrap_padded_wire_tensor(captured_grad[0], hidden, wire)
     assert unwrapped_grad is not None and unwrapped_grad.shape == (n_recv, wire)
     assert torch.equal(unwrapped_grad[:, hidden:], torch.zeros((n_recv, wire - hidden), dtype=torch.float64))
 
