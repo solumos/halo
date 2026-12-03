@@ -579,5 +579,35 @@ def test_a_flush_equals_the_host_fold_of_every_ranks_records_exactly(tmp_path):
             assert logged["nan"] == ("nan",), "a NaN in a sum must reach the log"
 
 
+def _world_sums_with_local_worker(rank: int, out: str) -> None:
+    calls = 0
+    real_all_reduce = dist.all_reduce
+
+    def spy(tensor, *args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return real_all_reduce(tensor, *args, **kwargs)
+
+    with patch.object(dist, "all_reduce", spy):
+        reduced, local = world_metrics.world_sums_with_local(
+            [torch.tensor(10 * (rank + 1)), 0.5 * (rank + 1)],
+            [torch.tensor(100.0 + rank), torch.tensor(rank + 1)],
+        )
+    with open(f"{out}.{rank}", "wb") as fh:
+        pickle.dump({"reduced": reduced, "local": local, "calls": calls}, fh)
+
+
+def test_world_sums_with_local_reduces_prefix_only_in_one_collective(tmp_path):
+    """The reduced prefix sums across ranks in one all-reduce while the local tail stays rank-local."""
+    out = str(tmp_path / "sums_local")
+    run_gloo_ranks(_world_sums_with_local_worker, 2, out, pg_timeout=_PG_TIMEOUT)
+    for rank in range(2):
+        with open(f"{out}.{rank}", "rb") as fh:
+            data = pickle.load(fh)
+        assert data["calls"] == 1
+        assert data["reduced"] == pytest.approx([30.0, 1.5])
+        assert data["local"] == pytest.approx([100.0 + rank, float(rank + 1)])
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
