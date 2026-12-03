@@ -421,20 +421,23 @@ gu = torch.full((n_rows, 2 * width), 4.0, dtype=torch.bfloat16)
 gu_bias = torch.full((n_experts, 2 * width), 0.01, dtype=torch.bfloat16)
 combine = fused_glu.GluCombine.gptoss(alpha=1.702, limit=7.0)
 
-out_f = torch.empty((n_rows, width), dtype=torch.bfloat16)
+out_f = torch.empty((n_rows, width), dtype=torch.float32)
 fused_glu._glu_interleaved_fwd_kernel[(n_rows, 1)](
     gu, gu_bias, eids, out_f, n_rows, width, 2 * width, 2 * width,
     combine.alpha, combine.limit,
     ACTIVATION=combine.activation, CLAMP_ACTIVATED=combine.clamp_activated,
     UP_PLUS_ONE=combine.up_plus_one, HAS_BIAS=True, BLOCK_M=16, ROWS=1,
 )
-gu_ref = gu + gu_bias[eids]
+gu_ref = (gu + gu_bias[eids]).float()
 out_ref = combine(gu_ref[..., 0::2], gu_ref[..., 1::2])
-# Sanity: without bf16 rounding, fp32 4.01 produces a strictly different bf16 output than 4.0.
-unrounded = combine(gu.float()[..., 0::2] + gu_bias[eids].float()[..., 0::2], gu.float()[..., 1::2] + gu_bias[eids].float()[..., 1::2]).to(torch.bfloat16)
-if torch.equal(out_ref, unrounded):
-    findings.append("test is vacuous: rounded and unrounded GLU outputs coincided")
-if not torch.equal(out_f, out_ref):
+# Sanity: without bf16 rounding, fp32 4.01 shifts output by ~0.09 vs rounded 4.0.
+unrounded = combine(
+    gu.float()[..., 0::2] + gu_bias[eids].float()[..., 0::2],
+    gu.float()[..., 1::2] + gu_bias[eids].float()[..., 1::2],
+)
+if (out_ref - unrounded).abs().max().item() < 5e-2:
+    findings.append("test is vacuous: rounded and unrounded GLU outputs too close")
+if not torch.allclose(out_f, out_ref, atol=1e-5, rtol=1e-5):
     findings.append(f"interleaved fwd drift: max={{(out_f - out_ref).abs().max().item()}}")
 
 # At 20.0, 1 bf16 ULP = 0.125; adding 0.05 rounds back to 20.0 in bf16 (20.05 in fp32 would round to 20.125 after *1.0 if >20.0625, use 20.0 + 0.04 vs 20.0).
