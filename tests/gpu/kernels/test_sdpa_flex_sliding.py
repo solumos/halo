@@ -252,26 +252,26 @@ def test_global_logits_stay_fp32_at_gemma4_scale():
 
     tiled_calls = []
     tiled_path = _counting(sdpa_flex_sliding.tiled_gqa_causal_attention, tiled_calls)
-    with patch.object(sdpa_flex_sliding, "tiled_gqa_causal_attention", tiled_path):
+    with (
+        patch.object(sdpa_flex_sliding, "MATMUL_GLOBAL_BUDGET_BYTES", 0),
+        patch.object(sdpa_flex_sliding, "tiled_gqa_causal_attention", tiled_path),
+    ):
         tiled = errors(
             sdpa_flex_sliding.flex_sliding_attention(
                 causal_attention(heads, kv_heads, dim), q, k, v, None, scaling=1.0
             )[0]
         )
-    assert tiled_calls == [1], "the call must take the tiled GQA causal path by default"
+    assert tiled_calls == [1], "past the matmul budget the call must take the tiled GQA causal path"
 
     calls = []
     matmul_path = _counting(sdpa_flex_sliding._matmul_global_attention, calls)
-    with (
-        patch.dict(os.environ, {"HALO_TILED_WIDE_ATTN": "0"}),
-        patch.object(sdpa_flex_sliding, "_matmul_global_attention", matmul_path),
-    ):
+    with patch.object(sdpa_flex_sliding, "_matmul_global_attention", matmul_path):
         matmul = errors(
             sdpa_flex_sliding.flex_sliding_attention(
                 causal_attention(heads, kv_heads, dim), q, k, v, None, scaling=1.0
             )[0]
         )
-    assert calls == [1], "with HALO_TILED_WIDE_ATTN=0 the call must take the matmul path"
+    assert calls == [1], "within the matmul budget the call must take the matmul path"
     with sdpa_kernel([SDPBackend.EFFICIENT_ATTENTION]):
         sdpa = errors(
             torch.nn.functional.scaled_dot_product_attention(
@@ -595,8 +595,7 @@ def test_one_warmup_serves_every_later_call():
 
 
 def test_batched_shared_block_mask_launches_once_and_matches_sdpa():
-    """Multi-row pure sliding calls share one analytic BlockMask and launch ``_compiled_flex_batched`` once when
-    windowed flash is not taken (e.g., Blackwell head_dim=256)."""
+    """Multi-row pure sliding calls share one analytic BlockMask and launch ``_compiled_flex_batched`` once."""
     torch.manual_seed(0)
     batch, seq, window = 4, 2048, 1024
     q = torch.randn(batch, 16, seq, 256, device="cuda", dtype=torch.bfloat16, requires_grad=True)
@@ -605,11 +604,8 @@ def test_batched_shared_block_mask_launches_once_and_matches_sdpa():
     grad = torch.randn_like(q)
     bm = sdpa_flex_sliding._cached_sliding_block_mask(seq, window, q.device)
     calls = []
-    with (
-        patch.object(sdpa_flex_sliding, "_sliding_flash_kernel", lambda *a, **kw: None),
-        patch.object(
-            sdpa_flex_sliding, "_compiled_flex_batched", _counting(sdpa_flex_sliding._compiled_flex_batched, calls)
-        ),
+    with patch.object(
+        sdpa_flex_sliding, "_compiled_flex_batched", _counting(sdpa_flex_sliding._compiled_flex_batched, calls)
     ):
         out, _ = sdpa_flex_sliding.flex_sliding_attention(
             causal_attention(16, 8, 256, sliding_window=window), q, k, v, bm, scaling=1.0, sliding_window=window
@@ -629,8 +625,8 @@ def test_batched_shared_block_mask_launches_once_and_matches_sdpa():
 
 def test_end_to_end_unpadded_model_uses_analytic_mask_and_batched_flex():
     """End-to-end B=2 Gemma4 forward with all-ones 2D attention_mask (as DataCollatorForCompletionOnlyLM emits):
-    within the window takes windowless FlashAttention (zero dense mask); past it takes windowed FlashAttention
-    (head_dim=64) with zero recompiles and zero dense mask."""
+    within the window passes None to SDPA (zero dense mask); past it runs batched FlexAttention over the cached
+    analytic BlockMask with zero recompiles and zero dense mask."""
     patch_sdpa_for_wide_heads()
     name = register_flex_sliding_attention()
     torch.manual_seed(0)
@@ -639,16 +635,14 @@ def test_end_to_end_unpadded_model_uses_analytic_mask_and_batched_flex():
     model = Gemma4ForCausalLM(cfg).cuda().to(torch.bfloat16)
     torch._dynamo.reset()
     warm_flex_sliding_kernels(model, dtype=torch.bfloat16)
-    seen_windows = []
-    real_flash = sdpa_flex_sliding._flash_causal_attention
-
-    def spy_flash(*args, **kwargs):
-        seen_windows.append(kwargs.get("window_size"))
-        return real_flash(*args, **kwargs)
-
+    batched_calls = []
     with (
         patch.object(torch._dynamo.config, "error_on_recompile", True),
-        patch.object(sdpa_flex_sliding, "_flash_causal_attention", spy_flash),
+        patch.object(
+            sdpa_flex_sliding,
+            "_compiled_flex_batched",
+            _counting(sdpa_flex_sliding._compiled_flex_batched, batched_calls),
+        ),
     ):
         for seq in (128, 384):
             ids = torch.randint(3, 256, (2, seq), device="cuda")
@@ -656,76 +650,7 @@ def test_end_to_end_unpadded_model_uses_analytic_mask_and_batched_flex():
             model.zero_grad(set_to_none=True)
             out = model(input_ids=ids, attention_mask=attn_mask, labels=ids, use_cache=False)
             out.loss.backward()
-    assert seen_windows == [None, None, (255, 0), (255, 0)], f"unexpected flash window_size sequence: {seen_windows}"
-
-
-def test_long_sliding_window_uses_flash_and_matches_sdpa():
-    """Gemma 4 sliding shape (16Q/8KV, head_dim=256, W=1024) at seq=2048 routes to windowed FA3/FA2 on non-Blackwell
-    and batched FlexAttention on Blackwell, matching SDPA in forward and backward."""
-    torch.manual_seed(0)
-    batch, seq, window = 2, 2048, 1024
-    q = torch.randn(batch, 16, seq, 256, device="cuda", dtype=torch.bfloat16, requires_grad=True)
-    k = torch.randn(batch, 8, seq, 256, device="cuda", dtype=torch.bfloat16, requires_grad=True)
-    v = torch.randn(batch, 8, seq, 256, device="cuda", dtype=torch.bfloat16, requires_grad=True)
-    grad = torch.randn(batch, seq, 16, 256, device="cuda", dtype=torch.bfloat16)
-    bm = sdpa_flex_sliding._cached_sliding_block_mask(seq, window, q.device)
-    flash_windows, flex_calls = [], []
-    real_flash = sdpa_flex_sliding._flash_causal_attention
-
-    def spy_flash(*args, **kwargs):
-        flash_windows.append(kwargs.get("window_size"))
-        return real_flash(*args, **kwargs)
-
-    with (
-        patch.object(sdpa_flex_sliding, "_flash_causal_attention", spy_flash),
-        patch.object(
-            sdpa_flex_sliding, "_compiled_flex_batched", _counting(sdpa_flex_sliding._compiled_flex_batched, flex_calls)
-        ),
-    ):
-        out, _ = sdpa_flex_sliding.flex_sliding_attention(
-            causal_attention(16, 8, 256, sliding_window=window), q, k, v, bm, scaling=1.0, sliding_window=window
-        )
-    if sdpa_flex_sliding.is_blackwell_gpu():
-        assert flex_calls == [1] and not flash_windows
-    else:
-        assert flash_windows == [(window - 1, 0)] and not flex_calls
-    out.backward(grad)
-    dense = _sliding_mask([seq], window).expand(batch, 1, seq, seq)
-    q2, k2, v2 = (t.detach().clone().requires_grad_(True) for t in (q, k, v))
-    expected = torch.nn.functional.scaled_dot_product_attention(
-        q2, k2.repeat_interleave(2, 1), v2.repeat_interleave(2, 1), attn_mask=dense, scale=1.0
-    ).transpose(1, 2)
-    expected.backward(grad)
-    assert fro_rel_err(out, expected) < 2e-2
-    for got, want in ((q.grad, q2.grad), (k.grad, k2.grad), (v.grad, v2.grad)):
-        assert fro_rel_err(got, want) < 2e-2
-
-
-def test_short_sliding_window_uses_flash_and_matches_sdpa():
-    """Unmasked sliding calls within the window (e.g. Gemma 4 at seq <= 1,024) run dense FlashAttention directly."""
-    torch.manual_seed(0)
-    batch, seq, window = 2, 1024, 1024
-    q = torch.randn(batch, 16, seq, 256, device="cuda", dtype=torch.bfloat16, requires_grad=True)
-    k = torch.randn(batch, 8, seq, 256, device="cuda", dtype=torch.bfloat16, requires_grad=True)
-    v = torch.randn(batch, 8, seq, 256, device="cuda", dtype=torch.bfloat16, requires_grad=True)
-    grad = torch.randn(batch, seq, 16, 256, device="cuda", dtype=torch.bfloat16)
-    calls = []
-    real = sdpa_flex_sliding._flash_causal_attention
-    with patch.object(sdpa_flex_sliding, "_flash_causal_attention", _counting(real, calls)):
-        out, _ = sdpa_flex_sliding.flex_sliding_attention(
-            causal_attention(16, 8, 256, sliding_window=window), q, k, v, None, scaling=1.0, sliding_window=window
-        )
-    assert calls == [1], "expected short causal sliding call to take dense FlashAttention"
-    out.backward(grad)
-    q2, k2, v2 = (t.detach().clone().requires_grad_(True) for t in (q, k, v))
-    with sdpa_kernel([SDPBackend.EFFICIENT_ATTENTION]):
-        expected = torch.nn.functional.scaled_dot_product_attention(
-            q2, k2.repeat_interleave(2, 1), v2.repeat_interleave(2, 1), is_causal=True, scale=1.0
-        ).transpose(1, 2)
-    expected.backward(grad)
-    assert fro_rel_err(out, expected) < 2e-2
-    for got, want in ((q.grad, q2.grad), (k.grad, k2.grad), (v.grad, v2.grad)):
-        assert fro_rel_err(got, want) < 2e-2
+    assert len(batched_calls) == 2, f"expected 2 batched FlexAttention calls at seq=384, got {len(batched_calls)}"
 
 
 def test_a_warmed_gemma4_model_runs_without_compiling():
@@ -915,16 +840,6 @@ def run(ctx) -> dict:
         checks,
         "end_to_end_unpadded_model_uses_analytic_mask_and_batched_flex",
         test_end_to_end_unpadded_model_uses_analytic_mask_and_batched_flex,
-    )
-    record_check(
-        checks,
-        "long_sliding_window_uses_flash_and_matches_sdpa",
-        test_long_sliding_window_uses_flash_and_matches_sdpa,
-    )
-    record_check(
-        checks,
-        "short_sliding_window_uses_flash_and_matches_sdpa",
-        test_short_sliding_window_uses_flash_and_matches_sdpa,
     )
     record_check(
         checks, "a_warmed_gemma4_model_runs_without_compiling", test_a_warmed_gemma4_model_runs_without_compiling

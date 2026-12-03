@@ -1,5 +1,4 @@
-"""Analytic O(S) sliding-window block masks, batched shared-mask FlexAttention and short-seq FlashAttention
-dispatch in ``sdpa_flex_sliding``."""
+"""Analytic O(S) sliding-window block masks and batched shared-mask FlexAttention dispatch in ``sdpa_flex_sliding``."""
 
 import functools
 import types
@@ -11,7 +10,6 @@ from torch.nn.attention.flex_attention import BlockMask, flex_attention
 
 from halo.models.attention import sdpa_flex_sliding
 from tests.common.attention_stubs import causal_attention
-from tests.common.fake_cuda import CudaLike
 from tests.common.numerics import fro_rel_err
 
 
@@ -208,44 +206,11 @@ def test_shared_block_mask_batches_multi_row_calls_and_matches_sdpa():
     assert fro_rel_err(out_b1, ref[:1]) < 1e-12
 
 
-def test_short_sliding_window_dispatches_to_dense_flash_and_block_mask_fallback_materializes():
-    batch, heads, kv_heads, seq, dim, window = 2, 4, 2, 64, 64, 64
-    gen = torch.Generator().manual_seed(1)
-    q = torch.randn(batch, heads, seq, dim, dtype=torch.bfloat16, generator=gen)
-    k = torch.randn(batch, kv_heads, seq, dim, dtype=torch.bfloat16, generator=gen)
-    v = torch.randn(batch, kv_heads, seq, dim, dtype=torch.bfloat16, generator=gen)
+def test_block_mask_ineligible_fallback_materializes_for_sdpa():
+    heads, kv_heads, dim, window = 4, 2, 64, 64
     module = causal_attention(heads, kv_heads, dim, scaling=1.0, sliding_window=window)
-
-    flash_calls = []
-
-    def fake_flash(qf, kf, vf, *, softmax_scale, causal, deterministic):
-        flash_calls.append((tuple(qf.shape), softmax_scale, causal))
-        return torch.nn.functional.scaled_dot_product_attention(
-            qf.transpose(1, 2).as_subclass(torch.Tensor),
-            kf.transpose(1, 2).as_subclass(torch.Tensor).repeat_interleave(2, 1),
-            vf.transpose(1, 2).as_subclass(torch.Tensor).repeat_interleave(2, 1),
-            is_causal=causal,
-            scale=softmax_scale,
-        ).transpose(1, 2)
-
-    with patch.object(sdpa_flex_sliding, "_resolve_dense_flash_kernel", lambda allow_fa4=True: ("fa3", fake_flash)):
-        out, _ = sdpa_flex_sliding.flex_sliding_attention(
-            module,
-            q.as_subclass(CudaLike),
-            k.as_subclass(CudaLike),
-            v.as_subclass(CudaLike),
-            None,
-            scaling=1.0,
-            sliding_window=window,
-        )
-    assert flash_calls == [((batch, seq, heads, dim), 1.0, True)]
-    ref = torch.nn.functional.scaled_dot_product_attention(
-        q, k.repeat_interleave(2, 1), v.repeat_interleave(2, 1), is_causal=True, scale=1.0
-    ).transpose(1, 2)
-    assert torch.equal(out.as_subclass(torch.Tensor), ref)
-
     # An ineligible call receiving a BlockMask (e.g., dropout > 0) must materialize it before SDPA.
-    bm = sdpa_flex_sliding._cached_sliding_block_mask(200, 64, torch.device("cpu"))
+    bm = sdpa_flex_sliding._cached_sliding_block_mask(200, window, torch.device("cpu"))
     seen_mask = []
 
     def spy_sdpa(mod, qs, ks, vs, mask, **kw):
@@ -255,49 +220,11 @@ def test_short_sliding_window_dispatches_to_dense_flash_and_block_mask_fallback_
     q200 = torch.randn(2, heads, 200, dim)
     k200 = torch.randn(2, kv_heads, 200, dim)
     with patch.dict(sdpa_flex_sliding.ALL_ATTENTION_FUNCTIONS._global_mapping, {"sdpa": spy_sdpa}):
-        sdpa_flex_sliding.flex_sliding_attention(module, q200, k200, k200, bm, dropout=0.1, sliding_window=64)
+        sdpa_flex_sliding.flex_sliding_attention(module, q200, k200, k200, bm, dropout=0.1, sliding_window=window)
     assert len(seen_mask) == 1
     assert isinstance(seen_mask[0], torch.Tensor)
     assert seen_mask[0].dtype == torch.bool
     assert seen_mask[0].shape == (2, 1, 200, 200)
-
-
-def test_windowed_sliding_flash_routes_hopper_and_skips_blackwell_hd256():
-    """Analytic sliding BlockMasks past the window route to windowed FlashAttention on Hopper/Ampere and
-    Blackwell head_dim<=128, while leaving Blackwell head_dim=256 to batched FlexAttention."""
-    sdpa_flex_sliding._sliding_block_mask_cache.clear()
-    batch, heads, kv_heads, seq, window = 2, 4, 2, 200, 64
-    bm = sdpa_flex_sliding._cached_sliding_block_mask(seq, window, torch.device("cpu"))
-    q256 = torch.randn(batch, heads, seq, 256, dtype=torch.bfloat16).as_subclass(CudaLike)
-    k256 = torch.randn(batch, kv_heads, seq, 256, dtype=torch.bfloat16).as_subclass(CudaLike)
-    q128 = torch.randn(batch, heads, seq, 128, dtype=torch.bfloat16).as_subclass(CudaLike)
-    k128 = torch.randn(batch, kv_heads, seq, 128, dtype=torch.bfloat16).as_subclass(CudaLike)
-    module256 = causal_attention(heads, kv_heads, 256, scaling=1.0, sliding_window=window)
-
-    flash_calls = []
-
-    def fake_flash(qf, kf, vf, *, softmax_scale, causal, deterministic, window_size=None):
-        flash_calls.append((qf.shape[-1], window_size))
-        return qf
-
-    with patch.object(sdpa_flex_sliding, "_resolve_dense_flash_kernel", lambda allow_fa4=True: ("fa3", fake_flash)):
-        with patch.object(sdpa_flex_sliding, "is_blackwell_gpu", lambda: False):
-            sdpa_flex_sliding.flex_sliding_attention(
-                module256, q256, k256, k256, bm, scaling=1.0, sliding_window=window
-            )
-            assert flash_calls == [(256, (window - 1, 0))]
-
-        # Blackwell head_dim=256 skips windowed flash (FA4 asserts on window_size at head_dim=256);
-        # head_dim=128 still qualifies.
-        with patch.object(sdpa_flex_sliding, "is_blackwell_gpu", lambda: True):
-            assert sdpa_flex_sliding._sliding_flash_kernel(q256, k256, k256, window, True, windowed=True) is None
-            assert sdpa_flex_sliding._sliding_flash_kernel(q128, k128, k128, window, True, windowed=True) is fake_flash
-
-    # A non-analytic BlockMask (e.g., packed/custom) is never sent to windowed flash.
-    custom_bm = sdpa_flex_sliding.interval_block_mask(
-        torch.zeros(seq, dtype=torch.int32), torch.arange(seq, dtype=torch.int32), seq
-    )
-    assert custom_bm not in sdpa_flex_sliding._analytic_sliding_windows
 
 
 if __name__ == "__main__":

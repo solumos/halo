@@ -355,15 +355,18 @@ def test_gemma4_global_shapes_match_fp64_no_worse_than_sdpa():
     expected_grads = (q64.grad, k64.grad, v64.grad)
 
     tiled_calls = []
-    with patch.object(
-        sdpa_flex_sliding,
-        "tiled_gqa_causal_attention",
-        _counting(sdpa_flex_sliding.tiled_gqa_causal_attention, tiled_calls),
+    with (
+        patch.object(sdpa_flex_sliding, "MATMUL_GLOBAL_BUDGET_BYTES", 0),
+        patch.object(
+            sdpa_flex_sliding,
+            "tiled_gqa_causal_attention",
+            _counting(sdpa_flex_sliding.tiled_gqa_causal_attention, tiled_calls),
+        ),
     ):
         tiled_out, _ = sdpa_flex_sliding.flex_sliding_attention(
             causal_attention(group, 1, dim, scale), q, k, v, mask, scaling=scale
         )
-    assert tiled_calls == [1], "default path must take query-tiled GQA causal attention"
+    assert tiled_calls == [1], "past the matmul budget the call must take query-tiled GQA causal attention"
     tiled_out.backward(grad)
     tiled = _errors(tiled_out, (q.grad, k.grad, v.grad), expected, expected_grads)
     for t in (q, k, v):
