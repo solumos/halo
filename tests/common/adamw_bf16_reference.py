@@ -155,90 +155,8 @@ def per_parameter_step(
     torch.autograd.graph.increment_version(p)
 
 
-@triton.jit
-def _per_parameter_fp32_kernel(
-    p_ptr,
-    grad_ptr,
-    ea_ptr,
-    easq_ptr,
-    beta1,
-    beta2,
-    step_size,
-    bc2_sqrt,
-    eps,
-    wd_factor,
-    one_minus_beta1,
-    one_minus_beta2,
-    n_elements,
-    grad_scale_ptr,
-    HAS_GRAD_SCALE: tl.constexpr,
-    BLOCK_SIZE: tl.constexpr,
-):
-    pid = tl.program_id(0).to(tl.int64)
-    offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-    mask = offsets < n_elements
-
-    grad_raw = tl.load(grad_ptr + offsets, mask=mask)
-    grad = grad_raw.to(tl.float32)
-    if HAS_GRAD_SCALE:
-        scale = tl.load(grad_scale_ptr).to(grad_ptr.dtype.element_ty).to(tl.float32)
-        grad = (grad * scale).to(grad_raw.dtype).to(tl.float32)
-
-    ea = tl.load(ea_ptr + offsets, mask=mask)
-    ea = tl.fma(one_minus_beta1, grad, beta1 * ea)
-    tl.store(ea_ptr + offsets, ea, mask=mask)
-
-    easq = tl.load(easq_ptr + offsets, mask=mask)
-    easq = tl.fma(one_minus_beta2, grad * grad, beta2 * easq)
-    tl.store(easq_ptr + offsets, easq, mask=mask)
-
-    denom = tl.math.sqrt(easq) / bc2_sqrt + eps
-    p = tl.load(p_ptr + offsets, mask=mask) * wd_factor
-    p = tl.fma(-step_size, ea / denom, p)
-    tl.store(p_ptr + offsets, p, mask=mask)
-
-
-def per_parameter_fp32_step(
-    p: Tensor,
-    grad: Tensor,
-    exp_avg: Tensor,
-    exp_avg_sq: Tensor,
-    step_size: float,
-    bc2_sqrt: float,
-    eps: float,
-    wd_factor: float,
-    beta1: float,
-    beta2: float,
-    grad_scale: Tensor | None = None,
-) -> None:
-    p_flat = to_local(p.detach()).view(-1)
-    grad_flat = to_local(grad).view(-1)
-    n = p_flat.numel()
-    if n:
-        _per_parameter_fp32_kernel[(triton.cdiv(n, SR_BLOCK_SIZE),)](
-            p_flat,
-            grad_flat,
-            to_local(exp_avg).view(-1),
-            to_local(exp_avg_sq).view(-1),
-            _fp32(beta1),
-            _fp32(beta2),
-            _fp32(step_size),
-            _fp32(bc2_sqrt),
-            _fp32(eps),
-            _fp32(wd_factor),
-            _fp32(1.0 - beta1),
-            _fp32(1.0 - beta2),
-            n,
-            grad_scale if grad_scale is not None else grad_flat,
-            HAS_GRAD_SCALE=grad_scale is not None,
-            BLOCK_SIZE=SR_BLOCK_SIZE,
-            num_warps=_ADAM_NUM_WARPS,
-        )
-    torch.autograd.graph.increment_version(p)
-
-
 class PerParameterAdamWBF16(AdamWBF16):
-    """AdamWBF16 stepping each bf16 or fp32 CUDA parameter with its own per-parameter launch."""
+    """AdamWBF16 stepping each bf16 CUDA parameter with its own per-parameter launch."""
 
     @torch.no_grad()
     def step(self, closure=None):
@@ -271,28 +189,6 @@ class PerParameterAdamWBF16(AdamWBF16):
                 p_data = to_local(p.detach())
                 exp_avg = to_local(state["exp_avg"])
                 exp_avg_sq = to_local(state["exp_avg_sq"])
-                if (
-                    self._use_triton
-                    and p.is_cuda
-                    and p.dtype == torch.float32
-                    and exp_avg.dtype == torch.float32
-                    and exp_avg_sq.dtype == torch.float32
-                    and all(t.is_contiguous() for t in (p_data, to_local(p.grad), exp_avg, exp_avg_sq))
-                ):
-                    per_parameter_fp32_step(
-                        p,
-                        p.grad,
-                        state["exp_avg"],
-                        state["exp_avg_sq"],
-                        step_size,
-                        bc2_sqrt,
-                        eps,
-                        1.0 - lr * wd,
-                        beta1,
-                        beta2,
-                        grad_scale,
-                    )
-                    continue
                 grad_fp32 = _scaled_grad(to_local(p.grad), grad_scale).float()
                 exp_avg.mul_(beta1).add_(grad_fp32, alpha=1.0 - beta1)
                 exp_avg_sq.mul_(beta2).addcmul_(grad_fp32, grad_fp32, value=1.0 - beta2)
@@ -498,4 +394,98 @@ def lookup_mismatches() -> list[str]:
                 mismatches.append(f"{len(blocks)} tensors at TABLE_SIZE {table_size}")
     if blind:
         mismatches.append("a table shifted by one program resolved like the scan: the comparison is blind")
+    return mismatches
+
+
+_FP32_CASE = (
+    (0, 1, 0.0, torch.float32),
+    (1, 1, 0.1, torch.float32),
+    (17, 3, 0.1, torch.float32),
+    (1024, 1, 0.0, torch.float32),
+    (1025, 2, 0.1, torch.bfloat16),
+    (2064, 5, 0.1, torch.float32),
+)
+
+
+def fused_fp32_kernel_mismatches(device: str) -> list[str]:
+    """Step :data:`_FP32_CASE` through the fused fp32 kernel against eager fp32 AdamW: unscaled, scaled, and skipped
+    with non-finite gradients."""
+    generator = torch.Generator().manual_seed(11)
+    fused_roles: list[list[Tensor]] = [[], [], [], []]
+    oracle_roles: list[list[Tensor]] = [[], [], [], []]
+    for n, _, _, grad_dtype in _FP32_CASE:
+        p0 = (torch.randn(n, generator=generator) * 0.05).to(device=device, dtype=torch.float32)
+        g0 = torch.randn(n, generator=generator).to(device=device, dtype=grad_dtype)
+        ea0 = (torch.randn(n, generator=generator) * 1e-3).to(device=device, dtype=torch.float32)
+        easq0 = (torch.rand(n, generator=generator) * 1e-6).to(device=device, dtype=torch.float32)
+        for role, tensor in enumerate((p0, g0, ea0, easq0)):
+            fused_roles[role].append(tensor.clone())
+            oracle_roles[role].append(tensor.clone())
+
+    mismatches = []
+    scenarios = (
+        ("unscaled", None, None),
+        # Power-of-two scale avoids TRITON_INTERPRET's RTZ vs PyTorch's RNE bf16 rounding drift on CPU.
+        ("scaled", torch.tensor(0.25, device=device, dtype=torch.float32), None),
+        ("skip_true", None, torch.tensor(True, device=device, dtype=torch.bool)),
+        ("skip_false", None, torch.tensor(False, device=device, dtype=torch.bool)),
+    )
+    for label, grad_scale, skip in scenarios:
+        if skip is not None and bool(skip.item()):
+            before = [[t.clone() for t in role] for role in fused_roles]
+            for g in fused_roles[1]:
+                if g.numel():
+                    g.view(-1)[0] = float("nan")
+                    g.view(-1)[-1] = float("inf")
+        else:
+            before = None
+        launches: dict[tuple, list[_FusedUpdate]] = defaultdict(list)
+        for i, (n, step, wd, _) in enumerate(_FP32_CASE):
+            bc2_sqrt = math.sqrt(1.0 - BETAS[1] ** step)
+            step_size = LR / (1.0 - BETAS[0] ** step)
+            tensors = tuple(role[i] for role in fused_roles)
+            hparams = (
+                BETAS[0],
+                BETAS[1],
+                step_size,
+                1.0 / bc2_sqrt,
+                EPS,
+                1.0 - LR * wd,
+                1.0 - BETAS[0],
+                1.0 - BETAS[1],
+            )
+            update = _FusedUpdate(tensors[0], tensors, hparams, 0, _divisibility(tensors))
+            if n:
+                launches[update.group_key].append(update)
+            if before is None and n:
+                p_o, g_o, ea_o, easq_o = (role[i] for role in oracle_roles)
+                if grad_scale is not None:
+                    scaled = (g_o * grad_scale.to(g_o.dtype)).to(g_o.dtype).float()
+                else:
+                    scaled = g_o.float()
+                ea_o.mul_(BETAS[0]).add_(scaled, alpha=1.0 - BETAS[0])
+                easq_o.mul_(BETAS[1]).addcmul_(scaled, scaled, value=1.0 - BETAS[1])
+                if wd != 0.0:
+                    p_o.mul_(1.0 - LR * wd)
+                denom = (easq_o.sqrt() / bc2_sqrt).add_(EPS)
+                p_o.addcdiv_(ea_o, denom, value=-step_size)
+        for live in launches.values():
+            index, hparams, num_programs = _launch_tables(live)
+            _launch_fused(
+                live, index.to(device), hparams.to(device), num_programs, grad_scale, skip, _MAX_TENSORS_PER_LAUNCH
+            )
+        if before is not None:
+            for role, name in ((0, "param"), (2, "exp_avg"), (3, "exp_avg_sq")):
+                for i, (expected, got) in enumerate(zip(before[role], fused_roles[role], strict=True)):
+                    if not torch.equal(expected, got):
+                        mismatches.append(f"{label} {name}[{i}] modified under skip=True")
+            # Restore finite gradients for the subsequent skip_false step.
+            for i in range(len(_FP32_CASE)):
+                fused_roles[1][i].copy_(oracle_roles[1][i])
+        else:
+            for role, name in ((0, "param"), (2, "exp_avg"), (3, "exp_avg_sq")):
+                for i, (expected, got) in enumerate(zip(oracle_roles[role], fused_roles[role], strict=True)):
+                    if not torch.allclose(expected, got, rtol=1e-6, atol=1e-7):
+                        diff = (expected - got).abs().max().item() if expected.numel() else 0.0
+                        mismatches.append(f"{label} {name}[{i}] max_abs_diff={diff:.3e}")
     return mismatches
