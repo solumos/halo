@@ -128,7 +128,9 @@ def _supports_triton(indices: torch.Tensor, out: torch.Tensor, size: int, weight
 def _supports_triton_masked(indices: torch.Tensor, mask: torch.Tensor, out: torch.Tensor, size: int) -> bool:
     if not indices.is_cuda or not mask.is_cuda or not out.is_cuda or size <= 0 or not out.is_contiguous():
         return False
-    return indices.dtype in _TRITON_INDEX_DTYPES and mask.dtype in _TRITON_MASK_DTYPES and out.dtype in _TRITON_OUT_DTYPES
+    return (
+        indices.dtype in _TRITON_INDEX_DTYPES and mask.dtype in _TRITON_MASK_DTYPES and out.dtype in _TRITON_OUT_DTYPES
+    )
 
 
 def _triton_masked_histogram_into(

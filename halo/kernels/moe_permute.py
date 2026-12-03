@@ -365,9 +365,7 @@ class MoEWeightedUnpermute(torch.autograd.Function):
             eff_eids if (ctx.has_bias and (ctx.weight_grad or ctx.bias_grad)) else None,
             eff_offs if ctx.bias_grad else None,
         )
-        return gather_reduce_rows(
-            expert_out, inv_map, weights, padded_hidden=eff_padded, bias=eff_bias, eids=eff_eids
-        )
+        return gather_reduce_rows(expert_out, inv_map, weights, padded_hidden=eff_padded, bias=eff_bias, eids=eff_eids)
 
     @staticmethod
     def backward(ctx, grad_out):
