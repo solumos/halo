@@ -17,8 +17,29 @@ from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 # 2,048 rows x 262,144 vocab is 1 GiB in bf16: above the cuBLAS compute-bound ridge on Hopper and Blackwell while
 # bounding peak logits memory across long sequences and large batches.
 DEFAULT_FLCE_CHUNK_ROWS = 2048
+# Up to 4,096 rows (2 GiB in bf16 at 262k vocab) avoids allocating the 2.95 GB fp32 grad_weight accumulator when a
+# default-chunk call fits in one chunk (lower peak memory and faster than 2 chunks + fp32 accumulation).
+_SINGLE_CHUNK_MAX_ROWS = 4096
+_SINGLE_CHUNK_LOGITS_BUDGET_BYTES = 2 * 2**30
+_CHUNK_ALIGN = 128
 _BLOCK_V = 4096
 _NUM_WARPS = 8
+
+
+def _plan_chunk_rows(n_valid: int, max_chunk_rows: int, vocab_size: int, elem_bytes: int, allow_single: bool) -> int:
+    if (
+        allow_single
+        and n_valid <= _SINGLE_CHUNK_MAX_ROWS
+        and n_valid * vocab_size * elem_bytes <= _SINGLE_CHUNK_LOGITS_BUDGET_BYTES
+    ):
+        return n_valid
+    if n_valid <= max_chunk_rows:
+        return n_valid
+    num_chunks = (n_valid + max_chunk_rows - 1) // max_chunk_rows
+    balanced = (n_valid + num_chunks - 1) // num_chunks
+    if max_chunk_rows >= _CHUNK_ALIGN:
+        balanced = min(max_chunk_rows, ((balanced + _CHUNK_ALIGN - 1) // _CHUNK_ALIGN) * _CHUNK_ALIGN)
+    return balanced
 
 
 def resolve_flce_chunk_rows() -> int:
@@ -216,7 +237,14 @@ class _CoarseChunkFusedLinearCE(torch.autograd.Function):
         weight_t = weight_c.T
 
         inv_denom = _resolve_inv_denom(num_items_in_batch, n_valid, hidden.device)
-        num_chunks = (n_valid + chunk_rows - 1) // chunk_rows
+        effective_chunk = _plan_chunk_rows(
+            n_valid,
+            chunk_rows,
+            weight_c.shape[0],
+            hidden.element_size(),
+            allow_single=chunk_rows == DEFAULT_FLCE_CHUNK_ROWS and weight.dtype != torch.float16,
+        )
+        num_chunks = (n_valid + effective_chunk - 1) // effective_chunk
         use_fp32_wgrad = needs_weight and (num_chunks > 1 or weight.dtype == torch.float16)
 
         d_active = (
@@ -224,18 +252,22 @@ class _CoarseChunkFusedLinearCE(torch.autograd.Function):
         )
         d_weight_fp32: torch.Tensor | None = None
         d_weight_direct: torch.Tensor | None = None
+        logits_buf = torch.empty(
+            (min(effective_chunk, n_valid), weight_c.shape[0]), dtype=hidden.dtype, device=hidden.device
+        )
 
         loss_sum = torch.zeros((), dtype=torch.float32, device=hidden.device)
         correct_sum = torch.zeros((), dtype=torch.int64, device=hidden.device) if return_accuracy else None
         chunk_fn = _chunk_ce_fwd_bwd_cuda if hidden.is_cuda else _chunk_ce_fwd_bwd_torch
 
-        for start in range(0, n_valid, chunk_rows):
-            end = min(start + chunk_rows, n_valid)
+        for start in range(0, n_valid, effective_chunk):
+            end = min(start + effective_chunk, n_valid)
             h_chunk = active_hidden[start:end]
             t_chunk = active_targets[start:end]
 
             # ``logits`` is overwritten in place with unscaled d_logits by ``chunk_fn``.
-            logits = torch.mm(h_chunk, weight_t)
+            logits = logits_buf[: end - start]
+            torch.mm(h_chunk, weight_t, out=logits)
             chunk_losses, chunk_correct = chunk_fn(
                 logits,
                 t_chunk,
@@ -256,6 +288,7 @@ class _CoarseChunkFusedLinearCE(torch.autograd.Function):
                     mm_fp32(logits.T, h_chunk, out=d_weight_fp32)
             elif needs_weight:
                 d_weight_direct = torch.mm(logits.T, h_chunk)
+        del logits_buf
 
         loss = loss_sum * inv_denom
         token_accuracy = (

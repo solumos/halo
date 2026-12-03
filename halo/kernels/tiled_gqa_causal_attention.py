@@ -20,6 +20,7 @@ _MIN_TILE_Q = 128
 _MAX_TILE_Q = 1024
 _FWD_BLOCK_K = 1024
 _BWD_BLOCK_K = 512
+_DELTA_BLOCK_D = 512
 _NUM_WARPS = 8
 
 
@@ -189,6 +190,49 @@ def _causal_softmax_bwd_kernel(
         upstream = tl.load(upstream_ptr + offsets, mask=valid, other=0.0)
         delta = tl.load(delta_ptr + lse_idx)
         tl.store(d_scores_ptr + offsets, probs * (upstream - delta) * scale, mask=in_bounds)
+
+
+@triton.jit(do_not_specialize=["n_rows", "seq_len", "heads", "head_dim"])
+def _attention_delta_kernel(
+    grad_ptr,
+    out_ptr,
+    delta_ptr,
+    n_rows,
+    seq_len,
+    heads,
+    head_dim,
+    BLOCK_D: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    if row >= n_rows:
+        return
+    h = row % heads
+    bs = row // heads
+    s = bs % seq_len
+    b = bs // seq_len
+    base = row * head_dim
+    acc = tl.zeros((BLOCK_D,), dtype=tl.float32)
+    for d_start in range(0, head_dim, BLOCK_D):
+        ds = d_start + tl.arange(0, BLOCK_D)
+        mask = ds < head_dim
+        g = tl.load(grad_ptr + base + ds, mask=mask, other=0.0).to(tl.float32)
+        o = tl.load(out_ptr + base + ds, mask=mask, other=0.0).to(tl.float32)
+        acc += g * o
+    tl.store(delta_ptr + (b * heads + h) * seq_len + s, tl.sum(acc, axis=0))
+
+
+def _compute_delta(grad_c: torch.Tensor, out: torch.Tensor, wide: torch.dtype) -> torch.Tensor:
+    batch, seq, heads, dim = out.shape
+    if grad_c.is_cuda and wide == torch.float32:
+        delta = torch.empty((batch, heads, seq), dtype=torch.float32, device=out.device)
+        n_rows = batch * seq * heads
+        if n_rows > 0:
+            block_d = min(_DELTA_BLOCK_D, triton.next_power_of_2(dim))
+            _attention_delta_kernel[(n_rows,)](
+                grad_c, out, delta, n_rows, seq, heads, dim, BLOCK_D=block_d, num_warps=4
+            )
+        return delta
+    return (grad_c.to(wide) * out.to(wide)).sum(-1).transpose(1, 2).contiguous()
 
 
 def _causal_mask_torch(tile: _QueryTile, doc_ids: torch.Tensor | None, device: torch.device) -> torch.Tensor:
@@ -391,11 +435,7 @@ class _TiledGQACausalAttention(torch.autograd.Function):
 
         grad_c = grad.to(q_c.dtype).contiguous()
         needs_scores_grad = needs_q or needs_k
-        delta = (
-            (grad_c.to(wide) * out.to(wide)).sum(-1).transpose(1, 2).contiguous()
-            if needs_scores_grad
-            else None
-        )
+        delta = _compute_delta(grad_c, out, wide) if needs_scores_grad else None
         d_q = torch.empty_like(q_c) if needs_q else None
         d_k = torch.zeros(k_c.shape, dtype=wide, device=k_c.device) if needs_k else None
         d_v = torch.zeros(v_c.shape, dtype=wide, device=v_c.device) if needs_v else None
@@ -434,7 +474,11 @@ class _TiledGQACausalAttention(torch.autograd.Function):
 
                 if d_q is not None:
                     assert d_scores is not None
-                    dq_tile = bmm_fp32(d_scores, k_flat).to(q_c.dtype)
+                    dq_tile = (
+                        torch.bmm(d_scores, k_flat)
+                        if q_c.is_cuda
+                        else bmm_fp32(d_scores, k_flat).to(q_c.dtype)
+                    )
                     d_q[tile.b_start : tile.b_end, :, tile.q_start : tile.q_end] = dq_tile.view(
                         b_size, heads, q_tile, dim
                     )
@@ -479,6 +523,8 @@ def warm_tiled_gqa_causal_kernels(*, dtype: torch.dtype, device: torch.device | 
     scores = torch.zeros((1, side, side), dtype=torch.float32, device=device)
     lse = torch.zeros((1, 1, side), dtype=torch.float32, device=device)
     docs = torch.zeros((1, side), dtype=torch.int32, device=device)
+    sample = torch.zeros((1, side, 1, _DELTA_BLOCK_D), dtype=dtype, device=device)
+    _compute_delta(sample, sample, wide_dtype(dtype))
     tile = _QueryTile(0, 1, 0, side)
     for doc_ids in (None, docs):
         _softmax_fwd_tile(scores, lse, doc_ids, tile, 1, side, 1.0, dtype)

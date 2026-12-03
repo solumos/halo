@@ -1,4 +1,5 @@
-"""Gemma 4 family patches: bit-exact single-pass Triton RoPE with fused ``[B, S, H, D] -> [B, H, S, D]`` transpose."""
+"""Gemma 4 family patches: exact-IEEE fused QK-norm + RoPE and weightless V-norm with ``[B, S, H, D] -> [B, H, S, D]``
+transpose on ``Gemma4TextAttention``."""
 
 from __future__ import annotations
 
@@ -6,7 +7,15 @@ import torch
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 from transformers.models.gemma4 import modeling_gemma4
 
-from halo.kernels.fused_rotary import fused_rotary_bshd_to_bhsd, supports_fused_rotary, warm_fused_rotary_kernels
+from halo.kernels.fused_rotary import (
+    fused_qk_norm_rotary_bshd_to_bhsd,
+    fused_rms_norm_bshd_to_bhsd,
+    fused_rotary_bshd_to_bhsd,
+    supports_fused_qk_norm_rotary,
+    supports_fused_rms_norm_transpose,
+    supports_fused_rotary,
+    warm_fused_rotary_kernels,
+)
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.kernel_warmups import register_kernel_warmup
 from halo.models.upstream.upstream_guard import takes_legacy_cache_names, verify_upstream_parameters
@@ -14,10 +23,26 @@ from halo.models.upstream.upstream_guard import takes_legacy_cache_names, verify
 UPSTREAM_ATTENTION_FORWARD = modeling_gemma4.Gemma4TextAttention.forward
 
 
-def _apply_rotary_bshd_to_bhsd(states: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
-    if supports_fused_rotary(states, cos, sin):
-        return fused_rotary_bshd_to_bhsd(states, cos, sin)
-    return modeling_gemma4.apply_rotary_pos_emb(states, cos, sin, unsqueeze_dim=2).transpose(1, 2)
+def _norm_eps(norm: torch.nn.Module) -> float:
+    return float(getattr(norm, "eps", getattr(norm, "variance_epsilon", 1e-6)))
+
+
+def _apply_norm_and_rotary_bshd_to_bhsd(
+    states: torch.Tensor, norm: torch.nn.Module, cos: torch.Tensor, sin: torch.Tensor
+) -> torch.Tensor:
+    weight = getattr(norm, "weight", None) if getattr(norm, "with_scale", True) else None
+    if weight is not None and supports_fused_qk_norm_rotary(states, weight, cos, sin):
+        return fused_qk_norm_rotary_bshd_to_bhsd(states, weight, cos, sin, _norm_eps(norm))
+    normed = norm(states)
+    if supports_fused_rotary(normed, cos, sin):
+        return fused_rotary_bshd_to_bhsd(normed, cos, sin)
+    return modeling_gemma4.apply_rotary_pos_emb(normed, cos, sin, unsqueeze_dim=2).transpose(1, 2)
+
+
+def _apply_value_norm_bshd_to_bhsd(states: torch.Tensor, norm: torch.nn.Module) -> torch.Tensor:
+    if not getattr(norm, "with_scale", True) and supports_fused_rms_norm_transpose(states):
+        return fused_rms_norm_bshd_to_bhsd(states, _norm_eps(norm))
+    return norm(states).transpose(1, 2)
 
 
 @takes_legacy_cache_names
@@ -30,13 +55,12 @@ def _gemma4_attention_forward(
     cache=None,
     **kwargs,
 ):
-    """Upstream ``Gemma4TextAttention.forward`` with bit-exact fused RoPE + transpose on CUDA."""
+    """Upstream ``Gemma4TextAttention.forward`` with exact-IEEE fused QK-norm+RoPE and V-norm+transpose on CUDA."""
     input_shape = hidden_states.shape[:-1]
     hidden_shape = (*input_shape, -1, self.head_dim)
     cos, sin = position_embeddings
 
-    query_states = self.q_norm(self.q_proj(hidden_states).view(hidden_shape))
-    query_states = _apply_rotary_bshd_to_bhsd(query_states, cos, sin)
+    query_states = _apply_norm_and_rotary_bshd_to_bhsd(self.q_proj(hidden_states).view(hidden_shape), self.q_norm, cos, sin)
 
     if self.is_kv_shared_layer:
         key_states, value_states = shared_kv_states[self.layer_type]
@@ -44,8 +68,8 @@ def _gemma4_attention_forward(
         key_states = self.k_proj(hidden_states).view(hidden_shape)
         value_states = self.v_proj(hidden_states).view(hidden_shape) if self.v_proj is not None else key_states
 
-        key_states = _apply_rotary_bshd_to_bhsd(self.k_norm(key_states), cos, sin)
-        value_states = self.v_norm(value_states).transpose(1, 2)
+        key_states = _apply_norm_and_rotary_bshd_to_bhsd(key_states, self.k_norm, cos, sin)
+        value_states = _apply_value_norm_bshd_to_bhsd(value_states, self.v_norm)
 
         if cache is not None:
             key_states, value_states = cache.update(key_states, value_states, self.layer_idx, kwargs=kwargs)
@@ -90,7 +114,7 @@ def _warm_gemma4_kernels(model: torch.nn.Module) -> None:
 
 
 def apply_gemma4_patches() -> None:
-    """Install Gemma 4's bit-exact fused RoPE attention forward. Idempotent."""
+    """Install Gemma 4's exact-IEEE fused QK-norm+RoPE and V-norm+transpose attention forward. Idempotent."""
     attn_cls = modeling_gemma4.Gemma4TextAttention
     if attn_cls.forward is not _gemma4_attention_forward:
         verify_upstream_parameters(
