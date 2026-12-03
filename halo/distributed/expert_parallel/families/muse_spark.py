@@ -11,9 +11,14 @@ from halo.distributed.expert_parallel.moe_layer.shared_experts_layer import EPGr
 from halo.kernels.muse_spark import (
     MAX_FUSED_POST_EXPERT_HIDDEN,
     input_scaled_rms_norm_weighted_unpermute,
+    replay_frozen_sigmoid_router,
+    split3_bf16_weight,
+    split3_fp32_linear,
     warm_post_expert_unpermute,
+    warm_split3_router,
 )
 from halo.models.families.muse_spark import uses_muse_spark_kernels
+from halo.models.gradient_checkpointing import active_recompute_scope
 from halo.models.moe.family_specs import MUSE_SPARK
 
 
@@ -47,13 +52,75 @@ class EPMuseSparkMoELayer(EPGroupLimitedMoELayerBase):
         self.pre_expert_norm = original_layer.pre_expert_norm
         self.post_expert_proj = original_layer.post_expert_proj
         self.experts = nn.ModuleDict({"post_expert_norm": experts.post_expert_norm})
+        self._split3_router_cache: tuple[int, int, torch.device, torch.Tensor] | None = None
+
+    def _can_use_split3_router(self, flat: torch.Tensor) -> bool:
+        w = self.gate.weight
+        return (
+            uses_muse_spark_kernels()
+            and flat.is_cuda
+            and flat.dtype == torch.bfloat16
+            and w.dtype == torch.float32
+            and not w.requires_grad
+            and w.shape[0] <= 1024
+            and type(w) in (nn.Parameter, torch.Tensor)
+            and not hasattr(w, "_local_tensor")
+        )
+
+    def _get_split3_router_weight(self) -> torch.Tensor:
+        w = self.gate.weight
+        key = (w._version, w.data_ptr(), w.device)
+        cached = self._split3_router_cache
+        if cached is None or cached[:3] != key:
+            w_cat3 = split3_bf16_weight(w.detach())
+            self._split3_router_cache = (*key, w_cat3)
+            return w_cat3
+        return cached[3]
 
     def _router_logits(self, flat: torch.Tensor) -> torch.Tensor:
-        """In fp32 and scaled, as the upstream router; the weight is upcast too, since a loader may have cast it to the
-        run dtype."""
+        """In fp32 and scaled, as the upstream router; uses exact 3-split BF16 Tensor-Core GEMM when the fp32 router
+        weight is frozen on CUDA."""
+        if self._can_use_split3_router(flat):
+            return split3_fp32_linear(flat, self._get_split3_router_weight(), float(self.gate.output_multiplier))
         with torch.amp.autocast("cuda", enabled=False):
             logits = F.linear(flat.float(), self.gate.weight.float())
         return logits * self.gate.output_multiplier
+
+    def _route_hidden_states(self, flat: torch.Tensor, **kwargs) -> tuple[torch.Tensor, torch.Tensor]:
+        scope = active_recompute_scope()
+        can_replay = (
+            scope is not None
+            and scope.grad_enabled
+            and self._forced_topk_indices is None
+            and self.n_group == 1
+            and self.norm_topk_prob
+            and self._can_use_split3_router(flat)
+        )
+        if not can_replay:
+            return super()._route_hidden_states(flat, **kwargs)
+        slot = scope.slot(self, "router_replay")
+        if scope.is_recompute and "topk_indices" in slot:
+            w_cat3 = self._get_split3_router_weight()
+            topk_indices = slot["topk_indices"].long()
+            topk_weights = replay_frozen_sigmoid_router(
+                flat,
+                w_cat3,
+                topk_indices,
+                slot["raw_topk_scores"],
+                float(self.gate.output_multiplier),
+                self.routed_scaling_factor,
+                self._TOPK_WEIGHT_NORM_EPS,
+            )
+            return topk_indices, topk_weights
+        logits = self._router_logits(flat).float()
+        scores = self._routing_scores(logits)
+        topk_indices = torch.topk(self._selection_scores(scores), k=self.top_k, dim=-1, sorted=False)[1]
+        raw_topk_scores = scores.gather(1, topk_indices)
+        topk_weights = self._renormalize_topk_weights(raw_topk_scores) * self.routed_scaling_factor
+        if not scope.is_recompute:
+            slot["topk_indices"] = topk_indices.detach().to(torch.int16)
+            slot["raw_topk_scores"] = raw_topk_scores.detach()
+        return topk_indices, topk_weights
 
     def _post_expert_ffn(self, y_raw: torch.Tensor) -> torch.Tensor:
         return self.experts.post_expert_norm(y_raw)
@@ -103,6 +170,7 @@ class EPMuseSparkMoELayer(EPGroupLimitedMoELayerBase):
                 torch.autograd.graph.saved_tensors_hooks(lambda t: t, lambda t: t),
             ):
                 warm_post_expert_unpermute(hidden, top_k, device, dtype, norm.weight.dtype, float(norm.eps))
+                warm_split3_router(self.num_experts, self.gate.weight.shape[1], device)
 
     def _dispatch_compute_combine(
         self, flat: torch.Tensor, experts: torch.Tensor, weights: torch.Tensor, input_dtype: torch.dtype

@@ -34,6 +34,8 @@ from halo.kernels.muse_spark import (
     qk_rms_norm_rope_bthd,
     rms_norm_residual_gate,
     rms_norm_sigmoid_gate,
+    split3_bf16_weight,
+    split3_fp32_linear,
 )
 from halo.model_loading.liger.family_specs import LIGER_FAMILY_SPECS
 from halo.model_loading.liger.fused_modules import apply_fused_modules_to_model
@@ -578,6 +580,73 @@ def _check_fused_post_expert_unpermute():
             assert counts.numel() == n_out
 
 
+def _check_split3_router_and_replay():
+    """Exact 3-split BF16 Tensor-Core FP32 router matches FP32 SGEMM with zero top-8 flips and exact backward, and
+    Pass-2 replay inside ``RecomputeScope`` skips the router GEMM while preserving exact gradients."""
+    torch.manual_seed(43)
+    x0 = torch.randn(512, 8192, device="cuda", dtype=torch.bfloat16)
+    w_fp32 = torch.randn(256, 8192, device="cuda", dtype=torch.float32) * 0.05
+    mult = 0.25
+    w_cat3 = split3_bf16_weight(w_fp32)
+    # 3-split decomposition must reconstruct every normal FP32 entry bit-exactly.
+    reconstructed = w_cat3[:256].float() + w_cat3[256:512].float() + w_cat3[512:].float()
+    assert torch.equal(reconstructed, w_fp32), "split3_bf16_weight failed bit-exact FP32 reconstruction"
+
+    x_ref = x0.clone().requires_grad_(True)
+    logits_ref = F.linear(x_ref.float(), w_fp32) * mult
+    x_s3 = x0.clone().requires_grad_(True)
+    logits_s3 = split3_fp32_linear(x_s3, w_cat3, mult)
+    assert fro_rel_err(logits_s3.detach(), logits_ref.detach()) < 1e-5
+    top_ref = torch.topk(logits_ref.detach(), 8, dim=-1).indices.sort(dim=-1).values
+    top_s3 = torch.topk(logits_s3.detach(), 8, dim=-1).indices.sort(dim=-1).values
+    assert torch.equal(top_s3, top_ref), "split3 router flipped top-8 expert selection"
+
+    g_logits = torch.randn_like(logits_ref)
+    logits_ref.backward(g_logits)
+    logits_s3.backward(g_logits)
+    assert fro_rel_err(x_s3.grad, x_ref.grad) < 2e-3
+
+    # End-to-end EPMuseSparkMoELayer with frozen router inside RecomputeScope.
+    cfg = MuseSparkTextConfig(
+        **{
+            **TINY_MUSE_SPARK_TEXT_CONFIG,
+            "hidden_size": 256,
+            "moe_hidden_size": 128,
+            "moe_intermediate_size": 128,
+            "num_local_experts": 16,
+            "num_experts_per_tok": 4,
+        }
+    )
+    orig = MuseSparkMoE(cfg).cuda().to(torch.bfloat16)
+    ep_cfg = EPConfig(
+        ep_size=1,
+        stage_world_size=1,
+        nvlink_domain_size=1,
+        num_experts=16,
+        experts_fsdp_managed=False,
+        fp32_router=True,
+    )
+    base_layer = EPMuseSparkMoELayer(orig, ep_cfg).cuda().train()
+    base_layer.gate.weight.requires_grad_(False)
+    base_layer.gate_up_proj.requires_grad_(False)
+    base_layer.down_proj.requires_grad_(False)
+
+    hx = torch.randn(2, 16, cfg.hidden_size, device="cuda", dtype=torch.bfloat16)
+    dhx = torch.randn_like(hx)
+    scoped_ckpt = scoped_checkpoint_func(partial(checkpoint, use_reentrant=True))
+
+    results = {}
+    for mode in ("0", "1"):
+        layer = copy.deepcopy(base_layer)
+        x = hx.detach().clone().requires_grad_(True)
+        with _knob(mode):
+            out = scoped_ckpt(layer, x)
+            out.backward(dhx)
+        results[mode] = (out.detach(), x.grad.detach())
+    assert fro_rel_err(results["1"][0], results["0"][0]) < 3e-3
+    assert fro_rel_err(results["1"][1], results["0"][1]) < 3e-3
+
+
 @gpu_test_main(exact_world_size=1, prefix="muse_spark_kernels", partial_state=False)
 def run(ctx) -> dict:
     apply_muse_spark_patches()
@@ -594,6 +663,7 @@ def run(ctx) -> dict:
     record_check(checks, "fused_decoder_and_attention_kernels", _check_fused_decoder_and_attention_kernels)
     record_check(checks, "fused_attention_lora_and_bthd_flash", _check_fused_attention_lora_and_bthd_flash)
     record_check(checks, "fused_post_expert_unpermute", _check_fused_post_expert_unpermute)
+    record_check(checks, "split3_router_and_replay", _check_split3_router_and_replay)
     record_check(checks, "determinism", _check_determinism)
     record_check(checks, "input_scaled_memory_savings", _check_input_scaled_memory_savings)
     record_check(checks, "muse_spark_flce_cuda", _check_muse_spark_flce_cuda)

@@ -34,6 +34,8 @@ from halo.kernels.muse_spark import (
     qk_rms_norm_rope_bthd,
     rms_norm_residual_gate,
     rms_norm_sigmoid_gate,
+    split3_bf16_weight,
+    split3_fp32_linear,
 )
 from halo.models.families import muse_spark as muse_spark_family
 
@@ -150,6 +152,10 @@ def _unfused_post_exp_unperm(x_exp, nw, sw, tok_idx, inv_map):
     return MoEWeightedUnpermute.apply(input_scaled_rms_norm(x_exp, nw, 1e-8), sw, tok_idx, inv_map)
 
 
+def _eager_fp32_router(x_h, w_fp32):
+    return F.linear(x_h.float(), w_fp32) * 0.25
+
+
 def _bench_for_tokens(tokens: int, calls: int, modules: dict[str, nn.Module], dtype: torch.dtype) -> None:
     post_exp = modules["post_exp"]
     centered = modules["centered"]
@@ -252,6 +258,12 @@ def _bench_for_tokens(tokens: int, calls: int, modules: dict[str, nn.Module], dt
     )
     _report("attn_qkv_gate_lora [T,8192,r=32]", e_lora, f_lora, 62)
 
+    w_router = modules["router_w"]
+    w_cat3 = modules["router_w_cat3"]
+    e_rtr = _time_fwd_bwd(functools.partial(_eager_fp32_router, x_h, w_router), (x_h,), calls)
+    f_rtr = _time_fwd_bwd(functools.partial(split3_fp32_linear, x_h, w_cat3, 0.25), (x_h,), calls)
+    _report("fp32_router_split3 [T,8192->256]", e_rtr, f_rtr, 62)
+
     targets = torch.randint(0, 202048, (tokens,), device="cuda")
     e7 = _time_fwd_bwd(functools.partial(_eager_head, lm_head, x_h, targets), (x_h,), max(3, calls // 3))
     f7 = _time_fwd_bwd(functools.partial(_fused_head, lm_head, x_h, targets), (x_h,), max(3, calls // 3))
@@ -283,6 +295,7 @@ def main() -> None:
     for name, param in attn_lora.named_parameters():
         param.requires_grad_("lora_" in name)
 
+    router_w = torch.randn(256, 8192, device="cuda", dtype=torch.float32) * 0.05
     modules = {
         "post_exp": MuseSparkTextInputScaledRMSNorm(4096, eps=1e-8).cuda().to(dtype).requires_grad_(False),
         "centered": MuseSparkTextCenteredRMSNorm(8192, eps=1e-5).cuda().to(dtype).requires_grad_(False),
@@ -291,6 +304,8 @@ def main() -> None:
         "res_gate": MuseSparkResidualGate(cfg).cuda().to(dtype).requires_grad_(False),
         "lm_head": nn.Linear(8192, 202048, bias=False, device="cuda", dtype=dtype).requires_grad_(False),
         "attn_lora": attn_lora,
+        "router_w": router_w,
+        "router_w_cat3": split3_bf16_weight(router_w),
     }
     for tokens in args.tokens:
         _bench_for_tokens(tokens, args.calls, modules, dtype)

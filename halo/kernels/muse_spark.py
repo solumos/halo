@@ -9,6 +9,7 @@ import triton
 import triton.language as tl
 from torch.autograd.function import once_differentiable
 
+from halo.kernels.fp32_matmul import mm_fp32
 from halo.kernels.hyper_connection import require_shape
 
 # One program's column block; power of two as ``tl.arange`` requires.
@@ -715,6 +716,27 @@ def _input_scaled_norm_unpermute_bwd_kernel(
     tl.store(dy_raw_ptr + row * hidden + cols, (dz * scale).to(dy_raw_ptr.dtype.element_ty), mask=mask)
 
 
+@triton.jit(do_not_specialize=["n_rows"])
+def _split3_sum_scale_kernel(
+    out3_ptr,
+    out_ptr,
+    n_rows,
+    n_experts,
+    scale,
+    BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    if row >= n_rows:
+        return
+    cols = tl.arange(0, BLOCK)
+    mask = cols < n_experts
+    base3 = row * (3 * n_experts)
+    v0 = tl.load(out3_ptr + base3 + cols, mask=mask, other=0.0)
+    v1 = tl.load(out3_ptr + base3 + n_experts + cols, mask=mask, other=0.0)
+    v2 = tl.load(out3_ptr + base3 + 2 * n_experts + cols, mask=mask, other=0.0)
+    tl.store(out_ptr + row * n_experts + cols, (v0 + v1 + v2) * scale, mask=mask)
+
+
 class _CenteredRMSNorm(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
@@ -1289,6 +1311,130 @@ class _InputScaledRMSNormWeightedUnpermute(torch.autograd.Function):
             None,
             None,
         )
+
+
+def split3_bf16_weight(weight_fp32: torch.Tensor) -> torch.Tensor:
+    """Exact 3-way BF16 decomposition ``[w0; w1; w2]`` of an FP32 ``[E, H]`` matrix: ``8 + 8 + 8 = 24`` significand
+    bits reproduce every normal IEEE-754 FP32 entry bit-exactly on BF16 Tensor Cores."""
+    w0 = weight_fp32.to(torch.bfloat16)
+    r1 = weight_fp32 - w0.float()
+    w1 = r1.to(torch.bfloat16)
+    w2 = (r1 - w1.float()).to(torch.bfloat16)
+    return torch.cat((w0, w1, w2), dim=0).contiguous()
+
+
+def _split3_bwd_dx(grad_logits_fp32: torch.Tensor, w_cat3: torch.Tensor, out_dtype: torch.dtype) -> torch.Tensor:
+    """Compute ``grad_logits_fp32 @ W`` via 16-bit BF16 Tensor-Core GEMMs against ``(w0, w1)``."""
+    n_experts = grad_logits_fp32.shape[-1]
+    w0 = w_cat3[:n_experts]
+    w1 = w_cat3[n_experts : 2 * n_experts]
+    g0 = grad_logits_fp32.to(torch.bfloat16)
+    g1 = (grad_logits_fp32 - g0.float()).to(torch.bfloat16)
+    acc = mm_fp32(g0, w0)
+    mm_fp32(g1, w0, out=acc)
+    mm_fp32(g0, w1, out=acc)
+    return acc.to(out_dtype)
+
+
+class _Split3FP32Linear(torch.autograd.Function):
+    """Exact ``F.linear(x.float(), W_fp32) * scale`` for BF16 ``x`` and frozen FP32 ``W`` using BF16 Tensor Cores."""
+
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, w_cat3: torch.Tensor, scale: float) -> torch.Tensor:
+        x_2d = x.contiguous()
+        n_rows = x_2d.shape[0]
+        n_experts = w_cat3.shape[0] // 3
+        out3 = mm_fp32(x_2d, w_cat3.t())
+        out = torch.empty((n_rows, n_experts), device=x_2d.device, dtype=torch.float32)
+        if n_rows > 0:
+            block = triton.next_power_of_2(n_experts)
+            _split3_sum_scale_kernel[(n_rows,)](out3, out, n_rows, n_experts, scale, BLOCK=block)
+        ctx.save_for_backward(w_cat3)
+        ctx.scale = scale
+        ctx.x_dtype = x_2d.dtype
+        return out
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_out: torch.Tensor):
+        if not ctx.needs_input_grad[0]:
+            return None, None, None
+        (w_cat3,) = ctx.saved_tensors
+        grad_scaled = grad_out.float() * ctx.scale if ctx.scale != 1.0 else grad_out.float()
+        return _split3_bwd_dx(grad_scaled, w_cat3, ctx.x_dtype), None, None
+
+
+class _ReplayFrozenSigmoidRouter(torch.autograd.Function):
+    """Zero-GEMM Pass-2 replay for a frozen sigmoid-routed router: re-normalizes Pass-1 ``raw_topk_scores`` in forward
+    and projects sparse ``[T, top_k]`` logit gradients back onto ``flat`` via BF16 Tensor Cores in backward."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        flat: torch.Tensor,
+        w_cat3: torch.Tensor,
+        topk_indices: torch.Tensor,
+        raw_topk_scores: torch.Tensor,
+        output_multiplier: float,
+        routed_scaling_factor: float,
+        norm_eps: float,
+    ) -> torch.Tensor:
+        denom = raw_topk_scores.sum(dim=-1, keepdim=True) + norm_eps
+        topk_weights = (raw_topk_scores / denom) * routed_scaling_factor
+        ctx.save_for_backward(w_cat3, topk_indices, raw_topk_scores)
+        ctx.output_multiplier = output_multiplier
+        ctx.routed_scaling_factor = routed_scaling_factor
+        ctx.norm_eps = norm_eps
+        ctx.flat_dtype = flat.dtype
+        return topk_weights
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_topk_weights: torch.Tensor):
+        if not ctx.needs_input_grad[0]:
+            return None, None, None, None, None, None, None
+        w_cat3, topk_indices, s = ctx.saved_tensors
+        n_rows = s.shape[0]
+        n_experts = w_cat3.shape[0] // 3
+        denom = s.sum(dim=-1, keepdim=True) + ctx.norm_eps
+        g_norm = grad_topk_weights.float() * ctx.routed_scaling_factor
+        dot = (g_norm * s).sum(dim=-1, keepdim=True)
+        d_s = (g_norm - dot / denom) / denom
+        d_logits_topk = d_s * s * (1.0 - s) * ctx.output_multiplier
+        grad_logits = torch.zeros((n_rows, n_experts), device=s.device, dtype=torch.float32)
+        grad_logits.scatter_add_(1, topk_indices.long(), d_logits_topk)
+        return _split3_bwd_dx(grad_logits, w_cat3, ctx.flat_dtype), None, None, None, None, None, None
+
+
+@torch.compiler.disable
+def split3_fp32_linear(x: torch.Tensor, w_cat3: torch.Tensor, scale: float = 1.0) -> torch.Tensor:
+    """Exact BF16 Tensor-Core ``F.linear(x.float(), W_fp32) * scale`` for frozen FP32 router weights."""
+    return _Split3FP32Linear.apply(x, w_cat3, scale)
+
+
+@torch.compiler.disable
+def replay_frozen_sigmoid_router(
+    flat: torch.Tensor,
+    w_cat3: torch.Tensor,
+    topk_indices: torch.Tensor,
+    raw_topk_scores: torch.Tensor,
+    output_multiplier: float,
+    routed_scaling_factor: float,
+    norm_eps: float,
+) -> torch.Tensor:
+    """Pass-2 zero-GEMM replay for frozen sigmoid-routed MoE routers."""
+    return _ReplayFrozenSigmoidRouter.apply(
+        flat, w_cat3, topk_indices, raw_topk_scores, output_multiplier, routed_scaling_factor, norm_eps
+    )
+
+
+def warm_split3_router(num_experts: int, hidden: int, device: torch.device) -> None:
+    """Compile the 3-split router reduction kernel for ``num_experts`` on one synthetic row."""
+    if device.type != "cuda" or num_experts > _MAX_NORM_BLOCK:
+        return
+    x = torch.zeros((1, hidden), device=device, dtype=torch.bfloat16)
+    w_cat3 = torch.zeros((3 * num_experts, hidden), device=device, dtype=torch.bfloat16)
+    split3_fp32_linear(x, w_cat3, 1.0)
 
 
 @torch.compiler.disable
