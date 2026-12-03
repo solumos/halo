@@ -37,7 +37,7 @@ _C_UNITS: tuple[tuple[str, str], ...] = (
     ("bpe_model.c", "-O1"),
     ("bpe_tables.c", "-O1"),
     ("bpe_encode.c", "-O1"),
-    ("bpe_encode_sp.c", "-O1"),
+    ("bpe_encode_sp.c", "-O2"),
     ("bpe_batches.c", "-O1"),
     ("bpe_pack.c", "-O2"),
 )
@@ -597,11 +597,10 @@ class _FallbackPlan:
 
     has_nfc: bool
     is_sp: bool
-    can_split_added: bool
+    has_unparseable_added: bool
     non_norm_map: dict[str, int]
     non_norm_re: re.Pattern[str] | None
-    norm_added_re: re.Pattern[str] | None
-    any_added_re: re.Pattern[str] | None
+    complex_re: re.Pattern[str] | None
 
 
 def _compile_literal_union(tokens: Iterable[str]) -> re.Pattern[str] | None:
@@ -615,47 +614,46 @@ def _compile_literal_union(tokens: Iterable[str]) -> re.Pattern[str] | None:
 def _build_fallback_plan(meta: dict[str, Any], *, regex_mode: int, has_nfc: bool) -> _FallbackPlan:
     """Extract native NFC / added-token fallback resolution rules from parsed ``tokenizer.json`` metadata."""
     is_sp = regex_mode == _REGEX_SP_REPLACE_SPACE
-    has_complex_flags = False
+    has_unparseable_added = False
     non_norm_map: dict[str, int] = {}
-    norm_patterns: set[str] = set()
-    all_patterns: set[str] = set()
+    complex_patterns: set[str] = set()
 
     for entry in meta.get("added_tokens") or ():
         if not isinstance(entry, dict):
-            has_complex_flags = True
+            has_unparseable_added = True
             continue
         content = entry.get("content")
         tid = entry.get("id")
         if not isinstance(content, str) or not content or not isinstance(tid, int) or isinstance(tid, bool):
-            has_complex_flags = True
+            has_unparseable_added = True
             continue
-        all_patterns.add(content)
-        if entry.get("lstrip") or entry.get("rstrip") or entry.get("single_word"):
-            has_complex_flags = True
-        if entry.get("normalized"):
-            norm_patterns.add(content)
-            if has_nfc:
-                norm_patterns.add(unicodedata.normalize("NFC", content))
-            if is_sp:
-                sp_alt = content.replace(" ", "\u2581")
-                norm_patterns.add(sp_alt)
-                all_patterns.add(sp_alt)
-                all_patterns.add(content.replace("\u2581", " "))
+        is_complex = bool(
+            entry.get("lstrip") or entry.get("rstrip") or entry.get("single_word") or entry.get("normalized")
+        )
+        if is_complex or content in complex_patterns:
+            non_norm_map.pop(content, None)
+            complex_patterns.add(content)
+            if entry.get("normalized"):
+                if has_nfc:
+                    complex_patterns.add(unicodedata.normalize("NFC", content))
+                if is_sp:
+                    complex_patterns.add(content.replace(" ", "\u2581"))
+                    complex_patterns.add(content.replace("\u2581", " "))
         else:
             existing = non_norm_map.get(content)
             if existing is not None and existing != tid:
-                has_complex_flags = True
-            non_norm_map[content] = tid
+                non_norm_map.pop(content, None)
+                complex_patterns.add(content)
+            else:
+                non_norm_map[content] = tid
 
-    can_split_added = not has_complex_flags
     return _FallbackPlan(
         has_nfc=has_nfc,
         is_sp=is_sp,
-        can_split_added=can_split_added,
+        has_unparseable_added=has_unparseable_added,
         non_norm_map=non_norm_map,
-        non_norm_re=_compile_literal_union(non_norm_map) if can_split_added else None,
-        norm_added_re=_compile_literal_union(norm_patterns),
-        any_added_re=_compile_literal_union(all_patterns),
+        non_norm_re=_compile_literal_union(non_norm_map),
+        complex_re=_compile_literal_union(complex_patterns),
     )
 
 
@@ -1123,6 +1121,8 @@ class NativeBpeEncoder:
             return _encode_fallbacks(backend, fb_texts, num_threads=num_threads)
 
         plan = self._fallback_plan
+        if plan.has_unparseable_added:
+            return _encode_fallbacks(backend, fb_texts, num_threads=num_threads)
         # Each entry in ``items`` is either None (needs Rust) or a list of (kind, val):
         # kind=0 means gap index (val >= 0) or empty gap (val < 0); kind=1 means literal added-token ID.
         items: list[list[tuple[int, int]] | None] = [None] * len(fb_texts)
@@ -1132,38 +1132,16 @@ class NativeBpeEncoder:
 
         non_norm_re = plan.non_norm_re
         non_norm_map = plan.non_norm_map
-        norm_added_re = plan.norm_added_re
-        any_added_re = plan.any_added_re
+        complex_re = plan.complex_re
         has_nfc = plan.has_nfc
         is_sp = plan.is_sp
-        can_split_added = plan.can_split_added
 
         for idx, text in enumerate(fb_texts):
             if not text:
                 items[idx] = []
                 continue
-            if norm_added_re is not None and norm_added_re.search(text) is not None:
+            if complex_re is not None and complex_re.search(text) is not None:
                 rust_indices.append(idx)
-                continue
-
-            if not can_split_added:
-                if any_added_re is not None and any_added_re.search(text) is not None:
-                    rust_indices.append(idx)
-                    continue
-                norm = unicodedata.normalize("NFC", text) if has_nfc else text
-                check_str = norm.replace(" ", "\u2581") if is_sp else norm
-                if (norm_added_re is not None and norm_added_re.search(check_str) is not None) or (
-                    any_added_re is not None and any_added_re.search(check_str) is not None
-                ):
-                    rust_indices.append(idx)
-                    continue
-                if not norm:
-                    items[idx] = []
-                else:
-                    gidx = len(gaps)
-                    gaps.append(norm)
-                    gap_owner.append(idx)
-                    items[idx] = [(0, gidx)]
                 continue
 
             steps: list[tuple[int, int]] = []
@@ -1188,9 +1166,9 @@ class NativeBpeEncoder:
             staged_gaps: list[tuple[int, str]] = []
             for step_pos, raw_gap in raw_gaps:
                 norm_gap = unicodedata.normalize("NFC", raw_gap) if has_nfc else raw_gap
-                if norm_added_re is not None:
+                if complex_re is not None:
                     check_str = norm_gap.replace(" ", "\u2581") if is_sp else norm_gap
-                    if norm_added_re.search(check_str) is not None:
+                    if complex_re.search(check_str) is not None:
                         needs_rust = True
                         break
                 if norm_gap:

@@ -78,6 +78,7 @@ static inline size_t match_contraction(const uint8_t *s, size_t p, size_t end) {
     uint8_t c1 = tolower_ascii(s[p + 1]);
     if (c1 == 's' || c1 == 't' || c1 == 'm' || c1 == 'd') return 2;
     if (p + 2 < end) {
+        if (s[p + 1] == 0xC5u && s[p + 2] == 0xBFu) return 3; /* U+017F long s case-folds to 's' */
         uint8_t c2 = tolower_ascii(s[p + 2]);
         if ((c1 == 'r' && c2 == 'e') || (c1 == 'v' && c2 == 'e') || (c1 == 'l' && c2 == 'l')) return 3;
     }
@@ -109,10 +110,19 @@ static inline int encode_word(
         uint32_t h32 = (uint32_t)(h >> 32) | 1u;
         uint32_t slot_idx = (uint32_t)h & WORD_CACHE_MASK;
         if (__builtin_expect(cache != NULL, 1)) {
+            if (wlen <= 8u) {
+                const FastWordSlot *fsl = &cache->fast[fast_cache_index(w0, wlen)];
+                if (fsl->k0 == w0 && fsl->key_len == (uint32_t)wlen) {
+                    if (idvec_reserve(out, 1) != 0) return -1;
+                    out->data[out->len++] = fsl->val;
+                    return 0;
+                }
+            }
             for (int probe = 0; probe < 4; probe++) {
                 const WordCacheSlot *sl = &cache->slots[(slot_idx + (uint32_t)probe) & WORD_CACHE_MASK];
                 if (sl->hash32 == 0u) break;
                 if (sl->k0 == w0 && sl->k1 == w1 && sl->key_len == (uint16_t)wlen) {
+                    if (wlen <= 8u && sl->val_len == 1u) fast_cache_put(cache, w0, wlen, sl->val0);
                     return emit_cache_slot(cache, sl, out);
                 }
             }
@@ -136,7 +146,10 @@ static inline int encode_word(
         if (idvec_reserve(out, (int64_t)n) != 0) return -1;
         memcpy(out->data + out->len, syms, (size_t)n * sizeof(int32_t));
         out->len += (int64_t)n;
-        if (cache != NULL) word_cache_put_short(cache, w0, w1, h32, slot_idx, wlen, syms, n);
+        if (cache != NULL) {
+            if (wlen <= 8u && n == 1) fast_cache_put(cache, w0, wlen, syms[0]);
+            word_cache_put_short(cache, w0, w1, h32, slot_idx, wlen, syms, n);
+        }
         return 0;
     }
 
@@ -419,6 +432,34 @@ static inline size_t next_pretoken_o200k_tekken(
     return (count > 1) ? prev_q : q;
 }
 
+static inline int emit_pretoken_fast(
+    const BpeModel *m, BpeWorkerCache *cache, const uint8_t *s, size_t p, size_t q, size_t end,
+    IdVec *out, int32_t **wp_ptr
+) {
+    size_t wlen = q - p;
+    int32_t *wp = *wp_ptr;
+    if (wlen == 1u) {
+        *wp++ = m->byte_to_id[s[p]];
+        *wp_ptr = wp;
+        return 0;
+    }
+    if (__builtin_expect(wlen <= 8u && end - p >= 8u, 1)) {
+        uint64_t a;
+        memcpy(&a, s + p, 8);
+        uint64_t w0 = a & FAST_LEN_MASK[wlen];
+        const FastWordSlot *fsl = &cache->fast[fast_cache_index(w0, wlen)];
+        if (__builtin_expect(fsl->k0 == w0 && fsl->key_len == (uint32_t)wlen, 1)) {
+            *wp++ = fsl->val;
+            *wp_ptr = wp;
+            return 0;
+        }
+    }
+    out->len = (int64_t)(wp - out->data);
+    if (encode_word(m, cache, s + p, wlen, end - p, out) != 0) return -1;
+    *wp_ptr = out->data + out->len;
+    return 0;
+}
+
 static int encode_segment(
     const BpeModel *m, BpeWorkerCache *cache,
     const uint8_t *s, size_t start, size_t end, IdVec *out, int64_t stop_at_len, int has_nfc
@@ -428,6 +469,38 @@ static int encode_segment(
         return bpe_encode_segment_sp(m, cache, s, start, end, out, stop_at_len);
     }
     size_t p = start;
+    if (__builtin_expect(stop_at_len < 0 && cache != NULL, 1)) {
+        /* ByteLevel-BPE emits at most 1 token per input byte: one reserve keeps wp in a register. */
+        if (idvec_reserve(out, (int64_t)(end - start)) != 0) return -1;
+        int32_t *wp = out->data + out->len;
+        if (mode == BPE_REGEX_QWEN3) {
+            while (p < end) {
+                size_t q = next_pretoken_qwen3_llama3(s, p, end, 1, has_nfc);
+                if (emit_pretoken_fast(m, cache, s, p, q, end, out, &wp) != 0) return -1;
+                p = q;
+            }
+        } else if (mode == BPE_REGEX_LLAMA3) {
+            while (p < end) {
+                size_t q = next_pretoken_qwen3_llama3(s, p, end, 3, has_nfc);
+                if (emit_pretoken_fast(m, cache, s, p, q, end, out, &wp) != 0) return -1;
+                p = q;
+            }
+        } else if (mode == BPE_REGEX_O200K) {
+            while (p < end) {
+                size_t q = next_pretoken_o200k_tekken(s, p, end, 1, 3, has_nfc);
+                if (emit_pretoken_fast(m, cache, s, p, q, end, out, &wp) != 0) return -1;
+                p = q;
+            }
+        } else {
+            while (p < end) {
+                size_t q = next_pretoken_o200k_tekken(s, p, end, 0, 1, has_nfc);
+                if (emit_pretoken_fast(m, cache, s, p, q, end, out, &wp) != 0) return -1;
+                p = q;
+            }
+        }
+        out->len = (int64_t)(wp - out->data);
+        return 0;
+    }
     if (mode == BPE_REGEX_QWEN3) {
         while (p < end) {
             if (stop_at_len >= 0 && out->len >= stop_at_len) break;

@@ -48,7 +48,21 @@ static inline int read_varint_u32(const uint8_t *buf, size_t len, size_t *pos, u
     return 0;
 }
 
+#define PQ_OK                0
+#define PQ_ERR_IO           -1
+#define PQ_ERR_OOM          -2
+#define PQ_ERR_UNSUPPORTED  -3
+#define PQ_ERR_CORRUPT      -4
+#define PQ_ERR_OVERFLOW     -5
+
 uint32_t pq_crc32_ieee(const uint8_t *buf, size_t len);
 int pq_parse_page_header(const uint8_t *buf, size_t len, size_t *pos, ParsedPageHeader *h);
+int pq_snappy_decompress(const uint8_t *src, size_t src_len, uint8_t *dst, size_t expected_len);
+int pq_decode_def_levels_bit1(
+    const uint8_t *src, size_t src_len, int32_t num_values, uint8_t **out_bitmap, int32_t *out_null_count
+);
+int pq_decode_rle_indices(
+    const uint8_t *src, size_t src_len, int32_t num_present, int32_t dict_size, uint32_t *out_idx
+);
 
 #endif

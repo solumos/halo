@@ -705,6 +705,8 @@ def test_o200k_and_tekken_unicode_dfa_edge_cases_match_rust(family: str) -> None
         "Aあ's",
         "\u0301's",
         "a'ſ",
+        "'ſ",
+        "!\uffff",
         "🚀🎉",
         "中文テスト123",
     ]
@@ -725,6 +727,9 @@ def test_o200k_and_tekken_unicode_dfa_edge_cases_match_rust(family: str) -> None
         "A's",
         "Aあ's",
         "\u0301's",
+        "a'ſ",
+        "'ſ",
+        "!\uffff",
         "🚀🎉",
         "中文テスト",
         "123",
@@ -803,6 +808,7 @@ def test_native_fallback_resolves_nfc_and_simple_added_tokens_without_loading_ru
             "NFC decomposed: caf\u0065\u0301 A\u030a \u1100\u1161.",
             "Overlapping added: <|im_end|> vs <|im|> vs <|im_end|><|im|>!",
             "Combined: caf\u0065\u0301<|im_end|>resume\u0301<|endoftext|>tail",
+            "Long s and nonchar: a'ſ 'ſ \ufdd0 \uffff!",
             "<|im_end|>",
             "e\u0301",
         ]
@@ -860,7 +866,7 @@ def test_native_fallback_resolves_nfc_and_simple_added_tokens_without_loading_ru
 
 
 def test_native_fallback_defers_complex_added_tokens_and_unhandled_codepoints_to_rust() -> None:
-    """lstrip/rstrip/single_word/normalized=True added tokens and U+017F route to Rust and match bit-for-bit."""
+    """lstrip/rstrip/single_word/normalized=True added tokens and unassigned Cn route to Rust and match bit-for-bit."""
     rust_tok = _build_real_bpe_backend(_REGEX_BY_NAME["o200k"], nfc=True)
     rust_tok.add_tokens(
         [
@@ -874,11 +880,11 @@ def test_native_fallback_defers_complex_added_tokens_and_unhandled_codepoints_to
     enc, _ = built
     lazy = _LazyRustBackend(raw_json)
     try:
-        # Pure NFC-decomposed text without any added token still avoids Rust even when lstrip tokens exist.
-        nfc_only = ["caf\u0065\u0301 and A\u030a"]
+        # NFC, simple added tokens, U+017F, and permanent noncharacters resolve natively even when lstrip tokens exist.
+        native_only = ["caf\u0065\u0301 and <|im_end|> and a'ſ and \uffff"]
         with enc.worker_cache() as cache:
-            got_nfc = enc.encode_arrow_array(
-                pa.array(nfc_only, type=pa.string()),
+            got_native = enc.encode_arrow_array(
+                pa.array(native_only, type=pa.string()),
                 lazy,
                 cache,
                 eos_id=None,
@@ -886,14 +892,14 @@ def test_native_fallback_defers_complex_added_tokens_and_unhandled_codepoints_to
                 truncate=False,
                 max_length=128,
             ).to_pylist()
-        assert got_nfc == [rust_tok.encode(nfc_only[0], add_special_tokens=False).ids]
+        assert got_native == [rust_tok.encode(native_only[0], add_special_tokens=False).ids]
         assert lazy._backend is None
 
-        # lstrip token, normalized=True token, and U+017F must defer to Rust and match bit-for-bit.
+        # lstrip token, normalized=True token, and unassigned Cn (U+0378) must defer to Rust and match bit-for-bit.
         hard_docs = [
             "prefix   <ls> suffix",
             "before <norm> after",
-            "long s a'ſ and caf\u0065\u0301",
+            "unassigned \u0378 and caf\u0065\u0301",
         ]
         with enc.worker_cache() as cache:
             got_hard = enc.encode_arrow_array(

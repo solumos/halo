@@ -25,8 +25,11 @@
 
 #define MERGE_EMPTY_KEY UINT64_MAX
 
-/* Per-worker L2-resident word cache: 32K * 32B = 1 MiB fits in L2; <=16B keys and <=2-token vals sit inline. */
-#define WORD_CACHE_SLOTS    32768u
+/* Per-worker L1/L2-hot direct-mapped short-word cache (128 KiB) + L2 4-way word cache (512 KiB). */
+#define FAST_CACHE_BITS     13u
+#define FAST_CACHE_SLOTS    (1u << FAST_CACHE_BITS)
+#define FAST_CACHE_MASK     (FAST_CACHE_SLOTS - 1u)
+#define WORD_CACHE_SLOTS    16384u
 #define WORD_CACHE_MASK     (WORD_CACHE_SLOTS - 1u)
 #define WORD_CACHE_KEY_CAP  (512u * 1024u)
 #define WORD_CACHE_VAL_CAP  (128u * 1024u)
@@ -107,6 +110,13 @@ typedef struct {
     int32_t    num_added;
 } BpeModel;
 
+/* 16-byte direct-mapped slot (4 slots per 64B cache line) for <=8-byte single-token words. */
+typedef struct {
+    uint64_t k0;
+    uint32_t key_len;
+    int32_t  val;
+} FastWordSlot;
+
 /* 32-byte slot (2 slots per 64B cache line). For key_len <= 16, k0/k1 store the raw zero-padded key;
  * for key_len > 16, k0 stores the 64-bit hash and k1 stores key_off in key_arena.
  * For val_len <= 2, val0/val1 store token ids directly; for val_len > 2, val0 stores offset in val_arena. */
@@ -121,6 +131,7 @@ typedef struct {
 } WordCacheSlot;
 
 typedef struct {
+    FastWordSlot  *fast;
     WordCacheSlot *slots;
     uint8_t       *key_arena;
     size_t         key_used;

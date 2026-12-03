@@ -81,6 +81,29 @@ static inline int bpe_merge_stack_ids(const BpeModel *m, int32_t *syms, int n) {
     return n;
 }
 
+static const uint64_t FAST_LEN_MASK[9] = {
+    0ULL,
+    0x00000000000000FFULL,
+    0x000000000000FFFFULL,
+    0x0000000000FFFFFFULL,
+    0x00000000FFFFFFFFULL,
+    0x000000FFFFFFFFFFULL,
+    0x0000FFFFFFFFFFFFULL,
+    0x00FFFFFFFFFFFFFFULL,
+    0xFFFFFFFFFFFFFFFFULL,
+};
+
+static inline uint32_t fast_cache_index(uint64_t w0, size_t wlen) {
+    return (uint32_t)(((w0 + (uint64_t)wlen * 0xbf58476d1ce4e5b9ULL) * 0x9e3779b97f4a7c15ULL) >> (64u - FAST_CACHE_BITS));
+}
+
+static inline void fast_cache_put(BpeWorkerCache *cache, uint64_t w0, size_t wlen, int32_t val) {
+    FastWordSlot *fsl = &cache->fast[fast_cache_index(w0, wlen)];
+    fsl->k0 = w0;
+    fsl->key_len = (uint32_t)wlen;
+    fsl->val = val;
+}
+
 static inline void load_short_key16(
     const uint8_t *p, size_t len, size_t avail, uint64_t *o0, uint64_t *o1
 ) {
@@ -89,14 +112,11 @@ static inline void load_short_key16(
         memcpy(&a, p, 8);
         memcpy(&b, p + 8, 8);
         if (len <= 8u) {
-            uint64_t mask = (len == 8u) ? ~0ULL : ((1ULL << (len * 8u)) - 1ULL);
-            *o0 = a & mask;
+            *o0 = a & FAST_LEN_MASK[len];
             *o1 = 0ULL;
         } else {
-            size_t rem = len - 8u;
-            uint64_t mask = (rem == 8u) ? ~0ULL : ((1ULL << (rem * 8u)) - 1ULL);
             *o0 = a;
-            *o1 = b & mask;
+            *o1 = b & FAST_LEN_MASK[len - 8u];
         }
         return;
     }
@@ -137,7 +157,7 @@ static inline void word_cache_put_short(
     if (n > 2 && cache->val_used + (size_t)n > WORD_CACHE_VAL_CAP) {
         bpe_cache_reset(cache);
     }
-    uint32_t target = slot_idx;
+    uint32_t target = (slot_idx + (h32 & 3u)) & WORD_CACHE_MASK;
     for (int probe = 0; probe < 4; probe++) {
         uint32_t cand = (slot_idx + (uint32_t)probe) & WORD_CACHE_MASK;
         if (cache->slots[cand].hash32 == 0u) { target = cand; break; }
@@ -170,7 +190,7 @@ static inline void word_cache_put_long(
         (n > 2 && cache->val_used + (size_t)n > WORD_CACHE_VAL_CAP)) {
         bpe_cache_reset(cache);
     }
-    uint32_t target = slot_idx;
+    uint32_t target = (slot_idx + (h32 & 3u)) & WORD_CACHE_MASK;
     for (int probe = 0; probe < 4; probe++) {
         uint32_t cand = (slot_idx + (uint32_t)probe) & WORD_CACHE_MASK;
         if (cache->slots[cand].hash32 == 0u) { target = cand; break; }
