@@ -19,6 +19,30 @@ _SEG_SUM_MAX_SPLITS = 32
 _ONEHOT_GEMM_MAX_EXPERTS = 64
 # index_select reads an index of up to this many rows with a kernel of its own, and a longer one through gather's.
 _SMALL_INDEX_ROWS = 16
+# Tag attached to a zero-padded slice so DeepEP can unwrap its backing [rows, padded_hidden] buffer zero-copy.
+_PADDED_WIRE_WIDTH_ATTR = "_halo_zero_padded_width"
+_UNSET = object()
+
+
+def _mark_padded_wire_tensor(buf: torch.Tensor, hidden: int) -> torch.Tensor:
+    """Slice ``buf[:, :hidden]`` while tagging the zero-padded backing width so DeepEP can unwrap it zero-copy."""
+    view = buf[:, :hidden]
+    setattr(view, _PADDED_WIRE_WIDTH_ATTR, buf.shape[1])
+    return view
+
+
+def unwrap_padded_wire_tensor(tensor: torch.Tensor, hidden: int, padded_hidden: int) -> torch.Tensor | None:
+    """Return the contiguous ``[rows, padded_hidden]`` buffer behind ``tensor`` if it was produced with verified zeros
+    in ``[hidden:padded_hidden]``; else ``None``."""
+    if getattr(tensor, _PADDED_WIRE_WIDTH_ATTR, None) != padded_hidden:
+        return None
+    if tensor.ndim != 2 or tensor.shape[1] != hidden or tensor.storage_offset() != 0:
+        return None
+    if tensor.stride() != (padded_hidden, 1):
+        return None
+    if tensor.untyped_storage().nbytes() < tensor.shape[0] * padded_hidden * tensor.element_size():
+        return None
+    return torch.as_strided(tensor, (tensor.shape[0], padded_hidden), (padded_hidden, 1), 0)
 
 
 # ``n_rows`` and ``split_k`` change with dispatch size; see ``fused_glu._glu_fwd_kernel``.
@@ -57,28 +81,9 @@ def _segmented_sum_offs_kernel(
     tl.store(out_ptr + out_row * stride + cols, acc, mask=col_mask)
 
 
-# ``n_rows`` changes every step; see ``fused_glu._glu_fwd_kernel``.
-@triton.jit(do_not_specialize=["n_rows"])
-def _pad_last_dim_kernel(
-    src_ptr,
-    out_ptr,
-    n_rows,
-    hidden,
-    out_width,
-    src_stride,
-    BLOCK_H: tl.constexpr,
-):
-    # Copy ``[n_rows, hidden]`` into ``[n_rows, out_width]`` and zero the tail in one pass.
-    row = tl.program_id(0).to(tl.int64)
-    cols = tl.program_id(1) * BLOCK_H + tl.arange(0, BLOCK_H)
-    in_mask = cols < hidden
-    out_mask = cols < out_width
-    vals = tl.load(src_ptr + row * src_stride + cols, mask=in_mask, other=0.0)
-    tl.store(out_ptr + row * out_width + cols, vals, mask=out_mask)
-
-
-# ``n_src`` (the dispatch's sorted-row count) changes every step; see ``fused_glu._glu_fwd_kernel``.
-@triton.jit(do_not_specialize=["n_src"])
+# ``n_src`` (the dispatch's sorted-row count) and ``out_cols`` (wire padding) stay unspecialized so one binary serves
+# every dispatch size and padded width; see ``fused_glu._glu_fwd_kernel``.
+@triton.jit(do_not_specialize=["n_src", "out_cols"])
 def _gather_reduce_kernel(
     src_ptr,
     weight_ptr,
@@ -88,28 +93,31 @@ def _gather_reduce_kernel(
     out_ptr,
     n_src,
     hidden,
-    out_width,
+    out_cols,
     TOP_K: tl.constexpr,
     HAS_WEIGHT: tl.constexpr,
     HAS_BIAS: tl.constexpr,
     BLOCK_H: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
-    cols = tl.program_id(1) * BLOCK_H + tl.arange(0, BLOCK_H)
-    in_mask = cols < hidden
-    out_mask = cols < out_width
+    col_start = tl.program_id(1) * BLOCK_H
+    cols = col_start + tl.arange(0, BLOCK_H)
+    out_mask = cols < out_cols
     acc = tl.zeros((BLOCK_H,), dtype=tl.float32)
-    for k in tl.static_range(TOP_K):
-        src_row = tl.load(inv_map_ptr + row * TOP_K + k)
-        valid = src_row < n_src
-        vals = tl.load(src_ptr + src_row * hidden + cols, mask=in_mask & valid, other=0.0).to(tl.float32)
-        if HAS_BIAS:
-            eid = tl.load(eids_ptr + src_row, mask=valid, other=0).to(tl.int64)
-            vals = vals + tl.load(bias_ptr + eid * hidden + cols, mask=in_mask & valid, other=0.0).to(tl.float32)
-        if HAS_WEIGHT:
-            vals = vals * tl.load(weight_ptr + src_row, mask=valid, other=0.0).to(tl.float32)
-        acc += vals
-    tl.store(out_ptr + row * out_width + cols, acc, mask=out_mask)
+    if col_start < hidden:
+        col_mask = cols < hidden
+        for k in tl.static_range(TOP_K):
+            src_row = tl.load(inv_map_ptr + row * TOP_K + k)
+            if src_row < n_src:
+                vals = tl.load(src_ptr + src_row * hidden + cols, mask=col_mask, other=0.0).to(tl.float32)
+                if HAS_BIAS:
+                    eid = tl.load(eids_ptr + src_row).to(tl.int64)
+                    vals = vals + tl.load(bias_ptr + eid * hidden + cols, mask=col_mask, other=0.0).to(tl.float32)
+                if HAS_WEIGHT:
+                    vals = vals * tl.load(weight_ptr + src_row).to(tl.float32)
+                acc += vals
+        acc = tl.where(col_mask, acc, 0.0)
+    tl.store(out_ptr + row * out_cols + cols, acc, mask=out_mask)
 
 
 # ``weight_grad`` is a runtime branch, so the one binary the EP warm-up compiles serves both cases.
@@ -207,74 +215,43 @@ def build_inv_map(sorted_token_idx: torch.Tensor, recv_N: int, width: int) -> to
     return inv_map
 
 
-def pad_last_dim(src: torch.Tensor, out_width: int) -> torch.Tensor:
-    """Zero-pad ``src``'s last dimension to ``out_width`` in a single pass; returns ``src`` unchanged when already
-    ``out_width`` wide."""
-    hidden = src.shape[-1]
-    if out_width < hidden:
-        raise ValueError(f"pad_last_dim requires out_width ({out_width}) >= hidden ({hidden}).")
-    if out_width == hidden:
-        return src
-    if src.is_cuda:
-        if src.stride(-1) != 1:
-            src = src.contiguous()
-        rows2d = src.reshape(-1, hidden)
-        n_rows = rows2d.shape[0]
-        out = torch.empty((n_rows, out_width), device=src.device, dtype=src.dtype)
-        if n_rows > 0:
-            grid = (n_rows, triton.cdiv(out_width, _BLOCK_H))
-            _pad_last_dim_kernel[grid](rows2d, out, n_rows, hidden, out_width, rows2d.stride(0), BLOCK_H=_BLOCK_H)
-        return out.view(*src.shape[:-1], out_width)
-    out = src.new_empty((*src.shape[:-1], out_width))
-    out[..., :hidden].copy_(src)
-    out[..., hidden:].zero_()
-    return out
-
-
-def _resolve_pad_width(hidden: int, pad_to: int) -> int:
-    if pad_to == 0 or pad_to == hidden:
-        return hidden
-    if pad_to < hidden:
-        raise ValueError(f"pad_to ({pad_to}) must be 0 or >= hidden ({hidden}).")
-    return pad_to
-
-
 def _gather_reduce(
     src: torch.Tensor,
     inv_map: torch.Tensor,
     weight: torch.Tensor | None,
     *,
+    padded_hidden: int | None = None,
     bias: torch.Tensor | None = None,
     eids: torch.Tensor | None = None,
-    pad_to: int = 0,
 ) -> torch.Tensor:
-    """``out[r] = sum_k w[j] * (src[j] + bias[eids[j]])`` over ``j = inv_map[r, k] < len(src)``, zero-padded to
-    ``pad_to`` when set; ``w = 1``, ``bias = 0`` when omitted."""
+    """``out[r] = sum_k w[j] * (src[j] + bias[eids[j]])`` over ``j = inv_map[r, k] < len(src)``; ``w = 1``, ``bias = 0``
+    when omitted. When ``padded_hidden > hidden``, allocates ``[n_out, padded_hidden]``, zeroes ``[hidden:padded_hidden]``
+    in the same kernel pass, and returns the tagged ``[:, :hidden]`` view for zero-copy DeepEP wire consumption."""
     n_out, top_k = inv_map.shape
     hidden = src.shape[-1]
-    out_width = _resolve_pad_width(hidden, pad_to)
-    out = torch.empty((n_out, out_width), device=src.device, dtype=src.dtype)
+    out_cols = padded_hidden if (padded_hidden is not None and padded_hidden > hidden) else hidden
+    buf = torch.empty((n_out, out_cols), device=src.device, dtype=src.dtype)
     if n_out == 0:
-        return out
+        return _mark_padded_wire_tensor(buf, hidden) if out_cols > hidden else buf
     src = src.contiguous()
     has_bias = bias is not None
-    grid = (n_out, triton.cdiv(out_width, _BLOCK_H))
+    grid = (n_out, triton.cdiv(out_cols, _BLOCK_H))
     _gather_reduce_kernel[grid](
         src,
         weight.contiguous() if weight is not None else src,
         inv_map.contiguous(),
         bias.contiguous() if has_bias else src,
         eids.contiguous() if has_bias else inv_map,
-        out,
+        buf,
         src.shape[0],
         hidden,
-        out_width,
+        out_cols,
         TOP_K=top_k,
         HAS_WEIGHT=weight is not None,
         HAS_BIAS=has_bias,
         BLOCK_H=_BLOCK_H,
     )
-    return out
+    return _mark_padded_wire_tensor(buf, hidden) if out_cols > hidden else buf
 
 
 def padded_gather_reduce(
@@ -282,12 +259,11 @@ def padded_gather_reduce(
     inv_map: torch.Tensor,
     weight: torch.Tensor | None = None,
     *,
+    padded_hidden: int | None = None,
     bias: torch.Tensor | None = None,
     eids: torch.Tensor | None = None,
-    pad_to: int = 0,
 ) -> torch.Tensor:
     """The CPU path, and the eager baseline the kernel replaces."""
-    out_width = _resolve_pad_width(src.shape[-1], pad_to)
     if bias is not None:
         accumulate = torch.promote_types(src.dtype, torch.float32)
         src = (src.to(accumulate) + bias.index_select(0, eids).to(accumulate)).to(src.dtype)
@@ -295,8 +271,11 @@ def padded_gather_reduce(
         src = src * weight.unsqueeze(-1).to(src.dtype)
     pad = src.new_zeros(1, src.shape[1])
     out = torch.cat([src, pad], 0)[inv_map].sum(dim=1)
-    if out_width > out.shape[-1]:
-        return pad_last_dim(out, out_width)
+    hidden = src.shape[1]
+    if padded_hidden is not None and padded_hidden > hidden:
+        buf = out.new_zeros((out.shape[0], padded_hidden))
+        buf[:, :hidden].copy_(out)
+        return _mark_padded_wire_tensor(buf, hidden)
     return out
 
 
@@ -305,21 +284,20 @@ def gather_reduce_rows(
     inv_map: torch.Tensor,
     weight: torch.Tensor | None = None,
     *,
+    padded_hidden: int | None = None,
     bias: torch.Tensor | None = None,
     eids: torch.Tensor | None = None,
-    pad_to: int = 0,
 ) -> torch.Tensor:
-    """Sum each output row's ``top_k`` source rows (optionally biased, weighted and zero-padded) through ``inv_map``."""
+    """Sum each output row's ``top_k`` source rows (optionally biased and weighted) through ``inv_map``."""
     if bias is not None and eids is None:
         raise ValueError("gather_reduce_rows requires eids when bias is provided.")
     if src.is_cuda:
-        return _gather_reduce(src, inv_map, weight, bias=bias, eids=eids, pad_to=pad_to)
-    return padded_gather_reduce(src, inv_map, weight, bias=bias, eids=eids, pad_to=pad_to)
+        return _gather_reduce(src, inv_map, weight, padded_hidden=padded_hidden, bias=bias, eids=eids)
+    return padded_gather_reduce(src, inv_map, weight, padded_hidden=padded_hidden, bias=bias, eids=eids)
 
 
 class MoEGatherPermute(torch.autograd.Function):
-    """``sorted = tokens[sorted_token_idx, :hidden]`` with an atomic-free gather-reduce backward over ``inv_map``
-    that zero-pads back to ``tokens.shape[-1]`` when ``tokens`` carries DeepEP wire padding."""
+    """``sorted = tokens[sorted_token_idx]`` with an atomic-free gather-reduce backward over ``inv_map``."""
 
     @staticmethod
     def forward(
@@ -327,28 +305,26 @@ class MoEGatherPermute(torch.autograd.Function):
         tokens: torch.Tensor,
         sorted_token_idx: torch.Tensor,
         inv_map: torch.Tensor,
-        hidden: int | None = None,
+        padded_hidden: int | None | object = _UNSET,
     ):
-        src_width = tokens.shape[-1]
-        eff_hidden = src_width if hidden is None else hidden
-        if eff_hidden > src_width:
-            raise ValueError(f"MoEGatherPermute hidden ({eff_hidden}) exceeds tokens width ({src_width}).")
-        ctx.pad_to = src_width if eff_hidden < src_width else 0
         ctx.save_for_backward(inv_map)
-        src = tokens if eff_hidden == src_width else tokens[:, :eff_hidden]
-        return src.index_select(0, sorted_token_idx)
+        ctx.has_padded_arg = padded_hidden is not _UNSET
+        ctx.padded_hidden = padded_hidden if ctx.has_padded_arg else None
+        return tokens.index_select(0, sorted_token_idx)
 
     @staticmethod
     def backward(ctx, grad_sorted):
         (inv_map,) = ctx.saved_tensors
-        return gather_reduce_rows(grad_sorted, inv_map, pad_to=ctx.pad_to), None, None, None
+        grad_tokens = gather_reduce_rows(grad_sorted, inv_map, padded_hidden=ctx.padded_hidden)
+        if ctx.has_padded_arg:
+            return grad_tokens, None, None, None
+        return grad_tokens, None, None
 
 
 class MoEWeightedUnpermute(torch.autograd.Function):
-    """``out[r] = sum_k w[j] * (expert_out[j] + bias[eids[j]])`` for ``j = inv_map[r, k]``, optionally zero-padded
-    to ``pad_to`` so DeepEP combine reads the result without a pad copy. Numerically the eager
-    ``(expert_out + bias[eids]) * w`` then padded gather-sum, without materializing the bias-added rows or intermediate
-    bf16 rounding. ``expert_out`` is saved only when ``weights`` needs a gradient, the one gradient that reads it."""
+    """``out[r] = sum_k w[j] * (expert_out[j] + bias[eids[j]])`` for ``j = inv_map[r, k]``, optionally emitting a
+    tagged zero-padded backing buffer so DeepEP combine reads it zero-copy. ``expert_out`` is saved only when
+    ``weights`` needs a gradient, the one gradient that reads it."""
 
     @staticmethod
     def forward(
@@ -357,31 +333,41 @@ class MoEWeightedUnpermute(torch.autograd.Function):
         weights,
         sorted_token_idx,
         inv_map,
-        bias: torch.Tensor | None = None,
-        eids: torch.Tensor | None = None,
-        offs: torch.Tensor | None = None,
-        pad_to: int = 0,
+        padded_hidden: int | None | object = _UNSET,
+        bias: torch.Tensor | None | object = _UNSET,
+        eids: torch.Tensor | None | object = _UNSET,
+        offs: torch.Tensor | None | object = _UNSET,
     ):
-        if bias is not None and (eids is None or offs is None):
+        has_padded_arg = padded_hidden is not _UNSET
+        has_bias_args = bias is not _UNSET
+        eff_padded = padded_hidden if has_padded_arg else None
+        eff_bias = bias if has_bias_args else None
+        eff_eids = eids if eids is not _UNSET else None
+        eff_offs = offs if offs is not _UNSET else None
+        if eff_bias is not None and (eff_eids is None or eff_offs is None):
             raise ValueError("MoEWeightedUnpermute requires eids and offs when bias is provided.")
         # The backward kernel indexes both by row with unit strides.
         expert_out, weights = expert_out.contiguous(), weights.contiguous()
-        bias = bias.contiguous() if bias is not None else None
-        eids = eids.contiguous() if eids is not None else None
+        eff_bias = eff_bias.contiguous() if eff_bias is not None else None
+        eff_eids = eff_eids.contiguous() if eff_eids is not None else None
         ctx.hidden = expert_out.shape[-1]
         ctx.weight_grad = ctx.needs_input_grad[1]
-        ctx.has_bias = bias is not None
-        ctx.bias_grad = ctx.has_bias and ctx.needs_input_grad[4]
-        ctx.bias_dtype = bias.dtype if bias is not None else expert_out.dtype
+        ctx.has_padded_arg = has_padded_arg
+        ctx.has_bias_args = has_bias_args
+        ctx.has_bias = eff_bias is not None
+        ctx.bias_grad = ctx.has_bias and ctx.needs_input_grad[5]
+        ctx.bias_dtype = eff_bias.dtype if eff_bias is not None else expert_out.dtype
         ctx.save_for_backward(
             expert_out if ctx.weight_grad else None,
             weights,
             sorted_token_idx.contiguous(),
-            bias if (ctx.has_bias and ctx.weight_grad) else None,
-            eids if (ctx.has_bias and (ctx.weight_grad or ctx.bias_grad)) else None,
-            offs if ctx.bias_grad else None,
+            eff_bias if (ctx.has_bias and ctx.weight_grad) else None,
+            eff_eids if (ctx.has_bias and (ctx.weight_grad or ctx.bias_grad)) else None,
+            eff_offs if ctx.bias_grad else None,
         )
-        return gather_reduce_rows(expert_out, inv_map, weights, bias=bias, eids=eids, pad_to=pad_to)
+        return gather_reduce_rows(
+            expert_out, inv_map, weights, padded_hidden=eff_padded, bias=eff_bias, eids=eff_eids
+        )
 
     @staticmethod
     def backward(ctx, grad_out):
@@ -398,10 +384,16 @@ class MoEWeightedUnpermute(torch.autograd.Function):
                 if ctx.has_bias:
                     y = y + bias.index_select(0, eids).to(accumulate)
                 grad_weights = (gathered.to(accumulate) * y).sum(-1).to(weights.dtype)
-            grad_bias = (
-                sum_by_expert_offs(grad_expert, offs, eids=eids, out_dtype=ctx.bias_dtype) if ctx.bias_grad else None
-            )
-            return grad_expert, grad_weights, None, None, grad_bias, None, None, None
+            if ctx.has_bias_args:
+                grad_bias = (
+                    sum_by_expert_offs(grad_expert, offs, eids=eids, out_dtype=ctx.bias_dtype)
+                    if ctx.bias_grad
+                    else None
+                )
+                return grad_expert, grad_weights, None, None, None, grad_bias, None, None
+            if ctx.has_padded_arg:
+                return grad_expert, grad_weights, None, None, None
+            return grad_expert, grad_weights, None, None
         # Autograd casts the incoming gradient to the forward output's dtype, which is expert_out's.
         n_sorted = sorted_token_idx.shape[0]
         # Under EP the gradient arrives either as a row-strided view or full wire-padded buffer, read in place.
@@ -427,19 +419,15 @@ class MoEWeightedUnpermute(torch.autograd.Function):
                 HAS_BIAS=has_bias_bwd,
                 BLOCK_H=_BLOCK_H,
             )
-        grad_bias = (
-            sum_by_expert_offs(grad_expert, offs, eids=eids, out_dtype=ctx.bias_dtype) if ctx.bias_grad else None
-        )
-        return (
-            grad_expert,
-            grad_weights.to(weights.dtype) if ctx.weight_grad else None,
-            None,
-            None,
-            grad_bias,
-            None,
-            None,
-            None,
-        )
+        grad_w = grad_weights.to(weights.dtype) if ctx.weight_grad else None
+        if ctx.has_bias_args:
+            grad_bias = (
+                sum_by_expert_offs(grad_expert, offs, eids=eids, out_dtype=ctx.bias_dtype) if ctx.bias_grad else None
+            )
+            return grad_expert, grad_w, None, None, None, grad_bias, None, None
+        if ctx.has_padded_arg:
+            return grad_expert, grad_w, None, None, None
+        return grad_expert, grad_w, None, None
 
 
 class MoEExpertBiasGather(torch.autograd.Function):
@@ -467,22 +455,25 @@ def warm_permute_kernels(
     top_k: int,
     device: torch.device,
     dtype: torch.dtype,
+    padded_hidden: int | None = None,
     *,
     num_experts: int = 0,
     with_bias: bool = False,
-    pad_to: int = 0,
 ) -> None:
     """Call with grad enabled. The operands are zeros, drawn from no generator, so a call inside a recompute region
     leaves the RNG where the recompute expects it; the kernels compile on shape and dtype alone."""
     sorted_token_idx = torch.arange(num_tokens, device=device).repeat_interleave(top_k)
     inv_map = build_inv_map(sorted_token_idx, num_tokens, top_k)
     n_sorted = sorted_token_idx.numel()
-    wire_width = _resolve_pad_width(hidden, pad_to)
-    tokens = torch.zeros((num_tokens, wire_width), device=device, dtype=dtype, requires_grad=True)
+    tokens = torch.zeros((num_tokens, hidden), device=device, dtype=dtype, requires_grad=True)
     expert_out = torch.zeros((n_sorted, hidden), device=device, dtype=dtype, requires_grad=True)
     weights = torch.zeros((n_sorted,), device=device, dtype=dtype, requires_grad=True)
-    permuted = MoEGatherPermute.apply(tokens, sorted_token_idx, inv_map, hidden if wire_width > hidden else None)
-    unpermuted = MoEWeightedUnpermute.apply(expert_out, weights, sorted_token_idx, inv_map, None, None, None, pad_to)
+    if padded_hidden is not None and padded_hidden > hidden:
+        permuted = MoEGatherPermute.apply(tokens, sorted_token_idx, inv_map, padded_hidden)
+        unpermuted = MoEWeightedUnpermute.apply(expert_out, weights, sorted_token_idx, inv_map, padded_hidden)
+    else:
+        permuted = MoEGatherPermute.apply(tokens, sorted_token_idx, inv_map)
+        unpermuted = MoEWeightedUnpermute.apply(expert_out, weights, sorted_token_idx, inv_map)
     torch.autograd.grad(permuted.sum() + unpermuted.sum(), (tokens, expert_out, weights))
     if with_bias:
         experts = max(num_experts, 1)
@@ -490,11 +481,9 @@ def warm_permute_kernels(
         eids = torch.zeros((n_sorted,), device=device, dtype=torch.long)
         offs = torch.full((experts,), n_sorted, device=device, dtype=torch.int32)
         unpermuted_biased = MoEWeightedUnpermute.apply(
-            expert_out, weights, sorted_token_idx, inv_map, bias, eids, offs, pad_to
+            expert_out, weights, sorted_token_idx, inv_map, padded_hidden, bias, eids, offs
         )
         torch.autograd.grad(unpermuted_biased.sum(), (expert_out, weights, bias))
-    if wire_width > hidden:
-        pad_last_dim(torch.zeros((num_tokens, hidden), device=device, dtype=dtype), wire_width)
     _warm_index_select(hidden, device, dtype)
 
 

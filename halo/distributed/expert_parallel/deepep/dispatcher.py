@@ -52,7 +52,7 @@ def _release_uninitialized_memory_fill() -> None:
 def _dispatch_backward(ctx, grad_recv_x: torch.Tensor, grad_recv_topk_weights) -> tuple[torch.Tensor, torch.Tensor]:
     """The gradient of a dispatch: a combine over the layout cached on ``ctx.handle``."""
     grad_x, grad_topk_weights = ctx.dispatcher.backend.dispatch_backward(
-        grad_recv_x.contiguous(), grad_recv_topk_weights, ctx.handle
+        grad_recv_x, grad_recv_topk_weights, ctx.handle
     )
     if grad_x.dtype != ctx.input_dtype:
         grad_x = grad_x.to(ctx.input_dtype)
@@ -95,9 +95,7 @@ class DeepEPCombineFunction(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, x: torch.Tensor, topk_weights: torch.Tensor, handle: object, dispatcher):
-        x = x.contiguous()
-        topk_weights = topk_weights.to(dtype=torch.float32).contiguous()
-        combined_x = dispatcher.backend.combine_forward(x, topk_weights, handle)
+        combined_x = dispatcher.backend.combine_forward(x, None, handle)
         ctx.dispatcher = dispatcher
         ctx.handle = handle
         ctx.input_dtype = x.dtype
@@ -179,13 +177,9 @@ class DeepEPDispatcher:
         self.backend = build_ep_backend(self, ep_config.ep_buffer_backend)
 
     @property
-    def wire_hidden(self) -> int:
-        """Feature width on the transport wire (equals ``hidden_dim`` in no-op or legacy mode)."""
-        return self.backend.wire_hidden if self.backend is not None else self.hidden_dim
-
-    def set_padded_wire(self, enabled: bool) -> None:
-        if self.backend is not None:
-            self.backend.set_padded_wire(enabled)
+    def wire_hidden_dim(self) -> int:
+        """Feature width carried on the transport wire (padded on the elastic backend, else ``hidden_dim``)."""
+        return self.backend.wire_hidden_dim if self.backend is not None else self.hidden_dim
 
     def dispatch(self, x: torch.Tensor, topk_idx: torch.Tensor, topk_weights: torch.Tensor, *, owner: nn.Module):
         """Dispatch tokens to their experts' ranks →

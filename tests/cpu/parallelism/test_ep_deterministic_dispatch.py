@@ -87,7 +87,22 @@ def test_outside_the_mode_the_default_buffer_is_built_and_the_fill_left_alone():
     fill = torch.utils.deterministic.fill_uninitialized_memory
     _DispatcherShell(backends_mod._ElasticBackend).ensure_buffer()
     assert [kwargs["deterministic"] for kwargs in _RecordingBuffer.built] == [False]
+    assert [kwargs["prefer_overlap_with_compute"] for kwargs in _RecordingBuffer.built] == [False]
     assert torch.utils.deterministic.fill_uninitialized_memory is fill
+
+
+def test_prefer_overlap_with_compute_is_kept_for_cross_domain_and_shared_overlap(monkeypatch):
+    """Only intra-node synchronous EP disables ``prefer_overlap_with_compute``; cross-domain (Gin/RDMA) and
+    ``HALO_EP_SHARED_OVERLAP=1`` keep compute overlap enabled."""
+    cross_domain = _DispatcherShell(backends_mod._ElasticBackend)
+    cross_domain.spans_domains = True
+    cross_domain.ensure_buffer()
+
+    monkeypatch.setenv("HALO_EP_SHARED_OVERLAP", "1")
+    shared_overlap = _DispatcherShell(backends_mod._ElasticBackend)
+    shared_overlap.ensure_buffer()
+
+    assert [kwargs["prefer_overlap_with_compute"] for kwargs in _RecordingBuffer.built] == [True, True]
 
 
 @pytest.mark.parametrize(
