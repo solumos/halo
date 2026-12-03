@@ -11,10 +11,16 @@ import torch
 import torch.nn as nn
 from fla.modules import FusedRMSNormGated
 from liger_kernel.transformers import LigerRMSNorm
+from liger_kernel.transformers import rms_norm as liger_rms_norm_mod
 from liger_kernel.transformers.rope import liger_rotary_pos_emb
 
 from halo.kernels.fused_glu import resolve_fused_glu_mul
-from halo.kernels.rms_norm import llama_rms_norm, supports_triton_llama_rms_norm
+from halo.kernels.rms_norm import (
+    fused_rms_norm,
+    is_narrow_rms_norm,
+    supports_fused_rms_norm,
+    uses_triton_llama_rms_norm,
+)
 from halo.model_loading.liger.cross_entropy import build_lce_forward, build_wrapper_lce_forward
 from halo.model_loading.liger.family_specs import WRAPPER_CAUSAL_LM_HEADS, LigerFamilySpec
 from halo.models.gradient_checkpointing import patch_layer_forward
@@ -79,18 +85,64 @@ def _norm_epsilon(module: nn.Module) -> float:
     return eps
 
 
+# Captured before any patch so the fallback below cannot recurse.
+_UPSTREAM_LIGER_RMS_NORM_FN = liger_rms_norm_mod.LigerRMSNormFunction
+
+
+class _FusedLigerRMSNormDispatch:
+    """Drop-in ``LigerRMSNormFunction`` routing plain CUDA calls (``offset=0``/``1`` llama/gemma) through our faster
+    1-D/2-D single-pass Triton RMSNorm or ``F.rms_norm``, leaving ``LigerRMSNorm.forward`` intact."""
+
+    @staticmethod
+    def apply(
+        hidden_states: torch.Tensor,
+        weight: torch.Tensor,
+        eps: float,
+        offset: float = 0.0,
+        casting_mode: str = "llama",
+        in_place: bool = True,
+        row_mode=None,
+    ) -> torch.Tensor:
+        if (
+            row_mode is None
+            and casting_mode in ("llama", "gemma")
+            and offset in (0.0, 1.0)
+            and supports_fused_rms_norm(hidden_states, weight)
+        ):
+            if (
+                casting_mode == "gemma"
+                and offset == 0.0
+                and weight.dtype == hidden_states.dtype
+                and not is_narrow_rms_norm(hidden_states)
+            ):
+                return torch.nn.functional.rms_norm(hidden_states, (hidden_states.shape[-1],), weight, eps)
+            return fused_rms_norm(hidden_states, weight, eps, casting_mode=casting_mode, offset=offset)
+        return _UPSTREAM_LIGER_RMS_NORM_FN.apply(hidden_states, weight, eps, offset, casting_mode, in_place, row_mode)
+
+
+def patch_liger_rms_norm() -> None:
+    """Route ``LigerRMSNorm.forward`` through :class:`_FusedLigerRMSNormDispatch` while keeping
+    ``LigerRMSNorm.forward`` identity intact. Idempotent."""
+    liger_rms_norm_mod.LigerRMSNormFunction = _FusedLigerRMSNormDispatch
+
+
 def native_rms_norm_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-    """``x * rsqrt(mean(x²) + eps) * w`` through torch's fused kernel. Gemma mode multiplies the weight inside it in
-    fp32; llama mode casts the normalized activations back first and multiplies in the activation dtype."""
+    """``x * rsqrt(mean(x²) + eps) * w`` through torch's fused kernel (same-dtype wide gemma / weightless) or our
+    single-pass Triton kernel (llama mode, mixed-dtype gemma, and narrow multi-row gemma QK-norms)."""
     weight = self.weight if getattr(self, "with_scale", True) else None
     shape, eps = (hidden_states.shape[-1],), _norm_epsilon(self)
     if self.native_rms_casting_mode == "llama":
-        if supports_triton_llama_rms_norm(hidden_states, weight):
-            return llama_rms_norm(hidden_states, weight, eps)
+        if weight is not None and uses_triton_llama_rms_norm() and supports_fused_rms_norm(hidden_states, weight):
+            return fused_rms_norm(hidden_states, weight, eps, casting_mode="llama")
         normed = torch.nn.functional.rms_norm(hidden_states, shape, None, eps)
         return normed if weight is None else weight * normed
-    if weight is not None and weight.dtype != hidden_states.dtype:
-        return torch.nn.functional.rms_norm(hidden_states.float(), shape, weight.float(), eps).type_as(hidden_states)
+    if weight is not None and (weight.dtype != hidden_states.dtype or is_narrow_rms_norm(hidden_states)):
+        if supports_fused_rms_norm(hidden_states, weight):
+            return fused_rms_norm(hidden_states, weight, eps, casting_mode="gemma")
+        if weight.dtype != hidden_states.dtype:
+            return torch.nn.functional.rms_norm(hidden_states.float(), shape, weight.float(), eps).type_as(
+                hidden_states
+            )
     return torch.nn.functional.rms_norm(hidden_states, shape, weight, eps)
 
 

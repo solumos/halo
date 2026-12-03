@@ -1,8 +1,9 @@
-"""Single-pass Triton Llama-mode RMSNorm and fused residual-add RMSNorm kernels. Forward and backward use fixed
-grids of persistent programs (loading the weight once per program, with atomic-free partial-sum reduction in
-backward), so runs stay deterministic and one compile per ``(act_dtype, weight_dtype, BLOCK_H)`` serves every shape."""
+"""Single-pass Triton RMSNorm supporting llama and gemma casting modes, mixed bf16/fp32 weights, narrow 2-D
+QK-norms, and fused residual-add Llama-mode RMSNorm without materializing extra normalized buffers for backward."""
 
 from __future__ import annotations
+
+import functools
 
 import torch
 import triton
@@ -11,13 +12,13 @@ from torch.autograd.function import once_differentiable
 
 from halo.env import env_flag
 
-_SUPPORTED_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
-_MAX_HIDDEN_SIZE = 8192
-_FWD_MAX_PROGRAMS = 512
-_BWD_MAX_PROGRAMS = 256
-_DW_REDUCE_BLOCK_C = 256
-# Below ~48 MiB (L2-resident short sequences or low-rank MLA norms), Triton dispatch exceeds C++ F.rms_norm.
-_MIN_TRITON_BYTES = 48 * 1024 * 1024
+_MAX_FUSED_HIDDEN = 8192
+_NARROW_256_MAX = 256
+_NARROW_512_MAX = 512
+_NARROW_256_BLOCK_M = 16
+_NARROW_512_BLOCK_M = 8
+_NARROW_MIN_ROWS = 4096
+_TRITON_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 
 
 def uses_triton_llama_rms_norm() -> bool:
@@ -25,83 +26,78 @@ def uses_triton_llama_rms_norm() -> bool:
     return env_flag("HALO_TRITON_LLAMA_RMS_NORM", True)
 
 
-def _num_warps(block_h: int) -> int:
-    if block_h <= 256:
-        return 2
-    if block_h <= 1024:
-        return 4
-    return 8
+@triton.jit
+def _rms_norm_fwd_1d_kernel(
+    x_ptr,
+    w_ptr,
+    y_ptr,
+    rstd_ptr,
+    x_row_stride,
+    hidden,
+    eps,
+    BLOCK_H: tl.constexpr,
+    LLAMA_CAST: tl.constexpr,
+    OFFSET_ONE: tl.constexpr,
+):
+    """Single-row forward for hidden norms (``H > 512``)."""
+    row = tl.program_id(0).to(tl.int64)
+    cols = tl.arange(0, BLOCK_H)
+    mask = cols < hidden
+    x_raw = tl.load(x_ptr + row * x_row_stride + cols, mask=mask, other=0.0)
+    x = x_raw.to(tl.float32)
+    rstd = tl.math.rsqrt(tl.sum(x * x, axis=0) / hidden + eps)
+    tl.store(rstd_ptr + row, rstd)
+    normed = x * rstd
+    w = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+    if OFFSET_ONE:
+        w = w + 1.0
+    if LLAMA_CAST:
+        normed_cast = normed.to(x_raw.dtype)
+        y = (normed_cast.to(tl.float32) * w).to(y_ptr.dtype.element_ty)
+    else:
+        y = (normed * w).to(x_raw.dtype)
+    tl.store(y_ptr + row * hidden + cols, y, mask=mask)
 
 
-def _is_plain_tensor(tensor: torch.Tensor) -> bool:
-    return type(tensor.data) is torch.Tensor and not hasattr(tensor, "_local_tensor")
-
-
-def _as_strided_2d(x: torch.Tensor) -> tuple[torch.Tensor, int] | None:
-    """View ``x`` as ``(n_rows, hidden_size)`` with uniform row stride without copying when possible; else ``None``."""
-    if x.ndim == 0 or x.stride(-1) != 1:
-        return None
-    hidden = x.shape[-1]
-    if x.ndim == 1:
-        return x.view(1, hidden), hidden
-    if x.ndim == 2:
-        return x, x.stride(0)
-    row_stride = x.stride(-2)
-    expected = row_stride
-    for dim in range(x.ndim - 2, 0, -1):
-        expected *= x.shape[dim]
-        if x.stride(dim - 1) != expected:
-            return None
-    return x.as_strided((x.numel() // hidden, hidden), (row_stride, 1)), row_stride
-
-
-def supports_triton_llama_rms_norm(x: torch.Tensor, weight: torch.Tensor | None) -> bool:
-    """Whether ``(x, weight)`` can run on the single-pass Triton Llama-mode RMSNorm kernel."""
-    if not uses_triton_llama_rms_norm() or weight is None:
-        return False
-    if not x.is_cuda or x.numel() == 0 or not _is_plain_tensor(x) or not _is_plain_tensor(weight):
-        return False
-    if x.dtype not in _SUPPORTED_DTYPES or weight.dtype not in _SUPPORTED_DTYPES:
-        return False
-    if not weight.is_contiguous() or weight.ndim != 1 or x.shape[-1] != weight.shape[0]:
-        return False
-    if x.numel() * x.element_size() < _MIN_TRITON_BYTES:
-        return False
-    return 0 < x.shape[-1] <= _MAX_HIDDEN_SIZE and _as_strided_2d(x) is not None
-
-
-@triton.jit(do_not_specialize=["n_rows", "n_programs", "x_row_stride"])
-def _llama_rms_norm_fwd_kernel(
+@triton.jit
+def _rms_norm_fwd_2d_kernel(
     x_ptr,
     w_ptr,
     y_ptr,
     rstd_ptr,
     n_rows,
-    n_programs,
     x_row_stride,
-    hidden_size,
+    hidden,
     eps,
+    BLOCK_M: tl.constexpr,
     BLOCK_H: tl.constexpr,
+    LLAMA_CAST: tl.constexpr,
+    OFFSET_ONE: tl.constexpr,
 ):
-    pid = tl.program_id(0)
-    zero64 = tl.zeros((), dtype=tl.int64)
+    """Multi-row forward for narrow QK-norms (``H <= 512``)."""
+    pid = tl.program_id(0).to(tl.int64)
+    rows = pid * BLOCK_M + tl.arange(0, BLOCK_M)
+    row_mask = rows < n_rows
     cols = tl.arange(0, BLOCK_H)
-    mask = cols < hidden_size
-    x_dtype = x_ptr.dtype.element_ty
-    y_dtype = y_ptr.dtype.element_ty
-    inv_h = 1.0 / hidden_size
+    col_mask = cols < hidden
+    mask = row_mask[:, None] & col_mask[None, :]
+    x_raw = tl.load(x_ptr + rows[:, None] * x_row_stride + cols[None, :], mask=mask, other=0.0)
+    x = x_raw.to(tl.float32)
+    rstd = tl.math.rsqrt(tl.sum(x * x, axis=1) / hidden + eps)
+    tl.store(rstd_ptr + rows, rstd, mask=row_mask)
+    normed = x * rstd[:, None]
+    w = tl.load(w_ptr + cols, mask=col_mask, other=0.0).to(tl.float32)
+    if OFFSET_ONE:
+        w = w + 1.0
+    if LLAMA_CAST:
+        normed_cast = normed.to(x_raw.dtype)
+        y = (normed_cast.to(tl.float32) * w[None, :]).to(y_ptr.dtype.element_ty)
+    else:
+        y = (normed * w[None, :]).to(x_raw.dtype)
+    tl.store(y_ptr + rows[:, None] * hidden + cols[None, :], y, mask=mask)
 
-    w = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
-    for row in range(pid, n_rows, n_programs):
-        row64 = row + zero64
-        x = tl.load(x_ptr + row64 * x_row_stride + cols, mask=mask, other=0.0).to(tl.float32)
-        rstd = tl.math.rsqrt(tl.sum(x * x, axis=0) * inv_h + eps)
-        tl.store(rstd_ptr + row64, rstd)
-        normed = (x * rstd).to(x_dtype).to(tl.float32)
-        tl.store(y_ptr + row64 * hidden_size + cols, (normed * w).to(y_dtype), mask=mask)
 
-
-@triton.jit(do_not_specialize=["n_rows", "n_programs"])
+@triton.jit
 def _residual_add_llama_rms_norm_fwd_kernel(
     res_ptr,
     delta_ptr,
@@ -109,198 +105,317 @@ def _residual_add_llama_rms_norm_fwd_kernel(
     res_out_ptr,
     norm_out_ptr,
     rstd_ptr,
-    n_rows,
-    n_programs,
-    hidden_size,
+    hidden,
     eps,
     BLOCK_H: tl.constexpr,
 ):
-    pid = tl.program_id(0)
-    zero64 = tl.zeros((), dtype=tl.int64)
+    """Single-row fused ``res_out = res + delta`` and Llama-mode RMSNorm of ``res_out``."""
+    row = tl.program_id(0).to(tl.int64)
     cols = tl.arange(0, BLOCK_H)
-    mask = cols < hidden_size
+    mask = cols < hidden
+    off = row * hidden + cols
     x_dtype = res_out_ptr.dtype.element_ty
     y_dtype = norm_out_ptr.dtype.element_ty
-    inv_h = 1.0 / hidden_size
-
+    r = tl.load(res_ptr + off, mask=mask, other=0.0).to(tl.float32)
+    d = tl.load(delta_ptr + off, mask=mask, other=0.0).to(tl.float32)
+    res_val = (r + d).to(x_dtype)
+    tl.store(res_out_ptr + off, res_val, mask=mask)
+    x = res_val.to(tl.float32)
+    rstd = tl.math.rsqrt(tl.sum(x * x, axis=0) / hidden + eps)
+    tl.store(rstd_ptr + row, rstd)
     w = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
-    for row in range(pid, n_rows, n_programs):
-        row64 = row + zero64
-        off = row64 * hidden_size + cols
-        r = tl.load(res_ptr + off, mask=mask, other=0.0).to(tl.float32)
-        d = tl.load(delta_ptr + off, mask=mask, other=0.0).to(tl.float32)
-        res_val = (r + d).to(x_dtype)
-        tl.store(res_out_ptr + off, res_val, mask=mask)
-
-        x = res_val.to(tl.float32)
-        rstd = tl.math.rsqrt(tl.sum(x * x, axis=0) * inv_h + eps)
-        tl.store(rstd_ptr + row64, rstd)
-        normed = (x * rstd).to(x_dtype).to(tl.float32)
-        tl.store(norm_out_ptr + off, (normed * w).to(y_dtype), mask=mask)
+    normed = (x * rstd).to(x_dtype).to(tl.float32)
+    tl.store(norm_out_ptr + off, (normed * w).to(y_dtype), mask=mask)
 
 
-@triton.jit(do_not_specialize=["n_rows", "n_programs", "x_row_stride"])
-def _llama_rms_norm_bwd_kernel(
+@triton.jit
+def _rms_norm_bwd_1d_kernel(
+    dy_ptr,
+    dres_ptr,
     x_ptr,
     w_ptr,
     rstd_ptr,
-    dy_ptr,
-    dres_ptr,
     dx_ptr,
-    dw_partial_ptr,
+    dw_part_ptr,
     n_rows,
-    n_programs,
+    dy_row_stride,
+    dres_row_stride,
     x_row_stride,
-    hidden_size,
-    HAS_D_RES: tl.constexpr,
-    COMPUTE_DW: tl.constexpr,
+    hidden,
+    rows_per_cta,
     BLOCK_H: tl.constexpr,
+    LLAMA_CAST: tl.constexpr,
+    OFFSET_ONE: tl.constexpr,
+    HAS_D_RES: tl.constexpr,
+    COMPUTE_DX: tl.constexpr,
+    COMPUTE_DW: tl.constexpr,
 ):
-    pid = tl.program_id(0)
-    pid64 = pid.to(tl.int64)
-    zero64 = tl.zeros((), dtype=tl.int64)
-    cols = tl.arange(0, BLOCK_H)
-    mask = cols < hidden_size
-    x_dtype = x_ptr.dtype.element_ty
-
-    w = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
-    if COMPUTE_DW:
-        dw_acc = tl.zeros((BLOCK_H,), dtype=tl.float32)
-
-    inv_h = 1.0 / hidden_size
-    for row in range(pid, n_rows, n_programs):
-        row64 = row + zero64
-        rstd = tl.load(rstd_ptr + row64)
-        x = tl.load(x_ptr + row64 * x_row_stride + cols, mask=mask, other=0.0).to(tl.float32)
-        dy = tl.load(dy_ptr + row64 * hidden_size + cols, mask=mask, other=0.0).to(tl.float32)
-        if COMPUTE_DW:
-            normed = (x * rstd).to(x_dtype).to(tl.float32)
-            dw_acc += dy * normed
-        m = dy * w
-        c = tl.sum(m * x, axis=0) * (rstd * rstd * inv_h)
-        dx = ((m - x * c) * rstd).to(x_dtype)
-        if HAS_D_RES:
-            dres = tl.load(dres_ptr + row64 * hidden_size + cols, mask=mask, other=0.0).to(tl.float32)
-            dx = (dx.to(tl.float32) + dres).to(x_dtype)
-        tl.store(dx_ptr + row64 * hidden_size + cols, dx, mask=mask)
-
-    if COMPUTE_DW:
-        tl.store(dw_partial_ptr + pid64 * hidden_size + cols, dw_acc, mask=mask)
-
-
-@triton.jit(do_not_specialize=["n_partials", "hidden_size"])
-def _sum_dw_partial_kernel(
-    dw_partial_ptr,
-    dw_out_ptr,
-    n_partials,
-    hidden_size,
-    BLOCK_C: tl.constexpr,
-):
+    """Persistent-CTA 1-D backward for hidden norms (``H > 512``) and fused residual-add RMSNorm."""
     pid = tl.program_id(0).to(tl.int64)
-    cols = pid * BLOCK_C + tl.arange(0, BLOCK_C)
-    mask = cols < hidden_size
-    acc = tl.zeros((BLOCK_C,), dtype=tl.float32)
-    for p in range(0, n_partials):
-        acc += tl.load(dw_partial_ptr + p * hidden_size + cols, mask=mask, other=0.0)
-    tl.store(dw_out_ptr + cols, acc.to(dw_out_ptr.dtype.element_ty), mask=mask)
+    cols = tl.arange(0, BLOCK_H)
+    col_mask = cols < hidden
+    w = tl.load(w_ptr + cols, mask=col_mask, other=0.0).to(tl.float32)
+    if OFFSET_ONE:
+        w = w + 1.0
+    dw_acc = tl.zeros([BLOCK_H], dtype=tl.float32)
+    start_row = pid * rows_per_cta
+    end_row = tl.minimum(start_row + rows_per_cta, n_rows)
+    for row in range(start_row, end_row):
+        x_raw = tl.load(x_ptr + row * x_row_stride + cols, mask=col_mask, other=0.0)
+        dy_raw = tl.load(dy_ptr + row * dy_row_stride + cols, mask=col_mask, other=0.0)
+        rstd = tl.load(rstd_ptr + row)
+        x = x_raw.to(tl.float32)
+        dy = dy_raw.to(tl.float32)
+        if COMPUTE_DW:
+            normed = (x * rstd).to(x_raw.dtype).to(tl.float32) if LLAMA_CAST else (x * rstd)
+            dw_acc += dy * normed
+        if COMPUTE_DX:
+            m = dy * w
+            dot = tl.sum(m * x, axis=0)
+            dx = (rstd * (m - x * (rstd * rstd * dot / hidden))).to(x_raw.dtype)
+            if HAS_D_RES:
+                dres = tl.load(dres_ptr + row * dres_row_stride + cols, mask=col_mask, other=0.0).to(tl.float32)
+                dx = (dx.to(tl.float32) + dres).to(x_raw.dtype)
+            tl.store(dx_ptr + row * hidden + cols, dx, mask=col_mask)
+    if COMPUTE_DW:
+        tl.store(dw_part_ptr + pid * hidden + cols, dw_acc, mask=col_mask)
 
 
-def _run_backward(
-    x_2d: torch.Tensor,
-    x_row_stride: int,
-    weight: torch.Tensor,
-    rstd: torch.Tensor,
-    grad_out: torch.Tensor,
-    grad_res: torch.Tensor | None,
-    need_dw: bool,
-) -> tuple[torch.Tensor, torch.Tensor | None]:
-    n_rows, hidden = x_2d.shape
-    dy_2d = grad_out.contiguous().view(n_rows, hidden)
-    dres_2d = grad_res.contiguous().view(n_rows, hidden) if grad_res is not None else dy_2d
-    dx_2d = torch.empty((n_rows, hidden), device=x_2d.device, dtype=x_2d.dtype)
-    n_programs = min(n_rows, _BWD_MAX_PROGRAMS)
-    dw_partial = (
-        torch.empty((n_programs, hidden), device=x_2d.device, dtype=torch.float32)
-        if need_dw
-        else weight
-    )
-    block_h = triton.next_power_of_2(hidden)
-    _llama_rms_norm_bwd_kernel[(n_programs,)](
-        x_2d,
-        weight,
-        rstd,
-        dy_2d,
-        dres_2d,
-        dx_2d,
-        dw_partial,
-        n_rows,
-        n_programs,
-        x_row_stride,
-        hidden,
-        HAS_D_RES=grad_res is not None,
-        COMPUTE_DW=need_dw,
-        BLOCK_H=block_h,
-        num_warps=_num_warps(block_h),
-    )
-    if not need_dw:
-        return dx_2d, None
-    dw = torch.empty_like(weight)
-    _sum_dw_partial_kernel[(triton.cdiv(hidden, _DW_REDUCE_BLOCK_C),)](
-        dw_partial,
-        dw,
-        n_programs,
-        hidden,
-        BLOCK_C=_DW_REDUCE_BLOCK_C,
-        num_warps=4,
-    )
-    return dx_2d, dw
+@triton.jit
+def _rms_norm_bwd_2d_kernel(
+    dy_ptr,
+    x_ptr,
+    w_ptr,
+    rstd_ptr,
+    dx_ptr,
+    dw_part_ptr,
+    n_rows,
+    dy_row_stride,
+    x_row_stride,
+    hidden,
+    rows_per_cta,
+    BLOCK_M: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+    LLAMA_CAST: tl.constexpr,
+    OFFSET_ONE: tl.constexpr,
+    COMPUTE_DX: tl.constexpr,
+    COMPUTE_DW: tl.constexpr,
+):
+    """Persistent-CTA 2-D backward for narrow QK-norms (``H <= 512``)."""
+    pid = tl.program_id(0).to(tl.int64)
+    cols = tl.arange(0, BLOCK_H)
+    col_mask = cols < hidden
+    w = tl.load(w_ptr + cols, mask=col_mask, other=0.0).to(tl.float32)
+    if OFFSET_ONE:
+        w = w + 1.0
+    dw_acc = tl.zeros([BLOCK_H], dtype=tl.float32)
+    start_row = pid * rows_per_cta
+    end_row = tl.minimum(start_row + rows_per_cta, n_rows)
+    for row_base in range(start_row, end_row, BLOCK_M):
+        rows = row_base + tl.arange(0, BLOCK_M)
+        row_mask = rows < end_row
+        mask = row_mask[:, None] & col_mask[None, :]
+        x_raw = tl.load(x_ptr + rows[:, None] * x_row_stride + cols[None, :], mask=mask, other=0.0)
+        dy_raw = tl.load(dy_ptr + rows[:, None] * dy_row_stride + cols[None, :], mask=mask, other=0.0)
+        rstd = tl.load(rstd_ptr + rows, mask=row_mask, other=0.0)
+        x = x_raw.to(tl.float32)
+        dy = dy_raw.to(tl.float32)
+        if COMPUTE_DW:
+            normed = (x * rstd[:, None]).to(x_raw.dtype).to(tl.float32) if LLAMA_CAST else (x * rstd[:, None])
+            dw_acc += tl.sum(dy * normed, axis=0)
+        if COMPUTE_DX:
+            m = dy * w[None, :]
+            dot = tl.sum(m * x, axis=1)
+            dx = rstd[:, None] * (m - x * (rstd * rstd * dot / hidden)[:, None])
+            tl.store(dx_ptr + rows[:, None] * hidden + cols[None, :], dx.to(x_raw.dtype), mask=mask)
+    if COMPUTE_DW:
+        tl.store(dw_part_ptr + pid * hidden + cols, dw_acc, mask=col_mask)
 
 
-class _LlamaRmsNorm(torch.autograd.Function):
+@functools.cache
+def _sm_count(device_index: int) -> int:
+    return torch.cuda.get_device_properties(device_index).multi_processor_count
+
+
+def _as_strided_2d(x: torch.Tensor) -> tuple[torch.Tensor, int]:
+    """View ``(*leading, hidden)`` as a 2-D ``(n_rows, hidden)`` tensor with uniform row stride and unit last-dim
+    stride without copying (e.g. split/chunk outputs such as MLA ``compressed_kv`` or Qwen3.5 ``q_norm``)."""
+    hidden = x.shape[-1]
+    n_rows = x.numel() // hidden if hidden > 0 else 0
+    if x.is_contiguous():
+        return x.view(n_rows, hidden), hidden
+    if n_rows > 0 and x.stride(-1) == 1:
+        row_stride: int | None = None
+        expected = 0
+        uniform = True
+        for dim in range(x.ndim - 2, -1, -1):
+            size = x.shape[dim]
+            if size == 1:
+                continue
+            stride = x.stride(dim)
+            if row_stride is None:
+                row_stride = stride
+                expected = stride * size
+            elif stride == expected:
+                expected *= size
+            else:
+                uniform = False
+                break
+        if uniform:
+            eff_stride = hidden if row_stride is None else row_stride
+            return x.as_strided((n_rows, hidden), (eff_stride, 1)), eff_stride
+    contig = x.contiguous()
+    return contig.view(n_rows, hidden), hidden
+
+
+def _launch_shape(hidden: int) -> tuple[int, int, int]:
+    block_h = max(32, triton.next_power_of_2(hidden))
+    if hidden <= _NARROW_256_MAX:
+        block_m = _NARROW_256_BLOCK_M
+    elif hidden <= _NARROW_512_MAX:
+        block_m = _NARROW_512_BLOCK_M
+    else:
+        block_m = 1
+    num_warps = 4 if block_h <= 1024 else (8 if block_h <= 4096 else 16)
+    return block_m, block_h, num_warps
+
+
+def _bwd_grid(device: torch.device, n_rows: int, block_m: int, num_warps: int, compute_dw: bool) -> tuple[int, int]:
+    if not compute_dw:
+        return block_m, triton.cdiv(n_rows, block_m)
+    sm_count = _sm_count(device.index or 0) if device.type == "cuda" else 1
+    ctas_per_sm = 8 if num_warps <= 4 else (4 if num_warps <= 8 else 2)
+    raw_rows = max(block_m, triton.cdiv(n_rows, sm_count * ctas_per_sm))
+    rows_per_cta = triton.cdiv(raw_rows, block_m) * block_m
+    return rows_per_cta, triton.cdiv(n_rows, rows_per_cta)
+
+
+class _FusedRMSNorm(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
-        strided = _as_strided_2d(x.detach())
-        if strided is None:
-            x_c = x.contiguous()
-            x_2d, row_stride = x_c.view(-1, x.shape[-1]), x.shape[-1]
-            saved_x = x_c
+    def forward(
+        ctx, x: torch.Tensor, weight: torch.Tensor, eps: float, llama_cast: bool, offset_one: bool
+    ) -> torch.Tensor:
+        shape = x.shape
+        hidden = shape[-1]
+        x2d, x_row_stride = _as_strided_2d(x)
+        w = weight if weight.is_contiguous() else weight.contiguous()
+        n_rows = x2d.shape[0]
+        out_dtype = torch.promote_types(x2d.dtype, w.dtype) if llama_cast else x2d.dtype
+        if n_rows == 0 or hidden == 0:
+            ctx.save_for_backward(x2d, w, x2d.new_empty((0,), dtype=torch.float32))
+            ctx.x_row_stride = x_row_stride
+            ctx.llama_cast = llama_cast
+            ctx.offset_one = offset_one
+            return x2d.new_empty(shape, dtype=out_dtype)
+
+        y = torch.empty((n_rows, hidden), device=x2d.device, dtype=out_dtype)
+        rstd = torch.empty((n_rows,), device=x2d.device, dtype=torch.float32)
+        block_m, block_h, num_warps = _launch_shape(hidden)
+        if block_m == 1:
+            _rms_norm_fwd_1d_kernel[(n_rows,)](
+                x2d,
+                w,
+                y,
+                rstd,
+                x_row_stride,
+                hidden,
+                eps,
+                BLOCK_H=block_h,
+                LLAMA_CAST=llama_cast,
+                OFFSET_ONE=offset_one,
+                num_warps=num_warps,
+            )
         else:
-            x_2d, row_stride = strided
-            saved_x = x
-        n_rows, hidden = x_2d.shape
-        out_dtype = torch.promote_types(x.dtype, weight.dtype)
-        y_2d = torch.empty((n_rows, hidden), device=x.device, dtype=out_dtype)
-        rstd = torch.empty((n_rows,), device=x.device, dtype=torch.float32)
-        block_h = triton.next_power_of_2(hidden)
-        n_programs = min(n_rows, _FWD_MAX_PROGRAMS)
-        _llama_rms_norm_fwd_kernel[(n_programs,)](
-            x_2d,
-            weight,
-            y_2d,
-            rstd,
-            n_rows,
-            n_programs,
-            row_stride,
-            hidden,
-            float(eps),
-            BLOCK_H=block_h,
-            num_warps=_num_warps(block_h),
-        )
-        ctx.save_for_backward(saved_x, weight, rstd)
-        return y_2d.view(x.shape)
+            _rms_norm_fwd_2d_kernel[(triton.cdiv(n_rows, block_m),)](
+                x2d,
+                w,
+                y,
+                rstd,
+                n_rows,
+                x_row_stride,
+                hidden,
+                eps,
+                BLOCK_M=block_m,
+                BLOCK_H=block_h,
+                LLAMA_CAST=llama_cast,
+                OFFSET_ONE=offset_one,
+                num_warps=num_warps,
+            )
+        ctx.save_for_backward(x2d, w, rstd)
+        ctx.x_row_stride = x_row_stride
+        ctx.llama_cast = llama_cast
+        ctx.offset_one = offset_one
+        return y.view(shape)
 
     @staticmethod
     @once_differentiable
     def backward(ctx, grad_out: torch.Tensor):
-        saved_x, weight, rstd = ctx.saved_tensors
-        strided = _as_strided_2d(saved_x.detach())
-        if strided is None:
-            x_c = saved_x.contiguous()
-            x_2d, row_stride = x_c.view(-1, saved_x.shape[-1]), saved_x.shape[-1]
+        x2d, w, rstd = ctx.saved_tensors
+        compute_dx, compute_dw = ctx.needs_input_grad[0], ctx.needs_input_grad[1]
+        n_rows, hidden = x2d.shape
+        if n_rows == 0 or hidden == 0 or not (compute_dx or compute_dw):
+            dx = torch.zeros(grad_out.shape, device=x2d.device, dtype=x2d.dtype) if compute_dx else None
+            dw = torch.zeros_like(w) if compute_dw else None
+            return dx, dw, None, None, None
+
+        dy2d, dy_row_stride = _as_strided_2d(grad_out)
+        x_row_stride = ctx.x_row_stride
+        block_m, block_h, num_warps = _launch_shape(hidden)
+        rows_per_cta, n_ctas = _bwd_grid(x2d.device, n_rows, block_m, num_warps, compute_dw)
+        dx = torch.empty((n_rows, hidden), device=x2d.device, dtype=x2d.dtype) if compute_dx else x2d
+        dw_part = torch.empty((n_ctas, hidden), device=x2d.device, dtype=torch.float32) if compute_dw else x2d
+        if block_m == 1:
+            _rms_norm_bwd_1d_kernel[(n_ctas,)](
+                dy2d,
+                dy2d,
+                x2d,
+                w,
+                rstd,
+                dx,
+                dw_part,
+                n_rows,
+                dy_row_stride,
+                dy_row_stride,
+                x_row_stride,
+                hidden,
+                rows_per_cta,
+                BLOCK_H=block_h,
+                LLAMA_CAST=ctx.llama_cast,
+                OFFSET_ONE=ctx.offset_one,
+                HAS_D_RES=False,
+                COMPUTE_DX=compute_dx,
+                COMPUTE_DW=compute_dw,
+                num_warps=num_warps,
+            )
         else:
-            x_2d, row_stride = strided
-        dx_2d, dw = _run_backward(x_2d, row_stride, weight, rstd, grad_out, None, ctx.needs_input_grad[1])
-        return dx_2d.view(saved_x.shape), dw, None
+            _rms_norm_bwd_2d_kernel[(n_ctas,)](
+                dy2d,
+                x2d,
+                w,
+                rstd,
+                dx,
+                dw_part,
+                n_rows,
+                dy_row_stride,
+                x_row_stride,
+                hidden,
+                rows_per_cta,
+                BLOCK_M=block_m,
+                BLOCK_H=block_h,
+                LLAMA_CAST=ctx.llama_cast,
+                OFFSET_ONE=ctx.offset_one,
+                COMPUTE_DX=compute_dx,
+                COMPUTE_DW=compute_dw,
+                num_warps=num_warps,
+            )
+        out_dx = dx.view(grad_out.shape) if compute_dx else None
+        if compute_dw:
+            out_dw = dw_part.sum(dim=0)
+            if out_dw.dtype != w.dtype:
+                out_dw = out_dw.to(w.dtype)
+        else:
+            out_dw = None
+        return out_dx, out_dw, None, None, None
 
 
 class _ResidualAddLlamaRmsNorm(torch.autograd.Function):
@@ -308,58 +423,152 @@ class _ResidualAddLlamaRmsNorm(torch.autograd.Function):
     def forward(
         ctx, residual: torch.Tensor, delta: torch.Tensor, weight: torch.Tensor, eps: float
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        res_c = residual.contiguous()
-        delta_c = delta.contiguous()
+        res_c = residual if residual.is_contiguous() else residual.contiguous()
+        delta_c = delta if delta.is_contiguous() else delta.contiguous()
+        w = weight if weight.is_contiguous() else weight.contiguous()
         hidden = res_c.shape[-1]
-        n_rows = res_c.numel() // hidden
-        out_dtype = torch.promote_types(res_c.dtype, weight.dtype)
+        n_rows = res_c.numel() // hidden if hidden > 0 else 0
+        out_dtype = torch.promote_types(res_c.dtype, w.dtype)
+        if n_rows == 0 or hidden == 0:
+            res_out = res_c.new_empty(res_c.shape)
+            ctx.set_materialize_grads(False)
+            ctx.save_for_backward(res_out, w, res_c.new_empty((0,), dtype=torch.float32))
+            return res_out, res_c.new_empty(res_c.shape, dtype=out_dtype)
+
         res_out = torch.empty_like(res_c)
         norm_out = torch.empty(res_c.shape, device=res_c.device, dtype=out_dtype)
         rstd = torch.empty((n_rows,), device=res_c.device, dtype=torch.float32)
-        block_h = triton.next_power_of_2(hidden)
-        n_programs = min(n_rows, _FWD_MAX_PROGRAMS)
-        _residual_add_llama_rms_norm_fwd_kernel[(n_programs,)](
+        _, block_h, num_warps = _launch_shape(hidden)
+        _residual_add_llama_rms_norm_fwd_kernel[(n_rows,)](
             res_c.view(n_rows, hidden),
             delta_c.view(n_rows, hidden),
-            weight,
+            w,
             res_out.view(n_rows, hidden),
             norm_out.view(n_rows, hidden),
             rstd,
-            n_rows,
-            n_programs,
             hidden,
             float(eps),
             BLOCK_H=block_h,
-            num_warps=_num_warps(block_h),
+            num_warps=num_warps,
         )
         ctx.set_materialize_grads(False)
-        ctx.save_for_backward(res_out, weight, rstd)
+        ctx.save_for_backward(res_out, w, rstd)
         return res_out, norm_out
 
     @staticmethod
     @once_differentiable
     def backward(ctx, grad_res: torch.Tensor | None, grad_norm: torch.Tensor | None):
-        res_out, weight, rstd = ctx.saved_tensors
+        res_out, w, rstd = ctx.saved_tensors
+        compute_dx = ctx.needs_input_grad[0] or ctx.needs_input_grad[1]
+        compute_dw = ctx.needs_input_grad[2]
         if grad_norm is None:
-            return grad_res, grad_res, None, None
+            return (
+                grad_res if ctx.needs_input_grad[0] else None,
+                grad_res if ctx.needs_input_grad[1] else None,
+                None,
+                None,
+            )
         hidden = res_out.shape[-1]
-        n_rows = res_out.numel() // hidden
-        dx_2d, dw = _run_backward(
-            res_out.view(n_rows, hidden),
-            hidden,
-            weight,
+        n_rows = res_out.numel() // hidden if hidden > 0 else 0
+        if n_rows == 0 or hidden == 0 or not (compute_dx or compute_dw):
+            d_total = torch.zeros_like(res_out) if compute_dx else None
+            dw = torch.zeros_like(w) if compute_dw else None
+            return (
+                d_total if ctx.needs_input_grad[0] else None,
+                d_total if ctx.needs_input_grad[1] else None,
+                dw,
+                None,
+            )
+        dy2d, dy_row_stride = _as_strided_2d(grad_norm)
+        if grad_res is not None:
+            dres2d, dres_row_stride = _as_strided_2d(grad_res)
+        else:
+            dres2d, dres_row_stride = dy2d, dy_row_stride
+        x2d = res_out.view(n_rows, hidden)
+        _, block_h, num_warps = _launch_shape(hidden)
+        rows_per_cta, n_ctas = _bwd_grid(x2d.device, n_rows, 1, num_warps, compute_dw)
+        dx = torch.empty((n_rows, hidden), device=x2d.device, dtype=x2d.dtype) if compute_dx else x2d
+        dw_part = torch.empty((n_ctas, hidden), device=x2d.device, dtype=torch.float32) if compute_dw else x2d
+        _rms_norm_bwd_1d_kernel[(n_ctas,)](
+            dy2d,
+            dres2d,
+            x2d,
+            w,
             rstd,
-            grad_norm,
-            grad_res,
-            ctx.needs_input_grad[2],
+            dx,
+            dw_part,
+            n_rows,
+            dy_row_stride,
+            dres_row_stride,
+            hidden,
+            hidden,
+            rows_per_cta,
+            BLOCK_H=block_h,
+            LLAMA_CAST=True,
+            OFFSET_ONE=False,
+            HAS_D_RES=grad_res is not None,
+            COMPUTE_DX=compute_dx,
+            COMPUTE_DW=compute_dw,
+            num_warps=num_warps,
         )
-        d_total = dx_2d.view(res_out.shape)
-        return d_total, d_total, dw, None
+        d_total = dx.view(res_out.shape) if compute_dx else None
+        if compute_dw:
+            out_dw = dw_part.sum(dim=0)
+            if out_dw.dtype != w.dtype:
+                out_dw = out_dw.to(w.dtype)
+        else:
+            out_dw = None
+        return (
+            d_total if ctx.needs_input_grad[0] else None,
+            d_total if ctx.needs_input_grad[1] else None,
+            out_dw,
+            None,
+        )
+
+
+def is_narrow_rms_norm(hidden_states: torch.Tensor) -> bool:
+    """True for multi-row narrow QK-norms (``H <= 512``, ``rows >= 4096``) where 2-D Triton beats ``F.rms_norm``
+    even on same-dtype bf16 inputs by avoiding PyTorch's slow two-pass ``GammaBetaBackward``."""
+    hidden = hidden_states.shape[-1]
+    return 0 < hidden <= _NARROW_512_MAX and (hidden_states.numel() // hidden) >= _NARROW_MIN_ROWS
+
+
+def supports_fused_rms_norm(hidden_states: torch.Tensor, weight: torch.Tensor) -> bool:
+    """Plain CUDA tensors within the single-block hidden width ceiling."""
+    return (
+        hidden_states.is_cuda
+        and weight.is_cuda
+        and type(hidden_states) is torch.Tensor
+        and type(weight) in (torch.Tensor, torch.nn.Parameter)
+        and hidden_states.dtype in _TRITON_DTYPES
+        and weight.dtype in _TRITON_DTYPES
+        and 0 < hidden_states.shape[-1] <= _MAX_FUSED_HIDDEN
+    )
+
+
+def supports_triton_llama_rms_norm(x: torch.Tensor, weight: torch.Tensor | None) -> bool:
+    """Whether ``(x, weight)`` can run on the single-pass Triton Llama-mode or residual-add RMSNorm kernel."""
+    if not uses_triton_llama_rms_norm() or weight is None:
+        return False
+    return x.numel() > 0 and weight.ndim == 1 and x.shape[-1] == weight.shape[0] and supports_fused_rms_norm(x, weight)
+
+
+def fused_rms_norm(
+    hidden_states: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+    *,
+    casting_mode: str,
+    offset: float = 0.0,
+) -> torch.Tensor:
+    """Single-pass Triton RMSNorm matching ``native_rms_norm_forward`` under ``casting_mode`` (``'llama'`` or
+    ``'gemma'``) and ``offset`` (``0.0`` or ``1.0``)."""
+    return _FusedRMSNorm.apply(hidden_states, weight, eps, casting_mode == "llama", offset == 1.0)
 
 
 def llama_rms_norm(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
     """Single-pass Llama-mode RMSNorm: ``(x_fp32 * rsqrt(mean(x_fp32²) + eps)).to(x.dtype) * weight``."""
-    return _LlamaRmsNorm.apply(x, weight, eps)
+    return fused_rms_norm(x, weight, eps, casting_mode="llama")
 
 
 def residual_add_llama_rms_norm(
@@ -380,9 +589,9 @@ def warm_llama_rms_norm_kernels(
     """Compile forward and backward Triton Llama-mode RMSNorm kernels for one row so training steps never JIT."""
     if (
         not uses_triton_llama_rms_norm()
-        or act_dtype not in _SUPPORTED_DTYPES
-        or weight_dtype not in _SUPPORTED_DTYPES
-        or not (0 < hidden_size <= _MAX_HIDDEN_SIZE)
+        or act_dtype not in _TRITON_DTYPES
+        or weight_dtype not in _TRITON_DTYPES
+        or not (0 < hidden_size <= _MAX_FUSED_HIDDEN)
     ):
         return
     x = torch.zeros(1, hidden_size, device=device, dtype=act_dtype, requires_grad=True)

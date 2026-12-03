@@ -19,7 +19,7 @@ from halo.model_loading.liger.cross_entropy import (
     patch_loss_utils_cross_entropy,
 )
 from halo.model_loading.liger.family_specs import LIGER_FAMILY_SPECS, WRAPPER_CAUSAL_LM_HEADS
-from halo.model_loading.liger.fused_modules import apply_wrapper_lce_head
+from halo.model_loading.liger.fused_modules import apply_wrapper_lce_head, patch_liger_rms_norm
 from halo.model_loading.liger.upstream_outputs import ensure_folded_output_classes
 from halo.models.attention.prefix_lm import has_prefix_lm_attention
 from halo.models.introspection.config_access import set_config_field_run_scoped, text_config
@@ -401,6 +401,8 @@ def _run_resolved_applier(
         patch_loss_utils_cross_entropy()
     if upstream and call_config.get("fused_linear_cross_entropy"):
         patch_liger_fused_linear_cross_entropy()
+    if upstream and call_config.get("rms_norm"):
+        patch_liger_rms_norm()
 
     if is_global_main_process():
         logger.info(f"Applying Liger Kernel for {model_type}: {filtered_config}")
