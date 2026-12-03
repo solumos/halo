@@ -222,7 +222,7 @@ class _CoarseChunkFusedLinearCE(torch.autograd.Function):
         d_active = (
             torch.empty((n_valid, hidden_dim), dtype=hidden.dtype, device=hidden.device) if needs_hidden else None
         )
-        d_weight_fp32 = torch.zeros(weight.shape, dtype=torch.float32, device=weight.device) if use_fp32_wgrad else None
+        d_weight_fp32: torch.Tensor | None = None
         d_weight_direct: torch.Tensor | None = None
 
         loss_sum = torch.zeros((), dtype=torch.float32, device=hidden.device)
@@ -249,8 +249,11 @@ class _CoarseChunkFusedLinearCE(torch.autograd.Function):
 
             if d_active is not None:
                 torch.mm(logits, weight_c, out=d_active[start:end])
-            if d_weight_fp32 is not None:
-                mm_fp32(logits.T, h_chunk, out=d_weight_fp32)
+            if use_fp32_wgrad:
+                if d_weight_fp32 is None:
+                    d_weight_fp32 = mm_fp32(logits.T, h_chunk)
+                else:
+                    mm_fp32(logits.T, h_chunk, out=d_weight_fp32)
             elif needs_weight:
                 d_weight_direct = torch.mm(logits.T, h_chunk)
 
