@@ -34,7 +34,7 @@ def _batched_load_balancing_loss_func(
 ) -> torch.Tensor | int:
     """Switch-Transformer auxiliary load-balancing loss batched over all MoE layers in one softmax, one top-k, and
     one sync-free histogram, eliminating per-layer Python loops and Liger's ``F.one_hot`` allocation."""
-    if gate_logits is None or not isinstance(gate_logits, tuple):
+    if not gate_logits or not isinstance(gate_logits, tuple) or gate_logits[0] is None:
         return 0
 
     compute_device = gate_logits[0].device
@@ -58,13 +58,14 @@ def _batched_load_balancing_loss_func(
                 f"attention_mask has {num_tokens} tokens, but {num_layers} gate_logits layers total "
                 f"{routing_weights.shape[0]} rows (expected {num_layers * num_tokens})."
             )
-        flat_mask = mask_dev.to(dtype=torch.float32)
         if mask_dev.is_floating_point():
+            flat_mask = mask_dev.to(dtype=torch.float32)
             repeated_weights = flat_mask.repeat(num_layers).repeat_interleave(top_k)
             tokens_per_expert_sum = sync_free_bincount(
                 selected_experts.reshape(-1), num_experts, dtype=torch.float32, weights=repeated_weights
             )
         else:
+            flat_mask = (mask_dev != 0).to(dtype=torch.float32)
             tokens_per_expert_sum = sync_free_masked_bincount(
                 selected_experts, mask_dev, num_experts, dtype=torch.float32
             )
