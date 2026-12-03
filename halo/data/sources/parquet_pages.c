@@ -1,12 +1,18 @@
 /*
  * Hot-path Parquet page decoder and pthread chunk worker compiled at -O1 -march=native.
  */
+#define _DEFAULT_SOURCE
 #include "parquet_pages.h"
+#include <sys/mman.h>
 
 static void *aligned_alloc_arrow(size_t nbytes) {
     void *ptr = NULL;
     size_t alloc_sz = nbytes ? nbytes : 64u;
-    if (posix_memalign(&ptr, 64u, alloc_sz) != 0) return NULL;
+    size_t align = (alloc_sz >= (2u << 20)) ? 65536u : 64u;
+    if (posix_memalign(&ptr, align, alloc_sz) != 0) return NULL;
+#ifdef MADV_HUGEPAGE
+    if (alloc_sz >= (2u << 20)) (void)madvise(ptr, alloc_sz, MADV_HUGEPAGE);
+#endif
     return ptr;
 }
 

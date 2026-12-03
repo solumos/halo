@@ -70,6 +70,8 @@ def _build_real_bpe_backend(
         (b"in", b"g"),
         (b"a", b"a"),
         (b"aa", b"aa"),
+        (b"aaaa", b"aaaa"),
+        (b" ", b"aaaa"),
         (b"a", b"b"),
         (b"ab", b"c"),
         (b" ", b"a"),
@@ -103,8 +105,9 @@ def _build_real_bpe_backend(
                 next_id += 1
         merges.append((left_s, right_s))
 
-    # Direct vocab entries without a merge path exercise ignore_merges=True and digit/punct boundary splits.
-    for direct_bytes in (b"direct", "12\u0663".encode(), b". ", b"! "):
+    # Direct vocab entries without a merge path exercise ignore_merges=True, digit/punct boundaries,
+    # and 9..16-byte single-token FastWordSlot hits.
+    for direct_bytes in (b"direct", "12\u0663".encode(), b". ", b"! ", b" longword9", b" sixteenbyteword"):
         vocab[_bl(direct_bytes)] = next_id
         next_id += 1
 
@@ -172,6 +175,17 @@ def _edge_case_corpus(seed: int) -> list[str]:
         "! the",
         ". the",
         "' the",
+        # Repeated 9..16B (1-token and 2-token) and 2..8B (2-token) words for FastWordSlot hits & tail boundaries.
+        " longword9 longword9 sixteenbyteword sixteenbyteword thethe thethe abcd abcd sixteenbyteword",
+        " aaaaaaaa aaaaaaaa aaaaaaaaaaaa aaaaaaaaaaaa aaaaaaaaaaaa",
+        # Newline runs and trailing whitespace transitions for the \n+ fast path.
+        "\n",
+        "\n\n",
+        "\n\nthe",
+        "\n \n",
+        "\n\r\n",
+        "\n\u00a0\n",
+        "a\n\nb\n\n\nc\n ",
         # Mixed ASCII + unhandled UTF-8 (combining marks, emojis, CJK, soft hyphen, en-quad).
         "Hello a\u0301 world and e\u0301clair today",
         "“smart quotes” — em-dash… and 🚀🔥 漢字 emoji!",

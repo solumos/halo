@@ -26,11 +26,16 @@ static inline int merge_lookup(
     }
 }
 
-static inline void fast_cache_put(BpeWorkerCache *cache, uint64_t w0, size_t wlen, int32_t val) {
-    FastWordSlot *fsl = &cache->fast[fast_cache_index(w0, wlen)];
+static inline void fast_cache_put(
+    BpeWorkerCache *cache, uint64_t w0, uint64_t w1, size_t wlen, int32_t val0, int32_t val1, uint16_t val_len
+) {
+    FastWordSlot *fsl = &cache->fast[fast_cache_index(w0, w1, wlen)];
     fsl->k0 = w0;
-    fsl->key_len = (uint32_t)wlen;
-    fsl->val = val;
+    fsl->k1 = w1;
+    fsl->val0 = val0;
+    fsl->val1 = val1;
+    fsl->key_len = (uint16_t)wlen;
+    fsl->val_len = val_len;
 }
 
 static inline void load_short_key16(

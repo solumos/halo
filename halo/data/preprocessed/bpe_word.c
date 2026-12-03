@@ -204,19 +204,20 @@ int bpe_encode_word_slow(
         uint32_t h32 = (uint32_t)(h >> 32) | 1u;
         uint32_t slot_idx = (uint32_t)h & WORD_CACHE_MASK;
         if (__builtin_expect(cache != NULL, 1)) {
-            if (wlen <= 8u) {
-                const FastWordSlot *fsl = &cache->fast[fast_cache_index(w0, wlen)];
-                if (fsl->k0 == w0 && fsl->key_len == (uint32_t)wlen) {
-                    if (idvec_reserve(out, 1) != 0) return -1;
-                    out->data[out->len++] = fsl->val;
-                    return 0;
-                }
+            const FastWordSlot *fsl = &cache->fast[fast_cache_index(w0, w1, wlen)];
+            if (fsl->key_len == (uint16_t)wlen && fsl->k0 == w0 && fsl->k1 == w1) {
+                if (idvec_reserve(out, (int64_t)fsl->val_len) != 0) return -1;
+                out->data[out->len++] = fsl->val0;
+                if (fsl->val_len == 2u) out->data[out->len++] = fsl->val1;
+                return 0;
             }
             for (int probe = 0; probe < 4; probe++) {
                 const WordCacheSlot *sl = &cache->slots[(slot_idx + (uint32_t)probe) & WORD_CACHE_MASK];
                 if (sl->hash32 == 0u) break;
                 if (sl->k0 == w0 && sl->k1 == w1 && sl->key_len == (uint16_t)wlen) {
-                    if (wlen <= 8u && sl->val_len == 1u) fast_cache_put(cache, w0, wlen, sl->val0);
+                    if (sl->val_len <= 2u) {
+                        fast_cache_put(cache, w0, w1, wlen, sl->val0, sl->val1, sl->val_len);
+                    }
                     return emit_cache_slot(cache, sl, out);
                 }
             }
@@ -241,7 +242,7 @@ int bpe_encode_word_slow(
         memcpy(out->data + out->len, syms, (size_t)n * sizeof(int32_t));
         out->len += (int64_t)n;
         if (cache != NULL) {
-            if (wlen <= 8u && n == 1) fast_cache_put(cache, w0, wlen, syms[0]);
+            if (n <= 2) fast_cache_put(cache, w0, w1, wlen, syms[0], n == 2 ? syms[1] : 0, (uint16_t)n);
             word_cache_put_short(cache, w0, w1, h32, slot_idx, wlen, syms, n);
         }
         return 0;

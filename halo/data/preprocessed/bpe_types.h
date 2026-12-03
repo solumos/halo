@@ -25,11 +25,11 @@
 
 #define MERGE_EMPTY_KEY UINT64_MAX
 
-/* Per-worker L1/L2-hot direct-mapped short-word cache (128 KiB) + L2 4-way word cache (512 KiB). */
-#define FAST_CACHE_BITS     13u
+/* Per-worker L2-hot direct-mapped word cache (512 KiB, <=16B keys, 1-2 tokens) + 4-way cache (256 KiB). */
+#define FAST_CACHE_BITS     14u
 #define FAST_CACHE_SLOTS    (1u << FAST_CACHE_BITS)
 #define FAST_CACHE_MASK     (FAST_CACHE_SLOTS - 1u)
-#define WORD_CACHE_SLOTS    16384u
+#define WORD_CACHE_SLOTS    8192u
 #define WORD_CACHE_MASK     (WORD_CACHE_SLOTS - 1u)
 #define WORD_CACHE_KEY_CAP  (512u * 1024u)
 #define WORD_CACHE_VAL_CAP  (128u * 1024u)
@@ -110,11 +110,15 @@ typedef struct {
     int32_t    num_added;
 } BpeModel;
 
-/* 16-byte direct-mapped slot (4 slots per 64B cache line) for <=8-byte single-token words. */
+/* 32-byte direct-mapped slot (2 slots per 64B cache line) for <=16-byte, 1-2 token words. */
 typedef struct {
     uint64_t k0;
-    uint32_t key_len;
-    int32_t  val;
+    uint64_t k1;
+    int32_t  val0;
+    int32_t  val1;
+    uint16_t key_len;
+    uint16_t val_len;
+    uint32_t pad;
 } FastWordSlot;
 
 /* 32-byte slot (2 slots per 64B cache line). For key_len <= 16, k0/k1 store the raw zero-padded key;
@@ -364,8 +368,9 @@ static const uint64_t FAST_LEN_MASK[9] = {
     0xFFFFFFFFFFFFFFFFULL,
 };
 
-static inline uint32_t fast_cache_index(uint64_t w0, size_t wlen) {
-    uint64_t mixed = (w0 + (uint64_t)wlen * 0xbf58476d1ce4e5b9ULL) * 0x9e3779b97f4a7c15ULL;
+static inline uint32_t fast_cache_index(uint64_t w0, uint64_t w1, size_t wlen) {
+    uint64_t key = w0 ^ (w1 * 0x94d049bb133111ebULL);
+    uint64_t mixed = (key + (uint64_t)wlen * 0xbf58476d1ce4e5b9ULL) * 0x9e3779b97f4a7c15ULL;
     return (uint32_t)(mixed >> (64u - FAST_CACHE_BITS));
 }
 

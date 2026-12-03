@@ -1,5 +1,5 @@
 /*
- * O200K / Tekken ByteLevel-BPE pre-tokenizer DFA and segment encoder compiled at -O1 -march=native.
+ * O200K / Tekken ByteLevel-BPE pre-tokenizer DFA and segment encoder compiled at -O2 -march=native.
  */
 #include "bpe_utf8.h"
 
@@ -40,6 +40,10 @@ static inline size_t next_pretoken_o200k_tekken(
         if (__builtin_expect(taken == max_digits || q >= end || s[q] < 0x80u, 1)) return q;
     } else if (c0 < 0x80u && ASCII_CLASS[c0] == CC_PUNCT && (p + 1 >= end || s[p + 1] == ' ')) {
         return p + 1;
+    } else if (c0 == '\n') {
+        size_t q = p + 1;
+        while (q < end && s[q] == '\n') q++;
+        if (__builtin_expect(q >= end || (s[q] < 0x80u && !(ASCII_CLASS[s[q]] & CC_SPACE)), 1)) return q;
     }
 
     const uint8_t ula = CC_LETTER | CC_MARK;
