@@ -189,8 +189,12 @@ def _glu_fwd_kernel(
         up = up_in.to(tl.float32)
         if HAS_BIAS:
             eid = tl.load(eids_ptr + row, mask=row_in, other=0).to(tl.int64)
-            gb = tl.load(gate_bias_ptr + eid * stride_gbias + cols, mask=mask, other=0.0).to(tl.float32)
-            ub = tl.load(up_bias_ptr + eid * stride_ubias + cols, mask=mask, other=0.0).to(tl.float32)
+            gb = (
+                tl.load(gate_bias_ptr + eid * stride_gbias + cols, mask=mask, other=0.0)
+                .to(gate_in.dtype)
+                .to(tl.float32)
+            )
+            ub = tl.load(up_bias_ptr + eid * stride_ubias + cols, mask=mask, other=0.0).to(up_in.dtype).to(tl.float32)
             # Match eager ``(x + bias[eids])`` in input dtype before GLU to avoid bf16 routing flips.
             gate = (gate + gb).to(gate_in.dtype).to(tl.float32)
             up = (up + ub).to(up_in.dtype).to(tl.float32)
@@ -238,8 +242,12 @@ def _glu_bwd_kernel(
         up = up_in.to(tl.float32)
         if HAS_BIAS:
             eid = tl.load(eids_ptr + row, mask=row_in, other=0).to(tl.int64)
-            gb = tl.load(gate_bias_ptr + eid * stride_gbias + cols, mask=mask, other=0.0).to(tl.float32)
-            ub = tl.load(up_bias_ptr + eid * stride_ubias + cols, mask=mask, other=0.0).to(tl.float32)
+            gb = (
+                tl.load(gate_bias_ptr + eid * stride_gbias + cols, mask=mask, other=0.0)
+                .to(gate_in.dtype)
+                .to(tl.float32)
+            )
+            ub = tl.load(up_bias_ptr + eid * stride_ubias + cols, mask=mask, other=0.0).to(up_in.dtype).to(tl.float32)
             # Match eager ``(x + bias[eids])`` in input dtype before GLU to avoid bf16 routing flips.
             gate = (gate + gb).to(gate_in.dtype).to(tl.float32)
             up = (up + ub).to(up_in.dtype).to(tl.float32)
@@ -283,7 +291,7 @@ def _glu_interleaved_fwd_kernel(
         raw = raw_in.to(tl.float32)
         if HAS_BIAS:
             eid = tl.load(eids_ptr + row, mask=row_in, other=0).to(tl.int64)
-            b = tl.load(bias_ptr + eid * stride_bias + cols2, mask=mask2, other=0.0).to(tl.float32)
+            b = tl.load(bias_ptr + eid * stride_bias + cols2, mask=mask2, other=0.0).to(raw_in.dtype).to(tl.float32)
             raw = (raw + b).to(raw_in.dtype).to(tl.float32)
         gate, up = tl.split(tl.reshape(raw, (BLOCK_M, 2)))
         out = _glu_fwd_expr(gate, up, alpha, limit, ACTIVATION, CLAMP_ACTIVATED, UP_PLUS_ONE)
@@ -325,7 +333,7 @@ def _glu_interleaved_bwd_kernel(
         raw = raw_in.to(tl.float32)
         if HAS_BIAS:
             eid = tl.load(eids_ptr + row, mask=row_in, other=0).to(tl.int64)
-            b = tl.load(bias_ptr + eid * stride_bias + cols2, mask=mask2, other=0.0).to(tl.float32)
+            b = tl.load(bias_ptr + eid * stride_bias + cols2, mask=mask2, other=0.0).to(raw_in.dtype).to(tl.float32)
             raw = (raw + b).to(raw_in.dtype).to(tl.float32)
         gate, up = tl.split(tl.reshape(raw, (BLOCK_M, 2)))
         dout = tl.load(dout_ptr + row * width + cols, mask=mask, other=0.0).to(tl.float32)
@@ -361,7 +369,7 @@ def _glu_forward(
 ) -> torch.Tensor:
     n_rows, width = gate.shape
     out = torch.empty((n_rows, width), device=gate.device, dtype=gate.dtype)
-    if n_rows == 0:
+    if n_rows == 0 or width == 0:
         return out
     has_bias = gate_bias is not None
     grid, tile = _glu_launch(n_rows, width)
@@ -398,7 +406,7 @@ def _glu_backward(
     eids: torch.Tensor | None = None,
 ) -> None:
     n_rows, width = gate.shape
-    if n_rows == 0:
+    if n_rows == 0 or width == 0:
         return
     has_bias = gate_bias is not None
     grid, tile = _glu_launch(n_rows, width)
@@ -433,9 +441,11 @@ def _glu_interleaved_forward(
     eids: torch.Tensor | None = None,
 ) -> torch.Tensor:
     n_rows, doubled = gate_up.shape
+    if doubled % 2 != 0:
+        raise ValueError(f"Interleaved gate_up width must be even, got {doubled}.")
     width = doubled // 2
     out = torch.empty((n_rows, width), device=gate_up.device, dtype=gate_up.dtype)
-    if n_rows == 0:
+    if n_rows == 0 or width == 0:
         return out
     has_bias = bias is not None
     grid, tile = _glu_launch(n_rows, width)
@@ -465,9 +475,11 @@ def _glu_interleaved_backward(
     eids: torch.Tensor | None = None,
 ) -> None:
     n_rows, doubled = gate_up.shape
-    if n_rows == 0:
-        return
+    if doubled % 2 != 0:
+        raise ValueError(f"Interleaved gate_up width must be even, got {doubled}.")
     width = doubled // 2
+    if n_rows == 0 or width == 0:
+        return
     has_bias = bias is not None
     grid, tile = _glu_launch(n_rows, width)
     _glu_interleaved_bwd_kernel[grid](
@@ -508,6 +520,7 @@ class _FusedGLU(torch.autograd.Function):
         gb = gate_bias.contiguous() if gate_bias is not None else None
         ub = up_bias.contiguous() if up_bias is not None else None
         eids_c = eids.contiguous() if eids is not None else None
+        ctx.num_inputs = len(ctx.needs_input_grad)
         ctx.has_bias = gb is not None
         ctx.gb_grad = ctx.has_bias and ctx.needs_input_grad[3]
         ctx.ub_grad = ctx.has_bias and ctx.needs_input_grad[4]
@@ -527,7 +540,7 @@ class _FusedGLU(torch.autograd.Function):
         _glu_backward(gate, up, grad_out, dgate, dup, ctx.combine, gate_bias=gb, up_bias=ub, eids=eids)
         dgb = sum_by_expert_offs(dgate, offs, eids=eids, out_dtype=ctx.gb_dtype) if ctx.gb_grad else None
         dub = sum_by_expert_offs(dup, offs, eids=eids, out_dtype=ctx.ub_dtype) if ctx.ub_grad else None
-        return dgate.view(ctx.shape), dup.view(ctx.shape), None, dgb, dub, None, None
+        return (dgate.view(ctx.shape), dup.view(ctx.shape), None, dgb, dub, None, None)[: ctx.num_inputs]
 
 
 class _FusedPackedGLU(torch.autograd.Function):
@@ -572,6 +585,7 @@ class _FusedInterleavedGLU(torch.autograd.Function):
         rows2d = _as_rows(gate_up)
         bias_c = bias.contiguous() if bias is not None else None
         eids_c = eids.contiguous() if eids is not None else None
+        ctx.num_inputs = len(ctx.needs_input_grad)
         ctx.has_bias = bias_c is not None
         ctx.bias_grad = ctx.has_bias and ctx.needs_input_grad[2]
         ctx.bias_dtype = bias_c.dtype if bias_c is not None else gate_up.dtype
@@ -586,7 +600,7 @@ class _FusedInterleavedGLU(torch.autograd.Function):
         grad = torch.empty(rows2d.shape, device=rows2d.device, dtype=rows2d.dtype)
         _glu_interleaved_backward(rows2d, grad_out, grad, ctx.combine, bias=bias, eids=eids)
         grad_bias = sum_by_expert_offs(grad, offs, eids=eids, out_dtype=ctx.bias_dtype) if ctx.bias_grad else None
-        return grad.view(ctx.shape), None, grad_bias, None, None
+        return (grad.view(ctx.shape), None, grad_bias, None, None)[: ctx.num_inputs]
 
 
 def fused_glu_enabled() -> bool:
@@ -631,7 +645,7 @@ class GluCombine:
 
     def __call__(self, gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
         if gate.is_cuda and fused_glu_enabled():
-            return _FusedGLU.apply(gate, up, self)
+            return _FusedGLU.apply(gate, up, self, None, None, None, None)
         return self._eager(gate, up)
 
     def packed(self, gate_up: torch.Tensor) -> torch.Tensor:
@@ -648,6 +662,8 @@ class GluCombine:
         offs: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """GLU over an interleaved ``[g0, u0, g1, u1, ...]`` projection, optionally fusing per-expert bias."""
+        if gate_up.shape[-1] % 2 != 0:
+            raise ValueError(f"GluCombine.interleaved expects an even trailing width, got {gate_up.shape[-1]}.")
         if gate_up.is_cuda and fused_glu_enabled():
             return _FusedInterleavedGLU.apply(gate_up, self, bias, eids, offs)
         if bias is not None:
