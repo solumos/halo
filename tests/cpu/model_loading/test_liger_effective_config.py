@@ -22,7 +22,7 @@ from halo.model_loading.liger import dispatch
 from halo.model_loading.liger.applier import LigerApplier
 from halo.model_loading.liger.cross_entropy import (
     _TORCH_CROSS_ENTROPY,
-    _flce_chunk_mem_const,
+    _flce_chunk_size,
     build_wrapper_lce_forward,
     liger_cross_entropy,
 )
@@ -352,13 +352,12 @@ def test_mistral3_wrapper_with_mistral4_tower_defaults_to_flce(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("tokens", "expected_const"),
-    [(1024, 32), (4096, 32), (8192, 16), (16384, 8), (32768, 4), (49152, 2)],
+    ("tokens", "expected_chunk"),
+    [(1024, 1024), (2048, 2048), (4096, 2048), (8192, 2048), (16384, 2048), (32768, 2048)],
 )
-def test_flce_chunk_mem_const_bounds_transient_logits(tokens, expected_const):
-    """At V=131,072 and H=4,096 bf16, each chunk stays within ~1 GiB instead of Liger's 32 tiny micro-chunks."""
-    hidden = torch.empty((1, tokens, 4096), dtype=torch.bfloat16)
-    assert _flce_chunk_mem_const(hidden, 131072) == expected_const
+def test_flce_chunk_size_bounds_transient_logits(tokens, expected_chunk):
+    """At V=131,072 and H=4,096 bf16, chunks stay 128-aligned and bounded near 512 MiB (2,048 rows)."""
+    assert _flce_chunk_size(tokens, 4096, 131072, 2) == expected_chunk
 
 
 def test_wrapper_lce_head_preserves_multimodal_signature_and_image_outputs():
