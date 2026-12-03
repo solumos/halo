@@ -3,8 +3,6 @@ weight."""
 
 from __future__ import annotations
 
-from collections.abc import Callable
-
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -51,8 +49,8 @@ class EPMuseSparkMoELayer(EPGroupLimitedMoELayerBase):
             logits = F.linear(flat.float(), self.gate.weight.float())
         return logits * self.gate.output_multiplier
 
-    def _glu_ffn(self, x: torch.Tensor, proj: Callable[[torch.Tensor, str], torch.Tensor]) -> torch.Tensor:
-        return self.experts.post_expert_norm(super()._glu_ffn(x, proj))
+    def _post_expert_ffn(self, y_raw: torch.Tensor) -> torch.Tensor:
+        return self.experts.post_expert_norm(y_raw)
 
     def _dispatch_compute_combine(
         self, flat: torch.Tensor, experts: torch.Tensor, weights: torch.Tensor, input_dtype: torch.dtype

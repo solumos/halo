@@ -34,15 +34,16 @@ class RecomputeScope:
     slots, the recompute re-reads them positionally. Keyed by checkpoint frame, as a 1F1B pipeline schedule keeps
     several microbatches in flight and the non-reentrant checkpoint runs both passes with grad enabled."""
 
-    __slots__ = ("_slots", "_cursors", "_pass", "grad_enabled")
+    __slots__ = ("_slots", "_cursors", "_pass", "grad_enabled", "is_reentrant")
 
-    def __init__(self):
+    def __init__(self, *, is_reentrant: bool = True):
         self._slots: dict[tuple[int, str], list[dict]] = {}
         self._cursors: dict[tuple[int, str], int] = {}
         self._pass = 0
         # Read before the checkpoint's internal no_grad, so this tells a training microbatch from a no_grad reference
         # or eval forward through the same checkpointed block.
         self.grad_enabled = torch.is_grad_enabled()
+        self.is_reentrant = is_reentrant
 
     @property
     def is_recompute(self) -> bool:
@@ -108,9 +109,11 @@ def scoped_checkpoint_func(inner: Callable) -> Callable:
     if getattr(inner, "_ep_scoped", False):
         return inner
 
+    is_reentrant = not _declares_non_reentrant(inner)
+
     @functools.wraps(inner)
     def scoped(function: Callable, *args, **kwargs):
-        scope = RecomputeScope()
+        scope = RecomputeScope(is_reentrant=is_reentrant)
 
         def in_scope(*call_args, **call_kwargs):
             with scope:

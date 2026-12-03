@@ -319,7 +319,8 @@ def _extract_fusable_lora_proj(
     dropout_map = getattr(proj, "lora_dropout", None)
     scaling_map = getattr(proj, "scaling", None)
     if (
-        type(base_layer) is not nn.Linear
+        not isinstance(base_layer, nn.Linear)
+        or type(base_layer).forward is not nn.Linear.forward
         or not isinstance(lora_a_map, nn.ModuleDict)
         or not isinstance(lora_b_map, nn.ModuleDict)
         or adapter not in lora_a_map

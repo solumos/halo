@@ -10,14 +10,21 @@ import torch.nn as nn
 from transformers.activations import ACT2FN
 
 from halo.distributed.expert_parallel.config import EPConfig
+from halo.env import env_flag, env_float
 from halo.kernels.expert_gemm import expert_gemm
 from halo.kernels.fused_glu import GluCombine, fused_glu_enabled, resolve_fused_glu_mul
-from halo.kernels.grouped_mm import GROUPED_MM_SMALL_TILE_DIM
+from halo.kernels.grouped_mm import GROUPED_MM_SMALL_TILE_DIM, grouped_mm_grads
 from halo.kernels.lowp.deepgemm import warm_fp8_wgrad
 from halo.kernels.lowp.frozen_bank import FrozenExpertBank
 from halo.kernels.lowp.spec import LowpSpec
-from halo.kernels.moe_permute import MoEGatherPermute, MoEWeightedUnpermute, warm_permute_kernels
+from halo.kernels.moe_permute import (
+    MoEGatherPermute,
+    MoEWeightedUnpermute,
+    gather_reduce_rows,
+    warm_permute_kernels,
+)
 from halo.kernels.moe_route_sort import RECEIVE_COUNTS_DISAGREE, sort_routing_by_expert, warm_route_sort_kernels
+from halo.models.gradient_checkpointing import active_recompute_scope
 from halo.models.moe.expert_layout import ExpertLayoutKind
 from halo.runtime.ranks import is_global_main_process
 
@@ -26,6 +33,82 @@ logger = logging.getLogger(__name__)
 # Tokens the expert-kernel warmup runs. The kernels do not specialize on their row count
 # (``do_not_specialize``), so one count compiles the binary every dispatch size runs.
 _WARMUP_TOKENS = 16
+_GIB = 2**30
+
+
+def uses_ep_retain_activations() -> bool:
+    """Whether frozen-expert MoE layers retain Pass-1 ``(gate_up, y_raw)`` inside ``RecomputeScope`` when device
+    headroom permits, skipping Pass-2 grouped-GEMM recompute."""
+    return env_flag("HALO_EP_RETAIN_ACTIVATIONS", True)
+
+
+def _ep_retain_reserve_bytes() -> int:
+    return max(0, int(env_float("HALO_EP_RETAIN_RESERVE_GIB", 12.0) * _GIB))
+
+
+def _has_hbm_headroom(device: torch.device, needed_bytes: int) -> bool:
+    reserve = _ep_retain_reserve_bytes()
+    if device.type != "cuda":
+        return reserve == 0
+    free_dev, _ = torch.cuda.mem_get_info(device)
+    cached_free = torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device)
+    return (free_dev + cached_free) >= reserve + needed_bytes
+
+
+class _ReplayGatherPermute(torch.autograd.Function):
+    """Attaches ``MoEGatherPermute``'s gather-reduce backward without running ``index_select`` in Pass 2."""
+
+    @staticmethod
+    def forward(ctx, tokens: torch.Tensor, inv_map: torch.Tensor) -> torch.Tensor:
+        ctx.save_for_backward(inv_map)
+        return tokens.new_empty(0)
+
+    @staticmethod
+    def backward(ctx, grad_sorted: torch.Tensor):
+        (inv_map,) = ctx.saved_tensors
+        return gather_reduce_rows(grad_sorted, inv_map), None
+
+
+class _ReplayFrozenGroupedFFN(torch.autograd.Function):
+    """Replays ``down_proj(glu(gate_up_proj(sorted_tokens)))`` in Pass 2 with zero forward FLOPs from Pass-1 cached
+    ``(gate_up, y_raw)`` when expert weights are frozen, executing the exact same grouped-GEMM and GLU backward."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        sorted_tokens: torch.Tensor,
+        gate_up_proj: torch.Tensor,
+        down_proj: torch.Tensor,
+        offs: torch.Tensor,
+        cached_gate_up: torch.Tensor,
+        cached_y_raw: torch.Tensor,
+        glu_fn: Callable[[torch.Tensor], torch.Tensor],
+        output_dtype: torch.dtype,
+    ) -> torch.Tensor:
+        ctx.save_for_backward(cached_gate_up, gate_up_proj, down_proj, offs.to(torch.int32))
+        ctx.glu_fn = glu_fn
+        ctx.output_dtype = output_dtype
+        return cached_y_raw
+
+    @staticmethod
+    def backward(ctx, grad_y_raw: torch.Tensor):
+        cached_gate_up, gate_up_proj, down_proj, offs = ctx.saved_tensors
+        output_dtype = ctx.output_dtype
+        d_glu_out, _ = grouped_mm_grads(
+            None, down_proj.to(output_dtype), grad_y_raw.to(output_dtype), offs, True, False
+        )
+        with (
+            torch.enable_grad(),
+            torch.autograd.graph.saved_tensors_hooks(lambda t: t, lambda t: t),
+            torch.amp.autocast("cuda", dtype=output_dtype),
+        ):
+            gu = cached_gate_up.detach().requires_grad_(True)
+            glu_out = ctx.glu_fn(gu)
+            (d_gate_up,) = torch.autograd.grad(glu_out, gu, d_glu_out)
+        d_sorted_tokens, _ = grouped_mm_grads(
+            None, gate_up_proj.to(output_dtype), d_gate_up.to(output_dtype), offs, True, False
+        )
+        return d_sorted_tokens, None, None, None, None, None, None, None
 
 
 class EPExpertComputeMixin:
@@ -233,6 +316,24 @@ class EPExpertComputeMixin:
             return self._compute_experts_grouped(tokens, experts, weights, output_dtype, recv_counts=recv_counts)
         return self._compute_experts_loop(tokens, experts, weights, output_dtype, recv_counts=recv_counts)
 
+    def _can_retain_frozen_expert_activations(self) -> bool:
+        return (
+            uses_ep_retain_activations()
+            and self._stores_fused_glu
+            and self._lowp is None
+            and not self._expert_lora_attrs
+            and not self.gate_up_proj.requires_grad
+            and not self.down_proj.requires_grad
+            and type(self)._grouped_expert_ffn is EPExpertComputeMixin._grouped_expert_ffn
+            and type(self)._glu_ffn is EPExpertComputeMixin._glu_ffn
+            and type(self)._expert_base_proj is EPExpertComputeMixin._expert_base_proj
+        )
+
+    def _post_expert_ffn(self, y_raw: torch.Tensor) -> torch.Tensor:
+        """Per-sorted-row transform after ``down_proj`` and before ``MoEWeightedUnpermute`` (identity unless a family
+        overrides it, such as Muse Spark's ``post_expert_norm``)."""
+        return y_raw
+
     def _compute_experts_grouped(
         self,
         tokens: torch.Tensor,
@@ -243,13 +344,58 @@ class EPExpertComputeMixin:
         recv_counts: tuple[int, ...] | None,
     ) -> torch.Tensor:
         """Sort -> :meth:`_grouped_expert_ffn` under autocast -> weighted unpermute. ``F.grouped_mm`` does not autocast,
-        so the FFN casts its weights to ``output_dtype``."""
+        so the FFN casts its weights to ``output_dtype``. Inside a ``RecomputeScope`` with frozen experts and sufficient
+        HBM headroom, Pass 1 retains ``(gate_up, y_raw)`` so Pass 2 skips the expert GEMMs bit-exactly."""
+        scope = active_recompute_scope()
+        can_retain = scope is not None and scope.grad_enabled and self._can_retain_frozen_expert_activations()
+        if can_retain:
+            slot = scope.slot(self, "moe_retain")
+            if scope.is_recompute and "gate_up" in slot:
+                counts = self._require_recv_counts(recv_counts) if self.ep_size > 1 else None
+                _, sorted_weights, _, _, _ = sort_routing_by_expert(experts, weights, self.experts_per_rank, counts)
+                dummy_sorted = _ReplayGatherPermute.apply(tokens, slot["inv_map"])
+                y_raw = _ReplayFrozenGroupedFFN.apply(
+                    dummy_sorted,
+                    self.gate_up_proj,
+                    self.down_proj,
+                    slot["offs"],
+                    slot["gate_up"],
+                    slot["y_raw"],
+                    self._glu_combine_packed,
+                    output_dtype,
+                )
+                with torch.amp.autocast("cuda", dtype=output_dtype):
+                    expert_out = self._post_expert_ffn(y_raw)
+                return MoEWeightedUnpermute.apply(
+                    expert_out.to(output_dtype).contiguous(),
+                    sorted_weights.to(output_dtype),
+                    slot["sorted_token_idx"],
+                    slot["inv_map"],
+                )
+        else:
+            slot = None
+
         sorted_tokens, offs, sorted_token_idx, sorted_weights, sorted_expert_ids, inv_map = (
             self._sort_tokens_for_grouped_mm(tokens, experts, weights, recv_counts=recv_counts)
         )
 
         with torch.amp.autocast("cuda", dtype=output_dtype):
-            expert_out = self._grouped_expert_ffn(sorted_tokens, offs, sorted_expert_ids, output_dtype)
+            if slot is not None and not scope.is_recompute:
+                gate_up = self._expert_proj(sorted_tokens, "gate_up_proj", offs, output_dtype)
+                glu_out = self._glu_combine_packed(gate_up)
+                y_raw = self._expert_proj(glu_out, "down_proj", offs, output_dtype)
+                expert_out = self._post_expert_ffn(y_raw)
+                needed = gate_up.numel() * gate_up.element_size() + y_raw.numel() * y_raw.element_size()
+                if gate_up.shape[0] > 0 and _has_hbm_headroom(gate_up.device, needed):
+                    slot.update(
+                        gate_up=gate_up.detach(),
+                        y_raw=y_raw.detach(),
+                        offs=offs,
+                        sorted_token_idx=sorted_token_idx,
+                        inv_map=inv_map,
+                    )
+            else:
+                expert_out = self._grouped_expert_ffn(sorted_tokens, offs, sorted_expert_ids, output_dtype)
 
         return MoEWeightedUnpermute.apply(
             expert_out.to(output_dtype).contiguous(), sorted_weights.to(output_dtype), sorted_token_idx, inv_map
@@ -377,8 +523,10 @@ class EPExpertComputeMixin:
     def _glu_ffn(self, x: torch.Tensor, proj: Callable[[torch.Tensor, str], torch.Tensor]) -> torch.Tensor:
         """The GLU FFN through ``proj(x, weight_attr)`` on either stored layout, for the loop and grouped paths."""
         if self._stores_fused_glu:
-            return proj(self._glu_combine_packed(proj(x, "gate_up_proj")), "down_proj")
-        return proj(self._glu_combine(proj(x, "gate_proj"), proj(x, "up_proj")), "down_proj")
+            y_raw = proj(self._glu_combine_packed(proj(x, "gate_up_proj")), "down_proj")
+        else:
+            y_raw = proj(self._glu_combine(proj(x, "gate_proj"), proj(x, "up_proj")), "down_proj")
+        return self._post_expert_ffn(y_raw)
 
     def _expert_proj_single(self, idx: int, x: torch.Tensor, weight_attr: str) -> torch.Tensor:
         out = self._expert_base_proj_single(idx, x, weight_attr)

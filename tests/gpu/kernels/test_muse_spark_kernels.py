@@ -7,12 +7,16 @@ from __future__ import annotations
 import contextlib
 import copy
 import os
+from functools import partial
 
 import torch
+import torch.nn.functional as F
 from peft import LoraConfig, inject_adapter_in_model
+from torch.utils.checkpoint import checkpoint
 from transformers import MuseSparkConfig, MuseSparkForConditionalGeneration
 from transformers.models.muse_spark.configuration_muse_spark import MuseSparkTextConfig
 from transformers.models.muse_spark.modeling_muse_spark import (
+    MuseSparkMoE,
     MuseSparkResidualGate,
     MuseSparkTextAttention,
     MuseSparkTextCenteredRMSNorm,
@@ -20,6 +24,8 @@ from transformers.models.muse_spark.modeling_muse_spark import (
     apply_rotary_pos_emb,
 )
 
+from halo.distributed.expert_parallel.config import EPConfig
+from halo.distributed.expert_parallel.families.muse_spark import EPMuseSparkMoELayer
 from halo.kernels.muse_spark import (
     input_scaled_rms_norm_residual_gate,
     qk_rms_norm_rope_bthd,
@@ -29,8 +35,14 @@ from halo.kernels.muse_spark import (
 from halo.model_loading.liger.family_specs import LIGER_FAMILY_SPECS
 from halo.model_loading.liger.fused_modules import apply_fused_modules_to_model
 from halo.models.families.muse_spark import apply_muse_spark_patches, warm_muse_spark
+from halo.models.gradient_checkpointing import scoped_checkpoint_func
 from tests.common.harness import gpu_test_main, record_check
-from tests.common.models import TINY_MUSE_SPARK_TEXT_CONFIG
+from tests.common.models import (
+    TINY_MUSE_SPARK_AUDIO_CONFIG,
+    TINY_MUSE_SPARK_PROJECTOR,
+    TINY_MUSE_SPARK_TEXT_CONFIG,
+    TINY_MUSE_SPARK_VISION_CONFIG,
+)
 from tests.common.numerics import fro_rel_err
 
 KNOB = "HALO_MUSE_SPARK_KERNELS"
@@ -187,7 +199,12 @@ def _check_input_scaled_memory_savings():
 
 def _check_muse_spark_flce_cuda():
     torch.manual_seed(11)
-    cfg = MuseSparkConfig(text_config=TINY_MUSE_SPARK_TEXT_CONFIG)
+    cfg = MuseSparkConfig(
+        text_config=TINY_MUSE_SPARK_TEXT_CONFIG,
+        vision_config=dict(TINY_MUSE_SPARK_VISION_CONFIG),
+        audio_config={**TINY_MUSE_SPARK_AUDIO_CONFIG, "out_hidden_size": TINY_MUSE_SPARK_TEXT_CONFIG["hidden_size"]},
+        **TINY_MUSE_SPARK_PROJECTOR,
+    )
     ref_model = MuseSparkForConditionalGeneration(cfg).cuda().to(torch.bfloat16).train()
     fused_model = copy.deepcopy(ref_model)
     spec = next(spec for spec in LIGER_FAMILY_SPECS if "muse_spark" in spec.model_types)
@@ -415,6 +432,90 @@ def _check_fused_attention_lora_and_bthd_flash():
                         assert fro_rel_err(results["1"][2][name], g_ref) < tol, f"{name} ({dtype}, rope={use_rope})"
 
 
+def _check_ep_moe_activation_retention():
+    """Pass-1 retention skips Pass-2 grouped-GEMM forward calls bit-exactly when experts are frozen and HBM headroom
+    permits, and falls back to recompute when the reserve margin exceeds free HBM."""
+    torch.manual_seed(29)
+    cfg = MuseSparkTextConfig(
+        **{
+            **TINY_MUSE_SPARK_TEXT_CONFIG,
+            "hidden_size": 256,
+            "moe_hidden_size": 128,
+            "moe_intermediate_size": 128,
+            "num_local_experts": 8,
+            "num_experts_per_tok": 2,
+        }
+    )
+    orig = MuseSparkMoE(cfg).cuda().to(torch.bfloat16)
+    ep_cfg = EPConfig(
+        ep_size=1,
+        stage_world_size=1,
+        nvlink_domain_size=1,
+        num_experts=8,
+        experts_fsdp_managed=False,
+        fp32_router=True,
+    )
+    base_layer = EPMuseSparkMoELayer(orig, ep_cfg).cuda().train()
+    base_layer.gate_up_proj.requires_grad_(False)
+    base_layer.down_proj.requires_grad_(False)
+
+    x0 = torch.randn(2, 16, cfg.hidden_size, device="cuda", dtype=torch.bfloat16)
+    dy0 = torch.randn_like(x0)
+    scoped_ckpt = scoped_checkpoint_func(partial(checkpoint, use_reentrant=True))
+
+    def _run(retain: str, reserve: str):
+        prev_r = os.environ.get("HALO_EP_RETAIN_ACTIVATIONS")
+        prev_g = os.environ.get("HALO_EP_RETAIN_RESERVE_GIB")
+        os.environ["HALO_EP_RETAIN_ACTIVATIONS"] = retain
+        os.environ["HALO_EP_RETAIN_RESERVE_GIB"] = reserve
+        layer = copy.deepcopy(base_layer)
+        # Warm kernels before counting Pass-1 / Pass-2 calls.
+        with torch.no_grad():
+            layer(x0)
+        x = x0.detach().clone().requires_grad_(True)
+        orig_gmm = F.grouped_mm
+        fwd_gmm_calls = [0]
+
+        def _counting_gmm(*args, **kwargs):
+            fwd_gmm_calls[0] += 1
+            return orig_gmm(*args, **kwargs)
+
+        try:
+            F.grouped_mm = _counting_gmm
+            out = scoped_ckpt(layer, x)
+            after_p1 = fwd_gmm_calls[0]
+            out.backward(dy0)
+            total_gmm = fwd_gmm_calls[0]
+        finally:
+            F.grouped_mm = orig_gmm
+            if prev_r is None:
+                os.environ.pop("HALO_EP_RETAIN_ACTIVATIONS", None)
+            else:
+                os.environ["HALO_EP_RETAIN_ACTIVATIONS"] = prev_r
+            if prev_g is None:
+                os.environ.pop("HALO_EP_RETAIN_RESERVE_GIB", None)
+            else:
+                os.environ["HALO_EP_RETAIN_RESERVE_GIB"] = prev_g
+        grads = {n: p.grad.detach() for n, p in layer.named_parameters() if p.grad is not None}
+        return out.detach(), x.grad.detach(), grads, after_p1, total_gmm
+
+    ref_out, ref_dx, ref_grads, ref_p1, ref_tot = _run("0", "0")
+    ret_out, ret_dx, ret_grads, ret_p1, ret_tot = _run("1", "0")
+    hi_out, hi_dx, _, _, hi_tot = _run("1", "99999")
+
+    # Without retention: 2 fwd GEMMs in Pass 1 + 2 fwd GEMMs in Pass 2 + 2 dx GEMMs in bwd = 6.
+    # With retention: 2 fwd GEMMs in Pass 1 + 0 fwd GEMMs in Pass 2 + 2 dx GEMMs in bwd = 4.
+    assert ref_p1 == 2 and ref_tot == 6, f"expected (2, 6) baseline grouped_mm calls, got ({ref_p1}, {ref_tot})"
+    assert ret_p1 == 2 and ret_tot == 4, f"expected (2, 4) retained grouped_mm calls, got ({ret_p1}, {ret_tot})"
+    assert hi_tot == 6, f"high reserve must fall back to recompute (6 grouped_mm calls), got {hi_tot}"
+    assert torch.equal(ret_out, ref_out)
+    assert torch.equal(ret_dx, ref_dx)
+    assert torch.equal(hi_out, ref_out) and torch.equal(hi_dx, ref_dx)
+    assert ret_grads.keys() == ref_grads.keys()
+    for name, g_ref in ref_grads.items():
+        assert torch.equal(ret_grads[name], g_ref), f"retained grad mismatch on {name}"
+
+
 @gpu_test_main(exact_world_size=1, prefix="muse_spark_kernels", partial_state=False)
 def run(ctx) -> dict:
     apply_muse_spark_patches()
@@ -433,6 +534,7 @@ def run(ctx) -> dict:
     record_check(checks, "determinism", _check_determinism)
     record_check(checks, "input_scaled_memory_savings", _check_input_scaled_memory_savings)
     record_check(checks, "muse_spark_flce_cuda", _check_muse_spark_flce_cuda)
+    record_check(checks, "ep_moe_activation_retention", _check_ep_moe_activation_retention)
     return {"checks": checks}
 
 

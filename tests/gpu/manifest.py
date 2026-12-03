@@ -827,6 +827,9 @@ MANIFEST: dict[str, TestSpec] = {
     "parallelism/ep/test_ep_buffer_gc_safety.py": TestSpec(
         nproc=2, markers=("gpu", "core", "2gpu", "ep", "moe"), timeout=300
     ),
+    "parallelism/ep/test_ep_frozen_shard_and_moe_retain.py": TestSpec(
+        nproc=2, markers=("gpu", "core", "2gpu", "ep", "moe", "muse"), timeout=600
+    ),
     # Eleven fresh-interpreter lazy-load probes on top of the in-process checks.
     "parallelism/ep/test_ep_sort_sync_free.py": TestSpec(
         nproc=1,

@@ -4,10 +4,13 @@ non-CUDA/hook/DTensor fallbacks, and load-time warmup registration."""
 
 from __future__ import annotations
 
+from functools import partial
+
 import pytest
 import torch
 from peft import LoraConfig, inject_adapter_in_model
 from torch import nn
+from torch.utils.checkpoint import checkpoint
 from transformers.models.muse_spark.configuration_muse_spark import MuseSparkTextConfig
 from transformers.models.muse_spark.modeling_muse_spark import (
     MuseSparkResidualGate,
@@ -16,8 +19,10 @@ from transformers.models.muse_spark.modeling_muse_spark import (
     MuseSparkTextInputScaledRMSNorm,
 )
 
+from halo.model_loading.liger import cross_entropy as liger_ce
 from halo.models import kernel_warmups
 from halo.models.families import muse_spark as family
+from halo.models.gradient_checkpointing import active_recompute_scope, scoped_checkpoint_func
 from tests.common.models import TINY_MUSE_SPARK_TEXT_CONFIG
 
 KNOB = "HALO_MUSE_SPARK_KERNELS"
@@ -134,6 +139,44 @@ def test_fused_attn_lora_matches_peft_and_rejects_unsupported_variants():
     assert family._extract_fusable_lora_proj(peft_attn.q_proj) is not None
     peft_attn.q_proj.base_layer.weight.requires_grad_(True)
     assert family._extract_fusable_lora_proj(peft_attn.q_proj) is None
+
+
+def test_recompute_scope_records_reentrant_mode_and_frozen_head_unshards():
+    seen = []
+
+    def _fn(x):
+        scope = active_recompute_scope()
+        seen.append((scope.is_recompute, scope.is_reentrant))
+        return x * 2.0
+
+    for reentrant in (True, False):
+        seen.clear()
+        ckpt = scoped_checkpoint_func(partial(checkpoint, use_reentrant=reentrant))
+        x = torch.randn(2, 4, requires_grad=True)
+        ckpt(_fn, x).sum().backward()
+        assert seen == [(False, reentrant), (True, reentrant)]
+
+    class _MockFSDPHead(nn.Module):
+        def __init__(self, requires_grad: bool):
+            super().__init__()
+            self.weight = nn.Parameter(torch.zeros(4, 4), requires_grad=requires_grad)
+            self.events: list[str] = []
+
+        def unshard(self):
+            self.events.append("unshard")
+
+        def reshard(self):
+            self.events.append("reshard")
+
+    frozen = _MockFSDPHead(requires_grad=False)
+    with liger_ce._unsharded_frozen_head(frozen, reshard_on_exit=True):
+        assert frozen.events == ["unshard"]
+    assert frozen.events == ["unshard", "reshard"]
+
+    trainable = _MockFSDPHead(requires_grad=True)
+    with liger_ce._unsharded_frozen_head(trainable, reshard_on_exit=True):
+        pass
+    assert trainable.events == []
 
 
 if __name__ == "__main__":
