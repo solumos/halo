@@ -99,6 +99,15 @@ def test_ranks_holding_different_parity_probe_modes_are_refused(monkeypatch):
     assert divergent_settings(per_rank) == {"HALO_WEIGHT_SYNC_PARITY_PROBE": ["off", "warn"]}
 
 
+def test_ranks_holding_different_ep_bucketed_router_sync_flags_are_refused(monkeypatch):
+    """Differing flags run in-backward hooks on one rank and a bucketed sweep on another, deadlocking collectives."""
+    per_rank = []
+    for value in ("0", "1"):
+        monkeypatch.setenv("HALO_EP_BUCKETED_ROUTER_SYNC", value)
+        per_rank.append(rank_uniform_env.rank_uniform_settings())
+    assert divergent_settings(per_rank) == {"HALO_EP_BUCKETED_ROUTER_SYNC": ["False", "True"]}
+
+
 def _count_joins(monkeypatch) -> list:
     calls: list = []
     monkeypatch.setattr(rank_uniform_env, "_env_uniformity_verified", False)

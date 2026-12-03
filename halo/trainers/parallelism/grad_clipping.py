@@ -69,6 +69,21 @@ def scale_shards_to_max_norm_(
         torch._foreach_mul_(shards, clip_coefficient(max_norm, total_norm))
 
 
+def _same_process_group_ranks(group_a: dist.ProcessGroup | None, group_b: dist.ProcessGroup | None) -> bool:
+    """True when both handles cover the exact same global ranks, so two scalar SUMs can share one collective."""
+    if group_a is group_b:
+        return True
+    if not (dist.is_available() and dist.is_initialized()):
+        return False
+    if not isinstance(group_a, (dist.ProcessGroup, type(None))) or not isinstance(
+        group_b, (dist.ProcessGroup, type(None))
+    ):
+        return False
+    ranks_a = list(range(dist.get_world_size())) if group_a is None else dist.get_process_group_ranks(group_a)
+    ranks_b = list(range(dist.get_world_size())) if group_b is None else dist.get_process_group_ranks(group_b)
+    return ranks_a == ranks_b
+
+
 def pp_clip_grad_norm(parameters, max_norm, norm_type=2) -> torch.Tensor:
     """For a stage whose every parameter is a DTensor, each sharded across exactly one stage's DP group, so the world
     sum of local squared norms is the global one."""
@@ -162,14 +177,16 @@ class GradientClippingMixin:
         """COLLECTIVE. Each bucket reduces over the group that tiles its shards once. Every reduce is gated on config,
         never on which grads exist; under PP each is stage-scoped and the chain sum adds the disjoint stages."""
         device = current_device()
-        norm_sq = {
-            name: local_grad_norm_sq(shards, device=device)
-            for name, shards in self._bucket_grad_shards(params).items()
-        }
-        total_norm_sq = norm_sq["other"]
+        buckets = self._bucket_grad_shards(params)
+        total_norm_sq = local_grad_norm_sq(buckets["other"], device=device)
+
+        fsdp_group: dist.ProcessGroup | None = None
+        fsdp_norm_sq: torch.Tensor | None = None
         if self._device_mesh is not None:
             total_norm_sq = total_norm_sq + self._reduce_shard_norm_buckets(
-                norm_sq["tp1d"], norm_sq["tp2d"], norm_sq["dp"]
+                local_grad_norm_sq(buckets["tp1d"], device=device),
+                local_grad_norm_sq(buckets["tp2d"], device=device),
+                local_grad_norm_sq(buckets["dp"], device=device),
             )
         elif self._fsdp_wrapped:
             # Off the first non-expert DTensor *parameter*, which exists in identical order on every rank
@@ -183,19 +200,35 @@ class GradientClippingMixin:
                 ),
                 None,
             )
-            group = self._pp_stage_group if sharded is None else self._fsdp_shard_group(sharded.device_mesh)
-            dist.all_reduce(norm_sq["fsdp_full"], op=dist.ReduceOp.SUM, group=group)
-            total_norm_sq = total_norm_sq + norm_sq["fsdp_full"]
+            fsdp_group = self._pp_stage_group if sharded is None else self._fsdp_shard_group(sharded.device_mesh)
+            fsdp_norm_sq = local_grad_norm_sq(buckets["fsdp_full"], device=device)
 
         # The EP config holds the expert groups; a dense TP run has none and no expert bucket.
         ep_cfg = self._ep_config
         if ep_cfg is not None:
-            expert_norm_sq = norm_sq["expert"]
+            expert_norm_sq = local_grad_norm_sq(buckets["expert"], device=device)
             if ep_cfg.expert_tp_size > 1 and ep_cfg.expert_tp_group is not None:
                 dist.all_reduce(expert_norm_sq, op=dist.ReduceOp.SUM, group=ep_cfg.expert_tp_group)
-            if ep_cfg.dispatch_ep_group is not None:
-                dist.all_reduce(expert_norm_sq, op=dist.ReduceOp.SUM, group=ep_cfg.dispatch_ep_group)
-            total_norm_sq = total_norm_sq + expert_norm_sq
+            dispatch_group = ep_cfg.dispatch_ep_group
+            if (
+                fsdp_norm_sq is not None
+                and dispatch_group is not None
+                and _same_process_group_ranks(fsdp_group, dispatch_group)
+            ):
+                # Same rank set (single-group EP, deferred-DP EP, PP+EP stage): coalesce both scalar SUMs into one.
+                pair = torch.stack((fsdp_norm_sq, expert_norm_sq))
+                dist.all_reduce(pair, op=dist.ReduceOp.SUM, group=dispatch_group)
+                total_norm_sq = total_norm_sq + pair[0] + pair[1]
+            else:
+                if fsdp_norm_sq is not None:
+                    dist.all_reduce(fsdp_norm_sq, op=dist.ReduceOp.SUM, group=fsdp_group)
+                    total_norm_sq = total_norm_sq + fsdp_norm_sq
+                if dispatch_group is not None:
+                    dist.all_reduce(expert_norm_sq, op=dist.ReduceOp.SUM, group=dispatch_group)
+                total_norm_sq = total_norm_sq + expert_norm_sq
+        elif fsdp_norm_sq is not None:
+            dist.all_reduce(fsdp_norm_sq, op=dist.ReduceOp.SUM, group=fsdp_group)
+            total_norm_sq = total_norm_sq + fsdp_norm_sq
 
         if self._pp_chain_group is not None:
             dist.all_reduce(total_norm_sq, op=dist.ReduceOp.SUM, group=self._pp_chain_group)

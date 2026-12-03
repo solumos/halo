@@ -42,15 +42,34 @@ class EPGradSyncMixin:
         construction hooks never saw; returns how many."""
         return self._hook_dp_averaged_params()
 
+    def detach_dp_average_grad_hooks(self) -> int:
+        """Remove every in-backward DP-average hook on this layer so the trainer's bucketed post-backward sweep owns
+        their reduction instead; returns how many were removed."""
+        hooks = getattr(self, "_grad_sync_hooks", None)
+        if not hooks:
+            return 0
+        count = len(hooks)
+        for handle in hooks:
+            handle.remove()
+        hooks.clear()
+        return count
+
     def synced_trainable_param_ids(self) -> set:
         """Ids of the trainable params this layer keeps DP/EP-consistent: all under the FSDP-sharded or deferred sweep,
-        else the experts and adapters (the sweep's divide), router and replicated submodules (the router hook)."""
+        else the experts and adapters (the sweep's divide), router and replicated submodules (the router hook or
+        bucketed post-backward sweep)."""
         trainable = {id(p) for p in self.parameters() if p.requires_grad}
         if not self.ep_config.uses_backward_grad_hooks:
             return trainable
         ids = {id(p) for _n, p in self.expert_named_params() if p.requires_grad}
-        ids |= {id(p) for _n, p in self._dp_averaged_named_params() if p.requires_grad}
+        ids |= {id(p) for _n, p in self.dp_averaged_named_params() if p.requires_grad}
         return ids
+
+    def dp_averaged_named_params(self) -> list:
+        """What the single-group DP average reduces: the live router, ``modules_to_save`` copy included, and replicas."""
+        router = self._live_router_module()
+        router_params = list(router.named_parameters()) if router is not None else []
+        return router_params + self.replicated_named_params()
 
     def _install_gradient_sync_hooks(self) -> None:
         self._hook_dp_averaged_params()
@@ -61,13 +80,7 @@ class EPGradSyncMixin:
         if not (self.ep_config.uses_backward_grad_hooks and self.ep_config.has_grad_sync_peers):
             return 0
         dp_hook = build_dp_average_grad_hook(self.ep_config)
-        trainable = [param for _, param in self._dp_averaged_named_params() if param.requires_grad]
+        trainable = [param for _, param in self.dp_averaged_named_params() if param.requires_grad]
         for param in trainable:
             self._grad_sync_hooks.append(param.register_post_accumulate_grad_hook(dp_hook))
         return len(trainable)
-
-    def _dp_averaged_named_params(self) -> list:
-        """What the router hook DP-averages: the live router, ``modules_to_save`` copy included, and replicas."""
-        router = self._live_router_module()
-        router_params = list(router.named_parameters()) if router is not None else []
-        return router_params + self.replicated_named_params()
