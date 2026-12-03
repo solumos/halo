@@ -15,6 +15,7 @@ from halo.distributed.expert_parallel.config import EPConfig
 from halo.distributed.expert_parallel.moe_layer.grad_sync import build_dp_average_grad_hook
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.trainers.distributed_trainer import DistributedTrainerMixin
+from halo.trainers.parallelism.grad_clipping import _same_process_group_ranks
 from tests.common.parallelism import built_ep_config, make_parallelism_config, stubbed_process_groups
 
 _GS_MOD = "halo.distributed.expert_parallel.moe_layer.grad_sync"
@@ -397,48 +398,238 @@ def test_restore_time_zero_lr_step_does_not_run_the_sweep():
     assert calls == [1], "the first real step's sweep must still run exactly once"
 
 
-def test_single_group_ep_norm_coalesces_fsdp_and_expert_all_reduce():
-    """When FSDP and EP dispatch share one rank group (single-node ep8), their squared norms reduce in one
-    collective; when they span different groups (ep2), both collectives run."""
-    shared_group = object()
-    other_group = object()
-    expert = nn.Parameter(torch.zeros(2))
-    expert.grad = torch.tensor([3.0, 4.0])  # norm_sq = 25
-    non_expert = nn.Parameter(torch.zeros(2))
-    non_expert.grad = torch.tensor([1.0, 2.0])  # norm_sq = 5
+def test_single_group_bucketed_router_sync_matches_router_hook_and_skips_non_ep_plain():
+    """Bucketed single-group router sync must reduce only EP router/replicated params with ``SUM / stage_world_size``,
+    match ``build_dp_average_grad_hook`` bit for bit, and leave non-EP plain params (e.g. TP-sliced sinks) untouched."""
+    expert = nn.Parameter(torch.zeros(2, 2))
+    router = nn.Parameter(torch.zeros(4, 3, dtype=torch.float32))
+    latent = nn.Parameter(torch.zeros(3, 3, dtype=torch.bfloat16))
+    non_ep_plain = nn.Parameter(torch.zeros(2, 2, dtype=torch.float32))
+    model = nn.Module()
+    model.expert = expert
+    model.router = router
+    model.latent = latent
+    model.non_ep_plain = non_ep_plain
 
-    for ep_group, expected_groups in ((shared_group, [shared_group]), (other_group, [shared_group, other_group])):
-        model = nn.Module()
-        model.expert = expert
-        model.non_expert = non_expert
+    torch.manual_seed(7)
+    r_rank0, r_rank1 = torch.randn_like(router), torch.randn_like(router)
+    l_rank0, l_rank1 = torch.randn_like(latent), torch.randn_like(latent)
+    expert.grad = torch.full_like(expert, 8.0)
+    router.grad = r_rank0.clone()
+    latent.grad = l_rank0.clone()
+    non_ep_plain.grad = torch.full_like(non_ep_plain, 13.0)
+
+    # Reference: per-param router_grad_hook on the exact same two-rank sum.
+    ref_router = nn.Parameter(torch.zeros_like(router))
+    ref_latent = nn.Parameter(torch.zeros_like(latent))
+    ref_router.grad = r_rank0.clone()
+    ref_latent.grad = l_rank0.clone()
+    scope_group = object()
+    ep_cfg = SimpleNamespace(
+        sweep_reduces_across_replicas=False,
+        runs_post_backward_sweep=True,
+        expert_replica_group=None,
+        stage_world_size=2,
+        expert_tp_size=1,
+        fp32_grad_reduce=True,
+        dp_scope_group=scope_group,
+    )
+    hook = build_dp_average_grad_hook(ep_cfg)
+
+    def _ref_all_reduce(buf, *, op=None, group=None):
+        assert op == torch.distributed.ReduceOp.SUM and group is scope_group
+        peer = r_rank1 if buf.numel() == r_rank1.numel() else l_rank1.float()
+        buf.add_(peer.reshape_as(buf))
+
+    with (
+        patch("halo.distributed.grad_reduce.dist.all_reduce", side_effect=_ref_all_reduce),
+        patch(f"{_GS_MOD}.should_sync_gradients", return_value=True),
+    ):
+        hook(ref_router)
+        hook(ref_latent)
+
+    # Candidate: bucketed single-group sweep.
+    layer = SimpleNamespace(
+        dp_averaged_named_params=lambda: [("gate.weight", router), ("fc1_latent_proj.weight", latent)]
+    )
+    host = SimpleNamespace(
+        _ep_config=ep_cfg,
+        _bucketed_ep_router_sync=True,
+        state=SimpleNamespace(global_step=0),
+        _ep_layers=lambda: [layer],
+        _get_sharded_expert_param_ids=lambda: {id(expert)},
+        _get_ep_param_ids=lambda: {id(expert), id(router), id(latent)},
+        _top_level_model=lambda: model,
+    )
+    host._classify_deferred_params = MethodType(DistributedTrainerMixin._classify_deferred_params, host)
+    host._dp_averaged_ep_params = MethodType(DistributedTrainerMixin._dp_averaged_ep_params, host)
+
+    bucket_calls: list[tuple[int, object, object]] = []
+
+    class _DoneWork:
+        def wait(self):
+            pass
+
+    def _bucket_all_reduce(buf, *, op=None, group=None, async_op=False):
+        assert group is scope_group
+        if op == torch.distributed.ReduceOp.MAX:
+            return None
+        assert op == torch.distributed.ReduceOp.SUM
+        bucket_calls.append((buf.numel(), buf.dtype, group))
+        peer = r_rank1 if buf.numel() == r_rank1.numel() else l_rank1.float()
+        buf.add_(peer.reshape_as(buf))
+        return _DoneWork() if async_op else None
+
+    with (
+        patch("halo.distributed.grad_reduce.collective_device", return_value=torch.device("cpu")),
+        patch("halo.distributed.grad_reduce.dist.all_reduce", side_effect=_bucket_all_reduce),
+    ):
+        DistributedTrainerMixin._run_deferred_grad_sweep(host)
+
+    assert len(bucket_calls) == 2, f"expected one bucket per dtype (bf16 + fp32), got {bucket_calls}"
+    assert torch.equal(router.grad, ref_router.grad), "router grad diverged from per-param router_grad_hook"
+    assert torch.equal(latent.grad, ref_latent.grad), "replicated EP grad diverged from per-param router_grad_hook"
+    assert torch.equal(expert.grad, torch.full_like(expert, 4.0)), "expert grad not divided by stage_world_size"
+    assert torch.equal(non_ep_plain.grad, torch.full_like(non_ep_plain, 13.0)), (
+        "non-EP plain param must not be reduced by the single-group EP router sweep"
+    )
+
+
+@pytest.mark.parametrize(("flag", "expect_detached"), [("1", True), ("0", False)], ids=["enabled", "disabled"])
+def test_install_ep_layer_hooks_honors_bucketed_router_sync_flag(monkeypatch, flag, expect_detached):
+    """Single-group full-FT detaches hooks iff ``HALO_EP_BUCKETED_ROUTER_SYNC`` is on; PEFT keeps them either way."""
+    monkeypatch.setenv("HALO_EP_BUCKETED_ROUTER_SYNC", flag)
+    removed: list[int] = []
+
+    class _Handle:
+        def remove(self):
+            removed.append(1)
+
+    class _Layer:
+        def __init__(self):
+            self._grad_sync_hooks = [_Handle(), _Handle()]
+            self.reattached = 0
+
+        def detach_dp_average_grad_hooks(self):
+            count = len(self._grad_sync_hooks)
+            for h in self._grad_sync_hooks:
+                h.remove()
+            self._grad_sync_hooks.clear()
+            return count
+
+        def reattach_dp_average_grad_hooks(self):
+            self.reattached += 1
+            return 1
+
+    layer = _Layer()
+    host = SimpleNamespace(
+        model=nn.Module(),
+        _ep_config=SimpleNamespace(uses_backward_grad_hooks=True, runs_post_backward_sweep=True),
+        _bucketed_ep_router_sync=False,
+        _ep_layers=lambda: [layer],
+    )
+    with patch("halo.trainers.distributed_trainer.register_forward_generation_hook"):
+        DistributedTrainerMixin._install_ep_layer_hooks(host)
+
+    assert host._bucketed_ep_router_sync is expect_detached
+    assert bool(removed) is expect_detached
+    assert bool(layer._grad_sync_hooks) is (not expect_detached)
+
+    # PEFT path: never detaches, always reattaches.
+    peft_layer = _Layer()
+    peft_host = SimpleNamespace(
+        model=nn.Module(),
+        _ep_config=SimpleNamespace(uses_backward_grad_hooks=True, runs_post_backward_sweep=True),
+        _bucketed_ep_router_sync=False,
+        _ep_layers=lambda: [peft_layer],
+    )
+    with (
+        patch("halo.trainers.distributed_trainer.register_forward_generation_hook"),
+        patch("halo.trainers.distributed_trainer.find_peft_model", return_value=object()),
+    ):
+        DistributedTrainerMixin._install_ep_layer_hooks(peft_host)
+    assert not peft_host._bucketed_ep_router_sync
+    assert peft_layer.reattached == 1
+    assert len(peft_layer._grad_sync_hooks) == 2
+
+
+def test_global_grad_norm_coalesces_identical_fsdp_and_ep_groups_only():
+    """FSDP and EP scalar norm-squared SUMs coalesce into one 2-element collective iff both groups share identical
+    global ranks; distinct groups keep separate collectives."""
+    fsdp_group, ep_group = object(), object()
+    other = nn.Parameter(torch.zeros(2, dtype=torch.float32))
+    expert = nn.Parameter(torch.zeros(2, dtype=torch.float32))
+    other.grad = torch.tensor([3.0, 4.0])  # sq = 25
+    expert.grad = torch.tensor([1.0, 2.0])  # sq = 5
+    model = nn.Module()
+    model.other = other
+    model.expert = expert
+
+    def _run(same_ranks: bool):
+        calls: list[tuple[tuple[int, ...], object]] = []
+
+        def _fake_all_reduce(tensor, op=None, group=None):
+            calls.append((tuple(tensor.shape), group))
+            tensor.mul_(2.0)
+
         host = SimpleNamespace(
+            _pp_stage_group=fsdp_group,
+            _pp_chain_group=None,
             _device_mesh=None,
             _fsdp_wrapped=True,
             _ep_config=SimpleNamespace(expert_tp_size=1, expert_tp_group=None, dispatch_ep_group=ep_group),
-            _pp_stage_group=shared_group,
-            _pp_chain_group=None,
-            _top_level_model=lambda m=model: m,
+            _top_level_model=lambda: model,
             _get_sharded_expert_param_ids=lambda: {id(expert)},
             _tp_sharded_plain_param_ids=lambda: set(),
+            _fsdp_shard_group=lambda mesh: fsdp_group,
         )
-        host._bucket_grad_shards = lambda _params: {
-            "expert": [expert.grad],
-            "fsdp_full": [non_expert.grad],
-            "tp1d": [],
-            "tp2d": [],
-            "dp": [],
-            "other": [],
-        }
-        calls: list = []
+        host._bucket_grad_shards = MethodType(DistributedTrainerMixin._bucket_grad_shards, host)
+        with (
+            patch("halo.trainers.parallelism.grad_clipping.current_device", return_value=torch.device("cpu")),
+            patch("halo.trainers.parallelism.grad_clipping._same_process_group_ranks", return_value=same_ranks),
+            patch("halo.trainers.parallelism.grad_clipping.dist.all_reduce", side_effect=_fake_all_reduce),
+        ):
+            norm = DistributedTrainerMixin._compute_global_grad_norm(host, [other, expert])
+        return norm, calls
 
-        def fake_all_reduce(tensor, op=None, group=None):
-            calls.append(group)
-            tensor.mul_(2.0)  # simulate 2 identical ranks
+    coalesced_norm, coalesced_calls = _run(same_ranks=True)
+    separate_norm, separate_calls = _run(same_ranks=False)
 
-        with patch("halo.trainers.parallelism.grad_clipping.dist.all_reduce", fake_all_reduce):
-            got = DistributedTrainerMixin._compute_global_grad_norm(host, list(model.parameters()))
-        assert calls == expected_groups
-        assert got.item() == pytest.approx((2.0 * (25.0 + 5.0)) ** 0.5, rel=1e-6)
+    assert coalesced_calls == [((2,), ep_group)], coalesced_calls
+    assert separate_calls == [((), fsdp_group), ((), ep_group)], separate_calls
+    assert torch.equal(coalesced_norm, separate_norm)
+    assert float(coalesced_norm) == pytest.approx((25.0 + 2.0 * 5.0) ** 0.5)
+
+
+def test_same_process_group_ranks_handles_default_subgroups_and_mocks():
+    """``_same_process_group_ranks`` matches identical handles, default vs full-world groups, and matching subgroups,
+    while returning False for differing subgroups or non-ProcessGroup stubs."""
+
+    class _FakePG:
+        def __init__(self, ranks):
+            self.ranks = ranks
+
+    pg_world = _FakePG([0, 1, 2, 3])
+    pg_world_dup = _FakePG([0, 1, 2, 3])
+    pg_half = _FakePG([0, 1])
+
+    assert _same_process_group_ranks(pg_world, pg_world)
+    assert not _same_process_group_ranks(object(), object())
+
+    with (
+        patch("halo.trainers.parallelism.grad_clipping.dist.ProcessGroup", _FakePG),
+        patch("halo.trainers.parallelism.grad_clipping.dist.is_available", return_value=True),
+        patch("halo.trainers.parallelism.grad_clipping.dist.is_initialized", return_value=True),
+        patch("halo.trainers.parallelism.grad_clipping.dist.get_world_size", return_value=4),
+        patch(
+            "halo.trainers.parallelism.grad_clipping.dist.get_process_group_ranks",
+            side_effect=lambda pg: pg.ranks,
+        ),
+    ):
+        assert _same_process_group_ranks(None, pg_world)
+        assert _same_process_group_ranks(pg_world, pg_world_dup)
+        assert not _same_process_group_ranks(pg_world, pg_half)
+        assert not _same_process_group_ranks(pg_world, object())
 
 
 if __name__ == "__main__":

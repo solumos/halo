@@ -2,6 +2,7 @@
 the step-pre-hooks that run them on a step that missed the clip."""
 
 import logging
+from collections import defaultdict
 from collections.abc import Callable
 
 import torch
@@ -58,9 +59,30 @@ def claim_optimizer_step(trainer, marker_attr: str) -> bool:
     return True
 
 
+def _scale_grads_in_place(grads: list[torch.Tensor], divisor: int) -> None:
+    """Scale ``grads`` by ``1 / divisor`` in place, batching same-(device, dtype) tensors via ``_foreach_mul_`` so
+    multi-tensor launches match CUDA's reciprocal-multiply ``div_`` rounding without per-tensor kernel churn."""
+    if not grads or divisor == 1:
+        return
+    if len(grads) == 1:
+        grads[0].div_(divisor)
+        return
+    inv = 1.0 / divisor
+    by_bucket: dict[tuple[torch.device, torch.dtype], list[torch.Tensor]] = defaultdict(list)
+    for grad in grads:
+        by_bucket[(grad.device, grad.dtype)].append(grad)
+    for bucket in by_bucket.values():
+        if len(bucket) == 1:
+            bucket[0].div_(divisor)
+        else:
+            torch._foreach_mul_(bucket, inv)
+
+
 class GradientSyncMixin:
     # Set by the mode ladder over a quantized base: FSDP2 cannot shard it, so the trainer's own sweep is the sync.
     _qlora_grad_sync: bool = False
+    # Set when single-group EP router/replicated hooks are detached in favour of the bucketed post-backward sweep.
+    _bucketed_ep_router_sync: bool = False
 
     def _install_grad_accum_window(self) -> None:
         """Cache the FSDP2 modules :meth:`_set_window_end` toggles: empty unless ``fsdp_reshard_after_backward=False``
@@ -176,12 +198,22 @@ class GradientSyncMixin:
         fp32 = ep_cfg.fp32_grad_reduce
 
         if not ep_cfg.sweep_reduces_across_replicas:
-            # One EP group, its router averaged by the in-backward hook: the combine already summed every rank's
-            # tokens, so the experts take only the divide, with no collective. ``_foreach_mul_`` by the reciprocal
-            # matches per-tensor ``div_``'s CUDA reciprocal rounding (exact for power-of-2 divisors) in one launch.
-            expert_grads = [param.grad for param in expert_params if param.grad is not None]
-            if expert_grads:
-                torch._foreach_mul_(expert_grads, 1.0 / expert_divisor)
+            # One EP group: the combine already summed every rank's tokens, so the experts take only the divide, with
+            # no collective. Batched reciprocal multiply matches CUDA's per-tensor div_ rounding while collapsing
+            # per-expert kernels into one multi-tensor launch per (device, dtype).
+            _scale_grads_in_place([p.grad for p in expert_params if p.grad is not None], expert_divisor)
+            if getattr(self, "_bucketed_ep_router_sync", False):
+                # Same SUM + /stage_world_size as router_grad_hook, coalesced into bucketed collectives.
+                router_params = self._dp_averaged_ep_params()
+                if router_params:
+                    router_grads = [p.grad for p in agree_grad_presence(router_params, ep_cfg.dp_scope_group)]
+                    reduce_grads_bucketed(
+                        router_grads,
+                        op=dist.ReduceOp.SUM,
+                        divisor=ep_cfg.stage_world_size,
+                        group=ep_cfg.dp_scope_group,
+                        fp32=fp32,
+                    )
             return
 
         if replica_group is not None:
@@ -192,9 +224,7 @@ class GradientSyncMixin:
         else:
             # R==1: the combine already summed every replica, so only the storage-dtype divide remains,
             # and with no collective an expert this rank never touched keeps grad None.
-            expert_grads = [p.grad for p in expert_params if p.grad is not None]
-            if expert_grads:
-                torch._foreach_div_(expert_grads, expert_divisor)
+            _scale_grads_in_place([p.grad for p in expert_params if p.grad is not None], expert_divisor)
         # DP-scope AVG, not data_parallel_size: the per-rank loss is mean-normalized.
         world_grads = [p.grad for p in agree_grad_presence(world_params, ep_cfg.dp_scope_group)]
         reduce_grads_bucketed(world_grads, op=dist.ReduceOp.AVG, group=ep_cfg.dp_scope_group, fp32=fp32)
@@ -208,6 +238,17 @@ class GradientSyncMixin:
             )
         replica_grads = [p.grad._local_tensor for p in agree_grad_presence(replica_params, replica_group)]
         reduce_grads_bucketed(replica_grads, op=dist.ReduceOp.AVG, group=replica_group, fp32=fp32)
+
+    def _dp_averaged_ep_params(self) -> list[nn.Parameter]:
+        """Trainable router and replicated-EP params owned by this trainer's EP layers, in deterministic layer order."""
+        seen: set[int] = set()
+        params: list[nn.Parameter] = []
+        for layer in self._ep_layers():
+            for _name, param in layer.dp_averaged_named_params():
+                if param.requires_grad and id(param) not in seen:
+                    seen.add(id(param))
+                    params.append(param)
+        return params
 
     def _classify_deferred_params(self, ep_cfg) -> tuple[list[nn.Parameter], list[nn.Parameter], list[nn.Parameter]]:
         """``(expert, world, replica)``: expert FFN shards (SUM over replicas, then the DP divide), router / replicated
