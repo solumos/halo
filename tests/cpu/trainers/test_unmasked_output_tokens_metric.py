@@ -290,5 +290,57 @@ def test_non_dp_replication_factor_matches_the_ranks_sharing_a_batch():
         assert config.non_dp_replication_factor == config.world_size // config.data_parallel_size
 
 
+def test_drain_step_work_coalesces_with_log_into_one_collective(monkeypatch):
+    """``drain_step_work`` drains input tokens, data wait, output tokens, FLOPs and local attention work in one
+    collective so the immediately following ``log()`` issues zero collectives."""
+    combined_calls = []
+    fallback_calls = []
+
+    def fake_combined(reduced, local):
+        combined_calls.append(([float(v) for v in reduced], [float(v) for v in local]))
+        # Simulate 2 ranks: peer adds [40, 0.5, 3, 7e9] to reduced; local stays untouched.
+        peer = [40.0, 0.5, 3.0, 7.0e9]
+        return [float(a) + b for a, b in zip(reduced, peer, strict=True)], [float(v) for v in local]
+
+    def fake_world_sums(values):
+        fallback_calls.append([float(v) for v in values])
+        return [float(v) for v in values]
+
+    monkeypatch.setattr(token_metrics, "world_sums_with_local", fake_combined)
+    monkeypatch.setattr(token_metrics, "world_sums", fake_world_sums)
+    monkeypatch.setattr(token_metrics, "get_global_world_size", lambda: 2)
+
+    me = _fake_log_self(global_step=3)
+    me.args = types.SimpleNamespace(include_num_input_tokens_seen="all")
+    me.control = types.SimpleNamespace(should_log=False)
+    me._unsummed_input_tokens = torch.tensor(24)
+    me._data_wait_seconds = 1.5
+    me.current_flos = 5.0e9
+    me._accumulate_unmasked_output_tokens(torch.tensor(5))
+    me._local_attention_work_accum = torch.tensor([1234.0, 4.0])
+
+    flops, docs, wait = me.drain_step_work()
+    assert len(combined_calls) == 1
+    assert flops == pytest.approx(1234.0) and docs == 4 and wait == pytest.approx(1.0)
+    assert me.state.num_input_tokens_seen == 64 and me._unsummed_input_tokens == 0
+    assert me.state.total_flos == pytest.approx(1.2e10) and me.current_flos == 0
+    assert me._cumulative_unmasked_output_tokens == 8
+
+    # store_flos on the same step (e.g. save without log) and log() both skip redundant collectives.
+    me.store_flos()
+    logs = {}
+    me.log(logs)
+    assert fallback_calls == [], "log() and store_flos() must not run a second collective after drain_step_work"
+    assert logs["num_unmasked_output_tokens_seen"] == 8
+
+    # Without drain_step_work on the next step (e.g. efficiency callback disabled), log() falls back normally.
+    me.state.global_step = 4
+    me._accumulate_unmasked_output_tokens(torch.tensor(6))
+    logs2 = {}
+    me.log(logs2)
+    assert len(fallback_calls) == 1
+    assert logs2["num_unmasked_output_tokens_seen"] == 14
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

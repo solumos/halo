@@ -13,7 +13,7 @@ import torch
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.models.attention.tree_plan import TREE_ATTENTION_KEY
 from halo.runtime.ranks import get_global_world_size, is_global_main_process
-from halo.trainers.metrics.world_metrics import world_sums
+from halo.trainers.metrics.world_metrics import world_sums, world_sums_with_local
 
 logger = logging.getLogger(__name__)
 
@@ -52,6 +52,14 @@ def count_attended_tokens(inputs: Mapping[str, torch.Tensor | Any]) -> torch.Ten
     return total
 
 
+def _record_output_tokens(trainer, raw_world_output_tokens: float) -> None:
+    """Fold world-summed loss tokens into ``trainer._cumulative_unmasked_output_tokens`` once some rank contributes."""
+    output_tokens = int(raw_world_output_tokens) // trainer.parallelism_config.non_dp_replication_factor
+    previous = getattr(trainer, "_cumulative_unmasked_output_tokens", None)
+    if previous is not None or output_tokens > 0:
+        trainer._cumulative_unmasked_output_tokens = (previous or 0) + output_tokens
+
+
 class _TimedIterator:
     """Reports the host seconds each ``next`` blocks, the end of an epoch included."""
 
@@ -80,6 +88,8 @@ class TokenMetricsMixin:
     _unsummed_input_tokens: int | torch.Tensor = 0
     # Seconds this rank blocked fetching batches since the last :meth:`drain_step_work`.
     _data_wait_seconds: float = 0.0
+    # Step whose token and FLOPs counters :meth:`drain_step_work` already world-reduced into state.
+    _token_counts_drained_step: int | None = None
 
     def _track_num_input_tokens(self, inputs) -> None:
         """In HF's ``"all"`` mode each micro-batch adds its attended tokens (:func:`count_attended_tokens`), padding
@@ -90,6 +100,7 @@ class TokenMetricsMixin:
             return
         # Environmental GRPO's epoch hands rollout rows, not a tensor batch: they hold no token group to count yet.
         if isinstance(inputs, Mapping):
+            self._token_counts_drained_step = None
             self._unsummed_input_tokens = self._unsummed_input_tokens + count_attended_tokens(inputs)
 
     def time_batch_fetches(self, epoch_iterator: Iterator) -> Iterator:
@@ -111,10 +122,12 @@ class TokenMetricsMixin:
         return extra_sum
 
     def store_flos(self) -> None:
-        """COLLECTIVE off a logged step. A logged step's one all-reduce carries the count
-        (:meth:`_drain_token_counts`); a save and the end of training sum it here, before ``trainer_state.json`` is
-        written."""
+        """COLLECTIVE off a logged step when :meth:`drain_step_work` has not already drained this step. A save and the
+        end of training sum ``current_flos`` here before ``trainer_state.json`` is written."""
         if self.control.should_log:
+            return
+        step = getattr(getattr(self, "state", None), "global_step", None)
+        if step is not None and getattr(self, "_token_counts_drained_step", None) == step:
             return
         (flos,) = world_sums([self.current_flos])
         self.state.total_flos += flos
@@ -188,16 +201,47 @@ class TokenMetricsMixin:
     def drain_step_work(self) -> tuple[float, int, float]:
         """COLLECTIVE in HF's ``"all"`` mode, once per optimizer step: ``(attention FLOPs, documents, data-wait
         seconds)``. The first two are rank-local, as each pipeline stage costs documents through its own layer slice;
-        the wait is the mean over ranks."""
+        the wait is the mean over ranks. On a distributed trainer in ``"all"`` mode, input tokens, output tokens,
+        FLOPs, data wait and attention work share one all-reduce and one host sync so ``log()`` does none."""
+        accum = getattr(self, "_local_attention_work_accum", None)
+        self._local_attention_work_accum = None
+        if (
+            self.args.include_num_input_tokens_seen == "all"
+            and hasattr(self, "parallelism_config")
+            and hasattr(self, "current_flos")
+        ):
+            out_accum = getattr(self, "_local_unmasked_token_accum", None)
+            local_attn = accum.unbind() if accum is not None else ()
+            reduced, attn = world_sums_with_local(
+                [
+                    self._unsummed_input_tokens,
+                    self._data_wait_seconds,
+                    0 if out_accum is None else out_accum,
+                    self.current_flos,
+                ],
+                local_attn,
+            )
+            input_tokens, wait_sum, output_tokens, flos = reduced
+            self.state.num_input_tokens_seen += int(input_tokens)
+            self.state.total_flos += flos
+            self._unsummed_input_tokens = 0
+            self.current_flos = 0
+            self._local_unmasked_token_accum = None
+            self._data_wait_seconds = 0.0
+            _record_output_tokens(self, output_tokens)
+            self._token_counts_drained_step = getattr(self.state, "global_step", None)
+            data_wait = wait_sum / get_global_world_size()
+            if not attn:
+                return 0.0, 0, data_wait
+            return attn[0], int(attn[1]), data_wait
+
         wait_sum = self._sum_input_tokens(self._data_wait_seconds)
         self._data_wait_seconds = 0.0
         data_wait = (
             wait_sum / get_global_world_size() if self.args.include_num_input_tokens_seen == "all" else wait_sum
         )
-        accum = getattr(self, "_local_attention_work_accum", None)
         if accum is None:
             return 0.0, 0, data_wait
-        self._local_attention_work_accum = None
         flops, documents = accum.tolist()
         return flops, int(documents), data_wait
 
@@ -217,14 +261,20 @@ class TokenMetricsMixin:
     def _accumulate_unmasked_output_tokens(self, local_count):
         if local_count is None:
             return
+        self._token_counts_drained_step = None
         # int64: a float accumulator would round a long window's count.
         local = local_count.detach().long()
         prev = getattr(self, "_local_unmasked_token_accum", None)
         self._local_unmasked_token_accum = local if prev is None else prev + local
 
     def _drain_token_counts(self):
-        """COLLECTIVE. One all-reduce read back once, and all three reset. The loss-token total stays unset until some
-        rank contributes, so sequence-level trainers log nothing."""
+        """COLLECTIVE unless :meth:`drain_step_work` already drained this step. One all-reduce read back once, and all
+        three reset. The loss-token total stays unset until some rank contributes, so sequence-level trainers log
+        nothing."""
+        step = getattr(getattr(self, "state", None), "global_step", None)
+        if step is not None and getattr(self, "_token_counts_drained_step", None) == step:
+            self._token_counts_drained_step = None
+            return
         accum = getattr(self, "_local_unmasked_token_accum", None)
         input_tokens, output_tokens, flos = world_sums(
             [self._unsummed_input_tokens, 0 if accum is None else accum, self.current_flos]
@@ -234,10 +284,7 @@ class TokenMetricsMixin:
         self._unsummed_input_tokens = 0
         self.current_flos = 0
         self._local_unmasked_token_accum = None
-        output_tokens = int(output_tokens) // self.parallelism_config.non_dp_replication_factor
-        previous = getattr(self, "_cumulative_unmasked_output_tokens", None)
-        if previous is not None or output_tokens > 0:
-            self._cumulative_unmasked_output_tokens = (previous or 0) + output_tokens
+        _record_output_tokens(self, output_tokens)
 
     def _warn_once_on_empty_labels(self, inputs: dict) -> None:
         """Warn once if a batch has no training signal (every label -100, pad or eos). First optimizer step only: the

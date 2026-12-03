@@ -859,5 +859,42 @@ def test_the_distributed_trainer_guards_a_callers_prebuilt_scheduler(tmp_path, o
     assert all(torch.isfinite(param).all() for param in trainer.model.parameters())
 
 
+@pytest.mark.parametrize("as_kwarg", [False, True], ids=["positional", "keyword"])
+def test_maybe_log_save_evaluate_forwards_settled_float_grad_norm(as_kwarg):
+    """Once the verdict settled the norm on the host, ``_maybe_log_save_evaluate`` hands HF that Python ``float`` so
+    HF does not issue a second ``grad_norm.item()`` host sync."""
+    me = guarded(optimizer_cls=AdamWBF16)
+    guarded_step(me, 0.5)
+    captured_args = []
+
+    class _Base:
+        def _maybe_log_save_evaluate(self, tr_loss, *args, **kwargs):
+            captured_args.append(kwargs["grad_norm"] if "grad_norm" in kwargs else args[0])
+
+    class _Host(NonFiniteStepGuardMixin, _Base):
+        pass
+
+    host = object.__new__(_Host)
+    host.optimizer = me.optimizer
+    host.model = me.model
+    host.state = me.state
+    host.control = SimpleNamespace(should_log=True, should_evaluate=False, should_save=False)
+    host._globalstep_last_logged = 0
+    host._unread_verdict = me._unread_verdict
+    host._verdict_norm = me._verdict_norm
+    host._verdict_copied = me._verdict_copied
+    expected_norm = float(me._verdict_norm)
+
+    blocked_norm = torch.tensor(expected_norm).as_subclass(_NoHostRead)
+    if as_kwarg:
+        host._maybe_log_save_evaluate(me._tr_loss, grad_norm=blocked_norm)
+    else:
+        host._maybe_log_save_evaluate(me._tr_loss, blocked_norm)
+
+    assert len(captured_args) == 1
+    assert type(captured_args[0]) is float
+    assert captured_args[0] == pytest.approx(expected_norm)
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
