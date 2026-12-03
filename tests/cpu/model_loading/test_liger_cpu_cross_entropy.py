@@ -66,5 +66,7 @@ def test_flce_fallback_binds_upstream_signature(monkeypatch):
     assert len(bound_calls) == 1
     if "chunk_mem_const" in upstream_sig.parameters:
         assert bound_calls[0]["chunk_mem_const"] == 8
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
