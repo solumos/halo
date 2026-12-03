@@ -143,5 +143,58 @@ def test_every_multi_group_rank_holds_an_expert_replica_group():
         assert checked == world, (shape, checked)
 
 
+def test_single_group_expert_sweep_batches_multi_tensor_divide_by_dtype():
+    """Multiple expert grads scale via ``torch._foreach_mul_`` grouped by dtype (avoiding per-expert kernel churn)
+    with no collectives and exact ``div_`` parity."""
+    e0 = nn.Parameter(torch.zeros(2, 2, dtype=torch.float32))
+    e1 = nn.Parameter(torch.zeros(2, 2, dtype=torch.float32))
+    e2 = nn.Parameter(torch.zeros(2, 2, dtype=torch.bfloat16))
+    e3 = nn.Parameter(torch.zeros(2, 2, dtype=torch.bfloat16))
+    e0.grad = torch.full((2, 2), 8.0, dtype=torch.float32)
+    e1.grad = torch.full((2, 2), 16.0, dtype=torch.float32)
+    e2.grad = torch.full((2, 2), 8.0, dtype=torch.bfloat16)
+    e3.grad = None  # Zero-token expert keeps grad None.
+    model = nn.Module()
+    model.e0, model.e1, model.e2, model.e3 = e0, e1, e2, e3
+    expert_ids = {id(e0), id(e1), id(e2), id(e3)}
+    host = SimpleNamespace(
+        _ep_config=SimpleNamespace(
+            sweep_reduces_across_replicas=False,
+            runs_post_backward_sweep=True,
+            expert_replica_group=None,
+            stage_world_size=8,
+            expert_tp_size=1,
+            fp32_grad_reduce=False,
+        ),
+        state=SimpleNamespace(global_step=0),
+        _get_sharded_expert_param_ids=lambda: expert_ids,
+        _get_ep_param_ids=lambda: expert_ids,
+        _top_level_model=lambda: model,
+    )
+    host._classify_deferred_params = MethodType(DistributedTrainerMixin._classify_deferred_params, host)
+
+    foreach_calls: list[tuple[int, torch.dtype, float]] = []
+    real_foreach_mul = torch._foreach_mul_
+
+    def _spy_foreach_mul(tensors, scalar):
+        foreach_calls.append((len(tensors), tensors[0].dtype, scalar))
+        return real_foreach_mul(tensors, scalar)
+
+    def _forbid_collective(*_args, **_kwargs):
+        raise AssertionError("single-group expert divide must issue no collective")
+
+    with (
+        patch.object(torch, "_foreach_mul_", _spy_foreach_mul),
+        patch.object(dist, "all_reduce", _forbid_collective),
+    ):
+        DistributedTrainerMixin._run_deferred_grad_sweep(host)
+
+    assert foreach_calls == [(2, torch.float32, 0.125)], foreach_calls
+    assert torch.equal(e0.grad, torch.full((2, 2), 1.0, dtype=torch.float32))
+    assert torch.equal(e1.grad, torch.full((2, 2), 2.0, dtype=torch.float32))
+    assert torch.equal(e2.grad, torch.full((2, 2), 1.0, dtype=torch.bfloat16))
+    assert e3.grad is None
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
