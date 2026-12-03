@@ -8,6 +8,12 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from halo.distributed.expert_parallel.moe_layer.shared_experts_layer import EPGroupLimitedMoELayerBase
+from halo.kernels.muse_spark import (
+    MAX_FUSED_POST_EXPERT_HIDDEN,
+    input_scaled_rms_norm_weighted_unpermute,
+    warm_post_expert_unpermute,
+)
+from halo.models.families.muse_spark import uses_muse_spark_kernels
 from halo.models.moe.family_specs import MUSE_SPARK
 
 
@@ -51,6 +57,52 @@ class EPMuseSparkMoELayer(EPGroupLimitedMoELayerBase):
 
     def _post_expert_ffn(self, y_raw: torch.Tensor) -> torch.Tensor:
         return self.experts.post_expert_norm(y_raw)
+
+    def _can_fuse_post_expert_unpermute(self, y_raw: torch.Tensor) -> bool:
+        norm = self.experts.post_expert_norm
+        weight = norm.weight
+        return (
+            uses_muse_spark_kernels()
+            and y_raw.is_cuda
+            and y_raw.numel() > 0
+            and y_raw.shape[-1] <= MAX_FUSED_POST_EXPERT_HIDDEN
+            and y_raw.shape[-1] == weight.numel()
+            and y_raw.dtype in (torch.bfloat16, torch.float16, torch.float32)
+            and weight.dtype in (torch.bfloat16, torch.float16, torch.float32)
+            and type(weight) in (nn.Parameter, torch.Tensor)
+            and not hasattr(weight, "_local_tensor")
+            and not (
+                norm._forward_hooks or norm._forward_pre_hooks or norm._backward_hooks or norm._backward_pre_hooks
+            )
+        )
+
+    def _post_expert_and_unpermute(
+        self,
+        y_raw: torch.Tensor,
+        sorted_weights: torch.Tensor,
+        sorted_token_idx: torch.Tensor,
+        inv_map: torch.Tensor,
+        output_dtype: torch.dtype,
+    ) -> torch.Tensor:
+        y_cast = y_raw.to(output_dtype)
+        if self._can_fuse_post_expert_unpermute(y_cast):
+            norm = self.experts.post_expert_norm
+            return input_scaled_rms_norm_weighted_unpermute(
+                y_cast, norm.weight, sorted_weights.to(output_dtype), sorted_token_idx, inv_map, norm.eps
+            )
+        return super()._post_expert_and_unpermute(y_raw, sorted_weights, sorted_token_idx, inv_map, output_dtype)
+
+    def _warm_expert_kernels(self, device: torch.device, dtype: torch.dtype, hidden: int, top_k: int) -> None:
+        was_warmed = self._expert_kernels_warmed
+        super()._warm_expert_kernels(device, dtype, hidden, top_k)
+        if not was_warmed and self._use_grouped_mm and uses_muse_spark_kernels() and device.type == "cuda":
+            norm = self.experts.post_expert_norm
+            with (
+                torch.inference_mode(False),
+                torch.enable_grad(),
+                torch.autograd.graph.saved_tensors_hooks(lambda t: t, lambda t: t),
+            ):
+                warm_post_expert_unpermute(hidden, top_k, device, dtype, norm.weight.dtype, float(norm.eps))
 
     def _dispatch_compute_combine(
         self, flat: torch.Tensor, experts: torch.Tensor, weights: torch.Tensor, input_dtype: torch.dtype

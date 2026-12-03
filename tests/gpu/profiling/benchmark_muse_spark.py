@@ -26,8 +26,11 @@ from transformers.models.muse_spark.modeling_muse_spark import (
     apply_rotary_pos_emb,
 )
 
+from halo.kernels.moe_permute import MoEWeightedUnpermute, build_inv_map
 from halo.kernels.muse_spark import (
+    input_scaled_rms_norm,
     input_scaled_rms_norm_residual_gate,
+    input_scaled_rms_norm_weighted_unpermute,
     qk_rms_norm_rope_bthd,
     rms_norm_residual_gate,
     rms_norm_sigmoid_gate,
@@ -143,6 +146,10 @@ def _fused_head(lm_head, x_h, targets):
     ).loss
 
 
+def _unfused_post_exp_unperm(x_exp, nw, sw, tok_idx, inv_map):
+    return MoEWeightedUnpermute.apply(input_scaled_rms_norm(x_exp, nw, 1e-8), sw, tok_idx, inv_map)
+
+
 def _bench_for_tokens(tokens: int, calls: int, modules: dict[str, nn.Module], dtype: torch.dtype) -> None:
     post_exp = modules["post_exp"]
     centered = modules["centered"]
@@ -159,6 +166,21 @@ def _bench_for_tokens(tokens: int, calls: int, modules: dict[str, nn.Module], dt
     os.environ[KNOB] = "1"
     f1 = _time_fwd_bwd(functools.partial(post_exp, x_exp), (x_exp,), calls)
     _report("post_expert_norm [8T,4096]", e1, f1, 62)
+
+    tok_idx = torch.arange(tokens, device="cuda", dtype=torch.long).repeat_interleave(8)
+    inv_map = build_inv_map(tok_idx, tokens, 8)
+    sw = torch.randn(tokens * 8, device="cuda", dtype=dtype, requires_grad=True)
+    e1b = _time_fwd_bwd(
+        functools.partial(_unfused_post_exp_unperm, x_exp, post_exp.weight, sw, tok_idx, inv_map), (x_exp, sw), calls
+    )
+    f1b = _time_fwd_bwd(
+        functools.partial(
+            input_scaled_rms_norm_weighted_unpermute, x_exp, post_exp.weight, sw, tok_idx, inv_map, 1e-8
+        ),
+        (x_exp, sw),
+        calls,
+    )
+    _report("post_exp_norm+unperm [8T,4096]", e1b, f1b, 62)
 
     x_h = torch.randn(tokens, 8192, device="cuda", dtype=dtype, requires_grad=True)
     os.environ[KNOB] = "0"

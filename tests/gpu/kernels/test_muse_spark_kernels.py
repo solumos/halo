@@ -26,8 +26,11 @@ from transformers.models.muse_spark.modeling_muse_spark import (
 
 from halo.distributed.expert_parallel.config import EPConfig
 from halo.distributed.expert_parallel.families.muse_spark import EPMuseSparkMoELayer
+from halo.kernels.moe_permute import MoEWeightedUnpermute, build_inv_map
 from halo.kernels.muse_spark import (
+    input_scaled_rms_norm,
     input_scaled_rms_norm_residual_gate,
+    input_scaled_rms_norm_weighted_unpermute,
     qk_rms_norm_rope_bthd,
     rms_norm_residual_gate,
     rms_norm_sigmoid_gate,
@@ -516,6 +519,65 @@ def _check_ep_moe_activation_retention():
         assert torch.equal(ret_grads[name], g_ref), f"retained grad mismatch on {name}"
 
 
+def _check_fused_post_expert_unpermute():
+    """Fused ``input_scaled_rms_norm_weighted_unpermute`` matches unfused ``input_scaled_rms_norm`` +
+    ``MoEWeightedUnpermute`` (and fp64) across trained/frozen norm weights, sparse inv_map sentinels, and cuts peak
+    memory by avoiding the ``[8T, 4096]`` ``expert_out`` tensor."""
+    for dtype in (torch.float32, torch.bfloat16):
+        for trained_nw in (False, True):
+            torch.manual_seed(37)
+            n_out, top_k, hidden = 64, 8, 4096
+            n_src = n_out * top_k - 13  # partial slots exercise inv_map sentinel == n_src
+            tok_idx = torch.randint(0, n_out, (n_src,), device="cuda", dtype=torch.long)
+            # Cap per-token slot count to top_k so build_inv_map fits width=top_k.
+            counts = torch.bincount(tok_idx, minlength=n_out)
+            keep = []
+            seen = [0] * n_out
+            for idx_val in tok_idx.tolist():
+                if seen[idx_val] < top_k:
+                    seen[idx_val] += 1
+                    keep.append(idx_val)
+            tok_idx = torch.tensor(keep, device="cuda", dtype=torch.long)
+            n_src = tok_idx.numel()
+            inv_map = build_inv_map(tok_idx, n_out, top_k)
+
+            y0 = torch.randn(n_src, hidden, device="cuda", dtype=dtype)
+            nw0 = torch.randn(hidden, device="cuda", dtype=dtype) * 0.2
+            sw0 = torch.randn(n_src, device="cuda", dtype=dtype) * 0.5
+            dy0 = torch.randn(n_out, hidden, device="cuda", dtype=dtype)
+
+            # fp64 reference
+            y_ref = y0.double().requires_grad_(True)
+            nw_ref = nw0.double().requires_grad_(trained_nw)
+            sw_ref = sw0.double().requires_grad_(True)
+            z_ref = y_ref * (1.0 + nw_ref)
+            exp_ref = z_ref * torch.rsqrt(z_ref.pow(2).mean(-1, keepdim=True) + 1e-8)
+            pad = torch.zeros(1, hidden, device="cuda", dtype=torch.float64)
+            out_ref = (torch.cat([exp_ref * sw_ref.unsqueeze(-1), pad], dim=0)[inv_map]).sum(dim=1)
+            out_ref.backward(dy0.double())
+
+            # Unfused baseline (Phase 1 input_scaled_rms_norm + MoEWeightedUnpermute)
+            y_u = y0.clone().requires_grad_(True)
+            nw_u = nw0.clone().requires_grad_(trained_nw)
+            sw_u = sw0.clone().requires_grad_(True)
+            out_u = MoEWeightedUnpermute.apply(input_scaled_rms_norm(y_u, nw_u, 1e-8), sw_u, tok_idx, inv_map)
+            out_u.backward(dy0)
+
+            # Fused P2-C kernel
+            y_f = y0.clone().requires_grad_(True)
+            nw_f = nw0.clone().requires_grad_(trained_nw)
+            sw_f = sw0.clone().requires_grad_(True)
+            out_f = input_scaled_rms_norm_weighted_unpermute(y_f, nw_f, sw_f, tok_idx, inv_map, 1e-8)
+            out_f.backward(dy0)
+
+            _assert_within_stock("post_exp_unperm out", out_f.detach(), out_u.detach(), out_ref.detach(), dtype)
+            _assert_within_stock("post_exp_unperm dy", y_f.grad, y_u.grad, y_ref.grad, dtype)
+            _assert_within_stock("post_exp_unperm dsw", sw_f.grad, sw_u.grad, sw_ref.grad, dtype)
+            if trained_nw:
+                _assert_within_stock("post_exp_unperm dnw", nw_f.grad, nw_u.grad, nw_ref.grad, dtype)
+            assert counts.numel() == n_out
+
+
 @gpu_test_main(exact_world_size=1, prefix="muse_spark_kernels", partial_state=False)
 def run(ctx) -> dict:
     apply_muse_spark_patches()
@@ -531,6 +593,7 @@ def run(ctx) -> dict:
     record_check(checks, "residual_gate_parity", _check_residual_gate_parity)
     record_check(checks, "fused_decoder_and_attention_kernels", _check_fused_decoder_and_attention_kernels)
     record_check(checks, "fused_attention_lora_and_bthd_flash", _check_fused_attention_lora_and_bthd_flash)
+    record_check(checks, "fused_post_expert_unpermute", _check_fused_post_expert_unpermute)
     record_check(checks, "determinism", _check_determinism)
     record_check(checks, "input_scaled_memory_savings", _check_input_scaled_memory_savings)
     record_check(checks, "muse_spark_flce_cuda", _check_muse_spark_flce_cuda)

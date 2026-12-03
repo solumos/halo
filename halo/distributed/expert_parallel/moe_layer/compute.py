@@ -334,6 +334,22 @@ class EPExpertComputeMixin:
         overrides it, such as Muse Spark's ``post_expert_norm``)."""
         return y_raw
 
+    def _post_expert_and_unpermute(
+        self,
+        y_raw: torch.Tensor,
+        sorted_weights: torch.Tensor,
+        sorted_token_idx: torch.Tensor,
+        inv_map: torch.Tensor,
+        output_dtype: torch.dtype,
+    ) -> torch.Tensor:
+        """Apply :meth:`_post_expert_ffn` and ``MoEWeightedUnpermute``. Families whose post-expert norm fuses into the
+        unpermute override this seam so both Pass 1 and retained Pass 2 take the fused kernel."""
+        with torch.amp.autocast("cuda", dtype=output_dtype):
+            expert_out = self._post_expert_ffn(y_raw)
+        return MoEWeightedUnpermute.apply(
+            expert_out.to(output_dtype).contiguous(), sorted_weights.to(output_dtype), sorted_token_idx, inv_map
+        )
+
     def _compute_experts_grouped(
         self,
         tokens: torch.Tensor,
@@ -364,13 +380,8 @@ class EPExpertComputeMixin:
                     self._glu_combine_packed,
                     output_dtype,
                 )
-                with torch.amp.autocast("cuda", dtype=output_dtype):
-                    expert_out = self._post_expert_ffn(y_raw)
-                return MoEWeightedUnpermute.apply(
-                    expert_out.to(output_dtype).contiguous(),
-                    sorted_weights.to(output_dtype),
-                    slot["sorted_token_idx"],
-                    slot["inv_map"],
+                return self._post_expert_and_unpermute(
+                    y_raw, sorted_weights, slot["sorted_token_idx"], slot["inv_map"], output_dtype
                 )
         else:
             slot = None
@@ -379,14 +390,20 @@ class EPExpertComputeMixin:
             self._sort_tokens_for_grouped_mm(tokens, experts, weights, recv_counts=recv_counts)
         )
 
-        with torch.amp.autocast("cuda", dtype=output_dtype):
-            if slot is not None and not scope.is_recompute:
+        can_fuse_post = type(self)._post_expert_and_unpermute is not EPExpertComputeMixin._post_expert_and_unpermute
+        if (slot is not None and not scope.is_recompute) or (
+            can_fuse_post
+            and self._stores_fused_glu
+            and type(self)._grouped_expert_ffn is EPExpertComputeMixin._grouped_expert_ffn
+            and type(self)._glu_ffn is EPExpertComputeMixin._glu_ffn
+        ):
+            with torch.amp.autocast("cuda", dtype=output_dtype):
                 gate_up = self._expert_proj(sorted_tokens, "gate_up_proj", offs, output_dtype)
                 glu_out = self._glu_combine_packed(gate_up)
                 y_raw = self._expert_proj(glu_out, "down_proj", offs, output_dtype)
-                expert_out = self._post_expert_ffn(y_raw)
+            if slot is not None and not scope.is_recompute and gate_up.shape[0] > 0:
                 needed = gate_up.numel() * gate_up.element_size() + y_raw.numel() * y_raw.element_size()
-                if gate_up.shape[0] > 0 and _has_hbm_headroom(gate_up.device, needed):
+                if _has_hbm_headroom(gate_up.device, needed):
                     slot.update(
                         gate_up=gate_up.detach(),
                         y_raw=y_raw.detach(),
@@ -394,8 +411,10 @@ class EPExpertComputeMixin:
                         sorted_token_idx=sorted_token_idx,
                         inv_map=inv_map,
                     )
-            else:
-                expert_out = self._grouped_expert_ffn(sorted_tokens, offs, sorted_expert_ids, output_dtype)
+            return self._post_expert_and_unpermute(y_raw, sorted_weights, sorted_token_idx, inv_map, output_dtype)
+
+        with torch.amp.autocast("cuda", dtype=output_dtype):
+            expert_out = self._grouped_expert_ffn(sorted_tokens, offs, sorted_expert_ids, output_dtype)
 
         return MoEWeightedUnpermute.apply(
             expert_out.to(output_dtype).contiguous(), sorted_weights.to(output_dtype), sorted_token_idx, inv_map
