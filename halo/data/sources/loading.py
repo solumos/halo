@@ -66,7 +66,7 @@ _UNDECLARED = object()
 _LOCAL_PARQUET_RAM_DIVISOR = 8
 
 
-def _load_local_parquet(key: str) -> DatasetDict | None:
+def _load_local_parquet(key: str, *, columns: list[str] | None = None) -> DatasetDict | None:
     """Read a local Parquet file directly into an in-memory ``DatasetDict`` when it fits safely in host RAM, else
     ``None`` so the caller falls back to disk-backed ``load_dataset``."""
     if not os.path.isfile(key):
@@ -79,14 +79,17 @@ def _load_local_parquet(key: str) -> DatasetDict | None:
     uncompressed = sum(metadata.row_group(i).total_byte_size for i in range(metadata.num_row_groups))
     if uncompressed >= available_ram // _LOCAL_PARQUET_RAM_DIVISOR:
         return None
-    table = read_parquet_table_parallel(key, parquet_file=parquet_file)
+    schema_names = set(parquet_file.schema_arrow.names)
+    projected = columns if (columns and all(col in schema_names for col in columns)) else None
+    table = read_parquet_table_parallel(key, parquet_file=parquet_file, columns=projected)
     stat = os.stat(key)
-    key_id = f"parquet:{os.path.realpath(key)}:{stat.st_size}:{stat.st_mtime_ns}"
+    col_sig = ",".join(projected) if projected is not None else "*"
+    key_id = f"parquet:{os.path.realpath(key)}:{stat.st_size}:{stat.st_mtime_ns}:{col_sig}"
     fingerprint = hashlib.md5(key_id.encode()).hexdigest()[:16]
     return DatasetDict({"train": Dataset(InMemoryTable(table), fingerprint=fingerprint)})
 
 
-def load_dataset_from_source(path: str) -> Dataset | DatasetDict:
+def load_dataset_from_source(path: str, *, columns: list[str] | None = None) -> Dataset | DatasetDict:
     """S3 URI, Hub (``id:config`` suffix) or local path, auto-detected."""
     source_type, _bucket, key = parse_dataset_source(path)
 
@@ -119,7 +122,7 @@ def load_dataset_from_source(path: str) -> Dataset | DatasetDict:
             logger.info(f"Loading dataset from local {'file' if builder else 'path'}: {key}")
         try:
             if builder == "parquet":
-                loaded_parquet = _load_local_parquet(key)
+                loaded_parquet = _load_local_parquet(key, columns=columns)
                 if loaded_parquet is not None:
                     return loaded_parquet
             if builder is not None:

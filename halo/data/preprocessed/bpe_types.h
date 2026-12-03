@@ -378,6 +378,12 @@ int bpe_encode_segment_sp(
     const uint8_t *s, size_t start, size_t end, IdVec *out, int64_t stop_at_len
 );
 
+/* bpe_encode_qwen.c */
+int bpe_encode_segment_qwen3_llama3(
+    const BpeModel *m, BpeWorkerCache *cache, const uint8_t *s, size_t start, size_t end,
+    IdVec *out, int64_t stop_at_len, int has_nfc, int max_digits
+);
+
 /* bpe_encode.c */
 int bpe_encode_one_doc_flags(
     const BpeModel *m, BpeWorkerCache *cache, const uint8_t *s, int64_t b0, int64_t b1,

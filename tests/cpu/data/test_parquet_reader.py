@@ -176,6 +176,17 @@ def test_load_dataset_from_source_uses_parallel_parquet_reader(tmp_path) -> None
     assert list(ds_dict.keys()) == ["train"]
     assert ds_dict["train"]["text"] == rows
 
+    # Column projection reads only the requested column(s) and skips unused sibling columns.
+    proj_table = read_parquet_table_parallel(str(path), columns=["text"], min_bytes=0, num_threads=4)
+    _assert_table_identical(proj_table, pq.read_table(str(path), columns=["text"]))
+    ds_proj = load_dataset_from_source(str(path), columns=["text"])
+    assert ds_proj["train"].column_names == ["text"]
+    assert ds_proj["train"]["text"] == rows
+
+    # Requesting a missing column falls back to full schema so downstream validation reports available columns.
+    ds_missing = load_dataset_from_source(str(path), columns=["does_not_exist"])
+    assert set(ds_missing["train"].column_names) == {"id", "text"}
+
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

@@ -26,10 +26,11 @@ logger = logging.getLogger(__name__)
 _C_DIR = Path(__file__).parent
 _C_UNITS: tuple[tuple[str, str], ...] = (
     ("parquet_reader.c", "-O1"),
-    ("parquet_decode.c", "-O1"),
+    ("parquet_decode.c", "-O2"),
     ("parquet_thrift.c", "-O0"),
 )
 _H_FILES: tuple[str, ...] = ("parquet_thrift.h",)
+_ARCH_FLAGS: tuple[str, ...] = ("-march=native",) if platform.machine() in ("x86_64", "AMD64") else ()
 
 _CODEC_CODES: dict[str, int] = {
     "UNCOMPRESSED": 0,
@@ -135,6 +136,8 @@ def _load_native_library() -> ctypes.CDLL | None:
             return None
 
         hasher = hashlib.sha256()
+        for flag in _ARCH_FLAGS:
+            hasher.update(flag.encode("ascii"))
         for src_path, opt in unit_paths:
             hasher.update(opt.encode("ascii"))
             hasher.update(src_path.read_bytes())
@@ -151,7 +154,8 @@ def _load_native_library() -> ctypes.CDLL | None:
 
             def _compile_unit(item: tuple[Path, str, str]) -> subprocess.CompletedProcess[str]:
                 src, opt, obj = item
-                cmd = [compiler, "-std=c99", opt, "-pipe", "-pthread", "-fPIC", "-c", str(src), "-o", obj]
+                extra = _ARCH_FLAGS if opt != "-O0" else ()
+                cmd = [compiler, "-std=c99", opt, *extra, "-pipe", "-pthread", "-fPIC", "-c", str(src), "-o", obj]
                 return subprocess.run(cmd, capture_output=True, text=True, check=False)
 
             try:
@@ -311,6 +315,7 @@ def read_parquet_table_parallel(
     path: str,
     *,
     parquet_file: pq.ParquetFile | None = None,
+    columns: list[str] | None = None,
     min_bytes: int = _MIN_PARALLEL_BYTES,
     num_threads: int | None = None,
 ) -> pa.Table:
@@ -320,17 +325,25 @@ def read_parquet_table_parallel(
     arrow_schema = pf.schema_arrow
 
     if meta.num_row_groups == 0 or meta.num_rows == 0 or len(arrow_schema) != meta.num_columns:
-        return pq.read_table(path)
+        return pq.read_table(path, columns=columns)
 
     file_size = os.path.getsize(path)
     if file_size < min_bytes:
-        return pq.read_table(path)
+        return pq.read_table(path, columns=columns)
+
+    if columns is not None:
+        name_to_idx = {field.name: idx for idx, field in enumerate(arrow_schema)}
+        if not columns or len(set(columns)) != len(columns) or any(name not in name_to_idx for name in columns):
+            return pq.read_table(path, columns=columns)
+        target_indices = [name_to_idx[name] for name in columns]
+    else:
+        target_indices = list(range(len(arrow_schema)))
 
     c99_col_indices: list[int] = []
     col_wants_large: list[int] = []
     col_max_defs: list[int] = []
     fallback_col_names: list[str] = []
-    for col_idx in range(len(arrow_schema)):
+    for col_idx in target_indices:
         eligible, is_large, max_def = _is_column_eligible(meta, arrow_schema, col_idx)
         if eligible:
             c99_col_indices.append(col_idx)
@@ -340,15 +353,15 @@ def read_parquet_table_parallel(
             fallback_col_names.append(arrow_schema.field(col_idx).name)
 
     if not c99_col_indices:
-        return pq.read_table(path)
+        return pq.read_table(path, columns=columns)
 
     lib = _load_native_library()
     if lib is None:
-        return pq.read_table(path)
+        return pq.read_table(path, columns=columns)
 
     chunk_arr, num_chunks = _build_chunk_descriptors(meta, file_size, c99_col_indices, col_max_defs)
     if num_chunks == 0:
-        return pq.read_table(path)
+        return pq.read_table(path, columns=columns)
 
     workers = num_threads if num_threads is not None else max(1, available_cpu_count())
     wants_large_arr = (ctypes.c_int32 * len(col_wants_large))(*col_wants_large)
@@ -380,23 +393,24 @@ def read_parquet_table_parallel(
         )
 
     if not res_ptr:
-        return pq.read_table(path)
+        return pq.read_table(path, columns=columns)
     if res_ptr.contents.error_code != 0:
         logger.debug("Parallel Parquet reader fell back to PyArrow (code=%d)", res_ptr.contents.error_code)
         lib.pq_result_free(res_ptr)
-        return pq.read_table(path)
+        return pq.read_table(path, columns=columns)
 
     native_arrays = _wrap_native_columns(lib, res_ptr, col_wants_large)
     native_by_idx = dict(zip(c99_col_indices, native_arrays, strict=True))
-    columns: list[pa.Array | pa.ChunkedArray] = []
-    for col_idx, field in enumerate(arrow_schema):
+    out_cols: list[pa.Array | pa.ChunkedArray] = []
+    out_fields: list[pa.Field] = []
+    for col_idx in target_indices:
+        field = arrow_schema.field(col_idx)
         if col_idx in native_by_idx:
-            columns.append(native_by_idx[col_idx])
+            col = native_by_idx[col_idx]
         else:
             assert fallback_table is not None
-            columns.append(fallback_table.column(field.name))
-    out_fields = [
-        field.with_type(col.type) if col.type != field.type else field
-        for field, col in zip(arrow_schema, columns, strict=True)
-    ]
-    return pa.Table.from_arrays(columns, schema=pa.schema(out_fields, metadata=arrow_schema.metadata))
+            col = fallback_table.column(field.name)
+        out_cols.append(col)
+        out_fields.append(field.with_type(col.type) if col.type != field.type else field)
+    schema_meta = arrow_schema.metadata if columns is None else None
+    return pa.Table.from_arrays(out_cols, schema=pa.schema(out_fields, metadata=schema_meta))

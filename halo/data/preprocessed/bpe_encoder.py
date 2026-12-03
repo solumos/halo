@@ -36,12 +36,14 @@ _C_UNITS: tuple[tuple[str, str], ...] = (
     ("bpe_json.c", "-O1"),
     ("bpe_model.c", "-O1"),
     ("bpe_tables.c", "-O1"),
-    ("bpe_encode.c", "-O1"),
+    ("bpe_encode_qwen.c", "-O2"),
+    ("bpe_encode.c", "-O2"),
     ("bpe_encode_sp.c", "-O2"),
     ("bpe_batches.c", "-O1"),
-    ("bpe_pack.c", "-O2"),
+    ("bpe_pack.c", "-O1"),
 )
-_H_FILES: tuple[str, ...] = ("bpe_types.h", "bpe_cache.h", "bpe_tables.h", "bpe_unicode_table.h")
+_H_FILES: tuple[str, ...] = ("bpe_types.h", "bpe_cache.h", "bpe_utf8.h", "bpe_tables.h", "bpe_unicode_table.h")
+_ARCH_FLAGS: tuple[str, ...] = ("-march=native",) if platform.machine() in ("x86_64", "AMD64") else ()
 
 # Encoding flags (must stay aligned with BPE_FLAG_* defines in bpe_types.h).
 _BPE_FLAG_SKIP_NFC = 1
@@ -371,6 +373,8 @@ def _load_native_library() -> ctypes.CDLL | None:
             return None
 
         hasher = hashlib.sha256()
+        for flag in _ARCH_FLAGS:
+            hasher.update(flag.encode("ascii"))
         for src_path, opt in unit_paths:
             hasher.update(opt.encode("ascii"))
             hasher.update(src_path.read_bytes())
@@ -387,7 +391,8 @@ def _load_native_library() -> ctypes.CDLL | None:
 
             def _compile_unit(item: tuple[Path, str, str]) -> subprocess.CompletedProcess[str]:
                 src, opt, obj = item
-                cmd = [compiler, "-std=c99", opt, "-pipe", "-pthread", "-fPIC", "-c", str(src), "-o", obj]
+                extra = _ARCH_FLAGS if opt != "-O0" else ()
+                cmd = [compiler, "-std=c99", opt, *extra, "-pipe", "-pthread", "-fPIC", "-c", str(src), "-o", obj]
                 return subprocess.run(cmd, capture_output=True, text=True, check=False)
 
             try:

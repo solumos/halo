@@ -26,7 +26,7 @@ logger = logging.getLogger(__name__)
 
 # Minimum Arrow table size before splitting a single split's IPC output across parallel writer threads.
 _FAST_IPC_MIN_SHARD_BYTES = 8 * 1024 * 1024
-_FAST_IPC_MAX_SHARDS = 8
+_FAST_IPC_MAX_SHARDS = 16
 
 
 def _is_simple_arrow_type(dt: pa.DataType) -> bool:
