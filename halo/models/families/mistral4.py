@@ -1,0 +1,216 @@
+"""Mistral4 MLA attention on fused BSHD Triton kernels (``halo/kernels/mla_rotary.py``), behind
+``HALO_MISTRAL4_MLA_KERNELS``. Unsupported calls fall back cleanly to upstream's forward."""
+
+from __future__ import annotations
+
+import functools
+import logging
+
+import torch
+import transformers.models.mistral4.modeling_mistral4 as mistral4_modeling
+from torch import nn
+
+from halo.env import env_flag
+from halo.kernels.mla_rotary import mla_qkv_rope_scale_expand, warm_mla_rotary_kernels
+from halo.log import warn_once
+from halo.models.gradient_checkpointing import patch_layer_forward
+from halo.models.kernel_warmups import register_kernel_warmup
+from halo.models.upstream.upstream_guard import takes_legacy_cache_names, verify_upstream_parameters
+from halo.runtime.ranks import is_global_main_process
+
+logger = logging.getLogger(__name__)
+
+_SUPPORTED_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
+_FORWARD_ATTR = "_halo_mistral4_mla_kernels"
+_EXPECTED_FALLBACK = "off CUDA, empty input, or active KV cache"
+_warned_fallbacks: set[str] = set()
+
+
+def uses_mistral4_mla_kernels() -> bool:
+    """Read per call, so a test or an A/B toggles without reinstalling."""
+    return env_flag("HALO_MISTRAL4_MLA_KERNELS", True)
+
+
+def _scale_params(module: nn.Module) -> tuple[float, int] | None:
+    rope_params = getattr(module.config, "rope_parameters", None) or {}
+    beta = rope_params.get("llama_4_scaling_beta")
+    orig_max_pe = rope_params.get("original_max_position_embeddings")
+    if beta is None or orig_max_pe is None or int(orig_max_pe) <= 0:
+        return None
+    return float(beta), int(orig_max_pe)
+
+
+def _unfusable_reason(
+    module: nn.Module,
+    hidden_states: torch.Tensor,
+    position_embeddings: tuple[torch.Tensor, torch.Tensor],
+    position_ids: torch.Tensor | None,
+    cache,
+) -> str | None:
+    if not hidden_states.is_cuda or hidden_states.numel() == 0 or cache is not None:
+        return _EXPECTED_FALLBACK
+    if position_ids is None:
+        return "missing position_ids"
+    if _scale_params(module) is None:
+        return "rope_parameters without llama_4_scaling_beta or positive original_max_position_embeddings"
+    if (
+        module.qk_rope_head_dim <= 0
+        or module.qk_rope_head_dim % 2 != 0
+        or module.qk_nope_head_dim <= 0
+        or module.v_head_dim <= 0
+    ):
+        return (
+            f"odd or empty MLA dims (nope={module.qk_nope_head_dim}, "
+            f"rope={module.qk_rope_head_dim}, v={module.v_head_dim})"
+        )
+    compute_dtype = torch.get_autocast_dtype("cuda") if torch.is_autocast_enabled() else hidden_states.dtype
+    cos, sin = position_embeddings
+    if compute_dtype not in _SUPPORTED_DTYPES or cos.dtype != compute_dtype or sin.dtype != compute_dtype:
+        return f"dtype mismatch (compute={compute_dtype}, cos={cos.dtype}, sin={sin.dtype})"
+    return None
+
+
+def _log_fallback(reason: str) -> None:
+    if reason != _EXPECTED_FALLBACK and is_global_main_process():
+        warn_once(
+            logger,
+            _warned_fallbacks,
+            reason,
+            "Mistral4Attention runs upstream's forward where %s.",
+            reason,
+        )
+
+
+def _build_forward(original):
+    @takes_legacy_cache_names
+    @functools.wraps(original)
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        position_embeddings: tuple[torch.Tensor, torch.Tensor],
+        attention_mask: torch.Tensor | None,
+        position_ids: torch.Tensor,
+        cache=None,
+        **kwargs,
+    ):
+        if not uses_mistral4_mla_kernels():
+            return original(
+                self, hidden_states, position_embeddings, attention_mask, position_ids, cache=cache, **kwargs
+            )
+        reason = _unfusable_reason(self, hidden_states, position_embeddings, position_ids, cache)
+        if reason is not None:
+            _log_fallback(reason)
+            return original(
+                self, hidden_states, position_embeddings, attention_mask, position_ids, cache=cache, **kwargs
+            )
+
+        batch_size, seq_length = hidden_states.shape[:-1]
+        if self.q_lora_rank is None:
+            q_states = self.q_proj(hidden_states)
+        else:
+            q_states = self.q_b_proj(self.q_a_layernorm(self.q_a_proj(hidden_states)))
+        q_states = q_states.view(batch_size, seq_length, -1, self.qk_head_dim)
+
+        compressed_kv = self.kv_a_proj_with_mqa(hidden_states)
+        kv_pass, k_rot = torch.split(compressed_kv, [self.kv_lora_rank, self.qk_rope_head_dim], dim=-1)
+        kv_b = self.kv_b_proj(self.kv_a_layernorm(kv_pass)).view(
+            batch_size, seq_length, -1, self.qk_nope_head_dim + self.v_head_dim
+        )
+
+        cos, sin = position_embeddings
+        beta, orig_max_pe = _scale_params(self)
+        interleave = bool(self.config.rope_interleave)
+
+        # Emitted in contiguous BSHD in one launch; `.transpose(1, 2)` presents BHSD so flash recovers BSHD zero-copy.
+        query_states, key_states, value_states = mla_qkv_rope_scale_expand(
+            q_states,
+            kv_b,
+            k_rot,
+            cos,
+            sin,
+            position_ids,
+            d_nope=self.qk_nope_head_dim,
+            d_rope=self.qk_rope_head_dim,
+            d_v=self.v_head_dim,
+            beta=beta,
+            orig_max_pe=orig_max_pe,
+            interleave=interleave,
+        )
+        query_states = query_states.transpose(1, 2)
+        key_states, value_states = key_states.transpose(1, 2), value_states.transpose(1, 2)
+
+        attention_interface = mistral4_modeling.ALL_ATTENTION_FUNCTIONS.get_interface(
+            self.config._attn_implementation, mistral4_modeling.eager_attention_forward
+        )
+        attn_output, attn_weights = attention_interface(
+            self,
+            query_states,
+            key_states,
+            value_states,
+            attention_mask,
+            dropout=0.0 if not self.training else self.attention_dropout,
+            scaling=self.scaling,
+            position_ids=position_ids,
+            **kwargs,
+        )
+        attn_output = attn_output.reshape(batch_size, seq_length, -1).contiguous()
+        attn_output = self.o_proj(attn_output)
+        return attn_output, attn_weights
+
+    setattr(forward, _FORWARD_ATTR, True)
+    return forward
+
+
+def patch_mistral4_attention() -> None:
+    """Idempotent. Replace ``Mistral4Attention.forward`` with the fused MLA forward; raises on signature drift."""
+    attn_cls = mistral4_modeling.Mistral4Attention
+    if getattr(attn_cls.forward, _FORWARD_ATTR, False):
+        return
+    verify_upstream_parameters(
+        attn_cls.forward,
+        ("self", "hidden_states", "position_embeddings", "attention_mask", "position_ids", "cache", "kwargs"),
+        "patch_mistral4_attention",
+    )
+    patch_layer_forward(attn_cls, _build_forward(attn_cls.forward))
+
+
+def _mla_layouts(model: nn.Module) -> set[tuple]:
+    layouts = set()
+    for module in model.modules():
+        if not isinstance(module, mistral4_modeling.Mistral4Attention):
+            continue
+        weight = module.kv_b_proj.weight
+        if not weight.is_cuda:
+            continue
+        num_local_heads = module.kv_b_proj.out_features // (module.qk_nope_head_dim + module.v_head_dim)
+        # fp32_non_ep_params holds fp32 masters while FSDP2/autocast computes attention in bf16; warm both dtypes.
+        dtypes = (torch.bfloat16, torch.float32) if weight.dtype == torch.float32 else (weight.dtype,)
+        for compute_dtype in dtypes:
+            layouts.add(
+                (
+                    weight.device,
+                    compute_dtype,
+                    num_local_heads,
+                    module.qk_nope_head_dim,
+                    module.qk_rope_head_dim,
+                    module.v_head_dim,
+                    bool(module.config.rope_interleave),
+                )
+            )
+    return layouts
+
+
+def warm_mistral4_mla(model: nn.Module) -> None:
+    """Compile the MLA rotary kernels for every CUDA ``Mistral4Attention`` layout on ``model`` before step 1.
+    Rank-local, no collectives; no-op with ``HALO_MISTRAL4_MLA_KERNELS=0``."""
+    if not uses_mistral4_mla_kernels() or not torch.cuda.is_available():
+        return
+    for device, dtype, num_heads, d_nope, d_rope, d_v, interleave in sorted(_mla_layouts(model), key=str):
+        if dtype in _SUPPORTED_DTYPES and d_rope > 0 and d_rope % 2 == 0 and d_nope > 0 and d_v > 0:
+            warm_mla_rotary_kernels(device, dtype, num_heads, d_nope, d_rope, d_v, interleave)
+
+
+def apply_mistral4_patches() -> None:
+    """Install the fused Mistral4 MLA attention forward and register its kernel warm-up."""
+    patch_mistral4_attention()
+    register_kernel_warmup(warm_mistral4_mla)
