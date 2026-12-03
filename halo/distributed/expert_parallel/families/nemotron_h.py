@@ -9,6 +9,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from halo.distributed.expert_parallel.moe_layer.shared_experts_layer import EPGroupLimitedMoELayerBase
+from halo.kernels.relu2 import fused_relu2, is_relu2_activation
 from halo.models.moe.family_specs import NEMOTRON_H
 
 
@@ -23,6 +24,9 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
     # The router's module never runs here, and the modeling has no aux loss to lose: the bias is the one balancing.
     SEVERS_AUX_LOSS = True
 
+    _latched_act_fn: Callable[[torch.Tensor], torch.Tensor] | None = None
+    _use_fused_relu2: bool = False
+
     @classmethod
     def _detect_hidden_dim(cls, router: nn.Module | None, experts: nn.Module) -> int:
         """The latent; the router's input width is the hidden state's, which never reaches the wire."""
@@ -32,6 +36,8 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
         super()._adopt_expert_compute(original_layer, experts)
         self.fc1_latent_proj = original_layer.fc1_latent_proj
         self.fc2_latent_proj = original_layer.fc2_latent_proj
+        self._latched_act_fn = self.act_fn
+        self._use_fused_relu2 = is_relu2_activation(self.act_fn)
 
     def _adopt_expert_params(self, experts: nn.Module, weights_already_sharded: bool = False) -> None:
         start, end = self._local_expert_range(weights_already_sharded)
@@ -43,7 +49,10 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
         self.down_proj = nn.Parameter(down.transpose(1, 2).contiguous())
 
     def _expert_activation(self, tokens: torch.Tensor) -> torch.Tensor:
-        """Autocast off: its relu2 squares, which autocast returns in fp32, and ``grouped_mm`` casts nothing back."""
+        """Fused Triton ``relu2`` when ``act_fn`` matches the latched relu2; else eager with autocast off so squaring
+        keeps ``tokens.dtype`` for ``grouped_mm``."""
+        if self._use_fused_relu2 and self.act_fn is self._latched_act_fn:
+            return fused_relu2(tokens)
         with torch.amp.autocast("cuda", enabled=False):
             return self.act_fn(tokens)
 
