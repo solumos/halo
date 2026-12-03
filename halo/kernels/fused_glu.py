@@ -645,7 +645,7 @@ class GluCombine:
 
     def __call__(self, gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
         if gate.is_cuda and fused_glu_enabled():
-            return _FusedGLU.apply(gate, up, self, None, None, None, None)
+            return _FusedGLU.apply(gate, up, self)
         return self._eager(gate, up)
 
     def packed(self, gate_up: torch.Tensor) -> torch.Tensor:
