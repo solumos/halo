@@ -156,6 +156,20 @@ static inline int emit_pretoken_fast(
             *wp_ptr = wp;
             return 0;
         }
+    } else if (__builtin_expect(wlen > 8u && wlen <= 16u && end - p >= 16u, 1)) {
+        uint64_t w0, w1;
+        memcpy(&w0, s + p, 8);
+        memcpy(&w1, s + p + 8, 8);
+        w1 &= FAST_LEN_MASK[wlen - 8u];
+        uint64_t h = hash_u64(w0 ^ (w1 * 0x9e3779b97f4a7c15ULL) ^ ((uint64_t)wlen << 56));
+        const WordCacheSlot *sl = &cache->slots[(uint32_t)h & WORD_CACHE_SET_MASK];
+        if (__builtin_expect(
+                sl->k0 == w0 && sl->k1 == w1 && sl->key_len == (uint16_t)wlen && sl->val_len == 1u, 1
+            )) {
+            *wp++ = sl->val0;
+            *wp_ptr = wp;
+            return 0;
+        }
     }
     out->len = (int64_t)(wp - out->data);
     if (bpe_encode_word_slow(m, cache, s + p, wlen, end - p, out) != 0) return -1;

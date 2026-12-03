@@ -32,7 +32,6 @@ logger = logging.getLogger(__name__)
 
 _C_DIR = Path(__file__).parent
 _C_UNITS: tuple[tuple[str, str], ...] = (
-    ("bpe_unicode.c", "-O0"),
     ("bpe_json.c", "-O1"),
     ("bpe_model.c", "-O0"),
     ("bpe_tables.c", "-O1"),

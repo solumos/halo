@@ -50,6 +50,7 @@ typedef struct {
     const VocabSliceTask *v_slice;
     const int16_t        *cp_to_byte;
     const BpeModel       *model;
+    int32_t               is_sp_mode;
     int32_t               verify_merges;
     ByteBuf               arena;
     RawVocabRec          *recs;

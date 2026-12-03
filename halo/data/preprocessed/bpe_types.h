@@ -26,12 +26,13 @@
 
 #define MERGE_EMPTY_KEY UINT64_MAX
 
-/* Per-worker L1/L2-hot direct-mapped short-word cache (128 KiB) + L2 4-way word cache (512 KiB). */
-#define FAST_CACHE_BITS     13u
+/* Per-worker L2-hot direct-mapped short-word cache (256 KiB) + 4-way set-associative word cache (512 KiB). */
+#define FAST_CACHE_BITS     14u
 #define FAST_CACHE_SLOTS    (1u << FAST_CACHE_BITS)
 #define FAST_CACHE_MASK     (FAST_CACHE_SLOTS - 1u)
 #define WORD_CACHE_SLOTS    16384u
 #define WORD_CACHE_MASK     (WORD_CACHE_SLOTS - 1u)
+#define WORD_CACHE_SET_MASK (WORD_CACHE_MASK & ~3u)
 #define WORD_CACHE_KEY_CAP  (512u * 1024u)
 #define WORD_CACHE_VAL_CAP  (128u * 1024u)
 #define WORD_CACHE_MAX_WORD 64u
@@ -91,7 +92,7 @@ typedef struct {
     uint32_t   merge_seg_shift;
     uint32_t   merge_seg_and;
 
-    /* Direct raw-byte vocab map for ByteLevel-BPE (merge-verified when ignore_merges == 0). */
+    /* Direct raw-byte vocab map (merge-verified when SP-BPE or ignore_merges == 0). */
     VocabSlot *direct_vocab;
     uint32_t   direct_seg_mask;
     uint32_t   direct_seg_shift;
@@ -435,6 +436,7 @@ int fbvec_push(FbVec *f, int32_t doc, int32_t ins, int64_t b0, int64_t b1, int32
 int bpe_merge_long_ids(const BpeModel *m, const int32_t *init_ids, size_t n, IdVec *out);
 
 /* bpe_encode_sp.c */
+size_t bpe_sp_map_initial_symbols(const BpeModel *m, const uint8_t *word, size_t wlen, int32_t *syms);
 int bpe_encode_segment_sp(
     const BpeModel *m, BpeWorkerCache *cache,
     const uint8_t *s, size_t start, size_t end, IdVec *out, int64_t stop_at_len

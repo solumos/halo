@@ -28,7 +28,6 @@ _C_UNITS: tuple[tuple[str, str], ...] = (
     ("parquet_reader.c", "-O0"),
     ("parquet_pages.c", "-O1"),
     ("parquet_decode.c", "-O1"),
-    ("parquet_thrift.c", "-O0"),
 )
 _H_FILES: tuple[str, ...] = ("parquet_thrift.h", "parquet_pages.h")
 _ARCH_FLAGS: tuple[str, ...] = ("-march=native",) if platform.machine() in ("x86_64", "AMD64") else ()

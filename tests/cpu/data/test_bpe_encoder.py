@@ -1352,5 +1352,266 @@ def test_verified_direct_vocab_matches_rust_when_ignore_merges_false() -> None:
         enc.close()
 
 
+def test_verified_direct_vocab_sp_bpe_matches_rust() -> None:
+    """SP-BPE merge-verified direct_vocab skips unreachable, merge-overridden, and literal-space vocab tokens."""
+    vocab: dict[str, int] = {f"<0x{b:02X}>": b for b in range(256)}
+    nid = 256
+    for ch in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.,!?-_":
+        vocab[ch] = nid
+        nid += 1
+    vocab["\u2581"] = nid
+    nid += 1
+
+    long_ok = "worldworldworldworld"  # 20 bytes (>16B direct_vocab lookup path)
+    long_bad = "xyz" * 6  # 18 bytes unreachable vocab entry
+    extra_tokens = [
+        "bc",
+        "ab",
+        "abc",
+        "\u2581ab",
+        "\u2581abc",
+        "xyz",
+        "\u2581xyz",
+        "th",
+        "the",
+        "\u2581the",
+        " the",  # literal ASCII space in vocab: must never shadow "\u2581the"
+        "wo",
+        "rl",
+        "rld",
+        "world",
+        "\u2581world",
+        "worldworld",
+        long_ok,
+        f"\u2581{long_ok}",
+        f"\u2581{long_bad}",
+        long_bad,
+    ]
+    for tok_str in extra_tokens:
+        if tok_str not in vocab:
+            vocab[tok_str] = nid
+            nid += 1
+    vocab["<unk>"] = nid
+    nid += 1
+    vocab["<eos>"] = nid
+
+    # ("b", "c") outranks ("a", "b"), so BPE("abc") -> ["a", "bc"] and BPE("▁abc") -> ["▁", "a", "bc"].
+    merges = [
+        ("b", "c"),
+        ("a", "b"),
+        ("ab", "c"),
+        ("\u2581", "ab"),
+        ("\u2581ab", "c"),
+        ("t", "h"),
+        ("th", "e"),
+        ("\u2581", "the"),
+        ("w", "o"),
+        ("r", "l"),
+        ("rl", "d"),
+        ("wo", "rld"),
+        ("\u2581", "world"),
+        ("world", "world"),
+        ("worldworld", "worldworld"),
+        ("\u2581", long_ok),
+    ]
+    backend = Tokenizer(
+        models.BPE(
+            vocab=vocab,
+            merges=merges,
+            unk_token="<unk>",
+            fuse_unk=True,
+            byte_fallback=True,
+            ignore_merges=False,
+        )
+    )
+    backend.normalizer = normalizers.Replace(" ", "\u2581")
+    backend.pre_tokenizer = pre_tokenizers.Split(" ", behavior="merged_with_previous", invert=False)
+    backend.post_processor = processors.TemplateProcessing(single="$A", pair="$A $B", special_tokens=[])
+    backend.add_special_tokens([AddedToken("<unk>", special=True), AddedToken("<eos>", special=True)])
+
+    enc = build_native_bpe_encoder(backend, num_threads=2)
+    assert enc is not None
+    try:
+        docs = [
+            "abc",
+            " abc",
+            "xyz",
+            " xyz",
+            long_ok,
+            f" {long_ok}",
+            long_bad,
+            f" {long_bad}",
+            " the world",
+            "\u2581the \u2581world",
+            f" the {long_ok} {long_bad} abc xyz the world " * 3,
+        ]
+        arr = pa.array(docs, type=pa.string())
+        with enc.worker_cache() as cache:
+            got = enc.encode_arrow_array(
+                arr, backend, cache, eos_id=None, append_eos=False, truncate=False, max_length=256
+            ).to_pylist()
+        ref = [backend.encode(d, add_special_tokens=False).ids for d in docs]
+        assert got == ref
+        assert got[0] == [vocab["a"], vocab["bc"]]
+        assert got[1] == [vocab["\u2581"], vocab["a"], vocab["bc"]]
+        assert got[2] == [vocab["x"], vocab["y"], vocab["z"]]
+        assert vocab["\u2581xyz"] not in got[3]
+        assert got[4] == [vocab[long_ok]]
+        assert got[5] == [vocab[f"\u2581{long_ok}"]]
+        assert vocab[long_bad] not in got[6]
+        assert vocab[f"\u2581{long_bad}"] not in got[7]
+        assert got[8] == [vocab["\u2581the"], vocab["\u2581world"]]
+        assert vocab[" the"] not in got[8]
+        assert got[9] == [vocab["\u2581the"], vocab["\u2581"], vocab["\u2581world"]]
+    finally:
+        enc.close()
+
+
+def test_word_cache_9_to_16_inline_way0_promotion_and_collisions() -> None:
+    """Inline 9..16B way-0 cache hits, 4-way set promotions, and evictions match Rust on ByteLevel and SP-BPE."""
+    mask64 = (1 << 64) - 1
+
+    def _short_set_id(raw: bytes) -> int:
+        padded = raw.ljust(16, b"\x00")
+        w0 = int.from_bytes(padded[:8], "little")
+        w1 = int.from_bytes(padded[8:16], "little")
+        k = (w0 ^ ((w1 * 0x9E3779B97F4A7C15) & mask64) ^ (len(raw) << 56)) & mask64
+        k = ((k ^ (k >> 33)) * 0xFF51AFD7ED558CCD) & mask64
+        k = ((k ^ (k >> 33)) * 0xC4CEB9FE1A85EC53) & mask64
+        k = (k ^ (k >> 33)) & mask64
+        return k & 0x3FFC
+
+    # Deterministically find 6 distinct 11-byte single-pretoken words that all collide in 4-way set 0.
+    colliding_stems: list[str] = []
+    for idx in range(200_000):
+        a = chr(97 + (idx // (26 * 26 * 26)) % 26)
+        b = chr(97 + (idx // (26 * 26)) % 26)
+        c = chr(97 + (idx // 26) % 26)
+        d = chr(97 + idx % 26)
+        stem = f"word{a}{b}{c}{d}xy"  # 10 letters -> " " + stem is 11B
+        if _short_set_id(f" {stem}".encode("ascii")) == 0:
+            colliding_stems.append(stem)
+            if len(colliding_stems) == 6:
+                break
+    assert len(colliding_stems) == 6
+
+    # ByteLevel (Qwen3): exercise 4-way set fill, way 1..3 promotion to way 0, inline way-0 hit, >4-way eviction,
+    # 8/9/15/16/17B boundaries, and EOF tail distances 0..17 bytes.
+    bl_vocab: dict[str, int] = {_B2U[b]: b for b in range(256)}
+    nid = 256
+    bl_words = [
+        " eightch",  # 8B (FastWordSlot)
+        " ninechar",  # 9B (WordCacheSlot inline)
+        " tencharstr",  # 11B
+        " fifteencharword",  # 16B exact upper bound of inline 9..16B fast path
+        " seventeencharword",  # 18B (>16B long cache path)
+        *[f" {s}" for s in colliding_stems],
+    ]
+    for w in bl_words:
+        bl = _bl(w.encode("utf-8"))
+        if bl not in bl_vocab:
+            bl_vocab[bl] = nid
+            nid += 1
+
+    bl_backend = Tokenizer(models.BPE(vocab=bl_vocab, merges=[], ignore_merges=True))
+    bl_backend.pre_tokenizer = pre_tokenizers.Sequence(
+        [
+            pre_tokenizers.Split(Regex(_REGEX_BY_NAME["qwen3"]), behavior="isolated", invert=False),
+            pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=False),
+        ]
+    )
+    bl_backend.decoder = decoders.ByteLevel()
+
+    bl_enc = build_native_bpe_encoder(bl_backend, num_threads=2)
+    assert bl_enc is not None
+    try:
+        w0, w1, w2, w3, w4, w5 = colliding_stems
+        docs = [
+            # Fill ways 0..3 of set 0, promote w1/w2/w3 to way 0, re-hit inline, then evict with w4/w5.
+            f" {w0} {w1} {w2} {w3} {w1} {w1} {w2} {w2} {w3} {w3} {w4} {w5} {w0} {w3} {w4} {w5}",
+            f" eightch ninechar tencharstr fifteencharword seventeencharword {w4} {w5} {w1} {w2}",
+            " ninechar fifteencharword multitokenwordx multitokenxbytes " * 3,
+        ]
+        for tail in range(0, 18):
+            docs.append(" ninechar fifteencharword " + "z" * tail)
+            docs.append(" fifteencharword" + (" " + "q" * tail if tail > 0 else ""))
+        arr = pa.array(docs, type=pa.string())
+        with bl_enc.worker_cache() as cache:
+            got = bl_enc.encode_arrow_array(
+                arr, bl_backend, cache, eos_id=None, append_eos=False, truncate=False, max_length=2048
+            ).to_pylist()
+        ref = [bl_backend.encode(d, add_special_tokens=False).ids for d in docs]
+        assert got == ref
+    finally:
+        bl_enc.close()
+
+    # SentencePiece-BPE (Gemma 4): build valid single-token merge chains for all 6 colliding 11B words + 9B/16B
+    # words so SP-BPE exercises val_len == 1 way-0 promotion, inline 9..16B fast hits, and >4-way eviction.
+    sp_vocab: dict[str, int] = {f"<0x{b:02X}>": b for b in range(256)}
+    nid = 256
+    for ch in "abcdefghijklmnopqrstuvwxyz":
+        sp_vocab[ch] = nid
+        nid += 1
+    sp_vocab["\u2581"] = nid
+    nid += 1
+    sp_merges: list[tuple[str, str]] = []
+    seen_merges: set[tuple[str, str]] = set()
+
+    def _add_sp_word(stem: str) -> None:
+        nonlocal nid
+        cur = "\u2581"
+        for ch in stem:
+            pair = (cur, ch)
+            if pair not in seen_merges:
+                seen_merges.add(pair)
+                sp_merges.append(pair)
+            cur = cur + ch
+            if cur not in sp_vocab:
+                sp_vocab[cur] = nid
+                nid += 1
+
+    for stem in ("ninechar", "fifteencharword", *colliding_stems):
+        _add_sp_word(stem)
+    sp_vocab["<unk>"] = nid
+    sp_vocab["<eos>"] = nid + 1
+
+    sp_backend = Tokenizer(
+        models.BPE(
+            vocab=sp_vocab,
+            merges=sp_merges,
+            unk_token="<unk>",
+            fuse_unk=True,
+            byte_fallback=True,
+            ignore_merges=False,
+        )
+    )
+    sp_backend.normalizer = normalizers.Replace(" ", "\u2581")
+    sp_backend.pre_tokenizer = pre_tokenizers.Split(" ", behavior="merged_with_previous", invert=False)
+    sp_backend.post_processor = processors.TemplateProcessing(single="$A", pair="$A $B", special_tokens=[])
+    sp_backend.add_special_tokens([AddedToken("<unk>", special=True), AddedToken("<eos>", special=True)])
+
+    sp_enc = build_native_bpe_encoder(sp_backend, num_threads=2)
+    assert sp_enc is not None
+    try:
+        w0, w1, w2, w3, w4, w5 = colliding_stems
+        sp_docs = [
+            f" {w0} {w1} {w2} {w3} {w1} {w1} {w2} {w2} {w3} {w3} {w4} {w5} {w0} {w3} {w4} {w5}",
+            f" ninechar fifteencharword ninechar fifteencharword {w4} {w5} {w1} {w2}",
+        ]
+        for tail in range(0, 18):
+            sp_docs.append(" ninechar fifteencharword " + "a" * tail)
+        sp_arr = pa.array(sp_docs, type=pa.string())
+        with sp_enc.worker_cache() as cache:
+            sp_got = sp_enc.encode_arrow_array(
+                sp_arr, sp_backend, cache, eos_id=None, append_eos=False, truncate=False, max_length=2048
+            ).to_pylist()
+        sp_ref = [sp_backend.encode(d, add_special_tokens=False).ids for d in sp_docs]
+        assert sp_got == sp_ref
+        # Confirm the colliding 11B SP words actually resolved to single tokens (exercising val_len == 1 way-0 path).
+        assert sp_got[0][:6] == [sp_vocab[f"\u2581{s}"] for s in (w0, w1, w2, w3, w1, w1)]
+    finally:
+        sp_enc.close()
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

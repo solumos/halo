@@ -4,6 +4,7 @@
  */
 #define _DEFAULT_SOURCE
 #include "bpe_tables.h"
+#include "bpe_unicode_table.h"
 #include <pthread.h>
 #ifdef __linux__
 #include <sys/mman.h>
@@ -319,10 +320,6 @@ BpeModel *bpe_model_create(
                 }
             }
         }
-        for (int32_t t = 0; t < v_nslices; t++) {
-            free(vtasks[t].recs);
-            vtasks[t].recs = NULL;
-        }
     } else {
         uint16_t byte_to_cp[256];
         init_bytelevel_tables(byte_to_cp, cp_to_byte);
@@ -442,8 +439,8 @@ BpeModel *bpe_model_create(
         mtasks[t].recs = NULL;
     }
 
-    /* 4. Build direct raw-byte vocab table for ByteLevel-BPE (verified against merges when ignore_merges == 0). */
-    if (!is_sp_mode) {
+    /* 4. Build direct raw-byte vocab table (merge-verified for SP-BPE and ignore_merges == 0). */
+    {
         DirectDecodeTask dtasks[16];
         memset(dtasks, 0, sizeof(dtasks));
         pthread_t dtids[16];
@@ -451,9 +448,10 @@ BpeModel *bpe_model_create(
         for (int32_t t = 0; t < v_nslices; t++) {
             dtasks[t].v_arena = v_arena_buf;
             dtasks[t].v_slice = &vtasks[t];
-            dtasks[t].cp_to_byte = cp_to_byte;
+            dtasks[t].cp_to_byte = is_sp_mode ? NULL : cp_to_byte;
             dtasks[t].model = m;
-            dtasks[t].verify_merges = m->ignore_merges ? 0 : 1;
+            dtasks[t].is_sp_mode = is_sp_mode;
+            dtasks[t].verify_merges = (is_sp_mode || !m->ignore_merges) ? 1 : 0;
         }
         for (int32_t t = 1; t < v_nslices; t++) {
             if (pthread_create(&dtids[dsp], NULL, bpe_direct_decode_worker, &dtasks[t]) == 0) dsp++;

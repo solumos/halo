@@ -19,13 +19,20 @@ int bpe_encode_word_slow(
         load_short_key16(word, wlen, avail, &w0, &w1);
         uint64_t h = hash_u64(w0 ^ (w1 * 0x9e3779b97f4a7c15ULL) ^ ((uint64_t)wlen << 56));
         uint32_t h32 = (uint32_t)(h >> 32) | 1u;
-        uint32_t slot_idx = (uint32_t)h & WORD_CACHE_MASK;
+        uint32_t slot_idx = (uint32_t)h & WORD_CACHE_SET_MASK;
         if (__builtin_expect(cache != NULL, 1)) {
-            for (int probe = 0; probe < 4; probe++) {
-                const WordCacheSlot *sl = &cache->slots[(slot_idx + (uint32_t)probe) & WORD_CACHE_MASK];
+            for (uint32_t probe = 0; probe < 4u; probe++) {
+                WordCacheSlot *sl = &cache->slots[slot_idx + probe];
                 if (sl->hash32 == 0u) break;
                 if (sl->k0 == w0 && sl->k1 == w1 && sl->key_len == (uint16_t)wlen) {
-                    if (wlen <= 8u && sl->val_len == 1u) fast_cache_put(cache, w0, wlen, sl->val0);
+                    if (wlen <= 8u && sl->val_len == 1u) {
+                        fast_cache_put(cache, w0, wlen, sl->val0);
+                    } else if (wlen > 8u && probe > 0u && sl->val_len == 1u) {
+                        WordCacheSlot tmp = cache->slots[slot_idx];
+                        cache->slots[slot_idx] = *sl;
+                        *sl = tmp;
+                        sl = &cache->slots[slot_idx];
+                    }
                     return emit_cache_slot(cache, sl, out);
                 }
             }
@@ -78,10 +85,10 @@ int bpe_encode_word_slow(
 
     uint64_t h = hash_bytes(word, wlen);
     uint32_t h32 = (uint32_t)(h >> 32) | 1u;
-    uint32_t slot_idx = (uint32_t)h & WORD_CACHE_MASK;
+    uint32_t slot_idx = (uint32_t)h & WORD_CACHE_SET_MASK;
     if (cache != NULL) {
-        for (int probe = 0; probe < 4; probe++) {
-            const WordCacheSlot *sl = &cache->slots[(slot_idx + (uint32_t)probe) & WORD_CACHE_MASK];
+        for (uint32_t probe = 0; probe < 4u; probe++) {
+            const WordCacheSlot *sl = &cache->slots[slot_idx + probe];
             if (sl->hash32 == 0u) break;
             if (sl->key_len == (uint16_t)wlen && sl->k0 == h &&
                 memcmp(cache->key_arena + sl->k1, word, wlen) == 0) {

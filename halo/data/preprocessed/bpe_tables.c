@@ -26,6 +26,23 @@ static int decode_bytelevel_bytes(
     return (int)out;
 }
 
+static int decode_sp_bytes(const uint8_t *src, size_t src_len, uint8_t *dst, size_t dst_cap) {
+    /* Skip <0xXX> byte fallback tokens and any token holding a literal ASCII space. */
+    if (src_len == 6u && src[0] == '<' && src[1] == '0' && src[2] == 'x' && src[5] == '>') return -1;
+    size_t i = 0, out = 0;
+    while (i < src_len) {
+        if (out >= dst_cap) return -1;
+        if (src[i] == ' ') return -1;
+        if (i + 2 < src_len && src[i] == 0xE2u && src[i + 1] == 0x96u && src[i + 2] == 0x81u) {
+            dst[out++] = ' ';
+            i += 3;
+        } else {
+            dst[out++] = src[i++];
+        }
+    }
+    return (int)out;
+}
+
 int bpe_vocab_seg_insert(
     VocabSlot *slots, uint32_t seg_mask, uint32_t seg_shift, uint32_t seg_and,
     const uint8_t *arena, uint32_t off, uint32_t len, int32_t id, uint64_t h
@@ -134,16 +151,24 @@ void *bpe_direct_decode_worker(void *arg) {
             t->err = -1;
             return NULL;
         }
-        int dlen = decode_bytelevel_bytes(
-            t->cp_to_byte, t->v_arena + base_off + vs->recs[i].off, rlen, dec_buf.buf, dec_buf.cap
-        );
+        int dlen = t->is_sp_mode
+            ? decode_sp_bytes(t->v_arena + base_off + vs->recs[i].off, rlen, dec_buf.buf, dec_buf.cap)
+            : decode_bytelevel_bytes(
+                  t->cp_to_byte, t->v_arena + base_off + vs->recs[i].off, rlen, dec_buf.buf, dec_buf.cap
+              );
         if (dlen > 0) {
             if (t->verify_merges) {
                 if (dlen <= 1 || dlen > STACK_BPE_LIMIT) continue;
                 int32_t syms[STACK_BPE_LIMIT];
                 const BpeModel *m = t->model;
-                for (int j = 0; j < dlen; j++) syms[j] = m->byte_to_id[dec_buf.buf[j]];
-                if (bpe_merge_stack_ids(m, syms, dlen) != 1 || syms[0] != vs->recs[i].id) continue;
+                int init_n;
+                if (t->is_sp_mode) {
+                    init_n = (int)bpe_sp_map_initial_symbols(m, dec_buf.buf, (size_t)dlen, syms);
+                } else {
+                    for (int j = 0; j < dlen; j++) syms[j] = m->byte_to_id[dec_buf.buf[j]];
+                    init_n = dlen;
+                }
+                if (bpe_merge_stack_ids(m, syms, init_n) != 1 || syms[0] != vs->recs[i].id) continue;
             }
             size_t doff = t->arena.len;
             if (bpe_bytebuf_reserve(&t->arena, (size_t)dlen) != 0) {

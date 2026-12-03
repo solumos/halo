@@ -66,9 +66,10 @@ static inline void word_cache_put_short(
     if (n > 2 && cache->val_used + (size_t)n > WORD_CACHE_VAL_CAP) {
         bpe_cache_reset(cache);
     }
-    uint32_t target = (slot_idx + (h32 & 3u)) & WORD_CACHE_MASK;
-    for (int probe = 0; probe < 4; probe++) {
-        uint32_t cand = (slot_idx + (uint32_t)probe) & WORD_CACHE_MASK;
+    /* Protect way 0 (inline 9..16B hot slot) and evict uniformly across ways 1..3 (h32 bit 0 is always 1). */
+    uint32_t target = slot_idx + 1u + ((h32 >> 1) % 3u);
+    for (uint32_t probe = 0; probe < 4u; probe++) {
+        uint32_t cand = slot_idx + probe;
         if (cache->slots[cand].hash32 == 0u) { target = cand; break; }
     }
     WordCacheSlot *sl = &cache->slots[target];
@@ -99,9 +100,10 @@ static inline void word_cache_put_long(
         (n > 2 && cache->val_used + (size_t)n > WORD_CACHE_VAL_CAP)) {
         bpe_cache_reset(cache);
     }
-    uint32_t target = (slot_idx + (h32 & 3u)) & WORD_CACHE_MASK;
-    for (int probe = 0; probe < 4; probe++) {
-        uint32_t cand = (slot_idx + (uint32_t)probe) & WORD_CACHE_MASK;
+    /* Protect way 0 (inline 9..16B hot slot) and evict uniformly across ways 1..3 (h32 bit 0 is always 1). */
+    uint32_t target = slot_idx + 1u + ((h32 >> 1) % 3u);
+    for (uint32_t probe = 0; probe < 4u; probe++) {
+        uint32_t cand = slot_idx + probe;
         if (cache->slots[cand].hash32 == 0u) { target = cand; break; }
     }
     WordCacheSlot *sl = &cache->slots[target];
