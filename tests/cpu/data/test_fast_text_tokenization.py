@@ -79,9 +79,7 @@ def _reference_ids(
 
 @pytest.mark.parametrize("pack_sequences", [False, True], ids=["unpacked", "packed"])
 @pytest.mark.parametrize("append_eos", [True, False], ids=["eos", "no-eos"])
-def test_text_tokenization_matches_row_processor_with_empty_and_null_rows(
-    bpe_tokenizer, pack_sequences, append_eos
-):
+def test_text_tokenization_matches_row_processor_with_empty_and_null_rows(bpe_tokenizer, pack_sequences, append_eos):
     texts: list[str | None] = _make_texts(96, seed=7)
     texts[0] = ""
     texts[17] = None

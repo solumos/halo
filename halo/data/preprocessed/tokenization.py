@@ -260,9 +260,7 @@ def tokenize_dataset(
     marker = config.assistant_message_template
     span_policy = PACKED_SPAN_POLICY if config.pack_sequences else PADDED_SPAN_POLICY
     response_token_ids = tokenize_response_template(marker, tokenizer) if config.train_on_completions_only else None
-    span_bounds = (
-        resolve_span_bounds(tokenizer, marker, eos_token_ids) if config.train_on_completions_only else None
-    )
+    span_bounds = resolve_span_bounds(tokenizer, marker, eos_token_ids) if config.train_on_completions_only else None
 
     out_features_dict: dict[str, Any] = {
         col: Sequence(Value("int8" if col == "attention_mask" else "int32")) for col in base_cols

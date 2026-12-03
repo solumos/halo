@@ -282,8 +282,10 @@ def tokenize_rendered_batch(
     try:
         batch = tokenizer(prepped, add_special_tokens=add_special_tokens, **tokenizer_kwargs)
         batch_ids = batch["input_ids"]
-        if not isinstance(batch_ids, list) or len(batch_ids) != len(texts) or (
-            batch_ids and not isinstance(batch_ids[0], list)
+        if (
+            not isinstance(batch_ids, list)
+            or len(batch_ids) != len(texts)
+            or (batch_ids and not isinstance(batch_ids[0], list))
         ):
             raise TypeError("Tokenizer did not return batched list output")
     except Exception:
@@ -296,9 +298,8 @@ def tokenize_rendered_batch(
     for idx, text in enumerate(texts):
         encoded = {key: batch[key][idx] for key in list_keys}
         if specials.trailing_special_ids:
-            render_terminated = (
-                text.rstrip().endswith(specials.trailing_special_text)
-                and _render_terminator_survived(encoded, tokenizer, specials)
+            render_terminated = text.rstrip().endswith(specials.trailing_special_text) and _render_terminator_survived(
+                encoded, tokenizer, specials
             )
             if for_generation or render_terminated:
                 _strip_trailing_special_ids(encoded, specials.trailing_special_ids)

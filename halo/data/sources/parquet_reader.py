@@ -197,9 +197,7 @@ def _load_native_library() -> ctypes.CDLL | None:
         return lib
 
 
-def _is_column_eligible(
-    meta: pq.FileMetaData, arrow_schema: pa.Schema, col_idx: int
-) -> tuple[bool, bool, int]:
+def _is_column_eligible(meta: pq.FileMetaData, arrow_schema: pa.Schema, col_idx: int) -> tuple[bool, bool, int]:
     """Return ``(eligible, wants_large, max_def_level)`` for leaf column ``col_idx``."""
     pq_col = meta.schema.column(col_idx)
     field = arrow_schema.field(col_idx)

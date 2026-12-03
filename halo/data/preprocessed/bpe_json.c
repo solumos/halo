@@ -6,12 +6,6 @@
 #include <emmintrin.h>
 #endif
 
-static inline void skip_ws(const uint8_t *s, size_t len, size_t *pos) {
-    size_t i = *pos;
-    while (i < len && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r')) i++;
-    *pos = i;
-}
-
 static int hex_val(uint8_t c) {
     if (c >= '0' && c <= '9') return (int)(c - '0');
     if (c >= 'a' && c <= 'f') return (int)(c - 'a' + 10);

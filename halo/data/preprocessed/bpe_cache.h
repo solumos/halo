@@ -1,41 +1,16 @@
 /*
- * Inline BPE merge and L2-resident word-cache helpers shared by bpe_word.c and bpe_encode_sp.c.
+ * Inline L2-resident word-cache helpers shared by bpe_word.c and bpe_encode_sp.c.
  */
 #ifndef HALO_BPE_CACHE_H
 #define HALO_BPE_CACHE_H
 
 #include "bpe_types.h"
 
-static inline int merge_lookup(
-    const BpeModel *m, int32_t left, int32_t right, uint32_t *out_rank, int32_t *out_merged
-) {
-    uint64_t k = ((uint64_t)(uint32_t)left << 32) | (uint32_t)right;
-    uint64_t h = hash_u64(k);
-    uint32_t base = ((uint32_t)(h >> 60) & m->merge_seg_and) << m->merge_seg_shift;
-    uint32_t pos = (uint32_t)h & m->merge_seg_mask;
-    for (;;) {
-        const MergeSlot *ms = &m->merges[base + pos];
-        uint64_t sk = ms->key;
-        if (sk == MERGE_EMPTY_KEY) return 0;
-        if (sk == k) {
-            *out_rank = ms->rank;
-            *out_merged = ms->merged;
-            return 1;
-        }
-        pos = (pos + 1u) & m->merge_seg_mask;
-    }
-}
-
-static inline void fast_cache_put(
-    BpeWorkerCache *cache, uint64_t w0, uint64_t w1, size_t wlen, int32_t val0, int32_t val1, uint16_t val_len
-) {
-    FastWordSlot *fsl = &cache->fast[fast_cache_index(w0, w1, wlen)];
+static inline void fast_cache_put(BpeWorkerCache *cache, uint64_t w0, size_t wlen, int32_t val) {
+    FastWordSlot *fsl = &cache->fast[fast_cache_index(w0, wlen)];
     fsl->k0 = w0;
-    fsl->k1 = w1;
-    fsl->val0 = val0;
-    fsl->val1 = val1;
-    fsl->key_len = (uint16_t)wlen;
-    fsl->val_len = val_len;
+    fsl->key_len = (uint32_t)wlen;
+    fsl->val = val;
 }
 
 static inline void load_short_key16(

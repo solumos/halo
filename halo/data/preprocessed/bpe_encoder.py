@@ -36,11 +36,12 @@ _C_UNITS: tuple[tuple[str, str], ...] = (
     ("bpe_json.c", "-O1"),
     ("bpe_model.c", "-O0"),
     ("bpe_tables.c", "-O1"),
+    ("bpe_merges.c", "-O1"),
     ("bpe_word.c", "-O1"),
-    ("bpe_scan.c", "-O2"),
-    ("bpe_encode_qwen.c", "-O2"),
-    ("bpe_encode.c", "-O2"),
-    ("bpe_encode_sp.c", "-O2"),
+    ("bpe_scan.c", "-O1"),
+    ("bpe_encode_qwen.c", "-O1"),
+    ("bpe_encode.c", "-O1"),
+    ("bpe_encode_sp.c", "-O1"),
     ("bpe_batches.c", "-O0"),
     ("bpe_pack.c", "-O1"),
 )
@@ -1256,9 +1257,7 @@ class NativeBpeEncoder:
         return out_ids, out_offsets
 
 
-def pack_bfd_arrow_table(
-    table: pa.Table, seq_length: int, *, split_overflow: bool = False
-) -> pa.Table | None:
+def pack_bfd_arrow_table(table: pa.Table, seq_length: int, *, split_overflow: bool = False) -> pa.Table | None:
     """Pack a multi-column primitive-list Arrow table via C99 BFD, matching ``trl.data_utils._pack_bfd``."""
     if seq_length <= 0 or table.num_columns == 0:
         return None
@@ -1349,9 +1348,7 @@ def pack_bfd_arrow_table(
     return pa.Table.from_arrays(out_arrays, names=[*col_names, "seq_lengths"])
 
 
-def pack_bfd_list_array(
-    ids_array: pa.ListArray, seq_length: int, *, split_overflow: bool = False
-) -> pa.Table | None:
+def pack_bfd_list_array(ids_array: pa.ListArray, seq_length: int, *, split_overflow: bool = False) -> pa.Table | None:
     """Pack one ``list<int32>`` Arrow array via C99 BFD matching ``trl.data_utils._pack_bfd`` bit-for-bit."""
     if seq_length <= 0 or not isinstance(ids_array, pa.ListArray):
         return None
@@ -1665,9 +1662,7 @@ class DirectTextTokenizer:
         self.native_encoder.close()
 
 
-def load_direct_text_tokenizer(
-    model_dir: str, *, num_threads: int | None = None
-) -> DirectTextTokenizer | None:
+def load_direct_text_tokenizer(model_dir: str, *, num_threads: int | None = None) -> DirectTextTokenizer | None:
     """Load a local ByteLevel-BPE tokenizer directly from ``tokenizer.json`` for raw-text bakes, else ``None``."""
     if not os.path.isdir(model_dir):
         return None

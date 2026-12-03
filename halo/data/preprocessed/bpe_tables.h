@@ -1,6 +1,6 @@
 /*
  * Internal task descriptors and pthread table-builder prototypes shared by
- * bpe_model.c and bpe_tables.c.
+ * bpe_model.c, bpe_tables.c, and bpe_merges.c.
  */
 #ifndef HALO_BPE_TABLES_H
 #define HALO_BPE_TABLES_H

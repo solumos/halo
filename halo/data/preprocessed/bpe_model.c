@@ -4,12 +4,6 @@
  */
 #include "bpe_tables.h"
 
-static inline void skip_ws(const uint8_t *s, size_t len, size_t *pos) {
-    size_t i = *pos;
-    while (i < len && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r')) i++;
-    *pos = i;
-}
-
 static uint32_t next_pow2_u32(size_t n) {
     uint32_t p = 64u;
     while ((size_t)p < n && p < (1u << 30)) p <<= 1;

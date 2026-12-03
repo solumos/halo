@@ -1,5 +1,5 @@
 /*
- * Qwen3 / Llama-3 UTF-8 pre-tokenizer DFA and segment encoder compiled at -O2 -march=native.
+ * Qwen3 / Llama-3 UTF-8 pre-tokenizer DFA and segment encoder compiled at -O1 -march=native.
  */
 #include "bpe_utf8.h"
 

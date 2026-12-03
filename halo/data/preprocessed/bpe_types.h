@@ -25,11 +25,11 @@
 
 #define MERGE_EMPTY_KEY UINT64_MAX
 
-/* Per-worker L2-hot direct-mapped word cache (512 KiB, <=16B keys, 1-2 tokens) + 4-way cache (256 KiB). */
-#define FAST_CACHE_BITS     14u
+/* Per-worker L1/L2-hot direct-mapped short-word cache (128 KiB) + L2 4-way word cache (512 KiB). */
+#define FAST_CACHE_BITS     13u
 #define FAST_CACHE_SLOTS    (1u << FAST_CACHE_BITS)
 #define FAST_CACHE_MASK     (FAST_CACHE_SLOTS - 1u)
-#define WORD_CACHE_SLOTS    8192u
+#define WORD_CACHE_SLOTS    16384u
 #define WORD_CACHE_MASK     (WORD_CACHE_SLOTS - 1u)
 #define WORD_CACHE_KEY_CAP  (512u * 1024u)
 #define WORD_CACHE_VAL_CAP  (128u * 1024u)
@@ -110,15 +110,11 @@ typedef struct {
     int32_t    num_added;
 } BpeModel;
 
-/* 32-byte direct-mapped slot (2 slots per 64B cache line) for <=16-byte, 1-2 token words. */
+/* 16-byte direct-mapped slot (4 slots per 64B cache line) for <=8-byte single-token words. */
 typedef struct {
     uint64_t k0;
-    uint64_t k1;
-    int32_t  val0;
-    int32_t  val1;
-    uint16_t key_len;
-    uint16_t val_len;
-    uint32_t pad;
+    uint32_t key_len;
+    int32_t  val;
 } FastWordSlot;
 
 /* 32-byte slot (2 slots per 64B cache line). For key_len <= 16, k0/k1 store the raw zero-padded key;
@@ -260,6 +256,12 @@ static inline int is_ascii_letter(uint8_t c) {
     return (unsigned)((c | 0x20u) - 'a') <= 25u;
 }
 
+static inline void skip_ws(const uint8_t *s, size_t len, size_t *pos) {
+    size_t i = *pos;
+    while (i < len && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r')) i++;
+    *pos = i;
+}
+
 static inline uint64_t hash_u64(uint64_t k) {
     k ^= k >> 33;
     k *= 0xff51afd7ed558ccdULL;
@@ -368,10 +370,29 @@ static const uint64_t FAST_LEN_MASK[9] = {
     0xFFFFFFFFFFFFFFFFULL,
 };
 
-static inline uint32_t fast_cache_index(uint64_t w0, uint64_t w1, size_t wlen) {
-    uint64_t key = w0 ^ (w1 * 0x94d049bb133111ebULL);
-    uint64_t mixed = (key + (uint64_t)wlen * 0xbf58476d1ce4e5b9ULL) * 0x9e3779b97f4a7c15ULL;
+static inline uint32_t fast_cache_index(uint64_t w0, size_t wlen) {
+    uint64_t mixed = (w0 + (uint64_t)wlen * 0xbf58476d1ce4e5b9ULL) * 0x9e3779b97f4a7c15ULL;
     return (uint32_t)(mixed >> (64u - FAST_CACHE_BITS));
+}
+
+static inline int merge_lookup(
+    const BpeModel *m, int32_t left, int32_t right, uint32_t *out_rank, int32_t *out_merged
+) {
+    uint64_t k = ((uint64_t)(uint32_t)left << 32) | (uint32_t)right;
+    uint64_t h = hash_u64(k);
+    uint32_t base = ((uint32_t)(h >> 60) & m->merge_seg_and) << m->merge_seg_shift;
+    uint32_t pos = (uint32_t)h & m->merge_seg_mask;
+    for (;;) {
+        const MergeSlot *ms = &m->merges[base + pos];
+        uint64_t sk = ms->key;
+        if (sk == MERGE_EMPTY_KEY) return 0;
+        if (sk == k) {
+            *out_rank = ms->rank;
+            *out_merged = ms->merged;
+            return 1;
+        }
+        pos = (pos + 1u) & m->merge_seg_mask;
+    }
 }
 
 void bpe_cache_reset(BpeWorkerCache *c);
@@ -391,7 +412,6 @@ int bpe_split_json_entries(
 
 /* bpe_word.c */
 int bpe_merge_stack_ids(const BpeModel *m, int32_t *syms, int n);
-int bpe_merge_long_ids(const BpeModel *m, const int32_t *init_ids, size_t n, IdVec *out);
 int bpe_encode_word_slow(
     const BpeModel *m, BpeWorkerCache *cache, const uint8_t *word, size_t wlen, size_t avail, IdVec *out
 );
@@ -401,6 +421,7 @@ BpeWorkerCache *bpe_cache_create(void);
 void bpe_cache_free(BpeWorkerCache *c);
 void fbvec_free(FbVec *f);
 int fbvec_push(FbVec *f, int32_t doc, int32_t ins, int64_t b0, int64_t b1, int32_t chunk_id);
+int bpe_merge_long_ids(const BpeModel *m, const int32_t *init_ids, size_t n, IdVec *out);
 
 /* bpe_encode_sp.c */
 int bpe_encode_segment_sp(

@@ -98,22 +98,9 @@ static inline int emit_pretoken_fast(
         uint64_t a;
         memcpy(&a, s + p, 8);
         uint64_t w0 = a & FAST_LEN_MASK[wlen];
-        const FastWordSlot *fsl = &cache->fast[fast_cache_index(w0, 0ULL, wlen)];
-        if (__builtin_expect(fsl->key_len == (uint16_t)wlen && fsl->k0 == w0 && fsl->k1 == 0ULL, 1)) {
-            *wp++ = fsl->val0;
-            if (__builtin_expect(fsl->val_len == 2u, 0)) *wp++ = fsl->val1;
-            *wp_ptr = wp;
-            return 0;
-        }
-    } else if (__builtin_expect(wlen <= 16u && end - p >= 16u, 1)) {
-        uint64_t a, b;
-        memcpy(&a, s + p, 8);
-        memcpy(&b, s + p + 8, 8);
-        uint64_t w1 = b & FAST_LEN_MASK[wlen - 8u];
-        const FastWordSlot *fsl = &cache->fast[fast_cache_index(a, w1, wlen)];
-        if (__builtin_expect(fsl->key_len == (uint16_t)wlen && fsl->k0 == a && fsl->k1 == w1, 1)) {
-            *wp++ = fsl->val0;
-            if (__builtin_expect(fsl->val_len == 2u, 0)) *wp++ = fsl->val1;
+        const FastWordSlot *fsl = &cache->fast[fast_cache_index(w0, wlen)];
+        if (__builtin_expect(fsl->k0 == w0 && fsl->key_len == (uint32_t)wlen, 1)) {
+            *wp++ = fsl->val;
             *wp_ptr = wp;
             return 0;
         }

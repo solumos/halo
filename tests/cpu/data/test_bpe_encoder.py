@@ -26,9 +26,7 @@ from halo.data.preprocessed.bpe_encoder import (
 from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.preprocessed.text_tokenization import tokenize_and_pack_text_dataset, tokenize_text_dataset
 
-_REGEX_BY_NAME = dict(
-    zip(("qwen3", "llama3", "o200k", "tekken"), _SUPPORTED_REGEX_MODES.keys(), strict=True)
-)
+_REGEX_BY_NAME = dict(zip(("qwen3", "llama3", "o200k", "tekken"), _SUPPORTED_REGEX_MODES.keys(), strict=True))
 
 
 def _bytes_to_unicode() -> dict[int, str]:
@@ -106,7 +104,7 @@ def _build_real_bpe_backend(
         merges.append((left_s, right_s))
 
     # Direct vocab entries without a merge path exercise ignore_merges=True, digit/punct boundaries,
-    # and 9..16-byte single-token FastWordSlot hits.
+    # and 9..16-byte single-token word-cache hits.
     for direct_bytes in (b"direct", "12\u0663".encode(), b". ", b"! ", b" longword9", b" sixteenbyteword"):
         vocab[_bl(direct_bytes)] = next_id
         next_id += 1
@@ -175,7 +173,7 @@ def _edge_case_corpus(seed: int) -> list[str]:
         "! the",
         ". the",
         "' the",
-        # Repeated 9..16B (1-token and 2-token) and 2..8B (2-token) words for FastWordSlot hits & tail boundaries.
+        # Repeated 9..16B (1-token and 2-token) and 2..8B (2-token) words for word-cache hits & tail boundaries.
         " longword9 longword9 sixteenbyteword sixteenbyteword thethe thethe abcd abcd sixteenbyteword",
         " aaaaaaaa aaaaaaaa aaaaaaaaaaaa aaaaaaaaaaaa aaaaaaaaaaaa",
         # Newline runs and trailing whitespace transitions for the \n+ fast path.

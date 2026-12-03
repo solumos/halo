@@ -309,9 +309,7 @@ def _fork_worker_main(worker_id: int, output_path: str, next_chunk: Any, result_
     try:
         assert state is not None
         cache_ctx = (
-            state.native_encoder.worker_cache()
-            if state.native_encoder is not None
-            else contextlib.nullcontext(None)
+            state.native_encoder.worker_cache() if state.native_encoder is not None else contextlib.nullcontext(None)
         )
         with _unpadded_untruncated(state.backend), cache_ctx as cache_ptr:
             total_rows = len(state.text_column)
@@ -358,9 +356,7 @@ def _run_in_process(state: _TextWorkState) -> tuple[pa.Table, int]:
     kept_rows = 0
     total_rows = len(state.text_column)
     cache_ctx = (
-        state.native_encoder.worker_cache()
-        if state.native_encoder is not None
-        else contextlib.nullcontext(None)
+        state.native_encoder.worker_cache() if state.native_encoder is not None else contextlib.nullcontext(None)
     )
     with _unpadded_untruncated(state.backend), cache_ctx as cache_ptr:
         for chunk_idx in range(state.num_chunks):
