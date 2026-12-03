@@ -9,6 +9,7 @@ import triton
 import triton.language as tl
 from torch.autograd.function import once_differentiable
 
+_Q_HEAD_TILE = 4
 _KV_HEAD_TILE = 4
 
 
@@ -45,18 +46,19 @@ def _mla_q_rope_scale_fwd_kernel(
     beta,
     orig_max_pe,
     INTERLEAVE: tl.constexpr,
+    HEAD_TILE: tl.constexpr,
     BLOCK_NOPE: tl.constexpr,
     BLOCK_ROPE_HALF: tl.constexpr,
 ):
-    pid = tl.program_id(0).to(tl.int64)
-    token = pid // num_heads
-    if token >= n_tokens:
+    """2-D head-tiled Q rotary + llama-4 log scale with coalesced interleaved-in ``tl.split``."""
+    token = tl.program_id(0).to(tl.int64)
+    head_start = tl.program_id(1).to(tl.int64) * HEAD_TILE
+    if token >= n_tokens or head_start >= num_heads:
         return
     batch_idx = token // seq_len
     seq_idx = token - batch_idx * seq_len
     d_q = d_nope + d_rope
     half_rope = d_rope // 2
-    q_row = pid * d_q
     cos_row = batch_idx * cos_b_stride + seq_idx * cos_s_stride
     sin_row = batch_idx * sin_b_stride + seq_idx * sin_s_stride
     pos_off = batch_idx * pos_b_stride + seq_idx * pos_s_stride
@@ -65,31 +67,44 @@ def _mla_q_rope_scale_fwd_kernel(
     pos_val = tl.load(pos_ptr + pos_off).to(tl.float32)
     scale = (1.0 + beta * tl.math.log(1.0 + tl.math.floor(pos_val / orig_max_pe))).to(out_dtype).to(tl.float32)
 
+    heads = head_start + tl.arange(0, HEAD_TILE)
+    h_mask = heads < num_heads
+    q_rows = (token * num_heads + heads) * d_q
+
     nope_off = tl.arange(0, BLOCK_NOPE)
-    nope_mask = nope_off < d_nope
-    q_nope = tl.load(q_ptr + q_row + nope_off, mask=nope_mask, other=0.0).to(tl.float32)
-    tl.store(out_ptr + q_row + nope_off, (q_nope * scale).to(out_dtype), mask=nope_mask)
+    nope_mask = h_mask[:, None] & (nope_off < d_nope)[None, :]
+    q_nope = tl.load(q_ptr + q_rows[:, None] + nope_off[None, :], mask=nope_mask, other=0.0).to(tl.float32)
+    tl.store(out_ptr + q_rows[:, None] + nope_off[None, :], (q_nope * scale).to(out_dtype), mask=nope_mask)
 
     j = tl.arange(0, BLOCK_ROPE_HALF)
     j_mask = j < half_rope
+    j_mask_2d = h_mask[:, None] & j_mask[None, :]
     if INTERLEAVE:
-        q1 = tl.load(q_ptr + q_row + d_nope + 2 * j, mask=j_mask, other=0.0).to(tl.float32)
-        q2 = tl.load(q_ptr + q_row + d_nope + 2 * j + 1, mask=j_mask, other=0.0).to(tl.float32)
+        rot_cols = tl.arange(0, 2 * BLOCK_ROPE_HALF)
+        rot_mask_2d = h_mask[:, None] & (rot_cols < d_rope)[None, :]
+        q_pair = tl.load(
+            q_ptr + q_rows[:, None] + d_nope + rot_cols[None, :], mask=rot_mask_2d, other=0.0
+        ).to(tl.float32)
+        q1, q2 = tl.split(tl.reshape(q_pair, (HEAD_TILE, BLOCK_ROPE_HALF, 2)))
         c = tl.load(cos_ptr + cos_row + j, mask=j_mask, other=0.0).to(tl.float32)
         s = tl.load(sin_ptr + sin_row + j, mask=j_mask, other=0.0).to(tl.float32)
-        r1 = (q1 * c - q2 * s).to(out_dtype).to(tl.float32)
-        r2 = (q2 * c + q1 * s).to(out_dtype).to(tl.float32)
+        r1 = (q1 * c[None, :] - q2 * s[None, :]).to(out_dtype).to(tl.float32)
+        r2 = (q2 * c[None, :] + q1 * s[None, :]).to(out_dtype).to(tl.float32)
     else:
-        q1 = tl.load(q_ptr + q_row + d_nope + j, mask=j_mask, other=0.0).to(tl.float32)
-        q2 = tl.load(q_ptr + q_row + d_nope + half_rope + j, mask=j_mask, other=0.0).to(tl.float32)
+        q1 = tl.load(q_ptr + q_rows[:, None] + d_nope + j[None, :], mask=j_mask_2d, other=0.0).to(tl.float32)
+        q2 = tl.load(
+            q_ptr + q_rows[:, None] + d_nope + half_rope + j[None, :], mask=j_mask_2d, other=0.0
+        ).to(tl.float32)
         c1 = tl.load(cos_ptr + cos_row + j, mask=j_mask, other=0.0).to(tl.float32)
         s1 = tl.load(sin_ptr + sin_row + j, mask=j_mask, other=0.0).to(tl.float32)
         c2 = tl.load(cos_ptr + cos_row + half_rope + j, mask=j_mask, other=0.0).to(tl.float32)
         s2 = tl.load(sin_ptr + sin_row + half_rope + j, mask=j_mask, other=0.0).to(tl.float32)
-        r1 = (q1 * c1 - q2 * s1).to(out_dtype).to(tl.float32)
-        r2 = (q2 * c2 + q1 * s2).to(out_dtype).to(tl.float32)
-    tl.store(out_ptr + q_row + d_nope + j, (r1 * scale).to(out_dtype), mask=j_mask)
-    tl.store(out_ptr + q_row + d_nope + half_rope + j, (r2 * scale).to(out_dtype), mask=j_mask)
+        r1 = (q1 * c1[None, :] - q2 * s1[None, :]).to(out_dtype).to(tl.float32)
+        r2 = (q2 * c2[None, :] + q1 * s2[None, :]).to(out_dtype).to(tl.float32)
+    tl.store(out_ptr + q_rows[:, None] + d_nope + j[None, :], (r1 * scale).to(out_dtype), mask=j_mask_2d)
+    tl.store(
+        out_ptr + q_rows[:, None] + d_nope + half_rope + j[None, :], (r2 * scale).to(out_dtype), mask=j_mask_2d
+    )
 
 
 @triton.jit(
@@ -125,18 +140,19 @@ def _mla_q_rope_scale_bwd_kernel(
     beta,
     orig_max_pe,
     INTERLEAVE: tl.constexpr,
+    HEAD_TILE: tl.constexpr,
     BLOCK_NOPE: tl.constexpr,
     BLOCK_ROPE_HALF: tl.constexpr,
 ):
-    pid = tl.program_id(0).to(tl.int64)
-    token = pid // num_heads
-    if token >= n_tokens:
+    """2-D head-tiled Q rotary + llama-4 log scale backward with coalesced interleaved-out ``tl.join``."""
+    token = tl.program_id(0).to(tl.int64)
+    head_start = tl.program_id(1).to(tl.int64) * HEAD_TILE
+    if token >= n_tokens or head_start >= num_heads:
         return
     batch_idx = token // seq_len
     seq_idx = token - batch_idx * seq_len
     d_q = d_nope + d_rope
     half_rope = d_rope // 2
-    q_row = pid * d_q
     cos_row = batch_idx * cos_b_stride + seq_idx * cos_s_stride
     sin_row = batch_idx * sin_b_stride + seq_idx * sin_s_stride
     pos_off = batch_idx * pos_b_stride + seq_idx * pos_s_stride
@@ -145,34 +161,44 @@ def _mla_q_rope_scale_bwd_kernel(
     pos_val = tl.load(pos_ptr + pos_off).to(tl.float32)
     scale = (1.0 + beta * tl.math.log(1.0 + tl.math.floor(pos_val / orig_max_pe))).to(out_dtype).to(tl.float32)
 
+    heads = head_start + tl.arange(0, HEAD_TILE)
+    h_mask = heads < num_heads
+    q_rows = (token * num_heads + heads) * d_q
+
     nope_off = tl.arange(0, BLOCK_NOPE)
-    nope_mask = nope_off < d_nope
-    dy_nope = tl.load(dy_ptr + q_row + nope_off, mask=nope_mask, other=0.0).to(tl.float32)
-    tl.store(dq_ptr + q_row + nope_off, (dy_nope * scale).to(out_dtype), mask=nope_mask)
+    nope_mask = h_mask[:, None] & (nope_off < d_nope)[None, :]
+    dy_nope = tl.load(dy_ptr + q_rows[:, None] + nope_off[None, :], mask=nope_mask, other=0.0).to(tl.float32)
+    tl.store(dq_ptr + q_rows[:, None] + nope_off[None, :], (dy_nope * scale).to(out_dtype), mask=nope_mask)
 
     j = tl.arange(0, BLOCK_ROPE_HALF)
     j_mask = j < half_rope
-    dy1 = (tl.load(dy_ptr + q_row + d_nope + j, mask=j_mask, other=0.0).to(tl.float32) * scale).to(out_dtype)
-    dy2 = (tl.load(dy_ptr + q_row + d_nope + half_rope + j, mask=j_mask, other=0.0).to(tl.float32) * scale).to(
-        out_dtype
-    )
+    j_mask_2d = h_mask[:, None] & j_mask[None, :]
+    dy1 = (
+        tl.load(dy_ptr + q_rows[:, None] + d_nope + j[None, :], mask=j_mask_2d, other=0.0).to(tl.float32) * scale
+    ).to(out_dtype)
+    dy2 = (
+        tl.load(dy_ptr + q_rows[:, None] + d_nope + half_rope + j[None, :], mask=j_mask_2d, other=0.0).to(tl.float32)
+        * scale
+    ).to(out_dtype)
     dy1_f, dy2_f = dy1.to(tl.float32), dy2.to(tl.float32)
     if INTERLEAVE:
         c = tl.load(cos_ptr + cos_row + j, mask=j_mask, other=0.0).to(tl.float32)
         s = tl.load(sin_ptr + sin_row + j, mask=j_mask, other=0.0).to(tl.float32)
-        dq1 = (dy1_f * c + dy2_f * s).to(out_dtype)
-        dq2 = (-dy1_f * s + dy2_f * c).to(out_dtype)
-        tl.store(dq_ptr + q_row + d_nope + 2 * j, dq1, mask=j_mask)
-        tl.store(dq_ptr + q_row + d_nope + 2 * j + 1, dq2, mask=j_mask)
+        dq1 = (dy1_f * c[None, :] + dy2_f * s[None, :]).to(out_dtype)
+        dq2 = (-dy1_f * s[None, :] + dy2_f * c[None, :]).to(out_dtype)
+        rot_cols = tl.arange(0, 2 * BLOCK_ROPE_HALF)
+        rot_mask_2d = h_mask[:, None] & (rot_cols < d_rope)[None, :]
+        dq_pair = tl.reshape(tl.join(dq1, dq2), (HEAD_TILE, 2 * BLOCK_ROPE_HALF))
+        tl.store(dq_ptr + q_rows[:, None] + d_nope + rot_cols[None, :], dq_pair, mask=rot_mask_2d)
     else:
         c1 = tl.load(cos_ptr + cos_row + j, mask=j_mask, other=0.0).to(tl.float32)
         s1 = tl.load(sin_ptr + sin_row + j, mask=j_mask, other=0.0).to(tl.float32)
         c2 = tl.load(cos_ptr + cos_row + half_rope + j, mask=j_mask, other=0.0).to(tl.float32)
         s2 = tl.load(sin_ptr + sin_row + half_rope + j, mask=j_mask, other=0.0).to(tl.float32)
-        dq1 = (dy1_f * c1 + dy2_f * s2).to(out_dtype)
-        dq2 = (-dy1_f * s1 + dy2_f * c2).to(out_dtype)
-        tl.store(dq_ptr + q_row + d_nope + j, dq1, mask=j_mask)
-        tl.store(dq_ptr + q_row + d_nope + half_rope + j, dq2, mask=j_mask)
+        dq1 = (dy1_f * c1[None, :] + dy2_f * s2[None, :]).to(out_dtype)
+        dq2 = (-dy1_f * s1[None, :] + dy2_f * c2[None, :]).to(out_dtype)
+        tl.store(dq_ptr + q_rows[:, None] + d_nope + j[None, :], dq1, mask=j_mask_2d)
+        tl.store(dq_ptr + q_rows[:, None] + d_nope + half_rope + j[None, :], dq2, mask=j_mask_2d)
 
 
 @triton.jit(
@@ -230,8 +256,9 @@ def _mla_kv_rope_expand_fwd_kernel(
     j = tl.arange(0, BLOCK_ROPE_HALF)
     j_mask = j < half_rope
     if INTERLEAVE:
-        k1 = tl.load(k_rot_ptr + kr_row + 2 * j, mask=j_mask, other=0.0).to(tl.float32)
-        k2 = tl.load(k_rot_ptr + kr_row + 2 * j + 1, mask=j_mask, other=0.0).to(tl.float32)
+        rot_cols = tl.arange(0, 2 * BLOCK_ROPE_HALF)
+        k_pair = tl.load(k_rot_ptr + kr_row + rot_cols, mask=rot_cols < d_rope, other=0.0).to(tl.float32)
+        k1, k2 = tl.split(tl.reshape(k_pair, (BLOCK_ROPE_HALF, 2)))
         c = tl.load(cos_ptr + cos_row + j, mask=j_mask, other=0.0).to(tl.float32)
         s = tl.load(sin_ptr + sin_row + j, mask=j_mask, other=0.0).to(tl.float32)
         kr1 = (k1 * c - k2 * s).to(out_dtype)
@@ -246,24 +273,34 @@ def _mla_kv_rope_expand_fwd_kernel(
         kr1 = (k1 * c1 - k2 * s1).to(out_dtype)
         kr2 = (k2 * c2 + k1 * s2).to(out_dtype)
 
-    nope_off = tl.arange(0, BLOCK_NOPE)
-    nope_mask = nope_off < d_nope
-    v_off = tl.arange(0, BLOCK_V)
-    v_mask = v_off < d_v
+    heads = head_start + tl.arange(0, HEAD_TILE)
+    h_mask = heads < num_heads
+    idxs = token * num_heads + heads
+    kv_rows = idxs * d_kv
+    k_rows = idxs * d_k
+    v_rows = idxs * d_v
 
-    head_end = tl.minimum(head_start + HEAD_TILE, num_heads)
-    head_base = token * num_heads
-    for h in range(head_start, head_end):
-        idx = head_base + h
-        kv_row = idx * d_kv
-        k_row = idx * d_k
-        v_row = idx * d_v
-        k_nope = tl.load(kv_b_ptr + kv_row + nope_off, mask=nope_mask)
-        tl.store(k_out_ptr + k_row + nope_off, k_nope, mask=nope_mask)
-        tl.store(k_out_ptr + k_row + d_nope + j, kr1, mask=j_mask)
-        tl.store(k_out_ptr + k_row + d_nope + half_rope + j, kr2, mask=j_mask)
-        v_vals = tl.load(kv_b_ptr + kv_row + d_nope + v_off, mask=v_mask)
-        tl.store(v_out_ptr + v_row + v_off, v_vals, mask=v_mask)
+    nope_off = tl.arange(0, BLOCK_NOPE)
+    nope_mask = h_mask[:, None] & (nope_off < d_nope)[None, :]
+    k_nope = tl.load(kv_b_ptr + kv_rows[:, None] + nope_off[None, :], mask=nope_mask)
+    tl.store(k_out_ptr + k_rows[:, None] + nope_off[None, :], k_nope, mask=nope_mask)
+
+    j_mask_2d = h_mask[:, None] & j_mask[None, :]
+    tl.store(
+        k_out_ptr + k_rows[:, None] + d_nope + j[None, :],
+        tl.broadcast_to(kr1[None, :], (HEAD_TILE, BLOCK_ROPE_HALF)),
+        mask=j_mask_2d,
+    )
+    tl.store(
+        k_out_ptr + k_rows[:, None] + d_nope + half_rope + j[None, :],
+        tl.broadcast_to(kr2[None, :], (HEAD_TILE, BLOCK_ROPE_HALF)),
+        mask=j_mask_2d,
+    )
+
+    v_off = tl.arange(0, BLOCK_V)
+    v_mask = h_mask[:, None] & (v_off < d_v)[None, :]
+    v_vals = tl.load(kv_b_ptr + kv_rows[:, None] + d_nope + v_off[None, :], mask=v_mask)
+    tl.store(v_out_ptr + v_rows[:, None] + v_off[None, :], v_vals, mask=v_mask)
 
 
 @triton.jit(
@@ -295,6 +332,7 @@ def _mla_kv_rope_expand_bwd_kernel(
     d_rope,
     d_v,
     INTERLEAVE: tl.constexpr,
+    HEAD_TILE: tl.constexpr,
     BLOCK_NOPE: tl.constexpr,
     BLOCK_ROPE_HALF: tl.constexpr,
     BLOCK_V: tl.constexpr,
@@ -313,35 +351,50 @@ def _mla_kv_rope_expand_bwd_kernel(
     out_dtype = dk_rot_ptr.dtype.element_ty
 
     nope_off = tl.arange(0, BLOCK_NOPE)
-    nope_mask = nope_off < d_nope
     j = tl.arange(0, BLOCK_ROPE_HALF)
     j_mask = j < half_rope
     v_off = tl.arange(0, BLOCK_V)
-    v_mask = v_off < d_v
 
     acc1 = tl.zeros((BLOCK_ROPE_HALF,), dtype=tl.float32)
     acc2 = tl.zeros((BLOCK_ROPE_HALF,), dtype=tl.float32)
 
     head_base = token * num_heads
-    for h in range(0, num_heads):
-        idx = head_base + h
-        kv_row = idx * d_kv
-        k_row = idx * d_k
-        v_row = idx * d_v
-        dk_nope = tl.load(dk_ptr + k_row + nope_off, mask=nope_mask)
-        tl.store(dkv_b_ptr + kv_row + nope_off, dk_nope, mask=nope_mask)
-        dv_vals = tl.load(dv_ptr + v_row + v_off, mask=v_mask)
-        tl.store(dkv_b_ptr + kv_row + d_nope + v_off, dv_vals, mask=v_mask)
-        acc1 += tl.load(dk_ptr + k_row + d_nope + j, mask=j_mask, other=0.0).to(tl.float32)
-        acc2 += tl.load(dk_ptr + k_row + d_nope + half_rope + j, mask=j_mask, other=0.0).to(tl.float32)
+    for h_start in range(0, num_heads, HEAD_TILE):
+        heads = h_start + tl.arange(0, HEAD_TILE)
+        h_mask = heads < num_heads
+        idxs = head_base + heads
+        kv_rows = idxs * d_kv
+        k_rows = idxs * d_k
+        v_rows = idxs * d_v
+
+        nope_mask = h_mask[:, None] & (nope_off < d_nope)[None, :]
+        dk_nope = tl.load(dk_ptr + k_rows[:, None] + nope_off[None, :], mask=nope_mask)
+        tl.store(dkv_b_ptr + kv_rows[:, None] + nope_off[None, :], dk_nope, mask=nope_mask)
+
+        v_mask = h_mask[:, None] & (v_off < d_v)[None, :]
+        dv_vals = tl.load(dv_ptr + v_rows[:, None] + v_off[None, :], mask=v_mask)
+        tl.store(dkv_b_ptr + kv_rows[:, None] + d_nope + v_off[None, :], dv_vals, mask=v_mask)
+
+        j_mask_2d = h_mask[:, None] & j_mask[None, :]
+        acc1 += tl.sum(
+            tl.load(dk_ptr + k_rows[:, None] + d_nope + j[None, :], mask=j_mask_2d, other=0.0).to(tl.float32),
+            axis=0,
+        )
+        acc2 += tl.sum(
+            tl.load(dk_ptr + k_rows[:, None] + d_nope + half_rope + j[None, :], mask=j_mask_2d, other=0.0).to(
+                tl.float32
+            ),
+            axis=0,
+        )
 
     if INTERLEAVE:
         c = tl.load(cos_ptr + cos_row + j, mask=j_mask, other=0.0).to(tl.float32)
         s = tl.load(sin_ptr + sin_row + j, mask=j_mask, other=0.0).to(tl.float32)
         dk1 = (acc1 * c + acc2 * s).to(out_dtype)
         dk2 = (-acc1 * s + acc2 * c).to(out_dtype)
-        tl.store(dk_rot_ptr + dk_rot_row + 2 * j, dk1, mask=j_mask)
-        tl.store(dk_rot_ptr + dk_rot_row + 2 * j + 1, dk2, mask=j_mask)
+        rot_cols = tl.arange(0, 2 * BLOCK_ROPE_HALF)
+        dk_pair = tl.reshape(tl.join(dk1, dk2), (2 * BLOCK_ROPE_HALF,))
+        tl.store(dk_rot_ptr + dk_rot_row + rot_cols, dk_pair, mask=rot_cols < d_rope)
     else:
         c1 = tl.load(cos_ptr + cos_row + j, mask=j_mask, other=0.0).to(tl.float32)
         s1 = tl.load(sin_ptr + sin_row + j, mask=j_mask, other=0.0).to(tl.float32)
@@ -383,7 +436,7 @@ class _MlaQRopeScale(torch.autograd.Function):
         sin_t, sin_b_s, sin_s_s = _prepare_bs_strides(sin)
         pos_t, pos_b_s, pos_s_s = _prepare_bs_strides(position_ids)
         out = torch.empty_like(q_c)
-        _mla_q_rope_scale_fwd_kernel[(n_tokens * num_heads,)](
+        _mla_q_rope_scale_fwd_kernel[(n_tokens, triton.cdiv(num_heads, _Q_HEAD_TILE))](
             q_c,
             cos_t,
             sin_t,
@@ -403,9 +456,10 @@ class _MlaQRopeScale(torch.autograd.Function):
             float(beta),
             float(orig_max_pe),
             INTERLEAVE=interleave,
-            BLOCK_NOPE=triton.next_power_of_2(d_nope),
-            BLOCK_ROPE_HALF=triton.next_power_of_2(d_rope // 2),
-            num_warps=2,
+            HEAD_TILE=_Q_HEAD_TILE,
+            BLOCK_NOPE=max(16, triton.next_power_of_2(d_nope)),
+            BLOCK_ROPE_HALF=max(16, triton.next_power_of_2(d_rope // 2)),
+            num_warps=4,
         )
         ctx.save_for_backward(cos_t, sin_t, pos_t)
         ctx.strides = (cos_b_s, cos_s_s, sin_b_s, sin_s_s, pos_b_s, pos_s_s)
@@ -422,7 +476,7 @@ class _MlaQRopeScale(torch.autograd.Function):
         n_tokens = batch_size * seq_len
         dy = grad_out.contiguous()
         dq = torch.empty_like(dy)
-        _mla_q_rope_scale_bwd_kernel[(n_tokens * num_heads,)](
+        _mla_q_rope_scale_bwd_kernel[(n_tokens, triton.cdiv(num_heads, _Q_HEAD_TILE))](
             dy,
             cos_t,
             sin_t,
@@ -442,9 +496,10 @@ class _MlaQRopeScale(torch.autograd.Function):
             beta,
             orig_max_pe,
             INTERLEAVE=interleave,
-            BLOCK_NOPE=triton.next_power_of_2(d_nope),
-            BLOCK_ROPE_HALF=triton.next_power_of_2(d_rope // 2),
-            num_warps=2,
+            HEAD_TILE=_Q_HEAD_TILE,
+            BLOCK_NOPE=max(16, triton.next_power_of_2(d_nope)),
+            BLOCK_ROPE_HALF=max(16, triton.next_power_of_2(d_rope // 2)),
+            num_warps=4,
         )
         return dq, None, None, None, None, None, None, None, None
 
@@ -491,10 +546,10 @@ class _MlaKvRopeExpand(torch.autograd.Function):
             d_v,
             INTERLEAVE=interleave,
             HEAD_TILE=_KV_HEAD_TILE,
-            BLOCK_NOPE=triton.next_power_of_2(d_nope),
-            BLOCK_ROPE_HALF=triton.next_power_of_2(d_rope // 2),
-            BLOCK_V=triton.next_power_of_2(d_v),
-            num_warps=2,
+            BLOCK_NOPE=max(16, triton.next_power_of_2(d_nope)),
+            BLOCK_ROPE_HALF=max(16, triton.next_power_of_2(d_rope // 2)),
+            BLOCK_V=max(16, triton.next_power_of_2(d_v)),
+            num_warps=4,
         )
         ctx.save_for_backward(cos_t, sin_t)
         ctx.strides = (cos_b_s, cos_s_s, sin_b_s, sin_s_s)
@@ -532,9 +587,10 @@ class _MlaKvRopeExpand(torch.autograd.Function):
             d_rope,
             d_v,
             INTERLEAVE=interleave,
-            BLOCK_NOPE=triton.next_power_of_2(d_nope),
-            BLOCK_ROPE_HALF=triton.next_power_of_2(d_rope // 2),
-            BLOCK_V=triton.next_power_of_2(d_v),
+            HEAD_TILE=_KV_HEAD_TILE,
+            BLOCK_NOPE=max(16, triton.next_power_of_2(d_nope)),
+            BLOCK_ROPE_HALF=max(16, triton.next_power_of_2(d_rope // 2)),
+            BLOCK_V=max(16, triton.next_power_of_2(d_v)),
             num_warps=4,
         )
         return dkv_b, dk_rot.view(ctx.k_rot_shape), None, None, None, None, None, None
