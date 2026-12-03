@@ -369,7 +369,11 @@ def _bmm_chunk_fwd_kernel(
     cb_ptrs = (((pid_b * nchunks + pid_c) * ngroups + pid_g) * CHUNK_SIZE + offs_m[:, None]) * CHUNK_SIZE + offs_n[
         None, :
     ]
-    tl.store(CB_ptr + cb_ptrs, acc, mask=(offs_m[:, None] < CHUNK_SIZE) & (offs_n[None, :] < CHUNK_SIZE))
+    tl.store(
+        CB_ptr + cb_ptrs,
+        acc.to(CB_ptr.dtype.element_ty),
+        mask=(offs_m[:, None] < CHUNK_SIZE) & (offs_n[None, :] < CHUNK_SIZE),
+    )
 
 
 @triton.jit(
@@ -476,7 +480,9 @@ def _chunk_scan_fwd_kernel(
         mask_k = offs_k < chunk_len
 
         valid_mk = mask_m[:, None] & mask_k[None, :] & (offs_m[:, None] >= offs_k[None, :])
-        cb_tile = tl.load(CB_ptr + cb_base + offs_m[:, None] * CHUNK_SIZE + offs_k[None, :], mask=valid_mk, other=0.0)
+        cb_tile = tl.load(
+            CB_ptr + cb_base + offs_m[:, None] * CHUNK_SIZE + offs_k[None, :], mask=valid_mk, other=0.0
+        ).to(tl.float32)
         dA_cs_k = tl.load(dA_cs_ptr + dt_base + offs_k, mask=mask_k, other=0.0)
         dt_k = tl.load(dt_ptr + dt_base + offs_k, mask=mask_k, other=0.0)
         if HAS_SEQ_IDX:
@@ -736,7 +742,7 @@ def _chunk_scan_bwd_dcb_kernel(
     cb_ptrs = (((pid_b * nchunks + pid_c) * ngroups + pid_g) * CHUNK_SIZE + offs_m[:, None]) * CHUNK_SIZE + offs_n[
         None, :
     ]
-    cb_tile = tl.load(CB_ptr + cb_ptrs, mask=valid_mn, other=0.0)
+    cb_tile = tl.load(CB_ptr + cb_ptrs, mask=valid_mn, other=0.0).to(tl.float32)
 
     x_dtype = x_ptr.dtype.element_ty
     dCB_acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
@@ -799,7 +805,11 @@ def _chunk_scan_bwd_dcb_kernel(
         )
         tl.store(ddt_parts_ptr + dt_pbase + pid_m * CHUNK_SIZE + offs_n, ddt_n, mask=mask_n_chunk)
 
-    tl.store(dCB_ptr + cb_ptrs, dCB_acc, mask=mask_m_chunk[:, None] & mask_n_chunk[None, :])
+    tl.store(
+        dCB_ptr + cb_ptrs,
+        dCB_acc.to(dCB_ptr.dtype.element_ty),
+        mask=mask_m_chunk[:, None] & mask_n_chunk[None, :],
+    )
 
 
 @triton.jit(
@@ -1216,7 +1226,9 @@ def _chunk_scan_bwd_dx_kernel(
         tok_k = pid_b * seqlen + chunk_start + offs_k
         mask_k = offs_k < chunk_len
         valid_km = mask_k[:, None] & mask_m[None, :] & (offs_k[:, None] >= offs_m[None, :])
-        cb_km = tl.load(CB_ptr + cb_base + offs_k[:, None] * CHUNK_SIZE + offs_m[None, :], mask=valid_km, other=0.0)
+        cb_km = tl.load(
+            CB_ptr + cb_base + offs_k[:, None] * CHUNK_SIZE + offs_m[None, :], mask=valid_km, other=0.0
+        ).to(tl.float32)
         cb_t = tl.trans(cb_km)
         valid_mk = tl.trans(valid_km)
         dA_cs_k = tl.load(dA_cs_ptr + dt_base + offs_k, mask=mask_k, other=0.0)
@@ -1494,8 +1506,8 @@ def _ssd_forward_impl(
     )
     del chunk_states
 
-    # Stage 4: grouped CB = C @ B^T (lower-triangular blocks only)
-    CB = torch.empty((batch, nchunks, ngroups, chunk_size, chunk_size), device=device, dtype=torch.float32)
+    # Stage 4: grouped CB = C @ B^T (lower-triangular blocks only; stored in x.dtype to halve HBM & saved VRAM)
+    CB = torch.empty((batch, nchunks, ngroups, chunk_size, chunk_size), device=device, dtype=x.dtype)
     bm4, bn4, bk4 = _tile_dim(chunk_size), _tile_dim(chunk_size), _tile_dim(dstate)
     _bmm_chunk_fwd_kernel[(triton.cdiv(chunk_size, bm4) * triton.cdiv(chunk_size, bn4), nchunks, batch * ngroups)](
         C,
@@ -1821,9 +1833,14 @@ def _ssd_backward_impl(
 
     # B6: fused partial reduction + reverse cumsum -> ddt_raw, dA, ddt_bias
     ddt_raw = torch.empty((batch, seqlen, nheads), device=device, dtype=dt_raw.dtype)
-    dA_part = torch.empty((batch, nchunks, nheads), device=device, dtype=torch.float32)
     has_bias = dt_bias_fp32 is not None
-    ddt_bias_part = torch.empty((batch, nchunks, nheads), device=device, dtype=torch.float32) if has_bias else dA_part
+    if has_bias:
+        dA_bias_part = torch.empty((2, batch, nchunks, nheads), device=device, dtype=torch.float32)
+        dA_part, ddt_bias_part = dA_bias_part[0], dA_bias_part[1]
+    else:
+        dA_bias_part = None
+        dA_part = torch.empty((batch, nchunks, nheads), device=device, dtype=torch.float32)
+        ddt_bias_part = dA_part
     q_pad = triton.next_power_of_2(chunk_size)
     block_h = min(8, triton.next_power_of_2(nheads))
     _chunk_cumsum_bwd_kernel[(batch, nchunks, triton.cdiv(nheads, block_h))](
@@ -1857,8 +1874,13 @@ def _ssd_backward_impl(
         num_warps=4,
     )
     del ddA_cs_parts, ddA_last_parts, ddt_parts
-    dA = dA_part.sum(dim=(0, 1)).to(A_dtype)
-    ddt_bias = ddt_bias_part.sum(dim=(0, 1)).to(dt_bias_dtype) if has_bias and dt_bias_dtype is not None else None
+    if dA_bias_part is not None:
+        reduced = dA_bias_part.sum(dim=(1, 2))
+        dA = reduced[0].to(A_dtype)
+        ddt_bias = reduced[1].to(dt_bias_dtype) if dt_bias_dtype is not None else None
+    else:
+        dA = dA_part.sum(dim=(0, 1)).to(A_dtype)
+        ddt_bias = None
     return dx, ddt_raw, dA, dB, dC, dD, ddt_bias, dinit
 
 
