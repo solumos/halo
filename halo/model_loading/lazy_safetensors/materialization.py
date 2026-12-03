@@ -63,16 +63,19 @@ class _PinnedH2DTransfer:
             staged = self._slots[slot_idx][:size]
             staged.copy_(src_bytes[offset : offset + size])
             dst_bytes[offset : offset + size].copy_(staged, non_blocking=True)
-            self._events[slot_idx].record()
+            self._events[slot_idx].record(torch.cuda.current_stream(self._device))
             self._used[slot_idx] = True
         return dst
 
     def close(self) -> None:
-        for slot_idx, used in enumerate(self._used):
-            if used:
-                self._events[slot_idx].synchronize()
-        self._slots.clear()
-        self._events.clear()
+        try:
+            for slot_idx, used in enumerate(self._used):
+                if used:
+                    self._events[slot_idx].synchronize()
+        finally:
+            self._slots.clear()
+            self._events.clear()
+            self._used.clear()
 
 
 def _rotated_shard_order(shard_files: list[str]) -> list[str]:
@@ -257,10 +260,12 @@ class SafetensorsWeightLoader:
                     self._handles.pop(shard_file, None)
             logger.info(f"Loaded {len(live)} parameters ({expert_sharded} expert-sharded) to device={self._device}")
         finally:
-            if self._h2d is not None:
-                self._h2d.close()
+            try:
+                if self._h2d is not None:
+                    self._h2d.close()
+            finally:
                 self._h2d = None
-            self._handles.clear()
+                self._handles.clear()
 
     def _handle(self, shard_file: str):
         handle = self._handles.get(shard_file)
