@@ -59,14 +59,6 @@ static int encode_word_sp(
         uint32_t h32 = (uint32_t)(h >> 32) | 1u;
         uint32_t slot_idx = (uint32_t)h & WORD_CACHE_MASK;
         if (__builtin_expect(cache != NULL, 1)) {
-            if (wlen <= 8u) {
-                const FastWordSlot *fsl = &cache->fast[fast_cache_index(w0, wlen)];
-                if (fsl->k0 == w0 && fsl->key_len == (uint32_t)wlen) {
-                    if (idvec_reserve(out, 1) != 0) return -1;
-                    out->data[out->len++] = fsl->val;
-                    return 0;
-                }
-            }
             for (int probe = 0; probe < 4; probe++) {
                 const WordCacheSlot *sl = &cache->slots[(slot_idx + (uint32_t)probe) & WORD_CACHE_MASK];
                 if (sl->hash32 == 0u) break;

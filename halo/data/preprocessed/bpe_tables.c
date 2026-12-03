@@ -138,6 +138,13 @@ void *bpe_direct_decode_worker(void *arg) {
             t->cp_to_byte, t->v_arena + base_off + vs->recs[i].off, rlen, dec_buf.buf, dec_buf.cap
         );
         if (dlen > 0) {
+            if (t->verify_merges) {
+                if (dlen <= 1 || dlen > STACK_BPE_LIMIT) continue;
+                int32_t syms[STACK_BPE_LIMIT];
+                const BpeModel *m = t->model;
+                for (int j = 0; j < dlen; j++) syms[j] = m->byte_to_id[dec_buf.buf[j]];
+                if (bpe_merge_stack_ids(m, syms, dlen) != 1 || syms[0] != vs->recs[i].id) continue;
+            }
             size_t doff = t->arena.len;
             if (bpe_bytebuf_reserve(&t->arena, (size_t)dlen) != 0) {
                 free(dec_buf.buf);

@@ -2,8 +2,26 @@
  * Parallel BPE model table builder (ByteLevel & SentencePiece-BPE) constructing
  * COW-shared vocab, merge, direct-lookup, and added-token tables across pthreads.
  */
+#define _DEFAULT_SOURCE
 #include "bpe_tables.h"
 #include <pthread.h>
+#ifdef __linux__
+#include <sys/mman.h>
+#endif
+
+static void *alloc_hash_table(size_t nbytes, int zero_init) {
+    if (nbytes == 0) nbytes = 64u;
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+    if (nbytes >= (2u << 20)) {
+        void *ptr = NULL;
+        if (posix_memalign(&ptr, 65536u, nbytes) != 0) return NULL;
+        (void)madvise(ptr, nbytes, MADV_HUGEPAGE);
+        if (zero_init) memset(ptr, 0, nbytes);
+        return ptr;
+    }
+#endif
+    return zero_init ? calloc(1, nbytes) : malloc(nbytes);
+}
 
 static uint32_t next_pow2_u32(size_t n) {
     uint32_t p = 64u;
@@ -182,11 +200,11 @@ BpeModel *bpe_model_create(
     if (v_segmented) {
         size_t max_seg = 0;
         for (int s = 0; s < 16; s++) if (v_seg_totals[s] > max_seg) max_seg = v_seg_totals[s];
-        v_seg_sz = next_pow2_u32(max_seg * 2u + 16u);
+        v_seg_sz = next_pow2_u32((max_seg * 3u) / 2u + 64u);
         v_seg_mask = v_seg_sz - 1u;
         v_seg_shift = log2_pow2_u32(v_seg_sz);
         v_seg_and = 15u;
-        v_map = (VocabSlot *)calloc((size_t)v_seg_sz * 16u, sizeof(VocabSlot));
+        v_map = (VocabSlot *)alloc_hash_table((size_t)v_seg_sz * 16u * sizeof(VocabSlot), 1);
     } else {
         v_seg_sz = next_pow2_u32(v_count * 2u + 64u);
         v_seg_mask = v_seg_sz - 1u;
@@ -245,6 +263,7 @@ BpeModel *bpe_model_create(
     }
     m->vocab_size = (int32_t)(v_unique_count + added_extra);
 
+    int16_t cp_to_byte[324];
     if (is_sp_mode) {
         static const char HEX_UP[16] = "0123456789ABCDEF";
         for (int b = 0; b < 256; b++) {
@@ -300,9 +319,12 @@ BpeModel *bpe_model_create(
                 }
             }
         }
+        for (int32_t t = 0; t < v_nslices; t++) {
+            free(vtasks[t].recs);
+            vtasks[t].recs = NULL;
+        }
     } else {
         uint16_t byte_to_cp[256];
-        int16_t cp_to_byte[324];
         init_bytelevel_tables(byte_to_cp, cp_to_byte);
         for (int b = 0; b < 256; b++) {
             uint8_t enc[4];
@@ -313,117 +335,6 @@ BpeModel *bpe_model_create(
             }
             m->byte_to_id[b] = tid;
         }
-        if (m->ignore_merges) {
-            DirectDecodeTask dtasks[16];
-            memset(dtasks, 0, sizeof(dtasks));
-            pthread_t dtids[16];
-            int32_t dsp = 0;
-            for (int32_t t = 0; t < v_nslices; t++) {
-                dtasks[t].v_arena = v_arena_buf;
-                dtasks[t].v_slice = &vtasks[t];
-                dtasks[t].cp_to_byte = cp_to_byte;
-            }
-            for (int32_t t = 1; t < v_nslices; t++) {
-                if (pthread_create(&dtids[dsp], NULL, bpe_direct_decode_worker, &dtasks[t]) == 0) dsp++;
-                else bpe_direct_decode_worker(&dtasks[t]);
-            }
-            bpe_direct_decode_worker(&dtasks[0]);
-            for (int32_t i = 0; i < dsp; i++) pthread_join(dtids[i], NULL);
-
-            size_t d_total_arena = 0, d_count = 0;
-            size_t d_seg_totals[16] = {0};
-            int d_err = 0;
-            for (int32_t t = 0; t < v_nslices; t++) {
-                if (dtasks[t].err) d_err = 1;
-                dtasks[t].arena_base = (uint32_t)d_total_arena;
-                d_total_arena += dtasks[t].arena.len;
-                d_count += dtasks[t].count;
-                for (int s = 0; s < 16; s++) d_seg_totals[s] += dtasks[t].seg_counts[s];
-            }
-            if (d_err || d_total_arena > UINT32_MAX - 16) {
-                for (int32_t t = 0; t < v_nslices; t++) {
-                    free(dtasks[t].arena.buf);
-                    free(dtasks[t].recs);
-                }
-                goto fail_all;
-            }
-            m->direct_arena = (uint8_t *)malloc(d_total_arena ? d_total_arena : 1u);
-            if (!m->direct_arena) {
-                for (int32_t t = 0; t < v_nslices; t++) {
-                    free(dtasks[t].arena.buf);
-                    free(dtasks[t].recs);
-                }
-                goto fail_all;
-            }
-            m->direct_arena_len = d_total_arena;
-            for (int32_t t = 0; t < v_nslices; t++) {
-                if (dtasks[t].arena.len > 0) {
-                    memcpy(m->direct_arena + dtasks[t].arena_base, dtasks[t].arena.buf, dtasks[t].arena.len);
-                }
-                free(dtasks[t].arena.buf);
-                dtasks[t].arena.buf = NULL;
-            }
-
-            int d_segmented = (d_count >= 4096u && threads > 1);
-            if (d_segmented) {
-                size_t max_seg = 0;
-                for (int s = 0; s < 16; s++) if (d_seg_totals[s] > max_seg) max_seg = d_seg_totals[s];
-                uint32_t d_seg_sz = next_pow2_u32(max_seg * 2u + 16u);
-                m->direct_vocab = (VocabSlot *)calloc((size_t)d_seg_sz * 16u, sizeof(VocabSlot));
-                if (!m->direct_vocab) {
-                    for (int32_t t = 0; t < v_nslices; t++) free(dtasks[t].recs);
-                    goto fail_all;
-                }
-                m->direct_seg_mask = d_seg_sz - 1u;
-                m->direct_seg_shift = log2_pow2_u32(d_seg_sz);
-                m->direct_seg_and = 15u;
-
-                DirectInsertTask ditasks[16];
-                pthread_t ditids[16];
-                int32_t disp = 0;
-                for (uint32_t s = 0; s < 16u; s++) {
-                    ditasks[s].v_map = m->direct_vocab;
-                    ditasks[s].seg_mask = m->direct_seg_mask;
-                    ditasks[s].seg_shift = m->direct_seg_shift;
-                    ditasks[s].seg_and = m->direct_seg_and;
-                    ditasks[s].arena = m->direct_arena;
-                    ditasks[s].slices = dtasks;
-                    ditasks[s].num_slices = v_nslices;
-                    ditasks[s].seg_id = s;
-                }
-                for (uint32_t s = 1; s < 16u; s++) {
-                    if (pthread_create(&ditids[disp], NULL, bpe_direct_insert_worker, &ditasks[s]) == 0) disp++;
-                    else bpe_direct_insert_worker(&ditasks[s]);
-                }
-                bpe_direct_insert_worker(&ditasks[0]);
-                for (int32_t i = 0; i < disp; i++) pthread_join(ditids[i], NULL);
-            } else {
-                uint32_t d_slots_n = next_pow2_u32(d_count * 2u + 64u);
-                m->direct_vocab = (VocabSlot *)calloc(d_slots_n, sizeof(VocabSlot));
-                if (!m->direct_vocab) {
-                    for (int32_t t = 0; t < v_nslices; t++) free(dtasks[t].recs);
-                    goto fail_all;
-                }
-                m->direct_seg_mask = d_slots_n - 1u;
-                m->direct_seg_shift = 0u;
-                m->direct_seg_and = 0u;
-                for (int32_t t = 0; t < v_nslices; t++) {
-                    for (size_t i = 0; i < dtasks[t].count; i++) {
-                        bpe_vocab_seg_insert(
-                            m->direct_vocab, m->direct_seg_mask, 0u, 0u, m->direct_arena,
-                            dtasks[t].arena_base + dtasks[t].recs[i].off, dtasks[t].recs[i].len,
-                            dtasks[t].recs[i].id, dtasks[t].recs[i].hash
-                        );
-                    }
-                }
-            }
-            for (int32_t t = 0; t < v_nslices; t++) free(dtasks[t].recs);
-        }
-    }
-
-    for (int32_t t = 0; t < v_nslices; t++) {
-        free(vtasks[t].recs);
-        vtasks[t].recs = NULL;
     }
 
     /* 3. Locate merges inner bounds and parse + lookup in parallel across pthreads. */
@@ -490,8 +401,8 @@ BpeModel *bpe_model_create(
     if (m_segmented) {
         size_t max_seg = 0;
         for (int s = 0; s < 16; s++) if (m_seg_totals[s] > max_seg) max_seg = m_seg_totals[s];
-        uint32_t seg_sz = next_pow2_u32(max_seg * 2u + 16u);
-        m->merges = (MergeSlot *)malloc((size_t)seg_sz * 16u * sizeof(MergeSlot));
+        uint32_t seg_sz = next_pow2_u32((max_seg * 3u) / 2u + 64u);
+        m->merges = (MergeSlot *)alloc_hash_table((size_t)seg_sz * 16u * sizeof(MergeSlot), 0);
         if (!m->merges) goto fail_all;
         m->merge_seg_mask = seg_sz - 1u;
         m->merge_seg_shift = log2_pow2_u32(seg_sz);
@@ -526,7 +437,134 @@ BpeModel *bpe_model_create(
         bpe_merge_insert_worker(&mitask);
     }
 
-    for (int32_t t = 0; t < m_nslices; t++) free(mtasks[t].recs);
+    for (int32_t t = 0; t < m_nslices; t++) {
+        free(mtasks[t].recs);
+        mtasks[t].recs = NULL;
+    }
+
+    /* 4. Build direct raw-byte vocab table for ByteLevel-BPE (verified against merges when ignore_merges == 0). */
+    if (!is_sp_mode) {
+        DirectDecodeTask dtasks[16];
+        memset(dtasks, 0, sizeof(dtasks));
+        pthread_t dtids[16];
+        int32_t dsp = 0;
+        for (int32_t t = 0; t < v_nslices; t++) {
+            dtasks[t].v_arena = v_arena_buf;
+            dtasks[t].v_slice = &vtasks[t];
+            dtasks[t].cp_to_byte = cp_to_byte;
+            dtasks[t].model = m;
+            dtasks[t].verify_merges = m->ignore_merges ? 0 : 1;
+        }
+        for (int32_t t = 1; t < v_nslices; t++) {
+            if (pthread_create(&dtids[dsp], NULL, bpe_direct_decode_worker, &dtasks[t]) == 0) dsp++;
+            else bpe_direct_decode_worker(&dtasks[t]);
+        }
+        bpe_direct_decode_worker(&dtasks[0]);
+        for (int32_t i = 0; i < dsp; i++) pthread_join(dtids[i], NULL);
+
+        size_t d_total_arena = 0, d_count = 0;
+        size_t d_seg_totals[16] = {0};
+        int d_err = 0;
+        for (int32_t t = 0; t < v_nslices; t++) {
+            if (dtasks[t].err) d_err = 1;
+            dtasks[t].arena_base = (uint32_t)d_total_arena;
+            d_total_arena += dtasks[t].arena.len;
+            d_count += dtasks[t].count;
+            for (int s = 0; s < 16; s++) d_seg_totals[s] += dtasks[t].seg_counts[s];
+        }
+        if (d_err || d_total_arena > UINT32_MAX - 16) {
+            for (int32_t t = 0; t < v_nslices; t++) {
+                free(dtasks[t].arena.buf);
+                free(dtasks[t].recs);
+            }
+            goto fail_all;
+        }
+        if (d_count == 0) {
+            for (int32_t t = 0; t < v_nslices; t++) {
+                free(dtasks[t].arena.buf);
+                free(dtasks[t].recs);
+                free(vtasks[t].recs);
+                vtasks[t].recs = NULL;
+            }
+        } else {
+            m->direct_arena = (uint8_t *)malloc(d_total_arena ? d_total_arena : 1u);
+            if (!m->direct_arena) {
+                for (int32_t t = 0; t < v_nslices; t++) {
+                    free(dtasks[t].arena.buf);
+                    free(dtasks[t].recs);
+                }
+                goto fail_all;
+            }
+            m->direct_arena_len = d_total_arena;
+            for (int32_t t = 0; t < v_nslices; t++) {
+                if (dtasks[t].arena.len > 0) {
+                    memcpy(m->direct_arena + dtasks[t].arena_base, dtasks[t].arena.buf, dtasks[t].arena.len);
+                }
+                free(dtasks[t].arena.buf);
+                dtasks[t].arena.buf = NULL;
+            }
+
+            int d_segmented = (d_count >= 4096u && threads > 1);
+            if (d_segmented) {
+                size_t max_seg = 0;
+                for (int s = 0; s < 16; s++) if (d_seg_totals[s] > max_seg) max_seg = d_seg_totals[s];
+                uint32_t d_seg_sz = next_pow2_u32((max_seg * 3u) / 2u + 64u);
+                m->direct_vocab = (VocabSlot *)alloc_hash_table((size_t)d_seg_sz * 16u * sizeof(VocabSlot), 1);
+                if (!m->direct_vocab) {
+                    for (int32_t t = 0; t < v_nslices; t++) free(dtasks[t].recs);
+                    goto fail_all;
+                }
+                m->direct_seg_mask = d_seg_sz - 1u;
+                m->direct_seg_shift = log2_pow2_u32(d_seg_sz);
+                m->direct_seg_and = 15u;
+
+                DirectInsertTask ditasks[16];
+                pthread_t ditids[16];
+                int32_t disp = 0;
+                for (uint32_t s = 0; s < 16u; s++) {
+                    ditasks[s].v_map = m->direct_vocab;
+                    ditasks[s].seg_mask = m->direct_seg_mask;
+                    ditasks[s].seg_shift = m->direct_seg_shift;
+                    ditasks[s].seg_and = m->direct_seg_and;
+                    ditasks[s].arena = m->direct_arena;
+                    ditasks[s].slices = dtasks;
+                    ditasks[s].num_slices = v_nslices;
+                    ditasks[s].seg_id = s;
+                }
+                for (uint32_t s = 1; s < 16u; s++) {
+                    if (pthread_create(&ditids[disp], NULL, bpe_direct_insert_worker, &ditasks[s]) == 0) disp++;
+                    else bpe_direct_insert_worker(&ditasks[s]);
+                }
+                bpe_direct_insert_worker(&ditasks[0]);
+                for (int32_t i = 0; i < disp; i++) pthread_join(ditids[i], NULL);
+            } else {
+                uint32_t d_slots_n = next_pow2_u32(d_count * 2u + 64u);
+                m->direct_vocab = (VocabSlot *)calloc(d_slots_n, sizeof(VocabSlot));
+                if (!m->direct_vocab) {
+                    for (int32_t t = 0; t < v_nslices; t++) free(dtasks[t].recs);
+                    goto fail_all;
+                }
+                m->direct_seg_mask = d_slots_n - 1u;
+                m->direct_seg_shift = 0u;
+                m->direct_seg_and = 0u;
+                for (int32_t t = 0; t < v_nslices; t++) {
+                    for (size_t i = 0; i < dtasks[t].count; i++) {
+                        bpe_vocab_seg_insert(
+                            m->direct_vocab, m->direct_seg_mask, 0u, 0u, m->direct_arena,
+                            dtasks[t].arena_base + dtasks[t].recs[i].off, dtasks[t].recs[i].len,
+                            dtasks[t].recs[i].id, dtasks[t].recs[i].hash
+                        );
+                    }
+                }
+            }
+            for (int32_t t = 0; t < v_nslices; t++) {
+                free(dtasks[t].recs);
+                free(vtasks[t].recs);
+                vtasks[t].recs = NULL;
+            }
+        }
+    }
+
     free(v_map);
     free(v_arena_buf);
     return m;

@@ -32,6 +32,10 @@ _C_UNITS: tuple[tuple[str, str], ...] = (
 )
 _H_FILES: tuple[str, ...] = ("parquet_thrift.h", "parquet_pages.h")
 _ARCH_FLAGS: tuple[str, ...] = ("-march=native",) if platform.machine() in ("x86_64", "AMD64") else ()
+_LINUX_LINK_FLAGS: tuple[str, ...] = ("-Wl,-Bsymbolic",) if platform.system() == "Linux" else ()
+_OPT_EXTRA_FLAGS: tuple[str, ...] = (
+    (*_ARCH_FLAGS, "-fno-semantic-interposition") if platform.system() == "Linux" else _ARCH_FLAGS
+)
 
 _CODEC_CODES: dict[str, int] = {
     "UNCOMPRESSED": 0,
@@ -137,7 +141,7 @@ def _load_native_library() -> ctypes.CDLL | None:
             return None
 
         hasher = hashlib.sha256()
-        for flag in _ARCH_FLAGS:
+        for flag in (*_OPT_EXTRA_FLAGS, *_LINUX_LINK_FLAGS):
             hasher.update(flag.encode("ascii"))
         for src_path, opt in unit_paths:
             hasher.update(opt.encode("ascii"))
@@ -148,6 +152,7 @@ def _load_native_library() -> ctypes.CDLL | None:
         so_name = f"halo-parquet-reader-{digest}-{platform.machine()}.so"
         so_path = os.path.join(tempfile.gettempdir(), so_name)
 
+        loaded_lib: ctypes.CDLL | None = None
         if not os.path.isfile(so_path):
             prefix = f"{so_path}.{os.getpid()}.{uuid.uuid4().hex[:8]}"
             tmp_path = f"{prefix}.tmp.so"
@@ -155,7 +160,7 @@ def _load_native_library() -> ctypes.CDLL | None:
 
             def _compile_unit(item: tuple[Path, str, str]) -> subprocess.CompletedProcess[str]:
                 src, opt, obj = item
-                extra = _ARCH_FLAGS if opt != "-O0" else ()
+                extra = _OPT_EXTRA_FLAGS if opt != "-O0" else ()
                 cmd = [compiler, "-std=c99", opt, *extra, "-pipe", "-pthread", "-fPIC", "-c", str(src), "-o", obj]
                 return subprocess.run(cmd, capture_output=True, text=True, check=False)
 
@@ -168,12 +173,32 @@ def _load_native_library() -> ctypes.CDLL | None:
                     logger.debug("Skipping parallel Parquet reader (compile failed: %s)", failed.stderr.strip())
                     _native_lib = False
                     return None
-                link_cmd = [compiler, "-shared", "-pthread", *obj_paths, "-o", tmp_path]
-                link_res = subprocess.run(link_cmd, capture_output=True, text=True, check=False)
-                if link_res.returncode != 0:
-                    logger.debug("Skipping parallel Parquet reader (link failed: %s)", link_res.stderr.strip())
-                    _native_lib = False
-                    return None
+                linker = (
+                    shutil.which("ld")
+                    if platform.system() == "Linux" and platform.machine() in ("x86_64", "AMD64")
+                    else None
+                )
+                if linker is not None:
+                    ld_res = subprocess.run(
+                        [linker, "-shared", "--eh-frame-hdr", "-Bsymbolic", *obj_paths, "-o", tmp_path],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    if ld_res.returncode == 0:
+                        try:
+                            loaded_lib = ctypes.CDLL(tmp_path)
+                        except OSError:
+                            loaded_lib = None
+                            with contextlib.suppress(OSError):
+                                os.unlink(tmp_path)
+                if loaded_lib is None:
+                    link_cmd = [compiler, "-shared", "-pthread", *_LINUX_LINK_FLAGS, *obj_paths, "-o", tmp_path]
+                    link_res = subprocess.run(link_cmd, capture_output=True, text=True, check=False)
+                    if link_res.returncode != 0:
+                        logger.debug("Skipping parallel Parquet reader (link failed: %s)", link_res.stderr.strip())
+                        _native_lib = False
+                        return None
                 try:
                     os.replace(tmp_path, so_path)
                 except OSError:
@@ -186,7 +211,7 @@ def _load_native_library() -> ctypes.CDLL | None:
                         os.unlink(path)
 
         try:
-            lib = ctypes.CDLL(so_path)
+            lib = loaded_lib if loaded_lib is not None else ctypes.CDLL(so_path)
             _configure_signatures(lib)
         except OSError as exc:
             logger.debug("Skipping parallel Parquet reader (CDLL load failed: %s)", exc)

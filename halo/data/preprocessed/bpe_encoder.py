@@ -49,6 +49,10 @@ _C_UNITS: tuple[tuple[str, str], ...] = (
 )
 _H_FILES: tuple[str, ...] = ("bpe_types.h", "bpe_cache.h", "bpe_utf8.h", "bpe_tables.h", "bpe_unicode_table.h")
 _ARCH_FLAGS: tuple[str, ...] = ("-march=native",) if platform.machine() in ("x86_64", "AMD64") else ()
+_LINUX_LINK_FLAGS: tuple[str, ...] = ("-Wl,-Bsymbolic",) if platform.system() == "Linux" else ()
+_OPT_EXTRA_FLAGS: tuple[str, ...] = (
+    (*_ARCH_FLAGS, "-fno-semantic-interposition") if platform.system() == "Linux" else _ARCH_FLAGS
+)
 
 # Encoding flags (must stay aligned with BPE_FLAG_* defines in bpe_types.h).
 _BPE_FLAG_SKIP_NFC = 1
@@ -382,7 +386,7 @@ def _load_native_library() -> ctypes.CDLL | None:
             return None
 
         hasher = hashlib.sha256()
-        for flag in _ARCH_FLAGS:
+        for flag in (*_OPT_EXTRA_FLAGS, *_LINUX_LINK_FLAGS):
             hasher.update(flag.encode("ascii"))
         for src_path, opt in unit_paths:
             hasher.update(opt.encode("ascii"))
@@ -401,7 +405,7 @@ def _load_native_library() -> ctypes.CDLL | None:
 
             def _compile_unit(item: tuple[Path, str, str]) -> subprocess.CompletedProcess[str]:
                 src, opt, obj = item
-                extra = _ARCH_FLAGS if opt != "-O0" else ()
+                extra = _OPT_EXTRA_FLAGS if opt != "-O0" else ()
                 cmd = [compiler, "-std=c99", opt, *extra, "-pipe", "-pthread", "-fPIC", "-c", str(src), "-o", obj]
                 return subprocess.run(cmd, capture_output=True, text=True, check=False)
 
@@ -414,8 +418,8 @@ def _load_native_library() -> ctypes.CDLL | None:
                     logger.debug("Skipping native BPE encoder (compile failed: %s)", failed.stderr.strip())
                     _native_lib = False
                     return None
-                # On Linux x86_64, bare `ld -shared --eh-frame-hdr` avoids gcc driver latency (~25 ms);
-                # verify dlopen before publishing so an incompatible libc/toolchain falls back to gcc -shared.
+                # On Linux x86_64, `ld -shared --eh-frame-hdr -Bsymbolic` avoids gcc driver latency (~25 ms) and
+                # binds internal calls directly (zero PLT); verify dlopen before publishing, else fall back to gcc.
                 linker = (
                     shutil.which("ld")
                     if platform.system() == "Linux" and platform.machine() in ("x86_64", "AMD64")
@@ -423,7 +427,7 @@ def _load_native_library() -> ctypes.CDLL | None:
                 )
                 if linker is not None:
                     ld_res = subprocess.run(
-                        [linker, "-shared", "--eh-frame-hdr", *obj_paths, "-o", tmp_path],
+                        [linker, "-shared", "--eh-frame-hdr", "-Bsymbolic", *obj_paths, "-o", tmp_path],
                         capture_output=True,
                         text=True,
                         check=False,
@@ -436,7 +440,7 @@ def _load_native_library() -> ctypes.CDLL | None:
                             with contextlib.suppress(OSError):
                                 os.unlink(tmp_path)
                 if loaded_lib is None:
-                    link_cmd = [compiler, "-shared", "-pthread", *obj_paths, "-o", tmp_path]
+                    link_cmd = [compiler, "-shared", "-pthread", *_LINUX_LINK_FLAGS, *obj_paths, "-o", tmp_path]
                     link_res = subprocess.run(link_cmd, capture_output=True, text=True, check=False)
                     if link_res.returncode != 0:
                         logger.debug("Skipping native BPE encoder (link failed: %s)", link_res.stderr.strip())

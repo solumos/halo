@@ -49,6 +49,8 @@ typedef struct {
     const uint8_t        *v_arena;
     const VocabSliceTask *v_slice;
     const int16_t        *cp_to_byte;
+    const BpeModel       *model;
+    int32_t               verify_merges;
     ByteBuf               arena;
     RawVocabRec          *recs;
     size_t                count;

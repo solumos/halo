@@ -5,7 +5,9 @@
 #ifndef HALO_BPE_TYPES_H
 #define HALO_BPE_TYPES_H
 
+#ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
+#endif
 
 #include <stdint.h>
 #include <stdlib.h>
@@ -89,7 +91,7 @@ typedef struct {
     uint32_t   merge_seg_shift;
     uint32_t   merge_seg_and;
 
-    /* Direct raw-byte vocab map (populated only when ignore_merges != 0). */
+    /* Direct raw-byte vocab map for ByteLevel-BPE (merge-verified when ignore_merges == 0). */
     VocabSlot *direct_vocab;
     uint32_t   direct_seg_mask;
     uint32_t   direct_seg_shift;

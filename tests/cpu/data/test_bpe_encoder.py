@@ -1271,5 +1271,86 @@ def test_fallback_plan_compiles_regexes_lazily(monkeypatch) -> None:
         enc.close()
 
 
+def test_verified_direct_vocab_matches_rust_when_ignore_merges_false() -> None:
+    """Verified direct_vocab skips unreachable and merge-overridden vocab entries when ignore_merges=False."""
+    vocab: dict[str, int] = {_B2U[b]: b for b in range(256)}
+    nid = 256
+    long_ok = "worldworldworldworld"  # 20 bytes: covers the 17..64-byte direct_vocab lookup path
+    long_bad = "xyz" * 6  # 18 bytes: unreachable vocab entry
+    for tok_str in (
+        "bc",
+        "ab",
+        "abc",
+        "xyz",
+        " the",
+        "the",
+        "th",
+        " world",
+        "wo",
+        "rl",
+        "rld",
+        "world",
+        "worldworld",
+        long_ok,
+        long_bad,
+    ):
+        bl = _bl(tok_str.encode("utf-8"))
+        if bl not in vocab:
+            vocab[bl] = nid
+            nid += 1
+
+    # Merge priority: ("b", "c") outranks ("a", "b"), so BPE("abc") must yield ["a", "bc"] even though "abc" is
+    # in vocab via ("ab", "c"). "xyz" and long_bad have no merge path and must emit single-byte tokens.
+    merges = [
+        ("b", "c"),
+        ("a", "b"),
+        ("ab", "c"),
+        ("t", "h"),
+        ("th", "e"),
+        (_bl(b" "), "the"),
+        ("w", "o"),
+        ("r", "l"),
+        ("rl", "d"),
+        ("wo", "rld"),
+        (_bl(b" "), "world"),
+        ("world", "world"),
+        ("worldworld", "worldworld"),
+    ]
+    backend = Tokenizer(models.BPE(vocab=vocab, merges=merges, ignore_merges=False))
+    backend.pre_tokenizer = pre_tokenizers.Sequence(
+        [
+            pre_tokenizers.Split(Regex(_REGEX_BY_NAME["qwen3"]), behavior="isolated", invert=False),
+            pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=False),
+        ]
+    )
+    backend.decoder = decoders.ByteLevel()
+
+    enc = build_native_bpe_encoder(backend, num_threads=2)
+    assert enc is not None
+    try:
+        docs = [
+            "abc",
+            "xyz",
+            long_ok,
+            long_bad,
+            f" the world {long_ok} {long_bad}",
+        ]
+        arr = pa.array(docs, type=pa.string())
+        with enc.worker_cache() as cache:
+            got = enc.encode_arrow_array(
+                arr, backend, cache, eos_id=None, append_eos=False, truncate=False, max_length=64
+            ).to_pylist()
+        ref = [backend.encode(d, add_special_tokens=False).ids for d in docs]
+        assert got == ref
+        # Explicitly verify the adversarial expectations: "abc" != [id("abc")] and "xyz" != [id("xyz")].
+        assert got[0] == [vocab["a"], vocab["bc"]]
+        assert got[1] == [vocab["x"], vocab["y"], vocab["z"]]
+        assert got[2] == [vocab[long_ok]]
+        assert vocab[long_bad] not in got[3]
+        assert vocab[_bl(b" world")] in got[4]
+    finally:
+        enc.close()
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
