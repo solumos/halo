@@ -7,13 +7,15 @@ from typing import get_args
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
+import torch
 from datasets import Dataset, DatasetDict, load_from_disk
 from datasets.table import InMemoryTable
 from tokenizers import Tokenizer, decoders, models, pre_tokenizers, trainers
 from transformers import PreTrainedTokenizerFast
 
+from halo.data.completion_spans import PADDED_SPAN_POLICY, mask_batch_to_completion_spans, resolve_span_bounds
 from halo.data.pipeline.coordinated_map import coordinated_pack, scratch_dataset_maps
-from halo.data.pipeline.text_rows import build_text_row_processor
+from halo.data.pipeline.text_rows import build_chat_row_processor, build_text_row_processor
 from halo.data.preprocessed.metadata import PreprocessingConfig, _PackingStrategy
 from halo.data.preprocessed.preparation import (
     _save_dataset_dict_fast,
@@ -29,6 +31,7 @@ from halo.data.preprocessed.text_tokenization import (
 )
 from halo.data.preprocessed.tokenization import tokenize_dataset
 from halo.data.sources import loading as loading_module
+from halo.data.turn_markers import tokenize_response_template
 
 WORDS = ["alpha", "beta", "gamma", "delta", "kappa", "lambda", "sigma", "omega", "theta", "zeta", "rho", "tau"]
 EOS = "<eos>"
@@ -261,6 +264,73 @@ def test_fast_arrow_ipc_writer_matches_hf_save_to_disk(tmp_path) -> None:
         fps.add(s_ds._fingerprint)
     assert rebuilt == ref_loaded["input_ids"]
     assert len(fps) == 4
+
+
+def test_fused_batched_chat_tokenization_matches_single_row_and_tensor_mask(bpe_tokenizer, tmp_path) -> None:
+    """Fused batched --mode chat matches build_chat_row_processor + tensor mask_batch_to_completion_spans."""
+    bpe_tokenizer.chat_template = (
+        "{% for m in messages %}{{ m['role'] }}: {{ m['content'] }}"
+        "{% if m['role'] == 'assistant' %}<eos>{% else %}\n{% endif %}{% endfor %}"
+    )
+    eos_ids = frozenset({bpe_tokenizer.eos_token_id})
+    marker = "assistant: "
+    # Include short kept rows, multi-turn rows, and over-max_length rows that must be dropped.
+    conversations = [
+        [
+            {"role": "user", "content": f"alpha beta {i}"},
+            {"role": "assistant", "content": f"gamma delta {i}"},
+        ]
+        for i in range(25)
+    ]
+    conversations.insert(0, [{"role": "user", "content": "alpha " * 60}, {"role": "assistant", "content": "beta"}])
+    conversations.insert(10, [{"role": "user", "content": "gamma " * 60}, {"role": "assistant", "content": "delta"}])
+    dataset = Dataset.from_dict({"messages": conversations})
+
+    cfg = PreprocessingConfig(
+        model_name_or_path="synthetic",
+        mode="chat",
+        conversation_field="messages",
+        max_length=32,
+        train_on_completions_only=True,
+        assistant_message_template=marker,
+        pack_sequences=False,
+        num_proc=2,
+    )
+    with scratch_dataset_maps(str(tmp_path / "chat_cache")):
+        got = tokenize_dataset(dataset, bpe_tokenizer, cfg, split_name="train", eos_token_ids=eos_ids)
+
+    row_fn = build_chat_row_processor(
+        tokenizer=bpe_tokenizer,
+        max_length=cfg.max_length,
+        conversation_field="messages",
+        eos_token_ids=eos_ids,
+    )
+    resp_ids = tokenize_response_template(marker, bpe_tokenizer)
+    bounds = resolve_span_bounds(bpe_tokenizer, marker, eos_ids)
+    expected_ids = []
+    expected_labels = []
+    for conv in conversations:
+        row = row_fn({"messages": conv})
+        if row["input_ids"] is None:
+            continue
+        ids = row["input_ids"]
+        expected_ids.append(ids)
+        t_ids = torch.tensor(ids, dtype=torch.long).unsqueeze(0)
+        masked = mask_batch_to_completion_spans(
+            {"input_ids": t_ids, "labels": t_ids.clone()},
+            resp_ids,
+            eos_ids,
+            train_on_last_assistant_only=False,
+            response_prompt_template=marker,
+            tokenizer=bpe_tokenizer,
+            span_policy=PADDED_SPAN_POLICY,
+            span_bounds=bounds,
+        )
+        expected_labels.append(masked["labels"][0].tolist())
+
+    assert got["input_ids"] == expected_ids
+    assert got["labels"] == expected_labels
+    assert got.features["labels"] == got.features["input_ids"]
 
 
 if __name__ == "__main__":
