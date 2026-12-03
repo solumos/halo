@@ -734,6 +734,12 @@ def _resolve_fused_scoring(model: nn.Module, skip_logits: bool | None, has_label
         raise ValueError("skip_logits is True, but labels and shift_labels are None")
     if skip_logits is None:
         skip_logits = model.training and has_labels
+    # PEFT wrappers (LoRA or modules_to_save) on lm_head cannot be bypassed through raw lm_head.weight without
+    # crashing or dropping the adapter delta; fall back to the unfused head path.
+    if skip_logits and (
+        not isinstance(model.lm_head, nn.Linear) or type(model.lm_head).forward is not nn.Linear.forward
+    ):
+        skip_logits = False
     transform = resolve_head_transform_spec(type(model)).transform(model.config)
     return skip_logits, transform
 
@@ -917,8 +923,13 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
             else:
                 logits = transform.project(self.lm_head, kept_hidden_states)
             if labels is not None or shift_labels is not None:
+                unfused_loss_kwargs = {k: v for k, v in loss_kwargs.items() if k != "return_token_accuracy"}
                 loss = self.loss_function(
-                    logits=logits, labels=labels, shift_labels=shift_labels, vocab_size=logits.shape[-1], **loss_kwargs
+                    logits=logits,
+                    labels=labels,
+                    shift_labels=shift_labels,
+                    vocab_size=logits.shape[-1],
+                    **unfused_loss_kwargs,
                 )
 
         # Liger's own output class: TRL reads token_accuracy off it whenever use_liger_kernel is on.
