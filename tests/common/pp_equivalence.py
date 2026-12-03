@@ -418,7 +418,7 @@ class _UnfusedWeightedUnpermute:
     them."""
 
     @staticmethod
-    def apply(expert_out, weights, sorted_token_idx, inv_map):
+    def apply(expert_out, weights, sorted_token_idx, inv_map, *_extra):
         weighted = expert_out * weights.unsqueeze(-1)
         return weighted.new_zeros((inv_map.shape[0], weighted.shape[-1])).index_add(0, sorted_token_idx, weighted)
 

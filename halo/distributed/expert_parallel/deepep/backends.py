@@ -32,6 +32,7 @@ from halo.distributed.expert_parallel.deepep.settings import (
     DEEPEP_NUM_SMS,
     EP_CAPACITY_DEDUP,
 )
+from halo.kernels.moe_permute import unwrap_padded_wire_tensor
 from halo.log import warn_once
 from halo.runtime.consensus import rank_consensus
 from halo.runtime.ranks import get_local_world_size, has_process_group, is_global_main_process
@@ -236,6 +237,11 @@ class DeepEPBackend(ABC):
     def buffer(self):
         return self._arena.buffer if self._arena is not None else None
 
+    @property
+    def wire_hidden_dim(self) -> int:
+        """Feature width carried on the transport wire (``hidden_dim`` unless the backend pads it)."""
+        return self._d.hidden_dim
+
     @abstractmethod
     def ensure(self, num_tokens: int, num_topk: int, *, deterministic: bool) -> None:
         """COLLECTIVE over the EP group. Build or grow the buffer to serve ``num_tokens`` per rank."""
@@ -275,6 +281,10 @@ class _ElasticBackend(DeepEPBackend):
         self._resolved_num_sms = 0
         self._padded_hidden = padded_wire_hidden(dispatcher.hidden_dim)
         self._needs_pad = self._padded_hidden != dispatcher.hidden_dim
+
+    @property
+    def wire_hidden_dim(self) -> int:
+        return self._padded_hidden
 
     def ensure(self, num_tokens: int, num_topk: int, *, deterministic: bool) -> None:
         d = self._d
@@ -393,10 +403,14 @@ class _ElasticBackend(DeepEPBackend):
         return self._slice(grad_x)
 
     def _pad(self, t: torch.Tensor) -> torch.Tensor:
-        """Zero-pad the feature dim to the wire width in one pass (``F.pad`` makes two)."""
+        """Zero-pad the feature dim to the wire width in one pass (``F.pad`` makes two), reusing a pre-padded
+        ``gather_reduce_rows`` buffer zero-copy when ``t`` carries its verified tail."""
         if not self._needs_pad:
-            return t
+            return t.contiguous()
         hidden = self._d.hidden_dim
+        unwrapped = unwrap_padded_wire_tensor(t, hidden, self._padded_hidden)
+        if unwrapped is not None:
+            return unwrapped
         out = t.new_empty((*t.shape[:-1], self._padded_hidden))
         out[..., :hidden].copy_(t)
         out[..., hidden:].zero_()
@@ -470,6 +484,7 @@ class _LegacyBackend(DeepEPBackend):
             )
 
     def dispatch_forward(self, x, topk_idx, topk_weights):
+        x = x.contiguous()
         n_per_rank, n_per_rdma, n_per_expert, is_in_rank, _ = self.buffer.get_dispatch_layout(
             topk_idx, self._d.num_experts
         )
@@ -485,15 +500,17 @@ class _LegacyBackend(DeepEPBackend):
         return recv_x, recv_topk_idx, recv_topk_weights, handle, tuple(recv_counts)
 
     def dispatch_backward(self, grad_recv_x, grad_recv_topk_weights, handle):
-        grad_x, grad_w, _ = self.buffer.combine(grad_recv_x, handle=handle, topk_weights=grad_recv_topk_weights)
+        grad_x, grad_w, _ = self.buffer.combine(
+            grad_recv_x.contiguous(), handle=handle, topk_weights=grad_recv_topk_weights
+        )
         return grad_x, grad_w
 
     def combine_forward(self, x, topk_weights, handle):
-        combined_x, _, _ = self.buffer.combine(x, handle=handle, topk_weights=topk_weights)
+        combined_x, _, _ = self.buffer.combine(x.contiguous(), handle=handle, topk_weights=topk_weights)
         return combined_x
 
     def combine_backward(self, grad_combined_x, handle):
-        grad_x, _, _, _, _, _ = self.buffer.dispatch(grad_combined_x, handle=handle)
+        grad_x, _, _, _, _, _ = self.buffer.dispatch(grad_combined_x.contiguous(), handle=handle)
         return grad_x
 
 
