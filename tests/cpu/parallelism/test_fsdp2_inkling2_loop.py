@@ -12,6 +12,7 @@ import pytest
 import torch
 import torch.distributed as dist
 from torch.distributed.device_mesh import init_device_mesh
+from torch.distributed.fsdp import FSDPModule
 
 from halo.distributed.fsdp import (
     IdentityParamSet,
@@ -137,6 +138,17 @@ def test_zero2_units_stop_at_the_loop_bounds_and_train(single_rank_mesh):
             assert param.grad is None, name
             continue
         assert torch.allclose(param.grad.full_tensor(), expected[name].grad, rtol=1e-5, atol=1e-7), name
+
+
+def test_looped_backbone_skips_forward_prefetch(single_rank_mesh, monkeypatch):
+    """Looped layers execute out of linear index order, so forward prefetch must not chain their units."""
+    called = []
+    monkeypatch.setattr(FSDPModule, "set_modules_to_forward_prefetch", lambda self, mods: called.append((self, mods)))
+    torch.manual_seed(0)
+    model = tiny_family_model(TINY_MOE_FAMILIES["inkling2_loop_text"], overrides=_STRADDLING)
+    policy = mixed_precision_policy(torch.float32, fp32_reduce=True, cast_forward_inputs=False)
+    apply_fsdp2_per_layer(model, single_rank_mesh, policy, False, IdentityParamSet())
+    assert called == []
 
 
 if __name__ == "__main__":
