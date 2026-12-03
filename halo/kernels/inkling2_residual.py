@@ -382,7 +382,7 @@ class _BlockAttentionResidualFunction(torch.autograd.Function):
                 None,
             )
 
-        need_block, need_partial, need_queries = ctx.needs_input_grad[0], ctx.needs_input_grad[1], ctx.needs_input_grad[2]
+        need_block, need_partial, need_queries = ctx.needs_input_grad[:3]
         if not (need_block or need_partial or need_queries):
             return None, None, None, None
 
