@@ -1631,7 +1631,8 @@ def test_simd_scan_many_added_starts_and_single_pass_json_locator() -> None:
     # containing escaped quotes \" and \\" to exercise multi-threaded AVX2/SSE2 quote-parity slicing.
     model = raw_obj["model"]
     vocab = dict(model["vocab"])
-    next_id = max(vocab.values()) + 1
+    added_max = max((entry["id"] for entry in raw_obj.get("added_tokens", ())), default=-1)
+    next_id = max(max(vocab.values()), added_max) + 1
     for idx in range(3000):
         # Include literal \" and trailing \ (serializing as \\" in JSON) so quote_count_worker sees both at varied offsets.
         suffix = "\\" if idx % 2 == 0 else '"\\'
