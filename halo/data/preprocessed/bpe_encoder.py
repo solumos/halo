@@ -1143,9 +1143,7 @@ def _backend_matches_disk_meta(backend: Any, meta: dict[str, Any]) -> bool:
             if tok is None or tok.content != entry.get("content"):
                 return False
         disk_norm = meta.get("normalizer")
-        if (disk_norm is None) != (backend.normalizer is None):
-            return False
-        return True
+        return (disk_norm is None) == (backend.normalizer is None)
     except Exception:
         return False
 

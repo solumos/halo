@@ -280,11 +280,7 @@ def read_parquet_table_parallel(
     meta = pf.metadata
     arrow_schema = pf.schema_arrow
 
-    if (
-        meta.num_row_groups == 0
-        or meta.num_rows == 0
-        or len(arrow_schema) != meta.schema.num_columns
-    ):
+    if meta.num_row_groups == 0 or meta.num_rows == 0 or len(arrow_schema) != meta.num_columns:
         return pq.read_table(path)
 
     file_size = os.path.getsize(path)
@@ -360,4 +356,8 @@ def read_parquet_table_parallel(
         else:
             assert fallback_table is not None
             columns.append(fallback_table.column(field.name))
-    return pa.Table.from_arrays(columns, schema=arrow_schema)
+    out_fields = [
+        field.with_type(col.type) if col.type != field.type else field
+        for field, col in zip(arrow_schema, columns, strict=True)
+    ]
+    return pa.Table.from_arrays(columns, schema=pa.schema(out_fields, metadata=arrow_schema.metadata))
