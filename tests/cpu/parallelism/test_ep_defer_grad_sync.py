@@ -397,5 +397,160 @@ def test_restore_time_zero_lr_step_does_not_run_the_sweep():
     assert calls == [1], "the first real step's sweep must still run exactly once"
 
 
+def test_single_group_bucketed_router_sync_matches_router_hook_and_skips_non_ep_plain():
+    """Bucketed single-group router sync must reduce only EP router/replicated params with ``SUM / stage_world_size``,
+    match ``build_dp_average_grad_hook`` bit for bit, and leave non-EP plain params (e.g. TP-sliced sinks) untouched."""
+    expert = nn.Parameter(torch.zeros(2, 2))
+    router = nn.Parameter(torch.zeros(4, 3, dtype=torch.float32))
+    latent = nn.Parameter(torch.zeros(3, 3, dtype=torch.bfloat16))
+    non_ep_plain = nn.Parameter(torch.zeros(2, 2, dtype=torch.float32))
+    model = nn.Module()
+    model.expert = expert
+    model.router = router
+    model.latent = latent
+    model.non_ep_plain = non_ep_plain
+
+    torch.manual_seed(7)
+    r_rank0, r_rank1 = torch.randn_like(router), torch.randn_like(router)
+    l_rank0, l_rank1 = torch.randn_like(latent), torch.randn_like(latent)
+    expert.grad = torch.full_like(expert, 8.0)
+    router.grad = r_rank0.clone()
+    latent.grad = l_rank0.clone()
+    non_ep_plain.grad = torch.full_like(non_ep_plain, 13.0)
+
+    # Reference: per-param router_grad_hook on the exact same two-rank sum.
+    ref_router = nn.Parameter(torch.zeros_like(router))
+    ref_latent = nn.Parameter(torch.zeros_like(latent))
+    ref_router.grad = r_rank0.clone()
+    ref_latent.grad = l_rank0.clone()
+    scope_group = object()
+    ep_cfg = SimpleNamespace(
+        sweep_reduces_across_replicas=False,
+        runs_post_backward_sweep=True,
+        expert_replica_group=None,
+        stage_world_size=2,
+        expert_tp_size=1,
+        fp32_grad_reduce=True,
+        dp_scope_group=scope_group,
+    )
+    hook = build_dp_average_grad_hook(ep_cfg)
+
+    def _ref_all_reduce(buf, *, op=None, group=None):
+        assert op == torch.distributed.ReduceOp.SUM and group is scope_group
+        peer = r_rank1 if buf.numel() == r_rank1.numel() else l_rank1.float()
+        buf.add_(peer.reshape_as(buf))
+
+    with (
+        patch("halo.distributed.grad_reduce.dist.all_reduce", side_effect=_ref_all_reduce),
+        patch(f"{_GS_MOD}.should_sync_gradients", return_value=True),
+    ):
+        hook(ref_router)
+        hook(ref_latent)
+
+    # Candidate: bucketed single-group sweep.
+    layer = SimpleNamespace(
+        dp_averaged_named_params=lambda: [("gate.weight", router), ("fc1_latent_proj.weight", latent)]
+    )
+    host = SimpleNamespace(
+        _ep_config=ep_cfg,
+        _bucketed_ep_router_sync=True,
+        state=SimpleNamespace(global_step=0),
+        _ep_layers=lambda: [layer],
+        _get_sharded_expert_param_ids=lambda: {id(expert)},
+        _get_ep_param_ids=lambda: {id(expert), id(router), id(latent)},
+        _top_level_model=lambda: model,
+    )
+    host._classify_deferred_params = MethodType(DistributedTrainerMixin._classify_deferred_params, host)
+    host._dp_averaged_ep_params = MethodType(DistributedTrainerMixin._dp_averaged_ep_params, host)
+
+    bucket_calls: list[tuple[int, object, object]] = []
+
+    class _DoneWork:
+        def wait(self):
+            pass
+
+    def _bucket_all_reduce(buf, *, op=None, group=None, async_op=False):
+        assert group is scope_group
+        if op == torch.distributed.ReduceOp.MAX:
+            return None
+        assert op == torch.distributed.ReduceOp.SUM
+        bucket_calls.append((buf.numel(), buf.dtype, group))
+        peer = r_rank1 if buf.numel() == r_rank1.numel() else l_rank1.float()
+        buf.add_(peer.reshape_as(buf))
+        return _DoneWork() if async_op else None
+
+    with (
+        patch("halo.distributed.grad_reduce.collective_device", return_value=torch.device("cpu")),
+        patch("halo.distributed.grad_reduce.dist.all_reduce", side_effect=_bucket_all_reduce),
+    ):
+        DistributedTrainerMixin._run_deferred_grad_sweep(host)
+
+    assert len(bucket_calls) == 2, f"expected one bucket per dtype (bf16 + fp32), got {bucket_calls}"
+    assert torch.equal(router.grad, ref_router.grad), "router grad diverged from per-param router_grad_hook"
+    assert torch.equal(latent.grad, ref_latent.grad), "replicated EP grad diverged from per-param router_grad_hook"
+    assert torch.equal(expert.grad, torch.full_like(expert, 4.0)), "expert grad not divided by stage_world_size"
+    assert torch.equal(non_ep_plain.grad, torch.full_like(non_ep_plain, 13.0)), (
+        "non-EP plain param must not be reduced by the single-group EP router sweep"
+    )
+
+
+@pytest.mark.parametrize(("flag", "expect_detached"), [("1", True), ("0", False)], ids=["enabled", "disabled"])
+def test_install_ep_layer_hooks_honors_bucketed_router_sync_flag(monkeypatch, flag, expect_detached):
+    """Single-group full-FT detaches hooks iff ``HALO_EP_BUCKETED_ROUTER_SYNC`` is on; PEFT keeps them either way."""
+    monkeypatch.setenv("HALO_EP_BUCKETED_ROUTER_SYNC", flag)
+    removed: list[int] = []
+
+    class _Handle:
+        def remove(self):
+            removed.append(1)
+
+    class _Layer:
+        def __init__(self):
+            self._grad_sync_hooks = [_Handle(), _Handle()]
+            self.reattached = 0
+
+        def detach_dp_average_grad_hooks(self):
+            count = len(self._grad_sync_hooks)
+            for h in self._grad_sync_hooks:
+                h.remove()
+            self._grad_sync_hooks.clear()
+            return count
+
+        def reattach_dp_average_grad_hooks(self):
+            self.reattached += 1
+            return 1
+
+    layer = _Layer()
+    host = SimpleNamespace(
+        model=nn.Module(),
+        _ep_config=SimpleNamespace(uses_backward_grad_hooks=True, runs_post_backward_sweep=True),
+        _bucketed_ep_router_sync=False,
+        _ep_layers=lambda: [layer],
+    )
+    with patch("halo.trainers.distributed_trainer.register_forward_generation_hook"):
+        DistributedTrainerMixin._install_ep_layer_hooks(host)
+
+    assert host._bucketed_ep_router_sync is expect_detached
+    assert bool(removed) is expect_detached
+    assert bool(layer._grad_sync_hooks) is (not expect_detached)
+
+    # PEFT path: never detaches, always reattaches.
+    peft_layer = _Layer()
+    peft_host = SimpleNamespace(
+        model=nn.Module(),
+        _ep_config=SimpleNamespace(uses_backward_grad_hooks=True, runs_post_backward_sweep=True),
+        _bucketed_ep_router_sync=False,
+        _ep_layers=lambda: [peft_layer],
+    )
+    with (
+        patch("halo.trainers.distributed_trainer.register_forward_generation_hook"),
+        patch("halo.trainers.distributed_trainer.find_peft_model", return_value=object()),
+    ):
+        DistributedTrainerMixin._install_ep_layer_hooks(peft_host)
+    assert not peft_host._bucketed_ep_router_sync
+    assert peft_layer.reattached == 1
+    assert len(peft_layer._grad_sync_hooks) == 2
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

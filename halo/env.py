@@ -123,6 +123,11 @@ def weight_sync_gather_ahead() -> int:
     return env_non_negative_int("HALO_WEIGHT_SYNC_GATHER_AHEAD", 1)
 
 
+def uses_ep_bucketed_router_sync() -> bool:
+    """Whether single-group EP defers router and replicated-EP gradients to the trainer's bucketed post-backward sweep."""
+    return env_flag("HALO_EP_BUCKETED_ROUTER_SYNC", True)
+
+
 def watchdog_bounded_seconds() -> float:
     """Longest a rank may block in one rollout call, since every peer waits at the next collective."""
     return nccl_timeout().total_seconds() * WATCHDOG_WARN_FRACTION
