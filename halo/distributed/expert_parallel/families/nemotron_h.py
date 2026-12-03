@@ -24,7 +24,7 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
     # The router's module never runs here, and the modeling has no aux loss to lose: the bias is the one balancing.
     SEVERS_AUX_LOSS = True
 
-    _latched_act_fn: Callable[[torch.Tensor], torch.Tensor] | None = None
+    _latched_act_fn: tuple[Callable[[torch.Tensor], torch.Tensor], ...] = ()
     _use_fused_relu2: bool = False
 
     @classmethod
@@ -36,7 +36,7 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
         super()._adopt_expert_compute(original_layer, experts)
         self.fc1_latent_proj = original_layer.fc1_latent_proj
         self.fc2_latent_proj = original_layer.fc2_latent_proj
-        self._latched_act_fn = self.act_fn
+        self._latched_act_fn = (self.act_fn,)
         self._use_fused_relu2 = is_relu2_activation(self.act_fn)
 
     def _adopt_expert_params(self, experts: nn.Module, weights_already_sharded: bool = False) -> None:
@@ -51,7 +51,7 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
     def _expert_activation(self, tokens: torch.Tensor) -> torch.Tensor:
         """Fused Triton ``relu2`` when ``act_fn`` matches the latched relu2; else eager with autocast off so squaring
         keeps ``tokens.dtype`` for ``grouped_mm``."""
-        if self._use_fused_relu2 and self.act_fn is self._latched_act_fn:
+        if self._use_fused_relu2 and self._latched_act_fn and self.act_fn is self._latched_act_fn[0]:
             return fused_relu2(tokens)
         with torch.amp.autocast("cuda", enabled=False):
             return self.act_fn(tokens)
