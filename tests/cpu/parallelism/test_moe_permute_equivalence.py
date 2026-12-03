@@ -7,6 +7,7 @@ import pytest
 import torch
 
 from halo.distributed.expert_parallel.deepep.backends import _ElasticBackend
+from halo.distributed.expert_parallel.moe_layer.compute import _wire_padded_hidden
 from halo.kernels.moe_permute import MoEGatherPermute, MoEWeightedUnpermute, build_inv_map, unwrap_padded_wire_tensor
 from tests.common.ep_stubs import StubEPLayerBase
 
@@ -246,12 +247,13 @@ def test_fused_wire_padding_survives_autograd_and_unwraps_zero_copy(monkeypatch)
     assert observed["combine_fwd"] == (True, True), observed
     assert observed["dispatch_bwd"] == (True, True), observed
 
-    # _ElasticBackend._pad reuses tagged buffers zero-copy and copies/zeroes untagged strided views.
+    # _ElasticBackend._pad reuses tagged buffers zero-copy and copies/zeroes detached or untagged strided views.
     backend = _ElasticBackend(SimpleNamespace(hidden_dim=hidden))
-    reused = backend._pad(unpermuted.detach())
+    reused = backend._pad(unpermuted)
     assert reused.shape == (recv_n, padded)
     assert reused.data_ptr() == unpermuted.data_ptr()
     assert bool((reused[:, hidden:] == 0).all())
+    assert unwrap_padded_wire_tensor(unpermuted.detach(), hidden, padded) is None
 
     dirty_slice = torch.ones(recv_n, padded, dtype=torch.float32)[:, :hidden]
     assert unwrap_padded_wire_tensor(dirty_slice, hidden, padded) is None
@@ -259,13 +261,14 @@ def test_fused_wire_padding_survives_autograd_and_unwraps_zero_copy(monkeypatch)
     assert safe_padded.data_ptr() != dirty_slice.data_ptr()
     assert bool((safe_padded[:, :hidden] == 1).all()) and bool((safe_padded[:, hidden:] == 0).all())
 
-    # Kill-switch disables fused wire padding cleanly.
+    # Kill-switch disables fused wire padding cleanly (and a minimal stub without dispatcher returns None).
+    assert _wire_padded_hidden(SimpleNamespace(), hidden) is None
     layer = _GroupedPathLayer(ep_size=8, experts_per_rank=3)
     layer.dispatcher = SimpleNamespace(wire_hidden_dim=padded)
     monkeypatch.setenv("HALO_EP_FUSED_WIRE_PAD", "1")
-    assert layer._wire_padded_hidden(hidden) == padded
+    assert _wire_padded_hidden(layer, hidden) == padded
     monkeypatch.setenv("HALO_EP_FUSED_WIRE_PAD", "0")
-    assert layer._wire_padded_hidden(hidden) is None
+    assert _wire_padded_hidden(layer, hidden) is None
 
 
 if __name__ == "__main__":

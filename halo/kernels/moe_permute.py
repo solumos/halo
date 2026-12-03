@@ -67,6 +67,8 @@ def _gather_reduce_kernel(
                 if HAS_WEIGHT:
                     vals = vals * tl.load(weight_ptr + src_row).to(tl.float32)
                 acc += vals
+        # Keep the wire padding tail strictly 0 even if a non-finite weight multiplied a masked-out lane.
+        acc = tl.where(col_mask, acc, 0.0)
     tl.store(out_ptr + row * out_cols + cols, acc, mask=out_mask)
 
 
@@ -193,7 +195,7 @@ class MoEGatherPermute(torch.autograd.Function):
         tokens: torch.Tensor,
         sorted_token_idx: torch.Tensor,
         inv_map: torch.Tensor,
-        padded_hidden: int | None = _UNSET,
+        padded_hidden: int | None | object = _UNSET,
     ):
         ctx.save_for_backward(inv_map)
         ctx.has_padded_arg = padded_hidden is not _UNSET
@@ -215,7 +217,7 @@ class MoEWeightedUnpermute(torch.autograd.Function):
     ``weights`` needs a gradient, the one gradient that reads it."""
 
     @staticmethod
-    def forward(ctx, expert_out, weights, sorted_token_idx, inv_map, padded_hidden: int | None = _UNSET):
+    def forward(ctx, expert_out, weights, sorted_token_idx, inv_map, padded_hidden: int | None | object = _UNSET):
         # The backward kernel indexes both by row with unit strides.
         expert_out, weights = expert_out.contiguous(), weights.contiguous()
         ctx.weight_grad = ctx.needs_input_grad[1]

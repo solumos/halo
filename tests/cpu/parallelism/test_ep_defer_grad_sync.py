@@ -15,6 +15,7 @@ from halo.distributed.expert_parallel.config import EPConfig
 from halo.distributed.expert_parallel.moe_layer.grad_sync import build_dp_average_grad_hook
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.trainers.distributed_trainer import DistributedTrainerMixin
+from halo.trainers.parallelism.grad_clipping import _same_process_group_ranks
 from tests.common.parallelism import built_ep_config, make_parallelism_config, stubbed_process_groups
 
 _GS_MOD = "halo.distributed.expert_parallel.moe_layer.grad_sync"
@@ -641,6 +642,37 @@ def test_single_group_expert_sweep_scales_all_expert_grads_via_foreach_mul():
     assert seen_calls == [(2, 0.125)], seen_calls
     assert torch.equal(e0.grad, g0.clone().div_(8))
     assert torch.equal(e1.grad, g1.clone().div_(8))
+
+
+def test_same_process_group_ranks_handles_default_subgroups_and_mocks():
+    """``_same_process_group_ranks`` matches identical handles, default vs full-world groups, and matching subgroups,
+    while returning False for differing subgroups or non-ProcessGroup stubs."""
+
+    class _FakePG:
+        def __init__(self, ranks):
+            self.ranks = ranks
+
+    pg_world = _FakePG([0, 1, 2, 3])
+    pg_world_dup = _FakePG([0, 1, 2, 3])
+    pg_half = _FakePG([0, 1])
+
+    assert _same_process_group_ranks(pg_world, pg_world)
+    assert not _same_process_group_ranks(object(), object())
+
+    with (
+        patch("halo.trainers.parallelism.grad_clipping.dist.ProcessGroup", _FakePG),
+        patch("halo.trainers.parallelism.grad_clipping.dist.is_available", return_value=True),
+        patch("halo.trainers.parallelism.grad_clipping.dist.is_initialized", return_value=True),
+        patch("halo.trainers.parallelism.grad_clipping.dist.get_world_size", return_value=4),
+        patch(
+            "halo.trainers.parallelism.grad_clipping.dist.get_process_group_ranks",
+            side_effect=lambda pg: pg.ranks,
+        ),
+    ):
+        assert _same_process_group_ranks(None, pg_world)
+        assert _same_process_group_ranks(pg_world, pg_world_dup)
+        assert not _same_process_group_ranks(pg_world, pg_half)
+        assert not _same_process_group_ranks(pg_world, object())
 
 
 if __name__ == "__main__":

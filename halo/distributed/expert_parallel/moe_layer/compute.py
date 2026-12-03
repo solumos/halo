@@ -29,6 +29,15 @@ logger = logging.getLogger(__name__)
 _WARMUP_TOKENS = 16
 
 
+def _wire_padded_hidden(layer, hidden: int) -> int | None:
+    """Padded DeepEP wire width when larger than ``hidden`` and fused wire padding is enabled, else ``None``."""
+    dispatcher = getattr(layer, "dispatcher", None)
+    if dispatcher is None or not uses_ep_fused_wire_pad():
+        return None
+    wire_hidden = getattr(dispatcher, "wire_hidden_dim", hidden)
+    return wire_hidden if wire_hidden > hidden else None
+
+
 class EPExpertComputeMixin:
     """Expert compute, mixed into :class:`EPMoELayerBase`, whose construction builds the state annotated here."""
 
@@ -173,7 +182,7 @@ class EPExpertComputeMixin:
                     self._warm_expert_gemm(device, dtype, hidden)
                     warm_route_sort_kernels(top_k, self.experts_per_rank, device)
                     warm_permute_kernels(
-                        _WARMUP_TOKENS, hidden, top_k, device, dtype, self._wire_padded_hidden(hidden)
+                        _WARMUP_TOKENS, hidden, top_k, device, dtype, _wire_padded_hidden(self, hidden)
                     )
                 if dispatched:
                     gate_up = torch.zeros((_WARMUP_TOKENS, width), device=device, dtype=dtype, requires_grad=True)
@@ -254,7 +263,7 @@ class EPExpertComputeMixin:
         with torch.amp.autocast("cuda", dtype=output_dtype):
             expert_out = self._grouped_expert_ffn(sorted_tokens, offs, sorted_expert_ids, output_dtype)
 
-        padded_hidden = self._wire_padded_hidden(expert_out.shape[-1])
+        padded_hidden = _wire_padded_hidden(self, expert_out.shape[-1])
         if padded_hidden is not None:
             return MoEWeightedUnpermute.apply(
                 expert_out.to(output_dtype).contiguous(),
@@ -303,20 +312,12 @@ class EPExpertComputeMixin:
         )
         # Atomic-free in both directions: the bf16 ``index_add_`` of the default gather backward and the
         # scatter-back is a CAS-loop atomic, ~1.5 ms per call on the gpt-oss-20b ep8 shape.
-        padded_hidden = self._wire_padded_hidden(tokens.shape[-1])
+        padded_hidden = _wire_padded_hidden(self, tokens.shape[-1])
         if padded_hidden is not None:
             sorted_tokens = MoEGatherPermute.apply(tokens, sorted_token_idx, inv_map, padded_hidden)
         else:
             sorted_tokens = MoEGatherPermute.apply(tokens, sorted_token_idx, inv_map)
         return sorted_tokens, offs, sorted_token_idx, sorted_weights, sorted_expert_ids, inv_map
-
-    def _wire_padded_hidden(self, hidden: int) -> int | None:
-        """Padded DeepEP wire width when larger than ``hidden`` and fused wire padding is enabled, else ``None``."""
-        dispatcher = getattr(self, "dispatcher", None)
-        if dispatcher is None or not uses_ep_fused_wire_pad():
-            return None
-        wire_hidden = getattr(dispatcher, "wire_hidden_dim", hidden)
-        return wire_hidden if wire_hidden > hidden else None
 
     def _expert_proj(
         self, x: torch.Tensor, weight_attr: str, offs: torch.Tensor, out_dtype: torch.dtype
