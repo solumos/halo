@@ -1,9 +1,6 @@
 """Exact-IEEE single-pass 2-D tiled Triton rotary and QK/V-norm kernels with fused ``[B, S, H, D] -> [B, H, S, D]``
-layout.
-
-Uses non-contracting PTX ``mul.rn.f32`` / ``add.rn.f32`` / ``sqrt.rn.f32`` / ``div.rn.f32`` to prevent ``ptxas`` from
-fusing ``mul + add`` into ``fma.rn.bf16/f16`` and to match ``F.rms_norm``'s IEEE ``rstd``, eliminating separate
-norm/``rotate_half``/transpose launches and copies."""
+layout. Uses non-contracting PTX ``mul.rn.f32`` / ``add.rn.f32`` / ``sqrt.rn.f32`` / ``div.rn.f32`` to prevent FMA
+contraction and match ``F.rms_norm``'s IEEE ``rstd``."""
 
 from __future__ import annotations
 
