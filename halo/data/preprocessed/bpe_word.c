@@ -23,12 +23,9 @@ int bpe_encode_word_slow(
         if (__builtin_expect(cache != NULL, 1)) {
             if (wlen <= 8u) {
                 const FastWordSlot *fsl = &cache->fast[fast_cache_index(w0, wlen)];
-                uint32_t m0 = fsl->meta0;
-                if (fsl->k0 == w0 && (m0 & 0xFu) == (uint32_t)wlen) {
-                    int64_t vn = (m0 & 16u) ? 2 : 1;
-                    if (idvec_reserve(out, vn) != 0) return -1;
-                    out->data[out->len++] = (int32_t)(m0 >> 5);
-                    if (vn == 2) out->data[out->len++] = fsl->val1;
+                if (fsl->k0 == w0 && fsl->key_len == (uint32_t)wlen) {
+                    if (idvec_reserve(out, 1) != 0) return -1;
+                    out->data[out->len++] = fsl->val;
                     return 0;
                 }
             }
@@ -36,10 +33,7 @@ int bpe_encode_word_slow(
                 const WordCacheSlot *sl = &cache->slots[(slot_idx + (uint32_t)probe) & WORD_CACHE_MASK];
                 if (sl->hash32 == 0u) break;
                 if (sl->k0 == w0 && sl->k1 == w1 && sl->key_len == (uint16_t)wlen) {
-                    if (wlen <= 8u && (sl->val_len == 1u || sl->val_len == 2u)) {
-                        int32_t pair[2] = {sl->val0, sl->val1};
-                        fast_cache_put(cache, w0, wlen, pair, (int)sl->val_len);
-                    }
+                    if (wlen <= 8u && sl->val_len == 1u) fast_cache_put(cache, w0, wlen, sl->val0);
                     return emit_cache_slot(cache, sl, out);
                 }
             }
@@ -64,7 +58,7 @@ int bpe_encode_word_slow(
         memcpy(out->data + out->len, syms, (size_t)n * sizeof(int32_t));
         out->len += (int64_t)n;
         if (cache != NULL) {
-            if (wlen <= 8u && (n == 1 || n == 2)) fast_cache_put(cache, w0, wlen, syms, n);
+            if (wlen <= 8u && n == 1) fast_cache_put(cache, w0, wlen, syms[0]);
             word_cache_put_short(cache, w0, w1, h32, slot_idx, wlen, syms, n);
         }
         return 0;

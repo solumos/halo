@@ -21,7 +21,12 @@ from halo.checkpoint.atomic import DISPLACED_SUFFIX, clear_staging_path
 from halo.data.collators.collator_rules import reject_unpackable_family
 from halo.data.conversation import TEMPLATE_COLUMN_KNOBS
 from halo.data.pipeline.coordinated_map import dataset_num_proc_override, ensure_cache_dir, scratch_dataset_maps
-from halo.data.preprocessed.bpe_encoder import DirectTextTokenizer, load_direct_text_tokenizer, warm_native_bpe_encoder
+from halo.data.preprocessed.bpe_encoder import (
+    DirectTextTokenizer,
+    load_direct_text_tokenizer,
+    pause_cyclic_gc,
+    warm_native_bpe_encoder,
+)
 from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.preprocessed.preparation import preprocess_dataset
 from halo.data.render_columns import reject_missing_render_column
@@ -410,32 +415,32 @@ def run_dataset_preparation(args: PrepareDatasetArguments, config: Preprocessing
             else:
                 staged = stage_remote_output(output_type, output_key, scratch, args)
             load_tok = load_vlm_processor if config.is_vlm else _load_text_tokenizer_fast
-            text_columns = (
-                [config.text_field]
-                if getattr(config, "mode", None) == "text" and not config.is_vlm and config.text_field
-                else None
-            )
-            # Overlap tokenizer loading and Parquet/disk decoding while pre-warmed C99 builds finish.
-            with ThreadPoolExecutor(max_workers=2) as pool:
-                tok_future = pool.submit(load_tok, config)
-                ds_future = pool.submit(_load_input_dataset_projected, args, text_columns)
-                tokenizer_or_processor = tok_future.result()
-                dataset = ds_future.result()
-            for fut in warm_futures:
-                fut.result()
-            try:
-                require_declared_columns(dataset, config, args.input)
+            is_raw_text = getattr(config, "mode", None) == "text" and not config.is_vlm
+            text_columns = [config.text_field] if is_raw_text and config.text_field else None
+            # Raw-text bakes operate on acyclic C99/Arrow buffers; pause cyclic GC so large pre-existing Gen-2
+            # graphs (e.g. MistralCommonBackend) do not trigger stop-the-world sweeps during load or tokenization.
+            with pause_cyclic_gc() if is_raw_text else contextlib.nullcontext():
+                # Overlap tokenizer loading and Parquet/disk decoding while pre-warmed C99 builds finish.
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    tok_future = pool.submit(load_tok, config)
+                    ds_future = pool.submit(_load_input_dataset_projected, args, text_columns)
+                    tokenizer_or_processor = tok_future.result()
+                    dataset = ds_future.result()
+                for fut in warm_futures:
+                    fut.result()
                 try:
-                    bake(dataset, tokenizer_or_processor, config, staged, scratch)
-                    if output_type == "local":
-                        publish_local_output(staged, destination)
-                except BaseException:
-                    shutil.rmtree(staged, ignore_errors=True)
-                    raise
-                if output_type != "local":
-                    publish_remote_output(staged, output_type, output_key, args)
-            finally:
-                if isinstance(tokenizer_or_processor, DirectTextTokenizer):
-                    tokenizer_or_processor.close()
+                    require_declared_columns(dataset, config, args.input)
+                    try:
+                        bake(dataset, tokenizer_or_processor, config, staged, scratch)
+                        if output_type == "local":
+                            publish_local_output(staged, destination)
+                    except BaseException:
+                        shutil.rmtree(staged, ignore_errors=True)
+                        raise
+                    if output_type != "local":
+                        publish_remote_output(staged, output_type, output_key, args)
+                finally:
+                    if isinstance(tokenizer_or_processor, DirectTextTokenizer):
+                        tokenizer_or_processor.close()
 
     logger.info("Done!")

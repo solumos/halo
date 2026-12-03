@@ -40,7 +40,7 @@ _C_UNITS: tuple[tuple[str, str], ...] = (
     ("bpe_stack_merge.c", "-O1"),
     ("bpe_word.c", "-O1"),
     ("bpe_scan.c", "-O1"),
-    ("bpe_dfa_slow.c", "-O0"),
+    ("bpe_dfa_slow.c", "-O1"),
     ("bpe_encode_qwen.c", "-O1"),
     ("bpe_encode.c", "-O1"),
     ("bpe_encode_sp.c", "-O1"),
@@ -1467,8 +1467,8 @@ def pack_bfd_list_array(ids_array: pa.ListArray, seq_length: int, *, split_overf
 
 
 @contextlib.contextmanager
-def _pause_gc():
-    """Temporarily pause cyclic GC around acyclic JSON loads so large live Gen-2 graphs do not stall setup."""
+def pause_cyclic_gc():
+    """Temporarily pause cyclic GC around acyclic native data paths so large live Gen-2 graphs do not stall them."""
     global _gc_pause_depth, _gc_was_enabled
     with _gc_pause_lock:
         if _gc_pause_depth == 0:
@@ -1507,7 +1507,7 @@ def _parse_json_metadata(
         return None
 
     try:
-        with _pause_gc():
+        with pause_cyclic_gc():
             meta = json.loads(_strip_large_fields(raw_json, v0.value, v1.value, m0.value, m1.value))
     except (ValueError, UnicodeDecodeError):
         return None
@@ -1525,7 +1525,7 @@ def _build_from_parsed(
     num_threads: int,
 ) -> NativeBpeEncoder | None:
     """Construct :class:`NativeBpeEncoder` from already-located JSON spans and parsed metadata."""
-    with _pause_gc():
+    with pause_cyclic_gc():
         spec = _detect_spec(meta)
         if spec is None:
             return None
@@ -1756,7 +1756,7 @@ def load_direct_text_tokenizer(model_dir: str, *, num_threads: int | None = None
         return None
 
     try:
-        with _pause_gc():
+        with pause_cyclic_gc():
             tok_cfg = json.loads(Path(tok_cfg_path).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
@@ -1781,7 +1781,7 @@ def load_direct_text_tokenizer(model_dir: str, *, num_threads: int | None = None
     special_map_path = os.path.join(model_dir, "special_tokens_map.json")
     if os.path.isfile(special_map_path):
         try:
-            with _pause_gc():
+            with pause_cyclic_gc():
                 smap = json.loads(Path(special_map_path).read_text(encoding="utf-8"))
         except (OSError, ValueError):
             return None
@@ -1818,7 +1818,7 @@ def load_direct_text_tokenizer(model_dir: str, *, num_threads: int | None = None
         return None
     encoder, meta = built
 
-    with _pause_gc():
+    with pause_cyclic_gc():
         added_by_id: dict[int, str] = {}
         added_by_content: dict[str, int] = {}
         for entry in meta.get("added_tokens") or ():

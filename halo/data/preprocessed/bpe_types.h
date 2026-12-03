@@ -109,12 +109,11 @@ typedef struct {
     int32_t    num_added;
 } BpeModel;
 
-/* 16-byte direct-mapped slot (4 slots per 64B cache line) for <=8-byte 1- or 2-token words.
- * meta0 layout: bits [3:0] = key_len (2..8), bit 4 = has_val1, bits [31:5] = val0 (0..2^27-1). */
+/* 16-byte direct-mapped slot (4 slots per 64B cache line) for <=8-byte single-token words. */
 typedef struct {
     uint64_t k0;
-    uint32_t meta0;
-    int32_t  val1;
+    uint32_t key_len;
+    int32_t  val;
 } FastWordSlot;
 
 /* 32-byte slot (2 slots per 64B cache line). For key_len <= 16, k0/k1 store the raw zero-padded key;

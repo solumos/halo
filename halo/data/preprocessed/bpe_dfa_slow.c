@@ -1,5 +1,5 @@
 /*
- * Out-of-line Unicode pre-tokenizer DFA fallbacks for Qwen3/Llama-3 and O200K/Tekken (compiled at -O0).
+ * Out-of-line Unicode pre-tokenizer DFA fallbacks for Qwen3/Llama-3 and O200K/Tekken.
  */
 #include "bpe_utf8.h"
 

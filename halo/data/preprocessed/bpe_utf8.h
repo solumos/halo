@@ -151,10 +151,8 @@ static inline int emit_pretoken_fast(
         memcpy(&a, s + p, 8);
         uint64_t w0 = a & FAST_LEN_MASK[wlen];
         const FastWordSlot *fsl = &cache->fast[fast_cache_index(w0, wlen)];
-        uint32_t m0 = fsl->meta0;
-        if (__builtin_expect(fsl->k0 == w0 && (m0 & 0xFu) == (uint32_t)wlen, 1)) {
-            *wp++ = (int32_t)(m0 >> 5);
-            if (__builtin_expect(m0 & 16u, 0)) *wp++ = fsl->val1;
+        if (__builtin_expect(fsl->k0 == w0 && fsl->key_len == (uint32_t)wlen, 1)) {
+            *wp++ = fsl->val;
             *wp_ptr = wp;
             return 0;
         }

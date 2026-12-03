@@ -6,15 +6,11 @@
 
 #include "bpe_types.h"
 
-static inline void fast_cache_put(
-    BpeWorkerCache *cache, uint64_t w0, size_t wlen, const int32_t *syms, int n
-) {
-    if (wlen < 2u || wlen > 8u || (n != 1 && n != 2)) return;
-    if ((uint32_t)syms[0] >= (1u << 27)) return;
+static inline void fast_cache_put(BpeWorkerCache *cache, uint64_t w0, size_t wlen, int32_t val) {
     FastWordSlot *fsl = &cache->fast[fast_cache_index(w0, wlen)];
     fsl->k0 = w0;
-    fsl->meta0 = (uint32_t)wlen | ((uint32_t)(n == 2) << 4) | ((uint32_t)syms[0] << 5);
-    fsl->val1 = (n == 2) ? syms[1] : 0;
+    fsl->key_len = (uint32_t)wlen;
+    fsl->val = val;
 }
 
 static inline void load_short_key16(

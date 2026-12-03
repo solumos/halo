@@ -1150,11 +1150,11 @@ def test_load_direct_text_tokenizer_pauses_and_restores_gc(tmp_path, monkeypatch
             gc.disable()
 
 
-def test_fast_word_cache_two_token_short_words_and_sp_sse2_boundaries() -> None:
-    """Two-token <=8B words hit FastWordSlot cleanly and SP-BPE SSE2 scan matches Rust across 16B/EOF boundaries."""
-    # ByteLevel: exercise 2-token short words across lengths 2..8 (xy: 2B -> 2 ids; " thea": 5B -> 2 ids;
+def test_fast_word_cache_short_words_and_sp_sse2_boundaries() -> None:
+    """Short 1- and 2-token <=8B words match Rust across inline/truncated paths and SP-BPE SSE2 16B/EOF boundaries."""
+    # ByteLevel: exercise 1- and 2-token short words across lengths 2..8 (xy: 2B -> 2 ids; " thea": 5B -> 2 ids;
     # " worldab": 8B -> 2 ids; "\x00\x00": 2B starting with token id 0) repeated across docs to hit both
-    # cold insertion and warm FastWordSlot lookup on inline and truncated paths.
+    # cold insertion and warm cache lookups on inline and truncated paths.
     tok = _make_bytelevel_fast_tokenizer("qwen3", ignore_merges=False, nfc=True)
     enc = build_native_bpe_encoder(tok.backend_tokenizer, num_threads=2)
     assert enc is not None
