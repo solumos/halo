@@ -1,0 +1,286 @@
+/*
+ * Shared C99 types, inline hashing/lookup helpers, and cross-unit prototypes for
+ * the native ByteLevel-BPE / SentencePiece-BPE encoder and BFD packer.
+ */
+#ifndef HALO_BPE_TYPES_H
+#define HALO_BPE_TYPES_H
+
+#define _POSIX_C_SOURCE 200809L
+
+#include <pthread.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* Regex family identifiers (must match bpe_encoder.py). */
+#define BPE_REGEX_QWEN3            1
+#define BPE_REGEX_LLAMA3           2
+#define BPE_REGEX_O200K            3
+#define BPE_REGEX_TEKKEN           4
+#define BPE_REGEX_SP_REPLACE_SPACE 5
+
+#define MERGE_EMPTY_KEY UINT64_MAX
+
+/* Per-worker word cache: large enough to avoid resets over 6k-doc worker slices. */
+#define WORD_CACHE_SLOTS    262144u
+#define WORD_CACHE_MASK     (WORD_CACHE_SLOTS - 1u)
+#define WORD_CACHE_KEY_CAP  (6u * 1024u * 1024u)
+#define WORD_CACHE_VAL_CAP  (1024u * 1024u)
+#define WORD_CACHE_MAX_WORD 64u
+
+#define STACK_BPE_LIMIT 64
+
+typedef struct {
+    uint64_t key;
+    uint32_t rank;
+    int32_t  merged;
+} MergeSlot;
+
+typedef struct {
+    uint64_t hash;
+    uint32_t off;
+    uint32_t len;
+    int32_t  id;
+} VocabSlot;
+
+typedef struct {
+    uint32_t off;
+    uint32_t len;
+    int32_t  next;
+} AddedEntry;
+
+typedef struct {
+    uint32_t cp;
+    int32_t  id;
+} SpCpSlot;
+
+typedef struct {
+    int32_t    regex_mode;
+    int32_t    ignore_merges;
+    int32_t    has_nfc;
+    int32_t    vocab_size;
+    int32_t    byte_to_id[256];
+
+    /* SentencePiece-BPE tables (populated only when regex_mode == BPE_REGEX_SP_REPLACE_SPACE). */
+    int32_t    sp_ascii_to_id[128];
+    int32_t    sp_byte_to_id[256];
+    uint8_t    sp_u_left_ok[256];
+    SpCpSlot  *sp_cp_map;
+    uint32_t   sp_cp_mask;
+
+    MergeSlot *merges;
+    uint32_t   merge_seg_mask;
+    uint32_t   merge_seg_shift;
+    uint32_t   merge_seg_and;
+
+    /* Direct raw-byte vocab map (populated only when ignore_merges != 0). */
+    VocabSlot *direct_vocab;
+    uint32_t   direct_seg_mask;
+    uint32_t   direct_seg_shift;
+    uint32_t   direct_seg_and;
+    uint8_t   *direct_arena;
+    size_t     direct_arena_len;
+
+    /* Fused per-byte fast scan flags: bit 0 = added-token start, bit 1 = byte >= 0x80. */
+    uint8_t    scan_flags[256];
+    uint8_t    trig1[256];
+    uint8_t    trig2_bits[8192];
+    uint8_t    added_starts[2];
+    int32_t    num_added_starts;
+    int32_t    added_pair_head[1024];
+    AddedEntry *added_entries;
+    uint8_t   *added_arena;
+    int32_t    num_added;
+} BpeModel;
+
+typedef struct {
+    uint64_t hash;
+    uint32_t key_off;
+    uint16_t key_len;
+    uint16_t val_len;
+    uint32_t val_off;
+} WordCacheSlot;
+
+typedef struct {
+    WordCacheSlot *slots;
+    uint8_t       *key_arena;
+    size_t         key_used;
+    int32_t       *val_arena;
+    size_t         val_used;
+} BpeWorkerCache;
+
+typedef struct {
+    int32_t *ids;
+    int32_t *doc_offsets;
+    int64_t  num_ids;
+    int32_t  num_docs;
+    int32_t  out_docs;
+
+    int32_t *fb_doc_idx;
+    int32_t *fb_insert_pos;
+    int64_t *fb_byte_start;
+    int64_t *fb_byte_end;
+    int32_t  num_fallbacks;
+    int32_t  error_code;
+} BpeChunkResult;
+
+typedef struct {
+    int32_t *ids;
+    int32_t *offsets;
+    int32_t *seq_lengths;
+    int32_t *seq_offsets;
+    int64_t  num_ids;
+    int32_t  num_frags;
+    int32_t  num_bins;
+} BpePackedResult;
+
+typedef struct {
+    int32_t  num_cols;
+    int32_t  num_bins;
+    int32_t  num_frags;
+    int64_t  num_ids;
+    uint8_t **col_data;
+    int32_t *offsets;
+    int32_t *seq_lengths;
+    int32_t *seq_offsets;
+} BpeMultiPackedResult;
+
+typedef struct {
+    const uint8_t *data;
+    const void    *offsets;
+    int32_t        is_large;
+    int64_t        arr_offset;
+    int64_t        num_rows;
+    int64_t        row_start;
+} ArrowChunkDesc;
+
+typedef struct {
+    int32_t *ids;
+    int32_t *offsets;
+    int32_t *seq_lengths;
+    int32_t *seq_offsets;
+    int64_t  num_ids;
+    int32_t  num_rows;
+    int32_t  num_frags;
+    int32_t  kept_rows;
+
+    BpeChunkResult *pending_res;
+    int32_t        *fb_chunk_idx;
+    int32_t         fb_global_start;
+} BatchSlot;
+
+typedef struct {
+    int32_t    num_batches;
+    int32_t    pack_mode;
+    int32_t    eos_id;
+    int32_t    cap;
+    int32_t    seq_length;
+    int32_t    num_threads;
+    int64_t    kept_rows;
+    int32_t    total_fallbacks;
+    int32_t    error_code;
+
+    BatchSlot *batches;
+    int32_t   *fb_chunk_idx;
+    int64_t   *fb_byte_start;
+    int64_t   *fb_byte_end;
+} BpeBatchesResult;
+
+/* ---------------------- Inline hashing & UTF-8 helpers ------------------- */
+
+static inline uint64_t hash_u64(uint64_t k) {
+    k ^= k >> 33;
+    k *= 0xff51afd7ed558ccdULL;
+    k ^= k >> 33;
+    k *= 0xc4ceb9fe1a85ec53ULL;
+    k ^= k >> 33;
+    return k;
+}
+
+static inline uint64_t hash_bytes(const uint8_t *p, size_t len) {
+    uint64_t h = 0x9e3779b97f4a7c15ULL ^ ((uint64_t)len * 0xbf58476d1ce4e5b9ULL);
+    size_t i = 0;
+    while (i + 8 <= len) {
+        uint64_t w;
+        memcpy(&w, p + i, 8);
+        h ^= w;
+        h *= 0x94d049bb133111ebULL;
+        h ^= h >> 31;
+        i += 8;
+    }
+    if (i + 4 <= len) {
+        uint32_t w32;
+        memcpy(&w32, p + i, 4);
+        h ^= (uint64_t)w32;
+        h *= 0x94d049bb133111ebULL;
+        h ^= h >> 31;
+        i += 4;
+    }
+    while (i < len) {
+        h ^= (uint64_t)p[i++];
+        h *= 0x100000001b3ULL;
+    }
+    h ^= h >> 33;
+    h *= 0xff51afd7ed558ccdULL;
+    h ^= h >> 33;
+    return h | 1ULL; /* reserve 0 for empty slot */
+}
+
+static inline int vocab_seg_lookup(
+    const VocabSlot *slots, uint32_t seg_mask, uint32_t seg_shift, uint32_t seg_and,
+    const uint8_t *arena, const uint8_t *key, size_t len, int32_t *out_id
+) {
+    uint64_t h = hash_bytes(key, len);
+    uint32_t base = ((uint32_t)(h >> 60) & seg_and) << seg_shift;
+    uint32_t pos = (uint32_t)h & seg_mask;
+    for (;;) {
+        const VocabSlot *sl = &slots[base + pos];
+        if (sl->hash == 0) return 0;
+        if (sl->hash == h && sl->len == (uint32_t)len && memcmp(arena + sl->off, key, len) == 0) {
+            *out_id = sl->id;
+            return 1;
+        }
+        pos = (pos + 1u) & seg_mask;
+    }
+}
+
+/* Decode one valid non-ASCII UTF-8 codepoint at s[p..end). Returns byte length (2..4), or 0 if invalid. */
+static inline size_t decode_utf8_cp(const uint8_t *s, size_t p, size_t end, uint32_t *out_cp) {
+    uint8_t b0 = s[p];
+    if (b0 >= 0xC2u && b0 <= 0xDFu) {
+        if (p + 1 >= end) return 0;
+        uint8_t b1 = s[p + 1];
+        if ((b1 & 0xC0u) != 0x80u) return 0;
+        *out_cp = ((uint32_t)(b0 & 0x1Fu) << 6) | (uint32_t)(b1 & 0x3Fu);
+        return 2;
+    }
+    if (b0 >= 0xE0u && b0 <= 0xEFu) {
+        if (p + 2 >= end) return 0;
+        uint8_t b1 = s[p + 1], b2 = s[p + 2];
+        if ((b1 & 0xC0u) != 0x80u || (b2 & 0xC0u) != 0x80u) return 0;
+        if (b0 == 0xE0u && b1 < 0xA0u) return 0;
+        if (b0 == 0xEDu && b1 >= 0xA0u) return 0;
+        *out_cp = ((uint32_t)(b0 & 0x0Fu) << 12) | ((uint32_t)(b1 & 0x3Fu) << 6) | (uint32_t)(b2 & 0x3Fu);
+        return 3;
+    }
+    if (b0 >= 0xF0u && b0 <= 0xF4u) {
+        if (p + 3 >= end) return 0;
+        uint8_t b1 = s[p + 1], b2 = s[p + 2], b3 = s[p + 3];
+        if ((b1 & 0xC0u) != 0x80u || (b2 & 0xC0u) != 0x80u || (b3 & 0xC0u) != 0x80u) return 0;
+        if (b0 == 0xF0u && b1 < 0x90u) return 0;
+        if (b0 == 0xF4u && b1 > 0x8Fu) return 0;
+        *out_cp = ((uint32_t)(b0 & 0x07u) << 18) | ((uint32_t)(b1 & 0x3Fu) << 12) |
+                  ((uint32_t)(b2 & 0x3Fu) << 6) | (uint32_t)(b3 & 0x3Fu);
+        return 4;
+    }
+    return 0;
+}
+
+/* Cross-unit prototypes (bpe_pack.c -> bpe_encode.c). */
+BpePackedResult *bpe_pack_bfd(
+    const int32_t *in_ids, const int32_t *in_offsets, int64_t arr_offset,
+    int32_t num_rows, int32_t seq_length, int32_t split_overflow
+);
+void bpe_packed_result_free(BpePackedResult *res);
+
+#endif

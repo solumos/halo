@@ -25,10 +25,15 @@ from halo.hardware import available_cpu_count
 
 logger = logging.getLogger(__name__)
 
-_C_SOURCE_PATH = Path(__file__).with_name("bpe_encoder.c")
-_H_SOURCE_PATH = Path(__file__).with_name("bpe_unicode_table.h")
+_C_DIR = Path(__file__).parent
+_C_UNITS: tuple[tuple[str, str], ...] = (
+    ("bpe_model.c", "-O1"),
+    ("bpe_encode.c", "-O1"),
+    ("bpe_pack.c", "-O2"),
+)
+_H_FILES: tuple[str, ...] = ("bpe_types.h", "bpe_unicode_table.h")
 
-# Regex mode codes (must stay aligned with BPE_REGEX_* defines in bpe_encoder.c).
+# Regex mode codes (must stay aligned with BPE_REGEX_* defines in bpe_types.h).
 _REGEX_QWEN3 = 1
 _REGEX_LLAMA3 = 2
 _REGEX_O200K = 3
@@ -65,7 +70,7 @@ _SUPPORTED_REGEX_MODES: dict[str, int] = {
 _FALLBACK_BATCH_SIZE = 256
 _EMPTY_IDS_ARRAY = pa.array([], type=pa.list_(pa.int32()))
 
-# Lazily compiled ctypes handle for bpe_encoder.c (False means compilation unavailable).
+# Lazily compiled ctypes handle for the native C99 BPE library (False means compilation unavailable).
 _native_lib: ctypes.CDLL | None | bool = None
 _native_lib_lock = threading.Lock()
 
@@ -311,7 +316,7 @@ def _configure_signatures(lib: ctypes.CDLL) -> None:
 
 
 def _load_native_library() -> ctypes.CDLL | None:
-    """Compile and load ``bpe_encoder.c`` once per process; returns ``None`` if no C compiler is available."""
+    """Compile and load the split C99 BPE units in parallel once per process; returns ``None`` if unavailable."""
     global _native_lib
     if _native_lib is False:
         return None
@@ -325,46 +330,61 @@ def _load_native_library() -> ctypes.CDLL | None:
             return _native_lib
 
         compiler = shutil.which("gcc") or shutil.which("cc")
-        if compiler is None or not _C_SOURCE_PATH.is_file() or not _H_SOURCE_PATH.is_file():
+        unit_paths = [(_C_DIR / name, opt) for name, opt in _C_UNITS]
+        header_paths = [_C_DIR / name for name in _H_FILES]
+        if (
+            compiler is None
+            or not all(p.is_file() for p, _ in unit_paths)
+            or not all(p.is_file() for p in header_paths)
+        ):
             _native_lib = False
             return None
 
-        hasher = hashlib.sha256(_C_SOURCE_PATH.read_bytes())
-        hasher.update(_H_SOURCE_PATH.read_bytes())
+        hasher = hashlib.sha256()
+        for src_path, opt in unit_paths:
+            hasher.update(opt.encode("ascii"))
+            hasher.update(src_path.read_bytes())
+        for hdr_path in header_paths:
+            hasher.update(hdr_path.read_bytes())
         digest = hasher.hexdigest()[:16]
         so_name = f"halo-bpe-encoder-{digest}-{platform.machine()}.so"
         so_path = os.path.join(tempfile.gettempdir(), so_name)
 
         if not os.path.isfile(so_path):
-            tmp_path = f"{so_path}.{os.getpid()}.tmp.so"
-            # -O1 compiles ~2.6x faster than -O3 on cold runs while keeping table-driven BPE encoding near peak speed.
-            cmd = [
-                compiler,
-                "-std=c99",
-                "-O1",
-                "-pipe",
-                "-pthread",
-                "-shared",
-                "-fPIC",
-                str(_C_SOURCE_PATH),
-                "-o",
-                tmp_path,
-            ]
-            result = subprocess.run(cmd, capture_output=True, text=True, check=False)
-            if result.returncode != 0:
-                logger.debug("Skipping native BPE encoder (compiler failed: %s)", result.stderr.strip())
-                with contextlib.suppress(OSError):
-                    os.unlink(tmp_path)
-                _native_lib = False
-                return None
+            prefix = f"{so_path}.{os.getpid()}"
+            tmp_path = f"{prefix}.tmp.so"
+            obj_paths = [f"{prefix}.{idx}.o" for idx in range(len(unit_paths))]
+
+            def _compile_unit(item: tuple[Path, str, str]) -> subprocess.CompletedProcess[str]:
+                src, opt, obj = item
+                cmd = [compiler, "-std=c99", opt, "-pipe", "-pthread", "-fPIC", "-c", str(src), "-o", obj]
+                return subprocess.run(cmd, capture_output=True, text=True, check=False)
+
             try:
-                os.replace(tmp_path, so_path)
-            except OSError:
-                with contextlib.suppress(OSError):
-                    os.unlink(tmp_path)
-                if not os.path.isfile(so_path):
+                tasks = [(src, opt, obj) for (src, opt), obj in zip(unit_paths, obj_paths, strict=True)]
+                with ThreadPoolExecutor(max_workers=len(tasks)) as pool:
+                    results = list(pool.map(_compile_unit, tasks))
+                failed = next((r for r in results if r.returncode != 0), None)
+                if failed is not None:
+                    logger.debug("Skipping native BPE encoder (compile failed: %s)", failed.stderr.strip())
                     _native_lib = False
                     return None
+                link_cmd = [compiler, "-shared", "-pthread", *obj_paths, "-o", tmp_path]
+                link_res = subprocess.run(link_cmd, capture_output=True, text=True, check=False)
+                if link_res.returncode != 0:
+                    logger.debug("Skipping native BPE encoder (link failed: %s)", link_res.stderr.strip())
+                    _native_lib = False
+                    return None
+                try:
+                    os.replace(tmp_path, so_path)
+                except OSError:
+                    if not os.path.isfile(so_path):
+                        _native_lib = False
+                        return None
+            finally:
+                for path in (*obj_paths, tmp_path):
+                    with contextlib.suppress(OSError):
+                        os.unlink(path)
 
         try:
             lib = ctypes.CDLL(so_path)
