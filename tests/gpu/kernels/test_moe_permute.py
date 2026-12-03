@@ -202,11 +202,25 @@ def test_padded_gather_reduce_matches_reference_and_zeroes_tail():
         tokens = torch.randn(
             n_tokens, hidden, generator=generator, device="cuda", dtype=torch.bfloat16, requires_grad=True
         )
-        permuted = MoEGatherPermute.apply(tokens, token_idx, inv_map, padded)
+        bwd_seen: list[torch.Tensor] = []
+
+        class _CaptureDispatchBwd(torch.autograd.Function):
+            @staticmethod
+            def forward(ctx, x):
+                return x.clone()
+
+            @staticmethod
+            def backward(ctx, grad_recv_x):
+                bwd_seen.append(grad_recv_x)
+                return grad_recv_x.clone()
+
+        recv_x = _CaptureDispatchBwd.apply(tokens)
+        permuted = MoEGatherPermute.apply(recv_x, token_idx, inv_map, padded)
         grad_sorted = torch.randn_like(permuted)
         permuted.backward(grad_sorted)
-        grad_unwrapped = unwrap_padded_wire_tensor(tokens.grad, hidden, padded)
-        assert grad_unwrapped is not None and grad_unwrapped.data_ptr() == tokens.grad.data_ptr()
+        assert len(bwd_seen) == 1
+        grad_unwrapped = unwrap_padded_wire_tensor(bwd_seen[0], hidden, padded)
+        assert grad_unwrapped is not None and grad_unwrapped.data_ptr() == bwd_seen[0].data_ptr()
         assert bool((grad_unwrapped[:, hidden:] == 0).all()), f"non-zero bwd tail for {hidden}->{padded}"
         ref_grad = torch.zeros(n_tokens, hidden, dtype=torch.float64, device="cuda").index_add(
             0, token_idx, grad_sorted.double()
