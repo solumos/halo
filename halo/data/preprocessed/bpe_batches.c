@@ -3,6 +3,7 @@
  * and one-shot pthread batch runner over Arrow string arrays with reusable BfdScratch buffers.
  */
 #include "bpe_types.h"
+#include <pthread.h>
 
 /* ---------------------- IdVec, FbVec & WordCache lifecycle --------------- */
 

@@ -3,6 +3,7 @@
  * COW-shared vocab, merge, direct-lookup, and added-token tables across pthreads.
  */
 #include "bpe_tables.h"
+#include <pthread.h>
 
 static uint32_t next_pow2_u32(size_t n) {
     uint32_t p = 64u;

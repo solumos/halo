@@ -7,7 +7,6 @@
 
 #define _POSIX_C_SOURCE 200809L
 
-#include <pthread.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -110,11 +109,12 @@ typedef struct {
     int32_t    num_added;
 } BpeModel;
 
-/* 16-byte direct-mapped slot (4 slots per 64B cache line) for <=8-byte single-token words. */
+/* 16-byte direct-mapped slot (4 slots per 64B cache line) for <=8-byte 1- or 2-token words.
+ * meta0 layout: bits [3:0] = key_len (2..8), bit 4 = has_val1, bits [31:5] = val0 (0..2^27-1). */
 typedef struct {
     uint64_t k0;
-    uint32_t key_len;
-    int32_t  val;
+    uint32_t meta0;
+    int32_t  val1;
 } FastWordSlot;
 
 /* 32-byte slot (2 slots per 64B cache line). For key_len <= 16, k0/k1 store the raw zero-padded key;
@@ -410,10 +410,20 @@ int bpe_split_json_entries(
     int32_t max_t, size_t *out_cuts
 );
 
-/* bpe_word.c */
+/* bpe_stack_merge.c */
 int bpe_merge_stack_ids(const BpeModel *m, int32_t *syms, int n);
+
+/* bpe_word.c */
 int bpe_encode_word_slow(
     const BpeModel *m, BpeWorkerCache *cache, const uint8_t *word, size_t wlen, size_t avail, IdVec *out
+);
+
+/* bpe_dfa_slow.c */
+size_t bpe_next_pretoken_qwen3_llama3_slow(
+    const uint8_t *s, size_t p, size_t end, int max_digits, int has_nfc
+);
+size_t bpe_next_pretoken_o200k_tekken_slow(
+    const uint8_t *s, size_t p, size_t end, int allow_contraction, int max_digits, int has_nfc
 );
 
 /* bpe_batches.c */

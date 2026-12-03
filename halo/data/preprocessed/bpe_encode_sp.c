@@ -2,6 +2,7 @@
  * SentencePiece-BPE encoder (exact sp_cross pair-cut mode) compiled at -O1 -march=native.
  */
 #include "bpe_cache.h"
+#include "bpe_utf8.h"
 
 /* ---------------------- SentencePiece-BPE encoder ------------------------ */
 
@@ -60,9 +61,12 @@ static int encode_word_sp(
         if (__builtin_expect(cache != NULL, 1)) {
             if (wlen <= 8u) {
                 const FastWordSlot *fsl = &cache->fast[fast_cache_index(w0, wlen)];
-                if (fsl->k0 == w0 && fsl->key_len == (uint32_t)wlen) {
-                    if (idvec_reserve(out, 1) != 0) return -1;
-                    out->data[out->len++] = fsl->val;
+                uint32_t m0 = fsl->meta0;
+                if (fsl->k0 == w0 && (m0 & 0xFu) == (uint32_t)wlen) {
+                    int64_t vn = (m0 & 16u) ? 2 : 1;
+                    if (idvec_reserve(out, vn) != 0) return -1;
+                    out->data[out->len++] = (int32_t)(m0 >> 5);
+                    if (vn == 2) out->data[out->len++] = fsl->val1;
                     return 0;
                 }
             }
@@ -70,7 +74,10 @@ static int encode_word_sp(
                 const WordCacheSlot *sl = &cache->slots[(slot_idx + (uint32_t)probe) & WORD_CACHE_MASK];
                 if (sl->hash32 == 0u) break;
                 if (sl->k0 == w0 && sl->k1 == w1 && sl->key_len == (uint16_t)wlen) {
-                    if (wlen <= 8u && sl->val_len == 1u) fast_cache_put(cache, w0, wlen, sl->val0);
+                    if (wlen <= 8u && (sl->val_len == 1u || sl->val_len == 2u)) {
+                        int32_t pair[2] = {sl->val0, sl->val1};
+                        fast_cache_put(cache, w0, wlen, pair, (int)sl->val_len);
+                    }
                     return emit_cache_slot(cache, sl, out);
                 }
             }
@@ -81,7 +88,7 @@ static int encode_word_sp(
         memcpy(out->data + out->len, syms, (size_t)n * sizeof(int32_t));
         out->len += (int64_t)n;
         if (cache != NULL) {
-            if (wlen <= 8u && n == 1) fast_cache_put(cache, w0, wlen, syms[0]);
+            if (wlen <= 8u && (n == 1 || n == 2)) fast_cache_put(cache, w0, wlen, syms, n);
             word_cache_put_short(cache, w0, w1, h32, slot_idx, wlen, syms, n);
         }
         return 0;
@@ -119,6 +126,38 @@ static int encode_word_sp(
     return 0;
 }
 
+static inline size_t next_pretoken_sp(const BpeModel *m, const uint8_t *s, size_t p, size_t end) {
+    uint8_t c0 = s[p];
+    size_t q = p + 1;
+    if (c0 == ' ' && q < end) {
+        uint8_t c1 = s[q];
+        if (is_ascii_letter(c1) && (m->sp_cross[' '][c1 >> 6] & (1ULL << (c1 & 63u)))) {
+            size_t q_alpha = scan_ascii_alpha(s, p + 2, end);
+            q = (q_alpha - p > 16u) ? (p + 16u) : q_alpha;
+            if (__builtin_expect(q >= end || (s[q] == ' ' && !m->sp_u_left_ok[s[q - 1]]), 1)) return q;
+        }
+    } else if (is_ascii_letter(c0)) {
+        size_t q_alpha = scan_ascii_alpha(s, p + 1, end);
+        q = (q_alpha - p > 16u) ? (p + 16u) : q_alpha;
+        if (__builtin_expect(q >= end || (s[q] == ' ' && !m->sp_u_left_ok[s[q - 1]]), 1)) return q;
+    }
+    uint8_t prev = s[q - 1];
+    while (q < end) {
+        uint8_t cur = s[q];
+        if (cur == ' ') {
+            if (!m->sp_u_left_ok[prev]) break;
+        } else if (cur < 0x80u && prev < 0x80u) {
+            if ((!is_ascii_letter(prev) || !is_ascii_letter(cur) || q - p >= 16u) &&
+                !(m->sp_cross[prev][cur >> 6] & (1ULL << (cur & 63u)))) {
+                break;
+            }
+        }
+        prev = cur;
+        q++;
+    }
+    return q;
+}
+
 int bpe_encode_segment_sp(
     const BpeModel *m, BpeWorkerCache *cache,
     const uint8_t *s, size_t start, size_t end, IdVec *out, int64_t stop_at_len
@@ -130,21 +169,7 @@ int bpe_encode_segment_sp(
         int32_t *wp = out->data + out->len;
         const FastWordSlot *fast = cache->fast;
         while (p < end) {
-            size_t q = p + 1;
-            uint8_t prev = s[p];
-            while (q < end) {
-                uint8_t cur = s[q];
-                if (cur == ' ') {
-                    if (!m->sp_u_left_ok[prev]) break;
-                } else if (cur < 0x80u && prev < 0x80u) {
-                    if ((!is_ascii_letter(prev) || !is_ascii_letter(cur) || q - p >= 16u) &&
-                        !(m->sp_cross[prev][cur >> 6] & (1ULL << (cur & 63u)))) {
-                        break;
-                    }
-                }
-                prev = cur;
-                q++;
-            }
+            size_t q = next_pretoken_sp(m, s, p, end);
             size_t wlen = q - p;
             if (wlen == 1u && s[p] < 0x80u) {
                 *wp++ = m->sp_ascii_to_id[s[p]];
@@ -156,8 +181,10 @@ int bpe_encode_segment_sp(
                 memcpy(&a, s + p, 8);
                 uint64_t w0 = a & FAST_LEN_MASK[wlen];
                 const FastWordSlot *fsl = &fast[fast_cache_index(w0, wlen)];
-                if (__builtin_expect(fsl->k0 == w0 && fsl->key_len == (uint32_t)wlen, 1)) {
-                    *wp++ = fsl->val;
+                uint32_t m0 = fsl->meta0;
+                if (__builtin_expect(fsl->k0 == w0 && (m0 & 0xFu) == (uint32_t)wlen, 1)) {
+                    *wp++ = (int32_t)(m0 >> 5);
+                    if (__builtin_expect(m0 & 16u, 0)) *wp++ = fsl->val1;
                     p = q;
                     continue;
                 }
@@ -172,21 +199,7 @@ int bpe_encode_segment_sp(
     }
     while (p < end) {
         if (stop_at_len >= 0 && out->len >= stop_at_len) break;
-        size_t q = p + 1;
-        uint8_t prev = s[p];
-        while (q < end) {
-            uint8_t cur = s[q];
-            if (cur == ' ') {
-                if (!m->sp_u_left_ok[prev]) break;
-            } else if (cur < 0x80u && prev < 0x80u) {
-                if ((!is_ascii_letter(prev) || !is_ascii_letter(cur) || q - p >= 16u) &&
-                    !(m->sp_cross[prev][cur >> 6] & (1ULL << (cur & 63u)))) {
-                    break;
-                }
-            }
-            prev = cur;
-            q++;
-        }
+        size_t q = next_pretoken_sp(m, s, p, end);
         if (encode_word_sp(m, cache, s + p, q - p, end - p, out) != 0) return -1;
         p = q;
     }

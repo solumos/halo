@@ -18,6 +18,7 @@ from halo.data.pipeline.text_rows import build_text_row_processor
 from halo.data.preprocessed.bpe_encoder import (
     _SUPPORTED_REGEX_MODES,
     DirectTextTokenizer,
+    _compile_literal_union,
     _LazyRustBackend,
     build_native_bpe_encoder,
     build_native_bpe_encoder_from_json,
@@ -1147,6 +1148,127 @@ def test_load_direct_text_tokenizer_pauses_and_restores_gc(tmp_path, monkeypatch
             gc.enable()
         else:
             gc.disable()
+
+
+def test_fast_word_cache_two_token_short_words_and_sp_sse2_boundaries() -> None:
+    """Two-token <=8B words hit FastWordSlot cleanly and SP-BPE SSE2 scan matches Rust across 16B/EOF boundaries."""
+    # ByteLevel: exercise 2-token short words across lengths 2..8 (xy: 2B -> 2 ids; " thea": 5B -> 2 ids;
+    # " worldab": 8B -> 2 ids; "\x00\x00": 2B starting with token id 0) repeated across docs to hit both
+    # cold insertion and warm FastWordSlot lookup on inline and truncated paths.
+    tok = _make_bytelevel_fast_tokenizer("qwen3", ignore_merges=False, nfc=True)
+    enc = build_native_bpe_encoder(tok.backend_tokenizer, num_threads=2)
+    assert enc is not None
+    try:
+        docs = [
+            "xy thea worldab \x00\x00 the world ab ba thea athe worldab xy " * 4,
+            "xy worldab \x00\x00 thea athe baab abba worldx xworld 1234 ab ",
+            "xy \x00\x00 worldab ab ba thea athe",
+        ]
+        arr = pa.array(docs, type=pa.string())
+        with enc.worker_cache() as cache:
+            got_full = enc.encode_arrow_array(
+                arr,
+                tok.backend_tokenizer,
+                cache,
+                eos_id=tok.eos_token_id,
+                append_eos=True,
+                truncate=False,
+                max_length=256,
+            ).to_pylist()
+            got_trunc = enc.encode_arrow_array(
+                arr,
+                tok.backend_tokenizer,
+                cache,
+                eos_id=tok.eos_token_id,
+                append_eos=True,
+                truncate=True,
+                max_length=12,
+            ).to_pylist()
+        ref_full = [tok.backend_tokenizer.encode(d, add_special_tokens=False).ids + [tok.eos_token_id] for d in docs]
+        ref_trunc = [
+            r[:11] + [tok.eos_token_id]
+            for r in [tok.backend_tokenizer.encode(d, add_special_tokens=False).ids for d in docs]
+        ]
+        assert got_full == ref_full
+        assert got_trunc == ref_trunc
+    finally:
+        enc.close()
+
+    # SentencePiece-BPE: exercise SSE2 scan_ascii_alpha clamp at 15/16/17/32/33 chars (including crossing merges
+    # at offset 16 like "the"*6), space breaks, punct/UTF-8, EOF tails 0..17, and repeated 2-token short words.
+    sp_tok = _build_sentencepiece_bpe_backend(include_byte_merge=False)
+    sp_enc = build_native_bpe_encoder(sp_tok, num_threads=2)
+    assert sp_enc is not None
+    try:
+        sp_docs: list[str] = [
+            "the hello world thehello hellothe worldthe th xy " * 3,
+            " @A[ `a{ hello, world! the. and? " + "the" * 6 + " " + "hello" * 4,
+        ]
+        for length in (1, 2, 7, 8, 14, 15, 16, 17, 18, 31, 32, 33):
+            w = "t" + "h" * max(0, length - 1)
+            sp_docs.extend([w, f" {w} ", f" {w}, {w}.", f" {w}é {w}中"])
+        for tail in range(0, 18):
+            sp_docs.append("the " + "h" * 16 + " " + "e" * tail)
+        sp_arr = pa.array(sp_docs, type=pa.string())
+        with sp_enc.worker_cache() as cache:
+            sp_got = sp_enc.encode_arrow_array(
+                sp_arr, sp_tok, cache, eos_id=None, append_eos=False, truncate=False, max_length=256
+            ).to_pylist()
+        sp_ref = [sp_tok.encode(d, add_special_tokens=False).ids for d in sp_docs]
+        assert sp_got == sp_ref
+    finally:
+        sp_enc.close()
+
+
+def test_fallback_plan_compiles_regexes_lazily(monkeypatch) -> None:
+    """Added-token fallback regexes are not compiled at model load time and compile lazily on first fallback."""
+    rust_tok = _build_real_bpe_backend(_REGEX_BY_NAME["tekken"], nfc=False)
+    rust_tok.add_special_tokens([AddedToken(f"<SPECIAL_{i}>", special=True) for i in range(32)])
+    raw_json = rust_tok.to_str().encode("utf-8")
+
+    compile_calls = 0
+    real_compile = _compile_literal_union
+
+    def _spy_compile(tokens):
+        nonlocal compile_calls
+        compile_calls += 1
+        return real_compile(tokens)
+
+    monkeypatch.setattr("halo.data.preprocessed.bpe_encoder._compile_literal_union", _spy_compile)
+
+    built = build_native_bpe_encoder_from_json(raw_json, num_threads=2)
+    assert built is not None
+    enc, _ = built
+    lazy = _LazyRustBackend(raw_json)
+    try:
+        # Plain ASCII batch triggers zero fallbacks, so regexes must stay uncompiled through load AND encode.
+        assert compile_calls == 0
+        plain = pa.array(["hello world 123", "the quick brown fox"], type=pa.string())
+        with enc.worker_cache() as cache:
+            got_plain = enc.encode_arrow_array(
+                plain, lazy, cache, eos_id=None, append_eos=False, truncate=False, max_length=64
+            ).to_pylist()
+        assert got_plain == [rust_tok.encode(s, add_special_tokens=False).ids for s in plain.to_pylist()]
+        assert compile_calls == 0
+
+        # A document containing an added token triggers lazy compilation once and resolves natively without Rust.
+        with_added = pa.array(["prefix <SPECIAL_7> suffix", "again <SPECIAL_12> end"], type=pa.string())
+        with enc.worker_cache() as cache:
+            got_added = enc.encode_arrow_array(
+                with_added, lazy, cache, eos_id=None, append_eos=False, truncate=False, max_length=64
+            ).to_pylist()
+        assert got_added == [rust_tok.encode(s, add_special_tokens=False).ids for s in with_added.to_pylist()]
+        assert compile_calls == 2  # non_norm_re + complex_re compiled once
+        assert lazy._backend is None
+
+        # Subsequent fallback calls reuse the cached compiled regexes.
+        with enc.worker_cache() as cache:
+            _ = enc.encode_arrow_array(
+                with_added, lazy, cache, eos_id=None, append_eos=False, truncate=False, max_length=64
+            )
+        assert compile_calls == 2
+    finally:
+        enc.close()
 
 
 if __name__ == "__main__":

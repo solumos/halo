@@ -2,6 +2,7 @@
  * Minimal RFC-8259 JSON parser, field locator, and parallel quote-parity slicer for tokenizer.json.
  */
 #include "bpe_types.h"
+#include <pthread.h>
 #ifdef __SSE2__
 #include <emmintrin.h>
 #endif
