@@ -26,7 +26,7 @@ logger = logging.getLogger(__name__)
 _C_DIR = Path(__file__).parent
 _C_UNITS: tuple[tuple[str, str], ...] = (
     ("parquet_reader.c", "-O1"),
-    ("parquet_decode.c", "-O2"),
+    ("parquet_decode.c", "-O1"),
     ("parquet_thrift.c", "-O0"),
 )
 _H_FILES: tuple[str, ...] = ("parquet_thrift.h",)

@@ -34,11 +34,11 @@ _C_DIR = Path(__file__).parent
 _C_UNITS: tuple[tuple[str, str], ...] = (
     ("bpe_unicode.c", "-O0"),
     ("bpe_json.c", "-O1"),
-    ("bpe_model.c", "-O1"),
+    ("bpe_model.c", "-O0"),
     ("bpe_tables.c", "-O1"),
-    ("bpe_encode_qwen.c", "-O2"),
-    ("bpe_encode.c", "-O2"),
-    ("bpe_encode_sp.c", "-O2"),
+    ("bpe_encode_qwen.c", "-O1"),
+    ("bpe_encode.c", "-O1"),
+    ("bpe_encode_sp.c", "-O1"),
     ("bpe_batches.c", "-O1"),
     ("bpe_pack.c", "-O1"),
 )
