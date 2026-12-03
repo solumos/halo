@@ -12,7 +12,7 @@ import transformers.models.mistral4.modeling_mistral4 as mistral4_modeling
 from torch import nn
 
 from halo.env import env_flag
-from halo.kernels.mla_rotary import mla_kv_rope_expand, mla_q_rope_scale, warm_mla_rotary_kernels
+from halo.kernels.mla_rotary import mla_qkv_rope_scale_expand, warm_mla_rotary_kernels
 from halo.kernels.rms_norm import (
     residual_add_llama_rms_norm,
     supports_triton_llama_rms_norm,
@@ -129,28 +129,22 @@ def _build_forward(original):
         beta, orig_max_pe = _scale_params(self)
         interleave = bool(self.config.rope_interleave)
 
-        # Emitted in contiguous BSHD; `.transpose(1, 2)` presents BHSD so flash recovers BSHD zero-copy.
-        query_states = mla_q_rope_scale(
+        # Emitted in contiguous BSHD in one launch; `.transpose(1, 2)` presents BHSD so flash recovers BSHD zero-copy.
+        query_states, key_states, value_states = mla_qkv_rope_scale_expand(
             q_states,
+            kv_b,
+            k_rot,
             cos,
             sin,
             position_ids,
             d_nope=self.qk_nope_head_dim,
             d_rope=self.qk_rope_head_dim,
+            d_v=self.v_head_dim,
             beta=beta,
             orig_max_pe=orig_max_pe,
             interleave=interleave,
-        ).transpose(1, 2)
-        key_states, value_states = mla_kv_rope_expand(
-            kv_b,
-            k_rot,
-            cos,
-            sin,
-            d_nope=self.qk_nope_head_dim,
-            d_rope=self.qk_rope_head_dim,
-            d_v=self.v_head_dim,
-            interleave=interleave,
         )
+        query_states = query_states.transpose(1, 2)
         key_states, value_states = key_states.transpose(1, 2), value_states.transpose(1, 2)
 
         attention_interface = mistral4_modeling.ALL_ATTENTION_FUNCTIONS.get_interface(

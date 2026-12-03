@@ -20,7 +20,7 @@ from transformers.models.mistral4.modeling_mistral4 import (
     apply_rotary_pos_emb_interleave,
     get_llama_4_attn_scale,
 )
-from halo.kernels.mla_rotary import mla_kv_rope_expand, mla_q_rope_scale
+from halo.kernels.mla_rotary import mla_kv_rope_expand, mla_q_rope_scale, mla_qkv_rope_scale_expand
 
 
 def eager_q_rope_scale(q, cos, sin, pos, d_nope, d_rope, beta, orig_max_pe, interleave):
@@ -101,6 +101,37 @@ for interleave in (True, False):
             findings.append(f"kv_b bwd mismatch interleave={{interleave}} dtype={{dtype}}")
         if not torch.allclose(cf.grad[..., 32:], ce.grad[..., 32:], atol=atol, rtol=rtol):
             findings.append(f"k_rot bwd mismatch interleave={{interleave}} dtype={{dtype}}")
+
+        q3 = q0.clone().requires_grad_(True)
+        kv3 = kv0.clone().requires_grad_(True)
+        c3 = compressed.clone().requires_grad_(True)
+        q3_o, k3_o, v3_o = mla_qkv_rope_scale_expand(
+            q3,
+            kv3,
+            c3[..., 32:],
+            cos,
+            sin,
+            pos,
+            d_nope=d_nope,
+            d_rope=d_rope,
+            d_v=d_v,
+            beta=beta,
+            orig_max_pe=orig_max_pe,
+            interleave=interleave,
+        )
+        ((q3_o * dy).sum() + (k3_o * dk).sum() + (v3_o * dv).sum()).backward()
+        if not torch.allclose(q3_o.detach(), out_e.detach(), atol=atol, rtol=rtol):
+            findings.append(f"qkv q fwd mismatch interleave={{interleave}} dtype={{dtype}}")
+        if not torch.allclose(k3_o.detach(), ke.detach(), atol=atol, rtol=rtol):
+            findings.append(f"qkv k fwd mismatch interleave={{interleave}} dtype={{dtype}}")
+        if not torch.allclose(v3_o.detach(), ve.detach(), atol=0, rtol=0):
+            findings.append(f"qkv v fwd mismatch interleave={{interleave}} dtype={{dtype}}")
+        if not torch.allclose(q3.grad, qe.grad, atol=atol, rtol=rtol):
+            findings.append(f"qkv q bwd mismatch interleave={{interleave}} dtype={{dtype}}")
+        if not torch.allclose(kv3.grad, kve.grad, atol=atol, rtol=rtol):
+            findings.append(f"qkv kv_b bwd mismatch interleave={{interleave}} dtype={{dtype}}")
+        if not torch.allclose(c3.grad[..., 32:], ce.grad[..., 32:], atol=atol, rtol=rtol):
+            findings.append(f"qkv k_rot bwd mismatch interleave={{interleave}} dtype={{dtype}}")
 
 print({_MARKER!r} + "|".join(findings))
 """
