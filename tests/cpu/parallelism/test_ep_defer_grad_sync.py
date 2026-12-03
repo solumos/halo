@@ -12,6 +12,7 @@ import torch
 import torch.nn as nn
 
 from halo.distributed.expert_parallel.config import EPConfig
+from halo.distributed.expert_parallel.moe_layer import grad_sync as gs_mod
 from halo.distributed.expert_parallel.moe_layer.grad_sync import build_dp_average_grad_hook
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.trainers.distributed_trainer import DistributedTrainerMixin
@@ -395,6 +396,46 @@ def test_restore_time_zero_lr_step_does_not_run_the_sweep():
     fake._materializing_optimizer_state = False
     fake.optimizer.step()  # The first real step (clip disabled -> backstop path).
     assert calls == [1], "the first real step's sweep must still run exactly once"
+
+
+def test_backward_hooks_bucket_grads_in_registration_order():
+    """Inside ``loss.backward()``, per-param hooks enqueue into one ``reduce_grads_bucketed`` flush sorted by
+    registration order rather than firing one synchronous ``reduce_grad`` per parameter."""
+    cfg, _ = _make_ep(0, world_size=8, stage_world_size=8, ep_size=8, nvlink_domain_size=8, node_local=True)
+    hook = build_dp_average_grad_hook(cfg)
+    p0 = nn.Parameter(torch.ones(2, 2))
+    p1 = nn.Parameter(torch.ones(2, 2))
+    p2 = nn.Parameter(torch.ones(2, 2))
+    for param in (p0, p1, p2):
+        gs_mod._register_param_order(cfg, param)
+        param.register_post_accumulate_grad_hook(hook)
+
+    bucketed_calls: list[tuple[list[int], int, object, bool]] = []
+
+    def _fake_bucketed(grads, *, op, divisor, group, fp32):
+        bucketed_calls.append(([id(g) for g in grads], divisor, group, fp32))
+        for g in grads:
+            g.div_(divisor)
+
+    def _forbid_sync(*_args, **_kwargs):
+        raise AssertionError("in-backward hooks must bucket via reduce_grads_bucketed, not per-param reduce_grad")
+
+    with (
+        patch(f"{_GS_MOD}.reduce_grads_bucketed", _fake_bucketed),
+        patch(f"{_GS_MOD}.reduce_grad", _forbid_sync),
+        patch(f"{_GS_MOD}.should_sync_gradients", return_value=True),
+    ):
+        # Forward uses p0 -> p1 -> p2 so backward visits p2 -> p1 -> p0 (reverse of registration order).
+        x = torch.ones(2, 2)
+        loss = (((x * p0) * p1) * p2).sum()
+        loss.backward()
+
+    assert len(bucketed_calls) == 1, f"expected 1 bucketed flush, got {len(bucketed_calls)}"
+    grad_ids, divisor, group, fp32 = bucketed_calls[0]
+    assert grad_ids == [id(p0.grad), id(p1.grad), id(p2.grad)], "flush must sort by registration order"
+    assert divisor == 8 and group is None and fp32 is False
+    for param in (p0, p1, p2):
+        assert torch.equal(param.grad, torch.full((2, 2), 0.125))
 
 
 if __name__ == "__main__":

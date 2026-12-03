@@ -1,17 +1,82 @@
-"""Gradient sync for EP MoE layers: post-accumulate hooks on the FSDP-ignored router and replicated params. Expert
-grads take no hook; their divide and cross-replica sum run once per optimizer step in the trainer's post-backward
-sweep, which every rank enters."""
+"""Gradient sync for EP MoE layers: post-accumulate hooks on the FSDP-ignored router and replicated params, bucketed
+per backward pass via autograd ``queue_callback``. Expert grads take no hook; their divide and cross-replica sum run
+once per optimizer step in the trainer's post-backward sweep, which every rank enters."""
 
 from __future__ import annotations
 
+import weakref
 from collections.abc import Callable
+from functools import partial
 
 import torch
 import torch.distributed as dist
 from accelerate.state import GradientState
 
 from halo.distributed.expert_parallel.config import EPConfig
-from halo.distributed.grad_reduce import reduce_grad
+from halo.distributed.grad_reduce import reduce_grad, reduce_grads_bucketed
+from halo.models.gradient_checkpointing import current_graph_task
+
+# Per-EPConfig deterministic hook registration order so bucketed all-reduce aligns identically across ranks even when
+# multithreaded autograd or side-stream shared-expert overlap fires hooks in different orders.
+_hook_param_orders: weakref.WeakKeyDictionary[EPConfig, dict[int, int]] = weakref.WeakKeyDictionary()
+# Active backward buckets keyed by (graph_task_id, id(group), divisor, fp32) -> (group, [(order, grad), ...]).
+_pending_backward_buckets: dict[
+    tuple[int, int, int, bool], tuple[dist.ProcessGroup | None, list[tuple[int, torch.Tensor]]]
+] = {}
+
+
+def _register_param_order(ep_config: EPConfig, param: torch.Tensor) -> None:
+    try:
+        orders = _hook_param_orders.get(ep_config)
+        if orders is None:
+            orders = {}
+            _hook_param_orders[ep_config] = orders
+    except TypeError:
+        return
+    orders.setdefault(id(param), len(orders))
+
+
+def _param_order(ep_config: EPConfig, param: torch.Tensor) -> int:
+    try:
+        orders = _hook_param_orders.get(ep_config)
+    except TypeError:
+        return 0
+    return 0 if orders is None else orders.get(id(param), 0)
+
+
+def _flush_backward_bucket(key: tuple[int, int, int, bool]) -> None:
+    entry = _pending_backward_buckets.pop(key, None)
+    if entry is None:
+        return
+    group, items = entry
+    _, _, divisor, fp32 = key
+    items.sort(key=lambda pair: pair[0])
+    grads: list[torch.Tensor] = []
+    seen: set[int] = set()
+    for _, grad in items:
+        gid = id(grad)
+        if gid not in seen:
+            seen.add(gid)
+            grads.append(grad)
+    reduce_grads_bucketed(grads, op=dist.ReduceOp.SUM, divisor=divisor, group=group, fp32=fp32)
+
+
+def _enqueue_backward_grad(
+    task: int,
+    order: int,
+    grad: torch.Tensor,
+    *,
+    divisor: int,
+    group: dist.ProcessGroup | None,
+    fp32: bool,
+) -> None:
+    key = (task, id(group), divisor, fp32)
+    entry = _pending_backward_buckets.get(key)
+    if entry is None:
+        entry = (group, [])
+        _pending_backward_buckets[key] = entry
+        torch.autograd.Variable._execution_engine.queue_callback(partial(_flush_backward_bucket, key))
+    entry[1].append((order, grad))
 
 
 def should_sync_gradients() -> bool:
@@ -21,12 +86,25 @@ def should_sync_gradients() -> bool:
 
 def build_dp_average_grad_hook(ep_config: EPConfig) -> Callable[[torch.Tensor], None]:
     """Router-param hook: ``all_reduce(SUM)`` over the DP-scope group (under PP this stage's rank block),
-    divided by its size ``stage_world_size``."""
+    divided by its size ``stage_world_size``. Inside backward, enqueues grads into one deterministic bucket flushed at
+    backward end via ``reduce_grads_bucketed``."""
     divisor, group, fp32 = ep_config.stage_world_size, ep_config.dp_scope_group, ep_config.fp32_grad_reduce
 
     def router_grad_hook(param):
-        if param.grad is not None and should_sync_gradients():
+        if param.grad is None or not should_sync_gradients():
+            return
+        task = current_graph_task()
+        if task == -1:
             reduce_grad(param.grad, op=dist.ReduceOp.SUM, divisor=divisor, group=group, fp32=fp32)
+            return
+        _enqueue_backward_grad(
+            task,
+            _param_order(ep_config, param),
+            param.grad,
+            divisor=divisor,
+            group=group,
+            fp32=fp32,
+        )
 
     return router_grad_hook
 
@@ -63,6 +141,7 @@ class EPGradSyncMixin:
         dp_hook = build_dp_average_grad_hook(self.ep_config)
         trainable = [param for _, param in self._dp_averaged_named_params() if param.requires_grad]
         for param in trainable:
+            _register_param_order(self.ep_config, param)
             self._grad_sync_hooks.append(param.register_post_accumulate_grad_hook(dp_hook))
         return len(trainable)
 
