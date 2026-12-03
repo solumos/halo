@@ -460,10 +460,10 @@ def _check_ep_moe_activation_retention():
         ep_size=1,
         stage_world_size=1,
         nvlink_domain_size=1,
-        num_experts=8,
         experts_fsdp_managed=False,
         fp32_router=True,
     )
+    ep_cfg.finalize_expert_assignment(8)
     base_layer = EPMuseSparkMoELayer(orig, ep_cfg).cuda().train()
     base_layer.gate_up_proj.requires_grad_(False)
     base_layer.down_proj.requires_grad_(False)
@@ -626,10 +626,10 @@ def _check_split3_router_and_replay():
         ep_size=1,
         stage_world_size=1,
         nvlink_domain_size=1,
-        num_experts=16,
         experts_fsdp_managed=False,
         fp32_router=True,
     )
+    ep_cfg.finalize_expert_assignment(16)
     base_layer = EPMuseSparkMoELayer(orig, ep_cfg).cuda().train()
     base_layer.gate.weight.requires_grad_(False)
     base_layer.gate_up_proj.requires_grad_(False)
@@ -708,10 +708,10 @@ def _check_route_sort_replay_and_chunked_moe():
         ep_size=1,
         stage_world_size=1,
         nvlink_domain_size=1,
-        num_experts=16,
         experts_fsdp_managed=False,
         fp32_router=True,
     )
+    ep_cfg.finalize_expert_assignment(16)
     layer = EPMuseSparkMoELayer(orig, ep_cfg).cuda().eval()
     tokens = torch.randn(32, 128, device="cuda", dtype=torch.bfloat16)
     exp_local = torch.randint(0, 16, (32, 4), device="cuda", dtype=torch.long)

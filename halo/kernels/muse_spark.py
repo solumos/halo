@@ -913,6 +913,59 @@ def _input_scaled_norm_unpermute_bwd_kernel(
 
 
 @triton.jit(do_not_specialize=["n_rows"])
+def _silu_mul_packed_bwd_kernel(
+    gate_up_ptr,
+    dout_ptr,
+    d_gate_up_ptr,
+    n_rows,
+    width,
+    stride_gu,
+    BLOCK_M: tl.constexpr,
+    ROWS: tl.constexpr,
+):
+    row0 = tl.program_id(0).to(tl.int64) * ROWS
+    cols = tl.program_id(1) * BLOCK_M + tl.arange(0, BLOCK_M)
+    col_mask = cols < width
+    for r in tl.static_range(ROWS):
+        row = row0 + r
+        mask = col_mask & (row < n_rows)
+        base = row * stride_gu
+        gate = tl.load(gate_up_ptr + base + cols, mask=mask).to(tl.float32)
+        up = tl.load(gate_up_ptr + base + width + cols, mask=mask).to(tl.float32)
+        dout = tl.load(dout_ptr + row * width + cols, mask=mask).to(tl.float32)
+        sigmoid = tl.sigmoid(gate)
+        activated = gate * sigmoid
+        dgate = dout * up * (sigmoid * (1.0 + gate * (1.0 - sigmoid)))
+        dup = dout * activated
+        tl.store(d_gate_up_ptr + base + cols, dgate, mask=mask)
+        tl.store(d_gate_up_ptr + base + width + cols, dup, mask=mask)
+
+
+@torch.compiler.disable
+def silu_mul_packed_backward(gate_up: torch.Tensor, grad_out: torch.Tensor) -> torch.Tensor:
+    """Direct Triton SiLU-GLU backward over packed ``[n_rows, 2*M]`` without recomputing ``glu_out``."""
+    gu = gate_up if gate_up.stride(-1) == 1 else gate_up.contiguous()
+    gu_2d = gu.reshape(-1, gu.shape[-1])
+    n_rows, two_m = gu_2d.shape
+    width = two_m // 2
+    d_gate_up = torch.empty_like(gu_2d)
+    if n_rows > 0 and width > 0:
+        block_m, rows = (1024, 4) if width <= 1024 else (512, 8)
+        grid = (triton.cdiv(n_rows, rows), triton.cdiv(width, block_m))
+        _silu_mul_packed_bwd_kernel[grid](
+            gu_2d,
+            grad_out.contiguous().view(n_rows, width),
+            d_gate_up,
+            n_rows,
+            width,
+            gu_2d.stride(0),
+            BLOCK_M=block_m,
+            ROWS=rows,
+        )
+    return d_gate_up.view_as(gate_up)
+
+
+@triton.jit(do_not_specialize=["n_rows"])
 def _split3_sum_scale_kernel(
     out3_ptr,
     out_ptr,
@@ -1530,6 +1583,54 @@ class _QKRMSNormRopeBTHD(torch.autograd.Function):
         return (dq if write_q else None), (dk if write_k else None), None, None, None, None
 
 
+def _input_scaled_norm_unpermute_bwd_impl(ctx, grad_out: torch.Tensor):
+    y_2d, nw_1d, rstd, w_1d, sorted_token_idx = ctx.saved_tensors
+    n_src, hidden = y_2d.shape
+    if grad_out.stride(-1) != 1:
+        grad_out = grad_out.contiguous()
+    need_y = ctx.needs_input_grad[0]
+    need_nw = ctx.needs_input_grad[1]
+    need_sw = ctx.needs_input_grad[2]
+    dy_raw = torch.empty_like(y_2d) if need_y else y_2d
+    d_sw = torch.empty(n_src if need_sw else 0, device=y_2d.device, dtype=torch.float32)
+    if n_src > 0 and (need_y or need_sw):
+        block = triton.next_power_of_2(hidden)
+        _input_scaled_norm_unpermute_bwd_kernel[(n_src,)](
+            grad_out,
+            y_2d,
+            nw_1d,
+            rstd,
+            w_1d,
+            sorted_token_idx,
+            dy_raw,
+            d_sw,
+            n_src,
+            hidden,
+            grad_out.stride(0),
+            int(need_sw),
+            BLOCK=block,
+            num_warps=8 if block >= 2048 else 4,
+        )
+    d_nw = None
+    if need_nw:
+        scale = (1.0 + nw_1d).float()
+        d_nw_acc = torch.zeros(hidden, device=y_2d.device, dtype=torch.float32)
+        for start in range(0, n_src, _WEIGHT_GRAD_ROWS):
+            stop = start + _WEIGHT_GRAD_ROWS
+            tok_chunk = sorted_token_idx[start:stop]
+            g_chunk = grad_out.index_select(0, tok_chunk).float()
+            w_chunk = w_1d[start:stop].float().unsqueeze(-1)
+            d_normed = (g_chunk * w_chunk).to(y_2d.dtype).float()
+            y_chunk = y_2d[start:stop].float()
+            z_chunk = (y_chunk * scale).to(y_2d.dtype).float()
+            r_chunk = rstd[start:stop].unsqueeze(-1)
+            dot_chunk = (d_normed * z_chunk).mean(dim=-1, keepdim=True)
+            dz_chunk = d_normed * r_chunk - z_chunk * (r_chunk * r_chunk * r_chunk) * dot_chunk
+            d_nw_acc += (dz_chunk * y_chunk).sum(dim=0)
+        d_nw = d_nw_acc.reshape(ctx.weight_shape).to(nw_1d.dtype)
+    return dy_raw if need_y else None, d_nw, d_sw.to(w_1d.dtype) if need_sw else None
+
+
 class _InputScaledRMSNormWeightedUnpermute(torch.autograd.Function):
     @staticmethod
     def forward(
@@ -1540,6 +1641,7 @@ class _InputScaledRMSNormWeightedUnpermute(torch.autograd.Function):
         sorted_token_idx: torch.Tensor,
         inv_map: torch.Tensor,
         eps: float,
+        rstd_slot: dict | None = None,
     ) -> torch.Tensor:
         n_src, hidden = y_raw.shape
         n_out, top_k = inv_map.shape
@@ -1565,6 +1667,8 @@ class _InputScaledRMSNormWeightedUnpermute(torch.autograd.Function):
                 BLOCK=block,
                 num_warps=8 if block >= 2048 else 4,
             )
+        if rstd_slot is not None:
+            rstd_slot["rstd"] = rstd
         ctx.save_for_backward(y_2d, nw_1d, rstd, w_1d, sorted_token_idx.contiguous())
         ctx.weight_shape = norm_weight.shape
         return out
@@ -1572,58 +1676,38 @@ class _InputScaledRMSNormWeightedUnpermute(torch.autograd.Function):
     @staticmethod
     @once_differentiable
     def backward(ctx, grad_out: torch.Tensor):
-        y_2d, nw_1d, rstd, w_1d, sorted_token_idx = ctx.saved_tensors
-        n_src, hidden = y_2d.shape
-        if grad_out.stride(-1) != 1:
-            grad_out = grad_out.contiguous()
-        need_y = ctx.needs_input_grad[0]
-        need_nw = ctx.needs_input_grad[1]
-        need_sw = ctx.needs_input_grad[2]
-        dy_raw = torch.empty_like(y_2d) if need_y else y_2d
-        d_sw = torch.empty(n_src if need_sw else 0, device=y_2d.device, dtype=torch.float32)
-        if n_src > 0 and (need_y or need_sw):
-            block = triton.next_power_of_2(hidden)
-            _input_scaled_norm_unpermute_bwd_kernel[(n_src,)](
-                grad_out,
-                y_2d,
-                nw_1d,
-                rstd,
-                w_1d,
-                sorted_token_idx,
-                dy_raw,
-                d_sw,
-                n_src,
-                hidden,
-                grad_out.stride(0),
-                int(need_sw),
-                BLOCK=block,
-                num_warps=8 if block >= 2048 else 4,
-            )
-        d_nw = None
-        if need_nw:
-            scale = (1.0 + nw_1d).float()
-            d_nw_acc = torch.zeros(hidden, device=y_2d.device, dtype=torch.float32)
-            for start in range(0, n_src, _WEIGHT_GRAD_ROWS):
-                stop = start + _WEIGHT_GRAD_ROWS
-                tok_chunk = sorted_token_idx[start:stop]
-                g_chunk = grad_out.index_select(0, tok_chunk).float()
-                w_chunk = w_1d[start:stop].float().unsqueeze(-1)
-                d_normed = (g_chunk * w_chunk).to(y_2d.dtype).float()
-                y_chunk = y_2d[start:stop].float()
-                z_chunk = (y_chunk * scale).to(y_2d.dtype).float()
-                r_chunk = rstd[start:stop].unsqueeze(-1)
-                dot_chunk = (d_normed * z_chunk).mean(dim=-1, keepdim=True)
-                dz_chunk = d_normed * r_chunk - z_chunk * (r_chunk * r_chunk * r_chunk) * dot_chunk
-                d_nw_acc += (dz_chunk * y_chunk).sum(dim=0)
-            d_nw = d_nw_acc.reshape(ctx.weight_shape).to(nw_1d.dtype)
-        return (
-            dy_raw if need_y else None,
-            d_nw,
-            d_sw.to(w_1d.dtype) if need_sw else None,
-            None,
-            None,
-            None,
+        dy_raw, d_nw, d_sw = _input_scaled_norm_unpermute_bwd_impl(ctx, grad_out)
+        return dy_raw, d_nw, d_sw, None, None, None, None
+
+
+class _ReplayInputScaledRMSNormWeightedUnpermute(torch.autograd.Function):
+    """Zero-launch Pass-2 replay of ``_InputScaledRMSNormWeightedUnpermute`` when ``ReplayCombineFunction`` discards
+    the Pass-2 expert output: reuses Pass-1 ``rstd`` and executes the exact same backward kernel."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        y_raw: torch.Tensor,
+        norm_weight: torch.Tensor,
+        sorted_weights: torch.Tensor,
+        sorted_token_idx: torch.Tensor,
+        rstd: torch.Tensor,
+    ) -> torch.Tensor:
+        ctx.save_for_backward(
+            y_raw.contiguous(),
+            norm_weight.contiguous(),
+            rstd,
+            sorted_weights.contiguous(),
+            sorted_token_idx.contiguous(),
         )
+        ctx.weight_shape = norm_weight.shape
+        return y_raw.new_empty(0)
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_out: torch.Tensor):
+        dy_raw, d_nw, d_sw = _input_scaled_norm_unpermute_bwd_impl(ctx, grad_out)
+        return dy_raw, d_nw, d_sw, None, None
 
 
 def split3_bf16_weight(weight_fp32: torch.Tensor) -> torch.Tensor:
@@ -1829,12 +1913,26 @@ def input_scaled_rms_norm_weighted_unpermute(
     sorted_token_idx: torch.Tensor,
     inv_map: torch.Tensor,
     eps: float,
+    *,
+    rstd_slot: dict | None = None,
 ) -> torch.Tensor:
     """Fused ``MuseSparkTextInputScaledRMSNorm`` + ``MoEWeightedUnpermute``: avoids materializing ``[n_src, H]``
     ``expert_out`` in HBM in both forward and backward."""
     return _InputScaledRMSNormWeightedUnpermute.apply(
-        y_raw, norm_weight, sorted_weights, sorted_token_idx, inv_map, eps
+        y_raw, norm_weight, sorted_weights, sorted_token_idx, inv_map, eps, rstd_slot
     )
+
+
+@torch.compiler.disable
+def replay_input_scaled_rms_norm_weighted_unpermute(
+    y_raw: torch.Tensor,
+    norm_weight: torch.Tensor,
+    sorted_weights: torch.Tensor,
+    sorted_token_idx: torch.Tensor,
+    rstd: torch.Tensor,
+) -> torch.Tensor:
+    """Pass-2 zero-launch replay for ``input_scaled_rms_norm_weighted_unpermute`` under ``ReplayCombineFunction``."""
+    return _ReplayInputScaledRMSNormWeightedUnpermute.apply(y_raw, norm_weight, sorted_weights, sorted_token_idx, rstd)
 
 
 def warm_post_expert_unpermute(

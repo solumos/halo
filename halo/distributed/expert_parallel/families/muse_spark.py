@@ -12,6 +12,7 @@ from halo.kernels.muse_spark import (
     MAX_FUSED_POST_EXPERT_HIDDEN,
     input_scaled_rms_norm_weighted_unpermute,
     replay_frozen_sigmoid_router,
+    replay_input_scaled_rms_norm_weighted_unpermute,
     split3_bf16_weight,
     split3_fp32_linear,
     warm_post_expert_unpermute,
@@ -154,6 +155,29 @@ class EPMuseSparkMoELayer(EPGroupLimitedMoELayerBase):
         y_cast = y_raw.to(output_dtype)
         if self._can_fuse_post_expert_unpermute(y_cast):
             norm = self.experts.post_expert_norm
+            scope = active_recompute_scope()
+            can_replay = (
+                scope is not None
+                and scope.grad_enabled
+                and self.ep_size > 1
+                and self.expert_tp_size == 1
+                and not norm.weight.requires_grad
+            )
+            if can_replay:
+                slot = scope.slot(self, "post_expert_rstd")
+                if scope.is_recompute and "rstd" in slot:
+                    return replay_input_scaled_rms_norm_weighted_unpermute(
+                        y_cast, norm.weight, sorted_weights.to(output_dtype), sorted_token_idx, slot["rstd"]
+                    )
+                return input_scaled_rms_norm_weighted_unpermute(
+                    y_cast,
+                    norm.weight,
+                    sorted_weights.to(output_dtype),
+                    sorted_token_idx,
+                    inv_map,
+                    norm.eps,
+                    rstd_slot=None if scope.is_recompute else slot,
+                )
             return input_scaled_rms_norm_weighted_unpermute(
                 y_cast, norm.weight, sorted_weights.to(output_dtype), sorted_token_idx, inv_map, norm.eps
             )

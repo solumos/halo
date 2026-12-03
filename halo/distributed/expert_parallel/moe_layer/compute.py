@@ -24,6 +24,7 @@ from halo.kernels.moe_permute import (
     warm_permute_kernels,
 )
 from halo.kernels.moe_route_sort import RECEIVE_COUNTS_DISAGREE, sort_routing_by_expert, warm_route_sort_kernels
+from halo.kernels.muse_spark import silu_mul_packed_backward
 from halo.models.gradient_checkpointing import active_recompute_scope
 from halo.models.moe.expert_layout import ExpertLayoutKind
 from halo.runtime.ranks import is_global_main_process
@@ -88,10 +89,12 @@ class _ReplayFrozenGroupedFFN(torch.autograd.Function):
         cached_y_raw: torch.Tensor,
         glu_fn: Callable[[torch.Tensor], torch.Tensor],
         output_dtype: torch.dtype,
+        direct_silu_bwd: bool = False,
     ) -> torch.Tensor:
         ctx.save_for_backward(cached_gate_up, gate_up_proj, down_proj, offs.to(torch.int32))
         ctx.glu_fn = glu_fn
         ctx.output_dtype = output_dtype
+        ctx.direct_silu_bwd = direct_silu_bwd
         return cached_y_raw
 
     @staticmethod
@@ -101,18 +104,21 @@ class _ReplayFrozenGroupedFFN(torch.autograd.Function):
         d_glu_out, _ = grouped_mm_grads(
             None, down_proj.to(output_dtype), grad_y_raw.to(output_dtype), offs, True, False
         )
-        with (
-            torch.enable_grad(),
-            torch.autograd.graph.saved_tensors_hooks(lambda t: t, lambda t: t),
-            torch.amp.autocast("cuda", dtype=output_dtype),
-        ):
-            gu = cached_gate_up.detach().requires_grad_(True)
-            glu_out = ctx.glu_fn(gu)
-            (d_gate_up,) = torch.autograd.grad(glu_out, gu, d_glu_out)
+        if ctx.direct_silu_bwd and cached_gate_up.is_cuda:
+            d_gate_up = silu_mul_packed_backward(cached_gate_up, d_glu_out)
+        else:
+            with (
+                torch.enable_grad(),
+                torch.autograd.graph.saved_tensors_hooks(lambda t: t, lambda t: t),
+                torch.amp.autocast("cuda", dtype=output_dtype),
+            ):
+                gu = cached_gate_up.detach().requires_grad_(True)
+                glu_out = ctx.glu_fn(gu)
+                (d_gate_up,) = torch.autograd.grad(glu_out, gu, d_glu_out)
         d_sorted_tokens, _ = grouped_mm_grads(
             None, gate_up_proj.to(output_dtype), d_gate_up.to(output_dtype), offs, True, False
         )
-        return d_sorted_tokens, None, None, None, None, None, None, None
+        return d_sorted_tokens, None, None, None, None, None, None, None, None
 
 
 class EPExpertComputeMixin:
@@ -262,6 +268,10 @@ class EPExpertComputeMixin:
                 if dispatched:
                     gate_up = torch.zeros((_WARMUP_TOKENS, width), device=device, dtype=dtype, requires_grad=True)
                     torch.autograd.grad(self._warm_expert_activation(gate_up).sum(), gate_up)
+                if grouped and device.type == "cuda" and self._glu_combine_name() == "silu_mul":
+                    gu_w = torch.zeros((_WARMUP_TOKENS, width), device=device, dtype=dtype)
+                    dg_w = torch.zeros((_WARMUP_TOKENS, width // 2), device=device, dtype=dtype)
+                    silu_mul_packed_backward(gu_w, dg_w)
             if dispatched:
                 with torch.no_grad():
                     self._warm_expert_activation(torch.zeros((_WARMUP_TOKENS, width), device=device, dtype=dtype))
@@ -433,6 +443,7 @@ class EPExpertComputeMixin:
                     slot["y_raw"],
                     self._glu_combine_packed,
                     output_dtype,
+                    self._glu_combine_name() == "silu_mul",
                 )
                 return self._post_expert_and_unpermute(
                     y_raw, sorted_weights, slot["sorted_token_idx"], slot["inv_map"], output_dtype

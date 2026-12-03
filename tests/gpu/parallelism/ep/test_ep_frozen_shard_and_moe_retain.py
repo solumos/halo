@@ -16,7 +16,7 @@ from torch.distributed.fsdp import FSDPModule
 from halo.distributed.expert_parallel.config import EPConfig
 from halo.distributed.expert_parallel.deepep.dispatcher import destroy_all_dispatchers
 from halo.distributed.expert_parallel.moe_layer.layer import named_ep_layers
-from halo.distributed.expert_parallel.patching import apply_ep_layers
+from halo.distributed.expert_parallel.parallelize import apply_ep_layers
 from halo.distributed.fsdp import (
     IdentityParamSet,
     apply_fsdp2_per_layer,
