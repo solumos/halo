@@ -446,10 +446,6 @@ def _can_thread_native(state: _TextWorkState, num_proc: int) -> bool:
 def _run_threaded_workers(state: _TextWorkState, num_proc: int) -> tuple[pa.Table, int]:
     """Run GIL-free native C99 pthread batch encoding (and optional C99 BFD packing) with zero-copy Arrow output."""
     assert state.native_encoder is not None
-    start_preload = getattr(state.backend, "start_preload", None)
-    if start_preload is not None:
-        start_preload()
-
     with _unpadded_untruncated(state.backend):
         return state.native_encoder.encode_column_batches_mt(
             state.text_column,

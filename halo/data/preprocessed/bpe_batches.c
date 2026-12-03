@@ -17,10 +17,10 @@ void bpe_chunk_result_free(BpeChunkResult *res) {
     free(res);
 }
 
-BpeChunkResult *bpe_encode_chunk(
+BpeChunkResult *bpe_encode_chunk_flags(
     const BpeModel *m, BpeWorkerCache *cache,
     const uint8_t *data, const void *offsets_ptr, int32_t is_large_offsets,
-    int64_t arr_offset, int32_t num_docs, int32_t eos_id, int32_t cap
+    int64_t arr_offset, int32_t num_docs, int32_t eos_id, int32_t cap, int32_t flags
 ) {
     BpeChunkResult *res = (BpeChunkResult *)calloc(1, sizeof(BpeChunkResult));
     if (!res) return NULL;
@@ -46,7 +46,9 @@ BpeChunkResult *bpe_encode_chunk(
         int64_t b0 = is_large_offsets ? off64[arr_offset + d] : (int64_t)off32[arr_offset + d];
         int64_t b1 = is_large_offsets ? off64[arr_offset + d + 1] : (int64_t)off32[arr_offset + d + 1];
         const uint8_t *s = (b1 > b0) ? (data + b0) : NULL;
-        if (bpe_encode_one_doc(m, cache, s, b0, b1, d, 0, eos_id, cap, &ids, &fb, res->doc_offsets, &has_empty_doc) != 0) {
+        if (bpe_encode_one_doc_flags(
+                m, cache, s, b0, b1, d, 0, eos_id, cap, flags, &ids, &fb, res->doc_offsets, &has_empty_doc
+            ) != 0) {
             goto fail;
         }
     }
@@ -76,6 +78,14 @@ fail:
     free(res->doc_offsets);
     free(res);
     return NULL;
+}
+
+BpeChunkResult *bpe_encode_chunk(
+    const BpeModel *m, BpeWorkerCache *cache,
+    const uint8_t *data, const void *offsets_ptr, int32_t is_large_offsets,
+    int64_t arr_offset, int32_t num_docs, int32_t eos_id, int32_t cap
+) {
+    return bpe_encode_chunk_flags(m, cache, data, offsets_ptr, is_large_offsets, arr_offset, num_docs, eos_id, cap, 0);
 }
 
 void bpe_copy_result(const BpeChunkResult *res, int32_t *out_ids, int32_t *out_offsets) {
@@ -288,7 +298,9 @@ static void *batch_encode_worker(void *arg) {
                 b1 = (int64_t)o32[lidx + 1];
             }
             const uint8_t *s = (b1 > b0) ? (cd->data + b0) : NULL;
-            if (bpe_encode_one_doc(m, cache, s, b0, b1, d, ac, res->eos_id, res->cap, ids_p, &fb, doc_offs, &has_empty_doc) != 0) {
+            if (bpe_encode_one_doc_flags(
+                    m, cache, s, b0, b1, d, ac, res->eos_id, res->cap, 0, ids_p, &fb, doc_offs, &has_empty_doc
+                ) != 0) {
                 failed = 1;
                 break;
             }
@@ -500,7 +512,7 @@ static void *batch_finalize_worker(void *arg) {
 
         if (out_docs < 0) {
             free(spliced_ids); free(spliced_offs);
-            __atomic_store_n(&ctx->err, -1, __ATOMIC_RELEASE);
+            __atomic_store_n(&ctx->err, -2, __ATOMIC_RELEASE);
             break;
         }
 
@@ -542,7 +554,7 @@ int32_t bpe_finalize_batches_mt(BpeBatchesResult *res, const int32_t *fb_ids, co
         batch_finalize_worker(&ctx);
         for (int32_t w = 0; w < spawned; w++) pthread_join(tids[w], NULL);
     }
-    if (ctx.err != 0) return -1;
+    if (ctx.err != 0) return ctx.err;
 
     int64_t kept = 0;
     for (int32_t b = 0; b < res->num_batches; b++) kept += res->batches[b].kept_rows;

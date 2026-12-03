@@ -15,6 +15,7 @@ from transformers import PreTrainedTokenizerFast
 
 from halo.data.completion_spans import PADDED_SPAN_POLICY, mask_batch_to_completion_spans, resolve_span_bounds
 from halo.data.pipeline.coordinated_map import coordinated_pack, scratch_dataset_maps
+from halo.data.pipeline.rejected_rows import is_valid_example
 from halo.data.pipeline.text_rows import build_chat_row_processor, build_text_row_processor
 from halo.data.preprocessed.metadata import PreprocessingConfig, _PackingStrategy
 from halo.data.preprocessed.preparation import (
@@ -311,7 +312,7 @@ def test_fused_batched_chat_tokenization_matches_single_row_and_tensor_mask(bpe_
     expected_labels = []
     for conv in conversations:
         row = row_fn({"messages": conv})
-        if row["input_ids"] is None:
+        if not is_valid_example(row):
             continue
         ids = row["input_ids"]
         expected_ids.append(ids)

@@ -16,7 +16,9 @@ from halo.data.pipeline.text_rows import build_text_row_processor
 from halo.data.preprocessed.bpe_encoder import (
     _SUPPORTED_REGEX_MODES,
     DirectTextTokenizer,
+    _LazyRustBackend,
     build_native_bpe_encoder,
+    build_native_bpe_encoder_from_json,
     load_direct_text_tokenizer,
     pack_bfd_arrow_table,
     pack_bfd_list_array,
@@ -780,6 +782,131 @@ def test_full_unicode_nfc_safe_vs_unsafe_parity() -> None:
             ).to_pylist()
         ref = [tok.backend_tokenizer.encode(d, add_special_tokens=False).ids + [tok.eos_token_id] for d in docs]
         assert got == ref
+    finally:
+        enc.close()
+
+
+def test_native_fallback_resolves_nfc_and_simple_added_tokens_without_loading_rust() -> None:
+    """NFC-unsafe spans and simple leftmost-longest added tokens resolve natively without materializing Rust."""
+    # ByteLevel + NFC + overlapping added tokens (<|im|> vs <|im_end|>) to verify leftmost-longest matching.
+    rust_tok = _build_real_bpe_backend(_REGEX_BY_NAME["qwen3"], nfc=True)
+    rust_tok.add_special_tokens([AddedToken("<|im|>", special=True)])
+    raw_json = rust_tok.to_str().encode("utf-8")
+    built = build_native_bpe_encoder_from_json(raw_json, num_threads=2)
+    assert built is not None
+    enc, _ = built
+    lazy = _LazyRustBackend(raw_json)
+    eos_id = rust_tok.token_to_id("<|endoftext|>")
+    assert eos_id is not None
+    try:
+        docs = [
+            "NFC decomposed: caf\u0065\u0301 A\u030a \u1100\u1161.",
+            "Overlapping added: <|im_end|> vs <|im|> vs <|im_end|><|im|>!",
+            "Combined: caf\u0065\u0301<|im_end|>resume\u0301<|endoftext|>tail",
+            "<|im_end|>",
+            "e\u0301",
+        ]
+        arr = pa.array(docs, type=pa.string())
+        with enc.worker_cache() as cache:
+            got_arr = enc.encode_arrow_array(
+                arr, lazy, cache, eos_id=eos_id, append_eos=True, truncate=False, max_length=128
+            ).to_pylist()
+        got_tbl, kept = enc.encode_column_batches_mt(
+            arr,
+            lazy,
+            batch_size=2,
+            eos_id=eos_id,
+            append_eos=True,
+            truncate=False,
+            max_length=128,
+            packing_strategy=None,
+            include_attention_mask=False,
+            num_threads=2,
+        )
+        assert kept == len(docs)
+        ref = [rust_tok.encode(d, add_special_tokens=False).ids + [eos_id] for d in docs]
+        assert got_arr == ref
+        assert got_tbl.column("input_ids").to_pylist() == ref
+        # Critical invariant: Rust backend must never be materialized for NFC + simple added tokens.
+        assert lazy._backend is None
+    finally:
+        enc.close()
+
+    # SentencePiece-BPE mode (Gemma 4) with added tokens also resolves without materializing Rust.
+    sp_tok = _build_sentencepiece_bpe_backend(include_byte_merge=False)
+    sp_json = sp_tok.to_str().encode("utf-8")
+    sp_built = build_native_bpe_encoder_from_json(sp_json, num_threads=2)
+    assert sp_built is not None
+    sp_enc, _ = sp_built
+    sp_lazy = _LazyRustBackend(sp_json)
+    sp_eos = sp_tok.token_to_id("<eos>")
+    assert sp_eos is not None
+    try:
+        sp_docs = [
+            "hello <|tool> world",
+            "<|tool><eos> the and",
+            "prefix <|tool> 中文 🚀 suffix",
+        ]
+        sp_arr = pa.array(sp_docs, type=pa.string())
+        with sp_enc.worker_cache() as cache:
+            sp_got = sp_enc.encode_arrow_array(
+                sp_arr, sp_lazy, cache, eos_id=sp_eos, append_eos=True, truncate=False, max_length=128
+            ).to_pylist()
+        sp_ref = [sp_tok.encode(d, add_special_tokens=False).ids + [sp_eos] for d in sp_docs]
+        assert sp_got == sp_ref
+        assert sp_lazy._backend is None
+    finally:
+        sp_enc.close()
+
+
+def test_native_fallback_defers_complex_added_tokens_and_unhandled_codepoints_to_rust() -> None:
+    """lstrip/rstrip/single_word/normalized=True added tokens and U+017F route to Rust and match bit-for-bit."""
+    rust_tok = _build_real_bpe_backend(_REGEX_BY_NAME["o200k"], nfc=True)
+    rust_tok.add_tokens(
+        [
+            AddedToken("<ls>", lstrip=True, special=True),
+            AddedToken("<norm>", normalized=True, special=False),
+        ]
+    )
+    raw_json = rust_tok.to_str().encode("utf-8")
+    built = build_native_bpe_encoder_from_json(raw_json, num_threads=2)
+    assert built is not None
+    enc, _ = built
+    lazy = _LazyRustBackend(raw_json)
+    try:
+        # Pure NFC-decomposed text without any added token still avoids Rust even when lstrip tokens exist.
+        nfc_only = ["caf\u0065\u0301 and A\u030a"]
+        with enc.worker_cache() as cache:
+            got_nfc = enc.encode_arrow_array(
+                pa.array(nfc_only, type=pa.string()),
+                lazy,
+                cache,
+                eos_id=None,
+                append_eos=False,
+                truncate=False,
+                max_length=128,
+            ).to_pylist()
+        assert got_nfc == [rust_tok.encode(nfc_only[0], add_special_tokens=False).ids]
+        assert lazy._backend is None
+
+        # lstrip token, normalized=True token, and U+017F must defer to Rust and match bit-for-bit.
+        hard_docs = [
+            "prefix   <ls> suffix",
+            "before <norm> after",
+            "long s a'ſ and caf\u0065\u0301",
+        ]
+        with enc.worker_cache() as cache:
+            got_hard = enc.encode_arrow_array(
+                pa.array(hard_docs, type=pa.string()),
+                lazy,
+                cache,
+                eos_id=None,
+                append_eos=False,
+                truncate=False,
+                max_length=128,
+            ).to_pylist()
+        assert got_hard == [rust_tok.encode(d, add_special_tokens=False).ids for d in hard_docs]
+        assert lazy._backend is not None
     finally:
         enc.close()
 

@@ -1,285 +1,14 @@
 /*
- * Parallel RFC-8259 JSON parser and BPE model table builder (ByteLevel & SentencePiece-BPE)
- * constructing COW-shared vocab, merge, direct-lookup, and added-token tables across pthreads.
+ * Parallel BPE model table builder (ByteLevel & SentencePiece-BPE) constructing
+ * COW-shared vocab, merge, direct-lookup, and added-token tables across pthreads.
  */
-#include "bpe_types.h"
-#ifdef __SSE2__
-#include <emmintrin.h>
-#endif
-
-/* ---------------------- Minimal RFC-8259 JSON parser --------------------- */
+#include "bpe_tables.h"
 
 static inline void skip_ws(const uint8_t *s, size_t len, size_t *pos) {
     size_t i = *pos;
     while (i < len && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r')) i++;
     *pos = i;
 }
-
-static int hex_val(uint8_t c) {
-    if (c >= '0' && c <= '9') return (int)(c - '0');
-    if (c >= 'a' && c <= 'f') return (int)(c - 'a' + 10);
-    if (c >= 'A' && c <= 'F') return (int)(c - 'A' + 10);
-    return -1;
-}
-
-static int parse_hex4(const uint8_t *s, size_t len, size_t pos, uint32_t *out) {
-    if (pos + 4 > len) return -1;
-    uint32_t v = 0;
-    for (int i = 0; i < 4; i++) {
-        int d = hex_val(s[pos + (size_t)i]);
-        if (d < 0) return -1;
-        v = (v << 4) | (uint32_t)d;
-    }
-    *out = v;
-    return 0;
-}
-
-static size_t encode_utf8(uint32_t cp, uint8_t *dst) {
-    if (cp <= 0x7Fu) {
-        dst[0] = (uint8_t)cp;
-        return 1;
-    }
-    if (cp <= 0x7FFu) {
-        dst[0] = (uint8_t)(0xC0u | (cp >> 6));
-        dst[1] = (uint8_t)(0x80u | (cp & 0x3Fu));
-        return 2;
-    }
-    if (cp <= 0xFFFFu) {
-        dst[0] = (uint8_t)(0xE0u | (cp >> 12));
-        dst[1] = (uint8_t)(0x80u | ((cp >> 6) & 0x3Fu));
-        dst[2] = (uint8_t)(0x80u | (cp & 0x3Fu));
-        return 3;
-    }
-    dst[0] = (uint8_t)(0xF0u | (cp >> 18));
-    dst[1] = (uint8_t)(0x80u | ((cp >> 12) & 0x3Fu));
-    dst[2] = (uint8_t)(0x80u | ((cp >> 6) & 0x3Fu));
-    dst[3] = (uint8_t)(0x80u | (cp & 0x3Fu));
-    return 4;
-}
-
-typedef struct {
-    uint8_t *buf;
-    size_t   len;
-    size_t   cap;
-} ByteBuf;
-
-static int bytebuf_reserve(ByteBuf *b, size_t extra) {
-    if (b->len + extra <= b->cap) return 0;
-    size_t ncap = b->cap ? b->cap * 2 : 1024;
-    while (ncap < b->len + extra) ncap *= 2;
-    uint8_t *nb = (uint8_t *)realloc(b->buf, ncap);
-    if (!nb) return -1;
-    b->buf = nb;
-    b->cap = ncap;
-    return 0;
-}
-
-static int parse_json_string(const uint8_t *s, size_t len, size_t *pos, ByteBuf *out) {
-    size_t i = *pos;
-    if (i >= len || s[i] != '"') return -1;
-    i++;
-    while (i < len) {
-        uint8_t c = s[i];
-        if (c == '"') { *pos = i + 1; return 0; }
-        if (c != '\\') {
-            size_t run = i;
-            while (run < len && s[run] != '"' && s[run] != '\\') run++;
-            size_t n = run - i;
-            if (bytebuf_reserve(out, n) != 0) return -1;
-            memcpy(out->buf + out->len, s + i, n);
-            out->len += n;
-            i = run;
-            continue;
-        }
-        i++;
-        if (i >= len) return -1;
-        uint8_t esc = s[i++];
-        if (bytebuf_reserve(out, 4) != 0) return -1;
-        switch (esc) {
-            case '"':  out->buf[out->len++] = '"';  break;
-            case '\\': out->buf[out->len++] = '\\'; break;
-            case '/':  out->buf[out->len++] = '/';  break;
-            case 'b':  out->buf[out->len++] = '\b'; break;
-            case 'f':  out->buf[out->len++] = '\f'; break;
-            case 'n':  out->buf[out->len++] = '\n'; break;
-            case 'r':  out->buf[out->len++] = '\r'; break;
-            case 't':  out->buf[out->len++] = '\t'; break;
-            case 'u': {
-                uint32_t cp = 0;
-                if (parse_hex4(s, len, i, &cp) != 0) return -1;
-                i += 4;
-                if (cp >= 0xD800u && cp <= 0xDBFFu && i + 6 <= len && s[i] == '\\' && s[i + 1] == 'u') {
-                    uint32_t lo = 0;
-                    if (parse_hex4(s, len, i + 2, &lo) == 0 && lo >= 0xDC00u && lo <= 0xDFFFu) {
-                        cp = 0x10000u + (((cp - 0xD800u) << 10) | (lo - 0xDC00u));
-                        i += 6;
-                    }
-                }
-                out->len += encode_utf8(cp, out->buf + out->len);
-                break;
-            }
-            default: return -1;
-        }
-    }
-    return -1;
-}
-
-static int parse_json_string_view(
-    const uint8_t *s, size_t len, size_t *pos, const uint8_t **out_ptr, size_t *out_len, ByteBuf *scratch
-) {
-    size_t i = *pos;
-    if (i >= len || s[i] != '"') return -1;
-    size_t start = i + 1;
-    size_t p = start;
-    while (p < len) {
-        uint8_t c = s[p];
-        if (c == '"') {
-            *out_ptr = s + start;
-            *out_len = p - start;
-            *pos = p + 1;
-            return 0;
-        }
-        if (c == '\\') {
-            scratch->len = 0;
-            if (parse_json_string(s, len, pos, scratch) != 0) return -1;
-            *out_ptr = scratch->buf;
-            *out_len = scratch->len;
-            return 0;
-        }
-        p++;
-    }
-    return -1;
-}
-
-static int skip_json_string(const uint8_t *s, size_t len, size_t *pos) {
-    size_t i = *pos;
-    if (i >= len || s[i] != '"') return -1;
-    i++;
-#ifdef __SSE2__
-    const __m128i v_quote = _mm_set1_epi8('"');
-    const __m128i v_slash = _mm_set1_epi8('\\');
-#endif
-    while (i < len) {
-#ifdef __SSE2__
-        while (i + 16 <= len) {
-            __m128i v = _mm_loadu_si128((const __m128i *)(s + i));
-            int mask = _mm_movemask_epi8(_mm_or_si128(_mm_cmpeq_epi8(v, v_quote), _mm_cmpeq_epi8(v, v_slash)));
-            if (mask != 0) {
-                i += (size_t)__builtin_ctz((unsigned)mask);
-                break;
-            }
-            i += 16;
-        }
-        if (i >= len) break;
-#endif
-        uint8_t c = s[i++];
-        if (c == '"') { *pos = i; return 0; }
-        if (c == '\\') { if (i >= len) return -1; i++; }
-    }
-    return -1;
-}
-
-static int skip_json_value(const uint8_t *s, size_t len, size_t *pos) {
-    skip_ws(s, len, pos);
-    size_t i = *pos;
-    if (i >= len) return -1;
-    uint8_t c = s[i];
-    if (c == '"') return skip_json_string(s, len, pos);
-    if (c == '{' || c == '[') {
-        int depth = 1;
-        i++;
-        while (i < len && depth > 0) {
-            uint8_t ch = s[i];
-            if (ch == '"') {
-                *pos = i;
-                if (skip_json_string(s, len, pos) != 0) return -1;
-                i = *pos;
-                continue;
-            }
-            if (ch == '{' || ch == '[') depth++;
-            else if (ch == '}' || ch == ']') depth--;
-            i++;
-        }
-        if (depth != 0) return -1;
-        *pos = i;
-        return 0;
-    }
-    while (i < len) {
-        uint8_t ch = s[i];
-        if (ch == ',' || ch == '}' || ch == ']' || ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r') break;
-        i++;
-    }
-    if (i == *pos) return -1;
-    *pos = i;
-    return 0;
-}
-
-static int parse_json_int32(const uint8_t *s, size_t len, size_t *pos, int32_t *out) {
-    skip_ws(s, len, pos);
-    size_t i = *pos;
-    if (i >= len) return -1;
-    int neg = 0;
-    if (s[i] == '-') { neg = 1; i++; }
-    if (i >= len || s[i] < '0' || s[i] > '9') return -1;
-    int64_t v = 0;
-    while (i < len && s[i] >= '0' && s[i] <= '9') {
-        v = v * 10 + (int64_t)(s[i] - '0');
-        if (v > INT32_MAX) return -1;
-        i++;
-    }
-    *pos = i;
-    *out = neg ? (int32_t)(-v) : (int32_t)v;
-    return 0;
-}
-
-static int find_object_field(
-    const uint8_t *s, size_t start, size_t end, const char *target, size_t *val_start, size_t *val_end
-) {
-    size_t pos = start;
-    skip_ws(s, end, &pos);
-    if (pos >= end || s[pos] != '{') return -1;
-    pos++;
-    size_t tlen = strlen(target);
-    ByteBuf key = {0};
-    int rc = -1;
-    while (pos < end) {
-        skip_ws(s, end, &pos);
-        if (pos < end && s[pos] == '}') break;
-        key.len = 0;
-        if (parse_json_string(s, end, &pos, &key) != 0) break;
-        skip_ws(s, end, &pos);
-        if (pos >= end || s[pos] != ':') break;
-        pos++;
-        skip_ws(s, end, &pos);
-        size_t vs = pos;
-        if (skip_json_value(s, end, &pos) != 0) break;
-        size_t ve = pos;
-        if (key.len == tlen && memcmp(key.buf, target, tlen) == 0) {
-            *val_start = vs;
-            *val_end = ve;
-            rc = 0;
-            break;
-        }
-        skip_ws(s, end, &pos);
-        if (pos < end && s[pos] == ',') pos++;
-        else break;
-    }
-    free(key.buf);
-    return rc;
-}
-
-int bpe_locate_model_fields(
-    const uint8_t *json, size_t json_len,
-    size_t *vocab_start, size_t *vocab_end, size_t *merges_start, size_t *merges_end
-) {
-    size_t ms = 0, me = 0;
-    if (find_object_field(json, 0, json_len, "model", &ms, &me) != 0) return -1;
-    if (find_object_field(json, ms, me, "vocab", vocab_start, vocab_end) != 0) return -2;
-    if (find_object_field(json, ms, me, "merges", merges_start, merges_end) != 0) return -3;
-    return 0;
-}
-
-/* ---------------------- Vocab maps & ByteLevel bijection ----------------- */
 
 static uint32_t next_pow2_u32(size_t n) {
     uint32_t p = 64u;
@@ -293,29 +22,6 @@ static uint32_t log2_pow2_u32(uint32_t p) {
     return s;
 }
 
-static int vocab_seg_insert(
-    VocabSlot *slots, uint32_t seg_mask, uint32_t seg_shift, uint32_t seg_and,
-    const uint8_t *arena, uint32_t off, uint32_t len, int32_t id, uint64_t h
-) {
-    uint32_t base = ((uint32_t)(h >> 60) & seg_and) << seg_shift;
-    uint32_t pos = (uint32_t)h & seg_mask;
-    for (;;) {
-        VocabSlot *sl = &slots[base + pos];
-        if (sl->hash == 0) {
-            sl->hash = h;
-            sl->off = off;
-            sl->len = len;
-            sl->id = id;
-            return 1;
-        }
-        if (sl->hash == h && sl->len == len && memcmp(arena + sl->off, arena + off, len) == 0) {
-            sl->id = id;
-            return 0;
-        }
-        pos = (pos + 1u) & seg_mask;
-    }
-}
-
 static void init_bytelevel_tables(uint16_t byte_to_cp[256], int16_t cp_to_byte[324]) {
     for (int i = 0; i < 324; i++) cp_to_byte[i] = -1;
     uint16_t extra = 256;
@@ -326,37 +32,6 @@ static void init_bytelevel_tables(uint16_t byte_to_cp[256], int16_t cp_to_byte[3
         byte_to_cp[b] = cp;
         cp_to_byte[cp] = (int16_t)b;
     }
-}
-
-static int decode_bytelevel_bytes(
-    const int16_t cp_to_byte[324], const uint8_t *src, size_t src_len, uint8_t *dst, size_t dst_cap
-) {
-    size_t i = 0, out = 0;
-    while (i < src_len) {
-        if (out >= dst_cap) return -1;
-        uint32_t cp;
-        uint8_t c = src[i];
-        if (c < 0x80u) {
-            cp = c;
-            i++;
-        } else if ((c & 0xE0u) == 0xC0u && i + 1 < src_len && (src[i + 1] & 0xC0u) == 0x80u) {
-            cp = ((uint32_t)(c & 0x1Fu) << 6) | (uint32_t)(src[i + 1] & 0x3Fu);
-            i += 2;
-        } else {
-            return -1;
-        }
-        if (cp >= 324u || cp_to_byte[cp] < 0) return -1;
-        dst[out++] = (uint8_t)cp_to_byte[cp];
-    }
-    return (int)out;
-}
-
-static inline int is_sp_byte_token(const uint8_t *p, size_t len) {
-    if (len != 6u || p[0] != '<' || p[1] != '0' || p[2] != 'x' || p[5] != '>') return 0;
-    uint8_t h0 = p[3], h1 = p[4];
-    int ok0 = (h0 >= '0' && h0 <= '9') || (h0 >= 'A' && h0 <= 'F');
-    int ok1 = (h1 >= '0' && h1 <= '9') || (h1 >= 'A' && h1 <= 'F');
-    return ok0 && ok1;
 }
 
 static void sp_cp_insert(SpCpSlot *slots, uint32_t mask, uint32_t cp, int32_t id) {
@@ -387,454 +62,6 @@ void bpe_model_free(BpeModel *m) {
 
 int32_t bpe_model_vocab_size(const BpeModel *m) {
     return m ? m->vocab_size : 0;
-}
-
-typedef struct {
-    uint32_t off;
-    uint32_t len;
-    int32_t  id;
-    uint64_t hash;
-} RawVocabRec;
-
-typedef struct {
-    uint64_t key;
-    uint32_t rank;
-    int32_t  merged;
-} MergeRec;
-
-static inline int is_unescaped_quote(const uint8_t *s, size_t p) {
-    if (s[p] != '"') return 0;
-    size_t bs = 0;
-    while (p > bs && s[p - 1 - bs] == '\\') bs++;
-    return (bs & 1u) == 0u;
-}
-
-typedef struct {
-    const uint8_t *buf;
-    size_t         start;
-    size_t         end;
-    size_t         quotes;
-} QuoteCountTask;
-
-static void *quote_count_worker(void *arg) {
-    QuoteCountTask *t = (QuoteCountTask *)arg;
-    const uint8_t *s = t->buf;
-    size_t q = 0;
-    for (size_t i = t->start; i < t->end; i++) {
-        if (s[i] == '"' && is_unescaped_quote(s, i)) q++;
-    }
-    t->quotes = q;
-    return NULL;
-}
-
-static int split_json_entries(
-    const uint8_t *s, size_t inner_start, size_t inner_end, uint8_t entry_marker,
-    int32_t max_t, size_t *out_cuts
-) {
-    int32_t T = max_t;
-    if (T < 1) T = 1;
-    if (T > 16) T = 16;
-    size_t span = inner_end - inner_start;
-    if (T == 1 || span < 65536u) {
-        out_cuts[0] = inner_start;
-        out_cuts[1] = inner_end;
-        return 1;
-    }
-
-    QuoteCountTask qtasks[16];
-    pthread_t qtids[16];
-    for (int32_t t = 0; t < T; t++) {
-        qtasks[t].buf = s;
-        qtasks[t].start = inner_start + (span * (size_t)t) / (size_t)T;
-        qtasks[t].end = inner_start + (span * (size_t)(t + 1)) / (size_t)T;
-        qtasks[t].quotes = 0;
-    }
-    int32_t spawned = 0;
-    for (int32_t t = 1; t < T; t++) {
-        if (pthread_create(&qtids[spawned], NULL, quote_count_worker, &qtasks[t]) == 0) spawned++;
-        else quote_count_worker(&qtasks[t]);
-    }
-    quote_count_worker(&qtasks[0]);
-    for (int32_t i = 0; i < spawned; i++) pthread_join(qtids[i], NULL);
-
-    int in_str[16];
-    in_str[0] = 0;
-    for (int32_t t = 1; t < T; t++) in_str[t] = in_str[t - 1] ^ (int)(qtasks[t - 1].quotes & 1u);
-
-    size_t synced[17];
-    synced[0] = inner_start;
-    int32_t n_slices = 1;
-    for (int32_t t = 1; t < T; t++) {
-        size_t p = qtasks[t].start;
-        int ins = in_str[t];
-        while (p < inner_end) {
-            if (!ins && s[p] == entry_marker) break;
-            if (s[p] == '"' && is_unescaped_quote(s, p)) ins ^= 1;
-            p++;
-        }
-        if (p < inner_end && p > synced[n_slices - 1]) synced[n_slices++] = p;
-    }
-    synced[n_slices] = inner_end;
-    for (int32_t i = 0; i <= n_slices; i++) out_cuts[i] = synced[i];
-    return n_slices;
-}
-
-typedef struct {
-    const uint8_t *json;
-    size_t         start;
-    size_t         end;
-    ByteBuf        arena;
-    RawVocabRec   *recs;
-    size_t         count;
-    size_t         cap;
-    size_t         seg_counts[16];
-    uint32_t       arena_base;
-    int            err;
-} VocabSliceTask;
-
-static void *vocab_parse_worker(void *arg) {
-    VocabSliceTask *t = (VocabSliceTask *)arg;
-    const uint8_t *s = t->json;
-    size_t pos = t->start;
-    size_t end = t->end;
-    t->cap = (end - pos) / 12 + 256;
-    t->recs = (RawVocabRec *)malloc(t->cap * sizeof(RawVocabRec));
-    if (!t->recs || bytebuf_reserve(&t->arena, (end - pos) / 2 + 256) != 0) {
-        t->err = -1;
-        return NULL;
-    }
-    while (pos < end) {
-        skip_ws(s, end, &pos);
-        if (pos >= end || s[pos] == '}') break;
-        size_t koff = t->arena.len;
-        if (parse_json_string(s, end, &pos, &t->arena) != 0) { t->err = -1; return NULL; }
-        size_t klen = t->arena.len - koff;
-        skip_ws(s, end, &pos);
-        if (pos >= end || s[pos] != ':') { t->err = -1; return NULL; }
-        pos++;
-        int32_t tid = 0;
-        if (parse_json_int32(s, end, &pos, &tid) != 0 || tid < 0) { t->err = -1; return NULL; }
-        if (t->count == t->cap) {
-            size_t ncap = t->cap * 2;
-            RawVocabRec *nr = (RawVocabRec *)realloc(t->recs, ncap * sizeof(RawVocabRec));
-            if (!nr) { t->err = -1; return NULL; }
-            t->recs = nr;
-            t->cap = ncap;
-        }
-        uint64_t h = hash_bytes(t->arena.buf + koff, klen);
-        t->recs[t->count].off = (uint32_t)koff;
-        t->recs[t->count].len = (uint32_t)klen;
-        t->recs[t->count].id = tid;
-        t->recs[t->count].hash = h;
-        t->count++;
-        t->seg_counts[(uint32_t)(h >> 60)]++;
-
-        skip_ws(s, end, &pos);
-        if (pos < end && s[pos] == ',') pos++;
-        else if (pos < end && s[pos] == '}') break;
-        else if (pos < end) { t->err = -1; return NULL; }
-    }
-    return NULL;
-}
-
-typedef struct {
-    VocabSlot      *v_map;
-    uint32_t        seg_mask;
-    uint32_t        seg_shift;
-    uint32_t        seg_and;
-    const uint8_t  *arena;
-    VocabSliceTask *slices;
-    int32_t         num_slices;
-    uint32_t        seg_id;
-    size_t          unique_inserted;
-} VocabInsertTask;
-
-static void *vocab_insert_worker(void *arg) {
-    VocabInsertTask *t = (VocabInsertTask *)arg;
-    uint32_t seg = t->seg_id;
-    size_t uniq = 0;
-    for (int32_t s = 0; s < t->num_slices; s++) {
-        VocabSliceTask *sl = &t->slices[s];
-        uint32_t base_off = sl->arena_base;
-        for (size_t i = 0; i < sl->count; i++) {
-            uint64_t h = sl->recs[i].hash;
-            if (((uint32_t)(h >> 60) & t->seg_and) != seg) continue;
-            uniq += (size_t)vocab_seg_insert(
-                t->v_map, t->seg_mask, t->seg_shift, t->seg_and,
-                t->arena, base_off + sl->recs[i].off, sl->recs[i].len, sl->recs[i].id, h
-            );
-        }
-    }
-    t->unique_inserted = uniq;
-    return NULL;
-}
-
-typedef struct {
-    const uint8_t     *v_arena;
-    const VocabSliceTask *v_slice;
-    const int16_t     *cp_to_byte;
-    ByteBuf            arena;
-    RawVocabRec       *recs;
-    size_t             count;
-    size_t             seg_counts[16];
-    uint32_t           arena_base;
-    int                err;
-} DirectDecodeTask;
-
-static void *direct_decode_worker(void *arg) {
-    DirectDecodeTask *t = (DirectDecodeTask *)arg;
-    const VocabSliceTask *vs = t->v_slice;
-    uint32_t base_off = vs->arena_base;
-    t->recs = (RawVocabRec *)malloc((vs->count ? vs->count : 1u) * sizeof(RawVocabRec));
-    ByteBuf dec_buf = {0};
-    if (!t->recs || bytebuf_reserve(&t->arena, vs->count * 6u + 256u) != 0 || bytebuf_reserve(&dec_buf, 1024u) != 0) {
-        free(dec_buf.buf);
-        t->err = -1;
-        return NULL;
-    }
-    size_t d_count = 0;
-    for (size_t i = 0; i < vs->count; i++) {
-        uint32_t rlen = vs->recs[i].len;
-        if (rlen == 0) continue;
-        if (rlen > dec_buf.cap && bytebuf_reserve(&dec_buf, rlen - dec_buf.len) != 0) {
-            free(dec_buf.buf);
-            t->err = -1;
-            return NULL;
-        }
-        int dlen = decode_bytelevel_bytes(
-            t->cp_to_byte, t->v_arena + base_off + vs->recs[i].off, rlen, dec_buf.buf, dec_buf.cap
-        );
-        if (dlen > 0) {
-            size_t doff = t->arena.len;
-            if (bytebuf_reserve(&t->arena, (size_t)dlen) != 0) {
-                free(dec_buf.buf);
-                t->err = -1;
-                return NULL;
-            }
-            memcpy(t->arena.buf + doff, dec_buf.buf, (size_t)dlen);
-            t->arena.len += (size_t)dlen;
-            uint64_t h = hash_bytes(dec_buf.buf, (size_t)dlen);
-            t->recs[d_count].off = (uint32_t)doff;
-            t->recs[d_count].len = (uint32_t)dlen;
-            t->recs[d_count].id = vs->recs[i].id;
-            t->recs[d_count].hash = h;
-            d_count++;
-            t->seg_counts[(uint32_t)(h >> 60)]++;
-        }
-    }
-    free(dec_buf.buf);
-    t->count = d_count;
-    return NULL;
-}
-
-typedef struct {
-    VocabSlot        *v_map;
-    uint32_t          seg_mask;
-    uint32_t          seg_shift;
-    uint32_t          seg_and;
-    const uint8_t    *arena;
-    DirectDecodeTask *slices;
-    int32_t           num_slices;
-    uint32_t          seg_id;
-} DirectInsertTask;
-
-static void *direct_insert_worker(void *arg) {
-    DirectInsertTask *t = (DirectInsertTask *)arg;
-    uint32_t seg = t->seg_id;
-    for (int32_t s = 0; s < t->num_slices; s++) {
-        DirectDecodeTask *sl = &t->slices[s];
-        uint32_t base_off = sl->arena_base;
-        for (size_t i = 0; i < sl->count; i++) {
-            uint64_t h = sl->recs[i].hash;
-            if (((uint32_t)(h >> 60) & t->seg_and) != seg) continue;
-            vocab_seg_insert(
-                t->v_map, t->seg_mask, t->seg_shift, t->seg_and,
-                t->arena, base_off + sl->recs[i].off, sl->recs[i].len, sl->recs[i].id, h
-            );
-        }
-    }
-    return NULL;
-}
-
-typedef struct {
-    const uint8_t   *json;
-    size_t           start;
-    size_t           end;
-    const VocabSlot *v_map;
-    uint32_t         v_seg_mask;
-    uint32_t         v_seg_shift;
-    uint32_t         v_seg_and;
-    const uint8_t   *v_arena;
-    int32_t          is_sp_mode;
-    uint8_t          sp_u_left[256];
-    uint64_t         sp_cross[128][2];
-    MergeRec        *recs;
-    size_t           count;
-    size_t           cap;
-    uint32_t         entries_total;
-    size_t           seg_counts[16];
-    uint32_t         rank_base;
-    int              err;
-} MergeSliceTask;
-
-static void *merge_parse_worker(void *arg) {
-    MergeSliceTask *t = (MergeSliceTask *)arg;
-    const uint8_t *s = t->json;
-    size_t pos = t->start;
-    size_t end = t->end;
-    t->cap = (end - pos) / 10 + 256;
-    t->recs = (MergeRec *)malloc(t->cap * sizeof(MergeRec));
-    if (!t->recs) { t->err = -1; return NULL; }
-    ByteBuf sc1 = {0}, sc2 = {0}, combined = {0};
-    uint32_t local_rank = 0;
-
-    while (pos < end) {
-        skip_ws(s, end, &pos);
-        if (pos >= end || s[pos] == ']') break;
-        const uint8_t *p1 = NULL, *p2 = NULL;
-        size_t l1 = 0, l2 = 0;
-        if (s[pos] == '[') {
-            pos++;
-            skip_ws(s, end, &pos);
-            if (parse_json_string_view(s, end, &pos, &p1, &l1, &sc1) != 0) { t->err = -1; break; }
-            skip_ws(s, end, &pos);
-            if (pos >= end || s[pos] != ',') { t->err = -1; break; }
-            pos++;
-            skip_ws(s, end, &pos);
-            if (parse_json_string_view(s, end, &pos, &p2, &l2, &sc2) != 0) { t->err = -1; break; }
-            skip_ws(s, end, &pos);
-            if (pos >= end || s[pos] != ']') { t->err = -1; break; }
-            pos++;
-        } else if (s[pos] == '"') {
-            const uint8_t *p_all = NULL;
-            size_t l_all = 0;
-            if (parse_json_string_view(s, end, &pos, &p_all, &l_all, &sc1) != 0) { t->err = -1; break; }
-            const uint8_t *sp = (const uint8_t *)memchr(p_all, ' ', l_all);
-            if (!sp) { t->err = -1; break; }
-            p1 = p_all;
-            l1 = (size_t)(sp - p_all);
-            p2 = sp + 1;
-            l2 = l_all - l1 - 1;
-        } else {
-            t->err = -1;
-            break;
-        }
-
-        int32_t id1 = -1, id2 = -1, id12 = -1;
-        if (vocab_seg_lookup(t->v_map, t->v_seg_mask, t->v_seg_shift, t->v_seg_and, t->v_arena, p1, l1, &id1) &&
-            vocab_seg_lookup(t->v_map, t->v_seg_mask, t->v_seg_shift, t->v_seg_and, t->v_arena, p2, l2, &id2)) {
-            uint8_t stack_comb[256];
-            uint8_t *cbuf = stack_comb;
-            if (l1 + l2 > sizeof(stack_comb)) {
-                combined.len = 0;
-                if (bytebuf_reserve(&combined, l1 + l2) != 0) { t->err = -1; break; }
-                cbuf = combined.buf;
-            }
-            memcpy(cbuf, p1, l1);
-            memcpy(cbuf + l1, p2, l2);
-            if (vocab_seg_lookup(
-                    t->v_map, t->v_seg_mask, t->v_seg_shift, t->v_seg_and, t->v_arena, cbuf, l1 + l2, &id12
-                )) {
-                if (t->is_sp_mode) {
-                    if (is_sp_byte_token(p1, l1) || is_sp_byte_token(p2, l2)) {
-                        t->err = -2;
-                        break;
-                    }
-                    int p2_is_u = (l2 >= 3u && p2[0] == 0xE2u && p2[1] == 0x96u && p2[2] == 0x81u);
-                    if (l1 >= 1u && p2_is_u) {
-                        t->sp_u_left[p1[l1 - 1u]] = 1u;
-                    }
-                    int a_idx = -1, b_idx = -1;
-                    if (l1 >= 1u && p1[l1 - 1u] < 0x80u && p1[l1 - 1u] != ' ') {
-                        a_idx = (int)p1[l1 - 1u];
-                    } else if (l1 >= 3u && p1[l1 - 3u] == 0xE2u && p1[l1 - 2u] == 0x96u && p1[l1 - 1u] == 0x81u) {
-                        a_idx = ' ';
-                    }
-                    if (l2 >= 1u && p2[0] < 0x80u && p2[0] != ' ') {
-                        b_idx = (int)p2[0];
-                    } else if (p2_is_u) {
-                        b_idx = ' ';
-                    }
-                    if (a_idx >= 0 && b_idx >= 0) {
-                        t->sp_cross[a_idx][b_idx >> 6] |= (1ULL << (b_idx & 63));
-                    }
-                }
-                if (t->count == t->cap) {
-                    size_t ncap = t->cap * 2;
-                    MergeRec *nm = (MergeRec *)realloc(t->recs, ncap * sizeof(MergeRec));
-                    if (!nm) { t->err = -1; break; }
-                    t->recs = nm;
-                    t->cap = ncap;
-                }
-                uint64_t k = ((uint64_t)(uint32_t)id1 << 32) | (uint32_t)id2;
-                t->recs[t->count].key = k;
-                t->recs[t->count].rank = local_rank;
-                t->recs[t->count].merged = id12;
-                t->count++;
-                t->seg_counts[(uint32_t)(hash_u64(k) >> 60)]++;
-            }
-        }
-        local_rank++;
-
-        skip_ws(s, end, &pos);
-        if (pos < end && s[pos] == ',') pos++;
-        else if (pos < end && s[pos] == ']') break;
-        else if (pos < end) { t->err = -1; break; }
-    }
-
-    t->entries_total = local_rank;
-    free(sc1.buf);
-    free(sc2.buf);
-    free(combined.buf);
-    return NULL;
-}
-
-typedef struct {
-    MergeSlot      *merges;
-    uint32_t        seg_mask;
-    uint32_t        seg_shift;
-    uint32_t        seg_and;
-    MergeSliceTask *slices;
-    int32_t         num_slices;
-    uint32_t        seg_id;
-} MergeInsertTask;
-
-static void *merge_insert_worker(void *arg) {
-    MergeInsertTask *t = (MergeInsertTask *)arg;
-    uint32_t seg = t->seg_id;
-    uint32_t seg_sz = t->seg_mask + 1u;
-    uint32_t base = seg << t->seg_shift;
-    for (uint32_t i = 0; i < seg_sz; i++) t->merges[base + i].key = MERGE_EMPTY_KEY;
-
-    for (int32_t s = 0; s < t->num_slices; s++) {
-        MergeSliceTask *sl = &t->slices[s];
-        uint32_t rbase = sl->rank_base;
-        for (size_t i = 0; i < sl->count; i++) {
-            uint64_t k = sl->recs[i].key;
-            uint64_t h = hash_u64(k);
-            if (((uint32_t)(h >> 60) & t->seg_and) != seg) continue;
-            uint32_t pos = (uint32_t)h & t->seg_mask;
-            uint32_t rank = rbase + sl->recs[i].rank;
-            for (;;) {
-                MergeSlot *ms = &t->merges[base + pos];
-                if (ms->key == MERGE_EMPTY_KEY) {
-                    ms->key = k;
-                    ms->rank = rank;
-                    ms->merged = sl->recs[i].merged;
-                    break;
-                }
-                if (ms->key == k) {
-                    if (rank < ms->rank) {
-                        ms->rank = rank;
-                        ms->merged = sl->recs[i].merged;
-                    }
-                    break;
-                }
-                pos = (pos + 1u) & t->seg_mask;
-            }
-        }
-    }
-    return NULL;
 }
 
 BpeModel *bpe_model_create(
@@ -911,7 +138,7 @@ BpeModel *bpe_model_create(
     v_inner_end--;
 
     size_t v_cuts[17];
-    int32_t v_nslices = split_json_entries(vocab_json, v_inner_start, v_inner_end, '"', threads, v_cuts);
+    int32_t v_nslices = bpe_split_json_entries(vocab_json, v_inner_start, v_inner_end, '"', threads, v_cuts);
     VocabSliceTask vtasks[16];
     memset(vtasks, 0, sizeof(vtasks));
     pthread_t vtids[16];
@@ -922,10 +149,10 @@ BpeModel *bpe_model_create(
         vtasks[t].end = v_cuts[t + 1];
     }
     for (int32_t t = 1; t < v_nslices; t++) {
-        if (pthread_create(&vtids[v_spawned], NULL, vocab_parse_worker, &vtasks[t]) == 0) v_spawned++;
-        else vocab_parse_worker(&vtasks[t]);
+        if (pthread_create(&vtids[v_spawned], NULL, bpe_vocab_parse_worker, &vtasks[t]) == 0) v_spawned++;
+        else bpe_vocab_parse_worker(&vtasks[t]);
     }
-    vocab_parse_worker(&vtasks[0]);
+    bpe_vocab_parse_worker(&vtasks[0]);
     for (int32_t i = 0; i < v_spawned; i++) pthread_join(vtids[i], NULL);
 
     size_t v_total_arena = 0, v_count = 0;
@@ -991,16 +218,16 @@ BpeModel *bpe_model_create(
             itasks[s].unique_inserted = 0;
         }
         for (uint32_t s = 1; s < 16u; s++) {
-            if (pthread_create(&itids[isp], NULL, vocab_insert_worker, &itasks[s]) == 0) isp++;
-            else vocab_insert_worker(&itasks[s]);
+            if (pthread_create(&itids[isp], NULL, bpe_vocab_insert_worker, &itasks[s]) == 0) isp++;
+            else bpe_vocab_insert_worker(&itasks[s]);
         }
-        vocab_insert_worker(&itasks[0]);
+        bpe_vocab_insert_worker(&itasks[0]);
         for (int32_t i = 0; i < isp; i++) pthread_join(itids[i], NULL);
         for (uint32_t s = 0; s < 16u; s++) v_unique_count += itasks[s].unique_inserted;
     } else {
         for (int32_t t = 0; t < v_nslices; t++) {
             for (size_t i = 0; i < vtasks[t].count; i++) {
-                v_unique_count += (size_t)vocab_seg_insert(
+                v_unique_count += (size_t)bpe_vocab_seg_insert(
                     v_map, v_seg_mask, v_seg_shift, v_seg_and, v_arena_buf,
                     vtasks[t].arena_base + vtasks[t].recs[i].off, vtasks[t].recs[i].len,
                     vtasks[t].recs[i].id, vtasks[t].recs[i].hash
@@ -1084,7 +311,7 @@ BpeModel *bpe_model_create(
         init_bytelevel_tables(byte_to_cp, cp_to_byte);
         for (int b = 0; b < 256; b++) {
             uint8_t enc[4];
-            size_t elen = encode_utf8(byte_to_cp[b], enc);
+            size_t elen = bpe_encode_utf8(byte_to_cp[b], enc);
             int32_t tid = -1;
             if (!vocab_seg_lookup(v_map, v_seg_mask, v_seg_shift, v_seg_and, v_arena_buf, enc, elen, &tid)) {
                 goto fail_all;
@@ -1102,10 +329,10 @@ BpeModel *bpe_model_create(
                 dtasks[t].cp_to_byte = cp_to_byte;
             }
             for (int32_t t = 1; t < v_nslices; t++) {
-                if (pthread_create(&dtids[dsp], NULL, direct_decode_worker, &dtasks[t]) == 0) dsp++;
-                else direct_decode_worker(&dtasks[t]);
+                if (pthread_create(&dtids[dsp], NULL, bpe_direct_decode_worker, &dtasks[t]) == 0) dsp++;
+                else bpe_direct_decode_worker(&dtasks[t]);
             }
-            direct_decode_worker(&dtasks[0]);
+            bpe_direct_decode_worker(&dtasks[0]);
             for (int32_t i = 0; i < dsp; i++) pthread_join(dtids[i], NULL);
 
             size_t d_total_arena = 0, d_count = 0;
@@ -1170,10 +397,10 @@ BpeModel *bpe_model_create(
                     ditasks[s].seg_id = s;
                 }
                 for (uint32_t s = 1; s < 16u; s++) {
-                    if (pthread_create(&ditids[disp], NULL, direct_insert_worker, &ditasks[s]) == 0) disp++;
-                    else direct_insert_worker(&ditasks[s]);
+                    if (pthread_create(&ditids[disp], NULL, bpe_direct_insert_worker, &ditasks[s]) == 0) disp++;
+                    else bpe_direct_insert_worker(&ditasks[s]);
                 }
-                direct_insert_worker(&ditasks[0]);
+                bpe_direct_insert_worker(&ditasks[0]);
                 for (int32_t i = 0; i < disp; i++) pthread_join(ditids[i], NULL);
             } else {
                 uint32_t d_slots_n = next_pow2_u32(d_count * 2u + 64u);
@@ -1187,7 +414,7 @@ BpeModel *bpe_model_create(
                 m->direct_seg_and = 0u;
                 for (int32_t t = 0; t < v_nslices; t++) {
                     for (size_t i = 0; i < dtasks[t].count; i++) {
-                        vocab_seg_insert(
+                        bpe_vocab_seg_insert(
                             m->direct_vocab, m->direct_seg_mask, 0u, 0u, m->direct_arena,
                             dtasks[t].arena_base + dtasks[t].recs[i].off, dtasks[t].recs[i].len,
                             dtasks[t].recs[i].id, dtasks[t].recs[i].hash
@@ -1222,7 +449,7 @@ BpeModel *bpe_model_create(
     uint8_t m_marker = (m_first < m_inner_end && merges_json[m_first] == '[') ? '[' : '"';
 
     size_t m_cuts[17];
-    m_nslices = split_json_entries(merges_json, m_inner_start, m_inner_end, m_marker, threads, m_cuts);
+    m_nslices = bpe_split_json_entries(merges_json, m_inner_start, m_inner_end, m_marker, threads, m_cuts);
     pthread_t mtids[16];
     int32_t m_spawned = 0;
     for (int32_t t = 0; t < m_nslices; t++) {
@@ -1237,10 +464,10 @@ BpeModel *bpe_model_create(
         mtasks[t].is_sp_mode = is_sp_mode;
     }
     for (int32_t t = 1; t < m_nslices; t++) {
-        if (pthread_create(&mtids[m_spawned], NULL, merge_parse_worker, &mtasks[t]) == 0) m_spawned++;
-        else merge_parse_worker(&mtasks[t]);
+        if (pthread_create(&mtids[m_spawned], NULL, bpe_merge_parse_worker, &mtasks[t]) == 0) m_spawned++;
+        else bpe_merge_parse_worker(&mtasks[t]);
     }
-    merge_parse_worker(&mtasks[0]);
+    bpe_merge_parse_worker(&mtasks[0]);
     for (int32_t i = 0; i < m_spawned; i++) pthread_join(mtids[i], NULL);
 
     size_t m_count = 0;
@@ -1288,10 +515,10 @@ BpeModel *bpe_model_create(
             mitasks[s].seg_id = s;
         }
         for (uint32_t s = 1; s < 16u; s++) {
-            if (pthread_create(&mitids[misp], NULL, merge_insert_worker, &mitasks[s]) == 0) misp++;
-            else merge_insert_worker(&mitasks[s]);
+            if (pthread_create(&mitids[misp], NULL, bpe_merge_insert_worker, &mitasks[s]) == 0) misp++;
+            else bpe_merge_insert_worker(&mitasks[s]);
         }
-        merge_insert_worker(&mitasks[0]);
+        bpe_merge_insert_worker(&mitasks[0]);
         for (int32_t i = 0; i < misp; i++) pthread_join(mitids[i], NULL);
     } else {
         uint32_t m_slots_n = next_pow2_u32(m_count * 2u + 64u);
@@ -1301,7 +528,7 @@ BpeModel *bpe_model_create(
         m->merge_seg_shift = 0u;
         m->merge_seg_and = 0u;
         MergeInsertTask mitask = {m->merges, m->merge_seg_mask, 0u, 0u, mtasks, m_nslices, 0u};
-        merge_insert_worker(&mitask);
+        bpe_merge_insert_worker(&mitask);
     }
 
     for (int32_t t = 0; t < m_nslices; t++) free(mtasks[t].recs);

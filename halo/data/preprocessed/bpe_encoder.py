@@ -9,12 +9,16 @@ import json
 import logging
 import os
 import platform
+import re
 import shutil
 import subprocess
 import tempfile
 import threading
+import unicodedata
 import uuid
+from collections.abc import Iterable
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -28,12 +32,21 @@ logger = logging.getLogger(__name__)
 
 _C_DIR = Path(__file__).parent
 _C_UNITS: tuple[tuple[str, str], ...] = (
+    ("bpe_unicode.c", "-O0"),
+    ("bpe_json.c", "-O1"),
     ("bpe_model.c", "-O1"),
+    ("bpe_tables.c", "-O1"),
     ("bpe_encode.c", "-O1"),
+    ("bpe_encode_sp.c", "-O1"),
     ("bpe_batches.c", "-O1"),
     ("bpe_pack.c", "-O2"),
 )
-_H_FILES: tuple[str, ...] = ("bpe_types.h", "bpe_unicode_table.h")
+_H_FILES: tuple[str, ...] = ("bpe_types.h", "bpe_cache.h", "bpe_tables.h", "bpe_unicode_table.h")
+
+# Encoding flags (must stay aligned with BPE_FLAG_* defines in bpe_types.h).
+_BPE_FLAG_SKIP_NFC = 1
+_BPE_FLAG_SKIP_ADDED = 2
+_NATIVE_GAP_BATCH_SIZE = 2048
 
 # Regex mode codes (must stay aligned with BPE_REGEX_* defines in bpe_types.h).
 _REGEX_QWEN3 = 1
@@ -237,6 +250,20 @@ def _configure_signatures(lib: ctypes.CDLL) -> None:
         ctypes.c_int32,
     ]
     lib.bpe_encode_chunk.restype = ctypes.POINTER(_BpeChunkResult)
+
+    lib.bpe_encode_chunk_flags.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_int32,
+        ctypes.c_int64,
+        ctypes.c_int32,
+        ctypes.c_int32,
+        ctypes.c_int32,
+        ctypes.c_int32,
+    ]
+    lib.bpe_encode_chunk_flags.restype = ctypes.POINTER(_BpeChunkResult)
 
     lib.bpe_chunk_result_free.argtypes = [ctypes.POINTER(_BpeChunkResult)]
     lib.bpe_chunk_result_free.restype = None
@@ -500,13 +527,29 @@ def _detect_spec(meta: dict[str, Any]) -> tuple[int, bool, bool, list[bytes], in
     ignore_merges = bool(model.get("ignore_merges", False))
 
     added_bytes = []
+    extra_aliases: list[bytes] = []
+    seen_added: set[bytes] = set()
     for entry in meta.get("added_tokens") or ():
         content = entry.get("content") if isinstance(entry, dict) else None
         if not isinstance(content, str) or not content:
             return None
-        added_bytes.append(content.encode("utf-8"))
+        raw = content.encode("utf-8")
+        if raw not in seen_added:
+            seen_added.add(raw)
+            added_bytes.append(raw)
+        if has_nfc and entry.get("normalized"):
+            nfc_content = unicodedata.normalize("NFC", content)
+            # A space-spanning normalized=True token could straddle an is_safe_boundary split on decomposed input.
+            if " " in nfc_content:
+                return None
+            nfc_raw = nfc_content.encode("utf-8")
+            if nfc_raw not in seen_added:
+                seen_added.add(nfc_raw)
+                extra_aliases.append(nfc_raw)
+    num_vocab_added = len(added_bytes)
+    added_bytes.extend(extra_aliases)
 
-    return regex_mode, ignore_merges, has_nfc, added_bytes, len(added_bytes)
+    return regex_mode, ignore_merges, has_nfc, added_bytes, num_vocab_added
 
 
 def _strip_large_fields(raw_json: bytes, v0: int, v1: int, m0: int, m1: int) -> bytes:
@@ -541,19 +584,90 @@ def _encode_fallbacks(
     for encodings in encoded_batches:
         for encoding in encodings:
             all_ids.extend(encoding.ids)
+            if len(all_ids) > 0x7FFFFFFF:
+                raise OverflowError("Rust fallback output exceeded int32 offsets.")
             cursor += 1
             offsets[cursor] = len(all_ids)
     return np.asarray(all_ids, dtype=np.int32), offsets
 
 
+@dataclass(frozen=True)
+class _FallbackPlan:
+    """Precomputed NFC and added-token rules for resolving C99 fallback spans without Rust."""
+
+    has_nfc: bool
+    is_sp: bool
+    can_split_added: bool
+    non_norm_map: dict[str, int]
+    non_norm_re: re.Pattern[str] | None
+    norm_added_re: re.Pattern[str] | None
+    any_added_re: re.Pattern[str] | None
+
+
+def _compile_literal_union(tokens: Iterable[str]) -> re.Pattern[str] | None:
+    """Compile a leftmost-longest regex matching any non-empty literal string in ``tokens``."""
+    unique = sorted({tok for tok in tokens if tok}, key=lambda s: (-len(s), s))
+    if not unique:
+        return None
+    return re.compile("|".join(re.escape(tok) for tok in unique))
+
+
+def _build_fallback_plan(meta: dict[str, Any], *, regex_mode: int, has_nfc: bool) -> _FallbackPlan:
+    """Extract native NFC / added-token fallback resolution rules from parsed ``tokenizer.json`` metadata."""
+    is_sp = regex_mode == _REGEX_SP_REPLACE_SPACE
+    has_complex_flags = False
+    non_norm_map: dict[str, int] = {}
+    norm_patterns: set[str] = set()
+    all_patterns: set[str] = set()
+
+    for entry in meta.get("added_tokens") or ():
+        if not isinstance(entry, dict):
+            has_complex_flags = True
+            continue
+        content = entry.get("content")
+        tid = entry.get("id")
+        if not isinstance(content, str) or not content or not isinstance(tid, int) or isinstance(tid, bool):
+            has_complex_flags = True
+            continue
+        all_patterns.add(content)
+        if entry.get("lstrip") or entry.get("rstrip") or entry.get("single_word"):
+            has_complex_flags = True
+        if entry.get("normalized"):
+            norm_patterns.add(content)
+            if has_nfc:
+                norm_patterns.add(unicodedata.normalize("NFC", content))
+            if is_sp:
+                sp_alt = content.replace(" ", "\u2581")
+                norm_patterns.add(sp_alt)
+                all_patterns.add(sp_alt)
+                all_patterns.add(content.replace("\u2581", " "))
+        else:
+            existing = non_norm_map.get(content)
+            if existing is not None and existing != tid:
+                has_complex_flags = True
+            non_norm_map[content] = tid
+
+    can_split_added = not has_complex_flags
+    return _FallbackPlan(
+        has_nfc=has_nfc,
+        is_sp=is_sp,
+        can_split_added=can_split_added,
+        non_norm_map=non_norm_map,
+        non_norm_re=_compile_literal_union(non_norm_map) if can_split_added else None,
+        norm_added_re=_compile_literal_union(norm_patterns),
+        any_added_re=_compile_literal_union(all_patterns),
+    )
+
+
 class NativeBpeEncoder:
     """COW-fork-safe wrapper around the compiled C99 ByteLevel-BPE tables for one fast tokenizer."""
 
-    def __init__(self, lib: ctypes.CDLL, model_ptr: int) -> None:
+    def __init__(self, lib: ctypes.CDLL, model_ptr: int, fallback_plan: _FallbackPlan) -> None:
         self._lib = lib
         self._model_ptr = model_ptr
         self._owner_pid = os.getpid()
         self._vocab_size = int(lib.bpe_model_vocab_size(model_ptr))
+        self._fallback_plan = fallback_plan
 
     @property
     def vocab_size(self) -> int:
@@ -647,7 +761,7 @@ class NativeBpeEncoder:
             fallback_texts = [
                 bytes(data_view[int(s) : int(e)]).decode("utf-8") for s, e in zip(starts, ends, strict=True)
             ]
-            fb_ids, fb_offsets = _encode_fallbacks(backend, fallback_texts)
+            fb_ids, fb_offsets = self._resolve_fallbacks(backend, fallback_texts, cache_ptr=cache_ptr)
 
             max_out_ids = int(res.num_ids) + len(fb_ids) + (num_docs if add_eos else 0)
             out_ids = np.empty(max(1, max_out_ids), dtype=np.int32)
@@ -808,12 +922,14 @@ class NativeBpeEncoder:
                     bytes(data_views[int(c_idx[i])][int(b_starts[i]) : int(b_ends[i])]).decode("utf-8")
                     for i in range(total_fb)
                 ]
-                fb_ids, fb_offsets = _encode_fallbacks(backend, fb_texts, num_threads=num_threads)
+                fb_ids, fb_offsets = self._resolve_fallbacks(backend, fb_texts, num_threads=num_threads)
                 rc = self._lib.bpe_finalize_batches_mt(
                     res_ptr,
                     fb_ids.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
                     fb_offsets.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
                 )
+                if rc == -2:
+                    raise OverflowError("Native BPE splice output exceeded int32 Arrow list offsets.")
                 if rc != 0:
                     raise MemoryError("Native BPE fallback finalization failed.")
         except BaseException:
@@ -905,6 +1021,254 @@ class NativeBpeEncoder:
                 kept_rows,
             )
         return pa.Table.from_arrays([pa.chunked_array(id_chunks)], names=["input_ids"]), kept_rows
+
+    def _encode_native_gap_slice(
+        self, gaps: list[str], cache_ptr: int | None
+    ) -> tuple[np.ndarray, np.ndarray, set[int]]:
+        """Encode one slice of non-empty normalized gaps in C99 with NFC/added-token checks skipped."""
+        gap_arr = pa.array(gaps, type=pa.large_string())
+        bufs = gap_arr.buffers()
+        off_buf, data_buf = bufs[1], bufs[2]
+        data_ptr = data_buf.address if data_buf is not None and data_buf.size > 0 else 0
+        flags = _BPE_FLAG_SKIP_NFC | _BPE_FLAG_SKIP_ADDED
+        res_ptr = self._lib.bpe_encode_chunk_flags(
+            self._model_ptr,
+            cache_ptr or 0,
+            data_ptr,
+            off_buf.address,
+            1,
+            int(gap_arr.offset),
+            len(gap_arr),
+            -1,
+            -1,
+            flags,
+        )
+        if not res_ptr:
+            raise MemoryError("Native BPE fallback-gap encoding failed.")
+        try:
+            res = res_ptr.contents
+            nfb = int(res.num_fallbacks)
+            failed = set(np.ctypeslib.as_array(res.fb_doc_idx, shape=(nfb,)).tolist()) if nfb > 0 else set()
+            num_ids = int(res.num_ids)
+            out_ids = np.empty(num_ids, dtype=np.int32)
+            out_offsets = np.empty(len(gap_arr) + 1, dtype=np.int32)
+            if num_ids > 0:
+                ctypes.memmove(out_ids.ctypes.data, res.ids, num_ids * 4)
+            ctypes.memmove(out_offsets.ctypes.data, res.doc_offsets, (len(gap_arr) + 1) * 4)
+            return out_ids, out_offsets, failed
+        finally:
+            self._lib.bpe_chunk_result_free(res_ptr)
+
+    def _encode_native_gaps(
+        self, gaps: list[str], *, cache_ptr: int | None, num_threads: int
+    ) -> tuple[np.ndarray, np.ndarray, set[int]]:
+        """Encode normalized fallback gaps via C99 (chunked and parallelized when large)."""
+        if not gaps:
+            return np.empty(0, dtype=np.int32), np.zeros(1, dtype=np.int32), set()
+        if len(gaps) <= _NATIVE_GAP_BATCH_SIZE:
+            if cache_ptr:
+                return self._encode_native_gap_slice(gaps, cache_ptr)
+            with self.worker_cache() as tmp_cache:
+                return self._encode_native_gap_slice(gaps, tmp_cache)
+
+        slices = [
+            (start, gaps[start : start + _NATIVE_GAP_BATCH_SIZE])
+            for start in range(0, len(gaps), _NATIVE_GAP_BATCH_SIZE)
+        ]
+
+        def _run_slice(item: tuple[int, list[str]]) -> tuple[int, np.ndarray, np.ndarray, set[int]]:
+            start, part = item
+            with self.worker_cache() as tmp_cache:
+                ids, offs, failed = self._encode_native_gap_slice(part, tmp_cache)
+            return start, ids, offs, failed
+
+        if num_threads > 1 and len(slices) > 1:
+            workers = min(num_threads, len(slices))
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                parts = list(pool.map(_run_slice, slices))
+        else:
+            parts = [_run_slice(item) for item in slices]
+
+        total_ids = sum(len(ids) for _, ids, _, _ in parts)
+        if total_ids > 0x7FFFFFFF:
+            raise OverflowError("Native BPE fallback gap output exceeded int32 offsets.")
+        all_ids = np.empty(total_ids, dtype=np.int32)
+        all_offs = np.empty(len(gaps) + 1, dtype=np.int32)
+        all_offs[0] = 0
+        all_failed: set[int] = set()
+        id_cursor = 0
+        for start, ids, offs, failed in parts:
+            n = len(ids)
+            if n > 0:
+                all_ids[id_cursor : id_cursor + n] = ids
+            part_len = len(offs) - 1
+            all_offs[start + 1 : start + 1 + part_len] = offs[1:] + id_cursor
+            for g in failed:
+                all_failed.add(start + g)
+            id_cursor += n
+        return all_ids, all_offs, all_failed
+
+    def _resolve_fallbacks(
+        self,
+        backend: Any,
+        fb_texts: list[str],
+        *,
+        cache_ptr: int | None = None,
+        num_threads: int = 1,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Resolve C99 fallback spans natively (NFC + simple added tokens), invoking ``backend`` only when required."""
+        if not fb_texts:
+            return np.empty(0, dtype=np.int32), np.zeros(1, dtype=np.int32)
+        if getattr(backend, "encode_special_tokens", False):
+            return _encode_fallbacks(backend, fb_texts, num_threads=num_threads)
+
+        plan = self._fallback_plan
+        # Each entry in ``items`` is either None (needs Rust) or a list of (kind, val):
+        # kind=0 means gap index (val >= 0) or empty gap (val < 0); kind=1 means literal added-token ID.
+        items: list[list[tuple[int, int]] | None] = [None] * len(fb_texts)
+        gaps: list[str] = []
+        gap_owner: list[int] = []
+        rust_indices: list[int] = []
+
+        non_norm_re = plan.non_norm_re
+        non_norm_map = plan.non_norm_map
+        norm_added_re = plan.norm_added_re
+        any_added_re = plan.any_added_re
+        has_nfc = plan.has_nfc
+        is_sp = plan.is_sp
+        can_split_added = plan.can_split_added
+
+        for idx, text in enumerate(fb_texts):
+            if not text:
+                items[idx] = []
+                continue
+            if norm_added_re is not None and norm_added_re.search(text) is not None:
+                rust_indices.append(idx)
+                continue
+
+            if not can_split_added:
+                if any_added_re is not None and any_added_re.search(text) is not None:
+                    rust_indices.append(idx)
+                    continue
+                norm = unicodedata.normalize("NFC", text) if has_nfc else text
+                check_str = norm.replace(" ", "\u2581") if is_sp else norm
+                if (norm_added_re is not None and norm_added_re.search(check_str) is not None) or (
+                    any_added_re is not None and any_added_re.search(check_str) is not None
+                ):
+                    rust_indices.append(idx)
+                    continue
+                if not norm:
+                    items[idx] = []
+                else:
+                    gidx = len(gaps)
+                    gaps.append(norm)
+                    gap_owner.append(idx)
+                    items[idx] = [(0, gidx)]
+                continue
+
+            steps: list[tuple[int, int]] = []
+            raw_gaps: list[tuple[int, str]] = []
+            if non_norm_re is not None:
+                pos = 0
+                for match in non_norm_re.finditer(text):
+                    m_start, m_end = match.span()
+                    if m_start > pos:
+                        raw_gaps.append((len(steps), text[pos:m_start]))
+                        steps.append((0, -1))
+                    steps.append((1, non_norm_map[match.group(0)]))
+                    pos = m_end
+                if pos < len(text):
+                    raw_gaps.append((len(steps), text[pos:]))
+                    steps.append((0, -1))
+            else:
+                raw_gaps.append((0, text))
+                steps.append((0, -1))
+
+            needs_rust = False
+            staged_gaps: list[tuple[int, str]] = []
+            for step_pos, raw_gap in raw_gaps:
+                norm_gap = unicodedata.normalize("NFC", raw_gap) if has_nfc else raw_gap
+                if norm_added_re is not None:
+                    check_str = norm_gap.replace(" ", "\u2581") if is_sp else norm_gap
+                    if norm_added_re.search(check_str) is not None:
+                        needs_rust = True
+                        break
+                if norm_gap:
+                    staged_gaps.append((step_pos, norm_gap))
+                else:
+                    steps[step_pos] = (0, -2)
+
+            if needs_rust:
+                rust_indices.append(idx)
+                continue
+
+            for step_pos, norm_gap in staged_gaps:
+                gidx = len(gaps)
+                gaps.append(norm_gap)
+                gap_owner.append(idx)
+                steps[step_pos] = (0, gidx)
+            items[idx] = steps
+
+        gap_ids = np.empty(0, dtype=np.int32)
+        gap_offs = np.zeros(1, dtype=np.int32)
+        if gaps:
+            gap_ids, gap_offs, failed_gaps = self._encode_native_gaps(
+                gaps, cache_ptr=cache_ptr, num_threads=num_threads
+            )
+            if failed_gaps:
+                failed_owners = {gap_owner[g] for g in failed_gaps}
+                for owner_idx in sorted(failed_owners):
+                    items[owner_idx] = None
+                    rust_indices.append(owner_idx)
+
+        rust_map: dict[int, tuple[int, int]] = {}
+        rust_ids = np.empty(0, dtype=np.int32)
+        if rust_indices:
+            rust_texts = [fb_texts[i] for i in rust_indices]
+            rust_ids, rust_offs = _encode_fallbacks(backend, rust_texts, num_threads=num_threads)
+            for rpos, orig_idx in enumerate(rust_indices):
+                rust_map[orig_idx] = (int(rust_offs[rpos]), int(rust_offs[rpos + 1]))
+
+        out_offsets = np.empty(len(fb_texts) + 1, dtype=np.int32)
+        out_offsets[0] = 0
+        total_ids = 0
+        for idx in range(len(fb_texts)):
+            steps = items[idx]
+            if steps is None:
+                r0, r1 = rust_map[idx]
+                total_ids += r1 - r0
+            else:
+                for kind, val in steps:
+                    if kind == 1:
+                        total_ids += 1
+                    elif val >= 0:
+                        total_ids += int(gap_offs[val + 1] - gap_offs[val])
+            if total_ids > 0x7FFFFFFF:
+                raise OverflowError("Native BPE fallback output exceeded int32 offsets.")
+            out_offsets[idx + 1] = total_ids
+
+        out_ids = np.empty(total_ids, dtype=np.int32)
+        cursor = 0
+        for idx in range(len(fb_texts)):
+            steps = items[idx]
+            if steps is None:
+                r0, r1 = rust_map[idx]
+                n = r1 - r0
+                if n > 0:
+                    out_ids[cursor : cursor + n] = rust_ids[r0:r1]
+                    cursor += n
+            else:
+                for kind, val in steps:
+                    if kind == 1:
+                        out_ids[cursor] = val
+                        cursor += 1
+                    elif val >= 0:
+                        g0, g1 = int(gap_offs[val]), int(gap_offs[val + 1])
+                        n = g1 - g0
+                        if n > 0:
+                            out_ids[cursor : cursor + n] = gap_ids[g0:g1]
+                            cursor += n
+        return out_ids, out_offsets
 
 
 def pack_bfd_arrow_table(
@@ -1130,7 +1494,8 @@ def _build_from_parsed(
     )
     if not model_ptr:
         return None
-    return NativeBpeEncoder(lib, int(model_ptr))
+    fallback_plan = _build_fallback_plan(meta, regex_mode=regex_mode, has_nfc=has_nfc)
+    return NativeBpeEncoder(lib, int(model_ptr), fallback_plan)
 
 
 def _backend_matches_disk_meta(backend: Any, meta: dict[str, Any]) -> bool:
@@ -1256,21 +1621,9 @@ class _LazyRustBackend:
         self._raw_json = raw_json
         self._backend: Any | None = None
         self._lock = threading.Lock()
-        self._preload_thread: threading.Thread | None = None
         self.padding = None
         self.truncation = None
         self.encode_special_tokens = False
-
-    def start_preload(self) -> None:
-        """Start materializing the Rust fallback tokenizer on a background thread (safe only after any fork)."""
-        if self._backend is not None or self._preload_thread is not None:
-            return
-        with self._lock:
-            if self._backend is not None or self._preload_thread is not None:
-                return
-            thread = threading.Thread(target=self._materialize, daemon=True)
-            self._preload_thread = thread
-            thread.start()
 
     def _materialize(self) -> Any:
         if self._backend is not None:

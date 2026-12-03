@@ -1,5 +1,5 @@
 /*
- * Shared C99 types, inline hashing/lookup helpers, and cross-unit prototypes for
+ * Shared C99 types, inline hashing/cache/merge helpers, and cross-unit prototypes for
  * the native ByteLevel-BPE / SentencePiece-BPE encoder and BFD packer.
  */
 #ifndef HALO_BPE_TYPES_H
@@ -19,6 +19,10 @@
 #define BPE_REGEX_TEKKEN           4
 #define BPE_REGEX_SP_REPLACE_SPACE 5
 
+/* Encoding flags for bpe_encode_one_doc_flags / bpe_encode_chunk_flags. */
+#define BPE_FLAG_SKIP_NFC   1
+#define BPE_FLAG_SKIP_ADDED 2
+
 #define MERGE_EMPTY_KEY UINT64_MAX
 
 /* Per-worker L2-resident word cache: 32K * 32B = 1 MiB fits in L2; <=16B keys and <=2-token vals sit inline. */
@@ -29,6 +33,15 @@
 #define WORD_CACHE_MAX_WORD 64u
 
 #define STACK_BPE_LIMIT 64
+
+extern const uint8_t UNI_STAGE1[4352];
+extern const uint8_t UNI_STAGE2[19328];
+
+typedef struct {
+    uint8_t *buf;
+    size_t   len;
+    size_t   cap;
+} ByteBuf;
 
 typedef struct {
     uint64_t key;
@@ -226,7 +239,11 @@ typedef struct {
     int64_t   *fb_byte_end;
 } BpeBatchesResult;
 
-/* ---------------------- Inline hashing & UTF-8 helpers ------------------- */
+/* ---------------------- Inline hashing, UTF-8, cache & merge helpers ----- */
+
+static inline int is_ascii_letter(uint8_t c) {
+    return (unsigned)((c | 0x20u) - 'a') <= 25u;
+}
 
 static inline uint64_t hash_u64(uint64_t k) {
     k ^= k >> 33;
@@ -324,15 +341,40 @@ static inline int idvec_reserve(IdVec *v, int64_t extra) {
     return idvec_grow(v, extra);
 }
 
+void bpe_cache_reset(BpeWorkerCache *c);
+
+/* bpe_json.c */
+int bpe_bytebuf_reserve(ByteBuf *b, size_t extra);
+size_t bpe_encode_utf8(uint32_t cp, uint8_t *dst);
+int bpe_parse_json_string(const uint8_t *s, size_t len, size_t *pos, ByteBuf *out);
+int bpe_parse_json_string_view(
+    const uint8_t *s, size_t len, size_t *pos, const uint8_t **out_ptr, size_t *out_len, ByteBuf *scratch
+);
+int bpe_parse_json_int32(const uint8_t *s, size_t len, size_t *pos, int32_t *out);
+int bpe_split_json_entries(
+    const uint8_t *s, size_t inner_start, size_t inner_end, uint8_t entry_marker,
+    int32_t max_t, size_t *out_cuts
+);
+
+/* bpe_encode_sp.c */
 BpeWorkerCache *bpe_cache_create(void);
 void bpe_cache_free(BpeWorkerCache *c);
 void fbvec_free(FbVec *f);
-int bpe_encode_one_doc(
+int fbvec_push(FbVec *f, int32_t doc, int32_t ins, int64_t b0, int64_t b1, int32_t chunk_id);
+int bpe_merge_long_ids(const BpeModel *m, const int32_t *init_ids, size_t n, IdVec *out);
+int bpe_encode_segment_sp(
+    const BpeModel *m, BpeWorkerCache *cache,
+    const uint8_t *s, size_t start, size_t end, IdVec *out, int64_t stop_at_len
+);
+
+/* bpe_encode.c */
+int bpe_encode_one_doc_flags(
     const BpeModel *m, BpeWorkerCache *cache, const uint8_t *s, int64_t b0, int64_t b1,
-    int32_t doc_idx, int32_t chunk_id, int32_t eos_id, int32_t cap,
+    int32_t doc_idx, int32_t chunk_id, int32_t eos_id, int32_t cap, int32_t flags,
     IdVec *ids, FbVec *fb, int32_t *doc_offs, int *has_empty_doc
 );
 
+/* bpe_pack.c */
 void bfd_scratch_free(BfdScratch *sc);
 BpePackedResult *bpe_pack_bfd_with_scratch(
     const int32_t *in_ids, const int32_t *in_offsets, int64_t arr_offset,
