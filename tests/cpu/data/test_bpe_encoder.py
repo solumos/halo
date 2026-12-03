@@ -1654,10 +1654,19 @@ def test_simd_scan_many_added_starts_and_single_pass_json_locator() -> None:
         "vocab": vocab,
     }
     raw_obj["model"] = reordered_model
-    raw_json = json.dumps(raw_obj, ensure_ascii=False).encode("utf-8")
+    # Round-trip through Rust first so added_tokens IDs match len(vocab), then reorder keys with "merges" before "vocab".
+    reordered_rust = Tokenizer.from_str(json.dumps(raw_obj, ensure_ascii=False))
+    canonical = json.loads(reordered_rust.to_str())
+    cmodel = canonical["model"]
+    canonical["model"] = {
+        "decoy": {"vocab": {"fake": 0}, "merges": ["a b"]},
+        **{k: v for k, v in cmodel.items() if k not in ("vocab", "merges")},
+        "merges": cmodel["merges"],
+        "vocab": cmodel["vocab"],
+    }
+    raw_json = json.dumps(canonical, ensure_ascii=False).encode("utf-8")
     assert len(raw_json) > 80_000
 
-    reordered_rust = Tokenizer.from_str(raw_json.decode("utf-8"))
     built = build_native_bpe_encoder_from_json(raw_json, num_threads=4)
     assert built is not None
     enc, _ = built
