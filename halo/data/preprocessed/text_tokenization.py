@@ -12,7 +12,6 @@ import sys
 import tempfile
 import threading
 import traceback
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any
 
@@ -445,60 +444,26 @@ def _can_thread_native(state: _TextWorkState, num_proc: int) -> bool:
 
 
 def _run_threaded_workers(state: _TextWorkState, num_proc: int) -> tuple[pa.Table, int]:
-    """Run GIL-releasing native C99 encoding (and optional C99 BFD packing) across worker threads in memory."""
+    """Run GIL-free native C99 pthread batch encoding (and optional C99 BFD packing) with zero-copy Arrow output."""
     assert state.native_encoder is not None
-    workers = min(num_proc, state.num_chunks)
-    total_rows = len(state.text_column)
-    chunk_tables: list[pa.Table | None] = [None] * state.num_chunks
-    chunk_kept = [0] * state.num_chunks
-    next_chunk_lock = threading.Lock()
-    next_chunk_idx = 0
-
-    def worker_fn() -> None:
-        nonlocal next_chunk_idx
-        assert state.native_encoder is not None
-        with state.native_encoder.worker_cache() as cache_ptr:
-            while True:
-                with next_chunk_lock:
-                    chunk_idx = next_chunk_idx
-                    if chunk_idx >= state.num_chunks:
-                        break
-                    next_chunk_idx = chunk_idx + 1
-                start = chunk_idx * state.chunk_size
-                length = min(state.chunk_size, total_rows - start)
-                ids_array = _encode_chunk_to_ids_array(state, start, length, cache_ptr)
-                if ids_array is None:
-                    continue
-                chunk_kept[chunk_idx] = len(ids_array)
-                table = _ids_array_to_table(
-                    ids_array,
-                    include_attention_mask=state.include_attention_mask,
-                    packing_strategy=state.packing_strategy,
-                    max_length=state.max_length,
-                )
-                if table is not None and table.num_rows > 0:
-                    chunk_tables[chunk_idx] = table
-
     start_preload = getattr(state.backend, "start_preload", None)
     if start_preload is not None:
         start_preload()
 
-    with _unpadded_untruncated(state.backend), ThreadPoolExecutor(max_workers=workers) as pool:
-        futures = [pool.submit(worker_fn) for _ in range(workers)]
-        for future in futures:
-            future.result()
-
-    tables = [table for table in chunk_tables if table is not None]
-    kept_rows = sum(chunk_kept)
-    if not tables:
-        return (
-            _empty_output_table(
-                include_attention_mask=state.include_attention_mask,
-                packing_strategy=state.packing_strategy,
-            ),
-            kept_rows,
+    with _unpadded_untruncated(state.backend):
+        return state.native_encoder.encode_column_batches_mt(
+            state.text_column,
+            state.backend,
+            batch_size=state.chunk_size,
+            eos_id=state.eos_id,
+            append_eos=state.append_eos,
+            truncate=state.truncate,
+            max_length=state.max_length,
+            packing_strategy=state.packing_strategy,
+            include_attention_mask=state.include_attention_mask,
+            num_threads=num_proc,
+            ones_array_fn=_get_shared_ones_array,
         )
-    return pa.concat_tables(tables), kept_rows
 
 
 def _run_fork_workers(state: _TextWorkState, num_proc: int) -> tuple[pa.Table, int]:

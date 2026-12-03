@@ -18,6 +18,7 @@ from halo.data.preprocessed.bpe_encoder import (
     DirectTextTokenizer,
     build_native_bpe_encoder,
     load_direct_text_tokenizer,
+    pack_bfd_arrow_table,
     pack_bfd_list_array,
 )
 from halo.data.preprocessed.metadata import PreprocessingConfig
@@ -458,6 +459,86 @@ def test_build_native_bpe_encoder_disk_path_detects_in_memory_mutation(tmp_path)
     assert enc_mut is not None
     assert enc_mut.vocab_size == len(hf_tok)
     enc_mut.close()
+
+
+@pytest.mark.parametrize("overflow", ["truncate", "split"])
+def test_pack_bfd_arrow_table_multi_column_int64_matches_trl(overflow: str) -> None:
+    """Multi-column C99 BFD packer must match TRL _pack_bfd bit-for-bit on int64 chat tables (input_ids + labels)."""
+    rng = random.Random(123)
+    ids_rows: list[list[int]] = []
+    label_rows: list[list[int]] = []
+    ttype_rows: list[list[int]] = []
+    for _ in range(180):
+        n = rng.choice([0, 1, 5, 17, 32, 48, 70, 130])
+        ids_rows.append([rng.randint(0, 50000) for _ in range(n)])
+        label_rows.append([-100 if j < n // 2 else rng.randint(0, 50000) for j in range(n)])
+        ttype_rows.append([j & 1 for j in range(n)])
+
+    table = pa.table(
+        {
+            "input_ids": pa.array(ids_rows, type=pa.list_(pa.int64())),
+            "labels": pa.array(label_rows, type=pa.list_(pa.int64())),
+            "token_type_ids": pa.array(ttype_rows, type=pa.list_(pa.int8())),
+        }
+    )
+    ref = _pack_bfd(table, seq_length=64, on_seq_length_overflow=overflow)
+    got = pack_bfd_arrow_table(table, seq_length=64, split_overflow=(overflow == "split"))
+    assert got is not None
+    assert got.schema == ref.schema
+    for col in ref.column_names:
+        assert got.column(col).to_pylist() == ref.column(col).to_pylist()
+
+    # Empty table preserves exact schema + seq_lengths.
+    empty = table.slice(0, 0)
+    got_empty = pack_bfd_arrow_table(empty, seq_length=64, split_overflow=(overflow == "split"))
+    assert got_empty is not None
+    assert got_empty.num_rows == 0
+    assert got_empty.column_names == ["input_ids", "labels", "token_type_ids", "seq_lengths"]
+
+
+def test_encode_column_batches_mt_chunked_and_sliced_with_fallbacks() -> None:
+    """One-shot C99 pthread batch runner handles multi-chunk sliced ChunkedArray + fallbacks bit-identically."""
+    tok = _make_bytelevel_fast_tokenizer("qwen3", ignore_merges=False, nfc=True)
+    enc = build_native_bpe_encoder(tok.backend_tokenizer, num_threads=4)
+    assert enc is not None
+    try:
+        docs = [
+            f"Doc {i}: hello world café — 🚀" if i % 7 == 0 else f"Doc {i}: plain ASCII tokens {i * 13}"
+            for i in range(95)
+        ]
+        # Build a 3-chunk ChunkedArray with non-zero slice offsets across chunks.
+        c0 = pa.array(["skip0", *docs[:30]], type=pa.string()).slice(1)
+        c1 = pa.array(["skip1", "skip2", *docs[30:65]], type=pa.string()).slice(2)
+        col = pa.chunked_array([c0, c1, pa.array(docs[65:], type=pa.string())])
+
+        got_packed, kept = enc.encode_column_batches_mt(
+            col,
+            tok.backend_tokenizer,
+            batch_size=23,  # forces batches to straddle Arrow chunk boundaries
+            eos_id=tok.eos_token_id,
+            append_eos=True,
+            truncate=False,
+            max_length=48,
+            packing_strategy="bfd",
+            include_attention_mask=False,
+            num_threads=4,
+        )
+        assert kept == len(docs)
+
+        # Compare against chunk-by-chunk reference using the exact same batch_size=23 boundary.
+        ref_tables = []
+        for start in range(0, len(docs), 23):
+            batch = docs[start : start + 23]
+            rows = [
+                tok(text, add_special_tokens=False, truncation=False)["input_ids"] + [tok.eos_token_id]
+                for text in batch
+            ]
+            ref_tables.append(_pack_bfd(pa.table({"input_ids": pa.array(rows, type=pa.list_(pa.int32()))}), 48))
+        ref_packed = pa.concat_tables(ref_tables)
+        assert got_packed.column("input_ids").to_pylist() == ref_packed.column("input_ids").to_pylist()
+        assert got_packed.column("seq_lengths").to_pylist() == ref_packed.column("seq_lengths").to_pylist()
+    finally:
+        enc.close()
 
 
 if __name__ == "__main__":

@@ -96,6 +96,90 @@ class _BpePackedResult(ctypes.Structure):
     ]
 
 
+class _BpeMultiPackedResult(ctypes.Structure):
+    _fields_ = [
+        ("num_cols", ctypes.c_int32),
+        ("num_bins", ctypes.c_int32),
+        ("num_frags", ctypes.c_int32),
+        ("num_ids", ctypes.c_int64),
+        ("col_data", ctypes.POINTER(ctypes.c_void_p)),
+        ("offsets", ctypes.POINTER(ctypes.c_int32)),
+        ("seq_lengths", ctypes.POINTER(ctypes.c_int32)),
+        ("seq_offsets", ctypes.POINTER(ctypes.c_int32)),
+    ]
+
+
+class _ArrowChunkDesc(ctypes.Structure):
+    _fields_ = [
+        ("data", ctypes.c_void_p),
+        ("offsets", ctypes.c_void_p),
+        ("is_large", ctypes.c_int32),
+        ("arr_offset", ctypes.c_int64),
+        ("num_rows", ctypes.c_int64),
+        ("row_start", ctypes.c_int64),
+    ]
+
+
+class _BatchSlot(ctypes.Structure):
+    _fields_ = [
+        ("ids", ctypes.c_void_p),
+        ("offsets", ctypes.c_void_p),
+        ("seq_lengths", ctypes.c_void_p),
+        ("seq_offsets", ctypes.c_void_p),
+        ("num_ids", ctypes.c_int64),
+        ("num_rows", ctypes.c_int32),
+        ("num_frags", ctypes.c_int32),
+        ("kept_rows", ctypes.c_int32),
+        ("pending_res", ctypes.c_void_p),
+        ("fb_chunk_idx", ctypes.c_void_p),
+        ("fb_global_start", ctypes.c_int32),
+    ]
+
+
+class _BpeBatchesResult(ctypes.Structure):
+    _fields_ = [
+        ("num_batches", ctypes.c_int32),
+        ("pack_mode", ctypes.c_int32),
+        ("eos_id", ctypes.c_int32),
+        ("cap", ctypes.c_int32),
+        ("seq_length", ctypes.c_int32),
+        ("num_threads", ctypes.c_int32),
+        ("kept_rows", ctypes.c_int64),
+        ("total_fallbacks", ctypes.c_int32),
+        ("error_code", ctypes.c_int32),
+        ("batches", ctypes.POINTER(_BatchSlot)),
+        ("fb_chunk_idx", ctypes.POINTER(ctypes.c_int32)),
+        ("fb_byte_start", ctypes.POINTER(ctypes.c_int64)),
+        ("fb_byte_end", ctypes.POINTER(ctypes.c_int64)),
+    ]
+
+
+class _MultiPackedOwner:
+    """Lifetime anchor freeing C multi-column packed buffers when Arrow releases all references."""
+
+    def __init__(self, lib: ctypes.CDLL, res_ptr: ctypes.POINTER(_BpeMultiPackedResult)) -> None:
+        self._lib = lib
+        self._res_ptr = res_ptr
+
+    def __del__(self) -> None:
+        if self._res_ptr:
+            self._lib.bpe_multi_packed_result_free(self._res_ptr)
+            self._res_ptr = None
+
+
+class _BatchesResultOwner:
+    """Lifetime anchor freeing C batch-runner output buffers when Arrow releases all references."""
+
+    def __init__(self, lib: ctypes.CDLL, res_ptr: ctypes.POINTER(_BpeBatchesResult)) -> None:
+        self._lib = lib
+        self._res_ptr = res_ptr
+
+    def __del__(self) -> None:
+        if self._res_ptr:
+            self._lib.bpe_batches_result_free(self._res_ptr)
+            self._res_ptr = None
+
+
 def _configure_signatures(lib: ctypes.CDLL) -> None:
     c_i32_p = ctypes.POINTER(ctypes.c_int32)
     c_i64_p = ctypes.POINTER(ctypes.c_int64)
@@ -182,6 +266,45 @@ def _configure_signatures(lib: ctypes.CDLL) -> None:
         c_i32_p,
     ]
     lib.bpe_copy_packed_result.restype = None
+
+    lib.bpe_pack_bfd_columns.argtypes = [
+        ctypes.POINTER(ctypes.c_void_p),
+        c_i32_p,
+        ctypes.c_int32,
+        c_i32_p,
+        ctypes.c_int64,
+        ctypes.c_int32,
+        ctypes.c_int32,
+        ctypes.c_int32,
+    ]
+    lib.bpe_pack_bfd_columns.restype = ctypes.POINTER(_BpeMultiPackedResult)
+
+    lib.bpe_multi_packed_result_free.argtypes = [ctypes.POINTER(_BpeMultiPackedResult)]
+    lib.bpe_multi_packed_result_free.restype = None
+
+    lib.bpe_encode_batches_mt.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(_ArrowChunkDesc),
+        ctypes.c_int32,
+        ctypes.c_int64,
+        ctypes.c_int32,
+        ctypes.c_int32,
+        ctypes.c_int32,
+        ctypes.c_int32,
+        ctypes.c_int32,
+        ctypes.c_int32,
+    ]
+    lib.bpe_encode_batches_mt.restype = ctypes.POINTER(_BpeBatchesResult)
+
+    lib.bpe_finalize_batches_mt.argtypes = [
+        ctypes.POINTER(_BpeBatchesResult),
+        c_i32_p,
+        c_i32_p,
+    ]
+    lib.bpe_finalize_batches_mt.restype = ctypes.c_int32
+
+    lib.bpe_batches_result_free.argtypes = [ctypes.POINTER(_BpeBatchesResult)]
+    lib.bpe_batches_result_free.restype = None
 
 
 def _load_native_library() -> ctypes.CDLL | None:
@@ -517,6 +640,284 @@ class NativeBpeEncoder:
         if len(encoded_chunks) == 1:
             return encoded_chunks[0]
         return pa.concat_arrays(encoded_chunks)
+
+    def encode_column_batches_mt(
+        self,
+        column: pa.ChunkedArray | pa.Array,
+        backend: Any,
+        *,
+        batch_size: int,
+        eos_id: int | None,
+        append_eos: bool,
+        truncate: bool,
+        max_length: int,
+        packing_strategy: str | None,
+        include_attention_mask: bool,
+        num_threads: int,
+        ones_array_fn: Any = None,
+    ) -> tuple[pa.Table, int]:
+        """Encode (and optionally BFD-pack) an entire Arrow string column in C99 pthreads with zero-copy output."""
+        chunks = column.chunks if isinstance(column, pa.ChunkedArray) else [column]
+        non_empty = [c for c in chunks if len(c) > 0]
+        if not non_empty:
+            empty_ids = _EMPTY_IDS_ARRAY
+            if packing_strategy is not None:
+                return pa.Table.from_arrays([empty_ids, empty_ids], names=["input_ids", "seq_lengths"]), 0
+            if include_attention_mask:
+                return pa.Table.from_arrays(
+                    [empty_ids, pa.array([], type=pa.list_(pa.int8()))], names=["input_ids", "attention_mask"]
+                ), 0
+            return pa.Table.from_arrays([empty_ids], names=["input_ids"]), 0
+
+        descs: list[_ArrowChunkDesc] = []
+        keep_bufs: list[Any] = []
+        data_views: list[memoryview] = []
+        row_start = 0
+        for arr in non_empty:
+            if arr.null_count != 0:
+                raise ValueError("NativeBpeEncoder requires null-free Arrow string arrays.")
+            is_large = pa.types.is_large_string(arr.type)
+            if not is_large and not pa.types.is_string(arr.type):
+                raise TypeError(f"Expected Arrow string or large_string array, got {arr.type}.")
+            bufs = arr.buffers()
+            off_buf, data_buf = bufs[1], bufs[2]
+            keep_bufs.extend((arr, off_buf, data_buf))
+            data_views.append(memoryview(data_buf) if data_buf is not None else memoryview(b""))
+            descs.append(
+                _ArrowChunkDesc(
+                    data=data_buf.address if data_buf is not None and data_buf.size > 0 else 0,
+                    offsets=off_buf.address,
+                    is_large=1 if is_large else 0,
+                    arr_offset=int(arr.offset),
+                    num_rows=len(arr),
+                    row_start=row_start,
+                )
+            )
+            row_start += len(arr)
+
+        desc_arr = (_ArrowChunkDesc * len(descs))(*descs)
+        add_eos = append_eos and eos_id is not None
+        c_eos_id = int(eos_id) if add_eos else -1
+        c_cap = (max_length - 1 if add_eos else max_length) if truncate else -1
+        pack_mode = 0 if packing_strategy is None else (2 if packing_strategy == "bfd_split" else 1)
+
+        res_ptr = self._lib.bpe_encode_batches_mt(
+            self._model_ptr,
+            desc_arr,
+            len(descs),
+            row_start,
+            int(batch_size),
+            c_eos_id,
+            c_cap,
+            pack_mode,
+            int(max_length),
+            int(num_threads),
+        )
+        if not res_ptr:
+            raise MemoryError("Native BPE multi-threaded batch encoding failed.")
+
+        # Ensure keep_bufs stay alive through fallback extraction below.
+        try:
+            res = res_ptr.contents
+            total_fb = int(res.total_fallbacks)
+            if total_fb > 0:
+                c_idx = np.ctypeslib.as_array(res.fb_chunk_idx, shape=(total_fb,))
+                b_starts = np.ctypeslib.as_array(res.fb_byte_start, shape=(total_fb,))
+                b_ends = np.ctypeslib.as_array(res.fb_byte_end, shape=(total_fb,))
+                fb_texts = [
+                    bytes(data_views[int(c_idx[i])][int(b_starts[i]) : int(b_ends[i])]).decode("utf-8")
+                    for i in range(total_fb)
+                ]
+                fb_ids, fb_offsets = _encode_fallbacks(backend, fb_texts)
+                rc = self._lib.bpe_finalize_batches_mt(
+                    res_ptr,
+                    fb_ids.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                    fb_offsets.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                )
+                if rc != 0:
+                    raise MemoryError("Native BPE fallback finalization failed.")
+        except BaseException:
+            self._lib.bpe_batches_result_free(res_ptr)
+            raise
+        finally:
+            del keep_bufs
+
+        res = res_ptr.contents
+        kept_rows = int(res.kept_rows)
+        num_batches = int(res.num_batches)
+        owner = _BatchesResultOwner(self._lib, res_ptr)
+
+        if pack_mode != 0:
+            id_chunks: list[pa.Array] = []
+            len_chunks: list[pa.Array] = []
+            for b in range(num_batches):
+                slot = res.batches[b]
+                nbins = int(slot.num_rows)
+                if nbins <= 0:
+                    continue
+                nids = int(slot.num_ids)
+                nfrags = int(slot.num_frags)
+                offs_buf = pa.foreign_buffer(int(slot.offsets), (nbins + 1) * 4, base=owner)
+                ids_buf = pa.foreign_buffer(int(slot.ids), nids * 4, base=owner) if nids > 0 else pa.py_buffer(b"")
+                sq_offs_buf = pa.foreign_buffer(int(slot.seq_offsets), (nbins + 1) * 4, base=owner)
+                sq_buf = (
+                    pa.foreign_buffer(int(slot.seq_lengths), nfrags * 4, base=owner)
+                    if nfrags > 0
+                    else pa.py_buffer(b"")
+                )
+                offs_arr = pa.Array.from_buffers(pa.int32(), nbins + 1, [None, offs_buf])
+                vals_arr = pa.Array.from_buffers(pa.int32(), nids, [None, ids_buf])
+                sq_offs_arr = pa.Array.from_buffers(pa.int32(), nbins + 1, [None, sq_offs_buf])
+                sq_vals_arr = pa.Array.from_buffers(pa.int32(), nfrags, [None, sq_buf])
+                id_chunks.append(pa.ListArray.from_arrays(offs_arr, vals_arr))
+                len_chunks.append(pa.ListArray.from_arrays(sq_offs_arr, sq_vals_arr))
+            if not id_chunks:
+                return (
+                    pa.Table.from_arrays([_EMPTY_IDS_ARRAY, _EMPTY_IDS_ARRAY], names=["input_ids", "seq_lengths"]),
+                    kept_rows,
+                )
+            return (
+                pa.Table.from_arrays(
+                    [pa.chunked_array(id_chunks), pa.chunked_array(len_chunks)],
+                    names=["input_ids", "seq_lengths"],
+                ),
+                kept_rows,
+            )
+
+        id_chunks = []
+        mask_chunks: list[pa.Array] = []
+        for b in range(num_batches):
+            slot = res.batches[b]
+            ndocs = int(slot.num_rows)
+            if ndocs <= 0:
+                continue
+            nids = int(slot.num_ids)
+            offs_buf = pa.foreign_buffer(int(slot.offsets), (ndocs + 1) * 4, base=owner)
+            ids_buf = pa.foreign_buffer(int(slot.ids), nids * 4, base=owner) if nids > 0 else pa.py_buffer(b"")
+            offs_arr = pa.Array.from_buffers(pa.int32(), ndocs + 1, [None, offs_buf])
+            vals_arr = pa.Array.from_buffers(pa.int32(), nids, [None, ids_buf])
+            id_chunks.append(pa.ListArray.from_arrays(offs_arr, vals_arr))
+            if include_attention_mask:
+                ones_vals = (
+                    ones_array_fn(nids)
+                    if ones_array_fn is not None
+                    else pa.array(np.ones(nids, dtype=np.int8), type=pa.int8())
+                )
+                mask_chunks.append(pa.ListArray.from_arrays(offs_arr, ones_vals))
+
+        if not id_chunks:
+            if include_attention_mask:
+                return (
+                    pa.Table.from_arrays(
+                        [_EMPTY_IDS_ARRAY, pa.array([], type=pa.list_(pa.int8()))],
+                        names=["input_ids", "attention_mask"],
+                    ),
+                    kept_rows,
+                )
+            return pa.Table.from_arrays([_EMPTY_IDS_ARRAY], names=["input_ids"]), kept_rows
+
+        if include_attention_mask:
+            return (
+                pa.Table.from_arrays(
+                    [pa.chunked_array(id_chunks), pa.chunked_array(mask_chunks)],
+                    names=["input_ids", "attention_mask"],
+                ),
+                kept_rows,
+            )
+        return pa.Table.from_arrays([pa.chunked_array(id_chunks)], names=["input_ids"]), kept_rows
+
+
+def pack_bfd_arrow_table(
+    table: pa.Table, seq_length: int, *, split_overflow: bool = False
+) -> pa.Table | None:
+    """Pack a multi-column primitive-list Arrow table via C99 BFD, matching ``trl.data_utils._pack_bfd``."""
+    if seq_length <= 0 or table.num_columns == 0:
+        return None
+    lib = _load_native_library()
+    if lib is None:
+        return None
+
+    col_names = table.column_names
+    col_arrays: list[pa.ListArray] = []
+    elem_bytes: list[int] = []
+    value_types: list[pa.DataType] = []
+
+    for col in table.columns:
+        arr = col.combine_chunks() if isinstance(col, pa.ChunkedArray) else col
+        if not isinstance(arr, pa.ListArray) or arr.null_count != 0:
+            return None
+        vt = arr.type.value_type
+        if not pa.types.is_primitive(vt) or pa.types.is_boolean(vt) or vt.bit_width not in (8, 16, 32, 64):
+            return None
+        if arr.values.null_count != 0:
+            return None
+        col_arrays.append(arr)
+        elem_bytes.append(vt.bit_width // 8)
+        value_types.append(vt)
+
+    first = col_arrays[0]
+    for other in col_arrays[1:]:
+        if other.offset != first.offset or not other.offsets.equals(first.offsets):
+            return None
+
+    num_rows = len(first)
+    if num_rows == 0:
+        empty_cols = [pa.array([], type=arr.type) for arr in col_arrays]
+        empty_cols.append(_EMPTY_IDS_ARRAY)
+        return pa.Table.from_arrays(empty_cols, names=[*col_names, "seq_lengths"])
+
+    offsets_buf = first.offsets.buffers()[1]
+    offsets_ptr = ctypes.cast(offsets_buf.address, ctypes.POINTER(ctypes.c_int32))
+    val_ptrs = (ctypes.c_void_p * len(col_arrays))()
+    for i, (arr, eb) in enumerate(zip(col_arrays, elem_bytes, strict=True)):
+        vals = arr.values
+        vbuf = vals.buffers()[1]
+        val_ptrs[i] = vbuf.address + int(vals.offset) * eb if vbuf is not None and vbuf.size > 0 else 0
+    eb_arr = (ctypes.c_int32 * len(elem_bytes))(*elem_bytes)
+
+    res_ptr = lib.bpe_pack_bfd_columns(
+        val_ptrs,
+        eb_arr,
+        len(col_arrays),
+        offsets_ptr,
+        int(first.offset),
+        num_rows,
+        int(seq_length),
+        1 if split_overflow else 0,
+    )
+    if not res_ptr:
+        return None
+
+    res = res_ptr.contents
+    num_bins = int(res.num_bins)
+    num_frags = int(res.num_frags)
+    num_ids = int(res.num_ids)
+    if num_bins == 0:
+        lib.bpe_multi_packed_result_free(res_ptr)
+        empty_cols = [pa.array([], type=arr.type) for arr in col_arrays]
+        empty_cols.append(_EMPTY_IDS_ARRAY)
+        return pa.Table.from_arrays(empty_cols, names=[*col_names, "seq_lengths"])
+
+    owner = _MultiPackedOwner(lib, res_ptr)
+    offs_buf = pa.foreign_buffer(ctypes.addressof(res.offsets.contents), (num_bins + 1) * 4, base=owner)
+    offs_arr = pa.Array.from_buffers(pa.int32(), num_bins + 1, [None, offs_buf])
+
+    out_arrays: list[pa.Array] = []
+    for i, (vt, eb) in enumerate(zip(value_types, elem_bytes, strict=True)):
+        dbuf = pa.foreign_buffer(int(res.col_data[i]), num_ids * eb, base=owner) if num_ids > 0 else pa.py_buffer(b"")
+        vals_arr = pa.Array.from_buffers(vt, num_ids, [None, dbuf])
+        out_arrays.append(pa.ListArray.from_arrays(offs_arr, vals_arr))
+
+    sq_offs_buf = pa.foreign_buffer(ctypes.addressof(res.seq_offsets.contents), (num_bins + 1) * 4, base=owner)
+    sq_buf = (
+        pa.foreign_buffer(ctypes.addressof(res.seq_lengths.contents), num_frags * 4, base=owner)
+        if num_frags > 0
+        else pa.py_buffer(b"")
+    )
+    sq_offs_arr = pa.Array.from_buffers(pa.int32(), num_bins + 1, [None, sq_offs_buf])
+    sq_vals_arr = pa.Array.from_buffers(pa.int32(), num_frags, [None, sq_buf])
+    out_arrays.append(pa.ListArray.from_arrays(sq_offs_arr, sq_vals_arr))
+    return pa.Table.from_arrays(out_arrays, names=[*col_names, "seq_lengths"])
 
 
 def pack_bfd_list_array(
