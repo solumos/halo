@@ -232,8 +232,9 @@ def check_recompute_reuse() -> None:
 
 
 def check_persistent_cache() -> None:
-    """Across multi-step CUDA training with spare VRAM, steps 1-2 run uncached (2 dequants/step via recompute reuse),
-    step 3 pins the dequantized weight (1 dequant), and step 4 runs with 0 dequants while staying bitwise identical."""
+    """Across multi-step CUDA training with spare VRAM, warmup steps run uncached (2 dequants/step via recompute
+    reuse), the next step pins the dequantized weight (1 dequant), and the following step runs with 0 dequants while
+    staying bitwise identical."""
     clear_persistent_bank_cache()
     generator = torch.Generator(device=DEV).manual_seed(29)
     experts = 4
@@ -258,10 +259,11 @@ def check_persistent_cache() -> None:
         dequant_calls += 1
         return original(*args, **kwargs)
 
+    warmup_steps = frozen_bank._PERSISTENT_CACHE_MIN_COMPLETED_STEPS
     frozen_bank.dequantize_bank_triton = counted
     schedule = []
     try:
-        for _step in range(4):
+        for _step in range(warmup_steps + 2):
             dequant_calls = 0
             x_gc = x.clone().requires_grad_(True)
             out_gc = torch.utils.checkpoint.checkpoint(
@@ -275,7 +277,8 @@ def check_persistent_cache() -> None:
         frozen_bank.dequantize_bank_triton = original
         clear_persistent_bank_cache()
 
-    assert schedule == [2, 2, 1, 0], f"expected CUDA dequant schedule [2, 2, 1, 0], got {schedule}"
+    expected = [2] * warmup_steps + [1, 0]
+    assert schedule == expected, f"expected CUDA dequant schedule {expected}, got {schedule}"
     log(f"  [persistent_cache] CUDA multi-step GC dequant schedule: {schedule} (bit-identical fwd + bwd)")
 
 

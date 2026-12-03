@@ -36,9 +36,11 @@ _DEQUANT_EXPERT_CHUNK = 4
 _RECOMPUTE_CACHE_HEADROOM_BYTES = 2 << 30
 # At most one layer's gate/up + down weights stay live between recompute and immediate backward.
 _MAX_RECOMPUTE_CACHE_ENTRIES = 2
-# Persistent dequantized bank cache waits for two completed training steps (forward -> backward) so peak reserved
-# memory captures steady-state activations, gradients, and optimizer states before budgeting spare VRAM.
-_PERSISTENT_CACHE_MIN_COMPLETED_STEPS = 2
+# Wait for four completed forward -> backward transitions per bank before budgeting spare VRAM: EP layers run two
+# synthetic forward/backward kernel warm-up passes on step 1 before the real pass, so four transitions cover both
+# warm-up passes plus two full training steps (registering every layer's banks and capturing steady-state activations,
+# gradients, and optimizer states) while still activating by step 5 on models without synthetic warm-up.
+_PERSISTENT_CACHE_MIN_COMPLETED_STEPS = 4
 _PERSISTENT_CACHE_MIN_HEADROOM_BYTES = 8 << 30
 _PERSISTENT_CACHE_HEADROOM_FRACTION = 0.08
 # Only pin persistent dequantized banks when spare VRAM covers at least 25% of registered banks on the device;
@@ -330,6 +332,15 @@ def _record_bank_backward_step(bank: FrozenExpertBank, out_dtype: torch.dtype) -
             _bank_step_state[key] = (data_id, state[1] + 1, False)
 
 
+def _device_registered_bank_bytes_locked(dev: int) -> int:
+    return sum(nbytes for k, nbytes in _bank_registered_bytes.items() if k[0] == dev)
+
+
+def _evict_all_persistent_for_device_locked(dev: int) -> None:
+    for key in [k for k, entry in list(_persistent_cache.items()) if entry.device_index == dev]:
+        _remove_persistent_entry_locked(key)
+
+
 def _resolve_persistent_budget(device: torch.device) -> tuple[int, int]:
     """``(budget_bytes, headroom_bytes)`` for ``device`` on CUDA (``(0, 0)`` off CUDA), computed once after warmup
     from usable GPU memory minus the observed non-cache peak reserved memory and safety headroom."""
@@ -344,7 +355,7 @@ def _resolve_persistent_budget(device: torch.device) -> tuple[int, int]:
     headroom = max(_PERSISTENT_CACHE_MIN_HEADROOM_BYTES, int(usable_total * _PERSISTENT_CACHE_HEADROOM_FRACTION))
     peak = max(_persistent_device_peak_reserved.get(dev, 0), torch.cuda.max_memory_reserved(device), reserved)
     budget = max(0, usable_total - peak - headroom)
-    total_bank_bytes = sum(nbytes for k, nbytes in _bank_registered_bytes.items() if k[0] == dev)
+    total_bank_bytes = _device_registered_bank_bytes_locked(dev)
     if total_bank_bytes > 0 and budget < int(total_bank_bytes * _PERSISTENT_CACHE_MIN_COVERAGE):
         budget = 0
     _persistent_device_usable_total[dev] = usable_total
@@ -396,7 +407,17 @@ def _observe_and_evict_persistent(device: torch.device) -> None:
             if removed is not None:
                 live_free += removed.nbytes
                 evicted_any = True
-        _persistent_device_budget[dev] = _persistent_cache_bytes.get(dev, 0)
+        remaining_bytes = _persistent_cache_bytes.get(dev, 0)
+        total_bank_bytes = _device_registered_bank_bytes_locked(dev)
+        if (
+            evicted_any
+            and total_bank_bytes > 0
+            and remaining_bytes > 0
+            and remaining_bytes < int(total_bank_bytes * _PERSISTENT_CACHE_MIN_COVERAGE)
+        ):
+            _evict_all_persistent_for_device_locked(dev)
+            remaining_bytes = 0
+        _persistent_device_budget[dev] = remaining_bytes
         need_empty_cache = evicted_any and cuda_free < headroom // 2
     if need_empty_cache:
         torch.cuda.empty_cache()
@@ -445,7 +466,7 @@ def _may_persist_bank(bank: FrozenExpertBank, out_dtype: torch.dtype) -> bool:
 
 
 def _maybe_store_persistent_weight(bank: FrozenExpertBank, weight: torch.Tensor, out_dtype: torch.dtype) -> None:
-    """Pin ``weight`` in the persistent bank cache once two full training steps have completed and budget allows."""
+    """Pin ``weight`` in the persistent bank cache once warmup transitions have completed and budget allows."""
     if not _uses_persistent_bank_cache():
         return
     key = _persistent_cache_key(bank, out_dtype)
@@ -462,6 +483,12 @@ def _maybe_store_persistent_weight(bank: FrozenExpertBank, weight: torch.Tensor,
             _bank_step_state[key] = (data_id, completed, True)
             _bank_registered_bytes[key] = nbytes
             _bank_step_finalizers[key] = weakref.finalize(bank.data, _finalize_bank_step_state, key, data_id)
+            if dev in _persistent_device_budget:
+                _persistent_device_budget.pop(dev, None)
+                total_bank_bytes = _device_registered_bank_bytes_locked(dev)
+                cached_bytes = _persistent_cache_bytes.get(dev, 0)
+                if cached_bytes > 0 and cached_bytes < int(total_bank_bytes * _PERSISTENT_CACHE_MIN_COVERAGE):
+                    _evict_all_persistent_for_device_locked(dev)
         else:
             completed = prev[1]
             _bank_registered_bytes[key] = nbytes

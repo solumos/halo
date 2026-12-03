@@ -3,6 +3,7 @@ the same GEMM over the dequantized bf16 weight, forward and input gradient, bitw
 
 import gc
 import logging
+import weakref
 
 import pytest
 import torch
@@ -398,8 +399,9 @@ def test_persistent_cache_admits_after_warmup_pins_prefix_and_invalidates_on_mut
         assert not frozen_bank._persistent_cache
         clear_persistent_bank_cache()
 
+        warmup_steps = frozen_bank._PERSISTENT_CACHE_MIN_COMPLETED_STEPS
         per_step_a, per_step_b = [], []
-        for _step in range(4):
+        for _step in range(warmup_steps + 2):
             calls["a"] = calls["b"] = 0
             xa = x.clone().requires_grad_(True)
             out_a = torch.utils.checkpoint.checkpoint(
@@ -418,9 +420,9 @@ def test_persistent_cache_admits_after_warmup_pins_prefix_and_invalidates_on_mut
             per_step_a.append(calls["a"])
             per_step_b.append(calls["b"])
 
-        # Steps 1-2: 2 dequants each (fwd + recompute reuse). Step 3: 1 (admits in fwd, hits in recompute+bwd). Step 4: 0.
-        assert per_step_a == [2, 2, 1, 0], f"unexpected bank_a dequant schedule: {per_step_a}"
-        assert per_step_b == [2, 2, 2, 2], f"bank_b should stay uncached outside budget: {per_step_b}"
+        # Warmup steps: 2 dequants each (fwd + recompute reuse). Next step: 1 (admits in fwd). Final step: 0.
+        assert per_step_a == [2] * warmup_steps + [1, 0], f"unexpected bank_a dequant schedule: {per_step_a}"
+        assert per_step_b == [2] * (warmup_steps + 2), f"bank_b should stay uncached outside budget: {per_step_b}"
         assert len(frozen_bank._persistent_cache) == 1
 
         # In-place mutation of data (nvfp4) or scales (mxfp8) invalidates the pinned entry immediately.
@@ -482,6 +484,113 @@ def test_persistent_budget_gates_low_coverage_and_allows_high_coverage(monkeypat
         budget_b300, headroom_b300 = frozen_bank._resolve_persistent_budget(dev)
         assert budget_b300 == 288 * gib - 116 * gib - headroom_b300
         assert budget_b300 >= int(total_banks_bytes * frozen_bank._PERSISTENT_CACHE_MIN_COVERAGE)
+    finally:
+        clear_persistent_bank_cache()
+
+
+def test_persistent_cache_survives_two_pass_layer_warmup_and_drops_subcoverage_on_evict(monkeypatch):
+    """Two synthetic forward+grad kernel-warmup passes per layer on step 1 must not trigger premature budget
+    resolution before all layers register and two real training steps finish; and low-VRAM eviction that drops
+    cached coverage below 25% clears the remaining sub-threshold prefix and clamps budget to 0."""
+    clear_persistent_bank_cache()
+    try:
+        banks = [_random_nvfp4_bank(4, 16, 64, seed=20 + i) for i in range(6)]
+        x, offs = _grouped_inputs(banks[0], (3, 0, 5, 2))
+        cotangent = torch.randn((x.shape[0], banks[0].out_features), generator=torch.Generator().manual_seed(6)).to(
+            torch.bfloat16
+        )
+        bank_nbytes = banks[0].num_experts * banks[0].out_features * banks[0].in_features * torch.bfloat16.itemsize
+        budget_calls: list[int] = []
+
+        def fake_budget(_dev: torch.device) -> tuple[int, int]:
+            total = sum(frozen_bank._bank_registered_bytes.values())
+            budget_calls.append(total)
+            # Tight budget: covers only 1 of 6 banks (16.7% < 25%) -> must resolve to 0 once all 6 register.
+            raw_budget = bank_nbytes
+            if total > 0 and raw_budget < int(total * frozen_bank._PERSISTENT_CACHE_MIN_COVERAGE):
+                return 0, 0
+            return raw_budget, 0
+
+        monkeypatch.setattr(frozen_bank, "_resolve_persistent_budget", fake_budget)
+
+        # Step 1: each layer runs 2 synthetic warmup forward+grad passes (like _warm_expert_gemm) then real forward.
+        step1_outs = []
+        for bank in banks:
+            for _ in range(2):
+                xw = x.clone().requires_grad_(True)
+                torch.autograd.grad(frozen_bank_grouped_mm(xw, bank, offs=offs).sum(), xw)
+            xr = x.clone().requires_grad_(True)
+            step1_outs.append(
+                torch.utils.checkpoint.checkpoint(
+                    lambda t, b=bank: frozen_bank_grouped_mm(t, b, offs=offs), xr, use_reentrant=True
+                )
+            )
+        assert not budget_calls, f"budget resolved prematurely during step 1 forward: {budget_calls}"
+        assert not frozen_bank._persistent_cache
+        for out in reversed(step1_outs):
+            out.backward(cotangent)
+
+        # Step 2: real training step still uncached (captures steady-state peak with optimizer states).
+        step2_outs = []
+        for bank in banks:
+            xr = x.clone().requires_grad_(True)
+            step2_outs.append(
+                torch.utils.checkpoint.checkpoint(
+                    lambda t, b=bank: frozen_bank_grouped_mm(t, b, offs=offs), xr, use_reentrant=True
+                )
+            )
+        assert not budget_calls, f"budget resolved prematurely during step 2 forward: {budget_calls}"
+        for out in reversed(step2_outs):
+            out.backward(cotangent)
+
+        # Step 3: budget resolves seeing ALL 6 registered banks -> 1/6 < 25% -> gated to 0 (nothing pinned).
+        xr = x.clone().requires_grad_(True)
+        frozen_bank_grouped_mm(xr, banks[0], offs=offs).backward(cotangent)
+        assert budget_calls and budget_calls[0] == 6 * bank_nbytes
+        assert not frozen_bank._persistent_cache
+
+        # Defense-in-depth: post-admission eviction dropping remaining bytes below 25% evicts the rest and clamps to 0.
+        clear_persistent_bank_cache()
+        gib = 1 << 30
+        dev = torch.device("cuda:0")
+        keys = []
+        for i in range(8):
+            key = (0, i + 1, i + 101, 0, "nvfp4", (96, 4608, 2304), torch.bfloat16)
+            keys.append(key)
+            frozen_bank._bank_registered_bytes[key] = 4 * gib
+        # Seed 3 cached banks (12 GiB of 32 GiB = 37.5% >= 25%), then trigger eviction of 2 banks -> 4 GiB < 8 GiB.
+        dummy_tensors = [torch.empty(1) for _ in range(3)]
+        for i in range(3):
+            key = keys[i]
+            t = dummy_tensors[i]
+            fin = weakref.finalize(t, lambda: None)
+            frozen_bank._persistent_cache[key] = frozen_bank._PersistentEntry(
+                data_id=id(t),
+                data_ref=weakref.ref(t),
+                scales_ref=weakref.ref(t),
+                global_ref=None,
+                data_ver=0,
+                scales_ver=0,
+                global_ver=0,
+                weight=t,
+                nbytes=4 * gib,
+                device_index=0,
+                finalizer=fin,
+            )
+        frozen_bank._persistent_cache_bytes[0] = 12 * gib
+        frozen_bank._persistent_device_usable_total[0] = 140 * gib
+        frozen_bank._persistent_device_headroom[0] = 12 * gib
+        frozen_bank._persistent_device_budget[0] = 12 * gib
+        # live_free = 5 GiB < 0.75 * 12 = 9 GiB -> evicting 2 banks brings live_free to 13 GiB (>= 12 GiB), leaving
+        # 4 GiB (< 25% of 32 GiB = 8 GiB) which must also be evicted with budget clamped to 0.
+        monkeypatch.setattr(torch.cuda, "memory_allocated", lambda _d: 135 * gib)
+        monkeypatch.setattr(torch.cuda, "memory_reserved", lambda _d: 135 * gib)
+        monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _d: (5 * gib, 140 * gib))
+        monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+        frozen_bank._observe_and_evict_persistent(dev)
+        assert not frozen_bank._persistent_cache
+        assert frozen_bank._persistent_cache_bytes.get(0, 0) == 0
+        assert frozen_bank._persistent_device_budget[0] == 0
     finally:
         clear_persistent_bank_cache()
 
