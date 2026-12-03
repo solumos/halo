@@ -24,6 +24,7 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
     # The router's module never runs here, and the modeling has no aux loss to lose: the bias is the one balancing.
     SEVERS_AUX_LOSS = True
 
+    # 1-tuple keeps an nn.Module activation in __dict__ without registering a duplicate child module.
     _latched_act_fn: tuple[Callable[[torch.Tensor], torch.Tensor], ...] = ()
     _use_fused_relu2: bool = False
 
