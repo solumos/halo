@@ -44,6 +44,16 @@ _EXPECTED_FALLBACK = "off CUDA, empty or misshapen input"
 _warned_fallbacks: set[str] = set()
 
 
+def _resolve_lora_dtype(x: torch.Tensor, adapter_dtype: torch.dtype) -> torch.dtype:
+    """Under CUDA autocast, cast the tiny low-rank adapter weights to the autocast dtype so ``addmm_`` stays on Tensor
+    Cores without allocating a full ``[T, H]`` fp32 activation buffer."""
+    if x.is_cuda and torch.is_autocast_enabled("cuda"):
+        ac = torch.get_autocast_dtype("cuda")
+        if ac in (torch.bfloat16, torch.float16):
+            return ac
+    return adapter_dtype
+
+
 class _FusedAttnProjLoRA(torch.autograd.Function):
     """Fused Q/K/V/gate linear + single-adapter LoRA sharing one ``[4*r, H]`` ``lora_A`` GEMM and in-place ``addmm_``."""
 
@@ -71,10 +81,13 @@ class _FusedAttnProjLoRA(torch.autograd.Function):
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         x_shape = x.shape
         x_2d = x.reshape(-1, x_shape[-1])
-        a_dtype = qa.dtype
-        x_lora = x_2d if x_2d.dtype == a_dtype else x_2d.to(a_dtype)
+        a_param_dtype = qa.dtype
+        compute_dtype = _resolve_lora_dtype(x, a_param_dtype)
+        x_lora = x_2d if x_2d.dtype == compute_dtype else x_2d.to(compute_dtype)
         ranks = (qa.shape[0], ka.shape[0], va.shape[0], ga.shape[0])
         a_cat = torch.cat((qa, ka, va, ga), dim=0)
+        if a_cat.dtype != compute_dtype:
+            a_cat = a_cat.to(compute_dtype)
         h_all = F.linear(x_lora, a_cat)
         h_parts = h_all.split(ranks, dim=-1)
 
@@ -84,15 +97,18 @@ class _FusedAttnProjLoRA(torch.autograd.Function):
             (wq, wk, wv, wg), (bq, bk, bv, bg), h_parts, (qb, kb, vb, gb), scales, strict=True
         ):
             out_i = F.linear(x_2d, w_base, b_base)
-            if b_w.dtype == out_i.dtype:
-                out_i.addmm_(h_i, b_w.t(), beta=1.0, alpha=scale_i)
+            b_c = b_w if b_w.dtype == compute_dtype else b_w.to(compute_dtype)
+            if b_c.dtype == out_i.dtype:
+                out_i.addmm_(h_i, b_c.t(), beta=1.0, alpha=scale_i)
             else:
-                out_i = out_i + (F.linear(h_i, b_w) * scale_i).to(out_i.dtype)
+                out_i = out_i + (F.linear(h_i, b_c) * scale_i).to(out_i.dtype)
             outs.append(out_i.view(*out_prefix, w_base.shape[0]))
 
         ctx.save_for_backward(x_lora, h_all, a_cat, wq, wk, wv, wg, qb, kb, vb, gb)
         ctx.x_shape = x_shape
         ctx.x_dtype = x.dtype
+        ctx.a_param_dtype = a_param_dtype
+        ctx.compute_dtype = compute_dtype
         ctx.ranks = ranks
         ctx.scales = scales
         return outs[0], outs[1], outs[2], outs[3]
@@ -102,14 +118,17 @@ class _FusedAttnProjLoRA(torch.autograd.Function):
         x_lora, h_all, a_cat, wq, wk, wv, wg, qb, kb, vb, gb = ctx.saved_tensors
         ranks = ctx.ranks
         scales = ctx.scales
-        a_dtype = a_cat.dtype
+        compute_dtype = ctx.compute_dtype
+        a_param_dtype = ctx.a_param_dtype
         base_weights = (wq, wk, wv, wg)
         b_weights = (qb, kb, vb, gb)
         raw_grads = (grad_q, grad_k, grad_v, grad_g)
         grads_2d = tuple(
             None if g is None else g.reshape(-1, w.shape[0]) for g, w in zip(raw_grads, base_weights, strict=True)
         )
-        grads_lora = tuple(None if g is None else (g if g.dtype == a_dtype else g.to(a_dtype)) for g in grads_2d)
+        grads_lora = tuple(
+            None if g is None else (g if g.dtype == compute_dtype else g.to(compute_dtype)) for g in grads_2d
+        )
 
         need_x = ctx.needs_input_grad[0]
         need_a = ctx.needs_input_grad[9:13]
@@ -129,7 +148,8 @@ class _FusedAttnProjLoRA(torch.autograd.Function):
                 if g_lora is None:
                     dh_slice.zero_()
                 else:
-                    torch.mm(g_lora, b_w, out=dh_slice)
+                    b_c = b_w if b_w.dtype == compute_dtype else b_w.to(compute_dtype)
+                    torch.mm(g_lora, b_c, out=dh_slice)
                     if not uniform_scale and scale_i != 1.0:
                         dh_slice.mul_(scale_i)
             offset += r_i
@@ -137,7 +157,7 @@ class _FusedAttnProjLoRA(torch.autograd.Function):
                 d_b = torch.mm(g_lora.t(), h_i)
                 if scale_i != 1.0:
                     d_b.mul_(scale_i)
-                d_bs[idx] = d_b
+                d_bs[idx] = d_b if d_b.dtype == a_param_dtype else d_b.to(a_param_dtype)
 
         if dh_cat is not None and uniform_scale and scales[0] != 1.0:
             dh_cat.mul_(scales[0])
@@ -147,7 +167,8 @@ class _FusedAttnProjLoRA(torch.autograd.Function):
             d_a_parts = torch.mm(dh_cat.t(), x_lora).split(ranks, dim=0)
             for idx, req in enumerate(need_a):
                 if req:
-                    d_as[idx] = d_a_parts[idx]
+                    part = d_a_parts[idx]
+                    d_as[idx] = part if part.dtype == a_param_dtype else part.to(a_param_dtype)
 
         d_x = None
         if need_x:
@@ -161,7 +182,7 @@ class _FusedAttnProjLoRA(torch.autograd.Function):
             if dh_cat is not None:
                 if d_x is None:
                     d_x = torch.mm(dh_cat, a_cat).to(ctx.x_dtype)
-                elif a_dtype == d_x.dtype:
+                elif compute_dtype == d_x.dtype:
                     d_x.addmm_(dh_cat, a_cat)
                 else:
                     d_x.add_(torch.mm(dh_cat, a_cat).to(d_x.dtype))
@@ -188,6 +209,86 @@ class _FusedAttnProjLoRA(torch.autograd.Function):
             d_bs[3],
             None,
         )
+
+
+class _FusedSingleProjLoRA(torch.autograd.Function):
+    """Fused single linear + LoRA (``o_proj``) using in-place ``addmm_`` in forward and backward with zero extra
+    ``[T, H]`` buffers."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        x: torch.Tensor,
+        w_base: torch.Tensor,
+        b_base: torch.Tensor | None,
+        a_w: torch.Tensor,
+        b_w: torch.Tensor,
+        scale: float,
+    ) -> torch.Tensor:
+        x_shape = x.shape
+        x_2d = x.reshape(-1, x_shape[-1])
+        a_param_dtype = a_w.dtype
+        compute_dtype = _resolve_lora_dtype(x, a_param_dtype)
+        x_lora = x_2d if x_2d.dtype == compute_dtype else x_2d.to(compute_dtype)
+        a_c = a_w if a_w.dtype == compute_dtype else a_w.to(compute_dtype)
+        b_c = b_w if b_w.dtype == compute_dtype else b_w.to(compute_dtype)
+        h = F.linear(x_lora, a_c)
+        out = F.linear(x_2d, w_base, b_base)
+        if b_c.dtype == out.dtype:
+            out.addmm_(h, b_c.t(), beta=1.0, alpha=scale)
+        else:
+            out = out + (F.linear(h, b_c) * scale).to(out.dtype)
+        ctx.save_for_backward(x_lora, h, w_base, a_c, b_c)
+        ctx.x_shape = x_shape
+        ctx.x_dtype = x.dtype
+        ctx.a_param_dtype = a_param_dtype
+        ctx.compute_dtype = compute_dtype
+        ctx.scale = scale
+        return out.view(*x_shape[:-1], w_base.shape[0])
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        x_lora, h, w_base, a_c, b_c = ctx.saved_tensors
+        compute_dtype = ctx.compute_dtype
+        a_param_dtype = ctx.a_param_dtype
+        scale = ctx.scale
+        g_2d = grad_out.reshape(-1, w_base.shape[0])
+        g_lora = g_2d if g_2d.dtype == compute_dtype else g_2d.to(compute_dtype)
+        need_x = ctx.needs_input_grad[0]
+        need_a = ctx.needs_input_grad[3]
+        need_b = ctx.needs_input_grad[4]
+
+        dh = None
+        if need_x or need_a:
+            dh = torch.mm(g_lora, b_c)
+            if scale != 1.0:
+                dh.mul_(scale)
+
+        d_b = None
+        if need_b:
+            d_b = torch.mm(g_lora.t(), h)
+            if scale != 1.0:
+                d_b.mul_(scale)
+            if d_b.dtype != a_param_dtype:
+                d_b = d_b.to(a_param_dtype)
+
+        d_a = None
+        if need_a and dh is not None:
+            d_a = torch.mm(dh.t(), x_lora)
+            if d_a.dtype != a_param_dtype:
+                d_a = d_a.to(a_param_dtype)
+
+        d_x = None
+        if need_x:
+            d_x = torch.mm(g_2d, w_base)
+            if dh is not None:
+                if compute_dtype == d_x.dtype:
+                    d_x.addmm_(dh, a_c)
+                else:
+                    d_x.add_(torch.mm(dh, a_c).to(d_x.dtype))
+            d_x = d_x.view(ctx.x_shape)
+
+        return d_x, None, None, d_a, d_b, None
 
 
 def uses_muse_spark_kernels() -> bool:
@@ -408,6 +509,13 @@ def _project_qkv_gate(
     )
 
 
+def _project_single_lora(proj: nn.Module, x: torch.Tensor) -> torch.Tensor:
+    parts = _extract_fusable_lora_proj(proj)
+    if parts is not None and x.dtype == parts[0].dtype:
+        return _FusedSingleProjLoRA.apply(x, *parts)
+    return proj(x)
+
+
 def _can_fuse_attention(
     module: nn.Module,
     hidden_states: torch.Tensor,
@@ -619,7 +727,7 @@ def _attention_forward(
         )
 
     attn_output = rms_norm_sigmoid_gate(attn_output, gate_logits, self.o_norm.eps).reshape(*input_shape, -1)
-    attn_output = self.o_proj(attn_output)
+    attn_output = _project_single_lora(self.o_proj, attn_output)
     return attn_output, attn_weights
 
 

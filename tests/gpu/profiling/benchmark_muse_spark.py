@@ -15,7 +15,6 @@ import time
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from liger_kernel.transformers.functional import liger_fused_linear_cross_entropy
 from peft import LoraConfig, inject_adapter_in_model
 from transformers.models.muse_spark.configuration_muse_spark import MuseSparkTextConfig
 from transformers.models.muse_spark.modeling_muse_spark import (
@@ -37,6 +36,7 @@ from halo.kernels.muse_spark import (
     split3_bf16_weight,
     split3_fp32_linear,
 )
+from halo.model_loading.liger.cross_entropy import liger_fused_linear_cross_entropy
 from halo.models.families import muse_spark as muse_spark_family
 
 KNOB = "HALO_MUSE_SPARK_KERNELS"
@@ -145,7 +145,7 @@ def _fused_head(lm_head, x_h, targets):
         reduction="mean",
         softcap=20.0,
         accum_dtype=torch.float32,
-    ).loss
+    )
 
 
 def _unfused_post_exp_unperm(x_exp, nw, sw, tok_idx, inv_map):
@@ -245,18 +245,25 @@ def _bench_for_tokens(tokens: int, calls: int, modules: dict[str, nn.Module], dt
     _report("o_norm+sigmoid_gate [T,128,64]", e6, f6, 62)
 
     attn_lora = modules["attn_lora"]
-    lora_params = tuple(p for p in attn_lora.parameters() if p.requires_grad)
+    qkv_params = tuple(p for n, p in attn_lora.named_parameters() if p.requires_grad and not n.startswith("o_proj."))
     e_lora = _time_fwd_bwd(
         functools.partial(_sum_quad, functools.partial(_eager_qkv_gate_lora, attn_lora, x_h)),
-        (x_h, *lora_params),
+        (x_h, *qkv_params),
         calls,
     )
     f_lora = _time_fwd_bwd(
         functools.partial(_sum_quad, functools.partial(muse_spark_family._project_qkv_gate, attn_lora, x_h)),
-        (x_h, *lora_params),
+        (x_h, *qkv_params),
         calls,
     )
     _report("attn_qkv_gate_lora [T,8192,r=32]", e_lora, f_lora, 62)
+
+    o_params = tuple(p for p in attn_lora.o_proj.parameters() if p.requires_grad)
+    e_o = _time_fwd_bwd(functools.partial(attn_lora.o_proj, x_h), (x_h, *o_params), calls)
+    f_o = _time_fwd_bwd(
+        functools.partial(muse_spark_family._project_single_lora, attn_lora.o_proj, x_h), (x_h, *o_params), calls
+    )
+    _report("attn_o_proj_lora [T,8192,r=32]", e_o, f_o, 62)
 
     w_router = modules["router_w"]
     w_cat3 = modules["router_w_cat3"]
@@ -287,9 +294,10 @@ def main() -> None:
             self.k_proj = nn.Linear(8192, 1024, bias=False, device="cuda", dtype=dtype)
             self.v_proj = nn.Linear(8192, 1024, bias=False, device="cuda", dtype=dtype)
             self.gate_proj = nn.Linear(8192, 8192, bias=False, device="cuda", dtype=dtype)
+            self.o_proj = nn.Linear(8192, 8192, bias=False, device="cuda", dtype=dtype)
 
     lora_cfg = LoraConfig(
-        r=32, lora_alpha=64, lora_dropout=0.0, target_modules=["q_proj", "k_proj", "v_proj", "gate_proj"]
+        r=32, lora_alpha=64, lora_dropout=0.0, target_modules=["q_proj", "k_proj", "v_proj", "gate_proj", "o_proj"]
     )
     attn_lora = inject_adapter_in_model(lora_cfg, _QKVGate()).cuda().to(dtype)
     for name, param in attn_lora.named_parameters():

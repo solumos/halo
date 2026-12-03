@@ -12,8 +12,9 @@ from torch.autograd.function import once_differentiable
 from halo.kernels.fp32_matmul import mm_fp32
 from halo.kernels.hyper_connection import require_shape
 
-# One program's column block; power of two as ``tl.arange`` requires.
-_MAX_NORM_BLOCK = 1024
+# Single-pass register-resident ceiling for 1-D row norms (covers Muse Spark H=8192 and H_moe=4096 in one HBM pass).
+_MAX_SINGLE_PASS_NORM = 8192
+_MULTI_PASS_NORM_BLOCK = 1024
 _RESIDUAL_BLOCK = 1024
 # Single-pass register-resident ceiling for fused post_expert_norm + MoEWeightedUnpermute (Muse Spark H_moe=4096).
 MAX_FUSED_POST_EXPERT_HIDDEN = 4096
@@ -21,8 +22,40 @@ MAX_FUSED_POST_EXPERT_HIDDEN = 4096
 _WEIGHT_GRAD_ROWS = 4096
 
 
-def _norm_block(hidden: int) -> int:
-    return min(_MAX_NORM_BLOCK, triton.next_power_of_2(hidden))
+def _norm_launch(hidden: int) -> tuple[int, bool, int]:
+    """``(block, single_pass, num_warps)`` for row-wise norms: single register-resident pass up to 8192."""
+    if hidden <= _MAX_SINGLE_PASS_NORM:
+        block = triton.next_power_of_2(hidden)
+        num_warps = 4 if block <= 1024 else (8 if block <= 4096 else 16)
+        return block, True, num_warps
+    return _MULTI_PASS_NORM_BLOCK, False, 4
+
+
+def _head_tile(head_dim: int) -> int:
+    """Heads packed per CTA for small-head attention norms/RoPE (16x fewer CTAs and cos/sin loads at head_dim=64)."""
+    if head_dim <= 64:
+        return 16
+    if head_dim <= 128:
+        return 8
+    if head_dim <= 256:
+        return 4
+    return 1
+
+
+@triton.jit
+def _load_centered_scale(weight_ptr, cols, mask):
+    # Matches upstream's `(1.0 + self.weight).float()` rounding in weight.dtype before upcasting.
+    w_dtype = weight_ptr.dtype.element_ty
+    w = tl.load(weight_ptr + cols, mask=mask, other=0.0)
+    return (w.to(tl.float32) + 1.0).to(w_dtype).to(tl.float32)
+
+
+@triton.jit
+def _load_residual_coeffs(gate_ptr, cols, mask, temperature, gate_eps):
+    w = tl.load(gate_ptr + cols, mask=mask, other=0.0).to(tl.float32) / temperature
+    beta = tl.sigmoid(w)
+    alpha = tl.sqrt(tl.maximum(tl.sigmoid(-w) * (1.0 + beta), gate_eps))
+    return alpha, beta
 
 
 def _residual_gate_coeffs(gate: torch.Tensor, temperature: float, eps: float) -> tuple[torch.Tensor, torch.Tensor]:
@@ -52,12 +85,13 @@ def _residual_gate_param_grad(
 @triton.jit(do_not_specialize=["n_rows"])
 def _centered_rms_norm_fwd_kernel(
     x_ptr,
-    scale_ptr,
+    weight_ptr,
     out_ptr,
     rstd_ptr,
     n_rows,
     hidden,
     eps,
+    SINGLE_PASS: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
@@ -65,30 +99,40 @@ def _centered_rms_norm_fwd_kernel(
         return
     base = row * hidden
     out_dtype = out_ptr.dtype.element_ty
-    squares = tl.zeros((BLOCK,), dtype=tl.float32)
-    for start in range(0, hidden, BLOCK):
-        cols = start + tl.arange(0, BLOCK)
-        x = tl.load(x_ptr + base + cols, mask=cols < hidden, other=0.0).to(tl.float32)
-        squares += x * x
-    rstd = tl.rsqrt(tl.sum(squares, axis=0) / hidden + eps)
-    tl.store(rstd_ptr + row, rstd)
-    for start in range(0, hidden, BLOCK):
-        cols = start + tl.arange(0, BLOCK)
+    if SINGLE_PASS:
+        cols = tl.arange(0, BLOCK)
         in_col = cols < hidden
         x = tl.load(x_ptr + base + cols, mask=in_col, other=0.0).to(tl.float32)
-        scale = tl.load(scale_ptr + cols, mask=in_col, other=0.0)
+        rstd = tl.rsqrt(tl.sum(x * x, axis=0) / hidden + eps)
+        tl.store(rstd_ptr + row, rstd)
+        scale = _load_centered_scale(weight_ptr, cols, in_col)
         tl.store(out_ptr + base + cols, ((x * rstd) * scale).to(out_dtype), mask=in_col)
+    else:
+        squares = tl.zeros((BLOCK,), dtype=tl.float32)
+        for start in range(0, hidden, BLOCK):
+            cols = start + tl.arange(0, BLOCK)
+            x = tl.load(x_ptr + base + cols, mask=cols < hidden, other=0.0).to(tl.float32)
+            squares += x * x
+        rstd = tl.rsqrt(tl.sum(squares, axis=0) / hidden + eps)
+        tl.store(rstd_ptr + row, rstd)
+        for start in range(0, hidden, BLOCK):
+            cols = start + tl.arange(0, BLOCK)
+            in_col = cols < hidden
+            x = tl.load(x_ptr + base + cols, mask=in_col, other=0.0).to(tl.float32)
+            scale = _load_centered_scale(weight_ptr, cols, in_col)
+            tl.store(out_ptr + base + cols, ((x * rstd) * scale).to(out_dtype), mask=in_col)
 
 
 @triton.jit(do_not_specialize=["n_rows"])
 def _centered_rms_norm_bwd_kernel(
     grad_ptr,
     x_ptr,
-    scale_ptr,
+    weight_ptr,
     rstd_ptr,
     dx_ptr,
     n_rows,
     hidden,
+    SINGLE_PASS: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
@@ -97,34 +141,45 @@ def _centered_rms_norm_bwd_kernel(
     base = row * hidden
     dx_dtype = dx_ptr.dtype.element_ty
     rstd = tl.load(rstd_ptr + row)
-    dot = tl.zeros((BLOCK,), dtype=tl.float32)
-    for start in range(0, hidden, BLOCK):
-        cols = start + tl.arange(0, BLOCK)
+    if SINGLE_PASS:
+        cols = tl.arange(0, BLOCK)
         in_col = cols < hidden
         grad = tl.load(grad_ptr + base + cols, mask=in_col, other=0.0).to(tl.float32)
         x = tl.load(x_ptr + base + cols, mask=in_col, other=0.0).to(tl.float32)
-        scale = tl.load(scale_ptr + cols, mask=in_col, other=0.0)
-        dot += grad * scale * x
-    coeff = rstd * rstd * rstd * (tl.sum(dot, axis=0) / hidden)
-    for start in range(0, hidden, BLOCK):
-        cols = start + tl.arange(0, BLOCK)
-        in_col = cols < hidden
-        grad = tl.load(grad_ptr + base + cols, mask=in_col, other=0.0).to(tl.float32)
-        x = tl.load(x_ptr + base + cols, mask=in_col, other=0.0).to(tl.float32)
-        scale = tl.load(scale_ptr + cols, mask=in_col, other=0.0)
-        dx = grad * scale * rstd - x * coeff
-        tl.store(dx_ptr + base + cols, dx.to(dx_dtype), mask=in_col)
+        scale = _load_centered_scale(weight_ptr, cols, in_col)
+        gs = grad * scale
+        coeff = rstd * rstd * rstd * (tl.sum(gs * x, axis=0) / hidden)
+        tl.store(dx_ptr + base + cols, (gs * rstd - x * coeff).to(dx_dtype), mask=in_col)
+    else:
+        dot = tl.zeros((BLOCK,), dtype=tl.float32)
+        for start in range(0, hidden, BLOCK):
+            cols = start + tl.arange(0, BLOCK)
+            in_col = cols < hidden
+            grad = tl.load(grad_ptr + base + cols, mask=in_col, other=0.0).to(tl.float32)
+            x = tl.load(x_ptr + base + cols, mask=in_col, other=0.0).to(tl.float32)
+            scale = _load_centered_scale(weight_ptr, cols, in_col)
+            dot += grad * scale * x
+        coeff = rstd * rstd * rstd * (tl.sum(dot, axis=0) / hidden)
+        for start in range(0, hidden, BLOCK):
+            cols = start + tl.arange(0, BLOCK)
+            in_col = cols < hidden
+            grad = tl.load(grad_ptr + base + cols, mask=in_col, other=0.0).to(tl.float32)
+            x = tl.load(x_ptr + base + cols, mask=in_col, other=0.0).to(tl.float32)
+            scale = _load_centered_scale(weight_ptr, cols, in_col)
+            dx = grad * scale * rstd - x * coeff
+            tl.store(dx_ptr + base + cols, dx.to(dx_dtype), mask=in_col)
 
 
 @triton.jit(do_not_specialize=["n_rows"])
 def _input_scaled_rms_norm_fwd_kernel(
     x_ptr,
-    scale_ptr,
+    weight_ptr,
     out_ptr,
     rstd_ptr,
     n_rows,
     hidden,
     eps,
+    SINGLE_PASS: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     # Matches upstream: z = (x.float() * (1 + w).float()).to(x.dtype).float(); y = (z * rsqrt(mean(z^2) + eps)).to(x.dtype).
@@ -133,34 +188,45 @@ def _input_scaled_rms_norm_fwd_kernel(
         return
     base = row * hidden
     out_dtype = out_ptr.dtype.element_ty
-    squares = tl.zeros((BLOCK,), dtype=tl.float32)
-    for start in range(0, hidden, BLOCK):
-        cols = start + tl.arange(0, BLOCK)
+    if SINGLE_PASS:
+        cols = tl.arange(0, BLOCK)
         in_col = cols < hidden
         x = tl.load(x_ptr + base + cols, mask=in_col, other=0.0).to(tl.float32)
-        scale = tl.load(scale_ptr + cols, mask=in_col, other=0.0)
+        scale = _load_centered_scale(weight_ptr, cols, in_col)
         z = (x * scale).to(out_dtype).to(tl.float32)
-        squares += z * z
-    rstd = tl.rsqrt(tl.sum(squares, axis=0) / hidden + eps)
-    tl.store(rstd_ptr + row, rstd)
-    for start in range(0, hidden, BLOCK):
-        cols = start + tl.arange(0, BLOCK)
-        in_col = cols < hidden
-        x = tl.load(x_ptr + base + cols, mask=in_col, other=0.0).to(tl.float32)
-        scale = tl.load(scale_ptr + cols, mask=in_col, other=0.0)
-        z = (x * scale).to(out_dtype).to(tl.float32)
+        rstd = tl.rsqrt(tl.sum(z * z, axis=0) / hidden + eps)
+        tl.store(rstd_ptr + row, rstd)
         tl.store(out_ptr + base + cols, (z * rstd).to(out_dtype), mask=in_col)
+    else:
+        squares = tl.zeros((BLOCK,), dtype=tl.float32)
+        for start in range(0, hidden, BLOCK):
+            cols = start + tl.arange(0, BLOCK)
+            in_col = cols < hidden
+            x = tl.load(x_ptr + base + cols, mask=in_col, other=0.0).to(tl.float32)
+            scale = _load_centered_scale(weight_ptr, cols, in_col)
+            z = (x * scale).to(out_dtype).to(tl.float32)
+            squares += z * z
+        rstd = tl.rsqrt(tl.sum(squares, axis=0) / hidden + eps)
+        tl.store(rstd_ptr + row, rstd)
+        for start in range(0, hidden, BLOCK):
+            cols = start + tl.arange(0, BLOCK)
+            in_col = cols < hidden
+            x = tl.load(x_ptr + base + cols, mask=in_col, other=0.0).to(tl.float32)
+            scale = _load_centered_scale(weight_ptr, cols, in_col)
+            z = (x * scale).to(out_dtype).to(tl.float32)
+            tl.store(out_ptr + base + cols, (z * rstd).to(out_dtype), mask=in_col)
 
 
 @triton.jit(do_not_specialize=["n_rows"])
 def _input_scaled_rms_norm_bwd_kernel(
     grad_ptr,
     x_ptr,
-    scale_ptr,
+    weight_ptr,
     rstd_ptr,
     dx_ptr,
     n_rows,
     hidden,
+    SINGLE_PASS: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
@@ -169,36 +235,48 @@ def _input_scaled_rms_norm_bwd_kernel(
     base = row * hidden
     dx_dtype = dx_ptr.dtype.element_ty
     rstd = tl.load(rstd_ptr + row)
-    dot = tl.zeros((BLOCK,), dtype=tl.float32)
-    for start in range(0, hidden, BLOCK):
-        cols = start + tl.arange(0, BLOCK)
+    if SINGLE_PASS:
+        cols = tl.arange(0, BLOCK)
         in_col = cols < hidden
         grad = tl.load(grad_ptr + base + cols, mask=in_col, other=0.0).to(tl.float32)
         x = tl.load(x_ptr + base + cols, mask=in_col, other=0.0).to(tl.float32)
-        scale = tl.load(scale_ptr + cols, mask=in_col, other=0.0)
+        scale = _load_centered_scale(weight_ptr, cols, in_col)
         z = (x * scale).to(dx_dtype).to(tl.float32)
-        dot += grad * z
-    coeff = rstd * rstd * rstd * (tl.sum(dot, axis=0) / hidden)
-    for start in range(0, hidden, BLOCK):
-        cols = start + tl.arange(0, BLOCK)
-        in_col = cols < hidden
-        grad = tl.load(grad_ptr + base + cols, mask=in_col, other=0.0).to(tl.float32)
-        x = tl.load(x_ptr + base + cols, mask=in_col, other=0.0).to(tl.float32)
-        scale = tl.load(scale_ptr + cols, mask=in_col, other=0.0)
-        z = (x * scale).to(dx_dtype).to(tl.float32)
+        coeff = rstd * rstd * rstd * (tl.sum(grad * z, axis=0) / hidden)
         dz = grad * rstd - z * coeff
         tl.store(dx_ptr + base + cols, (dz * scale).to(dx_dtype), mask=in_col)
+    else:
+        dot = tl.zeros((BLOCK,), dtype=tl.float32)
+        for start in range(0, hidden, BLOCK):
+            cols = start + tl.arange(0, BLOCK)
+            in_col = cols < hidden
+            grad = tl.load(grad_ptr + base + cols, mask=in_col, other=0.0).to(tl.float32)
+            x = tl.load(x_ptr + base + cols, mask=in_col, other=0.0).to(tl.float32)
+            scale = _load_centered_scale(weight_ptr, cols, in_col)
+            z = (x * scale).to(dx_dtype).to(tl.float32)
+            dot += grad * z
+        coeff = rstd * rstd * rstd * (tl.sum(dot, axis=0) / hidden)
+        for start in range(0, hidden, BLOCK):
+            cols = start + tl.arange(0, BLOCK)
+            in_col = cols < hidden
+            grad = tl.load(grad_ptr + base + cols, mask=in_col, other=0.0).to(tl.float32)
+            x = tl.load(x_ptr + base + cols, mask=in_col, other=0.0).to(tl.float32)
+            scale = _load_centered_scale(weight_ptr, cols, in_col)
+            z = (x * scale).to(dx_dtype).to(tl.float32)
+            dz = grad * rstd - z * coeff
+            tl.store(dx_ptr + base + cols, (dz * scale).to(dx_dtype), mask=in_col)
 
 
 @triton.jit(do_not_specialize=["n_rows"])
 def _residual_gate_fwd_kernel(
     res_ptr,
     hid_ptr,
-    alpha_ptr,
-    beta_ptr,
+    gate_ptr,
     out_ptr,
     n_rows,
     hidden,
+    temperature,
+    gate_eps,
     BLOCK: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
@@ -209,20 +287,20 @@ def _residual_gate_fwd_kernel(
     off = row * hidden + cols
     res = tl.load(res_ptr + off, mask=in_col, other=0.0).to(tl.float32)
     hid = tl.load(hid_ptr + off, mask=in_col, other=0.0).to(tl.float32)
-    alpha = tl.load(alpha_ptr + cols, mask=in_col, other=0.0)
-    beta = tl.load(beta_ptr + cols, mask=in_col, other=0.0)
+    alpha, beta = _load_residual_coeffs(gate_ptr, cols, in_col, temperature, gate_eps)
     tl.store(out_ptr + off, (alpha * res + beta * hid).to(out_ptr.dtype.element_ty), mask=in_col)
 
 
 @triton.jit(do_not_specialize=["n_rows"])
 def _residual_gate_bwd_kernel(
     grad_ptr,
-    alpha_ptr,
-    beta_ptr,
+    gate_ptr,
     dres_ptr,
     dhid_ptr,
     n_rows,
     hidden,
+    temperature,
+    gate_eps,
     WRITE_RES: tl.constexpr,
     WRITE_HID: tl.constexpr,
     BLOCK: tl.constexpr,
@@ -234,11 +312,10 @@ def _residual_gate_bwd_kernel(
     in_col = cols < hidden
     off = row * hidden + cols
     grad = tl.load(grad_ptr + off, mask=in_col, other=0.0).to(tl.float32)
+    alpha, beta = _load_residual_coeffs(gate_ptr, cols, in_col, temperature, gate_eps)
     if WRITE_RES:
-        alpha = tl.load(alpha_ptr + cols, mask=in_col, other=0.0)
         tl.store(dres_ptr + off, (grad * alpha).to(dres_ptr.dtype.element_ty), mask=in_col)
     if WRITE_HID:
-        beta = tl.load(beta_ptr + cols, mask=in_col, other=0.0)
         tl.store(dhid_ptr + off, (grad * beta).to(dhid_ptr.dtype.element_ty), mask=in_col)
 
 
@@ -246,13 +323,15 @@ def _residual_gate_bwd_kernel(
 def _rms_norm_residual_gate_fwd_kernel(
     res_ptr,
     x_ptr,
-    alpha_ptr,
-    beta_ptr,
+    gate_ptr,
     out_ptr,
     rstd_ptr,
     n_rows,
     hidden,
+    temperature,
+    gate_eps,
     norm_eps,
+    SINGLE_PASS: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
@@ -261,22 +340,32 @@ def _rms_norm_residual_gate_fwd_kernel(
     base = row * hidden
     x_dtype = x_ptr.dtype.element_ty
     out_dtype = out_ptr.dtype.element_ty
-    squares = tl.zeros((BLOCK,), dtype=tl.float32)
-    for start in range(0, hidden, BLOCK):
-        cols = start + tl.arange(0, BLOCK)
-        x = tl.load(x_ptr + base + cols, mask=cols < hidden, other=0.0).to(tl.float32)
-        squares += x * x
-    rstd = tl.rsqrt(tl.sum(squares, axis=0) / hidden + norm_eps)
-    tl.store(rstd_ptr + row, rstd)
-    for start in range(0, hidden, BLOCK):
-        cols = start + tl.arange(0, BLOCK)
+    if SINGLE_PASS:
+        cols = tl.arange(0, BLOCK)
         in_col = cols < hidden
         x = tl.load(x_ptr + base + cols, mask=in_col, other=0.0).to(tl.float32)
+        rstd = tl.rsqrt(tl.sum(x * x, axis=0) / hidden + norm_eps)
+        tl.store(rstd_ptr + row, rstd)
         normed = (x * rstd).to(x_dtype).to(tl.float32)
         res = tl.load(res_ptr + base + cols, mask=in_col, other=0.0).to(tl.float32)
-        alpha = tl.load(alpha_ptr + cols, mask=in_col, other=0.0)
-        beta = tl.load(beta_ptr + cols, mask=in_col, other=0.0)
+        alpha, beta = _load_residual_coeffs(gate_ptr, cols, in_col, temperature, gate_eps)
         tl.store(out_ptr + base + cols, (alpha * res + beta * normed).to(out_dtype), mask=in_col)
+    else:
+        squares = tl.zeros((BLOCK,), dtype=tl.float32)
+        for start in range(0, hidden, BLOCK):
+            cols = start + tl.arange(0, BLOCK)
+            x = tl.load(x_ptr + base + cols, mask=cols < hidden, other=0.0).to(tl.float32)
+            squares += x * x
+        rstd = tl.rsqrt(tl.sum(squares, axis=0) / hidden + norm_eps)
+        tl.store(rstd_ptr + row, rstd)
+        for start in range(0, hidden, BLOCK):
+            cols = start + tl.arange(0, BLOCK)
+            in_col = cols < hidden
+            x = tl.load(x_ptr + base + cols, mask=in_col, other=0.0).to(tl.float32)
+            normed = (x * rstd).to(x_dtype).to(tl.float32)
+            res = tl.load(res_ptr + base + cols, mask=in_col, other=0.0).to(tl.float32)
+            alpha, beta = _load_residual_coeffs(gate_ptr, cols, in_col, temperature, gate_eps)
+            tl.store(out_ptr + base + cols, (alpha * res + beta * normed).to(out_dtype), mask=in_col)
 
 
 @triton.jit(do_not_specialize=["n_rows"])
@@ -284,14 +373,16 @@ def _rms_norm_residual_gate_bwd_kernel(
     grad_ptr,
     x_ptr,
     rstd_ptr,
-    alpha_ptr,
-    beta_ptr,
+    gate_ptr,
     dres_ptr,
     dx_ptr,
     n_rows,
     hidden,
+    temperature,
+    gate_eps,
     WRITE_RES: tl.constexpr,
     WRITE_X: tl.constexpr,
+    SINGLE_PASS: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
@@ -299,43 +390,58 @@ def _rms_norm_residual_gate_bwd_kernel(
         return
     base = row * hidden
     rstd = tl.load(rstd_ptr + row)
-    coeff = 0.0
-    if WRITE_X:
-        dot = tl.zeros((BLOCK,), dtype=tl.float32)
+    if SINGLE_PASS:
+        cols = tl.arange(0, BLOCK)
+        in_col = cols < hidden
+        grad = tl.load(grad_ptr + base + cols, mask=in_col, other=0.0).to(tl.float32)
+        alpha, beta = _load_residual_coeffs(gate_ptr, cols, in_col, temperature, gate_eps)
+        if WRITE_RES:
+            tl.store(dres_ptr + base + cols, (grad * alpha).to(dres_ptr.dtype.element_ty), mask=in_col)
+        if WRITE_X:
+            gb = grad * beta
+            x = tl.load(x_ptr + base + cols, mask=in_col, other=0.0).to(tl.float32)
+            coeff = rstd * rstd * rstd * (tl.sum(gb * x, axis=0) / hidden)
+            dx = gb * rstd - x * coeff
+            tl.store(dx_ptr + base + cols, dx.to(dx_ptr.dtype.element_ty), mask=in_col)
+    else:
+        coeff = 0.0
+        if WRITE_X:
+            dot = tl.zeros((BLOCK,), dtype=tl.float32)
+            for start in range(0, hidden, BLOCK):
+                cols = start + tl.arange(0, BLOCK)
+                in_col = cols < hidden
+                grad = tl.load(grad_ptr + base + cols, mask=in_col, other=0.0).to(tl.float32)
+                _, beta = _load_residual_coeffs(gate_ptr, cols, in_col, temperature, gate_eps)
+                x = tl.load(x_ptr + base + cols, mask=in_col, other=0.0).to(tl.float32)
+                dot += (grad * beta) * x
+            coeff = rstd * rstd * rstd * (tl.sum(dot, axis=0) / hidden)
         for start in range(0, hidden, BLOCK):
             cols = start + tl.arange(0, BLOCK)
             in_col = cols < hidden
             grad = tl.load(grad_ptr + base + cols, mask=in_col, other=0.0).to(tl.float32)
-            beta = tl.load(beta_ptr + cols, mask=in_col, other=0.0)
-            x = tl.load(x_ptr + base + cols, mask=in_col, other=0.0).to(tl.float32)
-            dot += (grad * beta) * x
-        coeff = rstd * rstd * rstd * (tl.sum(dot, axis=0) / hidden)
-    for start in range(0, hidden, BLOCK):
-        cols = start + tl.arange(0, BLOCK)
-        in_col = cols < hidden
-        grad = tl.load(grad_ptr + base + cols, mask=in_col, other=0.0).to(tl.float32)
-        if WRITE_RES:
-            alpha = tl.load(alpha_ptr + cols, mask=in_col, other=0.0)
-            tl.store(dres_ptr + base + cols, (grad * alpha).to(dres_ptr.dtype.element_ty), mask=in_col)
-        if WRITE_X:
-            beta = tl.load(beta_ptr + cols, mask=in_col, other=0.0)
-            x = tl.load(x_ptr + base + cols, mask=in_col, other=0.0).to(tl.float32)
-            dx = (grad * beta) * rstd - x * coeff
-            tl.store(dx_ptr + base + cols, dx.to(dx_ptr.dtype.element_ty), mask=in_col)
+            alpha, beta = _load_residual_coeffs(gate_ptr, cols, in_col, temperature, gate_eps)
+            if WRITE_RES:
+                tl.store(dres_ptr + base + cols, (grad * alpha).to(dres_ptr.dtype.element_ty), mask=in_col)
+            if WRITE_X:
+                x = tl.load(x_ptr + base + cols, mask=in_col, other=0.0).to(tl.float32)
+                dx = (grad * beta) * rstd - x * coeff
+                tl.store(dx_ptr + base + cols, dx.to(dx_ptr.dtype.element_ty), mask=in_col)
 
 
 @triton.jit(do_not_specialize=["n_rows"])
 def _input_scaled_rms_norm_residual_gate_fwd_kernel(
     res_ptr,
     x_ptr,
-    scale_ptr,
-    alpha_ptr,
-    beta_ptr,
+    weight_ptr,
+    gate_ptr,
     out_ptr,
     rstd_ptr,
     n_rows,
     hidden,
+    temperature,
+    gate_eps,
     norm_eps,
+    SINGLE_PASS: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
@@ -344,43 +450,57 @@ def _input_scaled_rms_norm_residual_gate_fwd_kernel(
     base = row * hidden
     x_dtype = x_ptr.dtype.element_ty
     out_dtype = out_ptr.dtype.element_ty
-    squares = tl.zeros((BLOCK,), dtype=tl.float32)
-    for start in range(0, hidden, BLOCK):
-        cols = start + tl.arange(0, BLOCK)
+    if SINGLE_PASS:
+        cols = tl.arange(0, BLOCK)
         in_col = cols < hidden
         x = tl.load(x_ptr + base + cols, mask=in_col, other=0.0).to(tl.float32)
-        scale = tl.load(scale_ptr + cols, mask=in_col, other=0.0)
+        scale = _load_centered_scale(weight_ptr, cols, in_col)
         z = (x * scale).to(x_dtype).to(tl.float32)
-        squares += z * z
-    rstd = tl.rsqrt(tl.sum(squares, axis=0) / hidden + norm_eps)
-    tl.store(rstd_ptr + row, rstd)
-    for start in range(0, hidden, BLOCK):
-        cols = start + tl.arange(0, BLOCK)
-        in_col = cols < hidden
-        x = tl.load(x_ptr + base + cols, mask=in_col, other=0.0).to(tl.float32)
-        scale = tl.load(scale_ptr + cols, mask=in_col, other=0.0)
-        z = (x * scale).to(x_dtype).to(tl.float32)
+        rstd = tl.rsqrt(tl.sum(z * z, axis=0) / hidden + norm_eps)
+        tl.store(rstd_ptr + row, rstd)
         normed = (z * rstd).to(x_dtype).to(tl.float32)
         res = tl.load(res_ptr + base + cols, mask=in_col, other=0.0).to(tl.float32)
-        alpha = tl.load(alpha_ptr + cols, mask=in_col, other=0.0)
-        beta = tl.load(beta_ptr + cols, mask=in_col, other=0.0)
+        alpha, beta = _load_residual_coeffs(gate_ptr, cols, in_col, temperature, gate_eps)
         tl.store(out_ptr + base + cols, (alpha * res + beta * normed).to(out_dtype), mask=in_col)
+    else:
+        squares = tl.zeros((BLOCK,), dtype=tl.float32)
+        for start in range(0, hidden, BLOCK):
+            cols = start + tl.arange(0, BLOCK)
+            in_col = cols < hidden
+            x = tl.load(x_ptr + base + cols, mask=in_col, other=0.0).to(tl.float32)
+            scale = _load_centered_scale(weight_ptr, cols, in_col)
+            z = (x * scale).to(x_dtype).to(tl.float32)
+            squares += z * z
+        rstd = tl.rsqrt(tl.sum(squares, axis=0) / hidden + norm_eps)
+        tl.store(rstd_ptr + row, rstd)
+        for start in range(0, hidden, BLOCK):
+            cols = start + tl.arange(0, BLOCK)
+            in_col = cols < hidden
+            x = tl.load(x_ptr + base + cols, mask=in_col, other=0.0).to(tl.float32)
+            scale = _load_centered_scale(weight_ptr, cols, in_col)
+            z = (x * scale).to(x_dtype).to(tl.float32)
+            normed = (z * rstd).to(x_dtype).to(tl.float32)
+            res = tl.load(res_ptr + base + cols, mask=in_col, other=0.0).to(tl.float32)
+            alpha, beta = _load_residual_coeffs(gate_ptr, cols, in_col, temperature, gate_eps)
+            tl.store(out_ptr + base + cols, (alpha * res + beta * normed).to(out_dtype), mask=in_col)
 
 
 @triton.jit(do_not_specialize=["n_rows"])
 def _input_scaled_rms_norm_residual_gate_bwd_kernel(
     grad_ptr,
     x_ptr,
-    scale_ptr,
+    weight_ptr,
     rstd_ptr,
-    alpha_ptr,
-    beta_ptr,
+    gate_ptr,
     dres_ptr,
     dx_ptr,
     n_rows,
     hidden,
+    temperature,
+    gate_eps,
     WRITE_RES: tl.constexpr,
     WRITE_X: tl.constexpr,
+    SINGLE_PASS: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
@@ -389,33 +509,48 @@ def _input_scaled_rms_norm_residual_gate_bwd_kernel(
     base = row * hidden
     x_dtype = x_ptr.dtype.element_ty
     rstd = tl.load(rstd_ptr + row)
-    coeff = 0.0
-    if WRITE_X:
-        dot = tl.zeros((BLOCK,), dtype=tl.float32)
+    if SINGLE_PASS:
+        cols = tl.arange(0, BLOCK)
+        in_col = cols < hidden
+        grad = tl.load(grad_ptr + base + cols, mask=in_col, other=0.0).to(tl.float32)
+        alpha, beta = _load_residual_coeffs(gate_ptr, cols, in_col, temperature, gate_eps)
+        if WRITE_RES:
+            tl.store(dres_ptr + base + cols, (grad * alpha).to(dres_ptr.dtype.element_ty), mask=in_col)
+        if WRITE_X:
+            gb = grad * beta
+            x = tl.load(x_ptr + base + cols, mask=in_col, other=0.0).to(tl.float32)
+            scale = _load_centered_scale(weight_ptr, cols, in_col)
+            z = (x * scale).to(x_dtype).to(tl.float32)
+            coeff = rstd * rstd * rstd * (tl.sum(gb * z, axis=0) / hidden)
+            dz = gb * rstd - z * coeff
+            tl.store(dx_ptr + base + cols, (dz * scale).to(dx_ptr.dtype.element_ty), mask=in_col)
+    else:
+        coeff = 0.0
+        if WRITE_X:
+            dot = tl.zeros((BLOCK,), dtype=tl.float32)
+            for start in range(0, hidden, BLOCK):
+                cols = start + tl.arange(0, BLOCK)
+                in_col = cols < hidden
+                grad = tl.load(grad_ptr + base + cols, mask=in_col, other=0.0).to(tl.float32)
+                _, beta = _load_residual_coeffs(gate_ptr, cols, in_col, temperature, gate_eps)
+                x = tl.load(x_ptr + base + cols, mask=in_col, other=0.0).to(tl.float32)
+                scale = _load_centered_scale(weight_ptr, cols, in_col)
+                z = (x * scale).to(x_dtype).to(tl.float32)
+                dot += (grad * beta) * z
+            coeff = rstd * rstd * rstd * (tl.sum(dot, axis=0) / hidden)
         for start in range(0, hidden, BLOCK):
             cols = start + tl.arange(0, BLOCK)
             in_col = cols < hidden
             grad = tl.load(grad_ptr + base + cols, mask=in_col, other=0.0).to(tl.float32)
-            beta = tl.load(beta_ptr + cols, mask=in_col, other=0.0)
-            x = tl.load(x_ptr + base + cols, mask=in_col, other=0.0).to(tl.float32)
-            scale = tl.load(scale_ptr + cols, mask=in_col, other=0.0)
-            z = (x * scale).to(x_dtype).to(tl.float32)
-            dot += (grad * beta) * z
-        coeff = rstd * rstd * rstd * (tl.sum(dot, axis=0) / hidden)
-    for start in range(0, hidden, BLOCK):
-        cols = start + tl.arange(0, BLOCK)
-        in_col = cols < hidden
-        grad = tl.load(grad_ptr + base + cols, mask=in_col, other=0.0).to(tl.float32)
-        if WRITE_RES:
-            alpha = tl.load(alpha_ptr + cols, mask=in_col, other=0.0)
-            tl.store(dres_ptr + base + cols, (grad * alpha).to(dres_ptr.dtype.element_ty), mask=in_col)
-        if WRITE_X:
-            beta = tl.load(beta_ptr + cols, mask=in_col, other=0.0)
-            x = tl.load(x_ptr + base + cols, mask=in_col, other=0.0).to(tl.float32)
-            scale = tl.load(scale_ptr + cols, mask=in_col, other=0.0)
-            z = (x * scale).to(x_dtype).to(tl.float32)
-            dz = (grad * beta) * rstd - z * coeff
-            tl.store(dx_ptr + base + cols, (dz * scale).to(dx_ptr.dtype.element_ty), mask=in_col)
+            alpha, beta = _load_residual_coeffs(gate_ptr, cols, in_col, temperature, gate_eps)
+            if WRITE_RES:
+                tl.store(dres_ptr + base + cols, (grad * alpha).to(dres_ptr.dtype.element_ty), mask=in_col)
+            if WRITE_X:
+                x = tl.load(x_ptr + base + cols, mask=in_col, other=0.0).to(tl.float32)
+                scale = _load_centered_scale(weight_ptr, cols, in_col)
+                z = (x * scale).to(x_dtype).to(tl.float32)
+                dz = (grad * beta) * rstd - z * coeff
+                tl.store(dx_ptr + base + cols, (dz * scale).to(dx_ptr.dtype.element_ty), mask=in_col)
 
 
 @triton.jit(do_not_specialize=["n_rows"])
@@ -427,28 +562,45 @@ def _rms_norm_sigmoid_gate_fwd_kernel(
     n_rows,
     head_dim,
     eps,
+    ROWS_PER_CTA: tl.constexpr,
+    SINGLE_PASS: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    row = tl.program_id(0).to(tl.int64)
-    if row >= n_rows:
-        return
-    base = row * head_dim
     out_dtype = out_ptr.dtype.element_ty
-    squares = tl.zeros((BLOCK,), dtype=tl.float32)
-    for start in range(0, head_dim, BLOCK):
-        cols = start + tl.arange(0, BLOCK)
-        x = tl.load(x_ptr + base + cols, mask=cols < head_dim, other=0.0).to(tl.float32)
-        squares += x * x
-    rstd = tl.rsqrt(tl.sum(squares, axis=0) / head_dim + eps)
-    tl.store(rstd_ptr + row, rstd)
-    for start in range(0, head_dim, BLOCK):
-        cols = start + tl.arange(0, BLOCK)
+    if SINGLE_PASS:
+        row_offs = tl.program_id(0).to(tl.int64) * ROWS_PER_CTA + tl.arange(0, ROWS_PER_CTA)
+        cols = tl.arange(0, BLOCK)
+        in_row = row_offs < n_rows
         in_col = cols < head_dim
-        x = tl.load(x_ptr + base + cols, mask=in_col, other=0.0).to(tl.float32)
-        normed = (x * rstd).to(out_dtype).to(tl.float32)
-        g = tl.load(gate_ptr + base + cols, mask=in_col, other=0.0).to(tl.float32)
+        mask = in_row[:, None] & in_col[None, :]
+        ptrs = row_offs[:, None] * head_dim + cols[None, :]
+        x = tl.load(x_ptr + ptrs, mask=mask, other=0.0).to(tl.float32)
+        rstd = tl.rsqrt(tl.sum(x * x, axis=1) / head_dim + eps)
+        tl.store(rstd_ptr + row_offs, rstd, mask=in_row)
+        normed = (x * rstd[:, None]).to(out_dtype).to(tl.float32)
+        g = tl.load(gate_ptr + ptrs, mask=mask, other=0.0).to(tl.float32)
         sig = tl.sigmoid(g).to(out_dtype).to(tl.float32)
-        tl.store(out_ptr + base + cols, (normed * sig).to(out_dtype), mask=in_col)
+        tl.store(out_ptr + ptrs, (normed * sig).to(out_dtype), mask=mask)
+    else:
+        row = tl.program_id(0).to(tl.int64)
+        if row >= n_rows:
+            return
+        base = row * head_dim
+        squares = tl.zeros((BLOCK,), dtype=tl.float32)
+        for start in range(0, head_dim, BLOCK):
+            cols = start + tl.arange(0, BLOCK)
+            x = tl.load(x_ptr + base + cols, mask=cols < head_dim, other=0.0).to(tl.float32)
+            squares += x * x
+        rstd = tl.rsqrt(tl.sum(squares, axis=0) / head_dim + eps)
+        tl.store(rstd_ptr + row, rstd)
+        for start in range(0, head_dim, BLOCK):
+            cols = start + tl.arange(0, BLOCK)
+            in_col = cols < head_dim
+            x = tl.load(x_ptr + base + cols, mask=in_col, other=0.0).to(tl.float32)
+            normed = (x * rstd).to(out_dtype).to(tl.float32)
+            g = tl.load(gate_ptr + base + cols, mask=in_col, other=0.0).to(tl.float32)
+            sig = tl.sigmoid(g).to(out_dtype).to(tl.float32)
+            tl.store(out_ptr + base + cols, (normed * sig).to(out_dtype), mask=in_col)
 
 
 @triton.jit(do_not_specialize=["n_rows"])
@@ -463,17 +615,50 @@ def _rms_norm_sigmoid_gate_bwd_kernel(
     head_dim,
     WRITE_X: tl.constexpr,
     WRITE_GATE: tl.constexpr,
+    ROWS_PER_CTA: tl.constexpr,
+    SINGLE_PASS: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    row = tl.program_id(0).to(tl.int64)
-    if row >= n_rows:
-        return
-    base = row * head_dim
     x_dtype = x_ptr.dtype.element_ty
-    rstd = tl.load(rstd_ptr + row)
-    coeff = 0.0
-    if WRITE_X:
-        dot = tl.zeros((BLOCK,), dtype=tl.float32)
+    if SINGLE_PASS:
+        row_offs = tl.program_id(0).to(tl.int64) * ROWS_PER_CTA + tl.arange(0, ROWS_PER_CTA)
+        cols = tl.arange(0, BLOCK)
+        in_row = row_offs < n_rows
+        in_col = cols < head_dim
+        mask = in_row[:, None] & in_col[None, :]
+        ptrs = row_offs[:, None] * head_dim + cols[None, :]
+        rstd = tl.load(rstd_ptr + row_offs, mask=in_row, other=0.0)
+        grad = tl.load(grad_ptr + ptrs, mask=mask, other=0.0).to(tl.float32)
+        x = tl.load(x_ptr + ptrs, mask=mask, other=0.0).to(tl.float32)
+        g = tl.load(gate_ptr + ptrs, mask=mask, other=0.0).to(tl.float32)
+        sig = tl.sigmoid(g).to(x_dtype).to(tl.float32)
+        if WRITE_X:
+            gs = grad * sig
+            coeff = rstd * rstd * rstd * (tl.sum(gs * x, axis=1) / head_dim)
+            dx = gs * rstd[:, None] - x * coeff[:, None]
+            tl.store(dx_ptr + ptrs, dx.to(dx_ptr.dtype.element_ty), mask=mask)
+        if WRITE_GATE:
+            normed = (x * rstd[:, None]).to(x_dtype).to(tl.float32)
+            dgate = grad * normed * sig * (1.0 - sig)
+            tl.store(dgate_ptr + ptrs, dgate.to(dgate_ptr.dtype.element_ty), mask=mask)
+    else:
+        row = tl.program_id(0).to(tl.int64)
+        if row >= n_rows:
+            return
+        base = row * head_dim
+        rstd = tl.load(rstd_ptr + row)
+        coeff = 0.0
+        if WRITE_X:
+            dot = tl.zeros((BLOCK,), dtype=tl.float32)
+            for start in range(0, head_dim, BLOCK):
+                cols = start + tl.arange(0, BLOCK)
+                in_col = cols < head_dim
+                grad = tl.load(grad_ptr + base + cols, mask=in_col, other=0.0).to(tl.float32)
+                x = tl.load(x_ptr + base + cols, mask=in_col, other=0.0).to(tl.float32)
+                g = tl.load(gate_ptr + base + cols, mask=in_col, other=0.0).to(tl.float32)
+                sig = tl.sigmoid(g).to(x_dtype).to(tl.float32)
+                dot += (grad * sig) * x
+            coeff = rstd * rstd * rstd * (tl.sum(dot, axis=0) / head_dim)
         for start in range(0, head_dim, BLOCK):
             cols = start + tl.arange(0, BLOCK)
             in_col = cols < head_dim
@@ -481,25 +666,16 @@ def _rms_norm_sigmoid_gate_bwd_kernel(
             x = tl.load(x_ptr + base + cols, mask=in_col, other=0.0).to(tl.float32)
             g = tl.load(gate_ptr + base + cols, mask=in_col, other=0.0).to(tl.float32)
             sig = tl.sigmoid(g).to(x_dtype).to(tl.float32)
-            dot += (grad * sig) * x
-        coeff = rstd * rstd * rstd * (tl.sum(dot, axis=0) / head_dim)
-    for start in range(0, head_dim, BLOCK):
-        cols = start + tl.arange(0, BLOCK)
-        in_col = cols < head_dim
-        grad = tl.load(grad_ptr + base + cols, mask=in_col, other=0.0).to(tl.float32)
-        x = tl.load(x_ptr + base + cols, mask=in_col, other=0.0).to(tl.float32)
-        g = tl.load(gate_ptr + base + cols, mask=in_col, other=0.0).to(tl.float32)
-        sig = tl.sigmoid(g).to(x_dtype).to(tl.float32)
-        if WRITE_X:
-            dx = (grad * sig) * rstd - x * coeff
-            tl.store(dx_ptr + base + cols, dx.to(dx_ptr.dtype.element_ty), mask=in_col)
-        if WRITE_GATE:
-            normed = (x * rstd).to(x_dtype).to(tl.float32)
-            dgate = grad * normed * sig * (1.0 - sig)
-            tl.store(dgate_ptr + base + cols, dgate.to(dgate_ptr.dtype.element_ty), mask=in_col)
+            if WRITE_X:
+                dx = (grad * sig) * rstd - x * coeff
+                tl.store(dx_ptr + base + cols, dx.to(dx_ptr.dtype.element_ty), mask=in_col)
+            if WRITE_GATE:
+                normed = (x * rstd).to(x_dtype).to(tl.float32)
+                dgate = grad * normed * sig * (1.0 - sig)
+                tl.store(dgate_ptr + base + cols, dgate.to(dgate_ptr.dtype.element_ty), mask=in_col)
 
 
-@triton.jit(do_not_specialize=["n_items", "seq_len", "cos_batch"])
+@triton.jit(do_not_specialize=["n_ctas", "seq_len", "cos_batch"])
 def _qk_rms_norm_rope_bthd_fwd_kernel(
     q_ptr,
     k_ptr,
@@ -508,64 +684,74 @@ def _qk_rms_norm_rope_bthd_fwd_kernel(
     q_out_ptr,
     k_out_ptr,
     rstd_ptr,
-    n_items,
+    n_ctas,
     seq_len,
     cos_batch,
     n_q_heads,
     n_k_heads,
+    q_ctas,
+    ctas_per_tok,
     head_dim,
     half_dim,
     eps,
     q_scale,
     APPLY_ROPE: tl.constexpr,
+    H_TILE: tl.constexpr,
     HALF_BLOCK: tl.constexpr,
 ):
     pid = tl.program_id(0).to(tl.int64)
-    if pid >= n_items:
+    if pid >= n_ctas:
         return
-    total_heads = n_q_heads + n_k_heads
-    tok = pid // total_heads
-    h = pid % total_heads
-    is_q = h < n_q_heads
+    tok = pid // ctas_per_tok
+    h_blk = pid % ctas_per_tok
+    is_q = h_blk < q_ctas
     cols = tl.arange(0, HALF_BLOCK)
     in_col = cols < half_dim
     out_dtype = q_out_ptr.dtype.element_ty
     if is_q:
-        base = (tok * n_q_heads + h) * head_dim
-        x1 = tl.load(q_ptr + base + cols, mask=in_col, other=0.0).to(tl.float32)
-        x2 = tl.load(q_ptr + base + half_dim + cols, mask=in_col, other=0.0).to(tl.float32)
+        h_offs = h_blk * H_TILE + tl.arange(0, H_TILE)
+        in_h = h_offs < n_q_heads
+        mask = in_h[:, None] & in_col[None, :]
+        base = (tok * n_q_heads + h_offs[:, None]) * head_dim
+        x1 = tl.load(q_ptr + base + cols[None, :], mask=mask, other=0.0).to(tl.float32)
+        x2 = tl.load(q_ptr + base + half_dim + cols[None, :], mask=mask, other=0.0).to(tl.float32)
         scale = q_scale
+        rstd_offs = tok * (n_q_heads + n_k_heads) + h_offs
     else:
-        base = (tok * n_k_heads + (h - n_q_heads)) * head_dim
-        x1 = tl.load(k_ptr + base + cols, mask=in_col, other=0.0).to(tl.float32)
-        x2 = tl.load(k_ptr + base + half_dim + cols, mask=in_col, other=0.0).to(tl.float32)
+        h_offs = (h_blk - q_ctas) * H_TILE + tl.arange(0, H_TILE)
+        in_h = h_offs < n_k_heads
+        mask = in_h[:, None] & in_col[None, :]
+        base = (tok * n_k_heads + h_offs[:, None]) * head_dim
+        x1 = tl.load(k_ptr + base + cols[None, :], mask=mask, other=0.0).to(tl.float32)
+        x2 = tl.load(k_ptr + base + half_dim + cols[None, :], mask=mask, other=0.0).to(tl.float32)
         scale = 1.0
-    rstd = tl.rsqrt(tl.sum(x1 * x1 + x2 * x2, axis=0) / head_dim + eps)
-    tl.store(rstd_ptr + pid, rstd)
-    y1 = ((x1 * rstd).to(out_dtype).to(tl.float32) * scale).to(out_dtype).to(tl.float32)
-    y2 = ((x2 * rstd).to(out_dtype).to(tl.float32) * scale).to(out_dtype).to(tl.float32)
+        rstd_offs = tok * (n_q_heads + n_k_heads) + n_q_heads + h_offs
+    rstd = tl.rsqrt(tl.sum(x1 * x1 + x2 * x2, axis=1) / head_dim + eps)
+    tl.store(rstd_ptr + rstd_offs, rstd, mask=in_h)
+    y1 = ((x1 * rstd[:, None]).to(out_dtype).to(tl.float32) * scale).to(out_dtype).to(tl.float32)
+    y2 = ((x2 * rstd[:, None]).to(out_dtype).to(tl.float32) * scale).to(out_dtype).to(tl.float32)
     if APPLY_ROPE:
         b = tok // seq_len
         t = tok % seq_len
         cos_base = ((b % cos_batch) * seq_len + t) * head_dim
-        c1 = tl.load(cos_ptr + cos_base + cols, mask=in_col, other=0.0).to(tl.float32)
-        c2 = tl.load(cos_ptr + cos_base + half_dim + cols, mask=in_col, other=0.0).to(tl.float32)
-        s1 = tl.load(sin_ptr + cos_base + cols, mask=in_col, other=0.0).to(tl.float32)
-        s2 = tl.load(sin_ptr + cos_base + half_dim + cols, mask=in_col, other=0.0).to(tl.float32)
+        c1 = tl.load(cos_ptr + cos_base + cols, mask=in_col, other=0.0).to(tl.float32)[None, :]
+        c2 = tl.load(cos_ptr + cos_base + half_dim + cols, mask=in_col, other=0.0).to(tl.float32)[None, :]
+        s1 = tl.load(sin_ptr + cos_base + cols, mask=in_col, other=0.0).to(tl.float32)[None, :]
+        s2 = tl.load(sin_ptr + cos_base + half_dim + cols, mask=in_col, other=0.0).to(tl.float32)[None, :]
         out1 = (y1 * c1 - y2 * s1).to(out_dtype)
         out2 = (y2 * c2 + y1 * s2).to(out_dtype)
     else:
         out1 = y1.to(out_dtype)
         out2 = y2.to(out_dtype)
     if is_q:
-        tl.store(q_out_ptr + base + cols, out1, mask=in_col)
-        tl.store(q_out_ptr + base + half_dim + cols, out2, mask=in_col)
+        tl.store(q_out_ptr + base + cols[None, :], out1, mask=mask)
+        tl.store(q_out_ptr + base + half_dim + cols[None, :], out2, mask=mask)
     else:
-        tl.store(k_out_ptr + base + cols, out1, mask=in_col)
-        tl.store(k_out_ptr + base + half_dim + cols, out2, mask=in_col)
+        tl.store(k_out_ptr + base + cols[None, :], out1, mask=mask)
+        tl.store(k_out_ptr + base + half_dim + cols[None, :], out2, mask=mask)
 
 
-@triton.jit(do_not_specialize=["n_items", "seq_len", "cos_batch"])
+@triton.jit(do_not_specialize=["n_ctas", "seq_len", "cos_batch"])
 def _qk_rms_norm_rope_bthd_bwd_kernel(
     grad_q_ptr,
     grad_k_ptr,
@@ -576,26 +762,28 @@ def _qk_rms_norm_rope_bthd_bwd_kernel(
     rstd_ptr,
     dq_ptr,
     dk_ptr,
-    n_items,
+    n_ctas,
     seq_len,
     cos_batch,
     n_q_heads,
     n_k_heads,
+    q_ctas,
+    ctas_per_tok,
     head_dim,
     half_dim,
     q_scale,
     APPLY_ROPE: tl.constexpr,
     WRITE_Q: tl.constexpr,
     WRITE_K: tl.constexpr,
+    H_TILE: tl.constexpr,
     HALF_BLOCK: tl.constexpr,
 ):
     pid = tl.program_id(0).to(tl.int64)
-    if pid >= n_items:
+    if pid >= n_ctas:
         return
-    total_heads = n_q_heads + n_k_heads
-    tok = pid // total_heads
-    h = pid % total_heads
-    is_q = h < n_q_heads
+    tok = pid // ctas_per_tok
+    h_blk = pid % ctas_per_tok
+    is_q = h_blk < q_ctas
     if is_q and not WRITE_Q:
         return
     if not is_q and not WRITE_K:
@@ -604,49 +792,57 @@ def _qk_rms_norm_rope_bthd_bwd_kernel(
     in_col = cols < half_dim
     dx_dtype = dq_ptr.dtype.element_ty
     if is_q:
-        base = (tok * n_q_heads + h) * head_dim
-        g1 = tl.load(grad_q_ptr + base + cols, mask=in_col, other=0.0).to(tl.float32)
-        g2 = tl.load(grad_q_ptr + base + half_dim + cols, mask=in_col, other=0.0).to(tl.float32)
-        x1 = tl.load(q_ptr + base + cols, mask=in_col, other=0.0).to(tl.float32)
-        x2 = tl.load(q_ptr + base + half_dim + cols, mask=in_col, other=0.0).to(tl.float32)
+        h_offs = h_blk * H_TILE + tl.arange(0, H_TILE)
+        in_h = h_offs < n_q_heads
+        mask = in_h[:, None] & in_col[None, :]
+        base = (tok * n_q_heads + h_offs[:, None]) * head_dim
+        g1 = tl.load(grad_q_ptr + base + cols[None, :], mask=mask, other=0.0).to(tl.float32)
+        g2 = tl.load(grad_q_ptr + base + half_dim + cols[None, :], mask=mask, other=0.0).to(tl.float32)
+        x1 = tl.load(q_ptr + base + cols[None, :], mask=mask, other=0.0).to(tl.float32)
+        x2 = tl.load(q_ptr + base + half_dim + cols[None, :], mask=mask, other=0.0).to(tl.float32)
         scale = q_scale
+        rstd_offs = tok * (n_q_heads + n_k_heads) + h_offs
     else:
-        base = (tok * n_k_heads + (h - n_q_heads)) * head_dim
-        g1 = tl.load(grad_k_ptr + base + cols, mask=in_col, other=0.0).to(tl.float32)
-        g2 = tl.load(grad_k_ptr + base + half_dim + cols, mask=in_col, other=0.0).to(tl.float32)
-        x1 = tl.load(k_ptr + base + cols, mask=in_col, other=0.0).to(tl.float32)
-        x2 = tl.load(k_ptr + base + half_dim + cols, mask=in_col, other=0.0).to(tl.float32)
+        h_offs = (h_blk - q_ctas) * H_TILE + tl.arange(0, H_TILE)
+        in_h = h_offs < n_k_heads
+        mask = in_h[:, None] & in_col[None, :]
+        base = (tok * n_k_heads + h_offs[:, None]) * head_dim
+        g1 = tl.load(grad_k_ptr + base + cols[None, :], mask=mask, other=0.0).to(tl.float32)
+        g2 = tl.load(grad_k_ptr + base + half_dim + cols[None, :], mask=mask, other=0.0).to(tl.float32)
+        x1 = tl.load(k_ptr + base + cols[None, :], mask=mask, other=0.0).to(tl.float32)
+        x2 = tl.load(k_ptr + base + half_dim + cols[None, :], mask=mask, other=0.0).to(tl.float32)
         scale = 1.0
+        rstd_offs = tok * (n_q_heads + n_k_heads) + n_q_heads + h_offs
     if APPLY_ROPE:
         b = tok // seq_len
         t = tok % seq_len
         cos_base = ((b % cos_batch) * seq_len + t) * head_dim
-        c1 = tl.load(cos_ptr + cos_base + cols, mask=in_col, other=0.0).to(tl.float32)
-        c2 = tl.load(cos_ptr + cos_base + half_dim + cols, mask=in_col, other=0.0).to(tl.float32)
-        s1 = tl.load(sin_ptr + cos_base + cols, mask=in_col, other=0.0).to(tl.float32)
-        s2 = tl.load(sin_ptr + cos_base + half_dim + cols, mask=in_col, other=0.0).to(tl.float32)
+        c1 = tl.load(cos_ptr + cos_base + cols, mask=in_col, other=0.0).to(tl.float32)[None, :]
+        c2 = tl.load(cos_ptr + cos_base + half_dim + cols, mask=in_col, other=0.0).to(tl.float32)[None, :]
+        s1 = tl.load(sin_ptr + cos_base + cols, mask=in_col, other=0.0).to(tl.float32)[None, :]
+        s2 = tl.load(sin_ptr + cos_base + half_dim + cols, mask=in_col, other=0.0).to(tl.float32)[None, :]
         dy1 = (g1 * c1 + g2 * s2) * scale
         dy2 = (g2 * c2 - g1 * s1) * scale
     else:
         dy1 = g1 * scale
         dy2 = g2 * scale
-    rstd = tl.load(rstd_ptr + pid)
-    coeff = rstd * rstd * rstd * (tl.sum(dy1 * x1 + dy2 * x2, axis=0) / head_dim)
-    dx1 = (dy1 * rstd - x1 * coeff).to(dx_dtype)
-    dx2 = (dy2 * rstd - x2 * coeff).to(dx_dtype)
+    rstd = tl.load(rstd_ptr + rstd_offs, mask=in_h, other=0.0)
+    coeff = rstd * rstd * rstd * (tl.sum(dy1 * x1 + dy2 * x2, axis=1) / head_dim)
+    dx1 = (dy1 * rstd[:, None] - x1 * coeff[:, None]).to(dx_dtype)
+    dx2 = (dy2 * rstd[:, None] - x2 * coeff[:, None]).to(dx_dtype)
     if is_q:
-        tl.store(dq_ptr + base + cols, dx1, mask=in_col)
-        tl.store(dq_ptr + base + half_dim + cols, dx2, mask=in_col)
+        tl.store(dq_ptr + base + cols[None, :], dx1, mask=mask)
+        tl.store(dq_ptr + base + half_dim + cols[None, :], dx2, mask=mask)
     else:
-        tl.store(dk_ptr + base + cols, dx1, mask=in_col)
-        tl.store(dk_ptr + base + half_dim + cols, dx2, mask=in_col)
+        tl.store(dk_ptr + base + cols[None, :], dx1, mask=mask)
+        tl.store(dk_ptr + base + half_dim + cols[None, :], dx2, mask=mask)
 
 
 @triton.jit(do_not_specialize=["n_src"])
 def _input_scaled_norm_unpermute_fwd_kernel(
     y_raw_ptr,
-    scale_ptr,
     weight_ptr,
+    weight_sw_ptr,
     inv_map_ptr,
     out_ptr,
     rstd_ptr,
@@ -663,7 +859,7 @@ def _input_scaled_norm_unpermute_fwd_kernel(
     mask = cols < hidden
     out_dtype = out_ptr.dtype.element_ty
     y_dtype = y_raw_ptr.dtype.element_ty
-    scale = tl.load(scale_ptr + cols, mask=mask, other=0.0)
+    scale = _load_centered_scale(weight_ptr, cols, mask)
     acc = tl.zeros((BLOCK,), dtype=tl.float32)
     for k in tl.static_range(TOP_K):
         src_row = tl.load(inv_map_ptr + row * TOP_K + k).to(tl.int64)
@@ -673,7 +869,7 @@ def _input_scaled_norm_unpermute_fwd_kernel(
             rstd = tl.rsqrt(tl.sum(z * z, axis=0) / hidden + eps)
             tl.store(rstd_ptr + src_row, rstd)
             normed = (z * rstd).to(y_dtype).to(tl.float32)
-            w = tl.load(weight_ptr + src_row).to(tl.float32)
+            w = tl.load(weight_sw_ptr + src_row).to(tl.float32)
             acc += normed * w
     tl.store(out_ptr + row * hidden + cols, acc.to(out_dtype), mask=mask)
 
@@ -682,9 +878,9 @@ def _input_scaled_norm_unpermute_fwd_kernel(
 def _input_scaled_norm_unpermute_bwd_kernel(
     grad_out_ptr,
     y_raw_ptr,
-    scale_ptr,
-    rstd_ptr,
     weight_ptr,
+    rstd_ptr,
+    weight_sw_ptr,
     token_idx_ptr,
     dy_raw_ptr,
     grad_weight_ptr,
@@ -701,11 +897,11 @@ def _input_scaled_norm_unpermute_bwd_kernel(
     mask = cols < hidden
     y_dtype = y_raw_ptr.dtype.element_ty
     token = tl.load(token_idx_ptr + row).to(tl.int64)
-    w = tl.load(weight_ptr + row).to(tl.float32)
+    w = tl.load(weight_sw_ptr + row).to(tl.float32)
     rstd = tl.load(rstd_ptr + row)
     grad = tl.load(grad_out_ptr + token * grad_out_stride + cols, mask=mask, other=0.0).to(tl.float32)
     y = tl.load(y_raw_ptr + row * hidden + cols, mask=mask, other=0.0).to(tl.float32)
-    scale = tl.load(scale_ptr + cols, mask=mask, other=0.0)
+    scale = _load_centered_scale(weight_ptr, cols, mask)
     z = (y * scale).to(y_dtype).to(tl.float32)
     if weight_grad:
         normed = (z * rstd).to(y_dtype).to(tl.float32)
@@ -743,30 +939,40 @@ class _CenteredRMSNorm(torch.autograd.Function):
         hidden = weight.numel()
         require_shape(x, (x.numel() // hidden, hidden), "x")
         x_2d = x.contiguous()
-        # Matches upstream's `(1.0 + self.weight).float()` rounding in weight.dtype before upcasting.
-        scale = (1.0 + weight).float().contiguous()
+        w_1d = weight.contiguous()
         n_rows = x_2d.shape[0]
         out = torch.empty_like(x_2d)
         rstd = torch.empty(n_rows, device=x_2d.device, dtype=torch.float32)
+        block, single_pass, num_warps = _norm_launch(hidden)
         _centered_rms_norm_fwd_kernel[(n_rows,)](
-            x_2d, scale, out, rstd, n_rows, hidden, eps, BLOCK=_norm_block(hidden)
+            x_2d, w_1d, out, rstd, n_rows, hidden, eps, SINGLE_PASS=single_pass, BLOCK=block, num_warps=num_warps
         )
-        ctx.save_for_backward(x_2d, weight, rstd)
+        ctx.save_for_backward(x_2d, w_1d, rstd)
+        ctx.weight_shape = weight.shape
         return out
 
     @staticmethod
     @once_differentiable
     def backward(ctx, grad_out: torch.Tensor):
-        x_2d, weight, rstd = ctx.saved_tensors
-        hidden = weight.numel()
+        x_2d, w_1d, rstd = ctx.saved_tensors
+        hidden = w_1d.numel()
         n_rows = x_2d.shape[0]
         grad_2d = grad_out.contiguous()
-        scale = (1.0 + weight).float().contiguous()
         dx = None
         if ctx.needs_input_grad[0]:
             dx = torch.empty_like(x_2d)
+            block, single_pass, num_warps = _norm_launch(hidden)
             _centered_rms_norm_bwd_kernel[(n_rows,)](
-                grad_2d, x_2d, scale, rstd, dx, n_rows, hidden, BLOCK=_norm_block(hidden)
+                grad_2d,
+                x_2d,
+                w_1d,
+                rstd,
+                dx,
+                n_rows,
+                hidden,
+                SINGLE_PASS=single_pass,
+                BLOCK=block,
+                num_warps=num_warps,
             )
         dweight = None
         if ctx.needs_input_grad[1]:
@@ -775,7 +981,7 @@ class _CenteredRMSNorm(torch.autograd.Function):
                 stop = start + _WEIGHT_GRAD_ROWS
                 normalized = x_2d[start:stop].float() * rstd[start:stop].unsqueeze(-1)
                 dweight += (grad_2d[start:stop].float() * normalized).sum(dim=0)
-            dweight = dweight.reshape(weight.shape).to(weight.dtype)
+            dweight = dweight.reshape(ctx.weight_shape).to(w_1d.dtype)
         return dx, dweight, None
 
 
@@ -785,32 +991,44 @@ class _InputScaledRMSNorm(torch.autograd.Function):
         hidden = weight.numel()
         require_shape(x, (x.numel() // hidden, hidden), "x")
         x_2d = x.contiguous()
-        scale = (1.0 + weight).float().contiguous()
+        w_1d = weight.contiguous()
         n_rows = x_2d.shape[0]
         out = torch.empty_like(x_2d)
         rstd = torch.empty(n_rows, device=x_2d.device, dtype=torch.float32)
+        block, single_pass, num_warps = _norm_launch(hidden)
         _input_scaled_rms_norm_fwd_kernel[(n_rows,)](
-            x_2d, scale, out, rstd, n_rows, hidden, eps, BLOCK=_norm_block(hidden)
+            x_2d, w_1d, out, rstd, n_rows, hidden, eps, SINGLE_PASS=single_pass, BLOCK=block, num_warps=num_warps
         )
-        ctx.save_for_backward(x_2d, weight, rstd)
+        ctx.save_for_backward(x_2d, w_1d, rstd)
+        ctx.weight_shape = weight.shape
         return out
 
     @staticmethod
     @once_differentiable
     def backward(ctx, grad_out: torch.Tensor):
-        x_2d, weight, rstd = ctx.saved_tensors
-        hidden = weight.numel()
+        x_2d, w_1d, rstd = ctx.saved_tensors
+        hidden = w_1d.numel()
         n_rows = x_2d.shape[0]
         grad_2d = grad_out.contiguous()
-        scale = (1.0 + weight).float().contiguous()
         dx = None
         if ctx.needs_input_grad[0]:
             dx = torch.empty_like(x_2d)
+            block, single_pass, num_warps = _norm_launch(hidden)
             _input_scaled_rms_norm_bwd_kernel[(n_rows,)](
-                grad_2d, x_2d, scale, rstd, dx, n_rows, hidden, BLOCK=_norm_block(hidden)
+                grad_2d,
+                x_2d,
+                w_1d,
+                rstd,
+                dx,
+                n_rows,
+                hidden,
+                SINGLE_PASS=single_pass,
+                BLOCK=block,
+                num_warps=num_warps,
             )
         dweight = None
         if ctx.needs_input_grad[1]:
+            scale = (1.0 + w_1d).float()
             dweight = torch.zeros(hidden, device=x_2d.device, dtype=torch.float32)
             for start in range(0, n_rows, _WEIGHT_GRAD_ROWS):
                 stop = start + _WEIGHT_GRAD_ROWS
@@ -821,7 +1039,7 @@ class _InputScaledRMSNorm(torch.autograd.Function):
                 dot_chunk = (dy_chunk * z_chunk).mean(dim=-1, keepdim=True)
                 dz_chunk = dy_chunk * r_chunk - z_chunk * (r_chunk * r_chunk * r_chunk) * dot_chunk
                 dweight += (dz_chunk * x_chunk).sum(dim=0)
-            dweight = dweight.reshape(weight.shape).to(weight.dtype)
+            dweight = dweight.reshape(ctx.weight_shape).to(w_1d.dtype)
         return dx, dweight, None
 
 
@@ -841,15 +1059,16 @@ class _ResidualGateMix(torch.autograd.Function):
         require_shape(hidden_states, (n_rows, hidden), "hidden_states")
         res_2d = residual.contiguous()
         hid_2d = hidden_states.contiguous()
-        alpha, beta = _residual_gate_coeffs(gate, temperature, eps)
+        gate_1d = gate.contiguous()
         out = torch.empty_like(res_2d)
         block = min(_RESIDUAL_BLOCK, triton.next_power_of_2(hidden))
         grid = (n_rows, triton.cdiv(hidden, block))
-        _residual_gate_fwd_kernel[grid](res_2d, hid_2d, alpha, beta, out, n_rows, hidden, BLOCK=block)
+        _residual_gate_fwd_kernel[grid](res_2d, hid_2d, gate_1d, out, n_rows, hidden, temperature, eps, BLOCK=block)
         if ctx.needs_input_grad[2]:
-            ctx.save_for_backward(alpha, beta, gate, res_2d, hid_2d)
+            ctx.save_for_backward(gate_1d, res_2d, hid_2d)
         else:
-            ctx.save_for_backward(alpha, beta)
+            ctx.save_for_backward(gate_1d)
+        ctx.gate_shape = gate.shape
         ctx.temperature = temperature
         ctx.eps = eps
         ctx.res_dtype = res_2d.dtype
@@ -860,7 +1079,7 @@ class _ResidualGateMix(torch.autograd.Function):
     @once_differentiable
     def backward(ctx, grad_out: torch.Tensor):
         saved = ctx.saved_tensors
-        alpha, beta = saved[0], saved[1]
+        gate_1d = saved[0]
         grad_2d = grad_out.contiguous()
         n_rows, hidden = grad_2d.shape
         write_res = ctx.needs_input_grad[0]
@@ -872,19 +1091,21 @@ class _ResidualGateMix(torch.autograd.Function):
             grid = (n_rows, triton.cdiv(hidden, block))
             _residual_gate_bwd_kernel[grid](
                 grad_2d,
-                alpha,
-                beta,
+                gate_1d,
                 d_res,
                 d_hid,
                 n_rows,
                 hidden,
+                ctx.temperature,
+                ctx.eps,
                 WRITE_RES=write_res,
                 WRITE_HID=write_hid,
                 BLOCK=block,
             )
         d_gate = None
         if ctx.needs_input_grad[2]:
-            gate, res_2d, hid_2d = saved[2], saved[3], saved[4]
+            res_2d, hid_2d = saved[1], saved[2]
+            alpha, beta = _residual_gate_coeffs(gate_1d, ctx.temperature, ctx.eps)
             d_alpha = torch.zeros(hidden, device=grad_2d.device, dtype=torch.float32)
             d_beta = torch.zeros(hidden, device=grad_2d.device, dtype=torch.float32)
             for start in range(0, n_rows, _WEIGHT_GRAD_ROWS):
@@ -892,7 +1113,9 @@ class _ResidualGateMix(torch.autograd.Function):
                 dy_chunk = grad_2d[start:stop].float()
                 d_alpha += (dy_chunk * res_2d[start:stop].float()).sum(dim=0)
                 d_beta += (dy_chunk * hid_2d[start:stop].float()).sum(dim=0)
-            d_gate = _residual_gate_param_grad(gate, alpha, beta, d_alpha, d_beta, ctx.temperature, ctx.eps)
+            d_gate = _residual_gate_param_grad(
+                gate_1d.reshape(ctx.gate_shape), alpha, beta, d_alpha, d_beta, ctx.temperature, ctx.eps
+            )
         return (d_res if write_res else None), (d_hid if write_hid else None), d_gate, None, None
 
 
@@ -913,16 +1136,30 @@ class _RMSNormResidualGate(torch.autograd.Function):
         require_shape(x, (n_rows, hidden), "x")
         res_2d = residual.contiguous()
         x_2d = x.contiguous()
-        alpha, beta = _residual_gate_coeffs(gate, temperature, gate_eps)
+        gate_1d = gate.contiguous()
         out = torch.empty_like(res_2d)
         rstd = torch.empty(n_rows, device=x_2d.device, dtype=torch.float32)
+        block, single_pass, num_warps = _norm_launch(hidden)
         _rms_norm_residual_gate_fwd_kernel[(n_rows,)](
-            res_2d, x_2d, alpha, beta, out, rstd, n_rows, hidden, norm_eps, BLOCK=_norm_block(hidden)
+            res_2d,
+            x_2d,
+            gate_1d,
+            out,
+            rstd,
+            n_rows,
+            hidden,
+            temperature,
+            gate_eps,
+            norm_eps,
+            SINGLE_PASS=single_pass,
+            BLOCK=block,
+            num_warps=num_warps,
         )
         if ctx.needs_input_grad[2]:
-            ctx.save_for_backward(x_2d, rstd, alpha, beta, gate, res_2d)
+            ctx.save_for_backward(x_2d, rstd, gate_1d, res_2d)
         else:
-            ctx.save_for_backward(x_2d, rstd, alpha, beta)
+            ctx.save_for_backward(x_2d, rstd, gate_1d)
+        ctx.gate_shape = gate.shape
         ctx.temperature = temperature
         ctx.gate_eps = gate_eps
         ctx.res_dtype = res_2d.dtype
@@ -932,7 +1169,7 @@ class _RMSNormResidualGate(torch.autograd.Function):
     @once_differentiable
     def backward(ctx, grad_out: torch.Tensor):
         saved = ctx.saved_tensors
-        x_2d, rstd, alpha, beta = saved[0], saved[1], saved[2], saved[3]
+        x_2d, rstd, gate_1d = saved[0], saved[1], saved[2]
         grad_2d = grad_out.contiguous()
         n_rows, hidden = x_2d.shape
         write_res = ctx.needs_input_grad[0]
@@ -940,23 +1177,28 @@ class _RMSNormResidualGate(torch.autograd.Function):
         d_res = torch.empty(n_rows, hidden, device=grad_2d.device, dtype=ctx.res_dtype) if write_res else grad_2d
         d_x = torch.empty_like(x_2d) if write_x else x_2d
         if write_res or write_x:
+            block, single_pass, num_warps = _norm_launch(hidden)
             _rms_norm_residual_gate_bwd_kernel[(n_rows,)](
                 grad_2d,
                 x_2d,
                 rstd,
-                alpha,
-                beta,
+                gate_1d,
                 d_res,
                 d_x,
                 n_rows,
                 hidden,
+                ctx.temperature,
+                ctx.gate_eps,
                 WRITE_RES=write_res,
                 WRITE_X=write_x,
-                BLOCK=_norm_block(hidden),
+                SINGLE_PASS=single_pass,
+                BLOCK=block,
+                num_warps=num_warps,
             )
         d_gate = None
         if ctx.needs_input_grad[2]:
-            gate, res_2d = saved[4], saved[5]
+            res_2d = saved[3]
+            alpha, beta = _residual_gate_coeffs(gate_1d, ctx.temperature, ctx.gate_eps)
             d_alpha = torch.zeros(hidden, device=grad_2d.device, dtype=torch.float32)
             d_beta = torch.zeros(hidden, device=grad_2d.device, dtype=torch.float32)
             for start in range(0, n_rows, _WEIGHT_GRAD_ROWS):
@@ -965,7 +1207,9 @@ class _RMSNormResidualGate(torch.autograd.Function):
                 normed = (x_2d[start:stop].float() * rstd[start:stop].unsqueeze(-1)).to(x_2d.dtype).float()
                 d_alpha += (dy_chunk * res_2d[start:stop].float()).sum(dim=0)
                 d_beta += (dy_chunk * normed).sum(dim=0)
-            d_gate = _residual_gate_param_grad(gate, alpha, beta, d_alpha, d_beta, ctx.temperature, ctx.gate_eps)
+            d_gate = _residual_gate_param_grad(
+                gate_1d.reshape(ctx.gate_shape), alpha, beta, d_alpha, d_beta, ctx.temperature, ctx.gate_eps
+            )
         return (d_res if write_res else None), (d_x if write_x else None), d_gate, None, None, None
 
 
@@ -987,17 +1231,33 @@ class _InputScaledRMSNormResidualGate(torch.autograd.Function):
         require_shape(x, (n_rows, hidden), "x")
         res_2d = residual.contiguous()
         x_2d = x.contiguous()
-        scale = (1.0 + norm_weight).float().contiguous()
-        alpha, beta = _residual_gate_coeffs(gate, temperature, gate_eps)
+        nw_1d = norm_weight.contiguous()
+        gate_1d = gate.contiguous()
         out = torch.empty_like(res_2d)
         rstd = torch.empty(n_rows, device=x_2d.device, dtype=torch.float32)
+        block, single_pass, num_warps = _norm_launch(hidden)
         _input_scaled_rms_norm_residual_gate_fwd_kernel[(n_rows,)](
-            res_2d, x_2d, scale, alpha, beta, out, rstd, n_rows, hidden, norm_eps, BLOCK=_norm_block(hidden)
+            res_2d,
+            x_2d,
+            nw_1d,
+            gate_1d,
+            out,
+            rstd,
+            n_rows,
+            hidden,
+            temperature,
+            gate_eps,
+            norm_eps,
+            SINGLE_PASS=single_pass,
+            BLOCK=block,
+            num_warps=num_warps,
         )
         if ctx.needs_input_grad[3]:
-            ctx.save_for_backward(x_2d, norm_weight, rstd, alpha, beta, gate, res_2d)
+            ctx.save_for_backward(x_2d, nw_1d, rstd, gate_1d, res_2d)
         else:
-            ctx.save_for_backward(x_2d, norm_weight, rstd, alpha, beta)
+            ctx.save_for_backward(x_2d, nw_1d, rstd, gate_1d)
+        ctx.weight_shape = norm_weight.shape
+        ctx.gate_shape = gate.shape
         ctx.temperature = temperature
         ctx.gate_eps = gate_eps
         ctx.res_dtype = res_2d.dtype
@@ -1007,39 +1267,44 @@ class _InputScaledRMSNormResidualGate(torch.autograd.Function):
     @once_differentiable
     def backward(ctx, grad_out: torch.Tensor):
         saved = ctx.saved_tensors
-        x_2d, norm_weight, rstd, alpha, beta = saved[0], saved[1], saved[2], saved[3], saved[4]
+        x_2d, nw_1d, rstd, gate_1d = saved[0], saved[1], saved[2], saved[3]
         grad_2d = grad_out.contiguous()
         n_rows, hidden = x_2d.shape
-        scale = (1.0 + norm_weight).float().contiguous()
         write_res = ctx.needs_input_grad[0]
         write_x = ctx.needs_input_grad[1]
         d_res = torch.empty(n_rows, hidden, device=grad_2d.device, dtype=ctx.res_dtype) if write_res else grad_2d
         d_x = torch.empty_like(x_2d) if write_x else x_2d
         if write_res or write_x:
+            block, single_pass, num_warps = _norm_launch(hidden)
             _input_scaled_rms_norm_residual_gate_bwd_kernel[(n_rows,)](
                 grad_2d,
                 x_2d,
-                scale,
+                nw_1d,
                 rstd,
-                alpha,
-                beta,
+                gate_1d,
                 d_res,
                 d_x,
                 n_rows,
                 hidden,
+                ctx.temperature,
+                ctx.gate_eps,
                 WRITE_RES=write_res,
                 WRITE_X=write_x,
-                BLOCK=_norm_block(hidden),
+                SINGLE_PASS=single_pass,
+                BLOCK=block,
+                num_warps=num_warps,
             )
         d_weight = None
         d_gate = None
         need_w = ctx.needs_input_grad[2]
         need_g = ctx.needs_input_grad[3]
         if need_w or need_g:
+            scale = (1.0 + nw_1d).float()
+            alpha, beta = _residual_gate_coeffs(gate_1d, ctx.temperature, ctx.gate_eps)
             d_w_acc = torch.zeros(hidden, device=grad_2d.device, dtype=torch.float32) if need_w else None
             d_alpha = torch.zeros(hidden, device=grad_2d.device, dtype=torch.float32) if need_g else None
             d_beta = torch.zeros(hidden, device=grad_2d.device, dtype=torch.float32) if need_g else None
-            res_2d = saved[6] if need_g else None
+            res_2d = saved[4] if need_g else None
             for start in range(0, n_rows, _WEIGHT_GRAD_ROWS):
                 stop = start + _WEIGHT_GRAD_ROWS
                 dy_chunk = grad_2d[start:stop].float()
@@ -1056,10 +1321,11 @@ class _InputScaledRMSNormResidualGate(torch.autograd.Function):
                     d_alpha += (dy_chunk * res_2d[start:stop].float()).sum(dim=0)
                     d_beta += (dy_chunk * normed).sum(dim=0)
             if need_w and d_w_acc is not None:
-                d_weight = d_w_acc.reshape(norm_weight.shape).to(norm_weight.dtype)
+                d_weight = d_w_acc.reshape(ctx.weight_shape).to(nw_1d.dtype)
             if need_g and d_alpha is not None and d_beta is not None:
-                gate = saved[5]
-                d_gate = _residual_gate_param_grad(gate, alpha, beta, d_alpha, d_beta, ctx.temperature, ctx.gate_eps)
+                d_gate = _residual_gate_param_grad(
+                    gate_1d.reshape(ctx.gate_shape), alpha, beta, d_alpha, d_beta, ctx.temperature, ctx.gate_eps
+                )
         return (d_res if write_res else None), (d_x if write_x else None), d_weight, d_gate, None, None, None
 
 
@@ -1072,8 +1338,25 @@ class _RMSNormSigmoidGate(torch.autograd.Function):
         g_2d = gate_logits.reshape(n_rows, head_dim).contiguous()
         out = torch.empty_like(x_2d)
         rstd = torch.empty(n_rows, device=x_2d.device, dtype=torch.float32)
-        _rms_norm_sigmoid_gate_fwd_kernel[(n_rows,)](
-            x_2d, g_2d, out, rstd, n_rows, head_dim, eps, BLOCK=_norm_block(head_dim)
+        rows_per_cta = _head_tile(head_dim)
+        if head_dim <= 256:
+            block, single_pass, num_warps = triton.next_power_of_2(head_dim), True, 4
+            grid = (triton.cdiv(n_rows, rows_per_cta),)
+        else:
+            block, single_pass, num_warps = _norm_launch(head_dim)
+            grid = (n_rows,)
+        _rms_norm_sigmoid_gate_fwd_kernel[grid](
+            x_2d,
+            g_2d,
+            out,
+            rstd,
+            n_rows,
+            head_dim,
+            eps,
+            ROWS_PER_CTA=rows_per_cta,
+            SINGLE_PASS=single_pass,
+            BLOCK=block,
+            num_warps=num_warps,
         )
         ctx.save_for_backward(x_2d, g_2d, rstd)
         ctx.orig_shape = x.shape
@@ -1091,7 +1374,14 @@ class _RMSNormSigmoidGate(torch.autograd.Function):
         d_x = torch.empty_like(x_2d) if write_x else x_2d
         d_gate = torch.empty_like(g_2d) if write_gate else g_2d
         if write_x or write_gate:
-            _rms_norm_sigmoid_gate_bwd_kernel[(n_rows,)](
+            rows_per_cta = _head_tile(head_dim)
+            if head_dim <= 256:
+                block, single_pass, num_warps = triton.next_power_of_2(head_dim), True, 4
+                grid = (triton.cdiv(n_rows, rows_per_cta),)
+            else:
+                block, single_pass, num_warps = _norm_launch(head_dim)
+                grid = (n_rows,)
+            _rms_norm_sigmoid_gate_bwd_kernel[grid](
                 grad_2d,
                 x_2d,
                 g_2d,
@@ -1102,7 +1392,10 @@ class _RMSNormSigmoidGate(torch.autograd.Function):
                 head_dim,
                 WRITE_X=write_x,
                 WRITE_GATE=write_gate,
-                BLOCK=_norm_block(head_dim),
+                ROWS_PER_CTA=rows_per_cta,
+                SINGLE_PASS=single_pass,
+                BLOCK=block,
+                num_warps=num_warps,
             )
         return (
             (d_x.view(ctx.orig_shape) if write_x else None),
@@ -1136,12 +1429,17 @@ class _QKRMSNormRopeBTHD(torch.autograd.Function):
             cos_3d = q_4d
             sin_3d = q_4d
             cos_batch = 1
-        n_items = batch * seq_len * (n_q_heads + n_k_heads)
+        h_tile = _head_tile(head_dim)
+        q_ctas = triton.cdiv(n_q_heads, h_tile)
+        k_ctas = triton.cdiv(n_k_heads, h_tile)
+        ctas_per_tok = q_ctas + k_ctas
+        n_ctas = batch * seq_len * ctas_per_tok
         q_out = torch.empty_like(q_4d)
         k_out = torch.empty_like(k_4d)
-        rstd = torch.empty(n_items, device=q_4d.device, dtype=torch.float32)
+        rstd = torch.empty(batch * seq_len * (n_q_heads + n_k_heads), device=q_4d.device, dtype=torch.float32)
         half_block = triton.next_power_of_2(half_dim)
-        _qk_rms_norm_rope_bthd_fwd_kernel[(n_items,)](
+        num_warps = 4 if half_block <= 512 else 8
+        _qk_rms_norm_rope_bthd_fwd_kernel[(n_ctas,)](
             q_4d,
             k_4d,
             cos_3d,
@@ -1149,17 +1447,21 @@ class _QKRMSNormRopeBTHD(torch.autograd.Function):
             q_out,
             k_out,
             rstd,
-            n_items,
+            n_ctas,
             seq_len,
             cos_batch,
             n_q_heads,
             n_k_heads,
+            q_ctas,
+            ctas_per_tok,
             head_dim,
             half_dim,
             eps,
             q_scale,
             APPLY_ROPE=apply_rope,
+            H_TILE=h_tile,
             HALF_BLOCK=half_block,
+            num_warps=num_warps,
         )
         if apply_rope:
             ctx.save_for_backward(q_4d, k_4d, rstd, cos_3d, sin_3d)
@@ -1177,7 +1479,11 @@ class _QKRMSNormRopeBTHD(torch.autograd.Function):
         batch, seq_len, n_q_heads, head_dim = q_4d.shape
         n_k_heads = k_4d.shape[2]
         half_dim = head_dim // 2
-        n_items = batch * seq_len * (n_q_heads + n_k_heads)
+        h_tile = _head_tile(head_dim)
+        q_ctas = triton.cdiv(n_q_heads, h_tile)
+        k_ctas = triton.cdiv(n_k_heads, h_tile)
+        ctas_per_tok = q_ctas + k_ctas
+        n_ctas = batch * seq_len * ctas_per_tok
         write_q = ctx.needs_input_grad[0] and grad_q is not None
         write_k = ctx.needs_input_grad[1] and grad_k is not None
         dq = torch.empty_like(q_4d) if write_q else q_4d
@@ -1192,7 +1498,9 @@ class _QKRMSNormRopeBTHD(torch.autograd.Function):
                 cos_3d = q_4d
                 sin_3d = q_4d
                 cos_batch = 1
-            _qk_rms_norm_rope_bthd_bwd_kernel[(n_items,)](
+            half_block = triton.next_power_of_2(half_dim)
+            num_warps = 4 if half_block <= 512 else 8
+            _qk_rms_norm_rope_bthd_bwd_kernel[(n_ctas,)](
                 gq_4d,
                 gk_4d,
                 q_4d,
@@ -1202,18 +1510,22 @@ class _QKRMSNormRopeBTHD(torch.autograd.Function):
                 rstd,
                 dq,
                 dk,
-                n_items,
+                n_ctas,
                 seq_len,
                 cos_batch,
                 n_q_heads,
                 n_k_heads,
+                q_ctas,
+                ctas_per_tok,
                 head_dim,
                 half_dim,
                 ctx.q_scale,
                 APPLY_ROPE=ctx.apply_rope,
                 WRITE_Q=write_q,
                 WRITE_K=write_k,
-                HALF_BLOCK=triton.next_power_of_2(half_dim),
+                H_TILE=h_tile,
+                HALF_BLOCK=half_block,
+                num_warps=num_warps,
             )
         return (dq if write_q else None), (dk if write_k else None), None, None, None, None
 
@@ -1232,7 +1544,7 @@ class _InputScaledRMSNormWeightedUnpermute(torch.autograd.Function):
         n_src, hidden = y_raw.shape
         n_out, top_k = inv_map.shape
         y_2d = y_raw.contiguous()
-        scale = (1.0 + norm_weight).float().contiguous()
+        nw_1d = norm_weight.contiguous()
         w_1d = sorted_weights.contiguous()
         inv_2d = inv_map.contiguous()
         out = torch.empty((n_out, hidden), device=y_2d.device, dtype=y_2d.dtype)
@@ -1241,7 +1553,7 @@ class _InputScaledRMSNormWeightedUnpermute(torch.autograd.Function):
             block = triton.next_power_of_2(hidden)
             _input_scaled_norm_unpermute_fwd_kernel[(n_out,)](
                 y_2d,
-                scale,
+                nw_1d,
                 w_1d,
                 inv_2d,
                 out,
@@ -1253,17 +1565,17 @@ class _InputScaledRMSNormWeightedUnpermute(torch.autograd.Function):
                 BLOCK=block,
                 num_warps=8 if block >= 2048 else 4,
             )
-        ctx.save_for_backward(y_2d, norm_weight, rstd, w_1d, sorted_token_idx.contiguous())
+        ctx.save_for_backward(y_2d, nw_1d, rstd, w_1d, sorted_token_idx.contiguous())
+        ctx.weight_shape = norm_weight.shape
         return out
 
     @staticmethod
     @once_differentiable
     def backward(ctx, grad_out: torch.Tensor):
-        y_2d, norm_weight, rstd, w_1d, sorted_token_idx = ctx.saved_tensors
+        y_2d, nw_1d, rstd, w_1d, sorted_token_idx = ctx.saved_tensors
         n_src, hidden = y_2d.shape
         if grad_out.stride(-1) != 1:
             grad_out = grad_out.contiguous()
-        scale = (1.0 + norm_weight).float().contiguous()
         need_y = ctx.needs_input_grad[0]
         need_nw = ctx.needs_input_grad[1]
         need_sw = ctx.needs_input_grad[2]
@@ -1274,7 +1586,7 @@ class _InputScaledRMSNormWeightedUnpermute(torch.autograd.Function):
             _input_scaled_norm_unpermute_bwd_kernel[(n_src,)](
                 grad_out,
                 y_2d,
-                scale,
+                nw_1d,
                 rstd,
                 w_1d,
                 sorted_token_idx,
@@ -1289,6 +1601,7 @@ class _InputScaledRMSNormWeightedUnpermute(torch.autograd.Function):
             )
         d_nw = None
         if need_nw:
+            scale = (1.0 + nw_1d).float()
             d_nw_acc = torch.zeros(hidden, device=y_2d.device, dtype=torch.float32)
             for start in range(0, n_src, _WEIGHT_GRAD_ROWS):
                 stop = start + _WEIGHT_GRAD_ROWS
@@ -1302,7 +1615,7 @@ class _InputScaledRMSNormWeightedUnpermute(torch.autograd.Function):
                 dot_chunk = (d_normed * z_chunk).mean(dim=-1, keepdim=True)
                 dz_chunk = d_normed * r_chunk - z_chunk * (r_chunk * r_chunk * r_chunk) * dot_chunk
                 d_nw_acc += (dz_chunk * y_chunk).sum(dim=0)
-            d_nw = d_nw_acc.reshape(norm_weight.shape).to(norm_weight.dtype)
+            d_nw = d_nw_acc.reshape(ctx.weight_shape).to(nw_1d.dtype)
         return (
             dy_raw if need_y else None,
             d_nw,
@@ -1430,7 +1743,7 @@ def replay_frozen_sigmoid_router(
 
 def warm_split3_router(num_experts: int, hidden: int, device: torch.device) -> None:
     """Compile the 3-split router reduction kernel for ``num_experts`` on one synthetic row."""
-    if device.type != "cuda" or num_experts > _MAX_NORM_BLOCK:
+    if device.type != "cuda" or num_experts > _MULTI_PASS_NORM_BLOCK:
         return
     x = torch.zeros((1, hidden), device=device, dtype=torch.bfloat16)
     w_cat3 = torch.zeros((3 * num_experts, hidden), device=device, dtype=torch.bfloat16)

@@ -97,12 +97,12 @@ def test_fused_attn_lora_matches_peft_and_rejects_unsupported_variants():
     cfg = MuseSparkTextConfig(**TINY_MUSE_SPARK_TEXT_CONFIG)
     attn = MuseSparkTextAttention(cfg, layer_idx=0).float()
     lora_cfg = LoraConfig(
-        r=4, lora_alpha=8, lora_dropout=0.0, target_modules=["q_proj", "k_proj", "v_proj", "gate_proj"]
+        r=4, lora_alpha=8, lora_dropout=0.0, target_modules=["q_proj", "k_proj", "v_proj", "gate_proj", "o_proj"]
     )
     peft_attn = inject_adapter_in_model(lora_cfg, attn)
     for name, param in peft_attn.named_parameters():
         param.requires_grad_("lora_" in name)
-    for proj in (peft_attn.q_proj, peft_attn.k_proj, peft_attn.v_proj, peft_attn.gate_proj):
+    for proj in (peft_attn.q_proj, peft_attn.k_proj, peft_attn.v_proj, peft_attn.gate_proj, peft_attn.o_proj):
         with torch.no_grad():
             proj.lora_B["default"].weight.normal_(std=0.2)
 
@@ -130,6 +130,25 @@ def test_fused_attn_lora_matches_peft_and_rejects_unsupported_variants():
             torch.testing.assert_close(x_fus.grad, ref_dx, rtol=1e-5, atol=1e-5)
         for name, ref_g in ref_grads.items():
             param = dict(peft_attn.named_parameters())[name]
+            torch.testing.assert_close(param.grad, ref_g, rtol=1e-5, atol=1e-5)
+
+        o_in_ref = torch.randn(2, 7, peft_attn.o_proj.in_features, requires_grad=req_x)
+        o_in_fus = o_in_ref.detach().clone().requires_grad_(req_x)
+        o_r = peft_attn.o_proj(o_in_ref)
+        o_cot = torch.randn_like(o_r)
+        peft_attn.zero_grad()
+        (o_r * o_cot).sum().backward()
+        ref_o_grads = {n: p.grad.clone() for n, p in peft_attn.o_proj.named_parameters() if p.grad is not None}
+        ref_o_dx = o_in_ref.grad.clone() if req_x else None
+
+        peft_attn.zero_grad()
+        o_f = family._project_single_lora(peft_attn.o_proj, o_in_fus)
+        (o_f * o_cot).sum().backward()
+        torch.testing.assert_close(o_f, o_r, rtol=1e-5, atol=1e-5)
+        if req_x:
+            torch.testing.assert_close(o_in_fus.grad, ref_o_dx, rtol=1e-5, atol=1e-5)
+        for name, ref_g in ref_o_grads.items():
+            param = dict(peft_attn.o_proj.named_parameters())[name]
             torch.testing.assert_close(param.grad, ref_g, rtol=1e-5, atol=1e-5)
 
     # Dropout > 0 and unfrozen base weights must decline fusion.
