@@ -15,6 +15,7 @@ int bpe_merge_stack_ids(const BpeModel *m, int32_t *syms, int n) {
             pair_merged[i] = nid;
         } else {
             pair_rank[i] = UINT32_MAX;
+            pair_merged[i] = 0;
         }
     }
     while (n > 1) {

@@ -1750,5 +1750,65 @@ def test_simd_scan_many_added_starts_and_single_pass_json_locator() -> None:
         sp_enc.close()
 
 
+def test_direct_vocab_255_byte_boundary_and_overflow_guards() -> None:
+    """DirectVocabSlot supports 255B tokens, rejects >255B when ignore_merges=True, and keeps ignore_merges=False native."""
+
+    def _make_tok(tok_bytes: bytes, *, ignore_merges: bool) -> Tokenizer:
+        vocab: dict[str, int] = {_B2U[b]: b for b in range(256)}
+        vocab[_bl(tok_bytes)] = 256
+        tok = Tokenizer(models.BPE(vocab=vocab, merges=[], ignore_merges=ignore_merges))
+        tok.pre_tokenizer = pre_tokenizers.Sequence(
+            [
+                pre_tokenizers.Split(Regex(_REGEX_BY_NAME["qwen3"]), behavior="isolated", invert=False),
+                pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=False),
+            ]
+        )
+        tok.decoder = decoders.ByteLevel()
+        return tok
+
+    # Exact 255B boundary with ignore_merges=True builds natively and emits the single 255B token id.
+    tok_255 = _make_tok(b"a" * 255, ignore_merges=True)
+    enc_255 = build_native_bpe_encoder(tok_255, num_threads=2)
+    assert enc_255 is not None
+    try:
+        doc = "a" * 255
+        with enc_255.worker_cache() as cache:
+            got = enc_255.encode_arrow_array(
+                pa.array([doc], type=pa.string()),
+                tok_255,
+                cache,
+                eos_id=None,
+                append_eos=False,
+                truncate=False,
+                max_length=512,
+            ).to_pylist()
+        assert got == [[256]]
+    finally:
+        enc_255.close()
+
+    # >255B token with ignore_merges=True rejects cleanly to Rust so the long token is never dropped.
+    assert build_native_bpe_encoder(_make_tok(b"a" * 260, ignore_merges=True), num_threads=2) is None
+
+    # >255B unused token with ignore_merges=False builds natively and matches Rust without tripping overflow.
+    tok_260_nm = _make_tok(b"a" * 260, ignore_merges=False)
+    enc_260 = build_native_bpe_encoder(tok_260_nm, num_threads=2)
+    assert enc_260 is not None
+    try:
+        docs = ["hello", "a" * 260]
+        with enc_260.worker_cache() as cache:
+            got = enc_260.encode_arrow_array(
+                pa.array(docs, type=pa.string()),
+                tok_260_nm,
+                cache,
+                eos_id=None,
+                append_eos=False,
+                truncate=False,
+                max_length=512,
+            ).to_pylist()
+        assert got == [tok_260_nm.encode(d, add_special_tokens=False).ids for d in docs]
+    finally:
+        enc_260.close()
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

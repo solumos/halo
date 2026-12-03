@@ -365,7 +365,7 @@ def run_dataset_preparation(args: PrepareDatasetArguments, config: Preprocessing
             if warm_bpe:
                 warm_futures.append(warm_pool.submit(warm_native_bpe_encoder))
             if warm_pq:
-                warm_futures.append(warm_pool.submit(warm_parallel_parquet_reader))
+                warm_futures.append(warm_pool.submit(warm_parallel_parquet_reader, args.input))
 
         if config.pack_sequences:
             hf_config = AutoConfig.from_pretrained(

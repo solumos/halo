@@ -41,7 +41,7 @@ int bpe_encode_word_slow(
         int n = 0;
         if (m->direct_vocab != NULL) {
             int32_t direct_id = -1;
-            if (vocab_seg_lookup(
+            if (direct_vocab_lookup(
                     m->direct_vocab, m->direct_seg_mask, m->direct_seg_shift, m->direct_seg_and,
                     m->direct_arena, word, wlen, &direct_id
                 )) {
@@ -66,7 +66,7 @@ int bpe_encode_word_slow(
     if (wlen > WORD_CACHE_MAX_WORD) {
         if (m->ignore_merges && m->direct_vocab != NULL) {
             int32_t direct_id = -1;
-            if (vocab_seg_lookup(
+            if (direct_vocab_lookup(
                     m->direct_vocab, m->direct_seg_mask, m->direct_seg_shift, m->direct_seg_and,
                     m->direct_arena, word, wlen, &direct_id
                 )) {
@@ -101,7 +101,7 @@ int bpe_encode_word_slow(
     int n = 0;
     if (m->direct_vocab != NULL) {
         int32_t direct_id = -1;
-        if (vocab_seg_lookup(
+        if (direct_vocab_lookup(
                 m->direct_vocab, m->direct_seg_mask, m->direct_seg_shift, m->direct_seg_and,
                 m->direct_arena, word, wlen, &direct_id
             )) {

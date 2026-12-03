@@ -43,6 +43,8 @@ _CODEC_CODES: dict[str, int] = {
 _SUPPORTED_ENCODINGS = frozenset({"PLAIN", "RLE", "RLE_DICTIONARY", "PLAIN_DICTIONARY"})
 # Below 1 MiB compressed, PyArrow's single-pass read finishes in <1 ms without thread/compile overhead.
 _MIN_PARALLEL_BYTES = 1024 * 1024
+# At or above max(16, workers) row groups, PyArrow's multi-row-group reader already saturates all CPUs.
+_MIN_DELEGATE_ROW_GROUPS = 16
 
 _native_lib: ctypes.CDLL | None | bool = None
 _native_lib_lock = threading.Lock()
@@ -329,8 +331,17 @@ def _wrap_native_columns(
     return out
 
 
-def warm_parallel_parquet_reader() -> None:
-    """Precompile the native C99 Parquet reader shared library so later reads pay zero compile latency."""
+def warm_parallel_parquet_reader(path: str | None = None) -> None:
+    """Precompile the native C99 Parquet reader shared library when ``path`` (if given) will use it."""
+    if path is not None:
+        try:
+            if os.path.getsize(path) < _MIN_PARALLEL_BYTES:
+                return
+            workers = max(1, available_cpu_count())
+            if pq.ParquetFile(path).metadata.num_row_groups >= max(_MIN_DELEGATE_ROW_GROUPS, workers):
+                return
+        except OSError:
+            return
     _load_native_library()
 
 
@@ -353,6 +364,12 @@ def read_parquet_table_parallel(
     file_size = os.path.getsize(path)
     if file_size < min_bytes:
         return pq.read_table(path, columns=columns)
+
+    workers = num_threads if num_threads is not None else max(1, available_cpu_count())
+    # PyArrow already parallelizes across row groups with precompiled -O3 libsnappy; only engage the C99
+    # intra-row-group page decoder when row-group count is below worker concurrency.
+    if meta.num_row_groups >= max(_MIN_DELEGATE_ROW_GROUPS, workers):
+        return pq.read_table(path, columns=columns, use_threads=True)
 
     if columns is not None:
         name_to_idx = {field.name: idx for idx, field in enumerate(arrow_schema)}
@@ -386,7 +403,6 @@ def read_parquet_table_parallel(
     if num_chunks == 0:
         return pq.read_table(path, columns=columns)
 
-    workers = num_threads if num_threads is not None else max(1, available_cpu_count())
     wants_large_arr = (ctypes.c_int32 * len(col_wants_large))(*col_wants_large)
     encoded_path = os.fsencode(path)
 

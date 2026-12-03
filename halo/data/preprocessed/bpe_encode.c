@@ -1,5 +1,5 @@
 /*
- * O200K / Tekken ByteLevel-BPE pre-tokenizer DFA and segment encoder compiled at -O1 -march=native.
+ * O200K / Tekken ByteLevel-BPE pre-tokenizer DFA and segment encoder compiled at -O2 -march=native.
  */
 #include "bpe_utf8.h"
 

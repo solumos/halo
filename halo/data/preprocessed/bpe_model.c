@@ -523,22 +523,25 @@ BpeModel *bpe_model_create(
 
         size_t d_total_arena = 0, d_count = 0;
         size_t d_seg_totals[16] = {0};
-        int d_err = 0;
+        int d_err = 0, d_too_long = 0;
         for (int32_t t = 0; t < v_nslices; t++) {
             if (dtasks[t].err) d_err = 1;
+            if (dtasks[t].too_long) d_too_long = 1;
             dtasks[t].arena_base = (uint32_t)d_total_arena;
             d_total_arena += dtasks[t].arena.len;
             d_count += dtasks[t].count;
             for (int s = 0; s < 16; s++) d_seg_totals[s] += dtasks[t].seg_counts[s];
         }
-        if (d_err || d_total_arena > UINT32_MAX - 16) {
+        /* DirectVocabSlot packs off in 24 bits (< 16 MiB) and len in 8 bits (<= 255). */
+        int d_overflow = (d_total_arena >= (1u << 24)) || d_too_long;
+        if (d_err || (m->ignore_merges && d_overflow)) {
             for (int32_t t = 0; t < v_nslices; t++) {
                 free(dtasks[t].arena.buf);
                 free(dtasks[t].recs);
             }
             goto fail_all;
         }
-        if (d_count == 0) {
+        if (d_count == 0 || d_overflow) {
             for (int32_t t = 0; t < v_nslices; t++) {
                 free(dtasks[t].arena.buf);
                 free(dtasks[t].recs);
@@ -568,7 +571,9 @@ BpeModel *bpe_model_create(
                 size_t max_seg = 0;
                 for (int s = 0; s < 16; s++) if (d_seg_totals[s] > max_seg) max_seg = d_seg_totals[s];
                 uint32_t d_seg_sz = next_pow2_u32((max_seg * 3u) / 2u + 64u);
-                m->direct_vocab = (VocabSlot *)alloc_hash_table((size_t)d_seg_sz * 16u * sizeof(VocabSlot), 1);
+                m->direct_vocab = (DirectVocabSlot *)alloc_hash_table(
+                    (size_t)d_seg_sz * 16u * sizeof(DirectVocabSlot), 1
+                );
                 if (!m->direct_vocab) {
                     for (int32_t t = 0; t < v_nslices; t++) free(dtasks[t].recs);
                     goto fail_all;
@@ -598,7 +603,7 @@ BpeModel *bpe_model_create(
                 for (int32_t i = 0; i < disp; i++) pthread_join(ditids[i], NULL);
             } else {
                 uint32_t d_slots_n = next_pow2_u32(d_count * 2u + 64u);
-                m->direct_vocab = (VocabSlot *)calloc(d_slots_n, sizeof(VocabSlot));
+                m->direct_vocab = (DirectVocabSlot *)calloc(d_slots_n, sizeof(DirectVocabSlot));
                 if (!m->direct_vocab) {
                     for (int32_t t = 0; t < v_nslices; t++) free(dtasks[t].recs);
                     goto fail_all;
@@ -608,7 +613,7 @@ BpeModel *bpe_model_create(
                 m->direct_seg_and = 0u;
                 for (int32_t t = 0; t < v_nslices; t++) {
                     for (size_t i = 0; i < dtasks[t].count; i++) {
-                        bpe_vocab_seg_insert(
+                        bpe_direct_seg_insert(
                             m->direct_vocab, m->direct_seg_mask, 0u, 0u, m->direct_arena,
                             dtasks[t].arena_base + dtasks[t].recs[i].off, dtasks[t].recs[i].len,
                             dtasks[t].recs[i].id, dtasks[t].recs[i].hash

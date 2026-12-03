@@ -57,11 +57,12 @@ typedef struct {
     size_t                count;
     size_t                seg_counts[16];
     uint32_t              arena_base;
+    int                   too_long;
     int                   err;
 } DirectDecodeTask;
 
 typedef struct {
-    VocabSlot        *v_map;
+    DirectVocabSlot  *v_map;
     uint32_t          seg_mask;
     uint32_t          seg_shift;
     uint32_t          seg_and;
@@ -104,6 +105,10 @@ typedef struct {
 
 int bpe_vocab_seg_insert(
     VocabSlot *slots, uint32_t seg_mask, uint32_t seg_shift, uint32_t seg_and,
+    const uint8_t *arena, uint32_t off, uint32_t len, int32_t id, uint64_t h
+);
+void bpe_direct_seg_insert(
+    DirectVocabSlot *slots, uint32_t seg_mask, uint32_t seg_shift, uint32_t seg_and,
     const uint8_t *arena, uint32_t off, uint32_t len, int32_t id, uint64_t h
 );
 void *bpe_vocab_parse_worker(void *arg);

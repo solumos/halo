@@ -113,6 +113,13 @@ typedef struct {
     int32_t  id;
 } VocabSlot;
 
+/* 16-byte direct-vocab slot (4 slots per 64B cache line; off in high 24 bits, len <= 255 in low 8 bits). */
+typedef struct {
+    uint64_t hash;
+    uint32_t off_len;
+    int32_t  id;
+} DirectVocabSlot;
+
 typedef struct {
     uint32_t off;
     uint32_t len;
@@ -145,7 +152,7 @@ typedef struct {
     uint32_t   merge_seg_and;
 
     /* Direct raw-byte vocab map (merge-verified when SP-BPE or ignore_merges == 0). */
-    VocabSlot *direct_vocab;
+    DirectVocabSlot *direct_vocab;
     uint32_t   direct_seg_mask;
     uint32_t   direct_seg_shift;
     uint32_t   direct_seg_and;
@@ -365,6 +372,26 @@ static inline int vocab_seg_lookup(
         const VocabSlot *sl = &slots[base + pos];
         if (sl->hash == 0) return 0;
         if (sl->hash == h && sl->len == (uint32_t)len && memcmp(arena + sl->off, key, len) == 0) {
+            *out_id = sl->id;
+            return 1;
+        }
+        pos = (pos + 1u) & seg_mask;
+    }
+}
+
+static inline int direct_vocab_lookup(
+    const DirectVocabSlot *slots, uint32_t seg_mask, uint32_t seg_shift, uint32_t seg_and,
+    const uint8_t *arena, const uint8_t *key, size_t len, int32_t *out_id
+) {
+    if (len > 255u) return 0;
+    uint64_t h = hash_bytes(key, len);
+    uint32_t base = ((uint32_t)(h >> 60) & seg_and) << seg_shift;
+    uint32_t pos = (uint32_t)h & seg_mask;
+    for (;;) {
+        const DirectVocabSlot *sl = &slots[base + pos];
+        if (sl->hash == 0) return 0;
+        if (sl->hash == h && (sl->off_len & 0xFFu) == (uint32_t)len &&
+            memcmp(arena + (sl->off_len >> 8), key, len) == 0) {
             *out_id = sl->id;
             return 1;
         }

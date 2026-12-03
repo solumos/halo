@@ -66,6 +66,30 @@ int bpe_vocab_seg_insert(
     }
 }
 
+void bpe_direct_seg_insert(
+    DirectVocabSlot *slots, uint32_t seg_mask, uint32_t seg_shift, uint32_t seg_and,
+    const uint8_t *arena, uint32_t off, uint32_t len, int32_t id, uint64_t h
+) {
+    uint32_t base = ((uint32_t)(h >> 60) & seg_and) << seg_shift;
+    uint32_t pos = (uint32_t)h & seg_mask;
+    uint32_t off_len = (off << 8) | len;
+    for (;;) {
+        DirectVocabSlot *sl = &slots[base + pos];
+        if (sl->hash == 0) {
+            sl->hash = h;
+            sl->off_len = off_len;
+            sl->id = id;
+            return;
+        }
+        if (sl->hash == h && (sl->off_len & 0xFFu) == len &&
+            memcmp(arena + (sl->off_len >> 8), arena + off, len) == 0) {
+            sl->id = id;
+            return;
+        }
+        pos = (pos + 1u) & seg_mask;
+    }
+}
+
 void *bpe_vocab_parse_worker(void *arg) {
     VocabSliceTask *t = (VocabSliceTask *)arg;
     const uint8_t *s = t->json;
@@ -169,6 +193,9 @@ void *bpe_direct_decode_worker(void *arg) {
                     init_n = dlen;
                 }
                 if (bpe_merge_stack_ids(m, syms, init_n) != 1 || syms[0] != vs->recs[i].id) continue;
+            } else if (dlen > 255) {
+                t->too_long = 1;
+                continue;
             }
             size_t doff = t->arena.len;
             if (bpe_bytebuf_reserve(&t->arena, (size_t)dlen) != 0) {
@@ -201,7 +228,7 @@ void *bpe_direct_insert_worker(void *arg) {
         for (size_t i = 0; i < sl->count; i++) {
             uint64_t h = sl->recs[i].hash;
             if (((uint32_t)(h >> 60) & t->seg_and) != seg) continue;
-            bpe_vocab_seg_insert(
+            bpe_direct_seg_insert(
                 t->v_map, t->seg_mask, t->seg_shift, t->seg_and,
                 t->arena, base_off + sl->recs[i].off, sl->recs[i].len, sl->recs[i].id, h
             );

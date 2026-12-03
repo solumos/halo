@@ -137,33 +137,28 @@ static int skip_json_string(const uint8_t *s, size_t len, size_t *pos) {
     size_t i = *pos;
     if (i >= len || s[i] != '"') return -1;
     i++;
-#ifdef HALO_BPE_AVX2
+#if defined(HALO_BPE_AVX2)
     const bpe_v32c va_q = bpe_v32_splat('"');
     const bpe_v32c va_s = bpe_v32_splat('\\');
-#endif
-#ifdef HALO_BPE_SSE2
+#elif defined(HALO_BPE_SSE2)
     const bpe_v16c vs_q = bpe_v16_splat('"');
     const bpe_v16c vs_s = bpe_v16_splat('\\');
 #endif
     while (i < len) {
-#ifdef HALO_BPE_AVX2
+#if defined(HALO_BPE_AVX2)
         while (i + 32 <= len) {
             bpe_v32c v = bpe_v32_loadu(s + i);
             unsigned mask = bpe_v32_movemask((v == va_q) | (v == va_s));
-            if (mask != 0u) { i += (size_t)__builtin_ctz(mask); goto check_ch; }
+            if (mask != 0u) { i += (size_t)__builtin_ctz(mask); break; }
             i += 32;
         }
-#endif
-#ifdef HALO_BPE_SSE2
+#elif defined(HALO_BPE_SSE2)
         while (i + 16 <= len) {
             bpe_v16c v = bpe_v16_loadu(s + i);
             unsigned mask = bpe_v16_movemask((v == vs_q) | (v == vs_s));
             if (mask != 0u) { i += (size_t)__builtin_ctz(mask); break; }
             i += 16;
         }
-#endif
-#ifdef HALO_BPE_AVX2
-    check_ch:;
 #endif
         if (i >= len) break;
         uint8_t c = s[i++];
@@ -182,14 +177,13 @@ static int skip_json_value(const uint8_t *s, size_t len, size_t *pos) {
     if (c == '{' || c == '[') {
         int depth = 1;
         i++;
-#ifdef HALO_BPE_AVX2
+#if defined(HALO_BPE_AVX2)
         const bpe_v32c va_q = bpe_v32_splat('"');
         const bpe_v32c va_lb = bpe_v32_splat('{');
         const bpe_v32c va_rb = bpe_v32_splat('}');
         const bpe_v32c va_ls = bpe_v32_splat('[');
         const bpe_v32c va_rs = bpe_v32_splat(']');
-#endif
-#ifdef HALO_BPE_SSE2
+#elif defined(HALO_BPE_SSE2)
         const bpe_v16c vs_q = bpe_v16_splat('"');
         const bpe_v16c vs_lb = bpe_v16_splat('{');
         const bpe_v16c vs_rb = bpe_v16_splat('}');
@@ -197,17 +191,16 @@ static int skip_json_value(const uint8_t *s, size_t len, size_t *pos) {
         const bpe_v16c vs_rs = bpe_v16_splat(']');
 #endif
         while (i < len && depth > 0) {
-#ifdef HALO_BPE_AVX2
+#if defined(HALO_BPE_AVX2)
             while (i + 32 <= len) {
                 bpe_v32c v = bpe_v32_loadu(s + i);
                 unsigned mask = bpe_v32_movemask(
                     (v == va_q) | (v == va_lb) | (v == va_rb) | (v == va_ls) | (v == va_rs)
                 );
-                if (mask != 0u) { i += (size_t)__builtin_ctz(mask); goto check_struct; }
+                if (mask != 0u) { i += (size_t)__builtin_ctz(mask); break; }
                 i += 32;
             }
-#endif
-#ifdef HALO_BPE_SSE2
+#elif defined(HALO_BPE_SSE2)
             while (i + 16 <= len) {
                 bpe_v16c v = bpe_v16_loadu(s + i);
                 unsigned mask = bpe_v16_movemask(
@@ -216,9 +209,6 @@ static int skip_json_value(const uint8_t *s, size_t len, size_t *pos) {
                 if (mask != 0u) { i += (size_t)__builtin_ctz(mask); break; }
                 i += 16;
             }
-#endif
-#ifdef HALO_BPE_AVX2
-        check_struct:;
 #endif
             if (i >= len) break;
             uint8_t ch = s[i];
@@ -347,7 +337,7 @@ static inline int is_unescaped_quote(const uint8_t *s, size_t p) {
 size_t bpe_count_unescaped_quotes(const uint8_t *s, size_t start, size_t end) {
     size_t i = start;
     size_t q = 0;
-#ifdef HALO_BPE_AVX2
+#if defined(HALO_BPE_AVX2)
     const bpe_v32c va_q = bpe_v32_splat('"');
     const bpe_v32c va_s = bpe_v32_splat('\\');
     while (i + 32 <= end) {
@@ -371,8 +361,7 @@ size_t bpe_count_unescaped_quotes(const uint8_t *s, size_t start, size_t end) {
         }
         i += 32;
     }
-#endif
-#ifdef HALO_BPE_SSE2
+#elif defined(HALO_BPE_SSE2)
     const bpe_v16c vs_q = bpe_v16_splat('"');
     const bpe_v16c vs_s = bpe_v16_splat('\\');
     while (i + 16 <= end) {
