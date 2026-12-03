@@ -389,7 +389,7 @@ def test_expert_activation_dispatches_latched_relu2_to_fused_kernel(monkeypatch)
     assert torch.equal(out, F.relu(tokens).pow(2))
 
     # Swapping act_fn invalidates the latch and calls the replacement eagerly.
-    layer.act_fn = F.silu
+    layer.act_fn = nn.SiLU()
     out_swapped = layer._expert_activation(tokens)
     assert len(fused_calls) == 1
     assert torch.equal(out_swapped, F.silu(tokens))
