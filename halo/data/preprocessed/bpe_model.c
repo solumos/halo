@@ -738,7 +738,7 @@ BpeModel *bpe_model_create(
     const uint8_t *vocab_json, size_t vocab_len,
     const uint8_t *merges_json, size_t merges_len,
     int32_t regex_mode, int32_t ignore_merges, int32_t has_nfc,
-    const uint8_t *added_data, const int32_t *added_offsets, int32_t num_added,
+    const uint8_t *added_data, const int32_t *added_offsets, int32_t num_added, int32_t num_vocab_added,
     int32_t num_threads
 ) {
     if (regex_mode < BPE_REGEX_QWEN3 || regex_mode > BPE_REGEX_SP_REPLACE_SPACE) return NULL;
@@ -777,7 +777,7 @@ BpeModel *bpe_model_create(
             m->added_entries[i].next = -1;
             if (!(m->scan_flags[b0] & 1u)) {
                 m->scan_flags[b0] |= 1u;
-                if (m->num_added_starts < 2) m->added_starts[m->num_added_starts] = b0;
+                if (m->num_added_starts < 4) m->added_starts[m->num_added_starts] = b0;
                 m->num_added_starts++;
             }
             if (alen == 1) {
@@ -906,8 +906,10 @@ BpeModel *bpe_model_create(
         }
     }
 
+    int32_t vocab_added_n = num_vocab_added < m->num_added ? num_vocab_added : m->num_added;
+    if (vocab_added_n < 0) vocab_added_n = 0;
     size_t added_extra = 0;
-    for (int32_t i = 0; i < m->num_added; i++) {
+    for (int32_t i = 0; i < vocab_added_n; i++) {
         int32_t dummy = -1;
         if (!vocab_seg_lookup(
                 v_map, v_seg_mask, v_seg_shift, v_seg_and, v_arena_buf,
@@ -988,39 +990,48 @@ BpeModel *bpe_model_create(
         }
         if (m->ignore_merges) {
             ByteBuf d_arena = {0};
+            ByteBuf dec_buf = {0};
             RawVocabRec *d_recs = (RawVocabRec *)malloc((v_count ? v_count : 1) * sizeof(RawVocabRec));
             size_t d_count = 0;
-            uint8_t dec_tmp[1024];
-            if (!d_recs || bytebuf_reserve(&d_arena, v_total_arena + 1024) != 0) {
+            if (!d_recs || bytebuf_reserve(&d_arena, v_total_arena + 1024) != 0 || bytebuf_reserve(&dec_buf, 1024) != 0) {
                 free(d_recs);
                 free(d_arena.buf);
+                free(dec_buf.buf);
                 goto fail_all;
             }
             for (int32_t t = 0; t < v_nslices; t++) {
                 uint32_t base_off = vtasks[t].arena_base;
                 for (size_t i = 0; i < vtasks[t].count; i++) {
                     uint32_t rlen = vtasks[t].recs[i].len;
-                    if (rlen == 0 || rlen > 2048u) continue;
+                    if (rlen == 0) continue;
+                    if (rlen > dec_buf.cap && bytebuf_reserve(&dec_buf, rlen - dec_buf.len) != 0) {
+                        free(d_recs);
+                        free(d_arena.buf);
+                        free(dec_buf.buf);
+                        goto fail_all;
+                    }
                     int dlen = decode_bytelevel_bytes(
-                        cp_to_byte, v_arena_buf + base_off + vtasks[t].recs[i].off, rlen, dec_tmp, sizeof(dec_tmp)
+                        cp_to_byte, v_arena_buf + base_off + vtasks[t].recs[i].off, rlen, dec_buf.buf, dec_buf.cap
                     );
                     if (dlen > 0) {
                         size_t doff = d_arena.len;
                         if (bytebuf_reserve(&d_arena, (size_t)dlen) != 0) {
                             free(d_recs);
                             free(d_arena.buf);
+                            free(dec_buf.buf);
                             goto fail_all;
                         }
-                        memcpy(d_arena.buf + doff, dec_tmp, (size_t)dlen);
+                        memcpy(d_arena.buf + doff, dec_buf.buf, (size_t)dlen);
                         d_arena.len += (size_t)dlen;
                         d_recs[d_count].off = (uint32_t)doff;
                         d_recs[d_count].len = (uint32_t)dlen;
                         d_recs[d_count].id = vtasks[t].recs[i].id;
-                        d_recs[d_count].hash = hash_bytes(dec_tmp, (size_t)dlen);
+                        d_recs[d_count].hash = hash_bytes(dec_buf.buf, (size_t)dlen);
                         d_count++;
                     }
                 }
             }
+            free(dec_buf.buf);
             uint32_t d_slots_n = next_pow2_u32(d_count * 2u + 64u);
             m->direct_vocab = (VocabSlot *)calloc(d_slots_n, sizeof(VocabSlot));
             if (!m->direct_vocab) {

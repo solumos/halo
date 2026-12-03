@@ -398,6 +398,17 @@ def test_threaded_native_pipeline_matches_single_process_bit_for_bit(packing_str
     assert got_packed["seq_lengths"] == ref_packed["seq_lengths"]
 
 
+def _make_bytelevel_fast_tokenizer(
+    regex_name: str, *, ignore_merges: bool = False, nfc: bool = False
+) -> PreTrainedTokenizerFast:
+    backend = _build_real_bpe_backend(_REGEX_BY_NAME[regex_name], ignore_merges=ignore_merges, nfc=nfc)
+    return PreTrainedTokenizerFast(
+        tokenizer_object=backend,
+        eos_token="<|endoftext|>",
+        pad_token="<|endoftext|>",
+    )
+
+
 def test_direct_text_tokenizer_matches_hf_and_rejects_divergent_configs(tmp_path) -> None:
     """Direct tokenizer.json load matches HF vocab_size, ids, fallback spans, and refuses extra added_tokens."""
     hf_tok = _make_bytelevel_fast_tokenizer("qwen3", ignore_merges=False, nfc=True)
@@ -415,7 +426,7 @@ def test_direct_text_tokenizer_matches_hf_and_rejects_divergent_configs(tmp_path
         # Include ASCII, handled UTF-8, added tokens, and unhandled emoji to exercise lazy Rust fallback too.
         docs = [
             "Hello world, the quick brown fox jumps over 12345!",
-            "Café résumé — naïve 🚀 emoji and <|im_start|> special!",
+            "Café résumé — naïve 🚀 emoji and <|im_end|> special!",
             "def f(x): return x + 1\n\n",
         ] * 40
         ds = Dataset.from_dict({"text": docs})

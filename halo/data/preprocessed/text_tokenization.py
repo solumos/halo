@@ -184,7 +184,7 @@ def _encode_chunk_ids(
 ) -> list[list[int]]:
     """Encode one chunk of non-empty texts to token-id lists, matching ``build_text_row_processor`` bit for bit."""
     add_eos = append_eos and eos_id is not None
-    cap = (max_length - 1 if add_eos else max_length) if truncate else None
+    cap = (max(0, max_length - 1) if add_eos else max(0, max_length)) if truncate else None
     out_ids: list[list[int]] = []
     if backend is not None:
         encode_fn = getattr(backend, "encode_batch_fast", backend.encode_batch)

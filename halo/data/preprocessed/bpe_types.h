@@ -85,7 +85,7 @@ typedef struct {
     uint8_t    scan_flags[256];
     uint8_t    trig1[256];
     uint8_t    trig2_bits[8192];
-    uint8_t    added_starts[2];
+    uint8_t    added_starts[4];
     int32_t    num_added_starts;
     int32_t    added_pair_head[1024];
     AddedEntry *added_entries;

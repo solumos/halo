@@ -13,8 +13,6 @@ import halo.data.sources.parquet_reader as parquet_reader_mod
 from halo.data.sources.loading import load_dataset_from_source
 from halo.data.sources.parquet_reader import read_parquet_table_parallel
 
-pytestmark = pytest.mark.cpu
-
 
 def _assert_table_identical(got: pa.Table, expected: pa.Table) -> None:
     assert got.schema.equals(expected.schema, check_metadata=True)

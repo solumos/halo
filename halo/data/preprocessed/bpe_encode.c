@@ -769,9 +769,11 @@ static int scan_document(const BpeModel *m, const uint8_t *s, size_t len, size_t
     }
     size_t i = 0;
 #ifdef __SSE2__
-    int use_sse = (m->num_added_starts <= 2);
+    int use_sse = (m->num_added_starts <= 4);
     __m128i va0 = _mm_set1_epi8((char)(m->num_added_starts >= 1 ? m->added_starts[0] : 0));
     __m128i va1 = _mm_set1_epi8((char)(m->num_added_starts >= 2 ? m->added_starts[1] : 0));
+    __m128i va2 = _mm_set1_epi8((char)(m->num_added_starts >= 3 ? m->added_starts[2] : 0));
+    __m128i va3 = _mm_set1_epi8((char)(m->num_added_starts >= 4 ? m->added_starts[3] : 0));
 #endif
     while (i < len) {
 #ifdef __SSE2__
@@ -780,7 +782,9 @@ static int scan_document(const BpeModel *m, const uint8_t *s, size_t len, size_t
                 __m128i v = _mm_loadu_si128((const __m128i *)(s + i));
                 __m128i hit = is_sp ? _mm_setzero_si128() : v;
                 if (m->num_added_starts >= 1) hit = _mm_or_si128(hit, _mm_cmpeq_epi8(v, va0));
-                if (m->num_added_starts == 2) hit = _mm_or_si128(hit, _mm_cmpeq_epi8(v, va1));
+                if (m->num_added_starts >= 2) hit = _mm_or_si128(hit, _mm_cmpeq_epi8(v, va1));
+                if (m->num_added_starts >= 3) hit = _mm_or_si128(hit, _mm_cmpeq_epi8(v, va2));
+                if (m->num_added_starts >= 4) hit = _mm_or_si128(hit, _mm_cmpeq_epi8(v, va3));
                 int mask = _mm_movemask_epi8(hit);
                 if (mask != 0) {
                     i += (size_t)__builtin_ctz((unsigned)mask);

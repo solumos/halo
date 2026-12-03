@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import tempfile
 import threading
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -118,7 +119,7 @@ def _load_native_library() -> ctypes.CDLL | None:
         so_path = os.path.join(tempfile.gettempdir(), so_name)
 
         if not os.path.isfile(so_path):
-            tmp_path = f"{so_path}.{os.getpid()}.tmp.so"
+            tmp_path = f"{so_path}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp.so"
             cmd = [
                 compiler,
                 "-std=c99",

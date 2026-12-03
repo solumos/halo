@@ -93,8 +93,12 @@ def _write_arrow_ipc_split(
     schema = table.schema.with_metadata(merged_meta)
 
     batches = table.to_batches()
-    if num_workers > 1 and table.nbytes >= min_shard_bytes and len(batches) >= 4:
-        num_files = min(_FAST_IPC_MAX_SHARDS, num_workers, len(batches))
+    if num_workers > 1 and table.nbytes >= min_shard_bytes and table.num_rows >= 4:
+        target_files = min(_FAST_IPC_MAX_SHARDS, num_workers, table.num_rows)
+        if len(batches) < target_files:
+            chunk_rows = max(1, (table.num_rows + target_files - 1) // target_files)
+            batches = table.to_batches(max_chunksize=chunk_rows)
+        num_files = min(target_files, len(batches))
     else:
         num_files = 1
 

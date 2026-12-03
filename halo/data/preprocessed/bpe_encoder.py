@@ -13,6 +13,7 @@ import shutil
 import subprocess
 import tempfile
 import threading
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
@@ -207,6 +208,7 @@ def _configure_signatures(lib: ctypes.CDLL) -> None:
         c_i32_p,
         ctypes.c_int32,
         ctypes.c_int32,
+        ctypes.c_int32,
     ]
     lib.bpe_model_create.restype = ctypes.c_void_p
 
@@ -351,7 +353,7 @@ def _load_native_library() -> ctypes.CDLL | None:
         so_path = os.path.join(tempfile.gettempdir(), so_name)
 
         if not os.path.isfile(so_path):
-            prefix = f"{so_path}.{os.getpid()}"
+            prefix = f"{so_path}.{os.getpid()}.{uuid.uuid4().hex[:8]}"
             tmp_path = f"{prefix}.tmp.so"
             obj_paths = [f"{prefix}.{idx}.o" for idx in range(len(unit_paths))]
 
@@ -403,8 +405,8 @@ def warm_native_bpe_encoder() -> None:
     _load_native_library()
 
 
-def _detect_spec(meta: dict[str, Any]) -> tuple[int, bool, bool, list[bytes]] | None:
-    """Return ``(regex_mode, ignore_merges, has_nfc, added_token_bytes)`` if ``meta`` matches a supported BPE."""
+def _detect_spec(meta: dict[str, Any]) -> tuple[int, bool, bool, list[bytes], int] | None:
+    """Return ``(regex_mode, ignore_merges, has_nfc, added_bytes, num_vocab_added)`` if ``meta`` is supported."""
     normalizer = meta.get("normalizer")
     model = meta.get("model")
     if not isinstance(model, dict) or model.get("type") != "BPE":
@@ -434,6 +436,7 @@ def _detect_spec(meta: dict[str, Any]) -> tuple[int, bool, bool, list[bytes]] | 
             return None
 
         added_bytes: list[bytes] = []
+        extra_aliases: list[bytes] = []
         seen_added: set[bytes] = set()
         for entry in meta.get("added_tokens") or ():
             content = entry.get("content") if isinstance(entry, dict) else None
@@ -443,12 +446,15 @@ def _detect_spec(meta: dict[str, Any]) -> tuple[int, bool, bool, list[bytes]] | 
             if raw not in seen_added:
                 seen_added.add(raw)
                 added_bytes.append(raw)
-            if entry.get("normalized") and "\u2581" in content:
-                unnorm = content.replace("\u2581", " ").encode("utf-8")
-                if unnorm not in seen_added:
-                    seen_added.add(unnorm)
-                    added_bytes.append(unnorm)
-        return _REGEX_SP_REPLACE_SPACE, False, False, added_bytes
+            if entry.get("normalized"):
+                for alt in (content.replace("\u2581", " "), content.replace(" ", "\u2581")):
+                    alt_b = alt.encode("utf-8")
+                    if alt_b not in seen_added:
+                        seen_added.add(alt_b)
+                        extra_aliases.append(alt_b)
+        num_vocab_added = len(added_bytes)
+        added_bytes.extend(extra_aliases)
+        return _REGEX_SP_REPLACE_SPACE, False, False, added_bytes, num_vocab_added
 
     if normalizer is not None and normalizer != {"type": "NFC"}:
         return None
@@ -499,7 +505,7 @@ def _detect_spec(meta: dict[str, Any]) -> tuple[int, bool, bool, list[bytes]] | 
             return None
         added_bytes.append(content.encode("utf-8"))
 
-    return regex_mode, ignore_merges, has_nfc, added_bytes
+    return regex_mode, ignore_merges, has_nfc, added_bytes, len(added_bytes)
 
 
 def _strip_large_fields(raw_json: bytes, v0: int, v1: int, m0: int, m1: int) -> bytes:
@@ -511,18 +517,29 @@ def _strip_large_fields(raw_json: bytes, v0: int, v1: int, m0: int, m1: int) -> 
     return raw_json[:a0] + rep_a + raw_json[a1:b0] + rep_b + raw_json[b1:]
 
 
-def _encode_fallbacks(backend: Any, fallback_texts: list[str]) -> tuple[np.ndarray, np.ndarray]:
-    """Batch-encode tiny fallback spans with the Rust backend and return flat ``(ids, offsets)`` int32 arrays."""
+def _encode_fallbacks(
+    backend: Any, fallback_texts: list[str], *, num_threads: int = 1
+) -> tuple[np.ndarray, np.ndarray]:
+    """Batch-encode fallback spans with the Rust backend (in parallel when large) and return flat int32 arrays."""
     encode_fn = getattr(backend, "encode_batch_fast", backend.encode_batch)
+    batches = [
+        fallback_texts[start : start + _FALLBACK_BATCH_SIZE]
+        for start in range(0, len(fallback_texts), _FALLBACK_BATCH_SIZE)
+    ]
+    if num_threads > 1 and len(batches) > 1:
+        workers = min(num_threads, len(batches))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            encoded_batches = list(pool.map(lambda b: encode_fn(b, add_special_tokens=False), batches))
+    else:
+        encoded_batches = [encode_fn(batch, add_special_tokens=False) for batch in batches]
+
     all_ids: list[int] = []
     offsets = np.empty(len(fallback_texts) + 1, dtype=np.int32)
     offsets[0] = 0
     cursor = 0
-    for start in range(0, len(fallback_texts), _FALLBACK_BATCH_SIZE):
-        batch = fallback_texts[start : start + _FALLBACK_BATCH_SIZE]
-        for encoding in encode_fn(batch, add_special_tokens=False):
-            ids = encoding.ids
-            all_ids.extend(ids)
+    for encodings in encoded_batches:
+        for encoding in encodings:
+            all_ids.extend(encoding.ids)
             cursor += 1
             offsets[cursor] = len(all_ids)
     return np.asarray(all_ids, dtype=np.int32), offsets
@@ -590,7 +607,7 @@ class NativeBpeEncoder:
 
         add_eos = append_eos and eos_id is not None
         c_eos_id = int(eos_id) if add_eos else -1
-        c_cap = (max_length - 1 if add_eos else max_length) if truncate else -1
+        c_cap = (max(0, max_length - 1) if add_eos else max(0, max_length)) if truncate else -1
 
         res_ptr = self._lib.bpe_encode_chunk(
             self._model_ptr,
@@ -758,7 +775,7 @@ class NativeBpeEncoder:
         desc_arr = (_ArrowChunkDesc * len(descs))(*descs)
         add_eos = append_eos and eos_id is not None
         c_eos_id = int(eos_id) if add_eos else -1
-        c_cap = (max_length - 1 if add_eos else max_length) if truncate else -1
+        c_cap = (max(0, max_length - 1) if add_eos else max(0, max_length)) if truncate else -1
         pack_mode = 0 if packing_strategy is None else (2 if packing_strategy == "bfd_split" else 1)
 
         res_ptr = self._lib.bpe_encode_batches_mt(
@@ -788,7 +805,7 @@ class NativeBpeEncoder:
                     bytes(data_views[int(c_idx[i])][int(b_starts[i]) : int(b_ends[i])]).decode("utf-8")
                     for i in range(total_fb)
                 ]
-                fb_ids, fb_offsets = _encode_fallbacks(backend, fb_texts)
+                fb_ids, fb_offsets = _encode_fallbacks(backend, fb_texts, num_threads=num_threads)
                 rc = self._lib.bpe_finalize_batches_mt(
                     res_ptr,
                     fb_ids.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
@@ -1081,7 +1098,7 @@ def _build_from_parsed(
     spec = _detect_spec(meta)
     if spec is None:
         return None
-    regex_mode, ignore_merges, has_nfc, added_bytes = spec
+    regex_mode, ignore_merges, has_nfc, added_bytes, num_vocab_added = spec
 
     added_offsets = np.empty(len(added_bytes) + 1, dtype=np.int32)
     added_offsets[0] = 0
@@ -1105,6 +1122,7 @@ def _build_from_parsed(
         added_addr,
         added_offsets.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
         len(added_bytes),
+        num_vocab_added,
         num_threads,
     )
     if not model_ptr:
@@ -1333,8 +1351,18 @@ def load_direct_text_tokenizer(
     eos_token = _extract_token_str(tok_cfg.get("eos_token"))
     pad_token = _extract_token_str(tok_cfg.get("pad_token"))
     bos_token = _extract_token_str(tok_cfg.get("bos_token"))
+    unk_token = _extract_token_str(tok_cfg.get("unk_token"))
+    extra_specials: list[str] = []
+    for key in ("additional_special_tokens", "extra_special_tokens"):
+        raw_list = tok_cfg.get(key)
+        if isinstance(raw_list, list):
+            for item in raw_list:
+                tok_str = _extract_token_str(item)
+                if tok_str is None:
+                    return None
+                extra_specials.append(tok_str)
     special_map_path = os.path.join(model_dir, "special_tokens_map.json")
-    if (eos_token is None or pad_token is None or bos_token is None) and os.path.isfile(special_map_path):
+    if os.path.isfile(special_map_path):
         try:
             smap = json.loads(Path(special_map_path).read_text(encoding="utf-8"))
         except (OSError, ValueError):
@@ -1346,6 +1374,16 @@ def load_direct_text_tokenizer(
                 pad_token = _extract_token_str(smap.get("pad_token"))
             if bos_token is None:
                 bos_token = _extract_token_str(smap.get("bos_token"))
+            if unk_token is None:
+                unk_token = _extract_token_str(smap.get("unk_token"))
+            for key in ("additional_special_tokens", "extra_special_tokens"):
+                raw_list = smap.get(key)
+                if isinstance(raw_list, list):
+                    for item in raw_list:
+                        tok_str = _extract_token_str(item)
+                        if tok_str is None:
+                            return None
+                        extra_specials.append(tok_str)
 
     if eos_token is None:
         return None
@@ -1371,7 +1409,7 @@ def load_direct_text_tokenizer(
             added_by_id[tid] = content
             added_by_content[content] = tid
 
-    # Reject if tokenizer_config.json defines extra or conflicting added tokens not already in tokenizer.json.
+    # Reject if tokenizer_config.json defines extra or conflicting added/special tokens absent from tokenizer.json.
     cfg_added = tok_cfg.get("added_tokens_decoder")
     if isinstance(cfg_added, dict):
         for raw_tid, entry in cfg_added.items():
@@ -1385,10 +1423,12 @@ def load_direct_text_tokenizer(
                 encoder.close()
                 return None
 
-    eos_token_id = added_by_content.get(eos_token)
-    if eos_token_id is None:
-        encoder.close()
-        return None
+    for req_tok in (eos_token, pad_token, bos_token, unk_token, *extra_specials):
+        if req_tok is not None and req_tok not in added_by_content:
+            encoder.close()
+            return None
+
+    eos_token_id = added_by_content[eos_token]
 
     return DirectTextTokenizer(
         name_or_path=model_dir,

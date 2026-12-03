@@ -473,8 +473,9 @@ static int snappy_decompress(const uint8_t *src, size_t src_len, uint8_t *dst, s
                 memset(out, out[-1], clen);
             } else {
                 /* Overlapping RLE copy (1 < off < clen). */
+                const uint8_t *src_p = out - off;
                 for (size_t k = 0; k < clen; k++) {
-                    out[k] = out[k - off];
+                    out[k] = src_p[k];
                 }
             }
             out += clen;
@@ -561,9 +562,9 @@ static int decode_def_levels_bit1(
                 free(bm);
                 return PQ_ERR_CORRUPT;
             }
-            int32_t total_bits = (int32_t)(groups * 8u);
+            size_t total_bits = (size_t)groups * 8u;
             int32_t take = num_values - bit_pos;
-            if (total_bits < take) take = total_bits;
+            if (total_bits < (size_t)take) take = (int32_t)total_bits;
             const uint8_t *bp_src = src + sp;
             sp += groups;
             if ((bit_pos & 7) == 0) {
@@ -634,9 +635,9 @@ static int decode_rle_indices(
             uint32_t groups = hdr >> 1;
             size_t run_bytes = (size_t)groups * (size_t)bw;
             if (groups == 0 || run_bytes > src_len - sp) return PQ_ERR_CORRUPT;
-            int32_t total_vals = (int32_t)(groups * 8u);
+            size_t total_vals = (size_t)groups * 8u;
             int32_t take = num_present - out_n;
-            if (total_vals < take) take = total_vals;
+            if (total_vals < (size_t)take) take = (int32_t)total_vals;
             const uint8_t *p = src + sp;
             const uint8_t *p_end = p + run_bytes;
             sp += run_bytes;
@@ -898,6 +899,7 @@ static int decode_single_page(
             pt->validity = NULL;
             pt->null_count = 0;
         }
+        if (pt->max_def_level == 1 && pt->null_count != pt->num_nulls_v2) return PQ_ERR_CORRUPT;
         const uint8_t *comp_vals = raw + levels_len;
         size_t comp_vlen = pt->compressed_size - levels_len;
         size_t uncomp_vlen = pt->uncompressed_size - levels_len;
