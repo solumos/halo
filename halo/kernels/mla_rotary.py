@@ -82,9 +82,9 @@ def _mla_q_rope_scale_fwd_kernel(
     if INTERLEAVE:
         rot_cols = tl.arange(0, 2 * BLOCK_ROPE_HALF)
         rot_mask_2d = h_mask[:, None] & (rot_cols < d_rope)[None, :]
-        q_pair = tl.load(
-            q_ptr + q_rows[:, None] + d_nope + rot_cols[None, :], mask=rot_mask_2d, other=0.0
-        ).to(tl.float32)
+        q_pair = tl.load(q_ptr + q_rows[:, None] + d_nope + rot_cols[None, :], mask=rot_mask_2d, other=0.0).to(
+            tl.float32
+        )
         q1, q2 = tl.split(tl.reshape(q_pair, (HEAD_TILE, BLOCK_ROPE_HALF, 2)))
         c = tl.load(cos_ptr + cos_row + j, mask=j_mask, other=0.0).to(tl.float32)
         s = tl.load(sin_ptr + sin_row + j, mask=j_mask, other=0.0).to(tl.float32)
@@ -92,9 +92,9 @@ def _mla_q_rope_scale_fwd_kernel(
         r2 = (q2 * c[None, :] + q1 * s[None, :]).to(out_dtype).to(tl.float32)
     else:
         q1 = tl.load(q_ptr + q_rows[:, None] + d_nope + j[None, :], mask=j_mask_2d, other=0.0).to(tl.float32)
-        q2 = tl.load(
-            q_ptr + q_rows[:, None] + d_nope + half_rope + j[None, :], mask=j_mask_2d, other=0.0
-        ).to(tl.float32)
+        q2 = tl.load(q_ptr + q_rows[:, None] + d_nope + half_rope + j[None, :], mask=j_mask_2d, other=0.0).to(
+            tl.float32
+        )
         c1 = tl.load(cos_ptr + cos_row + j, mask=j_mask, other=0.0).to(tl.float32)
         s1 = tl.load(sin_ptr + sin_row + j, mask=j_mask, other=0.0).to(tl.float32)
         c2 = tl.load(cos_ptr + cos_row + half_rope + j, mask=j_mask, other=0.0).to(tl.float32)
@@ -102,9 +102,7 @@ def _mla_q_rope_scale_fwd_kernel(
         r1 = (q1 * c1[None, :] - q2 * s1[None, :]).to(out_dtype).to(tl.float32)
         r2 = (q2 * c2[None, :] + q1 * s2[None, :]).to(out_dtype).to(tl.float32)
     tl.store(out_ptr + q_rows[:, None] + d_nope + j[None, :], (r1 * scale).to(out_dtype), mask=j_mask_2d)
-    tl.store(
-        out_ptr + q_rows[:, None] + d_nope + half_rope + j[None, :], (r2 * scale).to(out_dtype), mask=j_mask_2d
-    )
+    tl.store(out_ptr + q_rows[:, None] + d_nope + half_rope + j[None, :], (r2 * scale).to(out_dtype), mask=j_mask_2d)
 
 
 @triton.jit(
@@ -488,9 +486,9 @@ def _mla_qkv_rope_scale_expand_fwd_kernel(
         rot_cols = tl.arange(0, 2 * BLOCK_ROPE_HALF)
         rot_mask_1d = rot_cols < d_rope
         rot_mask_2d = h_mask[:, None] & rot_mask_1d[None, :]
-        q_pair = tl.load(
-            q_ptr + q_rows[:, None] + d_nope + rot_cols[None, :], mask=rot_mask_2d, other=0.0
-        ).to(tl.float32)
+        q_pair = tl.load(q_ptr + q_rows[:, None] + d_nope + rot_cols[None, :], mask=rot_mask_2d, other=0.0).to(
+            tl.float32
+        )
         q1, q2 = tl.split(tl.reshape(q_pair, (HEAD_TILE, BLOCK_ROPE_HALF, 2)))
         r1 = (q1 * c[None, :] - q2 * s[None, :]).to(out_dtype).to(tl.float32)
         r2 = (q2 * c[None, :] + q1 * s[None, :]).to(out_dtype).to(tl.float32)
@@ -504,9 +502,9 @@ def _mla_qkv_rope_scale_expand_fwd_kernel(
         c2 = tl.load(cos_ptr + cos_row + half_rope + j, mask=j_mask, other=0.0).to(tl.float32)
         s2 = tl.load(sin_ptr + sin_row + half_rope + j, mask=j_mask, other=0.0).to(tl.float32)
         q1 = tl.load(q_ptr + q_rows[:, None] + d_nope + j[None, :], mask=j_mask_2d, other=0.0).to(tl.float32)
-        q2 = tl.load(
-            q_ptr + q_rows[:, None] + d_nope + half_rope + j[None, :], mask=j_mask_2d, other=0.0
-        ).to(tl.float32)
+        q2 = tl.load(q_ptr + q_rows[:, None] + d_nope + half_rope + j[None, :], mask=j_mask_2d, other=0.0).to(
+            tl.float32
+        )
         r1 = (q1 * c1[None, :] - q2 * s1[None, :]).to(out_dtype).to(tl.float32)
         r2 = (q2 * c2[None, :] + q1 * s2[None, :]).to(out_dtype).to(tl.float32)
         k1 = tl.load(k_rot_ptr + kr_row + j, mask=j_mask, other=0.0).to(tl.float32)
@@ -519,9 +517,7 @@ def _mla_qkv_rope_scale_expand_fwd_kernel(
     q_nope = tl.load(q_ptr + q_rows[:, None] + nope_off[None, :], mask=nope_mask, other=0.0).to(tl.float32)
     tl.store(q_out_ptr + q_rows[:, None] + nope_off[None, :], (q_nope * scale).to(out_dtype), mask=nope_mask)
     tl.store(q_out_ptr + q_rows[:, None] + d_nope + j[None, :], (r1 * scale).to(out_dtype), mask=j_mask_2d)
-    tl.store(
-        q_out_ptr + q_rows[:, None] + d_nope + half_rope + j[None, :], (r2 * scale).to(out_dtype), mask=j_mask_2d
-    )
+    tl.store(q_out_ptr + q_rows[:, None] + d_nope + half_rope + j[None, :], (r2 * scale).to(out_dtype), mask=j_mask_2d)
 
     k_nope = tl.load(kv_b_ptr + kv_rows[:, None] + nope_off[None, :], mask=nope_mask)
     tl.store(k_out_ptr + q_rows[:, None] + nope_off[None, :], k_nope, mask=nope_mask)
