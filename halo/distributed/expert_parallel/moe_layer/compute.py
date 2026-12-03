@@ -10,6 +10,7 @@ import torch.nn as nn
 from transformers.activations import ACT2FN
 
 from halo.distributed.expert_parallel.config import EPConfig
+from halo.env import uses_ep_fused_wire_pad
 from halo.kernels.expert_gemm import expert_gemm
 from halo.kernels.fused_glu import GluCombine, fused_glu_enabled, resolve_fused_glu_mul
 from halo.kernels.grouped_mm import GROUPED_MM_SMALL_TILE_DIM
@@ -26,6 +27,15 @@ logger = logging.getLogger(__name__)
 # Tokens the expert-kernel warmup runs. The kernels do not specialize on their row count
 # (``do_not_specialize``), so one count compiles the binary every dispatch size runs.
 _WARMUP_TOKENS = 16
+
+
+def _wire_padded_hidden(layer: object, hidden: int) -> int | None:
+    """Padded DeepEP wire width when larger than ``hidden`` and fused wire padding is enabled, else ``None``."""
+    dispatcher = getattr(layer, "dispatcher", None)
+    if dispatcher is None or not uses_ep_fused_wire_pad():
+        return None
+    wire_hidden = getattr(dispatcher, "wire_hidden_dim", hidden)
+    return wire_hidden if wire_hidden > hidden else None
 
 
 class EPExpertComputeMixin:
@@ -171,7 +181,9 @@ class EPExpertComputeMixin:
                 if grouped:
                     self._warm_expert_gemm(device, dtype, hidden)
                     warm_route_sort_kernels(top_k, self.experts_per_rank, device)
-                    warm_permute_kernels(_WARMUP_TOKENS, hidden, top_k, device, dtype)
+                    warm_permute_kernels(
+                        _WARMUP_TOKENS, hidden, top_k, device, dtype, _wire_padded_hidden(self, hidden)
+                    )
                 if dispatched:
                     gate_up = torch.zeros((_WARMUP_TOKENS, width), device=device, dtype=dtype, requires_grad=True)
                     torch.autograd.grad(self._warm_expert_activation(gate_up).sum(), gate_up)
@@ -251,6 +263,15 @@ class EPExpertComputeMixin:
         with torch.amp.autocast("cuda", dtype=output_dtype):
             expert_out = self._grouped_expert_ffn(sorted_tokens, offs, sorted_expert_ids, output_dtype)
 
+        padded_hidden = _wire_padded_hidden(self, expert_out.shape[-1])
+        if padded_hidden is not None:
+            return MoEWeightedUnpermute.apply(
+                expert_out.to(output_dtype).contiguous(),
+                sorted_weights.to(output_dtype),
+                sorted_token_idx,
+                inv_map,
+                padded_hidden,
+            )
         return MoEWeightedUnpermute.apply(
             expert_out.to(output_dtype).contiguous(), sorted_weights.to(output_dtype), sorted_token_idx, inv_map
         )
@@ -291,7 +312,11 @@ class EPExpertComputeMixin:
         )
         # Atomic-free in both directions: the bf16 ``index_add_`` of the default gather backward and the
         # scatter-back is a CAS-loop atomic, ~1.5 ms per call on the gpt-oss-20b ep8 shape.
-        sorted_tokens = MoEGatherPermute.apply(tokens, sorted_token_idx, inv_map)
+        padded_hidden = _wire_padded_hidden(self, tokens.shape[-1])
+        if padded_hidden is not None:
+            sorted_tokens = MoEGatherPermute.apply(tokens, sorted_token_idx, inv_map, padded_hidden)
+        else:
+            sorted_tokens = MoEGatherPermute.apply(tokens, sorted_token_idx, inv_map)
         return sorted_tokens, offs, sorted_token_idx, sorted_weights, sorted_expert_ids, inv_map
 
     def _expert_proj(
