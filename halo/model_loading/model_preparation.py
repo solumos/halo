@@ -43,6 +43,7 @@ from halo.models.attention.selection import (
     is_flash_attn_implementation,
     verify_live_sinks_carried,
 )
+from halo.models.families.gpt_oss import apply_gpt_oss_patches
 from halo.models.families.inkling2 import apply_inkling2_patches
 from halo.models.families.muse_spark import apply_muse_spark_patches
 from halo.models.families.nemotron_h import apply_nemotron_h_patches
@@ -193,6 +194,10 @@ def apply_family_patches(model_config, attn_implementation: str | None) -> str |
         patch_transformers_flash_unpad_memo()
         patch_transformers_flash_posids_memo()
         patch_transformers_flash_varlen_int_seqlen()
+    # Else FA3/FA4 run their sink kernels on neutralized sinks and load_balancing_loss_func runs per-layer loops
+    # (or Liger's F.one_hot) on every step.
+    if model_type_matches(model_config, "gpt_oss"):
+        apply_gpt_oss_patches()
     # Load recording for the native balancing buffer, the GC refusal, and the packed-document plumbing
     # its model forward lacks (it never passes position_ids down to attention or the CCA convs).
     if model_type_matches(model_config, "zaya"):
