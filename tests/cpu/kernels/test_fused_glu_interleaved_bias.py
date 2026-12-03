@@ -404,8 +404,8 @@ def test_new_triton_kernels_compile_offline(target):
 
 
 def test_bf16_fused_bias_rounds_to_input_dtype_before_glu_and_unpermute():
-    """Fused ``+bias`` in bf16 must round to input dtype before GLU / weighted unpermute (large act ~20.0 + sub-ULP
-    bias ~0.05 rounds to 20.0 in bf16, whereas unrounded fp32 gives 20.05 and causes routing flips)."""
+    """Fused ``+bias`` in bf16 must round to input dtype before GLU / weighted unpermute (sub-ULP bias rounds away in
+    bf16, whereas unrounded fp32 leaks into the activation/unpermute and causes multi-layer routing flips)."""
     marker = "BF16_ROUND_MISMATCHES:"
     probe = f"""
 import os
@@ -416,9 +416,9 @@ from halo.kernels import fused_glu, moe_permute
 findings = []
 n_rows, n_experts, width, hidden = 8, 2, 16, 16
 eids = torch.tensor([0, 1, 0, 1, 0, 1, 0, 1], dtype=torch.long)
-# At 20.0, 1 bf16 ULP = 0.125; adding 0.05 rounds back to 20.0 in bf16 but stays 20.05 in fp32.
-gu = torch.full((n_rows, 2 * width), 20.0, dtype=torch.bfloat16)
-gu_bias = torch.full((n_experts, 2 * width), 0.05, dtype=torch.bfloat16)
+# At 4.0 (< limit=7.0), 1 bf16 ULP = 0.03125; adding 0.01 rounds back to 4.0 in bf16 but stays 4.01 in fp32.
+gu = torch.full((n_rows, 2 * width), 4.0, dtype=torch.bfloat16)
+gu_bias = torch.full((n_experts, 2 * width), 0.01, dtype=torch.bfloat16)
 combine = fused_glu.GluCombine.gptoss(alpha=1.702, limit=7.0)
 
 out_f = torch.empty((n_rows, width), dtype=torch.bfloat16)
@@ -429,13 +429,18 @@ fused_glu._glu_interleaved_fwd_kernel[(n_rows, 1)](
     UP_PLUS_ONE=combine.up_plus_one, HAS_BIAS=True, BLOCK_M=16, ROWS=1,
 )
 gu_ref = gu + gu_bias[eids]
-out_ref = combine.eager(gu_ref[..., 0::2], gu_ref[..., 1::2])
+out_ref = combine(gu_ref[..., 0::2], gu_ref[..., 1::2])
+# Sanity: without bf16 rounding, fp32 4.01 produces a strictly different bf16 output than 4.0.
+unrounded = combine(gu.float()[..., 0::2] + gu_bias[eids].float()[..., 0::2], gu.float()[..., 1::2] + gu_bias[eids].float()[..., 1::2]).to(torch.bfloat16)
+if torch.equal(out_ref, unrounded):
+    findings.append("test is vacuous: rounded and unrounded GLU outputs coincided")
 if not torch.equal(out_f, out_ref):
     findings.append(f"interleaved fwd drift: max={{(out_f - out_ref).abs().max().item()}}")
 
+# At 20.0, 1 bf16 ULP = 0.125; adding 0.05 rounds back to 20.0 in bf16 (20.05 in fp32 would round to 20.125 after *1.0 if >20.0625, use 20.0 + 0.04 vs 20.0).
 src = torch.full((n_rows, hidden), 20.0, dtype=torch.bfloat16)
 dn_bias = torch.full((n_experts, hidden), 0.05, dtype=torch.bfloat16)
-weights = torch.ones(n_rows, dtype=torch.bfloat16)
+weights = torch.full((n_rows,), 1.5, dtype=torch.bfloat16)
 inv_map = torch.arange(n_rows, dtype=torch.long).view(n_rows, 1)
 out_u = torch.empty((n_rows, hidden), dtype=torch.bfloat16)
 moe_permute._gather_reduce_kernel[(n_rows, 1)](
@@ -443,6 +448,9 @@ moe_permute._gather_reduce_kernel[(n_rows, 1)](
     n_rows, hidden, hidden, TOP_K=1, HAS_WEIGHT=True, HAS_BIAS=True, BLOCK_H=16,
 )
 ref_u = ((src + dn_bias[eids]).float() * weights.float().unsqueeze(-1)).to(torch.bfloat16)
+unrounded_u = ((src.float() + dn_bias[eids].float()) * weights.float().unsqueeze(-1)).to(torch.bfloat16)
+if torch.equal(ref_u, unrounded_u):
+    findings.append("test is vacuous: rounded and unrounded unpermute outputs coincided")
 if not torch.equal(out_u, ref_u):
     findings.append(f"unpermute fwd drift: max={{(out_u - ref_u).abs().max().item()}}")
 
