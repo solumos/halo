@@ -524,12 +524,13 @@ class EPExpertComputeMixin:
         scope = active_recompute_scope()
         sort_slot = scope.slot(self, "route_sort") if scope is not None and scope.grad_enabled else None
         is_recompute = scope is not None and scope.is_recompute
+        need_ids_fn = getattr(self, "_needs_sorted_expert_ids", None)
         sorted_token_idx, sorted_weights, sorted_expert_ids, offs, inv_map = sort_routing_by_expert(
             experts,
             weights,
             self.experts_per_rank,
             counts,
-            need_expert_ids=self._needs_sorted_expert_ids(),
+            need_expert_ids=True if need_ids_fn is None else need_ids_fn(),
             replay_slot=sort_slot,
             is_recompute=is_recompute,
         )
