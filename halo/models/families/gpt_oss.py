@@ -13,6 +13,7 @@ import transformers.models.gpt_oss.modeling_gpt_oss as gpt_oss_modeling
 
 from halo.kernels.histogram import sync_free_bincount, sync_free_masked_bincount
 from halo.models.attention.gpt_oss_sinks import FLASH_SINK_ATTN_IMPLEMENTATIONS, SKIP_FLASH_SINKS_ATTR
+from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.upstream.upstream_guard import takes_legacy_cache_names, verify_upstream_parameters
 from halo.runtime.ranks import is_global_main_process
 
@@ -134,7 +135,7 @@ def patch_gpt_oss_attention_sinks_fast_path() -> None:
         return attn_output, attn_weights
 
     forward._halo_sinks_fast_path = True
-    attn_cls.forward = forward
+    patch_layer_forward(attn_cls, forward)
     if is_global_main_process():
         logger.info("Patched GptOssAttention.forward to drop neutralized sinks on FA3/FA4")
 
