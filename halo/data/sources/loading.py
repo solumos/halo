@@ -20,6 +20,7 @@ from halo.data.render_columns import (
     resolve_declared_render_columns,
 )
 from halo.data.sources.corpus import build_corpus, placeholder_test_split, resolve_dataset_ratios, subset_dataset_dict
+from halo.data.sources.parquet_reader import read_parquet_table_parallel
 from halo.data.sources.paths import (
     DATA_FILE_BUILDERS,
     METADATA_FILE,
@@ -73,11 +74,12 @@ def _load_local_parquet(key: str) -> DatasetDict | None:
     available_ram = available_host_ram_bytes()
     if available_ram is None:
         return None
-    metadata = pq.ParquetFile(key).metadata
+    parquet_file = pq.ParquetFile(key)
+    metadata = parquet_file.metadata
     uncompressed = sum(metadata.row_group(i).total_byte_size for i in range(metadata.num_row_groups))
     if uncompressed >= available_ram // _LOCAL_PARQUET_RAM_DIVISOR:
         return None
-    table = pq.read_table(key)
+    table = read_parquet_table_parallel(key, parquet_file=parquet_file)
     stat = os.stat(key)
     key_id = f"parquet:{os.path.realpath(key)}:{stat.st_size}:{stat.st_mtime_ns}"
     fingerprint = hashlib.md5(key_id.encode()).hexdigest()[:16]
