@@ -257,7 +257,7 @@ class _ElasticHandle:
 
 
 def test_the_elastic_backend_hands_on_the_handles_counts():
-    """V2 reports the counts on its ``EPHandle`` and disables defensive handle cloning."""
+    """V2 reports the counts on its ``EPHandle``, skips defensive handle copying, and drops unused combine weights."""
     backend = _ElasticBackend(SimpleNamespace(hidden_dim=256, num_experts=8))
     handle = _ElasticHandle([3, 0, 2, 5])
     recv = (torch.zeros(4, 256), torch.zeros(4, 2, dtype=torch.long), torch.zeros(4, 2))
