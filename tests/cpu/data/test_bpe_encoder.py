@@ -1409,10 +1409,10 @@ def test_verified_direct_vocab_sp_bpe_matches_rust() -> None:
         ("r", "l"),
         ("rl", "d"),
         ("wo", "rld"),
-        ("\u2581", "world"),
         ("world", "world"),
         ("worldworld", "worldworld"),
         ("\u2581", long_ok),
+        ("\u2581", "world"),
     ]
     backend = Tokenizer(
         models.BPE(
@@ -1609,6 +1609,133 @@ def test_word_cache_9_to_16_inline_way0_promotion_and_collisions() -> None:
         assert sp_got == sp_ref
         # Confirm the colliding 11B SP words actually resolved to single tokens (exercising val_len == 1 way-0 path).
         assert sp_got[0][:6] == [sp_vocab[f"\u2581{s}"] for s in (w0, w1, w2, w3, w1, w1)]
+    finally:
+        sp_enc.close()
+
+
+def test_simd_scan_many_added_starts_and_single_pass_json_locator() -> None:
+    """AVX2/SSE2 scan handles 7+ added-token start bytes and non-ASCII added tokens; JSON locator handles reordered keys."""
+    rust_tok = _build_real_bpe_backend(_REGEX_BY_NAME["qwen3"], nfc=True)
+    extra_added = [
+        AddedToken("{TOK_A}", special=True),
+        AddedToken("@TOK_B@", special=True),
+        AddedToken("#TOK_C#", special=True),
+        AddedToken("$TOK_D$", special=True),
+        AddedToken("%TOK_E%", special=True),
+        AddedToken("\u00a7UTF8\u00a7", special=True),
+    ]
+    rust_tok.add_special_tokens(extra_added)
+    raw_obj = json.loads(rust_tok.to_str())
+
+    # Reorder "model" keys so "merges" precedes "vocab" and add decoy nested keys + >64 KiB vocab entries
+    # containing escaped quotes \" and \\" to exercise multi-threaded AVX2/SSE2 quote-parity slicing.
+    model = raw_obj["model"]
+    vocab = dict(model["vocab"])
+    next_id = max(vocab.values()) + 1
+    for idx in range(3000):
+        # Include literal \" and trailing \ (serializing as \\" in JSON) so quote_count_worker sees both at varied offsets.
+        suffix = "\\" if idx % 2 == 0 else '"\\'
+        key = f'tok_{idx:04d}_"a\\"{suffix}_{"x" * (idx % 13)}\\'
+        if key not in vocab:
+            vocab[key] = next_id
+            next_id += 1
+    reordered_model = {
+        "decoy": {"vocab": {"fake": 0}, "merges": ["a b"]},
+        "type": model["type"],
+        "dropout": model["dropout"],
+        "unk_token": model["unk_token"],
+        "continuing_subword_prefix": model["continuing_subword_prefix"],
+        "end_of_word_suffix": model["end_of_word_suffix"],
+        "fuse_unk": model["fuse_unk"],
+        "byte_fallback": model["byte_fallback"],
+        "ignore_merges": model["ignore_merges"],
+        "merges": model["merges"],
+        "vocab": vocab,
+    }
+    raw_obj["model"] = reordered_model
+    raw_json = json.dumps(raw_obj, ensure_ascii=False).encode("utf-8")
+    assert len(raw_json) > 80_000
+
+    reordered_rust = Tokenizer.from_str(raw_json.decode("utf-8"))
+    built = build_native_bpe_encoder_from_json(raw_json, num_threads=4)
+    assert built is not None
+    enc, _ = built
+    try:
+        # Place each of the 7+ distinct added-token starts at offsets 0..65 across 16B and 32B SIMD boundaries.
+        markers = [
+            "<|endoftext|>",
+            "[INST]",
+            "{TOK_A}",
+            "@TOK_B@",
+            "#TOK_C#",
+            "$TOK_D$",
+            "%TOK_E%",
+            "\u00a7UTF8\u00a7",
+        ]
+        docs: list[str] = []
+        for off in (0, 1, 15, 16, 17, 31, 32, 33, 63, 64, 65):
+            marker = markers[off % len(markers)]
+            docs.append("a" * off + marker + " the quick brown fox " + "z" * 40)
+        docs.append("no added tokens here " * 8 + "café naïve — 世界")
+        arr = pa.array(docs, type=pa.string())
+        with enc.worker_cache() as cache:
+            got = enc.encode_arrow_array(
+                arr, reordered_rust, cache, eos_id=None, append_eos=False, truncate=False, max_length=256
+            ).to_pylist()
+        ref = [reordered_rust.encode(d, add_special_tokens=False).ids for d in docs]
+        assert got == ref
+    finally:
+        enc.close()
+
+    # Also verify >8 distinct added-token starts (scalar fallback in scan_document) and SP-BPE non-ASCII added tokens.
+    rust_tok.add_special_tokens(
+        [
+            AddedToken("^TOK_F^", special=True),
+            AddedToken("&TOK_G&", special=True),
+            AddedToken("*TOK_H*", special=True),
+        ]
+    )
+    enc_many = build_native_bpe_encoder(rust_tok, num_threads=2)
+    assert enc_many is not None
+    try:
+        many_docs = [
+            "a" * 33 + "^TOK_F^ &TOK_G& *TOK_H* <" + "|endoftext|> " + "\u00a7UTF8\u00a7",
+            "plain text without any special tokens " * 5,
+        ]
+        with enc_many.worker_cache() as cache:
+            got_many = enc_many.encode_arrow_array(
+                pa.array(many_docs, type=pa.string()),
+                rust_tok,
+                cache,
+                eos_id=None,
+                append_eos=False,
+                truncate=False,
+                max_length=256,
+            ).to_pylist()
+        assert got_many == [rust_tok.encode(d, add_special_tokens=False).ids for d in many_docs]
+    finally:
+        enc_many.close()
+
+    sp_tok = _build_sentencepiece_bpe_backend(include_byte_merge=False)
+    sp_tok.add_special_tokens([AddedToken("\u00a7SP\u00a7", special=True)])
+    sp_enc = build_native_bpe_encoder(sp_tok, num_threads=2)
+    assert sp_enc is not None
+    try:
+        sp_docs = [
+            "a" * 31 + "\u00a7SP\u00a7 the world",
+            "a" * 32 + "\u00a7SP\u00a7 <|tool> end",
+        ]
+        with sp_enc.worker_cache() as cache:
+            sp_got = sp_enc.encode_arrow_array(
+                pa.array(sp_docs, type=pa.string()),
+                sp_tok,
+                cache,
+                eos_id=None,
+                append_eos=False,
+                truncate=False,
+                max_length=256,
+            ).to_pylist()
+        assert sp_got == [sp_tok.encode(d, add_special_tokens=False).ids for d in sp_docs]
     finally:
         sp_enc.close()
 

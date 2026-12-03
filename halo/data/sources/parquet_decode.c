@@ -29,6 +29,80 @@ int pq_snappy_decompress(const uint8_t *src, size_t src_len, uint8_t *dst, size_
     const uint8_t *in = src + sp;
     const uint8_t *in_end = src + src_len;
 
+    /* Fast padded loop: avoids per-tag bounds checks while >= 20 input and >= 32 output bytes remain. */
+    while ((size_t)(in_end - in) >= 20u && (size_t)(out_end - out) >= 32u) {
+        uint8_t tag = *in++;
+        uint8_t t = tag & 3u;
+        if (t == 0u) {
+            size_t lit = (size_t)(tag >> 2);
+            if (__builtin_expect(lit < 16u, 1)) {
+                memcpy(out, in, 16);
+                in += lit + 1u;
+                out += lit + 1u;
+                continue;
+            }
+            if (__builtin_expect(lit < 60u, 1)) {
+                lit += 1u;
+            } else {
+                size_t extra = lit - 59u;
+                size_t m1 = 0;
+                for (size_t k = 0; k < extra; k++) m1 |= (size_t)in[k] << (8u * k);
+                in += extra;
+                if (m1 >= (size_t)(in_end - in) || m1 >= (size_t)(out_end - out)) return -1;
+                lit = m1 + 1u;
+            }
+            if (lit > (size_t)(in_end - in) || lit > (size_t)(out_end - out)) return -1;
+            memcpy(out, in, lit);
+            in += lit;
+            out += lit;
+        } else if (t == 1u) {
+            size_t clen = (size_t)((tag >> 2) & 7u) + 4u;
+            size_t off = ((size_t)(tag & 0xE0u) << 3) | (size_t)(*in++);
+            if (__builtin_expect(off >= 16u && off <= (size_t)(out - dst), 1)) {
+                memcpy(out, out - off, 16);
+                out += clen;
+                continue;
+            }
+            if (off == 0 || off > (size_t)(out - dst)) return -1;
+            if (off >= 8u && clen <= 8u) {
+                memcpy(out, out - off, 8);
+            } else if (off >= clen) {
+                memcpy(out, out - off, clen);
+            } else if (off == 1u) {
+                memset(out, out[-1], clen);
+            } else {
+                const uint8_t *src_p = out - off;
+                for (size_t k = 0; k < clen; k++) out[k] = src_p[k];
+            }
+            out += clen;
+        } else {
+            size_t clen = (size_t)(tag >> 2) + 1u;
+            size_t off;
+            if (__builtin_expect(t == 2u, 1)) {
+                off = (size_t)read_le16(in);
+                in += 2;
+            } else {
+                off = (size_t)read_le32(in);
+                in += 4;
+            }
+            if (off == 0 || off > (size_t)(out - dst) || clen > (size_t)(out_end - out)) return -1;
+            if (__builtin_expect(clen <= 16u && off >= 16u, 1)) {
+                memcpy(out, out - off, 16);
+            } else if (clen <= 32u && off >= 16u) {
+                memcpy(out, out - off, 16);
+                memcpy(out + 16, out - off + 16, 16);
+            } else if (off >= clen) {
+                memcpy(out, out - off, clen);
+            } else if (off == 1u) {
+                memset(out, out[-1], clen);
+            } else {
+                const uint8_t *src_p = out - off;
+                for (size_t k = 0; k < clen; k++) out[k] = src_p[k];
+            }
+            out += clen;
+        }
+    }
+
     while (in < in_end) {
         uint8_t tag = *in++;
         uint8_t t = tag & 3u;
@@ -44,6 +118,7 @@ int pq_snappy_decompress(const uint8_t *src, size_t src_len, uint8_t *dst, size_
                     m1 |= (size_t)in[k] << (8u * k);
                 }
                 in += extra;
+                if (m1 >= (size_t)(in_end - in) || m1 >= (size_t)(out_end - out)) return -1;
                 lit = m1 + 1u;
             }
             size_t in_rem = (size_t)(in_end - in);

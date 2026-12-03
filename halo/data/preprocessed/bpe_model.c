@@ -78,6 +78,65 @@ int32_t bpe_model_vocab_size(const BpeModel *m) {
     return m ? m->vocab_size : 0;
 }
 
+typedef struct {
+    const uint8_t *buf;
+    size_t         start;
+    size_t         end;
+    size_t         quotes;
+} QuoteCountTask;
+
+static void *quote_count_worker(void *arg) {
+    QuoteCountTask *t = (QuoteCountTask *)arg;
+    t->quotes = bpe_count_unescaped_quotes(t->buf, t->start, t->end);
+    return NULL;
+}
+
+static int bpe_split_json_entries(
+    const uint8_t *s, size_t inner_start, size_t inner_end, uint8_t entry_marker,
+    int32_t max_t, size_t *out_cuts
+) {
+    int32_t T = max_t;
+    if (T < 1) T = 1;
+    if (T > 16) T = 16;
+    size_t span = inner_end - inner_start;
+    if (T == 1 || span < 65536u) {
+        out_cuts[0] = inner_start;
+        out_cuts[1] = inner_end;
+        return 1;
+    }
+
+    QuoteCountTask qtasks[16];
+    pthread_t qtids[16];
+    for (int32_t t = 0; t < T; t++) {
+        qtasks[t].buf = s;
+        qtasks[t].start = inner_start + (span * (size_t)t) / (size_t)T;
+        qtasks[t].end = inner_start + (span * (size_t)(t + 1)) / (size_t)T;
+        qtasks[t].quotes = 0;
+    }
+    int32_t spawned = 0;
+    for (int32_t t = 1; t < T; t++) {
+        if (pthread_create(&qtids[spawned], NULL, quote_count_worker, &qtasks[t]) == 0) spawned++;
+        else quote_count_worker(&qtasks[t]);
+    }
+    quote_count_worker(&qtasks[0]);
+    for (int32_t i = 0; i < spawned; i++) pthread_join(qtids[i], NULL);
+
+    int in_str[16];
+    in_str[0] = 0;
+    for (int32_t t = 1; t < T; t++) in_str[t] = in_str[t - 1] ^ (int)(qtasks[t - 1].quotes & 1u);
+
+    size_t synced[17];
+    synced[0] = inner_start;
+    int32_t n_slices = 1;
+    for (int32_t t = 1; t < T; t++) {
+        size_t p = bpe_find_entry_sync(s, qtasks[t].start, inner_end, entry_marker, in_str[t]);
+        if (p < inner_end && p > synced[n_slices - 1]) synced[n_slices++] = p;
+    }
+    synced[n_slices] = inner_end;
+    for (int32_t i = 0; i <= n_slices; i++) out_cuts[i] = synced[i];
+    return n_slices;
+}
+
 BpeModel *bpe_model_create(
     const uint8_t *vocab_json, size_t vocab_len,
     const uint8_t *merges_json, size_t merges_len,
@@ -121,8 +180,10 @@ BpeModel *bpe_model_create(
             m->added_entries[i].next = -1;
             if (!(m->scan_flags[b0] & 1u)) {
                 m->scan_flags[b0] |= 1u;
-                if (m->num_added_starts < 4) m->added_starts[m->num_added_starts] = b0;
-                m->num_added_starts++;
+                if (is_sp_mode || b0 < 0x80u) {
+                    if (m->num_added_starts < 8) m->added_starts[m->num_added_starts] = b0;
+                    m->num_added_starts++;
+                }
             }
             if (alen == 1) {
                 m->trig1[b0] |= 1u;

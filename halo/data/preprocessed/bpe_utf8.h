@@ -6,9 +6,6 @@
 #define HALO_BPE_UTF8_H
 
 #include "bpe_types.h"
-#ifdef __SSE2__
-#include <emmintrin.h>
-#endif
 
 #define CC_UPPER        1u
 #define CC_LOWER        2u
@@ -75,15 +72,17 @@ static inline size_t decode_cls(const uint8_t *s, size_t p, size_t end, int has_
 static inline uint8_t tolower_ascii(uint8_t c) { return (c >= 'A' && c <= 'Z') ? (uint8_t)(c + 32) : c; }
 
 static inline size_t scan_ascii_alpha(const uint8_t *s, size_t q, size_t end) {
-#ifdef __SSE2__
-    const __m128i v20 = _mm_set1_epi8(0x20);
-    const __m128i v31 = _mm_set1_epi8(31);
-    const __m128i vlim = _mm_set1_epi8((char)-102);
+#ifdef HALO_BPE_SSE2
+    const bpe_v16u v20 = bpe_v16u_splat(0x20u);
+    const bpe_v16u v31 = bpe_v16u_splat(31u);
+    const bpe_v16s vlim = bpe_v16s_splat(-102);
     while (q + 16 <= end) {
-        __m128i v = _mm_loadu_si128((const __m128i *)(s + q));
-        __m128i shifted = _mm_add_epi8(_mm_or_si128(v, v20), v31);
-        int non_alpha = _mm_movemask_epi8(_mm_cmplt_epi8(shifted, vlim)) ^ 0xFFFF;
-        if (__builtin_expect(non_alpha != 0, 1)) return q + (size_t)__builtin_ctz((unsigned)non_alpha);
+        bpe_v16u v;
+        memcpy(&v, s + q, 16);
+        bpe_v16s shifted = (bpe_v16s)((v | v20) + v31);
+        bpe_v16c cmp = (bpe_v16c)(shifted < vlim);
+        unsigned non_alpha = bpe_v16_movemask(cmp) ^ 0xFFFFu;
+        if (__builtin_expect(non_alpha != 0u, 1)) return q + (size_t)__builtin_ctz(non_alpha);
         q += 16;
     }
 #endif
@@ -92,14 +91,16 @@ static inline size_t scan_ascii_alpha(const uint8_t *s, size_t q, size_t end) {
 }
 
 static inline size_t scan_ascii_lower(const uint8_t *s, size_t q, size_t end) {
-#ifdef __SSE2__
-    const __m128i v31 = _mm_set1_epi8(31);
-    const __m128i vlim = _mm_set1_epi8((char)-102);
+#ifdef HALO_BPE_SSE2
+    const bpe_v16u v31 = bpe_v16u_splat(31u);
+    const bpe_v16s vlim = bpe_v16s_splat(-102);
     while (q + 16 <= end) {
-        __m128i v = _mm_loadu_si128((const __m128i *)(s + q));
-        __m128i shifted = _mm_add_epi8(v, v31);
-        int non_lower = _mm_movemask_epi8(_mm_cmplt_epi8(shifted, vlim)) ^ 0xFFFF;
-        if (__builtin_expect(non_lower != 0, 1)) return q + (size_t)__builtin_ctz((unsigned)non_lower);
+        bpe_v16u v;
+        memcpy(&v, s + q, 16);
+        bpe_v16s shifted = (bpe_v16s)(v + v31);
+        bpe_v16c cmp = (bpe_v16c)(shifted < vlim);
+        unsigned non_lower = bpe_v16_movemask(cmp) ^ 0xFFFFu;
+        if (__builtin_expect(non_lower != 0u, 1)) return q + (size_t)__builtin_ctz(non_lower);
         q += 16;
     }
 #endif
@@ -108,14 +109,16 @@ static inline size_t scan_ascii_lower(const uint8_t *s, size_t q, size_t end) {
 }
 
 static inline size_t scan_ascii_upper(const uint8_t *s, size_t q, size_t end) {
-#ifdef __SSE2__
-    const __m128i v63 = _mm_set1_epi8(63);
-    const __m128i vlim = _mm_set1_epi8((char)-102);
+#ifdef HALO_BPE_SSE2
+    const bpe_v16u v63 = bpe_v16u_splat(63u);
+    const bpe_v16s vlim = bpe_v16s_splat(-102);
     while (q + 16 <= end) {
-        __m128i v = _mm_loadu_si128((const __m128i *)(s + q));
-        __m128i shifted = _mm_add_epi8(v, v63);
-        int non_upper = _mm_movemask_epi8(_mm_cmplt_epi8(shifted, vlim)) ^ 0xFFFF;
-        if (__builtin_expect(non_upper != 0, 1)) return q + (size_t)__builtin_ctz((unsigned)non_upper);
+        bpe_v16u v;
+        memcpy(&v, s + q, 16);
+        bpe_v16s shifted = (bpe_v16s)(v + v63);
+        bpe_v16c cmp = (bpe_v16c)(shifted < vlim);
+        unsigned non_upper = bpe_v16_movemask(cmp) ^ 0xFFFFu;
+        if (__builtin_expect(non_upper != 0u, 1)) return q + (size_t)__builtin_ctz(non_upper);
         q += 16;
     }
 #endif

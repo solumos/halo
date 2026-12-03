@@ -13,6 +13,58 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* Zero-header GCC/Clang vector SIMD helpers (avoids ~3,500 lines of <emmintrin.h> / ~35,000 of <immintrin.h>). */
+#if (defined(__GNUC__) || defined(__clang__)) && defined(__SSE2__)
+#define HALO_BPE_SSE2 1
+typedef char bpe_v16c __attribute__((vector_size(16)));
+typedef signed char bpe_v16s __attribute__((vector_size(16)));
+typedef unsigned char bpe_v16u __attribute__((vector_size(16)));
+
+static inline bpe_v16c bpe_v16_loadu(const void *p) {
+    bpe_v16c v;
+    memcpy(&v, p, 16);
+    return v;
+}
+
+static inline bpe_v16c bpe_v16_splat(char c) {
+    return (bpe_v16c){c, c, c, c, c, c, c, c, c, c, c, c, c, c, c, c};
+}
+
+static inline bpe_v16s bpe_v16s_splat(signed char c) {
+    return (bpe_v16s){c, c, c, c, c, c, c, c, c, c, c, c, c, c, c, c};
+}
+
+static inline bpe_v16u bpe_v16u_splat(unsigned char c) {
+    return (bpe_v16u){c, c, c, c, c, c, c, c, c, c, c, c, c, c, c, c};
+}
+
+static inline unsigned bpe_v16_movemask(bpe_v16c v) {
+    return (unsigned)__builtin_ia32_pmovmskb128(v);
+}
+#endif
+
+#if (defined(__GNUC__) || defined(__clang__)) && defined(__AVX2__)
+#define HALO_BPE_AVX2 1
+typedef char bpe_v32c __attribute__((vector_size(32)));
+
+static inline bpe_v32c bpe_v32_loadu(const void *p) {
+    bpe_v32c v;
+    memcpy(&v, p, 32);
+    return v;
+}
+
+static inline bpe_v32c bpe_v32_splat(char c) {
+    return (bpe_v32c){
+        c, c, c, c, c, c, c, c, c, c, c, c, c, c, c, c,
+        c, c, c, c, c, c, c, c, c, c, c, c, c, c, c, c
+    };
+}
+
+static inline unsigned bpe_v32_movemask(bpe_v32c v) {
+    return (unsigned)__builtin_ia32_pmovmskb256(v);
+}
+#endif
+
 /* Regex family identifiers (must match bpe_encoder.py). */
 #define BPE_REGEX_QWEN3            1
 #define BPE_REGEX_LLAMA3           2
@@ -104,7 +156,7 @@ typedef struct {
     uint8_t    scan_flags[256];
     uint8_t    trig1[256];
     uint8_t    trig2_bits[8192];
-    uint8_t    added_starts[4];
+    uint8_t    added_starts[8];
     int32_t    num_added_starts;
     int32_t    added_pair_head[1024];
     AddedEntry *added_entries;
@@ -407,10 +459,8 @@ int bpe_parse_json_string_view(
     const uint8_t *s, size_t len, size_t *pos, const uint8_t **out_ptr, size_t *out_len, ByteBuf *scratch
 );
 int bpe_parse_json_int32(const uint8_t *s, size_t len, size_t *pos, int32_t *out);
-int bpe_split_json_entries(
-    const uint8_t *s, size_t inner_start, size_t inner_end, uint8_t entry_marker,
-    int32_t max_t, size_t *out_cuts
-);
+size_t bpe_count_unescaped_quotes(const uint8_t *s, size_t start, size_t end);
+size_t bpe_find_entry_sync(const uint8_t *s, size_t start, size_t end, uint8_t entry_marker, int ins);
 
 /* bpe_stack_merge.c */
 int bpe_merge_stack_ids(const BpeModel *m, int32_t *syms, int n);
