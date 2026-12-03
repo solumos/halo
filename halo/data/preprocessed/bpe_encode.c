@@ -3,49 +3,23 @@
  */
 #include "bpe_utf8.h"
 
-static inline size_t next_pretoken_o200k_tekken(
+static inline size_t scan_ascii_upper_lower(const uint8_t *s, size_t q, size_t end) {
+    if (__builtin_expect(q < end && (unsigned)(s[q] - 'A') <= 25u, 0)) {
+        q = scan_ascii_upper(s, q + 1, end);
+    }
+    if (__builtin_expect(q < end && (unsigned)(s[q] - 'a') <= 25u, 1)) {
+        q = scan_ascii_lower(s, q + 1, end);
+    }
+    return q;
+}
+
+#ifdef __GNUC__
+__attribute__((noinline))
+#endif
+static size_t next_pretoken_o200k_tekken_slow(
     const uint8_t *s, size_t p, size_t end, int allow_contraction, int max_digits, int has_nfc
 ) {
     uint8_t c0 = s[p];
-    if (c0 == ' ' && p + 1 < end) {
-        uint8_t c1 = s[p + 1];
-        if ((unsigned)(c1 - 'a') <= 25u) {
-            size_t q = p + 2;
-            while (q < end && (unsigned)(s[q] - 'a') <= 25u) q++;
-            if (__builtin_expect(q >= end || s[q] < 0x80u, 1)) {
-                if (allow_contraction && q < end && s[q] == '\'') q += match_contraction(s, q, end);
-                return q;
-            }
-        } else if ((unsigned)(c1 - 'A') <= 25u) {
-            size_t q = p + 2;
-            while (q < end && (unsigned)(s[q] - 'A') <= 25u) q++;
-            while (q < end && (unsigned)(s[q] - 'a') <= 25u) q++;
-            if (__builtin_expect(q >= end || s[q] < 0x80u, 1)) {
-                if (allow_contraction && q < end && s[q] == '\'') q += match_contraction(s, q, end);
-                return q;
-            }
-        }
-    } else if ((unsigned)(c0 - 'a') <= 25u) {
-        size_t q = p + 1;
-        while (q < end && (unsigned)(s[q] - 'a') <= 25u) q++;
-        if (__builtin_expect(q >= end || s[q] < 0x80u, 1)) {
-            if (allow_contraction && q < end && s[q] == '\'') q += match_contraction(s, q, end);
-            return q;
-        }
-    } else if ((unsigned)(c0 - '0') <= 9u) {
-        if (max_digits == 1) return p + 1;
-        size_t q = p + 1;
-        int taken = 1;
-        while (taken < max_digits && q < end && (unsigned)(s[q] - '0') <= 9u) { q++; taken++; }
-        if (__builtin_expect(taken == max_digits || q >= end || s[q] < 0x80u, 1)) return q;
-    } else if (c0 < 0x80u && ASCII_CLASS[c0] == CC_PUNCT && (p + 1 >= end || s[p + 1] == ' ')) {
-        return p + 1;
-    } else if (c0 == '\n') {
-        size_t q = p + 1;
-        while (q < end && s[q] == '\n') q++;
-        if (__builtin_expect(q >= end || (s[q] < 0x80u && !(ASCII_CLASS[s[q]] & CC_SPACE)), 1)) return q;
-    }
-
     const uint8_t ula = CC_LETTER | CC_MARK;
     uint8_t cls0;
     size_t len0 = decode_cls(s, p, end, has_nfc, &cls0);
@@ -133,6 +107,53 @@ static inline size_t next_pretoken_o200k_tekken(
     if (last_nl_end > 0) return last_nl_end;
     if (q == end) return q;
     return (count > 1) ? prev_q : q;
+}
+
+static inline size_t next_pretoken_o200k_tekken(
+    const uint8_t *s, size_t p, size_t end, int allow_contraction, int max_digits, int has_nfc
+) {
+    uint8_t c0 = s[p];
+    if ((c0 == ' ' || (c0 < 0x80u && ASCII_CLASS[c0] == CC_PUNCT)) && p + 1 < end) {
+        uint8_t c1 = s[p + 1];
+        if ((unsigned)(c1 - 'a') <= 25u) {
+            size_t q = scan_ascii_lower(s, p + 2, end);
+            if (__builtin_expect(q >= end || s[q] < 0x80u, 1)) {
+                if (allow_contraction && q < end && s[q] == '\'') q += match_contraction(s, q, end);
+                return q;
+            }
+        } else if ((unsigned)(c1 - 'A') <= 25u) {
+            size_t q = scan_ascii_upper_lower(s, p + 2, end);
+            if (__builtin_expect(q >= end || s[q] < 0x80u, 1)) {
+                if (allow_contraction && q < end && s[q] == '\'') q += match_contraction(s, q, end);
+                return q;
+            }
+        } else if (c0 != ' ' && c1 == ' ') {
+            return p + 1;
+        }
+    } else if ((unsigned)(c0 - 'a') <= 25u) {
+        size_t q = scan_ascii_lower(s, p + 1, end);
+        if (__builtin_expect(q >= end || s[q] < 0x80u, 1)) {
+            if (allow_contraction && q < end && s[q] == '\'') q += match_contraction(s, q, end);
+            return q;
+        }
+    } else if ((unsigned)(c0 - 'A') <= 25u) {
+        size_t q = scan_ascii_upper_lower(s, p + 1, end);
+        if (__builtin_expect(q >= end || s[q] < 0x80u, 1)) {
+            if (allow_contraction && q < end && s[q] == '\'') q += match_contraction(s, q, end);
+            return q;
+        }
+    } else if ((unsigned)(c0 - '0') <= 9u) {
+        if (max_digits == 1) return p + 1;
+        size_t q = p + 1;
+        int taken = 1;
+        while (taken < max_digits && q < end && (unsigned)(s[q] - '0') <= 9u) { q++; taken++; }
+        if (__builtin_expect(taken == max_digits || q >= end || s[q] < 0x80u, 1)) return q;
+    } else if (c0 == '\n') {
+        size_t q = p + 1;
+        while (q < end && s[q] == '\n') q++;
+        if (__builtin_expect(q >= end || (s[q] < 0x80u && !(ASCII_CLASS[s[q]] & CC_SPACE)), 1)) return q;
+    }
+    return next_pretoken_o200k_tekken_slow(s, p, end, allow_contraction, max_digits, has_nfc);
 }
 
 int bpe_encode_segment_o200k_tekken(

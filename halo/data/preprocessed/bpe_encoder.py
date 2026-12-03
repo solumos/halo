@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import ctypes
+import gc
 import hashlib
 import json
 import logging
@@ -93,6 +94,9 @@ _EMPTY_IDS_ARRAY = pa.array([], type=pa.list_(pa.int32()))
 # Lazily compiled ctypes handle for the native C99 BPE library (False means compilation unavailable).
 _native_lib: ctypes.CDLL | None | bool = None
 _native_lib_lock = threading.Lock()
+_gc_pause_lock = threading.Lock()
+_gc_pause_depth = 0
+_gc_was_enabled = False
 
 
 class _BpeChunkResult(ctypes.Structure):
@@ -1406,6 +1410,26 @@ def pack_bfd_list_array(ids_array: pa.ListArray, seq_length: int, *, split_overf
         lib.bpe_packed_result_free(res_ptr)
 
 
+@contextlib.contextmanager
+def _pause_gc():
+    """Temporarily pause cyclic GC around acyclic JSON loads so large live Gen-2 graphs do not stall setup."""
+    global _gc_pause_depth, _gc_was_enabled
+    with _gc_pause_lock:
+        if _gc_pause_depth == 0:
+            _gc_was_enabled = gc.isenabled()
+            if _gc_was_enabled:
+                gc.disable()
+        _gc_pause_depth += 1
+    try:
+        yield
+    finally:
+        with _gc_pause_lock:
+            _gc_pause_depth -= 1
+            if _gc_pause_depth == 0 and _gc_was_enabled:
+                _gc_was_enabled = False
+                gc.enable()
+
+
 def _parse_json_metadata(
     lib: ctypes.CDLL, raw_json: bytes
 ) -> tuple[np.ndarray, int, int, int, int, dict[str, Any]] | None:
@@ -1427,7 +1451,8 @@ def _parse_json_metadata(
         return None
 
     try:
-        meta = json.loads(_strip_large_fields(raw_json, v0.value, v1.value, m0.value, m1.value))
+        with _pause_gc():
+            meta = json.loads(_strip_large_fields(raw_json, v0.value, v1.value, m0.value, m1.value))
     except (ValueError, UnicodeDecodeError):
         return None
     return raw_arr, v0.value, v1.value, m0.value, m1.value, meta
@@ -1674,7 +1699,8 @@ def load_direct_text_tokenizer(model_dir: str, *, num_threads: int | None = None
         return None
 
     try:
-        tok_cfg = json.loads(Path(tok_cfg_path).read_text(encoding="utf-8"))
+        with _pause_gc():
+            tok_cfg = json.loads(Path(tok_cfg_path).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
     if not isinstance(tok_cfg, dict):
@@ -1698,7 +1724,8 @@ def load_direct_text_tokenizer(model_dir: str, *, num_threads: int | None = None
     special_map_path = os.path.join(model_dir, "special_tokens_map.json")
     if os.path.isfile(special_map_path):
         try:
-            smap = json.loads(Path(special_map_path).read_text(encoding="utf-8"))
+            with _pause_gc():
+                smap = json.loads(Path(special_map_path).read_text(encoding="utf-8"))
         except (OSError, ValueError):
             return None
         if isinstance(smap, dict):

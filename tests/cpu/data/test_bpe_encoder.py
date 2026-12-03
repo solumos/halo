@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import gc
+import json
 import random
 
 import pyarrow as pa
@@ -936,6 +938,215 @@ def test_native_fallback_defers_complex_added_tokens_and_unhandled_codepoints_to
         assert lazy._backend is not None
     finally:
         enc.close()
+
+
+@pytest.mark.parametrize("family", ["qwen3", "llama3", "o200k", "tekken"])
+def test_sse2_ascii_word_scan_boundaries_and_utf8_fallback(family: str) -> None:
+    """SSE2 16-byte ASCII letter scans match Rust across exact chunk lengths, EOF tails, punct prefixes, and UTF-8."""
+    # Use ignore_merges=True with explicit multi-byte entries for both valid pretokens and mis-split decoys so any
+    # under-scan, over-scan, boundary misclassification, or missed UTF-8 fallback changes emitted token IDs.
+    vocab: dict[str, int] = {_B2U[b]: b for b in range(256)}
+    nid = 256
+    candidates: list[str] = [
+        "@A",
+        "A[",
+        "`a",
+        "a{",
+        "@A[",
+        "`a{",
+        "@ABC",
+        "ABC[",
+        "`abc",
+        "abc{",
+        "@AAAAAAAAAAAAAAAA",
+        "AAAAAAAAAAAAAAAA[",
+        "@AAAAAAAAAAAAAAAA[",
+        "`aaaaaaaaaaaaaaaa",
+        "aaaaaaaaaaaaaaaa{",
+        "`aaaaaaaaaaaaaaaa{",
+        " A",
+        " a",
+        "a—",
+        "a中",
+        "A—",
+        "A中",
+        "prefix",
+        "PREFIX",
+    ]
+    for length in (1, 2, 14, 15, 16, 17, 18, 31, 32, 33, 48, 49):
+        low = "a" * length
+        up = "A" * length
+        cap = "A" + "b" * max(0, length - 1)
+        candidates.extend(
+            [
+                low,
+                f" {low}",
+                f"({low}",
+                f"'{low}",
+                up,
+                f" {up}",
+                f"-{up}",
+                cap,
+                f" {cap}",
+                f'"{cap}',
+                f"'{cap}",
+                f"'{cap}'s",
+                f"{up}{low}",
+                f" {up}{low}",
+                f"{up}{low}'re",
+                f" {up}{low}'re",
+            ]
+        )
+    for n in range(1, 19):
+        stem = "a" * n
+        ustem = "A" * n
+        candidates.extend(
+            [
+                stem,
+                f" {stem}",
+                ustem,
+                f" {ustem}",
+                f" {stem}é",
+                f" {ustem}É",
+                f" {stem}\u0301",
+                f"({stem}é",
+                f" {ustem}{stem}é",
+                f" {stem}—",
+                f" {stem}中",
+                "x" * n,
+                f" {'x' * n}",
+                "y" * n,
+                f" {'y' * n}",
+                "X" * n,
+                f" {'X' * n}",
+                "Z" * n,
+                f" {'Z' * n}",
+            ]
+        )
+    for tok_str in candidates:
+        bl = _bl(tok_str.encode("utf-8"))
+        if bl not in vocab:
+            vocab[bl] = nid
+            nid += 1
+
+    backend = Tokenizer(models.BPE(vocab=vocab, merges=[], ignore_merges=True))
+    if family == "qwen3":
+        backend.normalizer = normalizers.NFC()
+    backend.pre_tokenizer = pre_tokenizers.Sequence(
+        [
+            pre_tokenizers.Split(Regex(_REGEX_BY_NAME[family]), behavior="isolated", invert=False),
+            pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=False),
+        ]
+    )
+    backend.decoder = decoders.ByteLevel()
+
+    enc = build_native_bpe_encoder(backend, num_threads=2)
+    assert enc is not None
+    try:
+        docs: list[str] = []
+        # Exact 1..49 char ASCII words (spaced, unspaced, capitalized, ALL-CAPS, CamelCase, punct-prefixed).
+        for length in (1, 2, 14, 15, 16, 17, 18, 31, 32, 33, 48, 49):
+            low = "a" * length
+            up = "A" * length
+            cap = "A" + "b" * max(0, length - 1)
+            docs.extend(
+                [
+                    low,
+                    f" {low} ",
+                    up,
+                    f" {up} ",
+                    cap,
+                    f" {cap} ",
+                    f"({low}) \"{cap}\" -{up} '{low} '{cap}'s",
+                    f"{up}{low} {up}{low}'re",
+                ]
+            )
+        # Boundary bytes right adjacent to ASCII 'A'..'Z' (0x40 '@', 0x5B '[') and 'a'..'z' (0x60 '`', 0x7B '{').
+        docs.append(" @A[ `a{ @ABC[ `abc{ A@B[C a`b{c @AAAAAAAAAAAAAAAA[ `aaaaaaaaaaaaaaaa{")
+        # ASCII letter runs immediately followed by non-ASCII UTF-8 letters/marks/punct at offsets 1..18.
+        for n in range(1, 19):
+            stem = "a" * n
+            ustem = "A" * n
+            docs.append(f" {stem}é {ustem}É {stem}\u0301 ({stem}é) {ustem}{stem}é {stem}— {stem}中")
+        # Words ending at exact distances 0..17 bytes from EOF.
+        for tail in range(0, 18):
+            docs.append("prefix " + "x" * 16 + " " + "y" * tail)
+            docs.append("PREFIX " + "X" * 16 + " " + "Z" * tail)
+
+        arr = pa.array(docs, type=pa.string())
+        with enc.worker_cache() as cache:
+            got = enc.encode_arrow_array(
+                arr,
+                backend,
+                cache,
+                eos_id=None,
+                append_eos=False,
+                truncate=False,
+                max_length=256,
+            ).to_pylist()
+        ref = [backend.encode(d, add_special_tokens=False).ids for d in docs]
+        assert got == ref
+    finally:
+        enc.close()
+
+
+def test_load_direct_text_tokenizer_pauses_and_restores_gc(tmp_path, monkeypatch) -> None:
+    """Direct tokenizer and JSON metadata loads disable cyclic GC during json.loads and restore prior state."""
+    tok = _make_bytelevel_fast_tokenizer("tekken", ignore_merges=False, nfc=False)
+    model_dir = tmp_path / "tekken_model"
+    tok.save_pretrained(model_dir)
+    raw_json = (model_dir / "tokenizer.json").read_bytes()
+
+    gc_states_during_json: list[bool] = []
+    real_loads = json.loads
+
+    def _spy_loads(*args, **kwargs):
+        gc_states_during_json.append(gc.isenabled())
+        return real_loads(*args, **kwargs)
+
+    monkeypatch.setattr("halo.data.preprocessed.bpe_encoder.json.loads", _spy_loads)
+
+    was_enabled = gc.isenabled()
+    try:
+        gc.enable()
+        direct = load_direct_text_tokenizer(str(model_dir), num_threads=2)
+        assert isinstance(direct, DirectTextTokenizer)
+        direct.close()
+        assert len(gc_states_during_json) >= 2
+        assert all(state is False for state in gc_states_during_json)
+        assert gc.isenabled() is True
+
+        # Independently verify _parse_json_metadata pauses GC via build_native_bpe_encoder_from_json.
+        gc_states_during_json.clear()
+        built = build_native_bpe_encoder_from_json(raw_json, num_threads=2)
+        assert built is not None
+        built[0].close()
+        assert gc_states_during_json == [False]
+        assert gc.isenabled() is True
+
+        # Exception raised inside json.loads must still restore GC to enabled.
+        def _boom_loads(*_args, **_kwargs):
+            assert gc.isenabled() is False
+            raise ValueError("boom")
+
+        monkeypatch.setattr("halo.data.preprocessed.bpe_encoder.json.loads", _boom_loads)
+        assert load_direct_text_tokenizer(str(model_dir), num_threads=2) is None
+        assert gc.isenabled() is True
+        assert build_native_bpe_encoder_from_json(raw_json, num_threads=2) is None
+        assert gc.isenabled() is True
+
+        # Caller-disabled GC must remain disabled after load returns.
+        monkeypatch.setattr("halo.data.preprocessed.bpe_encoder.json.loads", _spy_loads)
+        gc.disable()
+        direct2 = load_direct_text_tokenizer(str(model_dir), num_threads=2)
+        assert isinstance(direct2, DirectTextTokenizer)
+        direct2.close()
+        assert gc.isenabled() is False
+    finally:
+        if was_enabled:
+            gc.enable()
+        else:
+            gc.disable()
 
 
 if __name__ == "__main__":

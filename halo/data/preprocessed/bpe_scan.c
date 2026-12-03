@@ -2,9 +2,6 @@
  * SSE2 added-token & UTF-8 document scanner and single-document encoding dispatcher.
  */
 #include "bpe_utf8.h"
-#ifdef __SSE2__
-#include <emmintrin.h>
-#endif
 
 static inline int is_safe_boundary(const uint8_t *s, size_t b, size_t end) {
     if (b == 0 || b + 1 >= end) return 0;
@@ -76,19 +73,52 @@ static int scan_document(
     while (i < len) {
 #ifdef __SSE2__
         if (use_simd) {
-            while (i + 16 <= len) {
-                __m128i v = _mm_loadu_si128((const __m128i *)(s + i));
-                __m128i hit = is_sp ? _mm_setzero_si128() : v;
-                if (n_starts >= 1) hit = _mm_or_si128(hit, _mm_cmpeq_epi8(v, va0));
-                if (n_starts >= 2) hit = _mm_or_si128(hit, _mm_cmpeq_epi8(v, va1));
-                if (n_starts >= 3) hit = _mm_or_si128(hit, _mm_cmpeq_epi8(v, va2));
-                if (n_starts >= 4) hit = _mm_or_si128(hit, _mm_cmpeq_epi8(v, va3));
-                int mask = _mm_movemask_epi8(hit);
-                if (mask != 0) {
-                    i += (size_t)__builtin_ctz((unsigned)mask);
-                    break;
+            if (!is_sp && n_starts == 1) {
+                while (i + 16 <= len) {
+                    __m128i v = _mm_loadu_si128((const __m128i *)(s + i));
+                    int mask = _mm_movemask_epi8(_mm_or_si128(v, _mm_cmpeq_epi8(v, va0)));
+                    if (mask != 0) {
+                        i += (size_t)__builtin_ctz((unsigned)mask);
+                        break;
+                    }
+                    i += 16;
                 }
-                i += 16;
+            } else if (!is_sp && n_starts == 2) {
+                while (i + 16 <= len) {
+                    __m128i v = _mm_loadu_si128((const __m128i *)(s + i));
+                    __m128i hit = _mm_or_si128(_mm_or_si128(v, _mm_cmpeq_epi8(v, va0)), _mm_cmpeq_epi8(v, va1));
+                    int mask = _mm_movemask_epi8(hit);
+                    if (mask != 0) {
+                        i += (size_t)__builtin_ctz((unsigned)mask);
+                        break;
+                    }
+                    i += 16;
+                }
+            } else if (!is_sp && n_starts == 0) {
+                while (i + 16 <= len) {
+                    __m128i v = _mm_loadu_si128((const __m128i *)(s + i));
+                    int mask = _mm_movemask_epi8(v);
+                    if (mask != 0) {
+                        i += (size_t)__builtin_ctz((unsigned)mask);
+                        break;
+                    }
+                    i += 16;
+                }
+            } else {
+                while (i + 16 <= len) {
+                    __m128i v = _mm_loadu_si128((const __m128i *)(s + i));
+                    __m128i hit = is_sp ? _mm_setzero_si128() : v;
+                    if (n_starts >= 1) hit = _mm_or_si128(hit, _mm_cmpeq_epi8(v, va0));
+                    if (n_starts >= 2) hit = _mm_or_si128(hit, _mm_cmpeq_epi8(v, va1));
+                    if (n_starts >= 3) hit = _mm_or_si128(hit, _mm_cmpeq_epi8(v, va2));
+                    if (n_starts >= 4) hit = _mm_or_si128(hit, _mm_cmpeq_epi8(v, va3));
+                    int mask = _mm_movemask_epi8(hit);
+                    if (mask != 0) {
+                        i += (size_t)__builtin_ctz((unsigned)mask);
+                        break;
+                    }
+                    i += 16;
+                }
             }
             if (i >= len) break;
         }

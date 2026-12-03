@@ -6,6 +6,9 @@
 #define HALO_BPE_UTF8_H
 
 #include "bpe_types.h"
+#ifdef __SSE2__
+#include <emmintrin.h>
+#endif
 
 #define CC_UPPER        1u
 #define CC_LOWER        2u
@@ -70,6 +73,55 @@ static inline size_t decode_cls(const uint8_t *s, size_t p, size_t end, int has_
 }
 
 static inline uint8_t tolower_ascii(uint8_t c) { return (c >= 'A' && c <= 'Z') ? (uint8_t)(c + 32) : c; }
+
+static inline size_t scan_ascii_alpha(const uint8_t *s, size_t q, size_t end) {
+#ifdef __SSE2__
+    const __m128i v20 = _mm_set1_epi8(0x20);
+    const __m128i v31 = _mm_set1_epi8(31);
+    const __m128i vlim = _mm_set1_epi8((char)-102);
+    while (q + 16 <= end) {
+        __m128i v = _mm_loadu_si128((const __m128i *)(s + q));
+        __m128i shifted = _mm_add_epi8(_mm_or_si128(v, v20), v31);
+        int non_alpha = _mm_movemask_epi8(_mm_cmplt_epi8(shifted, vlim)) ^ 0xFFFF;
+        if (__builtin_expect(non_alpha != 0, 1)) return q + (size_t)__builtin_ctz((unsigned)non_alpha);
+        q += 16;
+    }
+#endif
+    while (q < end && is_ascii_letter(s[q])) q++;
+    return q;
+}
+
+static inline size_t scan_ascii_lower(const uint8_t *s, size_t q, size_t end) {
+#ifdef __SSE2__
+    const __m128i v31 = _mm_set1_epi8(31);
+    const __m128i vlim = _mm_set1_epi8((char)-102);
+    while (q + 16 <= end) {
+        __m128i v = _mm_loadu_si128((const __m128i *)(s + q));
+        __m128i shifted = _mm_add_epi8(v, v31);
+        int non_lower = _mm_movemask_epi8(_mm_cmplt_epi8(shifted, vlim)) ^ 0xFFFF;
+        if (__builtin_expect(non_lower != 0, 1)) return q + (size_t)__builtin_ctz((unsigned)non_lower);
+        q += 16;
+    }
+#endif
+    while (q < end && (unsigned)(s[q] - 'a') <= 25u) q++;
+    return q;
+}
+
+static inline size_t scan_ascii_upper(const uint8_t *s, size_t q, size_t end) {
+#ifdef __SSE2__
+    const __m128i v63 = _mm_set1_epi8(63);
+    const __m128i vlim = _mm_set1_epi8((char)-102);
+    while (q + 16 <= end) {
+        __m128i v = _mm_loadu_si128((const __m128i *)(s + q));
+        __m128i shifted = _mm_add_epi8(v, v63);
+        int non_upper = _mm_movemask_epi8(_mm_cmplt_epi8(shifted, vlim)) ^ 0xFFFF;
+        if (__builtin_expect(non_upper != 0, 1)) return q + (size_t)__builtin_ctz((unsigned)non_upper);
+        q += 16;
+    }
+#endif
+    while (q < end && (unsigned)(s[q] - 'A') <= 25u) q++;
+    return q;
+}
 
 static inline size_t match_contraction(const uint8_t *s, size_t p, size_t end) {
     if (p + 1 >= end || s[p] != '\'') return 0;

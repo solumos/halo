@@ -3,33 +3,13 @@
  */
 #include "bpe_utf8.h"
 
-static inline size_t next_pretoken_qwen3_llama3(
+#ifdef __GNUC__
+__attribute__((noinline))
+#endif
+static size_t next_pretoken_qwen3_llama3_slow(
     const uint8_t *s, size_t p, size_t end, int max_digits, int has_nfc
 ) {
     uint8_t c0 = s[p];
-    if (c0 == ' ' && p + 1 < end) {
-        if (is_ascii_letter(s[p + 1])) {
-            size_t q = p + 2;
-            while (q < end && is_ascii_letter(s[q])) q++;
-            if (__builtin_expect(q >= end || s[q] < 0x80u, 1)) return q;
-        }
-    } else if (is_ascii_letter(c0)) {
-        size_t q = p + 1;
-        while (q < end && is_ascii_letter(s[q])) q++;
-        if (__builtin_expect(q >= end || s[q] < 0x80u, 1)) return q;
-    } else if ((unsigned)(c0 - '0') <= 9u) {
-        if (max_digits == 1) return p + 1;
-        size_t q = p + 1;
-        int taken = 1;
-        while (taken < max_digits && q < end && (unsigned)(s[q] - '0') <= 9u) { q++; taken++; }
-        if (__builtin_expect(taken == max_digits || q >= end || s[q] < 0x80u, 1)) return q;
-    } else if (c0 < 0x80u && c0 != '\'' && ASCII_CLASS[c0] == CC_PUNCT && (p + 1 >= end || s[p + 1] == ' ')) {
-        return p + 1;
-    } else if (c0 == '\n') {
-        size_t q = p + 1;
-        while (q < end && s[q] == '\n') q++;
-        if (__builtin_expect(q >= end || (s[q] < 0x80u && !(ASCII_CLASS[s[q]] & CC_SPACE)), 1)) return q;
-    }
     if (c0 == '\'') {
         size_t clen = match_contraction(s, p, end);
         if (clen) return p + clen;
@@ -112,6 +92,38 @@ static inline size_t next_pretoken_qwen3_llama3(
     if (last_nl_end > 0) return last_nl_end;
     if (q == end) return q;
     return (count > 1) ? prev_q : q;
+}
+
+static inline size_t next_pretoken_qwen3_llama3(
+    const uint8_t *s, size_t p, size_t end, int max_digits, int has_nfc
+) {
+    uint8_t c0 = s[p];
+    if (c0 == ' ' && p + 1 < end) {
+        if (is_ascii_letter(s[p + 1])) {
+            size_t q = scan_ascii_alpha(s, p + 2, end);
+            if (__builtin_expect(q >= end || s[q] < 0x80u, 1)) return q;
+        }
+    } else if (is_ascii_letter(c0)) {
+        size_t q = scan_ascii_alpha(s, p + 1, end);
+        if (__builtin_expect(q >= end || s[q] < 0x80u, 1)) return q;
+    } else if ((unsigned)(c0 - '0') <= 9u) {
+        if (max_digits == 1) return p + 1;
+        size_t q = p + 1;
+        int taken = 1;
+        while (taken < max_digits && q < end && (unsigned)(s[q] - '0') <= 9u) { q++; taken++; }
+        if (__builtin_expect(taken == max_digits || q >= end || s[q] < 0x80u, 1)) return q;
+    } else if (c0 < 0x80u && c0 != '\'' && ASCII_CLASS[c0] == CC_PUNCT) {
+        if (p + 1 >= end || s[p + 1] == ' ') return p + 1;
+        if (is_ascii_letter(s[p + 1])) {
+            size_t q = scan_ascii_alpha(s, p + 2, end);
+            if (__builtin_expect(q >= end || s[q] < 0x80u, 1)) return q;
+        }
+    } else if (c0 == '\n') {
+        size_t q = p + 1;
+        while (q < end && s[q] == '\n') q++;
+        if (__builtin_expect(q >= end || (s[q] < 0x80u && !(ASCII_CLASS[s[q]] & CC_SPACE)), 1)) return q;
+    }
+    return next_pretoken_qwen3_llama3_slow(s, p, end, max_digits, has_nfc);
 }
 
 int bpe_encode_segment_qwen3_llama3(
