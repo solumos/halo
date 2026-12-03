@@ -14,7 +14,10 @@ from transformers import AutoConfig
 
 from halo.kernels.jit_cache import pin_liger_impls
 from halo.model_loading.liger.applier import LigerApplier, build_liger_appliers
-from halo.model_loading.liger.cross_entropy import patch_loss_utils_cross_entropy
+from halo.model_loading.liger.cross_entropy import (
+    patch_liger_fused_linear_cross_entropy,
+    patch_loss_utils_cross_entropy,
+)
 from halo.model_loading.liger.family_specs import LIGER_FAMILY_SPECS
 from halo.model_loading.liger.upstream_outputs import ensure_folded_output_classes
 from halo.models.attention.prefix_lm import has_prefix_lm_attention
@@ -387,6 +390,8 @@ def _run_resolved_applier(
     if upstream and call_config.get("cross_entropy"):
         call_config["cross_entropy"] = False
         patch_loss_utils_cross_entropy()
+    if upstream and call_config.get("fused_linear_cross_entropy"):
+        patch_liger_fused_linear_cross_entropy()
 
     if is_global_main_process():
         logger.info(f"Applying Liger Kernel for {model_type}: {filtered_config}")
