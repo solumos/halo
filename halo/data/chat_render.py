@@ -265,6 +265,48 @@ def tokenize_rendered(tokenizer: PreTrainedTokenizer, text: str, *, for_generati
     return encoded
 
 
+def tokenize_rendered_batch(
+    tokenizer: PreTrainedTokenizer, texts: list[str], *, for_generation: bool = False, **tokenizer_kwargs
+) -> list[dict[str, Any]]:
+    """Batch version of :func:`tokenize_rendered`, matching per-row outputs bit-for-bit in one fast tokenizer call."""
+    if not texts:
+        return []
+    specials = probe_tokenizer_specials(tokenizer)
+    if specials.adds_leading_bos:
+        prepped = [_strip_leading_bos(text, tokenizer) for text in texts]
+        add_special_tokens = True
+    else:
+        prepped = texts
+        add_special_tokens = bool(specials.trailing_special_ids)
+
+    try:
+        batch = tokenizer(prepped, add_special_tokens=add_special_tokens, **tokenizer_kwargs)
+        batch_ids = batch["input_ids"]
+        if (
+            not isinstance(batch_ids, list)
+            or len(batch_ids) != len(texts)
+            or (batch_ids and not isinstance(batch_ids[0], list))
+        ):
+            raise TypeError("Tokenizer did not return batched list output")
+    except Exception:
+        return [
+            tokenize_rendered(tokenizer, text, for_generation=for_generation, **tokenizer_kwargs) for text in texts
+        ]
+
+    list_keys = [key for key, value in batch.items() if isinstance(value, list) and len(value) == len(texts)]
+    results: list[dict[str, Any]] = []
+    for idx, text in enumerate(texts):
+        encoded = {key: batch[key][idx] for key in list_keys}
+        if specials.trailing_special_ids:
+            render_terminated = text.rstrip().endswith(specials.trailing_special_text) and _render_terminator_survived(
+                encoded, tokenizer, specials
+            )
+            if for_generation or render_terminated:
+                _strip_trailing_special_ids(encoded, specials.trailing_special_ids)
+        results.append(encoded)
+    return results
+
+
 def has_open_final_assistant_turn(
     input_ids, conversation: list[dict[str, Any]], tokenizer: PreTrainedTokenizer, eos_token_ids: frozenset[int]
 ) -> bool:
