@@ -382,23 +382,24 @@ def test_every_backward_of_the_grouped_compute_runs_in_the_warm_up(monkeypatch, 
 @pytest.mark.parametrize("layout", ("ep1", "etp2"))
 def test_the_backward_check_fails_without_the_permute_warm_up(monkeypatch, layout):
     """A layer with no dispatch group warms only its GEMM, whose FFN runs no permute."""
-    monkeypatch.setattr(compute, "warm_permute_kernels", lambda *args: None)
+    monkeypatch.setattr(compute, "warm_permute_kernels", lambda *args, **kwargs: None)
     cold = _cold_backwards(monkeypatch, gemm_layer("qwen3_5_moe", layout, "defaults"))
     assert cold == {"MoEGatherPermute", "MoEWeightedUnpermute"}, cold
 
 
-def test_the_backward_check_fails_with_the_tokens_gradient_only(monkeypatch):
-    """GptOss's expert-bias gather takes the bias parameter as input, so the tokens' gradient never reaches it."""
+def test_the_backward_check_fails_with_the_tokens_gradient_only():
+    """Warming with frozen expert weights skips weight-gradient grouped_mm kernels, leaving them cold when training."""
     layer = gemm_layer("gpt_oss", "ep2", "defaults")
-
-    def without_parameters(warmed):
-        warmed.expert_named_params = lambda: []
-        try:
-            _warm_up_launches(warmed)
-        finally:
-            del warmed.expert_named_params
-
-    assert _cold_backwards(monkeypatch, layer, without_parameters) == {"MoEExpertBiasGather"}
+    compute_kernels = _compute_gemm_kernels(layer)
+    trainable = [param for _, param in layer.expert_named_params() if param.requires_grad]
+    for param in trainable:
+        param.requires_grad_(False)
+    try:
+        warm = _warm_up_launches(layer).kernels
+    finally:
+        for param in trainable:
+            param.requires_grad_(True)
+    assert compute_kernels - warm, "warming without trainable expert parameters must leave weight-gradient GEMMs cold"
 
 
 def _adapters_off_warm_up_kernels(layer) -> set[tuple]:
@@ -549,21 +550,35 @@ def _gpt_oss_stub(*, grouped_mm: bool, expert_tp_size: int) -> gpt_oss_layer.EPG
 
 
 @pytest.mark.parametrize(
-    ("grouped_mm", "expert_tp_size", "contiguous_halves"),
+    ("grouped_mm", "expert_tp_size", "expected"),
     (
-        (False, 1, False),  # Per-expert loop: halves split straight out of the interleaved pair.
-        (True, 1, True),  # Grouped GEMM: de-interleaved contiguous parameters.
-        (False, 2, True),
+        (False, 1, ("call", False)),  # Per-expert loop: strided halves split straight out of interleaved gate_up.
+        (True, 1, ("interleaved", True)),  # Grouped GEMM: native contiguous interleaved gate_up_proj.
+        (False, 2, ("call", True)),  # ETP per-expert loop: de-interleaved contiguous halves.
+        (True, 2, ("with_bias", True)),  # ETP grouped GEMM: de-interleaved contiguous halves with fused biases.
     ),
 )
-def test_gptoss_warms_the_activation_its_compute_path_calls(grouped_mm, expert_tp_size, contiguous_halves):
-    """GptOss's paths reach the same kernel with different operands, a strided view on the loop path and
-    de-interleaved halves elsewhere."""
+def test_gptoss_warms_the_activation_its_compute_path_calls(grouped_mm, expert_tp_size, expected):
+    """GptOss's warmup calls the exact GLU entry point and operand layout its compute path runs."""
     called = []
+
+    class _FakeGlu:
+        def __call__(self, gate, up):
+            called.append(("call", gate.is_contiguous()))
+            return gate
+
+        def interleaved(self, gate_up, *, bias=None, eids=None, offs=None):
+            called.append(("interleaved", gate_up.is_contiguous()))
+            return gate_up[:, :INTER]
+
+        def with_bias(self, gate, up, *, gate_bias=None, up_bias=None, eids=None, offs=None):
+            called.append(("with_bias", gate.is_contiguous()))
+            return gate
+
     layer = _gpt_oss_stub(grouped_mm=grouped_mm, expert_tp_size=expert_tp_size)
-    layer._gptoss_glu = lambda gate, up: called.append(gate.is_contiguous()) or gate
+    layer._gptoss_glu = _FakeGlu()
     layer._warm_expert_activation(torch.randn(4, 2 * INTER))
-    assert called == [contiguous_halves]
+    assert called == [expected]
 
 
 if __name__ == "__main__":
