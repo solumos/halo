@@ -49,6 +49,10 @@ def test_ep_mistral4_skips_redundant_router_topk_and_matches_stock(monkeypatch):
         routed_scaling_factor=1.5,
     )
     stock = Mistral4MoE(config).eval()
+    # Mistral4Experts leaves gate_up_proj/down_proj uninitialized (torch.empty); populate finite weights.
+    with torch.no_grad():
+        for param in stock.parameters():
+            param.normal_(0.0, 0.02)
     x = torch.randn(2, 5, 16)
     with torch.no_grad():
         expected = stock(x)
