@@ -1,11 +1,15 @@
 """Offline dataset preparation: tokenize, optionally pack, then save or shard the artifact beside its stamp."""
 
+import json
 import logging
 import os
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
 from typing import Any
 
+import pyarrow as pa
 from datasets import Dataset, DatasetDict
+from datasets.splits import SplitDict, SplitInfo
 
 from halo.data.chat_render import resolve_final_turn_closers
 from halo.data.pipeline.coordinated_map import coordinated_pack, resolve_map_num_proc
@@ -15,9 +19,147 @@ from halo.data.preprocessed.text_tokenization import can_fuse_text_pack, tokeniz
 from halo.data.preprocessed.tokenization import resolve_label_eos_token_ids, tokenize_dataset, tokenize_vlm_dataset
 from halo.data.sources.paths import METADATA_FILE, eval_split_name
 from halo.data.vlm_detection import carried_image_columns
+from halo.hardware import available_cpu_count
 from halo.model_loading.tokenizer_setup import resolve_tokenizer
 
 logger = logging.getLogger(__name__)
+
+# Minimum Arrow table size before splitting a single split's IPC output across parallel writer threads.
+_FAST_IPC_MIN_SHARD_BYTES = 8 * 1024 * 1024
+_FAST_IPC_MAX_SHARDS = 8
+
+
+def _is_simple_arrow_type(dt: pa.DataType) -> bool:
+    if pa.types.is_integer(dt) or pa.types.is_floating(dt) or pa.types.is_boolean(dt):
+        return True
+    if pa.types.is_string(dt) or pa.types.is_large_string(dt):
+        return True
+    if pa.types.is_list(dt) or pa.types.is_large_list(dt):
+        vt = dt.value_type
+        return (
+            pa.types.is_integer(vt)
+            or pa.types.is_floating(vt)
+            or pa.types.is_boolean(vt)
+            or pa.types.is_string(vt)
+            or pa.types.is_large_string(vt)
+        )
+    return False
+
+
+def _is_simple_feature_dict(feat: Any) -> bool:
+    if isinstance(feat, list):
+        return len(feat) == 1 and _is_simple_feature_dict(feat[0])
+    if not isinstance(feat, dict):
+        return False
+    ftype = feat.get("_type")
+    if ftype == "Value":
+        return True
+    if ftype in ("Sequence", "List"):
+        return _is_simple_feature_dict(feat.get("feature"))
+    return False
+
+
+def _extract_fast_ipc_table(dataset: Dataset) -> pa.Table | None:
+    """Return the backing ``pa.Table`` when ``dataset`` can be written directly as Arrow IPC streams, else ``None``."""
+    if not isinstance(dataset, Dataset) or dataset._indices is not None or not dataset._fingerprint:
+        return None
+    if dataset._format_type is not None or dataset._format_columns is not None or dataset._format_kwargs:
+        return None
+    if dataset.info.features is None or len(dataset) == 0:
+        return None
+    table = getattr(dataset.data, "table", None)
+    if not isinstance(table, pa.Table) or table.num_rows != len(dataset):
+        return None
+    if not all(_is_simple_arrow_type(field.type) for field in table.schema):
+        return None
+    if not all(_is_simple_feature_dict(f) for f in dataset.info.features.to_dict().values()):
+        return None
+    return table
+
+
+def _write_arrow_ipc_split(
+    table: pa.Table,
+    dataset: Dataset,
+    split_dir: str,
+    *,
+    num_workers: int,
+    fingerprint: str | None = None,
+    min_shard_bytes: int = _FAST_IPC_MIN_SHARD_BYTES,
+) -> int:
+    """Write ``table`` as an HF ``datasets``-compatible Arrow IPC stream tree in parallel; returns total byte size."""
+    os.makedirs(split_dir, exist_ok=True)
+    hf_meta = json.dumps({"info": {"features": dataset.info.features.to_dict()}}).encode("utf-8")
+    merged_meta = {**(table.schema.metadata or {}), b"huggingface": hf_meta}
+    schema = table.schema.with_metadata(merged_meta)
+
+    batches = table.to_batches()
+    if num_workers > 1 and table.nbytes >= min_shard_bytes and len(batches) >= 4:
+        num_files = min(_FAST_IPC_MAX_SHARDS, num_workers, len(batches))
+    else:
+        num_files = 1
+
+    filenames = [f"data-{i:05d}-of-{num_files:05d}.arrow" for i in range(num_files)]
+    groups = [
+        batches[(i * len(batches)) // num_files : ((i + 1) * len(batches)) // num_files] for i in range(num_files)
+    ]
+
+    def _write_file(item: tuple[int, list[pa.RecordBatch]]) -> int:
+        idx, group = item
+        path = os.path.join(split_dir, filenames[idx])
+        with pa.OSFile(path, "wb") as sink, pa.ipc.new_stream(sink, schema) as writer:
+            for batch in group:
+                writer.write_batch(batch)
+        return os.path.getsize(path)
+
+    if num_files == 1:
+        total_arrow_bytes = _write_file((0, groups[0]))
+    else:
+        with ThreadPoolExecutor(max_workers=num_files) as pool:
+            total_arrow_bytes = sum(pool.map(_write_file, enumerate(groups)))
+
+    info = dataset.info.copy()
+    info.dataset_size = total_arrow_bytes
+    info.size_in_bytes = total_arrow_bytes
+    if dataset.split is not None:
+        info.splits = SplitDict(
+            {
+                str(dataset.split): SplitInfo(
+                    name=str(dataset.split), num_bytes=total_arrow_bytes, num_examples=table.num_rows
+                )
+            }
+        )
+    else:
+        info.splits = None
+    info.write_to_directory(split_dir)
+
+    state = {
+        "_data_files": [{"filename": name} for name in filenames],
+        "_fingerprint": fingerprint or dataset._fingerprint,
+        "_format_columns": dataset._format_columns,
+        "_format_kwargs": dataset._format_kwargs,
+        "_format_type": dataset._format_type,
+        "_output_all_columns": dataset._output_all_columns,
+        "_split": str(dataset.split) if dataset.split is not None else None,
+    }
+    state_path = os.path.join(split_dir, "state.json")
+    with open(state_path, "w", encoding="utf-8") as handle:
+        json.dump(state, handle, indent=2, sort_keys=True)
+
+    return sum(os.path.getsize(os.path.join(split_dir, f)) for f in os.listdir(split_dir))
+
+
+def _save_dataset_dict_fast(splits: dict[str, Dataset], output_dir: str, num_workers: int) -> None:
+    """Save a ``DatasetDict`` via parallel Arrow IPC streams for simple tables, falling back per split otherwise."""
+    os.makedirs(output_dir, exist_ok=True)
+    for split_name, split_data in splits.items():
+        split_dir = os.path.join(output_dir, split_name)
+        table = _extract_fast_ipc_table(split_data)
+        if table is not None:
+            _write_arrow_ipc_split(table, split_data, split_dir, num_workers=num_workers)
+        else:
+            split_data.save_to_disk(split_dir)
+    with open(os.path.join(output_dir, "dataset_dict.json"), "w", encoding="utf-8") as handle:
+        json.dump({"splits": list(splits)}, handle)
 
 
 def shard_dataset(
@@ -39,30 +181,50 @@ def shard_dataset(
 
     logger.info(f"Sharding {split_name} into {num_shards} shards...")
 
+    specs: list[tuple[int, int, int]] = []
     for shard_id in range(num_shards):
         shard_size = base_shard_size + (1 if shard_id < remainder else 0)
-        end_idx = start_idx + shard_size
-
         if shard_size == 0:
             continue
+        specs.append((shard_id, start_idx, shard_size))
+        start_idx += shard_size
 
-        shard_folder = os.path.join(shard_dir, f"shard_{shard_id:04d}")
-        dataset.select(range(start_idx, end_idx)).save_to_disk(shard_folder)
-        byte_size = sum(os.path.getsize(os.path.join(shard_folder, f)) for f in os.listdir(shard_folder))
+    fast_table = _extract_fast_ipc_table(dataset)
+    if fast_table is not None and specs:
+        workers = min(_FAST_IPC_MAX_SHARDS, max(1, available_cpu_count()), len(specs))
 
-        shards.append(
-            ShardInfo(
-                id=shard_id,
-                path=f"{split_name}/shard_{shard_id:04d}",
-                num_examples=shard_size,
-                byte_size=byte_size,
+        def _write_shard(spec: tuple[int, int, int]) -> ShardInfo:
+            sid, s0, slen = spec
+            shard_folder = os.path.join(shard_dir, f"shard_{sid:04d}")
+            byte_size = _write_arrow_ipc_split(
+                fast_table.slice(s0, slen),
+                dataset,
+                shard_folder,
+                num_workers=1,
+                fingerprint=f"{dataset._fingerprint}_shard_{sid}",
             )
-        )
+            return ShardInfo(id=sid, path=f"{split_name}/shard_{sid:04d}", num_examples=slen, byte_size=byte_size)
 
-        start_idx = end_idx
-
-        if (shard_id + 1) % 10 == 0:
-            logger.info(f"  Created {shard_id + 1}/{num_shards} shards")
+        if workers == 1:
+            shards = [_write_shard(spec) for spec in specs]
+        else:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                shards = list(pool.map(_write_shard, specs))
+    else:
+        for shard_id, s0, shard_size in specs:
+            shard_folder = os.path.join(shard_dir, f"shard_{shard_id:04d}")
+            dataset.select(range(s0, s0 + shard_size)).save_to_disk(shard_folder)
+            byte_size = sum(os.path.getsize(os.path.join(shard_folder, f)) for f in os.listdir(shard_folder))
+            shards.append(
+                ShardInfo(
+                    id=shard_id,
+                    path=f"{split_name}/shard_{shard_id:04d}",
+                    num_examples=shard_size,
+                    byte_size=byte_size,
+                )
+            )
+            if (shard_id + 1) % 10 == 0:
+                logger.info(f"  Created {shard_id + 1}/{num_shards} shards")
 
     logger.info(f"Created {len(shards)} shards for {split_name}")
 
@@ -180,7 +342,8 @@ def _write_artifact(
         _warn_on_shard_count_ceiling(shard_indices, config.num_shards)
     else:
         # No shard index: every rank loads the whole dataset and its DataLoader splits by DP rank, at any DP size.
-        DatasetDict(splits).save_to_disk(output_dir)
+        workers = min(_FAST_IPC_MAX_SHARDS, max(1, config.num_proc or available_cpu_count()))
+        _save_dataset_dict_fast(splits, output_dir, num_workers=workers)
 
     write_stamped_sidecar(os.path.join(output_dir, METADATA_FILE), metadata)
     logger.info(f"Saved metadata to {os.path.join(output_dir, METADATA_FILE)}")

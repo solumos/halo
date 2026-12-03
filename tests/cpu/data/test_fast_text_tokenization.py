@@ -7,14 +7,20 @@ from typing import get_args
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
-from datasets import Dataset
+from datasets import Dataset, DatasetDict, load_from_disk
+from datasets.table import InMemoryTable
 from tokenizers import Tokenizer, decoders, models, pre_tokenizers, trainers
 from transformers import PreTrainedTokenizerFast
 
 from halo.data.pipeline.coordinated_map import coordinated_pack, scratch_dataset_maps
 from halo.data.pipeline.text_rows import build_text_row_processor
 from halo.data.preprocessed.metadata import PreprocessingConfig, _PackingStrategy
-from halo.data.preprocessed.preparation import preprocess_dataset
+from halo.data.preprocessed.preparation import (
+    _save_dataset_dict_fast,
+    _write_arrow_ipc_split,
+    preprocess_dataset,
+    shard_dataset,
+)
 from halo.data.preprocessed.text_tokenization import (
     _MIN_FORK_ROWS,
     can_fuse_text_pack,
@@ -210,6 +216,51 @@ def test_local_parquet_fast_path_and_ram_fallback(tmp_path, monkeypatch):
     assert loading_module._load_local_parquet(str(path)) is None
     fallback = loading_module.load_dataset_from_source(str(path))
     assert fallback["train"]["text"] == ["hello", "world", "halo"]
+
+
+def test_fast_arrow_ipc_writer_matches_hf_save_to_disk(tmp_path) -> None:
+    """Parallel Arrow IPC writer round-trips identically through load_from_disk across single and multi-file shards."""
+    chunks_ids = [
+        pa.array([[i * 10 + j for j in range(5)] for i in range(b * 20, (b + 1) * 20)], type=pa.list_(pa.int32()))
+        for b in range(8)
+    ]
+    chunks_lens = [pa.array([[5] for _ in range(20)], type=pa.list_(pa.int32())) for _ in range(8)]
+    table = pa.Table.from_arrays(
+        [pa.chunked_array(chunks_ids), pa.chunked_array(chunks_lens)],
+        names=["input_ids", "seq_lengths"],
+    )
+    ds = Dataset(InMemoryTable(table))
+
+    ref_dir = tmp_path / "ref"
+    fast_dir = tmp_path / "fast"
+    multi_dir = tmp_path / "multi"
+    DatasetDict({"train": ds}).save_to_disk(str(ref_dir))
+    _save_dataset_dict_fast({"train": ds}, str(fast_dir), num_workers=4)
+    _write_arrow_ipc_split(table, ds, str(multi_dir), num_workers=4, min_shard_bytes=0)
+
+    ref_loaded = load_from_disk(str(ref_dir))["train"]
+    fast_loaded = load_from_disk(str(fast_dir))["train"]
+    multi_loaded = load_from_disk(str(multi_dir))
+
+    assert len(list(multi_dir.glob("data-*.arrow"))) == 4
+    for loaded in (fast_loaded, multi_loaded):
+        assert loaded.features == ref_loaded.features
+        assert loaded["input_ids"] == ref_loaded["input_ids"]
+        assert loaded["seq_lengths"] == ref_loaded["seq_lengths"]
+        assert loaded._fingerprint == ref_loaded._fingerprint
+
+    # Sharded save round-trips disjointly with distinct shard fingerprints.
+    sharded_dir = tmp_path / "sharded"
+    idx = shard_dataset(ds, num_shards=4, output_dir=str(sharded_dir), split_name="train")
+    assert idx.num_shards == 4
+    rebuilt = []
+    fps = set()
+    for shard in idx.shards:
+        s_ds = load_from_disk(str(sharded_dir / shard.path))
+        rebuilt.extend(s_ds["input_ids"])
+        fps.add(s_ds._fingerprint)
+    assert rebuilt == ref_loaded["input_ids"]
+    assert len(fps) == 4
 
 
 if __name__ == "__main__":
