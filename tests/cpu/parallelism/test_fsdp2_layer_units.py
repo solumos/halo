@@ -654,8 +654,9 @@ def test_forward_prefetch_chains_trunk_units_and_honors_env_gate(single_rank_mes
     recorded.clear()
     model_mtp, _ = _build(Case(gc="off"), None)
     head_layer = model_mtp.model.layers[-1]
-    monkeypatch.setattr(fsdp, "find_mtp_head", lambda _m: head_layer)
-    apply_fsdp2_per_layer(model_mtp, single_rank_mesh, policy, True, IdentityParamSet())
+    with monkeypatch.context() as scoped:
+        scoped.setattr(fsdp, "find_mtp_head", lambda _m: head_layer)
+        apply_fsdp2_per_layer(model_mtp, single_rank_mesh, policy, True, IdentityParamSet())
     assert all(src is not head_layer and head_layer not in dst for src, dst in recorded)
     assert len(recorded) == 2
 
