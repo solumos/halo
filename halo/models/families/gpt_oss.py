@@ -34,7 +34,7 @@ def _batched_load_balancing_loss_func(
 ) -> torch.Tensor | int:
     """Switch-Transformer auxiliary load-balancing loss batched over all MoE layers in one softmax, one top-k, and
     one sync-free histogram, eliminating per-layer Python loops and Liger's ``F.one_hot`` allocation."""
-    if not gate_logits or not isinstance(gate_logits, tuple) or gate_logits[0] is None:
+    if not isinstance(gate_logits, tuple) or not gate_logits or gate_logits[0] is None:
         return 0
 
     compute_device = gate_logits[0].device
