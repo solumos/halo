@@ -44,6 +44,7 @@ from halo.models.attention.selection import (
 )
 from halo.models.families.inkling2 import apply_inkling2_patches
 from halo.models.families.mistral4 import apply_mistral4_patches
+from halo.models.families.muse_spark import apply_muse_spark_patches
 from halo.models.families.nemotron_h import apply_nemotron_h_patches
 from halo.models.families.qwen4_exp.forwards import apply_qwen4_exp_patches, verify_qwen4_exp_patched
 from halo.models.families.zaya import apply_zaya_patches
@@ -202,6 +203,9 @@ def apply_family_patches(model_config, attn_implementation: str | None) -> str |
     # Else Mistral4 MLA attention runs eager interleaved RoPE, per-layer llama-4 scaling and BHSD/BSHD copies.
     if model_type_matches(model_config, "mistral4"):
         apply_mistral4_patches()
+    # Else its residual gates, which transformers keeps in fp32, mix the residual stream in bf16 after the run dtype cast.
+    if model_type_matches(model_config, "muse_spark"):
+        apply_muse_spark_patches()
     # Else packed documents cross the Mamba scan, autocast runs its fp32 body in bf16, the trainer clamps a time step
     # no engine clamps, and Radio's layer scale trains a value no engine reads.
     if model_type_matches(model_config, "nemotron_h"):

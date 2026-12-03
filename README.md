@@ -16,7 +16,7 @@
 
 <br/>
 
-The `competition` branch of [Halo](https://github.com/whitecircle/halo) is where every Halo Competition participant starts. It is Halo 1.3.0 plus the `competition/` folder: the setup script, the submission manifest and a one-page description of your submission.
+The `competition` branch of [Halo](https://github.com/whitecircle/halo) is where every Halo Competition participant starts. It is Halo 1.3.0 plus the `competition/` folder: the setup script, the submission manifest, a one-page description of your submission and `relaxed_repeats.py`, which measures a few rows with long launches at 2 repeats per side.
 
 The [Competition Terms](https://whitecircle.com/halo/competition/terms.md) are the rules that bind.
 
@@ -41,6 +41,13 @@ The branch can gain commits while the competition runs. Each line names a change
 - Dec 1, 14:27: four fixes to the reference benchmarks landed. To measure with them, merge the branch's tip and move `base_commit` to it, as [Measuring an optimization](#measuring-an-optimization) says.
 - Dec 1, 14:38: the writeup goes on your HuggingFace Space or on Lovable.
 - Dec 1, 18:35: the setup script checks the GitHub CLI's sign-in for the `workflow` scope and asks to add it before it creates anything, since GitHub refuses to push Halo's workflow files without it. If your setup stopped at step 3 with a push refused for that scope, download the script again and run it in the same folder with the same options, and it reuses what the first run made.
+- Dec 2, 06:27: Halo trains Meta's models. Muse Glimmer 30B trains under FSDP2, TP2, CP2 and PP, with recipes for SFT, DPO, KTO, SMPO, reward, classification and GRPO, and takes image rows. Muse Spark Open trains LoRA on its text attention at EP8 on one 8× B300 node, for SFT and offline GRPO. Their pages: [Muse Glimmer](agent-docs/models/muse-glimmer.md), [Muse Spark](agent-docs/models/muse-spark.md). On Inkling and Inkling 2, a model message's thinking and tool calls now train with its answer ([Collators](agent-docs/data/collators.md#eos-pad-and-the-response-template)). To build on these, merge the branch's tip and move `base_commit` to it.
+- Dec 2, 07:57: a fix for `Triton >= 3.4.0 and < 3.7.1 on Hopper GPUs produces incorrect results for gated chunk_bwd_dqkwg`, which stopped Qwen3.5, Qwen3.6, Qwen3-Next, Qwen3.8-Flash-Next and Ring-mini-linear-2.0 at the first backward on H100 and H200. Halo now runs that one kernel in PyTorch there ([Qwen3.5](agent-docs/models/qwen3_5.md#linear-attention-qwen3_5moegateddeltanet)). Merge the branch's tip to get it; the image stays as it is.
+- Dec 2, 08:37: the reference benchmarks check more. The clocks of the CPU rows now include loading the tokenizer and the sample, each launch gets its own data root and its own copy of the sample, and a head fails when its measured launches run over four times faster than its warm-up or use more CPU time than the row's pinned CPUs allow. Any file under the kit's directory counts as the kit. The loss checks no longer fail identical code at 1,024 tokens: on the rows where it was measured, identical code now fails them in under 1 run in 100. Muse Glimmer 30B and Muse Spark Open have rows, listed under [Measuring an optimization](#measuring-an-optimization). To measure with them, merge the branch's tip and move `base_commit` to it.
+- Dec 2, 09:19: the setup script works on a clone that has no local `main`, such as one made with `git clone -b competition`, and it stops before changing anything on a partial or shallow clone, printing the commands that make it a full one. If your setup stopped at step 3 with `src refspec main does not match any` or `could not fetch` an object `from promisor remote`, download the script again and run it in the same folder with the same options.
+- Dec 2, 13:55: the reference benchmarks check more. Each side runs its own copy of the kit, and a head gets no credit for work moved out of the measured clock into its imports or its config parse, or for files written into the interpreter's directories. On the CPU rows a launch may leave no process running, and a process it double-forks away still counts toward its CPU seconds. A training row's result block also prints what each optimizer step ran over and the step-1 gradient norm, which no check judges. To measure with them, merge the branch's tip and move `base_commit` to it.
+- Dec 2, 14:01: Muse Spark Open also trains from its 4-bit NVFP4 release, which fits four B300s at EP4. With `frozen_quantized_experts: true` the run keeps the packed experts frozen and trains LoRA on the text attention; the recipe is `examples/sft/muse_spark/muse-spark-open-nvfp4-ep4-lora.yaml`, and [Muse Spark](agent-docs/models/muse-spark.md#nvfp4-release) has the measured numbers. A lazy load whose plan is larger than a GPU's memory now stops before it loads any weight. To build on these, merge the branch's tip and move `base_commit` to it.
+- Dec 3, 05:02: a few rows with long launches, named under [Measuring an optimization](#measuring-an-optimization), may be measured at 2 repeats per side instead of 3, with `competition/relaxed_repeats.py`. It runs your checkout's own kit with its minimum set to 2, and no kit file changed, so you need neither a merge nor a new `base_commit` for it, and a result you measured at 3 stays valid. That section shows how to save the script outside your checkout. If you merge the branch's tip anyway, move `base_commit` to it and measure again, as after any merge.
 
 ## Set up
 
@@ -89,7 +96,7 @@ A project is one of two kinds, and its track ID names the kind and the model.
 | `opt-gemma`, `ft-gemma` | Google DeepMind | Gemma |
 | `opt-mistral`, `ft-mistral` | Mistral | Mistral |
 | `opt-inkling`, `ft-inkling` | Thinking Machines | Inkling |
-| `opt-meta`, `ft-meta` | Meta | Muse Glimmer or Muse Spark (not in Halo's [compatibility matrix](agent-docs/models/README.md#compatibility-matrix)) |
+| `opt-meta`, `ft-meta` | Meta | Muse Glimmer or Muse Spark; Spark trains LoRA at EP8 on one 8× B300 node, for SFT and offline GRPO ([Muse Glimmer](agent-docs/models/muse-glimmer.md), [Muse Spark](agent-docs/models/muse-spark.md)) |
 | `opt-nemotron`, `ft-nemotron` | NVIDIA | Nemotron |
 | `opt-hf`, `ft-hf` | HuggingFace | `opt-hf`: the parts of Halo built on Hugging Face libraries; `ft-hf`: any other model on the Hub |
 
@@ -113,13 +120,14 @@ Pick a row of your track. `compare.py list` prints every row, and each row ID st
 | `opt-mistral` | `mistral-small-4-*` |
 | `opt-nemotron` | `nemotron-3.5-lightning-*` |
 | `opt-inkling` | `inkling2-*` |
+| `opt-meta` | `muse-glimmer-30b-*` and `muse-spark-open-*` |
 | `opt-hf` | `qwen3-*` and `qwen3.5-*` |
 
-A change on a model with no row, Meta's models among them, is measured with a command of your own, as sections 2 and 3 of the manifest describe. So is a change in one of these, which no row measures:
+A change on a model with no row is measured with a command of your own, as sections 2 and 3 of the manifest describe. So is a change in one of these, which no row measures:
 
-- weight loading, on any model;
+- weight loading, on any model, Muse Spark Open's included;
 - async RL or weight sync on Gemma 4, Inkling 2 or the HuggingFace track's models;
-- the `other` category on Mistral Small 4 or Inkling 2;
+- the `other` category on Mistral Small 4, Inkling 2, Muse Glimmer 30B or Muse Spark Open;
 - a full fine-tune of Inkling-2-Mini, whose only row is LoRA.
 
 The kit has no row for teacher distillation. A classification or reward row checks the data it trained and that its loss stays finite, so it cannot show that the update is unchanged. The samples-per-second rate of an `rl` row cannot show a small gain yet, while the seconds per sync of a `weight-sync` row compare fairly. The guide's [Limits](agent-docs/optimization/reference-benchmarks.md#limits) give the reasons.
@@ -129,10 +137,12 @@ The row's category and method, both in `compare.py list`, set `optimization.cate
 | Row | `optimization.category` |
 |---|---|
 | `step-time`, method `sft` | `sft-step-time` |
-| `step-time`, method `grpo-offline`, on Mistral Small 4 or Nemotron 3.5 Lightning | `async-rl` |
+| `step-time`, method `grpo-offline`, on Mistral Small 4, Nemotron 3.5 Lightning, Muse Glimmer 30B or Muse Spark Open | `async-rl` |
 | Any other `step-time` row | `other` |
 | `rl` | `async-rl` |
 | `data-processing`, `tokenization` or `weight-sync` | The same name |
+
+On the Meta track the organizers set async RL to offline GRPO on both models, so the Muse Glimmer 30B row maps to `async-rl` too, although Halo also trains Glimmer online. An online GRPO change on Glimmer is measured with a command of your own.
 
 `compare.py run` refuses a base commit without the kit. If your `base_commit` predates the kit on this branch (`git cat-file -e <base_commit>:scripts/benchmarks/reference/compare.py` fails), merge the branch's tip into your work, write the tip into `base_commit` and commit:
 
@@ -148,6 +158,10 @@ Every time you merge the branch's tip into your work, write that tip into `base_
 
 The two Mistral Small 4 training rows, `mistral-small-4-sft-ep8` and `mistral-small-4-offline-grpo-ep8`, train a bf16 copy of the FP8 release, which you convert once as the guide's [Setup](agent-docs/optimization/reference-benchmarks.md#setup) shows. On one run the download was 242 GB, and the conversion then wrote 222 GiB in 19 minutes on 32 CPU cores with no GPU, so it needs about 450 GiB of free disk. Leave `REF_MISTRAL4_BF16` out of `run.command`, since the directory exists only on your machine.
 
+The two Muse Spark Open rows, `muse-spark-open-sft-lora-ep8` and `muse-spark-open-offline-grpo-ep8`, need 8x B300 and train the public mirror `unsloth/Muse-Spark-Open-816B-A42B`, since the `meta-models` release is gated. Download it once at the pinned revision with `hf download unsloth/Muse-Spark-Open-816B-A42B --revision 49cade7b0c6ed297f0434229ac67eea5f9ae1220`: 1,644 GB, so a rerun of your `run.command` assumes it is already on disk. In our runs one launch of either row took 262 to 280 s, about 58 s of it loading the model on a host that had read the shards before, so four launches, the fewest a rerun makes, take about 19 of its 30 minutes. A load from a cold disk was not timed. The SFT row stops at 4k tokens, because rows of 8,192 tokens ran out of memory on 8x B300.
+
+Two Muse Glimmer 30B rows run long. One launch of `muse-glimmer-30b-offline-grpo-fsdp2` took 7 minutes, so four take 28 of the rerun's 30. One launch of `muse-glimmer-30b-weight-sync-fsdp2` starts a fresh vLLM server, which took 2.5 minutes to report healthy, and trains 20 steps, which took 22 to 41 s each in a shorter run of its recipe, so four launches take more than 30 minutes.
+
 Run the kit inside the Halo image from the root of your checkout, on an idle node, as the guide's [Setup](agent-docs/optimization/reference-benchmarks.md#setup) describes. Use `whitehalo shell --scratch <directory on a large disk> -- <command>`, or set `HALO_SCRATCH` to that directory. Otherwise `whitehalo` mounts scratch only from a local disk other than the one at `/` with more than 20 GB free. Without one, the kit writes inside the container, and its data, downloads and `result.json` are gone when the container exits. The full run of your row is your measurement:
 
 ```bash
@@ -156,6 +170,21 @@ python scripts/benchmarks/reference/compare.py report <root>/results/<row>
 ```
 
 `run` names the scratch root in its first line and writes `result.json` under `<root>/results/<row>`. Run one `run` or `rl` at a time per scratch root, because two that share a root and a base commit race on the export of the base commit's tree. `report` prints the result table, then the `result:` block for the manifest, which exists only for a run of every point of the row that passed every check.
+
+Rows whose launches run long may be measured at 2 repeats per side instead of 3: `muse-spark-open-sft-lora-ep8`, `muse-spark-open-offline-grpo-ep8`, `muse-glimmer-30b-offline-grpo-fsdp2` and `muse-glimmer-30b-weight-sync-fsdp2`. Every other row keeps the minimum of 3. `competition/relaxed_repeats.py` runs your checkout's own kit with its minimum set to 2, in its own process, and refuses any other row or command. Run it in the image from the root of the checkout. If your checkout does not hold it, do not merge the branch's tip to get it. Save the branch's copy outside the checkout, in a directory `<scratch>` that the container mounts at the same path, such as the absolute path you give `whitehalo shell --scratch`. A copy you add inside the checkout, staged or not, changes the head state the kit records, so launches that an earlier run finished would run again.
+
+```bash
+# With the script in your checkout, in the image:
+python competition/relaxed_repeats.py run <row> --base <base_commit>
+# Without it: fetch the branch's current copy on the host before a run, then run it in the image
+git fetch halo competition
+git show FETCH_HEAD:competition/relaxed_repeats.py > <scratch>/relaxed_repeats.py
+python <scratch>/relaxed_repeats.py run <row> --base <base_commit>
+```
+
+`rl` takes 2 repeats per side the same way, one result per launch, and `--repeats` defaults to 2 and still accepts 3 or more. Every check of the kit runs, and plain `compare.py report` prints the result block with `repeats: 2`, which goes into the manifest as printed although the template's comment on `repeats` asks for at least 3. A later plain `compare.py run` at 3 with the same `--out` reads back the launches this run finished and adds one launch per side at each point, after the warm-ups, while nothing that [Commands](agent-docs/optimization/reference-benchmarks.md#commands) lists for a read-back has changed.
+
+At 2 repeats a side's median is the mean of its two launches, so one slow launch moves it and widens the point's noise margin. A real 10% gain with one head launch 17% slow read as no change in every draw at 2 repeats and as a gain in every draw at 3, in draws from `gpt-oss-20b-sft-ep8` launches on 8x B300 at 4,096 tokens and batch 1. A small drift in the loss is caught less often: a learning rate scaled by 1.1 on `gpt-oss-20b-sft-ep2` at 1,024 tokens failed a loss check in 14% of draws at 2 and 76% at 3. Identical code can also fail more often at 2: on `gemma4-26b-a4b-sft-ep8` at 4,096 tokens, a point with no `loss_band_floor` like every point of `muse-spark-open-sft-lora-ep8`, `loss_band` failed identical launches in 3 of 90 draws at 2 and in none of 20 at 3.
 
 `run.command` is one `measure` command at one point of your row: `python scripts/benchmarks/reference/compare.py measure <row> --point <seq>x<batch>`, with no `--point` for a data-processing or tokenization row. For a largest-batch point, give the batch that `run` found, which the point's label in the block names. Run the command in a checkout of `base_commit` and in yours, each with its own `--root`: the last line of both starts with `REFERENCE_RESULT` and holds the same `batch_digests_sha256`. An `rl` or `weight-sync` row has no `measure`. `compare.py run <row>` prints the commands that start its rollout server and its launches, `compare.py rl` judges their results, and `run.command` is the trainer's launch line among those commands.
 
