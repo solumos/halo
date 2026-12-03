@@ -8,7 +8,13 @@ slots, token-less rows and empty dispatch.
 import torch
 
 from halo.kernels import moe_permute
-from halo.kernels.moe_permute import MoEWeightedUnpermute, build_inv_map, gather_reduce_rows
+from halo.kernels.moe_permute import (
+    MoEGatherPermute,
+    MoEWeightedUnpermute,
+    build_inv_map,
+    gather_reduce_rows,
+    unwrap_padded_wire_tensor,
+)
 from tests.common.harness import gpu_test_main, record_check
 from tests.common.numerics import fro_rel_err, max_abs_rel_err
 
@@ -171,6 +177,68 @@ def test_one_compile_serves_every_row_count():
     assert len(kernel.device_caches[torch.cuda.current_device()][0]) == warm, "a row count compiled a new binary"
 
 
+def test_padded_gather_reduce_matches_reference_and_zeroes_tail():
+    """Fused wire-padded output (including pure-padding tiles and sparse sentinel-heavy top-6 routing) matches fp64
+    ``index_add_`` and unwraps zero-copy with exact zeros in ``[hidden:padded_hidden]``, even on non-finite weights."""
+    generator = torch.Generator(device="cuda").manual_seed(2688)
+    for hidden, padded, top_k, fill in ((2688, 2816, 6, 0.22), (2048, 2304, 6, 0.25)):
+        n_tokens = 257
+        n_sorted = max(1, int(n_tokens * top_k * fill))
+        token_idx, inv_map = _routing(n_tokens, top_k, n_sorted, generator)
+        expert_out = torch.randn(
+            n_sorted, hidden, generator=generator, device="cuda", dtype=torch.bfloat16
+        ).requires_grad_(True)
+        weights = torch.rand(n_sorted, generator=generator, device="cuda", dtype=torch.bfloat16).requires_grad_(True)
+        out = MoEWeightedUnpermute.apply(expert_out, weights, token_idx, inv_map, padded)
+        unwrapped = unwrap_padded_wire_tensor(out, hidden, padded)
+        assert unwrapped is not None and unwrapped.data_ptr() == out.data_ptr()
+        assert bool((unwrapped[:, hidden:] == 0).all()), f"non-zero tail for {hidden}->{padded}"
+
+        ref_out = torch.zeros(n_tokens, hidden, dtype=torch.float64, device="cuda").index_add(
+            0, token_idx, expert_out.detach().double() * weights.detach().double().unsqueeze(-1)
+        )
+        assert max_abs_rel_err(out.detach(), ref_out) < 2e-2
+
+        # Non-finite weight must not poison the padding tail via 0.0 * NaN.
+        nan_weights = weights.detach().clone()
+        nan_weights[0] = float("nan")
+        nan_out = gather_reduce_rows(expert_out.detach(), inv_map, nan_weights, padded_hidden=padded)
+        nan_unwrapped = unwrap_padded_wire_tensor(nan_out, hidden, padded)
+        assert nan_unwrapped is not None and bool((nan_unwrapped[:, hidden:] == 0).all()), (
+            f"non-finite weight poisoned tail for {hidden}->{padded}"
+        )
+
+        tokens = torch.randn(
+            n_tokens, hidden, generator=generator, device="cuda", dtype=torch.bfloat16, requires_grad=True
+        )
+        permuted = MoEGatherPermute.apply(tokens, token_idx, inv_map, padded)
+        grad_sorted = torch.randn_like(permuted)
+        permuted.backward(grad_sorted)
+        grad_unwrapped = unwrap_padded_wire_tensor(tokens.grad, hidden, padded)
+        assert grad_unwrapped is not None and grad_unwrapped.data_ptr() == tokens.grad.data_ptr()
+        assert bool((grad_unwrapped[:, hidden:] == 0).all()), f"non-zero bwd tail for {hidden}->{padded}"
+        ref_grad = torch.zeros(n_tokens, hidden, dtype=torch.float64, device="cuda").index_add(
+            0, token_idx, grad_sorted.double()
+        )
+        assert max_abs_rel_err(tokens.grad, ref_grad) < 2e-2
+
+
+def test_one_compile_serves_every_padded_width():
+    """``out_cols`` stays unspecialized so warming without padding compiles the same binary as padded wire widths."""
+    kernel = moe_permute._gather_reduce_kernel
+    generator = torch.Generator(device="cuda").manual_seed(3)
+    token_idx, inv_map = _routing(64, 6, 96, generator)
+    src = torch.randn(96, 2688, device="cuda", dtype=torch.bfloat16)
+    weights = torch.rand(96, device="cuda", dtype=torch.bfloat16)
+
+    kernel.device_caches.clear()
+    gather_reduce_rows(src, inv_map, weights)
+    warm = len(kernel.device_caches[torch.cuda.current_device()][0])
+    for padded in (2688, 2816, 3072):
+        gather_reduce_rows(src, inv_map, weights, padded_hidden=padded)
+    assert len(kernel.device_caches[torch.cuda.current_device()][0]) == warm, "a padded width compiled a new binary"
+
+
 @gpu_test_main(exact_world_size=1, prefix="moe_permute", partial_state=False)
 def run(ctx) -> dict:
     checks: dict[str, bool] = {}
@@ -197,6 +265,12 @@ def run(ctx) -> dict:
         "one_backward_compile_serves_every_gradient_row_stride",
         test_one_backward_compile_serves_every_gradient_row_stride,
     )
+    record_check(
+        checks,
+        "padded_gather_reduce_matches_reference_and_zeroes_tail",
+        test_padded_gather_reduce_matches_reference_and_zeroes_tail,
+    )
+    record_check(checks, "one_compile_serves_every_padded_width", test_one_compile_serves_every_padded_width)
     return {"checks": checks}
 
 

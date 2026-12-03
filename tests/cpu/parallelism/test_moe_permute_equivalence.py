@@ -1,10 +1,14 @@
 """The atomic-free MoE permute (halo/kernels/moe_permute.py) against the index_select / weighted index_add
 reference, in float64, forward and backward. CPU pins the eager forms."""
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 
-from halo.kernels.moe_permute import MoEGatherPermute, MoEWeightedUnpermute, build_inv_map
+from halo.distributed.expert_parallel.deepep.backends import _ElasticBackend
+from halo.distributed.expert_parallel.moe_layer.compute import _wire_padded_hidden
+from halo.kernels.moe_permute import MoEGatherPermute, MoEWeightedUnpermute, build_inv_map, unwrap_padded_wire_tensor
 from tests.common.ep_stubs import StubEPLayerBase
 
 
@@ -194,6 +198,77 @@ def test_the_grouped_path_permutes_atomic_free_at_every_top_k_and_ep_size(monkey
         0, rows, tokens[rows] * scale[eids, None] * weights[rows, slots, None]
     )
     _eq(out, expected, f"top_k={top_k} ep_size={ep_size} scatter-back")
+
+
+def test_fused_wire_padding_survives_autograd_and_unwraps_zero_copy(monkeypatch):
+    """Padded ``MoEWeightedUnpermute`` forward and ``MoEGatherPermute`` backward must survive PyTorch autograd to
+    unwrap zero-copy in ``_ElasticBackend._pad``, reject untagged strided views, and honor ``HALO_EP_FUSED_WIRE_PAD``."""
+    hidden, padded, recv_n, top_k = 2688, 2816, 12, 6
+    sorted_token_idx, inv_map = _make_routing(recv_n, top_k, seed=42)
+    n_sorted = sorted_token_idx.numel()
+    observed: dict[str, tuple[bool, bool]] = {}
+
+    class _FakeDispatch(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, x):
+            return x.clone()
+
+        @staticmethod
+        def backward(ctx, grad_recv_x):
+            unwrapped = unwrap_padded_wire_tensor(grad_recv_x, hidden, padded)
+            observed["dispatch_bwd"] = (
+                unwrapped is not None and unwrapped.data_ptr() == grad_recv_x.data_ptr(),
+                unwrapped is not None and bool((unwrapped[:, hidden:] == 0).all()),
+            )
+            return grad_recv_x.clone()
+
+    class _FakeCombine(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, x):
+            unwrapped = unwrap_padded_wire_tensor(x, hidden, padded)
+            observed["combine_fwd"] = (
+                unwrapped is not None and unwrapped.data_ptr() == x.data_ptr(),
+                unwrapped is not None and bool((unwrapped[:, hidden:] == 0).all()),
+            )
+            return x.clone()
+
+        @staticmethod
+        def backward(ctx, grad_out):
+            return grad_out.clone()
+
+    x = torch.randn(recv_n, hidden, dtype=torch.float32, requires_grad=True)
+    weights = torch.rand(n_sorted, dtype=torch.float32, requires_grad=True)
+    recv_x = _FakeDispatch.apply(x)
+    sorted_x = MoEGatherPermute.apply(recv_x, sorted_token_idx, inv_map, padded)
+    unpermuted = MoEWeightedUnpermute.apply(sorted_x * 2.0, weights, sorted_token_idx, inv_map, padded)
+    out = _FakeCombine.apply(unpermuted)
+    out.sum().backward()
+
+    assert observed["combine_fwd"] == (True, True), observed
+    assert observed["dispatch_bwd"] == (True, True), observed
+
+    # _ElasticBackend._pad reuses tagged buffers zero-copy and copies/zeroes detached or untagged strided views.
+    backend = _ElasticBackend(SimpleNamespace(hidden_dim=hidden))
+    reused = backend._pad(unpermuted)
+    assert reused.shape == (recv_n, padded)
+    assert reused.data_ptr() == unpermuted.data_ptr()
+    assert bool((reused[:, hidden:] == 0).all())
+    assert unwrap_padded_wire_tensor(unpermuted.detach(), hidden, padded) is None
+
+    dirty_slice = torch.ones(recv_n, padded, dtype=torch.float32)[:, :hidden]
+    assert unwrap_padded_wire_tensor(dirty_slice, hidden, padded) is None
+    safe_padded = backend._pad(dirty_slice)
+    assert safe_padded.data_ptr() != dirty_slice.data_ptr()
+    assert bool((safe_padded[:, :hidden] == 1).all()) and bool((safe_padded[:, hidden:] == 0).all())
+
+    # Kill-switch disables fused wire padding cleanly (and a minimal stub without dispatcher returns None).
+    assert _wire_padded_hidden(SimpleNamespace(), hidden) is None
+    layer = _GroupedPathLayer(ep_size=8, experts_per_rank=3)
+    layer.dispatcher = SimpleNamespace(wire_hidden_dim=padded)
+    monkeypatch.setenv("HALO_EP_FUSED_WIRE_PAD", "1")
+    assert _wire_padded_hidden(layer, hidden) == padded
+    monkeypatch.setenv("HALO_EP_FUSED_WIRE_PAD", "0")
+    assert _wire_padded_hidden(layer, hidden) is None
 
 
 if __name__ == "__main__":
