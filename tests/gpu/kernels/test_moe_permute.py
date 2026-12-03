@@ -208,15 +208,34 @@ def test_padded_gather_reduce_matches_reference_and_zeroes_tail():
             f"non-finite weight poisoned tail for {hidden}->{padded}"
         )
 
+        # Route through a non-leaf autograd Function (mirroring DeepEPDispatchFunction): PyTorch's leaf
+        # AccumulateGrad clones/strips attrs on strided grads, whereas dispatch backward receives the tagged view.
+        bwd_seen: dict[str, bool] = {}
+
+        class _FakeDispatch(torch.autograd.Function):
+            @staticmethod
+            def forward(ctx, x):
+                return x.clone()
+
+            @staticmethod
+            def backward(ctx, grad_recv_x):
+                grad_unwrapped = unwrap_padded_wire_tensor(grad_recv_x, hidden, padded)
+                bwd_seen["zero_copy"] = (
+                    grad_unwrapped is not None and grad_unwrapped.data_ptr() == grad_recv_x.data_ptr()
+                )
+                bwd_seen["zero_tail"] = grad_unwrapped is not None and bool((grad_unwrapped[:, hidden:] == 0).all())
+                return grad_recv_x.clone()
+
         tokens = torch.randn(
             n_tokens, hidden, generator=generator, device="cuda", dtype=torch.bfloat16, requires_grad=True
         )
-        permuted = MoEGatherPermute.apply(tokens, token_idx, inv_map, padded)
+        recv_x = _FakeDispatch.apply(tokens)
+        permuted = MoEGatherPermute.apply(recv_x, token_idx, inv_map, padded)
         grad_sorted = torch.randn_like(permuted)
         permuted.backward(grad_sorted)
-        grad_unwrapped = unwrap_padded_wire_tensor(tokens.grad, hidden, padded)
-        assert grad_unwrapped is not None and grad_unwrapped.data_ptr() == tokens.grad.data_ptr()
-        assert bool((grad_unwrapped[:, hidden:] == 0).all()), f"non-zero bwd tail for {hidden}->{padded}"
+        assert bwd_seen == {"zero_copy": True, "zero_tail": True}, (
+            f"bwd unwrap failed for {hidden}->{padded}: {bwd_seen}"
+        )
         ref_grad = torch.zeros(n_tokens, hidden, dtype=torch.float64, device="cuda").index_add(
             0, token_idx, grad_sorted.double()
         )
