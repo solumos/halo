@@ -133,6 +133,11 @@ def uses_ep_fused_wire_pad() -> bool:
     return env_flag("HALO_EP_FUSED_WIRE_PAD", True)
 
 
+def uses_fsdp_forward_prefetch() -> bool:
+    """Whether FSDP2 chains consecutive non-looped trunk shard units with depth-1 forward prefetch."""
+    return env_flag("HALO_FSDP_FORWARD_PREFETCH", True)
+
+
 def watchdog_bounded_seconds() -> float:
     """Longest a rank may block in one rollout call, since every peer waits at the next collective."""
     return nccl_timeout().total_seconds() * WATCHDOG_WARN_FRACTION

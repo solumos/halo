@@ -24,7 +24,7 @@ from torch.distributed.utils import _apply_to_tensors
 from transformers.modeling_utils import PreTrainedModel
 
 from halo.distributed.mesh import MeshDim, build_dp_mesh, mesh_dim_names
-from halo.env import env_flag
+from halo.env import env_flag, uses_fsdp_forward_prefetch
 from halo.models.gradient_checkpointing import active_recompute_scope, current_graph_task
 from halo.models.introspection.loops import module_calls
 from halo.models.introspection.modality import config_declares_multimodality
@@ -531,6 +531,14 @@ def _shard_frozen_submodules(
     return groups, total_numel
 
 
+def _configure_forward_prefetch(unit_roots: Sequence[nn.Module]) -> None:
+    """Chain consecutive non-looped trunk shard units with depth-1 forward prefetch so the next unit's all-gather
+    overlaps the current unit's forward compute. Backward prefetch stays off (recompute interleaves unit order)."""
+    for current, nxt in zip(unit_roots, unit_roots[1:], strict=False):
+        if isinstance(current, FSDPModule) and isinstance(nxt, FSDPModule):
+            current.set_modules_to_forward_prefetch([nxt])
+
+
 def apply_fsdp2_per_layer(
     model: nn.Module,
     dp_mesh: DeviceMesh,
@@ -607,6 +615,7 @@ def apply_fsdp2_per_layer(
         units = _layer_units(trunk, splits, left_out, per_unit, [layer_calls.get(id(layer), 1) for layer in trunk])
         if head is not None:
             units.append([len(trunk)])
+        trunk_unit_roots: list[nn.Module] = []
         for unit in units:
             unit_layers = [layers[index] for index in unit]
             for index in unit:
@@ -619,7 +628,12 @@ def apply_fsdp2_per_layer(
             for index in unit:
                 if splits[index]:
                     _unshard_with_layer(layers[index], splits[index])
+            if head is None or unit[0] < len(trunk):
+                trunk_unit_roots.append(unit_layers[0])
             sharded += 1 + sum(len(splits[index]) for index in unit)
+        has_looped_layers = any(layer_calls.get(id(layer), 1) > 1 for layer in trunk)
+        if uses_fsdp_forward_prefetch() and not has_looped_layers and len(trunk_unit_roots) >= 2:
+            _configure_forward_prefetch(trunk_unit_roots)
         _shard(embed_backbone, reserved=root_reserved)
         sharded += 1
         if split_off and is_global_main_process():
