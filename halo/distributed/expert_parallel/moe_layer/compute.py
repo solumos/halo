@@ -407,14 +407,13 @@ class EPExpertComputeMixin:
         so the FFN casts its weights to ``output_dtype``. Inside a ``RecomputeScope`` with frozen experts and sufficient
         HBM headroom, Pass 1 retains ``(gate_up, y_raw)`` so Pass 2 skips the expert GEMMs bit-exactly."""
         scope = active_recompute_scope()
-        sort_slot = scope.slot(self, "route_sort") if scope is not None and scope.grad_enabled else None
         is_recompute = scope is not None and scope.is_recompute
-        need_expert_ids = self._needs_sorted_expert_ids()
         can_retain = scope is not None and scope.grad_enabled and self._can_retain_frozen_expert_activations()
         if can_retain:
             slot = scope.slot(self, "moe_retain")
             if is_recompute and "gate_up" in slot:
                 counts = self._require_recv_counts(recv_counts) if self.ep_size > 1 else None
+                sort_slot = scope.slot(self, "route_sort")
                 _, sorted_weights, _, _, _ = sort_routing_by_expert(
                     experts,
                     weights,
@@ -443,15 +442,7 @@ class EPExpertComputeMixin:
 
         counts = self._require_recv_counts(recv_counts) if self.ep_size > 1 else None
         sorted_tokens, offs, sorted_token_idx, sorted_weights, sorted_expert_ids, inv_map = (
-            self._sort_tokens_for_grouped_mm(
-                tokens,
-                experts,
-                weights,
-                recv_counts=recv_counts,
-                need_expert_ids=need_expert_ids,
-                replay_slot=sort_slot,
-                is_recompute=is_recompute,
-            )
+            self._sort_tokens_for_grouped_mm(tokens, experts, weights, recv_counts=recv_counts)
         )
 
         can_fuse_post = type(self)._post_expert_and_unpermute is not EPExpertComputeMixin._post_expert_and_unpermute
@@ -525,21 +516,21 @@ class EPExpertComputeMixin:
         weights: torch.Tensor,
         *,
         recv_counts: tuple[int, ...] | None,
-        need_expert_ids: bool = True,
-        replay_slot: dict | None = None,
-        is_recompute: bool = False,
     ):
         """``(sorted_tokens, offs, sorted_token_idx, sorted_weights, sorted_expert_ids, inv_map)`` over the valid local
         assignments; DeepEP's -1 padding is dropped (it would misalign the groups). At ``ep_size > 1`` the host-side
         counts size the sort, so it reads nothing back from the device."""
         counts = self._require_recv_counts(recv_counts) if self.ep_size > 1 else None
+        scope = active_recompute_scope()
+        sort_slot = scope.slot(self, "route_sort") if scope is not None and scope.grad_enabled else None
+        is_recompute = scope is not None and scope.is_recompute
         sorted_token_idx, sorted_weights, sorted_expert_ids, offs, inv_map = sort_routing_by_expert(
             experts,
             weights,
             self.experts_per_rank,
             counts,
-            need_expert_ids=need_expert_ids,
-            replay_slot=replay_slot,
+            need_expert_ids=self._needs_sorted_expert_ids(),
+            replay_slot=sort_slot,
             is_recompute=is_recompute,
         )
         # Atomic-free in both directions: the bf16 ``index_add_`` of the default gather backward and the

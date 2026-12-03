@@ -306,13 +306,16 @@ def sort_routing_by_expert(
                 replay_slot["offs"],
                 replay_slot["inv_map"],
             )
+        record_slot = replay_slot if not is_recompute else None
+        if need_expert_ids and record_slot is None:
+            return _counting_sort(experts, weights, num_local_experts, counts)
         return _counting_sort(
             experts,
             weights,
             num_local_experts,
             counts,
             need_expert_ids=need_expert_ids,
-            replay_slot=replay_slot if not is_recompute else None,
+            replay_slot=record_slot,
         )
     return _argsort_routing(experts, weights, num_local_experts, counts)
 
@@ -324,24 +327,20 @@ def warm_route_sort_kernels(top_k: int, num_local_experts: int, device: torch.de
     experts = torch.zeros((1, top_k), dtype=torch.long, device=device)
     weights = torch.zeros((1, top_k), dtype=torch.float32, device=device, requires_grad=True)
     counts = (top_k,) + (0,) * (num_local_experts - 1)
-    for need_ids in (True, False):
+    # Warm the non-default specializations first so the final launch matches the default call's launch key.
+    for need_ids in (False, True):
         slot: dict = {}
         sorted_weights = sort_routing_by_expert(
             experts, weights, num_local_experts, counts, need_expert_ids=need_ids, replay_slot=slot
         )[1]
         torch.autograd.grad(sorted_weights.sum(), weights)
         if slot:
-            replayed_w = sort_routing_by_expert(
-                experts,
-                weights,
-                num_local_experts,
-                counts,
-                need_expert_ids=need_ids,
-                replay_slot=slot,
-                is_recompute=True,
-            )[1]
+            replayed_w = _ReplaySortedWeights.apply(weights, slot["src_slot"], slot["dest"])
             torch.autograd.grad(replayed_w.sum(), weights)
-        sorted_weights_bare = sort_routing_by_expert(
-            experts, weights, num_local_experts, counts, need_expert_ids=need_ids
-        )[1]
-        torch.autograd.grad(sorted_weights_bare.sum(), weights)
+        if not need_ids:
+            sorted_weights_bare = sort_routing_by_expert(
+                experts, weights, num_local_experts, counts, need_expert_ids=False
+            )[1]
+            torch.autograd.grad(sorted_weights_bare.sum(), weights)
+    sorted_weights = sort_routing_by_expert(experts, weights, num_local_experts, counts)[1]
+    torch.autograd.grad(sorted_weights.sum(), weights)

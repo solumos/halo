@@ -147,7 +147,7 @@ def test_recompute_scope_records_reentrant_mode_and_frozen_head_unshards():
     def _fn(x):
         scope = active_recompute_scope()
         seen.append((scope.is_recompute, scope.is_reentrant))
-        return x * 2.0
+        return (x * x).sin()
 
     for reentrant in (True, False):
         seen.clear()

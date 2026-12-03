@@ -27,7 +27,10 @@ from tests.common.models import (
     TINY_ALTERNATING_SLIDING_CONFIG,
     TINY_COHERE2_MOE_CONFIG,
     TINY_GLM4_MOE_LITE_CONFIG,
+    TINY_MUSE_SPARK_AUDIO_CONFIG,
+    TINY_MUSE_SPARK_PROJECTOR,
     TINY_MUSE_SPARK_TEXT_CONFIG,
+    TINY_MUSE_SPARK_VISION_CONFIG,
     TINY_NEMOTRON_H_CONFIG,
 )
 
@@ -83,7 +86,8 @@ def test_fused_loss_trains_the_configured_logit_scale(family, monkeypatch):
 
 
 def test_fused_loss_trains_a_softcapped_head(monkeypatch):
-    model = _tiny_fused_model("glm4_moe_lite", monkeypatch, final_logit_softcapping=30.0)
+    softcap = 2.0
+    model = _tiny_fused_model("glm4_moe_lite", monkeypatch, final_logit_softcapping=softcap)
     input_ids, labels = _batch(model)
     with torch.no_grad():
         native = type(model).forward(model, input_ids=input_ids, labels=labels)
@@ -91,9 +95,12 @@ def test_fused_loss_trains_a_softcapped_head(monkeypatch):
         unfused = model(input_ids=input_ids, labels=labels, skip_logits=False)
     assert fused.logits is None, "the forward did not take the fused path"
     assert fused.token_accuracy is not None
-    torch.testing.assert_close(fused.loss, native.loss)
-    torch.testing.assert_close(unfused.logits, native.logits)
-    torch.testing.assert_close(unfused.loss, native.loss)
+    # Glm4MoeLiteForCausalLM does not natively softcap; HeadTransformSpec reads final_logit_softcapping off config.
+    expected_logits = torch.tanh(native.logits / softcap) * softcap
+    assert not torch.allclose(unfused.logits, native.logits)
+    assert not torch.allclose(fused.loss, native.loss)
+    torch.testing.assert_close(unfused.logits, expected_logits)
+    torch.testing.assert_close(fused.loss, unfused.loss)
 
 
 def test_fused_loss_trains_a_vocabulary_cut(monkeypatch):
@@ -115,7 +122,13 @@ def test_fused_loss_trains_a_vocabulary_cut(monkeypatch):
 
 def test_muse_spark_fused_loss_matches_native_scale_and_softcap():
     torch.manual_seed(0)
-    config = MuseSparkConfig(text_config=TINY_MUSE_SPARK_TEXT_CONFIG)
+    text_cfg = {**TINY_MUSE_SPARK_TEXT_CONFIG, "final_logit_softcapping": 2.0}
+    config = MuseSparkConfig(
+        text_config=text_cfg,
+        vision_config=dict(TINY_MUSE_SPARK_VISION_CONFIG),
+        audio_config={**TINY_MUSE_SPARK_AUDIO_CONFIG, "out_hidden_size": text_cfg["hidden_size"]},
+        **TINY_MUSE_SPARK_PROJECTOR,
+    )
     model = MuseSparkForConditionalGeneration(config).train()
     spec = next(spec for spec in LIGER_FAMILY_SPECS if "muse_spark" in spec.model_types)
     apply_fused_modules_to_model(model, spec, {"fused_linear_cross_entropy": True})
