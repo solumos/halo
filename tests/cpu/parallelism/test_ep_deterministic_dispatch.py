@@ -87,6 +87,7 @@ def test_outside_the_mode_the_default_buffer_is_built_and_the_fill_left_alone():
     fill = torch.utils.deterministic.fill_uninitialized_memory
     _DispatcherShell(backends_mod._ElasticBackend).ensure_buffer()
     assert [kwargs["deterministic"] for kwargs in _RecordingBuffer.built] == [False]
+    assert [kwargs["prefer_overlap_with_compute"] for kwargs in _RecordingBuffer.built] == [False]
     assert torch.utils.deterministic.fill_uninitialized_memory is fill
 
 

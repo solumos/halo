@@ -170,6 +170,9 @@ class _ElasticArena(_Arena):
             # Dispatch asserts `num_qps <= num_allocated_qps`; 0 keeps DeepEP's automatic sizing.
             num_allocated_qps=self.num_qps,
             num_gpu_timeout_secs=DEEPEP_GPU_TIMEOUT_S,
+            # Halo invokes dispatch/combine synchronously on the compute stream, so reserving SMs for
+            # compute overlap starves the all-to-all (capping it at 24 SMs or 4 SMs on fallback).
+            prefer_overlap_with_compute=False,
         )
         self.capacity = needed
         return True
@@ -366,6 +369,8 @@ class _ElasticBackend(DeepEPBackend):
             num_max_tokens_per_rank=self._arena.capacity,
             num_sms=self._resolved_num_sms,
             num_qps=DEEPEP_NUM_QPS,
+            # Routing emits a fresh topk_idx per call and nothing mutates it after dispatch.
+            do_handle_copy=False,
         )
         recv_counts = tuple(handle.num_recv_tokens_per_expert_list)
         return self._slice(recv_x), recv_topk_idx, recv_topk_weights, handle, recv_counts
@@ -380,9 +385,9 @@ class _ElasticBackend(DeepEPBackend):
         return self._slice(grad_x), grad_w
 
     def combine_forward(self, x, topk_weights, handle):
-        combined_x, _, _ = self.buffer.combine(
-            self._pad(x), handle=handle, topk_weights=topk_weights, num_qps=DEEPEP_NUM_QPS
-        )
+        # MoEWeightedUnpermute already applied routing weights and combine_forward discards the returned
+        # combined_topk_weights; passing None skips reducing and writing an unused [T, top_k] fp32 tensor.
+        combined_x, _, _ = self.buffer.combine(self._pad(x), handle=handle, topk_weights=None, num_qps=DEEPEP_NUM_QPS)
         return self._slice(combined_x)
 
     def combine_backward(self, grad_combined_x, handle):
@@ -489,7 +494,7 @@ class _LegacyBackend(DeepEPBackend):
         return grad_x, grad_w
 
     def combine_forward(self, x, topk_weights, handle):
-        combined_x, _, _ = self.buffer.combine(x, handle=handle, topk_weights=topk_weights)
+        combined_x, _, _ = self.buffer.combine(x, handle=handle, topk_weights=None)
         return combined_x
 
     def combine_backward(self, grad_combined_x, handle):
