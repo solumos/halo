@@ -8,7 +8,7 @@ import random
 import pyarrow as pa
 import pytest
 from datasets import Dataset
-from tokenizers import AddedToken, Regex, Tokenizer, decoders, models, normalizers, pre_tokenizers
+from tokenizers import AddedToken, Regex, Tokenizer, decoders, models, normalizers, pre_tokenizers, processors
 from transformers import PreTrainedTokenizerFast
 from trl.data_utils import _pack_bfd
 
@@ -537,6 +537,238 @@ def test_encode_column_batches_mt_chunked_and_sliced_with_fallbacks() -> None:
         ref_packed = pa.concat_tables(ref_tables)
         assert got_packed.column("input_ids").to_pylist() == ref_packed.column("input_ids").to_pylist()
         assert got_packed.column("seq_lengths").to_pylist() == ref_packed.column("seq_lengths").to_pylist()
+    finally:
+        enc.close()
+
+
+def _build_sentencepiece_bpe_backend(*, include_byte_merge: bool = False) -> Tokenizer:
+    """Build a Gemma-4-style SentencePiece-BPE Rust tokenizer (Replace space->'▁' + byte_fallback)."""
+    vocab: dict[str, int] = {f"<0x{b:02X}>": b for b in range(256)}
+    nid = 256
+    chars = list("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.,!?:;<>/-_'\"\n\r\t") + [
+        "\u2581",
+        "é",
+        "中",
+        "文",
+        "あ",
+    ]
+    for ch in chars:
+        if ch not in vocab:
+            vocab[ch] = nid
+            nid += 1
+
+    merges = [
+        ("\u2581", "t"),
+        ("\u2581t", "h"),
+        ("\u2581th", "e"),
+        ("\u2581", "a"),
+        ("\u2581a", "n"),
+        ("\u2581an", "d"),
+        ("t", "h"),
+        ("th", "e"),
+        ("\u2581", "\u2581"),
+        ("\u2581\u2581", "\u2581"),
+        (">", "\u2581"),
+        (">\u2581", "<"),
+        ("中", "文"),
+        ("\u2581", "中"),
+        ("\u2581中", "文"),
+        ("a", "b"),
+        ("ab", "c"),
+        ("abc", "d"),
+    ]
+    if include_byte_merge:
+        merges.append(("<0x20>", "a"))
+    for left, right in merges:
+        merged = left + right
+        if merged not in vocab:
+            vocab[merged] = nid
+            nid += 1
+    vocab["<unk>"] = nid
+    nid += 1
+    vocab["<eos>"] = nid
+    nid += 1
+    vocab["<|tool>"] = nid
+
+    tok = Tokenizer(
+        models.BPE(
+            vocab=vocab,
+            merges=merges,
+            unk_token="<unk>",
+            fuse_unk=True,
+            byte_fallback=True,
+            ignore_merges=False,
+        )
+    )
+    tok.normalizer = normalizers.Replace(" ", "\u2581")
+    tok.pre_tokenizer = pre_tokenizers.Split(" ", behavior="merged_with_previous", invert=False)
+    tok.post_processor = processors.TemplateProcessing(single="$A", pair="$A $B", special_tokens=[])
+    tok.add_special_tokens(
+        [
+            AddedToken("<unk>", special=True),
+            AddedToken("<eos>", special=True),
+            AddedToken("<|tool>", special=True),
+        ]
+    )
+    return tok
+
+
+def test_sentencepiece_bpe_gemma4_parity_and_guards() -> None:
+    """SentencePiece-BPE mode matches Gemma-4-style Rust BPE bit-for-bit and rejects <0xXX> merges."""
+    backend = _build_sentencepiece_bpe_backend(include_byte_merge=False)
+    eos_id = backend.token_to_id("<eos>")
+    assert eos_id is not None
+
+    enc = build_native_bpe_encoder(backend, num_threads=4)
+    assert enc is not None
+    try:
+        docs = [
+            "the and the   and",
+            "foo> <bar> <baz the",
+            "hello 中文 🚀 🔥 world\r\nnext line",
+            "abcd" * 24 + " the " + "xyz" * 25,
+            "literal\u2581under score \u2581the",
+            "special <|tool> token triggers fallback",
+            " ",
+            "   ",
+            "a",
+            "é",
+            "🚀",
+        ]
+        arr = pa.array(docs, type=pa.string())
+        with enc.worker_cache() as cache:
+            got = enc.encode_arrow_array(
+                arr,
+                backend,
+                cache,
+                eos_id=eos_id,
+                append_eos=True,
+                truncate=False,
+                max_length=128,
+            ).to_pylist()
+        ref = [backend.encode(d, add_special_tokens=False).ids + [eos_id] for d in docs]
+        assert got == ref
+
+        # Truncation + multi-threaded batch runner parity.
+        got_tbl, kept = enc.encode_column_batches_mt(
+            arr,
+            backend,
+            batch_size=4,
+            eos_id=eos_id,
+            append_eos=True,
+            truncate=True,
+            max_length=12,
+            packing_strategy=None,
+            include_attention_mask=False,
+            num_threads=4,
+        )
+        assert kept == len(docs)
+        ref_trunc = [backend.encode(d, add_special_tokens=False).ids[:11] + [eos_id] for d in docs]
+        assert got_tbl.column("input_ids").to_pylist() == ref_trunc
+    finally:
+        enc.close()
+
+    # A tokenizer with a merge involving a <0xXX> byte-fallback token must be rejected cleanly.
+    bad_backend = _build_sentencepiece_bpe_backend(include_byte_merge=True)
+    assert build_native_bpe_encoder(bad_backend, num_threads=2) is None
+
+
+@pytest.mark.parametrize("family", ["o200k", "tekken"])
+def test_o200k_and_tekken_unicode_dfa_edge_cases_match_rust(family: str) -> None:
+    """O200K/Tekken 3-case DFA matches Rust regex on every Upper/Lower/OtherLetter/Mark/Contraction edge case."""
+    samples = [
+        "AあB",
+        "AあbC",
+        "AあbあC",
+        "\u0301A",
+        "\u0301a",
+        "\u0301Ab",
+        "\u0301AあB",
+        "!\u0301A",
+        "!!\u0301",
+        " \u0301",
+        "\n\u0301",
+        "A's",
+        "Aあ's",
+        "\u0301's",
+        "a'ſ",
+        "🚀🎉",
+        "中文テスト123",
+    ]
+    # Add distinct multi-byte pre-token candidates to vocab with ignore_merges=True so any split error changes IDs.
+    vocab: dict[str, int] = {_B2U[b]: b for b in range(256)}
+    nid = 256
+    candidates = [
+        "Aあ",
+        "Aあb",
+        "Aあbあ",
+        "\u0301",
+        "\u0301a",
+        "\u0301Ab",
+        "\u0301Aあ",
+        "!\u0301",
+        "!!\u0301",
+        " \u0301",
+        "A's",
+        "Aあ's",
+        "\u0301's",
+        "🚀🎉",
+        "中文テスト",
+        "123",
+    ]
+    for tok_str in candidates:
+        bl = _bl(tok_str.encode("utf-8"))
+        if bl not in vocab:
+            vocab[bl] = nid
+            nid += 1
+
+    backend = Tokenizer(models.BPE(vocab=vocab, merges=[], ignore_merges=True))
+    backend.pre_tokenizer = pre_tokenizers.Sequence(
+        [
+            pre_tokenizers.Split(Regex(_REGEX_BY_NAME[family]), behavior="isolated", invert=False),
+            pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=False),
+        ]
+    )
+    backend.decoder = decoders.ByteLevel()
+
+    enc = build_native_bpe_encoder(backend, num_threads=2)
+    assert enc is not None
+    try:
+        arr = pa.array(samples, type=pa.string())
+        with enc.worker_cache() as cache:
+            got = enc.encode_arrow_array(
+                arr, backend, cache, eos_id=None, append_eos=False, truncate=False, max_length=128
+            ).to_pylist()
+        ref = [backend.encode(s, add_special_tokens=False).ids for s in samples]
+        assert got == ref
+    finally:
+        enc.close()
+
+
+def test_full_unicode_nfc_safe_vs_unsafe_parity() -> None:
+    """Qwen3 NFC mode handles CJK/Cyrillic/Emoji natively and falls back cleanly on NFC-unsafe combining marks."""
+    tok = _make_bytelevel_fast_tokenizer("qwen3", ignore_merges=False, nfc=True)
+    enc = build_native_bpe_encoder(tok.backend_tokenizer, num_threads=2)
+    assert enc is not None
+    try:
+        docs = [
+            "Hello 世界 こんにちは Привет Γεια مرحبا 🚀🎉!",
+            "NFC unsafe: e\u0301 and a \u0301b and A\u030a and \u1100\u1161.",
+            "Mixed 中文 + e\u0301 + 🚀 + 's + 12345!",
+        ]
+        arr = pa.array(docs, type=pa.string())
+        with enc.worker_cache() as cache:
+            got = enc.encode_arrow_array(
+                arr,
+                tok.backend_tokenizer,
+                cache,
+                eos_id=tok.eos_token_id,
+                append_eos=True,
+                truncate=False,
+                max_length=128,
+            ).to_pylist()
+        ref = [tok.backend_tokenizer.encode(d, add_special_tokens=False).ids + [tok.eos_token_id] for d in docs]
+        assert got == ref
     finally:
         enc.close()
 

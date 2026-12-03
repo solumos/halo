@@ -26,12 +26,14 @@ from halo.hardware import available_cpu_count
 logger = logging.getLogger(__name__)
 
 _C_SOURCE_PATH = Path(__file__).with_name("bpe_encoder.c")
+_H_SOURCE_PATH = Path(__file__).with_name("bpe_unicode_table.h")
 
 # Regex mode codes (must stay aligned with BPE_REGEX_* defines in bpe_encoder.c).
 _REGEX_QWEN3 = 1
 _REGEX_LLAMA3 = 2
 _REGEX_O200K = 3
 _REGEX_TEKKEN = 4
+_REGEX_SP_REPLACE_SPACE = 5
 
 _SUPPORTED_REGEX_MODES: dict[str, int] = {
     # Qwen2 / Qwen3 / Qwen3.5
@@ -195,6 +197,7 @@ def _configure_signatures(lib: ctypes.CDLL) -> None:
         ctypes.c_size_t,
         ctypes.c_int32,
         ctypes.c_int32,
+        ctypes.c_int32,
         ctypes.c_void_p,
         c_i32_p,
         ctypes.c_int32,
@@ -322,12 +325,13 @@ def _load_native_library() -> ctypes.CDLL | None:
             return _native_lib
 
         compiler = shutil.which("gcc") or shutil.which("cc")
-        if compiler is None or not _C_SOURCE_PATH.is_file():
+        if compiler is None or not _C_SOURCE_PATH.is_file() or not _H_SOURCE_PATH.is_file():
             _native_lib = False
             return None
 
-        source_bytes = _C_SOURCE_PATH.read_bytes()
-        digest = hashlib.sha256(source_bytes).hexdigest()[:16]
+        hasher = hashlib.sha256(_C_SOURCE_PATH.read_bytes())
+        hasher.update(_H_SOURCE_PATH.read_bytes())
+        digest = hasher.hexdigest()[:16]
         so_name = f"halo-bpe-encoder-{digest}-{platform.machine()}.so"
         so_path = os.path.join(tempfile.gettempdir(), so_name)
 
@@ -379,11 +383,56 @@ def warm_native_bpe_encoder() -> None:
     _load_native_library()
 
 
-def _detect_spec(meta: dict[str, Any]) -> tuple[int, bool, list[bytes]] | None:
-    """Return ``(regex_mode, ignore_merges, added_token_bytes)`` if ``meta`` matches a supported ByteLevel BPE."""
+def _detect_spec(meta: dict[str, Any]) -> tuple[int, bool, bool, list[bytes]] | None:
+    """Return ``(regex_mode, ignore_merges, has_nfc, added_token_bytes)`` if ``meta`` matches a supported BPE."""
     normalizer = meta.get("normalizer")
+    model = meta.get("model")
+    if not isinstance(model, dict) or model.get("type") != "BPE":
+        return None
+    if model.get("dropout") is not None:
+        return None
+    if model.get("continuing_subword_prefix") not in (None, ""):
+        return None
+    if model.get("end_of_word_suffix") not in (None, ""):
+        return None
+
+    # SentencePiece-BPE mode (e.g. Gemma 4): Replace(' ' -> '▁') + optional no-op Split(' ') + byte_fallback BPE.
+    if normalizer == {"type": "Replace", "pattern": {"String": " "}, "content": "\u2581"}:
+        pre = meta.get("pre_tokenizer")
+        noop_space_split = {
+            "type": "Split",
+            "pattern": {"String": " "},
+            "behavior": "MergedWithPrevious",
+            "invert": False,
+        }
+        if pre is not None and pre != noop_space_split:
+            return None
+        post = meta.get("post_processor")
+        if post is not None and (not isinstance(post, dict) or post.get("type") != "TemplateProcessing"):
+            return None
+        if not model.get("byte_fallback") or model.get("ignore_merges", False):
+            return None
+
+        added_bytes: list[bytes] = []
+        seen_added: set[bytes] = set()
+        for entry in meta.get("added_tokens") or ():
+            content = entry.get("content") if isinstance(entry, dict) else None
+            if not isinstance(content, str) or not content:
+                return None
+            raw = content.encode("utf-8")
+            if raw not in seen_added:
+                seen_added.add(raw)
+                added_bytes.append(raw)
+            if entry.get("normalized") and "\u2581" in content:
+                unnorm = content.replace("\u2581", " ").encode("utf-8")
+                if unnorm not in seen_added:
+                    seen_added.add(unnorm)
+                    added_bytes.append(unnorm)
+        return _REGEX_SP_REPLACE_SPACE, False, False, added_bytes
+
     if normalizer is not None and normalizer != {"type": "NFC"}:
         return None
+    has_nfc = normalizer is not None
 
     pre = meta.get("pre_tokenizer")
     if not isinstance(pre, dict) or pre.get("type") != "Sequence":
@@ -419,27 +468,18 @@ def _detect_spec(meta: dict[str, Any]) -> tuple[int, bool, list[bytes]] | None:
     ):
         return None
 
-    model = meta.get("model")
-    if not isinstance(model, dict) or model.get("type") != "BPE":
-        return None
-    if model.get("dropout") is not None:
-        return None
     if model.get("byte_fallback") or model.get("fuse_unk"):
-        return None
-    if model.get("continuing_subword_prefix") not in (None, ""):
-        return None
-    if model.get("end_of_word_suffix") not in (None, ""):
         return None
     ignore_merges = bool(model.get("ignore_merges", False))
 
-    added_bytes: list[bytes] = []
+    added_bytes = []
     for entry in meta.get("added_tokens") or ():
         content = entry.get("content") if isinstance(entry, dict) else None
         if not isinstance(content, str) or not content:
             return None
         added_bytes.append(content.encode("utf-8"))
 
-    return regex_mode, ignore_merges, added_bytes
+    return regex_mode, ignore_merges, has_nfc, added_bytes
 
 
 def _strip_large_fields(raw_json: bytes, v0: int, v1: int, m0: int, m1: int) -> bytes:
@@ -1021,7 +1061,7 @@ def _build_from_parsed(
     spec = _detect_spec(meta)
     if spec is None:
         return None
-    regex_mode, ignore_merges, added_bytes = spec
+    regex_mode, ignore_merges, has_nfc, added_bytes = spec
 
     added_offsets = np.empty(len(added_bytes) + 1, dtype=np.int32)
     added_offsets[0] = 0
@@ -1041,6 +1081,7 @@ def _build_from_parsed(
         m1 - m0,
         regex_mode,
         1 if ignore_merges else 0,
+        1 if has_nfc else 0,
         added_addr,
         added_offsets.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
         len(added_bytes),
