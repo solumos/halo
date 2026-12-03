@@ -254,6 +254,28 @@ def test_rows_the_rules_accept_reach_the_distributed_init(tmp_path):
         _sft_main(tmp_path, "packing: true\n", _config(TINY_DENSE_FAMILIES["qwen3_5"]))
 
 
+def test_a_bake_skips_model_class_lookup_for_non_leaking_families():
+    """``reject_unpackable_family`` resolves ``declares_flash_attention`` (which imports transformers modeling classes)
+    only for families with ``dense_packing_leaks=True``."""
+    for family in (TINY_DENSE_FAMILIES["qwen3"], TINY_MOE_VLM_FAMILIES["gemma4"], TINY_MOE_VLM_FAMILIES["mistral3"]):
+        with mock.patch.object(
+            collator_rules,
+            "declares_flash_attention",
+            side_effect=AssertionError("declares_flash_attention must not run for non-leaking families"),
+        ):
+            reject_unpackable_family(
+                _config(family), allow_cross_document_linear_attention=False, flag="--pack_sequences"
+            )
+
+    with mock.patch.object(
+        collator_rules, "declares_flash_attention", wraps=collator_rules.declares_flash_attention
+    ) as spy:
+        reject_unpackable_family(
+            _config(TINY_MOE_FAMILIES["gpt_oss"]), allow_cross_document_linear_attention=False, flag="--pack_sequences"
+        )
+    assert spy.call_count == 1
+
+
 def test_the_dense_kernel_rule_is_one_predicate():
     """The refusal and the predicate a caller asks before resolving a backend for it agree, row shape by row shape."""
     for family in (TINY_MOE_FAMILIES["glm5_next"], TINY_DENSE_FAMILIES["qwen3"]):
