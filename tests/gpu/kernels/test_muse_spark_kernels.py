@@ -7,11 +7,13 @@ from __future__ import annotations
 import contextlib
 import copy
 import os
+import tempfile
 from functools import partial
 
 import torch
 import torch.nn.functional as F
 from peft import LoraConfig, inject_adapter_in_model
+from safetensors.torch import save_file
 from torch.utils.checkpoint import checkpoint
 from transformers import MuseSparkConfig, MuseSparkForConditionalGeneration
 from transformers.models.muse_spark.configuration_muse_spark import MuseSparkTextConfig
@@ -38,6 +40,7 @@ from halo.kernels.muse_spark import (
     split3_bf16_weight,
     split3_fp32_linear,
 )
+from halo.model_loading.lazy_safetensors.materialization import SafetensorsWeightLoader, WeightAction, WeightPlan
 from halo.model_loading.liger.family_specs import LIGER_FAMILY_SPECS
 from halo.model_loading.liger.fused_modules import apply_fused_modules_to_model
 from halo.models.families.muse_spark import apply_muse_spark_patches, warm_muse_spark
@@ -727,6 +730,55 @@ def _check_route_sort_replay_and_chunked_moe():
     assert torch.equal(chk_y, ref_y), "chunked Pass-1 MoE compute diverged from unchunked"
 
 
+def _check_pinned_lazy_safetensors_loader():
+    """Shard-sorted double-buffered pinned H2D ``SafetensorsWeightLoader`` matches exact tensor values across multiple
+    shards, ``EXPERT_SHARD`` slicing, and tensors larger than one 32 MiB pinned chunk."""
+    torch.manual_seed(59)
+    with tempfile.TemporaryDirectory() as tmpdir:
+        # 20M bf16 elements = 40 MiB (> 32 MiB pinned chunk) to exercise multi-chunk double buffering.
+        big_bf16 = torch.randn(4096, 5120, dtype=torch.bfloat16)
+        experts_bf16 = torch.randn(8, 64, 128, dtype=torch.bfloat16)
+        router_fp32 = torch.randn(8, 128, dtype=torch.float32)
+        save_file({"big": big_bf16, "router": router_fp32}, os.path.join(tmpdir, "shard_a.safetensors"))
+        save_file({"experts": experts_bf16}, os.path.join(tmpdir, "shard_b.safetensors"))
+
+        class _Shell(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.big = torch.nn.Parameter(torch.empty((4096, 5120), device="meta", dtype=torch.bfloat16))
+                self.experts = torch.nn.Parameter(torch.empty((8, 64, 128), device="meta", dtype=torch.bfloat16))
+                self.router = torch.nn.Parameter(torch.empty((8, 128), device="meta", dtype=torch.float32))
+
+        shell = _Shell()
+        weight_map = {
+            "big": "shard_a.safetensors",
+            "router": "shard_a.safetensors",
+            "experts": "shard_b.safetensors",
+        }
+        plans = [
+            WeightPlan(WeightAction.REPLICATE, "shard_a.safetensors", "big", "big"),
+            WeightPlan(WeightAction.REPLICATE, "shard_a.safetensors", "router", "router"),
+            WeightPlan(
+                WeightAction.EXPERT_SHARD,
+                "shard_b.safetensors",
+                "experts",
+                "experts",
+                shard_dim=0,
+                shard_start=2,
+                shard_end=6,
+                shard_total=8,
+            ),
+        ]
+        loader = SafetensorsWeightLoader(tmpdir, weight_map, device="cuda:0")
+        loader.load_into_model(shell, plans, dtype=torch.bfloat16, keep_fp32=frozenset({"router"}))
+
+        assert shell.big.is_cuda and shell.experts.is_cuda and shell.router.is_cuda
+        assert shell.router.dtype == torch.float32 and shell.big.dtype == torch.bfloat16
+        assert torch.equal(shell.big.cpu(), big_bf16)
+        assert torch.equal(shell.router.cpu(), router_fp32)
+        assert torch.equal(shell.experts.cpu(), experts_bf16[2:6])
+
+
 @gpu_test_main(exact_world_size=1, prefix="muse_spark_kernels", partial_state=False)
 def run(ctx) -> dict:
     apply_muse_spark_patches()
@@ -745,6 +797,7 @@ def run(ctx) -> dict:
     record_check(checks, "fused_post_expert_unpermute", _check_fused_post_expert_unpermute)
     record_check(checks, "split3_router_and_replay", _check_split3_router_and_replay)
     record_check(checks, "route_sort_replay_and_chunked_moe", _check_route_sort_replay_and_chunked_moe)
+    record_check(checks, "pinned_lazy_safetensors_loader", _check_pinned_lazy_safetensors_loader)
     record_check(checks, "determinism", _check_determinism)
     record_check(checks, "input_scaled_memory_savings", _check_input_scaled_memory_savings)
     record_check(checks, "muse_spark_flce_cuda", _check_muse_spark_flce_cuda)
