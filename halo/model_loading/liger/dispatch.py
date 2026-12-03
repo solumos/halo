@@ -18,7 +18,8 @@ from halo.model_loading.liger.cross_entropy import (
     patch_liger_fused_linear_cross_entropy,
     patch_loss_utils_cross_entropy,
 )
-from halo.model_loading.liger.family_specs import LIGER_FAMILY_SPECS
+from halo.model_loading.liger.family_specs import LIGER_FAMILY_SPECS, WRAPPER_CAUSAL_LM_HEADS
+from halo.model_loading.liger.fused_modules import apply_wrapper_lce_head
 from halo.model_loading.liger.upstream_outputs import ensure_folded_output_classes
 from halo.models.attention.prefix_lm import has_prefix_lm_attention
 from halo.models.introspection.config_access import set_config_field_run_scoped, text_config
@@ -343,10 +344,16 @@ def _run_resolved_applier(
 ) -> dict | None:
     """Apply the resolved applier; returns the applied config, or ``None`` when none ran. A family no applier covers
     warns, as ``use_liger_kernel`` defaults on, and raises when a specific kernel was requested."""
+    wrapper_model_type = model_type
     resolved_type, apply_fn = _resolve_applier(model_type, fallback_model_type)
-    # Resolved through a multimodal wrapper's text tower: the fused loss patches the tower's `*ForCausalLM`, which that
-    # model never instantiates, so it would report as applied while the logits plane materializes.
+    # Resolved through a multimodal wrapper's text tower: unless WRAPPER_CAUSAL_LM_HEADS covers the wrapper's own head,
+    # the fused loss patches only the tower's `*ForCausalLM` (which the composite never instantiates), so keep it off.
     wrapper_head = apply_fn is not None and resolved_type != model_type
+    wrapper_head_target = (
+        WRAPPER_CAUSAL_LM_HEADS.get(wrapper_model_type)
+        if wrapper_head and resolved_type in _TOOLKIT_LIGER_APPLIERS
+        else None
+    )
     if wrapper_head:
         suffix = " (toolkit applier)" if resolved_type in _TOOLKIT_LIGER_APPLIERS else ""
         if is_global_main_process():
@@ -372,7 +379,9 @@ def _run_resolved_applier(
             )
         return None
 
-    filtered_config = _build_liger_config(apply_fn, model_type, user_overrides, requested_kernels, wrapper_head)
+    filtered_config = _build_liger_config(
+        apply_fn, model_type, user_overrides, requested_kernels, wrapper_head and wrapper_head_target is None
+    )
     upstream = model_type not in _TOOLKIT_LIGER_APPLIERS
 
     # Called before the model exists, an upstream applier swaps LayerNorm by rebinding `torch.nn.LayerNorm` (its
@@ -396,6 +405,14 @@ def _run_resolved_applier(
     if is_global_main_process():
         logger.info(f"Applying Liger Kernel for {model_type}: {filtered_config}")
     apply_fn(**call_config)
+    if (
+        wrapper_head_target is not None
+        and filtered_config.get("fused_linear_cross_entropy")
+        and isinstance(apply_fn, LigerApplier)
+    ):
+        patched_head = apply_wrapper_lce_head(wrapper_head_target, apply_fn.spec)
+        if is_global_main_process():
+            logger.info(f"Liger Kernel applied to {wrapper_model_type} wrapper head: {patched_head}")
     if torch.nn.LayerNorm is not torch.nn.modules.normalization.LayerNorm:
         raise RuntimeError(
             f"The Liger applier for {model_type} rebound torch.nn.LayerNorm to {torch.nn.LayerNorm.__name__} for "

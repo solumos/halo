@@ -352,7 +352,9 @@ def _declared_head_attributes(spec, head_class_name: str) -> set[str]:
     if transform.logit_scale is not None:
         allowed.add("logit_scale")
     if transform.softcap is not None:
-        allowed.add("tanh")
+        allowed |= {"tanh", "float", "final_logit_softcapping"}
+    if transform.vocab_size is not None:
+        allowed |= {"unpadded_vocab_size", "text_config"}
     return allowed
 
 
@@ -409,8 +411,12 @@ def test_the_router_logits_probe_really_keys_on_that_parameter_name():
 
 
 def _head_casts_logits_to_fp32(forward: ast.FunctionDef) -> bool:
-    head = next(stmt for stmt in forward.body if "lm_head" in _self_attributes(stmt))
-    return any(isinstance(node, ast.Attribute) and node.attr == "float" for node in ast.walk(head))
+    body = forward.body
+    head = next(i for i, stmt in enumerate(body) if "lm_head" in _self_attributes(stmt))
+    loss = next(i for i, stmt in enumerate(body) if "loss_function" in _self_attributes(stmt))
+    return any(
+        isinstance(node, ast.Attribute) and node.attr == "float" for stmt in body[head:loss] for node in ast.walk(stmt)
+    )
 
 
 def test_a_head_casting_its_logits_declares_it(subtests):
