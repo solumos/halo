@@ -28,6 +28,7 @@ from halo.data.pipeline.map_cache_key import (
     transform_cache_name,
 )
 from halo.data.pipeline.rejected_rows import dataset_total_size, is_valid_example, report_rejected_rows
+from halo.data.preprocessed.bpe_encoder import pack_bfd_arrow_table, warm_native_bpe_encoder
 from halo.data.sources.dataset_cache import publish_cached_download
 from halo.env import env_int
 from halo.hardware import available_cpu_count
@@ -42,7 +43,7 @@ logger = logging.getLogger(__name__)
 _scratch_cache_dir: str | None = None
 
 # The rows TRL's ``pack_dataset`` packs as one unit: its batched map leaves ``batch_size`` at the datasets default.
-_PACK_BATCH_ROWS = inspect.signature(Dataset.map).parameters["batch_size"].default
+PACK_BATCH_ROWS = inspect.signature(Dataset.map).parameters["batch_size"].default
 
 
 def _pack_wrapped_with_document_lengths(examples: pa.Table, seq_length: int) -> pa.Table:
@@ -66,6 +67,22 @@ _TRL_PACKERS = {
     "bfd_split": functools.partial(_pack_bfd, on_seq_length_overflow="split"),
     "wrapped": _pack_wrapped_with_document_lengths,
 }
+
+
+def get_scratch_cache_dir() -> str | None:
+    """Active :func:`scratch_dataset_maps` staging directory, or ``None`` outside one."""
+    return _scratch_cache_dir
+
+
+def pack_arrow_table(table: pa.Table, seq_length: int, strategy: str) -> pa.Table:
+    """Pack one Arrow batch of tokenized rows with the same TRL packer :func:`coordinated_pack` uses."""
+    if strategy not in _TRL_PACKERS:
+        raise ValueError(f"Invalid packing strategy {strategy!r}: TRL packs with one of {sorted(_TRL_PACKERS)}.")
+    if strategy in ("bfd", "bfd_split"):
+        packed = pack_bfd_arrow_table(table, seq_length, split_overflow=(strategy == "bfd_split"))
+        if packed is not None:
+            return packed
+    return _TRL_PACKERS[strategy](table, seq_length)
 
 
 def dataset_num_proc_override() -> int | None:
@@ -424,10 +441,11 @@ def coordinated_map_and_filter(
 
 
 def _pack_batches(batch_starts: pa.Table, rows: Dataset, seq_length: int, strategy: str) -> pa.Table:
-    """Packed rows of each ``_PACK_BATCH_ROWS``-row batch from a ``batch_start``, packed alone as in TRL's map."""
-    packer = _TRL_PACKERS[strategy]
+    """Packed rows of each ``PACK_BATCH_ROWS``-row batch from a ``batch_start``, packed alone as in TRL's map."""
     starts = batch_starts.column("batch_start").to_pylist()
-    return pa.concat_tables([packer(rows[start : start + _PACK_BATCH_ROWS], seq_length) for start in starts])
+    return pa.concat_tables(
+        [pack_arrow_table(rows[start : start + PACK_BATCH_ROWS], seq_length, strategy) for start in starts]
+    )
 
 
 def coordinated_pack(
@@ -448,12 +466,14 @@ def coordinated_pack(
     cache_strategy = "wrapped_documents" if strategy == "wrapped" else strategy
     cache_file_name = packed_cache_file_name(documents, cache_strategy, seq_length, split)
     # Workers split the map's input contiguously at any boundary, so its rows are the batches, never the documents.
-    batch_starts = Dataset.from_dict({"batch_start": list(range(0, len(dataset), _PACK_BATCH_ROWS))})
+    batch_starts = Dataset.from_dict({"batch_start": list(range(0, len(dataset), PACK_BATCH_ROWS))})
     num_proc = max(1, min(num_proc, len(batch_starts)))  # no idle worker, and no datasets warning about one
     pack = functools.partial(
         _pack_batches, rows=documents.with_format("arrow"), seq_length=seq_length, strategy=strategy
     )
     if _maps_in_workers(num_proc):
+        if strategy in ("bfd", "bfd_split"):
+            warm_native_bpe_encoder()
         pack = _PickledOnceCallable(pack, None, cache_file_name)
 
     def pack_rows(**operation_kwargs) -> Dataset:
