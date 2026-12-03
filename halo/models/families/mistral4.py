@@ -229,8 +229,7 @@ def _has_no_hooks(module: nn.Module) -> bool:
         module._forward_hooks
         or module._forward_pre_hooks
         or module._backward_hooks
-        or module._full_backward_hooks
-        or module._full_backward_pre_hooks
+        or module._backward_pre_hooks
     )
 
 

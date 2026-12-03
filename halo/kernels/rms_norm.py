@@ -18,6 +18,8 @@ _NARROW_512_MAX = 512
 _NARROW_256_BLOCK_M = 16
 _NARROW_512_BLOCK_M = 8
 _NARROW_MIN_ROWS = 4096
+# Below ~48 MiB on same-dtype offset-0 inputs, C++ F.rms_norm has lower dispatch overhead than Triton.
+_MIN_SAME_DTYPE_TRITON_BYTES = 48 * 1024 * 1024
 _TRITON_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 
 
@@ -546,11 +548,24 @@ def supports_fused_rms_norm(hidden_states: torch.Tensor, weight: torch.Tensor) -
     )
 
 
+def uses_fused_rms_norm(hidden_states: torch.Tensor, weight: torch.Tensor, *, offset: float = 0.0) -> bool:
+    """True when Triton beats ``F.rms_norm``: mixed-dtype weights, non-zero offset, or tensors past L2 size."""
+    if weight.dtype != hidden_states.dtype or offset != 0.0:
+        return True
+    return hidden_states.numel() * hidden_states.element_size() >= _MIN_SAME_DTYPE_TRITON_BYTES
+
+
 def supports_triton_llama_rms_norm(x: torch.Tensor, weight: torch.Tensor | None) -> bool:
     """Whether ``(x, weight)`` can run on the single-pass Triton Llama-mode or residual-add RMSNorm kernel."""
     if not uses_triton_llama_rms_norm() or weight is None:
         return False
-    return x.numel() > 0 and weight.ndim == 1 and x.shape[-1] == weight.shape[0] and supports_fused_rms_norm(x, weight)
+    return (
+        x.numel() > 0
+        and weight.ndim == 1
+        and x.shape[-1] == weight.shape[0]
+        and supports_fused_rms_norm(x, weight)
+        and uses_fused_rms_norm(x, weight)
+    )
 
 
 def fused_rms_norm(

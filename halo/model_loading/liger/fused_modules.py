@@ -19,6 +19,7 @@ from halo.kernels.rms_norm import (
     fused_rms_norm,
     is_narrow_rms_norm,
     supports_fused_rms_norm,
+    uses_fused_rms_norm,
     uses_triton_llama_rms_norm,
 )
 from halo.model_loading.liger.cross_entropy import build_lce_forward, build_wrapper_lce_forward
@@ -132,7 +133,12 @@ def native_rms_norm_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
     weight = self.weight if getattr(self, "with_scale", True) else None
     shape, eps = (hidden_states.shape[-1],), _norm_epsilon(self)
     if self.native_rms_casting_mode == "llama":
-        if weight is not None and uses_triton_llama_rms_norm() and supports_fused_rms_norm(hidden_states, weight):
+        if (
+            weight is not None
+            and uses_triton_llama_rms_norm()
+            and supports_fused_rms_norm(hidden_states, weight)
+            and uses_fused_rms_norm(hidden_states, weight)
+        ):
             return fused_rms_norm(hidden_states, weight, eps, casting_mode="llama")
         normed = torch.nn.functional.rms_norm(hidden_states, shape, None, eps)
         return normed if weight is None else weight * normed

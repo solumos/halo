@@ -1,5 +1,7 @@
 """``liger_cross_entropy`` CPU fallback and sync-free CUDA dispatch guard (``halo/model_loading/liger/cross_entropy.py``)."""
 
+import inspect
+
 import pytest
 import torch
 import torch.nn.functional as F
@@ -58,6 +60,28 @@ def test_scoped_flce_patch_leaves_liger_functional_untouched():
         assert liger_loss_utils.F is before
     finally:
         liger_loss_utils.F = original_f
+
+
+def test_flce_fallback_binds_upstream_signature(monkeypatch):
+    """Fallback kwargs forwarded to upstream ``liger_fused_linear_cross_entropy`` must bind cleanly against its live
+    signature (catches non-existent kwargs like ``ce_impl``/``ce_mode`` when e.g. GptOss passes ``chunk_mem_const=8``)."""
+    upstream_sig = inspect.signature(cross_entropy._UPSTREAM_FLCE)
+    bound_calls = []
+
+    def strict_upstream(*args, **kwargs):
+        bound = upstream_sig.bind(*args, **kwargs)
+        bound_calls.append(bound.arguments)
+        return torch.tensor(0.0)
+
+    monkeypatch.setattr(cross_entropy, "_UPSTREAM_FLCE", strict_upstream)
+    hidden = torch.randn(4, 8)
+    weight = torch.randn(16, 8)
+    target = torch.randint(0, 16, (4,))
+    out = cross_entropy.liger_fused_linear_cross_entropy(hidden, weight, target, chunk_mem_const=8)
+    assert out.item() == 0.0
+    assert len(bound_calls) == 1
+    if "chunk_mem_const" in upstream_sig.parameters:
+        assert bound_calls[0]["chunk_mem_const"] == 8
 
 
 if __name__ == "__main__":

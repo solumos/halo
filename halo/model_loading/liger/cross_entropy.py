@@ -514,9 +514,8 @@ def liger_fused_linear_cross_entropy(
     use_token_scaling: bool = False,
     return_token_accuracy: bool = False,
     return_predicted_tokens: bool = False,
-    ce_impl=None,
-    ce_mode=None,
     chunk_mem_const: int = 1,
+    **extra_kwargs,
 ):
     """Drop-in ``liger_fused_linear_cross_entropy`` routed through :class:`_SyncFreeFusedLinearCrossEntropy` on plain
     CUDA tensors for the standard training path."""
@@ -538,9 +537,7 @@ def liger_fused_linear_cross_entropy(
         and reduction in ("sum", "mean")
         and not return_z_loss
         and not use_token_scaling
-        and ce_impl is None
-        and ce_mode is None
-        and chunk_mem_const == 1
+        and not extra_kwargs
     ):
         hidden = input if torch.is_grad_enabled() else input.detach()
         w = weight if torch.is_grad_enabled() else weight.detach()
@@ -562,6 +559,9 @@ def liger_fused_linear_cross_entropy(
                 loss=loss, z_loss=None, token_accuracy=token_accuracy, predicted_tokens=predicted_tokens
             )
         return loss
+    fallback_kwargs = dict(extra_kwargs)
+    if "chunk_mem_const" in _FLCE_APPLICABLE_PARAMS:
+        fallback_kwargs["chunk_mem_const"] = chunk_mem_const
     return _UPSTREAM_FLCE(
         input,
         weight,
@@ -578,9 +578,7 @@ def liger_fused_linear_cross_entropy(
         use_token_scaling=use_token_scaling,
         return_token_accuracy=return_token_accuracy,
         return_predicted_tokens=return_predicted_tokens,
-        ce_impl=ce_impl,
-        ce_mode=ce_mode,
-        chunk_mem_const=chunk_mem_const,
+        **fallback_kwargs,
     )
 
 
