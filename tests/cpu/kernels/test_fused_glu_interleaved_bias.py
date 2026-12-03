@@ -19,9 +19,8 @@ from halo.kernels.moe_permute import (
     MoEGatherPermute,
     MoEWeightedUnpermute,
     build_inv_map,
-    gather_reduce_rows,
-    pad_last_dim,
     sum_by_expert_offs,
+    unwrap_padded_wire_tensor,
 )
 from tests.common.repo import probe_findings
 
@@ -159,16 +158,6 @@ if not torch.allclose(grad_exp, exp_ref.grad.float(), rtol=1e-5, atol=1e-5):
 if not torch.allclose(grad_w, w_ref.grad.float(), rtol=1e-5, atol=1e-5):
     mismatches.append(f"unperm_bias_dw max diff {(grad_w - w_ref.grad.float()).abs().max().item():.2e}")
 
-pad_src = torch.randn((n_recv, hidden), dtype=torch.float32)
-pad_got = torch.empty((n_recv, wire_width), dtype=torch.float32)
-moe_permute._pad_last_dim_kernel[(n_recv, triton.cdiv(wire_width, 64))](
-    pad_src, pad_got, n_recv, hidden, wire_width, pad_src.stride(0), BLOCK_H=64
-)
-if not torch.equal(pad_got[:, :hidden], pad_src) or not torch.equal(
-    pad_got[:, hidden:], torch.zeros((n_recv, wire_width - hidden), dtype=torch.float32)
-):
-    mismatches.append("pad_last_dim_kernel mismatch")
-
 print("INTERLEAVED_BIAS_MISMATCHES:" + "|".join(mismatches))
 """
 
@@ -234,7 +223,7 @@ def test_weighted_unpermute_with_bias_cpu_matches_reference(weight_grad):
     bias = torch.randn((4, hidden), dtype=torch.float64, requires_grad=True)
     cotangent = torch.randn((n_recv, hidden), dtype=torch.float64)
 
-    out = MoEWeightedUnpermute.apply(exp_out, weights, sorted_tok, inv_map, bias, eids, offs)
+    out = MoEWeightedUnpermute.apply(exp_out, weights, sorted_tok, inv_map, None, bias, eids, offs)
     out.backward(cotangent)
 
     exp_ref = exp_out.detach().clone().requires_grad_(True)
@@ -267,12 +256,9 @@ def test_bias_without_routing_metadata_raises():
             torch.ones(4),
             torch.zeros(4, dtype=torch.long),
             torch.zeros((2, 2), dtype=torch.long),
+            None,
             b,
         )
-    with pytest.raises(ValueError, match="out_width"):
-        pad_last_dim(x, 4)
-    with pytest.raises(ValueError, match="pad_to"):
-        gather_reduce_rows(x, torch.zeros((2, 2), dtype=torch.long), pad_to=4)
 
 
 def test_wire_padded_permute_and_elastic_backend_skip_redundant_copies():
@@ -282,40 +268,42 @@ def test_wire_padded_permute_and_elastic_backend_skip_redundant_copies():
     sorted_tok = torch.arange(n_recv, dtype=torch.long).repeat_interleave(top_k)[:n_rows]
     inv_map = build_inv_map(sorted_tok, n_recv, top_k)
 
-    # Wire-padded MoEGatherPermute strips padding forward and zero-pads its gradient backward.
-    tokens = torch.randn((n_recv, wire), dtype=torch.float64, requires_grad=True)
-    gathered = MoEGatherPermute.apply(tokens, sorted_tok, inv_map, hidden)
+    # Wire-padded MoEGatherPermute emits a tagged zero-padded backing buffer in backward.
+    tokens = torch.randn((n_recv, hidden), dtype=torch.float64, requires_grad=True)
+    gathered = MoEGatherPermute.apply(tokens, sorted_tok, inv_map, wire)
     assert gathered.shape == (n_rows, hidden)
     grad_gathered = torch.randn_like(gathered)
     gathered.backward(grad_gathered)
-    assert tokens.grad.shape == (n_recv, wire)
-    assert torch.equal(tokens.grad[:, hidden:], torch.zeros((n_recv, wire - hidden), dtype=torch.float64))
+    assert tokens.grad.shape == (n_recv, hidden)
+    unwrapped_grad = unwrap_padded_wire_tensor(tokens.grad, hidden, wire)
+    assert unwrapped_grad is not None and unwrapped_grad.shape == (n_recv, wire)
+    assert torch.equal(unwrapped_grad[:, hidden:], torch.zeros((n_recv, wire - hidden), dtype=torch.float64))
 
-    # Wire-padded MoEWeightedUnpermute emits zero-padded rows forward and ignores tail cotangents backward.
+    # Wire-padded biased MoEWeightedUnpermute returns a [n_recv, hidden] view over a zero-padded [n_recv, wire] buffer.
     exp_out = torch.randn((n_rows, hidden), dtype=torch.float64, requires_grad=True)
     weights = torch.randn((n_rows,), dtype=torch.float64, requires_grad=True)
     bias = torch.randn((4, hidden), dtype=torch.float64, requires_grad=True)
-    out = MoEWeightedUnpermute.apply(exp_out, weights, sorted_tok, inv_map, bias, eids, offs, wire)
-    assert out.shape == (n_recv, wire)
-    assert torch.equal(out[:, hidden:], torch.zeros((n_recv, wire - hidden), dtype=torch.float64))
-    cotangent = torch.randn((n_recv, wire), dtype=torch.float64)
+    out = MoEWeightedUnpermute.apply(exp_out, weights, sorted_tok, inv_map, wire, bias, eids, offs)
+    assert out.shape == (n_recv, hidden)
+    unwrapped_out = unwrap_padded_wire_tensor(out, hidden, wire)
+    assert unwrapped_out is not None and unwrapped_out.shape == (n_recv, wire)
+    assert torch.equal(unwrapped_out[:, hidden:], torch.zeros((n_recv, wire - hidden), dtype=torch.float64))
+    cotangent = torch.randn((n_recv, hidden), dtype=torch.float64)
     out.backward(cotangent)
 
     exp_ref = exp_out.detach().clone().requires_grad_(True)
     w_ref = weights.detach().clone().requires_grad_(True)
     b_ref = bias.detach().clone().requires_grad_(True)
-    ref = MoEWeightedUnpermute.apply(exp_ref, w_ref, sorted_tok, inv_map, b_ref, eids, offs)
-    ref.backward(cotangent[:, :hidden])
-    torch.testing.assert_close(out[:, :hidden], ref, rtol=0, atol=1e-12)
+    ref = MoEWeightedUnpermute.apply(exp_ref, w_ref, sorted_tok, inv_map, None, b_ref, eids, offs)
+    ref.backward(cotangent)
+    torch.testing.assert_close(out, ref, rtol=0, atol=1e-12)
     torch.testing.assert_close(exp_out.grad, exp_ref.grad, rtol=0, atol=1e-12)
     torch.testing.assert_close(weights.grad, w_ref.grad, rtol=0, atol=1e-12)
     torch.testing.assert_close(bias.grad, b_ref.grad, rtol=0, atol=1e-12)
 
-    # _ElasticBackend passes already-padded tensors straight through without allocating a copy.
+    # _ElasticBackend unwraps tagged zero-padded views without allocating a copy.
     backend = _ElasticBackend(SimpleNamespace(hidden_dim=2880, num_experts=32))
-    assert backend.wire_hidden == 3072
-    padded = torch.zeros((4, 3072))
-    assert backend._pad(padded) is padded
+    assert backend.wire_hidden_dim == 3072
     unpadded = torch.ones((4, 2880))
     got_padded = backend._pad(unpadded)
     assert got_padded.shape == (4, 3072)
@@ -339,11 +327,6 @@ def test_new_triton_kernels_compile_offline(target):
             moe_permute._segmented_sum_offs_kernel,
             {"grad_ptr": "*bf16", "offs_ptr": "*i32", "out_ptr": "*fp32"},
             {"BLOCK_W": 128, "ROWS": 16},
-        ),
-        (
-            moe_permute._pad_last_dim_kernel,
-            {"src_ptr": "*bf16", "out_ptr": "*bf16"},
-            {"BLOCK_H": 1024},
         ),
         (
             fused_glu._glu_interleaved_fwd_kernel,
