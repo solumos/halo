@@ -14,14 +14,20 @@ from liger_kernel.transformers.auto_model import MODEL_TYPE_TO_APPLY_LIGER_FN
 from transformers import AutoConfig
 from transformers.loss import loss_utils
 from transformers.models.auto.configuration_auto import CONFIG_MAPPING
+from transformers.models.mistral3.modeling_mistral3 import Mistral3ForConditionalGeneration
 from transformers.utils import CONFIG_NAME
 
 from halo.checkpoint.config_export import save_model_config
 from halo.model_loading.liger import dispatch
 from halo.model_loading.liger.applier import LigerApplier
-from halo.model_loading.liger.cross_entropy import _TORCH_CROSS_ENTROPY, liger_cross_entropy
+from halo.model_loading.liger.cross_entropy import (
+    _TORCH_CROSS_ENTROPY,
+    build_wrapper_lce_forward,
+    liger_cross_entropy,
+)
 from halo.model_loading.liger.dispatch import finalize_liger_after_direct_load
-from halo.model_loading.liger.family_specs import LIGER_FAMILY_SPECS
+from halo.model_loading.liger.family_specs import LIGER_FAMILY_SPECS, WRAPPER_CAUSAL_LM_HEADS
+from halo.model_loading.liger.fused_modules import apply_wrapper_lce_head
 from halo.models.attention.gpt_oss_sinks import RESOLVED_SINKS_RESET_ATTR, SinksPolicy
 from halo.models.attention.selection import select_supported_attn_implementation
 from halo.models.introspection.config_access import (
@@ -318,8 +324,8 @@ def test_the_family_spec_lookup_resolves_through_the_text_config():
 def test_user_requested_flce_yields_the_defaulted_cross_entropy(monkeypatch):
     """Every applier asserts against the defaulted cross_entropy, a flag the user never set."""
     applier = _RecordingApplier()
-    monkeypatch.setitem(dispatch._TOOLKIT_LIGER_APPLIERS, "mistral4", applier)
-    config = types.SimpleNamespace(model_type="mistral4", text_config=None)
+    monkeypatch.setitem(dispatch._TOOLKIT_LIGER_APPLIERS, "laguna", applier)
+    config = types.SimpleNamespace(model_type="laguna", text_config=None)
     applied = dispatch.apply_liger_kernel(config, {"fused_linear_cross_entropy": True})
     assert applied["fused_linear_cross_entropy"] is True
     assert applied["cross_entropy"] is False
@@ -328,10 +334,75 @@ def test_user_requested_flce_yields_the_defaulted_cross_entropy(monkeypatch):
 
 def test_cross_entropy_default_stays_on_without_an_flce_request(monkeypatch):
     applier = _RecordingApplier()
-    monkeypatch.setitem(dispatch._TOOLKIT_LIGER_APPLIERS, "mistral4", applier)
-    config = types.SimpleNamespace(model_type="mistral4", text_config=None)
+    monkeypatch.setitem(dispatch._TOOLKIT_LIGER_APPLIERS, "laguna", applier)
+    config = types.SimpleNamespace(model_type="laguna", text_config=None)
     applied = dispatch.apply_liger_kernel(config, None)
     assert applied["cross_entropy"] is True and applied["fused_linear_cross_entropy"] is False
+
+
+def test_wrapper_lce_head_preserves_multimodal_signature_and_image_outputs():
+    """Patching ``Mistral3ForConditionalGeneration`` keeps VLM args visible, is idempotent, and keeps image outputs."""
+    original_forward = Mistral3ForConditionalGeneration.forward
+    mistral4_spec = next(spec for spec in LIGER_FAMILY_SPECS if "mistral4" in spec.model_types)
+    try:
+        apply_wrapper_lce_head(WRAPPER_CAUSAL_LM_HEADS["mistral3"], mistral4_spec)
+        patched = Mistral3ForConditionalGeneration.forward
+        apply_wrapper_lce_head(WRAPPER_CAUSAL_LM_HEADS["mistral3"], mistral4_spec)
+        assert Mistral3ForConditionalGeneration.forward is patched
+        params = inspect.signature(patched).parameters
+        for expected in ("pixel_values", "image_sizes", "mm_encoder_outputs", "skip_logits"):
+            assert expected in params
+        assert "liger" in patched.__module__
+    finally:
+        Mistral3ForConditionalGeneration.forward = original_forward
+
+    captured = {}
+
+    class _FakeBackbone:
+        def forward(self, input_ids=None, pixel_values=None, cache=None, **kwargs):
+            captured["input_ids"] = input_ids
+            captured["pixel_values"] = pixel_values
+            return types.SimpleNamespace(
+                last_hidden_state=torch.zeros((1, 2, 4)),
+                cache=cache,
+                hidden_states=None,
+                attentions=None,
+                image_outputs="img_out",
+            )
+
+        __call__ = forward
+
+    class _FakeWrapper:
+        training = False
+        config = types.SimpleNamespace(model_type="mistral3")
+        model = _FakeBackbone()
+        lm_head = torch.nn.Linear(4, 8, bias=False)
+
+        def forward(
+            self,
+            input_ids=None,
+            pixel_values=None,
+            attention_mask=None,
+            position_ids=None,
+            cache=None,
+            inputs_embeds=None,
+            labels=None,
+            use_cache=None,
+            logits_to_keep=0,
+            image_sizes=None,
+            mm_encoder_outputs=None,
+            **kwargs,
+        ):
+            raise AssertionError("unpatched")
+
+    wrapper = _FakeWrapper()
+    wrapped = build_wrapper_lce_forward(_FakeWrapper.forward)
+    ids = torch.tensor([[1, 2]])
+    pixels = torch.zeros((1, 3, 2, 2))
+    out = wrapped(wrapper, ids, pixels)
+    assert captured["input_ids"] is ids and captured["pixel_values"] is pixels
+    assert out.image_outputs == "img_out"
+    assert out.logits.shape == (1, 2, 8)
 
 
 def test_user_setting_both_loss_kernels_is_refused_by_name(monkeypatch):
