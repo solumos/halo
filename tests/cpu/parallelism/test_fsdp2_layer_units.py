@@ -626,5 +626,46 @@ def test_the_unit_hooks_internals_exist(single_rank_mesh):
     assert all(not module._forward_pre_hooks and not module._forward_hooks for module in layers)
 
 
+@pytest.mark.parametrize(("raf", "expected_edges"), [(False, [(0, 2)]), (True, [(0, 1), (1, 2), (2, 3)])])
+def test_forward_prefetch_chains_trunk_units_and_honors_env_gate(single_rank_mesh, monkeypatch, raf, expected_edges):
+    """Non-looped trunk units chain depth-1 forward prefetch, never backward prefetch, skip MTP heads, and honor
+    ``HALO_FSDP_FORWARD_PREFETCH=0``."""
+    real_fwd = FSDPModule.set_modules_to_forward_prefetch
+    recorded: list[tuple[nn.Module, list[nn.Module]]] = []
+
+    def spy_fwd(self, modules):
+        recorded.append((self, list(modules)))
+        return real_fwd(self, modules)
+
+    def forbid_bwd(self, modules):
+        raise AssertionError("apply_fsdp2_per_layer must not enable backward prefetch")
+
+    monkeypatch.setattr(FSDPModule, "set_modules_to_forward_prefetch", spy_fwd)
+    monkeypatch.setattr(FSDPModule, "set_modules_to_backward_prefetch", forbid_bwd)
+
+    model, _ = _build(Case(gc="off"), None)
+    policy = mixed_precision_policy(torch.bfloat16, fp32_reduce=True, cast_forward_inputs=True)
+    apply_fsdp2_per_layer(model, single_rank_mesh, policy, raf, IdentityParamSet())
+    layer_index = {id(layer): idx for idx, layer in enumerate(model.model.layers)}
+    edges = [(layer_index[id(src)], layer_index[id(dst[0])]) for src, dst in recorded if len(dst) == 1]
+    assert edges == expected_edges
+
+    # MTP head is excluded from the forward-prefetch chain.
+    recorded.clear()
+    model_mtp, _ = _build(Case(gc="off"), None)
+    head_layer = model_mtp.model.layers[-1]
+    monkeypatch.setattr(fsdp, "find_mtp_head", lambda _m: head_layer)
+    apply_fsdp2_per_layer(model_mtp, single_rank_mesh, policy, True, IdentityParamSet())
+    assert all(src is not head_layer and head_layer not in dst for src, dst in recorded)
+    assert len(recorded) == 2
+
+    # Kill-switch disables forward prefetch completely.
+    recorded.clear()
+    monkeypatch.setenv("HALO_FSDP_FORWARD_PREFETCH", "0")
+    model_off, _ = _build(Case(gc="off"), None)
+    apply_fsdp2_per_layer(model_off, single_rank_mesh, policy, raf, IdentityParamSet())
+    assert recorded == []
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
