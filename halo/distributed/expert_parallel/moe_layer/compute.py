@@ -18,7 +18,14 @@ from halo.kernels.lowp.deepgemm import warm_fp8_wgrad
 from halo.kernels.lowp.frozen_bank import FrozenExpertBank
 from halo.kernels.lowp.spec import LowpSpec
 from halo.kernels.moe_permute import MoEGatherPermute, MoEWeightedUnpermute, warm_permute_kernels
-from halo.kernels.moe_route_sort import RECEIVE_COUNTS_DISAGREE, sort_routing_by_expert, warm_route_sort_kernels
+from halo.kernels.moe_route_sort import (
+    RECEIVE_COUNTS_DISAGREE,
+    replay_sorted_weights,
+    sort_routing_by_expert,
+    sort_routing_by_expert_with_replay,
+    warm_route_sort_kernels,
+)
+from halo.models.gradient_checkpointing import active_recompute_scope
 from halo.models.moe.expert_layout import ExpertLayoutKind
 from halo.runtime.ranks import is_global_main_process
 
@@ -317,9 +324,29 @@ class EPExpertComputeMixin:
         assignments; DeepEP's -1 padding is dropped (it would misalign the groups). At ``ep_size > 1`` the host-side
         counts size the sort, so it reads nothing back from the device."""
         counts = self._require_recv_counts(recv_counts) if self.ep_size > 1 else None
-        sorted_token_idx, sorted_weights, sorted_expert_ids, offs, inv_map = sort_routing_by_expert(
-            experts, weights, self.experts_per_rank, counts
-        )
+        # At ep_size > 1 DeepEP's ReplayDispatchFunction replays Pass-1's exact recv_topk_idx and recv_counts, so
+        # Pass-2 GC can reuse Pass-1's integer sort tables and gather live weights directly. At ep_size == 1 routing
+        # recomputes and near-tie flips would mispair Pass-1 tables with Pass-2 weights, so never replay at ep1.
+        scope = active_recompute_scope() if self.ep_size > 1 else None
+        if scope is not None and scope.grad_enabled:
+            cache = scope.slot(self, "route_sort")
+            if not scope.is_recompute:
+                sorted_token_idx, sorted_weights, sorted_expert_ids, offs, inv_map, dest = (
+                    sort_routing_by_expert_with_replay(experts, weights, self.experts_per_rank, counts)
+                )
+                cache["tables"] = (sorted_token_idx, sorted_expert_ids, offs, inv_map, dest, sorted_weights.shape[0])
+            else:
+                tables = cache.get("tables")
+                if tables is None:
+                    raise RuntimeError(
+                        f"{type(self).__name__}: checkpoint recompute reached route_sort with no cached Pass-1 tables."
+                    )
+                sorted_token_idx, sorted_expert_ids, offs, inv_map, dest, n_valid = tables
+                sorted_weights = replay_sorted_weights(weights, dest, n_valid)
+        else:
+            sorted_token_idx, sorted_weights, sorted_expert_ids, offs, inv_map = sort_routing_by_expert(
+                experts, weights, self.experts_per_rank, counts
+            )
         # Atomic-free in both directions: the bf16 ``index_add_`` of the default gather backward and the
         # scatter-back is a CAS-loop atomic, ~1.5 ms per call on the gpt-oss-20b ep8 shape.
         padded_hidden = _wire_padded_hidden(self, tokens.shape[-1])

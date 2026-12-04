@@ -8,8 +8,14 @@ import triton
 from triton.backends.compiler import GPUTarget
 from triton.compiler import ASTSource
 
+from halo.distributed.expert_parallel.moe_layer.compute import EPExpertComputeMixin
 from halo.kernels import moe_route_sort
-from halo.kernels.moe_route_sort import sort_routing_by_expert
+from halo.kernels.moe_route_sort import (
+    replay_sorted_weights,
+    sort_routing_by_expert,
+    sort_routing_by_expert_with_replay,
+)
+from halo.models.gradient_checkpointing import RecomputeScope
 from tests.common.repo import probe_findings
 from tests.common.route_sort_reference import CASES
 
@@ -109,6 +115,7 @@ def test_the_kernels_compile_for_every_target(target, top_k, local_experts):
         (moe_route_sort._histogram_kernel, block),
         (moe_route_sort._scan_kernel, {"E_PAD": e_pad, "CHUNK": max(1, moe_route_sort._SCAN_TILE // e_pad)}),
         (moe_route_sort._place_kernel, {**block, "LANE_BITS": moe_route_sort._LANE_BITS}),
+        (moe_route_sort._scatter_sorted_weights_kernel, {"BLOCK": moe_route_sort._SCATTER_BLOCK}),
     )
     pointer_types = {"experts_ptr": "*i64", "weights_ptr": "*fp32", "sorted_token_ptr": "*i64"}
     pointer_types |= {"sorted_weight_ptr": "*fp32", "sorted_expert_ptr": "*i64", "inv_map_ptr": "*i64"}
@@ -123,6 +130,88 @@ def test_the_kernels_compile_for_every_target(target, top_k, local_experts):
         assert f'ttg.target = "cuda:{target.arch}"' in asm["ttgir"], (
             f"{kernel.__name__} not compiled for sm_{target.arch}"
         )
+
+
+def test_replay_sorted_weights_matches_sort_forward_and_backward():
+    """Pass-2 weight replay matches sort_routing_by_expert forward values and weight gradients, including n_valid==0."""
+    torch.manual_seed(0)
+    for all_remote in (False, True):
+        experts = (
+            torch.full((9, 4), -1, dtype=torch.long) if all_remote else torch.randint(-1, 6, (9, 4), dtype=torch.long)
+        )
+        counts = tuple(int((experts == e).sum().item()) for e in range(6))
+        w1 = torch.randn((9, 4), dtype=torch.float32)
+        w2 = torch.randn((9, 4), dtype=torch.float32, requires_grad=True)
+        w2_ref = w2.detach().clone().requires_grad_(True)
+
+        _, sw1, _, _, _, dest = sort_routing_by_expert_with_replay(experts, w1, 6, counts)
+        _, sw2_ref, _, _, _ = sort_routing_by_expert(experts, w2_ref, 6, counts)
+        sw2 = replay_sorted_weights(w2, dest, sw1.shape[0])
+
+        assert torch.equal(sw2.detach(), sw2_ref.detach())
+        if sw2.numel() > 0:
+            grad_out = torch.randn_like(sw2)
+            sw2.backward(grad_out)
+            sw2_ref.backward(grad_out)
+            torch.testing.assert_close(w2.grad, w2_ref.grad, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("use_reentrant", (True, False))
+def test_compute_route_sort_replay_runs_only_at_ep_gt_1_and_matches_grads(monkeypatch, use_reentrant):
+    """At ep_size>1, Pass-2 GC replays Pass-1 sort tables with live weights (matching both reentrant and non-reentrant
+    checkpointing); at ep_size==1, replay is disabled so near-tie routing flips cannot mispair Pass-1 tables."""
+    torch.manual_seed(1)
+
+    class _StubLayer(EPExpertComputeMixin):
+        def __init__(self, ep_size: int, n_local: int):
+            self.ep_size = ep_size
+            self.experts_per_rank = n_local
+
+    experts = torch.tensor([[0, -1, 2, 1], [1, 0, -1, 3], [3, 2, 0, -1]], dtype=torch.long)
+    counts = tuple(int((experts == e).sum().item()) for e in range(4))
+    tokens = torch.randn((3, 8), requires_grad=True)
+    weights = torch.randn((3, 4), requires_grad=True)
+
+    # ep_size > 1: Pass 1 sorts once; Pass 2 replays via replay_sorted_weights without re-sorting.
+    layer_ep2 = _StubLayer(ep_size=2, n_local=4)
+    sort_calls = 0
+    orig_with_replay = moe_route_sort.sort_routing_by_expert_with_replay
+
+    def _counting_with_replay(*args, **kwargs):
+        nonlocal sort_calls
+        sort_calls += 1
+        return orig_with_replay(*args, **kwargs)
+
+    monkeypatch.setattr(
+        "halo.distributed.expert_parallel.moe_layer.compute.sort_routing_by_expert_with_replay",
+        _counting_with_replay,
+    )
+    scope = RecomputeScope()
+
+    def _fn(t, w):
+        with scope:
+            st, _, _, sw, _, _ = layer_ep2._sort_tokens_for_grouped_mm(t, experts, w, recv_counts=counts)
+            return (st.sum(dim=-1) * sw).sum()
+
+    out = torch.utils.checkpoint.checkpoint(_fn, tokens, weights, use_reentrant=use_reentrant)
+    out.backward()
+    assert sort_calls == 1, f"Pass-2 GC re-ran full sort instead of replaying (calls={sort_calls})"
+
+    # Compare against uncheckpointed reference gradients.
+    t_ref = tokens.detach().clone().requires_grad_(True)
+    w_ref = weights.detach().clone().requires_grad_(True)
+    st_r, _, _, sw_r, _, _ = layer_ep2._sort_tokens_for_grouped_mm(t_ref, experts, w_ref, recv_counts=counts)
+    (st_r.sum(dim=-1) * sw_r).sum().backward()
+    torch.testing.assert_close(tokens.grad, t_ref.grad, rtol=1e-6, atol=1e-6)
+    torch.testing.assert_close(weights.grad, w_ref.grad, rtol=1e-6, atol=1e-6)
+
+    # ep_size == 1: must NEVER touch RecomputeScope route_sort slot even inside an active scope.
+    layer_ep1 = _StubLayer(ep_size=1, n_local=4)
+    ep1_experts = torch.tensor([[0, 1, 2, 3], [3, 2, 1, 0]], dtype=torch.long)
+    ep1_scope = RecomputeScope()
+    with ep1_scope:
+        layer_ep1._sort_tokens_for_grouped_mm(torch.randn(2, 8), ep1_experts, torch.randn(2, 4), recv_counts=None)
+    assert ep1_scope._slots == {}, "ep_size==1 must never populate route_sort replay slots"
 
 
 if __name__ == "__main__":

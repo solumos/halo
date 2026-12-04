@@ -86,5 +86,26 @@ def test_missing_counter_is_created_at_the_bias_width():
     assert torch.equal(router.balancing_biases, torch.zeros(5))
 
 
+@pytest.mark.parametrize("exclude_last_slot", (False, True))
+@pytest.mark.parametrize("bias_dtype", (torch.float32, torch.bfloat16))
+def test_multi_router_batched_and_mixed_dtype_updates_match_expected(exclude_last_slot, bias_dtype):
+    """Uniform fp32 routers take the _foreach_* path; bf16 routers (Zaya) take the safe fallback without raising."""
+    r0 = _Router(counts=[10, 0, 2, 4, 99] if exclude_last_slot else [10, 0, 2, 4])
+    r1 = _Router(counts=[1, 5, 5, 1, 99] if exclude_last_slot else [1, 5, 5, 1])
+    r0.balancing_biases = r0.balancing_biases.to(bias_dtype)
+    r1.balancing_biases = r1.balancing_biases.to(bias_dtype)
+    callback = BalancingBiasCallback(update_rate=1e-2, exclude_last_slot=exclude_last_slot)
+    _step(callback, _Model([r0, r1]))
+
+    assert r0.balancing_biases.dtype == bias_dtype and r1.balancing_biases.dtype == bias_dtype
+    assert r0.balancing_biases[0] < 0 < r0.balancing_biases[1]
+    assert r1.balancing_biases[1] < 0 < r1.balancing_biases[0]
+    if exclude_last_slot:
+        assert r0.balancing_biases[-1].item() == pytest.approx(-1e9, rel=1e-2)
+        assert r1.balancing_biases[-1].item() == pytest.approx(-1e9, rel=1e-2)
+    assert torch.equal(r0.expert_load_counter, torch.zeros_like(r0.expert_load_counter))
+    assert torch.equal(r1.expert_load_counter, torch.zeros_like(r1.expert_load_counter))
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

@@ -328,6 +328,41 @@ def _expert_load_counter(router) -> torch.Tensor:
     return counter
 
 
+def _apply_bias_updates(routers: list, update: torch.Tensor, *, exclude_last_slot: bool) -> None:
+    """Apply ``update`` ([num_routers, active_experts]) to each router's ``balancing_biases`` and zero each router's
+    ``expert_load_counter``. Batches through ``_foreach_*`` when every buffer shares plain-Tensor device and dtype,
+    falling back to per-router updates for mixed-dtype (e.g. bf16 Zaya) or mixed-device buffers."""
+    if len(routers) > 1 and all(
+        type(r.balancing_biases) is torch.Tensor
+        and r.balancing_biases.device == update.device
+        and r.balancing_biases.dtype == update.dtype
+        for r in routers
+    ):
+        updates = list(update.unbind(0))
+        if exclude_last_slot:
+            torch._foreach_add_([r.balancing_biases[:-1] for r in routers], updates)
+            torch._foreach_fill_([r.balancing_biases[-1:] for r in routers], _DISCARD_SLOT_BIAS)
+        else:
+            torch._foreach_add_([r.balancing_biases for r in routers], updates)
+    else:
+        # strict: a router list that changed under the callback would leave the tail on a frozen bias.
+        for router, upd in zip(routers, update, strict=True):
+            if exclude_last_slot:
+                router.balancing_biases[:-1].add_(upd.to(device=router.balancing_biases.device))
+                router.balancing_biases[-1] = _DISCARD_SLOT_BIAS
+            else:
+                router.balancing_biases.add_(upd.to(device=router.balancing_biases.device))
+
+    counters = [r.expert_load_counter for r in routers]
+    if len(counters) > 1 and all(
+        type(c) is torch.Tensor and c.device == counters[0].device and c.dtype == counters[0].dtype for c in counters
+    ):
+        torch._foreach_zero_(counters)
+    else:
+        for counter in counters:
+            counter.zero_()
+
+
 class BalancingBiasCallback(MoELoadMetricsBase):
     """DeepSeek-V3 bias update after every optimizer step: ``b_i <- b_i + update_rate * sign(mean - count_i)``. The
     bias adds to detached top-k scores, so gradients flow through the unbiased gate. ``expert_load_counter`` is a plain
@@ -399,7 +434,7 @@ class BalancingBiasCallback(MoELoadMetricsBase):
             )
         counters = torch.stack([_expert_load_counter(r).to(device) for r in routers], dim=0)
         # This rank's own counts, before the reduce: the run totals reduce once, when read.
-        self._count_step(state.global_step, counters.unbind(0))
+        self._count_step(state.global_step, counters)
         if get_global_world_size() > 1:
             dist.all_reduce(counters, op=dist.ReduceOp.SUM, group=self.reduce_group)
 
@@ -418,14 +453,7 @@ class BalancingBiasCallback(MoELoadMetricsBase):
         real_counts = counters[:, :-1] if self.exclude_last_slot else counters
         mean_real = real_counts.mean(dim=-1, keepdim=True)
         update = self.update_rate * torch.sign(mean_real - real_counts)
-        # strict: a router list that changed under the callback would leave the tail on a frozen bias.
-        for router, upd in zip(routers, update, strict=True):
-            if self.exclude_last_slot:
-                router.balancing_biases[:-1].add_(upd)
-                router.balancing_biases[-1] = _DISCARD_SLOT_BIAS
-            else:
-                router.balancing_biases.add_(upd)
-            router.expert_load_counter.zero_()
+        _apply_bias_updates(routers, update, exclude_last_slot=self.exclude_last_slot)
 
         if self._first_log:
             if is_global_main_process():
