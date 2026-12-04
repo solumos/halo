@@ -12,6 +12,8 @@ import torch
 import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
 
 from halo.env import env_pinned
+from halo.kernels import inkling2_attention
+from halo.kernels.inkling2_attention import FactorizedRelativeBias
 from halo.kernels.inkling2_glu import (
     fused_packed_softcapped_swiglu,
     fused_sigmoid_gate_mul,
@@ -538,6 +540,7 @@ def check_triton_attention_edge_cases_and_speed() -> None:
         (True, True, True, True, False),
         (True, False, True, False, True),
         (False, False, False, True, False),
+        (False, True, True, False, True),
     )
     for req_flags in partial_cases:
         q_p = q_bf.transpose(1, 2).detach().requires_grad_(req_flags[0])
@@ -616,6 +619,133 @@ def check_triton_attention_edge_cases_and_speed() -> None:
             f"-> {t_flex / t_triton:.2f}x"
         )
         assert t_triton < t_flex, f"Triton attention slower than FlexAttention at L={seq_len}, W={window}"
+
+    # 4. Factorized relative bias (L2-chunked GQA) parity across single- and multi-chunk paths + VRAM savings.
+    orig_budget = inkling2_attention._FACTORIZED_BIAS_BUDGET_BYTES
+    for batch_f, length_f, kv_f, window_f, proj_grad, budget_override in (
+        (1, 277, 2, None, False, orig_budget),
+        (2, 193, 3, 64, True, 1),  # forces b_chunk=1, kv_chunk=1 across 2 batches x 3 KV groups
+        (2, 193, 3, None, True, 2 * 2 * 193 * 96 * 4 * 2),  # forces b_chunk=2, kv_chunk=2 + tail kv_chunk=1
+        (1, 311, 3, 96, False, 1),  # forces kv_chunk=1 with packed docs + sliding window
+    ):
+        heads_f, dim_f, d_rel_f, ext_f = kv_f * 2, 128, 16, 96
+        layer.num_key_value_groups = heads_f // kv_f
+        q0 = torch.randn((batch_f, length_f, heads_f, dim_f), device=DEV, dtype=torch.float32, generator=gen)
+        k0 = torch.randn((batch_f, length_f, kv_f, dim_f), device=DEV, dtype=torch.float32, generator=gen)
+        v0 = torch.randn((batch_f, length_f, kv_f, dim_f), device=DEV, dtype=torch.float32, generator=gen)
+        r0 = torch.randn((batch_f, heads_f, length_f, d_rel_f), device=DEV, dtype=torch.float32, generator=gen)
+        p0 = torch.randn((d_rel_f, ext_f), device=DEV, dtype=torch.float32, generator=gen) * 0.25
+        s0 = torch.randn((batch_f, heads_f, length_f, 1), device=DEV, dtype=torch.float32, generator=gen)
+        dy0 = torch.randn((batch_f, length_f, heads_f, dim_f), device=DEV, dtype=torch.float32, generator=gen)
+        pos0 = (
+            torch.cat([torch.arange(113, device=DEV), torch.arange(length_f - 113, device=DEV)]).unsqueeze(0)
+            if batch_f == 1
+            else torch.arange(length_f, device=DEV).unsqueeze(0).expand(batch_f, -1).contiguous()
+        )
+        mask0 = None
+        if batch_f == 2:
+            mask0 = torch.ones((batch_f, length_f), device=DEV, dtype=torch.long)
+            mask0[1, :19] = 0
+
+        q_d = q0.transpose(1, 2).detach().requires_grad_(True)
+        k_d = k0.transpose(1, 2).detach().requires_grad_(True)
+        v_d = v0.transpose(1, 2).detach().requires_grad_(True)
+        r_d = r0.detach().requires_grad_(True)
+        p_d = p0.detach().requires_grad_(proj_grad)
+        s_d = s0.detach().requires_grad_(proj_grad)
+        out_d, _ = inkling2_relative_flex_attention(
+            layer,
+            q_d,
+            k_d,
+            v_d,
+            mask0,
+            scaling=dim_f**-0.5,
+            sliding_window=window_f,
+            position_bias=r_d @ p_d,
+            sinks=s_d,
+            position_ids=pos0,
+        )
+        out_d.backward(dy0)
+
+        q_f = q0.transpose(1, 2).detach().requires_grad_(True)
+        k_f = k0.transpose(1, 2).detach().requires_grad_(True)
+        v_f = v0.transpose(1, 2).detach().requires_grad_(True)
+        r_f = r0.detach().requires_grad_(True)
+        p_f = p0.detach().requires_grad_(proj_grad)
+        s_f = s0.detach().requires_grad_(proj_grad)
+        inkling2_attention._FACTORIZED_BIAS_BUDGET_BYTES = budget_override
+        try:
+            out_f, _ = inkling2_relative_flex_attention(
+                layer,
+                q_f,
+                k_f,
+                v_f,
+                mask0,
+                scaling=dim_f**-0.5,
+                sliding_window=window_f,
+                position_bias=FactorizedRelativeBias(r_f, p_f),
+                sinks=s_f,
+                position_ids=pos0,
+            )
+            out_f.backward(dy0)
+        finally:
+            inkling2_attention._FACTORIZED_BIAS_BUDGET_BYTES = orig_budget
+
+        torch.testing.assert_close(out_f, out_d, rtol=1e-4, atol=1e-4)
+        for name, got, ref in (
+            ("q", q_f.grad, q_d.grad),
+            ("k", k_f.grad, k_d.grad),
+            ("v", v_f.grad, v_d.grad),
+            ("rel", r_f.grad, r_d.grad),
+        ):
+            torch.testing.assert_close(got, ref, rtol=1e-4, atol=1e-4, msg=f"factorized grad_{name} mismatch")
+        if proj_grad:
+            torch.testing.assert_close(p_f.grad, p_d.grad, rtol=1e-4, atol=1e-4, msg="factorized grad_proj mismatch")
+            torch.testing.assert_close(s_f.grad, s_d.grad, rtol=1e-4, atol=1e-4, msg="factorized grad_sinks mismatch")
+        else:
+            assert p_f.grad is None and s_f.grad is None
+
+    # Peak VRAM & speed at Inkling-2-Small L=8192 full causal: factorized vs materialized.
+    layer.num_key_value_groups = 6
+    seq_f = 8192
+    q_s = torch.randn((1, seq_f, 48, 128), device=DEV, dtype=torch.bfloat16).transpose(1, 2).requires_grad_(True)
+    k_s = torch.randn((1, seq_f, 8, 128), device=DEV, dtype=torch.bfloat16).transpose(1, 2).requires_grad_(True)
+    v_s = torch.randn((1, seq_f, 8, 128), device=DEV, dtype=torch.bfloat16).transpose(1, 2).requires_grad_(True)
+    r_s = torch.randn((1, 48, seq_f, 16), device=DEV, dtype=torch.bfloat16, requires_grad=True)
+    p_s = torch.randn((16, 1024), device=DEV, dtype=torch.bfloat16)
+    s_s = torch.randn((1, 48, seq_f, 1), device=DEV, dtype=torch.bfloat16)
+    pos_s = torch.arange(seq_f, device=DEV).unsqueeze(0)
+    dy_s = torch.randn((1, seq_f, 48, 128), device=DEV, dtype=torch.bfloat16)
+
+    def run_dense():
+        out, _ = inkling2_relative_flex_attention(
+            layer, q_s, k_s, v_s, None, scaling=128**-0.5, position_bias=r_s @ p_s, sinks=s_s, position_ids=pos_s
+        )
+        out.backward(dy_s)
+        q_s.grad = k_s.grad = v_s.grad = r_s.grad = None
+
+    def run_factorized():
+        out, _ = inkling2_relative_flex_attention(
+            layer,
+            q_s,
+            k_s,
+            v_s,
+            None,
+            scaling=128**-0.5,
+            position_bias=FactorizedRelativeBias(r_s, p_s),
+            sinks=s_s,
+            position_ids=pos_s,
+        )
+        out.backward(dy_s)
+        q_s.grad = k_s.grad = v_s.grad = r_s.grad = None
+
+    t_dense, mem_dense = _time_and_peak(run_dense)
+    t_fac, mem_fac = _time_and_peak(run_factorized)
+    log(
+        f"  [Small L={seq_f} W=None] factorized {t_fac:.2f} ms ({mem_fac:.2f} GiB) vs "
+        f"dense {t_dense:.2f} ms ({mem_dense:.2f} GiB)"
+    )
+    assert mem_fac < mem_dense * 0.5, f"factorized peak {mem_fac:.2f} GiB should be <50% of dense {mem_dense:.2f} GiB"
 
 
 @gpu_test_main(exact_world_size=1, prefix="inkling2_relative_flex", partial_state=False)

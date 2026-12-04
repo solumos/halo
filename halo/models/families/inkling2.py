@@ -13,6 +13,7 @@ import torch.nn.functional as F
 import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
 import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop_modeling
 
+from halo.kernels.inkling2_attention import FactorizedRelativeBias, uses_fused_inkling2_attention
 from halo.kernels.inkling2_conv import (
     fused_dynamic_short_conv,
     fused_static_short_conv,
@@ -212,7 +213,17 @@ def _relative_position_bias_forward(upstream):
         # Emit contiguous [batch, num_heads, q_len, d_rel] directly from the norm kernel for 2D proj so neither fwd
         # nor bwd runs a separate transpose copy.
         if self.proj.ndim == 2:
-            return _apply_relative_norm_transposed(self.norm, relative_states, position_ids) @ self.proj
+            normed = _apply_relative_norm_transposed(self.norm, relative_states, position_ids)
+            if (
+                getattr(self, "emits_factorized_logits", False)
+                and normed.is_cuda
+                and self.proj.device == normed.device
+                and normed.dtype == self.proj.dtype
+                and not hasattr(self.proj, "_local_tensor")
+                and uses_fused_inkling2_attention()
+            ):
+                return FactorizedRelativeBias(normed, self.proj)
+            return normed @ self.proj
         relative_states = self.norm(relative_states, position_ids)
         return (relative_states @ self.proj).transpose(1, 2)
 
@@ -228,9 +239,9 @@ def _decoder_layer_forward(upstream):
     @functools.wraps(upstream)
     def forward(self, *args, **kwargs):
         attention = self.self_attn
-        attention.relative_position_bias.emits_compact_logits = (
-            attention.config._attn_implementation == INKLING2_RELATIVE_FLEX
-        )
+        is_relative_flex = attention.config._attn_implementation == INKLING2_RELATIVE_FLEX
+        attention.relative_position_bias.emits_compact_logits = is_relative_flex
+        attention.relative_position_bias.emits_factorized_logits = is_relative_flex
         positions = kwargs.get("position_ids") if kwargs.get("cache") is None else None
         convolutions = (
             attention.k_proj.sconv,

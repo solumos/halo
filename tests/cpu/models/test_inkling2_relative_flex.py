@@ -13,7 +13,11 @@ import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
 from torch.nn.attention import flex_attention as flex_attention_module
 from torch.nn.attention.flex_attention import create_block_mask, create_mask, flex_attention
 
-from halo.kernels.inkling2_attention import resolve_kv_q_end, supports_fused_inkling2_attention
+from halo.kernels.inkling2_attention import (
+    resolve_kv_q_end,
+    resolve_kv_q_full_end,
+    supports_fused_inkling2_attention,
+)
 from halo.model_loading.parallel import whole_model
 from halo.models.attention import inkling2_relative_flex as kernel
 from halo.models.attention import selection
@@ -195,11 +199,33 @@ def test_triton_kv_q_end_bounds_every_reachable_query(case, block_n):
                 assert first[b, q_end - 1].item() <= k1 - 1
 
 
+@pytest.mark.parametrize("block_n", [32, 64])
+@pytest.mark.parametrize("case", list(_MASK_CASES))
+def test_triton_kv_q_full_end_guarantees_full_block_reach(case, block_n):
+    position_ids, _, window, batch = _MASK_CASES[case]
+    first = kernel._first_keys(position_ids, window, batch, _MASK_LENGTH)
+    kv_q_end = resolve_kv_q_end(first, block_n)
+    kv_q_full_end = resolve_kv_q_full_end(first, block_n)
+    assert kv_q_full_end.shape == kv_q_end.shape
+    num_blocks = kv_q_full_end.shape[1]
+    for b in range(batch):
+        for blk in range(num_blocks):
+            k0 = blk * block_n
+            q_full_end = int(kv_q_full_end[b, blk].item())
+            assert q_full_end <= int(kv_q_end[b, blk].item())
+            if q_full_end > 0:
+                assert (first[b, :q_full_end] <= k0).all(), f"query before q_full_end misses k0={k0}"
+            if q_full_end < _MASK_LENGTH:
+                assert first[b, q_full_end].item() > k0, f"q_full_end not tight at block {blk}"
+
+
 def test_triton_attention_schedule_caches_and_guard_rejects_cpu(monkeypatch):
     position_ids = _packed_positions()
-    first, valid, kv_q_end = kernel._triton_attention_schedule(position_ids, None, 16, 1, sum(DOCUMENTS), 64)
+    first, valid, kv_q_end, kv_q_full_end = kernel._triton_attention_schedule(
+        position_ids, None, 16, 1, sum(DOCUMENTS), 64
+    )
     again = kernel._triton_attention_schedule(position_ids, None, 16, 1, sum(DOCUMENTS), 64)
-    assert again[0] is first and again[1] is valid and again[2] is kv_q_end
+    assert again[0] is first and again[1] is valid and again[2] is kv_q_end and again[3] is kv_q_full_end
     mask = torch.ones(1, sum(DOCUMENTS), dtype=torch.long)
     masked = kernel._triton_attention_schedule(position_ids, mask, 16, 1, sum(DOCUMENTS), 64)
     assert masked[1] is not None and masked[1].dtype == torch.int8
