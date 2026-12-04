@@ -50,6 +50,10 @@ class DeviceStepSkipMixin:
             else:
                 self.state[p] = before
 
+    def load_state_dict(self, state_dict) -> None:
+        super().load_state_dict(state_dict)
+        self._initialized_state_params = 0
+
     def _take_step_skip(self, param_groups: list[dict]) -> Tensor | None:
         """A flagged step first records the state of ``param_groups``' parameters for :meth:`settle_step`."""
         flag, self._armed_skip = self._armed_skip, None

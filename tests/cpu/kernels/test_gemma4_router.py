@@ -1,4 +1,4 @@
-"""CPU tests for :func:`apply_gemma4_patches` router patch and env-flag guard."""
+"""CPU tests for :func:`apply_gemma4_patches` router/decoder-layer patches and env-flag guards."""
 
 from __future__ import annotations
 
@@ -6,15 +6,33 @@ import pytest
 import torch
 from transformers.models.gemma4 import modeling_gemma4
 
-from halo.models.families.gemma4 import UPSTREAM_ROUTER_FORWARD, apply_gemma4_patches, fused_gemma4_router_enabled
+from halo.kernels.gemma4_norms import (
+    fused_gemma4_layer_enabled,
+    supports_fused_residual_add_scale,
+    supports_triple_rmsnorm,
+)
+from halo.models.families.gemma4 import (
+    UPSTREAM_ROUTER_FORWARD,
+    apply_gemma4_patches,
+    fused_gemma4_router_enabled,
+)
 
 
 @pytest.mark.cpu
-def test_fused_gemma4_router_env_toggle(monkeypatch):
+def test_fused_gemma4_env_toggles_and_cpu_guards(monkeypatch):
     monkeypatch.delenv("HALO_FUSED_GEMMA4_ROUTER", raising=False)
+    monkeypatch.delenv("HALO_FUSED_GEMMA4_LAYER", raising=False)
     assert fused_gemma4_router_enabled()
+    assert fused_gemma4_layer_enabled()
+    x = torch.randn(4, 64)
+    w = torch.ones(64)
+    s = torch.ones(1)
+    assert not supports_triple_rmsnorm(x, w, w, w)
+    assert not supports_fused_residual_add_scale(x, x, s)
     monkeypatch.setenv("HALO_FUSED_GEMMA4_ROUTER", "0")
+    monkeypatch.setenv("HALO_FUSED_GEMMA4_LAYER", "0")
     assert not fused_gemma4_router_enabled()
+    assert not fused_gemma4_layer_enabled()
 
 
 @pytest.mark.cpu

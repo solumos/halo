@@ -823,6 +823,15 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
             torch.autograd.graph.increment_version(fused_params)
         return loss
 
+    def settle_step(self, *, skipped: bool) -> None:
+        super().settle_step(skipped=skipped)
+        if skipped:
+            self._param_cache.clear()
+
+    def load_state_dict(self, state_dict: dict[str, Any]) -> None:
+        super().load_state_dict(state_dict)
+        self._param_cache.clear()
+
 
 def adamw_bf16_optimizer_from_args(model: torch.nn.Module, args: Any, decay_parameters: Sequence[str]):
     # Two groups even when one is empty, as the count defines the index space of a saved state dict.

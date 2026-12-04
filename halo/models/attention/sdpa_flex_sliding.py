@@ -379,6 +379,50 @@ def _sliding_probe_tensors(
     return zero, q_idx, kv_idx, expected
 
 
+def _strip_verified_padding_submask(mask_function, verified_padding_mask: torch.Tensor | None):
+    """When ``mask_function`` is transformers' ``and_masks`` combining pure causal/sliding submasks with a
+    ``padding_mask_function`` over ``verified_padding_mask`` (already verified all-True), return a pure CPU-runnable
+    composite of the remaining submasks so the boundary probe needs no second GPU->CPU sync."""
+    if verified_padding_mask is None or getattr(mask_function, "__module__", "") != "transformers.masking_utils":
+        return None
+    closure = getattr(mask_function, "__closure__", None)
+    if not closure or len(closure) != 1:
+        return None
+    try:
+        submasks = closure[0].cell_contents
+    except ValueError:
+        return None
+    if not isinstance(submasks, tuple) or not submasks or not all(callable(fn) for fn in submasks):
+        return None
+    pure_subs = []
+    removed_pad = False
+    for sub in submasks:
+        sub_tensors = _captured_tensors(sub)
+        if not sub_tensors:
+            pure_subs.append(sub)
+        elif (
+            len(sub_tensors) == 1
+            and sub_tensors[0][1] is verified_padding_mask
+            and getattr(sub_tensors[0][0], "__module__", "") == "transformers.masking_utils"
+            and getattr(sub_tensors[0][0], "__qualname__", "").startswith("padding_mask_function.")
+        ):
+            removed_pad = True
+        else:
+            return None
+    if not (removed_pad and pure_subs):
+        return None
+    if len(pure_subs) == 1:
+        return pure_subs[0]
+
+    def combined(b, h, q_idx, kv_idx):
+        res = pure_subs[0](b, h, q_idx, kv_idx)
+        for fn in pure_subs[1:]:
+            res = res & fn(b, h, q_idx, kv_idx)
+        return res
+
+    return combined
+
+
 def _is_exact_sliding_causal_fn(mask_function, seq: int, window: int, device: torch.device) -> bool:
     """Verify via cached boundary probes that ``mask_function`` evaluates ``(kv <= q) & (q - kv < window)``."""
     if seq <= 1 or window < 1:
@@ -439,8 +483,13 @@ def flex_sliding_mask(batch_size: int, q_length: int, kv_length: int, **kwargs) 
             pure_or_unpadded, has_tensors = _is_pure_or_unpadded_mask_fn(
                 mask_function, batch_size, kv_length, mask_device, verified_padding_mask=verified_pad
             )
-            probe_device = mask_device if has_tensors else torch.device("cpu")
-            if pure_or_unpadded and _is_exact_sliding_causal_fn(mask_function, q_length, window, probe_device):
+            probe_fn = _strip_verified_padding_submask(mask_function, verified_pad) if has_tensors else None
+            if probe_fn is not None:
+                probe_device = torch.device("cpu")
+            else:
+                probe_fn = mask_function
+                probe_device = mask_device if has_tensors else torch.device("cpu")
+            if pure_or_unpadded and _is_exact_sliding_causal_fn(probe_fn, q_length, window, probe_device):
                 if q_length <= window:
                     return None
                 if q_length > _TILE:
@@ -723,6 +772,16 @@ def _hopper_fa3_func():
         return None
 
 
+@functools.cache
+def _blackwell_fa4_func():
+    if not is_blackwell_gpu():
+        return None
+    try:
+        return flash_kernel("flash_attention_4", varlen=False)
+    except ImportError:
+        return None
+
+
 def _flash_sliding_attention(
     query: torch.Tensor,
     key: torch.Tensor,
@@ -731,14 +790,15 @@ def _flash_sliding_attention(
     window: int | None,
 ) -> torch.Tensor:
     """Native FlashAttention for pure-causal sliding-window layers (``D <= 256``): Hopper FA3 (with ``window_size``
-    when ``seq > window`` or large unwindowed batches) and PyTorch flash SDPA with ``enable_gqa`` for short unwindowed
-    rows across Hopper and Blackwell."""
+    when ``seq > window`` or large unwindowed batches), Blackwell FA4 for large unwindowed ``seq <= window`` batches
+    (FA4's SM100 D=256 kernel supports windowless causal attention), and PyTorch flash SDPA with ``enable_gqa`` for
+    short single-row calls across Hopper and Blackwell."""
     query, key, value = to_autocast_dtype(query, key, value)
+    n_tokens = query.shape[0] * query.shape[-2]
     fa3_func = _hopper_fa3_func()
-    use_fa3 = fa3_func is not None and (
-        window is not None or query.shape[0] * query.shape[-2] >= _FA3_UNWINDOWED_MIN_TOKENS
-    )
-    if use_fa3:
+    fa4_func = _blackwell_fa4_func() if window is None and n_tokens >= _FA3_UNWINDOWED_MIN_TOKENS else None
+    use_fa3 = fa3_func is not None and (window is not None or n_tokens >= _FA3_UNWINDOWED_MIN_TOKENS)
+    if use_fa3 or fa4_func is not None:
         q = query.transpose(1, 2)
         k = key.transpose(1, 2)
         v = value.transpose(1, 2)
@@ -748,9 +808,12 @@ def _flash_sliding_attention(
             k = k.contiguous()
         if v.stride(-1) != 1:
             v = v.contiguous()
-        window_size = (window - 1, 0) if window is not None else (-1, -1)
         with torch.autocast(query.device.type, enabled=False):
-            out = fa3_func(q, k, v, softmax_scale=scale, causal=True, window_size=window_size)
+            if use_fa3:
+                window_size = (window - 1, 0) if window is not None else (-1, -1)
+                out = fa3_func(q, k, v, softmax_scale=scale, causal=True, window_size=window_size)
+            else:
+                out = fa4_func(q, k, v, softmax_scale=scale, causal=True, window_size=(None, None))
         return out[0] if isinstance(out, tuple) else out
 
     enable_gqa = query.shape[1] != key.shape[1]
@@ -978,6 +1041,25 @@ def warm_flex_sliding_kernels(
                 out = _block_sparse_attention(q, k, v, shared_mask, call.scaling)
                 if records_grad:
                     out.sum().backward()
+            if (
+                sliding_flash_attn_enabled()
+                and _blackwell_fa4_func() is not None
+                and call.head_dim == call.v_head_dim
+                and dtype in (torch.bfloat16, torch.float16)
+            ):
+                fa4_seq = min(call.window, _FA3_UNWINDOWED_MIN_TOKENS)
+                fa4_batch = max(1, (_FA3_UNWINDOWED_MIN_TOKENS + fa4_seq - 1) // fa4_seq)
+                q = torch.zeros(
+                    (fa4_batch, call.heads, fa4_seq, call.head_dim), device=device, dtype=dtype, requires_grad=True
+                )
+                k = torch.zeros(
+                    (fa4_batch, call.kv_heads, fa4_seq, call.head_dim), device=device, dtype=dtype, requires_grad=True
+                )
+                v = torch.zeros(
+                    (fa4_batch, call.kv_heads, fa4_seq, call.v_head_dim), device=device, dtype=dtype, requires_grad=True
+                )
+                scale = call.head_dim**-0.5 if call.scaling is None else call.scaling
+                _flash_sliding_attention(q, k, v, scale, None).sum().backward()
     _warmed_deterministic = torch.are_deterministic_algorithms_enabled()
     logger.info(
         f"Compiled the {SDPA_FLEX_SLIDING} FlexAttention kernels of {len(calls)} call(s) (training and forward-only)"

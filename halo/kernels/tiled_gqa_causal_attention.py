@@ -11,6 +11,7 @@ import triton
 import triton.language as tl
 from torch.autograd.function import once_differentiable
 
+from halo.env import env_flag
 from halo.kernels.fp32_matmul import bmm_fp32, to_autocast_dtype, wide_dtype
 
 # 128M fp32 scores (512 MiB transient, freed per tile) halves tile count and K/V re-reads at 16k-32k while keeping
@@ -18,11 +19,16 @@ from halo.kernels.fp32_matmul import bmm_fp32, to_autocast_dtype, wide_dtype
 TILE_SCORE_ELEMENTS = 1 << 27
 _MIN_TILE_Q = 128
 _MAX_TILE_Q = 1024
-_FWD_BLOCK_K = 1024
-_BWD_BLOCK_K = 512
+_FWD_BLOCK_K = 4096
+_FWD_SINGLE_PASS_MAX_K = 16384
+_BWD_BLOCK_K = 2048
 _DELTA_BLOCK_D = 512
 _FULL_SOFTMAX_MAX_K = 4096
 _NUM_WARPS = 8
+
+
+def tiled_wide_bf16_dp_enabled() -> bool:
+    return env_flag("HALO_TILED_WIDE_BF16_DP", True)
 
 
 class _QueryTile(NamedTuple):
@@ -54,6 +60,55 @@ def _plan_query_tiles(batch: int, heads: int, seq: int) -> list[_QueryTile]:
         for b_start in range(0, batch, b_chunk):
             tiles.append(_QueryTile(b_start, min(b_start + b_chunk, batch), q_start, q_end))
     return tiles
+
+
+@triton.jit(do_not_specialize=["n_rows", "heads", "q_tile", "k_len", "q_start", "b_start", "seq_len", "scale"])
+def _causal_softmax_fwd_single_pass_kernel(
+    scores_ptr,
+    probs_ptr,
+    lse_ptr,
+    doc_ids_ptr,
+    n_rows,
+    heads,
+    q_tile,
+    k_len,
+    q_start,
+    b_start,
+    seq_len,
+    scale,
+    HAS_DOC_IDS: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    """Register-resident single-pass causal softmax writing ``probs`` and ``lse`` without re-reading ``scores``."""
+    row = tl.program_id(0).to(tl.int64)
+    if row >= n_rows:
+        return
+
+    q_local = row % q_tile
+    q_pos = q_start + q_local
+    bh = row // q_tile
+    b_local = bh // heads
+    h_local = bh % heads
+    row_offset = row * k_len
+
+    ks = tl.arange(0, BLOCK_K)
+    in_bounds = ks < k_len
+    valid = ks <= q_pos
+    if HAS_DOC_IDS:
+        doc_row_offset = (b_start + b_local) * seq_len
+        q_doc = tl.load(doc_ids_ptr + doc_row_offset + q_pos)
+        k_doc = tl.load(doc_ids_ptr + doc_row_offset + ks, mask=in_bounds, other=-1)
+        valid = valid & (k_doc == q_doc)
+
+    s = tl.load(scores_ptr + row_offset + ks, mask=valid, other=-float("inf"), eviction_policy="evict_first") * scale
+    s = tl.where(valid, s, -float("inf"))
+    m_i = tl.max(s, axis=0)
+    e = tl.where(valid, tl.exp(s - m_i), 0.0)
+    d_i = tl.sum(e, axis=0)
+    lse = m_i + tl.log(d_i)
+    lse_idx = ((b_start + b_local) * heads + h_local) * seq_len + q_pos
+    tl.store(lse_ptr + lse_idx, lse)
+    tl.store(probs_ptr + row_offset + ks, e / d_i, mask=in_bounds, eviction_policy="evict_first")
 
 
 @triton.jit(do_not_specialize=["n_rows", "heads", "q_tile", "k_len", "q_start", "b_start", "seq_len", "scale"])
@@ -100,7 +155,10 @@ def _causal_softmax_fwd_kernel(
             if HAS_DOC_IDS:
                 k_doc = tl.load(doc_ids_ptr + doc_row_offset + ks, mask=ks < k_len, other=-1)
                 valid = valid & (k_doc == q_doc)
-            s = tl.load(scores_ptr + row_offset + ks, mask=valid, other=-float("inf")) * scale
+            s = (
+                tl.load(scores_ptr + row_offset + ks, mask=valid, other=-float("inf"), eviction_policy="evict_first")
+                * scale
+            )
             s = tl.where(valid, s, -float("inf"))
             block_max = tl.max(s, axis=0)
             new_max = tl.maximum(m_i, block_max)
@@ -123,11 +181,11 @@ def _causal_softmax_fwd_kernel(
             if HAS_DOC_IDS:
                 k_doc = tl.load(doc_ids_ptr + doc_row_offset + ks, mask=in_bounds, other=-1)
                 valid = valid & (k_doc == q_doc)
-            s = tl.load(scores_ptr + row_offset + ks, mask=valid, other=0.0) * scale
+            s = tl.load(scores_ptr + row_offset + ks, mask=valid, other=0.0, eviction_policy="evict_first") * scale
             p = tl.where(valid, tl.exp(s - lse), 0.0)
-            tl.store(probs_ptr + row_offset + ks, p, mask=in_bounds)
+            tl.store(probs_ptr + row_offset + ks, p, mask=in_bounds, eviction_policy="evict_first")
         else:
-            tl.store(probs_ptr + row_offset + ks, 0.0, mask=in_bounds)
+            tl.store(probs_ptr + row_offset + ks, 0.0, mask=in_bounds, eviction_policy="evict_first")
 
 
 @triton.jit(do_not_specialize=["n_rows", "heads", "q_tile", "k_len", "q_start", "b_start", "seq_len", "scale"])
@@ -164,9 +222,9 @@ def _causal_softmax_bwd_kernel(
     q_pos = q_start + q_local
     if k_start > q_pos:
         if HAS_PROBS:
-            tl.store(probs_ptr + offsets, 0.0, mask=in_bounds)
+            tl.store(probs_ptr + offsets, 0.0, mask=in_bounds, eviction_policy="evict_first")
         if HAS_D_SCORES:
-            tl.store(d_scores_ptr + offsets, 0.0, mask=in_bounds)
+            tl.store(d_scores_ptr + offsets, 0.0, mask=in_bounds, eviction_policy="evict_first")
         return
 
     bh = row // q_tile
@@ -182,15 +240,20 @@ def _causal_softmax_bwd_kernel(
 
     lse_idx = ((b_start + b_local) * heads + h_local) * seq_len + q_pos
     lse = tl.load(lse_ptr + lse_idx)
-    scores = tl.load(scores_ptr + offsets, mask=valid, other=0.0)
+    scores = tl.load(scores_ptr + offsets, mask=valid, other=0.0, eviction_policy="evict_first")
     probs = tl.where(valid, tl.exp(scores * scale - lse), 0.0)
 
     if HAS_PROBS:
-        tl.store(probs_ptr + offsets, probs, mask=in_bounds)
+        tl.store(probs_ptr + offsets, probs, mask=in_bounds, eviction_policy="evict_first")
     if HAS_D_SCORES:
-        upstream = tl.load(upstream_ptr + offsets, mask=valid, other=0.0)
+        upstream = tl.load(upstream_ptr + offsets, mask=valid, other=0.0, eviction_policy="evict_first").to(tl.float32)
         delta = tl.load(delta_ptr + lse_idx)
-        tl.store(d_scores_ptr + offsets, probs * (upstream - delta) * scale, mask=in_bounds)
+        tl.store(
+            d_scores_ptr + offsets,
+            probs * (upstream - delta) * scale,
+            mask=in_bounds,
+            eviction_policy="evict_first",
+        )
 
 
 @triton.jit(do_not_specialize=["n_rows", "seq_len", "heads", "head_dim"])
@@ -383,6 +446,27 @@ def _softmax_fwd_tile(
     if scores.is_cuda and scores.dtype == torch.float32:
         probs = torch.empty(scores.shape, dtype=out_dtype, device=scores.device)
         n_rows = b_size * heads * q_tile
+        if k_len <= _FWD_SINGLE_PASS_MAX_K:
+            block_k = max(128, triton.next_power_of_2(k_len))
+            num_warps = 16 if block_k >= 4096 else _NUM_WARPS
+            _causal_softmax_fwd_single_pass_kernel[(n_rows,)](
+                scores,
+                probs,
+                lse,
+                doc_ids,
+                n_rows,
+                heads,
+                q_tile,
+                k_len,
+                tile.q_start,
+                tile.b_start,
+                seq,
+                scale,
+                HAS_DOC_IDS=doc_ids is not None,
+                BLOCK_K=block_k,
+                num_warps=num_warps,
+            )
+            return probs
         _causal_softmax_fwd_kernel[(n_rows,)](
             scores,
             probs,
@@ -567,7 +651,13 @@ class _TiledGQACausalAttention(torch.autograd.Function):
                 )
 
                 scores = bmm_fp32(q_flat, k_flat.transpose(1, 2))
-                upstream = bmm_fp32(g_flat, v_flat.transpose(1, 2)) if needs_scores_grad else None
+                if needs_scores_grad:
+                    if q_c.is_cuda and tiled_wide_bf16_dp_enabled():
+                        upstream = torch.bmm(g_flat, v_flat.transpose(1, 2))
+                    else:
+                        upstream = bmm_fp32(g_flat, v_flat.transpose(1, 2))
+                else:
+                    upstream = None
                 probs, d_scores = _softmax_bwd_tile(
                     scores,
                     upstream,
@@ -636,11 +726,14 @@ def warm_tiled_gqa_causal_kernels(*, dtype: torch.dtype, device: torch.device | 
     docs = torch.zeros((1, side), dtype=torch.int32, device=device)
     sample = torch.zeros((1, side, 1, _DELTA_BLOCK_D), dtype=dtype, device=device)
     compute_attention_delta(sample, sample, wide_dtype(dtype))
+    upstream_probe = torch.zeros(
+        (1, side, side), dtype=dtype if tiled_wide_bf16_dp_enabled() else torch.float32, device=device
+    )
     tile = _QueryTile(0, 1, 0, side)
     for doc_ids in (None, docs):
         _softmax_fwd_tile(scores, lse, doc_ids, tile, 1, side, 1.0, dtype)
-        _softmax_bwd_tile(scores, scores, lse, lse, doc_ids, tile, 1, side, 1.0, True, dtype)
-        _softmax_bwd_tile(scores, scores, lse, lse, doc_ids, tile, 1, side, 1.0, False, dtype)
+        _softmax_bwd_tile(scores, upstream_probe, lse, lse, doc_ids, tile, 1, side, 1.0, True, dtype)
+        _softmax_bwd_tile(scores, upstream_probe, lse, lse, doc_ids, tile, 1, side, 1.0, False, dtype)
         _softmax_bwd_tile(scores, None, lse, None, doc_ids, tile, 1, side, 1.0, True, dtype)
     for k_side in (1024, 2048, 4096):
         s_probe = torch.zeros((1, 2, k_side), dtype=torch.float32, device=device, requires_grad=True)

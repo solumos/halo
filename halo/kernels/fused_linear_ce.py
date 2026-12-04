@@ -17,10 +17,10 @@ from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 # 3,072 rows x 262,144 vocab is 1.5 GiB in bf16: stays within the existing fp32+bf16 d_weight memory envelope while
 # cutting multi-chunk d_weight_fp32 and lm_head.weight streaming passes by 33%.
 DEFAULT_FLCE_CHUNK_ROWS = 3072
-# Up to 4,096 rows (2 GiB in bf16 at 262k vocab) avoids allocating the 2.95 GB fp32 grad_weight accumulator when a
-# default-chunk call fits in one chunk (lower peak memory and faster than 2 chunks + fp32 accumulation).
-_SINGLE_CHUNK_MAX_ROWS = 4096
-_SINGLE_CHUNK_LOGITS_BUDGET_BYTES = 2 * 2**30
+# Up to 5,632 rows (2.8 GiB in bf16 at 262k vocab) avoids allocating the 2.95 GB fp32 grad_weight accumulator when a
+# default-chunk call fits in one chunk (lower peak memory than 2 chunks + fp32 accum and cuts 16 GB of HBM traffic).
+_SINGLE_CHUNK_MAX_ROWS = 5632
+_SINGLE_CHUNK_LOGITS_BUDGET_BYTES = int(2.8 * 2**30)
 # Below this row count on CUDA, projecting all rows and masking ignored targets inside the CE kernel avoids the
 # full-stream torch.nonzero GPU->CPU synchronization at the end of forward.
 _NO_COMPACT_MAX_ROWS = 2048
@@ -58,6 +58,7 @@ def _chunk_ce_fwd_bwd_kernel(
     targets_ptr,
     loss_ptr,
     correct_ptr,
+    grad_scale_ptr,
     n_rows,
     vocab_size,
     stride_row,
@@ -66,6 +67,7 @@ def _chunk_ce_fwd_bwd_kernel(
     ignore_index,
     HAS_SOFTCAP: tl.constexpr,
     RETURN_ACC: tl.constexpr,
+    APPLY_GRAD_SCALE: tl.constexpr,
     BLOCK_V: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
@@ -116,6 +118,7 @@ def _chunk_ce_fwd_bwd_kernel(
     if RETURN_ACC:
         tl.store(correct_ptr + row, (best_idx == target).to(tl.int32))
 
+    grad_scale = tl.load(grad_scale_ptr).to(tl.float32) if APPLY_GRAD_SCALE else 1.0
     for col_start in range(0, vocab_size, BLOCK_V):
         cols = col_start + tl.arange(0, BLOCK_V)
         mask = cols < vocab_size
@@ -129,6 +132,8 @@ def _chunk_ce_fwd_bwd_kernel(
         else:
             prob = tl.exp(x_raw - lse)
             grad = prob - tl.where(cols == target, 1.0, 0.0)
+        if APPLY_GRAD_SCALE:
+            grad = grad * grad_scale
         tl.store(logits_ptr + row_offset + cols, grad, mask=mask, eviction_policy="evict_first")
 
 
@@ -198,19 +203,23 @@ def _chunk_ce_fwd_bwd_cuda(
     softcap: float | None,
     ignore_index: int,
     return_accuracy: bool,
+    grad_scale: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
-    """Overwrite ``logits`` in place with unscaled ``d_logits``; return per-row fp32 losses and match counts."""
+    """Overwrite ``logits`` in place with ``d_logits`` (scaled by ``grad_scale`` when given); return per-row fp32
+    losses and match counts."""
     n_rows, vocab_size = logits.shape
     losses = torch.empty(n_rows, dtype=torch.float32, device=logits.device)
     correct = torch.empty(n_rows, dtype=torch.int32, device=logits.device) if return_accuracy else losses
     has_softcap = softcap is not None
     cap = float(softcap) if has_softcap else 0.0
     inv_cap = (1.0 / cap) if has_softcap else 0.0
+    apply_scale = grad_scale is not None
     _chunk_ce_fwd_bwd_kernel[(n_rows,)](
         logits,
         targets,
         losses,
         correct,
+        grad_scale if apply_scale else losses,
         n_rows,
         vocab_size,
         logits.stride(0),
@@ -219,6 +228,7 @@ def _chunk_ce_fwd_bwd_cuda(
         ignore_index,
         HAS_SOFTCAP=has_softcap,
         RETURN_ACC=return_accuracy,
+        APPLY_GRAD_SCALE=apply_scale,
         BLOCK_V=_BLOCK_V,
         num_warps=_NUM_WARPS,
     )
@@ -232,6 +242,7 @@ def _chunk_ce_fwd_bwd_torch(
     softcap: float | None,
     ignore_index: int,
     return_accuracy: bool,
+    grad_scale: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Pure-torch equivalent of :func:`_chunk_ce_fwd_bwd_cuda` for CPU execution and unit tests."""
     raw = logits.float()
@@ -253,6 +264,8 @@ def _chunk_ce_fwd_bwd_torch(
     if t is not None:
         probs.mul_(1.0 - t * t)
     probs.mul_(valid.unsqueeze(-1).to(probs.dtype))
+    if grad_scale is not None:
+        probs.mul_(grad_scale.to(probs.dtype))
     logits.copy_(probs.to(logits.dtype))
     return losses, correct
 
@@ -334,6 +347,7 @@ class _CoarseChunkFusedLinearCE(torch.autograd.Function):
         )
         num_chunks = (n_active + effective_chunk - 1) // effective_chunk
         use_fp32_wgrad = needs_weight and (num_chunks > 1 or weight.dtype == torch.float16)
+        fold_inv_denom = hidden.is_cuda and not use_fp32_wgrad and hidden.dtype == torch.bfloat16
 
         d_active = (
             torch.empty((n_active, hidden_dim), dtype=hidden.dtype, device=hidden.device) if needs_hidden else None
@@ -353,7 +367,7 @@ class _CoarseChunkFusedLinearCE(torch.autograd.Function):
             h_chunk = active_hidden[start:end]
             t_chunk = active_targets[start:end]
 
-            # ``logits`` is overwritten in place with unscaled d_logits by ``chunk_fn``.
+            # ``logits`` is overwritten in place with d_logits by ``chunk_fn``.
             logits = logits_buf[: end - start]
             torch.mm(h_chunk, weight_t, out=logits)
             chunk_losses, chunk_correct = chunk_fn(
@@ -362,6 +376,7 @@ class _CoarseChunkFusedLinearCE(torch.autograd.Function):
                 softcap=softcap,
                 ignore_index=ignore_index,
                 return_accuracy=return_accuracy,
+                grad_scale=inv_denom if fold_inv_denom else None,
             )
             loss_sum.add_(chunk_losses.sum())
             if correct_sum is not None and chunk_correct is not None:
@@ -391,9 +406,9 @@ class _CoarseChunkFusedLinearCE(torch.autograd.Function):
         else:
             token_accuracy = correct_sum.to(torch.float32) / float(n_valid_for_denom)
 
-        scale_dtype = inv_denom.to(hidden.dtype)
         if d_active is not None:
-            d_active.mul_(scale_dtype)
+            if not fold_inv_denom:
+                d_active.mul_(inv_denom.to(hidden.dtype))
             if all_valid:
                 d_hidden: torch.Tensor | None = d_active
             else:
@@ -407,7 +422,8 @@ class _CoarseChunkFusedLinearCE(torch.autograd.Function):
             d_weight: torch.Tensor | None = _scale_cast_fp32(d_weight_fp32, inv_denom, weight.dtype)
             del d_weight_fp32
         elif d_weight_direct is not None:
-            d_weight_direct.mul_(inv_denom.to(weight.dtype))
+            if not fold_inv_denom:
+                d_weight_direct.mul_(inv_denom.to(weight.dtype))
             d_weight = d_weight_direct
         else:
             d_weight = None
