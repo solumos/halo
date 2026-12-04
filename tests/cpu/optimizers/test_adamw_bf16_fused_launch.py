@@ -598,8 +598,9 @@ def test_fused_fp32_kernel_matches_eager_step_interpreted():
     assert probe_findings(_FP32_PROBE, _FP32_MARKER) == []
 
 
+@pytest.mark.parametrize("has_weight_decay", [False, True], ids=["wd0", "wd"])
 @pytest.mark.parametrize("target", [GPUTarget("cuda", 90, 32), GPUTarget("cuda", 100, 32)], ids=["sm90", "sm100"])
-def test_compiled_fp32_kernel_vectorizes_without_spills(target):
+def test_compiled_fp32_kernel_vectorizes_without_spills(target, has_weight_decay):
     """Aligned fp32 AdamW compiles to 128-bit v4 global accesses with zero local-memory register spills."""
     specialization = _specialization([(True, True, True, True, True)])
     signature = {
@@ -613,7 +614,15 @@ def test_compiled_fp32_kernel_vectorizes_without_spills(target):
         "grad_scale_ptr": "*fp32",
         "skip_ptr": "*i1",
         **dict.fromkeys(
-            ("HAS_GRAD_SCALE", "HAS_SKIP", *specialization, "TABLE_SIZE", "BLOCKS_PER_PROGRAM", "BLOCK_SIZE"),
+            (
+                "HAS_GRAD_SCALE",
+                "HAS_SKIP",
+                "HAS_WEIGHT_DECAY",
+                *specialization,
+                "TABLE_SIZE",
+                "BLOCKS_PER_PROGRAM",
+                "BLOCK_SIZE",
+            ),
             "constexpr",
         ),
     }
@@ -624,6 +633,7 @@ def test_compiled_fp32_kernel_vectorizes_without_spills(target):
         {
             "HAS_GRAD_SCALE": True,
             "HAS_SKIP": True,
+            "HAS_WEIGHT_DECAY": has_weight_decay,
             "TABLE_SIZE": _MAX_TENSORS_PER_LAUNCH,
             "BLOCKS_PER_PROGRAM": _BLOCKS_PER_PROGRAM,
             "BLOCK_SIZE": SR_BLOCK_SIZE,

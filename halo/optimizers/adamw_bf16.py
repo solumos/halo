@@ -223,6 +223,7 @@ def _adam_fp32_block(
     one_minus_beta2,
     grad_scale,
     HAS_GRAD_SCALE: tl.constexpr,
+    HAS_WEIGHT_DECAY: tl.constexpr,
     MASKED: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
@@ -254,7 +255,8 @@ def _adam_fp32_block(
         tl.store(ea_ptr + base_off + lane, ea, eviction_policy="evict_first")
         tl.store(easq_ptr + base_off + lane, easq, eviction_policy="evict_first")
 
-    p = p * wd_factor
+    if HAS_WEIGHT_DECAY:
+        p = p * wd_factor
     # Match PyTorch CUDA's scalar division (mul by fp32(1 / bc2_sqrt)); fma(..., 0.0) blocks contraction with + eps.
     denom = tl.fma(tl.math.sqrt_rn(easq), inv_bc2_sqrt, 0.0) + eps
     p = tl.fma(-step_size, tl.math.div_rn(ea, denom), p)
@@ -277,6 +279,7 @@ def _adam_fp32_kernel(
     skip_ptr,
     HAS_GRAD_SCALE: tl.constexpr,
     HAS_SKIP: tl.constexpr,
+    HAS_WEIGHT_DECAY: tl.constexpr,
     NUMEL_DIVISIBLE: tl.constexpr,
     P_ALIGNED: tl.constexpr,
     GRAD_ALIGNED: tl.constexpr,
@@ -303,7 +306,7 @@ def _adam_fp32_kernel(
     step_size = tl.load(hparam_table + _ROW_STEP_SIZE * num_tensors + tensor)
     inv_bc2_sqrt = tl.load(hparam_table + _ROW_BC2_SQRT * num_tensors + tensor)
     eps = tl.load(hparam_table + _ROW_EPS * num_tensors + tensor)
-    wd_factor = tl.load(hparam_table + _ROW_WD_FACTOR * num_tensors + tensor)
+    wd_factor = tl.load(hparam_table + _ROW_WD_FACTOR * num_tensors + tensor) if HAS_WEIGHT_DECAY else 1.0
     one_minus_beta1 = tl.load(hparam_table + _ROW_ONE_MINUS_BETA1 * num_tensors + tensor)
     one_minus_beta2 = tl.load(hparam_table + _ROW_ONE_MINUS_BETA2 * num_tensors + tensor)
     if P_ALIGNED:
@@ -339,6 +342,7 @@ def _adam_fp32_kernel(
             one_minus_beta2,
             grad_scale,
             HAS_GRAD_SCALE,
+            HAS_WEIGHT_DECAY,
             False,
             BLOCK_SIZE,
         )
@@ -360,6 +364,7 @@ def _adam_fp32_kernel(
             one_minus_beta2,
             grad_scale,
             HAS_GRAD_SCALE,
+            HAS_WEIGHT_DECAY,
             True,
             BLOCK_SIZE,
         )
@@ -582,6 +587,9 @@ def _launch_fused(
         )
     p, grad, exp_avg, exp_avg_sq = updates[0].tensors
     is_fp32 = p.dtype == torch.float32
+    extra_constexpr = (
+        {"HAS_WEIGHT_DECAY": any(update.hparams[_ROW_WD_FACTOR.value] != 1.0 for update in updates)} if is_fp32 else {}
+    )
     kernel = _adam_fp32_kernel if is_fp32 else _adam_bf16_sr_kernel
     kernel[(num_programs,)](
         p,
@@ -600,6 +608,7 @@ def _launch_fused(
         BLOCK_SIZE=SR_BLOCK_SIZE,
         num_warps=_ADAM_FP32_NUM_WARPS if is_fp32 else _ADAM_NUM_WARPS,
         maxnreg=_ADAM_FP32_MAX_REGISTERS if is_fp32 else _ADAM_MAX_REGISTERS,
+        **extra_constexpr,
         **_specialization(update.divisible for update in updates),
     )
 
