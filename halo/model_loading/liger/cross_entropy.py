@@ -6,6 +6,7 @@ from __future__ import annotations
 import contextlib
 import functools
 import inspect
+import os
 from collections.abc import Callable, Iterator
 
 import torch
@@ -50,6 +51,8 @@ _SCALE_BLOCK_SIZE = 4096
 _SCALE_COLS_PER_CTA = 16384
 # 8192 cols / 256 threads (num_warps=8) = 32 elems/thread, avoiding register spills under softcap on SM90/SM100/SM103.
 _SOFTCAP_CE_BLOCK_SIZE = 8192
+_LOG2E = tl.constexpr(1.4426950408889634)
+_LN2 = tl.constexpr(0.6931471805599453)
 
 
 @functools.cache
@@ -332,6 +335,15 @@ def _scatter_valid_grad_kernel(
 
 
 @triton.jit
+def _fast_tanh(x, USE_FAST_TANH: tl.constexpr):
+    if USE_FAST_TANH:
+        return tl.inline_asm_elementwise(
+            "tanh.approx.f32 $0, $1;", "=f,f", [x], dtype=tl.float32, is_pure=True, pack=1
+        )
+    return _libdevice_tanh(x)
+
+
+@triton.jit
 def _softcap_scale_ce_kernel(
     X_ptr,
     X_stride,
@@ -351,6 +363,7 @@ def _softcap_scale_ce_kernel(
     inv_softcap,
     USE_VALID_LIMIT: tl.constexpr,
     HAS_SOFTCAP: tl.constexpr,
+    USE_FAST_TANH: tl.constexpr,
     RETURN_TOKEN_ACCURACY: tl.constexpr,
     RETURN_PREDICTED_TOKENS: tl.constexpr,
     HAS_GRADIENTS: tl.constexpr,
@@ -383,24 +396,28 @@ def _softcap_scale_ce_kernel(
     x_y = tl.load(row_ptr + y).to(tl.float32)
     x_y_eff = softcap * _libdevice_tanh(x_y * inv_softcap) if HAS_SOFTCAP else x_y * logit_scale
 
-    m = -float("inf")
+    # Online softmax in log2-space folds log2(e) once into the scalar multiplier so every tile uses hardware exp2/tanh.
+    softcap_log2e = softcap * _LOG2E
+    logit_scale_log2e = logit_scale * _LOG2E
+    m2 = -float("inf")
     d = 0.0
     arg_best = tl.zeros((), dtype=tl.int64)
     for start in range(0, n_cols, BLOCK_SIZE):
         cols = start + tl.arange(0, BLOCK_SIZE)
         mask = cols < n_cols
         x = tl.load(row_ptr + cols, mask=mask, other=0.0).to(tl.float32)
-        x_eff = softcap * _libdevice_tanh(x * inv_softcap) if HAS_SOFTCAP else x * logit_scale
-        x_masked = tl.where(mask, x_eff, -float("inf"))
+        x_eff_2 = softcap_log2e * _fast_tanh(x * inv_softcap, USE_FAST_TANH) if HAS_SOFTCAP else x * logit_scale_log2e
+        x_masked = tl.where(mask, x_eff_2, -float("inf"))
         blk_max = tl.max(x_masked, axis=0)
         if RETURN_TOKEN_ACCURACY or RETURN_PREDICTED_TOKENS:  # noqa: SIM102
-            if blk_max > m:
+            if blk_max > m2:
                 arg_best = start + tl.argmax(x_masked, axis=0).to(tl.int64)
-        m_new = tl.maximum(m, blk_max)
-        d = d * tl.exp(m - m_new) + tl.sum(tl.exp(x_masked - m_new), axis=0)
-        m = m_new
+        m2_new = tl.maximum(m2, blk_max)
+        d = d * tl.exp2(m2 - m2_new) + tl.sum(tl.exp2(x_masked - m2_new), axis=0)
+        m2 = m2_new
 
-    lse = m + tl.log(d)
+    lse2 = m2 + tl.log2(d)
+    lse = lse2 * _LN2
     tl.store(loss_ptr + row * loss_stride, lse - x_y_eff)
     if RETURN_TOKEN_ACCURACY:
         tl.store(token_accuracy_ptr + row * token_accuracy_stride, tl.where(arg_best == y, 1.0, 0.0))
@@ -413,11 +430,11 @@ def _softcap_scale_ce_kernel(
             mask = cols < n_cols
             x = tl.load(row_ptr + cols, mask=mask, other=0.0).to(tl.float32)
             if HAS_SOFTCAP:
-                t = _libdevice_tanh(x * inv_softcap)
-                p = tl.exp(softcap * t - lse)
+                t = _fast_tanh(x * inv_softcap, USE_FAST_TANH)
+                p = tl.exp2(softcap_log2e * t - lse2)
                 dx = tl.where(cols == y, p - 1.0, p) * (1.0 - t * t)
             else:
-                p = tl.exp(x * logit_scale - lse)
+                p = tl.exp2(x * logit_scale_log2e - lse2)
                 dx = tl.where(cols == y, p - 1.0, p)
             tl.store(row_ptr + cols, dx.to(x_dtype), mask=mask)
 
@@ -559,6 +576,9 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
             else None
         )
         use_custom_ce = compact_ignored or softcap is not None or logit_scale != 1.0
+        use_fast_tanh = (
+            sm_major >= 8 and getattr(torch.version, "hip", None) is None and os.environ.get("TRITON_INTERPRET") != "1"
+        )
         if use_custom_ce:
             block_size = min(_SOFTCAP_CE_BLOCK_SIZE, triton.next_power_of_2(vocab_size))
             custom_num_warps = 8 if block_size >= 4096 else 4
@@ -650,6 +670,7 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
                     inv_softcap=inv_softcap,
                     USE_VALID_LIMIT=compact_ignored,
                     HAS_SOFTCAP=softcap is not None,
+                    USE_FAST_TANH=use_fast_tanh,
                     RETURN_TOKEN_ACCURACY=return_token_accuracy,
                     RETURN_PREDICTED_TOKENS=return_predicted_tokens,
                     HAS_GRADIENTS=needs_any_grad,
