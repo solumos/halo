@@ -266,7 +266,7 @@ def test_output_gate_attention_guard_and_cpu_flex_parity():
             q.grad.clone(),
             k.grad.clone(),
             v.grad.clone(),
-            bias.grad.clone(),
+            None if bias.grad is None else bias.grad.clone(),
             sinks.grad.clone(),
             gate.grad.clone(),
         )
@@ -280,7 +280,9 @@ def test_output_gate_attention_guard_and_cpu_flex_parity():
         ref_grads = (q.grad, k.grad, v.grad, bias.grad, sinks.grad, gate.grad)
     torch.testing.assert_close(out_fused, out_ref, rtol=1e-5, atol=1e-5)
     for got, ref in zip(fused_grads, ref_grads, strict=True):
-        torch.testing.assert_close(got, ref, rtol=1e-5, atol=1e-5)
+        assert (got is None) == (ref is None)
+        if got is not None and ref is not None:
+            torch.testing.assert_close(got, ref, rtol=1e-5, atol=1e-5)
 
 
 def test_a_padded_batch_matches_eager():

@@ -29,7 +29,6 @@ from liger_kernel.transformers.model.loss_utils import (
 )
 from liger_kernel.transformers.model.output_classes import LigerMoeCausalLMOutputWithPast
 from transformers.loss import loss_utils
-from triton.language.extra.libdevice import tanh as _libdevice_tanh
 
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX, chunked_token_sum, cross_entropy_sum, logit_chunk_rows
 from halo.models.head_transform import HeadTransform, resolve_head_transform, resolve_head_transform_spec
@@ -47,6 +46,14 @@ _SCALE_BLOCK_SIZE = 4096
 _SCALE_COLS_PER_CTA = 16384
 # 8192 cols / 256 threads (num_warps=8) = 32 elems/thread, avoiding register spills under softcap on SM90/SM100/SM103.
 _SOFTCAP_CE_BLOCK_SIZE = 8192
+_VOCAB_ALIGN = 64
+
+
+@triton.jit
+def _fast_tanh(x):
+    return tl.inline_asm_elementwise(
+        "tanh.approx.f32 $0, $1;", "=f,f", [x.to(tl.float32)], dtype=tl.float32, is_pure=True, pack=1
+    )
 
 
 @functools.cache
@@ -272,7 +279,7 @@ class _SyncFreeLigerCrossEntropy(torch.autograd.Function):
         return grad_logits, None, None, None
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["n_cols", "valid_cols", "ignore_index", "softcap", "logit_scale", "inv_softcap"])
 def _softcap_scale_ce_kernel(
     X_ptr,
     X_stride,
@@ -285,6 +292,7 @@ def _softcap_scale_ce_kernel(
     predicted_tokens_ptr,
     predicted_tokens_stride,
     n_cols,
+    valid_cols,
     ignore_index,
     softcap,
     logit_scale,
@@ -295,9 +303,8 @@ def _softcap_scale_ce_kernel(
     HAS_GRADIENTS: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
-    """Spill-free online-softmax cross-entropy kernel with fused ``logit_scale`` and ``softcap`` (``c * tanh(x * s / c)``).
-    Omits the outer ``logit_scale`` factor from written ``d_logits`` so the caller folds it once into the backward
-    0-D scalar ``scale`` (preserving bf16 precision and eliminating ``[N, H]`` pre-GEMM/post-GEMM scale kernels)."""
+    """Spill-free online-softmax CE with fused ``logit_scale``, ``softcap`` (``c * tanh(x * s / c)``), and optional
+    padded-tail masking (``valid_cols <= n_cols`` so aligned GEMM rows past ``valid_cols`` zero out)."""
     row = tl.program_id(0).to(tl.int64)
     row_ptr = X_ptr + row * X_stride
     x_dtype = X_ptr.dtype.element_ty
@@ -312,20 +319,20 @@ def _softcap_scale_ce_kernel(
             zeros = tl.zeros((BLOCK_SIZE,), dtype=x_dtype)
             for start in range(0, n_cols, BLOCK_SIZE):
                 cols = start + tl.arange(0, BLOCK_SIZE)
-                tl.store(row_ptr + cols, zeros, mask=cols < n_cols)
+                tl.store(row_ptr + cols, zeros, mask=cols < n_cols, eviction_policy="evict_first")
         return
 
     x_y = tl.load(row_ptr + y).to(tl.float32)
-    x_y_eff = softcap * _libdevice_tanh(x_y * inv_softcap) if HAS_SOFTCAP else x_y * logit_scale
+    x_y_eff = softcap * _fast_tanh(x_y * inv_softcap) if HAS_SOFTCAP else x_y * logit_scale
 
     m = -float("inf")
     d = 0.0
     arg_best = tl.zeros((), dtype=tl.int64)
-    for start in range(0, n_cols, BLOCK_SIZE):
+    for start in range(0, valid_cols, BLOCK_SIZE):
         cols = start + tl.arange(0, BLOCK_SIZE)
-        mask = cols < n_cols
+        mask = cols < valid_cols
         x = tl.load(row_ptr + cols, mask=mask, other=0.0).to(tl.float32)
-        x_eff = softcap * _libdevice_tanh(x * inv_softcap) if HAS_SOFTCAP else x * logit_scale
+        x_eff = softcap * _fast_tanh(x * inv_softcap) if HAS_SOFTCAP else x * logit_scale
         x_masked = tl.where(mask, x_eff, -float("inf"))
         blk_max = tl.max(x_masked, axis=0)
         if RETURN_TOKEN_ACCURACY or RETURN_PREDICTED_TOKENS:  # noqa: SIM102
@@ -345,16 +352,18 @@ def _softcap_scale_ce_kernel(
     if HAS_GRADIENTS:
         for start in range(0, n_cols, BLOCK_SIZE):
             cols = start + tl.arange(0, BLOCK_SIZE)
-            mask = cols < n_cols
-            x = tl.load(row_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+            store_mask = cols < n_cols
+            valid_mask = cols < valid_cols
+            x = tl.load(row_ptr + cols, mask=valid_mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
             if HAS_SOFTCAP:
-                t = _libdevice_tanh(x * inv_softcap)
+                t = _fast_tanh(x * inv_softcap)
                 p = tl.exp(softcap * t - lse)
                 dx = tl.where(cols == y, p - 1.0, p) * (1.0 - t * t)
             else:
                 p = tl.exp(x * logit_scale - lse)
                 dx = tl.where(cols == y, p - 1.0, p)
-            tl.store(row_ptr + cols, dx.to(x_dtype), mask=mask)
+            dx = tl.where(valid_mask, dx, 0.0)
+            tl.store(row_ptr + cols, dx.to(x_dtype), mask=store_mask, eviction_policy="evict_first")
 
 
 def _is_plain_cuda_tensor(t: torch.Tensor) -> bool:
@@ -414,12 +423,14 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
         accum_dtype: torch.dtype | None,
         return_token_accuracy: bool,
         return_predicted_tokens: bool,
-        logit_scale: float = 1.0,
+        logit_scale: float,
+        valid_vocab: int | None,
     ):
         device = hidden.device
         device_idx = device.index or 0
         n_rows, hidden_size = hidden.shape
         vocab_size = weight.shape[0]
+        valid_cols = vocab_size if valid_vocab is None else min(int(valid_vocab), vocab_size)
         if hidden.stride(-1) != 1:
             hidden = hidden.contiguous()
         if target.stride(-1) != 1:
@@ -475,7 +486,7 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
             if use_mm_out and (b_mm is None or b_mm.dtype == h_mm.dtype)
             else None
         )
-        use_custom_ce = softcap is not None or logit_scale != 1.0
+        use_custom_ce = softcap is not None or logit_scale != 1.0 or valid_cols < vocab_size
         if use_custom_ce:
             block_size = min(_SOFTCAP_CE_BLOCK_SIZE, triton.next_power_of_2(vocab_size))
             custom_num_warps = 8 if block_size >= 4096 else 4
@@ -519,6 +530,7 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
                     predicted_tokens_ptr=pred_slice,
                     predicted_tokens_stride=pred_slice.stride(-1) if return_predicted_tokens else 0,
                     n_cols=vocab_size,
+                    valid_cols=valid_cols,
                     ignore_index=ignore_index,
                     softcap=softcap_val,
                     logit_scale=logit_scale,
@@ -654,7 +666,7 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
             _scale_flat_or_2d(grad_weight, scale)
         if grad_bias is not None:
             grad_bias = grad_bias * scale.to(grad_bias.dtype)
-        return grad_input, grad_weight, None, grad_bias, None, None, None, None, None, None, None
+        return grad_input, grad_weight, None, grad_bias, None, None, None, None, None, None, None, None
 
 
 @functools.wraps(_UPSTREAM_FLCE)
@@ -707,6 +719,7 @@ def liger_fused_linear_cross_entropy(
             return_token_accuracy,
             return_predicted_tokens,
             1.0,
+            None,
         )
         if return_token_accuracy or return_predicted_tokens:
             return CrossEntropyOutput(
@@ -899,6 +912,18 @@ def _resolve_router_logits_flag(model: nn.Module, explicit: bool | None, router_
     return True if requested else None
 
 
+def _aligned_kept_rows(
+    transform: HeadTransform, weight: torch.Tensor, bias: torch.Tensor | None
+) -> tuple[torch.Tensor, torch.Tensor | None, int | None]:
+    """Slice ``weight``/``bias`` to a 64-row-aligned prefix (128B in bf16) when ``transform.vocab_size`` truncates a
+    larger padded table so cuBLAS hits TMA TensorCore fast paths; returns ``valid_vocab`` to mask tail columns."""
+    if transform.vocab_size is not None and weight.shape[0] > transform.vocab_size:
+        padded_vocab = min(weight.shape[0], triton.cdiv(transform.vocab_size, _VOCAB_ALIGN) * _VOCAB_ALIGN)
+        return weight[:padded_vocab], None if bias is None else bias[:padded_vocab], transform.vocab_size
+    kept_w, kept_b = transform.kept_rows(weight, bias)
+    return kept_w, kept_b, None
+
+
 def _fused_transform_causal_lm_loss(
     model: nn.Module, transform: HeadTransform, hidden_states: torch.Tensor, labels, shift_labels, kwargs: dict
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
@@ -933,7 +958,7 @@ def _fused_transform_causal_lm_loss(
             not lm_head.weight.requires_grad and (lm_head.bias is None or not lm_head.bias.requires_grad)
         )
         reduction = "sum" if num_items_in_batch is not None else "mean"
-        weight, bias = transform.kept_rows(lm_head.weight, lm_head.bias)
+        weight, bias, valid_vocab = _aligned_kept_rows(transform, lm_head.weight, lm_head.bias)
         if frozen_head:
             weight, bias = weight.detach(), None if bias is None else bias.detach()
         scaled_hidden = transform.scale_hidden(flat_hidden)
@@ -959,6 +984,7 @@ def _fused_transform_causal_lm_loss(
                 return_token_accuracy,
                 False,
                 1.0 if transform.logit_scale is None else float(transform.logit_scale),
+                valid_vocab,
             )
             if num_items_in_batch is not None:
                 denom = (
@@ -1148,20 +1174,21 @@ def fused_head_ce_sum(
     the gradients in the forward, so no ``[N, V]`` logits plane exists. A logit scale needs a bias-free head; the
     softcap runs in the cross-entropy kernel. ``frozen_head`` leaves the head out of the graph, as Liger keys the weight
     gradient on the weight's ``requires_grad``."""
-    weight, bias = transform.kept_rows(head.weight, head.bias)
+    weight_aligned, bias_aligned, valid_vocab = _aligned_kept_rows(transform, head.weight, head.bias)
     if frozen_head:
-        weight, bias = weight.detach(), None if bias is None else bias.detach()
+        weight_aligned = weight_aligned.detach()
+        bias_aligned = None if bias_aligned is None else bias_aligned.detach()
     scaled_hidden = transform.scale_hidden(hidden)
-    if not torch.is_autocast_enabled() and weight.dtype != scaled_hidden.dtype:
-        weight = weight.to(scaled_hidden.dtype)
-        if bias is not None and bias.dtype != scaled_hidden.dtype:
-            bias = bias.to(scaled_hidden.dtype)
+    if not torch.is_autocast_enabled() and weight_aligned.dtype != scaled_hidden.dtype:
+        weight_aligned = weight_aligned.to(scaled_hidden.dtype)
+        if bias_aligned is not None and bias_aligned.dtype != scaled_hidden.dtype:
+            bias_aligned = bias_aligned.to(scaled_hidden.dtype)
     if liger_fused_linear_cross_entropy is _DEFAULT_SYNC_FREE_FLCE and _can_use_sync_free_flce(
-        scaled_hidden, weight, targets, bias, reduction="sum"
+        scaled_hidden, weight_aligned, targets, bias_aligned, reduction="sum"
     ):
         hidden_in = scaled_hidden if torch.is_grad_enabled() else scaled_hidden.detach()
-        w_in = weight if torch.is_grad_enabled() else weight.detach()
-        b_in = bias if (bias is None or torch.is_grad_enabled()) else bias.detach()
+        w_in = weight_aligned if torch.is_grad_enabled() else weight_aligned.detach()
+        b_in = bias_aligned if (bias_aligned is None or torch.is_grad_enabled()) else bias_aligned.detach()
         loss, _, predicted_tokens = _SyncFreeFusedLinearCrossEntropy.apply(
             hidden_in,
             w_in,
@@ -1174,8 +1201,16 @@ def fused_head_ce_sum(
             False,
             return_predicted_tokens,
             1.0 if transform.logit_scale is None else float(transform.logit_scale),
+            valid_vocab,
         )
         return loss, predicted_tokens
+    weight, bias = transform.kept_rows(head.weight, head.bias)
+    if frozen_head:
+        weight, bias = weight.detach(), None if bias is None else bias.detach()
+    if not torch.is_autocast_enabled() and weight.dtype != scaled_hidden.dtype:
+        weight = weight.to(scaled_hidden.dtype)
+        if bias is not None and bias.dtype != scaled_hidden.dtype:
+            bias = bias.to(scaled_hidden.dtype)
     fused_hidden = scaled_hidden * transform.logit_scale if transform.logit_scale is not None else scaled_hidden
     result = liger_fused_linear_cross_entropy(
         fused_hidden,

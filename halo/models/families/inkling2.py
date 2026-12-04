@@ -5,6 +5,7 @@ stop at the start of each packed document, and the block and message attention r
 from __future__ import annotations
 
 import functools
+import inspect
 import math
 
 import torch
@@ -1164,6 +1165,7 @@ class _SoftcappedSwiGLUForward:
     def __init__(self, upstream):
         self._upstream = upstream
         self.__name__ = "forward"
+        self.__signature__ = inspect.signature(upstream)
 
     def __call__(_desc, self, gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
         return _desc.__get__(self)(gate, up)

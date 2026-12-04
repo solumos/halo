@@ -339,6 +339,7 @@ def inkling2_relative_flex_attention(
                 kv_q_end,
                 scaling,
                 output_gate=output_gate,
+                has_far=sliding_window is None or sliding_window > proj.shape[1],
             ), None
         position_bias = relative_states @ proj
 
@@ -359,7 +360,17 @@ def inkling2_relative_flex_attention(
             position_ids, attention_mask, sliding_window, batch, length, block_n
         )
         return fused_inkling2_attention(
-            query, key, value, position_bias, sinks, first, valid, kv_q_end, scaling, output_gate=output_gate
+            query,
+            key,
+            value,
+            position_bias,
+            sinks,
+            first,
+            valid,
+            kv_q_end,
+            scaling,
+            output_gate=output_gate,
+            has_far=sliding_window is None or sliding_window > extent,
         ), None
 
     # On CUDA with batch > 1, pack all batch rows along the sequence axis so FlexAttention runs once with B=1 (reusing
