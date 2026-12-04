@@ -3,11 +3,14 @@
 
 from __future__ import annotations
 
+import os
 import warnings
+from types import SimpleNamespace
 
+import datasets
 import numpy as np
 import pytest
-from datasets import Dataset, Features, Sequence, Value
+from datasets import Dataset, DatasetDict, Features, Sequence, Value
 from tokenizers import AddedToken, Regex, Tokenizer, decoders, models, normalizers, pre_tokenizers, processors
 from transformers import PreTrainedTokenizerFast
 
@@ -20,12 +23,14 @@ from halo.data.completion_spans import (
     build_span_labels,
     resolve_completion_spans,
 )
+from halo.data.pipeline.coordinated_map import coordinated_pack
 from halo.data.preprocessed import bpe_encoder as bpe_encoder_mod
 from halo.data.preprocessed import tokenization as tokenization_mod
 from halo.data.preprocessed.bpe_encoder import _SUPPORTED_REGEX_MODES, build_chat_labels_array, finalize_chat_ids_array
 from halo.data.preprocessed.chat_tokenization import tokenize_chat_dataset_fast
 from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.preprocessed.tokenization import tokenize_dataset
+from halo.entrypoints import data_setup as data_setup_mod
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 
 _QWEN3_REGEX = next(iter(_SUPPORTED_REGEX_MODES))
@@ -485,6 +490,101 @@ def test_c99_finalize_chat_ids_and_span_miss_warning() -> None:
     assert any("Could not find response key" in str(w.message) for w in caught)
     assert all(v == LABEL_IGNORE_INDEX for v in out["labels"][0])
     assert any(v != LABEL_IGNORE_INDEX for v in out["labels"][1])
+
+
+def test_prepare_chat_text_split_fast_path_parity_caching_and_pack_chain(tmp_path, monkeypatch) -> None:
+    """Runtime prepare_chat_text_split uses native C99 fast path, reuses .arrow caches, and chains into packing."""
+    monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "cache"))
+    tok = _build_chat_fast_tokenizer(adds_leading_bos=True)
+
+    train_convs = [
+        [{"role": "user", "content": f"short q{i}"}, {"role": "assistant", "content": f"ans {i}"}] for i in range(6)
+    ]
+    train_convs.append([{"role": "user", "content": "x " * 120}, {"role": "assistant", "content": "overlong"}])
+    test_convs = [
+        [{"role": "user", "content": "eval q"}, {"role": "assistant", "content": "eval a"}],
+    ]
+    ds = DatasetDict(
+        {
+            "train": Dataset.from_dict({"messages": train_convs, "source": ["s"] * len(train_convs)}),
+            "test": Dataset.from_dict({"messages": test_convs}),
+        }
+    )
+    args = SimpleNamespace(
+        conversation_field="messages",
+        system_prompt="Be concise.",
+        model_supports_system_role=True,
+        interleaved_thinking=False,
+        tools_field=None,
+        reasoning_effort_field=None,
+    )
+    training_config = SimpleNamespace(max_length=128, dataset_num_proc=1)
+
+    # 1. Fast path must bypass Dataset.map and write .arrow cache files.
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            Dataset, "map", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("fast chat must bypass map()"))
+        )
+        fast_train, fast_test = data_setup_mod.prepare_chat_text_split(
+            ds, tok, args, training_config, None, None, desc="runtime chat sft"
+        )
+    cache_files_1 = {f for f in os.listdir(tmp_path / "cache") if f.endswith(".arrow")}
+    assert len(cache_files_1) == 2
+
+    # 2. Second call reuses the exact same .arrow cache files with zero new files written.
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            Dataset, "map", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("cache hit must bypass map()"))
+        )
+        hit_train, hit_test = data_setup_mod.prepare_chat_text_split(
+            ds, tok, args, training_config, None, None, desc="runtime chat sft"
+        )
+    cache_files_2 = {f for f in os.listdir(tmp_path / "cache") if f.endswith(".arrow")}
+    assert cache_files_2 == cache_files_1
+    assert hit_train["input_ids"] == fast_train["input_ids"]
+    assert hit_test["input_ids"] == fast_test["input_ids"]
+
+    # 3. Legacy coordinated_map_and_filter matches bit-for-bit.
+    real_cmf = data_setup_mod.coordinated_map_and_filter
+    with monkeypatch.context() as mp:
+        mp.setattr(data_setup_mod, "coordinated_map_and_filter", lambda *a, **kw: real_cmf(*a, **kw))
+        ref_train, ref_test = data_setup_mod.prepare_chat_text_split(
+            ds, tok, args, training_config, None, None, desc="runtime chat sft"
+        )
+    assert fast_train["input_ids"] == ref_train["input_ids"]
+    assert fast_train["attention_mask"] == ref_train["attention_mask"]
+    assert fast_test["input_ids"] == ref_test["input_ids"]
+    assert len(fast_train) == 6  # over-length row dropped
+
+    # 4. Downstream coordinated_pack chains cleanly using the stamped cache key.
+    packed = coordinated_pack(fast_train, seq_length=128, strategy="bfd", num_proc=1)
+    assert len(packed) > 0
+
+    # 5. All-dropped 0-row split and disabled-caching mode keep distinct train/test fingerprints.
+    all_long = DatasetDict(
+        {
+            "train": Dataset.from_dict({"messages": [[{"role": "user", "content": "x " * 120}]]}),
+            "test": Dataset.from_dict({"messages": [[{"role": "user", "content": "y " * 120}]]}),
+        }
+    )
+    empty_train, empty_test = data_setup_mod.prepare_chat_text_split(
+        all_long, tok, args, training_config, None, None, desc="runtime chat all-dropped"
+    )
+    assert len(empty_train) == 0 and len(empty_test) == 0
+    assert empty_train.column_names == ["input_ids", "attention_mask"]
+
+    was_caching = datasets.is_caching_enabled()
+    datasets.disable_caching()
+    try:
+        nocache_train, nocache_test = data_setup_mod.prepare_chat_text_split(
+            ds, tok, args, training_config, None, None, desc="runtime chat nocache"
+        )
+    finally:
+        if was_caching:
+            datasets.enable_caching()
+    assert nocache_train._fingerprint != nocache_test._fingerprint
+    assert nocache_train["input_ids"] == ref_train["input_ids"]
+    assert nocache_test["input_ids"] == ref_test["input_ids"]
 
 
 if __name__ == "__main__":

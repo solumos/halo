@@ -531,6 +531,28 @@ def _build_python_chat_labels(
     return out
 
 
+def supports_fast_chat_tokenizer(
+    tokenizer: PreTrainedTokenizer,
+    *,
+    base_cols: tuple[str, ...],
+    train_on_completions_only: bool = False,
+    span_policy: dict[str, bool] | None = None,
+) -> bool:
+    """Whether ``tokenizer`` can use the native COW-fork + C99 chat pipeline bit-identically."""
+    if base_cols != ("input_ids", "attention_mask"):
+        return False
+    if type(tokenizer) is GigatokenTokenizerProxy:
+        return False
+    if tokenizer.eos_token_id is None:
+        return False
+    specials = probe_tokenizer_specials(tokenizer)
+    if specials.trailing_special_ids:
+        return False
+    if train_on_completions_only and not (span_policy or {}).get("bound_by_next_start", False):
+        return False
+    return find_fast_backend_tokenizer(tokenizer) is not None
+
+
 def supports_fast_chat_tokenization(
     tokenizer: PreTrainedTokenizer,
     config: PreprocessingConfig,
@@ -541,37 +563,44 @@ def supports_fast_chat_tokenization(
     """Whether ``tokenize_dataset`` can use the native COW-fork + C99 chat pipeline bit-identically."""
     if config.mode != "chat" or config.is_vlm or config.tokenizer_backend != "hf":
         return False
-    if base_cols != ("input_ids", "attention_mask"):
-        return False
-    if type(tokenizer) is GigatokenTokenizerProxy:
-        return False
-    specials = probe_tokenizer_specials(tokenizer)
-    if specials.trailing_special_ids:
-        return False
-    if config.train_on_completions_only and not span_policy.get("bound_by_next_start", False):
-        return False
-    return find_fast_backend_tokenizer(tokenizer) is not None
+    return supports_fast_chat_tokenizer(
+        tokenizer,
+        base_cols=base_cols,
+        train_on_completions_only=config.train_on_completions_only,
+        span_policy=span_policy,
+    )
 
 
-def tokenize_chat_dataset_fast(
+def tokenize_chat_split_to_table(
     dataset: Dataset,
     tokenizer: PreTrainedTokenizer,
-    config: PreprocessingConfig,
-    split_name: str,
     *,
+    max_length: int,
     eos_token_ids: frozenset[int],
     render_kwargs: dict[str, Any],
-    out_features: Features,
-    response_token_ids: list[int] | None,
-    span_bounds: SpanBounds | None,
-    span_policy: dict[str, bool],
-) -> Dataset:
-    """Fast native chat tokenization: COW-fork Jinja render, C99 BPE encode, length filter, and C99 labels."""
-    num_proc = resolve_map_num_proc(config.num_proc)
+    num_proc: int,
+    train_on_completions_only: bool = False,
+    assistant_message_template: str | None = None,
+    response_token_ids: list[int] | None = None,
+    span_bounds: SpanBounds | None = None,
+    span_policy: dict[str, bool] | None = None,
+) -> pa.Table:
+    """Render, C99-encode, length-filter, and optionally label one chat split into a ``pa.Table``."""
+    empty_cols: list[pa.Array] = [pa.array([], type=_IDS_TYPE), pa.array([], type=_MASK_TYPE)]
+    empty_names = ["input_ids", "attention_mask"]
+    if train_on_completions_only:
+        empty_cols.append(pa.array([], type=_IDS_TYPE))
+        empty_names.append("labels")
+
+    total = len(dataset)
+    if total == 0:
+        return pa.Table.from_arrays(empty_cols, names=empty_names)
+
     specials = probe_tokenizer_specials(tokenizer)
     bos_id = int(tokenizer.bos_token_id) if specials.adds_leading_bos and tokenizer.bos_token_id is not None else -1
     strip_bos = tokenizer.bos_token if specials.adds_leading_bos else None
     backend = find_fast_backend_tokenizer(tokenizer)
+    eff_policy = span_policy or {}
 
     def _tokenize_slice(
         sub_ds: Dataset,
@@ -585,7 +614,8 @@ def tokenize_chat_dataset_fast(
             strip_bos_token=strip_bos,
             num_proc=num_proc,
         )
-        # Build native encoder lazily AFTER first fork-render pool joins so the parent stays single-threaded during fork.
+        # Build the native encoder lazily after the first fork-render pool joins so the parent stays
+        # single-threaded during fork.
         if not encoder_built[0]:
             encoder_box[0] = build_native_bpe_encoder(
                 backend,
@@ -618,7 +648,7 @@ def tokenize_chat_dataset_fast(
             and row_closers is None
             and len(raw_lens) > 0
             and int(raw_lens.min()) > 0
-            and int(raw_lens.max()) <= config.max_length
+            and int(raw_lens.max()) <= max_length
         ):
             final_ids, final_offs = raw_ids, raw_offs
         else:
@@ -627,7 +657,7 @@ def tokenize_chat_dataset_fast(
                 raw_offs,
                 bos_id=bos_id,
                 row_closer_id=row_closers,
-                max_length=config.max_length,
+                max_length=max_length,
             )
             if finalized is None:
                 kept_ids: list[np.ndarray] = []
@@ -642,7 +672,7 @@ def tokenize_chat_dataset_fast(
                     if row_closers is not None and row_closers[i] >= 0:
                         parts.append(np.array([int(row_closers[i])], dtype=np.int32))
                     flen = sum(len(p) for p in parts)
-                    if 0 < flen <= config.max_length:
+                    if 0 < flen <= max_length:
                         kept_ids.append(np.concatenate(parts) if len(parts) > 1 else parts[0])
                         kept_lens.append(flen)
                 if kept_ids:
@@ -666,7 +696,7 @@ def tokenize_chat_dataset_fast(
         columns: list[pa.Array] = [ids_pa, mask_pa]
         col_names = ["input_ids", "attention_mask"]
 
-        if config.train_on_completions_only:
+        if train_on_completions_only:
             assert response_token_ids is not None
             sb = span_bounds or SpanBounds()
             inj = sb.injected_block
@@ -675,8 +705,8 @@ def tokenize_chat_dataset_fast(
                 final_offs,
                 response_token_ids=response_token_ids,
                 eos_token_ids=eos_token_ids,
-                include_marker=bool(span_policy.get("include_marker", True)),
-                eos_fallback_to_end=bool(span_policy.get("eos_fallback_to_end", False)),
+                include_marker=bool(eff_policy.get("include_marker", True)),
+                eos_fallback_to_end=bool(eff_policy.get("eos_fallback_to_end", False)),
                 turn_opener=sb.turn_opener,
                 inj_opener=inj.opener if inj is not None else None,
                 inj_head=inj.head if inj is not None else None,
@@ -689,11 +719,11 @@ def tokenize_chat_dataset_fast(
                     final_ids,
                     final_offs,
                     tokenizer=tokenizer,
-                    assistant_template=config.assistant_message_template or "",
+                    assistant_template=assistant_message_template or "",
                     response_token_ids=response_token_ids,
                     eos_token_ids=eos_token_ids,
                     span_bounds=span_bounds,
-                    span_policy=span_policy,
+                    span_policy=eff_policy,
                 )
             else:
                 labels_np, miss_np = built_labels
@@ -701,7 +731,7 @@ def tokenize_chat_dataset_fast(
                     s0, s1 = int(final_offs[miss_idx]), int(final_offs[miss_idx + 1])
                     warn_completion_span_miss(
                         final_ids[s0:s1].tolist(),
-                        config.assistant_message_template or "",
+                        assistant_message_template or "",
                         tokenizer,
                         matched_marker=(int(miss_np[miss_idx]) == 2),
                         row_label="example 0",
@@ -711,48 +741,69 @@ def tokenize_chat_dataset_fast(
 
         return pa.Table.from_arrays(columns, names=col_names)
 
-    def execute() -> Dataset:
-        total = len(dataset)
-        if total == 0:
-            empty_cols: list[pa.Array] = [pa.array([], type=_IDS_TYPE), pa.array([], type=_MASK_TYPE)]
-            empty_names = ["input_ids", "attention_mask"]
-            if config.train_on_completions_only:
-                empty_cols.append(pa.array([], type=_IDS_TYPE))
-                empty_names.append("labels")
-            empty_tbl = pa.Table.from_arrays(empty_cols, names=empty_names)
-            return Dataset(InMemoryTable(empty_tbl), info=DatasetInfo(features=out_features))
-
-        # Bound per-slice tokens well under INT32_MAX so Arrow int32 list offsets never overflow on giant corpora.
-        chunk_rows = max(1024, min(50_000, (1 << 28) // max(1, config.max_length)))
-        tables: list[pa.Table] = []
-        encoder_box: list[NativeBpeEncoder | None] = [None]
-        encoder_built = [False]
-        try:
-            if total <= chunk_rows:
-                tbl = _tokenize_slice(dataset, encoder_box, encoder_built)
+    # Bound per-slice tokens well under INT32_MAX so Arrow int32 list offsets never overflow on giant corpora.
+    chunk_rows = max(1024, min(50_000, (1 << 28) // max(1, max_length)))
+    tables: list[pa.Table] = []
+    encoder_box: list[NativeBpeEncoder | None] = [None]
+    encoder_built = [False]
+    try:
+        if total <= chunk_rows:
+            tbl = _tokenize_slice(dataset, encoder_box, encoder_built)
+            if tbl is not None:
+                tables.append(tbl)
+        else:
+            for start in range(0, total, chunk_rows):
+                end = min(total, start + chunk_rows)
+                tbl = _tokenize_slice(
+                    dataset.select(range(start, end), keep_in_memory=True), encoder_box, encoder_built
+                )
                 if tbl is not None:
                     tables.append(tbl)
-            else:
-                for start in range(0, total, chunk_rows):
-                    end = min(total, start + chunk_rows)
-                    tbl = _tokenize_slice(dataset.select(range(start, end)), encoder_box, encoder_built)
-                    if tbl is not None:
-                        tables.append(tbl)
-        finally:
-            if encoder_box[0] is not None:
-                encoder_box[0].close()
+    finally:
+        if encoder_box[0] is not None:
+            encoder_box[0].close()
 
-        if not tables:
-            empty_cols = [pa.array([], type=_IDS_TYPE), pa.array([], type=_MASK_TYPE)]
-            empty_names = ["input_ids", "attention_mask"]
-            if config.train_on_completions_only:
-                empty_cols.append(pa.array([], type=_IDS_TYPE))
-                empty_names.append("labels")
-            empty_tbl = pa.Table.from_arrays(empty_cols, names=empty_names)
-            return Dataset(InMemoryTable(empty_tbl), info=DatasetInfo(features=out_features))
+    if not tables:
+        return pa.Table.from_arrays(empty_cols, names=empty_names)
+    return tables[0] if len(tables) == 1 else pa.concat_tables(tables)
 
-        table = tables[0] if len(tables) == 1 else pa.concat_tables(tables)
+
+def tokenize_chat_dataset_fast(
+    dataset: Dataset,
+    tokenizer: PreTrainedTokenizer,
+    config: PreprocessingConfig,
+    split_name: str,
+    *,
+    eos_token_ids: frozenset[int],
+    render_kwargs: dict[str, Any],
+    out_features: Features,
+    response_token_ids: list[int] | None,
+    span_bounds: SpanBounds | None,
+    span_policy: dict[str, bool],
+) -> Dataset:
+    """Fast native chat tokenization: COW-fork Jinja render, C99 BPE encode, length filter, and C99 labels."""
+    num_proc = resolve_map_num_proc(config.num_proc)
+    specials = probe_tokenizer_specials(tokenizer)
+    bos_id = int(tokenizer.bos_token_id) if specials.adds_leading_bos and tokenizer.bos_token_id is not None else -1
+    strip_bos = tokenizer.bos_token if specials.adds_leading_bos else None
+
+    def execute() -> Dataset:
+        table = tokenize_chat_split_to_table(
+            dataset,
+            tokenizer,
+            max_length=config.max_length,
+            eos_token_ids=eos_token_ids,
+            render_kwargs=render_kwargs,
+            num_proc=num_proc,
+            train_on_completions_only=config.train_on_completions_only,
+            assistant_message_template=config.assistant_message_template,
+            response_token_ids=response_token_ids,
+            span_bounds=span_bounds,
+            span_policy=span_policy,
+        )
         kept_rows = table.num_rows
+        if kept_rows == 0:
+            return Dataset(InMemoryTable(table), info=DatasetInfo(features=out_features))
         fp_key = (
             f"chat|{dataset._fingerprint}|{config.model_name_or_path}|{config.max_length}|"
             f"{getattr(tokenizer, 'chat_template', None)}|{bos_id}|{strip_bos}|"
