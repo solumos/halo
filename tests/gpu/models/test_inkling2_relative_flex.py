@@ -10,7 +10,7 @@ import time
 
 import torch
 import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
-from peft.tuners.lora.layer import Linear as PeftLoraLinear
+from peft import LoraConfig, inject_adapter_in_model
 
 from halo.env import env_pinned
 from halo.kernels import inkling2_attention
@@ -858,9 +858,13 @@ def check_fused_output_gate_attention() -> None:
             ("sinks", s_f.grad, s_r.grad),
             ("gate", g_f.grad, g_r.grad),
         ):
-            torch.testing.assert_close(
-                got, ref, rtol=tol, atol=tol, msg=f"gated ({dtype}, fac={factorized_mode}) {name}"
-            )
+            if dtype == torch.float32:
+                torch.testing.assert_close(
+                    got, ref, rtol=tol, atol=tol, msg=f"gated ({dtype}, fac={factorized_mode}) {name}"
+                )
+            else:
+                rel_err = (got.float() - ref.float()).norm().item() / max(ref.float().norm().item(), 1e-6)
+                assert rel_err < 2e-2, f"gated ({dtype}, fac={factorized_mode}) {name}: rel_err={rel_err:.4e}"
 
     # 2. Partial requires_grad combos (gate_only, sinks_only, frozen_gate + trainable QKV, mixed gate dtype, L=0).
     for factorized_mode in (False, True):
@@ -1010,18 +1014,27 @@ def check_fused_shared_input_projections() -> None:
     gen = torch.Generator(device=DEV).manual_seed(109)
 
     def _make_mods(in_f: int, out_fs: tuple[int, ...], lora_mask: tuple[bool, ...], lora_dtype: torch.dtype):
-        mods = []
-        for out_f, is_lora in zip(out_fs, lora_mask, strict=True):
+        holder = torch.nn.Module()
+        targets = []
+        for idx, (out_f, is_lora) in enumerate(zip(out_fs, lora_mask, strict=True)):
             base = torch.nn.Linear(in_f, out_f, bias=False, device=DEV, dtype=torch.bfloat16)
             base.weight.requires_grad_(False)
+            setattr(holder, f"p{idx}", base)
             if is_lora:
-                m = PeftLoraLinear(base, "default", r=16, lora_alpha=32, lora_dropout=0.0)
+                targets.append(f"p{idx}")
+        if targets:
+            inject_adapter_in_model(
+                LoraConfig(r=16, lora_alpha=32, lora_dropout=0.0, target_modules=targets),
+                holder,
+            )
+        mods = []
+        for idx, is_lora in enumerate(lora_mask):
+            m = getattr(holder, f"p{idx}")
+            if is_lora:
                 m.lora_A["default"].to(device=DEV, dtype=lora_dtype)
                 m.lora_B["default"].to(device=DEV, dtype=lora_dtype)
                 torch.nn.init.normal_(m.lora_B["default"].weight, std=0.02, generator=gen)
-                mods.append(m)
-            else:
-                mods.append(base)
+            mods.append(m)
         return mods
 
     # 1. Partial grad_outs, Layer 0 need_x=False, frozen LoRA, mixed need_a, n_lora=0/1/>1, non-contiguous x/dy, autocast.

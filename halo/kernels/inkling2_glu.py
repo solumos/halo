@@ -11,6 +11,7 @@ import torch
 import triton
 import triton.language as tl
 from torch.autograd.function import once_differentiable
+from triton.language.extra.libdevice import tanh as _exact_tanh
 
 from halo.kernels.fused_glu import GluCombine, fused_glu_enabled
 
@@ -78,6 +79,7 @@ def _softcapped_swiglu_fwd_kernel(
     TILE_R: tl.constexpr,
     ROWS: tl.constexpr,
     EVEN_W: tl.constexpr,
+    USE_FAST_TANH: tl.constexpr,
 ):
     row0 = tl.program_id(0).to(tl.int64) * (TILE_R * ROWS)
     col = tl.program_id(1).to(tl.int64) * BLOCK_M + tl.arange(0, BLOCK_M)
@@ -99,8 +101,8 @@ def _softcapped_swiglu_fwd_kernel(
             other=0.0,
             eviction_policy="evict_first",
         ).to(tl.float32)
-        tg = _fast_tanh(g * inv_gate_softcap)
-        tu = _fast_tanh(u * inv_up_softcap)
+        tg = _fast_tanh(g * inv_gate_softcap) if USE_FAST_TANH else _exact_tanh(g * inv_gate_softcap)
+        tu = _fast_tanh(u * inv_up_softcap) if USE_FAST_TANH else _exact_tanh(u * inv_up_softcap)
         out = (tg * gate_softcap) * tl.sigmoid(g) * (tu * up_softcap)
         tl.store(
             o_ptr + rows[:, None] * stride_o + col[None, :],
@@ -134,6 +136,7 @@ def _softcapped_swiglu_bwd_kernel(
     TILE_R: tl.constexpr,
     ROWS: tl.constexpr,
     EVEN_W: tl.constexpr,
+    USE_FAST_TANH: tl.constexpr,
 ):
     row0 = tl.program_id(0).to(tl.int64) * (TILE_R * ROWS)
     col = tl.program_id(1).to(tl.int64) * BLOCK_M + tl.arange(0, BLOCK_M)
@@ -161,9 +164,9 @@ def _softcapped_swiglu_bwd_kernel(
             other=0.0,
             eviction_policy="evict_first",
         ).to(tl.float32)
-        tg = _fast_tanh(g * inv_gate_softcap)
+        tg = _fast_tanh(g * inv_gate_softcap) if USE_FAST_TANH else _exact_tanh(g * inv_gate_softcap)
         sg = tl.sigmoid(g)
-        tu = _fast_tanh(u * inv_up_softcap)
+        tu = _fast_tanh(u * inv_up_softcap) if USE_FAST_TANH else _exact_tanh(u * inv_up_softcap)
         g_capped = tg * gate_softcap
         u_capped = tu * up_softcap
         if WRITE_G:
@@ -250,6 +253,7 @@ class _FusedSoftcappedSwiGLU(torch.autograd.Function):
                 TILE_R=tile_r,
                 ROWS=rows,
                 EVEN_W=even_w,
+                USE_FAST_TANH=gate.dtype != torch.float32,
                 num_warps=4,
             )
         ctx.save_for_backward(g2d, u2d)
@@ -294,6 +298,7 @@ class _FusedSoftcappedSwiGLU(torch.autograd.Function):
                 TILE_R=tile_r,
                 ROWS=rows,
                 EVEN_W=even_w,
+                USE_FAST_TANH=g2d.dtype != torch.float32,
                 num_warps=4,
             )
         return (
@@ -335,6 +340,7 @@ class _FusedPackedSoftcappedSwiGLU(torch.autograd.Function):
                 TILE_R=tile_r,
                 ROWS=rows,
                 EVEN_W=even_w,
+                USE_FAST_TANH=gate_up.dtype != torch.float32,
                 num_warps=4,
             )
         ctx.save_for_backward(gu2d)
@@ -379,6 +385,7 @@ class _FusedPackedSoftcappedSwiGLU(torch.autograd.Function):
                 TILE_R=tile_r,
                 ROWS=rows,
                 EVEN_W=even_w,
+                USE_FAST_TANH=gu2d.dtype != torch.float32,
                 num_warps=4,
             )
         return dgu.view(ctx.orig_shape), None, None
