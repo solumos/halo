@@ -151,7 +151,7 @@ def uses_fsdp_forward_prefetch() -> bool:
 
 def uses_fsdp_shard_frozen() -> bool:
     """Whether ZeRO-2 (``fsdp_reshard_after_forward=False``) shards large frozen non-EP modules (non-tied
-    ``embed_tokens``/``lm_head`` and per-layer LoRA ``base_layer`` groups) with lockstep resharding."""
+    ``embed_tokens`` and per-layer LoRA ``base_layer`` groups) with lockstep resharding."""
     return env_flag("HALO_FSDP_SHARD_FROZEN", True)
 
 

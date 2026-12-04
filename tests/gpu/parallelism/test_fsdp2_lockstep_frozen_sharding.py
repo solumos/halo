@@ -227,7 +227,7 @@ def run(ctx):
         bare_disable_adapter=True,
         check_recompute_bound=True,
     )
-    r_nogc_ref = _run_lora_regime(ids, dp_mesh, gc_mode="off", reference_pass=True)
+    r_nogc_ref = _run_lora_regime(ids, dp_mesh, gc_mode="off", reference_pass=True, bare_disable_adapter=True)
     r_nonre_ref = _run_lora_regime(ids, dp_mesh, gc_mode="nonreentrant", reference_pass=True)
     tied_ok = _run_tied_check(ids, dp_mesh)
 
