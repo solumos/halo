@@ -62,6 +62,7 @@ _OPT_EXTRA_FLAGS: tuple[str, ...] = (
 # Encoding flags (must stay aligned with BPE_FLAG_* defines in bpe_types.h).
 _BPE_FLAG_SKIP_NFC = 1
 _BPE_FLAG_SKIP_ADDED = 2
+_BPE_FLAG_NO_INLINE_ADDED = 4
 _NATIVE_GAP_BATCH_SIZE = 2048
 
 # Regex mode codes (must stay aligned with BPE_REGEX_* defines in bpe_types.h).
@@ -240,6 +241,8 @@ def _configure_signatures(lib: ctypes.CDLL) -> None:
         ctypes.c_int32,
         ctypes.c_void_p,
         c_i32_p,
+        c_i32_p,
+        ctypes.c_int32,
         ctypes.c_int32,
         ctypes.c_int32,
         ctypes.c_int32,
@@ -345,6 +348,7 @@ def _configure_signatures(lib: ctypes.CDLL) -> None:
         ctypes.POINTER(_ArrowChunkDesc),
         ctypes.c_int32,
         ctypes.c_int64,
+        ctypes.c_int32,
         ctypes.c_int32,
         ctypes.c_int32,
         ctypes.c_int32,
@@ -479,8 +483,70 @@ def warm_native_bpe_encoder() -> None:
     _load_native_library()
 
 
-def _detect_spec(meta: dict[str, Any]) -> tuple[int, bool, bool, list[bytes], int] | None:
-    """Return ``(regex_mode, ignore_merges, has_nfc, added_bytes, num_vocab_added)`` if ``meta`` is supported."""
+def _extract_added_tokens(
+    meta: dict[str, Any], *, has_nfc: bool, is_sp_mode: bool
+) -> tuple[list[bytes], list[int], int, bool] | None:
+    """Parse ``added_tokens`` metadata into ``(added_bytes, added_ids, num_vocab_added, inline_simple_added)``."""
+    added_bytes: list[bytes] = []
+    added_ids: list[int] = []
+    extra_aliases: list[bytes] = []
+    seen_added: set[bytes] = set()
+    raw_entries = meta.get("added_tokens") or ()
+    all_simple = bool(raw_entries)
+    for entry in raw_entries:
+        content = entry.get("content") if isinstance(entry, dict) else None
+        if not isinstance(content, str) or not content:
+            return None
+        tid = entry.get("id")
+        valid_id = isinstance(tid, int) and not isinstance(tid, bool) and 0 <= tid <= 0x7FFFFFFF
+        raw = content.encode("utf-8")
+        if (
+            not valid_id
+            or entry.get("lstrip")
+            or entry.get("rstrip")
+            or entry.get("single_word")
+            or entry.get("normalized")
+            or (has_nfc and any(b >= 0x80 for b in raw))
+        ):
+            all_simple = False
+        if raw not in seen_added:
+            seen_added.add(raw)
+            added_bytes.append(raw)
+            added_ids.append(tid if valid_id else -1)
+        else:
+            all_simple = False
+        if entry.get("normalized"):
+            if is_sp_mode:
+                for alt in (content.replace("\u2581", " "), content.replace(" ", "\u2581")):
+                    alt_b = alt.encode("utf-8")
+                    if alt_b not in seen_added:
+                        seen_added.add(alt_b)
+                        extra_aliases.append(alt_b)
+            elif has_nfc:
+                nfc_content = unicodedata.normalize("NFC", content)
+                # A space-spanning or rstrip normalized=True token could interact across an is_safe_boundary split.
+                if " " in nfc_content or entry.get("rstrip"):
+                    return None
+                nfc_raw = nfc_content.encode("utf-8")
+                if nfc_raw not in seen_added:
+                    seen_added.add(nfc_raw)
+                    extra_aliases.append(nfc_raw)
+    num_vocab_added = len(added_bytes)
+    added_bytes.extend(extra_aliases)
+    added_ids.extend([-1] * len(extra_aliases))
+
+    inline_simple_added = all_simple and not extra_aliases
+    if inline_simple_added and len(added_bytes) > 1:
+        sorted_tokens = sorted(added_bytes)
+        if any(b.startswith(a) for a, b in zip(sorted_tokens, sorted_tokens[1:], strict=False)):
+            inline_simple_added = False
+    return added_bytes, added_ids, num_vocab_added, inline_simple_added
+
+
+def _detect_spec(
+    meta: dict[str, Any],
+) -> tuple[int, bool, bool, list[bytes], list[int], int, bool] | None:
+    """Return ``(regex_mode, ignore_merges, has_nfc, added_bytes, added_ids, num_vocab_added, inline_simple_added)``."""
     normalizer = meta.get("normalizer")
     model = meta.get("model")
     if not isinstance(model, dict) or model.get("type") != "BPE":
@@ -508,27 +574,11 @@ def _detect_spec(meta: dict[str, Any]) -> tuple[int, bool, bool, list[bytes], in
             return None
         if not model.get("byte_fallback") or model.get("ignore_merges", False):
             return None
-
-        added_bytes: list[bytes] = []
-        extra_aliases: list[bytes] = []
-        seen_added: set[bytes] = set()
-        for entry in meta.get("added_tokens") or ():
-            content = entry.get("content") if isinstance(entry, dict) else None
-            if not isinstance(content, str) or not content:
-                return None
-            raw = content.encode("utf-8")
-            if raw not in seen_added:
-                seen_added.add(raw)
-                added_bytes.append(raw)
-            if entry.get("normalized"):
-                for alt in (content.replace("\u2581", " "), content.replace(" ", "\u2581")):
-                    alt_b = alt.encode("utf-8")
-                    if alt_b not in seen_added:
-                        seen_added.add(alt_b)
-                        extra_aliases.append(alt_b)
-        num_vocab_added = len(added_bytes)
-        added_bytes.extend(extra_aliases)
-        return _REGEX_SP_REPLACE_SPACE, False, False, added_bytes, num_vocab_added
+        added_spec = _extract_added_tokens(meta, has_nfc=False, is_sp_mode=True)
+        if added_spec is None:
+            return None
+        added_bytes, added_ids, num_vocab_added, inline_simple_added = added_spec
+        return _REGEX_SP_REPLACE_SPACE, False, False, added_bytes, added_ids, num_vocab_added, inline_simple_added
 
     if normalizer is not None and normalizer != {"type": "NFC"}:
         return None
@@ -572,30 +622,11 @@ def _detect_spec(meta: dict[str, Any]) -> tuple[int, bool, bool, list[bytes], in
         return None
     ignore_merges = bool(model.get("ignore_merges", False))
 
-    added_bytes = []
-    extra_aliases: list[bytes] = []
-    seen_added: set[bytes] = set()
-    for entry in meta.get("added_tokens") or ():
-        content = entry.get("content") if isinstance(entry, dict) else None
-        if not isinstance(content, str) or not content:
-            return None
-        raw = content.encode("utf-8")
-        if raw not in seen_added:
-            seen_added.add(raw)
-            added_bytes.append(raw)
-        if has_nfc and entry.get("normalized"):
-            nfc_content = unicodedata.normalize("NFC", content)
-            # A space-spanning or rstrip normalized=True token could interact across an is_safe_boundary split.
-            if " " in nfc_content or entry.get("rstrip"):
-                return None
-            nfc_raw = nfc_content.encode("utf-8")
-            if nfc_raw not in seen_added:
-                seen_added.add(nfc_raw)
-                extra_aliases.append(nfc_raw)
-    num_vocab_added = len(added_bytes)
-    added_bytes.extend(extra_aliases)
-
-    return regex_mode, ignore_merges, has_nfc, added_bytes, num_vocab_added
+    added_spec = _extract_added_tokens(meta, has_nfc=has_nfc, is_sp_mode=False)
+    if added_spec is None:
+        return None
+    added_bytes, added_ids, num_vocab_added, inline_simple_added = added_spec
+    return regex_mode, ignore_merges, has_nfc, added_bytes, added_ids, num_vocab_added, inline_simple_added
 
 
 def _strip_large_fields(raw_json: bytes, v0: int, v1: int, m0: int, m1: int) -> bytes:
@@ -799,7 +830,8 @@ class NativeBpeEncoder:
         c_eos_id = int(eos_id) if add_eos else -1
         c_cap = (max(0, max_length - 1) if add_eos else max(0, max_length)) if truncate else -1
 
-        res_ptr = self._lib.bpe_encode_chunk(
+        encode_flags = _BPE_FLAG_NO_INLINE_ADDED if getattr(backend, "encode_special_tokens", False) else 0
+        res_ptr = self._lib.bpe_encode_chunk_flags(
             self._model_ptr,
             cache_ptr or 0,
             data_ptr,
@@ -809,6 +841,7 @@ class NativeBpeEncoder:
             num_docs,
             c_eos_id,
             c_cap,
+            encode_flags,
         )
         if not res_ptr:
             raise MemoryError("Native BPE chunk encoding failed.")
@@ -970,6 +1003,7 @@ class NativeBpeEncoder:
         c_cap = (max(0, max_length - 1) if add_eos else max(0, max_length)) if truncate else -1
         pack_mode = 0 if packing_strategy is None else (2 if packing_strategy == "bfd_split" else 1)
 
+        encode_flags = _BPE_FLAG_NO_INLINE_ADDED if getattr(backend, "encode_special_tokens", False) else 0
         res_ptr = self._lib.bpe_encode_batches_mt(
             self._model_ptr,
             desc_arr,
@@ -980,6 +1014,7 @@ class NativeBpeEncoder:
             c_cap,
             pack_mode,
             int(max_length),
+            encode_flags,
             int(num_threads),
         )
         if not res_ptr:
@@ -1538,7 +1573,7 @@ def _build_from_parsed(
         spec = _detect_spec(meta)
         if spec is None:
             return None
-        regex_mode, ignore_merges, has_nfc, added_bytes, num_vocab_added = spec
+        regex_mode, ignore_merges, has_nfc, added_bytes, added_ids, num_vocab_added, inline_simple_added = spec
 
         added_offsets = np.empty(len(added_bytes) + 1, dtype=np.int32)
         added_offsets[0] = 0
@@ -1546,9 +1581,15 @@ def _build_from_parsed(
         for idx, token_bytes in enumerate(added_bytes):
             pos += len(token_bytes)
             added_offsets[idx + 1] = pos
+        added_ids_arr = np.asarray(added_ids, dtype=np.int32)
         added_blob = b"".join(added_bytes)
         added_arr = np.frombuffer(added_blob, dtype=np.uint8)
         added_addr = int(added_arr.ctypes.data) if len(added_arr) > 0 else 0
+        added_ids_ptr = (
+            added_ids_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_int32))
+            if len(added_ids_arr) > 0
+            else ctypes.POINTER(ctypes.c_int32)()
+        )
         base_addr = int(raw_arr.ctypes.data)
 
         model_ptr = lib.bpe_model_create(
@@ -1561,8 +1602,10 @@ def _build_from_parsed(
             1 if has_nfc else 0,
             added_addr,
             added_offsets.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+            added_ids_ptr,
             len(added_bytes),
             num_vocab_added,
+            1 if inline_simple_added else 0,
             num_threads,
         )
         if not model_ptr:

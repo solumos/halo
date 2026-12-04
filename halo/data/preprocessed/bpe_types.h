@@ -72,16 +72,16 @@ static inline unsigned bpe_v32_movemask(bpe_v32c v) {
 #define BPE_REGEX_TEKKEN           4
 #define BPE_REGEX_SP_REPLACE_SPACE 5
 
-/* Encoding flags for bpe_encode_one_doc_flags / bpe_encode_chunk_flags. */
-#define BPE_FLAG_SKIP_NFC   1
-#define BPE_FLAG_SKIP_ADDED 2
+/* Encoding flags for bpe_encode_one_doc_flags / bpe_encode_chunk_flags / bpe_encode_batches_mt. */
+#define BPE_FLAG_SKIP_NFC        1
+#define BPE_FLAG_SKIP_ADDED      2
+#define BPE_FLAG_NO_INLINE_ADDED 4
 
 #define MERGE_EMPTY_KEY UINT64_MAX
 
 /* Per-worker L2-hot direct-mapped short-word cache (256 KiB) + 4-way set-associative word cache (512 KiB). */
 #define FAST_CACHE_BITS     14u
 #define FAST_CACHE_SLOTS    (1u << FAST_CACHE_BITS)
-#define FAST_CACHE_MASK     (FAST_CACHE_SLOTS - 1u)
 #define WORD_CACHE_SLOTS    16384u
 #define WORD_CACHE_MASK     (WORD_CACHE_SLOTS - 1u)
 #define WORD_CACHE_SET_MASK (WORD_CACHE_MASK & ~3u)
@@ -124,6 +124,7 @@ typedef struct {
     uint32_t off;
     uint32_t len;
     int32_t  next;
+    int32_t  id;
 } AddedEntry;
 
 typedef struct {
@@ -165,6 +166,8 @@ typedef struct {
     uint8_t    trig2_bits[8192];
     uint8_t    added_starts[8];
     int32_t    num_added_starts;
+    int32_t    inline_simple_added;
+    int32_t    added_1b_id[256];
     int32_t    added_pair_head[1024];
     AddedEntry *added_entries;
     uint8_t   *added_arena;
@@ -457,7 +460,7 @@ static const uint64_t FAST_LEN_MASK[9] = {
 };
 
 static inline uint32_t fast_cache_index(uint64_t w0, size_t wlen) {
-    uint64_t mixed = (w0 + (uint64_t)wlen * 0xbf58476d1ce4e5b9ULL) * 0x9e3779b97f4a7c15ULL;
+    uint64_t mixed = (w0 + (uint64_t)wlen) * 0x9e3779b97f4a7c15ULL;
     return (uint32_t)(mixed >> (64u - FAST_CACHE_BITS));
 }
 

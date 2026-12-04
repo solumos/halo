@@ -2051,5 +2051,160 @@ def test_inline_c99_nfc_normalizer_matches_rust_with_zero_fallbacks(monkeypatch)
         enc.close()
 
 
+def test_inline_c99_simple_added_tokens_zero_fallbacks_and_prefix_guard(monkeypatch) -> None:
+    """Prefix-free simple added tokens emit inline in C99 with zero fallbacks across ByteLevel & SP-BPE."""
+    # 1. ByteLevel (Qwen3 with NFC): prefix-free simple added tokens (including 1-byte and multi-byte tokens)
+    #    mixed with NFC-unsafe gaps must emit inline in C99 with ZERO C99 fallbacks.
+    bl_tok = _build_real_bpe_backend(_REGEX_BY_NAME["qwen3"], nfc=True)
+    bl_tok.add_special_tokens(
+        [
+            AddedToken("[INST]", special=True),
+            AddedToken("[/INST]", special=True),
+            AddedToken("<|endoftext|>", special=True),
+            AddedToken("\x01", special=True),  # 1-byte added token
+        ]
+    )
+    bl_enc = build_native_bpe_encoder(bl_tok, num_threads=2)
+    assert bl_enc is not None
+    try:
+        docs = [
+            "[INST] hello world [/INST]",
+            "prefix a\u0308 [INST] mid \u1100\u1161\u11a8 [/INST] tail <|endoftext|>",
+            "<|endoftext|>",
+            "\x01abc\x01",
+            "[INST][INST][/INST]",
+            "hello [INST] " + ("world " * 20),
+        ]
+        arr = pa.array(docs, type=pa.string())
+
+        def _forbid_c99_fallbacks(*args, **kwargs):
+            raise AssertionError("Expected 0 C99 fallbacks for prefix-free simple added tokens")
+
+        with monkeypatch.context() as mp:
+            mp.setattr(bl_enc, "_resolve_fallbacks", _forbid_c99_fallbacks)
+            for truncate, max_len, eos_id in ((False, 2048, None), (True, 5, 256), (True, 1, 256)):
+                with bl_enc.worker_cache() as cache:
+                    got = bl_enc.encode_arrow_array(
+                        arr,
+                        bl_tok,
+                        cache,
+                        eos_id=eos_id,
+                        append_eos=(eos_id is not None),
+                        truncate=truncate,
+                        max_length=max_len,
+                    ).to_pylist()
+                ref = []
+                for d in docs:
+                    ids = bl_tok.encode(d, add_special_tokens=False).ids
+                    if truncate:
+                        cap = max_len - 1 if eos_id is not None else max_len
+                        ids = ids[:cap]
+                    if eos_id is not None:
+                        ids = [*ids, eos_id]
+                    ref.append(ids)
+                assert got == ref
+
+        # encode_special_tokens=True must bypass inline added emission and match Rust BPE-split output.
+        bl_tok.encode_special_tokens = True
+        try:
+            with bl_enc.worker_cache() as cache:
+                got_split = bl_enc.encode_arrow_array(
+                    pa.array(["[INST] hello [/INST]"], type=pa.string()),
+                    bl_tok,
+                    cache,
+                    eos_id=None,
+                    append_eos=False,
+                    truncate=False,
+                    max_length=256,
+                ).to_pylist()
+            assert got_split == [bl_tok.encode("[INST] hello [/INST]", add_special_tokens=False).ids]
+        finally:
+            bl_tok.encode_special_tokens = False
+    finally:
+        bl_enc.close()
+
+    # 2. SentencePiece-BPE (Gemma 4): prefix-free simple added tokens also emit inline in C99 with zero fallbacks.
+    sp_vocab: dict[str, int] = {f"<0x{b:02X}>": b for b in range(256)}
+    snid = 256
+    for ch in "abcdefghijklmnopqrstuvwxyz":
+        sp_vocab[ch] = snid
+        snid += 1
+    sp_vocab["\u2581"] = snid
+    snid += 1
+    sp_vocab["<unk>"] = snid
+    sp_vocab["<eos>"] = snid + 1
+    sp_vocab["<start_of_turn>"] = snid + 2
+    sp_tok = Tokenizer(
+        models.BPE(
+            vocab=sp_vocab,
+            merges=[],
+            unk_token="<unk>",
+            fuse_unk=True,
+            byte_fallback=True,
+            ignore_merges=False,
+        )
+    )
+    sp_tok.normalizer = normalizers.Replace(" ", "\u2581")
+    sp_tok.pre_tokenizer = pre_tokenizers.Split(" ", behavior="merged_with_previous", invert=False)
+    sp_tok.post_processor = processors.TemplateProcessing(single="$A", pair="$A $B", special_tokens=[])
+    sp_tok.add_special_tokens(
+        [
+            AddedToken("<unk>", special=True),
+            AddedToken("<eos>", special=True),
+            AddedToken("<start_of_turn>", special=True),
+        ]
+    )
+    sp_enc = build_native_bpe_encoder(sp_tok, num_threads=2)
+    assert sp_enc is not None
+    try:
+        sp_docs = ["<start_of_turn>hello world<eos>", "a <eos> b"]
+        with monkeypatch.context() as mp:
+            mp.setattr(sp_enc, "_resolve_fallbacks", _forbid_c99_fallbacks)
+            with sp_enc.worker_cache() as cache:
+                sp_got = sp_enc.encode_arrow_array(
+                    pa.array(sp_docs, type=pa.string()),
+                    sp_tok,
+                    cache,
+                    eos_id=None,
+                    append_eos=False,
+                    truncate=False,
+                    max_length=256,
+                ).to_pylist()
+        assert sp_got == [sp_tok.encode(d, add_special_tokens=False).ids for d in sp_docs]
+    finally:
+        sp_enc.close()
+
+    # 3. Prefix-overlapping added tokens ("<s>" and "<s>!") must disable inline_simple_added and fall back cleanly.
+    ov_tok = _build_real_bpe_backend(_REGEX_BY_NAME["tekken"], nfc=False)
+    ov_tok.add_special_tokens([AddedToken("<s>", special=True), AddedToken("<s>!", special=True)])
+    ov_enc = build_native_bpe_encoder(ov_tok, num_threads=2)
+    assert ov_enc is not None
+    try:
+        fb_calls = [0]
+        orig_resolve = ov_enc._resolve_fallbacks
+
+        def _count_resolve(*args, **kwargs):
+            fb_calls[0] += 1
+            return orig_resolve(*args, **kwargs)
+
+        ov_docs = ["hello <s>! world <s> end", "<s>!<s>"]
+        with monkeypatch.context() as mp:
+            mp.setattr(ov_enc, "_resolve_fallbacks", _count_resolve)
+            with ov_enc.worker_cache() as cache:
+                ov_got = ov_enc.encode_arrow_array(
+                    pa.array(ov_docs, type=pa.string()),
+                    ov_tok,
+                    cache,
+                    eos_id=None,
+                    append_eos=False,
+                    truncate=False,
+                    max_length=256,
+                ).to_pylist()
+        assert fb_calls[0] > 0, "control: prefix-overlapping added tokens must disable inline_simple_added"
+        assert ov_got == [ov_tok.encode(d, add_special_tokens=False).ids for d in ov_docs]
+    finally:
+        ov_enc.close()
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

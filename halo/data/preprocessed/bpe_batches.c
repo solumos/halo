@@ -402,6 +402,7 @@ typedef struct {
     int32_t               num_chunks;
     int64_t               total_rows;
     int32_t               batch_size;
+    int32_t               encode_flags;
     BpeBatchesResult     *res;
     int32_t               next_batch;
     int32_t               err;
@@ -471,9 +472,47 @@ static void *batch_encode_worker(void *arg) {
                                          : (ctx->total_rows - g_start));
         int32_t ac = find_arrow_chunk(ctx->chunks, ctx->num_chunks, g_start);
 
+        /* Pre-estimate output tokens from the batch's raw byte span to avoid 10x realloc doubling per batch. */
+        int64_t batch_bytes = 0;
+        {
+            int32_t cidx = ac;
+            int64_t rem = (int64_t)num_docs;
+            int64_t cur = g_start;
+            while (rem > 0 && cidx < ctx->num_chunks) {
+                const ArrowChunkDesc *cd = &ctx->chunks[cidx];
+                int64_t l0 = cd->arr_offset + (cur - cd->row_start);
+                int64_t take = (cd->row_start + cd->num_rows) - cur;
+                if (take > rem) take = rem;
+                if (cd->is_large) {
+                    const int64_t *o64 = (const int64_t *)cd->offsets;
+                    batch_bytes += o64[l0 + take] - o64[l0];
+                } else {
+                    const int32_t *o32 = (const int32_t *)cd->offsets;
+                    batch_bytes += (int64_t)o32[l0 + take] - (int64_t)o32[l0];
+                }
+                cur += take;
+                rem -= take;
+                cidx++;
+            }
+        }
+
         IdVec local_ids = {0};
         IdVec *ids_p = (res->pack_mode != 0) ? &scratch_ids : &local_ids;
         ids_p->len = 0;
+        if (batch_bytes > 0) {
+            int64_t est = batch_bytes / 3 + (int64_t)num_docs * 2 + 4096;
+            if (res->cap >= 0) {
+                int64_t cap_bound = (int64_t)num_docs * ((int64_t)res->cap + 1) + 64;
+                if (est > cap_bound) est = cap_bound;
+            }
+            if (est > ids_p->cap) {
+                if (idvec_reserve(ids_p, est) != 0) {
+                    free(local_ids.data);
+                    __atomic_store_n(&ctx->err, -1, __ATOMIC_RELEASE);
+                    break;
+                }
+            }
+        }
 
         int32_t *doc_offs = (res->pack_mode != 0)
             ? scratch_offs
@@ -507,7 +546,8 @@ static void *batch_encode_worker(void *arg) {
             }
             const uint8_t *s = (b1 > b0) ? (cd->data + b0) : NULL;
             if (bpe_encode_one_doc_flags(
-                    m, cache, s, b0, b1, d, ac, res->eos_id, res->cap, 0, ids_p, &fb, doc_offs, &has_empty_doc
+                    m, cache, s, b0, b1, d, ac, res->eos_id, res->cap, ctx->encode_flags,
+                    ids_p, &fb, doc_offs, &has_empty_doc
                 ) != 0) {
                 failed = 1;
                 break;
@@ -598,6 +638,7 @@ BpeBatchesResult *bpe_encode_batches_mt(
     int32_t cap,
     int32_t pack_mode,
     int32_t seq_length,
+    int32_t encode_flags,
     int32_t num_threads
 ) {
     if (!m || num_chunks <= 0 || total_rows <= 0 || batch_size <= 0) return NULL;
@@ -618,7 +659,7 @@ BpeBatchesResult *bpe_encode_batches_mt(
     if (workers > res->num_batches) workers = res->num_batches;
     if (workers > 64) workers = 64;
 
-    BatchEncodeCtx ctx = {m, chunks, num_chunks, total_rows, batch_size, res, 0, 0};
+    BatchEncodeCtx ctx = {m, chunks, num_chunks, total_rows, batch_size, encode_flags, res, 0, 0};
     if (workers == 1) {
         batch_encode_worker(&ctx);
     } else {

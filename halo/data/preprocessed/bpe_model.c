@@ -142,8 +142,8 @@ BpeModel *bpe_model_create(
     const uint8_t *vocab_json, size_t vocab_len,
     const uint8_t *merges_json, size_t merges_len,
     int32_t regex_mode, int32_t ignore_merges, int32_t has_nfc,
-    const uint8_t *added_data, const int32_t *added_offsets, int32_t num_added, int32_t num_vocab_added,
-    int32_t num_threads
+    const uint8_t *added_data, const int32_t *added_offsets, const int32_t *added_ids,
+    int32_t num_added, int32_t num_vocab_added, int32_t inline_simple_added, int32_t num_threads
 ) {
     if (regex_mode < BPE_REGEX_QWEN3 || regex_mode > BPE_REGEX_SP_REPLACE_SPACE) return NULL;
     BpeModel *m = (BpeModel *)calloc(1, sizeof(BpeModel));
@@ -151,10 +151,12 @@ BpeModel *bpe_model_create(
     m->regex_mode = regex_mode;
     m->ignore_merges = ignore_merges ? 1 : 0;
     m->has_nfc = has_nfc ? 1 : 0;
+    m->inline_simple_added = (inline_simple_added && added_ids != NULL && num_added > 0) ? 1 : 0;
     int is_sp_mode = (regex_mode == BPE_REGEX_SP_REPLACE_SPACE);
     for (int i = 0; i < 256; i++) {
         m->byte_to_id[i] = -1;
         m->sp_byte_to_id[i] = -1;
+        m->added_1b_id[i] = -1;
         m->scan_flags[i] = (!is_sp_mode && i >= 0x80) ? 2u : 0u;
     }
     for (int i = 0; i < 128; i++) m->sp_ascii_to_id[i] = -1;
@@ -179,6 +181,7 @@ BpeModel *bpe_model_create(
             m->added_entries[i].off = (uint32_t)s0;
             m->added_entries[i].len = alen;
             m->added_entries[i].next = -1;
+            m->added_entries[i].id = added_ids ? added_ids[i] : -1;
             if (!(m->scan_flags[b0] & 1u)) {
                 m->scan_flags[b0] |= 1u;
                 if (is_sp_mode || b0 < 0x80u) {
@@ -188,6 +191,7 @@ BpeModel *bpe_model_create(
             }
             if (alen == 1) {
                 m->trig1[b0] |= 1u;
+                m->added_1b_id[b0] = m->added_entries[i].id;
             } else {
                 uint8_t b1 = m->added_arena[s0 + 1];
                 uint32_t pair = ((uint32_t)b0 << 8) | (uint32_t)b1;
