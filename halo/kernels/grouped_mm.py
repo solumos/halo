@@ -83,8 +83,11 @@ class _SliceGroupedMMFunction(Function):
             if needs_a
             else None
         )
-        grad_b = torch.zeros(ctx.mat_b_shape, dtype=ctx.mat_b_dtype, device=ctx.mat_b_device) if needs_b else None
-        if grad_output.shape[0] > 0:
+        grad_b = torch.empty(ctx.mat_b_shape, dtype=ctx.mat_b_dtype, device=ctx.mat_b_device) if needs_b else None
+        if grad_output.shape[0] == 0:
+            if grad_b is not None:
+                grad_b.zero_()
+        else:
             with torch.amp.autocast("cuda", enabled=False):
                 start = 0
                 for expert_idx, count in enumerate(counts):
@@ -96,6 +99,8 @@ class _SliceGroupedMMFunction(Function):
                         if grad_b is not None:
                             torch.mm(mat_a[start:end].t(), go_slice, out=grad_b[expert_idx])
                         start = end
+                    elif grad_b is not None:
+                        grad_b[expert_idx].zero_()
         return grad_a, grad_b, None
 
 
