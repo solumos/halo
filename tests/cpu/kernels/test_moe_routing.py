@@ -69,13 +69,14 @@ for use_softmax in (False, True):
                     w_f.backward(gw)
                     w_r.backward(gw)
                     torch.testing.assert_close(logits.grad, logits_ref.grad, rtol=1e-5, atol=1e-5)
-                    if use_softmax:
-                        # Non-selected experts MUST have non-zero gradients under full-E softmax Jacobian!
+                    if use_softmax and not norm_topk_prob:
+                        # Under unnormalized full-E softmax, non-selected experts receive -p_e * dot != 0.
+                        # (When norm_topk_prob=True, p_k / sum_topk(p) is degree-0 homogeneous so Z cancels.)
                         mask = torch.ones((n_tok, n_exp), dtype=torch.bool)
                         mask.scatter_(1, idx_f, False)
                         non_sel_max = logits.grad[mask].abs().max().item()
-                        assert non_sel_max > 1e-6, f"Non-selected softmax grad vanished: {non_sel_max}"
-                    else:
+                        assert non_sel_max > 1e-4, f"Non-selected softmax grad vanished: {non_sel_max}"
+                    elif not use_softmax:
                         mask = torch.ones((n_tok, n_exp), dtype=torch.bool)
                         mask.scatter_(1, idx_f, False)
                         assert logits.grad[mask].abs().max().item() == 0.0
