@@ -7,7 +7,8 @@ from __future__ import annotations
 import pytest
 import torch
 
-from halo.kernels import flash_wide_gqa, tiled_gqa_causal_attention as tiled_attn
+from halo.kernels import flash_wide_gqa
+from halo.kernels import tiled_gqa_causal_attention as tiled_attn
 
 
 def _reference_attention(
