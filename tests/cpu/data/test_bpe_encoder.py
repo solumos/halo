@@ -1222,9 +1222,11 @@ def test_fast_word_cache_short_words_and_sp_sse2_boundaries() -> None:
 
 
 def test_fallback_plan_compiles_regexes_lazily(monkeypatch) -> None:
-    """Added-token fallback regexes are not compiled at model load time and compile lazily on first fallback."""
-    rust_tok = _build_real_bpe_backend(_REGEX_BY_NAME["tekken"], nfc=False)
-    rust_tok.add_special_tokens([AddedToken(f"<SPECIAL_{i}>", special=True) for i in range(32)])
+    """Added-token fallback regexes stay uncompiled for ASCII/inline-added docs and compile lazily on first fallback."""
+    rust_tok = _build_real_bpe_backend(_REGEX_BY_NAME["tekken"], nfc=True)
+    rust_tok.add_special_tokens(
+        [AddedToken(f"<SPECIAL_{i}>", special=True) for i in range(32)] + [AddedToken("<CAF\u00c9>", special=True)]
+    )
     raw_json = rust_tok.to_str().encode("utf-8")
 
     compile_calls = 0
@@ -1242,9 +1244,9 @@ def test_fallback_plan_compiles_regexes_lazily(monkeypatch) -> None:
     enc, _ = built
     lazy = _LazyRustBackend(raw_json)
     try:
-        # Plain ASCII batch triggers zero fallbacks, so regexes must stay uncompiled through load AND encode.
+        # Plain ASCII and ASCII simple added tokens resolve inline in C99, keeping fallback regexes uncompiled.
         assert compile_calls == 0
-        plain = pa.array(["hello world 123", "the quick brown fox"], type=pa.string())
+        plain = pa.array(["hello world 123", "prefix <SPECIAL_7> suffix"], type=pa.string())
         with enc.worker_cache() as cache:
             got_plain = enc.encode_arrow_array(
                 plain, lazy, cache, eos_id=None, append_eos=False, truncate=False, max_length=64
@@ -1252,20 +1254,20 @@ def test_fallback_plan_compiles_regexes_lazily(monkeypatch) -> None:
         assert got_plain == [rust_tok.encode(s, add_special_tokens=False).ids for s in plain.to_pylist()]
         assert compile_calls == 0
 
-        # A document containing an added token triggers lazy compilation once and resolves natively without Rust.
-        with_added = pa.array(["prefix <SPECIAL_7> suffix", "again <SPECIAL_12> end"], type=pa.string())
+        # Non-ASCII added token under NFC falls back to _FallbackPlan, compiling regexes once without loading Rust.
+        with_fb = pa.array(["prefix <CAF\u00c9> suffix", "again <CAF\u00c9> end"], type=pa.string())
         with enc.worker_cache() as cache:
-            got_added = enc.encode_arrow_array(
-                with_added, lazy, cache, eos_id=None, append_eos=False, truncate=False, max_length=64
+            got_fb = enc.encode_arrow_array(
+                with_fb, lazy, cache, eos_id=None, append_eos=False, truncate=False, max_length=64
             ).to_pylist()
-        assert got_added == [rust_tok.encode(s, add_special_tokens=False).ids for s in with_added.to_pylist()]
+        assert got_fb == [rust_tok.encode(s, add_special_tokens=False).ids for s in with_fb.to_pylist()]
         assert compile_calls == 2  # non_norm_re + complex_re compiled once
         assert lazy._backend is None
 
         # Subsequent fallback calls reuse the cached compiled regexes.
         with enc.worker_cache() as cache:
             _ = enc.encode_arrow_array(
-                with_added, lazy, cache, eos_id=None, append_eos=False, truncate=False, max_length=64
+                with_fb, lazy, cache, eos_id=None, append_eos=False, truncate=False, max_length=64
             )
         assert compile_calls == 2
     finally:
