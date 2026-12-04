@@ -741,16 +741,14 @@ def _apply_rms_norm_cast(norm: nn.Module, hidden_states: torch.Tensor, out_dtype
     return norm(hidden_states).to(out_dtype)
 
 
-def _apply_residual_rms_norm_cast(
+def _can_fuse_residual_rms_norm_cast(
     residual_mod: nn.Module,
     norms: tuple[nn.Module, ...],
     blocks: tuple[torch.Tensor, ...],
     partial_block_states: torch.Tensor,
     out_dtype: torch.dtype,
-    *,
-    skip_dxp_box: list[torch.Tensor | None] | None = None,
-) -> tuple[tuple[torch.Tensor, ...], bool]:
-    """Fuse ``BlockAttentionResidual`` with ``Inkling2RMSNorm`` + output cast; returns ``(outputs, fused_used)``."""
+) -> tuple[float, float, torch.Tensor, tuple[torch.Tensor, ...]] | None:
+    """Return ``(res_eps, norm_eps, queries, norm_weights)`` when fused residual+RMSNorm+cast applies, else None."""
     if (
         isinstance(residual_mod, inkling2_modeling.Inkling2BlockAttentionResidual)
         and not _has_module_hooks(residual_mod)
@@ -767,18 +765,43 @@ def _apply_residual_rms_norm_cast(
         if len(eps_vals) == 1 and supports_fused_residual_blocks_rms_norm(
             blocks, partial_block_states, queries, norm_weights, out_dtype
         ):
-            stacked_w = norm_weights[0].unsqueeze(0) if len(norm_weights) == 1 else torch.stack(norm_weights, dim=0)
-            out = fused_attention_residual_blocks_rms_norm(
-                partial_block_states,
-                queries,
-                stacked_w,
-                res_eps,
-                next(iter(eps_vals)),
-                out_dtype,
-                *blocks,
-                skip_dxp_box=skip_dxp_box,
-            )
-            return out.unbind(0), True
+            return res_eps, next(iter(eps_vals)), queries, norm_weights
+    return None
+
+
+def _apply_residual_rms_norm_cast(
+    residual_mod: nn.Module,
+    norms: tuple[nn.Module, ...],
+    blocks: tuple[torch.Tensor, ...],
+    partial_block_states: torch.Tensor,
+    out_dtype: torch.dtype,
+    *,
+    skip_dxp_box: list[torch.Tensor | None] | None = None,
+    accum_dx_blocks_box: list[list[torch.Tensor | None] | None] | None = None,
+    emit_dx_blocks_box: list[list[torch.Tensor | None] | None] | None = None,
+    emit_block_grad_mask: int = 0,
+    emit_last_skip_box: list[torch.Tensor | None] | None = None,
+) -> tuple[tuple[torch.Tensor, ...], bool]:
+    """Fuse ``BlockAttentionResidual`` with ``Inkling2RMSNorm`` + output cast; returns ``(outputs, fused_used)``."""
+    spec = _can_fuse_residual_rms_norm_cast(residual_mod, norms, blocks, partial_block_states, out_dtype)
+    if spec is not None:
+        res_eps, norm_eps, queries, norm_weights = spec
+        stacked_w = norm_weights[0].unsqueeze(0) if len(norm_weights) == 1 else torch.stack(norm_weights, dim=0)
+        out = fused_attention_residual_blocks_rms_norm(
+            partial_block_states,
+            queries,
+            stacked_w,
+            res_eps,
+            norm_eps,
+            out_dtype,
+            *blocks,
+            skip_dxp_box=skip_dxp_box,
+            accum_dx_blocks_box=accum_dx_blocks_box,
+            emit_dx_blocks_box=emit_dx_blocks_box,
+            emit_block_grad_mask=emit_block_grad_mask,
+            emit_last_skip_box=emit_last_skip_box,
+        )
+        return out.unbind(0), True
     res = residual_mod(blocks, partial_block_states)
     return tuple(_apply_rms_norm_cast(norm, state, out_dtype) for norm, state in zip(norms, res, strict=True)), False
 
@@ -864,19 +887,27 @@ def _decoder_layer_blocks_forward(
     conv_mask = kwargs.get("conv_mask")
     cache = kwargs.get("cache")
     extra = {k: v for k, v in kwargs.items() if k not in ("attention_mask", "relative_distance", "conv_mask", "cache")}
+    grad_enabled = torch.is_grad_enabled()
+    attn_accum_box: list[list[torch.Tensor | None] | None] | None = [None] if (grad_enabled and blocks) else None
+    attn_skip_box: list[torch.Tensor | None] | None = [None] if (grad_enabled and self.is_block_boundary) else None
+    fused_attn_in = False
+    attn_inputs_need_grad = False
     if isinstance(self, inkling2_modeling.Inkling2FullDecoderLayer):
         if self.attention_input is None:
             q_in = _apply_rms_norm_cast(self.q_input_layernorm, hidden_states, dtype)
             k_in = _apply_rms_norm_cast(self.k_input_layernorm, hidden_states, dtype)
             v_in = _apply_rms_norm_cast(self.v_input_layernorm, hidden_states, dtype)
         else:
-            (q_in, k_in, v_in), _ = _apply_residual_rms_norm_cast(
+            (q_in, k_in, v_in), fused_attn_in = _apply_residual_rms_norm_cast(
                 self.attention_input,
                 (self.q_input_layernorm, self.k_input_layernorm, self.v_input_layernorm),
                 blocks,
                 hidden_states,
                 dtype,
+                skip_dxp_box=attn_skip_box,
+                accum_dx_blocks_box=attn_accum_box,
             )
+            attn_inputs_need_grad = q_in.requires_grad or k_in.requires_grad or v_in.requires_grad
         hidden_states, _ = self.self_attn(
             hidden_states=q_in,
             key_hidden_states=k_in,
@@ -887,13 +918,21 @@ def _decoder_layer_blocks_forward(
             cache=cache,
             **extra,
         )
+        attn_out_needs_grad = hidden_states.requires_grad
     else:
         if self.attention_input is None:
             attn_in = _apply_rms_norm_cast(self.input_layernorm, hidden_states, dtype)
         else:
-            (attn_in,), _ = _apply_residual_rms_norm_cast(
-                self.attention_input, (self.input_layernorm,), blocks, hidden_states, dtype
+            (attn_in,), fused_attn_in = _apply_residual_rms_norm_cast(
+                self.attention_input,
+                (self.input_layernorm,),
+                blocks,
+                hidden_states,
+                dtype,
+                skip_dxp_box=attn_skip_box,
+                accum_dx_blocks_box=attn_accum_box,
             )
+            attn_inputs_need_grad = attn_in.requires_grad
         hidden_states, _ = self.self_attn(
             hidden_states=attn_in,
             attention_mask=attention_mask,
@@ -902,6 +941,7 @@ def _decoder_layer_blocks_forward(
             cache=cache,
             **extra,
         )
+        attn_out_needs_grad = hidden_states.requires_grad
     if self.is_block_boundary:
         residual = hidden_states = _apply_post_conv_residual(
             self.post_attention_convolution,
@@ -924,12 +964,41 @@ def _decoder_layer_blocks_forward(
             extra=extra,
         )
     prefetched = _maybe_prefetch_mlp_frozen_bank(self.mlp, dtype, hidden_states.shape[0] * hidden_states.shape[1])
-    skip_box: list[torch.Tensor | None] | None = (
-        [None] if (torch.is_grad_enabled() and residual.requires_grad) else None
-    )
+    skip_box: list[torch.Tensor | None] | None = [None] if (grad_enabled and residual.requires_grad) else None
+    mlp_blocks = blocks
+    emit_mask = 0
+    emit_dx_box: list[list[torch.Tensor | None] | None] | None = None
+    emit_last_box: list[torch.Tensor | None] | None = None
+    if (
+        fused_attn_in
+        and attn_inputs_need_grad
+        and attn_out_needs_grad
+        and grad_enabled
+        and residual.requires_grad
+        and (attn_accum_box is not None or attn_skip_box is not None)
+        and _can_fuse_residual_rms_norm_cast(
+            self.mlp_input, (self.post_attention_layernorm,), blocks, hidden_states, dtype
+        )
+        is not None
+    ):
+        for idx, blk in enumerate(blocks):
+            if blk.requires_grad:
+                emit_mask |= 1 << idx
+        if emit_mask != 0:
+            mlp_blocks = tuple(blk.detach() if blk.requires_grad else blk for blk in blocks)
+            emit_dx_box = attn_accum_box
+            emit_last_box = attn_skip_box
     try:
         (mlp_in,), fused_mlp_in = _apply_residual_rms_norm_cast(
-            self.mlp_input, (self.post_attention_layernorm,), blocks, hidden_states, dtype, skip_dxp_box=skip_box
+            self.mlp_input,
+            (self.post_attention_layernorm,),
+            mlp_blocks,
+            hidden_states,
+            dtype,
+            skip_dxp_box=skip_box,
+            emit_dx_blocks_box=emit_dx_box,
+            emit_block_grad_mask=emit_mask,
+            emit_last_skip_box=emit_last_box,
         )
         hidden_states = self.mlp(mlp_in)
     finally:

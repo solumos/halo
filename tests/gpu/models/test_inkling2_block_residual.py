@@ -446,6 +446,108 @@ def check_fused_residual_rms_norm_and_multitile_fallback() -> None:
     log("  fused residual+RMSNorm single-tile (2304/4608), multi-tile (9000), skip_dxp, write_mask==0: PASS")
 
 
+def check_dx_blocks_accum_and_no_grad_stats() -> None:
+    """In-place ``dx_blocks`` accumulation (``mlp_input`` -> ``attention_input``) across non-boundary and boundary
+    layers (1q single-tile, 1q multi-tile H=9000, 3q full-attn, mixed frozen blocks) and ``no_grad`` ``SAVE_STATS=False``
+    match unfused eager math."""
+    gen = torch.Generator(device=DEV).manual_seed(53)
+    eps, norm_eps = 1e-6, 1e-5
+    for hidden, num_q, is_boundary, req_b0, req_p in (
+        (4608, 1, False, True, True),
+        (4608, 1, True, True, True),
+        (4608, 1, True, False, True),
+        (4608, 1, True, True, False),
+        (4608, 3, False, True, True),
+        (4608, 3, True, True, True),
+        (9000, 1, True, True, True),
+    ):
+        num_blocks = 3
+        b_list = [
+            torch.randn(1, 23, hidden, device=DEV, dtype=torch.bfloat16, generator=gen) for _ in range(num_blocks)
+        ]
+        p_attn0 = torch.randn(1, 23, hidden, device=DEV, dtype=torch.bfloat16, generator=gen)
+        q_attn0 = torch.randn(num_q, hidden, device=DEV, dtype=torch.bfloat16, generator=gen)
+        nw_attn0 = torch.randn(num_q, hidden, device=DEV, dtype=torch.bfloat16, generator=gen)
+        q_mlp0 = torch.randn(1, hidden, device=DEV, dtype=torch.bfloat16, generator=gen)
+        nw_mlp0 = torch.randn(1, hidden, device=DEV, dtype=torch.bfloat16, generator=gen)
+        dy_mlp = torch.randn(1, 1, 23, hidden, device=DEV, dtype=torch.bfloat16, generator=gen)
+
+        def _eager_res_norm(blocks_in, partial_in, q_in, nw_in):
+            stacked = torch.stack([*(b.float() for b in blocks_in), partial_in.float()], dim=-2)
+            normed = stacked * torch.rsqrt(stacked.square().mean(-1, keepdim=True) + eps)
+            w = (normed @ q_in.float().T * (hidden**-0.5)).softmax(dim=-2)
+            res = (w.transpose(-1, -2) @ normed).permute(2, 0, 1, 3)
+            return (
+                res * torch.rsqrt(res.square().mean(-1, keepdim=True) + norm_eps) * nw_in.float()[:, None, None, :]
+            ).to(torch.bfloat16)
+
+        with torch.no_grad():
+            y_ng = fused_attention_residual_blocks_rms_norm(
+                p_attn0, q_attn0, nw_attn0, eps, norm_eps, torch.bfloat16, *b_list
+            )
+            y_ng_ref = _eager_res_norm(b_list, p_attn0, q_attn0, nw_attn0)
+            torch.testing.assert_close(y_ng, y_ng_ref, rtol=2e-2, atol=2e-2)
+
+        b_refs = [b.clone().requires_grad_(req_b0 if i == 0 else True) for i, b in enumerate(b_list)]
+        p_ref = p_attn0.clone().requires_grad_(req_p)
+        attn_ref = _eager_res_norm(b_refs, p_ref, q_attn0, nw_attn0)
+        res_ref = attn_ref.float().mean(dim=0) + (0.0 if is_boundary else p_ref.float())
+        mlp_blocks_ref = (*b_refs, p_ref) if is_boundary else tuple(b_refs)
+        out_ref = _eager_res_norm(mlp_blocks_ref, res_ref, q_mlp0, nw_mlp0)
+        out_ref.backward(dy_mlp)
+
+        b_f = [b.clone().requires_grad_(req_b0 if i == 0 else True) for i, b in enumerate(b_list)]
+        p_f = p_attn0.clone().requires_grad_(req_p)
+        accum_box: list[list[torch.Tensor | None] | None] = [None]
+        skip_box: list[torch.Tensor | None] | None = [None] if is_boundary else None
+        attn_f = fused_attention_residual_blocks_rms_norm(
+            p_f,
+            q_attn0,
+            nw_attn0,
+            eps,
+            norm_eps,
+            torch.bfloat16,
+            *b_f,
+            skip_dxp_box=skip_box,
+            accum_dx_blocks_box=accum_box,
+        )
+        res_f = attn_f.float().mean(dim=0) + (0.0 if is_boundary else p_f.float())
+        mlp_blocks_full = (*b_f, p_f) if is_boundary else tuple(b_f)
+        emit_mask = 0
+        for idx, blk in enumerate(mlp_blocks_full):
+            if blk.requires_grad:
+                emit_mask |= 1 << idx
+        mlp_blocks_det = tuple(blk.detach() if blk.requires_grad else blk for blk in mlp_blocks_full)
+        out_f = fused_attention_residual_blocks_rms_norm(
+            res_f,
+            q_mlp0,
+            nw_mlp0,
+            eps,
+            norm_eps,
+            torch.bfloat16,
+            *mlp_blocks_det,
+            emit_dx_blocks_box=accum_box,
+            emit_block_grad_mask=emit_mask,
+            emit_last_skip_box=skip_box,
+        )
+        out_f.backward(dy_mlp)
+
+        assert accum_box[0] is None
+        if skip_box is not None:
+            assert skip_box[0] is None
+        torch.testing.assert_close(out_f, out_ref, rtol=2e-2, atol=2e-2)
+        for i, (got_b, ref_b) in enumerate(zip(b_f, b_refs, strict=True)):
+            if req_b0 if i == 0 else True:
+                torch.testing.assert_close(got_b.grad, ref_b.grad, rtol=3e-2, atol=3e-2)
+            else:
+                assert got_b.grad is None
+        if req_p:
+            torch.testing.assert_close(p_f.grad, p_ref.grad, rtol=3e-2, atol=3e-2)
+        else:
+            assert p_f.grad is None
+    log("  in-place dx_blocks accum (non-boundary & boundary, 1q/3q/9000, mixed frozen) + no_grad SAVE_STATS: PASS")
+
+
 @gpu_test_main(exact_world_size=1, prefix="inkling2_block_residual", partial_state=False)
 def run(ctx) -> dict:
     checks: dict[str, bool] = {}
@@ -459,6 +561,7 @@ def run(ctx) -> dict:
         "fused_residual_rms_norm_and_multitile_fallback",
         check_fused_residual_rms_norm_and_multitile_fallback,
     )
+    record_check(checks, "dx_blocks_accum_and_no_grad_stats", check_dx_blocks_accum_and_no_grad_stats)
     return {"checks": checks}
 
 

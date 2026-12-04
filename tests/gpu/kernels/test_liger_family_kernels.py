@@ -17,6 +17,7 @@ from transformers.models.auto.configuration_auto import CONFIG_MAPPING
 
 from halo.distributed.expert_parallel.config import EPConfig
 from halo.distributed.expert_parallel.parallelize import apply_ep_layers
+from halo.model_loading.liger.cross_entropy import liger_fused_linear_cross_entropy
 from halo.model_loading.liger.family_specs import LIGER_FAMILY_SPECS
 from halo.models.families.inkling2 import apply_inkling2_patches
 from tests.common.ep_reference import compare_grad, ep_layers
@@ -422,6 +423,76 @@ def _check_fused_head(model_type, tiny_config, device) -> None:
     assert worst_cos > GRAD_COS_MIN, f"{model_type} gradient {worst_name} diverged (cos={worst_cos:.5f})"
 
 
+def _check_flce_ignored_row_compaction(device) -> None:
+    """Large-vocab ``ignore_index`` row compaction in ``liger_fused_linear_cross_entropy`` matches the uncompacted path
+    across 50%-ignored, 100%-ignored, ``mean``/``sum``, frozen/trainable ``weight`` + ``bias``, token accuracy,
+    predicted tokens, and ``NaN`` upstream gradients."""
+    torch.manual_seed(SEED)
+    n_rows, hidden, vocab = 512, 256, 65536
+    x0 = torch.randn(n_rows, hidden, device=device, dtype=torch.bfloat16)
+    w0 = torch.randn(vocab, hidden, device=device, dtype=torch.bfloat16) * 0.02
+    b0 = torch.randn(vocab, device=device, dtype=torch.bfloat16) * 0.02
+    target_half = torch.randint(0, vocab, (n_rows,), device=device, dtype=torch.int64)
+    target_half[::2] = -100
+    target_all_ign = torch.full((n_rows,), -100, device=device, dtype=torch.int64)
+
+    def _run_pair(target, reduction, req_w, use_bias, grad_val, softcap):
+        results = {}
+        for mode_name, debug_mode in (("uncompacted", "warn"), ("compacted", "default")):
+            x = x0.clone().requires_grad_(True)
+            w = w0.clone().requires_grad_(req_w)
+            b = b0.clone().requires_grad_(req_w) if use_bias else None
+            prev = torch.cuda.get_sync_debug_mode()
+            torch.cuda.set_sync_debug_mode(debug_mode)
+            try:
+                out = liger_fused_linear_cross_entropy(
+                    x,
+                    w,
+                    target,
+                    bias=b,
+                    ignore_index=-100,
+                    reduction=reduction,
+                    softcap=softcap,
+                    return_token_accuracy=True,
+                    return_predicted_tokens=True,
+                )
+                g_out = torch.tensor(grad_val, device=device, dtype=out.loss.dtype)
+                out.loss.backward(g_out)
+            finally:
+                torch.cuda.set_sync_debug_mode(prev)
+            results[mode_name] = (
+                out.loss.detach(),
+                out.token_accuracy.detach(),
+                out.predicted_tokens.detach(),
+                x.grad.detach(),
+                None if w.grad is None else w.grad.detach(),
+                None if (b is None or b.grad is None) else b.grad.detach(),
+            )
+        ref = results["uncompacted"]
+        got = results["compacted"]
+        torch.testing.assert_close(got[0], ref[0], rtol=1e-4, atol=1e-4)
+        torch.testing.assert_close(got[1], ref[1], rtol=1e-5, atol=1e-5)
+        assert torch.equal(got[2], ref[2]), "predicted_tokens mismatch"
+        if torch.isnan(torch.tensor(grad_val)):
+            assert torch.isnan(got[3]).all(), "NaN grad_output must propagate NaN to all rows including ignored"
+            if req_w:
+                assert torch.isnan(got[4]).all()
+        else:
+            torch.testing.assert_close(got[3], ref[3], rtol=2e-2, atol=2e-2)
+            if req_w:
+                torch.testing.assert_close(got[4], ref[4], rtol=2e-2, atol=2e-2)
+                if use_bias:
+                    torch.testing.assert_close(got[5], ref[5], rtol=2e-2, atol=2e-2)
+
+    _run_pair(target_half, "mean", False, False, 1.0, 30.0)
+    _run_pair(target_half, "sum", True, True, 0.5, 30.0)
+    _run_pair(target_half, "mean", True, False, 1.0, None)
+    _run_pair(target_half, "mean", False, False, float("nan"), 30.0)
+    _run_pair(target_all_ign, "mean", True, True, 1.0, 30.0)
+    _run_pair(target_all_ign, "sum", False, False, float("nan"), 30.0)
+    log("  flce_ignored_row_compaction (50%/100% ignored, mean/sum, softcap/plain, NaN grad): PASS")
+
+
 @gpu_test_main(min_world_size=1, prefix="test_liger_family_kernels")
 def run(ctx) -> dict:
     checks: dict[str, bool] = {}
@@ -431,6 +502,7 @@ def run(ctx) -> dict:
     stock = {spec.model_types[0]: _snapshot_stock_classes(spec) for spec in NATIVE_SPECS}
 
     log("\n--- fused head (whole model) ---")
+    record_check(checks, "flce_ignored_row_compaction", lambda: _check_flce_ignored_row_compaction(ctx.device))
     for model_type, tiny_config in FUSED_HEAD_FAMILIES.items():
         record_check(
             checks,
