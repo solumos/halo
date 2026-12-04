@@ -24,6 +24,8 @@ _FACTORIZED_BIAS_BUDGET_BYTES = 512 * 1024 * 1024
 _DKV_SPLIT_THRESHOLD_CTAS = 384
 _DKV_TARGET_CTAS = 768
 
+_enable_fused_drel = True
+
 
 class FactorizedRelativeBias(NamedTuple):
     """Unmaterialized ``[B, H, L, d_rel]`` relative states and ``[d_rel, extent]`` projection."""
@@ -563,6 +565,8 @@ def _inkling2_attn_bwd_dq_dbias_kernel(
     valid_ptr,
     dq_ptr,
     dbias_ptr,
+    proj_ptr,
+    drel_ptr,
     heads,
     group_size,
     seq_len,
@@ -592,10 +596,15 @@ def _inkling2_attn_bwd_dq_dbias_kernel(
     stride_dbb,
     stride_dbh,
     stride_dbq,
+    stride_pr,
+    stride_drb,
+    stride_drh,
+    stride_drl,
     HAS_PAD_MASK: tl.constexpr,
     HAS_FAR: tl.constexpr,
     COMPUTE_DQ: tl.constexpr,
     COMPUTE_DBIAS: tl.constexpr,
+    COMPUTE_DREL: tl.constexpr,
     EVEN_D: tl.constexpr,
     INPUT_PRECISION: tl.constexpr,
     BLOCK_M: tl.constexpr,
@@ -642,6 +651,23 @@ def _inkling2_attn_bwd_dq_dbias_kernel(
         valid_base = valid_ptr + b * seq_len
 
     dq = tl.zeros([BLOCK_M, HEAD_DIM_PADDED], dtype=tl.float32)
+    if COMPUTE_DREL:
+        dr0 = tl.zeros([BLOCK_M], dtype=tl.float32)
+        dr1 = tl.zeros([BLOCK_M], dtype=tl.float32)
+        dr2 = tl.zeros([BLOCK_M], dtype=tl.float32)
+        dr3 = tl.zeros([BLOCK_M], dtype=tl.float32)
+        dr4 = tl.zeros([BLOCK_M], dtype=tl.float32)
+        dr5 = tl.zeros([BLOCK_M], dtype=tl.float32)
+        dr6 = tl.zeros([BLOCK_M], dtype=tl.float32)
+        dr7 = tl.zeros([BLOCK_M], dtype=tl.float32)
+        dr8 = tl.zeros([BLOCK_M], dtype=tl.float32)
+        dr9 = tl.zeros([BLOCK_M], dtype=tl.float32)
+        dr10 = tl.zeros([BLOCK_M], dtype=tl.float32)
+        dr11 = tl.zeros([BLOCK_M], dtype=tl.float32)
+        dr12 = tl.zeros([BLOCK_M], dtype=tl.float32)
+        dr13 = tl.zeros([BLOCK_M], dtype=tl.float32)
+        dr14 = tl.zeros([BLOCK_M], dtype=tl.float32)
+        dr15 = tl.zeros([BLOCK_M], dtype=tl.float32)
 
     k0 = k_start
     if HAS_FAR:
@@ -706,6 +732,63 @@ def _inkling2_attn_bwd_dq_dbias_kernel(
         dp = tl.dot(do, tl.trans(v), input_precision=INPUT_PRECISION)
         ds = tl.where(valid_pair, p * (dp - delta[:, None]), 0.0)
 
+        if COMPUTE_DREL:
+            db_val = tl.where(bias_mask, ds, 0.0)
+            dist_i64 = dist.to(tl.int64)
+            dr0 += tl.sum(
+                db_val * tl.load(proj_ptr + 0 * stride_pr + dist_i64, mask=bias_mask, other=0.0).to(tl.float32), axis=1
+            )
+            dr1 += tl.sum(
+                db_val * tl.load(proj_ptr + 1 * stride_pr + dist_i64, mask=bias_mask, other=0.0).to(tl.float32), axis=1
+            )
+            dr2 += tl.sum(
+                db_val * tl.load(proj_ptr + 2 * stride_pr + dist_i64, mask=bias_mask, other=0.0).to(tl.float32), axis=1
+            )
+            dr3 += tl.sum(
+                db_val * tl.load(proj_ptr + 3 * stride_pr + dist_i64, mask=bias_mask, other=0.0).to(tl.float32), axis=1
+            )
+            dr4 += tl.sum(
+                db_val * tl.load(proj_ptr + 4 * stride_pr + dist_i64, mask=bias_mask, other=0.0).to(tl.float32), axis=1
+            )
+            dr5 += tl.sum(
+                db_val * tl.load(proj_ptr + 5 * stride_pr + dist_i64, mask=bias_mask, other=0.0).to(tl.float32), axis=1
+            )
+            dr6 += tl.sum(
+                db_val * tl.load(proj_ptr + 6 * stride_pr + dist_i64, mask=bias_mask, other=0.0).to(tl.float32), axis=1
+            )
+            dr7 += tl.sum(
+                db_val * tl.load(proj_ptr + 7 * stride_pr + dist_i64, mask=bias_mask, other=0.0).to(tl.float32), axis=1
+            )
+            dr8 += tl.sum(
+                db_val * tl.load(proj_ptr + 8 * stride_pr + dist_i64, mask=bias_mask, other=0.0).to(tl.float32), axis=1
+            )
+            dr9 += tl.sum(
+                db_val * tl.load(proj_ptr + 9 * stride_pr + dist_i64, mask=bias_mask, other=0.0).to(tl.float32), axis=1
+            )
+            dr10 += tl.sum(
+                db_val * tl.load(proj_ptr + 10 * stride_pr + dist_i64, mask=bias_mask, other=0.0).to(tl.float32),
+                axis=1,
+            )
+            dr11 += tl.sum(
+                db_val * tl.load(proj_ptr + 11 * stride_pr + dist_i64, mask=bias_mask, other=0.0).to(tl.float32),
+                axis=1,
+            )
+            dr12 += tl.sum(
+                db_val * tl.load(proj_ptr + 12 * stride_pr + dist_i64, mask=bias_mask, other=0.0).to(tl.float32),
+                axis=1,
+            )
+            dr13 += tl.sum(
+                db_val * tl.load(proj_ptr + 13 * stride_pr + dist_i64, mask=bias_mask, other=0.0).to(tl.float32),
+                axis=1,
+            )
+            dr14 += tl.sum(
+                db_val * tl.load(proj_ptr + 14 * stride_pr + dist_i64, mask=bias_mask, other=0.0).to(tl.float32),
+                axis=1,
+            )
+            dr15 += tl.sum(
+                db_val * tl.load(proj_ptr + 15 * stride_pr + dist_i64, mask=bias_mask, other=0.0).to(tl.float32),
+                axis=1,
+            )
         if COMPUTE_DBIAS:
             # Each (b, h, q, q - k) maps 1-to-1 to a unique (b, h, q, k): plain coalesced store, zero atomics.
             # Write zeros for masked positions in-tile so grad_bias needs no full-buffer torch.zeros memset.
@@ -730,6 +813,20 @@ def _inkling2_attn_bwd_dq_dbias_kernel(
                 zero_ptrs = dbias_base + offs_m[:, None].to(tl.int64) * stride_dbq + offs_e[None, :].to(tl.int64)
                 tl.store(zero_ptrs, zeros_tile, mask=zero_mask)
                 d0 += BLOCK_N
+
+    if COMPUTE_DREL:
+        g0 = tl.reshape(tl.join(tl.join(dr0, dr8), tl.join(dr4, dr12)), [BLOCK_M, 4])
+        g2 = tl.reshape(tl.join(tl.join(dr2, dr10), tl.join(dr6, dr14)), [BLOCK_M, 4])
+        g1 = tl.reshape(tl.join(tl.join(dr1, dr9), tl.join(dr5, dr13)), [BLOCK_M, 4])
+        g3 = tl.reshape(tl.join(tl.join(dr3, dr11), tl.join(dr7, dr15)), [BLOCK_M, 4])
+        e_even = tl.reshape(tl.join(g0, g2), [BLOCK_M, 8])
+        e_odd = tl.reshape(tl.join(g1, g3), [BLOCK_M, 8])
+        drel_tile = tl.reshape(tl.join(e_even, e_odd), [BLOCK_M, 16])
+        offs_r = tl.arange(0, 16)
+        drel_ptrs = (
+            drel_ptr + b * stride_drb + h * stride_drh + offs_m[:, None].to(tl.int64) * stride_drl + offs_r[None, :]
+        )
+        tl.store(drel_ptrs, drel_tile.to(drel_ptr.dtype.element_ty), mask=q_in[:, None])
 
     if COMPUTE_DQ:
         dq = dq * scaling
@@ -1130,6 +1227,8 @@ def _launch_bwd_dq_chunk(
     input_precision: str,
     has_far: bool = False,
     use_wide_far: bool = False,
+    proj: torch.Tensor | None = None,
+    grad_rel: torch.Tensor | None = None,
 ) -> None:
     batch, heads, seq_len, head_dim = query.shape
     kv_heads = key.shape[1]
@@ -1137,6 +1236,9 @@ def _launch_bwd_dq_chunk(
     dq_bm, dq_bn, dq_bn_far, dq_warps, dq_stages = _resolve_bwd_dq_config(query.dtype, head_dim_padded, use_wide_far)
     dq_buf = grad_q if grad_q is not None else query
     db_buf = grad_bias if grad_bias is not None else position_bias
+    compute_drel = proj is not None and grad_rel is not None
+    proj_buf = proj if compute_drel else position_bias
+    drel_buf = grad_rel if compute_drel else query
     grid_q = (batch * heads, triton.cdiv(seq_len, dq_bm))
     _inkling2_attn_bwd_dq_dbias_kernel[grid_q](
         query,
@@ -1150,6 +1252,8 @@ def _launch_bwd_dq_chunk(
         valid if valid is not None else first,
         dq_buf,
         db_buf,
+        proj_buf,
+        drel_buf,
         heads,
         heads // kv_heads,
         seq_len,
@@ -1179,10 +1283,15 @@ def _launch_bwd_dq_chunk(
         db_buf.stride(0),
         db_buf.stride(1),
         db_buf.stride(2),
+        proj_buf.stride(0) if compute_drel else 0,
+        drel_buf.stride(0),
+        drel_buf.stride(1),
+        drel_buf.stride(2),
         HAS_PAD_MASK=valid is not None,
         HAS_FAR=has_far,
         COMPUTE_DQ=grad_q is not None,
         COMPUTE_DBIAS=grad_bias is not None,
+        COMPUTE_DREL=compute_drel,
         EVEN_D=even_d,
         INPUT_PRECISION=input_precision,
         BLOCK_M=dq_bm,
@@ -1667,7 +1776,16 @@ class _FusedInkling2AttentionFactorized(torch.autograd.Function):
                 else None
             )
             delta_buf = torch.empty((b_chunk * max_h_chunk * seq_len,), device=query.device, dtype=torch.float32)
-            proj_t = proj.t().contiguous() if need_dr else None
+            fuse_drel = (
+                _enable_fused_drel
+                and need_dr
+                and not need_dproj
+                and d_rel == 16
+                and proj.stride(-1) == 1
+                and grad_rel is not None
+                and grad_rel.stride(-1) == 1
+            )
+            proj_t = proj.t().contiguous() if (need_dr and not fuse_drel) else None
 
             for b0 in range(0, batch, b_chunk):
                 b1 = min(b0 + b_chunk, batch)
@@ -1741,7 +1859,7 @@ class _FusedInkling2AttentionFactorized(torch.autograd.Function):
                             has_far=has_far_active,
                         )
                     if need_dq or need_dbias:
-                        dbias_c = bias_c if need_dbias else None
+                        dbias_c = bias_c if (need_dbias and not fuse_drel) else None
                         _launch_bwd_dq_chunk(
                             q_c,
                             k_c,
@@ -1760,8 +1878,10 @@ class _FusedInkling2AttentionFactorized(torch.autograd.Function):
                             input_precision,
                             has_far=has_far_active,
                             use_wide_far=use_wide_far,
+                            proj=proj if fuse_drel else None,
+                            grad_rel=grad_rel[b0:b1, h0:h1] if fuse_drel else None,
                         )
-                        if need_dr:
+                        if need_dr and not fuse_drel:
                             if b_len == 1 or h_len == heads:
                                 torch.matmul(dbias_c, proj_t, out=grad_rel[b0:b1, h0:h1])
                             else:
@@ -1904,6 +2024,29 @@ def warm_inkling2_attention_kernels(
             delta0 = torch.zeros((1, heads, seq_len), device=device, dtype=torch.float32)
             dq0 = _alloc_grad_matching_layout(q0)
             db0 = torch.zeros_like(b0)
+            proj0 = torch.zeros((16, warm_extent), device=device, dtype=dtype)
+            drel0 = torch.zeros((1, heads, seq_len, 16), device=device, dtype=dtype)
+            _launch_bwd_dq_chunk(
+                q0,
+                k0,
+                v0,
+                b0,
+                go0,
+                lse0,
+                delta0,
+                first,
+                valid,
+                dq0,
+                None,
+                float(scaling),
+                padded,
+                even_d,
+                input_precision,
+                has_far=False,
+                use_wide_far=False,
+                proj=proj0,
+                grad_rel=drel0,
+            )
             for wide_far in (False, True):
                 for gated_far in (False, True):
                     _launch_fwd_chunk(
@@ -1924,7 +2067,7 @@ def warm_inkling2_attention_kernels(
                         has_far=True,
                         use_wide_far=wide_far,
                     )
-                for db_far in (db0, None):
+                for db_far, p_far, dr_far in ((db0, None, None), (None, None, None), (None, proj0, drel0)):
                     _launch_bwd_dq_chunk(
                         q0,
                         k0,
@@ -1943,6 +2086,8 @@ def warm_inkling2_attention_kernels(
                         input_precision,
                         has_far=True,
                         use_wide_far=wide_far,
+                        proj=p_far,
+                        grad_rel=dr_far,
                     )
             dk0 = _alloc_grad_matching_layout(k0)
             dv0 = _alloc_grad_matching_layout(v0)
