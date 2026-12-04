@@ -68,10 +68,12 @@ class _RecordingLayer(StubEPLayerBase):
         self.events: list[tuple] = []
         self.dispatcher = _RecordingDispatcher(self.events)
 
-    def _grouped_expert_ffn(self, sorted_tokens, offs, sorted_expert_ids, output_dtype):
+    def _grouped_expert_ffn(self, sorted_tokens, offs, sorted_expert_ids, output_dtype, *, recv_counts=None):
         """Only the warm-up calls the real FFN, the compute being stubbed."""
         self.events.append(("warm_gemm", sorted_tokens.shape[0] // self.experts_per_rank))
-        return super()._grouped_expert_ffn(sorted_tokens, offs, sorted_expert_ids, output_dtype)
+        return super()._grouped_expert_ffn(
+            sorted_tokens, offs, sorted_expert_ids, output_dtype, recv_counts=recv_counts
+        )
 
     def _warm_expert_activation(self, gate_up: torch.Tensor) -> torch.Tensor:
         self.events.append(("warm", tuple(gate_up.shape), torch.is_grad_enabled()))
