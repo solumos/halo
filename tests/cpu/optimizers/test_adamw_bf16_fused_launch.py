@@ -637,9 +637,9 @@ def test_adamw_bf16_settle_step_positional_and_load_state_dict_resets_caches():
     p.grad = torch.ones_like(p)
     opt = AdamWBF16([("w", p)], lr=1e-2)
     opt.step()
-    assert opt._initialized_state_params == 1
     opt.skip_next_step_if(torch.tensor(True))
     opt.step()
+    assert opt._initialized_state_params == 1
     opt.settle_step(True)
     assert opt.state[p]["step"] == 1
     sd = opt.state_dict()
