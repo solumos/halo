@@ -2431,18 +2431,24 @@ def warm_muse_spark_kernels(
         w = torch.zeros(hidden, device=device, dtype=weight_dtype, requires_grad=True)
         out = centered_rms_norm(x, w, eps)
         torch.autograd.grad(out, (x, w), torch.ones_like(out))
+        out_frozen_w = centered_rms_norm(x, w.detach(), eps)
+        torch.autograd.grad(out_frozen_w, (x,), torch.ones_like(out_frozen_w))
     for hidden, eps in sorted(input_scaled_layouts):
         x = torch.zeros(1, hidden, device=device, dtype=dtype, requires_grad=True)
         w = torch.zeros(hidden, device=device, dtype=weight_dtype, requires_grad=True)
         out = input_scaled_rms_norm(x, w, eps)
         torch.autograd.grad(out, (x, w), torch.ones_like(out))
+        out_frozen_w = input_scaled_rms_norm(x, w.detach(), eps)
+        torch.autograd.grad(out_frozen_w, (x,), torch.ones_like(out_frozen_w))
     for hidden, temperature, eps in sorted(residual_layouts):
         res = torch.zeros(1, hidden, device=device, dtype=dtype, requires_grad=True)
         hid = torch.zeros(1, hidden, device=device, dtype=dtype, requires_grad=True)
         gate = torch.zeros(hidden, device=device, dtype=weight_dtype, requires_grad=True)
         out = residual_gate_mix(res, hid, gate, temperature, eps)
         torch.autograd.grad(out, (res, hid, gate), torch.ones_like(out))
-        # Layer 0 under LoRA has a frozen embedding residual (WRITE_RES=False, WRITE_HID=True).
+        # LoRA layers 1..N have frozen gates (WRITE_GATE=False); layer 0 also has a frozen embedding residual.
+        out_frozen_g = residual_gate_mix(res, hid, gate.detach(), temperature, eps)
+        torch.autograd.grad(out_frozen_g, (res, hid), torch.ones_like(out_frozen_g))
         out_frozen_res = residual_gate_mix(res.detach(), hid, gate.detach(), temperature, eps)
         torch.autograd.grad(out_frozen_res, (hid,), torch.ones_like(out_frozen_res))
     for hidden, temperature, gate_eps, norm_eps in sorted(fused_attn_res_layouts):
@@ -2451,6 +2457,8 @@ def warm_muse_spark_kernels(
         gate = torch.zeros(hidden, device=device, dtype=weight_dtype, requires_grad=True)
         out = rms_norm_residual_gate(res, x, gate, temperature, gate_eps, norm_eps)
         torch.autograd.grad(out, (res, x, gate), torch.ones_like(out))
+        out_frozen_g = rms_norm_residual_gate(res, x, gate.detach(), temperature, gate_eps, norm_eps)
+        torch.autograd.grad(out_frozen_g, (res, x), torch.ones_like(out_frozen_g))
         out_frozen_res = rms_norm_residual_gate(res.detach(), x, gate.detach(), temperature, gate_eps, norm_eps)
         torch.autograd.grad(out_frozen_res, (x,), torch.ones_like(out_frozen_res))
     for hidden, temperature, gate_eps, norm1_eps, norm2_eps in sorted(fused_attn_res_pre_ffn_layouts):
@@ -2464,6 +2472,10 @@ def warm_muse_spark_kernels(
             res, x, gate, pw, temperature, gate_eps, norm1_eps, norm2_eps
         )
         torch.autograd.grad((r_out, n_out), (res, x, gate, pw), (torch.ones_like(r_out), torch.ones_like(n_out)))
+        r_fg, n_fg = rms_norm_residual_gate_centered_norm(
+            res, x, gate.detach(), pw.detach(), temperature, gate_eps, norm1_eps, norm2_eps
+        )
+        torch.autograd.grad((r_fg, n_fg), (res, x), (torch.ones_like(r_fg), torch.ones_like(n_fg)))
         r_f, n_f = rms_norm_residual_gate_centered_norm(
             res.detach(), x, gate.detach(), pw.detach(), temperature, gate_eps, norm1_eps, norm2_eps
         )
@@ -2475,6 +2487,10 @@ def warm_muse_spark_kernels(
         gate = torch.zeros(hidden, device=device, dtype=weight_dtype, requires_grad=True)
         out = input_scaled_rms_norm_residual_gate(res, x, w, gate, temperature, gate_eps, norm_eps)
         torch.autograd.grad(out, (res, x, w, gate), torch.ones_like(out))
+        out_frozen_g = input_scaled_rms_norm_residual_gate(
+            res, x, w.detach(), gate.detach(), temperature, gate_eps, norm_eps
+        )
+        torch.autograd.grad(out_frozen_g, (res, x), torch.ones_like(out_frozen_g))
         out_frozen_res = input_scaled_rms_norm_residual_gate(
             res.detach(), x, w.detach(), gate.detach(), temperature, gate_eps, norm_eps
         )

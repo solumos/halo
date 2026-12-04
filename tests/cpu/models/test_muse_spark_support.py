@@ -589,7 +589,7 @@ def _rank_zero_of_two(*, receives: bool, grouped: bool) -> tuple[EPMuseSparkMoEL
     dispatcher.backend = _RankZeroOfTwo(dispatcher, log, receives=receives, experts_per_rank=layer.experts_per_rank)
     layer.dispatcher = dispatcher
     names = {id(parameter): name for name, parameter in layer.named_parameters()}
-    for _, parameter in layer._dp_averaged_named_params():
+    for _, parameter in layer.dp_averaged_named_params():
         name = names[id(parameter)]
         parameter.register_post_accumulate_grad_hook(lambda _parameter, name=name: log.append(f"hook:{name}"))
     return layer.train(), log
