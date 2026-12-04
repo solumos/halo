@@ -133,12 +133,14 @@ class EPGptOssMoELayer(EPMoELayerBase):
         offs: torch.Tensor,
         sorted_expert_ids: torch.Tensor,
         output_dtype: torch.dtype,
+        *,
+        recv_counts: tuple[int, ...] | None = None,
     ) -> torch.Tensor:
         """Two grouped GEMM calls (interleaved ``gate_up_proj`` + ``down_proj``) with biases fused into Triton GLU
         and unpermute; under ETP, separate ``gate_proj``/``up_proj`` projections still fuse their biases into GLU."""
         if self.expert_tp_size > 1:
-            gate = self._expert_proj(sorted_tokens, "gate_proj", offs, output_dtype)
-            up = self._expert_proj(sorted_tokens, "up_proj", offs, output_dtype)
+            gate = self._expert_proj(sorted_tokens, "gate_proj", offs, output_dtype, recv_counts=recv_counts)
+            up = self._expert_proj(sorted_tokens, "up_proj", offs, output_dtype, recv_counts=recv_counts)
             gate_bias = getattr(self, "gate_proj_bias", None)
             up_bias = getattr(self, "up_proj_bias", None)
             gated = self._gptoss_glu.with_bias(
@@ -150,7 +152,7 @@ class EPGptOssMoELayer(EPMoELayerBase):
                 offs=offs,
             )
         else:
-            gate_up = self._expert_proj(sorted_tokens, "gate_up_proj", offs, output_dtype)
+            gate_up = self._expert_proj(sorted_tokens, "gate_up_proj", offs, output_dtype, recv_counts=recv_counts)
             gate_up_bias = getattr(self, "gate_up_proj_bias", None)
             gated = self._gptoss_glu.interleaved(
                 gate_up,
@@ -158,7 +160,7 @@ class EPGptOssMoELayer(EPMoELayerBase):
                 eids=sorted_expert_ids,
                 offs=offs,
             )
-        return self._expert_proj(gated.to(output_dtype), "down_proj", offs, output_dtype)
+        return self._expert_proj(gated.to(output_dtype), "down_proj", offs, output_dtype, recv_counts=recv_counts)
 
     def _warm_expert_activation(self, gate_up: torch.Tensor) -> torch.Tensor:
         """Warm the exact GLU variant the compute path runs, matching its operand layout and bias flag."""
