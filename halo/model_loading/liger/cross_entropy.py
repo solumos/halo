@@ -41,11 +41,13 @@ from halo.models.upstream.upstream_guard import resolve_cache_name, takes_legacy
 
 # Captured before any patch so the CPU / unsupported-kwarg fallback below cannot recurse.
 _TORCH_CROSS_ENTROPY = F.cross_entropy
-# Transient logits budget for sync-free FLCE: 512 MiB on <=80 GiB GPUs, 1024 MiB on >=140 GiB GPUs (H200/B200/B300)
-# so 131k-262k vocabularies run 2048-4096-row chunks (cutting fp32 grad_weight addmm HBM passes in half).
+# Transient logits budget for sync-free FLCE: 512 MiB on <=80 GiB GPUs, 1024 MiB on >=140 GiB GPUs (H200/B200),
+# and 2048 MiB on >=220 GiB GPUs (B300) to halve grad_weight addmm HBM passes on 131k-262k vocabularies.
 _FLCE_LOGITS_BUDGET_BYTES = 512 * 1024 * 1024
 _FLCE_LARGE_VRAM_LOGITS_BUDGET_BYTES = 1024 * 1024 * 1024
 _FLCE_LARGE_VRAM_THRESHOLD_BYTES = 140 * 1024**3
+_FLCE_XL_VRAM_LOGITS_BUDGET_BYTES = 2048 * 1024 * 1024
+_FLCE_XL_VRAM_THRESHOLD_BYTES = 220 * 1024**3
 _FLCE_COMPACT_MIN_ROWS = 256
 _FLCE_COMPACT_MAX_ACTIVE_RATIO = 0.90
 _FLCE_APPLICABLE_PARAMS = frozenset(inspect.signature(_UPSTREAM_FLCE).parameters)
@@ -53,11 +55,14 @@ _SCALE_BLOCK_SIZE = 4096
 _SCALE_COLS_PER_CTA = 16384
 # 8192 cols / 256 threads (num_warps=8) = 32 elems/thread, avoiding register spills under softcap on SM90/SM100/SM103.
 _SOFTCAP_CE_BLOCK_SIZE = 8192
+_LOG2E = tl.constexpr(1.4426950408889634)
 
 
 @functools.cache
 def _flce_logits_budget_bytes(device_index: int) -> int:
     total_mem = torch.cuda.get_device_properties(device_index).total_memory
+    if total_mem >= _FLCE_XL_VRAM_THRESHOLD_BYTES:
+        return _FLCE_XL_VRAM_LOGITS_BUDGET_BYTES
     if total_mem >= _FLCE_LARGE_VRAM_THRESHOLD_BYTES:
         return _FLCE_LARGE_VRAM_LOGITS_BUDGET_BYTES
     return _FLCE_LOGITS_BUDGET_BYTES
@@ -383,7 +388,7 @@ def _softcap_scale_ce_kernel(
     row = tl.program_id(0).to(tl.int64)
     row_ptr = X_ptr + row * X_stride
     x_dtype = X_ptr.dtype.element_ty
-    y = tl.load(Y_ptr + row * Y_stride).to(tl.int64)
+    y = tl.load(Y_ptr + row * Y_stride).to(tl.int32)
     if not NO_IGNORE:  # noqa: SIM102
         if y == ignore_index:
             tl.store(loss_ptr + row * loss_stride, 0.0)
@@ -411,7 +416,7 @@ def _softcap_scale_ce_kernel(
 
     m = -float("inf")
     d = 0.0
-    arg_best = tl.zeros((), dtype=tl.int64)
+    arg_best = tl.zeros((), dtype=tl.int32)
     for start in range(0, n_cols, BLOCK_SIZE):
         cols = start + tl.arange(0, BLOCK_SIZE)
         if EVEN_COLS:
@@ -435,9 +440,10 @@ def _softcap_scale_ce_kernel(
         blk_max = tl.max(x_masked, axis=0)
         if RETURN_TOKEN_ACCURACY or RETURN_PREDICTED_TOKENS:  # noqa: SIM102
             if blk_max > m:
-                arg_best = start + tl.argmax(x_masked, axis=0).to(tl.int64)
+                arg_best = start + tl.argmax(x_masked, axis=0).to(tl.int32)
         m_new = tl.maximum(m, blk_max)
-        d = d * tl.exp(m - m_new) + tl.sum(tl.exp(x_masked - m_new), axis=0)
+        m2_new = m_new * _LOG2E
+        d = d * tl.exp2((m - m_new) * _LOG2E) + tl.sum(tl.exp2(tl.fma(x_masked, _LOG2E, -m2_new)), axis=0)
         m = m_new
 
     lse = m + tl.log(d)
@@ -445,9 +451,10 @@ def _softcap_scale_ce_kernel(
     if RETURN_TOKEN_ACCURACY:
         tl.store(token_accuracy_ptr + row * token_accuracy_stride, tl.where(arg_best == y, 1.0, 0.0))
     if RETURN_PREDICTED_TOKENS:
-        tl.store(predicted_tokens_ptr + row * predicted_tokens_stride, arg_best)
+        tl.store(predicted_tokens_ptr + row * predicted_tokens_stride, arg_best.to(tl.int64))
 
     if HAS_GRADIENTS:
+        lse2 = lse * _LOG2E
         for start in range(0, n_cols, BLOCK_SIZE):
             cols = start + tl.arange(0, BLOCK_SIZE)
             if EVEN_COLS:
@@ -457,14 +464,17 @@ def _softcap_scale_ce_kernel(
                 x = tl.load(row_ptr + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
             if HAS_SOFTCAP:
                 t = _libdevice_tanh(x * inv_softcap)
-                p = tl.exp(softcap * t - lse)
-                dx = tl.where(cols == y, p - 1.0, p) * (1.0 - t * t)
+                p = tl.exp2(tl.fma(softcap * t, _LOG2E, -lse2))
             elif HAS_LOGIT_SCALE:
-                p = tl.exp(x * logit_scale - lse)
+                p = tl.exp2(tl.fma(x * logit_scale, _LOG2E, -lse2))
+            else:
+                p = tl.exp2(tl.fma(x, _LOG2E, -lse2))
+            if (y >= start) & (y < start + BLOCK_SIZE):
                 dx = tl.where(cols == y, p - 1.0, p)
             else:
-                p = tl.exp(x - lse)
-                dx = tl.where(cols == y, p - 1.0, p)
+                dx = p
+            if HAS_SOFTCAP:
+                dx = dx * (1.0 - t * t)
             if EVEN_COLS:
                 tl.store(row_ptr + cols, dx.to(x_dtype))
             else:
@@ -594,26 +604,6 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
             work_target = target
             work_rows = n_rows
 
-        grad_input = torch.empty_like(work_hidden) if input_requires_grad else None
-        grad_weight = (
-            torch.empty_like(weight, dtype=accum_dtype or weight.dtype, device=device)
-            if (weight_needs_grad and needs_any_grad)
-            else None
-        )
-        grad_bias = (
-            torch.empty_like(bias, dtype=accum_dtype or bias.dtype, device=device)
-            if (bias_needs_grad and needs_any_grad)
-            else None
-        )
-
-        loss_1d = torch.zeros(work_rows, dtype=torch.float32, device=device)
-        token_accuracy_1d = (
-            torch.zeros(work_rows, dtype=torch.float32, device=device) if return_token_accuracy else None
-        )
-        predicted_tokens_work = (
-            torch.full((work_rows,), -1, dtype=torch.int64, device=device) if return_predicted_tokens else None
-        )
-
         # Under CUDA autocast with fp32 master weights (fp32_non_ep_params), cast once before the chunk loop instead of
         # re-casting the full [V, H] weight twice per chunk.
         if (
@@ -632,6 +622,31 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
         budget_bytes = _flce_logits_budget_bytes(device_idx) if device.type == "cuda" else _FLCE_LOGITS_BUDGET_BYTES
         chunk_size = _flce_chunk_size(work_rows, hidden_size, vocab_size, h_mm.element_size(), budget_bytes)
         use_mm_out = _supports_mm_out(h_mm, w_mm)
+        # Compacted work_hidden is freshly allocated here; reuse it in-place for grad_input after grad_weight reads it.
+        reuse_work_hidden = (
+            input_requires_grad and compacted and h_mm is work_hidden and use_mm_out and work_hidden.dtype == w_mm.dtype
+        )
+        grad_input = (
+            work_hidden if reuse_work_hidden else (torch.empty_like(work_hidden) if input_requires_grad else None)
+        )
+        grad_weight = (
+            torch.empty_like(weight, dtype=accum_dtype or weight.dtype, device=device)
+            if (weight_needs_grad and needs_any_grad)
+            else None
+        )
+        grad_bias = (
+            torch.empty_like(bias, dtype=accum_dtype or bias.dtype, device=device)
+            if (bias_needs_grad and needs_any_grad)
+            else None
+        )
+
+        loss_1d = torch.zeros(work_rows, dtype=torch.float32, device=device)
+        token_accuracy_1d = (
+            torch.zeros(work_rows, dtype=torch.float32, device=device) if return_token_accuracy else None
+        )
+        predicted_tokens_work = (
+            torch.full((work_rows,), -1, dtype=torch.int64, device=device) if return_predicted_tokens else None
+        )
         logits_storage = (
             torch.empty((chunk_size, vocab_size), dtype=h_mm.dtype, device=device)
             if use_mm_out and (b_mm is None or b_mm.dtype == h_mm.dtype)
@@ -694,12 +709,6 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
                 num_warps=ce_num_warps,
             )
 
-            if input_requires_grad:
-                if use_mm_out and logits_chunk.dtype == grad_input.dtype:
-                    torch.mm(logits_chunk, w_mm, out=grad_input[start_idx:end_idx])
-                else:
-                    grad_input[start_idx:end_idx] = logits_chunk @ w_mm
-
             if grad_weight is not None:
                 grad_logits_t = logits_chunk.t()
                 is_first = start_idx == 0
@@ -737,6 +746,12 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
                         grad_weight.copy_(prod)
                     else:
                         grad_weight.add_(prod)
+
+            if input_requires_grad:
+                if use_mm_out and logits_chunk.dtype == grad_input.dtype:
+                    torch.mm(logits_chunk, w_mm, out=grad_input[start_idx:end_idx])
+                else:
+                    grad_input[start_idx:end_idx] = logits_chunk @ w_mm
 
             if grad_bias is not None:
                 if start_idx == 0:

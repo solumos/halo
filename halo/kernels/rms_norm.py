@@ -1,5 +1,5 @@
 """Single-pass Triton RMSNorm supporting llama and gemma casting modes, mixed bf16/fp32 weights, narrow 2-D
-QK-norms, and fused residual-add Llama-mode RMSNorm without materializing extra normalized buffers for backward."""
+QK-norms, fused residual-add Llama-mode RMSNorm, and fused dual MLA Q/KV-norm + split without extra buffers."""
 
 from __future__ import annotations
 
@@ -292,6 +292,248 @@ def _rms_norm_bwd_2d_kernel(
             tl.store(dw_part_ptr + pid * hidden + cols, dw_acc)
         else:
             tl.store(dw_part_ptr + pid * hidden + cols, dw_acc, mask=col_mask)
+
+
+@triton.jit
+def _dual_llama_rms_norm_split_fwd_kernel(
+    x_ptr,
+    wq_ptr,
+    wkv_ptr,
+    yq_ptr,
+    ykv_ptr,
+    yrot_ptr,
+    rstd_q_ptr,
+    rstd_kv_ptr,
+    x_row_stride,
+    d_q,
+    d_kv,
+    d_rot,
+    eps_q,
+    eps_kv,
+    BLOCK_Q: tl.constexpr,
+    BLOCK_KV: tl.constexpr,
+    BLOCK_ROT: tl.constexpr,
+    EVEN_Q: tl.constexpr,
+    EVEN_KV: tl.constexpr,
+    EVEN_ROT: tl.constexpr,
+    SAVE_RSTD: tl.constexpr,
+):
+    """Single-row fused split + dual Llama-mode RMSNorm over packed ``[q_a | kv_pass | k_rot]``."""
+    row = tl.program_id(0).to(tl.int64)
+    row_off = row * x_row_stride
+
+    cols_q = tl.arange(0, BLOCK_Q)
+    if EVEN_Q:
+        xq_raw = tl.load(x_ptr + row_off + cols_q, eviction_policy="evict_first")
+        wq = tl.load(wq_ptr + cols_q).to(tl.float32)
+    else:
+        mask_q = cols_q < d_q
+        xq_raw = tl.load(x_ptr + row_off + cols_q, mask=mask_q, other=0.0, eviction_policy="evict_first")
+        wq = tl.load(wq_ptr + cols_q, mask=mask_q, other=0.0).to(tl.float32)
+    xq = xq_raw.to(tl.float32)
+    rstd_q = tl.math.rsqrt(tl.sum(xq * xq, axis=0) / d_q + eps_q)
+    if SAVE_RSTD:
+        tl.store(rstd_q_ptr + row, rstd_q)
+    yq = ((xq * rstd_q).to(xq_raw.dtype).to(tl.float32) * wq).to(yq_ptr.dtype.element_ty)
+    if EVEN_Q:
+        tl.store(yq_ptr + row * d_q + cols_q, yq)
+    else:
+        tl.store(yq_ptr + row * d_q + cols_q, yq, mask=mask_q)
+
+    cols_kv = tl.arange(0, BLOCK_KV)
+    kv_off = row_off + d_q
+    if EVEN_KV:
+        xkv_raw = tl.load(x_ptr + kv_off + cols_kv, eviction_policy="evict_first")
+        wkv = tl.load(wkv_ptr + cols_kv).to(tl.float32)
+    else:
+        mask_kv = cols_kv < d_kv
+        xkv_raw = tl.load(x_ptr + kv_off + cols_kv, mask=mask_kv, other=0.0, eviction_policy="evict_first")
+        wkv = tl.load(wkv_ptr + cols_kv, mask=mask_kv, other=0.0).to(tl.float32)
+    xkv = xkv_raw.to(tl.float32)
+    rstd_kv = tl.math.rsqrt(tl.sum(xkv * xkv, axis=0) / d_kv + eps_kv)
+    if SAVE_RSTD:
+        tl.store(rstd_kv_ptr + row, rstd_kv)
+    ykv = ((xkv * rstd_kv).to(xkv_raw.dtype).to(tl.float32) * wkv).to(ykv_ptr.dtype.element_ty)
+    if EVEN_KV:
+        tl.store(ykv_ptr + row * d_kv + cols_kv, ykv)
+    else:
+        tl.store(ykv_ptr + row * d_kv + cols_kv, ykv, mask=mask_kv)
+
+    cols_rot = tl.arange(0, BLOCK_ROT)
+    rot_off = kv_off + d_kv
+    if EVEN_ROT:
+        rot = tl.load(x_ptr + rot_off + cols_rot, eviction_policy="evict_first")
+        tl.store(yrot_ptr + row * d_rot + cols_rot, rot)
+    else:
+        mask_rot = cols_rot < d_rot
+        rot = tl.load(x_ptr + rot_off + cols_rot, mask=mask_rot, other=0.0, eviction_policy="evict_first")
+        tl.store(yrot_ptr + row * d_rot + cols_rot, rot, mask=mask_rot)
+
+
+@triton.jit(do_not_specialize=["n_rows", "rows_per_cta"])
+def _dual_llama_rms_norm_split_bwd_kernel(
+    dy_q_ptr,
+    dy_kv_ptr,
+    dy_rot_ptr,
+    x_ptr,
+    wq_ptr,
+    wkv_ptr,
+    rstd_q_ptr,
+    rstd_kv_ptr,
+    dx_ptr,
+    dw_part_ptr,
+    n_rows,
+    dy_q_row_stride,
+    dy_kv_row_stride,
+    dy_rot_row_stride,
+    x_row_stride,
+    d_q,
+    d_kv,
+    d_rot,
+    rows_per_cta,
+    BLOCK_Q: tl.constexpr,
+    BLOCK_KV: tl.constexpr,
+    BLOCK_ROT: tl.constexpr,
+    EVEN_Q: tl.constexpr,
+    EVEN_KV: tl.constexpr,
+    EVEN_ROT: tl.constexpr,
+    HAS_DQ: tl.constexpr,
+    HAS_DKV: tl.constexpr,
+    HAS_DROT: tl.constexpr,
+    COMPUTE_DX: tl.constexpr,
+    COMPUTE_DW_Q: tl.constexpr,
+    COMPUTE_DW_KV: tl.constexpr,
+):
+    """Persistent-CTA backward for packed ``[q_a | kv_pass | k_rot]`` dual Llama-mode RMSNorm + split."""
+    pid = tl.program_id(0).to(tl.int64)
+    cols_q = tl.arange(0, BLOCK_Q)
+    cols_kv = tl.arange(0, BLOCK_KV)
+    cols_rot = tl.arange(0, BLOCK_ROT)
+    if not EVEN_Q:
+        mask_q = cols_q < d_q
+    if not EVEN_KV:
+        mask_kv = cols_kv < d_kv
+    if not EVEN_ROT:
+        mask_rot = cols_rot < d_rot
+    if HAS_DQ and COMPUTE_DX:
+        if EVEN_Q:
+            wq = tl.load(wq_ptr + cols_q).to(tl.float32)
+        else:
+            wq = tl.load(wq_ptr + cols_q, mask=mask_q, other=0.0).to(tl.float32)
+    if HAS_DKV and COMPUTE_DX:
+        if EVEN_KV:
+            wkv = tl.load(wkv_ptr + cols_kv).to(tl.float32)
+        else:
+            wkv = tl.load(wkv_ptr + cols_kv, mask=mask_kv, other=0.0).to(tl.float32)
+    if COMPUTE_DW_Q:
+        dw_q_acc = tl.zeros([BLOCK_Q], dtype=tl.float32)
+    if COMPUTE_DW_KV:
+        dw_kv_acc = tl.zeros([BLOCK_KV], dtype=tl.float32)
+
+    dx_row_stride = d_q + d_kv + d_rot
+    dx_dtype = dx_ptr.dtype.element_ty
+    start_row = pid * rows_per_cta
+    end_row = tl.minimum(start_row + rows_per_cta, n_rows)
+    for row in range(start_row, end_row):
+        x_off = row * x_row_stride
+        dx_off = row * dx_row_stride
+        if HAS_DQ and (COMPUTE_DX or COMPUTE_DW_Q):
+            if EVEN_Q:
+                xq_raw = tl.load(x_ptr + x_off + cols_q, eviction_policy="evict_first")
+                dyq_raw = tl.load(dy_q_ptr + row * dy_q_row_stride + cols_q, eviction_policy="evict_first")
+            else:
+                xq_raw = tl.load(x_ptr + x_off + cols_q, mask=mask_q, other=0.0, eviction_policy="evict_first")
+                dyq_raw = tl.load(
+                    dy_q_ptr + row * dy_q_row_stride + cols_q, mask=mask_q, other=0.0, eviction_policy="evict_first"
+                )
+            rstd_q = tl.load(rstd_q_ptr + row)
+            xq = xq_raw.to(tl.float32)
+            dyq = dyq_raw.to(tl.float32)
+            if COMPUTE_DW_Q:
+                dw_q_acc += dyq * (xq * rstd_q).to(xq_raw.dtype).to(tl.float32)
+            if COMPUTE_DX:
+                mq = dyq * wq
+                dot_q = tl.sum(mq * xq, axis=0)
+                dxq = (rstd_q * (mq - xq * (rstd_q * rstd_q * dot_q / d_q))).to(dx_dtype)
+                if EVEN_Q:
+                    tl.store(dx_ptr + dx_off + cols_q, dxq)
+                else:
+                    tl.store(dx_ptr + dx_off + cols_q, dxq, mask=mask_q)
+        elif COMPUTE_DX:
+            zero_q = tl.zeros([BLOCK_Q], dtype=tl.float32).to(dx_dtype)
+            if EVEN_Q:
+                tl.store(dx_ptr + dx_off + cols_q, zero_q)
+            else:
+                tl.store(dx_ptr + dx_off + cols_q, zero_q, mask=mask_q)
+
+        kv_off = x_off + d_q
+        dx_kv_off = dx_off + d_q
+        if HAS_DKV and (COMPUTE_DX or COMPUTE_DW_KV):
+            if EVEN_KV:
+                xkv_raw = tl.load(x_ptr + kv_off + cols_kv, eviction_policy="evict_first")
+                dykv_raw = tl.load(dy_kv_ptr + row * dy_kv_row_stride + cols_kv, eviction_policy="evict_first")
+            else:
+                xkv_raw = tl.load(x_ptr + kv_off + cols_kv, mask=mask_kv, other=0.0, eviction_policy="evict_first")
+                dykv_raw = tl.load(
+                    dy_kv_ptr + row * dy_kv_row_stride + cols_kv,
+                    mask=mask_kv,
+                    other=0.0,
+                    eviction_policy="evict_first",
+                )
+            rstd_kv = tl.load(rstd_kv_ptr + row)
+            xkv = xkv_raw.to(tl.float32)
+            dykv = dykv_raw.to(tl.float32)
+            if COMPUTE_DW_KV:
+                dw_kv_acc += dykv * (xkv * rstd_kv).to(xkv_raw.dtype).to(tl.float32)
+            if COMPUTE_DX:
+                mkv = dykv * wkv
+                dot_kv = tl.sum(mkv * xkv, axis=0)
+                dxkv = (rstd_kv * (mkv - xkv * (rstd_kv * rstd_kv * dot_kv / d_kv))).to(dx_dtype)
+                if EVEN_KV:
+                    tl.store(dx_ptr + dx_kv_off + cols_kv, dxkv)
+                else:
+                    tl.store(dx_ptr + dx_kv_off + cols_kv, dxkv, mask=mask_kv)
+        elif COMPUTE_DX:
+            zero_kv = tl.zeros([BLOCK_KV], dtype=tl.float32).to(dx_dtype)
+            if EVEN_KV:
+                tl.store(dx_ptr + dx_kv_off + cols_kv, zero_kv)
+            else:
+                tl.store(dx_ptr + dx_kv_off + cols_kv, zero_kv, mask=mask_kv)
+
+        if COMPUTE_DX:
+            dx_rot_off = dx_kv_off + d_kv
+            if HAS_DROT:
+                if EVEN_ROT:
+                    drot = tl.load(dy_rot_ptr + row * dy_rot_row_stride + cols_rot, eviction_policy="evict_first").to(
+                        dx_dtype
+                    )
+                    tl.store(dx_ptr + dx_rot_off + cols_rot, drot)
+                else:
+                    drot = tl.load(
+                        dy_rot_ptr + row * dy_rot_row_stride + cols_rot,
+                        mask=mask_rot,
+                        other=0.0,
+                        eviction_policy="evict_first",
+                    ).to(dx_dtype)
+                    tl.store(dx_ptr + dx_rot_off + cols_rot, drot, mask=mask_rot)
+            else:
+                zero_rot = tl.zeros([BLOCK_ROT], dtype=tl.float32).to(dx_dtype)
+                if EVEN_ROT:
+                    tl.store(dx_ptr + dx_rot_off + cols_rot, zero_rot)
+                else:
+                    tl.store(dx_ptr + dx_rot_off + cols_rot, zero_rot, mask=mask_rot)
+
+    dw_row_stride = d_q + d_kv
+    if COMPUTE_DW_Q:
+        if EVEN_Q:
+            tl.store(dw_part_ptr + pid * dw_row_stride + cols_q, dw_q_acc)
+        else:
+            tl.store(dw_part_ptr + pid * dw_row_stride + cols_q, dw_q_acc, mask=mask_q)
+    if COMPUTE_DW_KV:
+        if EVEN_KV:
+            tl.store(dw_part_ptr + pid * dw_row_stride + d_q + cols_kv, dw_kv_acc)
+        else:
+            tl.store(dw_part_ptr + pid * dw_row_stride + d_q + cols_kv, dw_kv_acc, mask=mask_kv)
 
 
 @functools.cache
@@ -597,6 +839,173 @@ class _ResidualAddLlamaRmsNorm(torch.autograd.Function):
         )
 
 
+@functools.cache
+def _dual_split_launch_shape(d_q: int, d_kv: int, d_rot: int) -> tuple[int, int, int, int]:
+    block_q = max(32, triton.next_power_of_2(d_q))
+    block_kv = max(32, triton.next_power_of_2(d_kv))
+    block_rot = max(16, triton.next_power_of_2(d_rot))
+    max_block = max(block_q, block_kv, block_rot)
+    num_warps = 4 if max_block <= 1024 else (8 if max_block <= 4096 else 16)
+    return block_q, block_kv, block_rot, num_warps
+
+
+def _dual_llama_rms_norm_split_fwd(
+    x2d: torch.Tensor,
+    x_row_stride: int,
+    w_q: torch.Tensor,
+    w_kv: torch.Tensor,
+    d_q: int,
+    d_kv: int,
+    d_rot: int,
+    eps_q: float,
+    eps_kv: float,
+    *,
+    save_rstd: bool,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
+    n_rows = x2d.shape[0]
+    out_q_dtype = torch.promote_types(x2d.dtype, w_q.dtype)
+    out_kv_dtype = torch.promote_types(x2d.dtype, w_kv.dtype)
+    y_q = torch.empty((n_rows, d_q), device=x2d.device, dtype=out_q_dtype)
+    y_kv = torch.empty((n_rows, d_kv), device=x2d.device, dtype=out_kv_dtype)
+    y_rot = torch.empty((n_rows, d_rot), device=x2d.device, dtype=x2d.dtype)
+    if n_rows == 0:
+        rstd_empty = x2d.new_empty((0,), dtype=torch.float32) if save_rstd else None
+        return y_q, y_kv, y_rot, rstd_empty, rstd_empty
+    rstd_q = torch.empty((n_rows,), device=x2d.device, dtype=torch.float32) if save_rstd else x2d
+    rstd_kv = torch.empty((n_rows,), device=x2d.device, dtype=torch.float32) if save_rstd else x2d
+    block_q, block_kv, block_rot, num_warps = _dual_split_launch_shape(d_q, d_kv, d_rot)
+    _dual_llama_rms_norm_split_fwd_kernel[(n_rows,)](
+        x2d,
+        w_q,
+        w_kv,
+        y_q,
+        y_kv,
+        y_rot,
+        rstd_q,
+        rstd_kv,
+        x_row_stride,
+        d_q,
+        d_kv,
+        d_rot,
+        float(eps_q),
+        float(eps_kv),
+        BLOCK_Q=block_q,
+        BLOCK_KV=block_kv,
+        BLOCK_ROT=block_rot,
+        EVEN_Q=d_q == block_q,
+        EVEN_KV=d_kv == block_kv,
+        EVEN_ROT=d_rot == block_rot,
+        SAVE_RSTD=save_rstd,
+        num_warps=num_warps,
+    )
+    return y_q, y_kv, y_rot, (rstd_q if save_rstd else None), (rstd_kv if save_rstd else None)
+
+
+class _DualLlamaRmsNormSplit(torch.autograd.Function):
+    @staticmethod
+    def forward(
+        ctx,
+        qkv_a: torch.Tensor,
+        w_q: torch.Tensor,
+        w_kv: torch.Tensor,
+        d_q: int,
+        d_kv: int,
+        d_rot: int,
+        eps_q: float,
+        eps_kv: float,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        lead = qkv_a.shape[:-1]
+        x2d, x_row_stride = _as_strided_2d(qkv_a)
+        wq = w_q if w_q.is_contiguous() else w_q.contiguous()
+        wkv = w_kv if w_kv.is_contiguous() else w_kv.contiguous()
+        y_q, y_kv, y_rot, rstd_q, rstd_kv = _dual_llama_rms_norm_split_fwd(
+            x2d, x_row_stride, wq, wkv, d_q, d_kv, d_rot, eps_q, eps_kv, save_rstd=True
+        )
+        ctx.set_materialize_grads(False)
+        ctx.save_for_backward(x2d, wq, wkv, rstd_q, rstd_kv)
+        ctx.in_shape = qkv_a.shape
+        ctx.x_row_stride = x_row_stride
+        ctx.dims = (d_q, d_kv, d_rot)
+        return y_q.view(*lead, d_q), y_kv.view(*lead, d_kv), y_rot.view(*lead, d_rot)
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_q: torch.Tensor | None, grad_kv: torch.Tensor | None, grad_rot: torch.Tensor | None):
+        x2d, wq, wkv, rstd_q, rstd_kv = ctx.saved_tensors
+        d_q, d_kv, d_rot = ctx.dims
+        has_dq = grad_q is not None
+        has_dkv = grad_kv is not None
+        has_drot = grad_rot is not None
+        compute_dx = ctx.needs_input_grad[0]
+        compute_dw_q = ctx.needs_input_grad[1] and has_dq
+        compute_dw_kv = ctx.needs_input_grad[2] and has_dkv
+        n_rows = x2d.shape[0]
+        if not (has_dq or has_dkv or has_drot) or not (compute_dx or compute_dw_q or compute_dw_kv):
+            return None, None, None, None, None, None, None, None
+        if n_rows == 0:
+            dx = torch.zeros(ctx.in_shape, device=x2d.device, dtype=x2d.dtype) if compute_dx else None
+            dw_q = torch.zeros_like(wq) if compute_dw_q else None
+            dw_kv = torch.zeros_like(wkv) if compute_dw_kv else None
+            return dx, dw_q, dw_kv, None, None, None, None, None
+
+        dy_q2d, dy_q_stride = _as_strided_2d(grad_q) if has_dq else (x2d, ctx.x_row_stride)
+        dy_kv2d, dy_kv_stride = _as_strided_2d(grad_kv) if has_dkv else (x2d, ctx.x_row_stride)
+        dy_rot2d, dy_rot_stride = _as_strided_2d(grad_rot) if has_drot else (x2d, ctx.x_row_stride)
+        block_q, block_kv, block_rot, num_warps = _dual_split_launch_shape(d_q, d_kv, d_rot)
+        compute_any_dw = compute_dw_q or compute_dw_kv
+        rows_per_cta, n_ctas = _bwd_grid(x2d.device, n_rows, 1, num_warps, compute_any_dw)
+        dx = torch.empty((n_rows, d_q + d_kv + d_rot), device=x2d.device, dtype=x2d.dtype) if compute_dx else x2d
+        dw_part = torch.empty((n_ctas, d_q + d_kv), device=x2d.device, dtype=torch.float32) if compute_any_dw else x2d
+        _dual_llama_rms_norm_split_bwd_kernel[(n_ctas,)](
+            dy_q2d,
+            dy_kv2d,
+            dy_rot2d,
+            x2d,
+            wq,
+            wkv,
+            rstd_q,
+            rstd_kv,
+            dx,
+            dw_part,
+            n_rows,
+            dy_q_stride,
+            dy_kv_stride,
+            dy_rot_stride,
+            ctx.x_row_stride,
+            d_q,
+            d_kv,
+            d_rot,
+            rows_per_cta,
+            BLOCK_Q=block_q,
+            BLOCK_KV=block_kv,
+            BLOCK_ROT=block_rot,
+            EVEN_Q=d_q == block_q,
+            EVEN_KV=d_kv == block_kv,
+            EVEN_ROT=d_rot == block_rot,
+            HAS_DQ=has_dq,
+            HAS_DKV=has_dkv,
+            HAS_DROT=has_drot,
+            COMPUTE_DX=compute_dx,
+            COMPUTE_DW_Q=compute_dw_q,
+            COMPUTE_DW_KV=compute_dw_kv,
+            num_warps=num_warps,
+        )
+        out_dx = dx.view(ctx.in_shape) if compute_dx else None
+        out_dw_q: torch.Tensor | None = None
+        out_dw_kv: torch.Tensor | None = None
+        if compute_any_dw:
+            dw_sum = dw_part.sum(dim=0)
+            if compute_dw_q:
+                out_dw_q = dw_sum[:d_q]
+                if out_dw_q.dtype != wq.dtype:
+                    out_dw_q = out_dw_q.to(wq.dtype)
+            if compute_dw_kv:
+                out_dw_kv = dw_sum[d_q:]
+                if out_dw_kv.dtype != wkv.dtype:
+                    out_dw_kv = out_dw_kv.to(wkv.dtype)
+        return out_dx, out_dw_q, out_dw_kv, None, None, None, None, None
+
+
 def is_narrow_rms_norm(hidden_states: torch.Tensor) -> bool:
     """True for multi-row narrow QK-norms (``H <= 512``, ``rows >= 4096``) where 2-D Triton beats ``F.rms_norm``
     even on same-dtype bf16 inputs by avoiding PyTorch's slow two-pass ``GammaBetaBackward``."""
@@ -660,6 +1069,63 @@ def residual_add_llama_rms_norm(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Fused ``res = residual + delta`` and Llama-mode RMSNorm of ``res`` in one pass; returns ``(res, norm)``."""
     return _ResidualAddLlamaRmsNorm.apply(residual, delta, weight, eps)
+
+
+def fused_dual_llama_rms_norm_split(
+    qkv_a: torch.Tensor,
+    w_q: torch.Tensor,
+    w_kv: torch.Tensor,
+    d_q: int,
+    d_kv: int,
+    d_rot: int,
+    eps_q: float,
+    eps_kv: float,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Fused split + dual Llama-mode RMSNorm on packed ``[q_a | kv_pass | k_rot]``; returns
+    ``(q_normed, kv_normed, k_rot)`` without intermediate strided copies or split backward cat."""
+    if not torch.is_grad_enabled() or not (qkv_a.requires_grad or w_q.requires_grad or w_kv.requires_grad):
+        lead = qkv_a.shape[:-1]
+        x2d, x_row_stride = _as_strided_2d(qkv_a)
+        wq = w_q if w_q.is_contiguous() else w_q.contiguous()
+        wkv = w_kv if w_kv.is_contiguous() else w_kv.contiguous()
+        y_q, y_kv, y_rot, _, _ = _dual_llama_rms_norm_split_fwd(
+            x2d, x_row_stride, wq, wkv, d_q, d_kv, d_rot, eps_q, eps_kv, save_rstd=False
+        )
+        return y_q.view(*lead, d_q), y_kv.view(*lead, d_kv), y_rot.view(*lead, d_rot)
+    return _DualLlamaRmsNormSplit.apply(qkv_a, w_q, w_kv, d_q, d_kv, d_rot, eps_q, eps_kv)
+
+
+def warm_dual_llama_rms_norm_split_kernels(
+    device: torch.device,
+    act_dtype: torch.dtype,
+    w_q_dtype: torch.dtype,
+    w_kv_dtype: torch.dtype,
+    d_q: int,
+    d_kv: int,
+    d_rot: int,
+) -> None:
+    """Compile no-grad forward, grad forward, and backward kernels for ``fused_dual_llama_rms_norm_split``."""
+    if (
+        not uses_triton_llama_rms_norm()
+        or act_dtype not in _TRITON_DTYPES
+        or w_q_dtype not in _TRITON_DTYPES
+        or w_kv_dtype not in _TRITON_DTYPES
+        or d_q <= 0
+        or d_kv <= 0
+        or d_rot <= 0
+        or (d_q + d_kv + d_rot) > _MAX_FUSED_HIDDEN
+    ):
+        return
+    x_ng = torch.zeros(16, d_q + d_kv + d_rot, device=device, dtype=act_dtype)
+    wq = torch.ones(d_q, device=device, dtype=w_q_dtype)
+    wkv = torch.ones(d_kv, device=device, dtype=w_kv_dtype)
+    with torch.no_grad():
+        fused_dual_llama_rms_norm_split(x_ng, wq, wkv, d_q, d_kv, d_rot, 1e-6, 1e-6)
+    x = x_ng.detach().clone().requires_grad_(True)
+    wq_g = wq.detach().clone().requires_grad_(True)
+    wkv_g = wkv.detach().clone().requires_grad_(True)
+    yq, ykv, yrot = fused_dual_llama_rms_norm_split(x, wq_g, wkv_g, d_q, d_kv, d_rot, 1e-6, 1e-6)
+    torch.autograd.grad(yq.sum() + ykv.sum() + yrot.sum(), (x, wq_g, wkv_g))
 
 
 def warm_llama_rms_norm_kernels(

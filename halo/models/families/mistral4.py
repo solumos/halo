@@ -17,9 +17,12 @@ from transformers.integrations.flash_attention import flash_attention_forward
 from halo.env import env_flag
 from halo.kernels.mla_rotary import mla_qkv_rope_scale_expand, warm_mla_rotary_kernels
 from halo.kernels.rms_norm import (
+    fused_dual_llama_rms_norm_split,
     residual_add_llama_rms_norm,
+    supports_fused_rms_norm,
     supports_triton_llama_rms_norm,
     uses_triton_llama_rms_norm,
+    warm_dual_llama_rms_norm_split_kernels,
     warm_llama_rms_norm_kernels,
 )
 from halo.log import warn_once
@@ -129,6 +132,38 @@ def _can_fuse_qkv_a(module: nn.Module, batch_size: int, seq_length: int) -> bool
         and kv_a.weight.shape[0] == module.kv_lora_rank + module.qk_rope_head_dim
         and not hasattr(q_a.weight, "_local_tensor")
         and not hasattr(kv_a.weight, "_local_tensor")
+    )
+
+
+def _can_fuse_qkv_a_norms(module: nn.Module, qkv_a: torch.Tensor) -> bool:
+    """True when packed ``qkv_a`` can run ``q_a_layernorm + kv_a_layernorm + k_rot`` split in one Triton kernel."""
+    if not uses_triton_llama_rms_norm() or qkv_a.numel() == 0:
+        return False
+    q_norm = module.q_a_layernorm
+    kv_norm = module.kv_a_layernorm
+    if (
+        not isinstance(q_norm, mistral4_modeling.Mistral4RMSNorm)
+        or not isinstance(kv_norm, mistral4_modeling.Mistral4RMSNorm)
+        or not getattr(q_norm, "with_scale", True)
+        or not getattr(kv_norm, "with_scale", True)
+        or not _has_no_hooks(q_norm)
+        or not _has_no_hooks(kv_norm)
+    ):
+        return False
+    w_q = getattr(q_norm, "weight", None)
+    w_kv = getattr(kv_norm, "weight", None)
+    if w_q is None or w_kv is None or w_q.ndim != 1 or w_kv.ndim != 1:
+        return False
+    d_q, d_kv, d_rot = module.q_lora_rank, module.kv_lora_rank, module.qk_rope_head_dim
+    return (
+        d_q > 0
+        and d_kv > 0
+        and d_rot > 0
+        and qkv_a.shape[-1] == d_q + d_kv + d_rot
+        and w_q.shape[0] == d_q
+        and w_kv.shape[0] == d_kv
+        and supports_fused_rms_norm(qkv_a, w_q)
+        and supports_fused_rms_norm(qkv_a, w_kv)
     )
 
 
@@ -245,21 +280,39 @@ def _build_forward(original):
             q_states = q_proj_mod(hidden_states)
             compressed_kv = self.kv_a_proj_with_mqa(hidden_states)
             kv_pass, k_rot = torch.split(compressed_kv, [self.kv_lora_rank, self.qk_rope_head_dim], dim=-1)
+            kv_normed = self.kv_a_layernorm(kv_pass)
         elif _can_fuse_qkv_a(self, batch_size, seq_length):
             q_proj_mod = self.q_b_proj
             w_qkv_a = torch.cat((self.q_a_proj.weight, self.kv_a_proj_with_mqa.weight), dim=0)
             qkv_a = F.linear(hidden_states, w_qkv_a)
-            q_a, kv_pass, k_rot = torch.split(
-                qkv_a, [self.q_lora_rank, self.kv_lora_rank, self.qk_rope_head_dim], dim=-1
-            )
-            q_states = q_proj_mod(self.q_a_layernorm(q_a))
+            if _can_fuse_qkv_a_norms(self, qkv_a):
+                q_eps = getattr(self.q_a_layernorm, "variance_epsilon", getattr(self.q_a_layernorm, "eps", 1e-6))
+                kv_eps = getattr(self.kv_a_layernorm, "variance_epsilon", getattr(self.kv_a_layernorm, "eps", 1e-6))
+                q_normed, kv_normed, k_rot = fused_dual_llama_rms_norm_split(
+                    qkv_a,
+                    self.q_a_layernorm.weight,
+                    self.kv_a_layernorm.weight,
+                    self.q_lora_rank,
+                    self.kv_lora_rank,
+                    self.qk_rope_head_dim,
+                    q_eps,
+                    kv_eps,
+                )
+                q_states = q_proj_mod(q_normed)
+            else:
+                q_a, kv_pass, k_rot = torch.split(
+                    qkv_a, [self.q_lora_rank, self.kv_lora_rank, self.qk_rope_head_dim], dim=-1
+                )
+                q_states = q_proj_mod(self.q_a_layernorm(q_a))
+                kv_normed = self.kv_a_layernorm(kv_pass)
         else:
             q_proj_mod = self.q_b_proj
             q_states = q_proj_mod(self.q_a_layernorm(self.q_a_proj(hidden_states)))
             compressed_kv = self.kv_a_proj_with_mqa(hidden_states)
             kv_pass, k_rot = torch.split(compressed_kv, [self.kv_lora_rank, self.qk_rope_head_dim], dim=-1)
+            kv_normed = self.kv_a_layernorm(kv_pass)
         q_states = q_states.view(batch_size, seq_length, -1, self.qk_head_dim)
-        kv_b = self.kv_b_proj(self.kv_a_layernorm(kv_pass)).view(
+        kv_b = self.kv_b_proj(kv_normed).view(
             batch_size, seq_length, -1, self.qk_nope_head_dim + self.v_head_dim
         )
 
@@ -487,12 +540,46 @@ def _rms_norm_layouts(model: nn.Module) -> set[tuple]:
     return layouts
 
 
+def _dual_qkv_a_norm_layouts(model: nn.Module) -> set[tuple]:
+    layouts = set()
+    for module in model.modules():
+        if not isinstance(module, mistral4_modeling.Mistral4Attention) or module.q_lora_rank is None:
+            continue
+        w_q = getattr(module.q_a_layernorm, "weight", None)
+        w_kv = getattr(module.kv_a_layernorm, "weight", None)
+        if w_q is None or w_kv is None or not (w_q.is_cuda and w_kv.is_cuda):
+            continue
+        if w_q.dtype == torch.float32 or w_kv.dtype == torch.float32:
+            triples = (
+                (torch.bfloat16, torch.bfloat16, torch.bfloat16),
+                (torch.bfloat16, torch.float32, torch.float32),
+                (torch.float32, torch.float32, torch.float32),
+            )
+        else:
+            triples = ((w_q.dtype, w_q.dtype, w_kv.dtype),)
+        for act_dtype, wq_dtype, wkv_dtype in triples:
+            layouts.add(
+                (
+                    w_q.device,
+                    act_dtype,
+                    wq_dtype,
+                    wkv_dtype,
+                    module.q_lora_rank,
+                    module.kv_lora_rank,
+                    module.qk_rope_head_dim,
+                )
+            )
+    return layouts
+
+
 def warm_mistral4_rms_norm(model: nn.Module) -> None:
-    """Compile Triton Llama-RMSNorm and fused residual-add RMSNorm kernels for every CUDA ``Mistral4RMSNorm``."""
+    """Compile Triton Llama-RMSNorm, residual-add RMSNorm, and dual Q/KV-norm split kernels."""
     if not uses_triton_llama_rms_norm() or not torch.cuda.is_available():
         return
     for device, act_dtype, weight_dtype, hidden, fused in sorted(_rms_norm_layouts(model), key=str):
         warm_llama_rms_norm_kernels(device, act_dtype, weight_dtype, hidden, fused_residual=fused)
+    for device, act_dtype, wq_dtype, wkv_dtype, d_q, d_kv, d_rot in sorted(_dual_qkv_a_norm_layouts(model), key=str):
+        warm_dual_llama_rms_norm_split_kernels(device, act_dtype, wq_dtype, wkv_dtype, d_q, d_kv, d_rot)
 
 
 def apply_mistral4_patches() -> None:

@@ -91,8 +91,12 @@ def test_flce_chunk_size_scales_with_budget():
     chunk_1024 = cross_entropy._flce_chunk_size(
         49152, 4096, 131072, 2, budget_bytes=cross_entropy._FLCE_LARGE_VRAM_LOGITS_BUDGET_BYTES
     )
+    chunk_2048 = cross_entropy._flce_chunk_size(
+        49152, 4096, 131072, 2, budget_bytes=cross_entropy._FLCE_XL_VRAM_LOGITS_BUDGET_BYTES
+    )
     assert chunk_512 == 2048
     assert chunk_1024 == 4096
+    assert chunk_2048 == 8192
 
 
 def test_select_active_rows_thresholds_and_sync_debug_guard(monkeypatch):

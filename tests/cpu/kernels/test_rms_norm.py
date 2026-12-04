@@ -11,6 +11,7 @@ from liger_kernel.transformers import rms_norm as liger_rms_norm_mod
 from transformers.models.mistral4.modeling_mistral4 import Mistral4DecoderLayer
 
 from halo.kernels.rms_norm import (
+    _dual_llama_rms_norm_split_bwd_kernel,
     _rms_norm_bwd_1d_kernel,
     _rms_norm_bwd_2d_kernel,
     _rms_norm_fwd_2d_kernel,
@@ -29,7 +30,12 @@ os.environ["TRITON_INTERPRET"] = "1"
 import torch
 import torch.nn.functional as F
 from transformers.models.mistral4.modeling_mistral4 import Mistral4RMSNorm
-from halo.kernels.rms_norm import fused_rms_norm, llama_rms_norm, residual_add_llama_rms_norm
+from halo.kernels.rms_norm import (
+    fused_dual_llama_rms_norm_split,
+    fused_rms_norm,
+    llama_rms_norm,
+    residual_add_llama_rms_norm,
+)
 
 findings = []
 torch.manual_seed(0)
@@ -176,6 +182,100 @@ for act_dtype, w_dtype, atol, rtol, dw_tol in (
             dmax = (wf.grad.float() - eager_w.weight.grad.float()).abs().max().item()
             findings.append(f"res dw mismatch {{act_dtype}}/{{w_dtype}} mode={{mode}} max={{dmax:.4g}}")
 
+# 3. Fused dual Llama RMSNorm + split parity (pow2/non-pow2, bf16/fp32, no_grad, partial grads, frozen, empty).
+for act_dtype, w_dtype, atol, rtol, dw_tol in (
+    (torch.float32, torch.float32, 1e-5, 1e-5, 1e-5),
+    (torch.bfloat16, torch.bfloat16, 2e-2, 2e-2, 5e-2),
+    (torch.bfloat16, torch.float32, 2e-2, 2e-2, 5e-2),
+):
+    for d_q, d_kv, d_rot in ((64, 32, 16), (48, 24, 12)):
+        qkv0 = (torch.randn(2, 9, d_q + d_kv + d_rot) * 2.0).to(act_dtype)
+        eq = Mistral4RMSNorm(d_q, eps=1e-6).to(w_dtype)
+        ekv = Mistral4RMSNorm(d_kv, eps=1e-5).to(w_dtype)
+        with torch.no_grad():
+            eq.weight.uniform_(0.5, 2.0)
+            ekv.weight.uniform_(0.5, 2.0)
+
+        with torch.no_grad():
+            yq_ng, ykv_ng, yrot_ng = fused_dual_llama_rms_norm_split(
+                qkv0, eq.weight, ekv.weight, d_q, d_kv, d_rot, 1e-6, 1e-5
+            )
+            qa_e, kv_e, rot_e = torch.split(qkv0, [d_q, d_kv, d_rot], dim=-1)
+            yq_e0, ykv_e0 = eq(qa_e), ekv(kv_e)
+            if not (
+                torch.allclose(yq_ng, yq_e0, atol=atol, rtol=rtol)
+                and torch.allclose(ykv_ng, ykv_e0, atol=atol, rtol=rtol)
+                and torch.equal(yrot_ng, rot_e)
+            ):
+                findings.append(f"dual_split no_grad mismatch {{act_dtype}}/{{w_dtype}} dims={{(d_q, d_kv, d_rot)}}")
+
+        for mode in ("all", "q_only", "kv_only", "rot_only"):
+            xf, xe = qkv0.clone().requires_grad_(True), qkv0.clone().requires_grad_(True)
+            wqf = eq.weight.detach().clone().requires_grad_(True)
+            wkvf = ekv.weight.detach().clone().requires_grad_(True)
+            eq_m = Mistral4RMSNorm(d_q, eps=1e-6).to(w_dtype)
+            ekv_m = Mistral4RMSNorm(d_kv, eps=1e-5).to(w_dtype)
+            with torch.no_grad():
+                eq_m.weight.copy_(eq.weight)
+                ekv_m.weight.copy_(ekv.weight)
+
+            yq_f, ykv_f, yrot_f = fused_dual_llama_rms_norm_split(xf, wqf, wkvf, d_q, d_kv, d_rot, 1e-6, 1e-5)
+            qa_e, kv_e, rot_e = torch.split(xe, [d_q, d_kv, d_rot], dim=-1)
+            yq_e, ykv_e = eq_m(qa_e), ekv_m(kv_e)
+
+            dq = torch.randn_like(yq_e)
+            dkv = torch.randn_like(ykv_e)
+            drot = torch.randn_like(rot_e)
+            if mode == "all":
+                ((yq_f * dq).sum() + (ykv_f * dkv).sum() + (yrot_f * drot).sum()).backward()
+                ((yq_e * dq).sum() + (ykv_e * dkv).sum() + (rot_e * drot).sum()).backward()
+            elif mode == "q_only":
+                yq_f.backward(dq)
+                yq_e.backward(dq)
+            elif mode == "kv_only":
+                ykv_f.backward(dkv)
+                ykv_e.backward(dkv)
+            else:
+                yrot_f.backward(drot)
+                rot_e.backward(drot)
+
+            if not torch.allclose(xf.grad, xe.grad, atol=atol, rtol=rtol):
+                dmax = (xf.grad.float() - xe.grad.float()).abs().max().item()
+                findings.append(
+                    f"dual_split dx {{act_dtype}}/{{w_dtype}} {{(d_q, d_kv, d_rot)}} {{mode}} max={{dmax:.4g}}"
+                )
+            if mode in ("all", "q_only"):
+                if not torch.allclose(wqf.grad, eq_m.weight.grad, atol=dw_tol, rtol=dw_tol):
+                    dmax = (wqf.grad.float() - eq_m.weight.grad.float()).abs().max().item()
+                    findings.append(f"dual_split dw_q {{act_dtype}}/{{w_dtype}} {{mode}} max={{dmax:.4g}}")
+            elif wqf.grad is not None:
+                findings.append(f"dual_split unexpected dw_q {{mode}}")
+            if mode in ("all", "kv_only"):
+                if not torch.allclose(wkvf.grad, ekv_m.weight.grad, atol=dw_tol, rtol=dw_tol):
+                    dmax = (wkvf.grad.float() - ekv_m.weight.grad.float()).abs().max().item()
+                    findings.append(f"dual_split dw_kv {{act_dtype}}/{{w_dtype}} {{mode}} max={{dmax:.4g}}")
+            elif wkvf.grad is not None:
+                findings.append(f"dual_split unexpected dw_kv {{mode}}")
+
+# Frozen weights & empty rows for dual split.
+xfz = torch.randn(2, 5, 112, dtype=torch.bfloat16, requires_grad=True)
+wqf_z = torch.ones(64, dtype=torch.float32, requires_grad=False)
+wkvf_z = torch.ones(32, dtype=torch.float32, requires_grad=False)
+yq_z, ykv_z, yrot_z = fused_dual_llama_rms_norm_split(xfz, wqf_z, wkvf_z, 64, 32, 16, 1e-6, 1e-6)
+(yq_z.sum() + ykv_z.sum() + yrot_z.sum()).backward()
+if xfz.grad is None or wqf_z.grad is not None or wkvf_z.grad is not None:
+    findings.append("dual_split frozen weights mismatch")
+
+x_emp = torch.empty(0, 112, dtype=torch.bfloat16, requires_grad=True)
+wq_emp = torch.ones(64, dtype=torch.float32, requires_grad=True)
+wkv_emp = torch.ones(32, dtype=torch.float32, requires_grad=True)
+yq_em, ykv_em, yrot_em = fused_dual_llama_rms_norm_split(x_emp, wq_emp, wkv_emp, 64, 32, 16, 1e-6, 1e-6)
+(yq_em.sum() + ykv_em.sum() + yrot_em.sum()).backward()
+if yq_em.shape != (0, 64) or ykv_em.shape != (0, 32) or yrot_em.shape != (0, 16):
+    findings.append("dual_split empty shape mismatch")
+if not (torch.equal(wq_emp.grad, torch.zeros_like(wq_emp)) and torch.equal(wkv_emp.grad, torch.zeros_like(wkv_emp))):
+    findings.append("dual_split empty dw mismatch")
+
 print({_MARKER!r} + "|".join(findings))
 """
 
@@ -210,6 +310,7 @@ def test_uses_fused_rms_norm_gates_on_l2_size_and_mixed_dtype():
         (_rms_norm_fwd_2d_kernel, ("n_rows",)),
         (_rms_norm_bwd_1d_kernel, ("n_rows", "rows_per_cta")),
         (_rms_norm_bwd_2d_kernel, ("n_rows", "rows_per_cta")),
+        (_dual_llama_rms_norm_split_bwd_kernel, ("n_rows", "rows_per_cta")),
     ):
         params = {param.name: param for param in kernel.params}
         for name in names:
