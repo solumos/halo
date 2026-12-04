@@ -110,7 +110,7 @@ def _l2_clip_fwd_kernel(
         ratio = tl.maximum((pos + 1.0) / n_floor, 1.0)
         tau = 1.0 + alpha * tl.log(ratio)
         y = y * tau[:, None]
-    if TRANSPOSE_OUT:
+    if TRANSPOSE_OUT:  # noqa: SIM108
         out_row = (b * num_heads + head) * seq_len + t
     else:
         out_row = row_idx
@@ -158,7 +158,7 @@ def _l2_clip_bwd_kernel(
     else:
         b = 0
         t = tok_off
-    if TRANSPOSE_OUT:
+    if TRANSPOSE_OUT:  # noqa: SIM108
         dy_row = (b * num_heads + head) * seq_len + t
     else:
         dy_row = row_idx
