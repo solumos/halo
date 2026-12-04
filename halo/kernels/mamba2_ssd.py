@@ -57,6 +57,41 @@ def is_mamba2_ssd_supported(
     return chunk_size >= 1 and ngroups >= 1 and nheads % ngroups == 0
 
 
+def is_mamba2_ssd_packed_supported(
+    xbc: torch.Tensor,
+    dt: torch.Tensor,
+    A: torch.Tensor,
+    nheads: int,
+    headdim: int,
+    ngroups: int,
+    dstate: int,
+    chunk_size: int,
+    D: torch.Tensor | None = None,
+    dt_bias: torch.Tensor | None = None,
+    initial_states: torch.Tensor | None = None,
+    seq_idx: torch.Tensor | None = None,
+) -> bool:
+    """Whether the packed Triton SSD kernel can run this call directly on ``xBC [B, L, H*P + 2*G*N]``."""
+    if not uses_mamba2_ssd_kernel():
+        return False
+    if not all(_is_plain_cuda_tensor(t) for t in (xbc, dt, A)):
+        return False
+    if any(t is not None and not _is_plain_cuda_tensor(t) for t in (D, dt_bias, initial_states, seq_idx)):
+        return False
+    if xbc.dtype not in _SUPPORTED_DTYPES or dt.dtype not in _SUPPORTED_DTYPES or A.dtype not in _SUPPORTED_DTYPES:
+        return False
+    if xbc.ndim != 3 or dt.ndim != 3 or A.ndim != 1:
+        return False
+    expected_dim = nheads * headdim + 2 * ngroups * dstate
+    return (
+        xbc.shape[-1] == expected_dim
+        and dt.shape[-1] == nheads
+        and chunk_size >= 1
+        and ngroups >= 1
+        and nheads % ngroups == 0
+    )
+
+
 def _tile_dim(size: int, cap: int = 64) -> int:
     return max(16, min(cap, triton.next_power_of_2(max(size, 1))))
 
@@ -822,6 +857,7 @@ def _chunk_scan_bwd_dcb_kernel(
         "heads_per_group",
         "stride_B_l",
         "stride_C_l",
+        "stride_dC_l",
     ]
 )
 def _chunk_scan_bwd_dc_kernel(
@@ -842,6 +878,7 @@ def _chunk_scan_bwd_dc_kernel(
     heads_per_group,
     stride_B_l,
     stride_C_l,
+    stride_dC_l,
     CHUNK_SIZE: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
@@ -945,7 +982,7 @@ def _chunk_scan_bwd_dc_kernel(
         )
 
     tl.store(
-        dC_ptr + (tok_m[:, None] * ngroups + pid_g) * dstate + offs_n[None, :],
+        dC_ptr + tok_m[:, None] * stride_dC_l + pid_g * dstate + offs_n[None, :],
         dC_acc.to(dC_ptr.dtype.element_ty),
         mask=mask_m[:, None] & mask_n[None, :],
     )
@@ -962,6 +999,7 @@ def _chunk_scan_bwd_dc_kernel(
         "stride_C_l",
         "stride_B_l",
         "stride_x_l",
+        "stride_dB_l",
     ]
 )
 def _chunk_state_bwd_db_kernel(
@@ -986,6 +1024,7 @@ def _chunk_state_bwd_db_kernel(
     stride_C_l,
     stride_B_l,
     stride_x_l,
+    stride_dB_l,
     CHUNK_SIZE: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
@@ -1110,7 +1149,7 @@ def _chunk_state_bwd_db_kernel(
         )
 
     tl.store(
-        dB_ptr + (tok_m[:, None] * ngroups + pid_g) * dstate + offs_n[None, :],
+        dB_ptr + tok_m[:, None] * stride_dB_l + pid_g * dstate + offs_n[None, :],
         dB_acc.to(dB_ptr.dtype.element_ty),
         mask=mask_m[:, None] & mask_n[None, :],
     )
@@ -1127,6 +1166,7 @@ def _chunk_state_bwd_db_kernel(
         "heads_per_group",
         "stride_x_l",
         "stride_B_l",
+        "stride_dx_l",
     ]
 )
 def _chunk_scan_bwd_dx_kernel(
@@ -1150,6 +1190,7 @@ def _chunk_scan_bwd_dx_kernel(
     heads_per_group,
     stride_x_l,
     stride_B_l,
+    stride_dx_l,
     CHUNK_SIZE: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
@@ -1267,7 +1308,7 @@ def _chunk_scan_bwd_dx_kernel(
         dD_off = (((pid_b * nchunks + pid_c) * num_m + pid_m) * num_n + pid_n) * nheads + pid_h
         tl.store(dD_part_ptr + dD_off, tl.sum(dout_m * x_m))
 
-    dx_ptrs = (tok_m[:, None] * nheads + pid_h) * headdim + offs_n[None, :]
+    dx_ptrs = tok_m[:, None] * stride_dx_l + pid_h * headdim + offs_n[None, :]
     tl.store(dx_ptr + dx_ptrs, dx_val.to(dx_ptr.dtype.element_ty), mask=mask_m[:, None] & mask_n[None, :])
 
 
@@ -1579,6 +1620,8 @@ def _ssd_backward_impl(
     A_dtype: torch.dtype,
     D_dtype: torch.dtype | None,
     dt_bias_dtype: torch.dtype | None,
+    *,
+    packed_dxbc: bool = False,
 ):
     x, dt_raw, A_fp32, B, C, D_fp32, dt_bias_fp32, seq_c, dt_out, dA_cs, prev_states, CB = saved
     assert x is not None and dt_raw is not None and A_fp32 is not None and B is not None and C is not None
@@ -1712,8 +1755,25 @@ def _ssd_backward_impl(
         num_stages=stages,
     )
 
+    # B4a/B4b/B5 output buffers: either separate contiguous tensors or slices of one packed [B, L, H*P + 2*G*N] grad
+    # buffer so callers passing fused conv1d output avoid SplitWithSizesBackward0's torch.cat HBM round-trip.
+    hp = nheads * headdim
+    gn = ngroups * dstate
+    if packed_dxbc:
+        dxbc_dim = hp + 2 * gn
+        dxbc = torch.empty((batch, seqlen, dxbc_dim), device=device, dtype=x.dtype)
+        dx = dxbc[:, :, :hp]
+        dB = dxbc[:, :, hp : hp + gn]
+        dC = dxbc[:, :, hp + gn :]
+        dx_sl = dB_sl = dC_sl = dxbc_dim
+    else:
+        dxbc = None
+        dC = torch.empty((batch, seqlen, ngroups, dstate), device=device, dtype=C.dtype)
+        dB = torch.empty((batch, seqlen, ngroups, dstate), device=device, dtype=B.dtype)
+        dx = torch.empty((batch, seqlen, nheads, headdim), device=device, dtype=x.dtype)
+        dx_sl, dB_sl, dC_sl = hp, gn, gn
+
     # B4a: dC + off-diagonal ddA_off partial
-    dC = torch.empty((batch, seqlen, ngroups, dstate), device=device, dtype=C.dtype)
     _chunk_scan_bwd_dc_kernel[(n_bm4 * n_bn4, nchunks, batch * ngroups)](
         dCB,
         B,
@@ -1732,6 +1792,7 @@ def _ssd_backward_impl(
         heads_per_group,
         B_sl,
         C_sl,
+        dC_sl,
         CHUNK_SIZE=chunk_size,
         BLOCK_M=bm4,
         BLOCK_N=bn4,
@@ -1746,7 +1807,6 @@ def _ssd_backward_impl(
     )
 
     # B4b: dB + chunk-state ddt_state, ddA_state_s, ddA_state_last partials
-    dB = torch.empty((batch, seqlen, ngroups, dstate), device=device, dtype=B.dtype)
     _chunk_state_bwd_db_kernel[(n_bm4 * n_bn4, nchunks, batch * ngroups)](
         dCB,
         C,
@@ -1769,6 +1829,7 @@ def _ssd_backward_impl(
         C_sl,
         B_sl,
         x_sl,
+        dB_sl,
         CHUNK_SIZE=chunk_size,
         BLOCK_M=bm4,
         BLOCK_N=bn4,
@@ -1791,7 +1852,6 @@ def _ssd_backward_impl(
     bm5, bn5 = _tile_dim(chunk_size, 64), _tile_dim(headdim)
     bk5, bds5 = _tile_dim(chunk_size), _tile_dim(dstate)
     n_bm5, n_bn5 = triton.cdiv(chunk_size, bm5), triton.cdiv(headdim, bn5)
-    dx = torch.empty((batch, seqlen, nheads, headdim), device=device, dtype=x.dtype)
     has_D = D_fp32 is not None
     dD_part = (
         torch.empty((batch, nchunks, n_bm5, n_bn5, nheads), device=device, dtype=torch.float32) if has_D else A_fp32
@@ -1817,6 +1877,7 @@ def _ssd_backward_impl(
         heads_per_group,
         x_sl,
         B_sl,
+        dx_sl,
         CHUNK_SIZE=chunk_size,
         BLOCK_M=bm5,
         BLOCK_N=bn5,
@@ -1881,7 +1942,146 @@ def _ssd_backward_impl(
     else:
         dA = dA_part.sum(dim=(0, 1)).to(A_dtype)
         ddt_bias = None
+    if packed_dxbc:
+        return dxbc, ddt_raw, dA, dD, ddt_bias, dinit
     return dx, ddt_raw, dA, dB, dC, dD, ddt_bias, dinit
+
+
+class _Mamba2SSDPacked(torch.autograd.Function):
+    """Fused split+scan autograd function over packed ``xBC [B, L, H*P + 2*G*N]`` so backward writes ``dx``, ``dB``
+    and ``dC`` directly into one contiguous ``dxBC`` buffer without ``SplitWithSizesBackward0``'s ``torch.cat``."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        xbc: torch.Tensor,
+        dt: torch.Tensor,
+        A: torch.Tensor,
+        D: torch.Tensor | None,
+        dt_bias: torch.Tensor | None,
+        initial_states: torch.Tensor | None,
+        seq_idx: torch.Tensor | None,
+        nheads: int,
+        headdim: int,
+        ngroups: int,
+        dstate: int,
+        chunk_size: int,
+        dt_softplus: bool,
+        dt_limit: tuple[float, float],
+        return_final_states: bool,
+    ):
+        if xbc.stride(-1) != 1:
+            xbc = xbc.contiguous()
+        batch, seqlen = xbc.shape[0], xbc.shape[1]
+        hp = nheads * headdim
+        gn = ngroups * dstate
+        x = xbc[:, :, :hp].view(batch, seqlen, nheads, headdim)
+        B = xbc[:, :, hp : hp + gn].view(batch, seqlen, ngroups, dstate)
+        C = xbc[:, :, hp + gn :].view(batch, seqlen, ngroups, dstate)
+        out, final_states, saved, strides_l = _ssd_forward_impl(
+            x,
+            dt,
+            A,
+            B,
+            C,
+            chunk_size,
+            D,
+            dt_bias,
+            initial_states,
+            dt_softplus,
+            dt_limit,
+            seq_idx,
+            return_final_states,
+        )
+        ctx.save_for_backward(*saved)
+        ctx.strides_l = strides_l
+        ctx.chunk_size = chunk_size
+        ctx.dt_softplus = dt_softplus
+        ctx.dt_limit = dt_limit
+        ctx.has_init = initial_states is not None
+        ctx.init_dtype = initial_states.dtype if initial_states is not None else None
+        ctx.A_dtype = A.dtype
+        ctx.D_dtype = D.dtype if D is not None else None
+        ctx.dt_bias_dtype = dt_bias.dtype if dt_bias is not None else None
+        ctx.return_final_states = return_final_states
+        if return_final_states:
+            return out, final_states
+        return out
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, *grad_outputs):
+        dout = grad_outputs[0]
+        if dout is None:
+            dout = torch.zeros_like(ctx.saved_tensors[0])
+        dfinal_states = grad_outputs[1] if ctx.return_final_states else None
+        dxbc, ddt, dA, dD, ddt_bias, dinit = _ssd_backward_impl(
+            dout,
+            dfinal_states,
+            ctx.saved_tensors,
+            ctx.strides_l,
+            ctx.chunk_size,
+            ctx.dt_softplus,
+            ctx.dt_limit,
+            ctx.has_init and ctx.needs_input_grad[5],
+            ctx.init_dtype,
+            ctx.A_dtype,
+            ctx.D_dtype,
+            ctx.dt_bias_dtype,
+            packed_dxbc=True,
+        )
+        return dxbc, ddt, dA, dD, ddt_bias, dinit, None, None, None, None, None, None, None, None, None
+
+
+@torch.compiler.disable
+def mamba2_chunk_scan_ssd_packed(
+    xbc: torch.Tensor,
+    dt: torch.Tensor,
+    A: torch.Tensor,
+    *,
+    nheads: int,
+    headdim: int,
+    ngroups: int,
+    dstate: int,
+    chunk_size: int,
+    D: torch.Tensor | None = None,
+    dt_bias: torch.Tensor | None = None,
+    initial_states: torch.Tensor | None = None,
+    dt_softplus: bool = False,
+    dt_limit: tuple[float, float] = (0.0, float("inf")),
+    return_final_states: bool = False,
+    seq_idx: torch.Tensor | None = None,
+):
+    """Fused Triton Mamba-2 SSD chunk scan over packed ``xBC [B, L, H*P + 2*G*N]``; shares the exact compiled
+    binaries of :func:`mamba2_chunk_scan_ssd` while eliminating the backward ``torch.cat`` of ``[dx, dB, dC]``."""
+    hp = nheads * headdim
+    if xbc.shape[1] == 0:
+        out = xbc[:, :, :hp].view(xbc.shape[0], 0, nheads, headdim) * 0
+        if return_final_states:
+            final = (
+                initial_states.float().clone()
+                if initial_states is not None
+                else xbc.new_zeros((xbc.shape[0], nheads, headdim, dstate), dtype=torch.float32)
+            )
+            return out, final
+        return out
+    return _Mamba2SSDPacked.apply(
+        xbc,
+        dt,
+        A,
+        D,
+        dt_bias,
+        initial_states,
+        seq_idx,
+        nheads,
+        headdim,
+        ngroups,
+        dstate,
+        chunk_size,
+        dt_softplus,
+        dt_limit,
+        return_final_states,
+    )
 
 
 class _Mamba2SSD(torch.autograd.Function):

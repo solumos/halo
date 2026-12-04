@@ -11,7 +11,7 @@ import triton.compiler
 from transformers.models.nemotron_h import modeling_nemotron_h as nemotron_modeling
 
 from halo.kernels.grouped_gated_rmsnorm import grouped_gated_rmsnorm, warm_grouped_gated_rmsnorm_kernels
-from halo.kernels.mamba2_ssd import mamba2_chunk_scan_ssd, warm_mamba2_ssd_kernels
+from halo.kernels.mamba2_ssd import mamba2_chunk_scan_ssd, mamba2_chunk_scan_ssd_packed, warm_mamba2_ssd_kernels
 from halo.kernels.relu2 import fused_relu2, warm_relu2_kernels
 from halo.model_loading.dtype import configure_float32_matmul_precision
 from halo.models.families import nemotron_h
@@ -517,6 +517,24 @@ def test_warmups_run_cleanly(device: torch.device) -> None:
                 seq_idx=seq,
             )
             torch.autograd.grad(out, (xBC, proj, A_v, D_v, bias_v), torch.ones_like(out))
+            out_packed = mamba2_chunk_scan_ssd_packed(
+                xBC,
+                dt_v,
+                A_v,
+                nheads=64,
+                headdim=64,
+                ngroups=8,
+                dstate=128,
+                chunk_size=128,
+                D=D_v,
+                dt_bias=bias_v,
+                initial_states=None,
+                dt_softplus=True,
+                dt_limit=(0.0, float("inf")),
+                return_final_states=False,
+                seq_idx=seq,
+            )
+            torch.autograd.grad(out_packed, (xBC, proj, A_v, D_v, bias_v), torch.ones_like(out_packed))
 
         # Gated norm at novel n_rows=622 with non-contiguous split gate, both bf16 and fp32 weights, full and LoRA.
         for w_dtype in (torch.bfloat16, torch.float32):
@@ -539,6 +557,68 @@ def test_warmups_run_cleanly(device: torch.device) -> None:
     assert not compiles, f"Unexpected mid-run Triton compilations after warmup: {compiles}"
 
 
+def test_ssd_packed_xbc_bit_identical(device: torch.device) -> None:
+    """Packed ``mamba2_chunk_scan_ssd_packed`` matches ``torch.split + mamba2_chunk_scan_ssd`` bit-for-bit on forward
+    and every gradient (``dxBC``, ``ddt``, ``dA``, ``dD``, ``ddt_bias``), with and without ``seq_idx``."""
+    gen = torch.Generator(device=device).manual_seed(_SEED + 313)
+    batch, length, nheads, headdim, ngroups, dstate, chunk_size = 2, 311, 16, 32, 4, 32, 64
+    hp, gn = nheads * headdim, ngroups * dstate
+    for dtype in (torch.bfloat16, torch.float32):
+        for with_seq in (False, True):
+            seq = _seq_idx(((100, 211), (150, 161)), device) if with_seq else None
+            xbc_base = (torch.randn(batch, length, hp + 2 * gn, generator=gen, device=device) * 0.25).to(dtype)
+            dt_base = (torch.randn(batch, length, nheads, generator=gen, device=device) - 2.0).to(dtype)
+            A_base = -0.1 * torch.arange(1, nheads + 1, device=device, dtype=torch.float32)
+            D_base = torch.linspace(0.5, 1.5, nheads, device=device, dtype=torch.float32)
+            bias_base = torch.linspace(-1.0, 1.0, nheads, device=device, dtype=torch.float32)
+            dout = torch.randn(batch, length, nheads, headdim, generator=gen, device=device, dtype=dtype)
+
+            xbc_a = xbc_base.clone().requires_grad_(True)
+            dt_a = dt_base.clone().requires_grad_(True)
+            A_a = A_base.clone().requires_grad_(True)
+            D_a = D_base.clone().requires_grad_(True)
+            b_a = bias_base.clone().requires_grad_(True)
+            x_s, B_s, C_s = torch.split(xbc_a, [hp, gn, gn], dim=-1)
+            out_a = mamba2_chunk_scan_ssd(
+                x_s.view(batch, length, nheads, headdim),
+                dt_a,
+                A_a,
+                B_s.view(batch, length, ngroups, dstate),
+                C_s.view(batch, length, ngroups, dstate),
+                chunk_size=chunk_size,
+                D=D_a,
+                dt_bias=b_a,
+                dt_softplus=True,
+                seq_idx=seq,
+            )
+            grads_a = torch.autograd.grad(out_a, (xbc_a, dt_a, A_a, D_a, b_a), dout)
+
+            xbc_b = xbc_base.clone().requires_grad_(True)
+            dt_b = dt_base.clone().requires_grad_(True)
+            A_b = A_base.clone().requires_grad_(True)
+            D_b = D_base.clone().requires_grad_(True)
+            b_b = bias_base.clone().requires_grad_(True)
+            out_b = mamba2_chunk_scan_ssd_packed(
+                xbc_b,
+                dt_b,
+                A_b,
+                nheads=nheads,
+                headdim=headdim,
+                ngroups=ngroups,
+                dstate=dstate,
+                chunk_size=chunk_size,
+                D=D_b,
+                dt_bias=b_b,
+                dt_softplus=True,
+                seq_idx=seq,
+            )
+            grads_b = torch.autograd.grad(out_b, (xbc_b, dt_b, A_b, D_b, b_b), dout)
+
+            assert torch.equal(out_a, out_b), f"packed forward mismatch ({dtype}, seq={with_seq})"
+            for name, ga, gb in zip(("dxBC", "ddt", "dA", "dD", "ddt_bias"), grads_a, grads_b, strict=True):
+                assert torch.equal(ga, gb), f"packed grad {name} mismatch ({dtype}, seq={with_seq})"
+
+
 @gpu_test_main(exact_world_size=1, prefix="nemotron_h_fused_kernels")
 def run(ctx):
     configure_float32_matmul_precision()
@@ -546,6 +626,7 @@ def run(ctx):
     checks: dict[str, bool] = {}
     metrics: dict[str, float] = {}
     record_check(checks, "warmups_run_cleanly", lambda: test_warmups_run_cleanly(device))
+    record_check(checks, "ssd_packed_xbc_bit_identical", lambda: test_ssd_packed_xbc_bit_identical(device))
     record_check(checks, "ssd_fp32_shapes_and_options", lambda: test_ssd_fp32_shapes_and_options(device))
     record_check(checks, "ssd_fp32_packed_documents", lambda: test_ssd_fp32_packed_documents(device))
     record_check(

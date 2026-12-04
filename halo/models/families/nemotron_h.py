@@ -22,8 +22,10 @@ from halo.kernels.grouped_gated_rmsnorm import (
     warm_grouped_gated_rmsnorm_kernels,
 )
 from halo.kernels.mamba2_ssd import (
+    is_mamba2_ssd_packed_supported,
     is_mamba2_ssd_supported,
     mamba2_chunk_scan_ssd,
+    mamba2_chunk_scan_ssd_packed,
     uses_mamba2_ssd_kernel,
     warm_mamba2_ssd_kernels,
 )
@@ -253,6 +255,82 @@ def _no_fused_scan(*_args, **_kwargs) -> None:
     return None
 
 
+def _packed_mamba_mixer_forward(self, hidden_states, attention_mask, kwargs):
+    """Training fast path for ``NemotronHMamba2Mixer`` on CUDA: keeps ``in_proj``, ``causal_conv1d_fn``,
+    ``self.norm`` and ``out_proj`` intact (preserving LoRA adapters and the conv autograd node) while passing the
+    packed ``hidden_states_B_C`` directly to :func:`mamba2_chunk_scan_ssd_packed` to avoid the backward ``torch.cat``
+    of ``[dx, dB, dC]``."""
+    batch_size, seq_len, _ = hidden_states.shape
+    dtype = hidden_states.dtype
+    hidden_states = nemotron_modeling.apply_mask_to_padding_states(hidden_states, attention_mask)
+    projected_states = self.in_proj(hidden_states)
+    A = -torch.exp(self.A_log.float())
+    gate, hidden_states_B_C, dt = projected_states.split(
+        [self.intermediate_size, self.conv_dim, self.num_heads], dim=-1
+    )
+    hidden_states_B_C = nemotron_modeling.causal_conv1d_fn(
+        hidden_states_B_C.transpose(1, 2),
+        self.conv1d.weight.squeeze(1),
+        self.conv1d.bias,
+        activation=self.activation,
+        **kwargs,
+    )
+    hidden_states_B_C = nemotron_modeling.apply_mask_to_padding_states(
+        hidden_states_B_C.transpose(1, 2), attention_mask
+    )
+    seq_idx = kwargs.get("seq_idx")
+    if is_mamba2_ssd_packed_supported(
+        hidden_states_B_C,
+        dt,
+        A,
+        self.num_heads,
+        self.head_dim,
+        self.n_groups,
+        self.ssm_state_size,
+        self.chunk_size,
+        D=self.D,
+        dt_bias=self.dt_bias,
+        seq_idx=seq_idx,
+    ):
+        with torch.autocast(hidden_states_B_C.device.type, enabled=False):
+            scan_output = mamba2_chunk_scan_ssd_packed(
+                hidden_states_B_C,
+                dt,
+                A,
+                nheads=self.num_heads,
+                headdim=self.head_dim,
+                ngroups=self.n_groups,
+                dstate=self.ssm_state_size,
+                chunk_size=self.chunk_size,
+                D=self.D,
+                dt_bias=self.dt_bias,
+                dt_softplus=True,
+                dt_limit=self.time_step_limit,
+                return_final_states=False,
+                seq_idx=seq_idx,
+            )
+    else:
+        gn = self.n_groups * self.ssm_state_size
+        x_part, b_part, c_part = torch.split(hidden_states_B_C, [self.intermediate_size, gn, gn], dim=-1)
+        scan_output = _document_chunk_scan(
+            x_part.view(batch_size, seq_len, self.num_heads, self.head_dim),
+            dt,
+            A,
+            b_part.view(batch_size, seq_len, self.n_groups, self.ssm_state_size),
+            c_part.view(batch_size, seq_len, self.n_groups, self.ssm_state_size),
+            chunk_size=self.chunk_size,
+            D=self.D,
+            dt_bias=self.dt_bias,
+            initial_states=None,
+            dt_softplus=True,
+            dt_limit=self.time_step_limit,
+            return_final_states=False,
+            **kwargs,
+        )
+    scan_output = self.norm(scan_output.reshape(batch_size, seq_len, -1), gate)
+    return self.out_proj(scan_output.to(dtype))
+
+
 def _patch_mamba_mixer() -> None:
     mixer_cls = nemotron_modeling.NemotronHMamba2Mixer
     original_init, original_forward = mixer_cls.__init__, mixer_cls.forward
@@ -264,13 +342,24 @@ def _patch_mamba_mixer() -> None:
         self.time_step_limit = tuple(config.time_step_limit)
 
     @functools.wraps(original_forward)
-    def forward(self, *args, **kwargs):
+    def forward(self, hidden_states, cache=None, attention_mask=None, **kwargs):
         if not isinstance(self.conv1d, nn.Conv1d):
             raise TypeError(
                 f"Nemotron-H's Mamba mixer reads conv1d.weight directly, so the {type(self.conv1d).__name__} on it "
                 f"would be bypassed. Leave conv1d out of lora_target_modules; in_proj and out_proj take adapters."
             )
-        return original_forward(self, *args, **kwargs)
+        if (
+            cache is None
+            and "cache_params" not in kwargs
+            and not hasattr(self.conv1d, "_hf_hook")
+            and nemotron_modeling.mamba2_chunk_scan is _document_chunk_scan
+            and nemotron_modeling.mamba2_split_conv1d_scan_combined is _no_fused_scan
+            and uses_mamba2_ssd_kernel()
+            and hidden_states.is_cuda
+            and hidden_states.dtype in _WARM_DTYPES
+        ):
+            return _packed_mamba_mixer_forward(self, hidden_states, attention_mask, kwargs)
+        return original_forward(self, hidden_states, cache=cache, attention_mask=attention_mask, **kwargs)
 
     mixer_cls.__init__ = __init__
     patch_layer_forward(mixer_cls, forward)
