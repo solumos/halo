@@ -10,7 +10,14 @@ from liger_kernel.transformers import LigerRMSNorm
 from liger_kernel.transformers import rms_norm as liger_rms_norm_mod
 from transformers.models.mistral4.modeling_mistral4 import Mistral4DecoderLayer
 
-from halo.kernels.rms_norm import is_narrow_rms_norm, supports_fused_rms_norm
+from halo.kernels.rms_norm import (
+    _rms_norm_bwd_1d_kernel,
+    _rms_norm_bwd_2d_kernel,
+    _rms_norm_fwd_2d_kernel,
+    is_narrow_rms_norm,
+    supports_fused_rms_norm,
+    uses_fused_rms_norm,
+)
 from halo.model_loading.liger.fused_modules import patch_liger_rms_norm
 from halo.models.families.mistral4 import patch_mistral4_decoder_layer
 from tests.common.repo import probe_findings
@@ -32,6 +39,7 @@ cases = [
     ("llama_bf16_bf16_narrow256", (2, 11, 96), torch.bfloat16, torch.bfloat16, "llama", 0.0),
     ("llama_bf16_fp32_narrow512", (2, 5, 300), torch.bfloat16, torch.float32, "llama", 0.0),
     ("llama_bf16_fp32_wide", (2, 4, 600), torch.bfloat16, torch.float32, "llama", 0.0),
+    ("llama_bf16_bf16_wide_pow2", (2, 4, 1024), torch.bfloat16, torch.bfloat16, "llama", 0.0),
     ("llama_fp32_fp32", (2, 4, 128), torch.float32, torch.float32, "llama", 0.0),
     ("gemma_bf16_fp32_narrow256", (2, 9, 96), torch.bfloat16, torch.float32, "gemma", 0.0),
     ("gemma_bf16_fp32_narrow512", (2, 5, 300), torch.bfloat16, torch.float32, "gemma", 0.0),
@@ -181,6 +189,33 @@ def test_cpu_tensors_decline_fused_triton_path():
     assert is_narrow_rms_norm(torch.empty(1, 16, 4096, 512, device="meta"))
     assert not is_narrow_rms_norm(torch.empty(1, 4096, 2816, device="meta"))
     assert not is_narrow_rms_norm(torch.empty(2, 16, 256, device="meta"))
+
+
+def test_uses_fused_rms_norm_routes_strided_narrow_and_large_tensors():
+    # Strided MLA kv_pass view (H=256 inside 320-wide compressed_kv) must route to Triton even below 48 MiB.
+    compressed_kv = torch.empty(1, 1024, 320, dtype=torch.bfloat16, device="meta")
+    kv_pass = compressed_kv[..., :256]
+    w256 = torch.empty(256, dtype=torch.bfloat16, device="meta")
+    assert not kv_pass.is_contiguous()
+    assert uses_fused_rms_norm(kv_pass, w256)
+
+    # Narrow multi-row QK-norm routes to 2-D Triton even below 48 MiB.
+    assert uses_fused_rms_norm(torch.empty(1, 4096, 256, dtype=torch.bfloat16, device="meta"), w256)
+
+    # Contiguous same-dtype wide norm stays on C++ F.rms_norm below 48 MiB and switches to Triton at >= 48 MiB.
+    w4096 = torch.empty(4096, dtype=torch.bfloat16, device="meta")
+    assert not uses_fused_rms_norm(torch.empty(1, 4096, 4096, dtype=torch.bfloat16, device="meta"), w4096)
+    assert uses_fused_rms_norm(torch.empty(1, 8192, 4096, dtype=torch.bfloat16, device="meta"), w4096)
+
+    # Warm-up kernels must leave n_rows and rows_per_cta unspecialized so training steps never recompile.
+    for kernel, names in (
+        (_rms_norm_fwd_2d_kernel, ("n_rows",)),
+        (_rms_norm_bwd_1d_kernel, ("n_rows", "rows_per_cta")),
+        (_rms_norm_bwd_2d_kernel, ("n_rows", "rows_per_cta")),
+    ):
+        params = {param.name: param for param in kernel.params}
+        for name in names:
+            assert params[name].do_not_specialize, f"{kernel.fn.__name__}.{name} is specializable"
 
 
 def test_patch_liger_rms_norm_keeps_forward_identity():

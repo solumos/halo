@@ -38,19 +38,24 @@ def _rms_norm_fwd_1d_kernel(
     hidden,
     eps,
     BLOCK_H: tl.constexpr,
+    EVEN_H: tl.constexpr,
     LLAMA_CAST: tl.constexpr,
     OFFSET_ONE: tl.constexpr,
 ):
     """Single-row forward for hidden norms (``H > 512``)."""
     row = tl.program_id(0).to(tl.int64)
     cols = tl.arange(0, BLOCK_H)
-    mask = cols < hidden
-    x_raw = tl.load(x_ptr + row * x_row_stride + cols, mask=mask, other=0.0)
+    if EVEN_H:
+        x_raw = tl.load(x_ptr + row * x_row_stride + cols, eviction_policy="evict_first")
+        w = tl.load(w_ptr + cols).to(tl.float32)
+    else:
+        mask = cols < hidden
+        x_raw = tl.load(x_ptr + row * x_row_stride + cols, mask=mask, other=0.0, eviction_policy="evict_first")
+        w = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
     x = x_raw.to(tl.float32)
     rstd = tl.math.rsqrt(tl.sum(x * x, axis=0) / hidden + eps)
     tl.store(rstd_ptr + row, rstd)
     normed = x * rstd
-    w = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
     if OFFSET_ONE:
         w = w + 1.0
     if LLAMA_CAST:
@@ -58,10 +63,13 @@ def _rms_norm_fwd_1d_kernel(
         y = (normed_cast.to(tl.float32) * w).to(y_ptr.dtype.element_ty)
     else:
         y = (normed * w).to(x_raw.dtype)
-    tl.store(y_ptr + row * hidden + cols, y, mask=mask)
+    if EVEN_H:
+        tl.store(y_ptr + row * hidden + cols, y, eviction_policy="evict_first")
+    else:
+        tl.store(y_ptr + row * hidden + cols, y, mask=mask, eviction_policy="evict_first")
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["n_rows"])
 def _rms_norm_fwd_2d_kernel(
     x_ptr,
     w_ptr,
@@ -110,27 +118,37 @@ def _residual_add_llama_rms_norm_fwd_kernel(
     hidden,
     eps,
     BLOCK_H: tl.constexpr,
+    EVEN_H: tl.constexpr,
 ):
     """Single-row fused ``res_out = res + delta`` and Llama-mode RMSNorm of ``res_out``."""
     row = tl.program_id(0).to(tl.int64)
     cols = tl.arange(0, BLOCK_H)
-    mask = cols < hidden
     off = row * hidden + cols
     x_dtype = res_out_ptr.dtype.element_ty
     y_dtype = norm_out_ptr.dtype.element_ty
-    r = tl.load(res_ptr + off, mask=mask, other=0.0).to(tl.float32)
-    d = tl.load(delta_ptr + off, mask=mask, other=0.0).to(tl.float32)
+    if EVEN_H:
+        r = tl.load(res_ptr + off, eviction_policy="evict_first").to(tl.float32)
+        d = tl.load(delta_ptr + off, eviction_policy="evict_first").to(tl.float32)
+        w = tl.load(w_ptr + cols).to(tl.float32)
+    else:
+        mask = cols < hidden
+        r = tl.load(res_ptr + off, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+        d = tl.load(delta_ptr + off, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+        w = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
     res_val = (r + d).to(x_dtype)
-    tl.store(res_out_ptr + off, res_val, mask=mask)
     x = res_val.to(tl.float32)
     rstd = tl.math.rsqrt(tl.sum(x * x, axis=0) / hidden + eps)
     tl.store(rstd_ptr + row, rstd)
-    w = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
     normed = (x * rstd).to(x_dtype).to(tl.float32)
-    tl.store(norm_out_ptr + off, (normed * w).to(y_dtype), mask=mask)
+    if EVEN_H:
+        tl.store(res_out_ptr + off, res_val, eviction_policy="evict_first")
+        tl.store(norm_out_ptr + off, (normed * w).to(y_dtype), eviction_policy="evict_first")
+    else:
+        tl.store(res_out_ptr + off, res_val, mask=mask, eviction_policy="evict_first")
+        tl.store(norm_out_ptr + off, (normed * w).to(y_dtype), mask=mask, eviction_policy="evict_first")
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["n_rows", "rows_per_cta"])
 def _rms_norm_bwd_1d_kernel(
     dy_ptr,
     dres_ptr,
@@ -146,6 +164,7 @@ def _rms_norm_bwd_1d_kernel(
     hidden,
     rows_per_cta,
     BLOCK_H: tl.constexpr,
+    EVEN_H: tl.constexpr,
     LLAMA_CAST: tl.constexpr,
     OFFSET_ONE: tl.constexpr,
     HAS_D_RES: tl.constexpr,
@@ -155,16 +174,31 @@ def _rms_norm_bwd_1d_kernel(
     """Persistent-CTA 1-D backward for hidden norms (``H > 512``) and fused residual-add RMSNorm."""
     pid = tl.program_id(0).to(tl.int64)
     cols = tl.arange(0, BLOCK_H)
-    col_mask = cols < hidden
-    w = tl.load(w_ptr + cols, mask=col_mask, other=0.0).to(tl.float32)
+    if EVEN_H:
+        w = tl.load(w_ptr + cols).to(tl.float32)
+    else:
+        col_mask = cols < hidden
+        w = tl.load(w_ptr + cols, mask=col_mask, other=0.0).to(tl.float32)
     if OFFSET_ONE:
         w = w + 1.0
     dw_acc = tl.zeros([BLOCK_H], dtype=tl.float32)
     start_row = pid * rows_per_cta
     end_row = tl.minimum(start_row + rows_per_cta, n_rows)
     for row in range(start_row, end_row):
-        x_raw = tl.load(x_ptr + row * x_row_stride + cols, mask=col_mask, other=0.0)
-        dy_raw = tl.load(dy_ptr + row * dy_row_stride + cols, mask=col_mask, other=0.0)
+        if EVEN_H:
+            x_raw = tl.load(x_ptr + row * x_row_stride + cols, eviction_policy="evict_first")
+            dy_raw = tl.load(dy_ptr + row * dy_row_stride + cols, eviction_policy="evict_first")
+            if COMPUTE_DX and HAS_D_RES:
+                dres = tl.load(dres_ptr + row * dres_row_stride + cols, eviction_policy="evict_first").to(tl.float32)
+        else:
+            x_raw = tl.load(x_ptr + row * x_row_stride + cols, mask=col_mask, other=0.0, eviction_policy="evict_first")
+            dy_raw = tl.load(
+                dy_ptr + row * dy_row_stride + cols, mask=col_mask, other=0.0, eviction_policy="evict_first"
+            )
+            if COMPUTE_DX and HAS_D_RES:
+                dres = tl.load(
+                    dres_ptr + row * dres_row_stride + cols, mask=col_mask, other=0.0, eviction_policy="evict_first"
+                ).to(tl.float32)
         rstd = tl.load(rstd_ptr + row)
         x = x_raw.to(tl.float32)
         dy = dy_raw.to(tl.float32)
@@ -176,14 +210,19 @@ def _rms_norm_bwd_1d_kernel(
             dot = tl.sum(m * x, axis=0)
             dx = (rstd * (m - x * (rstd * rstd * dot / hidden))).to(x_raw.dtype)
             if HAS_D_RES:
-                dres = tl.load(dres_ptr + row * dres_row_stride + cols, mask=col_mask, other=0.0).to(tl.float32)
                 dx = (dx.to(tl.float32) + dres).to(x_raw.dtype)
-            tl.store(dx_ptr + row * hidden + cols, dx, mask=col_mask)
+            if EVEN_H:
+                tl.store(dx_ptr + row * hidden + cols, dx, eviction_policy="evict_first")
+            else:
+                tl.store(dx_ptr + row * hidden + cols, dx, mask=col_mask, eviction_policy="evict_first")
     if COMPUTE_DW:
-        tl.store(dw_part_ptr + pid * hidden + cols, dw_acc, mask=col_mask)
+        if EVEN_H:
+            tl.store(dw_part_ptr + pid * hidden + cols, dw_acc)
+        else:
+            tl.store(dw_part_ptr + pid * hidden + cols, dw_acc, mask=col_mask)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["n_rows", "rows_per_cta"])
 def _rms_norm_bwd_2d_kernel(
     dy_ptr,
     x_ptr,
@@ -323,6 +362,7 @@ class _FusedRMSNorm(torch.autograd.Function):
                 hidden,
                 eps,
                 BLOCK_H=block_h,
+                EVEN_H=hidden == block_h,
                 LLAMA_CAST=llama_cast,
                 OFFSET_ONE=offset_one,
                 num_warps=num_warps,
@@ -382,6 +422,7 @@ class _FusedRMSNorm(torch.autograd.Function):
                 hidden,
                 rows_per_cta,
                 BLOCK_H=block_h,
+                EVEN_H=hidden == block_h,
                 LLAMA_CAST=ctx.llama_cast,
                 OFFSET_ONE=ctx.offset_one,
                 HAS_D_RES=False,
@@ -451,6 +492,7 @@ class _ResidualAddLlamaRmsNorm(torch.autograd.Function):
             hidden,
             float(eps),
             BLOCK_H=block_h,
+            EVEN_H=hidden == block_h,
             num_warps=num_warps,
         )
         ctx.set_materialize_grads(False)
@@ -506,6 +548,7 @@ class _ResidualAddLlamaRmsNorm(torch.autograd.Function):
             hidden,
             rows_per_cta,
             BLOCK_H=block_h,
+            EVEN_H=hidden == block_h,
             LLAMA_CAST=True,
             OFFSET_ONE=False,
             HAS_D_RES=grad_res is not None,
@@ -549,8 +592,14 @@ def supports_fused_rms_norm(hidden_states: torch.Tensor, weight: torch.Tensor) -
 
 
 def uses_fused_rms_norm(hidden_states: torch.Tensor, weight: torch.Tensor, *, offset: float = 0.0) -> bool:
-    """True when Triton beats ``F.rms_norm``: mixed-dtype weights, non-zero offset, or tensors past L2 size."""
-    if weight.dtype != hidden_states.dtype or offset != 0.0:
+    """True when Triton beats ``F.rms_norm``: mixed-dtype weights, non-zero offset, non-contiguous strided views
+    (e.g. MLA ``kv_pass``), narrow multi-row QK-norms, or tensors past L2 size."""
+    if (
+        weight.dtype != hidden_states.dtype
+        or offset != 0.0
+        or not hidden_states.is_contiguous()
+        or is_narrow_rms_norm(hidden_states)
+    ):
         return True
     return hidden_states.numel() * hidden_states.element_size() >= _MIN_SAME_DTYPE_TRITON_BYTES
 
@@ -609,12 +658,12 @@ def warm_llama_rms_norm_kernels(
         or not (0 < hidden_size <= _MAX_FUSED_HIDDEN)
     ):
         return
-    x = torch.zeros(1, hidden_size, device=device, dtype=act_dtype, requires_grad=True)
+    x = torch.zeros(16, hidden_size, device=device, dtype=act_dtype, requires_grad=True)
     w = torch.ones(hidden_size, device=device, dtype=weight_dtype, requires_grad=True)
     y = llama_rms_norm(x, w, 1e-6)
     torch.autograd.grad(y.sum(), (x, w))
     if fused_residual:
-        r = torch.zeros(1, hidden_size, device=device, dtype=act_dtype, requires_grad=True)
-        d = torch.zeros(1, hidden_size, device=device, dtype=act_dtype, requires_grad=True)
+        r = torch.zeros(16, hidden_size, device=device, dtype=act_dtype, requires_grad=True)
+        d = torch.zeros(16, hidden_size, device=device, dtype=act_dtype, requires_grad=True)
         res_out, norm_out = residual_add_llama_rms_norm(r, d, w, 1e-6)
         torch.autograd.grad(res_out.sum() + norm_out.sum(), (r, d, w))
