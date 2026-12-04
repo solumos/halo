@@ -11,7 +11,6 @@ import torch
 import triton
 import triton.language as tl
 from torch.autograd.function import once_differentiable
-from triton.language.extra.libdevice import tanh
 
 from halo.kernels.fused_glu import GluCombine, fused_glu_enabled
 
@@ -19,11 +18,25 @@ _SUPPORTED_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 _SIGMOID_BLOCK = 2048
 
 
-def _glu_launch(n_rows: int, cols: int) -> tuple[tuple[int, int], int, int]:
-    """Keyed on width alone so load-time warmup compiles the binary full dispatches run. ``BLOCK_M=256`` divides
-    Inkling 2's 2304 intermediate width evenly (zero masked tail lanes) with 128-bit coalesced vector loads."""
-    block_m, rows = (256, 4) if cols <= 1024 else (256, 8)
-    return (triton.cdiv(n_rows, rows), triton.cdiv(cols, block_m)), block_m, rows
+@triton.jit
+def _fast_tanh(x):
+    return tl.inline_asm_elementwise(
+        "tanh.approx.f32 $0, $1;", "=f,f", [x.to(tl.float32)], dtype=tl.float32, is_pure=True, pack=1
+    )
+
+
+def _glu_launch(n_rows: int, cols: int) -> tuple[tuple[int, int], int, int, int, bool]:
+    """Keyed on width alone so load-time warmup compiles the binary full dispatches run. ``TILE_R=4, BLOCK_M=256`` at
+    ``num_warps=4`` assigns one warp per 256-col row (8 bf16 elements/thread = 128-bit coalesced loads/stores) and
+    divides Inkling 2's 2304 intermediate width evenly (``EVEN_W=True``, zero masked tail lanes)."""
+    block_m, tile_r, rows = 256, 4, 2
+    return (
+        (triton.cdiv(n_rows, tile_r * rows), triton.cdiv(cols, block_m)),
+        block_m,
+        tile_r,
+        rows,
+        (cols % block_m) == 0,
+    )
 
 
 def _flatten_row_strided(x: torch.Tensor) -> tuple[torch.Tensor, int]:
@@ -62,21 +75,35 @@ def _softcapped_swiglu_fwd_kernel(
     inv_gate_softcap,
     inv_up_softcap,
     BLOCK_M: tl.constexpr,
+    TILE_R: tl.constexpr,
     ROWS: tl.constexpr,
+    EVEN_W: tl.constexpr,
 ):
-    row0 = tl.program_id(0).to(tl.int64) * ROWS
+    row0 = tl.program_id(0).to(tl.int64) * (TILE_R * ROWS)
     col = tl.program_id(1).to(tl.int64) * BLOCK_M + tl.arange(0, BLOCK_M)
     col_mask = col < cols
-    for r in tl.static_range(ROWS):
-        row = row0 + r
-        mask = (row < n_rows) & col_mask
-        g = tl.load(g_ptr + row * stride_g + col, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
-        u = tl.load(u_ptr + row * stride_u + col, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
-        tg = tanh(g * inv_gate_softcap)
-        tu = tanh(u * inv_up_softcap)
+    r_offs = tl.arange(0, TILE_R)
+    for step in tl.static_range(ROWS):
+        rows = row0 + step * TILE_R + r_offs
+        row_mask = rows < n_rows
+        mask = row_mask[:, None] if EVEN_W else (row_mask[:, None] & col_mask[None, :])
+        g = tl.load(
+            g_ptr + rows[:, None] * stride_g + col[None, :],
+            mask=mask,
+            other=0.0,
+            eviction_policy="evict_first",
+        ).to(tl.float32)
+        u = tl.load(
+            u_ptr + rows[:, None] * stride_u + col[None, :],
+            mask=mask,
+            other=0.0,
+            eviction_policy="evict_first",
+        ).to(tl.float32)
+        tg = _fast_tanh(g * inv_gate_softcap)
+        tu = _fast_tanh(u * inv_up_softcap)
         out = (tg * gate_softcap) * tl.sigmoid(g) * (tu * up_softcap)
         tl.store(
-            o_ptr + row * stride_o + col,
+            o_ptr + rows[:, None] * stride_o + col[None, :],
             out.to(o_ptr.dtype.element_ty),
             mask=mask,
             eviction_policy="evict_first",
@@ -104,31 +131,45 @@ def _softcapped_swiglu_bwd_kernel(
     WRITE_G: tl.constexpr,
     WRITE_U: tl.constexpr,
     BLOCK_M: tl.constexpr,
+    TILE_R: tl.constexpr,
     ROWS: tl.constexpr,
+    EVEN_W: tl.constexpr,
 ):
-    row0 = tl.program_id(0).to(tl.int64) * ROWS
+    row0 = tl.program_id(0).to(tl.int64) * (TILE_R * ROWS)
     col = tl.program_id(1).to(tl.int64) * BLOCK_M + tl.arange(0, BLOCK_M)
     col_mask = col < cols
-    for r in tl.static_range(ROWS):
-        row = row0 + r
-        mask = (row < n_rows) & col_mask
-        g = tl.load(g_ptr + row * stride_g + col, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
-        u = tl.load(u_ptr + row * stride_u + col, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
-        dy = tl.load(
-            dy_ptr + row * stride_dy + col,
+    r_offs = tl.arange(0, TILE_R)
+    for step in tl.static_range(ROWS):
+        rows = row0 + step * TILE_R + r_offs
+        row_mask = rows < n_rows
+        mask = row_mask[:, None] if EVEN_W else (row_mask[:, None] & col_mask[None, :])
+        g = tl.load(
+            g_ptr + rows[:, None] * stride_g + col[None, :],
             mask=mask,
             other=0.0,
             eviction_policy="evict_first",
         ).to(tl.float32)
-        tg = tanh(g * inv_gate_softcap)
+        u = tl.load(
+            u_ptr + rows[:, None] * stride_u + col[None, :],
+            mask=mask,
+            other=0.0,
+            eviction_policy="evict_first",
+        ).to(tl.float32)
+        dy = tl.load(
+            dy_ptr + rows[:, None] * stride_dy + col[None, :],
+            mask=mask,
+            other=0.0,
+            eviction_policy="evict_first",
+        ).to(tl.float32)
+        tg = _fast_tanh(g * inv_gate_softcap)
         sg = tl.sigmoid(g)
-        tu = tanh(u * inv_up_softcap)
+        tu = _fast_tanh(u * inv_up_softcap)
         g_capped = tg * gate_softcap
         u_capped = tu * up_softcap
         if WRITE_G:
             dg = dy * u_capped * ((1.0 - tg * tg) * sg + g_capped * sg * (1.0 - sg))
             tl.store(
-                dg_ptr + row * stride_dg + col,
+                dg_ptr + rows[:, None] * stride_dg + col[None, :],
                 dg.to(dg_ptr.dtype.element_ty),
                 mask=mask,
                 eviction_policy="evict_first",
@@ -136,7 +177,7 @@ def _softcapped_swiglu_bwd_kernel(
         if WRITE_U:
             du = dy * (g_capped * sg) * (1.0 - tu * tu)
             tl.store(
-                du_ptr + row * stride_du + col,
+                du_ptr + rows[:, None] * stride_du + col[None, :],
                 du.to(du_ptr.dtype.element_ty),
                 mask=mask,
                 eviction_policy="evict_first",
@@ -191,7 +232,7 @@ class _FusedSoftcappedSwiGLU(torch.autograd.Function):
         n_rows, cols = g2d.shape
         out = torch.empty((n_rows, cols), dtype=gate.dtype, device=gate.device)
         if n_rows > 0 and cols > 0:
-            grid, block_m, rows = _glu_launch(n_rows, cols)
+            grid, block_m, tile_r, rows, even_w = _glu_launch(n_rows, cols)
             _softcapped_swiglu_fwd_kernel[grid](
                 g2d,
                 u2d,
@@ -206,7 +247,10 @@ class _FusedSoftcappedSwiGLU(torch.autograd.Function):
                 1.0 / gate_softcap,
                 1.0 / up_softcap,
                 BLOCK_M=block_m,
+                TILE_R=tile_r,
                 ROWS=rows,
+                EVEN_W=even_w,
+                num_warps=4,
             )
         ctx.save_for_backward(g2d, u2d)
         ctx.orig_shape = orig_shape
@@ -226,7 +270,7 @@ class _FusedSoftcappedSwiGLU(torch.autograd.Function):
         dg = torch.empty((n_rows, cols), dtype=g2d.dtype, device=g2d.device) if need_g else None
         du = torch.empty((n_rows, cols), dtype=u2d.dtype, device=u2d.device) if need_u else None
         if n_rows > 0 and cols > 0:
-            grid, block_m, rows = _glu_launch(n_rows, cols)
+            grid, block_m, tile_r, rows, even_w = _glu_launch(n_rows, cols)
             _softcapped_swiglu_bwd_kernel[grid](
                 g2d,
                 u2d,
@@ -247,7 +291,10 @@ class _FusedSoftcappedSwiGLU(torch.autograd.Function):
                 WRITE_G=need_g,
                 WRITE_U=need_u,
                 BLOCK_M=block_m,
+                TILE_R=tile_r,
                 ROWS=rows,
+                EVEN_W=even_w,
+                num_warps=4,
             )
         return (
             None if dg is None else dg.view(ctx.orig_shape),
@@ -270,7 +317,7 @@ class _FusedPackedSoftcappedSwiGLU(torch.autograd.Function):
         g2d, u2d = gu2d[:, :cols], gu2d[:, cols:]
         out = torch.empty((n_rows, cols), dtype=gate_up.dtype, device=gate_up.device)
         if n_rows > 0 and cols > 0:
-            grid, block_m, rows = _glu_launch(n_rows, cols)
+            grid, block_m, tile_r, rows, even_w = _glu_launch(n_rows, cols)
             _softcapped_swiglu_fwd_kernel[grid](
                 g2d,
                 u2d,
@@ -285,7 +332,10 @@ class _FusedPackedSoftcappedSwiGLU(torch.autograd.Function):
                 1.0 / gate_softcap,
                 1.0 / up_softcap,
                 BLOCK_M=block_m,
+                TILE_R=tile_r,
                 ROWS=rows,
+                EVEN_W=even_w,
+                num_warps=4,
             )
         ctx.save_for_backward(gu2d)
         ctx.orig_shape = orig_shape
@@ -305,7 +355,7 @@ class _FusedPackedSoftcappedSwiGLU(torch.autograd.Function):
         dy2d, stride_dy = _flatten_row_strided(grad_output)
         dgu = torch.empty((n_rows, two_cols), dtype=gu2d.dtype, device=gu2d.device)
         if n_rows > 0 and cols > 0:
-            grid, block_m, rows = _glu_launch(n_rows, cols)
+            grid, block_m, tile_r, rows, even_w = _glu_launch(n_rows, cols)
             _softcapped_swiglu_bwd_kernel[grid](
                 g2d,
                 u2d,
@@ -326,7 +376,10 @@ class _FusedPackedSoftcappedSwiGLU(torch.autograd.Function):
                 WRITE_G=True,
                 WRITE_U=True,
                 BLOCK_M=block_m,
+                TILE_R=tile_r,
                 ROWS=rows,
+                EVEN_W=even_w,
+                num_warps=4,
             )
         return dgu.view(ctx.orig_shape), None, None
 
@@ -473,7 +526,7 @@ def warm_inkling2_glu_kernels(device: torch.device, dtype: torch.dtype) -> None:
         return
     with torch.enable_grad():
         if fused_glu_enabled():
-            for cols in (16, 1040):
+            for cols in (16, 256):
                 gu = torch.zeros((2, 2 * cols), device=device, dtype=dtype, requires_grad=True)
                 g, u = gu.chunk(2, dim=-1)
                 torch.autograd.grad(fused_softcapped_swiglu(g, u, 4.0, 25.0).sum(), gu)
