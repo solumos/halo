@@ -11,7 +11,6 @@ import triton
 import triton.language as tl
 from torch.autograd.function import once_differentiable
 
-from halo.env import env_flag
 from halo.kernels.fp32_matmul import bmm_fp32, to_autocast_dtype, wide_dtype
 
 # 128M fp32 scores (512 MiB transient, freed per tile) halves tile count and K/V re-reads at 16k-32k while keeping
@@ -25,10 +24,6 @@ _BWD_BLOCK_K = 2048
 _DELTA_BLOCK_D = 512
 _FULL_SOFTMAX_MAX_K = 4096
 _NUM_WARPS = 8
-
-
-def tiled_wide_bf16_dp_enabled() -> bool:
-    return env_flag("HALO_TILED_WIDE_BF16_DP", True)
 
 
 class _QueryTile(NamedTuple):
@@ -651,13 +646,7 @@ class _TiledGQACausalAttention(torch.autograd.Function):
                 )
 
                 scores = bmm_fp32(q_flat, k_flat.transpose(1, 2))
-                if needs_scores_grad:
-                    if q_c.is_cuda and tiled_wide_bf16_dp_enabled():
-                        upstream = torch.bmm(g_flat, v_flat.transpose(1, 2))
-                    else:
-                        upstream = bmm_fp32(g_flat, v_flat.transpose(1, 2))
-                else:
-                    upstream = None
+                upstream = bmm_fp32(g_flat, v_flat.transpose(1, 2)) if needs_scores_grad else None
                 probs, d_scores = _softmax_bwd_tile(
                     scores,
                     upstream,
@@ -726,14 +715,11 @@ def warm_tiled_gqa_causal_kernels(*, dtype: torch.dtype, device: torch.device | 
     docs = torch.zeros((1, side), dtype=torch.int32, device=device)
     sample = torch.zeros((1, side, 1, _DELTA_BLOCK_D), dtype=dtype, device=device)
     compute_attention_delta(sample, sample, wide_dtype(dtype))
-    upstream_probe = torch.zeros(
-        (1, side, side), dtype=dtype if tiled_wide_bf16_dp_enabled() else torch.float32, device=device
-    )
     tile = _QueryTile(0, 1, 0, side)
     for doc_ids in (None, docs):
         _softmax_fwd_tile(scores, lse, doc_ids, tile, 1, side, 1.0, dtype)
-        _softmax_bwd_tile(scores, upstream_probe, lse, lse, doc_ids, tile, 1, side, 1.0, True, dtype)
-        _softmax_bwd_tile(scores, upstream_probe, lse, lse, doc_ids, tile, 1, side, 1.0, False, dtype)
+        _softmax_bwd_tile(scores, scores, lse, lse, doc_ids, tile, 1, side, 1.0, True, dtype)
+        _softmax_bwd_tile(scores, scores, lse, lse, doc_ids, tile, 1, side, 1.0, False, dtype)
         _softmax_bwd_tile(scores, None, lse, None, doc_ids, tile, 1, side, 1.0, True, dtype)
     for k_side in (1024, 2048, 4096):
         s_probe = torch.zeros((1, 2, k_side), dtype=torch.float32, device=device, requires_grad=True)
