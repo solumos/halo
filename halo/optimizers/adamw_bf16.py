@@ -823,8 +823,8 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
             torch.autograd.graph.increment_version(fused_params)
         return loss
 
-    def settle_step(self, *, skipped: bool) -> None:
-        super().settle_step(skipped=skipped)
+    def settle_step(self, skipped: bool) -> None:
+        super().settle_step(skipped)
         if skipped:
             self._param_cache.clear()
 
