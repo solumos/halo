@@ -46,11 +46,11 @@ def _rms_norm_fwd_1d_kernel(
     row = tl.program_id(0).to(tl.int64)
     cols = tl.arange(0, BLOCK_H)
     if EVEN_H:
-        x_raw = tl.load(x_ptr + row * x_row_stride + cols, eviction_policy="evict_first")
+        x_raw = tl.load(x_ptr + row * x_row_stride + cols)
         w = tl.load(w_ptr + cols).to(tl.float32)
     else:
         mask = cols < hidden
-        x_raw = tl.load(x_ptr + row * x_row_stride + cols, mask=mask, other=0.0, eviction_policy="evict_first")
+        x_raw = tl.load(x_ptr + row * x_row_stride + cols, mask=mask, other=0.0)
         w = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
     x = x_raw.to(tl.float32)
     rstd = tl.math.rsqrt(tl.sum(x * x, axis=0) / hidden + eps)
@@ -64,9 +64,9 @@ def _rms_norm_fwd_1d_kernel(
     else:
         y = (normed * w).to(x_raw.dtype)
     if EVEN_H:
-        tl.store(y_ptr + row * hidden + cols, y, eviction_policy="evict_first")
+        tl.store(y_ptr + row * hidden + cols, y)
     else:
-        tl.store(y_ptr + row * hidden + cols, y, mask=mask, eviction_policy="evict_first")
+        tl.store(y_ptr + row * hidden + cols, y, mask=mask)
 
 
 @triton.jit(do_not_specialize=["n_rows"])
@@ -97,9 +97,7 @@ def _rms_norm_fwd_2d_kernel(
         col_mask = cols < hidden
         mask = row_mask[:, None] & col_mask[None, :]
         w = tl.load(w_ptr + cols, mask=col_mask, other=0.0).to(tl.float32)
-    x_raw = tl.load(
-        x_ptr + rows[:, None] * x_row_stride + cols[None, :], mask=mask, other=0.0, eviction_policy="evict_first"
-    )
+    x_raw = tl.load(x_ptr + rows[:, None] * x_row_stride + cols[None, :], mask=mask, other=0.0)
     x = x_raw.to(tl.float32)
     rstd = tl.math.rsqrt(tl.sum(x * x, axis=1) / hidden + eps)
     tl.store(rstd_ptr + rows, rstd, mask=row_mask)
@@ -111,7 +109,7 @@ def _rms_norm_fwd_2d_kernel(
         y = (normed_cast.to(tl.float32) * w[None, :]).to(y_ptr.dtype.element_ty)
     else:
         y = (normed * w[None, :]).to(x_raw.dtype)
-    tl.store(y_ptr + rows[:, None] * hidden + cols[None, :], y, mask=mask, eviction_policy="evict_first")
+    tl.store(y_ptr + rows[:, None] * hidden + cols[None, :], y, mask=mask)
 
 
 @triton.jit
@@ -134,13 +132,13 @@ def _residual_add_llama_rms_norm_fwd_kernel(
     x_dtype = res_out_ptr.dtype.element_ty
     y_dtype = norm_out_ptr.dtype.element_ty
     if EVEN_H:
-        r = tl.load(res_ptr + off, eviction_policy="evict_first").to(tl.float32)
-        d = tl.load(delta_ptr + off, eviction_policy="evict_first").to(tl.float32)
+        r = tl.load(res_ptr + off).to(tl.float32)
+        d = tl.load(delta_ptr + off).to(tl.float32)
         w = tl.load(w_ptr + cols).to(tl.float32)
     else:
         mask = cols < hidden
-        r = tl.load(res_ptr + off, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
-        d = tl.load(delta_ptr + off, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+        r = tl.load(res_ptr + off, mask=mask, other=0.0).to(tl.float32)
+        d = tl.load(delta_ptr + off, mask=mask, other=0.0).to(tl.float32)
         w = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
     res_val = (r + d).to(x_dtype)
     x = res_val.to(tl.float32)
@@ -148,11 +146,11 @@ def _residual_add_llama_rms_norm_fwd_kernel(
     tl.store(rstd_ptr + row, rstd)
     normed = (x * rstd).to(x_dtype).to(tl.float32)
     if EVEN_H:
-        tl.store(res_out_ptr + off, res_val, eviction_policy="evict_first")
-        tl.store(norm_out_ptr + off, (normed * w).to(y_dtype), eviction_policy="evict_first")
+        tl.store(res_out_ptr + off, res_val)
+        tl.store(norm_out_ptr + off, (normed * w).to(y_dtype))
     else:
-        tl.store(res_out_ptr + off, res_val, mask=mask, eviction_policy="evict_first")
-        tl.store(norm_out_ptr + off, (normed * w).to(y_dtype), mask=mask, eviction_policy="evict_first")
+        tl.store(res_out_ptr + off, res_val, mask=mask)
+        tl.store(norm_out_ptr + off, (normed * w).to(y_dtype), mask=mask)
 
 
 @triton.jit(do_not_specialize=["n_rows", "rows_per_cta"])
@@ -195,17 +193,11 @@ def _rms_norm_bwd_1d_kernel(
         if EVEN_H:
             x_raw = tl.load(x_ptr + row * x_row_stride + cols, eviction_policy="evict_first")
             dy_raw = tl.load(dy_ptr + row * dy_row_stride + cols, eviction_policy="evict_first")
-            if COMPUTE_DX and HAS_D_RES:
-                dres = tl.load(dres_ptr + row * dres_row_stride + cols, eviction_policy="evict_first").to(tl.float32)
         else:
             x_raw = tl.load(x_ptr + row * x_row_stride + cols, mask=col_mask, other=0.0, eviction_policy="evict_first")
             dy_raw = tl.load(
                 dy_ptr + row * dy_row_stride + cols, mask=col_mask, other=0.0, eviction_policy="evict_first"
             )
-            if COMPUTE_DX and HAS_D_RES:
-                dres = tl.load(
-                    dres_ptr + row * dres_row_stride + cols, mask=col_mask, other=0.0, eviction_policy="evict_first"
-                ).to(tl.float32)
         rstd = tl.load(rstd_ptr + row)
         x = x_raw.to(tl.float32)
         dy = dy_raw.to(tl.float32)
@@ -217,11 +209,22 @@ def _rms_norm_bwd_1d_kernel(
             dot = tl.sum(m * x, axis=0)
             dx = (rstd * (m - x * (rstd * rstd * dot / hidden))).to(x_raw.dtype)
             if HAS_D_RES:
+                if EVEN_H:
+                    dres = tl.load(dres_ptr + row * dres_row_stride + cols, eviction_policy="evict_first").to(
+                        tl.float32
+                    )
+                else:
+                    dres = tl.load(
+                        dres_ptr + row * dres_row_stride + cols,
+                        mask=col_mask,
+                        other=0.0,
+                        eviction_policy="evict_first",
+                    ).to(tl.float32)
                 dx = (dx.to(tl.float32) + dres).to(x_raw.dtype)
             if EVEN_H:
-                tl.store(dx_ptr + row * hidden + cols, dx, eviction_policy="evict_first")
+                tl.store(dx_ptr + row * hidden + cols, dx)
             else:
-                tl.store(dx_ptr + row * hidden + cols, dx, mask=col_mask, eviction_policy="evict_first")
+                tl.store(dx_ptr + row * hidden + cols, dx, mask=col_mask)
     if COMPUTE_DW:
         if EVEN_H:
             tl.store(dw_part_ptr + pid * hidden + cols, dw_acc)
@@ -283,12 +286,7 @@ def _rms_norm_bwd_2d_kernel(
             m = dy * w[None, :]
             dot = tl.sum(m * x, axis=1)
             dx = rstd[:, None] * (m - x * (rstd * rstd * dot / hidden)[:, None])
-            tl.store(
-                dx_ptr + rows[:, None] * hidden + cols[None, :],
-                dx.to(x_raw.dtype),
-                mask=mask,
-                eviction_policy="evict_first",
-            )
+            tl.store(dx_ptr + rows[:, None] * hidden + cols[None, :], dx.to(x_raw.dtype), mask=mask)
     if COMPUTE_DW:
         if EVEN_H:
             tl.store(dw_part_ptr + pid * hidden + cols, dw_acc)
@@ -332,6 +330,7 @@ def _as_strided_2d(x: torch.Tensor) -> tuple[torch.Tensor, int]:
     return contig.view(n_rows, hidden), hidden
 
 
+@functools.cache
 def _launch_shape(hidden: int) -> tuple[int, int, int]:
     block_h = max(32, triton.next_power_of_2(hidden))
     if hidden <= _NARROW_256_MAX:
@@ -348,8 +347,10 @@ def _bwd_grid(device: torch.device, n_rows: int, block_m: int, num_warps: int, c
     if not compute_dw:
         return block_m, triton.cdiv(n_rows, block_m)
     sm_count = _sm_count(device.index or 0) if device.type == "cuda" else 1
-    ctas_per_sm = 8 if num_warps <= 4 else (4 if num_warps <= 8 else 2)
-    raw_rows = max(block_m, triton.cdiv(n_rows, sm_count * ctas_per_sm))
+    # Cap CTA count so dw_part stays <= ~4.5 MiB at H=4096 and <= 256 KiB at H=1024 instead of matching input size.
+    ctas_per_sm = 4 if num_warps <= 4 else 2
+    min_rows = max(block_m, 16)
+    raw_rows = max(min_rows, triton.cdiv(n_rows, sm_count * ctas_per_sm))
     rows_per_cta = triton.cdiv(raw_rows, block_m) * block_m
     return rows_per_cta, triton.cdiv(n_rows, rows_per_cta)
 
