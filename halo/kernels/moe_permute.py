@@ -106,7 +106,7 @@ def _gather_reduce_kernel(
     out_mask = cols < out_cols
     acc = tl.zeros((BLOCK_H,), dtype=tl.float32)
     if col_start < hidden:
-        col_mask = None if EVEN_H else (cols < hidden)
+        col_mask = cols < hidden
         for k in tl.static_range(TOP_K):
             src_row = tl.load(inv_map_ptr + row * TOP_K + k).to(tl.int64)
             if src_row < n_src:

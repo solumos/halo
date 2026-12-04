@@ -214,5 +214,38 @@ def test_compute_route_sort_replay_runs_only_at_ep_gt_1_and_matches_grads(monkey
     assert ep1_scope._slots == {}, "ep_size==1 must never populate route_sort replay slots"
 
 
+def test_scatter_sorted_weights_kernel_under_interpreter():
+    """Exercise _scatter_sorted_weights_kernel directly under TRITON_INTERPRET=1 against sort_routing_by_expert."""
+    marker = "SCATTER_WEIGHTS_MISMATCHES:"
+    probe = f"""
+import os
+os.environ["TRITON_INTERPRET"] = "1"
+import torch
+import triton
+from halo.kernels import moe_route_sort
+
+torch.manual_seed(0)
+errs = []
+for n_tokens, top_k, n_local in ((9, 4, 6), (17, 8, 12)):
+    experts = torch.randint(-1, n_local, (n_tokens, top_k), dtype=torch.long)
+    counts = tuple(int((experts == e).sum().item()) for e in range(n_local))
+    w1 = torch.randn((n_tokens, top_k), dtype=torch.float32)
+    w2 = torch.randn((n_tokens, top_k), dtype=torch.float32)
+    _, sw1, _, _, _, dest = moe_route_sort.sort_routing_by_expert_with_replay(experts, w1, n_local, counts)
+    _, sw2_ref, _, _, _ = moe_route_sort.sort_routing_by_expert(experts, w2, n_local, counts)
+    n_valid = sw1.shape[0]
+    n_slots = dest.numel()
+    out = torch.empty(n_valid, dtype=w2.dtype)
+    if n_valid > 0:
+        moe_route_sort._scatter_sorted_weights_kernel[(triton.cdiv(n_slots, 64),)](
+            w2.contiguous(), dest, out, n_slots, n_valid, BLOCK=64
+        )
+    if not torch.equal(out, sw2_ref):
+        errs.append(f"mismatch_{{n_tokens}}_{{top_k}}_{{n_local}}")
+print({marker!r} + "|".join(errs))
+"""
+    assert probe_findings(probe, marker) == []
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

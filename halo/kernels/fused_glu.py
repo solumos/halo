@@ -184,7 +184,7 @@ def _glu_fwd_kernel(
     # int64, as rows * stride can exceed 2**31.
     row0 = tl.program_id(0).to(tl.int64) * ROWS
     cols = tl.program_id(1) * BLOCK_M + tl.arange(0, BLOCK_M)
-    col_mask = None if EVEN_W else (cols < width)
+    col_mask = cols < width
     for r in tl.static_range(ROWS):
         row = row0 + r
         row_in = row < n_rows
@@ -238,7 +238,7 @@ def _glu_bwd_kernel(
 ):
     row0 = tl.program_id(0).to(tl.int64) * ROWS
     cols = tl.program_id(1) * BLOCK_M + tl.arange(0, BLOCK_M)
-    col_mask = None if EVEN_W else (cols < width)
+    col_mask = cols < width
     for r in tl.static_range(ROWS):
         row = row0 + r
         row_in = row < n_rows
@@ -289,9 +289,9 @@ def _glu_interleaved_fwd_kernel(
     # Interleaved [g0, u0, g1, u1, ...] read with 128-bit coalesced loads and split in registers.
     row0 = tl.program_id(0).to(tl.int64) * ROWS
     cols = tl.program_id(1) * BLOCK_M + tl.arange(0, BLOCK_M)
-    col_mask = None if EVEN_W else (cols < width)
+    col_mask = cols < width
     cols2 = tl.program_id(1) * (2 * BLOCK_M) + tl.arange(0, 2 * BLOCK_M)
-    col_mask2 = None if EVEN_W else (cols2 < (2 * width))
+    col_mask2 = cols2 < (2 * width)
     for r in tl.static_range(ROWS):
         row = row0 + r
         row_in = row < n_rows
@@ -332,9 +332,9 @@ def _glu_interleaved_bwd_kernel(
 ):
     row0 = tl.program_id(0).to(tl.int64) * ROWS
     cols = tl.program_id(1) * BLOCK_M + tl.arange(0, BLOCK_M)
-    col_mask = None if EVEN_W else (cols < width)
+    col_mask = cols < width
     cols2 = tl.program_id(1) * (2 * BLOCK_M) + tl.arange(0, 2 * BLOCK_M)
-    col_mask2 = None if EVEN_W else (cols2 < (2 * width))
+    col_mask2 = cols2 < (2 * width)
     for r in tl.static_range(ROWS):
         row = row0 + r
         row_in = row < n_rows

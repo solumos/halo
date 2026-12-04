@@ -482,6 +482,31 @@ def test_new_triton_kernels_compile_offline(target):
             even_wide_glu,
         ),
         (
+            fused_glu._glu_interleaved_fwd_kernel,
+            {
+                "gate_up_ptr": "*bf16",
+                "bias_ptr": "*bf16",
+                "eids_ptr": "*i64",
+                "out_ptr": "*bf16",
+                "alpha": "fp32",
+                "limit": "fp32",
+            },
+            {**common_glu, "EVEN_W": True},
+        ),
+        (
+            fused_glu._glu_interleaved_bwd_kernel,
+            {
+                "gate_up_ptr": "*bf16",
+                "bias_ptr": "*bf16",
+                "eids_ptr": "*i64",
+                "dout_ptr": "*bf16",
+                "dgate_up_ptr": "*bf16",
+                "alpha": "fp32",
+                "limit": "fp32",
+            },
+            {**common_glu, "EVEN_W": True},
+        ),
+        (
             moe_permute._gather_reduce_kernel,
             {
                 "src_ptr": "*bf16",
@@ -492,6 +517,31 @@ def test_new_triton_kernels_compile_offline(target):
                 "out_ptr": "*bf16",
             },
             {"TOP_K": 4, "HAS_WEIGHT": True, "HAS_BIAS": True, "BLOCK_H": 1024, "EVEN_H": False},
+        ),
+        (
+            fused_glu._glu_interleaved_fwd_kernel,
+            {
+                "gate_up_ptr": "*bf16",
+                "bias_ptr": "*bf16",
+                "eids_ptr": "*i64",
+                "out_ptr": "*bf16",
+                "alpha": "fp32",
+                "limit": "fp32",
+            },
+            {**common_glu, "EVEN_W": True},
+        ),
+        (
+            fused_glu._glu_interleaved_bwd_kernel,
+            {
+                "gate_up_ptr": "*bf16",
+                "bias_ptr": "*bf16",
+                "eids_ptr": "*i64",
+                "dout_ptr": "*bf16",
+                "dgate_up_ptr": "*bf16",
+                "alpha": "fp32",
+                "limit": "fp32",
+            },
+            {**common_glu, "EVEN_W": True},
         ),
         (
             moe_permute._gather_reduce_kernel,
@@ -550,6 +600,100 @@ def test_glu_launch_tile_selection_and_even_width_flag():
     assert fused_glu._glu_launch(17, 2880, interleaved=True)[1] == {"BLOCK_M": 512, "ROWS": 8, "EVEN_W": False}
     assert fused_glu._glu_launch(17, 2048, interleaved=True)[1] == {"BLOCK_M": 512, "ROWS": 8, "EVEN_W": True}
     assert fused_glu._glu_launch(17, 1024, interleaved=True)[1] == {"BLOCK_M": 1024, "ROWS": 4, "EVEN_W": True}
+
+
+def test_even_w_and_even_h_with_padded_wire_under_interpreter():
+    """Exercise EVEN_W=True on all 4 GLU kernels and EVEN_H=True on permute kernels (including padded wire
+    hidden=64 -> out_cols=96 with trailing canary) under TRITON_INTERPRET=1."""
+    marker = "EVEN_TILE_MISMATCHES:"
+    probe = f"""
+import os
+os.environ["TRITON_INTERPRET"] = "1"
+import torch
+from halo.kernels import fused_glu, moe_permute
+from halo.kernels.fused_glu import GluCombine
+
+torch.manual_seed(0)
+errs = []
+comb = GluCombine.gptoss(alpha=1.702, limit=7.0)
+n_rows, width, n_exp = 7, 32, 3
+eids = torch.arange(n_rows, dtype=torch.long) % n_exp
+gu = torch.randn((n_rows, 2 * width), dtype=torch.float32)
+b = torch.randn((n_exp, 2 * width), dtype=torch.float32)
+dout = torch.randn((n_rows, width), dtype=torch.float32)
+g, u = gu[..., 0::2].contiguous(), gu[..., 1::2].contiguous()
+gb, ub = b[..., 0::2].contiguous(), b[..., 1::2].contiguous()
+g_r = (g + gb[eids]).requires_grad_(True)
+u_r = (u + ub[eids]).requires_grad_(True)
+out_r = comb._eager(g_r, u_r)
+out_r.backward(dout)
+
+out_s = torch.empty((n_rows, width), dtype=torch.float32)
+fused_glu._glu_fwd_kernel[(2, 1)](
+    g, u, gb, ub, eids, out_s, n_rows, width, width, width, width, width,
+    comb.alpha, comb.limit, ACTIVATION=comb.activation, CLAMP_ACTIVATED=comb.clamp_activated,
+    UP_PLUS_ONE=comb.up_plus_one, HAS_BIAS=True, BLOCK_M=32, ROWS=4, EVEN_W=True,
+)
+if not torch.allclose(out_s, out_r.detach(), atol=1e-5, rtol=1e-5):
+    errs.append("glu_fwd_even")
+
+dg_s, du_s = torch.empty_like(g), torch.empty_like(u)
+fused_glu._glu_bwd_kernel[(2, 1)](
+    g, u, gb, ub, eids, dout, dg_s, du_s, n_rows, width, width, width, width, width, width, width,
+    comb.alpha, comb.limit, ACTIVATION=comb.activation, CLAMP_ACTIVATED=comb.clamp_activated,
+    UP_PLUS_ONE=comb.up_plus_one, HAS_BIAS=True, BLOCK_M=32, ROWS=4, EVEN_W=True,
+)
+if not (torch.allclose(dg_s, g_r.grad, atol=1e-4, rtol=1e-4) and torch.allclose(du_s, u_r.grad, atol=1e-4, rtol=1e-4)):
+    errs.append("glu_bwd_even")
+
+out_i = torch.empty((n_rows, width), dtype=torch.float32)
+fused_glu._glu_interleaved_fwd_kernel[(2, 1)](
+    gu, b, eids, out_i, n_rows, width, 2 * width, 2 * width,
+    comb.alpha, comb.limit, ACTIVATION=comb.activation, CLAMP_ACTIVATED=comb.clamp_activated,
+    UP_PLUS_ONE=comb.up_plus_one, HAS_BIAS=True, BLOCK_M=32, ROWS=4, EVEN_W=True,
+)
+if not torch.allclose(out_i, out_r.detach(), atol=1e-5, rtol=1e-5):
+    errs.append("glu_interleaved_fwd_even")
+
+dgu_i = torch.empty_like(gu)
+fused_glu._glu_interleaved_bwd_kernel[(2, 1)](
+    gu, b, eids, dout, dgu_i, n_rows, width, 2 * width, 2 * width, 2 * width,
+    comb.alpha, comb.limit, ACTIVATION=comb.activation, CLAMP_ACTIVATED=comb.clamp_activated,
+    UP_PLUS_ONE=comb.up_plus_one, HAS_BIAS=True, BLOCK_M=32, ROWS=4, EVEN_W=True,
+)
+if not (torch.allclose(dgu_i[..., 0::2], g_r.grad, atol=1e-4, rtol=1e-4) and torch.allclose(dgu_i[..., 1::2], u_r.grad, atol=1e-4, rtol=1e-4)):
+    errs.append("glu_interleaved_bwd_even")
+
+# Permute EVEN_H=True with padded wire non-multiple of BLOCK_H (hidden=64, out_cols=96, BLOCK_H=64) + trailing canary.
+hidden, out_cols = 64, 96
+src = torch.randn((1, hidden), dtype=torch.float32)
+wt = torch.tensor([1.5], dtype=torch.float32)
+inv = torch.tensor([[0]], dtype=torch.long)
+canary = torch.full((1, out_cols + 64), 77.0, dtype=torch.float32)
+moe_permute._gather_reduce_kernel[(1, 2)](
+    src, wt, inv, src, inv, canary, 1, hidden, out_cols,
+    TOP_K=1, HAS_WEIGHT=True, HAS_BIAS=False, BLOCK_H=64, EVEN_H=True,
+)
+if not torch.allclose(canary[0, :hidden], src[0] * 1.5, atol=1e-5):
+    errs.append("permute_even_h_body")
+if not torch.equal(canary[0, hidden:out_cols], torch.zeros(out_cols - hidden)):
+    errs.append("permute_even_h_pad_zeros")
+if not torch.equal(canary[0, out_cols:], torch.full((64,), 77.0)):
+    errs.append("permute_even_h_oob_canary")
+
+go = torch.randn((1, hidden), dtype=torch.float32)
+ge = torch.empty((1, hidden), dtype=torch.float32)
+gw = torch.empty((1,), dtype=torch.float32)
+tok = torch.tensor([0], dtype=torch.long)
+moe_permute._weighted_unpermute_bwd_kernel[(1,)](
+    go, src, wt, tok, src, tok, ge, gw, hidden, hidden, 1, HAS_BIAS=False, BLOCK_H=64, EVEN_H=True,
+)
+if not (torch.allclose(ge, go * 1.5, atol=1e-5) and torch.allclose(gw, (go * src).sum(dim=-1), atol=1e-4)):
+    errs.append("permute_bwd_even_h")
+
+print({marker!r} + "|".join(errs))
+"""
+    assert probe_findings(probe, marker) == []
 
 
 def test_bf16_fused_bias_rounds_to_input_dtype_before_glu_and_unpermute():

@@ -328,7 +328,7 @@ def _expert_load_counter(router) -> torch.Tensor:
     return counter
 
 
-def _apply_bias_updates(routers: list, update: torch.Tensor, *, exclude_last_slot: bool) -> None:
+def _update_router_biases(routers: list, update: torch.Tensor, *, exclude_last_slot: bool) -> None:
     """Apply ``update`` ([num_routers, active_experts]) to each router's ``balancing_biases`` and zero each router's
     ``expert_load_counter``. Batches through ``_foreach_*`` when every buffer shares plain-Tensor device and dtype,
     falling back to per-router updates for mixed-dtype (e.g. bf16 Zaya) or mixed-device buffers."""
@@ -453,7 +453,7 @@ class BalancingBiasCallback(MoELoadMetricsBase):
         real_counts = counters[:, :-1] if self.exclude_last_slot else counters
         mean_real = real_counts.mean(dim=-1, keepdim=True)
         update = self.update_rate * torch.sign(mean_real - real_counts)
-        _apply_bias_updates(routers, update, exclude_last_slot=self.exclude_last_slot)
+        _update_router_biases(routers, update, exclude_last_slot=self.exclude_last_slot)
 
         if self._first_log:
             if is_global_main_process():
