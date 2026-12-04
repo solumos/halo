@@ -123,13 +123,8 @@ def test_lce_forward_hoists_active_row_compaction_before_model_forward(monkeypat
     """``lce_forward`` computes ``shift_labels`` and active row indices before ``self.model(...)`` runs."""
     order = []
 
-    class _FakeModel:
-        def __init__(self):
-            self.training = True
-            self.config = type("Cfg", (), {"model_type": "mistral4", "final_logit_softcapping": None})()
-            self.lm_head = torch.nn.Linear(8, 16, bias=False)
-
-        def model(self, **kwargs):
+    class _FakeBackbone(torch.nn.Module):
+        def forward(self, **kwargs):
             order.append("model")
             hidden = torch.randn(1, 512, 8)
             return type(
@@ -143,6 +138,13 @@ def test_lce_forward_hoists_active_row_compaction_before_model_forward(monkeypat
                     "router_logits": None,
                 },
             )()
+
+    class _FakeModel:
+        def __init__(self):
+            self.training = True
+            self.config = type("Cfg", (), {"model_type": "mistral4", "final_logit_softcapping": None})()
+            self.lm_head = torch.nn.Linear(8, 16, bias=False)
+            self.model = _FakeBackbone()
 
     def fake_select(target, ignore_index):
         order.append("select_active_rows")
