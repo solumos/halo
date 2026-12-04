@@ -1976,27 +1976,28 @@ class _RMSNormSigmoidGate(torch.autograd.Function):
         g_2d = gate_logits.reshape(n_rows, head_dim).contiguous()
         out = torch.empty_like(x_2d)
         rstd = torch.empty(n_rows, device=x_2d.device, dtype=torch.float32)
-        rows_per_cta = _head_tile(head_dim, 32)
-        if head_dim <= 256:
-            block, single_pass, num_warps = triton.next_power_of_2(head_dim), True, 4
-            grid = (triton.cdiv(n_rows, rows_per_cta),)
-        else:
-            block, single_pass, num_warps = _norm_launch(head_dim)
-            grid = (n_rows,)
-        _rms_norm_sigmoid_gate_fwd_kernel[grid](
-            x_2d,
-            g_2d,
-            out,
-            rstd,
-            n_rows,
-            head_dim,
-            1.0 / head_dim,
-            eps,
-            ROWS_PER_CTA=rows_per_cta,
-            SINGLE_PASS=single_pass,
-            BLOCK=block,
-            num_warps=num_warps,
-        )
+        if n_rows > 0:
+            rows_per_cta = _head_tile(head_dim, 32)
+            if head_dim <= 256:
+                block, single_pass, num_warps = triton.next_power_of_2(head_dim), True, 4
+                grid = (triton.cdiv(n_rows, rows_per_cta),)
+            else:
+                block, single_pass, num_warps = _norm_launch(head_dim)
+                grid = (n_rows,)
+            _rms_norm_sigmoid_gate_fwd_kernel[grid](
+                x_2d,
+                g_2d,
+                out,
+                rstd,
+                n_rows,
+                head_dim,
+                1.0 / head_dim,
+                eps,
+                ROWS_PER_CTA=rows_per_cta,
+                SINGLE_PASS=single_pass,
+                BLOCK=block,
+                num_warps=num_warps,
+            )
         ctx.save_for_backward(x_2d, g_2d, rstd)
         ctx.orig_shape = x.shape
         ctx.gate_shape = gate_logits.shape
@@ -2012,7 +2013,7 @@ class _RMSNormSigmoidGate(torch.autograd.Function):
         write_gate = ctx.needs_input_grad[1]
         d_x = torch.empty_like(x_2d) if write_x else x_2d
         d_gate = torch.empty_like(g_2d) if write_gate else g_2d
-        if write_x or write_gate:
+        if n_rows > 0 and (write_x or write_gate):
             rows_per_cta = _head_tile(head_dim, 32)
             if head_dim <= 256:
                 block, single_pass, num_warps = triton.next_power_of_2(head_dim), True, 4
@@ -2135,24 +2136,25 @@ class _QKRMSNormRopeBTHD(torch.autograd.Function):
             q_grid = triton.cdiv(n_q_rows, rows_per_cta)
             n_ctas = q_grid + triton.cdiv(n_k_rows, rows_per_cta)
             block = triton.next_power_of_2(head_dim)
-            _qk_rms_norm_nope_bthd_fwd_kernel[(n_ctas,)](
-                q_4d,
-                k_4d,
-                q_out,
-                k_out,
-                rstd,
-                n_q_rows,
-                n_k_rows,
-                q_grid,
-                n_ctas,
-                head_dim,
-                1.0 / head_dim,
-                eps,
-                q_scale,
-                ROWS_PER_CTA=rows_per_cta,
-                BLOCK=block,
-                num_warps=4,
-            )
+            if n_ctas > 0:
+                _qk_rms_norm_nope_bthd_fwd_kernel[(n_ctas,)](
+                    q_4d,
+                    k_4d,
+                    q_out,
+                    k_out,
+                    rstd,
+                    n_q_rows,
+                    n_k_rows,
+                    q_grid,
+                    n_ctas,
+                    head_dim,
+                    1.0 / head_dim,
+                    eps,
+                    q_scale,
+                    ROWS_PER_CTA=rows_per_cta,
+                    BLOCK=block,
+                    num_warps=4,
+                )
             q_saved, k_saved = (q_out, k_out) if use_out else (q_4d, k_4d)
             ctx.save_for_backward(q_saved, k_saved, rstd)
         else:
@@ -2171,32 +2173,33 @@ class _QKRMSNormRopeBTHD(torch.autograd.Function):
             n_ctas = batch * seq_len * ctas_per_tok
             half_block = triton.next_power_of_2(half_dim)
             num_warps = 4 if half_block <= 512 else 8
-            _qk_rms_norm_rope_bthd_fwd_kernel[(n_ctas,)](
-                q_4d,
-                k_4d,
-                cos_3d,
-                sin_3d,
-                q_out,
-                k_out,
-                rstd,
-                n_ctas,
-                seq_len,
-                cos_batch,
-                n_q_heads,
-                n_k_heads,
-                q_ctas,
-                ctas_per_tok,
-                head_dim,
-                half_dim,
-                1.0 / head_dim,
-                eps,
-                q_scale,
-                APPLY_ROPE=apply_rope,
-                COS_BROADCAST=(cos_batch != batch and batch > 1),
-                H_TILE=h_tile,
-                HALF_BLOCK=half_block,
-                num_warps=num_warps,
-            )
+            if n_ctas > 0:
+                _qk_rms_norm_rope_bthd_fwd_kernel[(n_ctas,)](
+                    q_4d,
+                    k_4d,
+                    cos_3d,
+                    sin_3d,
+                    q_out,
+                    k_out,
+                    rstd,
+                    n_ctas,
+                    seq_len,
+                    cos_batch,
+                    n_q_heads,
+                    n_k_heads,
+                    q_ctas,
+                    ctas_per_tok,
+                    head_dim,
+                    half_dim,
+                    1.0 / head_dim,
+                    eps,
+                    q_scale,
+                    APPLY_ROPE=apply_rope,
+                    COS_BROADCAST=(cos_batch != batch and batch > 1),
+                    H_TILE=h_tile,
+                    HALF_BLOCK=half_block,
+                    num_warps=num_warps,
+                )
             q_saved, k_saved = (q_out, k_out) if use_out else (q_4d, k_4d)
             if apply_rope:
                 ctx.save_for_backward(q_saved, k_saved, rstd, cos_3d, sin_3d)
@@ -2219,7 +2222,7 @@ class _QKRMSNormRopeBTHD(torch.autograd.Function):
         write_k = ctx.needs_input_grad[1] and grad_k is not None
         dq = torch.empty_like(q_ref) if write_q else q_ref
         dk = torch.empty_like(k_ref) if write_k else k_ref
-        if write_q or write_k:
+        if (batch * seq_len) > 0 and (write_q or write_k):
             gq_4d = grad_q.contiguous() if write_q else q_ref
             gk_4d = grad_k.contiguous() if write_k else k_ref
             inv_q_scale = (1.0 / ctx.q_scale) if ctx.q_scale != 0.0 else 0.0
@@ -2764,6 +2767,9 @@ def warm_post_expert_unpermute(
     inv_map = torch.arange(top_k, device=device, dtype=torch.long).unsqueeze(0)
     out = input_scaled_rms_norm_weighted_unpermute(y_raw, nw, sw, tok_idx, inv_map, eps)
     torch.autograd.grad(out, (y_raw, sw), torch.ones_like(out))
+    # Also warm WRITE_SW=False (e.g. expert-only LoRA with frozen router) before entering DeepEP spans.
+    out_frozen_sw = input_scaled_rms_norm_weighted_unpermute(y_raw, nw, sw.detach(), tok_idx, inv_map, eps)
+    torch.autograd.grad(out_frozen_sw, (y_raw,), torch.ones_like(out_frozen_sw))
 
 
 def warm_muse_spark_kernels(

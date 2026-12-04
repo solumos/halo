@@ -5,28 +5,98 @@ import torch
 import torch.nn.functional as F
 from torch.autograd import Function
 
+from halo.env import uses_ep_slice_mm
+
 # torch's grouped GEMM reads every operand's trailing stride as a multiple of this; a rank or width below it is refused
 # with a stride error at the first matmul, not at construction.
 GROUPED_MM_STRIDE_ALIGNMENT_BYTES = 16
 # torch's bf16 grouped GEMM (GroupMM.cu, SM 9.x and 10.x) takes a small CUTLASS tile where the rows per group (for the
 # weight gradient, the weight's input width) or the output width is at most this, else a large one: two per layout.
 GROUPED_MM_SMALL_TILE_DIM = 128
+# Contiguous per-expert ``torch.mm`` beats CUTLASS grouped GEMM for large tokens with few local experts (e.g. EP4/EP8
+# with <= 8 local experts and >= 32k tokens), where cuBLASLt's heuristic picks faster tiles without extra launch overhead.
+_SLICE_MM_MAX_EXPERTS = 8
+_SLICE_MM_MIN_ROWS = 32768
+
+
+def _materialize_broadcast_grad(grad_output: torch.Tensor) -> torch.Tensor:
+    if 0 not in grad_output.stride():
+        return grad_output
+    if grad_output.numel() == 0:
+        # ``contiguous()`` keeps a 0-element broadcast grad's [0, 0] strides, and the kernel validates strides even
+        # at M == 0, which an EP rank routed zero tokens reaches.
+        return torch.empty(grad_output.shape, dtype=grad_output.dtype, device=grad_output.device)
+    return grad_output.contiguous()
 
 
 def grouped_mm_grads(mat_a, mat_b, grad_output, offs, needs_a: bool, needs_b: bool):
     """``grad_output`` and the operands must already share a dtype, as mixed-dtype ``grouped_mm`` raises."""
     if not needs_a and not needs_b:
         return None, None
-    if 0 in grad_output.stride():
-        if grad_output.numel() == 0:
-            # ``contiguous()`` keeps a 0-element broadcast grad's [0, 0] strides, and the kernel validates strides even
-            # at M == 0, which an EP rank routed zero tokens reaches.
-            grad_output = torch.empty(grad_output.shape, dtype=grad_output.dtype, device=grad_output.device)
-        else:
-            grad_output = grad_output.contiguous()
+    grad_output = _materialize_broadcast_grad(grad_output)
     grad_a = F.grouped_mm(grad_output, mat_b.transpose(-2, -1), offs=offs) if needs_a else None
     grad_b = F.grouped_mm(mat_a.transpose(-2, -1), grad_output, offs=offs) if needs_b else None
     return grad_a, grad_b
+
+
+def _slice_grouped_mm_forward(mat_a: torch.Tensor, mat_b: torch.Tensor, counts: tuple[int, ...]) -> torch.Tensor:
+    """Shared by autograd and no-grad paths so R2 recompute and training produce bit-identical outputs."""
+    out = torch.empty((mat_a.shape[0], mat_b.shape[-1]), dtype=mat_a.dtype, device=mat_a.device)
+    if mat_a.shape[0] == 0:
+        return out
+    with torch.amp.autocast("cuda", enabled=False):
+        start = 0
+        for expert_idx, count in enumerate(counts):
+            if count > 0:
+                end = start + count
+                torch.mm(mat_a[start:end], mat_b[expert_idx], out=out[start:end])
+                start = end
+    return out
+
+
+class _SliceGroupedMMFunction(Function):
+    """Contiguous per-expert ``torch.mm`` over host-known ``counts``, avoiding ``grouped_mm`` tile regressions at
+    large row counts with few local experts. Empty experts receive exact zero weight gradients."""
+
+    @staticmethod
+    def forward(ctx, mat_a: torch.Tensor, mat_b: torch.Tensor, counts: tuple[int, ...]) -> torch.Tensor:
+        ctx.save_for_backward(
+            mat_a if mat_b.requires_grad else None,
+            mat_b if mat_a.requires_grad else None,
+        )
+        ctx.counts = counts
+        ctx.mat_b_shape = mat_b.shape
+        ctx.mat_b_dtype = mat_b.dtype
+        ctx.mat_b_device = mat_b.device
+        return _slice_grouped_mm_forward(mat_a, mat_b, counts)
+
+    @staticmethod
+    def backward(ctx, grad_output: torch.Tensor):
+        needs_a, needs_b = ctx.needs_input_grad[0], ctx.needs_input_grad[1]
+        if not needs_a and not needs_b:
+            return None, None, None
+        mat_a, mat_b = ctx.saved_tensors
+        counts: tuple[int, ...] = ctx.counts
+        grad_output = _materialize_broadcast_grad(grad_output)
+        grad_a = (
+            torch.empty((grad_output.shape[0], ctx.mat_b_shape[1]), dtype=grad_output.dtype, device=grad_output.device)
+            if needs_a
+            else None
+        )
+        grad_b = torch.zeros(ctx.mat_b_shape, dtype=ctx.mat_b_dtype, device=ctx.mat_b_device) if needs_b else None
+        if grad_output.shape[0] > 0:
+            with torch.amp.autocast("cuda", enabled=False):
+                start = 0
+                for expert_idx, count in enumerate(counts):
+                    if count > 0:
+                        end = start + count
+                        go_slice = grad_output[start:end]
+                        if grad_a is not None:
+                            torch.mm(go_slice, mat_b[expert_idx].t(), out=grad_a[start:end])
+                        if grad_b is not None:
+                            torch.mm(mat_a[start:end].t(), go_slice, out=grad_b[expert_idx])
+                        start = end
+        return grad_a, grad_b, None
 
 
 class _GroupedMMFunction(Function):
@@ -38,8 +108,8 @@ class _GroupedMMFunction(Function):
         if offs is not None and offs.dtype != torch.int32:
             offs = offs.to(torch.int32)
         ctx.save_for_backward(
-            mat_a if ctx.needs_input_grad[1] else None,
-            mat_b if ctx.needs_input_grad[0] else None,
+            mat_a if mat_b.requires_grad else None,
+            mat_b if mat_a.requires_grad else None,
             offs,
         )
         return F.grouped_mm(mat_a, mat_b, offs=offs)
@@ -53,7 +123,27 @@ class _GroupedMMFunction(Function):
         return grad_mat_a, grad_mat_b, None
 
 
-def grouped_mm(mat_a, mat_b, *, offs=None):
+def _can_use_slice_mm(mat_a: torch.Tensor, mat_b: torch.Tensor, recv_counts: tuple[int, ...] | None) -> bool:
+    return (
+        recv_counts is not None
+        and uses_ep_slice_mm()
+        and mat_a.is_cuda
+        and mat_a.ndim == 2
+        and mat_b.ndim == 3
+        and mat_a.dtype == mat_b.dtype
+        and len(recv_counts) == mat_b.shape[0]
+        and len(recv_counts) <= _SLICE_MM_MAX_EXPERTS
+        and mat_a.shape[0] >= _SLICE_MM_MIN_ROWS
+        and sum(recv_counts) == mat_a.shape[0]
+    )
+
+
+def grouped_mm(mat_a, mat_b, *, offs=None, recv_counts: tuple[int, ...] | None = None):
+    if _can_use_slice_mm(mat_a, mat_b, recv_counts):
+        assert recv_counts is not None
+        if not torch.is_grad_enabled() or not (mat_a.requires_grad or mat_b.requires_grad):
+            return _slice_grouped_mm_forward(mat_a, mat_b, recv_counts)
+        return _SliceGroupedMMFunction.apply(mat_a, mat_b, recv_counts)
     if not torch.is_grad_enabled() or not (mat_a.requires_grad or mat_b.requires_grad):
         if offs is not None and offs.dtype != torch.int32:
             offs = offs.to(torch.int32)

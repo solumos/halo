@@ -133,6 +133,17 @@ def uses_ep_fused_wire_pad() -> bool:
     return env_flag("HALO_EP_FUSED_WIRE_PAD", True)
 
 
+def uses_ep_slice_mm() -> bool:
+    """Whether small-local-expert grouped GEMMs dispatch contiguous per-expert ``torch.mm`` slices when ``recv_counts``
+    is known on host."""
+    return env_flag("HALO_EP_SLICE_MM", False)
+
+
+def uses_fused_moe_routing() -> bool:
+    """Whether single-group ``EPGroupLimitedMoELayerBase`` routing uses the fused Triton kernel on CUDA."""
+    return env_flag("HALO_FUSED_MOE_ROUTING", True)
+
+
 def uses_fsdp_forward_prefetch() -> bool:
     """Whether FSDP2 chains consecutive non-looped trunk shard units with depth-1 forward prefetch."""
     return env_flag("HALO_FSDP_FORWARD_PREFETCH", True)

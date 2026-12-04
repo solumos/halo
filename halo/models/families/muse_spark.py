@@ -140,7 +140,8 @@ class _FusedAttnProjLoRA(torch.autograd.Function):
         b_weights = (qb_c, kb_c, vb_c, gb_c)
         raw_grads = (grad_q, grad_k, grad_v, grad_g)
         grads_2d = tuple(
-            None if g is None else g.reshape(-1, w.shape[0]) for g, w in zip(raw_grads, base_weights, strict=True)
+            None if g is None else (g_2d.contiguous() if 0 in (g_2d := g.reshape(-1, w.shape[0])).stride() else g_2d)
+            for g, w in zip(raw_grads, base_weights, strict=True)
         )
         grads_lora = tuple(
             None if g is None else (g if g.dtype == compute_dtype else g.to(compute_dtype)) for g in grads_2d
@@ -193,10 +194,13 @@ class _FusedAttnProjLoRA(torch.autograd.Function):
             for g_i, w_i in zip(grads_2d, base_weights, strict=True):
                 if g_i is None:
                     continue
+                w_m = w_i if w_i.dtype == g_i.dtype else w_i.to(g_i.dtype)
                 if d_x is None:
-                    d_x = torch.mm(g_i, w_i)
+                    d_x = torch.mm(g_i, w_m)
+                elif d_x.dtype == g_i.dtype:
+                    d_x.addmm_(g_i, w_m)
                 else:
-                    d_x.addmm_(g_i, w_i)
+                    d_x.add_(torch.mm(g_i, w_m).to(d_x.dtype))
             if dh_cat is not None and not lora_first:
                 if d_x is None:
                     d_x = torch.mm(dh_cat, a_cat).to(ctx.x_dtype)
@@ -205,6 +209,8 @@ class _FusedAttnProjLoRA(torch.autograd.Function):
                 else:
                     d_x.add_(torch.mm(dh_cat, a_cat).to(d_x.dtype))
             if d_x is not None:
+                if d_x.dtype != ctx.x_dtype:
+                    d_x = d_x.to(ctx.x_dtype)
                 d_x = d_x.view(ctx.x_shape)
 
         return (
@@ -272,6 +278,8 @@ class _FusedSingleProjLoRA(torch.autograd.Function):
         a_param_dtype = ctx.a_param_dtype
         scale = ctx.scale
         g_2d = grad_out.reshape(-1, w_base.shape[0])
+        if 0 in g_2d.stride():
+            g_2d = g_2d.contiguous()
         g_lora = g_2d if g_2d.dtype == compute_dtype else g_2d.to(compute_dtype)
         need_x = ctx.needs_input_grad[0]
         need_a = ctx.needs_input_grad[3]
@@ -299,16 +307,19 @@ class _FusedSingleProjLoRA(torch.autograd.Function):
 
         d_x = None
         if need_x:
-            if dh is not None and g_2d.shape[0] >= 4096 and compute_dtype == ctx.x_dtype:
+            w_m = w_base if w_base.dtype == g_2d.dtype else w_base.to(g_2d.dtype)
+            if dh is not None and g_2d.shape[0] >= 4096 and compute_dtype == g_2d.dtype == ctx.x_dtype:
                 d_x = torch.mm(dh, a_c)
-                d_x.addmm_(g_2d, w_base)
+                d_x.addmm_(g_2d, w_m)
             else:
-                d_x = torch.mm(g_2d, w_base)
+                d_x = torch.mm(g_2d, w_m)
                 if dh is not None:
                     if compute_dtype == d_x.dtype:
                         d_x.addmm_(dh, a_c)
                     else:
                         d_x.add_(torch.mm(dh, a_c).to(d_x.dtype))
+            if d_x.dtype != ctx.x_dtype:
+                d_x = d_x.to(ctx.x_dtype)
             d_x = d_x.view(ctx.x_shape)
 
         return d_x, None, None, d_a, d_b, None, None
