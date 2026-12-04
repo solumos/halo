@@ -36,7 +36,7 @@ from halo.data.pipeline.preferences import (
     prepare_preference_datasets,
 )
 from halo.data.pipeline.rejected_rows import dataset_total_size, report_rejected_rows
-from halo.data.pipeline.text_rows import build_chat_row_processor, text_render_kwargs
+from halo.data.pipeline.text_rows import build_chat_batch_processor, build_chat_row_processor, text_render_kwargs
 from halo.data.pipeline.vlm_rows import prepare_vlm_dataset
 from halo.data.preprocessed.chat_tokenization import supports_fast_chat_tokenizer, tokenize_chat_split_to_table
 from halo.data.sources.loading import is_presharded_dataset_load_across_ranks, load_datasets, share_s3_control_files
@@ -82,6 +82,7 @@ logger = logging.getLogger(__name__)
 
 _DEFAULT_COORDINATED_MAP_AND_FILTER = coordinated_map_and_filter
 _DEFAULT_BUILD_CHAT_ROW_PROCESSOR = build_chat_row_processor
+_DEFAULT_BUILD_CHAT_BATCH_PROCESSOR = build_chat_batch_processor
 _FAST_CHAT_FEATURES = Features({"input_ids": Sequence(Value("int32")), "attention_mask": Sequence(Value("int8"))})
 
 
@@ -641,6 +642,7 @@ def prepare_chat_text_split(ds, tokenizer, args, training_config, model_config, 
     local_fast = (
         coordinated_map_and_filter is _DEFAULT_COORDINATED_MAP_AND_FILTER
         and build_chat_row_processor is _DEFAULT_BUILD_CHAT_ROW_PROCESSOR
+        and build_chat_batch_processor is _DEFAULT_BUILD_CHAT_BATCH_PROCESSOR
         and isinstance(ds, DatasetDict)
         and all(set(split.column_names) <= set(remove_columns) and split._format_type is None for split in ds.values())
     )
@@ -699,15 +701,18 @@ def prepare_chat_text_split(ds, tokenizer, args, training_config, model_config, 
         report_rejected_rows(original_size, dataset_total_size(ds), "processing (checked via input_ids)")
         return ds["train"], ds["test"]
 
+    use_batched = build_chat_row_processor is _DEFAULT_BUILD_CHAT_ROW_PROCESSOR
+    processor_fn = (build_chat_batch_processor if use_batched else build_chat_row_processor)(
+        tokenizer=tokenizer, max_length=training_config.max_length, eos_token_ids=eos_token_ids, **render_kwargs
+    )
     ds = coordinated_map_and_filter(
         ds,
-        build_chat_row_processor(
-            tokenizer=tokenizer, max_length=training_config.max_length, eos_token_ids=eos_token_ids, **render_kwargs
-        ),
+        processor_fn,
         remove_columns=remove_columns,
         desc=desc,
         cache_key_extras=cache_key_extras,
         num_proc=num_proc,
+        batched=use_batched,
     )
     return ds["train"], ds["test"]
 

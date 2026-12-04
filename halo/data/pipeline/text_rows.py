@@ -7,6 +7,7 @@ from typing import Any
 from transformers import PreTrainedTokenizer
 
 from halo.data.chat_render import (
+    close_final_assistant_turn,
     render_chat_template,
     render_conversation,
     resolve_template_conversation,
@@ -17,8 +18,10 @@ from halo.data.chat_render import (
 from halo.data.conversation import (
     TEMPLATE_COLUMN_KNOBS,
     chat_template_kwargs,
+    fold_system_into_conversation,
     reject_image_content,
     resolve_json_value,
+    resolve_row_tools,
 )
 from halo.data.pipeline.rejected_rows import build_rejection_row
 from halo.models.introspection.context_window import is_bounded_length
@@ -204,6 +207,109 @@ def build_chat_row_processor(
         return tokenized
 
     return process_row
+
+
+def _process_chat_batch(
+    batch: dict[str, list],
+    *,
+    tokenizer: PreTrainedTokenizer,
+    max_length: int,
+    eos_token_ids: frozenset[int],
+    none_example: dict[str, Any],
+    conversation_field: str,
+    system_prompt: str | None,
+    model_supports_system_role: bool,
+    add_generation_prompt: bool,
+    interleaved_thinking: bool,
+    tools_field: str | None,
+    reasoning_effort_field: str | None,
+) -> dict[str, list]:
+    raw_convs = batch[conversation_field]
+    n_rows = len(raw_convs)
+    if n_rows == 0:
+        return {}
+    batch_keys = tuple(batch.keys())
+    orig_convs = [resolve_json_value(c) for c in raw_convs]
+    render_convs = [c[:-1] if add_generation_prompt else c for c in orig_convs]
+    conv_source = f"conversation_field '{conversation_field}'"
+    folded_convs: list[Any] = []
+    for conv in render_convs:
+        reject_image_content(conv, conv_source)
+        folded_convs.append(fold_system_into_conversation(conv, system_prompt, model_supports_system_role))
+
+    rows: list[dict[str, Any]] | None = None
+    with_tools_flags: list[bool] | None = None
+    rendered: list[str] | None = None
+    if tools_field is None and reasoning_effort_field is None:
+        static_kw = chat_template_kwargs({}, interleaved_thinking, None, None)
+        prepped = [resolve_template_conversation(tokenizer, c, with_tools=False) for c in folded_convs]
+        try:
+            out = tokenizer.apply_chat_template(
+                prepped, tokenize=False, add_generation_prompt=add_generation_prompt, **static_kw
+            )
+            if isinstance(out, list) and len(out) == n_rows and all(isinstance(t, str) for t in out):
+                rendered = out
+        except Exception:
+            rendered = None
+        if rendered is None:
+            rendered = [
+                render_chat_template(tokenizer, c, add_generation_prompt=add_generation_prompt, **static_kw)
+                for c in folded_convs
+            ]
+    else:
+        rows = [{k: batch[k][idx] for k in batch_keys} for idx in range(n_rows)]
+        with_tools_flags = [resolve_row_tools(row, tools_field) is not None for row in rows]
+        rendered = [
+            render_chat_template(
+                tokenizer,
+                conv,
+                add_generation_prompt=add_generation_prompt,
+                **chat_template_kwargs(row, interleaved_thinking, tools_field, reasoning_effort_field),
+            )
+            for conv, row in zip(folded_convs, rows, strict=True)
+        ]
+
+    encoded_batch = tokenize_rendered_batch(
+        tokenizer, rendered, for_generation=add_generation_prompt, truncation=False, padding=False
+    )
+    out_rows: list[dict[str, Any]] = []
+    for idx, encoded in enumerate(encoded_batch):
+        if not add_generation_prompt:
+            with_tools = False if with_tools_flags is None else with_tools_flags[idx]
+            close_final_assistant_turn(encoded, orig_convs[idx], tokenizer, eos_token_ids, with_tools=with_tools)
+        out_rows.append(none_example.copy() if len(encoded["input_ids"]) > max_length else encoded)
+    return {key: [row[key] for row in out_rows] for key in out_rows[0]}
+
+
+def build_chat_batch_processor(
+    tokenizer: PreTrainedTokenizer,
+    max_length: int,
+    conversation_field: str,
+    system_prompt: str | None = None,
+    model_supports_system_role: bool = True,
+    add_generation_prompt: bool = False,
+    interleaved_thinking: bool = False,
+    tools_field: str | None = None,
+    reasoning_effort_field: str | None = None,
+    *,
+    eos_token_ids: frozenset[int],
+) -> Callable[[dict[str, list]], dict[str, list]]:
+    """Batched equivalent of :func:`build_chat_row_processor`, rendering and tokenizing conversations in bulk."""
+    none_example = build_rejection_row(tokenizer, truncation=True, padding=False, max_length=max_length)
+    return functools.partial(
+        _process_chat_batch,
+        tokenizer=tokenizer,
+        max_length=max_length,
+        eos_token_ids=eos_token_ids,
+        none_example=none_example,
+        conversation_field=conversation_field,
+        system_prompt=system_prompt,
+        model_supports_system_role=model_supports_system_role,
+        add_generation_prompt=add_generation_prompt,
+        interleaved_thinking=interleaved_thinking,
+        tools_field=tools_field,
+        reasoning_effort_field=reasoning_effort_field,
+    )
 
 
 def build_text_row_processor(

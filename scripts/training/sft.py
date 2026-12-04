@@ -23,7 +23,7 @@ from halo.data.collators.factory import select_data_collator
 from halo.data.collators.tree_packing import DataCollatorWithTreePacking
 from halo.data.collators.vlm import PreprocessedVLMDataCollator
 from halo.data.pipeline.coordinated_map import coordinated_map_and_filter, coordinated_pack, resolve_map_num_proc
-from halo.data.pipeline.text_rows import build_chat_row_processor, text_render_kwargs
+from halo.data.pipeline.text_rows import build_chat_batch_processor, text_render_kwargs
 from halo.data.pipeline.tree_rows import prepare_tree_dataset
 from halo.data.preprocessed.metadata import (
     PreprocessedDatasetMetadata,
@@ -129,7 +129,7 @@ def _prepare_raw_text_splits(ds, args, sft_config, tokenizer, hf_config, generat
     if args.generate_eval_examples:
         generate_dataset = coordinated_map_and_filter(
             ds["test"],
-            build_chat_row_processor(
+            build_chat_batch_processor(
                 tokenizer=tokenizer,
                 max_length=sft_config.max_length,
                 add_generation_prompt=True,
@@ -139,6 +139,7 @@ def _prepare_raw_text_splits(ds, args, sft_config, tokenizer, hf_config, generat
             desc="Processing generate dataset",
             cache_key_extras={**render_kwargs, "add_generation_prompt": True},
             num_proc=num_proc,
+            batched=True,
         )
     if args.tree_packing:
         train_dataset, eval_dataset = _prepare_tree_rows(
