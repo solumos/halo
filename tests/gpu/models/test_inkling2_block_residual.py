@@ -12,7 +12,12 @@ import torch.nn.functional as F
 import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
 from transformers.models.inkling2.modeling_inkling2 import Inkling2BlockAttentionResidual
 
-from halo.kernels.inkling2_conv import fused_dynamic_short_conv, fused_static_short_conv
+from halo.kernels.inkling2_conv import (
+    fused_dynamic_short_conv,
+    fused_dynamic_short_conv_l2_clip,
+    fused_static_short_conv,
+)
+from halo.kernels.inkling2_norm import fused_l2_clip
 from halo.kernels.inkling2_residual import (
     fused_attention_residual,
     fused_attention_residual_blocks,
@@ -283,6 +288,91 @@ def check_short_conv_parity() -> None:
         torch.testing.assert_close(xf.grad, xr.grad, rtol=1e-4, atol=1e-4)
         torch.testing.assert_close(swf.grad, swr.grad, rtol=1e-4, atol=1e-4)
         torch.testing.assert_close(dwf.grad, dwr.grad, rtol=1e-4, atol=1e-4)
+
+    # 3. Fused dynamic short conv + ScaledL2Clip/L2Clip + transpose_out (strided dw, B=1/2, bf16/fp32, partial grads,
+    #    no_grad, and fail-loud guards).
+    scale0 = torch.randn(kv_heads, head_dim, device=DEV, dtype=torch.float32, generator=gen)
+    dy_clip = torch.randn(1, kv_heads, seq_len, head_dim, device=DEV, dtype=torch.float32, generator=gen)
+    packed_dw = torch.randn(1, seq_len, kv_heads * k + 64, device=DEV, dtype=torch.float32, generator=gen)
+    for use_scale in (True, False):
+        for use_mask in (False, True):
+            for req_x, req_dw in ((True, True), (False, True), (True, False)):
+                m = mask if use_mask else None
+                sc = scale0 if use_scale else None
+                xr = xk0.clone().requires_grad_(req_x)
+                dwr_base = packed_dw.clone().requires_grad_(req_dw)
+                dwr = dwr_base[:, :, 16 : 16 + kv_heads * k].contiguous()
+                yr = fused_dynamic_short_conv(xr, sw0, dwr, m, pos, kv_heads).view(1, seq_len, kv_heads, head_dim)
+                yr = fused_l2_clip(yr, 1.5, sc, transpose_out=True)
+                yr.backward(dy_clip)
+
+                xf = xk0.clone().requires_grad_(req_x)
+                dwf_base = packed_dw.clone().requires_grad_(req_dw)
+                dwf = dwf_base[:, :, 16 : 16 + kv_heads * k]
+                yf = fused_dynamic_short_conv_l2_clip(xf, sw0, dwf, sc, 1.5, m, pos, kv_heads)
+                yf.backward(dy_clip)
+                torch.testing.assert_close(yf, yr, rtol=1e-4, atol=1e-4)
+                if req_x:
+                    torch.testing.assert_close(xf.grad, xr.grad, rtol=1e-4, atol=1e-4)
+                else:
+                    assert xf.grad is None
+                if req_dw:
+                    torch.testing.assert_close(dwf_base.grad, dwr_base.grad, rtol=1e-4, atol=1e-4)
+                else:
+                    assert dwf_base.grad is None
+
+    # Multi-batch B=2 bf16 parity with position_ids=None (verifies in-register bf16 rounding + nonzero batch offsets).
+    x_b2 = torch.randn(2, seq_len, kv_hidden, device=DEV, dtype=torch.bfloat16, generator=gen)
+    packed_dw_b2 = torch.randn(2, seq_len, kv_heads * k + 48, device=DEV, dtype=torch.bfloat16, generator=gen)
+    dy_b2 = torch.randn(2, kv_heads, seq_len, head_dim, device=DEV, dtype=torch.bfloat16, generator=gen)
+    sw_bf = sw0.to(torch.bfloat16)
+    sc_bf = scale0.to(torch.bfloat16)
+    xr2 = x_b2.clone().requires_grad_(True)
+    dwr2_base = packed_dw_b2.clone().requires_grad_(True)
+    yr2 = fused_l2_clip(
+        fused_dynamic_short_conv(
+            xr2, sw_bf, dwr2_base[:, :, 8 : 8 + kv_heads * k].contiguous(), None, None, kv_heads
+        ).view(2, seq_len, kv_heads, head_dim),
+        1.5,
+        sc_bf,
+        transpose_out=True,
+    )
+    yr2.backward(dy_b2)
+    xf2 = x_b2.clone().requires_grad_(True)
+    dwf2_base = packed_dw_b2.clone().requires_grad_(True)
+    yf2 = fused_dynamic_short_conv_l2_clip(
+        xf2, sw_bf, dwf2_base[:, :, 8 : 8 + kv_heads * k], sc_bf, 1.5, None, None, kv_heads
+    )
+    yf2.backward(dy_b2)
+    torch.testing.assert_close(yf2, yr2, rtol=0, atol=0)
+    torch.testing.assert_close(xf2.grad, xr2.grad, rtol=2e-2, atol=2e-2)
+    torch.testing.assert_close(dwf2_base.grad, dwr2_base.grad, rtol=2e-2, atol=2e-2)
+
+    with torch.no_grad():
+        yf_ng = fused_dynamic_short_conv_l2_clip(
+            xk0, sw0, packed_dw[:, :, 16 : 16 + kv_heads * k], scale0, 1.5, mask, pos, kv_heads
+        )
+        yr_ng = fused_l2_clip(
+            fused_dynamic_short_conv(
+                xk0, sw0, packed_dw[:, :, 16 : 16 + kv_heads * k].contiguous(), mask, pos, kv_heads
+            ).view(1, seq_len, kv_heads, head_dim),
+            1.5,
+            scale0,
+            transpose_out=True,
+        )
+        torch.testing.assert_close(yf_ng, yr_ng, rtol=1e-4, atol=1e-4)
+
+    # Fail-loud guards on trainable static_weight/scale and non-positive threshold.
+    for bad_args in (
+        (xk0, sw0.clone().requires_grad_(True), dw0, scale0, 1.5),
+        (xk0, sw0, dw0, scale0.clone().requires_grad_(True), 1.5),
+        (xk0, sw0, dw0, scale0, 0.0),
+    ):
+        try:
+            fused_dynamic_short_conv_l2_clip(*bad_args, None, pos, kv_heads)
+            raise AssertionError("expected ValueError")
+        except ValueError:
+            pass
 
 
 def check_zero_copy_blocks_and_checkpoint_parity() -> None:

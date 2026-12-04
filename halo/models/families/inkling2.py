@@ -23,6 +23,7 @@ from halo.kernels.inkling2_attention import (
 )
 from halo.kernels.inkling2_conv import (
     fused_dynamic_short_conv,
+    fused_dynamic_short_conv_l2_clip,
     fused_static_short_conv,
     supports_fused_short_conv,
 )
@@ -458,7 +459,7 @@ class _FusedSharedInputProjections(torch.autograd.Function):
                     (tiny_block,) if len(tiny_slot_indices) == 1 else torch.split(tiny_block, tiny_widths, dim=1)
                 )
                 for slot_i, t_out in zip(tiny_slot_indices, tiny_slices, strict=True):
-                    tiny_out_by_slot[slot_i] = t_out.contiguous() if len(small_ws) > 1 else t_out
+                    tiny_out_by_slot[slot_i] = t_out
 
         lora_pos = {slot_i: pos for pos, slot_i in enumerate(lora_slot_indices)}
         outs: list[torch.Tensor] = []
@@ -474,10 +475,7 @@ class _FusedSharedInputProjections(torch.autograd.Function):
 
         need_x = ctx.needs_input_grad[0]
         save_b = need_x or any_need_a
-        # Copy h_cat to a compact contiguous buffer only when tiny outputs shared its storage so tiny_out_cat can free.
-        saved_h = None
-        if any_need_b and h_cat is not None:
-            saved_h = h_cat.contiguous() if tiny_slot_indices else h_cat
+        saved_h = h_cat if (any_need_b and h_cat is not None) else None
         ctx.save_for_backward(
             x_2d if any_need_a else None,
             saved_h,
@@ -1423,6 +1421,44 @@ def _is_plain_wrapper(module: nn.Module, expected_types: tuple[type, ...]) -> bo
     return type(module) in expected_types and "forward" not in module.__dict__ and not _has_module_hooks(module)
 
 
+def _apply_dynamic_conv_and_norm(
+    kv_mod: nn.Module,
+    states: torch.Tensor,
+    dynamic_weights: torch.Tensor,
+    conv_mask: torch.Tensor | None,
+    positions: torch.Tensor | None,
+    input_shape: tuple[int, ...],
+) -> torch.Tensor:
+    """Fuse ``dynamic_short_conv -> ScaledL2Clip/L2Clip -> transpose(1, 2)`` into one kernel when weights are frozen."""
+    sconv = kv_mod.sconv
+    norm = kv_mod.norm
+    scale = getattr(norm, "scale", None)
+    threshold = getattr(norm, "threshold", 0.0)
+    if (
+        not sconv.static_weight.requires_grad
+        and not _has_module_hooks(norm)
+        and not hasattr(norm, "log_scale")
+        and threshold > 0.0
+        and states.shape[-1] == sconv.num_heads * kv_mod.head_dim
+        and (
+            scale is None
+            or (
+                not scale.requires_grad
+                and tuple(scale.shape) == (sconv.num_heads, kv_mod.head_dim)
+                and supports_fused_short_conv(states, sconv.static_weight, dynamic_weights, scale)
+            )
+        )
+        and (scale is not None or supports_fused_short_conv(states, sconv.static_weight, dynamic_weights))
+    ):
+        return fused_dynamic_short_conv_l2_clip(
+            states, sconv.static_weight, dynamic_weights, scale, threshold, conv_mask, positions, sconv.num_heads
+        )
+    conv_out = fused_dynamic_short_conv(
+        states, sconv.static_weight, dynamic_weights, conv_mask, positions, sconv.num_heads
+    )
+    return _apply_head_norm_transposed(norm, conv_out.view(*input_shape, -1, kv_mod.head_dim))
+
+
 def _run_fused_kv_projection(
     kv_mod: nn.Module,
     kv_hidden_states: torch.Tensor,
@@ -1463,10 +1499,7 @@ def _run_fused_kv_projection(
             and supports_fused_short_conv(kv_hidden_states, sconv.static_weight, wp_spec[0])
         ):
             states, dynamic_weights = _apply_fused_shared_projections(kv_hidden_states, [lin_spec, wp_spec])
-            states = fused_dynamic_short_conv(
-                states, sconv.static_weight, dynamic_weights, conv_mask, positions, sconv.num_heads
-            )
-            return _apply_head_norm_transposed(kv_mod.norm, states.view(*input_shape, -1, kv_mod.head_dim))
+            return _apply_dynamic_conv_and_norm(kv_mod, states, dynamic_weights, conv_mask, positions, input_shape)
     return kv_mod(kv_hidden_states, cache=None, conv_mask=conv_mask, cache_offset=cache_offset, **kwargs)
 
 
@@ -1559,13 +1592,8 @@ def _run_fused_gated_attention(
 
     if "k" in fused_outs:
         if "k_wp" in fused_outs:
-            k_states = fused_dynamic_short_conv(
-                fused_outs["k"],
-                k_mod.sconv.static_weight,
-                fused_outs["k_wp"],
-                conv_mask,
-                k_sconv_pos,
-                k_mod.sconv.num_heads,
+            key_states = _apply_dynamic_conv_and_norm(
+                k_mod, fused_outs["k"], fused_outs["k_wp"], conv_mask, k_sconv_pos, input_shape
             )
         else:
             k_states = k_mod.sconv(
@@ -1576,19 +1604,14 @@ def _run_fused_gated_attention(
                 cache_offset=cache_offset,
                 **kwargs,
             )
-        key_states = _apply_head_norm_transposed(k_mod.norm, k_states.view(*input_shape, -1, k_mod.head_dim))
+            key_states = _apply_head_norm_transposed(k_mod.norm, k_states.view(*input_shape, -1, k_mod.head_dim))
     else:
         key_states = _run_fused_kv_projection(k_mod, key_hidden_states, input_shape, conv_mask, cache_offset, kwargs)
 
     if "v" in fused_outs:
         if "v_wp" in fused_outs:
-            v_states = fused_dynamic_short_conv(
-                fused_outs["v"],
-                v_mod.sconv.static_weight,
-                fused_outs["v_wp"],
-                conv_mask,
-                v_sconv_pos,
-                v_mod.sconv.num_heads,
+            value_states = _apply_dynamic_conv_and_norm(
+                v_mod, fused_outs["v"], fused_outs["v_wp"], conv_mask, v_sconv_pos, input_shape
             )
         else:
             v_states = v_mod.sconv(
@@ -1599,7 +1622,7 @@ def _run_fused_gated_attention(
                 cache_offset=cache_offset,
                 **kwargs,
             )
-        value_states = _apply_head_norm_transposed(v_mod.norm, v_states.view(*input_shape, -1, v_mod.head_dim))
+            value_states = _apply_head_norm_transposed(v_mod.norm, v_states.view(*input_shape, -1, v_mod.head_dim))
     else:
         value_states = _run_fused_kv_projection(
             v_mod, value_hidden_states, input_shape, conv_mask, cache_offset, kwargs
