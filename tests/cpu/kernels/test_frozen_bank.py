@@ -481,7 +481,7 @@ def test_persistent_budget_gates_low_coverage_and_admits_late_suffix(monkeypatch
 
         # 120 GiB spare (fits 2 of 6 50 GiB banks) -> suffix keys[4], keys[5] admitted, NOT early keys[0], keys[1].
         frozen_bank._persistent_device_budget.clear()
-        monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _d: (172 * gib, 288 * gib))
+        monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _d: (143 * gib, 288 * gib))
         monkeypatch.setattr(torch.cuda, "memory_reserved", lambda _d: 145 * gib)
         monkeypatch.setattr(torch.cuda, "max_memory_reserved", lambda _d: 145 * gib)
         budget_b300, headroom_b300 = frozen_bank._resolve_persistent_budget(dev)

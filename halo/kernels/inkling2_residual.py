@@ -21,6 +21,9 @@ _DUAL_NORM_SINGLE_PASS_MAX_H = 4096
 _BLEND_BLOCK = 1024
 # Rows per chunk when computing query gradients (only active when queries train; skipped under LoRA).
 _QUERY_GRAD_ROWS = 512
+# Stripes for atomic norm-weight gradient reduction when RMSNorm weights train (unused under LoRA).
+_DNW_STRIPES = 64
+_DNW_STRIPE_MASK = tl.constexpr(_DNW_STRIPES - 1)
 
 _SUPPORTED_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 
@@ -65,16 +68,20 @@ def _residual_fused_fwd_kernel(
     b7_ptr,
     partial_ptr,
     queries_ptr,
+    norm_w_ptr,
     rstd_ptr,
     logits_ptr,
     weights_ptr,
+    out_rstd_ptr,
     out_ptr,
     num_rows,
     num_blocks,
     block_row_stride,
     hidden,
     eps,
+    norm_eps,
     scale,
+    FUSE_RMS_NORM: tl.constexpr,
     NUM_Q: tl.constexpr,
     Q_PAD: tl.constexpr,
     BLOCK_H: tl.constexpr,
@@ -252,27 +259,76 @@ def _residual_fused_fwd_kernel(
         c6 = w6 * rstd6
         c7 = w7 * rstd7
 
-        for start in range(0, hidden, BLOCK_H):
-            cols = start + tl.arange(0, BLOCK_H)
-            in_col = cols < hidden
-            acc = cp * tl.load(partial_ptr + p_off + cols, mask=in_col, other=0.0).to(tl.float32)
-            if num_blocks > 0:
-                acc += c0 * tl.load(b0_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32)
-            if num_blocks > 1:
-                acc += c1 * tl.load(b1_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32)
-            if num_blocks > 2:
-                acc += c2 * tl.load(b2_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32)
-            if num_blocks > 3:
-                acc += c3 * tl.load(b3_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32)
-            if num_blocks > 4:
-                acc += c4 * tl.load(b4_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32)
-            if num_blocks > 5:
-                acc += c5 * tl.load(b5_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32)
-            if num_blocks > 6:
-                acc += c6 * tl.load(b6_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32)
-            if num_blocks > 7:
-                acc += c7 * tl.load(b7_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32)
-            tl.store(out_ptr + p_off + cols, acc, mask=in_col)
+        if FUSE_RMS_NORM:
+            sq_y = tl.full([], 0.0, tl.float32)
+            for start in range(0, hidden, BLOCK_H):
+                cols = start + tl.arange(0, BLOCK_H)
+                in_col = cols < hidden
+                acc = cp * tl.load(partial_ptr + p_off + cols, mask=in_col, other=0.0).to(tl.float32)
+                if num_blocks > 0:
+                    acc += c0 * tl.load(b0_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32)
+                if num_blocks > 1:
+                    acc += c1 * tl.load(b1_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32)
+                if num_blocks > 2:
+                    acc += c2 * tl.load(b2_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32)
+                if num_blocks > 3:
+                    acc += c3 * tl.load(b3_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32)
+                if num_blocks > 4:
+                    acc += c4 * tl.load(b4_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32)
+                if num_blocks > 5:
+                    acc += c5 * tl.load(b5_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32)
+                if num_blocks > 6:
+                    acc += c6 * tl.load(b6_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32)
+                if num_blocks > 7:
+                    acc += c7 * tl.load(b7_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32)
+                sq_y += tl.sum(acc * acc, axis=0)
+            out_rstd = tl.rsqrt(sq_y * inv_h + norm_eps)
+            tl.store(out_rstd_ptr + row, out_rstd)
+
+            for start in range(0, hidden, BLOCK_H):
+                cols = start + tl.arange(0, BLOCK_H)
+                in_col = cols < hidden
+                acc = cp * tl.load(partial_ptr + p_off + cols, mask=in_col, other=0.0).to(tl.float32)
+                if num_blocks > 0:
+                    acc += c0 * tl.load(b0_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32)
+                if num_blocks > 1:
+                    acc += c1 * tl.load(b1_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32)
+                if num_blocks > 2:
+                    acc += c2 * tl.load(b2_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32)
+                if num_blocks > 3:
+                    acc += c3 * tl.load(b3_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32)
+                if num_blocks > 4:
+                    acc += c4 * tl.load(b4_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32)
+                if num_blocks > 5:
+                    acc += c5 * tl.load(b5_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32)
+                if num_blocks > 6:
+                    acc += c6 * tl.load(b6_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32)
+                if num_blocks > 7:
+                    acc += c7 * tl.load(b7_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32)
+                nw = tl.load(norm_w_ptr + cols, mask=in_col, other=0.0).to(tl.float32)
+                tl.store(out_ptr + p_off + cols, (acc * out_rstd * nw).to(out_ptr.dtype.element_ty), mask=in_col)
+        else:
+            for start in range(0, hidden, BLOCK_H):
+                cols = start + tl.arange(0, BLOCK_H)
+                in_col = cols < hidden
+                acc = cp * tl.load(partial_ptr + p_off + cols, mask=in_col, other=0.0).to(tl.float32)
+                if num_blocks > 0:
+                    acc += c0 * tl.load(b0_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32)
+                if num_blocks > 1:
+                    acc += c1 * tl.load(b1_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32)
+                if num_blocks > 2:
+                    acc += c2 * tl.load(b2_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32)
+                if num_blocks > 3:
+                    acc += c3 * tl.load(b3_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32)
+                if num_blocks > 4:
+                    acc += c4 * tl.load(b4_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32)
+                if num_blocks > 5:
+                    acc += c5 * tl.load(b5_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32)
+                if num_blocks > 6:
+                    acc += c6 * tl.load(b6_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32)
+                if num_blocks > 7:
+                    acc += c7 * tl.load(b7_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32)
+                tl.store(out_ptr + p_off + cols, acc, mask=in_col)
     else:
         q_idx = tl.arange(0, Q_PAD)
         q_mask = q_idx < NUM_Q
@@ -436,40 +492,116 @@ def _residual_fused_fwd_kernel(
         c6 = w6 * rstd6
         c7 = w7 * rstd7
 
-        for start in range(0, hidden, BLOCK_H):
-            cols = start + tl.arange(0, BLOCK_H)
-            in_col = cols < hidden
-            xp = tl.load(partial_ptr + p_off + cols, mask=in_col, other=0.0).to(tl.float32)
-            acc = cp[:, None] * xp[None, :]
-            if num_blocks > 0:
-                x = tl.load(b0_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32)
-                acc += c0[:, None] * x[None, :]
-            if num_blocks > 1:
-                x = tl.load(b1_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32)
-                acc += c1[:, None] * x[None, :]
-            if num_blocks > 2:
-                x = tl.load(b2_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32)
-                acc += c2[:, None] * x[None, :]
-            if num_blocks > 3:
-                x = tl.load(b3_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32)
-                acc += c3[:, None] * x[None, :]
-            if num_blocks > 4:
-                x = tl.load(b4_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32)
-                acc += c4[:, None] * x[None, :]
-            if num_blocks > 5:
-                x = tl.load(b5_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32)
-                acc += c5[:, None] * x[None, :]
-            if num_blocks > 6:
-                x = tl.load(b6_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32)
-                acc += c6[:, None] * x[None, :]
-            if num_blocks > 7:
-                x = tl.load(b7_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32)
-                acc += c7[:, None] * x[None, :]
-            tl.store(
-                out_ptr + (row * NUM_Q + q_idx[:, None]) * hidden + cols[None, :],
-                acc,
-                mask=q_mask[:, None] & in_col[None, :],
-            )
+        if FUSE_RMS_NORM:
+            sq_y = tl.zeros((Q_PAD,), dtype=tl.float32)
+            for start in range(0, hidden, BLOCK_H):
+                cols = start + tl.arange(0, BLOCK_H)
+                in_col = cols < hidden
+                xp = tl.load(partial_ptr + p_off + cols, mask=in_col, other=0.0).to(tl.float32)
+                acc = cp[:, None] * xp[None, :]
+                if num_blocks > 0:
+                    x = tl.load(b0_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32)
+                    acc += c0[:, None] * x[None, :]
+                if num_blocks > 1:
+                    x = tl.load(b1_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32)
+                    acc += c1[:, None] * x[None, :]
+                if num_blocks > 2:
+                    x = tl.load(b2_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32)
+                    acc += c2[:, None] * x[None, :]
+                if num_blocks > 3:
+                    x = tl.load(b3_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32)
+                    acc += c3[:, None] * x[None, :]
+                if num_blocks > 4:
+                    x = tl.load(b4_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32)
+                    acc += c4[:, None] * x[None, :]
+                if num_blocks > 5:
+                    x = tl.load(b5_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32)
+                    acc += c5[:, None] * x[None, :]
+                if num_blocks > 6:
+                    x = tl.load(b6_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32)
+                    acc += c6[:, None] * x[None, :]
+                if num_blocks > 7:
+                    x = tl.load(b7_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32)
+                    acc += c7[:, None] * x[None, :]
+                sq_y += tl.sum(acc * acc, axis=1)
+            out_rstd = tl.rsqrt(sq_y * inv_h + norm_eps)
+            tl.store(out_rstd_ptr + row * NUM_Q + q_idx, out_rstd, mask=q_mask)
+
+            q_out_base = (q_idx[:, None].to(tl.int64) * num_rows + row) * hidden
+            for start in range(0, hidden, BLOCK_H):
+                cols = start + tl.arange(0, BLOCK_H)
+                in_col = cols < hidden
+                xp = tl.load(partial_ptr + p_off + cols, mask=in_col, other=0.0).to(tl.float32)
+                acc = cp[:, None] * xp[None, :]
+                if num_blocks > 0:
+                    x = tl.load(b0_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32)
+                    acc += c0[:, None] * x[None, :]
+                if num_blocks > 1:
+                    x = tl.load(b1_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32)
+                    acc += c1[:, None] * x[None, :]
+                if num_blocks > 2:
+                    x = tl.load(b2_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32)
+                    acc += c2[:, None] * x[None, :]
+                if num_blocks > 3:
+                    x = tl.load(b3_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32)
+                    acc += c3[:, None] * x[None, :]
+                if num_blocks > 4:
+                    x = tl.load(b4_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32)
+                    acc += c4[:, None] * x[None, :]
+                if num_blocks > 5:
+                    x = tl.load(b5_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32)
+                    acc += c5[:, None] * x[None, :]
+                if num_blocks > 6:
+                    x = tl.load(b6_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32)
+                    acc += c6[:, None] * x[None, :]
+                if num_blocks > 7:
+                    x = tl.load(b7_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32)
+                    acc += c7[:, None] * x[None, :]
+                nw = tl.load(
+                    norm_w_ptr + q_idx[:, None] * hidden + cols[None, :],
+                    mask=q_mask[:, None] & in_col[None, :],
+                    other=0.0,
+                ).to(tl.float32)
+                tl.store(
+                    out_ptr + q_out_base + cols[None, :],
+                    (acc * out_rstd[:, None] * nw).to(out_ptr.dtype.element_ty),
+                    mask=q_mask[:, None] & in_col[None, :],
+                )
+        else:
+            for start in range(0, hidden, BLOCK_H):
+                cols = start + tl.arange(0, BLOCK_H)
+                in_col = cols < hidden
+                xp = tl.load(partial_ptr + p_off + cols, mask=in_col, other=0.0).to(tl.float32)
+                acc = cp[:, None] * xp[None, :]
+                if num_blocks > 0:
+                    x = tl.load(b0_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32)
+                    acc += c0[:, None] * x[None, :]
+                if num_blocks > 1:
+                    x = tl.load(b1_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32)
+                    acc += c1[:, None] * x[None, :]
+                if num_blocks > 2:
+                    x = tl.load(b2_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32)
+                    acc += c2[:, None] * x[None, :]
+                if num_blocks > 3:
+                    x = tl.load(b3_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32)
+                    acc += c3[:, None] * x[None, :]
+                if num_blocks > 4:
+                    x = tl.load(b4_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32)
+                    acc += c4[:, None] * x[None, :]
+                if num_blocks > 5:
+                    x = tl.load(b5_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32)
+                    acc += c5[:, None] * x[None, :]
+                if num_blocks > 6:
+                    x = tl.load(b6_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32)
+                    acc += c6[:, None] * x[None, :]
+                if num_blocks > 7:
+                    x = tl.load(b7_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32)
+                    acc += c7[:, None] * x[None, :]
+                tl.store(
+                    out_ptr + (row * NUM_Q + q_idx[:, None]) * hidden + cols[None, :],
+                    acc,
+                    mask=q_mask[:, None] & in_col[None, :],
+                )
 
 
 @triton.jit(do_not_specialize=["num_rows", "num_blocks", "block_row_stride", "write_mask"])
@@ -484,11 +616,14 @@ def _residual_fused_bwd_kernel(
     b7_ptr,
     partial_ptr,
     queries_ptr,
+    norm_w_ptr,
     grad_out_ptr,
     rstd_ptr,
     logits_ptr,
     weights_ptr,
+    out_rstd_ptr,
     da_ptr,
+    dnw_ptr,
     dx0_ptr,
     dx1_ptr,
     dx2_ptr,
@@ -504,7 +639,9 @@ def _residual_fused_bwd_kernel(
     write_mask,
     hidden,
     scale,
+    FUSE_RMS_NORM: tl.constexpr,
     SAVE_DA: tl.constexpr,
+    SAVE_DNW: tl.constexpr,
     NUM_Q: tl.constexpr,
     Q_PAD: tl.constexpr,
     BLOCK_H: tl.constexpr,
@@ -557,38 +694,135 @@ def _residual_fused_bwd_kernel(
         dw6 = tl.full([], 0.0, tl.float32)
         dw7 = tl.full([], 0.0, tl.float32)
 
-        for start in range(0, hidden, BLOCK_H):
-            cols = start + tl.arange(0, BLOCK_H)
-            in_col = cols < hidden
-            dy = tl.load(grad_out_ptr + p_off + cols, mask=in_col, other=0.0).to(tl.float32)
-            xp = tl.load(partial_ptr + p_off + cols, mask=in_col, other=0.0).to(tl.float32)
-            dwp += tl.sum(dy * xp, axis=0)
-            if num_blocks > 0:
-                dw0 += tl.sum(dy * tl.load(b0_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32), axis=0)
-            if num_blocks > 1:
-                dw1 += tl.sum(dy * tl.load(b1_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32), axis=0)
-            if num_blocks > 2:
-                dw2 += tl.sum(dy * tl.load(b2_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32), axis=0)
-            if num_blocks > 3:
-                dw3 += tl.sum(dy * tl.load(b3_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32), axis=0)
-            if num_blocks > 4:
-                dw4 += tl.sum(dy * tl.load(b4_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32), axis=0)
-            if num_blocks > 5:
-                dw5 += tl.sum(dy * tl.load(b5_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32), axis=0)
-            if num_blocks > 6:
-                dw6 += tl.sum(dy * tl.load(b6_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32), axis=0)
-            if num_blocks > 7:
-                dw7 += tl.sum(dy * tl.load(b7_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32), axis=0)
+        if FUSE_RMS_NORM:
+            out_rstd = tl.load(out_rstd_ptr + row)
+            cp = wp * rstd_p
+            c0 = w0 * rstd0
+            c1 = w1 * rstd1
+            c2 = w2 * rstd2
+            c3 = w3 * rstd3
+            c4 = w4 * rstd4
+            c5 = w5 * rstd5
+            c6 = w6 * rstd6
+            c7 = w7 * rstd7
+            gy_dot = tl.full([], 0.0, tl.float32)
+            yxp = tl.full([], 0.0, tl.float32)
+            yx0 = tl.full([], 0.0, tl.float32)
+            yx1 = tl.full([], 0.0, tl.float32)
+            yx2 = tl.full([], 0.0, tl.float32)
+            yx3 = tl.full([], 0.0, tl.float32)
+            yx4 = tl.full([], 0.0, tl.float32)
+            yx5 = tl.full([], 0.0, tl.float32)
+            yx6 = tl.full([], 0.0, tl.float32)
+            yx7 = tl.full([], 0.0, tl.float32)
+            slot = row & _DNW_STRIPE_MASK
 
-        dwp *= rstd_p
-        dw0 *= rstd0
-        dw1 *= rstd1
-        dw2 *= rstd2
-        dw3 *= rstd3
-        dw4 *= rstd4
-        dw5 *= rstd5
-        dw6 *= rstd6
-        dw7 *= rstd7
+            for start in range(0, hidden, BLOCK_H):
+                cols = start + tl.arange(0, BLOCK_H)
+                in_col = cols < hidden
+                xp = tl.load(partial_ptr + p_off + cols, mask=in_col, other=0.0).to(tl.float32)
+                y = cp * xp
+                if num_blocks > 0:
+                    y += c0 * tl.load(b0_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32)
+                if num_blocks > 1:
+                    y += c1 * tl.load(b1_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32)
+                if num_blocks > 2:
+                    y += c2 * tl.load(b2_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32)
+                if num_blocks > 3:
+                    y += c3 * tl.load(b3_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32)
+                if num_blocks > 4:
+                    y += c4 * tl.load(b4_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32)
+                if num_blocks > 5:
+                    y += c5 * tl.load(b5_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32)
+                if num_blocks > 6:
+                    y += c6 * tl.load(b6_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32)
+                if num_blocks > 7:
+                    y += c7 * tl.load(b7_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32)
+                dz = tl.load(grad_out_ptr + p_off + cols, mask=in_col, other=0.0).to(tl.float32)
+                nw = tl.load(norm_w_ptr + cols, mask=in_col, other=0.0).to(tl.float32)
+                g = dz * nw
+                gy_dot += tl.sum(g * y, axis=0)
+                if SAVE_DNW:
+                    tl.atomic_add(dnw_ptr + slot * hidden + cols, dz * y * out_rstd, mask=in_col)
+                dwp += tl.sum(g * xp, axis=0)
+                yxp += tl.sum(y * xp, axis=0)
+                if num_blocks > 0:
+                    x = tl.load(b0_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32)
+                    dw0 += tl.sum(g * x, axis=0)
+                    yx0 += tl.sum(y * x, axis=0)
+                if num_blocks > 1:
+                    x = tl.load(b1_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32)
+                    dw1 += tl.sum(g * x, axis=0)
+                    yx1 += tl.sum(y * x, axis=0)
+                if num_blocks > 2:
+                    x = tl.load(b2_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32)
+                    dw2 += tl.sum(g * x, axis=0)
+                    yx2 += tl.sum(y * x, axis=0)
+                if num_blocks > 3:
+                    x = tl.load(b3_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32)
+                    dw3 += tl.sum(g * x, axis=0)
+                    yx3 += tl.sum(y * x, axis=0)
+                if num_blocks > 4:
+                    x = tl.load(b4_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32)
+                    dw4 += tl.sum(g * x, axis=0)
+                    yx4 += tl.sum(y * x, axis=0)
+                if num_blocks > 5:
+                    x = tl.load(b5_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32)
+                    dw5 += tl.sum(g * x, axis=0)
+                    yx5 += tl.sum(y * x, axis=0)
+                if num_blocks > 6:
+                    x = tl.load(b6_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32)
+                    dw6 += tl.sum(g * x, axis=0)
+                    yx6 += tl.sum(y * x, axis=0)
+                if num_blocks > 7:
+                    x = tl.load(b7_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32)
+                    dw7 += tl.sum(g * x, axis=0)
+                    yx7 += tl.sum(y * x, axis=0)
+
+            c_norm = gy_dot * inv_h * out_rstd * out_rstd
+            s_norm = out_rstd * c_norm
+            dwp = (out_rstd * dwp - s_norm * yxp) * rstd_p
+            dw0 = (out_rstd * dw0 - s_norm * yx0) * rstd0
+            dw1 = (out_rstd * dw1 - s_norm * yx1) * rstd1
+            dw2 = (out_rstd * dw2 - s_norm * yx2) * rstd2
+            dw3 = (out_rstd * dw3 - s_norm * yx3) * rstd3
+            dw4 = (out_rstd * dw4 - s_norm * yx4) * rstd4
+            dw5 = (out_rstd * dw5 - s_norm * yx5) * rstd5
+            dw6 = (out_rstd * dw6 - s_norm * yx6) * rstd6
+            dw7 = (out_rstd * dw7 - s_norm * yx7) * rstd7
+        else:
+            for start in range(0, hidden, BLOCK_H):
+                cols = start + tl.arange(0, BLOCK_H)
+                in_col = cols < hidden
+                dy = tl.load(grad_out_ptr + p_off + cols, mask=in_col, other=0.0).to(tl.float32)
+                xp = tl.load(partial_ptr + p_off + cols, mask=in_col, other=0.0).to(tl.float32)
+                dwp += tl.sum(dy * xp, axis=0)
+                if num_blocks > 0:
+                    dw0 += tl.sum(dy * tl.load(b0_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32), axis=0)
+                if num_blocks > 1:
+                    dw1 += tl.sum(dy * tl.load(b1_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32), axis=0)
+                if num_blocks > 2:
+                    dw2 += tl.sum(dy * tl.load(b2_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32), axis=0)
+                if num_blocks > 3:
+                    dw3 += tl.sum(dy * tl.load(b3_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32), axis=0)
+                if num_blocks > 4:
+                    dw4 += tl.sum(dy * tl.load(b4_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32), axis=0)
+                if num_blocks > 5:
+                    dw5 += tl.sum(dy * tl.load(b5_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32), axis=0)
+                if num_blocks > 6:
+                    dw6 += tl.sum(dy * tl.load(b6_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32), axis=0)
+                if num_blocks > 7:
+                    dw7 += tl.sum(dy * tl.load(b7_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32), axis=0)
+
+            dwp *= rstd_p
+            dw0 *= rstd0
+            dw1 *= rstd1
+            dw2 *= rstd2
+            dw3 *= rstd3
+            dw4 *= rstd4
+            dw5 *= rstd5
+            dw6 *= rstd6
+            dw7 *= rstd7
         wdw_sum = wp * dwp + w0 * dw0 + w1 * dw1 + w2 * dw2 + w3 * dw3 + w4 * dw4 + w5 * dw5 + w6 * dw6 + w7 * dw7
 
         dap = wp * (dwp - wdw_sum)
@@ -634,10 +868,34 @@ def _residual_fused_bwd_kernel(
             for start in range(0, hidden, BLOCK_H):
                 cols = start + tl.arange(0, BLOCK_H)
                 in_col = cols < hidden
-                dy = tl.load(grad_out_ptr + p_off + cols, mask=in_col, other=0.0).to(tl.float32)
+                if FUSE_RMS_NORM:
+                    xp = tl.load(partial_ptr + p_off + cols, mask=in_col, other=0.0).to(tl.float32)
+                    y = cp * xp
+                    if num_blocks > 0:
+                        y += c0 * tl.load(b0_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32)
+                    if num_blocks > 1:
+                        y += c1 * tl.load(b1_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32)
+                    if num_blocks > 2:
+                        y += c2 * tl.load(b2_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32)
+                    if num_blocks > 3:
+                        y += c3 * tl.load(b3_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32)
+                    if num_blocks > 4:
+                        y += c4 * tl.load(b4_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32)
+                    if num_blocks > 5:
+                        y += c5 * tl.load(b5_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32)
+                    if num_blocks > 6:
+                        y += c6 * tl.load(b6_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32)
+                    if num_blocks > 7:
+                        y += c7 * tl.load(b7_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32)
+                    dz = tl.load(grad_out_ptr + p_off + cols, mask=in_col, other=0.0).to(tl.float32)
+                    nw = tl.load(norm_w_ptr + cols, mask=in_col, other=0.0).to(tl.float32)
+                    dy = out_rstd * (dz * nw - c_norm * y)
+                else:
+                    dy = tl.load(grad_out_ptr + p_off + cols, mask=in_col, other=0.0).to(tl.float32)
                 qv = tl.load(queries_ptr + cols, mask=in_col, other=0.0).to(tl.float32) * scale
                 if (write_mask & 256) != 0:
-                    xp = tl.load(partial_ptr + p_off + cols, mask=in_col, other=0.0).to(tl.float32)
+                    if not FUSE_RMS_NORM:
+                        xp = tl.load(partial_ptr + p_off + cols, mask=in_col, other=0.0).to(tl.float32)
                     dxp = rstd_p * (wp * dy + dap * qv) - pp * xp
                     tl.store(dx_partial_ptr + p_off + cols, dxp.to(dx_partial_ptr.dtype.element_ty), mask=in_col)
                 if (write_mask & 1) != 0:
@@ -705,50 +963,160 @@ def _residual_fused_bwd_kernel(
         dw6 = tl.zeros((Q_PAD,), dtype=tl.float32)
         dw7 = tl.zeros((Q_PAD,), dtype=tl.float32)
 
-        for start in range(0, hidden, BLOCK_H):
-            cols = start + tl.arange(0, BLOCK_H)
-            in_col = cols < hidden
-            dy = tl.load(
-                grad_out_ptr + (row * NUM_Q + q_idx[:, None]) * hidden + cols[None, :],
-                mask=q_mask[:, None] & in_col[None, :],
-                other=0.0,
-            ).to(tl.float32)
-            xp = tl.load(partial_ptr + p_off + cols, mask=in_col, other=0.0).to(tl.float32)
-            dwp += tl.sum(dy * xp[None, :], axis=1)
-            if num_blocks > 0:
-                x = tl.load(b0_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32)
-                dw0 += tl.sum(dy * x[None, :], axis=1)
-            if num_blocks > 1:
-                x = tl.load(b1_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32)
-                dw1 += tl.sum(dy * x[None, :], axis=1)
-            if num_blocks > 2:
-                x = tl.load(b2_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32)
-                dw2 += tl.sum(dy * x[None, :], axis=1)
-            if num_blocks > 3:
-                x = tl.load(b3_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32)
-                dw3 += tl.sum(dy * x[None, :], axis=1)
-            if num_blocks > 4:
-                x = tl.load(b4_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32)
-                dw4 += tl.sum(dy * x[None, :], axis=1)
-            if num_blocks > 5:
-                x = tl.load(b5_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32)
-                dw5 += tl.sum(dy * x[None, :], axis=1)
-            if num_blocks > 6:
-                x = tl.load(b6_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32)
-                dw6 += tl.sum(dy * x[None, :], axis=1)
-            if num_blocks > 7:
-                x = tl.load(b7_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32)
-                dw7 += tl.sum(dy * x[None, :], axis=1)
+        if FUSE_RMS_NORM:
+            out_rstd = tl.load(out_rstd_ptr + row * NUM_Q + q_idx, mask=q_mask, other=0.0)
+            q_out_base = (q_idx[:, None].to(tl.int64) * num_rows + row) * hidden
+            cp = wp * rstd_p
+            c0 = w0 * rstd0
+            c1 = w1 * rstd1
+            c2 = w2 * rstd2
+            c3 = w3 * rstd3
+            c4 = w4 * rstd4
+            c5 = w5 * rstd5
+            c6 = w6 * rstd6
+            c7 = w7 * rstd7
+            gy_dot = tl.zeros((Q_PAD,), dtype=tl.float32)
+            yxp = tl.zeros((Q_PAD,), dtype=tl.float32)
+            yx0 = tl.zeros((Q_PAD,), dtype=tl.float32)
+            yx1 = tl.zeros((Q_PAD,), dtype=tl.float32)
+            yx2 = tl.zeros((Q_PAD,), dtype=tl.float32)
+            yx3 = tl.zeros((Q_PAD,), dtype=tl.float32)
+            yx4 = tl.zeros((Q_PAD,), dtype=tl.float32)
+            yx5 = tl.zeros((Q_PAD,), dtype=tl.float32)
+            yx6 = tl.zeros((Q_PAD,), dtype=tl.float32)
+            yx7 = tl.zeros((Q_PAD,), dtype=tl.float32)
+            slot = row & _DNW_STRIPE_MASK
 
-        dwp *= rstd_p
-        dw0 *= rstd0
-        dw1 *= rstd1
-        dw2 *= rstd2
-        dw3 *= rstd3
-        dw4 *= rstd4
-        dw5 *= rstd5
-        dw6 *= rstd6
-        dw7 *= rstd7
+            for start in range(0, hidden, BLOCK_H):
+                cols = start + tl.arange(0, BLOCK_H)
+                in_col = cols < hidden
+                xp = tl.load(partial_ptr + p_off + cols, mask=in_col, other=0.0).to(tl.float32)
+                y = cp[:, None] * xp[None, :]
+                if num_blocks > 0:
+                    y += c0[:, None] * tl.load(b0_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32)[None, :]
+                if num_blocks > 1:
+                    y += c1[:, None] * tl.load(b1_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32)[None, :]
+                if num_blocks > 2:
+                    y += c2[:, None] * tl.load(b2_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32)[None, :]
+                if num_blocks > 3:
+                    y += c3[:, None] * tl.load(b3_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32)[None, :]
+                if num_blocks > 4:
+                    y += c4[:, None] * tl.load(b4_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32)[None, :]
+                if num_blocks > 5:
+                    y += c5[:, None] * tl.load(b5_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32)[None, :]
+                if num_blocks > 6:
+                    y += c6[:, None] * tl.load(b6_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32)[None, :]
+                if num_blocks > 7:
+                    y += c7[:, None] * tl.load(b7_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32)[None, :]
+                dz = tl.load(
+                    grad_out_ptr + q_out_base + cols[None, :],
+                    mask=q_mask[:, None] & in_col[None, :],
+                    other=0.0,
+                ).to(tl.float32)
+                nw = tl.load(
+                    norm_w_ptr + q_idx[:, None] * hidden + cols[None, :],
+                    mask=q_mask[:, None] & in_col[None, :],
+                    other=0.0,
+                ).to(tl.float32)
+                g = dz * nw
+                gy_dot += tl.sum(g * y, axis=1)
+                if SAVE_DNW:
+                    tl.atomic_add(
+                        dnw_ptr + (slot * NUM_Q + q_idx[:, None]) * hidden + cols[None, :],
+                        dz * y * out_rstd[:, None],
+                        mask=q_mask[:, None] & in_col[None, :],
+                    )
+                dwp += tl.sum(g * xp[None, :], axis=1)
+                yxp += tl.sum(y * xp[None, :], axis=1)
+                if num_blocks > 0:
+                    x = tl.load(b0_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32)
+                    dw0 += tl.sum(g * x[None, :], axis=1)
+                    yx0 += tl.sum(y * x[None, :], axis=1)
+                if num_blocks > 1:
+                    x = tl.load(b1_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32)
+                    dw1 += tl.sum(g * x[None, :], axis=1)
+                    yx1 += tl.sum(y * x[None, :], axis=1)
+                if num_blocks > 2:
+                    x = tl.load(b2_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32)
+                    dw2 += tl.sum(g * x[None, :], axis=1)
+                    yx2 += tl.sum(y * x[None, :], axis=1)
+                if num_blocks > 3:
+                    x = tl.load(b3_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32)
+                    dw3 += tl.sum(g * x[None, :], axis=1)
+                    yx3 += tl.sum(y * x[None, :], axis=1)
+                if num_blocks > 4:
+                    x = tl.load(b4_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32)
+                    dw4 += tl.sum(g * x[None, :], axis=1)
+                    yx4 += tl.sum(y * x[None, :], axis=1)
+                if num_blocks > 5:
+                    x = tl.load(b5_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32)
+                    dw5 += tl.sum(g * x[None, :], axis=1)
+                    yx5 += tl.sum(y * x[None, :], axis=1)
+                if num_blocks > 6:
+                    x = tl.load(b6_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32)
+                    dw6 += tl.sum(g * x[None, :], axis=1)
+                    yx6 += tl.sum(y * x[None, :], axis=1)
+                if num_blocks > 7:
+                    x = tl.load(b7_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32)
+                    dw7 += tl.sum(g * x[None, :], axis=1)
+                    yx7 += tl.sum(y * x[None, :], axis=1)
+
+            c_norm = gy_dot * inv_h * out_rstd * out_rstd
+            s_norm = out_rstd * c_norm
+            dwp = (out_rstd * dwp - s_norm * yxp) * rstd_p
+            dw0 = (out_rstd * dw0 - s_norm * yx0) * rstd0
+            dw1 = (out_rstd * dw1 - s_norm * yx1) * rstd1
+            dw2 = (out_rstd * dw2 - s_norm * yx2) * rstd2
+            dw3 = (out_rstd * dw3 - s_norm * yx3) * rstd3
+            dw4 = (out_rstd * dw4 - s_norm * yx4) * rstd4
+            dw5 = (out_rstd * dw5 - s_norm * yx5) * rstd5
+            dw6 = (out_rstd * dw6 - s_norm * yx6) * rstd6
+            dw7 = (out_rstd * dw7 - s_norm * yx7) * rstd7
+        else:
+            for start in range(0, hidden, BLOCK_H):
+                cols = start + tl.arange(0, BLOCK_H)
+                in_col = cols < hidden
+                dy = tl.load(
+                    grad_out_ptr + (row * NUM_Q + q_idx[:, None]) * hidden + cols[None, :],
+                    mask=q_mask[:, None] & in_col[None, :],
+                    other=0.0,
+                ).to(tl.float32)
+                xp = tl.load(partial_ptr + p_off + cols, mask=in_col, other=0.0).to(tl.float32)
+                dwp += tl.sum(dy * xp[None, :], axis=1)
+                if num_blocks > 0:
+                    x = tl.load(b0_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32)
+                    dw0 += tl.sum(dy * x[None, :], axis=1)
+                if num_blocks > 1:
+                    x = tl.load(b1_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32)
+                    dw1 += tl.sum(dy * x[None, :], axis=1)
+                if num_blocks > 2:
+                    x = tl.load(b2_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32)
+                    dw2 += tl.sum(dy * x[None, :], axis=1)
+                if num_blocks > 3:
+                    x = tl.load(b3_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32)
+                    dw3 += tl.sum(dy * x[None, :], axis=1)
+                if num_blocks > 4:
+                    x = tl.load(b4_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32)
+                    dw4 += tl.sum(dy * x[None, :], axis=1)
+                if num_blocks > 5:
+                    x = tl.load(b5_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32)
+                    dw5 += tl.sum(dy * x[None, :], axis=1)
+                if num_blocks > 6:
+                    x = tl.load(b6_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32)
+                    dw6 += tl.sum(dy * x[None, :], axis=1)
+                if num_blocks > 7:
+                    x = tl.load(b7_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32)
+                    dw7 += tl.sum(dy * x[None, :], axis=1)
+
+            dwp *= rstd_p
+            dw0 *= rstd0
+            dw1 *= rstd1
+            dw2 *= rstd2
+            dw3 *= rstd3
+            dw4 *= rstd4
+            dw5 *= rstd5
+            dw6 *= rstd6
+            dw7 *= rstd7
         wdw_sum = wp * dwp + w0 * dw0 + w1 * dw1 + w2 * dw2 + w3 * dw3 + w4 * dw4 + w5 * dw5 + w6 * dw6 + w7 * dw7
 
         dap = wp * (dwp - wdw_sum)
@@ -794,11 +1162,66 @@ def _residual_fused_bwd_kernel(
             for start in range(0, hidden, BLOCK_H):
                 cols = start + tl.arange(0, BLOCK_H)
                 in_col = cols < hidden
-                dy = tl.load(
-                    grad_out_ptr + (row * NUM_Q + q_idx[:, None]) * hidden + cols[None, :],
-                    mask=q_mask[:, None] & in_col[None, :],
-                    other=0.0,
-                ).to(tl.float32)
+                if FUSE_RMS_NORM:
+                    xp = tl.load(partial_ptr + p_off + cols, mask=in_col, other=0.0).to(tl.float32)
+                    y = cp[:, None] * xp[None, :]
+                    if num_blocks > 0:
+                        y += (
+                            c0[:, None]
+                            * tl.load(b0_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32)[None, :]
+                        )
+                    if num_blocks > 1:
+                        y += (
+                            c1[:, None]
+                            * tl.load(b1_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32)[None, :]
+                        )
+                    if num_blocks > 2:
+                        y += (
+                            c2[:, None]
+                            * tl.load(b2_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32)[None, :]
+                        )
+                    if num_blocks > 3:
+                        y += (
+                            c3[:, None]
+                            * tl.load(b3_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32)[None, :]
+                        )
+                    if num_blocks > 4:
+                        y += (
+                            c4[:, None]
+                            * tl.load(b4_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32)[None, :]
+                        )
+                    if num_blocks > 5:
+                        y += (
+                            c5[:, None]
+                            * tl.load(b5_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32)[None, :]
+                        )
+                    if num_blocks > 6:
+                        y += (
+                            c6[:, None]
+                            * tl.load(b6_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32)[None, :]
+                        )
+                    if num_blocks > 7:
+                        y += (
+                            c7[:, None]
+                            * tl.load(b7_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32)[None, :]
+                        )
+                    dz = tl.load(
+                        grad_out_ptr + q_out_base + cols[None, :],
+                        mask=q_mask[:, None] & in_col[None, :],
+                        other=0.0,
+                    ).to(tl.float32)
+                    nw = tl.load(
+                        norm_w_ptr + q_idx[:, None] * hidden + cols[None, :],
+                        mask=q_mask[:, None] & in_col[None, :],
+                        other=0.0,
+                    ).to(tl.float32)
+                    dy = out_rstd[:, None] * (dz * nw - c_norm[:, None] * y)
+                else:
+                    dy = tl.load(
+                        grad_out_ptr + (row * NUM_Q + q_idx[:, None]) * hidden + cols[None, :],
+                        mask=q_mask[:, None] & in_col[None, :],
+                        other=0.0,
+                    ).to(tl.float32)
                 qv = (
                     tl.load(
                         queries_ptr + q_idx[:, None] * hidden + cols[None, :],
@@ -808,7 +1231,8 @@ def _residual_fused_bwd_kernel(
                     * scale
                 )
                 if (write_mask & 256) != 0:
-                    xp = tl.load(partial_ptr + p_off + cols, mask=in_col, other=0.0).to(tl.float32)
+                    if not FUSE_RMS_NORM:
+                        xp = tl.load(partial_ptr + p_off + cols, mask=in_col, other=0.0).to(tl.float32)
                     dhat = tl.sum(wp[:, None] * dy + dap[:, None] * qv, axis=0)
                     dxp = rstd_p * dhat - pp * xp
                     tl.store(dx_partial_ptr + p_off + cols, dxp.to(dx_partial_ptr.dtype.element_ty), mask=in_col)
@@ -1158,16 +1582,20 @@ class _BlockAttentionResidualFunction(torch.autograd.Function):
                 *b_ptrs,
                 partial_2d,
                 queries_2d,
+                queries_2d,
                 rstd,
                 logits,
                 weights,
+                rstd,
                 out,
                 num_rows,
                 num_blocks,
                 num_blocks * hidden,
                 hidden,
                 eps,
+                0.0,
                 scale,
+                FUSE_RMS_NORM=False,
                 NUM_Q=num_q,
                 Q_PAD=q_pad,
                 BLOCK_H=block_h,
@@ -1253,11 +1681,14 @@ class _BlockAttentionResidualFunction(torch.autograd.Function):
                 *b_ptrs,
                 partial_2d,
                 queries_2d,
+                queries_2d,
                 grad_2d,
                 rstd,
                 logits,
                 weights,
+                rstd,
                 da,
+                rstd,
                 *dx_ptrs,
                 dx_partial if dx_partial is not None else partial_2d,
                 num_rows,
@@ -1266,7 +1697,9 @@ class _BlockAttentionResidualFunction(torch.autograd.Function):
                 write_mask,
                 hidden,
                 scale,
+                FUSE_RMS_NORM=False,
                 SAVE_DA=need_queries,
+                SAVE_DNW=False,
                 NUM_Q=num_q,
                 Q_PAD=q_pad,
                 BLOCK_H=block_h,
@@ -1389,16 +1822,20 @@ class _BlockAttentionResidualBlocksFunction(torch.autograd.Function):
             *b_ptrs,
             partial_2d,
             queries_2d,
+            queries_2d,
             rstd,
             logits,
             weights,
+            rstd,
             out,
             num_rows,
             num_blocks,
             hidden,
             hidden,
             eps,
+            0.0,
             scale,
+            FUSE_RMS_NORM=False,
             NUM_Q=num_q,
             Q_PAD=q_pad,
             BLOCK_H=block_h,
@@ -1460,11 +1897,14 @@ class _BlockAttentionResidualBlocksFunction(torch.autograd.Function):
             *b_ptrs,
             partial_2d,
             queries_2d,
+            queries_2d,
             grad_2d,
             rstd,
             logits,
             weights,
+            rstd,
             da,
+            rstd,
             *dx_ptrs,
             dx_partial if dx_partial is not None else partial_2d,
             num_rows,
@@ -1473,7 +1913,9 @@ class _BlockAttentionResidualBlocksFunction(torch.autograd.Function):
             write_mask,
             hidden,
             scale,
+            FUSE_RMS_NORM=False,
             SAVE_DA=need_queries,
+            SAVE_DNW=False,
             NUM_Q=num_q,
             Q_PAD=q_pad,
             BLOCK_H=block_h,
@@ -1494,6 +1936,186 @@ class _BlockAttentionResidualBlocksFunction(torch.autograd.Function):
         return (
             dx_partial.reshape(partial_shape) if dx_partial is not None else None,
             grad_queries,
+            None,
+            *(dx.reshape(partial_shape) if dx is not None else None for dx in dx_blocks),
+        )
+
+
+class _BlockAttentionResidualBlocksRmsNormFunction(torch.autograd.Function):
+    """Zero-copy single-CTA attention residual fused with ``Inkling2RMSNorm`` and output dtype cast, emitting
+    contiguous ``[num_q, *lead_shape, hidden]`` in ``out_dtype`` without saving fp32 pre-norm intermediates."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        partial_block_states: torch.Tensor,
+        queries: torch.Tensor,
+        norm_weights: torch.Tensor,
+        eps: float,
+        norm_eps: float,
+        out_dtype: torch.dtype,
+        *blocks: torch.Tensor,
+    ) -> torch.Tensor:
+        hidden = partial_block_states.shape[-1]
+        lead_shape = partial_block_states.shape[:-1]
+        num_rows = partial_block_states.numel() // hidden
+        num_blocks = len(blocks)
+        num_q = queries.shape[0]
+        total_states = num_blocks + 1
+        scale = hidden**-0.5
+
+        if num_rows == 0:
+            out = torch.empty((num_q, *lead_shape, hidden), device=partial_block_states.device, dtype=out_dtype)
+            ctx.save_for_backward(partial_block_states, queries, norm_weights, *blocks)
+            ctx.meta = (num_rows, num_blocks, hidden, num_q, scale, partial_block_states.shape, out_dtype)
+            return out
+
+        partial_2d = partial_block_states.contiguous().reshape(num_rows, hidden)
+        queries_2d = queries.contiguous().reshape(num_q, hidden)
+        norm_w_2d = norm_weights.contiguous().reshape(num_q, hidden)
+        blocks_2d = [b.contiguous().reshape(num_rows, hidden) for b in blocks]
+        block_dtype = blocks_2d[0].dtype if num_blocks > 0 else out_dtype
+        dummy = partial_2d.new_empty((1,), dtype=block_dtype)
+        b_ptrs = _pad_block_ptrs(blocks_2d, dummy)
+
+        rstd = torch.empty((num_rows, total_states), device=partial_2d.device, dtype=torch.float32)
+        logits = torch.empty((num_rows, total_states, num_q), device=partial_2d.device, dtype=torch.float32)
+        weights = torch.empty((num_rows, total_states, num_q), device=partial_2d.device, dtype=torch.float32)
+        out_rstd = torch.empty((num_rows, num_q), device=partial_2d.device, dtype=torch.float32)
+        out = torch.empty((num_q, num_rows, hidden), device=partial_2d.device, dtype=out_dtype)
+        block_h = min(256, _single_cta_block_h(hidden)) if num_q > 1 else _single_cta_block_h(hidden)
+        q_pad = _q_pad(num_q)
+
+        _residual_fused_fwd_kernel[(num_rows,)](
+            *b_ptrs,
+            partial_2d,
+            queries_2d,
+            norm_w_2d,
+            rstd,
+            logits,
+            weights,
+            out_rstd,
+            out,
+            num_rows,
+            num_blocks,
+            hidden,
+            hidden,
+            eps,
+            norm_eps,
+            scale,
+            FUSE_RMS_NORM=True,
+            NUM_Q=num_q,
+            Q_PAD=q_pad,
+            BLOCK_H=block_h,
+            num_warps=4,
+        )
+        ctx.save_for_backward(partial_2d, queries_2d, norm_w_2d, rstd, logits, weights, out_rstd, *blocks_2d)
+        ctx.meta = (num_rows, num_blocks, hidden, num_q, scale, partial_block_states.shape, out_dtype)
+        return out.reshape(num_q, *lead_shape, hidden)
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_out: torch.Tensor):
+        num_rows, num_blocks, hidden, num_q, scale, partial_shape, out_dtype = ctx.meta
+        need_partial, need_queries, need_norm_w = ctx.needs_input_grad[:3]
+        need_blocks = ctx.needs_input_grad[6 : 6 + num_blocks]
+
+        if num_rows == 0:
+            partial_block_states, queries, norm_weights, *blocks = ctx.saved_tensors
+            return (
+                torch.zeros_like(partial_block_states) if need_partial else None,
+                torch.zeros_like(queries) if need_queries else None,
+                torch.zeros_like(norm_weights) if need_norm_w else None,
+                None,
+                None,
+                None,
+                *(torch.zeros_like(b) if need else None for b, need in zip(blocks, need_blocks, strict=True)),
+            )
+
+        if not (need_partial or need_queries or need_norm_w or any(need_blocks)):
+            return (None, None, None, None, None, None, *((None,) * num_blocks))
+
+        partial_2d, queries_2d, norm_w_2d, rstd, logits, weights, out_rstd, *blocks_2d = ctx.saved_tensors
+        total_states = num_blocks + 1
+        grad_2d = grad_out.contiguous().reshape(num_q, num_rows, hidden)
+        block_dtype = blocks_2d[0].dtype if num_blocks > 0 else out_dtype
+        dummy_b = partial_2d.new_empty((1,), dtype=block_dtype)
+        b_ptrs = _pad_block_ptrs(blocks_2d, dummy_b)
+
+        write_mask = 256 if need_partial else 0
+        dx_blocks: list[torch.Tensor | None] = []
+        dx_args: list[torch.Tensor] = []
+        for idx, (b_2d, need) in enumerate(zip(blocks_2d, need_blocks, strict=True)):
+            if need:
+                write_mask |= 1 << idx
+                buf = torch.empty_like(b_2d)
+                dx_blocks.append(buf)
+                dx_args.append(buf)
+            else:
+                dx_blocks.append(None)
+                dx_args.append(dummy_b)
+        dx_ptrs = _pad_block_ptrs(dx_args, dummy_b)
+        dx_partial = torch.empty_like(partial_2d) if need_partial else None
+        da = (
+            torch.empty((num_rows, total_states, num_q), device=partial_2d.device, dtype=torch.float32)
+            if need_queries
+            else rstd
+        )
+        dnw_partial = (
+            torch.zeros((_DNW_STRIPES, num_q, hidden), device=partial_2d.device, dtype=torch.float32)
+            if need_norm_w
+            else rstd
+        )
+        block_h = min(256, _single_cta_block_h(hidden)) if num_q > 1 else _single_cta_block_h(hidden)
+        q_pad = _q_pad(num_q)
+
+        _residual_fused_bwd_kernel[(num_rows,)](
+            *b_ptrs,
+            partial_2d,
+            queries_2d,
+            norm_w_2d,
+            grad_2d,
+            rstd,
+            logits,
+            weights,
+            out_rstd,
+            da,
+            dnw_partial,
+            *dx_ptrs,
+            dx_partial if dx_partial is not None else partial_2d,
+            num_rows,
+            num_blocks,
+            hidden,
+            write_mask,
+            hidden,
+            scale,
+            FUSE_RMS_NORM=True,
+            SAVE_DA=need_queries,
+            SAVE_DNW=need_norm_w,
+            NUM_Q=num_q,
+            Q_PAD=q_pad,
+            BLOCK_H=block_h,
+            num_warps=4,
+        )
+
+        grad_queries = None
+        if need_queries:
+            da_r = da * rstd.unsqueeze(-1) * scale
+            dqueries = torch.zeros((num_q, hidden), device=queries_2d.device, dtype=torch.float32)
+            for start in range(0, num_rows, _QUERY_GRAD_ROWS):
+                stop = min(start + _QUERY_GRAD_ROWS, num_rows)
+                for idx, b_2d in enumerate(blocks_2d):
+                    dqueries.addmm_(da_r[start:stop, idx].transpose(0, 1), b_2d[start:stop].float())
+                dqueries.addmm_(da_r[start:stop, num_blocks].transpose(0, 1), partial_2d[start:stop].float())
+            grad_queries = dqueries.to(queries_2d.dtype)
+
+        grad_norm_w = dnw_partial.sum(dim=0).to(norm_w_2d.dtype) if need_norm_w else None
+        return (
+            dx_partial.reshape(partial_shape) if dx_partial is not None else None,
+            grad_queries,
+            grad_norm_w,
+            None,
+            None,
             None,
             *(dx.reshape(partial_shape) if dx is not None else None for dx in dx_blocks),
         )
@@ -1766,6 +2388,35 @@ def supports_fused_attention_residual(*tensors: torch.Tensor) -> bool:
     return all(t.is_cuda and t.dtype in _SUPPORTED_DTYPES for t in tensors)
 
 
+def supports_fused_residual_blocks_rms_norm(
+    blocks: tuple[torch.Tensor, ...],
+    partial_block_states: torch.Tensor,
+    queries: torch.Tensor,
+    norm_weights: tuple[torch.Tensor, ...],
+    out_dtype: torch.dtype,
+) -> bool:
+    """Whether :func:`fused_attention_residual_blocks_rms_norm` supports these tensors."""
+    device = partial_block_states.device
+    return (
+        len(blocks) <= _MAX_DIRECT_BLOCKS
+        and (len(blocks) <= 1 or all(b.dtype == blocks[0].dtype for b in blocks))
+        and all(b.device == device and b.shape == partial_block_states.shape for b in blocks)
+        and queries.device == device
+        and not hasattr(queries, "_local_tensor")
+        and out_dtype in _SUPPORTED_DTYPES
+        and len(norm_weights) == queries.shape[0]
+        and all(
+            w.ndim == 1
+            and w.shape[0] == partial_block_states.shape[-1]
+            and w.dtype == norm_weights[0].dtype
+            and w.device == device
+            and not hasattr(w, "_local_tensor")
+            for w in norm_weights
+        )
+        and supports_fused_attention_residual(partial_block_states, queries, *norm_weights, *blocks)
+    )
+
+
 def fused_attention_residual(
     block_states: torch.Tensor, partial_block_states: torch.Tensor, queries: torch.Tensor, eps: float
 ) -> torch.Tensor:
@@ -1781,6 +2432,21 @@ def fused_attention_residual_blocks(
         return _BlockAttentionResidualBlocksFunction.apply(partial_block_states, queries, float(eps), *blocks)
     stacked = torch.stack(blocks, dim=-2)
     return _BlockAttentionResidualFunction.apply(stacked, partial_block_states, queries, float(eps))
+
+
+def fused_attention_residual_blocks_rms_norm(
+    partial_block_states: torch.Tensor,
+    queries: torch.Tensor,
+    norm_weights: torch.Tensor,
+    eps: float,
+    norm_eps: float,
+    out_dtype: torch.dtype,
+    *blocks: torch.Tensor,
+) -> torch.Tensor:
+    """Fused zero-copy attention residual + ``Inkling2RMSNorm`` + cast returning contiguous ``[num_q, *lead, H]``."""
+    return _BlockAttentionResidualBlocksRmsNormFunction.apply(
+        partial_block_states, queries, norm_weights, float(eps), float(norm_eps), out_dtype, *blocks
+    )
 
 
 def fused_dual_norm_cat(a: torch.Tensor, b: torch.Tensor, eps: float, out_dtype: torch.dtype) -> torch.Tensor:
@@ -1818,6 +2484,16 @@ def warm_inkling2_residual_kernels(
                     out = fused_attention_residual(block, partial, queries, eps)
                     targets = (block, partial, queries) if req_q else (block, partial)
                     torch.autograd.grad(out.sum(), targets)
+                blk_1 = torch.zeros(1, hidden, device=device, dtype=block_dtype, requires_grad=True)
+                for nw_dtype in {block_dtype, torch.float32}:
+                    for req_q, req_nw in ((False, False), (True, True)):
+                        queries_f = torch.zeros(num_q, hidden, device=device, dtype=query_dtype, requires_grad=req_q)
+                        norm_w = torch.ones(num_q, hidden, device=device, dtype=nw_dtype, requires_grad=req_nw)
+                        out_rn = fused_attention_residual_blocks_rms_norm(
+                            partial, queries_f, norm_w, eps, eps, block_dtype, blk_1
+                        )
+                        rn_targets = (partial, blk_1, queries_f, norm_w) if req_q else (partial, blk_1)
+                        torch.autograd.grad(out_rn.sum(), rn_targets)
         if with_message_gate:
             for h_dtype in {block_dtype, torch.float32}:
                 h = torch.zeros(1, hidden, device=device, dtype=h_dtype, requires_grad=True)

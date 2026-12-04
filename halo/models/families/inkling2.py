@@ -12,6 +12,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
 import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop_modeling
+from torch.autograd.function import once_differentiable
 
 from halo.kernels.inkling2_attention import (
     FactorizedRelativeBias,
@@ -36,9 +37,11 @@ from halo.kernels.inkling2_norm import (
 from halo.kernels.inkling2_residual import (
     fused_attention_residual,
     fused_attention_residual_blocks,
+    fused_attention_residual_blocks_rms_norm,
     fused_dual_norm_cat,
     fused_tanh_gate_blend,
     supports_fused_attention_residual,
+    supports_fused_residual_blocks_rms_norm,
 )
 from halo.kernels.lowp.frozen_bank import clear_prefetched_frozen_bank, prefetch_frozen_bank
 from halo.kernels.rms_norm import fused_rms_norm, supports_fused_rms_norm
@@ -183,6 +186,151 @@ def _has_module_hooks(module: nn.Module) -> bool:
     )
 
 
+class _FusedFrozenBaseLoraLinear(torch.autograd.Function):
+    """Fused ``base(x) + scaling * lora_B(lora_A(x))`` for a frozen bias-free base with active dropout-free LoRA:
+    uses in-place ``addmm_`` in forward (1 ``[N, out]`` buffer instead of 4) and scales only the rank-``r`` hidden
+    state in backward with in-place ``dx.addmm_``."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        x: torch.Tensor,
+        base_weight: torch.Tensor,
+        lora_a_weight: torch.Tensor,
+        lora_b_weight: torch.Tensor,
+        scaling: float,
+        compute_dtype: torch.dtype,
+    ) -> torch.Tensor:
+        in_shape = x.shape
+        x_2d = x.reshape(-1, in_shape[-1])
+        if x_2d.dtype != compute_dtype:
+            x_2d = x_2d.to(compute_dtype)
+        if not x_2d.is_contiguous():
+            x_2d = x_2d.contiguous()
+        w = base_weight if base_weight.dtype == compute_dtype else base_weight.to(compute_dtype)
+        a = lora_a_weight if lora_a_weight.dtype == compute_dtype else lora_a_weight.to(compute_dtype)
+        b = lora_b_weight if lora_b_weight.dtype == compute_dtype else lora_b_weight.to(compute_dtype)
+        h = torch.mm(x_2d, a.t())
+        out = torch.mm(x_2d, w.t())
+        out.addmm_(h, b.t(), alpha=scaling)
+        ctx.save_for_backward(x_2d, h, w, a, b)
+        ctx.meta = (scaling, in_shape, x.dtype, lora_a_weight.dtype, lora_b_weight.dtype, compute_dtype)
+        return out.view(*in_shape[:-1], w.shape[0])
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_out: torch.Tensor):
+        need_x, _, need_a, need_b = ctx.needs_input_grad[:4]
+        if not (need_x or need_a or need_b):
+            return None, None, None, None, None, None
+        x_2d, h, w, a, b = ctx.saved_tensors
+        scaling, in_shape, x_dtype, a_dtype, b_dtype, compute_dtype = ctx.meta
+        dy_2d = grad_out.reshape(-1, w.shape[0])
+        if dy_2d.dtype != compute_dtype:
+            dy_2d = dy_2d.to(compute_dtype)
+        if not dy_2d.is_contiguous():
+            dy_2d = dy_2d.contiguous()
+        grad_b = None
+        if need_b:
+            grad_b = torch.mm(dy_2d.t(), h * scaling)
+            if grad_b.dtype != b_dtype:
+                grad_b = grad_b.to(b_dtype)
+        dh = None
+        if need_a or need_x:
+            dh = torch.mm(dy_2d, b)
+            dh.mul_(scaling)
+        grad_a = None
+        if need_a:
+            grad_a = torch.mm(dh.t(), x_2d)
+            if grad_a.dtype != a_dtype:
+                grad_a = grad_a.to(a_dtype)
+        grad_x = None
+        if need_x:
+            grad_x = torch.mm(dy_2d, w)
+            grad_x.addmm_(dh, a)
+            if grad_x.dtype != x_dtype:
+                grad_x = grad_x.to(x_dtype)
+            grad_x = grad_x.view(in_shape)
+        return grad_x, None, grad_a, grad_b, None, None
+
+
+def _extract_fused_lora_params(
+    linear: nn.Module, x: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, float, torch.dtype] | None:
+    """Return ``(base_w, lora_a_w, lora_b_w, scaling, compute_dtype)`` for a plain frozen-base PEFT LoRA linear on
+    CUDA without hooks, bias, dropout, or DoRA/variants; else None."""
+    if not x.is_cuda or x.dtype not in (torch.bfloat16, torch.float16, torch.float32) or x.ndim < 2 or x.numel() == 0:
+        return None
+    if (
+        type(linear).__name__ != "Linear"
+        or getattr(linear, "merged", True)
+        or getattr(linear, "disable_adapters", True)
+        or getattr(linear, "fan_in_fan_out", False)
+        or not hasattr(linear, "base_layer")
+        or not hasattr(linear, "lora_A")
+        or not hasattr(linear, "lora_B")
+        or not hasattr(linear, "scaling")
+    ):
+        return None
+    active = getattr(linear, "active_adapters", ())
+    if len(active) != 1:
+        return None
+    adapter = active[0]
+    if adapter not in linear.lora_A or adapter not in linear.lora_B or adapter not in linear.scaling:
+        return None
+    if (
+        getattr(linear, "lora_variant", {}).get(adapter)
+        or getattr(linear, "use_dora", {}).get(adapter, False)
+        or getattr(linear, "lora_magnitude_vector", None)
+    ):
+        return None
+    dropout_map = getattr(linear, "lora_dropout", None)
+    if dropout_map is None or adapter not in dropout_map or not isinstance(dropout_map[adapter], nn.Identity):
+        return None
+    base_layer = linear.base_layer
+    lora_a = linear.lora_A[adapter]
+    lora_b = linear.lora_B[adapter]
+    if type(base_layer) is not nn.Linear or type(lora_a) is not nn.Linear or type(lora_b) is not nn.Linear:
+        return None
+    if base_layer.bias is not None or lora_a.bias is not None or lora_b.bias is not None:
+        return None
+    if base_layer.weight.requires_grad:
+        return None
+    if (
+        _has_module_hooks(linear)
+        or _has_module_hooks(base_layer)
+        or _has_module_hooks(lora_a)
+        or _has_module_hooks(lora_b)
+    ):
+        return None
+    base_w, lora_a_w, lora_b_w = base_layer.weight, lora_a.weight, lora_b.weight
+    if any(
+        t.ndim != 2
+        or t.device != x.device
+        or t.dtype not in (torch.bfloat16, torch.float16, torch.float32)
+        or hasattr(t, "_local_tensor")
+        for t in (base_w, lora_a_w, lora_b_w)
+    ):
+        return None
+    if torch.is_autocast_enabled("cuda"):
+        ac_dtype = torch.get_autocast_dtype("cuda")
+        if ac_dtype not in (torch.bfloat16, torch.float16):
+            return None
+        compute_dtype = ac_dtype
+    else:
+        if not (base_w.dtype == x.dtype and lora_a_w.dtype == x.dtype and lora_b_w.dtype == x.dtype):
+            return None
+        compute_dtype = x.dtype
+    return base_w, lora_a_w, lora_b_w, float(linear.scaling[adapter]), compute_dtype
+
+
+def _apply_maybe_fused_lora_linear(linear: nn.Module, x: torch.Tensor) -> torch.Tensor:
+    params = _extract_fused_lora_params(linear, x)
+    if params is not None:
+        return _FusedFrozenBaseLoraLinear.apply(x, *params)
+    return linear(x)
+
+
 def _apply_relative_norm_transposed(
     norm: torch.nn.Module, relative_states: torch.Tensor, position_ids
 ) -> torch.Tensor:
@@ -230,7 +378,9 @@ def _relative_position_bias_forward(upstream):
                 positions = torch.arange(q_len, device=relative_distance.device)
                 relative_distance = positions[:, None] - positions[None, :]
             return upstream(self, hidden_states, relative_distance, position_ids)
-        relative_states = self.linear(hidden_states).view(*hidden_states.shape[:-1], self.num_heads, -1)
+        relative_states = _apply_maybe_fused_lora_linear(self.linear, hidden_states).view(
+            *hidden_states.shape[:-1], self.num_heads, -1
+        )
         # Emit contiguous [batch, num_heads, q_len, d_rel] directly from the norm kernel for 2D proj so neither fwd
         # nor bwd runs a separate transpose copy.
         if self.proj.ndim == 2:
@@ -266,6 +416,45 @@ def _apply_rms_norm_cast(norm: nn.Module, hidden_states: torch.Tensor, out_dtype
         eps = getattr(norm, "variance_epsilon", getattr(norm, "eps", 1e-6))
         return fused_rms_norm(hidden_states, norm.weight, eps, casting_mode="gemma", out_dtype=out_dtype)
     return norm(hidden_states).to(out_dtype)
+
+
+def _apply_residual_rms_norm_cast(
+    residual_mod: nn.Module,
+    norms: tuple[nn.Module, ...],
+    blocks: tuple[torch.Tensor, ...],
+    partial_block_states: torch.Tensor,
+    out_dtype: torch.dtype,
+) -> tuple[torch.Tensor, ...]:
+    """Fuse ``BlockAttentionResidual`` with ``Inkling2RMSNorm`` + output cast so no fp32 pre-norm state is saved."""
+    if (
+        isinstance(residual_mod, inkling2_modeling.Inkling2BlockAttentionResidual)
+        and not _has_module_hooks(residual_mod)
+        and not _has_module_hooks(residual_mod.norm)
+        and (res_eps := _unweighted_norm_eps(residual_mod.norm)) is not None
+        and all(
+            isinstance(n, inkling2_modeling.Inkling2RMSNorm) and not _has_module_hooks(n) and n.weight is not None
+            for n in norms
+        )
+    ):
+        eps_vals = {getattr(n, "variance_epsilon", getattr(n, "eps", 1e-6)) for n in norms}
+        queries = residual_mod.query.view(-1, partial_block_states.shape[-1])
+        norm_weights = tuple(n.weight for n in norms)
+        if len(eps_vals) == 1 and supports_fused_residual_blocks_rms_norm(
+            blocks, partial_block_states, queries, norm_weights, out_dtype
+        ):
+            stacked_w = norm_weights[0].unsqueeze(0) if len(norm_weights) == 1 else torch.stack(norm_weights, dim=0)
+            out = fused_attention_residual_blocks_rms_norm(
+                partial_block_states,
+                queries,
+                stacked_w,
+                res_eps,
+                next(iter(eps_vals)),
+                out_dtype,
+                *blocks,
+            )
+            return out.unbind(0)
+    res = residual_mod(blocks, partial_block_states)
+    return tuple(_apply_rms_norm_cast(norm, state, out_dtype) for norm, state in zip(norms, res, strict=True))
 
 
 def _apply_post_conv_residual(
@@ -343,13 +532,21 @@ def _decoder_layer_blocks_forward(
     extra = {k: v for k, v in kwargs.items() if k not in ("attention_mask", "relative_distance", "conv_mask", "cache")}
     if isinstance(self, inkling2_modeling.Inkling2FullDecoderLayer):
         if self.attention_input is None:
-            query_hidden_states = key_hidden_states = value_hidden_states = hidden_states
+            q_in = _apply_rms_norm_cast(self.q_input_layernorm, hidden_states, dtype)
+            k_in = _apply_rms_norm_cast(self.k_input_layernorm, hidden_states, dtype)
+            v_in = _apply_rms_norm_cast(self.v_input_layernorm, hidden_states, dtype)
         else:
-            query_hidden_states, key_hidden_states, value_hidden_states = self.attention_input(blocks, hidden_states)
+            q_in, k_in, v_in = _apply_residual_rms_norm_cast(
+                self.attention_input,
+                (self.q_input_layernorm, self.k_input_layernorm, self.v_input_layernorm),
+                blocks,
+                hidden_states,
+                dtype,
+            )
         hidden_states, _ = self.self_attn(
-            hidden_states=_apply_rms_norm_cast(self.q_input_layernorm, query_hidden_states, dtype),
-            key_hidden_states=_apply_rms_norm_cast(self.k_input_layernorm, key_hidden_states, dtype),
-            value_hidden_states=_apply_rms_norm_cast(self.v_input_layernorm, value_hidden_states, dtype),
+            hidden_states=q_in,
+            key_hidden_states=k_in,
+            value_hidden_states=v_in,
             attention_mask=attention_mask,
             relative_distance=relative_distance,
             conv_mask=conv_mask,
@@ -357,10 +554,14 @@ def _decoder_layer_blocks_forward(
             **extra,
         )
     else:
-        if self.attention_input is not None:
-            hidden_states = self.attention_input(blocks, hidden_states)[0]
+        if self.attention_input is None:
+            attn_in = _apply_rms_norm_cast(self.input_layernorm, hidden_states, dtype)
+        else:
+            (attn_in,) = _apply_residual_rms_norm_cast(
+                self.attention_input, (self.input_layernorm,), blocks, hidden_states, dtype
+            )
         hidden_states, _ = self.self_attn(
-            hidden_states=_apply_rms_norm_cast(self.input_layernorm, hidden_states, dtype),
+            hidden_states=attn_in,
             attention_mask=attention_mask,
             relative_distance=relative_distance,
             conv_mask=conv_mask,
@@ -388,10 +589,12 @@ def _decoder_layer_blocks_forward(
             conv_mask=conv_mask,
             extra=extra,
         )
-    hidden_states = self.mlp_input(blocks, hidden_states)[0]
     prefetched = _maybe_prefetch_mlp_frozen_bank(self.mlp, dtype, hidden_states.shape[0] * hidden_states.shape[1])
     try:
-        hidden_states = self.mlp(_apply_rms_norm_cast(self.post_attention_layernorm, hidden_states, dtype))
+        (mlp_in,) = _apply_residual_rms_norm_cast(
+            self.mlp_input, (self.post_attention_layernorm,), blocks, hidden_states, dtype
+        )
+        hidden_states = self.mlp(mlp_in)
     finally:
         if prefetched:
             clear_prefetched_frozen_bank(hidden_states.device)
@@ -522,8 +725,9 @@ def _text_model_forward(upstream):
             hidden_states = new_hidden_states
         if blocks and blocks[-1].device != hidden_states.device:
             blocks = [b.to(hidden_states.device) for b in blocks]
-        hidden_states = self.final_input(tuple(blocks), hidden_states)[0]
-        hidden_states = _apply_rms_norm_cast(self.norm, hidden_states, inputs_embeds.dtype)
+        (hidden_states,) = _apply_residual_rms_norm_cast(
+            self.final_input, (self.norm,), tuple(blocks), hidden_states, inputs_embeds.dtype
+        )
         return inkling2_modeling.MoeModelOutputWithPast(last_hidden_state=hidden_states, cache=None)
 
     return forward
@@ -712,16 +916,56 @@ class _SoftcappedSwiGLUForward:
         return functools.partial(self._upstream, instance)
 
 
+def _query_projection_forward(upstream):
+    """Routes plain frozen-base PEFT LoRA ``self.linear`` through :class:`_FusedFrozenBaseLoraLinear` when safe."""
+
+    def forward(self, hidden_states: torch.Tensor, position_ids: torch.Tensor | None = None) -> torch.Tensor:
+        params = _extract_fused_lora_params(self.linear, hidden_states)
+        if params is None:
+            return upstream(self, hidden_states, position_ids)
+        states = _FusedFrozenBaseLoraLinear.apply(hidden_states, *params)
+        states = states.view(*states.shape[:-1], -1, self.head_dim)
+        return self.norm(states, position_ids).transpose(1, 2)
+
+    return forward
+
+
+def _kv_projection_forward(upstream):
+    """Routes plain frozen-base PEFT LoRA ``self.linear`` through :class:`_FusedFrozenBaseLoraLinear` when safe."""
+
+    @takes_legacy_cache_names
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        cache=None,
+        conv_mask: torch.Tensor | None = None,
+        cache_offset: int = 0,
+        **kwargs,
+    ) -> torch.Tensor:
+        params = _extract_fused_lora_params(self.linear, hidden_states)
+        if params is None:
+            return upstream(self, hidden_states, cache=cache, conv_mask=conv_mask, cache_offset=cache_offset, **kwargs)
+        states = _FusedFrozenBaseLoraLinear.apply(hidden_states, *params)
+        states = self.sconv(
+            states, hidden_states, cache=cache, conv_mask=conv_mask, cache_offset=cache_offset, **kwargs
+        )
+        states = states.view(*states.shape[:-1], -1, self.head_dim)
+        return self.norm(states).transpose(1, 2)
+
+    return forward
+
+
 def _gated_output_projection_forward(upstream):
-    """Keeps ``gate_proj`` and ``linear`` as direct module calls (for PEFT/FSDP2) while fusing the fp32 sigmoid gate."""
+    """Fuses the fp32 sigmoid gate and routes plain frozen-base PEFT LoRA ``self.linear`` through
+    :class:`_FusedFrozenBaseLoraLinear` while delegating all other paths to the modules directly."""
 
     def forward(self, attn_output: torch.Tensor, hidden_states: torch.Tensor) -> torch.Tensor:
         if attn_output.device.type == "cuda" and hidden_states.device == attn_output.device:
             gate_logits = self.gate_proj(hidden_states)
             if supports_fused_sigmoid_gate_mul(attn_output, gate_logits):
-                return self.linear(fused_sigmoid_gate_mul(attn_output, gate_logits))
+                return _apply_maybe_fused_lora_linear(self.linear, fused_sigmoid_gate_mul(attn_output, gate_logits))
             gate = torch.sigmoid(gate_logits.float())
-            return self.linear((attn_output.float() * gate).to(attn_output.dtype))
+            return _apply_maybe_fused_lora_linear(self.linear, (attn_output.float() * gate).to(attn_output.dtype))
         return upstream(self, attn_output, hidden_states)
 
     return forward
@@ -798,6 +1042,8 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
         "short_convolution": cls("ShortConvolution").forward,
         "dynamic_short_convolution": cls("DynamicShortConvolution").forward,
         "softcapped_swiglu": cls("SoftcappedSwiGLU").forward,
+        "query_projection": cls("QueryProjection").forward,
+        "kv_projection": cls("KeyValueProjection").forward,
         "gated_output_projection": cls("GatedOutputProjection").forward,
         "unweighted_rms_norm": cls("UnweightedRMSNorm").forward,
         "l2_clip": cls("L2Clip").forward,
@@ -824,6 +1070,14 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
     )
     verify_upstream_parameters(upstream["softcapped_swiglu"], ("self", "gate", "up"), "_softcapped_swiglu_forward")
     verify_upstream_parameters(
+        upstream["query_projection"], ("self", "hidden_states", "position_ids"), "_query_projection_forward"
+    )
+    verify_upstream_parameters(
+        upstream["kv_projection"],
+        ("self", "hidden_states", "cache", "conv_mask", "cache_offset", "kwargs"),
+        "_kv_projection_forward",
+    )
+    verify_upstream_parameters(
         upstream["gated_output_projection"],
         ("self", "attn_output", "hidden_states"),
         "_gated_output_projection_forward",
@@ -849,6 +1103,8 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
         cls("DynamicShortConvolution"), _dynamic_short_convolution_forward(upstream["dynamic_short_convolution"])
     )
     patch_layer_forward(cls("SoftcappedSwiGLU"), _SoftcappedSwiGLUForward(upstream["softcapped_swiglu"]))
+    patch_layer_forward(cls("QueryProjection"), _query_projection_forward(upstream["query_projection"]))
+    patch_layer_forward(cls("KeyValueProjection"), _kv_projection_forward(upstream["kv_projection"]))
     patch_layer_forward(
         cls("GatedOutputProjection"), _gated_output_projection_forward(upstream["gated_output_projection"])
     )
