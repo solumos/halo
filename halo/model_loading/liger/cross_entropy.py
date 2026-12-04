@@ -469,7 +469,7 @@ def _softcap_scale_ce_kernel(
                 p = tl.exp2(tl.fma(x * logit_scale, _LOG2E, -lse2))
             else:
                 p = tl.exp2(tl.fma(x, _LOG2E, -lse2))
-            if (y >= start) & (y < start + BLOCK_SIZE):
+            if (y >= start) & (y < start + BLOCK_SIZE):  # noqa: SIM108
                 dx = tl.where(cols == y, p - 1.0, p)
             else:
                 dx = p
