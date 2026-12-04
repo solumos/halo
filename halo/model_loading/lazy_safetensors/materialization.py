@@ -3,11 +3,15 @@ planner's knowledge and arrives here as plans."""
 
 from __future__ import annotations
 
+import ctypes
+import errno
 import gc
 import json
 import logging
+import math
 import os
 import struct
+import sys
 from collections import defaultdict
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
@@ -28,12 +32,57 @@ from halo.models.introspection.param_roles import fp32_pinned_names
 
 logger = logging.getLogger(__name__)
 
-# Quad-buffered pinned host staging for CUDA safetensors loads: 4 x 64 MiB overlaps multi-threaded CPU mmap memcpy
+# Quad-buffered pinned host staging for CUDA safetensors loads: 4 x 64 MiB overlaps multi-threaded host pread/memcpy
 # with PCIe DMA while avoiding small-tensor synchronization bubbles (256 MiB pinned host RAM/rank).
 _PINNED_CHUNK_BYTES = 64 * 2**20
 _PINNED_SLOTS = 4
-_STAGE_THREADS = 4
+_STAGE_THREADS = 6
 _PARALLEL_STAGE_MIN_BYTES = 8 * 2**20
+
+_SAFETENSORS_DTYPES: dict[str, torch.dtype] = {
+    "BOOL": torch.bool,
+    "U8": torch.uint8,
+    "I8": torch.int8,
+    "I16": torch.int16,
+    "I32": torch.int32,
+    "I64": torch.int64,
+    "F16": torch.float16,
+    "BF16": torch.bfloat16,
+    "F32": torch.float32,
+    "F64": torch.float64,
+    **({"F8_E4M3": torch.float8_e4m3fn} if hasattr(torch, "float8_e4m3fn") else {}),
+    **({"F8_E5M2": torch.float8_e5m2} if hasattr(torch, "float8_e5m2") else {}),
+}
+
+
+def _bind_libc_pread():
+    if sys.byteorder != "little" or os.name != "posix":
+        return None
+    try:
+        fn = ctypes.CDLL(None, use_errno=True).pread
+    except (OSError, AttributeError):
+        return None
+    fn.argtypes = (ctypes.c_int, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int64)
+    fn.restype = ctypes.c_ssize_t
+    return fn
+
+
+_LIBC_PREAD = _bind_libc_pread()
+
+
+def _pread_exact(fd: int, dst_ptr: int, count: int, file_offset: int) -> None:
+    """Read exactly ``count`` bytes from ``fd`` at ``file_offset`` directly into ``dst_ptr`` (releases the GIL)."""
+    done = 0
+    while done < count:
+        n = _LIBC_PREAD(fd, dst_ptr + done, count - done, file_offset + done)
+        if n < 0:
+            err = ctypes.get_errno()
+            if err == errno.EINTR:
+                continue
+            raise OSError(err, os.strerror(err))
+        if n == 0:
+            raise EOFError(f"Unexpected EOF in safetensors pread at offset {file_offset + done}")
+        done += n
 
 
 def _copy_byte_slice(dst: torch.Tensor, src: torch.Tensor, start: int, end: int) -> None:
@@ -41,8 +90,9 @@ def _copy_byte_slice(dst: torch.Tensor, src: torch.Tensor, start: int, end: int)
 
 
 class _PinnedH2DTransfer:
-    """Multi-buffered pinned-memory streamer for transferring contiguous CPU mmap slices to CUDA without
-    safetensors' synchronous unpinned bounce buffer, using worker threads to parallelize mmap page-faults + memcpy."""
+    """Multi-buffered pinned-memory streamer for transferring safetensors slices to CUDA without safetensors'
+    synchronous unpinned bounce buffer, using worker threads for zero-copy ``pread`` (bypassing mmap page faults)
+    or parallel CPU memcpy."""
 
     def __init__(self, device: str):
         self._device = torch.device(device)
@@ -53,6 +103,13 @@ class _PinnedH2DTransfer:
         self._used = [False] * _PINNED_SLOTS
         self._cursor = 0
         self._pool = ThreadPoolExecutor(max_workers=_STAGE_THREADS)
+
+    def _next_slot(self, size: int) -> tuple[int, torch.Tensor]:
+        slot_idx = self._cursor
+        self._cursor = (slot_idx + 1) % _PINNED_SLOTS
+        if self._used[slot_idx]:
+            self._events[slot_idx].synchronize()
+        return slot_idx, self._slots[slot_idx][:size]
 
     def _stage_into(self, staged: torch.Tensor, src_chunk: torch.Tensor) -> None:
         size = src_chunk.numel()
@@ -67,6 +124,36 @@ class _PinnedH2DTransfer:
         for fut in futures:
             fut.result()
 
+    def _stage_from_fd(self, staged: torch.Tensor, fd: int, file_offset: int, size: int) -> None:
+        base_ptr = staged.data_ptr()
+        if size < _PARALLEL_STAGE_MIN_BYTES or _STAGE_THREADS <= 1:
+            _pread_exact(fd, base_ptr, size, file_offset)
+            return
+        stripe = (size + _STAGE_THREADS - 1) // _STAGE_THREADS
+        futures = [
+            self._pool.submit(_pread_exact, fd, base_ptr + start, min(stripe, size - start), file_offset + start)
+            for start in range(0, size, stripe)
+        ]
+        for fut in futures:
+            fut.result()
+
+    def copy_from_fd(
+        self, fd: int, file_offset: int, total: int, shape: tuple[int, ...], dtype: torch.dtype
+    ) -> torch.Tensor:
+        dst = torch.empty(shape, dtype=dtype, device=self._device)
+        if total == 0:
+            return dst
+        dst_bytes = dst.reshape(-1).view(torch.uint8)
+        stream = torch.cuda.current_stream(self._device)
+        for offset in range(0, total, _PINNED_CHUNK_BYTES):
+            size = min(_PINNED_CHUNK_BYTES, total - offset)
+            slot_idx, staged = self._next_slot(size)
+            self._stage_from_fd(staged, fd, file_offset + offset, size)
+            dst_bytes[offset : offset + size].copy_(staged, non_blocking=True)
+            self._events[slot_idx].record(stream)
+            self._used[slot_idx] = True
+        return dst
+
     def copy(self, tensor: torch.Tensor) -> torch.Tensor:
         if tensor.device.type != "cpu":
             return tensor
@@ -80,11 +167,7 @@ class _PinnedH2DTransfer:
         stream = torch.cuda.current_stream(self._device)
         for offset in range(0, total, _PINNED_CHUNK_BYTES):
             size = min(_PINNED_CHUNK_BYTES, total - offset)
-            slot_idx = self._cursor
-            self._cursor = (slot_idx + 1) % _PINNED_SLOTS
-            if self._used[slot_idx]:
-                self._events[slot_idx].synchronize()
-            staged = self._slots[slot_idx][:size]
+            slot_idx, staged = self._next_slot(size)
             self._stage_into(staged, src_bytes[offset : offset + size])
             dst_bytes[offset : offset + size].copy_(staged, non_blocking=True)
             self._events[slot_idx].record(stream)
@@ -103,22 +186,44 @@ class _PinnedH2DTransfer:
             self._used.clear()
 
 
+def _parse_shard_header(
+    shard_path: str,
+) -> tuple[int, dict[str, tuple[torch.dtype | None, tuple[int, ...], int, int]]]:
+    """Read only the JSON header of a safetensors shard, returning ``(data_base, entries)`` where each entry is
+    ``(torch_dtype_or_None, shape, start_off, end_off)`` relative to ``data_base``."""
+    with open(shard_path, "rb") as fh:
+        raw_len = fh.read(8)
+        if len(raw_len) != 8:
+            raise ValueError(f"Truncated safetensors header in {shard_path}")
+        header_len = struct.unpack("<Q", raw_len)[0]
+        raw_header = fh.read(header_len)
+        if len(raw_header) != header_len:
+            raise ValueError(f"Truncated safetensors JSON header in {shard_path}")
+    header = json.loads(raw_header)
+    data_base = 8 + header_len
+    entries: dict[str, tuple[torch.dtype | None, tuple[int, ...], int, int]] = {}
+    for key, meta in header.items():
+        if not isinstance(meta, dict) or "data_offsets" not in meta or "shape" not in meta:
+            continue
+        offsets = meta["data_offsets"]
+        if len(offsets) != 2:
+            continue
+        entries[key] = (
+            _SAFETENSORS_DTYPES.get(meta.get("dtype", "")),
+            tuple(int(d) for d in meta["shape"]),
+            int(offsets[0]),
+            int(offsets[1]),
+        )
+    return data_base, entries
+
+
 def _shard_key_offsets(shard_path: str) -> dict[str, int]:
     """Read only the JSON header of a safetensors shard to map tensor keys to their starting file byte offset."""
     try:
-        with open(shard_path, "rb") as fh:
-            raw_len = fh.read(8)
-            if len(raw_len) != 8:
-                return {}
-            header_len = struct.unpack("<Q", raw_len)[0]
-            header = json.loads(fh.read(header_len))
+        _, entries = _parse_shard_header(shard_path)
     except (OSError, ValueError, struct.error):
         return {}
-    return {
-        key: int(meta["data_offsets"][0])
-        for key, meta in header.items()
-        if isinstance(meta, dict) and "data_offsets" in meta and meta["data_offsets"]
-    }
+    return {key: entry[2] for key, entry in entries.items()}
 
 
 def _rotated_shard_order(shard_files: list[str]) -> list[str]:
@@ -251,9 +356,14 @@ class SafetensorsWeightLoader:
         self._weight_map = weight_map
         self._device = device
         self._use_pinned_h2d = device.startswith("cuda") and torch.cuda.is_available()
+        self._use_pread = self._use_pinned_h2d and _LIBC_PREAD is not None
         self._open_device = "cpu" if self._use_pinned_h2d else device
         self._h2d: _PinnedH2DTransfer | None = None
         self._handles: dict = {}
+        self._shard_headers: dict[
+            str, tuple[int, dict[str, tuple[torch.dtype | None, tuple[int, ...], int, int]]]
+        ] = {}
+        self._pread_fds: dict[str, int] = {}
 
     def load_into_model(
         self,
@@ -279,18 +389,28 @@ class SafetensorsWeightLoader:
             for sibling in op.siblings
         }
         try:
-            # Open every plan-named shard before any read so a missing shard fails immediately.
+            # Validate every plan-named shard before any read so a missing shard fails immediately; under pread this
+            # parses only the tiny JSON header (avoiding mmap page tables across all shards).
             for shard_file in sorted(by_shard):
-                self._handle(shard_file)
+                if self._use_pread:
+                    self._header(shard_file)
+                else:
+                    self._handle(shard_file)
             if self._use_pinned_h2d and live:
                 self._h2d = _PinnedH2DTransfer(self._device)
             expert_sharded = 0
             for shard_file in shard_order:
                 shard_plans = by_shard[shard_file]
                 if len(shard_plans) > 1:
-                    offsets = _shard_key_offsets(os.path.join(self._model_path, shard_file))
-                    if offsets:
-                        shard_plans = sorted(shard_plans, key=lambda p: offsets.get(p.disk_key, 0))
+                    if shard_file in self._shard_headers:
+                        entries = self._shard_headers[shard_file][1]
+                        shard_plans = sorted(
+                            shard_plans, key=lambda p: entries[p.disk_key][2] if p.disk_key in entries else 0
+                        )
+                    else:
+                        offsets = _shard_key_offsets(os.path.join(self._model_path, shard_file))
+                        if offsets:
+                            shard_plans = sorted(shard_plans, key=lambda p: offsets.get(p.disk_key, 0))
                 for plan in shard_plans:
                     # Ops act on non-shard dims (asserted at planning), so the ranged reads stay valid.
                     tensor = materialize_weight_plan(plan, self._read)
@@ -313,6 +433,9 @@ class SafetensorsWeightLoader:
                     expert_sharded += sharded
                 if shard_file not in fanin_shards:
                     self._handles.pop(shard_file, None)
+                    fd = self._pread_fds.pop(shard_file, None)
+                    if fd is not None:
+                        os.close(fd)
             logger.info(f"Loaded {len(live)} parameters ({expert_sharded} expert-sharded) to device={self._device}")
         finally:
             try:
@@ -321,6 +444,59 @@ class SafetensorsWeightLoader:
             finally:
                 self._h2d = None
                 self._handles.clear()
+                for fd in self._pread_fds.values():
+                    os.close(fd)
+                self._pread_fds.clear()
+                self._shard_headers.clear()
+
+    def _header(self, shard_file: str):
+        header = self._shard_headers.get(shard_file)
+        if header is None:
+            header = self._shard_headers[shard_file] = _parse_shard_header(os.path.join(self._model_path, shard_file))
+        return header
+
+    def _pread_fd(self, shard_file: str) -> int:
+        fd = self._pread_fds.get(shard_file)
+        if fd is None:
+            fd = self._pread_fds[shard_file] = os.open(os.path.join(self._model_path, shard_file), os.O_RDONLY)
+        return fd
+
+    def _try_pread_cuda(self, shard_file: str, disk_key: str, plan: WeightPlan) -> torch.Tensor | None:
+        if not self._use_pread or self._h2d is None:
+            return None
+        if plan.action == WeightAction.EXPERT_SHARD and plan.shard_dim != 0:
+            return None
+        data_base, entries = self._header(shard_file)
+        entry = entries.get(disk_key)
+        if entry is None:
+            return None
+        tensor_dtype, shape, start_off, end_off = entry
+        if tensor_dtype is None:
+            return None
+        total_bytes = end_off - start_off
+        if plan.action != WeightAction.EXPERT_SHARD:
+            if math.prod(shape) * tensor_dtype.itemsize != total_bytes:
+                return None
+            out_shape, file_offset, nbytes = shape, data_base + start_off, total_bytes
+        else:
+            if not shape:
+                return None
+            if plan.shard_total and shape[0] != plan.shard_total:
+                raise RuntimeError(
+                    f"Lazy load: checkpoint key {disk_key!r} holds {shape[0]} "
+                    f"experts on dim {plan.shard_dim}, but the config declares {plan.shard_total}. "
+                    f"The expert-parallel split covers only the config's count, so the extra experts "
+                    f"would be dropped in silence. Load this checkpoint with its own config.json."
+                )
+            if plan.shard_start < 0 or plan.shard_end < plan.shard_start or plan.shard_end > shape[0]:
+                return None
+            row_bytes, rem = divmod(total_bytes, shape[0]) if shape[0] > 0 else (0, 0)
+            if rem != 0 or math.prod(shape[1:]) * tensor_dtype.itemsize != row_bytes:
+                return None
+            out_shape = (plan.shard_end - plan.shard_start, *shape[1:])
+            file_offset = data_base + start_off + plan.shard_start * row_bytes
+            nbytes = (plan.shard_end - plan.shard_start) * row_bytes
+        return self._h2d.copy_from_fd(self._pread_fd(shard_file), file_offset, nbytes, out_shape, tensor_dtype)
 
     def _handle(self, shard_file: str):
         handle = self._handles.get(shard_file)
@@ -338,6 +514,9 @@ class SafetensorsWeightLoader:
                 f"Lazy load: planned checkpoint key {disk_key!r} (for model tensor {plan.model_key!r}) "
                 f"is absent from the safetensors index at {self._model_path}."
             )
+        direct = self._try_pread_cuda(shard_file, disk_key, plan)
+        if direct is not None:
+            return direct
         s = self._handle(shard_file).get_slice(disk_key)
         if plan.action != WeightAction.EXPERT_SHARD:
             tensor = s[...]

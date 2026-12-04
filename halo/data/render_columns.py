@@ -3,6 +3,9 @@
 from collections.abc import Mapping
 from contextlib import AbstractContextManager, nullcontext
 
+import numpy as np
+import pyarrow as pa
+import pyarrow.compute as pc
 from datasets import Dataset, DatasetDict
 
 from halo.data.pipeline.coordinated_map import coordinated_filter
@@ -57,8 +60,23 @@ def render_column_checks_across_ranks(path: str, *, sharded: bool) -> AbstractCo
 
 def filter_empty_conversations(dataset: Dataset, conversation_field: str, split_name: str) -> Dataset:
     """A no-op when the field is absent; ``split_name`` keeps the train and test filter caches apart."""
-    if conversation_field not in dataset.column_names:
+    if conversation_field not in dataset.column_names or len(dataset) == 0:
         return dataset
+
+    # Fast rank-local PyArrow scan (no Python row decoding, no Arrow cache file write, no collective barrier):
+    # handles standard list-of-messages and JSON-string conversation columns in milliseconds on 200k+ row corpora.
+    col = dataset.data.column(conversation_field)
+    col_type = col.type
+    valid: pa.ChunkedArray | None = None
+    if pa.types.is_list(col_type) or pa.types.is_large_list(col_type) or pa.types.is_fixed_size_list(col_type):
+        valid = pc.fill_null(pc.greater(pc.list_value_length(col), 0), False)
+    elif pa.types.is_string(col_type) or pa.types.is_large_string(col_type):
+        valid = pc.fill_null(pc.greater(pc.utf8_length(col), 0), False)
+    if valid is not None:
+        if bool(pc.all(valid).as_py()):
+            return dataset
+        keep = np.flatnonzero(valid.to_numpy(zero_copy_only=False))
+        return carry_cache_key(dataset, dataset.select(keep), f"filter_empty:{conversation_field}")
 
     def has_valid_conversation(example):
         return example[conversation_field] is not None and len(example[conversation_field]) > 0

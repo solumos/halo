@@ -2,6 +2,7 @@
 into the model's own turn, its run through a turn written in segments, the named span policies, the labels built over
 them, and the refusal of a setup that would train nothing."""
 
+import bisect
 import warnings
 from collections.abc import Callable, Sequence
 from typing import Any, NamedTuple
@@ -70,7 +71,25 @@ def find_terminator_positions(
     token_ids: list[int] | torch.Tensor,
     eos_token_ids: frozenset[int],
 ) -> list[int]:
+    if not eos_token_ids:
+        return []
     seq = token_ids.tolist() if isinstance(token_ids, torch.Tensor) else token_ids
+    # C-level list.index scanning is ~20-50x faster than Python enumerate on 4k-32k sequences when EOS sets are small.
+    if isinstance(seq, list) and len(eos_token_ids) <= 4:
+        hits: list[int] = []
+        n = len(seq)
+        for tok in eos_token_ids:
+            pos = 0
+            while pos < n:
+                try:
+                    idx = seq.index(tok, pos)
+                except ValueError:
+                    break
+                hits.append(idx)
+                pos = idx + 1
+        if len(eos_token_ids) > 1 and len(hits) > 1:
+            hits.sort()
+        return hits
     return [i for i, token in enumerate(seq) if token in eos_token_ids]
 
 
@@ -78,22 +97,43 @@ def filter_eos_after_responses(response_starts: list[int], eos_positions: list[i
     """First EOS within each response's own turn, after its start and before its exclusive bound in ``uppers``; ``-1``
     (a no-op span) for a turn missing its own, which must not borrow a later turn's and unmask the turns between."""
     sorted_eos = sorted(eos_positions)
+    n_eos = len(sorted_eos)
     filtered = []
     for start, upper in zip(response_starts, uppers, strict=True):
-        following = next((eos for eos in sorted_eos if eos > start), upper)
+        idx = bisect.bisect_right(sorted_eos, start)
+        following = sorted_eos[idx] if idx < n_eos else upper
         filtered.append(following if following < upper else -1)
     return filtered
 
 
 def _find_response_starts(sequence: list[int], response_token_ids: list[int]) -> list[int]:
-    """Where ``response_token_ids`` occurs contiguously, slicing only at first-token hits."""
+    """Where ``response_token_ids`` occurs contiguously, scanning via C-level ``list.index`` on the first token."""
     first = response_token_ids[0]
     template_len = len(response_token_ids)
-    return [
-        idx
-        for idx, token in enumerate(sequence)
-        if token == first and sequence[idx : idx + template_len] == response_token_ids
-    ]
+    n = len(sequence)
+    if template_len == 1:
+        starts: list[int] = []
+        pos = 0
+        while pos < n:
+            try:
+                idx = sequence.index(first, pos)
+            except ValueError:
+                break
+            starts.append(idx)
+            pos = idx + 1
+        return starts
+    limit = n - template_len + 1
+    starts = []
+    pos = 0
+    while pos < limit:
+        try:
+            idx = sequence.index(first, pos, limit)
+        except ValueError:
+            break
+        if sequence[idx : idx + template_len] == response_token_ids:
+            starts.append(idx)
+        pos = idx + 1
+    return starts
 
 
 def _first_terminator(sequence: list[int], start: int, stop: int, eos_token_ids: frozenset[int], missing: int) -> int:
@@ -108,10 +148,16 @@ def _next_turn(
     if turn_opener is None:
         return stop
     m = len(response_token_ids)
-    return next(
-        (k for k in range(start, stop) if sequence[k] == turn_opener and sequence[k : k + m] != response_token_ids),
-        stop,
-    )
+    pos = start
+    while pos < stop:
+        try:
+            idx = sequence.index(turn_opener, pos, stop)
+        except ValueError:
+            return stop
+        if sequence[idx : idx + m] != response_token_ids:
+            return idx
+        pos = idx + 1
+    return stop
 
 
 def _resume_position(
