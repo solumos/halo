@@ -254,10 +254,13 @@ int bpe_encode_one_doc_flags(
         return 0;
     }
 
+    int32_t doc_fb_start = fb->len;
     size_t seg_start = 0, k = first_uh;
+    uint8_t nfc_stack[1024];
     while (seg_start < dlen) {
         if (k >= dlen) {
-            if (encode_segment(m, cache, s, seg_start, dlen, ids, -1, eff_nfc) != 0) return -1;
+            int64_t tail_stop = (cap >= 0 && fb->len == doc_fb_start) ? (doc_id_start + (int64_t)cap) : -1;
+            if (encode_segment(m, cache, s, seg_start, dlen, ids, tail_stop, eff_nfc) != 0) return -1;
             break;
         }
         size_t b_lo = seg_start;
@@ -274,10 +277,39 @@ int bpe_encode_one_doc_flags(
             if (is_safe_boundary(s, scan, dlen)) { b_hi = scan; break; }
             scan++;
         }
-        int32_t ins_pos = (int32_t)(ids->len - doc_id_start);
-        if (fbvec_push(fb, doc_idx, ins_pos, b0 + (int64_t)b_lo, b0 + (int64_t)b_hi, chunk_id) != 0) return -1;
+        int handled_inline = 0;
+        if (eff_nfc && m->regex_mode != BPE_REGEX_SP_REPLACE_SPACE) {
+            uint8_t *nfc_buf = NULL;
+            size_t nfc_len = 0;
+            if (bpe_nfc_normalize_utf8(s + b_lo, b_hi - b_lo, nfc_stack, sizeof(nfc_stack), &nfc_buf, &nfc_len) == 0) {
+                size_t nfc_uh = nfc_len;
+                if (scan_document(m, nfc_buf, nfc_len, 0, skip_added, &nfc_uh) == 0 && nfc_uh == nfc_len) {
+                    int rc = encode_segment(m, cache, nfc_buf, 0, nfc_len, ids, -1, 0);
+                    if (nfc_buf != nfc_stack) free(nfc_buf);
+                    if (rc != 0) return -1;
+                    handled_inline = 1;
+                } else if (nfc_buf != nfc_stack) {
+                    free(nfc_buf);
+                }
+            }
+        }
+        if (!handled_inline) {
+            int32_t ins_pos = (int32_t)(ids->len - doc_id_start);
+            if (fbvec_push(fb, doc_idx, ins_pos, b0 + (int64_t)b_lo, b0 + (int64_t)b_hi, chunk_id) != 0) return -1;
+        }
         seg_start = b_hi;
+        if (cap >= 0 && fb->len == doc_fb_start && ids->len >= doc_id_start + (int64_t)cap) break;
         if (seg_start < dlen) k = find_next_unhandled(s, seg_start, dlen, eff_nfc);
+    }
+    if (fb->len == doc_fb_start) {
+        if (cap >= 0 && ids->len > doc_id_start + (int64_t)cap) {
+            ids->len = doc_id_start + (int64_t)cap;
+        }
+        if (eos_id >= 0) {
+            if (idvec_reserve(ids, 1) != 0) return -1;
+            ids->data[ids->len++] = eos_id;
+        }
+        if (ids->len == doc_id_start) *has_empty_doc = 1;
     }
     if (ids->len > INT32_MAX - 16) return -1;
     doc_offs[doc_idx + 1] = (int32_t)ids->len;

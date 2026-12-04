@@ -15,6 +15,7 @@ from transformers import PreTrainedTokenizerFast
 from trl.data_utils import _pack_bfd
 
 from halo.data.pipeline.text_rows import build_text_row_processor
+from halo.data.preprocessed import bpe_encoder as bpe_encoder_mod
 from halo.data.preprocessed.bpe_encoder import (
     _SUPPORTED_REGEX_MODES,
     DirectTextTokenizer,
@@ -1979,6 +1980,75 @@ def test_two_token_inline_fast_and_word_cache_paths() -> None:
         assert sp_got == [sp_tok.encode(d, add_special_tokens=False).ids for d in sp_docs]
     finally:
         sp_enc.close()
+
+
+def test_inline_c99_nfc_normalizer_matches_rust_with_zero_fallbacks(monkeypatch) -> None:
+    """Inline C99 Unicode 15.0.0 NFC matches Rust bit-for-bit, emits zero fallbacks, and guards added tokens."""
+    rust_tok = _build_real_bpe_backend(_REGEX_BY_NAME["qwen3"], nfc=True)
+    # normalized=True added token ("é" = U+00E9) is matched by Rust AFTER NFC from NFD ("e\u0301").
+    rust_tok.add_tokens([AddedToken("\u00e9", special=False, normalized=True)])
+    added_e_acute_id = rust_tok.token_to_id("\u00e9")
+    assert added_e_acute_id is not None
+    enc = build_native_bpe_encoder(rust_tok, num_threads=2)
+    assert enc is not None
+    try:
+        # 1. Pure NFC-unsafe docs with NO synthesized added token ("é" avoided here): must produce 0 fallbacks!
+        nfc_docs = [
+            "Hello a\u0308 world",  # combining diaeresis
+            "Reorder a\u0323\u0302 vs a\u0302\u0323 end",  # multi-mark canonical ordering
+            "Singleton \u212b and \u03d3 ok",  # Angstrom -> A-ring, Greek ups-acute
+            "Exclusions \u0958 and \ufb1d ok",  # composition exclusions
+            "Hangul \u1100\u1161\u11a8 and \uac00\u11a8 ok",  # Hangul L+V+T and LV+T
+            "Heap path " + ("a\u0308 " * 250) + "done",  # >1024B heap path in bpe_nfc_normalize_utf8
+            "Truncate a\u0308 " + ("hello world " * 40),
+        ]
+        arr = pa.array(nfc_docs, type=pa.string())
+
+        def _forbid_fallbacks(*args, **kwargs):
+            raise AssertionError("Expected 0 fallbacks with inline C99 NFC normalizer")
+
+        # Verify zero fallbacks and exact Rust parity for both untruncated and truncated+EOS modes.
+        with monkeypatch.context() as mp:
+            mp.setattr(bpe_encoder_mod, "_encode_fallbacks", _forbid_fallbacks)
+            for truncate, max_len, eos_id in ((False, 2048, None), (True, 12, 256)):
+                with enc.worker_cache() as cache:
+                    got = enc.encode_arrow_array(
+                        arr,
+                        rust_tok,
+                        cache,
+                        eos_id=eos_id,
+                        append_eos=(eos_id is not None),
+                        truncate=truncate,
+                        max_length=max_len,
+                    ).to_pylist()
+                ref = []
+                for d in nfc_docs:
+                    ids = rust_tok.encode(d, add_special_tokens=False).ids
+                    if truncate:
+                        cap = max_len - 1 if eos_id is not None else max_len
+                        ids = ids[:cap]
+                    if eos_id is not None:
+                        ids = [*ids, eos_id]
+                    ref.append(ids)
+                assert got == ref
+
+        # 2. NFD "e\u0301" synthesizes normalized=True added token "\u00e9" after NFC: post-NFC scan must catch it.
+        synth_docs = ["cafe\u0301 au lait", "plain e\u0301 end"]
+        with enc.worker_cache() as cache:
+            got_synth = enc.encode_arrow_array(
+                pa.array(synth_docs, type=pa.string()),
+                rust_tok,
+                cache,
+                eos_id=None,
+                append_eos=False,
+                truncate=False,
+                max_length=256,
+            ).to_pylist()
+        ref_synth = [rust_tok.encode(d, add_special_tokens=False).ids for d in synth_docs]
+        assert all(added_e_acute_id in row for row in ref_synth), "control: Rust must emit added token after NFC"
+        assert got_synth == ref_synth
+    finally:
+        enc.close()
 
 
 if __name__ == "__main__":

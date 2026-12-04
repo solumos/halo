@@ -14,7 +14,7 @@ import pytest
 from datasets import Dataset
 from trl.data_utils import pack_dataset
 
-from halo.data.pipeline.coordinated_map import _TRL_PACKERS, coordinated_pack
+from halo.data.pipeline.coordinated_map import _TRL_PACKERS, coordinated_pack, scratch_dataset_maps
 from halo.data.pipeline.map_cache_key import _RENDER_LIBRARY_VERSIONS, rank_stable_dataset_id, stamp_cache_key
 from halo.data.preprocessed.metadata import _PackingStrategy
 
@@ -195,6 +195,39 @@ def test_the_pack_runs_exactly_the_strategies_a_bake_accepts():
 def test_an_unknown_strategy_is_refused_by_name(documents):
     with pytest.raises(ValueError, match="best_fit"):
         coordinated_pack(documents, _SEQ_LENGTH, "best_fit")
+
+
+@pytest.mark.parametrize("strategy", ("bfd", "bfd_split"))
+def test_coordinated_pack_bfd_in_process_cached_and_scratch_without_map(tmp_path, monkeypatch, strategy):
+    """BFD/BFD-split pack runs in-process via C99 threads without Dataset.map in cached and scratch modes."""
+    rng = np.random.default_rng(7)
+    lengths = rng.integers(1, 2 * _SEQ_LENGTH, _DOCUMENTS)
+    ids = [rng.integers(1, 500, int(n)).tolist() for n in lengths]
+    labels = [[-100 if i % 2 == 0 else tok for i, tok in enumerate(row)] for row in ids]
+    ds = Dataset.from_dict({"input_ids": ids, "labels": labels, "attention_mask": [[1] * len(r) for r in ids]})
+    reference = pack_dataset(ds, _SEQ_LENGTH, strategy, map_kwargs={"keep_in_memory": True}).remove_columns(
+        "attention_mask"
+    )
+
+    def _forbid_map(*args, **kwargs):
+        raise AssertionError("coordinated_pack BFD must pack in-process without calling Dataset.map")
+
+    monkeypatch.setattr(Dataset, "map", _forbid_map)
+    monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / f"cache-{strategy}"))
+    cached = coordinated_pack(ds, _SEQ_LENGTH, strategy, num_proc=3)
+    assert _rows(cached) == _rows(reference)
+    assert cached.features == reference.features
+
+    # Follower cache hit must also bypass Dataset.map and reuse the cached Arrow file.
+    follower = coordinated_pack(ds, _SEQ_LENGTH, strategy, num_proc=1)
+    assert _rows(follower) == _rows(reference)
+
+    # Inside scratch_dataset_maps (prepare_dataset --mode chat --pack_sequences), packs purely in memory.
+    with scratch_dataset_maps(str(tmp_path / f"scratch-{strategy}")):
+        in_mem = coordinated_pack(ds, _SEQ_LENGTH, strategy, num_proc=3)
+        assert _rows(in_mem) == _rows(reference)
+        assert in_mem.features == reference.features
+        assert in_mem._fingerprint
 
 
 if __name__ == "__main__":

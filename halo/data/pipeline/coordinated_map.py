@@ -3,6 +3,7 @@ deterministic cache file and the others load it back. Set ``HF_DATASETS_CACHE`` 
 
 import contextlib
 import functools
+import hashlib
 import inspect
 import logging
 import os
@@ -10,14 +11,17 @@ import shutil
 import types
 import uuid
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 import datasets
 import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
-from datasets import Dataset, DatasetDict, load_from_disk
+from datasets import Dataset, DatasetDict, DatasetInfo, Features, load_from_disk
 from datasets import fingerprint as hf_fingerprint
+from datasets.arrow_writer import ArrowWriter
+from datasets.table import InMemoryTable
 from multiprocess.reduction import ForkingPickler
 from trl.data_utils import _pack_bfd, _pack_wrapped
 
@@ -448,6 +452,88 @@ def _pack_batches(batch_starts: pa.Table, rows: Dataset, seq_length: int, strate
     )
 
 
+_DEFAULT_PACK_BATCHES = _pack_batches
+
+
+def _extract_backing_arrow_table(dataset: Dataset) -> pa.Table | None:
+    """Return a zero-copy ``pa.Table`` view of ``dataset`` when unindexed, else ``None``."""
+    if dataset._indices is not None:
+        return None
+    table = getattr(dataset.data, "table", None)
+    if isinstance(table, pa.Table):
+        return table
+    sub_tables = getattr(dataset.data, "tables", None)
+    if sub_tables:
+        raw = [getattr(sub, "table", None) for sub in sub_tables]
+        if all(isinstance(t, pa.Table) for t in raw):
+            return pa.concat_tables(raw)
+    return None
+
+
+def _pack_bfd_in_process(
+    documents: Dataset,
+    seq_length: int,
+    strategy: str,
+    num_workers: int,
+    cache_file_path: str,
+    cache_key_name: str,
+    *,
+    load_from_cache_file: bool,
+) -> Dataset | None:
+    """Pack ``documents`` in-process via GIL-free C99 BFD threads, reusing or writing ``cache_file_path``."""
+    caching = datasets.is_caching_enabled()
+    if caching and load_from_cache_file and os.path.isfile(cache_file_path):
+        return Dataset.from_file(cache_file_path, split=documents.split)
+
+    table = _extract_backing_arrow_table(documents)
+    if table is None or "seq_lengths" in table.column_names:
+        return None
+
+    n_rows = table.num_rows
+    slices = [table.slice(start, min(PACK_BATCH_ROWS, n_rows - start)) for start in range(0, n_rows, PACK_BATCH_ROWS)]
+    split_overflow = strategy == "bfd_split"
+    workers = min(max(1, num_workers), len(slices))
+    if workers > 1:
+        warm_native_bpe_encoder()
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            packed_slices = list(
+                pool.map(lambda sl: pack_bfd_arrow_table(sl, seq_length, split_overflow=split_overflow), slices)
+            )
+    else:
+        packed_slices = [pack_bfd_arrow_table(sl, seq_length, split_overflow=split_overflow) for sl in slices]
+
+    if any(chunk is None for chunk in packed_slices):
+        return None
+
+    packed_table = pa.concat_tables(packed_slices)
+    features = Features.from_arrow_schema(packed_table.schema)
+    if documents.info.features is not None:
+        preserved = {k: v for k, v in documents.info.features.items() if k in features}
+        features = Features({**features, **preserved})
+        packed_table = packed_table.cast(features.arrow_schema)
+
+    if caching:
+        tmp_path = f"{cache_file_path}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
+        try:
+            with ArrowWriter(path=tmp_path, features=features) as writer:
+                writer.write_table(packed_table)
+                writer.finalize()
+            os.replace(tmp_path, cache_file_path)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp_path)
+            raise
+        return Dataset.from_file(cache_file_path, split=documents.split)
+
+    fingerprint = hashlib.md5(cache_key_name.encode()).hexdigest()
+    return Dataset(
+        InMemoryTable(packed_table),
+        info=DatasetInfo(features=features),
+        split=documents.split,
+        fingerprint=fingerprint,
+    )
+
+
 def coordinated_pack(
     dataset: Dataset,
     seq_length: int,
@@ -465,26 +551,44 @@ def coordinated_pack(
     # Wrapped rows once packed without ``seq_lengths``: a distinct name never serves those.
     cache_strategy = "wrapped_documents" if strategy == "wrapped" else strategy
     cache_file_name = packed_cache_file_name(documents, cache_strategy, seq_length, split)
-    # Workers split the map's input contiguously at any boundary, so its rows are the batches, never the documents.
-    batch_starts = Dataset.from_dict({"batch_start": list(range(0, len(dataset), PACK_BATCH_ROWS))})
-    num_proc = max(1, min(num_proc, len(batch_starts)))  # no idle worker, and no datasets warning about one
-    pack = functools.partial(
-        _pack_batches, rows=documents.with_format("arrow"), seq_length=seq_length, strategy=strategy
-    )
-    if _maps_in_workers(num_proc):
-        if strategy in ("bfd", "bfd_split"):
-            warm_native_bpe_encoder()
-        pack = _PickledOnceCallable(pack, None, cache_file_name)
+    num_batches = (len(dataset) + PACK_BATCH_ROWS - 1) // PACK_BATCH_ROWS if len(dataset) else 0
+    effective_workers = max(1, min(num_proc, num_batches))  # no idle worker, and no datasets warning about one
 
     def pack_rows(**operation_kwargs) -> Dataset:
         if not len(dataset):  # inside the work, so a rank's empty shard raises on every rank
             raise ValueError(f"Cannot pack the {split} split: it has no rows.")
+        if strategy in ("bfd", "bfd_split") and _pack_batches is _DEFAULT_PACK_BATCHES:
+            fast_workers = operation_kwargs.get("num_proc") or 1
+            fast_packed = _pack_bfd_in_process(
+                documents,
+                seq_length,
+                strategy,
+                fast_workers,
+                operation_kwargs["cache_file_name"],
+                cache_file_name,
+                load_from_cache_file=bool(operation_kwargs.get("load_from_cache_file", True)),
+            )
+            if fast_packed is not None:
+                return fast_packed
+        # Fallback: workers split the map's input contiguously at any boundary, so rows are the batches, not documents.
+        batch_starts = Dataset.from_dict({"batch_start": list(range(0, len(dataset), PACK_BATCH_ROWS))})
+        pack = functools.partial(
+            _pack_batches, rows=documents.with_format("arrow"), seq_length=seq_length, strategy=strategy
+        )
+        if _maps_in_workers(operation_kwargs.get("num_proc")):
+            if strategy in ("bfd", "bfd_split") and _pack_batches is _DEFAULT_PACK_BATCHES:
+                warm_native_bpe_encoder()
+            pack = _PickledOnceCallable(pack, None, cache_file_name)
         return batch_starts.with_format("arrow").map(
             pack, batched=True, batch_size=1, remove_columns=["batch_start"], desc=operation_name, **operation_kwargs
         )
 
     packed = coordinated_dataset_operation(
-        pack_rows, dataset=dataset, operation_name=operation_name, num_proc=num_proc, cache_file_name=cache_file_name
+        pack_rows,
+        dataset=dataset,
+        operation_name=operation_name,
+        num_proc=effective_workers,
+        cache_file_name=cache_file_name,
     )
     # TRL's own restore: the input's format, its format columns joined by the ones the packer added.
     source_format = documents.format

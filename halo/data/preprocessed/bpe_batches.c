@@ -682,6 +682,9 @@ static void *batch_finalize_worker(void *arg) {
     BatchFinalizeCtx *ctx = (BatchFinalizeCtx *)arg;
     BpeBatchesResult *res = ctx->res;
     BfdScratch bfd_sc = {0};
+    IdVec splice_ids_sc = {0};
+    int32_t *splice_offs_sc = NULL;
+    int32_t splice_offs_cap = 0;
     for (;;) {
         if (__atomic_load_n(&ctx->err, __ATOMIC_ACQUIRE) != 0) break;
         int32_t b = __atomic_fetch_add(&ctx->next_batch, 1, __ATOMIC_RELAXED);
@@ -700,12 +703,35 @@ static void *batch_finalize_worker(void *arg) {
         for (int32_t k = 0; k <= nf; k++) local_fb_offs[k] = ctx->fb_offsets[gbase + k] - base_id_off;
 
         int64_t max_out = cr->num_ids + (int64_t)total_fb_ids + (int64_t)cr->num_docs + 16;
-        int32_t *spliced_ids = (int32_t *)malloc((size_t)(max_out > 0 ? max_out : 1) * sizeof(int32_t));
-        int32_t *spliced_offs = (int32_t *)malloc(((size_t)cr->num_docs + 1u) * sizeof(int32_t));
-        if (!spliced_ids || !spliced_offs) {
-            free(local_fb_offs); free(spliced_ids); free(spliced_offs);
-            __atomic_store_n(&ctx->err, -1, __ATOMIC_RELEASE);
-            break;
+        int32_t *spliced_ids = NULL;
+        int32_t *spliced_offs = NULL;
+        if (res->pack_mode != 0) {
+            splice_ids_sc.len = 0;
+            if (max_out > 0 && idvec_reserve(&splice_ids_sc, max_out) != 0) {
+                free(local_fb_offs);
+                __atomic_store_n(&ctx->err, -1, __ATOMIC_RELEASE);
+                break;
+            }
+            if (cr->num_docs + 1 > splice_offs_cap) {
+                int32_t *no = (int32_t *)realloc(splice_offs_sc, ((size_t)cr->num_docs + 1u) * sizeof(int32_t));
+                if (!no) {
+                    free(local_fb_offs);
+                    __atomic_store_n(&ctx->err, -1, __ATOMIC_RELEASE);
+                    break;
+                }
+                splice_offs_sc = no;
+                splice_offs_cap = cr->num_docs + 1;
+            }
+            spliced_ids = splice_ids_sc.data;
+            spliced_offs = splice_offs_sc;
+        } else {
+            spliced_ids = (int32_t *)malloc((size_t)(max_out > 0 ? max_out : 1) * sizeof(int32_t));
+            spliced_offs = (int32_t *)malloc(((size_t)cr->num_docs + 1u) * sizeof(int32_t));
+            if (!spliced_ids || !spliced_offs) {
+                free(local_fb_offs); free(spliced_ids); free(spliced_offs);
+                __atomic_store_n(&ctx->err, -1, __ATOMIC_RELEASE);
+                break;
+            }
         }
         int64_t out_nids = 0;
         int32_t out_docs = bpe_splice_fallbacks(
@@ -719,7 +745,7 @@ static void *batch_finalize_worker(void *arg) {
         slot->fb_chunk_idx = NULL;
 
         if (out_docs < 0) {
-            free(spliced_ids); free(spliced_offs);
+            if (res->pack_mode == 0) { free(spliced_ids); free(spliced_offs); }
             __atomic_store_n(&ctx->err, -2, __ATOMIC_RELEASE);
             break;
         }
@@ -727,8 +753,6 @@ static void *batch_finalize_worker(void *arg) {
         slot->kept_rows = out_docs;
         if (res->pack_mode != 0) {
             int rc = pack_ids_into_slot(slot, spliced_ids, spliced_offs, out_docs, res->seq_length, res->pack_mode == 2, &bfd_sc);
-            free(spliced_ids);
-            free(spliced_offs);
             if (rc != 0) { __atomic_store_n(&ctx->err, -1, __ATOMIC_RELEASE); break; }
         } else {
             slot->ids = spliced_ids;
@@ -737,6 +761,8 @@ static void *batch_finalize_worker(void *arg) {
             slot->num_rows = out_docs;
         }
     }
+    free(splice_ids_sc.data);
+    free(splice_offs_sc);
     bfd_scratch_free(&bfd_sc);
     return NULL;
 }

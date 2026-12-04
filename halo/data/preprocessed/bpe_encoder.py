@@ -46,7 +46,13 @@ _C_UNITS: tuple[tuple[str, str], ...] = (
     ("bpe_batches.c", "-O0"),
     ("bpe_pack.c", "-O1"),
 )
-_H_FILES: tuple[str, ...] = ("bpe_types.h", "bpe_utf8.h", "bpe_tables.h", "bpe_unicode_table.h")
+_H_FILES: tuple[str, ...] = (
+    "bpe_types.h",
+    "bpe_utf8.h",
+    "bpe_tables.h",
+    "bpe_unicode_table.h",
+    "bpe_nfc_table.h",
+)
 _ARCH_FLAGS: tuple[str, ...] = ("-march=native",) if platform.machine() in ("x86_64", "AMD64") else ()
 _LINUX_LINK_FLAGS: tuple[str, ...] = ("-Wl,-Bsymbolic",) if platform.system() == "Linux" else ()
 _OPT_EXTRA_FLAGS: tuple[str, ...] = (
@@ -579,8 +585,8 @@ def _detect_spec(meta: dict[str, Any]) -> tuple[int, bool, bool, list[bytes], in
             added_bytes.append(raw)
         if has_nfc and entry.get("normalized"):
             nfc_content = unicodedata.normalize("NFC", content)
-            # A space-spanning normalized=True token could straddle an is_safe_boundary split on decomposed input.
-            if " " in nfc_content:
+            # A space-spanning or rstrip normalized=True token could interact across an is_safe_boundary split.
+            if " " in nfc_content or entry.get("rstrip"):
                 return None
             nfc_raw = nfc_content.encode("utf-8")
             if nfc_raw not in seen_added:

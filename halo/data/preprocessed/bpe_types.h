@@ -536,6 +536,12 @@ int bpe_encode_segment_o200k_tekken(
     IdVec *out, int64_t stop_at_len, int has_nfc, int allow_contraction, int max_digits
 );
 
+/* bpe_model.c */
+int bpe_nfc_normalize_utf8(
+    const uint8_t *src, size_t len, uint8_t *stack_buf, size_t stack_cap,
+    uint8_t **out_buf, size_t *out_len
+);
+
 /* bpe_scan.c */
 int bpe_encode_one_doc_flags(
     const BpeModel *m, BpeWorkerCache *cache, const uint8_t *s, int64_t b0, int64_t b1,
