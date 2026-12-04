@@ -6,9 +6,12 @@ import os
 from pathlib import Path
 
 import pytest
+from transformers import TrainingArguments
 
+import halo.distributed.parallelism_config as parallelism_config_module
 from halo.configs.parallelism_arguments import ParallelismArguments, parallelism_config_from_args
-from halo.trainers.parallelism.ep_layers import uses_reentrant_checkpointing
+from halo.model_loading.parallel.peft_setup import split_expert_lora_targets
+from halo.trainers.sft import DistributedSFTTrainer
 from scripts.benchmarks.muse_spark import run_compare
 from scripts.benchmarks.reference import judging, launching
 from scripts.benchmarks.reference.rows import KIT_DIR, REPO_ROOT, Point, resolve_row_points
@@ -16,8 +19,6 @@ from tests.cpu.config.test_examples_parse import (
     _bf16_capable,  # noqa: F401
     parser_for,
 )
-
-pytestmark = pytest.mark.cpu
 
 EXPECTED_POINTS = [
     Point(1024, 1),
@@ -62,7 +63,7 @@ def test_muse_spark_row_definition_and_12_points():
     assert resolve_row_points(row) == EXPECTED_POINTS
 
 
-def test_muse_spark_config_matches_reference_protocol_and_parses_strictly(tmp_path: Path):
+def test_muse_spark_config_matches_reference_protocol_and_parses_strictly(tmp_path: Path, monkeypatch):
     row = run_compare.load_muse_spark_row()
     ours_text = (REPO_ROOT / row["config"]).read_text()
     ref_text = (KIT_DIR / "configs" / "inkling2-small-sft-lora-ep4.yaml").read_text()
@@ -72,17 +73,28 @@ def test_muse_spark_config_matches_reference_protocol_and_parses_strictly(tmp_pa
 
     config_path = _render_config(tmp_path)
     parser = parser_for("sft.py")
-    parsed = parser.parse_yaml_and_cli([str(config_path)])
+    parsed = parser.parse_yaml_file(str(config_path))
     parallel_args = next(arg for arg in parsed if isinstance(arg, ParallelismArguments))
-    training_args = next(arg for arg in parsed if hasattr(arg, "gradient_checkpointing"))
+    training_args = next(arg for arg in parsed if isinstance(arg, TrainingArguments))
+    model_args = next(arg for arg in parsed if hasattr(arg, "lora_target_modules"))
     script_args = next(arg for arg in parsed if hasattr(arg, "chat_template"))
-    assert parallelism_config_from_args(parallel_args, world_size=8).data_parallel_size == 8
-    assert uses_reentrant_checkpointing(training_args) is True
+    monkeypatch.setattr(parallelism_config_module, "get_global_world_size", lambda: row["nproc"])
+    monkeypatch.setenv("LOCAL_WORLD_SIZE", str(row["nproc"]))
+    monkeypatch.delenv("NVLINK_DOMAIN_SIZE", raising=False)
+    parallelism = parallelism_config_from_args(
+        parallel_args,
+        training_config=training_args,
+        trainer_cls=DistributedSFTTrainer,
+        expert_lora=split_expert_lora_targets(model_args),
+        supports_init_from_scratch=True,
+    )
+    assert parallelism.data_parallel_size == 8
+    assert (training_args.gradient_checkpointing_kwargs or {}).get("use_reentrant") is True
     assert (REPO_ROOT / script_args.chat_template).is_file()
 
     bad_config = _render_config(tmp_path / "bad", extra="\nnonexistent_custom_key: 123\n")
-    with pytest.raises(SystemExit):
-        parser.parse_yaml_and_cli([str(bad_config)])
+    with pytest.raises(ValueError, match="nonexistent_custom_key"):
+        parser.parse_yaml_file(str(bad_config))
 
 
 def test_run_compare_show_and_base_oom_verdict(capsys):
@@ -124,7 +136,10 @@ def test_run_compare_show_and_base_oom_verdict(capsys):
     assert verdict["points_fit_on_head_only"] == ["seq 8k, batch 1"]
     assert verdict["gain"] > 1.6
 
-    # Default base commit resolves cleanly without REF_BASE in env.
     clean_env = {k: v for k, v in os.environ.items() if k != "REF_BASE"}
     base_sha = run_compare.resolve_default_base(None, clean_env)
     assert len(base_sha) == 40
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
