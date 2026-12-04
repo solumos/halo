@@ -652,6 +652,55 @@ def _input_scaled_rms_norm_residual_gate_bwd_kernel(
                 tl.store(dx_ptr + base + cols, (dz * scale).to(dx_ptr.dtype.element_ty), mask=in_col)
 
 
+@triton.jit(do_not_specialize=["n_tokens"])
+def _rms_norm_sigmoid_gate_lora_a_fwd_kernel(
+    x_ptr,
+    gate_ptr,
+    a_ptr,
+    out_ptr,
+    h_ptr,
+    rstd_ptr,
+    n_tokens,
+    n_heads,
+    hidden,
+    rank,
+    inv_head_dim,
+    eps,
+    WRITE_RSTD: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+    BLOCK_R: tl.constexpr,
+):
+    # Fuses per-head weightless RMSNorm + sigmoid gate with o_proj's low-rank lora_A GEMM (h = out @ A^T) on Tensor
+    # Cores in one pass over [T, H], eliminating the 64-128 MiB HBM re-read of out and the lora_A GEMM launch.
+    m_offs = tl.program_id(0).to(tl.int64) * BLOCK_M + tl.arange(0, BLOCK_M)
+    in_m = m_offs < n_tokens
+    d_offs = tl.arange(0, BLOCK_D)
+    r_offs = tl.arange(0, BLOCK_R)
+    in_r = r_offs < rank
+    out_dtype = out_ptr.dtype.element_ty
+    h_acc = tl.zeros((BLOCK_M, BLOCK_R), dtype=tl.float32)
+    m_mask = in_m[:, None] & (d_offs[None, :] < BLOCK_D)
+    a_mask = (d_offs[:, None] < BLOCK_D) & in_r[None, :]
+    for head in range(n_heads):
+        col_base = head * BLOCK_D
+        ptrs = m_offs[:, None] * hidden + (col_base + d_offs[None, :])
+        x = tl.load(x_ptr + ptrs, mask=m_mask, other=0.0).to(tl.float32)
+        rstd = tl.rsqrt(tl.sum(x * x, axis=1) * inv_head_dim + eps)
+        if WRITE_RSTD:
+            tl.store(rstd_ptr + m_offs * n_heads + head, rstd, mask=in_m)
+        normed = (x * rstd[:, None]).to(out_dtype).to(tl.float32)
+        g = tl.load(gate_ptr + ptrs, mask=m_mask, other=0.0).to(tl.float32)
+        sig = tl.sigmoid(g).to(out_dtype).to(tl.float32)
+        out_tile = (normed * sig).to(out_dtype)
+        tl.store(out_ptr + ptrs, out_tile, mask=m_mask)
+        a_tile = tl.load(a_ptr + r_offs[None, :] * hidden + (col_base + d_offs[:, None]), mask=a_mask, other=0.0).to(
+            out_dtype
+        )
+        h_acc = tl.dot(out_tile, a_tile, acc=h_acc)
+    tl.store(h_ptr + m_offs[:, None] * rank + r_offs[None, :], h_acc.to(out_dtype), mask=in_m[:, None] & in_r[None, :])
+
+
 @triton.jit(do_not_specialize=["n_rows"])
 def _rms_norm_sigmoid_gate_fwd_kernel(
     x_ptr,
@@ -1995,6 +2044,66 @@ class _RMSNormSigmoidGate(torch.autograd.Function):
         )
 
 
+class _RMSNormSigmoidGateWithLoRAA(torch.autograd.Function):
+    """Fused ``rms_norm_sigmoid_gate`` + detached ``h = out @ a_c.t()`` for ``o_proj`` LoRA in forward; backward matches
+    :class:`_RMSNormSigmoidGate` (``_FusedSingleProjLoRA`` computes ``d_a`` and ``d_x`` explicitly)."""
+
+    @staticmethod
+    def forward(
+        ctx, x: torch.Tensor, gate_logits: torch.Tensor, a_c: torch.Tensor, eps: float
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        head_dim = x.shape[-1]
+        n_heads = x.shape[-2]
+        hidden = n_heads * head_dim
+        n_tokens = x.numel() // hidden
+        rank = a_c.shape[0]
+        x_2d = x.reshape(n_tokens, hidden).contiguous()
+        g_2d = gate_logits.reshape(n_tokens, hidden).contiguous()
+        a_2d = a_c.contiguous()
+        out = torch.empty_like(x_2d)
+        h_out = torch.empty((n_tokens, rank), device=x_2d.device, dtype=x_2d.dtype)
+        need_rstd = torch.is_grad_enabled() and (x.requires_grad or gate_logits.requires_grad)
+        rstd = (
+            torch.empty(n_tokens * n_heads, device=x_2d.device, dtype=torch.float32)
+            if need_rstd
+            else torch.empty(1, device=x_2d.device, dtype=torch.float32)
+        )
+        block_m = 16
+        block_r = max(16, triton.next_power_of_2(rank))
+        grid = (triton.cdiv(n_tokens, block_m),)
+        if n_tokens > 0:
+            _rms_norm_sigmoid_gate_lora_a_fwd_kernel[grid](
+                x_2d,
+                g_2d,
+                a_2d,
+                out,
+                h_out,
+                rstd,
+                n_tokens,
+                n_heads,
+                hidden,
+                rank,
+                1.0 / head_dim,
+                eps,
+                WRITE_RSTD=need_rstd,
+                BLOCK_M=block_m,
+                BLOCK_D=head_dim,
+                BLOCK_R=block_r,
+                num_warps=4,
+            )
+        ctx.mark_non_differentiable(h_out)
+        ctx.save_for_backward(x_2d.view(n_tokens * n_heads, head_dim), g_2d.view(n_tokens * n_heads, head_dim), rstd)
+        ctx.orig_shape = x.shape
+        ctx.gate_shape = gate_logits.shape
+        return out.view(x.shape), h_out
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_out: torch.Tensor, _grad_h: torch.Tensor | None):
+        d_x, d_gate, _ = _RMSNormSigmoidGate.backward(ctx, grad_out)
+        return d_x, d_gate, None, None
+
+
 class _QKRMSNormRopeBTHD(torch.autograd.Function):
     @staticmethod
     def forward(
@@ -2585,6 +2694,14 @@ def rms_norm_sigmoid_gate(x: torch.Tensor, gate_logits: torch.Tensor, eps: float
 
 
 @torch.compiler.disable
+def rms_norm_sigmoid_gate_lora_a(
+    x: torch.Tensor, gate_logits: torch.Tensor, a_c: torch.Tensor, eps: float
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Fused weightless per-head RMSNorm + sigmoid gate + detached ``h = out @ a_c.t()`` for ``o_proj`` LoRA."""
+    return _RMSNormSigmoidGateWithLoRAA.apply(x, gate_logits, a_c, eps)
+
+
+@torch.compiler.disable
 def qk_rms_norm_rope_bthd(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -2745,3 +2862,9 @@ def warm_muse_spark_kernels(
         g = torch.zeros(1, 1, n_q_heads, head_dim, device=device, dtype=dtype, requires_grad=True)
         og_out = rms_norm_sigmoid_gate(q, g, eps)
         torch.autograd.grad(og_out, (q, g), torch.ones_like(og_out))
+        if dtype in (torch.bfloat16, torch.float16) and 16 <= head_dim <= 128 and (head_dim & (head_dim - 1)) == 0:
+            a_w = torch.zeros(32, n_q_heads * head_dim, device=device, dtype=dtype)
+            og_l, _ = rms_norm_sigmoid_gate_lora_a(q, g, a_w, eps)
+            torch.autograd.grad(og_l, (q, g), torch.ones_like(og_l))
+            with torch.no_grad():
+                rms_norm_sigmoid_gate_lora_a(q, g, a_w, eps)

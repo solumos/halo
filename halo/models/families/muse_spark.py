@@ -23,6 +23,7 @@ from halo.kernels.muse_spark import (
     rms_norm_residual_gate,
     rms_norm_residual_gate_centered_norm,
     rms_norm_sigmoid_gate,
+    rms_norm_sigmoid_gate_lora_a,
     warm_muse_spark_kernels,
 )
 from halo.log import warn_once
@@ -241,6 +242,7 @@ class _FusedSingleProjLoRA(torch.autograd.Function):
         a_w: torch.Tensor,
         b_w: torch.Tensor,
         scale: float,
+        precomputed_h: torch.Tensor | None = None,
     ) -> torch.Tensor:
         x_shape = x.shape
         x_2d = x.reshape(-1, x_shape[-1])
@@ -249,7 +251,7 @@ class _FusedSingleProjLoRA(torch.autograd.Function):
         x_lora = x_2d if x_2d.dtype == compute_dtype else x_2d.to(compute_dtype)
         a_c = a_w if a_w.dtype == compute_dtype else a_w.to(compute_dtype)
         b_c = b_w if b_w.dtype == compute_dtype else b_w.to(compute_dtype)
-        h = F.linear(x_lora, a_c)
+        h = precomputed_h if precomputed_h is not None else F.linear(x_lora, a_c)
         out = F.linear(x_2d, w_base, b_base)
         if b_c.dtype == out.dtype:
             out.addmm_(h, b_c.t(), beta=1.0, alpha=scale)
@@ -309,7 +311,7 @@ class _FusedSingleProjLoRA(torch.autograd.Function):
                         d_x.add_(torch.mm(dh, a_c).to(d_x.dtype))
             d_x = d_x.view(ctx.x_shape)
 
-        return d_x, None, None, d_a, d_b, None
+        return d_x, None, None, d_a, d_b, None, None
 
 
 def uses_muse_spark_kernels() -> bool:
@@ -546,6 +548,34 @@ def _project_single_lora(proj: nn.Module, x: torch.Tensor) -> torch.Tensor:
     return proj(x)
 
 
+def _project_o_norm_gate_lora(
+    o_proj: nn.Module, attn_output: torch.Tensor, gate_logits: torch.Tensor, eps: float, input_shape: tuple[int, ...]
+) -> torch.Tensor:
+    parts = _extract_fusable_lora_proj(o_proj)
+    if parts is not None and attn_output.dtype == parts[0].dtype:
+        base_w, base_b, a_w, b_w, scale = parts
+        head_dim = attn_output.shape[-1]
+        n_heads = attn_output.shape[-2]
+        rank = a_w.shape[0]
+        compute_dtype = _resolve_lora_dtype(attn_output, a_w.dtype)
+        if (
+            attn_output.is_cuda
+            and attn_output.dtype in (torch.bfloat16, torch.float16)
+            and compute_dtype == attn_output.dtype
+            and 16 <= head_dim <= 128
+            and (head_dim & (head_dim - 1)) == 0
+            and 1 <= rank <= 128
+            and n_heads * head_dim == a_w.shape[1]
+        ):
+            a_c = a_w if a_w.dtype == compute_dtype else a_w.to(compute_dtype)
+            gated, h_o = rms_norm_sigmoid_gate_lora_a(attn_output, gate_logits, a_c, eps)
+            return _FusedSingleProjLoRA.apply(gated.reshape(*input_shape, -1), base_w, base_b, a_w, b_w, scale, h_o)
+        gated = rms_norm_sigmoid_gate(attn_output, gate_logits, eps).reshape(*input_shape, -1)
+        return _FusedSingleProjLoRA.apply(gated, base_w, base_b, a_w, b_w, scale)
+    gated = rms_norm_sigmoid_gate(attn_output, gate_logits, eps).reshape(*input_shape, -1)
+    return o_proj(gated)
+
+
 def _can_fuse_attention(
     module: nn.Module,
     hidden_states: torch.Tensor,
@@ -780,8 +810,7 @@ def _attention_forward(
             **kwargs,
         )
 
-    attn_output = rms_norm_sigmoid_gate(attn_output, gate_logits, self.o_norm.eps).reshape(*input_shape, -1)
-    attn_output = _project_single_lora(self.o_proj, attn_output)
+    attn_output = _project_o_norm_gate_lora(self.o_proj, attn_output, gate_logits, self.o_norm.eps, input_shape)
     return attn_output, attn_weights
 
 

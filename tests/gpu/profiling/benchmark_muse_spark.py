@@ -308,6 +308,15 @@ def _bench_for_tokens(tokens: int, calls: int, modules: dict[str, nn.Module], dt
     )
     _report("attn_o_proj_lora [T,8192,r=32]", e_o, f_o, 62)
 
+    f_og_o = _time_fwd_bwd(
+        functools.partial(
+            muse_spark_family._project_o_norm_gate_lora, attn_lora.o_proj, q_raw, g_raw, 1e-5, (1, tokens)
+        ),
+        (q_raw, g_raw, *o_params),
+        calls,
+    )
+    _report("o_norm+gate+o_proj_lora [T,8192]", (e6[0] + e_o[0], e6[1]), f_og_o, 62)
+
     w_router = modules["router_w"]
     w_cat3 = modules["router_w_cat3"]
     e_rtr = _time_fwd_bwd(functools.partial(_eager_fp32_router, x_h, w_router), (x_h,), calls)
