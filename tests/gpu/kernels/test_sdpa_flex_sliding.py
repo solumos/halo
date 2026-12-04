@@ -609,8 +609,11 @@ def test_batched_shared_block_mask_launches_once_and_matches_sdpa():
     grad = torch.randn_like(q)
     bm = sdpa_flex_sliding._cached_sliding_block_mask(seq, window, q.device)
     calls = []
-    with patch.object(
-        sdpa_flex_sliding, "_compiled_flex_batched", _counting(sdpa_flex_sliding._compiled_flex_batched, calls)
+    with (
+        patch.object(sdpa_flex_sliding, "sliding_flash_attn_enabled", lambda: False),
+        patch.object(
+            sdpa_flex_sliding, "_compiled_flex_batched", _counting(sdpa_flex_sliding._compiled_flex_batched, calls)
+        ),
     ):
         out, _ = sdpa_flex_sliding.flex_sliding_attention(
             causal_attention(16, 8, 256, sliding_window=window), q, k, v, bm, scaling=1.0, sliding_window=window
@@ -642,6 +645,7 @@ def test_end_to_end_unpadded_model_uses_analytic_mask_and_batched_flex():
     warm_flex_sliding_kernels(model, dtype=torch.bfloat16)
     batched_calls = []
     with (
+        patch.object(sdpa_flex_sliding, "sliding_flash_attn_enabled", lambda: False),
         patch.object(torch._dynamo.config, "error_on_recompile", True),
         patch.object(
             sdpa_flex_sliding,
@@ -656,6 +660,40 @@ def test_end_to_end_unpadded_model_uses_analytic_mask_and_batched_flex():
             out = model(input_ids=ids, attention_mask=attn_mask, labels=ids, use_cache=False)
             out.loss.backward()
     assert len(batched_calls) == 2, f"expected 2 batched FlexAttention calls at seq=384, got {len(batched_calls)}"
+
+
+def test_pure_causal_sliding_uses_native_flash_and_matches_sdpa():
+    """Pure-causal sliding calls (``seq <= window`` unmasked on Hopper+Blackwell, and ``seq > window`` cached
+    analytic BlockMask on Hopper FA3) take ``_flash_sliding_attention`` and match SDPA on outputs and grads."""
+    torch.manual_seed(0)
+    window = 1024
+    for batch, seq in ((1, 1024), (2, 1024), (1, 2048)):
+        q = torch.randn(batch, 16, seq, 256, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+        k = torch.randn(batch, 8, seq, 256, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+        v = torch.randn(batch, 8, seq, 256, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+        grad = torch.randn(batch, seq, 16, 256, device="cuda", dtype=torch.bfloat16)
+        mask = None if seq <= window else sdpa_flex_sliding._cached_sliding_block_mask(seq, window, q.device)
+        calls = []
+        with patch.object(
+            sdpa_flex_sliding,
+            "_flash_sliding_attention",
+            _counting(sdpa_flex_sliding._flash_sliding_attention, calls),
+        ):
+            out, _ = sdpa_flex_sliding.flex_sliding_attention(
+                causal_attention(16, 8, 256, sliding_window=window), q, k, v, mask, scaling=1.0, sliding_window=window
+            )
+        out.backward(grad)
+        if seq <= window or sdpa_flex_sliding._hopper_fa3_func() is not None:
+            assert calls == [1], f"expected native flash sliding for B={batch} S={seq}, got {calls}"
+        dense = _sliding_mask([seq], window).expand(batch, 1, seq, seq)
+        q2, k2, v2 = (t.detach().clone().requires_grad_(True) for t in (q, k, v))
+        ref = torch.nn.functional.scaled_dot_product_attention(
+            q2, k2.repeat_interleave(2, 1), v2.repeat_interleave(2, 1), attn_mask=dense, scale=1.0
+        ).transpose(1, 2)
+        ref.backward(grad)
+        assert fro_rel_err(out, ref) < 2e-2, f"B={batch} S={seq}: output differs from SDPA"
+        for name, got, want in (("q", q.grad, q2.grad), ("k", k.grad, k2.grad), ("v", v.grad, v2.grad)):
+            assert fro_rel_err(got, want) < 2e-2, f"B={batch} S={seq}: {name} grad differs from SDPA"
 
 
 def test_a_warmed_gemma4_model_runs_without_compiling():
@@ -845,6 +883,11 @@ def run(ctx) -> dict:
         checks,
         "end_to_end_unpadded_model_uses_analytic_mask_and_batched_flex",
         test_end_to_end_unpadded_model_uses_analytic_mask_and_batched_flex,
+    )
+    record_check(
+        checks,
+        "pure_causal_sliding_uses_native_flash_and_matches_sdpa",
+        test_pure_causal_sliding_uses_native_flash_and_matches_sdpa,
     )
     record_check(
         checks, "a_warmed_gemma4_model_runs_without_compiling", test_a_warmed_gemma4_model_runs_without_compiling
