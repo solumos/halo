@@ -17,10 +17,11 @@ from halo.env import env_flag
 _RCP_LN2 = tl.constexpr(1.4426950408889634)
 _SUPPORTED_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 _MAX_HEAD_DIM = 256
-# Chunk materialized bias only above 768 MiB (16k/32k or batch=max), keeping >=1024 dKV CTAs per chunk.
-_FACTORIZED_BIAS_BUDGET_BYTES = 768 * 1024 * 1024
-# Split dKV across GQA heads only when base CTA count under-subscribes Hopper/Blackwell SMs (e.g. L=1024).
-_DKV_SPLIT_THRESHOLD_CTAS = 256
+# Chunk materialized bias above 512 MiB (8k/16k/32k and multi-batch 4k), holding one 384 MiB buffer overwritten
+# in place by dbias while keeping >=512 dKV CTAs per chunk on Hopper/Blackwell.
+_FACTORIZED_BIAS_BUDGET_BYTES = 512 * 1024 * 1024
+# Split dKV across GQA heads when base CTA count under-subscribes Hopper/Blackwell SMs.
+_DKV_SPLIT_THRESHOLD_CTAS = 384
 _DKV_TARGET_CTAS = 768
 
 
@@ -180,6 +181,15 @@ def resolve_kv_q_end(first: torch.Tensor, block_n: int) -> torch.Tensor:
         .to(torch.int32)
         .contiguous()
     )
+
+
+def _alloc_grad_matching_sinks(sinks_3d: torch.Tensor) -> torch.Tensor:
+    """Match ``[B, L, H].transpose(1, 2)`` when ``sinks_3d`` carries that layout so ``sink_proj`` backward avoids a
+    transpose copy."""
+    batch, heads, seq_len = sinks_3d.shape
+    if heads > 1 and seq_len > 1 and sinks_3d.stride(1) == 1 and sinks_3d.stride(2) == heads:
+        return torch.empty((batch, seq_len, heads), device=sinks_3d.device, dtype=sinks_3d.dtype).transpose(1, 2)
+    return torch.empty((batch, heads, seq_len), device=sinks_3d.device, dtype=sinks_3d.dtype)
 
 
 def _alloc_grad_matching_layout(tensor: torch.Tensor) -> torch.Tensor:
@@ -369,6 +379,9 @@ def _inkling2_attn_fwd_kernel(
         "stride_sb",
         "stride_sh",
         "stride_sq",
+        "stride_dsb",
+        "stride_dsh",
+        "stride_dsq",
         "stride_lb",
         "stride_db_s",
     ]
@@ -392,6 +405,9 @@ def _inkling2_attn_bwd_preprocess_kernel(
     stride_sb,
     stride_sh,
     stride_sq,
+    stride_dsb,
+    stride_dsh,
+    stride_dsq,
     stride_lb,
     stride_db_s,
     COMPUTE_DSINK: tl.constexpr,
@@ -428,7 +444,8 @@ def _inkling2_attn_bwd_preprocess_kernel(
         sink_ptrs = sinks_ptr + b * stride_sb + h * stride_sh + offs_m.to(tl.int64) * stride_sq
         sink_log2 = tl.load(sink_ptrs, mask=q_in, other=0.0).to(tl.float32) * _RCP_LN2
         dsink = -tl.math.exp2(sink_log2 - lse_log2) * delta
-        tl.store(dsink_ptr + lse_off, dsink.to(dsink_ptr.dtype.element_ty), mask=q_in)
+        dsink_ptrs = dsink_ptr + b * stride_dsb + h * stride_dsh + offs_m.to(tl.int64) * stride_dsq
+        tl.store(dsink_ptrs, dsink.to(dsink_ptr.dtype.element_ty), mask=q_in)
 
 
 @triton.jit(
@@ -924,13 +941,14 @@ def _launch_bwd_preprocess_chunk(
     batch, seq_len, heads, head_dim = out.shape
     dq_bm, _, dq_warps, _ = _resolve_bwd_dq_config(out.dtype, head_dim_padded)
     grid_q = (batch * heads, triton.cdiv(seq_len, dq_bm))
+    ds_buf = grad_sinks if grad_sinks is not None else sinks_3d
     _inkling2_attn_bwd_preprocess_kernel[grid_q](
         out,
         grad_out,
         lse_log2,
         sinks_3d,
         delta,
-        grad_sinks if grad_sinks is not None else sinks_3d,
+        ds_buf,
         heads,
         seq_len,
         head_dim,
@@ -943,6 +961,9 @@ def _launch_bwd_preprocess_chunk(
         sinks_3d.stride(0),
         sinks_3d.stride(1),
         sinks_3d.stride(2),
+        ds_buf.stride(0),
+        ds_buf.stride(1),
+        ds_buf.stride(2),
         lse_log2.stride(0),
         delta.stride(0),
         COMPUTE_DSINK=grad_sinks is not None,
@@ -1218,7 +1239,6 @@ class _FusedInkling2Attention(torch.autograd.Function):
             )
 
         ctx.save_for_backward(query, key, value, position_bias, sinks_3d, out, lse_log2, first, kv_q_end, valid)
-        ctx.sinks_shape = sinks.shape
         ctx.scaling = float(scaling)
         ctx.meta = (head_dim_padded, even_d, input_precision)
         return out
@@ -1250,9 +1270,7 @@ class _FusedInkling2Attention(torch.autograd.Function):
             if need_dbias
             else None
         )
-        grad_sinks = (
-            torch.empty((batch, heads, seq_len), device=sinks_3d.device, dtype=sinks_3d.dtype) if need_dsink else None
-        )
+        grad_sinks = _alloc_grad_matching_sinks(sinks_3d) if need_dsink else None
 
         if batch > 0 and seq_len > 0:
             delta = torch.empty((batch, heads, seq_len), device=query.device, dtype=torch.float32)
@@ -1300,7 +1318,7 @@ class _FusedInkling2Attention(torch.autograd.Function):
             grad_k,
             grad_v,
             grad_bias,
-            None if grad_sinks is None else grad_sinks.reshape(ctx.sinks_shape),
+            None if grad_sinks is None else grad_sinks.unsqueeze(-1),
             None,
             None,
             None,
@@ -1393,7 +1411,6 @@ class _FusedInkling2AttentionFactorized(torch.autograd.Function):
         ctx.save_for_backward(
             query, key, value, relative_states, proj, sinks_3d, out, lse_log2, first, kv_q_end, valid
         )
-        ctx.sinks_shape = sinks.shape
         ctx.scaling = float(scaling)
         ctx.meta = (head_dim_padded, even_d, input_precision)
         return out
@@ -1429,28 +1446,19 @@ class _FusedInkling2AttentionFactorized(torch.autograd.Function):
             else None
         )
         grad_proj_f32 = torch.zeros(proj.shape, device=proj.device, dtype=torch.float32) if need_dproj else None
-        grad_sinks = (
-            torch.empty((batch, heads, seq_len), device=sinks_3d.device, dtype=sinks_3d.dtype) if need_dsink else None
-        )
+        grad_sinks = _alloc_grad_matching_sinks(sinks_3d) if need_dsink else None
 
         if batch > 0 and seq_len > 0:
             b_chunk, kv_chunk = _resolve_factorized_chunks(
                 batch, kv_heads, group_size, seq_len, extent, relative_states.element_size()
             )
             max_h_chunk = kv_chunk * group_size
+            # One shared buffer holds materialized bias for bwd_dkv, then is overwritten in place with dbias by bwd_dq
+            # (race-free: each CTA owns disjoint (b, h, q) rows and monotonically decreasing distance slices).
             bias_buf = torch.empty(
                 (b_chunk * max_h_chunk * seq_len, extent),
                 device=relative_states.device,
                 dtype=relative_states.dtype,
-            )
-            dbias_buf = (
-                torch.empty(
-                    (b_chunk * max_h_chunk * seq_len, extent),
-                    device=relative_states.device,
-                    dtype=relative_states.dtype,
-                )
-                if need_dbias
-                else None
             )
             delta_buf = torch.empty((b_chunk * max_h_chunk * seq_len,), device=query.device, dtype=torch.float32)
             proj_t = proj.t().contiguous() if need_dr else None
@@ -1484,12 +1492,27 @@ class _FusedInkling2AttentionFactorized(torch.autograd.Function):
                     _launch_bwd_preprocess_chunk(
                         out_c, go_c, lse_c, sinks_c, delta_c, gsinks_c, head_dim_padded, even_d
                     )
-                    if need_dq or need_dbias:
-                        dbias_c = (
-                            dbias_buf[: b_len * h_len * seq_len].view(b_len, h_len, seq_len, extent)
-                            if dbias_buf is not None
-                            else None
+                    if need_dk or need_dv:
+                        _launch_bwd_dkv_chunk(
+                            q_c,
+                            k_c,
+                            v_c,
+                            bias_c,
+                            go_c,
+                            lse_c,
+                            delta_c,
+                            first_b,
+                            valid_b,
+                            kv_q_end_b,
+                            None if grad_k is None else grad_k[b0:b1, kv0:kv1],
+                            None if grad_v is None else grad_v[b0:b1, kv0:kv1],
+                            scaling,
+                            head_dim_padded,
+                            even_d,
+                            input_precision,
                         )
+                    if need_dq or need_dbias:
+                        dbias_c = bias_c if need_dbias else None
                         _launch_bwd_dq_chunk(
                             q_c,
                             k_c,
@@ -1518,26 +1541,6 @@ class _FusedInkling2AttentionFactorized(torch.autograd.Function):
                                 dbias_c.reshape(-1, extent).float(),
                             )
 
-                    if need_dk or need_dv:
-                        _launch_bwd_dkv_chunk(
-                            q_c,
-                            k_c,
-                            v_c,
-                            bias_c,
-                            go_c,
-                            lse_c,
-                            delta_c,
-                            first_b,
-                            valid_b,
-                            kv_q_end_b,
-                            None if grad_k is None else grad_k[b0:b1, kv0:kv1],
-                            None if grad_v is None else grad_v[b0:b1, kv0:kv1],
-                            scaling,
-                            head_dim_padded,
-                            even_d,
-                            input_precision,
-                        )
-
         grad_proj = None if grad_proj_f32 is None else grad_proj_f32.to(proj.dtype)
         return (
             grad_q,
@@ -1545,7 +1548,7 @@ class _FusedInkling2AttentionFactorized(torch.autograd.Function):
             grad_v,
             grad_rel,
             grad_proj,
-            None if grad_sinks is None else grad_sinks.reshape(ctx.sinks_shape),
+            None if grad_sinks is None else grad_sinks.unsqueeze(-1),
             None,
             None,
             None,

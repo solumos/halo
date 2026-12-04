@@ -25,7 +25,8 @@ _E8M0_NAN = tl.constexpr(E8M0_NAN)
 _dummy_offs_by_device: dict[int, torch.Tensor] = {}
 
 
-def _dummy_offs(device: torch.device) -> torch.Tensor:
+def ensure_dequant_dummy_offs(device: torch.device) -> torch.Tensor:
+    """Return (allocating once on the caller's stream) the 1-element dummy ``offs`` tensor for ``device``."""
     dev = device.index if device.index is not None else torch.cuda.current_device()
     buf = _dummy_offs_by_device.get(dev)
     if buf is None:
@@ -170,6 +171,7 @@ def dequantize_bank_triton(
     quant_format: str,
     *,
     offs: torch.Tensor | None = None,
+    out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """bf16 ``[E, N, K]`` of a bank's contiguous CUDA ``data`` (``[E, N, K/2]`` nibbles or ``[E, N, K]`` e4m3) and
     ``scales`` (one per block along ``K``); NVFP4 takes its per-expert ``global_scale`` ``[E]``. When int32 cumulative
@@ -185,14 +187,26 @@ def dequantize_bank_triton(
         )
     if quant_format == "nvfp4" and global_scale is None:
         raise ValueError("nvfp4 fused dequant requires a per-expert global_scale tensor")
-    out = torch.empty((num_experts, rows_per_expert, in_features), dtype=torch.bfloat16, device=data.device)
+    expected_shape = (num_experts, rows_per_expert, in_features)
+    if out is None:
+        out = torch.empty(expected_shape, dtype=torch.bfloat16, device=data.device)
+    elif (
+        tuple(out.shape) != expected_shape
+        or out.dtype != torch.bfloat16
+        or out.device != data.device
+        or not out.is_contiguous()
+    ):
+        raise ValueError(
+            f"dequantize_bank_triton out buffer must be contiguous bf16 {expected_shape} on {data.device}, got "
+            f"{tuple(out.shape)} {out.dtype} on {out.device}"
+        )
     if out.numel() == 0:
         return out
     use_offs = offs is not None and offs.is_cuda and offs.numel() == num_experts
     if use_offs:
         offs_arg = offs if (offs.dtype == torch.int32 and offs.is_contiguous()) else offs.to(torch.int32).contiguous()
     else:
-        offs_arg = _dummy_offs(data.device)
+        offs_arg = ensure_dequant_dummy_offs(data.device)
     has_offs = 1 if use_offs else 0
     data_c = data if data.is_contiguous() else data.contiguous()
     scales_c = scales if scales.is_contiguous() else scales.contiguous()

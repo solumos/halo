@@ -200,10 +200,11 @@ def test_triton_kv_q_end_bounds_every_reachable_query(case, block_n):
 
 
 def test_should_factorize_relative_bias_threshold():
-    # 8192 tokens x 48 heads x 1024 extent x bf16 = 768 MiB stays dense; 16384 or B=2@8192 factorizes.
-    assert not should_factorize_relative_bias(1, 48, 8192, 1024, 2)
+    # 4096 tokens x 48 heads x 1024 extent x bf16 = 384 MiB stays dense; 8192 (768 MiB), 16384, and B=2@4096 factorize.
+    assert not should_factorize_relative_bias(1, 48, 4096, 1024, 2)
+    assert should_factorize_relative_bias(1, 48, 8192, 1024, 2)
     assert should_factorize_relative_bias(1, 48, 16384, 1024, 2)
-    assert should_factorize_relative_bias(2, 48, 8192, 1024, 2)
+    assert should_factorize_relative_bias(2, 48, 4096, 1024, 2)
 
 
 def test_triton_attention_schedule_caches_and_guard_rejects_cpu(monkeypatch):

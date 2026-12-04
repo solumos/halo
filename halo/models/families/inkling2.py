@@ -24,10 +24,9 @@ from halo.kernels.inkling2_conv import (
     supports_fused_short_conv,
 )
 from halo.kernels.inkling2_glu import (
+    SoftcappedSwiGLUCombine,
     fused_sigmoid_gate_mul,
-    fused_softcapped_swiglu,
     supports_fused_sigmoid_gate_mul,
-    supports_fused_softcapped_swiglu,
 )
 from halo.kernels.inkling2_norm import (
     fused_l2_clip,
@@ -41,6 +40,7 @@ from halo.kernels.inkling2_residual import (
     fused_tanh_gate_blend,
     supports_fused_attention_residual,
 )
+from halo.kernels.lowp.frozen_bank import clear_prefetched_frozen_bank, prefetch_frozen_bank
 from halo.kernels.rms_norm import fused_rms_norm, supports_fused_rms_norm
 from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX
 from halo.models.gradient_checkpointing import patch_layer_forward
@@ -318,6 +318,18 @@ def _apply_post_conv_residual(
     return (add_residual.float() + out.float()).to(out_dtype)
 
 
+def _maybe_prefetch_mlp_frozen_bank(mlp: nn.Module, dtype: torch.dtype, n_tokens: int) -> bool:
+    """Overlap frozen ``gate_up_proj`` dequantization on a side stream with ``post_attention_layernorm`` + router +
+    DeepEP dispatch + permute when the EP layer runs grouped GEMM."""
+    if (
+        not getattr(mlp, "has_frozen_banks", False)
+        or not getattr(mlp, "_use_grouped_mm", False)
+        or not hasattr(mlp, "build_frozen_bank")
+    ):
+        return False
+    return prefetch_frozen_bank(mlp.build_frozen_bank("gate_up_proj"), dtype, n_tokens=n_tokens)
+
+
 def _decoder_layer_blocks_forward(
     self, hidden_states: torch.Tensor, blocks: tuple[torch.Tensor, ...], kwargs: dict
 ) -> torch.Tensor:
@@ -377,7 +389,12 @@ def _decoder_layer_blocks_forward(
             extra=extra,
         )
     hidden_states = self.mlp_input(blocks, hidden_states)[0]
-    hidden_states = self.mlp(_apply_rms_norm_cast(self.post_attention_layernorm, hidden_states, dtype))
+    prefetched = _maybe_prefetch_mlp_frozen_bank(self.mlp, dtype, hidden_states.shape[0] * hidden_states.shape[1])
+    try:
+        hidden_states = self.mlp(_apply_rms_norm_cast(self.post_attention_layernorm, hidden_states, dtype))
+    finally:
+        if prefetched:
+            clear_prefetched_frozen_bank(hidden_states.device)
     return _apply_post_conv_residual(
         self.post_mlp_convolution, hidden_states, residual, dtype, cache=cache, conv_mask=conv_mask, extra=extra
     )
@@ -659,15 +676,40 @@ def _dynamic_short_convolution_forward(upstream):
     return forward
 
 
-def _softcapped_swiglu_forward(upstream):
-    """Fused Triton softcapped SwiGLU on CUDA (reading strided ``gate_up.chunk(2)`` in place), eager otherwise."""
+class _SoftcappedSwiGLUForward:
+    """Descriptor binding ``Inkling2SoftcappedSwiGLU.forward`` to a :class:`SoftcappedSwiGLUCombine` so EP's
+    ``_adopt_expert_compute`` latches packed SwiGLU automatically while preserving class-level signature inspection."""
 
-    def forward(self, gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
-        if supports_fused_softcapped_swiglu(gate, up):
-            return fused_softcapped_swiglu(gate, up, self.gate_softcap.softcap, self.up_softcap.softcap)
-        return upstream(self, gate, up)
+    def __init__(self, upstream):
+        self._upstream = upstream
+        self.__name__ = "forward"
 
-    return forward
+    def __call__(_desc, self, gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
+        return _desc.__get__(self)(gate, up)
+
+    def __get__(self, instance, owner=None):
+        if instance is None:
+            return self
+        gate_cap = getattr(instance, "gate_softcap", None)
+        up_cap = getattr(instance, "up_softcap", None)
+        gate_val = getattr(gate_cap, "softcap", None)
+        up_val = getattr(up_cap, "softcap", None)
+        if (
+            gate_cap is not None
+            and up_cap is not None
+            and not _has_module_hooks(gate_cap)
+            and not _has_module_hooks(up_cap)
+            and isinstance(gate_val, (int, float))
+            and isinstance(up_val, (int, float))
+            and gate_val > 0.0
+            and up_val > 0.0
+        ):
+            return SoftcappedSwiGLUCombine(
+                activation=-1,
+                gate_softcap=float(gate_val),
+                up_softcap=float(up_val),
+            )
+        return functools.partial(self._upstream, instance)
 
 
 def _gated_output_projection_forward(upstream):
@@ -806,7 +848,7 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
     patch_layer_forward(
         cls("DynamicShortConvolution"), _dynamic_short_convolution_forward(upstream["dynamic_short_convolution"])
     )
-    patch_layer_forward(cls("SoftcappedSwiGLU"), _softcapped_swiglu_forward(upstream["softcapped_swiglu"]))
+    patch_layer_forward(cls("SoftcappedSwiGLU"), _SoftcappedSwiGLUForward(upstream["softcapped_swiglu"]))
     patch_layer_forward(
         cls("GatedOutputProjection"), _gated_output_projection_forward(upstream["gated_output_projection"])
     )

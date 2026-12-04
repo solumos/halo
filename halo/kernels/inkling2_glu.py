@@ -2,7 +2,10 @@
 inputs with zero copy) and ``Inkling2GatedOutputProjection`` sigmoid gate multiplication, each computing in fp32
 and saving only the input-dtype tensors for backward."""
 
+from __future__ import annotations
+
 import math
+from dataclasses import dataclass
 
 import torch
 import triton
@@ -10,7 +13,7 @@ import triton.language as tl
 from torch.autograd.function import once_differentiable
 from triton.language.extra.libdevice import tanh
 
-from halo.kernels.fused_glu import fused_glu_enabled
+from halo.kernels.fused_glu import GluCombine, fused_glu_enabled
 
 _SUPPORTED_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 _SIGMOID_BLOCK = 2048
@@ -395,6 +398,59 @@ def fused_packed_softcapped_swiglu(gate_up: torch.Tensor, gate_softcap: float, u
     return _FusedPackedSoftcappedSwiGLU.apply(gate_up, float(gate_softcap), float(up_softcap))
 
 
+def softcapped_swiglu_eager(
+    gate: torch.Tensor, up: torch.Tensor, gate_softcap: float, up_softcap: float
+) -> torch.Tensor:
+    """Reference fp32 (or fp64 when inputs are fp64) softcapped SwiGLU cast back to ``gate.dtype``."""
+    input_dtype = gate.dtype
+    compute_dtype = torch.float64 if input_dtype == torch.float64 else torch.float32
+    g, u = gate.to(compute_dtype), up.to(compute_dtype)
+    return (
+        torch.tanh(g / gate_softcap) * gate_softcap * torch.sigmoid(g) * (torch.tanh(u / up_softcap) * up_softcap)
+    ).to(input_dtype)
+
+
+@dataclass(frozen=True)
+class SoftcappedSwiGLUCombine(GluCombine):
+    """``GluCombine`` specialization for Inkling 2's softcapped SwiGLU so EP's ``_glu_combine_packed`` reads packed
+    ``[gate | up]`` in place and emits a single-buffer backward gradient without ``chunk(2)`` copies."""
+
+    gate_softcap: float = 0.0
+    up_softcap: float = 0.0
+
+    def __post_init__(self) -> None:
+        if self.gate_softcap <= 0.0 or self.up_softcap <= 0.0:
+            raise ValueError(
+                f"SoftcappedSwiGLUCombine requires positive gate_softcap and up_softcap, got "
+                f"({self.gate_softcap}, {self.up_softcap})"
+            )
+
+    @property
+    def name(self) -> str:
+        return "softcapped_swiglu"
+
+    def _eager(self, gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
+        return softcapped_swiglu_eager(gate, up, self.gate_softcap, self.up_softcap)
+
+    def __call__(self, gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
+        if supports_fused_softcapped_swiglu(gate, up):
+            return fused_softcapped_swiglu(gate, up, self.gate_softcap, self.up_softcap)
+        return self._eager(gate, up)
+
+    def packed(self, gate_up: torch.Tensor) -> torch.Tensor:
+        if (
+            fused_glu_enabled()
+            and gate_up.device.type == "cuda"
+            and gate_up.dtype in _SUPPORTED_DTYPES
+            and gate_up.ndim >= 2
+            and gate_up.shape[-1] > 0
+            and gate_up.shape[-1] % 2 == 0
+        ):
+            return fused_packed_softcapped_swiglu(gate_up, self.gate_softcap, self.up_softcap)
+        gate, up = gate_up.chunk(2, dim=-1)
+        return self(gate, up)
+
+
 def supports_fused_sigmoid_gate_mul(attn_output: torch.Tensor, gate_logits: torch.Tensor) -> bool:
     """Whether :func:`fused_sigmoid_gate_mul` takes ``(attn_output, gate_logits)``."""
     return (
@@ -421,6 +477,8 @@ def warm_inkling2_glu_kernels(device: torch.device, dtype: torch.dtype) -> None:
                 gu = torch.zeros((2, 2 * cols), device=device, dtype=dtype, requires_grad=True)
                 g, u = gu.chunk(2, dim=-1)
                 torch.autograd.grad(fused_softcapped_swiglu(g, u, 4.0, 25.0).sum(), gu)
+                gu_p = torch.zeros((2, 2 * cols), device=device, dtype=dtype, requires_grad=True)
+                torch.autograd.grad(fused_packed_softcapped_swiglu(gu_p, 4.0, 25.0).sum(), gu_p)
         a = torch.zeros((2, 16), device=device, dtype=dtype, requires_grad=True)
         gl = torch.zeros((2, 16), device=device, dtype=dtype, requires_grad=True)
         torch.autograd.grad(fused_sigmoid_gate_mul(a, gl).sum(), (a, gl))
