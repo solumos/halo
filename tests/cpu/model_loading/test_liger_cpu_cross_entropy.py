@@ -119,5 +119,56 @@ def test_select_active_rows_thresholds_and_sync_debug_guard(monkeypatch):
     assert cross_entropy._select_active_rows(fake_cuda, ignore) == (None, None)
 
 
+def test_lce_forward_hoists_active_row_compaction_before_model_forward(monkeypatch):
+    """``lce_forward`` computes ``shift_labels`` and active row indices before ``self.model(...)`` runs."""
+    order = []
+
+    class _FakeModel:
+        def __init__(self):
+            self.training = True
+            self.config = type("Cfg", (), {"model_type": "mistral4", "final_logit_softcapping": None})()
+            self.lm_head = torch.nn.Linear(8, 16, bias=False)
+
+        def model(self, **kwargs):
+            order.append("model")
+            hidden = torch.randn(1, 512, 8)
+            return type(
+                "Out",
+                (),
+                {
+                    "last_hidden_state": hidden,
+                    "past_key_values": None,
+                    "hidden_states": None,
+                    "attentions": None,
+                    "router_logits": None,
+                },
+            )()
+
+    def fake_select(target, ignore_index):
+        order.append("select_active_rows")
+        return torch.arange(256, dtype=torch.long), 256
+
+    seen_precomputed = []
+
+    def fake_lce_loss(*args, **kwargs):
+        order.append("loss")
+        seen_precomputed.append(kwargs.get("_precomputed_active"))
+        return torch.tensor(1.0)
+
+    monkeypatch.setattr(
+        cross_entropy, "_resolve_fused_scoring", lambda model, skip, has_labels: (True, cross_entropy.HeadTransform())
+    )
+    monkeypatch.setattr(cross_entropy, "_select_active_rows", fake_select)
+    monkeypatch.setattr(cross_entropy, "LigerForCausalLMLoss", fake_lce_loss)
+    monkeypatch.setattr(cross_entropy, "resolve_cache_name", lambda fn: "past_key_values")
+    lce_fwd = cross_entropy.build_lce_forward()
+    m = _FakeModel()
+    labels = torch.arange(512, dtype=torch.long).unsqueeze(0).as_subclass(_FakeCudaTensor)
+    lce_fwd(m, labels=labels, skip_logits=True)
+    assert order == ["select_active_rows", "model", "loss"], order
+    assert seen_precomputed[0][1:] == (256, 512)
+
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

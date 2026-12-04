@@ -32,6 +32,9 @@ logger = logging.getLogger(__name__)
 
 _SUPPORTED_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 _DIRECT_FLASH_IMPLS = frozenset({"flash_attention_4", "flash_attention_3", "flash_attention_2"})
+_INERT_DIRECT_FLASH_KWARGS = frozenset({"use_cache", "cache_position", "output_attentions"})
+_SINGLE_DOC_VARLEN_KWARGS = frozenset({"cu_seq_lens_q", "cu_seq_lens_k", "max_length_q", "max_length_k"})
+_ALLOWED_DIRECT_FLASH_KWARGS = _INERT_DIRECT_FLASH_KWARGS | _SINGLE_DOC_VARLEN_KWARGS
 _FORWARD_ATTR = "_halo_mistral4_mla_kernels"
 _DECODER_FORWARD_ATTR = "_halo_mistral4_residual_rms_norm"
 _EXPECTED_FALLBACK = "off CUDA, empty input, or active KV cache"
@@ -105,6 +108,38 @@ def _has_no_hooks(module: nn.Module) -> bool:
     )
 
 
+@functools.cache
+def _direct_flash_backend(impl: str):
+    """Cache the resolved FlashAttention callable and its supported keyword flags per implementation name."""
+    (flash_fn, *_), (process_fn, _) = flash_utils.lazy_import_flash_attention(impl)
+    supports = getattr(process_fn, "keywords", None)
+    supports = supports.get("supports_mapping") if isinstance(supports, dict) else None
+    if not isinstance(supports, dict):
+        return None
+    return flash_fn, bool(supports.get("dropout_p")), bool(supports.get("deterministic"))
+
+
+def _is_single_dense_varlen(kwargs: dict, batch_size: int, seq_length: int) -> bool:
+    """True when ``kwargs`` carries Halo's single-row ``[0, seq_length]`` varlen markers for an unpacked B=1 batch."""
+    cu_q = kwargs.get("cu_seq_lens_q")
+    cu_k = kwargs.get("cu_seq_lens_k")
+    max_q = kwargs.get("max_length_q")
+    max_k = kwargs.get("max_length_k")
+    return (
+        batch_size == 1
+        and isinstance(cu_q, torch.Tensor)
+        and isinstance(cu_k, torch.Tensor)
+        and cu_q.ndim == 1
+        and cu_q.numel() == 2
+        and cu_k.ndim == 1
+        and cu_k.numel() == 2
+        and isinstance(max_q, int)
+        and isinstance(max_k, int)
+        and max_q == seq_length
+        and max_k == seq_length
+    )
+
+
 def _resolve_direct_flash(
     module: nn.Module,
     attention_mask: torch.Tensor | None,
@@ -118,31 +153,40 @@ def _resolve_direct_flash(
     transformers' per-layer wrapper chain, or ``None`` when any fallback condition holds."""
     if (
         attention_mask is not None
-        or kwargs
         or (module.training and module.attention_dropout != 0.0)
         or module.qk_head_dim != module.v_head_dim
         or query_dtype not in (torch.bfloat16, torch.float16)
     ):
         return None
+    has_varlen_keys = False
+    if kwargs:
+        if kwargs.get("output_attentions"):
+            return None
+        for key in kwargs:
+            if key not in _ALLOWED_DIRECT_FLASH_KWARGS:
+                return None
+            if key in _SINGLE_DOC_VARLEN_KWARGS:
+                has_varlen_keys = True
+        if has_varlen_keys and not _is_single_dense_varlen(kwargs, batch_size, seq_length):
+            return None
     impl = module.config._attn_implementation
     if impl not in _DIRECT_FLASH_IMPLS:
         return None
     if mistral4_modeling.ALL_ATTENTION_FUNCTIONS.get_interface(impl, None) is not flash_attention_forward:
         return None
-    if flash_utils._is_packed_sequence(position_ids, batch_size):
+    if not has_varlen_keys and flash_utils._is_packed_sequence(position_ids, batch_size):
         return None
-    (flash_fn, *_), (process_fn, _) = flash_utils.lazy_import_flash_attention(impl)
-    supports = getattr(process_fn, "keywords", None)
-    supports = supports.get("supports_mapping") if isinstance(supports, dict) else None
-    if not isinstance(supports, dict):
+    backend = _direct_flash_backend(impl)
+    if backend is None:
         return None
+    flash_fn, supports_dropout, supports_deterministic = backend
     call_kwargs: dict = {
         "causal": module.is_causal and seq_length > 1,
         "softmax_scale": module.scaling,
     }
-    if supports.get("dropout_p"):
+    if supports_dropout:
         call_kwargs["dropout_p"] = 0.0
-    if supports.get("deterministic"):
+    if supports_deterministic:
         call_kwargs["deterministic"] = flash_attention_deterministic()
     return flash_fn, call_kwargs
 
@@ -193,11 +237,12 @@ def _build_forward(original):
             self, attention_mask, position_ids, batch_size, seq_length, q_states.dtype, kwargs
         )
         # Plain nn.Linear backward never saves its output, so in-place Q rotary skips q_nope when scale == 1.0.
+        # Under no_grad (gradient checkpointing Pass 1), non-grad tensors are leaves and safe to overwrite in place.
         in_place_q = (
             type(q_proj_mod) is nn.Linear
             and _has_no_hooks(q_proj_mod)
             and q_states.is_contiguous()
-            and not q_states.is_leaf
+            and not (q_states.requires_grad and q_states.is_leaf)
         )
         # Direct dense FlashAttention reads 16B-aligned strided V views natively without copying V.
         zero_copy_v = (

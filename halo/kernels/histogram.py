@@ -16,7 +16,7 @@ _TRITON_INDEX_DTYPES = (torch.int16, torch.int32, torch.int64)
 _TRITON_MASK_DTYPES = (torch.bool, torch.uint8, torch.int8, torch.int16, torch.int32, torch.int64)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["n_elements"])
 def _privatized_histogram_kernel(
     idx_ptr,
     out_ptr,
@@ -37,7 +37,7 @@ def _privatized_histogram_kernel(
     tl.atomic_add(out_ptr + bins, counts.to(OUT_DTYPE), mask=bins < size)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["n_elements"])
 def _scatter_histogram_kernel(
     idx_ptr,
     weights_ptr,
@@ -59,7 +59,7 @@ def _scatter_histogram_kernel(
     tl.atomic_add(out_ptr + idx, vals, mask=mask)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["n_elements", "num_tokens"])
 def _privatized_repeated_masked_histogram_kernel(
     idx_ptr,
     mask_ptr,
@@ -84,7 +84,7 @@ def _privatized_repeated_masked_histogram_kernel(
     tl.atomic_add(out_ptr + bins, counts.to(OUT_DTYPE), mask=bins < size)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["n_elements", "num_tokens"])
 def _scatter_repeated_masked_histogram_kernel(
     idx_ptr,
     mask_ptr,

@@ -130,7 +130,59 @@ def _scale_flat_kernel(
         offs = start + tl.arange(0, BLOCK_SIZE)
         mask = offs < end
         val = tl.load(x_ptr + offs, mask=mask, eviction_policy="evict_first")
-        tl.store(x_ptr + offs, (val.to(tl.float32) * scale).to(val.dtype), mask=mask, eviction_policy="evict_first")
+        tl.store(x_ptr + offs, (val.to(tl.float32) * scale).to(val.dtype), mask=mask)
+
+
+@triton.jit
+def _scale_scatter_rows_kernel(
+    src_ptr,
+    src_stride,
+    dst_ptr,
+    dst_stride,
+    idx_ptr,
+    scale_ptr,
+    n_cols,
+    COLS_PER_CTA: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+):
+    """Read compacted active rows, scale by a 0-D fp32 scalar, and scatter into a zeroed full ``grad_input``."""
+    row = tl.program_id(0).to(tl.int64)
+    dst_row = tl.load(idx_ptr + row).to(tl.int64)
+    scale = tl.load(scale_ptr).to(tl.float32)
+    col_start = tl.program_id(1).to(tl.int64) * COLS_PER_CTA
+    col_end = tl.minimum(col_start + COLS_PER_CTA, n_cols)
+    src_row_ptr = src_ptr + row * src_stride
+    dst_row_ptr = dst_ptr + dst_row * dst_stride
+    for start in range(col_start, col_end, BLOCK_SIZE):
+        cols = start + tl.arange(0, BLOCK_SIZE)
+        mask = cols < col_end
+        val = tl.load(src_row_ptr + cols, mask=mask, eviction_policy="evict_first")
+        tl.store(dst_row_ptr + cols, (val.to(tl.float32) * scale).to(val.dtype), mask=mask)
+
+
+def _scale_and_scatter_rows(
+    src: torch.Tensor, active_idx: torch.Tensor, scale: torch.Tensor, n_rows: int
+) -> torch.Tensor:
+    n_active, n_cols = src.shape
+    full = torch.zeros((n_rows, n_cols), dtype=src.dtype, device=src.device)
+    if n_active == 0 or n_cols == 0:
+        return full
+    block_size = min(_SCALE_BLOCK_SIZE, triton.next_power_of_2(n_cols))
+    cols_per_cta = _SCALE_COLS_PER_CTA if n_cols > _SCALE_BLOCK_SIZE else block_size
+    n_col_ctas = triton.cdiv(n_cols, cols_per_cta)
+    _scale_scatter_rows_kernel[(n_active, n_col_ctas)](
+        src,
+        src.stride(-2),
+        full,
+        full.stride(-2),
+        active_idx,
+        scale,
+        n_cols,
+        COLS_PER_CTA=cols_per_cta,
+        BLOCK_SIZE=block_size,
+        num_warps=_mul_num_warps(block_size),
+    )
+    return full
 
 
 def _scale_rows_skip_ignored(
@@ -317,43 +369,69 @@ def _softcap_scale_ce_kernel(
     logit_scale,
     inv_softcap,
     HAS_SOFTCAP: tl.constexpr,
+    HAS_LOGIT_SCALE: tl.constexpr,
+    NO_IGNORE: tl.constexpr,
+    EVEN_COLS: tl.constexpr,
     RETURN_TOKEN_ACCURACY: tl.constexpr,
     RETURN_PREDICTED_TOKENS: tl.constexpr,
     HAS_GRADIENTS: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
-    """Spill-free online-softmax cross-entropy kernel with fused ``logit_scale`` and ``softcap`` (``c * tanh(x * s / c)``).
-    Omits the outer ``logit_scale`` factor from written ``d_logits`` so the caller folds it once into the backward
-    0-D scalar ``scale`` (preserving bf16 precision and eliminating ``[N, H]`` pre-GEMM/post-GEMM scale kernels)."""
+    """Spill-free online-softmax cross-entropy kernel for both plain and softcapped/scaled logits
+    (``c * tanh(x * s / c)``). Omits the outer ``logit_scale`` factor from written ``d_logits`` so the caller folds it
+    once into the backward 0-D scalar ``scale``."""
     row = tl.program_id(0).to(tl.int64)
     row_ptr = X_ptr + row * X_stride
     x_dtype = X_ptr.dtype.element_ty
     y = tl.load(Y_ptr + row * Y_stride).to(tl.int64)
-    if y == ignore_index:
-        tl.store(loss_ptr + row * loss_stride, 0.0)
-        if RETURN_TOKEN_ACCURACY:
-            tl.store(token_accuracy_ptr + row * token_accuracy_stride, 0.0)
-        if RETURN_PREDICTED_TOKENS:
-            tl.store(predicted_tokens_ptr + row * predicted_tokens_stride, -1)
-        if HAS_GRADIENTS:
-            zeros = tl.zeros((BLOCK_SIZE,), dtype=x_dtype)
-            for start in range(0, n_cols, BLOCK_SIZE):
-                cols = start + tl.arange(0, BLOCK_SIZE)
-                tl.store(row_ptr + cols, zeros, mask=cols < n_cols)
-        return
+    if not NO_IGNORE:
+        if y == ignore_index:
+            tl.store(loss_ptr + row * loss_stride, 0.0)
+            if RETURN_TOKEN_ACCURACY:
+                tl.store(token_accuracy_ptr + row * token_accuracy_stride, 0.0)
+            if RETURN_PREDICTED_TOKENS:
+                tl.store(predicted_tokens_ptr + row * predicted_tokens_stride, -1)
+            if HAS_GRADIENTS:
+                zeros = tl.zeros((BLOCK_SIZE,), dtype=x_dtype)
+                for start in range(0, n_cols, BLOCK_SIZE):
+                    cols = start + tl.arange(0, BLOCK_SIZE)
+                    if EVEN_COLS:
+                        tl.store(row_ptr + cols, zeros)
+                    else:
+                        tl.store(row_ptr + cols, zeros, mask=cols < n_cols)
+            return
 
     x_y = tl.load(row_ptr + y).to(tl.float32)
-    x_y_eff = softcap * _libdevice_tanh(x_y * inv_softcap) if HAS_SOFTCAP else x_y * logit_scale
+    if HAS_SOFTCAP:
+        x_y_eff = softcap * _libdevice_tanh(x_y * inv_softcap)
+    elif HAS_LOGIT_SCALE:
+        x_y_eff = x_y * logit_scale
+    else:
+        x_y_eff = x_y
 
     m = -float("inf")
     d = 0.0
     arg_best = tl.zeros((), dtype=tl.int64)
     for start in range(0, n_cols, BLOCK_SIZE):
         cols = start + tl.arange(0, BLOCK_SIZE)
-        mask = cols < n_cols
-        x = tl.load(row_ptr + cols, mask=mask, other=0.0).to(tl.float32)
-        x_eff = softcap * _libdevice_tanh(x * inv_softcap) if HAS_SOFTCAP else x * logit_scale
-        x_masked = tl.where(mask, x_eff, -float("inf"))
+        if EVEN_COLS:
+            x = tl.load(row_ptr + cols).to(tl.float32)
+            if HAS_SOFTCAP:
+                x_masked = softcap * _libdevice_tanh(x * inv_softcap)
+            elif HAS_LOGIT_SCALE:
+                x_masked = x * logit_scale
+            else:
+                x_masked = x
+        else:
+            mask = cols < n_cols
+            x = tl.load(row_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+            if HAS_SOFTCAP:
+                x_eff = softcap * _libdevice_tanh(x * inv_softcap)
+            elif HAS_LOGIT_SCALE:
+                x_eff = x * logit_scale
+            else:
+                x_eff = x
+            x_masked = tl.where(mask, x_eff, -float("inf"))
         blk_max = tl.max(x_masked, axis=0)
         if RETURN_TOKEN_ACCURACY or RETURN_PREDICTED_TOKENS:  # noqa: SIM102
             if blk_max > m:
@@ -372,16 +450,25 @@ def _softcap_scale_ce_kernel(
     if HAS_GRADIENTS:
         for start in range(0, n_cols, BLOCK_SIZE):
             cols = start + tl.arange(0, BLOCK_SIZE)
-            mask = cols < n_cols
-            x = tl.load(row_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+            if EVEN_COLS:
+                x = tl.load(row_ptr + cols, eviction_policy="evict_first").to(tl.float32)
+            else:
+                mask = cols < n_cols
+                x = tl.load(row_ptr + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
             if HAS_SOFTCAP:
                 t = _libdevice_tanh(x * inv_softcap)
                 p = tl.exp(softcap * t - lse)
                 dx = tl.where(cols == y, p - 1.0, p) * (1.0 - t * t)
-            else:
+            elif HAS_LOGIT_SCALE:
                 p = tl.exp(x * logit_scale - lse)
                 dx = tl.where(cols == y, p - 1.0, p)
-            tl.store(row_ptr + cols, dx.to(x_dtype), mask=mask)
+            else:
+                p = tl.exp(x - lse)
+                dx = tl.where(cols == y, p - 1.0, p)
+            if EVEN_COLS:
+                tl.store(row_ptr + cols, dx.to(x_dtype))
+            else:
+                tl.store(row_ptr + cols, dx.to(x_dtype), mask=mask)
 
 
 def _is_plain_cuda_tensor(t: torch.Tensor) -> bool:
@@ -442,6 +529,7 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
         return_token_accuracy: bool,
         return_predicted_tokens: bool,
         logit_scale: float = 1.0,
+        precomputed_active: tuple[torch.Tensor | None, int | None, int] | None = None,
     ):
         device = hidden.device
         device_idx = device.index or 0
@@ -455,7 +543,12 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
         bias_needs_grad = bias is not None and bias.requires_grad
         needs_any_grad = input_requires_grad or weight_needs_grad or bias_needs_grad
 
-        active_idx, n_valid = _select_active_rows(target, ignore_index)
+        if precomputed_active is not None and precomputed_active[2] == n_rows:
+            active_idx, n_valid, _ = precomputed_active
+            if active_idx is not None and active_idx.device != device:
+                active_idx = active_idx.to(device, non_blocking=True)
+        else:
+            active_idx, n_valid = _select_active_rows(target, ignore_index)
         compacted = active_idx is not None and 0 < n_valid < int(n_rows * _FLCE_COMPACT_MAX_ACTIVE_RATIO)
         all_ignored = n_valid == 0
         all_valid = n_valid is not None and n_valid == n_rows
@@ -544,14 +637,13 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
             if use_mm_out and (b_mm is None or b_mm.dtype == h_mm.dtype)
             else None
         )
-        use_custom_ce = softcap is not None or logit_scale != 1.0
-        if use_custom_ce:
-            block_size = min(_SOFTCAP_CE_BLOCK_SIZE, triton.next_power_of_2(vocab_size))
-            custom_num_warps = 8 if block_size >= 4096 else 4
-            softcap_val = 0.0 if softcap is None else float(softcap)
-            inv_softcap = (logit_scale / softcap_val) if softcap is not None else 0.0
-        else:
-            block_size = min(MAX_FUSED_SIZE, triton.next_power_of_2(vocab_size))
+        block_size = min(_SOFTCAP_CE_BLOCK_SIZE, triton.next_power_of_2(vocab_size))
+        ce_num_warps = 8 if block_size >= 4096 else 4
+        softcap_val = 0.0 if softcap is None else float(softcap)
+        inv_softcap = (logit_scale / softcap_val) if softcap is not None else 0.0
+        has_logit_scale = logit_scale != 1.0
+        no_ignore = compacted or all_valid
+        even_cols = (vocab_size % block_size) == 0
         sm_major = _cuda_major(device_idx)
 
         for start_idx in range(0, work_rows, chunk_size):
@@ -575,63 +667,32 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
             acc_slice = token_accuracy_1d[start_idx:end_idx] if return_token_accuracy else None
             pred_slice = predicted_tokens_work[start_idx:end_idx] if return_predicted_tokens else None
 
-            if use_custom_ce:
-                _softcap_scale_ce_kernel[(end_idx - start_idx,)](
-                    X_ptr=logits_chunk,
-                    X_stride=logits_chunk.stride(-2),
-                    Y_ptr=target_chunk,
-                    Y_stride=target_chunk.stride(-1),
-                    loss_ptr=loss_slice,
-                    loss_stride=loss_slice.stride(-1),
-                    token_accuracy_ptr=acc_slice,
-                    token_accuracy_stride=acc_slice.stride(-1) if return_token_accuracy else 0,
-                    predicted_tokens_ptr=pred_slice,
-                    predicted_tokens_stride=pred_slice.stride(-1) if return_predicted_tokens else 0,
-                    n_cols=vocab_size,
-                    ignore_index=ignore_index,
-                    softcap=softcap_val,
-                    logit_scale=logit_scale,
-                    inv_softcap=inv_softcap,
-                    HAS_SOFTCAP=softcap is not None,
-                    RETURN_TOKEN_ACCURACY=return_token_accuracy,
-                    RETURN_PREDICTED_TOKENS=return_predicted_tokens,
-                    HAS_GRADIENTS=needs_any_grad,
-                    BLOCK_SIZE=block_size,
-                    num_warps=custom_num_warps,
-                )
-            else:
-                ce_num_warps = _ce_num_warps(device_idx, logits_chunk.element_size())
-                liger_cross_entropy_kernel[(end_idx - start_idx,)](
-                    X_ptr=logits_chunk,
-                    X_stride=logits_chunk.stride(-2),
-                    Y_ptr=target_chunk,
-                    Y_stride=target_chunk.stride(-1),
-                    weight_ptr=None,
-                    loss_ptr=loss_slice,
-                    z_loss_ptr=None,
-                    loss_stride=loss_slice.stride(-1),
-                    token_accuracy_ptr=acc_slice,
-                    token_accuracy_stride=acc_slice.stride(-1) if return_token_accuracy else 0,
-                    predicted_tokens_ptr=pred_slice,
-                    predicted_tokens_stride=pred_slice.stride(-1) if return_predicted_tokens else 0,
-                    n_cols=vocab_size,
-                    n_non_ignore=1,
-                    sum_non_ignore_weight=1,
-                    ignore_index=ignore_index,
-                    weight_sum=0.0,
-                    lse_square_scale=0.0,
-                    label_smoothing=0.0,
-                    reduction="sum",
-                    softcap=softcap,
-                    RETURN_Z_LOSS=False,
-                    RETURN_TOKEN_ACCURACY=return_token_accuracy,
-                    RETURN_PREDICTED_TOKENS=return_predicted_tokens,
-                    BLOCK_SIZE=block_size,
-                    HAS_WEIGHT=False,
-                    HAS_SOFTCAPPING=False,
-                    HAS_GRADIENTS=needs_any_grad,
-                    num_warps=ce_num_warps,
-                )
+            _softcap_scale_ce_kernel[(end_idx - start_idx,)](
+                X_ptr=logits_chunk,
+                X_stride=logits_chunk.stride(-2),
+                Y_ptr=target_chunk,
+                Y_stride=target_chunk.stride(-1),
+                loss_ptr=loss_slice,
+                loss_stride=loss_slice.stride(-1),
+                token_accuracy_ptr=acc_slice,
+                token_accuracy_stride=acc_slice.stride(-1) if return_token_accuracy else 0,
+                predicted_tokens_ptr=pred_slice,
+                predicted_tokens_stride=pred_slice.stride(-1) if return_predicted_tokens else 0,
+                n_cols=vocab_size,
+                ignore_index=ignore_index,
+                softcap=softcap_val,
+                logit_scale=logit_scale,
+                inv_softcap=inv_softcap,
+                HAS_SOFTCAP=softcap is not None,
+                HAS_LOGIT_SCALE=has_logit_scale,
+                NO_IGNORE=no_ignore,
+                EVEN_COLS=even_cols,
+                RETURN_TOKEN_ACCURACY=return_token_accuracy,
+                RETURN_PREDICTED_TOKENS=return_predicted_tokens,
+                HAS_GRADIENTS=needs_any_grad,
+                BLOCK_SIZE=block_size,
+                num_warps=ce_num_warps,
+            )
 
             if input_requires_grad:
                 if use_mm_out and logits_chunk.dtype == grad_input.dtype:
@@ -733,12 +794,7 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
             scale = scale * ctx.logit_scale
         if grad_input is not None:
             if ctx.compacted:
-                _scale_flat_or_2d(grad_input, scale)
-                full_grad_input = torch.zeros(
-                    (ctx.n_rows, grad_input.size(1)), dtype=grad_input.dtype, device=grad_input.device
-                )
-                full_grad_input.index_copy_(0, idx_or_target, grad_input)
-                grad_input = full_grad_input
+                grad_input = _scale_and_scatter_rows(grad_input, idx_or_target, scale, ctx.n_rows)
             elif ctx.all_valid:
                 _scale_flat_or_2d(grad_input, scale)
             else:
@@ -747,7 +803,7 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
             _scale_flat_or_2d(grad_weight, scale)
         if grad_bias is not None:
             grad_bias = grad_bias * scale.to(grad_bias.dtype)
-        return grad_input, grad_weight, None, grad_bias, None, None, None, None, None, None, None
+        return grad_input, grad_weight, None, grad_bias, None, None, None, None, None, None, None, None
 
 
 @functools.wraps(_UPSTREAM_FLCE)
@@ -772,6 +828,7 @@ def liger_fused_linear_cross_entropy(
 ):
     """Drop-in ``liger_fused_linear_cross_entropy`` routed through :class:`_SyncFreeFusedLinearCrossEntropy` on plain
     CUDA tensors for the standard training path."""
+    precomputed_active = extra_kwargs.pop("_precomputed_active", None)
     if _can_use_sync_free_flce(
         input,
         weight,
@@ -800,6 +857,7 @@ def liger_fused_linear_cross_entropy(
             return_token_accuracy,
             return_predicted_tokens,
             1.0,
+            precomputed_active,
         )
         if return_token_accuracy or return_predicted_tokens:
             return CrossEntropyOutput(
@@ -832,6 +890,14 @@ def liger_fused_linear_cross_entropy(
 _DEFAULT_SYNC_FREE_FLCE = liger_fused_linear_cross_entropy
 
 
+def _shift_causal_labels(labels: torch.Tensor, ignore_index: int) -> torch.Tensor:
+    shift_labels = torch.empty_like(labels)
+    if labels.size(-1) > 0:
+        shift_labels[..., :-1].copy_(labels[..., 1:])
+        shift_labels[..., -1].fill_(ignore_index)
+    return shift_labels
+
+
 @functools.wraps(_UPSTREAM_CAUSAL_LM_LOSS)
 def LigerForCausalLMLoss(
     hidden_states,
@@ -847,6 +913,7 @@ def LigerForCausalLMLoss(
     **kwargs,
 ):
     """Sync-free ``LigerForCausalLMLoss`` routing through :func:`liger_fused_linear_cross_entropy`."""
+    precomputed_active = kwargs.pop("_precomputed_active", None)
     filtered = {
         k: v
         for k, v in kwargs.items()
@@ -854,10 +921,7 @@ def LigerForCausalLMLoss(
         and k not in ("ignore_index", "reduction", "softcap", "return_token_accuracy", "return_predicted_tokens")
     }
     if shift_labels is None:
-        shift_labels = torch.empty_like(labels)
-        if labels.size(-1) > 0:
-            shift_labels[..., :-1].copy_(labels[..., 1:])
-            shift_labels[..., -1].fill_(ignore_index)
+        shift_labels = _shift_causal_labels(labels, ignore_index)
     flat_hidden = hidden_states.view(-1, hidden_size)
     flat_targets = shift_labels.view(-1).to(flat_hidden.device)
     reduction = "sum" if num_items_in_batch is not None else "mean"
@@ -870,6 +934,7 @@ def LigerForCausalLMLoss(
         softcap=final_logit_softcapping,
         return_token_accuracy=return_token_accuracy,
         return_predicted_tokens=return_predicted_tokens,
+        _precomputed_active=precomputed_active,
         **filtered,
     )
     if num_items_in_batch is not None:
@@ -1186,6 +1251,24 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
             kwargs["output_router_logits"] = router_logits_flag
 
         loss_only = {k: kwargs.pop(k) for k in ("num_items_in_batch", "return_token_accuracy") if k in kwargs}
+
+        # Hoist shift_labels + active-row nonzero before self.model() so its sync never drains the forward queue.
+        if (
+            skip_logits
+            and isinstance(logits_to_keep, int)
+            and logits_to_keep == 0
+            and transform.softcap is None
+            and transform.vocab_size is None
+            and (labels is not None or shift_labels is not None)
+        ):
+            ignore_index = kwargs.get("ignore_index", LABEL_IGNORE_INDEX)
+            if shift_labels is None:
+                shift_labels = _shift_causal_labels(labels, ignore_index)
+            if shift_labels.is_cuda:
+                flat_targets = shift_labels.reshape(-1)
+                active_idx, n_valid = _select_active_rows(flat_targets, ignore_index)
+                if n_valid is not None:
+                    loss_only["_precomputed_active"] = (active_idx, n_valid, flat_targets.size(0))
 
         cache_name = resolve_cache_name(self.model.forward)
         outputs = self.model(
