@@ -504,6 +504,39 @@ def _filter_valid_split_fast(ds: Dataset, filter_field: str) -> Dataset:
     return carry_cache_key(ds, ds.select(keep_indices, keep_in_memory=True), f"filter_valid:{filter_field}")
 
 
+def filter_valid_examples(
+    dataset: Dataset | DatasetDict,
+    *,
+    filter_field: str = "input_ids",
+    desc: str | None = None,
+    num_proc: int = DATASET_NUM_PROC,
+) -> Dataset | DatasetDict:
+    """COLLECTIVE: drop rejection sentinel rows via PyArrow SIMD when every rank agrees, else :func:`coordinated_filter`."""
+    local_fast = (
+        is_valid_example is _DEFAULT_IS_VALID_EXAMPLE
+        and coordinated_filter is _DEFAULT_COORDINATED_FILTER
+        and (
+            (
+                isinstance(dataset, DatasetDict)
+                and all(_can_vectorize_valid_filter(split, filter_field) for split in dataset.values())
+            )
+            or (isinstance(dataset, Dataset) and _can_vectorize_valid_filter(dataset, filter_field))
+        )
+    )
+    if rank_consensus(local_fast).all_ok:
+        if isinstance(dataset, DatasetDict):
+            return DatasetDict(
+                {name: _filter_valid_split_fast(split, filter_field) for name, split in dataset.items()}
+            )
+        return _filter_valid_split_fast(dataset, filter_field)
+    return coordinated_filter(
+        dataset,
+        functools.partial(is_valid_example, filter_field=filter_field),
+        desc=desc or f"filtering rejected {filter_field}",
+        num_proc=num_proc,
+    )
+
+
 def coordinated_map_and_filter(
     dataset: Dataset | DatasetDict,
     process_fn: Callable,
@@ -524,32 +557,12 @@ def coordinated_map_and_filter(
         remove_columns=remove_columns,
         cache_key_extras=cache_key_extras,
     )
-
-    local_fast = (
-        is_valid_example is _DEFAULT_IS_VALID_EXAMPLE
-        and coordinated_filter is _DEFAULT_COORDINATED_FILTER
-        and (
-            (
-                isinstance(processed, DatasetDict)
-                and all(_can_vectorize_valid_filter(split, filter_field) for split in processed.values())
-            )
-            or (isinstance(processed, Dataset) and _can_vectorize_valid_filter(processed, filter_field))
-        )
+    filtered = filter_valid_examples(
+        processed,
+        filter_field=filter_field,
+        desc=f"filtering rejected {filter_field}",
+        num_proc=num_proc,
     )
-    if rank_consensus(local_fast).all_ok:
-        if isinstance(processed, DatasetDict):
-            filtered: Dataset | DatasetDict = DatasetDict(
-                {name: _filter_valid_split_fast(split, filter_field) for name, split in processed.items()}
-            )
-        else:
-            filtered = _filter_valid_split_fast(processed, filter_field)
-    else:
-        filtered = coordinated_filter(
-            processed,
-            functools.partial(is_valid_example, filter_field=filter_field),
-            desc=f"filtering rejected {filter_field}",
-            num_proc=num_proc,
-        )
 
     report_rejected_rows(original_size, dataset_total_size(filtered), f"processing (checked via {filter_field})")
     return filtered

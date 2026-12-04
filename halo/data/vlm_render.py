@@ -5,10 +5,13 @@ import base64
 import dataclasses
 import io
 import json
+import weakref
+from collections.abc import Mapping
 from typing import Any, get_type_hints
 
 from datasets import Features, Sequence, Value
 from PIL import Image
+from transformers import PreTrainedTokenizerBase
 
 from halo.data.chat_render import has_open_final_assistant_turn, render_chat_template, resolve_final_turn_closer
 from halo.data.conversation import (
@@ -18,6 +21,7 @@ from halo.data.conversation import (
     fold_system_into_conversation,
     reject_unsupported_media_parts,
 )
+from halo.data.turn_markers import ends_with_terminator
 
 # The per-image patch grid a processor emits beside ``pixel_values``: Qwen's (temporal, height, width), Nemotron's
 # (height, width).
@@ -41,6 +45,9 @@ SEQUENCE_ALIGNED_VISION_KEYS = frozenset({"mm_token_type_ids", "token_type_ids"}
 # key it does not name, and JSON text keeps a call's arguments exact.
 MESSAGE_FIELDS_KEY = "fields_json"
 
+_safe_eos_suffix_cache: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+_trailing_ws_cache: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+
 
 def vlm_row_template_kwargs(row: dict[str, Any]) -> dict[str, Any]:
     """The template variables a mapped VLM row carries, each only when it has one."""
@@ -54,7 +61,7 @@ def vlm_row_template_kwargs(row: dict[str, Any]) -> dict[str, Any]:
     return template_kwargs
 
 
-def _decode_message_fields(message: dict[str, Any]) -> dict[str, Any]:
+def decode_message_fields(message: dict[str, Any]) -> dict[str, Any]:
     """The message with the keys :func:`_encode_message_fields` folded restored; a mapped row's null slot drops."""
     fields = message.get(MESSAGE_FIELDS_KEY)
     restored = {key: value for key, value in message.items() if key != MESSAGE_FIELDS_KEY}
@@ -64,7 +71,77 @@ def _decode_message_fields(message: dict[str, Any]) -> dict[str, Any]:
 def render_vlm_text(processor, history: list[dict[str, Any]], **template_kwargs) -> str:
     """Every VLM path renders here, so an artifact, a runtime batch and a preference pair tokenize alike: each message
     whole again, its tool calls' arguments as the processor's template takes them (:func:`render_chat_template`)."""
-    return render_chat_template(processor, [_decode_message_fields(message) for message in history], **template_kwargs)
+    return render_chat_template(processor, [decode_message_fields(message) for message in history], **template_kwargs)
+
+
+def _weak_cache_bucket(cache: weakref.WeakKeyDictionary, owner: Any) -> dict | None:
+    try:
+        bucket = cache.get(owner)
+        if bucket is None:
+            bucket = {}
+            cache[owner] = bucket
+        return bucket
+    except TypeError:
+        return None
+
+
+def _safe_eos_suffixes(tokenizer: Any, effective_eos: frozenset[int]) -> tuple[str, ...]:
+    """Non-overlapping added-special EOS strings that split text cleanly without merging with preceding text."""
+    if not isinstance(tokenizer, PreTrainedTokenizerBase) or not getattr(tokenizer, "is_fast", False):
+        return ()
+    decoder = getattr(tokenizer, "added_tokens_decoder", None)
+    if not isinstance(decoder, Mapping) or not decoder:
+        return ()
+    split_special = bool(getattr(tokenizer, "split_special_tokens", False))
+    per_tok = _weak_cache_bucket(_safe_eos_suffix_cache, tokenizer)
+    cache_key = (len(decoder), split_special, effective_eos)
+    if per_tok is not None and cache_key in per_tok:
+        return per_tok[cache_key]
+
+    all_contents = [tok.content for tok in decoder.values() if getattr(tok, "content", "")]
+    safe: list[str] = []
+    for tid in effective_eos:
+        tok = decoder.get(tid)
+        if tok is None:
+            continue
+        content = getattr(tok, "content", "")
+        if (
+            not content
+            or content[0].isspace()
+            or content[-1].isspace()
+            or tok.lstrip
+            or tok.rstrip
+            or tok.single_word
+            or tok.normalized
+        ):
+            continue
+        if any(
+            other != content and (content in other or any(other.endswith(content[:k]) for k in range(1, len(content))))
+            for other in all_contents
+        ):
+            continue
+        try:
+            if tokenizer(content, add_special_tokens=False)["input_ids"] == [tid]:
+                safe.append(content)
+        except Exception:
+            continue
+    result = tuple(safe)
+    if per_tok is not None:
+        per_tok[cache_key] = result
+    return result
+
+
+def _suffix_stays_terminated(tokenizer: Any, suffix: str, trailing: str, effective_eos: frozenset[int]) -> bool:
+    """Whether ``suffix + trailing`` keeps ``suffix`` as the final non-whitespace terminator."""
+    per_tok = _weak_cache_bucket(_trailing_ws_cache, tokenizer)
+    key = (suffix, trailing, effective_eos) if len(trailing) <= 16 else None
+    if per_tok is not None and key is not None and key in per_tok:
+        return per_tok[key]
+    tail_ids = tokenizer(suffix + trailing, add_special_tokens=False)["input_ids"]
+    ok = ends_with_terminator(tail_ids, tokenizer, effective_eos)
+    if per_tok is not None and key is not None and len(per_tok) < 128:
+        per_tok[key] = ok
+    return ok
 
 
 def render_vlm_training_text(
@@ -75,12 +152,26 @@ def render_vlm_training_text(
     (:func:`~halo.data.chat_render.has_open_final_assistant_turn`). The text takes it, not the ids: a processor
     tokenizes and pads in one call, so only there does the token reach every per-token column it builds."""
     text = render_vlm_text(processor, history, **template_kwargs)
+    if not text or not history or history[-1].get("role") != "assistant":
+        return text
+    eos_id = getattr(tokenizer, "eos_token_id", None)
+    if eos_id is None:
+        return text
+    effective_eos = frozenset(eos_token_ids) if eos_token_ids else frozenset({eos_id})
+    stripped = text.rstrip()
+    if stripped:
+        trailing = text[len(stripped) :]
+        for suffix in _safe_eos_suffixes(tokenizer, effective_eos):
+            if stripped.endswith(suffix):
+                if not trailing or _suffix_stays_terminated(tokenizer, suffix, trailing, effective_eos):
+                    return text
+                break
     # The verdict the processor's ids would give: expanding a placeholder changes no token after it.
     input_ids = tokenizer(text, add_special_tokens=False)["input_ids"]
     if has_open_final_assistant_turn(input_ids, history, tokenizer, eos_token_ids):
         closer = resolve_final_turn_closer(
             tokenizer,
-            _decode_message_fields(history[-1]),
+            decode_message_fields(history[-1]),
             eos_token_ids,
             with_tools=template_kwargs.get("tools") is not None,
             template_owner=processor,

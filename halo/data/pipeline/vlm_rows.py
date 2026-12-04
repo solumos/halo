@@ -1,13 +1,17 @@
 """VLM row processors: hub-shape normalization, the placeholder history and images, and the raw-VLM training map."""
 
+import hashlib
 import json
 from collections.abc import Callable
 from typing import Any
 
 import datasets
+import numpy as np
 from datasets.features import Json
 from PIL import Image
+from transformers import PreTrainedTokenizerBase
 
+from halo.data.chat_render import has_open_final_assistant_turn, resolve_final_turn_closer
 from halo.data.conversation import (
     IMAGE_PART_PAYLOAD_KEY,
     IMAGE_PART_TYPE,
@@ -17,18 +21,31 @@ from halo.data.conversation import (
     template_column_kwargs,
 )
 from halo.data.pipeline.coordinated_map import coordinated_filter, coordinated_map
+from halo.data.pipeline.map_cache_key import carry_cache_key, dataset_identity_key
 from halo.data.pipeline.rejected_rows import dataset_total_size, report_rejected_rows
 from halo.data.render_columns import reject_missing_render_column
 from halo.data.turn_markers import reject_missing_response_marker
-from halo.data.vlm_detection import VLM_RAW_IMAGE_COLUMNS
+from halo.data.vlm_detection import VLM_RAW_IMAGE_COLUMNS, feature_carries_image
 from halo.data.vlm_render import (
     MESSAGE_FIELDS_KEY,
+    decode_message_fields,
     extract_conversation_images,
+    render_vlm_text,
     render_vlm_training_text,
     vlm_row_template_kwargs,
 )
 from halo.model_loading.tokenizer_setup import reject_unrendered_reasoning_effort
-from halo.runtime.consensus import agree_probe_across_ranks
+from halo.runtime.collectives import broadcast_from_rank0
+from halo.runtime.consensus import (
+    agree_across_ranks,
+    agree_probe_across_ranks,
+    rank_consensus,
+    store_join_recorded_failure,
+)
+from halo.runtime.ranks import is_global_main_process
+
+_DEFAULT_COORDINATED_FILTER = coordinated_filter
+_VLM_LENGTH_BATCH_SIZE = 512
 
 # A row's history to the longest conversation its collator renders from it, for the over-length filter.
 _MeasuredHistory = Callable[[list[dict[str, Any]], dict[str, Any]], list[dict[str, Any]]]
@@ -164,6 +181,86 @@ def vlm_map_features() -> datasets.Features:
 _VLM_SIGNATURE_COLUMNS = ("input_ids", "labels", "attention_mask", *vlm_map_features())
 
 
+def _batch_encode_no_specials(tokenizer, texts: list[str]) -> list[list[int]]:
+    if isinstance(tokenizer, PreTrainedTokenizerBase) and len(texts) > 1:
+        try:
+            encoded = tokenizer(texts, add_special_tokens=False)["input_ids"]
+            if isinstance(encoded, list) and len(encoded) == len(texts) and isinstance(encoded[0], list):
+                return encoded
+        except Exception:
+            pass
+    return [tokenizer(text, add_special_tokens=False)["input_ids"] for text in texts]
+
+
+def _resolve_vlm_keep_indices(
+    split: datasets.Dataset,
+    processor,
+    tokenizer,
+    max_length: int,
+    measured_history: _MeasuredHistory | None,
+    eos_token_ids: frozenset[int],
+) -> list[int] | None:
+    """Indices of rows fitting ``max_length`` without decoding image columns; ``None`` when every row fits."""
+    n_rows = len(split)
+    if n_rows == 0:
+        return None
+    features = split.features or {}
+    image_cols = [col for col in split.column_names if feature_carries_image(features.get(col))]
+    text_view = split.remove_columns(image_cols) if image_cols else split
+    text_cols = text_view.column_names
+
+    keep_indices: list[int] = []
+    for start in range(0, n_rows, _VLM_LENGTH_BATCH_SIZE):
+        stop = min(start + _VLM_LENGTH_BATCH_SIZE, n_rows)
+        batch = text_view[start:stop]
+        batch_len = stop - start
+        rows = [{col: batch[col][i] for col in text_cols} for i in range(batch_len)]
+        histories = [
+            row["history"] if measured_history is None else measured_history(row["history"], row) for row in rows
+        ]
+        kwargs_list = [vlm_row_template_kwargs(row) for row in rows]
+        texts = [render_vlm_text(processor, history, **kw) for history, kw in zip(histories, kwargs_list, strict=True)]
+        batch_ids = _batch_encode_no_specials(tokenizer, texts)
+
+        open_positions: list[int] = []
+        closed_texts: list[str] = []
+        lengths = [len(ids) for ids in batch_ids]
+        for rel, (ids, history, kw, text) in enumerate(zip(batch_ids, histories, kwargs_list, texts, strict=True)):
+            if has_open_final_assistant_turn(ids, history, tokenizer, eos_token_ids):
+                closer = resolve_final_turn_closer(
+                    tokenizer,
+                    decode_message_fields(history[-1]),
+                    eos_token_ids,
+                    with_tools=kw.get("tools") is not None,
+                    template_owner=processor,
+                )
+                open_positions.append(rel)
+                closed_texts.append(text + tokenizer.convert_ids_to_tokens(closer))
+        if open_positions:
+            closed_ids = _batch_encode_no_specials(tokenizer, closed_texts)
+            for rel, c_ids in zip(open_positions, closed_ids, strict=True):
+                lengths[rel] = len(c_ids)
+
+        for rel, seq_len in enumerate(lengths):
+            if seq_len <= max_length:
+                keep_indices.append(start + rel)
+
+    return None if len(keep_indices) == n_rows else keep_indices
+
+
+def _apply_vlm_keep_indices(
+    split: datasets.Dataset, keep_indices: list[int] | None, max_length: int
+) -> datasets.Dataset:
+    if keep_indices is None:
+        return split
+    sel_digest = hashlib.md5(np.asarray(keep_indices, dtype=np.int64).tobytes()).hexdigest()[:16]
+    return carry_cache_key(
+        split,
+        split.select(keep_indices, keep_in_memory=True),
+        f"vlm_max_len_{max_length}_{len(keep_indices)}_{sel_digest}",
+    )
+
+
 def _filter_vlm_over_length(
     ds,
     processor,
@@ -175,21 +272,49 @@ def _filter_vlm_over_length(
 ):
     """Drop rows whose rendered text alone exceeds ``max_length``; vision tokens stay uncounted, the collator being the
     exact backstop. The all-dropped refusal is world-agreed, since a presharded corpus counts per rank."""
-
-    def fits(row) -> bool:
-        # The collator's own render, template variables and the closed last turn included, so the filter measures the
-        # sequence it collates.
-        history = row["history"] if measured_history is None else measured_history(row["history"], row)
-        text = render_vlm_training_text(processor, tokenizer, history, eos_token_ids, **vlm_row_template_kwargs(row))
-        return len(tokenizer(text, add_special_tokens=False)["input_ids"]) <= max_length
-
     before = dataset_total_size(ds)
-    ds = coordinated_filter(
-        ds,
-        fits,
-        desc="Dropping over-length VLM rows",
-        num_proc=num_proc,
+    local_fast = (
+        coordinated_filter is _DEFAULT_COORDINATED_FILTER
+        and isinstance(ds, datasets.DatasetDict)
+        and all(isinstance(split, datasets.Dataset) and split._format_type is None for split in ds.values())
     )
+    if rank_consensus(local_fast).all_ok:
+        same_dataset = agree_across_ranks(dataset_identity_key(ds))
+        keep_by_split: dict[str, list[int] | None] | None = None
+        failure: BaseException | None = None
+        if not same_dataset or is_global_main_process():
+            try:
+                keep_by_split = {
+                    name: _resolve_vlm_keep_indices(
+                        split, processor, tokenizer, max_length, measured_history, eos_token_ids
+                    )
+                    for name, split in ds.items()
+                }
+            except BaseException as exc:
+                failure = exc
+        store_join_recorded_failure("vlm_over_length", failure, "VLM over-length filtering")
+        if same_dataset:
+            keep_by_split = broadcast_from_rank0(keep_by_split)
+        ds = datasets.DatasetDict(
+            {name: _apply_vlm_keep_indices(split, keep_by_split[name], max_length) for name, split in ds.items()}
+        )
+    else:
+
+        def fits(row) -> bool:
+            # The collator's own render, template variables and the closed last turn included, so the filter measures the
+            # sequence it collates.
+            history = row["history"] if measured_history is None else measured_history(row["history"], row)
+            text = render_vlm_training_text(
+                processor, tokenizer, history, eos_token_ids, **vlm_row_template_kwargs(row)
+            )
+            return len(tokenizer(text, add_special_tokens=False)["input_ids"]) <= max_length
+
+        ds = coordinated_filter(
+            ds,
+            fits,
+            desc="Dropping over-length VLM rows",
+            num_proc=num_proc,
+        )
     after = dataset_total_size(ds)
     if agree_probe_across_ranks(after == 0, "the VLM dataset", "every row over max_length"):
         raise ValueError(

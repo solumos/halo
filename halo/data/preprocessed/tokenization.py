@@ -32,8 +32,8 @@ from halo.data.conversation import (
     resolve_json_value,
     resolve_row_tools,
 )
-from halo.data.pipeline.coordinated_map import coordinated_filter, coordinated_map, resolve_map_num_proc
-from halo.data.pipeline.rejected_rows import is_valid_example, report_rejected_rows
+from halo.data.pipeline.coordinated_map import coordinated_map, filter_valid_examples, resolve_map_num_proc
+from halo.data.pipeline.rejected_rows import report_rejected_rows
 from halo.data.pipeline.text_rows import text_render_kwargs
 from halo.data.pipeline.vlm_rows import build_vlm_history
 from halo.data.preprocessed.chat_tokenization import supports_fast_chat_tokenization, tokenize_chat_dataset_fast
@@ -136,9 +136,8 @@ def _drop_rejected_rows(
 ) -> Dataset:
     """Refuses a split that lost every row: a config error, and ``cause`` names the ones that apply to ``stage``."""
     original_len = len(tokenized)
-    tokenized = coordinated_filter(
+    tokenized = filter_valid_examples(
         tokenized,
-        is_valid_example,
         desc=f"filtering {split_name}",
         num_proc=resolve_map_num_proc(config.num_proc),
     )
