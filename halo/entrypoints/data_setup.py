@@ -19,13 +19,14 @@ from halo.checkpoint.format import TRAINER_STATE_FILE
 from halo.config_validation import differs_from_default, reject_non_default_args, reject_unsupported_args
 from halo.data.collators.vlm import VLMDataCollator
 from halo.data.conversation import template_column_kwargs
-from halo.data.pipeline.coordinated_map import coordinated_map_and_filter, resolve_map_num_proc, run_load_rank_first
+from halo.data.pipeline.coordinated_map import coordinated_map, resolve_map_num_proc, run_load_rank_first
 from halo.data.pipeline.preferences import (
     drop_empty_reply_pairs_from_splits,
     prepare_generative_dataset,
     prepare_preference_datasets,
 )
-from halo.data.pipeline.text_rows import build_chat_row_processor, text_render_kwargs
+from halo.data.pipeline.rejected_rows import dataset_total_size, report_rejected_rows
+from halo.data.pipeline.text_rows import build_chat_batch_processor, text_render_kwargs
 from halo.data.pipeline.vlm_rows import prepare_vlm_dataset
 from halo.data.sources.loading import is_presharded_dataset_load_across_ranks, load_datasets, share_s3_control_files
 from halo.data.sources.token_mix import (
@@ -641,22 +642,31 @@ def verify_token_sources_fit_model(
 
 
 def prepare_chat_text_split(ds, tokenizer, args, training_config, model_config, generation_config, *, desc: str):
-    """COLLECTIVE: ``(train, eval)`` chat-templated and tokenized once; a row over ``max_length`` is dropped, never
-    truncated mid-turn, and a last assistant turn the template leaves open is closed against the terminators the model
-    and generation configs name. ``desc`` keys the map's cache."""
+    """COLLECTIVE: ``(train, eval)`` chat-templated and tokenized once in batched Arrow passes; a row over
+    ``max_length`` is dropped inside the map, never truncated mid-turn, and a last assistant turn the template leaves
+    open is closed against the terminators the model and generation configs name. ``desc`` keys the map's cache."""
     render_kwargs = text_render_kwargs(args)
     eos_token_ids = resolve_eos_token_ids(tokenizer, model_config, generation_config)
-    ds = coordinated_map_and_filter(
+    original_size = dataset_total_size(ds)
+    ds = coordinated_map(
         ds,
-        build_chat_row_processor(
+        build_chat_batch_processor(
             tokenizer=tokenizer, max_length=training_config.max_length, eos_token_ids=eos_token_ids, **render_kwargs
         ),
+        batched=True,
+        batch_size=512,
         # sorted: this list feeds the coordinated-map cache key, and set order is hash-randomized per process.
         remove_columns=sorted(set(ds["train"].column_names)),
         desc=desc,
-        cache_key_extras={**render_kwargs, "add_generation_prompt": False, "eos_token_ids": sorted(eos_token_ids)},
+        cache_key_extras={
+            **render_kwargs,
+            "add_generation_prompt": False,
+            "eos_token_ids": sorted(eos_token_ids),
+            "max_length": training_config.max_length,
+        },
         num_proc=resolve_map_num_proc(training_config.dataset_num_proc),
     )
+    report_rejected_rows(original_size, dataset_total_size(ds), "processing (checked via input_ids)")
     return ds["train"], ds["test"]
 
 

@@ -7,9 +7,11 @@ from typing import Any
 from transformers import PreTrainedTokenizer
 
 from halo.data.chat_render import (
+    close_final_assistant_turn,
     render_chat_template,
     render_conversation,
     tokenize_rendered,
+    tokenize_rendered_batch,
     tokenize_training_conversation,
 )
 from halo.data.conversation import (
@@ -17,6 +19,7 @@ from halo.data.conversation import (
     chat_template_kwargs,
     reject_image_content,
     resolve_json_value,
+    resolve_row_tools,
 )
 from halo.data.pipeline.rejected_rows import build_rejection_row
 from halo.models.introspection.context_window import is_bounded_length
@@ -150,6 +153,63 @@ def build_chat_row_processor(
         return tokenized
 
     return process_row
+
+
+def build_chat_batch_processor(
+    tokenizer: PreTrainedTokenizer,
+    max_length: int,
+    conversation_field: str,
+    system_prompt: str | None = None,
+    model_supports_system_role: bool = True,
+    interleaved_thinking: bool = False,
+    tools_field: str | None = None,
+    reasoning_effort_field: str | None = None,
+    *,
+    eos_token_ids: frozenset[int],
+) -> Callable[[dict[str, list[Any]]], dict[str, list[Any]]]:
+    """Batched training chat renderer + tokenizer + length filter matching :func:`build_chat_row_processor` in one
+    fast batched tokenizer call and one ``datasets.map`` pass (no second filter pass)."""
+    base_cols = tuple(build_rejection_row(tokenizer, truncation=True, padding=False, max_length=max_length).keys())
+    render_knobs = {
+        "conversation_field": conversation_field,
+        "system_prompt": system_prompt,
+        "model_supports_system_role": model_supports_system_role,
+        "interleaved_thinking": interleaved_thinking,
+        "tools_field": tools_field,
+        "reasoning_effort_field": reasoning_effort_field,
+    }
+    row_field_names = tuple(f for f in (conversation_field, tools_field, reasoning_effort_field) if f)
+    render_conv = functools.partial(render_conversation, tokenizer, **render_knobs)
+
+    def process_batch(batch: dict[str, list[Any]]) -> dict[str, list[Any]]:
+        raw_convs = batch[conversation_field]
+        n_rows = len(raw_convs)
+        out: dict[str, list[Any]] = {col: [] for col in base_cols}
+        if n_rows == 0:
+            return out
+        present_fields = [f for f in row_field_names if f in batch]
+        conversations: list[list[dict[str, Any]]] = []
+        rendered_texts: list[str] = []
+        with_tools_flags: list[bool] = []
+        for idx in range(n_rows):
+            row = {f: batch[f][idx] for f in present_fields}
+            conv = resolve_json_value(raw_convs[idx])
+            conversations.append(conv)
+            rendered_texts.append(render_conv(conv, row))
+            with_tools_flags.append(resolve_row_tools(row, tools_field) is not None)
+        encoded_rows = tokenize_rendered_batch(tokenizer, rendered_texts, truncation=False, padding=False)
+        for idx, encoded in enumerate(encoded_rows):
+            close_final_assistant_turn(
+                encoded, conversations[idx], tokenizer, eos_token_ids, with_tools=with_tools_flags[idx]
+            )
+            input_ids = encoded["input_ids"]
+            if not input_ids or len(input_ids) > max_length:
+                continue
+            for col in base_cols:
+                out[col].append(encoded[col])
+        return out
+
+    return process_batch
 
 
 def build_text_row_processor(
