@@ -283,7 +283,6 @@ class _GroupedGatedRMSNorm(torch.autograd.Function):
 
         ctx.save_for_backward(x_2d, gate_strided, weight_c, rstd)
         ctx.group_size = group_size
-        ctx.gate_stride_row = gate_stride_row
         ctx.orig_shape = orig_shape
         return out.view(orig_shape)
 
@@ -292,11 +291,11 @@ class _GroupedGatedRMSNorm(torch.autograd.Function):
     def backward(ctx, grad_out: torch.Tensor):
         x_2d, gate_strided, weight_c, rstd = ctx.saved_tensors
         group_size = ctx.group_size
-        gate_stride_row = ctx.gate_stride_row
         orig_shape = ctx.orig_shape
         n_rows, hidden = x_2d.shape
         n_groups = hidden // group_size
         has_gate = gate_strided is not None
+        gate_strided, gate_stride_row = _as_row_strided(gate_strided, hidden) if has_gate else (None, hidden)
         needs_dw = ctx.needs_input_grad[2]
 
         dy_2d = grad_out.contiguous().view(n_rows, hidden)

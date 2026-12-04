@@ -618,6 +618,104 @@ def test_ssd_packed_xbc_bit_identical(device: torch.device) -> None:
             for name, ga, gb in zip(("dxBC", "ddt", "dA", "dD", "ddt_bias"), grads_a, grads_b, strict=True):
                 assert torch.equal(ga, gb), f"packed grad {name} mismatch ({dtype}, seq={with_seq})"
 
+    # Exercise initial_states + return_final_states, D=None/dt_bias=None, non-contiguous xbc, save_on_cpu (re-derived
+    # strides after CPU round-trip), and seqlen=0.
+    init_base = (torch.randn(batch, nheads, headdim, dstate, generator=gen, device=device) * 0.2).to(torch.bfloat16)
+    dfinal = torch.randn(batch, nheads, headdim, dstate, generator=gen, device=device, dtype=torch.float32)
+    xbc_nc = torch.randn(batch, hp + 2 * gn, length, generator=gen, device=device, dtype=torch.bfloat16).transpose(
+        1, 2
+    )
+    assert xbc_nc.stride(-1) != 1
+    dt_b16 = (torch.randn(batch, length, nheads, generator=gen, device=device) - 2.0).to(torch.bfloat16)
+    A_fp32 = -0.1 * torch.arange(1, nheads + 1, device=device, dtype=torch.float32)
+    dout_b16 = torch.randn(batch, length, nheads, headdim, generator=gen, device=device, dtype=torch.bfloat16)
+
+    xbc_ref = xbc_nc.clone().requires_grad_(True)
+    dt_ref = dt_b16.clone().requires_grad_(True)
+    A_ref = A_fp32.clone().requires_grad_(True)
+    init_ref = init_base.clone().requires_grad_(True)
+    xr, br, cr = torch.split(xbc_ref, [hp, gn, gn], dim=-1)
+    out_r, fin_r = mamba2_chunk_scan_ssd(
+        xr.reshape(batch, length, nheads, headdim),
+        dt_ref,
+        A_ref,
+        br.reshape(batch, length, ngroups, dstate),
+        cr.reshape(batch, length, ngroups, dstate),
+        chunk_size=chunk_size,
+        D=None,
+        dt_bias=None,
+        initial_states=init_ref,
+        dt_softplus=True,
+        return_final_states=True,
+    )
+    grads_r = torch.autograd.grad((out_r, fin_r), (xbc_ref, dt_ref, A_ref, init_ref), (dout_b16, dfinal))
+
+    xbc_p = xbc_nc.clone().requires_grad_(True)
+    dt_p = dt_b16.clone().requires_grad_(True)
+    A_p = A_fp32.clone().requires_grad_(True)
+    init_p = init_base.clone().requires_grad_(True)
+    with torch.autograd.graph.save_on_cpu():
+        out_p, fin_p = mamba2_chunk_scan_ssd_packed(
+            xbc_p,
+            dt_p,
+            A_p,
+            nheads=nheads,
+            headdim=headdim,
+            ngroups=ngroups,
+            dstate=dstate,
+            chunk_size=chunk_size,
+            D=None,
+            dt_bias=None,
+            initial_states=init_p,
+            dt_softplus=True,
+            return_final_states=True,
+        )
+    grads_p = torch.autograd.grad((out_p, fin_p), (xbc_p, dt_p, A_p, init_p), (dout_b16, dfinal))
+    assert torch.equal(out_r, out_p), "packed save_on_cpu+init forward mismatch"
+    assert torch.equal(fin_r, fin_p), "packed save_on_cpu+init final_states mismatch"
+    for name, ga, gb in zip(("dxBC", "ddt", "dA", "dinit"), grads_r, grads_p, strict=True):
+        assert torch.equal(ga, gb), f"packed save_on_cpu+init grad {name} mismatch"
+
+    # Also verify grouped_gated_rmsnorm under save_on_cpu with non-contiguous split gate.
+    proj_g = torch.randn(batch, length, hp + 128, generator=gen, device=device, dtype=torch.bfloat16)
+    x_g = torch.randn(batch, length, hp, generator=gen, device=device, dtype=torch.bfloat16)
+    w_g = torch.ones(hp, device=device, dtype=torch.bfloat16)
+    dy_g = torch.randn_like(x_g)
+    xg_a, pg_a, wg_a = (
+        x_g.clone().requires_grad_(True),
+        proj_g.clone().requires_grad_(True),
+        w_g.clone().requires_grad_(True),
+    )
+    yg_a = grouped_gated_rmsnorm(xg_a, pg_a[..., :hp], wg_a, hp // ngroups, 1e-5)
+    gg_a = torch.autograd.grad(yg_a, (xg_a, pg_a, wg_a), dy_g)
+    xg_b, pg_b, wg_b = (
+        x_g.clone().requires_grad_(True),
+        proj_g.clone().requires_grad_(True),
+        w_g.clone().requires_grad_(True),
+    )
+    with torch.autograd.graph.save_on_cpu():
+        yg_b = grouped_gated_rmsnorm(xg_b, pg_b[..., :hp], wg_b, hp // ngroups, 1e-5)
+    gg_b = torch.autograd.grad(yg_b, (xg_b, pg_b, wg_b), dy_g)
+    assert torch.equal(yg_a, yg_b)
+    for ga, gb in zip(gg_a, gg_b, strict=True):
+        assert torch.equal(ga, gb), "grouped_gated_rmsnorm save_on_cpu grad mismatch"
+
+    # Empty sequence (seqlen=0) edge case.
+    empty_xbc = torch.zeros((batch, 0, hp + 2 * gn), device=device, dtype=torch.bfloat16, requires_grad=True)
+    empty_dt = torch.zeros((batch, 0, nheads), device=device, dtype=torch.bfloat16, requires_grad=True)
+    out0, fin0 = mamba2_chunk_scan_ssd_packed(
+        empty_xbc,
+        empty_dt,
+        A_fp32,
+        nheads=nheads,
+        headdim=headdim,
+        ngroups=ngroups,
+        dstate=dstate,
+        chunk_size=chunk_size,
+        return_final_states=True,
+    )
+    assert out0.shape == (batch, 0, nheads, headdim) and fin0.shape == (batch, nheads, headdim, dstate)
+
 
 @gpu_test_main(exact_world_size=1, prefix="nemotron_h_fused_kernels")
 def run(ctx):

@@ -796,5 +796,24 @@ def test_the_accessors_tie_nothing_and_change_no_saved_key(tmp_path, monkeypatch
     assert "language_model.lm_head.weight" in patched
 
 
+def test_mamba_mixer_forwards_legacy_cache_params_without_shadowing(patched):
+    """Passing deprecated ``cache_params=`` must not be shadowed by ``cache=None`` when falling back to upstream."""
+    config = NemotronHConfig(**TINY_NEMOTRON_H_CONFIG)
+    mixer = _MIXER(config, layer_idx=0)
+    hidden = torch.randn(1, 2, config.hidden_size)
+    cache = nemotron_modeling.HybridMambaAttentionDynamicCache(config, batch_size=1, dtype=hidden.dtype, device="cpu")
+    with torch.no_grad():
+        out_new = mixer(hidden, cache=cache)
+    cache_legacy = nemotron_modeling.HybridMambaAttentionDynamicCache(
+        config, batch_size=1, dtype=hidden.dtype, device="cpu"
+    )
+    with torch.no_grad():
+        out_legacy = mixer(hidden, cache_params=cache_legacy)
+    assert torch.equal(out_new, out_legacy)
+    assert torch.equal(cache.conv_states[0], cache_legacy.conv_states[0])
+    assert torch.equal(cache.ssm_states[0], cache_legacy.ssm_states[0])
+    assert cache_legacy.conv_states[0].abs().sum() > 0
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

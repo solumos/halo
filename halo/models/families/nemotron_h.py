@@ -359,6 +359,8 @@ def _patch_mamba_mixer() -> None:
             and hidden_states.dtype in _WARM_DTYPES
         ):
             return _packed_mamba_mixer_forward(self, hidden_states, attention_mask, kwargs)
+        if cache is None and "cache_params" in kwargs:
+            return original_forward(self, hidden_states, attention_mask=attention_mask, **kwargs)
         return original_forward(self, hidden_states, cache=cache, attention_mask=attention_mask, **kwargs)
 
     mixer_cls.__init__ = __init__

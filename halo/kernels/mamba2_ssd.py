@@ -84,8 +84,13 @@ def is_mamba2_ssd_packed_supported(
         return False
     expected_dim = nheads * headdim + 2 * ngroups * dstate
     return (
-        xbc.shape[-1] == expected_dim
+        nheads >= 1
+        and headdim >= 1
+        and dstate >= 1
+        and xbc.shape[:2] == dt.shape[:2]
+        and xbc.shape[-1] == expected_dim
         and dt.shape[-1] == nheads
+        and A.shape[0] == nheads
         and chunk_size >= 1
         and ngroups >= 1
         and nheads % ngroups == 0
@@ -1604,14 +1609,13 @@ def _ssd_forward_impl(
         num_stages=stages,
     )
     saved = (x, dt_raw, A_fp32, B, C, D_fp32, dt_bias_fp32, seq_c, dt_out, dA_cs, prev_states, CB)
-    return out, final_states, saved, (x_sl, dt_sl, B_sl, C_sl)
+    return out, final_states, saved
 
 
 def _ssd_backward_impl(
     dout: torch.Tensor,
     dfinal_states: torch.Tensor | None,
     saved: tuple[torch.Tensor | None, ...],
-    strides_l: tuple[int, int, int, int],
     chunk_size: int,
     dt_softplus: bool,
     dt_limit: tuple[float, float],
@@ -1626,7 +1630,12 @@ def _ssd_backward_impl(
     x, dt_raw, A_fp32, B, C, D_fp32, dt_bias_fp32, seq_c, dt_out, dA_cs, prev_states, CB = saved
     assert x is not None and dt_raw is not None and A_fp32 is not None and B is not None and C is not None
     assert dt_out is not None and dA_cs is not None and prev_states is not None and CB is not None
-    x_sl, dt_sl, B_sl, C_sl = strides_l
+    # Re-derive strides from unpacked tensors so saved_tensors_hooks (e.g. save_on_cpu) that materialize contiguous
+    # copies never index with stale forward strides.
+    x, x_sl = _ensure_token_strided(x)
+    dt_raw, dt_sl = _ensure_token_strided(dt_raw)
+    B, B_sl = _ensure_token_strided(B)
+    C, C_sl = _ensure_token_strided(C)
 
     batch, seqlen, nheads, headdim = x.shape
     ngroups, dstate = B.shape[2], B.shape[3]
@@ -1978,7 +1987,7 @@ class _Mamba2SSDPacked(torch.autograd.Function):
         x = xbc[:, :, :hp].view(batch, seqlen, nheads, headdim)
         B = xbc[:, :, hp : hp + gn].view(batch, seqlen, ngroups, dstate)
         C = xbc[:, :, hp + gn :].view(batch, seqlen, ngroups, dstate)
-        out, final_states, saved, strides_l = _ssd_forward_impl(
+        out, final_states, saved = _ssd_forward_impl(
             x,
             dt,
             A,
@@ -1994,7 +2003,6 @@ class _Mamba2SSDPacked(torch.autograd.Function):
             return_final_states,
         )
         ctx.save_for_backward(*saved)
-        ctx.strides_l = strides_l
         ctx.chunk_size = chunk_size
         ctx.dt_softplus = dt_softplus
         ctx.dt_limit = dt_limit
@@ -2019,7 +2027,6 @@ class _Mamba2SSDPacked(torch.autograd.Function):
             dout,
             dfinal_states,
             ctx.saved_tensors,
-            ctx.strides_l,
             ctx.chunk_size,
             ctx.dt_softplus,
             ctx.dt_limit,
@@ -2102,7 +2109,7 @@ class _Mamba2SSD(torch.autograd.Function):
         dt_limit: tuple[float, float],
         return_final_states: bool,
     ):
-        out, final_states, saved, strides_l = _ssd_forward_impl(
+        out, final_states, saved = _ssd_forward_impl(
             hidden_states,
             dt,
             A,
@@ -2118,7 +2125,6 @@ class _Mamba2SSD(torch.autograd.Function):
             return_final_states,
         )
         ctx.save_for_backward(*saved)
-        ctx.strides_l = strides_l
         ctx.chunk_size = chunk_size
         ctx.dt_softplus = dt_softplus
         ctx.dt_limit = dt_limit
@@ -2143,7 +2149,6 @@ class _Mamba2SSD(torch.autograd.Function):
             dout,
             dfinal_states,
             ctx.saved_tensors,
-            ctx.strides_l,
             ctx.chunk_size,
             ctx.dt_softplus,
             ctx.dt_limit,
