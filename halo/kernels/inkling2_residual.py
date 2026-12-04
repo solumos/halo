@@ -633,6 +633,7 @@ def _residual_fused_bwd_kernel(
     dx6_ptr,
     dx7_ptr,
     dx_partial_ptr,
+    skip_dxp_ptr,
     num_rows,
     num_blocks,
     block_row_stride,
@@ -640,6 +641,7 @@ def _residual_fused_bwd_kernel(
     hidden,
     scale,
     FUSE_RMS_NORM: tl.constexpr,
+    HAS_SKIP_DXP: tl.constexpr,
     SAVE_DA: tl.constexpr,
     SAVE_DNW: tl.constexpr,
     NUM_Q: tl.constexpr,
@@ -665,23 +667,14 @@ def _residual_fused_bwd_kernel(
     rstd7 = tl.load(rstd_ptr + s_base + 7, mask=num_blocks > 7, other=0.0)
 
     if NUM_Q == 1:
-        lp = tl.load(logits_ptr + s_base + num_blocks)
         wp = tl.load(weights_ptr + s_base + num_blocks)
-        l0 = tl.load(logits_ptr + s_base + 0, mask=num_blocks > 0, other=0.0)
         w0 = tl.load(weights_ptr + s_base + 0, mask=num_blocks > 0, other=0.0)
-        l1 = tl.load(logits_ptr + s_base + 1, mask=num_blocks > 1, other=0.0)
         w1 = tl.load(weights_ptr + s_base + 1, mask=num_blocks > 1, other=0.0)
-        l2 = tl.load(logits_ptr + s_base + 2, mask=num_blocks > 2, other=0.0)
         w2 = tl.load(weights_ptr + s_base + 2, mask=num_blocks > 2, other=0.0)
-        l3 = tl.load(logits_ptr + s_base + 3, mask=num_blocks > 3, other=0.0)
         w3 = tl.load(weights_ptr + s_base + 3, mask=num_blocks > 3, other=0.0)
-        l4 = tl.load(logits_ptr + s_base + 4, mask=num_blocks > 4, other=0.0)
         w4 = tl.load(weights_ptr + s_base + 4, mask=num_blocks > 4, other=0.0)
-        l5 = tl.load(logits_ptr + s_base + 5, mask=num_blocks > 5, other=0.0)
         w5 = tl.load(weights_ptr + s_base + 5, mask=num_blocks > 5, other=0.0)
-        l6 = tl.load(logits_ptr + s_base + 6, mask=num_blocks > 6, other=0.0)
         w6 = tl.load(weights_ptr + s_base + 6, mask=num_blocks > 6, other=0.0)
-        l7 = tl.load(logits_ptr + s_base + 7, mask=num_blocks > 7, other=0.0)
         w7 = tl.load(weights_ptr + s_base + 7, mask=num_blocks > 7, other=0.0)
 
         dwp = tl.full([], 0.0, tl.float32)
@@ -855,6 +848,15 @@ def _residual_fused_bwd_kernel(
                 tl.store(da_ptr + s_base + 7, da7)
 
         if write_mask != 0:
+            lp = tl.load(logits_ptr + s_base + num_blocks)
+            l0 = tl.load(logits_ptr + s_base + 0, mask=num_blocks > 0, other=0.0)
+            l1 = tl.load(logits_ptr + s_base + 1, mask=num_blocks > 1, other=0.0)
+            l2 = tl.load(logits_ptr + s_base + 2, mask=num_blocks > 2, other=0.0)
+            l3 = tl.load(logits_ptr + s_base + 3, mask=num_blocks > 3, other=0.0)
+            l4 = tl.load(logits_ptr + s_base + 4, mask=num_blocks > 4, other=0.0)
+            l5 = tl.load(logits_ptr + s_base + 5, mask=num_blocks > 5, other=0.0)
+            l6 = tl.load(logits_ptr + s_base + 6, mask=num_blocks > 6, other=0.0)
+            l7 = tl.load(logits_ptr + s_base + 7, mask=num_blocks > 7, other=0.0)
             pp = (wp * dwp + dap * lp) * inv_h * rstd_p * rstd_p
             p0 = (w0 * dw0 + da0 * l0) * inv_h * rstd0 * rstd0
             p1 = (w1 * dw1 + da1 * l1) * inv_h * rstd1 * rstd1
@@ -897,6 +899,8 @@ def _residual_fused_bwd_kernel(
                     if not FUSE_RMS_NORM:
                         xp = tl.load(partial_ptr + p_off + cols, mask=in_col, other=0.0).to(tl.float32)
                     dxp = rstd_p * (wp * dy + dap * qv) - pp * xp
+                    if HAS_SKIP_DXP:
+                        dxp += tl.load(skip_dxp_ptr + p_off + cols, mask=in_col, other=0.0).to(tl.float32)
                     tl.store(dx_partial_ptr + p_off + cols, dxp.to(dx_partial_ptr.dtype.element_ty), mask=in_col)
                 if (write_mask & 1) != 0:
                     x = tl.load(b0_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32)
@@ -934,23 +938,14 @@ def _residual_fused_bwd_kernel(
         q_idx = tl.arange(0, Q_PAD)
         q_mask = q_idx < NUM_Q
 
-        lp = tl.load(logits_ptr + (s_base + num_blocks) * NUM_Q + q_idx, mask=q_mask, other=0.0)
         wp = tl.load(weights_ptr + (s_base + num_blocks) * NUM_Q + q_idx, mask=q_mask, other=0.0)
-        l0 = tl.load(logits_ptr + (s_base + 0) * NUM_Q + q_idx, mask=(num_blocks > 0) & q_mask, other=0.0)
         w0 = tl.load(weights_ptr + (s_base + 0) * NUM_Q + q_idx, mask=(num_blocks > 0) & q_mask, other=0.0)
-        l1 = tl.load(logits_ptr + (s_base + 1) * NUM_Q + q_idx, mask=(num_blocks > 1) & q_mask, other=0.0)
         w1 = tl.load(weights_ptr + (s_base + 1) * NUM_Q + q_idx, mask=(num_blocks > 1) & q_mask, other=0.0)
-        l2 = tl.load(logits_ptr + (s_base + 2) * NUM_Q + q_idx, mask=(num_blocks > 2) & q_mask, other=0.0)
         w2 = tl.load(weights_ptr + (s_base + 2) * NUM_Q + q_idx, mask=(num_blocks > 2) & q_mask, other=0.0)
-        l3 = tl.load(logits_ptr + (s_base + 3) * NUM_Q + q_idx, mask=(num_blocks > 3) & q_mask, other=0.0)
         w3 = tl.load(weights_ptr + (s_base + 3) * NUM_Q + q_idx, mask=(num_blocks > 3) & q_mask, other=0.0)
-        l4 = tl.load(logits_ptr + (s_base + 4) * NUM_Q + q_idx, mask=(num_blocks > 4) & q_mask, other=0.0)
         w4 = tl.load(weights_ptr + (s_base + 4) * NUM_Q + q_idx, mask=(num_blocks > 4) & q_mask, other=0.0)
-        l5 = tl.load(logits_ptr + (s_base + 5) * NUM_Q + q_idx, mask=(num_blocks > 5) & q_mask, other=0.0)
         w5 = tl.load(weights_ptr + (s_base + 5) * NUM_Q + q_idx, mask=(num_blocks > 5) & q_mask, other=0.0)
-        l6 = tl.load(logits_ptr + (s_base + 6) * NUM_Q + q_idx, mask=(num_blocks > 6) & q_mask, other=0.0)
         w6 = tl.load(weights_ptr + (s_base + 6) * NUM_Q + q_idx, mask=(num_blocks > 6) & q_mask, other=0.0)
-        l7 = tl.load(logits_ptr + (s_base + 7) * NUM_Q + q_idx, mask=(num_blocks > 7) & q_mask, other=0.0)
         w7 = tl.load(weights_ptr + (s_base + 7) * NUM_Q + q_idx, mask=(num_blocks > 7) & q_mask, other=0.0)
 
         dwp = tl.zeros((Q_PAD,), dtype=tl.float32)
@@ -1149,6 +1144,15 @@ def _residual_fused_bwd_kernel(
                 tl.store(da_ptr + (s_base + 7) * NUM_Q + q_idx, da7, mask=q_mask)
 
         if write_mask != 0:
+            lp = tl.load(logits_ptr + (s_base + num_blocks) * NUM_Q + q_idx, mask=q_mask, other=0.0)
+            l0 = tl.load(logits_ptr + (s_base + 0) * NUM_Q + q_idx, mask=(num_blocks > 0) & q_mask, other=0.0)
+            l1 = tl.load(logits_ptr + (s_base + 1) * NUM_Q + q_idx, mask=(num_blocks > 1) & q_mask, other=0.0)
+            l2 = tl.load(logits_ptr + (s_base + 2) * NUM_Q + q_idx, mask=(num_blocks > 2) & q_mask, other=0.0)
+            l3 = tl.load(logits_ptr + (s_base + 3) * NUM_Q + q_idx, mask=(num_blocks > 3) & q_mask, other=0.0)
+            l4 = tl.load(logits_ptr + (s_base + 4) * NUM_Q + q_idx, mask=(num_blocks > 4) & q_mask, other=0.0)
+            l5 = tl.load(logits_ptr + (s_base + 5) * NUM_Q + q_idx, mask=(num_blocks > 5) & q_mask, other=0.0)
+            l6 = tl.load(logits_ptr + (s_base + 6) * NUM_Q + q_idx, mask=(num_blocks > 6) & q_mask, other=0.0)
+            l7 = tl.load(logits_ptr + (s_base + 7) * NUM_Q + q_idx, mask=(num_blocks > 7) & q_mask, other=0.0)
             pp = tl.sum(tl.where(q_mask, wp * dwp + dap * lp, 0.0), axis=0) * inv_h * rstd_p * rstd_p
             p0 = tl.sum(tl.where(q_mask, w0 * dw0 + da0 * l0, 0.0), axis=0) * inv_h * rstd0 * rstd0
             p1 = tl.sum(tl.where(q_mask, w1 * dw1 + da1 * l1, 0.0), axis=0) * inv_h * rstd1 * rstd1
@@ -1235,6 +1239,8 @@ def _residual_fused_bwd_kernel(
                         xp = tl.load(partial_ptr + p_off + cols, mask=in_col, other=0.0).to(tl.float32)
                     dhat = tl.sum(wp[:, None] * dy + dap[:, None] * qv, axis=0)
                     dxp = rstd_p * dhat - pp * xp
+                    if HAS_SKIP_DXP:
+                        dxp += tl.load(skip_dxp_ptr + p_off + cols, mask=in_col, other=0.0).to(tl.float32)
                     tl.store(dx_partial_ptr + p_off + cols, dxp.to(dx_partial_ptr.dtype.element_ty), mask=in_col)
                 if (write_mask & 1) != 0:
                     x = tl.load(b0_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32)
@@ -1691,6 +1697,7 @@ class _BlockAttentionResidualFunction(torch.autograd.Function):
                 rstd,
                 *dx_ptrs,
                 dx_partial if dx_partial is not None else partial_2d,
+                partial_2d,
                 num_rows,
                 num_blocks,
                 num_blocks * hidden,
@@ -1698,6 +1705,7 @@ class _BlockAttentionResidualFunction(torch.autograd.Function):
                 hidden,
                 scale,
                 FUSE_RMS_NORM=False,
+                HAS_SKIP_DXP=False,
                 SAVE_DA=need_queries,
                 SAVE_DNW=False,
                 NUM_Q=num_q,
@@ -1907,6 +1915,7 @@ class _BlockAttentionResidualBlocksFunction(torch.autograd.Function):
             rstd,
             *dx_ptrs,
             dx_partial if dx_partial is not None else partial_2d,
+            partial_2d,
             num_rows,
             num_blocks,
             hidden,
@@ -1914,6 +1923,7 @@ class _BlockAttentionResidualBlocksFunction(torch.autograd.Function):
             hidden,
             scale,
             FUSE_RMS_NORM=False,
+            HAS_SKIP_DXP=False,
             SAVE_DA=need_queries,
             SAVE_DNW=False,
             NUM_Q=num_q,
@@ -1954,6 +1964,7 @@ class _BlockAttentionResidualBlocksRmsNormFunction(torch.autograd.Function):
         eps: float,
         norm_eps: float,
         out_dtype: torch.dtype,
+        skip_dxp_box: list[torch.Tensor | None] | None,
         *blocks: torch.Tensor,
     ) -> torch.Tensor:
         hidden = partial_block_states.shape[-1]
@@ -1968,6 +1979,7 @@ class _BlockAttentionResidualBlocksRmsNormFunction(torch.autograd.Function):
             out = torch.empty((num_q, *lead_shape, hidden), device=partial_block_states.device, dtype=out_dtype)
             ctx.save_for_backward(partial_block_states, queries, norm_weights, *blocks)
             ctx.meta = (num_rows, num_blocks, hidden, num_q, scale, partial_block_states.shape, out_dtype)
+            ctx.skip_dxp_box = skip_dxp_box
             return out
 
         partial_2d = partial_block_states.contiguous().reshape(num_rows, hidden)
@@ -2011,6 +2023,7 @@ class _BlockAttentionResidualBlocksRmsNormFunction(torch.autograd.Function):
         )
         ctx.save_for_backward(partial_2d, queries_2d, norm_w_2d, rstd, logits, weights, out_rstd, *blocks_2d)
         ctx.meta = (num_rows, num_blocks, hidden, num_q, scale, partial_block_states.shape, out_dtype)
+        ctx.skip_dxp_box = skip_dxp_box
         return out.reshape(num_q, *lead_shape, hidden)
 
     @staticmethod
@@ -2018,7 +2031,11 @@ class _BlockAttentionResidualBlocksRmsNormFunction(torch.autograd.Function):
     def backward(ctx, grad_out: torch.Tensor):
         num_rows, num_blocks, hidden, num_q, scale, partial_shape, out_dtype = ctx.meta
         need_partial, need_queries, need_norm_w = ctx.needs_input_grad[:3]
-        need_blocks = ctx.needs_input_grad[6 : 6 + num_blocks]
+        need_blocks = ctx.needs_input_grad[7 : 7 + num_blocks]
+        skip_dxp = None
+        if ctx.skip_dxp_box is not None:
+            skip_dxp = ctx.skip_dxp_box[0]
+            ctx.skip_dxp_box[0] = None
 
         if num_rows == 0:
             partial_block_states, queries, norm_weights, *blocks = ctx.saved_tensors
@@ -2029,11 +2046,12 @@ class _BlockAttentionResidualBlocksRmsNormFunction(torch.autograd.Function):
                 None,
                 None,
                 None,
+                None,
                 *(torch.zeros_like(b) if need else None for b, need in zip(blocks, need_blocks, strict=True)),
             )
 
         if not (need_partial or need_queries or need_norm_w or any(need_blocks)):
-            return (None, None, None, None, None, None, *((None,) * num_blocks))
+            return (None, None, None, None, None, None, None, *((None,) * num_blocks))
 
         partial_2d, queries_2d, norm_w_2d, rstd, logits, weights, out_rstd, *blocks_2d = ctx.saved_tensors
         total_states = num_blocks + 1
@@ -2069,6 +2087,8 @@ class _BlockAttentionResidualBlocksRmsNormFunction(torch.autograd.Function):
         block_h = min(256, _single_cta_block_h(hidden)) if num_q > 1 else _single_cta_block_h(hidden)
         q_pad = _q_pad(num_q)
 
+        has_skip_dxp = skip_dxp is not None and need_partial
+        skip_dxp_2d = skip_dxp.contiguous().reshape(num_rows, hidden) if has_skip_dxp else partial_2d
         _residual_fused_bwd_kernel[(num_rows,)](
             *b_ptrs,
             partial_2d,
@@ -2083,6 +2103,7 @@ class _BlockAttentionResidualBlocksRmsNormFunction(torch.autograd.Function):
             dnw_partial,
             *dx_ptrs,
             dx_partial if dx_partial is not None else partial_2d,
+            skip_dxp_2d,
             num_rows,
             num_blocks,
             hidden,
@@ -2090,6 +2111,7 @@ class _BlockAttentionResidualBlocksRmsNormFunction(torch.autograd.Function):
             hidden,
             scale,
             FUSE_RMS_NORM=True,
+            HAS_SKIP_DXP=has_skip_dxp,
             SAVE_DA=need_queries,
             SAVE_DNW=need_norm_w,
             NUM_Q=num_q,
@@ -2114,6 +2136,7 @@ class _BlockAttentionResidualBlocksRmsNormFunction(torch.autograd.Function):
             dx_partial.reshape(partial_shape) if dx_partial is not None else None,
             grad_queries,
             grad_norm_w,
+            None,
             None,
             None,
             None,
@@ -2442,10 +2465,11 @@ def fused_attention_residual_blocks_rms_norm(
     norm_eps: float,
     out_dtype: torch.dtype,
     *blocks: torch.Tensor,
+    skip_dxp_box: list[torch.Tensor | None] | None = None,
 ) -> torch.Tensor:
     """Fused zero-copy attention residual + ``Inkling2RMSNorm`` + cast returning contiguous ``[num_q, *lead, H]``."""
     return _BlockAttentionResidualBlocksRmsNormFunction.apply(
-        partial_block_states, queries, norm_weights, float(eps), float(norm_eps), out_dtype, *blocks
+        partial_block_states, queries, norm_weights, float(eps), float(norm_eps), out_dtype, skip_dxp_box, *blocks
     )
 
 
@@ -2494,6 +2518,14 @@ def warm_inkling2_residual_kernels(
                         )
                         rn_targets = (partial, blk_1, queries_f, norm_w) if req_q else (partial, blk_1)
                         torch.autograd.grad(out_rn.sum(), rn_targets)
+                        if num_q == 1 and partial_dtype == torch.float32:
+                            skip_box: list[torch.Tensor | None] = [
+                                torch.zeros(1, hidden, device=device, dtype=block_dtype)
+                            ]
+                            out_rn_skip = fused_attention_residual_blocks_rms_norm(
+                                partial, queries_f, norm_w, eps, eps, block_dtype, blk_1, skip_dxp_box=skip_box
+                            )
+                            torch.autograd.grad(out_rn_skip.sum(), rn_targets)
         if with_message_gate:
             for h_dtype in {block_dtype, torch.float32}:
                 h = torch.zeros(1, hidden, device=device, dtype=h_dtype, requires_grad=True)

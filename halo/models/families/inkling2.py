@@ -62,6 +62,8 @@ UPSTREAM_TEXT_MODEL_FORWARD = inkling2_modeling.Inkling2TextModel.forward
 UPSTREAM_LOOP_GET_RELATIVE_DISTANCE = inkling2_loop_modeling.get_relative_distance
 UPSTREAM_MESSAGE_ATTENTION_RESIDUAL_FORWARD = inkling2_loop_modeling.Inkling2LoopMessageAttentionResidual.forward
 
+# Plain frozen projections at or below this output width pack with LoRA A weights into one bandwidth-bound GEMM.
+_TINY_PROJ_MAX_OUT = 128
 # Set on the forward's ``position_ids``: per kernel size, the convolution taps that cross a document start, and
 # whether a row restarts.
 _CROSSING_TAPS_ATTR = "_inkling2_crossing_taps"
@@ -379,9 +381,9 @@ def _extract_shared_proj_spec(
 
 
 class _FusedSharedInputProjections(torch.autograd.Function):
-    """Run multiple frozen-base (with optional PEFT LoRA) projections sharing one input ``x`` in a single autograd
-    node: packs all LoRA ``A`` GEMMs into one ``[N, H] @ [H, sum_r]`` pass in forward and backward, and accumulates
-    ``grad_x`` in place via ``addmm_`` so only one ``[N, H]`` gradient buffer is ever allocated."""
+    """Run multiple frozen-base (with optional PEFT LoRA) projections sharing one input ``x`` in one autograd node:
+    packs all LoRA ``A`` and tiny frozen projections into one ``[N, H] @ [H, sum_small]`` pass in forward and backward,
+    and accumulates ``grad_x`` in place via ``addmm_`` so only one ``[N, H]`` gradient buffer is ever allocated."""
 
     @staticmethod
     def forward(
@@ -404,11 +406,13 @@ class _FusedSharedInputProjections(torch.autograd.Function):
         lora_bs: list[torch.Tensor] = []
         lora_ranks: list[int] = []
         lora_slot_indices: list[int] = []
+        tiny_slot_indices: list[int] = []
+        tiny_widths: list[int] = []
         tensor_offsets: list[int] = []
         any_need_a = False
         any_need_b = False
         off = 0
-        for idx, (_out_f, _scaling, _a_dtype, _b_dtype, rank) in enumerate(slot_meta):
+        for idx, (out_f, _scaling, _a_dtype, _b_dtype, rank) in enumerate(slot_meta):
             tensor_offsets.append(off)
             w = tensors[off]
             w_c = w if w.dtype == compute_dtype else w.to(compute_dtype)
@@ -426,31 +430,54 @@ class _FusedSharedInputProjections(torch.autograd.Function):
                 any_need_b = any_need_b or ctx.needs_input_grad[3 + off + 2]
                 off += 3
             else:
+                if out_f <= _TINY_PROJ_MAX_OUT:
+                    tiny_slot_indices.append(idx)
+                    tiny_widths.append(out_f)
                 off += 1
 
+        # Pack all tiny bandwidth-bound matrices (LoRA A + small plain frozen heads like sink/weight_proj) into 1 GEMM.
+        small_ws = [*lora_as, *(ws[idx] for idx in tiny_slot_indices)]
         h_cat = None
         h_by_slot: dict[int, torch.Tensor] = {}
-        if lora_as:
-            a_cat = lora_as[0] if len(lora_as) == 1 else torch.cat(lora_as, dim=0)
-            h_cat = torch.mm(x_2d, a_cat.t())
-            h_slices = (h_cat,) if len(lora_as) == 1 else torch.split(h_cat, lora_ranks, dim=1)
-            for slot_i, h_i in zip(lora_slot_indices, h_slices, strict=True):
-                h_by_slot[slot_i] = h_i
+        tiny_out_by_slot: dict[int, torch.Tensor] = {}
+        if small_ws:
+            small_w_cat = small_ws[0] if len(small_ws) == 1 else torch.cat(small_ws, dim=0)
+            small_out_cat = torch.mm(x_2d, small_w_cat.t())
+            lora_total = sum(lora_ranks)
+            if lora_as:
+                h_cat = small_out_cat[:, :lora_total]
+                h_slices = (h_cat,) if len(lora_as) == 1 else torch.split(h_cat, lora_ranks, dim=1)
+                for slot_i, h_i in zip(lora_slot_indices, h_slices, strict=True):
+                    h_by_slot[slot_i] = h_i
+            if tiny_slot_indices:
+                tiny_block = small_out_cat[:, lora_total:]
+                tiny_slices = (
+                    (tiny_block,) if len(tiny_slot_indices) == 1 else torch.split(tiny_block, tiny_widths, dim=1)
+                )
+                for slot_i, t_out in zip(tiny_slot_indices, tiny_slices, strict=True):
+                    tiny_out_by_slot[slot_i] = t_out.contiguous() if len(small_ws) > 1 else t_out
 
         lora_pos = {slot_i: pos for pos, slot_i in enumerate(lora_slot_indices)}
         outs: list[torch.Tensor] = []
         for idx in range(n_slots):
-            out = torch.mm(x_2d, ws[idx].t())
-            if idx in lora_pos:
-                pos = lora_pos[idx]
-                out.addmm_(h_by_slot[idx], lora_bs[pos].t(), alpha=slot_meta[idx][1])
+            if idx in tiny_out_by_slot:
+                out = tiny_out_by_slot[idx]
+            else:
+                out = torch.mm(x_2d, ws[idx].t())
+                if idx in lora_pos:
+                    pos = lora_pos[idx]
+                    out.addmm_(h_by_slot[idx], lora_bs[pos].t(), alpha=slot_meta[idx][1])
             outs.append(out.view(*in_shape[:-1], slot_meta[idx][0]))
 
         need_x = ctx.needs_input_grad[0]
         save_b = need_x or any_need_a
+        # Copy h_cat to a compact contiguous buffer only when tiny outputs shared its storage so tiny_out_cat can free.
+        saved_h = None
+        if any_need_b and h_cat is not None:
+            saved_h = h_cat.contiguous() if tiny_slot_indices else h_cat
         ctx.save_for_backward(
             x_2d if any_need_a else None,
-            h_cat if any_need_b else None,
+            saved_h,
             *(ws if need_x else ()),
             *(lora_as if need_x else ()),
             *(lora_bs if save_b else ()),
@@ -460,6 +487,7 @@ class _FusedSharedInputProjections(torch.autograd.Function):
             tuple(tensor_offsets),
             tuple(lora_slot_indices),
             tuple(lora_ranks),
+            frozenset(tiny_slot_indices),
             in_shape,
             x.dtype,
             compute_dtype,
@@ -477,6 +505,7 @@ class _FusedSharedInputProjections(torch.autograd.Function):
             tensor_offsets,
             lora_slot_indices,
             lora_ranks,
+            tiny_slot_set,
             in_shape,
             x_dtype,
             compute_dtype,
@@ -541,37 +570,49 @@ class _FusedSharedInputProjections(torch.autograd.Function):
                     else:
                         all_active_lora_need_a = False
 
-        dh_cat = None
-        if active_dh:
-            dh_cat = active_dh[0] if len(active_dh) == 1 else torch.cat(active_dh, dim=1)
-            if active_lora_need_a:
-                if all_active_lora_need_a:
-                    dh_a = dh_cat
-                    ga_ranks = [dh.shape[1] for dh in active_dh]
-                else:
-                    dh_a = (
-                        active_dh[active_lora_need_a[0][0]]
-                        if len(active_lora_need_a) == 1
-                        else torch.cat([active_dh[i] for i, _, _ in active_lora_need_a], dim=1)
-                    )
-                    ga_ranks = [active_dh[i].shape[1] for i, _, _ in active_lora_need_a]
-                ga_cat = torch.mm(dh_a.t(), x_2d)
-                ga_slices = (ga_cat,) if len(ga_ranks) == 1 else torch.split(ga_cat, ga_ranks, dim=0)
-                for (_, grad_idx, a_dtype), ga in zip(active_lora_need_a, ga_slices, strict=True):
-                    grad_tensors[grad_idx] = ga if ga.dtype == a_dtype else ga.to(a_dtype)
+        dh_a_all = None
+        if active_dh and active_lora_need_a:
+            if all_active_lora_need_a:
+                dh_a_all = active_dh[0] if len(active_dh) == 1 else torch.cat(active_dh, dim=1)
+                dh_a = dh_a_all
+                ga_ranks = [dh.shape[1] for dh in active_dh]
+            else:
+                dh_a = (
+                    active_dh[active_lora_need_a[0][0]]
+                    if len(active_lora_need_a) == 1
+                    else torch.cat([active_dh[i] for i, _, _ in active_lora_need_a], dim=1)
+                )
+                ga_ranks = [active_dh[i].shape[1] for i, _, _ in active_lora_need_a]
+            ga_cat = torch.mm(dh_a.t(), x_2d)
+            ga_slices = (ga_cat,) if len(ga_ranks) == 1 else torch.split(ga_cat, ga_ranks, dim=0)
+            for (_, grad_idx, a_dtype), ga in zip(active_lora_need_a, ga_slices, strict=True):
+                grad_tensors[grad_idx] = ga if ga.dtype == a_dtype else ga.to(a_dtype)
 
         grad_x = None
         if need_x:
+            small_dx_dy: list[torch.Tensor] = list(active_dh)
+            small_dx_w: list[torch.Tensor] = list(active_a)
             for idx, dy in enumerate(dys):
                 if dy is None:
+                    continue
+                if idx in tiny_slot_set:
+                    small_dx_dy.append(dy)
+                    small_dx_w.append(ws[idx])
                     continue
                 if grad_x is None:
                     grad_x = torch.mm(dy, ws[idx])
                 else:
                     grad_x.addmm_(dy, ws[idx])
-            if grad_x is not None and dh_cat is not None:
-                a_active = active_a[0] if len(active_a) == 1 else torch.cat(active_a, dim=0)
-                grad_x.addmm_(dh_cat, a_active)
+            if small_dx_dy:
+                if dh_a_all is not None and len(small_dx_dy) == len(active_dh):
+                    dy_small = dh_a_all
+                else:
+                    dy_small = small_dx_dy[0] if len(small_dx_dy) == 1 else torch.cat(small_dx_dy, dim=1)
+                w_small = small_dx_w[0] if len(small_dx_w) == 1 else torch.cat(small_dx_w, dim=0)
+                if grad_x is None:
+                    grad_x = torch.mm(dy_small, w_small)
+                else:
+                    grad_x.addmm_(dy_small, w_small)
             if grad_x is not None:
                 if grad_x.dtype != x_dtype:
                     grad_x = grad_x.to(x_dtype)
@@ -702,8 +743,10 @@ def _apply_residual_rms_norm_cast(
     blocks: tuple[torch.Tensor, ...],
     partial_block_states: torch.Tensor,
     out_dtype: torch.dtype,
-) -> tuple[torch.Tensor, ...]:
-    """Fuse ``BlockAttentionResidual`` with ``Inkling2RMSNorm`` + output cast so no fp32 pre-norm state is saved."""
+    *,
+    skip_dxp_box: list[torch.Tensor | None] | None = None,
+) -> tuple[tuple[torch.Tensor, ...], bool]:
+    """Fuse ``BlockAttentionResidual`` with ``Inkling2RMSNorm`` + output cast; returns ``(outputs, fused_used)``."""
     if (
         isinstance(residual_mod, inkling2_modeling.Inkling2BlockAttentionResidual)
         and not _has_module_hooks(residual_mod)
@@ -729,10 +772,11 @@ def _apply_residual_rms_norm_cast(
                 next(iter(eps_vals)),
                 out_dtype,
                 *blocks,
+                skip_dxp_box=skip_dxp_box,
             )
-            return out.unbind(0)
+            return out.unbind(0), True
     res = residual_mod(blocks, partial_block_states)
-    return tuple(_apply_rms_norm_cast(norm, state, out_dtype) for norm, state in zip(norms, res, strict=True))
+    return tuple(_apply_rms_norm_cast(norm, state, out_dtype) for norm, state in zip(norms, res, strict=True)), False
 
 
 def _apply_post_conv_residual(
@@ -744,6 +788,7 @@ def _apply_post_conv_residual(
     cache,
     conv_mask: torch.Tensor | None,
     extra: dict,
+    skip_add_res_grad_box: list[torch.Tensor | None] | None = None,
 ) -> torch.Tensor:
     """Fuse ``post_attention_convolution`` / ``post_mlp_convolution`` with the fp32 residual add and output cast."""
     if (
@@ -770,14 +815,16 @@ def _apply_post_conv_residual(
             *(() if add_residual is None else (add_residual,)),
         )
         if mask_ok and supports_fused_short_conv(*tensors):
+            defer_res = skip_add_res_grad_box is not None and add_residual is not None
             return fused_static_short_conv(
                 hidden_states,
                 weight,
                 bias,
                 conv_mask,
                 positions,
-                add_residual=add_residual,
+                add_residual=add_residual.detach() if defer_res else add_residual,
                 out_dtype=out_dtype,
+                skip_add_res_grad_box=skip_add_res_grad_box if defer_res else None,
             )
     out = conv(hidden_states, cache=cache, conv_mask=conv_mask, **extra)
     if add_residual is None:
@@ -814,7 +861,7 @@ def _decoder_layer_blocks_forward(
             k_in = _apply_rms_norm_cast(self.k_input_layernorm, hidden_states, dtype)
             v_in = _apply_rms_norm_cast(self.v_input_layernorm, hidden_states, dtype)
         else:
-            q_in, k_in, v_in = _apply_residual_rms_norm_cast(
+            (q_in, k_in, v_in), _ = _apply_residual_rms_norm_cast(
                 self.attention_input,
                 (self.q_input_layernorm, self.k_input_layernorm, self.v_input_layernorm),
                 blocks,
@@ -835,7 +882,7 @@ def _decoder_layer_blocks_forward(
         if self.attention_input is None:
             attn_in = _apply_rms_norm_cast(self.input_layernorm, hidden_states, dtype)
         else:
-            (attn_in,) = _apply_residual_rms_norm_cast(
+            (attn_in,), _ = _apply_residual_rms_norm_cast(
                 self.attention_input, (self.input_layernorm,), blocks, hidden_states, dtype
             )
         hidden_states, _ = self.self_attn(
@@ -868,16 +915,33 @@ def _decoder_layer_blocks_forward(
             extra=extra,
         )
     prefetched = _maybe_prefetch_mlp_frozen_bank(self.mlp, dtype, hidden_states.shape[0] * hidden_states.shape[1])
+    skip_box: list[torch.Tensor | None] | None = (
+        [None] if (torch.is_grad_enabled() and residual.requires_grad) else None
+    )
     try:
-        (mlp_in,) = _apply_residual_rms_norm_cast(
-            self.mlp_input, (self.post_attention_layernorm,), blocks, hidden_states, dtype
+        (mlp_in,), fused_mlp_in = _apply_residual_rms_norm_cast(
+            self.mlp_input, (self.post_attention_layernorm,), blocks, hidden_states, dtype, skip_dxp_box=skip_box
         )
         hidden_states = self.mlp(mlp_in)
     finally:
         if prefetched:
             clear_prefetched_frozen_bank(hidden_states.device)
+    defer_res_grad = (
+        fused_mlp_in
+        and skip_box is not None
+        and mlp_in.requires_grad
+        and hidden_states.requires_grad
+        and hidden_states.shape == residual.shape
+    )
     return _apply_post_conv_residual(
-        self.post_mlp_convolution, hidden_states, residual, dtype, cache=cache, conv_mask=conv_mask, extra=extra
+        self.post_mlp_convolution,
+        hidden_states,
+        residual,
+        dtype,
+        cache=cache,
+        conv_mask=conv_mask,
+        extra=extra,
+        skip_add_res_grad_box=skip_box if defer_res_grad else None,
     )
 
 
@@ -1003,7 +1067,7 @@ def _text_model_forward(upstream):
             hidden_states = new_hidden_states
         if blocks and blocks[-1].device != hidden_states.device:
             blocks = [b.to(hidden_states.device) for b in blocks]
-        (hidden_states,) = _apply_residual_rms_norm_cast(
+        (hidden_states,), _ = _apply_residual_rms_norm_cast(
             self.final_input, (self.norm,), tuple(blocks), hidden_states, inputs_embeds.dtype
         )
         return inkling2_modeling.MoeModelOutputWithPast(last_hidden_state=hidden_states, cache=None)
@@ -1262,6 +1326,53 @@ def _is_plain_wrapper(module: nn.Module, expected_types: tuple[type, ...]) -> bo
     return type(module) in expected_types and "forward" not in module.__dict__ and not _has_module_hooks(module)
 
 
+def _run_fused_kv_projection(
+    kv_mod: nn.Module,
+    kv_hidden_states: torch.Tensor,
+    input_shape: tuple[int, ...],
+    conv_mask: torch.Tensor | None,
+    cache_offset: int,
+    kwargs: dict,
+) -> torch.Tensor:
+    """Fuse ``kv_mod.linear`` with ``kv_mod.sconv.weight_proj`` on full-attention dynamic convolutions so both share
+    one packed tiny GEMM and one in-place ``grad_x.addmm_``."""
+    sconv = getattr(kv_mod, "sconv", None)
+    if (
+        kwargs.get("seq_idx") is None
+        and _is_plain_wrapper(
+            kv_mod,
+            (inkling2_modeling.Inkling2KeyValueProjection, inkling2_loop_modeling.Inkling2LoopKeyValueProjection),
+        )
+        and _is_plain_wrapper(
+            sconv,
+            (
+                inkling2_modeling.Inkling2DynamicShortConvolution,
+                inkling2_loop_modeling.Inkling2LoopDynamicShortConvolution,
+            ),
+        )
+    ):
+        positions = _resolve_conv_positions(sconv, kv_hidden_states)
+        mask_ok = (
+            conv_mask is None
+            or (conv_mask.is_cuda and conv_mask.numel() == kv_hidden_states.shape[0] * kv_hidden_states.shape[1])
+        ) and (positions is None or positions.is_cuda)
+        lin_spec = _extract_shared_proj_spec(kv_mod.linear, kv_hidden_states)
+        wp_spec = _extract_shared_proj_spec(sconv.weight_proj, kv_hidden_states)
+        if (
+            mask_ok
+            and lin_spec is not None
+            and wp_spec is not None
+            and lin_spec[4] == wp_spec[4]
+            and supports_fused_short_conv(kv_hidden_states, sconv.static_weight, wp_spec[0])
+        ):
+            states, dynamic_weights = _apply_fused_shared_projections(kv_hidden_states, [lin_spec, wp_spec])
+            states = fused_dynamic_short_conv(
+                states, sconv.static_weight, dynamic_weights, conv_mask, positions, sconv.num_heads
+            )
+            return kv_mod.norm(states.view(*input_shape, -1, kv_mod.head_dim)).transpose(1, 2)
+    return kv_mod(kv_hidden_states, cache=None, conv_mask=conv_mask, cache_offset=cache_offset, **kwargs)
+
+
 def _run_fused_gated_attention(
     attn_mod: nn.Module,
     hidden_states: torch.Tensor,
@@ -1332,7 +1443,7 @@ def _run_fused_gated_attention(
         )
         key_states = k_mod.norm(k_states.view(*input_shape, -1, k_mod.head_dim)).transpose(1, 2)
     else:
-        key_states = k_mod(key_hidden_states, cache=None, conv_mask=conv_mask, cache_offset=cache_offset, **kwargs)
+        key_states = _run_fused_kv_projection(k_mod, key_hidden_states, input_shape, conv_mask, cache_offset, kwargs)
 
     if "v" in fused_outs:
         v_states = v_mod.sconv(
@@ -1340,7 +1451,9 @@ def _run_fused_gated_attention(
         )
         value_states = v_mod.norm(v_states.view(*input_shape, -1, v_mod.head_dim)).transpose(1, 2)
     else:
-        value_states = v_mod(value_hidden_states, cache=None, conv_mask=conv_mask, cache_offset=cache_offset, **kwargs)
+        value_states = _run_fused_kv_projection(
+            v_mod, value_hidden_states, input_shape, conv_mask, cache_offset, kwargs
+        )
 
     if "rel" in fused_outs:
         rel_states = fused_outs["rel"].view(*input_shape, rel_mod.num_heads, -1)

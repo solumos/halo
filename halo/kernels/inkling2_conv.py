@@ -238,8 +238,9 @@ class _FusedStaticShortConv(torch.autograd.Function):
         bias: torch.Tensor | None,
         conv_mask: torch.Tensor | None,
         position_ids: torch.Tensor | None,
-        add_residual: torch.Tensor | None = None,
-        out_dtype: torch.dtype | None = None,
+        add_residual: torch.Tensor | None,
+        out_dtype: torch.dtype | None,
+        skip_add_res_grad_box: list[torch.Tensor | None] | None,
     ) -> torch.Tensor:
         batch, seq_len, hidden = hidden_states.shape
         kernel_size = weight.shape[-1]
@@ -299,6 +300,7 @@ class _FusedStaticShortConv(torch.autograd.Function):
             x_c.dtype,
             None if res_c is None else res_c.dtype,
         )
+        ctx.skip_add_res_grad_box = skip_add_res_grad_box
         return out
 
     @staticmethod
@@ -320,7 +322,11 @@ class _FusedStaticShortConv(torch.autograd.Function):
         ) = ctx.meta
         dy_c = grad_out.contiguous()
         need_x = ctx.needs_input_grad[0]
-        need_add_res = add_res_dtype is not None and ctx.needs_input_grad[5]
+        if ctx.skip_add_res_grad_box is not None:
+            ctx.skip_add_res_grad_box[0] = dy_c
+            need_add_res = False
+        else:
+            need_add_res = add_res_dtype is not None and ctx.needs_input_grad[5]
 
         grad_x = None
         grad_add_res = None
@@ -398,7 +404,7 @@ class _FusedStaticShortConv(torch.autograd.Function):
             else:
                 grad_b = (dy_c.float().sum(dim=(0, 1)) * inv_scale).to(bias_dtype)
 
-        return grad_x, grad_w, grad_b, None, None, grad_add_res, None
+        return grad_x, grad_w, grad_b, None, None, grad_add_res, None, None
 
 
 @triton.jit(do_not_specialize=["batch", "seq_len", "num_heads", "pos_batch_stride"])
@@ -786,10 +792,14 @@ def fused_static_short_conv(
     position_ids: torch.Tensor | None,
     add_residual: torch.Tensor | None = None,
     out_dtype: torch.dtype | None = None,
+    *,
+    skip_add_res_grad_box: list[torch.Tensor | None] | None = None,
 ) -> torch.Tensor:
     """``(causal_conv1d(masked(x), weight, bias) + x) / sqrt(K + 1)``, optionally fused with ``+ add_residual`` and
     casting to ``out_dtype`` while respecting document starts in ``position_ids``."""
-    return _FusedStaticShortConv.apply(hidden_states, weight, bias, conv_mask, position_ids, add_residual, out_dtype)
+    return _FusedStaticShortConv.apply(
+        hidden_states, weight, bias, conv_mask, position_ids, add_residual, out_dtype, skip_add_res_grad_box
+    )
 
 
 def fused_dynamic_short_conv(
