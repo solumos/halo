@@ -3,10 +3,25 @@
 offline GRPO's per-completion one, both of which cut completions plainly at ``max_completion_length``."""
 
 import copy
+from functools import partial
 
 import pytest
+from datasets import Dataset
 
-from halo.data.pipeline.prompt_completion import tokenize_completions_jointly, tokenize_prompt_completions
+from halo.data.pipeline.map_cache_key import map_cache_file_name
+from halo.data.pipeline.preferences import (
+    prepare_generative_dataset,
+    prepare_preference_datasets,
+    render_preference_batch,
+    render_preference_row,
+)
+from halo.data.pipeline.prompt_completion import (
+    render_prompt_completions_batch,
+    tokenize_completions_jointly,
+    tokenize_prompt_completions,
+)
+from halo.data.pipeline.text_rows import prepare_generative_batch, prepare_generative_row
+from scripts.training.grpo.offline import render_offline_grpo_batch, render_offline_grpo_row
 from tests.common.models import QWEN3_0_6B
 from tests.common.tokenizers import load_cached_tokenizer
 
@@ -217,8 +232,8 @@ def test_split_jointly_batches_fast_tokenizer_in_one_call():
                 }
             return super().__call__(text, **kwargs)
 
-    fast_tok = _BatchedFastCharTokenizer(merges={"ab": 100})
-    slow_tok = CharTokenizer(merges={"ab": 100})
+    fast_tok = _BatchedFastCharTokenizer()
+    slow_tok = CharTokenizer()
     got = tokenize_prompt_completions(
         "xa",
         ("by", "cz"),
@@ -243,6 +258,99 @@ def test_split_jointly_batches_fast_tokenizer_in_one_call():
     # Expect exactly 1 batched list call (plus the 1 empty-string probe from lacks_emitted_bos).
     batched_calls = [c for c in fast_tok.calls if isinstance(c, list)]
     assert batched_calls == [["xa", "xaby", "xacz"]]
+
+
+def test_batched_preference_offline_grpo_and_generative_render_parity(monkeypatch, tmp_path):
+    """Batched preference, offline GRPO, and generative renders match single-row helpers bit-for-bit using a single
+    batched apply_chat_template call."""
+    monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path))
+    tok = load_cached_tokenizer(QWEN3_0_6B)
+
+    pref_rows = [
+        {
+            "prompt": [{"role": "user", "content": f"Question {i}?"}],
+            "chosen": [{"role": "assistant", "content": f"Good answer {i}."}],
+            "rejected": [{"role": "assistant", "content": f"Bad answer {i}."}],
+        }
+        for i in range(4)
+    ]
+    pref_batch = {k: [r[k] for r in pref_rows] for k in pref_rows[0]}
+
+    batched_template_calls = 0
+    orig_apply = tok.apply_chat_template
+
+    def _spy(convs, *args, **kwargs):
+        nonlocal batched_template_calls
+        if isinstance(convs, list) and convs and isinstance(convs[0], list):
+            batched_template_calls += 1
+        return orig_apply(convs, *args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(tok, "apply_chat_template", _spy)
+        got_pref = render_preference_batch(pref_batch, tok)
+    assert batched_template_calls == 1
+    ref_pref = [render_preference_row(copy.deepcopy(r), tok) for r in pref_rows]
+    for col in ("prompt", "chosen", "rejected"):
+        assert got_pref[col] == [r[col] for r in ref_pref]
+
+    # Offline GRPO batch parity + single batched apply_chat_template call.
+    grpo_rows = [
+        {
+            "prompt": [{"role": "user", "content": f"Solve {i}"}],
+            "completions": [
+                [{"role": "assistant", "content": f"Ans A {i}"}],
+                [{"role": "assistant", "content": f"Ans B {i}"}],
+            ],
+        }
+        for i in range(3)
+    ]
+    grpo_batch = {k: [r[k] for r in grpo_rows] for k in grpo_rows[0]}
+    batched_template_calls = 0
+    with monkeypatch.context() as mp:
+        mp.setattr(tok, "apply_chat_template", _spy)
+        got_grpo = render_offline_grpo_batch(grpo_batch, tok, None, None)
+    assert batched_template_calls == 1
+    ref_grpo = [render_offline_grpo_row(copy.deepcopy(r), tok, None, None) for r in grpo_rows]
+    assert got_grpo["prompt"] == [r["prompt"] for r in ref_grpo]
+    assert got_grpo["completions"] == [r["completions"] for r in ref_grpo]
+
+    # Generative batch parity without cross-row padding across None, 0, and bounded caps + left truncation.
+    gen_batch = {"prompt": [r["prompt"] for r in pref_rows]}
+    for side in ("right", "left"):
+        tok.truncation_side = side
+        for cap in (None, 0, 12):
+            got_gen = prepare_generative_batch(gen_batch, tok, max_length=cap)
+            ref_gen = [prepare_generative_row({"prompt": r["prompt"]}, tok, max_length=cap) for r in pref_rows]
+            assert got_gen["input_ids"] == [r["input_ids"] for r in ref_gen]
+            assert got_gen["attention_mask"] == [r["attention_mask"] for r in ref_gen]
+    tok.truncation_side = "right"
+
+    # Skywork-Reward (no prompt column) + extra margin column preservation via Dataset.map(..., batched=True).
+    skywork = Dataset.from_list(
+        [
+            {
+                "chosen": [{"role": "user", "content": "q"}, {"role": "assistant", "content": "good"}],
+                "rejected": [{"role": "user", "content": "q"}, {"role": "assistant", "content": "bad"}],
+                "margin": 0.5,
+            }
+        ]
+    )
+    tr_out, ev_out = prepare_preference_datasets(skywork, skywork, tok, num_proc=1)
+    assert (
+        tr_out[0]["margin"] == 0.5 and "prompt" in tr_out.column_names and ev_out[0]["chosen"] == tr_out[0]["chosen"]
+    )
+    gen_out = prepare_generative_dataset(skywork, tok, max_prompt_length=64, num_proc=1)
+    assert len(gen_out[0]["input_ids"]) > 0
+
+    # Single-row empty completions, length validation, and cache-key fingerprinting.
+    p_one, c_one = render_prompt_completions_batch(tok, [pref_rows[0]["prompt"]], [[]])
+    assert len(p_one) == 1 and c_one == [[]]
+    assert render_prompt_completions_batch(tok, [], []) == ([], [])
+    with pytest.raises(ValueError, match="equal length"):
+        render_prompt_completions_batch(tok, [pref_rows[0]["prompt"]], [[]], template_kwargs_list=[])
+    assert map_cache_file_name(
+        "map", partial(render_preference_batch, tokenizer=tok), skywork, "pref", {"batched": True}
+    ).endswith(".arrow")
 
 
 if __name__ == "__main__":

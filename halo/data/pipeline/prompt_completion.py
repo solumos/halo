@@ -1,13 +1,24 @@
 """One prompt and its completions, rendered and tokenized the same way wherever a trainer stores them as text."""
 
 from collections.abc import Callable, Iterable, Sequence
+from functools import partial
 from typing import Any
 
 from transformers import PreTrainedTokenizerBase
 
-from halo.data.chat_render import lacks_emitted_bos
+from halo.data.chat_render import lacks_emitted_bos, render_chat_template, resolve_template_conversation
 from halo.data.turn_markers import lacks_terminator
 from halo.models.introspection.context_window import is_bounded_length
+
+
+def _strip_prompt_prefix(prompt_text: str, full_text: str, field: str) -> str:
+    if not full_text.startswith(prompt_text):
+        raise ValueError(
+            f"Chat template broke the prefix invariant: template(prompt + {field}) does not start "
+            "with template(prompt), so the completion cannot be split off. "
+            f"prompt head: {prompt_text[:120]!r} / full head: {full_text[:120]!r}"
+        )
+    return full_text[len(prompt_text) :]
 
 
 def render_prompt_completions(
@@ -19,17 +30,63 @@ def render_prompt_completions(
     completion never renders alone: strict templates (Qwen3.5) refuse assistant-only lists, and a BOS-emitting template
     would put a BOS mid-sequence."""
     prompt_text = render(prompt_messages)
-    completion_texts = []
-    for field, messages in completions:
-        full_text = render(prompt_messages + messages)
-        if not full_text.startswith(prompt_text):
-            raise ValueError(
-                f"Chat template broke the prefix invariant: template(prompt + {field}) does not start "
-                "with template(prompt), so the completion cannot be split off. "
-                f"prompt head: {prompt_text[:120]!r} / full head: {full_text[:120]!r}"
-            )
-        completion_texts.append(full_text[len(prompt_text) :])
+    completion_texts = [
+        _strip_prompt_prefix(prompt_text, render(prompt_messages + messages), field) for field, messages in completions
+    ]
     return prompt_text, completion_texts
+
+
+def render_prompt_completions_batch(
+    tokenizer: PreTrainedTokenizerBase,
+    prompts: Sequence[list[dict[str, Any]]],
+    completion_groups: Sequence[Sequence[tuple[str, list[dict[str, Any]]]]],
+    *,
+    template_kwargs_list: Sequence[dict[str, Any]] | None = None,
+) -> tuple[list[str], list[list[str]]]:
+    """Batched equivalent of :func:`render_prompt_completions`, rendering all prompts and prompt+completion
+    conversations in one ``apply_chat_template`` call when no per-row template kwargs are present."""
+    n_rows = len(prompts)
+    if len(completion_groups) != n_rows:
+        raise ValueError(f"prompts ({n_rows}) and completion_groups ({len(completion_groups)}) must have equal length")
+    if template_kwargs_list is not None and len(template_kwargs_list) != n_rows:
+        raise ValueError(
+            f"prompts ({n_rows}) and template_kwargs_list ({len(template_kwargs_list)}) must have equal length"
+        )
+    if n_rows == 0:
+        return [], []
+    if template_kwargs_list is None or all(not kw for kw in template_kwargs_list):
+        all_convs: list[Any] = [resolve_template_conversation(tokenizer, p, with_tools=False) for p in prompts]
+        for prompt_msgs, group in zip(prompts, completion_groups, strict=True):
+            for _field, comp_msgs in group:
+                all_convs.append(resolve_template_conversation(tokenizer, prompt_msgs + comp_msgs, with_tools=False))
+        rendered: list[str] | None = None
+        try:
+            out = tokenizer.apply_chat_template(all_convs, tokenize=False, add_generation_prompt=False)
+            if isinstance(out, list) and len(out) == len(all_convs) and all(isinstance(t, str) for t in out):
+                rendered = out
+        except Exception:
+            rendered = None
+        if rendered is not None:
+            prompt_texts = rendered[:n_rows]
+            completion_texts_batch: list[list[str]] = []
+            cursor = n_rows
+            for prompt_text, group in zip(prompt_texts, completion_groups, strict=True):
+                row_comps: list[str] = []
+                for field, _comp_msgs in group:
+                    full_text = rendered[cursor]
+                    cursor += 1
+                    row_comps.append(_strip_prompt_prefix(prompt_text, full_text, field))
+                completion_texts_batch.append(row_comps)
+            return prompt_texts, completion_texts_batch
+
+    prompt_texts_fb: list[str] = []
+    completion_texts_fb: list[list[str]] = []
+    kwargs_iter = template_kwargs_list if template_kwargs_list is not None else [{}] * n_rows
+    for prompt_msgs, group, kw in zip(prompts, completion_groups, kwargs_iter, strict=True):
+        p_text, c_texts = render_prompt_completions(partial(render_chat_template, tokenizer, **kw), prompt_msgs, group)
+        prompt_texts_fb.append(p_text)
+        completion_texts_fb.append(c_texts)
+    return prompt_texts_fb, completion_texts_fb
 
 
 def _split_jointly(

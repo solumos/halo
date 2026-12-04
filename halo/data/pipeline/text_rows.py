@@ -9,7 +9,9 @@ from transformers import PreTrainedTokenizer
 from halo.data.chat_render import (
     render_chat_template,
     render_conversation,
+    resolve_template_conversation,
     tokenize_rendered,
+    tokenize_rendered_batch,
     tokenize_training_conversation,
 )
 from halo.data.conversation import (
@@ -105,6 +107,58 @@ def prepare_generative_row(row, tokenizer, max_length, tools_field=None, reasoni
         padding=True,
         max_length=max_length,
     )
+
+
+def prepare_generative_batch(
+    batch: dict[str, list], tokenizer, max_length, tools_field=None, reasoning_effort_field=None
+) -> dict[str, list]:
+    """Batched equivalent of :func:`prepare_generative_row`, rendering and tokenizing generation prompts in batch
+    without cross-row padding (single-row ``padding=True`` adds zero pad tokens)."""
+    prompts = batch["prompt"]
+    n_rows = len(prompts)
+    if n_rows == 0:
+        return {}
+    for prompt in prompts:
+        reject_image_content(prompt, "prompt field 'prompt'")
+
+    rendered: list[str] | None = None
+    template_kwargs_list: list[dict[str, Any]] | None = None
+    if tools_field or reasoning_effort_field:
+        batch_keys = tuple(batch.keys())
+        template_kwargs_list = [
+            chat_template_kwargs(
+                {k: batch[k][idx] for k in batch_keys},
+                interleaved_thinking=False,
+                tools_field=tools_field,
+                reasoning_effort_field=reasoning_effort_field,
+            )
+            for idx in range(n_rows)
+        ]
+    if template_kwargs_list is None or all(not kw for kw in template_kwargs_list):
+        resolved = [resolve_template_conversation(tokenizer, p, with_tools=False) for p in prompts]
+        try:
+            out = tokenizer.apply_chat_template(resolved, tokenize=False, add_generation_prompt=True)
+            if isinstance(out, list) and len(out) == n_rows and all(isinstance(t, str) for t in out):
+                rendered = out
+        except Exception:
+            rendered = None
+    if rendered is None:
+        kwargs_iter = template_kwargs_list if template_kwargs_list is not None else [{}] * n_rows
+        rendered = [
+            render_chat_template(tokenizer, prompt, add_generation_prompt=True, **kw)
+            for prompt, kw in zip(prompts, kwargs_iter, strict=True)
+        ]
+
+    bounded = is_bounded_length(max_length)
+    encoded_batch = tokenize_rendered_batch(
+        tokenizer,
+        rendered,
+        for_generation=True,
+        truncation=bounded,
+        padding=False,
+        max_length=max_length if bounded else None,
+    )
+    return {key: [enc[key] for enc in encoded_batch] for key in encoded_batch[0]}
 
 
 def build_chat_row_processor(

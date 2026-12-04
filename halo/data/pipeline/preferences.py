@@ -17,11 +17,12 @@ from halo.data.pipeline.coordinated_map import DATASET_NUM_PROC, coordinated_fil
 from halo.data.pipeline.map_cache_key import carry_cache_key
 from halo.data.pipeline.prompt_completion import (
     render_prompt_completions,
+    render_prompt_completions_batch,
     tokenize_completions_jointly,
     tokenize_prompt_completions,
 )
 from halo.data.pipeline.rejected_rows import is_content_bearing, report_rejected_rows
-from halo.data.pipeline.text_rows import prepare_generative_row
+from halo.data.pipeline.text_rows import prepare_generative_batch, prepare_generative_row
 from halo.data.pipeline.vlm_rows import normalize_vlm_conversation
 from halo.data.vlm_detection import VLM_RAW_IMAGE_COLUMNS
 from halo.data.vlm_render import extract_conversation_images, render_vlm_text
@@ -395,6 +396,45 @@ def render_preference_row(
     return row
 
 
+def render_preference_batch(
+    batch: dict[str, list],
+    tokenizer: PreTrainedTokenizer,
+    tools_field: str | None = None,
+    reasoning_effort_field: str | None = None,
+) -> dict[str, list]:
+    """Batched equivalent of :func:`render_preference_row` using :func:`render_prompt_completions_batch`."""
+    n_rows = len(batch["chosen"])
+    if n_rows == 0:
+        return {"prompt": [], "chosen": [], "rejected": []}
+    batch_keys = tuple(batch.keys())
+    prompts: list[list[dict[str, Any]]] = []
+    comp_groups: list[list[tuple[str, list[dict[str, Any]]]]] = []
+    template_kwargs_list: list[dict[str, Any]] | None = [] if (tools_field or reasoning_effort_field) else None
+    for idx in range(n_rows):
+        row = normalize_preference_row({k: batch[k][idx] for k in batch_keys})
+        for field in ("prompt", "chosen", "rejected"):
+            reject_image_content(row[field], f"preference field '{field}'")
+        prompts.append(row["prompt"])
+        comp_groups.append([("chosen", row["chosen"]), ("rejected", row["rejected"])])
+        if template_kwargs_list is not None:
+            template_kwargs_list.append(
+                chat_template_kwargs(
+                    row,
+                    interleaved_thinking=False,
+                    tools_field=tools_field,
+                    reasoning_effort_field=reasoning_effort_field,
+                )
+            )
+    prompt_texts, comp_texts = render_prompt_completions_batch(
+        tokenizer, prompts, comp_groups, template_kwargs_list=template_kwargs_list
+    )
+    return {
+        "prompt": prompt_texts,
+        "chosen": [pair[0] for pair in comp_texts],
+        "rejected": [pair[1] for pair in comp_texts],
+    }
+
+
 def prepare_preference_datasets(
     train_dataset,
     eval_dataset,
@@ -404,16 +444,16 @@ def prepare_preference_datasets(
     reasoning_effort_field: str | None = None,
 ):
     process_fn = partial(
-        render_preference_row,
+        render_preference_batch,
         tokenizer=tokenizer,
         tools_field=tools_field,
         reasoning_effort_field=reasoning_effort_field,
     )
     train_dataset = coordinated_map(
-        train_dataset, process_fn, desc="Applying chat template to train dataset", num_proc=num_proc
+        train_dataset, process_fn, desc="Applying chat template to train dataset", num_proc=num_proc, batched=True
     )
     eval_dataset = coordinated_map(
-        eval_dataset, process_fn, desc="Applying chat template to eval dataset", num_proc=num_proc
+        eval_dataset, process_fn, desc="Applying chat template to eval dataset", num_proc=num_proc, batched=True
     )
     return train_dataset, eval_dataset
 
@@ -422,6 +462,24 @@ def _normalized_generative_row(row, tokenizer, max_length, tools_field=None, rea
     """Normalized first: the raw test split still carries hub shapes :func:`prepare_generative_row` cannot template."""
     return prepare_generative_row(
         normalize_preference_row(row),
+        tokenizer=tokenizer,
+        max_length=max_length,
+        tools_field=tools_field,
+        reasoning_effort_field=reasoning_effort_field,
+    )
+
+
+def _normalized_generative_batch(batch, tokenizer, max_length, tools_field=None, reasoning_effort_field=None):
+    """Batched equivalent of :func:`_normalized_generative_row`."""
+    n_rows = len(batch["chosen"])
+    if n_rows == 0:
+        return {}
+    batch_keys = tuple(batch.keys())
+    norm_rows = [normalize_preference_row({k: batch[k][idx] for k in batch_keys}) for idx in range(n_rows)]
+    norm_keys = tuple(dict.fromkeys((*batch_keys, "prompt")))
+    norm_batch = {k: [row.get(k) for row in norm_rows] for k in norm_keys}
+    return prepare_generative_batch(
+        norm_batch,
         tokenizer=tokenizer,
         max_length=max_length,
         tools_field=tools_field,
@@ -440,12 +498,13 @@ def prepare_generative_dataset(
     return coordinated_map(
         dataset,
         partial(
-            _normalized_generative_row,
+            _normalized_generative_batch,
             tokenizer=tokenizer,
             max_length=max_prompt_length,
             tools_field=tools_field,
             reasoning_effort_field=reasoning_effort_field,
         ),
         num_proc=num_proc,
+        batched=True,
         desc="Preparing dataset for generation",
     )
