@@ -717,5 +717,67 @@ def test_prepare_tree_dataset_drops_overlong_rows_via_pyarrow_without_filter(tok
     assert len(trees["train"]) == 1
 
 
+def test_prepare_tree_dataset_disk_backed_avoids_flatten_indices_and_handles_asymmetric_splits(
+    tokenizer, tmp_path, monkeypatch
+):
+    """Disk-backed ordering attaches precomputed keys without flatten_indices(), handles extra test columns, and
+    ignores any user column colliding with the internal key name."""
+    monkeypatch.setattr(datasets.config, "HF_DATASETS_CACHE", tmp_path / "cache")
+    shared_rows = [
+        _question_row('{\n  "1": "Shared prompt?"\n}', '{"1": "yes"}'),
+        _question_row('{\n  "1": "Shared prompt?"\n}', '{"1": "no"}'),
+    ]
+    disk_dir = tmp_path / "saved"
+    DatasetDict(
+        {
+            "train": Dataset.from_dict({"conversation": shared_rows}),
+            "test": Dataset.from_dict({"conversation": shared_rows[:1], "extra_eval_col": ["note"]}),
+        }
+    ).save_to_disk(str(disk_dir))
+    loaded = DatasetDict.load_from_disk(str(disk_dir))
+
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            Dataset,
+            "flatten_indices",
+            lambda *a, **kw: (_ for _ in ()).throw(AssertionError("tree ordering must not trigger flatten_indices()")),
+        )
+        trees = prepare_tree_dataset(
+            loaded,
+            tokenizer,
+            MAX_LENGTH,
+            conversation_field="conversation",
+            share_markers=MARKERS,
+            share_requires=REQUIRES,
+            num_proc=1,
+            eos_token_ids=frozenset({tokenizer.eos_token_id}),
+            assistant_message_template=RESPONSE,
+            train_on_last_assistant_only=False,
+        )
+    assert len(trees["train"]) == 1 and len(trees["test"]) == 1
+
+    # A user column colliding with __halo_tree_key__ must not corrupt real share-key grouping.
+    colliding = DatasetDict(
+        {
+            "train": Dataset.from_dict(
+                {"conversation": shared_rows, "__halo_tree_key__": ["different_a", "different_b"]}
+            )
+        }
+    )
+    trees_col = prepare_tree_dataset(
+        colliding,
+        tokenizer,
+        MAX_LENGTH,
+        conversation_field="conversation",
+        share_markers=MARKERS,
+        share_requires=REQUIRES,
+        num_proc=1,
+        eos_token_ids=frozenset({tokenizer.eos_token_id}),
+        assistant_message_template=RESPONSE,
+        train_on_last_assistant_only=False,
+    )
+    assert len(trees_col["train"]) == 1
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

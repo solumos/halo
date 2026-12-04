@@ -15,18 +15,20 @@ import pyarrow.compute as pc
 from datasets import Dataset, DatasetDict, Features, List, Value
 from transformers import PreTrainedTokenizer
 
+from halo.data.chat_render import close_final_assistant_turn, render_conversation, tokenize_rendered_batch
 from halo.data.completion_spans import (
     PACKED_SPAN_POLICY,
     SpanBounds,
     build_span_labels,
     resolve_span_bounds,
     resolve_spans_or_warn,
+    warn_completion_span_miss,
 )
-from halo.data.conversation import resolve_json_value
+from halo.data.conversation import resolve_json_value, resolve_row_tools
 from halo.data.pipeline.coordinated_map import coordinated_filter, coordinated_map
 from halo.data.pipeline.map_cache_key import carry_cache_key
 from halo.data.pipeline.rejected_rows import dataset_total_size, report_rejected_rows
-from halo.data.pipeline.text_rows import tokenize_training_row
+from halo.data.preprocessed.bpe_encoder import build_chat_labels_array
 from halo.data.tree_layout import (
     DEPTH_COLUMN,
     POSITION_COLUMN,
@@ -45,6 +47,7 @@ from halo.runtime.ranks import is_global_main_process
 logger = info_logger(__name__)
 
 SHARE_KEY_COLUMN = "tree_key"
+_PRECOMPUTED_SHARE_KEY_COLUMN = "__halo_tree_key__"
 
 # A shared span under this many tokens is repeated per row, not split off.
 MIN_SHARED_TOKENS = 16
@@ -62,6 +65,7 @@ TREE_ROW_FEATURES = Features(
 # One per dropped conversation, so the filter removing them also counts them.
 _DROPPED_ROW = dict.fromkeys(TREE_ROW_FEATURES, [])
 _DEFAULT_COORDINATED_FILTER = coordinated_filter
+_DEFAULT_RESOLVE_SPANS_OR_WARN = resolve_spans_or_warn
 
 
 def _shared_part(conversation: list[dict[str, Any]], markers: tuple[str, ...], requires: str | None) -> Any:
@@ -158,6 +162,121 @@ def _trained_tokens(
     return trained
 
 
+def _tokenize_tree_batch(
+    rows: list[dict[str, Any]],
+    conversations: list[Any],
+    *,
+    tokenizer: PreTrainedTokenizer,
+    eos_token_ids: frozenset[int],
+    conversation_field: str,
+    tools_field: str | None = None,
+    **render_kwargs,
+) -> list[list[int]]:
+    """Render every row in the batch, batch-tokenize in one tokenizer call, and close open final assistant turns."""
+    rendered = [
+        render_conversation(
+            tokenizer,
+            conversation,
+            row,
+            conversation_field=conversation_field,
+            tools_field=tools_field,
+            **render_kwargs,
+        )
+        for conversation, row in zip(conversations, rows, strict=True)
+    ]
+    encoded_batch = tokenize_rendered_batch(tokenizer, rendered, truncation=False, padding=False)
+    for encoded, conversation, row in zip(encoded_batch, conversations, rows, strict=True):
+        with_tools = resolve_row_tools(row, tools_field) is not None
+        close_final_assistant_turn(encoded, conversation, tokenizer, eos_token_ids, with_tools=with_tools)
+    return [encoded["input_ids"] for encoded in encoded_batch]
+
+
+def _trained_tokens_batch(
+    paths: list[list[int]],
+    *,
+    tokenizer: PreTrainedTokenizer,
+    response_token_ids: list[int],
+    eos_token_ids: frozenset[int],
+    assistant_message_template: str,
+    train_on_last_assistant_only: bool,
+    span_bounds: SpanBounds,
+) -> list[list[bool]]:
+    """Batch C99 completion-span masking matching :func:`_trained_tokens`, falling back per row when ineligible."""
+    if (
+        paths
+        and not train_on_last_assistant_only
+        and resolve_spans_or_warn is _DEFAULT_RESOLVE_SPANS_OR_WARN
+        and response_token_ids
+    ):
+        lengths = [len(p) for p in paths]
+        total = sum(lengths)
+        if total > 0 and total <= 0x7FFFFFFF:
+            flat_np = np.fromiter((tok for p in paths for tok in p), dtype=np.int64, count=total)
+            if int(flat_np.min()) >= 0 and int(flat_np.max()) <= 0x7FFFFFFF:
+                flat_i32 = flat_np.astype(np.int32)
+                offs = np.empty(len(paths) + 1, dtype=np.int32)
+                offs[0] = 0
+                np.cumsum(lengths, out=offs[1:])
+                inj = span_bounds.injected_block
+                built = build_chat_labels_array(
+                    flat_i32,
+                    offs,
+                    response_token_ids=response_token_ids,
+                    eos_token_ids=eos_token_ids,
+                    include_marker=bool(PACKED_SPAN_POLICY["include_marker"]),
+                    eos_fallback_to_end=bool(PACKED_SPAN_POLICY["eos_fallback_to_end"]),
+                    turn_opener=span_bounds.turn_opener,
+                    inj_opener=inj.opener if inj is not None else None,
+                    inj_head=inj.head if inj is not None else None,
+                    inj_closer=inj.closer if inj is not None else None,
+                    ignore_index=LABEL_IGNORE_INDEX,
+                    num_threads=1,
+                )
+                if built is not None:
+                    labels_i32, miss_u8 = built
+                    trained_u8 = labels_i32 != LABEL_IGNORE_INDEX
+                    out: list[list[bool]] = []
+                    for idx, path in enumerate(paths):
+                        s0, s1 = int(offs[idx]), int(offs[idx + 1])
+                        if s0 == s1:
+                            warn_completion_span_miss(
+                                path,
+                                assistant_message_template,
+                                tokenizer,
+                                matched_marker=False,
+                                row_label="tree row",
+                            )
+                            out.append([])
+                            continue
+                        if miss_u8[idx]:
+                            warn_completion_span_miss(
+                                path,
+                                assistant_message_template,
+                                tokenizer,
+                                matched_marker=(int(miss_u8[idx]) == 2),
+                                row_label="tree row",
+                            )
+                            out.append([False] * (s1 - s0))
+                        else:
+                            mask = trained_u8[s0:s1].tolist()
+                            mask[0] = False
+                            out.append(mask)
+                    return out
+
+    return [
+        _trained_tokens(
+            path,
+            tokenizer=tokenizer,
+            response_token_ids=response_token_ids,
+            eos_token_ids=eos_token_ids,
+            assistant_message_template=assistant_message_template,
+            train_on_last_assistant_only=train_on_last_assistant_only,
+            span_bounds=span_bounds,
+        )
+        for path in paths
+    ]
+
+
 def build_tree_row_processor(
     tokenizer: PreTrainedTokenizer,
     max_length: int,
@@ -168,6 +287,7 @@ def build_tree_row_processor(
     eos_token_ids: frozenset[int],
     assistant_message_template: str,
     train_on_last_assistant_only: bool,
+    precomputed_key_column: str | None = None,
     **render_kwargs,
 ) -> Callable[[dict[str, list]], dict[str, list]]:
     """Batched map turning runs of adjacent rows with one share key into tree columns: one row per tree, more when a
@@ -175,15 +295,15 @@ def build_tree_row_processor(
     conversation over ``max_length`` is dropped; a run a batch or worker boundary cuts becomes two trees and changes no
     example."""
     # Partials: the map's cache key reads a partial's bound arguments and skips a dict a closure captures.
-    tokenize = functools.partial(
-        tokenize_training_row,
+    tokenize_batch = functools.partial(
+        _tokenize_tree_batch,
         tokenizer=tokenizer,
         eos_token_ids=eos_token_ids,
         conversation_field=conversation_field,
         **render_kwargs,
     )
-    trained_tokens = functools.partial(
-        _trained_tokens,
+    trained_batch = functools.partial(
+        _trained_tokens_batch,
         tokenizer=tokenizer,
         response_token_ids=tokenize_response_template(assistant_message_template, tokenizer),
         eos_token_ids=eos_token_ids,
@@ -194,11 +314,23 @@ def build_tree_row_processor(
 
     def process_batch(batch: dict[str, list]) -> dict[str, list]:
         out: dict[str, list] = {column: [] for column in TREE_ROW_FEATURES}
-        rows = [{column: values[i] for column, values in batch.items()} for i in range(len(batch[conversation_field]))]
-        keys = [share_key(resolve_json_value(row[conversation_field]), share_markers, share_requires) for row in rows]
-        for _, run in groupby(range(len(rows)), key=keys.__getitem__):
-            paths = [tokenize(rows[i])["input_ids"] for i in run]
-            trained = [trained_tokens(path) for path in paths]
+        n_rows = len(batch[conversation_field])
+        if n_rows == 0:
+            return out
+        row_columns = [column for column in batch if column != precomputed_key_column]
+        rows = [{column: batch[column][i] for column in row_columns} for i in range(n_rows)]
+        conversations = [resolve_json_value(raw) for raw in batch[conversation_field]]
+        keys = (
+            batch[precomputed_key_column]
+            if precomputed_key_column is not None and precomputed_key_column in batch
+            else [share_key(conversation, share_markers, share_requires) for conversation in conversations]
+        )
+        all_paths = tokenize_batch(rows, conversations)
+        all_trained = trained_batch(all_paths)
+        for _, run in groupby(range(n_rows), key=keys.__getitem__):
+            idxs = list(run)
+            paths = [all_paths[i] for i in idxs]
+            trained = [all_trained[i] for i in idxs]
             nodes = build_trie(paths, [share_limit(mask) for mask in trained], MIN_SHARED_TOKENS)
             trees, dropped = split_to_budget(nodes, max_length)
             for tree_row in [*(serialize_tree(tree, paths, trained) for tree in trees), *[_DROPPED_ROW] * dropped]:
@@ -217,23 +349,38 @@ def _share_key_order(keys: Dataset) -> np.ndarray:
 
 def _order_by_share_key(
     dataset: DatasetDict, conversation_field: str, markers: tuple[str, ...], requires: str | None, num_proc: int
-) -> DatasetDict:
-    """Rows of one share key adjacent, keys in digest order, which doubles as the shuffle."""
+) -> tuple[DatasetDict, str | None]:
+    """Rows of one share key adjacent, keys in digest order, which doubles as the shuffle. Returns the ordered dataset
+    and the attached precomputed key column name (or ``None`` if any split already holds ``_indices`` or that name)."""
+    all_columns = list(dict.fromkeys(col for split in dataset.values() for col in split.column_names))
     keys = coordinated_map(
         dataset,
         build_share_key_map(conversation_field, markers, requires),
         desc="Keying rows by shared prefix",
         num_proc=num_proc,
         batched=True,
-        remove_columns=dataset["train"].column_names,
+        remove_columns=all_columns,
     )
     step = f"tree-order-{hashlib.md5(repr((markers, requires)).encode()).hexdigest()[:12]}"
-    return DatasetDict(
-        {
-            split: carry_cache_key(dataset[split], dataset[split].select(_share_key_order(keys[split])), step)
-            for split in dataset
-        }
+    # Attach before .select(order) and only when _indices is None so add_column stays a zero-copy in-memory
+    # ConcatenationTable instead of triggering a multi-rank flatten_indices() disk rewrite.
+    attach_keys = all(
+        _PRECOMPUTED_SHARE_KEY_COLUMN not in dataset[split].column_names and dataset[split]._indices is None
+        for split in dataset
     )
+    ordered: dict[str, Dataset] = {}
+    for split in dataset:
+        order = _share_key_order(keys[split])
+        base = dataset[split]
+        if attach_keys:
+            raw_keys = keys[split].with_format("arrow")[SHARE_KEY_COLUMN]
+            if isinstance(raw_keys, pa.ChunkedArray):
+                raw_keys = raw_keys.combine_chunks()
+            fp = hashlib.md5(f"{base._fingerprint}|{step}".encode()).hexdigest()[:16]
+            base = base.add_column(_PRECOMPUTED_SHARE_KEY_COLUMN, raw_keys, new_fingerprint=fp)
+        selected = base.select(order)
+        ordered[split] = carry_cache_key(dataset[split], selected, step)
+    return DatasetDict(ordered), (_PRECOMPUTED_SHARE_KEY_COLUMN if attach_keys else None)
 
 
 def prepare_tree_dataset(
@@ -255,21 +402,24 @@ def prepare_tree_dataset(
             raise ValueError(f"tree packing got an empty {split} split on at least one data-parallel rank.")
     # A worker boundary cuts a run into two trees: per-node load ranks must build with one count, held in the key.
     num_proc = rank_min([num_proc])[0]
+    ordered, key_col = _order_by_share_key(dataset, conversation_field, share_markers, share_requires, num_proc)
+    all_ordered_columns = list(dict.fromkeys(col for split in ordered.values() for col in split.column_names))
     processed = coordinated_map(
-        _order_by_share_key(dataset, conversation_field, share_markers, share_requires, num_proc),
+        ordered,
         build_tree_row_processor(
             tokenizer,
             max_length,
             conversation_field=conversation_field,
             share_markers=share_markers,
             share_requires=share_requires,
+            precomputed_key_column=key_col,
             **processor_kwargs,
         ),
         desc="Processing tree rows",
         num_proc=num_proc,
         cache_key_extras={"num_proc": num_proc},
         batched=True,
-        remove_columns=dataset["train"].column_names,
+        remove_columns=all_ordered_columns,
         features=TREE_ROW_FEATURES,
     )
     local_fast = (
