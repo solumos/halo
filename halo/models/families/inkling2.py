@@ -395,6 +395,7 @@ class _FusedSharedInputProjections(torch.autograd.Function):
         compute_dtype: torch.dtype,
         *tensors: torch.Tensor,
     ) -> tuple[torch.Tensor, ...]:
+        ctx.set_materialize_grads(False)
         in_shape = x.shape
         x_2d = x.reshape(-1, in_shape[-1])
         if x_2d.dtype != compute_dtype:

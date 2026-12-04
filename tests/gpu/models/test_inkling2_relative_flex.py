@@ -931,7 +931,8 @@ def check_fused_output_gate_attention() -> None:
     assert g0.grad is not None and g0.grad.shape == g0.shape
 
     # 3. End-to-end hook fallback on o_proj: registering a forward hook must run the hook and match fused output.
-    model = _model("inkling2_text").to(torch.bfloat16)
+    # Verify exact parity in fp32 (no 6-layer MoE bf16 routing flips) and also confirm bf16 hook fallback runs cleanly.
+    model = _model("inkling2_text")
     _use(model, INKLING2_RELATIVE_FLEX)
     ids = torch.randint(3, model.config.vocab_size, (1, 48), device=DEV, generator=gen)
     logits_fused, grads_fused = _forward_backward(model, ids)
@@ -948,9 +949,24 @@ def check_fused_output_gate_attention() -> None:
         for h in handles:
             h.remove()
     assert hook_hits == len(model.model.layers)
-    torch.testing.assert_close(logits_fused, logits_hooked, rtol=1e-2, atol=1e-2)
+    torch.testing.assert_close(logits_fused, logits_hooked, rtol=2e-4, atol=2e-4)
     name, gap = _max_gap(grads_fused, grads_hooked)
-    assert gap < 2e-2, f"o_proj hook fallback grad mismatch on {name}: {gap:.2e}"
+    assert gap < 2e-3, f"o_proj hook fallback fp32 grad mismatch on {name}: {gap:.2e}"
+
+    model_bf = model.to(torch.bfloat16)
+    logits_bf_fused, _ = _forward_backward(model_bf, ids)
+    hook_hits = 0
+    handles = [layer_i.self_attn.o_proj.register_forward_hook(_spy) for layer_i in model_bf.model.layers]
+    try:
+        logits_bf_hooked, _ = _forward_backward(model_bf, ids)
+    finally:
+        for h in handles:
+            h.remove()
+    assert hook_hits == len(model_bf.model.layers)
+    cos_bf = torch.nn.functional.cosine_similarity(
+        logits_bf_fused.float().reshape(-1), logits_bf_hooked.float().reshape(-1), dim=0
+    ).item()
+    assert cos_bf > 0.999, f"o_proj hook fallback bf16 logits cosine too low: {cos_bf:.6f}"
 
     # 4. H200 speed + VRAM delta at Inkling-2-Small L=8192 W=1024 (fused epilogue vs unfused attn + sigmoid_gate_mul).
     layer.num_key_value_groups = 6
