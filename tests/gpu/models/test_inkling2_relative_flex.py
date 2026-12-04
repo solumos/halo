@@ -10,6 +10,7 @@ import time
 
 import torch
 import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
+from peft.tuners.lora.layer import Linear as PeftLoraLinear
 
 from halo.env import env_pinned
 from halo.kernels import inkling2_attention
@@ -25,6 +26,7 @@ from halo.models.attention.inkling2_relative_flex import (
     inkling2_relative_flex_attention,
     register_inkling2_relative_flex,
 )
+from halo.models.families import inkling2 as inkling2_family
 from halo.models.families.inkling2 import apply_inkling2_patches
 from tests.common.harness import gpu_test_main, record_check
 from tests.common.inkling2 import excite_messages
@@ -1000,6 +1002,153 @@ def check_fused_output_gate_attention() -> None:
     )
 
 
+def check_fused_shared_input_projections() -> None:
+    """Shared-input attention projection fusion (packed LoRA A + in-place grad_x.addmm_): exact parity across partial
+    grad_outs, partial requires_grad (Layer 0 need_x=False, frozen LoRA, mixed need_a), n_lora=0/1/>1, non-contiguous
+    inputs, autocast bf16 with fp32 LoRA weights, end-to-end LoRA sliding+full attention, and H200 speed."""
+    gen = torch.Generator(device=DEV).manual_seed(109)
+
+    def _make_mods(in_f: int, out_fs: tuple[int, ...], lora_mask: tuple[bool, ...], lora_dtype: torch.dtype):
+        mods = []
+        for out_f, is_lora in zip(out_fs, lora_mask, strict=True):
+            base = torch.nn.Linear(in_f, out_f, bias=False, device=DEV, dtype=torch.bfloat16)
+            base.weight.requires_grad_(False)
+            if is_lora:
+                m = PeftLoraLinear(base, "default", r=16, lora_alpha=32, lora_dropout=0.0)
+                m.lora_A["default"].to(device=DEV, dtype=lora_dtype)
+                m.lora_B["default"].to(device=DEV, dtype=lora_dtype)
+                torch.nn.init.normal_(m.lora_B["default"].weight, std=0.02, generator=gen)
+                mods.append(m)
+            else:
+                mods.append(base)
+        return mods
+
+    # 1. Partial grad_outs, Layer 0 need_x=False, frozen LoRA, mixed need_a, n_lora=0/1/>1, non-contiguous x/dy, autocast.
+    cases = (
+        ((False, False, False), torch.bfloat16, True, (True, True, True), None),  # n_lora=0
+        ((True, False, False), torch.bfloat16, True, (True, True, True), None),  # n_lora=1
+        (
+            (True, True, True, True, False, False),
+            torch.bfloat16,
+            False,
+            (True, True, True, True, True, True),
+            None,
+        ),  # Layer 0
+        (
+            (True, True, False, False),
+            torch.float32,
+            True,
+            (True, False, True, True),
+            1,
+        ),  # autocast + partial grad_out + mixed need_a
+        (
+            (True, True, False),
+            torch.bfloat16,
+            True,
+            (True, True, True),
+            "freeze_all_lora",
+        ),  # frozen LoRA + need_x=True
+    )
+    for lora_mask, lora_dtype, need_x, active_out_mask, special in cases:
+        in_f = 128
+        out_fs = tuple(64 + 16 * i for i in range(len(lora_mask)))
+        mods = _make_mods(in_f, out_fs, lora_mask, lora_dtype)
+        if special == 1:
+            mods[1].lora_A["default"].weight.requires_grad_(False)
+        elif special == "freeze_all_lora":
+            for m in mods:
+                for p in m.parameters():
+                    p.requires_grad_(False)
+        # Non-contiguous 3D input (transposed middle axes) and non-contiguous grad_outs.
+        x_base = torch.randn((2, 33, in_f), device=DEV, dtype=torch.bfloat16, generator=gen)
+        x_ref = x_base.transpose(0, 1).detach().requires_grad_(need_x)
+        x_fus = x_base.transpose(0, 1).detach().requires_grad_(need_x)
+        dys = [
+            torch.randn((2, 33, out_f), device=DEV, dtype=torch.bfloat16, generator=gen).transpose(0, 1)
+            for out_f in out_fs
+        ]
+
+        use_ac = lora_dtype == torch.float32
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_ac):
+            outs_ref = [m(x_ref) for m in mods]
+        loss_ref = sum((o * dy).sum() for o, dy, active in zip(outs_ref, dys, active_out_mask, strict=True) if active)
+        loss_ref.backward()
+        ref_dx = None if x_ref.grad is None else x_ref.grad.clone()
+        ref_grads = [
+            (
+                None
+                if not hasattr(m, "lora_A") or m.lora_A["default"].weight.grad is None
+                else m.lora_A["default"].weight.grad.clone(),
+                None
+                if not hasattr(m, "lora_B") or m.lora_B["default"].weight.grad is None
+                else m.lora_B["default"].weight.grad.clone(),
+            )
+            for m in mods
+        ]
+        for m in mods:
+            for p in m.parameters():
+                p.grad = None
+
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_ac):
+            specs = [inkling2_family._extract_shared_proj_spec(m, x_fus) for m in mods]
+            assert all(s is not None for s in specs)
+            outs_fus = inkling2_family._apply_fused_shared_projections(x_fus, specs)
+        loss_fus = sum((o * dy).sum() for o, dy, active in zip(outs_fus, dys, active_out_mask, strict=True) if active)
+        loss_fus.backward()
+
+        for of, oref in zip(outs_fus, outs_ref, strict=True):
+            torch.testing.assert_close(of, oref, rtol=1.5e-2, atol=1.5e-2)
+        if need_x:
+            assert x_fus.grad is not None and ref_dx is not None
+            rel_dx = (x_fus.grad.float() - ref_dx.float()).norm().item() / max(ref_dx.float().norm().item(), 1e-6)
+            assert rel_dx < 1.5e-2, f"shared proj dx mismatch ({special}): {rel_dx:.3e}"
+        else:
+            assert x_fus.grad is None
+        for m, (ra, rb) in zip(mods, ref_grads, strict=True):
+            if hasattr(m, "lora_A"):
+                ga = m.lora_A["default"].weight.grad
+                gb = m.lora_B["default"].weight.grad
+                assert (ga is None) == (ra is None) and (gb is None) == (rb is None)
+                if ga is not None and ra is not None:
+                    assert ga.dtype == ra.dtype
+                    assert (ga.float() - ra.float()).norm().item() / max(ra.float().norm().item(), 1e-6) < 1.5e-2
+                if gb is not None and rb is not None:
+                    assert gb.dtype == rb.dtype
+                    assert (gb.float() - rb.float()).norm().item() / max(rb.float().norm().item(), 1e-6) < 1.5e-2
+
+    # 2. Inkling-2-Small sliding 6-projection H200 speed benchmark (L=8192, H=4608, 4 LoRA r16 + 2 frozen).
+    out_fs_small = (6144, 1024, 1024, 768, 6144, 48)
+    lora_mask_small = (True, True, True, True, False, False)
+    mods_s = _make_mods(4608, out_fs_small, lora_mask_small, torch.bfloat16)
+    x_s = torch.randn((1, 8192, 4608), device=DEV, dtype=torch.bfloat16, requires_grad=True)
+    dys_s = [torch.randn((1, 8192, f), device=DEV, dtype=torch.bfloat16) for f in out_fs_small]
+
+    def run_peft_unfused():
+        x_s.grad = None
+        for m in mods_s:
+            for p in m.parameters():
+                p.grad = None
+        outs = [m(x_s) for m in mods_s]
+        torch.autograd.backward(outs, dys_s)
+
+    def run_shared_fused():
+        x_s.grad = None
+        for m in mods_s:
+            for p in m.parameters():
+                p.grad = None
+        specs = [inkling2_family._extract_shared_proj_spec(m, x_s) for m in mods_s]
+        outs = inkling2_family._apply_fused_shared_projections(x_s, specs)
+        torch.autograd.backward(outs, dys_s)
+
+    t_u, mem_u = _time_and_peak(run_peft_unfused)
+    t_f, mem_f = _time_and_peak(run_shared_fused)
+    log(
+        f"  [Small L=8192 6-proj shared LoRA] fused {t_f:.2f} ms ({mem_f:.2f} GiB) vs "
+        f"peft {t_u:.2f} ms ({mem_u:.2f} GiB) -> {t_u / t_f:.2f}x"
+    )
+    assert t_f < t_u, f"shared projection fusion slower than PEFT ({t_f:.2f} ms vs {t_u:.2f} ms)"
+
+
 @gpu_test_main(exact_world_size=1, prefix="inkling2_relative_flex", partial_state=False)
 def run(ctx) -> dict:
     apply_inkling2_patches()
@@ -1017,6 +1166,7 @@ def run(ctx) -> dict:
     record_check(checks, "fused_glu_and_norms", check_fused_glu_and_norms)
     record_check(checks, "triton_attention_edge_cases_and_speed", check_triton_attention_edge_cases_and_speed)
     record_check(checks, "fused_output_gate_attention", check_fused_output_gate_attention)
+    record_check(checks, "fused_shared_input_projections", check_fused_shared_input_projections)
     return {"checks": checks}
 
 

@@ -236,6 +236,7 @@ def test_output_gate_attention_guard_and_cpu_flex_parity():
     attn = model.model.layers[0].self_attn
     x = torch.zeros(1, 8, model.config.hidden_size)
     assert not inkling2_family._supports_fused_attention_gate(attn, x, cache=None)
+    assert inkling2_family._extract_shared_proj_spec(attn.sink_proj, x) is None
     # Direct output_gate on inkling2_relative_flex_attention matches ungated * sigmoid(gate) on CPU FlexAttention.
     gen = torch.Generator().manual_seed(7)
     q = torch.randn(1, 4, 16, 16, generator=gen, requires_grad=True)

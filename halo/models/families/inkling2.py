@@ -302,11 +302,16 @@ def _extract_fused_lora_params(
         or _has_module_hooks(base_layer)
         or _has_module_hooks(lora_a)
         or _has_module_hooks(lora_b)
+        or "forward" in linear.__dict__
+        or "forward" in base_layer.__dict__
+        or "forward" in lora_a.__dict__
+        or "forward" in lora_b.__dict__
     ):
         return None
     base_w, lora_a_w, lora_b_w = base_layer.weight, lora_a.weight, lora_b.weight
     if any(
         t.ndim != 2
+        or t.numel() == 0
         or t.device != x.device
         or t.dtype not in (torch.bfloat16, torch.float16, torch.float32)
         or hasattr(t, "_local_tensor")
@@ -323,6 +328,272 @@ def _extract_fused_lora_params(
             return None
         compute_dtype = x.dtype
     return base_w, lora_a_w, lora_b_w, float(linear.scaling[adapter]), compute_dtype
+
+
+def _extract_fused_frozen_linear_weight(linear: nn.Module, x: torch.Tensor) -> tuple[torch.Tensor, torch.dtype] | None:
+    """Return ``(weight, compute_dtype)`` for a plain frozen bias-free hook-free ``nn.Linear`` on CUDA; else None."""
+    if not x.is_cuda or x.dtype not in (torch.bfloat16, torch.float16, torch.float32) or x.ndim < 2 or x.numel() == 0:
+        return None
+    if (
+        type(linear) is not nn.Linear
+        or linear.bias is not None
+        or linear.weight.requires_grad
+        or "forward" in linear.__dict__
+        or _has_module_hooks(linear)
+    ):
+        return None
+    w = linear.weight
+    if (
+        w.ndim != 2
+        or w.numel() == 0
+        or w.device != x.device
+        or w.dtype not in (torch.bfloat16, torch.float16, torch.float32)
+        or hasattr(w, "_local_tensor")
+    ):
+        return None
+    if torch.is_autocast_enabled("cuda"):
+        ac_dtype = torch.get_autocast_dtype("cuda")
+        if ac_dtype not in (torch.bfloat16, torch.float16):
+            return None
+        compute_dtype = ac_dtype
+    else:
+        if w.dtype != x.dtype:
+            return None
+        compute_dtype = x.dtype
+    return w, compute_dtype
+
+
+def _extract_shared_proj_spec(
+    linear: nn.Module, x: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None, float, torch.dtype] | None:
+    """Extract either a frozen-base LoRA linear or a plain frozen linear for shared-input projection fusion."""
+    lora = _extract_fused_lora_params(linear, x)
+    if lora is not None:
+        return lora
+    frozen = _extract_fused_frozen_linear_weight(linear, x)
+    if frozen is not None:
+        w, compute_dtype = frozen
+        return w, None, None, 0.0, compute_dtype
+    return None
+
+
+class _FusedSharedInputProjections(torch.autograd.Function):
+    """Run multiple frozen-base (with optional PEFT LoRA) projections sharing one input ``x`` in a single autograd
+    node: packs all LoRA ``A`` GEMMs into one ``[N, H] @ [H, sum_r]`` pass in forward and backward, and accumulates
+    ``grad_x`` in place via ``addmm_`` so only one ``[N, H]`` gradient buffer is ever allocated."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        x: torch.Tensor,
+        slot_meta: tuple[tuple[int, float, torch.dtype | None, torch.dtype | None, int], ...],
+        compute_dtype: torch.dtype,
+        *tensors: torch.Tensor,
+    ) -> tuple[torch.Tensor, ...]:
+        in_shape = x.shape
+        x_2d = x.reshape(-1, in_shape[-1])
+        if x_2d.dtype != compute_dtype:
+            x_2d = x_2d.to(compute_dtype)
+        if not x_2d.is_contiguous():
+            x_2d = x_2d.contiguous()
+
+        n_slots = len(slot_meta)
+        ws: list[torch.Tensor] = []
+        lora_as: list[torch.Tensor] = []
+        lora_bs: list[torch.Tensor] = []
+        lora_ranks: list[int] = []
+        lora_slot_indices: list[int] = []
+        tensor_offsets: list[int] = []
+        any_need_a = False
+        any_need_b = False
+        off = 0
+        for idx, (_out_f, _scaling, _a_dtype, _b_dtype, rank) in enumerate(slot_meta):
+            tensor_offsets.append(off)
+            w = tensors[off]
+            w_c = w if w.dtype == compute_dtype else w.to(compute_dtype)
+            ws.append(w_c)
+            if rank > 0:
+                a = tensors[off + 1]
+                b = tensors[off + 2]
+                a_c = a if a.dtype == compute_dtype else a.to(compute_dtype)
+                b_c = b if b.dtype == compute_dtype else b.to(compute_dtype)
+                lora_as.append(a_c)
+                lora_bs.append(b_c)
+                lora_ranks.append(rank)
+                lora_slot_indices.append(idx)
+                any_need_a = any_need_a or ctx.needs_input_grad[3 + off + 1]
+                any_need_b = any_need_b or ctx.needs_input_grad[3 + off + 2]
+                off += 3
+            else:
+                off += 1
+
+        h_cat = None
+        h_by_slot: dict[int, torch.Tensor] = {}
+        if lora_as:
+            a_cat = lora_as[0] if len(lora_as) == 1 else torch.cat(lora_as, dim=0)
+            h_cat = torch.mm(x_2d, a_cat.t())
+            h_slices = (h_cat,) if len(lora_as) == 1 else torch.split(h_cat, lora_ranks, dim=1)
+            for slot_i, h_i in zip(lora_slot_indices, h_slices, strict=True):
+                h_by_slot[slot_i] = h_i
+
+        lora_pos = {slot_i: pos for pos, slot_i in enumerate(lora_slot_indices)}
+        outs: list[torch.Tensor] = []
+        for idx in range(n_slots):
+            out = torch.mm(x_2d, ws[idx].t())
+            if idx in lora_pos:
+                pos = lora_pos[idx]
+                out.addmm_(h_by_slot[idx], lora_bs[pos].t(), alpha=slot_meta[idx][1])
+            outs.append(out.view(*in_shape[:-1], slot_meta[idx][0]))
+
+        need_x = ctx.needs_input_grad[0]
+        save_b = need_x or any_need_a
+        ctx.save_for_backward(
+            x_2d if any_need_a else None,
+            h_cat if any_need_b else None,
+            *(ws if need_x else ()),
+            *(lora_as if need_x else ()),
+            *(lora_bs if save_b else ()),
+        )
+        ctx.meta = (
+            slot_meta,
+            tuple(tensor_offsets),
+            tuple(lora_slot_indices),
+            tuple(lora_ranks),
+            in_shape,
+            x.dtype,
+            compute_dtype,
+            len(tensors),
+            need_x,
+            save_b,
+        )
+        return tuple(outs)
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, *grad_outs: torch.Tensor | None):
+        (
+            slot_meta,
+            tensor_offsets,
+            lora_slot_indices,
+            lora_ranks,
+            in_shape,
+            x_dtype,
+            compute_dtype,
+            n_tensors,
+            saved_x_weights,
+            saved_b_weights,
+        ) = ctx.meta
+        n_slots = len(slot_meta)
+        n_lora = len(lora_slot_indices)
+        saved = ctx.saved_tensors
+        x_2d = saved[0]
+        h_cat = saved[1]
+        pos_s = 2
+        ws = saved[pos_s : pos_s + n_slots] if saved_x_weights else ()
+        if saved_x_weights:
+            pos_s += n_slots
+        lora_as = saved[pos_s : pos_s + n_lora] if saved_x_weights else ()
+        if saved_x_weights:
+            pos_s += n_lora
+        lora_bs = saved[pos_s : pos_s + n_lora] if saved_b_weights else ()
+
+        need_x = ctx.needs_input_grad[0]
+        grad_tensors: list[torch.Tensor | None] = [None] * n_tensors
+        h_slices = () if h_cat is None else ((h_cat,) if n_lora == 1 else torch.split(h_cat, lora_ranks, dim=1))
+        lora_pos = {slot_i: pos for pos, slot_i in enumerate(lora_slot_indices)}
+
+        dys: list[torch.Tensor | None] = [None] * n_slots
+        active_dh: list[torch.Tensor] = []
+        active_a: list[torch.Tensor] = []
+        active_lora_need_a: list[tuple[int, int, torch.dtype | None]] = []
+        all_active_lora_need_a = True
+        for idx, grad_out in enumerate(grad_outs):
+            if grad_out is None:
+                continue
+            out_f, scaling, a_dtype, b_dtype, rank = slot_meta[idx]
+            off = tensor_offsets[idx]
+            need_a = rank > 0 and ctx.needs_input_grad[3 + off + 1]
+            need_b = rank > 0 and ctx.needs_input_grad[3 + off + 2]
+            if not (need_x or need_a or need_b):
+                continue
+            dy = grad_out.reshape(-1, out_f)
+            if dy.dtype != compute_dtype:
+                dy = dy.to(compute_dtype)
+            if not dy.is_contiguous():
+                dy = dy.contiguous()
+            dys[idx] = dy
+            if rank > 0:
+                pos = lora_pos[idx]
+                if need_b:
+                    gb = torch.mm(dy.t(), h_slices[pos] * scaling)
+                    if gb.dtype != b_dtype:
+                        gb = gb.to(b_dtype)
+                    grad_tensors[off + 2] = gb
+                if need_a or need_x:
+                    dh = torch.mm(dy, lora_bs[pos])
+                    dh.mul_(scaling)
+                    active_dh.append(dh)
+                    if need_x:
+                        active_a.append(lora_as[pos])
+                    if need_a:
+                        active_lora_need_a.append((len(active_dh) - 1, off + 1, a_dtype))
+                    else:
+                        all_active_lora_need_a = False
+
+        dh_cat = None
+        if active_dh:
+            dh_cat = active_dh[0] if len(active_dh) == 1 else torch.cat(active_dh, dim=1)
+            if active_lora_need_a:
+                if all_active_lora_need_a:
+                    dh_a = dh_cat
+                    ga_ranks = [dh.shape[1] for dh in active_dh]
+                else:
+                    dh_a = (
+                        active_dh[active_lora_need_a[0][0]]
+                        if len(active_lora_need_a) == 1
+                        else torch.cat([active_dh[i] for i, _, _ in active_lora_need_a], dim=1)
+                    )
+                    ga_ranks = [active_dh[i].shape[1] for i, _, _ in active_lora_need_a]
+                ga_cat = torch.mm(dh_a.t(), x_2d)
+                ga_slices = (ga_cat,) if len(ga_ranks) == 1 else torch.split(ga_cat, ga_ranks, dim=0)
+                for (_, grad_idx, a_dtype), ga in zip(active_lora_need_a, ga_slices, strict=True):
+                    grad_tensors[grad_idx] = ga if ga.dtype == a_dtype else ga.to(a_dtype)
+
+        grad_x = None
+        if need_x:
+            for idx, dy in enumerate(dys):
+                if dy is None:
+                    continue
+                if grad_x is None:
+                    grad_x = torch.mm(dy, ws[idx])
+                else:
+                    grad_x.addmm_(dy, ws[idx])
+            if grad_x is not None and dh_cat is not None:
+                a_active = active_a[0] if len(active_a) == 1 else torch.cat(active_a, dim=0)
+                grad_x.addmm_(dh_cat, a_active)
+            if grad_x is not None:
+                if grad_x.dtype != x_dtype:
+                    grad_x = grad_x.to(x_dtype)
+                grad_x = grad_x.view(in_shape)
+
+        return (grad_x, None, None, *grad_tensors)
+
+
+def _apply_fused_shared_projections(
+    x: torch.Tensor,
+    specs: list[tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None, float, torch.dtype]],
+) -> tuple[torch.Tensor, ...]:
+    compute_dtype = specs[0][4]
+    slot_meta: list[tuple[int, float, torch.dtype | None, torch.dtype | None, int]] = []
+    tensors: list[torch.Tensor] = []
+    for base_w, lora_a_w, lora_b_w, scaling, _ in specs:
+        if lora_a_w is not None and lora_b_w is not None:
+            slot_meta.append((base_w.shape[0], scaling, lora_a_w.dtype, lora_b_w.dtype, lora_a_w.shape[0]))
+            tensors.extend((base_w, lora_a_w, lora_b_w))
+        else:
+            slot_meta.append((base_w.shape[0], 0.0, None, None, 0))
+            tensors.append(base_w)
+    return _FusedSharedInputProjections.apply(x, tuple(slot_meta), compute_dtype, *tensors)
 
 
 def _apply_maybe_fused_lora_linear(linear: nn.Module, x: torch.Tensor) -> torch.Tensor:
@@ -367,6 +638,29 @@ def _apply_relative_norm_transposed(
     return norm(relative_states, position_ids).transpose(1, 2).contiguous()
 
 
+def _relative_position_bias_from_states(
+    rel_mod: nn.Module, relative_states: torch.Tensor, position_ids
+) -> torch.Tensor | FactorizedRelativeBias:
+    """Normalize ``[B, L, H, d_rel]`` relative states and emit either factorized or compact ``[B, H, L, extent]``."""
+    if rel_mod.proj.ndim == 2:
+        normed = _apply_relative_norm_transposed(rel_mod.norm, relative_states, position_ids)
+        if (
+            getattr(rel_mod, "emits_factorized_logits", False)
+            and normed.is_cuda
+            and rel_mod.proj.device == normed.device
+            and normed.dtype == rel_mod.proj.dtype
+            and not hasattr(rel_mod.proj, "_local_tensor")
+            and uses_fused_inkling2_attention()
+            and should_factorize_relative_bias(
+                normed.shape[0], normed.shape[1], normed.shape[2], rel_mod.proj.shape[1], normed.element_size()
+            )
+        ):
+            return FactorizedRelativeBias(normed, rel_mod.proj)
+        return normed @ rel_mod.proj
+    relative_states = rel_mod.norm(relative_states, position_ids)
+    return (relative_states @ rel_mod.proj).transpose(1, 2)
+
+
 def _relative_position_bias_forward(upstream):
     """Under ``inkling2_relative_flex``, the ``[batch, heads, q_len, rel_extent]`` logits in place of the dense
     ``[batch, heads, q_len, kv_len]`` bias the eager path adds."""
@@ -382,25 +676,7 @@ def _relative_position_bias_forward(upstream):
         relative_states = _apply_maybe_fused_lora_linear(self.linear, hidden_states).view(
             *hidden_states.shape[:-1], self.num_heads, -1
         )
-        # Emit contiguous [batch, num_heads, q_len, d_rel] directly from the norm kernel for 2D proj so neither fwd
-        # nor bwd runs a separate transpose copy.
-        if self.proj.ndim == 2:
-            normed = _apply_relative_norm_transposed(self.norm, relative_states, position_ids)
-            if (
-                getattr(self, "emits_factorized_logits", False)
-                and normed.is_cuda
-                and self.proj.device == normed.device
-                and normed.dtype == self.proj.dtype
-                and not hasattr(self.proj, "_local_tensor")
-                and uses_fused_inkling2_attention()
-                and should_factorize_relative_bias(
-                    normed.shape[0], normed.shape[1], normed.shape[2], self.proj.shape[1], normed.element_size()
-                )
-            ):
-                return FactorizedRelativeBias(normed, self.proj)
-            return normed @ self.proj
-        relative_states = self.norm(relative_states, position_ids)
-        return (relative_states @ self.proj).transpose(1, 2)
+        return _relative_position_bias_from_states(self, relative_states, position_ids)
 
     return forward
 
@@ -980,6 +1256,10 @@ def _supports_fused_attention_gate(attn_mod: nn.Module, hidden_states: torch.Ten
     )
 
 
+def _is_plain_wrapper(module: nn.Module, expected_types: tuple[type, ...]) -> bool:
+    return type(module) in expected_types and "forward" not in module.__dict__ and not _has_module_hooks(module)
+
+
 def _run_fused_gated_attention(
     attn_mod: nn.Module,
     hidden_states: torch.Tensor,
@@ -991,19 +1271,89 @@ def _run_fused_gated_attention(
     cache_offset: int,
     kwargs: dict,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
-    """Fuse ``o_proj.gate_proj`` sigmoid gating into the Triton attention epilogue so ungated ``attn_output`` is never
-    materialized or saved across the MLP peak."""
+    """Fuse shared-input attention projections (packed LoRA A + in-place ``grad_x.addmm_``) and ``o_proj.gate_proj``
+    sigmoid gating into the Triton attention epilogue."""
     input_shape = hidden_states.shape[:-1]
-    query_states = attn_mod.q_proj(hidden_states, kwargs["position_ids"])
-    key_states = attn_mod.k_proj(
-        key_hidden_states, cache=None, conv_mask=conv_mask, cache_offset=cache_offset, **kwargs
+    position_ids = kwargs["position_ids"]
+    q_mod = attn_mod.q_proj
+    k_mod = attn_mod.k_proj
+    v_mod = attn_mod.v_proj
+    rel_mod = attn_mod.relative_position_bias
+
+    candidates: list[tuple[str, nn.Module]] = []
+    if _is_plain_wrapper(
+        q_mod, (inkling2_modeling.Inkling2QueryProjection, inkling2_loop_modeling.Inkling2LoopQueryProjection)
+    ):
+        candidates.append(("q", q_mod.linear))
+    if key_hidden_states is hidden_states and _is_plain_wrapper(
+        k_mod, (inkling2_modeling.Inkling2KeyValueProjection, inkling2_loop_modeling.Inkling2LoopKeyValueProjection)
+    ):
+        candidates.append(("k", k_mod.linear))
+    if value_hidden_states is hidden_states and _is_plain_wrapper(
+        v_mod, (inkling2_modeling.Inkling2KeyValueProjection, inkling2_loop_modeling.Inkling2LoopKeyValueProjection)
+    ):
+        candidates.append(("v", v_mod.linear))
+    if (
+        _is_plain_wrapper(
+            rel_mod,
+            (inkling2_modeling.Inkling2RelativePositionBias, inkling2_loop_modeling.Inkling2LoopRelativePositionBias),
+        )
+        and getattr(rel_mod, "emits_compact_logits", False)
+        and relative_distance.shape[-2] == relative_distance.shape[-1]
+    ):
+        candidates.append(("rel", rel_mod.linear))
+    candidates.append(("sink", attn_mod.sink_proj))
+    candidates.append(("gate", attn_mod.o_proj.gate_proj))
+
+    fused_names: list[str] = []
+    fused_specs: list[tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None, float, torch.dtype]] = []
+    for name, lin in candidates:
+        spec = _extract_shared_proj_spec(lin, hidden_states)
+        if spec is not None and (not fused_specs or spec[4] == fused_specs[0][4]):
+            fused_names.append(name)
+            fused_specs.append(spec)
+
+    fused_outs: dict[str, torch.Tensor] = {}
+    if len(fused_specs) >= 2:
+        raw_outs = _apply_fused_shared_projections(hidden_states, fused_specs)
+        fused_outs = dict(zip(fused_names, raw_outs, strict=True))
+
+    if "q" in fused_outs:
+        q_states = fused_outs["q"].view(*input_shape, -1, q_mod.head_dim)
+        query_states = q_mod.norm(q_states, position_ids).transpose(1, 2)
+    else:
+        query_states = q_mod(hidden_states, position_ids)
+
+    if "k" in fused_outs:
+        k_states = k_mod.sconv(
+            fused_outs["k"], key_hidden_states, cache=None, conv_mask=conv_mask, cache_offset=cache_offset, **kwargs
+        )
+        key_states = k_mod.norm(k_states.view(*input_shape, -1, k_mod.head_dim)).transpose(1, 2)
+    else:
+        key_states = k_mod(key_hidden_states, cache=None, conv_mask=conv_mask, cache_offset=cache_offset, **kwargs)
+
+    if "v" in fused_outs:
+        v_states = v_mod.sconv(
+            fused_outs["v"], value_hidden_states, cache=None, conv_mask=conv_mask, cache_offset=cache_offset, **kwargs
+        )
+        value_states = v_mod.norm(v_states.view(*input_shape, -1, v_mod.head_dim)).transpose(1, 2)
+    else:
+        value_states = v_mod(value_hidden_states, cache=None, conv_mask=conv_mask, cache_offset=cache_offset, **kwargs)
+
+    if "rel" in fused_outs:
+        rel_states = fused_outs["rel"].view(*input_shape, rel_mod.num_heads, -1)
+        position_bias = _relative_position_bias_from_states(rel_mod, rel_states, position_ids)
+    else:
+        position_bias = rel_mod(hidden_states, relative_distance, position_ids)
+
+    sinks_raw = fused_outs["sink"] if "sink" in fused_outs else attn_mod.sink_proj(hidden_states)
+    sinks = sinks_raw.transpose(1, 2).unsqueeze(-1)
+    gate_logits = (
+        fused_outs["gate"]
+        if "gate" in fused_outs
+        else _apply_maybe_fused_lora_linear(attn_mod.o_proj.gate_proj, hidden_states)
     )
-    value_states = attn_mod.v_proj(
-        value_hidden_states, cache=None, conv_mask=conv_mask, cache_offset=cache_offset, **kwargs
-    )
-    position_bias = attn_mod.relative_position_bias(hidden_states, relative_distance, kwargs["position_ids"])
-    sinks = attn_mod.sink_proj(hidden_states).transpose(1, 2).unsqueeze(-1)
-    gate_logits = _apply_maybe_fused_lora_linear(attn_mod.o_proj.gate_proj, hidden_states)
+
     heads, head_dim = query_states.shape[1], query_states.shape[3]
     fused_gate = gate_logits.shape == (*input_shape, heads * head_dim) and gate_logits.device == query_states.device
     output_gate = gate_logits.reshape(*input_shape, heads, head_dim) if fused_gate else None
