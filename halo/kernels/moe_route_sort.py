@@ -227,7 +227,7 @@ class _CountingSort(torch.autograd.Function):
 
 class _ReplaySortedWeights(torch.autograd.Function):
     """Pass-2 GC replay of ``sorted_weights`` from live ``weights`` and Pass-1's ``dest`` map. Saves the same single
-    ``dest`` tensor as :class:`_CountingSort`, keeping saved-tensor counts identical under non-reentrant checkpointing."""
+    ``dest`` tensor as :class:`_CountingSort`, keeping saved-tensor counts identical under non-reentrant GC."""
 
     @staticmethod
     def forward(ctx, weights: torch.Tensor, dest: torch.Tensor, n_valid: int) -> torch.Tensor:
@@ -252,8 +252,7 @@ class _ReplaySortedWeights(torch.autograd.Function):
         if sorted_weights_grad is None:
             return None, None, None
         (dest,) = ctx.saved_tensors
-        idx = dest if dest.is_cuda else dest.long()
-        grad = F.pad(sorted_weights_grad, (0, 1)).gather(0, idx)
+        grad = F.pad(sorted_weights_grad, (0, 1)).gather(0, dest)
         return grad.view(ctx.weights_shape), None, None
 
 
@@ -311,7 +310,21 @@ def _argsort_routing(
     dest = torch.full((n_rows * top_k,), num_valid, dtype=torch.int32, device=experts.device)
     src_slots = order if valid_idx is None else valid_idx[order]
     dest[src_slots] = torch.arange(num_valid, dtype=torch.int32, device=experts.device)
-    return sorted_token_idx, flat_weights[order], sorted_expert_ids, offs, inv_map, dest
+    # Route weights through _ReplaySortedWeights so CPU Pass 1 saves the same single `dest` tensor as Pass 2
+    # (matching CUDA _CountingSort under non-reentrant checkpointing).
+    return (
+        sorted_token_idx,
+        _ReplaySortedWeights.apply(weights, dest, num_valid),
+        sorted_expert_ids,
+        offs,
+        inv_map,
+        dest,
+    )
+
+
+def _validate_counts(counts: tuple[int, ...] | None, num_local_experts: int) -> None:
+    if counts is not None and len(counts) != num_local_experts:
+        raise ValueError(f"{len(counts)} receive counts for {num_local_experts} local experts")
 
 
 def sort_routing_by_expert(
@@ -323,8 +336,7 @@ def sort_routing_by_expert(
     take only unspecialized launch scalars, so one compile serves every receive, where the torch argsort picks kernels
     by slot count. A per-sort copy of the counts would stage through a pinned host block and grow the pinned pool. Both
     paths return the same integers in the same order."""
-    if counts is not None and len(counts) != num_local_experts:
-        raise ValueError(f"{len(counts)} receive counts for {num_local_experts} local experts")
+    _validate_counts(counts, num_local_experts)
     if experts.is_cuda:
         return _counting_sort(experts, weights, num_local_experts, counts)
     return _argsort_routing(experts, weights, num_local_experts, counts)
@@ -335,8 +347,7 @@ def sort_routing_by_expert_with_replay(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Like :func:`sort_routing_by_expert`, also returning the int32 ``dest`` scatter map so a checkpoint recompute can
     gather live ``weights`` via :func:`replay_sorted_weights` without re-running the histogram/scan/place sort."""
-    if counts is not None and len(counts) != num_local_experts:
-        raise ValueError(f"{len(counts)} receive counts for {num_local_experts} local experts")
+    _validate_counts(counts, num_local_experts)
     if experts.is_cuda:
         return _counting_sort_with_dest(experts, weights, num_local_experts, counts)
     return _argsort_routing(experts, weights, num_local_experts, counts, return_dest=True)
@@ -355,7 +366,8 @@ def warm_route_sort_kernels(top_k: int, num_local_experts: int, device: torch.de
     experts = torch.zeros((1, top_k), dtype=torch.long, device=device)
     weights = torch.zeros((1, top_k), dtype=torch.float32, device=device, requires_grad=True)
     counts = (top_k,) + (0,) * (num_local_experts - 1)
-    _, sorted_weights, _, _, _, dest = sort_routing_by_expert_with_replay(experts, weights, num_local_experts, counts)
+    sorted_weights = sort_routing_by_expert(experts, weights, num_local_experts, counts)[1]
     torch.autograd.grad(sorted_weights.sum(), weights)
-    replayed = replay_sorted_weights(weights, dest, sorted_weights.shape[0])
+    dest = torch.arange(top_k, dtype=torch.int32, device=device)
+    replayed = replay_sorted_weights(weights, dest, top_k)
     torch.autograd.grad(replayed.sum(), weights)
