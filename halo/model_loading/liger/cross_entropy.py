@@ -577,8 +577,8 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
             w_mm_t_3d = w_mm.t().unsqueeze(0)
             w_mm_3d = w_mm.unsqueeze(0)
             valid_mask = target != ignore_index
-            valid_pos = valid_mask.to(torch.int32).cumsum(0) - 1
-            n_valid_t = valid_pos[-1:] + 1
+            valid_pos = valid_mask.cumsum(0, dtype=torch.int32) - 1
+            n_valid_t = (valid_pos[-1:] + 1).to(torch.int32)
             compact_h = torch.empty((n_rows, hidden_size), dtype=h_mm.dtype, device=device)
             compact_t = torch.empty((n_rows,), dtype=target.dtype, device=device)
             orig_rows = torch.empty((n_rows,), dtype=torch.int32, device=device)
