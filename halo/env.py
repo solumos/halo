@@ -149,6 +149,12 @@ def uses_fsdp_forward_prefetch() -> bool:
     return env_flag("HALO_FSDP_FORWARD_PREFETCH", True)
 
 
+def uses_fsdp_shard_frozen() -> bool:
+    """Whether ZeRO-2 (``fsdp_reshard_after_forward=False``) shards large frozen non-EP modules (non-tied
+    ``embed_tokens`` and per-layer LoRA ``base_layer`` groups) with lockstep resharding."""
+    return env_flag("HALO_FSDP_SHARD_FROZEN", True)
+
+
 def watchdog_bounded_seconds() -> float:
     """Longest a rank may block in one rollout call, since every peer waits at the next collective."""
     return nccl_timeout().total_seconds() * WATCHDOG_WARN_FRACTION
