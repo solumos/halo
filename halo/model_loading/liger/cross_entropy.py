@@ -386,7 +386,9 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
         )
 
         loss_1d = torch.zeros(work_rows, dtype=torch.float32, device=device)
-        token_accuracy_1d = torch.zeros(work_rows, dtype=torch.float32, device=device) if return_token_accuracy else None
+        token_accuracy_1d = (
+            torch.zeros(work_rows, dtype=torch.float32, device=device) if return_token_accuracy else None
+        )
         predicted_tokens_work = (
             torch.full((work_rows,), -1, dtype=torch.int64, device=device) if return_predicted_tokens else None
         )
