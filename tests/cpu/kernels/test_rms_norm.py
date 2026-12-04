@@ -191,18 +191,16 @@ def test_cpu_tensors_decline_fused_triton_path():
     assert not is_narrow_rms_norm(torch.empty(2, 16, 256, device="meta"))
 
 
-def test_uses_fused_rms_norm_routes_strided_narrow_and_large_tensors():
-    # Strided MLA kv_pass view (H=256 inside 320-wide compressed_kv) must route to Triton even below 48 MiB.
-    compressed_kv = torch.empty(1, 1024, 320, dtype=torch.bfloat16, device="meta")
-    kv_pass = compressed_kv[..., :256]
+def test_uses_fused_rms_norm_gates_on_l2_size_and_mixed_dtype():
+    # Same-dtype tensors under 48 MiB (including strided kv_pass and narrow QK-norms) stay on C++ F.rms_norm,
+    # where launch overhead is lower than Triton; mixed-dtype, offset!=0, and >= 48 MiB route to Triton.
     w256 = torch.empty(256, dtype=torch.bfloat16, device="meta")
-    assert not kv_pass.is_contiguous()
-    assert uses_fused_rms_norm(kv_pass, w256)
+    w256_fp32 = torch.empty(256, dtype=torch.float32, device="meta")
+    kv_pass = torch.empty(1, 1024, 320, dtype=torch.bfloat16, device="meta")[..., :256]
+    assert not uses_fused_rms_norm(kv_pass, w256)
+    assert uses_fused_rms_norm(kv_pass, w256_fp32)
+    assert uses_fused_rms_norm(kv_pass, w256, offset=1.0)
 
-    # Narrow multi-row QK-norm routes to 2-D Triton even below 48 MiB.
-    assert uses_fused_rms_norm(torch.empty(1, 4096, 256, dtype=torch.bfloat16, device="meta"), w256)
-
-    # Contiguous same-dtype wide norm stays on C++ F.rms_norm below 48 MiB and switches to Triton at >= 48 MiB.
     w4096 = torch.empty(4096, dtype=torch.bfloat16, device="meta")
     assert not uses_fused_rms_norm(torch.empty(1, 4096, 4096, dtype=torch.bfloat16, device="meta"), w4096)
     assert uses_fused_rms_norm(torch.empty(1, 8192, 4096, dtype=torch.bfloat16, device="meta"), w4096)

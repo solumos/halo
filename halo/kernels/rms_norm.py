@@ -617,14 +617,8 @@ def supports_fused_rms_norm(hidden_states: torch.Tensor, weight: torch.Tensor) -
 
 
 def uses_fused_rms_norm(hidden_states: torch.Tensor, weight: torch.Tensor, *, offset: float = 0.0) -> bool:
-    """True when Triton beats ``F.rms_norm``: mixed-dtype weights, non-zero offset, non-contiguous strided views
-    (e.g. MLA ``kv_pass``), narrow multi-row QK-norms, or tensors past L2 size."""
-    if (
-        weight.dtype != hidden_states.dtype
-        or offset != 0.0
-        or not hidden_states.is_contiguous()
-        or is_narrow_rms_norm(hidden_states)
-    ):
+    """True when Triton beats ``F.rms_norm``: mixed-dtype weights, non-zero offset, or tensors past L2 size."""
+    if weight.dtype != hidden_states.dtype or offset != 0.0:
         return True
     return hidden_states.numel() * hidden_states.element_size() >= _MIN_SAME_DTYPE_TRITON_BYTES
 
