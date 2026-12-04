@@ -563,5 +563,17 @@ BpePackedResult *bpe_pack_bfd(
     int32_t num_rows, int32_t seq_length, int32_t split_overflow
 );
 void bpe_packed_result_free(BpePackedResult *res);
+int32_t bpe_finalize_chat_ids(
+    const int32_t *in_ids, const int32_t *in_offs, int32_t num_rows,
+    int32_t bos_id, const int32_t *row_closer_id, int32_t max_length,
+    int32_t *out_ids, int32_t *out_offs
+);
+int bpe_build_chat_labels(
+    const int32_t *ids, const int32_t *offs, int32_t num_rows,
+    const int32_t *resp, int32_t resp_len, const int32_t *eos, int32_t n_eos,
+    int32_t include_marker, int32_t eos_fallback_to_end, int32_t turn_opener,
+    int32_t inj_opener, int32_t inj_head, int32_t inj_closer, int32_t ignore_index,
+    int32_t num_threads, int32_t *out_labels, uint8_t *out_miss
+);
 
 #endif

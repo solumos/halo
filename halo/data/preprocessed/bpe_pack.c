@@ -2,6 +2,7 @@
  * Bit-exact C99 Best-Fit Decreasing (BFD) sequence packers (single-column int32 and
  * multi-column 1/2/4/8-byte primitive Arrow lists) matching trl.data_utils._pack_bfd.
  */
+#include <pthread.h>
 #include "bpe_types.h"
 
 void bpe_packed_result_free(BpePackedResult *res) {
@@ -400,4 +401,237 @@ BpeMultiPackedResult *bpe_pack_bfd_columns(
     res->num_bins = plan.num_bins;
     bfd_scratch_free(&sc);
     return res;
+}
+
+/* ---------------------- Chat finalize & completion-only labels ------------ */
+
+int32_t bpe_finalize_chat_ids(
+    const int32_t *in_ids, const int32_t *in_offs, int32_t num_rows,
+    int32_t bos_id, const int32_t *row_closer_id, int32_t max_length,
+    int32_t *out_ids, int32_t *out_offs
+) {
+    int64_t w = 0;
+    int32_t kept = 0;
+    out_offs[0] = 0;
+    int32_t add_bos = (bos_id >= 0) ? 1 : 0;
+    for (int32_t i = 0; i < num_rows; i++) {
+        int32_t s0 = in_offs[i];
+        int32_t s1 = in_offs[i + 1];
+        int32_t rlen = s1 - s0;
+        int32_t closer = (row_closer_id != NULL) ? row_closer_id[i] : -1;
+        int32_t add_close = (closer >= 0) ? 1 : 0;
+        int64_t flen = (int64_t)rlen + (int64_t)add_bos + (int64_t)add_close;
+        if (flen <= 0 || flen > (int64_t)max_length) continue;
+        if (w + flen > INT32_MAX - 16) return -1;
+        if (add_bos) out_ids[w++] = bos_id;
+        if (rlen > 0) {
+            memcpy(out_ids + w, in_ids + s0, (size_t)rlen * sizeof(int32_t));
+            w += rlen;
+        }
+        if (add_close) out_ids[w++] = closer;
+        kept++;
+        out_offs[kept] = (int32_t)w;
+    }
+    return kept;
+}
+
+static inline int is_eos_tok(int32_t tok, const int32_t *eos, int32_t n_eos) {
+    for (int32_t k = 0; k < n_eos; k++) {
+        if (eos[k] == tok) return 1;
+    }
+    return 0;
+}
+
+typedef struct {
+    const int32_t *ids;
+    const int32_t *offs;
+    const int32_t *resp;
+    int32_t resp_len;
+    const int32_t *eos;
+    int32_t n_eos;
+    int32_t include_marker;
+    int32_t eos_fallback_to_end;
+    int32_t turn_opener;
+    int32_t inj_opener;
+    int32_t inj_head;
+    int32_t inj_closer;
+    int32_t ignore_index;
+    int32_t *out_labels;
+    uint8_t *out_miss;
+    int32_t row_start;
+    int32_t row_end;
+    int err;
+} ChatLabelsTask;
+
+static void *chat_labels_worker(void *arg) {
+    ChatLabelsTask *t = (ChatLabelsTask *)arg;
+    const int32_t *ids = t->ids;
+    const int32_t *offs = t->offs;
+    const int32_t *resp = t->resp;
+    int32_t m = t->resp_len;
+    int32_t resp0 = (m > 0) ? resp[0] : -1;
+    const int32_t *eos = t->eos;
+    int32_t n_eos = t->n_eos;
+    int32_t offset = t->include_marker ? 0 : m;
+    int32_t eos_fb = t->eos_fallback_to_end;
+    int32_t turn_opener = t->turn_opener;
+    int32_t inj_opener = t->inj_opener;
+    int32_t inj_head = t->inj_head;
+    int32_t inj_closer = t->inj_closer;
+    int32_t ignore_index = t->ignore_index;
+    int32_t *out_labels = t->out_labels;
+    uint8_t *out_miss = t->out_miss;
+
+    int32_t m_stack[64];
+    int32_t *markers = m_stack;
+    int32_t m_cap = 64;
+
+    for (int32_t r = t->row_start; r < t->row_end; r++) {
+        int32_t s0 = offs[r];
+        int32_t s1 = offs[r + 1];
+        int32_t n = s1 - s0;
+        const int32_t *seq = ids + s0;
+        int32_t *lbl = out_labels + s0;
+        for (int32_t k = 0; k < n; k++) lbl[k] = ignore_index;
+        if (n <= 0 || m <= 0) {
+            out_miss[r] = 0u;
+            continue;
+        }
+        int32_t n_markers = 0;
+        for (int32_t i = 0; i <= n - m; i++) {
+            if (seq[i] == resp0 && (m == 1 || memcmp(seq + i, resp, (size_t)m * sizeof(int32_t)) == 0)) {
+                if (n_markers == m_cap) {
+                    int32_t ncap = m_cap * 2;
+                    int32_t *nb = (int32_t *)malloc((size_t)ncap * sizeof(int32_t));
+                    if (!nb) { t->err = 1; break; }
+                    memcpy(nb, markers, (size_t)n_markers * sizeof(int32_t));
+                    if (markers != m_stack) free(markers);
+                    markers = nb;
+                    m_cap = ncap;
+                }
+                markers[n_markers++] = i;
+            }
+        }
+        if (t->err) break;
+        if (n_markers == 0) {
+            out_miss[r] = 1u;
+            continue;
+        }
+        int has_any_eos = 1;
+        if (eos_fb) {
+            has_any_eos = 0;
+            for (int32_t k = n - 1; k >= 0; k--) {
+                if (is_eos_tok(seq[k], eos, n_eos)) { has_any_eos = 1; break; }
+            }
+        }
+        int any_valid_end = 0;
+        for (int32_t j = 0; j < n_markers; j++) {
+            int32_t start = markers[j];
+            int32_t next_start = (j + 1 < n_markers) ? markers[j + 1] : n;
+            int32_t upper = next_start;
+            if (turn_opener >= 0) {
+                for (int32_t k = start + m; k < next_start; k++) {
+                    if (seq[k] == turn_opener) {
+                        int is_resp = (k + m <= n && memcmp(seq + k, resp, (size_t)m * sizeof(int32_t)) == 0);
+                        if (!is_resp) { upper = k; break; }
+                    }
+                }
+            }
+            int32_t end = -1;
+            if (eos_fb && !has_any_eos) {
+                if (n - 1 > start && n - 1 < upper) end = n - 1;
+            } else {
+                for (int32_t k = start + 1; k < upper; k++) {
+                    if (is_eos_tok(seq[k], eos, n_eos)) { end = k; break; }
+                }
+            }
+            if (end >= 0) {
+                any_valid_end = 1;
+                int32_t sp_s = start + offset;
+                if (sp_s <= end) {
+                    memcpy(lbl + sp_s, seq + sp_s, (size_t)(end - sp_s + 1) * sizeof(int32_t));
+                }
+            }
+            int32_t stop = end;
+            while (inj_opener >= 0 && stop != -1 && seq[stop] == inj_opener) {
+                int32_t pos = stop;
+                int ok = 1;
+                while (pos < upper && (seq[pos] == inj_opener || (inj_head >= 0 && seq[pos] == inj_head))) {
+                    int32_t lim = upper;
+                    for (int32_t k = pos + 1; k < upper; k++) {
+                        if (is_eos_tok(seq[k], eos, n_eos)) { lim = k; break; }
+                    }
+                    int32_t closer = -1;
+                    for (int32_t k = pos + 1; k < lim; k++) {
+                        if (seq[k] == inj_closer) { closer = k; break; }
+                    }
+                    if (closer < 0) { ok = 0; break; }
+                    pos = closer + 1;
+                }
+                if (!ok || pos >= upper) break;
+                int32_t resume = pos;
+                stop = -1;
+                for (int32_t k = resume; k < upper; k++) {
+                    if (is_eos_tok(seq[k], eos, n_eos)) { stop = k; break; }
+                }
+                if (stop >= 0) {
+                    any_valid_end = 1;
+                    memcpy(lbl + resume, seq + resume, (size_t)(stop - resume + 1) * sizeof(int32_t));
+                }
+            }
+        }
+        out_miss[r] = any_valid_end ? 0u : 2u;
+    }
+    if (markers != m_stack) free(markers);
+    return NULL;
+}
+
+int bpe_build_chat_labels(
+    const int32_t *ids, const int32_t *offs, int32_t num_rows,
+    const int32_t *resp, int32_t resp_len, const int32_t *eos, int32_t n_eos,
+    int32_t include_marker, int32_t eos_fallback_to_end, int32_t turn_opener,
+    int32_t inj_opener, int32_t inj_head, int32_t inj_closer, int32_t ignore_index,
+    int32_t num_threads, int32_t *out_labels, uint8_t *out_miss
+) {
+    if (num_rows <= 0) return 0;
+    int32_t threads = num_threads > 1 ? num_threads : 1;
+    if (threads > 16) threads = 16;
+    if (num_rows < 256) threads = 1;
+    if (threads > num_rows) threads = num_rows;
+
+    ChatLabelsTask tasks[16];
+    pthread_t tids[16];
+    int32_t spawned = 0;
+    for (int32_t t = 0; t < threads; t++) {
+        int32_t r0 = (int32_t)(((int64_t)num_rows * t) / threads);
+        int32_t r1 = (int32_t)(((int64_t)num_rows * (t + 1)) / threads);
+        tasks[t].ids = ids;
+        tasks[t].offs = offs;
+        tasks[t].resp = resp;
+        tasks[t].resp_len = resp_len;
+        tasks[t].eos = eos;
+        tasks[t].n_eos = n_eos;
+        tasks[t].include_marker = include_marker;
+        tasks[t].eos_fallback_to_end = eos_fallback_to_end;
+        tasks[t].turn_opener = turn_opener;
+        tasks[t].inj_opener = inj_opener;
+        tasks[t].inj_head = inj_head;
+        tasks[t].inj_closer = inj_closer;
+        tasks[t].ignore_index = ignore_index;
+        tasks[t].out_labels = out_labels;
+        tasks[t].out_miss = out_miss;
+        tasks[t].row_start = r0;
+        tasks[t].row_end = r1;
+        tasks[t].err = 0;
+    }
+    for (int32_t t = 1; t < threads; t++) {
+        if (pthread_create(&tids[spawned], NULL, chat_labels_worker, &tasks[t]) == 0) spawned++;
+        else chat_labels_worker(&tasks[t]);
+    }
+    chat_labels_worker(&tasks[0]);
+    for (int32_t i = 0; i < spawned; i++) pthread_join(tids[i], NULL);
+    for (int32_t t = 0; t < threads; t++) {
+        if (tasks[t].err) return -1;
+    }
+    return 0;
 }

@@ -343,6 +343,40 @@ def _configure_signatures(lib: ctypes.CDLL) -> None:
     lib.bpe_multi_packed_result_free.argtypes = [ctypes.POINTER(_BpeMultiPackedResult)]
     lib.bpe_multi_packed_result_free.restype = None
 
+    c_u8_p = ctypes.POINTER(ctypes.c_uint8)
+    lib.bpe_finalize_chat_ids.argtypes = [
+        c_i32_p,
+        c_i32_p,
+        ctypes.c_int32,
+        ctypes.c_int32,
+        c_i32_p,
+        ctypes.c_int32,
+        c_i32_p,
+        c_i32_p,
+    ]
+    lib.bpe_finalize_chat_ids.restype = ctypes.c_int32
+
+    lib.bpe_build_chat_labels.argtypes = [
+        c_i32_p,
+        c_i32_p,
+        ctypes.c_int32,
+        c_i32_p,
+        ctypes.c_int32,
+        c_i32_p,
+        ctypes.c_int32,
+        ctypes.c_int32,
+        ctypes.c_int32,
+        ctypes.c_int32,
+        ctypes.c_int32,
+        ctypes.c_int32,
+        ctypes.c_int32,
+        ctypes.c_int32,
+        ctypes.c_int32,
+        c_i32_p,
+        c_u8_p,
+    ]
+    lib.bpe_build_chat_labels.restype = ctypes.c_int32
+
     lib.bpe_encode_batches_mt.argtypes = [
         ctypes.c_void_p,
         ctypes.POINTER(_ArrowChunkDesc),
@@ -1527,6 +1561,112 @@ def pause_cyclic_gc():
             if _gc_pause_depth == 0 and _gc_was_enabled:
                 _gc_was_enabled = False
                 gc.enable()
+
+
+def finalize_chat_ids_array(
+    in_ids: np.ndarray,
+    in_offs: np.ndarray,
+    *,
+    bos_id: int,
+    row_closer_id: np.ndarray | None,
+    max_length: int,
+) -> tuple[np.ndarray, np.ndarray] | None:
+    """Compact kept chat rows (`0 < len <= max_length`), optionally prepending ``bos_id`` and appending per-row closers."""
+    lib = _load_native_library()
+    if lib is None:
+        return None
+    num_rows = len(in_offs) - 1
+    if num_rows <= 0:
+        return np.empty(0, dtype=np.int32), np.zeros(1, dtype=np.int32)
+    in_ids_c = np.ascontiguousarray(in_ids, dtype=np.int32)
+    in_offs_c = np.ascontiguousarray(in_offs, dtype=np.int32)
+    closer_c: np.ndarray | None = None
+    if row_closer_id is not None:
+        closer_c = np.ascontiguousarray(row_closer_id, dtype=np.int32)
+        if len(closer_c) != num_rows:
+            raise ValueError(f"row_closer_id length ({len(closer_c)}) must match num_rows ({num_rows}).")
+    extra_per_row = (1 if bos_id >= 0 else 0) + (1 if closer_c is not None else 0)
+    max_out_ids = int(in_offs_c[num_rows]) + num_rows * extra_per_row
+    out_ids = np.empty(max(1, max_out_ids), dtype=np.int32)
+    out_offs = np.empty(num_rows + 1, dtype=np.int32)
+    c_i32_p = ctypes.POINTER(ctypes.c_int32)
+    closer_ptr = closer_c.ctypes.data_as(c_i32_p) if closer_c is not None else c_i32_p()
+    kept = int(
+        lib.bpe_finalize_chat_ids(
+            in_ids_c.ctypes.data_as(c_i32_p) if len(in_ids_c) > 0 else c_i32_p(),
+            in_offs_c.ctypes.data_as(c_i32_p),
+            num_rows,
+            int(bos_id),
+            closer_ptr,
+            int(max_length),
+            out_ids.ctypes.data_as(c_i32_p),
+            out_offs.ctypes.data_as(c_i32_p),
+        )
+    )
+    if kept < 0:
+        raise OverflowError("Finalized chat token array exceeded int32 Arrow list offsets.")
+    final_ids = int(out_offs[kept])
+    final_slice = out_ids[:final_ids]
+    if final_ids * 4 < len(out_ids) * 3:
+        final_slice = final_slice.copy()
+    return final_slice, out_offs[: kept + 1]
+
+
+def build_chat_labels_array(
+    ids: np.ndarray,
+    offs: np.ndarray,
+    *,
+    response_token_ids: list[int],
+    eos_token_ids: frozenset[int],
+    include_marker: bool,
+    eos_fallback_to_end: bool,
+    turn_opener: int | None,
+    inj_opener: int | None,
+    inj_head: int | None,
+    inj_closer: int | None,
+    ignore_index: int,
+    num_threads: int,
+) -> tuple[np.ndarray, np.ndarray] | None:
+    """Build completion-only ``int32`` labels and per-row miss flags in C99 pthreads, bit-exact with span rules."""
+    lib = _load_native_library()
+    if lib is None:
+        return None
+    num_rows = len(offs) - 1
+    offs_c = np.ascontiguousarray(offs, dtype=np.int32)
+    ids_c = np.ascontiguousarray(ids, dtype=np.int32)
+    total_ids = int(offs_c[num_rows]) if num_rows > 0 else 0
+    out_labels = np.empty(total_ids, dtype=np.int32)
+    out_miss = np.zeros(max(0, num_rows), dtype=np.uint8)
+    if num_rows <= 0:
+        return out_labels, out_miss
+    resp_arr = np.ascontiguousarray(response_token_ids, dtype=np.int32)
+    eos_arr = np.ascontiguousarray(sorted(eos_token_ids), dtype=np.int32)
+    c_i32_p = ctypes.POINTER(ctypes.c_int32)
+    c_u8_p = ctypes.POINTER(ctypes.c_uint8)
+    rc = int(
+        lib.bpe_build_chat_labels(
+            ids_c.ctypes.data_as(c_i32_p) if total_ids > 0 else c_i32_p(),
+            offs_c.ctypes.data_as(c_i32_p),
+            num_rows,
+            resp_arr.ctypes.data_as(c_i32_p) if len(resp_arr) > 0 else c_i32_p(),
+            len(resp_arr),
+            eos_arr.ctypes.data_as(c_i32_p) if len(eos_arr) > 0 else c_i32_p(),
+            len(eos_arr),
+            1 if include_marker else 0,
+            1 if eos_fallback_to_end else 0,
+            -1 if turn_opener is None else int(turn_opener),
+            -1 if inj_opener is None else int(inj_opener),
+            -1 if inj_head is None else int(inj_head),
+            -1 if inj_closer is None else int(inj_closer),
+            int(ignore_index),
+            int(num_threads),
+            out_labels.ctypes.data_as(c_i32_p) if total_ids > 0 else c_i32_p(),
+            out_miss.ctypes.data_as(c_u8_p),
+        )
+    )
+    if rc != 0:
+        raise MemoryError("Native C99 chat label construction failed.")
+    return out_labels, out_miss
 
 
 def _parse_json_metadata(

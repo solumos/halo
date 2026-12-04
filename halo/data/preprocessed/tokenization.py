@@ -36,6 +36,7 @@ from halo.data.pipeline.coordinated_map import coordinated_filter, coordinated_m
 from halo.data.pipeline.rejected_rows import is_valid_example, report_rejected_rows
 from halo.data.pipeline.text_rows import text_render_kwargs
 from halo.data.pipeline.vlm_rows import build_vlm_history
+from halo.data.preprocessed.chat_tokenization import supports_fast_chat_tokenization, tokenize_chat_dataset_fast
 from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.preprocessed.text_tokenization import tokenize_text_dataset
 from halo.data.turn_markers import resolve_eos_token_ids, tokenize_response_template
@@ -104,6 +105,10 @@ def _completion_only_labels(
         ignore_set = frozenset(extra_ignore_token_ids)
         labels = [LABEL_IGNORE_INDEX if tid in ignore_set else tid for tid in labels]
     return labels
+
+
+_DEFAULT_COORDINATED_MAP = coordinated_map
+_DEFAULT_COMPLETION_ONLY_LABELS = _completion_only_labels
 
 
 def resolve_label_eos_token_ids(config: PreprocessingConfig, tokenizer: PreTrainedTokenizer) -> frozenset[int]:
@@ -270,38 +275,57 @@ def tokenize_dataset(
 
     original_len = len(dataset)
     logger.info(f"Tokenizing {split_name} split ({original_len} examples)...")
-    batch_fn = functools.partial(
-        _tokenize_chat_batch,
-        tokenizer=tokenizer,
-        max_length=config.max_length,
-        eos_token_ids=eos_token_ids,
-        render_kwargs=render_kwargs,
-        base_cols=base_cols,
-        train_on_completions_only=config.train_on_completions_only,
-        assistant_template=marker,
-        response_token_ids=response_token_ids,
-        span_bounds=span_bounds,
-        span_policy=span_policy,
-    )
-    tokenized = coordinated_map(
-        dataset,
-        batch_fn,
-        batched=True,
-        batch_size=_CHAT_BATCH_SIZE,
-        desc=f"tokenizing {split_name}",
-        num_proc=resolve_map_num_proc(config.num_proc),
-        # Every source column goes, as at runtime: a source `labels` column would otherwise be baked as targets.
-        remove_columns=list(dataset.column_names),
-        features=Features(out_features_dict),
-        cache_key_extras={
-            "max_length": config.max_length,
-            "render_kwargs": render_kwargs,
-            "eos_token_ids": sorted(eos_token_ids),
-            "train_on_completions_only": config.train_on_completions_only,
-            "assistant_template": marker if config.train_on_completions_only else None,
-            "span_policy": span_policy if config.train_on_completions_only else None,
-        },
-    )
+    out_features = Features(out_features_dict)
+    if (
+        coordinated_map is _DEFAULT_COORDINATED_MAP
+        and _completion_only_labels is _DEFAULT_COMPLETION_ONLY_LABELS
+        and supports_fast_chat_tokenization(tokenizer, config, base_cols=base_cols, span_policy=span_policy)
+    ):
+        tokenized = tokenize_chat_dataset_fast(
+            dataset,
+            tokenizer,
+            config,
+            split_name,
+            eos_token_ids=eos_token_ids,
+            render_kwargs=render_kwargs,
+            out_features=out_features,
+            response_token_ids=response_token_ids,
+            span_bounds=span_bounds,
+            span_policy=span_policy,
+        )
+    else:
+        batch_fn = functools.partial(
+            _tokenize_chat_batch,
+            tokenizer=tokenizer,
+            max_length=config.max_length,
+            eos_token_ids=eos_token_ids,
+            render_kwargs=render_kwargs,
+            base_cols=base_cols,
+            train_on_completions_only=config.train_on_completions_only,
+            assistant_template=marker,
+            response_token_ids=response_token_ids,
+            span_bounds=span_bounds,
+            span_policy=span_policy,
+        )
+        tokenized = coordinated_map(
+            dataset,
+            batch_fn,
+            batched=True,
+            batch_size=_CHAT_BATCH_SIZE,
+            desc=f"tokenizing {split_name}",
+            num_proc=resolve_map_num_proc(config.num_proc),
+            # Every source column goes, as at runtime: a source `labels` column would otherwise be baked as targets.
+            remove_columns=list(dataset.column_names),
+            features=out_features,
+            cache_key_extras={
+                "max_length": config.max_length,
+                "render_kwargs": render_kwargs,
+                "eos_token_ids": sorted(eos_token_ids),
+                "train_on_completions_only": config.train_on_completions_only,
+                "assistant_template": marker if config.train_on_completions_only else None,
+                "span_policy": span_policy if config.train_on_completions_only else None,
+            },
+        )
     filtered_len = len(tokenized)
     if original_len > 0 and filtered_len == 0:
         raise ValueError(

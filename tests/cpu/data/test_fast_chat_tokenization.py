@@ -1,0 +1,458 @@
+#!/usr/bin/env python3
+"""Bit-exact parity and edge-case tests for the fast native chat tokenization pipeline."""
+
+from __future__ import annotations
+
+import warnings
+
+import numpy as np
+import pytest
+from datasets import Dataset
+from tokenizers import AddedToken, Regex, Tokenizer, decoders, models, normalizers, pre_tokenizers, processors
+from transformers import PreTrainedTokenizerFast
+
+from halo.data.completion_spans import (
+    PACKED_SPAN_POLICY,
+    PADDED_SPAN_POLICY,
+    InjectedBlock,
+    SpanBounds,
+    build_span_labels,
+    resolve_completion_spans,
+)
+from halo.data.preprocessed import bpe_encoder as bpe_encoder_mod
+from halo.data.preprocessed import tokenization as tokenization_mod
+from halo.data.preprocessed.bpe_encoder import _SUPPORTED_REGEX_MODES, build_chat_labels_array, finalize_chat_ids_array
+from halo.data.preprocessed.metadata import PreprocessingConfig
+from halo.data.preprocessed.tokenization import tokenize_dataset
+from halo.kernels.logprobs import LABEL_IGNORE_INDEX
+
+_QWEN3_REGEX = next(iter(_SUPPORTED_REGEX_MODES))
+_CHAT_TEMPLATE = "{% for m in messages %}<|im_start|>{{ m['role'] }}\n{{ m['content'] }}<|im_end|>\n{% endfor %}"
+_BOS_CHAT_TEMPLATE = (
+    "<|bos|>{% for m in messages %}<|im_start|>{{ m['role'] }}\n{{ m['content'] }}<|im_end|>\n{% endfor %}"
+)
+_TOOLS_TEMPLATE = (
+    "{% if tools %}<|tools|>{{ tools|length }}<|/tools|>{% endif %}"
+    "{% for m in messages %}"
+    "<|im_start|>{{ m['role'] }}\n{{ m['content'] }}<|im_end|>\n"
+    "{% endfor %}"
+)
+_OPEN_END_TEMPLATE = (
+    "{% for m in messages %}"
+    "<|im_start|>{{ m['role'] }}\n{{ m['content'] }}"
+    "{% if not loop.last %}<|im_end|>\n{% endif %}"
+    "{% endfor %}"
+)
+
+
+def _bytes_to_unicode() -> dict[int, str]:
+    bs = list(range(33, 127)) + list(range(161, 173)) + list(range(174, 256))
+    cs = bs[:]
+    extra = 0
+    for byte_val in range(256):
+        if byte_val not in bs:
+            bs.append(byte_val)
+            cs.append(256 + extra)
+            extra += 1
+    return dict(zip(bs, (chr(c) for c in cs), strict=True))
+
+
+def _build_chat_fast_tokenizer(
+    *,
+    adds_leading_bos: bool = False,
+    chat_template: str | None = None,
+) -> PreTrainedTokenizerFast:
+    b2u = _bytes_to_unicode()
+    vocab = {b2u[b]: b for b in range(256)}
+    backend = Tokenizer(models.BPE(vocab=vocab, merges=[]))
+    backend.normalizer = normalizers.NFC()
+    backend.pre_tokenizer = pre_tokenizers.Sequence(
+        [
+            pre_tokenizers.Split(Regex(_QWEN3_REGEX), behavior="isolated", invert=False),
+            pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=False),
+        ]
+    )
+    backend.decoder = decoders.ByteLevel()
+    backend.add_special_tokens(
+        [
+            AddedToken("<|bos|>", special=True),
+            AddedToken("<|im_start|>", special=True),
+            AddedToken("<|im_end|>", special=True),
+            AddedToken("<|endoftext|>", special=True),
+        ]
+    )
+    bos_id = backend.token_to_id("<|bos|>")
+    if adds_leading_bos:
+        backend.post_processor = processors.TemplateProcessing(
+            single="<|bos|> $A",
+            pair="<|bos|> $A $B",
+            special_tokens=[("<|bos|>", bos_id)],
+        )
+    else:
+        backend.post_processor = processors.ByteLevel(trim_offsets=False)
+
+    effective_template = (
+        chat_template if chat_template is not None else (_BOS_CHAT_TEMPLATE if adds_leading_bos else _CHAT_TEMPLATE)
+    )
+    return PreTrainedTokenizerFast(
+        tokenizer_object=backend,
+        bos_token="<|bos|>",
+        eos_token="<|im_end|>",
+        pad_token="<|endoftext|>",
+        chat_template=effective_template,
+    )
+
+
+def _run_reference_chat(
+    monkeypatch,
+    dataset: Dataset,
+    tokenizer: PreTrainedTokenizerFast,
+    config: PreprocessingConfig,
+    eos_ids: frozenset[int],
+) -> Dataset:
+    """Force the legacy coordinated_map path for bit-exact comparison."""
+    real_map = tokenization_mod.coordinated_map
+    with monkeypatch.context() as mp:
+        mp.setattr(tokenization_mod, "coordinated_map", lambda *a, **kw: real_map(*a, **kw))
+        return tokenize_dataset(dataset, tokenizer, config, split_name="train", eos_token_ids=eos_ids)
+
+
+@pytest.mark.parametrize("pack_sequences", [False, True])
+@pytest.mark.parametrize("train_on_completions_only", [False, True])
+@pytest.mark.parametrize("adds_leading_bos", [False, True])
+def test_fast_chat_tokenization_matches_reference_bit_for_bit(
+    monkeypatch, pack_sequences: bool, train_on_completions_only: bool, adds_leading_bos: bool
+) -> None:
+    """Fast COW-fork + C99 chat pipeline matches coordinated_map bit-for-bit across policies, BOS, and fork workers."""
+    tok = _build_chat_fast_tokenizer(adds_leading_bos=adds_leading_bos)
+    eos_ids = frozenset({int(tok.eos_token_id)})
+
+    # 1,240 rows strided by -2 -> 620 genuinely non-contiguous reversed rows (> _MIN_FORK_ROWS=512).
+    convs = []
+    for i in range(1240):
+        extra = ("overflow " * 40) if i % 53 == 0 else f"answer {i} cafe\u0301"
+        convs.append(
+            [
+                {"role": "user", "content": f"Question {i}: explain B-trees."},
+                {"role": "assistant", "content": f"Short reply {i}."},
+                {"role": "user", "content": f"Follow-up {i}."},
+                {"role": "assistant", "content": extra},
+            ]
+        )
+    ds = Dataset.from_dict({"messages": convs, "unused_col": list(range(len(convs)))})
+    ds = ds.select(list(range(len(convs) - 1, -1, -2)))
+
+    cfg = PreprocessingConfig(
+        model_name_or_path="dummy/chat",
+        mode="chat",
+        conversation_field="messages",
+        system_prompt="Be concise.",
+        model_supports_system_role=not adds_leading_bos,
+        max_length=180,
+        train_on_completions_only=train_on_completions_only,
+        assistant_message_template="<|im_start|>assistant\n" if train_on_completions_only else None,
+        pack_sequences=pack_sequences,
+        num_proc=4,
+    )
+
+    ref = _run_reference_chat(monkeypatch, ds, tok, cfg, eos_ids)
+
+    # Verify the fast path runs WITHOUT calling coordinated_map and matches even with backend padding/truncation active.
+    tok.backend_tokenizer.enable_padding(pad_id=tok.pad_token_id, length=64)
+    tok.backend_tokenizer.enable_truncation(max_length=32)
+    try:
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                tokenization_mod,
+                "coordinated_map",
+                lambda *a, **kw: (_ for _ in ()).throw(AssertionError("fast chat path should bypass coordinated_map")),
+            )
+            mp.setattr(tokenization_mod, "_DEFAULT_COORDINATED_MAP", tokenization_mod.coordinated_map)
+            got = tokenize_dataset(ds, tok, cfg, split_name="train", eos_token_ids=eos_ids)
+        assert tok.backend_tokenizer.padding is not None
+        assert tok.backend_tokenizer.truncation is not None
+    finally:
+        tok.backend_tokenizer.no_padding()
+        tok.backend_tokenizer.no_truncation()
+
+    assert got.column_names == ref.column_names
+    assert len(got) == len(ref) and len(got) < len(ds)
+    for col in ref.column_names:
+        assert got[col] == ref[col], f"Mismatch in column {col}"
+
+
+def test_fast_chat_tools_field_empty_rows_and_worker_exception_preservation(monkeypatch) -> None:
+    """Unbatched tools_field branch, empty dataset/rows, and COW-fork ValueError propagation match reference."""
+    tok = _build_chat_fast_tokenizer(adds_leading_bos=False, chat_template=_TOOLS_TEMPLATE)
+    eos_ids = frozenset({int(tok.eos_token_id)})
+    tool_spec = [{"type": "function", "function": {"name": "ping", "parameters": {"type": "object"}}}]
+
+    # 1. Unbatched branch with tools_field across COW fork workers (>512 rows).
+    convs = [
+        [
+            {"role": "user", "content": f"call {i}"},
+            {"role": "assistant", "content": f"done {i}"},
+        ]
+        for i in range(540)
+    ]
+    tools_col = [tool_spec if i % 2 == 0 else None for i in range(540)]
+    ds_tools = Dataset.from_dict({"messages": convs, "tools": tools_col})
+    cfg_tools = PreprocessingConfig(
+        model_name_or_path="dummy/chat-tools",
+        mode="chat",
+        conversation_field="messages",
+        tools_field="tools",
+        max_length=256,
+        train_on_completions_only=True,
+        assistant_message_template="<|im_start|>assistant\n",
+        pack_sequences=False,
+        num_proc=4,
+    )
+    ref_tools = _run_reference_chat(monkeypatch, ds_tools, tok, cfg_tools, eos_ids)
+    got_tools = tokenize_dataset(ds_tools, tok, cfg_tools, split_name="train", eos_token_ids=eos_ids)
+    for col in ref_tools.column_names:
+        assert got_tools[col] == ref_tools[col]
+
+    # 2. Empty dataset returns empty Dataset with matching columns.
+    empty_ds = Dataset.from_dict({"messages": []})
+    empty_cfg = PreprocessingConfig(
+        model_name_or_path="dummy/chat-empty",
+        mode="chat",
+        conversation_field="messages",
+        max_length=128,
+        train_on_completions_only=False,
+        pack_sequences=False,
+        num_proc=1,
+    )
+    empty_out = tokenize_dataset(empty_ds, tok, empty_cfg, split_name="train", eos_token_ids=eos_ids)
+    assert len(empty_out) == 0
+    assert empty_out.column_names == ["input_ids", "attention_mask"]
+
+    # 3. Empty rendered rows ("") with adds_leading_bos=True/False match reference bit-for-bit.
+    for add_bos in (False, True):
+        btok = _build_chat_fast_tokenizer(adds_leading_bos=add_bos)
+        beos = frozenset({int(btok.eos_token_id)})
+        ds_e = Dataset.from_dict(
+            {
+                "messages": [
+                    [],
+                    [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "ok"}],
+                ]
+            }
+        )
+        cfg_e = PreprocessingConfig(
+            model_name_or_path="dummy/chat-empty-row",
+            mode="chat",
+            conversation_field="messages",
+            max_length=128,
+            train_on_completions_only=False,
+            pack_sequences=False,
+            num_proc=1,
+        )
+        ref_e = _run_reference_chat(monkeypatch, ds_e, btok, cfg_e, beos)
+        got_e = tokenize_dataset(ds_e, btok, cfg_e, split_name="train", eos_token_ids=beos)
+        assert got_e["input_ids"] == ref_e["input_ids"]
+
+    # 4. COW-fork worker ValueError (image part in row > 512) propagates as ValueError, not RuntimeError.
+    bad_convs = [[{"role": "user", "content": f"ok {i}"}] for i in range(540)]
+    bad_convs[400] = [{"role": "user", "content": [{"type": "image", "image": "x.png"}]}]
+    ds_bad = Dataset.from_dict({"messages": bad_convs})
+    cfg_bad = PreprocessingConfig(
+        model_name_or_path="dummy/chat-bad",
+        mode="chat",
+        conversation_field="messages",
+        max_length=128,
+        train_on_completions_only=False,
+        pack_sequences=False,
+        num_proc=4,
+    )
+    with pytest.raises(ValueError, match="image"):
+        tokenize_dataset(ds_bad, tok, cfg_bad, split_name="train", eos_token_ids=eos_ids)
+
+
+def test_fast_chat_native_unavailable_and_nonbatched_template_fallbacks(monkeypatch) -> None:
+    """Pipeline falls back cleanly when C99 library is unavailable or apply_chat_template rejects batched lists."""
+    tok = _build_chat_fast_tokenizer(adds_leading_bos=False)
+    eos_ids = frozenset({int(tok.eos_token_id)})
+    ds = Dataset.from_dict(
+        {
+            "messages": [
+                [{"role": "user", "content": f"q{i}"}, {"role": "assistant", "content": f"a{i}"}] for i in range(8)
+            ]
+        }
+    )
+    cfg = PreprocessingConfig(
+        model_name_or_path="dummy/chat-fb",
+        mode="chat",
+        conversation_field="messages",
+        max_length=128,
+        train_on_completions_only=True,
+        assistant_message_template="<|im_start|>assistant\n",
+        pack_sequences=False,
+        num_proc=1,
+    )
+    ref = _run_reference_chat(monkeypatch, ds, tok, cfg, eos_ids)
+
+    orig_apply = tok.apply_chat_template
+
+    def _single_only_apply(conversation, *args, **kwargs):
+        if conversation and isinstance(conversation[0], list):
+            raise AttributeError("single conversation only")
+        return orig_apply(conversation, *args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(bpe_encoder_mod, "_load_native_library", lambda: None)
+        mp.setattr(tok, "apply_chat_template", _single_only_apply)
+        got = tokenize_dataset(ds, tok, cfg, split_name="train", eos_token_ids=eos_ids)
+
+    for col in ref.column_names:
+        assert got[col] == ref[col]
+
+
+def test_fast_chat_closes_open_final_assistant_turn_and_raises_when_all_dropped(monkeypatch) -> None:
+    """Open final assistant turns receive the probed closer token identically, and all-dropped splits raise."""
+    tok = _build_chat_fast_tokenizer(adds_leading_bos=False, chat_template=_OPEN_END_TEMPLATE)
+    eos_ids = frozenset({int(tok.eos_token_id)})
+    convs = [
+        [
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": "open final turn"},
+        ],
+        [
+            {"role": "user", "content": "hi again"},
+            {"role": "assistant", "content": "closed explicitly<|im_end|>   \n\n"},
+        ],
+    ]
+    ds = Dataset.from_dict({"messages": convs})
+    cfg = PreprocessingConfig(
+        model_name_or_path="dummy/chat-open",
+        mode="chat",
+        conversation_field="messages",
+        max_length=256,
+        train_on_completions_only=True,
+        assistant_message_template="<|im_start|>assistant\n",
+        pack_sequences=False,
+        num_proc=1,
+    )
+
+    ref = _run_reference_chat(monkeypatch, ds, tok, cfg, eos_ids)
+    got = tokenize_dataset(ds, tok, cfg, split_name="train", eos_token_ids=eos_ids)
+    for col in ref.column_names:
+        assert got[col] == ref[col]
+    assert got["input_ids"][0][-1] == tok.eos_token_id
+
+    tiny_cfg = PreprocessingConfig(
+        model_name_or_path="dummy/chat-open",
+        mode="chat",
+        conversation_field="messages",
+        max_length=4,
+        train_on_completions_only=True,
+        assistant_message_template="<|im_start|>assistant\n",
+        pack_sequences=False,
+        num_proc=1,
+    )
+    with pytest.raises(ValueError, match="Every example in the 'train' split was dropped"):
+        tokenize_dataset(ds, tok, tiny_cfg, split_name="train", eos_token_ids=eos_ids)
+
+
+def test_c99_chat_labels_matches_python_spans_with_injected_blocks_and_misses() -> None:
+    """C99 bpe_build_chat_labels matches Python resolve_completion_spans bit-for-bit across all span edge cases."""
+    turn_opener = 10
+    inj = InjectedBlock(opener=20, head=21, closer=22)
+    eos_ids = frozenset({19, 20})
+    span_bounds = SpanBounds(turn_opener=turn_opener, injected_block=inj)
+
+    for resp in ([10, 11, 12], [10, 10], [10, 19, 12]):
+        base_seqs = [
+            [10, 5, 1, 2, 19, *resp, 3, 4, 19, 10, 5, 6, 19, *resp, 7, 8, 19],
+            [*resp, 3, 20, 40, 22, 21, 41, 22, 50, 51, 19],
+            [*resp, 3, 20, 40, 19, 22, 50, 19],  # terminator inside injected block stops resume
+            [*resp, 3, 20, 40, 41],  # unclosed injected block
+            [*resp, 3, 4, 10, 5, 6, 19],  # turn_opener cuts turn before EOS
+            [*resp, 3, 4, 5],  # no terminator at all (tests eos_fallback_to_end)
+            [10, 10, 10, 3, 19],  # overlapping markers when resp == [10, 10]
+            [10, 5, 1, 2, 19],  # no response marker -> miss=1
+        ]
+        seqs = base_seqs * 40  # 320 rows exercises multi-threaded (>256 rows) pthreads path.
+        flat_ids = np.asarray([t for s in seqs for t in s], dtype=np.int32)
+        offs = np.empty(len(seqs) + 1, dtype=np.int32)
+        offs[0] = 0
+        np.cumsum([len(s) for s in seqs], out=offs[1:])
+
+        for policy in (PADDED_SPAN_POLICY, PACKED_SPAN_POLICY):
+            for include_marker in (True, False):
+                eff_policy = {**policy, "include_marker": include_marker}
+                got_labels, got_miss = build_chat_labels_array(
+                    flat_ids,
+                    offs,
+                    response_token_ids=resp,
+                    eos_token_ids=eos_ids,
+                    include_marker=include_marker,
+                    eos_fallback_to_end=eff_policy["eos_fallback_to_end"],
+                    turn_opener=turn_opener,
+                    inj_opener=inj.opener,
+                    inj_head=inj.head,
+                    inj_closer=inj.closer,
+                    ignore_index=LABEL_IGNORE_INDEX,
+                    num_threads=4,
+                )
+                for idx, seq in enumerate(seqs):
+                    s0, s1 = int(offs[idx]), int(offs[idx + 1])
+                    starts, ends = resolve_completion_spans(
+                        seq,
+                        resp,
+                        eos_ids,
+                        train_on_last_assistant_only=False,
+                        span_bounds=span_bounds,
+                        **eff_policy,
+                    )
+                    matched = bool(starts)
+                    if not matched or all(e == -1 for e in ends):
+                        expected_lbl = [LABEL_IGNORE_INDEX] * len(seq)
+                        expected_miss = 2 if matched else 1
+                    else:
+                        expected_lbl = build_span_labels(seq, seq, (starts, ends))
+                        expected_miss = 0
+                    assert got_labels[s0:s1].tolist() == expected_lbl, f"Row {idx} resp={resp} policy={eff_policy}"
+                    assert int(got_miss[idx]) == expected_miss, f"Miss row {idx} resp={resp} policy={eff_policy}"
+
+
+def test_c99_finalize_chat_ids_and_span_miss_warning() -> None:
+    """finalize_chat_ids_array prepends BOS, appends closers, filters max_length, and chat path warns on misses."""
+    in_ids = np.asarray([1, 2, 3, 4, 5, 6, 7], dtype=np.int32)
+    in_offs = np.asarray([0, 0, 2, 7], dtype=np.int32)
+    closers = np.asarray([99, -1, 88], dtype=np.int32)
+    out_ids, out_offs = finalize_chat_ids_array(in_ids, in_offs, bos_id=100, row_closer_id=closers, max_length=4)
+    assert out_offs.tolist() == [0, 2, 5]
+    assert out_ids.tolist() == [100, 99, 100, 1, 2]
+
+    tok = _build_chat_fast_tokenizer(adds_leading_bos=False)
+    eos_ids = frozenset({int(tok.eos_token_id)})
+    ds = Dataset.from_dict(
+        {
+            "messages": [
+                [{"role": "user", "content": "only user"}],
+                [{"role": "user", "content": "q"}, {"role": "assistant", "content": "a"}],
+            ]
+        }
+    )
+    cfg = PreprocessingConfig(
+        model_name_or_path="dummy/chat-warn",
+        mode="chat",
+        conversation_field="messages",
+        max_length=128,
+        train_on_completions_only=True,
+        assistant_message_template="<|im_start|>assistant\n",
+        pack_sequences=False,
+        num_proc=1,
+    )
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        out = tokenize_dataset(ds, tok, cfg, split_name="train", eos_token_ids=eos_ids)
+    assert any("Could not find response key" in str(w.message) for w in caught)
+    assert all(v == LABEL_IGNORE_INDEX for v in out["labels"][0])
+    assert any(v != LABEL_IGNORE_INDEX for v in out["labels"][1])
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
