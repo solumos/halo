@@ -2,8 +2,25 @@
  * Bit-exact C99 Best-Fit Decreasing (BFD) sequence packers (single-column int32 and
  * multi-column 1/2/4/8-byte primitive Arrow lists) matching trl.data_utils._pack_bfd.
  */
+#define _DEFAULT_SOURCE
 #include <pthread.h>
 #include "bpe_types.h"
+#ifdef __linux__
+#include <sys/mman.h>
+#endif
+
+static void *alloc_pack_buf(size_t nbytes) {
+    if (nbytes == 0) nbytes = 64u;
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+    if (nbytes >= (2u << 20)) {
+        void *ptr = NULL;
+        if (posix_memalign(&ptr, 65536u, nbytes) != 0) return NULL;
+        (void)madvise(ptr, nbytes, MADV_HUGEPAGE);
+        return ptr;
+    }
+#endif
+    return malloc(nbytes);
+}
 
 void bpe_packed_result_free(BpePackedResult *res) {
     if (!res) return;
@@ -132,7 +149,7 @@ static int bfd_plan_bins(
     int32_t seq_length, int32_t split_overflow, BfdScratch *sc, BfdPlan *plan
 ) {
     memset(plan, 0, sizeof(*plan));
-    if (seq_length <= 0 || seq_length > (1 << 30)) return -1;
+    if (seq_length <= 0 || seq_length > (1 << 29)) return -1;
     int64_t num_frags_64 = 0;
     int64_t total_ids = 0;
     for (int32_t i = 0; i < num_rows; i++) {
@@ -280,7 +297,7 @@ BpePackedResult *bpe_pack_bfd_with_scratch(
         return res;
     }
 
-    res->ids = (int32_t *)malloc((size_t)plan.total_ids * sizeof(int32_t));
+    res->ids = (int32_t *)alloc_pack_buf((size_t)plan.total_ids * sizeof(int32_t));
     res->offsets = (int32_t *)malloc((size_t)(plan.num_bins + 1) * sizeof(int32_t));
     res->seq_lengths = (int32_t *)malloc((size_t)plan.num_frags * sizeof(int32_t));
     res->seq_offsets = (int32_t *)malloc((size_t)(plan.num_bins + 1) * sizeof(int32_t));

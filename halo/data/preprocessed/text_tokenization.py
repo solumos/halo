@@ -44,6 +44,8 @@ logger = logging.getLogger(__name__)
 
 # Documents encoded per Rust batch call inside each worker: keeps intermediate Python lists in L3 cache.
 _ENCODE_BATCH_SIZE = 256
+# Smaller batch granularity on unpacked runs balances multi-core work without altering BFD packing boundaries.
+_UNPACKED_BATCH_ROWS = 250
 # Below this row count, in-process encoding avoids process-fork overhead.
 _MIN_FORK_ROWS = 2048
 # Timeout between liveness polls while draining worker results so a killed worker never hangs the parent.
@@ -591,7 +593,7 @@ def _run_text_pipeline(
                 f"not max_length={config.max_length}. Inspect one raw example against the config."
             )
 
-        chunk_size = PACK_BATCH_ROWS
+        chunk_size = PACK_BATCH_ROWS if packing_strategy is not None else _UNPACKED_BATCH_ROWS
         num_chunks = (valid_count + chunk_size - 1) // chunk_size
         backend = find_fast_backend_tokenizer(tokenizer)
         if isinstance(tokenizer, DirectTextTokenizer):

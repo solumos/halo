@@ -194,11 +194,95 @@ class DataCollatorForCompletionOnlyLM(DataCollatorForLanguageModeling):
         return batch
 
 
+def _try_collate_trl_lm_direct(
+    examples: list[Any],
+    *,
+    pad_token_id: Any,
+    pad_to_multiple_of: int | None,
+    padding_free: bool,
+    return_tensors: str,
+    return_position_ids: bool,
+) -> dict[str, Any] | None:
+    """Direct preallocated right-padding matching TRL's ``DataCollatorForLanguageModeling`` when no special masks
+    or padding-free flattening apply."""
+    if padding_free or return_position_ids or return_tensors != "pt" or not examples:
+        return None
+    if not isinstance(pad_token_id, int) or isinstance(pad_token_id, bool):
+        return None
+    if pad_to_multiple_of is not None and (
+        isinstance(pad_to_multiple_of, bool) or not isinstance(pad_to_multiple_of, int) or pad_to_multiple_of <= 0
+    ):
+        return None
+
+    first = examples[0]
+    if not isinstance(first, Mapping) or "input_ids" not in first:
+        return None
+    has_precomputed = "labels" in first
+    has_attn = "attention_mask" in first
+
+    id_rows: list[torch.Tensor] = []
+    label_rows: list[torch.Tensor] = []
+    for ex in examples:
+        if (
+            not isinstance(ex, Mapping)
+            or "input_ids" not in ex
+            or not (set(ex.keys()) <= _FAST_PADDED_WITH_LABELS_KEYS)
+        ):
+            return None
+        if ("labels" in ex) != has_precomputed or ("attention_mask" in ex) != has_attn:
+            return None
+        ids_t = _coerce_fast_1d_long(ex["input_ids"])
+        if ids_t is None:
+            return None
+        row_len = int(ids_t.shape[0])
+        if has_attn:
+            attn_t = _coerce_fast_1d_long(ex["attention_mask"])
+            if attn_t is None or int(attn_t.shape[0]) != row_len or not bool((attn_t == 1).all()):
+                return None
+        if has_precomputed:
+            lbl_t = _coerce_fast_1d_long(ex["labels"])
+            if lbl_t is None or int(lbl_t.shape[0]) != row_len:
+                return None
+            label_rows.append(lbl_t)
+        id_rows.append(ids_t)
+
+    width = max(int(t.shape[0]) for t in id_rows)
+    if pad_to_multiple_of is not None:
+        rem = width % pad_to_multiple_of
+        if rem:
+            width += pad_to_multiple_of - rem
+
+    n_rows = len(examples)
+    input_ids = torch.full((n_rows, width), pad_token_id, dtype=torch.long)
+    attention_mask = torch.zeros((n_rows, width), dtype=torch.long)
+    labels = torch.full((n_rows, width), LABEL_IGNORE_INDEX, dtype=torch.long)
+    for i, row_ids_t in enumerate(id_rows):
+        row_len = int(row_ids_t.shape[0])
+        input_ids[i, :row_len] = row_ids_t
+        attention_mask[i, :row_len] = 1
+        labels[i, :row_len] = label_rows[i] if has_precomputed else row_ids_t
+
+    return {"input_ids": input_ids, "attention_mask": attention_mask, "labels": labels}
+
+
 class DataCollatorForLanguageModelingWithVarlen(TRLDataCollatorForLanguageModeling):
     """TRL's SFT collator, handing a one-document batch its varlen set."""
 
     def torch_call(self, examples: list[dict[str, Any]]) -> dict[str, Any]:
-        batch = super().torch_call(examples)
+        batch = (
+            _try_collate_trl_lm_direct(
+                examples,
+                pad_token_id=self.pad_token_id,
+                pad_to_multiple_of=self.pad_to_multiple_of,
+                padding_free=getattr(self, "padding_free", False),
+                return_tensors=self.return_tensors,
+                return_position_ids=getattr(self, "return_position_ids", False),
+            )
+            if type(self) is DataCollatorForLanguageModelingWithVarlen
+            else None
+        )
+        if batch is None:
+            batch = super().torch_call(examples)
         batch.update(single_row_varlen_kwargs(batch))
         return batch
 

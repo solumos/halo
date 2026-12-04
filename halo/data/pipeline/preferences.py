@@ -29,7 +29,12 @@ from halo.data.chat_render import (
     resolve_template_conversation,
     supports_wire_form_arguments,
 )
-from halo.data.conversation import as_conversation, chat_template_kwargs, reject_image_content
+from halo.data.conversation import chat_template_kwargs, normalize_preference_row, reject_image_content
+from halo.data.jinja_render_worker import (
+    extract_jinja_render_spec,
+    extract_slim_arrow_table,
+    run_jinja_render_subprocesses,
+)
 from halo.data.pipeline.coordinated_map import (
     DATASET_NUM_PROC,
     coordinated_dataset_operation,
@@ -133,15 +138,6 @@ class _PrefRenderState:
 
 
 _pref_fork_render_state: _PrefRenderState | None = None
-
-
-def _shared_message_prefix_len(a: list[dict[str, Any]], b: list[dict[str, Any]]) -> int:
-    n = 0
-    for x, y in zip(a, b, strict=False):
-        if x.get("role") != y.get("role") or x.get("content") != y.get("content"):
-            break
-        n += 1
-    return n
 
 
 def is_empty_reply(message: Mapping[str, Any]) -> bool:
@@ -319,35 +315,6 @@ def drop_empty_reply_pairs_from_splits(ds, num_proc: int | None) -> tuple[Datase
         drop_empty_reply_pairs(ds["train"], "train", num_proc),
         None if test is None else drop_empty_reply_pairs(test, "test", num_proc),
     )
-
-
-def normalize_preference_row(row: dict[str, Any]) -> dict[str, Any]:
-    """``prompt`` a message list, ``chosen``/``rejected`` continuation-only lists. A string prompt becomes a user turn,
-    a repeated prompt prefix is stripped, and a missing prompt (Skywork-Reward style) is the shared leading span; a
-    continuation that is empty or does not end on an assistant turn raises as a mis-mapped dataset."""
-    chosen, rejected = row["chosen"], row["rejected"]
-    prompt = as_conversation(row.get("prompt"))
-
-    if not prompt:
-        prompt = list(chosen[: _shared_message_prefix_len(chosen, rejected)])
-        if not prompt:
-            raise ValueError(
-                "Preference row has no 'prompt' and chosen/rejected share no leading messages to extract one from."
-            )
-
-    for field in ("chosen", "rejected"):
-        completion = row[field]
-        # A completion that repeats every prompt turn is a full conversation, so strip the prefix.
-        if _shared_message_prefix_len(completion, prompt) == len(prompt):
-            completion = completion[len(prompt) :]
-        if not completion or completion[-1].get("role") != "assistant":
-            raise ValueError(
-                f"Preference row '{field}' is not an assistant continuation after prompt normalization: "
-                f"roles={[m.get('role') for m in row[field]]}"
-            )
-        row[field] = completion
-    row["prompt"] = prompt
-    return row
 
 
 def split_vlm_preference_row(
@@ -631,12 +598,22 @@ def _render_pref_columns(
 
     # Warm template wire-form probe in parent once before forking.
     use_batched = False
+    probe_convs: list[Any] | None = None
+    probe_renders: list[str] | None = None
     if tools_field is None and reasoning_effort_field is None:
         first_row = normalize_preference_row({k: slim_ds[0][k] for k in needed_columns})
         for field in ("prompt", "chosen", "rejected"):
             reject_image_content(first_row[field], f"preference field '{field}'")
-        first_prepped = resolve_template_conversation(tokenizer, first_row["prompt"], with_tools=False)
+        p_msgs = first_row["prompt"]
+        first_prepped = resolve_template_conversation(tokenizer, p_msgs, with_tools=False)
         use_batched = _probe_pref_batched_template(tokenizer, first_prepped)
+        if use_batched:
+            probe_convs = [
+                first_prepped,
+                resolve_template_conversation(tokenizer, p_msgs + first_row["chosen"], with_tools=False),
+                resolve_template_conversation(tokenizer, p_msgs + first_row["rejected"], with_tools=False),
+            ]
+            probe_renders = tokenizer.apply_chat_template(probe_convs, tokenize=False, add_generation_prompt=False)
     elif tools_field is not None:
         supports_wire_form_arguments(tokenizer, with_tools=True)
 
@@ -653,6 +630,42 @@ def _render_pref_columns(
     )
 
     if not _can_fork_pref_render(num_workers, total_rows, tokenizer):
+        if (
+            num_workers > 1
+            and total_rows >= _PREF_MIN_FORK_ROWS
+            and use_batched
+            and probe_convs is not None
+            and probe_renders is not None
+        ):
+            spec = extract_jinja_render_spec(
+                tokenizer,
+                sample_conversations=probe_convs,
+                expected_renders=probe_renders,
+                static_kwargs={},
+            )
+            slim_table = extract_slim_arrow_table(slim_ds) if spec is not None else None
+            if spec is not None and slim_table is not None:
+                template_str, special_tokens = spec
+                worker_tables = run_jinja_render_subprocesses(
+                    slim_table,
+                    {
+                        "mode": "pref",
+                        "template_str": template_str,
+                        "special_tokens": special_tokens,
+                        "needed_columns": needed_columns,
+                        "wire_form_ok": supports_wire_form_arguments(tokenizer, with_tools=False),
+                    },
+                    num_workers=num_workers,
+                    scratch_dir=get_scratch_cache_dir(),
+                )
+                p_chunks = [c for tbl in worker_tables for c in tbl.column("p").chunks]
+                fc_chunks = [c for tbl in worker_tables for c in tbl.column("fc").chunks]
+                fr_chunks = [c for tbl in worker_tables for c in tbl.column("fr").chunks]
+                return (
+                    pa.chunked_array(p_chunks, type=pa.large_string()),
+                    pa.chunked_array(fc_chunks, type=pa.large_string()),
+                    pa.chunked_array(fr_chunks, type=pa.large_string()),
+                )
         p_arr, fc_arr, fr_arr = _render_pref_slice(state, 0, total_rows)
         return pa.chunked_array([p_arr]), pa.chunked_array([fc_arr]), pa.chunked_array([fr_arr])
 

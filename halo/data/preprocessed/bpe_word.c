@@ -252,6 +252,7 @@ int bpe_encode_word_slow(
                 return 0;
             }
         }
+        if (wlen > (size_t)INT32_MAX) return -1;
         int32_t *init_ids = (int32_t *)malloc(wlen * sizeof(int32_t));
         if (!init_ids) return -1;
         size_t init_n;

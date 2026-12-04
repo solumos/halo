@@ -2,8 +2,25 @@
  * Worker cache/vector lifecycle, long-word heap BPE merger, chunk encoder, fallback splicer,
  * and one-shot pthread batch runner over Arrow string arrays with reusable BfdScratch buffers.
  */
+#define _DEFAULT_SOURCE
 #include "bpe_types.h"
 #include <pthread.h>
+#ifdef __linux__
+#include <sys/mman.h>
+#endif
+
+static void *alloc_batch_ids(size_t nbytes) {
+    if (nbytes == 0) nbytes = 64u;
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+    if (nbytes >= (2u << 20)) {
+        void *ptr = NULL;
+        if (posix_memalign(&ptr, 65536u, nbytes) != 0) return NULL;
+        (void)madvise(ptr, nbytes, MADV_HUGEPAGE);
+        return ptr;
+    }
+#endif
+    return malloc(nbytes);
+}
 
 /* ---------------------- IdVec, FbVec & WordCache lifecycle --------------- */
 
@@ -81,7 +98,7 @@ void bpe_cache_free(BpeWorkerCache *c) {
 }
 
 void bpe_cache_reset(BpeWorkerCache *c) {
-    memset(c->fast, 0, FAST_CACHE_SLOTS * sizeof(FastWordSlot));
+    /* FastWordSlot stores keys and values inline with no arena pointers, so arena resets leave c->fast intact. */
     memset(c->slots, 0, WORD_CACHE_SLOTS * sizeof(WordCacheSlot));
     c->key_used = 0;
     c->val_used = 0;
@@ -154,6 +171,7 @@ int bpe_merge_long_ids(const BpeModel *m, const int32_t *init_ids, size_t n, IdV
         out->data[out->len++] = init_ids[0];
         return 0;
     }
+    if (n > (size_t)INT32_MAX) return -1;
     BpeNode *nodes = (BpeNode *)malloc(n * sizeof(BpeNode));
     if (!nodes) return -1;
     for (size_t i = 0; i < n; i++) {
@@ -396,6 +414,29 @@ void bpe_batches_result_free(BpeBatchesResult *r) {
     free(r);
 }
 
+#define TAIL_SUB_PARTS 4
+
+typedef struct {
+    int32_t *ids;
+    int32_t *doc_offs;
+    int64_t  num_ids;
+    int32_t  num_docs;
+    int      has_empty_doc;
+    FbVec    fb;
+} TailSubResult;
+
+typedef struct {
+    int32_t       batch_idx;
+    int32_t       num_docs;
+    int32_t       remaining;
+    TailSubResult parts[TAIL_SUB_PARTS];
+} TailBatchState;
+
+typedef struct {
+    int64_t bytes;
+    int32_t idx;
+} BatchSizeOrder;
+
 typedef struct {
     const BpeModel       *model;
     const ArrowChunkDesc *chunks;
@@ -404,9 +445,22 @@ typedef struct {
     int32_t               batch_size;
     int32_t               encode_flags;
     BpeBatchesResult     *res;
-    int32_t               next_batch;
+    const int32_t        *whole_order;
+    int32_t               num_whole;
+    TailBatchState       *tail_batches;
+    int32_t               total_subs;
+    int32_t               next_whole;
+    int32_t               next_sub;
     int32_t               err;
 } BatchEncodeCtx;
+
+static int cmp_batch_order_desc(const void *a, const void *b) {
+    const BatchSizeOrder *ba = (const BatchSizeOrder *)a;
+    const BatchSizeOrder *bb = (const BatchSizeOrder *)b;
+    if (ba->bytes > bb->bytes) return -1;
+    if (ba->bytes < bb->bytes) return 1;
+    return (ba->idx < bb->idx) ? -1 : (ba->idx > bb->idx ? 1 : 0);
+}
 
 static int find_arrow_chunk(const ArrowChunkDesc *chunks, int32_t num_chunks, int64_t row) {
     int32_t lo = 0, hi = num_chunks - 1;
@@ -417,6 +471,42 @@ static int find_arrow_chunk(const ArrowChunkDesc *chunks, int32_t num_chunks, in
         else return mid;
     }
     return 0;
+}
+
+static int64_t compute_span_bytes(
+    const ArrowChunkDesc *chunks, int32_t num_chunks, int64_t g_start, int32_t num_docs, int32_t ac
+) {
+    int64_t total = 0;
+    int32_t cidx = ac;
+    int64_t rem = (int64_t)num_docs;
+    int64_t cur = g_start;
+    while (rem > 0 && cidx < num_chunks) {
+        const ArrowChunkDesc *cd = &chunks[cidx];
+        int64_t l0 = cd->arr_offset + (cur - cd->row_start);
+        int64_t take = (cd->row_start + cd->num_rows) - cur;
+        if (take > rem) take = rem;
+        if (cd->is_large) {
+            const int64_t *o64 = (const int64_t *)cd->offsets;
+            total += o64[l0 + take] - o64[l0];
+        } else {
+            const int32_t *o32 = (const int32_t *)cd->offsets;
+            total += (int64_t)o32[l0 + take] - (int64_t)o32[l0];
+        }
+        cur += take;
+        rem -= take;
+        cidx++;
+    }
+    return total;
+}
+
+static int64_t estimate_ids_capacity(int64_t span_bytes, int32_t num_docs, int32_t cap) {
+    if (span_bytes <= 0) return 0;
+    int64_t est = span_bytes / 3 + (int64_t)num_docs * 2 + 4096;
+    if (cap >= 0) {
+        int64_t cap_bound = (int64_t)num_docs * ((int64_t)cap + 1) + 64;
+        if (est > cap_bound) est = cap_bound;
+    }
+    return est;
 }
 
 static int pack_ids_into_slot(
@@ -442,9 +532,170 @@ static int pack_ids_into_slot(
     return 0;
 }
 
+static int encode_row_range(
+    const BatchEncodeCtx *ctx, BpeWorkerCache *cache, int64_t g_start, int32_t num_docs,
+    int32_t ac, IdVec *ids_p, int32_t *doc_offs, FbVec *fb, int *has_empty_doc
+) {
+    const BpeModel *m = ctx->model;
+    const BpeBatchesResult *res = ctx->res;
+    doc_offs[0] = 0;
+    for (int32_t d = 0; d < num_docs; d++) {
+        int64_t g = g_start + d;
+        while (ac + 1 < ctx->num_chunks && g >= ctx->chunks[ac].row_start + ctx->chunks[ac].num_rows) ac++;
+        const ArrowChunkDesc *cd = &ctx->chunks[ac];
+        int64_t lidx = cd->arr_offset + (g - cd->row_start);
+        int64_t b0, b1;
+        if (cd->is_large) {
+            const int64_t *o64 = (const int64_t *)cd->offsets;
+            b0 = o64[lidx];
+            b1 = o64[lidx + 1];
+        } else {
+            const int32_t *o32 = (const int32_t *)cd->offsets;
+            b0 = (int64_t)o32[lidx];
+            b1 = (int64_t)o32[lidx + 1];
+        }
+        const uint8_t *s = (b1 > b0) ? (cd->data + b0) : NULL;
+        if (bpe_encode_one_doc_flags(
+                m, cache, s, b0, b1, d, ac, res->eos_id, res->cap, ctx->encode_flags,
+                ids_p, fb, doc_offs, has_empty_doc
+            ) != 0) {
+            return -1;
+        }
+    }
+    return 0;
+}
+
+static int finish_encoded_batch(
+    BpeBatchesResult *res, BatchSlot *slot, IdVec *ids_p, int32_t *doc_offs,
+    int32_t num_docs, FbVec *fb, int has_empty_doc, BfdScratch *bfd_sc
+) {
+    if (fb->len == 0) {
+        fbvec_free(fb);
+        int32_t out_docs = num_docs;
+        if (has_empty_doc) {
+            int32_t out_d = 0;
+            for (int32_t d = 0; d < num_docs; d++) {
+                int32_t s0 = doc_offs[d], s1 = doc_offs[d + 1];
+                if (s1 > s0) doc_offs[++out_d] = s1;
+            }
+            out_docs = out_d;
+        }
+        slot->kept_rows = out_docs;
+        if (res->pack_mode != 0) {
+            return pack_ids_into_slot(slot, ids_p->data, doc_offs, out_docs, res->seq_length, res->pack_mode == 2, bfd_sc);
+        }
+        slot->ids = ids_p->data;
+        slot->offsets = doc_offs;
+        slot->num_ids = ids_p->len;
+        slot->num_rows = out_docs;
+        return 0;
+    }
+
+    BpeChunkResult *cr = (BpeChunkResult *)calloc(1, sizeof(BpeChunkResult));
+    if (!cr) {
+        fbvec_free(fb);
+        return -1;
+    }
+    if (res->pack_mode != 0) {
+        cr->ids = ids_p->len ? (int32_t *)malloc((size_t)ids_p->len * sizeof(int32_t)) : NULL;
+        cr->doc_offsets = (int32_t *)malloc(((size_t)num_docs + 1u) * sizeof(int32_t));
+        if ((ids_p->len && !cr->ids) || !cr->doc_offsets) {
+            free(cr->ids); free(cr->doc_offsets); free(cr);
+            fbvec_free(fb);
+            return -1;
+        }
+        if (ids_p->len) memcpy(cr->ids, ids_p->data, (size_t)ids_p->len * sizeof(int32_t));
+        memcpy(cr->doc_offsets, doc_offs, (size_t)(num_docs + 1) * sizeof(int32_t));
+    } else {
+        cr->ids = ids_p->data;
+        cr->doc_offsets = doc_offs;
+    }
+    cr->num_ids = ids_p->len;
+    cr->num_docs = num_docs;
+    cr->out_docs = num_docs;
+    cr->fb_doc_idx = fb->doc_idx;
+    cr->fb_insert_pos = fb->insert_pos;
+    cr->fb_byte_start = fb->byte_start;
+    cr->fb_byte_end = fb->byte_end;
+    cr->num_fallbacks = fb->len;
+    slot->pending_res = cr;
+    slot->fb_chunk_idx = fb->chunk_idx;
+    return 0;
+}
+
+static void free_tail_sub_result(TailSubResult *sr) {
+    free(sr->ids);
+    free(sr->doc_offs);
+    fbvec_free(&sr->fb);
+    memset(sr, 0, sizeof(*sr));
+}
+
+static int merge_and_finish_tail_batch(
+    BpeBatchesResult *res, TailBatchState *tb, IdVec *scratch_ids, int32_t *scratch_offs, BfdScratch *bfd_sc
+) {
+    if (res->pack_mode == 0) return -1;
+    int64_t total_ids = 0;
+    int32_t total_fb = 0;
+    int has_empty = 0;
+    for (int k = 0; k < TAIL_SUB_PARTS; k++) {
+        total_ids += tb->parts[k].num_ids;
+        total_fb += tb->parts[k].fb.len;
+        has_empty |= tb->parts[k].has_empty_doc;
+    }
+    if (total_ids > INT32_MAX - 16) return -1;
+
+    scratch_ids->len = 0;
+    if (total_ids > scratch_ids->cap && idvec_reserve(scratch_ids, total_ids) != 0) return -1;
+
+    FbVec merged_fb = {0};
+    merged_fb.track_chunk = 1;
+    if (total_fb > 0) {
+        merged_fb.doc_idx = (int32_t *)malloc((size_t)total_fb * sizeof(int32_t));
+        merged_fb.insert_pos = (int32_t *)malloc((size_t)total_fb * sizeof(int32_t));
+        merged_fb.byte_start = (int64_t *)malloc((size_t)total_fb * sizeof(int64_t));
+        merged_fb.byte_end = (int64_t *)malloc((size_t)total_fb * sizeof(int64_t));
+        merged_fb.chunk_idx = (int32_t *)malloc((size_t)total_fb * sizeof(int32_t));
+        if (!merged_fb.doc_idx || !merged_fb.insert_pos || !merged_fb.byte_start ||
+            !merged_fb.byte_end || !merged_fb.chunk_idx) {
+            fbvec_free(&merged_fb);
+            return -1;
+        }
+        merged_fb.cap = total_fb;
+    }
+
+    int32_t id_base = 0;
+    int32_t doc_base = 0;
+    int32_t fb_base = 0;
+    scratch_offs[0] = 0;
+    for (int k = 0; k < TAIL_SUB_PARTS; k++) {
+        TailSubResult *sr = &tb->parts[k];
+        if (sr->num_ids > 0) {
+            memcpy(scratch_ids->data + id_base, sr->ids, (size_t)sr->num_ids * sizeof(int32_t));
+        }
+        for (int32_t d = 1; d <= sr->num_docs; d++) {
+            scratch_offs[doc_base + d] = id_base + sr->doc_offs[d];
+        }
+        for (int32_t f = 0; f < sr->fb.len; f++) {
+            merged_fb.doc_idx[fb_base + f] = doc_base + sr->fb.doc_idx[f];
+            merged_fb.insert_pos[fb_base + f] = sr->fb.insert_pos[f];
+            merged_fb.byte_start[fb_base + f] = sr->fb.byte_start[f];
+            merged_fb.byte_end[fb_base + f] = sr->fb.byte_end[f];
+            merged_fb.chunk_idx[fb_base + f] = sr->fb.chunk_idx[f];
+        }
+        fb_base += sr->fb.len;
+        id_base += (int32_t)sr->num_ids;
+        doc_base += sr->num_docs;
+        free_tail_sub_result(sr);
+    }
+    scratch_ids->len = total_ids;
+    merged_fb.len = fb_base;
+    return finish_encoded_batch(
+        res, &res->batches[tb->batch_idx], scratch_ids, scratch_offs, tb->num_docs, &merged_fb, has_empty, bfd_sc
+    );
+}
+
 static void *batch_encode_worker(void *arg) {
     BatchEncodeCtx *ctx = (BatchEncodeCtx *)arg;
-    const BpeModel *m = ctx->model;
     BpeBatchesResult *res = ctx->res;
     BpeWorkerCache *cache = bpe_cache_create();
     if (!cache) {
@@ -463,54 +714,33 @@ static void *batch_encode_worker(void *arg) {
 
     for (;;) {
         if (__atomic_load_n(&ctx->err, __ATOMIC_ACQUIRE) != 0) break;
-        int32_t b = __atomic_fetch_add(&ctx->next_batch, 1, __ATOMIC_RELAXED);
-        if (b >= res->num_batches) break;
+        int32_t w_idx = __atomic_fetch_add(&ctx->next_whole, 1, __ATOMIC_RELAXED);
+        if (w_idx >= ctx->num_whole) break;
+        int32_t b = ctx->whole_order[w_idx];
 
         int64_t g_start = (int64_t)b * (int64_t)ctx->batch_size;
         int32_t num_docs = (int32_t)((g_start + ctx->batch_size <= ctx->total_rows)
                                          ? ctx->batch_size
                                          : (ctx->total_rows - g_start));
         int32_t ac = find_arrow_chunk(ctx->chunks, ctx->num_chunks, g_start);
-
-        /* Pre-estimate output tokens from the batch's raw byte span to avoid 10x realloc doubling per batch. */
-        int64_t batch_bytes = 0;
-        {
-            int32_t cidx = ac;
-            int64_t rem = (int64_t)num_docs;
-            int64_t cur = g_start;
-            while (rem > 0 && cidx < ctx->num_chunks) {
-                const ArrowChunkDesc *cd = &ctx->chunks[cidx];
-                int64_t l0 = cd->arr_offset + (cur - cd->row_start);
-                int64_t take = (cd->row_start + cd->num_rows) - cur;
-                if (take > rem) take = rem;
-                if (cd->is_large) {
-                    const int64_t *o64 = (const int64_t *)cd->offsets;
-                    batch_bytes += o64[l0 + take] - o64[l0];
-                } else {
-                    const int32_t *o32 = (const int32_t *)cd->offsets;
-                    batch_bytes += (int64_t)o32[l0 + take] - (int64_t)o32[l0];
-                }
-                cur += take;
-                rem -= take;
-                cidx++;
-            }
-        }
+        int64_t batch_bytes = compute_span_bytes(ctx->chunks, ctx->num_chunks, g_start, num_docs, ac);
+        int64_t est = estimate_ids_capacity(batch_bytes, num_docs, res->cap);
 
         IdVec local_ids = {0};
         IdVec *ids_p = (res->pack_mode != 0) ? &scratch_ids : &local_ids;
         ids_p->len = 0;
-        if (batch_bytes > 0) {
-            int64_t est = batch_bytes / 3 + (int64_t)num_docs * 2 + 4096;
-            if (res->cap >= 0) {
-                int64_t cap_bound = (int64_t)num_docs * ((int64_t)res->cap + 1) + 64;
-                if (est > cap_bound) est = cap_bound;
-            }
-            if (est > ids_p->cap) {
-                if (idvec_reserve(ids_p, est) != 0) {
-                    free(local_ids.data);
+        if (est > ids_p->cap) {
+            if (res->pack_mode == 0 && local_ids.data == NULL) {
+                local_ids.data = (int32_t *)alloc_batch_ids((size_t)est * sizeof(int32_t));
+                if (!local_ids.data) {
                     __atomic_store_n(&ctx->err, -1, __ATOMIC_RELEASE);
                     break;
                 }
+                local_ids.cap = est;
+            } else if (idvec_reserve(ids_p, est) != 0) {
+                free(local_ids.data);
+                __atomic_store_n(&ctx->err, -1, __ATOMIC_RELEASE);
+                break;
             }
         }
 
@@ -522,102 +752,81 @@ static void *batch_encode_worker(void *arg) {
             __atomic_store_n(&ctx->err, -1, __ATOMIC_RELEASE);
             break;
         }
-        doc_offs[0] = 0;
 
         FbVec fb = {0};
         fb.track_chunk = 1;
         int has_empty_doc = 0;
-        int failed = 0;
-
-        for (int32_t d = 0; d < num_docs; d++) {
-            int64_t g = g_start + d;
-            while (ac + 1 < ctx->num_chunks && g >= ctx->chunks[ac].row_start + ctx->chunks[ac].num_rows) ac++;
-            const ArrowChunkDesc *cd = &ctx->chunks[ac];
-            int64_t lidx = cd->arr_offset + (g - cd->row_start);
-            int64_t b0, b1;
-            if (cd->is_large) {
-                const int64_t *o64 = (const int64_t *)cd->offsets;
-                b0 = o64[lidx];
-                b1 = o64[lidx + 1];
-            } else {
-                const int32_t *o32 = (const int32_t *)cd->offsets;
-                b0 = (int64_t)o32[lidx];
-                b1 = (int64_t)o32[lidx + 1];
-            }
-            const uint8_t *s = (b1 > b0) ? (cd->data + b0) : NULL;
-            if (bpe_encode_one_doc_flags(
-                    m, cache, s, b0, b1, d, ac, res->eos_id, res->cap, ctx->encode_flags,
-                    ids_p, &fb, doc_offs, &has_empty_doc
-                ) != 0) {
-                failed = 1;
-                break;
-            }
-        }
-
-        if (failed) {
+        if (encode_row_range(ctx, cache, g_start, num_docs, ac, ids_p, doc_offs, &fb, &has_empty_doc) != 0) {
             fbvec_free(&fb);
             if (res->pack_mode == 0) { free(local_ids.data); free(doc_offs); }
             __atomic_store_n(&ctx->err, -1, __ATOMIC_RELEASE);
             break;
         }
+        if (finish_encoded_batch(res, &res->batches[b], ids_p, doc_offs, num_docs, &fb, has_empty_doc, &bfd_sc) != 0) {
+            if (res->pack_mode == 0) { free(local_ids.data); free(doc_offs); }
+            __atomic_store_n(&ctx->err, -1, __ATOMIC_RELEASE);
+            break;
+        }
+    }
 
-        BatchSlot *slot = &res->batches[b];
-        if (fb.len == 0) {
-            fbvec_free(&fb);
-            int32_t out_docs = num_docs;
-            if (has_empty_doc) {
-                int32_t out_d = 0;
-                for (int32_t d = 0; d < num_docs; d++) {
-                    int32_t s0 = doc_offs[d], s1 = doc_offs[d + 1];
-                    if (s1 > s0) doc_offs[++out_d] = s1;
-                }
-                out_docs = out_d;
-            }
-            slot->kept_rows = out_docs;
-            if (res->pack_mode != 0) {
-                if (pack_ids_into_slot(slot, ids_p->data, doc_offs, out_docs, res->seq_length, res->pack_mode == 2, &bfd_sc) != 0) {
-                    __atomic_store_n(&ctx->err, -1, __ATOMIC_RELEASE);
-                    break;
-                }
-            } else {
-                slot->ids = local_ids.data;
-                slot->offsets = doc_offs;
-                slot->num_ids = ids_p->len;
-                slot->num_rows = out_docs;
-            }
-        } else {
-            BpeChunkResult *cr = (BpeChunkResult *)calloc(1, sizeof(BpeChunkResult));
-            if (!cr) {
-                fbvec_free(&fb);
-                if (res->pack_mode == 0) { free(local_ids.data); free(doc_offs); }
+    for (;;) {
+        if (__atomic_load_n(&ctx->err, __ATOMIC_ACQUIRE) != 0) break;
+        int32_t s_idx = __atomic_fetch_add(&ctx->next_sub, 1, __ATOMIC_RELAXED);
+        if (s_idx >= ctx->total_subs) break;
+
+        int32_t t = s_idx / TAIL_SUB_PARTS;
+        int32_t part = s_idx % TAIL_SUB_PARTS;
+        TailBatchState *tb = &ctx->tail_batches[t];
+        int32_t b = tb->batch_idx;
+        int64_t b_start = (int64_t)b * (int64_t)ctx->batch_size;
+        int32_t d0 = (int32_t)(((int64_t)tb->num_docs * part) / TAIL_SUB_PARTS);
+        int32_t d1 = (int32_t)(((int64_t)tb->num_docs * (part + 1)) / TAIL_SUB_PARTS);
+        int32_t sub_docs = d1 - d0;
+        int64_t g_start = b_start + d0;
+        int32_t ac = find_arrow_chunk(ctx->chunks, ctx->num_chunks, g_start);
+        int64_t span_bytes = compute_span_bytes(ctx->chunks, ctx->num_chunks, g_start, sub_docs, ac);
+        int64_t est = estimate_ids_capacity(span_bytes, sub_docs, res->cap);
+
+        IdVec sub_ids = {0};
+        if (est > 0) {
+            sub_ids.data = (int32_t *)malloc((size_t)est * sizeof(int32_t));
+            if (!sub_ids.data) {
                 __atomic_store_n(&ctx->err, -1, __ATOMIC_RELEASE);
                 break;
             }
-            if (res->pack_mode != 0) {
-                cr->ids = ids_p->len ? (int32_t *)malloc((size_t)ids_p->len * sizeof(int32_t)) : NULL;
-                cr->doc_offsets = (int32_t *)malloc(((size_t)num_docs + 1u) * sizeof(int32_t));
-                if ((ids_p->len && !cr->ids) || !cr->doc_offsets) {
-                    free(cr->ids); free(cr->doc_offsets); free(cr);
-                    fbvec_free(&fb);
-                    __atomic_store_n(&ctx->err, -1, __ATOMIC_RELEASE);
-                    break;
-                }
-                if (ids_p->len) memcpy(cr->ids, ids_p->data, (size_t)ids_p->len * sizeof(int32_t));
-                memcpy(cr->doc_offsets, doc_offs, (size_t)(num_docs + 1) * sizeof(int32_t));
-            } else {
-                cr->ids = local_ids.data;
-                cr->doc_offsets = doc_offs;
+            sub_ids.cap = est;
+        }
+        int32_t *sub_offs = (int32_t *)malloc(((size_t)sub_docs + 1u) * sizeof(int32_t));
+        if (!sub_offs) {
+            free(sub_ids.data);
+            __atomic_store_n(&ctx->err, -1, __ATOMIC_RELEASE);
+            break;
+        }
+
+        FbVec sub_fb = {0};
+        sub_fb.track_chunk = 1;
+        int has_empty_doc = 0;
+        if (encode_row_range(ctx, cache, g_start, sub_docs, ac, &sub_ids, sub_offs, &sub_fb, &has_empty_doc) != 0) {
+            free(sub_ids.data);
+            free(sub_offs);
+            fbvec_free(&sub_fb);
+            __atomic_store_n(&ctx->err, -1, __ATOMIC_RELEASE);
+            break;
+        }
+
+        TailSubResult *sr = &tb->parts[part];
+        sr->ids = sub_ids.data;
+        sr->doc_offs = sub_offs;
+        sr->num_ids = sub_ids.len;
+        sr->num_docs = sub_docs;
+        sr->has_empty_doc = has_empty_doc;
+        sr->fb = sub_fb;
+
+        if (__atomic_sub_fetch(&tb->remaining, 1, __ATOMIC_ACQ_REL) == 0) {
+            if (merge_and_finish_tail_batch(res, tb, &scratch_ids, scratch_offs, &bfd_sc) != 0) {
+                __atomic_store_n(&ctx->err, -1, __ATOMIC_RELEASE);
+                break;
             }
-            cr->num_ids = ids_p->len;
-            cr->num_docs = num_docs;
-            cr->out_docs = num_docs;
-            cr->fb_doc_idx = fb.doc_idx;
-            cr->fb_insert_pos = fb.insert_pos;
-            cr->fb_byte_start = fb.byte_start;
-            cr->fb_byte_end = fb.byte_end;
-            cr->num_fallbacks = fb.len;
-            slot->pending_res = cr;
-            slot->fb_chunk_idx = fb.chunk_idx;
         }
     }
 
@@ -659,7 +868,59 @@ BpeBatchesResult *bpe_encode_batches_mt(
     if (workers > res->num_batches) workers = res->num_batches;
     if (workers > 64) workers = 64;
 
-    BatchEncodeCtx ctx = {m, chunks, num_chunks, total_rows, batch_size, encode_flags, res, 0, 0};
+    /* Dispatch heaviest batches first (LPT) and sub-batch the final wave on packed runs to cut tail stragglers. */
+    BatchSizeOrder *ordered = (BatchSizeOrder *)malloc((size_t)res->num_batches * sizeof(BatchSizeOrder));
+    int32_t *whole_order = (int32_t *)malloc((size_t)res->num_batches * sizeof(int32_t));
+    if (!ordered || !whole_order) {
+        free(ordered); free(whole_order);
+        bpe_batches_result_free(res);
+        return NULL;
+    }
+    for (int32_t b = 0; b < res->num_batches; b++) {
+        int64_t g_start = (int64_t)b * (int64_t)batch_size;
+        int32_t nd = (int32_t)((g_start + batch_size <= total_rows) ? batch_size : (total_rows - g_start));
+        int32_t ac = find_arrow_chunk(chunks, num_chunks, g_start);
+        ordered[b].bytes = compute_span_bytes(chunks, num_chunks, g_start, nd, ac);
+        ordered[b].idx = b;
+    }
+    if (workers > 1 && res->num_batches > 1) {
+        qsort(ordered, (size_t)res->num_batches, sizeof(BatchSizeOrder), cmp_batch_order_desc);
+    }
+
+    int32_t tail_want = (pack_mode != 0 && workers > 1 && res->num_batches > workers)
+        ? ((res->num_batches < 2 * workers) ? res->num_batches : 2 * workers)
+        : 0;
+    TailBatchState *tail_batches = tail_want > 0
+        ? (TailBatchState *)calloc((size_t)tail_want, sizeof(TailBatchState))
+        : NULL;
+    if (tail_want > 0 && !tail_batches) {
+        free(ordered); free(whole_order);
+        bpe_batches_result_free(res);
+        return NULL;
+    }
+
+    int32_t num_whole = 0;
+    int32_t num_tail = 0;
+    int32_t split_from = res->num_batches - tail_want;
+    for (int32_t i = 0; i < res->num_batches; i++) {
+        int32_t b = ordered[i].idx;
+        int64_t g_start = (int64_t)b * (int64_t)batch_size;
+        int32_t nd = (int32_t)((g_start + batch_size <= total_rows) ? batch_size : (total_rows - g_start));
+        if (i >= split_from && tail_batches != NULL && nd >= TAIL_SUB_PARTS * 16) {
+            tail_batches[num_tail].batch_idx = b;
+            tail_batches[num_tail].num_docs = nd;
+            tail_batches[num_tail].remaining = TAIL_SUB_PARTS;
+            num_tail++;
+        } else {
+            whole_order[num_whole++] = b;
+        }
+    }
+    free(ordered);
+
+    BatchEncodeCtx ctx = {
+        m, chunks, num_chunks, total_rows, batch_size, encode_flags, res,
+        whole_order, num_whole, tail_batches, num_tail * TAIL_SUB_PARTS, 0, 0, 0
+    };
     if (workers == 1) {
         batch_encode_worker(&ctx);
     } else {
@@ -671,6 +932,11 @@ BpeBatchesResult *bpe_encode_batches_mt(
         batch_encode_worker(&ctx);
         for (int32_t w = 0; w < spawned; w++) pthread_join(tids[w], NULL);
     }
+    for (int32_t t = 0; t < num_tail; t++) {
+        for (int k = 0; k < TAIL_SUB_PARTS; k++) free_tail_sub_result(&tail_batches[t].parts[k]);
+    }
+    free(tail_batches);
+    free(whole_order);
     if (ctx.err != 0) {
         bpe_batches_result_free(res);
         return NULL;

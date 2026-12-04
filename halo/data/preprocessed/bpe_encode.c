@@ -33,6 +33,32 @@ static inline size_t next_pretoken_o200k_tekken(
             }
         } else if (c0 != ' ' && c1 == ' ') {
             return p + 1;
+        } else if (c0 == ' ') {
+            if ((unsigned)(c1 - '0') <= 9u) return p + 1;
+            if (c1 < 0x80u && ASCII_CLASS[c1] == CC_PUNCT) {
+                size_t q = p + 2;
+                while (q < end && s[q] < 0x80u && ASCII_CLASS[s[q]] == CC_PUNCT) q++;
+                if (__builtin_expect(q >= end || s[q] < 0x80u, 1)) {
+                    while (q < end && (s[q] == '\r' || s[q] == '\n' || s[q] == '/')) q++;
+                    return q;
+                }
+            }
+        } else if (c1 < 0x80u) {
+            uint8_t cl1 = ASCII_CLASS[c1];
+            if (cl1 == CC_PUNCT) {
+                size_t q = p + 2;
+                while (q < end && s[q] < 0x80u && ASCII_CLASS[s[q]] == CC_PUNCT) q++;
+                if (__builtin_expect(q >= end || s[q] < 0x80u, 1)) {
+                    while (q < end && (s[q] == '\r' || s[q] == '\n' || s[q] == '/')) q++;
+                    return q;
+                }
+            } else if (c1 == '\n' || c1 == '\r') {
+                size_t q = p + 2;
+                while (q < end && (s[q] == '\r' || s[q] == '\n' || s[q] == '/')) q++;
+                return q;
+            } else {
+                return p + 1;
+            }
         }
     } else if ((unsigned)(c0 - 'a') <= 25u) {
         size_t q = scan_ascii_lower(s, p + 1, end);

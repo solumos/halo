@@ -267,3 +267,41 @@ def build_base_prompt(row, prompt_field: str, system_prompt: str | None) -> list
     if system_prompt:
         messages = [{"role": "system", "content": system_prompt}, *messages]
     return messages
+
+
+def _shared_message_prefix_len(a: list[dict[str, Any]], b: list[dict[str, Any]]) -> int:
+    n = 0
+    for x, y in zip(a, b, strict=False):
+        if x.get("role") != y.get("role") or x.get("content") != y.get("content"):
+            break
+        n += 1
+    return n
+
+
+def normalize_preference_row(row: dict[str, Any]) -> dict[str, Any]:
+    """``prompt`` a message list, ``chosen``/``rejected`` continuation-only lists. A string prompt becomes a user turn,
+    a repeated prompt prefix is stripped, and a missing prompt (Skywork-Reward style) is the shared leading span; a
+    continuation that is empty or does not end on an assistant turn raises as a mis-mapped dataset."""
+    chosen, rejected = row["chosen"], row["rejected"]
+    prompt = as_conversation(row.get("prompt"))
+
+    if not prompt:
+        prompt = list(chosen[: _shared_message_prefix_len(chosen, rejected)])
+        if not prompt:
+            raise ValueError(
+                "Preference row has no 'prompt' and chosen/rejected share no leading messages to extract one from."
+            )
+
+    for field in ("chosen", "rejected"):
+        completion = row[field]
+        # A completion that repeats every prompt turn is a full conversation, so strip the prefix.
+        if _shared_message_prefix_len(completion, prompt) == len(prompt):
+            completion = completion[len(prompt) :]
+        if not completion or completion[-1].get("role") != "assistant":
+            raise ValueError(
+                f"Preference row '{field}' is not an assistant continuation after prompt normalization: "
+                f"roles={[m.get('role') for m in row[field]]}"
+            )
+        row[field] = completion
+    row["prompt"] = prompt
+    return row

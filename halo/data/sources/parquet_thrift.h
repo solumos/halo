@@ -30,6 +30,7 @@ static inline int read_varint_u64(const uint8_t *buf, size_t len, size_t *pos, u
     unsigned shift = 0;
     while (*pos < len) {
         uint8_t b = buf[(*pos)++];
+        if (shift == 63u && b > 1u) return -1;
         result |= (uint64_t)(b & 0x7Fu) << shift;
         if ((b & 0x80u) == 0) {
             *out = result;

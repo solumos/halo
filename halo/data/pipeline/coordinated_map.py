@@ -25,6 +25,7 @@ from datasets.table import InMemoryTable
 from multiprocess.reduction import ForkingPickler
 from trl.data_utils import _pack_bfd, _pack_wrapped
 
+from halo.data.arrow_ipc import save_dataset_fast
 from halo.data.pipeline.map_cache_key import (
     carry_cache_key,
     map_cache_file_name,
@@ -400,7 +401,7 @@ def coordinated_dataset_transform(
     def prepare_into(tmp_path: str) -> None:
         # Named like the publish's own temp dirs, so its stale-publish reaper collects one a crash left.
         with scratch_dataset_maps(f"{target}.tmp-{uuid.uuid4().hex}"):
-            transform().save_to_disk(tmp_path)
+            save_dataset_fast(transform(), tmp_path)
 
     def publish_and_load() -> Dataset:
         publish_cached_download(

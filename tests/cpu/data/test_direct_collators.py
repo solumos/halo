@@ -6,6 +6,7 @@ import types
 
 import pytest
 import torch
+from trl.trainer.sft_trainer import DataCollatorForLanguageModeling as TRLDataCollatorForLanguageModeling
 from trl.trainer.utils import pad
 
 from halo.data.collators.offline_grpo import (
@@ -13,6 +14,7 @@ from halo.data.collators.offline_grpo import (
     OfflineGRPOCPDataCollatorWithPadding,
     OfflineGRPODataCollatorWithPadding,
 )
+from halo.data.collators.padded import DataCollatorForLanguageModelingWithVarlen, _try_collate_trl_lm_direct
 from halo.data.collators.self_distill import SelfDistillTextCollator
 from halo.data.collators.smpo import DataCollatorForSMPO
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
@@ -131,6 +133,80 @@ def test_self_distill_text_collator_pad_matches_trl_pad(padding_side):
     assert torch.equal(got["input_ids"], pad(id_tensors, padding_value=42, padding_side=padding_side))
     assert torch.equal(got["attention_mask"], pad([torch.ones_like(t) for t in id_tensors], padding_side=padding_side))
     assert torch.equal(got["labels"], pad(lbl_tensors, padding_value=LABEL_IGNORE_INDEX, padding_side=padding_side))
+
+
+@pytest.mark.parametrize("pad_to_multiple_of", [None, 8])
+@pytest.mark.parametrize("with_labels", [False, True])
+def test_trl_lm_varlen_collator_matches_trl_parent(pad_to_multiple_of, with_labels):
+    pad_id = 7
+    rows = [
+        {"input_ids": [1, 2, 7, 4]},
+        {"input_ids": [5, 6]},
+    ]
+    if with_labels:
+        rows[0]["labels"] = [LABEL_IGNORE_INDEX, 2, 7, 4]
+        rows[1]["labels"] = [LABEL_IGNORE_INDEX, 6]
+
+    fast = _try_collate_trl_lm_direct(
+        rows,
+        pad_token_id=pad_id,
+        pad_to_multiple_of=pad_to_multiple_of,
+        padding_free=False,
+        return_tensors="pt",
+        return_position_ids=False,
+    )
+    assert fast is not None
+    got = DataCollatorForLanguageModelingWithVarlen(pad_token_id=pad_id, pad_to_multiple_of=pad_to_multiple_of)(
+        [dict(r) for r in rows]
+    )
+    ref = TRLDataCollatorForLanguageModeling(pad_token_id=pad_id, pad_to_multiple_of=pad_to_multiple_of)(
+        [dict(r) for r in rows]
+    )
+    assert set(got) == set(ref)
+    for key in ref:
+        assert torch.equal(got[key], ref[key]), key
+
+    # All-ones attention_mask and 1-row unpadded varlen set also take the direct path cleanly.
+    one_row = [{"input_ids": [1, 2, 3], "attention_mask": [1, 1, 1]}]
+    if with_labels:
+        one_row[0]["labels"] = [LABEL_IGNORE_INDEX, 2, 3]
+    assert (
+        _try_collate_trl_lm_direct(
+            one_row,
+            pad_token_id=pad_id,
+            pad_to_multiple_of=None,
+            padding_free=False,
+            return_tensors="pt",
+            return_position_ids=False,
+        )
+        is not None
+    )
+    one_got = DataCollatorForLanguageModelingWithVarlen(pad_token_id=pad_id)([dict(one_row[0])])
+    assert one_got["max_length_q"] == 3 and one_got["cu_seq_lens_q"].tolist() == [0, 3]
+
+    # Fallback when completion_mask or non-all-ones attention_mask is present.
+    assert (
+        _try_collate_trl_lm_direct(
+            [{"input_ids": [1, 2], "completion_mask": [0, 1]}],
+            pad_token_id=pad_id,
+            pad_to_multiple_of=None,
+            padding_free=False,
+            return_tensors="pt",
+            return_position_ids=False,
+        )
+        is None
+    )
+    assert (
+        _try_collate_trl_lm_direct(
+            [{"input_ids": [1, 2], "attention_mask": [1, 0]}],
+            pad_token_id=pad_id,
+            pad_to_multiple_of=None,
+            padding_free=False,
+            return_tensors="pt",
+            return_position_ids=False,
+        )
+        is None
+    )
 
 
 if __name__ == "__main__":

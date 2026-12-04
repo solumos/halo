@@ -396,8 +396,8 @@ int bpe_encode_one_doc_flags(
     }
 
     if (first_uh == dlen) {
-        /* Mode 2 means an lstrip=True token exists in the model: scan full doc before truncating. */
-        int64_t stop_at = (cap >= 0 && m->inline_simple_added == 1) ? (doc_id_start + (int64_t)cap) : -1;
+        /* Clean doc (no added tokens or non-ASCII NFC hazards): safe to stop once cap tokens are emitted. */
+        int64_t stop_at = (cap >= 0) ? (doc_id_start + (int64_t)cap) : -1;
         if (encode_segment(m, cache, s, 0, dlen, ids, stop_at, eff_nfc) != 0) return -1;
         if (cap >= 0 && ids->len > doc_id_start + (int64_t)cap) {
             ids->len = doc_id_start + (int64_t)cap;

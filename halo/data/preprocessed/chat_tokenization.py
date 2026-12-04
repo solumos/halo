@@ -39,6 +39,11 @@ from halo.data.conversation import (
     resolve_json_value,
     resolve_row_tools,
 )
+from halo.data.jinja_render_worker import (
+    extract_jinja_render_spec,
+    extract_slim_arrow_table,
+    run_jinja_render_subprocesses,
+)
 from halo.data.pipeline.coordinated_map import get_scratch_cache_dir, resolve_map_num_proc, run_load_rank_first
 from halo.data.preprocessed.bpe_encoder import (
     NativeBpeEncoder,
@@ -96,15 +101,17 @@ def _probe_batched_apply_chat_template(
     tokenizer: PreTrainedTokenizer,
     sample_conv: list[dict[str, Any]],
     static_kwargs: dict[str, Any],
-) -> bool:
-    """Return True when ``tokenizer.apply_chat_template`` accepts a batch of conversations and returns ``list[str]``."""
+) -> str | None:
+    """Return the rendered string when ``tokenizer.apply_chat_template`` accepts a batch of conversations, else ``None``."""
     try:
         out = tokenizer.apply_chat_template(
             [sample_conv], tokenize=False, add_generation_prompt=False, **static_kwargs
         )
     except Exception:
-        return False
-    return isinstance(out, list) and len(out) == 1 and isinstance(out[0], str)
+        return None
+    if isinstance(out, list) and len(out) == 1 and isinstance(out[0], str):
+        return out[0]
+    return None
 
 
 def _render_slice(state: _ChatRenderState, start: int, end: int) -> tuple[pa.Array, np.ndarray]:
@@ -220,6 +227,8 @@ def _render_all_rows(
         chat_template_kwargs({}, render_kwargs.get("interleaved_thinking", False), None, None) if can_batch else {}
     )
     use_batched = False
+    first_prepped: Any = None
+    first_batched_render: str | None = None
     if can_batch:
         first_conv = resolve_json_value(slim_ds[0][conv_field])
         reject_image_content(first_conv, f"conversation_field '{conv_field}'")
@@ -227,7 +236,8 @@ def _render_all_rows(
             first_conv, render_kwargs.get("system_prompt"), render_kwargs.get("model_supports_system_role", True)
         )
         first_prepped = resolve_template_conversation(tokenizer, first_folded, with_tools=False)
-        use_batched = _probe_batched_apply_chat_template(tokenizer, first_prepped, static_kwargs)
+        first_batched_render = _probe_batched_apply_chat_template(tokenizer, first_prepped, static_kwargs)
+        use_batched = first_batched_render is not None
 
     # Warm wire-form template probe once in parent so children never repeat it.
     if tools_field is not None:
@@ -246,6 +256,41 @@ def _render_all_rows(
     )
 
     if not _can_fork_render(num_workers, total_rows, tokenizer):
+        if (
+            num_workers > 1
+            and total_rows >= _MIN_FORK_ROWS
+            and use_batched
+            and first_prepped is not None
+            and first_batched_render is not None
+        ):
+            spec = extract_jinja_render_spec(
+                tokenizer,
+                sample_conversations=[first_prepped],
+                expected_renders=[first_batched_render],
+                static_kwargs=static_kwargs,
+            )
+            slim_table = extract_slim_arrow_table(slim_ds) if spec is not None else None
+            if spec is not None and slim_table is not None:
+                template_str, special_tokens = spec
+                worker_tables = run_jinja_render_subprocesses(
+                    slim_table,
+                    {
+                        "mode": "chat",
+                        "template_str": template_str,
+                        "special_tokens": special_tokens,
+                        "static_kwargs": static_kwargs,
+                        "conv_field": conv_field,
+                        "system_prompt": render_kwargs.get("system_prompt"),
+                        "supports_system": render_kwargs.get("model_supports_system_role", True),
+                        "strip_bos_token": strip_bos_token,
+                        "wire_form_ok": supports_wire_form_arguments(tokenizer, with_tools=False),
+                    },
+                    num_workers=num_workers,
+                    scratch_dir=get_scratch_cache_dir(),
+                )
+                text_chunks = [c for tbl in worker_tables for c in tbl.column("text").chunks]
+                flag_chunks = [tbl.column("flags").to_numpy(zero_copy_only=False) for tbl in worker_tables]
+                return pa.chunked_array(text_chunks, type=pa.large_string()), np.concatenate(flag_chunks)
         text_arr, flags_arr = _render_slice(state, 0, total_rows)
         return pa.chunked_array([text_arr]), flags_arr
 

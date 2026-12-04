@@ -357,16 +357,17 @@ def run_dataset_preparation(args: PrepareDatasetArguments, config: Preprocessing
     warm_pq = not args.dry_run and args.input.lower().endswith(".parquet") and os.path.isfile(args.input)
 
     # Precompile C99 libraries concurrently while AutoConfig / lock / staging run on the main thread.
-    with contextlib.ExitStack() as stack:
-        warm_futures = []
-        if warm_bpe or warm_pq:
-            n_warm = (1 if warm_bpe else 0) + (1 if warm_pq else 0)
-            warm_pool = stack.enter_context(ThreadPoolExecutor(max_workers=n_warm))
-            if warm_bpe:
-                warm_futures.append(warm_pool.submit(warm_native_bpe_encoder))
-            if warm_pq:
-                warm_futures.append(warm_pool.submit(warm_parallel_parquet_reader, args.input))
+    warm_pool: ThreadPoolExecutor | None = None
+    warm_futures = []
+    if warm_bpe or warm_pq:
+        n_warm = (1 if warm_bpe else 0) + (1 if warm_pq else 0)
+        warm_pool = ThreadPoolExecutor(max_workers=n_warm)
+        if warm_bpe:
+            warm_futures.append(warm_pool.submit(warm_native_bpe_encoder))
+        if warm_pq:
+            warm_futures.append(warm_pool.submit(warm_parallel_parquet_reader, args.input))
 
+    try:
         if config.pack_sequences:
             hf_config = AutoConfig.from_pretrained(
                 config.model_name_or_path, trust_remote_code=config.trust_remote_code
@@ -431,14 +432,18 @@ def run_dataset_preparation(args: PrepareDatasetArguments, config: Preprocessing
             # graphs (e.g. MistralCommonBackend) do not trigger stop-the-world sweeps during load or tokenization.
             with pause_cyclic_gc() if is_raw_text else contextlib.nullcontext():
                 # Overlap tokenizer loading and Parquet/disk decoding while pre-warmed C99 builds finish.
-                with ThreadPoolExecutor(max_workers=2) as pool:
-                    tok_future = pool.submit(load_tok, config)
-                    ds_future = pool.submit(_load_input_dataset_projected, args, projected_columns)
-                    tokenizer_or_processor = tok_future.result()
-                    dataset = ds_future.result()
-                for fut in warm_futures:
-                    fut.result()
+                tokenizer_or_processor = None
                 try:
+                    with ThreadPoolExecutor(max_workers=2) as pool:
+                        tok_future = pool.submit(load_tok, config)
+                        ds_future = pool.submit(_load_input_dataset_projected, args, projected_columns)
+                        tokenizer_or_processor = tok_future.result()
+                        dataset = ds_future.result()
+                    for fut in warm_futures:
+                        fut.result()
+                    if warm_pool is not None:
+                        warm_pool.shutdown(wait=True)
+                        warm_pool = None
                     require_declared_columns(dataset, config, args.input)
                     try:
                         bake(dataset, tokenizer_or_processor, config, staged, scratch)
@@ -452,5 +457,8 @@ def run_dataset_preparation(args: PrepareDatasetArguments, config: Preprocessing
                 finally:
                     if isinstance(tokenizer_or_processor, DirectTextTokenizer):
                         tokenizer_or_processor.close()
+    finally:
+        if warm_pool is not None:
+            warm_pool.shutdown(wait=True)
 
     logger.info("Done!")

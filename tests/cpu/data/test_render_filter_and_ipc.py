@@ -10,15 +10,26 @@ import threading
 
 import pyarrow as pa
 import pytest
-from datasets import Dataset, DatasetDict, concatenate_datasets, load_dataset, load_from_disk
+from datasets import (
+    Dataset,
+    DatasetDict,
+    Features,
+    Image,
+    Sequence,
+    Value,
+    concatenate_datasets,
+    load_dataset,
+    load_from_disk,
+)
 from datasets.table import InMemoryTable
 from tokenizers import AddedToken, Tokenizer, models
 
+from halo.data.arrow_ipc import extract_fast_ipc_table, save_dataset_dict_fast, save_dataset_fast
 from halo.data.pipeline import coordinated_map as coordinated_map_mod
 from halo.data.pipeline import map_cache_key as map_cache_key_mod
 from halo.data.pipeline.coordinated_map import coordinated_map_and_filter, coordinated_pack
 from halo.data.pipeline.map_cache_key import CACHE_KEY_ATTR, _tokenizer_content_sig
-from halo.data.preprocessed.preparation import _extract_fast_ipc_table, _save_dataset_dict_fast, shard_dataset
+from halo.data.preprocessed.preparation import shard_dataset
 from halo.data.preprocessed.shard_index import ShardIndex, ShardInfo
 from halo.data.render_columns import filter_empty_conversations
 from halo.data.sources import loading as loading_mod
@@ -124,14 +135,14 @@ def test_extract_fast_ipc_table_handles_concatenation_and_selected_datasets() ->
     sel = cat.select([3, 1, 0])
 
     for ds in (cat, sel):
-        tbl = _extract_fast_ipc_table(ds)
+        tbl = extract_fast_ipc_table(ds)
         assert tbl is not None
         assert tbl.num_rows == len(ds)
         assert tbl.column("input_ids").to_pylist() == ds["input_ids"]
 
     with tempfile.TemporaryDirectory(prefix="halo_ipc_test_") as tmp_dir:
         out_dir = os.path.join(tmp_dir, "saved")
-        _save_dataset_dict_fast({"train": sel}, out_dir, num_workers=2)
+        save_dataset_dict_fast({"train": sel}, out_dir, num_workers=2)
         reloaded = load_from_disk(out_dir)["train"]
         assert reloaded["input_ids"] == sel["input_ids"]
         assert reloaded["seq_lengths"] == sel["seq_lengths"]
@@ -144,6 +155,34 @@ def test_extract_fast_ipc_table_handles_concatenation_and_selected_datasets() ->
         for s in idx.shards:
             reloaded_rows.extend(load_from_disk(os.path.join(shard_dir, s.path))["input_ids"])
         assert reloaded_rows == sel["input_ids"]
+
+        # VLM-style binary blobs and 2D primitive lists also round-trip through parallel Arrow IPC.
+        vlm_feats = Features(
+            {
+                "input_ids": Sequence(Value("int64")),
+                "pixel_values": Value("binary"),
+                "image_grid_thw": Sequence(Sequence(Value("int64"))),
+            }
+        )
+        vlm_ds = Dataset.from_dict(
+            {
+                "input_ids": [[1, 2, 3], [4, 5]],
+                "pixel_values": [b"\x01\x02\x03\x04", b""],
+                "image_grid_thw": [[[1, 2, 2], [1, 4, 4]], []],
+            },
+            features=vlm_feats,
+        )
+        assert extract_fast_ipc_table(vlm_ds) is not None
+        vlm_dir = os.path.join(tmp_dir, "vlm_saved")
+        save_dataset_fast(vlm_ds, vlm_dir, num_workers=2)
+        vlm_reloaded = load_from_disk(vlm_dir)
+        assert vlm_reloaded["input_ids"] == vlm_ds["input_ids"]
+        assert vlm_reloaded["pixel_values"] == vlm_ds["pixel_values"]
+        assert vlm_reloaded["image_grid_thw"] == vlm_ds["image_grid_thw"]
+
+        # HF Image() feature must be rejected so save_dataset_fast falls back to HF save_to_disk.
+        img_ds = Dataset.from_dict({"img": [None]}, features=Features({"img": Image()}))
+        assert extract_fast_ipc_table(img_ds) is None
 
 
 def test_coordinated_map_and_filter_vectorizes_rejection_filter_bit_for_bit(tmp_path, monkeypatch) -> None:

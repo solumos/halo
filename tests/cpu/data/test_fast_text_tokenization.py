@@ -13,14 +13,13 @@ from datasets.table import InMemoryTable
 from tokenizers import Tokenizer, decoders, models, pre_tokenizers, trainers
 from transformers import PreTrainedTokenizerFast
 
+from halo.data.arrow_ipc import save_dataset_dict_fast, write_arrow_ipc_split
 from halo.data.completion_spans import PADDED_SPAN_POLICY, mask_batch_to_completion_spans, resolve_span_bounds
 from halo.data.pipeline.coordinated_map import coordinated_pack, scratch_dataset_maps
 from halo.data.pipeline.rejected_rows import is_valid_example
 from halo.data.pipeline.text_rows import build_chat_row_processor, build_text_row_processor
 from halo.data.preprocessed.metadata import PreprocessingConfig, _PackingStrategy
 from halo.data.preprocessed.preparation import (
-    _save_dataset_dict_fast,
-    _write_arrow_ipc_split,
     preprocess_dataset,
     shard_dataset,
 )
@@ -237,8 +236,8 @@ def test_fast_arrow_ipc_writer_matches_hf_save_to_disk(tmp_path) -> None:
     fast_dir = tmp_path / "fast"
     multi_dir = tmp_path / "multi"
     DatasetDict({"train": ds}).save_to_disk(str(ref_dir))
-    _save_dataset_dict_fast({"train": ds}, str(fast_dir), num_workers=4)
-    _write_arrow_ipc_split(table, ds, str(multi_dir), num_workers=4, min_shard_bytes=0)
+    save_dataset_dict_fast({"train": ds}, str(fast_dir), num_workers=4)
+    write_arrow_ipc_split(table, ds, str(multi_dir), num_workers=4, min_shard_bytes=0)
 
     ref_loaded = load_from_disk(str(ref_dir))["train"]
     fast_loaded = load_from_disk(str(fast_dir))["train"]
