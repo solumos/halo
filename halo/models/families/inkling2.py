@@ -160,6 +160,44 @@ def _relative_distance_forward(upstream):
     return get_relative_distance
 
 
+def _apply_relative_norm_transposed(
+    norm: torch.nn.Module, relative_states: torch.Tensor, position_ids
+) -> torch.Tensor:
+    """Apply ``norm`` to ``[B, L, H, D]`` and emit contiguous ``[B, H, L, D]`` in one kernel when safe."""
+    no_hooks = not (
+        norm._forward_hooks or norm._forward_pre_hooks or norm._backward_hooks or norm._backward_pre_hooks
+    )
+    if no_hooks and relative_states.ndim == 4:
+        if (
+            hasattr(norm, "log_scale")
+            and hasattr(norm, "scale")
+            and supports_fused_inkling2_norm(relative_states, norm.scale, position_ids)
+            and tuple(relative_states.shape[-2:]) == tuple(norm.scale.shape)
+            and position_ids is not None
+            and position_ids.ndim == 2
+            and position_ids.shape[1] == relative_states.shape[1]
+            and position_ids.shape[0] in (1, relative_states.shape[0])
+        ):
+            return fused_l2_clip(
+                relative_states,
+                norm.l2_clip.threshold,
+                norm.scale,
+                position_ids,
+                norm.log_scale.log_scaling_alpha,
+                norm.log_scale.log_scaling_n_floor,
+                transpose_out=True,
+            )
+        if (
+            not hasattr(norm, "log_scale")
+            and hasattr(norm, "scale")
+            and hasattr(norm, "threshold")
+            and supports_fused_inkling2_norm(relative_states, norm.scale)
+            and tuple(relative_states.shape[-2:]) == tuple(norm.scale.shape)
+        ):
+            return fused_l2_clip(relative_states, norm.threshold, norm.scale, transpose_out=True)
+    return norm(relative_states, position_ids).transpose(1, 2).contiguous()
+
+
 def _relative_position_bias_forward(upstream):
     """Under ``inkling2_relative_flex``, the ``[batch, heads, q_len, rel_extent]`` logits in place of the dense
     ``[batch, heads, q_len, kv_len]`` bias the eager path adds."""
@@ -173,10 +211,11 @@ def _relative_position_bias_forward(upstream):
                 relative_distance = positions[:, None] - positions[None, :]
             return upstream(self, hidden_states, relative_distance, position_ids)
         relative_states = self.linear(hidden_states).view(*hidden_states.shape[:-1], self.num_heads, -1)
-        relative_states = self.norm(relative_states, position_ids)
-        # Contiguous [batch, num_heads, q_len, rel_extent] for 2D proj so attention reads and writes coalesced rows.
+        # Emit contiguous [batch, num_heads, q_len, d_rel] directly from the norm kernel for 2D proj so neither fwd
+        # nor bwd runs a separate transpose copy.
         if self.proj.ndim == 2:
-            return relative_states.transpose(1, 2).contiguous() @ self.proj
+            return _apply_relative_norm_transposed(self.norm, relative_states, position_ids) @ self.proj
+        relative_states = self.norm(relative_states, position_ids)
         return (relative_states @ self.proj).transpose(1, 2)
 
     return forward

@@ -12,7 +12,11 @@ import torch
 import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
 
 from halo.env import env_pinned
-from halo.kernels.inkling2_glu import fused_sigmoid_gate_mul, fused_softcapped_swiglu
+from halo.kernels.inkling2_glu import (
+    fused_packed_softcapped_swiglu,
+    fused_sigmoid_gate_mul,
+    fused_softcapped_swiglu,
+)
 from halo.kernels.inkling2_norm import fused_l2_clip, fused_unweighted_rms_norm
 from halo.models.attention.inkling2_relative_flex import (
     INKLING2_RELATIVE_FLEX,
@@ -254,6 +258,12 @@ def check_fused_glu_and_norms() -> None:
         torch.testing.assert_close(out_f, out_r, rtol=tol, atol=tol)
         torch.testing.assert_close(gu_fus.grad, gu_ref.grad, rtol=tol, atol=tol)
 
+        gu_pack = gu_ref.detach().clone().requires_grad_(True)
+        out_p = fused_packed_softcapped_swiglu(gu_pack, 4.0, 25.0)
+        out_p.backward(dy)
+        torch.testing.assert_close(out_p, out_r, rtol=tol, atol=tol)
+        torch.testing.assert_close(gu_pack.grad, gu_ref.grad, rtol=tol, atol=tol)
+
     # 2. Sigmoid gate mul.
     for dtype, tol in ((torch.float32, 1e-5), (torch.bfloat16, 2e-2)):
         a_r = torch.randn((2, 67, 512), device=DEV, generator=gen).to(dtype).requires_grad_(True)
@@ -322,6 +332,24 @@ def check_fused_glu_and_norms() -> None:
                 torch.testing.assert_close(sf.grad, sr.grad, rtol=tol, atol=tol)
             else:
                 assert sf.grad is None
+
+            # transpose_out=True emits contiguous [B, H, L, D] directly for both B=1 and B=2
+            for b_sz in (1, 2):
+                x_sub = x_base[:b_sz]
+                dy_sub = dy[:b_sz].transpose(1, 2).contiguous()
+                xt = x_sub.clone().requires_grad_(True)
+                st = scale_base.clone().requires_grad_(req_s)
+                yt = fused_l2_clip(xt, scaled_threshold, st, transpose_out=True)
+                assert yt.shape == (b_sz, 8, 73, 128) and yt.is_contiguous()
+                yt.backward(dy_sub)
+                xr_sub = x_sub.clone().requires_grad_(True)
+                sr_sub = scale_base.clone().requires_grad_(req_s)
+                yr_sub = fused_l2_clip(xr_sub, scaled_threshold, sr_sub).transpose(1, 2).contiguous()
+                yr_sub.backward(dy_sub)
+                torch.testing.assert_close(yt, yr_sub, rtol=0, atol=0)
+                torch.testing.assert_close(xt.grad, xr_sub.grad, rtol=0, atol=0)
+                if req_s:
+                    torch.testing.assert_close(st.grad, sr_sub.grad, rtol=tol, atol=tol)
 
             # LogScaledL2Clip with both [B, L] and broadcast [1, L] position_ids
             for pos_in in (pos, pos[:1]):

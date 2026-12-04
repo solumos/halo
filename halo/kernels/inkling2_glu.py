@@ -13,12 +13,13 @@ from triton.language.extra.libdevice import tanh
 from halo.kernels.fused_glu import fused_glu_enabled
 
 _SUPPORTED_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
-_SIGMOID_BLOCK = 1024
+_SIGMOID_BLOCK = 2048
 
 
 def _glu_launch(n_rows: int, cols: int) -> tuple[tuple[int, int], int, int]:
-    """Keyed on width alone so load-time warmup compiles the binary full dispatches run."""
-    block_m, rows = (1024, 4) if cols <= 1024 else (512, 8)
+    """Keyed on width alone so load-time warmup compiles the binary full dispatches run. ``BLOCK_M=256`` divides
+    Inkling 2's 2304 intermediate width evenly (zero masked tail lanes) with 128-bit coalesced vector loads."""
+    block_m, rows = (256, 4) if cols <= 1024 else (256, 8)
     return (triton.cdiv(n_rows, rows), triton.cdiv(cols, block_m)), block_m, rows
 
 
@@ -55,6 +56,8 @@ def _softcapped_swiglu_fwd_kernel(
     stride_o,
     gate_softcap,
     up_softcap,
+    inv_gate_softcap,
+    inv_up_softcap,
     BLOCK_M: tl.constexpr,
     ROWS: tl.constexpr,
 ):
@@ -64,12 +67,14 @@ def _softcapped_swiglu_fwd_kernel(
     for r in tl.static_range(ROWS):
         row = row0 + r
         mask = (row < n_rows) & col_mask
-        g = tl.load(g_ptr + row * stride_g + col, mask=mask, other=0.0).to(tl.float32)
-        u = tl.load(u_ptr + row * stride_u + col, mask=mask, other=0.0).to(tl.float32)
-        tg = tanh(g / gate_softcap)
-        tu = tanh(u / up_softcap)
+        g = tl.load(g_ptr + row * stride_g + col, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+        u = tl.load(u_ptr + row * stride_u + col, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+        tg = tanh(g * inv_gate_softcap)
+        tu = tanh(u * inv_up_softcap)
         out = (tg * gate_softcap) * tl.sigmoid(g) * (tu * up_softcap)
-        tl.store(o_ptr + row * stride_o + col, out.to(o_ptr.dtype.element_ty), mask=mask)
+        tl.store(
+            o_ptr + row * stride_o + col, out.to(o_ptr.dtype.element_ty), mask=mask, eviction_policy="evict_first"
+        )
 
 
 @triton.jit(do_not_specialize=["n_rows"])
@@ -88,6 +93,8 @@ def _softcapped_swiglu_bwd_kernel(
     stride_du,
     gate_softcap,
     up_softcap,
+    inv_gate_softcap,
+    inv_up_softcap,
     WRITE_G: tl.constexpr,
     WRITE_U: tl.constexpr,
     BLOCK_M: tl.constexpr,
@@ -99,30 +106,42 @@ def _softcapped_swiglu_bwd_kernel(
     for r in tl.static_range(ROWS):
         row = row0 + r
         mask = (row < n_rows) & col_mask
-        g = tl.load(g_ptr + row * stride_g + col, mask=mask, other=0.0).to(tl.float32)
-        u = tl.load(u_ptr + row * stride_u + col, mask=mask, other=0.0).to(tl.float32)
-        dy = tl.load(dy_ptr + row * stride_dy + col, mask=mask, other=0.0).to(tl.float32)
-        tg = tanh(g / gate_softcap)
+        g = tl.load(g_ptr + row * stride_g + col, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+        u = tl.load(u_ptr + row * stride_u + col, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+        dy = tl.load(
+            dy_ptr + row * stride_dy + col, mask=mask, other=0.0, eviction_policy="evict_first"
+        ).to(tl.float32)
+        tg = tanh(g * inv_gate_softcap)
         sg = tl.sigmoid(g)
-        tu = tanh(u / up_softcap)
+        tu = tanh(u * inv_up_softcap)
         g_capped = tg * gate_softcap
         u_capped = tu * up_softcap
         if WRITE_G:
             dg = dy * u_capped * ((1.0 - tg * tg) * sg + g_capped * sg * (1.0 - sg))
-            tl.store(dg_ptr + row * stride_dg + col, dg.to(dg_ptr.dtype.element_ty), mask=mask)
+            tl.store(
+                dg_ptr + row * stride_dg + col,
+                dg.to(dg_ptr.dtype.element_ty),
+                mask=mask,
+                eviction_policy="evict_first",
+            )
         if WRITE_U:
             du = dy * (g_capped * sg) * (1.0 - tu * tu)
-            tl.store(du_ptr + row * stride_du + col, du.to(du_ptr.dtype.element_ty), mask=mask)
+            tl.store(
+                du_ptr + row * stride_du + col,
+                du.to(du_ptr.dtype.element_ty),
+                mask=mask,
+                eviction_policy="evict_first",
+            )
 
 
 @triton.jit(do_not_specialize=["n_elem"])
 def _sigmoid_gate_mul_fwd_kernel(a_ptr, g_ptr, o_ptr, n_elem, BLOCK: tl.constexpr):
     offs = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
     mask = offs < n_elem
-    a = tl.load(a_ptr + offs, mask=mask, other=0.0).to(tl.float32)
-    g = tl.load(g_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+    a = tl.load(a_ptr + offs, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+    g = tl.load(g_ptr + offs, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
     out = a * tl.sigmoid(g)
-    tl.store(o_ptr + offs, out.to(o_ptr.dtype.element_ty), mask=mask)
+    tl.store(o_ptr + offs, out.to(o_ptr.dtype.element_ty), mask=mask, eviction_policy="evict_first")
 
 
 @triton.jit(do_not_specialize=["n_elem"])
@@ -139,14 +158,19 @@ def _sigmoid_gate_mul_bwd_kernel(
 ):
     offs = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
     mask = offs < n_elem
-    a = tl.load(a_ptr + offs, mask=mask, other=0.0).to(tl.float32)
-    g = tl.load(g_ptr + offs, mask=mask, other=0.0).to(tl.float32)
-    dy = tl.load(dy_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+    a = tl.load(a_ptr + offs, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+    g = tl.load(g_ptr + offs, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+    dy = tl.load(dy_ptr + offs, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
     s = tl.sigmoid(g)
     if WRITE_A:
-        tl.store(da_ptr + offs, (dy * s).to(da_ptr.dtype.element_ty), mask=mask)
+        tl.store(da_ptr + offs, (dy * s).to(da_ptr.dtype.element_ty), mask=mask, eviction_policy="evict_first")
     if WRITE_G:
-        tl.store(dg_ptr + offs, (dy * a * s * (1.0 - s)).to(dg_ptr.dtype.element_ty), mask=mask)
+        tl.store(
+            dg_ptr + offs,
+            (dy * a * s * (1.0 - s)).to(dg_ptr.dtype.element_ty),
+            mask=mask,
+            eviction_policy="evict_first",
+        )
 
 
 class _FusedSoftcappedSwiGLU(torch.autograd.Function):
@@ -170,6 +194,8 @@ class _FusedSoftcappedSwiGLU(torch.autograd.Function):
                 out.stride(0),
                 gate_softcap,
                 up_softcap,
+                1.0 / gate_softcap,
+                1.0 / up_softcap,
                 BLOCK_M=block_m,
                 ROWS=rows,
             )
@@ -207,6 +233,8 @@ class _FusedSoftcappedSwiGLU(torch.autograd.Function):
                 du.stride(0) if du is not None else stride_dy,
                 ctx.gate_softcap,
                 ctx.up_softcap,
+                1.0 / ctx.gate_softcap,
+                1.0 / ctx.up_softcap,
                 WRITE_G=need_g,
                 WRITE_U=need_u,
                 BLOCK_M=block_m,
@@ -218,6 +246,80 @@ class _FusedSoftcappedSwiGLU(torch.autograd.Function):
             None,
             None,
         )
+
+
+class _FusedPackedSoftcappedSwiGLU(torch.autograd.Function):
+    """Packed ``[*, 2*cols]`` variant writing backward gradients directly into one contiguous ``[*, 2*cols]`` buffer
+    so ``chunk(2)``'s ``SplitBackward`` never allocates a duplicate ``torch.cat`` buffer."""
+
+    @staticmethod
+    def forward(ctx, gate_up: torch.Tensor, gate_softcap: float, up_softcap: float) -> torch.Tensor:
+        orig_shape = gate_up.shape
+        cols = orig_shape[-1] // 2
+        gu2d, stride_gu = _flatten_row_strided(gate_up)
+        n_rows = gu2d.shape[0]
+        g2d, u2d = gu2d[:, :cols], gu2d[:, cols:]
+        out = torch.empty((n_rows, cols), dtype=gate_up.dtype, device=gate_up.device)
+        if n_rows > 0 and cols > 0:
+            grid, block_m, rows = _glu_launch(n_rows, cols)
+            _softcapped_swiglu_fwd_kernel[grid](
+                g2d,
+                u2d,
+                out,
+                n_rows,
+                cols,
+                stride_gu,
+                stride_gu,
+                out.stride(0),
+                gate_softcap,
+                up_softcap,
+                1.0 / gate_softcap,
+                1.0 / up_softcap,
+                BLOCK_M=block_m,
+                ROWS=rows,
+            )
+        ctx.save_for_backward(gu2d)
+        ctx.orig_shape = orig_shape
+        ctx.gate_softcap = gate_softcap
+        ctx.up_softcap = up_softcap
+        return out.view(*orig_shape[:-1], cols)
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_output: torch.Tensor):
+        if not ctx.needs_input_grad[0]:
+            return None, None, None
+        (gu2d,) = ctx.saved_tensors
+        n_rows, two_cols = gu2d.shape
+        cols = two_cols // 2
+        g2d, u2d = gu2d[:, :cols], gu2d[:, cols:]
+        dy2d, stride_dy = _flatten_row_strided(grad_output)
+        dgu = torch.empty((n_rows, two_cols), dtype=gu2d.dtype, device=gu2d.device)
+        if n_rows > 0 and cols > 0:
+            grid, block_m, rows = _glu_launch(n_rows, cols)
+            _softcapped_swiglu_bwd_kernel[grid](
+                g2d,
+                u2d,
+                dy2d,
+                dgu[:, :cols],
+                dgu[:, cols:],
+                n_rows,
+                cols,
+                gu2d.stride(0),
+                gu2d.stride(0),
+                stride_dy,
+                dgu.stride(0),
+                dgu.stride(0),
+                ctx.gate_softcap,
+                ctx.up_softcap,
+                1.0 / ctx.gate_softcap,
+                1.0 / ctx.up_softcap,
+                WRITE_G=True,
+                WRITE_U=True,
+                BLOCK_M=block_m,
+                ROWS=rows,
+            )
+        return dgu.view(ctx.orig_shape), None, None
 
 
 class _FusedSigmoidGateMul(torch.autograd.Function):
@@ -280,6 +382,11 @@ def fused_softcapped_swiglu(
     """``(gate_softcap * tanh(gate / gate_softcap)) * sigmoid(gate) * (up_softcap * tanh(up / up_softcap))`` in fp32,
     returned in ``gate.dtype``."""
     return _FusedSoftcappedSwiGLU.apply(gate, up, float(gate_softcap), float(up_softcap))
+
+
+def fused_packed_softcapped_swiglu(gate_up: torch.Tensor, gate_softcap: float, up_softcap: float) -> torch.Tensor:
+    """Packed ``[*, 2*M]`` softcapped SwiGLU with single-buffer backward gradient output."""
+    return _FusedPackedSoftcappedSwiGLU.apply(gate_up, float(gate_softcap), float(up_softcap))
 
 
 def supports_fused_sigmoid_gate_mul(attn_output: torch.Tensor, gate_logits: torch.Tensor) -> bool:

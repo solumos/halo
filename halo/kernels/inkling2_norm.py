@@ -72,12 +72,15 @@ def _l2_clip_fwd_kernel(
     n_floor,
     HAS_SCALE: tl.constexpr,
     HAS_LOG_SCALE: tl.constexpr,
+    HAS_MULTI_BATCH: tl.constexpr,
+    TRANSPOSE_OUT: tl.constexpr,
     BLOCK_R: tl.constexpr,
     BLOCK_D: tl.constexpr,
 ):
-    """Fused ``(scale *) -> L2Clip -> (log_scale *)`` over ``[n_tokens, num_heads, dim]``."""
-    tok_off = tl.program_id(0).to(tl.int64) * BLOCK_R + tl.arange(0, BLOCK_R)
-    head = tl.program_id(1).to(tl.int64)
+    """Fused ``(scale *) -> L2Clip -> (log_scale *)`` over ``[B, L, H, D]``, optionally emitting ``[B, H, L, D]``."""
+    # Vary head fastest (blockIdx.x) so all heads of the same token tile share hot L2 cache lines on [B, L, H, D].
+    head = tl.program_id(0).to(tl.int64)
+    tok_off = tl.program_id(1).to(tl.int64) * BLOCK_R + tl.arange(0, BLOCK_R)
     cols = tl.arange(0, BLOCK_D)
     tok_mask = tok_off < n_tokens
     col_mask = cols < dim
@@ -94,16 +97,24 @@ def _l2_clip_fwd_kernel(
     norm = tl.sqrt(tl.sum(u * u, axis=1))
     clip = tl.minimum(threshold / (norm + _L2_CLIP_EPS), 1.0)
     y = u * clip[:, None]
+    if HAS_MULTI_BATCH:
+        b = tok_off // seq_len
+        t = tok_off - b * seq_len
+    else:
+        b = 0
+        t = tok_off
     if HAS_LOG_SCALE:
         # Match upstream's bf16 cast between l2_clip and log_scale in registers.
         y = y.to(out_ptr.dtype.element_ty).to(tl.float32)
-        b = tok_off // seq_len
-        t = tok_off - b * seq_len
         pos = tl.load(pos_ptr + b * pos_batch_stride + t * pos_seq_stride, mask=tok_mask, other=0).to(tl.float32)
         ratio = tl.maximum((pos + 1.0) / n_floor, 1.0)
         tau = 1.0 + alpha * tl.log(ratio)
         y = y * tau[:, None]
-    tl.store(out_ptr + row_idx[:, None] * dim + cols[None, :], y.to(out_ptr.dtype.element_ty), mask=mask)
+    if TRANSPOSE_OUT:
+        out_row = (b * num_heads + head) * seq_len + t
+    else:
+        out_row = row_idx
+    tl.store(out_ptr + out_row[:, None] * dim + cols[None, :], y.to(out_ptr.dtype.element_ty), mask=mask)
 
 
 @triton.jit(do_not_specialize=["n_tokens", "seq_len", "num_heads", "pos_batch_stride", "pos_seq_stride"])
@@ -125,26 +136,36 @@ def _l2_clip_bwd_kernel(
     n_floor,
     HAS_SCALE: tl.constexpr,
     HAS_LOG_SCALE: tl.constexpr,
+    HAS_MULTI_BATCH: tl.constexpr,
+    TRANSPOSE_OUT: tl.constexpr,
     WRITE_X: tl.constexpr,
     WRITE_SCALE: tl.constexpr,
     BLOCK_R: tl.constexpr,
     BLOCK_D: tl.constexpr,
 ):
-    tok_block = tl.program_id(0).to(tl.int64)
+    head = tl.program_id(0).to(tl.int64)
+    tok_block = tl.program_id(1).to(tl.int64)
     tok_off = tok_block * BLOCK_R + tl.arange(0, BLOCK_R)
-    head = tl.program_id(1).to(tl.int64)
     cols = tl.arange(0, BLOCK_D)
     tok_mask = tok_off < n_tokens
     col_mask = cols < dim
     mask = tok_mask[:, None] & col_mask[None, :]
 
     row_idx = tok_off * num_heads + head
-    x = tl.load(x_ptr + row_idx[:, None] * dim + cols[None, :], mask=mask, other=0.0).to(tl.float32)
-    dy = tl.load(dy_ptr + row_idx[:, None] * dim + cols[None, :], mask=mask, other=0.0).to(tl.float32)
-
-    if HAS_LOG_SCALE:
+    if HAS_MULTI_BATCH:
         b = tok_off // seq_len
         t = tok_off - b * seq_len
+    else:
+        b = 0
+        t = tok_off
+    if TRANSPOSE_OUT:
+        dy_row = (b * num_heads + head) * seq_len + t
+    else:
+        dy_row = row_idx
+    x = tl.load(x_ptr + row_idx[:, None] * dim + cols[None, :], mask=mask, other=0.0).to(tl.float32)
+    dy = tl.load(dy_ptr + dy_row[:, None] * dim + cols[None, :], mask=mask, other=0.0).to(tl.float32)
+
+    if HAS_LOG_SCALE:
         pos = tl.load(pos_ptr + b * pos_batch_stride + t * pos_seq_stride, mask=tok_mask, other=0).to(tl.float32)
         ratio = tl.maximum((pos + 1.0) / n_floor, 1.0)
         tau = 1.0 + alpha * tl.log(ratio)
@@ -226,41 +247,54 @@ class _FusedL2Clip(torch.autograd.Function):
         threshold: float,
         alpha: float,
         n_floor: float,
+        transpose_out: bool,
     ) -> torch.Tensor:
         orig_shape = hidden_states.shape
         dim = orig_shape[-1]
         has_scale = scale is not None
         has_log_scale = position_ids is not None
-        if has_log_scale:
+        if has_log_scale or transpose_out:
             batch, seq_len, num_heads, _ = orig_shape
             n_tokens = batch * seq_len
             x = hidden_states.contiguous().view(n_tokens, num_heads, dim)
-            pos = position_ids.contiguous()
-            pos_b_stride = pos.stride(0) if pos.shape[0] > 1 else 0
-            pos_s_stride = pos.stride(1)
+            if has_log_scale:
+                pos = position_ids.contiguous()
+                pos_b_stride = pos.stride(0) if pos.shape[0] > 1 else 0
+                pos_s_stride = pos.stride(1)
+            else:
+                pos = None
+                pos_b_stride = 0
+                pos_s_stride = 0
         elif has_scale:
+            batch = 1
             num_heads = scale.shape[0]
             n_tokens = math.prod(orig_shape[:-2])
             x = hidden_states.contiguous().view(n_tokens, num_heads, dim)
-            seq_len = 1
+            seq_len = n_tokens
             pos = None
             pos_b_stride = 0
             pos_s_stride = 0
         else:
+            batch = 1
             num_heads = 1
             n_tokens = math.prod(orig_shape[:-1])
             x = hidden_states.contiguous().view(n_tokens, 1, dim)
-            seq_len = 1
+            seq_len = n_tokens
             pos = None
             pos_b_stride = 0
             pos_s_stride = 0
 
+        has_multi_batch = batch > 1 and (has_log_scale or transpose_out)
         scale_c = scale.contiguous() if has_scale else None
-        out = torch.empty_like(x)
+        out = (
+            torch.empty((batch, num_heads, seq_len, dim), device=x.device, dtype=x.dtype)
+            if transpose_out
+            else torch.empty_like(x)
+        )
         block_d = triton.next_power_of_2(max(dim, 16))
         block_r = _block_rows(block_d)
         if n_tokens > 0 and num_heads > 0 and dim > 0:
-            grid = (triton.cdiv(n_tokens, block_r), num_heads)
+            grid = (num_heads, triton.cdiv(n_tokens, block_r))
             _l2_clip_fwd_kernel[grid](
                 x,
                 scale_c if has_scale else x,
@@ -277,6 +311,8 @@ class _FusedL2Clip(torch.autograd.Function):
                 n_floor,
                 HAS_SCALE=has_scale,
                 HAS_LOG_SCALE=has_log_scale,
+                HAS_MULTI_BATCH=has_multi_batch,
+                TRANSPOSE_OUT=transpose_out,
                 BLOCK_R=block_r,
                 BLOCK_D=block_d,
             )
@@ -288,9 +324,11 @@ class _FusedL2Clip(torch.autograd.Function):
         ctx.threshold = threshold
         ctx.alpha = alpha
         ctx.n_floor = n_floor
+        ctx.has_multi_batch = has_multi_batch
+        ctx.transpose_out = transpose_out
         ctx.block_d = block_d
         ctx.block_r = block_r
-        return out.view(orig_shape)
+        return out if transpose_out else out.view(orig_shape)
 
     @staticmethod
     @once_differentiable
@@ -299,11 +337,12 @@ class _FusedL2Clip(torch.autograd.Function):
         need_x = ctx.needs_input_grad[0]
         need_s = scale_c is not None and ctx.needs_input_grad[1]
         if not (need_x or need_s):
-            return None, None, None, None, None, None
+            return None, None, None, None, None, None, None
         n_tokens, num_heads, dim = x.shape
         has_scale = scale_c is not None
         has_log_scale = pos is not None
-        dy = grad_output.contiguous().view(n_tokens, num_heads, dim)
+        transpose_out = ctx.transpose_out
+        dy = grad_output.contiguous() if transpose_out else grad_output.contiguous().view(n_tokens, num_heads, dim)
         dx = torch.empty_like(x) if need_x else None
         num_blocks = triton.cdiv(n_tokens, ctx.block_r) if n_tokens > 0 else 0
         ds_part = (
@@ -312,7 +351,7 @@ class _FusedL2Clip(torch.autograd.Function):
             else None
         )
         if n_tokens > 0 and num_heads > 0 and dim > 0:
-            grid = (num_blocks, num_heads)
+            grid = (num_heads, num_blocks)
             _l2_clip_bwd_kernel[grid](
                 x,
                 scale_c if has_scale else x,
@@ -331,6 +370,8 @@ class _FusedL2Clip(torch.autograd.Function):
                 ctx.n_floor,
                 HAS_SCALE=has_scale,
                 HAS_LOG_SCALE=has_log_scale,
+                HAS_MULTI_BATCH=ctx.has_multi_batch,
+                TRANSPOSE_OUT=transpose_out,
                 WRITE_X=need_x,
                 WRITE_SCALE=need_s,
                 BLOCK_R=ctx.block_r,
@@ -339,7 +380,7 @@ class _FusedL2Clip(torch.autograd.Function):
         ds = None
         if need_s:
             ds = torch.zeros_like(scale_c) if ds_part is None else ds_part.sum(dim=0).to(scale_c.dtype)
-        return None if dx is None else dx.view(ctx.orig_shape), ds, None, None, None, None
+        return None if dx is None else dx.view(ctx.orig_shape), ds, None, None, None, None, None
 
 
 def supports_fused_inkling2_norm(hidden_states: torch.Tensor, *extra: torch.Tensor | None) -> bool:
@@ -374,10 +415,19 @@ def fused_l2_clip(
     position_ids: torch.Tensor | None = None,
     log_scaling_alpha: float = 0.0,
     log_scaling_n_floor: float = 1.0,
+    *,
+    transpose_out: bool = False,
 ) -> torch.Tensor:
-    """Fused ``L2Clip`` / ``ScaledL2Clip`` / ``LogScaledL2Clip`` in fp32, returned in ``hidden_states.dtype``."""
+    """Fused ``L2Clip`` / ``ScaledL2Clip`` / ``LogScaledL2Clip`` in fp32, returned in ``hidden_states.dtype`` (in
+    ``[B, H, L, D]`` layout when ``transpose_out=True``)."""
     return _FusedL2Clip.apply(
-        hidden_states, scale, position_ids, float(threshold), float(log_scaling_alpha), float(log_scaling_n_floor)
+        hidden_states,
+        scale,
+        position_ids,
+        float(threshold),
+        float(log_scaling_alpha),
+        float(log_scaling_n_floor),
+        transpose_out,
     )
 
 
@@ -400,15 +450,23 @@ def warm_inkling2_norm_kernels(
             if key in warmed_keys:
                 continue
             warmed_keys.add(key)
-            x = torch.zeros((1, 2, 1, dim), device=device, dtype=dtype, requires_grad=True)
-            pos = torch.arange(2, device=device).unsqueeze(0)
-            torch.autograd.grad(fused_unweighted_rms_norm(x, 1e-6).sum(), x)
-            torch.autograd.grad(fused_l2_clip(x, 10.0).sum(), x)
-            for s_dtype in sorted(scale_dtypes, key=str):
-                if s_dtype not in _SUPPORTED_DTYPES:
-                    continue
-                for req_s in (False, True):
-                    s = torch.ones((1, dim), device=device, dtype=s_dtype, requires_grad=req_s)
-                    targets = (x, s) if req_s else (x,)
-                    torch.autograd.grad(fused_l2_clip(x, 10.0, s).sum(), targets)
-                    torch.autograd.grad(fused_l2_clip(x, 10.0, s, pos, 0.1, 128.0).sum(), targets)
+            for batch_sz in (1, 2):
+                x = torch.zeros((batch_sz, 2, 1, dim), device=device, dtype=dtype, requires_grad=True)
+                pos = torch.arange(2, device=device).unsqueeze(0).expand(batch_sz, -1).contiguous()
+                if batch_sz == 1:
+                    torch.autograd.grad(fused_unweighted_rms_norm(x, 1e-6).sum(), x)
+                    torch.autograd.grad(fused_l2_clip(x, 10.0).sum(), x)
+                for s_dtype in sorted(scale_dtypes, key=str):
+                    if s_dtype not in _SUPPORTED_DTYPES:
+                        continue
+                    for req_s in (False, True):
+                        s = torch.ones((1, dim), device=device, dtype=s_dtype, requires_grad=req_s)
+                        targets = (x, s) if req_s else (x,)
+                        if batch_sz == 1:
+                            torch.autograd.grad(fused_l2_clip(x, 10.0, s).sum(), targets)
+                        torch.autograd.grad(fused_l2_clip(x, 10.0, s, pos, 0.1, 128.0).sum(), targets)
+                        if dim <= 32:
+                            torch.autograd.grad(fused_l2_clip(x, 10.0, s, transpose_out=True).sum(), targets)
+                            torch.autograd.grad(
+                                fused_l2_clip(x, 10.0, s, pos, 0.1, 128.0, transpose_out=True).sum(), targets
+                            )
