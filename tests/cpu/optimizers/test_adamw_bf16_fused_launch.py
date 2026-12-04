@@ -17,6 +17,8 @@ from triton.runtime.jit import create_function_from_signature, native_specialize
 
 from halo.optimizers import adamw_bf16
 from halo.optimizers.adamw_bf16 import (
+    _ADAM_FP32_MAX_REGISTERS,
+    _ADAM_FP32_NUM_WARPS,
     _ADAM_MAX_REGISTERS,
     _ADAM_NUM_WARPS,
     _BLOCKS_PER_PROGRAM,
@@ -29,6 +31,7 @@ from halo.optimizers.adamw_bf16 import (
     _SR_KEY,
     AdamWBF16,
     _adam_bf16_sr_kernel,
+    _adam_fp32_kernel,
     _divisibility,
     _fused_update,
     _FusedUpdate,
@@ -593,6 +596,47 @@ def test_fused_first_step_matches_the_eager_step_interpreted():
 
 def test_fused_fp32_kernel_matches_eager_step_interpreted():
     assert probe_findings(_FP32_PROBE, _FP32_MARKER) == []
+
+
+@pytest.mark.parametrize("target", [GPUTarget("cuda", 90, 32), GPUTarget("cuda", 100, 32)], ids=["sm90", "sm100"])
+def test_compiled_fp32_kernel_vectorizes_without_spills(target):
+    """Aligned fp32 AdamW compiles to 128-bit v4 global accesses with zero local-memory register spills."""
+    specialization = _specialization([(True, True, True, True, True)])
+    signature = {
+        "p_base": "*fp32",
+        "grad_base": "*fp32",
+        "ea_base": "*fp32",
+        "easq_base": "*fp32",
+        "index_table": "*i64",
+        "hparam_table": "*fp32",
+        "num_tensors": "i32",
+        "grad_scale_ptr": "*fp32",
+        "skip_ptr": "*i1",
+        **dict.fromkeys(
+            ("HAS_GRAD_SCALE", "HAS_SKIP", *specialization, "TABLE_SIZE", "BLOCKS_PER_PROGRAM", "BLOCK_SIZE"),
+            "constexpr",
+        ),
+    }
+    asm = _compiled_asm(
+        _adam_fp32_kernel,
+        target,
+        signature,
+        {
+            "HAS_GRAD_SCALE": True,
+            "HAS_SKIP": True,
+            "TABLE_SIZE": _MAX_TENSORS_PER_LAUNCH,
+            "BLOCKS_PER_PROGRAM": _BLOCKS_PER_PROGRAM,
+            "BLOCK_SIZE": SR_BLOCK_SIZE,
+            **specialization,
+        },
+        ("p_base", "grad_base", "ea_base", "easq_base", "index_table", "hparam_table", "grad_scale_ptr"),
+        num_warps=_ADAM_FP32_NUM_WARPS,
+        maxnreg=_ADAM_FP32_MAX_REGISTERS,
+    )
+    ptx = asm["ptx"]
+    assert re.search(r"ld\.global[\w.:]*\.v4\.b32", ptx), "expected vectorized v4.b32 global loads"
+    assert re.search(r"st\.global[\w.:]*\.v4\.b32", ptx), "expected vectorized v4.b32 global stores"
+    assert "st.local" not in ptx and "ld.local" not in ptx, "fp32 AdamW spilled registers to local memory"
 
 
 def test_step_routes_cuda_fp32_and_bf16_params_to_separate_fused_launches(monkeypatch, capability):

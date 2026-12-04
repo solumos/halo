@@ -68,7 +68,9 @@ _BLOCKS_PER_PROGRAM = 16
 # 64K registers over 2,048 threads, a lone tensor's launch's count. Uncapped, the per-tensor scalars a program holds
 # across its blocks take 48, and an SM fits 5 programs instead of 8.
 _ADAM_MAX_REGISTERS = 32
-# fp32 AdamW holds wider 32-bit vectors plus 4 base pointers; 64 regs fits 4 programs/SM without local-memory spills.
+# fp32 AdamW holds wider 32-bit vectors plus 4 base pointers; 4 warps (8 elems/thread = 2x v4.b32) at 64 regs fits
+# 8 programs/SM without local-memory spills and hides HBM latency across 4 independent loads.
+_ADAM_FP32_NUM_WARPS = 4
 _ADAM_FP32_MAX_REGISTERS = 64
 # Triton's launcher specializes an integer argument as divisible when it is a multiple of this, and a pointer
 # argument when its address is.
@@ -203,6 +205,65 @@ def _adam_bf16_sr_kernel(
         tl.store(p_base + p_off + offsets, sr_round_to_bf16(p, rand_noise), mask=mask)
 
 
+@triton.jit
+def _adam_fp32_block(
+    p_ptr,
+    grad_ptr,
+    ea_ptr,
+    easq_ptr,
+    base_off,
+    n_elements,
+    beta1,
+    beta2,
+    step_size,
+    inv_bc2_sqrt,
+    eps,
+    wd_factor,
+    one_minus_beta1,
+    one_minus_beta2,
+    grad_scale,
+    HAS_GRAD_SCALE: tl.constexpr,
+    MASKED: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+):
+    """Step one ``BLOCK_SIZE`` tile of fp32 AdamW with all four HBM loads issued upfront."""
+    lane = tl.arange(0, BLOCK_SIZE)
+    if MASKED:
+        mask = base_off + lane < n_elements
+        grad_raw = tl.load(grad_ptr + base_off + lane, mask=mask, eviction_policy="evict_first")
+        ea = tl.load(ea_ptr + base_off + lane, mask=mask, eviction_policy="evict_first")
+        easq = tl.load(easq_ptr + base_off + lane, mask=mask, eviction_policy="evict_first")
+        p = tl.load(p_ptr + base_off + lane, mask=mask, eviction_policy="evict_first")
+    else:
+        grad_raw = tl.load(grad_ptr + base_off + lane, eviction_policy="evict_first")
+        ea = tl.load(ea_ptr + base_off + lane, eviction_policy="evict_first")
+        easq = tl.load(easq_ptr + base_off + lane, eviction_policy="evict_first")
+        p = tl.load(p_ptr + base_off + lane, eviction_policy="evict_first")
+
+    grad = grad_raw.to(tl.float32)
+    if HAS_GRAD_SCALE:
+        grad = (grad * grad_scale).to(grad_raw.dtype).to(tl.float32)
+
+    ea = tl.fma(one_minus_beta1, grad, beta1 * ea)
+    easq = tl.fma(one_minus_beta2, grad * grad, beta2 * easq)
+
+    if MASKED:
+        tl.store(ea_ptr + base_off + lane, ea, mask=mask, eviction_policy="evict_first")
+        tl.store(easq_ptr + base_off + lane, easq, mask=mask, eviction_policy="evict_first")
+    else:
+        tl.store(ea_ptr + base_off + lane, ea, eviction_policy="evict_first")
+        tl.store(easq_ptr + base_off + lane, easq, eviction_policy="evict_first")
+
+    p = p * wd_factor
+    # Match PyTorch CUDA's scalar division (mul by fp32(1 / bc2_sqrt)); fma(..., 0.0) blocks contraction with + eps.
+    denom = tl.fma(tl.math.sqrt_rn(easq), inv_bc2_sqrt, 0.0) + eps
+    p = tl.fma(-step_size, tl.math.div_rn(ea, denom), p)
+    if MASKED:
+        tl.store(p_ptr + base_off + lane, p, mask=mask, eviction_policy="evict_first")
+    else:
+        tl.store(p_ptr + base_off + lane, p, eviction_policy="evict_first")
+
+
 @triton.jit(do_not_specialize=["num_tensors"])
 def _adam_fp32_kernel(
     p_base,
@@ -257,31 +318,51 @@ def _adam_fp32_kernel(
     grad_ptr = grad_base + grad_off
     ea_ptr = ea_base + ea_off
     easq_ptr = easq_base + easq_off
-    if HAS_GRAD_SCALE:
-        grad_scale = tl.load(grad_scale_ptr).to(grad_base.dtype.element_ty).to(tl.float32)
+    grad_scale = tl.load(grad_scale_ptr).to(grad_base.dtype.element_ty).to(tl.float32) if HAS_GRAD_SCALE else 0.0
 
-    for block in range(first_block, end_block):
-        offsets = block * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-        mask = offsets < n_elements
-
-        grad_raw = tl.load(grad_ptr + offsets, mask=mask)
-        grad = grad_raw.to(tl.float32)
-        if HAS_GRAD_SCALE:
-            grad = (grad * grad_scale).to(grad_raw.dtype).to(tl.float32)
-        ea = tl.load(ea_ptr + offsets, mask=mask)
-        easq = tl.load(easq_ptr + offsets, mask=mask)
-
-        ea = tl.fma(one_minus_beta1, grad, beta1 * ea)
-        easq = tl.fma(one_minus_beta2, grad * grad, beta2 * easq)
-
-        tl.store(ea_ptr + offsets, ea, mask=mask)
-        tl.store(easq_ptr + offsets, easq, mask=mask)
-
-        p = tl.load(p_ptr + offsets, mask=mask) * wd_factor
-        # Match PyTorch CUDA's scalar division (mul by fp32(1 / bc2_sqrt)); fma(..., 0.0) blocks contraction with + eps.
-        denom = tl.fma(tl.math.sqrt_rn(easq), inv_bc2_sqrt, 0.0) + eps
-        p = tl.fma(-step_size, tl.math.div_rn(ea, denom), p)
-        tl.store(p_ptr + offsets, p, mask=mask)
+    full_end_block = tl.maximum(first_block, tl.minimum(end_block, n_elements // BLOCK_SIZE))
+    for block in range(first_block, full_end_block):
+        _adam_fp32_block(
+            p_ptr,
+            grad_ptr,
+            ea_ptr,
+            easq_ptr,
+            block * BLOCK_SIZE,
+            n_elements,
+            beta1,
+            beta2,
+            step_size,
+            inv_bc2_sqrt,
+            eps,
+            wd_factor,
+            one_minus_beta1,
+            one_minus_beta2,
+            grad_scale,
+            HAS_GRAD_SCALE,
+            False,
+            BLOCK_SIZE,
+        )
+    if full_end_block < end_block:
+        _adam_fp32_block(
+            p_ptr,
+            grad_ptr,
+            ea_ptr,
+            easq_ptr,
+            full_end_block * BLOCK_SIZE,
+            n_elements,
+            beta1,
+            beta2,
+            step_size,
+            inv_bc2_sqrt,
+            eps,
+            wd_factor,
+            one_minus_beta1,
+            one_minus_beta2,
+            grad_scale,
+            HAS_GRAD_SCALE,
+            True,
+            BLOCK_SIZE,
+        )
 
 
 class _FusedUpdate(NamedTuple):
@@ -500,7 +581,8 @@ def _launch_fused(
             f"{table_size} for {len(updates)} tensors"
         )
     p, grad, exp_avg, exp_avg_sq = updates[0].tensors
-    kernel = _adam_fp32_kernel if p.dtype == torch.float32 else _adam_bf16_sr_kernel
+    is_fp32 = p.dtype == torch.float32
+    kernel = _adam_fp32_kernel if is_fp32 else _adam_bf16_sr_kernel
     kernel[(num_programs,)](
         p,
         grad,
@@ -516,8 +598,8 @@ def _launch_fused(
         TABLE_SIZE=table_size,
         BLOCKS_PER_PROGRAM=_BLOCKS_PER_PROGRAM,
         BLOCK_SIZE=SR_BLOCK_SIZE,
-        num_warps=_ADAM_NUM_WARPS,
-        maxnreg=_ADAM_FP32_MAX_REGISTERS if p.dtype == torch.float32 else _ADAM_MAX_REGISTERS,
+        num_warps=_ADAM_FP32_NUM_WARPS if is_fp32 else _ADAM_NUM_WARPS,
+        maxnreg=_ADAM_FP32_MAX_REGISTERS if is_fp32 else _ADAM_MAX_REGISTERS,
         **_specialization(update.divisible for update in updates),
     )
 
