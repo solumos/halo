@@ -138,13 +138,6 @@ def test_classification_collator_fallback_cases_match_legacy():
             ],
         ),
         (
-            {"padding": "max_length", "max_length": 3},
-            [
-                {"input_ids": [1, 2, 3], "attention_mask": [1, 1, 1], "label": 0},
-                {"input_ids": [4, 5, 6, 7, 8], "attention_mask": [1, 1, 1, 1, 1], "label": 1},
-            ],
-        ),
-        (
             {"padding": True},
             [
                 {"input_ids": [1, 2], "token_type_ids": [0, 0], "label": 0},
@@ -168,6 +161,16 @@ def test_classification_collator_fallback_cases_match_legacy():
         for k in ref:
             assert got[k].dtype == ref[k].dtype
             assert torch.equal(got[k], ref[k])
+
+    # max_length < max_row falls back to HF tokenizer.pad, which raises on ragged unpadded rows.
+    over_rows = [
+        {"input_ids": [1, 2, 3], "attention_mask": [1, 1, 1], "label": 0},
+        {"input_ids": [4, 5, 6, 7, 8], "attention_mask": [1, 1, 1, 1, 1], "label": 1},
+    ]
+    with pytest.raises(ValueError):
+        ClassificationDataCollatorWithPadding(tok, padding="max_length", max_length=3)(over_rows)
+    with pytest.raises(ValueError):
+        _LegacyCls(tok, padding="max_length", max_length=3)(over_rows)
 
 
 if __name__ == "__main__":

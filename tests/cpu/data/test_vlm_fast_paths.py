@@ -137,7 +137,7 @@ def test_media_check_fast_paths_and_refusals(monkeypatch) -> None:
     seen: list[str] = []
     reject_unsupported_media_across_ranks(plain_ds, ("prompt",), "Custom", reject_row=lambda c, s: seen.append(s))
     assert len(seen) == 2
-    assert not _column_passes_media_check_fast(plain_ds.with_format("python"), "prompt", reject_image_content)
+    assert not _column_passes_media_check_fast(plain_ds.with_format("numpy"), "prompt", reject_image_content)
 
 
 def test_render_vlm_training_text_fast_terminator_check(monkeypatch) -> None:
@@ -156,15 +156,15 @@ def test_render_vlm_training_text_fast_terminator_check(monkeypatch) -> None:
     assert expected.endswith("<|im_end|>\n")
 
     calls: list[str] = []
-    orig_call = tok.__call__
+    orig_cls_call = type(tok).__call__
 
-    def _spy(text, *args, **kwargs):
-        if isinstance(text, str):
+    def _spy(self, text, *args, **kwargs):
+        if self is tok and isinstance(text, str):
             calls.append(text)
-        return orig_call(text, *args, **kwargs)
+        return orig_cls_call(self, text, *args, **kwargs)
 
     with monkeypatch.context() as mp:
-        mp.setattr(tok, "__call__", _spy)
+        mp.setattr(type(tok), "__call__", _spy)
         got = render_vlm_training_text(closed_proc, tok, history, eos_ids)
     assert got == expected
     assert calls == [], f"expected zero tokenizer calls on cached EOS suffix, saw {calls!r}"
@@ -172,7 +172,7 @@ def test_render_vlm_training_text_fast_terminator_check(monkeypatch) -> None:
     # User-ending turn also skips tokenization completely.
     user_only = [{"role": "user", "content": [{"type": "text", "text": "question"}]}]
     with monkeypatch.context() as mp:
-        mp.setattr(tok, "__call__", _spy)
+        mp.setattr(type(tok), "__call__", _spy)
         got_u = render_vlm_training_text(open_proc, tok, user_only, eos_ids)
     assert got_u.endswith("question")
     assert calls == []
@@ -303,16 +303,16 @@ def test_prompt_completions_batched_non_joint_matches_per_item(monkeypatch) -> N
         tok.truncation_side = side
         for cap in (None, 0, 12):
             list_calls = 0
-            orig_call = tok.__call__
+            orig_cls_call = type(tok).__call__
 
-            def _spy(text, *args, **kwargs):
+            def _spy(self, text, *args, **kwargs):
                 nonlocal list_calls
-                if isinstance(text, list):
+                if self is tok and isinstance(text, list):
                     list_calls += 1
-                return orig_call(text, *args, **kwargs)
+                return orig_cls_call(self, text, *args, **kwargs)
 
             with monkeypatch.context() as mp:
-                mp.setattr(tok, "__call__", _spy)
+                mp.setattr(type(tok), "__call__", _spy)
                 got_p, got_c = tokenize_prompt_completions(
                     prompt,
                     completions,
