@@ -341,7 +341,9 @@ def _update_router_biases(routers: list, update: torch.Tensor, *, exclude_last_s
         updates = list(update.unbind(0))
         if exclude_last_slot:
             torch._foreach_add_([r.balancing_biases[:-1] for r in routers], updates)
-            torch._foreach_fill_([r.balancing_biases[-1:] for r in routers], _DISCARD_SLOT_BIAS)
+            discard_slots = [r.balancing_biases[-1:] for r in routers]
+            torch._foreach_zero_(discard_slots)
+            torch._foreach_add_(discard_slots, _DISCARD_SLOT_BIAS)
         else:
             torch._foreach_add_([r.balancing_biases for r in routers], updates)
     else:

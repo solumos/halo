@@ -283,7 +283,7 @@ def _argsort_routing(
     """``counts`` sizes the compaction, None when every id is local."""
     n_rows, top_k = experts.shape
     flat_experts = experts.reshape(-1)
-    flat_weights = weights.reshape(-1)
+    flat_weights = None if return_dest else weights.reshape(-1)
     flat_token_idx = torch.arange(n_rows, device=experts.device).unsqueeze(1).expand(-1, top_k).reshape(-1)
     valid = (flat_experts >= 0) & (flat_experts < num_local_experts)
     if counts is None:
@@ -297,7 +297,8 @@ def _argsort_routing(
         torch._assert_async(valid.sum() == num_valid, RECEIVE_COUNTS_DISAGREE)
         valid_idx = torch.nonzero_static(valid, size=num_valid).squeeze(1)
         flat_experts = flat_experts[valid_idx]
-        flat_weights = flat_weights[valid_idx]
+        if flat_weights is not None:
+            flat_weights = flat_weights[valid_idx]
         flat_token_idx = flat_token_idx[valid_idx]
     order = torch.argsort(flat_experts, stable=True)
     sorted_expert_ids = flat_experts[order]
