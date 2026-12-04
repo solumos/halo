@@ -16,6 +16,7 @@ from transformers.models.muse_spark.modeling_muse_spark import (
     MuseSparkResidualGate,
     MuseSparkTextAttention,
     MuseSparkTextCenteredRMSNorm,
+    MuseSparkTextDecoderLayer,
     MuseSparkTextInputScaledRMSNorm,
 )
 
@@ -196,6 +197,14 @@ def test_recompute_scope_records_reentrant_mode_and_frozen_head_unshards():
     with liger_ce._unsharded_frozen_head(trainable, reshard_on_exit=True):
         pass
     assert trainable.events == []
+
+
+def test_apply_muse_spark_patches_is_idempotent_on_decoder_layer():
+    """Calling apply_muse_spark_patches() twice must not re-wrap MuseSparkTextDecoderLayer.forward."""
+    family.apply_muse_spark_patches()
+    first_forward = MuseSparkTextDecoderLayer.forward
+    family.apply_muse_spark_patches()
+    assert MuseSparkTextDecoderLayer.forward is first_forward
 
 
 if __name__ == "__main__":

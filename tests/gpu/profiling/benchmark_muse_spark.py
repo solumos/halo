@@ -31,12 +31,14 @@ from halo.kernels.muse_spark import (
     input_scaled_rms_norm_residual_gate,
     input_scaled_rms_norm_weighted_unpermute,
     qk_rms_norm_rope_bthd,
+    replay_frozen_sigmoid_router,
     rms_norm_residual_gate,
+    rms_norm_residual_gate_centered_norm,
     rms_norm_sigmoid_gate,
     split3_bf16_weight,
     split3_fp32_linear,
 )
-from halo.model_loading.liger.cross_entropy import liger_fused_linear_cross_entropy
+from halo.model_loading.liger.cross_entropy import _SyncFreeFusedLinearCrossEntropy
 from halo.models.families import muse_spark as muse_spark_family
 
 KNOB = "HALO_MUSE_SPARK_KERNELS"
@@ -136,16 +138,38 @@ def _eager_head(lm_head, x_h, targets):
 
 
 def _fused_head(lm_head, x_h, targets):
-    return liger_fused_linear_cross_entropy(
-        (x_h * 0.17677669529663687).contiguous(),
+    loss, _, _ = _SyncFreeFusedLinearCrossEntropy.apply(
+        x_h,
         lm_head.weight,
         targets,
         None,
-        ignore_index=-100,
-        reduction="mean",
-        softcap=20.0,
-        accum_dtype=torch.float32,
+        -100,
+        "mean",
+        20.0,
+        torch.float32,
+        True,
+        False,
+        0.17677669529663687,
     )
+    return loss
+
+
+def _eager_post_attn_res_pre_ffn(res_gate, post_attn, centered, res_h, x_h):
+    mixed = res_gate(res_h, post_attn(x_h))
+    return mixed + centered(mixed)
+
+
+def _fused_post_attn_res_pre_ffn(res_gate, centered, res_h, x_h):
+    mixed, normed = rms_norm_residual_gate_centered_norm(
+        res_h, x_h, res_gate.gate, centered.weight, res_gate.temperature, res_gate.eps, 1e-8, 1e-5
+    )
+    return mixed + normed
+
+
+def _eager_sigmoid_router(x_h, w_fp32, topk_idx):
+    scores = torch.sigmoid(F.linear(x_h.float(), w_fp32) * 0.25)
+    raw = scores.gather(1, topk_idx)
+    return (raw / (raw.sum(dim=-1, keepdim=True) + 1e-6)) * 2.5
 
 
 def _unfused_post_exp_unperm(x_exp, nw, sw, tok_idx, inv_map):
@@ -204,6 +228,16 @@ def _bench_for_tokens(tokens: int, calls: int, modules: dict[str, nn.Module], dt
         calls,
     )
     _report("post_attn_norm+res_gate [T,8192]", e3, f3, 62)
+
+    os.environ[KNOB] = "0"
+    e3b = _time_fwd_bwd(
+        functools.partial(_eager_post_attn_res_pre_ffn, res_gate, post_attn, centered, res_h, x_h), (res_h, x_h), calls
+    )
+    os.environ[KNOB] = "1"
+    f3b = _time_fwd_bwd(
+        functools.partial(_fused_post_attn_res_pre_ffn, res_gate, centered, res_h, x_h), (res_h, x_h), calls
+    )
+    _report("post_attn+res+pre_ffn [T,8192]", e3b, f3b, 62)
 
     os.environ[KNOB] = "0"
     e4 = _time_fwd_bwd(functools.partial(_eager_post_ffn_res, res_gate, post_ffn, res_h, x_h), (res_h, x_h), calls)
@@ -270,6 +304,16 @@ def _bench_for_tokens(tokens: int, calls: int, modules: dict[str, nn.Module], dt
     e_rtr = _time_fwd_bwd(functools.partial(_eager_fp32_router, x_h, w_router), (x_h,), calls)
     f_rtr = _time_fwd_bwd(functools.partial(split3_fp32_linear, x_h, w_cat3, 0.25), (x_h,), calls)
     _report("fp32_router_split3 [T,8192->256]", e_rtr, f_rtr, 62)
+
+    topk_idx = torch.randint(0, 256, (tokens, 8), device="cuda", dtype=torch.long)
+    raw_scores = torch.sigmoid(torch.randn(tokens, 8, device="cuda", dtype=torch.float32))
+    e_rep = _time_fwd_bwd(functools.partial(_eager_sigmoid_router, x_h, w_router, topk_idx), (x_h,), calls)
+    f_rep = _time_fwd_bwd(
+        functools.partial(replay_frozen_sigmoid_router, x_h, w_cat3, topk_idx, raw_scores, 0.25, 2.5, 1e-6),
+        (x_h,),
+        calls,
+    )
+    _report("replay_router_bwd [T,8192->256]", e_rep, f_rep, 62)
 
     targets = torch.randint(0, 202048, (tokens,), device="cuda")
     e7 = _time_fwd_bwd(functools.partial(_eager_head, lm_head, x_h, targets), (x_h,), max(3, calls // 3))

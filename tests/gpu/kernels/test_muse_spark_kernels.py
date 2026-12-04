@@ -35,7 +35,10 @@ from halo.kernels.muse_spark import (
     input_scaled_rms_norm_residual_gate,
     input_scaled_rms_norm_weighted_unpermute,
     qk_rms_norm_rope_bthd,
+    replay_frozen_sigmoid_router,
+    replay_input_scaled_rms_norm_weighted_unpermute,
     rms_norm_residual_gate,
+    rms_norm_residual_gate_centered_norm,
     rms_norm_sigmoid_gate,
     split3_bf16_weight,
     split3_fp32_linear,
@@ -583,6 +586,108 @@ def _check_fused_post_expert_unpermute():
                 _assert_within_stock("post_exp_unperm dnw", nw_f.grad, nw_u.grad, nw_ref.grad, dtype)
             assert counts.numel() == n_out
 
+    # Verify WRITE_Y=False does not corrupt y_raw in place and rstd._halo_n_out fallback sets replay shape.
+    torch.manual_seed(41)
+    n_out, top_k, hidden = 16, 4, 256
+    tok_idx = torch.arange(n_out, device="cuda", dtype=torch.long).repeat_interleave(top_k)
+    inv_map = build_inv_map(tok_idx, n_out, top_k)
+    y_frozen = torch.randn(n_out * top_k, hidden, device="cuda", dtype=torch.bfloat16)
+    y_snap = y_frozen.clone()
+    nw = torch.randn(hidden, device="cuda", dtype=torch.bfloat16) * 0.2
+    sw = torch.randn(n_out * top_k, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    slot: dict = {}
+    out_p1 = input_scaled_rms_norm_weighted_unpermute(y_frozen, nw, sw, tok_idx, inv_map, 1e-8, rstd_slot=slot)
+    out_p1.backward(torch.randn_like(out_p1))
+    assert torch.equal(y_frozen, y_snap), "WRITE_Y=False backward corrupted frozen y_raw in place"
+    out_p2 = replay_input_scaled_rms_norm_weighted_unpermute(y_frozen, nw, sw, tok_idx, slot["rstd"])
+    assert out_p2.shape == (n_out, hidden), f"expected {(n_out, hidden)} replay shape, got {out_p2.shape}"
+
+
+def _check_fused_attn_res_pre_ffn_and_replay_router_bwd():
+    """Fused post_attn+residual_gate+pre_ffn matches sequential kernels (trainable, frozen, and Layer-0 frozen res),
+    and fused sparse Triton replay_frozen_sigmoid_router backward matches FP32 reference including duplicate indices."""
+    for dtype in (torch.float32, torch.bfloat16):
+        for trained_params in (False, True):
+            for req_res in (True, False):
+                torch.manual_seed(61)
+                n_rows, hidden = 128, 4096 if dtype == torch.bfloat16 else 256
+                res0 = torch.randn(n_rows, hidden, device="cuda", dtype=dtype)
+                x0 = torch.randn(n_rows, hidden, device="cuda", dtype=dtype)
+                gate0 = torch.randn(hidden, device="cuda", dtype=dtype) * 0.3
+                pw0 = torch.randn(hidden, device="cuda", dtype=dtype) * 0.2
+                gr0 = torch.randn_like(res0)
+                gn0 = torch.randn_like(res0)
+
+                r_ref = res0.double().requires_grad_(req_res)
+                x_ref = x0.double().requires_grad_(True)
+                g_ref = gate0.double().requires_grad_(trained_params)
+                p_ref = pw0.double().requires_grad_(trained_params)
+                w_ref = g_ref / 1.0
+                beta_ref = torch.sigmoid(w_ref)
+                alpha_ref = torch.sqrt(torch.clamp(torch.sigmoid(-w_ref) * (1.0 + beta_ref), min=1e-6))
+                nx_ref = x_ref * torch.rsqrt(x_ref.pow(2).mean(-1, keepdim=True) + 1e-8)
+                res_out_ref = alpha_ref * r_ref + beta_ref * nx_ref
+                norm_out_ref = (
+                    res_out_ref * torch.rsqrt(res_out_ref.pow(2).mean(-1, keepdim=True) + 1e-5) * (1.0 + p_ref)
+                )
+                torch.autograd.backward((res_out_ref, norm_out_ref), (gr0.double(), gn0.double()))
+
+                r_s = res0.clone().requires_grad_(req_res)
+                x_s = x0.clone().requires_grad_(True)
+                g_s = gate0.clone().requires_grad_(trained_params)
+                p_s = pw0.clone().requires_grad_(trained_params)
+                res_out_s = rms_norm_residual_gate(r_s, x_s, g_s, 1.0, 1e-6, 1e-8)
+                norm_out_s = (
+                    res_out_s.float()
+                    * torch.rsqrt(res_out_s.float().pow(2).mean(-1, keepdim=True) + 1e-5)
+                    * (1.0 + p_s).float()
+                ).to(dtype)
+                torch.autograd.backward((res_out_s, norm_out_s), (gr0, gn0))
+
+                r_f = res0.clone().requires_grad_(req_res)
+                x_f = x0.clone().requires_grad_(True)
+                g_f = gate0.clone().requires_grad_(trained_params)
+                p_f = pw0.clone().requires_grad_(trained_params)
+                res_out_f, norm_out_f = rms_norm_residual_gate_centered_norm(r_f, x_f, g_f, p_f, 1.0, 1e-6, 1e-8, 1e-5)
+                torch.autograd.backward((res_out_f, norm_out_f), (gr0, gn0))
+
+                _assert_within_stock(
+                    "fused3 res_out", res_out_f.detach(), res_out_s.detach(), res_out_ref.detach(), dtype
+                )
+                _assert_within_stock(
+                    "fused3 norm_out", norm_out_f.detach(), norm_out_s.detach(), norm_out_ref.detach(), dtype
+                )
+                _assert_within_stock("fused3 dx", x_f.grad, x_s.grad, x_ref.grad, dtype)
+                if req_res:
+                    _assert_within_stock("fused3 dres", r_f.grad, r_s.grad, r_ref.grad, dtype)
+                if trained_params:
+                    _assert_within_stock("fused3 dgate", g_f.grad, g_s.grad, g_ref.grad, dtype)
+                    _assert_within_stock("fused3 dpw", p_f.grad, p_s.grad, p_ref.grad, dtype)
+
+    # Sparse Triton replay_frozen_sigmoid_router backward vs FP32 reference (including duplicate expert indices).
+    torch.manual_seed(67)
+    n_rows, hidden, n_experts, top_k = 128, 8192, 256, 8
+    flat0 = torch.randn(n_rows, hidden, device="cuda", dtype=torch.bfloat16)
+    w_fp32 = torch.randn(n_experts, hidden, device="cuda", dtype=torch.float32) * 0.05
+    w_cat3 = split3_bf16_weight(w_fp32)
+    topk_idx = torch.randint(0, n_experts, (n_rows, top_k), device="cuda", dtype=torch.long)
+    topk_idx[0, 1] = topk_idx[0, 0]  # duplicate index exercises scatter_add equivalence
+    mult, rsf, eps = 0.25, 2.5, 1e-6
+    g_tw = torch.randn(n_rows, top_k, device="cuda", dtype=torch.float32)
+
+    flat_ref = flat0.clone().requires_grad_(True)
+    logits_ref = F.linear(flat_ref.float(), w_fp32) * mult
+    scores_all = torch.sigmoid(logits_ref)
+    raw_topk_ref = scores_all.gather(1, topk_idx)
+    tw_ref = (raw_topk_ref / (raw_topk_ref.sum(dim=-1, keepdim=True) + eps)) * rsf
+    tw_ref.backward(g_tw)
+
+    flat_tri = flat0.clone().requires_grad_(True)
+    tw_tri = replay_frozen_sigmoid_router(flat_tri, w_cat3, topk_idx, raw_topk_ref.detach(), mult, rsf, eps)
+    tw_tri.backward(g_tw)
+    assert fro_rel_err(tw_tri.detach(), tw_ref.detach()) < 1e-6
+    assert fro_rel_err(flat_tri.grad, flat_ref.grad) < 2e-3
+
 
 def _check_split3_router_and_replay():
     """Exact 3-split BF16 Tensor-Core FP32 router matches FP32 SGEMM with zero top-8 flips and exact backward, and
@@ -735,8 +840,8 @@ def _check_pinned_lazy_safetensors_loader():
     shards, ``EXPERT_SHARD`` slicing, and tensors larger than one 32 MiB pinned chunk."""
     torch.manual_seed(59)
     with tempfile.TemporaryDirectory() as tmpdir:
-        # 20M bf16 elements = 40 MiB (> 32 MiB pinned chunk) to exercise multi-chunk double buffering.
-        big_bf16 = torch.randn(4096, 5120, dtype=torch.bfloat16)
+        # 36M bf16 elements = 72 MiB (> 64 MiB quad-buffered pinned chunk) to exercise multi-threaded staging.
+        big_bf16 = torch.randn(4096, 9216, dtype=torch.bfloat16)
         experts_bf16 = torch.randn(8, 64, 128, dtype=torch.bfloat16)
         router_fp32 = torch.randn(8, 128, dtype=torch.float32)
         save_file({"big": big_bf16, "router": router_fp32}, os.path.join(tmpdir, "shard_a.safetensors"))
@@ -745,7 +850,7 @@ def _check_pinned_lazy_safetensors_loader():
         class _Shell(torch.nn.Module):
             def __init__(self):
                 super().__init__()
-                self.big = torch.nn.Parameter(torch.empty((4096, 5120), device="meta", dtype=torch.bfloat16))
+                self.big = torch.nn.Parameter(torch.empty((4096, 9216), device="meta", dtype=torch.bfloat16))
                 self.experts = torch.nn.Parameter(torch.empty((8, 64, 128), device="meta", dtype=torch.bfloat16))
                 self.router = torch.nn.Parameter(torch.empty((8, 128), device="meta", dtype=torch.float32))
 
@@ -795,6 +900,9 @@ def run(ctx) -> dict:
     record_check(checks, "fused_decoder_and_attention_kernels", _check_fused_decoder_and_attention_kernels)
     record_check(checks, "fused_attention_lora_and_bthd_flash", _check_fused_attention_lora_and_bthd_flash)
     record_check(checks, "fused_post_expert_unpermute", _check_fused_post_expert_unpermute)
+    record_check(
+        checks, "fused_attn_res_pre_ffn_and_replay_router_bwd", _check_fused_attn_res_pre_ffn_and_replay_router_bwd
+    )
     record_check(checks, "split3_router_and_replay", _check_split3_router_and_replay)
     record_check(checks, "route_sort_replay_and_chunked_moe", _check_route_sort_replay_and_chunked_moe)
     record_check(checks, "pinned_lazy_safetensors_loader", _check_pinned_lazy_safetensors_loader)
