@@ -6,10 +6,12 @@ import warnings
 from collections.abc import Callable, Sequence
 from typing import Any, NamedTuple
 
+import numpy as np
 import torch
 from transformers import PreTrainedTokenizerBase
 
 from halo.data.chat_render import render_tool_round_probe
+from halo.data.preprocessed.bpe_encoder import build_chat_labels_array
 from halo.data.turn_markers import (
     TEXT_PROBE_CONVERSATIONS,
     reject_missing_response_marker,
@@ -34,6 +36,7 @@ SELF_DISTILL_SPAN_POLICY: dict[str, bool] = {
     "bound_by_next_start": False,
     "eos_fallback_to_end": True,
 }
+_KNOWN_SPAN_POLICY_KEYS = frozenset(PADDED_SPAN_POLICY)
 # Two answers to one probed tool round: their renders part where the answer starts.
 _PROBE_ANSWERS = ("Sunny today.", "Rain later.")
 
@@ -300,6 +303,9 @@ def resolve_spans_or_warn(
     return response_starts, eos_ends
 
 
+_DEFAULT_RESOLVE_SPANS_OR_WARN = resolve_spans_or_warn
+
+
 def build_span_labels(values, input_ids, spans: tuple[list[int], list[int]] | None, *, restore_end: bool = False):
     """``values`` inside each span, the ignore index elsewhere (everywhere when ``spans`` is ``None``). ``values`` is
     ``input_ids`` when every span token trains, or labels already masked when those must stay masked; ``restore_end``
@@ -342,25 +348,90 @@ def mask_batch_to_completion_spans(
     fallback, which would train pad on padded rows). ``attention_mask`` confines the search to real tokens, so the
     self-distill fallback cannot run into padding. ``extra_ignore_token_ids`` (image tokens) are masked after the
     refill, which would restore them."""
-    for i in range(batch["labels"].shape[0]):
-        input_ids = batch["input_ids"][i]
-        lo, hi = _real_token_bounds(input_ids, None if attention_mask is None else attention_mask[i])
-        new_labels = torch.full_like(batch["labels"][i], LABEL_IGNORE_INDEX)
-        if lo < hi:
-            real_ids = input_ids[lo:hi]
-            spans = resolve_spans_or_warn(
-                real_ids.tolist(),
-                response_token_ids,
-                eos_token_ids,
-                train_on_last_assistant_only=train_on_last_assistant_only,
-                span_policy=span_policy,
-                response_prompt_template=response_prompt_template,
-                tokenizer=tokenizer,
-                row_label=f"example {i}",
-                span_bounds=span_bounds,
-            )
-            new_labels[lo:hi] = build_span_labels(real_ids, real_ids, spans)
-        batch["labels"][i] = new_labels
+    n_rows = batch["labels"].shape[0]
+    used_c99 = False
+    if (
+        resolve_spans_or_warn is _DEFAULT_RESOLVE_SPANS_OR_WARN
+        and not train_on_last_assistant_only
+        and set(span_policy.keys()) <= _KNOWN_SPAN_POLICY_KEYS
+        and span_policy.get("bound_by_next_start", False)
+        and response_token_ids
+        and n_rows > 0
+        and batch["input_ids"].device.type == "cpu"
+        and batch["labels"].device.type == "cpu"
+    ):
+        bounds = [
+            _real_token_bounds(batch["input_ids"][i], None if attention_mask is None else attention_mask[i])
+            for i in range(n_rows)
+        ]
+        non_empty = [(i, lo, hi) for i, (lo, hi) in enumerate(bounds) if lo < hi]
+        if non_empty:
+            slices = [batch["input_ids"][i, lo:hi].numpy() for i, lo, hi in non_empty]
+            total_real = sum(s.size for s in slices)
+            if total_real <= 0x7FFFFFFF and all(
+                s.size == 0 or (int(s.min()) >= 0 and int(s.max()) <= 0x7FFFFFFF) for s in slices
+            ):
+                flat_i32 = np.concatenate([s.astype(np.int32, copy=False) for s in slices])
+                offs = np.empty(len(non_empty) + 1, dtype=np.int32)
+                offs[0] = 0
+                np.cumsum([s.size for s in slices], out=offs[1:])
+                sb = span_bounds or SpanBounds()
+                inj = sb.injected_block
+                built = build_chat_labels_array(
+                    flat_i32,
+                    offs,
+                    response_token_ids=response_token_ids,
+                    eos_token_ids=eos_token_ids,
+                    include_marker=bool(span_policy.get("include_marker", True)),
+                    eos_fallback_to_end=bool(span_policy.get("eos_fallback_to_end", False)),
+                    turn_opener=sb.turn_opener,
+                    inj_opener=inj.opener if inj is not None else None,
+                    inj_head=inj.head if inj is not None else None,
+                    inj_closer=inj.closer if inj is not None else None,
+                    ignore_index=LABEL_IGNORE_INDEX,
+                    num_threads=1,
+                )
+                if built is not None:
+                    labels_i32, miss_u8 = built
+                    batch["labels"].fill_(LABEL_IGNORE_INDEX)
+                    out_dtype = batch["labels"].dtype
+                    for idx, (row_i, lo, hi) in enumerate(non_empty):
+                        s0, s1 = int(offs[idx]), int(offs[idx + 1])
+                        if miss_u8[idx]:
+                            warn_completion_span_miss(
+                                flat_i32[s0:s1].tolist(),
+                                response_prompt_template,
+                                tokenizer,
+                                matched_marker=(int(miss_u8[idx]) == 2),
+                                row_label=f"example {row_i}",
+                            )
+                        else:
+                            batch["labels"][row_i, lo:hi] = torch.from_numpy(labels_i32[s0:s1]).to(dtype=out_dtype)
+                    used_c99 = True
+        else:
+            batch["labels"].fill_(LABEL_IGNORE_INDEX)
+            used_c99 = True
+
+    if not used_c99:
+        for i in range(n_rows):
+            input_ids = batch["input_ids"][i]
+            lo, hi = _real_token_bounds(input_ids, None if attention_mask is None else attention_mask[i])
+            new_labels = torch.full_like(batch["labels"][i], LABEL_IGNORE_INDEX)
+            if lo < hi:
+                real_ids = input_ids[lo:hi]
+                spans = resolve_spans_or_warn(
+                    real_ids.tolist(),
+                    response_token_ids,
+                    eos_token_ids,
+                    train_on_last_assistant_only=train_on_last_assistant_only,
+                    span_policy=span_policy,
+                    response_prompt_template=response_prompt_template,
+                    tokenizer=tokenizer,
+                    row_label=f"example {i}",
+                    span_bounds=span_bounds,
+                )
+                new_labels[lo:hi] = build_span_labels(real_ids, real_ids, spans)
+            batch["labels"][i] = new_labels
 
     for token_id in extra_ignore_token_ids:
         batch["labels"][batch["labels"] == token_id] = LABEL_IGNORE_INDEX

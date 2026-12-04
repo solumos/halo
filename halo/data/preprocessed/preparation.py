@@ -9,6 +9,7 @@ from typing import Any
 
 import pyarrow as pa
 from datasets import Dataset, DatasetDict
+from datasets.fingerprint import generate_fingerprint
 from datasets.splits import SplitDict, SplitInfo
 
 from halo.data.chat_render import resolve_final_turn_closers
@@ -54,14 +55,14 @@ def _is_simple_feature_dict(feat: Any) -> bool:
     ftype = feat.get("_type")
     if ftype == "Value":
         return True
-    if ftype in ("Sequence", "List"):
+    if ftype in ("Sequence", "List", "LargeList"):
         return _is_simple_feature_dict(feat.get("feature"))
     return False
 
 
 def _extract_fast_ipc_table(dataset: Dataset) -> pa.Table | None:
     """Return the backing ``pa.Table`` when ``dataset`` can be written directly as Arrow IPC streams, else ``None``."""
-    if not isinstance(dataset, Dataset) or not dataset._fingerprint:
+    if not isinstance(dataset, Dataset):
         return None
     if dataset._format_type is not None or dataset._format_columns is not None or dataset._format_kwargs:
         return None
@@ -69,13 +70,12 @@ def _extract_fast_ipc_table(dataset: Dataset) -> pa.Table | None:
         return None
     table = getattr(dataset.data, "table", None)
     if not isinstance(table, pa.Table):
-        sub_tables = getattr(dataset.data, "tables", None)
-        if not sub_tables:
+        schema = getattr(dataset.data, "schema", None)
+        num_cols = getattr(dataset.data, "num_columns", None)
+        if isinstance(schema, pa.Schema) and isinstance(num_cols, int) and hasattr(dataset.data, "column"):
+            table = pa.Table.from_arrays([dataset.data.column(i) for i in range(num_cols)], schema=schema)
+        else:
             return None
-        pa_parts = [getattr(part, "table", None) for part in sub_tables]
-        if not all(isinstance(part, pa.Table) for part in pa_parts):
-            return None
-        table = pa.concat_tables(pa_parts)
     if not all(_is_simple_arrow_type(field.type) for field in table.schema):
         return None
     if not all(_is_simple_feature_dict(f) for f in dataset.info.features.to_dict().values()):
@@ -149,7 +149,7 @@ def _write_arrow_ipc_split(
 
     state = {
         "_data_files": [{"filename": name} for name in filenames],
-        "_fingerprint": fingerprint or dataset._fingerprint,
+        "_fingerprint": fingerprint or dataset._fingerprint or generate_fingerprint(dataset),
         "_format_columns": dataset._format_columns,
         "_format_kwargs": dataset._format_kwargs,
         "_format_type": dataset._format_type,

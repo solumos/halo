@@ -2,11 +2,13 @@
 padding-free batches for a varlen flash kernel. TRL forces ``padding_free`` for "bfd" and rejects custom collators, so
 these run with ``padding_free=False`` and ``skip_prepare_dataset``."""
 
+import threading
 import warnings
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
+import numpy as np
 import torch
 from transformers import DataCollatorForLanguageModeling, PreTrainedTokenizerBase
 from transformers.data.data_collator import DefaultDataCollator
@@ -14,11 +16,14 @@ from transformers.data.data_collator import DefaultDataCollator
 from halo.data.collators.padded import collate_preserving_precomputed_labels
 from halo.data.completion_spans import (
     PACKED_SPAN_POLICY,
+    SpanBounds,
     build_span_labels,
     mask_batch_to_completion_spans,
     resolve_span_bounds,
     resolve_spans_or_warn,
+    warn_completion_span_miss,
 )
+from halo.data.preprocessed.bpe_encoder import build_chat_labels_array
 from halo.data.turn_markers import (
     reject_missing_response_marker,
     resolve_eos_token_ids,
@@ -35,6 +40,73 @@ from halo.models.segment_markers import (
 
 # Every position-0 reset is a varlen segment the FA4 backward pays for; a ramped pad tail bounds their count.
 PAD_TAIL_SEGMENT_CHUNK = 256
+_FAST_PACKED_KEYS = frozenset({"input_ids", "labels", "seq_lengths"})
+
+_shared_arange: torch.Tensor | None = None
+_shared_arange_lock = threading.Lock()
+
+
+def _get_shared_arange(length: int) -> torch.Tensor:
+    """Return a read-only ``int64`` view ``0..length-1`` without allocating a new tensor per document."""
+    global _shared_arange
+    buf = _shared_arange
+    if buf is None or buf.numel() < length:
+        with _shared_arange_lock:
+            buf = _shared_arange
+            if buf is None or buf.numel() < length:
+                buf = torch.arange(max(length, 65536), dtype=torch.long)
+                _shared_arange = buf
+    return buf[:length]
+
+
+def _mask_flat_documents_c99(
+    input_ids_1d: torch.Tensor,
+    doc_offs: np.ndarray,
+    *,
+    response_token_ids: list[int],
+    eos_token_ids: frozenset[int],
+    span_bounds: SpanBounds | None,
+    response_prompt_template: str | list[int],
+    tokenizer: PreTrainedTokenizerBase,
+    row_label: str,
+) -> torch.Tensor | None:
+    """Mask all packed/flattened documents in one C99 call under ``PACKED_SPAN_POLICY``, else ``None``."""
+    ids_np = input_ids_1d.numpy()
+    if ids_np.size > 0 and (int(ids_np.min()) < 0 or int(ids_np.max()) > 0x7FFFFFFF):
+        return None
+    ids_i32 = ids_np.astype(np.int32, copy=False)
+    sb = span_bounds or SpanBounds()
+    inj = sb.injected_block
+    built = build_chat_labels_array(
+        ids_i32,
+        doc_offs,
+        response_token_ids=response_token_ids,
+        eos_token_ids=eos_token_ids,
+        include_marker=True,
+        eos_fallback_to_end=True,
+        turn_opener=sb.turn_opener,
+        inj_opener=inj.opener if inj is not None else None,
+        inj_head=inj.head if inj is not None else None,
+        inj_closer=inj.closer if inj is not None else None,
+        ignore_index=LABEL_IGNORE_INDEX,
+        num_threads=1,
+    )
+    if built is None:
+        return None
+    labels_i32, miss_u8 = built
+    # Preserve document-boundary masking at position 0 of each document (matches position_ids == 0 masking).
+    if len(doc_offs) > 1:
+        labels_i32[doc_offs[:-1]] = LABEL_IGNORE_INDEX
+    for miss_idx in np.flatnonzero(miss_u8).tolist():
+        s0, s1 = int(doc_offs[miss_idx]), int(doc_offs[miss_idx + 1])
+        warn_completion_span_miss(
+            ids_i32[s0:s1].tolist(),
+            response_prompt_template,
+            tokenizer,
+            matched_marker=(int(miss_u8[miss_idx]) == 2),
+            row_label=row_label,
+        )
+    return torch.from_numpy(labels_i32.astype(np.int64, copy=False))
 
 
 def pad_tail_positions(n: int, dtype: torch.dtype = torch.long) -> torch.Tensor:
@@ -134,6 +206,11 @@ class DataCollatorWithPacking(DataCollatorForLanguageModeling):
                 stacklevel=2,
             )
 
+        if has_packing:
+            fast_batch = self._try_collate_packed_flat(examples)
+            if fast_batch is not None:
+                return fast_batch
+
         # Popped before the parent tensorizes, one entry per example so the zip below stays row-aligned.
         seq_lengths_list = []
         if has_packing:
@@ -183,6 +260,102 @@ class DataCollatorWithPacking(DataCollatorForLanguageModeling):
 
     def _mask_packed_labels(self, batch: dict[str, Any], examples: list[dict[str, Any]]) -> dict[str, Any]:
         """Per-row label hook on the ``[B, L]`` batch before flattening; subclasses mask completions here."""
+        return batch
+
+    def _try_collate_packed_flat(self, examples: list[Any]) -> dict[str, Any] | None:
+        """Direct single-pass flat collation bypassing HF ``tokenizer.pad()`` and redundant ``[B, L]`` copies."""
+        if not self.flatten_to_single_row or self.mlm or self.pad_to_multiple_of is not None or not examples:
+            return None
+        is_completion = type(self) is DataCollatorForCompletionOnlyLMWithPacking
+        if type(self) is not DataCollatorWithPacking and not is_completion:
+            return None
+
+        first = examples[0]
+        if not isinstance(first, dict) or "input_ids" not in first:
+            return None
+        has_precomputed = "labels" in first
+        if is_completion and (has_precomputed or self.train_on_last_assistant_only or not self.response_token_ids):
+            return None
+
+        row_lengths: list[int] = []
+        all_doc_lens: list[int] = []
+        for ex in examples:
+            if not isinstance(ex, dict) or not (set(ex.keys()) <= _FAST_PACKED_KEYS):
+                return None
+            if ("labels" in ex) != has_precomputed or "input_ids" not in ex:
+                return None
+            seq_lens = ex.get("seq_lengths")
+            if not isinstance(seq_lens, list) or not seq_lens:
+                return None
+            rlen = 0
+            for doc_len in seq_lens:
+                if isinstance(doc_len, bool) or not isinstance(doc_len, int) or doc_len <= 0:
+                    return None
+                rlen += doc_len
+                all_doc_lens.append(doc_len)
+            if len(ex["input_ids"]) < rlen or (has_precomputed and len(ex["labels"]) < rlen):
+                return None
+            row_lengths.append(rlen)
+
+        total = sum(row_lengths)
+        if total <= 0 or total > 0x7FFFFFFF:
+            return None
+
+        input_ids = torch.empty((1, total), dtype=torch.long)
+        position_ids = torch.empty((1, total), dtype=torch.long)
+        ids_1d = input_ids[0]
+        pos_1d = position_ids[0]
+
+        cursor = 0
+        for ex, rlen in zip(examples, row_lengths, strict=True):
+            row_t = torch.as_tensor(ex["input_ids"], dtype=torch.long)
+            ids_1d[cursor : cursor + rlen] = row_t[:rlen]
+            cursor += rlen
+
+        doc_offs = np.empty(len(all_doc_lens) + 1, dtype=np.int32)
+        doc_offs[0] = 0
+        doc_cursor = 0
+        for idx, doc_len in enumerate(all_doc_lens):
+            pos_1d[doc_cursor : doc_cursor + doc_len] = _get_shared_arange(doc_len)
+            doc_cursor += doc_len
+            doc_offs[idx + 1] = doc_cursor
+
+        if is_completion:
+            masked_1d = _mask_flat_documents_c99(
+                ids_1d,
+                doc_offs,
+                response_token_ids=self.response_token_ids,
+                eos_token_ids=self.eos_token_ids,
+                span_bounds=self.span_bounds,
+                response_prompt_template=self.response_prompt_template,
+                tokenizer=self.tokenizer,
+                row_label="packed document",
+            )
+            if masked_1d is None:
+                return None
+            labels = masked_1d.unsqueeze(0)
+        else:
+            labels = torch.empty((1, total), dtype=torch.long)
+            lbl_1d = labels[0]
+            if has_precomputed:
+                cursor = 0
+                for ex, rlen in zip(examples, row_lengths, strict=True):
+                    lbl_t = torch.as_tensor(ex["labels"], dtype=torch.long)
+                    lbl_1d[cursor : cursor + rlen] = lbl_t[:rlen]
+                    cursor += rlen
+            else:
+                lbl_1d.copy_(ids_1d)
+                pad_id = self.tokenizer.pad_token_id
+                if pad_id is not None and pad_id != self.tokenizer.eos_token_id:
+                    lbl_1d[lbl_1d == pad_id] = LABEL_IGNORE_INDEX
+            lbl_1d[torch.from_numpy(doc_offs[:-1].astype(np.int64))] = LABEL_IGNORE_INDEX
+
+        batch: dict[str, Any] = {"input_ids": input_ids, "labels": labels, "position_ids": position_ids}
+        varlen = self.emit_varlen_always or (self.emit_varlen_on_flash_restart and positions_restart(position_ids))
+        markers = SegmentMarkers(seq_idx=self.return_seq_idx, cu_seq_lens=varlen)
+        batch.update(segment_marker_kwargs(position_ids, markers))
+        if self.emit_varlen_one_document:
+            batch.update(single_row_varlen_kwargs(batch))
         return batch
 
 
@@ -285,6 +458,76 @@ class DataCollatorWithFlattening(DefaultDataCollator):
 
     def __call__(self, features: list[dict[str, Any]]) -> dict[str, Any]:
         is_labels_provided = "labels" in features[0]
+
+        is_base = type(self) is DataCollatorWithFlattening
+        is_completion = type(self) is DataCollatorWithFlatteningAndCompletionMask
+        if is_base or is_completion:
+            lens = [len(sample["input_ids"]) for sample in features]
+            total = sum(lens)
+            labels_ok = (not is_labels_provided) or all(
+                "labels" in sample and len(sample["labels"]) == doc_len
+                for sample, doc_len in zip(features, lens, strict=True)
+            )
+            if (
+                0 < total <= 0x7FFFFFFF
+                and all(doc_len > 0 for doc_len in lens)
+                and (
+                    (is_base and labels_ok)
+                    or (
+                        is_completion
+                        and not is_labels_provided
+                        and not self.train_on_last_assistant_only
+                        and bool(self.response_token_ids)
+                    )
+                )
+            ):
+                input_ids = torch.empty((1, total), dtype=torch.long)
+                position_ids = torch.empty((1, total), dtype=torch.long)
+                ids_1d = input_ids[0]
+                pos_1d = position_ids[0]
+                doc_offs = np.empty(len(lens) + 1, dtype=np.int32)
+                doc_offs[0] = 0
+                cursor = 0
+                for idx, (sample, doc_len) in enumerate(zip(features, lens, strict=True)):
+                    ids_1d[cursor : cursor + doc_len] = torch.as_tensor(sample["input_ids"], dtype=torch.long)
+                    pos_1d[cursor : cursor + doc_len] = _get_shared_arange(doc_len)
+                    cursor += doc_len
+                    doc_offs[idx + 1] = cursor
+
+                labels_t: torch.Tensor | None
+                if is_completion:
+                    masked_1d = _mask_flat_documents_c99(
+                        ids_1d,
+                        doc_offs,
+                        response_token_ids=self.response_token_ids,
+                        eos_token_ids=self.eos_token_ids,
+                        span_bounds=self.span_bounds,
+                        response_prompt_template=self.response_prompt_template,
+                        tokenizer=self.tokenizer,
+                        row_label="flattened sample",
+                    )
+                    labels_t = masked_1d.unsqueeze(0) if masked_1d is not None else None
+                else:
+                    labels_t = torch.empty((1, total), dtype=torch.long)
+                    lbl_1d = labels_t[0]
+                    if is_labels_provided:
+                        cursor = 0
+                        for sample, doc_len in zip(features, lens, strict=True):
+                            lbl_1d[cursor : cursor + doc_len] = torch.as_tensor(sample["labels"], dtype=torch.long)
+                            cursor += doc_len
+                    else:
+                        lbl_1d.copy_(ids_1d)
+                    lbl_1d[torch.from_numpy(doc_offs[:-1].astype(np.int64))] = LABEL_IGNORE_INDEX
+
+                if labels_t is not None:
+                    batch: dict[str, Any] = {
+                        "input_ids": input_ids,
+                        "labels": labels_t,
+                        "position_ids": position_ids,
+                    }
+                    markers = SegmentMarkers(seq_idx=self.return_seq_idx, cu_seq_lens=True)
+                    batch.update(segment_marker_kwargs(position_ids, markers))
+                    return batch
 
         batch = {"input_ids": [], "labels": [], "position_ids": []}
 

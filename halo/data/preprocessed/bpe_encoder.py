@@ -1639,6 +1639,13 @@ def build_chat_labels_array(
     out_miss = np.zeros(max(0, num_rows), dtype=np.uint8)
     if num_rows <= 0:
         return out_labels, out_miss
+    if any(not (0 <= int(t) <= 0x7FFFFFFF) for t in response_token_ids):
+        return None
+    if any(not (0 <= int(t) <= 0x7FFFFFFF) for t in eos_token_ids):
+        return None
+    for opt_id in (turn_opener, inj_opener, inj_head, inj_closer):
+        if opt_id is not None and not (0 <= int(opt_id) <= 0x7FFFFFFF):
+            return None
     resp_arr = np.ascontiguousarray(response_token_ids, dtype=np.int32)
     eos_arr = np.ascontiguousarray(sorted(eos_token_ids), dtype=np.int32)
     c_i32_p = ctypes.POINTER(ctypes.c_int32)

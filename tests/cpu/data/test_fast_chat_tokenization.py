@@ -287,8 +287,8 @@ def test_fast_chat_tools_field_empty_rows_and_worker_exception_preservation(monk
         btok_p.backend_tokenizer.no_truncation()
 
     # 4. COW-fork worker ValueError (image part in row > 512) propagates as ValueError, not RuntimeError.
-    bad_convs = [[{"role": "user", "content": f"ok {i}"}] for i in range(540)]
-    bad_convs[400] = [{"role": "user", "content": [{"type": "image", "image": "x.png"}]}]
+    bad_convs = [[{"role": "user", "content": [{"type": "text", "text": f"ok {i}"}]}] for i in range(540)]
+    bad_convs[400] = [{"role": "user", "content": [{"type": "image", "text": "x.png"}]}]
     ds_bad = Dataset.from_dict({"messages": bad_convs})
     cfg_bad = PreprocessingConfig(
         model_name_or_path="dummy/chat-bad",
