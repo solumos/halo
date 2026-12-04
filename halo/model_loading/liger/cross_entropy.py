@@ -310,6 +310,7 @@ def _scatter_valid_grad_kernel(
     src_dx_stride,
     orig_row_ptr,
     n_valid_ptr,
+    scale_ptr,
     dst_grad_ptr,
     dst_grad_stride,
     hidden_size,
@@ -319,13 +320,15 @@ def _scatter_valid_grad_kernel(
     if row >= tl.load(n_valid_ptr).to(tl.int64):
         return
     dst = tl.load(orig_row_ptr + row).to(tl.int64)
+    scale = tl.load(scale_ptr).to(tl.float32)
     dst_dtype = dst_grad_ptr.dtype.element_ty
     src_base = src_dx_ptr + row * src_dx_stride
     dst_base = dst_grad_ptr + dst * dst_grad_stride
     for start in range(0, hidden_size, BLOCK_H):
         cols = start + tl.arange(0, BLOCK_H)
         mask = cols < hidden_size
-        tl.store(dst_base + cols, tl.load(src_base + cols, mask=mask).to(dst_dtype), mask=mask)
+        val = tl.load(src_base + cols, mask=mask, other=0.0).to(tl.float32) * scale
+        tl.store(dst_base + cols, val.to(dst_dtype), mask=mask)
 
 
 @triton.jit
@@ -363,18 +366,19 @@ def _softcap_scale_ce_kernel(
     row_ptr = X_ptr + row * X_stride
     x_dtype = X_ptr.dtype.element_ty
     y = tl.load(Y_ptr + row * Y_stride).to(tl.int64)
-    if y == ignore_index:
-        tl.store(loss_ptr + row * loss_stride, 0.0)
-        if RETURN_TOKEN_ACCURACY:
-            tl.store(token_accuracy_ptr + row * token_accuracy_stride, 0.0)
-        if RETURN_PREDICTED_TOKENS:
-            tl.store(predicted_tokens_ptr + row * predicted_tokens_stride, -1)
-        if HAS_GRADIENTS:
-            zeros = tl.zeros((BLOCK_SIZE,), dtype=x_dtype)
-            for start in range(0, n_cols, BLOCK_SIZE):
-                cols = start + tl.arange(0, BLOCK_SIZE)
-                tl.store(row_ptr + cols, zeros, mask=cols < n_cols)
-        return
+    if not USE_VALID_LIMIT:  # noqa: SIM102
+        if y == ignore_index:
+            tl.store(loss_ptr + row * loss_stride, 0.0)
+            if RETURN_TOKEN_ACCURACY:
+                tl.store(token_accuracy_ptr + row * token_accuracy_stride, 0.0)
+            if RETURN_PREDICTED_TOKENS:
+                tl.store(predicted_tokens_ptr + row * predicted_tokens_stride, -1)
+            if HAS_GRADIENTS:
+                zeros = tl.zeros((BLOCK_SIZE,), dtype=x_dtype)
+                for start in range(0, n_cols, BLOCK_SIZE):
+                    cols = start + tl.arange(0, BLOCK_SIZE)
+                    tl.store(row_ptr + cols, zeros, mask=cols < n_cols)
+            return
 
     x_y = tl.load(row_ptr + y).to(tl.float32)
     x_y_eff = softcap * _libdevice_tanh(x_y * inv_softcap) if HAS_SOFTCAP else x_y * logit_scale
@@ -491,7 +495,6 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
         bias_needs_grad = bias is not None and bias.requires_grad
         needs_any_grad = input_requires_grad or weight_needs_grad or bias_needs_grad
 
-        grad_input = torch.empty_like(hidden) if input_requires_grad else None
         grad_weight = (
             torch.empty_like(weight, dtype=accum_dtype or weight.dtype, device=device)
             if (weight_needs_grad and needs_any_grad)
@@ -548,6 +551,7 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
             and vocab_size % 8 == 0
             and hidden_size % 8 == 0
         )
+        grad_input = torch.empty_like(hidden) if (input_requires_grad and not compact_ignored) else None
         use_mm_out = (not compact_ignored) and _supports_mm_out(h_mm, w_mm)
         logits_storage = (
             torch.empty((chunk_size, vocab_size), dtype=h_mm.dtype, device=device)
@@ -596,8 +600,6 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
                 BLOCK_H=row_block_h,
                 num_warps=row_num_warps,
             )
-            if grad_input is not None:
-                grad_input.zero_()
 
         for start_idx in range(0, n_rows, chunk_size):
             end_idx = min(start_idx + chunk_size, n_rows)
@@ -690,18 +692,10 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
 
             if input_requires_grad:
                 if compact_ignored:
+                    # Reuse compact_h[start:end] (dead once logits_chunk is computed since grad_weight is None) to hold
+                    # compact dx, cutting peak forward VRAM by N*H*2 bytes and deferring scaled scatter to backward.
                     dx_chunk = F.grouped_mm(logits_chunk, w_mm_3d, offs=chunk_valid)
-                    _scatter_valid_grad_kernel[(chunk_len,)](
-                        dx_chunk,
-                        dx_chunk.stride(0),
-                        orig_rows[start_idx:end_idx],
-                        chunk_valid,
-                        grad_input,
-                        grad_input.stride(0),
-                        hidden_size,
-                        BLOCK_H=row_block_h,
-                        num_warps=row_num_warps,
-                    )
+                    compact_h[start_idx:end_idx].copy_(dx_chunk)
                     del dx_chunk
                 elif use_mm_out and logits_chunk.dtype == grad_input.dtype:
                     torch.mm(logits_chunk, w_mm, out=grad_input[start_idx:end_idx])
@@ -754,6 +748,9 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
                 else:
                     torch.add(grad_bias, logits_chunk.sum(dim=0, dtype=grad_bias.dtype), out=grad_bias)
 
+        compact_dx = compact_h.detach() if (compact_ignored and input_requires_grad) else None
+        saved_orig_rows = orig_rows if compact_dx is not None else None
+        saved_n_valid = n_valid_t if compact_dx is not None else None
         del logits_storage, w_mm, h_mm, b_mm, compact_h, compact_t, orig_rows, w_mm_t_3d, w_mm_3d
 
         valid_count: torch.Tensor | None = None
@@ -774,25 +771,47 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
             grad_bias = grad_bias.to(bias.dtype)
 
         ctx.save_for_backward(
-            grad_input.detach() if grad_input is not None else None,
+            compact_dx if compact_dx is not None else (grad_input.detach() if grad_input is not None else None),
             grad_weight.detach() if grad_weight is not None else None,
             grad_bias.detach() if grad_bias is not None else None,
             denom,
-            target if grad_input is not None else None,
+            saved_orig_rows if compact_dx is not None else (target if grad_input is not None else None),
+            saved_n_valid,
         )
         ctx.ignore_index = ignore_index
         ctx.logit_scale = logit_scale
+        ctx.compact_ignored = compact_dx is not None
+        ctx.hidden_dtype = hidden.dtype
+        ctx.row_block_h = row_block_h
+        ctx.row_num_warps = row_num_warps
         return loss, token_accuracy, predicted_tokens
 
     @staticmethod
     @amp_custom_bwd
     def backward(ctx, grad_output: torch.Tensor, _grad_acc, _grad_pred):
-        grad_input, grad_weight, grad_bias, denom, target = ctx.saved_tensors
+        grad_input, grad_weight, grad_bias, denom, target_or_orig, n_valid_t = ctx.saved_tensors
         scale = grad_output.float() if denom is None else (grad_output.float() / denom)
         if ctx.logit_scale != 1.0:
             scale = scale * ctx.logit_scale
         if grad_input is not None:
-            _scale_rows_skip_ignored(grad_input, target, scale, ctx.ignore_index)
+            if ctx.compact_ignored:
+                n_rows, hidden_size = grad_input.shape
+                scattered = torch.zeros((n_rows, hidden_size), dtype=ctx.hidden_dtype, device=grad_input.device)
+                _scatter_valid_grad_kernel[(n_rows,)](
+                    grad_input,
+                    grad_input.stride(0),
+                    target_or_orig,
+                    n_valid_t,
+                    scale,
+                    scattered,
+                    scattered.stride(0),
+                    hidden_size,
+                    BLOCK_H=ctx.row_block_h,
+                    num_warps=ctx.row_num_warps,
+                )
+                grad_input = scattered
+            else:
+                _scale_rows_skip_ignored(grad_input, target_or_orig, scale, ctx.ignore_index)
         if grad_weight is not None:
             _scale_flat_or_2d(grad_weight, scale)
         if grad_bias is not None:
