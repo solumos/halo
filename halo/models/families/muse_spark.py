@@ -45,6 +45,16 @@ _MAX_QK_HALF_DIM = 1024
 _PATCHED_ATTR = "_halo_muse_spark_patched"
 _EXPECTED_FALLBACK = "off CUDA, empty or misshapen input"
 _warned_fallbacks: set[str] = set()
+_zero_1_cache: dict[tuple[torch.device, torch.dtype], torch.Tensor] = {}
+
+
+def _cached_zero_1(device: torch.device, dtype: torch.dtype) -> torch.Tensor:
+    key = (device, dtype)
+    z = _zero_1_cache.get(key)
+    if z is None:
+        z = torch.zeros((1, 1), device=device, dtype=dtype)
+        _zero_1_cache[key] = z
+    return z
 
 
 def _resolve_lora_dtype(x: torch.Tensor, adapter_dtype: torch.dtype) -> torch.dtype:
@@ -143,7 +153,7 @@ class _FusedAttnProjLoRA(torch.autograd.Function):
 
         dh_cat = torch.empty_like(h_all) if need_dh else None
         d_bs: list[torch.Tensor | None] = [None, None, None, None]
-        zero_1 = x_lora.new_zeros(1, 1) if any(s != 1.0 for s in scales) else None
+        zero_1 = _cached_zero_1(x_lora.device, x_lora.dtype) if any(s != 1.0 for s in scales) else None
         offset = 0
         for idx, (g_lora, b_c, h_i, r_i, scale_i) in enumerate(
             zip(grads_lora, b_weights, h_parts, ranks, scales, strict=True)
@@ -174,9 +184,9 @@ class _FusedAttnProjLoRA(torch.autograd.Function):
 
         d_x = None
         if need_x:
-            # At long context (T >= 8k), starting d_x from the bandwidth-bound LoRA GEMM (write-only) hides the d_x
-            # read inside the compute-bound base-weight addmm_ epilogues.
-            lora_first = dh_cat is not None and x_lora.shape[0] >= 8192 and compute_dtype == ctx.x_dtype
+            # At T >= 4k, starting d_x from the bandwidth-bound LoRA GEMM (write-only) hides the d_x read inside the
+            # compute-bound base-weight addmm_ epilogues.
+            lora_first = dh_cat is not None and x_lora.shape[0] >= 4096 and compute_dtype == ctx.x_dtype
             if lora_first:
                 d_x = torch.mm(dh_cat, a_cat)
             for g_i, w_i in zip(grads_2d, base_weights, strict=True):
@@ -265,7 +275,7 @@ class _FusedSingleProjLoRA(torch.autograd.Function):
         need_a = ctx.needs_input_grad[3]
         need_b = ctx.needs_input_grad[4]
 
-        zero_1 = g_lora.new_zeros(1, 1) if scale != 1.0 else None
+        zero_1 = _cached_zero_1(g_lora.device, g_lora.dtype) if scale != 1.0 else None
         dh = None
         if need_x or need_a:
             dh = torch.mm(g_lora, b_c) if scale == 1.0 else torch.addmm(zero_1, g_lora, b_c, beta=0.0, alpha=scale)
@@ -287,12 +297,16 @@ class _FusedSingleProjLoRA(torch.autograd.Function):
 
         d_x = None
         if need_x:
-            d_x = torch.mm(g_2d, w_base)
-            if dh is not None:
-                if compute_dtype == d_x.dtype:
-                    d_x.addmm_(dh, a_c)
-                else:
-                    d_x.add_(torch.mm(dh, a_c).to(d_x.dtype))
+            if dh is not None and g_2d.shape[0] >= 4096 and compute_dtype == ctx.x_dtype:
+                d_x = torch.mm(dh, a_c)
+                d_x.addmm_(g_2d, w_base)
+            else:
+                d_x = torch.mm(g_2d, w_base)
+                if dh is not None:
+                    if compute_dtype == d_x.dtype:
+                        d_x.addmm_(dh, a_c)
+                    else:
+                        d_x.add_(torch.mm(dh, a_c).to(d_x.dtype))
             d_x = d_x.view(ctx.x_shape)
 
         return d_x, None, None, d_a, d_b, None
@@ -713,6 +727,7 @@ def _attention_forward(
         self.qk_norm.eps,
         float(self.qk_scale_factor),
     )
+    del q_raw, k_raw
     value_states = v_raw.view(hidden_shape)
 
     attention_interface = modeling_muse_spark.ALL_ATTENTION_FUNCTIONS.get_interface(

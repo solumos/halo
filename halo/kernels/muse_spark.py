@@ -660,6 +660,7 @@ def _rms_norm_sigmoid_gate_fwd_kernel(
     rstd_ptr,
     n_rows,
     head_dim,
+    inv_head_dim,
     eps,
     ROWS_PER_CTA: tl.constexpr,
     SINGLE_PASS: tl.constexpr,
@@ -674,7 +675,7 @@ def _rms_norm_sigmoid_gate_fwd_kernel(
         mask = in_row[:, None] & in_col[None, :]
         ptrs = row_offs[:, None] * head_dim + cols[None, :]
         x = tl.load(x_ptr + ptrs, mask=mask, other=0.0).to(tl.float32)
-        rstd = tl.rsqrt(tl.sum(x * x, axis=1) / head_dim + eps)
+        rstd = tl.rsqrt(tl.sum(x * x, axis=1) * inv_head_dim + eps)
         tl.store(rstd_ptr + row_offs, rstd, mask=in_row)
         normed = (x * rstd[:, None]).to(out_dtype).to(tl.float32)
         g = tl.load(gate_ptr + ptrs, mask=mask, other=0.0).to(tl.float32)
@@ -690,7 +691,7 @@ def _rms_norm_sigmoid_gate_fwd_kernel(
             cols = start + tl.arange(0, BLOCK)
             x = tl.load(x_ptr + base + cols, mask=cols < head_dim, other=0.0).to(tl.float32)
             squares += x * x
-        rstd = tl.rsqrt(tl.sum(squares, axis=0) / head_dim + eps)
+        rstd = tl.rsqrt(tl.sum(squares, axis=0) * inv_head_dim + eps)
         tl.store(rstd_ptr + row, rstd)
         for start in range(0, head_dim, BLOCK):
             cols = start + tl.arange(0, BLOCK)
@@ -712,6 +713,7 @@ def _rms_norm_sigmoid_gate_bwd_kernel(
     dgate_ptr,
     n_rows,
     head_dim,
+    inv_head_dim,
     WRITE_X: tl.constexpr,
     WRITE_GATE: tl.constexpr,
     ROWS_PER_CTA: tl.constexpr,
@@ -731,14 +733,14 @@ def _rms_norm_sigmoid_gate_bwd_kernel(
         x = tl.load(x_ptr + ptrs, mask=mask, other=0.0).to(tl.float32)
         g = tl.load(gate_ptr + ptrs, mask=mask, other=0.0).to(tl.float32)
         sig = tl.sigmoid(g).to(x_dtype).to(tl.float32)
+        gs = grad * sig
         if WRITE_X:
-            gs = grad * sig
-            coeff = rstd * rstd * rstd * (tl.sum(gs * x, axis=1) / head_dim)
+            coeff = rstd * rstd * rstd * (tl.sum(gs * x, axis=1) * inv_head_dim)
             dx = gs * rstd[:, None] - x * coeff[:, None]
             tl.store(dx_ptr + ptrs, dx.to(dx_ptr.dtype.element_ty), mask=mask)
         if WRITE_GATE:
             normed = (x * rstd[:, None]).to(x_dtype).to(tl.float32)
-            dgate = grad * normed * sig * (1.0 - sig)
+            dgate = gs * normed * (1.0 - sig)
             tl.store(dgate_ptr + ptrs, dgate.to(dgate_ptr.dtype.element_ty), mask=mask)
     else:
         row = tl.program_id(0).to(tl.int64)
@@ -757,7 +759,7 @@ def _rms_norm_sigmoid_gate_bwd_kernel(
                 g = tl.load(gate_ptr + base + cols, mask=in_col, other=0.0).to(tl.float32)
                 sig = tl.sigmoid(g).to(x_dtype).to(tl.float32)
                 dot += (grad * sig) * x
-            coeff = rstd * rstd * rstd * (tl.sum(dot, axis=0) / head_dim)
+            coeff = rstd * rstd * rstd * (tl.sum(dot, axis=0) * inv_head_dim)
         for start in range(0, head_dim, BLOCK):
             cols = start + tl.arange(0, BLOCK)
             in_col = cols < head_dim
@@ -765,12 +767,13 @@ def _rms_norm_sigmoid_gate_bwd_kernel(
             x = tl.load(x_ptr + base + cols, mask=in_col, other=0.0).to(tl.float32)
             g = tl.load(gate_ptr + base + cols, mask=in_col, other=0.0).to(tl.float32)
             sig = tl.sigmoid(g).to(x_dtype).to(tl.float32)
+            gs = grad * sig
             if WRITE_X:
-                dx = (grad * sig) * rstd - x * coeff
+                dx = gs * rstd - x * coeff
                 tl.store(dx_ptr + base + cols, dx.to(dx_ptr.dtype.element_ty), mask=in_col)
             if WRITE_GATE:
                 normed = (x * rstd).to(x_dtype).to(tl.float32)
-                dgate = grad * normed * sig * (1.0 - sig)
+                dgate = gs * normed * (1.0 - sig)
                 tl.store(dgate_ptr + base + cols, dgate.to(dgate_ptr.dtype.element_ty), mask=in_col)
 
 
@@ -792,9 +795,11 @@ def _qk_rms_norm_rope_bthd_fwd_kernel(
     ctas_per_tok,
     head_dim,
     half_dim,
+    inv_head_dim,
     eps,
     q_scale,
     APPLY_ROPE: tl.constexpr,
+    COS_BROADCAST: tl.constexpr,
     H_TILE: tl.constexpr,
     HALF_BLOCK: tl.constexpr,
 ):
@@ -825,7 +830,7 @@ def _qk_rms_norm_rope_bthd_fwd_kernel(
         x2 = tl.load(k_ptr + base + half_dim + cols[None, :], mask=mask, other=0.0).to(tl.float32)
         scale = 1.0
         rstd_offs = tok * (n_q_heads + n_k_heads) + n_q_heads + h_offs
-    rstd = tl.rsqrt(tl.sum(x1 * x1 + x2 * x2, axis=1) / head_dim + eps)
+    rstd = tl.rsqrt(tl.sum(x1 * x1 + x2 * x2, axis=1) * inv_head_dim + eps)
     tl.store(rstd_ptr + rstd_offs, rstd, mask=in_h)
     y1 = (x1 * rstd[:, None]).to(out_dtype)
     y2 = (x2 * rstd[:, None]).to(out_dtype)
@@ -835,9 +840,12 @@ def _qk_rms_norm_rope_bthd_fwd_kernel(
     if APPLY_ROPE:
         y1_f = y1.to(tl.float32)
         y2_f = y2.to(tl.float32)
-        b = tok // seq_len
-        t = tok % seq_len
-        cos_base = ((b % cos_batch) * seq_len + t) * head_dim
+        if COS_BROADCAST:
+            b = tok // seq_len
+            t = tok % seq_len
+            cos_base = ((b % cos_batch) * seq_len + t) * head_dim
+        else:
+            cos_base = tok * head_dim
         c1 = tl.load(cos_ptr + cos_base + cols, mask=in_col, other=0.0).to(tl.float32)[None, :]
         c2 = tl.load(cos_ptr + cos_base + half_dim + cols, mask=in_col, other=0.0).to(tl.float32)[None, :]
         s1 = tl.load(sin_ptr + cos_base + cols, mask=in_col, other=0.0).to(tl.float32)[None, :]
@@ -875,8 +883,10 @@ def _qk_rms_norm_rope_bthd_bwd_kernel(
     ctas_per_tok,
     head_dim,
     half_dim,
+    inv_head_dim,
     q_scale,
     APPLY_ROPE: tl.constexpr,
+    COS_BROADCAST: tl.constexpr,
     WRITE_Q: tl.constexpr,
     WRITE_K: tl.constexpr,
     H_TILE: tl.constexpr,
@@ -918,9 +928,12 @@ def _qk_rms_norm_rope_bthd_bwd_kernel(
         scale = 1.0
         rstd_offs = tok * (n_q_heads + n_k_heads) + n_q_heads + h_offs
     if APPLY_ROPE:
-        b = tok // seq_len
-        t = tok % seq_len
-        cos_base = ((b % cos_batch) * seq_len + t) * head_dim
+        if COS_BROADCAST:
+            b = tok // seq_len
+            t = tok % seq_len
+            cos_base = ((b % cos_batch) * seq_len + t) * head_dim
+        else:
+            cos_base = tok * head_dim
         c1 = tl.load(cos_ptr + cos_base + cols, mask=in_col, other=0.0).to(tl.float32)[None, :]
         c2 = tl.load(cos_ptr + cos_base + half_dim + cols, mask=in_col, other=0.0).to(tl.float32)[None, :]
         s1 = tl.load(sin_ptr + cos_base + cols, mask=in_col, other=0.0).to(tl.float32)[None, :]
@@ -931,7 +944,7 @@ def _qk_rms_norm_rope_bthd_bwd_kernel(
         dy1 = g1 * scale
         dy2 = g2 * scale
     rstd = tl.load(rstd_ptr + rstd_offs, mask=in_h, other=0.0)
-    coeff = rstd * rstd * rstd * (tl.sum(dy1 * x1 + dy2 * x2, axis=1) / head_dim)
+    coeff = rstd * rstd * rstd * (tl.sum(dy1 * x1 + dy2 * x2, axis=1) * inv_head_dim)
     dx1 = (dy1 * rstd[:, None] - x1 * coeff[:, None]).to(dx_dtype)
     dx2 = (dy2 * rstd[:, None] - x2 * coeff[:, None]).to(dx_dtype)
     if is_q:
@@ -952,6 +965,7 @@ def _input_scaled_norm_unpermute_fwd_kernel(
     rstd_ptr,
     n_src,
     hidden,
+    inv_hidden,
     eps,
     TOP_K: tl.constexpr,
     BLOCK: tl.constexpr,
@@ -965,12 +979,12 @@ def _input_scaled_norm_unpermute_fwd_kernel(
     y_dtype = y_raw_ptr.dtype.element_ty
     scale = _load_centered_scale(weight_ptr, cols, mask)
     acc = tl.zeros((BLOCK,), dtype=tl.float32)
-    for k in tl.static_range(TOP_K):
+    for k in range(TOP_K):
         src_row = tl.load(inv_map_ptr + row * TOP_K + k).to(tl.int64)
         if src_row < n_src:
             y = tl.load(y_raw_ptr + src_row * hidden + cols, mask=mask, other=0.0).to(tl.float32)
             z = (y * scale).to(y_dtype).to(tl.float32)
-            rstd = tl.rsqrt(tl.sum(z * z, axis=0) / hidden + eps)
+            rstd = tl.rsqrt(tl.sum(z * z, axis=0) * inv_hidden + eps)
             tl.store(rstd_ptr + src_row, rstd)
             normed = (z * rstd).to(y_dtype).to(tl.float32)
             w = tl.load(weight_sw_ptr + src_row).to(tl.float32)
@@ -978,7 +992,7 @@ def _input_scaled_norm_unpermute_fwd_kernel(
     tl.store(out_ptr + row * hidden + cols, acc.to(out_dtype), mask=mask)
 
 
-@triton.jit(do_not_specialize=["n_src", "grad_out_stride"])
+@triton.jit(do_not_specialize=["n_src"])
 def _input_scaled_norm_unpermute_inv_bwd_kernel(
     grad_out_ptr,
     y_raw_ptr,
@@ -1006,7 +1020,7 @@ def _input_scaled_norm_unpermute_inv_bwd_kernel(
     y_dtype = y_raw_ptr.dtype.element_ty
     grad = tl.load(grad_out_ptr + row * grad_out_stride + cols, mask=mask, other=0.0).to(tl.float32)
     scale = _load_centered_scale(weight_ptr, cols, mask)
-    for k in tl.static_range(TOP_K):
+    for k in range(TOP_K):
         src_row = tl.load(inv_map_ptr + row * TOP_K + k).to(tl.int64)
         if src_row < n_src:
             y = tl.load(y_raw_ptr + src_row * hidden + cols, mask=mask, other=0.0).to(tl.float32)
@@ -1023,7 +1037,7 @@ def _input_scaled_norm_unpermute_inv_bwd_kernel(
                 tl.store(dy_raw_ptr + src_row * hidden + cols, (dz * scale).to(dy_raw_ptr.dtype.element_ty), mask=mask)
 
 
-@triton.jit(do_not_specialize=["n_src", "grad_out_stride"])
+@triton.jit(do_not_specialize=["n_src"])
 def _input_scaled_norm_unpermute_bwd_kernel(
     grad_out_ptr,
     y_raw_ptr,
@@ -1064,7 +1078,7 @@ def _input_scaled_norm_unpermute_bwd_kernel(
         tl.store(dy_raw_ptr + row * hidden + cols, (dz * scale).to(dy_raw_ptr.dtype.element_ty), mask=mask)
 
 
-@triton.jit(do_not_specialize=["n_rows", "stride_gu", "stride_dgu"])
+@triton.jit(do_not_specialize=["n_rows"])
 def _silu_mul_packed_bwd_kernel(
     gate_up_ptr,
     dout_ptr,
@@ -1148,7 +1162,7 @@ def _split3_sum_scale_kernel(
             tl.store(out_ptr + row * n_experts + cols, (v0 + v1 + v2) * scale, mask=col_mask)
 
 
-@triton.jit(do_not_specialize=["n_rows", "top_k", "grad_stride"])
+@triton.jit(do_not_specialize=["n_rows"])
 def _replay_sigmoid_router_bwd_kernel(
     grad_tw_ptr,
     topk_idx_ptr,
@@ -1165,8 +1179,8 @@ def _replay_sigmoid_router_bwd_kernel(
     norm_eps,
     BLOCK_H: tl.constexpr,
 ):
-    # Fuses sigmoid-router top-k backward + sparse top_k gather-sum over L2-resident w_cat3 ([3*E, H] bf16),
-    # avoiding [T, E] scatter_add_ and 3x full-width FP32 GEMMs. Atomic-free and deterministic.
+    # Fuses sigmoid-router top-k backward + sparse top_k gather-sum over L2-resident w0+w1 ([2*E, H] bf16; w2 is
+    # <=2^-16*|w0|, matching _split3_bwd_dx and cutting L2 traffic 33%). Atomic-free and deterministic.
     row = tl.program_id(0).to(tl.int64)
     if row >= n_rows:
         return
@@ -1192,8 +1206,7 @@ def _replay_sigmoid_router_bwd_kernel(
         expert = tl.load(topk_idx_ptr + row_k + k).to(tl.int64)
         w0 = tl.load(w_cat3_ptr + expert * hidden + h_cols, mask=h_mask, other=0.0).to(tl.float32)
         w1 = tl.load(w_cat3_ptr + (n_experts + expert) * hidden + h_cols, mask=h_mask, other=0.0).to(tl.float32)
-        w2 = tl.load(w_cat3_ptr + (2 * n_experts + expert) * hidden + h_cols, mask=h_mask, other=0.0).to(tl.float32)
-        acc += d_logit * (w0 + w1 + w2)
+        acc += d_logit * (w0 + w1)
     tl.store(dx_ptr + row * hidden + h_cols, acc.to(dx_ptr.dtype.element_ty), mask=h_mask)
 
 
@@ -1772,7 +1785,7 @@ class _RMSNormSigmoidGate(torch.autograd.Function):
         g_2d = gate_logits.reshape(n_rows, head_dim).contiguous()
         out = torch.empty_like(x_2d)
         rstd = torch.empty(n_rows, device=x_2d.device, dtype=torch.float32)
-        rows_per_cta = _head_tile(head_dim)
+        rows_per_cta = _head_tile(head_dim, 32)
         if head_dim <= 256:
             block, single_pass, num_warps = triton.next_power_of_2(head_dim), True, 4
             grid = (triton.cdiv(n_rows, rows_per_cta),)
@@ -1786,6 +1799,7 @@ class _RMSNormSigmoidGate(torch.autograd.Function):
             rstd,
             n_rows,
             head_dim,
+            1.0 / head_dim,
             eps,
             ROWS_PER_CTA=rows_per_cta,
             SINGLE_PASS=single_pass,
@@ -1808,7 +1822,7 @@ class _RMSNormSigmoidGate(torch.autograd.Function):
         d_x = torch.empty_like(x_2d) if write_x else x_2d
         d_gate = torch.empty_like(g_2d) if write_gate else g_2d
         if write_x or write_gate:
-            rows_per_cta = _head_tile(head_dim)
+            rows_per_cta = _head_tile(head_dim, 32)
             if head_dim <= 256:
                 block, single_pass, num_warps = triton.next_power_of_2(head_dim), True, 4
                 grid = (triton.cdiv(n_rows, rows_per_cta),)
@@ -1824,6 +1838,7 @@ class _RMSNormSigmoidGate(torch.autograd.Function):
                 d_gate,
                 n_rows,
                 head_dim,
+                1.0 / head_dim,
                 WRITE_X=write_x,
                 WRITE_GATE=write_gate,
                 ROWS_PER_CTA=rows_per_cta,
@@ -1890,9 +1905,11 @@ class _QKRMSNormRopeBTHD(torch.autograd.Function):
             ctas_per_tok,
             head_dim,
             half_dim,
+            1.0 / head_dim,
             eps,
             q_scale,
             APPLY_ROPE=apply_rope,
+            COS_BROADCAST=(cos_batch != batch and batch > 1),
             H_TILE=h_tile,
             HALF_BLOCK=half_block,
             num_warps=num_warps,
@@ -1953,8 +1970,10 @@ class _QKRMSNormRopeBTHD(torch.autograd.Function):
                 ctas_per_tok,
                 head_dim,
                 half_dim,
+                1.0 / head_dim,
                 ctx.q_scale,
                 APPLY_ROPE=ctx.apply_rope,
+                COS_BROADCAST=(cos_batch != batch and batch > 1),
                 WRITE_Q=write_q,
                 WRITE_K=write_k,
                 H_TILE=h_tile,
@@ -2068,6 +2087,7 @@ class _InputScaledRMSNormWeightedUnpermute(torch.autograd.Function):
                 rstd,
                 n_src,
                 hidden,
+                1.0 / hidden,
                 eps,
                 TOP_K=top_k,
                 BLOCK=block,
@@ -2195,7 +2215,9 @@ class _ReplayFrozenSigmoidRouter(torch.autograd.Function):
         norm_eps: float,
     ) -> torch.Tensor:
         denom = raw_topk_scores.sum(dim=-1, keepdim=True) + norm_eps
-        topk_weights = (raw_topk_scores / denom) * routed_scaling_factor
+        topk_weights = raw_topk_scores / denom
+        if routed_scaling_factor != 1.0:
+            topk_weights = topk_weights * routed_scaling_factor
         ctx.save_for_backward(w_cat3, topk_indices, raw_topk_scores)
         ctx.output_multiplier = output_multiplier
         ctx.routed_scaling_factor = routed_scaling_factor
