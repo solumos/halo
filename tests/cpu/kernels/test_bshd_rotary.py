@@ -127,7 +127,7 @@ qo_e, ko_e = bshd_half_rotary_pos_emb(qe, ke, ce, ce)
 if qo_e.shape != qe.shape or ko_e.shape != ke.shape:
     findings.append("empty_seq: output shape mismatch")
 
-print({_MARKER!r}, findings)
+print({_MARKER!r} + "|".join(findings))
 """
 
 
@@ -155,7 +155,7 @@ def test_supports_bshd_half_rotary_guards():
 
 
 def test_bshd_half_rotary_matches_gpt_oss_upstream_interpreted():
-    findings = probe_findings(_PROBE, _MARKER, timeout=180)
+    findings = probe_findings(_PROBE, _MARKER)
     assert not findings, "\n".join(findings)
 
 
