@@ -315,14 +315,40 @@ def test_wire_padded_permute_and_elastic_backend_skip_redundant_copies():
     torch.testing.assert_close(weights.grad, w_ref.grad, rtol=0, atol=1e-12)
     torch.testing.assert_close(bias.grad, b_ref.grad, rtol=0, atol=1e-12)
 
-    # _ElasticBackend unwraps tagged zero-padded views without allocating a copy.
+    # _ElasticBackend unwraps tagged zero-padded views without allocating a copy (and pads untagged inputs).
     backend = _ElasticBackend(SimpleNamespace(hidden_dim=2880, num_experts=32))
     assert backend.wire_hidden_dim == 3072
+    tagged = MoEWeightedUnpermute.apply(
+        torch.ones((4, 2880)),
+        torch.ones((4,)),
+        torch.arange(4, dtype=torch.long),
+        torch.arange(4, dtype=torch.long).view(4, 1),
+        3072,
+    )
+    unwrapped_padded = backend._pad(tagged)
+    assert unwrapped_padded.shape == (4, 3072)
+    assert unwrapped_padded.data_ptr() == tagged.data_ptr()
+    assert torch.equal(unwrapped_padded[:, 2880:], torch.zeros((4, 192)))
     unpadded = torch.ones((4, 2880))
     got_padded = backend._pad(unpadded)
     assert got_padded.shape == (4, 3072)
     assert torch.equal(got_padded[:, :2880], unpadded)
     assert torch.equal(got_padded[:, 2880:], torch.zeros((4, 192)))
+
+
+def test_weighted_unpermute_partial_bias_arity():
+    """Calling MoEWeightedUnpermute.apply with 6 or 7 args when bias=None must match backward arity."""
+    n_recv, hidden = 4, 8
+    exp = torch.randn((n_recv, hidden), requires_grad=True)
+    w = torch.randn((n_recv,), requires_grad=True)
+    tok = torch.arange(n_recv, dtype=torch.long)
+    inv_map = tok.view(n_recv, 1)
+    for extra in ((None,), (None, None), (None, None, None)):
+        e = exp.detach().clone().requires_grad_(True)
+        wt = w.detach().clone().requires_grad_(True)
+        out = MoEWeightedUnpermute.apply(e, wt, tok, inv_map, *extra)
+        out.sum().backward()
+        assert e.grad is not None and wt.grad is not None
 
 
 @pytest.mark.parametrize("target", _TARGETS, ids=lambda t: f"sm_{t.arch}")
@@ -336,11 +362,42 @@ def test_new_triton_kernels_compile_offline(target):
         "BLOCK_M": 512,
         "ROWS": 8,
     }
+    small_width_glu = {**common_glu, "BLOCK_M": 1024, "ROWS": 4}
     cases = (
         (
             moe_permute._segmented_sum_offs_kernel,
             {"grad_ptr": "*bf16", "offs_ptr": "*i32", "out_ptr": "*fp32"},
             {"BLOCK_W": 128, "ROWS": 16},
+        ),
+        (
+            fused_glu._glu_fwd_kernel,
+            {
+                "gate_ptr": "*bf16",
+                "up_ptr": "*bf16",
+                "gate_bias_ptr": "*bf16",
+                "up_bias_ptr": "*bf16",
+                "eids_ptr": "*i64",
+                "out_ptr": "*bf16",
+                "alpha": "fp32",
+                "limit": "fp32",
+            },
+            common_glu,
+        ),
+        (
+            fused_glu._glu_bwd_kernel,
+            {
+                "gate_ptr": "*bf16",
+                "up_ptr": "*bf16",
+                "gate_bias_ptr": "*bf16",
+                "up_bias_ptr": "*bf16",
+                "eids_ptr": "*i64",
+                "dout_ptr": "*bf16",
+                "dgate_ptr": "*bf16",
+                "dup_ptr": "*bf16",
+                "alpha": "fp32",
+                "limit": "fp32",
+            },
+            common_glu,
         ),
         (
             fused_glu._glu_interleaved_fwd_kernel,
@@ -349,6 +406,31 @@ def test_new_triton_kernels_compile_offline(target):
                 "bias_ptr": "*bf16",
                 "eids_ptr": "*i64",
                 "out_ptr": "*bf16",
+                "alpha": "fp32",
+                "limit": "fp32",
+            },
+            common_glu,
+        ),
+        (
+            fused_glu._glu_interleaved_fwd_kernel,
+            {
+                "gate_up_ptr": "*bf16",
+                "bias_ptr": "*bf16",
+                "eids_ptr": "*i64",
+                "out_ptr": "*bf16",
+                "alpha": "fp32",
+                "limit": "fp32",
+            },
+            small_width_glu,
+        ),
+        (
+            fused_glu._glu_interleaved_bwd_kernel,
+            {
+                "gate_up_ptr": "*bf16",
+                "bias_ptr": "*bf16",
+                "eids_ptr": "*i64",
+                "dout_ptr": "*bf16",
+                "dgate_up_ptr": "*bf16",
                 "alpha": "fp32",
                 "limit": "fp32",
             },
@@ -365,7 +447,7 @@ def test_new_triton_kernels_compile_offline(target):
                 "alpha": "fp32",
                 "limit": "fp32",
             },
-            common_glu,
+            small_width_glu,
         ),
         (
             moe_permute._gather_reduce_kernel,
@@ -401,6 +483,130 @@ def test_new_triton_kernels_compile_offline(target):
             f"{kernel.__name__} not compiled for sm_{target.arch}"
         )
         assert asm.get("ptx"), f"{kernel.__name__} emitted no PTX for sm_{target.arch}"
+
+
+def test_bf16_fused_bias_rounds_to_input_dtype_before_glu_and_unpermute():
+    """All 6 fused ``+bias`` Triton sites must round to bf16 before GLU / weighted unpermute (sub-ULP bias rounds away
+    in bf16, whereas unrounded fp32 leaks into the activation/unpermute and causes multi-layer routing flips)."""
+    marker = "BF16_ROUND_MISMATCHES:"
+    probe = f"""
+import os
+os.environ["TRITON_INTERPRET"] = "1"
+import torch
+from halo.kernels import fused_glu, moe_permute
+
+findings = []
+n_rows, n_experts, width, hidden = 8, 2, 16, 16
+eids = torch.tensor([0, 1, 0, 1, 0, 1, 0, 1], dtype=torch.long)
+# At 4.0 (< limit=7.0), 1 bf16 ULP = 0.03125; adding 0.01 rounds back to 4.0 in bf16 but stays 4.01 in fp32.
+gu = torch.full((n_rows, 2 * width), 4.0, dtype=torch.bfloat16)
+gu_bias = torch.full((n_experts, 2 * width), 0.01, dtype=torch.bfloat16)
+gate = gu[..., 0::2].contiguous()
+up = gu[..., 1::2].contiguous()
+gb = gu_bias[..., 0::2].contiguous()
+ub = gu_bias[..., 1::2].contiguous()
+dout = torch.ones((n_rows, width), dtype=torch.bfloat16)
+combine = fused_glu.GluCombine.gptoss(alpha=1.702, limit=7.0)
+
+# Reference fwd & bwd (rounded vs unrounded)
+g_ref = (gate + gb[eids]).float().requires_grad_(True)
+u_ref = (up + ub[eids]).float().requires_grad_(True)
+out_ref = combine(g_ref, u_ref)
+out_ref.backward(dout.float())
+
+g_unr = (gate.float() + gb[eids].float()).requires_grad_(True)
+u_unr = (up.float() + ub[eids].float()).requires_grad_(True)
+out_unr = combine(g_unr, u_unr)
+out_unr.backward(dout.float())
+
+if (out_ref - out_unr).abs().max().item() < 5e-2:
+    findings.append("vacuous GLU fwd separation")
+if (g_ref.grad - g_unr.grad).abs().max().item() < 5e-3 or (u_ref.grad - u_unr.grad).abs().max().item() < 5e-3:
+    findings.append("vacuous GLU bwd separation")
+
+# 1) _glu_interleaved_fwd_kernel (fp32 output avoids TRITON_INTERPRET bf16 RTZ store masking)
+out_if = torch.empty((n_rows, width), dtype=torch.float32)
+fused_glu._glu_interleaved_fwd_kernel[(n_rows, 1)](
+    gu, gu_bias, eids, out_if, n_rows, width, 2 * width, 2 * width,
+    combine.alpha, combine.limit,
+    ACTIVATION=combine.activation, CLAMP_ACTIVATED=combine.clamp_activated,
+    UP_PLUS_ONE=combine.up_plus_one, HAS_BIAS=True, BLOCK_M=16, ROWS=1,
+)
+if not torch.allclose(out_if, out_ref.detach(), atol=1e-5, rtol=1e-5):
+    findings.append(f"interleaved fwd drift: {{(out_if - out_ref.detach()).abs().max().item()}}")
+
+# 2) _glu_interleaved_bwd_kernel
+dgu_ib = torch.empty((n_rows, 2 * width), dtype=torch.float32)
+fused_glu._glu_interleaved_bwd_kernel[(n_rows, 1)](
+    gu, gu_bias, eids, dout, dgu_ib, n_rows, width, 2 * width, 2 * width, 2 * width,
+    combine.alpha, combine.limit,
+    ACTIVATION=combine.activation, CLAMP_ACTIVATED=combine.clamp_activated,
+    UP_PLUS_ONE=combine.up_plus_one, HAS_BIAS=True, BLOCK_M=16, ROWS=1,
+)
+if not torch.allclose(dgu_ib[..., 0::2], g_ref.grad, atol=1e-4, rtol=1e-4) or not torch.allclose(dgu_ib[..., 1::2], u_ref.grad, atol=1e-4, rtol=1e-4):
+    findings.append("interleaved bwd drift")
+
+# 3) _glu_fwd_kernel (HAS_BIAS=True)
+out_sf = torch.empty((n_rows, width), dtype=torch.float32)
+fused_glu._glu_fwd_kernel[(n_rows, 1)](
+    gate, up, gb, ub, eids, out_sf, n_rows, width, width, width, width, width,
+    combine.alpha, combine.limit,
+    ACTIVATION=combine.activation, CLAMP_ACTIVATED=combine.clamp_activated,
+    UP_PLUS_ONE=combine.up_plus_one, HAS_BIAS=True, BLOCK_M=16, ROWS=1,
+)
+if not torch.allclose(out_sf, out_ref.detach(), atol=1e-5, rtol=1e-5):
+    findings.append(f"split glu fwd drift: {{(out_sf - out_ref.detach()).abs().max().item()}}")
+
+# 4) _glu_bwd_kernel (HAS_BIAS=True)
+dg_sb = torch.empty((n_rows, width), dtype=torch.float32)
+du_sb = torch.empty((n_rows, width), dtype=torch.float32)
+fused_glu._glu_bwd_kernel[(n_rows, 1)](
+    gate, up, gb, ub, eids, dout, dg_sb, du_sb, n_rows, width,
+    width, width, width, width, width, width,
+    combine.alpha, combine.limit,
+    ACTIVATION=combine.activation, CLAMP_ACTIVATED=combine.clamp_activated,
+    UP_PLUS_ONE=combine.up_plus_one, HAS_BIAS=True, BLOCK_M=16, ROWS=1,
+)
+if not torch.allclose(dg_sb, g_ref.grad, atol=1e-4, rtol=1e-4) or not torch.allclose(du_sb, u_ref.grad, atol=1e-4, rtol=1e-4):
+    findings.append("split glu bwd drift")
+
+# 5) _gather_reduce_kernel (fp32 output avoids TRITON_INTERPRET bf16 RTZ truncating 30.075 -> 30.0)
+# At 20.0, 1 bf16 ULP = 0.125; adding 0.05 rounds back to 20.0 in bf16, whereas unrounded fp32 gives 20.05005 * 1.5 = 30.075.
+src = torch.full((n_rows, hidden), 20.0, dtype=torch.bfloat16)
+dn_bias = torch.full((n_experts, hidden), 0.05, dtype=torch.bfloat16)
+weights = torch.full((n_rows,), 1.5, dtype=torch.bfloat16)
+tok = torch.arange(n_rows, dtype=torch.long)
+inv_map = tok.view(n_rows, 1)
+out_u = torch.empty((n_rows, hidden), dtype=torch.float32)
+moe_permute._gather_reduce_kernel[(n_rows, 1)](
+    src, weights, inv_map, dn_bias, eids, out_u,
+    n_rows, hidden, hidden, TOP_K=1, HAS_WEIGHT=True, HAS_BIAS=True, BLOCK_H=16,
+)
+ref_u = (src + dn_bias[eids]).float() * weights.float().unsqueeze(-1)
+unrounded_u = (src.float() + dn_bias[eids].float()) * weights.float().unsqueeze(-1)
+if (ref_u - unrounded_u).abs().max().item() < 5e-2:
+    findings.append("vacuous unpermute fwd separation")
+if not torch.allclose(out_u, ref_u, atol=1e-5, rtol=1e-5):
+    findings.append(f"unpermute fwd drift: {{(out_u - ref_u).abs().max().item()}}")
+
+# 6) _weighted_unpermute_bwd_kernel (grad_weight is fp32: 16 * 20.0 = 320.0 vs unrounded 16 * 20.05 = 320.8)
+grad_out_u = torch.ones((n_rows, hidden), dtype=torch.bfloat16)
+grad_exp = torch.empty((n_rows, hidden), dtype=torch.bfloat16)
+grad_w = torch.empty((n_rows,), dtype=torch.float32)
+moe_permute._weighted_unpermute_bwd_kernel[(n_rows,)](
+    grad_out_u, src, weights, tok, dn_bias, eids, grad_exp, grad_w,
+    hidden, hidden, 1, HAS_BIAS=True, BLOCK_H=16,
+)
+ref_dw = (grad_out_u.float() * (src + dn_bias[eids]).float()).sum(dim=-1)
+unr_dw = (grad_out_u.float() * (src.float() + dn_bias[eids].float())).sum(dim=-1)
+if (ref_dw - unr_dw).abs().max().item() < 0.5:
+    findings.append("vacuous unpermute bwd separation")
+if not torch.allclose(grad_w, ref_dw, atol=1e-4, rtol=1e-4):
+    findings.append(f"unpermute bwd drift: {{(grad_w - ref_dw).abs().max().item()}}")
+
+print({marker!r} + "|".join(findings))
+"""
+    assert probe_findings(probe, marker) == []
 
 
 if __name__ == "__main__":

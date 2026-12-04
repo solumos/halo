@@ -76,7 +76,7 @@ GEMM_LAZY_LOAD_CASES = (
 SWEEP_ORDERS = ("ascending", "descending")
 RECEIVE_RANGE = "receive "
 # The one-hot GEMM ``onehot(eids)ᵀ @ grad_out`` of GptOss's expert-bias gradient, in the profiler.
-EXPERT_BIAS_BACKWARD = "MoEExpertBiasGatherBackward"
+EXPERT_BIAS_BACKWARD = ("MoEExpertBiasGatherBackward", "expert_bias_onehot_gemm")
 # In the profiler's names of torch's CUTLASS grouped-GEMM kernels.
 CUTLASS_GROUPED_GEMM_MARKERS = ("GroupProblemShape", "PtrArray")
 GROUPED_GEMM_PREPARE_KERNEL = "prepare_grouped_gemm_data"

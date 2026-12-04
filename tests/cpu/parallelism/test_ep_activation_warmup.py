@@ -176,7 +176,11 @@ def test_the_kernels_do_not_specialize_on_the_dispatch_row_count(subtests):
     rows = (
         (fused_glu._glu_fwd_kernel, "n_rows"),
         (fused_glu._glu_bwd_kernel, "n_rows"),
+        (fused_glu._glu_interleaved_fwd_kernel, "n_rows"),
+        (fused_glu._glu_interleaved_bwd_kernel, "n_rows"),
         (moe_permute._gather_reduce_kernel, "n_src"),
+        (moe_permute._segmented_sum_offs_kernel, "n_rows"),
+        (moe_permute._segmented_sum_offs_kernel, "split_k"),
         (moe_route_sort._histogram_kernel, "n_rows"),
         (moe_route_sort._scan_kernel, "n_blocks"),
         (moe_route_sort._scan_kernel, "n_valid"),
