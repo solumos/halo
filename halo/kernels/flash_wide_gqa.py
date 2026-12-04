@@ -32,7 +32,7 @@ _DQ_STAGES = 2
 _DKV_BN = 32
 _DKV_BM = 64
 _DKV_WARPS = 8
-_DKV_STAGES = 2
+_DKV_STAGES = 1
 
 
 def supports_flash_wide_gqa(
@@ -110,7 +110,7 @@ def _flash_wide_fwd_kernel(
     D_HALF: tl.constexpr,
     HAS_DOCS: tl.constexpr,
 ):
-    pid_m = tl.program_id(0).to(tl.int64)
+    pid_m = (tl.num_programs(0) - 1 - tl.program_id(0)).to(tl.int64)
     pid_bh = tl.program_id(1).to(tl.int64)
     b = pid_bh // heads
     h = pid_bh % heads
@@ -281,7 +281,7 @@ def _flash_wide_bwd_dq_kernel(
     D_HALF: tl.constexpr,
     HAS_DOCS: tl.constexpr,
 ):
-    pid_m = tl.program_id(0).to(tl.int64)
+    pid_m = (tl.num_programs(0) - 1 - tl.program_id(0)).to(tl.int64)
     pid_bh = tl.program_id(1).to(tl.int64)
     b = pid_bh // heads
     h = pid_bh % heads
