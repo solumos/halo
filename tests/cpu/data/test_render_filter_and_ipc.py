@@ -6,15 +6,24 @@ from __future__ import annotations
 import json
 import os
 import tempfile
+import threading
 
+import pyarrow as pa
 import pytest
-from datasets import Dataset, concatenate_datasets, load_from_disk
+from datasets import Dataset, DatasetDict, concatenate_datasets, load_dataset, load_from_disk
+from datasets.table import InMemoryTable
 from tokenizers import AddedToken, Tokenizer, models
 
+from halo.data.pipeline import coordinated_map as coordinated_map_mod
 from halo.data.pipeline import map_cache_key as map_cache_key_mod
+from halo.data.pipeline.coordinated_map import coordinated_map_and_filter, coordinated_pack
 from halo.data.pipeline.map_cache_key import CACHE_KEY_ATTR, _tokenizer_content_sig
 from halo.data.preprocessed.preparation import _extract_fast_ipc_table, _save_dataset_dict_fast, shard_dataset
+from halo.data.preprocessed.shard_index import ShardIndex, ShardInfo
 from halo.data.render_columns import filter_empty_conversations
+from halo.data.sources import loading as loading_mod
+from halo.data.sources.loading import load_dataset_from_source
+from halo.data.sources.sharded_dataset import ShardedDatasetLoader
 
 
 def test_filter_empty_conversations_vectorized_list_string_null_and_selected() -> None:
@@ -135,6 +144,200 @@ def test_extract_fast_ipc_table_handles_concatenation_and_selected_datasets() ->
         for s in idx.shards:
             reloaded_rows.extend(load_from_disk(os.path.join(shard_dir, s.path))["input_ids"])
         assert reloaded_rows == sel["input_ids"]
+
+
+def test_coordinated_map_and_filter_vectorizes_rejection_filter_bit_for_bit(tmp_path, monkeypatch) -> None:
+    """Vectorized rejection filter matches is_valid_example across masks, nulls, slices, DatasetDict & zero disk I/O."""
+    monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "cache"))
+    raw = Dataset.from_dict(
+        {
+            "row_id": [0, 1, 2, 3, 4, 5, 6, 7],
+            "ids": [[1, 2], [], None, [3, 4], [5, 6], [7], [8, 9], [10]],
+            "mask": [[1, 1], [1], [1], [0, 0], [0, 1], None, [0, 0], [1]],
+        }
+    )
+    # Build a DatasetDict including a sliced chunk (offset > 0) and a clean split (0 dropped).
+    sliced = Dataset(raw.data.slice(1, 6))
+    clean = Dataset.from_dict({"row_id": [10, 11], "ids": [[1], [2, 3]], "mask": [[1], [1, 1]]})
+    ds_dict = DatasetDict({"train": sliced, "test": clean})
+
+    def _pass_through(row):
+        return {"row_id": row["row_id"], "input_ids": row["ids"], "attention_mask": row["mask"]}
+
+    # Force legacy coordinated_filter reference first via monkeypatching is_valid_example wrapper.
+    real_valid = coordinated_map_mod.is_valid_example
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            coordinated_map_mod,
+            "is_valid_example",
+            lambda row, filter_field="input_ids": real_valid(row, filter_field),
+        )
+        ref = coordinated_map_and_filter(ds_dict, _pass_through, remove_columns=["ids", "mask"], num_proc=1)
+
+    # Fast path must NOT call Dataset.filter and must write zero extra .arrow files on cache reuse.
+    cache_before = set(os.listdir(tmp_path / "cache"))
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            Dataset, "filter", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("fast path must bypass filter()"))
+        )
+        got = coordinated_map_and_filter(ds_dict, _pass_through, remove_columns=["ids", "mask"], num_proc=1)
+    cache_after = set(os.listdir(tmp_path / "cache"))
+
+    assert cache_after == cache_before
+    assert got["train"]["row_id"] == ref["train"]["row_id"] == [4, 5]
+    assert got["test"]["row_id"] == ref["test"]["row_id"] == [10, 11]
+
+    # Also verify a multi-chunk Arrow table with null elements inside attention_mask and _indices selection.
+    t1 = pa.table({"input_ids": [[1, 2], [3]], "attention_mask": [[None, 0], [None, 1]]})
+    t2 = pa.table({"input_ids": [[4, 5], []], "attention_mask": [None, [1]]})
+    chunked_ds = Dataset(InMemoryTable(pa.concat_tables([t1, t2]))).select([3, 2, 1, 0], keep_in_memory=True)
+    got_chunked = coordinated_map_mod._filter_valid_split_fast(chunked_ds, "input_ids")
+    assert got_chunked["input_ids"] == [[4, 5], [3]]
+
+    # Parity across large_list, uint64 (> 2**53), negative int mask, bool mask, list<string>, missing field & all-drop.
+    edge_tbl = pa.table(
+        {
+            "input_ids": pa.array([[1], [2], [3], [4], []], type=pa.large_list(pa.int64())),
+            "attention_mask": pa.array(
+                [[0, 1 << 55], [0, 0], None, [1], [1]],
+                type=pa.large_list(pa.uint64()),
+            ),
+        }
+    )
+    edge_ds = Dataset(InMemoryTable(edge_tbl))
+    assert coordinated_map_mod._filter_valid_split_fast(edge_ds, "input_ids")["input_ids"] == [[1], [3], [4]]
+
+    neg_bool_tbl = pa.table(
+        {
+            "ids": pa.array([["  "], [""], []], type=pa.list_(pa.string())),
+            "attention_mask": pa.array([[False, True], [None, False], [True]], type=pa.list_(pa.bool_())),
+        }
+    )
+    neg_bool_ds = Dataset(InMemoryTable(neg_bool_tbl))
+    assert coordinated_map_mod._filter_valid_split_fast(neg_bool_ds, "ids")["ids"] == [["  "]]
+
+    neg_int_ds = Dataset.from_dict({"input_ids": [[1], [2]], "attention_mask": [[-1, 0], [0, 0]]})
+    assert coordinated_map_mod._filter_valid_split_fast(neg_int_ds, "input_ids")["input_ids"] == [[1]]
+    assert len(coordinated_map_mod._filter_valid_split_fast(neg_int_ds, "missing_col")) == 0
+
+    # Non-vectorizable string filter_field falls back to coordinated_filter and drops blank strings.
+    str_raw = Dataset.from_dict({"prompt": ["hello", "   ", "world"]})
+    str_got = coordinated_map_and_filter(str_raw, lambda r: r, filter_field="prompt", num_proc=1)
+    assert str_got["prompt"] == ["hello", "world"]
+
+    # Chained coordinated_map_and_filter -> coordinated_pack writes a filename-safe cache file (no '|' or ':').
+    packed = coordinated_pack(
+        got["train"].select([0, 1], keep_in_memory=True), seq_length=8, strategy="bfd", num_proc=1
+    )
+    assert len(packed) > 0
+    for fname in os.listdir(tmp_path / "cache"):
+        assert "|" not in fname and ":" not in fname, f"unsafe cache filename: {fname}"
+
+
+def test_direct_local_arrow_and_jsonl_loading_and_parallel_s3_shards(tmp_path, monkeypatch) -> None:
+    """Local .arrow/.jsonl bypass HF load_dataset cache copy (preserving mtime fingerprint); S3 shards fan out."""
+    # 1. Local .arrow IPC stream loads zero-copy via MemoryMappedTable without calling load_dataset.
+    arrow_path = tmp_path / "sample.arrow"
+    tbl = pa.table({"text": ["alpha", "beta", "gamma"], "score": [1, 2, 3]})
+    with pa.OSFile(str(arrow_path), "wb") as sink, pa.ipc.new_stream(sink, tbl.schema) as writer:
+        writer.write_table(tbl)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            loading_mod,
+            "load_dataset",
+            lambda *a, **kw: (_ for _ in ()).throw(AssertionError("local .arrow must bypass load_dataset()")),
+        )
+        loaded_arrow = load_dataset_from_source(str(arrow_path))
+        loaded_arrow_proj = load_dataset_from_source(str(arrow_path), columns=["text"])
+    assert loaded_arrow["train"]["text"] == ["alpha", "beta", "gamma"]
+    assert loaded_arrow["train"]["score"] == [1, 2, 3]
+    assert loaded_arrow_proj["train"].column_names == ["text"]
+    assert loaded_arrow_proj["train"]["text"] == ["alpha", "beta", "gamma"]
+
+    # 2. Local .jsonl loads directly via PyArrow with column projection, nested parity & mtime fingerprint.
+    jsonl_path = tmp_path / "sample.jsonl"
+    jsonl_path.write_text(
+        '{"text": "one", "extra": 10, "meta": {"k": 1.5}}\n\n{"text": "two", "extra": 20, "meta": {"k": 2}}\n',
+        encoding="utf-8",
+    )
+    ref_jsonl = load_dataset("json", data_files=str(jsonl_path), keep_in_memory=True)
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            loading_mod,
+            "load_dataset",
+            lambda *a, **kw: (_ for _ in ()).throw(AssertionError("local .jsonl must bypass load_dataset()")),
+        )
+        loaded_j_full = load_dataset_from_source(str(jsonl_path))
+        loaded_j1 = load_dataset_from_source(str(jsonl_path), columns=["text"])
+    assert loaded_j_full["train"].to_dict() == ref_jsonl["train"].to_dict()
+    assert loaded_j1["train"].column_names == ["text"]
+    assert loaded_j1["train"]["text"] == ["one", "two"]
+
+    stat = os.stat(jsonl_path)
+    os.utime(jsonl_path, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000_000))
+    loaded_j2 = load_dataset_from_source(str(jsonl_path), columns=["text"])
+    assert loaded_j2["train"]._fingerprint != loaded_j1["train"]._fingerprint
+
+    # JSON array (.json) and temporal ISO-8601 (.jsonl) fall back cleanly to load_dataset.
+    json_arr = tmp_path / "arr.json"
+    json_arr.write_text('[{"text": "a"}, {"text": "b"}]', encoding="utf-8")
+    assert load_dataset_from_source(str(json_arr))["train"]["text"] == ["a", "b"]
+
+    iso_jsonl = tmp_path / "dates.jsonl"
+    iso_jsonl.write_text('{"created": "2026-01-01T00:00:00Z", "text": "a"}\n', encoding="utf-8")
+    assert loading_mod._load_local_jsonl(str(iso_jsonl)) is None
+
+    # 3. Parallel S3 shard loading initializes shard 0 first, runs shards 1..N concurrently, preserves order & fails fast.
+    loader = ShardedDatasetLoader.__new__(ShardedDatasetLoader)
+    loader.dataset_path = "s3://bucket/prefix"
+    loader.dp_rank = 0
+    loader.dp_size = 1
+    loader.source_type = "s3"
+    loader.bucket = "bucket"
+    loader.key = "prefix"
+    loader._s3_client = None
+    loader._s3_fingerprint_unavailable = False
+    shards = [ShardInfo(id=i, path=f"train/shard_{i:05d}", num_examples=2, byte_size=10) for i in range(6)]
+    loader._shard_indices = {"train": ShardIndex(split="train", num_shards=6, total_examples=12, shards=shards)}
+
+    order_seen: list[int] = []
+    first_done = False
+    # Barrier of 2 proves at least 2 shards execute concurrently (a sequential loop would deadlock/timeout).
+    fanout_barrier = threading.Barrier(2, timeout=5.0)
+    entered_barrier = 0
+    barrier_lock = threading.Lock()
+
+    def _fake_load_shard(shard: ShardInfo) -> Dataset:
+        nonlocal first_done, entered_barrier
+        if shard.id == 0:
+            order_seen.append(0)
+            first_done = True
+        else:
+            assert first_done, "shard 0 must complete before parallel fan-out"
+            with barrier_lock:
+                should_wait = entered_barrier < 2
+                if should_wait:
+                    entered_barrier += 1
+            if should_wait:
+                fanout_barrier.wait()
+            order_seen.append(shard.id)
+        return Dataset.from_dict({"shard_id": [shard.id, shard.id]})
+
+    loader._load_shard = _fake_load_shard
+    combined = loader.load_split("train")
+    assert combined["shard_id"] == [0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5]
+    assert order_seen[0] == 0 and sorted(order_seen) == [0, 1, 2, 3, 4, 5]
+
+    # Exception in a fan-out worker propagates cleanly.
+    def _failing_shard(shard: ShardInfo) -> Dataset:
+        if shard.id == 3:
+            raise RuntimeError("boom shard 3")
+        return Dataset.from_dict({"shard_id": [shard.id]})
+
+    loader._load_shard = _failing_shard
+    with pytest.raises(RuntimeError, match="boom shard 3"):
+        loader.load_split("train")
 
 
 if __name__ == "__main__":

@@ -18,6 +18,7 @@ from halo.data.collators.packing import (
     DataCollatorWithFlatteningAndCompletionMask,
     DataCollatorWithPacking,
 )
+from halo.data.collators.padded import DataCollatorForCausalLMWithPadding, DataCollatorForCompletionOnlyLM
 from halo.data.completion_spans import (
     PACKED_SPAN_POLICY,
     PADDED_SPAN_POLICY,
@@ -135,8 +136,10 @@ def test_fast_data_collator_with_packing_edge_fallbacks() -> None:
         pass
 
     # Non-flattened packing falls back to the legacy padded collator.
-    c_no_flat = DataCollatorWithPacking(tokenizer=tok, flatten_to_single_row=False)
-    l_no_flat = _LegacyPacking(tokenizer=tok, flatten_to_single_row=False)
+    c_no_flat = DataCollatorWithPacking(tokenizer=tok)
+    c_no_flat.flatten_to_single_row = False
+    l_no_flat = _LegacyPacking(tokenizer=tok)
+    l_no_flat.flatten_to_single_row = False
     ex_basic = [{"input_ids": [10, 11, 12], "seq_lengths": [2, 1]}, {"input_ids": [20, 21], "seq_lengths": [2]}]
     _assert_batches_equal(c_no_flat(ex_basic), l_no_flat(ex_basic))
 
@@ -440,7 +443,123 @@ def test_c99_mask_batch_to_completion_spans_matches_python_bit_for_bit(
     assert torch.equal(got_batch["labels"], ref_batch["labels"])
     assert _warning_messages(got_w) == _warning_messages(ref_w)
     if not policy["eos_fallback_to_end"]:
-        assert any("no closing EOS" in msg for msg in _warning_messages(got_w))
+        assert any("no completion span has a terminator" in msg for msg in _warning_messages(got_w))
+
+
+@pytest.mark.parametrize("padding_side", ["right", "left"])
+@pytest.mark.parametrize("pad_equals_eos", [False, True])
+@pytest.mark.parametrize("pad_to_multiple_of", [None, 8])
+def test_fast_padded_collators_match_legacy_bit_for_bit(
+    monkeypatch, padding_side: str, pad_equals_eos: bool, pad_to_multiple_of: int | None
+) -> None:
+    """Direct padded collation in DataCollatorForCompletionOnlyLM & DataCollatorForCausalLMWithPadding bypasses pad()."""
+    tok = _build_tokenizer(pad_equals_eos=pad_equals_eos)
+    tok.padding_side = padding_side
+    eos_id = int(tok.eos_token_id)
+    pad_id = int(tok.pad_token_id)
+    start_id = int(tok.convert_tokens_to_ids("<|im_start|>"))
+    marker = [start_id, 97, 10]
+
+    # 1. DataCollatorForCompletionOnlyLM (raw inputs, custom attention_mask, emit_varlen_one_document=True).
+    ex_comp = [
+        {"input_ids": [start_id, 117, 10, 50, eos_id, *marker, 60, 61, eos_id]},
+        {"input_ids": [*marker, 70, pad_id, 71, eos_id]},
+    ]
+    ex_comp_mask = [
+        {"input_ids": ex_comp[0]["input_ids"], "attention_mask": [1] * len(ex_comp[0]["input_ids"])},
+        {"input_ids": ex_comp[1]["input_ids"], "attention_mask": [1, 1, 1, 1, 0, 1, 1]},
+    ]
+
+    class _LegComp(DataCollatorForCompletionOnlyLM):
+        pass
+
+    fast_comp = DataCollatorForCompletionOnlyLM(
+        response_prompt_template=marker,
+        tokenizer=tok,
+        eos_token_ids=frozenset({eos_id}),
+        pad_to_multiple_of=pad_to_multiple_of,
+    )
+    leg_comp = _LegComp(
+        response_prompt_template=marker,
+        tokenizer=tok,
+        eos_token_ids=frozenset({eos_id}),
+        pad_to_multiple_of=pad_to_multiple_of,
+    )
+    for batch_in in (ex_comp, ex_comp_mask):
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                tok, "pad", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("fast padded must bypass pad()"))
+            )
+            got = fast_comp(batch_in)
+        ref = leg_comp(batch_in)
+        _assert_batches_equal(got, ref)
+
+    # One-document varlen emission on a 1-row batch matches legacy bit-for-bit.
+    fast_varlen = DataCollatorForCompletionOnlyLM(
+        response_prompt_template=marker,
+        tokenizer=tok,
+        eos_token_ids=frozenset({eos_id}),
+        emit_varlen_one_document=True,
+    )
+    leg_varlen = _LegComp(
+        response_prompt_template=marker,
+        tokenizer=tok,
+        eos_token_ids=frozenset({eos_id}),
+        emit_varlen_one_document=True,
+    )
+    with monkeypatch.context() as mp:
+        mp.setattr(tok, "pad", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("fast varlen must bypass pad()")))
+        got_v = fast_varlen(ex_comp[:1])
+    _assert_batches_equal(got_v, leg_varlen(ex_comp[:1]))
+
+    # 2. DataCollatorForCausalLMWithPadding (raw, custom mask w/ internal 0s at pad & non-pad, no mask, precomputed).
+    ex_raw = [
+        {"input_ids": [10, pad_id, 12, eos_id]},
+        {"input_ids": [20, 21, eos_id]},
+    ]
+    ex_raw_mask = [
+        {"input_ids": [10, pad_id, 12, eos_id], "attention_mask": [1, 0, 0, 1]},
+        {"input_ids": [20, pad_id, eos_id], "attention_mask": [1, 1, 1]},
+    ]
+    ex_lbl = [
+        {"input_ids": [10, pad_id, 12, eos_id], "labels": [LABEL_IGNORE_INDEX, pad_id, 12, eos_id]},
+        {"input_ids": [20, 21, eos_id], "labels": [LABEL_IGNORE_INDEX, 21, eos_id]},
+    ]
+
+    class _LegCausal(DataCollatorForCausalLMWithPadding):
+        pass
+
+    fast_causal = DataCollatorForCausalLMWithPadding(tokenizer=tok, mlm=False, pad_to_multiple_of=pad_to_multiple_of)
+    leg_causal = _LegCausal(tokenizer=tok, mlm=False, pad_to_multiple_of=pad_to_multiple_of)
+    for batch_in in (ex_raw, ex_raw_mask, ex_lbl):
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                tok, "pad", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("fast causal must bypass pad()"))
+            )
+            got = fast_causal(batch_in)
+        ref = leg_causal(batch_in)
+        _assert_batches_equal(got, ref)
+
+    # model_input_names without "attention_mask" (especially pad == eos) matches legacy bit-for-bit.
+    orig_names = list(tok.model_input_names)
+    try:
+        tok.model_input_names = ["input_ids"]
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                tok, "pad", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("fast no-mask must bypass pad()"))
+            )
+            got_nm = fast_causal(ex_raw)
+        ref_nm = leg_causal(ex_raw)
+        _assert_batches_equal(got_nm, ref_nm)
+    finally:
+        tok.model_input_names = orig_names
+
+    # Extra keys fall back cleanly to legacy without crashing.
+    ex_extra = [
+        {"input_ids": [10, 11, eos_id], "token_type_ids": [0, 0, 0]},
+        {"input_ids": [20, eos_id], "token_type_ids": [0, 0]},
+    ]
+    _assert_batches_equal(fast_causal(ex_extra), leg_causal(ex_extra))
 
 
 if __name__ == "__main__":

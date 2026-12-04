@@ -26,6 +26,7 @@ from multiprocess.reduction import ForkingPickler
 from trl.data_utils import _pack_bfd, _pack_wrapped
 
 from halo.data.pipeline.map_cache_key import (
+    carry_cache_key,
     map_cache_file_name,
     packed_cache_file_name,
     stamp_cache_key,
@@ -37,12 +38,13 @@ from halo.data.sources.dataset_cache import publish_cached_download
 from halo.env import env_int
 from halo.hardware import available_cpu_count
 from halo.runtime.collectives import broadcast_from_rank0
-from halo.runtime.consensus import store_join_recorded_failure
+from halo.runtime.consensus import rank_consensus, store_join_recorded_failure
 from halo.runtime.filesystem import fs_aware_makedirs, is_fs_load_rank
 from halo.runtime.ranks import get_global_rank, get_local_world_size, is_local_main_process
 
 logger = logging.getLogger(__name__)
 
+_DEFAULT_IS_VALID_EXAMPLE = is_valid_example
 # Where :func:`scratch_dataset_maps` redirects coordinated operations, for its block.
 _scratch_cache_dir: str | None = None
 
@@ -412,6 +414,96 @@ def coordinated_dataset_transform(
     return result
 
 
+_DEFAULT_COORDINATED_FILTER = coordinated_filter
+
+
+def _is_primitive_list_type(dt: pa.DataType) -> bool:
+    if not (pa.types.is_list(dt) or pa.types.is_large_list(dt)):
+        return False
+    vt = dt.value_type
+    return (
+        pa.types.is_integer(vt)
+        or pa.types.is_floating(vt)
+        or pa.types.is_boolean(vt)
+        or pa.types.is_string(vt)
+        or pa.types.is_large_string(vt)
+    )
+
+
+def _can_vectorize_valid_filter(ds: Dataset, filter_field: str) -> bool:
+    """Whether ``is_valid_example(row, filter_field)`` is exact via PyArrow C++ SIMD on ``ds``."""
+    if ds._format_type is not None:
+        return False
+    if filter_field in ds.column_names and not _is_primitive_list_type(ds.data.column(filter_field).type):
+        return False
+    if "attention_mask" in ds.column_names:
+        mt = ds.data.column("attention_mask").type
+        if not (pa.types.is_list(mt) or pa.types.is_large_list(mt)):
+            return False
+        if not (pa.types.is_integer(mt.value_type) or pa.types.is_boolean(mt.value_type)):
+            return False
+    return True
+
+
+def _resolve_valid_example_mask(ds: Dataset, filter_field: str) -> np.ndarray:
+    """Boolean keep mask matching :func:`is_valid_example` across chunks, slices, nulls, and ``_indices``."""
+    n_rows = len(ds)
+    if filter_field not in ds.column_names:
+        return np.zeros(n_rows, dtype=np.bool_)
+
+    fcol = ds.data.column(filter_field)
+    valid = pc.fill_null(pc.greater(pc.list_value_length(fcol), 0), False)
+    valid_np = (valid.combine_chunks() if isinstance(valid, pa.ChunkedArray) else valid).to_numpy(zero_copy_only=False)
+    keep = np.array(valid_np, dtype=np.bool_, copy=True)
+
+    if "attention_mask" in ds.column_names:
+        mcol = ds.data.column("attention_mask")
+        chunks = mcol.chunks if isinstance(mcol, pa.ChunkedArray) else [mcol]
+        mask_parts: list[np.ndarray] = []
+        for arr in chunks:
+            n_chunk = len(arr)
+            if n_chunk == 0:
+                continue
+            if arr.null_count == n_chunk:
+                mask_parts.append(np.ones(n_chunk, dtype=np.bool_))
+                continue
+            offs = arr.offsets.to_numpy(zero_copy_only=False)
+            start_off, end_off = int(offs[0]), int(offs[-1])
+            vals = arr.values.slice(start_off, end_off - start_off)
+            if pa.types.is_boolean(vals.type):
+                nz_arr = pc.fill_null(vals, False) if vals.null_count else vals
+            else:
+                zero = pa.scalar(0, type=vals.type)
+                nz_arr = pc.fill_null(pc.not_equal(vals, zero), False) if vals.null_count else pc.not_equal(vals, zero)
+            nz = nz_arr.to_numpy(zero_copy_only=False).astype(np.bool_, copy=False)
+            rel = offs - start_off
+            cs = np.empty(len(nz) + 1, dtype=np.int64)
+            cs[0] = 0
+            np.cumsum(nz, out=cs[1:])
+            chunk_ok = (cs[rel[1:]] - cs[rel[:-1]]) > 0
+            if arr.null_count:
+                chunk_ok |= pc.is_null(arr).to_numpy(zero_copy_only=False)
+            mask_parts.append(chunk_ok)
+        mask_ok = np.concatenate(mask_parts) if mask_parts else np.empty(0, dtype=np.bool_)
+        keep &= mask_ok
+
+    if ds._indices is not None:
+        idx = ds._indices.column(0).combine_chunks().to_numpy(zero_copy_only=False)
+        keep = keep[idx]
+    return keep
+
+
+def _filter_valid_split_fast(ds: Dataset, filter_field: str) -> Dataset:
+    n_rows = len(ds)
+    if n_rows == 0:
+        return ds
+    keep = _resolve_valid_example_mask(ds, filter_field)
+    if int(keep.sum()) == n_rows:
+        return ds
+    keep_indices = np.flatnonzero(keep)
+    return carry_cache_key(ds, ds.select(keep_indices, keep_in_memory=True), f"filter_valid:{filter_field}")
+
+
 def coordinated_map_and_filter(
     dataset: Dataset | DatasetDict,
     process_fn: Callable,
@@ -433,12 +525,31 @@ def coordinated_map_and_filter(
         cache_key_extras=cache_key_extras,
     )
 
-    filtered = coordinated_filter(
-        processed,
-        functools.partial(is_valid_example, filter_field=filter_field),
-        desc=f"filtering rejected {filter_field}",
-        num_proc=num_proc,
+    local_fast = (
+        is_valid_example is _DEFAULT_IS_VALID_EXAMPLE
+        and coordinated_filter is _DEFAULT_COORDINATED_FILTER
+        and (
+            (
+                isinstance(processed, DatasetDict)
+                and all(_can_vectorize_valid_filter(split, filter_field) for split in processed.values())
+            )
+            or (isinstance(processed, Dataset) and _can_vectorize_valid_filter(processed, filter_field))
+        )
     )
+    if rank_consensus(local_fast).all_ok:
+        if isinstance(processed, DatasetDict):
+            filtered: Dataset | DatasetDict = DatasetDict(
+                {name: _filter_valid_split_fast(split, filter_field) for name, split in processed.items()}
+            )
+        else:
+            filtered = _filter_valid_split_fast(processed, filter_field)
+    else:
+        filtered = coordinated_filter(
+            processed,
+            functools.partial(is_valid_example, filter_field=filter_field),
+            desc=f"filtering rejected {filter_field}",
+            num_proc=num_proc,
+        )
 
     report_rejected_rows(original_size, dataset_total_size(filtered), f"processing (checked via {filter_field})")
     return filtered
@@ -455,22 +566,24 @@ def _pack_batches(batch_starts: pa.Table, rows: Dataset, seq_length: int, strate
 _DEFAULT_PACK_BATCHES = _pack_batches
 
 
-def _extract_backing_arrow_table(dataset: Dataset) -> pa.Table | None:
-    """Return a zero-copy ``pa.Table`` view of ``dataset`` when unindexed, else ``None``."""
-    if dataset._indices is not None:
-        return None
+def _extract_backing_arrow_table(dataset: Dataset) -> tuple[pa.Table, pa.Array | None] | None:
+    """Return ``(table, indices)`` for ``dataset`` without eagerly materializing ``table.take(indices)``."""
     table = getattr(dataset.data, "table", None)
-    if isinstance(table, pa.Table):
-        return table
-    sub_tables = getattr(dataset.data, "tables", None)
-    if sub_tables:
-        raw = [getattr(sub, "table", None) for sub in sub_tables]
-        if all(isinstance(t, pa.Table) for t in raw):
-            return pa.concat_tables(raw)
-    return None
+    if not isinstance(table, pa.Table):
+        schema = getattr(dataset.data, "schema", None)
+        num_cols = getattr(dataset.data, "num_columns", None)
+        if isinstance(schema, pa.Schema) and isinstance(num_cols, int) and hasattr(dataset.data, "column"):
+            table = pa.Table.from_arrays([dataset.data.column(i) for i in range(num_cols)], schema=schema)
+        else:
+            return None
+    indices = dataset._indices.column(0).combine_chunks() if dataset._indices is not None else None
+    expected_rows = len(indices) if indices is not None else table.num_rows
+    if expected_rows != len(dataset):
+        return None
+    return table, indices
 
 
-def _pack_bfd_in_process(
+def _pack_in_process(
     documents: Dataset,
     seq_length: int,
     strategy: str,
@@ -480,27 +593,38 @@ def _pack_bfd_in_process(
     *,
     load_from_cache_file: bool,
 ) -> Dataset | None:
-    """Pack ``documents`` in-process via GIL-free C99 BFD threads, reusing or writing ``cache_file_path``."""
+    """Pack ``documents`` in-process via GIL-releasing C99/Arrow threads, reusing or writing ``cache_file_path``."""
     caching = datasets.is_caching_enabled()
     if caching and load_from_cache_file and os.path.isfile(cache_file_path):
         return Dataset.from_file(cache_file_path, split=documents.split)
 
-    table = _extract_backing_arrow_table(documents)
-    if table is None or "seq_lengths" in table.column_names:
+    extracted = _extract_backing_arrow_table(documents)
+    if extracted is None:
+        return None
+    table, indices = extracted
+    if "seq_lengths" in table.column_names:
         return None
 
-    n_rows = table.num_rows
-    slices = [table.slice(start, min(PACK_BATCH_ROWS, n_rows - start)) for start in range(0, n_rows, PACK_BATCH_ROWS)]
+    n_rows = len(indices) if indices is not None else table.num_rows
+    bounds = [(start, min(PACK_BATCH_ROWS, n_rows - start)) for start in range(0, n_rows, PACK_BATCH_ROWS)]
+    is_wrapped = strategy == "wrapped"
     split_overflow = strategy == "bfd_split"
-    workers = min(max(1, num_workers), len(slices))
+
+    def _pack_slice(span: tuple[int, int]) -> pa.Table | None:
+        start, length = span
+        sl = table.take(indices.slice(start, length)) if indices is not None else table.slice(start, length)
+        if is_wrapped:
+            return _pack_wrapped_with_document_lengths(sl, seq_length)
+        return pack_bfd_arrow_table(sl, seq_length, split_overflow=split_overflow)
+
+    workers = min(max(1, num_workers), len(bounds))
     if workers > 1:
-        warm_native_bpe_encoder()
+        if not is_wrapped:
+            warm_native_bpe_encoder()
         with ThreadPoolExecutor(max_workers=workers) as pool:
-            packed_slices = list(
-                pool.map(lambda sl: pack_bfd_arrow_table(sl, seq_length, split_overflow=split_overflow), slices)
-            )
+            packed_slices = list(pool.map(_pack_slice, bounds))
     else:
-        packed_slices = [pack_bfd_arrow_table(sl, seq_length, split_overflow=split_overflow) for sl in slices]
+        packed_slices = [_pack_slice(span) for span in bounds]
 
     if any(chunk is None for chunk in packed_slices):
         return None
@@ -508,7 +632,11 @@ def _pack_bfd_in_process(
     packed_table = pa.concat_tables(packed_slices)
     features = Features.from_arrow_schema(packed_table.schema)
     if documents.info.features is not None:
-        preserved = {k: v for k, v in documents.info.features.items() if k in features}
+        preserved = {
+            k: v
+            for k, v in documents.info.features.items()
+            if k in features and not pa.types.is_fixed_size_list(getattr(v, "pa_type", None))
+        }
         features = Features({**features, **preserved})
         packed_table = packed_table.cast(features.arrow_schema)
 
@@ -557,9 +685,9 @@ def coordinated_pack(
     def pack_rows(**operation_kwargs) -> Dataset:
         if not len(dataset):  # inside the work, so a rank's empty shard raises on every rank
             raise ValueError(f"Cannot pack the {split} split: it has no rows.")
-        if strategy in ("bfd", "bfd_split") and _pack_batches is _DEFAULT_PACK_BATCHES:
+        if strategy in ("bfd", "bfd_split", "wrapped") and _pack_batches is _DEFAULT_PACK_BATCHES:
             fast_workers = operation_kwargs.get("num_proc") or 1
-            fast_packed = _pack_bfd_in_process(
+            fast_packed = _pack_in_process(
                 documents,
                 seq_length,
                 strategy,

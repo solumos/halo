@@ -64,7 +64,9 @@ def _extract_fast_ipc_table(dataset: Dataset) -> pa.Table | None:
     """Return the backing ``pa.Table`` when ``dataset`` can be written directly as Arrow IPC streams, else ``None``."""
     if not isinstance(dataset, Dataset):
         return None
-    if dataset._format_type is not None or dataset._format_columns is not None or dataset._format_kwargs:
+    if dataset._format_type is not None or dataset._format_kwargs:
+        return None
+    if dataset._format_columns is not None and set(dataset._format_columns) != set(dataset.column_names):
         return None
     if dataset.info.features is None or len(dataset) == 0:
         return None

@@ -309,11 +309,13 @@ def rank_stable_dataset_id(dataset: Dataset) -> str:
 
 
 def carry_cache_key(source: Dataset, derived: Dataset, step: str) -> Dataset:
-    """Stamp ``derived`` with ``source``'s key extended by ``step``: ``datasets`` copies the stamp unchanged, which
-    would key the derived rows like their source. An unstamped ``source`` leaves ``derived`` as it is."""
+    """Stamp ``derived`` with a filename-safe hash of ``source``'s key and ``step``: ``datasets`` copies the stamp
+    unchanged, which would key the derived rows like their source. An unstamped ``source`` leaves ``derived`` as it
+    is."""
     stamp = getattr(source, CACHE_KEY_ATTR, None)
     if stamp:
-        stamp_cache_key(derived, f"{stamp}|{step}")
+        derived_id = hashlib.md5(f"{stamp}|{step}".encode()).hexdigest()
+        stamp_cache_key(derived, f"derived_{derived_id}")
     return derived
 
 

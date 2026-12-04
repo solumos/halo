@@ -12,7 +12,7 @@ from halo.data.pipeline.coordinated_map import coordinated_filter
 from halo.data.pipeline.map_cache_key import carry_cache_key, stamp_cache_key
 from halo.data.sources.paths import TRAIN_TEST_SPLITS, eval_split_name
 from halo.data.vlm_detection import VLM_RAW_IMAGE_COLUMNS
-from halo.runtime.consensus import barrier_on_exit
+from halo.runtime.consensus import barrier_on_exit, rank_consensus
 
 
 def _rendered_splits(dataset: DatasetDict) -> list[str]:
@@ -85,17 +85,19 @@ def filter_empty_conversations(dataset: Dataset, conversation_field: str, split_
     # Unstamped, the cache name reads the file paths and row count, which an in-place re-save keeps.
     stamp_cache_key(dataset, dataset._fingerprint)
     n_rows = len(dataset)
-    if n_rows == 0:
-        return dataset
-
-    valid_mask = _resolve_non_empty_mask(dataset, conversation_field)
-    if valid_mask is not None and len(valid_mask) == n_rows:
+    valid_mask = _resolve_non_empty_mask(dataset, conversation_field) if n_rows > 0 else None
+    local_fast = (n_rows == 0) or (valid_mask is not None and len(valid_mask) == n_rows)
+    if rank_consensus(local_fast).all_ok:
+        if n_rows == 0:
+            return dataset
         kept_count = int(pc.sum(valid_mask).as_py() or 0)
         if kept_count == n_rows:
             return dataset
         keep_indices = np.flatnonzero(valid_mask.to_numpy(zero_copy_only=False))
         return carry_cache_key(
-            dataset, dataset.select(keep_indices), f"filter_empty:{conversation_field}:{split_name}"
+            dataset,
+            dataset.select(keep_indices, keep_in_memory=True),
+            f"filter_empty:{conversation_field}:{split_name}",
         )
 
     def has_valid_conversation(example):

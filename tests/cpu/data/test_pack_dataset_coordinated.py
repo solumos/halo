@@ -11,7 +11,7 @@ from typing import get_args
 
 import numpy as np
 import pytest
-from datasets import Dataset
+from datasets import Dataset, concatenate_datasets
 from trl.data_utils import pack_dataset
 
 from halo.data.pipeline.coordinated_map import _TRL_PACKERS, coordinated_pack, scratch_dataset_maps
@@ -197,9 +197,9 @@ def test_an_unknown_strategy_is_refused_by_name(documents):
         coordinated_pack(documents, _SEQ_LENGTH, "best_fit")
 
 
-@pytest.mark.parametrize("strategy", ("bfd", "bfd_split"))
-def test_coordinated_pack_bfd_in_process_cached_and_scratch_without_map(tmp_path, monkeypatch, strategy):
-    """BFD/BFD-split pack runs in-process via C99 threads without Dataset.map in cached and scratch modes."""
+@pytest.mark.parametrize("strategy", ("bfd", "bfd_split", "wrapped"))
+def test_coordinated_pack_in_process_cached_and_scratch_without_map(tmp_path, monkeypatch, strategy):
+    """BFD, BFD-split, and wrapped packing run in-process without Dataset.map, including on selected/concat inputs."""
     rng = np.random.default_rng(7)
     lengths = rng.integers(1, 2 * _SEQ_LENGTH, _DOCUMENTS)
     ids = [rng.integers(1, 500, int(n)).tolist() for n in lengths]
@@ -208,26 +208,38 @@ def test_coordinated_pack_bfd_in_process_cached_and_scratch_without_map(tmp_path
     reference = pack_dataset(ds, _SEQ_LENGTH, strategy, map_kwargs={"keep_in_memory": True}).remove_columns(
         "attention_mask"
     )
+    halo_columns = ["seq_lengths"] if strategy == "wrapped" else []
 
     def _forbid_map(*args, **kwargs):
-        raise AssertionError("coordinated_pack BFD must pack in-process without calling Dataset.map")
+        raise AssertionError(f"coordinated_pack({strategy}) must pack in-process without calling Dataset.map")
 
     monkeypatch.setattr(Dataset, "map", _forbid_map)
     monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / f"cache-{strategy}"))
     cached = coordinated_pack(ds, _SEQ_LENGTH, strategy, num_proc=3)
-    assert _rows(cached) == _rows(reference)
-    assert cached.features == reference.features
+    assert _rows(cached.remove_columns(halo_columns)) == _rows(reference)
+    assert cached.remove_columns(halo_columns).features == reference.features
 
     # Follower cache hit must also bypass Dataset.map and reuse the cached Arrow file.
     follower = coordinated_pack(ds, _SEQ_LENGTH, strategy, num_proc=1)
-    assert _rows(follower) == _rows(reference)
+    assert _rows(follower) == _rows(cached)
 
     # Inside scratch_dataset_maps (prepare_dataset --mode chat --pack_sequences), packs purely in memory.
     with scratch_dataset_maps(str(tmp_path / f"scratch-{strategy}")):
         in_mem = coordinated_pack(ds, _SEQ_LENGTH, strategy, num_proc=3)
-        assert _rows(in_mem) == _rows(reference)
-        assert in_mem.features == reference.features
+        assert _rows(in_mem) == _rows(cached)
+        assert in_mem.features == cached.features
         assert in_mem._fingerprint
+
+        # Concatenated + selected (> PACK_BATCH_ROWS = 1000 rows, multi-worker) packs bit-exact without Dataset.map.
+        cat_ds = concatenate_datasets([ds.select(range(0, 1200)), ds.select(range(1200, len(ds)))])
+        sel_idx = list(range(len(cat_ds) - 1, 0, -2))[:1200]
+        sel_ds = cat_ds.select(sel_idx, keep_in_memory=True)
+        packed_sel = coordinated_pack(sel_ds, _SEQ_LENGTH, strategy, num_proc=2)
+        ref_sel = pack_dataset(sel_ds, _SEQ_LENGTH, strategy, map_kwargs={"keep_in_memory": True}).remove_columns(
+            "attention_mask"
+        )
+        assert _rows(packed_sel.remove_columns(halo_columns)) == _rows(ref_sel)
+        assert [sum(sl) for sl in packed_sel["seq_lengths"]] == [len(r) for r in packed_sel["input_ids"]]
 
 
 if __name__ == "__main__":
