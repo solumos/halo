@@ -107,5 +107,30 @@ def test_subsequent_logging_steps_reuse_agreed_shape_without_rank_max(recording_
         cb.on_step_end(args=None, state=_State(global_step=3), control=None)
 
 
+def test_declined_wiring_issues_no_collective_on_any_step(recording_dist):
+    """When on_train_begin declines wiring from rank-uniform config (e.g. moe_balancing=none), on_step_end must not
+    issue per-step rank_max collectives."""
+    model = torch.nn.Linear(2, 2)
+    model.config = type("Cfg", (), {"output_router_logits": False})()
+    cb = MoEMetricsCallback(topk=1, enable_router_logits=False, log_every_n_steps=1)
+    cb.on_train_begin(args=None, state=_State(global_step=0), control=None, model=model)
+
+    cb.on_step_end(args=None, state=_State(global_step=1), control=None)
+    cb.on_step_end(args=None, state=_State(global_step=2), control=None)
+    assert recording_dist.calls == [], "declined wiring must never trigger rank_max collectives"
+
+
+def test_wired_empty_hooks_cache_zero_shape_after_step_one(recording_dist):
+    """When hooks are wired but capture nothing on step 1 (e.g. EP bypasses HF routers), later steps skip rank_max."""
+    cb = _callback([None, None])
+    cb._hook_handles = [object()]
+
+    cb.on_step_end(args=None, state=_State(global_step=1), control=None)
+    assert recording_dist.calls == [(2,)], "step 1 checks global shape once"
+
+    cb.on_step_end(args=None, state=_State(global_step=2), control=None)
+    assert recording_dist.calls == [(2,)], "step 2 reuses cached empty shape without another rank_max"
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
