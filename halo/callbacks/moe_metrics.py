@@ -396,7 +396,7 @@ class MoEMetricsCallback(MoELoadMetricsBase):
         local_max_e = max((c.shape[0] for c in active), default=0)
         if self._agreed_shape is None:
             num_layers, max_e = rank_max([len(counters), local_max_e], group=self.reduce_group)
-            if self._hook_handles and ((num_layers > 0 and max_e > 0) or state.global_step >= 1):
+            if (num_layers > 0 and max_e > 0) or (self._hook_handles and state.global_step >= 1):
                 self._agreed_shape = (num_layers, max_e)
         else:
             num_layers, max_e = self._agreed_shape
