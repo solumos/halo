@@ -1,0 +1,52 @@
+# Custom reference-protocol benchmark row for Muse Spark Open (opt-meta).
+# Kept outside scripts/benchmarks/reference/ so the stock reference kit stays byte-identical to base_commit.
+
+defaults:
+  steps: 25
+  max_batch_probe: 6
+  checks: [batch_digests, step1_loss, loss_band, loss_mean]
+
+sweep_points: &sweep
+  - {seq: 1024, batch: 1}
+  - {seq: 1024, batch: max}
+  - {seq: 2048, batch: 1}
+  - {seq: 2048, batch: max}
+  - {seq: 4096, batch: 1}
+  - {seq: 4096, batch: max}
+  - {seq: 8192, batch: 1}
+  - {seq: 8192, batch: max}
+  - {seq: 16384, batch: 1}
+  - {seq: 16384, batch: max}
+  - {seq: 32768, batch: 1}
+  - {seq: 32768, batch: max}
+
+rows:
+  - id: muse-spark-open-sft-lora-ep8
+    category: step-time
+    method: sft
+    script: scripts/training/sft.py
+    recipe: examples/sft/muse_spark/muse-spark-open-ep8-lora.yaml
+    config: scripts/benchmarks/muse_spark/muse-spark-open-sft-lora-ep8.yaml
+    launcher: torchrun
+    nproc: 8
+    dp: 8
+    unit: tokens
+    max_batch_tokens: 49152
+    env: {PYTORCH_CUDA_ALLOC_CONF: "expandable_segments:True"}
+    model:
+      id: unsloth/Muse-Spark-Open-816B-A42B
+      revision: 49cade7b0c6ed297f0434229ac67eea5f9ae1220
+    dataset:
+      id: HuggingFaceH4/ultrachat_200k
+      config: null
+      split: train_sft
+      revision: 8049631c405ae6576f93f445c6b8166f76f5505a
+    points: *sweep
+    status: ready
+    fits: >-
+      8x B300 (275,040 MiB/GPU) with expandable_segments:True: base_commit fits packed 4096x1 with 950-2,330 MiB
+      free and OOMs packed 8192x1 (agent-docs/models/muse-spark.md).
+    notes: >-
+      Muse Spark Open 822B (799B routed experts, bf16) attention LoRA (r32, alpha 64) under EP8 on 8x B300.
+      Capped at 49,152 tokens per micro-batch to stay below DeepEP elastic ep8 deadlock (~64k tokens/rank).
+      Reuses scripts/benchmarks/reference/{data,recording,launching,judging,provenance}.py verbatim.
