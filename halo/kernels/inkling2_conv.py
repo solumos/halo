@@ -13,7 +13,7 @@ import triton
 import triton.language as tl
 from torch.autograd.function import once_differentiable
 
-_STATIC_BLOCK_T = 64
+_STATIC_BLOCK_T = 32
 _STATIC_BLOCK_C = 128
 _DYNAMIC_BLOCK_T = 16
 _WGRAD_BLOCK_T = 128
@@ -53,21 +53,31 @@ def _static_conv_fwd_kernel(
     HAS_MASK: tl.constexpr,
     HAS_POS: tl.constexpr,
     HAS_ADD_RES: tl.constexpr,
+    EVEN_C: tl.constexpr,
     KERNEL_SIZE: tl.constexpr,
     BLOCK_T: tl.constexpr,
     BLOCK_C: tl.constexpr,
 ):
-    b = tl.program_id(0).to(tl.int64)
+    # Vary channel block fastest so all channels of a token tile hit sequential DRAM rows and share pos/mask in L2.
+    c = tl.program_id(0).to(tl.int64) * BLOCK_C + tl.arange(0, BLOCK_C)
     t = tl.program_id(1).to(tl.int64) * BLOCK_T + tl.arange(0, BLOCK_T)
-    c = tl.program_id(2).to(tl.int64) * BLOCK_C + tl.arange(0, BLOCK_C)
+    b = tl.program_id(2).to(tl.int64)
     t_in = t < seq_len
     c_in = c < hidden
-    tc_in = t_in[:, None] & c_in[None, :]
+    tc_in = t_in[:, None] if EVEN_C else (t_in[:, None] & c_in[None, :])
 
     x_base = b * seq_len * hidden
     res = tl.load(x_ptr + x_base + t[:, None] * hidden + c[None, :], mask=tc_in, other=0.0).to(tl.float32)
     pos = tl.load(pos_ptr + b * pos_batch_stride + t, mask=t_in, other=0).to(tl.int64) if HAS_POS else t
-    acc = res + tl.load(bias_ptr + c, mask=c_in, other=0.0).to(tl.float32)[None, :] if HAS_BIAS else res
+    if HAS_BIAS:
+        bias_c = (
+            tl.load(bias_ptr + c).to(tl.float32)
+            if EVEN_C
+            else tl.load(bias_ptr + c, mask=c_in, other=0.0).to(tl.float32)
+        )
+        acc = res + bias_c[None, :]
+    else:
+        acc = res
 
     for lag in tl.static_range(KERNEL_SIZE):
         if lag == 0:
@@ -81,22 +91,36 @@ def _static_conv_fwd_kernel(
             src_t_safe = tl.maximum(src_t, 0)
             x_lag = tl.load(
                 x_ptr + x_base + src_t_safe[:, None] * hidden + c[None, :],
-                mask=valid_t[:, None] & c_in[None, :],
+                mask=valid_t[:, None] if EVEN_C else (valid_t[:, None] & c_in[None, :]),
                 other=0.0,
             ).to(tl.float32)
             if HAS_MASK:
                 m_lag = tl.load(mask_ptr + b * seq_len + src_t_safe, mask=valid_t, other=0).to(tl.float32)
                 x_lag = tl.where(m_lag[:, None] != 0.0, x_lag, 0.0)
-        w = tl.load(weight_ptr + c * KERNEL_SIZE + (KERNEL_SIZE - 1 - lag), mask=c_in, other=0.0).to(tl.float32)
+        w = (
+            tl.load(weight_ptr + c * KERNEL_SIZE + (KERNEL_SIZE - 1 - lag)).to(tl.float32)
+            if EVEN_C
+            else tl.load(weight_ptr + c * KERNEL_SIZE + (KERNEL_SIZE - 1 - lag), mask=c_in, other=0.0).to(tl.float32)
+        )
         acc += x_lag * w[None, :]
 
     conv_out = (acc * inv_scale).to(x_ptr.dtype.element_ty)
     if HAS_ADD_RES:
-        add_r = tl.load(add_res_ptr + x_base + t[:, None] * hidden + c[None, :], mask=tc_in, other=0.0).to(tl.float32)
+        add_r = tl.load(
+            add_res_ptr + x_base + t[:, None] * hidden + c[None, :],
+            mask=tc_in,
+            other=0.0,
+            eviction_policy="evict_first",
+        ).to(tl.float32)
         val = add_r + conv_out.to(tl.float32)
     else:
         val = conv_out.to(tl.float32)
-    tl.store(out_ptr + x_base + t[:, None] * hidden + c[None, :], val.to(out_ptr.dtype.element_ty), mask=tc_in)
+    tl.store(
+        out_ptr + x_base + t[:, None] * hidden + c[None, :],
+        val.to(out_ptr.dtype.element_ty),
+        mask=tc_in,
+        eviction_policy="evict_first",
+    )
 
 
 @triton.jit(do_not_specialize=["batch", "seq_len", "pos_batch_stride"])
@@ -115,16 +139,17 @@ def _static_conv_dx_bwd_kernel(
     HAS_MASK: tl.constexpr,
     HAS_POS: tl.constexpr,
     WRITE_D_ADD_RES: tl.constexpr,
+    EVEN_C: tl.constexpr,
     KERNEL_SIZE: tl.constexpr,
     BLOCK_T: tl.constexpr,
     BLOCK_C: tl.constexpr,
 ):
-    b = tl.program_id(0).to(tl.int64)
+    c = tl.program_id(0).to(tl.int64) * BLOCK_C + tl.arange(0, BLOCK_C)
     t = tl.program_id(1).to(tl.int64) * BLOCK_T + tl.arange(0, BLOCK_T)
-    c = tl.program_id(2).to(tl.int64) * BLOCK_C + tl.arange(0, BLOCK_C)
+    b = tl.program_id(2).to(tl.int64)
     t_in = t < seq_len
     c_in = c < hidden
-    tc_in = t_in[:, None] & c_in[None, :]
+    tc_in = t_in[:, None] if EVEN_C else (t_in[:, None] & c_in[None, :])
 
     x_base = b * seq_len * hidden
     g0 = tl.load(dy_ptr + x_base + t[:, None] * hidden + c[None, :], mask=tc_in, other=0.0).to(tl.float32)
@@ -133,6 +158,7 @@ def _static_conv_dx_bwd_kernel(
             d_add_res_ptr + x_base + t[:, None] * hidden + c[None, :],
             g0.to(d_add_res_ptr.dtype.element_ty),
             mask=tc_in,
+            eviction_policy="evict_first",
         )
     conv_dx = tl.zeros((BLOCK_T, BLOCK_C), dtype=tl.float32)
 
@@ -154,10 +180,14 @@ def _static_conv_dx_bwd_kernel(
                 valid_dst = dst_in
             g_dst = tl.load(
                 dy_ptr + x_base + dst_t_safe[:, None] * hidden + c[None, :],
-                mask=valid_dst[:, None] & c_in[None, :],
+                mask=valid_dst[:, None] if EVEN_C else (valid_dst[:, None] & c_in[None, :]),
                 other=0.0,
             ).to(tl.float32)
-        w = tl.load(weight_ptr + c * KERNEL_SIZE + (KERNEL_SIZE - 1 - lag), mask=c_in, other=0.0).to(tl.float32)
+        w = (
+            tl.load(weight_ptr + c * KERNEL_SIZE + (KERNEL_SIZE - 1 - lag)).to(tl.float32)
+            if EVEN_C
+            else tl.load(weight_ptr + c * KERNEL_SIZE + (KERNEL_SIZE - 1 - lag), mask=c_in, other=0.0).to(tl.float32)
+        )
         conv_dx += g_dst * w[None, :]
 
     if HAS_MASK:
@@ -168,6 +198,7 @@ def _static_conv_dx_bwd_kernel(
         dx_ptr + x_base + t[:, None] * hidden + c[None, :],
         ((g0 + conv_dx) * inv_scale).to(dx_ptr.dtype.element_ty),
         mask=tc_in,
+        eviction_policy="evict_first",
     )
 
 
@@ -248,7 +279,15 @@ class _FusedStaticShortConv(torch.autograd.Function):
         x_c = hidden_states.contiguous()
         w_c = weight.contiguous()
         b_c = None if bias is None else bias.contiguous()
-        m_c = None if conv_mask is None else conv_mask.bool().contiguous().reshape(batch, seq_len)
+        m_c = (
+            None
+            if conv_mask is None
+            else (
+                conv_mask
+                if conv_mask.dtype == torch.bool and conv_mask.is_contiguous()
+                else conv_mask.bool().contiguous()
+            ).reshape(batch, seq_len)
+        )
         p_c = None if position_ids is None else position_ids.contiguous()
         res_c = None if add_residual is None else add_residual.contiguous()
         pos_batch_stride = 0 if (p_c is None or p_c.shape[0] == 1) else seq_len
@@ -256,7 +295,7 @@ class _FusedStaticShortConv(torch.autograd.Function):
 
         out = torch.empty(x_c.shape, device=x_c.device, dtype=target_dtype)
         if batch > 0 and seq_len > 0 and hidden > 0:
-            grid = (batch, triton.cdiv(seq_len, _STATIC_BLOCK_T), triton.cdiv(hidden, _STATIC_BLOCK_C))
+            grid = (triton.cdiv(hidden, _STATIC_BLOCK_C), triton.cdiv(seq_len, _STATIC_BLOCK_T), batch)
             _static_conv_fwd_kernel[grid](
                 x_c,
                 w_c,
@@ -274,6 +313,7 @@ class _FusedStaticShortConv(torch.autograd.Function):
                 HAS_MASK=m_c is not None,
                 HAS_POS=p_c is not None,
                 HAS_ADD_RES=res_c is not None,
+                EVEN_C=hidden % _STATIC_BLOCK_C == 0,
                 KERNEL_SIZE=kernel_size,
                 BLOCK_T=_STATIC_BLOCK_T,
                 BLOCK_C=_STATIC_BLOCK_C,
@@ -335,7 +375,7 @@ class _FusedStaticShortConv(torch.autograd.Function):
             if need_add_res:
                 grad_add_res = torch.empty(dy_c.shape, device=dy_c.device, dtype=add_res_dtype)
             if batch > 0 and seq_len > 0 and hidden > 0:
-                grid = (batch, triton.cdiv(seq_len, _STATIC_BLOCK_T), triton.cdiv(hidden, _STATIC_BLOCK_C))
+                grid = (triton.cdiv(hidden, _STATIC_BLOCK_C), triton.cdiv(seq_len, _STATIC_BLOCK_T), batch)
                 _static_conv_dx_bwd_kernel[grid](
                     dy_c,
                     w_c,
@@ -351,6 +391,7 @@ class _FusedStaticShortConv(torch.autograd.Function):
                     HAS_MASK=m_c is not None,
                     HAS_POS=p_c is not None,
                     WRITE_D_ADD_RES=need_add_res,
+                    EVEN_C=hidden % _STATIC_BLOCK_C == 0,
                     KERNEL_SIZE=kernel_size,
                     BLOCK_T=_STATIC_BLOCK_T,
                     BLOCK_C=_STATIC_BLOCK_C,
@@ -423,18 +464,19 @@ def _dynamic_conv_fwd_kernel(
     inv_scale,
     HAS_MASK: tl.constexpr,
     HAS_POS: tl.constexpr,
+    EVEN_D: tl.constexpr,
     KERNEL_SIZE: tl.constexpr,
     BLOCK_T: tl.constexpr,
     BLOCK_D: tl.constexpr,
 ):
-    """One ``(b, t_block, head)`` tile over ``[BLOCK_T, head_dim]`` so static weights load once per tile."""
-    b = tl.program_id(0).to(tl.int64)
+    """One ``(head, t_block, b)`` tile over ``[BLOCK_T, head_dim]``; varying head fastest shares ``dyn_w``/``x`` in L2."""
+    h = tl.program_id(0).to(tl.int64)
     t = tl.program_id(1).to(tl.int64) * BLOCK_T + tl.arange(0, BLOCK_T)
-    h = tl.program_id(2).to(tl.int64)
+    b = tl.program_id(2).to(tl.int64)
     d = tl.arange(0, BLOCK_D)
     t_in = t < seq_len
     d_in = d < head_dim
-    td_in = t_in[:, None] & d_in[None, :]
+    td_in = t_in[:, None] if EVEN_D else (t_in[:, None] & d_in[None, :])
 
     hidden = num_heads * head_dim
     c = h * head_dim + d
@@ -457,13 +499,17 @@ def _dynamic_conv_fwd_kernel(
             src_t_safe = tl.maximum(src_t, 0)
             x_lag = tl.load(
                 x_ptr + x_base + src_t_safe[:, None] * hidden + c[None, :],
-                mask=valid_t[:, None] & d_in[None, :],
+                mask=valid_t[:, None] if EVEN_D else (valid_t[:, None] & d_in[None, :]),
                 other=0.0,
             ).to(tl.float32)
             if HAS_MASK:
                 m_lag = tl.load(mask_ptr + b * seq_len + src_t_safe, mask=valid_t, other=0).to(tl.float32)
                 x_lag = tl.where(m_lag[:, None] != 0.0, x_lag, 0.0)
-        sw = tl.load(static_w_ptr + lag * hidden + c, mask=d_in, other=0.0).to(tl.float32)
+        sw = (
+            tl.load(static_w_ptr + lag * hidden + c).to(tl.float32)
+            if EVEN_D
+            else tl.load(static_w_ptr + lag * hidden + c, mask=d_in, other=0.0).to(tl.float32)
+        )
         dw = tl.load(dyn_w_ptr + dyn_base + lag, mask=t_in, other=0.0).to(tl.float32)
         acc += x_lag * (sw[None, :] + dw[:, None])
 
@@ -471,6 +517,7 @@ def _dynamic_conv_fwd_kernel(
         out_ptr + x_base + t[:, None] * hidden + c[None, :],
         (acc * inv_scale).to(out_ptr.dtype.element_ty),
         mask=td_in,
+        eviction_policy="evict_first",
     )
 
 
@@ -494,26 +541,27 @@ def _dynamic_conv_bwd_kernel(
     HAS_POS: tl.constexpr,
     COMPUTE_DX: tl.constexpr,
     COMPUTE_DDYN: tl.constexpr,
+    EVEN_D: tl.constexpr,
     KERNEL_SIZE: tl.constexpr,
     BLOCK_T: tl.constexpr,
     BLOCK_D: tl.constexpr,
 ):
-    """Fused ``dx`` and ``d_dyn_w`` backward for one ``(b, t_block, head)`` tile with zero atomics."""
-    b = tl.program_id(0).to(tl.int64)
+    """Fused ``dx`` and ``d_dyn_w`` backward for one ``(head, t_block, b)`` tile with zero atomics."""
+    h = tl.program_id(0).to(tl.int64)
     t = tl.program_id(1).to(tl.int64) * BLOCK_T + tl.arange(0, BLOCK_T)
-    h = tl.program_id(2).to(tl.int64)
+    b = tl.program_id(2).to(tl.int64)
     d = tl.arange(0, BLOCK_D)
     t_in = t < seq_len
     d_in = d < head_dim
-    td_in = t_in[:, None] & d_in[None, :]
+    td_in = t_in[:, None] if EVEN_D else (t_in[:, None] & d_in[None, :])
 
     hidden = num_heads * head_dim
     c = h * head_dim + d
     x_base = b * seq_len * hidden
     g0 = tl.load(dy_ptr + x_base + t[:, None] * hidden + c[None, :], mask=td_in, other=0.0).to(tl.float32) * inv_scale
+    pos = tl.load(pos_ptr + b * pos_batch_stride + t, mask=t_in, other=0).to(tl.int64) if HAS_POS else t
 
     if COMPUTE_DDYN:
-        pos = tl.load(pos_ptr + b * pos_batch_stride + t, mask=t_in, other=0).to(tl.int64) if HAS_POS else t
         bt = b * seq_len + t
         dyn_base = (bt * num_heads + h) * KERNEL_SIZE
         for lag in tl.static_range(KERNEL_SIZE):
@@ -522,22 +570,26 @@ def _dynamic_conv_bwd_kernel(
             src_t_safe = tl.maximum(src_t, 0)
             x_lag = tl.load(
                 x_ptr + x_base + src_t_safe[:, None] * hidden + c[None, :],
-                mask=valid_t[:, None] & d_in[None, :],
+                mask=valid_t[:, None] if EVEN_D else (valid_t[:, None] & d_in[None, :]),
                 other=0.0,
             ).to(tl.float32)
             if HAS_MASK:
                 m_lag = tl.load(mask_ptr + b * seq_len + src_t_safe, mask=valid_t, other=0).to(tl.float32)
                 x_lag = tl.where(m_lag[:, None] != 0.0, x_lag, 0.0)
             val = tl.sum(g0 * x_lag, axis=1)
-            tl.store(ddyn_w_ptr + dyn_base + lag, val.to(ddyn_w_ptr.dtype.element_ty), mask=t_in)
+            tl.store(
+                ddyn_w_ptr + dyn_base + lag,
+                val.to(ddyn_w_ptr.dtype.element_ty),
+                mask=t_in,
+                eviction_policy="evict_first",
+            )
 
     if COMPUTE_DX:
         conv_dx = tl.zeros((BLOCK_T, BLOCK_D), dtype=tl.float32)
         for lag in tl.static_range(KERNEL_SIZE):
             if lag == 0:
                 if HAS_POS:
-                    p0 = tl.load(pos_ptr + b * pos_batch_stride + t, mask=t_in, other=0).to(tl.int64)
-                    valid_dst = t_in & (p0 >= 0)
+                    valid_dst = t_in & (pos >= 0)
                     g_dst = tl.where(valid_dst[:, None], g0, 0.0)
                 else:
                     valid_dst = t_in
@@ -555,12 +607,16 @@ def _dynamic_conv_bwd_kernel(
                 g_dst = (
                     tl.load(
                         dy_ptr + x_base + dst_t_safe[:, None] * hidden + c[None, :],
-                        mask=valid_dst[:, None] & d_in[None, :],
+                        mask=valid_dst[:, None] if EVEN_D else (valid_dst[:, None] & d_in[None, :]),
                         other=0.0,
                     ).to(tl.float32)
                     * inv_scale
                 )
-            sw = tl.load(static_w_ptr + lag * hidden + c, mask=d_in, other=0.0).to(tl.float32)
+            sw = (
+                tl.load(static_w_ptr + lag * hidden + c).to(tl.float32)
+                if EVEN_D
+                else tl.load(static_w_ptr + lag * hidden + c, mask=d_in, other=0.0).to(tl.float32)
+            )
             dst_bt = b * seq_len + dst_t_safe
             dw = tl.load(dyn_w_ptr + (dst_bt * num_heads + h) * KERNEL_SIZE + lag, mask=valid_dst, other=0.0).to(
                 tl.float32
@@ -573,6 +629,7 @@ def _dynamic_conv_bwd_kernel(
             dx_ptr + x_base + t[:, None] * hidden + c[None, :],
             (g0 + conv_dx).to(dx_ptr.dtype.element_ty),
             mask=td_in,
+            eviction_policy="evict_first",
         )
 
 
@@ -643,14 +700,22 @@ class _FusedDynamicShortConv(torch.autograd.Function):
         x_c = hidden_states.contiguous()
         sw_c = static_weight.contiguous()
         dw_c = dynamic_weights.contiguous().reshape(batch, seq_len, num_heads, kernel_size)
-        m_c = None if conv_mask is None else conv_mask.bool().contiguous().reshape(batch, seq_len)
+        m_c = (
+            None
+            if conv_mask is None
+            else (
+                conv_mask
+                if conv_mask.dtype == torch.bool and conv_mask.is_contiguous()
+                else conv_mask.bool().contiguous()
+            ).reshape(batch, seq_len)
+        )
         p_c = None if position_ids is None else position_ids.contiguous()
         pos_batch_stride = 0 if (p_c is None or p_c.shape[0] == 1) else seq_len
 
         out = torch.empty_like(x_c)
         block_d = triton.next_power_of_2(head_dim)
         if batch > 0 and seq_len > 0 and num_heads > 0 and head_dim > 0:
-            grid = (batch, triton.cdiv(seq_len, _DYNAMIC_BLOCK_T), num_heads)
+            grid = (num_heads, triton.cdiv(seq_len, _DYNAMIC_BLOCK_T), batch)
             _dynamic_conv_fwd_kernel[grid](
                 x_c,
                 sw_c,
@@ -666,6 +731,7 @@ class _FusedDynamicShortConv(torch.autograd.Function):
                 inv_scale,
                 HAS_MASK=m_c is not None,
                 HAS_POS=p_c is not None,
+                EVEN_D=head_dim == block_d,
                 KERNEL_SIZE=kernel_size,
                 BLOCK_T=_DYNAMIC_BLOCK_T,
                 BLOCK_D=block_d,
@@ -726,7 +792,7 @@ class _FusedDynamicShortConv(torch.autograd.Function):
 
         if (need_dx or need_ddyn) and batch > 0 and seq_len > 0 and num_heads > 0 and head_dim > 0:
             block_d = triton.next_power_of_2(head_dim)
-            grid = (batch, triton.cdiv(seq_len, _DYNAMIC_BLOCK_T), num_heads)
+            grid = (num_heads, triton.cdiv(seq_len, _DYNAMIC_BLOCK_T), batch)
             _dynamic_conv_bwd_kernel[grid](
                 x_c if x_c is not None else dy_c,
                 sw_c if sw_c is not None else dy_c,
@@ -746,6 +812,7 @@ class _FusedDynamicShortConv(torch.autograd.Function):
                 HAS_POS=p_c is not None,
                 COMPUTE_DX=need_dx,
                 COMPUTE_DDYN=need_ddyn,
+                EVEN_D=head_dim == block_d,
                 KERNEL_SIZE=kernel_size,
                 BLOCK_T=_DYNAMIC_BLOCK_T,
                 BLOCK_D=block_d,

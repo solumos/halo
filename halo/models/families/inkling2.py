@@ -236,7 +236,9 @@ class _FusedFrozenBaseLoraLinear(torch.autograd.Function):
             dy_2d = dy_2d.contiguous()
         grad_b = None
         if need_b:
-            grad_b = torch.mm(dy_2d.t(), h * scaling)
+            grad_b = torch.mm(dy_2d.t(), h)
+            if scaling != 1.0:
+                grad_b.mul_(scaling)
             if grad_b.dtype != b_dtype:
                 grad_b = grad_b.to(b_dtype)
         dh = None
@@ -555,7 +557,9 @@ class _FusedSharedInputProjections(torch.autograd.Function):
             if rank > 0:
                 pos = lora_pos[idx]
                 if need_b:
-                    gb = torch.mm(dy.t(), h_slices[pos] * scaling)
+                    gb = torch.mm(dy.t(), h_slices[pos])
+                    if scaling != 1.0:
+                        gb.mul_(scaling)
                     if gb.dtype != b_dtype:
                         gb = gb.to(b_dtype)
                     grad_tensors[off + 2] = gb
@@ -1052,6 +1056,9 @@ def _text_model_forward(upstream):
             "full_attention": inkling2_modeling.get_relative_distance(inputs_embeds, None, is_sliding=False),
             "sliding_attention": inkling2_modeling.get_relative_distance(inputs_embeds, None, is_sliding=True),
         }
+        conv_mask = causal_mask_mapping["linear_attention"]
+        if conv_mask is not None and (conv_mask.dtype != torch.bool or not conv_mask.is_contiguous()):
+            conv_mask = conv_mask.bool().contiguous()
         hidden_states = inputs_embeds
         blocks: list[torch.Tensor] = []
         for decoder_layer in self.layers:
@@ -1062,7 +1069,7 @@ def _text_model_forward(upstream):
                 *blocks,
                 attention_mask=causal_mask_mapping[decoder_layer.attention_type],
                 relative_distance=relative_distance_mapping[decoder_layer.attention_type],
-                conv_mask=causal_mask_mapping["linear_attention"],
+                conv_mask=conv_mask,
                 cache=None,
                 position_ids=position_ids,
                 **kwargs,
@@ -1403,14 +1410,35 @@ def _run_fused_gated_attention(
         q_mod, (inkling2_modeling.Inkling2QueryProjection, inkling2_loop_modeling.Inkling2LoopQueryProjection)
     ):
         candidates.append(("q", q_mod.linear))
-    if key_hidden_states is hidden_states and _is_plain_wrapper(
-        k_mod, (inkling2_modeling.Inkling2KeyValueProjection, inkling2_loop_modeling.Inkling2LoopKeyValueProjection)
-    ):
+    dynamic_sconv_types = (
+        inkling2_modeling.Inkling2DynamicShortConvolution,
+        inkling2_loop_modeling.Inkling2LoopDynamicShortConvolution,
+    )
+    kv_proj_types = (
+        inkling2_modeling.Inkling2KeyValueProjection,
+        inkling2_loop_modeling.Inkling2LoopKeyValueProjection,
+    )
+    sconv_mask_ok = conv_mask is None or (
+        conv_mask.is_cuda and conv_mask.numel() == hidden_states.shape[0] * hidden_states.shape[1]
+    )
+    k_sconv_pos: torch.Tensor | None = None
+    v_sconv_pos: torch.Tensor | None = None
+    if key_hidden_states is hidden_states and _is_plain_wrapper(k_mod, kv_proj_types):
         candidates.append(("k", k_mod.linear))
-    if value_hidden_states is hidden_states and _is_plain_wrapper(
-        v_mod, (inkling2_modeling.Inkling2KeyValueProjection, inkling2_loop_modeling.Inkling2LoopKeyValueProjection)
-    ):
+        k_sconv = getattr(k_mod, "sconv", None)
+        if kwargs.get("seq_idx") is None and sconv_mask_ok and _is_plain_wrapper(k_sconv, dynamic_sconv_types):
+            k_pos = _resolve_conv_positions(k_sconv, hidden_states)
+            if (k_pos is None or k_pos.is_cuda) and supports_fused_short_conv(hidden_states, k_sconv.static_weight):
+                k_sconv_pos = k_pos
+                candidates.append(("k_wp", k_sconv.weight_proj))
+    if value_hidden_states is hidden_states and _is_plain_wrapper(v_mod, kv_proj_types):
         candidates.append(("v", v_mod.linear))
+        v_sconv = getattr(v_mod, "sconv", None)
+        if kwargs.get("seq_idx") is None and sconv_mask_ok and _is_plain_wrapper(v_sconv, dynamic_sconv_types):
+            v_pos = _resolve_conv_positions(v_sconv, hidden_states)
+            if (v_pos is None or v_pos.is_cuda) and supports_fused_short_conv(hidden_states, v_sconv.static_weight):
+                v_sconv_pos = v_pos
+                candidates.append(("v_wp", v_sconv.weight_proj))
     if (
         _is_plain_wrapper(
             rel_mod,
@@ -1426,6 +1454,8 @@ def _run_fused_gated_attention(
     fused_names: list[str] = []
     fused_specs: list[tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None, float, torch.dtype]] = []
     for name, lin in candidates:
+        if (name == "k_wp" and "k" not in fused_names) or (name == "v_wp" and "v" not in fused_names):
+            continue
         spec = _extract_shared_proj_spec(lin, hidden_states)
         if spec is not None and (not fused_specs or spec[4] == fused_specs[0][4]):
             fused_names.append(name)
@@ -1443,17 +1473,47 @@ def _run_fused_gated_attention(
         query_states = q_mod(hidden_states, position_ids)
 
     if "k" in fused_outs:
-        k_states = k_mod.sconv(
-            fused_outs["k"], key_hidden_states, cache=None, conv_mask=conv_mask, cache_offset=cache_offset, **kwargs
-        )
+        if "k_wp" in fused_outs:
+            k_states = fused_dynamic_short_conv(
+                fused_outs["k"],
+                k_mod.sconv.static_weight,
+                fused_outs["k_wp"],
+                conv_mask,
+                k_sconv_pos,
+                k_mod.sconv.num_heads,
+            )
+        else:
+            k_states = k_mod.sconv(
+                fused_outs["k"],
+                key_hidden_states,
+                cache=None,
+                conv_mask=conv_mask,
+                cache_offset=cache_offset,
+                **kwargs,
+            )
         key_states = k_mod.norm(k_states.view(*input_shape, -1, k_mod.head_dim)).transpose(1, 2)
     else:
         key_states = _run_fused_kv_projection(k_mod, key_hidden_states, input_shape, conv_mask, cache_offset, kwargs)
 
     if "v" in fused_outs:
-        v_states = v_mod.sconv(
-            fused_outs["v"], value_hidden_states, cache=None, conv_mask=conv_mask, cache_offset=cache_offset, **kwargs
-        )
+        if "v_wp" in fused_outs:
+            v_states = fused_dynamic_short_conv(
+                fused_outs["v"],
+                v_mod.sconv.static_weight,
+                fused_outs["v_wp"],
+                conv_mask,
+                v_sconv_pos,
+                v_mod.sconv.num_heads,
+            )
+        else:
+            v_states = v_mod.sconv(
+                fused_outs["v"],
+                value_hidden_states,
+                cache=None,
+                conv_mask=conv_mask,
+                cache_offset=cache_offset,
+                **kwargs,
+            )
         value_states = v_mod.norm(v_states.view(*input_shape, -1, v_mod.head_dim)).transpose(1, 2)
     else:
         value_states = _run_fused_kv_projection(
