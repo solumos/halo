@@ -81,6 +81,7 @@ def _rms_norm_fwd_2d_kernel(
     eps,
     BLOCK_M: tl.constexpr,
     BLOCK_H: tl.constexpr,
+    EVEN_H: tl.constexpr,
     LLAMA_CAST: tl.constexpr,
     OFFSET_ONE: tl.constexpr,
 ):
@@ -89,14 +90,20 @@ def _rms_norm_fwd_2d_kernel(
     rows = pid * BLOCK_M + tl.arange(0, BLOCK_M)
     row_mask = rows < n_rows
     cols = tl.arange(0, BLOCK_H)
-    col_mask = cols < hidden
-    mask = row_mask[:, None] & col_mask[None, :]
-    x_raw = tl.load(x_ptr + rows[:, None] * x_row_stride + cols[None, :], mask=mask, other=0.0)
+    if EVEN_H:
+        mask = row_mask[:, None]
+        w = tl.load(w_ptr + cols).to(tl.float32)
+    else:
+        col_mask = cols < hidden
+        mask = row_mask[:, None] & col_mask[None, :]
+        w = tl.load(w_ptr + cols, mask=col_mask, other=0.0).to(tl.float32)
+    x_raw = tl.load(
+        x_ptr + rows[:, None] * x_row_stride + cols[None, :], mask=mask, other=0.0, eviction_policy="evict_first"
+    )
     x = x_raw.to(tl.float32)
     rstd = tl.math.rsqrt(tl.sum(x * x, axis=1) / hidden + eps)
     tl.store(rstd_ptr + rows, rstd, mask=row_mask)
     normed = x * rstd[:, None]
-    w = tl.load(w_ptr + cols, mask=col_mask, other=0.0).to(tl.float32)
     if OFFSET_ONE:
         w = w + 1.0
     if LLAMA_CAST:
@@ -104,7 +111,7 @@ def _rms_norm_fwd_2d_kernel(
         y = (normed_cast.to(tl.float32) * w[None, :]).to(y_ptr.dtype.element_ty)
     else:
         y = (normed * w[None, :]).to(x_raw.dtype)
-    tl.store(y_ptr + rows[:, None] * hidden + cols[None, :], y, mask=mask)
+    tl.store(y_ptr + rows[:, None] * hidden + cols[None, :], y, mask=mask, eviction_policy="evict_first")
 
 
 @triton.jit
@@ -237,6 +244,7 @@ def _rms_norm_bwd_2d_kernel(
     rows_per_cta,
     BLOCK_M: tl.constexpr,
     BLOCK_H: tl.constexpr,
+    EVEN_H: tl.constexpr,
     LLAMA_CAST: tl.constexpr,
     OFFSET_ONE: tl.constexpr,
     COMPUTE_DX: tl.constexpr,
@@ -245,8 +253,11 @@ def _rms_norm_bwd_2d_kernel(
     """Persistent-CTA 2-D backward for narrow QK-norms (``H <= 512``)."""
     pid = tl.program_id(0).to(tl.int64)
     cols = tl.arange(0, BLOCK_H)
-    col_mask = cols < hidden
-    w = tl.load(w_ptr + cols, mask=col_mask, other=0.0).to(tl.float32)
+    if EVEN_H:
+        w = tl.load(w_ptr + cols).to(tl.float32)
+    else:
+        col_mask = cols < hidden
+        w = tl.load(w_ptr + cols, mask=col_mask, other=0.0).to(tl.float32)
     if OFFSET_ONE:
         w = w + 1.0
     dw_acc = tl.zeros([BLOCK_H], dtype=tl.float32)
@@ -255,9 +266,13 @@ def _rms_norm_bwd_2d_kernel(
     for row_base in range(start_row, end_row, BLOCK_M):
         rows = row_base + tl.arange(0, BLOCK_M)
         row_mask = rows < end_row
-        mask = row_mask[:, None] & col_mask[None, :]
-        x_raw = tl.load(x_ptr + rows[:, None] * x_row_stride + cols[None, :], mask=mask, other=0.0)
-        dy_raw = tl.load(dy_ptr + rows[:, None] * dy_row_stride + cols[None, :], mask=mask, other=0.0)
+        mask = row_mask[:, None] if EVEN_H else (row_mask[:, None] & col_mask[None, :])
+        x_raw = tl.load(
+            x_ptr + rows[:, None] * x_row_stride + cols[None, :], mask=mask, other=0.0, eviction_policy="evict_first"
+        )
+        dy_raw = tl.load(
+            dy_ptr + rows[:, None] * dy_row_stride + cols[None, :], mask=mask, other=0.0, eviction_policy="evict_first"
+        )
         rstd = tl.load(rstd_ptr + rows, mask=row_mask, other=0.0)
         x = x_raw.to(tl.float32)
         dy = dy_raw.to(tl.float32)
@@ -268,9 +283,17 @@ def _rms_norm_bwd_2d_kernel(
             m = dy * w[None, :]
             dot = tl.sum(m * x, axis=1)
             dx = rstd[:, None] * (m - x * (rstd * rstd * dot / hidden)[:, None])
-            tl.store(dx_ptr + rows[:, None] * hidden + cols[None, :], dx.to(x_raw.dtype), mask=mask)
+            tl.store(
+                dx_ptr + rows[:, None] * hidden + cols[None, :],
+                dx.to(x_raw.dtype),
+                mask=mask,
+                eviction_policy="evict_first",
+            )
     if COMPUTE_DW:
-        tl.store(dw_part_ptr + pid * hidden + cols, dw_acc, mask=col_mask)
+        if EVEN_H:
+            tl.store(dw_part_ptr + pid * hidden + cols, dw_acc)
+        else:
+            tl.store(dw_part_ptr + pid * hidden + cols, dw_acc, mask=col_mask)
 
 
 @functools.cache
@@ -379,6 +402,7 @@ class _FusedRMSNorm(torch.autograd.Function):
                 eps,
                 BLOCK_M=block_m,
                 BLOCK_H=block_h,
+                EVEN_H=hidden == block_h,
                 LLAMA_CAST=llama_cast,
                 OFFSET_ONE=offset_one,
                 num_warps=num_warps,
@@ -445,6 +469,7 @@ class _FusedRMSNorm(torch.autograd.Function):
                 rows_per_cta,
                 BLOCK_M=block_m,
                 BLOCK_H=block_h,
+                EVEN_H=hidden == block_h,
                 LLAMA_CAST=ctx.llama_cast,
                 OFFSET_ONE=ctx.offset_one,
                 COMPUTE_DX=compute_dx,
