@@ -7,7 +7,7 @@ import warnings
 
 import numpy as np
 import pytest
-from datasets import Dataset
+from datasets import Dataset, Features, Sequence, Value
 from tokenizers import AddedToken, Regex, Tokenizer, decoders, models, normalizers, pre_tokenizers, processors
 from transformers import PreTrainedTokenizerFast
 
@@ -22,6 +22,7 @@ from halo.data.completion_spans import (
 from halo.data.preprocessed import bpe_encoder as bpe_encoder_mod
 from halo.data.preprocessed import tokenization as tokenization_mod
 from halo.data.preprocessed.bpe_encoder import _SUPPORTED_REGEX_MODES, build_chat_labels_array, finalize_chat_ids_array
+from halo.data.preprocessed.chat_tokenization import tokenize_chat_dataset_fast
 from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.preprocessed.tokenization import tokenize_dataset
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
@@ -157,23 +158,15 @@ def test_fast_chat_tokenization_matches_reference_bit_for_bit(
 
     ref = _run_reference_chat(monkeypatch, ds, tok, cfg, eos_ids)
 
-    # Verify the fast path runs WITHOUT calling coordinated_map and matches even with backend padding/truncation active.
-    tok.backend_tokenizer.enable_padding(pad_id=tok.pad_token_id, length=64)
-    tok.backend_tokenizer.enable_truncation(max_length=32)
-    try:
-        with monkeypatch.context() as mp:
-            mp.setattr(
-                tokenization_mod,
-                "coordinated_map",
-                lambda *a, **kw: (_ for _ in ()).throw(AssertionError("fast chat path should bypass coordinated_map")),
-            )
-            mp.setattr(tokenization_mod, "_DEFAULT_COORDINATED_MAP", tokenization_mod.coordinated_map)
-            got = tokenize_dataset(ds, tok, cfg, split_name="train", eos_token_ids=eos_ids)
-        assert tok.backend_tokenizer.padding is not None
-        assert tok.backend_tokenizer.truncation is not None
-    finally:
-        tok.backend_tokenizer.no_padding()
-        tok.backend_tokenizer.no_truncation()
+    # Verify the fast path runs WITHOUT calling coordinated_map and matches bit-for-bit.
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            tokenization_mod,
+            "coordinated_map",
+            lambda *a, **kw: (_ for _ in ()).throw(AssertionError("fast chat path should bypass coordinated_map")),
+        )
+        mp.setattr(tokenization_mod, "_DEFAULT_COORDINATED_MAP", tokenization_mod.coordinated_map)
+        got = tokenize_dataset(ds, tok, cfg, split_name="train", eos_token_ids=eos_ids)
 
     assert got.column_names == ref.column_names
     assert len(got) == len(ref) and len(got) < len(ds)
@@ -229,13 +222,15 @@ def test_fast_chat_tools_field_empty_rows_and_worker_exception_preservation(monk
     assert empty_out.column_names == ["input_ids", "attention_mask"]
 
     # 3. Empty rendered rows ("") with adds_leading_bos=True/False match reference bit-for-bit.
+    # Use a template that legitimately renders "" for an empty-content message (HF 5.24 rejects empty message lists).
+    empty_render_tmpl = "{% for m in messages %}{{ m['content'] }}{% endfor %}"
     for add_bos in (False, True):
-        btok = _build_chat_fast_tokenizer(adds_leading_bos=add_bos)
+        btok = _build_chat_fast_tokenizer(adds_leading_bos=add_bos, chat_template=empty_render_tmpl)
         beos = frozenset({int(btok.eos_token_id)})
         ds_e = Dataset.from_dict(
             {
                 "messages": [
-                    [],
+                    [{"role": "user", "content": ""}],
                     [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "ok"}],
                 ]
             }
@@ -252,6 +247,42 @@ def test_fast_chat_tools_field_empty_rows_and_worker_exception_preservation(monk
         ref_e = _run_reference_chat(monkeypatch, ds_e, btok, cfg_e, beos)
         got_e = tokenize_dataset(ds_e, btok, cfg_e, split_name="train", eos_token_ids=beos)
         assert got_e["input_ids"] == ref_e["input_ids"]
+
+    # 3b. Verify unpadded_untruncated protects tokenize_chat_dataset_fast when backend padding/truncation is enabled.
+    btok_p = _build_chat_fast_tokenizer(adds_leading_bos=False)
+    btok_p.backend_tokenizer.enable_padding(pad_id=btok_p.pad_token_id, length=64)
+    btok_p.backend_tokenizer.enable_truncation(max_length=4)
+    try:
+        ds_p = Dataset.from_dict(
+            {"messages": [[{"role": "user", "content": "hello world testing padding and truncation"}]]}
+        )
+        cfg_p = PreprocessingConfig(
+            model_name_or_path="dummy/chat-pad",
+            mode="chat",
+            conversation_field="messages",
+            max_length=128,
+            train_on_completions_only=False,
+            pack_sequences=False,
+            num_proc=1,
+        )
+        out_p = tokenize_chat_dataset_fast(
+            ds_p,
+            btok_p,
+            cfg_p,
+            "train",
+            eos_token_ids=frozenset({int(btok_p.eos_token_id)}),
+            render_kwargs={"conversation_field": "messages"},
+            out_features=Features({"input_ids": Sequence(Value("int32")), "attention_mask": Sequence(Value("int8"))}),
+            response_token_ids=None,
+            span_bounds=None,
+            span_policy=PADDED_SPAN_POLICY,
+        )
+        assert btok_p.backend_tokenizer.padding is not None
+        assert btok_p.backend_tokenizer.truncation is not None
+        assert 4 < len(out_p["input_ids"][0]) < 64
+    finally:
+        btok_p.backend_tokenizer.no_padding()
+        btok_p.backend_tokenizer.no_truncation()
 
     # 4. COW-fork worker ValueError (image part in row > 512) propagates as ValueError, not RuntimeError.
     bad_convs = [[{"role": "user", "content": f"ok {i}"}] for i in range(540)]
