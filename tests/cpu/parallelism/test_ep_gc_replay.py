@@ -10,16 +10,11 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-from torch.utils.checkpoint import checkpoint
 
 from halo.distributed.expert_parallel.deepep import dispatcher as ep_dispatcher
 from halo.distributed.expert_parallel.moe_layer.layer import EPMoELayerBase, named_ep_layers
 from halo.distributed.expert_parallel.parallelize import apply_ep_layers
-from halo.models.gradient_checkpointing import (
-    active_recompute_scope,
-    enable_scoped_gradient_checkpointing,
-    scoped_checkpoint_func,
-)
+from halo.models.gradient_checkpointing import active_recompute_scope, enable_scoped_gradient_checkpointing
 from halo.models.introspection.loops import module_calls
 from halo.models.moe.family_specs import find_moe_family_spec
 from tests.common.ep_stubs import LoopbackBackend
@@ -202,50 +197,6 @@ def test_checkpointing_without_the_ep_scopes_raises_naming_the_family(name, mode
     (family_class,) = {type(layer).__name__ for _, layer in named_ep_layers(model)}
     with pytest.raises(RuntimeError, match=re.escape(f"{family_class}: training forward inside backward")):
         _loss(model, _microbatch(model, seed=1)).backward()
-
-
-@pytest.mark.parametrize("mode", CHECKPOINT_MODES)
-def test_etp_post_combine_is_replayed_without_second_collective(mode):
-    """Under GC + DeepEP, ``post_combine`` (the ETP all-reduce) runs once on the original forward and is replayed
-    from the combine slot on recompute with identical gradients."""
-    log: list = []
-    model = _live_model("gpt_oss", log, use_reentrant=None)
-    (_, layer) = named_ep_layers(model)[0]
-    post_calls = 0
-
-    class _DoubleIdentityBwd(torch.autograd.Function):
-        @staticmethod
-        def forward(ctx, x):
-            nonlocal post_calls
-            post_calls += 1
-            return x * 2.0
-
-        @staticmethod
-        def backward(ctx, grad_out):
-            return grad_out
-
-    x = torch.randn(4, layer.hidden_dim, requires_grad=True)
-    topk_idx = torch.zeros(4, 1, dtype=torch.long)
-    topk_weights = torch.ones(4, 1)
-
-    def block(inp):
-        recv_x, _, recv_w, handle, _ = layer.dispatcher.dispatch(inp, topk_idx, topk_weights, owner=layer)
-        # Keep a saved tensor so non-reentrant checkpoint executes its recompute pass.
-        out = recv_x.tanh()
-        return layer.dispatcher.combine(out, recv_w, handle, owner=layer, post_combine=_DoubleIdentityBwd.apply)
-
-    def inner(fn, *args, **kwargs):
-        return checkpoint(fn, *args, use_reentrant=CHECKPOINT_MODES[mode], **kwargs)
-
-    out_gc = scoped_checkpoint_func(inner)(block, x)
-    out_gc.square().mean().backward()
-    assert post_calls == 1, f"post_combine must run once (not on recompute), ran {post_calls} times"
-
-    x_ref = x.detach().clone().requires_grad_(True)
-    out_ref = block(x_ref)
-    out_ref.square().mean().backward()
-    assert torch.equal(out_gc.detach(), out_ref.detach())
-    assert torch.equal(x.grad, x_ref.grad)
 
 
 if __name__ == "__main__":

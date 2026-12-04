@@ -6,7 +6,6 @@ import contextlib
 import logging
 import sys
 import weakref
-from collections.abc import Callable
 
 import torch
 import torch.nn as nn
@@ -151,8 +150,6 @@ class DeepEPDispatcher:
     """One MoE layer's token dispatcher. At ``ep_size <= 1`` every expert is local (and DeepEP cannot run), so dispatch
     and combine are the identity and no backend is built."""
 
-    supports_post_combine: bool = True
-
     def __init__(self, ep_config: EPConfig, num_experts: int, hidden_dim: int):
         self.ep_config = ep_config
         self.num_experts = num_experts
@@ -234,30 +231,19 @@ class DeepEPDispatcher:
             self._live = True
 
     def combine(
-        self,
-        x: torch.Tensor,
-        topk_weights: torch.Tensor,
-        handle: object,
-        *,
-        owner: nn.Module,
-        post_combine: Callable[[torch.Tensor], torch.Tensor] | None = None,
+        self, x: torch.Tensor, topk_weights: torch.Tensor, handle: object, *, owner: nn.Module
     ) -> torch.Tensor:
         """Combine expert outputs back to their tokens' positions; the identity in no-op mode. Replayed under
-        ``owner`` in a recompute like :meth:`dispatch`, since the combine writes the same shared buffer. When
-        ``post_combine`` (an identity-backward linear transform such as the ETP sum) is given, the replay slot caches
-        its result so recompute replays it without re-running the collective."""
+        ``owner`` in a recompute like :meth:`dispatch`, since the combine writes the same shared buffer."""
         if self._noop:
-            return post_combine(x) if post_combine is not None else x
+            return x
         scope = active_recompute_scope()
         if scope is None:
-            combined = DeepEPCombineFunction.apply(x, topk_weights, handle, self)
-            return post_combine(combined) if post_combine is not None else combined
+            return DeepEPCombineFunction.apply(x, topk_weights, handle, self)
         slot = scope.slot(owner, "combine")
         if scope.is_recompute:
             return ReplayCombineFunction.apply(x, topk_weights, handle, self, slot["combined"])
         combined = DeepEPCombineFunction.apply(x, topk_weights, handle, self)
-        if post_combine is not None:
-            combined = post_combine(combined)
         slot["combined"] = combined.detach()
         return combined
 
