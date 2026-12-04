@@ -6,8 +6,9 @@ import copy
 
 import pytest
 
+from halo.data.conversation import normalize_preference_row
 from halo.data.pipeline import preferences as prefs
-from halo.data.pipeline.preferences import normalize_preference_row, render_preference_row
+from halo.data.pipeline.preferences import render_preference_row
 
 
 class StubTokenizer:

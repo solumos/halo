@@ -282,7 +282,7 @@ COW-forked workers render conversations with batched `apply_chat_template` when 
 Other chat tokenizers and backends fall back to `_tokenize_chat_batch` in `halo/data/preprocessed/tokenization.py` through `coordinated_map`, where `_PickledOnceCallable` in `halo/data/pipeline/coordinated_map.py` pickles the map callable once per map rather than per worker task.
 `coordinated_pack` packs `bfd`, `bfd_split`, and `wrapped` tables in process across GIL-releasing C99 and Arrow threads (including concatenated and indexed views).
 It writes one atomic cache file when caching is active, or returns an in-memory table inside `scratch_dataset_maps`; non-primitive columns fall back to multi-worker `datasets.map`.
-Final local splits and shards with simple Arrow column types write directly through parallel Arrow IPC stream writers via `_write_arrow_ipc_split` in `halo/data/preprocessed/preparation.py`.
+Final local splits and shards with simple Arrow column types write directly through parallel Arrow IPC stream writers via `write_arrow_ipc_split` in `halo/data/arrow_ipc.py`.
 
 TRL packs each 1000-row batch on its own, so the artifact holds the same rows at any worker count. Packed rows store no
 `attention_mask` (the packing collator builds its own and drops it), so a packed full-sequence text artifact

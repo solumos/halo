@@ -196,7 +196,7 @@ DPO and SMPO share the format below; full history goes in `prompt`.
 {"prompt": [{"role": "user", "content": "Capital of France?"}], "chosen": [{"role": "assistant", "content": "Paris, the largest city in France..."}], "rejected": [{"role": "assistant", "content": "France capital is Paris I think."}]}
 ```
 
-Hub shape variants normalize to this contract (`normalize_preference_row`, `halo/data/pipeline/preferences.py`). A plain-string `prompt` becomes a user turn. Chosen/rejected that repeat the prompt turns (ultrafeedback_binarized, the Tulu-3 mixtures) have that prefix stripped. A missing `prompt` column (Skywork-Reward style) is extracted as the shared leading span of chosen/rejected.
+Hub shape variants normalize to this contract (`normalize_preference_row`, `halo/data/conversation.py`). A plain-string `prompt` becomes a user turn. Chosen/rejected that repeat the prompt turns (ultrafeedback_binarized, the Tulu-3 mixtures) have that prefix stripped. A missing `prompt` column (Skywork-Reward style) is extracted as the shared leading span of chosen/rejected.
 
 A pair whose chosen or rejected reply is empty is dropped from the train and test splits before any chat template sees it, whatever the template, with a `Filtered out N/M examples` line. A reply, the last assistant turn, counts as empty when its content is `None`, empty or blank, or it holds only reasoning (`reasoning_content` or `thinking` chunks). Against a real reply such a pair teaches when to end the turn, not which reply is better, and Mistral's templates refuse to render it.
 
