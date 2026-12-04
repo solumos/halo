@@ -1810,5 +1810,176 @@ def test_direct_vocab_255_byte_boundary_and_overflow_guards() -> None:
         enc_260.close()
 
 
+def test_two_token_inline_fast_and_word_cache_paths() -> None:
+    """2-token words in 2..8B (FastWordSlot) and 9..16B (way-0 WordCacheSlot) match Rust across ByteLevel and SP-BPE."""
+    # ByteLevel tokenizer with explicit 1-, 2-, and 3-token words covering 2..8B and 9..16B boundaries.
+    bl_vocab: dict[str, int] = {_B2U[b]: b for b in range(256)}
+    bl_merges: list[tuple[str, str]] = []
+    nid = 256
+
+    def _add_bl_chain(piece: bytes) -> int:
+        nonlocal nid
+        cur = _B2U[piece[0]]
+        for b in piece[1:]:
+            nxt = _B2U[b]
+            pair = (cur, nxt)
+            cur = cur + nxt
+            if cur not in bl_vocab:
+                bl_merges.append(pair)
+                bl_vocab[cur] = nid
+                nid += 1
+        return bl_vocab[cur]
+
+    # 2-token words: " abcd" (5B -> " ab"+"cd"), " hellow" (7B -> " hell"+"ow"),
+    # " eightch" (8B -> " eigh"+"tch"), " ninechar" (9B -> " nine"+"char"), " fifteencharword" (16B).
+    for part in (
+        b" a",
+        b"ab",
+        b" ab",
+        b"cd",
+        b" hell",
+        b"ow",
+        b" eigh",
+        b"tch",
+        b" nine",
+        b"char",
+        b" fifteen",
+        b"charword",
+    ):
+        _add_bl_chain(part)
+    # 3-token word for negative control: " twelveletter" (13B -> 3 pieces).
+    for part in (b" twel", b"vele", b"tter"):
+        _add_bl_chain(part)
+
+    bl_tok = Tokenizer(models.BPE(vocab=bl_vocab, merges=bl_merges, ignore_merges=False))
+    bl_tok.pre_tokenizer = pre_tokenizers.Sequence(
+        [
+            pre_tokenizers.Split(Regex(_REGEX_BY_NAME["qwen3"]), behavior="isolated", invert=False),
+            pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=False),
+        ]
+    )
+    bl_tok.decoder = decoders.ByteLevel()
+
+    # Confirm the test words truly split into 2 tokens (and 3 tokens for the negative controls).
+    for word in (" abcd", " hellow", " eightch", " ninechar", " fifteencharword"):
+        assert len(bl_tok.encode(word, add_special_tokens=False).ids) == 2, word
+    assert len(bl_tok.encode(" twelveletter", add_special_tokens=False).ids) == 3
+
+    bl_enc = build_native_bpe_encoder(bl_tok, num_threads=2)
+    assert bl_enc is not None
+    try:
+        docs = [
+            " abcd hellow eightch ninechar fifteencharword twelveletter"
+            " abcd hellow eightch ninechar fifteencharword twelveletter"
+            " abcd hellow eightch ninechar fifteencharword twelveletter padding",
+            " eightch abcd ninechar fifteencharword eightch abcd",
+            # Tail boundary cases where avail < 8 and avail < 16 at end of document.
+            " abcd",
+            " eightch",
+            " ninechar",
+            " fifteencharword",
+        ]
+        with bl_enc.worker_cache() as cache:
+            got = bl_enc.encode_arrow_array(
+                pa.array(docs, type=pa.string()),
+                bl_tok,
+                cache,
+                eos_id=None,
+                append_eos=False,
+                truncate=False,
+                max_length=2048,
+            ).to_pylist()
+        assert got == [bl_tok.encode(d, add_special_tokens=False).ids for d in docs]
+    finally:
+        bl_enc.close()
+
+    # SentencePiece-BPE (Gemma 4 mode) exercising the exact same 2-token FastWordSlot and 9..16B way-0 paths.
+    sp_vocab: dict[str, int] = {f"<0x{b:02X}>": b for b in range(256)}
+    sp_merges: list[tuple[str, str]] = []
+    snid = 256
+    for ch in "abcdefghijklmnopqrstuvwxyz":
+        sp_vocab[ch] = snid
+        snid += 1
+    sp_vocab["\u2581"] = snid
+    snid += 1
+    seen_sp: set[tuple[str, str]] = set()
+
+    def _add_sp_piece(piece: str) -> None:
+        nonlocal snid
+        cur = piece[0]
+        for ch in piece[1:]:
+            pair = (cur, ch)
+            if pair not in seen_sp:
+                seen_sp.add(pair)
+                sp_merges.append(pair)
+            cur = cur + ch
+            if cur not in sp_vocab:
+                sp_vocab[cur] = snid
+                snid += 1
+
+    for piece in (
+        "\u2581ab",
+        "cd",
+        "\u2581eigh",
+        "tch",
+        "\u2581nine",
+        "char",
+        "\u2581fifteen",
+        "charword",
+        "\u2581twel",
+        "vele",
+        "tter",
+    ):
+        _add_sp_piece(piece)
+    sp_vocab["<unk>"] = snid
+    sp_vocab["<eos>"] = snid + 1
+
+    sp_tok = Tokenizer(
+        models.BPE(
+            vocab=sp_vocab,
+            merges=sp_merges,
+            unk_token="<unk>",
+            fuse_unk=True,
+            byte_fallback=True,
+            ignore_merges=False,
+        )
+    )
+    sp_tok.normalizer = normalizers.Replace(" ", "\u2581")
+    sp_tok.pre_tokenizer = pre_tokenizers.Split(" ", behavior="merged_with_previous", invert=False)
+    sp_tok.post_processor = processors.TemplateProcessing(single="$A", pair="$A $B", special_tokens=[])
+    sp_tok.add_special_tokens([AddedToken("<unk>", special=True), AddedToken("<eos>", special=True)])
+
+    for word in (" abcd", " eightch", " ninechar", " fifteencharword"):
+        assert len(sp_tok.encode(word, add_special_tokens=False).ids) == 2, word
+    assert len(sp_tok.encode(" twelveletter", add_special_tokens=False).ids) == 3
+
+    sp_enc = build_native_bpe_encoder(sp_tok, num_threads=2)
+    assert sp_enc is not None
+    try:
+        sp_docs = [
+            " abcd eightch ninechar fifteencharword twelveletter"
+            " abcd eightch ninechar fifteencharword twelveletter"
+            " abcd eightch ninechar fifteencharword twelveletter padding",
+            " eightch abcd ninechar fifteencharword",
+            " abcd",
+            " eightch",
+            " ninechar",
+            " fifteencharword",
+        ]
+        with sp_enc.worker_cache() as cache:
+            sp_got = sp_enc.encode_arrow_array(
+                pa.array(sp_docs, type=pa.string()),
+                sp_tok,
+                cache,
+                eos_id=None,
+                append_eos=False,
+                truncate=False,
+                max_length=2048,
+            ).to_pylist()
+        assert sp_got == [sp_tok.encode(d, add_special_tokens=False).ids for d in sp_docs]
+    finally:
+        sp_enc.close()
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

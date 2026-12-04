@@ -171,11 +171,16 @@ typedef struct {
     int32_t    num_added;
 } BpeModel;
 
-/* 16-byte direct-mapped slot (4 slots per 64B cache line) for <=8-byte single-token words. */
+/* 16-byte direct-mapped slot (4 slots per 64B cache line) for 2..8-byte 1- or 2-token words.
+ * meta packs [31:28]=key_len (2..8; 0=empty), [27]=is_pair, [26:0]=val0 (< 2^27). */
+#define FAST_META_LEN_SHIFT 28u
+#define FAST_META_PAIR_BIT  0x08000000u
+#define FAST_META_VAL0_MASK 0x07FFFFFFu
+
 typedef struct {
     uint64_t k0;
-    uint32_t key_len;
-    int32_t  val;
+    uint32_t meta;
+    int32_t  val1;
 } FastWordSlot;
 
 /* 32-byte slot (2 slots per 64B cache line). For key_len <= 16, k0/k1 store the raw zero-padded key;
@@ -493,6 +498,7 @@ size_t bpe_find_entry_sync(const uint8_t *s, size_t start, size_t end, uint8_t e
 int bpe_merge_stack_ids(const BpeModel *m, int32_t *syms, int n);
 
 /* bpe_word.c */
+size_t bpe_sp_map_initial_symbols(const BpeModel *m, const uint8_t *word, size_t wlen, int32_t *syms);
 int bpe_encode_word_slow(
     const BpeModel *m, BpeWorkerCache *cache, const uint8_t *word, size_t wlen, size_t avail, IdVec *out
 );
@@ -513,7 +519,6 @@ int fbvec_push(FbVec *f, int32_t doc, int32_t ins, int64_t b0, int64_t b1, int32
 int bpe_merge_long_ids(const BpeModel *m, const int32_t *init_ids, size_t n, IdVec *out);
 
 /* bpe_encode_sp.c */
-size_t bpe_sp_map_initial_symbols(const BpeModel *m, const uint8_t *word, size_t wlen, int32_t *syms);
 int bpe_encode_segment_sp(
     const BpeModel *m, BpeWorkerCache *cache,
     const uint8_t *s, size_t start, size_t end, IdVec *out, int64_t stop_at_len

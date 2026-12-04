@@ -1,6 +1,6 @@
 /*
- * Shared ByteLevel-BPE UTF-8 character classifier, contraction matcher, and fast-path word emitter
- * used by bpe_encode_qwen.c, bpe_encode.c, and bpe_scan.c.
+ * Shared ByteLevel-BPE and SentencePiece-BPE UTF-8 classifier, contraction matcher, and fast-path
+ * word emitter used by bpe_encode_qwen.c, bpe_encode.c, bpe_encode_sp.c, and bpe_scan.c.
  */
 #ifndef HALO_BPE_UTF8_H
 #define HALO_BPE_UTF8_H
@@ -138,24 +138,23 @@ static inline size_t match_contraction(const uint8_t *s, size_t p, size_t end) {
     return 0;
 }
 
-static inline int emit_pretoken_fast(
+/* Shared ByteLevel-BPE and SentencePiece-BPE inline fast-cache (2..8B 1/2-token) and
+ * way-0 WordCacheSlot (9..16B 1/2-token) emitter. Caller handles wlen == 1 first so wlen >= 2. */
+static inline int emit_pretoken_fast_cached(
     const BpeModel *m, BpeWorkerCache *cache, const uint8_t *s, size_t p, size_t q, size_t end,
     IdVec *out, int32_t **wp_ptr
 ) {
     size_t wlen = q - p;
     int32_t *wp = *wp_ptr;
-    if (wlen == 1u) {
-        *wp++ = m->byte_to_id[s[p]];
-        *wp_ptr = wp;
-        return 0;
-    }
     if (__builtin_expect(wlen <= 8u && end - p >= 8u, 1)) {
         uint64_t a;
         memcpy(&a, s + p, 8);
         uint64_t w0 = a & FAST_LEN_MASK[wlen];
         const FastWordSlot *fsl = &cache->fast[fast_cache_index(w0, wlen)];
-        if (__builtin_expect(fsl->k0 == w0 && fsl->key_len == (uint32_t)wlen, 1)) {
-            *wp++ = fsl->val;
+        uint32_t meta = fsl->meta;
+        if (__builtin_expect(fsl->k0 == w0 && (meta >> FAST_META_LEN_SHIFT) == (uint32_t)wlen, 1)) {
+            *wp++ = (int32_t)(meta & FAST_META_VAL0_MASK);
+            if (__builtin_expect((meta & FAST_META_PAIR_BIT) != 0u, 0)) *wp++ = fsl->val1;
             *wp_ptr = wp;
             return 0;
         }
@@ -167,9 +166,11 @@ static inline int emit_pretoken_fast(
         uint64_t h = hash_u64(w0 ^ (w1 * 0x9e3779b97f4a7c15ULL) ^ ((uint64_t)wlen << 56));
         const WordCacheSlot *sl = &cache->slots[(uint32_t)h & WORD_CACHE_SET_MASK];
         if (__builtin_expect(
-                sl->k0 == w0 && sl->k1 == w1 && sl->key_len == (uint16_t)wlen && sl->val_len == 1u, 1
+                sl->k0 == w0 && sl->k1 == w1 && sl->key_len == (uint16_t)wlen &&
+                (unsigned)(sl->val_len - 1u) <= 1u, 1
             )) {
             *wp++ = sl->val0;
+            if (__builtin_expect(sl->val_len == 2u, 0)) *wp++ = sl->val1;
             *wp_ptr = wp;
             return 0;
         }
@@ -178,6 +179,17 @@ static inline int emit_pretoken_fast(
     if (bpe_encode_word_slow(m, cache, s + p, wlen, end - p, out) != 0) return -1;
     *wp_ptr = out->data + out->len;
     return 0;
+}
+
+static inline int emit_pretoken_fast(
+    const BpeModel *m, BpeWorkerCache *cache, const uint8_t *s, size_t p, size_t q, size_t end,
+    IdVec *out, int32_t **wp_ptr
+) {
+    if (q - p == 1u) {
+        *(*wp_ptr)++ = m->byte_to_id[s[p]];
+        return 0;
+    }
+    return emit_pretoken_fast_cached(m, cache, s, p, q, end, out, wp_ptr);
 }
 
 #endif

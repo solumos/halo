@@ -18,6 +18,21 @@ static inline uint32_t read_le32(const uint8_t *p) {
 
 /* ---------------------- Fast Raw Snappy Decompressor --------------------- */
 
+#ifdef __GNUC__
+static __attribute__((noinline)) void pq_snappy_copy_slow(uint8_t *out, size_t off, size_t clen) {
+#else
+static void pq_snappy_copy_slow(uint8_t *out, size_t off, size_t clen) {
+#endif
+    if (off >= clen) {
+        memcpy(out, out - off, clen);
+    } else if (off == 1u) {
+        memset(out, out[-1], clen);
+    } else {
+        const uint8_t *src_p = out - off;
+        for (size_t k = 0; k < clen; k++) out[k] = src_p[k];
+    }
+}
+
 int pq_snappy_decompress(const uint8_t *src, size_t src_len, uint8_t *dst, size_t expected_len) {
     size_t sp = 0;
     uint32_t declared = 0;
@@ -64,16 +79,7 @@ int pq_snappy_decompress(const uint8_t *src, size_t src_len, uint8_t *dst, size_
                 continue;
             }
             if (off == 0 || off > (size_t)(out - dst)) return -1;
-            if (off >= 8u && clen <= 8u) {
-                memcpy(out, out - off, 8);
-            } else if (off >= clen) {
-                memcpy(out, out - off, clen);
-            } else if (off == 1u) {
-                memset(out, out[-1], clen);
-            } else {
-                const uint8_t *src_p = out - off;
-                for (size_t k = 0; k < clen; k++) out[k] = src_p[k];
-            }
+            pq_snappy_copy_slow(out, off, clen);
             out += clen;
         } else {
             size_t clen = (size_t)(tag >> 2) + 1u;
@@ -85,20 +91,13 @@ int pq_snappy_decompress(const uint8_t *src, size_t src_len, uint8_t *dst, size_
                 off = (size_t)read_le32(in);
                 in += 4;
             }
-            if (off == 0 || off > (size_t)(out - dst) || clen > (size_t)(out_end - out)) return -1;
-            if (__builtin_expect(clen <= 16u && off >= 16u, 1)) {
+            if (__builtin_expect(clen <= 16u && off >= 16u && off <= (size_t)(out - dst), 1)) {
                 memcpy(out, out - off, 16);
-            } else if (clen <= 32u && off >= 16u) {
-                memcpy(out, out - off, 16);
-                memcpy(out + 16, out - off + 16, 16);
-            } else if (off >= clen) {
-                memcpy(out, out - off, clen);
-            } else if (off == 1u) {
-                memset(out, out[-1], clen);
-            } else {
-                const uint8_t *src_p = out - off;
-                for (size_t k = 0; k < clen; k++) out[k] = src_p[k];
+                out += clen;
+                continue;
             }
+            if (off == 0 || off > (size_t)(out - dst) || clen > (size_t)(out_end - out)) return -1;
+            pq_snappy_copy_slow(out, off, clen);
             out += clen;
         }
     }
@@ -124,11 +123,7 @@ int pq_snappy_decompress(const uint8_t *src, size_t src_len, uint8_t *dst, size_
             size_t in_rem = (size_t)(in_end - in);
             size_t out_rem = (size_t)(out_end - out);
             if (lit > in_rem || lit > out_rem) return -1;
-            if (__builtin_expect(lit <= 16u && in_rem >= 16u && out_rem >= 16u, 1)) {
-                memcpy(out, in, 16);
-            } else {
-                memcpy(out, in, lit);
-            }
+            memcpy(out, in, lit);
             in += lit;
             out += lit;
         } else {
@@ -151,20 +146,7 @@ int pq_snappy_decompress(const uint8_t *src, size_t src_len, uint8_t *dst, size_
             }
             size_t out_rem = (size_t)(out_end - out);
             if (off == 0 || off > (size_t)(out - dst) || clen > out_rem) return -1;
-            if (__builtin_expect(clen <= 16u && off >= 16u && out_rem >= 16u, 1)) {
-                memcpy(out, out - off, 16);
-            } else if (clen <= 8u && off >= 8u && out_rem >= 8u) {
-                memcpy(out, out - off, 8);
-            } else if (off >= clen) {
-                memcpy(out, out - off, clen);
-            } else if (off == 1u) {
-                memset(out, out[-1], clen);
-            } else {
-                const uint8_t *src_p = out - off;
-                for (size_t k = 0; k < clen; k++) {
-                    out[k] = src_p[k];
-                }
-            }
+            pq_snappy_copy_slow(out, off, clen);
             out += clen;
         }
     }

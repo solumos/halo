@@ -42,11 +42,11 @@ _C_UNITS: tuple[tuple[str, str], ...] = (
     ("bpe_dfa_slow.c", "-O1"),
     ("bpe_encode_qwen.c", "-O2"),
     ("bpe_encode.c", "-O2"),
-    ("bpe_encode_sp.c", "-O1"),
+    ("bpe_encode_sp.c", "-O2"),
     ("bpe_batches.c", "-O0"),
     ("bpe_pack.c", "-O1"),
 )
-_H_FILES: tuple[str, ...] = ("bpe_types.h", "bpe_cache.h", "bpe_utf8.h", "bpe_tables.h", "bpe_unicode_table.h")
+_H_FILES: tuple[str, ...] = ("bpe_types.h", "bpe_utf8.h", "bpe_tables.h", "bpe_unicode_table.h")
 _ARCH_FLAGS: tuple[str, ...] = ("-march=native",) if platform.machine() in ("x86_64", "AMD64") else ()
 _LINUX_LINK_FLAGS: tuple[str, ...] = ("-Wl,-Bsymbolic",) if platform.system() == "Linux" else ()
 _OPT_EXTRA_FLAGS: tuple[str, ...] = (
