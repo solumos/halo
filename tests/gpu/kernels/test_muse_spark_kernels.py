@@ -44,6 +44,7 @@ from halo.kernels.muse_spark import (
     split3_fp32_linear,
 )
 from halo.model_loading.lazy_safetensors.materialization import SafetensorsWeightLoader, WeightAction, WeightPlan
+from halo.model_loading.liger.cross_entropy import _SyncFreeFusedLinearCrossEntropy
 from halo.model_loading.liger.family_specs import LIGER_FAMILY_SPECS
 from halo.model_loading.liger.fused_modules import apply_fused_modules_to_model
 from halo.models.families.muse_spark import apply_muse_spark_patches, warm_muse_spark
@@ -884,6 +885,64 @@ def _check_pinned_lazy_safetensors_loader():
         assert torch.equal(shell.experts.cpu(), experts_bf16[2:6])
 
 
+def _check_flce_ignored_row_compaction():
+    """Sync-free F.grouped_mm(G=1) ignored-row compaction in ``_SyncFreeFusedLinearCrossEntropy`` matches eager
+    softcapped+scaled and plain CE across multi-chunk boundaries (0, 1, 13, 1023, 1024, 1025, 1300, 1536 valid rows)."""
+    torch.manual_seed(71)
+    n_rows, hidden, vocab = 1536, 256, 65536
+    scale = 0.17677669529663687
+    softcap = 20.0
+    w = (torch.randn(vocab, hidden, device="cuda", dtype=torch.bfloat16) * 0.05).requires_grad_(False)
+    h0 = torch.randn(n_rows, hidden, device="cuda", dtype=torch.bfloat16)
+    all_targets = torch.randint(0, vocab, (n_rows,), device="cuda", dtype=torch.long)
+
+    cases = [
+        (0, softcap, scale, "mean"),
+        (1, softcap, scale, "mean"),
+        (13, softcap, scale, "mean"),
+        (1023, softcap, scale, "mean"),
+        (1024, softcap, scale, "mean"),
+        (1025, softcap, scale, "mean"),
+        (1300, softcap, scale, "mean"),
+        (1536, softcap, scale, "mean"),
+        (777, None, 1.0, "sum"),
+    ]
+    for n_valid, sc, ls, reduction in cases:
+        targets = torch.full((n_rows,), -100, device="cuda", dtype=torch.long)
+        if n_valid > 0:
+            perm = torch.randperm(n_rows, device="cuda")[:n_valid]
+            targets[perm] = all_targets[perm]
+
+        h_ref = h0.clone().requires_grad_(True)
+        logits_ref = F.linear(h_ref, w).float() * ls
+        if sc is not None:
+            logits_ref = torch.tanh(logits_ref / sc) * sc
+        if n_valid > 0:
+            loss_ref = F.cross_entropy(logits_ref, targets, ignore_index=-100, reduction=reduction)
+            valid_mask = targets != -100
+            acc_ref = ((logits_ref.detach().argmax(dim=-1) == targets) & valid_mask).sum().float() / valid_mask.sum()
+            loss_ref.backward()
+            grad_ref = h_ref.grad.detach()
+        else:
+            loss_ref = torch.zeros((), device="cuda", dtype=torch.float32)
+            acc_ref = torch.zeros((), device="cuda", dtype=torch.float32)
+            grad_ref = torch.zeros_like(h0)
+
+        h_fus = h0.clone().requires_grad_(True)
+        loss_fus, acc_fus, _ = _SyncFreeFusedLinearCrossEntropy.apply(
+            h_fus, w, targets, None, -100, reduction, sc, torch.float32, True, False, ls
+        )
+        loss_fus.backward()
+
+        torch.testing.assert_close(loss_fus.detach(), loss_ref.detach(), rtol=2e-3, atol=2e-3)
+        torch.testing.assert_close(acc_fus.detach(), acc_ref.detach(), rtol=1e-4, atol=1e-4)
+        if n_valid == 0:
+            assert torch.equal(h_fus.grad, grad_ref), "all-ignored batch must yield exact zero grad_input"
+        else:
+            assert fro_rel_err(h_fus.grad, grad_ref) < 5e-3, f"n_valid={n_valid} ({reduction}) grad mismatch"
+            assert torch.equal(h_fus.grad[targets == -100], torch.zeros_like(h_fus.grad[targets == -100]))
+
+
 @gpu_test_main(exact_world_size=1, prefix="muse_spark_kernels", partial_state=False)
 def run(ctx) -> dict:
     apply_muse_spark_patches()
@@ -909,6 +968,7 @@ def run(ctx) -> dict:
     record_check(checks, "determinism", _check_determinism)
     record_check(checks, "input_scaled_memory_savings", _check_input_scaled_memory_savings)
     record_check(checks, "muse_spark_flce_cuda", _check_muse_spark_flce_cuda)
+    record_check(checks, "flce_ignored_row_compaction", _check_flce_ignored_row_compaction)
     record_check(checks, "ep_moe_activation_retention", _check_ep_moe_activation_retention)
     return {"checks": checks}
 

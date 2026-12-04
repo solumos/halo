@@ -320,6 +320,11 @@ def _bench_for_tokens(tokens: int, calls: int, modules: dict[str, nn.Module], dt
     f7 = _time_fwd_bwd(functools.partial(_fused_head, lm_head, x_h, targets), (x_h,), max(3, calls // 3))
     _report("lm_head_softcap_ce [T,202048]", e7, f7, 1)
 
+    masked_targets = targets.clone()
+    masked_targets[::2] = -100
+    f7m = _time_fwd_bwd(functools.partial(_fused_head, lm_head, x_h, masked_targets), (x_h,), max(3, calls // 3))
+    _report("lm_head_softcap_50% [T,202048]", e7, f7m, 1)
+
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
