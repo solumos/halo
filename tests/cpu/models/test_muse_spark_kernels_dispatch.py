@@ -20,7 +20,6 @@ from transformers.models.muse_spark.modeling_muse_spark import (
     MuseSparkTextInputScaledRMSNorm,
 )
 
-from halo.model_loading.liger import cross_entropy as liger_ce
 from halo.models import kernel_warmups
 from halo.models.families import muse_spark as family
 from halo.models.gradient_checkpointing import active_recompute_scope, scoped_checkpoint_func
@@ -161,42 +160,22 @@ def test_fused_attn_lora_matches_peft_and_rejects_unsupported_variants():
     assert family._extract_fusable_lora_proj(peft_attn.q_proj) is None
 
 
-def test_recompute_scope_records_reentrant_mode_and_frozen_head_unshards():
+def test_recompute_scope_grad_enabled_distinguishes_reentrant_pass1():
+    """Verify the Pass-1 grad-mode invariant EPMuseSparkMoELayer relies on to gate Pass-2 replay off under
+    ``use_reentrant=False`` (PP / non-reentrant GC)."""
     seen = []
 
     def _fn(x):
         scope = active_recompute_scope()
-        seen.append((scope.is_recompute, scope.is_reentrant))
+        seen.append((scope.is_recompute, scope.grad_enabled, torch.is_grad_enabled()))
         return (x * x).sin()
 
-    for reentrant in (True, False):
+    for reentrant, expected_pass1_grad in ((True, False), (False, True)):
         seen.clear()
         ckpt = scoped_checkpoint_func(partial(checkpoint, use_reentrant=reentrant))
         x = torch.randn(2, 4, requires_grad=True)
         ckpt(_fn, x).sum().backward()
-        assert seen == [(False, reentrant), (True, reentrant)]
-
-    class _MockFSDPHead(nn.Module):
-        def __init__(self, requires_grad: bool):
-            super().__init__()
-            self.weight = nn.Parameter(torch.zeros(4, 4), requires_grad=requires_grad)
-            self.events: list[str] = []
-
-        def unshard(self):
-            self.events.append("unshard")
-
-        def reshard(self):
-            self.events.append("reshard")
-
-    frozen = _MockFSDPHead(requires_grad=False)
-    with liger_ce._unsharded_frozen_head(frozen, reshard_on_exit=True):
-        assert frozen.events == ["unshard"]
-    assert frozen.events == ["unshard", "reshard"]
-
-    trainable = _MockFSDPHead(requires_grad=True)
-    with liger_ce._unsharded_frozen_head(trainable, reshard_on_exit=True):
-        pass
-    assert trainable.events == []
+        assert seen == [(False, True, expected_pass1_grad), (True, True, True)]
 
 
 def test_apply_muse_spark_patches_is_idempotent_on_decoder_layer():

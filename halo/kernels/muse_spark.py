@@ -1064,67 +1064,6 @@ def _input_scaled_norm_unpermute_bwd_kernel(
         tl.store(dy_raw_ptr + row * hidden + cols, (dz * scale).to(dy_raw_ptr.dtype.element_ty), mask=mask)
 
 
-@triton.jit(do_not_specialize=["n_rows", "stride_gu", "stride_dgu"])
-def _silu_mul_packed_bwd_kernel(
-    gate_up_ptr,
-    dout_ptr,
-    d_gate_up_ptr,
-    n_rows,
-    width,
-    stride_gu,
-    stride_dgu,
-    BLOCK_M: tl.constexpr,
-    ROWS: tl.constexpr,
-):
-    row0 = tl.program_id(0).to(tl.int64) * ROWS
-    cols = tl.program_id(1) * BLOCK_M + tl.arange(0, BLOCK_M)
-    col_mask = cols < width
-    out_dtype = d_gate_up_ptr.dtype.element_ty
-    for r in tl.static_range(ROWS):
-        row = row0 + r
-        mask = col_mask & (row < n_rows)
-        base_gu = row * stride_gu
-        base_dgu = row * stride_dgu
-        gate = tl.load(gate_up_ptr + base_gu + cols, mask=mask, other=0.0).to(tl.float32)
-        up = tl.load(gate_up_ptr + base_gu + width + cols, mask=mask, other=0.0).to(tl.float32)
-        dout = tl.load(dout_ptr + row * width + cols, mask=mask, other=0.0).to(tl.float32)
-        sigmoid = tl.sigmoid(gate)
-        activated = gate * sigmoid
-        dgate = dout * up * (sigmoid * (1.0 + gate * (1.0 - sigmoid)))
-        dup = dout * activated
-        tl.store(d_gate_up_ptr + base_dgu + cols, dgate.to(out_dtype), mask=mask)
-        tl.store(d_gate_up_ptr + base_dgu + width + cols, dup.to(out_dtype), mask=mask)
-
-
-@torch.compiler.disable
-def silu_mul_packed_backward(gate_up: torch.Tensor, grad_out: torch.Tensor) -> torch.Tensor:
-    """Direct Triton SiLU-GLU backward over packed ``[n_rows, 2*M]`` without recomputing ``glu_out``."""
-    gu = gate_up if gate_up.stride(-1) == 1 else gate_up.contiguous()
-    gu_2d = gu.reshape(-1, gu.shape[-1])
-    n_rows, two_m = gu_2d.shape
-    width = two_m // 2
-    d_gate_up = torch.empty((n_rows, two_m), device=gu_2d.device, dtype=gu_2d.dtype)
-    if n_rows > 0 and width > 0:
-        if width >= 2048:
-            block_m, rows, num_warps = 2048, 2, 8
-        else:
-            block_m, rows, num_warps = 1024, 4, 4
-        grid = (triton.cdiv(n_rows, rows), triton.cdiv(width, block_m))
-        _silu_mul_packed_bwd_kernel[grid](
-            gu_2d,
-            grad_out.contiguous().view(n_rows, width),
-            d_gate_up,
-            n_rows,
-            width,
-            gu_2d.stride(0),
-            d_gate_up.stride(0),
-            BLOCK_M=block_m,
-            ROWS=rows,
-            num_warps=num_warps,
-        )
-    return d_gate_up.view_as(gate_up)
-
-
 @triton.jit(do_not_specialize=["n_rows"])
 def _split3_sum_scale_kernel(
     out3_ptr,
@@ -1772,26 +1711,27 @@ class _RMSNormSigmoidGate(torch.autograd.Function):
         g_2d = gate_logits.reshape(n_rows, head_dim).contiguous()
         out = torch.empty_like(x_2d)
         rstd = torch.empty(n_rows, device=x_2d.device, dtype=torch.float32)
-        rows_per_cta = _head_tile(head_dim)
-        if head_dim <= 256:
-            block, single_pass, num_warps = triton.next_power_of_2(head_dim), True, 4
-            grid = (triton.cdiv(n_rows, rows_per_cta),)
-        else:
-            block, single_pass, num_warps = _norm_launch(head_dim)
-            grid = (n_rows,)
-        _rms_norm_sigmoid_gate_fwd_kernel[grid](
-            x_2d,
-            g_2d,
-            out,
-            rstd,
-            n_rows,
-            head_dim,
-            eps,
-            ROWS_PER_CTA=rows_per_cta,
-            SINGLE_PASS=single_pass,
-            BLOCK=block,
-            num_warps=num_warps,
-        )
+        if n_rows > 0:
+            rows_per_cta = _head_tile(head_dim)
+            if head_dim <= 256:
+                block, single_pass, num_warps = triton.next_power_of_2(head_dim), True, 4
+                grid = (triton.cdiv(n_rows, rows_per_cta),)
+            else:
+                block, single_pass, num_warps = _norm_launch(head_dim)
+                grid = (n_rows,)
+            _rms_norm_sigmoid_gate_fwd_kernel[grid](
+                x_2d,
+                g_2d,
+                out,
+                rstd,
+                n_rows,
+                head_dim,
+                eps,
+                ROWS_PER_CTA=rows_per_cta,
+                SINGLE_PASS=single_pass,
+                BLOCK=block,
+                num_warps=num_warps,
+            )
         ctx.save_for_backward(x_2d, g_2d, rstd)
         ctx.orig_shape = x.shape
         ctx.gate_shape = gate_logits.shape
@@ -1807,7 +1747,7 @@ class _RMSNormSigmoidGate(torch.autograd.Function):
         write_gate = ctx.needs_input_grad[1]
         d_x = torch.empty_like(x_2d) if write_x else x_2d
         d_gate = torch.empty_like(g_2d) if write_gate else g_2d
-        if write_x or write_gate:
+        if n_rows > 0 and (write_x or write_gate):
             rows_per_cta = _head_tile(head_dim)
             if head_dim <= 256:
                 block, single_pass, num_warps = triton.next_power_of_2(head_dim), True, 4
@@ -1871,32 +1811,33 @@ class _QKRMSNormRopeBTHD(torch.autograd.Function):
         q_out = torch.empty_like(q_4d)
         k_out = torch.empty_like(k_4d)
         rstd = torch.empty(batch * seq_len * (n_q_heads + n_k_heads), device=q_4d.device, dtype=torch.float32)
-        half_block = triton.next_power_of_2(half_dim)
-        num_warps = 4 if half_block <= 512 else 8
-        _qk_rms_norm_rope_bthd_fwd_kernel[(n_ctas,)](
-            q_4d,
-            k_4d,
-            cos_3d,
-            sin_3d,
-            q_out,
-            k_out,
-            rstd,
-            n_ctas,
-            seq_len,
-            cos_batch,
-            n_q_heads,
-            n_k_heads,
-            q_ctas,
-            ctas_per_tok,
-            head_dim,
-            half_dim,
-            eps,
-            q_scale,
-            APPLY_ROPE=apply_rope,
-            H_TILE=h_tile,
-            HALF_BLOCK=half_block,
-            num_warps=num_warps,
-        )
+        if n_ctas > 0:
+            half_block = triton.next_power_of_2(half_dim)
+            num_warps = 4 if half_block <= 512 else 8
+            _qk_rms_norm_rope_bthd_fwd_kernel[(n_ctas,)](
+                q_4d,
+                k_4d,
+                cos_3d,
+                sin_3d,
+                q_out,
+                k_out,
+                rstd,
+                n_ctas,
+                seq_len,
+                cos_batch,
+                n_q_heads,
+                n_k_heads,
+                q_ctas,
+                ctas_per_tok,
+                head_dim,
+                half_dim,
+                eps,
+                q_scale,
+                APPLY_ROPE=apply_rope,
+                H_TILE=h_tile,
+                HALF_BLOCK=half_block,
+                num_warps=num_warps,
+            )
         if apply_rope:
             ctx.save_for_backward(q_4d, k_4d, rstd, cos_3d, sin_3d)
         else:
@@ -1922,7 +1863,7 @@ class _QKRMSNormRopeBTHD(torch.autograd.Function):
         write_k = ctx.needs_input_grad[1] and grad_k is not None
         dq = torch.empty_like(q_4d) if write_q else q_4d
         dk = torch.empty_like(k_4d) if write_k else k_4d
-        if write_q or write_k:
+        if n_ctas > 0 and (write_q or write_k):
             gq_4d = grad_q.contiguous() if write_q else q_4d
             gk_4d = grad_k.contiguous() if write_k else k_4d
             if ctx.apply_rope:
@@ -2411,6 +2352,9 @@ def warm_post_expert_unpermute(
     inv_map = torch.arange(top_k, device=device, dtype=torch.long).unsqueeze(0)
     out = input_scaled_rms_norm_weighted_unpermute(y_raw, nw, sw, tok_idx, inv_map, eps)
     torch.autograd.grad(out, (y_raw, sw), torch.ones_like(out))
+    # Also warm WRITE_SW=False (e.g. expert-only LoRA with frozen router) before entering DeepEP spans.
+    out_frozen_sw = input_scaled_rms_norm_weighted_unpermute(y_raw, nw, sw.detach(), tok_idx, inv_map, eps)
+    torch.autograd.grad(out_frozen_sw, (y_raw,), torch.ones_like(out_frozen_sw))
 
 
 def warm_muse_spark_kernels(

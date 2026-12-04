@@ -271,6 +271,7 @@ def warm_moe_routing_kernels(
     *,
     use_softmax: bool,
     has_bias: bool,
+    bias_dtype: torch.dtype = torch.float32,
     norm_topk_prob: bool,
     norm_eps: float,
     routed_scaling_factor: float,
@@ -279,7 +280,7 @@ def warm_moe_routing_kernels(
     if device.type != "cuda" or num_experts > MAX_FUSED_ROUTING_EXPERTS or top_k > MAX_FUSED_ROUTING_TOP_K:
         return
     logits = torch.zeros((1, num_experts), dtype=torch.float32, device=device, requires_grad=True)
-    bias = torch.zeros((num_experts,), dtype=torch.float32, device=device) if has_bias else None
+    bias = torch.zeros((num_experts,), dtype=bias_dtype, device=device) if has_bias else None
     _, weights = fused_moe_routing(
         logits,
         bias=bias,

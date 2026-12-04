@@ -9,6 +9,7 @@ import sys
 import unittest
 from types import SimpleNamespace
 
+import pytest
 import torch
 import triton
 from triton.backends.compiler import GPUTarget
@@ -201,4 +202,4 @@ print("INTERP_MOE_ROUTING_PASS")
 
 
 if __name__ == "__main__":
-    unittest.main()
+    raise SystemExit(pytest.main([__file__, "-v"]))

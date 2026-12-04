@@ -159,13 +159,14 @@ class EPGroupLimitedMoELayerBase(EPSharedExpertsMoELayerBase):
         super()._warm_expert_kernels(device, dtype, hidden, top_k)
         if (
             not was_warmed
+            and self._expert_kernels_warmed
             and uses_fused_moe_routing()
             and device.type == "cuda"
             and self.n_group == 1
             and type(self)._routing_scores is EPGroupLimitedMoELayerBase._routing_scores
         ):
             ref = torch.empty((1,), device=device, dtype=torch.float32)
-            has_bias = self._resolve_selection_bias(ref) is not None
+            bias = self._resolve_selection_bias(ref)
             with (
                 torch.inference_mode(False),
                 torch.enable_grad(),
@@ -176,7 +177,8 @@ class EPGroupLimitedMoELayerBase(EPSharedExpertsMoELayerBase):
                     top_k,
                     device,
                     use_softmax=self._ROUTING_SCORE_KIND == "softmax",
-                    has_bias=has_bias,
+                    has_bias=bias is not None,
+                    bias_dtype=bias.dtype if bias is not None else torch.float32,
                     norm_topk_prob=bool(self.norm_topk_prob),
                     norm_eps=self._TOPK_WEIGHT_NORM_EPS,
                     routed_scaling_factor=self.routed_scaling_factor,
