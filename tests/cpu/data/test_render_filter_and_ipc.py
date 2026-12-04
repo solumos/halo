@@ -226,9 +226,8 @@ def test_coordinated_map_and_filter_vectorizes_rejection_filter_bit_for_bit(tmp_
     assert str_got["prompt"] == ["hello", "world"]
 
     # Chained coordinated_map_and_filter -> coordinated_pack writes a filename-safe cache file (no '|' or ':').
-    packed = coordinated_pack(
-        got["train"].select([0, 1], keep_in_memory=True), seq_length=8, strategy="bfd", num_proc=1
-    )
+    packable = got["train"].remove_columns("row_id").select([0, 1], keep_in_memory=True)
+    packed = coordinated_pack(packable, seq_length=8, strategy="bfd", num_proc=1)
     assert len(packed) > 0
     for fname in os.listdir(tmp_path / "cache"):
         assert "|" not in fname and ":" not in fname, f"unsafe cache filename: {fname}"

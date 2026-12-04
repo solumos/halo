@@ -280,8 +280,8 @@ When `--pack_sequences` uses `bfd` or `bfd_split`, tokenization and TRL-exact 10
 Chat mode under `--tokenizer_backend hf` runs through `tokenize_chat_dataset_fast` in `halo/data/preprocessed/chat_tokenization.py` whenever the tokenizer adds no trailing post-processor specials.
 COW-forked workers render conversations with batched `apply_chat_template` when kwargs are static, the in-process C99 BPE engine encodes the rendered `large_string` column, and C99 helpers finalize BOS or turn-closer IDs and build completion-only span labels across pthreads.
 Other chat tokenizers and backends fall back to `_tokenize_chat_batch` in `halo/data/preprocessed/tokenization.py` through `coordinated_map`, where `_PickledOnceCallable` in `halo/data/pipeline/coordinated_map.py` pickles the map callable once per map rather than per worker task.
-`coordinated_pack` packs `bfd` and `bfd_split` tables in process across GIL-free C99 threads.
-It writes one atomic cache file when caching is active, or returns an in-memory table inside `scratch_dataset_maps`; `wrapped` and non-primitive columns fall back to multi-worker `datasets.map`.
+`coordinated_pack` packs `bfd`, `bfd_split`, and `wrapped` tables in process across GIL-releasing C99 and Arrow threads (including concatenated and indexed views).
+It writes one atomic cache file when caching is active, or returns an in-memory table inside `scratch_dataset_maps`; non-primitive columns fall back to multi-worker `datasets.map`.
 Final local splits and shards with simple Arrow column types write directly through parallel Arrow IPC stream writers via `_write_arrow_ipc_split` in `halo/data/preprocessed/preparation.py`.
 
 TRL packs each 1000-row batch on its own, so the artifact holds the same rows at any worker count. Packed rows store no

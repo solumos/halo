@@ -4,6 +4,9 @@ from collections.abc import Mapping
 from functools import partial
 from typing import Any
 
+import numpy as np
+import pyarrow as pa
+import pyarrow.compute as pc
 from datasets import Dataset, Features, Sequence, Value
 from datasets import Image as ImageFeature
 from transformers import PreTrainedTokenizer, PreTrainedTokenizerBase, ProcessorMixin
@@ -11,6 +14,7 @@ from transformers import PreTrainedTokenizer, PreTrainedTokenizerBase, Processor
 from halo.data.chat_render import render_chat_template
 from halo.data.conversation import as_conversation, chat_template_kwargs, reject_image_content
 from halo.data.pipeline.coordinated_map import DATASET_NUM_PROC, coordinated_filter, coordinated_map
+from halo.data.pipeline.map_cache_key import carry_cache_key
 from halo.data.pipeline.prompt_completion import (
     render_prompt_completions,
     tokenize_completions_jointly,
@@ -22,7 +26,7 @@ from halo.data.pipeline.vlm_rows import normalize_vlm_conversation
 from halo.data.vlm_detection import VLM_RAW_IMAGE_COLUMNS
 from halo.data.vlm_render import extract_conversation_images, render_vlm_text
 from halo.model_loading.tokenizer_setup import resolve_tokenizer
-from halo.runtime.consensus import agree_probe_across_ranks
+from halo.runtime.consensus import agree_probe_across_ranks, rank_consensus
 
 VLM_PREFERENCE_COLUMNS = ("chosen_text", "rejected_text", "images")
 
@@ -34,6 +38,11 @@ PROMPT_OVERLAP_COLUMN = "prompt_overlap"
 
 # The two columns a pair's replies sit in, the only ones the empty-reply filter reads.
 _REPLY_SIDES = ("chosen", "rejected")
+# All 29 Python str.strip() whitespace codepoints (Unicode White_Space plus ASCII separators \x1c-\x1f).
+_PYTHON_BLANK_REGEX = (
+    r"^[\x09-\x0d\x1c-\x20\x85\xa0\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}]+$"
+)
+_DEFAULT_COORDINATED_FILTER = coordinated_filter
 
 # A content chunk holding a reply's reasoning (Mistral renders it as ``[THINK]``). Like ``reasoning_content``, it is no
 # answer.
@@ -87,6 +96,104 @@ def _has_a_reply_on_each(*sides: Any) -> bool:
     return not any(_ends_on_an_empty_reply(side) for side in sides)
 
 
+_DEFAULT_IS_EMPTY_REPLY = is_empty_reply
+_DEFAULT_HAS_REPLY = _has_a_reply_on_each
+
+
+def _resolve_non_empty_reply_mask(dataset: Dataset, columns: list[str]) -> np.ndarray | None:
+    """Boolean keep mask matching :func:`_has_a_reply_on_each` via PyArrow C++ SIMD without decoding images."""
+    if dataset._format_type is not None:
+        return None
+    n_rows = len(dataset)
+    if n_rows == 0:
+        return np.empty(0, dtype=np.bool_)
+
+    indices = dataset._indices.column(0).combine_chunks() if dataset._indices is not None else None
+    keep: np.ndarray | None = None
+    for col_name in columns:
+        col = dataset.data.column(col_name)
+        col_type = col.type
+        if not (pa.types.is_list(col_type) or pa.types.is_large_list(col_type)):
+            return None
+        elem_type = col_type.value_type
+        if not pa.types.is_struct(elem_type):
+            return None
+        field_names = {f.name: f.type for f in elem_type}
+        if len(field_names) != elem_type.num_fields or "tool_calls" in field_names:
+            return None
+        role_type = field_names.get("role")
+        content_type = field_names.get("content")
+        if role_type is not None and not (
+            pa.types.is_string(role_type) or pa.types.is_large_string(role_type) or pa.types.is_null(role_type)
+        ):
+            return None
+        if content_type is not None and not (
+            pa.types.is_string(content_type)
+            or pa.types.is_large_string(content_type)
+            or pa.types.is_null(content_type)
+        ):
+            return None
+
+        # Pre-slice small selections (e.g. held-out test split) so we avoid scanning the full backing table twice.
+        pre_sliced = indices is not None and n_rows * 2 < len(col)
+        work_col = col.take(indices) if pre_sliced else col
+        chunks = work_col.chunks if isinstance(work_col, pa.ChunkedArray) else [work_col]
+        side_parts: list[np.ndarray] = []
+        for arr in chunks:
+            n_chunk = len(arr)
+            if n_chunk == 0:
+                continue
+            if role_type is None or pa.types.is_null(role_type) or len(arr.values) == 0 or arr.null_count == n_chunk:
+                side_parts.append(np.ones(n_chunk, dtype=np.bool_))
+                continue
+            offs = arr.offsets.to_numpy(zero_copy_only=False)
+            lens = offs[1:] - offs[:-1]
+            valid_list = lens > 0
+            if arr.null_count:
+                valid_list &= ~pc.is_null(arr).to_numpy(zero_copy_only=False)
+            if not np.any(valid_list):
+                side_parts.append(np.ones(n_chunk, dtype=np.bool_))
+                continue
+            last_idx = np.where(valid_list, offs[1:] - 1, 0)
+            # Gather only the role field first (never copying full structs / reasoning_content).
+            roles = arr.values.field("role").take(last_idx)
+            is_asst = valid_list & pc.fill_null(pc.equal(roles, "assistant"), False).to_numpy(zero_copy_only=False)
+            if arr.values.null_count:
+                is_asst &= ~pc.is_null(arr.values).take(last_idx).to_numpy(zero_copy_only=False)
+            asst_rows = np.flatnonzero(is_asst)
+            chunk_keep = np.ones(n_chunk, dtype=np.bool_)
+            if len(asst_rows) == 0:
+                side_parts.append(chunk_keep)
+                continue
+            if content_type is None or pa.types.is_null(content_type):
+                chunk_keep[asst_rows] = False
+                side_parts.append(chunk_keep)
+                continue
+            contents = arr.values.field("content").take(last_idx[asst_rows])
+            is_blank_arr = pc.fill_null(
+                pc.or_kleene(pc.equal(pc.binary_length(contents), 0), pc.utf8_is_space(contents)), True
+            )
+            is_blank = np.array(is_blank_arr.to_numpy(zero_copy_only=False), dtype=np.bool_, copy=True)
+            rem_pos = np.flatnonzero(~is_blank)
+            if len(rem_pos) > 0:
+                rem_contents = contents.take(rem_pos)
+                # Handle Python's 4 ASCII separator codepoints (\x1c-\x1f) that utf8_is_space omits, zero-copy.
+                ctrl_blank = pc.fill_null(pc.match_substring_regex(rem_contents, _PYTHON_BLANK_REGEX), False).to_numpy(
+                    zero_copy_only=False
+                )
+                is_blank[rem_pos] = ctrl_blank
+            chunk_keep[asst_rows[is_blank]] = False
+            side_parts.append(chunk_keep)
+
+        side_keep = np.concatenate(side_parts) if side_parts else np.empty(0, dtype=np.bool_)
+        if indices is not None and not pre_sliced:
+            side_keep = side_keep[indices.to_numpy(zero_copy_only=False)]
+        keep = side_keep if keep is None else (keep & side_keep)
+
+    assert keep is not None
+    return keep
+
+
 def drop_empty_reply_pairs(dataset: Dataset, split_name: str, num_proc: int | None = DATASET_NUM_PROC) -> Dataset:
     """COLLECTIVE: the pairs whose chosen and rejected replies are not empty (:func:`is_empty_reply`), with the count
     line, before any template sees them. It reads the two reply columns alone, so no image is decoded. A split the
@@ -95,13 +202,29 @@ def drop_empty_reply_pairs(dataset: Dataset, split_name: str, num_proc: int | No
     if not columns:
         return dataset
     before = len(dataset)
-    dataset = coordinated_filter(
-        dataset,
-        _has_a_reply_on_each,
-        desc=f"Dropping {split_name} preference pairs with an empty reply",
-        num_proc=num_proc,
-        input_columns=columns,
+    can_fast = (
+        coordinated_filter is _DEFAULT_COORDINATED_FILTER
+        and is_empty_reply is _DEFAULT_IS_EMPTY_REPLY
+        and _has_a_reply_on_each is _DEFAULT_HAS_REPLY
     )
+    keep_mask = _resolve_non_empty_reply_mask(dataset, columns) if can_fast else None
+    if rank_consensus(keep_mask is not None).all_ok:
+        assert keep_mask is not None
+        if before > 0 and int(keep_mask.sum()) < before:
+            keep_indices = np.flatnonzero(keep_mask)
+            dataset = carry_cache_key(
+                dataset,
+                dataset.select(keep_indices, keep_in_memory=True),
+                f"drop_empty_replies:{split_name}",
+            )
+    else:
+        dataset = coordinated_filter(
+            dataset,
+            _has_a_reply_on_each,
+            desc=f"Dropping {split_name} preference pairs with an empty reply",
+            num_proc=num_proc,
+            input_columns=columns,
+        )
     # A per-rank fact on a presharded corpus, agreed so the raise lands on every rank at once.
     if agree_probe_across_ranks(
         before > 0 and len(dataset) == 0, f"the {split_name} split", "split emptied by the empty-reply filter"

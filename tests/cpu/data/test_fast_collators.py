@@ -143,14 +143,17 @@ def test_fast_data_collator_with_packing_edge_fallbacks() -> None:
     ex_basic = [{"input_ids": [10, 11, 12], "seq_lengths": [2, 1]}, {"input_ids": [20, 21], "seq_lengths": [2]}]
     _assert_batches_equal(c_no_flat(ex_basic), l_no_flat(ex_basic))
 
-    # len(input_ids) < sum(seq_lengths) and bool inside seq_lengths both fall back cleanly.
+    # len(input_ids) < sum(seq_lengths) falls back and raises RuntimeError identically to legacy.
     c_flat = DataCollatorWithPacking(tokenizer=tok, return_seq_idx=True)
     l_flat = _LegacyPacking(tokenizer=tok, return_seq_idx=True)
     ex_short = [
         {"input_ids": [10, 11, 12], "seq_lengths": [2, 3]},
         {"input_ids": [20, 21, 22, 23], "seq_lengths": [4]},
     ]
-    _assert_batches_equal(c_flat(ex_short), l_flat(ex_short))
+    with pytest.raises(RuntimeError):
+        l_flat(ex_short)
+    with pytest.raises(RuntimeError):
+        c_flat(ex_short)
 
     ex_bool = [{"input_ids": [10, 11, 12], "seq_lengths": [True, 2]}]
     _assert_batches_equal(c_flat(ex_bool), l_flat(ex_bool))

@@ -632,10 +632,11 @@ def _pack_in_process(
     packed_table = pa.concat_tables(packed_slices)
     features = Features.from_arrow_schema(packed_table.schema)
     if documents.info.features is not None:
+        src_schema = documents.data.schema
         preserved = {
             k: v
             for k, v in documents.info.features.items()
-            if k in features and not pa.types.is_fixed_size_list(getattr(v, "pa_type", None))
+            if k in features and not pa.types.is_fixed_size_list(src_schema.field(k).type)
         }
         features = Features({**features, **preserved})
         packed_table = packed_table.cast(features.arrow_schema)
