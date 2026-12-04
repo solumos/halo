@@ -32,8 +32,11 @@ logger = logging.getLogger(__name__)
 
 # ``dequantize`` holds int64 nibble indices and fp32 elements, ~15x its bf16 output, so it runs a few experts at a time.
 _DEQUANT_EXPERT_CHUNK = 4
-# Extra free GPU memory reserved beyond the sibling projection before holding a recomputed weight into backward.
-_RECOMPUTE_CACHE_HEADROOM_BYTES = 2 << 30
+# Extra free GPU memory reserved beyond the sibling projection before holding a recomputed weight into backward:
+# the first projection (gate/up) reserves its sibling + 1 GiB; the final projection (down) has no sibling and needs
+# only 512 MiB for epilogue activations before its immediate backward runs.
+_RECOMPUTE_CACHE_HEADROOM_BYTES = 1 << 30
+_RECOMPUTE_CACHE_FINAL_HEADROOM_BYTES = 512 << 20
 # At most one layer's gate/up + down weights stay live between recompute and immediate backward.
 _MAX_RECOMPUTE_CACHE_ENTRIES = 2
 # Wait for four completed forward -> backward transitions per bank before budgeting spare VRAM: EP layers run two
@@ -134,12 +137,14 @@ class FrozenExpertBank:
         # One fused kernel on CUDA, bit-identical to the eager path below.
         if supports_fused_dequant(self.data, self.in_features):
             with torch.profiler.record_function(f"frozen_bank.dequantize_fused[{self.quant_format}]"):
-                global_scale = None if self.global_scale is None else self.global_scale[start:end]
                 full_bank = start == 0 and end == self.num_experts
-                if full_bank and offs is not None:
-                    return dequantize_bank_triton(
-                        self.data[start:end], self.scales[start:end], global_scale, self.quant_format, offs=offs
-                    )
+                if full_bank:
+                    if offs is not None:
+                        return dequantize_bank_triton(
+                            self.data, self.scales, self.global_scale, self.quant_format, offs=offs
+                        )
+                    return dequantize_bank_triton(self.data, self.scales, self.global_scale, self.quant_format)
+                global_scale = None if self.global_scale is None else self.global_scale[start:end]
                 return dequantize_bank_triton(
                     self.data[start:end], self.scales[start:end], global_scale, self.quant_format
                 )
@@ -256,11 +261,18 @@ def _pop_recompute_weight(bank: FrozenExpertBank) -> torch.Tensor | None:
 
 
 def _has_recompute_cache_headroom(weight: torch.Tensor) -> bool:
-    """Whether the device has ``weight.nbytes + _RECOMPUTE_CACHE_HEADROOM_BYTES`` of additional free memory (``weight``
-    is already counted in ``memory_allocated``) to cover the sibling projection and layer activations without OOM."""
+    """Whether the device has enough additional free memory (``weight`` is already counted in ``memory_allocated``)
+    to cover any remaining sibling projection and layer activations without OOM."""
     if weight.device.type != "cuda":
         return True
-    required = weight.nbytes + _RECOMPUTE_CACHE_HEADROOM_BYTES
+    with _recompute_cache_lock:
+        cached_count = len(_recompute_cache)
+    if cached_count >= _MAX_RECOMPUTE_CACHE_ENTRIES - 1:
+        required = _RECOMPUTE_CACHE_FINAL_HEADROOM_BYTES
+    else:
+        is_square_glu = weight.ndim == 3 and weight.shape[1] == weight.shape[2]
+        sibling_bytes = weight.nbytes // 2 if is_square_glu else weight.nbytes
+        required = sibling_bytes + _RECOMPUTE_CACHE_HEADROOM_BYTES
     device = weight.device
     cached_free = torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device)
     if cached_free >= required:
@@ -378,6 +390,8 @@ def _observe_and_evict_persistent(device: torch.device) -> None:
     if device.type != "cuda":
         return
     dev = _device_key(device)
+    if _persistent_cache_bytes.get(dev, 0) == 0 and dev in _persistent_device_budget:
+        return
     need_empty_cache = False
     with _persistent_cache_lock:
         if _persistent_cache_bytes.get(dev, 0) == 0:

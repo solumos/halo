@@ -595,5 +595,43 @@ def test_persistent_cache_survives_two_pass_layer_warmup_and_drops_subcoverage_o
         clear_persistent_bank_cache()
 
 
+def test_recompute_cache_headroom_scales_for_first_vs_final_projection(monkeypatch):
+    """First projection (fused square gate/up) reserves sibling (half) + 1 GiB; final projection (down_proj, when a
+    sibling is already cached) needs only 512 MiB so tight VRAM keeps 2-dequant recompute reuse instead of dropping
+    to 3 dequants."""
+    gib = 1 << 30
+    mib = 1 << 20
+
+    class _FakeCudaWeight:
+        device = torch.device("cuda:0")
+        ndim = 3
+        shape = (96, 4608, 4608)
+        nbytes = 4 * gib
+
+    weight = _FakeCudaWeight()
+    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda _d: 136 * gib)
+    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda _d: 136 * gib)
+    try:
+        with frozen_bank._recompute_cache_lock:
+            frozen_bank._recompute_cache.clear()
+        # First projection needs 2 GiB (half of 4 GiB square fused GLU) + 1 GiB = 3 GiB.
+        monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _d: (3 * gib - 1, 141 * gib))
+        assert not frozen_bank._has_recompute_cache_headroom(weight)
+        monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _d: (3 * gib, 141 * gib))
+        assert frozen_bank._has_recompute_cache_headroom(weight)
+
+        # Final projection (1 entry already cached) needs only 512 MiB.
+        dummy = torch.empty(1)
+        with frozen_bank._recompute_cache_lock:
+            frozen_bank._recompute_cache[(1, 2, 3, "nvfp4", (1,))] = (weakref.ref(dummy), dummy)
+        monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _d: (512 * mib - 1, 141 * gib))
+        assert not frozen_bank._has_recompute_cache_headroom(weight)
+        monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _d: (512 * mib, 141 * gib))
+        assert frozen_bank._has_recompute_cache_headroom(weight)
+    finally:
+        with frozen_bank._recompute_cache_lock:
+            frozen_bank._recompute_cache.clear()
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

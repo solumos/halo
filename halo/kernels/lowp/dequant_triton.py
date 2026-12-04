@@ -9,27 +9,41 @@ import triton.language as tl
 from halo.kernels.lowp.fake_quant_triton import mul_rn, pow2
 from halo.kernels.lowp.quantization import E8M0_BIAS, E8M0_NAN
 
-# Output elements per tile along K: a multiple of both formats' block sizes (16, 32) that divides 2304 and 4608.
+# Output elements per K-axis alignment requirement: divides 2304 and 4608 and aligns 16- and 32-element scale blocks.
 FUSED_DEQUANT_BLOCK = 256
-# Rows processed per CTA: widens HBM transactions and cuts CTA launch count 16x while staying exact on odd row counts.
-_DEQUANT_BLOCK_M = 16
+# Contiguous elements per CTA along each flattened expert bank: keeps NVFP4/MXFP8 scale loads 128B-coalesced with zero
+# 32B sector waste and cuts CTA count 2x-8x vs 2D tiles.
+_DEQUANT_BLOCK_ELEMS = 8192
+_DEQUANT_NUM_WARPS = 8
+# IEEE fp32 2^126: multiplying the raw shifted e2m1 nibble (subnormal 2^-127 for code 1) via subnormal-preserving
+# mul_rn decodes all 16 codes bit-identically, including -0.0 and +-0.5.
+_E2M1_EXP_SCALE = tl.constexpr(float(1 << 126))
 # A kernel reads a module-level value only as a constexpr.
 _E8M0_BIAS = tl.constexpr(E8M0_BIAS)
 _E8M0_NAN = tl.constexpr(E8M0_NAN)
+
+_dummy_offs_by_device: dict[int, torch.Tensor] = {}
+
+
+def _dummy_offs(device: torch.device) -> torch.Tensor:
+    dev = device.index if device.index is not None else torch.cuda.current_device()
+    buf = _dummy_offs_by_device.get(dev)
+    if buf is None:
+        buf = torch.empty((1,), dtype=torch.int32, device=device)
+        _dummy_offs_by_device[dev] = buf
+    return buf
 
 
 @triton.jit
 def _decode_e2m1(code):
     """fp32 value of each e2m1 code (bit 3 the sign): 0, 0.5, 1, 1.5, 2, 3, 4, 6 (code 8 is -0.0)."""
     c = code.to(tl.int32)
-    mag = c & 7
-    bits = tl.where(mag == 0, 0, tl.where(mag == 1, 0x3F000000, 0x3F000000 + (mag << 22)))
-    bits = bits | ((c & 8) << 28)
-    return bits.to(tl.float32, bitcast=True)
+    raw = (((c & 8) << 28) | ((c & 7) << 22)).to(tl.float32, bitcast=True)
+    return mul_rn(raw, tl.full([], _E2M1_EXP_SCALE, tl.float32))
 
 
 # One binary per ``K``: K is a multiple of 256 so ``data_ptr`` and ``scales_ptr`` stay 16-byte aligned for every
-# slice (enabling 128-bit vectorized loads), while ``rows_per_expert``, ``global_ptr``, and ``offs_ptr`` may vary.
+# expert slice (enabling 128-bit vectorized loads), while ``rows_per_expert``, ``global_ptr``, and ``offs_ptr`` vary.
 @triton.jit(
     do_not_specialize=["rows_per_expert", "has_offs"],
     do_not_specialize_on_alignment=["global_ptr", "offs_ptr"],
@@ -43,43 +57,50 @@ def _nvfp4_bank_kernel(
     rows_per_expert,
     has_offs,
     K: tl.constexpr,
-    BLOCK_M: tl.constexpr,
-    BLOCK_K: tl.constexpr,
+    BLOCK_ELEMS: tl.constexpr,
 ):
-    """Tile ``[BLOCK_M, BLOCK_K]`` of expert ``expert``: low nibble first, a fp8 scale per 16 elements times the
-    expert's fp32 global scale, bit-identical to eager. Skips experts with zero routed rows when ``has_offs != 0``."""
-    expert = tl.program_id(0).to(tl.int64)
+    """Contiguous ``BLOCK_ELEMS`` slice of flattened expert ``expert``: low nibble first, a fp8 scale per 16 elements
+    times the expert's fp32 global scale, bit-identical to eager. Skips empty experts when ``has_offs != 0``."""
+    block_id = tl.program_id(0).to(tl.int64)
+    expert = tl.program_id(1).to(tl.int64)
     if has_offs != 0:
         end = tl.load(offs_ptr + expert)
         start = tl.load(offs_ptr + expert - 1, mask=expert > 0, other=0)
         if end == start:
             return
-    row_off = tl.program_id(1).to(tl.int64) * BLOCK_M + tl.arange(0, BLOCK_M)
-    row_mask = row_off < rows_per_expert
-    rows = expert * rows_per_expert + row_off
-    col0 = tl.program_id(2).to(tl.int64) * BLOCK_K
+    elems_per_expert = tl.full([], K, tl.int64) * rows_per_expert
+    elem0 = block_id * BLOCK_ELEMS
+    expert_elem_base = expert * elems_per_expert
 
-    half_cols = col0 // 2 + tl.arange(0, BLOCK_K // 2)
+    half_offs = elem0 // 2 + tl.arange(0, BLOCK_ELEMS // 2)
     packed = tl.load(
-        data_ptr + rows[:, None] * (K // 2) + half_cols[None, :],
-        mask=row_mask[:, None],
+        data_ptr + (expert_elem_base // 2) + half_offs,
+        mask=half_offs < (elems_per_expert // 2),
         other=0,
+        eviction_policy="evict_first",
     ).to(tl.int32)
     elements = tl.reshape(
-        tl.join(_decode_e2m1(packed & 0x0F), _decode_e2m1(packed >> 4)), [BLOCK_M, BLOCK_K // 16, 16]
+        tl.join(_decode_e2m1(packed & 0x0F), _decode_e2m1(packed >> 4)),
+        [BLOCK_ELEMS // 16, 16],
     )
 
-    scale_cols = col0 // 16 + tl.arange(0, BLOCK_K // 16)
+    scale_offs = elem0 // 16 + tl.arange(0, BLOCK_ELEMS // 16)
     scales = tl.load(
-        scales_ptr + rows[:, None] * (K // 16) + scale_cols[None, :],
-        mask=row_mask[:, None],
+        scales_ptr + (expert_elem_base // 16) + scale_offs,
+        mask=scale_offs < (elems_per_expert // 16),
         other=0.0,
+        eviction_policy="evict_first",
     ).to(tl.float32)
     g_scale = tl.load(global_ptr + expert)
     scales = mul_rn(scales, g_scale)
-    out = tl.reshape(mul_rn(elements, scales[:, :, None]), [BLOCK_M, BLOCK_K])
-    out_cols = col0 + tl.arange(0, BLOCK_K)
-    tl.store(out_ptr + rows[:, None] * K + out_cols[None, :], out.to(tl.bfloat16), mask=row_mask[:, None])
+    out = tl.reshape(mul_rn(elements, scales[:, None]), [BLOCK_ELEMS])
+    out_offs = elem0 + tl.arange(0, BLOCK_ELEMS)
+    tl.store(
+        out_ptr + expert_elem_base + out_offs,
+        out.to(tl.bfloat16),
+        mask=out_offs < elems_per_expert,
+        eviction_policy="evict_first",
+    )
 
 
 # ``data_ptr`` stays 16-byte aligned (K % 256 == 0); a one-expert slice's scales start at a multiple of 8 bytes,
@@ -96,39 +117,44 @@ def _mxfp8_bank_kernel(
     rows_per_expert,
     has_offs,
     K: tl.constexpr,
-    BLOCK_M: tl.constexpr,
-    BLOCK_K: tl.constexpr,
+    BLOCK_ELEMS: tl.constexpr,
 ):
-    """Tile ``[BLOCK_M, BLOCK_K]`` of expert ``expert``: e4m3 elements times an e8m0 power-of-two scale per 32, NaN for
-    code 255. Skips experts with zero routed rows when ``has_offs != 0``."""
-    expert = tl.program_id(0).to(tl.int64)
+    """Contiguous ``BLOCK_ELEMS`` slice of flattened expert ``expert``: e4m3 elements times an e8m0 power-of-two scale
+    per 32, NaN for code 255. Skips empty experts when ``has_offs != 0``."""
+    block_id = tl.program_id(0).to(tl.int64)
+    expert = tl.program_id(1).to(tl.int64)
     if has_offs != 0:
         end = tl.load(offs_ptr + expert)
         start = tl.load(offs_ptr + expert - 1, mask=expert > 0, other=0)
         if end == start:
             return
-    row_off = tl.program_id(1).to(tl.int64) * BLOCK_M + tl.arange(0, BLOCK_M)
-    row_mask = row_off < rows_per_expert
-    rows = expert * rows_per_expert + row_off
-    col0 = tl.program_id(2).to(tl.int64) * BLOCK_K
+    elems_per_expert = tl.full([], K, tl.int64) * rows_per_expert
+    elem0 = block_id * BLOCK_ELEMS
+    expert_elem_base = expert * elems_per_expert
 
-    out_cols = col0 + tl.arange(0, BLOCK_K)
+    out_offs = elem0 + tl.arange(0, BLOCK_ELEMS)
+    elem_mask = out_offs < elems_per_expert
     elements = tl.load(
-        data_ptr + rows[:, None] * K + out_cols[None, :],
-        mask=row_mask[:, None],
+        data_ptr + expert_elem_base + out_offs,
+        mask=elem_mask,
         other=0.0,
+        eviction_policy="evict_first",
     ).to(tl.float32)
-    scale_cols = col0 // 32 + tl.arange(0, BLOCK_K // 32)
+    scale_offs = elem0 // 32 + tl.arange(0, BLOCK_ELEMS // 32)
     codes = tl.load(
-        scales_ptr + rows[:, None] * (K // 32) + scale_cols[None, :],
-        mask=row_mask[:, None],
+        scales_ptr + (expert_elem_base // 32) + scale_offs,
+        mask=scale_offs < (elems_per_expert // 32),
         other=0,
+        eviction_policy="evict_first",
     ).to(tl.int32)
     scales = tl.where(codes == _E8M0_NAN, float("nan"), pow2(codes - _E8M0_BIAS))
-    out = tl.reshape(
-        mul_rn(tl.reshape(elements, [BLOCK_M, BLOCK_K // 32, 32]), scales[:, :, None]), [BLOCK_M, BLOCK_K]
+    out = tl.reshape(mul_rn(tl.reshape(elements, [BLOCK_ELEMS // 32, 32]), scales[:, None]), [BLOCK_ELEMS])
+    tl.store(
+        out_ptr + expert_elem_base + out_offs,
+        out.to(tl.bfloat16),
+        mask=elem_mask,
+        eviction_policy="evict_first",
     )
-    tl.store(out_ptr + rows[:, None] * K + out_cols[None, :], out.to(tl.bfloat16), mask=row_mask[:, None])
 
 
 def supports_fused_dequant(data: torch.Tensor, in_features: int) -> bool:
@@ -163,32 +189,42 @@ def dequantize_bank_triton(
     if out.numel() == 0:
         return out
     use_offs = offs is not None and offs.is_cuda and offs.numel() == num_experts
-    offs_arg = offs.to(torch.int32).contiguous() if use_offs else data.new_empty((1,), dtype=torch.int32)
+    if use_offs:
+        offs_arg = offs if (offs.dtype == torch.int32 and offs.is_contiguous()) else offs.to(torch.int32).contiguous()
+    else:
+        offs_arg = _dummy_offs(data.device)
     has_offs = 1 if use_offs else 0
-    grid = (num_experts, triton.cdiv(rows_per_expert, _DEQUANT_BLOCK_M), in_features // FUSED_DEQUANT_BLOCK)
+    data_c = data if data.is_contiguous() else data.contiguous()
+    scales_c = scales if scales.is_contiguous() else scales.contiguous()
+    grid = (triton.cdiv(rows_per_expert * in_features, _DEQUANT_BLOCK_ELEMS), num_experts)
     if quant_format == "nvfp4":
+        global_c = (
+            global_scale
+            if (global_scale.dtype == torch.float32 and global_scale.is_contiguous())
+            else global_scale.float().contiguous()
+        )
         _nvfp4_bank_kernel[grid](
-            data.contiguous(),
-            scales.contiguous(),
-            global_scale.float().contiguous(),
+            data_c,
+            scales_c,
+            global_c,
             offs_arg,
             out,
             rows_per_expert,
             has_offs,
             K=in_features,
-            BLOCK_M=_DEQUANT_BLOCK_M,
-            BLOCK_K=FUSED_DEQUANT_BLOCK,
+            BLOCK_ELEMS=_DEQUANT_BLOCK_ELEMS,
+            num_warps=_DEQUANT_NUM_WARPS,
         )
     else:
         _mxfp8_bank_kernel[grid](
-            data.contiguous(),
-            scales.contiguous(),
+            data_c,
+            scales_c,
             offs_arg,
             out,
             rows_per_expert,
             has_offs,
             K=in_features,
-            BLOCK_M=_DEQUANT_BLOCK_M,
-            BLOCK_K=FUSED_DEQUANT_BLOCK,
+            BLOCK_ELEMS=_DEQUANT_BLOCK_ELEMS,
+            num_warps=_DEQUANT_NUM_WARPS,
         )
     return out
