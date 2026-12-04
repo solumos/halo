@@ -208,6 +208,12 @@ def test_coordinated_pack_in_process_cached_and_scratch_without_map(tmp_path, mo
     reference = pack_dataset(ds, _SEQ_LENGTH, strategy, map_kwargs={"keep_in_memory": True}).remove_columns(
         "attention_mask"
     )
+    cat_ds = concatenate_datasets([ds.select(range(0, 1200)), ds.select(range(1200, len(ds)))])
+    sel_idx = list(range(len(cat_ds) - 1, 0, -2))[:1200]
+    sel_ds = cat_ds.select(sel_idx, keep_in_memory=True)
+    ref_sel = pack_dataset(sel_ds, _SEQ_LENGTH, strategy, map_kwargs={"keep_in_memory": True}).remove_columns(
+        "attention_mask"
+    )
     halo_columns = ["seq_lengths"] if strategy == "wrapped" else []
 
     def _forbid_map(*args, **kwargs):
@@ -231,13 +237,7 @@ def test_coordinated_pack_in_process_cached_and_scratch_without_map(tmp_path, mo
         assert in_mem._fingerprint
 
         # Concatenated + selected (> PACK_BATCH_ROWS = 1000 rows, multi-worker) packs bit-exact without Dataset.map.
-        cat_ds = concatenate_datasets([ds.select(range(0, 1200)), ds.select(range(1200, len(ds)))])
-        sel_idx = list(range(len(cat_ds) - 1, 0, -2))[:1200]
-        sel_ds = cat_ds.select(sel_idx, keep_in_memory=True)
         packed_sel = coordinated_pack(sel_ds, _SEQ_LENGTH, strategy, num_proc=2)
-        ref_sel = pack_dataset(sel_ds, _SEQ_LENGTH, strategy, map_kwargs={"keep_in_memory": True}).remove_columns(
-            "attention_mask"
-        )
         assert _rows(packed_sel.remove_columns(halo_columns)) == _rows(ref_sel)
         assert [sum(sl) for sl in packed_sel["seq_lengths"]] == [len(r) for r in packed_sel["input_ids"]]
 
