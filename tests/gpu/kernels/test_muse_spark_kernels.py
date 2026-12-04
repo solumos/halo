@@ -432,7 +432,8 @@ def _check_fused_attention_lora_and_bthd_flash():
 
         x0 = torch.randn(2, 33, cfg.hidden_size, device="cuda", dtype=dtype)
         dy0 = torch.randn_like(x0)
-        angles = torch.randn(2, 33, cfg.head_dim, device="cuda", dtype=torch.float32)
+        half_angles = torch.randn(2, 33, cfg.head_dim // 2, device="cuda", dtype=torch.float32)
+        angles = torch.cat((half_angles, half_angles), dim=-1)
         pos_emb = (torch.cos(angles).to(dtype), torch.sin(angles).to(dtype))
 
         for use_rope in (True, False):
