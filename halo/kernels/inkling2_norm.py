@@ -237,7 +237,7 @@ class _FusedUnweightedRMSNorm(torch.autograd.Function):
         x = hidden_states.contiguous().view(-1, dim)
         n_rows = x.shape[0]
         out = torch.empty_like(x)
-        save_inv_rms = torch.is_grad_enabled() and hidden_states.requires_grad
+        save_inv_rms = ctx.needs_input_grad[0]
         inv_rms = torch.empty((n_rows,), device=x.device, dtype=torch.float32) if save_inv_rms else out
         block_d = triton.next_power_of_2(max(dim, 16))
         block_r = _block_rows(block_d)
@@ -324,8 +324,10 @@ class _FusedL2Clip(torch.autograd.Function):
             if transpose_out
             else torch.empty_like(x)
         )
-        from_out = (not has_scale or not scale.requires_grad) and (not has_log_scale or alpha >= 0.0) and threshold > 0
-        save_norm = from_out and torch.is_grad_enabled() and hidden_states.requires_grad
+        from_out = (
+            (not has_scale or not ctx.needs_input_grad[1]) and (not has_log_scale or alpha >= 0.0) and threshold > 0
+        )
+        save_norm = from_out and ctx.needs_input_grad[0]
         norm_buf = torch.empty((n_tokens, num_heads), device=x.device, dtype=torch.float32) if save_norm else out
         block_d = triton.next_power_of_2(max(dim, 16))
         block_r = _block_rows(block_d)
