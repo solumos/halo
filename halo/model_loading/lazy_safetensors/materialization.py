@@ -4,10 +4,13 @@ planner's knowledge and arrives here as plans."""
 from __future__ import annotations
 
 import gc
+import json
 import logging
 import os
+import struct
 from collections import defaultdict
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from enum import Enum
 from functools import partial
@@ -25,15 +28,21 @@ from halo.models.introspection.param_roles import fp32_pinned_names
 
 logger = logging.getLogger(__name__)
 
-# Double-buffered pinned host staging for CUDA safetensors loads: 2 x 32 MiB overlaps CPU mmap memcpy with PCIe DMA
-# while capping per-rank pinned host RAM at 64 MiB.
-_PINNED_CHUNK_BYTES = 32 * 2**20
-_PINNED_SLOTS = 2
+# Quad-buffered pinned host staging for CUDA safetensors loads: 4 x 64 MiB overlaps multi-threaded CPU mmap memcpy
+# with PCIe DMA while avoiding small-tensor synchronization bubbles (256 MiB pinned host RAM/rank).
+_PINNED_CHUNK_BYTES = 64 * 2**20
+_PINNED_SLOTS = 4
+_STAGE_THREADS = 4
+_PARALLEL_STAGE_MIN_BYTES = 8 * 2**20
+
+
+def _copy_byte_slice(dst: torch.Tensor, src: torch.Tensor, start: int, end: int) -> None:
+    dst[start:end].copy_(src[start:end])
 
 
 class _PinnedH2DTransfer:
-    """Double-buffered pinned-memory streamer for transferring contiguous CPU mmap slices to CUDA without
-    safetensors' synchronous unpinned bounce buffer."""
+    """Multi-buffered pinned-memory streamer for transferring contiguous CPU mmap slices to CUDA without
+    safetensors' synchronous unpinned bounce buffer, using worker threads to parallelize mmap page-faults + memcpy."""
 
     def __init__(self, device: str):
         self._device = torch.device(device)
@@ -43,6 +52,20 @@ class _PinnedH2DTransfer:
         self._events = [torch.cuda.Event() for _ in range(_PINNED_SLOTS)]
         self._used = [False] * _PINNED_SLOTS
         self._cursor = 0
+        self._pool = ThreadPoolExecutor(max_workers=_STAGE_THREADS)
+
+    def _stage_into(self, staged: torch.Tensor, src_chunk: torch.Tensor) -> None:
+        size = src_chunk.numel()
+        if size < _PARALLEL_STAGE_MIN_BYTES or _STAGE_THREADS <= 1:
+            staged.copy_(src_chunk)
+            return
+        stripe = (size + _STAGE_THREADS - 1) // _STAGE_THREADS
+        futures = [
+            self._pool.submit(_copy_byte_slice, staged, src_chunk, start, min(start + stripe, size))
+            for start in range(0, size, stripe)
+        ]
+        for fut in futures:
+            fut.result()
 
     def copy(self, tensor: torch.Tensor) -> torch.Tensor:
         if tensor.device.type != "cpu":
@@ -54,6 +77,7 @@ class _PinnedH2DTransfer:
         total = src_bytes.numel()
         dst = torch.empty(src.shape, dtype=src.dtype, device=self._device)
         dst_bytes = dst.reshape(-1).view(torch.uint8)
+        stream = torch.cuda.current_stream(self._device)
         for offset in range(0, total, _PINNED_CHUNK_BYTES):
             size = min(_PINNED_CHUNK_BYTES, total - offset)
             slot_idx = self._cursor
@@ -61,9 +85,9 @@ class _PinnedH2DTransfer:
             if self._used[slot_idx]:
                 self._events[slot_idx].synchronize()
             staged = self._slots[slot_idx][:size]
-            staged.copy_(src_bytes[offset : offset + size])
+            self._stage_into(staged, src_bytes[offset : offset + size])
             dst_bytes[offset : offset + size].copy_(staged, non_blocking=True)
-            self._events[slot_idx].record(torch.cuda.current_stream(self._device))
+            self._events[slot_idx].record(stream)
             self._used[slot_idx] = True
         return dst
 
@@ -73,14 +97,33 @@ class _PinnedH2DTransfer:
                 if used:
                     self._events[slot_idx].synchronize()
         finally:
+            self._pool.shutdown(wait=True)
             self._slots.clear()
             self._events.clear()
             self._used.clear()
 
 
+def _shard_key_offsets(shard_path: str) -> dict[str, int]:
+    """Read only the JSON header of a safetensors shard to map tensor keys to their starting file byte offset."""
+    try:
+        with open(shard_path, "rb") as fh:
+            raw_len = fh.read(8)
+            if len(raw_len) != 8:
+                return {}
+            header_len = struct.unpack("<Q", raw_len)[0]
+            header = json.loads(fh.read(header_len))
+    except (OSError, ValueError, struct.error):
+        return {}
+    return {
+        key: int(meta["data_offsets"][0])
+        for key, meta in header.items()
+        if isinstance(meta, dict) and "data_offsets" in meta and meta["data_offsets"]
+    }
+
+
 def _rotated_shard_order(shard_files: list[str]) -> list[str]:
-    """Rotate sorted shard order by ``LOCAL_RANK`` so ranks on one node read different safetensors files concurrently
-    instead of contending on the same shard's page-cache pages."""
+    """Rotate sorted shard order by ``LOCAL_RANK`` (maximally spaced when ``LOCAL_WORLD_SIZE`` is set) so ranks on one
+    node read different safetensors files concurrently instead of contending on the same shard's page-cache pages."""
     ordered = sorted(shard_files)
     if len(ordered) <= 1:
         return ordered
@@ -88,7 +131,14 @@ def _rotated_shard_order(shard_files: list[str]) -> list[str]:
         local_rank = int(os.environ.get("LOCAL_RANK", "0"))
     except ValueError:
         local_rank = 0
-    shift = local_rank % len(ordered)
+    try:
+        local_world = int(os.environ.get("LOCAL_WORLD_SIZE", "0"))
+    except ValueError:
+        local_world = 0
+    if local_world > 1 and len(ordered) >= local_world:
+        shift = ((local_rank % local_world) * len(ordered)) // local_world
+    else:
+        shift = local_rank % len(ordered)
     return ordered[shift:] + ordered[:shift]
 
 
@@ -236,7 +286,12 @@ class SafetensorsWeightLoader:
                 self._h2d = _PinnedH2DTransfer(self._device)
             expert_sharded = 0
             for shard_file in shard_order:
-                for plan in by_shard[shard_file]:
+                shard_plans = by_shard[shard_file]
+                if len(shard_plans) > 1:
+                    offsets = _shard_key_offsets(os.path.join(self._model_path, shard_file))
+                    if offsets:
+                        shard_plans = sorted(shard_plans, key=lambda p: offsets.get(p.disk_key, 0))
+                for plan in shard_plans:
                     # Ops act on non-shard dims (asserted at planning), so the ranged reads stay valid.
                     tensor = materialize_weight_plan(plan, self._read)
                     sharded = plan.action == WeightAction.EXPERT_SHARD
