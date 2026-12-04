@@ -98,6 +98,7 @@ def _gather_reduce_kernel(
     HAS_WEIGHT: tl.constexpr,
     HAS_BIAS: tl.constexpr,
     BLOCK_H: tl.constexpr,
+    EVEN_H: tl.constexpr = False,
 ):
     row = tl.program_id(0).to(tl.int64)
     col_start = tl.program_id(1) * BLOCK_H
@@ -105,26 +106,35 @@ def _gather_reduce_kernel(
     out_mask = cols < out_cols
     acc = tl.zeros((BLOCK_H,), dtype=tl.float32)
     if col_start < hidden:
-        col_mask = cols < hidden
+        col_mask = None if EVEN_H else (cols < hidden)
         for k in tl.static_range(TOP_K):
             src_row = tl.load(inv_map_ptr + row * TOP_K + k).to(tl.int64)
             if src_row < n_src:
-                vals_in = tl.load(src_ptr + src_row * hidden + cols, mask=col_mask, other=0.0)
+                vals_in = (
+                    tl.load(src_ptr + src_row * hidden + cols, eviction_policy="evict_first")
+                    if EVEN_H
+                    else tl.load(
+                        src_ptr + src_row * hidden + cols, mask=col_mask, other=0.0, eviction_policy="evict_first"
+                    )
+                )
                 vals = vals_in.to(tl.float32)
                 if HAS_BIAS:
                     eid = tl.load(eids_ptr + src_row).to(tl.int64)
-                    b = (
-                        tl.load(bias_ptr + eid * hidden + cols, mask=col_mask, other=0.0)
-                        .to(vals_in.dtype)
-                        .to(tl.float32)
+                    b_raw = (
+                        tl.load(bias_ptr + eid * hidden + cols)
+                        if EVEN_H
+                        else tl.load(bias_ptr + eid * hidden + cols, mask=col_mask, other=0.0)
                     )
+                    b = b_raw.to(vals_in.dtype).to(tl.float32)
                     # Match eager ``(expert_out + bias[eids])`` in input dtype before weighted accumulate.
                     vals = (vals + b).to(vals_in.dtype).to(tl.float32)
                 if HAS_WEIGHT:
                     vals = vals * tl.load(weight_ptr + src_row).to(tl.float32)
                 acc += vals
-        acc = tl.where(col_mask, acc, 0.0)
-    tl.store(out_ptr + row * out_cols + cols, acc, mask=out_mask)
+        if not EVEN_H:
+            acc = tl.where(col_mask, acc, 0.0)
+    # Keep out_mask even when EVEN_H is True: padded out_cols (e.g. 2048 -> 2304) can be non-multiple of BLOCK_H.
+    tl.store(out_ptr + row * out_cols + cols, acc, mask=out_mask, eviction_policy="evict_first")
 
 
 # ``weight_grad`` is a runtime branch, so the one binary the EP warm-up compiles serves both cases.
@@ -143,6 +153,7 @@ def _weighted_unpermute_bwd_kernel(
     weight_grad,
     HAS_BIAS: tl.constexpr,
     BLOCK_H: tl.constexpr,
+    EVEN_H: tl.constexpr = False,
 ):
     # One program per sorted row j: grad_expert[j] = w[j] * grad_out[tok[j]], grad_w[j] = <grad_out[tok[j]], y[j]>.
     row = tl.program_id(0).to(tl.int64)
@@ -152,16 +163,29 @@ def _weighted_unpermute_bwd_kernel(
     dot = tl.zeros((BLOCK_H,), dtype=tl.float32)
     for start in range(0, hidden, BLOCK_H):
         cols = start + tl.arange(0, BLOCK_H)
-        mask = cols < hidden
-        grad = tl.load(grad_out_ptr + token * grad_out_stride + cols, mask=mask, other=0.0).to(tl.float32)
-        tl.store(grad_expert_ptr + row * hidden + cols, grad * weight, mask=mask)
-        if weight_grad:
-            y_in = tl.load(expert_out_ptr + row * hidden + cols, mask=mask, other=0.0)
-            y = y_in.to(tl.float32)
-            if HAS_BIAS:
-                b = tl.load(bias_ptr + eid * hidden + cols, mask=mask, other=0.0).to(y_in.dtype).to(tl.float32)
-                y = (y + b).to(y_in.dtype).to(tl.float32)
-            dot += grad * y
+        if EVEN_H:
+            grad = tl.load(grad_out_ptr + token * grad_out_stride + cols).to(tl.float32)
+            tl.store(grad_expert_ptr + row * hidden + cols, grad * weight, eviction_policy="evict_first")
+            if weight_grad:
+                y_in = tl.load(expert_out_ptr + row * hidden + cols, eviction_policy="evict_first")
+                y = y_in.to(tl.float32)
+                if HAS_BIAS:
+                    b = tl.load(bias_ptr + eid * hidden + cols).to(y_in.dtype).to(tl.float32)
+                    y = (y + b).to(y_in.dtype).to(tl.float32)
+                dot += grad * y
+        else:
+            mask = cols < hidden
+            grad = tl.load(grad_out_ptr + token * grad_out_stride + cols, mask=mask, other=0.0).to(tl.float32)
+            tl.store(grad_expert_ptr + row * hidden + cols, grad * weight, mask=mask, eviction_policy="evict_first")
+            if weight_grad:
+                y_in = tl.load(
+                    expert_out_ptr + row * hidden + cols, mask=mask, other=0.0, eviction_policy="evict_first"
+                )
+                y = y_in.to(tl.float32)
+                if HAS_BIAS:
+                    b = tl.load(bias_ptr + eid * hidden + cols, mask=mask, other=0.0).to(y_in.dtype).to(tl.float32)
+                    y = (y + b).to(y_in.dtype).to(tl.float32)
+                dot += grad * y
     if weight_grad:
         tl.store(grad_weight_ptr + row, tl.sum(dot, axis=0))
 
@@ -262,6 +286,7 @@ def _gather_reduce(
         HAS_WEIGHT=weight is not None,
         HAS_BIAS=has_bias,
         BLOCK_H=_BLOCK_H,
+        EVEN_H=(hidden % _BLOCK_H) == 0,
     )
     return _mark_padded_wire_tensor(buf, hidden) if out_cols > hidden else buf
 
@@ -422,6 +447,7 @@ class MoEWeightedUnpermute(torch.autograd.Function):
                 int(ctx.weight_grad),
                 HAS_BIAS=has_bias_bwd,
                 BLOCK_H=_BLOCK_H,
+                EVEN_H=(hidden % _BLOCK_H) == 0,
             )
         grad_w = grad_weights.to(weights.dtype) if ctx.weight_grad else None
         grad_bias = (

@@ -361,8 +361,10 @@ def test_new_triton_kernels_compile_offline(target):
         "HAS_BIAS": True,
         "BLOCK_M": 512,
         "ROWS": 8,
+        "EVEN_W": False,
     }
-    small_width_glu = {**common_glu, "BLOCK_M": 1024, "ROWS": 4}
+    even_wide_glu = {**common_glu, "BLOCK_M": 1024, "ROWS": 4, "EVEN_W": True}
+    small_width_glu = {**common_glu, "BLOCK_M": 1024, "ROWS": 4, "EVEN_W": False}
     cases = (
         (
             moe_permute._segmented_sum_offs_kernel,
@@ -450,6 +452,36 @@ def test_new_triton_kernels_compile_offline(target):
             small_width_glu,
         ),
         (
+            fused_glu._glu_fwd_kernel,
+            {
+                "gate_ptr": "*bf16",
+                "up_ptr": "*bf16",
+                "gate_bias_ptr": "*bf16",
+                "up_bias_ptr": "*bf16",
+                "eids_ptr": "*i64",
+                "out_ptr": "*bf16",
+                "alpha": "fp32",
+                "limit": "fp32",
+            },
+            even_wide_glu,
+        ),
+        (
+            fused_glu._glu_bwd_kernel,
+            {
+                "gate_ptr": "*bf16",
+                "up_ptr": "*bf16",
+                "gate_bias_ptr": "*bf16",
+                "up_bias_ptr": "*bf16",
+                "eids_ptr": "*i64",
+                "dout_ptr": "*bf16",
+                "dgate_ptr": "*bf16",
+                "dup_ptr": "*bf16",
+                "alpha": "fp32",
+                "limit": "fp32",
+            },
+            even_wide_glu,
+        ),
+        (
             moe_permute._gather_reduce_kernel,
             {
                 "src_ptr": "*bf16",
@@ -459,7 +491,19 @@ def test_new_triton_kernels_compile_offline(target):
                 "eids_ptr": "*i64",
                 "out_ptr": "*bf16",
             },
-            {"TOP_K": 4, "HAS_WEIGHT": True, "HAS_BIAS": True, "BLOCK_H": 1024},
+            {"TOP_K": 4, "HAS_WEIGHT": True, "HAS_BIAS": True, "BLOCK_H": 1024, "EVEN_H": False},
+        ),
+        (
+            moe_permute._gather_reduce_kernel,
+            {
+                "src_ptr": "*bf16",
+                "weight_ptr": "*bf16",
+                "inv_map_ptr": "*i64",
+                "bias_ptr": "*bf16",
+                "eids_ptr": "*i64",
+                "out_ptr": "*bf16",
+            },
+            {"TOP_K": 4, "HAS_WEIGHT": True, "HAS_BIAS": True, "BLOCK_H": 1024, "EVEN_H": True},
         ),
         (
             moe_permute._weighted_unpermute_bwd_kernel,
@@ -473,7 +517,21 @@ def test_new_triton_kernels_compile_offline(target):
                 "grad_expert_ptr": "*bf16",
                 "grad_weight_ptr": "*fp32",
             },
-            {"HAS_BIAS": True, "BLOCK_H": 1024},
+            {"HAS_BIAS": True, "BLOCK_H": 1024, "EVEN_H": False},
+        ),
+        (
+            moe_permute._weighted_unpermute_bwd_kernel,
+            {
+                "grad_out_ptr": "*bf16",
+                "expert_out_ptr": "*bf16",
+                "weight_ptr": "*bf16",
+                "token_idx_ptr": "*i64",
+                "bias_ptr": "*bf16",
+                "eids_ptr": "*i64",
+                "grad_expert_ptr": "*bf16",
+                "grad_weight_ptr": "*fp32",
+            },
+            {"HAS_BIAS": True, "BLOCK_H": 1024, "EVEN_H": True},
         ),
     )
     for kernel, types, constexprs in cases:
@@ -483,6 +541,15 @@ def test_new_triton_kernels_compile_offline(target):
             f"{kernel.__name__} not compiled for sm_{target.arch}"
         )
         assert asm.get("ptx"), f"{kernel.__name__} emitted no PTX for sm_{target.arch}"
+
+
+def test_glu_launch_tile_selection_and_even_width_flag():
+    """Non-interleaved uses 1024x4 across wide widths; interleaved caps wide tiles at 512x8 to stay spill-free."""
+    assert fused_glu._glu_launch(17, 2048)[1] == {"BLOCK_M": 1024, "ROWS": 4, "EVEN_W": True}
+    assert fused_glu._glu_launch(17, 2880)[1] == {"BLOCK_M": 1024, "ROWS": 4, "EVEN_W": False}
+    assert fused_glu._glu_launch(17, 2880, interleaved=True)[1] == {"BLOCK_M": 512, "ROWS": 8, "EVEN_W": False}
+    assert fused_glu._glu_launch(17, 2048, interleaved=True)[1] == {"BLOCK_M": 512, "ROWS": 8, "EVEN_W": True}
+    assert fused_glu._glu_launch(17, 1024, interleaved=True)[1] == {"BLOCK_M": 1024, "ROWS": 4, "EVEN_W": True}
 
 
 def test_bf16_fused_bias_rounds_to_input_dtype_before_glu_and_unpermute():
