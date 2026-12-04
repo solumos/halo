@@ -265,18 +265,25 @@ A second run to an output exits before the input loads while another bakes it wi
 (the lock sits beside the scratch directory). Bakes of one output from hosts with different caches are not
 serialized.
 
-Each tokenize, filter, label and pack step writes a full copy of the corpus. The tool writes them to a
-scratch directory under `HF_DATASETS_CACHE`, removed when the bake ends, so peak disk there is those
-copies, plus the baked dataset for an S3 or Hub output. The directory is named after `--output`, so a rerun to the same
-output first removes the copies a killed bake left there. Completion-only labels are stored at the integer
-width of `input_ids` (`int32`).
+Each `datasets.map` step writes a copy of the corpus to a scratch directory under `HF_DATASETS_CACHE`.
+The tool removes that directory when the bake ends, so peak disk there holds those copies plus the staged output for S3 or Hub runs.
+The directory is named after `--output`, so a rerun to the same output first removes copies a killed bake left behind.
+Completion-only labels are stored at the integer width of `input_ids` (`int32`).
 
-A map's callable is pickled once per map, not per worker task (`_PickledOnceCallable`,
-`halo/data/pipeline/coordinated_map.py`), so a 190-worker bake of `HuggingFaceH4/ultrachat_200k` takes 69 s as chat
-rows and 50 s as packed text.
+Raw-text bakes under `--mode text`, non-VLM, and `--tokenizer_backend hf` bypass intermediate disk copies while keeping bit-exact output.
+Local Parquet inputs project only `--text_field`.
+Low row-group files decode through a parallel C99 string reader in `halo/data/sources/parquet_reader.py`; files with at least `max(16, workers)` row groups delegate to multi-threaded PyArrow.
+Unmodified local ByteLevel-BPE tokenizers for Qwen3, Llama-3, O200K, and Tekken, plus SentencePiece-BPE tokenizers for Gemma 4, load directly from `tokenizer.json` through `DirectTextTokenizer` in `halo/data/preprocessed/bpe_encoder.py`.
+Tokenization runs in a single C99 pthread batch pass with inline Unicode 15.0.0 NFC normalization and exact Rust fallback for added tokens or unsupported edge cases.
+When `--pack_sequences` uses `bfd` or `bfd_split`, tokenization and TRL-exact 1000-row Best-Fit Decreasing packing fuse in `tokenize_and_pack_text_dataset` in `halo/data/preprocessed/text_tokenization.py`.
 
-The pack runs on the `--num_proc` workers too. TRL packs each 1000-row batch on its own, so every worker
-packs whole batches and the artifact holds the same rows at any worker count. Packed rows store no
+Chat mode fuses rendering, batched tokenization, length filtering, and completion-only label construction into one map pass via `_tokenize_chat_batch` in `halo/data/preprocessed/tokenization.py`.
+A map's callable is pickled once per map rather than per worker task via `_PickledOnceCallable` in `halo/data/pipeline/coordinated_map.py`.
+`coordinated_pack` packs `bfd` and `bfd_split` tables in process across GIL-free C99 threads.
+It writes one atomic cache file when caching is active, or returns an in-memory table inside `scratch_dataset_maps`; `wrapped` and non-primitive columns fall back to multi-worker `datasets.map`.
+Final local splits and shards with simple Arrow column types write directly through parallel Arrow IPC stream writers via `_write_arrow_ipc_split` in `halo/data/preprocessed/preparation.py`.
+
+TRL packs each 1000-row batch on its own, so the artifact holds the same rows at any worker count. Packed rows store no
 `attention_mask` (the packing collator builds its own and drops it), so a packed full-sequence text artifact
 holds `input_ids` and `seq_lengths` alone, about 4 bytes per token.
 
