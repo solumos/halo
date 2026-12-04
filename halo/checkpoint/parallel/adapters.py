@@ -156,10 +156,8 @@ def save_peft_adapters(ctx: CheckpointContext, output_dir: str) -> None:
     peft_config = peft_model.peft_config["default"]
     is_cp_mode = ctx.parallelism_config.is_cp_mode
     mixed = ctx.has_expert_lora
-    saves_embeddings = _saves_embedding_layers(peft_model)
     gathered = any(
-        ("lora_" in name or saves_embeddings) and isinstance(param.data, DTensor)
-        for name, param in peft_model.named_parameters()
+        _is_adapter_relevant(name) and isinstance(param.data, DTensor) for name, param in peft_model.named_parameters()
     )
     state, expert_state = None, {}
     if mixed or gathered:

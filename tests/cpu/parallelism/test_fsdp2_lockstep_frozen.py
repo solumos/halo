@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-"""Unit tests for lockstep frozen FSDP2 helpers, backward cleanup, and FLCE/VLM guards."""
+"""Unit tests for lockstep frozen FSDP2 helpers, backward cleanup, recompute scopes, and VLM guards."""
 
 import functools
 import types
@@ -11,8 +11,7 @@ import torch.nn as nn
 from halo.distributed import fsdp
 from halo.entrypoints import data_setup
 from halo.env import uses_fsdp_shard_frozen
-from halo.model_loading.liger import cross_entropy
-from halo.models.gradient_checkpointing import active_recompute_scope, scoped_checkpoint_func
+from halo.models.gradient_checkpointing import active_recompute_scope, ensure_recompute_scopes, scoped_checkpoint_func
 
 
 class _FakeGroup:
@@ -34,30 +33,6 @@ class _FakeGroup:
     def reshard(self) -> None:
         self.reshard_calls += 1
         self.is_unsharded = False
-
-
-class _FakeShardedHead(nn.Module):
-    def __init__(self, *, weight_grad: bool = False, bias_grad: bool | None = None, initially_unsharded: bool = False):
-        super().__init__()
-        self.weight = nn.Parameter(torch.ones(4, 4), requires_grad=weight_grad)
-        if bias_grad is not None:
-            self.bias = nn.Parameter(torch.zeros(4), requires_grad=bias_grad)
-        else:
-            self.bias = None
-        self._group = _FakeGroup(unsharded=initially_unsharded, trainable=weight_grad)
-        self.unshard_calls = 0
-        self.reshard_calls = 0
-
-    def _get_fsdp_state(self):
-        return types.SimpleNamespace(_fsdp_param_group=self._group)
-
-    def unshard(self) -> None:
-        self.unshard_calls += 1
-        self._group.is_unsharded = True
-
-    def reshard(self) -> None:
-        self.reshard_calls += 1
-        self._group.is_unsharded = False
 
 
 def test_lockstep_tracker_preserves_pinned_groups_across_recompute_reshards():
@@ -85,23 +60,29 @@ def test_lockstep_tracker_preserves_pinned_groups_across_recompute_reshards():
     assert not tracker.is_pinned_for_backward(pinned)
 
 
-def test_attach_backward_cleanup_reshards_pinned_groups_without_reentrant_gc():
+def test_attach_backward_cleanup_hooks_all_grad_leaves_and_returns_false_when_none():
     tracker = fsdp._LockstepFrozenTracker()
     pinned = _FakeGroup(unsharded=True)
     tracker.track_backward(pinned)
 
+    # No grad-requiring leaf (e.g. bare disable_adapter() without no_grad()) returns False.
+    assert fsdp._attach_backward_cleanup((torch.zeros(2), None), tracker) is False
+
+    # First grad leaf unused in loss, second drives backward: hook on second leaf must still trigger reshard_all().
     x = torch.randn(4, 4, requires_grad=True)
-    w = nn.Parameter(torch.randn(4, 4))
-    out = {"hidden": (None, x @ w)}
-    fsdp._attach_backward_cleanup(out, tracker)
+    w1 = nn.Parameter(torch.randn(4, 4))
+    w2 = nn.Parameter(torch.randn(4, 4))
+    unused_leaf = x @ w1
+    used_leaf = x @ w2
+    assert fsdp._attach_backward_cleanup({"unused": unused_leaf, "used": (None, used_leaf)}, tracker) is True
 
     assert pinned.is_unsharded and pinned.reshard_calls == 0
-    out["hidden"][1].sum().backward()
+    used_leaf.sum().backward()
     assert not pinned.is_unsharded and pinned.reshard_calls == 1
     assert not tracker.is_pinned_for_backward(pinned)
 
 
-def test_scoped_checkpoint_func_records_is_reentrant_flag():
+def test_scoped_checkpoint_func_and_ensure_recompute_scopes():
     def fake_ckpt(fn, *args, use_reentrant: bool = True, **kwargs):
         return fn(*args)
 
@@ -119,31 +100,23 @@ def test_scoped_checkpoint_func_records_is_reentrant_flag():
     non_reentrant(body, torch.zeros(1))
     assert seen == [True, False]
 
+    # ensure_recompute_scopes wraps existing checkpoint funcs AND re-enables (dense models).
+    class _DummyModel(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self._gradient_checkpointing_func = None
 
-def test_unsharded_frozen_head_reentrant_and_trainable_guards():
-    head = _FakeShardedHead(weight_grad=False)
-    with cross_entropy._unsharded_frozen_head(head, reshard_on_exit=True):
-        assert head._group.is_unsharded and head.unshard_calls == 1
-        # Nested call sees already_unsharded=True and must not double-unshard or prematurely reshard.
-        with cross_entropy._unsharded_frozen_head(head, reshard_on_exit=True):
-            assert head._group.is_unsharded and head.unshard_calls == 1
-        assert head._group.is_unsharded and head.reshard_calls == 0
-    assert not head._group.is_unsharded and head.reshard_calls == 1
+        def gradient_checkpointing_enable(self, gradient_checkpointing_kwargs=None, **_ignored):
+            kwargs = gradient_checkpointing_kwargs or {}
+            self._gradient_checkpointing_func = functools.partial(fake_ckpt, **kwargs)
 
-    # reshard_on_exit=False keeps head unsharded for deferred autograd use.
-    head_keep = _FakeShardedHead(weight_grad=False)
-    with cross_entropy._unsharded_frozen_head(head_keep, reshard_on_exit=False):
-        assert head_keep._group.is_unsharded
-    assert head_keep._group.is_unsharded and head_keep.reshard_calls == 0
-
-    # Trainable weight or trainable bias is left untouched.
-    trainable_w = _FakeShardedHead(weight_grad=True)
-    trainable_b = _FakeShardedHead(weight_grad=False, bias_grad=True)
-    with cross_entropy._unsharded_frozen_head(trainable_w, reshard_on_exit=True):
-        pass
-    with cross_entropy._unsharded_frozen_head(trainable_b, reshard_on_exit=True):
-        pass
-    assert trainable_w.unshard_calls == 0 and trainable_b.unshard_calls == 0
+    model = _DummyModel()
+    assert ensure_recompute_scopes(model) == 0
+    model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": True})
+    assert getattr(model._gradient_checkpointing_func, "_ep_scoped", False) is True
+    seen.clear()
+    model._gradient_checkpointing_func(body, torch.zeros(1))
+    assert seen == [True]
 
 
 def test_identity_param_set_union_does_not_mutate_operands():

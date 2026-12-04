@@ -184,6 +184,15 @@ def _rescope_on_reenable(model: nn.Module) -> None:
             setattr(model, method, _scoped_enable(model, enable, kwargs_name))
 
 
+def ensure_recompute_scopes(model: nn.Module) -> int:
+    """Idempotently wrap any installed checkpoint functions on ``model`` and keep them scoped across future GC
+    enables/re-enables (for both dense and EP models)."""
+    installed = install_recompute_scopes(model)
+    for module in model.modules():
+        _rescope_on_reenable(module)
+    return installed
+
+
 def enable_scoped_gradient_checkpointing(model: nn.Module, *, gradient_checkpointing_kwargs: dict) -> None:
     """An EP layer replays its DeepEP dispatch/combine from the scope, as a fresh all-to-all in the recompute would
     invalidate the handle the first pass's backward still holds."""
