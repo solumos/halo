@@ -10,6 +10,9 @@ pre-tokenized dataset is not usable here."""
 import logging
 from functools import partial
 
+import pyarrow as pa
+import pyarrow.compute as pc
+from datasets import Dataset, Value
 from transformers import AutoTokenizer, PreTrainedModel
 from trl import SFTConfig
 
@@ -22,7 +25,7 @@ from halo.data.collators.self_distill import (
     SelfDistillVLMDataCollator,
     audit_self_distill_row,
     confidence_normalizer,
-    encode_self_distill_row,
+    encode_self_distill_batch,
     format_field_names,
     privileged_hint,
     teacher_history,
@@ -68,6 +71,36 @@ from halo.trainers.distillation.self_distillation import DistributedSelfDistilla
 
 logger = logging.getLogger(__name__)
 
+_PYTHON_BLANK_REGEX = (
+    r"\A[\x09-\x0d\x1c-\x20\x85\xa0\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}]*\z"
+)
+
+
+def _count_hintless_rows_fast(train: Dataset, col_names: list[str]) -> int | None:
+    """Count rows where any named hint column is null or whitespace-only in PyArrow SIMD; ``None`` falls back."""
+    if not isinstance(train, Dataset) or train._format_type is not None or train._indices is not None:
+        return None
+    n_rows = len(train)
+    if n_rows == 0:
+        return 0
+    features = train.features or {}
+    any_blank: pa.Array | pa.ChunkedArray | None = None
+    for name in col_names:
+        feat = features.get(name)
+        if type(feat) is not Value or feat.dtype not in ("string", "large_string", "null"):
+            return None
+        col = train.data.column(name)
+        if pa.types.is_null(col.type):
+            return n_rows
+        if not (pa.types.is_string(col.type) or pa.types.is_large_string(col.type)):
+            return None
+        blank = pc.fill_null(
+            pc.or_(pc.equal(col, ""), pc.match_substring_regex(col, _PYTHON_BLANK_REGEX)),
+            True,
+        )
+        any_blank = blank if any_blank is None else pc.or_(any_blank, blank)
+    return int(pc.sum(any_blank).as_py() or 0) if any_blank is not None else 0
+
 
 def _require_privileged_columns(ds, args) -> None:
     """Raise when a column the collators read is absent: the confidence column and, while OPD carries weight, each
@@ -82,13 +115,17 @@ def _require_privileged_columns(ds, args) -> None:
     columns = {slot: getattr(args, field) for slot, field in fields.items() if slot in named and getattr(args, field)}
     for slot, column in columns.items():
         reject_missing_render_column(ds, str(args.dataset), fields[slot], column)
+    if not is_global_main_process() or not columns:
+        return
     train = ds["train"]
-    values = [train[column] for column in columns.values()]
-    hintless = sum(
-        privileged_hint(args.sdpg_hint_template, **dict(zip(columns, row, strict=True))) is None
-        for row in zip(*values, strict=True)
-    )
-    if hintless and is_global_main_process():
+    hintless = _count_hintless_rows_fast(train, list(columns.values())) if named <= set(columns) else None
+    if hintless is None:
+        values = [train[column] for column in columns.values()]
+        hintless = sum(
+            privileged_hint(args.sdpg_hint_template, **dict(zip(columns, row, strict=True))) is None
+            for row in zip(*values, strict=True)
+        )
+    if hintless:
         logger.warning(
             f"{hintless} of {len(train)} train rows leave a slot of sdpg_hint_template blank ({sorted(columns.values())}), "
             f"so their privileged teacher runs on the plain prompt (no hint) and OPD distils them toward the "
@@ -109,9 +146,10 @@ def _encode_text_rows(collator, dataset, split: str, num_proc, keep: tuple[str, 
     here, world-uniform: at collate time only the rank drawing the bad row would, and peers hang until the watchdog."""
     return coordinated_map(
         dataset,
-        encode_self_distill_row,
+        encode_self_distill_batch,
         desc=f"Tokenizing self-distill {split} rows",
         num_proc=num_proc,
+        batched=True,
         remove_columns=[column for column in dataset.column_names if column not in keep],
         fn_kwargs={"collator": collator},
         cache_key_extras=collator.cache_signature(),

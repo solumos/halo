@@ -10,7 +10,7 @@ from functools import partial
 import numpy as np
 import pytest
 import torch
-from datasets import Dataset, DatasetDict
+from datasets import Dataset, DatasetDict, concatenate_datasets
 from PIL import Image
 
 import halo.data.collators.self_distill as self_distill_collator
@@ -19,6 +19,8 @@ from halo.data.collators.self_distill import (
     SelfDistillTextCollator,
     SelfDistillVLMDataCollator,
     confidence_normalizer,
+    encode_self_distill_batch,
+    encode_self_distill_row,
     inject_privileged_hint,
     privileged_hint,
     teacher_history,
@@ -616,6 +618,83 @@ def test_the_row_level_reaches_the_vlm_collators_template():
     row = _vlm_row()
     assert LEVEL_LINES["low"] in collator._render(row["history"], {**row, "reasoning_effort": "low"})
     assert "Reasoning effort" not in collator._render(row["history"], {**row, "reasoning_effort": None})
+
+
+def test_encode_self_distill_batch_matches_row_and_checks_length_and_alignment(monkeypatch):
+    """Batched self-distill text encoding matches encode_self_distill_row bit-for-bit across fallback, alignment,
+    no-teacher, and SIMD hintless cases."""
+    tok = _tokenizer()
+    collator = _collator(tok)
+    rows = [_row("What is 2+2?", "4"), _row("Capital of France?", "Paris", answer="Paris")]
+    batch = {k: [r[k] for r in rows] for k in rows[0]}
+
+    got = encode_self_distill_batch(batch, collator)
+    refs = [encode_self_distill_row(r, collator) for r in rows]
+    assert set(got) == set(refs[0])
+    for key in refs[0]:
+        assert got[key] == [r[key] for r in refs]
+
+    # No-teacher (OPD off) parity + empty batch key shape.
+    no_opd = _collator(tok, hint_template=None, train_on_completions_only=False, response_prompt_template=None)
+    got_no = encode_self_distill_batch(batch, no_opd)
+    refs_no = [encode_self_distill_row(r, no_opd) for r in rows]
+    assert set(got_no) == {"input_ids", "labels"}
+    for key in ("input_ids", "labels"):
+        assert got_no[key] == [r[key] for r in refs_no]
+    assert encode_self_distill_batch({"messages": [], "answer": []}, collator) == {
+        "input_ids": [],
+        "labels": [],
+        "teacher_input_ids": [],
+        "teacher_labels": [],
+    }
+    assert encode_self_distill_batch({"messages": []}, no_opd) == {"input_ids": [], "labels": []}
+
+    # Fallback on batched apply_chat_template failure must NOT double-fold system_prompt when model_supports_system_role=False.
+    fold_col = _collator(tok, system_prompt="BE TERSE", model_supports_system_role=False)
+    orig_apply = tok.apply_chat_template
+
+    def _single_only(convs, *args, **kwargs):
+        if isinstance(convs, list) and convs and isinstance(convs[0], list):
+            raise TypeError("batched template unsupported")
+        return orig_apply(convs, *args, **kwargs)
+
+    rows_fb = [_row("q1", "a1"), _row("q2", "a2")]
+    batch_fb = {k: [r[k] for r in rows_fb] for k in rows_fb[0]}
+    with monkeypatch.context() as mp:
+        mp.setattr(tok, "apply_chat_template", _single_only)
+        got_fb = encode_self_distill_batch(batch_fb, fold_col)
+    decoded_fb = tok.decode(got_fb["input_ids"][0], skip_special_tokens=False)
+    assert decoded_fb.count("BE TERSE") == 1
+
+    # Misaligned response raises ValueError identically to single-row encoding.
+    misaligned = _collator(tok, train_on_completions_only=False, response_prompt_template=None)
+    with pytest.raises(ValueError, match="not the same sequence"):
+        encode_self_distill_batch(batch, misaligned)
+
+    # Over-length student and teacher raises match single-row behavior in exact row order.
+    with pytest.raises(ValueError, match="student branch"):
+        encode_self_distill_batch(batch, _collator(tok, max_length=8))
+    tight_teacher = len(refs[0]["input_ids"])
+    with pytest.raises(ValueError, match="teacher branch"):
+        encode_self_distill_batch(
+            {k: [rows[0][k]] for k in rows[0]},
+            _collator(tok, hint_template=" long hint {answer}", max_length=tight_teacher),
+        )
+
+    # Hintless PyArrow SIMD counter matches privileged_hint on null, empty, Unicode whitespace, chunks, and fallbacks.
+    script = load_script_module("scripts/training/distillation/self_distill.py", "halo_test_self_distill_hintless")
+    ds = Dataset.from_dict({"answer": ["42", "", "  \t\x1c", None, "\u200b", "abc\x1c", "0", "\n42"]})
+    assert script._count_hintless_rows_fast(ds, ["answer"]) == 3
+    cat = concatenate_datasets(
+        [
+            Dataset.from_dict({"answer": ["ok", ""], "sol": ["s1", "s2"]}),
+            Dataset.from_dict({"answer": ["ok"], "sol": ["  "]}),
+        ]
+    )
+    assert script._count_hintless_rows_fast(cat, ["answer", "sol"]) == 2
+    assert script._count_hintless_rows_fast(Dataset.from_dict({"answer": [1, 2]}), ["answer"]) is None
+    assert script._count_hintless_rows_fast(ds.select([0, 1]), ["answer"]) is None
+    assert script._count_hintless_rows_fast(Dataset.from_dict({"answer": []}), ["answer"]) == 0
 
 
 if __name__ == "__main__":
