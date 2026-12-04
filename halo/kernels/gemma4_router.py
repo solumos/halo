@@ -8,6 +8,7 @@ import torch
 import triton
 import triton.language as tl
 from torch.autograd.function import once_differentiable
+from triton.language.extra.libdevice import exp as _libdevice_exp
 
 from halo.env import env_flag
 
@@ -71,7 +72,7 @@ def _router_tail_fwd_kernel(
     )
     x = tl.where(e_mask[None, :], x, -float("inf"))
     m = tl.max(x, axis=1)
-    e = tl.where(e_mask[None, :], tl.exp(x - m[:, None]), 0.0)
+    e = tl.where(e_mask[None, :], _libdevice_exp(x - m[:, None]), 0.0)
     probs = e / tl.sum(e, axis=1)[:, None]
     tl.store(probs_ptr + rows[:, None] * n_experts + offs_e[None, :], probs, mask=mask_2d)
 
