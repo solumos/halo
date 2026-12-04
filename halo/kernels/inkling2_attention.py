@@ -99,21 +99,21 @@ def supports_factorized_inkling2_attention(
 
 
 def _resolve_fwd_config(dtype: torch.dtype, head_dim_padded: int) -> tuple[int, int, int, int]:
-    """Forward tiles: (64, 64, 4w, 2s) doubles K/V tile reuse while keeping 2 CTAs/SM on SM90/SM100."""
+    """Forward tiles: (64, 32, 4w, 2s) avoids near-loop bias register pressure and beats (64, 64) 1.1-1.7x on H200."""
     if dtype == torch.float32 and head_dim_padded > 128:
         return 32, 32, 4, 1
     if dtype == torch.float32 or head_dim_padded > 128:
         return 32, 32, 4, 2
-    return 64, 64, 4, 2
+    return 64, 32, 4, 2
 
 
 def _resolve_bwd_dq_config(dtype: torch.dtype, head_dim_padded: int) -> tuple[int, int, int, int]:
-    """dQ+dBias tiles: (64, 64, 4w, 2s) fits ~96 KiB smem/CTA for 2 CTAs/SM on SM90/SM100."""
+    """dQ+dBias tiles: (64, 32, 4w, 2s) keeps register count low and beats (64, 64) on sliding layers on H200."""
     if dtype == torch.float32 and head_dim_padded > 128:
         return 32, 32, 4, 1
     if dtype == torch.float32 or head_dim_padded > 128:
         return 32, 32, 4, 2
-    return 64, 64, 4, 2
+    return 64, 32, 4, 2
 
 
 def _resolve_bwd_dkv_config(dtype: torch.dtype, head_dim_padded: int) -> tuple[int, int, int, int]:

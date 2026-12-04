@@ -5,16 +5,28 @@ eager math across partial-grad/zero-block/single-pass/multi-pass/packed-doc edge
 import math
 import time
 from types import SimpleNamespace
+from unittest import mock
 
 import torch
 import torch.nn.functional as F
+import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
 from transformers.models.inkling2.modeling_inkling2 import Inkling2BlockAttentionResidual
 
 from halo.kernels.inkling2_conv import fused_dynamic_short_conv, fused_static_short_conv
-from halo.kernels.inkling2_residual import fused_attention_residual, fused_dual_norm_cat
-from halo.models.families.inkling2 import UPSTREAM_BLOCK_ATTENTION_RESIDUAL_FORWARD, _block_attention_residual_forward
+from halo.kernels.inkling2_residual import (
+    fused_attention_residual,
+    fused_attention_residual_blocks,
+    fused_dual_norm_cat,
+)
+from halo.models.families.inkling2 import (
+    UPSTREAM_BLOCK_ATTENTION_RESIDUAL_FORWARD,
+    UPSTREAM_TEXT_MODEL_FORWARD,
+    _block_attention_residual_forward,
+    apply_inkling2_patches,
+)
 from tests.common.harness import gpu_test_main, record_check
 from tests.common.rank_log import log
+from tests.common.tiny_models import TINY_MOE_FAMILIES, tiny_family_model
 
 DEV = "cuda"
 HIDDEN, BLOCKS, TOKENS = 4608, 8, 8192
@@ -209,6 +221,88 @@ def check_short_conv_parity() -> None:
         torch.testing.assert_close(dwf.grad, dwr.grad, rtol=1e-4, atol=1e-4)
 
 
+def check_zero_copy_blocks_and_checkpoint_parity() -> None:
+    """Zero-copy direct-pointer ``fused_attention_residual_blocks`` (incl. selective frozen blocks) and checkpointed
+    ``Inkling2TextModel`` match upstream eager math on CUDA."""
+    gen = torch.Generator(device=DEV).manual_seed(31)
+    eps = 1e-6
+    hidden = 4608
+
+    # 1. Direct-pointer zero-copy residual parity across 0/1/4/8 blocks, 1/3 queries, and mixed frozen b0.
+    for num_blocks in (0, 1, 4, 8):
+        for num_q in (1, 3):
+            b_list = [
+                torch.randn(1, 37, hidden, device=DEV, dtype=torch.bfloat16, generator=gen) for _ in range(num_blocks)
+            ]
+            p0 = torch.randn(1, 37, hidden, device=DEV, dtype=torch.float32, generator=gen)
+            q0 = torch.randn(num_q, hidden, device=DEV, dtype=torch.bfloat16, generator=gen)
+            dy = torch.randn(1, 37, num_q, hidden, device=DEV, dtype=torch.float32, generator=gen)
+
+            for req_b0, req_rest, req_q in ((True, True, True), (False, True, False), (False, False, True)):
+                b_refs = [b.clone().requires_grad_(req_b0 if i == 0 else req_rest) for i, b in enumerate(b_list)]
+                p_ref = p0.clone().requires_grad_(req_rest)
+                q_ref = q0.clone().requires_grad_(req_q)
+                stacked = (
+                    p_ref.unsqueeze(-2).float()
+                    if num_blocks == 0
+                    else torch.stack([*(b.float() for b in b_refs), p_ref.float()], dim=-2)
+                )
+                normed = stacked * torch.rsqrt(stacked.square().mean(-1, keepdim=True) + eps)
+                w = (normed @ q_ref.float().T * (hidden**-0.5)).softmax(dim=-2)
+                y_ref = w.transpose(-1, -2) @ normed
+                y_ref.backward(dy)
+
+                b_f = [b.clone().requires_grad_(req_b0 if i == 0 else req_rest) for i, b in enumerate(b_list)]
+                p_f = p0.clone().requires_grad_(req_rest)
+                q_f = q0.clone().requires_grad_(req_q)
+                y_f = fused_attention_residual_blocks(p_f, q_f, eps, *b_f)
+                y_f.backward(dy)
+
+                torch.testing.assert_close(y_f, y_ref, rtol=1e-4, atol=1e-4)
+                for i, (got_b, ref_b) in enumerate(zip(b_f, b_refs, strict=True)):
+                    if req_b0 if i == 0 else req_rest:
+                        torch.testing.assert_close(got_b.grad, ref_b.grad, rtol=2e-2, atol=2e-2)
+                    else:
+                        assert got_b.grad is None
+                if req_rest:
+                    torch.testing.assert_close(p_f.grad, p_ref.grad, rtol=1e-4, atol=1e-4)
+                else:
+                    assert p_f.grad is None
+                if req_q:
+                    torch.testing.assert_close(q_f.grad, q_ref.grad, rtol=2e-2, atol=2e-2)
+                else:
+                    assert q_f.grad is None
+
+    # 2. End-to-end checkpointed Inkling2ForCausalLM parity on CUDA (reentrant & non-reentrant).
+    apply_inkling2_patches()
+    for use_reentrant in (True, False):
+        torch.manual_seed(0)
+        model = tiny_family_model(TINY_MOE_FAMILIES["inkling2_text"]).to(DEV).train()
+        for module in model.modules():
+            if isinstance(module, Inkling2BlockAttentionResidual):
+                torch.nn.init.normal_(module.query, std=0.5)
+        model.config._attn_implementation = "eager"
+        model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": use_reentrant})
+        input_ids = torch.randint(3, model.config.vocab_size, (2, 24), device=DEV, generator=gen)
+
+        def run_pass():
+            model.zero_grad(set_to_none=True)
+            logits = model(input_ids=input_ids, use_cache=False).logits
+            logits.float().square().mean().backward()
+            return logits.detach().clone(), {
+                n: p.grad.detach().clone() for n, p in model.named_parameters() if p.grad is not None
+            }
+
+        patched_logits, patched_grads = run_pass()
+        with mock.patch.object(inkling2_modeling.Inkling2TextModel, "forward", UPSTREAM_TEXT_MODEL_FORWARD):
+            upstream_logits, upstream_grads = run_pass()
+        torch.testing.assert_close(patched_logits, upstream_logits, rtol=1e-4, atol=1e-4)
+        assert patched_grads.keys() == upstream_grads.keys()
+        for name in upstream_grads:
+            torch.testing.assert_close(patched_grads[name], upstream_grads[name], rtol=1e-3, atol=1e-3, msg=name)
+    log("  zero-copy block residual + checkpointed Inkling2TextModel (reentrant & non-reentrant): PASS")
+
+
 @gpu_test_main(exact_world_size=1, prefix="inkling2_block_residual", partial_state=False)
 def run(ctx) -> dict:
     checks: dict[str, bool] = {}
@@ -216,6 +310,7 @@ def run(ctx) -> dict:
     record_check(checks, "three_queries", lambda: check_matches_upstream_in_no_more_memory(3))
     record_check(checks, "residual_edge_cases_and_dual_norm", check_residual_edge_cases_and_dual_norm)
     record_check(checks, "short_conv_parity", check_short_conv_parity)
+    record_check(checks, "zero_copy_blocks_and_checkpoint_parity", check_zero_copy_blocks_and_checkpoint_parity)
     return {"checks": checks}
 
 

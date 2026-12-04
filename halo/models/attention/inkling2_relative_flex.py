@@ -516,7 +516,7 @@ def _warm_family_triton_kernels(model: torch.nn.Module, *, dtype: torch.dtype, d
             scale_dtypes.add(module.scale.dtype)
 
     if hidden is not None and query_counts:
-        for q_dtype in sorted(query_dtypes, key=str):
+        for q_dtype in sorted(query_dtypes | {dtype}, key=str):
             warm_inkling2_residual_kernels(
                 device, dtype, q_dtype, hidden, tuple(sorted(query_counts)), eps, with_message_gate=has_message_gate
             )

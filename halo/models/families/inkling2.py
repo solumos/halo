@@ -32,6 +32,7 @@ from halo.kernels.inkling2_norm import (
 )
 from halo.kernels.inkling2_residual import (
     fused_attention_residual,
+    fused_attention_residual_blocks,
     fused_dual_norm_cat,
     fused_tanh_gate_blend,
     supports_fused_attention_residual,
@@ -47,6 +48,7 @@ _TOPK_WEIGHT_NORM_EPS = 1e-20
 # Kept for the parity tests: this module is the only one that replaces them.
 UPSTREAM_GET_RELATIVE_DISTANCE = inkling2_modeling.get_relative_distance
 UPSTREAM_BLOCK_ATTENTION_RESIDUAL_FORWARD = inkling2_modeling.Inkling2BlockAttentionResidual.forward
+UPSTREAM_TEXT_MODEL_FORWARD = inkling2_modeling.Inkling2TextModel.forward
 UPSTREAM_LOOP_GET_RELATIVE_DISTANCE = inkling2_loop_modeling.get_relative_distance
 UPSTREAM_MESSAGE_ATTENTION_RESIDUAL_FORWARD = inkling2_loop_modeling.Inkling2LoopMessageAttentionResidual.forward
 
@@ -81,9 +83,18 @@ def _block_attention_residual_forward(self, block_states, partial_block_states):
     eps = _unweighted_norm_eps(self.norm)
     hidden_size = partial_block_states.shape[-1]
     queries = self.query.view(-1, hidden_size)
-    if eps is not None and supports_fused_attention_residual(block_states, partial_block_states, queries):
-        return fused_attention_residual(block_states, partial_block_states, queries, eps).unbind(-2)
-    stacked_states = torch.cat([block_states, partial_block_states.unsqueeze(-2)], dim=-2).float()
+    if isinstance(block_states, tuple):
+        if eps is not None and supports_fused_attention_residual(*block_states, partial_block_states, queries):
+            return fused_attention_residual_blocks(partial_block_states, queries, eps, *block_states).unbind(-2)
+        stacked_states = (
+            partial_block_states.unsqueeze(-2).float()
+            if not block_states
+            else torch.stack([*block_states, partial_block_states], dim=-2).float()
+        )
+    else:
+        if eps is not None and supports_fused_attention_residual(block_states, partial_block_states, queries):
+            return fused_attention_residual(block_states, partial_block_states, queries, eps).unbind(-2)
+        stacked_states = torch.cat([block_states, partial_block_states.unsqueeze(-2)], dim=-2).float()
     stacked_states = self.norm(stacked_states)
     queries = queries.float()
     # [..., blocks, queries], normalized over the blocks
@@ -230,6 +241,55 @@ def _relative_position_bias_forward(upstream):
     return forward
 
 
+def _decoder_layer_blocks_forward(
+    self, hidden_states: torch.Tensor, blocks: tuple[torch.Tensor, ...], kwargs: dict
+) -> torch.Tensor:
+    """Run an Inkling 2 sliding or full decoder layer over zero-copy positional block tensors without ``torch.cat``."""
+    dtype = hidden_states.dtype
+    block_residual = hidden_states
+    attention_mask = kwargs.get("attention_mask")
+    relative_distance = kwargs.get("relative_distance")
+    conv_mask = kwargs.get("conv_mask")
+    cache = kwargs.get("cache")
+    extra = {k: v for k, v in kwargs.items() if k not in ("attention_mask", "relative_distance", "conv_mask", "cache")}
+    if isinstance(self, inkling2_modeling.Inkling2FullDecoderLayer):
+        if self.attention_input is None:
+            query_hidden_states = key_hidden_states = value_hidden_states = hidden_states
+        else:
+            query_hidden_states, key_hidden_states, value_hidden_states = self.attention_input(blocks, hidden_states)
+        hidden_states, _ = self.self_attn(
+            hidden_states=self.q_input_layernorm(query_hidden_states).to(dtype),
+            key_hidden_states=self.k_input_layernorm(key_hidden_states).to(dtype),
+            value_hidden_states=self.v_input_layernorm(value_hidden_states).to(dtype),
+            attention_mask=attention_mask,
+            relative_distance=relative_distance,
+            conv_mask=conv_mask,
+            cache=cache,
+            **extra,
+        )
+    else:
+        if self.attention_input is not None:
+            hidden_states = self.attention_input(blocks, hidden_states)[0]
+        hidden_states, _ = self.self_attn(
+            hidden_states=self.input_layernorm(hidden_states).to(dtype),
+            attention_mask=attention_mask,
+            relative_distance=relative_distance,
+            conv_mask=conv_mask,
+            cache=cache,
+            **extra,
+        )
+    hidden_states = self.post_attention_convolution(hidden_states, cache=cache, conv_mask=conv_mask, **extra)
+    residual = hidden_states = hidden_states.float()
+    if self.is_block_boundary:
+        blocks = (*blocks, block_residual)
+    else:
+        residual = hidden_states = block_residual.float() + hidden_states
+    hidden_states = self.mlp_input(blocks, hidden_states)[0]
+    hidden_states = self.mlp(self.post_attention_layernorm(hidden_states).to(dtype))
+    hidden_states = self.post_mlp_convolution(hidden_states, cache=cache, conv_mask=conv_mask, **extra)
+    return (residual + hidden_states).to(dtype)
+
+
 def _decoder_layer_forward(upstream):
     """Sets what the layer's patched modules read for this call: whether the relative logits stay compact, and on each
     short convolution the ``position_ids`` of a full-sequence forward (None under a KV cache). Set per layer call, so
@@ -252,10 +312,109 @@ def _decoder_layer_forward(upstream):
         for convolution in convolutions:
             convolution.document_positions = positions
         try:
+            if (
+                isinstance(
+                    self, (inkling2_modeling.Inkling2SlidingDecoderLayer, inkling2_modeling.Inkling2FullDecoderLayer)
+                )
+                and args
+                and "block_states" not in kwargs
+                and isinstance(args[0], torch.Tensor)
+                and all(isinstance(b, torch.Tensor) and b.ndim == args[0].ndim for b in args[1:])
+            ):
+                return _decoder_layer_blocks_forward(self, args[0], args[1:], kwargs)
             return upstream(self, *args, **kwargs)
         finally:
             for convolution in convolutions:
                 convolution.document_positions = None
+
+    return forward
+
+
+def _text_model_forward(upstream):
+    """Pass finished block states as direct positional tensor args so gradient checkpointing holds zero ``torch.cat``
+    copies across the decoder loop."""
+
+    @takes_legacy_cache_names
+    @functools.wraps(upstream)
+    def forward(
+        self,
+        input_ids=None,
+        attention_mask=None,
+        position_ids=None,
+        cache=None,
+        inputs_embeds=None,
+        use_cache=None,
+        **kwargs,
+    ):
+        effective_use_cache = (
+            bool(getattr(self.config, "use_cache", False)) and not (self.gradient_checkpointing and self.training)
+            if use_cache is None
+            else bool(use_cache)
+        )
+        needs_capture = any(
+            kwargs.get(flag) or getattr(self.config, flag, False)
+            for flag in ("output_hidden_states", "output_attentions", "output_router_logits")
+        )
+        return_dict = kwargs.get("return_dict")
+        if return_dict is None:
+            return_dict = getattr(self.config, "return_dict", True)
+        if cache is not None or effective_use_cache or needs_capture or not return_dict:
+            return upstream(
+                self,
+                input_ids=input_ids,
+                attention_mask=attention_mask,
+                position_ids=position_ids,
+                cache=cache,
+                inputs_embeds=inputs_embeds,
+                use_cache=use_cache,
+                **kwargs,
+            )
+        if (input_ids is None) ^ (inputs_embeds is not None):
+            raise ValueError("You must specify exactly one of input_ids or inputs_embeds")
+        if inputs_embeds is None:
+            inputs_embeds = self.embed_tokens(input_ids)
+        if position_ids is None:
+            position_ids = torch.arange(inputs_embeds.shape[1], device=inputs_embeds.device).unsqueeze(0)
+        if not isinstance(causal_mask_mapping := attention_mask, dict):
+            mask_kwargs = {
+                "config": self.config,
+                "inputs_embeds": inputs_embeds,
+                "attention_mask": attention_mask,
+                "cache": None,
+                "position_ids": position_ids,
+            }
+            causal_mask_mapping = {
+                "full_attention": inkling2_modeling.create_causal_mask(**mask_kwargs),
+                "sliding_attention": inkling2_modeling.create_sliding_window_causal_mask(**mask_kwargs),
+                "linear_attention": inkling2_modeling.create_recurrent_attention_mask(**mask_kwargs),
+            }
+        relative_distance_mapping = {
+            "full_attention": inkling2_modeling.get_relative_distance(inputs_embeds, None, is_sliding=False),
+            "sliding_attention": inkling2_modeling.get_relative_distance(inputs_embeds, None, is_sliding=True),
+        }
+        hidden_states = inputs_embeds
+        blocks: list[torch.Tensor] = []
+        for decoder_layer in self.layers:
+            if blocks and blocks[-1].device != hidden_states.device:
+                blocks = [b.to(hidden_states.device) for b in blocks]
+            new_hidden_states = decoder_layer(
+                hidden_states,
+                *blocks,
+                attention_mask=causal_mask_mapping[decoder_layer.attention_type],
+                relative_distance=relative_distance_mapping[decoder_layer.attention_type],
+                conv_mask=causal_mask_mapping["linear_attention"],
+                cache=None,
+                position_ids=position_ids,
+                **kwargs,
+            )
+            if decoder_layer.is_block_boundary:
+                blocks.append(hidden_states)
+            hidden_states = new_hidden_states
+        if blocks and blocks[-1].device != hidden_states.device:
+            blocks = [b.to(hidden_states.device) for b in blocks]
+        hidden_states = self.final_input(tuple(blocks), hidden_states)[0]
+        hidden_states = self.norm(hidden_states).to(inputs_embeds.dtype)
+        return inkling2_modeling.MoeModelOutputWithPast(last_hidden_state=hidden_states, cache=None)
 
     return forward
 
@@ -569,6 +728,29 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
 
 def apply_inkling2_patches() -> None:
     """Inkling 2's and Inkling-2-Mini's modules, each patched once."""
+    text_model = inkling2_modeling.Inkling2TextModel
+    if text_model.forward is UPSTREAM_TEXT_MODEL_FORWARD:
+        verify_upstream_parameters(
+            text_model.forward,
+            ("self", "input_ids", "attention_mask", "position_ids", "cache", "inputs_embeds", "use_cache", "kwargs"),
+            "_text_model_forward",
+        )
+        for layer_name in ("Inkling2SlidingDecoderLayer", "Inkling2FullDecoderLayer"):
+            verify_upstream_parameters(
+                getattr(inkling2_modeling, layer_name).forward,
+                (
+                    "self",
+                    "hidden_states",
+                    "block_states",
+                    "attention_mask",
+                    "relative_distance",
+                    "conv_mask",
+                    "cache",
+                    "kwargs",
+                ),
+                "_decoder_layer_blocks_forward",
+            )
+        patch_layer_forward(text_model, _text_model_forward(text_model.forward))
     _patch_module(inkling2_modeling, "Inkling2", ("SlidingDecoderLayer", "FullDecoderLayer"))
     message_residual = inkling2_loop_modeling.Inkling2LoopMessageAttentionResidual
     message_gate = inkling2_loop_modeling.Inkling2LoopMessageGate
