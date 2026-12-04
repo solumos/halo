@@ -705,9 +705,9 @@ def check_triton_attention_edge_cases_and_speed() -> None:
         else:
             assert p_f.grad is None and s_f.grad is None
 
-    # Peak VRAM & speed at Inkling-2-Small L=8192 full causal: factorized vs materialized.
+    # Peak VRAM & speed at Inkling-2-Small L=16384 sliding (production factorized threshold: 2 chunks of 4 KV heads).
     layer.num_key_value_groups = 6
-    seq_f = 8192
+    seq_f = 16384
     q_s = torch.randn((1, seq_f, 48, 128), device=DEV, dtype=torch.bfloat16).transpose(1, 2).requires_grad_(True)
     k_s = torch.randn((1, seq_f, 8, 128), device=DEV, dtype=torch.bfloat16).transpose(1, 2).requires_grad_(True)
     v_s = torch.randn((1, seq_f, 8, 128), device=DEV, dtype=torch.bfloat16).transpose(1, 2).requires_grad_(True)
@@ -719,7 +719,16 @@ def check_triton_attention_edge_cases_and_speed() -> None:
 
     def run_dense():
         out, _ = inkling2_relative_flex_attention(
-            layer, q_s, k_s, v_s, None, scaling=128**-0.5, position_bias=r_s @ p_s, sinks=s_s, position_ids=pos_s
+            layer,
+            q_s,
+            k_s,
+            v_s,
+            None,
+            scaling=128**-0.5,
+            sliding_window=1024,
+            position_bias=r_s @ p_s,
+            sinks=s_s,
+            position_ids=pos_s,
         )
         out.backward(dy_s)
         q_s.grad = k_s.grad = v_s.grad = r_s.grad = None
@@ -732,6 +741,7 @@ def check_triton_attention_edge_cases_and_speed() -> None:
             v_s,
             None,
             scaling=128**-0.5,
+            sliding_window=1024,
             position_bias=FactorizedRelativeBias(r_s, p_s),
             sinks=s_s,
             position_ids=pos_s,
@@ -742,10 +752,12 @@ def check_triton_attention_edge_cases_and_speed() -> None:
     t_dense, mem_dense = _time_and_peak(run_dense)
     t_fac, mem_fac = _time_and_peak(run_factorized)
     log(
-        f"  [Small L={seq_f} W=None] factorized {t_fac:.2f} ms ({mem_fac:.2f} GiB) vs "
+        f"  [Small L={seq_f} W=1024] factorized {t_fac:.2f} ms ({mem_fac:.2f} GiB) vs "
         f"dense {t_dense:.2f} ms ({mem_dense:.2f} GiB)"
     )
-    assert mem_fac < mem_dense * 0.5, f"factorized peak {mem_fac:.2f} GiB should be <50% of dense {mem_dense:.2f} GiB"
+    assert mem_fac < mem_dense * 0.65, (
+        f"factorized peak {mem_fac:.2f} GiB should save >35% vs dense {mem_dense:.2f} GiB"
+    )
 
 
 @gpu_test_main(exact_world_size=1, prefix="inkling2_relative_flex", partial_state=False)

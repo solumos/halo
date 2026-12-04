@@ -18,6 +18,7 @@ from halo.kernels.inkling2_residual import (
     fused_attention_residual_blocks,
     fused_dual_norm_cat,
 )
+from halo.kernels.rms_norm import fused_rms_norm
 from halo.models.families.inkling2 import (
     UPSTREAM_BLOCK_ATTENTION_RESIDUAL_FORWARD,
     UPSTREAM_TEXT_MODEL_FORWARD,
@@ -182,6 +183,68 @@ def check_short_conv_parity() -> None:
         torch.testing.assert_close(xf.grad, xr.grad, rtol=1e-4, atol=1e-4)
         torch.testing.assert_close(wf.grad, wr.grad, rtol=1e-4, atol=1e-4)
         torch.testing.assert_close(bf.grad, br.grad, rtol=1e-4, atol=1e-4)
+
+    # 1b. Fused static short conv + residual add + output cast (post-attn & post-mlp patterns).
+    xb0 = torch.randn(1, seq_len, hidden, device=DEV, dtype=torch.bfloat16, generator=gen)
+    wb0 = torch.randn(hidden, k, device=DEV, dtype=torch.float32, generator=gen)
+    res_bf0 = torch.randn(1, seq_len, hidden, device=DEV, dtype=torch.bfloat16, generator=gen)
+    res_fp0 = torch.randn(1, seq_len, hidden, device=DEV, dtype=torch.float32, generator=gen)
+    for add_res0, out_dt, dy_dt, tol in (
+        (None, torch.float32, torch.float32, 2e-2),
+        (res_bf0, torch.float32, torch.float32, 2e-2),
+        (res_fp0, torch.bfloat16, torch.bfloat16, 2e-2),
+    ):
+        dy_c = torch.randn(1, seq_len, hidden, device=DEV, dtype=dy_dt, generator=gen)
+        xr = xb0.clone().requires_grad_(True)
+        wr = wb0.clone().requires_grad_(True)
+        rr = None if add_res0 is None else add_res0.clone().requires_grad_(True)
+        conv_ref = fused_static_short_conv(xr, wr, None, mask, pos)
+        yr = conv_ref.to(out_dt) if rr is None else (rr.float() + conv_ref.float()).to(out_dt)
+        yr.backward(dy_c)
+
+        xf = xb0.clone().requires_grad_(True)
+        wf = wb0.clone().requires_grad_(True)
+        rf = None if add_res0 is None else add_res0.clone().requires_grad_(True)
+        yf = fused_static_short_conv(xf, wf, None, mask, pos, add_residual=rf, out_dtype=out_dt)
+        yf.backward(dy_c)
+        assert yf.dtype == out_dt
+        torch.testing.assert_close(yf, yr, rtol=tol, atol=tol)
+        torch.testing.assert_close(xf.grad, xr.grad, rtol=tol, atol=tol)
+        torch.testing.assert_close(wf.grad, wr.grad, rtol=tol, atol=tol)
+        if rf is not None:
+            torch.testing.assert_close(rf.grad, rr.grad, rtol=tol, atol=tol)
+    # Also cover need_x=False, need_add_res=True and empty seq_len=0 with add_residual.
+    rf_only = res_fp0.clone().requires_grad_(True)
+    dy_only = torch.randn(1, seq_len, hidden, device=DEV, dtype=torch.bfloat16, generator=gen)
+    yf_only = fused_static_short_conv(
+        xb0.detach(), wb0.detach(), None, mask, pos, add_residual=rf_only, out_dtype=torch.bfloat16
+    )
+    yf_only.backward(dy_only)
+    torch.testing.assert_close(rf_only.grad, dy_only.float(), rtol=0, atol=0)
+    empty_x = torch.empty((1, 0, hidden), device=DEV, dtype=torch.bfloat16, requires_grad=True)
+    empty_r = torch.empty((1, 0, hidden), device=DEV, dtype=torch.float32, requires_grad=True)
+    empty_y = fused_static_short_conv(
+        empty_x, wb0.detach(), None, None, None, add_residual=empty_r, out_dtype=torch.bfloat16
+    )
+    assert empty_y.shape == (1, 0, hidden) and empty_y.dtype == torch.bfloat16
+    empty_y.sum().backward()
+
+    # 1c. Fused RMSNorm with direct bf16 output from fp32 input (Inkling2RMSNorm(...).to(bf16)).
+    x_fp = torch.randn(1, seq_len, 4608, device=DEV, dtype=torch.float32, generator=gen)
+    w_bf = torch.randn(4608, device=DEV, dtype=torch.bfloat16, generator=gen)
+    dy_bf = torch.randn(1, seq_len, 4608, device=DEV, dtype=torch.bfloat16, generator=gen)
+    xr = x_fp.clone().requires_grad_(True)
+    wr = w_bf.clone().requires_grad_(True)
+    yr = (xr * torch.rsqrt(xr.square().mean(-1, keepdim=True) + 1e-6) * wr.float()).to(torch.bfloat16)
+    yr.backward(dy_bf)
+    xf = x_fp.clone().requires_grad_(True)
+    wf = w_bf.clone().requires_grad_(True)
+    yf = fused_rms_norm(xf, wf, 1e-6, casting_mode="gemma", out_dtype=torch.bfloat16)
+    yf.backward(dy_bf)
+    assert yf.dtype == torch.bfloat16
+    torch.testing.assert_close(yf, yr, rtol=1e-2, atol=1e-2)
+    torch.testing.assert_close(xf.grad, xr.grad, rtol=1e-3, atol=1e-3)
+    torch.testing.assert_close(wf.grad, wr.grad, rtol=2e-2, atol=2e-2)
 
     # 2. Dynamic short conv (kv_heads=8, head_dim=128, BLOCK_T=16 tiled, packed pos + mask).
     kv_heads, head_dim = 8, 128

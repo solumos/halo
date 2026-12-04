@@ -47,7 +47,7 @@ def _rms_norm_fwd_1d_kernel(
         normed_cast = normed.to(x_raw.dtype)
         y = (normed_cast.to(tl.float32) * w).to(y_ptr.dtype.element_ty)
     else:
-        y = (normed * w).to(x_raw.dtype)
+        y = (normed * w).to(y_ptr.dtype.element_ty)
     tl.store(y_ptr + row * hidden + cols, y, mask=mask)
 
 
@@ -85,7 +85,7 @@ def _rms_norm_fwd_2d_kernel(
         normed_cast = normed.to(x_raw.dtype)
         y = (normed_cast.to(tl.float32) * w[None, :]).to(y_ptr.dtype.element_ty)
     else:
-        y = (normed * w[None, :]).to(x_raw.dtype)
+        y = (normed * w[None, :]).to(y_ptr.dtype.element_ty)
     tl.store(y_ptr + rows[:, None] * hidden + cols[None, :], y, mask=mask)
 
 
@@ -238,14 +238,21 @@ def _launch_shape(hidden: int) -> tuple[int, int, int]:
 class _FusedRMSNorm(torch.autograd.Function):
     @staticmethod
     def forward(
-        ctx, x: torch.Tensor, weight: torch.Tensor, eps: float, llama_cast: bool, offset_one: bool
+        ctx,
+        x: torch.Tensor,
+        weight: torch.Tensor,
+        eps: float,
+        llama_cast: bool,
+        offset_one: bool,
+        out_dtype: torch.dtype | None = None,
     ) -> torch.Tensor:
         shape = x.shape
         hidden = shape[-1]
         x2d, x_row_stride = _as_strided_2d(x)
         w = weight if weight.is_contiguous() else weight.contiguous()
         n_rows = x2d.shape[0]
-        out_dtype = torch.promote_types(x2d.dtype, w.dtype) if llama_cast else x2d.dtype
+        if out_dtype is None:
+            out_dtype = torch.promote_types(x2d.dtype, w.dtype) if llama_cast else x2d.dtype
         if n_rows == 0 or hidden == 0:
             ctx.save_for_backward(x2d, w, x2d.new_empty((0,), dtype=torch.float32))
             ctx.x_row_stride = x_row_stride
@@ -300,7 +307,7 @@ class _FusedRMSNorm(torch.autograd.Function):
         if n_rows == 0 or hidden == 0 or not (compute_dx or compute_dw):
             dx = torch.zeros(grad_out.shape, device=x2d.device, dtype=x2d.dtype) if compute_dx else None
             dw = torch.zeros_like(w) if compute_dw else None
-            return dx, dw, None, None, None
+            return dx, dw, None, None, None, None
 
         dy2d, dy_row_stride = _as_strided_2d(grad_out)
         x_row_stride = ctx.x_row_stride
@@ -364,7 +371,7 @@ class _FusedRMSNorm(torch.autograd.Function):
                 out_dw = out_dw.to(w.dtype)
         else:
             out_dw = None
-        return out_dx, out_dw, None, None, None
+        return out_dx, out_dw, None, None, None, None
 
 
 def is_narrow_rms_norm(hidden_states: torch.Tensor) -> bool:
@@ -394,7 +401,8 @@ def fused_rms_norm(
     *,
     casting_mode: str,
     offset: float = 0.0,
+    out_dtype: torch.dtype | None = None,
 ) -> torch.Tensor:
     """Single-pass Triton RMSNorm matching ``native_rms_norm_forward`` under ``casting_mode`` (``'llama'`` or
-    ``'gemma'``) and ``offset`` (``0.0`` or ``1.0``)."""
-    return _FusedRMSNorm.apply(hidden_states, weight, eps, casting_mode == "llama", offset == 1.0)
+    ``'gemma'``) and ``offset`` (``0.0`` or ``1.0``), optionally emitting ``out_dtype`` directly."""
+    return _FusedRMSNorm.apply(hidden_states, weight, eps, casting_mode == "llama", offset == 1.0, out_dtype)

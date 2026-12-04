@@ -13,7 +13,11 @@ import torch.nn.functional as F
 import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
 import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop_modeling
 
-from halo.kernels.inkling2_attention import FactorizedRelativeBias, uses_fused_inkling2_attention
+from halo.kernels.inkling2_attention import (
+    FactorizedRelativeBias,
+    should_factorize_relative_bias,
+    uses_fused_inkling2_attention,
+)
 from halo.kernels.inkling2_conv import (
     fused_dynamic_short_conv,
     fused_static_short_conv,
@@ -37,6 +41,7 @@ from halo.kernels.inkling2_residual import (
     fused_tanh_gate_blend,
     supports_fused_attention_residual,
 )
+from halo.kernels.rms_norm import fused_rms_norm, supports_fused_rms_norm
 from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.introspection.param_roles import FP32_INTERLAYER_RESIDUAL_ATTR
@@ -172,12 +177,17 @@ def _relative_distance_forward(upstream):
     return get_relative_distance
 
 
+def _has_module_hooks(module: nn.Module) -> bool:
+    return bool(
+        module._forward_hooks or module._forward_pre_hooks or module._backward_hooks or module._backward_pre_hooks
+    )
+
+
 def _apply_relative_norm_transposed(
     norm: torch.nn.Module, relative_states: torch.Tensor, position_ids
 ) -> torch.Tensor:
     """Apply ``norm`` to ``[B, L, H, D]`` and emit contiguous ``[B, H, L, D]`` in one kernel when safe."""
-    no_hooks = not (norm._forward_hooks or norm._forward_pre_hooks or norm._backward_hooks or norm._backward_pre_hooks)
-    if no_hooks and relative_states.ndim == 4:
+    if not _has_module_hooks(norm) and relative_states.ndim == 4:
         if (
             hasattr(norm, "log_scale")
             and hasattr(norm, "scale")
@@ -232,6 +242,9 @@ def _relative_position_bias_forward(upstream):
                 and normed.dtype == self.proj.dtype
                 and not hasattr(self.proj, "_local_tensor")
                 and uses_fused_inkling2_attention()
+                and should_factorize_relative_bias(
+                    normed.shape[0], normed.shape[1], normed.shape[2], self.proj.shape[1], normed.element_size()
+                )
             ):
                 return FactorizedRelativeBias(normed, self.proj)
             return normed @ self.proj
@@ -239,6 +252,70 @@ def _relative_position_bias_forward(upstream):
         return (relative_states @ self.proj).transpose(1, 2)
 
     return forward
+
+
+def _apply_rms_norm_cast(norm: nn.Module, hidden_states: torch.Tensor, out_dtype: torch.dtype) -> torch.Tensor:
+    """Apply ``Inkling2RMSNorm`` and cast to ``out_dtype`` in one Triton pass without an fp32 intermediate."""
+    if (
+        isinstance(norm, inkling2_modeling.Inkling2RMSNorm)
+        and not _has_module_hooks(norm)
+        and norm.weight is not None
+        and out_dtype in (torch.bfloat16, torch.float16, torch.float32)
+        and supports_fused_rms_norm(hidden_states, norm.weight)
+    ):
+        eps = getattr(norm, "variance_epsilon", getattr(norm, "eps", 1e-6))
+        return fused_rms_norm(hidden_states, norm.weight, eps, casting_mode="gemma", out_dtype=out_dtype)
+    return norm(hidden_states).to(out_dtype)
+
+
+def _apply_post_conv_residual(
+    conv: nn.Module,
+    hidden_states: torch.Tensor,
+    add_residual: torch.Tensor | None,
+    out_dtype: torch.dtype,
+    *,
+    cache,
+    conv_mask: torch.Tensor | None,
+    extra: dict,
+) -> torch.Tensor:
+    """Fuse ``post_attention_convolution`` / ``post_mlp_convolution`` with the fp32 residual add and output cast."""
+    if (
+        cache is None
+        and extra.get("seq_idx") is None
+        and isinstance(conv, inkling2_modeling.Inkling2ShortConvolution)
+        and type(conv.conv1d) is nn.Conv1d
+        and not _has_module_hooks(conv)
+        and not _has_module_hooks(conv.conv1d)
+        and out_dtype in (torch.bfloat16, torch.float16, torch.float32)
+        and (add_residual is None or add_residual.shape == hidden_states.shape)
+    ):
+        positions = _resolve_conv_positions(conv, hidden_states)
+        weight = conv.conv1d.weight.squeeze(1)
+        bias = conv.conv1d.bias
+        mask_ok = (
+            conv_mask is None
+            or (conv_mask.is_cuda and conv_mask.numel() == hidden_states.shape[0] * hidden_states.shape[1])
+        ) and (positions is None or positions.is_cuda)
+        tensors = (
+            hidden_states,
+            weight,
+            *(() if bias is None else (bias,)),
+            *(() if add_residual is None else (add_residual,)),
+        )
+        if mask_ok and supports_fused_short_conv(*tensors):
+            return fused_static_short_conv(
+                hidden_states,
+                weight,
+                bias,
+                conv_mask,
+                positions,
+                add_residual=add_residual,
+                out_dtype=out_dtype,
+            )
+    out = conv(hidden_states, cache=cache, conv_mask=conv_mask, **extra)
+    if add_residual is None:
+        return out.to(out_dtype)
+    return (add_residual.float() + out.float()).to(out_dtype)
 
 
 def _decoder_layer_blocks_forward(
@@ -258,9 +335,9 @@ def _decoder_layer_blocks_forward(
         else:
             query_hidden_states, key_hidden_states, value_hidden_states = self.attention_input(blocks, hidden_states)
         hidden_states, _ = self.self_attn(
-            hidden_states=self.q_input_layernorm(query_hidden_states).to(dtype),
-            key_hidden_states=self.k_input_layernorm(key_hidden_states).to(dtype),
-            value_hidden_states=self.v_input_layernorm(value_hidden_states).to(dtype),
+            hidden_states=_apply_rms_norm_cast(self.q_input_layernorm, query_hidden_states, dtype),
+            key_hidden_states=_apply_rms_norm_cast(self.k_input_layernorm, key_hidden_states, dtype),
+            value_hidden_states=_apply_rms_norm_cast(self.v_input_layernorm, value_hidden_states, dtype),
             attention_mask=attention_mask,
             relative_distance=relative_distance,
             conv_mask=conv_mask,
@@ -271,23 +348,39 @@ def _decoder_layer_blocks_forward(
         if self.attention_input is not None:
             hidden_states = self.attention_input(blocks, hidden_states)[0]
         hidden_states, _ = self.self_attn(
-            hidden_states=self.input_layernorm(hidden_states).to(dtype),
+            hidden_states=_apply_rms_norm_cast(self.input_layernorm, hidden_states, dtype),
             attention_mask=attention_mask,
             relative_distance=relative_distance,
             conv_mask=conv_mask,
             cache=cache,
             **extra,
         )
-    hidden_states = self.post_attention_convolution(hidden_states, cache=cache, conv_mask=conv_mask, **extra)
-    residual = hidden_states = hidden_states.float()
     if self.is_block_boundary:
+        residual = hidden_states = _apply_post_conv_residual(
+            self.post_attention_convolution,
+            hidden_states,
+            None,
+            torch.float32,
+            cache=cache,
+            conv_mask=conv_mask,
+            extra=extra,
+        )
         blocks = (*blocks, block_residual)
     else:
-        residual = hidden_states = block_residual.float() + hidden_states
+        residual = hidden_states = _apply_post_conv_residual(
+            self.post_attention_convolution,
+            hidden_states,
+            block_residual,
+            torch.float32,
+            cache=cache,
+            conv_mask=conv_mask,
+            extra=extra,
+        )
     hidden_states = self.mlp_input(blocks, hidden_states)[0]
-    hidden_states = self.mlp(self.post_attention_layernorm(hidden_states).to(dtype))
-    hidden_states = self.post_mlp_convolution(hidden_states, cache=cache, conv_mask=conv_mask, **extra)
-    return (residual + hidden_states).to(dtype)
+    hidden_states = self.mlp(_apply_rms_norm_cast(self.post_attention_layernorm, hidden_states, dtype))
+    return _apply_post_conv_residual(
+        self.post_mlp_convolution, hidden_states, residual, dtype, cache=cache, conv_mask=conv_mask, extra=extra
+    )
 
 
 def _decoder_layer_forward(upstream):
@@ -413,7 +506,7 @@ def _text_model_forward(upstream):
         if blocks and blocks[-1].device != hidden_states.device:
             blocks = [b.to(hidden_states.device) for b in blocks]
         hidden_states = self.final_input(tuple(blocks), hidden_states)[0]
-        hidden_states = self.norm(hidden_states).to(inputs_embeds.dtype)
+        hidden_states = _apply_rms_norm_cast(self.norm, hidden_states, inputs_embeds.dtype)
         return inkling2_modeling.MoeModelOutputWithPast(last_hidden_state=hidden_states, cache=None)
 
     return forward

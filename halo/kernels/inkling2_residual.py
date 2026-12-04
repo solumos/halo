@@ -1171,7 +1171,7 @@ class _BlockAttentionResidualFunction(torch.autograd.Function):
                 NUM_Q=num_q,
                 Q_PAD=q_pad,
                 BLOCK_H=block_h,
-                num_warps=4,
+                num_warps=8 if num_q > 1 else 4,
             )
         else:
             block_h = _residual_block_h(hidden)
@@ -1270,7 +1270,7 @@ class _BlockAttentionResidualFunction(torch.autograd.Function):
                 NUM_Q=num_q,
                 Q_PAD=q_pad,
                 BLOCK_H=block_h,
-                num_warps=4,
+                num_warps=8 if num_q > 1 else 4,
             )
             if need_block:
                 grad_block = (
@@ -1402,7 +1402,7 @@ class _BlockAttentionResidualBlocksFunction(torch.autograd.Function):
             NUM_Q=num_q,
             Q_PAD=q_pad,
             BLOCK_H=block_h,
-            num_warps=4,
+            num_warps=8 if num_q > 1 else 4,
         )
         ctx.save_for_backward(partial_2d, queries_2d, rstd, logits, weights, *blocks_2d)
         ctx.meta = (num_rows, num_blocks, hidden, num_q, scale, partial_block_states.shape)
@@ -1477,7 +1477,7 @@ class _BlockAttentionResidualBlocksFunction(torch.autograd.Function):
             NUM_Q=num_q,
             Q_PAD=q_pad,
             BLOCK_H=block_h,
-            num_warps=4,
+            num_warps=8 if num_q > 1 else 4,
         )
 
         grad_queries = None

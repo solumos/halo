@@ -21,7 +21,6 @@ from halo.kernels.inkling2_attention import (
     fused_inkling2_attention_factorized,
     resolve_inkling2_attention_block_n,
     resolve_kv_q_end,
-    resolve_kv_q_full_end,
     supports_factorized_inkling2_attention,
     supports_fused_inkling2_attention,
     uses_fused_inkling2_attention,
@@ -94,9 +93,8 @@ def _triton_attention_schedule(
     batch: int,
     length: int,
     block_n: int,
-) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor, torch.Tensor]:
-    """Cached ``(first, valid, kv_q_end, kv_q_full_end)`` on ``position_ids`` so all layers and recomputes share one
-    index pass."""
+) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor]:
+    """Cached ``(first, valid, kv_q_end)`` on ``position_ids`` so all layers and recomputes share one index pass."""
     cache = getattr(position_ids, _TRITON_SCHEDULE_ATTR, None)
     if cache is None:
         cache = {}
@@ -104,14 +102,13 @@ def _triton_attention_schedule(
     key = (window, batch, length, block_n)
     entry = cache.get(key)
     if entry is not None and entry[0] is padding_mask:
-        return entry[1], entry[2], entry[3], entry[4]
+        return entry[1], entry[2], entry[3]
 
     first = _first_keys(position_ids, window, batch, length).contiguous()
     valid = None if padding_mask is None else padding_mask.bool().to(torch.int8).contiguous()
     kv_q_end = resolve_kv_q_end(first, block_n)
-    kv_q_full_end = resolve_kv_q_full_end(first, block_n)
-    cache[key] = (padding_mask, first, valid, kv_q_end, kv_q_full_end)
-    return first, valid, kv_q_end, kv_q_full_end
+    cache[key] = (padding_mask, first, valid, kv_q_end)
+    return first, valid, kv_q_end
 
 
 def _row_block_mask(first: torch.Tensor, valid: torch.Tensor) -> BlockMask:
@@ -318,11 +315,11 @@ def inkling2_relative_flex_attention(
             and supports_factorized_inkling2_attention(query, key, value, relative_states, proj, sinks)
         ):
             block_n = resolve_inkling2_attention_block_n(query.dtype, query.shape[3])
-            first, valid, kv_q_end, kv_q_full_end = _triton_attention_schedule(
+            first, valid, kv_q_end = _triton_attention_schedule(
                 position_ids, attention_mask, sliding_window, batch, length, block_n
             )
             return fused_inkling2_attention_factorized(
-                query, key, value, relative_states, proj, sinks, first, valid, kv_q_end, kv_q_full_end, scaling
+                query, key, value, relative_states, proj, sinks, first, valid, kv_q_end, scaling
             ), None
         position_bias = relative_states @ proj
 
@@ -339,12 +336,10 @@ def inkling2_relative_flex_attention(
         and supports_fused_inkling2_attention(query, key, value, position_bias, sinks)
     ):
         block_n = resolve_inkling2_attention_block_n(query.dtype, query.shape[3])
-        first, valid, kv_q_end, kv_q_full_end = _triton_attention_schedule(
+        first, valid, kv_q_end = _triton_attention_schedule(
             position_ids, attention_mask, sliding_window, batch, length, block_n
         )
-        return fused_inkling2_attention(
-            query, key, value, position_bias, sinks, first, valid, kv_q_end, scaling, kv_q_full_end=kv_q_full_end
-        ), None
+        return fused_inkling2_attention(query, key, value, position_bias, sinks, first, valid, kv_q_end, scaling), None
 
     # On CUDA with batch > 1, pack all batch rows along the sequence axis so FlexAttention runs once with B=1 (reusing
     # the exact warmed graph and position_bias strides) instead of launching B sequential calls.
