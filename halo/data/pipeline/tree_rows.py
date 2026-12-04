@@ -10,6 +10,7 @@ from itertools import groupby
 from typing import Any
 
 import numpy as np
+import pyarrow as pa
 import pyarrow.compute as pc
 from datasets import Dataset, DatasetDict, Features, List, Value
 from transformers import PreTrainedTokenizer
@@ -38,7 +39,7 @@ from halo.data.tree_layout import (
 from halo.data.turn_markers import tokenize_response_template
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.log import info_logger
-from halo.runtime.consensus import agree_probe_across_ranks, rank_min
+from halo.runtime.consensus import agree_probe_across_ranks, rank_consensus, rank_min
 from halo.runtime.ranks import is_global_main_process
 
 logger = info_logger(__name__)
@@ -60,6 +61,7 @@ TREE_ROW_FEATURES = Features(
 
 # One per dropped conversation, so the filter removing them also counts them.
 _DROPPED_ROW = dict.fromkeys(TREE_ROW_FEATURES, [])
+_DEFAULT_COORDINATED_FILTER = coordinated_filter
 
 
 def _shared_part(conversation: list[dict[str, Any]], markers: tuple[str, ...], requires: str | None) -> Any:
@@ -101,6 +103,30 @@ def build_share_key_map(
 def is_kept_tree(depth: list[int]) -> bool:
     """Filter predicate on the depth column: False for the empty rows that stand for over-length conversations."""
     return bool(depth)
+
+
+_DEFAULT_IS_KEPT_TREE = is_kept_tree
+
+
+def _can_vectorize_kept_trees(ds: Dataset) -> bool:
+    if ds._format_type is not None or DEPTH_COLUMN not in ds.column_names:
+        return False
+    col_type = ds.data.column(DEPTH_COLUMN).type
+    return pa.types.is_list(col_type) or pa.types.is_large_list(col_type)
+
+
+def _filter_kept_trees_fast(ds: Dataset) -> Dataset:
+    n_rows = len(ds)
+    if n_rows == 0:
+        return ds
+    col = ds.data.column(DEPTH_COLUMN)
+    valid = pc.fill_null(pc.greater(pc.list_value_length(col), 0), False)
+    keep = (valid.combine_chunks() if isinstance(valid, pa.ChunkedArray) else valid).to_numpy(zero_copy_only=False)
+    if ds._indices is not None:
+        keep = keep[ds._indices.column(0).combine_chunks().to_numpy(zero_copy_only=False)]
+    if int(keep.sum()) == n_rows:
+        return ds
+    return carry_cache_key(ds, ds.select(np.flatnonzero(keep), keep_in_memory=True), "filter_kept_trees")
 
 
 def _trained_tokens(
@@ -246,9 +272,17 @@ def prepare_tree_dataset(
         remove_columns=dataset["train"].column_names,
         features=TREE_ROW_FEATURES,
     )
-    trees = coordinated_filter(
-        processed, is_kept_tree, desc="dropping over-length rows", num_proc=num_proc, input_columns=[DEPTH_COLUMN]
+    local_fast = (
+        coordinated_filter is _DEFAULT_COORDINATED_FILTER
+        and is_kept_tree is _DEFAULT_IS_KEPT_TREE
+        and all(_can_vectorize_kept_trees(split) for split in processed.values())
     )
+    if rank_consensus(local_fast).all_ok:
+        trees = DatasetDict({name: _filter_kept_trees_fast(split) for name, split in processed.items()})
+    else:
+        trees = coordinated_filter(
+            processed, is_kept_tree, desc="dropping over-length rows", num_proc=num_proc, input_columns=[DEPTH_COLUMN]
+        )
     rows, tree_count = dataset_total_size(dataset), dataset_total_size(trees)
     kept = rows - (dataset_total_size(processed) - tree_count)
     report_rejected_rows(rows, kept, f"tree processing (longer than max_length={max_length})")

@@ -688,5 +688,34 @@ def test_the_sft_data_path_packs_the_same_examples_as_trees_and_flat(tokenizer, 
     assert packed_tokens[0] < 0.5 * packed_tokens[1]
 
 
+def test_prepare_tree_dataset_drops_overlong_rows_via_pyarrow_without_filter(tokenizer, tmp_path, monkeypatch):
+    """Over-length tree rows drop via PyArrow SIMD without invoking Dataset.filter."""
+    monkeypatch.setattr(datasets.config, "HF_DATASETS_CACHE", tmp_path)
+    rows = [
+        _question_row('{\n  "1": "Short question?"\n}', '{"1": "yes"}'),
+        _question_row("{" + " very long question text" * 2000 + "}", "{}"),
+    ]
+    splits = DatasetDict({"train": Dataset.from_dict({"conversation": rows})})
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            Dataset,
+            "filter",
+            lambda *a, **kw: (_ for _ in ()).throw(AssertionError("tree kept filter must bypass Dataset.filter()")),
+        )
+        trees = prepare_tree_dataset(
+            splits,
+            tokenizer,
+            MAX_LENGTH,
+            conversation_field="conversation",
+            share_markers=MARKERS,
+            share_requires=REQUIRES,
+            num_proc=1,
+            eos_token_ids=frozenset({tokenizer.eos_token_id}),
+            assistant_message_template=RESPONSE,
+            train_on_last_assistant_only=True,
+        )
+    assert len(trees["train"]) == 1
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

@@ -37,8 +37,13 @@ def _split_jointly(
 ) -> tuple[list[int], int, list[list[int]]]:
     """Each ``prompt + completion`` tokenized whole and split at one prompt length, one token earlier when a token
     merged across the boundary, so a pair conditions on one prompt. Returns prompt ids, moved count, completion ids."""
-    prompt_ids = tokenizer(prompt, add_special_tokens=False)["input_ids"]
-    full_ids = [tokenizer(prompt + text, add_special_tokens=False)["input_ids"] for text in completions]
+    if completions and getattr(tokenizer, "is_fast", False):
+        batched = tokenizer([prompt, *(prompt + text for text in completions)], add_special_tokens=False)["input_ids"]
+        prompt_ids = batched[0]
+        full_ids = batched[1:]
+    else:
+        prompt_ids = tokenizer(prompt, add_special_tokens=False)["input_ids"]
+        full_ids = [tokenizer(prompt + text, add_special_tokens=False)["input_ids"] for text in completions]
     split = len(prompt_ids)
     if any(ids[:split] != prompt_ids for ids in full_ids):
         split -= 1  # a non-merging side still matches the prompt up to here

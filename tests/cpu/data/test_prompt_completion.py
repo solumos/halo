@@ -197,5 +197,53 @@ def test_hf_tokenizer_fixture(kwargs, expected_prompt, expected_completions):
     assert (prompt_ids, completion_ids) == (expected_prompt, expected_completions)
 
 
+def test_split_jointly_batches_fast_tokenizer_in_one_call():
+    """Fast tokenizers encode prompt and all prompt+completion strings in one batched call, matching unbatched."""
+
+    class _BatchedFastCharTokenizer(CharTokenizer):
+        is_fast = True
+
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.calls: list[object] = []
+
+        def __call__(self, text, **kwargs):
+            self.calls.append(text)
+            if isinstance(text, list):
+                return {
+                    "input_ids": [
+                        super(_BatchedFastCharTokenizer, self).__call__(t, **kwargs)["input_ids"] for t in text
+                    ]
+                }
+            return super().__call__(text, **kwargs)
+
+    fast_tok = _BatchedFastCharTokenizer(merges={"ab": 100})
+    slow_tok = CharTokenizer(merges={"ab": 100})
+    got = tokenize_prompt_completions(
+        "xa",
+        ("by", "cz"),
+        fast_tok,
+        max_prompt_length=None,
+        max_completion_length=None,
+        truncation_mode="keep_end",
+        joint_boundary=True,
+        eos_token_ids=frozenset({fast_tok.eos_token_id}),
+    )
+    ref = tokenize_prompt_completions(
+        "xa",
+        ("by", "cz"),
+        slow_tok,
+        max_prompt_length=None,
+        max_completion_length=None,
+        truncation_mode="keep_end",
+        joint_boundary=True,
+        eos_token_ids=frozenset({slow_tok.eos_token_id}),
+    )
+    assert got == ref
+    # Expect exactly 1 batched list call (plus the 1 empty-string probe from lacks_emitted_bos).
+    batched_calls = [c for c in fast_tok.calls if isinstance(c, list)]
+    assert batched_calls == [["xa", "xaby", "xacz"]]
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
