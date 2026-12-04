@@ -30,7 +30,7 @@ _DQ_WARPS = 8
 _DQ_STAGES = 2
 
 _DKV_BN = 32
-_DKV_BM = 64
+_DKV_BM = 32
 _DKV_WARPS = 8
 _DKV_STAGES = 1
 
