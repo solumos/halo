@@ -404,6 +404,30 @@ def _mla_kv_rope_expand_bwd_kernel(
         tl.store(dk_rot_ptr + dk_rot_row + half_rope + j, dk2, mask=j_mask)
 
 
+@triton.jit
+def _load_opt_mask(ptr, mask, EVEN: tl.constexpr, EVICT_FIRST: tl.constexpr):
+    if EVEN:
+        if EVICT_FIRST:
+            return tl.load(ptr, eviction_policy="evict_first")
+        return tl.load(ptr)
+    if EVICT_FIRST:
+        return tl.load(ptr, mask=mask, other=0.0, eviction_policy="evict_first")
+    return tl.load(ptr, mask=mask, other=0.0)
+
+
+@triton.jit
+def _store_opt_mask(ptr, val, mask, EVEN: tl.constexpr, EVICT_FIRST: tl.constexpr):
+    if EVEN:
+        if EVICT_FIRST:
+            tl.store(ptr, val, eviction_policy="evict_first")
+        else:
+            tl.store(ptr, val)
+    elif EVICT_FIRST:
+        tl.store(ptr, val, mask=mask, eviction_policy="evict_first")
+    else:
+        tl.store(ptr, val, mask=mask)
+
+
 @triton.jit(
     do_not_specialize=[
         "n_tokens",
@@ -446,6 +470,7 @@ def _mla_qkv_rope_scale_expand_fwd_kernel(
     beta,
     orig_max_pe,
     INTERLEAVE: tl.constexpr,
+    EVEN_DIMS: tl.constexpr,
     HEAD_TILE: tl.constexpr,
     BLOCK_NOPE: tl.constexpr,
     BLOCK_ROPE_HALF: tl.constexpr,
@@ -481,88 +506,75 @@ def _mla_qkv_rope_scale_expand_fwd_kernel(
     j_mask = j < half_rope
     j_mask_2d = h_mask[:, None] & j_mask[None, :]
     if INTERLEAVE:
-        c = tl.load(cos_ptr + cos_row + j, mask=j_mask, other=0.0).to(tl.float32)
-        s = tl.load(sin_ptr + sin_row + j, mask=j_mask, other=0.0).to(tl.float32)
+        c = _load_opt_mask(cos_ptr + cos_row + j, j_mask, EVEN_DIMS, False).to(tl.float32)
+        s = _load_opt_mask(sin_ptr + sin_row + j, j_mask, EVEN_DIMS, False).to(tl.float32)
         rot_cols = tl.arange(0, 2 * BLOCK_ROPE_HALF)
         rot_mask_1d = rot_cols < d_rope
         rot_mask_2d = h_mask[:, None] & rot_mask_1d[None, :]
-        q_pair = tl.load(q_ptr + q_rows[:, None] + d_nope + rot_cols[None, :], mask=rot_mask_2d, other=0.0).to(
+        q_pair = _load_opt_mask(q_ptr + q_rows[:, None] + d_nope + rot_cols[None, :], rot_mask_2d, EVEN_DIMS, True).to(
             tl.float32
         )
         q1, q2 = tl.split(tl.reshape(q_pair, (HEAD_TILE, BLOCK_ROPE_HALF, 2)))
         r1 = (q1 * c[None, :] - q2 * s[None, :]).to(out_dtype).to(tl.float32)
         r2 = (q2 * c[None, :] + q1 * s[None, :]).to(out_dtype).to(tl.float32)
-        k_pair = tl.load(k_rot_ptr + kr_row + rot_cols, mask=rot_mask_1d, other=0.0).to(tl.float32)
+        k_pair = _load_opt_mask(k_rot_ptr + kr_row + rot_cols, rot_mask_1d, EVEN_DIMS, False).to(tl.float32)
         k1, k2 = tl.split(tl.reshape(k_pair, (BLOCK_ROPE_HALF, 2)))
         kr1 = (k1 * c - k2 * s).to(out_dtype)
         kr2 = (k2 * c + k1 * s).to(out_dtype)
     else:
-        c1 = tl.load(cos_ptr + cos_row + j, mask=j_mask, other=0.0).to(tl.float32)
-        s1 = tl.load(sin_ptr + sin_row + j, mask=j_mask, other=0.0).to(tl.float32)
-        c2 = tl.load(cos_ptr + cos_row + half_rope + j, mask=j_mask, other=0.0).to(tl.float32)
-        s2 = tl.load(sin_ptr + sin_row + half_rope + j, mask=j_mask, other=0.0).to(tl.float32)
-        q1 = tl.load(q_ptr + q_rows[:, None] + d_nope + j[None, :], mask=j_mask_2d, other=0.0).to(tl.float32)
-        q2 = tl.load(q_ptr + q_rows[:, None] + d_nope + half_rope + j[None, :], mask=j_mask_2d, other=0.0).to(
+        c1 = _load_opt_mask(cos_ptr + cos_row + j, j_mask, EVEN_DIMS, False).to(tl.float32)
+        s1 = _load_opt_mask(sin_ptr + sin_row + j, j_mask, EVEN_DIMS, False).to(tl.float32)
+        c2 = _load_opt_mask(cos_ptr + cos_row + half_rope + j, j_mask, EVEN_DIMS, False).to(tl.float32)
+        s2 = _load_opt_mask(sin_ptr + sin_row + half_rope + j, j_mask, EVEN_DIMS, False).to(tl.float32)
+        q1 = _load_opt_mask(q_ptr + q_rows[:, None] + d_nope + j[None, :], j_mask_2d, EVEN_DIMS, True).to(tl.float32)
+        q2 = _load_opt_mask(q_ptr + q_rows[:, None] + d_nope + half_rope + j[None, :], j_mask_2d, EVEN_DIMS, True).to(
             tl.float32
         )
         r1 = (q1 * c1[None, :] - q2 * s1[None, :]).to(out_dtype).to(tl.float32)
         r2 = (q2 * c2[None, :] + q1 * s2[None, :]).to(out_dtype).to(tl.float32)
-        k1 = tl.load(k_rot_ptr + kr_row + j, mask=j_mask, other=0.0).to(tl.float32)
-        k2 = tl.load(k_rot_ptr + kr_row + half_rope + j, mask=j_mask, other=0.0).to(tl.float32)
+        k1 = _load_opt_mask(k_rot_ptr + kr_row + j, j_mask, EVEN_DIMS, False).to(tl.float32)
+        k2 = _load_opt_mask(k_rot_ptr + kr_row + half_rope + j, j_mask, EVEN_DIMS, False).to(tl.float32)
         kr1 = (k1 * c1 - k2 * s1).to(out_dtype)
         kr2 = (k2 * c2 + k1 * s2).to(out_dtype)
 
     nope_off = tl.arange(0, BLOCK_NOPE)
     nope_mask = h_mask[:, None] & (nope_off < d_nope)[None, :]
-    q_nope = tl.load(
-        q_ptr + q_rows[:, None] + nope_off[None, :], mask=nope_mask, other=0.0, eviction_policy="evict_first"
-    ).to(tl.float32)
-    tl.store(
-        q_out_ptr + q_rows[:, None] + nope_off[None, :],
-        (q_nope * scale).to(out_dtype),
-        mask=nope_mask,
-        eviction_policy="evict_first",
+    q_nope = _load_opt_mask(q_ptr + q_rows[:, None] + nope_off[None, :], nope_mask, EVEN_DIMS, True).to(tl.float32)
+    _store_opt_mask(
+        q_out_ptr + q_rows[:, None] + nope_off[None, :], (q_nope * scale).to(out_dtype), nope_mask, EVEN_DIMS, True
     )
-    tl.store(
-        q_out_ptr + q_rows[:, None] + d_nope + j[None, :],
-        (r1 * scale).to(out_dtype),
-        mask=j_mask_2d,
-        eviction_policy="evict_first",
+    _store_opt_mask(
+        q_out_ptr + q_rows[:, None] + d_nope + j[None, :], (r1 * scale).to(out_dtype), j_mask_2d, EVEN_DIMS, True
     )
-    tl.store(
+    _store_opt_mask(
         q_out_ptr + q_rows[:, None] + d_nope + half_rope + j[None, :],
         (r2 * scale).to(out_dtype),
-        mask=j_mask_2d,
-        eviction_policy="evict_first",
+        j_mask_2d,
+        EVEN_DIMS,
+        True,
     )
 
-    k_nope = tl.load(
-        kv_b_ptr + kv_rows[:, None] + nope_off[None, :], mask=nope_mask, eviction_policy="evict_first"
-    )
-    tl.store(
-        k_out_ptr + q_rows[:, None] + nope_off[None, :], k_nope, mask=nope_mask, eviction_policy="evict_first"
-    )
-    tl.store(
+    k_nope = _load_opt_mask(kv_b_ptr + kv_rows[:, None] + nope_off[None, :], nope_mask, EVEN_DIMS, True)
+    _store_opt_mask(k_out_ptr + q_rows[:, None] + nope_off[None, :], k_nope, nope_mask, EVEN_DIMS, True)
+    _store_opt_mask(
         k_out_ptr + q_rows[:, None] + d_nope + j[None, :],
         tl.broadcast_to(kr1[None, :], (HEAD_TILE, BLOCK_ROPE_HALF)),
-        mask=j_mask_2d,
-        eviction_policy="evict_first",
+        j_mask_2d,
+        EVEN_DIMS,
+        True,
     )
-    tl.store(
+    _store_opt_mask(
         k_out_ptr + q_rows[:, None] + d_nope + half_rope + j[None, :],
         tl.broadcast_to(kr2[None, :], (HEAD_TILE, BLOCK_ROPE_HALF)),
-        mask=j_mask_2d,
-        eviction_policy="evict_first",
+        j_mask_2d,
+        EVEN_DIMS,
+        True,
     )
 
     v_off = tl.arange(0, BLOCK_V)
     v_mask = h_mask[:, None] & (v_off < d_v)[None, :]
-    v_vals = tl.load(
-        kv_b_ptr + kv_rows[:, None] + d_nope + v_off[None, :], mask=v_mask, eviction_policy="evict_first"
-    )
-    tl.store(
-        v_out_ptr + v_rows[:, None] + v_off[None, :], v_vals, mask=v_mask, eviction_policy="evict_first"
-    )
+    v_vals = _load_opt_mask(kv_b_ptr + kv_rows[:, None] + d_nope + v_off[None, :], v_mask, EVEN_DIMS, True)
+    _store_opt_mask(v_out_ptr + v_rows[:, None] + v_off[None, :], v_vals, v_mask, EVEN_DIMS, True)
 
 
 @triton.jit(
@@ -603,6 +615,7 @@ def _mla_qkv_rope_scale_expand_bwd_kernel(
     beta,
     orig_max_pe,
     INTERLEAVE: tl.constexpr,
+    EVEN_DIMS: tl.constexpr,
     HEAD_TILE: tl.constexpr,
     BLOCK_NOPE: tl.constexpr,
     BLOCK_ROPE_HALF: tl.constexpr,
@@ -632,15 +645,15 @@ def _mla_qkv_rope_scale_expand_bwd_kernel(
     j_mask = j < half_rope
     v_off = tl.arange(0, BLOCK_V)
     if INTERLEAVE:
-        c = tl.load(cos_ptr + cos_row + j, mask=j_mask, other=0.0).to(tl.float32)
-        s = tl.load(sin_ptr + sin_row + j, mask=j_mask, other=0.0).to(tl.float32)
+        c = _load_opt_mask(cos_ptr + cos_row + j, j_mask, EVEN_DIMS, False).to(tl.float32)
+        s = _load_opt_mask(sin_ptr + sin_row + j, j_mask, EVEN_DIMS, False).to(tl.float32)
         rot_cols = tl.arange(0, 2 * BLOCK_ROPE_HALF)
         rot_mask_1d = rot_cols < d_rope
     else:
-        c1 = tl.load(cos_ptr + cos_row + j, mask=j_mask, other=0.0).to(tl.float32)
-        s1 = tl.load(sin_ptr + sin_row + j, mask=j_mask, other=0.0).to(tl.float32)
-        c2 = tl.load(cos_ptr + cos_row + half_rope + j, mask=j_mask, other=0.0).to(tl.float32)
-        s2 = tl.load(sin_ptr + sin_row + half_rope + j, mask=j_mask, other=0.0).to(tl.float32)
+        c1 = _load_opt_mask(cos_ptr + cos_row + j, j_mask, EVEN_DIMS, False).to(tl.float32)
+        s1 = _load_opt_mask(sin_ptr + sin_row + j, j_mask, EVEN_DIMS, False).to(tl.float32)
+        c2 = _load_opt_mask(cos_ptr + cos_row + half_rope + j, j_mask, EVEN_DIMS, False).to(tl.float32)
+        s2 = _load_opt_mask(sin_ptr + sin_row + half_rope + j, j_mask, EVEN_DIMS, False).to(tl.float32)
 
     acc1 = tl.zeros((BLOCK_ROPE_HALF,), dtype=tl.float32)
     acc2 = tl.zeros((BLOCK_ROPE_HALF,), dtype=tl.float32)
@@ -655,32 +668,23 @@ def _mla_qkv_rope_scale_expand_bwd_kernel(
         v_rows = idxs * d_v
 
         nope_mask = h_mask[:, None] & (nope_off < d_nope)[None, :]
-        dy_nope = tl.load(
-            dq_out_ptr + q_rows[:, None] + nope_off[None, :], mask=nope_mask, other=0.0, eviction_policy="evict_first"
-        ).to(tl.float32)
-        tl.store(
-            dq_ptr + q_rows[:, None] + nope_off[None, :],
-            (dy_nope * scale).to(out_dtype),
-            mask=nope_mask,
-            eviction_policy="evict_first",
+        dy_nope = _load_opt_mask(dq_out_ptr + q_rows[:, None] + nope_off[None, :], nope_mask, EVEN_DIMS, True).to(
+            tl.float32
+        )
+        _store_opt_mask(
+            dq_ptr + q_rows[:, None] + nope_off[None, :], (dy_nope * scale).to(out_dtype), nope_mask, EVEN_DIMS, True
         )
 
         j_mask_2d = h_mask[:, None] & j_mask[None, :]
         dy1 = (
-            tl.load(
-                dq_out_ptr + q_rows[:, None] + d_nope + j[None, :],
-                mask=j_mask_2d,
-                other=0.0,
-                eviction_policy="evict_first",
-            ).to(tl.float32)
+            _load_opt_mask(dq_out_ptr + q_rows[:, None] + d_nope + j[None, :], j_mask_2d, EVEN_DIMS, True).to(
+                tl.float32
+            )
             * scale
         ).to(out_dtype)
         dy2 = (
-            tl.load(
-                dq_out_ptr + q_rows[:, None] + d_nope + half_rope + j[None, :],
-                mask=j_mask_2d,
-                other=0.0,
-                eviction_policy="evict_first",
+            _load_opt_mask(
+                dq_out_ptr + q_rows[:, None] + d_nope + half_rope + j[None, :], j_mask_2d, EVEN_DIMS, True
             ).to(tl.float32)
             * scale
         ).to(out_dtype)
@@ -690,58 +694,33 @@ def _mla_qkv_rope_scale_expand_bwd_kernel(
             dq2 = (-dy1_f * s[None, :] + dy2_f * c[None, :]).to(out_dtype)
             rot_mask_2d = h_mask[:, None] & rot_mask_1d[None, :]
             dq_pair = tl.reshape(tl.join(dq1, dq2), (HEAD_TILE, 2 * BLOCK_ROPE_HALF))
-            tl.store(
-                dq_ptr + q_rows[:, None] + d_nope + rot_cols[None, :],
-                dq_pair,
-                mask=rot_mask_2d,
-                eviction_policy="evict_first",
+            _store_opt_mask(
+                dq_ptr + q_rows[:, None] + d_nope + rot_cols[None, :], dq_pair, rot_mask_2d, EVEN_DIMS, True
             )
         else:
             dq1 = (dy1_f * c1[None, :] + dy2_f * s2[None, :]).to(out_dtype)
             dq2 = (-dy1_f * s1[None, :] + dy2_f * c2[None, :]).to(out_dtype)
-            tl.store(
-                dq_ptr + q_rows[:, None] + d_nope + j[None, :], dq1, mask=j_mask_2d, eviction_policy="evict_first"
-            )
-            tl.store(
-                dq_ptr + q_rows[:, None] + d_nope + half_rope + j[None, :],
-                dq2,
-                mask=j_mask_2d,
-                eviction_policy="evict_first",
+            _store_opt_mask(dq_ptr + q_rows[:, None] + d_nope + j[None, :], dq1, j_mask_2d, EVEN_DIMS, True)
+            _store_opt_mask(
+                dq_ptr + q_rows[:, None] + d_nope + half_rope + j[None, :], dq2, j_mask_2d, EVEN_DIMS, True
             )
 
-        dk_nope = tl.load(
-            dk_out_ptr + q_rows[:, None] + nope_off[None, :], mask=nope_mask, eviction_policy="evict_first"
-        )
-        tl.store(
-            dkv_b_ptr + kv_rows[:, None] + nope_off[None, :], dk_nope, mask=nope_mask, eviction_policy="evict_first"
-        )
+        dk_nope = _load_opt_mask(dk_out_ptr + q_rows[:, None] + nope_off[None, :], nope_mask, EVEN_DIMS, True)
+        _store_opt_mask(dkv_b_ptr + kv_rows[:, None] + nope_off[None, :], dk_nope, nope_mask, EVEN_DIMS, True)
 
         v_mask = h_mask[:, None] & (v_off < d_v)[None, :]
-        dv_vals = tl.load(
-            dv_out_ptr + v_rows[:, None] + v_off[None, :], mask=v_mask, eviction_policy="evict_first"
-        )
-        tl.store(
-            dkv_b_ptr + kv_rows[:, None] + d_nope + v_off[None, :],
-            dv_vals,
-            mask=v_mask,
-            eviction_policy="evict_first",
-        )
+        dv_vals = _load_opt_mask(dv_out_ptr + v_rows[:, None] + v_off[None, :], v_mask, EVEN_DIMS, True)
+        _store_opt_mask(dkv_b_ptr + kv_rows[:, None] + d_nope + v_off[None, :], dv_vals, v_mask, EVEN_DIMS, True)
 
         acc1 += tl.sum(
-            tl.load(
-                dk_out_ptr + q_rows[:, None] + d_nope + j[None, :],
-                mask=j_mask_2d,
-                other=0.0,
-                eviction_policy="evict_first",
-            ).to(tl.float32),
+            _load_opt_mask(dk_out_ptr + q_rows[:, None] + d_nope + j[None, :], j_mask_2d, EVEN_DIMS, True).to(
+                tl.float32
+            ),
             axis=0,
         )
         acc2 += tl.sum(
-            tl.load(
-                dk_out_ptr + q_rows[:, None] + d_nope + half_rope + j[None, :],
-                mask=j_mask_2d,
-                other=0.0,
-                eviction_policy="evict_first",
+            _load_opt_mask(
+                dk_out_ptr + q_rows[:, None] + d_nope + half_rope + j[None, :], j_mask_2d, EVEN_DIMS, True
             ).to(tl.float32),
             axis=0,
         )
@@ -750,12 +729,12 @@ def _mla_qkv_rope_scale_expand_bwd_kernel(
         dk1 = (acc1 * c + acc2 * s).to(out_dtype)
         dk2 = (-acc1 * s + acc2 * c).to(out_dtype)
         dk_pair = tl.reshape(tl.join(dk1, dk2), (2 * BLOCK_ROPE_HALF,))
-        tl.store(dk_rot_ptr + dk_rot_row + rot_cols, dk_pair, mask=rot_mask_1d)
+        _store_opt_mask(dk_rot_ptr + dk_rot_row + rot_cols, dk_pair, rot_mask_1d, EVEN_DIMS, False)
     else:
         dk1 = (acc1 * c1 + acc2 * s2).to(out_dtype)
         dk2 = (-acc1 * s1 + acc2 * c2).to(out_dtype)
-        tl.store(dk_rot_ptr + dk_rot_row + j, dk1, mask=j_mask)
-        tl.store(dk_rot_ptr + dk_rot_row + half_rope + j, dk2, mask=j_mask)
+        _store_opt_mask(dk_rot_ptr + dk_rot_row + j, dk1, j_mask, EVEN_DIMS, False)
+        _store_opt_mask(dk_rot_ptr + dk_rot_row + half_rope + j, dk2, j_mask, EVEN_DIMS, False)
 
 
 def _prepare_bs_strides(tensor: torch.Tensor, *, has_feature_dim: bool = False) -> tuple[torch.Tensor, int, int]:
@@ -978,6 +957,15 @@ class _MlaQkvRopeScaleExpand(torch.autograd.Function):
         q_out = torch.empty_like(q_c)
         k_out = torch.empty_like(q_c)
         v_out = kv_b_c.new_empty(batch_size, seq_len, num_heads, d_v)
+        block_nope = max(16, triton.next_power_of_2(d_nope))
+        block_rope_half = max(16, triton.next_power_of_2(d_rope // 2))
+        block_v = max(16, triton.next_power_of_2(d_v))
+        even_dims = (
+            d_nope == block_nope
+            and d_rope == 2 * block_rope_half
+            and d_v == block_v
+            and num_heads % _KV_HEAD_TILE == 0
+        )
         _mla_qkv_rope_scale_expand_fwd_kernel[(n_tokens, triton.cdiv(num_heads, _KV_HEAD_TILE))](
             q_c,
             kv_b_c,
@@ -1005,10 +993,11 @@ class _MlaQkvRopeScaleExpand(torch.autograd.Function):
             float(beta),
             float(orig_max_pe),
             INTERLEAVE=interleave,
+            EVEN_DIMS=even_dims,
             HEAD_TILE=_KV_HEAD_TILE,
-            BLOCK_NOPE=max(16, triton.next_power_of_2(d_nope)),
-            BLOCK_ROPE_HALF=max(16, triton.next_power_of_2(d_rope // 2)),
-            BLOCK_V=max(16, triton.next_power_of_2(d_v)),
+            BLOCK_NOPE=block_nope,
+            BLOCK_ROPE_HALF=block_rope_half,
+            BLOCK_V=block_v,
             num_warps=4,
         )
         ctx.set_materialize_grads(False)
@@ -1042,6 +1031,13 @@ class _MlaQkvRopeScaleExpand(torch.autograd.Function):
             dq = torch.empty_like(dy)
             dkv_b = dy.new_empty(batch_size, seq_len, num_heads, d_nope + d_v)
             dk_rot_flat = dy.new_empty(n_tokens, d_rope)
+            block_v = max(16, triton.next_power_of_2(d_v))
+            even_dims = (
+                d_nope == block_nope
+                and d_rope == 2 * block_rope_half
+                and d_v == block_v
+                and num_heads % _KV_HEAD_TILE == 0
+            )
             _mla_qkv_rope_scale_expand_bwd_kernel[(n_tokens,)](
                 dy,
                 dk,
@@ -1067,10 +1063,11 @@ class _MlaQkvRopeScaleExpand(torch.autograd.Function):
                 beta,
                 orig_max_pe,
                 INTERLEAVE=interleave,
+                EVEN_DIMS=even_dims,
                 HEAD_TILE=_KV_HEAD_TILE,
                 BLOCK_NOPE=block_nope,
                 BLOCK_ROPE_HALF=block_rope_half,
-                BLOCK_V=max(16, triton.next_power_of_2(d_v)),
+                BLOCK_V=block_v,
                 num_warps=4,
             )
             return (
