@@ -122,7 +122,9 @@ class TestSliceGroupedMM(unittest.TestCase):
         mat_b = _FakeCudaTensor((_SLICE_MM_MAX_EXPERTS, 16, 16))
         counts = (_SLICE_MM_MIN_ROWS // _SLICE_MM_MAX_EXPERTS,) * _SLICE_MM_MAX_EXPERTS
 
-        # Default-OFF unless HALO_EP_SLICE_MM=1.
+        # Default-ON unless HALO_EP_SLICE_MM=0.
+        with env_pinned("HALO_EP_SLICE_MM", None):
+            self.assertTrue(_can_use_slice_mm(mat_a, mat_b, counts))
         with env_pinned("HALO_EP_SLICE_MM", "0"):
             self.assertFalse(_can_use_slice_mm(mat_a, mat_b, counts))
         with env_pinned("HALO_EP_SLICE_MM", "1"):
