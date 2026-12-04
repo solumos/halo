@@ -66,9 +66,9 @@ def _residual_fused_launch(hidden: int, num_q: int, fuse_rms_norm: bool) -> tupl
         p0 = 1 << (hidden.bit_length() - 1) if hidden > 0 else 0
         p1 = hidden - p0
         # Exact sum of two powers of two (e.g. 4608=4096+512, 2304=2048+256, 3072=2048+1024, 6144=4096+2048):
-        # zero dead warps, zero masks, and half the warp count vs rounding up to the next power of two.
+        # zero dead warps, zero masks, and 4 warps maximizes CTA occupancy and halves cross-warp reduction cost.
         if 256 <= p1 < p0 <= 4096 and (p1 & (p1 - 1)) == 0:
-            return False, True, p0, p1, 8 if hidden >= 3072 else 4
+            return False, True, p0, p1, 4
         block_h = triton.next_power_of_2(max(hidden, 16))
         num_warps = 16 if block_h >= 8192 else (8 if block_h >= 4096 else 4)
         return True, False, block_h, 1, num_warps
@@ -776,6 +776,7 @@ def _residual_fused_fwd_kernel(
                     out_ptr + q_out_base + cols[None, :],
                     (acc * out_rstd[:, None] * nw).to(out_ptr.dtype.element_ty),
                     mask=q_mask[:, None] & in_col[None, :],
+                    eviction_policy="evict_first",
                 )
         else:
             for start in range(0, hidden, BLOCK_H):
@@ -1837,6 +1838,7 @@ def _residual_fused_bwd_kernel(
                         grad_out_ptr + q_out_base + cols[None, :],
                         mask=q_mask[:, None] & in_col[None, :],
                         other=0.0,
+                        eviction_policy="evict_first",
                     ).to(tl.float32)
                     nw = tl.load(
                         norm_w_ptr + q_idx[:, None] * hidden + cols[None, :],
@@ -1864,64 +1866,127 @@ def _residual_fused_bwd_kernel(
                     dhat = tl.sum(wp[:, None] * dy + dap[:, None] * qv, axis=0)
                     dxp = rstd_p * dhat - pp * xp
                     if HAS_SKIP_DXP:
-                        dxp += tl.load(skip_dxp_ptr + p_off + cols, mask=in_col, other=0.0).to(tl.float32)
-                    tl.store(dx_partial_ptr + p_off + cols, dxp.to(dx_partial_ptr.dtype.element_ty), mask=in_col)
+                        dxp += tl.load(
+                            skip_dxp_ptr + p_off + cols, mask=in_col, other=0.0, eviction_policy="evict_first"
+                        ).to(tl.float32)
+                    tl.store(
+                        dx_partial_ptr + p_off + cols,
+                        dxp.to(dx_partial_ptr.dtype.element_ty),
+                        mask=in_col,
+                        eviction_policy="evict_first",
+                    )
                 if (write_mask & 1) != 0:
                     x = tl.load(b0_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32)
                     dhat = tl.sum(w0[:, None] * dy + da0[:, None] * qv, axis=0)
                     dx = rstd0 * dhat - p0 * x
                     if ACCUM_DX_BLOCKS:
-                        dx += tl.load(dx0_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32)
-                    tl.store(dx0_ptr + b_off + cols, dx.to(dx0_ptr.dtype.element_ty), mask=in_col)
+                        dx += tl.load(
+                            dx0_ptr + b_off + cols, mask=in_col, other=0.0, eviction_policy="evict_first"
+                        ).to(tl.float32)
+                    tl.store(
+                        dx0_ptr + b_off + cols,
+                        dx.to(dx0_ptr.dtype.element_ty),
+                        mask=in_col,
+                        eviction_policy="evict_first",
+                    )
                 if (write_mask & 2) != 0:
                     x = tl.load(b1_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32)
                     dhat = tl.sum(w1[:, None] * dy + da1[:, None] * qv, axis=0)
                     dx = rstd1 * dhat - p1 * x
                     if ACCUM_DX_BLOCKS:
-                        dx += tl.load(dx1_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32)
-                    tl.store(dx1_ptr + b_off + cols, dx.to(dx1_ptr.dtype.element_ty), mask=in_col)
+                        dx += tl.load(
+                            dx1_ptr + b_off + cols, mask=in_col, other=0.0, eviction_policy="evict_first"
+                        ).to(tl.float32)
+                    tl.store(
+                        dx1_ptr + b_off + cols,
+                        dx.to(dx1_ptr.dtype.element_ty),
+                        mask=in_col,
+                        eviction_policy="evict_first",
+                    )
                 if (write_mask & 4) != 0:
                     x = tl.load(b2_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32)
                     dhat = tl.sum(w2[:, None] * dy + da2[:, None] * qv, axis=0)
                     dx = rstd2 * dhat - p2 * x
                     if ACCUM_DX_BLOCKS:
-                        dx += tl.load(dx2_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32)
-                    tl.store(dx2_ptr + b_off + cols, dx.to(dx2_ptr.dtype.element_ty), mask=in_col)
+                        dx += tl.load(
+                            dx2_ptr + b_off + cols, mask=in_col, other=0.0, eviction_policy="evict_first"
+                        ).to(tl.float32)
+                    tl.store(
+                        dx2_ptr + b_off + cols,
+                        dx.to(dx2_ptr.dtype.element_ty),
+                        mask=in_col,
+                        eviction_policy="evict_first",
+                    )
                 if (write_mask & 8) != 0:
                     x = tl.load(b3_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32)
                     dhat = tl.sum(w3[:, None] * dy + da3[:, None] * qv, axis=0)
                     dx = rstd3 * dhat - p3 * x
                     if ACCUM_DX_BLOCKS:
-                        dx += tl.load(dx3_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32)
-                    tl.store(dx3_ptr + b_off + cols, dx.to(dx3_ptr.dtype.element_ty), mask=in_col)
+                        dx += tl.load(
+                            dx3_ptr + b_off + cols, mask=in_col, other=0.0, eviction_policy="evict_first"
+                        ).to(tl.float32)
+                    tl.store(
+                        dx3_ptr + b_off + cols,
+                        dx.to(dx3_ptr.dtype.element_ty),
+                        mask=in_col,
+                        eviction_policy="evict_first",
+                    )
                 if (write_mask & 16) != 0:
                     x = tl.load(b4_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32)
                     dhat = tl.sum(w4[:, None] * dy + da4[:, None] * qv, axis=0)
                     dx = rstd4 * dhat - p4 * x
                     if ACCUM_DX_BLOCKS:
-                        dx += tl.load(dx4_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32)
-                    tl.store(dx4_ptr + b_off + cols, dx.to(dx4_ptr.dtype.element_ty), mask=in_col)
+                        dx += tl.load(
+                            dx4_ptr + b_off + cols, mask=in_col, other=0.0, eviction_policy="evict_first"
+                        ).to(tl.float32)
+                    tl.store(
+                        dx4_ptr + b_off + cols,
+                        dx.to(dx4_ptr.dtype.element_ty),
+                        mask=in_col,
+                        eviction_policy="evict_first",
+                    )
                 if (write_mask & 32) != 0:
                     x = tl.load(b5_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32)
                     dhat = tl.sum(w5[:, None] * dy + da5[:, None] * qv, axis=0)
                     dx = rstd5 * dhat - p5 * x
                     if ACCUM_DX_BLOCKS:
-                        dx += tl.load(dx5_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32)
-                    tl.store(dx5_ptr + b_off + cols, dx.to(dx5_ptr.dtype.element_ty), mask=in_col)
+                        dx += tl.load(
+                            dx5_ptr + b_off + cols, mask=in_col, other=0.0, eviction_policy="evict_first"
+                        ).to(tl.float32)
+                    tl.store(
+                        dx5_ptr + b_off + cols,
+                        dx.to(dx5_ptr.dtype.element_ty),
+                        mask=in_col,
+                        eviction_policy="evict_first",
+                    )
                 if (write_mask & 64) != 0:
                     x = tl.load(b6_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32)
                     dhat = tl.sum(w6[:, None] * dy + da6[:, None] * qv, axis=0)
                     dx = rstd6 * dhat - p6 * x
                     if ACCUM_DX_BLOCKS:
-                        dx += tl.load(dx6_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32)
-                    tl.store(dx6_ptr + b_off + cols, dx.to(dx6_ptr.dtype.element_ty), mask=in_col)
+                        dx += tl.load(
+                            dx6_ptr + b_off + cols, mask=in_col, other=0.0, eviction_policy="evict_first"
+                        ).to(tl.float32)
+                    tl.store(
+                        dx6_ptr + b_off + cols,
+                        dx.to(dx6_ptr.dtype.element_ty),
+                        mask=in_col,
+                        eviction_policy="evict_first",
+                    )
                 if (write_mask & 128) != 0:
                     x = tl.load(b7_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32)
                     dhat = tl.sum(w7[:, None] * dy + da7[:, None] * qv, axis=0)
                     dx = rstd7 * dhat - p7 * x
                     if ACCUM_DX_BLOCKS:
-                        dx += tl.load(dx7_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32)
-                    tl.store(dx7_ptr + b_off + cols, dx.to(dx7_ptr.dtype.element_ty), mask=in_col)
+                        dx += tl.load(
+                            dx7_ptr + b_off + cols, mask=in_col, other=0.0, eviction_policy="evict_first"
+                        ).to(tl.float32)
+                    tl.store(
+                        dx7_ptr + b_off + cols,
+                        dx.to(dx7_ptr.dtype.element_ty),
+                        mask=in_col,
+                        eviction_policy="evict_first",
+                    )
 
 
 @triton.jit(do_not_specialize=["num_rows", "num_blocks"])

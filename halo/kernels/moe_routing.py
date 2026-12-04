@@ -12,9 +12,7 @@ MAX_FUSED_ROUTING_TOP_K = 16
 
 
 def _routing_num_warps(e_pad: int) -> int:
-    if e_pad <= 64:
-        return 2
-    return 4
+    return 2 if e_pad <= 512 else 4
 
 
 @triton.jit(do_not_specialize=["n_tokens", "stride_r", "stride_s"])
