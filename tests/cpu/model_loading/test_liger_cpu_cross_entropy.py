@@ -84,5 +84,40 @@ def test_flce_fallback_binds_upstream_signature(monkeypatch):
         assert bound_calls[0]["chunk_mem_const"] == 8
 
 
+def test_flce_chunk_size_scales_with_budget():
+    chunk_512 = cross_entropy._flce_chunk_size(
+        49152, 4096, 131072, 2, budget_bytes=cross_entropy._FLCE_LOGITS_BUDGET_BYTES
+    )
+    chunk_1024 = cross_entropy._flce_chunk_size(
+        49152, 4096, 131072, 2, budget_bytes=cross_entropy._FLCE_LARGE_VRAM_LOGITS_BUDGET_BYTES
+    )
+    assert chunk_512 == 2048
+    assert chunk_1024 == 4096
+
+
+def test_select_active_rows_thresholds_and_sync_debug_guard(monkeypatch):
+    ignore = -100
+    # Below minimum row threshold: skips compaction.
+    small = torch.full((cross_entropy._FLCE_COMPACT_MIN_ROWS - 1,), ignore, dtype=torch.long)
+    assert cross_entropy._select_active_rows(small, ignore) == (None, None)
+
+    # At/above threshold: returns exact active indices for 0%, 50%, and 100% ignored.
+    n = cross_entropy._FLCE_COMPACT_MIN_ROWS
+    all_ignored = torch.full((n,), ignore, dtype=torch.long)
+    idx_none, n_none = cross_entropy._select_active_rows(all_ignored, ignore)
+    assert n_none == 0 and idx_none.numel() == 0
+
+    half_ignored = torch.arange(n, dtype=torch.long)
+    half_ignored[::2] = ignore
+    idx_half, n_half = cross_entropy._select_active_rows(half_ignored, ignore)
+    assert n_half == n // 2
+    assert torch.equal(idx_half, torch.arange(1, n, 2, dtype=torch.long))
+
+    # Under sync_debug_mode != 0 on CUDA tensors: stays strictly sync-free.
+    fake_cuda = half_ignored.as_subclass(_FakeCudaTensor)
+    monkeypatch.setattr(torch.cuda, "get_sync_debug_mode", lambda: 2)
+    assert cross_entropy._select_active_rows(fake_cuda, ignore) == (None, None)
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
