@@ -173,7 +173,7 @@ def test_environmental_process_dataset_batched_parity_and_rejections():
                     "prompt": [
                         [{"role": "user", "content": "two words"}],
                         [{"role": "user", "content": "one two three four five six"}],
-                        "three short words",
+                        [{"role": "user", "content": "three short words"}],
                     ],
                     "solution": ["a", "b", "c"],
                     "meta": [10, 20, 30],

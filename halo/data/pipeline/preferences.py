@@ -904,7 +904,9 @@ def _pretokenize_preference_split_to_table(
     )
 
     backend = find_fast_backend_tokenizer(tokenizer)
-    native_encoder = build_native_bpe_encoder(find_tokenizer_json_path(tokenizer), backend)
+    native_encoder = build_native_bpe_encoder(
+        backend, tokenizer_file=find_tokenizer_json_path(tokenizer), num_threads=num_proc
+    )
 
     specials = probe_tokenizer_specials(tokenizer)
     bos_id = tokenizer.bos_token_id
