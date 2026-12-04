@@ -11,7 +11,6 @@ import torch
 import torch.nn.functional as F
 import transformers.models.gpt_oss.modeling_gpt_oss as gpt_oss_modeling
 
-from halo.kernels.bshd_rotary import bshd_half_rotary_pos_emb, supports_bshd_half_rotary
 from halo.kernels.histogram import sync_free_bincount, sync_free_masked_bincount
 from halo.models.attention.gpt_oss_sinks import FLASH_SINK_ATTN_IMPLEMENTATIONS, SKIP_FLASH_SINKS_ATTR
 from halo.models.gradient_checkpointing import patch_layer_forward
@@ -106,20 +105,12 @@ def patch_gpt_oss_attention_sinks_fast_path() -> None:
         input_shape = hidden_states.shape[:-1]
         hidden_shape = (*input_shape, -1, self.head_dim)
 
-        q_bshd = self.q_proj(hidden_states).view(hidden_shape)
-        k_bshd = self.k_proj(hidden_states).view(hidden_shape)
-        v_bshd = self.v_proj(hidden_states).view(hidden_shape)
+        query_states = self.q_proj(hidden_states).view(hidden_shape).transpose(1, 2)
+        key_states = self.k_proj(hidden_states).view(hidden_shape).transpose(1, 2)
+        value_states = self.v_proj(hidden_states).view(hidden_shape).transpose(1, 2)
 
         cos, sin = position_embeddings
-        if q_bshd.is_cuda and supports_bshd_half_rotary(q_bshd, k_bshd, cos, sin):
-            q_bshd, k_bshd = bshd_half_rotary_pos_emb(q_bshd, k_bshd, cos, sin)
-            query_states = q_bshd.transpose(1, 2)
-            key_states = k_bshd.transpose(1, 2)
-        else:
-            query_states, key_states = gpt_oss_modeling.apply_rotary_pos_emb(
-                q_bshd.transpose(1, 2), k_bshd.transpose(1, 2), cos, sin
-            )
-        value_states = v_bshd.transpose(1, 2)
+        query_states, key_states = gpt_oss_modeling.apply_rotary_pos_emb(query_states, key_states, cos, sin)
 
         if cache is not None:
             key_states, value_states = cache.update(key_states, value_states, self.layer_idx, kwargs=kwargs)
