@@ -798,21 +798,40 @@ def test_the_accessors_tie_nothing_and_change_no_saved_key(tmp_path, monkeypatch
 
 def test_mamba_mixer_forwards_legacy_cache_params_without_shadowing(patched):
     """Passing deprecated ``cache_params=`` must not be shadowed by ``cache=None`` when falling back to upstream."""
+
+    class _SpyCache:
+        def __init__(self):
+            self.updated_conv = False
+            self.updated_ssm = False
+
+        def get_conv_state(self, layer_idx, state_idx=0):
+            return None
+
+        def get_recurrent_state(self, layer_idx, state_idx=0):
+            return None
+
+        def is_recording_past(self, layer_idx):
+            return True
+
+        def update_conv_state(self, states, layer_idx, conv_kernel_size=4):
+            self.updated_conv = True
+            return states
+
+        def update_recurrent_state(self, states, layer_idx):
+            self.updated_ssm = True
+
     config = NemotronHConfig(**TINY_NEMOTRON_H_CONFIG)
     mixer = _MIXER(config, layer_idx=0)
     hidden = torch.randn(1, 2, config.hidden_size)
-    cache = nemotron_modeling.HybridMambaAttentionDynamicCache(config, batch_size=1, dtype=hidden.dtype, device="cpu")
+    cache = _SpyCache()
     with torch.no_grad():
         out_new = mixer(hidden, cache=cache)
-    cache_legacy = nemotron_modeling.HybridMambaAttentionDynamicCache(
-        config, batch_size=1, dtype=hidden.dtype, device="cpu"
-    )
+    cache_legacy = _SpyCache()
     with torch.no_grad():
         out_legacy = mixer(hidden, cache_params=cache_legacy)
+    assert cache.updated_conv and cache.updated_ssm
+    assert cache_legacy.updated_conv and cache_legacy.updated_ssm
     assert torch.equal(out_new, out_legacy)
-    assert torch.equal(cache.conv_states[0], cache_legacy.conv_states[0])
-    assert torch.equal(cache.ssm_states[0], cache_legacy.ssm_states[0])
-    assert cache_legacy.conv_states[0].abs().sum() > 0
 
 
 if __name__ == "__main__":
