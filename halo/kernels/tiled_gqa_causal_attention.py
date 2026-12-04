@@ -341,7 +341,12 @@ class _FusedCausalSoftmaxToDtype(torch.autograd.Function):
 def supports_fused_causal_softmax(scores: torch.Tensor, q_len: int) -> bool:
     """Whether ``scores`` qualifies for single-pass fused causal softmax saving only storage-dtype ``probs``."""
     kv_len = scores.shape[-1]
-    return scores.is_cuda and kv_len == q_len and 1 < kv_len <= _FULL_SOFTMAX_MAX_K
+    return (
+        scores.is_cuda
+        and scores.dtype == torch.float32
+        and kv_len == q_len
+        and 1 < kv_len <= _FULL_SOFTMAX_MAX_K
+    )
 
 
 def fused_causal_softmax_to_dtype(

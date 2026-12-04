@@ -284,23 +284,28 @@ def test_global_logits_stay_fp32_at_gemma4_scale():
 
 
 def test_global_matmul_saves_the_budgeted_bytes():
-    """``MATMUL_GLOBAL_BUDGET_BYTES`` is spent at ``_SAVED_BYTES_PER_SCORE`` per score: any other score-sized save,
-    such as the fp32 logits, would let a layer the budget admits hold more than it."""
+    """``MATMUL_GLOBAL_BUDGET_BYTES`` is spent at up to ``_SAVED_BYTES_PER_SCORE`` per score: the fused causal path
+    saves only the 16-bit weights (2 bytes/score), and the general fallback saves fp32 softmax + 16-bit weights
+    (6 bytes/score) — never the fp32 logits."""
     seq, heads, kv_heads, dim = 2048, 16, 2, 512
     q = torch.randn(1, heads, seq, dim, device="cuda", dtype=torch.bfloat16, requires_grad=True)
     k = torch.randn(1, kv_heads, seq, dim, device="cuda", dtype=torch.bfloat16, requires_grad=True)
     v = torch.randn(1, kv_heads, seq, dim, device="cuda", dtype=torch.bfloat16, requires_grad=True)
-    saved = {}
-
-    def pack(tensor):
-        saved[tensor.untyped_storage().data_ptr()] = tensor.untyped_storage().nbytes()
-        return tensor
-
-    with torch.autograd.graph.saved_tensors_hooks(pack, lambda tensor: tensor):
-        sdpa_flex_sliding._matmul_global_attention(q, k, v, None, 1.0, True)
     scores = heads * seq * seq
-    score_sized = sum(nbytes for nbytes in saved.values() if nbytes >= scores)  # q, k, v save under a byte/score.
-    assert score_sized == sdpa_flex_sliding._SAVED_BYTES_PER_SCORE * scores, score_sized / scores
+
+    cases = ((True, q.element_size()), (False, sdpa_flex_sliding._SAVED_BYTES_PER_SCORE))
+    for is_causal, expected_bytes_per_score in cases:
+        saved = {}
+
+        def pack(tensor):
+            saved[tensor.untyped_storage().data_ptr()] = tensor.untyped_storage().nbytes()
+            return tensor
+
+        with torch.autograd.graph.saved_tensors_hooks(pack, lambda tensor: tensor):
+            sdpa_flex_sliding._matmul_global_attention(q, k, v, None, 1.0, is_causal)
+        score_sized = sum(nbytes for nbytes in saved.values() if nbytes >= scores)  # q, k, v save under a byte/score.
+        assert score_sized <= sdpa_flex_sliding._SAVED_BYTES_PER_SCORE * scores, score_sized / scores
+        assert score_sized == expected_bytes_per_score * scores, (is_causal, score_sized / scores)
 
 
 def test_global_layers_without_a_mask_attend_as_sdpa():
