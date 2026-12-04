@@ -8,7 +8,6 @@ from transformers.models.gemma4 import modeling_gemma4
 
 from halo.kernels.gemma4_norms import (
     fused_gemma4_layer_enabled,
-    supports_fused_residual_add_scale,
     supports_triple_rmsnorm,
 )
 from halo.models.families.gemma4 import (
@@ -28,9 +27,7 @@ def test_fused_gemma4_env_toggles_and_cpu_guards(monkeypatch):
     assert fused_gemma4_layer_enabled()
     x = torch.randn(4, 64)
     w = torch.ones(64)
-    s = torch.ones(1)
     assert not supports_triple_rmsnorm(x, w, w, w)
-    assert not supports_fused_residual_add_scale(x, x, s)
     monkeypatch.setenv("HALO_FUSED_GEMMA4_ROUTER", "0")
     monkeypatch.setenv("HALO_FUSED_GEMMA4_LAYER", "0")
     assert not fused_gemma4_router_enabled()

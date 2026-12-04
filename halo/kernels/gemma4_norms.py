@@ -1,5 +1,5 @@
-"""Fused Gemma 4 decoder-layer kernels: hybrid 0-ULP triple-RMSNorm sharing native ATen ``rstd`` across the parallel
-MLP/router/MoE branches, and bit-exact fused ``(residual + hidden) * layer_scalar``."""
+"""Fused Gemma 4 decoder-layer kernel: hybrid 0-ULP triple-RMSNorm sharing native ATen ``rstd`` across the parallel
+MLP/router/MoE branches on large token batches."""
 
 from __future__ import annotations
 
@@ -12,8 +12,9 @@ from halo.env import env_flag
 
 _MAX_NORM_BLOCK_H = 8192
 _NORM_WARPS = 8
-_ADD_SCALE_BLOCK = 2048
-_ADD_SCALE_WARPS = 4
+# Below 16k tokens, ATen's 3x F.rms_norm launches faster than our Python autograd + Triton partial-reduce overhead;
+# at >=16k tokens (16k, 32k, Bmax), sharing one rstd + one 3-branch backward is ~1.59x faster (-16..24 ms/step).
+_TRIPLE_NORM_MIN_ROWS = 16384
 _SUPPORTED_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 
 
@@ -34,48 +35,10 @@ def supports_triple_rmsnorm(
     hidden = x.shape[-1]
     return (
         0 < hidden <= _MAX_NORM_BLOCK_H
+        and x.numel() // hidden >= _TRIPLE_NORM_MIN_ROWS
         and w1.shape == (hidden,)
         and w2.shape == (hidden,)
         and w3.shape == (hidden,)
-    )
-
-
-def supports_fused_residual_add_scale(a: torch.Tensor, b: torch.Tensor, scale: torch.Tensor) -> bool:
-    """Whether ``(a + b) * scale`` qualifies for the bit-exact fused CUDA kernel."""
-    return (
-        fused_gemma4_layer_enabled()
-        and a.is_cuda
-        and b.is_cuda
-        and scale.is_cuda
-        and a.dtype in _SUPPORTED_DTYPES
-        and a.dtype == b.dtype
-        and a.shape == b.shape
-        and scale.numel() == 1
-        and not scale.requires_grad
-    )
-
-
-@triton.jit
-def _add_rn(a, b):
-    return tl.inline_asm_elementwise(
-        asm="add.rn.f32 $0, $1, $2;",
-        constraints="=r,r,r",
-        args=[a, b],
-        dtype=tl.float32,
-        is_pure=True,
-        pack=1,
-    )
-
-
-@triton.jit
-def _mul_rn(a, b):
-    return tl.inline_asm_elementwise(
-        asm="mul.rn.f32 $0, $1, $2;",
-        constraints="=r,r,r",
-        args=[a, b],
-        dtype=tl.float32,
-        is_pure=True,
-        pack=1,
     )
 
 
@@ -307,76 +270,10 @@ def triple_rmsnorm(
     return _TripleRMSNorm.apply(x, w1, w2, w3, float(eps))
 
 
-@triton.jit(do_not_specialize=["n_elements"])
-def _residual_add_scale_fwd_kernel(a_ptr, b_ptr, scale_ptr, out_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
-    """Bit-exact ``(a + b) * scale`` rounding the sum to storage dtype before multiplying by ``scale``."""
-    pid = tl.program_id(0).to(tl.int64)
-    offs = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-    mask = offs < n_elements
-    out_ty = out_ptr.dtype.element_ty
-
-    a = tl.load(a_ptr + offs, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
-    b = tl.load(b_ptr + offs, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
-    scale = tl.load(scale_ptr).to(tl.float32)
-    summed = _add_rn(a, b).to(out_ty).to(tl.float32)
-    out = _mul_rn(summed, scale).to(out_ty)
-    tl.store(out_ptr + offs, out, mask=mask, eviction_policy="evict_first")
-
-
-@triton.jit(do_not_specialize=["n_elements"])
-def _scale_bwd_kernel(grad_ptr, scale_ptr, out_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
-    """Bit-exact ``grad * scale`` for :class:`_FusedResidualAddScale` backward."""
-    pid = tl.program_id(0).to(tl.int64)
-    offs = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-    mask = offs < n_elements
-    out_ty = out_ptr.dtype.element_ty
-
-    g = tl.load(grad_ptr + offs, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
-    scale = tl.load(scale_ptr).to(tl.float32)
-    tl.store(out_ptr + offs, _mul_rn(g, scale).to(out_ty), mask=mask, eviction_policy="evict_first")
-
-
-class _FusedResidualAddScale(torch.autograd.Function):
-    @staticmethod
-    def forward(ctx, a: torch.Tensor, b: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
-        a_c = a.contiguous()
-        b_c = b.contiguous()
-        out = torch.empty_like(a_c)
-        n = out.numel()
-        if n > 0:
-            _residual_add_scale_fwd_kernel[(triton.cdiv(n, _ADD_SCALE_BLOCK),)](
-                a_c, b_c, scale, out, n, BLOCK_SIZE=_ADD_SCALE_BLOCK, num_warps=_ADD_SCALE_WARPS
-            )
-        if ctx.needs_input_grad[0] or ctx.needs_input_grad[1]:
-            ctx.save_for_backward(scale)
-        return out
-
-    @staticmethod
-    @once_differentiable
-    def backward(ctx, grad: torch.Tensor):
-        needs_a, needs_b = ctx.needs_input_grad[0], ctx.needs_input_grad[1]
-        if not (needs_a or needs_b):
-            return None, None, None
-        (scale,) = ctx.saved_tensors
-        grad_c = grad.contiguous()
-        d_in = torch.empty_like(grad_c)
-        n = d_in.numel()
-        if n > 0:
-            _scale_bwd_kernel[(triton.cdiv(n, _ADD_SCALE_BLOCK),)](
-                grad_c, scale, d_in, n, BLOCK_SIZE=_ADD_SCALE_BLOCK, num_warps=_ADD_SCALE_WARPS
-            )
-        return (d_in if needs_a else None), (d_in if needs_b else None), None
-
-
-def fused_residual_add_scale(a: torch.Tensor, b: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
-    """Bit-exact ``(a + b) * scale`` for non-trainable scalar buffers (Gemma 4 ``layer_scalar``)."""
-    return _FusedResidualAddScale.apply(a, b, scale)
-
-
 def warm_gemma4_norm_kernels(
     hidden_size: int, *, dtype: torch.dtype, device: torch.device | None = None
 ) -> None:
-    """Precompile triple-RMSNorm and residual-add-scale kernels at load so no rank compiles mid-step."""
+    """Precompile triple-RMSNorm forward and backward kernels at load so no rank compiles mid-step."""
     if not fused_gemma4_layer_enabled():
         return
     if device is None:
@@ -389,7 +286,3 @@ def warm_gemma4_norm_kernels(
     w = [torch.ones((hidden_size,), dtype=dtype, device=device, requires_grad=True) for _ in range(3)]
     y1, y2, y3 = triple_rmsnorm(x, w[0], w[1], w[2], 1e-6)
     (y1 + y2 + y3).sum().backward()
-    a = torch.zeros((4, hidden_size), dtype=dtype, device=device, requires_grad=True)
-    b = torch.zeros((4, hidden_size), dtype=dtype, device=device, requires_grad=True)
-    s = torch.ones((1,), dtype=dtype, device=device)
-    fused_residual_add_scale(a, b, s).sum().backward()

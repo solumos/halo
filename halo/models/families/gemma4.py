@@ -1,5 +1,5 @@
 """Gemma 4 family patches: bit-exact single-pass Triton RoPE with transpose, fused native ``F.rms_norm`` router,
-and hybrid 0-ULP triple-RMSNorm + bit-exact ``(residual + hidden) * layer_scalar`` on decoder layers."""
+and hybrid 0-ULP triple-RMSNorm on large-batch decoder layers."""
 
 from __future__ import annotations
 
@@ -10,13 +10,7 @@ from transformers.models.gemma4 import modeling_gemma4
 
 from halo.env import env_flag
 from halo.kernels.fused_rotary import fused_rotary_bshd_to_bhsd, supports_fused_rotary, warm_fused_rotary_kernels
-from halo.kernels.gemma4_norms import (
-    fused_residual_add_scale,
-    supports_fused_residual_add_scale,
-    supports_triple_rmsnorm,
-    triple_rmsnorm,
-    warm_gemma4_norm_kernels,
-)
+from halo.kernels.gemma4_norms import supports_triple_rmsnorm, triple_rmsnorm, warm_gemma4_norm_kernels
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.kernel_warmups import register_kernel_warmup
 from halo.models.upstream.upstream_guard import takes_legacy_cache_names, verify_upstream_parameters
@@ -146,8 +140,7 @@ def _gemma4_decoder_layer_forward(
     cache=None,
     **kwargs,
 ) -> torch.Tensor:
-    """Upstream ``Gemma4TextDecoderLayer.forward`` fusing the triple RMSNorm on the post-attention residual and
-    bit-exact ``(residual + post_ffn) * layer_scalar`` on CUDA."""
+    """Upstream ``Gemma4TextDecoderLayer.forward`` fusing the triple RMSNorm on the post-attention residual on CUDA."""
     residual = hidden_states
 
     hidden_states = self.input_layernorm(hidden_states)
@@ -196,11 +189,6 @@ def _gemma4_decoder_layer_forward(
             hidden_states = hidden_states_1 + hidden_states_2
 
     hidden_states = self.post_feedforward_layernorm(hidden_states)
-    if not self.hidden_size_per_layer_input and supports_fused_residual_add_scale(
-        residual, hidden_states, self.layer_scalar
-    ):
-        return fused_residual_add_scale(residual, hidden_states, self.layer_scalar)
-
     hidden_states = residual + hidden_states
 
     if self.hidden_size_per_layer_input:

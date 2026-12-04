@@ -21,7 +21,7 @@ from halo.distributed.expert_parallel.config import EPConfig
 from halo.distributed.expert_parallel.parallelize import apply_ep_layers
 from halo.kernels.fused_linear_ce import coarse_chunk_fused_linear_cross_entropy
 from halo.kernels.fused_rotary import fused_rotary_bshd_to_bhsd
-from halo.kernels.gemma4_norms import fused_residual_add_scale, triple_rmsnorm
+from halo.kernels.gemma4_norms import triple_rmsnorm
 from halo.model_loading.liger.family_specs import LIGER_FAMILY_SPECS
 from halo.models.families.gemma4 import UPSTREAM_ROUTER_FORWARD, apply_gemma4_patches
 from tests.common.ep_reference import compare_grad, ep_layers
@@ -476,7 +476,7 @@ def _check_coarse_flce(device) -> None:
 
 
 def _check_gemma4_norms_and_router(device) -> None:
-    """Hybrid 0-ULP triple_rmsnorm, bit-exact fused_residual_add_scale, and folded native F.rms_norm router."""
+    """Hybrid 0-ULP triple_rmsnorm and folded native F.rms_norm Gemma4TextRouter."""
     torch.manual_seed(SEED)
     n_rows, hidden_dim, eps = 512, 2816, 1e-6
     x = torch.randn(n_rows, hidden_dim, device=device, dtype=torch.bfloat16, requires_grad=True)
@@ -495,9 +495,8 @@ def _check_gemma4_norms_and_router(device) -> None:
     (y1 * dy1 + y2 * dy2 + y3 * dy3).sum().backward()
 
     assert torch.equal(y1, r1), "triple_rmsnorm branch 1 diverged from ATen F.rms_norm"
-    for name, got, want in (("y2", y2, r2), ("y3", y3, r3)):
-        rel = ((got.float() - want.float()).norm() / want.float().norm()).item()
-        assert rel < 1e-4, f"triple_rmsnorm {name} rel err {rel:.3e} exceeds 1e-4"
+    assert torch.equal(y2, r2), f"triple_rmsnorm branch 2 diverged: {(y2 - r2).abs().max().item():.3e}"
+    assert torch.equal(y3, r3), f"triple_rmsnorm branch 3 diverged: {(y3 - r3).abs().max().item():.3e}"
     for name, got, want in (
         ("dx", x.grad, xr.grad),
         ("dw1", w1.grad, w1r.grad),
@@ -506,19 +505,6 @@ def _check_gemma4_norms_and_router(device) -> None:
     ):
         rel = ((got.float() - want.float()).norm() / want.float().norm()).item()
         assert rel < TOL_BF16, f"triple_rmsnorm {name} rel err {rel:.3e} exceeds {TOL_BF16:.2e}"
-
-    a = torch.randn(n_rows, hidden_dim, device=device, dtype=torch.bfloat16, requires_grad=True)
-    b = torch.randn(n_rows, hidden_dim, device=device, dtype=torch.bfloat16, requires_grad=True)
-    ar, br = a.detach().clone().requires_grad_(True), b.detach().clone().requires_grad_(True)
-    scale = torch.tensor([0.75], device=device, dtype=torch.bfloat16)
-    g = torch.randn_like(a)
-    out_r = (ar + br) * scale
-    out_r.backward(g)
-    out_f = fused_residual_add_scale(a, b, scale)
-    out_f.backward(g)
-    assert torch.equal(out_f, out_r), "fused_residual_add_scale forward not bit-exact"
-    assert torch.equal(a.grad, ar.grad), "fused_residual_add_scale da not bit-exact"
-    assert torch.equal(b.grad, br.grad), "fused_residual_add_scale db not bit-exact"
 
     apply_gemma4_patches()
     cfg = modeling_gemma4.Gemma4TextConfig(
@@ -536,7 +522,7 @@ def _check_gemma4_norms_and_router(device) -> None:
     w_f.backward(gw)
     assert cos_sim(probs_f.float(), probs_r.float(), label="gemma4_router_probs") > 0.9999
     assert cos_sim(rx.grad.float(), ref_dx.float(), label="gemma4_router_dx") > 0.999
-    log("  gemma4_norms_and_router: triple_rmsnorm + residual_add_scale 0-ULP fwd + router parity OK")
+    log("  gemma4_norms_and_router: triple_rmsnorm 0-ULP fwd + router parity OK")
 
 
 def _check_fused_rotary(device) -> None:
