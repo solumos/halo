@@ -142,6 +142,42 @@ for heads, d_nope, d_rope, d_v in ((10, 16, 16, 24), (8, 16, 32, 16)):
             if not torch.allclose(c3.grad[..., 32:], ce.grad[..., 32:], atol=atol, rtol=rtol):
                 findings.append(f"qkv k_rot bwd mismatch heads={{heads}} interleave={{interleave}} dtype={{dtype}}")
 
+            # in_place_q + zero_copy_v through nn.Linear mirrors Mistral4Attention's direct BSHD flash path.
+            q_in_base = q0.clone().requires_grad_(True)
+            kv_in_base = kv0.clone().requires_grad_(True)
+            c_ip = compressed.clone().requires_grad_(True)
+            q_ip_out, k_ip_out, v_ip_out = mla_qkv_rope_scale_expand(
+                q_in_base + 0,
+                kv_in_base + 0,
+                c_ip[..., 32:],
+                cos,
+                sin,
+                pos,
+                d_nope=d_nope,
+                d_rope=d_rope,
+                d_v=d_v,
+                beta=beta,
+                orig_max_pe=orig_max_pe,
+                interleave=interleave,
+                in_place_q=True,
+                zero_copy_v=True,
+            )
+            if v_ip_out.is_contiguous():
+                findings.append(f"zero_copy_v unexpectedly copied V heads={{heads}}")
+            ((q_ip_out * dy).sum() + (k_ip_out * dk).sum() + (v_ip_out * dv).sum()).backward()
+            if not torch.allclose(q_ip_out.detach(), out_e.detach(), atol=atol, rtol=rtol):
+                findings.append(f"ip q fwd mismatch heads={{heads}} interleave={{interleave}} dtype={{dtype}}")
+            if not torch.allclose(k_ip_out.detach(), ke.detach(), atol=atol, rtol=rtol):
+                findings.append(f"ip k fwd mismatch heads={{heads}} interleave={{interleave}} dtype={{dtype}}")
+            if not torch.allclose(v_ip_out.detach(), ve.detach(), atol=0, rtol=0):
+                findings.append(f"ip v fwd mismatch heads={{heads}} interleave={{interleave}} dtype={{dtype}}")
+            if not torch.allclose(q_in_base.grad, qe.grad, atol=atol, rtol=rtol):
+                findings.append(f"ip q bwd mismatch heads={{heads}} interleave={{interleave}} dtype={{dtype}}")
+            if not torch.allclose(kv_in_base.grad, kve.grad, atol=atol, rtol=rtol):
+                findings.append(f"ip kv_b bwd mismatch heads={{heads}} interleave={{interleave}} dtype={{dtype}}")
+            if not torch.allclose(c_ip.grad[..., 32:], ce.grad[..., 32:], atol=atol, rtol=rtol):
+                findings.append(f"ip k_rot bwd mismatch heads={{heads}} interleave={{interleave}} dtype={{dtype}}")
+
             # Partial-grad backward (q only) exercises the fallback branch without materializing unused KV grads.
             q_only = q0.clone().requires_grad_(True)
             kv_only = kv0.clone().requires_grad_(True)

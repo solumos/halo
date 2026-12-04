@@ -10,6 +10,8 @@ import logging
 import torch
 import transformers.models.mistral4.modeling_mistral4 as mistral4_modeling
 from torch import nn
+from transformers import modeling_flash_attention_utils as flash_utils
+from transformers.integrations.flash_attention import flash_attention_forward
 
 from halo.env import env_flag
 from halo.kernels.mla_rotary import mla_qkv_rope_scale_expand, warm_mla_rotary_kernels
@@ -20,6 +22,7 @@ from halo.kernels.rms_norm import (
     warm_llama_rms_norm_kernels,
 )
 from halo.log import warn_once
+from halo.models.attention.selection import flash_attention_deterministic
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.kernel_warmups import register_kernel_warmup
 from halo.models.upstream.upstream_guard import takes_legacy_cache_names, verify_upstream_parameters
@@ -28,6 +31,7 @@ from halo.runtime.ranks import is_global_main_process
 logger = logging.getLogger(__name__)
 
 _SUPPORTED_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
+_DIRECT_FLASH_IMPLS = frozenset({"flash_attention_4", "flash_attention_3", "flash_attention_2"})
 _FORWARD_ATTR = "_halo_mistral4_mla_kernels"
 _DECODER_FORWARD_ATTR = "_halo_mistral4_residual_rms_norm"
 _EXPECTED_FALLBACK = "off CUDA, empty input, or active KV cache"
@@ -92,6 +96,57 @@ def _log_fallback(reason: str) -> None:
         )
 
 
+def _has_no_hooks(module: nn.Module) -> bool:
+    return not (
+        module._forward_hooks
+        or module._forward_pre_hooks
+        or module._backward_hooks
+        or module._backward_pre_hooks
+    )
+
+
+def _resolve_direct_flash(
+    module: nn.Module,
+    attention_mask: torch.Tensor | None,
+    position_ids: torch.Tensor,
+    batch_size: int,
+    seq_length: int,
+    query_dtype: torch.dtype,
+    kwargs: dict,
+):
+    """Return ``(flash_fn, call_kwargs)`` to call dense BSHD FlashAttention directly, skipping BHSD transposes and
+    transformers' per-layer wrapper chain, or ``None`` when any fallback condition holds."""
+    if (
+        attention_mask is not None
+        or kwargs
+        or (module.training and module.attention_dropout != 0.0)
+        or module.qk_head_dim != module.v_head_dim
+        or query_dtype not in (torch.bfloat16, torch.float16)
+    ):
+        return None
+    impl = module.config._attn_implementation
+    if impl not in _DIRECT_FLASH_IMPLS:
+        return None
+    if mistral4_modeling.ALL_ATTENTION_FUNCTIONS.get_interface(impl, None) is not flash_attention_forward:
+        return None
+    if flash_utils._is_packed_sequence(position_ids, batch_size):
+        return None
+    (flash_fn, *_), (process_fn, _) = flash_utils.lazy_import_flash_attention(impl)
+    supports = getattr(process_fn, "keywords", None)
+    supports = supports.get("supports_mapping") if isinstance(supports, dict) else None
+    if not isinstance(supports, dict):
+        return None
+    call_kwargs: dict = {
+        "causal": module.is_causal and seq_length > 1,
+        "softmax_scale": module.scaling,
+    }
+    if supports.get("dropout_p"):
+        call_kwargs["dropout_p"] = 0.0
+    if supports.get("deterministic"):
+        call_kwargs["deterministic"] = flash_attention_deterministic()
+    return flash_fn, call_kwargs
+
+
 def _build_forward(original):
     @takes_legacy_cache_names
     @functools.wraps(original)
@@ -118,9 +173,11 @@ def _build_forward(original):
 
         batch_size, seq_length = hidden_states.shape[:-1]
         if self.q_lora_rank is None:
-            q_states = self.q_proj(hidden_states)
+            q_proj_mod = self.q_proj
+            q_states = q_proj_mod(hidden_states)
         else:
-            q_states = self.q_b_proj(self.q_a_layernorm(self.q_a_proj(hidden_states)))
+            q_proj_mod = self.q_b_proj
+            q_states = q_proj_mod(self.q_a_layernorm(self.q_a_proj(hidden_states)))
         q_states = q_states.view(batch_size, seq_length, -1, self.qk_head_dim)
 
         compressed_kv = self.kv_a_proj_with_mqa(hidden_states)
@@ -132,8 +189,24 @@ def _build_forward(original):
         cos, sin = position_embeddings
         beta, orig_max_pe = scale_params
         interleave = bool(self.config.rope_interleave)
+        direct_flash = _resolve_direct_flash(
+            self, attention_mask, position_ids, batch_size, seq_length, q_states.dtype, kwargs
+        )
+        # Plain nn.Linear backward never saves its output, so in-place Q rotary skips q_nope when scale == 1.0.
+        in_place_q = (
+            type(q_proj_mod) is nn.Linear
+            and _has_no_hooks(q_proj_mod)
+            and q_states.is_contiguous()
+            and not q_states.is_leaf
+        )
+        # Direct dense FlashAttention reads 16B-aligned strided V views natively without copying V.
+        zero_copy_v = (
+            direct_flash is not None
+            and kv_b.is_contiguous()
+            and self.qk_nope_head_dim % 8 == 0
+            and self.v_head_dim % 8 == 0
+        )
 
-        # Emitted in contiguous BSHD in one launch; `.transpose(1, 2)` presents BHSD so flash recovers BSHD zero-copy.
         query_states, key_states, value_states = mla_qkv_rope_scale_expand(
             q_states,
             kv_b,
@@ -147,24 +220,32 @@ def _build_forward(original):
             beta=beta,
             orig_max_pe=orig_max_pe,
             interleave=interleave,
+            in_place_q=in_place_q,
+            zero_copy_v=zero_copy_v,
         )
-        query_states = query_states.transpose(1, 2)
-        key_states, value_states = key_states.transpose(1, 2), value_states.transpose(1, 2)
-
-        attention_interface = mistral4_modeling.ALL_ATTENTION_FUNCTIONS.get_interface(
-            self.config._attn_implementation, mistral4_modeling.eager_attention_forward
-        )
-        attn_output, attn_weights = attention_interface(
-            self,
-            query_states,
-            key_states,
-            value_states,
-            attention_mask,
-            dropout=0.0 if not self.training else self.attention_dropout,
-            scaling=self.scaling,
-            position_ids=position_ids,
-            **kwargs,
-        )
+        if direct_flash is not None:
+            flash_fn, call_kwargs = direct_flash
+            attn_output = flash_fn(query_states, key_states, value_states, **call_kwargs)
+            if isinstance(attn_output, tuple):
+                attn_output = attn_output[0]
+            attn_weights = None
+        else:
+            query_states = query_states.transpose(1, 2)
+            key_states, value_states = key_states.transpose(1, 2), value_states.transpose(1, 2)
+            attention_interface = mistral4_modeling.ALL_ATTENTION_FUNCTIONS.get_interface(
+                self.config._attn_implementation, mistral4_modeling.eager_attention_forward
+            )
+            attn_output, attn_weights = attention_interface(
+                self,
+                query_states,
+                key_states,
+                value_states,
+                attention_mask,
+                dropout=0.0 if not self.training else self.attention_dropout,
+                scaling=self.scaling,
+                position_ids=position_ids,
+                **kwargs,
+            )
         attn_output = attn_output.reshape(batch_size, seq_length, -1).contiguous()
         attn_output = self.o_proj(attn_output)
         return attn_output, attn_weights
@@ -220,15 +301,6 @@ def warm_mistral4_mla(model: nn.Module) -> None:
     for device, dtype, num_heads, d_nope, d_rope, d_v, interleave in sorted(_mla_layouts(model), key=str):
         if dtype in _SUPPORTED_DTYPES and d_rope > 0 and d_rope % 2 == 0 and d_nope > 0 and d_v > 0:
             warm_mla_rotary_kernels(device, dtype, num_heads, d_nope, d_rope, d_v, interleave)
-
-
-def _has_no_hooks(module: nn.Module) -> bool:
-    return not (
-        module._forward_hooks
-        or module._forward_pre_hooks
-        or module._backward_hooks
-        or module._backward_pre_hooks
-    )
 
 
 def _can_fuse_post_attention_norm(norm: nn.Module, residual: torch.Tensor, delta: torch.Tensor) -> bool:
