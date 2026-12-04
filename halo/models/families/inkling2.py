@@ -834,14 +834,19 @@ def _apply_post_conv_residual(
 
 def _maybe_prefetch_mlp_frozen_bank(mlp: nn.Module, dtype: torch.dtype, n_tokens: int) -> bool:
     """Overlap frozen ``gate_up_proj`` dequantization on a side stream with ``post_attention_layernorm`` + router +
-    DeepEP dispatch + permute when the EP layer runs grouped GEMM."""
+    DeepEP dispatch + permute, and chain ``down_proj`` ahead of ``gate_up_proj``'s grouped GEMM."""
     if (
         not getattr(mlp, "has_frozen_banks", False)
         or not getattr(mlp, "_use_grouped_mm", False)
         or not hasattr(mlp, "build_frozen_bank")
     ):
         return False
-    return prefetch_frozen_bank(mlp.build_frozen_bank("gate_up_proj"), dtype, n_tokens=n_tokens)
+    return prefetch_frozen_bank(
+        mlp.build_frozen_bank("gate_up_proj"),
+        dtype,
+        n_tokens=n_tokens,
+        next_bank=mlp.build_frozen_bank("down_proj"),
+    )
 
 
 def _decoder_layer_blocks_forward(

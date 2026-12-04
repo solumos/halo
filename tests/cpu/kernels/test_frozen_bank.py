@@ -640,5 +640,70 @@ def test_recompute_cache_headroom_scales_for_first_vs_final_projection(monkeypat
             frozen_bank._recompute_cache.clear()
 
 
+def test_chained_prefetch_headroom_gating_and_cleanup(monkeypatch):
+    """Chained ``next_bank`` prefetch honors ``extra_headroom_bytes``, leaves no leaked reference when allocation
+    raises, and clears cleanly via ``clear_prefetched_frozen_bank``."""
+    gib = 1 << 30
+    dev = torch.device("cuda:0")
+    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda _d: 135 * gib)
+    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda _d: 135 * gib)
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _d: (4 * gib, 141 * gib))
+    assert frozen_bank._has_prefetch_headroom(dev, 2 * gib, extra_bytes=1 * gib)
+    assert not frozen_bank._has_prefetch_headroom(dev, 2 * gib, extra_bytes=1 * gib + 1)
+
+    bank_a = _random_nvfp4_bank(2, 16, 64, seed=41)
+    bank_b = _random_nvfp4_bank(2, 16, 64, seed=42)
+    try:
+        # On CPU, prefetch_frozen_bank exits early without arming _chained_prefetch_next.
+        assert not frozen_bank.prefetch_frozen_bank(bank_a, torch.bfloat16, n_tokens=256, next_bank=bank_b)
+        assert not frozen_bank._chained_prefetch_next
+
+        # Simulate a CUDA bank where torch.empty raises OOM: _chained_prefetch_next must not leak bank_b.
+        class _FakeTensor:
+            is_cuda = True
+            device = dev
+            dtype = torch.float32
+            shape = (2, 16, 32)
+            _version = 0
+
+            def is_contiguous(self):
+                return True
+
+            def data_ptr(self):
+                return 12345
+
+            def record_stream(self, _s):
+                pass
+
+        fake_bank = FrozenExpertBank.__new__(FrozenExpertBank)
+        object.__setattr__(fake_bank, "quant_format", "nvfp4")
+        object.__setattr__(fake_bank, "data", _FakeTensor())
+        object.__setattr__(fake_bank, "scales", _FakeTensor())
+        object.__setattr__(fake_bank, "global_scale", _FakeTensor())
+
+        monkeypatch.setattr(frozen_bank, "supports_fused_dequant", lambda *_a, **_kw: True)
+        monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+        monkeypatch.setattr(torch.cuda, "current_stream", lambda _d: None)
+        monkeypatch.setattr(frozen_bank, "ensure_dequant_dummy_offs", lambda _d: None)
+        monkeypatch.setattr(frozen_bank, "_lookup_persistent_weight", lambda *_a, **_kw: None)
+        monkeypatch.setattr(frozen_bank, "_has_prefetch_headroom", lambda *_a, **_kw: True)
+        monkeypatch.setattr(torch, "empty", lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("OOM")))
+        with pytest.raises(RuntimeError, match="OOM"):
+            frozen_bank.prefetch_frozen_bank(fake_bank, torch.bfloat16, n_tokens=256, next_bank=bank_b)
+        assert not frozen_bank._chained_prefetch_next
+
+        # When headroom is tight for bank_a itself, next_bank still arms and clears cleanly.
+        monkeypatch.setattr(frozen_bank, "_has_prefetch_headroom", lambda *_a, **_kw: False)
+        assert frozen_bank.prefetch_frozen_bank(fake_bank, torch.bfloat16, n_tokens=256, next_bank=bank_b)
+        assert frozen_bank._pop_chained_prefetch_bank(fake_bank, torch.bfloat16) is bank_b
+        assert frozen_bank._pop_chained_prefetch_bank(fake_bank, torch.bfloat16) is None
+
+        assert frozen_bank.prefetch_frozen_bank(fake_bank, torch.bfloat16, n_tokens=256, next_bank=bank_b)
+        frozen_bank.clear_prefetched_frozen_bank(dev)
+        assert not frozen_bank._chained_prefetch_next
+    finally:
+        frozen_bank.clear_prefetched_frozen_bank()
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

@@ -60,6 +60,9 @@ _PERSISTENT_MEM_POLL_INTERVAL = 64
 _PREFETCH_HEADROOM_BYTES = 1 << 30
 # Minimum token count for side-stream full-bank prefetch (below this, empty-expert skipping via offs can save more).
 _PREFETCH_MIN_TOKENS = 64
+# Minimum routed tokens per local expert before chaining a paired next-bank prefetch ahead of ``F.grouped_mm``:
+# below this threshold the GEMM is HBM-bound rather than TensorCore-bound, so overlapping adds memory contention.
+_CHAINED_PREFETCH_MIN_TOKENS_PER_EXPERT = 128
 
 # (format, K) of the CUDA banks already reported on the eager path.
 _eager_cuda_banks_warned: set[tuple[QuantFormat, int]] = set()
@@ -85,10 +88,12 @@ _persistent_allowed_keys: dict[int, set[_PersistentKey]] = {}
 _bank_step_state: dict[_PersistentKey, tuple[int, int, bool]] = {}
 _bank_registered_bytes: dict[_PersistentKey, int] = {}
 _bank_step_finalizers: dict[_PersistentKey, weakref.finalize] = {}
-# One side-stream prefetch slot per CUDA device to overlap gate_up dequant with router + DeepEP dispatch + permute.
+# One side-stream prefetch slot per CUDA device to overlap gate_up dequant with router + DeepEP dispatch + permute,
+# plus an optional paired next-bank (down_proj) to launch ahead of gate_up_proj's compute-bound grouped_mm.
 _prefetch_lock = threading.Lock()
 _prefetch_streams: dict[int, torch.cuda.Stream] = {}
 _prefetch_slots: dict[int, tuple[_PersistentKey, int, int, int, int, torch.Tensor, torch.cuda.Event]] = {}
+_chained_prefetch_next: dict[int, tuple[_PersistentKey, int, FrozenExpertBank]] = {}
 
 _PersistentKey = tuple[int, int, int, int, QuantFormat, tuple[int, ...], torch.dtype]
 
@@ -619,8 +624,8 @@ def _get_prefetch_stream(device: torch.device) -> torch.cuda.Stream:
         return stream
 
 
-def _has_prefetch_headroom(device: torch.device, bank_bytes: int) -> bool:
-    required = bank_bytes + _PREFETCH_HEADROOM_BYTES
+def _has_prefetch_headroom(device: torch.device, bank_bytes: int, extra_bytes: int = 0) -> bool:
+    required = bank_bytes + extra_bytes + _PREFETCH_HEADROOM_BYTES
     cached_free = max(0, torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device))
     if cached_free >= required:
         return True
@@ -628,11 +633,30 @@ def _has_prefetch_headroom(device: torch.device, bank_bytes: int) -> bool:
     return cached_free + cuda_free >= required
 
 
+def _pop_chained_prefetch_bank(bank: FrozenExpertBank, out_dtype: torch.dtype) -> FrozenExpertBank | None:
+    if not bank.data.is_cuda:
+        return None
+    dev = _device_key(bank.data.device)
+    key = _persistent_cache_key(bank, out_dtype)
+    with _prefetch_lock:
+        entry = _chained_prefetch_next.get(dev)
+        if entry is None or entry[0] != key or entry[1] != id(bank.data):
+            return None
+        _chained_prefetch_next.pop(dev, None)
+        return entry[2]
+
+
 def prefetch_frozen_bank(
-    bank: FrozenExpertBank, out_dtype: torch.dtype, *, n_tokens: int = _PREFETCH_MIN_TOKENS
+    bank: FrozenExpertBank,
+    out_dtype: torch.dtype,
+    *,
+    n_tokens: int = _PREFETCH_MIN_TOKENS,
+    next_bank: FrozenExpertBank | None = None,
+    extra_headroom_bytes: int = 0,
 ) -> bool:
     """Launch full-bank bf16 dequantization on a side CUDA stream into a compute-stream-allocated buffer so it overlaps
-    with preceding layernorm, router, DeepEP dispatch, and token permute."""
+    with preceding layernorm, router, DeepEP dispatch, and token permute. When ``next_bank`` is given, chains its
+    prefetch ahead of ``bank``'s compute-bound ``F.grouped_mm``."""
     if (
         not _uses_frozen_bank_prefetch()
         or n_tokens < _PREFETCH_MIN_TOKENS
@@ -648,13 +672,23 @@ def prefetch_frozen_bank(
         or torch.cuda.is_current_stream_capturing()
     ):
         return False
-    if _lookup_persistent_weight(bank, out_dtype) is not None:
-        return False
     device = bank.data.device
+    dev = _device_key(device)
+    key = _persistent_cache_key(bank, out_dtype)
     # Release any stale unconsumed prefetch slot before checking headroom or allocating the new buffer.
     clear_prefetched_frozen_bank(device)
+    if _lookup_persistent_weight(bank, out_dtype) is not None:
+        if next_bank is not None:
+            with _prefetch_lock:
+                _chained_prefetch_next[dev] = (key, id(bank.data), next_bank)
+            return True
+        return False
     bank_bytes = bank.num_experts * bank.out_features * bank.in_features * out_dtype.itemsize
-    if not _has_prefetch_headroom(device, bank_bytes):
+    if not _has_prefetch_headroom(device, bank_bytes, extra_headroom_bytes):
+        if next_bank is not None:
+            with _prefetch_lock:
+                _chained_prefetch_next[dev] = (key, id(bank.data), next_bank)
+            return True
         return False
     compute_stream = torch.cuda.current_stream(device)
     # Allocate buffer and dummy offs on compute_stream so the Caching Allocator never creates a side-stream pool.
@@ -674,10 +708,11 @@ def prefetch_frozen_bank(
     with torch.cuda.stream(stream):
         dequantize_bank_triton(bank.data, bank.scales, bank.global_scale, bank.quant_format, out=raw)
         done_event.record(stream)
-    key = _persistent_cache_key(bank, out_dtype)
     global_ver = 0 if bank.global_scale is None else bank.global_scale._version
     with _prefetch_lock:
-        _prefetch_slots[_device_key(device)] = (
+        if next_bank is not None:
+            _chained_prefetch_next[dev] = (key, id(bank.data), next_bank)
+        _prefetch_slots[dev] = (
             key,
             id(bank.data),
             bank.data._version,
@@ -713,12 +748,15 @@ def _pop_prefetched_weight(bank: FrozenExpertBank, out_dtype: torch.dtype) -> to
 
 
 def clear_prefetched_frozen_bank(device: torch.device | None = None) -> None:
-    """Drop any unconsumed prefetched bank on ``device`` (or all devices when ``None``)."""
+    """Drop any unconsumed prefetched bank and paired next-bank on ``device`` (or all devices when ``None``)."""
     with _prefetch_lock:
         if device is None:
             _prefetch_slots.clear()
+            _chained_prefetch_next.clear()
         else:
-            _prefetch_slots.pop(_device_key(device), None)
+            dev = _device_key(device)
+            _prefetch_slots.pop(dev, None)
+            _chained_prefetch_next.pop(dev, None)
 
 
 class _FrozenBankGroupedMM(Function):
@@ -749,6 +787,13 @@ class _FrozenBankGroupedMM(Function):
             and _has_recompute_cache_headroom(weight, mat_a.nbytes)
         ):
             _store_recompute_weight(bank, weight)
+        # Launch a paired next-bank prefetch (e.g. down_proj) BEFORE F.grouped_mm so ready_event precedes the GEMM and
+        # side-stream dequantization overlaps with gate_up_proj's compute-bound TensorCore execution. Reserve 4x
+        # out_bytes for the GEMM output + LoRA epilogue + SwiGLU while weight stays deferred-freed behind stream.
+        next_bank = _pop_chained_prefetch_bank(bank, mat_a.dtype)
+        if next_bank is not None and mat_a.shape[0] >= next_bank.num_experts * _CHAINED_PREFETCH_MIN_TOKENS_PER_EXPERT:
+            out_bytes = mat_a.shape[0] * weight.shape[2] * mat_a.element_size()
+            prefetch_frozen_bank(next_bank, mat_a.dtype, n_tokens=mat_a.shape[0], extra_headroom_bytes=4 * out_bytes)
         return F.grouped_mm(mat_a, weight, offs=offs)
 
     @staticmethod

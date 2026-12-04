@@ -245,28 +245,29 @@ def check_fused_glu_and_norms() -> None:
     upstream fp32/bf16 eager outputs and gradients (both frozen and trainable scales), and beat eager on speed."""
     gen = torch.Generator(device=DEV).manual_seed(29)
 
-    # 1. Softcapped SwiGLU on strided gate_up.chunk(2, dim=-1), fp32 exactness + bf16 parity.
-    for dtype, tol in ((torch.float32, 1e-5), (torch.bfloat16, 2e-2)):
-        gu_ref = (torch.randn((257, 2 * 2304), device=DEV, generator=gen) * 3.0).to(dtype).requires_grad_(True)
-        gu_fus = gu_ref.detach().clone().requires_grad_(True)
-        dy = torch.randn((257, 2304), device=DEV, generator=gen).to(dtype)
+    # 1. Softcapped SwiGLU on strided gate_up.chunk(2, dim=-1), fp32 exactness + bf16 parity (EVEN_W=True & False).
+    for cols in (100, 1152, 2304):
+        for dtype, tol in ((torch.float32, 1e-5), (torch.bfloat16, 2e-2)):
+            gu_ref = (torch.randn((257, 2 * cols), device=DEV, generator=gen) * 3.0).to(dtype).requires_grad_(True)
+            gu_fus = gu_ref.detach().clone().requires_grad_(True)
+            dy = torch.randn((257, cols), device=DEV, generator=gen).to(dtype)
 
-        g_r, u_r = gu_ref.chunk(2, dim=-1)
-        g_rf, u_rf = g_r.float(), u_r.float()
-        out_r = (torch.tanh(g_rf / 4.0) * 4.0 * torch.sigmoid(g_rf) * (torch.tanh(u_rf / 25.0) * 25.0)).to(dtype)
-        out_r.backward(dy)
+            g_r, u_r = gu_ref.chunk(2, dim=-1)
+            g_rf, u_rf = g_r.float(), u_r.float()
+            out_r = (torch.tanh(g_rf / 4.0) * 4.0 * torch.sigmoid(g_rf) * (torch.tanh(u_rf / 25.0) * 25.0)).to(dtype)
+            out_r.backward(dy)
 
-        g_f, u_f = gu_fus.chunk(2, dim=-1)
-        out_f = fused_softcapped_swiglu(g_f, u_f, 4.0, 25.0)
-        out_f.backward(dy)
-        torch.testing.assert_close(out_f, out_r, rtol=tol, atol=tol)
-        torch.testing.assert_close(gu_fus.grad, gu_ref.grad, rtol=tol, atol=tol)
+            g_f, u_f = gu_fus.chunk(2, dim=-1)
+            out_f = fused_softcapped_swiglu(g_f, u_f, 4.0, 25.0)
+            out_f.backward(dy)
+            torch.testing.assert_close(out_f, out_r, rtol=tol, atol=tol)
+            torch.testing.assert_close(gu_fus.grad, gu_ref.grad, rtol=tol, atol=tol)
 
-        gu_pack = gu_ref.detach().clone().requires_grad_(True)
-        out_p = fused_packed_softcapped_swiglu(gu_pack, 4.0, 25.0)
-        out_p.backward(dy)
-        torch.testing.assert_close(out_p, out_r, rtol=tol, atol=tol)
-        torch.testing.assert_close(gu_pack.grad, gu_ref.grad, rtol=tol, atol=tol)
+            gu_pack = gu_ref.detach().clone().requires_grad_(True)
+            out_p = fused_packed_softcapped_swiglu(gu_pack, 4.0, 25.0)
+            out_p.backward(dy)
+            torch.testing.assert_close(out_p, out_r, rtol=tol, atol=tol)
+            torch.testing.assert_close(gu_pack.grad, gu_ref.grad, rtol=tol, atol=tol)
 
     # 2. Sigmoid gate mul.
     for dtype, tol in ((torch.float32, 1e-5), (torch.bfloat16, 2e-2)):
