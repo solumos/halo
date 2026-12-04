@@ -8,16 +8,65 @@ import threading
 import numpy as np
 import pytest
 from datasets import ClassLabel, Dataset, Features
+from tokenizers import Tokenizer, models, pre_tokenizers
+from transformers import PreTrainedTokenizerFast
 
 from halo.data import jinja_render_worker as worker_mod
 from halo.data.pipeline import preferences as pref_mod
 from halo.data.preprocessed import chat_tokenization as chat_mod
-from tests.common.tokenizers import load_cached_tokenizer
+
+_CHAT_TEMPLATE = (
+    "{%- for m in messages -%}"
+    "<|im_start|>{{ m['role'] }}\n{{ m['content'] }}<|im_end|>\n"
+    "{%- endfor -%}"
+    "{%- if add_generation_prompt -%}<|im_start|>assistant\n{%- endif -%}"
+)
+
+
+def _build_local_chat_tokenizer() -> PreTrainedTokenizerFast:
+    vocab = {"<|endoftext|>": 0, "<|im_start|>": 1, "<|im_end|>": 2, "<unk>": 3}
+    for idx, tok in enumerate(
+        (
+            "user",
+            "assistant",
+            "system",
+            "Question",
+            "Explain",
+            "Detailed",
+            "Weak",
+            "Good",
+            "Bad",
+            "Better",
+            "Worse",
+            "Prompt",
+            "The",
+            "answer",
+            "is",
+            "Be",
+            "concise.",
+            "topic",
+            "what",
+            "ok",
+            "reply",
+        ),
+        start=4,
+    ):
+        vocab[tok] = idx
+    backend = Tokenizer(models.WordLevel(vocab=vocab, unk_token="<unk>"))
+    backend.pre_tokenizer = pre_tokenizers.Whitespace()
+    return PreTrainedTokenizerFast(
+        tokenizer_object=backend,
+        bos_token="<|endoftext|>",
+        eos_token="<|im_end|>",
+        pad_token="<|endoftext|>",
+        unk_token="<unk>",
+        chat_template=_CHAT_TEMPLATE,
+    )
 
 
 def test_jinja_subprocess_chat_render_matches_in_process_and_runs_under_threads(monkeypatch) -> None:
     """When a background thread disables COW fork, chat rendering fans out to zero-torch subprocesses bit-exact."""
-    tokenizer = load_cached_tokenizer("Qwen/Qwen3-0.6B")
+    tokenizer = _build_local_chat_tokenizer()
     rows = [
         [
             {"role": "user", "content": f"Question {i}: what is {i} + {i}?"},
@@ -70,7 +119,7 @@ def test_jinja_subprocess_chat_render_matches_in_process_and_runs_under_threads(
 
 def test_jinja_subprocess_pref_render_matches_in_process_and_surfaces_value_error(monkeypatch) -> None:
     """Preference rendering fans out to zero-torch subprocesses under live threads and preserves ValueError."""
-    tokenizer = load_cached_tokenizer("Qwen/Qwen3-0.6B")
+    tokenizer = _build_local_chat_tokenizer()
     ds = Dataset.from_dict(
         {
             "prompt": [[{"role": "user", "content": f"Explain topic {i}."}] for i in range(600)],
@@ -160,7 +209,7 @@ def test_jinja_subprocess_pref_render_matches_in_process_and_surfaces_value_erro
 
 def test_jinja_subprocess_pref_handles_string_prompt_padded_keys_and_skywork_rows(monkeypatch) -> None:
     """Subprocess preference renderer strips repeated prompts across Arrow-padded nullable keys and promptless rows."""
-    tokenizer = load_cached_tokenizer("Qwen/Qwen3-0.6B")
+    tokenizer = _build_local_chat_tokenizer()
     # String prompt + full-conversation chosen/rejected with an extra nullable assistant key (Arrow struct pads None).
     str_prompt_ds = Dataset.from_dict(
         {

@@ -9,22 +9,80 @@ import warnings
 import numpy as np
 import pytest
 import torch
-from transformers import BatchEncoding
+from tokenizers import Tokenizer, models, pre_tokenizers
+from transformers import BatchEncoding, PreTrainedTokenizerFast
 
 from halo.data.chat_render import render_chat_template, tokenize_rendered
 from halo.data.collators.vlm import PreprocessedVLMDataCollator
 from halo.data.pipeline.text_rows import build_chat_batch_processor, build_chat_row_processor
 from halo.entrypoints.reward_scoring import OverlongConversationError, encode_for_scoring, prepend_answer_context
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
-from tests.common.models import QWEN3_0_6B
-from tests.common.tokenizers import load_cached_tokenizer
+
+_CHAT_TEMPLATE = (
+    "{%- for m in messages -%}"
+    "<|im_start|>{{ m['role'] }}\n{{ m['content'] }}<|im_end|>\n"
+    "{%- endfor -%}"
+    "{%- if add_generation_prompt -%}<|im_start|>assistant\n{%- endif -%}"
+)
+
+
+def _build_local_chat_tokenizer() -> PreTrainedTokenizerFast:
+    vocab = {"<|endoftext|>": 0, "<|im_start|>": 1, "<|im_end|>": 2, "<unk>": 3}
+    for idx, tok in enumerate(
+        (
+            "user",
+            "assistant",
+            "system",
+            "Hi",
+            "Hello!",
+            "Word",
+            "Too",
+            "long.",
+            "2",
+            "+",
+            "2?",
+            "4",
+            "Be",
+            "helpful.",
+            "Short",
+            "question?",
+            "Yes.",
+            "Longer",
+            "question",
+            "with",
+            "several",
+            "words",
+            "to",
+            "force",
+            "padding.",
+            "Detailed",
+            "reply",
+            "explaining",
+            "the",
+            "answer",
+            "clearly.",
+            "42",
+        ),
+        start=4,
+    ):
+        vocab[tok] = idx
+    backend = Tokenizer(models.WordLevel(vocab=vocab, unk_token="<unk>"))
+    backend.pre_tokenizer = pre_tokenizers.Whitespace()
+    return PreTrainedTokenizerFast(
+        tokenizer_object=backend,
+        bos_token="<|endoftext|>",
+        eos_token="<|im_end|>",
+        pad_token="<|endoftext|>",
+        unk_token="<unk>",
+        chat_template=_CHAT_TEMPLATE,
+    )
 
 
 @pytest.mark.parametrize("add_generation_prompt", [False, True])
 @pytest.mark.parametrize("system_prompt", [None, "Be helpful."])
 def test_build_chat_batch_processor_matches_row_processor(add_generation_prompt, system_prompt) -> None:
     """build_chat_batch_processor matches build_chat_row_processor on kept and over-length rejected rows."""
-    tokenizer = load_cached_tokenizer(QWEN3_0_6B)
+    tokenizer = _build_local_chat_tokenizer()
     eos_ids = frozenset({tokenizer.eos_token_id})
     conversations = [
         [{"role": "user", "content": "Hi"}, {"role": "assistant", "content": "Hello!"}],
@@ -54,7 +112,7 @@ def test_build_chat_batch_processor_matches_row_processor(add_generation_prompt,
 @pytest.mark.parametrize("padding_side", ["right", "left"])
 def test_encode_for_scoring_matches_tokenizer_pad_and_raises_overlong(padding_side) -> None:
     """encode_for_scoring matches per-row render+tokenize+tokenizer.pad and enforces model_max_length."""
-    tokenizer = load_cached_tokenizer(QWEN3_0_6B)
+    tokenizer = _build_local_chat_tokenizer()
     tokenizer.padding_side = padding_side
     tokenizer.model_max_length = 256
     conversations = [
