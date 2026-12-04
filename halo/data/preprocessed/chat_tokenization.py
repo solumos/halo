@@ -7,7 +7,6 @@ import hashlib
 import multiprocessing
 import os
 import queue
-import sys
 import tempfile
 import traceback
 from dataclasses import dataclass
@@ -52,6 +51,7 @@ from halo.data.preprocessed.text_tokenization import (
     find_fast_backend_tokenizer,
     find_tokenizer_json_path,
     get_shared_ones_array,
+    is_fork_worker_safe,
     unpadded_untruncated,
 )
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
@@ -89,13 +89,7 @@ _fork_render_state: _ChatRenderState | None = None
 
 def _can_fork_render(num_proc: int, num_rows: int, tokenizer: Any) -> bool:
     """Whether COW fork render workers are safe and worthwhile for ``num_rows``."""
-    if num_proc <= 1 or num_rows < _MIN_FORK_ROWS or sys.platform != "linux":
-        return False
-    if type(tokenizer) is GigatokenTokenizerProxy:
-        return False
-    if "fork" not in multiprocessing.get_all_start_methods():
-        return False
-    return os.environ.get("TOKENIZERS_PARALLELISM", "false").lower() in ("false", "0", "no", "off")
+    return is_fork_worker_safe(num_proc, num_rows, _MIN_FORK_ROWS, tokenizer)
 
 
 def _probe_batched_apply_chat_template(

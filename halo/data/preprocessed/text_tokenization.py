@@ -287,16 +287,43 @@ def _empty_output_table(*, include_attention_mask: bool, packing_strategy: str |
     return pa.Table.from_arrays([pa.array([], type=_IDS_TYPE)], names=["input_ids"])
 
 
-def _can_fork(num_proc: int, num_rows: int, tokenizer: Any) -> bool:
-    """Whether COW fork workers are safe and worthwhile for ``num_rows``."""
-    if num_proc <= 1 or num_rows < _MIN_FORK_ROWS or sys.platform != "linux":
+def _os_thread_count() -> int | None:
+    """OS thread count from ``/proc/self/status``, or ``None`` if unavailable."""
+    try:
+        with open("/proc/self/status", encoding="utf-8") as handle:
+            for line in handle:
+                if line.startswith("Threads:"):
+                    return int(line.split()[1])
+    except OSError:
+        return None
+    return None
+
+
+def is_fork_worker_safe(num_proc: int, num_rows: int, min_rows: int, tokenizer: Any) -> bool:
+    """Whether POSIX COW-fork workers are deadlock-free and worthwhile: requires single-threaded Linux with no live
+    CUDA or distributed process group, since forking with active C++/Rust/NCCL threads can deadlock in children."""
+    if num_proc <= 1 or num_rows < min_rows or sys.platform != "linux":
         return False
     if type(tokenizer) is GigatokenTokenizerProxy:
         return False
     if "fork" not in multiprocessing.get_all_start_methods():
         return False
-    # Rayon threads spawned before fork can deadlock in child processes; Halo pins TOKENIZERS_PARALLELISM=false.
-    return os.environ.get("TOKENIZERS_PARALLELISM", "false").lower() in ("false", "0", "no", "off")
+    if os.environ.get("TOKENIZERS_PARALLELISM", "false").lower() not in ("false", "0", "no", "off"):
+        return False
+    torch_mod = sys.modules.get("torch")
+    if torch_mod is not None:
+        cuda_mod = getattr(torch_mod, "cuda", None)
+        if cuda_mod is not None and cuda_mod.is_initialized():
+            return False
+        dist_mod = getattr(torch_mod, "distributed", None)
+        if dist_mod is not None and dist_mod.is_available() and dist_mod.is_initialized():
+            return False
+    return _os_thread_count() == 1
+
+
+def _can_fork(num_proc: int, num_rows: int, tokenizer: Any) -> bool:
+    """Whether COW fork workers are safe and worthwhile for ``num_rows``."""
+    return is_fork_worker_safe(num_proc, num_rows, _MIN_FORK_ROWS, tokenizer)
 
 
 def _fork_worker_main(worker_id: int, output_path: str, next_chunk: Any, result_queue: Any) -> None:

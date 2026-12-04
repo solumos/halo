@@ -5,7 +5,6 @@ import hashlib
 import multiprocessing
 import os
 import queue
-import sys
 import tempfile
 import traceback
 import uuid
@@ -53,12 +52,12 @@ from halo.data.preprocessed.bpe_encoder import NativeBpeEncoder, build_native_bp
 from halo.data.preprocessed.text_tokenization import (
     find_fast_backend_tokenizer,
     find_tokenizer_json_path,
+    is_fork_worker_safe,
     unpadded_untruncated,
 )
 from halo.data.turn_markers import resolve_eos_token_ids
 from halo.data.vlm_detection import VLM_RAW_IMAGE_COLUMNS
 from halo.data.vlm_render import extract_conversation_images, render_vlm_text
-from halo.model_loading.tokenizer_backend import GigatokenTokenizerProxy
 from halo.model_loading.tokenizer_setup import resolve_tokenizer
 from halo.models.introspection.context_window import is_bounded_length
 from halo.runtime.consensus import agree_probe_across_ranks, rank_consensus
@@ -511,13 +510,7 @@ def render_preference_batch(
 
 
 def _can_fork_pref_render(num_proc: int, num_rows: int, tokenizer: Any) -> bool:
-    if num_proc <= 1 or num_rows < _PREF_MIN_FORK_ROWS or sys.platform != "linux":
-        return False
-    if type(tokenizer) is GigatokenTokenizerProxy:
-        return False
-    if "fork" not in multiprocessing.get_all_start_methods():
-        return False
-    return os.environ.get("TOKENIZERS_PARALLELISM", "false").lower() in ("false", "0", "no", "off")
+    return is_fork_worker_safe(num_proc, num_rows, _PREF_MIN_FORK_ROWS, tokenizer)
 
 
 def _probe_pref_batched_template(tokenizer: PreTrainedTokenizer, sample_conv: list[dict[str, Any]]) -> bool:

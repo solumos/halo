@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 from typing import get_args, get_type_hints
 
 import datasets
@@ -15,6 +16,7 @@ from halo.data.pipeline.preferences import (
     render_preference_row,
     tokenize_preference_row,
 )
+from halo.data.preprocessed.text_tokenization import is_fork_worker_safe
 from halo.trainers.preference.dpo import DistributedDPOTrainer
 from halo.trainers.preference.smpo import SMPOTrainer
 from tests.common.models import QWEN3_0_6B
@@ -298,6 +300,26 @@ def test_pretokenization_short_circuits_smpo_and_dpo_trainers():
 def test_pretokenization_mode_literal_matches_column_map():
     mode_values = set(get_args(get_type_hints(PreferencePretokenizeConfig)["mode"]))
     assert set(pref_mod._PREF_MODE_COLUMNS) == mode_values
+
+
+def test_is_fork_worker_safe_rejects_multithreaded_process(monkeypatch):
+    tok = _MergeBoundaryTokenizer()
+    monkeypatch.setenv("TOKENIZERS_PARALLELISM", "false")
+    ready = threading.Event()
+    stop = threading.Event()
+
+    def _worker():
+        ready.set()
+        stop.wait(timeout=5.0)
+
+    thread = threading.Thread(target=_worker, daemon=True)
+    thread.start()
+    try:
+        ready.wait(timeout=5.0)
+        assert not is_fork_worker_safe(4, 1000, 512, tok)
+    finally:
+        stop.set()
+        thread.join(timeout=5.0)
 
 
 if __name__ == "__main__":
