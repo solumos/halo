@@ -88,11 +88,16 @@ def silu_then_clamp_mul_eager(gate: torch.Tensor, up: torch.Tensor, limit: float
     return torch.nn.functional.silu(gate).clamp(max=limit) * up.clamp(min=-limit, max=limit)
 
 
-def _glu_launch(n_rows: int, width: int) -> tuple[tuple[int, int], dict]:
-    """Keyed on the width alone, so the EP layer's small-token warmup compiles the binary a full dispatch runs. Tuned
-    on the Gemma 4 and Qwen/GLM expert widths."""
-    block_m, rows = (1024, 4) if width <= 1024 else (512, 8)
-    return (triton.cdiv(n_rows, rows), triton.cdiv(width, block_m)), {"BLOCK_M": block_m, "ROWS": rows}
+def _glu_launch(n_rows: int, width: int, *, interleaved: bool = False) -> tuple[tuple[int, int], dict]:
+    """Keyed on the width alone, so the EP layer's small-token warmup compiles the binary a full dispatch runs.
+    Non-interleaved uses 1024-wide tiles (128-bit vectorized loads); interleaved caps wide tiles at 512 so
+    ``2 * BLOCK_M`` stays spill-free."""
+    block_m, rows = (512, 8) if (interleaved and width > 1024) else (1024, 4)
+    return (triton.cdiv(n_rows, rows), triton.cdiv(width, block_m)), {
+        "BLOCK_M": block_m,
+        "ROWS": rows,
+        "EVEN_W": (width % block_m) == 0,
+    }
 
 
 @triton.jit
@@ -174,6 +179,7 @@ def _glu_fwd_kernel(
     HAS_BIAS: tl.constexpr,
     BLOCK_M: tl.constexpr,
     ROWS: tl.constexpr,
+    EVEN_W: tl.constexpr = False,
 ):
     # int64, as rows * stride can exceed 2**31.
     row0 = tl.program_id(0).to(tl.int64) * ROWS
@@ -182,9 +188,9 @@ def _glu_fwd_kernel(
     for r in tl.static_range(ROWS):
         row = row0 + r
         row_in = row < n_rows
-        mask = col_mask & row_in
-        gate_in = tl.load(gate_ptr + row * stride_gate + cols, mask=mask, other=0.0)
-        up_in = tl.load(up_ptr + row * stride_up + cols, mask=mask, other=0.0)
+        mask = row_in if EVEN_W else (col_mask & row_in)
+        gate_in = tl.load(gate_ptr + row * stride_gate + cols, mask=mask, other=0.0, eviction_policy="evict_first")
+        up_in = tl.load(up_ptr + row * stride_up + cols, mask=mask, other=0.0, eviction_policy="evict_first")
         gate = gate_in.to(tl.float32)
         up = up_in.to(tl.float32)
         if HAS_BIAS:
@@ -199,7 +205,7 @@ def _glu_fwd_kernel(
             gate = (gate + gb).to(gate_in.dtype).to(tl.float32)
             up = (up + ub).to(up_in.dtype).to(tl.float32)
         out = _glu_fwd_expr(gate, up, alpha, limit, ACTIVATION, CLAMP_ACTIVATED, UP_PLUS_ONE)
-        tl.store(out_ptr + row * width + cols, out, mask=mask)
+        tl.store(out_ptr + row * width + cols, out, mask=mask, eviction_policy="evict_first")
 
 
 @triton.jit(do_not_specialize=["n_rows"])
@@ -228,6 +234,7 @@ def _glu_bwd_kernel(
     HAS_BIAS: tl.constexpr,
     BLOCK_M: tl.constexpr,
     ROWS: tl.constexpr,
+    EVEN_W: tl.constexpr = False,
 ):
     row0 = tl.program_id(0).to(tl.int64) * ROWS
     cols = tl.program_id(1) * BLOCK_M + tl.arange(0, BLOCK_M)
@@ -235,9 +242,9 @@ def _glu_bwd_kernel(
     for r in tl.static_range(ROWS):
         row = row0 + r
         row_in = row < n_rows
-        mask = col_mask & row_in
-        gate_in = tl.load(gate_ptr + row * stride_gate + cols, mask=mask, other=0.0)
-        up_in = tl.load(up_ptr + row * stride_up + cols, mask=mask, other=0.0)
+        mask = row_in if EVEN_W else (col_mask & row_in)
+        gate_in = tl.load(gate_ptr + row * stride_gate + cols, mask=mask, other=0.0, eviction_policy="evict_first")
+        up_in = tl.load(up_ptr + row * stride_up + cols, mask=mask, other=0.0, eviction_policy="evict_first")
         gate = gate_in.to(tl.float32)
         up = up_in.to(tl.float32)
         if HAS_BIAS:
@@ -251,10 +258,12 @@ def _glu_bwd_kernel(
             # Match eager ``(x + bias[eids])`` in input dtype before GLU to avoid bf16 routing flips.
             gate = (gate + gb).to(gate_in.dtype).to(tl.float32)
             up = (up + ub).to(up_in.dtype).to(tl.float32)
-        dout = tl.load(dout_ptr + row * width + cols, mask=mask, other=0.0).to(tl.float32)
+        dout = tl.load(dout_ptr + row * width + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(
+            tl.float32
+        )
         dgate, dup = _glu_bwd_expr(gate, up, dout, alpha, limit, ACTIVATION, CLAMP_ACTIVATED, UP_PLUS_ONE)
-        tl.store(dgate_ptr + row * stride_dgate + cols, dgate, mask=mask)
-        tl.store(dup_ptr + row * stride_dup + cols, dup, mask=mask)
+        tl.store(dgate_ptr + row * stride_dgate + cols, dgate, mask=mask, eviction_policy="evict_first")
+        tl.store(dup_ptr + row * stride_dup + cols, dup, mask=mask, eviction_policy="evict_first")
 
 
 @triton.jit(do_not_specialize=["n_rows"])
@@ -275,6 +284,7 @@ def _glu_interleaved_fwd_kernel(
     HAS_BIAS: tl.constexpr,
     BLOCK_M: tl.constexpr,
     ROWS: tl.constexpr,
+    EVEN_W: tl.constexpr = False,
 ):
     # Interleaved [g0, u0, g1, u1, ...] read with 128-bit coalesced loads and split in registers.
     row0 = tl.program_id(0).to(tl.int64) * ROWS
@@ -285,9 +295,9 @@ def _glu_interleaved_fwd_kernel(
     for r in tl.static_range(ROWS):
         row = row0 + r
         row_in = row < n_rows
-        mask = col_mask & row_in
-        mask2 = col_mask2 & row_in
-        raw_in = tl.load(gate_up_ptr + row * stride_gu + cols2, mask=mask2, other=0.0)
+        mask = row_in if EVEN_W else (col_mask & row_in)
+        mask2 = row_in if EVEN_W else (col_mask2 & row_in)
+        raw_in = tl.load(gate_up_ptr + row * stride_gu + cols2, mask=mask2, other=0.0, eviction_policy="evict_first")
         raw = raw_in.to(tl.float32)
         if HAS_BIAS:
             eid = tl.load(eids_ptr + row, mask=row_in, other=0).to(tl.int64)
@@ -295,7 +305,7 @@ def _glu_interleaved_fwd_kernel(
             raw = (raw + b).to(raw_in.dtype).to(tl.float32)
         gate, up = tl.split(tl.reshape(raw, (BLOCK_M, 2)))
         out = _glu_fwd_expr(gate, up, alpha, limit, ACTIVATION, CLAMP_ACTIVATED, UP_PLUS_ONE)
-        tl.store(out_ptr + row * width + cols, out, mask=mask)
+        tl.store(out_ptr + row * width + cols, out, mask=mask, eviction_policy="evict_first")
 
 
 @triton.jit(do_not_specialize=["n_rows"])
@@ -318,6 +328,7 @@ def _glu_interleaved_bwd_kernel(
     HAS_BIAS: tl.constexpr,
     BLOCK_M: tl.constexpr,
     ROWS: tl.constexpr,
+    EVEN_W: tl.constexpr = False,
 ):
     row0 = tl.program_id(0).to(tl.int64) * ROWS
     cols = tl.program_id(1) * BLOCK_M + tl.arange(0, BLOCK_M)
@@ -327,19 +338,21 @@ def _glu_interleaved_bwd_kernel(
     for r in tl.static_range(ROWS):
         row = row0 + r
         row_in = row < n_rows
-        mask = col_mask & row_in
-        mask2 = col_mask2 & row_in
-        raw_in = tl.load(gate_up_ptr + row * stride_gu + cols2, mask=mask2, other=0.0)
+        mask = row_in if EVEN_W else (col_mask & row_in)
+        mask2 = row_in if EVEN_W else (col_mask2 & row_in)
+        raw_in = tl.load(gate_up_ptr + row * stride_gu + cols2, mask=mask2, other=0.0, eviction_policy="evict_first")
         raw = raw_in.to(tl.float32)
         if HAS_BIAS:
             eid = tl.load(eids_ptr + row, mask=row_in, other=0).to(tl.int64)
             b = tl.load(bias_ptr + eid * stride_bias + cols2, mask=mask2, other=0.0).to(raw_in.dtype).to(tl.float32)
             raw = (raw + b).to(raw_in.dtype).to(tl.float32)
         gate, up = tl.split(tl.reshape(raw, (BLOCK_M, 2)))
-        dout = tl.load(dout_ptr + row * width + cols, mask=mask, other=0.0).to(tl.float32)
+        dout = tl.load(dout_ptr + row * width + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(
+            tl.float32
+        )
         dgate, dup = _glu_bwd_expr(gate, up, dout, alpha, limit, ACTIVATION, CLAMP_ACTIVATED, UP_PLUS_ONE)
         d_raw = tl.reshape(tl.join(dgate, dup), (2 * BLOCK_M,))
-        tl.store(dgate_up_ptr + row * stride_dgu + cols2, d_raw, mask=mask2)
+        tl.store(dgate_up_ptr + row * stride_dgu + cols2, d_raw, mask=mask2, eviction_policy="evict_first")
 
 
 def _as_rows(t: torch.Tensor) -> torch.Tensor:
@@ -448,7 +461,7 @@ def _glu_interleaved_forward(
     if n_rows == 0 or width == 0:
         return out
     has_bias = bias is not None
-    grid, tile = _glu_launch(n_rows, width)
+    grid, tile = _glu_launch(n_rows, width, interleaved=True)
     _glu_interleaved_fwd_kernel[grid](
         gate_up,
         bias if has_bias else gate_up,
@@ -481,7 +494,7 @@ def _glu_interleaved_backward(
     if n_rows == 0 or width == 0:
         return
     has_bias = bias is not None
-    grid, tile = _glu_launch(n_rows, width)
+    grid, tile = _glu_launch(n_rows, width, interleaved=True)
     _glu_interleaved_bwd_kernel[grid](
         gate_up,
         bias if has_bias else gate_up,
