@@ -16,6 +16,7 @@ from torch.nn.attention.flex_attention import create_block_mask, create_mask, fl
 from halo.kernels.inkling2_attention import (
     resolve_kv_q_end,
     should_factorize_relative_bias,
+    supports_factorized_inkling2_attention,
     supports_fused_inkling2_attention,
 )
 from halo.model_loading.parallel import whole_model
@@ -28,6 +29,7 @@ from halo.models.attention.inkling2_relative_flex import (
     warm_inkling2_relative_flex_kernels,
 )
 from halo.models.attention.selection import _TOOLKIT_ATTENTION_REGISTRARS, resolve_attn_implementation
+from halo.models.families import inkling2 as inkling2_family
 from halo.models.families.inkling2 import UPSTREAM_GET_RELATIVE_DISTANCE, apply_inkling2_patches
 from halo.models.introspection.loops import layer_passes
 from halo.models.moe.family_specs import MOE_FAMILY_SPECS, find_moe_family_spec
@@ -220,8 +222,64 @@ def test_triton_attention_schedule_caches_and_guard_rejects_cpu(monkeypatch):
     b = torch.zeros(1, 4, 8, 8)
     s = torch.zeros(1, 4, 8, 1)
     assert not supports_fused_inkling2_attention(q, k, k, b, s)
+    g = torch.zeros(1, 8, 4, 16)
+    assert not supports_fused_inkling2_attention(q, k, k, b, s, output_gate=g)
+    r = torch.zeros(1, 4, 8, 4)
+    p = torch.zeros(4, 8)
+    assert not supports_factorized_inkling2_attention(q, k, k, r, p, s, output_gate=g)
     monkeypatch.setenv("HALO_INKLING2_TRITON_ATTN", "0")
     assert not supports_fused_inkling2_attention(q, k, k, b, s)
+
+
+def test_output_gate_attention_guard_and_cpu_flex_parity():
+    model = _model()
+    attn = model.model.layers[0].self_attn
+    x = torch.zeros(1, 8, model.config.hidden_size)
+    assert not inkling2_family._supports_fused_attention_gate(attn, x, cache=None)
+    # Direct output_gate on inkling2_relative_flex_attention matches ungated * sigmoid(gate) on CPU FlexAttention.
+    gen = torch.Generator().manual_seed(7)
+    q = torch.randn(1, 4, 16, 16, generator=gen, requires_grad=True)
+    k = torch.randn(1, 2, 16, 16, generator=gen, requires_grad=True)
+    v = torch.randn(1, 2, 16, 16, generator=gen, requires_grad=True)
+    bias = torch.randn(1, 4, 16, 8, generator=gen, requires_grad=True)
+    sinks = torch.randn(1, 4, 16, 1, generator=gen, requires_grad=True)
+    gate = torch.randn(1, 16, 4, 16, generator=gen, requires_grad=True)
+    dy = torch.randn(1, 16, 4, 16, generator=gen)
+    pos = torch.arange(16).unsqueeze(0)
+    with kernel_on_cpu():
+        out_fused, _ = kernel.inkling2_relative_flex_attention(
+            attn,
+            q,
+            k,
+            v,
+            None,
+            scaling=0.25,
+            sliding_window=8,
+            position_bias=bias,
+            sinks=sinks,
+            position_ids=pos,
+            output_gate=gate,
+        )
+        out_fused.backward(dy)
+        fused_grads = (
+            q.grad.clone(),
+            k.grad.clone(),
+            v.grad.clone(),
+            bias.grad.clone(),
+            sinks.grad.clone(),
+            gate.grad.clone(),
+        )
+        for t in (q, k, v, bias, sinks, gate):
+            t.grad = None
+        out_plain, _ = kernel.inkling2_relative_flex_attention(
+            attn, q, k, v, None, scaling=0.25, sliding_window=8, position_bias=bias, sinks=sinks, position_ids=pos
+        )
+        out_ref = (out_plain.float() * torch.sigmoid(gate.float())).to(out_plain.dtype)
+        out_ref.backward(dy)
+        ref_grads = (q.grad, k.grad, v.grad, bias.grad, sinks.grad, gate.grad)
+    torch.testing.assert_close(out_fused, out_ref, rtol=1e-5, atol=1e-5)
+    for got, ref in zip(fused_grads, ref_grads, strict=True):
+        torch.testing.assert_close(got, ref, rtol=1e-5, atol=1e-5)
 
 
 def test_a_padded_batch_matches_eager():

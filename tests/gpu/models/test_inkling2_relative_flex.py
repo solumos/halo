@@ -760,6 +760,246 @@ def check_triton_attention_edge_cases_and_speed() -> None:
     )
 
 
+def check_fused_output_gate_attention() -> None:
+    """Fused Triton attention output-gate epilogue (dense + factorized): exact fwd/bwd parity across extreme gates,
+    all-masked queries, odd head_dim, L=0, partial requires_grad, mixed gate dtype, and end-to-end hook fallback."""
+    gen = torch.Generator(device=DEV).manual_seed(91)
+    layer = _model().model.layers[0].self_attn
+    orig_budget = inkling2_attention._FACTORIZED_BIAS_BUDGET_BYTES
+
+    # 1. Dense + multi-chunk factorized parity in fp32 and bf16 (incl. extreme gates, all-masked query, odd head_dim).
+    for dtype, dim, length, kv_heads, factorized_mode, extreme in (
+        (torch.float32, 77, 137, 2, False, True),
+        (torch.bfloat16, 128, 263, 2, False, True),
+        (torch.float32, 128, 193, 3, True, False),
+        (torch.bfloat16, 128, 257, 3, True, True),
+    ):
+        heads, d_rel, ext = kv_heads * 2, 16, 64
+        layer.num_key_value_groups = 2
+        q0 = torch.randn((2, length, heads, dim), device=DEV, dtype=dtype, generator=gen)
+        k0 = torch.randn((2, length, kv_heads, dim), device=DEV, dtype=dtype, generator=gen)
+        v0 = torch.randn((2, length, kv_heads, dim), device=DEV, dtype=dtype, generator=gen)
+        r0 = torch.randn((2, heads, length, d_rel), device=DEV, dtype=dtype, generator=gen)
+        p0 = torch.randn((d_rel, ext), device=DEV, dtype=dtype, generator=gen) * 0.25
+        s0 = torch.randn((2, heads, length, 1), device=DEV, dtype=dtype, generator=gen)
+        g0 = torch.randn((2, length, heads, dim), device=DEV, dtype=dtype, generator=gen) * (3.0 if extreme else 1.0)
+        if extreme:
+            g0[0, 0] = -100.0
+            g0[0, 1] = -20.0
+            g0[0, 2] = 0.0
+            g0[0, 3] = 20.0
+            g0[0, 4] = 100.0
+        dy0 = torch.randn((2, length, heads, dim), device=DEV, dtype=dtype, generator=gen)
+        mask0 = torch.ones((2, length), device=DEV, dtype=torch.long)
+        mask0[1, :23] = 0  # triggers all-masked early queries in batch row 1
+        pos0 = torch.arange(length, device=DEV).unsqueeze(0).expand(2, -1).contiguous()
+
+        q_r = q0.transpose(1, 2).detach().requires_grad_(True)
+        k_r = k0.transpose(1, 2).detach().requires_grad_(True)
+        v_r = v0.transpose(1, 2).detach().requires_grad_(True)
+        r_r = r0.detach().requires_grad_(True)
+        p_r = p0.detach().requires_grad_(True)
+        s_r = s0.detach().requires_grad_(True)
+        g_r = g0.detach().requires_grad_(True)
+        out_plain, _ = inkling2_relative_flex_attention(
+            layer,
+            q_r,
+            k_r,
+            v_r,
+            mask0,
+            scaling=dim**-0.5,
+            sliding_window=64,
+            position_bias=r_r @ p_r,
+            sinks=s_r,
+            position_ids=pos0,
+        )
+        out_r = (out_plain.float() * torch.sigmoid(g_r.float())).to(dtype)
+        out_r.backward(dy0)
+
+        q_f = q0.transpose(1, 2).detach().requires_grad_(True)
+        k_f = k0.transpose(1, 2).detach().requires_grad_(True)
+        v_f = v0.transpose(1, 2).detach().requires_grad_(True)
+        r_f = r0.detach().requires_grad_(True)
+        p_f = p0.detach().requires_grad_(True)
+        s_f = s0.detach().requires_grad_(True)
+        g_f = g0.detach().requires_grad_(True)
+        bias_arg = FactorizedRelativeBias(r_f, p_f) if factorized_mode else (r_f @ p_f)
+        if factorized_mode:
+            inkling2_attention._FACTORIZED_BIAS_BUDGET_BYTES = 1
+        try:
+            out_f, _ = inkling2_relative_flex_attention(
+                layer,
+                q_f,
+                k_f,
+                v_f,
+                mask0,
+                scaling=dim**-0.5,
+                sliding_window=64,
+                position_bias=bias_arg,
+                sinks=s_f,
+                position_ids=pos0,
+                output_gate=g_f,
+            )
+            out_f.backward(dy0)
+        finally:
+            inkling2_attention._FACTORIZED_BIAS_BUDGET_BYTES = orig_budget
+
+        tol = 2e-4 if dtype == torch.float32 else 2.5e-2
+        torch.testing.assert_close(out_f, out_r, rtol=tol, atol=tol)
+        for name, got, ref in (
+            ("q", q_f.grad, q_r.grad),
+            ("k", k_f.grad, k_r.grad),
+            ("v", v_f.grad, v_r.grad),
+            ("rel", r_f.grad, r_r.grad),
+            ("proj", p_f.grad, p_r.grad),
+            ("sinks", s_f.grad, s_r.grad),
+            ("gate", g_f.grad, g_r.grad),
+        ):
+            torch.testing.assert_close(
+                got, ref, rtol=tol, atol=tol, msg=f"gated ({dtype}, fac={factorized_mode}) {name}"
+            )
+
+    # 2. Partial requires_grad combos (gate_only, sinks_only, frozen_gate + trainable QKV, mixed gate dtype, L=0).
+    for factorized_mode in (False, True):
+        for qkv_grad, sink_grad, gate_grad, gate_dtype in (
+            (False, False, True, torch.float32),
+            (False, True, False, torch.float32),
+            (True, False, False, torch.bfloat16),
+            (True, True, True, torch.float32),
+        ):
+            q = torch.randn((1, 4, 64, 64), device=DEV, dtype=torch.bfloat16, generator=gen, requires_grad=qkv_grad)
+            k = torch.randn((1, 2, 64, 64), device=DEV, dtype=torch.bfloat16, generator=gen, requires_grad=qkv_grad)
+            v = torch.randn((1, 2, 64, 64), device=DEV, dtype=torch.bfloat16, generator=gen, requires_grad=qkv_grad)
+            r = torch.randn((1, 4, 64, 16), device=DEV, dtype=torch.bfloat16, generator=gen, requires_grad=qkv_grad)
+            p = torch.randn((16, 32), device=DEV, dtype=torch.bfloat16, generator=gen, requires_grad=False)
+            s = torch.randn((1, 4, 64, 1), device=DEV, dtype=torch.bfloat16, generator=gen, requires_grad=sink_grad)
+            g = torch.randn((1, 64, 4, 64), device=DEV, dtype=gate_dtype, generator=gen, requires_grad=gate_grad)
+            pos = torch.arange(64, device=DEV).unsqueeze(0)
+            bias_arg = FactorizedRelativeBias(r, p) if factorized_mode else (r @ p)
+            if factorized_mode:
+                inkling2_attention._FACTORIZED_BIAS_BUDGET_BYTES = 1
+            try:
+                out, _ = inkling2_relative_flex_attention(
+                    layer,
+                    q,
+                    k,
+                    v,
+                    None,
+                    scaling=0.125,
+                    sliding_window=32,
+                    position_bias=bias_arg,
+                    sinks=s,
+                    position_ids=pos,
+                    output_gate=g,
+                )
+                out.float().sum().backward()
+            finally:
+                inkling2_attention._FACTORIZED_BIAS_BUDGET_BYTES = orig_budget
+            assert (q.grad is not None) == qkv_grad
+            assert (s.grad is not None) == sink_grad
+            assert (g.grad is not None) == gate_grad
+            if gate_grad:
+                assert g.grad.dtype == gate_dtype
+
+    # L=0 empty sequence with output_gate must not crash or fail gradient shape.
+    q0 = torch.empty((1, 4, 0, 64), device=DEV, dtype=torch.bfloat16, requires_grad=True)
+    k0 = torch.empty((1, 2, 0, 64), device=DEV, dtype=torch.bfloat16, requires_grad=True)
+    v0 = torch.empty((1, 2, 0, 64), device=DEV, dtype=torch.bfloat16, requires_grad=True)
+    b0 = torch.empty((1, 4, 0, 32), device=DEV, dtype=torch.bfloat16, requires_grad=True)
+    s0 = torch.empty((1, 4, 0, 1), device=DEV, dtype=torch.bfloat16, requires_grad=True)
+    g0 = torch.empty((1, 0, 4, 64), device=DEV, dtype=torch.bfloat16, requires_grad=True)
+    out0, _ = inkling2_relative_flex_attention(
+        layer,
+        q0,
+        k0,
+        v0,
+        None,
+        scaling=0.125,
+        position_bias=b0,
+        sinks=s0,
+        position_ids=torch.empty((1, 0), device=DEV, dtype=torch.long),
+        output_gate=g0,
+    )
+    out0.sum().backward()
+    assert g0.grad is not None and g0.grad.shape == g0.shape
+
+    # 3. End-to-end hook fallback on o_proj: registering a forward hook must run the hook and match fused output.
+    model = _model("inkling2_text").to(torch.bfloat16)
+    _use(model, INKLING2_RELATIVE_FLEX)
+    ids = torch.randint(3, model.config.vocab_size, (1, 48), device=DEV, generator=gen)
+    logits_fused, grads_fused = _forward_backward(model, ids)
+    hook_hits = 0
+
+    def _spy(_mod, _inp, _out):
+        nonlocal hook_hits
+        hook_hits += 1
+
+    handles = [layer_i.self_attn.o_proj.register_forward_hook(_spy) for layer_i in model.model.layers]
+    try:
+        logits_hooked, grads_hooked = _forward_backward(model, ids)
+    finally:
+        for h in handles:
+            h.remove()
+    assert hook_hits == len(model.model.layers)
+    torch.testing.assert_close(logits_fused, logits_hooked, rtol=1e-2, atol=1e-2)
+    name, gap = _max_gap(grads_fused, grads_hooked)
+    assert gap < 2e-2, f"o_proj hook fallback grad mismatch on {name}: {gap:.2e}"
+
+    # 4. H200 speed + VRAM delta at Inkling-2-Small L=8192 W=1024 (fused epilogue vs unfused attn + sigmoid_gate_mul).
+    layer.num_key_value_groups = 6
+    seq_g = 8192
+    q_g = torch.randn((1, seq_g, 48, 128), device=DEV, dtype=torch.bfloat16).transpose(1, 2).requires_grad_(True)
+    k_g = torch.randn((1, seq_g, 8, 128), device=DEV, dtype=torch.bfloat16).transpose(1, 2).requires_grad_(True)
+    v_g = torch.randn((1, seq_g, 8, 128), device=DEV, dtype=torch.bfloat16).transpose(1, 2).requires_grad_(True)
+    r_g = torch.randn((1, 48, seq_g, 16), device=DEV, dtype=torch.bfloat16, requires_grad=True)
+    p_g = torch.randn((16, 1024), device=DEV, dtype=torch.bfloat16)
+    s_g = torch.randn((1, 48, seq_g, 1), device=DEV, dtype=torch.bfloat16)
+    g_g = torch.randn((1, seq_g, 48, 128), device=DEV, dtype=torch.bfloat16, requires_grad=True)
+    pos_g = torch.arange(seq_g, device=DEV).unsqueeze(0)
+    dy_g = torch.randn((1, seq_g, 48, 128), device=DEV, dtype=torch.bfloat16)
+
+    def run_unfused():
+        out, _ = inkling2_relative_flex_attention(
+            layer,
+            q_g,
+            k_g,
+            v_g,
+            None,
+            scaling=128**-0.5,
+            sliding_window=1024,
+            position_bias=FactorizedRelativeBias(r_g, p_g),
+            sinks=s_g,
+            position_ids=pos_g,
+        )
+        gated = fused_sigmoid_gate_mul(out, g_g)
+        gated.backward(dy_g)
+        q_g.grad = k_g.grad = v_g.grad = r_g.grad = g_g.grad = None
+
+    def run_fused():
+        out, _ = inkling2_relative_flex_attention(
+            layer,
+            q_g,
+            k_g,
+            v_g,
+            None,
+            scaling=128**-0.5,
+            sliding_window=1024,
+            position_bias=FactorizedRelativeBias(r_g, p_g),
+            sinks=s_g,
+            position_ids=pos_g,
+            output_gate=g_g,
+        )
+        out.backward(dy_g)
+        q_g.grad = k_g.grad = v_g.grad = r_g.grad = g_g.grad = None
+
+    t_unfused, mem_unfused = _time_and_peak(run_unfused)
+    t_fused, mem_fused = _time_and_peak(run_fused)
+    log(
+        f"  [Small L={seq_g} W=1024 output_gate] fused {t_fused:.2f} ms ({mem_fused:.2f} GiB) vs "
+        f"unfused {t_unfused:.2f} ms ({mem_unfused:.2f} GiB) -> {t_unfused / t_fused:.2f}x"
+    )
+
+
 @gpu_test_main(exact_world_size=1, prefix="inkling2_relative_flex", partial_state=False)
 def run(ctx) -> dict:
     apply_inkling2_patches()
@@ -776,6 +1016,7 @@ def run(ctx) -> dict:
     record_check(checks, "bf16_against_fp64", check_bf16_against_fp64)
     record_check(checks, "fused_glu_and_norms", check_fused_glu_and_norms)
     record_check(checks, "triton_attention_edge_cases_and_speed", check_triton_attention_edge_cases_and_speed)
+    record_check(checks, "fused_output_gate_attention", check_fused_output_gate_attention)
     return {"checks": checks}
 
 

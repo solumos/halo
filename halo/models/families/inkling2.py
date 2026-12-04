@@ -13,6 +13,7 @@ import torch.nn.functional as F
 import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
 import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop_modeling
 from torch.autograd.function import once_differentiable
+from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
 from halo.kernels.inkling2_attention import (
     FactorizedRelativeBias,
@@ -45,7 +46,7 @@ from halo.kernels.inkling2_residual import (
 )
 from halo.kernels.lowp.frozen_bank import clear_prefetched_frozen_bank, prefetch_frozen_bank
 from halo.kernels.rms_norm import fused_rms_norm, supports_fused_rms_norm
-from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX
+from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX, inkling2_relative_flex_attention
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.introspection.param_roles import FP32_INTERLAYER_RESIDUAL_ATTR
 from halo.models.segment_markers import positions_restart
@@ -955,6 +956,170 @@ def _kv_projection_forward(upstream):
     return forward
 
 
+def _supports_fused_attention_gate(attn_mod: nn.Module, hidden_states: torch.Tensor, cache) -> bool:
+    if (
+        cache is not None
+        or not hidden_states.is_cuda
+        or hidden_states.dtype == torch.float16
+        or not uses_fused_inkling2_attention()
+        or (attn_mod.training and attn_mod.attention_dropout)
+        or attn_mod.config._attn_implementation != INKLING2_RELATIVE_FLEX
+    ):
+        return False
+    if (
+        ALL_ATTENTION_FUNCTIONS.get_interface(attn_mod.config._attn_implementation, None)
+        is not inkling2_relative_flex_attention
+    ):
+        return False
+    o_proj = attn_mod.o_proj
+    return (
+        type(o_proj)
+        in (inkling2_modeling.Inkling2GatedOutputProjection, inkling2_loop_modeling.Inkling2LoopGatedOutputProjection)
+        and "forward" not in o_proj.__dict__
+        and not _has_module_hooks(o_proj)
+    )
+
+
+def _run_fused_gated_attention(
+    attn_mod: nn.Module,
+    hidden_states: torch.Tensor,
+    key_hidden_states: torch.Tensor,
+    value_hidden_states: torch.Tensor,
+    attention_mask: torch.Tensor | None,
+    relative_distance: torch.Tensor,
+    conv_mask: torch.Tensor | None,
+    cache_offset: int,
+    kwargs: dict,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Fuse ``o_proj.gate_proj`` sigmoid gating into the Triton attention epilogue so ungated ``attn_output`` is never
+    materialized or saved across the MLP peak."""
+    input_shape = hidden_states.shape[:-1]
+    query_states = attn_mod.q_proj(hidden_states, kwargs["position_ids"])
+    key_states = attn_mod.k_proj(
+        key_hidden_states, cache=None, conv_mask=conv_mask, cache_offset=cache_offset, **kwargs
+    )
+    value_states = attn_mod.v_proj(
+        value_hidden_states, cache=None, conv_mask=conv_mask, cache_offset=cache_offset, **kwargs
+    )
+    position_bias = attn_mod.relative_position_bias(hidden_states, relative_distance, kwargs["position_ids"])
+    sinks = attn_mod.sink_proj(hidden_states).transpose(1, 2).unsqueeze(-1)
+    gate_logits = _apply_maybe_fused_lora_linear(attn_mod.o_proj.gate_proj, hidden_states)
+    heads, head_dim = query_states.shape[1], query_states.shape[3]
+    fused_gate = gate_logits.shape == (*input_shape, heads * head_dim) and gate_logits.device == query_states.device
+    output_gate = gate_logits.reshape(*input_shape, heads, head_dim) if fused_gate else None
+    attn_output, attn_weights = inkling2_relative_flex_attention(
+        attn_mod,
+        query_states,
+        key_states,
+        value_states,
+        attention_mask,
+        dropout=0.0,
+        scaling=attn_mod.scaling,
+        sliding_window=attn_mod.sliding_window,
+        position_bias=position_bias,
+        sinks=sinks,
+        output_gate=output_gate,
+        **kwargs,
+    )
+    attn_output = attn_output.reshape(*input_shape, -1)
+    if not attn_output.is_contiguous():
+        attn_output = attn_output.contiguous()
+    if not fused_gate:
+        if supports_fused_sigmoid_gate_mul(attn_output, gate_logits):
+            attn_output = fused_sigmoid_gate_mul(attn_output, gate_logits)
+        else:
+            attn_output = (attn_output.float() * torch.sigmoid(gate_logits.float())).to(attn_output.dtype)
+    return _apply_maybe_fused_lora_linear(attn_mod.o_proj.linear, attn_output), attn_weights
+
+
+def _sliding_attention_forward(upstream):
+    """Fuses ``o_proj`` sigmoid gating into Triton attention on uncached CUDA forwards; delegates all else upstream."""
+
+    @takes_legacy_cache_names
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        attention_mask: torch.Tensor | None,
+        relative_distance: torch.Tensor,
+        conv_mask: torch.Tensor | None = None,
+        cache=None,
+        key_hidden_states: torch.Tensor | None = None,
+        value_hidden_states: torch.Tensor | None = None,
+        cache_offset: int = 0,
+        **kwargs,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        if _supports_fused_attention_gate(self, hidden_states, cache):
+            return _run_fused_gated_attention(
+                self,
+                hidden_states,
+                hidden_states if key_hidden_states is None else key_hidden_states,
+                hidden_states if value_hidden_states is None else value_hidden_states,
+                attention_mask,
+                relative_distance,
+                conv_mask,
+                cache_offset,
+                kwargs,
+            )
+        return upstream(
+            self,
+            hidden_states,
+            attention_mask,
+            relative_distance,
+            conv_mask=conv_mask,
+            cache=cache,
+            key_hidden_states=key_hidden_states,
+            value_hidden_states=value_hidden_states,
+            cache_offset=cache_offset,
+            **kwargs,
+        )
+
+    return forward
+
+
+def _full_attention_forward(upstream):
+    """Fuses ``o_proj`` sigmoid gating into Triton attention on uncached CUDA forwards; delegates all else upstream."""
+
+    @takes_legacy_cache_names
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        key_hidden_states: torch.Tensor,
+        value_hidden_states: torch.Tensor,
+        attention_mask: torch.Tensor | None,
+        relative_distance: torch.Tensor,
+        conv_mask: torch.Tensor | None = None,
+        cache=None,
+        cache_offset: int = 0,
+        **kwargs,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        if _supports_fused_attention_gate(self, hidden_states, cache):
+            return _run_fused_gated_attention(
+                self,
+                hidden_states,
+                key_hidden_states,
+                value_hidden_states,
+                attention_mask,
+                relative_distance,
+                conv_mask,
+                cache_offset,
+                kwargs,
+            )
+        return upstream(
+            self,
+            hidden_states,
+            key_hidden_states,
+            value_hidden_states,
+            attention_mask,
+            relative_distance,
+            conv_mask=conv_mask,
+            cache=cache,
+            cache_offset=cache_offset,
+            **kwargs,
+        )
+
+    return forward
+
+
 def _gated_output_projection_forward(upstream):
     """Fuses the fp32 sigmoid gate and routes plain frozen-base PEFT LoRA ``self.linear`` through
     :class:`_FusedFrozenBaseLoraLinear` while delegating all other paths to the modules directly."""
@@ -1044,6 +1209,8 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
         "softcapped_swiglu": cls("SoftcappedSwiGLU").forward,
         "query_projection": cls("QueryProjection").forward,
         "kv_projection": cls("KeyValueProjection").forward,
+        "sliding_attention": cls("SlidingAttention").forward,
+        "full_attention": cls("FullAttention").forward,
         "gated_output_projection": cls("GatedOutputProjection").forward,
         "unweighted_rms_norm": cls("UnweightedRMSNorm").forward,
         "l2_clip": cls("L2Clip").forward,
@@ -1078,6 +1245,38 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
         "_kv_projection_forward",
     )
     verify_upstream_parameters(
+        upstream["sliding_attention"],
+        (
+            "self",
+            "hidden_states",
+            "attention_mask",
+            "relative_distance",
+            "conv_mask",
+            "cache",
+            "key_hidden_states",
+            "value_hidden_states",
+            "cache_offset",
+            "kwargs",
+        ),
+        "_sliding_attention_forward",
+    )
+    verify_upstream_parameters(
+        upstream["full_attention"],
+        (
+            "self",
+            "hidden_states",
+            "key_hidden_states",
+            "value_hidden_states",
+            "attention_mask",
+            "relative_distance",
+            "conv_mask",
+            "cache",
+            "cache_offset",
+            "kwargs",
+        ),
+        "_full_attention_forward",
+    )
+    verify_upstream_parameters(
         upstream["gated_output_projection"],
         ("self", "attn_output", "hidden_states"),
         "_gated_output_projection_forward",
@@ -1105,6 +1304,8 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
     patch_layer_forward(cls("SoftcappedSwiGLU"), _SoftcappedSwiGLUForward(upstream["softcapped_swiglu"]))
     patch_layer_forward(cls("QueryProjection"), _query_projection_forward(upstream["query_projection"]))
     patch_layer_forward(cls("KeyValueProjection"), _kv_projection_forward(upstream["kv_projection"]))
+    patch_layer_forward(cls("SlidingAttention"), _sliding_attention_forward(upstream["sliding_attention"]))
+    patch_layer_forward(cls("FullAttention"), _full_attention_forward(upstream["full_attention"]))
     patch_layer_forward(
         cls("GatedOutputProjection"), _gated_output_projection_forward(upstream["gated_output_projection"])
     )

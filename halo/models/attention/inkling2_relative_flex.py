@@ -259,6 +259,7 @@ def inkling2_relative_flex_attention(
     position_bias: torch.Tensor | None = None,
     sinks: torch.Tensor | None = None,
     position_ids: torch.Tensor | None = None,
+    output_gate: torch.Tensor | None = None,
     **kwargs,
 ) -> tuple[torch.Tensor, None]:
     """``query`` ``[B, H, Q, D]``, ``key``/``value`` ``[B, KV, Q, D]``, ``position_bias`` the compact
@@ -273,15 +274,18 @@ def inkling2_relative_flex_attention(
     the eager attention. So does the composite's vision tower, whose config carries the same implementation name and
     whose attention passes neither a relative bias nor sinks."""
     if position_bias is None and sinks is None:
-        return inkling2_modeling.eager_attention_forward(
+        out, weights = inkling2_modeling.eager_attention_forward(
             module, query, key, value, attention_mask, scaling, dropout=dropout, **kwargs
         )
+        if output_gate is not None:
+            out = (out.float() * torch.sigmoid(output_gate.float())).to(out.dtype)
+        return out, weights
     batch, _, length, _ = query.shape
     factorized = isinstance(position_bias, FactorizedRelativeBias)
     if key.shape[2] != length:
         if factorized:
             position_bias = position_bias.relative_states @ position_bias.proj
-        return inkling2_modeling.eager_attention_forward(
+        out, weights = inkling2_modeling.eager_attention_forward(
             module,
             query,
             key,
@@ -292,6 +296,9 @@ def inkling2_relative_flex_attention(
             position_bias=position_bias,
             sinks=sinks,
         )
+        if output_gate is not None:
+            out = (out.float() * torch.sigmoid(output_gate.float())).to(out.dtype)
+        return out, weights
     if dropout:
         raise ValueError(f"{INKLING2_RELATIVE_FLEX} takes no attention dropout, got {dropout}.")
     if position_bias is None or sinks is None:
@@ -312,14 +319,26 @@ def inkling2_relative_flex_attention(
         if (
             position_ids.device == query.device
             and triton_mask_ok
-            and supports_factorized_inkling2_attention(query, key, value, relative_states, proj, sinks)
+            and supports_factorized_inkling2_attention(
+                query, key, value, relative_states, proj, sinks, output_gate=output_gate
+            )
         ):
             block_n = resolve_inkling2_attention_block_n(query.dtype, query.shape[3])
             first, valid, kv_q_end = _triton_attention_schedule(
                 position_ids, attention_mask, sliding_window, batch, length, block_n
             )
             return fused_inkling2_attention_factorized(
-                query, key, value, relative_states, proj, sinks, first, valid, kv_q_end, scaling
+                query,
+                key,
+                value,
+                relative_states,
+                proj,
+                sinks,
+                first,
+                valid,
+                kv_q_end,
+                scaling,
+                output_gate=output_gate,
             ), None
         position_bias = relative_states @ proj
 
@@ -333,13 +352,15 @@ def inkling2_relative_flex_attention(
     if (
         position_ids.device == query.device
         and triton_mask_ok
-        and supports_fused_inkling2_attention(query, key, value, position_bias, sinks)
+        and supports_fused_inkling2_attention(query, key, value, position_bias, sinks, output_gate=output_gate)
     ):
         block_n = resolve_inkling2_attention_block_n(query.dtype, query.shape[3])
         first, valid, kv_q_end = _triton_attention_schedule(
             position_ids, attention_mask, sliding_window, batch, length, block_n
         )
-        return fused_inkling2_attention(query, key, value, position_bias, sinks, first, valid, kv_q_end, scaling), None
+        return fused_inkling2_attention(
+            query, key, value, position_bias, sinks, first, valid, kv_q_end, scaling, output_gate=output_gate
+        ), None
 
     # On CUDA with batch > 1, pack all batch rows along the sequence axis so FlexAttention runs once with B=1 (reusing
     # the exact warmed graph and position_bias strides) instead of launching B sequential calls.
@@ -379,10 +400,14 @@ def inkling2_relative_flex_attention(
         lse = aux.lse[:, :, :total]
         sinks_p = sinks.transpose(0, 1).reshape(1, heads, total, 1)
         if supports_fused_sink_scale(out, lse, sinks_p):
-            return fused_sink_scale_transpose(out, lse, sinks_p).reshape(batch, length, heads, head_dim), None
-        sink_share = torch.sigmoid(lse - sinks_p.squeeze(-1).float())
-        out = (out.float() * sink_share.unsqueeze(-1)).to(query.dtype)
-        return out.transpose(1, 2).contiguous().reshape(batch, length, heads, head_dim), None
+            out = fused_sink_scale_transpose(out, lse, sinks_p).reshape(batch, length, heads, head_dim)
+        else:
+            sink_share = torch.sigmoid(lse - sinks_p.squeeze(-1).float())
+            out = (out.float() * sink_share.unsqueeze(-1)).to(query.dtype)
+            out = out.transpose(1, 2).contiguous().reshape(batch, length, heads, head_dim)
+        if output_gate is not None:
+            out = (out.float() * torch.sigmoid(output_gate.float())).to(out.dtype)
+        return out, None
 
     block_masks = _row_block_masks(position_ids, attention_mask, sliding_window, batch, length)
     padding = max(_MIN_ROW_LENGTH - length, 0)
@@ -422,11 +447,14 @@ def inkling2_relative_flex_attention(
     out = outputs[0][:, :, :length] if batch == 1 else torch.cat(outputs)[:, :, :length]
     lse = normalizers[0][:, :, :length] if batch == 1 else torch.cat(normalizers)[:, :, :length]
     if supports_fused_sink_scale(out, lse, sinks):
-        return fused_sink_scale_transpose(out, lse, sinks), None
-    # A query with no key in reach has lse -inf, so a zero share: it attends to the sink alone, as on the eager path.
-    sink_share = torch.sigmoid(lse - sinks.squeeze(-1).float())
-    out = (out.float() * sink_share.unsqueeze(-1)).to(query.dtype)
-    return out.transpose(1, 2).contiguous(), None
+        out = fused_sink_scale_transpose(out, lse, sinks)
+    else:
+        # A query with no key in reach has lse -inf, so a zero share: it attends to the sink alone, as on the eager path.
+        sink_share = torch.sigmoid(lse - sinks.squeeze(-1).float())
+        out = (out.float() * sink_share.unsqueeze(-1)).to(query.dtype).transpose(1, 2).contiguous()
+    if output_gate is not None:
+        out = (out.float() * torch.sigmoid(output_gate.float())).to(out.dtype)
+    return out, None
 
 
 def register_inkling2_relative_flex() -> str:
