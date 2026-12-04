@@ -56,7 +56,8 @@ d_nope, d_rope, d_v = 16, 16, 24
 beta, orig_max_pe = 0.1, 8
 for interleave in (True, False):
     for dtype, atol, rtol in ((torch.float32, 1e-5, 1e-5), (torch.bfloat16, 2e-2, 2e-2)):
-        bsz, seq, heads = 2, 19, 6
+        # heads=10 spans multiple HEAD_TILE=8 iterations plus a partial tail tile.
+        bsz, seq, heads = 2, 11, 10
         q0 = torch.randn(bsz, seq, heads, d_nope + d_rope, dtype=dtype)
         kv0 = torch.randn(bsz, seq, heads, d_nope + d_v, dtype=dtype)
         # Non-contiguous slice mirroring `torch.split(compressed_kv, ...)` in Mistral4Attention.
@@ -132,6 +133,30 @@ for interleave in (True, False):
             findings.append(f"qkv kv_b bwd mismatch interleave={{interleave}} dtype={{dtype}}")
         if not torch.allclose(c3.grad[..., 32:], ce.grad[..., 32:], atol=atol, rtol=rtol):
             findings.append(f"qkv k_rot bwd mismatch interleave={{interleave}} dtype={{dtype}}")
+
+        # Partial-grad backward (q only) exercises the fallback branch without materializing unused KV grads.
+        q_only = q0.clone().requires_grad_(True)
+        kv_only = kv0.clone().requires_grad_(True)
+        c_only = compressed.clone().requires_grad_(True)
+        qo_out, _, _ = mla_qkv_rope_scale_expand(
+            q_only,
+            kv_only,
+            c_only[..., 32:],
+            cos,
+            sin,
+            pos,
+            d_nope=d_nope,
+            d_rope=d_rope,
+            d_v=d_v,
+            beta=beta,
+            orig_max_pe=orig_max_pe,
+            interleave=interleave,
+        )
+        qo_out.backward(dy)
+        if not torch.allclose(q_only.grad, qe.grad, atol=atol, rtol=rtol):
+            findings.append(f"qkv partial-q bwd mismatch interleave={{interleave}} dtype={{dtype}}")
+        if kv_only.grad is not None or c_only.grad is not None:
+            findings.append(f"qkv partial-q populated unused KV grads interleave={{interleave}} dtype={{dtype}}")
 
 print({_MARKER!r} + "|".join(findings))
 """

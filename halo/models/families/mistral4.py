@@ -54,6 +54,7 @@ def _unfusable_reason(
     position_embeddings: tuple[torch.Tensor, torch.Tensor],
     position_ids: torch.Tensor | None,
     cache,
+    scale_params: tuple[float, int] | None,
 ) -> str | None:
     if not hidden_states.is_cuda or hidden_states.numel() == 0 or cache is not None:
         return _EXPECTED_FALLBACK
@@ -62,7 +63,7 @@ def _unfusable_reason(
     cos, sin = position_embeddings
     if not (cos.is_cuda and sin.is_cuda and position_ids.is_cuda):
         return _EXPECTED_FALLBACK
-    if _scale_params(module) is None:
+    if scale_params is None:
         return "rope_parameters without llama_4_scaling_beta or positive original_max_position_embeddings"
     if (
         module.qk_rope_head_dim <= 0
@@ -107,7 +108,8 @@ def _build_forward(original):
             return original(
                 self, hidden_states, position_embeddings, attention_mask, position_ids, cache=cache, **kwargs
             )
-        reason = _unfusable_reason(self, hidden_states, position_embeddings, position_ids, cache)
+        scale_params = _scale_params(self)
+        reason = _unfusable_reason(self, hidden_states, position_embeddings, position_ids, cache, scale_params)
         if reason is not None:
             _log_fallback(reason)
             return original(
@@ -128,7 +130,7 @@ def _build_forward(original):
         )
 
         cos, sin = position_embeddings
-        beta, orig_max_pe = _scale_params(self)
+        beta, orig_max_pe = scale_params
         interleave = bool(self.config.rope_interleave)
 
         # Emitted in contiguous BSHD in one launch; `.transpose(1, 2)` presents BHSD so flash recovers BSHD zero-copy.
