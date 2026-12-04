@@ -227,5 +227,43 @@ def test_block_mask_ineligible_fallback_materializes_for_sdpa():
     assert seen_mask[0].shape == (2, 1, 200, 200)
 
 
+def test_flash_sliding_window_guards(monkeypatch):
+    q = torch.randn(1, 8, 64, 256, dtype=torch.bfloat16)
+    k = torch.randn(1, 4, 64, 256, dtype=torch.bfloat16)
+    v = torch.randn(1, 4, 64, 256, dtype=torch.bfloat16)
+
+    monkeypatch.delenv("HALO_SLIDING_FLASH_ATTN", raising=False)
+    assert sdpa_flex_sliding._flash_sliding_window(q, k, v, None, 128, True) == (True, None)
+    assert sdpa_flex_sliding._flash_sliding_window(q, k, v, None, None, True) == (False, None)
+    assert sdpa_flex_sliding._flash_sliding_window(q, k, v, None, 128, False) == (False, None)
+    q_wide = torch.randn(1, 8, 64, 512, dtype=torch.bfloat16)
+    k_wide = torch.randn(1, 2, 64, 512, dtype=torch.bfloat16)
+    assert sdpa_flex_sliding._flash_sliding_window(q_wide, k_wide, k_wide, None, 128, True) == (False, None)
+
+    monkeypatch.setenv("HALO_SLIDING_FLASH_ATTN", "0")
+    assert sdpa_flex_sliding._flash_sliding_window(q, k, v, None, 128, True) == (False, None)
+
+
+def test_strip_verified_padding_submask_preserves_sliding_causal():
+    pad = torch.ones((2, 128), dtype=torch.bool)
+    window = 32
+
+    def sliding_fn(b, h, q_idx, kv_idx):
+        return (kv_idx <= q_idx) & ((q_idx - kv_idx) < window)
+
+    def pad_fn(b, h, q_idx, kv_idx):
+        return pad[b, kv_idx]
+
+    def and_mask(b, h, q_idx, kv_idx):
+        return sliding_fn(b, h, q_idx, kv_idx) & pad_fn(b, h, q_idx, kv_idx)
+
+    stripped = sdpa_flex_sliding._strip_verified_padding_submask(and_mask, pad)
+    assert stripped is not None
+    zero = torch.tensor(0)
+    assert bool(stripped(zero, zero, torch.tensor(10), torch.tensor(10)))
+    assert not bool(stripped(zero, zero, torch.tensor(10), torch.tensor(11)))
+    assert not bool(stripped(zero, zero, torch.tensor(64), torch.tensor(0)))
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

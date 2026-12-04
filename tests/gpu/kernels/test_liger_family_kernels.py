@@ -21,7 +21,9 @@ from halo.distributed.expert_parallel.config import EPConfig
 from halo.distributed.expert_parallel.parallelize import apply_ep_layers
 from halo.kernels.fused_linear_ce import coarse_chunk_fused_linear_cross_entropy
 from halo.kernels.fused_rotary import fused_rotary_bshd_to_bhsd
+from halo.kernels.gemma4_norms import fused_residual_add_scale, triple_rmsnorm
 from halo.model_loading.liger.family_specs import LIGER_FAMILY_SPECS
+from halo.models.families.gemma4 import UPSTREAM_ROUTER_FORWARD, apply_gemma4_patches
 from tests.common.ep_reference import compare_grad, ep_layers
 from tests.common.harness import gpu_test_main, record_check
 from tests.common.liger_appliers import liger_applier
@@ -428,19 +430,25 @@ def _check_fused_head(model_type, tiny_config, device) -> None:
 
 def _check_coarse_flce(device) -> None:
     """Coarse-chunk FLCE CUDA kernel matches fp32-softcapped F.cross_entropy across single-chunk, multi-chunk,
-    softcapped and uncapped paths with prompt-masked targets and token accuracy."""
+    compacted (>2048 rows), non-unit upstream grad_loss, softcapped and uncapped paths with token accuracy."""
     torch.manual_seed(SEED)
-    n_rows, hidden_dim, vocab_size = 1500, 256, 8192
-    for softcap, chunk_rows in ((30.0, 2048), (30.0, 512), (None, 512)):
+    hidden_dim, vocab_size = 256, 8192
+    cases = (
+        (1500, 30.0, 2048, 1.0),
+        (1500, 30.0, 512, 1.0),
+        (1500, None, 512, 1.0),
+        (2600, 30.0, 3072, 0.25),
+    )
+    for n_rows, softcap, chunk_rows, grad_scale in cases:
         hidden = torch.randn(n_rows, hidden_dim, device=device, dtype=torch.bfloat16, requires_grad=True)
         weight = torch.randn(vocab_size, hidden_dim, device=device, dtype=torch.bfloat16, requires_grad=True)
         targets = torch.randint(0, vocab_size, (n_rows,), device=device)
-        targets[:700] = -100
+        targets[: n_rows // 2] = -100
 
         loss_fused, acc_fused = coarse_chunk_fused_linear_cross_entropy(
             hidden, weight, shift_labels=targets, softcap=softcap, chunk_rows=chunk_rows, return_token_accuracy=True
         )
-        loss_fused.backward()
+        (loss_fused * grad_scale).backward()
         dh_fused, dw_fused = hidden.grad.clone(), weight.grad.clone()
         hidden.grad = weight.grad = None
 
@@ -448,7 +456,7 @@ def _check_coarse_flce(device) -> None:
         if softcap is not None:
             logits = torch.tanh(logits.float() / softcap) * softcap
         loss_ref = F.cross_entropy(logits.float(), targets, ignore_index=-100)
-        loss_ref.backward()
+        (loss_ref * grad_scale).backward()
         dh_ref, dw_ref = hidden.grad.clone(), weight.grad.clone()
         valid = targets != -100
         acc_ref = (logits.float().argmax(-1)[valid] == targets[valid]).float().mean()
@@ -458,13 +466,77 @@ def _check_coarse_flce(device) -> None:
         dh_err = ((dh_fused.float() - dh_ref.float()).norm() / dh_ref.float().norm()).item()
         dw_err = ((dw_fused.float() - dw_ref.float()).norm() / dw_ref.float().norm()).item()
         log(
-            f"  coarse_flce(softcap={softcap}, chunk={chunk_rows}): "
+            f"  coarse_flce(n={n_rows}, softcap={softcap}, chunk={chunk_rows}, scale={grad_scale}): "
             f"loss_delta={loss_delta:.2e} acc_delta={acc_delta:.2e} dH_err={dh_err:.2e} dW_err={dw_err:.2e}"
         )
         assert loss_delta < LOSS_ATOL, f"coarse FLCE loss diverged by {loss_delta:.3e}"
         assert acc_delta < 1e-4, f"coarse FLCE token_accuracy diverged by {acc_delta:.3e}"
         assert dh_err < TOL_BF16, f"coarse FLCE dH rel err {dh_err:.3e} exceeds {TOL_BF16:.2e}"
         assert dw_err < TOL_BF16, f"coarse FLCE dW rel err {dw_err:.3e} exceeds {TOL_BF16:.2e}"
+
+
+def _check_gemma4_norms_and_router(device) -> None:
+    """Hybrid 0-ULP triple_rmsnorm, bit-exact fused_residual_add_scale, and folded native F.rms_norm router."""
+    torch.manual_seed(SEED)
+    n_rows, hidden_dim, eps = 512, 2816, 1e-6
+    x = torch.randn(n_rows, hidden_dim, device=device, dtype=torch.bfloat16, requires_grad=True)
+    w1 = torch.randn(hidden_dim, device=device, dtype=torch.bfloat16, requires_grad=True)
+    w2 = torch.randn(hidden_dim, device=device, dtype=torch.bfloat16, requires_grad=True)
+    w3 = torch.randn(hidden_dim, device=device, dtype=torch.bfloat16, requires_grad=True)
+    dy1, dy2, dy3 = (torch.randn_like(x) for _ in range(3))
+
+    xr, w1r, w2r, w3r = (t.detach().clone().requires_grad_(True) for t in (x, w1, w2, w3))
+    r1 = F.rms_norm(xr, (hidden_dim,), w1r, eps)
+    r2 = F.rms_norm(xr, (hidden_dim,), w2r, eps)
+    r3 = F.rms_norm(xr, (hidden_dim,), w3r, eps)
+    (r1 * dy1 + r2 * dy2 + r3 * dy3).sum().backward()
+
+    y1, y2, y3 = triple_rmsnorm(x, w1, w2, w3, eps)
+    (y1 * dy1 + y2 * dy2 + y3 * dy3).sum().backward()
+
+    assert torch.equal(y1, r1), "triple_rmsnorm branch 1 diverged from ATen F.rms_norm"
+    for name, got, want in (("y2", y2, r2), ("y3", y3, r3)):
+        rel = ((got.float() - want.float()).norm() / want.float().norm()).item()
+        assert rel < 1e-4, f"triple_rmsnorm {name} rel err {rel:.3e} exceeds 1e-4"
+    for name, got, want in (
+        ("dx", x.grad, xr.grad),
+        ("dw1", w1.grad, w1r.grad),
+        ("dw2", w2.grad, w2r.grad),
+        ("dw3", w3.grad, w3r.grad),
+    ):
+        rel = ((got.float() - want.float()).norm() / want.float().norm()).item()
+        assert rel < TOL_BF16, f"triple_rmsnorm {name} rel err {rel:.3e} exceeds {TOL_BF16:.2e}"
+
+    a = torch.randn(n_rows, hidden_dim, device=device, dtype=torch.bfloat16, requires_grad=True)
+    b = torch.randn(n_rows, hidden_dim, device=device, dtype=torch.bfloat16, requires_grad=True)
+    ar, br = a.detach().clone().requires_grad_(True), b.detach().clone().requires_grad_(True)
+    scale = torch.tensor([0.75], device=device, dtype=torch.bfloat16)
+    g = torch.randn_like(a)
+    out_r = (ar + br) * scale
+    out_r.backward(g)
+    out_f = fused_residual_add_scale(a, b, scale)
+    out_f.backward(g)
+    assert torch.equal(out_f, out_r), "fused_residual_add_scale forward not bit-exact"
+    assert torch.equal(a.grad, ar.grad), "fused_residual_add_scale da not bit-exact"
+    assert torch.equal(b.grad, br.grad), "fused_residual_add_scale db not bit-exact"
+
+    apply_gemma4_patches()
+    cfg = modeling_gemma4.Gemma4TextConfig(
+        hidden_size=256, num_experts=16, top_k_experts=4, enable_moe_block=True, rms_norm_eps=1e-6
+    )
+    router = modeling_gemma4.Gemma4TextRouter(cfg).to(device=device, dtype=torch.bfloat16)
+    rx = torch.randn(128, 256, device=device, dtype=torch.bfloat16, requires_grad=True)
+    rx_ref = rx.detach().clone().requires_grad_(True)
+    probs_r, w_r, idx_r = UPSTREAM_ROUTER_FORWARD(router, rx_ref)
+    gw = torch.randn_like(w_r)
+    w_r.backward(gw)
+    ref_dx = rx_ref.grad.clone()
+    router.zero_grad(set_to_none=True)
+    probs_f, w_f, idx_f = router(rx)
+    w_f.backward(gw)
+    assert cos_sim(probs_f.float(), probs_r.float(), label="gemma4_router_probs") > 0.9999
+    assert cos_sim(rx.grad.float(), ref_dx.float(), label="gemma4_router_dx") > 0.999
+    log("  gemma4_norms_and_router: triple_rmsnorm + residual_add_scale 0-ULP fwd + router parity OK")
 
 
 def _check_fused_rotary(device) -> None:
@@ -504,6 +576,9 @@ def run(ctx) -> dict:
 
     log("\n--- bit-exact fused rotary ---")
     record_check(checks, "fused_rotary", lambda: _check_fused_rotary(ctx.device))
+
+    log("\n--- Gemma 4 triple-RMSNorm, residual-add-scale & router ---")
+    record_check(checks, "gemma4_norms_and_router", lambda: _check_gemma4_norms_and_router(ctx.device))
 
     log("\n--- fused head (whole model) ---")
     for model_type, tiny_config in FUSED_HEAD_FAMILIES.items():

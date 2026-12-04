@@ -12,7 +12,9 @@ from halo.kernels.gemma4_norms import (
     supports_triple_rmsnorm,
 )
 from halo.models.families.gemma4 import (
+    UPSTREAM_DECODER_LAYER_FORWARD,
     UPSTREAM_ROUTER_FORWARD,
+    _can_fuse_triple_rmsnorm,
     apply_gemma4_patches,
     fused_gemma4_router_enabled,
 )
@@ -64,3 +66,82 @@ def test_patched_gemma4_router_cpu_fallback_matches_upstream():
     assert torch.equal(idx, idx_ref)
     for got, want in zip((x.grad, router.scale.grad, router.per_expert_scale.grad), ref_grads, strict=True):
         torch.testing.assert_close(got, want, rtol=0.0, atol=0.0)
+
+
+@pytest.mark.cpu
+def test_triple_rmsnorm_guard_respects_module_hooks(monkeypatch):
+    cfg = modeling_gemma4.Gemma4TextConfig(
+        hidden_size=64,
+        intermediate_size=64,
+        moe_intermediate_size=32,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=16,
+        global_head_dim=32,
+        num_global_key_value_heads=1,
+        num_experts=8,
+        top_k_experts=2,
+        enable_moe_block=True,
+        rms_norm_eps=1e-6,
+        sliding_window=32,
+        layer_types=["sliding_attention", "full_attention"],
+    )
+    layer = modeling_gemma4.Gemma4TextDecoderLayer(cfg, layer_idx=0)
+    residual = torch.randn(2, 8, 64)
+    monkeypatch.setattr("halo.models.families.gemma4.supports_triple_rmsnorm", lambda *a: True)
+
+    can_fuse, w_router = _can_fuse_triple_rmsnorm(layer, residual)
+    assert can_fuse and w_router is not None
+
+    for target in (layer.pre_feedforward_layernorm, layer.router, layer.pre_feedforward_layernorm_2):
+        handle = target.register_forward_pre_hook(lambda m, inp: None)
+        try:
+            assert _can_fuse_triple_rmsnorm(layer, residual) == (False, None)
+        finally:
+            handle.remove()
+        handle = target.register_forward_hook(lambda m, inp, out: None)
+        try:
+            assert _can_fuse_triple_rmsnorm(layer, residual) == (False, None)
+        finally:
+            handle.remove()
+
+
+@pytest.mark.cpu
+def test_patched_gemma4_decoder_layer_cpu_fallback_matches_upstream():
+    apply_gemma4_patches()
+    cfg = modeling_gemma4.Gemma4TextConfig(
+        hidden_size=64,
+        intermediate_size=64,
+        moe_intermediate_size=32,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=16,
+        global_head_dim=32,
+        num_global_key_value_heads=1,
+        num_experts=8,
+        top_k_experts=2,
+        enable_moe_block=True,
+        rms_norm_eps=1e-6,
+        sliding_window=32,
+        layer_types=["sliding_attention", "full_attention"],
+    )
+    torch.manual_seed(1)
+    layer = modeling_gemma4.Gemma4TextDecoderLayer(cfg, layer_idx=0)
+    x = torch.randn(1, 8, 64, requires_grad=True)
+    x_ref = x.detach().clone().requires_grad_()
+    cos = torch.ones(1, 8, 16)
+    sin = torch.zeros(1, 8, 16)
+    grad = torch.randn(1, 8, 64)
+
+    ref_out = UPSTREAM_DECODER_LAYER_FORWARD(layer, x_ref, position_embeddings=(cos, sin), attention_mask=None)
+    ref_out.backward(grad)
+    ref_dx = x_ref.grad.clone()
+
+    layer.zero_grad(set_to_none=True)
+    got_out = layer(x, position_embeddings=(cos, sin), attention_mask=None)
+    got_out.backward(grad)
+
+    torch.testing.assert_close(got_out, ref_out, rtol=0.0, atol=0.0)
+    torch.testing.assert_close(x.grad, ref_dx, rtol=0.0, atol=0.0)

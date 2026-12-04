@@ -616,5 +616,37 @@ def test_step_routes_cuda_fp32_and_bf16_params_to_separate_fused_launches(monkey
     assert [p._version for p in all_params] == [v + 1 for v in versions]
 
 
+def test_fill_packed_tables_aligns_fp32_hparams_on_16_byte_boundary():
+    params = [nn.Parameter(torch.zeros(32, dtype=torch.bfloat16)) for _ in range(3)]
+    for p in params:
+        p.grad = torch.ones_like(p)
+    opt = AdamWBF16([(f"w{i}", p) for i, p in enumerate(params)], lr=1e-3)
+    opt.step()
+    updates = [
+        _fused_update(p, f"w{i}", opt.state[p], opt.param_groups[0]) for i, p in enumerate(params)
+    ]
+    host_buf = torch.empty((adamw_bf16._PACKED_INT64_ROWS * adamw_bf16._MAX_TENSORS_PER_LAUNCH + 1,), dtype=torch.int64)
+    used, hp_start, num_programs = adamw_bf16._fill_packed_tables(updates, host_buf)
+    assert (hp_start * 8) % 16 == 0
+    assert num_programs == 3
+    assert used.numel() == hp_start + (adamw_bf16._HPARAM_ROWS * len(updates) + 1) // 2
+
+
+def test_adamw_bf16_settle_step_positional_and_load_state_dict_resets_caches():
+    p = nn.Parameter(torch.ones(16, dtype=torch.bfloat16))
+    p.grad = torch.ones_like(p)
+    opt = AdamWBF16([("w", p)], lr=1e-2)
+    opt.step()
+    assert len(opt._initialized_state_params) == 1
+    opt.skip_next_step_if(torch.tensor(True))
+    opt.step()
+    opt.settle_step(True)
+    assert opt.state[p]["step"] == 1
+    sd = opt.state_dict()
+    opt.load_state_dict(sd)
+    assert len(opt._initialized_state_params) == 0
+    assert len(opt._param_cache) == 0
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

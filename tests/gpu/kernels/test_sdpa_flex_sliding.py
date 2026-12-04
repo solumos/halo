@@ -12,6 +12,7 @@ from torch.nn.attention import SDPBackend, sdpa_kernel
 from torch.nn.attention.flex_attention import flex_attention
 from transformers import Gemma4ForCausalLM, Gemma4TextConfig, GptOssConfig, MistralConfig, MistralForCausalLM
 
+from halo.kernels.tiled_gqa_causal_attention import fused_causal_softmax_to_dtype
 from halo.models.attention import sdpa_flex_sliding
 from halo.models.attention.backend_setup import patch_sdpa_for_wide_heads
 from halo.models.attention.sdpa_flex_sliding import (
@@ -832,6 +833,26 @@ def test_rows_past_46k_tokens_match_sdpa():
         torch.cuda.empty_cache()
 
 
+def test_fused_causal_softmax_to_dtype_matches_torch_softmax():
+    """Direct GPU parity of single-pass fused_causal_softmax_to_dtype fwd+bwd against fp32 torch.softmax."""
+    torch.manual_seed(0)
+    for seq, scale in ((256, 1.0), (1024, 0.5)):
+        scores = torch.randn(2, 4 * seq, seq, device="cuda", dtype=torch.float32, requires_grad=True)
+        scores_ref = scores.detach().clone().requires_grad_(True)
+        grad = torch.randn(2, 4 * seq, seq, device="cuda", dtype=torch.bfloat16)
+
+        probs = fused_causal_softmax_to_dtype(scores, seq, scale, torch.bfloat16)
+        probs.backward(grad)
+
+        allowed = torch.ones(seq, seq, dtype=torch.bool, device="cuda").tril()
+        s_ref = (scores_ref.view(2, 4, seq, seq) * scale).masked_fill(~allowed, float("-inf"))
+        p_ref = torch.softmax(s_ref, dim=-1).to(torch.bfloat16).view_as(scores_ref)
+        p_ref.backward(grad)
+
+        assert fro_rel_err(probs.float(), p_ref.float()) < 1e-3, f"seq={seq}: probs diverged"
+        assert fro_rel_err(scores.grad.float(), scores_ref.grad.float()) < 5e-3, f"seq={seq}: d_scores diverged"
+
+
 @gpu_test_main(exact_world_size=1, prefix="flex_sliding")
 def run(ctx) -> dict:
     checks: dict[str, bool] = {}
@@ -888,6 +909,11 @@ def run(ctx) -> dict:
         checks,
         "pure_causal_sliding_uses_native_flash_and_matches_sdpa",
         test_pure_causal_sliding_uses_native_flash_and_matches_sdpa,
+    )
+    record_check(
+        checks,
+        "fused_causal_softmax_to_dtype_matches_torch_softmax",
+        test_fused_causal_softmax_to_dtype_matches_torch_softmax,
     )
     record_check(
         checks, "a_warmed_gemma4_model_runs_without_compiling", test_a_warmed_gemma4_model_runs_without_compiling
