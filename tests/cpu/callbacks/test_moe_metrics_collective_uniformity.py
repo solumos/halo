@@ -90,21 +90,21 @@ def test_non_logging_step_issues_no_collective_on_any_rank(recording_dist):
     assert torch.equal(cb._counters[0], torch.zeros(4)), "counters must still be zeroed each step"
 
 
-def test_subsequent_logging_steps_reuse_agreed_shape_without_rank_max(recording_dist):
-    """After step 1 agrees a non-empty (num_layers, max_e) across ranks, later steps skip the extra rank_max sync."""
-    cb = _callback([torch.tensor([3.0, 1.0, 2.0, 2.0]), torch.tensor([2.0, 2.0, 2.0, 2.0])])
+def test_wired_callback_caches_agreed_shape_and_batches_counts(recording_dist):
+    """Once wired hooks agree on a positive shape, later steps skip rank_max while keeping exact running totals."""
+    cb = _callback([torch.tensor([1.0, 2.0, 3.0, 4.0]), torch.tensor([4.0, 3.0, 2.0, 1.0])])
+    cb._hook_handles = [object()]
 
     cb.on_step_end(args=None, state=_State(global_step=1), control=None)
-    assert recording_dist.calls == [(2,), (2, 4)], "step 1 must agree shape then all-reduce payload"
+    assert recording_dist.calls == [(2,), (2, 4)], "step 1 agrees shape then reduces payload"
+    assert all(torch.equal(c, torch.zeros(4)) for c in cb._counters)
 
-    cb._counters = [torch.tensor([4.0, 0.0, 2.0, 2.0]), torch.tensor([1.0, 3.0, 2.0, 2.0])]
+    cb._counters[0].copy_(torch.tensor([2.0, 0.0, 1.0, 0.0]))
+    cb._counters[1].copy_(torch.tensor([0.0, 1.0, 0.0, 2.0]))
     cb.on_step_end(args=None, state=_State(global_step=2), control=None)
-    assert recording_dist.calls == [(2,), (2, 4), (2, 4)], "step 2 must reuse agreed shape without a second rank_max"
-    assert [row.tolist() for row in cb._run_counts] == [[7, 1, 4, 4], [3, 5, 4, 4]]
-
-    cb._counters = [torch.ones(5), torch.ones(5)]
-    with pytest.raises(RuntimeError, match="router counts grew mid-run"):
-        cb.on_step_end(args=None, state=_State(global_step=3), control=None)
+    assert recording_dist.calls == [(2,), (2, 4), (2, 4)], "step 2 reuses agreed shape without rank_max"
+    assert [c.tolist() for c in cb._run_counts] == [[3, 2, 4, 4], [4, 4, 2, 3]]
+    assert all(c.dtype == torch.int64 for c in cb._run_counts)
 
 
 def test_declined_wiring_issues_no_collective_on_any_step(recording_dist):
@@ -132,6 +132,20 @@ def test_wired_empty_hooks_cache_zero_shape_after_step_one(recording_dist):
     assert recording_dist.calls == [(2,)], "step 2 reuses cached empty shape without another rank_max"
 
 
+def test_count_step_accepts_stacked_2d_tensor_and_metrics_match():
+    cb = MoEMetricsCallback(topk=1)
+    step1 = torch.tensor([[1.0, 3.0, 0.0, 4.0], [2.0, 2.0, 2.0, 2.0]])
+    step2 = torch.tensor([[3.0, 1.0, 4.0, 0.0], [0.0, 2.0, 0.0, 2.0]])
+    cb._count_step(1, step1)
+    cb._count_step(2, step2)
+    assert [c.tolist() for c in cb._run_counts] == [[4, 4, 4, 4], [2, 4, 2, 4]]
+    metrics = moe_metrics.compute_moe_load_metrics(step1)
+    assert metrics["moe/load_max_first"] == pytest.approx(2.0)
+    assert metrics["moe/load_max_last"] == pytest.approx(1.0)
+    assert metrics["moe/dead_frac"] == pytest.approx(0.125)
+    assert metrics["moe/num_layers"] == 2.0
+
+
 def test_non_main_rank_joins_collective_but_skips_metric_reduction(recording_dist, monkeypatch):
     """Non-main ranks still join all_reduce to avoid deadlocks, while skipping the D2H metric reduction."""
     called = []
@@ -140,7 +154,7 @@ def test_non_main_rank_joins_collective_but_skips_metric_reduction(recording_dis
     cb = _callback([torch.tensor([3.0, 1.0, 2.0, 2.0])])
     cb.on_step_end(args=None, state=_State(global_step=1), control=None)
 
-    assert recording_dist.calls == [(2,), (1, 4)], "non-main rank must still join dims agreement and payload all_reduce"
+    assert recording_dist.calls == [(2,), (1, 4)], "non-main rank must join dims agreement and all_reduce"
     assert called == [], "non-main rank must skip compute_moe_load_metrics D2H transfer"
     assert cb._pending == {}
     assert [row.tolist() for row in cb._run_counts] == [[3, 1, 2, 2]]

@@ -86,8 +86,8 @@ _UPSTREAM_LIGER_RMS_NORM_FN = liger_rms_norm_mod.LigerRMSNormFunction
 
 
 class _FusedLigerRMSNormDispatch:
-    """Drop-in ``LigerRMSNormFunction`` routing plain CUDA calls (``offset=0`` llama/gemma and ``offset=1`` gemma)
-    through our faster 1-D/2-D single-pass Triton RMSNorm or ``F.rms_norm``, leaving ``LigerRMSNorm.forward`` intact."""
+    """Drop-in ``LigerRMSNormFunction`` routing plain CUDA calls (``offset=0``/``1`` llama/gemma) through our faster
+    1-D/2-D single-pass Triton RMSNorm or ``F.rms_norm``, leaving ``LigerRMSNorm.forward`` intact."""
 
     @staticmethod
     def apply(
@@ -99,15 +99,20 @@ class _FusedLigerRMSNormDispatch:
         in_place: bool = True,
         row_mode=None,
     ) -> torch.Tensor:
-        if row_mode is None and supports_fused_rms_norm(hidden_states, weight):
-            if casting_mode == "gemma" and offset == 0.0:
-                if weight.dtype == hidden_states.dtype and not is_narrow_rms_norm(hidden_states):
-                    return torch.nn.functional.rms_norm(hidden_states, (hidden_states.shape[-1],), weight, eps)
-                return fused_rms_norm(hidden_states, weight, eps, casting_mode="gemma", offset=0.0)
-            if casting_mode == "llama" and offset == 0.0:
-                return fused_rms_norm(hidden_states, weight, eps, casting_mode="llama", offset=0.0)
-            if casting_mode == "gemma" and offset == 1.0:
-                return fused_rms_norm(hidden_states, weight, eps, casting_mode="gemma", offset=1.0)
+        if (
+            row_mode is None
+            and casting_mode in ("llama", "gemma")
+            and offset in (0.0, 1.0)
+            and supports_fused_rms_norm(hidden_states, weight)
+        ):
+            if (
+                casting_mode == "gemma"
+                and offset == 0.0
+                and weight.dtype == hidden_states.dtype
+                and not is_narrow_rms_norm(hidden_states)
+            ):
+                return torch.nn.functional.rms_norm(hidden_states, (hidden_states.shape[-1],), weight, eps)
+            return fused_rms_norm(hidden_states, weight, eps, casting_mode=casting_mode, offset=offset)
         return _UPSTREAM_LIGER_RMS_NORM_FN.apply(hidden_states, weight, eps, offset, casting_mode, in_place, row_mode)
 
 
