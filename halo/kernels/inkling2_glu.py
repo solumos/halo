@@ -73,7 +73,10 @@ def _softcapped_swiglu_fwd_kernel(
         tu = tanh(u * inv_up_softcap)
         out = (tg * gate_softcap) * tl.sigmoid(g) * (tu * up_softcap)
         tl.store(
-            o_ptr + row * stride_o + col, out.to(o_ptr.dtype.element_ty), mask=mask, eviction_policy="evict_first"
+            o_ptr + row * stride_o + col,
+            out.to(o_ptr.dtype.element_ty),
+            mask=mask,
+            eviction_policy="evict_first",
         )
 
 
@@ -109,7 +112,10 @@ def _softcapped_swiglu_bwd_kernel(
         g = tl.load(g_ptr + row * stride_g + col, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
         u = tl.load(u_ptr + row * stride_u + col, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
         dy = tl.load(
-            dy_ptr + row * stride_dy + col, mask=mask, other=0.0, eviction_policy="evict_first"
+            dy_ptr + row * stride_dy + col,
+            mask=mask,
+            other=0.0,
+            eviction_policy="evict_first",
         ).to(tl.float32)
         tg = tanh(g * inv_gate_softcap)
         sg = tl.sigmoid(g)

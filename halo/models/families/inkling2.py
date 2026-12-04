@@ -164,9 +164,7 @@ def _apply_relative_norm_transposed(
     norm: torch.nn.Module, relative_states: torch.Tensor, position_ids
 ) -> torch.Tensor:
     """Apply ``norm`` to ``[B, L, H, D]`` and emit contiguous ``[B, H, L, D]`` in one kernel when safe."""
-    no_hooks = not (
-        norm._forward_hooks or norm._forward_pre_hooks or norm._backward_hooks or norm._backward_pre_hooks
-    )
+    no_hooks = not (norm._forward_hooks or norm._forward_pre_hooks or norm._backward_hooks or norm._backward_pre_hooks)
     if no_hooks and relative_states.ndim == 4:
         if (
             hasattr(norm, "log_scale")
