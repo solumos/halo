@@ -29,7 +29,11 @@ from transformers.models.muse_spark.modeling_muse_spark import (
 from halo.distributed.expert_parallel.config import EPConfig
 from halo.distributed.expert_parallel.families.muse_spark import EPMuseSparkMoELayer
 from halo.kernels.moe_permute import MoEWeightedUnpermute, build_inv_map
-from halo.kernels.moe_route_sort import sort_routing_by_expert
+from halo.kernels.moe_route_sort import (
+    replay_sorted_weights,
+    sort_routing_by_expert,
+    sort_routing_by_expert_with_replay,
+)
 from halo.kernels.muse_spark import (
     input_scaled_rms_norm,
     input_scaled_rms_norm_residual_gate,
@@ -766,8 +770,8 @@ def _check_split3_router_and_replay():
 
 
 def _check_route_sort_replay_and_chunked_moe():
-    """Route-sort Pass-2 replay + dead ``sorted_expert_ids`` skip match full counting sort bit-for-bit (fwd & bwd),
-    and expert-group chunked Pass-1 MoE compute matches unchunked output bit-for-bit."""
+    """Wave S6-1 route-sort Pass-2 replay matches full counting sort bit-for-bit (fwd & bwd),
+    and expert-group chunked Pass-1 MoE compute (when present) matches unchunked output bit-for-bit."""
     torch.manual_seed(51)
     n_rows, top_k, n_local = 64, 8, 16
     experts = torch.randint(-1, n_local, (n_rows, top_k), device="cuda", dtype=torch.long)
@@ -775,36 +779,28 @@ def _check_route_sort_replay_and_chunked_moe():
     counts = tuple(int((experts == e).sum().item()) for e in range(n_local))
 
     w_ref = weights0.clone().requires_grad_(True)
-    tok_r, sw_r, eids_r, offs_r, inv_r = sort_routing_by_expert(experts, w_ref, n_local, counts, need_expert_ids=True)
+    tok_r, sw_r, eids_r, offs_r, inv_r = sort_routing_by_expert(experts, w_ref, n_local, counts)
     g_sw = torch.randn_like(sw_r)
     sw_r.backward(g_sw)
 
-    slot: dict = {}
     w_p1 = weights0.clone().requires_grad_(True)
-    tok_1, sw_1, eids_1, offs_1, inv_1 = sort_routing_by_expert(
-        experts, w_p1, n_local, counts, need_expert_ids=False, replay_slot=slot, is_recompute=False
-    )
-    assert eids_1.numel() == 0
+    tok_1, sw_1, eids_1, offs_1, inv_1, dest = sort_routing_by_expert_with_replay(experts, w_p1, n_local, counts)
     assert (
         torch.equal(tok_1, tok_r)
         and torch.equal(sw_1, sw_r)
+        and torch.equal(eids_1, eids_r)
         and torch.equal(offs_1, offs_r)
         and torch.equal(inv_1, inv_r)
     )
 
     w_p2 = weights0.clone().requires_grad_(True)
-    tok_2, sw_2, eids_2, offs_2, inv_2 = sort_routing_by_expert(
-        experts, w_p2, n_local, counts, need_expert_ids=False, replay_slot=slot, is_recompute=True
-    )
+    sw_2 = replay_sorted_weights(w_p2, dest, sw_1.shape[0])
     sw_2.backward(g_sw)
-    assert (
-        torch.equal(tok_2, tok_r)
-        and torch.equal(sw_2, sw_r)
-        and torch.equal(offs_2, offs_r)
-        and torch.equal(inv_2, inv_r)
-    )
+    assert torch.equal(sw_2, sw_r)
     assert torch.equal(w_p2.grad, w_ref.grad)
-    assert eids_r.numel() == sum(counts) and eids_2.numel() == 0
+
+    if not hasattr(EPMuseSparkMoELayer, "_chunked_no_grad_grouped_ffn"):
+        return
 
     # Chunked Pass-1 no_grad MoE compute parity vs unchunked.
     cfg = MuseSparkTextConfig(

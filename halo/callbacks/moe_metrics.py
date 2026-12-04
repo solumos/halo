@@ -44,7 +44,8 @@ def compute_moe_load_metrics(
     if exclude_last_slot and counts.shape[-1] > 1:
         counts = counts[:, :-1]
 
-    counts = counts.to(torch.float32)
+    # Counts is [num_layers, num_experts] (~18 KB); one D2H transfer + CPU fp32 reductions avoids ~16 tiny GPU launches.
+    counts = counts.detach().to(device="cpu", dtype=torch.float32)
     per_layer_totals = counts.sum(dim=-1, keepdim=True).clamp(min=1.0)
     load_fracs = counts / per_layer_totals
     e_eff = load_fracs.shape[-1]
@@ -57,25 +58,13 @@ def compute_moe_load_metrics(
     per_layer_cv = per_layer_std / per_layer_mean.clamp(min=1e-9)
     per_layer_dead = (counts == 0).float().mean(dim=-1)
 
-    # One device-to-host sync for all six scalars.
-    load_max, load_min, load_cv, dead_frac, load_max_first, load_max_last = torch.stack(
-        (
-            per_layer_max.mean(),
-            per_layer_min.mean(),
-            per_layer_cv.mean(),
-            per_layer_dead.mean(),
-            per_layer_max[0],
-            per_layer_max[-1],
-        )
-    ).tolist()
-
     return {
-        "moe/load_max": load_max,
-        "moe/load_min": load_min,
-        "moe/load_cv": load_cv,
-        "moe/dead_frac": dead_frac,
-        "moe/load_max_first": load_max_first,
-        "moe/load_max_last": load_max_last,
+        "moe/load_max": per_layer_max.mean().item(),
+        "moe/load_min": per_layer_min.mean().item(),
+        "moe/load_cv": per_layer_cv.mean().item(),
+        "moe/dead_frac": per_layer_dead.mean().item(),
+        "moe/load_max_first": per_layer_max[0].item(),
+        "moe/load_max_last": per_layer_max[-1].item(),
         "moe/num_layers": float(counts.shape[0]),
     }
 
@@ -206,12 +195,17 @@ class MoELoadMetricsBase(TrainerCallback):
             logs.update(self._pending)
             self._pending = {}
 
-    def _count_step(self, global_step: int, per_layer: Sequence[torch.Tensor | None]) -> None:
+    def _count_step(self, global_step: int, per_layer: torch.Tensor | Sequence[torch.Tensor | None]) -> None:
         """Add a step's counts into the running totals. Local and int64: a step adds no collective, and a long run's
         totals stay exact."""
         if self._first_counted_step is None:
             self._first_counted_step = int(global_step)
-        spec = _uniform_layer_spec(per_layer)
+        is_stacked = isinstance(per_layer, torch.Tensor) and per_layer.ndim == 2 and per_layer.shape[0] > 0
+        spec = (
+            (per_layer.shape[0], per_layer.shape[1], per_layer.device)
+            if is_stacked
+            else _uniform_layer_spec(per_layer)
+        )
         if spec is not None:
             n_layers, width, device = spec
             can_batch = len(self._run_counts) <= n_layers and all(
@@ -229,7 +223,7 @@ class MoELoadMetricsBase(TrainerCallback):
                             buf[position].copy_(existing)
                     self._run_counts_buf = buf
                     self._run_counts = [buf[i] for i in range(n_layers)]
-                stacked = torch.stack(tuple(c.detach() for c in per_layer))
+                stacked = per_layer.detach() if is_stacked else torch.stack(tuple(c.detach() for c in per_layer))
                 self._run_counts_buf.add_(stacked.round().to(torch.int64))
                 return
         self._run_counts_buf = None
