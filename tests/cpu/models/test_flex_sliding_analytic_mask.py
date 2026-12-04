@@ -7,6 +7,12 @@ from unittest.mock import patch
 import pytest
 import torch
 from torch.nn.attention.flex_attention import BlockMask, flex_attention
+from transformers.masking_utils import (
+    and_masks,
+    causal_mask_function,
+    padding_mask_function,
+    sliding_window_overlay,
+)
 
 from halo.models.attention import sdpa_flex_sliding
 from tests.common.attention_stubs import causal_attention
@@ -247,15 +253,7 @@ def test_flash_sliding_window_guards(monkeypatch):
 def test_strip_verified_padding_submask_preserves_sliding_causal():
     pad = torch.ones((2, 128), dtype=torch.bool)
     window = 32
-
-    def sliding_fn(b, h, q_idx, kv_idx):
-        return (kv_idx <= q_idx) & ((q_idx - kv_idx) < window)
-
-    def pad_fn(b, h, q_idx, kv_idx):
-        return pad[b, kv_idx]
-
-    def and_mask(b, h, q_idx, kv_idx):
-        return sliding_fn(b, h, q_idx, kv_idx) & pad_fn(b, h, q_idx, kv_idx)
+    and_mask = and_masks(causal_mask_function, sliding_window_overlay(window), padding_mask_function(pad))
 
     stripped = sdpa_flex_sliding._strip_verified_padding_submask(and_mask, pad)
     assert stripped is not None

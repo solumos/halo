@@ -135,13 +135,19 @@ def test_patched_gemma4_decoder_layer_cpu_fallback_matches_upstream():
     sin = torch.zeros(1, 8, 16)
     grad = torch.randn(1, 8, 64)
 
-    ref_out = UPSTREAM_DECODER_LAYER_FORWARD(layer, x_ref, position_embeddings=(cos, sin), attention_mask=None)
+    ref_out = UPSTREAM_DECODER_LAYER_FORWARD(
+        layer, x_ref, position_embeddings=(cos, sin), attention_mask=None, shared_kv_states={}
+    )
     ref_out.backward(grad)
     ref_dx = x_ref.grad.clone()
 
     layer.zero_grad(set_to_none=True)
-    got_out = layer(x, position_embeddings=(cos, sin), attention_mask=None)
+    got_out = layer(x, position_embeddings=(cos, sin), attention_mask=None, shared_kv_states={})
     got_out.backward(grad)
 
     torch.testing.assert_close(got_out, ref_out, rtol=0.0, atol=0.0)
     torch.testing.assert_close(x.grad, ref_dx, rtol=0.0, atol=0.0)
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
