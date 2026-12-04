@@ -16,6 +16,7 @@ from halo.kernels.inkling2_conv import fused_dynamic_short_conv, fused_static_sh
 from halo.kernels.inkling2_residual import (
     fused_attention_residual,
     fused_attention_residual_blocks,
+    fused_attention_residual_blocks_rms_norm,
     fused_dual_norm_cat,
 )
 from halo.kernels.rms_norm import fused_rms_norm
@@ -366,6 +367,85 @@ def check_zero_copy_blocks_and_checkpoint_parity() -> None:
     log("  zero-copy block residual + checkpointed Inkling2TextModel (reentrant & non-reentrant): PASS")
 
 
+def check_fused_residual_rms_norm_and_multitile_fallback() -> None:
+    """Fused residual+RMSNorm covers single-tile (H=2304, 4608), multi-tile fallback (H=9000), 1/3 queries,
+    zero/nonzero blocks, SAVE_DNW, HAS_SKIP_DXP, and write_mask==0 against fp32 eager math."""
+    gen = torch.Generator(device=DEV).manual_seed(41)
+    eps, norm_eps = 1e-6, 1e-5
+    cases = [
+        (2304, 1, 0, True, False, False, False),
+        (4608, 1, 4, True, False, False, True),
+        (4608, 1, 4, True, True, True, False),
+        (4608, 1, 4, False, True, True, False),
+        (9000, 1, 2, True, True, True, True),
+        (4608, 3, 4, True, False, False, False),
+        (4608, 3, 4, True, True, True, False),
+    ]
+    for hidden, num_q, num_blocks, req_x, req_q, req_nw, use_skip in cases:
+        b_list = [
+            torch.randn(1, 29, hidden, device=DEV, dtype=torch.bfloat16, generator=gen) for _ in range(num_blocks)
+        ]
+        p0 = torch.randn(1, 29, hidden, device=DEV, dtype=torch.float32, generator=gen)
+        q0 = torch.randn(num_q, hidden, device=DEV, dtype=torch.bfloat16, generator=gen)
+        nw0 = torch.randn(num_q, hidden, device=DEV, dtype=torch.bfloat16, generator=gen)
+        dy = torch.randn(num_q, 1, 29, hidden, device=DEV, dtype=torch.bfloat16, generator=gen)
+        skip = (
+            torch.randn(1, 29, hidden, device=DEV, dtype=torch.bfloat16, generator=gen)
+            if (use_skip and req_x)
+            else None
+        )
+
+        b_refs = [b.clone().requires_grad_(req_x) for b in b_list]
+        p_ref = p0.clone().requires_grad_(req_x)
+        q_ref = q0.clone().requires_grad_(req_q)
+        nw_ref = nw0.clone().requires_grad_(req_nw)
+        stacked = (
+            p_ref.unsqueeze(-2).float()
+            if num_blocks == 0
+            else torch.stack([*(b.float() for b in b_refs), p_ref.float()], dim=-2)
+        )
+        normed = stacked * torch.rsqrt(stacked.square().mean(-1, keepdim=True) + eps)
+        w = (normed @ q_ref.float().T * (hidden**-0.5)).softmax(dim=-2)
+        res = (w.transpose(-1, -2) @ normed).permute(2, 0, 1, 3)
+        y_ref = (
+            res * torch.rsqrt(res.square().mean(-1, keepdim=True) + norm_eps) * nw_ref.float()[:, None, None, :]
+        ).to(torch.bfloat16)
+        y_ref.backward(dy)
+        expected_p_grad = (p_ref.grad + skip.float()) if (req_x and skip is not None) else p_ref.grad
+
+        b_f = [b.clone().requires_grad_(req_x) for b in b_list]
+        p_f = p0.clone().requires_grad_(req_x)
+        q_f = q0.clone().requires_grad_(req_q)
+        nw_f = nw0.clone().requires_grad_(req_nw)
+        skip_box: list[torch.Tensor | None] | None = [skip] if skip is not None else None
+        y_f = fused_attention_residual_blocks_rms_norm(
+            p_f, q_f, nw_f, eps, norm_eps, torch.bfloat16, *b_f, skip_dxp_box=skip_box
+        )
+        y_f.backward(dy)
+
+        torch.testing.assert_close(y_f, y_ref, rtol=2e-2, atol=2e-2)
+        if skip_box is not None:
+            assert skip_box[0] is None
+        for got_b, ref_b in zip(b_f, b_refs, strict=True):
+            if req_x:
+                torch.testing.assert_close(got_b.grad, ref_b.grad, rtol=3e-2, atol=3e-2)
+            else:
+                assert got_b.grad is None
+        if req_x:
+            torch.testing.assert_close(p_f.grad, expected_p_grad, rtol=2e-3, atol=2e-3)
+        else:
+            assert p_f.grad is None
+        if req_q:
+            torch.testing.assert_close(q_f.grad, q_ref.grad, rtol=3e-2, atol=3e-2)
+        else:
+            assert q_f.grad is None
+        if req_nw:
+            torch.testing.assert_close(nw_f.grad, nw_ref.grad, rtol=3e-2, atol=3e-2)
+        else:
+            assert nw_f.grad is None
+    log("  fused residual+RMSNorm single-tile (2304/4608), multi-tile (9000), skip_dxp, write_mask==0: PASS")
+
+
 @gpu_test_main(exact_world_size=1, prefix="inkling2_block_residual", partial_state=False)
 def run(ctx) -> dict:
     checks: dict[str, bool] = {}
@@ -374,6 +454,11 @@ def run(ctx) -> dict:
     record_check(checks, "residual_edge_cases_and_dual_norm", check_residual_edge_cases_and_dual_norm)
     record_check(checks, "short_conv_parity", check_short_conv_parity)
     record_check(checks, "zero_copy_blocks_and_checkpoint_parity", check_zero_copy_blocks_and_checkpoint_parity)
+    record_check(
+        checks,
+        "fused_residual_rms_norm_and_multitile_fallback",
+        check_fused_residual_rms_norm_and_multitile_fallback,
+    )
     return {"checks": checks}
 
 

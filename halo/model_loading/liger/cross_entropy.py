@@ -981,6 +981,10 @@ def _fused_transform_causal_lm_loss(
         if frozen_head:
             weight, bias = weight.detach(), None if bias is None else bias.detach()
         scaled_hidden = transform.scale_hidden(flat_hidden)
+        if not torch.is_autocast_enabled() and weight.dtype != scaled_hidden.dtype:
+            weight = weight.to(scaled_hidden.dtype)
+            if bias is not None and bias.dtype != scaled_hidden.dtype:
+                bias = bias.to(scaled_hidden.dtype)
         if liger_fused_linear_cross_entropy is _DEFAULT_SYNC_FREE_FLCE and _can_use_sync_free_flce(
             scaled_hidden, weight, flat_targets, bias, reduction=reduction
         ):
@@ -1005,9 +1009,9 @@ def _fused_transform_causal_lm_loss(
                 denom = (
                     num_items_in_batch.to(device=loss.device, dtype=loss.dtype)
                     if torch.is_tensor(num_items_in_batch)
-                    else float(num_items_in_batch)
+                    else torch.tensor(float(num_items_in_batch), device=loss.device, dtype=loss.dtype)
                 )
-                loss = loss / denom
+                loss = torch.where(denom > 0, loss / denom.clamp(min=1), loss * 0.0)
             return loss, token_accuracy
         loss_sum, predicted_tokens = fused_head_ce_sum(
             model.lm_head,
@@ -1033,9 +1037,9 @@ def _fused_transform_causal_lm_loss(
         denom = (
             num_items_in_batch.to(device=loss_sum.device, dtype=loss_sum.dtype)
             if torch.is_tensor(num_items_in_batch)
-            else float(num_items_in_batch)
+            else torch.tensor(float(num_items_in_batch), device=loss_sum.device, dtype=loss_sum.dtype)
         )
-        loss = loss_sum / denom
+        loss = torch.where(denom > 0, loss_sum / denom.clamp(min=1), loss_sum * 0.0)
     else:
         valid_mask = flat_targets != ignore_index
         valid_count = valid_mask.sum()
@@ -1240,6 +1244,10 @@ def fused_head_ce_sum(
         weight_aligned = weight_aligned.detach()
         bias_aligned = None if bias_aligned is None else bias_aligned.detach()
     scaled_hidden = transform.scale_hidden(hidden)
+    if not torch.is_autocast_enabled() and weight_aligned.dtype != scaled_hidden.dtype:
+        weight_aligned = weight_aligned.to(scaled_hidden.dtype)
+        if bias_aligned is not None and bias_aligned.dtype != scaled_hidden.dtype:
+            bias_aligned = bias_aligned.to(scaled_hidden.dtype)
     if liger_fused_linear_cross_entropy is _DEFAULT_SYNC_FREE_FLCE and _can_use_sync_free_flce(
         scaled_hidden, weight_aligned, targets, bias_aligned, reduction="sum"
     ):
@@ -1264,6 +1272,10 @@ def fused_head_ce_sum(
     weight, bias = transform.kept_rows(head.weight, head.bias)
     if frozen_head:
         weight, bias = weight.detach(), None if bias is None else bias.detach()
+    if not torch.is_autocast_enabled() and weight.dtype != scaled_hidden.dtype:
+        weight = weight.to(scaled_hidden.dtype)
+        if bias is not None and bias.dtype != scaled_hidden.dtype:
+            bias = bias.to(scaled_hidden.dtype)
     fused_hidden = scaled_hidden * transform.logit_scale if transform.logit_scale is not None else scaled_hidden
     result = liger_fused_linear_cross_entropy(
         fused_hidden,
