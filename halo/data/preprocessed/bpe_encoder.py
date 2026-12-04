@@ -485,68 +485,67 @@ def warm_native_bpe_encoder() -> None:
 
 def _extract_added_tokens(
     meta: dict[str, Any], *, has_nfc: bool, is_sp_mode: bool
-) -> tuple[list[bytes], list[int], int, bool] | None:
-    """Parse ``added_tokens`` metadata into ``(added_bytes, added_ids, num_vocab_added, inline_simple_added)``."""
+) -> tuple[list[bytes], list[int], int, int] | None:
+    """Parse ``added_tokens`` metadata into ``(added_bytes, added_ids, num_vocab_added, inline_simple_mode)``."""
     added_bytes: list[bytes] = []
     added_ids: list[int] = []
-    extra_aliases: list[bytes] = []
-    seen_added: set[bytes] = set()
-    raw_entries = meta.get("added_tokens") or ()
-    all_simple = bool(raw_entries)
-    for entry in raw_entries:
+    raw_aliases: list[bytes] = []
+    seen_idx: dict[bytes, int] = {}
+    any_lstrip = False
+    for entry in meta.get("added_tokens") or ():
         content = entry.get("content") if isinstance(entry, dict) else None
         if not isinstance(content, str) or not content:
             return None
         tid = entry.get("id")
         valid_id = isinstance(tid, int) and not isinstance(tid, bool) and 0 <= tid <= 0x7FFFFFFF
         raw = content.encode("utf-8")
-        if (
-            not valid_id
-            or entry.get("lstrip")
-            or entry.get("rstrip")
-            or entry.get("single_word")
-            or entry.get("normalized")
-            or (has_nfc and any(b >= 0x80 for b in raw))
-        ):
-            all_simple = False
-        if raw not in seen_added:
-            seen_added.add(raw)
+        if entry.get("lstrip"):
+            any_lstrip = True
+        is_simple = (
+            valid_id
+            and not entry.get("lstrip")
+            and not entry.get("rstrip")
+            and not entry.get("single_word")
+            and not entry.get("normalized")
+            and not (has_nfc and any(b >= 0x80 for b in raw))
+        )
+        prev_idx = seen_idx.get(raw)
+        if prev_idx is None:
+            seen_idx[raw] = len(added_bytes)
             added_bytes.append(raw)
-            added_ids.append(tid if valid_id else -1)
-        else:
-            all_simple = False
+            added_ids.append(tid if is_simple else -1)
+        elif not is_simple or added_ids[prev_idx] != tid:
+            added_ids[prev_idx] = -1
         if entry.get("normalized"):
             if is_sp_mode:
                 for alt in (content.replace("\u2581", " "), content.replace(" ", "\u2581")):
-                    alt_b = alt.encode("utf-8")
-                    if alt_b not in seen_added:
-                        seen_added.add(alt_b)
-                        extra_aliases.append(alt_b)
+                    raw_aliases.append(alt.encode("utf-8"))
             elif has_nfc:
                 nfc_content = unicodedata.normalize("NFC", content)
                 # A space-spanning or rstrip normalized=True token could interact across an is_safe_boundary split.
                 if " " in nfc_content or entry.get("rstrip"):
                     return None
-                nfc_raw = nfc_content.encode("utf-8")
-                if nfc_raw not in seen_added:
-                    seen_added.add(nfc_raw)
-                    extra_aliases.append(nfc_raw)
-    num_vocab_added = len(added_bytes)
-    added_bytes.extend(extra_aliases)
-    added_ids.extend([-1] * len(extra_aliases))
+                raw_aliases.append(nfc_content.encode("utf-8"))
 
-    inline_simple_added = all_simple and not extra_aliases
-    if inline_simple_added and len(added_bytes) > 1:
-        sorted_tokens = sorted(added_bytes)
-        if any(b.startswith(a) for a, b in zip(sorted_tokens, sorted_tokens[1:], strict=False)):
-            inline_simple_added = False
-    return added_bytes, added_ids, num_vocab_added, inline_simple_added
+    num_vocab_added = len(added_bytes)
+    seen_aliases: set[bytes] = set()
+    for alias in raw_aliases:
+        existing = seen_idx.get(alias)
+        if existing is not None:
+            added_ids[existing] = -1
+        elif alias not in seen_aliases:
+            seen_aliases.add(alias)
+            added_bytes.append(alias)
+            added_ids.append(-1)
+
+    inline_simple_mode = (2 if any_lstrip else 1) if any(tid >= 0 for tid in added_ids) else 0
+    return added_bytes, added_ids, num_vocab_added, inline_simple_mode
 
 
 def _detect_spec(
     meta: dict[str, Any],
-) -> tuple[int, bool, bool, list[bytes], list[int], int, bool] | None:
-    """Return ``(regex_mode, ignore_merges, has_nfc, added_bytes, added_ids, num_vocab_added, inline_simple_added)``."""
+) -> tuple[int, bool, bool, list[bytes], list[int], int, int] | None:
+    """Return ``(regex_mode, ignore_merges, has_nfc, added_bytes, added_ids, num_vocab_added, inline_simple_mode)``."""
     normalizer = meta.get("normalizer")
     model = meta.get("model")
     if not isinstance(model, dict) or model.get("type") != "BPE":
@@ -1605,7 +1604,7 @@ def _build_from_parsed(
             added_ids_ptr,
             len(added_bytes),
             num_vocab_added,
-            1 if inline_simple_added else 0,
+            inline_simple_added,
             num_threads,
         )
         if not model_ptr:

@@ -151,7 +151,7 @@ BpeModel *bpe_model_create(
     m->regex_mode = regex_mode;
     m->ignore_merges = ignore_merges ? 1 : 0;
     m->has_nfc = has_nfc ? 1 : 0;
-    m->inline_simple_added = (inline_simple_added && added_ids != NULL && num_added > 0) ? 1 : 0;
+    m->inline_simple_added = (inline_simple_added > 0 && added_ids != NULL && num_added > 0) ? inline_simple_added : 0;
     int is_sp_mode = (regex_mode == BPE_REGEX_SP_REPLACE_SPACE);
     for (int i = 0; i < 256; i++) {
         m->byte_to_id[i] = -1;

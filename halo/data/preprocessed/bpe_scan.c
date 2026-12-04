@@ -35,11 +35,8 @@ static inline int match_added_at(
 ) {
     uint8_t b0 = s[i];
     uint8_t t = m->trig1[b0];
-    if (t & 1u) {
-        if (out_len) *out_len = 1u;
-        if (out_id) *out_id = m->added_1b_id[b0];
-        return 1;
-    }
+    size_t best_len = 0;
+    int32_t best_id = -1;
     if ((t & 2u) && i + 1 < len) {
         uint8_t b1 = s[i + 1];
         uint32_t pair = ((uint32_t)b0 << 8) | (uint32_t)b1;
@@ -47,13 +44,23 @@ static inline int match_added_at(
             uint32_t bucket = (((uint32_t)b0 * 257u) ^ (uint32_t)b1) & 1023u;
             for (int32_t e = m->added_pair_head[bucket]; e >= 0; e = m->added_entries[e].next) {
                 uint32_t alen = m->added_entries[e].len;
-                if (i + alen <= len && memcmp(s + i, m->added_arena + m->added_entries[e].off, alen) == 0) {
-                    if (out_len) *out_len = (size_t)alen;
-                    if (out_id) *out_id = m->added_entries[e].id;
-                    return 1;
+                if (alen > best_len && i + alen <= len &&
+                    memcmp(s + i, m->added_arena + m->added_entries[e].off, alen) == 0) {
+                    best_len = (size_t)alen;
+                    best_id = m->added_entries[e].id;
+                    if (!out_len) return 1;
                 }
             }
         }
+    }
+    if (best_len == 0 && (t & 1u)) {
+        best_len = 1u;
+        best_id = m->added_1b_id[b0];
+    }
+    if (best_len > 0) {
+        if (out_len) *out_len = best_len;
+        if (out_id) *out_id = best_id;
+        return 1;
     }
     return 0;
 }
@@ -270,7 +277,7 @@ static int encode_piece_no_added(
             size_t nfc_len = 0;
             if (bpe_nfc_normalize_utf8(s + b_lo, b_hi - b_lo, nfc_stack, sizeof(nfc_stack), &nfc_buf, &nfc_len) == 0) {
                 size_t nfc_uh = nfc_len;
-                if (scan_document(m, nfc_buf, nfc_len, 0, 1, &nfc_uh, NULL, NULL, NULL) == 0 && nfc_uh == nfc_len) {
+                if (scan_document(m, nfc_buf, nfc_len, 0, 0, &nfc_uh, NULL, NULL, NULL) == 0 && nfc_uh == nfc_len) {
                     int rc = encode_segment(m, cache, nfc_buf, 0, nfc_len, ids, -1, 0);
                     if (nfc_buf != nfc_stack) free(nfc_buf);
                     if (rc != 0) return -1;
@@ -321,7 +328,8 @@ int bpe_encode_one_doc_flags(
             doc_offs[doc_idx + 1] = (int32_t)ids->len;
             return 0;
         }
-        int64_t stop_at = (cap >= 0) ? (doc_id_start + (int64_t)cap) : -1;
+        /* Mode 2 means an lstrip=True token exists in the model: scan full doc before truncating. */
+        int64_t stop_at = (cap >= 0 && m->inline_simple_added == 1) ? (doc_id_start + (int64_t)cap) : -1;
         size_t piece_start = 0;
         size_t piece_uh = first_uh;
         int hit_unhandled = 0;
@@ -388,7 +396,8 @@ int bpe_encode_one_doc_flags(
     }
 
     if (first_uh == dlen) {
-        int64_t stop_at = (cap >= 0) ? (doc_id_start + (int64_t)cap) : -1;
+        /* Mode 2 means an lstrip=True token exists in the model: scan full doc before truncating. */
+        int64_t stop_at = (cap >= 0 && m->inline_simple_added == 1) ? (doc_id_start + (int64_t)cap) : -1;
         if (encode_segment(m, cache, s, 0, dlen, ids, stop_at, eff_nfc) != 0) return -1;
         if (cap >= 0 && ids->len > doc_id_start + (int64_t)cap) {
             ids->len = doc_id_start + (int64_t)cap;
