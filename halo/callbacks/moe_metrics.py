@@ -44,7 +44,8 @@ def compute_moe_load_metrics(
     if exclude_last_slot and counts.shape[-1] > 1:
         counts = counts[:, :-1]
 
-    counts = counts.to(torch.float32)
+    # Counts is [num_layers, num_experts] (~3-18 KB); one D2H copy + CPU fp32 reductions avoids ~15 tiny GPU launches.
+    counts = counts.detach().to(device="cpu", dtype=torch.float32)
     per_layer_totals = counts.sum(dim=-1, keepdim=True).clamp(min=1.0)
     load_fracs = counts / per_layer_totals
     e_eff = load_fracs.shape[-1]
@@ -57,25 +58,13 @@ def compute_moe_load_metrics(
     per_layer_cv = per_layer_std / per_layer_mean.clamp(min=1e-9)
     per_layer_dead = (counts == 0).float().mean(dim=-1)
 
-    # One device-to-host sync for all six scalars.
-    load_max, load_min, load_cv, dead_frac, load_max_first, load_max_last = torch.stack(
-        (
-            per_layer_max.mean(),
-            per_layer_min.mean(),
-            per_layer_cv.mean(),
-            per_layer_dead.mean(),
-            per_layer_max[0],
-            per_layer_max[-1],
-        )
-    ).tolist()
-
     return {
-        "moe/load_max": load_max,
-        "moe/load_min": load_min,
-        "moe/load_cv": load_cv,
-        "moe/dead_frac": dead_frac,
-        "moe/load_max_first": load_max_first,
-        "moe/load_max_last": load_max_last,
+        "moe/load_max": per_layer_max.mean().item(),
+        "moe/load_min": per_layer_min.mean().item(),
+        "moe/load_cv": per_layer_cv.mean().item(),
+        "moe/dead_frac": per_layer_dead.mean().item(),
+        "moe/load_max_first": per_layer_max[0].item(),
+        "moe/load_max_last": per_layer_max[-1].item(),
         "moe/num_layers": float(counts.shape[0]),
     }
 
@@ -447,10 +436,11 @@ class MoEMetricsCallback(MoELoadMetricsBase):
         if get_global_world_size() > 1:
             dist.all_reduce(stacked, op=dist.ReduceOp.SUM, group=self.reduce_group)
 
-        self._pending = compute_moe_load_metrics(stacked, exclude_last_slot=self.exclude_last_slot)
-
-        if self._first_log and is_global_main_process():
-            logger.info(f"MoEMetricsCallback first metrics: L={num_layers}, {self._pending}")
+        # Only global rank 0 logs moe/* metrics; skipping the D2H transfer on non-main ranks avoids a per-step sync.
+        if is_global_main_process():
+            self._pending = compute_moe_load_metrics(stacked, exclude_last_slot=self.exclude_last_slot)
+            if self._first_log:
+                logger.info(f"MoEMetricsCallback first metrics: L={num_layers}, {self._pending}")
         self._first_log = False
         self._reset_counters()
 
