@@ -320,11 +320,14 @@ class MoEMetricsCallback(MoELoadMetricsBase):
         self._counters: list[torch.Tensor | None] = []
         self._hook_handles: list = []
         self._agreed_shape: tuple[int, int] | None = None
+        self._wiring_declined = False
         self._model_type: str | None = None
         self._warned_logits_only: set = set()
         self._warned_empty = False
 
     def on_train_begin(self, args, state, control, **kwargs):
+        self._wiring_declined = False
+        self._agreed_shape = None
         model = kwargs.get("model")
         if model is None:
             return
@@ -332,6 +335,7 @@ class MoEMetricsCallback(MoELoadMetricsBase):
         if cfg is None:
             if is_global_main_process():
                 logger.warning("MoEMetricsCallback: model has no config; skipping wiring.")
+            self._wiring_declined = True
             return
         if router_logits_forced_off(cfg):
             # Re-enabling here would undo the balancing strategy's decision to leave it off.
@@ -341,6 +345,7 @@ class MoEMetricsCallback(MoELoadMetricsBase):
                     "strategy for this model; skipping wiring (no moe/* metrics from this callback). "
                     "Use moe_balancing=bias_update for load metrics via BalancingBiasCallback."
                 )
+            self._wiring_declined = True
             return
         if not get_config_field(cfg, "output_router_logits", False):
             if not self.enable_router_logits:
@@ -352,6 +357,7 @@ class MoEMetricsCallback(MoELoadMetricsBase):
                         "loss into the total loss). Set output_router_logits=true in model_init_kwargs "
                         "to opt in, or moe_balancing=aux_loss/bias_update for balancing plus metrics."
                     )
+                self._wiring_declined = True
                 return
             set_config_field_run_scoped(cfg, "output_router_logits", True)
 
@@ -378,6 +384,10 @@ class MoEMetricsCallback(MoELoadMetricsBase):
 
     @torch.no_grad()
     def on_step_end(self, args, state, control, **kwargs):
+        # Wiring is declined from rank-uniform config checks in on_train_begin, so every rank skips together without
+        # issuing a per-step NCCL rank_max + CUDA sync.
+        if self._wiring_declined:
+            return
         counters = self._counters
         self._count_step(state.global_step, counters)
         # The gate reads rank-uniform trainer state, so no rank can skip the collective below.
@@ -386,8 +396,8 @@ class MoEMetricsCallback(MoELoadMetricsBase):
             return
 
         # Rank-uniform: a rank whose hook captured nothing still joins with the same shape or its peers hang, and on
-        # its CUDA device since NCCL rejects CPU tensors. Once wired hooks agree on a positive shape, reuse it to avoid
-        # a per-step NCCL all-reduce + host sync.
+        # its CUDA device since NCCL rejects CPU tensors. Once wired hooks agree on a shape (including (0, 0) on a
+        # real training step where routing bypasses the HF routers), reuse it to avoid a per-step all-reduce + sync.
         active = [c for c in counters if c is not None]
         device = active[0].device if active else current_device()
         if self._agreed_shape is not None:
@@ -396,7 +406,7 @@ class MoEMetricsCallback(MoELoadMetricsBase):
             num_layers, max_e = rank_max(
                 [len(counters), max((c.shape[0] for c in active), default=0)], group=self.reduce_group
             )
-            if self._hook_handles and num_layers > 0 and max_e > 0:
+            if self._hook_handles and ((num_layers > 0 and max_e > 0) or state.global_step >= 1):
                 self._agreed_shape = (num_layers, max_e)
 
         if num_layers == 0 or max_e == 0:
