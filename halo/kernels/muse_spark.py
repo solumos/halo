@@ -2063,7 +2063,7 @@ class _RMSNormSigmoidGateWithLoRAA(torch.autograd.Function):
         a_2d = a_c.contiguous()
         out = torch.empty_like(x_2d)
         h_out = torch.empty((n_tokens, rank), device=x_2d.device, dtype=x_2d.dtype)
-        need_rstd = torch.is_grad_enabled() and (x.requires_grad or gate_logits.requires_grad)
+        need_rstd = ctx.needs_input_grad[0] or ctx.needs_input_grad[1]
         rstd = (
             torch.empty(n_tokens * n_heads, device=x_2d.device, dtype=torch.float32)
             if need_rstd
