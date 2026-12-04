@@ -1606,7 +1606,7 @@ def _ssd_forward_impl(
         HAS_SEQ_IDX=has_seq,
         IS_FP32=is_fp32,
         num_warps=4,
-        num_stages=stages,
+        num_stages=2 if is_fp32 else 1,
     )
     saved = (x, dt_raw, A_fp32, B, C, D_fp32, dt_bias_fp32, seq_c, dt_out, dA_cs, prev_states, CB)
     return out, final_states, saved
@@ -1895,8 +1895,8 @@ def _ssd_backward_impl(
         HAS_D=has_D,
         HAS_SEQ_IDX=has_seq,
         IS_FP32=is_fp32,
-        num_warps=4,
-        num_stages=stages,
+        num_warps=4 if is_fp32 else 8,
+        num_stages=2,
     )
     dD = dD_part.sum(dim=(0, 1, 2, 3)).to(D_dtype) if has_D and D_dtype is not None else None
     del dchunk_states, dD_part
