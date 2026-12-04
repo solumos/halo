@@ -6,8 +6,11 @@ from __future__ import annotations
 
 import pytest
 import torch
+from liger_kernel.transformers import LigerRMSNorm
+from liger_kernel.transformers import rms_norm as liger_rms_norm_mod
 
 from halo.kernels.rms_norm import is_narrow_rms_norm, supports_fused_rms_norm
+from halo.model_loading.liger.fused_modules import patch_liger_rms_norm
 from tests.common.repo import probe_findings
 
 _MARKER = "RMS_NORM_TRITON_MISMATCHES:"
@@ -105,6 +108,19 @@ def test_cpu_tensors_decline_fused_triton_path():
     assert is_narrow_rms_norm(torch.empty(1, 16, 4096, 512, device="meta"))
     assert not is_narrow_rms_norm(torch.empty(1, 4096, 2816, device="meta"))
     assert not is_narrow_rms_norm(torch.empty(2, 16, 256, device="meta"))
+
+
+def test_patch_liger_rms_norm_keeps_forward_identity():
+    orig_forward = LigerRMSNorm.forward
+    orig_fn = liger_rms_norm_mod.LigerRMSNormFunction
+    try:
+        patch_liger_rms_norm()
+        assert LigerRMSNorm.forward is orig_forward
+        patched_fn = liger_rms_norm_mod.LigerRMSNormFunction
+        patch_liger_rms_norm()
+        assert liger_rms_norm_mod.LigerRMSNormFunction is patched_fn
+    finally:
+        liger_rms_norm_mod.LigerRMSNormFunction = orig_fn
 
 
 def test_fused_rms_norm_matches_eager_interpreted():

@@ -113,15 +113,35 @@ class AttentionLayout:
     def flops_for_documents(self, lengths: torch.Tensor, own_tokens: torch.Tensor | None = None) -> torch.Tensor:
         """Summed per document, as the varlen kernels never attend across a packed row. Full attention is costed at
         every key (the PaLM convention). A tree node, the tail of its path, costs ``own_tokens`` at its length."""
-        lengths = lengths.to(torch.float64)
-        own_tokens = lengths if own_tokens is None else own_tokens.to(torch.float64)
-        total = torch.zeros((), dtype=torch.float64, device=lengths.device)
-        for layer in self.grouped:
-            per_token = SCORE_PASSES * layer.width * layer.score_keys(lengths)
-            if layer.index_width:
-                pooled_keys = lengths / (layer.rate * layer.index_pool)
-                per_token = per_token + INDEX_PASSES * layer.index_width * pooled_keys
-            total = total + (per_token * own_tokens).sum()
+        grouped = self.grouped
+        if not grouped:
+            return torch.zeros((), dtype=torch.float64, device=lengths.device)
+        int_lengths = lengths.dtype in (torch.int32, torch.int64) and (
+            own_tokens is None or own_tokens.dtype in (torch.int32, torch.int64)
+        )
+        lengths_i64 = lengths.to(torch.int64) if int_lengths else None
+        own_i64 = (lengths_i64 if own_tokens is None else own_tokens.to(torch.int64)) if int_lengths else None
+        lengths_f64: torch.Tensor | None = None
+        own_f64: torch.Tensor | None = None
+        total: torch.Tensor | None = None
+        for layer in grouped:
+            if (
+                int_lengths
+                and not layer.index_width
+                and (layer.kind == _AttentionKind.FULL or layer.kind in _BOUNDED_KINDS)
+            ):
+                keys_i64 = lengths_i64 if layer.kind == _AttentionKind.FULL else lengths_i64.clamp(max=layer.keys)
+                term = (keys_i64 * own_i64).sum().to(torch.float64) * (SCORE_PASSES * layer.width)
+            else:
+                if lengths_f64 is None:
+                    lengths_f64 = lengths.to(torch.float64)
+                    own_f64 = lengths_f64 if own_tokens is None else own_tokens.to(torch.float64)
+                per_token = SCORE_PASSES * layer.width * layer.score_keys(lengths_f64)
+                if layer.index_width:
+                    pooled_keys = lengths_f64 / (layer.rate * layer.index_pool)
+                    per_token = per_token + INDEX_PASSES * layer.index_width * pooled_keys
+                term = (per_token * own_f64).sum()
+            total = term if total is None else (total + term)
         return total
 
     def flops_per_token(self, seq_len: int) -> float:
@@ -131,9 +151,12 @@ class AttentionLayout:
 
     @cached_property
     def grouped(self) -> tuple[LayerAttention, ...]:
-        """Layers sharing a rule merged, widths summed, for one vectorized pass per rule."""
+        """Layers sharing a rule merged, widths summed, for one vectorized pass per rule (omitting no-attention
+        layers that contribute zero FLOPs)."""
         merged: dict[LayerAttention, LayerAttention] = {}
         for layer in self.layers:
+            if layer.kind == _AttentionKind.NONE and not layer.index_width:
+                continue
             rule = replace(layer, width=0.0, index_width=0.0)
             head = merged.get(rule, rule)
             merged[rule] = replace(

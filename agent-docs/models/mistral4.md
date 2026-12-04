@@ -12,7 +12,7 @@ Per-axis support: [Compatibility matrix](README.md#compatibility-matrix). `tests
 
 `EPMistral4MoELayer` (`halo/distributed/expert_parallel/families/mistral4.py`) replaces `Mistral4MoE`.
 
-- Routing: the EP layer calls `Mistral4TopkRouter` and keeps only its logits, since balancing and routing replay recompute the weights and indices. `route_tokens_to_experts` then runs the router's softmax and group-limited top-k itself. There is no `e_score_correction_bias`; `norm_topk_prob` and `routed_scaling_factor` are honored.
+- Routing: the EP layer projects router logits directly via `_linear_router_logits` (skipping `Mistral4TopkRouter.forward`'s duplicate softmax/group-topk, with `SEVERS_AUX_LOSS = True`) and runs `route_tokens_to_experts` once for softmax, balancing bias, routing replay, and group-limited top-k. There is no `e_score_correction_bias`; `norm_topk_prob` and `routed_scaling_factor` are honored.
 - Load balancing: Mistral4 has no bias slot, so `moe_balancing: bias_update` raises and the explicit `bias_update_transient` is the trainer-only opt-in ([balancing modes](../training-methods/callbacks.md#moe-balancing-modes)). `Mistral4ForCausalLM.forward` declares no `output_router_logits` parameter either, so `aux_loss` cannot work and `auto` resolves to `none` with a warning naming the transient opt-in.
 - Routed experts: `Mistral4Experts`, fused `gate_up_proj [E, 2M, H]` (F.linear convention; matmul-internal form `[E, H, 2M]`) and `down_proj [E, H, M]`. Same layout as Qwen3.5 / GLM-4, so the shared `EPMoELayerBase` fused-GLU helpers cover compute (Grouped GEMM on SM90+).
 - Shared expert: `Mistral4MLP`, replicated per rank, summed after DeepEP combine. Intermediate size = `moe_intermediate_size * n_shared_experts`, as wide as a routed expert. The shipped config launches with `HALO_EP_SHARED_OVERLAP=1`, which computes it on a side stream during the dispatch all-to-all; whether that shortens the step depends on the shape ([DeepEP](../infrastructure/deepep.md#dispatch-cost)).
@@ -33,7 +33,7 @@ and is clean to grouped-GEMM reduction noise.
 - The shared rope head. `kv_a_proj_with_mqa` produces one rotary K vector broadcast to all heads. The broadcast is materialized before the Ulysses all-to-all so the head-dim scatter has a contiguous tensor.
 - The llama-4 position scale. transformers' own `get_llama_4_attn_scale` multiplies Q after RoPE, in `_apply_rotary` on the local chunk before the all-to-all, read off the `position_ids` the decoder hands the attention. A `rope_parameters` without `llama_4_scaling_beta` or `original_max_position_embeddings` is refused at construction rather than trained unscaled.
 
-RoPE follows `config.rope_interleave`: rotate-half (`apply_rotary_pos_emb`) or interleaved pairs (`apply_rotary_pos_emb_interleave`).
+RoPE follows `config.rope_interleave`: rotate-half (`apply_rotary_pos_emb`) or interleaved pairs (`apply_rotary_pos_emb_interleave`). On CUDA without an active KV cache, `apply_mistral4_patches` runs MLA Q-RoPE + llama-4 scaling and KV-RoPE + head expansion on fused BSHD Triton kernels (`halo/kernels/mla_rotary.py`); set `HALO_MISTRAL4_MLA_KERNELS=0` to restore upstream's eager forward.
 
 ## TP
 
@@ -55,9 +55,7 @@ On save, gate/up shards are all-gathered, concatenated back into contiguous halv
 
 Liger upstream ships no `mistral4` applier; Halo covers `mistral4` from its own spec in `halo/model_loading/liger/family_specs.py`. A `mistral3` checkpoint resolves through its text tower: this spec for a `mistral4` tower, upstream's `mistral` applier for a Mistral Small 3.x one.
 
-With `use_liger_kernel: true` it swaps `Mistral4RMSNorm` for Liger's fused RMSNorm and `Mistral4MLP` for Halo's fused SwiGLU, routes cross-entropy through Liger, and offers the fused loss on `Mistral4ForCausalLM` for text-only checkpoints (off by default).
-
-`mistral3` checkpoints load as `Mistral3ForConditionalGeneration`, whose own head runs, so the Liger dispatch forces the fused loss off for them and keeps CE ([Liger Kernels](../optimization/liger-kernels.md#fused-loss-under-a-multimodal-wrapper)).
+With `use_liger_kernel: true` it swaps `Mistral4RMSNorm` for torch's fused `F.rms_norm` (`rms_norm_kernel="native"`) and `Mistral4MLP` for Halo's fused SwiGLU, and enables fused linear cross-entropy (`flce_default=True`) on both `Mistral4ForCausalLM` and the `Mistral3ForConditionalGeneration` wrapper head (`WRAPPER_CAUSAL_LM_HEADS`).
 
 RoPE stays unfused, as Liger's `liger_rotary_pos_emb` does not model YaRN with the llama-4 logarithmic scale. The spec leaves `rope` off, and `rope: true` in `liger_kernel_config` raises `NotImplementedError`.
 

@@ -18,6 +18,7 @@ from torch.distributed.tensor import DTensor
 from halo.checkpoint.parallel.ep import save_ep_gathered_checkpoint
 from halo.checkpoint.parallel.save import save_tokenizer
 from halo.distributed.parallelism_config import ParallelismConfig
+from halo.model_loading.liger.fused_modules import native_rms_norm_forward
 from halo.model_loading.parallel.loader import load_distributed_model
 from halo.models.moe.config_fields import require_expert_count
 from tests.common.checkpoint_io import save_context
@@ -108,8 +109,8 @@ def _mode_checks(model, pc: ParallelismConfig, args, family: MatrixFamily) -> di
     if args.liger:
         # Patched by subclassing the family's norm and binding Liger's forward, so the name stays.
         norm = type(model.model.norm)
-        checks["liger_rmsnorm_patched"] = (
-            getattr(norm, "_halo_liger_patched_role", None) == "rms_norm" and norm.forward is LigerRMSNorm.forward
+        checks["liger_rmsnorm_patched"] = getattr(norm, "_halo_liger_patched_role", None) == "rms_norm" and (
+            norm.forward in (LigerRMSNorm.forward, native_rms_norm_forward)
         )
     if args.family in FAMILY_CHECKS:
         checks |= FAMILY_CHECKS[args.family](model, layers, pc)

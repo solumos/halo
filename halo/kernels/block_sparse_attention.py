@@ -39,9 +39,13 @@ class DirectionConfigs(NamedTuple):
 
 
 # Tunable per SM major; any other takes ``DEFAULT_LAUNCH_CONFIG``.
-LAUNCH_CONFIGS = {10: DirectionConfigs(LaunchConfig(64, 4, 2), LaunchConfig(32, 4, 1))}
+LAUNCH_CONFIGS = {
+    9: DirectionConfigs(LaunchConfig(64, 4, 2), LaunchConfig(32, 4, 2)),
+    10: DirectionConfigs(LaunchConfig(64, 4, 2), LaunchConfig(32, 4, 1)),
+}
 DEFAULT_LAUNCH_CONFIG = DirectionConfigs(LaunchConfig(32, 4, 1), LaunchConfig(32, 4, 1))
 _NO_SOFTMAX = tl.constexpr(-1.0e20)
+_LOG2E = tl.constexpr(1.4426950408889634)
 
 # (dtype, device, head_dim, group tile, ratio, block-index dtype) of every binary compiled or warmed.
 _compiled_variants: set[tuple] = set()
@@ -83,13 +87,10 @@ def block_sparse_unsupported(
         return f"the block-sparse kernel needs a CUDA device, got {device}"
     shared_memory = torch.cuda.get_device_properties(device).shared_memory_per_block_optin
     for config in launch_configs(device):
-        # A bound on what one block holds: the K and V tiles of every pipeline stage, the fp32 copy of the V tile the
-        # forward's probability product reads, and the query tile.
+        # A bound on what one block holds: the K and V tiles of every pipeline stage and the query tile.
         element = torch.finfo(dtype).bits // 8
         needed = (
-            2 * config.keys * head_dim * element * config.stages
-            + config.keys * head_dim * 4
-            + group_tile(heads // kv_heads) * head_dim * element
+            2 * config.keys * head_dim * element * config.stages + group_tile(heads // kv_heads) * head_dim * element
         )
         if needed > shared_memory:
             return (
@@ -182,21 +183,20 @@ def _forward_kernel(
     accumulator = tl.zeros((G_PAD, D), tl.float32)
     running_max = tl.full((G_PAD,), _NO_SOFTMAX, tl.float32)
     running_sum = tl.zeros((G_PAD,), tl.float32)
+    scale_log2 = scale * _LOG2E
+    k_base = K + batch * ks0 + kv_head * ks1
+    v_base = V + batch * vs0 + kv_head * vs1
     for tile in range(0, tiles + 1):
         position, valid = _tile_keys(
             BLOCKS, row, block_topk, first, complete, selected, tiles, tail, tile, keys, RATIO, SLOTS
         )
-        key = tl.load(
-            K + batch * ks0 + kv_head * ks1 + position[None, :] * ks2 + lane[:, None], mask=valid[None, :], other=0.0
-        )
-        value = tl.load(
-            V + batch * vs0 + kv_head * vs1 + position[:, None] * vs2 + lane[None, :], mask=valid[:, None], other=0.0
-        )
-        scores = tl.where(valid[None, :], tl.dot(query, key) * scale, _NO_SOFTMAX)
+        key = tl.load(k_base + position[None, :] * ks2 + lane[:, None], mask=valid[None, :], other=0.0)
+        value = tl.load(v_base + position[:, None] * vs2 + lane[None, :], mask=valid[:, None], other=0.0)
+        scores = tl.where(valid[None, :], tl.dot(query, key) * scale_log2, _NO_SOFTMAX)
         new_max = tl.maximum(running_max, tl.max(scores, 1))
-        decay = tl.exp(running_max - new_max)
-        probs = tl.where(valid[None, :], tl.exp(scores - new_max[:, None]), 0.0)
-        accumulator = accumulator * decay[:, None] + tl.dot(probs, value.to(tl.float32), input_precision="tf32x3")
+        decay = tl.exp2(running_max - new_max)
+        probs = tl.where(valid[None, :], tl.exp2(scores - new_max[:, None]), 0.0)
+        accumulator = accumulator * decay[:, None] + tl.dot(probs.to(value.dtype), value)
         running_sum = running_sum * decay + tl.sum(probs, 1)
         running_max = new_max
     output = accumulator / tl.maximum(running_sum[:, None], 1.0e-20)
@@ -206,10 +206,10 @@ def _forward_kernel(
         mask=in_group[:, None],
     )
     heads = tl.num_programs(1) * GROUPS
-    # A query that sees no key keeps a logsumexp no score reaches, so the backward's probabilities there are zero.
+    # Stored in base-2 for the backward's ``exp2``. A query seeing no key keeps ``-_NO_SOFTMAX`` so backward probs are 0.
     tl.store(
         LSE + (batch * heads + head) * n_tokens + token,
-        tl.where(running_sum > 0, running_max + tl.log(running_sum), -_NO_SOFTMAX),
+        tl.where(running_sum > 0, running_max + tl.log2(running_sum), -_NO_SOFTMAX),
         mask=in_group,
     )
 
@@ -276,25 +276,28 @@ def _backward_kernel(
     lse = tl.load(LSE + (batch * heads + head) * n_tokens + token, mask=in_group, other=-_NO_SOFTMAX)
     grad_query = tl.zeros((G_PAD, D), tl.float32)
     kv_base = ((batch * tl.num_programs(1) + kv_head) * n_tokens) * D
+    scale_log2 = scale * _LOG2E
+    k_base = K + batch * ks0 + kv_head * ks1
+    v_base = V + batch * vs0 + kv_head * vs1
+    dk_base = DK + kv_base
+    dv_base = DV + kv_base
     for tile in range(0, tiles + 1):
         position, valid = _tile_keys(
             BLOCKS, row, block_topk, first, complete, selected, tiles, tail, tile, keys, RATIO, SLOTS
         )
-        key = tl.load(
-            K + batch * ks0 + kv_head * ks1 + position[None, :] * ks2 + lane[:, None], mask=valid[None, :], other=0.0
+        key = tl.load(k_base + position[None, :] * ks2 + lane[:, None], mask=valid[None, :], other=0.0)
+        value = tl.load(v_base + position[None, :] * vs2 + lane[:, None], mask=valid[None, :], other=0.0)
+        probs = tl.where(
+            valid[None, :] & in_group[:, None], tl.exp2(tl.dot(query, key) * scale_log2 - lse[:, None]), 0.0
         )
-        value = tl.load(
-            V + batch * vs0 + kv_head * vs1 + position[None, :] * vs2 + lane[:, None], mask=valid[None, :], other=0.0
-        )
-        probs = tl.where(valid[None, :] & in_group[:, None], tl.exp(tl.dot(query, key) * scale - lse[:, None]), 0.0)
         grad_probs = tl.dot(grad_output, value)
         grad_scores = probs * (grad_probs - delta[:, None]) * scale
         grad_query += tl.dot(grad_scores.to(query.dtype), tl.trans(key))
         grad_key = tl.dot(tl.trans(grad_scores).to(query.dtype), query)
         grad_value = tl.dot(tl.trans(probs).to(grad_output.dtype), grad_output)
-        cells = kv_base + position[:, None] * D + lane[None, :]
-        tl.atomic_add(DK + cells, grad_key, mask=valid[:, None], sem="relaxed")
-        tl.atomic_add(DV + cells, grad_value, mask=valid[:, None], sem="relaxed")
+        cells = position[:, None] * D + lane[None, :]
+        tl.atomic_add(dk_base + cells, grad_key, mask=valid[:, None], sem="relaxed")
+        tl.atomic_add(dv_base + cells, grad_value, mask=valid[:, None], sem="relaxed")
     # The gradient is laid out as the output is.
     tl.store(
         DQ + batch * os0 + head[:, None] * os1 + token * os2 + lane[None, :],

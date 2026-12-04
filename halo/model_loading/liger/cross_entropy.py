@@ -15,12 +15,14 @@ import triton.language as tl
 from liger_kernel.ops.cross_entropy import MAX_FUSED_SIZE, element_mul_kernel, liger_cross_entropy_kernel
 from liger_kernel.ops.utils import amp_custom_bwd, amp_custom_fwd
 from liger_kernel.transformers import LigerCrossEntropyLoss
+from liger_kernel.transformers import functional as liger_functional
 from liger_kernel.transformers.functional import (
     CrossEntropyOutput,
 )
 from liger_kernel.transformers.functional import (
     liger_fused_linear_cross_entropy as _UPSTREAM_FLCE,
 )
+from liger_kernel.transformers.model import loss_utils as liger_loss_utils
 from liger_kernel.transformers.model.loss_utils import (
     LigerForCausalLMLoss as _UPSTREAM_CAUSAL_LM_LOSS,
 )
@@ -878,10 +880,23 @@ _LOSS_UTILS_NN = _AttributeOverride(
     nn, functional=_AttributeOverride(nn.functional, cross_entropy=liger_cross_entropy)
 )
 
+# Upstream Liger causal-LM forwards reach FLCE through ``liger_loss_utils.F.liger_fused_linear_cross_entropy``, so
+# overriding ``F`` there routes delegating and upstream families through the sync-free FLCE without rebinding
+# ``liger_kernel.transformers.functional``.
+_LIGER_LOSS_UTILS_F = _AttributeOverride(
+    liger_functional, liger_fused_linear_cross_entropy=liger_fused_linear_cross_entropy
+)
+
 
 def patch_loss_utils_cross_entropy() -> None:
     """Route ``transformers.loss.loss_utils``' cross-entropy through Liger. Idempotent."""
     loss_utils.nn = _LOSS_UTILS_NN
+
+
+def patch_liger_fused_linear_cross_entropy() -> None:
+    """Route upstream ``liger_kernel.transformers.model.loss_utils``'s FLCE through the sync-free wrapper.
+    Idempotent."""
+    liger_loss_utils.F = _LIGER_LOSS_UTILS_F
 
 
 def _resolve_fused_scoring(model: nn.Module, skip_logits: bool | None, has_labels: bool) -> tuple[bool, HeadTransform]:
@@ -891,6 +906,12 @@ def _resolve_fused_scoring(model: nn.Module, skip_logits: bool | None, has_label
         raise ValueError("skip_logits is True, but labels and shift_labels are None")
     if skip_logits is None:
         skip_logits = model.training and has_labels
+    # PEFT wrappers (LoRA or modules_to_save) on lm_head cannot be bypassed through raw lm_head.weight without
+    # crashing or dropping the adapter delta; fall back to the unfused head path.
+    if skip_logits and (
+        not isinstance(model.lm_head, nn.Linear) or type(model.lm_head).forward is not nn.Linear.forward
+    ):
+        skip_logits = False
     transform = resolve_head_transform_spec(type(model)).transform(model.config)
     return skip_logits, transform
 
@@ -928,10 +949,8 @@ def _fused_transform_causal_lm_loss(
     model: nn.Module, transform: HeadTransform, hidden_states: torch.Tensor, labels, shift_labels, kwargs: dict
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Fused linear cross-entropy for a head with ``softcap`` or ``vocab_size`` truncation via
-    :func:`fused_head_ce_sum` on CUDA when ``lm_head`` is a plain ``nn.Linear``, else eager head projection."""
-    lm_head = model.lm_head
-    is_plain_linear = isinstance(lm_head, nn.Linear) and type(lm_head).forward is nn.Linear.forward
-    if is_plain_linear and transform.logit_scale is not None and lm_head.bias is not None:
+    :func:`fused_head_ce_sum` on CUDA (or chunked torch logits on CPU)."""
+    if transform.logit_scale is not None and getattr(model.lm_head, "bias", None) is not None:
         raise ValueError(
             f"Liger fused_linear_cross_entropy folds logit_scale onto the hidden states, but "
             f"{type(model).__name__} carries an lm_head bias — the fused loss would silently "
@@ -952,20 +971,16 @@ def _fused_transform_causal_lm_loss(
     flat_targets = shift_labels.reshape(-1).to(flat_hidden.device)
     num_items_in_batch = kwargs.get("num_items_in_batch")
     return_token_accuracy = bool(kwargs.get("return_token_accuracy", False))
+    frozen_head = (not torch.is_grad_enabled()) or (
+        not model.lm_head.weight.requires_grad and (model.lm_head.bias is None or not model.lm_head.bias.requires_grad)
+    )
 
-    if is_plain_linear and flat_hidden.is_cuda and flat_targets.numel() > 0:
-        frozen_head = (not torch.is_grad_enabled()) or (
-            not lm_head.weight.requires_grad and (lm_head.bias is None or not lm_head.bias.requires_grad)
-        )
+    if flat_hidden.is_cuda and flat_targets.numel() > 0:
         reduction = "sum" if num_items_in_batch is not None else "mean"
-        weight, bias, valid_vocab = _aligned_kept_rows(transform, lm_head.weight, lm_head.bias)
+        weight, bias, valid_vocab = _aligned_kept_rows(transform, model.lm_head.weight, model.lm_head.bias)
         if frozen_head:
             weight, bias = weight.detach(), None if bias is None else bias.detach()
         scaled_hidden = transform.scale_hidden(flat_hidden)
-        if not torch.is_autocast_enabled() and weight.dtype != scaled_hidden.dtype:
-            weight = weight.to(scaled_hidden.dtype)
-            if bias is not None and bias.dtype != scaled_hidden.dtype:
-                bias = bias.to(scaled_hidden.dtype)
         if liger_fused_linear_cross_entropy is _DEFAULT_SYNC_FREE_FLCE and _can_use_sync_free_flce(
             scaled_hidden, weight, flat_targets, bias, reduction=reduction
         ):
@@ -990,12 +1005,12 @@ def _fused_transform_causal_lm_loss(
                 denom = (
                     num_items_in_batch.to(device=loss.device, dtype=loss.dtype)
                     if torch.is_tensor(num_items_in_batch)
-                    else torch.tensor(float(num_items_in_batch), device=loss.device, dtype=loss.dtype)
+                    else float(num_items_in_batch)
                 )
-                loss = torch.where(denom > 0, loss / denom.clamp(min=1), loss * 0.0)
+                loss = loss / denom
             return loss, token_accuracy
         loss_sum, predicted_tokens = fused_head_ce_sum(
-            lm_head,
+            model.lm_head,
             transform,
             flat_hidden,
             flat_targets,
@@ -1004,12 +1019,12 @@ def _fused_transform_causal_lm_loss(
             return_predicted_tokens=return_token_accuracy,
         )
     else:
-        logits = transform.project(lm_head, flat_hidden)
-        loss_sum = (
-            cross_entropy_sum(logits, flat_targets)
-            if ignore_index == LABEL_IGNORE_INDEX
-            else F.cross_entropy(logits.float(), flat_targets, ignore_index=ignore_index, reduction="sum")
-        )
+        weight, bias = transform.kept_rows(model.lm_head.weight, model.lm_head.bias)
+        if frozen_head:
+            weight, bias = weight.detach(), None if bias is None else bias.detach()
+        logits = F.linear(transform.scale_hidden(flat_hidden), weight, bias)
+        logits = transform.scale_logits(logits.float())
+        loss_sum = F.cross_entropy(logits, flat_targets, ignore_index=ignore_index, reduction="sum")
         predicted_tokens = logits.detach().argmax(dim=-1) if return_token_accuracy else None
 
     valid_count: torch.Tensor | None = None
@@ -1018,9 +1033,9 @@ def _fused_transform_causal_lm_loss(
         denom = (
             num_items_in_batch.to(device=loss_sum.device, dtype=loss_sum.dtype)
             if torch.is_tensor(num_items_in_batch)
-            else torch.tensor(float(num_items_in_batch), device=loss_sum.device, dtype=loss_sum.dtype)
+            else float(num_items_in_batch)
         )
-        loss = torch.where(denom > 0, loss_sum / denom.clamp(min=1), loss_sum * 0.0)
+        loss = loss_sum / denom
     else:
         valid_mask = flat_targets != ignore_index
         valid_count = valid_mask.sum()
@@ -1135,23 +1150,69 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
             else:
                 logits = transform.project(self.lm_head, kept_hidden_states)
             if labels is not None or shift_labels is not None:
+                unfused_loss_kwargs = {k: v for k, v in loss_kwargs.items() if k != "return_token_accuracy"}
                 loss = self.loss_function(
-                    logits=logits, labels=labels, shift_labels=shift_labels, vocab_size=logits.shape[-1], **loss_kwargs
+                    logits=logits,
+                    labels=labels,
+                    shift_labels=shift_labels,
+                    vocab_size=logits.shape[-1],
+                    **unfused_loss_kwargs,
                 )
 
         # Liger's own output class: TRL reads token_accuracy off it whenever use_liger_kernel is on.
-        return LigerMoeCausalLMOutputWithPast(
-            loss=loss,
-            aux_loss=None,
-            token_accuracy=token_accuracy,
-            logits=logits,
-            cache=getattr(outputs, cache_name),
-            hidden_states=outputs.hidden_states,
-            attentions=outputs.attentions,
-            router_logits=getattr(outputs, "router_logits", None),
-        )
+        output_kwargs = {
+            "loss": loss,
+            "aux_loss": None,
+            "logits": logits,
+            "cache": getattr(outputs, cache_name),
+            "hidden_states": outputs.hidden_states,
+            "attentions": outputs.attentions,
+            "router_logits": getattr(outputs, "router_logits", None),
+        }
+        if not hasattr(outputs, "image_outputs"):
+            return LigerMoeCausalLMOutputWithPast(token_accuracy=token_accuracy, **output_kwargs)
+        result = LigerMoeCausalLMOutputWithPast(token_accuracy=token_accuracy, **output_kwargs)
+        result.image_outputs = outputs.image_outputs
+        return result
 
     return lce_forward
+
+
+def build_wrapper_lce_forward(
+    orig_forward: Callable,
+    router_aux_loss_in_head: bool = False,
+    fp32_logits: bool = False,
+) -> Callable:
+    """Wrap :func:`build_lce_forward` while keeping ``orig_forward``'s parameters (such as ``pixel_values`` and
+    ``image_sizes``) plus ``skip_logits`` in ``inspect.signature`` and preserving this module on ``__module__``."""
+    orig_sig = inspect.signature(orig_forward)
+    lce_forward = build_lce_forward(router_aux_loss_in_head, fp32_logits)
+    params = list(orig_sig.parameters.values())
+    if "skip_logits" not in orig_sig.parameters:
+        skip_param = inspect.Parameter("skip_logits", inspect.Parameter.KEYWORD_ONLY, default=None)
+        if params and params[-1].kind is inspect.Parameter.VAR_KEYWORD:
+            params.insert(-1, skip_param)
+        else:
+            params.append(skip_param)
+    wrapper_sig = orig_sig.replace(parameters=params)
+
+    @takes_legacy_cache_names
+    def wrapper_lce_forward(self, *args, **kwargs):
+        skip_logits = kwargs.pop("skip_logits", None)
+        bound = orig_sig.bind(self, *args, **kwargs)
+        bound.apply_defaults()
+        call_kwargs = {}
+        for name, value in bound.arguments.items():
+            if name == "self":
+                continue
+            if orig_sig.parameters[name].kind is inspect.Parameter.VAR_KEYWORD:
+                call_kwargs.update(value)
+            else:
+                call_kwargs[name] = value
+        return lce_forward(self, skip_logits=skip_logits, **call_kwargs)
+
+    wrapper_lce_forward.__signature__ = wrapper_sig
+    return wrapper_lce_forward
 
 
 class FusedHeadLossUnavailable(ValueError):
@@ -1179,10 +1240,6 @@ def fused_head_ce_sum(
         weight_aligned = weight_aligned.detach()
         bias_aligned = None if bias_aligned is None else bias_aligned.detach()
     scaled_hidden = transform.scale_hidden(hidden)
-    if not torch.is_autocast_enabled() and weight_aligned.dtype != scaled_hidden.dtype:
-        weight_aligned = weight_aligned.to(scaled_hidden.dtype)
-        if bias_aligned is not None and bias_aligned.dtype != scaled_hidden.dtype:
-            bias_aligned = bias_aligned.to(scaled_hidden.dtype)
     if liger_fused_linear_cross_entropy is _DEFAULT_SYNC_FREE_FLCE and _can_use_sync_free_flce(
         scaled_hidden, weight_aligned, targets, bias_aligned, reduction="sum"
     ):
@@ -1207,10 +1264,6 @@ def fused_head_ce_sum(
     weight, bias = transform.kept_rows(head.weight, head.bias)
     if frozen_head:
         weight, bias = weight.detach(), None if bias is None else bias.detach()
-    if not torch.is_autocast_enabled() and weight.dtype != scaled_hidden.dtype:
-        weight = weight.to(scaled_hidden.dtype)
-        if bias is not None and bias.dtype != scaled_hidden.dtype:
-            bias = bias.to(scaled_hidden.dtype)
     fused_hidden = scaled_hidden * transform.logit_scale if transform.logit_scale is not None else scaled_hidden
     result = liger_fused_linear_cross_entropy(
         fused_hidden,

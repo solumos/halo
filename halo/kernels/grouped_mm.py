@@ -35,7 +35,7 @@ class _GroupedMMFunction(Function):
 
     @staticmethod
     def forward(ctx, mat_a, mat_b, offs):
-        if offs is not None:
+        if offs is not None and offs.dtype != torch.int32:
             offs = offs.to(torch.int32)
         ctx.save_for_backward(
             mat_a if mat_b.requires_grad else None,

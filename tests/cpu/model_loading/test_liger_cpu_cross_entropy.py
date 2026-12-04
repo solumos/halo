@@ -5,6 +5,8 @@ import inspect
 import pytest
 import torch
 import torch.nn.functional as F
+from liger_kernel.transformers import functional as liger_functional
+from liger_kernel.transformers.model import loss_utils as liger_loss_utils
 
 from halo.model_loading.liger import cross_entropy
 from halo.model_loading.liger.cross_entropy import liger_cross_entropy
@@ -44,6 +46,20 @@ def test_sync_free_path_guards_and_no_grad_detach(monkeypatch):
     liger_cross_entropy(sub_logits, sub_target)
     assert fallback == ["default"]
     assert seen == []
+
+
+def test_scoped_flce_patch_leaves_liger_functional_untouched():
+    original_f = liger_loss_utils.F
+    original_fn = liger_functional.liger_fused_linear_cross_entropy
+    try:
+        cross_entropy.patch_liger_fused_linear_cross_entropy()
+        assert liger_loss_utils.F.liger_fused_linear_cross_entropy is cross_entropy.liger_fused_linear_cross_entropy
+        assert liger_functional.liger_fused_linear_cross_entropy is original_fn
+        before = liger_loss_utils.F
+        cross_entropy.patch_liger_fused_linear_cross_entropy()
+        assert liger_loss_utils.F is before
+    finally:
+        liger_loss_utils.F = original_f
 
 
 def test_flce_fallback_binds_upstream_signature(monkeypatch):

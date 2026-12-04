@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import functools
+import importlib
 import inspect
 from collections.abc import Callable
 from types import MethodType, ModuleType
@@ -11,17 +12,20 @@ import torch
 import torch.nn as nn
 from fla.modules import FusedRMSNormGated
 from liger_kernel.transformers import LigerRMSNorm
+from liger_kernel.transformers import rms_norm as liger_rms_norm_mod
 from liger_kernel.transformers.rope import liger_rotary_pos_emb
 
 from halo.kernels.fused_glu import resolve_fused_glu_mul
-from halo.kernels.rms_norm import fused_rms_norm, supports_fused_rms_norm
-from halo.model_loading.liger.cross_entropy import build_lce_forward
-from halo.model_loading.liger.family_specs import LigerFamilySpec
+from halo.kernels.rms_norm import fused_rms_norm, is_narrow_rms_norm, supports_fused_rms_norm
+from halo.model_loading.liger.cross_entropy import build_lce_forward, build_wrapper_lce_forward
+from halo.model_loading.liger.family_specs import WRAPPER_CAUSAL_LM_HEADS, LigerFamilySpec
 from halo.models.gradient_checkpointing import patch_layer_forward
 
 # Marks a class a role swap produced, so a second application (TRL re-applies after the load) is a no-op
 # instead of stacking subclasses.
 _PATCHED_MARKER = "_halo_liger_patched_role"
+_WRAPPER_LCE_MARKER = "_halo_wrapper_lce_head"
+_WRAPPER_HEAD_CLASS_NAMES = frozenset(class_name for _, class_name in WRAPPER_CAUSAL_LM_HEADS.values())
 
 # The resolved fused activation-and-multiply, latched per module at construction.
 _GLU_MUL_ATTR = "_halo_glu_mul"
@@ -77,9 +81,50 @@ def _norm_epsilon(module: nn.Module) -> float:
     return eps
 
 
+# Captured before any patch so the fallback below cannot recurse.
+_UPSTREAM_LIGER_RMS_NORM_FN = liger_rms_norm_mod.LigerRMSNormFunction
+
+
+class _FusedLigerRMSNormDispatch:
+    """Drop-in ``LigerRMSNormFunction`` routing plain CUDA calls (``offset=0``/``1`` llama/gemma) through our faster
+    1-D/2-D single-pass Triton RMSNorm or ``F.rms_norm``, leaving ``LigerRMSNorm.forward`` intact."""
+
+    @staticmethod
+    def apply(
+        hidden_states: torch.Tensor,
+        weight: torch.Tensor,
+        eps: float,
+        offset: float = 0.0,
+        casting_mode: str = "llama",
+        in_place: bool = True,
+        row_mode=None,
+    ) -> torch.Tensor:
+        if (
+            row_mode is None
+            and casting_mode in ("llama", "gemma")
+            and offset in (0.0, 1.0)
+            and supports_fused_rms_norm(hidden_states, weight)
+        ):
+            if (
+                casting_mode == "gemma"
+                and offset == 0.0
+                and weight.dtype == hidden_states.dtype
+                and not is_narrow_rms_norm(hidden_states)
+            ):
+                return torch.nn.functional.rms_norm(hidden_states, (hidden_states.shape[-1],), weight, eps)
+            return fused_rms_norm(hidden_states, weight, eps, casting_mode=casting_mode, offset=offset)
+        return _UPSTREAM_LIGER_RMS_NORM_FN.apply(hidden_states, weight, eps, offset, casting_mode, in_place, row_mode)
+
+
+def patch_liger_rms_norm() -> None:
+    """Route ``LigerRMSNorm.forward`` through :class:`_FusedLigerRMSNormDispatch` while keeping
+    ``LigerRMSNorm.forward`` identity intact. Idempotent."""
+    liger_rms_norm_mod.LigerRMSNormFunction = _FusedLigerRMSNormDispatch
+
+
 def native_rms_norm_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-    """``x * rsqrt(mean(x²) + eps) * w`` through torch's fused kernel (same-dtype gemma / weightless) or our
-    single-pass Triton kernel (llama mode and mixed-dtype gemma, avoiding a 2-kernel split or fp32 activation copy)."""
+    """``x * rsqrt(mean(x²) + eps) * w`` through torch's fused kernel (same-dtype wide gemma / weightless) or our
+    single-pass Triton kernel (llama mode, mixed-dtype gemma, and narrow multi-row gemma QK-norms)."""
     weight = self.weight if getattr(self, "with_scale", True) else None
     shape, eps = (hidden_states.shape[-1],), _norm_epsilon(self)
     if self.native_rms_casting_mode == "llama":
@@ -87,10 +132,13 @@ def native_rms_norm_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
             return fused_rms_norm(hidden_states, weight, eps, casting_mode="llama")
         normed = torch.nn.functional.rms_norm(hidden_states, shape, None, eps)
         return normed if weight is None else weight * normed
-    if weight is not None and weight.dtype != hidden_states.dtype:
+    if weight is not None and (weight.dtype != hidden_states.dtype or is_narrow_rms_norm(hidden_states)):
         if supports_fused_rms_norm(hidden_states, weight):
             return fused_rms_norm(hidden_states, weight, eps, casting_mode="gemma")
-        return torch.nn.functional.rms_norm(hidden_states.float(), shape, weight.float(), eps).type_as(hidden_states)
+        if weight.dtype != hidden_states.dtype:
+            return torch.nn.functional.rms_norm(hidden_states.float(), shape, weight.float(), eps).type_as(
+                hidden_states
+            )
     return torch.nn.functional.rms_norm(hidden_states, shape, weight, eps)
 
 
@@ -247,6 +295,19 @@ def apply_fused_modules(module: ModuleType, spec: LigerFamilySpec, flags: dict) 
     return patched
 
 
+def apply_wrapper_lce_head(wrapper_target: tuple[str, str], spec: LigerFamilySpec) -> str:
+    """Patch a composite wrapper's ``*ForConditionalGeneration.forward`` with :func:`build_wrapper_lce_forward`.
+    Idempotent."""
+    module_path, class_name = wrapper_target
+    module = importlib.import_module(module_path)
+    cls = _named_class(module, class_name, spec)
+    if not getattr(cls.forward, _WRAPPER_LCE_MARKER, False):
+        wrapper_forward = build_wrapper_lce_forward(cls.forward, spec.router_aux_loss_in_head, spec.fp32_logits)
+        setattr(wrapper_forward, _WRAPPER_LCE_MARKER, True)
+        patch_layer_forward(cls, wrapper_forward)
+    return f"FusedLinearCrossEntropy({class_name})"
+
+
 def _bind_forward(module: nn.Module, forward: Callable) -> None:
     """Install the module-level ``forward`` on one instance as a partial, which pickles the function by
     reference where a bound method would unpickle to the class's own ``forward``."""
@@ -283,7 +344,15 @@ def apply_fused_modules_to_model(model, spec: LigerFamilySpec, flags: dict) -> N
             if fused_mul is not None:
                 setattr(module, _GLU_MUL_ATTR, fused_mul)
                 _bind_forward(module, _fused_glu_forward)
-    if flags.get("fused_linear_cross_entropy") and type(model).__name__ in spec.causal_lm:
+    if flags.get("fused_linear_cross_entropy"):
         # A bound method, not `_bind_forward`: the closure cannot be pickled by reference anyway, and
         # `_liger_fused_head_installed` detects the head by the function's module, which a partial hides.
-        model.forward = MethodType(_lce_forward_for_class(type(model), spec), model)
+        model_cls_name = type(model).__name__
+        if model_cls_name in spec.causal_lm:
+            model.forward = MethodType(_lce_forward_for_class(type(model), spec), model)
+        elif model_cls_name in _WRAPPER_HEAD_CLASS_NAMES and not getattr(model.forward, _WRAPPER_LCE_MARKER, False):
+            wrapper_forward = build_wrapper_lce_forward(
+                type(model).forward, spec.router_aux_loss_in_head, spec.fp32_logits
+            )
+            setattr(wrapper_forward, _WRAPPER_LCE_MARKER, True)
+            model.forward = MethodType(wrapper_forward, model)

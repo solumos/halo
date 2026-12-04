@@ -350,7 +350,7 @@
    ],
    "rms_norm_casting_mode": "llama",
    "rms_norm_offset": 0.0,
-   "rms_norm_kernel": "liger",
+   "rms_norm_kernel": "native",
    "gated_rms_norm": [],
    "glu_mlp": [
     "Mistral4MLP"
@@ -361,7 +361,7 @@
    "fp32_logits": false,
    "router_aux_loss_in_head": false,
    "rope": false,
-   "flce_default": false,
+   "flce_default": true,
    "remote_classes": [],
    "delegates_to_upstream": false,
    "upstream_off": []
@@ -376,7 +376,7 @@
    ],
    "rms_norm_casting_mode": "llama",
    "rms_norm_offset": 0.0,
-   "rms_norm_kernel": "liger",
+   "rms_norm_kernel": "native",
    "gated_rms_norm": [],
    "glu_mlp": [],
    "causal_lm": [
@@ -448,7 +448,7 @@
    ],
    "rms_norm_casting_mode": "llama",
    "rms_norm_offset": 0.0,
-   "rms_norm_kernel": "liger",
+   "rms_norm_kernel": "native",
    "gated_rms_norm": [],
    "glu_mlp": [
     "LagunaMLP"
@@ -480,7 +480,7 @@
    ],
    "rms_norm_casting_mode": "llama",
    "rms_norm_offset": 0.0,
-   "rms_norm_kernel": "liger",
+   "rms_norm_kernel": "native",
    "gated_rms_norm": [
     "Glm5NextTextRMSNormGated"
    ],
@@ -723,7 +723,7 @@
    ],
    "rms_norm_casting_mode": "llama",
    "rms_norm_offset": 0.0,
-   "rms_norm_kernel": "liger",
+   "rms_norm_kernel": "native",
    "gated_rms_norm": [],
    "glu_mlp": [],
    "causal_lm": [],
@@ -797,7 +797,7 @@
    ],
    "rms_norm_casting_mode": "llama",
    "rms_norm_offset": 0.0,
-   "rms_norm_kernel": "liger",
+   "rms_norm_kernel": "native",
    "gated_rms_norm": [],
    "glu_mlp": [],
    "causal_lm": [
@@ -821,7 +821,7 @@
    ],
    "rms_norm_casting_mode": "llama",
    "rms_norm_offset": 0.0,
-   "rms_norm_kernel": "liger",
+   "rms_norm_kernel": "native",
    "gated_rms_norm": [],
    "glu_mlp": [],
    "causal_lm": [
@@ -869,7 +869,7 @@
    ],
    "rms_norm_casting_mode": "llama",
    "rms_norm_offset": 0.0,
-   "rms_norm_kernel": "liger",
+   "rms_norm_kernel": "native",
    "gated_rms_norm": [],
    "glu_mlp": [
     "Cohere2MoeMLP"
@@ -942,7 +942,7 @@
    ],
    "rms_norm_casting_mode": "llama",
    "rms_norm_offset": 0.0,
-   "rms_norm_kernel": "liger",
+   "rms_norm_kernel": "native",
    "gated_rms_norm": [],
    "glu_mlp": [
     "BailingMoeV2MLP"
@@ -969,7 +969,7 @@
    ],
    "rms_norm_casting_mode": "llama",
    "rms_norm_offset": 0.0,
-   "rms_norm_kernel": "liger",
+   "rms_norm_kernel": "native",
    "gated_rms_norm": [],
    "glu_mlp": [
     "BailingMoeV3MLP"

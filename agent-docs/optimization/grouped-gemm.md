@@ -59,9 +59,7 @@ Around the kernel sit the token permutation and, for expert-bias models (GptOss)
 
 PyTorch's default backward for a duplicate-valued gather is `index_add_`, whose bf16 kernel has no native atomic add and emulates one with a CAS loop that serializes under the duplicate-row contention. On a profiled gpt-oss-20b EP step that atomic scatter took about 20% of all GPU time and lengthened the DeepEP combine wait.
 
-Never let a duplicate-valued gather fall back to the default `index_add_` backward in a training forward. Both gathers route through custom autograd Functions that keep the gather forward and replace the backward: `MoEGatherPermute` and `MoEExpertBiasGather` (`halo/kernels/moe_permute.py`).
-
-The bias gather, `MoEExpertBiasGather` in `EPGptOssMoELayer`'s grouped path, computes `grad_bias` as one GEMM, `onehot(eids)ᵀ @ grad_out`, accumulated in fp32 on the tensor cores for a bf16 bias. It takes no atomic and is more accurate than the bf16 atomic add.
+Never let a duplicate-valued gather fall back to the default `index_add_` backward in a training forward. Token gathers route through `MoEGatherPermute` (`halo/kernels/moe_permute.py`), and GptOss's per-expert biases fuse directly into the GLU (`halo/kernels/fused_glu.py`) and `MoEWeightedUnpermute` kernels, reducing `grad_bias` without atomics via `sum_by_expert_offs` (`onehot(eids)ᵀ @ grad_out` in fp32-accumulated bf16 up to 64 local experts, split-K Triton segmented sum beyond that or for fp16/fp32). `MoEExpertBiasGather` remains as the standalone atomic-free bias gather primitive.
 
 On that gpt-oss-20b EP step the atomic-free path runs about 5× faster than the default backward, and board power rises from about 34% to about 56% of the limit. Plain FSDP with grouped GEMM runs about 1.65× faster. The loss curve is identical.
 
@@ -133,9 +131,9 @@ At model load the EP MoE layer enables grouped GEMM when `use_grouped_gemm` is o
 ## Supported models
 
 Every EP MoE family ([roster](../parallelism/expert-parallelism.md#supported-models)) uses grouped GEMM, and
-the call count follows the stored weight layout. A family keeping the fused `gate_up_proj` pair runs 2 calls
-(gate_up + down). Three store the halves apart and run 3 (gate + up + down): Qwen3 MoE splits its pre-fused
-tensors at init, GPT-OSS de-interleaves its interleaved pair, and Bailing/Ling stacks its per-expert modules.
+the call count follows the stored weight layout. A family keeping the fused `gate_up_proj` pair — including GPT-OSS
+via its interleaved Triton GLU+bias kernel — runs 2 calls (gate_up + down). Two store the halves apart and run 3
+(gate + up + down): Qwen3 MoE splits its pre-fused tensors at init, and Bailing/Ling stacks its per-expert modules.
 Nemotron-H's experts have no gate and run 2 (up + down).
 
 The GLU activation and multiply run as one fused Triton kernel wherever the family's activation allows
@@ -169,7 +167,7 @@ All EP MoE layers store expert weights in matmul convention `[E, K, N]` (so `A @
 - **Qwen3**: pre-fused `gate_up_proj [E, 2M, H]` chunked to gate/up and transposed to `[E, H, M]`; `down_proj [E, H, M]` to `[E, M, H]` (`EPQwen3MoELayer` raises at construction if the experts container is not pre-fused).
 - **Fused-GLU families** (everything but Qwen3, Bailing, GptOss and Nemotron-H): transposed from `F.linear` convention in `_init_fused_glu_params`, `gate_up_proj` to `[E, H, 2M]` and `down_proj` to `[E, M, H]`.
 - **Nemotron-H**: `up_proj` and `down_proj` transposed the same way, at the latent's width L in place of the hidden's: `[E, L, M]` and `[E, M, L]`.
-- **GptOss**: matmul convention natively; the interleaved `gate_up_proj [E, H, 2M]` (`[g0,u0,g1,u1,…]`) is de-interleaved at init into `gate_proj_gmm`/`up_proj_gmm [E, H, M]` (even/odd cols), avoiding stride-2 slicing on `grouped_mm` output.
+- **GptOss**: matmul convention natively; the interleaved `gate_up_proj [E, H, 2M]` (`[g0,u0,g1,u1,…]`) stays interleaved outside ETP and is read in place by the fused interleaved Triton GLU+bias kernel (ETP still de-interleaves to `gate_proj`/`up_proj`).
 
 Each family's `ExpertLayout` reverses its conversion on save, so checkpoints stay compatible with the original architecture and non-EP inference. See [Checkpoints](../reference/checkpoints.md).
 
