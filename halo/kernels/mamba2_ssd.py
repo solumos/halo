@@ -1405,7 +1405,7 @@ def _ssd_forward_impl(
     is_fp32 = x.dtype == torch.float32
     stages = 2 if is_fp32 else 3
     dstate_cap = 64 if is_fp32 else 128
-    dstate_warps = 4 if is_fp32 or dstate <= 64 else 8
+    dstate_bk_cap = 64 if is_fp32 else 32
 
     x, x_sl = _ensure_token_strided(x)
     dt_raw, dt_sl = _ensure_token_strided(dt_raw)
@@ -1449,9 +1449,9 @@ def _ssd_forward_impl(
         num_warps=4,
     )
 
-    # Stage 2: intra-chunk final states
+    # Stage 2: intra-chunk final states (BLOCK_K=32, 4 warps improves Hopper occupancy at dstate=128)
     chunk_states = torch.empty((batch, nchunks, nheads, headdim, dstate), device=device, dtype=torch.float32)
-    bm2, bn2, bk2 = _tile_dim(headdim), _tile_dim(dstate, dstate_cap), _tile_dim(chunk_size)
+    bm2, bn2, bk2 = _tile_dim(headdim), _tile_dim(dstate, dstate_cap), _tile_dim(chunk_size, dstate_bk_cap)
     _chunk_state_fwd_kernel[(triton.cdiv(headdim, bm2) * triton.cdiv(dstate, bn2), batch * nheads, nchunks)](
         x,
         B,
@@ -1473,7 +1473,7 @@ def _ssd_forward_impl(
         BLOCK_K=bk2,
         HAS_SEQ_IDX=has_seq,
         IS_FP32=is_fp32,
-        num_warps=dstate_warps,
+        num_warps=4,
         num_stages=stages,
     )
 
@@ -1506,8 +1506,8 @@ def _ssd_forward_impl(
     )
     del chunk_states
 
-    # Stage 4: grouped CB = C @ B^T (lower-triangular blocks only; stored in x.dtype to halve HBM & saved VRAM)
-    CB = torch.empty((batch, nchunks, ngroups, chunk_size, chunk_size), device=device, dtype=x.dtype)
+    # Stage 4: grouped CB = C @ B^T (lower-triangular blocks only; fp32 preserves scan/gradient precision)
+    CB = torch.empty((batch, nchunks, ngroups, chunk_size, chunk_size), device=device, dtype=torch.float32)
     bm4, bn4, bk4 = _tile_dim(chunk_size), _tile_dim(chunk_size), _tile_dim(dstate)
     _bmm_chunk_fwd_kernel[(triton.cdiv(chunk_size, bm4) * triton.cdiv(chunk_size, bn4), nchunks, batch * ngroups)](
         C,
@@ -1593,7 +1593,7 @@ def _ssd_backward_impl(
     is_fp32 = x.dtype == torch.float32
     stages = 2 if is_fp32 else 3
     dstate_cap = 64 if is_fp32 else 128
-    dstate_warps = 4 if is_fp32 or dstate <= 64 else 8
+    dstate_bk_cap = 64 if is_fp32 else 32
 
     dout = dout.to(x.dtype).contiguous()
     dfin_c = dfinal_states.contiguous() if dfinal_states is not None else None
@@ -1625,9 +1625,9 @@ def _ssd_backward_impl(
     ddt_parts = torch.empty((batch, nheads, nchunks, k_dt, chunk_size), device=device, dtype=torch.float32)
     ddA_last_parts = torch.empty((batch, nheads, nchunks, k_last), device=device, dtype=da_part_dtype)
 
-    # B1: dprev_states from off-diagonal output (fp32 into B2 recurrence)
+    # B1: dprev_states from off-diagonal output (fp32 into B2 recurrence; BLOCK_K=32, 4 warps on Hopper)
     dprev_states = torch.empty(prev_states.shape, device=device, dtype=torch.float32)
-    bm1, bn1, bk1 = _tile_dim(headdim), _tile_dim(dstate, dstate_cap), _tile_dim(chunk_size)
+    bm1, bn1, bk1 = _tile_dim(headdim), _tile_dim(dstate, dstate_cap), _tile_dim(chunk_size, dstate_bk_cap)
     _chunk_scan_bwd_dstates_kernel[(triton.cdiv(headdim, bm1) * triton.cdiv(dstate, bn1), batch * nheads, nchunks)](
         dout,
         C,
@@ -1647,7 +1647,7 @@ def _ssd_backward_impl(
         BLOCK_K=bk1,
         HAS_SEQ_IDX=has_seq,
         IS_FP32=is_fp32,
-        num_warps=dstate_warps,
+        num_warps=4,
         num_stages=stages,
     )
 
