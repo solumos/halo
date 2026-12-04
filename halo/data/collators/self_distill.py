@@ -7,7 +7,6 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 import torch
-from trl.trainer.utils import pad
 
 from halo.data.chat_render import (
     close_final_assistant_turn,
@@ -258,15 +257,34 @@ class SelfDistillTextCollator(SelfDistillBranchMixin):
 
     def _pad(self, rows: list[dict[str, list[int]]], prefix: str) -> dict[str, torch.Tensor]:
         side = self.tokenizer.padding_side
-        input_ids = [torch.tensor(row[f"{prefix}input_ids"]) for row in rows]
+        if side not in ("left", "right"):
+            raise ValueError(f"padding_side must be 'left' or 'right', got {side!r}")
+        left = side == "left"
+        id_key = f"{prefix}input_ids"
+        label_key = f"{prefix}labels"
+        batch_size = len(rows)
+        max_len = max((len(row[id_key]) for row in rows), default=0)
+        max_label_len = max((len(row[label_key]) for row in rows), default=0)
+
+        input_ids = torch.full((batch_size, max_len), self.tokenizer.pad_token_id, dtype=torch.long)
+        attention_mask = torch.zeros((batch_size, max_len), dtype=torch.long)
+        labels = torch.full((batch_size, max_label_len), LABEL_IGNORE_INDEX, dtype=torch.long)
+        for i, row in enumerate(rows):
+            ids = row[id_key]
+            length = len(ids)
+            if length:
+                start = max_len - length if left else 0
+                input_ids[i, start : start + length] = torch.as_tensor(ids, dtype=torch.long)
+                attention_mask[i, start : start + length] = 1
+            lbl = row[label_key]
+            lbl_len = len(lbl)
+            if lbl_len:
+                lbl_start = max_label_len - lbl_len if left else 0
+                labels[i, lbl_start : lbl_start + lbl_len] = torch.as_tensor(lbl, dtype=torch.long)
         return {
-            f"{prefix}input_ids": pad(input_ids, padding_value=self.tokenizer.pad_token_id, padding_side=side),
-            f"{prefix}attention_mask": pad([torch.ones_like(ids) for ids in input_ids], padding_side=side),
-            f"{prefix}labels": pad(
-                [torch.tensor(row[f"{prefix}labels"]) for row in rows],
-                padding_value=LABEL_IGNORE_INDEX,
-                padding_side=side,
-            ),
+            id_key: input_ids,
+            f"{prefix}attention_mask": attention_mask,
+            label_key: labels,
         }
 
 

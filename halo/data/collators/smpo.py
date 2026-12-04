@@ -22,29 +22,51 @@ _PREFERENCE_BATCH_KEYS = frozenset(
 )
 
 
+def _pad_sequences_with_mask(seqs: list[Any], pad_value: int, *, left: bool) -> tuple[torch.Tensor, torch.Tensor]:
+    batch_size = len(seqs)
+    max_len = max((len(seq) for seq in seqs), default=0)
+    first_tensor = next((seq for seq in seqs if isinstance(seq, torch.Tensor)), None)
+    dtype = first_tensor.dtype if first_tensor is not None else (torch.long if max_len > 0 else torch.float32)
+    ids = torch.full((batch_size, max_len), pad_value, dtype=dtype)
+    mask = torch.zeros((batch_size, max_len), dtype=dtype)
+    for row_idx, seq in enumerate(seqs):
+        length = len(seq)
+        if length == 0:
+            continue
+        row_t = seq if isinstance(seq, torch.Tensor) else torch.as_tensor(seq, dtype=dtype)
+        if left:
+            start = max_len - length
+            ids[row_idx, start:] = row_t
+            mask[row_idx, start:] = 1
+        else:
+            ids[row_idx, :length] = row_t
+            mask[row_idx, :length] = 1
+    return ids, mask
+
+
 @dataclass
 class DataCollatorForSMPO(DataCollatorMixin):
     pad_token_id: int
     return_tensors: str = "pt"
 
     def torch_call(self, examples: list[dict[str, Any]]) -> dict[str, Any]:
-        prompt_input_ids = [torch.tensor(ex["prompt_input_ids"]) for ex in examples]
-        prompt_attention_mask = [torch.ones_like(ids) for ids in prompt_input_ids]
-        chosen_input_ids = [torch.tensor(ex["chosen_input_ids"]) for ex in examples]
-        chosen_attention_mask = [torch.ones_like(ids) for ids in chosen_input_ids]
-        rejected_input_ids = [torch.tensor(ex["rejected_input_ids"]) for ex in examples]
-        rejected_attention_mask = [torch.ones_like(ids) for ids in rejected_input_ids]
-
-        output = {
-            "prompt_input_ids": pad(prompt_input_ids, padding_value=self.pad_token_id, padding_side="left"),
-            "prompt_attention_mask": pad(prompt_attention_mask, padding_value=0, padding_side="left"),
-            "chosen_input_ids": pad(chosen_input_ids, padding_value=self.pad_token_id),
-            "chosen_attention_mask": pad(chosen_attention_mask, padding_value=0),
-            "rejected_input_ids": pad(rejected_input_ids, padding_value=self.pad_token_id),
-            "rejected_attention_mask": pad(rejected_attention_mask, padding_value=0),
+        prompt_ids, prompt_mask = _pad_sequences_with_mask(
+            [ex["prompt_input_ids"] for ex in examples], self.pad_token_id, left=True
+        )
+        chosen_ids, chosen_mask = _pad_sequences_with_mask(
+            [ex["chosen_input_ids"] for ex in examples], self.pad_token_id, left=False
+        )
+        rejected_ids, rejected_mask = _pad_sequences_with_mask(
+            [ex["rejected_input_ids"] for ex in examples], self.pad_token_id, left=False
+        )
+        return {
+            "prompt_input_ids": prompt_ids,
+            "prompt_attention_mask": prompt_mask,
+            "chosen_input_ids": chosen_ids,
+            "chosen_attention_mask": chosen_mask,
+            "rejected_input_ids": rejected_ids,
+            "rejected_attention_mask": rejected_mask,
         }
-
-        return output
 
 
 @dataclass
