@@ -35,6 +35,7 @@ from halo.data.pipeline.text_rows import text_render_kwargs
 from halo.data.pipeline.vlm_rows import prepare_vlm_dataset
 from halo.data.render_columns import reject_missing_render_column, render_column_checks_across_ranks
 from halo.data.turn_markers import resolve_eos_token_ids
+from halo.data.vlm_detection import feature_carries_image
 from halo.entrypoints.data_setup import (
     apply_vision_options,
     disable_trl_dataset_prep,
@@ -160,14 +161,21 @@ def _audit_rows(collator, train_dataset, eval_dataset, num_proc) -> None:
     """Run every row through the VLM collator's alignment contract now, where a raise is world-uniform. Every input
     column is removed from the output: a map writes each column it leaves in place to its cache file, so the audit
     would store a full copy of the split, image bytes included, per node on a non-shared filesystem."""
+    if not collator.builds_teacher_branch:
+        return
     for split, dataset in (("train", train_dataset), ("eval", eval_dataset)):
         if dataset is not None:
+            audit_ds = dataset
+            if isinstance(dataset, Dataset) and dataset.features is not None:
+                text_cols = [col for col, feat in dataset.features.items() if not feature_carries_image(feat)]
+                if len(text_cols) < len(dataset.column_names):
+                    audit_ds = dataset.select_columns(text_cols)
             coordinated_map(
-                dataset,
+                audit_ds,
                 audit_self_distill_row,
                 desc=f"Auditing self-distill {split} rows",
                 num_proc=num_proc,
-                remove_columns=dataset.column_names,
+                remove_columns=audit_ds.column_names,
                 fn_kwargs={"collator": collator},
                 cache_key_extras=collator.cache_signature(),
             )

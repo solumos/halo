@@ -1,32 +1,66 @@
 """Preparation of preference corpora (DPO, SMPO, reward): row normalization, chat-template maps, SMPO's tokenizers."""
 
+import contextlib
+import hashlib
+import multiprocessing
+import os
+import queue
+import sys
+import tempfile
+import traceback
+import uuid
 from collections.abc import Mapping
+from dataclasses import dataclass
 from functools import partial
-from typing import Any
+from typing import Any, Literal
 
+import datasets
 import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
-from datasets import Dataset, Features, Sequence, Value
+from datasets import Dataset, DatasetInfo, Features, Sequence, Value
 from datasets import Image as ImageFeature
+from datasets.arrow_writer import ArrowWriter
+from datasets.table import InMemoryTable
 from transformers import PreTrainedTokenizer, PreTrainedTokenizerBase, ProcessorMixin
 
-from halo.data.chat_render import render_chat_template
+from halo.data.chat_render import (
+    probe_tokenizer_specials,
+    render_chat_template,
+    resolve_template_conversation,
+    supports_wire_form_arguments,
+)
 from halo.data.conversation import as_conversation, chat_template_kwargs, reject_image_content
-from halo.data.pipeline.coordinated_map import DATASET_NUM_PROC, coordinated_filter, coordinated_map
-from halo.data.pipeline.map_cache_key import carry_cache_key
+from halo.data.pipeline.coordinated_map import (
+    DATASET_NUM_PROC,
+    coordinated_dataset_operation,
+    coordinated_filter,
+    coordinated_map,
+    get_scratch_cache_dir,
+)
+from halo.data.pipeline.map_cache_key import carry_cache_key, map_cache_file_name
 from halo.data.pipeline.prompt_completion import (
     render_prompt_completions,
     render_prompt_completions_batch,
+    strip_prompt_prefix,
     tokenize_completions_jointly,
     tokenize_prompt_completions,
 )
 from halo.data.pipeline.rejected_rows import is_content_bearing, report_rejected_rows
 from halo.data.pipeline.text_rows import prepare_generative_batch, prepare_generative_row
 from halo.data.pipeline.vlm_rows import normalize_vlm_conversation
+from halo.data.preprocessed.bpe_encoder import NativeBpeEncoder, build_native_bpe_encoder
+from halo.data.preprocessed.text_tokenization import (
+    find_fast_backend_tokenizer,
+    find_tokenizer_json_path,
+    unpadded_untruncated,
+)
+from halo.data.turn_markers import resolve_eos_token_ids
 from halo.data.vlm_detection import VLM_RAW_IMAGE_COLUMNS
 from halo.data.vlm_render import extract_conversation_images, render_vlm_text
+from halo.model_loading.tokenizer_backend import GigatokenTokenizerProxy
 from halo.model_loading.tokenizer_setup import resolve_tokenizer
+from halo.models.introspection.context_window import is_bounded_length
 from halo.runtime.consensus import agree_probe_across_ranks, rank_consensus
 
 VLM_PREFERENCE_COLUMNS = ("chosen_text", "rejected_text", "images")
@@ -44,6 +78,18 @@ _PYTHON_BLANK_REGEX = (
     r"^[\x09-\x0d\x1c-\x20\x85\xa0\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}]+$"
 )
 _DEFAULT_COORDINATED_FILTER = coordinated_filter
+_DEFAULT_COORDINATED_MAP = coordinated_map
+_PREF_RENDER_BATCH_SIZE = 256
+_PREF_MIN_FORK_ROWS = 512
+_PREF_TOKENIZE_SLICE_ROWS = 8192
+_PREF_WORKER_POLL_SECONDS = 0.5
+_PREF_IDS_TYPE = pa.list_(pa.int32())
+_PREF_MAX_CHUNK_TOKENS = 0x7FFF_0000
+_PREF_RAW_COLUMNS = frozenset({"prompt", "chosen", "rejected"})
+_PREF_MODE_COLUMNS: dict[str, tuple[str, str, str]] = {
+    "dpo": ("prompt_ids", "chosen_ids", "rejected_ids"),
+    "smpo": ("prompt_input_ids", "chosen_input_ids", "rejected_input_ids"),
+}
 
 # A content chunk holding a reply's reasoning (Mistral renders it as ``[THINK]``). Like ``reasoning_content``, it is no
 # answer.
@@ -59,6 +105,35 @@ VLM_SMPO_FEATURES = Features(
         "rejected_input_ids": Sequence(Value("int64")),
     }
 )
+
+
+@dataclass(frozen=True)
+class PreferencePretokenizeConfig:
+    """Settings for pre-tokenizing text preference splits directly into DPO or SMPO trainer-ready ID columns."""
+
+    mode: Literal["dpo", "smpo"]
+    eos_token_ids: frozenset[int] | None = None
+    model_config: Any = None
+    generation_config: Any = None
+    max_prompt_length: int | None = None
+    max_completion_length: int | None = None
+    truncation_mode: str = "keep_end"
+    drop_full_prompt_max_length: int | None = None
+
+
+@dataclass(frozen=True)
+class _PrefRenderState:
+    dataset: Dataset
+    tokenizer: PreTrainedTokenizer
+    needed_columns: tuple[str, ...]
+    tools_field: str | None
+    reasoning_effort_field: str | None
+    use_batched_template: bool
+    total_rows: int
+    num_workers: int
+
+
+_pref_fork_render_state: _PrefRenderState | None = None
 
 
 def _shared_message_prefix_len(a: list[dict[str, Any]], b: list[dict[str, Any]]) -> int:
@@ -435,6 +510,687 @@ def render_preference_batch(
     }
 
 
+def _can_fork_pref_render(num_proc: int, num_rows: int, tokenizer: Any) -> bool:
+    if num_proc <= 1 or num_rows < _PREF_MIN_FORK_ROWS or sys.platform != "linux":
+        return False
+    if type(tokenizer) is GigatokenTokenizerProxy:
+        return False
+    if "fork" not in multiprocessing.get_all_start_methods():
+        return False
+    return os.environ.get("TOKENIZERS_PARALLELISM", "false").lower() in ("false", "0", "no", "off")
+
+
+def _probe_pref_batched_template(tokenizer: PreTrainedTokenizer, sample_conv: list[dict[str, Any]]) -> bool:
+    try:
+        out = tokenizer.apply_chat_template([sample_conv], tokenize=False, add_generation_prompt=False)
+    except Exception:
+        return False
+    return isinstance(out, list) and len(out) == 1 and isinstance(out[0], str)
+
+
+def _render_pref_slice(state: _PrefRenderState, start: int, end: int) -> tuple[pa.Array, pa.Array, pa.Array]:
+    """Render rows ``[start, end)`` into ``(prompt, full_chosen, full_rejected)`` Arrow ``large_string`` arrays."""
+    n_rows = end - start
+    if n_rows <= 0:
+        empty = pa.array([], type=pa.large_string())
+        return empty, empty, empty
+
+    tokenizer = state.tokenizer
+    tools_field = state.tools_field
+    effort_field = state.reasoning_effort_field
+    needed = state.needed_columns
+    slice_dict = state.dataset[start:end]
+
+    prompt_texts: list[str] = []
+    full_chosen_texts: list[str] = []
+    full_rejected_texts: list[str] = []
+
+    if state.use_batched_template:
+        for b0 in range(0, n_rows, _PREF_RENDER_BATCH_SIZE):
+            b1 = min(n_rows, b0 + _PREF_RENDER_BATCH_SIZE)
+            m = b1 - b0
+            all_convs: list[Any] = [None] * (3 * m)
+            for j, idx in enumerate(range(b0, b1)):
+                row = normalize_preference_row({k: slice_dict[k][idx] for k in needed})
+                for field in ("prompt", "chosen", "rejected"):
+                    reject_image_content(row[field], f"preference field '{field}'")
+                p_msgs = row["prompt"]
+                all_convs[j] = resolve_template_conversation(tokenizer, p_msgs, with_tools=False)
+                all_convs[m + j] = resolve_template_conversation(tokenizer, p_msgs + row["chosen"], with_tools=False)
+                all_convs[2 * m + j] = resolve_template_conversation(
+                    tokenizer, p_msgs + row["rejected"], with_tools=False
+                )
+            rendered = tokenizer.apply_chat_template(all_convs, tokenize=False, add_generation_prompt=False)
+            for j in range(m):
+                p_text = rendered[j]
+                fc_text = rendered[m + j]
+                fr_text = rendered[2 * m + j]
+                strip_prompt_prefix(p_text, fc_text, "chosen")
+                strip_prompt_prefix(p_text, fr_text, "rejected")
+                prompt_texts.append(p_text)
+                full_chosen_texts.append(fc_text)
+                full_rejected_texts.append(fr_text)
+    else:
+        for idx in range(n_rows):
+            row = normalize_preference_row({k: slice_dict[k][idx] for k in needed})
+            for field in ("prompt", "chosen", "rejected"):
+                reject_image_content(row[field], f"preference field '{field}'")
+            template_kwargs = chat_template_kwargs(
+                row, interleaved_thinking=False, tools_field=tools_field, reasoning_effort_field=effort_field
+            )
+            p_msgs = row["prompt"]
+            p_text = render_chat_template(tokenizer, p_msgs, **template_kwargs)
+            fc_text = render_chat_template(tokenizer, p_msgs + row["chosen"], **template_kwargs)
+            fr_text = render_chat_template(tokenizer, p_msgs + row["rejected"], **template_kwargs)
+            strip_prompt_prefix(p_text, fc_text, "chosen")
+            strip_prompt_prefix(p_text, fr_text, "rejected")
+            prompt_texts.append(p_text)
+            full_chosen_texts.append(fc_text)
+            full_rejected_texts.append(fr_text)
+
+    return (
+        pa.array(prompt_texts, type=pa.large_string()),
+        pa.array(full_chosen_texts, type=pa.large_string()),
+        pa.array(full_rejected_texts, type=pa.large_string()),
+    )
+
+
+def _pref_fork_render_worker_main(worker_id: int, out_path: str, result_queue: Any) -> None:
+    try:
+        state = _pref_fork_render_state
+        assert state is not None
+        start = (state.total_rows * worker_id) // state.num_workers
+        end = (state.total_rows * (worker_id + 1)) // state.num_workers
+        p_arr, fc_arr, fr_arr = _render_pref_slice(state, start, end)
+        table = pa.table({"p": p_arr, "fc": fc_arr, "fr": fr_arr})
+        with pa.OSFile(out_path, "wb") as sink, pa.ipc.new_file(sink, table.schema) as writer:
+            writer.write_table(table)
+        result_queue.put((worker_id, out_path, None, None))
+    except Exception as exc:
+        tb = traceback.format_exc()
+        try:
+            result_queue.put((worker_id, None, exc, tb))
+        except Exception:
+            result_queue.put((worker_id, None, None, tb))
+
+
+def _render_pref_columns(
+    dataset: Dataset,
+    tokenizer: PreTrainedTokenizer,
+    *,
+    tools_field: str | None,
+    reasoning_effort_field: str | None,
+    num_proc: int,
+) -> tuple[pa.ChunkedArray, pa.ChunkedArray, pa.ChunkedArray]:
+    global _pref_fork_render_state
+
+    total_rows = len(dataset)
+    if total_rows == 0:
+        empty = pa.chunked_array([], type=pa.large_string())
+        return empty, empty, empty
+
+    needed_list = [col for col in ("prompt", "chosen", "rejected") if col in dataset.column_names]
+    for extra_col in (tools_field, reasoning_effort_field):
+        if extra_col and extra_col in dataset.column_names and extra_col not in needed_list:
+            needed_list.append(extra_col)
+    needed_columns = tuple(needed_list)
+    slim_ds = dataset.select_columns(list(needed_columns))
+
+    # Warm template wire-form probe in parent once before forking.
+    use_batched = False
+    if tools_field is None and reasoning_effort_field is None:
+        first_row = normalize_preference_row({k: slim_ds[0][k] for k in needed_columns})
+        for field in ("prompt", "chosen", "rejected"):
+            reject_image_content(first_row[field], f"preference field '{field}'")
+        first_prepped = resolve_template_conversation(tokenizer, first_row["prompt"], with_tools=False)
+        use_batched = _probe_pref_batched_template(tokenizer, first_prepped)
+    elif tools_field is not None:
+        supports_wire_form_arguments(tokenizer, with_tools=True)
+
+    num_workers = min(num_proc, max(1, total_rows // _PREF_RENDER_BATCH_SIZE))
+    state = _PrefRenderState(
+        dataset=slim_ds,
+        tokenizer=tokenizer,
+        needed_columns=needed_columns,
+        tools_field=tools_field,
+        reasoning_effort_field=reasoning_effort_field,
+        use_batched_template=use_batched,
+        total_rows=total_rows,
+        num_workers=num_workers,
+    )
+
+    if not _can_fork_pref_render(num_workers, total_rows, tokenizer):
+        p_arr, fc_arr, fr_arr = _render_pref_slice(state, 0, total_rows)
+        return pa.chunked_array([p_arr]), pa.chunked_array([fc_arr]), pa.chunked_array([fr_arr])
+
+    with tempfile.TemporaryDirectory(prefix="halo_pref_render_", dir=get_scratch_cache_dir()) as tmp_dir:
+        ctx = multiprocessing.get_context("fork")
+        result_queue = ctx.Queue()
+        processes: list[tuple[int, Any]] = []
+        _pref_fork_render_state = state
+        try:
+            for worker_id in range(num_workers):
+                out_path = os.path.join(tmp_dir, f"w{worker_id}.arrow")
+                proc = ctx.Process(target=_pref_fork_render_worker_main, args=(worker_id, out_path, result_queue))
+                proc.start()
+                processes.append((worker_id, proc))
+
+            paths: list[str | None] = [None] * num_workers
+            received = 0
+            while received < num_workers:
+                try:
+                    wid, path, err_exc, err_tb = result_queue.get(timeout=_PREF_WORKER_POLL_SECONDS)
+                except queue.Empty:
+                    dead = [wid for wid, proc in processes if paths[wid] is None and not proc.is_alive()]
+                    if dead:
+                        raise RuntimeError(
+                            f"Preference render worker(s) {dead} exited before reporting results."
+                        ) from None
+                    continue
+                if err_tb is not None:
+                    if err_exc is not None:
+                        raise err_exc
+                    raise RuntimeError(f"Preference render worker {wid} failed:\n{err_tb}")
+                paths[wid] = path
+                received += 1
+
+            for _wid, proc in processes:
+                proc.join()
+                if proc.exitcode != 0:
+                    raise RuntimeError(f"Preference render worker exited with code {proc.exitcode}.")
+        except BaseException:
+            for _wid, proc in processes:
+                if proc.is_alive():
+                    proc.terminate()
+            for _wid, proc in processes:
+                proc.join(timeout=5)
+            raise
+        finally:
+            _pref_fork_render_state = None
+            result_queue.cancel_join_thread()
+            result_queue.close()
+
+        p_chunks: list[pa.Array] = []
+        fc_chunks: list[pa.Array] = []
+        fr_chunks: list[pa.Array] = []
+        for path in paths:
+            assert path is not None
+            try:
+                with pa.OSFile(path, "rb") as src, pa.ipc.open_file(src) as reader:
+                    tbl = reader.read_all()
+            finally:
+                with contextlib.suppress(OSError):
+                    os.unlink(path)
+            if tbl.num_rows > 0:
+                p_chunks.extend(tbl.column("p").chunks)
+                fc_chunks.extend(tbl.column("fc").chunks)
+                fr_chunks.extend(tbl.column("fr").chunks)
+
+        if not p_chunks:
+            empty = pa.chunked_array([], type=pa.large_string())
+            return empty, empty, empty
+        return pa.chunked_array(p_chunks), pa.chunked_array(fc_chunks), pa.chunked_array(fr_chunks)
+
+
+def _encode_strings_no_specials(
+    col: pa.ChunkedArray,
+    tokenizer: PreTrainedTokenizer,
+    backend: Any | None,
+    native_encoder: NativeBpeEncoder | None,
+    *,
+    num_proc: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Encode an Arrow string column with ``add_special_tokens=False`` into flat ``(ids_int32, offs_int32)``."""
+    n_rows = len(col)
+    if n_rows == 0:
+        return np.empty(0, dtype=np.int32), np.zeros(1, dtype=np.int32)
+
+    byte_lens = pc.binary_length(col).combine_chunks().to_numpy(zero_copy_only=False)
+    non_empty_mask = byte_lens > 0
+    all_non_empty = bool(np.all(non_empty_mask))
+    encode_col = col if all_non_empty else col.filter(pa.array(non_empty_mask))
+    if len(encode_col) == 0:
+        return np.empty(0, dtype=np.int32), np.zeros(n_rows + 1, dtype=np.int32)
+
+    if native_encoder is not None:
+        with unpadded_untruncated(backend):
+            tbl, _ = native_encoder.encode_column_batches_mt(
+                encode_col,
+                backend,
+                batch_size=_PREF_RENDER_BATCH_SIZE,
+                eos_id=None,
+                append_eos=False,
+                truncate=False,
+                max_length=0,
+                packing_strategy=None,
+                include_attention_mask=False,
+                num_threads=num_proc,
+            )
+        if tbl.num_rows != len(encode_col):
+            raise RuntimeError(
+                f"Native BPE encoder returned {tbl.num_rows} rows for {len(encode_col)} non-empty preference strings."
+            )
+        ids_chunks = tbl.column("input_ids").chunks
+        total_vals = sum(len(chunk.values) for chunk in ids_chunks)
+        if total_vals > _PREF_MAX_CHUNK_TOKENS:
+            raise OverflowError("Encoded preference slice exceeded int32 Arrow list offsets.")
+        ids_col = ids_chunks[0] if len(ids_chunks) == 1 else pa.concat_arrays(ids_chunks)
+        enc_offs = ids_col.offsets.to_numpy(zero_copy_only=False).astype(np.int32, copy=False)
+        enc_ids = ids_col.values.to_numpy(zero_copy_only=False).astype(np.int32, copy=False)
+    else:
+        texts = encode_col.to_pylist()
+        encoded_ids: list[list[int]] | None = None
+        try:
+            batch_out = tokenizer(texts, add_special_tokens=False, truncation=False, padding=False)["input_ids"]
+            if (
+                isinstance(batch_out, list)
+                and len(batch_out) == len(texts)
+                and (not batch_out or isinstance(batch_out[0], list))
+            ):
+                encoded_ids = batch_out
+        except Exception:
+            encoded_ids = None
+        if encoded_ids is None:
+            encoded_ids = [tokenizer(t, add_special_tokens=False)["input_ids"] for t in texts]
+        all_ids: list[int] = []
+        enc_offs = np.empty(len(texts) + 1, dtype=np.int32)
+        enc_offs[0] = 0
+        for i, row_ids in enumerate(encoded_ids):
+            all_ids.extend(row_ids)
+            if len(all_ids) > _PREF_MAX_CHUNK_TOKENS:
+                raise OverflowError("Encoded preference slice exceeded int32 Arrow list offsets.")
+            enc_offs[i + 1] = len(all_ids)
+        enc_ids = np.asarray(all_ids, dtype=np.int32)
+
+    if all_non_empty:
+        return enc_ids, enc_offs
+
+    full_lens = np.zeros(n_rows, dtype=np.int32)
+    full_lens[non_empty_mask] = enc_offs[1:] - enc_offs[:-1]
+    full_offs = np.empty(n_rows + 1, dtype=np.int32)
+    full_offs[0] = 0
+    np.cumsum(full_lens, out=full_offs[1:])
+    return enc_ids, full_offs
+
+
+def _lacks_terminator_cached(
+    ids: np.ndarray,
+    tokenizer: PreTrainedTokenizer,
+    terminators: frozenset[int],
+    non_ws_cache: dict[int, bool],
+) -> bool:
+    for pos in range(len(ids) - 1, -1, -1):
+        tid = int(ids[pos])
+        if tid in terminators:
+            return False
+        is_non_ws = non_ws_cache.get(tid)
+        if is_non_ws is None:
+            is_non_ws = bool(tokenizer.decode([tid]).strip())
+            non_ws_cache[tid] = is_non_ws
+        if is_non_ws:
+            return True
+    return True
+
+
+def _pack_id_chunks(slices: list[np.ndarray]) -> pa.ListArray:
+    n = len(slices)
+    if n == 0:
+        return pa.array([], type=_PREF_IDS_TYPE)
+    offs = np.empty(n + 1, dtype=np.int32)
+    offs[0] = 0
+    pos = 0
+    for i, arr in enumerate(slices):
+        pos += len(arr)
+        offs[i + 1] = pos
+    flat = np.empty(pos, dtype=np.int32)
+    cursor = 0
+    for arr in slices:
+        length = len(arr)
+        if length:
+            flat[cursor : cursor + length] = arr
+            cursor += length
+    return pa.ListArray.from_arrays(pa.array(offs), pa.array(flat))
+
+
+def _pretokenize_preference_split_to_table(
+    split_ds: Dataset,
+    tokenizer: PreTrainedTokenizer,
+    pretokenize: PreferencePretokenizeConfig,
+    *,
+    tools_field: str | None,
+    reasoning_effort_field: str | None,
+    num_proc: int,
+) -> tuple[pa.Table, Features, bool]:
+    """Render and jointly tokenize one preference split into ``(table, features, dropped_all_dpo)``."""
+    p_col_name, c_col_name, r_col_name = _PREF_MODE_COLUMNS[pretokenize.mode]
+    id_features = {
+        p_col_name: Sequence(Value("int32")),
+        c_col_name: Sequence(Value("int32")),
+        r_col_name: Sequence(Value("int32")),
+    }
+    extra_cols = (
+        [col for col in split_ds.column_names if col not in _PREF_RAW_COLUMNS and col not in id_features]
+        if pretokenize.mode == "dpo"
+        else []
+    )
+    out_features_dict = dict(id_features)
+    arrow_features: Features | None = None
+    for col in extra_cols:
+        if split_ds.features is not None and col in split_ds.features:
+            out_features_dict[col] = split_ds.features[col]
+        else:
+            if arrow_features is None:
+                arrow_features = Features.from_arrow_schema(split_ds.data.schema)
+            out_features_dict[col] = arrow_features[col]
+    out_features = Features(out_features_dict)
+
+    total_rows = len(split_ds)
+    if total_rows == 0:
+        empty = pa.array([], type=_PREF_IDS_TYPE)
+        arrays: list[pa.Array | pa.ChunkedArray] = [empty, empty, empty]
+        names = [p_col_name, c_col_name, r_col_name]
+        for col in extra_cols:
+            arrays.append(pa.array([], type=split_ds.data.column(col).type))
+            names.append(col)
+        return pa.Table.from_arrays(arrays, names=names), out_features, False
+
+    # Render all rows first (with COW-fork when worthwhile) before starting any C99 BPE threads.
+    p_str_col, fc_str_col, fr_str_col = _render_pref_columns(
+        split_ds,
+        tokenizer,
+        tools_field=tools_field,
+        reasoning_effort_field=reasoning_effort_field,
+        num_proc=num_proc,
+    )
+
+    backend = find_fast_backend_tokenizer(tokenizer)
+    native_encoder = build_native_bpe_encoder(find_tokenizer_json_path(tokenizer), backend)
+
+    specials = probe_tokenizer_specials(tokenizer)
+    bos_id = tokenizer.bos_token_id
+    prepend_bos = specials.adds_leading_bos and bos_id is not None
+    bos_arr = np.array([int(bos_id)], dtype=np.int32) if prepend_bos else None
+
+    eos_id = tokenizer.eos_token_id
+    eos_arr = np.array([int(eos_id)], dtype=np.int32) if eos_id is not None else None
+    resolved_eos = (
+        pretokenize.eos_token_ids
+        if pretokenize.eos_token_ids is not None
+        else resolve_eos_token_ids(tokenizer, pretokenize.model_config, pretokenize.generation_config)
+    )
+    terminators = resolved_eos or (frozenset({int(eos_id)}) if eos_id is not None else frozenset())
+    non_ws_cache: dict[int, bool] = {}
+
+    prompt_cap = pretokenize.max_prompt_length if is_bounded_length(pretokenize.max_prompt_length) else None
+    comp_cap = pretokenize.max_completion_length if is_bounded_length(pretokenize.max_completion_length) else None
+    keep_start = pretokenize.truncation_mode == "keep_start"
+    drop_cap = pretokenize.drop_full_prompt_max_length
+
+    p_chunks_out: list[pa.ListArray] = []
+    c_chunks_out: list[pa.ListArray] = []
+    r_chunks_out: list[pa.ListArray] = []
+    kept_indices: list[int] = []
+
+    for start in range(0, total_rows, _PREF_TOKENIZE_SLICE_ROWS):
+        length = min(_PREF_TOKENIZE_SLICE_ROWS, total_rows - start)
+        p_slice = p_str_col.slice(start, length)
+        fc_slice = fc_str_col.slice(start, length)
+        fr_slice = fr_str_col.slice(start, length)
+
+        combined = pa.chunked_array([*p_slice.chunks, *fc_slice.chunks, *fr_slice.chunks])
+        enc_ids, enc_offs = _encode_strings_no_specials(
+            combined, tokenizer, backend, native_encoder, num_proc=num_proc
+        )
+
+        p_out_list: list[np.ndarray] = []
+        c_out_list: list[np.ndarray] = []
+        r_out_list: list[np.ndarray] = []
+
+        for j in range(length):
+            p_arr = enc_ids[enc_offs[j] : enc_offs[j + 1]]
+            fc_arr = enc_ids[enc_offs[length + j] : enc_offs[length + j + 1]]
+            fr_arr = enc_ids[enc_offs[2 * length + j] : enc_offs[2 * length + j + 1]]
+
+            plen = len(p_arr)
+            split_idx = plen
+            if plen > 0 and (
+                len(fc_arr) < plen
+                or len(fr_arr) < plen
+                or not np.array_equal(fc_arr[:plen], p_arr)
+                or not np.array_equal(fr_arr[:plen], p_arr)
+            ):
+                split_idx = plen - 1
+
+            prompt_ids = p_arr[:split_idx]
+            chosen_ids = fc_arr[split_idx:]
+            rejected_ids = fr_arr[split_idx:]
+
+            if bos_arr is not None and (len(prompt_ids) == 0 or int(prompt_ids[0]) != int(bos_arr[0])):
+                prompt_ids = np.concatenate((bos_arr, prompt_ids))
+            if prompt_cap is not None and len(prompt_ids) > prompt_cap:
+                prompt_ids = prompt_ids[:prompt_cap] if keep_start else prompt_ids[-prompt_cap:]
+            if drop_cap is not None and len(prompt_ids) >= drop_cap:
+                continue
+
+            if eos_arr is not None:
+                if _lacks_terminator_cached(chosen_ids, tokenizer, terminators, non_ws_cache):
+                    chosen_ids = np.concatenate((chosen_ids, eos_arr))
+                if _lacks_terminator_cached(rejected_ids, tokenizer, terminators, non_ws_cache):
+                    rejected_ids = np.concatenate((rejected_ids, eos_arr))
+            if comp_cap is not None:
+                if len(chosen_ids) > comp_cap:
+                    chosen_ids = chosen_ids[:comp_cap]
+                if len(rejected_ids) > comp_cap:
+                    rejected_ids = rejected_ids[:comp_cap]
+
+            p_out_list.append(prompt_ids)
+            c_out_list.append(chosen_ids)
+            r_out_list.append(rejected_ids)
+            if drop_cap is not None:
+                kept_indices.append(start + j)
+
+        if p_out_list:
+            p_chunks_out.append(_pack_id_chunks(p_out_list))
+            c_chunks_out.append(_pack_id_chunks(c_out_list))
+            r_chunks_out.append(_pack_id_chunks(r_out_list))
+
+    kept_count = len(kept_indices) if drop_cap is not None else total_rows
+    if pretokenize.mode == "dpo" and kept_count == 0:
+        # DistributedDPOTrainer._prepare_dataset calls next(iter(dataset)) unconditionally; return rendered strings
+        # so the trainer runs its own keep_start filter and returns a 0-row split without StopIteration.
+        chosen_stripped = [
+            strip_prompt_prefix(p, fc, "chosen")
+            for p, fc in zip(p_str_col.to_pylist(), fc_str_col.to_pylist(), strict=True)
+        ]
+        rejected_stripped = [
+            strip_prompt_prefix(p, fr, "rejected")
+            for p, fr in zip(p_str_col.to_pylist(), fr_str_col.to_pylist(), strict=True)
+        ]
+        fb_arrays: list[pa.Array | pa.ChunkedArray] = [
+            p_str_col,
+            pa.array(chosen_stripped, type=pa.large_string()),
+            pa.array(rejected_stripped, type=pa.large_string()),
+        ]
+        fb_names = ["prompt", "chosen", "rejected"]
+        fb_features_dict: dict[str, Any] = {
+            "prompt": Value("large_string"),
+            "chosen": Value("large_string"),
+            "rejected": Value("large_string"),
+        }
+        src_indices = split_ds._indices.column(0).combine_chunks() if split_ds._indices is not None else None
+        for col in extra_cols:
+            col_arr = split_ds.data.column(col)
+            fb_arrays.append(col_arr.take(src_indices) if src_indices is not None else col_arr)
+            fb_names.append(col)
+            fb_features_dict[col] = out_features_dict[col]
+        return pa.Table.from_arrays(fb_arrays, names=fb_names), Features(fb_features_dict), True
+
+    if p_chunks_out:
+        p_col = pa.chunked_array(p_chunks_out)
+        c_col = pa.chunked_array(c_chunks_out)
+        r_col = pa.chunked_array(r_chunks_out)
+    else:
+        empty = pa.chunked_array([], type=_PREF_IDS_TYPE)
+        p_col, c_col, r_col = empty, empty, empty
+
+    out_arrays: list[pa.Array | pa.ChunkedArray] = [p_col, c_col, r_col]
+    out_names = [p_col_name, c_col_name, r_col_name]
+    if extra_cols:
+        src_idx_np = (
+            split_ds._indices.column(0).combine_chunks().to_numpy(zero_copy_only=False)
+            if split_ds._indices is not None
+            else None
+        )
+        if drop_cap is not None and kept_count < total_rows:
+            kept_np = np.asarray(kept_indices, dtype=np.int64)
+            take_idx = pa.array(src_idx_np[kept_np] if src_idx_np is not None else kept_np)
+        elif src_idx_np is not None:
+            take_idx = pa.array(src_idx_np)
+        else:
+            take_idx = None
+        for col in extra_cols:
+            col_arr = split_ds.data.column(col)
+            out_arrays.append(col_arr.take(take_idx) if take_idx is not None else col_arr)
+            out_names.append(col)
+
+    return pa.Table.from_arrays(out_arrays, names=out_names), out_features, False
+
+
+def _pretokenize_preference_split_cached(
+    split_ds: Dataset,
+    split_name: str,
+    tokenizer: PreTrainedTokenizer,
+    pretokenize: PreferencePretokenizeConfig,
+    *,
+    tools_field: str | None,
+    reasoning_effort_field: str | None,
+    num_proc: int,
+    cache_file_path: str | None,
+    cache_key_name: str,
+    load_from_cache_file: bool,
+) -> Dataset:
+    caching = datasets.is_caching_enabled()
+    if caching and load_from_cache_file and cache_file_path and os.path.isfile(cache_file_path):
+        return Dataset.from_file(cache_file_path, split=split_ds.split)
+
+    table, out_features, _ = _pretokenize_preference_split_to_table(
+        split_ds,
+        tokenizer,
+        pretokenize,
+        tools_field=tools_field,
+        reasoning_effort_field=reasoning_effort_field,
+        num_proc=num_proc,
+    )
+    if caching and cache_file_path:
+        tmp_path = f"{cache_file_path}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
+        try:
+            with ArrowWriter(path=tmp_path, features=out_features) as writer:
+                writer.write_table(table)
+                writer.finalize()
+            os.replace(tmp_path, cache_file_path)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp_path)
+            raise
+        return Dataset.from_file(cache_file_path, split=split_ds.split)
+    fingerprint = hashlib.md5(f"{cache_key_name}:{split_name}".encode()).hexdigest()
+    return Dataset(
+        InMemoryTable(table),
+        info=DatasetInfo(features=out_features),
+        split=split_ds.split,
+        fingerprint=fingerprint,
+    )
+
+
+def _pretokenize_preference_split_coordinated(
+    split_ds: Dataset,
+    split_name: str,
+    tokenizer: PreTrainedTokenizer,
+    pretokenize: PreferencePretokenizeConfig,
+    *,
+    num_proc: int,
+    tools_field: str | None,
+    reasoning_effort_field: str | None,
+) -> Dataset:
+    before = len(split_ds)
+    desc = f"Rendering and tokenizing {split_name} preference dataset ({pretokenize.mode})"
+    specials = probe_tokenizer_specials(tokenizer)
+    resolved_eos = (
+        pretokenize.eos_token_ids
+        if pretokenize.eos_token_ids is not None
+        else resolve_eos_token_ids(tokenizer, pretokenize.model_config, pretokenize.generation_config)
+    )
+    resolved_cfg = (
+        pretokenize
+        if pretokenize.eos_token_ids is not None
+        else PreferencePretokenizeConfig(
+            mode=pretokenize.mode,
+            eos_token_ids=resolved_eos,
+            max_prompt_length=pretokenize.max_prompt_length,
+            max_completion_length=pretokenize.max_completion_length,
+            truncation_mode=pretokenize.truncation_mode,
+            drop_full_prompt_max_length=pretokenize.drop_full_prompt_max_length,
+        )
+    )
+    cache_key_extras = {
+        "mode": resolved_cfg.mode,
+        "tools_field": tools_field,
+        "reasoning_effort_field": reasoning_effort_field,
+        "eos_token_ids": sorted(resolved_eos),
+        "max_prompt_length": resolved_cfg.max_prompt_length,
+        "max_completion_length": resolved_cfg.max_completion_length,
+        "truncation_mode": resolved_cfg.truncation_mode,
+        "drop_full_prompt_max_length": resolved_cfg.drop_full_prompt_max_length,
+        "adds_leading_bos": specials.adds_leading_bos,
+        "bos_token_id": tokenizer.bos_token_id,
+        "eos_token_id": tokenizer.eos_token_id,
+    }
+    cache_file_name = map_cache_file_name(
+        f"fast_pref_{resolved_cfg.mode}",
+        _pretokenize_preference_split_cached,
+        split_ds,
+        desc,
+        {"fn_kwargs": {"tokenizer": tokenizer}},
+        cache_key_extras=cache_key_extras,
+    )
+
+    def run_fast(**operation_kwargs) -> Dataset:
+        cache_path = operation_kwargs.get("cache_file_name")
+        workers = operation_kwargs.get("num_proc") or 1
+        load_cache = bool(operation_kwargs.get("load_from_cache_file", True))
+        return _pretokenize_preference_split_cached(
+            split_ds,
+            split_name,
+            tokenizer,
+            resolved_cfg,
+            tools_field=tools_field,
+            reasoning_effort_field=reasoning_effort_field,
+            num_proc=workers,
+            cache_file_path=cache_path,
+            cache_key_name=cache_file_name,
+            load_from_cache_file=load_cache,
+        )
+
+    result = coordinated_dataset_operation(
+        run_fast,
+        dataset=split_ds,
+        operation_name=desc,
+        num_proc=num_proc,
+        cache_file_name=cache_file_name,
+    )
+    if (
+        resolved_cfg.drop_full_prompt_max_length is not None
+        and _PREF_MODE_COLUMNS[resolved_cfg.mode][0] in result.column_names
+    ):
+        drop_max = resolved_cfg.drop_full_prompt_max_length
+        report_rejected_rows(
+            before,
+            len(result),
+            f"the {split_name} split's keep_start cut (a prompt filling max_length={drop_max})",
+        )
+    return result
+
+
 def prepare_preference_datasets(
     train_dataset,
     eval_dataset,
@@ -442,7 +1198,37 @@ def prepare_preference_datasets(
     num_proc: int = DATASET_NUM_PROC,
     tools_field: str | None = None,
     reasoning_effort_field: str | None = None,
+    pretokenize: PreferencePretokenizeConfig | None = None,
 ):
+    if pretokenize is not None:
+        local_fast = (
+            coordinated_map is _DEFAULT_COORDINATED_MAP
+            and isinstance(train_dataset, Dataset)
+            and train_dataset._format_type is None
+            and (eval_dataset is None or (isinstance(eval_dataset, Dataset) and eval_dataset._format_type is None))
+        )
+        if rank_consensus(local_fast).all_ok:
+            train_dataset = _pretokenize_preference_split_coordinated(
+                train_dataset,
+                "train",
+                tokenizer,
+                pretokenize,
+                num_proc=num_proc,
+                tools_field=tools_field,
+                reasoning_effort_field=reasoning_effort_field,
+            )
+            if eval_dataset is not None:
+                eval_dataset = _pretokenize_preference_split_coordinated(
+                    eval_dataset,
+                    "eval",
+                    tokenizer,
+                    pretokenize,
+                    num_proc=num_proc,
+                    tools_field=tools_field,
+                    reasoning_effort_field=reasoning_effort_field,
+                )
+            return train_dataset, eval_dataset
+
     process_fn = partial(
         render_preference_batch,
         tokenizer=tokenizer,
@@ -452,9 +1238,10 @@ def prepare_preference_datasets(
     train_dataset = coordinated_map(
         train_dataset, process_fn, desc="Applying chat template to train dataset", num_proc=num_proc, batched=True
     )
-    eval_dataset = coordinated_map(
-        eval_dataset, process_fn, desc="Applying chat template to eval dataset", num_proc=num_proc, batched=True
-    )
+    if eval_dataset is not None:
+        eval_dataset = coordinated_map(
+            eval_dataset, process_fn, desc="Applying chat template to eval dataset", num_proc=num_proc, batched=True
+        )
     return train_dataset, eval_dataset
 
 

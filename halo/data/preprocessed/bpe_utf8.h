@@ -153,9 +153,10 @@ static inline int emit_pretoken_fast_cached(
         const FastWordSlot *fsl = &cache->fast[fast_cache_index(w0, wlen)];
         uint32_t meta = fsl->meta;
         if (__builtin_expect(fsl->k0 == w0 && (meta >> FAST_META_LEN_SHIFT) == (uint32_t)wlen, 1)) {
-            *wp++ = (int32_t)(meta & FAST_META_VAL0_MASK);
-            if (__builtin_expect((meta & FAST_META_PAIR_BIT) != 0u, 0)) *wp++ = fsl->val1;
-            *wp_ptr = wp;
+            /* Callers reserve >= (end - start) ids and every pretoken emits <= wlen ids, so wp[1] is in bounds. */
+            wp[0] = (int32_t)(meta & FAST_META_VAL0_MASK);
+            wp[1] = fsl->val1;
+            *wp_ptr = wp + 1u + ((meta >> FAST_META_PAIR_SHIFT) & 1u);
             return 0;
         }
     } else if (__builtin_expect(wlen > 8u && wlen <= 16u && end - p >= 16u, 1)) {
@@ -169,9 +170,9 @@ static inline int emit_pretoken_fast_cached(
                 sl->k0 == w0 && sl->k1 == w1 && sl->key_len == (uint16_t)wlen &&
                 (unsigned)(sl->val_len - 1u) <= 1u, 1
             )) {
-            *wp++ = sl->val0;
-            if (__builtin_expect(sl->val_len == 2u, 0)) *wp++ = sl->val1;
-            *wp_ptr = wp;
+            wp[0] = sl->val0;
+            wp[1] = sl->val1;
+            *wp_ptr = wp + sl->val_len;
             return 0;
         }
     }

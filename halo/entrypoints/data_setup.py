@@ -30,6 +30,7 @@ from halo.data.pipeline.coordinated_map import (
 )
 from halo.data.pipeline.map_cache_key import map_cache_file_name
 from halo.data.pipeline.preferences import (
+    PreferencePretokenizeConfig,
     drop_empty_reply_pairs_from_splits,
     prepare_generative_dataset,
     prepare_preference_datasets,
@@ -748,6 +749,7 @@ def prepare_script_preference_data(
     *,
     is_vlm_data: bool,
     generation_max_prompt_length: int | None,
+    pretokenize: PreferencePretokenizeConfig | None = None,
 ):
     """``(train_dataset, eval_dataset, generate_callback)``, the callback ``None`` when nothing generates. VLM rows
     pass through, after the empty-reply filter: both trainers chat-template and tokenize them themselves."""
@@ -759,8 +761,9 @@ def prepare_script_preference_data(
         train_dataset, eval_dataset = train_split, test_split
     else:
         template_columns = template_column_kwargs(args)
+        pretok_kwargs = {"pretokenize": pretokenize} if pretokenize is not None else {}
         train_dataset, eval_dataset = prepare_preference_datasets(
-            train_split, test_split, tokenizer, num_proc=num_proc, **template_columns
+            train_split, test_split, tokenizer, num_proc=num_proc, **template_columns, **pretok_kwargs
         )
         # Only when the callback will consume it: the prep tokenizes the whole test split.
         if args.generate_eval_examples:

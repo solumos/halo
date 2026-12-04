@@ -18,7 +18,7 @@ import datasets
 import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
-from datasets import Dataset, DatasetDict, DatasetInfo, Features, load_from_disk
+from datasets import Dataset, DatasetDict, DatasetInfo, Features, Value, load_from_disk
 from datasets import fingerprint as hf_fingerprint
 from datasets.arrow_writer import ArrowWriter
 from datasets.table import InMemoryTable
@@ -45,6 +45,10 @@ from halo.runtime.ranks import get_global_rank, get_local_world_size, is_local_m
 logger = logging.getLogger(__name__)
 
 _DEFAULT_IS_VALID_EXAMPLE = is_valid_example
+# All 29 Python str.strip() whitespace codepoints (Unicode White_Space plus ASCII separators \x1c-\x1f).
+_PYTHON_BLANK_OR_EMPTY_REGEX = (
+    r"\A[\x09-\x0d\x1c-\x20\x85\xa0\x{1680}\x{2000}-\x{200a}\x{2028}\x{2029}\x{202f}\x{205f}\x{3000}]*\z"
+)
 # Where :func:`scratch_dataset_maps` redirects coordinated operations, for its block.
 _scratch_cache_dir: str | None = None
 
@@ -430,12 +434,102 @@ def _is_primitive_list_type(dt: pa.DataType) -> bool:
     )
 
 
+def _is_plain_string_type(dt: pa.DataType) -> bool:
+    return pa.types.is_string(dt) or pa.types.is_large_string(dt)
+
+
+def _is_plain_string_feature(feature: Any) -> bool:
+    return feature is None or type(feature) is Value
+
+
+def _list_element_feature(feature: Any) -> Any:
+    if isinstance(feature, (list, tuple)):
+        return feature[0] if len(feature) == 1 else None
+    return getattr(feature, "feature", None)
+
+
+def _is_vectorizable_message_list(dt: pa.DataType, feature: Any) -> bool:
+    if not (pa.types.is_list(dt) or pa.types.is_large_list(dt)):
+        return False
+    elem_type = dt.value_type
+    if not pa.types.is_struct(elem_type):
+        return False
+    field_types = {field.name: field.type for field in elem_type}
+    if len(field_types) != elem_type.num_fields:
+        return False
+    if "role" not in field_types and "content" not in field_types:
+        return False
+    content_type = field_types.get("content")
+    if content_type is not None and not (_is_plain_string_type(content_type) or pa.types.is_null(content_type)):
+        return False
+    if feature is not None:
+        elem_feat = _list_element_feature(feature)
+        if not isinstance(elem_feat, dict):
+            return False
+        if "content" in elem_feat and not _is_plain_string_feature(elem_feat["content"]):
+            return False
+    return True
+
+
+def _non_blank_string_mask(col: pa.Array | pa.ChunkedArray) -> np.ndarray:
+    blank = pc.fill_null(pc.match_substring_regex(col, _PYTHON_BLANK_OR_EMPTY_REGEX), True)
+    blank_np = (blank.combine_chunks() if isinstance(blank, pa.ChunkedArray) else blank).to_numpy(zero_copy_only=False)
+    return ~np.asarray(blank_np, dtype=np.bool_)
+
+
+def _message_list_content_mask(fcol: pa.Array | pa.ChunkedArray) -> np.ndarray:
+    elem_type = fcol.type.value_type
+    field_types = {field.name: field.type for field in elem_type}
+    content_type = field_types.get("content")
+    has_string_content = content_type is not None and _is_plain_string_type(content_type)
+    chunks = fcol.chunks if isinstance(fcol, pa.ChunkedArray) else [fcol]
+    parts: list[np.ndarray] = []
+    for arr in chunks:
+        n_chunk = len(arr)
+        if n_chunk == 0:
+            continue
+        if arr.null_count == n_chunk:
+            parts.append(np.zeros(n_chunk, dtype=np.bool_))
+            continue
+        offs = arr.offsets.to_numpy(zero_copy_only=False)
+        start_off, end_off = int(offs[0]), int(offs[-1])
+        rel = offs - start_off
+        vals = arr.values.slice(start_off, end_off - start_off)
+        if len(vals) == 0:
+            parts.append(np.zeros(n_chunk, dtype=np.bool_))
+            continue
+        if has_string_content:
+            elem_ok = _non_blank_string_mask(vals.field("content"))
+        else:
+            elem_ok = np.zeros(len(vals), dtype=np.bool_)
+        if vals.null_count:
+            # A non-empty list containing a null element is not all-dict messages, so is_content_bearing returns True.
+            elem_ok = elem_ok | pc.is_null(vals).to_numpy(zero_copy_only=False)
+        cs = np.empty(len(elem_ok) + 1, dtype=np.int64)
+        cs[0] = 0
+        np.cumsum(elem_ok, out=cs[1:])
+        chunk_ok = (cs[rel[1:]] - cs[rel[:-1]]) > 0
+        if arr.null_count:
+            chunk_ok &= ~pc.is_null(arr).to_numpy(zero_copy_only=False)
+        parts.append(chunk_ok)
+    return np.concatenate(parts) if parts else np.empty(0, dtype=np.bool_)
+
+
 def _can_vectorize_valid_filter(ds: Dataset, filter_field: str) -> bool:
     """Whether ``is_valid_example(row, filter_field)`` is exact via PyArrow C++ SIMD on ``ds``."""
     if ds._format_type is not None:
         return False
-    if filter_field in ds.column_names and not _is_primitive_list_type(ds.data.column(filter_field).type):
-        return False
+    if filter_field in ds.column_names:
+        fcol_type = ds.data.column(filter_field).type
+        feat = ds.features.get(filter_field) if ds.features is not None else None
+        if _is_primitive_list_type(fcol_type):
+            if feat is not None and not _is_plain_string_feature(_list_element_feature(feat)):
+                return False
+        elif _is_plain_string_type(fcol_type):
+            if not _is_plain_string_feature(feat):
+                return False
+        elif not _is_vectorizable_message_list(fcol_type, feat):
+            return False
     if "attention_mask" in ds.column_names:
         mt = ds.data.column("attention_mask").type
         if not (pa.types.is_list(mt) or pa.types.is_large_list(mt)):
@@ -452,9 +546,17 @@ def _resolve_valid_example_mask(ds: Dataset, filter_field: str) -> np.ndarray:
         return np.zeros(n_rows, dtype=np.bool_)
 
     fcol = ds.data.column(filter_field)
-    valid = pc.fill_null(pc.greater(pc.list_value_length(fcol), 0), False)
-    valid_np = (valid.combine_chunks() if isinstance(valid, pa.ChunkedArray) else valid).to_numpy(zero_copy_only=False)
-    keep = np.array(valid_np, dtype=np.bool_, copy=True)
+    fcol_type = fcol.type
+    if _is_plain_string_type(fcol_type):
+        keep = np.array(_non_blank_string_mask(fcol), dtype=np.bool_, copy=True)
+    elif _is_primitive_list_type(fcol_type):
+        valid = pc.fill_null(pc.greater(pc.list_value_length(fcol), 0), False)
+        valid_np = (valid.combine_chunks() if isinstance(valid, pa.ChunkedArray) else valid).to_numpy(
+            zero_copy_only=False
+        )
+        keep = np.array(valid_np, dtype=np.bool_, copy=True)
+    else:
+        keep = np.array(_message_list_content_mask(fcol), dtype=np.bool_, copy=True)
 
     if "attention_mask" in ds.column_names:
         mcol = ds.data.column("attention_mask")
@@ -511,7 +613,8 @@ def filter_valid_examples(
     desc: str | None = None,
     num_proc: int = DATASET_NUM_PROC,
 ) -> Dataset | DatasetDict:
-    """COLLECTIVE: drop rejection sentinel rows via PyArrow SIMD when every rank agrees, else :func:`coordinated_filter`."""
+    """COLLECTIVE: drop rejection sentinel rows via PyArrow SIMD when every rank agrees, else
+    :func:`coordinated_filter`."""
     local_fast = (
         is_valid_example is _DEFAULT_IS_VALID_EXAMPLE
         and coordinated_filter is _DEFAULT_COORDINATED_FILTER
@@ -545,18 +648,23 @@ def coordinated_map_and_filter(
     remove_columns: list[str] | None = None,
     desc: str | None = None,
     cache_key_extras: dict | None = None,
+    batched: bool = False,
+    batch_size: int | None = None,
 ) -> Dataset | DatasetDict:
     """COLLECTIVE: :func:`coordinated_map`, then a filter dropping the rejection rows."""
     original_size = dataset_total_size(dataset)
 
-    processed = coordinated_map(
-        dataset,
-        process_fn,
-        desc=desc,
-        num_proc=num_proc,
-        remove_columns=remove_columns,
-        cache_key_extras=cache_key_extras,
-    )
+    map_kwargs: dict[str, Any] = {
+        "desc": desc,
+        "num_proc": num_proc,
+        "remove_columns": remove_columns,
+        "cache_key_extras": cache_key_extras,
+        "batched": batched,
+    }
+    if batch_size is not None:
+        map_kwargs["batch_size"] = batch_size
+
+    processed = coordinated_map(dataset, process_fn, **map_kwargs)
     filtered = filter_valid_examples(
         processed,
         filter_field=filter_field,

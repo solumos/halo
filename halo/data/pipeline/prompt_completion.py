@@ -11,7 +11,8 @@ from halo.data.turn_markers import lacks_terminator
 from halo.models.introspection.context_window import is_bounded_length
 
 
-def _strip_prompt_prefix(prompt_text: str, full_text: str, field: str) -> str:
+def strip_prompt_prefix(prompt_text: str, full_text: str, field: str) -> str:
+    """Return ``full_text`` minus its ``prompt_text`` prefix, raising if the template broke the prefix invariant."""
     if not full_text.startswith(prompt_text):
         raise ValueError(
             f"Chat template broke the prefix invariant: template(prompt + {field}) does not start "
@@ -31,7 +32,7 @@ def render_prompt_completions(
     would put a BOS mid-sequence."""
     prompt_text = render(prompt_messages)
     completion_texts = [
-        _strip_prompt_prefix(prompt_text, render(prompt_messages + messages), field) for field, messages in completions
+        strip_prompt_prefix(prompt_text, render(prompt_messages + messages), field) for field, messages in completions
     ]
     return prompt_text, completion_texts
 
@@ -75,7 +76,7 @@ def render_prompt_completions_batch(
                 for field, _comp_msgs in group:
                     full_text = rendered[cursor]
                     cursor += 1
-                    row_comps.append(_strip_prompt_prefix(prompt_text, full_text, field))
+                    row_comps.append(strip_prompt_prefix(prompt_text, full_text, field))
                 completion_texts_batch.append(row_comps)
             return prompt_texts, completion_texts_batch
 

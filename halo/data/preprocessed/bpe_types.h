@@ -176,9 +176,10 @@ typedef struct {
 
 /* 16-byte direct-mapped slot (4 slots per 64B cache line) for 2..8-byte 1- or 2-token words.
  * meta packs [31:28]=key_len (2..8; 0=empty), [27]=is_pair, [26:0]=val0 (< 2^27). */
-#define FAST_META_LEN_SHIFT 28u
-#define FAST_META_PAIR_BIT  0x08000000u
-#define FAST_META_VAL0_MASK 0x07FFFFFFu
+#define FAST_META_LEN_SHIFT  28u
+#define FAST_META_PAIR_SHIFT 27u
+#define FAST_META_PAIR_BIT   (1u << FAST_META_PAIR_SHIFT)
+#define FAST_META_VAL0_MASK  0x07FFFFFFu
 
 typedef struct {
     uint64_t k0;

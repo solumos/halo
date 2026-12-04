@@ -10,6 +10,7 @@ from halo.configs.parallelism_arguments import ParallelismArguments
 from halo.configs.preference import SMPOConfig, SMPOScriptArguments
 from halo.configs.script_arguments import ModelArguments
 from halo.data.conversation import template_column_kwargs
+from halo.data.pipeline.preferences import PreferencePretokenizeConfig
 from halo.entrypoints.data_setup import (
     apply_vision_options,
     load_script_datasets,
@@ -86,6 +87,18 @@ def main():
 
     # On the VLM arm the rows reach the trainer untemplated, the empty-reply pairs dropped: the trainer
     # normalizes and chat-templates them itself, through the processor it holds as processing_class.
+    if is_vlm:
+        pretokenize = None
+    else:
+        _, max_prompt_length, max_completion_length = smpo_config.resolve_length_budget()
+        pretokenize = PreferencePretokenizeConfig(
+            mode="smpo",
+            model_config=getattr(model, "config", None),
+            generation_config=getattr(model, "generation_config", None),
+            max_prompt_length=max_prompt_length,
+            max_completion_length=max_completion_length,
+            truncation_mode=smpo_config.truncation_mode,
+        )
     train_dataset, eval_dataset, generate_callback = prepare_script_preference_data(
         args,
         smpo_config,
@@ -93,6 +106,7 @@ def main():
         tokenizer,
         is_vlm_data=is_vlm,
         generation_max_prompt_length=smpo_config.max_prompt_length,
+        pretokenize=pretokenize,
     )
 
     callbacks = configure_balancing_and_build_callbacks(
