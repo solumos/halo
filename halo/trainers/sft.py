@@ -10,9 +10,9 @@ import datasets
 import torch
 from transformers import Trainer
 from trl import SFTTrainer
-from trl.trainer.utils import entropy_from_logits
 
 from halo.distributed.context_parallel.sequence_chunks import cp_local_targets, cp_shift_against_full_labels
+from halo.kernels.logits_metrics import logits_accuracy_and_entropy
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.model_loading.tokenizer_setup import resolve_tokenizer
 from halo.models.attention.tree_plan import TREE_ATTENTION_KEY
@@ -82,10 +82,9 @@ def _record_loss_metrics(
         else:
             # Prompt-learning adapters prepend virtual-token logits the labels do not cover.
             shift_logits, shift_labels = logits[:, logits.size(1) - labels.size(1) : -1], labels[:, 1:]
-        mask = shift_labels != LABEL_IGNORE_INDEX
-        tokens = mask.sum()
-        metrics.fraction("mean_token_accuracy", ((shift_logits.argmax(dim=-1) == shift_labels) & mask).sum(), tokens)
-        metrics.fraction("entropy", (entropy_from_logits(shift_logits) * mask).sum(), tokens)
+        correct, entropy_sum, tokens = logits_accuracy_and_entropy(shift_logits, shift_labels)
+        metrics.fraction("mean_token_accuracy", correct, tokens)
+        metrics.fraction("entropy", entropy_sum, tokens)
     elif labels is not None and getattr(outputs, "token_accuracy", None) is not None:
         targets = labels[:, 1:] if cp_shard is None else cp_local_targets(labels, *cp_shard)
         tokens = (targets != LABEL_IGNORE_INDEX).sum()

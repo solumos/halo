@@ -1413,6 +1413,9 @@ MANIFEST: dict[str, TestSpec] = {
     "parallelism/test_fsdp_tied_embeddings.py": TestSpec(
         nproc=2, markers=("gpu", "core", "2gpu", "qwen3"), timeout=600
     ),
+    "parallelism/test_fsdp2_lockstep_frozen_sharding.py": TestSpec(
+        nproc=2, markers=("gpu", "core", "2gpu", "lora", "qwen3"), timeout=600
+    ),
     "parallelism/test_fsdp2_reentrant_recompute.py": TestSpec(
         nproc=2,
         markers=(

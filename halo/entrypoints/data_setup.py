@@ -260,7 +260,11 @@ def _why_a_batch_holding_no_image_cannot_pair(model) -> str | None:
         return None
     layers = decoder_layers(backbone_with_layers(model))
     trains_a_layer = layers is not None and any(param.requires_grad for param in layers.parameters())
-    if not trains_a_layer and not any(group.post_forward_mesh_info is not None for group in fsdp2_param_groups(model)):
+    has_trainable_zero3 = any(
+        group.post_forward_mesh_info is not None and any(p.sharded_param.requires_grad for p in group.fsdp_params)
+        for group in fsdp2_param_groups(model)
+    )
+    if not trains_a_layer and not has_trainable_zero3:
         return None
     return (
         "a frozen input embedding leaves a text row's hidden states with no gradient, so the groups they pass through "

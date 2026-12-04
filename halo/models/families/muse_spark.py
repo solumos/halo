@@ -347,6 +347,17 @@ def _has_hooks(module: nn.Module) -> bool:
     )
 
 
+def _has_non_fsdp_hooks(module: nn.Module) -> bool:
+    """Allow FSDP2's inert post-forward hook on lockstep-unsharded frozen ``base_layer`` modules while rejecting any
+    user, profiler or pre-forward/backward hook."""
+    if module._forward_pre_hooks or module._backward_hooks or module._backward_pre_hooks:
+        return True
+    return any(
+        not getattr(hook, "__module__", "").startswith("torch.distributed.fsdp")
+        for hook in module._forward_hooks.values()
+    )
+
+
 def _is_plain_tensor(tensor: torch.Tensor) -> bool:
     """Exact Parameter or Tensor check without importing ``torch.distributed``, rejecting sharded DTensors."""
     return type(tensor) in (nn.Parameter, torch.Tensor) and not hasattr(tensor, "_local_tensor")
@@ -492,7 +503,7 @@ def _extract_fusable_lora_proj(
         or lora_a.bias is not None
         or lora_b.bias is not None
         or _has_hooks(proj)
-        or _has_hooks(base_layer)
+        or _has_non_fsdp_hooks(base_layer)
         or _has_hooks(lora_a)
         or _has_hooks(lora_b)
     ):
