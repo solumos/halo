@@ -6,7 +6,9 @@ import collections
 import math
 import re
 import types
+import weakref
 
+import numpy as np
 import pytest
 import torch
 import torch.nn as nn
@@ -41,7 +43,14 @@ from halo.optimizers.adamw_bf16 import (
     _tensors_per_launch,
     adamw_bf16_optimizer_from_args,
 )
-from halo.optimizers.stochastic_rounding import SR_BLOCK_SIZE, sr_param_index, sr_seed_pair
+from halo.optimizers.stochastic_rounding import (
+    SR_BLOCK_SIZE,
+    sr_first_seed,
+    sr_first_seeds,
+    sr_param_index,
+    sr_seed_pair,
+    sr_step_seed,
+)
 from tests.common.adamw_bf16_reference import _per_parameter_kernel
 from tests.common.repo import probe_findings
 
@@ -668,6 +677,97 @@ def test_step_routes_cuda_fp32_and_bf16_params_to_separate_fused_launches(monkey
     optimizer.step()
     assert sorted(launches, key=len) == [[torch.bfloat16] * 3, [torch.float32] * 4]
     assert [p._version for p in all_params] == [v + 1 for v in versions]
+
+
+def test_sr_first_seeds_matches_scalar_sr_first_seed():
+    indices = [sr_param_index(f"layer.{i}.weight") for i in range(256)]
+    indices_u64 = np.array(indices, dtype=np.uint64)
+    for step in (1, 7, 1024):
+        step_seed = sr_step_seed(_SR_KEY, step)
+        expected = [sr_first_seed(step_seed, idx) for idx in indices]
+        assert sr_first_seeds(step_seed, indices_u64).tolist() == expected
+
+
+def test_steady_step_plan_reuses_plan_and_invalidates_on_mutations(monkeypatch, capability):
+    """Steady-state stepping reuses static tables across moved grads/LR changes, rolls back skipped steps, leaks no
+    state on clear/load, and falls back cleanly on alignment or missing-grad mutations."""
+    capability((10, 0))
+    monkeypatch.setattr(torch.Tensor, "pin_memory", lambda self: self)
+    recorded = []
+
+    class _Recorder:
+        def __init__(self, tag: str):
+            self.tag = tag
+
+        def __getitem__(self, grid):
+            def launch(*args, **kwargs):
+                recorded.append((self.tag, grid, args[4].clone(), args[5].clone(), args[6], dict(kwargs)))
+
+            return launch
+
+    monkeypatch.setattr(adamw_bf16, "_adam_bf16_sr_kernel", _Recorder("bf16"))
+    monkeypatch.setattr(adamw_bf16, "_adam_fp32_kernel", _Recorder("fp32"))
+
+    p_bf16_a = _CudaParameter(torch.zeros(32, dtype=torch.bfloat16))
+    p_bf16_b = _CudaParameter(torch.zeros(32, dtype=torch.bfloat16))
+    p_fp32_a = _CudaParameter(torch.zeros(32, dtype=torch.float32))
+    p_fp32_b = _CudaParameter(torch.zeros(32, dtype=torch.float32))
+    p_empty = _CudaParameter(torch.zeros(0, dtype=torch.float32))
+    params = [p_bf16_a, p_bf16_b, p_fp32_a, p_fp32_b, p_empty]
+    groups = [
+        {"params": [p_bf16_a, p_fp32_a, p_empty], "param_names": ["b0", "f0", "e0"], "weight_decay": 0.1},
+        {"params": [p_bf16_b, p_fp32_b], "param_names": ["b1", "f1"], "weight_decay": 0.0},
+    ]
+    optimizer = AdamWBF16(groups, lr=1e-2)
+
+    for p in params:
+        p.grad = torch.ones_like(p)
+    optimizer.step()
+    plan1 = optimizer._step_plan
+    assert plan1 is not None and len(recorded) == 2
+
+    # Step 2: move every grad to a new buffer, change LR, and arm a skip flag -> reuses plan1 with O(1) skip.
+    recorded.clear()
+    new_grads = [torch.ones_like(p) for p in params]
+    for p, g in zip(params, new_grads, strict=True):
+        p.grad = g
+    optimizer.param_groups[0]["lr"] = 2e-2
+    optimizer.skip_next_step_if(torch.tensor(True))
+    optimizer.step()
+    assert optimizer._step_plan is plan1
+    assert optimizer._state_before_step is None and optimizer._step_only_groups is not None
+    assert len(recorded) == 2
+    bf16_rec = next(r for r in recorded if r[0] == "bf16")
+    fp32_rec = next(r for r in recorded if r[0] == "fp32")
+    assert bf16_rec[2].tolist()[_ROW_SEED] == [
+        sr_seed_pair(_SR_KEY, 2, sr_param_index("b0"))[0],
+        sr_seed_pair(_SR_KEY, 2, sr_param_index("b1"))[0],
+    ]
+    assert fp32_rec[5]["HAS_SKIP"] is True and fp32_rec[5]["HAS_WEIGHT_DECAY"] is True
+    assert math.isclose(fp32_rec[3][2, 0].item(), 2e-2 / (1.0 - 0.9**2), rel_tol=1e-6)
+    optimizer.settle_step(skipped=True)
+    assert all(optimizer.state[p]["step"] == 1 for p in params)
+
+    # Step 3: unaligned grad breaks alignment invariant -> invalidates plan1 and rebuilds cleanly.
+    unaligned_buf = torch.ones(64, dtype=torch.bfloat16)
+    p_bf16_b.grad = unaligned_buf.narrow(0, 1, 32)
+    optimizer.step()
+    assert optimizer._step_plan is not None and optimizer._step_plan is not plan1
+    assert all(optimizer.state[p]["step"] == 2 for p in params)
+
+    # Step 4: missing grad disables steady plan and falls back cleanly.
+    p_fp32_b.grad = None
+    optimizer.step()
+    assert optimizer._step_plan is None
+    assert all(optimizer.state[p]["step"] == 3 for p in params)
+
+    # Clearing state releases old tensors immediately (no strong refs in _step_plan or _param_cache).
+    p_fp32_b.grad = torch.ones_like(p_fp32_b)
+    optimizer.step()
+    assert optimizer._step_plan is not None
+    old_ea = weakref.ref(optimizer.state[p_fp32_a]["exp_avg"])
+    optimizer.state.clear()
+    assert old_ea() is None
 
 
 if __name__ == "__main__":

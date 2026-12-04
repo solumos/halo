@@ -198,7 +198,9 @@ for heads, d_nope, d_rope, d_v in ((10, 16, 16, 24), (8, 16, 32, 16)):
             )
             qo_out.backward(dy)
             if not torch.allclose(q_only.grad, qe.grad, atol=atol, rtol=rtol):
-                findings.append(f"qkv partial-q bwd mismatch heads={{heads}} interleave={{interleave}} dtype={{dtype}}")
+                findings.append(
+                    f"qkv partial-q bwd mismatch heads={{heads}} interleave={{interleave}} dtype={{dtype}}"
+                )
             if kv_only.grad is not None or c_only.grad is not None:
                 findings.append(f"qkv partial-q populated unused KV grads heads={{heads}} interleave={{interleave}}")
 
