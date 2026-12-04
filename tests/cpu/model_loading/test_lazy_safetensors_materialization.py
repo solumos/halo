@@ -42,6 +42,13 @@ def test_rotated_shard_order_staggers_by_local_rank(monkeypatch):
         "model-00002.safetensors",
         "model-00003.safetensors",
     ]
+    # With LOCAL_WORLD_SIZE set and more shards than local ranks, space ranks maximally apart.
+    many = [f"model-{i:05d}.safetensors" for i in range(8)]
+    monkeypatch.setenv("LOCAL_WORLD_SIZE", "4")
+    monkeypatch.setenv("LOCAL_RANK", "1")
+    assert _rotated_shard_order(many)[0] == "model-00002.safetensors"
+    monkeypatch.setenv("LOCAL_RANK", "3")
+    assert _rotated_shard_order(many)[0] == "model-00006.safetensors"
 
 
 def test_loader_streams_by_rotated_shard_and_preserves_values(tmp_path, monkeypatch):
