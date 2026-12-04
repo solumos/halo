@@ -804,7 +804,8 @@ class NativeBpeEncoder:
     def __init__(self, lib: ctypes.CDLL, model_ptr: int, fallback_plan: _FallbackPlan) -> None:
         self._lib = lib
         self._model_ptr = model_ptr
-        self._owner_pid = os.getpid()
+        self._getpid = os.getpid
+        self._owner_pid = self._getpid()
         self._vocab_size = int(lib.bpe_model_vocab_size(model_ptr))
         self._fallback_plan = fallback_plan
 
@@ -813,7 +814,7 @@ class NativeBpeEncoder:
         return self._vocab_size
 
     def close(self) -> None:
-        if self._model_ptr and os.getpid() == self._owner_pid:
+        if self._model_ptr and self._getpid() == self._owner_pid:
             self._lib.bpe_model_free(self._model_ptr)
             self._model_ptr = 0
 
