@@ -45,7 +45,7 @@ def _build_lora_model(*, tie_word_embeddings: bool, gc_mode: str):
         "qwen3",
         **{**TINY_QWEN3_CONFIG, "tie_word_embeddings": tie_word_embeddings, "num_hidden_layers": NUM_LAYERS},
     )
-    model = AutoModelForCausalLM.from_config(cfg).cuda().to(torch.bfloat16)
+    model = AutoModelForCausalLM.from_config(cfg).cuda()
     model.train()
     if gc_mode != "off":
         # Stock HF gradient_checkpointing_enable (not enable_scoped_gradient_checkpointing) to prove
@@ -53,7 +53,7 @@ def _build_lora_model(*, tie_word_embeddings: bool, gc_mode: str):
         model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": gc_mode == "reentrant"})
     torch.manual_seed(SEED + 1)
     lora_cfg = LoraConfig(r=4, lora_alpha=8, target_modules=LORA_TARGETS, init_lora_weights=False)
-    model = get_peft_model(model, lora_cfg)
+    model = get_peft_model(model, lora_cfg).to(torch.bfloat16)
     if gc_mode != "off":
         model.enable_input_require_grads()
     return model
