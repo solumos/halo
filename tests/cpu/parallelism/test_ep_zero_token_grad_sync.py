@@ -144,8 +144,8 @@ def test_every_multi_group_rank_holds_an_expert_replica_group():
 
 
 def test_single_group_expert_sweep_batches_multi_tensor_divide_by_dtype():
-    """Multiple expert grads scale via ``torch._foreach_mul_`` grouped by dtype (avoiding 72 separate kernels) with
-    no collectives."""
+    """Multiple expert grads scale via ``torch._foreach_mul_`` grouped by dtype (avoiding per-expert kernel churn)
+    with no collectives and exact ``div_`` parity."""
     e0 = nn.Parameter(torch.zeros(2, 2, dtype=torch.float32))
     e1 = nn.Parameter(torch.zeros(2, 2, dtype=torch.float32))
     e2 = nn.Parameter(torch.zeros(2, 2, dtype=torch.bfloat16))

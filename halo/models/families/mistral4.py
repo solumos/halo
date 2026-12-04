@@ -59,6 +59,9 @@ def _unfusable_reason(
         return _EXPECTED_FALLBACK
     if position_ids is None:
         return "missing position_ids"
+    cos, sin = position_embeddings
+    if not (cos.is_cuda and sin.is_cuda and position_ids.is_cuda):
+        return _EXPECTED_FALLBACK
     if _scale_params(module) is None:
         return "rope_parameters without llama_4_scaling_beta or positive original_max_position_embeddings"
     if (
@@ -72,7 +75,6 @@ def _unfusable_reason(
             f"rope={module.qk_rope_head_dim}, v={module.v_head_dim})"
         )
     compute_dtype = torch.get_autocast_dtype("cuda") if torch.is_autocast_enabled() else hidden_states.dtype
-    cos, sin = position_embeddings
     if compute_dtype not in _SUPPORTED_DTYPES or cos.dtype != compute_dtype or sin.dtype != compute_dtype:
         return f"dtype mismatch (compute={compute_dtype}, cos={cos.dtype}, sin={sin.dtype})"
     return None

@@ -1,0 +1,1864 @@
+"""Zero-copy C99 UTF-8 ByteLevel-BPE encoder over PyArrow string arrays with exact Rust fallback."""
+
+from __future__ import annotations
+
+import contextlib
+import ctypes
+import gc
+import hashlib
+import json
+import logging
+import os
+import platform
+import re
+import shutil
+import subprocess
+import tempfile
+import threading
+import unicodedata
+import uuid
+from collections.abc import Iterable
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pyarrow as pa
+from tokenizers import Tokenizer as RustTokenizer
+
+from halo.hardware import available_cpu_count
+
+logger = logging.getLogger(__name__)
+
+_C_DIR = Path(__file__).parent
+_C_UNITS: tuple[tuple[str, str], ...] = (
+    ("bpe_unicode.c", "-O0"),
+    ("bpe_json.c", "-O1"),
+    ("bpe_model.c", "-O0"),
+    ("bpe_tables.c", "-O1"),
+    ("bpe_merges.c", "-O1"),
+    ("bpe_stack_merge.c", "-O1"),
+    ("bpe_word.c", "-O1"),
+    ("bpe_scan.c", "-O1"),
+    ("bpe_dfa_slow.c", "-O1"),
+    ("bpe_encode_qwen.c", "-O1"),
+    ("bpe_encode.c", "-O1"),
+    ("bpe_encode_sp.c", "-O1"),
+    ("bpe_batches.c", "-O0"),
+    ("bpe_pack.c", "-O1"),
+)
+_H_FILES: tuple[str, ...] = ("bpe_types.h", "bpe_cache.h", "bpe_utf8.h", "bpe_tables.h", "bpe_unicode_table.h")
+_ARCH_FLAGS: tuple[str, ...] = ("-march=native",) if platform.machine() in ("x86_64", "AMD64") else ()
+_LINUX_LINK_FLAGS: tuple[str, ...] = ("-Wl,-Bsymbolic",) if platform.system() == "Linux" else ()
+_OPT_EXTRA_FLAGS: tuple[str, ...] = (
+    (*_ARCH_FLAGS, "-fno-semantic-interposition") if platform.system() == "Linux" else _ARCH_FLAGS
+)
+
+# Encoding flags (must stay aligned with BPE_FLAG_* defines in bpe_types.h).
+_BPE_FLAG_SKIP_NFC = 1
+_BPE_FLAG_SKIP_ADDED = 2
+_NATIVE_GAP_BATCH_SIZE = 2048
+
+# Regex mode codes (must stay aligned with BPE_REGEX_* defines in bpe_types.h).
+_REGEX_QWEN3 = 1
+_REGEX_LLAMA3 = 2
+_REGEX_O200K = 3
+_REGEX_TEKKEN = 4
+_REGEX_SP_REPLACE_SPACE = 5
+
+_SUPPORTED_REGEX_MODES: dict[str, int] = {
+    # Qwen2 / Qwen3 / Qwen3.5
+    (
+        r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}"
+        r"| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+    ): _REGEX_QWEN3,
+    # Llama-3 / cl100k_base
+    (
+        r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}"
+        r"| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+    ): _REGEX_LLAMA3,
+    # OpenAI o200k_base (GPT-OSS 20B, Inkling-2)
+    (
+        r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+"
+        r"(?i:'s|'t|'re|'ve|'m|'ll|'d)?|"
+        r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*"
+        r"(?i:'s|'t|'re|'ve|'m|'ll|'d)?|"
+        r"\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+    ): _REGEX_O200K,
+    # Tekken (Mistral Small 4, Nemotron 3.5 Lightning)
+    (
+        r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|"
+        r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*|"
+        r"\p{N}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+    ): _REGEX_TEKKEN,
+}
+
+_FALLBACK_BATCH_SIZE = 256
+_EMPTY_IDS_ARRAY = pa.array([], type=pa.list_(pa.int32()))
+_UNSET = object()
+
+# Lazily compiled ctypes handle for the native C99 BPE library (False means compilation unavailable).
+_native_lib: ctypes.CDLL | None | bool = None
+_native_lib_lock = threading.Lock()
+_gc_pause_lock = threading.Lock()
+_gc_pause_depth = 0
+_gc_was_enabled = False
+
+
+class _BpeChunkResult(ctypes.Structure):
+    _fields_ = [
+        ("ids", ctypes.POINTER(ctypes.c_int32)),
+        ("doc_offsets", ctypes.POINTER(ctypes.c_int32)),
+        ("num_ids", ctypes.c_int64),
+        ("num_docs", ctypes.c_int32),
+        ("out_docs", ctypes.c_int32),
+        ("fb_doc_idx", ctypes.POINTER(ctypes.c_int32)),
+        ("fb_insert_pos", ctypes.POINTER(ctypes.c_int32)),
+        ("fb_byte_start", ctypes.POINTER(ctypes.c_int64)),
+        ("fb_byte_end", ctypes.POINTER(ctypes.c_int64)),
+        ("num_fallbacks", ctypes.c_int32),
+        ("error_code", ctypes.c_int32),
+    ]
+
+
+class _BpePackedResult(ctypes.Structure):
+    _fields_ = [
+        ("ids", ctypes.POINTER(ctypes.c_int32)),
+        ("offsets", ctypes.POINTER(ctypes.c_int32)),
+        ("seq_lengths", ctypes.POINTER(ctypes.c_int32)),
+        ("seq_offsets", ctypes.POINTER(ctypes.c_int32)),
+        ("num_ids", ctypes.c_int64),
+        ("num_frags", ctypes.c_int32),
+        ("num_bins", ctypes.c_int32),
+    ]
+
+
+class _BpeMultiPackedResult(ctypes.Structure):
+    _fields_ = [
+        ("num_cols", ctypes.c_int32),
+        ("num_bins", ctypes.c_int32),
+        ("num_frags", ctypes.c_int32),
+        ("num_ids", ctypes.c_int64),
+        ("col_data", ctypes.POINTER(ctypes.c_void_p)),
+        ("offsets", ctypes.POINTER(ctypes.c_int32)),
+        ("seq_lengths", ctypes.POINTER(ctypes.c_int32)),
+        ("seq_offsets", ctypes.POINTER(ctypes.c_int32)),
+    ]
+
+
+class _ArrowChunkDesc(ctypes.Structure):
+    _fields_ = [
+        ("data", ctypes.c_void_p),
+        ("offsets", ctypes.c_void_p),
+        ("is_large", ctypes.c_int32),
+        ("arr_offset", ctypes.c_int64),
+        ("num_rows", ctypes.c_int64),
+        ("row_start", ctypes.c_int64),
+    ]
+
+
+class _BatchSlot(ctypes.Structure):
+    _fields_ = [
+        ("ids", ctypes.c_void_p),
+        ("offsets", ctypes.c_void_p),
+        ("seq_lengths", ctypes.c_void_p),
+        ("seq_offsets", ctypes.c_void_p),
+        ("num_ids", ctypes.c_int64),
+        ("num_rows", ctypes.c_int32),
+        ("num_frags", ctypes.c_int32),
+        ("kept_rows", ctypes.c_int32),
+        ("pending_res", ctypes.c_void_p),
+        ("fb_chunk_idx", ctypes.c_void_p),
+        ("fb_global_start", ctypes.c_int32),
+    ]
+
+
+class _BpeBatchesResult(ctypes.Structure):
+    _fields_ = [
+        ("num_batches", ctypes.c_int32),
+        ("pack_mode", ctypes.c_int32),
+        ("eos_id", ctypes.c_int32),
+        ("cap", ctypes.c_int32),
+        ("seq_length", ctypes.c_int32),
+        ("num_threads", ctypes.c_int32),
+        ("kept_rows", ctypes.c_int64),
+        ("total_fallbacks", ctypes.c_int32),
+        ("error_code", ctypes.c_int32),
+        ("batches", ctypes.POINTER(_BatchSlot)),
+        ("fb_chunk_idx", ctypes.POINTER(ctypes.c_int32)),
+        ("fb_byte_start", ctypes.POINTER(ctypes.c_int64)),
+        ("fb_byte_end", ctypes.POINTER(ctypes.c_int64)),
+    ]
+
+
+class _MultiPackedOwner:
+    """Lifetime anchor freeing C multi-column packed buffers when Arrow releases all references."""
+
+    def __init__(self, lib: ctypes.CDLL, res_ptr: ctypes.POINTER(_BpeMultiPackedResult)) -> None:
+        self._lib = lib
+        self._res_ptr = res_ptr
+
+    def __del__(self) -> None:
+        if self._res_ptr:
+            self._lib.bpe_multi_packed_result_free(self._res_ptr)
+            self._res_ptr = None
+
+
+class _BatchesResultOwner:
+    """Lifetime anchor freeing C batch-runner output buffers when Arrow releases all references."""
+
+    def __init__(self, lib: ctypes.CDLL, res_ptr: ctypes.POINTER(_BpeBatchesResult)) -> None:
+        self._lib = lib
+        self._res_ptr = res_ptr
+
+    def __del__(self) -> None:
+        if self._res_ptr:
+            self._lib.bpe_batches_result_free(self._res_ptr)
+            self._res_ptr = None
+
+
+def _configure_signatures(lib: ctypes.CDLL) -> None:
+    c_i32_p = ctypes.POINTER(ctypes.c_int32)
+    c_i64_p = ctypes.POINTER(ctypes.c_int64)
+    c_sz_p = ctypes.POINTER(ctypes.c_size_t)
+
+    lib.bpe_locate_model_fields.argtypes = [ctypes.c_void_p, ctypes.c_size_t, c_sz_p, c_sz_p, c_sz_p, c_sz_p]
+    lib.bpe_locate_model_fields.restype = ctypes.c_int
+
+    lib.bpe_model_create.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.c_int32,
+        ctypes.c_int32,
+        ctypes.c_int32,
+        ctypes.c_void_p,
+        c_i32_p,
+        ctypes.c_int32,
+        ctypes.c_int32,
+        ctypes.c_int32,
+    ]
+    lib.bpe_model_create.restype = ctypes.c_void_p
+
+    lib.bpe_model_vocab_size.argtypes = [ctypes.c_void_p]
+    lib.bpe_model_vocab_size.restype = ctypes.c_int32
+
+    lib.bpe_model_free.argtypes = [ctypes.c_void_p]
+    lib.bpe_model_free.restype = None
+
+    lib.bpe_cache_create.argtypes = []
+    lib.bpe_cache_create.restype = ctypes.c_void_p
+
+    lib.bpe_cache_free.argtypes = [ctypes.c_void_p]
+    lib.bpe_cache_free.restype = None
+
+    lib.bpe_encode_chunk.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_int32,
+        ctypes.c_int64,
+        ctypes.c_int32,
+        ctypes.c_int32,
+        ctypes.c_int32,
+    ]
+    lib.bpe_encode_chunk.restype = ctypes.POINTER(_BpeChunkResult)
+
+    lib.bpe_encode_chunk_flags.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_int32,
+        ctypes.c_int64,
+        ctypes.c_int32,
+        ctypes.c_int32,
+        ctypes.c_int32,
+        ctypes.c_int32,
+    ]
+    lib.bpe_encode_chunk_flags.restype = ctypes.POINTER(_BpeChunkResult)
+
+    lib.bpe_chunk_result_free.argtypes = [ctypes.POINTER(_BpeChunkResult)]
+    lib.bpe_chunk_result_free.restype = None
+
+    lib.bpe_copy_result.argtypes = [ctypes.POINTER(_BpeChunkResult), c_i32_p, c_i32_p]
+    lib.bpe_copy_result.restype = None
+
+    lib.bpe_splice_fallbacks.argtypes = [
+        ctypes.POINTER(_BpeChunkResult),
+        c_i32_p,
+        c_i32_p,
+        ctypes.c_int32,
+        ctypes.c_int32,
+        c_i32_p,
+        c_i32_p,
+        c_i64_p,
+    ]
+    lib.bpe_splice_fallbacks.restype = ctypes.c_int32
+
+    lib.bpe_pack_bfd.argtypes = [
+        c_i32_p,
+        c_i32_p,
+        ctypes.c_int64,
+        ctypes.c_int32,
+        ctypes.c_int32,
+        ctypes.c_int32,
+    ]
+    lib.bpe_pack_bfd.restype = ctypes.POINTER(_BpePackedResult)
+
+    lib.bpe_packed_result_free.argtypes = [ctypes.POINTER(_BpePackedResult)]
+    lib.bpe_packed_result_free.restype = None
+
+    lib.bpe_copy_packed_result.argtypes = [
+        ctypes.POINTER(_BpePackedResult),
+        c_i32_p,
+        c_i32_p,
+        c_i32_p,
+        c_i32_p,
+    ]
+    lib.bpe_copy_packed_result.restype = None
+
+    lib.bpe_pack_bfd_columns.argtypes = [
+        ctypes.POINTER(ctypes.c_void_p),
+        c_i32_p,
+        ctypes.c_int32,
+        c_i32_p,
+        ctypes.c_int64,
+        ctypes.c_int32,
+        ctypes.c_int32,
+        ctypes.c_int32,
+    ]
+    lib.bpe_pack_bfd_columns.restype = ctypes.POINTER(_BpeMultiPackedResult)
+
+    lib.bpe_multi_packed_result_free.argtypes = [ctypes.POINTER(_BpeMultiPackedResult)]
+    lib.bpe_multi_packed_result_free.restype = None
+
+    lib.bpe_encode_batches_mt.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(_ArrowChunkDesc),
+        ctypes.c_int32,
+        ctypes.c_int64,
+        ctypes.c_int32,
+        ctypes.c_int32,
+        ctypes.c_int32,
+        ctypes.c_int32,
+        ctypes.c_int32,
+        ctypes.c_int32,
+    ]
+    lib.bpe_encode_batches_mt.restype = ctypes.POINTER(_BpeBatchesResult)
+
+    lib.bpe_finalize_batches_mt.argtypes = [
+        ctypes.POINTER(_BpeBatchesResult),
+        c_i32_p,
+        c_i32_p,
+    ]
+    lib.bpe_finalize_batches_mt.restype = ctypes.c_int32
+
+    lib.bpe_batches_result_free.argtypes = [ctypes.POINTER(_BpeBatchesResult)]
+    lib.bpe_batches_result_free.restype = None
+
+
+def _load_native_library() -> ctypes.CDLL | None:
+    """Compile and load the split C99 BPE units in parallel once per process; returns ``None`` if unavailable."""
+    global _native_lib
+    if _native_lib is False:
+        return None
+    if isinstance(_native_lib, ctypes.CDLL):
+        return _native_lib
+
+    with _native_lib_lock:
+        if _native_lib is False:
+            return None
+        if isinstance(_native_lib, ctypes.CDLL):
+            return _native_lib
+
+        compiler = shutil.which("gcc") or shutil.which("cc")
+        unit_paths = [(_C_DIR / name, opt) for name, opt in _C_UNITS]
+        header_paths = [_C_DIR / name for name in _H_FILES]
+        if (
+            compiler is None
+            or not all(p.is_file() for p, _ in unit_paths)
+            or not all(p.is_file() for p in header_paths)
+        ):
+            _native_lib = False
+            return None
+
+        hasher = hashlib.sha256()
+        for flag in (*_OPT_EXTRA_FLAGS, *_LINUX_LINK_FLAGS):
+            hasher.update(flag.encode("ascii"))
+        for src_path, opt in unit_paths:
+            hasher.update(opt.encode("ascii"))
+            hasher.update(src_path.read_bytes())
+        for hdr_path in header_paths:
+            hasher.update(hdr_path.read_bytes())
+        digest = hasher.hexdigest()[:16]
+        so_name = f"halo-bpe-encoder-{digest}-{platform.machine()}.so"
+        so_path = os.path.join(tempfile.gettempdir(), so_name)
+
+        loaded_lib: ctypes.CDLL | None = None
+        if not os.path.isfile(so_path):
+            prefix = f"{so_path}.{os.getpid()}.{uuid.uuid4().hex[:8]}"
+            tmp_path = f"{prefix}.tmp.so"
+            obj_paths = [f"{prefix}.{idx}.o" for idx in range(len(unit_paths))]
+
+            def _compile_unit(item: tuple[Path, str, str]) -> subprocess.CompletedProcess[str]:
+                src, opt, obj = item
+                extra = _OPT_EXTRA_FLAGS if opt != "-O0" else ()
+                cmd = [compiler, "-std=c99", opt, *extra, "-pipe", "-pthread", "-fPIC", "-c", str(src), "-o", obj]
+                return subprocess.run(cmd, capture_output=True, text=True, check=False)
+
+            try:
+                tasks = [(src, opt, obj) for (src, opt), obj in zip(unit_paths, obj_paths, strict=True)]
+                with ThreadPoolExecutor(max_workers=len(tasks)) as pool:
+                    results = list(pool.map(_compile_unit, tasks))
+                failed = next((r for r in results if r.returncode != 0), None)
+                if failed is not None:
+                    logger.debug("Skipping native BPE encoder (compile failed: %s)", failed.stderr.strip())
+                    _native_lib = False
+                    return None
+                # On Linux x86_64, `ld -shared --eh-frame-hdr -Bsymbolic` avoids gcc driver latency (~25 ms) and
+                # binds internal calls directly (zero PLT); verify dlopen before publishing, else fall back to gcc.
+                linker = (
+                    shutil.which("ld")
+                    if platform.system() == "Linux" and platform.machine() in ("x86_64", "AMD64")
+                    else None
+                )
+                if linker is not None:
+                    ld_res = subprocess.run(
+                        [linker, "-shared", "--eh-frame-hdr", "-Bsymbolic", *obj_paths, "-o", tmp_path],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    if ld_res.returncode == 0:
+                        try:
+                            loaded_lib = ctypes.CDLL(tmp_path)
+                        except OSError:
+                            loaded_lib = None
+                            with contextlib.suppress(OSError):
+                                os.unlink(tmp_path)
+                if loaded_lib is None:
+                    link_cmd = [compiler, "-shared", "-pthread", *_LINUX_LINK_FLAGS, *obj_paths, "-o", tmp_path]
+                    link_res = subprocess.run(link_cmd, capture_output=True, text=True, check=False)
+                    if link_res.returncode != 0:
+                        logger.debug("Skipping native BPE encoder (link failed: %s)", link_res.stderr.strip())
+                        _native_lib = False
+                        return None
+                try:
+                    os.replace(tmp_path, so_path)
+                except OSError:
+                    if not os.path.isfile(so_path):
+                        _native_lib = False
+                        return None
+            finally:
+                for path in (*obj_paths, tmp_path):
+                    with contextlib.suppress(OSError):
+                        os.unlink(path)
+
+        try:
+            lib = loaded_lib if loaded_lib is not None else ctypes.CDLL(so_path)
+            _configure_signatures(lib)
+        except OSError as exc:
+            logger.debug("Skipping native BPE encoder (CDLL load failed: %s)", exc)
+            _native_lib = False
+            return None
+
+        _native_lib = lib
+        return lib
+
+
+def warm_native_bpe_encoder() -> None:
+    """Precompile the native C99 BPE shared library so later tokenization pays zero compile latency."""
+    _load_native_library()
+
+
+def _detect_spec(meta: dict[str, Any]) -> tuple[int, bool, bool, list[bytes], int] | None:
+    """Return ``(regex_mode, ignore_merges, has_nfc, added_bytes, num_vocab_added)`` if ``meta`` is supported."""
+    normalizer = meta.get("normalizer")
+    model = meta.get("model")
+    if not isinstance(model, dict) or model.get("type") != "BPE":
+        return None
+    if model.get("dropout") is not None:
+        return None
+    if model.get("continuing_subword_prefix") not in (None, ""):
+        return None
+    if model.get("end_of_word_suffix") not in (None, ""):
+        return None
+
+    # SentencePiece-BPE mode (e.g. Gemma 4): Replace(' ' -> '▁') + optional no-op Split(' ') + byte_fallback BPE.
+    if normalizer == {"type": "Replace", "pattern": {"String": " "}, "content": "\u2581"}:
+        pre = meta.get("pre_tokenizer")
+        noop_space_split = {
+            "type": "Split",
+            "pattern": {"String": " "},
+            "behavior": "MergedWithPrevious",
+            "invert": False,
+        }
+        if pre is not None and pre != noop_space_split:
+            return None
+        post = meta.get("post_processor")
+        if post is not None and (not isinstance(post, dict) or post.get("type") != "TemplateProcessing"):
+            return None
+        if not model.get("byte_fallback") or model.get("ignore_merges", False):
+            return None
+
+        added_bytes: list[bytes] = []
+        extra_aliases: list[bytes] = []
+        seen_added: set[bytes] = set()
+        for entry in meta.get("added_tokens") or ():
+            content = entry.get("content") if isinstance(entry, dict) else None
+            if not isinstance(content, str) or not content:
+                return None
+            raw = content.encode("utf-8")
+            if raw not in seen_added:
+                seen_added.add(raw)
+                added_bytes.append(raw)
+            if entry.get("normalized"):
+                for alt in (content.replace("\u2581", " "), content.replace(" ", "\u2581")):
+                    alt_b = alt.encode("utf-8")
+                    if alt_b not in seen_added:
+                        seen_added.add(alt_b)
+                        extra_aliases.append(alt_b)
+        num_vocab_added = len(added_bytes)
+        added_bytes.extend(extra_aliases)
+        return _REGEX_SP_REPLACE_SPACE, False, False, added_bytes, num_vocab_added
+
+    if normalizer is not None and normalizer != {"type": "NFC"}:
+        return None
+    has_nfc = normalizer is not None
+
+    pre = meta.get("pre_tokenizer")
+    if not isinstance(pre, dict) or pre.get("type") != "Sequence":
+        return None
+    parts = pre.get("pretokenizers")
+    if not isinstance(parts, list) or len(parts) != 2:
+        return None
+    split_pre, byte_pre = parts
+    if (
+        not isinstance(split_pre, dict)
+        or split_pre.get("type") != "Split"
+        or split_pre.get("behavior") != "Isolated"
+        or split_pre.get("invert") is not False
+    ):
+        return None
+    pattern = split_pre.get("pattern")
+    if not isinstance(pattern, dict) or "Regex" not in pattern:
+        return None
+    regex_mode = _SUPPORTED_REGEX_MODES.get(pattern["Regex"])
+    if regex_mode is None:
+        return None
+    if (
+        not isinstance(byte_pre, dict)
+        or byte_pre.get("type") != "ByteLevel"
+        or byte_pre.get("add_prefix_space") is not False
+        or byte_pre.get("use_regex") is not False
+    ):
+        return None
+
+    post = meta.get("post_processor")
+    if post is not None and (
+        not isinstance(post, dict) or post.get("type") not in ("ByteLevel", "TemplateProcessing")
+    ):
+        return None
+
+    if model.get("byte_fallback") or model.get("fuse_unk"):
+        return None
+    ignore_merges = bool(model.get("ignore_merges", False))
+
+    added_bytes = []
+    extra_aliases: list[bytes] = []
+    seen_added: set[bytes] = set()
+    for entry in meta.get("added_tokens") or ():
+        content = entry.get("content") if isinstance(entry, dict) else None
+        if not isinstance(content, str) or not content:
+            return None
+        raw = content.encode("utf-8")
+        if raw not in seen_added:
+            seen_added.add(raw)
+            added_bytes.append(raw)
+        if has_nfc and entry.get("normalized"):
+            nfc_content = unicodedata.normalize("NFC", content)
+            # A space-spanning normalized=True token could straddle an is_safe_boundary split on decomposed input.
+            if " " in nfc_content:
+                return None
+            nfc_raw = nfc_content.encode("utf-8")
+            if nfc_raw not in seen_added:
+                seen_added.add(nfc_raw)
+                extra_aliases.append(nfc_raw)
+    num_vocab_added = len(added_bytes)
+    added_bytes.extend(extra_aliases)
+
+    return regex_mode, ignore_merges, has_nfc, added_bytes, num_vocab_added
+
+
+def _strip_large_fields(raw_json: bytes, v0: int, v1: int, m0: int, m1: int) -> bytes:
+    """Replace ``vocab`` and ``merges`` byte spans with empty JSON containers so metadata parses in <1 ms."""
+    spans = sorted(((v0, v1, b"{}"), (m0, m1, b"[]")), key=lambda item: item[0])
+    (a0, a1, rep_a), (b0, b1, rep_b) = spans
+    if a1 > b0:
+        raise ValueError("Overlapping vocab and merges spans in tokenizer JSON.")
+    return raw_json[:a0] + rep_a + raw_json[a1:b0] + rep_b + raw_json[b1:]
+
+
+def _encode_fallbacks(
+    backend: Any, fallback_texts: list[str], *, num_threads: int = 1
+) -> tuple[np.ndarray, np.ndarray]:
+    """Batch-encode fallback spans with the Rust backend (in parallel when large) and return flat int32 arrays."""
+    encode_fn = getattr(backend, "encode_batch_fast", backend.encode_batch)
+    batches = [
+        fallback_texts[start : start + _FALLBACK_BATCH_SIZE]
+        for start in range(0, len(fallback_texts), _FALLBACK_BATCH_SIZE)
+    ]
+    if num_threads > 1 and len(batches) > 1:
+        workers = min(num_threads, len(batches))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            encoded_batches = list(pool.map(lambda b: encode_fn(b, add_special_tokens=False), batches))
+    else:
+        encoded_batches = [encode_fn(batch, add_special_tokens=False) for batch in batches]
+
+    all_ids: list[int] = []
+    offsets = np.empty(len(fallback_texts) + 1, dtype=np.int32)
+    offsets[0] = 0
+    cursor = 0
+    for encodings in encoded_batches:
+        for encoding in encodings:
+            all_ids.extend(encoding.ids)
+            if len(all_ids) > 0x7FFFFFFF:
+                raise OverflowError("Rust fallback output exceeded int32 offsets.")
+            cursor += 1
+            offsets[cursor] = len(all_ids)
+    return np.asarray(all_ids, dtype=np.int32), offsets
+
+
+def _compile_literal_union(tokens: Iterable[str]) -> re.Pattern[str] | None:
+    """Compile a leftmost-longest regex matching any non-empty literal string in ``tokens``."""
+    unique = sorted({tok for tok in tokens if tok}, key=lambda s: (-len(s), s))
+    if not unique:
+        return None
+    return re.compile("|".join(re.escape(tok) for tok in unique))
+
+
+class _FallbackPlan:
+    """Precomputed NFC and added-token rules with lazily compiled regexes for C99 fallback spans."""
+
+    def __init__(
+        self,
+        *,
+        has_nfc: bool,
+        is_sp: bool,
+        has_unparseable_added: bool,
+        non_norm_map: dict[str, int],
+        complex_tokens: tuple[str, ...],
+    ) -> None:
+        self.has_nfc = has_nfc
+        self.is_sp = is_sp
+        self.has_unparseable_added = has_unparseable_added
+        self.non_norm_map = non_norm_map
+        self._complex_tokens = complex_tokens
+        self._lock = threading.Lock()
+        self._non_norm_re: Any = _UNSET
+        self._complex_re: Any = _UNSET
+
+    @property
+    def non_norm_re(self) -> re.Pattern[str] | None:
+        cached = self._non_norm_re
+        if cached is _UNSET:
+            with self._lock:
+                cached = self._non_norm_re
+                if cached is _UNSET:
+                    cached = _compile_literal_union(self.non_norm_map)
+                    self._non_norm_re = cached
+        return cached
+
+    @property
+    def complex_re(self) -> re.Pattern[str] | None:
+        cached = self._complex_re
+        if cached is _UNSET:
+            with self._lock:
+                cached = self._complex_re
+                if cached is _UNSET:
+                    cached = _compile_literal_union(self._complex_tokens)
+                    self._complex_re = cached
+        return cached
+
+
+def _build_fallback_plan(meta: dict[str, Any], *, regex_mode: int, has_nfc: bool) -> _FallbackPlan:
+    """Extract native NFC / added-token fallback resolution rules from parsed ``tokenizer.json`` metadata."""
+    is_sp = regex_mode == _REGEX_SP_REPLACE_SPACE
+    has_unparseable_added = False
+    non_norm_map: dict[str, int] = {}
+    complex_patterns: set[str] = set()
+
+    for entry in meta.get("added_tokens") or ():
+        if not isinstance(entry, dict):
+            has_unparseable_added = True
+            continue
+        content = entry.get("content")
+        tid = entry.get("id")
+        if not isinstance(content, str) or not content or not isinstance(tid, int) or isinstance(tid, bool):
+            has_unparseable_added = True
+            continue
+        is_complex = bool(
+            entry.get("lstrip") or entry.get("rstrip") or entry.get("single_word") or entry.get("normalized")
+        )
+        if is_complex or content in complex_patterns:
+            non_norm_map.pop(content, None)
+            complex_patterns.add(content)
+            if entry.get("normalized"):
+                if has_nfc:
+                    complex_patterns.add(unicodedata.normalize("NFC", content))
+                if is_sp:
+                    complex_patterns.add(content.replace(" ", "\u2581"))
+                    complex_patterns.add(content.replace("\u2581", " "))
+        else:
+            existing = non_norm_map.get(content)
+            if existing is not None and existing != tid:
+                non_norm_map.pop(content, None)
+                complex_patterns.add(content)
+            else:
+                non_norm_map[content] = tid
+
+    return _FallbackPlan(
+        has_nfc=has_nfc,
+        is_sp=is_sp,
+        has_unparseable_added=has_unparseable_added,
+        non_norm_map=non_norm_map,
+        complex_tokens=tuple(complex_patterns),
+    )
+
+
+class NativeBpeEncoder:
+    """COW-fork-safe wrapper around the compiled C99 ByteLevel-BPE tables for one fast tokenizer."""
+
+    def __init__(self, lib: ctypes.CDLL, model_ptr: int, fallback_plan: _FallbackPlan) -> None:
+        self._lib = lib
+        self._model_ptr = model_ptr
+        self._owner_pid = os.getpid()
+        self._vocab_size = int(lib.bpe_model_vocab_size(model_ptr))
+        self._fallback_plan = fallback_plan
+
+    @property
+    def vocab_size(self) -> int:
+        return self._vocab_size
+
+    def close(self) -> None:
+        if self._model_ptr and os.getpid() == self._owner_pid:
+            self._lib.bpe_model_free(self._model_ptr)
+            self._model_ptr = 0
+
+    def __del__(self) -> None:
+        self.close()
+
+    @contextlib.contextmanager
+    def worker_cache(self):
+        """Allocate a per-worker open-addressed word cache and free it on exit."""
+        cache_ptr = self._lib.bpe_cache_create()
+        if not cache_ptr:
+            raise MemoryError("Failed to allocate native BPE worker cache.")
+        try:
+            yield cache_ptr
+        finally:
+            self._lib.bpe_cache_free(cache_ptr)
+
+    def encode_arrow_array(
+        self,
+        array: pa.Array,
+        backend: Any,
+        cache_ptr: int | None,
+        *,
+        eos_id: int | None,
+        append_eos: bool,
+        truncate: bool,
+        max_length: int,
+    ) -> pa.ListArray:
+        """Encode one contiguous Arrow string array into a ``list<int32>`` array, bit-exact with ``backend``."""
+        num_docs = len(array)
+        if num_docs == 0:
+            return _EMPTY_IDS_ARRAY
+        if array.null_count != 0:
+            raise ValueError("NativeBpeEncoder requires a null-free Arrow string array.")
+
+        is_large = pa.types.is_large_string(array.type)
+        if not is_large and not pa.types.is_string(array.type):
+            raise TypeError(f"Expected Arrow string or large_string array, got {array.type}.")
+
+        buffers = array.buffers()
+        offsets_buf = buffers[1]
+        data_buf = buffers[2]
+        offsets_ptr = offsets_buf.address
+        data_ptr = data_buf.address if data_buf is not None and data_buf.size > 0 else 0
+
+        add_eos = append_eos and eos_id is not None
+        c_eos_id = int(eos_id) if add_eos else -1
+        c_cap = (max(0, max_length - 1) if add_eos else max(0, max_length)) if truncate else -1
+
+        res_ptr = self._lib.bpe_encode_chunk(
+            self._model_ptr,
+            cache_ptr or 0,
+            data_ptr,
+            offsets_ptr,
+            1 if is_large else 0,
+            int(array.offset),
+            num_docs,
+            c_eos_id,
+            c_cap,
+        )
+        if not res_ptr:
+            raise MemoryError("Native BPE chunk encoding failed.")
+
+        try:
+            res = res_ptr.contents
+            num_fallbacks = int(res.num_fallbacks)
+            if num_fallbacks == 0:
+                out_docs = int(res.out_docs)
+                num_ids = int(res.num_ids)
+                if out_docs == 0:
+                    return _EMPTY_IDS_ARRAY
+                out_ids = np.empty(num_ids, dtype=np.int32)
+                out_offsets = np.empty(out_docs + 1, dtype=np.int32)
+                self._lib.bpe_copy_result(
+                    res_ptr,
+                    out_ids.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                    out_offsets.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                )
+                return pa.ListArray.from_arrays(pa.array(out_offsets), pa.array(out_ids))
+
+            data_view = memoryview(data_buf)
+            starts = np.ctypeslib.as_array(res.fb_byte_start, shape=(num_fallbacks,))
+            ends = np.ctypeslib.as_array(res.fb_byte_end, shape=(num_fallbacks,))
+            fallback_texts = [
+                bytes(data_view[int(s) : int(e)]).decode("utf-8") for s, e in zip(starts, ends, strict=True)
+            ]
+            fb_ids, fb_offsets = self._resolve_fallbacks(backend, fallback_texts, cache_ptr=cache_ptr)
+
+            max_out_ids = int(res.num_ids) + len(fb_ids) + (num_docs if add_eos else 0)
+            out_ids = np.empty(max(1, max_out_ids), dtype=np.int32)
+            out_offsets = np.empty(num_docs + 1, dtype=np.int32)
+            final_num_ids = ctypes.c_int64(0)
+            out_docs = int(
+                self._lib.bpe_splice_fallbacks(
+                    res_ptr,
+                    fb_ids.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                    fb_offsets.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                    c_eos_id,
+                    c_cap,
+                    out_ids.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                    out_offsets.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                    ctypes.byref(final_num_ids),
+                )
+            )
+            if out_docs < 0:
+                raise OverflowError("Native BPE splice output exceeded int32 Arrow list offsets.")
+            if out_docs == 0:
+                return _EMPTY_IDS_ARRAY
+            return pa.ListArray.from_arrays(
+                pa.array(out_offsets[: out_docs + 1]),
+                pa.array(out_ids[: int(final_num_ids.value)]),
+            )
+        finally:
+            self._lib.bpe_chunk_result_free(res_ptr)
+
+    def encode_arrow_column(
+        self,
+        column: pa.ChunkedArray | pa.Array,
+        backend: Any,
+        cache_ptr: int | None,
+        *,
+        eos_id: int | None,
+        append_eos: bool,
+        truncate: bool,
+        max_length: int,
+    ) -> pa.ListArray:
+        """Encode a contiguous or chunked Arrow string column into one ``list<int32>`` array."""
+        if isinstance(column, pa.Array):
+            return self.encode_arrow_array(
+                column,
+                backend,
+                cache_ptr,
+                eos_id=eos_id,
+                append_eos=append_eos,
+                truncate=truncate,
+                max_length=max_length,
+            )
+        encoded_chunks = [
+            arr
+            for chunk in column.chunks
+            if len(chunk) > 0
+            and len(
+                arr := self.encode_arrow_array(
+                    chunk,
+                    backend,
+                    cache_ptr,
+                    eos_id=eos_id,
+                    append_eos=append_eos,
+                    truncate=truncate,
+                    max_length=max_length,
+                )
+            )
+            > 0
+        ]
+        if not encoded_chunks:
+            return _EMPTY_IDS_ARRAY
+        if len(encoded_chunks) == 1:
+            return encoded_chunks[0]
+        return pa.concat_arrays(encoded_chunks)
+
+    def encode_column_batches_mt(
+        self,
+        column: pa.ChunkedArray | pa.Array,
+        backend: Any,
+        *,
+        batch_size: int,
+        eos_id: int | None,
+        append_eos: bool,
+        truncate: bool,
+        max_length: int,
+        packing_strategy: str | None,
+        include_attention_mask: bool,
+        num_threads: int,
+        ones_array_fn: Any = None,
+    ) -> tuple[pa.Table, int]:
+        """Encode (and optionally BFD-pack) an entire Arrow string column in C99 pthreads with zero-copy output."""
+        chunks = column.chunks if isinstance(column, pa.ChunkedArray) else [column]
+        non_empty = [c for c in chunks if len(c) > 0]
+        if not non_empty:
+            empty_ids = _EMPTY_IDS_ARRAY
+            if packing_strategy is not None:
+                return pa.Table.from_arrays([empty_ids, empty_ids], names=["input_ids", "seq_lengths"]), 0
+            if include_attention_mask:
+                return pa.Table.from_arrays(
+                    [empty_ids, pa.array([], type=pa.list_(pa.int8()))], names=["input_ids", "attention_mask"]
+                ), 0
+            return pa.Table.from_arrays([empty_ids], names=["input_ids"]), 0
+
+        descs: list[_ArrowChunkDesc] = []
+        keep_bufs: list[Any] = []
+        data_views: list[memoryview] = []
+        row_start = 0
+        for arr in non_empty:
+            if arr.null_count != 0:
+                raise ValueError("NativeBpeEncoder requires null-free Arrow string arrays.")
+            is_large = pa.types.is_large_string(arr.type)
+            if not is_large and not pa.types.is_string(arr.type):
+                raise TypeError(f"Expected Arrow string or large_string array, got {arr.type}.")
+            bufs = arr.buffers()
+            off_buf, data_buf = bufs[1], bufs[2]
+            keep_bufs.extend((arr, off_buf, data_buf))
+            data_views.append(memoryview(data_buf) if data_buf is not None else memoryview(b""))
+            descs.append(
+                _ArrowChunkDesc(
+                    data=data_buf.address if data_buf is not None and data_buf.size > 0 else 0,
+                    offsets=off_buf.address,
+                    is_large=1 if is_large else 0,
+                    arr_offset=int(arr.offset),
+                    num_rows=len(arr),
+                    row_start=row_start,
+                )
+            )
+            row_start += len(arr)
+
+        desc_arr = (_ArrowChunkDesc * len(descs))(*descs)
+        add_eos = append_eos and eos_id is not None
+        c_eos_id = int(eos_id) if add_eos else -1
+        c_cap = (max(0, max_length - 1) if add_eos else max(0, max_length)) if truncate else -1
+        pack_mode = 0 if packing_strategy is None else (2 if packing_strategy == "bfd_split" else 1)
+
+        res_ptr = self._lib.bpe_encode_batches_mt(
+            self._model_ptr,
+            desc_arr,
+            len(descs),
+            row_start,
+            int(batch_size),
+            c_eos_id,
+            c_cap,
+            pack_mode,
+            int(max_length),
+            int(num_threads),
+        )
+        if not res_ptr:
+            raise MemoryError("Native BPE multi-threaded batch encoding failed.")
+
+        # Ensure keep_bufs stay alive through fallback extraction below.
+        try:
+            res = res_ptr.contents
+            total_fb = int(res.total_fallbacks)
+            if total_fb > 0:
+                c_idx = np.ctypeslib.as_array(res.fb_chunk_idx, shape=(total_fb,))
+                b_starts = np.ctypeslib.as_array(res.fb_byte_start, shape=(total_fb,))
+                b_ends = np.ctypeslib.as_array(res.fb_byte_end, shape=(total_fb,))
+                fb_texts = [
+                    bytes(data_views[int(c_idx[i])][int(b_starts[i]) : int(b_ends[i])]).decode("utf-8")
+                    for i in range(total_fb)
+                ]
+                fb_ids, fb_offsets = self._resolve_fallbacks(backend, fb_texts, num_threads=num_threads)
+                rc = self._lib.bpe_finalize_batches_mt(
+                    res_ptr,
+                    fb_ids.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                    fb_offsets.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+                )
+                if rc == -2:
+                    raise OverflowError("Native BPE splice output exceeded int32 Arrow list offsets.")
+                if rc != 0:
+                    raise MemoryError("Native BPE fallback finalization failed.")
+        except BaseException:
+            self._lib.bpe_batches_result_free(res_ptr)
+            raise
+        finally:
+            del keep_bufs
+
+        res = res_ptr.contents
+        kept_rows = int(res.kept_rows)
+        num_batches = int(res.num_batches)
+        owner = _BatchesResultOwner(self._lib, res_ptr)
+
+        if pack_mode != 0:
+            id_chunks: list[pa.Array] = []
+            len_chunks: list[pa.Array] = []
+            for b in range(num_batches):
+                slot = res.batches[b]
+                nbins = int(slot.num_rows)
+                if nbins <= 0:
+                    continue
+                nids = int(slot.num_ids)
+                nfrags = int(slot.num_frags)
+                offs_buf = pa.foreign_buffer(int(slot.offsets), (nbins + 1) * 4, base=owner)
+                ids_buf = pa.foreign_buffer(int(slot.ids), nids * 4, base=owner) if nids > 0 else pa.py_buffer(b"")
+                sq_offs_buf = pa.foreign_buffer(int(slot.seq_offsets), (nbins + 1) * 4, base=owner)
+                sq_buf = (
+                    pa.foreign_buffer(int(slot.seq_lengths), nfrags * 4, base=owner)
+                    if nfrags > 0
+                    else pa.py_buffer(b"")
+                )
+                offs_arr = pa.Array.from_buffers(pa.int32(), nbins + 1, [None, offs_buf])
+                vals_arr = pa.Array.from_buffers(pa.int32(), nids, [None, ids_buf])
+                sq_offs_arr = pa.Array.from_buffers(pa.int32(), nbins + 1, [None, sq_offs_buf])
+                sq_vals_arr = pa.Array.from_buffers(pa.int32(), nfrags, [None, sq_buf])
+                id_chunks.append(pa.ListArray.from_arrays(offs_arr, vals_arr))
+                len_chunks.append(pa.ListArray.from_arrays(sq_offs_arr, sq_vals_arr))
+            if not id_chunks:
+                return (
+                    pa.Table.from_arrays([_EMPTY_IDS_ARRAY, _EMPTY_IDS_ARRAY], names=["input_ids", "seq_lengths"]),
+                    kept_rows,
+                )
+            return (
+                pa.Table.from_arrays(
+                    [pa.chunked_array(id_chunks), pa.chunked_array(len_chunks)],
+                    names=["input_ids", "seq_lengths"],
+                ),
+                kept_rows,
+            )
+
+        id_chunks = []
+        mask_chunks: list[pa.Array] = []
+        for b in range(num_batches):
+            slot = res.batches[b]
+            ndocs = int(slot.num_rows)
+            if ndocs <= 0:
+                continue
+            nids = int(slot.num_ids)
+            offs_buf = pa.foreign_buffer(int(slot.offsets), (ndocs + 1) * 4, base=owner)
+            ids_buf = pa.foreign_buffer(int(slot.ids), nids * 4, base=owner) if nids > 0 else pa.py_buffer(b"")
+            offs_arr = pa.Array.from_buffers(pa.int32(), ndocs + 1, [None, offs_buf])
+            vals_arr = pa.Array.from_buffers(pa.int32(), nids, [None, ids_buf])
+            id_chunks.append(pa.ListArray.from_arrays(offs_arr, vals_arr))
+            if include_attention_mask:
+                ones_vals = (
+                    ones_array_fn(nids)
+                    if ones_array_fn is not None
+                    else pa.array(np.ones(nids, dtype=np.int8), type=pa.int8())
+                )
+                mask_chunks.append(pa.ListArray.from_arrays(offs_arr, ones_vals))
+
+        if not id_chunks:
+            if include_attention_mask:
+                return (
+                    pa.Table.from_arrays(
+                        [_EMPTY_IDS_ARRAY, pa.array([], type=pa.list_(pa.int8()))],
+                        names=["input_ids", "attention_mask"],
+                    ),
+                    kept_rows,
+                )
+            return pa.Table.from_arrays([_EMPTY_IDS_ARRAY], names=["input_ids"]), kept_rows
+
+        if include_attention_mask:
+            return (
+                pa.Table.from_arrays(
+                    [pa.chunked_array(id_chunks), pa.chunked_array(mask_chunks)],
+                    names=["input_ids", "attention_mask"],
+                ),
+                kept_rows,
+            )
+        return pa.Table.from_arrays([pa.chunked_array(id_chunks)], names=["input_ids"]), kept_rows
+
+    def _encode_native_gap_slice(
+        self, gaps: list[str], cache_ptr: int | None
+    ) -> tuple[np.ndarray, np.ndarray, set[int]]:
+        """Encode one slice of non-empty normalized gaps in C99 with NFC/added-token checks skipped."""
+        gap_arr = pa.array(gaps, type=pa.large_string())
+        bufs = gap_arr.buffers()
+        off_buf, data_buf = bufs[1], bufs[2]
+        data_ptr = data_buf.address if data_buf is not None and data_buf.size > 0 else 0
+        flags = _BPE_FLAG_SKIP_NFC | _BPE_FLAG_SKIP_ADDED
+        res_ptr = self._lib.bpe_encode_chunk_flags(
+            self._model_ptr,
+            cache_ptr or 0,
+            data_ptr,
+            off_buf.address,
+            1,
+            int(gap_arr.offset),
+            len(gap_arr),
+            -1,
+            -1,
+            flags,
+        )
+        if not res_ptr:
+            raise MemoryError("Native BPE fallback-gap encoding failed.")
+        try:
+            res = res_ptr.contents
+            nfb = int(res.num_fallbacks)
+            failed = set(np.ctypeslib.as_array(res.fb_doc_idx, shape=(nfb,)).tolist()) if nfb > 0 else set()
+            num_ids = int(res.num_ids)
+            out_ids = np.empty(num_ids, dtype=np.int32)
+            out_offsets = np.empty(len(gap_arr) + 1, dtype=np.int32)
+            if num_ids > 0:
+                ctypes.memmove(out_ids.ctypes.data, res.ids, num_ids * 4)
+            ctypes.memmove(out_offsets.ctypes.data, res.doc_offsets, (len(gap_arr) + 1) * 4)
+            return out_ids, out_offsets, failed
+        finally:
+            self._lib.bpe_chunk_result_free(res_ptr)
+
+    def _encode_native_gaps(
+        self, gaps: list[str], *, cache_ptr: int | None, num_threads: int
+    ) -> tuple[np.ndarray, np.ndarray, set[int]]:
+        """Encode normalized fallback gaps via C99 (chunked and parallelized when large)."""
+        if not gaps:
+            return np.empty(0, dtype=np.int32), np.zeros(1, dtype=np.int32), set()
+        if len(gaps) <= _NATIVE_GAP_BATCH_SIZE:
+            if cache_ptr:
+                return self._encode_native_gap_slice(gaps, cache_ptr)
+            with self.worker_cache() as tmp_cache:
+                return self._encode_native_gap_slice(gaps, tmp_cache)
+
+        slices = [
+            (start, gaps[start : start + _NATIVE_GAP_BATCH_SIZE])
+            for start in range(0, len(gaps), _NATIVE_GAP_BATCH_SIZE)
+        ]
+
+        def _run_slice(item: tuple[int, list[str]]) -> tuple[int, np.ndarray, np.ndarray, set[int]]:
+            start, part = item
+            with self.worker_cache() as tmp_cache:
+                ids, offs, failed = self._encode_native_gap_slice(part, tmp_cache)
+            return start, ids, offs, failed
+
+        if num_threads > 1 and len(slices) > 1:
+            workers = min(num_threads, len(slices))
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                parts = list(pool.map(_run_slice, slices))
+        else:
+            parts = [_run_slice(item) for item in slices]
+
+        total_ids = sum(len(ids) for _, ids, _, _ in parts)
+        if total_ids > 0x7FFFFFFF:
+            raise OverflowError("Native BPE fallback gap output exceeded int32 offsets.")
+        all_ids = np.empty(total_ids, dtype=np.int32)
+        all_offs = np.empty(len(gaps) + 1, dtype=np.int32)
+        all_offs[0] = 0
+        all_failed: set[int] = set()
+        id_cursor = 0
+        for start, ids, offs, failed in parts:
+            n = len(ids)
+            if n > 0:
+                all_ids[id_cursor : id_cursor + n] = ids
+            part_len = len(offs) - 1
+            all_offs[start + 1 : start + 1 + part_len] = offs[1:] + id_cursor
+            for g in failed:
+                all_failed.add(start + g)
+            id_cursor += n
+        return all_ids, all_offs, all_failed
+
+    def _resolve_fallbacks(
+        self,
+        backend: Any,
+        fb_texts: list[str],
+        *,
+        cache_ptr: int | None = None,
+        num_threads: int = 1,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Resolve C99 fallback spans natively (NFC + simple added tokens), invoking ``backend`` only when required."""
+        if not fb_texts:
+            return np.empty(0, dtype=np.int32), np.zeros(1, dtype=np.int32)
+        if getattr(backend, "encode_special_tokens", False):
+            return _encode_fallbacks(backend, fb_texts, num_threads=num_threads)
+
+        plan = self._fallback_plan
+        if plan.has_unparseable_added:
+            return _encode_fallbacks(backend, fb_texts, num_threads=num_threads)
+        # Each entry in ``items`` is either None (needs Rust) or a list of (kind, val):
+        # kind=0 means gap index (val >= 0) or empty gap (val < 0); kind=1 means literal added-token ID.
+        items: list[list[tuple[int, int]] | None] = [None] * len(fb_texts)
+        gaps: list[str] = []
+        gap_owner: list[int] = []
+        rust_indices: list[int] = []
+
+        non_norm_re = plan.non_norm_re
+        non_norm_map = plan.non_norm_map
+        complex_re = plan.complex_re
+        has_nfc = plan.has_nfc
+        is_sp = plan.is_sp
+
+        for idx, text in enumerate(fb_texts):
+            if not text:
+                items[idx] = []
+                continue
+            if complex_re is not None and complex_re.search(text) is not None:
+                rust_indices.append(idx)
+                continue
+
+            steps: list[tuple[int, int]] = []
+            raw_gaps: list[tuple[int, str]] = []
+            if non_norm_re is not None:
+                pos = 0
+                for match in non_norm_re.finditer(text):
+                    m_start, m_end = match.span()
+                    if m_start > pos:
+                        raw_gaps.append((len(steps), text[pos:m_start]))
+                        steps.append((0, -1))
+                    steps.append((1, non_norm_map[match.group(0)]))
+                    pos = m_end
+                if pos < len(text):
+                    raw_gaps.append((len(steps), text[pos:]))
+                    steps.append((0, -1))
+            else:
+                raw_gaps.append((0, text))
+                steps.append((0, -1))
+
+            needs_rust = False
+            staged_gaps: list[tuple[int, str]] = []
+            for step_pos, raw_gap in raw_gaps:
+                norm_gap = unicodedata.normalize("NFC", raw_gap) if has_nfc else raw_gap
+                if complex_re is not None:
+                    check_str = norm_gap.replace(" ", "\u2581") if is_sp else norm_gap
+                    if complex_re.search(check_str) is not None:
+                        needs_rust = True
+                        break
+                if norm_gap:
+                    staged_gaps.append((step_pos, norm_gap))
+                else:
+                    steps[step_pos] = (0, -2)
+
+            if needs_rust:
+                rust_indices.append(idx)
+                continue
+
+            for step_pos, norm_gap in staged_gaps:
+                gidx = len(gaps)
+                gaps.append(norm_gap)
+                gap_owner.append(idx)
+                steps[step_pos] = (0, gidx)
+            items[idx] = steps
+
+        gap_ids = np.empty(0, dtype=np.int32)
+        gap_offs = np.zeros(1, dtype=np.int32)
+        if gaps:
+            gap_ids, gap_offs, failed_gaps = self._encode_native_gaps(
+                gaps, cache_ptr=cache_ptr, num_threads=num_threads
+            )
+            if failed_gaps:
+                failed_owners = {gap_owner[g] for g in failed_gaps}
+                for owner_idx in sorted(failed_owners):
+                    items[owner_idx] = None
+                    rust_indices.append(owner_idx)
+
+        rust_map: dict[int, tuple[int, int]] = {}
+        rust_ids = np.empty(0, dtype=np.int32)
+        if rust_indices:
+            rust_texts = [fb_texts[i] for i in rust_indices]
+            rust_ids, rust_offs = _encode_fallbacks(backend, rust_texts, num_threads=num_threads)
+            for rpos, orig_idx in enumerate(rust_indices):
+                rust_map[orig_idx] = (int(rust_offs[rpos]), int(rust_offs[rpos + 1]))
+
+        out_offsets = np.empty(len(fb_texts) + 1, dtype=np.int32)
+        out_offsets[0] = 0
+        total_ids = 0
+        for idx in range(len(fb_texts)):
+            steps = items[idx]
+            if steps is None:
+                r0, r1 = rust_map[idx]
+                total_ids += r1 - r0
+            else:
+                for kind, val in steps:
+                    if kind == 1:
+                        total_ids += 1
+                    elif val >= 0:
+                        total_ids += int(gap_offs[val + 1] - gap_offs[val])
+            if total_ids > 0x7FFFFFFF:
+                raise OverflowError("Native BPE fallback output exceeded int32 offsets.")
+            out_offsets[idx + 1] = total_ids
+
+        out_ids = np.empty(total_ids, dtype=np.int32)
+        cursor = 0
+        for idx in range(len(fb_texts)):
+            steps = items[idx]
+            if steps is None:
+                r0, r1 = rust_map[idx]
+                n = r1 - r0
+                if n > 0:
+                    out_ids[cursor : cursor + n] = rust_ids[r0:r1]
+                    cursor += n
+            else:
+                for kind, val in steps:
+                    if kind == 1:
+                        out_ids[cursor] = val
+                        cursor += 1
+                    elif val >= 0:
+                        g0, g1 = int(gap_offs[val]), int(gap_offs[val + 1])
+                        n = g1 - g0
+                        if n > 0:
+                            out_ids[cursor : cursor + n] = gap_ids[g0:g1]
+                            cursor += n
+        return out_ids, out_offsets
+
+
+def pack_bfd_arrow_table(table: pa.Table, seq_length: int, *, split_overflow: bool = False) -> pa.Table | None:
+    """Pack a multi-column primitive-list Arrow table via C99 BFD, matching ``trl.data_utils._pack_bfd``."""
+    if seq_length <= 0 or table.num_columns == 0:
+        return None
+    lib = _load_native_library()
+    if lib is None:
+        return None
+
+    col_names = table.column_names
+    col_arrays: list[pa.ListArray] = []
+    elem_bytes: list[int] = []
+    value_types: list[pa.DataType] = []
+
+    for col in table.columns:
+        arr = col.combine_chunks() if isinstance(col, pa.ChunkedArray) else col
+        if not isinstance(arr, pa.ListArray) or arr.null_count != 0:
+            return None
+        vt = arr.type.value_type
+        if not pa.types.is_primitive(vt) or pa.types.is_boolean(vt) or vt.bit_width not in (8, 16, 32, 64):
+            return None
+        if arr.values.null_count != 0:
+            return None
+        col_arrays.append(arr)
+        elem_bytes.append(vt.bit_width // 8)
+        value_types.append(vt)
+
+    first = col_arrays[0]
+    for other in col_arrays[1:]:
+        if other.offset != first.offset or not other.offsets.equals(first.offsets):
+            return None
+
+    num_rows = len(first)
+    if num_rows == 0:
+        empty_cols = [pa.array([], type=arr.type) for arr in col_arrays]
+        empty_cols.append(_EMPTY_IDS_ARRAY)
+        return pa.Table.from_arrays(empty_cols, names=[*col_names, "seq_lengths"])
+
+    offsets_buf = first.offsets.buffers()[1]
+    offsets_ptr = ctypes.cast(offsets_buf.address, ctypes.POINTER(ctypes.c_int32))
+    val_ptrs = (ctypes.c_void_p * len(col_arrays))()
+    for i, (arr, eb) in enumerate(zip(col_arrays, elem_bytes, strict=True)):
+        vals = arr.values
+        vbuf = vals.buffers()[1]
+        val_ptrs[i] = vbuf.address + int(vals.offset) * eb if vbuf is not None and vbuf.size > 0 else 0
+    eb_arr = (ctypes.c_int32 * len(elem_bytes))(*elem_bytes)
+
+    res_ptr = lib.bpe_pack_bfd_columns(
+        val_ptrs,
+        eb_arr,
+        len(col_arrays),
+        offsets_ptr,
+        int(first.offset),
+        num_rows,
+        int(seq_length),
+        1 if split_overflow else 0,
+    )
+    if not res_ptr:
+        return None
+
+    res = res_ptr.contents
+    num_bins = int(res.num_bins)
+    num_frags = int(res.num_frags)
+    num_ids = int(res.num_ids)
+    if num_bins == 0:
+        lib.bpe_multi_packed_result_free(res_ptr)
+        empty_cols = [pa.array([], type=arr.type) for arr in col_arrays]
+        empty_cols.append(_EMPTY_IDS_ARRAY)
+        return pa.Table.from_arrays(empty_cols, names=[*col_names, "seq_lengths"])
+
+    owner = _MultiPackedOwner(lib, res_ptr)
+    offs_buf = pa.foreign_buffer(ctypes.addressof(res.offsets.contents), (num_bins + 1) * 4, base=owner)
+    offs_arr = pa.Array.from_buffers(pa.int32(), num_bins + 1, [None, offs_buf])
+
+    out_arrays: list[pa.Array] = []
+    for i, (vt, eb) in enumerate(zip(value_types, elem_bytes, strict=True)):
+        dbuf = pa.foreign_buffer(int(res.col_data[i]), num_ids * eb, base=owner) if num_ids > 0 else pa.py_buffer(b"")
+        vals_arr = pa.Array.from_buffers(vt, num_ids, [None, dbuf])
+        out_arrays.append(pa.ListArray.from_arrays(offs_arr, vals_arr))
+
+    sq_offs_buf = pa.foreign_buffer(ctypes.addressof(res.seq_offsets.contents), (num_bins + 1) * 4, base=owner)
+    sq_buf = (
+        pa.foreign_buffer(ctypes.addressof(res.seq_lengths.contents), num_frags * 4, base=owner)
+        if num_frags > 0
+        else pa.py_buffer(b"")
+    )
+    sq_offs_arr = pa.Array.from_buffers(pa.int32(), num_bins + 1, [None, sq_offs_buf])
+    sq_vals_arr = pa.Array.from_buffers(pa.int32(), num_frags, [None, sq_buf])
+    out_arrays.append(pa.ListArray.from_arrays(sq_offs_arr, sq_vals_arr))
+    return pa.Table.from_arrays(out_arrays, names=[*col_names, "seq_lengths"])
+
+
+def pack_bfd_list_array(ids_array: pa.ListArray, seq_length: int, *, split_overflow: bool = False) -> pa.Table | None:
+    """Pack one ``list<int32>`` Arrow array via C99 BFD matching ``trl.data_utils._pack_bfd`` bit-for-bit."""
+    if seq_length <= 0 or not isinstance(ids_array, pa.ListArray):
+        return None
+    if ids_array.null_count != 0 or ids_array.type.value_type != pa.int32():
+        return None
+    values = ids_array.values
+    if values.null_count != 0:
+        return None
+    lib = _load_native_library()
+    if lib is None:
+        return None
+
+    num_rows = len(ids_array)
+    if num_rows == 0:
+        return pa.Table.from_arrays([_EMPTY_IDS_ARRAY, _EMPTY_IDS_ARRAY], names=["input_ids", "seq_lengths"])
+
+    offsets_buf = ids_array.offsets.buffers()[1]
+    values_buf = values.buffers()[1]
+    offsets_ptr = ctypes.cast(offsets_buf.address, ctypes.POINTER(ctypes.c_int32))
+    values_addr = values_buf.address + int(values.offset) * 4 if values_buf is not None and values_buf.size > 0 else 0
+    values_ptr = ctypes.cast(values_addr, ctypes.POINTER(ctypes.c_int32)) if values_addr else None
+
+    res_ptr = lib.bpe_pack_bfd(
+        values_ptr,
+        offsets_ptr,
+        int(ids_array.offset),
+        num_rows,
+        int(seq_length),
+        1 if split_overflow else 0,
+    )
+    if not res_ptr:
+        return None
+    try:
+        res = res_ptr.contents
+        num_bins = int(res.num_bins)
+        num_frags = int(res.num_frags)
+        num_ids = int(res.num_ids)
+        if num_bins == 0:
+            return pa.Table.from_arrays([_EMPTY_IDS_ARRAY, _EMPTY_IDS_ARRAY], names=["input_ids", "seq_lengths"])
+        out_ids = np.empty(num_ids, dtype=np.int32)
+        out_offsets = np.empty(num_bins + 1, dtype=np.int32)
+        out_seq_lengths = np.empty(num_frags, dtype=np.int32)
+        out_seq_offsets = np.empty(num_bins + 1, dtype=np.int32)
+        lib.bpe_copy_packed_result(
+            res_ptr,
+            out_ids.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+            out_offsets.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+            out_seq_lengths.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+            out_seq_offsets.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+        )
+        packed_ids = pa.ListArray.from_arrays(pa.array(out_offsets), pa.array(out_ids))
+        packed_lens = pa.ListArray.from_arrays(pa.array(out_seq_offsets), pa.array(out_seq_lengths))
+        return pa.Table.from_arrays([packed_ids, packed_lens], names=["input_ids", "seq_lengths"])
+    finally:
+        lib.bpe_packed_result_free(res_ptr)
+
+
+@contextlib.contextmanager
+def pause_cyclic_gc():
+    """Temporarily pause cyclic GC around acyclic native data paths so large live Gen-2 graphs do not stall them."""
+    global _gc_pause_depth, _gc_was_enabled
+    with _gc_pause_lock:
+        if _gc_pause_depth == 0:
+            _gc_was_enabled = gc.isenabled()
+            if _gc_was_enabled:
+                gc.disable()
+        _gc_pause_depth += 1
+    try:
+        yield
+    finally:
+        with _gc_pause_lock:
+            _gc_pause_depth -= 1
+            if _gc_pause_depth == 0 and _gc_was_enabled:
+                _gc_was_enabled = False
+                gc.enable()
+
+
+def _parse_json_metadata(
+    lib: ctypes.CDLL, raw_json: bytes
+) -> tuple[np.ndarray, int, int, int, int, dict[str, Any]] | None:
+    """Locate ``vocab``/``merges`` spans in C and parse the tiny stripped JSON metadata."""
+    raw_arr = np.frombuffer(raw_json, dtype=np.uint8)
+    base_addr = int(raw_arr.ctypes.data)
+
+    v0, v1 = ctypes.c_size_t(0), ctypes.c_size_t(0)
+    m0, m1 = ctypes.c_size_t(0), ctypes.c_size_t(0)
+    rc = lib.bpe_locate_model_fields(
+        base_addr,
+        len(raw_json),
+        ctypes.byref(v0),
+        ctypes.byref(v1),
+        ctypes.byref(m0),
+        ctypes.byref(m1),
+    )
+    if rc != 0:
+        return None
+
+    try:
+        with pause_cyclic_gc():
+            meta = json.loads(_strip_large_fields(raw_json, v0.value, v1.value, m0.value, m1.value))
+    except (ValueError, UnicodeDecodeError):
+        return None
+    return raw_arr, v0.value, v1.value, m0.value, m1.value, meta
+
+
+def _build_from_parsed(
+    lib: ctypes.CDLL,
+    raw_arr: np.ndarray,
+    v0: int,
+    v1: int,
+    m0: int,
+    m1: int,
+    meta: dict[str, Any],
+    num_threads: int,
+) -> NativeBpeEncoder | None:
+    """Construct :class:`NativeBpeEncoder` from already-located JSON spans and parsed metadata."""
+    with pause_cyclic_gc():
+        spec = _detect_spec(meta)
+        if spec is None:
+            return None
+        regex_mode, ignore_merges, has_nfc, added_bytes, num_vocab_added = spec
+
+        added_offsets = np.empty(len(added_bytes) + 1, dtype=np.int32)
+        added_offsets[0] = 0
+        pos = 0
+        for idx, token_bytes in enumerate(added_bytes):
+            pos += len(token_bytes)
+            added_offsets[idx + 1] = pos
+        added_blob = b"".join(added_bytes)
+        added_arr = np.frombuffer(added_blob, dtype=np.uint8)
+        added_addr = int(added_arr.ctypes.data) if len(added_arr) > 0 else 0
+        base_addr = int(raw_arr.ctypes.data)
+
+        model_ptr = lib.bpe_model_create(
+            base_addr + v0,
+            v1 - v0,
+            base_addr + m0,
+            m1 - m0,
+            regex_mode,
+            1 if ignore_merges else 0,
+            1 if has_nfc else 0,
+            added_addr,
+            added_offsets.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+            len(added_bytes),
+            num_vocab_added,
+            num_threads,
+        )
+        if not model_ptr:
+            return None
+        fallback_plan = _build_fallback_plan(meta, regex_mode=regex_mode, has_nfc=has_nfc)
+        return NativeBpeEncoder(lib, int(model_ptr), fallback_plan)
+
+
+def _backend_matches_disk_meta(backend: Any, meta: dict[str, Any]) -> bool:
+    """Verify an in-memory Rust ``tokenizers.Tokenizer`` has not diverged from disk ``tokenizer.json`` metadata."""
+    try:
+        disk_added = meta.get("added_tokens") or []
+        mem_added = backend.get_added_tokens_decoder()
+        if len(mem_added) != len(disk_added):
+            return False
+        for entry in disk_added:
+            tid = entry.get("id")
+            tok = mem_added.get(tid)
+            if tok is None or tok.content != entry.get("content"):
+                return False
+        disk_norm = meta.get("normalizer")
+        return (disk_norm is None) == (backend.normalizer is None)
+    except Exception:
+        return False
+
+
+def build_native_bpe_encoder_from_json(
+    raw_json: bytes, *, num_threads: int | None = None
+) -> tuple[NativeBpeEncoder, dict[str, Any]] | None:
+    """Build a :class:`NativeBpeEncoder` directly from raw ``tokenizer.json`` bytes and return ``(encoder, meta)``."""
+    lib = _load_native_library()
+    if lib is None:
+        return None
+    parsed = _parse_json_metadata(lib, raw_json)
+    if parsed is None:
+        return None
+    raw_arr, v0, v1, m0, m1, meta = parsed
+    threads = num_threads if num_threads is not None else max(1, min(16, available_cpu_count()))
+    encoder = _build_from_parsed(lib, raw_arr, v0, v1, m0, m1, meta, threads)
+    if encoder is None:
+        return None
+    return encoder, meta
+
+
+def build_native_bpe_encoder(
+    backend: Any, *, tokenizer_file: str | None = None, num_threads: int | None = None
+) -> NativeBpeEncoder | None:
+    """Build a :class:`NativeBpeEncoder` for ``backend`` when structurally supported, else ``None``."""
+    if backend is None:
+        return None
+
+    threads = num_threads if num_threads is not None else max(1, min(16, available_cpu_count()))
+
+    # Fast path: read unmodified local tokenizer.json directly to avoid Rust->JSON serialization.
+    if tokenizer_file and os.path.isfile(tokenizer_file):
+        if _native_lib is None:
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                lib_future = pool.submit(_load_native_library)
+                try:
+                    disk_json = Path(tokenizer_file).read_bytes()
+                except OSError:
+                    disk_json = b""
+                lib = lib_future.result()
+        else:
+            lib = _load_native_library()
+            try:
+                disk_json = Path(tokenizer_file).read_bytes()
+            except OSError:
+                disk_json = b""
+        if lib is None:
+            return None
+        if disk_json:
+            parsed = _parse_json_metadata(lib, disk_json)
+            if parsed is not None and _backend_matches_disk_meta(backend, parsed[5]):
+                raw_arr, v0, v1, m0, m1, meta = parsed
+                encoder = _build_from_parsed(lib, raw_arr, v0, v1, m0, m1, meta, threads)
+                if encoder is not None:
+                    try:
+                        if encoder.vocab_size == backend.get_vocab_size(with_added_tokens=True):
+                            return encoder
+                    except Exception:
+                        pass
+                    encoder.close()
+        try:
+            raw_json = backend.to_str().encode("utf-8")
+        except Exception:
+            return None
+    elif _native_lib is None:
+        # Overlap first-time C compilation with Rust backend JSON serialization on cold launches.
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            lib_future = pool.submit(_load_native_library)
+            try:
+                raw_json = backend.to_str().encode("utf-8")
+            except Exception:
+                return None
+            lib = lib_future.result()
+        if lib is None:
+            return None
+    else:
+        lib = _load_native_library()
+        if lib is None:
+            return None
+        try:
+            raw_json = backend.to_str().encode("utf-8")
+        except Exception:
+            return None
+
+    parsed = _parse_json_metadata(lib, raw_json)
+    if parsed is None:
+        return None
+    raw_arr, v0, v1, m0, m1, meta = parsed
+    return _build_from_parsed(lib, raw_arr, v0, v1, m0, m1, meta, threads)
+
+
+def _extract_token_str(value: Any) -> str | None:
+    if isinstance(value, str) and value:
+        return value
+    if isinstance(value, dict):
+        content = value.get("content")
+        if isinstance(content, str) and content:
+            return content
+    return None
+
+
+class _LazyRustBackend:
+    """Thread-safe lazy ``tokenizers.Tokenizer`` materialized from raw JSON bytes only on a rare fallback."""
+
+    def __init__(self, raw_json: bytes) -> None:
+        self._raw_json = raw_json
+        self._backend: Any | None = None
+        self._lock = threading.Lock()
+        self.padding = None
+        self.truncation = None
+        self.encode_special_tokens = False
+
+    def _materialize(self) -> Any:
+        if self._backend is not None:
+            return self._backend
+        with self._lock:
+            if self._backend is None:
+                tok = RustTokenizer.from_buffer(self._raw_json)
+                if tok.padding is not None:
+                    tok.no_padding()
+                if tok.truncation is not None:
+                    tok.no_truncation()
+                if getattr(tok, "encode_special_tokens", False):
+                    tok.encode_special_tokens = False
+                self._backend = tok
+            return self._backend
+
+    def encode_batch_fast(self, texts: list[str], *, add_special_tokens: bool = False) -> Any:
+        tok = self._materialize()
+        encode_fn = getattr(tok, "encode_batch_fast", tok.encode_batch)
+        return encode_fn(texts, add_special_tokens=add_special_tokens)
+
+    def encode_batch(self, texts: list[str], *, add_special_tokens: bool = False) -> Any:
+        return self._materialize().encode_batch(texts, add_special_tokens=add_special_tokens)
+
+
+class DirectTextTokenizer:
+    """Lightweight text-only tokenizer backed by :class:`NativeBpeEncoder` and a lazy Rust fallback."""
+
+    def __init__(
+        self,
+        *,
+        name_or_path: str,
+        native_encoder: NativeBpeEncoder,
+        raw_json: bytes,
+        eos_token: str,
+        eos_token_id: int,
+        pad_token: str,
+        bos_token: str | None,
+    ) -> None:
+        self.name_or_path = name_or_path
+        self.native_encoder = native_encoder
+        self.backend_tokenizer = _LazyRustBackend(raw_json)
+        self.eos_token = eos_token
+        self.eos_token_id = eos_token_id
+        self.pad_token = pad_token
+        self.bos_token = bos_token
+        self.chat_template = None
+        self.split_special_tokens = False
+
+    def __len__(self) -> int:
+        return self.native_encoder.vocab_size
+
+    def close(self) -> None:
+        self.native_encoder.close()
+
+
+def load_direct_text_tokenizer(model_dir: str, *, num_threads: int | None = None) -> DirectTextTokenizer | None:
+    """Load a local ByteLevel-BPE tokenizer directly from ``tokenizer.json`` for raw-text bakes, else ``None``."""
+    if not os.path.isdir(model_dir):
+        return None
+    tok_json_path = os.path.join(model_dir, "tokenizer.json")
+    tok_cfg_path = os.path.join(model_dir, "tokenizer_config.json")
+    if not os.path.isfile(tok_json_path) or not os.path.isfile(tok_cfg_path):
+        return None
+    if os.path.isfile(os.path.join(model_dir, "added_tokens.json")):
+        return None
+
+    try:
+        with pause_cyclic_gc():
+            tok_cfg = json.loads(Path(tok_cfg_path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(tok_cfg, dict):
+        return None
+    if "auto_map" in tok_cfg or tok_cfg.get("split_special_tokens", False):
+        return None
+
+    eos_token = _extract_token_str(tok_cfg.get("eos_token"))
+    pad_token = _extract_token_str(tok_cfg.get("pad_token"))
+    bos_token = _extract_token_str(tok_cfg.get("bos_token"))
+    unk_token = _extract_token_str(tok_cfg.get("unk_token"))
+    extra_specials: list[str] = []
+    for key in ("additional_special_tokens", "extra_special_tokens"):
+        raw_list = tok_cfg.get(key)
+        if isinstance(raw_list, list):
+            for item in raw_list:
+                tok_str = _extract_token_str(item)
+                if tok_str is None:
+                    return None
+                extra_specials.append(tok_str)
+    special_map_path = os.path.join(model_dir, "special_tokens_map.json")
+    if os.path.isfile(special_map_path):
+        try:
+            with pause_cyclic_gc():
+                smap = json.loads(Path(special_map_path).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        if isinstance(smap, dict):
+            if eos_token is None:
+                eos_token = _extract_token_str(smap.get("eos_token"))
+            if pad_token is None:
+                pad_token = _extract_token_str(smap.get("pad_token"))
+            if bos_token is None:
+                bos_token = _extract_token_str(smap.get("bos_token"))
+            if unk_token is None:
+                unk_token = _extract_token_str(smap.get("unk_token"))
+            for key in ("additional_special_tokens", "extra_special_tokens"):
+                raw_list = smap.get(key)
+                if isinstance(raw_list, list):
+                    for item in raw_list:
+                        tok_str = _extract_token_str(item)
+                        if tok_str is None:
+                            return None
+                        extra_specials.append(tok_str)
+
+    if eos_token is None:
+        return None
+    if pad_token is None:
+        pad_token = eos_token
+
+    try:
+        raw_json = Path(tok_json_path).read_bytes()
+    except OSError:
+        return None
+
+    built = build_native_bpe_encoder_from_json(raw_json, num_threads=num_threads)
+    if built is None:
+        return None
+    encoder, meta = built
+
+    with pause_cyclic_gc():
+        added_by_id: dict[int, str] = {}
+        added_by_content: dict[str, int] = {}
+        for entry in meta.get("added_tokens") or ():
+            tid = entry.get("id")
+            content = entry.get("content")
+            if isinstance(tid, int) and isinstance(content, str):
+                added_by_id[tid] = content
+                added_by_content[content] = tid
+
+        # Reject if tokenizer_config.json defines extra or conflicting added/special tokens absent from tokenizer.json.
+        cfg_added = tok_cfg.get("added_tokens_decoder")
+        if isinstance(cfg_added, dict):
+            for raw_tid, entry in cfg_added.items():
+                try:
+                    tid = int(raw_tid)
+                except (TypeError, ValueError):
+                    encoder.close()
+                    return None
+                content = _extract_token_str(entry)
+                if content is None or added_by_id.get(tid) != content:
+                    encoder.close()
+                    return None
+
+        for req_tok in (eos_token, pad_token, bos_token, unk_token, *extra_specials):
+            if req_tok is not None and req_tok not in added_by_content:
+                encoder.close()
+                return None
+
+        eos_token_id = added_by_content[eos_token]
+
+        return DirectTextTokenizer(
+            name_or_path=model_dir,
+            native_encoder=encoder,
+            raw_json=raw_json,
+            eos_token=eos_token,
+            eos_token_id=eos_token_id,
+            pad_token=pad_token,
+            bos_token=bos_token,
+        )

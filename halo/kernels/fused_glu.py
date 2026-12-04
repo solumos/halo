@@ -14,6 +14,7 @@ import triton.language as tl
 from triton.language.extra.libdevice import tanh
 
 from halo.env import env_flag
+from halo.kernels.moe_permute import sum_by_expert_offs
 
 logger = logging.getLogger(__name__)
 
@@ -113,22 +114,64 @@ def _clamped_glu_terms(gate, up, alpha, limit, CLAMP_ACTIVATED: tl.constexpr, UP
     return activated, up_g, gate_a, s, glu
 
 
+@triton.jit
+def _glu_fwd_expr(
+    gate, up, alpha, limit, ACTIVATION: tl.constexpr, CLAMP_ACTIVATED: tl.constexpr, UP_PLUS_ONE: tl.constexpr
+):
+    if ACTIVATION == 0:
+        return gate * tl.sigmoid(gate) * up
+    if ACTIVATION == 1:
+        activated, _ = _gelu_tanh_terms(gate)
+        return activated * up
+    activated, up_g, _, _, _ = _clamped_glu_terms(gate, up, alpha, limit, CLAMP_ACTIVATED, UP_PLUS_ONE)
+    return activated * up_g
+
+
+@triton.jit
+def _glu_bwd_expr(
+    gate, up, dout, alpha, limit, ACTIVATION: tl.constexpr, CLAMP_ACTIVATED: tl.constexpr, UP_PLUS_ONE: tl.constexpr
+):
+    if ACTIVATION == 0:
+        sigmoid = tl.sigmoid(gate)
+        activated = gate * sigmoid
+        dgate = dout * up * (sigmoid * (1.0 + gate * (1.0 - sigmoid)))
+        dup = dout * activated
+        return dgate, dup
+    if ACTIVATION == 1:
+        activated, tanh_inner = _gelu_tanh_terms(gate)
+        inner_grad = _GELU_SQRT_2_OVER_PI * (1.0 + 3.0 * _GELU_TANH_COEFF * (gate * gate))
+        activation_grad = 0.5 * (1.0 + tanh_inner) + 0.5 * gate * (1.0 - tanh_inner * tanh_inner) * inner_grad
+        return dout * up * activation_grad, dout * activated
+    activated, up_g, gate_a, s, glu = _clamped_glu_terms(gate, up, alpha, limit, CLAMP_ACTIVATED, UP_PLUS_ONE)
+    dglu = s + gate_a * alpha * s * (1.0 - s)
+    # As in torch, the bound itself is inside the clamp's pass-through interval.
+    up_in = tl.where((up >= -limit) & (up <= limit), 1.0, 0.0)
+    gate_in = tl.where(glu <= limit, 1.0, 0.0) if CLAMP_ACTIVATED else tl.where(gate <= limit, 1.0, 0.0)
+    return dout * up_g * dglu * gate_in, dout * activated * up_in
+
+
 # ``n_rows`` changes every step; specialized, each class of it (1, a multiple of 16, neither) would compile
 # its own binary, an unseen one between an EP dispatch and its combine.
 @triton.jit(do_not_specialize=["n_rows"])
 def _glu_fwd_kernel(
     gate_ptr,
     up_ptr,
+    gate_bias_ptr,
+    up_bias_ptr,
+    eids_ptr,
     out_ptr,
     n_rows,
     width,
     stride_gate,
     stride_up,
+    stride_gbias,
+    stride_ubias,
     alpha,
     limit,
     ACTIVATION: tl.constexpr,
     CLAMP_ACTIVATED: tl.constexpr,
     UP_PLUS_ONE: tl.constexpr,
+    HAS_BIAS: tl.constexpr,
     BLOCK_M: tl.constexpr,
     ROWS: tl.constexpr,
 ):
@@ -138,17 +181,24 @@ def _glu_fwd_kernel(
     col_mask = cols < width
     for r in tl.static_range(ROWS):
         row = row0 + r
-        mask = col_mask & (row < n_rows)
-        gate = tl.load(gate_ptr + row * stride_gate + cols, mask=mask).to(tl.float32)
-        up = tl.load(up_ptr + row * stride_up + cols, mask=mask).to(tl.float32)
-        if ACTIVATION == 0:
-            out = gate * tl.sigmoid(gate) * up
-        elif ACTIVATION == 1:
-            activated, _ = _gelu_tanh_terms(gate)
-            out = activated * up
-        else:
-            activated, up_g, _, _, _ = _clamped_glu_terms(gate, up, alpha, limit, CLAMP_ACTIVATED, UP_PLUS_ONE)
-            out = activated * up_g
+        row_in = row < n_rows
+        mask = col_mask & row_in
+        gate_in = tl.load(gate_ptr + row * stride_gate + cols, mask=mask, other=0.0)
+        up_in = tl.load(up_ptr + row * stride_up + cols, mask=mask, other=0.0)
+        gate = gate_in.to(tl.float32)
+        up = up_in.to(tl.float32)
+        if HAS_BIAS:
+            eid = tl.load(eids_ptr + row, mask=row_in, other=0).to(tl.int64)
+            gb = (
+                tl.load(gate_bias_ptr + eid * stride_gbias + cols, mask=mask, other=0.0)
+                .to(gate_in.dtype)
+                .to(tl.float32)
+            )
+            ub = tl.load(up_bias_ptr + eid * stride_ubias + cols, mask=mask, other=0.0).to(up_in.dtype).to(tl.float32)
+            # Match eager ``(x + bias[eids])`` in input dtype before GLU to avoid bf16 routing flips.
+            gate = (gate + gb).to(gate_in.dtype).to(tl.float32)
+            up = (up + ub).to(up_in.dtype).to(tl.float32)
+        out = _glu_fwd_expr(gate, up, alpha, limit, ACTIVATION, CLAMP_ACTIVATED, UP_PLUS_ONE)
         tl.store(out_ptr + row * width + cols, out, mask=mask)
 
 
@@ -156,6 +206,9 @@ def _glu_fwd_kernel(
 def _glu_bwd_kernel(
     gate_ptr,
     up_ptr,
+    gate_bias_ptr,
+    up_bias_ptr,
+    eids_ptr,
     dout_ptr,
     dgate_ptr,
     dup_ptr,
@@ -163,6 +216,8 @@ def _glu_bwd_kernel(
     width,
     stride_gate,
     stride_up,
+    stride_gbias,
+    stride_ubias,
     stride_dgate,
     stride_dup,
     alpha,
@@ -170,6 +225,7 @@ def _glu_bwd_kernel(
     ACTIVATION: tl.constexpr,
     CLAMP_ACTIVATED: tl.constexpr,
     UP_PLUS_ONE: tl.constexpr,
+    HAS_BIAS: tl.constexpr,
     BLOCK_M: tl.constexpr,
     ROWS: tl.constexpr,
 ):
@@ -178,31 +234,112 @@ def _glu_bwd_kernel(
     col_mask = cols < width
     for r in tl.static_range(ROWS):
         row = row0 + r
-        mask = col_mask & (row < n_rows)
-        gate = tl.load(gate_ptr + row * stride_gate + cols, mask=mask).to(tl.float32)
-        up = tl.load(up_ptr + row * stride_up + cols, mask=mask).to(tl.float32)
-        dout = tl.load(dout_ptr + row * width + cols, mask=mask).to(tl.float32)
-        if ACTIVATION == 0:
-            sigmoid = tl.sigmoid(gate)
-            activated = gate * sigmoid
-            dgate = dout * up * (sigmoid * (1.0 + gate * (1.0 - sigmoid)))
-            dup = dout * activated
-        elif ACTIVATION == 1:
-            activated, tanh_inner = _gelu_tanh_terms(gate)
-            inner_grad = _GELU_SQRT_2_OVER_PI * (1.0 + 3.0 * _GELU_TANH_COEFF * (gate * gate))
-            activation_grad = 0.5 * (1.0 + tanh_inner) + 0.5 * gate * (1.0 - tanh_inner * tanh_inner) * inner_grad
-            dgate = dout * up * activation_grad
-            dup = dout * activated
-        else:
-            activated, up_g, gate_a, s, glu = _clamped_glu_terms(gate, up, alpha, limit, CLAMP_ACTIVATED, UP_PLUS_ONE)
-            dglu = s + gate_a * alpha * s * (1.0 - s)
-            # As in torch, the bound itself is inside the clamp's pass-through interval.
-            up_in = tl.where((up >= -limit) & (up <= limit), 1.0, 0.0)
-            gate_in = tl.where(glu <= limit, 1.0, 0.0) if CLAMP_ACTIVATED else tl.where(gate <= limit, 1.0, 0.0)
-            dgate = dout * up_g * dglu * gate_in
-            dup = dout * activated * up_in
+        row_in = row < n_rows
+        mask = col_mask & row_in
+        gate_in = tl.load(gate_ptr + row * stride_gate + cols, mask=mask, other=0.0)
+        up_in = tl.load(up_ptr + row * stride_up + cols, mask=mask, other=0.0)
+        gate = gate_in.to(tl.float32)
+        up = up_in.to(tl.float32)
+        if HAS_BIAS:
+            eid = tl.load(eids_ptr + row, mask=row_in, other=0).to(tl.int64)
+            gb = (
+                tl.load(gate_bias_ptr + eid * stride_gbias + cols, mask=mask, other=0.0)
+                .to(gate_in.dtype)
+                .to(tl.float32)
+            )
+            ub = tl.load(up_bias_ptr + eid * stride_ubias + cols, mask=mask, other=0.0).to(up_in.dtype).to(tl.float32)
+            # Match eager ``(x + bias[eids])`` in input dtype before GLU to avoid bf16 routing flips.
+            gate = (gate + gb).to(gate_in.dtype).to(tl.float32)
+            up = (up + ub).to(up_in.dtype).to(tl.float32)
+        dout = tl.load(dout_ptr + row * width + cols, mask=mask, other=0.0).to(tl.float32)
+        dgate, dup = _glu_bwd_expr(gate, up, dout, alpha, limit, ACTIVATION, CLAMP_ACTIVATED, UP_PLUS_ONE)
         tl.store(dgate_ptr + row * stride_dgate + cols, dgate, mask=mask)
         tl.store(dup_ptr + row * stride_dup + cols, dup, mask=mask)
+
+
+@triton.jit(do_not_specialize=["n_rows"])
+def _glu_interleaved_fwd_kernel(
+    gate_up_ptr,
+    bias_ptr,
+    eids_ptr,
+    out_ptr,
+    n_rows,
+    width,
+    stride_gu,
+    stride_bias,
+    alpha,
+    limit,
+    ACTIVATION: tl.constexpr,
+    CLAMP_ACTIVATED: tl.constexpr,
+    UP_PLUS_ONE: tl.constexpr,
+    HAS_BIAS: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    ROWS: tl.constexpr,
+):
+    # Interleaved [g0, u0, g1, u1, ...] read with 128-bit coalesced loads and split in registers.
+    row0 = tl.program_id(0).to(tl.int64) * ROWS
+    cols = tl.program_id(1) * BLOCK_M + tl.arange(0, BLOCK_M)
+    col_mask = cols < width
+    cols2 = tl.program_id(1) * (2 * BLOCK_M) + tl.arange(0, 2 * BLOCK_M)
+    col_mask2 = cols2 < (2 * width)
+    for r in tl.static_range(ROWS):
+        row = row0 + r
+        row_in = row < n_rows
+        mask = col_mask & row_in
+        mask2 = col_mask2 & row_in
+        raw_in = tl.load(gate_up_ptr + row * stride_gu + cols2, mask=mask2, other=0.0)
+        raw = raw_in.to(tl.float32)
+        if HAS_BIAS:
+            eid = tl.load(eids_ptr + row, mask=row_in, other=0).to(tl.int64)
+            b = tl.load(bias_ptr + eid * stride_bias + cols2, mask=mask2, other=0.0).to(raw_in.dtype).to(tl.float32)
+            raw = (raw + b).to(raw_in.dtype).to(tl.float32)
+        gate, up = tl.split(tl.reshape(raw, (BLOCK_M, 2)))
+        out = _glu_fwd_expr(gate, up, alpha, limit, ACTIVATION, CLAMP_ACTIVATED, UP_PLUS_ONE)
+        tl.store(out_ptr + row * width + cols, out, mask=mask)
+
+
+@triton.jit(do_not_specialize=["n_rows"])
+def _glu_interleaved_bwd_kernel(
+    gate_up_ptr,
+    bias_ptr,
+    eids_ptr,
+    dout_ptr,
+    dgate_up_ptr,
+    n_rows,
+    width,
+    stride_gu,
+    stride_bias,
+    stride_dgu,
+    alpha,
+    limit,
+    ACTIVATION: tl.constexpr,
+    CLAMP_ACTIVATED: tl.constexpr,
+    UP_PLUS_ONE: tl.constexpr,
+    HAS_BIAS: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    ROWS: tl.constexpr,
+):
+    row0 = tl.program_id(0).to(tl.int64) * ROWS
+    cols = tl.program_id(1) * BLOCK_M + tl.arange(0, BLOCK_M)
+    col_mask = cols < width
+    cols2 = tl.program_id(1) * (2 * BLOCK_M) + tl.arange(0, 2 * BLOCK_M)
+    col_mask2 = cols2 < (2 * width)
+    for r in tl.static_range(ROWS):
+        row = row0 + r
+        row_in = row < n_rows
+        mask = col_mask & row_in
+        mask2 = col_mask2 & row_in
+        raw_in = tl.load(gate_up_ptr + row * stride_gu + cols2, mask=mask2, other=0.0)
+        raw = raw_in.to(tl.float32)
+        if HAS_BIAS:
+            eid = tl.load(eids_ptr + row, mask=row_in, other=0).to(tl.int64)
+            b = tl.load(bias_ptr + eid * stride_bias + cols2, mask=mask2, other=0.0).to(raw_in.dtype).to(tl.float32)
+            raw = (raw + b).to(raw_in.dtype).to(tl.float32)
+        gate, up = tl.split(tl.reshape(raw, (BLOCK_M, 2)))
+        dout = tl.load(dout_ptr + row * width + cols, mask=mask, other=0.0).to(tl.float32)
+        dgate, dup = _glu_bwd_expr(gate, up, dout, alpha, limit, ACTIVATION, CLAMP_ACTIVATED, UP_PLUS_ONE)
+        d_raw = tl.reshape(tl.join(dgate, dup), (2 * BLOCK_M,))
+        tl.store(dgate_up_ptr + row * stride_dgu + cols2, d_raw, mask=mask2)
 
 
 def _as_rows(t: torch.Tensor) -> torch.Tensor:
@@ -221,11 +358,38 @@ def _kernel_args(combine: GluCombine) -> dict:
     }
 
 
-def _glu_forward(gate: torch.Tensor, up: torch.Tensor, combine: GluCombine) -> torch.Tensor:
+def _glu_forward(
+    gate: torch.Tensor,
+    up: torch.Tensor,
+    combine: GluCombine,
+    *,
+    gate_bias: torch.Tensor | None = None,
+    up_bias: torch.Tensor | None = None,
+    eids: torch.Tensor | None = None,
+) -> torch.Tensor:
     n_rows, width = gate.shape
     out = torch.empty((n_rows, width), device=gate.device, dtype=gate.dtype)
+    if n_rows == 0 or width == 0:
+        return out
+    has_bias = gate_bias is not None
     grid, tile = _glu_launch(n_rows, width)
-    _glu_fwd_kernel[grid](gate, up, out, n_rows, width, gate.stride(0), up.stride(0), **_kernel_args(combine), **tile)
+    _glu_fwd_kernel[grid](
+        gate,
+        up,
+        gate_bias if has_bias else gate,
+        up_bias if has_bias else up,
+        eids if has_bias else gate,
+        out,
+        n_rows,
+        width,
+        gate.stride(0),
+        up.stride(0),
+        gate_bias.stride(0) if has_bias else 0,
+        up_bias.stride(0) if has_bias else 0,
+        **_kernel_args(combine),
+        HAS_BIAS=has_bias,
+        **tile,
+    )
     return out
 
 
@@ -236,12 +400,22 @@ def _glu_backward(
     dgate: torch.Tensor,
     dup: torch.Tensor,
     combine: GluCombine,
+    *,
+    gate_bias: torch.Tensor | None = None,
+    up_bias: torch.Tensor | None = None,
+    eids: torch.Tensor | None = None,
 ) -> None:
     n_rows, width = gate.shape
+    if n_rows == 0 or width == 0:
+        return
+    has_bias = gate_bias is not None
     grid, tile = _glu_launch(n_rows, width)
     _glu_bwd_kernel[grid](
         gate,
         up,
+        gate_bias if has_bias else gate,
+        up_bias if has_bias else up,
+        eids if has_bias else gate,
         grad_out.contiguous().view(n_rows, width),
         dgate,
         dup,
@@ -249,31 +423,124 @@ def _glu_backward(
         width,
         gate.stride(0),
         up.stride(0),
+        gate_bias.stride(0) if has_bias else 0,
+        up_bias.stride(0) if has_bias else 0,
         dgate.stride(0),
         dup.stride(0),
         **_kernel_args(combine),
+        HAS_BIAS=has_bias,
+        **tile,
+    )
+
+
+def _glu_interleaved_forward(
+    gate_up: torch.Tensor,
+    combine: GluCombine,
+    *,
+    bias: torch.Tensor | None = None,
+    eids: torch.Tensor | None = None,
+) -> torch.Tensor:
+    n_rows, doubled = gate_up.shape
+    if doubled % 2 != 0:
+        raise ValueError(f"Interleaved gate_up width must be even, got {doubled}.")
+    width = doubled // 2
+    out = torch.empty((n_rows, width), device=gate_up.device, dtype=gate_up.dtype)
+    if n_rows == 0 or width == 0:
+        return out
+    has_bias = bias is not None
+    grid, tile = _glu_launch(n_rows, width)
+    _glu_interleaved_fwd_kernel[grid](
+        gate_up,
+        bias if has_bias else gate_up,
+        eids if has_bias else gate_up,
+        out,
+        n_rows,
+        width,
+        gate_up.stride(0),
+        bias.stride(0) if has_bias else 0,
+        **_kernel_args(combine),
+        HAS_BIAS=has_bias,
+        **tile,
+    )
+    return out
+
+
+def _glu_interleaved_backward(
+    gate_up: torch.Tensor,
+    grad_out: torch.Tensor,
+    dgate_up: torch.Tensor,
+    combine: GluCombine,
+    *,
+    bias: torch.Tensor | None = None,
+    eids: torch.Tensor | None = None,
+) -> None:
+    n_rows, doubled = gate_up.shape
+    if doubled % 2 != 0:
+        raise ValueError(f"Interleaved gate_up width must be even, got {doubled}.")
+    width = doubled // 2
+    if n_rows == 0 or width == 0:
+        return
+    has_bias = bias is not None
+    grid, tile = _glu_launch(n_rows, width)
+    _glu_interleaved_bwd_kernel[grid](
+        gate_up,
+        bias if has_bias else gate_up,
+        eids if has_bias else gate_up,
+        grad_out.contiguous().view(n_rows, width),
+        dgate_up,
+        n_rows,
+        width,
+        gate_up.stride(0),
+        bias.stride(0) if has_bias else 0,
+        dgate_up.stride(0),
+        **_kernel_args(combine),
+        HAS_BIAS=has_bias,
         **tile,
     )
 
 
 class _FusedGLU(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, gate: torch.Tensor, up: torch.Tensor, combine: GluCombine) -> torch.Tensor:
+    def forward(
+        ctx,
+        gate: torch.Tensor,
+        up: torch.Tensor,
+        combine: GluCombine,
+        gate_bias: torch.Tensor | None = None,
+        up_bias: torch.Tensor | None = None,
+        eids: torch.Tensor | None = None,
+        offs: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        if (gate_bias is None) != (up_bias is None):
+            raise ValueError("_FusedGLU requires both gate_bias and up_bias or neither.")
+        if gate_bias is not None and (eids is None or offs is None):
+            raise ValueError("_FusedGLU requires eids and offs when biases are provided.")
         shape = gate.shape
         gate2d, up2d = _as_rows(gate), _as_rows(up)
-        ctx.save_for_backward(gate2d, up2d)
+        gb = gate_bias.contiguous() if gate_bias is not None else None
+        ub = up_bias.contiguous() if up_bias is not None else None
+        eids_c = eids.contiguous() if eids is not None else None
+        ctx.num_inputs = len(ctx.needs_input_grad)
+        ctx.has_bias = gb is not None
+        ctx.gb_grad = ctx.has_bias and ctx.needs_input_grad[3]
+        ctx.ub_grad = ctx.has_bias and ctx.needs_input_grad[4]
+        ctx.gb_dtype = gb.dtype if gb is not None else gate.dtype
+        ctx.ub_dtype = ub.dtype if ub is not None else up.dtype
+        ctx.save_for_backward(gate2d, up2d, gb, ub, eids_c, offs if (ctx.gb_grad or ctx.ub_grad) else None)
         ctx.combine, ctx.shape = combine, shape
-        return _glu_forward(gate2d, up2d, combine).view(shape)
+        return _glu_forward(gate2d, up2d, combine, gate_bias=gb, up_bias=ub, eids=eids_c).view(shape)
 
     @staticmethod
     def backward(ctx, grad_out: torch.Tensor):
-        gate, up = ctx.saved_tensors
+        gate, up, gb, ub, eids, offs = ctx.saved_tensors
         dgate, dup = (
             torch.empty_like(gate, memory_format=torch.contiguous_format),
             torch.empty_like(up, memory_format=torch.contiguous_format),
         )
-        _glu_backward(gate, up, grad_out, dgate, dup, ctx.combine)
-        return dgate.view(ctx.shape), dup.view(ctx.shape), None
+        _glu_backward(gate, up, grad_out, dgate, dup, ctx.combine, gate_bias=gb, up_bias=ub, eids=eids)
+        dgb = sum_by_expert_offs(dgate, offs, eids=eids, out_dtype=ctx.gb_dtype) if ctx.gb_grad else None
+        dub = sum_by_expert_offs(dup, offs, eids=eids, out_dtype=ctx.ub_dtype) if ctx.ub_grad else None
+        return (dgate.view(ctx.shape), dup.view(ctx.shape), None, dgb, dub, None, None)[: ctx.num_inputs]
 
 
 class _FusedPackedGLU(torch.autograd.Function):
@@ -297,6 +564,43 @@ class _FusedPackedGLU(torch.autograd.Function):
         grad = torch.empty(rows2d.shape, device=rows2d.device, dtype=rows2d.dtype)
         _glu_backward(rows2d[:, :width], rows2d[:, width:], grad_out, grad[:, :width], grad[:, width:], ctx.combine)
         return grad.view(ctx.shape), None
+
+
+class _FusedInterleavedGLU(torch.autograd.Function):
+    """Over a ``[..., 2M]`` interleaved ``[g0, u0, g1, u1, ...]`` output (with optional per-expert bias), reading and
+    writing one contiguous ``[..., 2M]`` buffer without PyTorch stride-2 slicing."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        gate_up: torch.Tensor,
+        combine: GluCombine,
+        bias: torch.Tensor | None = None,
+        eids: torch.Tensor | None = None,
+        offs: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        if bias is not None and (eids is None or offs is None):
+            raise ValueError("_FusedInterleavedGLU requires eids and offs when bias is provided.")
+        shape = gate_up.shape
+        rows2d = _as_rows(gate_up)
+        bias_c = bias.contiguous() if bias is not None else None
+        eids_c = eids.contiguous() if eids is not None else None
+        ctx.num_inputs = len(ctx.needs_input_grad)
+        ctx.has_bias = bias_c is not None
+        ctx.bias_grad = ctx.has_bias and ctx.needs_input_grad[2]
+        ctx.bias_dtype = bias_c.dtype if bias_c is not None else gate_up.dtype
+        ctx.save_for_backward(rows2d, bias_c, eids_c, offs if ctx.bias_grad else None)
+        ctx.combine, ctx.shape = combine, shape
+        out = _glu_interleaved_forward(rows2d, combine, bias=bias_c, eids=eids_c)
+        return out.view(*shape[:-1], shape[-1] // 2)
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        rows2d, bias, eids, offs = ctx.saved_tensors
+        grad = torch.empty(rows2d.shape, device=rows2d.device, dtype=rows2d.dtype)
+        _glu_interleaved_backward(rows2d, grad_out, grad, ctx.combine, bias=bias, eids=eids)
+        grad_bias = sum_by_expert_offs(grad, offs, eids=eids, out_dtype=ctx.bias_dtype) if ctx.bias_grad else None
+        return (grad.view(ctx.shape), None, grad_bias, None, None)[: ctx.num_inputs]
 
 
 def fused_glu_enabled() -> bool:
@@ -348,6 +652,49 @@ class GluCombine:
         if gate_up.is_cuda and fused_glu_enabled():
             return _FusedPackedGLU.apply(gate_up, self)
         return self._eager(*gate_up.chunk(2, dim=-1))
+
+    def interleaved(
+        self,
+        gate_up: torch.Tensor,
+        *,
+        bias: torch.Tensor | None = None,
+        eids: torch.Tensor | None = None,
+        offs: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """GLU over an interleaved ``[g0, u0, g1, u1, ...]`` projection, optionally fusing per-expert bias."""
+        if gate_up.shape[-1] % 2 != 0:
+            raise ValueError(f"GluCombine.interleaved expects an even trailing width, got {gate_up.shape[-1]}.")
+        if gate_up.is_cuda and fused_glu_enabled():
+            return _FusedInterleavedGLU.apply(gate_up, self, bias, eids, offs)
+        if bias is not None:
+            if eids is None or offs is None:
+                raise ValueError("GluCombine.interleaved requires eids and offs when bias is provided.")
+            gate_up = gate_up + bias.index_select(0, eids).to(gate_up.dtype)
+        return self._eager(gate_up[..., ::2], gate_up[..., 1::2])
+
+    def with_bias(
+        self,
+        gate: torch.Tensor,
+        up: torch.Tensor,
+        *,
+        gate_bias: torch.Tensor | None = None,
+        up_bias: torch.Tensor | None = None,
+        eids: torch.Tensor | None = None,
+        offs: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """GLU over separate ``gate`` and ``up`` projections with optional per-expert biases fused in."""
+        if gate_bias is None and up_bias is None:
+            return self(gate, up)
+        if gate.is_cuda and fused_glu_enabled():
+            return _FusedGLU.apply(gate, up, self, gate_bias, up_bias, eids, offs)
+        if (gate_bias is None) != (up_bias is None):
+            raise ValueError("GluCombine.with_bias requires both gate_bias and up_bias or neither.")
+        if eids is None or offs is None:
+            raise ValueError("GluCombine.with_bias requires eids and offs when biases are provided.")
+        return self._eager(
+            gate + gate_bias.index_select(0, eids).to(gate.dtype),
+            up + up_bias.index_select(0, eids).to(up.dtype),
+        )
 
     def _eager(self, gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
         if self.activation == _SILU:

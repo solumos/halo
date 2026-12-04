@@ -117,12 +117,11 @@ class LigerFamilySpec:
 
 # A multimodal wrapper is listed only where its text tower can be nothing but the family named here; one
 # whose tower may be either of two siblings resolves through `text_config.model_type` instead. GLM-5 Next
-# and Step-3.7 define no `*ForCausalLM`, and both Inklings' heads truncate the vocabulary, so they keep the
-# unfused head.
+# and Step-3.7 define no `*ForCausalLM`, and Inkling v1 rescales by μP width multiplier without a fused
+# head spec, so they keep the unfused head.
 LIGER_FAMILY_SPECS: tuple[LigerFamilySpec, ...] = (
     # Mistral 4, the text tower of `mistral3` checkpoints such as Mistral Small 4. Rotary is
     # interleaved (`rope_interleave`) YARN; the llama-4 log scale is applied to the queries after it.
-    # FLCE by default, as the `[B*S, 131072]` logits plane binds memory and bandwidth.
     LigerFamilySpec(
         model_types=("mistral4",),
         modeling_module="transformers.models.mistral4.modeling_mistral4",
@@ -138,6 +137,7 @@ LIGER_FAMILY_SPECS: tuple[LigerFamilySpec, ...] = (
         model_types=("zaya",),
         modeling_module="transformers.models.zaya.modeling_zaya",
         rms_norm=("ZayaRMSNorm",),
+        rms_norm_kernel="native",
         causal_lm=("ZayaForCausalLM",),
         flce_default=True,
     ),
@@ -170,18 +170,20 @@ LIGER_FAMILY_SPECS: tuple[LigerFamilySpec, ...] = (
         model_types=("laguna",),
         modeling_module="transformers.models.laguna.modeling_laguna",
         rms_norm=("LagunaRMSNorm",),
+        rms_norm_kernel="native",
         glu_mlp=("LagunaMLP",),
         causal_lm=("LagunaForCausalLM",),
         router_aux_loss_in_head=True,
         remote_classes=("LagunaRMSNorm", "LagunaMLP", "LagunaForCausalLM"),
     ),
-    # GLM-5.3-Flash. The two plain norms take Liger's kernel, the GDN blocks' gated norm fla's.
+    # GLM-5.3-Flash. The two plain norms take native/fused Triton RMSNorm, the GDN blocks' gated norm fla's.
     # `Glm5NextTextUnweightedRMSNorm` carries no weight, `Glm5NextTextMLP` clamps gate and up at
     # `swiglu_limit`, and the text tower is NoPE.
     LigerFamilySpec(
         model_types=("glm5_next", "glm5_next_text"),
         modeling_module="transformers.models.glm5_next.modeling_glm5_next",
         rms_norm=("Glm5NextTextRMSNorm", "Glm5NextRMSNorm"),
+        rms_norm_kernel="native",
         gated_rms_norm=("Glm5NextTextRMSNormGated",),
     ),
     # Nemotron-H, whose `nemotron_h_omni` composite resolves here through `text_config` and keeps its tower's stock head.
@@ -286,24 +288,33 @@ LIGER_FAMILY_SPECS: tuple[LigerFamilySpec, ...] = (
         model_types=("inkling_text", "inkling_mm_model"),
         modeling_module="transformers.models.inkling.modeling_inkling",
         rms_norm=("InklingRMSNorm",),
+        rms_norm_kernel="native",
     ),
     # Inkling 2. The norm multiplies its weight in fp32 before the cast back, Gemma's mode; `Inkling2UnweightedRMSNorm`
     # carries no weight and multiplies in the input dtype. `Inkling2SoftcappedSwiGLU` softcaps the gate factor and up
-    # half, and positions enter as learned relative logits, so there is no rotary.
+    # half, and positions enter as learned relative logits, so there is no rotary. FLCE by default via
+    # `fused_head_ce_sum`, which applies the softcap and vocabulary truncation without materializing the `[B*S, 200k]`
+    # fp32 logits plane.
     LigerFamilySpec(
         model_types=("inkling2_text", "inkling2"),
         modeling_module="transformers.models.inkling2.modeling_inkling2",
         rms_norm=("Inkling2RMSNorm",),
         rms_norm_casting_mode="gemma",
         rms_norm_kernel="native",
+        causal_lm=("Inkling2ForCausalLM", "Inkling2ForConditionalGeneration"),
+        fp32_logits=True,
+        flce_default=True,
     ),
-    # Inkling-2-Mini: transformers' copies of Inkling 2's classes, the same norm.
+    # Inkling-2-Mini: transformers' copies of Inkling 2's classes, the same norm and fused head.
     LigerFamilySpec(
         model_types=("inkling2_loop_text", "inkling2_loop"),
         modeling_module="transformers.models.inkling2_loop.modeling_inkling2_loop",
         rms_norm=("Inkling2LoopRMSNorm",),
         rms_norm_casting_mode="gemma",
         rms_norm_kernel="native",
+        causal_lm=("Inkling2LoopForCausalLM", "Inkling2LoopForConditionalGeneration"),
+        fp32_logits=True,
+        flce_default=True,
     ),
     # LFM-2, dense and MoE. The only families on the roster whose rotary is Liger's (full head_dim,
     # `rotate_half` over concatenated halves). Their MLPs project through `w1`/`w3`/`w2` with a
@@ -312,6 +323,7 @@ LIGER_FAMILY_SPECS: tuple[LigerFamilySpec, ...] = (
         model_types=("lfm2",),
         modeling_module="transformers.models.lfm2.modeling_lfm2",
         rms_norm=("Lfm2RMSNorm",),
+        rms_norm_kernel="native",
         causal_lm=("Lfm2ForCausalLM",),
         rope=True,
     ),
@@ -319,6 +331,7 @@ LIGER_FAMILY_SPECS: tuple[LigerFamilySpec, ...] = (
         model_types=("lfm2_moe",),
         modeling_module="transformers.models.lfm2_moe.modeling_lfm2_moe",
         rms_norm=("Lfm2MoeRMSNorm",),
+        rms_norm_kernel="native",
         causal_lm=("Lfm2MoeForCausalLM",),
         rope=True,
     ),
@@ -336,6 +349,7 @@ LIGER_FAMILY_SPECS: tuple[LigerFamilySpec, ...] = (
         model_types=("cohere2_moe",),
         modeling_module="transformers.models.cohere2_moe.modeling_cohere2_moe",
         rms_norm=("Cohere2MoeRMSNorm",),
+        rms_norm_kernel="native",
         glu_mlp=("Cohere2MoeMLP",),
         causal_lm=("Cohere2MoeForCausalLM",),
     ),
@@ -367,6 +381,7 @@ LIGER_FAMILY_SPECS: tuple[LigerFamilySpec, ...] = (
         model_types=("bailing_moe", "bailing_moe_linear"),
         remote_classes=("BailingMoeV2RMSNorm", "BailingMoeV2MLP"),
         rms_norm=("BailingMoeV2RMSNorm",),
+        rms_norm_kernel="native",
         glu_mlp=("BailingMoeV2MLP",),
     ),
     # Ling 3.0 (remote code). Its KDA layers already run fla's fused gated norm, short convolutions
@@ -375,12 +390,13 @@ LIGER_FAMILY_SPECS: tuple[LigerFamilySpec, ...] = (
         model_types=("bailing_hybrid",),
         remote_classes=("BailingMoeV3RMSNorm", "BailingMoeV3MLP"),
         rms_norm=("BailingMoeV3RMSNorm",),
+        rms_norm_kernel="native",
         glu_mlp=("BailingMoeV3MLP",),
     ),
 )
 
 # Composite wrappers whose `*ForConditionalGeneration.forward` runs `self.model(...) -> lm_head -> loss_function`
-# directly with no extra post-head terms, so `build_lce_forward` can patch the wrapper head itself.
+# directly with no extra post-head terms, so `build_wrapper_lce_forward` can patch the wrapper head itself.
 WRAPPER_CAUSAL_LM_HEADS: dict[str, tuple[str, str]] = {
     "mistral3": ("transformers.models.mistral3.modeling_mistral3", "Mistral3ForConditionalGeneration"),
 }

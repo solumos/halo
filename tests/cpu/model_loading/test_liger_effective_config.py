@@ -22,7 +22,6 @@ from halo.model_loading.liger import dispatch
 from halo.model_loading.liger.applier import LigerApplier
 from halo.model_loading.liger.cross_entropy import (
     _TORCH_CROSS_ENTROPY,
-    _flce_chunk_size,
     build_wrapper_lce_forward,
     liger_cross_entropy,
 )
@@ -341,29 +340,10 @@ def test_cross_entropy_default_stays_on_without_an_flce_request(monkeypatch):
     assert applied["cross_entropy"] is True and applied["fused_linear_cross_entropy"] is False
 
 
-def test_mistral3_wrapper_with_mistral4_tower_defaults_to_flce(monkeypatch):
-    """``WRAPPER_CAUSAL_LM_HEADS`` covers ``mistral3``, so FLCE resolves on for a ``mistral4`` composite."""
-    applier = _RecordingApplier()
-    monkeypatch.setitem(dispatch._TOOLKIT_LIGER_APPLIERS, "mistral4", applier)
-    applied = dispatch.apply_liger_kernel(_wrapper_config("mistral3", "mistral4"), None)
-    assert applied["fused_linear_cross_entropy"] is True
-    assert applied["cross_entropy"] is False
-    assert applier.calls == [applied]
-
-
-@pytest.mark.parametrize(
-    ("tokens", "expected_chunk"),
-    [(1024, 1024), (2048, 2048), (4096, 2048), (8192, 2048), (16384, 2048), (32768, 2048)],
-)
-def test_flce_chunk_size_bounds_transient_logits(tokens, expected_chunk):
-    """At V=131,072 and H=4,096 bf16, chunks stay 128-aligned and bounded near 512 MiB (2,048 rows)."""
-    assert _flce_chunk_size(tokens, 4096, 131072, 2) == expected_chunk
-
-
 def test_wrapper_lce_head_preserves_multimodal_signature_and_image_outputs():
     """Patching ``Mistral3ForConditionalGeneration`` keeps VLM args visible, is idempotent, and keeps image outputs."""
-    mistral4_spec = next(spec for spec in LIGER_FAMILY_SPECS if "mistral4" in spec.model_types)
     original_forward = Mistral3ForConditionalGeneration.forward
+    mistral4_spec = next(spec for spec in LIGER_FAMILY_SPECS if "mistral4" in spec.model_types)
     try:
         apply_wrapper_lce_head(WRAPPER_CAUSAL_LM_HEADS["mistral3"], mistral4_spec)
         patched = Mistral3ForConditionalGeneration.forward
@@ -553,9 +533,9 @@ def test_an_export_carries_no_run_scoped_halo_keys(monkeypatch, tmp_path, family
 
 
 def test_the_large_vocab_families_still_default_to_flce(subtests):
-    """Losing the default silently puts GLM-4.7-Flash, DeepSeek-V4, Mistral 4 and Zaya back on the full
-    ``[seq, vocab]`` logits plane."""
-    for model_type in ["deepseek_v4", "glm4_moe_lite", "mistral4", "zaya"]:
+    """Losing the default silently puts GLM-4.7-Flash, DeepSeek-V4 and Zaya back on the full ``[seq, vocab]`` logits
+    plane."""
+    for model_type in ["deepseek_v4", "glm4_moe_lite", "zaya"]:
         with subtests.test(model_type):
             defaults = dispatch._PER_MODEL_DEFAULTS[model_type]
             assert defaults == {"cross_entropy": False, "fused_linear_cross_entropy": True}

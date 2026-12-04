@@ -38,6 +38,8 @@ _SR_KEY = 0xC0FFEE
 DEFAULT_SCALAR_BETAS: tuple[float, float] = (0.9, 0.95)
 # Same-shape params are stacked for the batched Newton-Schulz; the chunk size bounds that peak.
 _GNS_CHUNK_SIZE = 32
+# One thread per Philox lane of four elements, matching AdamWBF16 on a memory-bound step.
+_MUON_NUM_WARPS = SR_BLOCK_SIZE // 4 // 32
 
 
 def _muon_kernels_available() -> bool:
@@ -99,10 +101,12 @@ def _weight_decay_update_kernel(
     HAS_SKIP: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
-    """Fused ``p = p * decay - u`` with a stochastically rounded write. The orthogonalized update is ~lr, below the
-    bf16 weight ULP, so nearest rounding would truncate it to zero."""
-    pid = tl.program_id(0)
-    offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    """Fused ``p = p * decay - u`` with a stochastically rounded write (one Philox-4x32 call per 4 elements). The
+    orthogonalized update is ~lr, below the bf16 weight ULP, so nearest rounding would truncate it to zero."""
+    QUARTER: tl.constexpr = BLOCK_SIZE // 4
+    pid = tl.program_id(0).to(tl.int64)
+    lane = tl.arange(0, QUARTER)
+    offsets = pid * BLOCK_SIZE + (lane[:, None] * 4 + tl.arange(0, 4)[None, :])
     mask = offsets < n_elements
     if HAS_SKIP:
         mask = mask & (tl.load(skip_ptr) == 0)
@@ -111,7 +115,9 @@ def _weight_decay_update_kernel(
     u = tl.load(u_ptr + offsets, mask=mask).to(tl.float32)
 
     p = p * decay_factor - u
-    rand_noise = (tl.rand(seed, offsets) * 65536.0).to(tl.int32)
+    r0, r1, r2, r3 = tl.randint4x(seed, pid * QUARTER + lane)
+    bits = tl.reshape(tl.join(tl.join(r0, r1), tl.join(r2, r3)), (QUARTER, 4)).to(tl.uint32, bitcast=True)
+    rand_noise = (bits & 0xFFFF).to(tl.int32)
     tl.store(p_ptr + offsets, sr_round_to_bf16(p, rand_noise), mask=mask)
 
 
@@ -200,25 +206,40 @@ class Muon(DeviceStepSkipMixin, UpstreamMuon):
             )
             if not group_params:
                 continue
-            updates = self._nesterov_updates(group_params, group["momentum"], group["nesterov"], skip)
-            self._orthogonalize_in_place(
-                updates, group["lr"], _resolve_adjust_lr_fn(group.get("adjust_lr", "rms_norm"))
-            )
+            adjust_lr_fn = _resolve_adjust_lr_fn(group.get("adjust_lr", "rms_norm"))
             decay_factor = 1.0 - group["lr"] * group["weight_decay"]
-            for p, u, seed in zip(group_params, updates, sr_seeds, strict=True):
-                p_local = to_local(p.detach())
-                n = p_local.numel()
-                _weight_decay_update_kernel[(triton.cdiv(n, SR_BLOCK_SIZE),)](
-                    p_local.view(-1),
-                    u.view(-1),
-                    decay_factor,
-                    n,
-                    seed,
-                    skip if skip is not None else p_local,
-                    HAS_SKIP=skip is not None,
-                    BLOCK_SIZE=SR_BLOCK_SIZE,
-                )
-                torch.autograd.graph.increment_version(p)  # the raw-pointer store above is invisible to ATen
+            # Stream same-shape parameter chunks so transient Nesterov updates stay bounded to _GNS_CHUNK_SIZE matrices
+            # instead of holding a full extra bf16 model shard live across the whole group.
+            by_shape: dict[tuple[int, ...], list[tuple[torch.Tensor, int]]] = {}
+            for p, seed in zip(group_params, sr_seeds, strict=True):
+                by_shape.setdefault(tuple(to_local(p).shape), []).append((p, seed))
+            for shape, items in by_shape.items():
+                mats_per_param = 1
+                for dim in shape[:-2]:
+                    mats_per_param *= dim
+                step_chunk = max(1, _GNS_CHUNK_SIZE // max(1, mats_per_param))
+                for start in range(0, len(items), step_chunk):
+                    chunk_items = items[start : start + step_chunk]
+                    chunk_params = [p for p, _ in chunk_items]
+                    chunk_seeds = [seed for _, seed in chunk_items]
+                    updates = self._nesterov_updates(chunk_params, group["momentum"], group["nesterov"], skip)
+                    self._orthogonalize_in_place(updates, group["lr"], adjust_lr_fn)
+                    for p, u, seed in zip(chunk_params, updates, chunk_seeds, strict=True):
+                        p_local = to_local(p.detach())
+                        n = p_local.numel()
+                        _weight_decay_update_kernel[(triton.cdiv(n, SR_BLOCK_SIZE),)](
+                            p_local.view(-1),
+                            u.view(-1),
+                            decay_factor,
+                            n,
+                            seed,
+                            skip if skip is not None else p_local,
+                            HAS_SKIP=skip is not None,
+                            BLOCK_SIZE=SR_BLOCK_SIZE,
+                            num_warps=_MUON_NUM_WARPS,
+                        )
+            # Raw-pointer Triton stores above are invisible to ATen; bump all group param versions in one call.
+            torch.autograd.graph.increment_version(group_params)
 
     def _nesterov_updates(
         self, params: list, momentum: float, nesterov: bool, skip: torch.Tensor | None
@@ -238,6 +259,7 @@ class Muon(DeviceStepSkipMixin, UpstreamMuon):
                 HAS_SKIP=skip is not None,
                 NESTEROV=nesterov,
                 BLOCK_SIZE=SR_BLOCK_SIZE,
+                num_warps=_MUON_NUM_WARPS,
             )
             updates.append(u.view(m_local.shape))
         return updates

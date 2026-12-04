@@ -284,10 +284,14 @@ Hybrid sync, with one EP group:
   sit in `ignored_params`.
 - **Router and replicated parameters** (`register_post_accumulate_grad_hook`,
   `halo/distributed/expert_parallel/moe_layer/grad_sync.py`): computed on the local batch before
-  all-to-all, then `all_reduce(SUM) / world_size`. The hooks skip sync while accelerate's
-  `GradientState.sync_gradients` is False (accumulation steps). Under reentrant checkpointing a hook
-  fires once per nested backward, which the average absorbs, being linear in the gradient; a layer
-  recomputed K times pays K all-reduces of its router and shared-expert gradients.
+  all-to-all, then `all_reduce(SUM) / world_size`. On full-fine-tune `DistributedTrainer` runs,
+  `HALO_EP_BUCKETED_ROUTER_SYNC` (on by default) detaches these per-parameter hooks at trainer setup
+  and reduces the exact same router and replicated parameters once per step in bucketed collectives
+  (`reduce_grads_bucketed`, `SUM / stage_world_size` after `agree_grad_presence`) inside
+  `_run_deferred_grad_sweep`, avoiding both per-tensor all-reduce latency and repeated firings under
+  reentrant checkpointing. Standalone `EPMoELayer` usage, PEFT `modules_to_save`, and
+  `HALO_EP_BUCKETED_ROUTER_SYNC=0` keep the per-parameter hooks, which skip sync while accelerate's
+  `GradientState.sync_gradients` is False (accumulation steps).
 - **Expert parameters**: the DeepEP backward already aggregates within the EP group, so their sync is a
   divide by `world_size / expert_tp_size`, with no collective. It runs once per optimizer step in the
   trainer's post-backward sweep (`_run_deferred_grad_sweep`, from the clip or, with clipping off,

@@ -27,6 +27,13 @@ SINKS_POLICY_ATTR = "_halo_live_attention_sinks"
 # The sink-reset verdict the attention validator records, run-scoped, on the config instance.
 RESOLVED_SINKS_RESET_ATTR = "_halo_sinks_reset"
 
+# Set on GptOss attention modules whose sinks are neutralized under FA3/FA4 so forward passes ``s_aux=None`` onto the
+# sink-less kernel while keeping ``attn.sinks`` as a frozen ``dtype.min`` parameter for checkpoints and guards.
+SKIP_FLASH_SINKS_ATTR = "_halo_skip_flash_sinks"
+
+# Flash backends that accept ``s_aux`` and run a faster sink-less kernel when ``s_aux=None``.
+FLASH_SINK_ATTN_IMPLEMENTATIONS = ("flash_attention_3", "flash_attention_4")
+
 # FA4 through the rescale below, eager natively. FA3's fused backward returns no sink gradient, and flex_attention's
 # compiled backward NaNs on it.
 _TRAINABLE_SINK_ATTN_IMPLEMENTATIONS = ("flash_attention_4", "eager")
@@ -135,6 +142,7 @@ def _reset_gpt_oss_sinks(
     """``flash_attention_2`` gets ``sinks = None``, as its s_aux path rejects any tensor; every other backend reads the
     parameter's shape, so it is filled with ``dtype.min`` and frozen."""
     use_none = attn_implementation == "flash_attention_2"
+    skip_flash_sinks = attn_implementation in FLASH_SINK_ATTN_IMPLEMENTATIONS
     reset_count = 0
     with torch.no_grad():
         for _, attn in _gpt_oss_sink_attentions(model, model_config):
@@ -149,6 +157,7 @@ def _reset_gpt_oss_sinks(
             else:
                 attn.sinks.fill_(neutralized_sink_value(attn.sinks.dtype))
                 attn.sinks.requires_grad_(False)
+            setattr(attn, SKIP_FLASH_SINKS_ATTR, skip_flash_sinks)
             reset_count += 1
 
     if reset_count > 0:
@@ -161,6 +170,7 @@ def _reset_gpt_oss_sinks(
 def _set_gpt_oss_sinks_trainable(model: PreTrainedModel, model_config: AutoConfig, *, trainable: bool) -> int:
     touched = 0
     for _, attn in _gpt_oss_sink_attentions(model, model_config):
+        setattr(attn, SKIP_FLASH_SINKS_ATTR, False)
         sinks = getattr(attn, "sinks", None)
         if isinstance(sinks, torch.nn.Parameter):
             sinks.requires_grad_(trainable)

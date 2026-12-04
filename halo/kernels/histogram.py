@@ -13,6 +13,7 @@ _PRIVATIZED_BLOCK_N = 4096
 _SCATTER_BLOCK_N = 1024
 _TRITON_OUT_DTYPES = (torch.float32, torch.int64, torch.int32)
 _TRITON_INDEX_DTYPES = (torch.int16, torch.int32, torch.int64)
+_TRITON_MASK_DTYPES = (torch.bool, torch.uint8, torch.int8, torch.int16, torch.int32, torch.int64)
 
 
 @triton.jit
@@ -58,6 +59,53 @@ def _scatter_histogram_kernel(
     tl.atomic_add(out_ptr + idx, vals, mask=mask)
 
 
+@triton.jit
+def _privatized_repeated_masked_histogram_kernel(
+    idx_ptr,
+    mask_ptr,
+    out_ptr,
+    n_elements,
+    num_tokens,
+    top_k,
+    size,
+    BLOCK_N: tl.constexpr,
+    NUM_BINS: tl.constexpr,
+    OUT_DTYPE: tl.constexpr,
+):
+    """Block-local ``tl.histogram`` over ``[L, T, top_k]`` indices filtered by a length-``T`` binary mask."""
+    pid = tl.program_id(0).to(tl.int64)
+    offs = pid * BLOCK_N + tl.arange(0, BLOCK_N)
+    in_bounds = offs < n_elements
+    tok_idx = (offs // top_k) % num_tokens
+    idx = tl.load(idx_ptr + offs, mask=in_bounds, other=0).to(tl.int32)
+    keep = in_bounds & (tl.load(mask_ptr + tok_idx, mask=in_bounds, other=0) != 0)
+    counts = tl.histogram(idx, NUM_BINS, mask=keep)
+    bins = tl.arange(0, NUM_BINS)
+    tl.atomic_add(out_ptr + bins, counts.to(OUT_DTYPE), mask=bins < size)
+
+
+@triton.jit
+def _scatter_repeated_masked_histogram_kernel(
+    idx_ptr,
+    mask_ptr,
+    out_ptr,
+    n_elements,
+    num_tokens,
+    top_k,
+    BLOCK_N: tl.constexpr,
+    OUT_DTYPE: tl.constexpr,
+):
+    """Single-pass atomic scatter-add over ``[L, T, top_k]`` indices filtered by a length-``T`` binary mask."""
+    pid = tl.program_id(0).to(tl.int64)
+    offs = pid * BLOCK_N + tl.arange(0, BLOCK_N)
+    in_bounds = offs < n_elements
+    tok_idx = (offs // top_k) % num_tokens
+    idx = tl.load(idx_ptr + offs, mask=in_bounds, other=0).to(tl.int64)
+    keep = in_bounds & (tl.load(mask_ptr + tok_idx, mask=in_bounds, other=0) != 0)
+    vals = tl.full([BLOCK_N], 1, OUT_DTYPE)
+    tl.atomic_add(out_ptr + idx, vals, mask=keep)
+
+
 def _triton_dtype(dtype: torch.dtype):
     if dtype is torch.float32:
         return tl.float32
@@ -75,6 +123,67 @@ def _supports_triton(indices: torch.Tensor, out: torch.Tensor, size: int, weight
         return False
     # Weighted fp32 atomic adds are non-associative; fall back in deterministic mode.
     return not (torch.are_deterministic_algorithms_enabled() and weights is not None and out.dtype.is_floating_point)
+
+
+def _supports_triton_masked(indices: torch.Tensor, mask: torch.Tensor, out: torch.Tensor, size: int) -> bool:
+    if (
+        not indices.is_cuda
+        or not mask.is_cuda
+        or not out.is_cuda
+        or mask.device != indices.device
+        or out.device != indices.device
+        or size <= 0
+        or not out.is_contiguous()
+    ):
+        return False
+    return (
+        indices.dtype in _TRITON_INDEX_DTYPES and mask.dtype in _TRITON_MASK_DTYPES and out.dtype in _TRITON_OUT_DTYPES
+    )
+
+
+def _triton_masked_histogram_into(
+    out: torch.Tensor, indices: torch.Tensor, mask: torch.Tensor, size: int
+) -> torch.Tensor:
+    n_elements = indices.numel()
+    num_tokens = mask.numel()
+    if n_elements == 0 or num_tokens == 0:
+        return out
+    top_k = indices.shape[-1]
+    flat = indices if indices.is_contiguous() else indices.contiguous()
+    mask_flat = mask.reshape(-1)
+    mask_flat = mask_flat if mask_flat.is_contiguous() else mask_flat.contiguous()
+    # View bool masks as uint8 (zero-copy) so Triton loads an integer lane on every backend and interpreter.
+    if mask_flat.dtype is torch.bool:
+        mask_flat = mask_flat.view(torch.uint8)
+    tl_dtype = _triton_dtype(out.dtype)
+    if size <= _MAX_PRIVATIZED_BINS:
+        num_bins = max(_MIN_PRIVATIZED_BINS, triton.next_power_of_2(size))
+        grid = (triton.cdiv(n_elements, _PRIVATIZED_BLOCK_N),)
+        _privatized_repeated_masked_histogram_kernel[grid](
+            flat,
+            mask_flat,
+            out,
+            n_elements,
+            num_tokens,
+            top_k,
+            size,
+            BLOCK_N=_PRIVATIZED_BLOCK_N,
+            NUM_BINS=num_bins,
+            OUT_DTYPE=tl_dtype,
+        )
+        return out
+    grid = (triton.cdiv(n_elements, _SCATTER_BLOCK_N),)
+    _scatter_repeated_masked_histogram_kernel[grid](
+        flat,
+        mask_flat,
+        out,
+        n_elements,
+        num_tokens,
+        top_k,
+        BLOCK_N=_SCATTER_BLOCK_N,
+        OUT_DTYPE=tl_dtype,
+    )
+    return out
 
 
 def _triton_histogram_into(
@@ -133,6 +242,32 @@ def sync_free_bincount(
     if indices.numel() == 0:
         return counts
     return _eager_bincount(indices, size, dtype, weights)
+
+
+def sync_free_masked_bincount(
+    indices: torch.Tensor, mask: torch.Tensor, size: int, *, dtype: torch.dtype = torch.float32
+) -> torch.Tensor:
+    """Count ``indices`` of shape ``(..., top_k)`` filtered by a binary ``mask`` of ``T`` tokens repeated across the
+    leading rows (e.g. ``[L * T, top_k]`` routing selections across ``L`` layers) without ``repeat_interleave``."""
+    if indices.ndim < 2:
+        raise ValueError(f"sync_free_masked_bincount expects indices with ndim >= 2, got shape {tuple(indices.shape)}")
+    top_k = indices.shape[-1]
+    num_tokens = mask.numel()
+    counts = torch.zeros(size, dtype=dtype, device=indices.device)
+    if indices.numel() == 0 or num_tokens == 0:
+        return counts
+    if top_k <= 0 or indices.numel() % (num_tokens * top_k) != 0:
+        raise ValueError(
+            f"sync_free_masked_bincount indices shape {tuple(indices.shape)} is not a multiple of "
+            f"mask tokens ({num_tokens}) * top_k ({top_k})"
+        )
+    if _supports_triton_masked(indices, mask, counts, size):
+        return _triton_masked_histogram_into(counts, indices, mask, size)
+    flat_idx = indices.reshape(-1, top_k)
+    repeats = flat_idx.shape[0] // num_tokens
+    keep = (mask.reshape(-1) != 0).to(device=indices.device, dtype=dtype)
+    weights = keep.repeat(repeats).repeat_interleave(top_k)
+    return _eager_bincount(flat_idx, size, dtype, weights)
 
 
 def accumulate_bincount(
