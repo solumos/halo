@@ -583,6 +583,9 @@ def warm_inkling2_norm_kernels(
                     with torch.no_grad():
                         fused_unweighted_rms_norm(x, 1e-6)
                         fused_l2_clip(x, 10.0)
+                torch.autograd.grad(fused_l2_clip(x, 10.0, transpose_out=True).sum(), x)
+                with torch.no_grad():
+                    fused_l2_clip(x, 10.0, transpose_out=True)
                 for s_dtype in sorted(scale_dtypes, key=str):
                     if s_dtype not in _SUPPORTED_DTYPES:
                         continue
@@ -591,17 +594,15 @@ def warm_inkling2_norm_kernels(
                         targets = (x, s) if req_s else (x,)
                         if batch_sz == 1:
                             torch.autograd.grad(fused_l2_clip(x, 10.0, s).sum(), targets)
+                        torch.autograd.grad(fused_l2_clip(x, 10.0, s, transpose_out=True).sum(), targets)
                         torch.autograd.grad(fused_l2_clip(x, 10.0, s, pos, 0.1, 128.0).sum(), targets)
-                        if dim <= 32:
-                            torch.autograd.grad(fused_l2_clip(x, 10.0, s, transpose_out=True).sum(), targets)
-                            torch.autograd.grad(
-                                fused_l2_clip(x, 10.0, s, pos, 0.1, 128.0, transpose_out=True).sum(), targets
-                            )
+                        torch.autograd.grad(
+                            fused_l2_clip(x, 10.0, s, pos, 0.1, 128.0, transpose_out=True).sum(), targets
+                        )
                     s0 = torch.ones((1, dim), device=device, dtype=s_dtype)
                     with torch.no_grad():
                         if batch_sz == 1:
                             fused_l2_clip(x, 10.0, s0)
+                        fused_l2_clip(x, 10.0, s0, transpose_out=True)
                         fused_l2_clip(x, 10.0, s0, pos, 0.1, 128.0)
-                        if dim <= 32:
-                            fused_l2_clip(x, 10.0, s0, transpose_out=True)
-                            fused_l2_clip(x, 10.0, s0, pos, 0.1, 128.0, transpose_out=True)
+                        fused_l2_clip(x, 10.0, s0, pos, 0.1, 128.0, transpose_out=True)

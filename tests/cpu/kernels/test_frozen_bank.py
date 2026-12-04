@@ -456,45 +456,81 @@ def test_persistent_cache_admits_after_warmup_pins_prefix_and_invalidates_on_mut
         clear_persistent_bank_cache()
 
 
-def test_persistent_budget_gates_low_coverage_and_admits_late_suffix(monkeypatch):
-    """When spare VRAM covers under 2% of registered frozen banks, persistent budget resolves to 0; once spare VRAM
-    covers >=2%, suffix (late/MXFP8) layers are admitted first so peak-layer transient dequants vanish."""
+def test_persistent_budget_gates_sub_bank_and_admits_late_suffix(monkeypatch):
+    """When spare VRAM cannot fit even the smallest registered bank, persistent budget resolves to 0; once spare VRAM
+    fits at least one bank, suffix (late/MXFP8) layers are admitted first and Step-1 warmup peaks do not pollute the
+    steady-state budget."""
     clear_persistent_bank_cache()
     try:
         gib = 1 << 30
         dev = torch.device("cuda:0")
-        total_banks_bytes = 300 * gib  # ~Inkling-2-Small EP4 (96 dequantized banks)
         keys = []
         for i in range(6):
             key = (0, i + 1, i + 101, 0, "nvfp4", (96, 4608, 2304), torch.bfloat16)
             keys.append(key)
-            frozen_bank._bank_registered_bytes[key] = total_banks_bytes // 6
+            frozen_bank._bank_registered_bytes[key] = 50 * gib
 
-        # Ultra-tight 141 GiB H200 with 4 GiB spare (< 2% of 300 GiB = 6 GiB) -> gated to 0.
-        monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _d: (15 * gib, 141 * gib))
-        monkeypatch.setattr(torch.cuda, "memory_reserved", lambda _d: 126 * gib)
-        monkeypatch.setattr(torch.cuda, "max_memory_reserved", lambda _d: 126 * gib)
+        # Spare VRAM (4 GiB) smaller than smallest bank (50 GiB) -> gated to 0.
+        monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _d: (10 * gib, 141 * gib))
+        monkeypatch.setattr(torch.cuda, "memory_reserved", lambda _d: 131 * gib)
+        monkeypatch.setattr(torch.cuda, "max_memory_reserved", lambda _d: 131 * gib)
         budget, headroom = frozen_bank._resolve_persistent_budget(dev)
         assert headroom == int(141 * gib * frozen_bank._PERSISTENT_CACHE_HEADROOM_FRACTION)
         assert budget == 0
         assert not frozen_bank._persistent_allowed_keys[0]
 
-        # 120 GiB spare (fits 2 of 6 50 GiB banks) -> suffix keys[4], keys[5] admitted, NOT early keys[0], keys[1].
+        # Steady-state peak allocated observed on final warmup step ignores inflated Step-1 max_memory_reserved.
         frozen_bank._persistent_device_budget.clear()
+        frozen_bank._persistent_device_peak_allocated[0] = 100 * gib
+        monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _d: (11 * gib, 141 * gib))
+        monkeypatch.setattr(torch.cuda, "memory_reserved", lambda _d: 130 * gib)
+        monkeypatch.setattr(torch.cuda, "max_memory_reserved", lambda _d: 135 * gib)
+        monkeypatch.setattr(torch.cuda, "memory_allocated", lambda _d: 96 * gib)
+        frozen_bank._bank_registered_bytes[keys[-1]] = 4 * gib
+        budget_h200, headroom_h200 = frozen_bank._resolve_persistent_budget(dev)
+        expected_h200 = 141 * gib - (100 * gib + frozen_bank._PERSISTENT_CACHE_ALLOCATOR_SLACK_BYTES) - headroom_h200
+        assert budget_h200 == expected_h200
+        assert keys[-1] in frozen_bank._persistent_allowed_keys[0]
+
+        # 120 GiB spare (fits 2 of 6 50 GiB banks) -> suffix keys[4], keys[5] admitted, NOT early keys[0], keys[1].
+        clear_persistent_bank_cache()
+        for key in keys:
+            frozen_bank._bank_registered_bytes[key] = 50 * gib
         monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _d: (143 * gib, 288 * gib))
         monkeypatch.setattr(torch.cuda, "memory_reserved", lambda _d: 145 * gib)
         monkeypatch.setattr(torch.cuda, "max_memory_reserved", lambda _d: 145 * gib)
         budget_b300, headroom_b300 = frozen_bank._resolve_persistent_budget(dev)
         assert budget_b300 == 288 * gib - 145 * gib - headroom_b300
         assert frozen_bank._persistent_allowed_keys[0] == {keys[4], keys[5]}
+
+        # Steady-state polling at usable - allocated == headroom must not fire cudaMemGetInfo on every call.
+        mem_info_calls = [0]
+
+        def counted_mem_info(_d):
+            mem_info_calls[0] += 1
+            return (10 * gib, 141 * gib)
+
+        frozen_bank._persistent_cache_bytes[0] = 20 * gib
+        frozen_bank._persistent_device_usable_total[0] = 141 * gib
+        frozen_bank._persistent_device_headroom[0] = 6 * gib
+        frozen_bank._persistent_device_poll_count[0] = 0
+        monkeypatch.setattr(torch.cuda, "memory_allocated", lambda _d: 135 * gib)
+        monkeypatch.setattr(torch.cuda, "memory_reserved", lambda _d: 135 * gib)
+        monkeypatch.setattr(torch.cuda, "mem_get_info", counted_mem_info)
+        for _ in range(10):
+            frozen_bank._observe_and_evict_persistent(dev)
+        assert mem_info_calls[0] == 0
+        # Cached usable_total also skips cudaMemGetInfo when headroom has >=1 GiB cushion.
+        assert frozen_bank._has_prefetch_headroom(dev, 2 * gib, extra_bytes=1 * gib)
+        assert mem_info_calls[0] == 0
     finally:
         clear_persistent_bank_cache()
 
 
-def test_persistent_cache_survives_two_pass_layer_warmup_and_drops_subcoverage_on_evict(monkeypatch):
+def test_persistent_cache_survives_two_pass_layer_warmup_and_evicts_lowest_first(monkeypatch):
     """Two synthetic forward+grad kernel-warmup passes per layer on step 1 must not trigger premature budget
     resolution before all layers register and two real training steps finish; and low-VRAM eviction drops the lowest
-    cached layer first and clears any sub-threshold remainder."""
+    cached layer first so the peak-saving final layer stays pinned longest."""
     clear_persistent_bank_cache()
     try:
         banks = [_random_nvfp4_bank(4, 16, 64, seed=20 + i) for i in range(6)]
@@ -550,7 +586,7 @@ def test_persistent_cache_survives_two_pass_layer_warmup_and_drops_subcoverage_o
         assert not frozen_bank._persistent_cache
 
         # Defense-in-depth: low-VRAM eviction drops earliest-inserted (lowest) layers first, keeping the final peak
-        # layer pinned longest, and clears any remainder below _PERSISTENT_CACHE_MIN_COVERAGE.
+        # layer pinned longest.
         clear_persistent_bank_cache()
         gib = 1 << 30
         dev = torch.device("cuda:0")

@@ -40,15 +40,19 @@ from halo.models.upstream.upstream_guard import resolve_cache_name, takes_legacy
 
 # Captured before any patch so the CPU / unsupported-kwarg fallback below cannot recurse.
 _TORCH_CROSS_ENTROPY = F.cross_entropy
-# Transient logits budget for sync-free FLCE: bounded <= 512 MiB so 131k-262k vocabularies run 1024-2048-row chunks
-# (8-16x fewer grad_weight HBM passes than upstream's chunk_mem_const=1 while staying <=0.5 GiB transient peak).
+# Transient logits budget for sync-free FLCE: bounded <= 512 MiB when training lm_head (1024-2048-row chunks), and up
+# to 1 GiB when lm_head is frozen (LoRA) and >=3 GiB VRAM is free, cutting 1.7 GiB lm_head HBM reads in half.
 _FLCE_LOGITS_BUDGET_BYTES = 512 * 1024 * 1024
+_FLCE_FROZEN_HEAD_LOGITS_BUDGET_BYTES = 1024 * 1024 * 1024
+_FLCE_FROZEN_HEAD_MIN_FREE_BYTES = 3 * 1024 * 1024 * 1024
 _FLCE_APPLICABLE_PARAMS = frozenset(inspect.signature(_UPSTREAM_FLCE).parameters)
 _SCALE_BLOCK_SIZE = 4096
 _SCALE_COLS_PER_CTA = 16384
 # 8192 cols / 256 threads (num_warps=8) = 32 elems/thread, avoiding register spills under softcap on SM90/SM100/SM103.
 _SOFTCAP_CE_BLOCK_SIZE = 8192
 _VOCAB_ALIGN = 64
+_LOG2E = tl.constexpr(1.4426950408889634)
+_LN2 = tl.constexpr(0.6931471805599453)
 # Compact ignore_index rows only on large-vocab CUDA workloads where skipping >=10% of rows dwarfs 1 nonzero sync.
 _COMPACT_MIN_ROWS = 256
 _COMPACT_MIN_LOGITS = 32_000_000
@@ -284,10 +288,12 @@ def _supports_mm_out(x: torch.Tensor, weight: torch.Tensor) -> bool:
     return True
 
 
-def _flce_chunk_size(n_rows: int, hidden: int, vocab: int, elem_size: int) -> int:
+def _flce_chunk_size(
+    n_rows: int, hidden: int, vocab: int, elem_size: int, *, budget_bytes: int = _FLCE_LOGITS_BUDGET_BYTES
+) -> int:
     inc_factor = triton.cdiv(vocab, hidden)
     base = triton.next_power_of_2(triton.cdiv(n_rows, inc_factor))
-    budget_rows = max(1, _FLCE_LOGITS_BUDGET_BYTES // max(1, vocab * elem_size))
+    budget_rows = max(1, budget_bytes // max(1, vocab * elem_size))
     aligned_budget = (budget_rows // 128) * 128 if budget_rows >= 128 else budget_rows
     max_chunk = max(base, aligned_budget)
     if max_chunk >= n_rows:
@@ -415,45 +421,75 @@ def _softcap_scale_ce_kernel(
                 tl.store(row_ptr + cols, zeros, mask=cols < n_cols, eviction_policy="evict_first")
         return
 
+    softcap_log2 = softcap * _LOG2E
+    logit_scale_log2 = logit_scale * _LOG2E
     x_y = tl.load(row_ptr + y).to(tl.float32)
-    x_y_eff = softcap * _fast_tanh(x_y * inv_softcap) if HAS_SOFTCAP else x_y * logit_scale
+    x_y_eff_log2 = softcap_log2 * _fast_tanh(x_y * inv_softcap) if HAS_SOFTCAP else x_y * logit_scale_log2
 
     m = -float("inf")
     d = 0.0
     arg_best = tl.zeros((), dtype=tl.int64)
-    for start in range(0, valid_cols, BLOCK_SIZE):
+    full_end = (valid_cols // BLOCK_SIZE) * BLOCK_SIZE
+    for start in range(0, full_end, BLOCK_SIZE):
         cols = start + tl.arange(0, BLOCK_SIZE)
+        x = tl.load(row_ptr + cols).to(tl.float32)
+        x_eff = softcap_log2 * _fast_tanh(x * inv_softcap) if HAS_SOFTCAP else x * logit_scale_log2
+        blk_max = tl.max(x_eff, axis=0)
+        if RETURN_TOKEN_ACCURACY or RETURN_PREDICTED_TOKENS:  # noqa: SIM102
+            if blk_max > m:
+                arg_best = start + tl.argmax(x_eff, axis=0).to(tl.int64)
+        m_new = tl.maximum(m, blk_max)
+        d = d * tl.math.exp2(m - m_new) + tl.sum(tl.math.exp2(x_eff - m_new), axis=0)
+        m = m_new
+    if full_end < valid_cols:
+        cols = full_end + tl.arange(0, BLOCK_SIZE)
         mask = cols < valid_cols
         x = tl.load(row_ptr + cols, mask=mask, other=0.0).to(tl.float32)
-        x_eff = softcap * _fast_tanh(x * inv_softcap) if HAS_SOFTCAP else x * logit_scale
+        x_eff = softcap_log2 * _fast_tanh(x * inv_softcap) if HAS_SOFTCAP else x * logit_scale_log2
         x_masked = tl.where(mask, x_eff, -float("inf"))
         blk_max = tl.max(x_masked, axis=0)
         if RETURN_TOKEN_ACCURACY or RETURN_PREDICTED_TOKENS:  # noqa: SIM102
             if blk_max > m:
-                arg_best = start + tl.argmax(x_masked, axis=0).to(tl.int64)
+                arg_best = full_end + tl.argmax(x_masked, axis=0).to(tl.int64)
         m_new = tl.maximum(m, blk_max)
-        d = d * tl.exp(m - m_new) + tl.sum(tl.exp(x_masked - m_new), axis=0)
+        d = d * tl.math.exp2(m - m_new) + tl.sum(tl.math.exp2(x_masked - m_new), axis=0)
         m = m_new
 
-    lse = m + tl.log(d)
-    tl.store(loss_ptr + row * loss_stride, lse - x_y_eff)
+    lse_log2 = m + tl.math.log2(d)
+    tl.store(loss_ptr + row * loss_stride, (lse_log2 - x_y_eff_log2) * _LN2)
     if RETURN_TOKEN_ACCURACY:
         tl.store(token_accuracy_ptr + row * token_accuracy_stride, tl.where(arg_best == y, 1.0, 0.0))
     if RETURN_PREDICTED_TOKENS:
         tl.store(predicted_tokens_ptr + row * predicted_tokens_stride, arg_best)
 
     if HAS_GRADIENTS:
-        for start in range(0, n_cols, BLOCK_SIZE):
+        for start in range(0, full_end, BLOCK_SIZE):
+            cols = start + tl.arange(0, BLOCK_SIZE)
+            x = tl.load(row_ptr + cols, eviction_policy="evict_first").to(tl.float32)
+            has_y = (start <= y) & (y < start + BLOCK_SIZE)
+            if HAS_SOFTCAP:
+                t = _fast_tanh(x * inv_softcap)
+                p = tl.math.exp2(softcap_log2 * t - lse_log2)
+                if has_y:
+                    p = tl.where(cols == y, p - 1.0, p)
+                dx = p * (1.0 - t * t)
+            else:
+                p = tl.math.exp2(x * logit_scale_log2 - lse_log2)
+                if has_y:
+                    p = tl.where(cols == y, p - 1.0, p)
+                dx = p
+            tl.store(row_ptr + cols, dx.to(x_dtype), eviction_policy="evict_first")
+        for start in range(full_end, n_cols, BLOCK_SIZE):
             cols = start + tl.arange(0, BLOCK_SIZE)
             store_mask = cols < n_cols
             valid_mask = cols < valid_cols
             x = tl.load(row_ptr + cols, mask=valid_mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
             if HAS_SOFTCAP:
                 t = _fast_tanh(x * inv_softcap)
-                p = tl.exp(softcap * t - lse)
+                p = tl.math.exp2(softcap_log2 * t - lse_log2)
                 dx = tl.where(cols == y, p - 1.0, p) * (1.0 - t * t)
             else:
-                p = tl.exp(x * logit_scale - lse)
+                p = tl.math.exp2(x * logit_scale_log2 - lse_log2)
                 dx = tl.where(cols == y, p - 1.0, p)
             dx = tl.where(valid_mask, dx, 0.0)
             tl.store(row_ptr + cols, dx.to(x_dtype), mask=store_mask, eviction_policy="evict_first")
@@ -618,7 +654,26 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
         else:
             w_mm, h_mm, b_mm = weight, hidden, bias
 
-        chunk_size = _flce_chunk_size(active_rows, hidden_size, vocab_size, h_mm.element_size())
+        logits_budget = _FLCE_LOGITS_BUDGET_BYTES
+        if (
+            not weight_needs_grad
+            and device.type == "cuda"
+            and active_rows * vocab_size * h_mm.element_size() > _FLCE_LOGITS_BUDGET_BYTES
+            and not torch.cuda.is_current_stream_capturing()
+            and not torch.compiler.is_compiling()
+            and torch.cuda.get_sync_debug_mode() == 0
+        ):
+            cached_free = max(0, torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device))
+            if cached_free >= _FLCE_FROZEN_HEAD_MIN_FREE_BYTES:
+                logits_budget = _FLCE_FROZEN_HEAD_LOGITS_BUDGET_BYTES
+            else:
+                cuda_free, _ = torch.cuda.mem_get_info(device)
+                if cached_free + cuda_free >= _FLCE_FROZEN_HEAD_MIN_FREE_BYTES:
+                    logits_budget = _FLCE_FROZEN_HEAD_LOGITS_BUDGET_BYTES
+
+        chunk_size = _flce_chunk_size(
+            active_rows, hidden_size, vocab_size, h_mm.element_size(), budget_bytes=logits_budget
+        )
         use_mm_out = _supports_mm_out(h_mm, w_mm)
         logits_storage = (
             torch.empty((chunk_size, vocab_size), dtype=h_mm.dtype, device=device)

@@ -14,9 +14,7 @@ MAX_FUSED_ROUTING_TOP_K = 16
 def _routing_num_warps(e_pad: int) -> int:
     if e_pad <= 64:
         return 2
-    if e_pad <= 256:
-        return 4
-    return 8
+    return 4
 
 
 @triton.jit(do_not_specialize=["n_tokens", "stride_r", "stride_s"])
@@ -69,7 +67,15 @@ def _moe_routing_fwd_kernel(
     for k in tl.static_range(TOP_K):
         best_idx = tl.argmax(sel, axis=0, tie_break_left=True).to(tl.int64)
         is_best = cols == best_idx
-        w_k = tl.sum(tl.where(is_best, scores, 0.0), axis=0)
+        if USE_SOFTMAX:
+            w_k = tl.sum(tl.where(is_best, scores, 0.0), axis=0)
+        else:
+            # Masked read-only logits_ptr scalar load avoids a cross-warp reduction per slot and stays in-bounds on NaN rows.
+            w_k = tl.sigmoid(
+                tl.load(logits_ptr + row * stride_r + best_idx, mask=best_idx < num_experts, other=float("-inf")).to(
+                    tl.float32
+                )
+            )
         idx_vec = tl.where(k_offs == k, best_idx, idx_vec)
         raw_vec = tl.where(k_offs == k, w_k, raw_vec)
         sel = tl.where(is_best, float("-inf"), sel)
@@ -112,17 +118,24 @@ def _moe_routing_bwd_kernel(
     k_offs = tl.arange(0, K_PAD)
     k_mask = k_offs < TOP_K
 
-    grad_w = tl.load(grad_weights_ptr + row * TOP_K + k_offs, mask=k_mask, other=0.0).to(tl.float32)
-    raw_vec = tl.load(raw_scores_ptr + row * TOP_K + k_offs, mask=k_mask, other=0.0).to(tl.float32)
-
-    scaled_gw = grad_w * routed_scaling_factor
-    if NORM_TOPK_PROB:
-        denom = tl.sum(tl.where(k_mask, raw_vec, 0.0), axis=0) + norm_eps
-        inv_denom = 1.0 / denom
-        weighted_dot = tl.sum(tl.where(k_mask, scaled_gw * raw_vec, 0.0), axis=0)
-        d_raw_vec = tl.where(k_mask, (scaled_gw - weighted_dot * inv_denom) * inv_denom, 0.0)
+    if NORM_TOPK_PROB or USE_SOFTMAX:
+        grad_w = tl.load(grad_weights_ptr + row * TOP_K + k_offs, mask=k_mask, other=0.0).to(tl.float32)
+        raw_vec = tl.load(raw_scores_ptr + row * TOP_K + k_offs, mask=k_mask, other=0.0).to(tl.float32)
+        scaled_gw = grad_w * routed_scaling_factor
+        if NORM_TOPK_PROB:
+            denom = tl.sum(tl.where(k_mask, raw_vec, 0.0), axis=0) + norm_eps
+            inv_denom = 1.0 / denom
+            weighted_dot = tl.sum(tl.where(k_mask, scaled_gw * raw_vec, 0.0), axis=0)
+            if USE_SOFTMAX:
+                d_raw_vec = tl.where(k_mask, (scaled_gw - weighted_dot * inv_denom) * inv_denom, 0.0)
+        else:
+            inv_denom = 0.0
+            weighted_dot = 0.0
+            if USE_SOFTMAX:
+                d_raw_vec = tl.where(k_mask, scaled_gw, 0.0)
     else:
-        d_raw_vec = tl.where(k_mask, scaled_gw, 0.0)
+        inv_denom = 0.0
+        weighted_dot = 0.0
 
     if USE_SOFTMAX:
         # Full-E softmax Jacobian: dL/d_logit_e = p_e * (dL/dp_e - sum_m p_m * dL/dp_m), so non-selected experts
@@ -132,15 +145,17 @@ def _moe_routing_bwd_kernel(
         d_scores = tl.zeros([E_PAD], dtype=tl.float32)
         for k in tl.static_range(TOP_K):
             idx_k = tl.load(topk_idx_ptr + row * TOP_K + k)
-            dr_k = tl.sum(tl.where(k_offs == k, d_raw_vec, 0.0), axis=0)
+            gw_k = tl.load(grad_weights_ptr + row * TOP_K + k).to(tl.float32) * routed_scaling_factor
+            dr_k = (gw_k - weighted_dot * inv_denom) * inv_denom if NORM_TOPK_PROB else gw_k
             d_scores = tl.where(cols == idx_k, dr_k, d_scores)
         d_logits = scores * (d_scores - dot)
     else:
         d_logits = tl.zeros([E_PAD], dtype=tl.float32)
         for k in tl.static_range(TOP_K):
             idx_k = tl.load(topk_idx_ptr + row * TOP_K + k)
-            r_k = tl.sum(tl.where(k_offs == k, raw_vec, 0.0), axis=0)
-            dr_k = tl.sum(tl.where(k_offs == k, d_raw_vec, 0.0), axis=0)
+            r_k = tl.load(raw_scores_ptr + row * TOP_K + k).to(tl.float32)
+            gw_k = tl.load(grad_weights_ptr + row * TOP_K + k).to(tl.float32) * routed_scaling_factor
+            dr_k = (gw_k - weighted_dot * inv_denom) * inv_denom if NORM_TOPK_PROB else gw_k
             d_logits = tl.where(cols == idx_k, dr_k * r_k * (1.0 - r_k), d_logits)
 
     tl.store(grad_logits_ptr + row * stride_g + cols, d_logits, mask=in_bounds)

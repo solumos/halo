@@ -93,8 +93,12 @@ print("INTERP_MOE_ROUTING_PASS")
         """Compile both forward and backward routing kernels offline across Hopper (sm_90) and Blackwell (sm_100/103)."""
         for cc in (90, 100, 103):
             target = GPUTarget("cuda", cc, 32)
-            for use_softmax in (False, True):
-                e_pad = 128
+            for use_softmax, norm_topk_prob, e_pad, top_k in (
+                (False, True, 128, 4),
+                (True, True, 128, 4),
+                (False, False, 512, 8),
+                (True, False, 512, 8),
+            ):
                 k_pad = 16
                 fwd_src = ASTSource(
                     fn=_moe_routing_fwd_kernel,
@@ -113,12 +117,12 @@ print("INTERP_MOE_ROUTING_PASS")
                         "routed_scaling_factor": "fp32",
                     },
                     constexprs={
-                        "TOP_K": 4,
+                        "TOP_K": top_k,
                         "K_PAD": k_pad,
                         "E_PAD": e_pad,
                         "USE_SOFTMAX": use_softmax,
                         "HAS_BIAS": not use_softmax,
-                        "NORM_TOPK_PROB": True,
+                        "NORM_TOPK_PROB": norm_topk_prob,
                     },
                 )
                 triton.compile(fwd_src, target=target, options={"num_warps": _routing_num_warps(e_pad)})
@@ -139,11 +143,11 @@ print("INTERP_MOE_ROUTING_PASS")
                         "routed_scaling_factor": "fp32",
                     },
                     constexprs={
-                        "TOP_K": 4,
+                        "TOP_K": top_k,
                         "K_PAD": k_pad,
                         "E_PAD": e_pad,
                         "USE_SOFTMAX": use_softmax,
-                        "NORM_TOPK_PROB": True,
+                        "NORM_TOPK_PROB": norm_topk_prob,
                     },
                 )
                 triton.compile(bwd_src, target=target, options={"num_warps": _routing_num_warps(e_pad)})

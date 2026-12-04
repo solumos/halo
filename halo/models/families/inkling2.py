@@ -650,23 +650,30 @@ def _apply_maybe_fused_lora_linear(linear: nn.Module, x: torch.Tensor) -> torch.
     return linear(x)
 
 
-def _apply_relative_norm_transposed(
-    norm: torch.nn.Module, relative_states: torch.Tensor, position_ids
+def _apply_head_norm_transposed(
+    norm: torch.nn.Module,
+    states: torch.Tensor,
+    position_ids: torch.Tensor | None = None,
+    *,
+    contiguous_fallback: bool = False,
 ) -> torch.Tensor:
-    """Apply ``norm`` to ``[B, L, H, D]`` and emit contiguous ``[B, H, L, D]`` in one kernel when safe."""
-    if not _has_module_hooks(norm) and relative_states.ndim == 4:
+    """Apply an Inkling 2 L2-clip norm to ``[B, L, H, D]`` and emit contiguous ``[B, H, L, D]`` in one kernel."""
+    if not _has_module_hooks(norm) and states.ndim == 4:
         if (
             hasattr(norm, "log_scale")
+            and hasattr(norm, "l2_clip")
             and hasattr(norm, "scale")
-            and supports_fused_inkling2_norm(relative_states, norm.scale, position_ids)
-            and tuple(relative_states.shape[-2:]) == tuple(norm.scale.shape)
+            and not _has_module_hooks(norm.l2_clip)
+            and not _has_module_hooks(norm.log_scale)
+            and supports_fused_inkling2_norm(states, norm.scale, position_ids)
+            and tuple(states.shape[-2:]) == tuple(norm.scale.shape)
             and position_ids is not None
             and position_ids.ndim == 2
-            and position_ids.shape[1] == relative_states.shape[1]
-            and position_ids.shape[0] in (1, relative_states.shape[0])
+            and position_ids.shape[1] == states.shape[1]
+            and position_ids.shape[0] in (1, states.shape[0])
         ):
             return fused_l2_clip(
-                relative_states,
+                states,
                 norm.l2_clip.threshold,
                 norm.scale,
                 position_ids,
@@ -678,11 +685,19 @@ def _apply_relative_norm_transposed(
             not hasattr(norm, "log_scale")
             and hasattr(norm, "scale")
             and hasattr(norm, "threshold")
-            and supports_fused_inkling2_norm(relative_states, norm.scale)
-            and tuple(relative_states.shape[-2:]) == tuple(norm.scale.shape)
+            and supports_fused_inkling2_norm(states, norm.scale)
+            and tuple(states.shape[-2:]) == tuple(norm.scale.shape)
         ):
-            return fused_l2_clip(relative_states, norm.threshold, norm.scale, transpose_out=True)
-    return norm(relative_states, position_ids).transpose(1, 2).contiguous()
+            return fused_l2_clip(states, norm.threshold, norm.scale, transpose_out=True)
+        if (
+            not hasattr(norm, "log_scale")
+            and not hasattr(norm, "scale")
+            and hasattr(norm, "threshold")
+            and supports_fused_inkling2_norm(states)
+        ):
+            return fused_l2_clip(states, norm.threshold, transpose_out=True)
+    out = (norm(states, position_ids) if position_ids is not None else norm(states)).transpose(1, 2)
+    return out.contiguous() if contiguous_fallback else out
 
 
 def _relative_position_bias_from_states(
@@ -690,7 +705,7 @@ def _relative_position_bias_from_states(
 ) -> torch.Tensor | FactorizedRelativeBias:
     """Normalize ``[B, L, H, d_rel]`` relative states and emit either factorized or compact ``[B, H, L, extent]``."""
     if rel_mod.proj.ndim == 2:
-        normed = _apply_relative_norm_transposed(rel_mod.norm, relative_states, position_ids)
+        normed = _apply_head_norm_transposed(rel_mod.norm, relative_states, position_ids, contiguous_fallback=True)
         if (
             getattr(rel_mod, "emits_factorized_logits", False)
             and normed.is_cuda
@@ -1350,7 +1365,7 @@ def _query_projection_forward(upstream):
             return upstream(self, hidden_states, position_ids)
         states = _FusedFrozenBaseLoraLinear.apply(hidden_states, *params)
         states = states.view(*states.shape[:-1], -1, self.head_dim)
-        return self.norm(states, position_ids).transpose(1, 2)
+        return _apply_head_norm_transposed(self.norm, states, position_ids)
 
     return forward
 
@@ -1375,7 +1390,7 @@ def _kv_projection_forward(upstream):
             states, hidden_states, cache=cache, conv_mask=conv_mask, cache_offset=cache_offset, **kwargs
         )
         states = states.view(*states.shape[:-1], -1, self.head_dim)
-        return self.norm(states).transpose(1, 2)
+        return _apply_head_norm_transposed(self.norm, states)
 
     return forward
 
@@ -1451,7 +1466,7 @@ def _run_fused_kv_projection(
             states = fused_dynamic_short_conv(
                 states, sconv.static_weight, dynamic_weights, conv_mask, positions, sconv.num_heads
             )
-            return kv_mod.norm(states.view(*input_shape, -1, kv_mod.head_dim)).transpose(1, 2)
+            return _apply_head_norm_transposed(kv_mod.norm, states.view(*input_shape, -1, kv_mod.head_dim))
     return kv_mod(kv_hidden_states, cache=None, conv_mask=conv_mask, cache_offset=cache_offset, **kwargs)
 
 
@@ -1538,7 +1553,7 @@ def _run_fused_gated_attention(
 
     if "q" in fused_outs:
         q_states = fused_outs["q"].view(*input_shape, -1, q_mod.head_dim)
-        query_states = q_mod.norm(q_states, position_ids).transpose(1, 2)
+        query_states = _apply_head_norm_transposed(q_mod.norm, q_states, position_ids)
     else:
         query_states = q_mod(hidden_states, position_ids)
 
@@ -1561,7 +1576,7 @@ def _run_fused_gated_attention(
                 cache_offset=cache_offset,
                 **kwargs,
             )
-        key_states = k_mod.norm(k_states.view(*input_shape, -1, k_mod.head_dim)).transpose(1, 2)
+        key_states = _apply_head_norm_transposed(k_mod.norm, k_states.view(*input_shape, -1, k_mod.head_dim))
     else:
         key_states = _run_fused_kv_projection(k_mod, key_hidden_states, input_shape, conv_mask, cache_offset, kwargs)
 
@@ -1584,7 +1599,7 @@ def _run_fused_gated_attention(
                 cache_offset=cache_offset,
                 **kwargs,
             )
-        value_states = v_mod.norm(v_states.view(*input_shape, -1, v_mod.head_dim)).transpose(1, 2)
+        value_states = _apply_head_norm_transposed(v_mod.norm, v_states.view(*input_shape, -1, v_mod.head_dim))
     else:
         value_states = _run_fused_kv_projection(
             v_mod, value_hidden_states, input_shape, conv_mask, cache_offset, kwargs

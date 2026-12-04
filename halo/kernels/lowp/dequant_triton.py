@@ -59,6 +59,7 @@ def _nvfp4_bank_kernel(
     has_offs,
     K: tl.constexpr,
     BLOCK_ELEMS: tl.constexpr,
+    EVEN_ELEMS: tl.constexpr = False,
 ):
     """Contiguous ``BLOCK_ELEMS`` slice of flattened expert ``expert``: low nibble first, a fp8 scale per 16 elements
     times the expert's fp32 global scale, bit-identical to eager. Skips empty experts when ``has_offs != 0``."""
@@ -74,34 +75,44 @@ def _nvfp4_bank_kernel(
     expert_elem_base = expert * elems_per_expert
 
     half_offs = elem0 // 2 + tl.arange(0, BLOCK_ELEMS // 2)
-    packed = tl.load(
-        data_ptr + (expert_elem_base // 2) + half_offs,
-        mask=half_offs < (elems_per_expert // 2),
-        other=0,
-        eviction_policy="evict_first",
-    ).to(tl.int32)
+    if EVEN_ELEMS:
+        packed = tl.load(data_ptr + (expert_elem_base // 2) + half_offs, eviction_policy="evict_first").to(tl.int32)
+    else:
+        packed = tl.load(
+            data_ptr + (expert_elem_base // 2) + half_offs,
+            mask=half_offs < (elems_per_expert // 2),
+            other=0,
+            eviction_policy="evict_first",
+        ).to(tl.int32)
     elements = tl.reshape(
         tl.join(_decode_e2m1(packed & 0x0F), _decode_e2m1(packed >> 4)),
         [BLOCK_ELEMS // 16, 16],
     )
 
     scale_offs = elem0 // 16 + tl.arange(0, BLOCK_ELEMS // 16)
-    scales = tl.load(
-        scales_ptr + (expert_elem_base // 16) + scale_offs,
-        mask=scale_offs < (elems_per_expert // 16),
-        other=0.0,
-        eviction_policy="evict_first",
-    ).to(tl.float32)
+    if EVEN_ELEMS:
+        scales = tl.load(scales_ptr + (expert_elem_base // 16) + scale_offs, eviction_policy="evict_first").to(
+            tl.float32
+        )
+    else:
+        scales = tl.load(
+            scales_ptr + (expert_elem_base // 16) + scale_offs,
+            mask=scale_offs < (elems_per_expert // 16),
+            other=0.0,
+            eviction_policy="evict_first",
+        ).to(tl.float32)
     g_scale = tl.load(global_ptr + expert)
     scales = mul_rn(scales, g_scale)
     out = tl.reshape(mul_rn(elements, scales[:, None]), [BLOCK_ELEMS])
     out_offs = elem0 + tl.arange(0, BLOCK_ELEMS)
-    tl.store(
-        out_ptr + expert_elem_base + out_offs,
-        out.to(tl.bfloat16),
-        mask=out_offs < elems_per_expert,
-        eviction_policy="evict_first",
-    )
+    if EVEN_ELEMS:
+        tl.store(out_ptr + expert_elem_base + out_offs, out.to(tl.bfloat16))
+    else:
+        tl.store(
+            out_ptr + expert_elem_base + out_offs,
+            out.to(tl.bfloat16),
+            mask=out_offs < elems_per_expert,
+        )
 
 
 # ``data_ptr`` stays 16-byte aligned (K % 256 == 0); a one-expert slice's scales start at a multiple of 8 bytes,
@@ -119,6 +130,7 @@ def _mxfp8_bank_kernel(
     has_offs,
     K: tl.constexpr,
     BLOCK_ELEMS: tl.constexpr,
+    EVEN_ELEMS: tl.constexpr = False,
 ):
     """Contiguous ``BLOCK_ELEMS`` slice of flattened expert ``expert``: e4m3 elements times an e8m0 power-of-two scale
     per 32, NaN for code 255. Skips empty experts when ``has_offs != 0``."""
@@ -134,34 +146,45 @@ def _mxfp8_bank_kernel(
     expert_elem_base = expert * elems_per_expert
 
     out_offs = elem0 + tl.arange(0, BLOCK_ELEMS)
-    elem_mask = out_offs < elems_per_expert
-    elements = tl.load(
-        data_ptr + expert_elem_base + out_offs,
-        mask=elem_mask,
-        other=0.0,
-        eviction_policy="evict_first",
-    ).to(tl.float32)
     scale_offs = elem0 // 32 + tl.arange(0, BLOCK_ELEMS // 32)
-    codes = tl.load(
-        scales_ptr + (expert_elem_base // 32) + scale_offs,
-        mask=scale_offs < (elems_per_expert // 32),
-        other=0,
-        eviction_policy="evict_first",
-    ).to(tl.int32)
+    if EVEN_ELEMS:
+        elements = tl.load(data_ptr + expert_elem_base + out_offs, eviction_policy="evict_first").to(tl.float32)
+        codes = tl.load(scales_ptr + (expert_elem_base // 32) + scale_offs, eviction_policy="evict_first").to(tl.int32)
+    else:
+        elem_mask = out_offs < elems_per_expert
+        elements = tl.load(
+            data_ptr + expert_elem_base + out_offs,
+            mask=elem_mask,
+            other=0.0,
+            eviction_policy="evict_first",
+        ).to(tl.float32)
+        codes = tl.load(
+            scales_ptr + (expert_elem_base // 32) + scale_offs,
+            mask=scale_offs < (elems_per_expert // 32),
+            other=0,
+            eviction_policy="evict_first",
+        ).to(tl.int32)
     scales = tl.where(codes == _E8M0_NAN, float("nan"), pow2(codes - _E8M0_BIAS))
     out = tl.reshape(mul_rn(tl.reshape(elements, [BLOCK_ELEMS // 32, 32]), scales[:, None]), [BLOCK_ELEMS])
-    tl.store(
-        out_ptr + expert_elem_base + out_offs,
-        out.to(tl.bfloat16),
-        mask=elem_mask,
-        eviction_policy="evict_first",
-    )
+    if EVEN_ELEMS:
+        tl.store(out_ptr + expert_elem_base + out_offs, out.to(tl.bfloat16))
+    else:
+        tl.store(
+            out_ptr + expert_elem_base + out_offs,
+            out.to(tl.bfloat16),
+            mask=elem_mask,
+        )
 
 
 def supports_fused_dequant(data: torch.Tensor, in_features: int) -> bool:
     """Whether :func:`dequantize_bank_triton` takes a bank of packed ``data`` and ``in_features`` (``K``) columns:
     on CUDA, at a positive ``K`` multiple of :data:`FUSED_DEQUANT_BLOCK`."""
     return data.is_cuda and in_features > 0 and in_features % FUSED_DEQUANT_BLOCK == 0
+
+
+def is_even_dequant_bank(rows_per_expert: int, in_features: int) -> bool:
+    """Whether one expert's ``rows_per_expert * in_features`` elements divide the fused kernel's tile cleanly."""
+    return (rows_per_expert * in_features) % _DEQUANT_BLOCK_ELEMS == 0
 
 
 def dequantize_bank_triton(
@@ -210,6 +233,7 @@ def dequantize_bank_triton(
     has_offs = 1 if use_offs else 0
     data_c = data if data.is_contiguous() else data.contiguous()
     scales_c = scales if scales.is_contiguous() else scales.contiguous()
+    even_elems = is_even_dequant_bank(rows_per_expert, in_features)
     grid = (triton.cdiv(rows_per_expert * in_features, _DEQUANT_BLOCK_ELEMS), num_experts)
     if quant_format == "nvfp4":
         global_c = (
@@ -227,6 +251,7 @@ def dequantize_bank_triton(
             has_offs,
             K=in_features,
             BLOCK_ELEMS=_DEQUANT_BLOCK_ELEMS,
+            EVEN_ELEMS=even_elems,
             num_warps=_DEQUANT_NUM_WARPS,
         )
     else:
@@ -239,6 +264,7 @@ def dequantize_bank_triton(
             has_offs,
             K=in_features,
             BLOCK_ELEMS=_DEQUANT_BLOCK_ELEMS,
+            EVEN_ELEMS=even_elems,
             num_warps=_DEQUANT_NUM_WARPS,
         )
     return out
