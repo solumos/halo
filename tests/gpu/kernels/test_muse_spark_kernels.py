@@ -320,18 +320,26 @@ def _check_fused_decoder_and_attention_kernels():
                 _assert_within_stock("ffn_res dw", w_k.grad, w_e.grad, w_ref.grad, dtype)
                 _assert_within_stock("ffn_res dg", g_k.grad, g_e.grad, g_ref.grad, dtype)
 
-        # 3. qk_rms_norm_rope_bthd (both RoPE and NoPE, contiguous BTHD) + rms_norm_sigmoid_gate
+        # 3. qk_rms_norm_rope_bthd (RoPE, orthogonal_rope=True, and NoPE contiguous BTHD) + rms_norm_sigmoid_gate
         q0 = torch.randn(2, 37, 16, 64, device="cuda", dtype=dtype)
         k0 = torch.randn(2, 37, 4, 64, device="cuda", dtype=dtype)
         dq0 = torch.randn_like(q0)
         dk0 = torch.randn_like(k0)
-        angles = torch.randn(2, 37, 64, device="cuda", dtype=torch.float32)
-        cos0 = torch.cos(angles).to(dtype)
-        sin0 = torch.sin(angles).to(dtype)
+        half_angles = torch.randn(2, 37, 32, device="cuda", dtype=torch.float32)
+        sym_angles = torch.cat((half_angles, half_angles), dim=-1)
+        arb_angles = torch.randn(2, 37, 64, device="cuda", dtype=torch.float32)
+        cos_sym, sin_sym = torch.cos(sym_angles).to(dtype), torch.sin(sym_angles).to(dtype)
+        cos_arb, sin_arb = torch.cos(arb_angles).to(dtype), torch.sin(arb_angles).to(dtype)
 
-        for use_rope, cos_b in ((True, 2), (True, 1), (False, 0)):
-            c_in = cos0[:cos_b] if use_rope else None
-            s_in = sin0[:cos_b] if use_rope else None
+        for use_rope, cos_b, ortho in (
+            (True, 2, False),
+            (True, 1, False),
+            (True, 2, True),
+            (True, 1, True),
+            (False, 0, True),
+        ):
+            c_in = (cos_sym if ortho else cos_arb)[:cos_b] if use_rope else None
+            s_in = (sin_sym if ortho else sin_arb)[:cos_b] if use_rope else None
 
             q_ref = q0.double().requires_grad_(True)
             k_ref = k0.double().requires_grad_(True)
@@ -359,10 +367,10 @@ def _check_fused_decoder_and_attention_kernels():
 
             q_k = q0.clone().requires_grad_(True)
             k_k = k0.clone().requires_grad_(True)
-            qo_k, ko_k = qk_rms_norm_rope_bthd(q_k, k_k, c_in, s_in, 1e-5, 5.473)
+            qo_k, ko_k = qk_rms_norm_rope_bthd(q_k, k_k, c_in, s_in, 1e-5, 5.473, orthogonal_rope=ortho)
             torch.autograd.backward((qo_k, ko_k), (dq0, dk0))
             assert qo_k.is_contiguous() and ko_k.is_contiguous()
-            tag = f"qk_bthd[rope={use_rope},cb={cos_b}]"
+            tag = f"qk_bthd[rope={use_rope},cb={cos_b},ortho={ortho}]"
             _assert_within_stock(f"{tag} q_out", qo_k.detach(), qo_e.detach(), qo_ref.detach(), dtype)
             _assert_within_stock(f"{tag} k_out", ko_k.detach(), ko_e.detach(), ko_ref.detach(), dtype)
             _assert_within_stock(f"{tag} dq", q_k.grad, q_e.grad, q_ref.grad, dtype)

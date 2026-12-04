@@ -726,6 +726,7 @@ def _attention_forward(
         sin,
         self.qk_norm.eps,
         float(self.qk_scale_factor),
+        orthogonal_rope=True,
     )
     del q_raw, k_raw
     value_states = v_raw.view(hidden_shape)

@@ -267,11 +267,20 @@ def _bench_for_tokens(tokens: int, calls: int, modules: dict[str, nn.Module], dt
         calls,
     )
     f5 = _time_fwd_bwd(
-        functools.partial(_sum_pair, functools.partial(qk_rms_norm_rope_bthd, q_raw, k_raw, cos, sin, 1e-5, 5.473)),
+        functools.partial(
+            _sum_pair,
+            functools.partial(qk_rms_norm_rope_bthd, q_raw, k_raw, cos, sin, 1e-5, 5.473, orthogonal_rope=True),
+        ),
         (q_raw, k_raw),
         calls,
     )
     _report("qk_norm+rope_bthd [T,128+16,64]", e5, f5, 46)
+    f5n = _time_fwd_bwd(
+        functools.partial(_sum_pair, functools.partial(qk_rms_norm_rope_bthd, q_raw, k_raw, None, None, 1e-5, 5.473)),
+        (q_raw, k_raw),
+        calls,
+    )
+    _report("qk_norm_nope_bthd [T,128+16,64]", e5, f5n, 16)
 
     g_raw = torch.randn(1, tokens, 8192, device="cuda", dtype=dtype, requires_grad=True)
     e6 = _time_fwd_bwd(functools.partial(_eager_o_norm_gate, post_attn, q_raw, g_raw, tokens), (q_raw, g_raw), calls)
