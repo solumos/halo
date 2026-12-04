@@ -15,7 +15,12 @@ from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 from halo.env import env_flag
 from halo.hardware import is_blackwell_gpu
 from halo.kernels.fp32_matmul import bmm_fp32, to_autocast_dtype
-from halo.kernels.tiled_gqa_causal_attention import tiled_gqa_causal_attention, warm_tiled_gqa_causal_kernels
+from halo.kernels.tiled_gqa_causal_attention import (
+    fused_causal_softmax_to_dtype,
+    supports_fused_causal_softmax,
+    tiled_gqa_causal_attention,
+    warm_tiled_gqa_causal_kernels,
+)
 from halo.log import warn_once
 from halo.models.attention.gpt_oss_sinks import uses_gpt_oss_sinks
 from halo.models.attention.layout import AttentionCall, attention_call, attention_calls, has_sliding_window_layers
@@ -334,10 +339,10 @@ def _is_pure_or_unpadded_mask_fn(
     return True, True
 
 
-def _is_exact_sliding_causal_fn(mask_function, seq: int, window: int, device: torch.device) -> bool:
-    """Verify via boundary probes that ``mask_function`` evaluates ``(kv <= q) & (q - kv < window)``."""
-    if seq <= 1 or window < 1:
-        return False
+@functools.lru_cache(maxsize=64)
+def _sliding_probe_tensors(
+    seq: int, window: int, device: torch.device
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     coords = [
         (0, 0),
         (0, 1),
@@ -362,6 +367,14 @@ def _is_exact_sliding_causal_fn(mask_function, seq: int, window: int, device: to
     kv_idx = torch.tensor([kv for _, kv in coords], dtype=torch.int64, device=device)
     zero = torch.zeros_like(q_idx)
     expected = (kv_idx <= q_idx) & ((q_idx - kv_idx) < window)
+    return zero, q_idx, kv_idx, expected
+
+
+def _is_exact_sliding_causal_fn(mask_function, seq: int, window: int, device: torch.device) -> bool:
+    """Verify via cached boundary probes that ``mask_function`` evaluates ``(kv <= q) & (q - kv < window)``."""
+    if seq <= 1 or window < 1:
+        return False
+    zero, q_idx, kv_idx, expected = _sliding_probe_tensors(seq, window, _normalize_device(device))
     try:
         got = mask_function(zero, zero, q_idx, kv_idx)
     except Exception:
@@ -517,6 +530,11 @@ def _matmul_global_attention(
     k = key.reshape(batch * kv_heads, kv_len, dim)
     q, k = to_autocast_dtype(q, k)  # bmm's out_dtype form falls through autocast
     scores = _Fp32ScoreMatmul.apply(q, k.transpose(1, 2))
+    if causal and supports_fused_causal_softmax(scores, q_len):
+        probs = fused_causal_softmax_to_dtype(scores, q_len, scaling, query.dtype)
+        del scores
+        out = torch.matmul(probs.view(batch, kv_heads, group * q_len, kv_len), value)
+        return out.view(batch, heads, q_len, dim).transpose(1, 2).contiguous()
     if scaling != 1.0:
         scores.mul_(scaling)
     scores = scores.view(batch, kv_heads, group, q_len, kv_len)

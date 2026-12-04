@@ -20,6 +20,7 @@ class DeviceStepSkipMixin:
     _state_before_step: list[tuple[Tensor, dict | None]] | None = None
     # Fast path once every param has initialized tensor state: only state["step"] advances on host.
     _step_only_groups: list[dict] | None = None
+    _initialized_state_params: int = 0
 
     def skip_next_step_if(self, flag: Tensor) -> None:
         """``flag`` is a 0-dim bool on the parameters' device."""
@@ -37,6 +38,7 @@ class DeviceStepSkipMixin:
                 for p in group["params"]:
                     self.state[p]["step"] -= 1
             return
+        self._initialized_state_params = 0
         if before_step is None:
             raise RuntimeError(
                 f"{type(self).__name__}.settle_step: the last step ran without a skip flag, so it recorded no state "
@@ -56,14 +58,21 @@ class DeviceStepSkipMixin:
             self._step_only_groups = None
             return None
         state = self.state
+        total_params = sum(len(group["params"]) for group in param_groups)
+        if self._initialized_state_params == total_params and total_params > 0 and len(state) >= total_params:
+            self._state_before_step = None
+            self._step_only_groups = param_groups
+            return flag
         if all(
             (st := state.get(p)) is not None and len(st) > 1 and "step" in st
             for group in param_groups
             for p in group["params"]
         ):
+            self._initialized_state_params = total_params
             self._state_before_step = None
             self._step_only_groups = param_groups
             return flag
+        self._initialized_state_params = 0
         self._step_only_groups = None
         self._state_before_step = [
             (p, dict(state[p]) if p in state else None) for group in param_groups for p in group["params"]

@@ -14,16 +14,21 @@ from halo.env import env_positive_int
 from halo.kernels.fp32_matmul import mm_fp32, to_autocast_dtype
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 
-# 2,048 rows x 262,144 vocab is 1 GiB in bf16: above the cuBLAS compute-bound ridge on Hopper and Blackwell while
-# bounding peak logits memory across long sequences and large batches.
-DEFAULT_FLCE_CHUNK_ROWS = 2048
+# 3,072 rows x 262,144 vocab is 1.5 GiB in bf16: stays within the existing fp32+bf16 d_weight memory envelope while
+# cutting multi-chunk d_weight_fp32 and lm_head.weight streaming passes by 33%.
+DEFAULT_FLCE_CHUNK_ROWS = 3072
 # Up to 4,096 rows (2 GiB in bf16 at 262k vocab) avoids allocating the 2.95 GB fp32 grad_weight accumulator when a
 # default-chunk call fits in one chunk (lower peak memory and faster than 2 chunks + fp32 accumulation).
 _SINGLE_CHUNK_MAX_ROWS = 4096
 _SINGLE_CHUNK_LOGITS_BUDGET_BYTES = 2 * 2**30
+# Below this row count on CUDA, projecting all rows and masking ignored targets inside the CE kernel avoids the
+# full-stream torch.nonzero GPU->CPU synchronization at the end of forward.
+_NO_COMPACT_MAX_ROWS = 2048
 _CHUNK_ALIGN = 128
-_BLOCK_V = 4096
-_NUM_WARPS = 8
+_BLOCK_V = 8192
+_NUM_WARPS = 16
+_SCALE_BLOCK = 4096
+_SCALE_MAX_CTAS = 4096
 
 
 def _plan_chunk_rows(n_valid: int, max_chunk_rows: int, vocab_size: int, elem_bytes: int, allow_single: bool) -> int:
@@ -75,7 +80,7 @@ def _chunk_ce_fwd_bwd_kernel(
             tl.store(correct_ptr + row, 0)
         for col_start in range(0, vocab_size, BLOCK_V):
             cols = col_start + tl.arange(0, BLOCK_V)
-            tl.store(logits_ptr + row_offset + cols, 0.0, mask=cols < vocab_size)
+            tl.store(logits_ptr + row_offset + cols, 0.0, mask=cols < vocab_size, eviction_policy="evict_first")
         return
 
     raw_target = tl.load(logits_ptr + row_offset + target).to(tl.float32)
@@ -89,7 +94,9 @@ def _chunk_ce_fwd_bwd_kernel(
     for col_start in range(0, vocab_size, BLOCK_V):
         cols = col_start + tl.arange(0, BLOCK_V)
         mask = cols < vocab_size
-        x = tl.load(logits_ptr + row_offset + cols, mask=mask, other=-float("inf")).to(tl.float32)
+        x = tl.load(
+            logits_ptr + row_offset + cols, mask=mask, other=-float("inf"), eviction_policy="evict_first"
+        ).to(tl.float32)
         if HAS_SOFTCAP:
             x = softcap * tanh(x * inv_softcap)
             x = tl.where(mask, x, -float("inf"))
@@ -112,7 +119,9 @@ def _chunk_ce_fwd_bwd_kernel(
     for col_start in range(0, vocab_size, BLOCK_V):
         cols = col_start + tl.arange(0, BLOCK_V)
         mask = cols < vocab_size
-        x_raw = tl.load(logits_ptr + row_offset + cols, mask=mask, other=0.0).to(tl.float32)
+        x_raw = tl.load(
+            logits_ptr + row_offset + cols, mask=mask, other=0.0, eviction_policy="evict_first"
+        ).to(tl.float32)
         if HAS_SOFTCAP:
             t = tanh(x_raw * inv_softcap)
             prob = tl.exp(softcap * t - lse)
@@ -120,7 +129,66 @@ def _chunk_ce_fwd_bwd_kernel(
         else:
             prob = tl.exp(x_raw - lse)
             grad = prob - tl.where(cols == target, 1.0, 0.0)
-        tl.store(logits_ptr + row_offset + cols, grad, mask=mask)
+        tl.store(logits_ptr + row_offset + cols, grad, mask=mask, eviction_policy="evict_first")
+
+
+@triton.jit(do_not_specialize=["n_elements", "stride"])
+def _scale_cast_kernel(src_ptr, scale_ptr, dst_ptr, n_elements, stride, BLOCK_SIZE: tl.constexpr):
+    """Single-pass fp32 scale and cast to storage dtype, cutting multi-chunk d_weight HBM traffic in half."""
+    pid = tl.program_id(0).to(tl.int64)
+    scale = tl.load(scale_ptr).to(tl.float32)
+    out_ty = dst_ptr.dtype.element_ty
+    base = pid * BLOCK_SIZE
+    while base < n_elements:
+        offs = base + tl.arange(0, BLOCK_SIZE)
+        mask = offs < n_elements
+        val = tl.load(src_ptr + offs, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+        tl.store(dst_ptr + offs, (val * scale).to(out_ty), mask=mask, eviction_policy="evict_first")
+        base += stride
+
+
+@triton.jit(do_not_specialize=["n_elements", "stride"])
+def _scale_if_not_one_kernel(data_ptr, scale_ptr, n_elements, stride, BLOCK_SIZE: tl.constexpr):
+    """In-place scale guarded on device so unit ``grad_loss`` skips the full-weight HBM pass with zero host sync."""
+    out_ty = data_ptr.dtype.element_ty
+    scale = tl.load(scale_ptr).to(out_ty).to(tl.float32)
+    if scale == 1.0:
+        return
+    pid = tl.program_id(0).to(tl.int64)
+    base = pid * BLOCK_SIZE
+    while base < n_elements:
+        offs = base + tl.arange(0, BLOCK_SIZE)
+        mask = offs < n_elements
+        val = tl.load(data_ptr + offs, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+        tl.store(data_ptr + offs, (val * scale).to(out_ty), mask=mask, eviction_policy="evict_first")
+        base += stride
+
+
+def _scale_cast_fp32(src: torch.Tensor, scale: torch.Tensor, out_dtype: torch.dtype) -> torch.Tensor:
+    if not src.is_cuda:
+        return (src * scale).to(out_dtype)
+    src_c = src.contiguous()
+    dst = torch.empty(src_c.shape, dtype=out_dtype, device=src_c.device)
+    n_elements = src_c.numel()
+    if n_elements > 0:
+        n_ctas = min(triton.cdiv(n_elements, _SCALE_BLOCK), _SCALE_MAX_CTAS)
+        _scale_cast_kernel[(n_ctas,)](
+            src_c, scale, dst, n_elements, n_ctas * _SCALE_BLOCK, BLOCK_SIZE=_SCALE_BLOCK, num_warps=8
+        )
+    return dst
+
+
+def _scale_in_place_if_not_one(tensor: torch.Tensor, scale: torch.Tensor) -> None:
+    if not tensor.is_cuda or not tensor.is_contiguous():
+        tensor.mul_(scale.to(tensor.dtype))
+        return
+    n_elements = tensor.numel()
+    if n_elements == 0:
+        return
+    n_ctas = min(triton.cdiv(n_elements, _SCALE_BLOCK), _SCALE_MAX_CTAS)
+    _scale_if_not_one_kernel[(n_ctas,)](
+        tensor, scale, n_elements, n_ctas * _SCALE_BLOCK, BLOCK_SIZE=_SCALE_BLOCK, num_warps=8
+    )
 
 
 def _chunk_ce_fwd_bwd_cuda(
@@ -189,9 +257,12 @@ def _chunk_ce_fwd_bwd_torch(
     return losses, correct
 
 
-def _resolve_inv_denom(num_items_in_batch, n_valid: int, device: torch.device) -> torch.Tensor:
+def _resolve_inv_denom(num_items_in_batch, n_valid: int | torch.Tensor, device: torch.device) -> torch.Tensor:
     if num_items_in_batch is None:
-        return torch.tensor(1.0 / n_valid, dtype=torch.float32, device=device)
+        if isinstance(n_valid, torch.Tensor):
+            denom = n_valid.to(device=device, dtype=torch.float32)
+            return torch.where(denom > 0, 1.0 / denom, torch.zeros_like(denom))
+        return torch.tensor(1.0 / n_valid if n_valid > 0 else 0.0, dtype=torch.float32, device=device)
     if isinstance(num_items_in_batch, torch.Tensor):
         denom = num_items_in_batch.to(device=device, dtype=torch.float32)
         return torch.where(denom > 0, 1.0 / denom, torch.zeros_like(denom))
@@ -215,11 +286,7 @@ class _CoarseChunkFusedLinearCE(torch.autograd.Function):
         n_rows, hidden_dim = hidden.shape
         needs_hidden = ctx.needs_input_grad[0]
         needs_weight = ctx.needs_input_grad[1]
-        valid_mask = targets != ignore_index
-        valid_idx = torch.nonzero(valid_mask, as_tuple=False).squeeze(-1)
-        n_valid = valid_idx.numel()
-
-        if n_valid == 0:
+        if n_rows == 0:
             zero_loss = torch.zeros((), dtype=torch.float32, device=hidden.device)
             zero_acc = torch.zeros((), dtype=torch.float32, device=hidden.device)
             ctx.save_for_backward(
@@ -228,40 +295,61 @@ class _CoarseChunkFusedLinearCE(torch.autograd.Function):
             )
             return zero_loss, zero_acc
 
-        all_valid = n_valid == n_rows
-        active_hidden = hidden if all_valid else hidden.index_select(0, valid_idx)
-        active_targets = targets if all_valid else targets.index_select(0, valid_idx)
-        active_hidden = active_hidden.contiguous()
-        active_targets = active_targets.contiguous()
+        valid_mask = targets != ignore_index
+        skip_compact = hidden.is_cuda and n_rows <= _NO_COMPACT_MAX_ROWS
+        if skip_compact:
+            valid_idx: torch.Tensor | None = None
+            all_valid = True
+            n_active = n_rows
+            n_valid_for_denom: int | torch.Tensor = valid_mask.sum(dtype=torch.int64)
+            active_hidden = hidden.contiguous()
+            active_targets = targets.contiguous()
+        else:
+            valid_idx = torch.nonzero(valid_mask, as_tuple=False).squeeze(-1)
+            n_valid = valid_idx.numel()
+            if n_valid == 0:
+                zero_loss = torch.zeros((), dtype=torch.float32, device=hidden.device)
+                zero_acc = torch.zeros((), dtype=torch.float32, device=hidden.device)
+                ctx.save_for_backward(
+                    torch.zeros_like(hidden) if needs_hidden else None,
+                    torch.zeros_like(weight) if needs_weight else None,
+                )
+                return zero_loss, zero_acc
+            all_valid = n_valid == n_rows
+            n_active = n_valid
+            n_valid_for_denom = n_valid
+            active_hidden = (hidden if all_valid else hidden.index_select(0, valid_idx)).contiguous()
+            active_targets = (targets if all_valid else targets.index_select(0, valid_idx)).contiguous()
+
         weight_c = weight.contiguous()
         weight_t = weight_c.T
 
-        inv_denom = _resolve_inv_denom(num_items_in_batch, n_valid, hidden.device)
+        inv_denom = _resolve_inv_denom(num_items_in_batch, n_valid_for_denom, hidden.device)
         effective_chunk = _plan_chunk_rows(
-            n_valid,
+            n_active,
             chunk_rows,
             weight_c.shape[0],
             hidden.element_size(),
             allow_single=chunk_rows == DEFAULT_FLCE_CHUNK_ROWS and weight.dtype != torch.float16,
         )
-        num_chunks = (n_valid + effective_chunk - 1) // effective_chunk
+        num_chunks = (n_active + effective_chunk - 1) // effective_chunk
         use_fp32_wgrad = needs_weight and (num_chunks > 1 or weight.dtype == torch.float16)
 
         d_active = (
-            torch.empty((n_valid, hidden_dim), dtype=hidden.dtype, device=hidden.device) if needs_hidden else None
+            torch.empty((n_active, hidden_dim), dtype=hidden.dtype, device=hidden.device) if needs_hidden else None
         )
         d_weight_fp32: torch.Tensor | None = None
         d_weight_direct: torch.Tensor | None = None
         logits_buf = torch.empty(
-            (min(effective_chunk, n_valid), weight_c.shape[0]), dtype=hidden.dtype, device=hidden.device
+            (min(effective_chunk, n_active), weight_c.shape[0]), dtype=hidden.dtype, device=hidden.device
         )
 
         loss_sum = torch.zeros((), dtype=torch.float32, device=hidden.device)
         correct_sum = torch.zeros((), dtype=torch.int64, device=hidden.device) if return_accuracy else None
         chunk_fn = _chunk_ce_fwd_bwd_cuda if hidden.is_cuda else _chunk_ce_fwd_bwd_torch
 
-        for start in range(0, n_valid, effective_chunk):
-            end = min(start + effective_chunk, n_valid)
+        for start in range(0, n_active, effective_chunk):
+            end = min(start + effective_chunk, n_active)
             h_chunk = active_hidden[start:end]
             t_chunk = active_targets[start:end]
 
@@ -291,11 +379,17 @@ class _CoarseChunkFusedLinearCE(torch.autograd.Function):
         del logits_buf
 
         loss = loss_sum * inv_denom
-        token_accuracy = (
-            correct_sum.to(torch.float32) / float(n_valid)
-            if correct_sum is not None
-            else torch.zeros((), dtype=torch.float32, device=hidden.device)
-        )
+        if correct_sum is None:
+            token_accuracy = torch.zeros((), dtype=torch.float32, device=hidden.device)
+        elif isinstance(n_valid_for_denom, torch.Tensor):
+            valid_f = n_valid_for_denom.to(torch.float32)
+            token_accuracy = torch.where(
+                n_valid_for_denom > 0,
+                correct_sum.to(torch.float32) / valid_f.clamp(min=1.0),
+                torch.zeros((), dtype=torch.float32, device=hidden.device),
+            )
+        else:
+            token_accuracy = correct_sum.to(torch.float32) / float(n_valid_for_denom)
 
         scale_dtype = inv_denom.to(hidden.dtype)
         if d_active is not None:
@@ -303,14 +397,15 @@ class _CoarseChunkFusedLinearCE(torch.autograd.Function):
             if all_valid:
                 d_hidden: torch.Tensor | None = d_active
             else:
+                assert valid_idx is not None
                 d_hidden = torch.zeros_like(hidden)
                 d_hidden.index_copy_(0, valid_idx, d_active)
         else:
             d_hidden = None
 
         if d_weight_fp32 is not None:
-            d_weight_fp32.mul_(inv_denom)
-            d_weight: torch.Tensor | None = d_weight_fp32.to(weight.dtype)
+            d_weight: torch.Tensor | None = _scale_cast_fp32(d_weight_fp32, inv_denom, weight.dtype)
+            del d_weight_fp32
         elif d_weight_direct is not None:
             d_weight_direct.mul_(inv_denom.to(weight.dtype))
             d_weight = d_weight_direct
@@ -326,9 +421,9 @@ class _CoarseChunkFusedLinearCE(torch.autograd.Function):
         d_hidden, d_weight = ctx.saved_tensors
         if grad_loss is not None:
             if d_hidden is not None:
-                d_hidden.mul_(grad_loss.to(d_hidden.dtype))
+                _scale_in_place_if_not_one(d_hidden, grad_loss)
             if d_weight is not None:
-                d_weight.mul_(grad_loss.to(d_weight.dtype))
+                _scale_in_place_if_not_one(d_weight, grad_loss)
         return d_hidden, d_weight, None, None, None, None, None, None
 
 
@@ -393,3 +488,6 @@ def warm_fused_linear_ce_kernels(
         _chunk_ce_fwd_bwd_cuda(
             logits, targets, softcap=softcap, ignore_index=LABEL_IGNORE_INDEX, return_accuracy=return_acc
         )
+    unit = torch.ones((), dtype=torch.float32, device=device)
+    _scale_cast_fp32(torch.zeros((16,), dtype=torch.float32, device=device), unit, dtype)
+    _scale_in_place_if_not_one(torch.zeros((16,), dtype=dtype, device=device), unit)

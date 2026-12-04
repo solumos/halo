@@ -7,7 +7,7 @@ from __future__ import annotations
 import pytest
 import torch
 
-from halo.kernels import tiled_gqa_causal_attention as tiled_attn
+from halo.kernels import flash_wide_gqa, tiled_gqa_causal_attention as tiled_attn
 
 
 def _reference_attention(
@@ -112,6 +112,14 @@ def test_plan_query_tiles_covers_sequence_and_bounds_score_elements():
             for b in range(tile.b_start, tile.b_end):
                 covered.add((b, tile.q_start))
         assert len({b for b, _ in covered}) == batch
+
+
+def test_flash_wide_gqa_supports_guard_rejects_cpu_and_wrong_dim():
+    q = torch.randn(1, 16, 64, 512, dtype=torch.bfloat16)
+    k = torch.randn(1, 2, 64, 512, dtype=torch.bfloat16)
+    v = torch.randn(1, 2, 64, 512, dtype=torch.bfloat16)
+    assert not flash_wide_gqa.supports_flash_wide_gqa(q, k, v)
+    assert not tiled_attn.supports_fused_causal_softmax(torch.randn(1, 64, 64), 64)
 
 
 if __name__ == "__main__":

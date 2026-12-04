@@ -328,20 +328,26 @@ class _CachedParam(NamedTuple):
 
 
 class _PinnedTableRing:
-    """Reusable packed pinned host staging buffers (index + 16-byte-aligned hparams in one DMA) for fused launches."""
+    """Reusable packed pinned host + preallocated device staging buffers (index + 16-byte-aligned hparams in one DMA)
+    for fused launches."""
 
     def __init__(self) -> None:
         # +1 int64 slack keeps the float32 hparams slice 16-byte aligned even when n_upd is odd.
+        self._buf_len = _PACKED_INT64_ROWS * _MAX_TENSORS_PER_LAUNCH + 1
         self._packed = [
-            torch.empty(_PACKED_INT64_ROWS * _MAX_TENSORS_PER_LAUNCH + 1, dtype=torch.int64, pin_memory=True)
-            for _ in range(_PINNED_RING_SLOTS)
+            torch.empty(self._buf_len, dtype=torch.int64, pin_memory=True) for _ in range(_PINNED_RING_SLOTS)
         ]
+        self._dev_packed: dict[torch.device, list[Tensor]] = {}
         self._cursor = 0
 
-    def next_buffer(self) -> Tensor:
+    def next_buffers(self, device: torch.device) -> tuple[Tensor, Tensor]:
         slot = self._cursor
         self._cursor = (slot + 1) % _PINNED_RING_SLOTS
-        return self._packed[slot]
+        dev_ring = self._dev_packed.get(device)
+        if dev_ring is None:
+            dev_ring = [torch.empty(self._buf_len, dtype=torch.int64, device=device) for _ in range(_PINNED_RING_SLOTS)]
+            self._dev_packed[device] = dev_ring
+        return self._packed[slot], dev_ring[slot]
 
 
 def _step_hparams(group: dict, step: int) -> tuple[float, float, float, float, float, float]:
@@ -539,8 +545,10 @@ def _fused_adam_bf16_step(
     device = updates[0].tensors[0].device
     n_upd = len(updates)
     if device.type == "cuda" and table_ring is not None and n_upd <= _MAX_TENSORS_PER_LAUNCH:
-        used_buf, hp_start, num_programs = _fill_packed_tables(updates, table_ring.next_buffer())
-        dev_buf = used_buf.to(device, non_blocking=True)
+        host_buf, dev_slot = table_ring.next_buffers(device)
+        used_buf, hp_start, num_programs = _fill_packed_tables(updates, host_buf)
+        dev_buf = dev_slot[: used_buf.numel()]
+        dev_buf.copy_(used_buf, non_blocking=True)
         idx_elems = _INDEX_ROWS * n_upd
         index = dev_buf[:idx_elems].view(_INDEX_ROWS, n_upd)
         hparams = dev_buf[hp_start:].view(torch.float32).view(_HPARAM_ROWS, n_upd)
