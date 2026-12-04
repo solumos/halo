@@ -3,9 +3,10 @@ toolkit causal-LM spec installs, and the fused head loss a caller scoring hidden
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import inspect
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 
 import torch
 import torch.nn as nn
@@ -920,6 +921,33 @@ def _resolve_router_logits_flag(model: nn.Module, explicit: bool | None, router_
     return True if requested else None
 
 
+@contextlib.contextmanager
+def _unsharded_frozen_head(head: nn.Module, *, reshard_on_exit: bool) -> Iterator[None]:
+    """Synchronously unshard a frozen FSDP2-sharded ``lm_head`` around direct ``head.weight`` reads (CUDA FLCE /
+    ``fused_head_ce_sum``) and reshard it on exit when this call owns the unshard."""
+    weight = getattr(head, "weight", None)
+    bias = getattr(head, "bias", None)
+    sharded_frozen = (
+        hasattr(head, "unshard")
+        and hasattr(head, "reshard")
+        and isinstance(weight, torch.Tensor)
+        and not weight.requires_grad
+        and (bias is None or not bias.requires_grad)
+    )
+    already_unsharded = False
+    if sharded_frozen:
+        get_state = getattr(head, "_get_fsdp_state", None)
+        group = getattr(get_state(), "_fsdp_param_group", None) if callable(get_state) else None
+        already_unsharded = bool(getattr(group, "is_unsharded", False))
+        if not already_unsharded:
+            head.unshard()
+    try:
+        yield
+    finally:
+        if sharded_frozen and not already_unsharded and reshard_on_exit:
+            head.reshard()
+
+
 def _fused_transform_causal_lm_loss(
     model: nn.Module, transform: HeadTransform, hidden_states: torch.Tensor, labels, shift_labels, kwargs: dict
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
@@ -952,54 +980,56 @@ def _fused_transform_causal_lm_loss(
 
     if flat_hidden.is_cuda and flat_targets.numel() > 0:
         reduction = "sum" if num_items_in_batch is not None else "mean"
-        weight, bias = transform.kept_rows(model.lm_head.weight, model.lm_head.bias)
-        if frozen_head:
-            weight, bias = weight.detach(), None if bias is None else bias.detach()
-        scaled_hidden = transform.scale_hidden(flat_hidden)
-        if liger_fused_linear_cross_entropy is _DEFAULT_SYNC_FREE_FLCE and _can_use_sync_free_flce(
-            scaled_hidden, weight, flat_targets, bias, reduction=reduction
-        ):
-            hidden_in = scaled_hidden if torch.is_grad_enabled() else scaled_hidden.detach()
-            w_in = weight if torch.is_grad_enabled() else weight.detach()
-            b_in = bias if (bias is None or torch.is_grad_enabled()) else bias.detach()
-            loss, token_accuracy, _ = _SyncFreeFusedLinearCrossEntropy.apply(
-                hidden_in,
-                w_in,
-                flat_targets,
-                b_in,
-                ignore_index,
-                reduction,
-                transform.softcap,
-                torch.float32,
-                return_token_accuracy,
-                False,
-                1.0 if transform.logit_scale is None else float(transform.logit_scale),
-            )
-            if num_items_in_batch is not None:
-                denom = (
-                    num_items_in_batch.to(device=loss.device, dtype=loss.dtype)
-                    if torch.is_tensor(num_items_in_batch)
-                    else float(num_items_in_batch)
+        with _unsharded_frozen_head(model.lm_head, reshard_on_exit=True):
+            weight, bias = transform.kept_rows(model.lm_head.weight, model.lm_head.bias)
+            if frozen_head:
+                weight, bias = weight.detach(), None if bias is None else bias.detach()
+            scaled_hidden = transform.scale_hidden(flat_hidden)
+            if liger_fused_linear_cross_entropy is _DEFAULT_SYNC_FREE_FLCE and _can_use_sync_free_flce(
+                scaled_hidden, weight, flat_targets, bias, reduction=reduction
+            ):
+                hidden_in = scaled_hidden if torch.is_grad_enabled() else scaled_hidden.detach()
+                w_in = weight if torch.is_grad_enabled() else weight.detach()
+                b_in = bias if (bias is None or torch.is_grad_enabled()) else bias.detach()
+                loss, token_accuracy, _ = _SyncFreeFusedLinearCrossEntropy.apply(
+                    hidden_in,
+                    w_in,
+                    flat_targets,
+                    b_in,
+                    ignore_index,
+                    reduction,
+                    transform.softcap,
+                    torch.float32,
+                    return_token_accuracy,
+                    False,
+                    1.0 if transform.logit_scale is None else float(transform.logit_scale),
                 )
-                loss = loss / denom
-            return loss, token_accuracy
-        loss_sum, predicted_tokens = fused_head_ce_sum(
-            model.lm_head,
-            transform,
-            flat_hidden,
-            flat_targets,
-            frozen_head=frozen_head,
-            ignore_index=ignore_index,
-            return_predicted_tokens=return_token_accuracy,
-        )
+                if num_items_in_batch is not None:
+                    denom = (
+                        num_items_in_batch.to(device=loss.device, dtype=loss.dtype)
+                        if torch.is_tensor(num_items_in_batch)
+                        else float(num_items_in_batch)
+                    )
+                    loss = loss / denom
+                return loss, token_accuracy
+            loss_sum, predicted_tokens = fused_head_ce_sum(
+                model.lm_head,
+                transform,
+                flat_hidden,
+                flat_targets,
+                frozen_head=frozen_head,
+                ignore_index=ignore_index,
+                return_predicted_tokens=return_token_accuracy,
+            )
     else:
-        weight, bias = transform.kept_rows(model.lm_head.weight, model.lm_head.bias)
-        if frozen_head:
-            weight, bias = weight.detach(), None if bias is None else bias.detach()
-        logits = F.linear(transform.scale_hidden(flat_hidden), weight, bias)
-        logits = transform.scale_logits(logits.float())
-        loss_sum = F.cross_entropy(logits, flat_targets, ignore_index=ignore_index, reduction="sum")
-        predicted_tokens = logits.detach().argmax(dim=-1) if return_token_accuracy else None
+        with _unsharded_frozen_head(model.lm_head, reshard_on_exit=not torch.is_grad_enabled()):
+            weight, bias = transform.kept_rows(model.lm_head.weight, model.lm_head.bias)
+            if frozen_head:
+                weight, bias = weight.detach(), None if bias is None else bias.detach()
+            logits = F.linear(transform.scale_hidden(flat_hidden), weight, bias)
+            logits = transform.scale_logits(logits.float())
+            loss_sum = F.cross_entropy(logits, flat_targets, ignore_index=ignore_index, reduction="sum")
+            predicted_tokens = logits.detach().argmax(dim=-1) if return_token_accuracy else None
 
     valid_count: torch.Tensor | None = None
     valid_mask: torch.Tensor | None = None
@@ -1047,20 +1077,21 @@ def _fused_causal_lm_loss(
     # LigerForCausalLMLoss applies the shift, the `num_items_in_batch` normalisation matching ForCausalLMLoss (a mean
     # would normalise per-rank, scaling the loss by world_size), and the token accuracy TRL reads under
     # use_liger_kernel.
-    fused_hidden_states = transform.scale_hidden(hidden_states)
-    if transform.logit_scale is not None:
-        fused_hidden_states = fused_hidden_states * transform.logit_scale
-    result = LigerForCausalLMLoss(
-        hidden_states=fused_hidden_states,
-        lm_head_weight=model.lm_head.weight,
-        labels=labels,
-        shift_labels=shift_labels,
-        # Off the head, as a composite wrapper's `config.hidden_size` is the wrapper's.
-        hidden_size=model.lm_head.weight.shape[-1],
-        **kwargs,
-    )
-    loss, _, token_accuracy, _ = unpack_cross_entropy_result(result)
-    return loss, token_accuracy
+    with _unsharded_frozen_head(model.lm_head, reshard_on_exit=hidden_states.is_cuda or not torch.is_grad_enabled()):
+        fused_hidden_states = transform.scale_hidden(hidden_states)
+        if transform.logit_scale is not None:
+            fused_hidden_states = fused_hidden_states * transform.logit_scale
+        result = LigerForCausalLMLoss(
+            hidden_states=fused_hidden_states,
+            lm_head_weight=model.lm_head.weight,
+            labels=labels,
+            shift_labels=shift_labels,
+            # Off the head, as a composite wrapper's `config.hidden_size` is the wrapper's.
+            hidden_size=model.lm_head.weight.shape[-1],
+            **kwargs,
+        )
+        loss, _, token_accuracy, _ = unpack_cross_entropy_result(result)
+        return loss, token_accuracy
 
 
 def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool = False) -> Callable:
@@ -1209,45 +1240,46 @@ def fused_head_ce_sum(
     the gradients in the forward, so no ``[N, V]`` logits plane exists. A logit scale needs a bias-free head; the
     softcap runs in the cross-entropy kernel. ``frozen_head`` leaves the head out of the graph, as Liger keys the weight
     gradient on the weight's ``requires_grad``."""
-    weight, bias = transform.kept_rows(head.weight, head.bias)
-    if frozen_head:
-        weight, bias = weight.detach(), None if bias is None else bias.detach()
-    scaled_hidden = transform.scale_hidden(hidden)
-    if liger_fused_linear_cross_entropy is _DEFAULT_SYNC_FREE_FLCE and _can_use_sync_free_flce(
-        scaled_hidden, weight, targets, bias, reduction="sum"
-    ):
-        hidden_in = scaled_hidden if torch.is_grad_enabled() else scaled_hidden.detach()
-        w_in = weight if torch.is_grad_enabled() else weight.detach()
-        b_in = bias if (bias is None or torch.is_grad_enabled()) else bias.detach()
-        loss, _, predicted_tokens = _SyncFreeFusedLinearCrossEntropy.apply(
-            hidden_in,
-            w_in,
+    with _unsharded_frozen_head(head, reshard_on_exit=hidden.is_cuda or not torch.is_grad_enabled()):
+        weight, bias = transform.kept_rows(head.weight, head.bias)
+        if frozen_head:
+            weight, bias = weight.detach(), None if bias is None else bias.detach()
+        scaled_hidden = transform.scale_hidden(hidden)
+        if liger_fused_linear_cross_entropy is _DEFAULT_SYNC_FREE_FLCE and _can_use_sync_free_flce(
+            scaled_hidden, weight, targets, bias, reduction="sum"
+        ):
+            hidden_in = scaled_hidden if torch.is_grad_enabled() else scaled_hidden.detach()
+            w_in = weight if torch.is_grad_enabled() else weight.detach()
+            b_in = bias if (bias is None or torch.is_grad_enabled()) else bias.detach()
+            loss, _, predicted_tokens = _SyncFreeFusedLinearCrossEntropy.apply(
+                hidden_in,
+                w_in,
+                targets,
+                b_in,
+                ignore_index,
+                "sum",
+                transform.softcap,
+                torch.float32,
+                False,
+                return_predicted_tokens,
+                1.0 if transform.logit_scale is None else float(transform.logit_scale),
+            )
+            return loss, predicted_tokens
+        fused_hidden = scaled_hidden * transform.logit_scale if transform.logit_scale is not None else scaled_hidden
+        result = liger_fused_linear_cross_entropy(
+            fused_hidden,
+            weight,
             targets,
-            b_in,
-            ignore_index,
-            "sum",
-            transform.softcap,
-            torch.float32,
-            False,
-            return_predicted_tokens,
-            1.0 if transform.logit_scale is None else float(transform.logit_scale),
+            bias,
+            ignore_index=ignore_index,
+            reduction="sum",
+            softcap=transform.softcap,
+            accum_dtype=torch.float32,
+            return_predicted_tokens=return_predicted_tokens,
         )
-        return loss, predicted_tokens
-    fused_hidden = scaled_hidden * transform.logit_scale if transform.logit_scale is not None else scaled_hidden
-    result = liger_fused_linear_cross_entropy(
-        fused_hidden,
-        weight,
-        targets,
-        bias,
-        ignore_index=ignore_index,
-        reduction="sum",
-        softcap=transform.softcap,
-        accum_dtype=torch.float32,
-        return_predicted_tokens=return_predicted_tokens,
-    )
-    if isinstance(result, CrossEntropyOutput):
-        return result.loss, result.predicted_tokens
-    return result, None
+        if isinstance(result, CrossEntropyOutput):
+            return result.loss, result.predicted_tokens
+        return result, None
 
 
 def fused_head_loss(model: nn.Module) -> Callable[[torch.Tensor, torch.Tensor], tuple[torch.Tensor, torch.Tensor]]:
@@ -1287,7 +1319,10 @@ def head_token_ce_sum(model: nn.Module, *, fused: bool) -> Callable[..., torch.T
 
     def chunk_ce(frozen_head: bool, hidden: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
         project = head
-        if frozen_head:
+        # When ``head`` itself is already frozen (e.g. LoRA with an FSDP2-sharded head), calling ``head`` runs its
+        # native FSDP2 unshard/reshard hooks while producing no weight gradient; detach only when the live head is
+        # trainable and this call is freezing it (e.g. a reference pass).
+        if frozen_head and (head.weight.requires_grad or (head.bias is not None and head.bias.requires_grad)):
             weight, bias = head.weight.detach(), None if head.bias is None else head.bias.detach()
             project = functools.partial(F.linear, weight=weight, bias=bias)
         return cross_entropy_sum(transform.project(project, hidden), targets)
