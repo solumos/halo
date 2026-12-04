@@ -61,18 +61,29 @@ def _is_simple_feature_dict(feat: Any) -> bool:
 
 def _extract_fast_ipc_table(dataset: Dataset) -> pa.Table | None:
     """Return the backing ``pa.Table`` when ``dataset`` can be written directly as Arrow IPC streams, else ``None``."""
-    if not isinstance(dataset, Dataset) or dataset._indices is not None or not dataset._fingerprint:
+    if not isinstance(dataset, Dataset) or not dataset._fingerprint:
         return None
     if dataset._format_type is not None or dataset._format_columns is not None or dataset._format_kwargs:
         return None
     if dataset.info.features is None or len(dataset) == 0:
         return None
     table = getattr(dataset.data, "table", None)
-    if not isinstance(table, pa.Table) or table.num_rows != len(dataset):
-        return None
+    if not isinstance(table, pa.Table):
+        sub_tables = getattr(dataset.data, "tables", None)
+        if not sub_tables:
+            return None
+        pa_parts = [getattr(part, "table", None) for part in sub_tables]
+        if not all(isinstance(part, pa.Table) for part in pa_parts):
+            return None
+        table = pa.concat_tables(pa_parts)
     if not all(_is_simple_arrow_type(field.type) for field in table.schema):
         return None
     if not all(_is_simple_feature_dict(f) for f in dataset.info.features.to_dict().values()):
+        return None
+    if dataset._indices is not None:
+        indices = dataset._indices.column(0).combine_chunks()
+        table = table.take(indices)
+    if table.num_rows != len(dataset):
         return None
     return table
 

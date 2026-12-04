@@ -350,7 +350,7 @@ def run_dataset_preparation(args: PrepareDatasetArguments, config: Preprocessing
 
     warm_bpe = (
         not args.dry_run
-        and getattr(config, "mode", None) == "text"
+        and getattr(config, "mode", None) in ("text", "chat")
         and not config.is_vlm
         and getattr(config, "tokenizer_backend", "hf") == "hf"
     )
@@ -416,14 +416,24 @@ def run_dataset_preparation(args: PrepareDatasetArguments, config: Preprocessing
                 staged = stage_remote_output(output_type, output_key, scratch, args)
             load_tok = load_vlm_processor if config.is_vlm else _load_text_tokenizer_fast
             is_raw_text = getattr(config, "mode", None) == "text" and not config.is_vlm
-            text_columns = [config.text_field] if is_raw_text and config.text_field else None
+            is_raw_chat = getattr(config, "mode", None) == "chat" and not config.is_vlm
+            if is_raw_text and config.text_field:
+                projected_columns: list[str] | None = [config.text_field]
+            elif is_raw_chat and config.conversation_field:
+                projected_columns = [
+                    col
+                    for col in (config.conversation_field, config.tools_field, config.reasoning_effort_field)
+                    if col
+                ]
+            else:
+                projected_columns = None
             # Raw-text bakes operate on acyclic C99/Arrow buffers; pause cyclic GC so large pre-existing Gen-2
             # graphs (e.g. MistralCommonBackend) do not trigger stop-the-world sweeps during load or tokenization.
             with pause_cyclic_gc() if is_raw_text else contextlib.nullcontext():
                 # Overlap tokenizer loading and Parquet/disk decoding while pre-warmed C99 builds finish.
                 with ThreadPoolExecutor(max_workers=2) as pool:
                     tok_future = pool.submit(load_tok, config)
-                    ds_future = pool.submit(_load_input_dataset_projected, args, text_columns)
+                    ds_future = pool.submit(_load_input_dataset_projected, args, projected_columns)
                     tokenizer_or_processor = tok_future.result()
                     dataset = ds_future.result()
                 for fut in warm_futures:

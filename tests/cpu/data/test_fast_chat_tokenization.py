@@ -11,6 +11,7 @@ from datasets import Dataset, Features, Sequence, Value
 from tokenizers import AddedToken, Regex, Tokenizer, decoders, models, normalizers, pre_tokenizers, processors
 from transformers import PreTrainedTokenizerFast
 
+from halo.data.chat_render import probe_tokenizer_specials
 from halo.data.completion_spans import (
     PACKED_SPAN_POLICY,
     PADDED_SPAN_POLICY,
@@ -250,6 +251,7 @@ def test_fast_chat_tools_field_empty_rows_and_worker_exception_preservation(monk
 
     # 3b. Verify unpadded_untruncated protects tokenize_chat_dataset_fast when backend padding/truncation is enabled.
     btok_p = _build_chat_fast_tokenizer(adds_leading_bos=False)
+    probe_tokenizer_specials(btok_p)  # populate cache before enabling padding/truncation
     btok_p.backend_tokenizer.enable_padding(pad_id=btok_p.pad_token_id, length=64)
     btok_p.backend_tokenizer.enable_truncation(max_length=4)
     try:

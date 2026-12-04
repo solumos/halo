@@ -34,10 +34,12 @@ _SCALAR_TYPES = (str, int, float, bool, type(None))
 # Per-call state a fast tokenizer's serialized backend carries (any call with ``truncation=``/``padding=``
 # rewrites it): hashed, it would key on the last call and split the writer rank from its peers.
 _MUTABLE_BACKEND_STATE_KEYS = ("padding", "truncation")
+_MAX_TOKENIZER_SIG_CACHE = 64
 
 _unfingerprintable_warned: set[tuple[str, str]] = set()
 
 _content_sig_failed_warned: set[str] = set()
+_backend_sig_cache: dict[bytes, str] = {}
 
 
 def _code_names(code: types.CodeType) -> list[str]:
@@ -85,10 +87,19 @@ def _tokenizer_content_sig(val: Any) -> str | None:
     try:
         backend = getattr(val, "backend_tokenizer", None)
         if backend is not None:
-            state = json.loads(backend.to_str())
+            raw_bytes = backend.to_str().encode()
+            raw_key = hashlib.md5(raw_bytes).digest()
+            cached = _backend_sig_cache.get(raw_key)
+            if cached is not None:
+                return cached
+            state = json.loads(raw_bytes)
             for key in _MUTABLE_BACKEND_STATE_KEYS:
                 state.pop(key, None)
-            return hashlib.md5(json.dumps(state, sort_keys=True).encode()).hexdigest()[:16]
+            digest = hashlib.md5(json.dumps(state, sort_keys=True).encode()).hexdigest()[:16]
+            if len(_backend_sig_cache) >= _MAX_TOKENIZER_SIG_CACHE:
+                _backend_sig_cache.clear()
+            _backend_sig_cache[raw_key] = digest
+            return digest
         get_vocab = getattr(val, "get_vocab", None)
         if callable(get_vocab):
             return hashlib.md5(json.dumps(sorted(get_vocab().items())).encode()).hexdigest()[:16]
