@@ -13,9 +13,9 @@ from torch.autograd.function import once_differentiable
 
 from halo.kernels.fp32_matmul import bmm_fp32, to_autocast_dtype, wide_dtype
 
-# 64M fp32 scores (256 MiB) per tile bounds backward transient memory under ~768 MiB on 80 GB GPUs while keeping every
-# batched GEMM compute-bound across Hopper and Blackwell.
-TILE_SCORE_ELEMENTS = 1 << 26
+# 128M fp32 scores (512 MiB transient, freed per tile) halves tile count and K/V re-reads at 16k-32k while keeping
+# every batched GEMM compute-bound across Hopper and Blackwell.
+TILE_SCORE_ELEMENTS = 1 << 27
 _MIN_TILE_Q = 128
 _MAX_TILE_Q = 1024
 _FWD_BLOCK_K = 1024

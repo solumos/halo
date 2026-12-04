@@ -1,4 +1,4 @@
-"""CPU tests for :mod:`halo.kernels.gemma4_router` guards and :func:`apply_gemma4_patches` router fallback."""
+"""CPU tests for :func:`apply_gemma4_patches` router patch and env-flag guard."""
 
 from __future__ import annotations
 
@@ -6,19 +6,15 @@ import pytest
 import torch
 from transformers.models.gemma4 import modeling_gemma4
 
-from halo.kernels.gemma4_router import fused_gemma4_router_enabled, supports_fused_gemma4_router
-from halo.models.families.gemma4 import UPSTREAM_ROUTER_FORWARD, apply_gemma4_patches
+from halo.models.families.gemma4 import UPSTREAM_ROUTER_FORWARD, apply_gemma4_patches, fused_gemma4_router_enabled
 
 
 @pytest.mark.cpu
-def test_supports_fused_gemma4_router_guards(monkeypatch):
-    scores = torch.randn(4, 128)
-    scale = torch.ones(128)
-    assert not supports_fused_gemma4_router(scores, scale, 8), "CPU tensors must not enter the CUDA Triton path"
-
+def test_fused_gemma4_router_env_toggle(monkeypatch):
+    monkeypatch.delenv("HALO_FUSED_GEMMA4_ROUTER", raising=False)
+    assert fused_gemma4_router_enabled()
     monkeypatch.setenv("HALO_FUSED_GEMMA4_ROUTER", "0")
     assert not fused_gemma4_router_enabled()
-    assert not supports_fused_gemma4_router(scores, scale, 8)
 
 
 @pytest.mark.cpu
