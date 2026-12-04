@@ -315,7 +315,13 @@ def _bench_for_tokens(tokens: int, calls: int, modules: dict[str, nn.Module], dt
         (q_raw, g_raw, *o_params),
         calls,
     )
-    _report("o_norm+gate+o_proj_lora [T,8192]", (e6[0] + e_o[0], e6[1]), f_og_o, 62)
+    e_og_o = {
+        "fwd_ms": e6["fwd_ms"] + e_o["fwd_ms"],
+        "bwd_ms": e6["bwd_ms"] + e_o["bwd_ms"],
+        "graph_mib": max(e6["graph_mib"], e_o["graph_mib"]),
+        "peak_mib": max(e6["peak_mib"], e_o["peak_mib"]),
+    }
+    _report("o_norm+gate+o_proj_lora [T,8192]", e_og_o, f_og_o, 62)
 
     w_router = modules["router_w"]
     w_cat3 = modules["router_w_cat3"]
