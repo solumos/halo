@@ -750,6 +750,9 @@ def _check_split3_router_and_replay():
     )
     ep_cfg.finalize_expert_assignment(16)
     base_layer = EPMuseSparkMoELayer(orig, ep_cfg).cuda().train()
+    with torch.no_grad():
+        for p in base_layer.parameters():
+            p.normal_(std=0.05)
     base_layer.gate.weight.requires_grad_(False)
     base_layer.gate_up_proj.requires_grad_(False)
     base_layer.down_proj.requires_grad_(False)
