@@ -294,7 +294,7 @@ def _adam_fp32_kernel(
     """Fused AdamW step for a group of fp32 params (``fp32_router``, ``fp32_experts``, ``fp32_non_ep_params``),
     matching PyTorch's eager CUDA AdamW rounding (``sqrt_rn``, ``div_rn``, FMA order) and non-finite step skip.
     ``num_tensors`` is unspecialized, so how many tensors a launch steps selects no variant."""
-    if HAS_SKIP:
+    if HAS_SKIP:  # noqa: SIM102
         if tl.load(skip_ptr):
             return
     tensor, n_elements, first_block, end_block = _program_blocks(

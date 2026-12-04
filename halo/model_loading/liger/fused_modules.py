@@ -10,6 +10,7 @@ from types import MethodType, ModuleType
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from fla.modules import FusedRMSNormGated
 from liger_kernel.transformers import LigerRMSNorm
 from liger_kernel.transformers import rms_norm as liger_rms_norm_mod
@@ -35,6 +36,7 @@ _WRAPPER_HEAD_CLASS_NAMES = frozenset(class_name for _, class_name in WRAPPER_CA
 
 # The resolved fused activation-and-multiply, latched per module at construction.
 _GLU_MUL_ATTR = "_halo_glu_mul"
+_MIN_FUSED_GATE_UP_TOKENS = 4096
 
 # Liger's two spellings of the gated-MLP flag; a non-delegating spec offers the first, a delegating one
 # whichever upstream declares. The kernel follows the module's own activation, not the spelling.
@@ -229,9 +231,41 @@ def _glu_flag_on(flags: dict) -> bool:
     return any(flags.get(name) for name in GLU_FLAGS)
 
 
+def _can_fuse_gate_up(module: nn.Module, x: torch.Tensor) -> bool:
+    """True when ``gate_proj`` and ``up_proj`` can run as one packed GEMM fed directly into ``GluCombine.packed``."""
+    if not x.is_cuda or x.shape[-1] == 0 or (x.numel() // x.shape[-1]) < _MIN_FUSED_GATE_UP_TOKENS:
+        return False
+    gate = getattr(module, "gate_proj", None)
+    up = getattr(module, "up_proj", None)
+    return (
+        type(gate) is nn.Linear
+        and type(up) is nn.Linear
+        and gate.bias is None
+        and up.bias is None
+        and not (
+            gate._forward_hooks
+            or gate._forward_pre_hooks
+            or gate._backward_hooks
+            or gate._backward_pre_hooks
+            or up._forward_hooks
+            or up._forward_pre_hooks
+            or up._backward_hooks
+            or up._backward_pre_hooks
+        )
+        and gate.weight.shape == up.weight.shape
+        and gate.weight.dtype == up.weight.dtype
+        and not hasattr(gate.weight, "_local_tensor")
+        and not hasattr(up.weight, "_local_tensor")
+    )
+
+
 def _fused_glu_forward(self, x: torch.Tensor) -> torch.Tensor:
     """`down(act(gate(x)) * up(x))` with the activation and multiply in one kernel."""
-    return self.down_proj(getattr(self, _GLU_MUL_ATTR)(self.gate_proj(x), self.up_proj(x)))
+    glu = getattr(self, _GLU_MUL_ATTR)
+    if _can_fuse_gate_up(self, x) and hasattr(glu, "packed"):
+        w_gate_up = torch.cat((self.gate_proj.weight, self.up_proj.weight), dim=0)
+        return self.down_proj(glu.packed(F.linear(x, w_gate_up)))
+    return self.down_proj(glu(self.gate_proj(x), self.up_proj(x)))
 
 
 def _fused_glu_mlp_class(original: type) -> type:

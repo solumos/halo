@@ -8,6 +8,7 @@ import functools
 import logging
 
 import torch
+import torch.nn.functional as F
 import transformers.models.mistral4.modeling_mistral4 as mistral4_modeling
 from torch import nn
 from transformers import modeling_flash_attention_utils as flash_utils
@@ -31,6 +32,7 @@ from halo.runtime.ranks import is_global_main_process
 logger = logging.getLogger(__name__)
 
 _SUPPORTED_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
+_MIN_FUSED_QKV_A_TOKENS = 2048
 _DIRECT_FLASH_IMPLS = frozenset({"flash_attention_4", "flash_attention_3", "flash_attention_2"})
 _INERT_DIRECT_FLASH_KWARGS = frozenset({"use_cache", "cache_position", "output_attentions"})
 _SINGLE_DOC_VARLEN_KWARGS = frozenset({"cu_seq_lens_q", "cu_seq_lens_k", "max_length_q", "max_length_k"})
@@ -105,6 +107,28 @@ def _has_no_hooks(module: nn.Module) -> bool:
         or module._forward_pre_hooks
         or module._backward_hooks
         or module._backward_pre_hooks
+    )
+
+
+def _can_fuse_qkv_a(module: nn.Module, batch_size: int, seq_length: int) -> bool:
+    """True when ``q_a_proj`` and ``kv_a_proj_with_mqa`` can share one input GEMM (saves 1 fwd + 1 bwd read of
+    ``hidden_states`` and the ``dx`` add at ``T >= 2048``)."""
+    if batch_size * seq_length < _MIN_FUSED_QKV_A_TOKENS:
+        return False
+    q_a = module.q_a_proj
+    kv_a = module.kv_a_proj_with_mqa
+    return (
+        type(q_a) is nn.Linear
+        and type(kv_a) is nn.Linear
+        and q_a.bias is None
+        and kv_a.bias is None
+        and _has_no_hooks(q_a)
+        and _has_no_hooks(kv_a)
+        and q_a.weight.dtype == kv_a.weight.dtype
+        and q_a.weight.shape[0] == module.q_lora_rank
+        and kv_a.weight.shape[0] == module.kv_lora_rank + module.qk_rope_head_dim
+        and not hasattr(q_a.weight, "_local_tensor")
+        and not hasattr(kv_a.weight, "_local_tensor")
     )
 
 
@@ -219,13 +243,22 @@ def _build_forward(original):
         if self.q_lora_rank is None:
             q_proj_mod = self.q_proj
             q_states = q_proj_mod(hidden_states)
+            compressed_kv = self.kv_a_proj_with_mqa(hidden_states)
+            kv_pass, k_rot = torch.split(compressed_kv, [self.kv_lora_rank, self.qk_rope_head_dim], dim=-1)
+        elif _can_fuse_qkv_a(self, batch_size, seq_length):
+            q_proj_mod = self.q_b_proj
+            w_qkv_a = torch.cat((self.q_a_proj.weight, self.kv_a_proj_with_mqa.weight), dim=0)
+            qkv_a = F.linear(hidden_states, w_qkv_a)
+            q_a, kv_pass, k_rot = torch.split(
+                qkv_a, [self.q_lora_rank, self.kv_lora_rank, self.qk_rope_head_dim], dim=-1
+            )
+            q_states = q_proj_mod(self.q_a_layernorm(q_a))
         else:
             q_proj_mod = self.q_b_proj
             q_states = q_proj_mod(self.q_a_layernorm(self.q_a_proj(hidden_states)))
+            compressed_kv = self.kv_a_proj_with_mqa(hidden_states)
+            kv_pass, k_rot = torch.split(compressed_kv, [self.kv_lora_rank, self.qk_rope_head_dim], dim=-1)
         q_states = q_states.view(batch_size, seq_length, -1, self.qk_head_dim)
-
-        compressed_kv = self.kv_a_proj_with_mqa(hidden_states)
-        kv_pass, k_rot = torch.split(compressed_kv, [self.kv_lora_rank, self.qk_rope_head_dim], dim=-1)
         kv_b = self.kv_b_proj(self.kv_a_layernorm(kv_pass)).view(
             batch_size, seq_length, -1, self.qk_nope_head_dim + self.v_head_dim
         )

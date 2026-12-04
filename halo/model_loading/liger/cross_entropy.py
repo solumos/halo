@@ -384,7 +384,7 @@ def _softcap_scale_ce_kernel(
     row_ptr = X_ptr + row * X_stride
     x_dtype = X_ptr.dtype.element_ty
     y = tl.load(Y_ptr + row * Y_stride).to(tl.int64)
-    if not NO_IGNORE:
+    if not NO_IGNORE:  # noqa: SIM102
         if y == ignore_index:
             tl.store(loss_ptr + row * loss_stride, 0.0)
             if RETURN_TOKEN_ACCURACY:
