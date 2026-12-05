@@ -905,7 +905,7 @@ def _attention_forward(
         and not kwargs.get("output_attentions", False)
         and attention_interface is flash_attention.flash_attention_forward
     ):
-        is_causal = kwargs.get("is_causal", None)
+        is_causal = kwargs.get("is_causal")
         is_causal = is_causal if is_causal is not None else self.is_causal
         flash_kwargs = (
             {k: v for k, v in kwargs.items() if k not in _FLASH_EXPLICIT_KEYS}
