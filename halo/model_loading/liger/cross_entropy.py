@@ -282,7 +282,7 @@ def _scale_flat_or_2d(tensor: torch.Tensor, scale: torch.Tensor) -> None:
             (triton.cdiv(n_elements, elems_per_cta),),
             (_scale_flat_kernel, dev_idx, tensor.dtype, scale.dtype, elems_per_cta, block_size, n_warps),
             dev_idx,
-            (tensor.data_ptr() | scale.data_ptr()) & 15,
+            ((tensor.data_ptr() | scale.data_ptr()) & 15) | (n_elements >> 31),
             (tensor, scale, n_elements),
             {"ELEMS_PER_CTA": elems_per_cta, "BLOCK_SIZE": block_size, "num_warps": n_warps},
         )
@@ -736,7 +736,7 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
         has_logit_scale = logit_scale != 1.0
         no_ignore = compacted or all_valid
         even_cols = (vocab_size % block_size) == 0
-        sm_major = _cuda_major(device_idx)
+        sm_major = _cuda_major(device_idx) if device.type == "cuda" else 0
 
         for start_idx in range(0, work_rows, chunk_size):
             end_idx = min(start_idx + chunk_size, work_rows)

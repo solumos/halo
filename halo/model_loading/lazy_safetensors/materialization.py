@@ -314,7 +314,10 @@ class SafetensorsWeightLoader:
             if self._use_pinned_h2d and live:
                 self._h2d = _PinnedH2DTransfer(self._device)
             expert_sharded = 0
-            local_world = max(1, int(os.environ.get("LOCAL_WORLD_SIZE", "1")))
+            try:
+                local_world = max(1, int(os.environ.get("LOCAL_WORLD_SIZE") or "1"))
+            except ValueError:
+                local_world = 1
             cpu_workers = min(_MAX_LOAD_WORKERS, max(1, available_cpu_count() // local_world), len(live))
             if torch.device(self._device).type == "cpu" and cpu_workers > 1:
                 ordered: list[WeightPlan] = []

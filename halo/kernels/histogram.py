@@ -205,7 +205,7 @@ def _triton_histogram_into(
             grid,
             (_privatized_histogram_kernel, dev_idx, flat.dtype, out.dtype, size, num_bins),
             dev_idx,
-            (flat.data_ptr() | out.data_ptr()) & 15,
+            ((flat.data_ptr() | out.data_ptr()) & 15) | (n_elements >> 31),
             (flat, out, n_elements, size),
             {"BLOCK_N": _PRIVATIZED_BLOCK_N, "NUM_BINS": num_bins, "OUT_DTYPE": tl_dtype},
         )
