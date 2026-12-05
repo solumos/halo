@@ -625,5 +625,27 @@ def test_flce_all_ignored_backward_zero_and_nonfinite_scale(monkeypatch):
                 assert torch.isnan(g).all()
 
 
+def test_flce_chunk_size_strictly_obeys_low_vram_budgets():
+    """Tight-VRAM FLCE tiers (<512 MiB) never allow large-T ``base`` to exceed the byte cap."""
+    vocab, hidden, elem = 200064, 4608, 2
+    for n_rows in (64, 21300, 32768, 42600, 65536):
+        for budget in (cross_entropy._FLCE_LOW_VRAM_BUDGET_BYTES, cross_entropy._FLCE_TIGHT_VRAM_BUDGET_BYTES):
+            chunk = cross_entropy._flce_chunk_size(n_rows, hidden, vocab, elem, budget_bytes=budget)
+            assert chunk > 0
+            assert chunk * vocab * elem <= budget, f"n_rows={n_rows} budget={budget} chunk={chunk} exceeded cap"
+    # Huge-vocab edge case where budget_rows < 128 must still stay strictly within budget.
+    huge_chunk = cross_entropy._flce_chunk_size(
+        4096, hidden, 1_000_000, elem, budget_bytes=cross_entropy._FLCE_TIGHT_VRAM_BUDGET_BYTES
+    )
+    assert 0 < huge_chunk * 1_000_000 * elem <= cross_entropy._FLCE_TIGHT_VRAM_BUDGET_BYTES
+    # Plentiful-VRAM 1 GiB / 2 GiB frozen-head tiers stay fast (2048+ rows at 8k).
+    assert (
+        cross_entropy._flce_chunk_size(
+            8192, hidden, vocab, elem, budget_bytes=cross_entropy._FLCE_FROZEN_HEAD_LOGITS_BUDGET_BYTES
+        )
+        >= 2048
+    )
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

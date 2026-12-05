@@ -706,7 +706,7 @@ def test_recompute_cache_headroom_scales_for_first_vs_final_projection(monkeypat
         monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _d: (5 * gib, 141 * gib))
         assert frozen_bank._has_recompute_cache_headroom(weight, act_bytes=gib)
 
-        # Final projection (1 entry already cached) reserves max(512 MiB, 4 * act_bytes) for unpermute backward.
+        # Final projection (1 entry already cached) reserves max(512 MiB, 6 * act_bytes) for unpermute backward.
         dummy = torch.empty(1)
         with frozen_bank._recompute_cache_lock:
             frozen_bank._recompute_cache[(1, 2, 3, "nvfp4", (1,))] = (weakref.ref(dummy), dummy)
@@ -714,9 +714,9 @@ def test_recompute_cache_headroom_scales_for_first_vs_final_projection(monkeypat
         assert not frozen_bank._has_recompute_cache_headroom(weight, act_bytes=0)
         monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _d: (512 * mib, 141 * gib))
         assert frozen_bank._has_recompute_cache_headroom(weight, act_bytes=0)
-        monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _d: (4 * gib - 1, 141 * gib))
+        monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _d: (6 * gib - 1, 141 * gib))
         assert not frozen_bank._has_recompute_cache_headroom(weight, act_bytes=gib)
-        monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _d: (4 * gib, 141 * gib))
+        monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _d: (6 * gib, 141 * gib))
         assert frozen_bank._has_recompute_cache_headroom(weight, act_bytes=gib)
     finally:
         with frozen_bank._recompute_cache_lock:
@@ -979,7 +979,7 @@ def test_symmetric_headroom_fast_path_and_cached_env_flag(monkeypatch):
 
 def test_recompute_fwd_depth_clears_phantom_sibling_reserve(monkeypatch):
     """When ``gate_up_proj`` hits persistent cache (leaving ``_recompute_cache`` empty), ``down_proj`` still sees
-    ``fwd_depth == 1`` and checks ``max(512 MiB, 4 * act_bytes)`` instead of reserving a phantom 1.9 GiB sibling."""
+    ``fwd_depth == 1`` and checks ``max(512 MiB, 6 * act_bytes)`` instead of reserving a phantom 1.9 GiB sibling."""
     clear_persistent_bank_cache()
     gib = 1 << 30
     mib = 1 << 20
@@ -1034,6 +1034,144 @@ def test_b300_small_act_persistent_headroom_capped_at_3gib(monkeypatch):
         _, headroom = frozen_bank._resolve_persistent_budget(dev)
         assert headroom == 3 * gib
     finally:
+        clear_persistent_bank_cache()
+
+
+def test_high_token_oom_guards_recompute_persistent_and_dual_prefetch(monkeypatch):
+    """High-token (16k/32k/64k) OOM guards: ``down_proj`` reserves ``6 * act_bytes``, persistent cache scales slack
+    and eviction floor with ``act_bytes``, and dual-bank prefetch enforces ``dual_extra_headroom_bytes``."""
+    clear_persistent_bank_cache()
+    gib = 1 << 30
+    mib = 1 << 20
+    dev = torch.device("cuda:0")
+    try:
+        # 1. Final projection (down_proj) recompute headroom requires 6 * act_bytes (not 4 * act_bytes).
+        class _FakeDownWeight:
+            device = dev
+            ndim = 3
+            shape = (96, 2304, 4608)
+            nbytes = 2 * gib
+
+        w_down = _FakeDownWeight()
+        monkeypatch.setattr(frozen_bank, "_current_graph_task_id", lambda: 901)
+        with frozen_bank._recompute_cache_lock:
+            frozen_bank._recompute_callbacks_queued.add(901)
+        frozen_bank._note_recompute_fwd_proj(dev)
+        monkeypatch.setattr(torch.cuda, "memory_reserved", lambda _d: 135 * gib)
+        monkeypatch.setattr(torch.cuda, "memory_allocated", lambda _d: 135 * gib)
+        monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _d: (5 * gib, 140 * gib))
+        assert not frozen_bank._has_recompute_cache_headroom(w_down, act_bytes=1 * gib)
+        monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _d: (6 * gib + 64 * mib, 141 * gib))
+        assert frozen_bank._has_recompute_cache_headroom(w_down, act_bytes=1 * gib)
+
+        # 2. Persistent cache slack scales above 4 GiB at large max_act and eviction raises floor to 3 * act_bytes.
+        clear_persistent_bank_cache()
+        frozen_bank._persistent_device_peak_allocated[0] = 200 * gib
+        frozen_bank._persistent_device_max_act_bytes[0] = 4 * gib
+        monkeypatch.setattr(torch.cuda, "memory_allocated", lambda _d: 200 * gib)
+        monkeypatch.setattr(torch.cuda, "memory_reserved", lambda _d: 200 * gib)
+        monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _d: (68 * gib, 268 * gib))
+        budget, headroom = frozen_bank._resolve_persistent_budget(dev)
+        # slack = min(max(4 GiB, 2.5 * 4 GiB = 10 GiB), 3 * 4 GiB) = 10 GiB;
+        # headroom = 6 GiB -> budget = 268 - 210 - 6 = 52 GiB.
+        assert headroom == 6 * gib
+        assert budget == 52 * gib
+
+        dummy_t = torch.zeros(1)
+        key = (0, 11, 12, 0, "mxfp8", (96, 4608, 2304), torch.bfloat16)
+        frozen_bank._persistent_cache[key] = frozen_bank._PersistentEntry(
+            data_id=id(dummy_t),
+            data_ref=weakref.ref(dummy_t),
+            scales_ref=weakref.ref(dummy_t),
+            global_ref=None,
+            data_ver=0,
+            scales_ver=0,
+            global_ver=0,
+            weight=dummy_t,
+            nbytes=2 * gib,
+            device_index=0,
+            finalizer=weakref.finalize(dummy_t, lambda: None),
+        )
+        frozen_bank._persistent_cache_bytes[0] = 2 * gib
+        frozen_bank._persistent_allowed_keys[0] = {key}
+        monkeypatch.setattr(torch.cuda, "memory_allocated", lambda _d: 261 * gib)
+        monkeypatch.setattr(torch.cuda, "memory_reserved", lambda _d: 261 * gib)
+        monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _d: (7 * gib, 268 * gib))
+        monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+        # With act_bytes=4 GiB, eff_headroom = max(6, 12) = 12 GiB -> live_free 7 GiB < 0.75 * 12 GiB -> must evict!
+        frozen_bank._observe_and_evict_persistent(dev, act_bytes=4 * gib)
+        assert not frozen_bank._persistent_cache
+
+        # 3. Dual-bank prefetch respects dual_extra_headroom_bytes and falls back to single bank + retry_banks.
+        class _FakeCudaBuf:
+            def __init__(self, ptr: int, shape: tuple[int, ...]):
+                self.device = dev
+                self._ptr = ptr
+                self.shape = shape
+
+            def data_ptr(self):
+                return self._ptr
+
+        def _fake_bank(ptr: int, out_f: int, in_f: int):
+            b = FrozenExpertBank.__new__(FrozenExpertBank)
+            object.__setattr__(b, "quant_format", "nvfp4")
+            object.__setattr__(b, "data", _FakeCudaBuf(ptr, (96, out_f, in_f // 2)))
+            object.__setattr__(b, "scales", _FakeCudaBuf(ptr + 1, (96, out_f, in_f // 16)))
+            object.__setattr__(b, "global_scale", _FakeCudaBuf(ptr + 2, (96,)))
+            return b
+
+        b0 = _fake_bank(100, 4608, 4608)
+        b1 = _fake_bank(200, 4608, 2304)
+        launched_calls = []
+        monkeypatch.setattr(frozen_bank, "_uses_frozen_bank_prefetch", lambda: True)
+        monkeypatch.setattr(frozen_bank, "_can_prefetch_bank", lambda *_a: True)
+        monkeypatch.setattr(frozen_bank, "_lookup_persistent_weight", lambda *_a, **_kw: None)
+        monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+        monkeypatch.setattr(frozen_bank, "clear_prefetched_frozen_bank", lambda *_a: None)
+        monkeypatch.setattr(
+            frozen_bank,
+            "_launch_prefetch_banks",
+            lambda _d, items, _dt, **_kw: launched_calls.append([b for _, b in items]),
+        )
+        # Require extra=1 GiB, dual_extra=3 GiB: 7 GiB fits b0 (3.8+1 GiB) but not b0+b1+dual_extra (9.7 GiB).
+        monkeypatch.setattr(
+            frozen_bank,
+            "_has_prefetch_headroom",
+            lambda _d, out_b, extra_b: (out_b + extra_b) <= 7 * gib,
+        )
+        count, retry = frozen_bank.try_prefetch_frozen_banks(
+            (b0, b1), torch.bfloat16, n_tokens=256, extra_headroom_bytes=1 * gib, dual_extra_headroom_bytes=3 * gib
+        )
+        assert count == 1 and retry == (b1,) and launched_calls == [[b0]]
+
+        # Retry with clear_existing=False and b0 already pinned must still enforce dual_extra_headroom_bytes!
+        k0 = frozen_bank._persistent_cache_key(b0, torch.bfloat16)
+        with frozen_bank._prefetch_lock:
+            frozen_bank._prefetch_slots[0] = {k0: None}
+        try:
+            # b1 (1.9 GiB) + extra (1 GiB) + dual_extra (3 GiB) = 5.9 GiB > 5 GiB limit -> must reject.
+            monkeypatch.setattr(
+                frozen_bank,
+                "_has_prefetch_headroom",
+                lambda _d, out_b, extra_b: (out_b + extra_b) <= 5 * gib,
+            )
+            count_r, retry_r = frozen_bank.try_prefetch_frozen_banks(
+                (b1,),
+                torch.bfloat16,
+                n_tokens=256,
+                extra_headroom_bytes=1 * gib,
+                dual_extra_headroom_bytes=3 * gib,
+                clear_existing=False,
+            )
+            assert count_r == 0 and retry_r == (b1,)
+        finally:
+            with frozen_bank._prefetch_lock:
+                frozen_bank._prefetch_slots.clear()
+    finally:
+        with frozen_bank._recompute_cache_lock:
+            frozen_bank._recompute_callbacks_queued.discard(901)
+            frozen_bank._recompute_fwd_depth.clear()
+            frozen_bank._recompute_fwd_task_id.clear()
         clear_persistent_bank_cache()
 
 

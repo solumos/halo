@@ -41,6 +41,7 @@ from halo.kernels.lowp.frozen_bank import evict_persistent_for_headroom
 from halo.kernels.triton_launch import launch_triton_kernel, try_direct_launch
 from halo.models.attention.backend_setup import ensure_flash_mask_memo, resolve_flash_mask_check
 from halo.models.attention.inkling2_relative_flex import scoped_mask_probe, scoped_text_only_input_ids
+from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.head_transform import HeadTransform, resolve_head_transform, resolve_head_transform_spec
 from halo.models.introspection.config_access import get_config_field
 from halo.models.introspection.unwrapping import base_transformers_model
@@ -687,12 +688,14 @@ def _flce_chunk_size(
     base = triton.next_power_of_2(triton.cdiv(n_rows, inc_factor))
     budget_rows = max(1, budget_bytes // max(1, vocab * elem_size))
     aligned_budget = (budget_rows // 128) * 128 if budget_rows >= 128 else budget_rows
-    max_chunk = max(base, aligned_budget)
+    # Under tight-VRAM tiers (<512 MiB), enforce the byte cap strictly so large-T base does not trigger OOM.
+    max_chunk = aligned_budget if budget_bytes < _FLCE_LOGITS_BUDGET_BYTES else max(base, aligned_budget)
     if max_chunk >= n_rows:
         return n_rows
     n_chunks = triton.cdiv(n_rows, max_chunk)
     balanced = triton.cdiv(n_rows, n_chunks)
-    return min(n_rows, triton.cdiv(balanced, 128) * 128 if balanced >= 128 else balanced)
+    rounded = triton.cdiv(balanced, 128) * 128 if balanced >= 128 else balanced
+    return min(n_rows, max_chunk, rounded) if budget_bytes < _FLCE_LOGITS_BUDGET_BYTES else min(n_rows, rounded)
 
 
 class _SyncFreeLigerCrossEntropy(torch.autograd.Function):
@@ -2006,17 +2009,18 @@ def install_upstream_lce_pre_forward_hoist(module_or_model) -> None:
     """Install the pre-forward active-row and flash-mask hoist on upstream Liger ``lce_forward`` hooks on a modeling
     module or live model. Idempotent."""
     if isinstance(module_or_model, nn.Module):
-        bound_fwd = module_or_model.forward
+        model = module_or_model
+        bound_fwd = model.forward
         func = getattr(bound_fwd, "__func__", bound_fwd)
         if getattr(func, "__module__", "").startswith("liger_kernel.") and not getattr(
             func, _UPSTREAM_LCE_HOIST_ATTR, False
         ):
             wrapped = _wrap_upstream_lce_forward(func)
             if wrapped is not func:
-                if "forward" in module_or_model.__dict__:
-                    module_or_model.forward = MethodType(wrapped, module_or_model)
+                if "forward" in model.__dict__:
+                    model.forward = MethodType(wrapped, model)
                 else:
-                    type(module_or_model).forward = wrapped
+                    patch_layer_forward(type(model), wrapped)
         return
     for attr_val in vars(module_or_model).values():
         if not isinstance(attr_val, type) or not issubclass(attr_val, nn.Module):
@@ -2025,7 +2029,7 @@ def install_upstream_lce_pre_forward_hoist(module_or_model) -> None:
         if callable(fwd) and getattr(fwd, "__module__", "").startswith("liger_kernel."):
             wrapped = _wrap_upstream_lce_forward(fwd)
             if wrapped is not fwd:
-                attr_val.forward = wrapped
+                patch_layer_forward(attr_val, wrapped)
 
 
 def _resolve_fused_scoring(model: nn.Module, skip_logits: bool | None, has_labels: bool) -> tuple[bool, HeadTransform]:

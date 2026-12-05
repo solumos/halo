@@ -234,8 +234,10 @@ def _l2_clip_bwd_kernel(
 ):
     head = tl.program_id(0).to(tl.int64)
     tok_block = tl.program_id(1).to(tl.int64)
-    tok_off = tok_block * BLOCK_R + tl.arange(0, BLOCK_R)
+    tok0 = tok_block * BLOCK_R
+    tok_off = tok0 + tl.arange(0, BLOCK_R)
     cols = tl.arange(0, BLOCK_D)
+    full_tile = EVEN_D and (tok0 + BLOCK_R <= n_tokens)
     tok_mask = tok_off < n_tokens
     col_mask = cols < dim
     mask = tok_mask[:, None] if EVEN_D else (tok_mask[:, None] & col_mask[None, :])
@@ -251,15 +253,24 @@ def _l2_clip_bwd_kernel(
         dy_row = (b * num_heads + head) * seq_len + t
     else:
         dy_row = row_idx
-    if EVICT_STREAMING:
-        dy = tl.load(
-            dy_ptr + dy_row[:, None] * dim + cols[None, :], mask=mask, other=0.0, eviction_policy="evict_first"
-        ).to(tl.float32)
+    if full_tile:
+        if EVICT_STREAMING:
+            dy = tl.load(dy_ptr + dy_row[:, None] * dim + cols[None, :], eviction_policy="evict_first").to(tl.float32)
+        else:
+            dy = tl.load(dy_ptr + dy_row[:, None] * dim + cols[None, :]).to(tl.float32)
     else:
-        dy = tl.load(dy_ptr + dy_row[:, None] * dim + cols[None, :], mask=mask, other=0.0).to(tl.float32)
+        if EVICT_STREAMING:
+            dy = tl.load(
+                dy_ptr + dy_row[:, None] * dim + cols[None, :], mask=mask, other=0.0, eviction_policy="evict_first"
+            ).to(tl.float32)
+        else:
+            dy = tl.load(dy_ptr + dy_row[:, None] * dim + cols[None, :], mask=mask, other=0.0).to(tl.float32)
 
     if HAS_LOG_SCALE:
-        pos = tl.load(pos_ptr + b * pos_batch_stride + t * pos_seq_stride, mask=tok_mask, other=0).to(tl.float32)
+        if full_tile:
+            pos = tl.load(pos_ptr + b * pos_batch_stride + t * pos_seq_stride).to(tl.float32)
+        else:
+            pos = tl.load(pos_ptr + b * pos_batch_stride + t * pos_seq_stride, mask=tok_mask, other=0).to(tl.float32)
         inv_n_floor = 1.0 / n_floor
         ratio = tl.maximum((pos + 1.0) * inv_n_floor, 1.0)
         tau = 1.0 + (alpha * _LN2) * tl.log2(ratio)
@@ -273,16 +284,29 @@ def _l2_clip_bwd_kernel(
     if FROM_OUT:
         # When scale is frozen (LoRA), backward reads saved (out, norm) instead of pre-norm x: tau cancels in
         # dot = sum((dy * tau) * (y_out / tau)) = sum(dy * y_out), avoiding 128 vector divisions per row.
-        norm = tl.load(norm_ptr + head * n_tokens + tok_off, mask=tok_mask, other=0.0, eviction_policy="evict_first")
-        if EVICT_STREAMING:
-            y_out = tl.load(
-                x_or_out_ptr + dy_row[:, None] * dim + cols[None, :],
-                mask=mask,
-                other=0.0,
-                eviction_policy="evict_first",
-            ).to(tl.float32)
+        if full_tile:
+            norm = tl.load(norm_ptr + head * n_tokens + tok_off, eviction_policy="evict_first")
+            if EVICT_STREAMING:
+                y_out = tl.load(
+                    x_or_out_ptr + dy_row[:, None] * dim + cols[None, :], eviction_policy="evict_first"
+                ).to(tl.float32)
+            else:
+                y_out = tl.load(x_or_out_ptr + dy_row[:, None] * dim + cols[None, :]).to(tl.float32)
         else:
-            y_out = tl.load(x_or_out_ptr + dy_row[:, None] * dim + cols[None, :], mask=mask, other=0.0).to(tl.float32)
+            norm = tl.load(
+                norm_ptr + head * n_tokens + tok_off, mask=tok_mask, other=0.0, eviction_policy="evict_first"
+            )
+            if EVICT_STREAMING:
+                y_out = tl.load(
+                    x_or_out_ptr + dy_row[:, None] * dim + cols[None, :],
+                    mask=mask,
+                    other=0.0,
+                    eviction_policy="evict_first",
+                ).to(tl.float32)
+            else:
+                y_out = tl.load(x_or_out_ptr + dy_row[:, None] * dim + cols[None, :], mask=mask, other=0.0).to(
+                    tl.float32
+                )
         denom = norm + _L2_CLIP_EPS
         raw_c = threshold / denom
         clipped = raw_c < 1.0
@@ -297,15 +321,23 @@ def _l2_clip_bwd_kernel(
             proj = tl.where(clipped, (dot * inv_threshold) / safe_norm, 0.0)
             du = dy * c[:, None] - y_out * proj[:, None]
     else:
-        if EVICT_STREAMING:
-            x = tl.load(
-                x_or_out_ptr + row_idx[:, None] * dim + cols[None, :],
-                mask=mask,
-                other=0.0,
-                eviction_policy="evict_first",
-            ).to(tl.float32)
+        if full_tile:
+            if EVICT_STREAMING:
+                x = tl.load(x_or_out_ptr + row_idx[:, None] * dim + cols[None, :], eviction_policy="evict_first").to(
+                    tl.float32
+                )
+            else:
+                x = tl.load(x_or_out_ptr + row_idx[:, None] * dim + cols[None, :]).to(tl.float32)
         else:
-            x = tl.load(x_or_out_ptr + row_idx[:, None] * dim + cols[None, :], mask=mask, other=0.0).to(tl.float32)
+            if EVICT_STREAMING:
+                x = tl.load(
+                    x_or_out_ptr + row_idx[:, None] * dim + cols[None, :],
+                    mask=mask,
+                    other=0.0,
+                    eviction_policy="evict_first",
+                ).to(tl.float32)
+            else:
+                x = tl.load(x_or_out_ptr + row_idx[:, None] * dim + cols[None, :], mask=mask, other=0.0).to(tl.float32)
         u = x * s[None, :] if HAS_SCALE else x
         norm = tl.sqrt(tl.sum(u * u, axis=1))
         denom = norm + _L2_CLIP_EPS
@@ -321,18 +353,32 @@ def _l2_clip_bwd_kernel(
 
     if WRITE_X:
         dx = du * s[None, :] if HAS_SCALE else du
-        if EVICT_STREAMING:
-            tl.store(
-                dx_ptr + row_idx[:, None] * dim + cols[None, :],
-                dx.to(dx_ptr.dtype.element_ty),
-                mask=mask,
-                eviction_policy="evict_first",
-            )
+        if full_tile:
+            if EVICT_STREAMING:
+                tl.store(
+                    dx_ptr + row_idx[:, None] * dim + cols[None, :],
+                    dx.to(dx_ptr.dtype.element_ty),
+                    eviction_policy="evict_first",
+                )
+            else:
+                tl.store(dx_ptr + row_idx[:, None] * dim + cols[None, :], dx.to(dx_ptr.dtype.element_ty))
         else:
-            tl.store(dx_ptr + row_idx[:, None] * dim + cols[None, :], dx.to(dx_ptr.dtype.element_ty), mask=mask)
+            if EVICT_STREAMING:
+                tl.store(
+                    dx_ptr + row_idx[:, None] * dim + cols[None, :],
+                    dx.to(dx_ptr.dtype.element_ty),
+                    mask=mask,
+                    eviction_policy="evict_first",
+                )
+            else:
+                tl.store(dx_ptr + row_idx[:, None] * dim + cols[None, :], dx.to(dx_ptr.dtype.element_ty), mask=mask)
     if WRITE_SCALE and not FROM_OUT:
-        ds = tl.sum(tl.where(mask, du * x, 0.0), axis=0)
-        tl.store(ds_part_ptr + (tok_block * num_heads + head) * dim + cols, ds, mask=col_mask)
+        if full_tile:
+            ds = tl.sum(du * x, axis=0)
+            tl.store(ds_part_ptr + (tok_block * num_heads + head) * dim + cols, ds)
+        else:
+            ds = tl.sum(tl.where(mask, du * x, 0.0), axis=0)
+            tl.store(ds_part_ptr + (tok_block * num_heads + head) * dim + cols, ds, mask=col_mask)
 
 
 def _launch_unweighted_rms_norm_fwd(

@@ -7,7 +7,7 @@ import torch
 import triton
 import triton.language as tl
 
-from halo.kernels.triton_launch import launch_triton_kernel
+from halo.kernels.triton_launch import launch_triton_kernel, try_direct_launch
 
 _MAX_PRIVATIZED_BINS = 512
 _MIN_PRIVATIZED_BINS = 16
@@ -198,17 +198,21 @@ def _triton_histogram_into(
     tl_dtype = _triton_dtype(out.dtype)
     if weights is None and size <= _MAX_PRIVATIZED_BINS:
         num_bins = max(_MIN_PRIVATIZED_BINS, triton.next_power_of_2(size))
-        grid = (triton.cdiv(n_elements, _PRIVATIZED_BLOCK_N),)
+        gx = triton.cdiv(n_elements, _PRIVATIZED_BLOCK_N)
         dev_idx = (flat.device.index or 0) if flat.device.type == "cuda" else -1
-        launch_triton_kernel(
-            _privatized_histogram_kernel,
-            grid,
-            (_privatized_histogram_kernel, dev_idx, flat.dtype, out.dtype, size, num_bins),
-            dev_idx,
-            ((flat.data_ptr() | out.data_ptr()) & 15) | (n_elements >> 31),
-            (flat, out, n_elements, size),
-            {"BLOCK_N": _PRIVATIZED_BLOCK_N, "NUM_BINS": num_bins, "OUT_DTYPE": tl_dtype},
-        )
+        key = (_privatized_histogram_kernel, dev_idx, flat.dtype, out.dtype, size, num_bins)
+        align_or = ((flat.data_ptr() | out.data_ptr()) & 15) | (n_elements >> 31)
+        args = (flat, out, n_elements, size)
+        if not try_direct_launch(_privatized_histogram_kernel, gx, 1, 1, key, dev_idx, align_or, args):
+            launch_triton_kernel(
+                _privatized_histogram_kernel,
+                (gx,),
+                key,
+                dev_idx,
+                align_or,
+                args,
+                {"BLOCK_N": _PRIVATIZED_BLOCK_N, "NUM_BINS": num_bins, "OUT_DTYPE": tl_dtype},
+            )
         return out
     w_flat = flat if weights is None else (weights if weights.is_contiguous() else weights.contiguous())
     grid = (triton.cdiv(n_elements, _SCATTER_BLOCK_N),)

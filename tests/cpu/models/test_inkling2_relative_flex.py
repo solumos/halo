@@ -19,6 +19,7 @@ from torch.nn.attention.flex_attention import create_block_mask, create_mask, fl
 from triton.backends.compiler import GPUTarget
 from triton.compiler import ASTSource
 
+from halo.kernels import inkling2_attention as attention_kernel
 from halo.kernels.inkling2_attention import (
     _inkling2_attn_bwd_dkv_kernel,
     _inkling2_attn_bwd_dq_dbias_kernel,
@@ -1406,6 +1407,78 @@ def test_scoped_mask_probe_consume_aliasing_version_and_nesting():
         assert not kernel.has_active_mask_probe(m1)
         assert kernel.consume_mask_and_pos_probe(m1, p1) == (None, None)
         assert ev4.syncs == 0
+
+
+def test_should_factorize_relative_bias_vram_aware_and_override(monkeypatch):
+    """VRAM-aware bias budget materializes 8k (768 MiB) when >=6 GiB VRAM is free, factorizes when tight,
+    graph-capturing, or at 16k, and respects low ``_FACTORIZED_BIAS_BUDGET_BYTES`` overrides."""
+    gib = 1 << 30
+    dev = torch.device("cuda:0")
+    try:
+        attention_kernel._bias_usable_total.clear()
+        attention_kernel._bias_poll_count.clear()
+        monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+        monkeypatch.setattr(torch.cuda, "memory_allocated", lambda _d: 110 * gib)
+        monkeypatch.setattr(torch.cuda, "memory_reserved", lambda _d: 110 * gib)
+        monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _d: (20 * gib, 130 * gib))
+        # 8k (768 MiB <= 800 MiB) with 20 GiB free -> materialized (False); 16k (1536 MiB) -> factorized (True).
+        assert not should_factorize_relative_bias(1, 48, 8192, 1024, 2, device=dev)
+        assert should_factorize_relative_bias(1, 48, 16384, 1024, 2, device=dev)
+        # Cached allocator free >= 6 GiB succeeds without polling mem_get_info.
+        monkeypatch.setattr(torch.cuda, "memory_reserved", lambda _d: 118 * gib)
+        monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _d: (_ for _ in ()).throw(AssertionError("polled")))
+        assert not should_factorize_relative_bias(1, 48, 8192, 1024, 2, device=dev)
+        # Graph capture forces factorization even with ample VRAM.
+        monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+        assert should_factorize_relative_bias(1, 48, 8192, 1024, 2, device=dev)
+        monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+        monkeypatch.setattr(torch.cuda, "memory_reserved", lambda _d: 110 * gib)
+        # Tight VRAM (<6 GiB free) -> 8k falls back to factorized (True).
+        attention_kernel._bias_usable_total.clear()
+        attention_kernel._bias_poll_count.clear()
+        monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _d: (3 * gib, 113 * gib))
+        assert should_factorize_relative_bias(1, 48, 8192, 1024, 2, device=dev)
+        # Explicit small budget override (e.g. test setting _FACTORIZED_BIAS_BUDGET_BYTES = 1) still forces factorization.
+        attention_kernel._bias_usable_total.clear()
+        monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _d: (20 * gib, 130 * gib))
+        monkeypatch.setattr(attention_kernel, "_FACTORIZED_BIAS_BUDGET_BYTES", 1)
+        assert should_factorize_relative_bias(1, 48, 8192, 1024, 2, device=dev)
+    finally:
+        attention_kernel._bias_usable_total.clear()
+        attention_kernel._bias_poll_count.clear()
+
+
+def test_overwrite_gate_retain_graph_raises_for_dense_and_factorized(monkeypatch):
+    """``overwrite_gate=True`` fails loud on ``retain_graph=True`` for both dense and factorized Triton attention."""
+    monkeypatch.setattr(attention_kernel, "_launch_fwd_chunk", lambda *_a, **_kw: None)
+    monkeypatch.setattr(attention_kernel, "_launch_bwd_preprocess_chunk", lambda *_a, **_kw: None)
+    monkeypatch.setattr(attention_kernel, "_launch_bwd_dkv_chunk", lambda *_a, **_kw: None)
+    monkeypatch.setattr(attention_kernel, "_launch_bwd_dq_chunk", lambda *_a, **_kw: None)
+    q = torch.randn(1, 4, 8, 16, requires_grad=True)
+    k = torch.randn(1, 2, 8, 16, requires_grad=True)
+    v = torch.randn(1, 2, 8, 16, requires_grad=True)
+    sinks = torch.randn(1, 4, 8, 1, requires_grad=True)
+    first = torch.zeros(1, 8, dtype=torch.int32)
+    kv_q_end = torch.full((1, 1), 8, dtype=torch.int32)
+
+    bias = torch.randn(1, 4, 8, 8, requires_grad=True)
+    gate_d = torch.randn(1, 8, 4, 16, requires_grad=True)
+    out_d = attention_kernel._FusedInkling2Attention.apply(
+        q, k, v, bias, sinks, first, None, kv_q_end, 0.25, gate_d, False, False, True
+    )
+    out_d.sum().backward(retain_graph=True)
+    with pytest.raises(RuntimeError, match="overwrite_gate=True does not support retain_graph=True"):
+        out_d.sum().backward()
+
+    rel = torch.randn(1, 4, 8, 4, requires_grad=True)
+    proj = torch.randn(4, 8, requires_grad=True)
+    gate_f = torch.randn(1, 8, 4, 16, requires_grad=True)
+    out_f = attention_kernel._FusedInkling2AttentionFactorized.apply(
+        q, k, v, rel, proj, sinks, first, None, kv_q_end, 0.25, gate_f, False, True
+    )
+    out_f.sum().backward(retain_graph=True)
+    with pytest.raises(RuntimeError, match="overwrite_gate=True does not support retain_graph=True"):
+        out_f.sum().backward()
 
 
 if __name__ == "__main__":

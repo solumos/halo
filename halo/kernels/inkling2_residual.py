@@ -507,23 +507,23 @@ def _residual_fused_fwd_kernel(
                 x1 = tl.load(b0_ptr + b_off + cols1).to(tl.float32)
                 f0_sq = _split_fold(x0 * x0, x1 * x1, SPLIT_R, BLOCK_H1)
                 f0_dot = _split_fold(x0 * qv0, x1 * qv1, SPLIT_R, BLOCK_H1)
+                f1_sq = z_fold
+                f1_dot = z_fold
+                f2_sq = z_fold
+                f2_dot = z_fold
                 if num_blocks > 1:
                     x0 = tl.load(b1_ptr + b_off + cols0).to(tl.float32)
                     x1 = tl.load(b1_ptr + b_off + cols1).to(tl.float32)
                     f1_sq = _split_fold(x0 * x0, x1 * x1, SPLIT_R, BLOCK_H1)
                     f1_dot = _split_fold(x0 * qv0, x1 * qv1, SPLIT_R, BLOCK_H1)
-                    f2_sq = z_fold
-                    f2_dot = z_fold
-                    if num_blocks > 2:
-                        x0 = tl.load(b2_ptr + b_off + cols0).to(tl.float32)
-                        x1 = tl.load(b2_ptr + b_off + cols1).to(tl.float32)
-                        f2_sq = _split_fold(x0 * x0, x1 * x1, SPLIT_R, BLOCK_H1)
-                        f2_dot = _split_fold(x0 * qv0, x1 * qv1, SPLIT_R, BLOCK_H1)
-                    sq_p, dot_p, sq0, dot0, sq1, dot1, sq2, dot2 = _reduce_folded8(
-                        fp_sq, fp_dot, f0_sq, f0_dot, f1_sq, f1_dot, f2_sq, f2_dot
-                    )
-                else:
-                    sq_p, dot_p, sq0, dot0 = _reduce_folded4(fp_sq, fp_dot, f0_sq, f0_dot)
+                if num_blocks > 2:
+                    x0 = tl.load(b2_ptr + b_off + cols0).to(tl.float32)
+                    x1 = tl.load(b2_ptr + b_off + cols1).to(tl.float32)
+                    f2_sq = _split_fold(x0 * x0, x1 * x1, SPLIT_R, BLOCK_H1)
+                    f2_dot = _split_fold(x0 * qv0, x1 * qv1, SPLIT_R, BLOCK_H1)
+                sq_p, dot_p, sq0, dot0, sq1, dot1, sq2, dot2 = _reduce_folded8(
+                    fp_sq, fp_dot, f0_sq, f0_dot, f1_sq, f1_dot, f2_sq, f2_dot
+                )
             else:
                 sq_p, dot_p = tl.split(tl.sum(tl.join(fp_sq, fp_dot), axis=0))
             if num_blocks > 3:
@@ -531,33 +531,30 @@ def _residual_fused_fwd_kernel(
                 x1 = tl.load(b3_ptr + b_off + cols1).to(tl.float32)
                 f3_sq = _split_fold(x0 * x0, x1 * x1, SPLIT_R, BLOCK_H1)
                 f3_dot = _split_fold(x0 * qv0, x1 * qv1, SPLIT_R, BLOCK_H1)
-                if num_blocks > 5:
+                f4_sq = z_fold
+                f4_dot = z_fold
+                f5_sq = z_fold
+                f5_dot = z_fold
+                f6_sq = z_fold
+                f6_dot = z_fold
+                if num_blocks > 4:
                     x0 = tl.load(b4_ptr + b_off + cols0).to(tl.float32)
                     x1 = tl.load(b4_ptr + b_off + cols1).to(tl.float32)
                     f4_sq = _split_fold(x0 * x0, x1 * x1, SPLIT_R, BLOCK_H1)
                     f4_dot = _split_fold(x0 * qv0, x1 * qv1, SPLIT_R, BLOCK_H1)
+                if num_blocks > 5:
                     x0 = tl.load(b5_ptr + b_off + cols0).to(tl.float32)
                     x1 = tl.load(b5_ptr + b_off + cols1).to(tl.float32)
                     f5_sq = _split_fold(x0 * x0, x1 * x1, SPLIT_R, BLOCK_H1)
                     f5_dot = _split_fold(x0 * qv0, x1 * qv1, SPLIT_R, BLOCK_H1)
-                    f6_sq = z_fold
-                    f6_dot = z_fold
-                    if num_blocks > 6:
-                        x0 = tl.load(b6_ptr + b_off + cols0).to(tl.float32)
-                        x1 = tl.load(b6_ptr + b_off + cols1).to(tl.float32)
-                        f6_sq = _split_fold(x0 * x0, x1 * x1, SPLIT_R, BLOCK_H1)
-                        f6_dot = _split_fold(x0 * qv0, x1 * qv1, SPLIT_R, BLOCK_H1)
-                    sq3, dot3, sq4, dot4, sq5, dot5, sq6, dot6 = _reduce_folded8(
-                        f3_sq, f3_dot, f4_sq, f4_dot, f5_sq, f5_dot, f6_sq, f6_dot
-                    )
-                elif num_blocks > 4:
-                    x0 = tl.load(b4_ptr + b_off + cols0).to(tl.float32)
-                    x1 = tl.load(b4_ptr + b_off + cols1).to(tl.float32)
-                    f4_sq = _split_fold(x0 * x0, x1 * x1, SPLIT_R, BLOCK_H1)
-                    f4_dot = _split_fold(x0 * qv0, x1 * qv1, SPLIT_R, BLOCK_H1)
-                    sq3, dot3, sq4, dot4 = _reduce_folded4(f3_sq, f3_dot, f4_sq, f4_dot)
-                else:
-                    sq3, dot3 = tl.split(tl.sum(tl.join(f3_sq, f3_dot), axis=0))
+                if num_blocks > 6:
+                    x0 = tl.load(b6_ptr + b_off + cols0).to(tl.float32)
+                    x1 = tl.load(b6_ptr + b_off + cols1).to(tl.float32)
+                    f6_sq = _split_fold(x0 * x0, x1 * x1, SPLIT_R, BLOCK_H1)
+                    f6_dot = _split_fold(x0 * qv0, x1 * qv1, SPLIT_R, BLOCK_H1)
+                sq3, dot3, sq4, dot4, sq5, dot5, sq6, dot6 = _reduce_folded8(
+                    f3_sq, f3_dot, f4_sq, f4_dot, f5_sq, f5_dot, f6_sq, f6_dot
+                )
             if num_blocks > 7:
                 x0 = tl.load(b7_ptr + b_off + cols0).to(tl.float32)
                 x1 = tl.load(b7_ptr + b_off + cols1).to(tl.float32)
@@ -645,81 +642,50 @@ def _residual_fused_fwd_kernel(
         inv_h = 1.0 / hidden
         rstd_p = tl.rsqrt(sq_p * inv_h + eps)
         lp = dot_p * (rstd_p * scale)
-        rstd0 = tl.full([], 0.0, tl.float32)
-        rstd1 = tl.full([], 0.0, tl.float32)
-        rstd2 = tl.full([], 0.0, tl.float32)
-        rstd3 = tl.full([], 0.0, tl.float32)
-        rstd4 = tl.full([], 0.0, tl.float32)
-        rstd5 = tl.full([], 0.0, tl.float32)
-        rstd6 = tl.full([], 0.0, tl.float32)
-        rstd7 = tl.full([], 0.0, tl.float32)
-        l0 = tl.full([], 0.0, tl.float32)
-        l1 = tl.full([], 0.0, tl.float32)
-        l2 = tl.full([], 0.0, tl.float32)
-        l3 = tl.full([], 0.0, tl.float32)
-        l4 = tl.full([], 0.0, tl.float32)
-        l5 = tl.full([], 0.0, tl.float32)
-        l6 = tl.full([], 0.0, tl.float32)
-        l7 = tl.full([], 0.0, tl.float32)
+        rstd0 = tl.rsqrt(sq0 * inv_h + eps)
+        rstd1 = tl.rsqrt(sq1 * inv_h + eps)
+        rstd2 = tl.rsqrt(sq2 * inv_h + eps)
+        rstd3 = tl.rsqrt(sq3 * inv_h + eps)
+        rstd4 = tl.rsqrt(sq4 * inv_h + eps)
+        rstd5 = tl.rsqrt(sq5 * inv_h + eps)
+        rstd6 = tl.rsqrt(sq6 * inv_h + eps)
+        rstd7 = tl.rsqrt(sq7 * inv_h + eps)
+        l0 = dot0 * (rstd0 * scale)
+        l1 = dot1 * (rstd1 * scale)
+        l2 = dot2 * (rstd2 * scale)
+        l3 = dot3 * (rstd3 * scale)
+        l4 = dot4 * (rstd4 * scale)
+        l5 = dot5 * (rstd5 * scale)
+        l6 = dot6 * (rstd6 * scale)
+        l7 = dot7 * (rstd7 * scale)
+
         m_max = lp
         if num_blocks > 0:
-            rstd0 = tl.rsqrt(sq0 * inv_h + eps)
-            l0 = dot0 * (rstd0 * scale)
             m_max = tl.maximum(m_max, l0)
         if num_blocks > 1:
-            rstd1 = tl.rsqrt(sq1 * inv_h + eps)
-            l1 = dot1 * (rstd1 * scale)
             m_max = tl.maximum(m_max, l1)
         if num_blocks > 2:
-            rstd2 = tl.rsqrt(sq2 * inv_h + eps)
-            l2 = dot2 * (rstd2 * scale)
             m_max = tl.maximum(m_max, l2)
         if num_blocks > 3:
-            rstd3 = tl.rsqrt(sq3 * inv_h + eps)
-            l3 = dot3 * (rstd3 * scale)
             m_max = tl.maximum(m_max, l3)
         if num_blocks > 4:
-            rstd4 = tl.rsqrt(sq4 * inv_h + eps)
-            l4 = dot4 * (rstd4 * scale)
             m_max = tl.maximum(m_max, l4)
         if num_blocks > 5:
-            rstd5 = tl.rsqrt(sq5 * inv_h + eps)
-            l5 = dot5 * (rstd5 * scale)
             m_max = tl.maximum(m_max, l5)
         if num_blocks > 6:
-            rstd6 = tl.rsqrt(sq6 * inv_h + eps)
-            l6 = dot6 * (rstd6 * scale)
             m_max = tl.maximum(m_max, l6)
         if num_blocks > 7:
-            rstd7 = tl.rsqrt(sq7 * inv_h + eps)
-            l7 = dot7 * (rstd7 * scale)
             m_max = tl.maximum(m_max, l7)
 
         ep = tl.exp(lp - m_max)
-        e0 = tl.full([], 0.0, tl.float32)
-        e1 = tl.full([], 0.0, tl.float32)
-        e2 = tl.full([], 0.0, tl.float32)
-        e3 = tl.full([], 0.0, tl.float32)
-        e4 = tl.full([], 0.0, tl.float32)
-        e5 = tl.full([], 0.0, tl.float32)
-        e6 = tl.full([], 0.0, tl.float32)
-        e7 = tl.full([], 0.0, tl.float32)
-        if num_blocks > 0:
-            e0 = tl.exp(l0 - m_max)
-        if num_blocks > 1:
-            e1 = tl.exp(l1 - m_max)
-        if num_blocks > 2:
-            e2 = tl.exp(l2 - m_max)
-        if num_blocks > 3:
-            e3 = tl.exp(l3 - m_max)
-        if num_blocks > 4:
-            e4 = tl.exp(l4 - m_max)
-        if num_blocks > 5:
-            e5 = tl.exp(l5 - m_max)
-        if num_blocks > 6:
-            e6 = tl.exp(l6 - m_max)
-        if num_blocks > 7:
-            e7 = tl.exp(l7 - m_max)
+        e0 = tl.where(num_blocks > 0, tl.exp(l0 - m_max), 0.0)
+        e1 = tl.where(num_blocks > 1, tl.exp(l1 - m_max), 0.0)
+        e2 = tl.where(num_blocks > 2, tl.exp(l2 - m_max), 0.0)
+        e3 = tl.where(num_blocks > 3, tl.exp(l3 - m_max), 0.0)
+        e4 = tl.where(num_blocks > 4, tl.exp(l4 - m_max), 0.0)
+        e5 = tl.where(num_blocks > 5, tl.exp(l5 - m_max), 0.0)
+        e6 = tl.where(num_blocks > 6, tl.exp(l6 - m_max), 0.0)
+        e7 = tl.where(num_blocks > 7, tl.exp(l7 - m_max), 0.0)
         inv_sum = 1.0 / (ep + e0 + e1 + e2 + e3 + e4 + e5 + e6 + e7)
 
         wp = ep * inv_sum
@@ -2169,6 +2135,9 @@ def _residual_fused_bwd_kernel(
                 qv0 = tl.load(queries_ptr + cols0).to(tl.float32)
                 qv1 = tl.load(queries_ptr + cols1).to(tl.float32)
                 if (write_mask & 256) != 0:
+                    if HAS_SKIP_DXP:
+                        skip0 = tl.load(skip_dxp_ptr + p_off + cols0, eviction_policy="evict_first").to(tl.float32)
+                        skip1 = tl.load(skip_dxp_ptr + p_off + cols1, eviction_policy="evict_first").to(tl.float32)
                     lp = tl.load(logits_ptr + s_base + num_blocks)
                     pp = (wp * dwp + dap * lp) * inv_h * rstd_p * rstd_p
                     cwp = rstd_p * wp
@@ -2176,8 +2145,8 @@ def _residual_fused_bwd_kernel(
                     dxp0 = cwp * dy0 + cdap * qv0 - pp * xp0
                     dxp1 = cwp * dy1 + cdap * qv1 - pp * xp1
                     if HAS_SKIP_DXP:
-                        dxp0 += tl.load(skip_dxp_ptr + p_off + cols0, eviction_policy="evict_first").to(tl.float32)
-                        dxp1 += tl.load(skip_dxp_ptr + p_off + cols1, eviction_policy="evict_first").to(tl.float32)
+                        dxp0 += skip0
+                        dxp1 += skip1
                     tl.store(
                         dx_partial_ptr + p_off + cols0,
                         dxp0.to(dx_partial_ptr.dtype.element_ty),
@@ -2189,115 +2158,139 @@ def _residual_fused_bwd_kernel(
                         eviction_policy="evict_first",
                     )
                 if (write_mask & 1) != 0:
+                    x0 = tl.load(b0_ptr + b_off + cols0, eviction_policy="evict_first").to(tl.float32)
+                    x1 = tl.load(b0_ptr + b_off + cols1, eviction_policy="evict_first").to(tl.float32)
+                    if ACCUM_DX_BLOCKS:
+                        acc0 = tl.load(dx0_ptr + b_off + cols0, eviction_policy="evict_first").to(tl.float32)
+                        acc1 = tl.load(dx0_ptr + b_off + cols1, eviction_policy="evict_first").to(tl.float32)
                     l0 = tl.load(logits_ptr + s_base + 0)
                     p0 = (w0 * dw0 + da0 * l0) * inv_h * rstd0 * rstd0
                     cw0 = rstd0 * w0
                     cda0 = (rstd0 * scale) * da0
-                    x0 = tl.load(b0_ptr + b_off + cols0, eviction_policy="evict_first").to(tl.float32)
-                    x1 = tl.load(b0_ptr + b_off + cols1, eviction_policy="evict_first").to(tl.float32)
                     dx0 = cw0 * dy0 + cda0 * qv0 - p0 * x0
                     dx1 = cw0 * dy1 + cda0 * qv1 - p0 * x1
                     if ACCUM_DX_BLOCKS:
-                        dx0 += tl.load(dx0_ptr + b_off + cols0, eviction_policy="evict_first").to(tl.float32)
-                        dx1 += tl.load(dx0_ptr + b_off + cols1, eviction_policy="evict_first").to(tl.float32)
+                        dx0 += acc0
+                        dx1 += acc1
                     tl.store(dx0_ptr + b_off + cols0, dx0.to(dx0_ptr.dtype.element_ty), eviction_policy="evict_first")
                     tl.store(dx0_ptr + b_off + cols1, dx1.to(dx0_ptr.dtype.element_ty), eviction_policy="evict_first")
                 if (write_mask & 2) != 0:
+                    x0 = tl.load(b1_ptr + b_off + cols0, eviction_policy="evict_first").to(tl.float32)
+                    x1 = tl.load(b1_ptr + b_off + cols1, eviction_policy="evict_first").to(tl.float32)
+                    if ACCUM_DX_BLOCKS:
+                        acc0 = tl.load(dx1_ptr + b_off + cols0, eviction_policy="evict_first").to(tl.float32)
+                        acc1 = tl.load(dx1_ptr + b_off + cols1, eviction_policy="evict_first").to(tl.float32)
                     l1 = tl.load(logits_ptr + s_base + 1)
                     p1 = (w1 * dw1 + da1 * l1) * inv_h * rstd1 * rstd1
                     cw1 = rstd1 * w1
                     cda1 = (rstd1 * scale) * da1
-                    x0 = tl.load(b1_ptr + b_off + cols0, eviction_policy="evict_first").to(tl.float32)
-                    x1 = tl.load(b1_ptr + b_off + cols1, eviction_policy="evict_first").to(tl.float32)
                     dx0 = cw1 * dy0 + cda1 * qv0 - p1 * x0
                     dx1 = cw1 * dy1 + cda1 * qv1 - p1 * x1
                     if ACCUM_DX_BLOCKS:
-                        dx0 += tl.load(dx1_ptr + b_off + cols0, eviction_policy="evict_first").to(tl.float32)
-                        dx1 += tl.load(dx1_ptr + b_off + cols1, eviction_policy="evict_first").to(tl.float32)
+                        dx0 += acc0
+                        dx1 += acc1
                     tl.store(dx1_ptr + b_off + cols0, dx0.to(dx1_ptr.dtype.element_ty), eviction_policy="evict_first")
                     tl.store(dx1_ptr + b_off + cols1, dx1.to(dx1_ptr.dtype.element_ty), eviction_policy="evict_first")
                 if (write_mask & 4) != 0:
+                    x0 = tl.load(b2_ptr + b_off + cols0, eviction_policy="evict_first").to(tl.float32)
+                    x1 = tl.load(b2_ptr + b_off + cols1, eviction_policy="evict_first").to(tl.float32)
+                    if ACCUM_DX_BLOCKS:
+                        acc0 = tl.load(dx2_ptr + b_off + cols0, eviction_policy="evict_first").to(tl.float32)
+                        acc1 = tl.load(dx2_ptr + b_off + cols1, eviction_policy="evict_first").to(tl.float32)
                     l2 = tl.load(logits_ptr + s_base + 2)
                     p2 = (w2 * dw2 + da2 * l2) * inv_h * rstd2 * rstd2
                     cw2 = rstd2 * w2
                     cda2 = (rstd2 * scale) * da2
-                    x0 = tl.load(b2_ptr + b_off + cols0, eviction_policy="evict_first").to(tl.float32)
-                    x1 = tl.load(b2_ptr + b_off + cols1, eviction_policy="evict_first").to(tl.float32)
                     dx0 = cw2 * dy0 + cda2 * qv0 - p2 * x0
                     dx1 = cw2 * dy1 + cda2 * qv1 - p2 * x1
                     if ACCUM_DX_BLOCKS:
-                        dx0 += tl.load(dx2_ptr + b_off + cols0, eviction_policy="evict_first").to(tl.float32)
-                        dx1 += tl.load(dx2_ptr + b_off + cols1, eviction_policy="evict_first").to(tl.float32)
+                        dx0 += acc0
+                        dx1 += acc1
                     tl.store(dx2_ptr + b_off + cols0, dx0.to(dx2_ptr.dtype.element_ty), eviction_policy="evict_first")
                     tl.store(dx2_ptr + b_off + cols1, dx1.to(dx2_ptr.dtype.element_ty), eviction_policy="evict_first")
                 if (write_mask & 8) != 0:
+                    x0 = tl.load(b3_ptr + b_off + cols0, eviction_policy="evict_first").to(tl.float32)
+                    x1 = tl.load(b3_ptr + b_off + cols1, eviction_policy="evict_first").to(tl.float32)
+                    if ACCUM_DX_BLOCKS:
+                        acc0 = tl.load(dx3_ptr + b_off + cols0, eviction_policy="evict_first").to(tl.float32)
+                        acc1 = tl.load(dx3_ptr + b_off + cols1, eviction_policy="evict_first").to(tl.float32)
                     l3 = tl.load(logits_ptr + s_base + 3)
                     p3 = (w3 * dw3 + da3 * l3) * inv_h * rstd3 * rstd3
                     cw3 = rstd3 * w3
                     cda3 = (rstd3 * scale) * da3
-                    x0 = tl.load(b3_ptr + b_off + cols0, eviction_policy="evict_first").to(tl.float32)
-                    x1 = tl.load(b3_ptr + b_off + cols1, eviction_policy="evict_first").to(tl.float32)
                     dx0 = cw3 * dy0 + cda3 * qv0 - p3 * x0
                     dx1 = cw3 * dy1 + cda3 * qv1 - p3 * x1
                     if ACCUM_DX_BLOCKS:
-                        dx0 += tl.load(dx3_ptr + b_off + cols0, eviction_policy="evict_first").to(tl.float32)
-                        dx1 += tl.load(dx3_ptr + b_off + cols1, eviction_policy="evict_first").to(tl.float32)
+                        dx0 += acc0
+                        dx1 += acc1
                     tl.store(dx3_ptr + b_off + cols0, dx0.to(dx3_ptr.dtype.element_ty), eviction_policy="evict_first")
                     tl.store(dx3_ptr + b_off + cols1, dx1.to(dx3_ptr.dtype.element_ty), eviction_policy="evict_first")
                 if (write_mask & 16) != 0:
+                    x0 = tl.load(b4_ptr + b_off + cols0, eviction_policy="evict_first").to(tl.float32)
+                    x1 = tl.load(b4_ptr + b_off + cols1, eviction_policy="evict_first").to(tl.float32)
+                    if ACCUM_DX_BLOCKS:
+                        acc0 = tl.load(dx4_ptr + b_off + cols0, eviction_policy="evict_first").to(tl.float32)
+                        acc1 = tl.load(dx4_ptr + b_off + cols1, eviction_policy="evict_first").to(tl.float32)
                     l4 = tl.load(logits_ptr + s_base + 4)
                     p4 = (w4 * dw4 + da4 * l4) * inv_h * rstd4 * rstd4
                     cw4 = rstd4 * w4
                     cda4 = (rstd4 * scale) * da4
-                    x0 = tl.load(b4_ptr + b_off + cols0, eviction_policy="evict_first").to(tl.float32)
-                    x1 = tl.load(b4_ptr + b_off + cols1, eviction_policy="evict_first").to(tl.float32)
                     dx0 = cw4 * dy0 + cda4 * qv0 - p4 * x0
                     dx1 = cw4 * dy1 + cda4 * qv1 - p4 * x1
                     if ACCUM_DX_BLOCKS:
-                        dx0 += tl.load(dx4_ptr + b_off + cols0, eviction_policy="evict_first").to(tl.float32)
-                        dx1 += tl.load(dx4_ptr + b_off + cols1, eviction_policy="evict_first").to(tl.float32)
+                        dx0 += acc0
+                        dx1 += acc1
                     tl.store(dx4_ptr + b_off + cols0, dx0.to(dx4_ptr.dtype.element_ty), eviction_policy="evict_first")
                     tl.store(dx4_ptr + b_off + cols1, dx1.to(dx4_ptr.dtype.element_ty), eviction_policy="evict_first")
                 if (write_mask & 32) != 0:
+                    x0 = tl.load(b5_ptr + b_off + cols0, eviction_policy="evict_first").to(tl.float32)
+                    x1 = tl.load(b5_ptr + b_off + cols1, eviction_policy="evict_first").to(tl.float32)
+                    if ACCUM_DX_BLOCKS:
+                        acc0 = tl.load(dx5_ptr + b_off + cols0, eviction_policy="evict_first").to(tl.float32)
+                        acc1 = tl.load(dx5_ptr + b_off + cols1, eviction_policy="evict_first").to(tl.float32)
                     l5 = tl.load(logits_ptr + s_base + 5)
                     p5 = (w5 * dw5 + da5 * l5) * inv_h * rstd5 * rstd5
                     cw5 = rstd5 * w5
                     cda5 = (rstd5 * scale) * da5
-                    x0 = tl.load(b5_ptr + b_off + cols0, eviction_policy="evict_first").to(tl.float32)
-                    x1 = tl.load(b5_ptr + b_off + cols1, eviction_policy="evict_first").to(tl.float32)
                     dx0 = cw5 * dy0 + cda5 * qv0 - p5 * x0
                     dx1 = cw5 * dy1 + cda5 * qv1 - p5 * x1
                     if ACCUM_DX_BLOCKS:
-                        dx0 += tl.load(dx5_ptr + b_off + cols0, eviction_policy="evict_first").to(tl.float32)
-                        dx1 += tl.load(dx5_ptr + b_off + cols1, eviction_policy="evict_first").to(tl.float32)
+                        dx0 += acc0
+                        dx1 += acc1
                     tl.store(dx5_ptr + b_off + cols0, dx0.to(dx5_ptr.dtype.element_ty), eviction_policy="evict_first")
                     tl.store(dx5_ptr + b_off + cols1, dx1.to(dx5_ptr.dtype.element_ty), eviction_policy="evict_first")
                 if (write_mask & 64) != 0:
+                    x0 = tl.load(b6_ptr + b_off + cols0, eviction_policy="evict_first").to(tl.float32)
+                    x1 = tl.load(b6_ptr + b_off + cols1, eviction_policy="evict_first").to(tl.float32)
+                    if ACCUM_DX_BLOCKS:
+                        acc0 = tl.load(dx6_ptr + b_off + cols0, eviction_policy="evict_first").to(tl.float32)
+                        acc1 = tl.load(dx6_ptr + b_off + cols1, eviction_policy="evict_first").to(tl.float32)
                     l6 = tl.load(logits_ptr + s_base + 6)
                     p6 = (w6 * dw6 + da6 * l6) * inv_h * rstd6 * rstd6
                     cw6 = rstd6 * w6
                     cda6 = (rstd6 * scale) * da6
-                    x0 = tl.load(b6_ptr + b_off + cols0, eviction_policy="evict_first").to(tl.float32)
-                    x1 = tl.load(b6_ptr + b_off + cols1, eviction_policy="evict_first").to(tl.float32)
                     dx0 = cw6 * dy0 + cda6 * qv0 - p6 * x0
                     dx1 = cw6 * dy1 + cda6 * qv1 - p6 * x1
                     if ACCUM_DX_BLOCKS:
-                        dx0 += tl.load(dx6_ptr + b_off + cols0, eviction_policy="evict_first").to(tl.float32)
-                        dx1 += tl.load(dx6_ptr + b_off + cols1, eviction_policy="evict_first").to(tl.float32)
+                        dx0 += acc0
+                        dx1 += acc1
                     tl.store(dx6_ptr + b_off + cols0, dx0.to(dx6_ptr.dtype.element_ty), eviction_policy="evict_first")
                     tl.store(dx6_ptr + b_off + cols1, dx1.to(dx6_ptr.dtype.element_ty), eviction_policy="evict_first")
                 if (write_mask & 128) != 0:
+                    x0 = tl.load(b7_ptr + b_off + cols0, eviction_policy="evict_first").to(tl.float32)
+                    x1 = tl.load(b7_ptr + b_off + cols1, eviction_policy="evict_first").to(tl.float32)
+                    if ACCUM_DX_BLOCKS:
+                        acc0 = tl.load(dx7_ptr + b_off + cols0, eviction_policy="evict_first").to(tl.float32)
+                        acc1 = tl.load(dx7_ptr + b_off + cols1, eviction_policy="evict_first").to(tl.float32)
                     l7 = tl.load(logits_ptr + s_base + 7)
                     p7 = (w7 * dw7 + da7 * l7) * inv_h * rstd7 * rstd7
                     cw7 = rstd7 * w7
                     cda7 = (rstd7 * scale) * da7
-                    x0 = tl.load(b7_ptr + b_off + cols0, eviction_policy="evict_first").to(tl.float32)
-                    x1 = tl.load(b7_ptr + b_off + cols1, eviction_policy="evict_first").to(tl.float32)
                     dx0 = cw7 * dy0 + cda7 * qv0 - p7 * x0
                     dx1 = cw7 * dy1 + cda7 * qv1 - p7 * x1
                     if ACCUM_DX_BLOCKS:
-                        dx0 += tl.load(dx7_ptr + b_off + cols0, eviction_policy="evict_first").to(tl.float32)
-                        dx1 += tl.load(dx7_ptr + b_off + cols1, eviction_policy="evict_first").to(tl.float32)
+                        dx0 += acc0
+                        dx1 += acc1
                     tl.store(dx7_ptr + b_off + cols0, dx0.to(dx7_ptr.dtype.element_ty), eviction_policy="evict_first")
                     tl.store(dx7_ptr + b_off + cols1, dx1.to(dx7_ptr.dtype.element_ty), eviction_policy="evict_first")
             elif SINGLE_TILE:
@@ -2937,13 +2930,17 @@ def _residual_fused_bwd_kernel(
                 tl.store(da_ptr + (s_base + 7) * 3 + 2, da7_2)
 
         if write_mask != 0:
-            qv0_0 = tl.load(queries_ptr + cols0)
-            qv0_1 = tl.load(queries_ptr + cols1)
-            qv1_0 = tl.load(queries_ptr + hidden + cols0)
-            qv1_1 = tl.load(queries_ptr + hidden + cols1)
-            qv2_0 = tl.load(queries_ptr + 2 * hidden + cols0)
-            qv2_1 = tl.load(queries_ptr + 2 * hidden + cols1)
-
+            # Collapse all 27 dw + 27 w scalars into 9 p_k scalars before Phase 3 and stream L1-resident queries_ptr
+            # and L1/L2-hot weights_ptr per block to free ~90 VGPRs/thread across the 9 write blocks.
+            pp = tl.full([], 0.0, tl.float32)
+            p0 = tl.full([], 0.0, tl.float32)
+            p1 = tl.full([], 0.0, tl.float32)
+            p2 = tl.full([], 0.0, tl.float32)
+            p3 = tl.full([], 0.0, tl.float32)
+            p4 = tl.full([], 0.0, tl.float32)
+            p5 = tl.full([], 0.0, tl.float32)
+            p6 = tl.full([], 0.0, tl.float32)
+            p7 = tl.full([], 0.0, tl.float32)
             if (write_mask & 256) != 0:
                 lp0 = tl.load(logits_ptr + (s_base + num_blocks) * 3 + 0)
                 lp1 = tl.load(logits_ptr + (s_base + num_blocks) * 3 + 1)
@@ -2953,42 +2950,6 @@ def _residual_fused_bwd_kernel(
                     * inv_h
                     * rstd_p
                     * rstd_p
-                )
-                rsp = rstd_p * scale
-                cwp0, cwp1, cwp2 = rstd_p * wp0, rstd_p * wp1, rstd_p * wp2
-                cdap0, cdap1, cdap2 = rsp * dap0, rsp * dap1, rsp * dap2
-                x0 = tl.load(partial_ptr + p_off + cols0, eviction_policy="evict_first").to(tl.float32)
-                x1 = tl.load(partial_ptr + p_off + cols1, eviction_policy="evict_first").to(tl.float32)
-                dxp0 = (
-                    cwp0 * dy0_0
-                    + cwp1 * dy1_0
-                    + cwp2 * dy2_0
-                    + cdap0 * qv0_0.to(tl.float32)
-                    + cdap1 * qv1_0.to(tl.float32)
-                    + cdap2 * qv2_0.to(tl.float32)
-                    - pp * x0
-                )
-                dxp1 = (
-                    cwp0 * dy0_1
-                    + cwp1 * dy1_1
-                    + cwp2 * dy2_1
-                    + cdap0 * qv0_1.to(tl.float32)
-                    + cdap1 * qv1_1.to(tl.float32)
-                    + cdap2 * qv2_1.to(tl.float32)
-                    - pp * x1
-                )
-                if HAS_SKIP_DXP:
-                    dxp0 += tl.load(skip_dxp_ptr + p_off + cols0, eviction_policy="evict_first").to(tl.float32)
-                    dxp1 += tl.load(skip_dxp_ptr + p_off + cols1, eviction_policy="evict_first").to(tl.float32)
-                tl.store(
-                    dx_partial_ptr + p_off + cols0,
-                    dxp0.to(dx_partial_ptr.dtype.element_ty),
-                    eviction_policy="evict_first",
-                )
-                tl.store(
-                    dx_partial_ptr + p_off + cols1,
-                    dxp1.to(dx_partial_ptr.dtype.element_ty),
-                    eviction_policy="evict_first",
                 )
             if (write_mask & 1) != 0:
                 l0_0 = tl.load(logits_ptr + (s_base + 0) * 3 + 0)
@@ -3000,34 +2961,6 @@ def _residual_fused_bwd_kernel(
                     * rstd0
                     * rstd0
                 )
-                rs0 = rstd0 * scale
-                cw0_0, cw0_1, cw0_2 = rstd0 * w0_0, rstd0 * w0_1, rstd0 * w0_2
-                cda0_0, cda0_1, cda0_2 = rs0 * da0_0, rs0 * da0_1, rs0 * da0_2
-                x0 = tl.load(b0_ptr + b_off + cols0, eviction_policy="evict_first").to(tl.float32)
-                x1 = tl.load(b0_ptr + b_off + cols1, eviction_policy="evict_first").to(tl.float32)
-                dx0 = (
-                    cw0_0 * dy0_0
-                    + cw0_1 * dy1_0
-                    + cw0_2 * dy2_0
-                    + cda0_0 * qv0_0.to(tl.float32)
-                    + cda0_1 * qv1_0.to(tl.float32)
-                    + cda0_2 * qv2_0.to(tl.float32)
-                    - p0 * x0
-                )
-                dx1 = (
-                    cw0_0 * dy0_1
-                    + cw0_1 * dy1_1
-                    + cw0_2 * dy2_1
-                    + cda0_0 * qv0_1.to(tl.float32)
-                    + cda0_1 * qv1_1.to(tl.float32)
-                    + cda0_2 * qv2_1.to(tl.float32)
-                    - p0 * x1
-                )
-                if ACCUM_DX_BLOCKS:
-                    dx0 += tl.load(dx0_ptr + b_off + cols0, eviction_policy="evict_first").to(tl.float32)
-                    dx1 += tl.load(dx0_ptr + b_off + cols1, eviction_policy="evict_first").to(tl.float32)
-                tl.store(dx0_ptr + b_off + cols0, dx0.to(dx0_ptr.dtype.element_ty), eviction_policy="evict_first")
-                tl.store(dx0_ptr + b_off + cols1, dx1.to(dx0_ptr.dtype.element_ty), eviction_policy="evict_first")
             if (write_mask & 2) != 0:
                 l1_0 = tl.load(logits_ptr + (s_base + 1) * 3 + 0)
                 l1_1 = tl.load(logits_ptr + (s_base + 1) * 3 + 1)
@@ -3038,34 +2971,6 @@ def _residual_fused_bwd_kernel(
                     * rstd1
                     * rstd1
                 )
-                rs1 = rstd1 * scale
-                cw1_0, cw1_1, cw1_2 = rstd1 * w1_0, rstd1 * w1_1, rstd1 * w1_2
-                cda1_0, cda1_1, cda1_2 = rs1 * da1_0, rs1 * da1_1, rs1 * da1_2
-                x0 = tl.load(b1_ptr + b_off + cols0, eviction_policy="evict_first").to(tl.float32)
-                x1 = tl.load(b1_ptr + b_off + cols1, eviction_policy="evict_first").to(tl.float32)
-                dx0 = (
-                    cw1_0 * dy0_0
-                    + cw1_1 * dy1_0
-                    + cw1_2 * dy2_0
-                    + cda1_0 * qv0_0.to(tl.float32)
-                    + cda1_1 * qv1_0.to(tl.float32)
-                    + cda1_2 * qv2_0.to(tl.float32)
-                    - p1 * x0
-                )
-                dx1 = (
-                    cw1_0 * dy0_1
-                    + cw1_1 * dy1_1
-                    + cw1_2 * dy2_1
-                    + cda1_0 * qv0_1.to(tl.float32)
-                    + cda1_1 * qv1_1.to(tl.float32)
-                    + cda1_2 * qv2_1.to(tl.float32)
-                    - p1 * x1
-                )
-                if ACCUM_DX_BLOCKS:
-                    dx0 += tl.load(dx1_ptr + b_off + cols0, eviction_policy="evict_first").to(tl.float32)
-                    dx1 += tl.load(dx1_ptr + b_off + cols1, eviction_policy="evict_first").to(tl.float32)
-                tl.store(dx1_ptr + b_off + cols0, dx0.to(dx1_ptr.dtype.element_ty), eviction_policy="evict_first")
-                tl.store(dx1_ptr + b_off + cols1, dx1.to(dx1_ptr.dtype.element_ty), eviction_policy="evict_first")
             if (write_mask & 4) != 0:
                 l2_0 = tl.load(logits_ptr + (s_base + 2) * 3 + 0)
                 l2_1 = tl.load(logits_ptr + (s_base + 2) * 3 + 1)
@@ -3076,34 +2981,6 @@ def _residual_fused_bwd_kernel(
                     * rstd2
                     * rstd2
                 )
-                rs2 = rstd2 * scale
-                cw2_0, cw2_1, cw2_2 = rstd2 * w2_0, rstd2 * w2_1, rstd2 * w2_2
-                cda2_0, cda2_1, cda2_2 = rs2 * da2_0, rs2 * da2_1, rs2 * da2_2
-                x0 = tl.load(b2_ptr + b_off + cols0, eviction_policy="evict_first").to(tl.float32)
-                x1 = tl.load(b2_ptr + b_off + cols1, eviction_policy="evict_first").to(tl.float32)
-                dx0 = (
-                    cw2_0 * dy0_0
-                    + cw2_1 * dy1_0
-                    + cw2_2 * dy2_0
-                    + cda2_0 * qv0_0.to(tl.float32)
-                    + cda2_1 * qv1_0.to(tl.float32)
-                    + cda2_2 * qv2_0.to(tl.float32)
-                    - p2 * x0
-                )
-                dx1 = (
-                    cw2_0 * dy0_1
-                    + cw2_1 * dy1_1
-                    + cw2_2 * dy2_1
-                    + cda2_0 * qv0_1.to(tl.float32)
-                    + cda2_1 * qv1_1.to(tl.float32)
-                    + cda2_2 * qv2_1.to(tl.float32)
-                    - p2 * x1
-                )
-                if ACCUM_DX_BLOCKS:
-                    dx0 += tl.load(dx2_ptr + b_off + cols0, eviction_policy="evict_first").to(tl.float32)
-                    dx1 += tl.load(dx2_ptr + b_off + cols1, eviction_policy="evict_first").to(tl.float32)
-                tl.store(dx2_ptr + b_off + cols0, dx0.to(dx2_ptr.dtype.element_ty), eviction_policy="evict_first")
-                tl.store(dx2_ptr + b_off + cols1, dx1.to(dx2_ptr.dtype.element_ty), eviction_policy="evict_first")
             if (write_mask & 8) != 0:
                 l3_0 = tl.load(logits_ptr + (s_base + 3) * 3 + 0)
                 l3_1 = tl.load(logits_ptr + (s_base + 3) * 3 + 1)
@@ -3114,34 +2991,6 @@ def _residual_fused_bwd_kernel(
                     * rstd3
                     * rstd3
                 )
-                rs3 = rstd3 * scale
-                cw3_0, cw3_1, cw3_2 = rstd3 * w3_0, rstd3 * w3_1, rstd3 * w3_2
-                cda3_0, cda3_1, cda3_2 = rs3 * da3_0, rs3 * da3_1, rs3 * da3_2
-                x0 = tl.load(b3_ptr + b_off + cols0, eviction_policy="evict_first").to(tl.float32)
-                x1 = tl.load(b3_ptr + b_off + cols1, eviction_policy="evict_first").to(tl.float32)
-                dx0 = (
-                    cw3_0 * dy0_0
-                    + cw3_1 * dy1_0
-                    + cw3_2 * dy2_0
-                    + cda3_0 * qv0_0.to(tl.float32)
-                    + cda3_1 * qv1_0.to(tl.float32)
-                    + cda3_2 * qv2_0.to(tl.float32)
-                    - p3 * x0
-                )
-                dx1 = (
-                    cw3_0 * dy0_1
-                    + cw3_1 * dy1_1
-                    + cw3_2 * dy2_1
-                    + cda3_0 * qv0_1.to(tl.float32)
-                    + cda3_1 * qv1_1.to(tl.float32)
-                    + cda3_2 * qv2_1.to(tl.float32)
-                    - p3 * x1
-                )
-                if ACCUM_DX_BLOCKS:
-                    dx0 += tl.load(dx3_ptr + b_off + cols0, eviction_policy="evict_first").to(tl.float32)
-                    dx1 += tl.load(dx3_ptr + b_off + cols1, eviction_policy="evict_first").to(tl.float32)
-                tl.store(dx3_ptr + b_off + cols0, dx0.to(dx3_ptr.dtype.element_ty), eviction_policy="evict_first")
-                tl.store(dx3_ptr + b_off + cols1, dx1.to(dx3_ptr.dtype.element_ty), eviction_policy="evict_first")
             if (write_mask & 16) != 0:
                 l4_0 = tl.load(logits_ptr + (s_base + 4) * 3 + 0)
                 l4_1 = tl.load(logits_ptr + (s_base + 4) * 3 + 1)
@@ -3152,34 +3001,6 @@ def _residual_fused_bwd_kernel(
                     * rstd4
                     * rstd4
                 )
-                rs4 = rstd4 * scale
-                cw4_0, cw4_1, cw4_2 = rstd4 * w4_0, rstd4 * w4_1, rstd4 * w4_2
-                cda4_0, cda4_1, cda4_2 = rs4 * da4_0, rs4 * da4_1, rs4 * da4_2
-                x0 = tl.load(b4_ptr + b_off + cols0, eviction_policy="evict_first").to(tl.float32)
-                x1 = tl.load(b4_ptr + b_off + cols1, eviction_policy="evict_first").to(tl.float32)
-                dx0 = (
-                    cw4_0 * dy0_0
-                    + cw4_1 * dy1_0
-                    + cw4_2 * dy2_0
-                    + cda4_0 * qv0_0.to(tl.float32)
-                    + cda4_1 * qv1_0.to(tl.float32)
-                    + cda4_2 * qv2_0.to(tl.float32)
-                    - p4 * x0
-                )
-                dx1 = (
-                    cw4_0 * dy0_1
-                    + cw4_1 * dy1_1
-                    + cw4_2 * dy2_1
-                    + cda4_0 * qv0_1.to(tl.float32)
-                    + cda4_1 * qv1_1.to(tl.float32)
-                    + cda4_2 * qv2_1.to(tl.float32)
-                    - p4 * x1
-                )
-                if ACCUM_DX_BLOCKS:
-                    dx0 += tl.load(dx4_ptr + b_off + cols0, eviction_policy="evict_first").to(tl.float32)
-                    dx1 += tl.load(dx4_ptr + b_off + cols1, eviction_policy="evict_first").to(tl.float32)
-                tl.store(dx4_ptr + b_off + cols0, dx0.to(dx4_ptr.dtype.element_ty), eviction_policy="evict_first")
-                tl.store(dx4_ptr + b_off + cols1, dx1.to(dx4_ptr.dtype.element_ty), eviction_policy="evict_first")
             if (write_mask & 32) != 0:
                 l5_0 = tl.load(logits_ptr + (s_base + 5) * 3 + 0)
                 l5_1 = tl.load(logits_ptr + (s_base + 5) * 3 + 1)
@@ -3190,34 +3011,6 @@ def _residual_fused_bwd_kernel(
                     * rstd5
                     * rstd5
                 )
-                rs5 = rstd5 * scale
-                cw5_0, cw5_1, cw5_2 = rstd5 * w5_0, rstd5 * w5_1, rstd5 * w5_2
-                cda5_0, cda5_1, cda5_2 = rs5 * da5_0, rs5 * da5_1, rs5 * da5_2
-                x0 = tl.load(b5_ptr + b_off + cols0, eviction_policy="evict_first").to(tl.float32)
-                x1 = tl.load(b5_ptr + b_off + cols1, eviction_policy="evict_first").to(tl.float32)
-                dx0 = (
-                    cw5_0 * dy0_0
-                    + cw5_1 * dy1_0
-                    + cw5_2 * dy2_0
-                    + cda5_0 * qv0_0.to(tl.float32)
-                    + cda5_1 * qv1_0.to(tl.float32)
-                    + cda5_2 * qv2_0.to(tl.float32)
-                    - p5 * x0
-                )
-                dx1 = (
-                    cw5_0 * dy0_1
-                    + cw5_1 * dy1_1
-                    + cw5_2 * dy2_1
-                    + cda5_0 * qv0_1.to(tl.float32)
-                    + cda5_1 * qv1_1.to(tl.float32)
-                    + cda5_2 * qv2_1.to(tl.float32)
-                    - p5 * x1
-                )
-                if ACCUM_DX_BLOCKS:
-                    dx0 += tl.load(dx5_ptr + b_off + cols0, eviction_policy="evict_first").to(tl.float32)
-                    dx1 += tl.load(dx5_ptr + b_off + cols1, eviction_policy="evict_first").to(tl.float32)
-                tl.store(dx5_ptr + b_off + cols0, dx0.to(dx5_ptr.dtype.element_ty), eviction_policy="evict_first")
-                tl.store(dx5_ptr + b_off + cols1, dx1.to(dx5_ptr.dtype.element_ty), eviction_policy="evict_first")
             if (write_mask & 64) != 0:
                 l6_0 = tl.load(logits_ptr + (s_base + 6) * 3 + 0)
                 l6_1 = tl.load(logits_ptr + (s_base + 6) * 3 + 1)
@@ -3228,34 +3021,6 @@ def _residual_fused_bwd_kernel(
                     * rstd6
                     * rstd6
                 )
-                rs6 = rstd6 * scale
-                cw6_0, cw6_1, cw6_2 = rstd6 * w6_0, rstd6 * w6_1, rstd6 * w6_2
-                cda6_0, cda6_1, cda6_2 = rs6 * da6_0, rs6 * da6_1, rs6 * da6_2
-                x0 = tl.load(b6_ptr + b_off + cols0, eviction_policy="evict_first").to(tl.float32)
-                x1 = tl.load(b6_ptr + b_off + cols1, eviction_policy="evict_first").to(tl.float32)
-                dx0 = (
-                    cw6_0 * dy0_0
-                    + cw6_1 * dy1_0
-                    + cw6_2 * dy2_0
-                    + cda6_0 * qv0_0.to(tl.float32)
-                    + cda6_1 * qv1_0.to(tl.float32)
-                    + cda6_2 * qv2_0.to(tl.float32)
-                    - p6 * x0
-                )
-                dx1 = (
-                    cw6_0 * dy0_1
-                    + cw6_1 * dy1_1
-                    + cw6_2 * dy2_1
-                    + cda6_0 * qv0_1.to(tl.float32)
-                    + cda6_1 * qv1_1.to(tl.float32)
-                    + cda6_2 * qv2_1.to(tl.float32)
-                    - p6 * x1
-                )
-                if ACCUM_DX_BLOCKS:
-                    dx0 += tl.load(dx6_ptr + b_off + cols0, eviction_policy="evict_first").to(tl.float32)
-                    dx1 += tl.load(dx6_ptr + b_off + cols1, eviction_policy="evict_first").to(tl.float32)
-                tl.store(dx6_ptr + b_off + cols0, dx0.to(dx6_ptr.dtype.element_ty), eviction_policy="evict_first")
-                tl.store(dx6_ptr + b_off + cols1, dx1.to(dx6_ptr.dtype.element_ty), eviction_policy="evict_first")
             if (write_mask & 128) != 0:
                 l7_0 = tl.load(logits_ptr + (s_base + 7) * 3 + 0)
                 l7_1 = tl.load(logits_ptr + (s_base + 7) * 3 + 1)
@@ -3266,32 +3031,220 @@ def _residual_fused_bwd_kernel(
                     * rstd7
                     * rstd7
                 )
-                rs7 = rstd7 * scale
-                cw7_0, cw7_1, cw7_2 = rstd7 * w7_0, rstd7 * w7_1, rstd7 * w7_2
-                cda7_0, cda7_1, cda7_2 = rs7 * da7_0, rs7 * da7_1, rs7 * da7_2
+
+            if (write_mask & 256) != 0:
+                x0 = tl.load(partial_ptr + p_off + cols0, eviction_policy="evict_first").to(tl.float32)
+                x1 = tl.load(partial_ptr + p_off + cols1, eviction_policy="evict_first").to(tl.float32)
+                if HAS_SKIP_DXP:
+                    skip0 = tl.load(skip_dxp_ptr + p_off + cols0, eviction_policy="evict_first")
+                    skip1 = tl.load(skip_dxp_ptr + p_off + cols1, eviction_policy="evict_first")
+                rwp0 = tl.load(weights_ptr + (s_base + num_blocks) * 3 + 0)
+                rwp1 = tl.load(weights_ptr + (s_base + num_blocks) * 3 + 1)
+                rwp2 = tl.load(weights_ptr + (s_base + num_blocks) * 3 + 2)
+                rsp = rstd_p * scale
+                dxp0 = (rstd_p * rwp0) * dy0_0 + (rstd_p * rwp1) * dy1_0 + (rstd_p * rwp2) * dy2_0 - pp * x0
+                dxp1 = (rstd_p * rwp0) * dy0_1 + (rstd_p * rwp1) * dy1_1 + (rstd_p * rwp2) * dy2_1 - pp * x1
+                dxp0 += (rsp * dap0) * tl.load(queries_ptr + cols0).to(tl.float32)
+                dxp1 += (rsp * dap0) * tl.load(queries_ptr + cols1).to(tl.float32)
+                dxp0 += (rsp * dap1) * tl.load(queries_ptr + hidden + cols0).to(tl.float32)
+                dxp1 += (rsp * dap1) * tl.load(queries_ptr + hidden + cols1).to(tl.float32)
+                dxp0 += (rsp * dap2) * tl.load(queries_ptr + 2 * hidden + cols0).to(tl.float32)
+                dxp1 += (rsp * dap2) * tl.load(queries_ptr + 2 * hidden + cols1).to(tl.float32)
+                if HAS_SKIP_DXP:
+                    dxp0 += skip0.to(tl.float32)
+                    dxp1 += skip1.to(tl.float32)
+                tl.store(
+                    dx_partial_ptr + p_off + cols0,
+                    dxp0.to(dx_partial_ptr.dtype.element_ty),
+                    eviction_policy="evict_first",
+                )
+                tl.store(
+                    dx_partial_ptr + p_off + cols1,
+                    dxp1.to(dx_partial_ptr.dtype.element_ty),
+                    eviction_policy="evict_first",
+                )
+            if (write_mask & 1) != 0:
+                x0 = tl.load(b0_ptr + b_off + cols0, eviction_policy="evict_first").to(tl.float32)
+                x1 = tl.load(b0_ptr + b_off + cols1, eviction_policy="evict_first").to(tl.float32)
+                if ACCUM_DX_BLOCKS:
+                    acc0 = tl.load(dx0_ptr + b_off + cols0, eviction_policy="evict_first")
+                    acc1 = tl.load(dx0_ptr + b_off + cols1, eviction_policy="evict_first")
+                rw0 = tl.load(weights_ptr + (s_base + 0) * 3 + 0)
+                rw1 = tl.load(weights_ptr + (s_base + 0) * 3 + 1)
+                rw2 = tl.load(weights_ptr + (s_base + 0) * 3 + 2)
+                rs0 = rstd0 * scale
+                dx0 = (rstd0 * rw0) * dy0_0 + (rstd0 * rw1) * dy1_0 + (rstd0 * rw2) * dy2_0 - p0 * x0
+                dx1 = (rstd0 * rw0) * dy0_1 + (rstd0 * rw1) * dy1_1 + (rstd0 * rw2) * dy2_1 - p0 * x1
+                dx0 += (rs0 * da0_0) * tl.load(queries_ptr + cols0).to(tl.float32)
+                dx1 += (rs0 * da0_0) * tl.load(queries_ptr + cols1).to(tl.float32)
+                dx0 += (rs0 * da0_1) * tl.load(queries_ptr + hidden + cols0).to(tl.float32)
+                dx1 += (rs0 * da0_1) * tl.load(queries_ptr + hidden + cols1).to(tl.float32)
+                dx0 += (rs0 * da0_2) * tl.load(queries_ptr + 2 * hidden + cols0).to(tl.float32)
+                dx1 += (rs0 * da0_2) * tl.load(queries_ptr + 2 * hidden + cols1).to(tl.float32)
+                if ACCUM_DX_BLOCKS:
+                    dx0 += acc0.to(tl.float32)
+                    dx1 += acc1.to(tl.float32)
+                tl.store(dx0_ptr + b_off + cols0, dx0.to(dx0_ptr.dtype.element_ty), eviction_policy="evict_first")
+                tl.store(dx0_ptr + b_off + cols1, dx1.to(dx0_ptr.dtype.element_ty), eviction_policy="evict_first")
+            if (write_mask & 2) != 0:
+                x0 = tl.load(b1_ptr + b_off + cols0, eviction_policy="evict_first").to(tl.float32)
+                x1 = tl.load(b1_ptr + b_off + cols1, eviction_policy="evict_first").to(tl.float32)
+                if ACCUM_DX_BLOCKS:
+                    acc0 = tl.load(dx1_ptr + b_off + cols0, eviction_policy="evict_first")
+                    acc1 = tl.load(dx1_ptr + b_off + cols1, eviction_policy="evict_first")
+                rw0 = tl.load(weights_ptr + (s_base + 1) * 3 + 0)
+                rw1 = tl.load(weights_ptr + (s_base + 1) * 3 + 1)
+                rw2 = tl.load(weights_ptr + (s_base + 1) * 3 + 2)
+                rs1 = rstd1 * scale
+                dx0 = (rstd1 * rw0) * dy0_0 + (rstd1 * rw1) * dy1_0 + (rstd1 * rw2) * dy2_0 - p1 * x0
+                dx1 = (rstd1 * rw0) * dy0_1 + (rstd1 * rw1) * dy1_1 + (rstd1 * rw2) * dy2_1 - p1 * x1
+                dx0 += (rs1 * da1_0) * tl.load(queries_ptr + cols0).to(tl.float32)
+                dx1 += (rs1 * da1_0) * tl.load(queries_ptr + cols1).to(tl.float32)
+                dx0 += (rs1 * da1_1) * tl.load(queries_ptr + hidden + cols0).to(tl.float32)
+                dx1 += (rs1 * da1_1) * tl.load(queries_ptr + hidden + cols1).to(tl.float32)
+                dx0 += (rs1 * da1_2) * tl.load(queries_ptr + 2 * hidden + cols0).to(tl.float32)
+                dx1 += (rs1 * da1_2) * tl.load(queries_ptr + 2 * hidden + cols1).to(tl.float32)
+                if ACCUM_DX_BLOCKS:
+                    dx0 += acc0.to(tl.float32)
+                    dx1 += acc1.to(tl.float32)
+                tl.store(dx1_ptr + b_off + cols0, dx0.to(dx1_ptr.dtype.element_ty), eviction_policy="evict_first")
+                tl.store(dx1_ptr + b_off + cols1, dx1.to(dx1_ptr.dtype.element_ty), eviction_policy="evict_first")
+            if (write_mask & 4) != 0:
+                x0 = tl.load(b2_ptr + b_off + cols0, eviction_policy="evict_first").to(tl.float32)
+                x1 = tl.load(b2_ptr + b_off + cols1, eviction_policy="evict_first").to(tl.float32)
+                if ACCUM_DX_BLOCKS:
+                    acc0 = tl.load(dx2_ptr + b_off + cols0, eviction_policy="evict_first")
+                    acc1 = tl.load(dx2_ptr + b_off + cols1, eviction_policy="evict_first")
+                rw0 = tl.load(weights_ptr + (s_base + 2) * 3 + 0)
+                rw1 = tl.load(weights_ptr + (s_base + 2) * 3 + 1)
+                rw2 = tl.load(weights_ptr + (s_base + 2) * 3 + 2)
+                rs2 = rstd2 * scale
+                dx0 = (rstd2 * rw0) * dy0_0 + (rstd2 * rw1) * dy1_0 + (rstd2 * rw2) * dy2_0 - p2 * x0
+                dx1 = (rstd2 * rw0) * dy0_1 + (rstd2 * rw1) * dy1_1 + (rstd2 * rw2) * dy2_1 - p2 * x1
+                dx0 += (rs2 * da2_0) * tl.load(queries_ptr + cols0).to(tl.float32)
+                dx1 += (rs2 * da2_0) * tl.load(queries_ptr + cols1).to(tl.float32)
+                dx0 += (rs2 * da2_1) * tl.load(queries_ptr + hidden + cols0).to(tl.float32)
+                dx1 += (rs2 * da2_1) * tl.load(queries_ptr + hidden + cols1).to(tl.float32)
+                dx0 += (rs2 * da2_2) * tl.load(queries_ptr + 2 * hidden + cols0).to(tl.float32)
+                dx1 += (rs2 * da2_2) * tl.load(queries_ptr + 2 * hidden + cols1).to(tl.float32)
+                if ACCUM_DX_BLOCKS:
+                    dx0 += acc0.to(tl.float32)
+                    dx1 += acc1.to(tl.float32)
+                tl.store(dx2_ptr + b_off + cols0, dx0.to(dx2_ptr.dtype.element_ty), eviction_policy="evict_first")
+                tl.store(dx2_ptr + b_off + cols1, dx1.to(dx2_ptr.dtype.element_ty), eviction_policy="evict_first")
+            if (write_mask & 8) != 0:
+                x0 = tl.load(b3_ptr + b_off + cols0, eviction_policy="evict_first").to(tl.float32)
+                x1 = tl.load(b3_ptr + b_off + cols1, eviction_policy="evict_first").to(tl.float32)
+                if ACCUM_DX_BLOCKS:
+                    acc0 = tl.load(dx3_ptr + b_off + cols0, eviction_policy="evict_first")
+                    acc1 = tl.load(dx3_ptr + b_off + cols1, eviction_policy="evict_first")
+                rw0 = tl.load(weights_ptr + (s_base + 3) * 3 + 0)
+                rw1 = tl.load(weights_ptr + (s_base + 3) * 3 + 1)
+                rw2 = tl.load(weights_ptr + (s_base + 3) * 3 + 2)
+                rs3 = rstd3 * scale
+                dx0 = (rstd3 * rw0) * dy0_0 + (rstd3 * rw1) * dy1_0 + (rstd3 * rw2) * dy2_0 - p3 * x0
+                dx1 = (rstd3 * rw0) * dy0_1 + (rstd3 * rw1) * dy1_1 + (rstd3 * rw2) * dy2_1 - p3 * x1
+                dx0 += (rs3 * da3_0) * tl.load(queries_ptr + cols0).to(tl.float32)
+                dx1 += (rs3 * da3_0) * tl.load(queries_ptr + cols1).to(tl.float32)
+                dx0 += (rs3 * da3_1) * tl.load(queries_ptr + hidden + cols0).to(tl.float32)
+                dx1 += (rs3 * da3_1) * tl.load(queries_ptr + hidden + cols1).to(tl.float32)
+                dx0 += (rs3 * da3_2) * tl.load(queries_ptr + 2 * hidden + cols0).to(tl.float32)
+                dx1 += (rs3 * da3_2) * tl.load(queries_ptr + 2 * hidden + cols1).to(tl.float32)
+                if ACCUM_DX_BLOCKS:
+                    dx0 += acc0.to(tl.float32)
+                    dx1 += acc1.to(tl.float32)
+                tl.store(dx3_ptr + b_off + cols0, dx0.to(dx3_ptr.dtype.element_ty), eviction_policy="evict_first")
+                tl.store(dx3_ptr + b_off + cols1, dx1.to(dx3_ptr.dtype.element_ty), eviction_policy="evict_first")
+            if (write_mask & 16) != 0:
+                x0 = tl.load(b4_ptr + b_off + cols0, eviction_policy="evict_first").to(tl.float32)
+                x1 = tl.load(b4_ptr + b_off + cols1, eviction_policy="evict_first").to(tl.float32)
+                if ACCUM_DX_BLOCKS:
+                    acc0 = tl.load(dx4_ptr + b_off + cols0, eviction_policy="evict_first")
+                    acc1 = tl.load(dx4_ptr + b_off + cols1, eviction_policy="evict_first")
+                rw0 = tl.load(weights_ptr + (s_base + 4) * 3 + 0)
+                rw1 = tl.load(weights_ptr + (s_base + 4) * 3 + 1)
+                rw2 = tl.load(weights_ptr + (s_base + 4) * 3 + 2)
+                rs4 = rstd4 * scale
+                dx0 = (rstd4 * rw0) * dy0_0 + (rstd4 * rw1) * dy1_0 + (rstd4 * rw2) * dy2_0 - p4 * x0
+                dx1 = (rstd4 * rw0) * dy0_1 + (rstd4 * rw1) * dy1_1 + (rstd4 * rw2) * dy2_1 - p4 * x1
+                dx0 += (rs4 * da4_0) * tl.load(queries_ptr + cols0).to(tl.float32)
+                dx1 += (rs4 * da4_0) * tl.load(queries_ptr + cols1).to(tl.float32)
+                dx0 += (rs4 * da4_1) * tl.load(queries_ptr + hidden + cols0).to(tl.float32)
+                dx1 += (rs4 * da4_1) * tl.load(queries_ptr + hidden + cols1).to(tl.float32)
+                dx0 += (rs4 * da4_2) * tl.load(queries_ptr + 2 * hidden + cols0).to(tl.float32)
+                dx1 += (rs4 * da4_2) * tl.load(queries_ptr + 2 * hidden + cols1).to(tl.float32)
+                if ACCUM_DX_BLOCKS:
+                    dx0 += acc0.to(tl.float32)
+                    dx1 += acc1.to(tl.float32)
+                tl.store(dx4_ptr + b_off + cols0, dx0.to(dx4_ptr.dtype.element_ty), eviction_policy="evict_first")
+                tl.store(dx4_ptr + b_off + cols1, dx1.to(dx4_ptr.dtype.element_ty), eviction_policy="evict_first")
+            if (write_mask & 32) != 0:
+                x0 = tl.load(b5_ptr + b_off + cols0, eviction_policy="evict_first").to(tl.float32)
+                x1 = tl.load(b5_ptr + b_off + cols1, eviction_policy="evict_first").to(tl.float32)
+                if ACCUM_DX_BLOCKS:
+                    acc0 = tl.load(dx5_ptr + b_off + cols0, eviction_policy="evict_first")
+                    acc1 = tl.load(dx5_ptr + b_off + cols1, eviction_policy="evict_first")
+                rw0 = tl.load(weights_ptr + (s_base + 5) * 3 + 0)
+                rw1 = tl.load(weights_ptr + (s_base + 5) * 3 + 1)
+                rw2 = tl.load(weights_ptr + (s_base + 5) * 3 + 2)
+                rs5 = rstd5 * scale
+                dx0 = (rstd5 * rw0) * dy0_0 + (rstd5 * rw1) * dy1_0 + (rstd5 * rw2) * dy2_0 - p5 * x0
+                dx1 = (rstd5 * rw0) * dy0_1 + (rstd5 * rw1) * dy1_1 + (rstd5 * rw2) * dy2_1 - p5 * x1
+                dx0 += (rs5 * da5_0) * tl.load(queries_ptr + cols0).to(tl.float32)
+                dx1 += (rs5 * da5_0) * tl.load(queries_ptr + cols1).to(tl.float32)
+                dx0 += (rs5 * da5_1) * tl.load(queries_ptr + hidden + cols0).to(tl.float32)
+                dx1 += (rs5 * da5_1) * tl.load(queries_ptr + hidden + cols1).to(tl.float32)
+                dx0 += (rs5 * da5_2) * tl.load(queries_ptr + 2 * hidden + cols0).to(tl.float32)
+                dx1 += (rs5 * da5_2) * tl.load(queries_ptr + 2 * hidden + cols1).to(tl.float32)
+                if ACCUM_DX_BLOCKS:
+                    dx0 += acc0.to(tl.float32)
+                    dx1 += acc1.to(tl.float32)
+                tl.store(dx5_ptr + b_off + cols0, dx0.to(dx5_ptr.dtype.element_ty), eviction_policy="evict_first")
+                tl.store(dx5_ptr + b_off + cols1, dx1.to(dx5_ptr.dtype.element_ty), eviction_policy="evict_first")
+            if (write_mask & 64) != 0:
+                x0 = tl.load(b6_ptr + b_off + cols0, eviction_policy="evict_first").to(tl.float32)
+                x1 = tl.load(b6_ptr + b_off + cols1, eviction_policy="evict_first").to(tl.float32)
+                if ACCUM_DX_BLOCKS:
+                    acc0 = tl.load(dx6_ptr + b_off + cols0, eviction_policy="evict_first")
+                    acc1 = tl.load(dx6_ptr + b_off + cols1, eviction_policy="evict_first")
+                rw0 = tl.load(weights_ptr + (s_base + 6) * 3 + 0)
+                rw1 = tl.load(weights_ptr + (s_base + 6) * 3 + 1)
+                rw2 = tl.load(weights_ptr + (s_base + 6) * 3 + 2)
+                rs6 = rstd6 * scale
+                dx0 = (rstd6 * rw0) * dy0_0 + (rstd6 * rw1) * dy1_0 + (rstd6 * rw2) * dy2_0 - p6 * x0
+                dx1 = (rstd6 * rw0) * dy0_1 + (rstd6 * rw1) * dy1_1 + (rstd6 * rw2) * dy2_1 - p6 * x1
+                dx0 += (rs6 * da6_0) * tl.load(queries_ptr + cols0).to(tl.float32)
+                dx1 += (rs6 * da6_0) * tl.load(queries_ptr + cols1).to(tl.float32)
+                dx0 += (rs6 * da6_1) * tl.load(queries_ptr + hidden + cols0).to(tl.float32)
+                dx1 += (rs6 * da6_1) * tl.load(queries_ptr + hidden + cols1).to(tl.float32)
+                dx0 += (rs6 * da6_2) * tl.load(queries_ptr + 2 * hidden + cols0).to(tl.float32)
+                dx1 += (rs6 * da6_2) * tl.load(queries_ptr + 2 * hidden + cols1).to(tl.float32)
+                if ACCUM_DX_BLOCKS:
+                    dx0 += acc0.to(tl.float32)
+                    dx1 += acc1.to(tl.float32)
+                tl.store(dx6_ptr + b_off + cols0, dx0.to(dx6_ptr.dtype.element_ty), eviction_policy="evict_first")
+                tl.store(dx6_ptr + b_off + cols1, dx1.to(dx6_ptr.dtype.element_ty), eviction_policy="evict_first")
+            if (write_mask & 128) != 0:
                 x0 = tl.load(b7_ptr + b_off + cols0, eviction_policy="evict_first").to(tl.float32)
                 x1 = tl.load(b7_ptr + b_off + cols1, eviction_policy="evict_first").to(tl.float32)
-                dx0 = (
-                    cw7_0 * dy0_0
-                    + cw7_1 * dy1_0
-                    + cw7_2 * dy2_0
-                    + cda7_0 * qv0_0.to(tl.float32)
-                    + cda7_1 * qv1_0.to(tl.float32)
-                    + cda7_2 * qv2_0.to(tl.float32)
-                    - p7 * x0
-                )
-                dx1 = (
-                    cw7_0 * dy0_1
-                    + cw7_1 * dy1_1
-                    + cw7_2 * dy2_1
-                    + cda7_0 * qv0_1.to(tl.float32)
-                    + cda7_1 * qv1_1.to(tl.float32)
-                    + cda7_2 * qv2_1.to(tl.float32)
-                    - p7 * x1
-                )
                 if ACCUM_DX_BLOCKS:
-                    dx0 += tl.load(dx7_ptr + b_off + cols0, eviction_policy="evict_first").to(tl.float32)
-                    dx1 += tl.load(dx7_ptr + b_off + cols1, eviction_policy="evict_first").to(tl.float32)
+                    acc0 = tl.load(dx7_ptr + b_off + cols0, eviction_policy="evict_first")
+                    acc1 = tl.load(dx7_ptr + b_off + cols1, eviction_policy="evict_first")
+                rw0 = tl.load(weights_ptr + (s_base + 7) * 3 + 0)
+                rw1 = tl.load(weights_ptr + (s_base + 7) * 3 + 1)
+                rw2 = tl.load(weights_ptr + (s_base + 7) * 3 + 2)
+                rs7 = rstd7 * scale
+                dx0 = (rstd7 * rw0) * dy0_0 + (rstd7 * rw1) * dy1_0 + (rstd7 * rw2) * dy2_0 - p7 * x0
+                dx1 = (rstd7 * rw0) * dy0_1 + (rstd7 * rw1) * dy1_1 + (rstd7 * rw2) * dy2_1 - p7 * x1
+                dx0 += (rs7 * da7_0) * tl.load(queries_ptr + cols0).to(tl.float32)
+                dx1 += (rs7 * da7_0) * tl.load(queries_ptr + cols1).to(tl.float32)
+                dx0 += (rs7 * da7_1) * tl.load(queries_ptr + hidden + cols0).to(tl.float32)
+                dx1 += (rs7 * da7_1) * tl.load(queries_ptr + hidden + cols1).to(tl.float32)
+                dx0 += (rs7 * da7_2) * tl.load(queries_ptr + 2 * hidden + cols0).to(tl.float32)
+                dx1 += (rs7 * da7_2) * tl.load(queries_ptr + 2 * hidden + cols1).to(tl.float32)
+                if ACCUM_DX_BLOCKS:
+                    dx0 += acc0.to(tl.float32)
+                    dx1 += acc1.to(tl.float32)
                 tl.store(dx7_ptr + b_off + cols0, dx0.to(dx7_ptr.dtype.element_ty), eviction_policy="evict_first")
                 tl.store(dx7_ptr + b_off + cols1, dx1.to(dx7_ptr.dtype.element_ty), eviction_policy="evict_first")
     else:

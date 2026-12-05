@@ -228,6 +228,7 @@ def run_triton_inkling2_attention(
     *,
     output_gate: torch.Tensor | None = None,
     overwrite_bias: bool = False,
+    overwrite_gate: bool = False,
 ) -> torch.Tensor:
     """Direct Triton attention dispatch for callers that already verified shapes, dtypes, and ``uses_fused_inkling2_attention``."""
     batch, _, length, head_dim = query.shape
@@ -250,6 +251,7 @@ def run_triton_inkling2_attention(
             scaling,
             output_gate=output_gate,
             has_far=sliding_window is None or sliding_window > proj.shape[1],
+            overwrite_gate=overwrite_gate,
         )
     return fused_inkling2_attention(
         query,
@@ -264,6 +266,7 @@ def run_triton_inkling2_attention(
         output_gate=output_gate,
         has_far=sliding_window is None or sliding_window > position_bias.shape[-1],
         overwrite_bias=overwrite_bias,
+        overwrite_gate=overwrite_gate,
     )
 
 
@@ -417,6 +420,7 @@ def inkling2_relative_flex_attention(
     position_ids: torch.Tensor | None = None,
     output_gate: torch.Tensor | None = None,
     overwrite_bias: bool = False,
+    overwrite_gate: bool = False,
     **kwargs,
 ) -> tuple[torch.Tensor, None]:
     """``query`` ``[B, H, Q, D]``, ``key``/``value`` ``[B, KV, Q, D]``, ``position_bias`` the compact
@@ -498,6 +502,7 @@ def inkling2_relative_flex_attention(
                 scaling,
                 output_gate=output_gate,
                 has_far=sliding_window is None or sliding_window > proj.shape[1],
+                overwrite_gate=overwrite_gate,
             ), None
         position_bias = relative_states @ proj
 
@@ -530,6 +535,7 @@ def inkling2_relative_flex_attention(
             output_gate=output_gate,
             has_far=sliding_window is None or sliding_window > extent,
             overwrite_bias=overwrite_bias,
+            overwrite_gate=overwrite_gate,
         ), None
 
     # On CUDA with batch > 1, pack all batch rows along the sequence axis so FlexAttention runs once with B=1 (reusing

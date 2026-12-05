@@ -19,9 +19,14 @@ from halo.kernels.triton_launch import launch_triton_kernel, try_direct_launch
 _RCP_LN2 = tl.constexpr(1.4426950408889634)
 _SUPPORTED_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 _MAX_HEAD_DIM = 256
-# Chunk materialized bias above 512 MiB (8k/16k/32k and multi-batch 4k), holding one 384 MiB buffer overwritten
-# in place by dbias while keeping >=512 dKV CTAs per chunk on Hopper/Blackwell.
-_FACTORIZED_BIAS_BUDGET_BYTES = 512 * 1024 * 1024
+# Chunk materialized bias above 512 MiB by default (holding one 384 MiB buffer overwritten in place by dbias while
+# keeping >=512 dKV CTAs per chunk). When >=6 GiB VRAM is free on CUDA, raise the single-shot budget to 800 MiB so
+# 8k (768 MiB) avoids 48 backward rel @ proj recompute GEMMs while 16k/32k remain chunked.
+_FACTORIZED_BIAS_DEFAULT_BUDGET_BYTES = 512 * 1024 * 1024
+_FACTORIZED_BIAS_BUDGET_BYTES = _FACTORIZED_BIAS_DEFAULT_BUDGET_BYTES
+_FACTORIZED_BIAS_LARGE_BUDGET_BYTES = 800 * 1024 * 1024
+_FACTORIZED_BIAS_LARGE_MIN_FREE_BYTES = 6 * 1024 * 1024 * 1024
+_BIAS_HEADROOM_POLL_INTERVAL = 64
 # Split dKV across GQA heads when base CTA count under-subscribes Hopper/Blackwell SMs.
 _DKV_SPLIT_THRESHOLD_CTAS = 384
 _DKV_TARGET_CTAS = 768
@@ -29,6 +34,8 @@ _DKV_WAVE_EFF_THRESHOLD = 0.85
 _DKV_WAVE_EFF_TARGET = 0.90
 
 _device_sm_counts: dict[int, int] = {}
+_bias_usable_total: dict[int, int] = {}
+_bias_poll_count: dict[int, int] = {}
 
 
 def _device_sm_count(dev_idx: int) -> int:
@@ -39,6 +46,28 @@ def _device_sm_count(dev_idx: int) -> int:
         count = int(torch.cuda.get_device_properties(dev_idx).multi_processor_count)
         _device_sm_counts[dev_idx] = count
     return count
+
+
+def _has_bias_headroom(device: torch.device, required: int) -> bool:
+    allocated = torch.cuda.memory_allocated(device)
+    reserved = torch.cuda.memory_reserved(device)
+    cached_free = max(0, reserved - allocated)
+    if cached_free >= required:
+        return True
+    dev = device.index if device.index is not None else torch.cuda.current_device()
+    polls = _bias_poll_count.get(dev, 0) + 1
+    _bias_poll_count[dev] = polls
+    usable = _bias_usable_total.get(dev, 0)
+    # Refresh during initial warmup polls and inside the uncertainty band so non-PyTorch workspaces cannot mask OOMs.
+    if usable > 0 and polls > 4 and polls % _BIAS_HEADROOM_POLL_INTERVAL != 0:
+        est_free = usable - allocated
+        if est_free >= required + (2 << 30):
+            return True
+        if est_free < required - (1 << 30):
+            return False
+    cuda_free, _ = torch.cuda.mem_get_info(device)
+    _bias_usable_total[dev] = cuda_free + reserved
+    return cached_free + cuda_free >= required
 
 
 class FactorizedRelativeBias(NamedTuple):
@@ -52,9 +81,27 @@ def uses_fused_inkling2_attention() -> bool:
     return env_flag("HALO_INKLING2_TRITON_ATTN", default=True)
 
 
-def should_factorize_relative_bias(batch: int, heads: int, seq_len: int, extent: int, elem_size: int) -> bool:
-    """True when materializing ``[B, H, L, extent]`` exceeds ``_FACTORIZED_BIAS_BUDGET_BYTES``."""
-    return batch * heads * seq_len * extent * elem_size > _FACTORIZED_BIAS_BUDGET_BYTES
+def should_factorize_relative_bias(
+    batch: int,
+    heads: int,
+    seq_len: int,
+    extent: int,
+    elem_size: int,
+    *,
+    device: torch.device | None = None,
+) -> bool:
+    """True when materializing ``[B, H, L, extent]`` exceeds the active bias budget."""
+    nbytes = batch * heads * seq_len * extent * elem_size
+    if nbytes <= _FACTORIZED_BIAS_BUDGET_BYTES:
+        return False
+    return not (
+        device is not None
+        and device.type == "cuda"
+        and _FACTORIZED_BIAS_BUDGET_BYTES >= _FACTORIZED_BIAS_DEFAULT_BUDGET_BYTES
+        and nbytes <= _FACTORIZED_BIAS_LARGE_BUDGET_BYTES
+        and not torch.cuda.is_current_stream_capturing()
+        and _has_bias_headroom(device, _FACTORIZED_BIAS_LARGE_MIN_FREE_BYTES)
+    )
 
 
 def supports_fused_inkling2_attention(
@@ -611,6 +658,7 @@ def _inkling2_attn_bwd_preprocess_kernel(
     HAS_GATE: tl.constexpr,
     COMPUTE_DA: tl.constexpr,
     COMPUTE_DGATE: tl.constexpr,
+    IN_PLACE_DGATE: tl.constexpr,
     EVEN_D: tl.constexpr,
     EVEN_L: tl.constexpr,
     BLOCK_M: tl.constexpr,
@@ -675,17 +723,23 @@ def _inkling2_attn_bwd_preprocess_kernel(
                 tl.store(da_ptrs, da.to(da_ptr.dtype.element_ty), mask=md_mask)
         if COMPUTE_DGATE:
             dg = do_o * tl.sigmoid(-g)
-            dg_ptrs = (
-                dgate_ptr
-                + b * stride_dgb
-                + h * stride_dgh
-                + offs_m[:, None].to(tl.int64) * stride_dgl
-                + offs_d[None, :]
-            )
-            if EVEN_L and EVEN_D:
-                tl.store(dg_ptrs, dg.to(dgate_ptr.dtype.element_ty), eviction_policy="evict_first")
+            if IN_PLACE_DGATE:
+                if EVEN_L and EVEN_D:
+                    tl.store(g_ptrs, dg.to(gate_ptr.dtype.element_ty), eviction_policy="evict_first")
+                else:
+                    tl.store(g_ptrs, dg.to(gate_ptr.dtype.element_ty), mask=md_mask, eviction_policy="evict_first")
             else:
-                tl.store(dg_ptrs, dg.to(dgate_ptr.dtype.element_ty), mask=md_mask, eviction_policy="evict_first")
+                dg_ptrs = (
+                    dgate_ptr
+                    + b * stride_dgb
+                    + h * stride_dgh
+                    + offs_m[:, None].to(tl.int64) * stride_dgl
+                    + offs_d[None, :]
+                )
+                if EVEN_L and EVEN_D:
+                    tl.store(dg_ptrs, dg.to(dgate_ptr.dtype.element_ty), eviction_policy="evict_first")
+                else:
+                    tl.store(dg_ptrs, dg.to(dgate_ptr.dtype.element_ty), mask=md_mask, eviction_policy="evict_first")
 
     if COMPUTE_DSINK:
         lse_off = b * stride_lb + h * seq_len + offs_m
@@ -926,24 +980,27 @@ def _inkling2_attn_bwd_dq_dbias_kernel(
         s_shifted = qk * scale_log2 + (bias.to(tl.float32) * _RCP_LN2 - lse_log2[:, None])
         p = tl.math.exp2(tl.where(valid_pair, s_shifted, float("-inf")))
         ds = p * (dp - delta[:, None])
+        ds_k = ds.to(k.dtype)
 
         if COMPUTE_DBIAS:
             # Each (b, h, q, q - k) maps 1-to-1 to a unique (b, h, q, k): plain coalesced store, zero atomics.
             # Under store_mask (dist < extent), p=exp2(-inf)=0 wherever valid_pair is False so ds is already 0.
             if IN_PLACE_DBIAS:
+                db_out = ds_k if bias_ptr.dtype.element_ty == k.dtype else ds.to(bias_ptr.dtype.element_ty)
                 tl.store(
                     bias_row_ptrs - offs_n[None, :].to(tl.int64),
-                    ds.to(bias_ptr.dtype.element_ty),
+                    db_out,
                     mask=store_mask,
                 )
             else:
+                db_out = ds_k if dbias_ptr.dtype.element_ty == k.dtype else ds.to(dbias_ptr.dtype.element_ty)
                 tl.store(
                     dbias_row_ptrs - offs_n[None, :].to(tl.int64),
-                    ds.to(dbias_ptr.dtype.element_ty),
+                    db_out,
                     mask=store_mask,
                 )
         if COMPUTE_DQ:
-            dq = tl.dot(ds.to(k.dtype), k, acc=dq, input_precision=INPUT_PRECISION)
+            dq = tl.dot(ds_k, k, acc=dq, input_precision=INPUT_PRECISION)
         k0 += BLOCK_N
 
     if COMPUTE_DBIAS:
@@ -1618,7 +1675,8 @@ def _launch_bwd_preprocess_chunk(
     ds_buf = grad_sinks if grad_sinks is not None else sinks_3d
     g_buf = gate if gate is not None else out
     da_buf = grad_attn_out if grad_attn_out is not None else grad_out
-    dg_buf = grad_gate if grad_gate is not None else out
+    in_place_dgate = gate is not None and grad_gate is not None and gate.data_ptr() == grad_gate.data_ptr()
+    dg_buf = out if (grad_gate is None or in_place_dgate) else grad_gate
     so0, so2, so1, _ = out.stride()
     sdo0, sdo2, sdo1, _ = grad_out.stride()
     sg0, sg2, sg1, _ = g_buf.stride()
@@ -1659,6 +1717,7 @@ def _launch_bwd_preprocess_chunk(
         gate is not None,
         grad_attn_out is not None,
         grad_gate is not None,
+        in_place_dgate,
         even_d,
         even_l,
         prep_bm,
@@ -1717,6 +1776,7 @@ def _launch_bwd_preprocess_chunk(
                 "HAS_GATE": gate is not None,
                 "COMPUTE_DA": grad_attn_out is not None,
                 "COMPUTE_DGATE": grad_gate is not None,
+                "IN_PLACE_DGATE": in_place_dgate,
                 "EVEN_D": even_d,
                 "EVEN_L": even_l,
                 "BLOCK_M": prep_bm,
@@ -2325,6 +2385,7 @@ class _FusedInkling2Attention(torch.autograd.Function):
         output_gate: torch.Tensor | None = None,
         has_far: bool = False,
         overwrite_bias: bool = False,
+        overwrite_gate: bool = False,
     ) -> torch.Tensor:
         save_lse = any(ctx.needs_input_grad[:5]) or (output_gate is not None and ctx.needs_input_grad[9])
         out, tensors, meta = _run_inkling2_attention_fwd(
@@ -2347,6 +2408,9 @@ class _FusedInkling2Attention(torch.autograd.Function):
         ctx.scaling = float(scaling)
         ctx.meta = meta
         ctx.overwrite_bias = bool(overwrite_bias) and pb is position_bias
+        ctx.overwrite_gate = (
+            bool(overwrite_gate) and output_gate is not None and gate_c is output_gate and gate_c.is_contiguous()
+        )
         return out
 
     @staticmethod
@@ -2362,7 +2426,7 @@ class _FusedInkling2Attention(torch.autograd.Function):
         need_dgate = output_gate is not None and ctx.needs_input_grad[9]
         need_attn_bwd = need_dq or need_dk or need_dv or need_dbias
         if not (need_attn_bwd or need_dsink or need_dgate):
-            return None, None, None, None, None, None, None, None, None, None, None, None
+            return None, None, None, None, None, None, None, None, None, None, None, None, None
 
         if grad_out.dtype != query.dtype:
             grad_out = grad_out.to(query.dtype)
@@ -2391,7 +2455,19 @@ class _FusedInkling2Attention(torch.autograd.Function):
         else:
             grad_bias = None
         grad_sinks = _alloc_grad_matching_sinks(sinks_3d) if need_dsink else None
-        grad_gate = torch.empty_like(output_gate) if need_dgate else None
+        overwrite_gate = ctx.overwrite_gate and need_dgate
+        if overwrite_gate:
+            if getattr(ctx, "_gate_overwritten", False):
+                raise RuntimeError(
+                    "_FusedInkling2Attention backward with overwrite_gate=True does not support retain_graph=True: "
+                    "saved output_gate was already overwritten in place."
+                )
+            ctx._gate_overwritten = True
+            grad_gate = output_gate.detach()
+        elif need_dgate:
+            grad_gate = torch.empty_like(output_gate)
+        else:
+            grad_gate = None
 
         if batch > 0 and seq_len > 0:
             delta = torch.empty((batch, heads, seq_len), device=query.device, dtype=torch.float32)
@@ -2512,6 +2588,7 @@ class _FusedInkling2Attention(torch.autograd.Function):
             grad_gate,
             None,
             None,
+            None,
         )
 
 
@@ -2627,6 +2704,7 @@ class _FusedInkling2AttentionFactorized(torch.autograd.Function):
         scaling: float,
         output_gate: torch.Tensor | None = None,
         has_far: bool = False,
+        overwrite_gate: bool = False,
     ) -> torch.Tensor:
         save_lse = any(ctx.needs_input_grad[:6]) or (output_gate is not None and ctx.needs_input_grad[10])
         out, tensors, meta = _run_inkling2_attention_factorized_fwd(
@@ -2660,6 +2738,9 @@ class _FusedInkling2AttentionFactorized(torch.autograd.Function):
         )
         ctx.scaling = float(scaling)
         ctx.meta = meta
+        ctx.overwrite_gate = (
+            bool(overwrite_gate) and output_gate is not None and gate_c is output_gate and gate_c.is_contiguous()
+        )
         return out
 
     @staticmethod
@@ -2676,7 +2757,7 @@ class _FusedInkling2AttentionFactorized(torch.autograd.Function):
         need_dbias = need_dr or need_dproj
         need_attn_bwd = need_dq or need_dk or need_dv or need_dbias
         if not (need_attn_bwd or need_dsink or need_dgate):
-            return None, None, None, None, None, None, None, None, None, None, None, None
+            return None, None, None, None, None, None, None, None, None, None, None, None, None
 
         if grad_out.dtype != query.dtype:
             grad_out = grad_out.to(query.dtype)
@@ -2698,7 +2779,19 @@ class _FusedInkling2AttentionFactorized(torch.autograd.Function):
         )
         grad_proj_f32 = torch.zeros(proj.shape, device=proj.device, dtype=torch.float32) if need_dproj else None
         grad_sinks = _alloc_grad_matching_sinks(sinks_3d) if need_dsink else None
-        grad_gate = torch.empty_like(output_gate) if need_dgate else None
+        overwrite_gate = ctx.overwrite_gate and need_dgate
+        if overwrite_gate:
+            if getattr(ctx, "_gate_overwritten", False):
+                raise RuntimeError(
+                    "_FusedInkling2AttentionFactorized backward with overwrite_gate=True does not support "
+                    "retain_graph=True: saved output_gate was already overwritten in place."
+                )
+            ctx._gate_overwritten = True
+            grad_gate = output_gate.detach()
+        elif need_dgate:
+            grad_gate = torch.empty_like(output_gate)
+        else:
+            grad_gate = None
 
         if batch > 0 and seq_len > 0:
             b_chunk, kv_chunk = _resolve_factorized_chunks(
@@ -2842,6 +2935,7 @@ class _FusedInkling2AttentionFactorized(torch.autograd.Function):
             None,
             grad_gate,
             None,
+            None,
         )
 
 
@@ -2858,6 +2952,7 @@ def fused_inkling2_attention(
     output_gate: torch.Tensor | None = None,
     has_far: bool = False,
     overwrite_bias: bool = False,
+    overwrite_gate: bool = False,
 ) -> torch.Tensor:
     """Inkling 2 attention with relative bias, per-query sinks, and optional output sigmoid gate, returning contiguous
     ``[B, L, H, D]``."""
@@ -2866,7 +2961,19 @@ def fused_inkling2_attention(
             query, key, value, position_bias, sinks, first, valid, scaling, output_gate, has_far, save_lse=False
         )[0]
     return _FusedInkling2Attention.apply(
-        query, key, value, position_bias, sinks, first, valid, kv_q_end, scaling, output_gate, has_far, overwrite_bias
+        query,
+        key,
+        value,
+        position_bias,
+        sinks,
+        first,
+        valid,
+        kv_q_end,
+        scaling,
+        output_gate,
+        has_far,
+        overwrite_bias,
+        overwrite_gate,
     )
 
 
@@ -2883,6 +2990,7 @@ def fused_inkling2_attention_factorized(
     scaling: float,
     output_gate: torch.Tensor | None = None,
     has_far: bool = False,
+    overwrite_gate: bool = False,
 ) -> torch.Tensor:
     """Inkling 2 attention with chunked factorized relative bias and optional output sigmoid gate, returning contiguous
     ``[B, L, H, D]``."""
@@ -2902,7 +3010,19 @@ def fused_inkling2_attention_factorized(
             save_lse=False,
         )[0]
     return _FusedInkling2AttentionFactorized.apply(
-        query, key, value, relative_states, proj, sinks, first, valid, kv_q_end, scaling, output_gate, has_far
+        query,
+        key,
+        value,
+        relative_states,
+        proj,
+        sinks,
+        first,
+        valid,
+        kv_q_end,
+        scaling,
+        output_gate,
+        has_far,
+        overwrite_gate,
     )
 
 
@@ -3025,6 +3145,22 @@ def warm_inkling2_attention_kernels(
                             has_far=True,
                             use_wide_far=wide_far,
                         )
+                g_ip = torch.zeros_like(go0)
+                da0 = torch.empty((1, heads, seq_len, head_dim), device=device, dtype=dtype).transpose(1, 2)
+                for ds_opt in (None, torch.zeros_like(s0)):
+                    _launch_bwd_preprocess_chunk(
+                        out0,
+                        go0,
+                        lse0,
+                        s0,
+                        delta0,
+                        ds_opt,
+                        padded,
+                        even_d,
+                        gate=g_ip,
+                        grad_attn_out=da0,
+                        grad_gate=g_ip,
+                    )
                 for gated_nf in (False, True):
                     _launch_fwd_chunk(
                         q0,

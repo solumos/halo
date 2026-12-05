@@ -53,6 +53,7 @@ from halo.kernels.inkling2_residual import (
 )
 from halo.kernels.lowp.frozen_bank import (
     clear_prefetched_frozen_bank,
+    evict_persistent_for_headroom,
     try_prefetch_frozen_banks,
 )
 from halo.kernels.rms_norm import fused_rms_norm, supports_fused_rms_norm
@@ -1114,7 +1115,12 @@ def _relative_position_bias_from_states(
             and not hasattr(rel_mod.proj, "_local_tensor")
             and (uses_fused_inkling2_attention() if triton_attn_ok is None else triton_attn_ok)
             and should_factorize_relative_bias(
-                normed.shape[0], normed.shape[1], normed.shape[2], rel_mod.proj.shape[1], normed.element_size()
+                normed.shape[0],
+                normed.shape[1],
+                normed.shape[2],
+                rel_mod.proj.shape[1],
+                normed.element_size(),
+                device=normed.device,
             )
         ):
             return FactorizedRelativeBias(normed, rel_mod.proj)
@@ -1329,6 +1335,7 @@ def _maybe_prefetch_mlp_frozen_banks(
     n_tokens: int,
     *,
     extra_headroom_bytes: int = 0,
+    dual_extra_headroom_bytes: int = 0,
     banks: tuple[object, ...] | None = None,
     clear_existing: bool = True,
     fallback_smaller: bool = False,
@@ -1346,6 +1353,7 @@ def _maybe_prefetch_mlp_frozen_banks(
         dtype,
         n_tokens=n_tokens,
         extra_headroom_bytes=extra_headroom_bytes,
+        dual_extra_headroom_bytes=dual_extra_headroom_bytes,
         clear_existing=clear_existing,
         fallback_smaller=fallback_smaller,
         chain_from_bank=chain_from_bank,
@@ -1398,16 +1406,23 @@ def _decoder_layer_blocks_forward(
     n_tokens = hidden_states.shape[0] * hidden_states.shape[1]
     hidden_bytes = n_tokens * hidden_states.shape[-1] * dtype.itemsize
     # Reserve headroom for MLP dispatch/permute transients (12x [T, H] bf16); when launching prefetch before self_attn
-    # (overlaps dequant with FlashAttention + FSDP2 all-gather + Pass-2 zero-dispatch), also reserve attention transients.
+    # (overlaps dequant with FlashAttention + FSDP2 all-gather + Pass-2 zero-dispatch), also reserve attention
+    # transients, and reserve gate_up+glu transients (12x [T, H]) before prefetching down_proj alongside gate_up_proj.
     dispatch_headroom = 12 * hidden_bytes
-    early_attn_headroom = (512 << 20) + 8 * hidden_bytes
+    early_attn_headroom = (384 << 20) + 11 * hidden_bytes
     prefetch_device = hidden_states.device
     prefetched = False
     retry_banks: tuple[object, ...] = ()
     try:
         if cache is None:
+            if grad_enabled:
+                evict_persistent_for_headroom(prefetch_device, early_attn_headroom)
             prefetched, retry_banks, _ = _maybe_prefetch_mlp_frozen_banks(
-                self.mlp, dtype, n_tokens, extra_headroom_bytes=dispatch_headroom + early_attn_headroom
+                self.mlp,
+                dtype,
+                n_tokens,
+                extra_headroom_bytes=dispatch_headroom + early_attn_headroom,
+                dual_extra_headroom_bytes=dispatch_headroom,
             )
         if isinstance(self, inkling2_modeling.Inkling2FullDecoderLayer):
             if self.attention_input is None:
@@ -1495,6 +1510,7 @@ def _decoder_layer_blocks_forward(
                 dtype,
                 n_tokens,
                 extra_headroom_bytes=dispatch_headroom,
+                dual_extra_headroom_bytes=dispatch_headroom,
                 banks=retry_banks,
                 clear_existing=not prefetched,
                 fallback_smaller=False,
@@ -2696,21 +2712,30 @@ def _run_fused_gated_attention(
             attn_mod._inkling2_attn_fusion_plan = None
 
     q_i, k_i, k_wp_i, v_i, v_wp_i, rel_i, sink_i, gate_i = slot_pos
+    raw_outs_list: list[torch.Tensor | None] = list(raw_outs) if raw_outs is not None else []
+    del raw_outs
 
     if q_i >= 0:
-        q_states = raw_outs[q_i].view(*input_shape, -1, q_mod.head_dim)
-        query_states = _apply_head_norm_transposed(q_mod.norm, q_states, position_ids)
+        q_raw = raw_outs_list[q_i]
+        raw_outs_list[q_i] = None
+        query_states = _apply_head_norm_transposed(
+            q_mod.norm, q_raw.view(*input_shape, -1, q_mod.head_dim), position_ids
+        )
+        del q_raw
     else:
         query_states = q_mod(hidden_states, position_ids)
 
     if k_i >= 0:
+        k_raw = raw_outs_list[k_i]
+        raw_outs_list[k_i] = None
         if k_wp_i >= 0:
-            key_states = _apply_dynamic_conv_and_norm(
-                k_mod, raw_outs[k_i], raw_outs[k_wp_i], conv_mask, k_sconv_pos, input_shape
-            )
+            k_wp_raw = raw_outs_list[k_wp_i]
+            raw_outs_list[k_wp_i] = None
+            key_states = _apply_dynamic_conv_and_norm(k_mod, k_raw, k_wp_raw, conv_mask, k_sconv_pos, input_shape)
+            del k_wp_raw
         else:
             k_states = k_mod.sconv(
-                raw_outs[k_i],
+                k_raw,
                 key_hidden_states,
                 cache=None,
                 conv_mask=conv_mask,
@@ -2718,9 +2743,12 @@ def _run_fused_gated_attention(
                 **kwargs,
             )
             key_states = _apply_head_norm_transposed(k_mod.norm, k_states.view(*input_shape, -1, k_mod.head_dim))
+            del k_states
+        del k_raw
     elif k_kv_specs is not None:
         k_states, k_dyn = _apply_fused_shared_projections(key_hidden_states, k_kv_specs)
         key_states = _apply_dynamic_conv_and_norm(k_mod, k_states, k_dyn, conv_mask, k_sconv_pos, input_shape)
+        del k_states, k_dyn
     else:
         key_states = _run_fused_kv_projection(
             k_mod,
@@ -2734,13 +2762,16 @@ def _run_fused_gated_attention(
         )
 
     if v_i >= 0:
+        v_raw = raw_outs_list[v_i]
+        raw_outs_list[v_i] = None
         if v_wp_i >= 0:
-            value_states = _apply_dynamic_conv_and_norm(
-                v_mod, raw_outs[v_i], raw_outs[v_wp_i], conv_mask, v_sconv_pos, input_shape
-            )
+            v_wp_raw = raw_outs_list[v_wp_i]
+            raw_outs_list[v_wp_i] = None
+            value_states = _apply_dynamic_conv_and_norm(v_mod, v_raw, v_wp_raw, conv_mask, v_sconv_pos, input_shape)
+            del v_wp_raw
         else:
             v_states = v_mod.sconv(
-                raw_outs[v_i],
+                v_raw,
                 value_hidden_states,
                 cache=None,
                 conv_mask=conv_mask,
@@ -2748,9 +2779,12 @@ def _run_fused_gated_attention(
                 **kwargs,
             )
             value_states = _apply_head_norm_transposed(v_mod.norm, v_states.view(*input_shape, -1, v_mod.head_dim))
+            del v_states
+        del v_raw
     elif v_kv_specs is not None:
         v_states, v_dyn = _apply_fused_shared_projections(value_hidden_states, v_kv_specs)
         value_states = _apply_dynamic_conv_and_norm(v_mod, v_states, v_dyn, conv_mask, v_sconv_pos, input_shape)
+        del v_states, v_dyn
     else:
         value_states = _run_fused_kv_projection(
             v_mod,
@@ -2765,23 +2799,43 @@ def _run_fused_gated_attention(
 
     fresh_internal_bias = False
     if rel_i >= 0:
-        rel_states = raw_outs[rel_i].view(*input_shape, rel_mod.num_heads, -1)
-        position_bias = _relative_position_bias_from_states(rel_mod, rel_states, position_ids, triton_attn_ok=True)
+        rel_raw = raw_outs_list[rel_i]
+        raw_outs_list[rel_i] = None
+        position_bias = _relative_position_bias_from_states(
+            rel_mod, rel_raw.view(*input_shape, rel_mod.num_heads, -1), position_ids, triton_attn_ok=True
+        )
+        del rel_raw
         fresh_internal_bias = not isinstance(position_bias, FactorizedRelativeBias)
     else:
         position_bias = rel_mod(hidden_states, relative_distance, position_ids)
 
-    sinks_raw = raw_outs[sink_i] if sink_i >= 0 else sink_proj(hidden_states)
+    if sink_i >= 0:
+        sinks_raw = raw_outs_list[sink_i]
+        raw_outs_list[sink_i] = None
+    else:
+        sinks_raw = sink_proj(hidden_states)
     sinks = sinks_raw.transpose(1, 2).unsqueeze(-1)
-    gate_logits = (
-        raw_outs[gate_i]
-        if gate_i >= 0
-        else _apply_maybe_fused_lora_linear(gate_proj, hidden_states, autocast_dtype=ac_dtype)
-    )
+    if gate_i >= 0:
+        gate_logits = raw_outs_list[gate_i]
+        raw_outs_list[gate_i] = None
+        gate_from_fresh_linear = True
+    else:
+        gate_logits = _apply_maybe_fused_lora_linear(gate_proj, hidden_states, autocast_dtype=ac_dtype)
+        gate_from_fresh_linear = (
+            type(gate_proj) is nn.Linear
+            and not _has_module_hooks(gate_proj)
+            and not torch.nn.modules.module._global_forward_hooks
+        )
+    del raw_outs_list
 
     heads, head_dim = query_states.shape[1], query_states.shape[3]
     fused_gate = gate_logits.shape == (*input_shape, heads * head_dim) and gate_logits.device == query_states.device
     output_gate = gate_logits.reshape(*input_shape, heads, head_dim) if fused_gate else None
+    fresh_output_gate = (
+        fused_gate and gate_from_fresh_linear and gate_logits._base is None and gate_logits.is_contiguous()
+    )
+    if fused_gate:
+        del gate_logits
     batch_sz, seq_len = input_shape[0], input_shape[1]
     triton_mask_ok = attention_mask is None or (
         attention_mask.ndim == 2
@@ -2828,6 +2882,7 @@ def _run_fused_gated_attention(
             attn_mod.scaling,
             output_gate=output_gate,
             overwrite_bias=fresh_internal_bias,
+            overwrite_gate=fresh_output_gate,
         )
         attn_weights = None
     else:
@@ -2844,6 +2899,7 @@ def _run_fused_gated_attention(
             sinks=sinks,
             output_gate=output_gate,
             overwrite_bias=fresh_internal_bias,
+            overwrite_gate=fresh_output_gate,
             **kwargs,
         )
     attn_output = attn_output.reshape(*input_shape, -1)
