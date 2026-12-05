@@ -693,7 +693,8 @@ def test_encode_self_distill_batch_matches_row_and_checks_length_and_alignment(m
     )
     assert script._count_hintless_rows_fast(cat, ["answer", "sol"]) == 2
     assert script._count_hintless_rows_fast(Dataset.from_dict({"answer": [1, 2]}), ["answer"]) is None
-    assert script._count_hintless_rows_fast(ds.select([0, 1]), ["answer"]) is None
+    assert script._count_hintless_rows_fast(ds.select([0, 1]), ["answer"]) == 1
+    assert script._count_hintless_rows_fast(ds.select([0, 2]), ["answer"]) is None
     assert script._count_hintless_rows_fast(Dataset.from_dict({"answer": []}), ["answer"]) == 0
 
 
