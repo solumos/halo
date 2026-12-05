@@ -704,7 +704,18 @@ def test_peek_bpe_family_from_path_reads_past_large_added_tokens_header(tmp_path
         r"(?i:'s|'t|'re|'ve|'m|'ll|'d)?|"
         r"\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+"
     )
-    padding_tokens = [{"id": 200000 + i, "content": f"<|reserved_special_token_{i:04d}|>"} for i in range(2100)]
+    padding_tokens = [
+        {
+            "id": 200000 + i,
+            "content": f"<|reserved_special_token_{i:04d}|>",
+            "single_word": False,
+            "lstrip": False,
+            "rstrip": False,
+            "normalized": False,
+            "special": True,
+        }
+        for i in range(2100)
+    ]
     big_tok = {
         "added_tokens": padding_tokens,
         "normalizer": None,
