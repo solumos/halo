@@ -463,9 +463,7 @@ class _SteadyLaunch(NamedTuple):
     hp_start: int
     total_elems: int
     num_programs: int
-    entries: tuple[
-        tuple[Tensor, Tensor, int, weakref.ref[Tensor], int, weakref.ref[Tensor], int, int, bool, int], ...
-    ]
+    entries: tuple[tuple[Tensor, Tensor, int, weakref.ref[Tensor], int, weakref.ref[Tensor], int, int, bool, int], ...]
     all_plain: bool
     all_dtensor: bool
     g_dtype: torch.dtype
@@ -1556,8 +1554,11 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                     host_i64_np,
                     packed.view(torch.float32).numpy(),
                 )
-                index = packed[: launch.idx_elems].view(_INDEX_ROWS, n_upd).pin_memory().to(
-                    launch.device, non_blocking=True
+                index = (
+                    packed[: launch.idx_elems]
+                    .view(_INDEX_ROWS, n_upd)
+                    .pin_memory()
+                    .to(launch.device, non_blocking=True)
                 )
                 hparams = (
                     packed[launch.hp_start :]
