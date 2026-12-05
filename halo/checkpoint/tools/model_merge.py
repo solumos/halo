@@ -214,6 +214,7 @@ def _merge_ties(
             abs_delta = delta.abs()
             thresh = abs_delta.flatten().kthvalue(delta.numel() - k + 1).values
             delta = torch.where(abs_delta >= thresh, delta, torch.zeros_like(delta))
+            del abs_delta
         deltas.append(delta)
     stacked = torch.stack(deltas, dim=0)
     elected_sign = torch.sign(stacked.sum(dim=0))

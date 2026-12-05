@@ -303,11 +303,12 @@ def load_full_state_dict(checkpoint_dir: str, device: str = "cpu") -> dict[str, 
         paths = [layout.path(shard_file) for shard_file in layout.shard_files]
         for path in paths:
             advise_willneed(path)
+        st_device = str(device) if isinstance(device, torch.device) else device
         local_world = max(1, int(os.environ.get("LOCAL_WORLD_SIZE", "1")))
         workers = min(_MAX_SHARD_READ_WORKERS, max(1, available_cpu_count() // local_world), len(paths))
         if torch.device(device).type == "cpu" and workers > 1:
             pool = ThreadPoolExecutor(max_workers=workers)
-            futures = [pool.submit(_safetensors_load_file, path, device=device) for path in paths]
+            futures = [pool.submit(_safetensors_load_file, path, device=st_device) for path in paths]
             try:
                 state_dict: dict[str, torch.Tensor] = {}
                 for fut in futures:
@@ -320,7 +321,7 @@ def load_full_state_dict(checkpoint_dir: str, device: str = "cpu") -> dict[str, 
             return state_dict
         state_dict = {}
         for path in paths:
-            state_dict.update(_safetensors_load_file(path, device=device))
+            state_dict.update(_safetensors_load_file(path, device=st_device))
         return state_dict
     if layout.legacy_bin is not None:
         return torch.load(layout.path(layout.legacy_bin), map_location=device, weights_only=True)

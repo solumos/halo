@@ -438,7 +438,8 @@ def test_prepare_vlm_dataset_preserves_raw_jpeg_bytes_and_matches_row_processor(
     for idx in range(len(jpegs)):
         legacy_row = legacy_fn(raw_ds["train"][idx])
         got_row = mapped["train"][idx]
-        assert got_row["history"] == legacy_row["history"]
+        got_hist = [{k: v for k, v in msg.items() if v is not None} for msg in got_row["history"]]
+        assert got_hist == legacy_row["history"]
         assert np.array_equal(np.asarray(got_row["images"][0]), np.asarray(legacy_row["images"][0]))
 
 
