@@ -8,9 +8,17 @@ import logging
 
 import liger_kernel.transformers.model.gpt_oss as liger_gpt_oss_modeling
 import torch
+import torch.nn as nn
 import torch.nn.functional as F
 import transformers.models.gpt_oss.modeling_gpt_oss as gpt_oss_modeling
 
+from halo.env import uses_gpt_oss_bshd_rope, uses_gpt_oss_fused_qkv
+from halo.kernels.bshd_rotary import (
+    bshd_qk_half_rotary_inplace,
+    bshd_qkv_half_rotary_inplace,
+    supports_bshd_qk_rotary,
+    supports_bshd_qkv_rotary,
+)
 from halo.kernels.histogram import sync_free_bincount, sync_free_masked_bincount
 from halo.models.attention.gpt_oss_sinks import FLASH_SINK_ATTN_IMPLEMENTATIONS, SKIP_FLASH_SINKS_ATTR
 from halo.models.gradient_checkpointing import patch_layer_forward
@@ -86,6 +94,40 @@ def _batched_load_balancing_loss_func(
 _batched_load_balancing_loss_func._halo_batched_aux_loss = True
 
 
+def _is_plain_linear(module: object) -> bool:
+    return (
+        type(module) is nn.Linear
+        and not module._forward_hooks
+        and not module._forward_pre_hooks
+        and not module._backward_hooks
+        and not module._backward_pre_hooks
+    )
+
+
+def _can_fuse_qkv(attn) -> bool:
+    if not uses_gpt_oss_fused_qkv():
+        return False
+    q_proj, k_proj, v_proj = attn.q_proj, attn.k_proj, attn.v_proj
+    if not (_is_plain_linear(q_proj) and _is_plain_linear(k_proj) and _is_plain_linear(v_proj)):
+        return False
+    qw, kw, vw = q_proj.weight, k_proj.weight, v_proj.weight
+    if hasattr(qw, "_local_tensor") or hasattr(kw, "_local_tensor") or hasattr(vw, "_local_tensor"):
+        return False
+    if qw.dtype != kw.dtype or qw.dtype != vw.dtype or qw.device != kw.device or qw.device != vw.device:
+        return False
+    if q_proj.in_features != k_proj.in_features or q_proj.in_features != v_proj.in_features:
+        return False
+    qb, kb, vb = q_proj.bias, k_proj.bias, v_proj.bias
+    if (qb is None) != (kb is None) or (qb is None) != (vb is None):
+        return False
+    if qb is not None:
+        if hasattr(qb, "_local_tensor") or hasattr(kb, "_local_tensor") or hasattr(vb, "_local_tensor"):
+            return False
+        if qb.dtype != kb.dtype or qb.dtype != vb.dtype or qb.device != kb.device or qb.device != vb.device:
+            return False
+    return True
+
+
 def patch_gpt_oss_attention_sinks_fast_path() -> None:
     """Pass ``s_aux=None`` to FA3/FA4 when sinks are neutralized, dispatching the faster sink-less kernel and skipping
     per-layer ``s_aux.to(query.dtype)`` casts while keeping ``attn.sinks`` as a frozen parameter."""
@@ -104,13 +146,45 @@ def patch_gpt_oss_attention_sinks_fast_path() -> None:
     def forward(self, hidden_states, position_embeddings, attention_mask, cache=None, **kwargs):
         input_shape = hidden_states.shape[:-1]
         hidden_shape = (*input_shape, -1, self.head_dim)
-
-        query_states = self.q_proj(hidden_states).view(hidden_shape).transpose(1, 2)
-        key_states = self.k_proj(hidden_states).view(hidden_shape).transpose(1, 2)
-        value_states = self.v_proj(hidden_states).view(hidden_shape).transpose(1, 2)
-
         cos, sin = position_embeddings
-        query_states, key_states = gpt_oss_modeling.apply_rotary_pos_emb(query_states, key_states, cos, sin)
+        use_bshd_rope = hidden_states.is_cuda and uses_gpt_oss_bshd_rope()
+
+        if _can_fuse_qkv(self):
+            q_proj, k_proj, v_proj = self.q_proj, self.k_proj, self.v_proj
+            w_qkv = torch.cat((q_proj.weight, k_proj.weight, v_proj.weight), dim=0)
+            b_qkv = torch.cat((q_proj.bias, k_proj.bias, v_proj.bias), dim=0) if q_proj.bias is not None else None
+            qkv = F.linear(hidden_states, w_qkv, b_qkv)
+            q_size, k_size, v_size = q_proj.out_features, k_proj.out_features, v_proj.out_features
+            n_heads_q = q_size // self.head_dim
+            n_heads_k = k_size // self.head_dim
+            if use_bshd_rope and supports_bshd_qkv_rotary(qkv, cos, sin, n_heads_q, n_heads_k, self.head_dim):
+                qkv = bshd_qkv_half_rotary_inplace(qkv, cos, sin, n_heads_q, n_heads_k, self.head_dim)
+                q_flat, k_flat, v_flat = qkv.split((q_size, k_size, v_size), dim=-1)
+                query_states = q_flat.view(hidden_shape).transpose(1, 2)
+                key_states = k_flat.view(hidden_shape).transpose(1, 2)
+                value_states = v_flat.view(hidden_shape).transpose(1, 2)
+            else:
+                q_flat, k_flat, v_flat = qkv.split((q_size, k_size, v_size), dim=-1)
+                query_states, key_states = gpt_oss_modeling.apply_rotary_pos_emb(
+                    q_flat.view(hidden_shape).transpose(1, 2),
+                    k_flat.view(hidden_shape).transpose(1, 2),
+                    cos,
+                    sin,
+                )
+                value_states = v_flat.view(hidden_shape).transpose(1, 2)
+        else:
+            q_bshd = self.q_proj(hidden_states).view(hidden_shape)
+            k_bshd = self.k_proj(hidden_states).view(hidden_shape)
+            v_bshd = self.v_proj(hidden_states).view(hidden_shape)
+            if use_bshd_rope and supports_bshd_qk_rotary(q_bshd, k_bshd, cos, sin):
+                q_bshd, k_bshd = bshd_qk_half_rotary_inplace(q_bshd, k_bshd, cos, sin)
+                query_states = q_bshd.transpose(1, 2)
+                key_states = k_bshd.transpose(1, 2)
+            else:
+                query_states, key_states = gpt_oss_modeling.apply_rotary_pos_emb(
+                    q_bshd.transpose(1, 2), k_bshd.transpose(1, 2), cos, sin
+                )
+            value_states = v_bshd.transpose(1, 2)
 
         if cache is not None:
             key_states, value_states = cache.update(key_states, value_states, self.layer_idx, kwargs=kwargs)

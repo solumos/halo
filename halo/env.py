@@ -139,6 +139,16 @@ def uses_ep_slice_mm() -> bool:
     return env_flag("HALO_EP_SLICE_MM", True)
 
 
+def uses_gpt_oss_fused_qkv() -> bool:
+    """Whether ``GptOssAttention.forward`` fuses plain ``q_proj``/``k_proj``/``v_proj`` into one ``F.linear`` call."""
+    return env_flag("HALO_GPTOSS_FUSED_QKV", True)
+
+
+def uses_gpt_oss_bshd_rope() -> bool:
+    """Whether ``GptOssAttention.forward`` applies in-place BSHD half-width RoPE in native ``cos`` dtype."""
+    return env_flag("HALO_GPTOSS_BSHD_ROPE", True)
+
+
 def uses_fused_moe_routing() -> bool:
     """Whether single-group ``EPGroupLimitedMoELayerBase`` routing uses the fused Triton kernel on CUDA."""
     return env_flag("HALO_FUSED_MOE_ROUTING", True)

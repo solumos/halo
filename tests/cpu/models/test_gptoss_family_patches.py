@@ -10,11 +10,13 @@ import torch
 import transformers.models.gpt_oss.modeling_gpt_oss as gpt_oss_modeling
 from transformers import GptOssConfig, GptOssForCausalLM
 
+from halo.env import env_pinned
 from halo.models.attention.gpt_oss_sinks import SKIP_FLASH_SINKS_ATTR, SinksPolicy, apply_sinks_policy
 from halo.models.families.gpt_oss import (
     UPSTREAM_LIGER_LOAD_BALANCING_LOSS_FUNC,
     UPSTREAM_LOAD_BALANCING_LOSS_FUNC,
     _batched_load_balancing_loss_func,
+    _can_fuse_qkv,
     apply_gpt_oss_patches,
 )
 
@@ -172,6 +174,49 @@ def test_apply_gpt_oss_patches_is_idempotent_and_patches_both_modules():
     assert isinstance(out.aux_loss, torch.Tensor)
     assert torch.isfinite(out.aux_loss)
     out.loss.backward()
+
+
+def test_fused_qkv_matches_unfused_forward_and_backward_and_respects_guards():
+    apply_gpt_oss_patches()
+    model_fused, _ = _tiny_gpt_oss("eager")
+    model_unfused, _ = _tiny_gpt_oss("eager")
+    model_unfused.load_state_dict(model_fused.state_dict())
+
+    attn_fused = model_fused.model.layers[0].self_attn
+    attn_unfused = model_unfused.model.layers[0].self_attn
+    assert _can_fuse_qkv(attn_fused) is True
+
+    # Guard rejects hooks and env override.
+    handle = attn_fused.q_proj.register_forward_hook(lambda m, i, o: o)
+    try:
+        assert _can_fuse_qkv(attn_fused) is False
+    finally:
+        handle.remove()
+    with env_pinned("HALO_GPTOSS_FUSED_QKV", "0"):
+        assert _can_fuse_qkv(attn_fused) is False
+
+    torch.manual_seed(7)
+    x0 = torch.randn(2, 6, model_fused.config.hidden_size)
+    angles = torch.randn(2, 6, model_fused.config.head_dim // 2)
+    cos, sin = angles.cos(), angles.sin()
+    go = torch.randn_like(x0)
+
+    x_f = x0.clone().requires_grad_(True)
+    x_u = x0.clone().requires_grad_(True)
+    with env_pinned("HALO_GPTOSS_FUSED_QKV", "1"):
+        out_f, _ = attn_fused(x_f, (cos, sin), attention_mask=None)
+    with env_pinned("HALO_GPTOSS_FUSED_QKV", "0"):
+        out_u, _ = attn_unfused(x_u, (cos, sin), attention_mask=None)
+
+    torch.testing.assert_close(out_f, out_u, rtol=1e-5, atol=1e-5)
+    (out_f * go).sum().backward()
+    (out_u * go).sum().backward()
+    torch.testing.assert_close(x_f.grad, x_u.grad, rtol=1e-5, atol=1e-5)
+    for name in ("q_proj", "k_proj", "v_proj", "o_proj"):
+        pf = getattr(attn_fused, name)
+        pu = getattr(attn_unfused, name)
+        torch.testing.assert_close(pf.weight.grad, pu.weight.grad, rtol=1e-5, atol=1e-5)
+        torch.testing.assert_close(pf.bias.grad, pu.bias.grad, rtol=1e-5, atol=1e-5)
 
 
 if __name__ == "__main__":
