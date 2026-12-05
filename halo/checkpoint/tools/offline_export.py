@@ -365,7 +365,7 @@ def build_streaming_checkpoint_plan(
     if not stored_dtypes:
         return None
     plan = build_key_plan(stored_dtypes, live_state, namespace.conversions, namespace.base_model_prefix)
-    if plan.live_groups() or any(target != src for target, src in plan.live_renames().items()):
+    if any(plan.live_groups()) or any(target != src for target, src in plan.live_renames().items()):
         return None
     present_tensor_ids = {id(live_state[key]) for key in stored_dtypes}
     # Bail out when two stored keys alias one tied parameter so from_pretrained + save_pretrained deduplicates them.
