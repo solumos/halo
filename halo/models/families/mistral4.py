@@ -113,6 +113,11 @@ def _log_fallback(reason: str) -> None:
         )
 
 
+def _norm_eps(norm: nn.Module) -> float:
+    eps = getattr(norm, "variance_epsilon", None)
+    return eps if eps is not None else getattr(norm, "eps", 1e-6)
+
+
 def _has_no_hooks(module: nn.Module) -> bool:
     return not (
         module._forward_hooks
@@ -242,7 +247,7 @@ def _resolve_direct_flash(
         return None
     if mistral4_modeling.ALL_ATTENTION_FUNCTIONS.get_interface(impl, None) is not flash_attention_forward:
         return None
-    if not has_varlen_keys and flash_utils._is_packed_sequence(position_ids, batch_size):
+    if batch_size == 1 and not has_varlen_keys and flash_utils._is_packed_sequence(position_ids, batch_size):
         return None
     backend = _direct_flash_backend(impl)
     if backend is None:
@@ -295,8 +300,6 @@ def _build_forward(original):
             w_qkv_a = torch.cat((self.q_a_proj.weight, self.kv_a_proj_with_mqa.weight), dim=0)
             qkv_a = F.linear(hidden_states, w_qkv_a)
             if _can_fuse_qkv_a_norms(self, qkv_a):
-                q_eps = getattr(self.q_a_layernorm, "variance_epsilon", getattr(self.q_a_layernorm, "eps", 1e-6))
-                kv_eps = getattr(self.kv_a_layernorm, "variance_epsilon", getattr(self.kv_a_layernorm, "eps", 1e-6))
                 q_normed, kv_normed, k_rot = fused_dual_llama_rms_norm_split(
                     qkv_a,
                     self.q_a_layernorm.weight,
@@ -304,8 +307,8 @@ def _build_forward(original):
                     self.q_lora_rank,
                     self.kv_lora_rank,
                     self.qk_rope_head_dim,
-                    q_eps,
-                    kv_eps,
+                    _norm_eps(self.q_a_layernorm),
+                    _norm_eps(self.kv_a_layernorm),
                 )
                 q_states = q_proj_mod(q_normed)
             else:
@@ -493,8 +496,9 @@ def _build_decoder_forward(original):
         )
         post_norm = self.post_attention_layernorm
         if _can_fuse_post_attention_norm(post_norm, residual, hidden_states):
-            eps = getattr(post_norm, "variance_epsilon", getattr(post_norm, "eps", 1e-6))
-            residual, hidden_states = residual_add_llama_rms_norm(residual, hidden_states, post_norm.weight, eps)
+            residual, hidden_states = residual_add_llama_rms_norm(
+                residual, hidden_states, post_norm.weight, _norm_eps(post_norm)
+            )
         else:
             hidden_states = residual + hidden_states
             residual = hidden_states

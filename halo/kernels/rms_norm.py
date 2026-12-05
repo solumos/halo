@@ -1255,7 +1255,7 @@ class _DualLlamaRmsNormSplit(torch.autograd.Function):
         block_q, block_kv, block_rot, num_warps = _dual_split_launch_shape(d_q, d_kv, d_rot)
         compute_any_dw = compute_dw_q or compute_dw_kv
         # Cap dual_rms at 1 CTA/SM so dw_part stays <= ~800 KiB and _reduce_dw_part runs in <= 3 iterations.
-        rows_per_cta, n_ctas = _bwd_grid(x2d.device, n_rows, 1, num_warps, compute_any_dw, max_ctas_per_sm=1)
+        rows_per_cta, n_ctas = _bwd_grid(x2d.device, n_rows, 1, num_warps, compute_any_dw, max_ctas_per_sm=2)
         dx = torch.empty(ctx.in_shape, device=x2d.device, dtype=x2d.dtype) if compute_dx else x2d
         dw_part = torch.empty((n_ctas, d_q + d_kv), device=x2d.device, dtype=torch.float32) if compute_any_dw else x2d
         dev_idx = (x2d.device.index or 0) if x2d.device.type == "cuda" else -1

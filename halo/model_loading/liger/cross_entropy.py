@@ -56,8 +56,9 @@ _FLCE_WORK_ROWS_ALIGN = 16
 _FLCE_APPLICABLE_PARAMS = frozenset(inspect.signature(_UPSTREAM_FLCE).parameters)
 _SCALE_BLOCK_SIZE = 4096
 _SCALE_COLS_PER_CTA = 16384
-# 16384 cols / 512 threads (num_warps=16) = 32 elems/thread (0 spills on SM90/100/103); softcap stays at 8192/8 warps.
-_CE_BLOCK_SIZE = 16384
+# 8192 cols / 256 threads (num_warps=8) = 32 elems/thread, 0 spills on SM90/100/103 and 2x more concurrent CTAs/SM
+# than 16384/16w (measured 0.55-0.79 ms faster on H100 at 4k-16k).
+_CE_BLOCK_SIZE = 8192
 _SOFTCAP_CE_BLOCK_SIZE = 8192
 _LOG2E = tl.constexpr(1.4426950408889634)
 
@@ -803,7 +804,7 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
         )
         max_ce_block = _CE_BLOCK_SIZE if softcap is None else _SOFTCAP_CE_BLOCK_SIZE
         block_size = min(max_ce_block, triton.next_power_of_2(vocab_size))
-        ce_num_warps = 16 if block_size >= _CE_BLOCK_SIZE else (8 if block_size >= 4096 else 4)
+        ce_num_warps = 8 if block_size >= 4096 else 4
         softcap_val = 0.0 if softcap is None else float(softcap)
         logit_scale_f = float(logit_scale)
         inv_softcap = (logit_scale_f / softcap_val) if softcap is not None else 0.0

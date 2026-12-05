@@ -309,12 +309,12 @@ print("SOFTCAP_CE_PAD_GRAD_PASS")
 
 
 @pytest.mark.parametrize("capability", [90, 100, 103])
-@pytest.mark.parametrize("has_softcap", [False, True], ids=["plain_16k", "softcap_8k"])
+@pytest.mark.parametrize("has_softcap", [False, True], ids=["plain_8k", "softcap_8k"])
 def test_softcap_scale_ce_block_has_zero_local_spills(capability, has_softcap):
-    """Offline PTX compile confirms ``BLOCK_SIZE=16384/16w`` (plain) and ``8192/8w`` (softcap) have zero local-memory
-    spills on SM90/100/103."""
+    """Offline PTX compile confirms ``BLOCK_SIZE=8192/8w`` (plain and softcap) has zero local-memory spills on
+    SM90/100/103."""
     block_size = cross_entropy._SOFTCAP_CE_BLOCK_SIZE if has_softcap else cross_entropy._CE_BLOCK_SIZE
-    num_warps = 8 if has_softcap else 16
+    num_warps = 8
     src = ASTSource(
         fn=cross_entropy._softcap_scale_ce_kernel,
         signature={

@@ -11,7 +11,9 @@ from triton.compiler import CompiledKernel
 from triton.runtime.jit import JITFunction
 
 _DEFAULT_CURRENT_STREAM = torch.cuda.current_stream
+_DEFAULT_CURRENT_DEVICE = torch.cuda.current_device
 _GET_RAW_STREAM = getattr(torch._C, "_cuda_getCurrentRawStream", None)
+_GET_DEVICE = getattr(torch._C, "_cuda_getDevice", None)
 _TRITON_RT_KNOBS = triton.knobs.runtime
 _TRITON_COMP_KNOBS = triton.knobs.compilation
 
@@ -36,12 +38,6 @@ def _direct_launch_allowed(jit_fn: JITFunction) -> bool:
         or _TRITON_COMP_KNOBS.instrumentation_mode
         or getattr(jit_fn, "pre_run_hooks", True)
     )
-
-
-def _current_raw_stream(device_index: int) -> int:
-    if _GET_RAW_STREAM is not None and torch.cuda.current_stream is _DEFAULT_CURRENT_STREAM:
-        return _GET_RAW_STREAM(device_index)
-    return torch.cuda.current_stream(device_index).cuda_stream
 
 
 def _globals_are_immutable(jit_fn: JITFunction) -> bool:
@@ -82,9 +78,33 @@ def try_direct_launch(
     if device_index < 0 or ptr_align_or != 0:
         return False
     entry = _compiled_launches.get(cache_key)
-    if entry is None or not _direct_launch_allowed(jit_fn) or device_index != torch.cuda.current_device():
+    if entry is None:
         return False
-    stream = _current_raw_stream(device_index)
+    rt = _TRITON_RT_KNOBS
+    if (
+        rt.interpret
+        or rt.debug
+        or _TRITON_COMP_KNOBS.instrumentation_mode
+        or getattr(jit_fn, "pre_run_hooks", True)
+    ):
+        return False
+    for hook in (rt.launch_enter_hook, rt.launch_exit_hook, rt.add_stages_inspection_hook):
+        if hook is not None:
+            calls = getattr(hook, "calls", None)
+            if calls is None or calls:
+                return False
+    cur_dev = (
+        _GET_DEVICE()
+        if (_GET_DEVICE is not None and torch.cuda.current_device is _DEFAULT_CURRENT_DEVICE)
+        else torch.cuda.current_device()
+    )
+    if device_index != cur_dev:
+        return False
+    stream = (
+        _GET_RAW_STREAM(device_index)
+        if (_GET_RAW_STREAM is not None and torch.cuda.current_stream is _DEFAULT_CURRENT_STREAM)
+        else torch.cuda.current_stream(device_index).cuda_stream
+    )
     if entry[0]:
         _, c_launch, fn_handle, coop, pdl, packed_meta, arg_ann, k_sig, tail = entry
         c_launch(
@@ -103,7 +123,7 @@ def try_direct_launch(
             None,
             arg_ann,
             k_sig,
-            runtime_args + tail,
+            runtime_args + tail if tail else runtime_args,
         )
         return True
     _, run, fn_handle, packed_meta, tail = entry
