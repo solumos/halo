@@ -153,9 +153,9 @@ def _moe_routing_bwd_kernel(
         if HAS_SAVED_SCORES:
             # Full-E softmax Jacobian: dL/d_logit_e = p_e * (dL/dp_e - sum_m p_m * dL/dp_m).
             if EVEN_E:
-                scores = tl.load(
-                    saved_scores_ptr + row * row_stride + cols, eviction_policy="evict_first"
-                ).to(tl.float32)
+                scores = tl.load(saved_scores_ptr + row * row_stride + cols, eviction_policy="evict_first").to(
+                    tl.float32
+                )
             else:
                 scores = tl.load(
                     saved_scores_ptr + row * row_stride + cols,
@@ -222,9 +222,7 @@ def _launch_moe_routing_fwd(
     topk_idx = torch.empty((n_tokens, top_k), dtype=torch.long, device=device)
     topk_weights = torch.empty((n_tokens, top_k), dtype=torch.float32, device=device)
     raw_scores = torch.empty((n_tokens, top_k), dtype=torch.float32, device=device) if save_for_bwd else None
-    saved_scores = (
-        torch.empty((n_tokens, num_experts), dtype=torch.float32, device=device) if save_scores else None
-    )
+    saved_scores = torch.empty((n_tokens, num_experts), dtype=torch.float32, device=device) if save_scores else None
 
     if n_tokens > 0:
         e_pad = max(16, triton.next_power_of_2(num_experts))

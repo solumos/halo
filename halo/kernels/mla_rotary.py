@@ -975,10 +975,7 @@ def _mla_qkv_launch_shape(
     block_rope_half = max(16, triton.next_power_of_2(d_rope // 2))
     block_v = max(16, triton.next_power_of_2(d_v))
     even_dims = (
-        d_nope == block_nope
-        and d_rope == 2 * block_rope_half
-        and d_v == block_v
-        and num_heads % _KV_HEAD_TILE == 0
+        d_nope == block_nope and d_rope == 2 * block_rope_half and d_v == block_v and num_heads % _KV_HEAD_TILE == 0
     )
     n_head_tiles = triton.cdiv(num_heads, _KV_HEAD_TILE)
     reduce_tile = min(32, max(_KV_HEAD_TILE, triton.next_power_of_2(num_heads)))

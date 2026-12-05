@@ -419,7 +419,13 @@ def fused_rotary_pos_emb_single(
         if not torch.is_grad_enabled() or not x.requires_grad:
             x4 = _prepare_4d(x, unsqueeze_dim)
             out, _ = _launch_rotary(
-                x4, None, cos, sin, out_q_dtype=torch.promote_types(x4.dtype, cos.dtype), out_k_dtype=None, is_bwd=False
+                x4,
+                None,
+                cos,
+                sin,
+                out_q_dtype=torch.promote_types(x4.dtype, cos.dtype),
+                out_k_dtype=None,
+                is_bwd=False,
             )
             return out.transpose(1, 2) if unsqueeze_dim == 2 else out
         return _FusedRotarySingle.apply(x, cos, sin, unsqueeze_dim)

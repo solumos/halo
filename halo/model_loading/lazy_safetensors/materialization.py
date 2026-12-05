@@ -283,7 +283,9 @@ class SafetensorsWeightLoader:
             if isinstance(op, FanIn)
             for sibling in op.siblings
         }
-        is_param_by_key = {plan.model_key: isinstance(_target_tensor(model, plan.model_key), nn.Parameter) for plan in live}
+        is_param_by_key = {
+            plan.model_key: isinstance(_target_tensor(model, plan.model_key), nn.Parameter) for plan in live
+        }
 
         def _install(plan: WeightPlan, tensor: torch.Tensor) -> bool:
             sharded = plan.action == WeightAction.EXPERT_SHARD

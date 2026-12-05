@@ -78,7 +78,9 @@ def _launch_relu2_fwd(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         key = (_relu2_fwd_kernel, dev_idx, x_c.dtype)
         args = (x_c, out, n)
         if not try_launch_triton_cached(_relu2_fwd_kernel, grid, key, dev_idx, align_or, args):
-            launch_triton_kernel(_relu2_fwd_kernel, grid, key, dev_idx, align_or, args, {"BLOCK": _BLOCK, "num_warps": 4})
+            launch_triton_kernel(
+                _relu2_fwd_kernel, grid, key, dev_idx, align_or, args, {"BLOCK": _BLOCK, "num_warps": 4}
+            )
     return x_c, out
 
 
