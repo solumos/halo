@@ -104,12 +104,17 @@ print("INTERP_MOE_ROUTING_PASS")
     def test_offline_ptx_compile_sm90_sm100_sm103(self) -> None:
         """Compile forward and backward routing kernels offline across Hopper (sm_90) and Blackwell (sm_100/103)
         and verify zero spills, zero bar.sync, zero shared memory, and 128-bit v4 vectorization."""
+        self.assertEqual(_routing_num_warps(512, use_softmax=False), 1)
+        self.assertEqual(_routing_num_warps(512, use_softmax=True), 2)
+        cases = (
+            (128, 4, 4, False),
+            (128, 4, 4, True),
+            (512, 8, 8, False),
+        )
         for cc in (90, 100, 103):
             target = GPUTarget("cuda", cc, 32)
-            for use_softmax in (False, True):
-                e_pad = 128
-                k_pad = 4
-                num_warps = _routing_num_warps(e_pad)
+            for e_pad, top_k, k_pad, use_softmax in cases:
+                num_warps = _routing_num_warps(e_pad, use_softmax=use_softmax)
                 for save_for_bwd in (False, True):
                     fwd_src = ASTSource(
                         fn=_moe_routing_fwd_kernel,
@@ -125,7 +130,7 @@ print("INTERP_MOE_ROUTING_PASS")
                             "routed_scaling_factor": "fp32",
                         },
                         constexprs={
-                            "TOP_K": 4,
+                            "TOP_K": top_k,
                             "K_PAD": k_pad,
                             "E_PAD": e_pad,
                             "EVEN_E": True,
@@ -161,7 +166,7 @@ print("INTERP_MOE_ROUTING_PASS")
                         "routed_scaling_factor": "fp32",
                     },
                     constexprs={
-                        "TOP_K": 4,
+                        "TOP_K": top_k,
                         "E_PAD": e_pad,
                         "EVEN_E": True,
                         "USE_SOFTMAX": use_softmax,

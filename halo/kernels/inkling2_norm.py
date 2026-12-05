@@ -64,7 +64,6 @@ def _unweighted_rms_norm_fwd_kernel(
         out_ptr + rows[:, None] * dim + cols[None, :],
         out.to(out_ptr.dtype.element_ty),
         mask=mask,
-        eviction_policy="evict_first",
     )
 
 
@@ -98,7 +97,6 @@ def _unweighted_rms_norm_bwd_kernel(
         dx_ptr + rows[:, None] * dim + cols[None, :],
         dx.to(dx_ptr.dtype.element_ty),
         mask=mask,
-        eviction_policy="evict_first",
     )
 
 
@@ -195,21 +193,7 @@ def _l2_clip_fwd_kernel(
     else:
         out_row = row_idx
     if full_tile:
-        if EVICT_STREAMING:
-            tl.store(
-                out_ptr + out_row[:, None] * dim + cols[None, :],
-                y.to(out_ptr.dtype.element_ty),
-                eviction_policy="evict_first",
-            )
-        else:
-            tl.store(out_ptr + out_row[:, None] * dim + cols[None, :], y.to(out_ptr.dtype.element_ty))
-    elif EVICT_STREAMING:
-        tl.store(
-            out_ptr + out_row[:, None] * dim + cols[None, :],
-            y.to(out_ptr.dtype.element_ty),
-            mask=mask,
-            eviction_policy="evict_first",
-        )
+        tl.store(out_ptr + out_row[:, None] * dim + cols[None, :], y.to(out_ptr.dtype.element_ty))
     else:
         tl.store(out_ptr + out_row[:, None] * dim + cols[None, :], y.to(out_ptr.dtype.element_ty), mask=mask)
 
@@ -369,24 +353,9 @@ def _l2_clip_bwd_kernel(
     if WRITE_X:
         dx = du * s[None, :] if HAS_SCALE else du
         if full_tile:
-            if EVICT_STREAMING:
-                tl.store(
-                    dx_ptr + row_idx[:, None] * dim + cols[None, :],
-                    dx.to(dx_ptr.dtype.element_ty),
-                    eviction_policy="evict_first",
-                )
-            else:
-                tl.store(dx_ptr + row_idx[:, None] * dim + cols[None, :], dx.to(dx_ptr.dtype.element_ty))
+            tl.store(dx_ptr + row_idx[:, None] * dim + cols[None, :], dx.to(dx_ptr.dtype.element_ty))
         else:
-            if EVICT_STREAMING:
-                tl.store(
-                    dx_ptr + row_idx[:, None] * dim + cols[None, :],
-                    dx.to(dx_ptr.dtype.element_ty),
-                    mask=mask,
-                    eviction_policy="evict_first",
-                )
-            else:
-                tl.store(dx_ptr + row_idx[:, None] * dim + cols[None, :], dx.to(dx_ptr.dtype.element_ty), mask=mask)
+            tl.store(dx_ptr + row_idx[:, None] * dim + cols[None, :], dx.to(dx_ptr.dtype.element_ty), mask=mask)
     if WRITE_SCALE and not FROM_OUT:
         if full_tile:
             ds = tl.sum(du * x, axis=0)
@@ -482,17 +451,17 @@ def _l2_clip_multihead_fwd_kernel(
         rd_off = tl.arange(0, BLOCK_RD)
         out_ptrs = out_ptr + ((b * num_heads + h_off[:, None]) * seq_len + t0) * DIM + rd_off[None, :]
         if full_tile:
-            tl.store(out_ptrs, y_flat, eviction_policy="evict_first")
+            tl.store(out_ptrs, y_flat)
         else:
             rem_elems = (seq_len - t0) * DIM
-            tl.store(out_ptrs, y_flat, mask=(rd_off < rem_elems)[None, :], eviction_policy="evict_first")
+            tl.store(out_ptrs, y_flat, mask=(rd_off < rem_elems)[None, :])
     else:
         y_flat = tl.reshape(y_cast, (BLOCK_R, BLOCK_HD))
         out_ptrs = out_ptr + tok_off[:, None] * row_stride + (h0 * DIM + hd_off[None, :])
         if full_tile:
-            tl.store(out_ptrs, y_flat, eviction_policy="evict_first")
+            tl.store(out_ptrs, y_flat)
         else:
-            tl.store(out_ptrs, y_flat, mask=t_mask[:, None], eviction_policy="evict_first")
+            tl.store(out_ptrs, y_flat, mask=t_mask[:, None])
 
 
 @triton.jit(do_not_specialize=["seq_len", "num_heads", "pos_batch_stride", "pos_seq_stride"])
@@ -588,20 +557,20 @@ def _l2_clip_multihead_bwd_kernel(
             dx_flat = tl.reshape(tl.permute(dx3.to(dx_ptr.dtype.element_ty), (1, 0, 2)), (BLOCK_R, BLOCK_HD))
             dx_ptrs = dx_ptr + tok_off[:, None] * row_stride + (h0 * DIM + hd_off[None, :])
             if full_tile:
-                tl.store(dx_ptrs, dx_flat, eviction_policy="evict_first")
+                tl.store(dx_ptrs, dx_flat)
             else:
-                tl.store(dx_ptrs, dx_flat, mask=t_mask[:, None], eviction_policy="evict_first")
+                tl.store(dx_ptrs, dx_flat, mask=t_mask[:, None])
         return
 
     if TRANSPOSE_OUT:
         rd_off = tl.arange(0, BLOCK_RD)
         hr_ptrs = ((b * num_heads + h_off[:, None]) * seq_len + t0) * DIM + rd_off[None, :]
         if full_tile:
-            dy_hr = tl.load(dy_ptr + hr_ptrs, eviction_policy="evict_first")
+            dy_hr_raw = tl.load(dy_ptr + hr_ptrs, eviction_policy="evict_first")
         else:
             rd_mask = (rd_off < (seq_len - t0) * DIM)[None, :]
-            dy_hr = tl.load(dy_ptr + hr_ptrs, mask=rd_mask, other=0.0, eviction_policy="evict_first")
-        dy3 = tl.permute(tl.reshape(dy_hr, (BLOCK_H, BLOCK_R, DIM)), (1, 0, 2)).to(tl.float32)
+            dy_hr_raw = tl.load(dy_ptr + hr_ptrs, mask=rd_mask, other=0.0, eviction_policy="evict_first")
+        dy3 = tl.permute(tl.reshape(dy_hr_raw, (BLOCK_H, BLOCK_R, DIM)), (1, 0, 2)).to(tl.float32)
     else:
         row_ptrs = tok_off[:, None] * row_stride + (h0 * DIM + hd_off[None, :])
         if full_tile:
@@ -666,9 +635,9 @@ def _l2_clip_multihead_bwd_kernel(
             dx_flat = dx_flat * s[None, :]
         dx_ptrs = dx_ptr + tok_off[:, None] * row_stride + (h0 * DIM + hd_off[None, :])
         if full_tile:
-            tl.store(dx_ptrs, dx_flat.to(dx_ptr.dtype.element_ty), eviction_policy="evict_first")
+            tl.store(dx_ptrs, dx_flat.to(dx_ptr.dtype.element_ty))
         else:
-            tl.store(dx_ptrs, dx_flat.to(dx_ptr.dtype.element_ty), mask=t_mask[:, None], eviction_policy="evict_first")
+            tl.store(dx_ptrs, dx_flat.to(dx_ptr.dtype.element_ty), mask=t_mask[:, None])
     if WRITE_SCALE and not FROM_OUT:
         du_rh = tl.reshape(du3, (BLOCK_R, BLOCK_HD))
         if full_tile:

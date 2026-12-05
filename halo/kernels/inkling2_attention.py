@@ -94,6 +94,8 @@ def _resolve_tma_flags(
     align_or: int,
     min_tensor_bytes: int,
     strides_ok: bool,
+    *,
+    allow_warp_spec: bool = True,
 ) -> tuple[bool, bool]:
     """Return ``(use_tma, warp_specialize)`` for SM90+ TMA inner-loop loads and SM100+ Blackwell warp specialization."""
     if (
@@ -114,7 +116,7 @@ def _resolve_tma_flags(
     if cc < 90:
         return False, False
     _ensure_triton_allocator()
-    warp_spec = cc >= 100 and env_flag("HALO_INKLING2_ATTN_WARP_SPEC", default=True)
+    warp_spec = allow_warp_spec and cc >= 100 and env_flag("HALO_INKLING2_ATTN_WARP_SPEC", default=True)
     return True, warp_spec
 
 
@@ -2615,6 +2617,8 @@ def _launch_bwd_dkv_chunk(
         )
         & 15
     ) | (all_int_or >> 31)
+    # Triton 3.6's TritonGPUHoistTMEMAlloc asserts on nested outer-GQA-loop + inner warp_specialize in bwd_dkv,
+    # so keep TMA enabled on SM90/100/103 while keeping warp_specialize on fwd and bwd_dq.
     use_tma, warp_spec = _resolve_tma_flags(
         dev_idx,
         query.dtype,
@@ -2632,6 +2636,7 @@ def _launch_bwd_dkv_chunk(
         and sq1 == seq_len * sq2
         and sdo1 == seq_len * sdo2
         and heads * seq_len < (1 << 31),
+        allow_warp_spec=False,
     )
     dkv_key = (
         _inkling2_attn_bwd_dkv_kernel,

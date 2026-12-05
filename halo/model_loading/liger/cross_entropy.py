@@ -61,6 +61,8 @@ _FLCE_FROZEN_HEAD_LOGITS_BUDGET_BYTES = 1024 * 1024 * 1024
 _FLCE_FROZEN_HEAD_MIN_FREE_BYTES = 3 * 1024 * 1024 * 1024
 _FLCE_FROZEN_HEAD_LARGE_BUDGET_BYTES = 2 * 1024 * 1024 * 1024
 _FLCE_FROZEN_HEAD_LARGE_MIN_FREE_BYTES = 6 * 1024 * 1024 * 1024
+_FLCE_FROZEN_HEAD_XL_BUDGET_BYTES = 4 * 1024 * 1024 * 1024
+_FLCE_FROZEN_HEAD_XL_MIN_FREE_BYTES = 12 * 1024 * 1024 * 1024
 _FLCE_LARGE_VRAM_LOGITS_BUDGET_BYTES = 1024 * 1024 * 1024
 _FLCE_XL_VRAM_LOGITS_BUDGET_BYTES = 2048 * 1024 * 1024
 _FLCE_APPLICABLE_PARAMS = frozenset(inspect.signature(_UPSTREAM_FLCE).parameters)
@@ -1262,12 +1264,19 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
             cached_free = max(0, torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device))
             can_upgrade = not weight_needs_grad and full_logits_bytes > _FLCE_LOGITS_BUDGET_BYTES
             want_large = can_upgrade and full_logits_bytes > _FLCE_FROZEN_HEAD_LOGITS_BUDGET_BYTES
+            want_xl = want_large and full_logits_bytes > _FLCE_FROZEN_HEAD_LARGE_BUDGET_BYTES
             min_cached = (
-                _FLCE_FROZEN_HEAD_LARGE_MIN_FREE_BYTES
-                if want_large
-                else (_FLCE_FROZEN_HEAD_MIN_FREE_BYTES if can_upgrade else _FLCE_LOW_VRAM_MIN_FREE_BYTES)
+                _FLCE_FROZEN_HEAD_XL_MIN_FREE_BYTES
+                if want_xl
+                else (
+                    _FLCE_FROZEN_HEAD_LARGE_MIN_FREE_BYTES
+                    if want_large
+                    else (_FLCE_FROZEN_HEAD_MIN_FREE_BYTES if can_upgrade else _FLCE_LOW_VRAM_MIN_FREE_BYTES)
+                )
             )
-            if want_large and cached_free >= _FLCE_FROZEN_HEAD_LARGE_MIN_FREE_BYTES:
+            if want_xl and cached_free >= _FLCE_FROZEN_HEAD_XL_MIN_FREE_BYTES:
+                logits_budget = _FLCE_FROZEN_HEAD_XL_BUDGET_BYTES
+            elif want_large and not want_xl and cached_free >= _FLCE_FROZEN_HEAD_LARGE_MIN_FREE_BYTES:
                 logits_budget = _FLCE_FROZEN_HEAD_LARGE_BUDGET_BYTES
             elif can_upgrade and not want_large and cached_free >= _FLCE_FROZEN_HEAD_MIN_FREE_BYTES:
                 logits_budget = _FLCE_FROZEN_HEAD_LOGITS_BUDGET_BYTES
@@ -1284,7 +1293,9 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
                     cached_free = max(0, torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device))
                     cuda_free, _ = torch.cuda.mem_get_info(device)
                     live_free = cached_free + cuda_free
-                if want_large and not evicted and live_free >= _FLCE_FROZEN_HEAD_LARGE_MIN_FREE_BYTES:
+                if want_xl and not evicted and live_free >= _FLCE_FROZEN_HEAD_XL_MIN_FREE_BYTES:
+                    logits_budget = _FLCE_FROZEN_HEAD_XL_BUDGET_BYTES
+                elif want_large and not evicted and live_free >= _FLCE_FROZEN_HEAD_LARGE_MIN_FREE_BYTES:
                     logits_budget = _FLCE_FROZEN_HEAD_LARGE_BUDGET_BYTES
                 elif can_upgrade and not evicted and live_free >= _FLCE_FROZEN_HEAD_MIN_FREE_BYTES:
                     logits_budget = _FLCE_FROZEN_HEAD_LOGITS_BUDGET_BYTES

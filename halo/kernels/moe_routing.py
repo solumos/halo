@@ -6,6 +6,7 @@ from __future__ import annotations
 import torch
 import triton
 import triton.language as tl
+from torch.autograd.function import once_differentiable
 
 from halo.kernels.triton_launch import launch_triton_kernel, try_direct_launch
 
@@ -13,10 +14,10 @@ MAX_FUSED_ROUTING_EXPERTS = 512
 MAX_FUSED_ROUTING_TOP_K = 16
 
 
-def _routing_num_warps(e_pad: int) -> int:
-    """1 warp for ``e_pad <= 128`` (zero ``bar.sync``, zero shared memory, full 128-bit ``.v4.b32`` vectorization),
-    2 warps for ``<= 512`` (384-expert MoEs)."""
-    if e_pad <= 128:
+def _routing_num_warps(e_pad: int, *, use_softmax: bool = True) -> int:
+    """1 warp for ``e_pad <= 128`` and sigmoid ``e_pad <= 512`` (zero ``bar.sync``, zero shared memory, full 128-bit
+    ``.v4.b32`` vectorization), 2 warps for softmax ``<= 512``."""
+    if e_pad <= 128 or (e_pad <= 512 and not use_softmax):
         return 1
     if e_pad <= 512:
         return 2
@@ -236,7 +237,7 @@ def _launch_moe_routing_fwd(
     if n_tokens > 0:
         e_pad = max(16, triton.next_power_of_2(num_experts))
         k_pad = max(4, triton.next_power_of_2(top_k))
-        num_warps = _routing_num_warps(e_pad)
+        num_warps = _routing_num_warps(e_pad, use_softmax=use_softmax)
         bias_c = bias.contiguous() if has_bias else logits_c
         raw_buf = raw_scores if raw_scores is not None else topk_weights
         saved_buf = saved_scores if saved_scores is not None else logits_c
@@ -336,18 +337,19 @@ class _FusedMoERouting(torch.autograd.Function):
         return topk_idx, topk_weights
 
     @staticmethod
+    @once_differentiable
     def backward(ctx, _idx_grad, grad_weights):
         if grad_weights is None or not ctx.needs_input_grad[0]:
             return None, None, None, None, None, None, None
         topk_idx, raw_scores, saved_scores = ctx.saved_tensors
-        grad_w_c = grad_weights.contiguous()
+        grad_w_c = grad_weights if grad_weights.is_contiguous() else grad_weights.contiguous()
         n_tokens = grad_w_c.shape[0]
         num_experts = ctx.num_experts
         grad_logits = torch.empty((n_tokens, num_experts), dtype=ctx.logits_dtype, device=grad_w_c.device)
 
         if n_tokens > 0:
             e_pad = max(16, triton.next_power_of_2(num_experts))
-            num_warps = _routing_num_warps(e_pad)
+            num_warps = _routing_num_warps(e_pad, use_softmax=ctx.use_softmax)
             saved_buf = saved_scores if ctx.has_saved_scores else grad_w_c
             dev_idx = (grad_w_c.device.index or 0) if grad_w_c.device.type == "cuda" else -1
             align_or = (

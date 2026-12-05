@@ -990,19 +990,11 @@ def _residual_fused_fwd_kernel(
                     tl.store(out_rstd_ptr + row, out_rstd)
                 nw0 = tl.load(norm_w_ptr + cols0).to(tl.float32)
                 nw1 = tl.load(norm_w_ptr + cols1).to(tl.float32)
-                tl.store(
-                    out_ptr + p_off + cols0,
-                    (acc0 * out_rstd * nw0).to(out_ptr.dtype.element_ty),
-                    eviction_policy="evict_first",
-                )
-                tl.store(
-                    out_ptr + p_off + cols1,
-                    (acc1 * out_rstd * nw1).to(out_ptr.dtype.element_ty),
-                    eviction_policy="evict_first",
-                )
+                tl.store(out_ptr + p_off + cols0, (acc0 * out_rstd * nw0).to(out_ptr.dtype.element_ty))
+                tl.store(out_ptr + p_off + cols1, (acc1 * out_rstd * nw1).to(out_ptr.dtype.element_ty))
             else:
-                tl.store(out_ptr + p_off + cols0, acc0, eviction_policy="evict_first")
-                tl.store(out_ptr + p_off + cols1, acc1, eviction_policy="evict_first")
+                tl.store(out_ptr + p_off + cols0, acc0)
+                tl.store(out_ptr + p_off + cols1, acc1)
         elif SINGLE_TILE:
             acc = cp * xp
             if num_blocks > 0:
@@ -1030,10 +1022,9 @@ def _residual_fused_fwd_kernel(
                     out_ptr + p_off + cols,
                     (acc * out_rstd * nw).to(out_ptr.dtype.element_ty),
                     mask=in_col,
-                    eviction_policy="evict_first",
                 )
             else:
-                tl.store(out_ptr + p_off + cols, acc, mask=in_col, eviction_policy="evict_first")
+                tl.store(out_ptr + p_off + cols, acc, mask=in_col)
         elif FUSE_RMS_NORM:
             sq_y = tl.full([], 0.0, tl.float32)
             for start in range(0, hidden, BLOCK_H):
@@ -1641,40 +1632,28 @@ def _residual_fused_fwd_kernel(
                 tl.store(out_rstd_ptr + row * 3 + 2, or2)
             nw0 = tl.load(norm_w_ptr + cols0).to(tl.float32)
             nw1 = tl.load(norm_w_ptr + cols1).to(tl.float32)
-            tl.store(
-                out_ptr + p_off + cols0, (y0_0 * or0 * nw0).to(out_ptr.dtype.element_ty), eviction_policy="evict_first"
-            )
-            tl.store(
-                out_ptr + p_off + cols1, (y0_1 * or0 * nw1).to(out_ptr.dtype.element_ty), eviction_policy="evict_first"
-            )
+            tl.store(out_ptr + p_off + cols0, (y0_0 * or0 * nw0).to(out_ptr.dtype.element_ty))
+            tl.store(out_ptr + p_off + cols1, (y0_1 * or0 * nw1).to(out_ptr.dtype.element_ty))
 
             nw0 = tl.load(norm_w_ptr + hidden + cols0).to(tl.float32)
             nw1 = tl.load(norm_w_ptr + hidden + cols1).to(tl.float32)
             o1 = (row + num_rows) * hidden
-            tl.store(
-                out_ptr + o1 + cols0, (y1_0 * or1 * nw0).to(out_ptr.dtype.element_ty), eviction_policy="evict_first"
-            )
-            tl.store(
-                out_ptr + o1 + cols1, (y1_1 * or1 * nw1).to(out_ptr.dtype.element_ty), eviction_policy="evict_first"
-            )
+            tl.store(out_ptr + o1 + cols0, (y1_0 * or1 * nw0).to(out_ptr.dtype.element_ty))
+            tl.store(out_ptr + o1 + cols1, (y1_1 * or1 * nw1).to(out_ptr.dtype.element_ty))
 
             nw0 = tl.load(norm_w_ptr + 2 * hidden + cols0).to(tl.float32)
             nw1 = tl.load(norm_w_ptr + 2 * hidden + cols1).to(tl.float32)
             o2 = (row + num_rows + num_rows) * hidden
-            tl.store(
-                out_ptr + o2 + cols0, (y2_0 * or2 * nw0).to(out_ptr.dtype.element_ty), eviction_policy="evict_first"
-            )
-            tl.store(
-                out_ptr + o2 + cols1, (y2_1 * or2 * nw1).to(out_ptr.dtype.element_ty), eviction_policy="evict_first"
-            )
+            tl.store(out_ptr + o2 + cols0, (y2_0 * or2 * nw0).to(out_ptr.dtype.element_ty))
+            tl.store(out_ptr + o2 + cols1, (y2_1 * or2 * nw1).to(out_ptr.dtype.element_ty))
         else:
             r3 = row * 3 * hidden
-            tl.store(out_ptr + r3 + cols0, y0_0, eviction_policy="evict_first")
-            tl.store(out_ptr + r3 + cols1, y0_1, eviction_policy="evict_first")
-            tl.store(out_ptr + r3 + hidden + cols0, y1_0, eviction_policy="evict_first")
-            tl.store(out_ptr + r3 + hidden + cols1, y1_1, eviction_policy="evict_first")
-            tl.store(out_ptr + r3 + 2 * hidden + cols0, y2_0, eviction_policy="evict_first")
-            tl.store(out_ptr + r3 + 2 * hidden + cols1, y2_1, eviction_policy="evict_first")
+            tl.store(out_ptr + r3 + cols0, y0_0)
+            tl.store(out_ptr + r3 + cols1, y0_1)
+            tl.store(out_ptr + r3 + hidden + cols0, y1_0)
+            tl.store(out_ptr + r3 + hidden + cols1, y1_1)
+            tl.store(out_ptr + r3 + 2 * hidden + cols0, y2_0)
+            tl.store(out_ptr + r3 + 2 * hidden + cols1, y2_1)
     else:
         q_idx = tl.arange(0, Q_PAD)
         q_mask = q_idx < NUM_Q
@@ -1947,7 +1926,6 @@ def _residual_fused_fwd_kernel(
                     out_ptr + q_out_base + cols[None, :],
                     (acc * out_rstd[:, None] * nw).to(out_ptr.dtype.element_ty),
                     mask=q_mask[:, None] & in_col[None, :],
-                    eviction_policy="evict_first",
                 )
         else:
             for start in range(0, hidden, BLOCK_H):

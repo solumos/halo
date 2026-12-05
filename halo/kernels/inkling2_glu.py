@@ -107,9 +107,7 @@ def _softcapped_swiglu_fwd_kernel(
             tg = _fast_tanh(g * inv_gate_softcap) if USE_FAST_TANH else _exact_tanh(g * inv_gate_softcap)
             tu = _fast_tanh(u * inv_up_softcap) if USE_FAST_TANH else _exact_tanh(u * inv_up_softcap)
             out = (tg * cap_prod) * tl.sigmoid(g) * tu
-            tl.store(
-                o_ptr + (o_row[:, None] + col[None, :]), out.to(o_ptr.dtype.element_ty), eviction_policy="evict_first"
-            )
+            tl.store(o_ptr + (o_row[:, None] + col[None, :]), out.to(o_ptr.dtype.element_ty))
             g_row += step_g
             o_row += step_o
             if not SAME_IN_STRIDE:
@@ -131,7 +129,6 @@ def _softcapped_swiglu_fwd_kernel(
             o_ptr + rows[:, None] * stride_o + col[None, :],
             out.to(o_ptr.dtype.element_ty),
             mask=mask,
-            eviction_policy="evict_first",
         )
 
 
@@ -193,11 +190,11 @@ def _softcapped_swiglu_bwd_kernel(
                 u_capped = tu * up_softcap
                 dg = (dy_sg * u_capped) * ((1.0 - tg * tg) + g_capped * (1.0 - sg))
                 dg_off = gu_off if SAME_GU_STRIDE else (dg_row[:, None] + col[None, :])
-                tl.store(dg_ptr + dg_off, dg.to(dg_ptr.dtype.element_ty), eviction_policy="evict_first")
+                tl.store(dg_ptr + dg_off, dg.to(dg_ptr.dtype.element_ty))
             if WRITE_U:
                 du = (dy_sg * g_capped) * (1.0 - tu * tu)
                 du_off = gu_off if SAME_GU_STRIDE else (du_row[:, None] + col[None, :])
-                tl.store(du_ptr + du_off, du.to(du_ptr.dtype.element_ty), eviction_policy="evict_first")
+                tl.store(du_ptr + du_off, du.to(du_ptr.dtype.element_ty))
             gu_row += step_gu
             dy_row += step_dy
             if not SAME_GU_STRIDE:
@@ -229,11 +226,11 @@ def _softcapped_swiglu_bwd_kernel(
             u_capped = tu * up_softcap
             dg = (dy_sg * u_capped) * ((1.0 - tg * tg) + g_capped * (1.0 - sg))
             dg_off = gu_off if SAME_GU_STRIDE else (rows[:, None] * stride_dg + col[None, :])
-            tl.store(dg_ptr + dg_off, dg.to(dg_ptr.dtype.element_ty), mask=mask, eviction_policy="evict_first")
+            tl.store(dg_ptr + dg_off, dg.to(dg_ptr.dtype.element_ty), mask=mask)
         if WRITE_U:
             du = (dy_sg * g_capped) * (1.0 - tu * tu)
             du_off = gu_off if SAME_GU_STRIDE else (rows[:, None] * stride_du + col[None, :])
-            tl.store(du_ptr + du_off, du.to(du_ptr.dtype.element_ty), mask=mask, eviction_policy="evict_first")
+            tl.store(du_ptr + du_off, du.to(du_ptr.dtype.element_ty), mask=mask)
 
 
 @triton.jit(do_not_specialize=["n_elem"])
@@ -243,7 +240,7 @@ def _sigmoid_gate_mul_fwd_kernel(a_ptr, g_ptr, o_ptr, n_elem, BLOCK: tl.constexp
     a = tl.load(a_ptr + offs, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
     g = tl.load(g_ptr + offs, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
     out = a * tl.sigmoid(g)
-    tl.store(o_ptr + offs, out.to(o_ptr.dtype.element_ty), mask=mask, eviction_policy="evict_first")
+    tl.store(o_ptr + offs, out.to(o_ptr.dtype.element_ty), mask=mask)
 
 
 @triton.jit(do_not_specialize=["n_elem"])
@@ -265,14 +262,13 @@ def _sigmoid_gate_mul_bwd_kernel(
     s = tl.sigmoid(g)
     dy_s = dy * s
     if WRITE_A:
-        tl.store(da_ptr + offs, dy_s.to(da_ptr.dtype.element_ty), mask=mask, eviction_policy="evict_first")
+        tl.store(da_ptr + offs, dy_s.to(da_ptr.dtype.element_ty), mask=mask)
     if WRITE_G:
         a = tl.load(a_ptr + offs, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
         tl.store(
             dg_ptr + offs,
             (dy_s * a * (1.0 - s)).to(dg_ptr.dtype.element_ty),
             mask=mask,
-            eviction_policy="evict_first",
         )
 
 

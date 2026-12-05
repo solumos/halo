@@ -150,7 +150,6 @@ def _static_conv_fwd_kernel(
         out_ptr + x_base + t[:, None] * hidden + c[None, :],
         val.to(out_ptr.dtype.element_ty),
         mask=tc_in,
-        eviction_policy="evict_first",
     )
 
 
@@ -229,7 +228,6 @@ def _static_conv_dx_bwd_kernel(
         dx_ptr + x_base + t[:, None] * hidden + c[None, :],
         ((g0 + conv_dx) * inv_scale).to(dx_ptr.dtype.element_ty),
         mask=tc_in,
-        eviction_policy="evict_first",
     )
 
 
@@ -380,11 +378,11 @@ def _static_conv_fwd_k4_kernel(
                 val_a = conv_a.to(tl.float32)
                 val_b = conv_b.to(tl.float32)
             if EVEN_C:
-                tl.store(out_ptr + row_a, val_a.to(out_ptr.dtype.element_ty), eviction_policy="evict_first")
-                tl.store(out_ptr + row_b, val_b.to(out_ptr.dtype.element_ty), eviction_policy="evict_first")
+                tl.store(out_ptr + row_a, val_a.to(out_ptr.dtype.element_ty))
+                tl.store(out_ptr + row_b, val_b.to(out_ptr.dtype.element_ty))
             else:
-                tl.store(out_ptr + row_a, val_a.to(out_ptr.dtype.element_ty), mask=c_in, eviction_policy="evict_first")
-                tl.store(out_ptr + row_b, val_b.to(out_ptr.dtype.element_ty), mask=c_in, eviction_policy="evict_first")
+                tl.store(out_ptr + row_a, val_a.to(out_ptr.dtype.element_ty), mask=c_in)
+                tl.store(out_ptr + row_b, val_b.to(out_ptr.dtype.element_ty), mask=c_in)
             xm3 = xm1
             xm2 = xm_a
             xm1 = xm_b
@@ -454,9 +452,9 @@ def _static_conv_fwd_k4_kernel(
             else:
                 val = conv_out.to(tl.float32)
             if EVEN_C:
-                tl.store(out_ptr + row_off, val.to(out_ptr.dtype.element_ty), eviction_policy="evict_first")
+                tl.store(out_ptr + row_off, val.to(out_ptr.dtype.element_ty))
             else:
-                tl.store(out_ptr + row_off, val.to(out_ptr.dtype.element_ty), mask=c_in, eviction_policy="evict_first")
+                tl.store(out_ptr + row_off, val.to(out_ptr.dtype.element_ty), mask=c_in)
             xm3 = xm2
             xm2 = xm1
             xm1 = xm0
@@ -605,11 +603,11 @@ def _static_conv_dx_bwd_k4_kernel(
             out_a = acc_a.to(dx_ptr.dtype.element_ty)
             out_b = acc_b.to(dx_ptr.dtype.element_ty)
             if EVEN_C:
-                tl.store(dx_ptr + row_a, out_a, eviction_policy="evict_first")
-                tl.store(dx_ptr + row_b, out_b, eviction_policy="evict_first")
+                tl.store(dx_ptr + row_a, out_a)
+                tl.store(dx_ptr + row_b, out_b)
             else:
-                tl.store(dx_ptr + row_a, out_a, mask=c_in, eviction_policy="evict_first")
-                tl.store(dx_ptr + row_b, out_b, mask=c_in, eviction_policy="evict_first")
+                tl.store(dx_ptr + row_a, out_a, mask=c_in)
+                tl.store(dx_ptr + row_b, out_b, mask=c_in)
             g_p3 = g_p1
             g_p2 = g_a
             g_p1 = g_b
@@ -680,9 +678,9 @@ def _static_conv_dx_bwd_k4_kernel(
                         acc += g_p3 * w3_s
             out_val = acc.to(dx_ptr.dtype.element_ty)
             if EVEN_C:
-                tl.store(dx_ptr + row_off, out_val, eviction_policy="evict_first")
+                tl.store(dx_ptr + row_off, out_val)
             else:
-                tl.store(dx_ptr + row_off, out_val, mask=c_in, eviction_policy="evict_first")
+                tl.store(dx_ptr + row_off, out_val, mask=c_in)
             g_p3 = g_p2
             p_p3 = p_p2
             g_p2 = g_p1
@@ -1179,7 +1177,6 @@ def _dynamic_conv_fwd_kernel(
         out_ptr + x_base + t[:, None] * hidden + c[None, :],
         (acc * inv_scale).to(out_ptr.dtype.element_ty),
         mask=td_in,
-        eviction_policy="evict_first",
     )
 
 
@@ -1244,7 +1241,6 @@ def _dynamic_conv_bwd_kernel(
                 ddyn_w_ptr + dyn_out_base + lag,
                 val.to(ddyn_w_ptr.dtype.element_ty),
                 mask=t_in,
-                eviction_policy="evict_first",
             )
 
     if COMPUTE_DX:
@@ -1292,7 +1288,6 @@ def _dynamic_conv_bwd_kernel(
             dx_ptr + x_base + t[:, None] * hidden + c[None, :],
             (g0 + conv_dx).to(dx_ptr.dtype.element_ty),
             mask=td_in,
-            eviction_policy="evict_first",
         )
 
 
@@ -1404,7 +1399,6 @@ def _dynamic_conv_l2_clip_fwd_kernel(
             tl.store(
                 out_ptr + out_base + t[:, None] * head_dim + d[None, :],
                 y.to(out_ptr.dtype.element_ty),
-                eviction_policy="evict_first",
             )
             return
     else:
@@ -1460,7 +1454,6 @@ def _dynamic_conv_l2_clip_fwd_kernel(
         out_ptr + out_base + t[:, None] * head_dim + d[None, :],
         y.to(out_ptr.dtype.element_ty),
         mask=td_in,
-        eviction_policy="evict_first",
     )
 
 
@@ -1545,7 +1538,6 @@ def _dynamic_conv_l2_clip_bwd_kernel(
                 ddyn_w_ptr + dyn_out_base + lag,
                 val.to(ddyn_w_ptr.dtype.element_ty),
                 mask=t_in,
-                eviction_policy="evict_first",
             )
 
     if COMPUTE_DX:
@@ -1595,7 +1587,6 @@ def _dynamic_conv_l2_clip_bwd_kernel(
             dx_ptr + x_base + t[:, None] * hidden + c[None, :],
             (g0 + conv_dx).to(dx_ptr.dtype.element_ty),
             mask=td_in,
-            eviction_policy="evict_first",
         )
 
 
@@ -1814,7 +1805,6 @@ def _dynamic_conv_l2_clip_bwd_k4_kernel(
                     tl.store(
                         ddyn_w_ptr + dyn_out_base + lag_offs,
                         dd_vec.to(ddyn_w_ptr.dtype.element_ty),
-                        eviction_policy="evict_first",
                     )
                     xm0 = xm1
                     xm1 = xm2
@@ -1827,7 +1817,7 @@ def _dynamic_conv_l2_clip_bwd_k4_kernel(
                         + g_p2 * (sw2 + dw_p2_2)
                         + g_p3 * (sw3 + dw_p3_3)
                     ).to(dx_ptr.dtype.element_ty)
-                    tl.store(dx_ptr + x_base + t_cur * hidden + c, dx_val, eviction_policy="evict_first")
+                    tl.store(dx_ptr + x_base + t_cur * hidden + c, dx_val)
                     g_p3 = g_p2
                     dw_p3_3 = dw_p2_3
                     g_p2 = g_p1
@@ -1881,10 +1871,10 @@ def _dynamic_conv_l2_clip_bwd_k4_kernel(
                 dd1 = tl.where(t_cur >= 1, tl.sum(g_cur * xm1, axis=0), 0.0)
                 dd2 = tl.where(t_cur >= 2, tl.sum(g_cur * xm2, axis=0), 0.0)
                 dd3 = tl.where(t_cur >= 3, tl.sum(g_cur * xm3, axis=0), 0.0)
-            tl.store(ddyn_w_ptr + dyn_out_base + 0, dd0.to(ddyn_w_ptr.dtype.element_ty), eviction_policy="evict_first")
-            tl.store(ddyn_w_ptr + dyn_out_base + 1, dd1.to(ddyn_w_ptr.dtype.element_ty), eviction_policy="evict_first")
-            tl.store(ddyn_w_ptr + dyn_out_base + 2, dd2.to(ddyn_w_ptr.dtype.element_ty), eviction_policy="evict_first")
-            tl.store(ddyn_w_ptr + dyn_out_base + 3, dd3.to(ddyn_w_ptr.dtype.element_ty), eviction_policy="evict_first")
+            tl.store(ddyn_w_ptr + dyn_out_base + 0, dd0.to(ddyn_w_ptr.dtype.element_ty))
+            tl.store(ddyn_w_ptr + dyn_out_base + 1, dd1.to(ddyn_w_ptr.dtype.element_ty))
+            tl.store(ddyn_w_ptr + dyn_out_base + 2, dd2.to(ddyn_w_ptr.dtype.element_ty))
+            tl.store(ddyn_w_ptr + dyn_out_base + 3, dd3.to(ddyn_w_ptr.dtype.element_ty))
             xm0 = xm1
             xm1 = xm2
             xm2 = xm3
@@ -1917,9 +1907,9 @@ def _dynamic_conv_l2_clip_bwd_k4_kernel(
                 conv_dx = tl.where(tl.load(mask_ptr + b * seq_len + t_cur).to(tl.float32) != 0.0, conv_dx, 0.0)
             dx_val = (g_cur + conv_dx).to(dx_ptr.dtype.element_ty)
             if EVEN_D:
-                tl.store(dx_ptr + x_base + t_cur * hidden + c, dx_val, eviction_policy="evict_first")
+                tl.store(dx_ptr + x_base + t_cur * hidden + c, dx_val)
             else:
-                tl.store(dx_ptr + x_base + t_cur * hidden + c, dx_val, mask=d_in, eviction_policy="evict_first")
+                tl.store(dx_ptr + x_base + t_cur * hidden + c, dx_val, mask=d_in)
             g_p3 = g_p2
             p_p3 = p_p2
             dw_p3_3 = dw_p2_3

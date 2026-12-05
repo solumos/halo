@@ -197,13 +197,13 @@ def _triton_histogram_into(
     flat = indices if indices.is_contiguous() else indices.contiguous()
     tl_dtype = _triton_dtype(out.dtype)
     if weights is None and size <= _MAX_PRIVATIZED_BINS:
-        num_bins = max(_MIN_PRIVATIZED_BINS, triton.next_power_of_2(size))
         gx = triton.cdiv(n_elements, _PRIVATIZED_BLOCK_N)
         dev_idx = (flat.device.index or 0) if flat.device.type == "cuda" else -1
-        key = (_privatized_histogram_kernel, dev_idx, flat.dtype, out.dtype, size, num_bins)
+        key = (_privatized_histogram_kernel, dev_idx, flat.dtype, out.dtype, size)
         align_or = ((flat.data_ptr() | out.data_ptr()) & 15) | (n_elements >> 31)
         args = (flat, out, n_elements, size)
         if not try_direct_launch(_privatized_histogram_kernel, gx, 1, 1, key, dev_idx, align_or, args):
+            num_bins = max(_MIN_PRIVATIZED_BINS, triton.next_power_of_2(size))
             launch_triton_kernel(
                 _privatized_histogram_kernel,
                 (gx,),

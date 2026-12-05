@@ -869,7 +869,8 @@ def test_inkling2_attention_kernels_compile_with_zero_local_spills(cc: int, has_
                 assert "cp.async.bulk.tensor" in dq_ptx, f"SM{cc} bwd_dq has_far={has_far} missing TMA instruction"
 
     dkv_bm, dkv_bn, dkv_warps, dkv_stages = _resolve_bwd_dkv_config(torch.bfloat16, head_dim_padded)
-    for use_tma, warp_spec in tma_modes:
+    dkv_tma_modes = ((False, False), (True, False))
+    for use_tma, warp_spec in dkv_tma_modes:
         dkv_ptx = _compile_attn_ptx(
             _inkling2_attn_bwd_dkv_kernel,
             target,
@@ -1663,6 +1664,9 @@ def test_tma_flags_eligibility_and_fallback(monkeypatch):
         True,
         True,
     )
+    assert attention_kernel._resolve_tma_flags(
+        0, torch.bfloat16, 128, True, True, 512, 128, 0, 262144, True, allow_warp_spec=False
+    ) == (True, False)
     # Rejections: SM80, <128 KiB, fp32, odd D/L, align_or != 0, env off.
     monkeypatch.setattr(attention_kernel, "_device_cc", lambda _d: 80)
     assert attention_kernel._resolve_tma_flags(0, torch.bfloat16, 128, True, True, 512, 128, 0, 262144, True) == (
