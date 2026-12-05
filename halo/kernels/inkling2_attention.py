@@ -20,12 +20,17 @@ _RCP_LN2 = tl.constexpr(1.4426950408889634)
 _SUPPORTED_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 _MAX_HEAD_DIM = 256
 # Chunk materialized bias above 512 MiB by default (holding one 384 MiB buffer overwritten in place by dbias while
-# keeping >=512 dKV CTAs per chunk). When >=6 GiB VRAM is free on CUDA, raise the single-shot budget to 800 MiB so
-# 8k (768 MiB) avoids 48 backward rel @ proj recompute GEMMs while 16k/32k remain chunked.
+# keeping >=512 dKV CTAs per chunk). On CUDA with ample free VRAM, step the single-shot budget up to 800/1600/3200 MiB
+# (at >=6/14/22 GiB free) to skip 48 backward rel @ proj recompute GEMMs, and upgrade the factorized chunk budget to
+# 800 MiB when >=6 GiB free so 16k/32k avoid under-subscribed split_g=2 chunks on 160-SM Blackwell GPUs.
 _FACTORIZED_BIAS_DEFAULT_BUDGET_BYTES = 512 * 1024 * 1024
 _FACTORIZED_BIAS_BUDGET_BYTES = _FACTORIZED_BIAS_DEFAULT_BUDGET_BYTES
 _FACTORIZED_BIAS_LARGE_BUDGET_BYTES = 800 * 1024 * 1024
 _FACTORIZED_BIAS_LARGE_MIN_FREE_BYTES = 6 * 1024 * 1024 * 1024
+_FACTORIZED_BIAS_XL_BUDGET_BYTES = 1600 * 1024 * 1024
+_FACTORIZED_BIAS_XL_MIN_FREE_BYTES = 14 * 1024 * 1024 * 1024
+_FACTORIZED_BIAS_XXL_BUDGET_BYTES = 3200 * 1024 * 1024
+_FACTORIZED_BIAS_XXL_MIN_FREE_BYTES = 22 * 1024 * 1024 * 1024
 _BIAS_HEADROOM_POLL_INTERVAL = 64
 # Split dKV across GQA heads when base CTA count under-subscribes Hopper/Blackwell SMs.
 _DKV_SPLIT_THRESHOLD_CTAS = 384
@@ -94,14 +99,33 @@ def should_factorize_relative_bias(
     nbytes = batch * heads * seq_len * extent * elem_size
     if nbytes <= _FACTORIZED_BIAS_BUDGET_BYTES:
         return False
-    return not (
+    if (
+        device is None
+        or device.type != "cuda"
+        or _FACTORIZED_BIAS_BUDGET_BYTES < _FACTORIZED_BIAS_DEFAULT_BUDGET_BYTES
+        or nbytes > _FACTORIZED_BIAS_XXL_BUDGET_BYTES
+        or torch.cuda.is_current_stream_capturing()
+    ):
+        return True
+    if nbytes <= _FACTORIZED_BIAS_LARGE_BUDGET_BYTES:
+        min_free = _FACTORIZED_BIAS_LARGE_MIN_FREE_BYTES
+    elif nbytes <= _FACTORIZED_BIAS_XL_BUDGET_BYTES:
+        min_free = _FACTORIZED_BIAS_XL_MIN_FREE_BYTES
+    else:
+        min_free = _FACTORIZED_BIAS_XXL_MIN_FREE_BYTES
+    return not _has_bias_headroom(device, min_free)
+
+
+def _resolve_active_factorized_budget_bytes(device: torch.device | None) -> int:
+    if (
         device is not None
         and device.type == "cuda"
         and _FACTORIZED_BIAS_BUDGET_BYTES >= _FACTORIZED_BIAS_DEFAULT_BUDGET_BYTES
-        and nbytes <= _FACTORIZED_BIAS_LARGE_BUDGET_BYTES
         and not torch.cuda.is_current_stream_capturing()
         and _has_bias_headroom(device, _FACTORIZED_BIAS_LARGE_MIN_FREE_BYTES)
-    )
+    ):
+        return max(_FACTORIZED_BIAS_BUDGET_BYTES, _FACTORIZED_BIAS_LARGE_BUDGET_BYTES)
+    return _FACTORIZED_BIAS_BUDGET_BYTES
 
 
 def supports_fused_inkling2_attention(
@@ -270,17 +294,20 @@ def _resolve_factorized_chunks(
     seq_len: int,
     extent: int,
     elem_size: int,
+    *,
+    budget_bytes: int | None = None,
 ) -> tuple[int, int]:
-    """Chunk ``(batch, kv_heads)`` so each materialized bias slice stays within ``_FACTORIZED_BIAS_BUDGET_BYTES``.
+    """Chunk ``(batch, kv_heads)`` so each materialized bias slice stays within ``budget_bytes``.
     Prefers keeping all ``kv_heads`` together per batch slice (zero-copy contiguous ``rel[b0:b1]`` for ``B > 1``),
     falling back to balanced KV-head chunks when a single batch row exceeds the budget."""
+    budget = _FACTORIZED_BIAS_BUDGET_BYTES if budget_bytes is None else budget_bytes
     group_bytes = max(group_size * seq_len * extent * elem_size, 1)
     full_row_bytes = kv_heads * group_bytes
-    if full_row_bytes <= _FACTORIZED_BIAS_BUDGET_BYTES:
-        max_b = max(1, min(batch, _FACTORIZED_BIAS_BUDGET_BYTES // full_row_bytes))
+    if full_row_bytes <= budget:
+        max_b = max(1, min(batch, budget // full_row_bytes))
         n_b = triton.cdiv(batch, max_b)
         return triton.cdiv(batch, n_b), kv_heads
-    max_kv = max(1, min(kv_heads, _FACTORIZED_BIAS_BUDGET_BYTES // group_bytes))
+    max_kv = max(1, min(kv_heads, budget // group_bytes))
     n_chunks = triton.cdiv(kv_heads, max_kv)
     return 1, triton.cdiv(kv_heads, n_chunks)
 
@@ -530,20 +557,22 @@ def _inkling2_attn_fwd_kernel(
             if use_fast_near:
                 bias = tl.load(bias_ptrs)
             else:
-                dist = offs_m[:, None] - offs_n[None, :]
                 if EVEN_L:
-                    valid_pair_pre = (dist >= 0) & (offs_n[None, :] >= first_q[:, None])
+                    valid_pair_pre = (offs_m[:, None] >= offs_n[None, :]) & (offs_n[None, :] >= first_q[:, None])
                 else:
-                    valid_pair_pre = q_in[:, None] & (dist >= 0) & (offs_n[None, :] >= first_q[:, None])
-                bias = tl.load(bias_ptrs, mask=valid_pair_pre & (dist < extent), other=0.0)
+                    valid_pair_pre = (
+                        q_in[:, None] & (offs_m[:, None] >= offs_n[None, :]) & (offs_n[None, :] >= first_q[:, None])
+                    )
+                bias = tl.load(bias_ptrs, mask=valid_pair_pre, other=0.0)
             qk = tl.dot(q, tl.trans(k), input_precision=INPUT_PRECISION)
             s_log2 = qk * scale_log2 + bias.to(tl.float32) * _RCP_LN2
             if not use_fast_near:
-                dist = offs_m[:, None] - offs_n[None, :]
                 if EVEN_L:
-                    valid_pair = (dist >= 0) & (offs_n[None, :] >= first_q[:, None])
+                    valid_pair = (offs_m[:, None] >= offs_n[None, :]) & (offs_n[None, :] >= first_q[:, None])
                 else:
-                    valid_pair = q_in[:, None] & (dist >= 0) & (offs_n[None, :] >= first_q[:, None])
+                    valid_pair = (
+                        q_in[:, None] & (offs_m[:, None] >= offs_n[None, :]) & (offs_n[None, :] >= first_q[:, None])
+                    )
                 s_log2 = tl.where(valid_pair, s_log2, float("-inf"))
         else:
             dist = offs_m[:, None] - offs_n[None, :]
@@ -956,13 +985,14 @@ def _inkling2_attn_bwd_dq_dbias_kernel(
                 k = tl.load(k_base + k_off, mask=k_in[:, None] & d_in[None, :], other=0.0)
                 v = tl.load(v_base + v_off, mask=k_in[:, None] & d_in[None, :], other=0.0)
 
-        dist = offs_m[:, None] - offs_n[None, :]
-        ge0 = dist >= 0
+        if HAS_FAR:
+            dist = offs_m[:, None] - offs_n[None, :]
+            ge0 = dist >= 0
+        else:
+            ge0 = offs_m[:, None] >= offs_n[None, :]
         if EVEN_L:
-            store_mask = ge0 & (dist < extent)
             valid_pair = ge0 & (offs_n[None, :] >= first_q[:, None])
         else:
-            store_mask = q_in[:, None] & ge0 & (dist < extent)
             valid_pair = q_in[:, None] & ge0 & (offs_n[None, :] >= first_q[:, None])
         if HAS_PAD_MASK:
             if EVEN_L:
@@ -972,7 +1002,10 @@ def _inkling2_attn_bwd_dq_dbias_kernel(
             valid_pair = valid_pair & valid_k[None, :]
 
         # Issue bias load in input dtype BEFORE both WGMMAs without keeping 64-bit bias_ptrs live across qk/dp WGMMAs.
-        bias = tl.load(bias_row_ptrs - offs_n[None, :].to(tl.int64), mask=valid_pair & store_mask, other=0.0)
+        # On sliding layers (not HAS_FAR), offs_n >= first_q guarantees q - k < extent, deferring store_mask until after
+        # both WGMMAs so neither dist nor store_mask occupies registers across qk/dp.
+        bias_load_mask = (valid_pair & (dist < extent)) if HAS_FAR else valid_pair
+        bias = tl.load(bias_row_ptrs - offs_n[None, :].to(tl.int64), mask=bias_load_mask, other=0.0)
 
         qk = tl.dot(q, tl.trans(k), input_precision=INPUT_PRECISION)
         dp = tl.dot(do, tl.trans(v), input_precision=INPUT_PRECISION)
@@ -983,6 +1016,15 @@ def _inkling2_attn_bwd_dq_dbias_kernel(
         ds_k = ds.to(k.dtype)
 
         if COMPUTE_DBIAS:
+            if HAS_FAR:
+                store_mask = (ge0 & (dist < extent)) if EVEN_L else (q_in[:, None] & ge0 & (dist < extent))
+            else:
+                store_dist = offs_m[:, None] - offs_n[None, :]
+                store_mask = (
+                    (store_dist >= 0) & (store_dist < extent)
+                    if EVEN_L
+                    else (q_in[:, None] & (store_dist >= 0) & (store_dist < extent))
+                )
             # Each (b, h, q, q - k) maps 1-to-1 to a unique (b, h, q, k): plain coalesced store, zero atomics.
             # Under store_mask (dist < extent), p=exp2(-inf)=0 wherever valid_pair is False so ds is already 0.
             if IN_PLACE_DBIAS:
@@ -1228,16 +1270,20 @@ def _inkling2_attn_bwd_dkv_kernel(
                 if COMPUTE_DK:
                     delta = tl.load(delta_ptr + delta_base + offs_m, mask=q_in, other=0.0)
 
-            dist = offs_m[:, None] - offs_n[None, :]
-            if EVEN_L and not HAS_PAD_MASK:
-                valid_pair = (dist >= 0) & (offs_n[None, :] >= first_q[:, None])
-            elif EVEN_L:
-                valid_pair = k_active[None, :] & (dist >= 0) & (offs_n[None, :] >= first_q[:, None])
+            if HAS_FAR:
+                dist = offs_m[:, None] - offs_n[None, :]
+                causal = dist >= 0
             else:
-                valid_pair = q_in[:, None] & k_active[None, :] & (dist >= 0) & (offs_n[None, :] >= first_q[:, None])
+                causal = offs_m[:, None] >= offs_n[None, :]
+            if EVEN_L and not HAS_PAD_MASK:
+                valid_pair = causal & (offs_n[None, :] >= first_q[:, None])
+            elif EVEN_L:
+                valid_pair = k_active[None, :] & causal & (offs_n[None, :] >= first_q[:, None])
+            else:
+                valid_pair = q_in[:, None] & k_active[None, :] & causal & (offs_n[None, :] >= first_q[:, None])
 
             # Issue bias load in input dtype BEFORE qk WGMMA to hide HBM latency behind q/do arrival and qk math.
-            bias_mask = valid_pair & (dist < extent)
+            bias_mask = (valid_pair & (dist < extent)) if HAS_FAR else valid_pair
             bias_ptrs = bias_col_base + offs_m[:, None].to(tl.int64) * stride_bq_p1
             bias = tl.load(bias_ptrs, mask=bias_mask, other=0.0)
 
@@ -1260,8 +1306,38 @@ def _inkling2_attn_bwd_dkv_kernel(
         if HAS_FAR:
             if fast_far_block and not HAS_PAD_MASK:
                 # Every q < q_end satisfies first[q] <= first[q_end - 1] <= k0 <= offs_n, and every q >= q_end
-                # satisfies first[q] >= min(k0 + BLOCK_N, seq_len) > offs_n: skip first_q loads in the pipelined loop.
-                while q0 < q_end:
+                # satisfies first[q] >= min(k0 + BLOCK_N, seq_len) > offs_n: peel full tiles so the inner loop has no
+                # branch or tl.where mask, then handle the single partial tail block after the loop.
+                q_full_end = q_end - BLOCK_M
+                while q0 <= q_full_end:
+                    offs_m = q0 + tl.arange(0, BLOCK_M)
+                    q_off = offs_m[:, None].to(tl.int64) * stride_ql + offs_d[None, :]
+                    do_off = offs_m[:, None].to(tl.int64) * stride_dol + offs_d[None, :]
+                    if EVEN_D:
+                        q = tl.load(q_base + q_off)
+                        do = tl.load(do_base + do_off)
+                    else:
+                        q = tl.load(q_base + q_off, mask=d_in[None, :], other=0.0)
+                        do = tl.load(do_base + do_off, mask=d_in[None, :], other=0.0)
+
+                    lse_log2 = tl.load(lse_ptr + lse_base + offs_m)
+                    if COMPUTE_DK:
+                        delta = tl.load(delta_ptr + delta_base + offs_m)
+
+                    qk = tl.dot(q, tl.trans(k), input_precision=INPUT_PRECISION)
+                    if COMPUTE_DK:
+                        dp = tl.dot(do, tl.trans(v), input_precision=INPUT_PRECISION)
+                    p = tl.math.exp2(qk * scale_log2 - lse_log2[:, None])
+                    if COMPUTE_DV:
+                        p_cast = p.to(do.dtype)
+                    if COMPUTE_DK:
+                        ds_cast = (p * (dp - delta[:, None])).to(q.dtype)
+                    if COMPUTE_DV:
+                        dv = tl.dot(tl.trans(p_cast), do, acc=dv, input_precision=INPUT_PRECISION)
+                    if COMPUTE_DK:
+                        dk = tl.dot(tl.trans(ds_cast), q, acc=dk, input_precision=INPUT_PRECISION)
+                    q0 += BLOCK_M
+                if q0 < q_end:
                     offs_m = q0 + tl.arange(0, BLOCK_M)
                     q_off = offs_m[:, None].to(tl.int64) * stride_ql + offs_d[None, :]
                     do_off = offs_m[:, None].to(tl.int64) * stride_dol + offs_d[None, :]
@@ -1292,12 +1368,9 @@ def _inkling2_attn_bwd_dkv_kernel(
                     qk = tl.dot(q, tl.trans(k), input_precision=INPUT_PRECISION)
                     if COMPUTE_DK:
                         dp = tl.dot(do, tl.trans(v), input_precision=INPUT_PRECISION)
-                    if q0 + BLOCK_M <= q_end:
-                        p = tl.math.exp2(qk * scale_log2 - lse_log2[:, None])
-                    else:
-                        p = tl.math.exp2(
-                            tl.where(offs_m[:, None] < q_end, qk * scale_log2 - lse_log2[:, None], float("-inf"))
-                        )
+                    p = tl.math.exp2(
+                        tl.where(offs_m[:, None] < q_end, qk * scale_log2 - lse_log2[:, None], float("-inf"))
+                    )
                     if COMPUTE_DV:
                         p_cast = p.to(do.dtype)
                     if COMPUTE_DK:
@@ -1306,7 +1379,6 @@ def _inkling2_attn_bwd_dkv_kernel(
                         dv = tl.dot(tl.trans(p_cast), do, acc=dv, input_precision=INPUT_PRECISION)
                     if COMPUTE_DK:
                         dk = tl.dot(tl.trans(ds_cast), q, acc=dk, input_precision=INPUT_PRECISION)
-                    q0 += BLOCK_M
             else:
                 while q0 < q_end:
                     offs_m = q0 + tl.arange(0, BLOCK_M)
@@ -1519,7 +1591,7 @@ def _launch_fwd_chunk(
     even_d: bool,
     input_precision: str,
     gate: torch.Tensor | None = None,
-    has_far: bool = False,
+    has_far: bool = True,
     use_wide_far: bool = False,
 ) -> None:
     batch, heads, seq_len, head_dim = query.shape
@@ -1802,7 +1874,7 @@ def _launch_bwd_dq_chunk(
     head_dim_padded: int,
     even_d: bool,
     input_precision: str,
-    has_far: bool = False,
+    has_far: bool = True,
     use_wide_far: bool = False,
 ) -> None:
     batch, heads, seq_len, head_dim = query.shape
@@ -1989,7 +2061,7 @@ def _launch_bwd_dkv_chunk(
     head_dim_padded: int,
     even_d: bool,
     input_precision: str,
-    has_far: bool = False,
+    has_far: bool = True,
     split_g_override: int | None = None,
 ) -> None:
     batch, heads, seq_len, head_dim = query.shape
@@ -2383,7 +2455,7 @@ class _FusedInkling2Attention(torch.autograd.Function):
         kv_q_end: torch.Tensor,
         scaling: float,
         output_gate: torch.Tensor | None = None,
-        has_far: bool = False,
+        has_far: bool = True,
         overwrite_bias: bool = False,
         overwrite_gate: bool = False,
     ) -> torch.Tensor:
@@ -2637,7 +2709,13 @@ def _run_inkling2_attention_factorized_fwd(
 
     if batch > 0 and seq_len > 0:
         b_chunk, kv_chunk = _resolve_factorized_chunks(
-            batch, kv_heads, group_size, seq_len, extent, relative_states.element_size()
+            batch,
+            kv_heads,
+            group_size,
+            seq_len,
+            extent,
+            relative_states.element_size(),
+            budget_bytes=_resolve_active_factorized_budget_bytes(relative_states.device),
         )
         max_h_chunk = kv_chunk * group_size
         bias_buf = torch.empty(
@@ -2703,7 +2781,7 @@ class _FusedInkling2AttentionFactorized(torch.autograd.Function):
         kv_q_end: torch.Tensor,
         scaling: float,
         output_gate: torch.Tensor | None = None,
-        has_far: bool = False,
+        has_far: bool = True,
         overwrite_gate: bool = False,
     ) -> torch.Tensor:
         save_lse = any(ctx.needs_input_grad[:6]) or (output_gate is not None and ctx.needs_input_grad[10])
@@ -2795,7 +2873,13 @@ class _FusedInkling2AttentionFactorized(torch.autograd.Function):
 
         if batch > 0 and seq_len > 0:
             b_chunk, kv_chunk = _resolve_factorized_chunks(
-                batch, kv_heads, group_size, seq_len, extent, relative_states.element_size()
+                batch,
+                kv_heads,
+                group_size,
+                seq_len,
+                extent,
+                relative_states.element_size(),
+                budget_bytes=_resolve_active_factorized_budget_bytes(relative_states.device),
             )
             max_h_chunk = kv_chunk * group_size
             # One shared buffer holds materialized bias for bwd_dkv, then is overwritten in place with dbias by bwd_dq
@@ -2950,12 +3034,12 @@ def fused_inkling2_attention(
     kv_q_end: torch.Tensor,
     scaling: float,
     output_gate: torch.Tensor | None = None,
-    has_far: bool = False,
+    has_far: bool = True,
     overwrite_bias: bool = False,
     overwrite_gate: bool = False,
 ) -> torch.Tensor:
     """Inkling 2 attention with relative bias, per-query sinks, and optional output sigmoid gate, returning contiguous
-    ``[B, L, H, D]``."""
+    ``[B, L, H, D]``. ``has_far=False`` requires ``first[q] >= q - position_bias.shape[-1] + 1`` when ``L > extent``."""
     if not torch.is_grad_enabled():
         return _run_inkling2_attention_fwd(
             query, key, value, position_bias, sinks, first, valid, scaling, output_gate, has_far, save_lse=False
@@ -2989,11 +3073,11 @@ def fused_inkling2_attention_factorized(
     kv_q_end: torch.Tensor,
     scaling: float,
     output_gate: torch.Tensor | None = None,
-    has_far: bool = False,
+    has_far: bool = True,
     overwrite_gate: bool = False,
 ) -> torch.Tensor:
     """Inkling 2 attention with chunked factorized relative bias and optional output sigmoid gate, returning contiguous
-    ``[B, L, H, D]``."""
+    ``[B, L, H, D]``. ``has_far=False`` requires ``first[q] >= q - proj.shape[1] + 1`` when ``L > proj.shape[1]``."""
     if not torch.is_grad_enabled():
         return _run_inkling2_attention_factorized_fwd(
             query,
@@ -3062,6 +3146,10 @@ def warm_inkling2_attention_kernels(
         for seq_len in (2 * block_n, 2 * block_n + 3):
             first = torch.zeros((1, seq_len), device=device, dtype=torch.int32)
             kv_q_end = resolve_kv_q_end(first, block_n)
+            first_sliding = torch.clamp(
+                torch.arange(seq_len, device=device, dtype=torch.int32) - (warm_extent - 1), min=0
+            ).unsqueeze(0)
+            kv_q_end_sliding = resolve_kv_q_end(first_sliding, block_n)
             valid_mask = torch.ones((1, seq_len), device=device, dtype=torch.int8)
 
             for valid in (None, valid_mask):
@@ -3087,7 +3175,17 @@ def warm_inkling2_attention_kernels(
                     if gate is not None:
                         gate.requires_grad_(gate_grad)
                     out = fused_inkling2_attention(
-                        q, k, v, bias, sinks, first, valid, kv_q_end, scaling, output_gate=gate
+                        q,
+                        k,
+                        v,
+                        bias,
+                        sinks,
+                        first_sliding,
+                        valid,
+                        kv_q_end_sliding,
+                        scaling,
+                        output_gate=gate,
+                        has_far=False,
                     )
                     out.sum().backward()
 
@@ -3168,7 +3266,7 @@ def warm_inkling2_attention_kernels(
                         v0,
                         b0,
                         s0,
-                        first,
+                        first_sliding,
                         valid,
                         out0,
                         None,
@@ -3188,7 +3286,7 @@ def warm_inkling2_attention_kernels(
                     go0,
                     lse0,
                     delta0,
-                    first,
+                    first_sliding,
                     valid,
                     dq0,
                     b0_ip,
@@ -3202,6 +3300,8 @@ def warm_inkling2_attention_kernels(
                 dk0 = _alloc_grad_matching_layout(k0)
                 dv0 = _alloc_grad_matching_layout(v0)
                 for has_far_dkv in (False, True):
+                    first_dkv = first if has_far_dkv else first_sliding
+                    kv_q_end_dkv = kv_q_end if has_far_dkv else kv_q_end_sliding
                     for sg_ov in (1, None):
                         _launch_bwd_dkv_chunk(
                             q0,
@@ -3211,9 +3311,9 @@ def warm_inkling2_attention_kernels(
                             go0,
                             lse0,
                             delta0,
-                            first,
+                            first_dkv,
                             valid,
-                            kv_q_end,
+                            kv_q_end_dkv,
                             dk0,
                             dv0,
                             float(scaling),

@@ -1411,8 +1411,9 @@ def test_scoped_mask_probe_consume_aliasing_version_and_nesting():
 
 
 def test_should_factorize_relative_bias_vram_aware_and_override(monkeypatch):
-    """VRAM-aware bias budget materializes 8k (768 MiB) when >=6 GiB VRAM is free, factorizes when tight,
-    graph-capturing, or at 16k, and respects low ``_FACTORIZED_BIAS_BUDGET_BYTES`` overrides."""
+    """Multi-tier VRAM-aware bias budget materializes 8k/16k/32k when >=6/14/22 GiB VRAM is free, upgrades the
+    factorized chunk budget to 800 MiB when >=6 GiB free, factorizes when tight or graph-capturing, and respects
+    low ``_FACTORIZED_BIAS_BUDGET_BYTES`` overrides."""
     gib = 1 << 30
     dev = torch.device("cuda:0")
     try:
@@ -1422,28 +1423,55 @@ def test_should_factorize_relative_bias_vram_aware_and_override(monkeypatch):
         monkeypatch.setattr(torch.cuda, "memory_allocated", lambda _d: 110 * gib)
         monkeypatch.setattr(torch.cuda, "memory_reserved", lambda _d: 110 * gib)
         monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _d: (20 * gib, 130 * gib))
-        # 8k (768 MiB <= 800 MiB) with 20 GiB free -> materialized (False); 16k (1536 MiB) -> factorized (True).
+        # With 20 GiB free: 8k (768 MiB) and 16k (1536 MiB) materialize; 32k (3072 MiB, needs 22 GiB) factorizes.
+        assert not should_factorize_relative_bias(1, 48, 8192, 1024, 2, device=dev)
+        assert not should_factorize_relative_bias(1, 48, 16384, 1024, 2, device=dev)
+        assert should_factorize_relative_bias(1, 48, 32768, 1024, 2, device=dev)
+        # Factorized chunk budget upgrades to 800 MiB when >=6 GiB free -> 16k=(1,4), 32k=(1,2).
+        active_budget = attention_kernel._resolve_active_factorized_budget_bytes(dev)
+        assert active_budget == attention_kernel._FACTORIZED_BIAS_LARGE_BUDGET_BYTES
+        assert _resolve_factorized_chunks(1, 8, 6, 16384, 1024, 2, budget_bytes=active_budget) == (1, 4)
+        assert _resolve_factorized_chunks(1, 8, 6, 32768, 1024, 2, budget_bytes=active_budget) == (1, 2)
+        # With 24 GiB free: 32k materializes while 64k (6144 MiB > 3200 MiB cap) stays factorized.
+        attention_kernel._bias_usable_total.clear()
+        attention_kernel._bias_poll_count.clear()
+        monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _d: (24 * gib, 134 * gib))
+        assert not should_factorize_relative_bias(1, 48, 32768, 1024, 2, device=dev)
+        assert should_factorize_relative_bias(1, 48, 65536, 1024, 2, device=dev)
+        # With 10 GiB free: 8k materializes while 16k (needs 14 GiB) factorizes.
+        attention_kernel._bias_usable_total.clear()
+        attention_kernel._bias_poll_count.clear()
+        monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _d: (10 * gib, 120 * gib))
         assert not should_factorize_relative_bias(1, 48, 8192, 1024, 2, device=dev)
         assert should_factorize_relative_bias(1, 48, 16384, 1024, 2, device=dev)
         # Cached allocator free >= 6 GiB succeeds without polling mem_get_info.
         monkeypatch.setattr(torch.cuda, "memory_reserved", lambda _d: 118 * gib)
         monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _d: (_ for _ in ()).throw(AssertionError("polled")))
         assert not should_factorize_relative_bias(1, 48, 8192, 1024, 2, device=dev)
-        # Graph capture forces factorization even with ample VRAM.
+        # Graph capture forces factorization and 512 MiB chunk budget even with ample VRAM.
         monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
         assert should_factorize_relative_bias(1, 48, 8192, 1024, 2, device=dev)
+        assert (
+            attention_kernel._resolve_active_factorized_budget_bytes(dev)
+            == attention_kernel._FACTORIZED_BIAS_BUDGET_BYTES
+        )
         monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
         monkeypatch.setattr(torch.cuda, "memory_reserved", lambda _d: 110 * gib)
-        # Tight VRAM (<6 GiB free) -> 8k falls back to factorized (True).
+        # Tight VRAM (<6 GiB free) -> 8k falls back to factorized and 512 MiB chunk budget.
         attention_kernel._bias_usable_total.clear()
         attention_kernel._bias_poll_count.clear()
         monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _d: (3 * gib, 113 * gib))
         assert should_factorize_relative_bias(1, 48, 8192, 1024, 2, device=dev)
+        assert (
+            attention_kernel._resolve_active_factorized_budget_bytes(dev)
+            == attention_kernel._FACTORIZED_BIAS_BUDGET_BYTES
+        )
         # Explicit small budget override (e.g. test setting _FACTORIZED_BIAS_BUDGET_BYTES = 1) still forces factorization.
         attention_kernel._bias_usable_total.clear()
-        monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _d: (20 * gib, 130 * gib))
+        monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _d: (24 * gib, 134 * gib))
         monkeypatch.setattr(attention_kernel, "_FACTORIZED_BIAS_BUDGET_BYTES", 1)
         assert should_factorize_relative_bias(1, 48, 8192, 1024, 2, device=dev)
+        assert attention_kernel._resolve_active_factorized_budget_bytes(dev) == 1
     finally:
         attention_kernel._bias_usable_total.clear()
         attention_kernel._bias_poll_count.clear()

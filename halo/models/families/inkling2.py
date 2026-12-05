@@ -1583,7 +1583,7 @@ def _decoder_layer_blocks_forward(
     # (overlaps dequant with FlashAttention + FSDP2 all-gather + Pass-2 zero-dispatch), also reserve attention
     # transients, and reserve gate_up+glu transients (12x [T, H]) before prefetching down_proj alongside gate_up_proj.
     dispatch_headroom = 12 * hidden_bytes
-    early_attn_headroom = (384 << 20) + 11 * hidden_bytes
+    early_attn_headroom = (512 << 20) + 11 * hidden_bytes
     prefetch_device = hidden_states.device
     prefetched = False
     retry_banks: tuple[object, ...] = ()

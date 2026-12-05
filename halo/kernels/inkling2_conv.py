@@ -19,7 +19,7 @@ _STATIC_BLOCK_T = 32
 _STATIC_BLOCK_C = 128
 _STATIC_K4_BLOCK_T = 32
 _STATIC_K4_BLOCK_C = 512
-_STATIC_K4_NUM_WARPS = 4
+_STATIC_K4_NUM_WARPS = 2
 _DYNAMIC_BLOCK_T = 16
 _DYNAMIC_K4_BLOCK_T = 32
 _DYNAMIC_K4_NUM_WARPS = 1
@@ -330,42 +330,64 @@ def _static_conv_fwd_k4_kernel(
         is_interior = (t0 >= 3) & (t0 + BLOCK_T <= seq_len)
 
     if is_interior:
-        for step in range(0, BLOCK_T):
-            t_cur = t0 + step
-            row_off = x_base + t_cur * hidden + c
-            x_cur = (
-                tl.load(x_ptr + row_off).to(tl.float32)
-                if EVEN_C
-                else tl.load(x_ptr + row_off, mask=c_in, other=0.0).to(tl.float32)
-            )
-            if HAS_MASK:
-                m_cur = tl.load(mask_ptr + b * seq_len + t_cur).to(tl.float32)
-                xm0 = tl.where(m_cur != 0.0, x_cur, 0.0)
-                acc = (x_cur * inv_scale + bias_s) if HAS_BIAS else (x_cur * inv_scale)
-                acc += xm0 * w0_s + xm1 * w1_s + xm2 * w2_s + xm3 * w3_s
+        # 2-row unrolled interior pipeline (requires even BLOCK_T): issue both rows' x (+ add_res) 128-bit loads
+        # back-to-back to double bytes-in-flight per warp before FMA/store and cut shift-register moves in half.
+        tl.static_assert(BLOCK_T % 2 == 0)
+        for step in range(0, BLOCK_T, 2):
+            t_a = t0 + step
+            t_b = t_a + 1
+            row_a = x_base + t_a * hidden + c
+            row_b = row_a + hidden
+            if EVEN_C:
+                x_a = tl.load(x_ptr + row_a).to(tl.float32)
+                x_b = tl.load(x_ptr + row_b).to(tl.float32)
             else:
-                xm0 = x_cur
-                acc = (x_cur * w0_res_s + bias_s) if HAS_BIAS else (x_cur * w0_res_s)
-                acc += xm1 * w1_s + xm2 * w2_s + xm3 * w3_s
-            conv_out = acc.to(x_ptr.dtype.element_ty)
+                x_a = tl.load(x_ptr + row_a, mask=c_in, other=0.0).to(tl.float32)
+                x_b = tl.load(x_ptr + row_b, mask=c_in, other=0.0).to(tl.float32)
             if HAS_ADD_RES:
-                add_r = (
-                    tl.load(add_res_ptr + row_off, eviction_policy="evict_first").to(tl.float32)
-                    if EVEN_C
-                    else tl.load(add_res_ptr + row_off, mask=c_in, other=0.0, eviction_policy="evict_first").to(
+                if EVEN_C:
+                    add_a = tl.load(add_res_ptr + row_a, eviction_policy="evict_first").to(tl.float32)
+                    add_b = tl.load(add_res_ptr + row_b, eviction_policy="evict_first").to(tl.float32)
+                else:
+                    add_a = tl.load(add_res_ptr + row_a, mask=c_in, other=0.0, eviction_policy="evict_first").to(
                         tl.float32
                     )
-                )
-                val = add_r + conv_out.to(tl.float32)
+                    add_b = tl.load(add_res_ptr + row_b, mask=c_in, other=0.0, eviction_policy="evict_first").to(
+                        tl.float32
+                    )
+            if HAS_MASK:
+                m_a = tl.load(mask_ptr + b * seq_len + t_a).to(tl.float32)
+                m_b = tl.load(mask_ptr + b * seq_len + t_b).to(tl.float32)
+                xm_a = tl.where(m_a != 0.0, x_a, 0.0)
+                xm_b = tl.where(m_b != 0.0, x_b, 0.0)
+                acc_a = (x_a * inv_scale + bias_s) if HAS_BIAS else (x_a * inv_scale)
+                acc_a += xm_a * w0_s + xm1 * w1_s + xm2 * w2_s + xm3 * w3_s
+                acc_b = (x_b * inv_scale + bias_s) if HAS_BIAS else (x_b * inv_scale)
+                acc_b += xm_b * w0_s + xm_a * w1_s + xm1 * w2_s + xm2 * w3_s
             else:
-                val = conv_out.to(tl.float32)
+                xm_a = x_a
+                xm_b = x_b
+                acc_a = (x_a * w0_res_s + bias_s) if HAS_BIAS else (x_a * w0_res_s)
+                acc_a += xm1 * w1_s + xm2 * w2_s + xm3 * w3_s
+                acc_b = (x_b * w0_res_s + bias_s) if HAS_BIAS else (x_b * w0_res_s)
+                acc_b += xm_a * w1_s + xm1 * w2_s + xm2 * w3_s
+            conv_a = acc_a.to(x_ptr.dtype.element_ty)
+            conv_b = acc_b.to(x_ptr.dtype.element_ty)
+            if HAS_ADD_RES:
+                val_a = add_a + conv_a.to(tl.float32)
+                val_b = add_b + conv_b.to(tl.float32)
+            else:
+                val_a = conv_a.to(tl.float32)
+                val_b = conv_b.to(tl.float32)
             if EVEN_C:
-                tl.store(out_ptr + row_off, val.to(out_ptr.dtype.element_ty), eviction_policy="evict_first")
+                tl.store(out_ptr + row_a, val_a.to(out_ptr.dtype.element_ty), eviction_policy="evict_first")
+                tl.store(out_ptr + row_b, val_b.to(out_ptr.dtype.element_ty), eviction_policy="evict_first")
             else:
-                tl.store(out_ptr + row_off, val.to(out_ptr.dtype.element_ty), mask=c_in, eviction_policy="evict_first")
-            xm3 = xm2
-            xm2 = xm1
-            xm1 = xm0
+                tl.store(out_ptr + row_a, val_a.to(out_ptr.dtype.element_ty), mask=c_in, eviction_policy="evict_first")
+                tl.store(out_ptr + row_b, val_b.to(out_ptr.dtype.element_ty), mask=c_in, eviction_policy="evict_first")
+            xm3 = xm1
+            xm2 = xm_a
+            xm1 = xm_b
     else:
         t_cur = t0
         while t_cur < t_end:
@@ -528,44 +550,69 @@ def _static_conv_dx_bwd_k4_kernel(
         is_interior = t0 + BLOCK_T + 3 <= seq_len
 
     if is_interior:
-        for rev in range(0, BLOCK_T):
-            t_cur = t_end - 1 - rev
-            row_off = x_base + t_cur * hidden + c
-            g_cur = (
-                tl.load(dy_ptr + row_off).to(tl.float32)
-                if EVEN_C
-                else tl.load(dy_ptr + row_off, mask=c_in, other=0.0).to(tl.float32)
-            )
+        # 2-row reverse unroll (requires even BLOCK_T): issue both rows' dy loads back-to-back for 2x MLP/warp.
+        tl.static_assert(BLOCK_T % 2 == 0)
+        for rev in range(0, BLOCK_T, 2):
+            t_a = t_end - 1 - rev
+            t_b = t_a - 1
+            row_a = x_base + t_a * hidden + c
+            row_b = row_a - hidden
+            if EVEN_C:
+                g_a = tl.load(dy_ptr + row_a).to(tl.float32)
+                g_b = tl.load(dy_ptr + row_b).to(tl.float32)
+            else:
+                g_a = tl.load(dy_ptr + row_a, mask=c_in, other=0.0).to(tl.float32)
+                g_b = tl.load(dy_ptr + row_b, mask=c_in, other=0.0).to(tl.float32)
             if WRITE_D_ADD_RES:
                 if EVEN_C:
                     tl.store(
-                        d_add_res_ptr + row_off,
-                        g_cur.to(d_add_res_ptr.dtype.element_ty),
+                        d_add_res_ptr + row_a,
+                        g_a.to(d_add_res_ptr.dtype.element_ty),
+                        eviction_policy="evict_first",
+                    )
+                    tl.store(
+                        d_add_res_ptr + row_b,
+                        g_b.to(d_add_res_ptr.dtype.element_ty),
                         eviction_policy="evict_first",
                     )
                 else:
                     tl.store(
-                        d_add_res_ptr + row_off,
-                        g_cur.to(d_add_res_ptr.dtype.element_ty),
+                        d_add_res_ptr + row_a,
+                        g_a.to(d_add_res_ptr.dtype.element_ty),
+                        mask=c_in,
+                        eviction_policy="evict_first",
+                    )
+                    tl.store(
+                        d_add_res_ptr + row_b,
+                        g_b.to(d_add_res_ptr.dtype.element_ty),
                         mask=c_in,
                         eviction_policy="evict_first",
                     )
             if HAS_MASK:
-                m_cur = tl.load(mask_ptr + b * seq_len + t_cur).to(tl.float32)
-                if m_cur != 0.0:  # noqa: SIM108
-                    acc = g_cur * w0_res_s + g_p1 * w1_s + g_p2 * w2_s + g_p3 * w3_s
+                m_a = tl.load(mask_ptr + b * seq_len + t_a).to(tl.float32)
+                m_b = tl.load(mask_ptr + b * seq_len + t_b).to(tl.float32)
+                if m_a != 0.0:  # noqa: SIM108
+                    acc_a = g_a * w0_res_s + g_p1 * w1_s + g_p2 * w2_s + g_p3 * w3_s
                 else:
-                    acc = g_cur * inv_scale
+                    acc_a = g_a * inv_scale
+                if m_b != 0.0:  # noqa: SIM108
+                    acc_b = g_b * w0_res_s + g_a * w1_s + g_p1 * w2_s + g_p2 * w3_s
+                else:
+                    acc_b = g_b * inv_scale
             else:
-                acc = g_cur * w0_res_s + g_p1 * w1_s + g_p2 * w2_s + g_p3 * w3_s
-            out_val = acc.to(dx_ptr.dtype.element_ty)
+                acc_a = g_a * w0_res_s + g_p1 * w1_s + g_p2 * w2_s + g_p3 * w3_s
+                acc_b = g_b * w0_res_s + g_a * w1_s + g_p1 * w2_s + g_p2 * w3_s
+            out_a = acc_a.to(dx_ptr.dtype.element_ty)
+            out_b = acc_b.to(dx_ptr.dtype.element_ty)
             if EVEN_C:
-                tl.store(dx_ptr + row_off, out_val, eviction_policy="evict_first")
+                tl.store(dx_ptr + row_a, out_a, eviction_policy="evict_first")
+                tl.store(dx_ptr + row_b, out_b, eviction_policy="evict_first")
             else:
-                tl.store(dx_ptr + row_off, out_val, mask=c_in, eviction_policy="evict_first")
-            g_p3 = g_p2
-            g_p2 = g_p1
-            g_p1 = g_cur
+                tl.store(dx_ptr + row_a, out_a, mask=c_in, eviction_policy="evict_first")
+                tl.store(dx_ptr + row_b, out_b, mask=c_in, eviction_policy="evict_first")
+            g_p3 = g_p1
+            g_p2 = g_a
+            g_p1 = g_b
     else:
         t_cur = t_end - 1
         while t_cur >= t0:
@@ -1748,11 +1795,18 @@ def _dynamic_conv_l2_clip_bwd_k4_kernel(
                 dy_c = tl.load(dy_ptr + y_off, eviction_policy="evict_first").to(tl.float32)
                 y_c = tl.load(out_ptr + y_off, eviction_policy="evict_first").to(tl.float32)
                 n_c = tl.load(norm_ptr + n_base + t_cur, eviction_policy="evict_first")
-                g_cur = _l2_clip_bwd_from_out_1d(dy_c, y_c, n_c, s_inv, threshold, inv_threshold, HAS_SCALE)
-
                 if COMPUTE_DDYN:
                     r3 = t_cur - 3
                     xm3 = tl.load(x_ptr + x_base + r3 * hidden + c).to(tl.float32)
+                if COMPUTE_DX:
+                    db_cur = (b * seq_len + t_cur) * dyn_tok_stride + h * 4
+                    dw_c0 = tl.load(dyn_w_ptr + db_cur + 0).to(tl.float32)
+                    dw_c1 = tl.load(dyn_w_ptr + db_cur + 1).to(tl.float32)
+                    dw_c2 = tl.load(dyn_w_ptr + db_cur + 2).to(tl.float32)
+                    dw_c3 = tl.load(dyn_w_ptr + db_cur + 3).to(tl.float32)
+                g_cur = _l2_clip_bwd_from_out_1d(dy_c, y_c, n_c, s_inv, threshold, inv_threshold, HAS_SCALE)
+
+                if COMPUTE_DDYN:
                     bt = b * seq_len + t_cur
                     dyn_out_base = (bt * num_heads + h) * 4
                     dd_mat = tl.join(tl.join(g_cur * xm0, g_cur * xm2), tl.join(g_cur * xm1, g_cur * xm3))
@@ -1767,11 +1821,6 @@ def _dynamic_conv_l2_clip_bwd_k4_kernel(
                     xm2 = xm3
 
                 if COMPUTE_DX:
-                    db_cur = (b * seq_len + t_cur) * dyn_tok_stride + h * 4
-                    dw_c0 = tl.load(dyn_w_ptr + db_cur + 0).to(tl.float32)
-                    dw_c1 = tl.load(dyn_w_ptr + db_cur + 1).to(tl.float32)
-                    dw_c2 = tl.load(dyn_w_ptr + db_cur + 2).to(tl.float32)
-                    dw_c3 = tl.load(dyn_w_ptr + db_cur + 3).to(tl.float32)
                     dx_val = (
                         g_cur * (sw0_p1 + dw_c0)
                         + g_p1 * (sw1 + dw_p1_1)

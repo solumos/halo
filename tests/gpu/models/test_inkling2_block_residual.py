@@ -724,12 +724,11 @@ def check_cross_layer_dx_blocks_accum() -> None:
     (frozen ``embed_tokens`` / ``b_0``), and ``retain_graph=True``."""
     apply_inkling2_patches()
     gen = torch.Generator(device=DEV).manual_seed(71)
-    base_cfg = TINY_MOE_FAMILIES["inkling2_text"].build_config()
-    base_cfg.num_hidden_layers = 9
-    base_cfg.block_size = 3
-    base_cfg.layer_types = [
-        "full_attention" if (i + 1) % 3 == 0 else "sliding_attention" for i in range(base_cfg.num_hidden_layers)
-    ]
+    model_overrides = {
+        "num_hidden_layers": 9,
+        "block_size": 3,
+        "layer_types": ["full_attention" if (i + 1) % 3 == 0 else "sliding_attention" for i in range(9)],
+    }
 
     cases = [
         ("full_ft", torch.float32, None, True),
@@ -743,7 +742,11 @@ def check_cross_layer_dx_blocks_accum() -> None:
     ]
     for mode_name, run_dtype, gc_mode, retain in cases:
         torch.manual_seed(17)
-        model = inkling2_modeling.Inkling2ForCausalLM(base_cfg).to(device=DEV, dtype=run_dtype).train()
+        model = (
+            tiny_family_model(TINY_MOE_FAMILIES["inkling2_text"], overrides=model_overrides)
+            .to(device=DEV, dtype=run_dtype)
+            .train()
+        )
         for module in model.modules():
             if isinstance(module, Inkling2BlockAttentionResidual):
                 torch.nn.init.normal_(module.query, std=0.4)
@@ -795,6 +798,96 @@ def check_cross_layer_dx_blocks_accum() -> None:
     log(
         "  cross-layer in-place dx_blocks accum (fp32+bf16, GC off/reentrant/non-reentrant, Full FT/LoRA/partial): PASS"
     )
+
+    # Verify all MAX_BLOCKS buckets (0, 1, 2, 3, 4, 5, 8) on 1q & 3q SPLIT_TILE (hidden=4608, FUSE_RMS_NORM=True,
+    # frozen q/nw) and static K=4 2-row unrolled interior conv (seq_len=96, hidden=4608, pos=None & packed, masked).
+    eps = 1e-6
+    for num_q in (1, 3):
+        q = torch.randn(num_q, HIDDEN, device=DEV, dtype=torch.float32, generator=gen)
+        nw = torch.randn(num_q, HIDDEN, device=DEV, dtype=torch.float32, generator=gen)
+        for n_blk in (0, 1, 2, 3, 4, 5, 8):
+            blks = [torch.randn(1, 24, HIDDEN, device=DEV, dtype=torch.bfloat16, generator=gen) for _ in range(n_blk)]
+            part = torch.randn(1, 24, HIDDEN, device=DEV, dtype=torch.float32, generator=gen)
+            go = torch.randn(num_q, 1, 24, HIDDEN, device=DEV, dtype=torch.bfloat16, generator=gen)
+            blks_r = [b.clone().requires_grad_(True) for b in blks]
+            part_r = part.clone().requires_grad_(True)
+            stacked = (
+                torch.cat([*(b.float().unsqueeze(-2) for b in blks_r), part_r.unsqueeze(-2)], dim=-2)
+                if n_blk > 0
+                else part_r.unsqueeze(-2)
+            )
+            normed = stacked * torch.rsqrt(stacked.square().mean(-1, keepdim=True) + eps)
+            w = (normed @ q.T * (HIDDEN**-0.5)).softmax(dim=-2)
+            y_ref = (w.transpose(-1, -2) @ normed).permute(2, 0, 1, 3)
+            y_ref = (y_ref * torch.rsqrt(y_ref.square().mean(-1, keepdim=True) + eps) * nw[:, None, None, :]).to(
+                torch.bfloat16
+            )
+            y_ref.backward(go)
+
+            blks_f = [b.clone().requires_grad_(True) for b in blks]
+            part_f = part.clone().requires_grad_(True)
+            use_boxes = n_blk in (1, 2)
+            skip_val = (
+                torch.randn(1, 24, HIDDEN, device=DEV, dtype=torch.bfloat16, generator=gen) if use_boxes else None
+            )
+            acc_vals = (
+                [torch.randn(1, 24, HIDDEN, device=DEV, dtype=torch.bfloat16, generator=gen) for _ in range(n_blk)]
+                if use_boxes
+                else None
+            )
+            y_f = fused_attention_residual_blocks_rms_norm(
+                part_f,
+                q,
+                nw,
+                eps,
+                eps,
+                torch.bfloat16,
+                *blks_f,
+                skip_dxp_box=[skip_val] if use_boxes else None,
+                accum_dx_blocks_box=[[a.clone() for a in acc_vals]] if use_boxes else None,
+            )
+            y_f.backward(go)
+            torch.testing.assert_close(y_f.float(), y_ref.float(), rtol=2e-2, atol=2e-2)
+            exp_part_g = part_r.grad + skip_val.float() if skip_val is not None else part_r.grad
+            torch.testing.assert_close(part_f.grad, exp_part_g, rtol=3e-2, atol=3e-2)
+            for idx_b, (bf, br) in enumerate(zip(blks_f, blks_r, strict=True)):
+                exp_bg = br.grad.float() + acc_vals[idx_b].float() if acc_vals is not None else br.grad.float()
+                torch.testing.assert_close(bf.grad.float(), exp_bg, rtol=3e-2, atol=3e-2)
+
+    inv_scale_k4 = 1.0 / math.sqrt(5.0)
+    for has_mask, has_pos, has_add in ((False, False, True), (False, True, True), (True, False, False)):
+        x0 = torch.randn(1, 96, HIDDEN, device=DEV, dtype=torch.bfloat16, generator=gen)
+        w0 = torch.randn(HIDDEN, 4, device=DEV, dtype=torch.bfloat16, generator=gen)
+        add0 = torch.randn(1, 96, HIDDEN, device=DEV, dtype=torch.float32, generator=gen) if has_add else None
+        mask0 = (torch.rand(1, 96, device=DEV, generator=gen) > 0.25).to(torch.bfloat16) if has_mask else None
+        pos0 = (
+            torch.cat([torch.arange(48, device=DEV), torch.arange(48, device=DEV)]).unsqueeze(0) if has_pos else None
+        )
+        dy0 = torch.randn(1, 96, HIDDEN, device=DEV, dtype=torch.float32, generator=gen)
+
+        xr = x0.clone().requires_grad_(True)
+        ar = None if add0 is None else add0.clone().requires_grad_(True)
+        xm = xr.float() * mask0.float().unsqueeze(-1) if mask0 is not None else xr.float()
+        conv_ref = torch.zeros_like(xm)
+        for lag in range(4):
+            src = torch.zeros_like(xm)
+            src[:, lag:, :] = xm[:, : 96 - lag, :]
+            if pos0 is not None:
+                src = torch.where((pos0 >= lag).unsqueeze(-1), src, 0.0)
+            conv_ref = conv_ref + src * w0[:, 3 - lag].float()
+        conv_ref = ((xr.float() + conv_ref) * inv_scale_k4).to(torch.bfloat16).float()
+        yr = conv_ref + ar if ar is not None else conv_ref
+        yr.backward(dy0)
+
+        xf = x0.clone().requires_grad_(True)
+        af = None if add0 is None else add0.clone().requires_grad_(True)
+        yf = fused_static_short_conv(xf, w0, None, mask0, pos0, add_residual=af, out_dtype=torch.float32)
+        yf.backward(dy0)
+        torch.testing.assert_close(yf, yr, rtol=1e-3, atol=2e-3)
+        torch.testing.assert_close(xf.grad.float(), xr.grad.float(), rtol=2e-2, atol=2e-2)
+        if af is not None:
+            torch.testing.assert_close(af.grad, ar.grad, rtol=1e-4, atol=1e-4)
+    log("  MAX_BLOCKS buckets (0..8, 1q/3q, H=4608) + static K=4 2-row interior conv parity: PASS")
 
 
 @gpu_test_main(exact_world_size=1, prefix="inkling2_block_residual", partial_state=False)

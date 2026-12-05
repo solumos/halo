@@ -13,11 +13,19 @@ from transformers.models.inkling2.modeling_inkling2 import Inkling2BlockAttentio
 from triton.backends.compiler import GPUTarget
 from triton.compiler import ASTSource
 
+from halo.kernels.inkling2_conv import (
+    _STATIC_K4_BLOCK_C,
+    _STATIC_K4_BLOCK_T,
+    _STATIC_K4_NUM_WARPS,
+    _static_conv_dx_bwd_k4_kernel,
+    _static_conv_fwd_k4_kernel,
+)
 from halo.kernels.inkling2_residual import (
     _q_pad,
     _residual_fused_bwd_kernel,
     _residual_fused_fwd_kernel,
     _residual_fused_launch,
+    _resolve_residual_max_blocks,
 )
 from halo.models.families.inkling2 import (
     UPSTREAM_BLOCK_ATTENTION_RESIDUAL_FORWARD,
@@ -121,87 +129,163 @@ def test_split_tile_residual_ptx_barriers_and_no_local_spills():
         for num_q in (1, 3):
             single, split, bh, bh1, warps_fwd = _residual_fused_launch(hidden, num_q, True, backward=False)
             assert not single and split and bh == 4096 and bh1 == 512
-            fwd_src = ASTSource(
-                fn=_residual_fused_fwd_kernel,
-                signature={
-                    **{f"b{i}_ptr": "*bf16" for i in range(8)},
-                    "partial_ptr": "*fp32",
-                    "queries_ptr": "*fp32",
-                    "norm_w_ptr": "*fp32",
-                    "rstd_ptr": "*fp32",
-                    "logits_ptr": "*fp32",
-                    "weights_ptr": "*fp32",
-                    "out_rstd_ptr": "*fp32",
-                    "out_ptr": "*bf16",
-                    "num_rows": "i32",
-                    "num_blocks": "i32",
-                    "block_row_stride": "i32",
-                    "hidden": "i32",
-                    "eps": "fp32",
-                    "norm_eps": "fp32",
-                    "scale": "fp32",
-                },
-                constexprs={
-                    "FUSE_RMS_NORM": True,
-                    "SINGLE_TILE": False,
-                    "SAVE_STATS": True,
-                    "NUM_Q": num_q,
-                    "Q_PAD": _q_pad(num_q),
-                    "BLOCK_H": bh,
-                    "SPLIT_TILE": True,
-                    "BLOCK_H1": bh1,
-                },
-            )
-            compiled_fwd = triton.compile(fwd_src, target=target, options={"num_warps": warps_fwd})
-            ptx_fwd = compiled_fwd.asm["ptx"]
-            bars_fwd = ptx_fwd.count("bar.sync")
-            assert ".local" not in ptx_fwd, f"SM{cc} fwd num_q={num_q} spilled to .local!"
-            assert bars_fwd <= 35, f"SM{cc} fwd num_q={num_q} too many bar.sync: {bars_fwd}"
-
             _, _, _, _, warps_bwd = _residual_fused_launch(hidden, num_q, True, backward=True)
-            bwd_src = ASTSource(
-                fn=_residual_fused_bwd_kernel,
-                signature={
-                    **{f"b{i}_ptr": "*bf16" for i in range(8)},
-                    "partial_ptr": "*fp32",
-                    "queries_ptr": "*fp32",
-                    "norm_w_ptr": "*fp32",
-                    "grad_out_ptr": "*bf16",
-                    "rstd_ptr": "*fp32",
-                    "logits_ptr": "*fp32",
-                    "weights_ptr": "*fp32",
-                    "out_rstd_ptr": "*fp32",
-                    "da_ptr": "*fp32",
-                    "dnw_ptr": "*fp32",
-                    **{f"dx{i}_ptr": "*bf16" for i in range(8)},
-                    "dx_partial_ptr": "*fp32",
-                    "skip_dxp_ptr": "*bf16",
-                    "num_rows": "i32",
-                    "num_blocks": "i32",
-                    "block_row_stride": "i32",
-                    "write_mask": "i32",
-                    "hidden": "i32",
-                    "scale": "fp32",
-                },
-                constexprs={
-                    "FUSE_RMS_NORM": True,
-                    "SINGLE_TILE": False,
-                    "HAS_SKIP_DXP": True,
-                    "ACCUM_DX_BLOCKS": True,
-                    "SAVE_DA": False,
-                    "SAVE_DNW": False,
-                    "NUM_Q": num_q,
-                    "Q_PAD": _q_pad(num_q),
-                    "BLOCK_H": bh,
-                    "SPLIT_TILE": True,
-                    "BLOCK_H1": bh1,
-                },
-            )
-            compiled_bwd = triton.compile(bwd_src, target=target, options={"num_warps": warps_bwd})
-            ptx_bwd = compiled_bwd.asm["ptx"]
-            bars_bwd = ptx_bwd.count("bar.sync")
-            assert ".local" not in ptx_bwd, f"SM{cc} bwd num_q={num_q} spilled to .local!"
-            assert bars_bwd <= 40, f"SM{cc} bwd num_q={num_q} too many bar.sync: {bars_bwd}"
+            buckets = (1, 3, 8) if num_q == 1 else (2, 4, 8)
+            for max_blocks in buckets:
+                fwd_src = ASTSource(
+                    fn=_residual_fused_fwd_kernel,
+                    signature={
+                        **{f"b{i}_ptr": "*bf16" for i in range(8)},
+                        "partial_ptr": "*fp32",
+                        "queries_ptr": "*fp32",
+                        "norm_w_ptr": "*fp32",
+                        "rstd_ptr": "*fp32",
+                        "logits_ptr": "*fp32",
+                        "weights_ptr": "*fp32",
+                        "out_rstd_ptr": "*fp32",
+                        "out_ptr": "*bf16",
+                        "num_rows": "i32",
+                        "num_blocks": "i32",
+                        "block_row_stride": "i32",
+                        "hidden": "i32",
+                        "eps": "fp32",
+                        "norm_eps": "fp32",
+                        "scale": "fp32",
+                    },
+                    constexprs={
+                        "FUSE_RMS_NORM": True,
+                        "SINGLE_TILE": False,
+                        "SAVE_STATS": True,
+                        "NUM_Q": num_q,
+                        "Q_PAD": _q_pad(num_q),
+                        "BLOCK_H": bh,
+                        "SPLIT_TILE": True,
+                        "BLOCK_H1": bh1,
+                        "MAX_BLOCKS": max_blocks,
+                    },
+                )
+                compiled_fwd = triton.compile(fwd_src, target=target, options={"num_warps": warps_fwd})
+                ptx_fwd = compiled_fwd.asm["ptx"]
+                bars_fwd = ptx_fwd.count("bar.sync")
+                assert ".local" not in ptx_fwd, f"SM{cc} fwd num_q={num_q} max_blocks={max_blocks} spilled to .local!"
+                assert bars_fwd <= 35, (
+                    f"SM{cc} fwd num_q={num_q} max_blocks={max_blocks} too many bar.sync: {bars_fwd}"
+                )
+
+                bwd_src = ASTSource(
+                    fn=_residual_fused_bwd_kernel,
+                    signature={
+                        **{f"b{i}_ptr": "*bf16" for i in range(8)},
+                        "partial_ptr": "*fp32",
+                        "queries_ptr": "*fp32",
+                        "norm_w_ptr": "*fp32",
+                        "grad_out_ptr": "*bf16",
+                        "rstd_ptr": "*fp32",
+                        "logits_ptr": "*fp32",
+                        "weights_ptr": "*fp32",
+                        "out_rstd_ptr": "*fp32",
+                        "da_ptr": "*fp32",
+                        "dnw_ptr": "*fp32",
+                        **{f"dx{i}_ptr": "*bf16" for i in range(8)},
+                        "dx_partial_ptr": "*fp32",
+                        "skip_dxp_ptr": "*bf16",
+                        "num_rows": "i32",
+                        "num_blocks": "i32",
+                        "block_row_stride": "i32",
+                        "write_mask": "i32",
+                        "hidden": "i32",
+                        "scale": "fp32",
+                    },
+                    constexprs={
+                        "FUSE_RMS_NORM": True,
+                        "SINGLE_TILE": False,
+                        "HAS_SKIP_DXP": True,
+                        "ACCUM_DX_BLOCKS": True,
+                        "SAVE_DA": False,
+                        "SAVE_DNW": False,
+                        "NUM_Q": num_q,
+                        "Q_PAD": _q_pad(num_q),
+                        "BLOCK_H": bh,
+                        "SPLIT_TILE": True,
+                        "BLOCK_H1": bh1,
+                        "MAX_BLOCKS": max_blocks,
+                    },
+                )
+                compiled_bwd = triton.compile(bwd_src, target=target, options={"num_warps": warps_bwd})
+                ptx_bwd = compiled_bwd.asm["ptx"]
+                bars_bwd = ptx_bwd.count("bar.sync")
+                assert ".local" not in ptx_bwd, f"SM{cc} bwd num_q={num_q} max_blocks={max_blocks} spilled to .local!"
+                assert bars_bwd <= 40, (
+                    f"SM{cc} bwd num_q={num_q} max_blocks={max_blocks} too many bar.sync: {bars_bwd}"
+                )
+
+        # Static K=4 2-row unrolled conv fwd + bwd compile cleanly with zero .local spills on SM90/100/103.
+        conv_fwd_src = ASTSource(
+            fn=_static_conv_fwd_k4_kernel,
+            signature={
+                "x_ptr": "*bf16",
+                "weight_ptr": "*bf16",
+                "bias_ptr": "*bf16",
+                "mask_ptr": "*bf16",
+                "pos_ptr": "*i64",
+                "add_res_ptr": "*fp32",
+                "out_ptr": "*fp32",
+                "batch": "i32",
+                "seq_len": "i32",
+                "hidden": "i32",
+                "pos_batch_stride": "i32",
+                "inv_scale": "fp32",
+            },
+            constexprs={
+                "HAS_BIAS": False,
+                "HAS_MASK": False,
+                "HAS_POS": False,
+                "HAS_ADD_RES": True,
+                "EVEN_C": True,
+                "BLOCK_T": _STATIC_K4_BLOCK_T,
+                "BLOCK_C": _STATIC_K4_BLOCK_C,
+            },
+        )
+        ptx_cf = triton.compile(conv_fwd_src, target=target, options={"num_warps": _STATIC_K4_NUM_WARPS}).asm["ptx"]
+        assert ".local" not in ptx_cf, f"SM{cc} static conv K=4 fwd spilled to .local!"
+
+        conv_bwd_src = ASTSource(
+            fn=_static_conv_dx_bwd_k4_kernel,
+            signature={
+                "dy_ptr": "*fp32",
+                "weight_ptr": "*bf16",
+                "mask_ptr": "*bf16",
+                "pos_ptr": "*i64",
+                "dx_ptr": "*bf16",
+                "d_add_res_ptr": "*fp32",
+                "batch": "i32",
+                "seq_len": "i32",
+                "hidden": "i32",
+                "pos_batch_stride": "i32",
+                "inv_scale": "fp32",
+            },
+            constexprs={
+                "HAS_MASK": False,
+                "HAS_POS": False,
+                "WRITE_D_ADD_RES": True,
+                "EVEN_C": True,
+                "BLOCK_T": _STATIC_K4_BLOCK_T,
+                "BLOCK_C": _STATIC_K4_BLOCK_C,
+            },
+        )
+        ptx_cb = triton.compile(conv_bwd_src, target=target, options={"num_warps": _STATIC_K4_NUM_WARPS}).asm["ptx"]
+        assert ".local" not in ptx_cb, f"SM{cc} static conv K=4 bwd spilled to .local!"
+
+
+def test_resolve_residual_max_blocks_bucketing():
+    """Hot fused-RMSNorm SPLIT_TILE paths bucket ``num_blocks`` into ``{1,3,8}`` (1q) / ``{2,4,8}`` (3q); all
+    other paths stay on ``8``."""
+    assert [_resolve_residual_max_blocks(k, 1, True, True, False) for k in range(9)] == [1, 1, 3, 3, 8, 8, 8, 8, 8]
+    assert [_resolve_residual_max_blocks(k, 3, True, True, False) for k in range(9)] == [2, 2, 2, 4, 4, 8, 8, 8, 8]
+    assert _resolve_residual_max_blocks(1, 1, True, True, True) == 8
+    assert _resolve_residual_max_blocks(1, 1, False, True, False) == 8
+    assert _resolve_residual_max_blocks(1, 1, True, False, False) == 8
+    assert _resolve_residual_max_blocks(1, 2, True, True, False) == 8
 
 
 if __name__ == "__main__":
