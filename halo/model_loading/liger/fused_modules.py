@@ -36,10 +36,9 @@ _WRAPPER_HEAD_CLASS_NAMES = frozenset(class_name for _, class_name in WRAPPER_CA
 
 # The resolved fused activation-and-multiply, latched per module at construction.
 _GLU_MUL_ATTR = "_halo_glu_mul"
-# Shape-aware gate+up weight-cat thresholds: grad saves 6*T*H activation bytes (fwd+wgrad+dgrad add) vs 4*M*H cat,
-# winning from T >= max(1024, M // 2); no_grad saves 1*T*H vs 4*M*H cat, winning from T >= max(4096, 2 * M).
-_MIN_FUSED_GATE_UP_GRAD_TOKENS = 1024
-_MIN_FUSED_GATE_UP_NO_GRAD_TOKENS = 4096
+# Weight-cat gate+up fusion only beats L2-cached separate gate/up projections once x exceeds L2 (T >= 8192);
+# zero-copy FSDP2 adjacent-weight aliasing under no_grad still fires at all token counts.
+_MIN_FUSED_GATE_UP_TOKENS = 8192
 
 # Liger's two spellings of the gated-MLP flag; a non-delegating spec offers the first, a delegating one
 # whichever upstream declares. The kernel follows the module's own activation, not the spelling.
@@ -143,7 +142,7 @@ def native_rms_norm_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
             weight is not None
             and uses_triton_llama_rms_norm()
             and supports_fused_rms_norm(hidden_states, weight)
-            and uses_fused_rms_norm(hidden_states, weight)
+            and uses_fused_rms_norm(hidden_states, weight, casting_mode="llama")
         ):
             return fused_rms_norm(hidden_states, weight, eps, casting_mode="llama")
         normed = torch.nn.functional.rms_norm(hidden_states, shape, None, eps)
@@ -286,21 +285,15 @@ def _fused_glu_dispatch(self, x: torch.Tensor, glu) -> torch.Tensor:
         hidden = x.shape[-1]
         if hidden > 0 and x.is_cuda:
             n_tokens = x.numel() // hidden
-            grad_on = torch.is_grad_enabled()
-            gate = getattr(self, "gate_proj", None)
-            if grad_on:
-                min_tokens = max(
-                    _MIN_FUSED_GATE_UP_GRAD_TOKENS, (gate.weight.shape[0] // 2) if isinstance(gate, nn.Linear) else 0
-                )
-                if n_tokens >= min_tokens and _can_fuse_gate_up_weights(self, x):
+            if torch.is_grad_enabled():
+                if n_tokens >= _MIN_FUSED_GATE_UP_TOKENS and _can_fuse_gate_up_weights(self, x):
                     w_gate_up = torch.cat((self.gate_proj.weight, self.up_proj.weight), dim=0)
                     return self.down_proj(glu.packed(F.linear(x, w_gate_up)))
             elif _can_fuse_gate_up_weights(self, x):
                 w_gate_up = _try_alias_cat_dim0_no_grad(self.gate_proj.weight, self.up_proj.weight)
                 if w_gate_up is not None:
                     return self.down_proj(glu.packed(F.linear(x, w_gate_up)))
-                min_tokens = max(_MIN_FUSED_GATE_UP_NO_GRAD_TOKENS, 2 * self.gate_proj.weight.shape[0])
-                if n_tokens >= min_tokens:
+                if n_tokens >= _MIN_FUSED_GATE_UP_TOKENS:
                     w_gate_up = torch.cat((self.gate_proj.weight, self.up_proj.weight), dim=0)
                     return self.down_proj(glu.packed(F.linear(x, w_gate_up)))
     return self.down_proj(glu(self.gate_proj(x), self.up_proj(x)))
