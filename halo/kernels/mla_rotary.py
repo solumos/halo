@@ -11,6 +11,8 @@ import triton
 import triton.language as tl
 from torch.autograd.function import once_differentiable
 
+from halo.kernels.triton_launch import launch_triton_kernel
+
 _Q_HEAD_TILE = 8
 _KV_HEAD_TILE = 8
 
@@ -1016,40 +1018,77 @@ def _launch_mla_qkv_fwd(
     block_nope, block_rope_half, block_v, even_dims, n_head_tiles, _, _ = _mla_qkv_launch_shape(
         num_heads, d_nope, d_rope, d_v
     )
-    _mla_qkv_rope_scale_expand_fwd_kernel[(seq_len, batch_size, n_head_tiles)](
-        q_c,
-        kv_b_c,
-        k_rot_t,
-        cos_t,
-        sin_t,
-        pos_t,
-        q_out,
-        k_out,
-        v_out,
-        seq_len,
-        kr_b_s,
-        kr_s_s,
-        cos_b_s,
-        cos_s_s,
-        sin_b_s,
-        sin_s_s,
-        pos_b_s,
-        pos_s_s,
-        float(beta),
-        float(orig_max_pe),
-        NUM_HEADS=num_heads,
-        D_NOPE=d_nope,
-        D_ROPE=d_rope,
-        D_V=d_v,
-        INTERLEAVE=interleave,
-        IN_PLACE_Q=use_in_place_q,
-        ZERO_COPY_V=use_zero_copy_v,
-        EVEN_DIMS=even_dims,
-        HEAD_TILE=_KV_HEAD_TILE,
-        BLOCK_NOPE=block_nope,
-        BLOCK_ROPE_HALF=block_rope_half,
-        BLOCK_V=block_v,
-        num_warps=4,
+    dev_idx = (q_c.device.index or 0) if q_c.device.type == "cuda" else -1
+    align_or = (
+        q_c.data_ptr()
+        | kv_b_c.data_ptr()
+        | k_rot_t.data_ptr()
+        | cos_t.data_ptr()
+        | sin_t.data_ptr()
+        | pos_t.data_ptr()
+        | q_out.data_ptr()
+        | k_out.data_ptr()
+        | v_out.data_ptr()
+    ) & 15
+    launch_triton_kernel(
+        _mla_qkv_rope_scale_expand_fwd_kernel,
+        (seq_len, batch_size, n_head_tiles),
+        (
+            _mla_qkv_rope_scale_expand_fwd_kernel,
+            dev_idx,
+            q_c.dtype,
+            kv_b_c.dtype,
+            k_rot_t.dtype,
+            cos_t.dtype,
+            sin_t.dtype,
+            pos_t.dtype,
+            num_heads,
+            d_nope,
+            d_rope,
+            d_v,
+            interleave,
+            use_in_place_q,
+            use_zero_copy_v,
+        ),
+        dev_idx,
+        align_or,
+        (
+            q_c,
+            kv_b_c,
+            k_rot_t,
+            cos_t,
+            sin_t,
+            pos_t,
+            q_out,
+            k_out,
+            v_out,
+            seq_len,
+            kr_b_s,
+            kr_s_s,
+            cos_b_s,
+            cos_s_s,
+            sin_b_s,
+            sin_s_s,
+            pos_b_s,
+            pos_s_s,
+            float(beta),
+            float(orig_max_pe),
+        ),
+        {
+            "NUM_HEADS": num_heads,
+            "D_NOPE": d_nope,
+            "D_ROPE": d_rope,
+            "D_V": d_v,
+            "INTERLEAVE": interleave,
+            "IN_PLACE_Q": use_in_place_q,
+            "ZERO_COPY_V": use_zero_copy_v,
+            "EVEN_DIMS": even_dims,
+            "HEAD_TILE": _KV_HEAD_TILE,
+            "BLOCK_NOPE": block_nope,
+            "BLOCK_ROPE_HALF": block_rope_half,
+            "BLOCK_V": block_v,
+            "num_warps": 4,
+        },
     )
     return (
         q_out,
@@ -1139,39 +1178,74 @@ class _MlaQkvRopeScaleExpand(torch.autograd.Function):
             block_nope, block_rope_half, block_v, even_dims, n_head_tiles, reduce_tile, even_reduce = (
                 _mla_qkv_launch_shape(num_heads, d_nope, d_rope, d_v)
             )
-            _mla_qkv_rope_scale_expand_bwd_kernel[(seq_len, batch_size, n_head_tiles + 1)](
-                dy,
-                dk,
-                dv,
-                cos_t,
-                sin_t,
-                pos_t,
-                dq,
-                dkv_b,
-                dk_rot_flat,
-                seq_len,
-                cos_b_s,
-                cos_s_s,
-                sin_b_s,
-                sin_s_s,
-                pos_b_s,
-                pos_s_s,
-                beta,
-                orig_max_pe,
-                NUM_HEADS=num_heads,
-                D_NOPE=d_nope,
-                D_ROPE=d_rope,
-                D_V=d_v,
-                INTERLEAVE=interleave,
-                EVEN_DIMS=even_dims,
-                EVEN_REDUCE=even_reduce,
-                HEAD_TILE=_KV_HEAD_TILE,
-                N_HEAD_TILES=n_head_tiles,
-                REDUCE_TILE=reduce_tile,
-                BLOCK_NOPE=block_nope,
-                BLOCK_ROPE_HALF=block_rope_half,
-                BLOCK_V=block_v,
-                num_warps=4,
+            dev_idx = (dy.device.index or 0) if dy.device.type == "cuda" else -1
+            align_or = (
+                dy.data_ptr()
+                | dk.data_ptr()
+                | dv.data_ptr()
+                | cos_t.data_ptr()
+                | sin_t.data_ptr()
+                | pos_t.data_ptr()
+                | dq.data_ptr()
+                | dkv_b.data_ptr()
+                | dk_rot_flat.data_ptr()
+            ) & 15
+            launch_triton_kernel(
+                _mla_qkv_rope_scale_expand_bwd_kernel,
+                (seq_len, batch_size, n_head_tiles + 1),
+                (
+                    _mla_qkv_rope_scale_expand_bwd_kernel,
+                    dev_idx,
+                    dy.dtype,
+                    dk.dtype,
+                    dv.dtype,
+                    cos_t.dtype,
+                    sin_t.dtype,
+                    pos_t.dtype,
+                    num_heads,
+                    d_nope,
+                    d_rope,
+                    d_v,
+                    interleave,
+                ),
+                dev_idx,
+                align_or,
+                (
+                    dy,
+                    dk,
+                    dv,
+                    cos_t,
+                    sin_t,
+                    pos_t,
+                    dq,
+                    dkv_b,
+                    dk_rot_flat,
+                    seq_len,
+                    cos_b_s,
+                    cos_s_s,
+                    sin_b_s,
+                    sin_s_s,
+                    pos_b_s,
+                    pos_s_s,
+                    beta,
+                    orig_max_pe,
+                ),
+                {
+                    "NUM_HEADS": num_heads,
+                    "D_NOPE": d_nope,
+                    "D_ROPE": d_rope,
+                    "D_V": d_v,
+                    "INTERLEAVE": interleave,
+                    "EVEN_DIMS": even_dims,
+                    "EVEN_REDUCE": even_reduce,
+                    "HEAD_TILE": _KV_HEAD_TILE,
+                    "N_HEAD_TILES": n_head_tiles,
+                    "REDUCE_TILE": reduce_tile,
+                    "BLOCK_NOPE": block_nope,
+                    "BLOCK_ROPE_HALF": block_rope_half,
+                    "BLOCK_V": block_v,
+                    "num_warps": 4,
+                },
             )
             return (
                 dq,

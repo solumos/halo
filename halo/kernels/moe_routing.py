@@ -7,6 +7,8 @@ import torch
 import triton
 import triton.language as tl
 
+from halo.kernels.triton_launch import launch_triton_kernel
+
 MAX_FUSED_ROUTING_EXPERTS = 512
 MAX_FUSED_ROUTING_TOP_K = 16
 
@@ -231,26 +233,57 @@ def _launch_moe_routing_fwd(
         bias_c = bias.contiguous() if has_bias else logits_c
         raw_buf = raw_scores if raw_scores is not None else topk_weights
         saved_buf = saved_scores if saved_scores is not None else logits_c
-        _moe_routing_fwd_kernel[(n_tokens,)](
-            logits_c,
-            bias_c,
-            topk_idx,
-            raw_buf,
-            topk_weights,
-            saved_buf,
-            num_experts,
-            float(norm_eps),
-            float(routed_scaling_factor),
-            TOP_K=top_k,
-            K_PAD=k_pad,
-            E_PAD=e_pad,
-            EVEN_E=num_experts == e_pad,
-            USE_SOFTMAX=use_softmax,
-            HAS_BIAS=has_bias,
-            NORM_TOPK_PROB=norm_topk_prob,
-            SAVE_FOR_BWD=save_for_bwd,
-            SAVE_SCORES=save_scores,
-            num_warps=num_warps,
+        dev_idx = (device.index or 0) if device.type == "cuda" else -1
+        align_or = (
+            logits_c.data_ptr()
+            | bias_c.data_ptr()
+            | topk_idx.data_ptr()
+            | raw_buf.data_ptr()
+            | topk_weights.data_ptr()
+            | saved_buf.data_ptr()
+        ) & 15
+        launch_triton_kernel(
+            _moe_routing_fwd_kernel,
+            (n_tokens,),
+            (
+                _moe_routing_fwd_kernel,
+                dev_idx,
+                logits_c.dtype,
+                bias_c.dtype,
+                saved_buf.dtype,
+                num_experts,
+                top_k,
+                use_softmax,
+                has_bias,
+                norm_topk_prob,
+                save_for_bwd,
+                save_scores,
+            ),
+            dev_idx,
+            align_or,
+            (
+                logits_c,
+                bias_c,
+                topk_idx,
+                raw_buf,
+                topk_weights,
+                saved_buf,
+                num_experts,
+                float(norm_eps),
+                float(routed_scaling_factor),
+            ),
+            {
+                "TOP_K": top_k,
+                "K_PAD": k_pad,
+                "E_PAD": e_pad,
+                "EVEN_E": num_experts == e_pad,
+                "USE_SOFTMAX": use_softmax,
+                "HAS_BIAS": has_bias,
+                "NORM_TOPK_PROB": norm_topk_prob,
+                "SAVE_FOR_BWD": save_for_bwd,
+                "SAVE_SCORES": save_scores,
+                "num_warps": num_warps,
+            },
         )
     return topk_idx, topk_weights, raw_scores, saved_scores
 
@@ -306,22 +339,50 @@ class _FusedMoERouting(torch.autograd.Function):
             e_pad = max(16, triton.next_power_of_2(num_experts))
             num_warps = _routing_num_warps(e_pad)
             saved_buf = saved_scores if ctx.has_saved_scores else grad_w_c
-            _moe_routing_bwd_kernel[(n_tokens,)](
-                grad_w_c,
-                topk_idx,
-                raw_scores,
-                saved_buf,
-                grad_logits,
-                num_experts,
-                ctx.norm_eps,
-                ctx.routed_scaling_factor,
-                TOP_K=ctx.top_k,
-                E_PAD=e_pad,
-                EVEN_E=num_experts == e_pad,
-                USE_SOFTMAX=ctx.use_softmax,
-                HAS_SAVED_SCORES=ctx.has_saved_scores,
-                NORM_TOPK_PROB=ctx.norm_topk_prob,
-                num_warps=num_warps,
+            dev_idx = (grad_w_c.device.index or 0) if grad_w_c.device.type == "cuda" else -1
+            align_or = (
+                grad_w_c.data_ptr()
+                | topk_idx.data_ptr()
+                | raw_scores.data_ptr()
+                | saved_buf.data_ptr()
+                | grad_logits.data_ptr()
+            ) & 15
+            launch_triton_kernel(
+                _moe_routing_bwd_kernel,
+                (n_tokens,),
+                (
+                    _moe_routing_bwd_kernel,
+                    dev_idx,
+                    grad_w_c.dtype,
+                    saved_buf.dtype,
+                    grad_logits.dtype,
+                    num_experts,
+                    ctx.top_k,
+                    ctx.use_softmax,
+                    ctx.has_saved_scores,
+                    ctx.norm_topk_prob,
+                ),
+                dev_idx,
+                align_or,
+                (
+                    grad_w_c,
+                    topk_idx,
+                    raw_scores,
+                    saved_buf,
+                    grad_logits,
+                    num_experts,
+                    ctx.norm_eps,
+                    ctx.routed_scaling_factor,
+                ),
+                {
+                    "TOP_K": ctx.top_k,
+                    "E_PAD": e_pad,
+                    "EVEN_E": num_experts == e_pad,
+                    "USE_SOFTMAX": ctx.use_softmax,
+                    "HAS_SAVED_SCORES": ctx.has_saved_scores,
+                    "NORM_TOPK_PROB": ctx.norm_topk_prob,
+                    "num_warps": num_warps,
+                },
             )
 
         return grad_logits, None, None, None, None, None, None

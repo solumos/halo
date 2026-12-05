@@ -1,0 +1,133 @@
+"""Direct ``CompiledKernel`` launch cache for hot Triton kernels, bypassing ``JITFunction.run``'s per-call binder
+and cache-key construction on steady-state 16-byte-aligned CUDA dispatches while falling back automatically when
+pointers are unaligned, ``TRITON_INTERPRET`` is active, or any Triton runtime/compilation hook is installed."""
+
+from __future__ import annotations
+
+import torch
+import triton
+import triton.language as tl
+from triton.compiler import CompiledKernel
+from triton.runtime.jit import JITFunction
+
+_compiled_launches: dict[tuple, tuple] = {}
+
+
+def _direct_launch_allowed(jit_fn: JITFunction) -> bool:
+    rt = triton.knobs.runtime
+    return not (
+        rt.interpret
+        or rt.debug
+        or rt.launch_enter_hook is not None
+        or rt.launch_exit_hook is not None
+        or rt.add_stages_inspection_hook is not None
+        or triton.knobs.compilation.instrumentation_mode
+        or jit_fn.pre_run_hooks
+    )
+
+
+def _globals_are_immutable(jit_fn: JITFunction) -> bool:
+    if not jit_fn.used_global_vals:
+        return True
+    return all(isinstance(val, (JITFunction, tl.constexpr)) for val, _ in jit_fn.used_global_vals.values())
+
+
+def _bound_prefix_matches(bound_vals: tuple, runtime_args: tuple) -> bool:
+    if len(bound_vals) < len(runtime_args):
+        return False
+    for bound, raw in zip(bound_vals, runtime_args):
+        if isinstance(raw, torch.Tensor) or raw is None:
+            if bound is not raw:
+                return False
+        elif type(bound) is not type(raw) or bound != raw:
+            return False
+    return True
+
+
+def clear_triton_launch_cache() -> None:
+    """Drop all cached direct-launch handles (for tests)."""
+    _compiled_launches.clear()
+
+
+def launch_triton_kernel(
+    jit_fn: JITFunction,
+    grid: tuple[int, ...],
+    cache_key: tuple,
+    device_index: int,
+    ptr_align_or: int,
+    runtime_args: tuple,
+    constexpr_kwargs: dict,
+) -> None:
+    """Launch ``jit_fn`` directly via its cached ``CompiledKernel`` C launcher when ``ptr_align_or == 0`` and no
+    Triton runtime hooks are active; otherwise delegate to ``jit_fn[grid](*runtime_args, **constexpr_kwargs)``."""
+    if device_index >= 0 and ptr_align_or == 0 and _direct_launch_allowed(jit_fn):
+        entry = _compiled_launches.get(cache_key)
+        if entry is not None and device_index == torch.cuda.current_device():
+            n_grid = len(grid)
+            gx = grid[0]
+            gy = grid[1] if n_grid > 1 else 1
+            gz = grid[2] if n_grid > 2 else 1
+            stream = torch.cuda.current_stream(device_index).cuda_stream
+            if entry[0]:
+                _, c_launch, fn_handle, coop, pdl, packed_meta, arg_ann, k_sig, tail = entry
+                c_launch(
+                    gx,
+                    gy,
+                    gz,
+                    stream,
+                    fn_handle,
+                    coop,
+                    pdl,
+                    packed_meta,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    arg_ann,
+                    k_sig,
+                    runtime_args + tail,
+                )
+                return
+            _, run, fn_handle, packed_meta, tail = entry
+            run(gx, gy, gz, stream, fn_handle, packed_meta, None, None, None, *runtime_args, *tail)
+            return
+
+    kernel = jit_fn[grid](*runtime_args, **constexpr_kwargs)
+    if (
+        device_index >= 0
+        and ptr_align_or == 0
+        and isinstance(kernel, CompiledKernel)
+        and _direct_launch_allowed(jit_fn)
+        and _globals_are_immutable(jit_fn)
+        and torch.cuda.is_available()
+        and device_index == torch.cuda.current_device()
+    ):
+        device_cache = jit_fn.device_caches.get(device_index)
+        if device_cache is None:
+            return
+        binder = device_cache[4]
+        bound_args, _, _ = binder(*runtime_args, **constexpr_kwargs)
+        bound_vals = tuple(bound_args.values())
+        if not _bound_prefix_matches(bound_vals, runtime_args):
+            return
+        tail = bound_vals[len(runtime_args) :]
+        run = kernel.run
+        if (
+            hasattr(run, "launch")
+            and getattr(run, "global_scratch_size", 1) == 0
+            and getattr(run, "profile_scratch_size", 1) == 0
+        ):
+            _compiled_launches[cache_key] = (
+                True,
+                run.launch,
+                kernel.function,
+                run.launch_cooperative_grid,
+                run.launch_pdl,
+                kernel.packed_metadata,
+                run.arg_annotations,
+                run.kernel_signature,
+                tail,
+            )
+        else:
+            _compiled_launches[cache_key] = (False, run, kernel.function, kernel.packed_metadata, tail)
