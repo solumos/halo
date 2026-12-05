@@ -29,10 +29,12 @@ void bfd_scratch_free(BfdScratch *sc) {
     bfd_scratch_free_inline(sc);
 }
 
-BpePackedResult *bpe_pack_bfd_with_scratch(
+BpePackedResult *bpe_pack_bfd_with_slab(
     const int32_t *in_ids, const int32_t *in_offsets, int64_t arr_offset,
-    int32_t num_rows, int32_t seq_length, int32_t split_overflow, BfdScratch *sc
+    int32_t num_rows, int32_t seq_length, int32_t split_overflow, BfdScratch *sc,
+    BpeWorkerSlab *slab, int *out_ids_from_slab
 ) {
+    if (out_ids_from_slab) *out_ids_from_slab = 0;
     if (seq_length <= 0 || num_rows < 0) return NULL;
     BpePackedResult *res = (BpePackedResult *)calloc(1, sizeof(BpePackedResult));
     if (!res) return NULL;
@@ -54,15 +56,22 @@ BpePackedResult *bpe_pack_bfd_with_scratch(
         return res;
     }
 
-    res->ids = (int32_t *)alloc_pack_buf((size_t)plan.total_ids * sizeof(int32_t));
+    int from_slab = 0;
+    if (slab != NULL && out_ids_from_slab != NULL) {
+        res->ids = bpe_slab_alloc_ids(slab, (int64_t)plan.total_ids, &from_slab);
+    } else {
+        res->ids = (int32_t *)alloc_pack_buf((size_t)plan.total_ids * sizeof(int32_t));
+    }
     res->offsets = (int32_t *)malloc((size_t)(plan.num_bins + 1) * sizeof(int32_t));
     res->seq_lengths = (int32_t *)malloc((size_t)plan.num_frags * sizeof(int32_t));
     res->seq_offsets = (int32_t *)malloc((size_t)(plan.num_bins + 1) * sizeof(int32_t));
     if (!res->ids || !res->offsets || !res->seq_lengths || !res->seq_offsets) {
+        if (from_slab) res->ids = NULL;
         if (!sc) bfd_scratch_free_inline(&local_sc);
         bpe_packed_result_free(res);
         return NULL;
     }
+    if (out_ids_from_slab) *out_ids_from_slab = from_slab;
 
     int32_t id_w = 0, sq_w = 0;
     res->offsets[0] = 0;
@@ -86,6 +95,13 @@ BpePackedResult *bpe_pack_bfd_with_scratch(
     res->num_bins = plan.num_bins;
     if (!sc) bfd_scratch_free_inline(&local_sc);
     return res;
+}
+
+BpePackedResult *bpe_pack_bfd_with_scratch(
+    const int32_t *in_ids, const int32_t *in_offsets, int64_t arr_offset,
+    int32_t num_rows, int32_t seq_length, int32_t split_overflow, BfdScratch *sc
+) {
+    return bpe_pack_bfd_with_slab(in_ids, in_offsets, arr_offset, num_rows, seq_length, split_overflow, sc, NULL, NULL);
 }
 
 BpePackedResult *bpe_pack_bfd(

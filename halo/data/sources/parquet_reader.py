@@ -35,6 +35,15 @@ _LINUX_LINK_FLAGS: tuple[str, ...] = ("-Wl,-Bsymbolic",) if platform.system() ==
 _OPT_EXTRA_FLAGS: tuple[str, ...] = (
     (*_ARCH_FLAGS, "-fno-semantic-interposition") if platform.system() == "Linux" else _ARCH_FLAGS
 )
+_BASE_COMPILE_FLAGS: tuple[str, ...] = (
+    "-std=c99",
+    "-fno-asynchronous-unwind-tables",
+    "-fno-unwind-tables",
+    "-fno-ident",
+    "-pipe",
+    "-pthread",
+    "-fPIC",
+)
 
 _CODEC_CODES: dict[str, int] = {
     "UNCOMPRESSED": 0,
@@ -142,7 +151,7 @@ def _load_native_library() -> ctypes.CDLL | None:
             return None
 
         hasher = hashlib.sha256()
-        for flag in (*_OPT_EXTRA_FLAGS, *_LINUX_LINK_FLAGS):
+        for flag in (*_BASE_COMPILE_FLAGS, *_OPT_EXTRA_FLAGS, *_LINUX_LINK_FLAGS, "-shared", "-Bsymbolic"):
             hasher.update(flag.encode("ascii"))
         for src_path, opt in unit_paths:
             hasher.update(opt.encode("ascii"))
@@ -163,7 +172,7 @@ def _load_native_library() -> ctypes.CDLL | None:
             try:
                 for (src, opt), obj in zip(unit_paths, obj_paths, strict=True):
                     extra = _OPT_EXTRA_FLAGS if opt != "-O0" else ()
-                    cmd = [compiler, "-std=c99", opt, *extra, "-pipe", "-pthread", "-fPIC", "-c", str(src), "-o", obj]
+                    cmd = [compiler, *_BASE_COMPILE_FLAGS, opt, *extra, "-c", str(src), "-o", obj]
                     procs.append(subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE))
                 err_msg: str | None = None
                 for proc in procs:
@@ -181,7 +190,7 @@ def _load_native_library() -> ctypes.CDLL | None:
                 )
                 if linker is not None:
                     ld_res = subprocess.run(
-                        [linker, "-shared", "--eh-frame-hdr", "-Bsymbolic", *obj_paths, "-o", tmp_path],
+                        [linker, "-shared", "-Bsymbolic", *obj_paths, "-o", tmp_path],
                         capture_output=True,
                         text=True,
                         check=False,

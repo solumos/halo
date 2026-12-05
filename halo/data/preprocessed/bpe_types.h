@@ -158,7 +158,7 @@ typedef struct {
     uint32_t   merge_seg_and;
     AsciiPairMerge *ascii_pair; /* 128x128 L2-resident initial ASCII pair merge cache (128 KiB) */
 
-    /* Direct raw-byte vocab map (merge-verified when SP-BPE or ignore_merges == 0). */
+    /* Direct raw-byte vocab map (built only when ignore_merges == 1). */
     DirectVocabSlot *direct_vocab;
     uint32_t   direct_seg_mask;
     uint32_t   direct_seg_shift;
@@ -171,6 +171,8 @@ typedef struct {
     uint8_t    trig1[256];
     uint8_t    trig2_bits[8192];
     uint8_t    added_starts[8];
+    uint8_t    added_ascii_lut[16];
+    int32_t    added_has_non_ascii;
     int32_t    num_added_starts;
     int32_t    inline_simple_added;
     int32_t    added_1b_id[256];
@@ -193,15 +195,16 @@ typedef struct {
     int32_t  val1;
 } FastWordSlot;
 
-/* 32-byte slot (2 slots per 64B cache line). For key_len <= 16, k0/k1 store the raw zero-padded key;
- * for key_len > 16, k0 stores the 64-bit hash and k1 stores key_off in key_arena.
- * For val_len <= 2, val0/val1 store token ids directly; for val_len > 2, val0 stores offset in val_arena. */
+/* 32-byte slot (2 slots per 64B cache line). key_len == 0 marks an empty slot.
+ * For key_len <= 16, k0/k1 store the raw zero-padded key; for key_len > 16, k0 stores
+ * the 64-bit hash and k1 stores key_off in key_arena.
+ * For val_len <= 3, val0/val1/val2 store token ids directly; for val_len > 3, val0 stores offset in val_arena. */
 typedef struct {
     uint64_t k0;
     uint64_t k1;
-    uint32_t hash32;
     int32_t  val0;
     int32_t  val1;
+    int32_t  val2;
     uint16_t key_len;
     uint16_t val_len;
 } WordCacheSlot;
@@ -214,6 +217,19 @@ typedef struct {
     int32_t       *val_arena;
     size_t         val_used;
 } BpeWorkerCache;
+
+typedef struct BpeSlabNode {
+    struct BpeSlabNode *next;
+    int32_t            *data;
+} BpeSlabNode;
+
+typedef struct {
+    BpeSlabNode *head;
+    BpeSlabNode *tail;
+    int32_t     *buf;
+    int64_t      cap;
+    int64_t      used;
+} BpeWorkerSlab;
 
 typedef struct {
     int32_t *data;
@@ -310,11 +326,6 @@ typedef struct {
     int32_t         fb_global_start;
     int32_t         ids_from_slab;
 } BatchSlot;
-
-typedef struct BpeSlabNode {
-    struct BpeSlabNode *next;
-    int32_t            *data;
-} BpeSlabNode;
 
 typedef struct {
     int32_t    num_batches;
@@ -513,6 +524,7 @@ size_t bpe_next_pretoken_o200k_tekken_slow(
 /* bpe_batches.c */
 BpeWorkerCache *bpe_cache_create(void);
 void bpe_cache_free(BpeWorkerCache *c);
+int32_t *bpe_slab_alloc_ids(BpeWorkerSlab *slab, int64_t count, int *out_from_slab);
 void fbvec_free(FbVec *f);
 int fbvec_push(FbVec *f, int32_t doc, int32_t ins, int64_t b0, int64_t b1, int32_t chunk_id);
 int bpe_merge_long_ids(const BpeModel *m, const int32_t *init_ids, size_t n, IdVec *out);
@@ -530,9 +542,15 @@ int bpe_encode_segment_qwen3_llama3(
 );
 
 /* bpe_encode.c */
-int bpe_encode_segment_o200k_tekken(
+int bpe_encode_segment_o200k(
     const BpeModel *m, BpeWorkerCache *cache, const uint8_t *s, size_t start, size_t end,
-    IdVec *out, int64_t stop_at_len, int has_nfc, int allow_contraction, int max_digits
+    IdVec *out, int64_t stop_at_len, int has_nfc
+);
+
+/* bpe_encode_tekken.c */
+int bpe_encode_segment_tekken(
+    const BpeModel *m, BpeWorkerCache *cache, const uint8_t *s, size_t start, size_t end,
+    IdVec *out, int64_t stop_at_len, int has_nfc
 );
 
 /* bpe_nfc.c */
@@ -542,6 +560,13 @@ int bpe_nfc_normalize_utf8(
 );
 
 /* bpe_scan.c */
+int bpe_scan_document(
+    const BpeModel *m, const uint8_t *s, size_t len, int has_nfc, int skip_added,
+    size_t *first_unhandled, size_t *added_pos, size_t *added_len, int32_t *added_id
+);
+size_t bpe_find_next_unhandled(const uint8_t *s, size_t start, size_t end, int has_nfc);
+
+/* bpe_doc.c */
 int bpe_encode_one_doc_flags(
     const BpeModel *m, BpeWorkerCache *cache, const uint8_t *s, int64_t b0, int64_t b1,
     int32_t doc_idx, int32_t chunk_id, int32_t eos_id, int32_t cap, int32_t flags,
@@ -550,6 +575,11 @@ int bpe_encode_one_doc_flags(
 
 /* bpe_pack.c */
 void bfd_scratch_free(BfdScratch *sc);
+BpePackedResult *bpe_pack_bfd_with_slab(
+    const int32_t *in_ids, const int32_t *in_offsets, int64_t arr_offset,
+    int32_t num_rows, int32_t seq_length, int32_t split_overflow, BfdScratch *sc,
+    BpeWorkerSlab *slab, int *out_ids_from_slab
+);
 BpePackedResult *bpe_pack_bfd_with_scratch(
     const int32_t *in_ids, const int32_t *in_offsets, int64_t arr_offset,
     int32_t num_rows, int32_t seq_length, int32_t split_overflow, BfdScratch *sc

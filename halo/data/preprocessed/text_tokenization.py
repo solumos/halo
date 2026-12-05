@@ -35,6 +35,7 @@ from halo.data.preprocessed.bpe_encoder import (
     NativeBpeEncoder,
     build_native_bpe_encoder,
     pack_bfd_list_array,
+    pause_cyclic_gc,
 )
 from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.model_loading.tokenizer_backend import GigatokenTokenizerProxy, resolve_tokenizer_backend
@@ -577,6 +578,10 @@ def _run_text_pipeline(
     logger.info(f"Tokenizing {split_name} split ({original_len} examples)...")
 
     def execute() -> Dataset:
+        with pause_cyclic_gc():
+            return _execute_paused()
+
+    def _execute_paused() -> Dataset:
         valid_texts = _extract_valid_texts(dataset, config.text_field)
         valid_count = len(valid_texts)
         if original_len == 0:

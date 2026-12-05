@@ -58,13 +58,16 @@ static inline int emit_cache_slot(
         out->len += 2;
         return 0;
     }
+    if (vn == 3u) {
+        out->data[out->len] = sl->val0;
+        out->data[out->len + 1] = sl->val1;
+        out->data[out->len + 2] = sl->val2;
+        out->len += 3;
+        return 0;
+    }
     const int32_t *src = cache->val_arena + sl->val0;
     int32_t *dst = out->data + out->len;
-    if (vn == 3u) {
-        dst[0] = src[0];
-        dst[1] = src[1];
-        dst[2] = src[2];
-    } else if (vn == 4u) {
+    if (vn == 4u) {
         dst[0] = src[0];
         dst[1] = src[1];
         dst[2] = src[2];
@@ -80,43 +83,49 @@ static inline void word_cache_put_short(
     BpeWorkerCache *cache, uint64_t w0, uint64_t w1, uint32_t h32, uint32_t slot_idx,
     size_t wlen, const int32_t *syms, int n
 ) {
-    if (n > 2 && cache->val_used + (size_t)n > WORD_CACHE_VAL_CAP) {
+    if (n > 3 && cache->val_used + (size_t)n > WORD_CACHE_VAL_CAP) {
         bpe_cache_reset(cache);
     }
     uint32_t target = slot_idx + 1u + ((h32 >> 1) % 3u);
-    int is_way0_hot = (wlen > 8u && (unsigned)(n - 1) <= 1u);
+    int is_way0_hot = (wlen > 8u && (unsigned)(n - 1) <= 2u);
     WordCacheSlot *w0_sl = &cache->slots[slot_idx];
-    if (is_way0_hot && w0_sl->hash32 != 0u &&
-        (w0_sl->key_len <= 8u || w0_sl->key_len > 16u || (unsigned)(w0_sl->val_len - 1u) > 1u)) {
+    if (is_way0_hot && w0_sl->key_len != 0u &&
+        (w0_sl->key_len <= 8u || w0_sl->key_len > 16u || (unsigned)(w0_sl->val_len - 1u) > 2u)) {
         /* Evict non-9..16B occupant out of way 0 into ways 1..3 so hot 9..16B words never starve. */
         uint32_t demote = target;
         for (uint32_t probe = 1u; probe < 4u; probe++) {
             uint32_t cand = slot_idx + probe;
-            if (cache->slots[cand].hash32 == 0u) { demote = cand; break; }
+            if (cache->slots[cand].key_len == 0u) { demote = cand; break; }
         }
         cache->slots[demote] = *w0_sl;
         target = slot_idx;
     } else {
         for (uint32_t probe = 0; probe < 4u; probe++) {
             uint32_t cand = slot_idx + probe;
-            if (cache->slots[cand].hash32 == 0u) { target = cand; break; }
+            if (cache->slots[cand].key_len == 0u) { target = cand; break; }
         }
     }
     WordCacheSlot *sl = &cache->slots[target];
     sl->k0 = w0;
     sl->k1 = w1;
-    sl->hash32 = h32;
     sl->key_len = (uint16_t)wlen;
     sl->val_len = (uint16_t)n;
     if (n == 1) {
         sl->val0 = syms[0];
         sl->val1 = 0;
+        sl->val2 = 0;
     } else if (n == 2) {
         sl->val0 = syms[0];
         sl->val1 = syms[1];
+        sl->val2 = 0;
+    } else if (n == 3) {
+        sl->val0 = syms[0];
+        sl->val1 = syms[1];
+        sl->val2 = syms[2];
     } else {
         sl->val0 = (int32_t)cache->val_used;
         sl->val1 = 0;
+        sl->val2 = 0;
         memcpy(cache->val_arena + cache->val_used, syms, (size_t)n * sizeof(int32_t));
         cache->val_used += (size_t)n;
     }
@@ -127,19 +136,18 @@ static inline void word_cache_put_long(
     const uint8_t *word, size_t wlen, const int32_t *syms, int n
 ) {
     if (cache->key_used + wlen > WORD_CACHE_KEY_CAP ||
-        (n > 2 && cache->val_used + (size_t)n > WORD_CACHE_VAL_CAP)) {
+        (n > 3 && cache->val_used + (size_t)n > WORD_CACHE_VAL_CAP)) {
         bpe_cache_reset(cache);
     }
     /* Protect way 0 (inline 9..16B hot slot) and evict uniformly across ways 1..3 (h32 bit 0 is always 1). */
     uint32_t target = slot_idx + 1u + ((h32 >> 1) % 3u);
     for (uint32_t probe = 0; probe < 4u; probe++) {
         uint32_t cand = slot_idx + probe;
-        if (cache->slots[cand].hash32 == 0u) { target = cand; break; }
+        if (cache->slots[cand].key_len == 0u) { target = cand; break; }
     }
     WordCacheSlot *sl = &cache->slots[target];
     sl->k0 = h;
     sl->k1 = (uint64_t)cache->key_used;
-    sl->hash32 = h32;
     sl->key_len = (uint16_t)wlen;
     sl->val_len = (uint16_t)n;
     memcpy(cache->key_arena + cache->key_used, word, wlen);
@@ -147,12 +155,19 @@ static inline void word_cache_put_long(
     if (n == 1) {
         sl->val0 = syms[0];
         sl->val1 = 0;
+        sl->val2 = 0;
     } else if (n == 2) {
         sl->val0 = syms[0];
         sl->val1 = syms[1];
+        sl->val2 = 0;
+    } else if (n == 3) {
+        sl->val0 = syms[0];
+        sl->val1 = syms[1];
+        sl->val2 = syms[2];
     } else {
         sl->val0 = (int32_t)cache->val_used;
         sl->val1 = 0;
+        sl->val2 = 0;
         memcpy(cache->val_arena + cache->val_used, syms, (size_t)n * sizeof(int32_t));
         cache->val_used += (size_t)n;
     }
@@ -240,11 +255,11 @@ int bpe_encode_word_slow(
         if (__builtin_expect(cache != NULL, 1)) {
             for (uint32_t probe = 0; probe < 4u; probe++) {
                 WordCacheSlot *sl = &cache->slots[slot_idx + probe];
-                if (sl->hash32 == 0u) break;
+                if (sl->key_len == 0u) break;
                 if (sl->k0 == w0 && sl->k1 == w1 && sl->key_len == (uint16_t)wlen) {
                     if (wlen <= 8u && (unsigned)(sl->val_len - 1u) <= 1u) {
                         fast_cache_put(cache, w0, wlen, sl->val0, sl->val1, (int)sl->val_len);
-                    } else if (wlen > 8u && probe > 0u && (unsigned)(sl->val_len - 1u) <= 1u) {
+                    } else if (wlen > 8u && probe > 0u && (unsigned)(sl->val_len - 1u) <= 2u) {
                         WordCacheSlot tmp = cache->slots[slot_idx];
                         cache->slots[slot_idx] = *sl;
                         *sl = tmp;
@@ -321,7 +336,7 @@ int bpe_encode_word_slow(
     if (cache != NULL) {
         for (uint32_t probe = 0; probe < 4u; probe++) {
             const WordCacheSlot *sl = &cache->slots[slot_idx + probe];
-            if (sl->hash32 == 0u) break;
+            if (sl->key_len == 0u) break;
             if (sl->key_len == (uint16_t)wlen && sl->k0 == h &&
                 memcmp(cache->key_arena + sl->k1, word, wlen) == 0) {
                 return emit_cache_slot(cache, sl, out);

@@ -1,6 +1,7 @@
 /*
  * Shared ByteLevel-BPE and SentencePiece-BPE UTF-8 classifier, contraction matcher, and fast-path
- * word emitter used by bpe_encode_qwen.c, bpe_encode.c, bpe_encode_sp.c, and bpe_scan.c.
+ * word emitter used by bpe_encode_qwen.c, bpe_encode.c, bpe_encode_tekken.c, bpe_encode_sp.c,
+ * bpe_scan.c, and bpe_doc.c.
  */
 #ifndef HALO_BPE_UTF8_H
 #define HALO_BPE_UTF8_H
@@ -139,7 +140,7 @@ static inline size_t match_contraction(const uint8_t *s, size_t p, size_t end) {
 }
 
 /* Shared ByteLevel-BPE and SentencePiece-BPE inline fast-cache (2..8B 1/2-token) and
- * way-0 WordCacheSlot (9..16B 1/2-token) emitter. Caller handles wlen == 1 first so wlen >= 2. */
+ * way-0 WordCacheSlot (9..16B 1/2/3-token) emitter. Caller handles wlen == 1 first so wlen >= 2. */
 static inline int emit_pretoken_fast_cached(
     const BpeModel *m, BpeWorkerCache *cache, const uint8_t *s, size_t p, size_t q, size_t end,
     IdVec *out, int32_t **wp_ptr
@@ -168,10 +169,12 @@ static inline int emit_pretoken_fast_cached(
         const WordCacheSlot *sl = &cache->slots[(uint32_t)h & WORD_CACHE_SET_MASK];
         if (__builtin_expect(
                 sl->k0 == w0 && sl->k1 == w1 && sl->key_len == (uint16_t)wlen &&
-                (unsigned)(sl->val_len - 1u) <= 1u, 1
+                (unsigned)(sl->val_len - 1u) <= 2u, 1
             )) {
+            /* wlen >= 9 and callers reserve >= (end - start) ids, so wp[0..2] are strictly in bounds. */
             wp[0] = sl->val0;
             wp[1] = sl->val1;
+            wp[2] = sl->val2;
             *wp_ptr = wp + sl->val_len;
             return 0;
         }

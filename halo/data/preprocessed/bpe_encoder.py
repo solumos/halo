@@ -32,20 +32,22 @@ logger = logging.getLogger(__name__)
 
 _C_DIR = Path(__file__).parent
 _C_UNITS: tuple[tuple[str, str], ...] = (
-    ("bpe_encode.c", "-O2"),
     ("bpe_tables.c", "-O1"),
-    ("bpe_scan.c", "-O1"),
-    ("bpe_encode_qwen.c", "-O2"),
     ("bpe_json.c", "-O1"),
     ("bpe_word.c", "-O1"),
+    ("bpe_encode.c", "-O2"),
+    ("bpe_encode_tekken.c", "-O2"),
+    ("bpe_encode_qwen.c", "-O2"),
     ("bpe_merges.c", "-O1"),
-    ("bpe_dfa_slow.c", "-O1"),
     ("bpe_pack.c", "-O1"),
-    ("bpe_encode_sp.c", "-O2"),
     ("bpe_batches.c", "-O0"),
+    ("bpe_scan.c", "-O1"),
+    ("bpe_encode_sp.c", "-O2"),
     ("bpe_model.c", "-O0"),
-    ("bpe_nfc.c", "-O0"),
     ("bpe_stack_merge.c", "-O2"),
+    ("bpe_dfa_slow.c", "-O1"),
+    ("bpe_doc.c", "-O0"),
+    ("bpe_nfc.c", "-O0"),
 )
 _H_FILES: tuple[str, ...] = (
     "bpe_types.h",
@@ -63,7 +65,15 @@ _OPT_EXTRA_FLAGS: tuple[str, ...] = (
     (*_ARCH_FLAGS, "-fno-semantic-interposition") if platform.system() == "Linux" else _ARCH_FLAGS
 )
 
-# Encoding flags (must stay aligned with BPE_FLAG_* defines in bpe_types.h).
+_BASE_COMPILE_FLAGS: tuple[str, ...] = (
+    "-std=c99",
+    "-fno-asynchronous-unwind-tables",
+    "-fno-unwind-tables",
+    "-fno-ident",
+    "-pipe",
+    "-pthread",
+    "-fPIC",
+)
 _BPE_FLAG_SKIP_NFC = 1
 _BPE_FLAG_SKIP_ADDED = 2
 _BPE_FLAG_NO_INLINE_ADDED = 4
@@ -438,7 +448,7 @@ def _compile_and_load_so(
         return None
 
     hasher = hashlib.sha256()
-    for flag in (*_OPT_EXTRA_FLAGS, *_LINUX_LINK_FLAGS):
+    for flag in (*_BASE_COMPILE_FLAGS, *_OPT_EXTRA_FLAGS, *_LINUX_LINK_FLAGS, "-shared", "-Bsymbolic"):
         hasher.update(flag.encode("ascii"))
     for src_path, opt in unit_paths:
         hasher.update(opt.encode("ascii"))
@@ -459,7 +469,7 @@ def _compile_and_load_so(
         try:
             for (src, opt), obj in zip(unit_paths, obj_paths, strict=True):
                 extra = _OPT_EXTRA_FLAGS if opt != "-O0" else ()
-                cmd = [compiler, "-std=c99", opt, *extra, "-pipe", "-pthread", "-fPIC", "-c", str(src), "-o", obj]
+                cmd = [compiler, *_BASE_COMPILE_FLAGS, opt, *extra, "-c", str(src), "-o", obj]
                 procs.append(subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE))
             err_msg: str | None = None
             for proc in procs:
@@ -469,8 +479,8 @@ def _compile_and_load_so(
             if err_msg is not None:
                 logger.debug("Skipping %s (compile failed: %s)", label, err_msg)
                 return None
-            # On Linux x86_64, `ld -shared --eh-frame-hdr -Bsymbolic` avoids gcc driver latency (~25 ms) and
-            # binds internal calls directly (zero PLT); verify dlopen before publishing, else fall back to gcc.
+            # On Linux x86_64, `ld -shared -Bsymbolic` avoids gcc driver latency (~25 ms) and binds internal
+            # calls directly (zero PLT); verify dlopen before publishing, else fall back to gcc.
             linker = (
                 shutil.which("ld")
                 if platform.system() == "Linux" and platform.machine() in ("x86_64", "AMD64")
@@ -478,7 +488,7 @@ def _compile_and_load_so(
             )
             if linker is not None:
                 ld_res = subprocess.run(
-                    [linker, "-shared", "--eh-frame-hdr", "-Bsymbolic", *obj_paths, "-o", tmp_path],
+                    [linker, "-shared", "-Bsymbolic", *obj_paths, "-o", tmp_path],
                     capture_output=True,
                     text=True,
                     check=False,

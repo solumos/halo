@@ -170,6 +170,11 @@ BpeModel *bpe_model_create(
             m->added_entries[i].id = added_ids ? added_ids[i] : -1;
             if (!(m->scan_flags[b0] & 1u)) {
                 m->scan_flags[b0] |= 1u;
+                if (b0 < 0x80u) {
+                    m->added_ascii_lut[b0 & 0x0Fu] |= (uint8_t)(1u << (b0 >> 4));
+                } else {
+                    m->added_has_non_ascii = 1;
+                }
                 if (is_sp_mode || b0 < 0x80u) {
                     if (m->num_added_starts < 8) m->added_starts[m->num_added_starts] = b0;
                     m->num_added_starts++;
@@ -254,7 +259,7 @@ BpeModel *bpe_model_create(
     if (v_segmented) {
         size_t max_seg = 0;
         for (int s = 0; s < 16; s++) if (v_seg_totals[s] > max_seg) max_seg = v_seg_totals[s];
-        v_seg_sz = next_pow2_u32((max_seg * 5u) / 4u + 64u);
+        v_seg_sz = next_pow2_u32((max_seg * 3u) / 2u + 64u);
         v_seg_mask = v_seg_sz - 1u;
         v_seg_shift = log2_pow2_u32(v_seg_sz);
         v_seg_and = 15u;
@@ -433,7 +438,7 @@ BpeModel *bpe_model_create(
     if (m_segmented) {
         size_t max_seg = 0;
         for (int s = 0; s < 16; s++) if (m_seg_totals[s] > max_seg) max_seg = m_seg_totals[s];
-        uint32_t seg_sz = next_pow2_u32((max_seg * 5u) / 4u + 64u);
+        uint32_t seg_sz = next_pow2_u32((max_seg * 3u) / 2u + 64u);
         m->merges = (MergeSlot *)alloc_hash_table((size_t)seg_sz * 16u * sizeof(MergeSlot), 0);
         if (!m->merges) goto fail_all;
         m->merge_seg_mask = seg_sz - 1u;
@@ -477,8 +482,13 @@ BpeModel *bpe_model_create(
     m->ascii_pair = (AsciiPairMerge *)malloc(128u * 128u * sizeof(AsciiPairMerge));
     if (m->ascii_pair) bpe_build_ascii_pair_table(m);
 
-    /* 4. Build direct raw-byte vocab table (merge-verified for SP-BPE and ignore_merges == 0). */
-    {
+    /* 4. Build direct raw-byte vocab table only when ignore_merges == 1 requires bypassing merges. */
+    if (!m->ignore_merges) {
+        for (int32_t t = 0; t < v_nslices; t++) {
+            free(vtasks[t].recs);
+            vtasks[t].recs = NULL;
+        }
+    } else {
         DirectDecodeTask dtasks[16];
         memset(dtasks, 0, sizeof(dtasks));
         pthread_t dtids[16];
@@ -489,7 +499,7 @@ BpeModel *bpe_model_create(
             dtasks[t].cp_to_byte = is_sp_mode ? NULL : cp_to_byte;
             dtasks[t].model = m;
             dtasks[t].is_sp_mode = is_sp_mode;
-            dtasks[t].verify_merges = (is_sp_mode || !m->ignore_merges) ? 1 : 0;
+            dtasks[t].verify_merges = is_sp_mode ? 1 : 0;
         }
         for (int32_t t = 1; t < v_nslices; t++) {
             if (pthread_create(&dtids[dsp], NULL, bpe_direct_decode_worker, &dtasks[t]) == 0) dsp++;
@@ -511,14 +521,14 @@ BpeModel *bpe_model_create(
         }
         /* DirectVocabSlot packs off in 24 bits (< 16 MiB) and len in 8 bits (<= 255). */
         int d_overflow = (d_total_arena >= (1u << 24)) || d_too_long;
-        if (d_err || (m->ignore_merges && d_overflow)) {
+        if (d_err || d_overflow) {
             for (int32_t t = 0; t < v_nslices; t++) {
                 free(dtasks[t].arena.buf);
                 free(dtasks[t].recs);
             }
             goto fail_all;
         }
-        if (d_count == 0 || d_overflow) {
+        if (d_count == 0) {
             for (int32_t t = 0; t < v_nslices; t++) {
                 free(dtasks[t].arena.buf);
                 free(dtasks[t].recs);
@@ -547,7 +557,7 @@ BpeModel *bpe_model_create(
             if (d_segmented) {
                 size_t max_seg = 0;
                 for (int s = 0; s < 16; s++) if (d_seg_totals[s] > max_seg) max_seg = d_seg_totals[s];
-                uint32_t d_seg_sz = next_pow2_u32((max_seg * 5u) / 4u + 64u);
+                uint32_t d_seg_sz = next_pow2_u32((max_seg * 3u) / 2u + 64u);
                 m->direct_vocab = (DirectVocabSlot *)alloc_hash_table(
                     (size_t)d_seg_sz * 16u * sizeof(DirectVocabSlot), 0
                 );

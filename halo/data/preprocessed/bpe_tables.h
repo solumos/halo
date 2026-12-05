@@ -16,6 +16,7 @@ typedef struct {
 
 typedef struct {
     uint64_t key;
+    uint64_t hash;
     uint32_t rank;
     int32_t  merged;
 } MergeRec;

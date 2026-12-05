@@ -102,11 +102,13 @@ void *bpe_merge_parse_worker(void *arg) {
                     t->cap = ncap;
                 }
                 uint64_t k = ((uint64_t)(uint32_t)id1 << 32) | (uint32_t)id2;
+                uint64_t h = hash_u64(k);
                 t->recs[t->count].key = k;
+                t->recs[t->count].hash = h;
                 t->recs[t->count].rank = local_rank;
                 t->recs[t->count].merged = id12;
                 t->count++;
-                t->seg_counts[(uint32_t)(hash_u64(k) >> 60)]++;
+                t->seg_counts[(uint32_t)(h >> 60)]++;
             }
         }
         local_rank++;
@@ -133,7 +135,7 @@ void *bpe_merge_parse_worker(void *arg) {
             MergeRec *sorted = (MergeRec *)malloc(t->count * sizeof(MergeRec));
             if (!sorted) { t->err = -1; return NULL; }
             for (size_t i = 0; i < t->count; i++) {
-                uint32_t seg = (uint32_t)(hash_u64(t->recs[i].key) >> 60) & 15u;
+                uint32_t seg = (uint32_t)(t->recs[i].hash >> 60) & 15u;
                 sorted[cur[seg]++] = t->recs[i];
             }
             free(t->recs);
@@ -158,8 +160,7 @@ void *bpe_merge_insert_worker(void *arg) {
         size_t i1 = segmented ? sl->seg_off[seg + 1] : sl->count;
         for (size_t i = i0; i < i1; i++) {
             uint64_t k = sl->recs[i].key;
-            uint64_t h = hash_u64(k);
-            uint32_t pos = (uint32_t)h & t->seg_mask;
+            uint32_t pos = (uint32_t)sl->recs[i].hash & t->seg_mask;
             uint32_t rank = rbase + sl->recs[i].rank;
             for (;;) {
                 MergeSlot *ms = &t->merges[base + pos];
