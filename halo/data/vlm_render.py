@@ -49,6 +49,7 @@ MESSAGE_FIELDS_KEY = "fields_json"
 
 _safe_eos_suffix_cache: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
 _trailing_ws_cache: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+_HF_IMAGE_DECODER = ImageFeature(decode=True)
 
 
 def vlm_row_template_kwargs(row: dict[str, Any]) -> dict[str, Any]:
@@ -246,6 +247,18 @@ def decode_image(image_data) -> Image.Image:
         image = image_data
     elif isinstance(image_data, bytes):
         image = Image.open(io.BytesIO(image_data))
+    elif isinstance(image_data, dict) and "bytes" in image_data and "path" in image_data:
+        raw_bytes = image_data["bytes"]
+        raw_path = image_data["path"]
+        has_valid_bytes = (
+            isinstance(raw_bytes, (bytes, bytearray))
+            and len(raw_bytes) > 0
+            and (raw_path is None or isinstance(raw_path, str))
+        )
+        has_valid_path = raw_bytes is None and isinstance(raw_path, str) and bool(raw_path)
+        if not (has_valid_bytes or has_valid_path):
+            raise ValueError(f"Unsupported image format: {type(image_data)}")
+        image = _HF_IMAGE_DECODER.decode_example(image_data)
     else:
         raise ValueError(f"Unsupported image format: {type(image_data)}")
 

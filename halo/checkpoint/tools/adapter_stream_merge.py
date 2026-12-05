@@ -149,6 +149,15 @@ class _ExpertLayer:
         if not self.pending:
             self.deltas = None
         # The gather's own arithmetic, so a merge-on-save and this agree bit for bit.
+        if (
+            delta.is_contiguous()
+            and delta._base is None
+            and delta.dtype == torch.float32
+            and base.dtype != torch.float64
+            and base.shape == delta.shape
+        ):
+            delta.add_(base)
+            return delta.to(base.dtype)
         return (base.float() + delta).to(base.dtype)
 
 

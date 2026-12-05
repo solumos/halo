@@ -98,7 +98,8 @@ def _stage_reset_shard(shard: str, keys: list[str], output_dir: Path) -> Path:
     staged = create_staged_file(output_dir, os.path.basename(shard))
     try:
         save_safetensors_file(tensors, staged, metadata=SAFETENSORS_METADATA)
-        written = {key: tensor for key, tensor in load_file(str(staged), device="cpu").items() if is_sink_key(key)}
+        with safe_open(str(staged), framework="pt", device="cpu") as reader:
+            written = {key: reader.get_tensor(key) for key in reader.keys() if is_sink_key(key)}  # noqa: SIM118
         _assert_sinks_at_min(written, keys, str(staged))
     except BaseException:
         staged.unlink(missing_ok=True)

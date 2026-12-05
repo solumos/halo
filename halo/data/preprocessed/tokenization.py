@@ -44,6 +44,7 @@ from halo.data.turn_markers import resolve_eos_token_ids, tokenize_response_temp
 from halo.data.vlm_render import (
     VLM_GRID_COLUMNS,
     VLM_OUTPUT_FEATURES,
+    disable_image_decoding,
     render_vlm_training_text,
     resolve_image_token_ids,
     run_vlm_processor,
@@ -75,6 +76,7 @@ _VLM_ROW_DATA_ERRORS = (
 # Rows the fully-masked-labels refusal probes at each end of a baked split.
 _LABEL_PROBE_ROWS = 64
 _CHAT_BATCH_SIZE = 512
+_VLM_BATCH_SIZE = 32
 
 
 def _completion_only_labels(
@@ -347,10 +349,15 @@ def _vision_columns(result: Any) -> dict[str, Any]:
     columns = {}
     if "pixel_values" in result:
         pixel_values = result["pixel_values"]
-        if hasattr(pixel_values, "numpy"):
-            pixel_values = pixel_values.numpy()
-        columns["pixel_values"] = pixel_values.astype("float16").tobytes()
-        columns["pixel_values_shape"] = list(pixel_values.shape)
+        if isinstance(pixel_values, torch.Tensor):
+            pv_fp16 = pixel_values.detach().to(device="cpu", dtype=torch.float16).contiguous()
+            columns["pixel_values"] = pv_fp16.numpy().tobytes()
+            columns["pixel_values_shape"] = list(pv_fp16.shape)
+        else:
+            if hasattr(pixel_values, "numpy"):
+                pixel_values = pixel_values.numpy()
+            columns["pixel_values"] = pixel_values.astype("float16").tobytes()
+            columns["pixel_values_shape"] = list(pixel_values.shape)
     for column in VLM_GRID_COLUMNS:
         if column in result:
             grid = result[column]
@@ -456,6 +463,46 @@ def tokenize_vlm_row(
         return dict.fromkeys(VLM_OUTPUT_FEATURES)
 
 
+def _tokenize_vlm_batch(
+    batch: dict[str, list[Any]],
+    *,
+    config: PreprocessingConfig,
+    processor: Any,
+    tokenizer: PreTrainedTokenizer,
+    response_token_ids: list[int] | None,
+    image_token_ids: tuple[int, ...],
+    eos_token_ids: frozenset[int],
+    span_bounds: SpanBounds | None,
+) -> dict[str, list[Any]]:
+    """Batched wrapper over :func:`tokenize_vlm_row` to amortize Arrow serialization and lazy image decoding."""
+    conv_col = batch.get(config.conversation_field)
+    n_rows = len(conv_col) if conv_col is not None else len(next(iter(batch.values()), ()))
+    out_cols = tuple(VLM_OUTPUT_FEATURES)
+    out: dict[str, list[Any]] = {col: [] for col in out_cols}
+    if n_rows == 0:
+        return out
+    images_col = batch.get(config.images_field) if config.images_field else None
+    for idx in range(n_rows):
+        row: dict[str, Any] = {}
+        if conv_col is not None:
+            row[config.conversation_field] = conv_col[idx]
+        if images_col is not None:
+            row[config.images_field] = images_col[idx]
+        tokenized = tokenize_vlm_row(
+            row,
+            config=config,
+            processor=processor,
+            tokenizer=tokenizer,
+            response_token_ids=response_token_ids,
+            image_token_ids=image_token_ids,
+            eos_token_ids=eos_token_ids,
+            span_bounds=span_bounds,
+        )
+        for col in out_cols:
+            out[col].append(tokenized[col])
+    return out
+
+
 def tokenize_vlm_dataset(
     dataset: Dataset,
     processor: Any,
@@ -478,8 +525,8 @@ def tokenize_vlm_dataset(
     tokenizer = resolve_tokenizer(processor)
     if eos_token_ids is None:
         eos_token_ids = resolve_label_eos_token_ids(config, tokenizer)
-    tokenize_row = functools.partial(
-        tokenize_vlm_row,
+    tokenize_batch = functools.partial(
+        _tokenize_vlm_batch,
         config=config,
         processor=processor,
         tokenizer=tokenizer,
@@ -497,9 +544,12 @@ def tokenize_vlm_dataset(
             else None
         ),
     )
+    dataset = disable_image_decoding(dataset)
     tokenized = coordinated_map(
         dataset,
-        tokenize_row,
+        tokenize_batch,
+        batched=True,
+        batch_size=_VLM_BATCH_SIZE,
         desc=f"tokenizing VLM {split_name}",
         num_proc=resolve_map_num_proc(config.num_proc),
         remove_columns=[col for col in dataset.column_names if col not in VLM_OUTPUT_FEATURES],
