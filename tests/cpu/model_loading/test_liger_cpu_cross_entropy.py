@@ -322,6 +322,9 @@ print("SOFTCAP_CE_TIE_PASS")
 def test_softcap_scale_ce_bounded_ptx_zero_spills_and_low_barriers(cc: int, return_acc: bool, single_pass: bool):
     """``BOUNDED_SOFTCAP=True`` (both 2-pass and single-pass unnormalized) compiles with zero local spills and low
     ``bar.sync`` barriers on SM90/100/103."""
+    block_size = (
+        cross_entropy._SOFTCAP_CE_SINGLE_PASS_BLOCK_SIZE if single_pass else cross_entropy._SOFTCAP_CE_BLOCK_SIZE
+    )
     src = ASTSource(
         fn=cross_entropy._softcap_scale_ce_kernel,
         signature={
@@ -351,7 +354,7 @@ def test_softcap_scale_ce_bounded_ptx_zero_spills_and_low_barriers(cc: int, retu
             "RETURN_TOKEN_ACCURACY": return_acc,
             "RETURN_PREDICTED_TOKENS": False,
             "HAS_GRADIENTS": True,
-            "BLOCK_SIZE": cross_entropy._SOFTCAP_CE_BLOCK_SIZE,
+            "BLOCK_SIZE": block_size,
         },
         attrs={(0,): [["tt.divisibility", 16]], (1,): [["tt.divisibility", 16]]},
     )

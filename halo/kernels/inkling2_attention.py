@@ -1190,10 +1190,13 @@ def _inkling2_attn_bwd_dkv_kernel(
             s_shifted = qk * scale_log2 + (bias.to(tl.float32) * _RCP_LN2 - lse_log2[:, None])
             p = tl.math.exp2(tl.where(valid_pair, s_shifted, float("-inf")))
             if COMPUTE_DV:
-                dv = tl.dot(tl.trans(p.to(do.dtype)), do, acc=dv, input_precision=INPUT_PRECISION)
+                p_cast = p.to(do.dtype)
             if COMPUTE_DK:
-                ds = p * (dp - delta[:, None])
-                dk = tl.dot(tl.trans(ds.to(q.dtype)), q, acc=dk, input_precision=INPUT_PRECISION)
+                ds_cast = (p * (dp - delta[:, None])).to(q.dtype)
+            if COMPUTE_DV:
+                dv = tl.dot(tl.trans(p_cast), do, acc=dv, input_precision=INPUT_PRECISION)
+            if COMPUTE_DK:
+                dk = tl.dot(tl.trans(ds_cast), q, acc=dk, input_precision=INPUT_PRECISION)
             q0 += BLOCK_M
 
         # Far Q blocks: q - k >= extent and strictly causal, so no position bias is read.
@@ -1239,10 +1242,13 @@ def _inkling2_attn_bwd_dkv_kernel(
                             tl.where(offs_m[:, None] < q_end, qk * scale_log2 - lse_log2[:, None], float("-inf"))
                         )
                     if COMPUTE_DV:
-                        dv = tl.dot(tl.trans(p.to(do.dtype)), do, acc=dv, input_precision=INPUT_PRECISION)
+                        p_cast = p.to(do.dtype)
                     if COMPUTE_DK:
-                        ds = p * (dp - delta[:, None])
-                        dk = tl.dot(tl.trans(ds.to(q.dtype)), q, acc=dk, input_precision=INPUT_PRECISION)
+                        ds_cast = (p * (dp - delta[:, None])).to(q.dtype)
+                    if COMPUTE_DV:
+                        dv = tl.dot(tl.trans(p_cast), do, acc=dv, input_precision=INPUT_PRECISION)
+                    if COMPUTE_DK:
+                        dk = tl.dot(tl.trans(ds_cast), q, acc=dk, input_precision=INPUT_PRECISION)
                     q0 += BLOCK_M
             else:
                 while q0 < q_end:
@@ -1285,10 +1291,13 @@ def _inkling2_attn_bwd_dkv_kernel(
                         dp = tl.dot(do, tl.trans(v), input_precision=INPUT_PRECISION)
                     p = tl.math.exp2(tl.where(valid_pair, qk * scale_log2 - lse_log2[:, None], float("-inf")))
                     if COMPUTE_DV:
-                        dv = tl.dot(tl.trans(p.to(do.dtype)), do, acc=dv, input_precision=INPUT_PRECISION)
+                        p_cast = p.to(do.dtype)
                     if COMPUTE_DK:
-                        ds = p * (dp - delta[:, None])
-                        dk = tl.dot(tl.trans(ds.to(q.dtype)), q, acc=dk, input_precision=INPUT_PRECISION)
+                        ds_cast = (p * (dp - delta[:, None])).to(q.dtype)
+                    if COMPUTE_DV:
+                        dv = tl.dot(tl.trans(p_cast), do, acc=dv, input_precision=INPUT_PRECISION)
+                    if COMPUTE_DK:
+                        dk = tl.dot(tl.trans(ds_cast), q, acc=dk, input_precision=INPUT_PRECISION)
                     q0 += BLOCK_M
 
     if COMPUTE_DK:

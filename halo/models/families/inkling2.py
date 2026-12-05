@@ -107,6 +107,19 @@ _BLOCK_DECODER_LAYER_TYPES = (
     inkling2_modeling.Inkling2SlidingDecoderLayer,
     inkling2_modeling.Inkling2FullDecoderLayer,
 )
+_LOG_SCALED_L2_CLIP_TYPES = (
+    inkling2_modeling.Inkling2LogScaledL2Clip,
+    inkling2_loop_modeling.Inkling2LoopLogScaledL2Clip,
+)
+_SCALED_L2_CLIP_TYPES = (
+    inkling2_modeling.Inkling2ScaledL2Clip,
+    inkling2_loop_modeling.Inkling2LoopScaledL2Clip,
+)
+_L2_CLIP_TYPES = (
+    inkling2_modeling.Inkling2L2Clip,
+    inkling2_loop_modeling.Inkling2LoopL2Clip,
+)
+_EMPTY_MAP = MappingProxyType({})
 _DECODER_RESERVED_KWARGS = frozenset(
     ("attention_mask", "relative_distance", "conv_mask", "cache", "_detach_frozen_input")
 )
@@ -476,8 +489,8 @@ def _extract_fused_lora_params(
     if adapter not in linear.lora_A or adapter not in linear.lora_B or adapter not in linear.scaling:
         return None
     if (
-        getattr(linear, "lora_variant", {}).get(adapter)
-        or getattr(linear, "use_dora", {}).get(adapter, False)
+        getattr(linear, "lora_variant", _EMPTY_MAP).get(adapter)
+        or getattr(linear, "use_dora", _EMPTY_MAP).get(adapter, False)
         or getattr(linear, "lora_magnitude_vector", None)
     ):
         return None
@@ -580,12 +593,19 @@ def _extract_shared_proj_spec(
 def _run_fused_shared_projections_fwd(
     x: torch.Tensor,
     ws_raw: list[torch.Tensor],
-    lora_pairs: list[tuple[int, torch.Tensor, torch.Tensor, float]],
-    tiny_slots: list[tuple[int, int]],
-    out_widths: list[int],
+    lora_as_raw: list[torch.Tensor],
+    lora_bs_raw: list[torch.Tensor],
+    lora_ranks: tuple[int, ...] | list[int],
+    lora_scalings: tuple[float, ...] | list[float],
+    lora_pos: MappingProxyType | dict[int, int],
+    tiny_slot_indices: tuple[int, ...] | list[int],
+    tiny_widths: tuple[int, ...] | list[int],
+    tiny_pos: MappingProxyType | dict[int, int],
+    out_widths: tuple[int, ...] | list[int],
     compute_dtype: torch.dtype,
 ):
     in_shape = x.shape
+    lead_shape = in_shape[:-1]
     x_2d = x.reshape(-1, in_shape[-1])
     if x_2d.dtype != compute_dtype:
         x_2d = x_2d.to(compute_dtype)
@@ -593,27 +613,15 @@ def _run_fused_shared_projections_fwd(
         x_2d = x_2d.contiguous()
 
     ws = [w if w.dtype == compute_dtype else w.to(compute_dtype) for w in ws_raw]
-    lora_as: list[torch.Tensor] = []
-    lora_bs: list[torch.Tensor] = []
-    lora_ranks: list[int] = []
-    lora_slot_indices: list[int] = []
-    lora_scalings: list[float] = []
-    for idx, a, b, scaling in lora_pairs:
-        lora_as.append(a if a.dtype == compute_dtype else a.to(compute_dtype))
-        lora_bs.append(b if b.dtype == compute_dtype else b.to(compute_dtype))
-        lora_ranks.append(a.shape[0])
-        lora_slot_indices.append(idx)
-        lora_scalings.append(scaling)
-
-    tiny_slot_indices = [idx for idx, _ in tiny_slots]
-    tiny_widths = [w for _, w in tiny_slots]
+    lora_as = [a if a.dtype == compute_dtype else a.to(compute_dtype) for a in lora_as_raw]
+    lora_bs = [b if b.dtype == compute_dtype else b.to(compute_dtype) for b in lora_bs_raw]
 
     # Pack all tiny bandwidth-bound matrices (LoRA A + small plain frozen heads like sink/weight_proj) into 1 GEMM.
     small_ws = [*lora_as, *(ws[idx] for idx in tiny_slot_indices)]
     small_w_cat = None
     h_cat = None
-    h_by_slot: dict[int, torch.Tensor] = {}
-    tiny_out_by_slot: dict[int, torch.Tensor] = {}
+    h_slices: tuple[torch.Tensor, ...] = ()
+    tiny_slices: tuple[torch.Tensor, ...] = ()
     if small_ws:
         small_w_cat = small_ws[0] if len(small_ws) == 1 else torch.cat(small_ws, dim=0)
         small_out_cat = torch.mm(x_2d, small_w_cat.t())
@@ -621,92 +629,70 @@ def _run_fused_shared_projections_fwd(
         if lora_as:
             h_cat = small_out_cat[:, :lora_total]
             h_slices = (h_cat,) if len(lora_as) == 1 else torch.split(h_cat, lora_ranks, dim=1)
-            for slot_i, h_i in zip(lora_slot_indices, h_slices, strict=True):
-                h_by_slot[slot_i] = h_i
         if tiny_slot_indices:
             tiny_block = small_out_cat[:, lora_total:]
             tiny_slices = (tiny_block,) if len(tiny_slot_indices) == 1 else torch.split(tiny_block, tiny_widths, dim=1)
-            for slot_i, t_out in zip(tiny_slot_indices, tiny_slices, strict=True):
-                tiny_out_by_slot[slot_i] = t_out
 
-    lora_pos = {slot_i: pos for pos, slot_i in enumerate(lora_slot_indices)}
     lora_first = x_2d.shape[0] >= _LORA_FIRST_MIN_TOKENS
     zero_fwd = (
         _get_zero_scalar(x_2d.device, compute_dtype) if (lora_first and any(s != 1.0 for s in lora_scalings)) else None
     )
     outs: list[torch.Tensor] = []
     for idx, out_f in enumerate(out_widths):
-        if idx in tiny_out_by_slot:
-            out = tiny_out_by_slot[idx]
-        elif idx in lora_pos:
-            pos = lora_pos[idx]
-            scaling = lora_scalings[pos]
+        t_pos = tiny_pos.get(idx)
+        if t_pos is not None:
+            out = tiny_slices[t_pos]
+        elif (l_pos := lora_pos.get(idx)) is not None:
+            scaling = lora_scalings[l_pos]
             if lora_first:
-                out = _scaled_mm(h_by_slot[idx], lora_bs[pos].t(), scaling, zero=zero_fwd)
+                out = _scaled_mm(h_slices[l_pos], lora_bs[l_pos].t(), scaling, zero=zero_fwd)
                 out.addmm_(x_2d, ws[idx].t())
             else:
                 out = torch.mm(x_2d, ws[idx].t())
-                out.addmm_(h_by_slot[idx], lora_bs[pos].t(), alpha=scaling)
+                out.addmm_(h_slices[l_pos], lora_bs[l_pos].t(), alpha=scaling)
         else:
             out = torch.mm(x_2d, ws[idx].t())
-        outs.append(out.view(*in_shape[:-1], out_f))
-    return (
-        tuple(outs),
-        x_2d,
-        ws,
-        lora_as,
-        lora_bs,
-        lora_ranks,
-        lora_slot_indices,
-        tiny_slot_indices,
-        h_cat,
-        small_w_cat,
-        len(small_ws),
-    )
+        outs.append(out.view(*lead_shape, out_f))
+    return tuple(outs), x_2d, ws, lora_as, lora_bs, h_cat, small_w_cat
 
 
 @functools.lru_cache(maxsize=64)
 def _resolve_shared_proj_plan(
     slot_meta: tuple[tuple[int, float, torch.dtype | None, torch.dtype | None, int], ...],
-) -> tuple[
-    tuple[int, ...],
-    tuple[int, ...],
-    tuple[int, ...],
-    tuple[int, ...],
-    dict[int, int],
-    tuple[tuple[int, int], ...],
-    tuple[int, ...],
-    frozenset[int],
-    int,
-]:
+):
     tensor_offsets: list[int] = []
     out_widths: list[int] = []
     lora_slot_indices: list[int] = []
     lora_ranks: list[int] = []
-    tiny_slots: list[tuple[int, int]] = []
+    lora_scalings: list[float] = []
+    tiny_widths: list[int] = []
     tiny_slot_indices: list[int] = []
     off = 0
-    for idx, (out_f, _scaling, _a_dtype, _b_dtype, rank) in enumerate(slot_meta):
+    for idx, (out_f, scaling, _a_dtype, _b_dtype, rank) in enumerate(slot_meta):
         tensor_offsets.append(off)
         out_widths.append(out_f)
         if rank > 0:
             lora_slot_indices.append(idx)
             lora_ranks.append(rank)
+            lora_scalings.append(scaling)
             off += 3
         else:
             if out_f <= _TINY_PROJ_MAX_OUT:
-                tiny_slots.append((idx, out_f))
+                tiny_widths.append(out_f)
                 tiny_slot_indices.append(idx)
             off += 1
     lora_pos = MappingProxyType({slot_i: pos for pos, slot_i in enumerate(lora_slot_indices)})
+    tiny_pos = MappingProxyType({slot_i: pos for pos, slot_i in enumerate(tiny_slot_indices)})
     return (
         tuple(tensor_offsets),
         tuple(out_widths),
         tuple(lora_slot_indices),
         tuple(lora_ranks),
+        tuple(lora_scalings),
         lora_pos,
-        tuple(tiny_slots),
+        tuple(tiny_widths),
         tuple(tiny_slot_indices),
+        tiny_pos,
         frozenset(tiny_slot_indices),
         len(lora_slot_indices) + len(tiny_slot_indices),
     )
@@ -731,36 +717,41 @@ class _FusedSharedInputProjections(torch.autograd.Function):
             out_widths,
             lora_slot_indices,
             lora_ranks,
+            lora_scalings,
             lora_pos,
-            tiny_slots,
+            tiny_widths,
             tiny_slot_indices,
+            tiny_pos,
             tiny_slot_set,
             n_small_ws,
         ) = _resolve_shared_proj_plan(slot_meta)
         ws_raw = [tensors[off] for off in tensor_offsets]
-        lora_pairs: list[tuple[int, torch.Tensor, torch.Tensor, float]] = []
+        lora_as_raw: list[torch.Tensor] = []
+        lora_bs_raw: list[torch.Tensor] = []
         any_need_a = False
         any_need_b = False
         needs_grad = ctx.needs_input_grad
         for idx in lora_slot_indices:
             off = tensor_offsets[idx]
-            lora_pairs.append((idx, tensors[off + 1], tensors[off + 2], slot_meta[idx][1]))
+            lora_as_raw.append(tensors[off + 1])
+            lora_bs_raw.append(tensors[off + 2])
             any_need_a = any_need_a or needs_grad[3 + off + 1]
             any_need_b = any_need_b or needs_grad[3 + off + 2]
 
-        (
-            outs,
-            x_2d,
-            ws,
-            lora_as,
-            lora_bs,
-            _lora_ranks,
-            _lora_slot_indices,
-            _tiny_slot_indices,
-            h_cat,
-            small_w_cat,
-            _n_small_ws,
-        ) = _run_fused_shared_projections_fwd(x, ws_raw, lora_pairs, tiny_slots, out_widths, compute_dtype)
+        outs, x_2d, ws, lora_as, lora_bs, h_cat, small_w_cat = _run_fused_shared_projections_fwd(
+            x,
+            ws_raw,
+            lora_as_raw,
+            lora_bs_raw,
+            lora_ranks,
+            lora_scalings,
+            lora_pos,
+            tiny_slot_indices,
+            tiny_widths,
+            tiny_pos,
+            out_widths,
+            compute_dtype,
+        )
 
         need_x = needs_grad[0]
         save_b = need_x or any_need_a
@@ -977,18 +968,43 @@ def _apply_fused_shared_projections(
     compute_dtype = specs[0][4]
     if not torch.is_grad_enabled():
         ws_raw: list[torch.Tensor] = []
-        lora_pairs: list[tuple[int, torch.Tensor, torch.Tensor, float]] = []
-        tiny_slots: list[tuple[int, int]] = []
+        lora_as_raw: list[torch.Tensor] = []
+        lora_bs_raw: list[torch.Tensor] = []
+        lora_ranks: list[int] = []
+        lora_scalings: list[float] = []
+        lora_pos: dict[int, int] = {}
+        tiny_slot_indices: list[int] = []
+        tiny_widths: list[int] = []
+        tiny_pos: dict[int, int] = {}
         out_widths: list[int] = []
         for idx, (base_w, lora_a_w, lora_b_w, scaling, _) in enumerate(specs):
             out_f = base_w.shape[0]
             ws_raw.append(base_w)
             out_widths.append(out_f)
             if lora_a_w is not None and lora_b_w is not None:
-                lora_pairs.append((idx, lora_a_w, lora_b_w, scaling))
+                lora_pos[idx] = len(lora_as_raw)
+                lora_as_raw.append(lora_a_w)
+                lora_bs_raw.append(lora_b_w)
+                lora_ranks.append(lora_a_w.shape[0])
+                lora_scalings.append(scaling)
             elif out_f <= _TINY_PROJ_MAX_OUT:
-                tiny_slots.append((idx, out_f))
-        return _run_fused_shared_projections_fwd(x, ws_raw, lora_pairs, tiny_slots, out_widths, compute_dtype)[0]
+                tiny_pos[idx] = len(tiny_slot_indices)
+                tiny_slot_indices.append(idx)
+                tiny_widths.append(out_f)
+        return _run_fused_shared_projections_fwd(
+            x,
+            ws_raw,
+            lora_as_raw,
+            lora_bs_raw,
+            lora_ranks,
+            lora_scalings,
+            lora_pos,
+            tiny_slot_indices,
+            tiny_widths,
+            tiny_pos,
+            out_widths,
+            compute_dtype,
+        )[0]
 
     slot_meta: list[tuple[int, float, torch.dtype | None, torch.dtype | None, int]] = []
     tensors: list[torch.Tensor] = []
@@ -1026,42 +1042,55 @@ def _apply_head_norm_transposed(
 ) -> torch.Tensor:
     """Apply an Inkling 2 L2-clip norm to ``[B, L, H, D]`` and emit contiguous ``[B, H, L, D]`` in one kernel."""
     if not _has_module_hooks(norm) and states.ndim == 4:
-        if (
-            hasattr(norm, "log_scale")
-            and hasattr(norm, "l2_clip")
-            and hasattr(norm, "scale")
-            and not _has_module_hooks(norm.l2_clip)
-            and not _has_module_hooks(norm.log_scale)
-            and supports_fused_inkling2_norm(states, norm.scale, position_ids)
-            and tuple(states.shape[-2:]) == tuple(norm.scale.shape)
-            and position_ids is not None
-            and position_ids.ndim == 2
-            and position_ids.shape[1] == states.shape[1]
-            and position_ids.shape[0] in (1, states.shape[0])
+        norm_t = type(norm)
+        if norm_t in _LOG_SCALED_L2_CLIP_TYPES or (
+            getattr(norm, "log_scale", None) is not None
+            and getattr(norm, "l2_clip", None) is not None
+            and getattr(norm, "scale", None) is not None
         ):
-            return fused_l2_clip(
-                states,
-                norm.l2_clip.threshold,
-                norm.scale,
-                position_ids,
-                norm.log_scale.log_scaling_alpha,
-                norm.log_scale.log_scaling_n_floor,
-                transpose_out=True,
+            scale = norm.scale
+            if (
+                not _has_module_hooks(norm.l2_clip)
+                and not _has_module_hooks(norm.log_scale)
+                and scale.ndim == 2
+                and states.shape[2] == scale.shape[0]
+                and states.shape[3] == scale.shape[1]
+                and position_ids is not None
+                and position_ids.ndim == 2
+                and position_ids.shape[1] == states.shape[1]
+                and position_ids.shape[0] in (1, states.shape[0])
+                and supports_fused_inkling2_norm(states, scale, position_ids)
+            ):
+                return fused_l2_clip(
+                    states,
+                    norm.l2_clip.threshold,
+                    scale,
+                    position_ids,
+                    norm.log_scale.log_scaling_alpha,
+                    norm.log_scale.log_scaling_n_floor,
+                    transpose_out=True,
+                )
+        elif norm_t in _SCALED_L2_CLIP_TYPES or (
+            getattr(norm, "log_scale", None) is None
+            and getattr(norm, "scale", None) is not None
+            and getattr(norm, "threshold", None) is not None
+        ):
+            scale = norm.scale
+            if (
+                scale.ndim == 2
+                and states.shape[2] == scale.shape[0]
+                and states.shape[3] == scale.shape[1]
+                and supports_fused_inkling2_norm(states, scale)
+            ):
+                return fused_l2_clip(states, norm.threshold, scale, transpose_out=True)
+        elif (
+            norm_t in _L2_CLIP_TYPES
+            or (
+                getattr(norm, "log_scale", None) is None
+                and getattr(norm, "scale", None) is None
+                and getattr(norm, "threshold", None) is not None
             )
-        if (
-            not hasattr(norm, "log_scale")
-            and hasattr(norm, "scale")
-            and hasattr(norm, "threshold")
-            and supports_fused_inkling2_norm(states, norm.scale)
-            and tuple(states.shape[-2:]) == tuple(norm.scale.shape)
-        ):
-            return fused_l2_clip(states, norm.threshold, norm.scale, transpose_out=True)
-        if (
-            not hasattr(norm, "log_scale")
-            and not hasattr(norm, "scale")
-            and hasattr(norm, "threshold")
-            and supports_fused_inkling2_norm(states)
-        ):
+        ) and supports_fused_inkling2_norm(states):
             return fused_l2_clip(states, norm.threshold, transpose_out=True)
     out = (norm(states, position_ids) if position_ids is not None else norm(states)).transpose(1, 2)
     return out.contiguous() if contiguous_fallback else out
@@ -1280,18 +1309,17 @@ def _cached_mlp_frozen_banks(mlp: nn.Module) -> tuple[object, ...]:
     cached = getattr(mlp, "_inkling2_prefetch_banks_cache", None)
     bufs = mlp._buffers
     if cached is not None:
-        names, banks = cached
+        buf_keys, banks = cached
         if all(
-            bufs.get(f"{name}_frozen_data") is bank.data
-            and bufs.get(f"{name}_frozen_scales") is bank.scales
-            and bufs.get(f"{name}_frozen_global") is bank.global_scale
-            for name, bank in zip(names, banks, strict=True)
+            bufs.get(dk) is bank.data and bufs.get(sk) is bank.scales and bufs.get(gk) is bank.global_scale
+            for (dk, sk, gk), bank in zip(buf_keys, banks, strict=True)
         ):
             return banks
     formats = getattr(mlp, "_frozen_formats", None)
     names = ("gate_up_proj", "down_proj") if (formats is None or "down_proj" in formats) else ("gate_up_proj",)
+    buf_keys = tuple((f"{name}_frozen_data", f"{name}_frozen_scales", f"{name}_frozen_global") for name in names)
     banks = tuple(mlp.build_frozen_bank(name) for name in names)
-    mlp._inkling2_prefetch_banks_cache = (names, banks)
+    mlp._inkling2_prefetch_banks_cache = (buf_keys, banks)
     return banks
 
 
@@ -2085,19 +2113,32 @@ def _apply_dynamic_conv_and_norm(
     """Fuse ``dynamic_short_conv -> ScaledL2Clip/L2Clip -> transpose(1, 2)`` into one kernel when weights are frozen."""
     sconv = kv_mod.sconv
     norm = kv_mod.norm
-    scale = getattr(norm, "scale", None)
-    threshold = getattr(norm, "threshold", 0.0)
+    norm_t = type(norm)
+    if norm_t in _SCALED_L2_CLIP_TYPES:
+        scale = norm.scale
+        threshold = norm.threshold
+        no_log_scale = True
+    elif norm_t in _L2_CLIP_TYPES:
+        scale = None
+        threshold = norm.threshold
+        no_log_scale = True
+    else:
+        scale = getattr(norm, "scale", None)
+        threshold = getattr(norm, "threshold", 0.0)
+        no_log_scale = getattr(norm, "log_scale", None) is None
     if (
         not sconv.static_weight.requires_grad
         and not _has_module_hooks(norm)
-        and not hasattr(norm, "log_scale")
+        and no_log_scale
         and threshold > 0.0
         and states.shape[-1] == sconv.num_heads * kv_mod.head_dim
         and (
             scale is None
             or (
                 not scale.requires_grad
-                and tuple(scale.shape) == (sconv.num_heads, kv_mod.head_dim)
+                and scale.ndim == 2
+                and scale.shape[0] == sconv.num_heads
+                and scale.shape[1] == kv_mod.head_dim
                 and supports_fused_short_conv(states, sconv.static_weight, dynamic_weights, scale)
             )
         )
@@ -2238,7 +2279,7 @@ def _validate_attn_fusion_slot(
         or base_w.numel() == 0
         or base_w.device != dev
         or (base_w.dtype != x_dtype if strict_dtype else base_w.dtype not in _FUSED_DTYPES)
-        or hasattr(base_w, "_local_tensor")
+        or getattr(base_w, "_local_tensor", None) is not None
     ):
         return None
     if not slot.is_lora:
@@ -2259,8 +2300,8 @@ def _validate_attn_fusion_slot(
         or adapter not in lin.lora_dropout
         or lin.lora_dropout[adapter] is not slot.lora_dropout
         or lin.scaling.get(adapter) != slot.scaling
-        or getattr(lin, "lora_variant", {}).get(adapter)
-        or getattr(lin, "use_dora", {}).get(adapter, False)
+        or getattr(lin, "lora_variant", _EMPTY_MAP).get(adapter)
+        or getattr(lin, "use_dora", _EMPTY_MAP).get(adapter, False)
         or getattr(lin, "lora_magnitude_vector", None)
         or slot.lora_a.bias is not None
         or slot.lora_b.bias is not None
@@ -2280,8 +2321,8 @@ def _validate_attn_fusion_slot(
             if strict_dtype
             else (a_w.dtype not in _FUSED_DTYPES or b_w.dtype not in _FUSED_DTYPES)
         )
-        or hasattr(a_w, "_local_tensor")
-        or hasattr(b_w, "_local_tensor")
+        or getattr(a_w, "_local_tensor", None) is not None
+        or getattr(b_w, "_local_tensor", None) is not None
     ):
         return None
     return base_w, a_w, b_w, slot.scaling, compute_dtype
@@ -2635,13 +2676,14 @@ def _run_fused_gated_attention(
                     v_plan_sconv = v_sconv
 
             slot_pos = tuple(pos_list)
+            dedup_hooks = tuple({id(m): m for m in hook_mods}.values())
             attn_mod._inkling2_attn_fusion_plan = _AttnFusionPlan(
                 key=plan_key,
                 mod_refs=mod_refs,
                 slots=tuple(plan_slots),
                 slot_pos=slot_pos,
                 fsdp_groups=tuple(fsdp_groups),
-                hook_modules=tuple(hook_mods),
+                hook_modules=dedup_hooks,
                 compute_dtype=compute_dtype,
                 strict_dtype=ac_dtype is None,
                 k_sconv=k_plan_sconv,
