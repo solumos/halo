@@ -136,7 +136,14 @@ def _extract_entry(compiled: Any, pos_names: tuple[str, ...]) -> _CompiledEntry 
         return None
     if not callable(c_run) or fn is None or packed_meta is None or not isinstance(sig, dict) or tmaps:
         return None
-    kept = tuple(i for i, name in enumerate(pos_names) if sig.get(name) != "constexpr")
+    if not pos_names:
+        kept: tuple[int, ...] = ()
+    elif any(name in sig for name in pos_names):
+        kept = tuple(i for i, name in enumerate(pos_names) if name in sig and sig[name] != "constexpr")
+    elif any(i in sig for i in range(len(pos_names))):
+        kept = tuple(i for i in range(len(pos_names)) if i in sig and sig[i] != "constexpr")
+    else:
+        return None
     keep_indices = None if len(kept) == len(pos_names) else kept
     return _CompiledEntry(c_run=c_run, function=fn, packed_metadata=packed_meta, keep_indices=keep_indices)
 

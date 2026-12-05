@@ -46,9 +46,9 @@ class _FakeJITKernel(triton_launch.JITFunction):
             self.jit_calls.append((grid, args, kwargs))
             sig = {}
             for name, arg in zip(self.arg_names, args, strict=False):
-                if arg is None or (
-                    isinstance(arg, int) and not isinstance(arg, bool) and name not in self.do_not_specialize and arg == 1
-                ):
+                if arg is None:
+                    continue  # Triton may omit None args from src.signature entirely
+                if isinstance(arg, int) and not isinstance(arg, bool) and name not in self.do_not_specialize and arg == 1:
                     sig[name] = "constexpr"
                 else:
                     sig[name] = "runtime"
