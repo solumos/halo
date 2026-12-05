@@ -689,7 +689,7 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
             w_mm, h_mm, b_mm = weight, work_hidden, bias
 
         budget_bytes = (
-            _flce_logits_budget_bytes(device_idx, weight_requires_grad=weight_requires_grad)
+            _flce_logits_budget_bytes(device_idx, weight_requires_grad=weight_needs_grad)
             if device.type == "cuda"
             else _FLCE_LOGITS_BUDGET_BYTES
         )
