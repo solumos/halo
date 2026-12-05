@@ -10,6 +10,11 @@ import triton.language as tl
 from triton.compiler import CompiledKernel
 from triton.runtime.jit import JITFunction
 
+_DEFAULT_CURRENT_STREAM = torch.cuda.current_stream
+_GET_RAW_STREAM = getattr(torch._C, "_cuda_getCurrentRawStream", None)
+_TRITON_RT_KNOBS = triton.knobs.runtime
+_TRITON_COMP_KNOBS = triton.knobs.compilation
+
 _compiled_launches: dict[tuple, tuple] = {}
 
 
@@ -21,16 +26,22 @@ def _hook_is_active(hook) -> bool:
 
 
 def _direct_launch_allowed(jit_fn: JITFunction) -> bool:
-    rt = triton.knobs.runtime
+    rt = _TRITON_RT_KNOBS
     return not (
         rt.interpret
         or rt.debug
         or _hook_is_active(rt.launch_enter_hook)
         or _hook_is_active(rt.launch_exit_hook)
         or _hook_is_active(rt.add_stages_inspection_hook)
-        or triton.knobs.compilation.instrumentation_mode
-        or jit_fn.pre_run_hooks
+        or _TRITON_COMP_KNOBS.instrumentation_mode
+        or getattr(jit_fn, "pre_run_hooks", True)
     )
+
+
+def _current_raw_stream(device_index: int) -> int:
+    if _GET_RAW_STREAM is not None and torch.cuda.current_stream is _DEFAULT_CURRENT_STREAM:
+        return _GET_RAW_STREAM(device_index)
+    return torch.cuda.current_stream(device_index).cuda_stream
 
 
 def _globals_are_immutable(jit_fn: JITFunction) -> bool:
@@ -56,6 +67,50 @@ def clear_triton_launch_cache() -> None:
     _compiled_launches.clear()
 
 
+def try_direct_launch(
+    jit_fn: JITFunction,
+    gx: int,
+    gy: int,
+    gz: int,
+    cache_key: tuple,
+    device_index: int,
+    ptr_align_or: int,
+    runtime_args: tuple,
+) -> bool:
+    """Execute ``jit_fn`` directly via its cached ``CompiledKernel`` C launcher without building ``constexpr_kwargs``
+    or a grid tuple; returns ``True`` on cache hit and ``False`` when the caller must fall back to compile/launch."""
+    if device_index < 0 or ptr_align_or != 0:
+        return False
+    entry = _compiled_launches.get(cache_key)
+    if entry is None or not _direct_launch_allowed(jit_fn) or device_index != torch.cuda.current_device():
+        return False
+    stream = _current_raw_stream(device_index)
+    if entry[0]:
+        _, c_launch, fn_handle, coop, pdl, packed_meta, arg_ann, k_sig, tail = entry
+        c_launch(
+            gx,
+            gy,
+            gz,
+            stream,
+            fn_handle,
+            coop,
+            pdl,
+            packed_meta,
+            None,
+            None,
+            None,
+            None,
+            None,
+            arg_ann,
+            k_sig,
+            runtime_args + tail,
+        )
+        return True
+    _, run, fn_handle, packed_meta, tail = entry
+    run(gx, gy, gz, stream, fn_handle, packed_meta, None, None, None, *runtime_args, *tail)
+    return True
+
+
 def launch_triton_kernel(
     jit_fn: JITFunction,
     grid: tuple[int, ...],
@@ -67,38 +122,18 @@ def launch_triton_kernel(
 ) -> None:
     """Launch ``jit_fn`` directly via its cached ``CompiledKernel`` C launcher when ``ptr_align_or == 0`` and no
     Triton runtime hooks are active; otherwise delegate to ``jit_fn[grid](*runtime_args, **constexpr_kwargs)``."""
-    if device_index >= 0 and ptr_align_or == 0 and _direct_launch_allowed(jit_fn):
-        entry = _compiled_launches.get(cache_key)
-        if entry is not None and device_index == torch.cuda.current_device():
-            n_grid = len(grid)
-            gx = grid[0]
-            gy = grid[1] if n_grid > 1 else 1
-            gz = grid[2] if n_grid > 2 else 1
-            stream = torch.cuda.current_stream(device_index).cuda_stream
-            if entry[0]:
-                _, c_launch, fn_handle, coop, pdl, packed_meta, arg_ann, k_sig, tail = entry
-                c_launch(
-                    gx,
-                    gy,
-                    gz,
-                    stream,
-                    fn_handle,
-                    coop,
-                    pdl,
-                    packed_meta,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    arg_ann,
-                    k_sig,
-                    runtime_args + tail,
-                )
-                return
-            _, run, fn_handle, packed_meta, tail = entry
-            run(gx, gy, gz, stream, fn_handle, packed_meta, None, None, None, *runtime_args, *tail)
-            return
+    n_grid = len(grid)
+    if try_direct_launch(
+        jit_fn,
+        grid[0],
+        grid[1] if n_grid > 1 else 1,
+        grid[2] if n_grid > 2 else 1,
+        cache_key,
+        device_index,
+        ptr_align_or,
+        runtime_args,
+    ):
+        return
 
     kernel = jit_fn[grid](*runtime_args, **constexpr_kwargs)
     if (

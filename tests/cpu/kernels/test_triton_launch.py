@@ -108,9 +108,27 @@ def test_direct_launch_caches_on_aligned_hit_and_bypasses_on_unaligned_or_hooks(
         triton_launch.launch_triton_kernel(fake_jit, (16,), key, 0, 0, (t0, 4096), {"BLOCK_H": 4096, "EVEN_H": True})
         assert len(calls) == 4 and calls[3][0] == "jit_fallback"
 
-    # Removing the hook restores the direct C launcher fast path.
+    # Removing the hook restores the direct C launcher fast path, including zero-dict try_direct_launch.
     triton_launch.launch_triton_kernel(fake_jit, (32,), key, 0, 0, (t0, 4096), {"BLOCK_H": 4096, "EVEN_H": True})
     assert len(calls) == 5 and calls[4][0] == "c_launch"
+    assert triton_launch.try_direct_launch(fake_jit, 64, 2, 1, key, 0, 0, (t0, 4096)) is True
+    assert len(calls) == 6 and calls[5][0] == "c_launch" and calls[5][1][:3] == (64, 2, 1)
+    assert triton_launch.try_direct_launch(fake_jit, 64, 1, 1, key, 0, 4, (t0, 4096)) is False
+
+    # A mock launcher lacking ``pre_run_hooks`` (e.g. optimizer unit-test recorder) falls back cleanly.
+    mock_calls: list = []
+
+    class _MockRecorder:
+        def __getitem__(self, grid):
+            def _invoke(*args, **kwargs):
+                mock_calls.append((grid, args, kwargs))
+
+            return _invoke
+
+    recorder = _MockRecorder()
+    assert triton_launch.try_direct_launch(recorder, 4, 1, 1, (recorder, 0), 0, 0, (t0,)) is False
+    triton_launch.launch_triton_kernel(recorder, (4,), (recorder, 0), 0, 0, (t0,), {"FLAG": True})
+    assert mock_calls == [((4,), (t0,), {"FLAG": True})]
 
     triton_launch.clear_triton_launch_cache()
 

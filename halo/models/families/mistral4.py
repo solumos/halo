@@ -369,6 +369,11 @@ def _build_forward(original):
             if isinstance(attn_output, tuple):
                 attn_output = attn_output[0]
             attn_weights = None
+            attn_output = (
+                attn_output.view(batch_size, seq_length, -1)
+                if attn_output.is_contiguous()
+                else attn_output.reshape(batch_size, seq_length, -1).contiguous()
+            )
         else:
             query_states = query_states.transpose(1, 2)
             key_states, value_states = key_states.transpose(1, 2), value_states.transpose(1, 2)
@@ -386,7 +391,7 @@ def _build_forward(original):
                 position_ids=position_ids,
                 **kwargs,
             )
-        attn_output = attn_output.reshape(batch_size, seq_length, -1).contiguous()
+            attn_output = attn_output.reshape(batch_size, seq_length, -1).contiguous()
         attn_output = self.o_proj(attn_output)
         return attn_output, attn_weights
 

@@ -8,8 +8,11 @@ import sys
 import pytest
 import torch
 import torch.nn.functional as F
+import triton
 from liger_kernel.transformers import functional as liger_functional
 from liger_kernel.transformers.model import loss_utils as liger_loss_utils
+from triton.backends.compiler import GPUTarget
+from triton.compiler import ASTSource
 
 from halo.model_loading.liger import cross_entropy
 from halo.model_loading.liger.cross_entropy import liger_cross_entropy
@@ -218,6 +221,7 @@ for return_pred in (False, True):
         predicted_tokens_ptr=pred_1d,
         predicted_tokens_stride=1,
         n_cols=48,
+        valid_rows=8,
         ignore_index=-100,
         softcap=0.0,
         logit_scale=1.0,
@@ -225,6 +229,7 @@ for return_pred in (False, True):
         HAS_SOFTCAP=False,
         HAS_LOGIT_SCALE=False,
         NO_IGNORE=True,
+        HAS_PAD_ROWS=False,
         EVEN_COLS=True,
         RETURN_TOKEN_ACCURACY=True,
         RETURN_PREDICTED_TOKENS=return_pred,
@@ -238,6 +243,110 @@ print("SOFTCAP_CE_TIE_PASS")
     proc = subprocess.run([sys.executable, "-c", script], env=env, capture_output=True, text=True, check=False)
     assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
     assert "SOFTCAP_CE_TIE_PASS" in proc.stdout
+
+
+def test_softcap_scale_ce_reverse_pass_grad_and_padded_rows():
+    """Reverse-order Pass 2 gradient (plain and softcapped) matches eager fp32 CE, and ``HAS_PAD_ROWS=True`` zeros
+    rows ``>= valid_rows`` without touching ``loss_ptr`` / ``acc_ptr``."""
+    script = r"""
+import torch
+import torch.nn.functional as F
+from halo.model_loading.liger.cross_entropy import _softcap_scale_ce_kernel
+
+torch.manual_seed(7)
+n_total, n_valid, vocab = 8, 5, 50  # non-multiple of BLOCK_SIZE=16 to exercise masked reverse tiles too
+for softcap in (None, 30.0):
+    logits_full = torch.randn(n_total, vocab, dtype=torch.float32)
+    targets = torch.randint(0, vocab, (n_valid,), dtype=torch.int64)
+    # Reference on the n_valid real rows.
+    ref_x = logits_full[:n_valid].clone().requires_grad_(True)
+    eff = softcap * torch.tanh(ref_x / softcap) if softcap is not None else ref_x
+    ref_loss = F.cross_entropy(eff, targets, reduction="none")
+    ref_loss.sum().backward()
+
+    x = logits_full.clone()
+    loss_1d = torch.full((n_valid,), -99.0, dtype=torch.float32)
+    acc_1d = torch.full((n_valid,), -99.0, dtype=torch.float32)
+    _softcap_scale_ce_kernel[(n_total,)](
+        X_ptr=x,
+        X_stride=vocab,
+        Y_ptr=targets,
+        Y_stride=1,
+        loss_ptr=loss_1d,
+        loss_stride=1,
+        token_accuracy_ptr=acc_1d,
+        token_accuracy_stride=1,
+        predicted_tokens_ptr=targets,
+        predicted_tokens_stride=0,
+        n_cols=vocab,
+        valid_rows=n_valid,
+        ignore_index=-100,
+        softcap=0.0 if softcap is None else softcap,
+        logit_scale=1.0,
+        inv_softcap=0.0 if softcap is None else (1.0 / softcap),
+        HAS_SOFTCAP=softcap is not None,
+        HAS_LOGIT_SCALE=False,
+        NO_IGNORE=True,
+        HAS_PAD_ROWS=True,
+        EVEN_COLS=False,
+        RETURN_TOKEN_ACCURACY=True,
+        RETURN_PREDICTED_TOKENS=False,
+        HAS_GRADIENTS=True,
+        BLOCK_SIZE=16,
+    )
+    assert torch.allclose(loss_1d, ref_loss, atol=1e-5, rtol=1e-5), (softcap, (loss_1d - ref_loss).abs().max())
+    assert torch.allclose(x[:n_valid], ref_x.grad, atol=1e-5, rtol=1e-5), (
+        softcap,
+        (x[:n_valid] - ref_x.grad).abs().max(),
+    )
+    assert torch.equal(x[n_valid:], torch.zeros_like(x[n_valid:])), f"padded rows not zeroed (softcap={softcap})"
+print("SOFTCAP_CE_PAD_GRAD_PASS")
+"""
+    env = {**os.environ, "TRITON_INTERPRET": "1"}
+    proc = subprocess.run([sys.executable, "-c", script], env=env, capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    assert "SOFTCAP_CE_PAD_GRAD_PASS" in proc.stdout
+
+
+@pytest.mark.parametrize("capability", [90, 100, 103])
+def test_softcap_scale_ce_16k_block_has_zero_local_spills(capability):
+    """Offline PTX compile confirms ``BLOCK_SIZE=16384, num_warps=16`` (plain CE) has zero local-memory spills on
+    SM90/100/103."""
+    src = ASTSource(
+        fn=cross_entropy._softcap_scale_ce_kernel,
+        signature={
+            "X_ptr": "*bf16",
+            "X_stride": "i32",
+            "Y_ptr": "*i64",
+            "Y_stride": "i32",
+            "loss_ptr": "*fp32",
+            "loss_stride": "i32",
+            "token_accuracy_ptr": "*fp32",
+            "token_accuracy_stride": "i32",
+            "predicted_tokens_ptr": "*i64",
+            "predicted_tokens_stride": "i32",
+            "n_cols": "i32",
+            "valid_rows": "i32",
+            "ignore_index": "i32",
+            "softcap": "fp32",
+            "logit_scale": "fp32",
+            "inv_softcap": "fp32",
+        },
+        constexprs={
+            "HAS_SOFTCAP": False,
+            "HAS_LOGIT_SCALE": False,
+            "NO_IGNORE": True,
+            "HAS_PAD_ROWS": False,
+            "EVEN_COLS": True,
+            "RETURN_TOKEN_ACCURACY": True,
+            "RETURN_PREDICTED_TOKENS": False,
+            "HAS_GRADIENTS": True,
+            "BLOCK_SIZE": cross_entropy._CE_BLOCK_SIZE,
+        },
+    )
+    compiled = triton.compile(src, target=GPUTarget("cuda", capability, 64), options={"num_warps": 16})
+    ptx = compiled.asm["ptx"]
+    assert ".local" not in ptx, f"SM{capability} _softcap_scale_ce_kernel BLOCK_SIZE=16384 spilled to .local"
 
 
 if __name__ == "__main__":

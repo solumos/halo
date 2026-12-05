@@ -11,7 +11,7 @@ import triton
 import triton.language as tl
 from torch.autograd.function import once_differentiable
 
-from halo.kernels.triton_launch import launch_triton_kernel
+from halo.kernels.triton_launch import launch_triton_kernel, try_direct_launch
 
 _Q_HEAD_TILE = 8
 _KV_HEAD_TILE = 8
@@ -475,26 +475,36 @@ def _mla_qkv_rope_scale_expand_fwd_kernel(
     ZERO_COPY_V: tl.constexpr,
     EVEN_DIMS: tl.constexpr,
     HEAD_TILE: tl.constexpr,
+    N_HEAD_TILES: tl.constexpr,
     BLOCK_NOPE: tl.constexpr,
     BLOCK_ROPE_HALF: tl.constexpr,
     BLOCK_V: tl.constexpr,
 ):
-    """Single-launch 3-D head-tiled forward fusing Q rotary+llama-4 scale and KV rotary+expand in BSHD layout."""
-    seq_idx = tl.program_id(0)
-    batch_idx = tl.program_id(1)
-    head_start = tl.program_id(2) * HEAD_TILE
-    token = batch_idx.to(tl.int64) * seq_len + seq_idx.to(tl.int64)
+    """Single-launch 1-D token-outer / head-tile-inner forward fusing Q rotary+llama-4 scale and KV rotary+expand in
+    BSHD layout so all head tiles of token ``t`` share L2-resident ``cos``/``sin``/``pos``/``k_rot``."""
+    pid = tl.program_id(0).to(tl.int64)
+    tile_idx = (pid % N_HEAD_TILES).to(tl.int32)
+    token = pid // N_HEAD_TILES
+    batch_idx = token // seq_len
+    seq_idx = token % seq_len
+    head_start = tile_idx * HEAD_TILE
     D_Q: tl.constexpr = D_NOPE + D_ROPE
     D_KV: tl.constexpr = D_NOPE + D_V
     HALF_ROPE: tl.constexpr = D_ROPE // 2
-    kr_row = batch_idx.to(tl.int64) * kr_b_stride + seq_idx.to(tl.int64) * kr_s_stride
-    cos_row = batch_idx.to(tl.int64) * cos_b_stride + seq_idx.to(tl.int64) * cos_s_stride
-    sin_row = batch_idx.to(tl.int64) * sin_b_stride + seq_idx.to(tl.int64) * sin_s_stride
-    pos_off = batch_idx.to(tl.int64) * pos_b_stride + seq_idx.to(tl.int64) * pos_s_stride
+    kr_row = batch_idx * kr_b_stride + seq_idx * kr_s_stride
+    cos_row = batch_idx * cos_b_stride + seq_idx * cos_s_stride
+    sin_row = batch_idx * sin_b_stride + seq_idx * sin_s_stride
+    pos_off = batch_idx * pos_b_stride + seq_idx * pos_s_stride
     out_dtype = q_out_ptr.dtype.element_ty
 
     pos_val = tl.load(pos_ptr + pos_off).to(tl.float32)
-    scale = (1.0 + beta * tl.math.log(1.0 + tl.math.floor(pos_val / orig_max_pe))).to(out_dtype).to(tl.float32)
+    # Warp-uniform check: 100% of tokens at pos < orig_max_pe (16384 on Mistral4) have exact scale == 1.0.
+    is_unit_scale = pos_val < orig_max_pe
+    scale = (
+        1.0
+        if is_unit_scale
+        else (1.0 + beta * tl.math.log(1.0 + tl.math.floor(pos_val / orig_max_pe))).to(out_dtype).to(tl.float32)
+    )
 
     token_heads = token * NUM_HEADS
     q_tok_ptr = q_ptr + token_heads * D_Q
@@ -547,7 +557,7 @@ def _mla_qkv_rope_scale_expand_fwd_kernel(
     nope_off = tl.arange(0, BLOCK_NOPE)
     nope_mask = h_mask[:, None] & (nope_off < D_NOPE)[None, :]
     if IN_PLACE_Q:
-        if scale != 1.0:
+        if not is_unit_scale:
             q_nope = _load_opt_mask(q_tok_ptr + q_rows[:, None] + nope_off[None, :], nope_mask, EVEN_DIMS, False).to(
                 tl.float32
             )
@@ -558,6 +568,9 @@ def _mla_qkv_rope_scale_expand_fwd_kernel(
                 EVEN_DIMS,
                 False,
             )
+    elif is_unit_scale:
+        q_nope_raw = _load_opt_mask(q_tok_ptr + q_rows[:, None] + nope_off[None, :], nope_mask, EVEN_DIMS, True)
+        _store_opt_mask(q_out_tok_ptr + q_rows[:, None] + nope_off[None, :], q_nope_raw, nope_mask, EVEN_DIMS, False)
     else:
         q_nope = _load_opt_mask(q_tok_ptr + q_rows[:, None] + nope_off[None, :], nope_mask, EVEN_DIMS, True).to(
             tl.float32
@@ -569,15 +582,13 @@ def _mla_qkv_rope_scale_expand_fwd_kernel(
             EVEN_DIMS,
             False,
         )
+    if is_unit_scale:
+        q_r1_out, q_r2_out = r1.to(out_dtype), r2.to(out_dtype)
+    else:
+        q_r1_out, q_r2_out = (r1 * scale).to(out_dtype), (r2 * scale).to(out_dtype)
+    _store_opt_mask(q_out_tok_ptr + q_rows[:, None] + D_NOPE + j[None, :], q_r1_out, j_mask_2d, EVEN_DIMS, False)
     _store_opt_mask(
-        q_out_tok_ptr + q_rows[:, None] + D_NOPE + j[None, :], (r1 * scale).to(out_dtype), j_mask_2d, EVEN_DIMS, False
-    )
-    _store_opt_mask(
-        q_out_tok_ptr + q_rows[:, None] + D_NOPE + HALF_ROPE + j[None, :],
-        (r2 * scale).to(out_dtype),
-        j_mask_2d,
-        EVEN_DIMS,
-        False,
+        q_out_tok_ptr + q_rows[:, None] + D_NOPE + HALF_ROPE + j[None, :], q_r2_out, j_mask_2d, EVEN_DIMS, False
     )
 
     k_nope = _load_opt_mask(kv_tok_ptr + kv_rows[:, None] + nope_off[None, :], nope_mask, EVEN_DIMS, True)
@@ -650,17 +661,20 @@ def _mla_qkv_rope_scale_expand_bwd_kernel(
     BLOCK_ROPE_HALF: tl.constexpr,
     BLOCK_V: tl.constexpr,
 ):
-    """Single-launch 3-D 2-role backward: ``pid_z < N_HEAD_TILES`` runs loop-free head-parallel ``dq`` + ``dkv_b``;
-    ``pid_z == N_HEAD_TILES`` reduces ``dk_rope`` across heads into ``dk_rot`` deterministically without atomics."""
-    seq_idx = tl.program_id(0)
-    batch_idx = tl.program_id(1)
-    role = tl.program_id(2)
-    token = batch_idx.to(tl.int64) * seq_len + seq_idx.to(tl.int64)
+    """Single-launch 1-D token-outer / role-inner backward: ``role < N_HEAD_TILES`` runs loop-free head-parallel
+    ``dq`` + ``dkv_b``; ``role == N_HEAD_TILES`` reduces ``dk_rope`` across heads into ``dk_rot`` without atomics,
+    keeping all roles of token ``t`` L2-resident on ``cos``/``sin``/``pos``/``dk_out``."""
+    N_ROLES: tl.constexpr = N_HEAD_TILES + 1
+    pid = tl.program_id(0).to(tl.int64)
+    role = (pid % N_ROLES).to(tl.int32)
+    token = pid // N_ROLES
+    batch_idx = token // seq_len
+    seq_idx = token % seq_len
     D_Q: tl.constexpr = D_NOPE + D_ROPE
     D_KV: tl.constexpr = D_NOPE + D_V
     HALF_ROPE: tl.constexpr = D_ROPE // 2
-    cos_row = batch_idx.to(tl.int64) * cos_b_stride + seq_idx.to(tl.int64) * cos_s_stride
-    sin_row = batch_idx.to(tl.int64) * sin_b_stride + seq_idx.to(tl.int64) * sin_s_stride
+    cos_row = batch_idx * cos_b_stride + seq_idx * cos_s_stride
+    sin_row = batch_idx * sin_b_stride + seq_idx * sin_s_stride
     out_dtype = dq_ptr.dtype.element_ty
 
     j = tl.arange(0, BLOCK_ROPE_HALF)
@@ -712,9 +726,14 @@ def _mla_qkv_rope_scale_expand_bwd_kernel(
             _store_opt_mask(dk_rot_tok_ptr + HALF_ROPE + j, dk2, j_mask, EVEN_DIMS, False)
         return
 
-    pos_off = batch_idx.to(tl.int64) * pos_b_stride + seq_idx.to(tl.int64) * pos_s_stride
+    pos_off = batch_idx * pos_b_stride + seq_idx * pos_s_stride
     pos_val = tl.load(pos_ptr + pos_off).to(tl.float32)
-    scale = (1.0 + beta * tl.math.log(1.0 + tl.math.floor(pos_val / orig_max_pe))).to(out_dtype).to(tl.float32)
+    is_unit_scale = pos_val < orig_max_pe
+    scale = (
+        1.0
+        if is_unit_scale
+        else (1.0 + beta * tl.math.log(1.0 + tl.math.floor(pos_val / orig_max_pe))).to(out_dtype).to(tl.float32)
+    )
 
     dq_out_tok_ptr = dq_out_ptr + token_heads * D_Q
     dq_tok_ptr = dq_ptr + token_heads * D_Q
@@ -729,27 +748,43 @@ def _mla_qkv_rope_scale_expand_bwd_kernel(
 
     nope_off = tl.arange(0, BLOCK_NOPE)
     nope_mask = h_mask[:, None] & (nope_off < D_NOPE)[None, :]
-    dy_nope = _load_opt_mask(dq_out_tok_ptr + q_rows[:, None] + nope_off[None, :], nope_mask, EVEN_DIMS, True).to(
-        tl.float32
-    )
-    _store_opt_mask(
-        dq_tok_ptr + q_rows[:, None] + nope_off[None, :], (dy_nope * scale).to(out_dtype), nope_mask, EVEN_DIMS, False
-    )
-
-    j_mask_2d = h_mask[:, None] & j_mask[None, :]
-    dy1 = (
-        _load_opt_mask(dq_out_tok_ptr + q_rows[:, None] + D_NOPE + j[None, :], j_mask_2d, EVEN_DIMS, True).to(
+    if is_unit_scale:
+        dy_nope_raw = _load_opt_mask(dq_out_tok_ptr + q_rows[:, None] + nope_off[None, :], nope_mask, EVEN_DIMS, True)
+        _store_opt_mask(dq_tok_ptr + q_rows[:, None] + nope_off[None, :], dy_nope_raw, nope_mask, EVEN_DIMS, False)
+    else:
+        dy_nope = _load_opt_mask(dq_out_tok_ptr + q_rows[:, None] + nope_off[None, :], nope_mask, EVEN_DIMS, True).to(
             tl.float32
         )
-        * scale
-    ).to(out_dtype)
-    dy2 = (
-        _load_opt_mask(
+        _store_opt_mask(
+            dq_tok_ptr + q_rows[:, None] + nope_off[None, :],
+            (dy_nope * scale).to(out_dtype),
+            nope_mask,
+            EVEN_DIMS,
+            False,
+        )
+
+    j_mask_2d = h_mask[:, None] & j_mask[None, :]
+    if is_unit_scale:
+        dy1_f = _load_opt_mask(
+            dq_out_tok_ptr + q_rows[:, None] + D_NOPE + j[None, :], j_mask_2d, EVEN_DIMS, True
+        ).to(tl.float32)
+        dy2_f = _load_opt_mask(
             dq_out_tok_ptr + q_rows[:, None] + D_NOPE + HALF_ROPE + j[None, :], j_mask_2d, EVEN_DIMS, True
         ).to(tl.float32)
-        * scale
-    ).to(out_dtype)
-    dy1_f, dy2_f = dy1.to(tl.float32), dy2.to(tl.float32)
+    else:
+        dy1 = (
+            _load_opt_mask(dq_out_tok_ptr + q_rows[:, None] + D_NOPE + j[None, :], j_mask_2d, EVEN_DIMS, True).to(
+                tl.float32
+            )
+            * scale
+        ).to(out_dtype)
+        dy2 = (
+            _load_opt_mask(
+                dq_out_tok_ptr + q_rows[:, None] + D_NOPE + HALF_ROPE + j[None, :], j_mask_2d, EVEN_DIMS, True
+            ).to(tl.float32)
+            * scale
+        ).to(out_dtype)
+        dy1_f, dy2_f = dy1.to(tl.float32), dy2.to(tl.float32)
     if INTERLEAVE:
         dq1 = (dy1_f * c[None, :] + dy2_f * s[None, :]).to(out_dtype)
         dq2 = (-dy1_f * s[None, :] + dy2_f * c[None, :]).to(out_dtype)
@@ -1030,66 +1065,73 @@ def _launch_mla_qkv_fwd(
         | k_out.data_ptr()
         | v_out.data_ptr()
     ) & 15
-    launch_triton_kernel(
+    gx = batch_size * seq_len * n_head_tiles
+    cache_key = (
         _mla_qkv_rope_scale_expand_fwd_kernel,
-        (seq_len, batch_size, n_head_tiles),
-        (
-            _mla_qkv_rope_scale_expand_fwd_kernel,
-            dev_idx,
-            q_c.dtype,
-            kv_b_c.dtype,
-            k_rot_t.dtype,
-            cos_t.dtype,
-            sin_t.dtype,
-            pos_t.dtype,
-            num_heads,
-            d_nope,
-            d_rope,
-            d_v,
-            interleave,
-            use_in_place_q,
-            use_zero_copy_v,
-        ),
         dev_idx,
-        align_or,
-        (
-            q_c,
-            kv_b_c,
-            k_rot_t,
-            cos_t,
-            sin_t,
-            pos_t,
-            q_out,
-            k_out,
-            v_out,
-            seq_len,
-            kr_b_s,
-            kr_s_s,
-            cos_b_s,
-            cos_s_s,
-            sin_b_s,
-            sin_s_s,
-            pos_b_s,
-            pos_s_s,
-            float(beta),
-            float(orig_max_pe),
-        ),
-        {
-            "NUM_HEADS": num_heads,
-            "D_NOPE": d_nope,
-            "D_ROPE": d_rope,
-            "D_V": d_v,
-            "INTERLEAVE": interleave,
-            "IN_PLACE_Q": use_in_place_q,
-            "ZERO_COPY_V": use_zero_copy_v,
-            "EVEN_DIMS": even_dims,
-            "HEAD_TILE": _KV_HEAD_TILE,
-            "BLOCK_NOPE": block_nope,
-            "BLOCK_ROPE_HALF": block_rope_half,
-            "BLOCK_V": block_v,
-            "num_warps": 4,
-        },
+        q_c.dtype,
+        kv_b_c.dtype,
+        k_rot_t.dtype,
+        cos_t.dtype,
+        sin_t.dtype,
+        pos_t.dtype,
+        num_heads,
+        d_nope,
+        d_rope,
+        d_v,
+        interleave,
+        use_in_place_q,
+        use_zero_copy_v,
     )
+    runtime_args = (
+        q_c,
+        kv_b_c,
+        k_rot_t,
+        cos_t,
+        sin_t,
+        pos_t,
+        q_out,
+        k_out,
+        v_out,
+        seq_len,
+        kr_b_s,
+        kr_s_s,
+        cos_b_s,
+        cos_s_s,
+        sin_b_s,
+        sin_s_s,
+        pos_b_s,
+        pos_s_s,
+        float(beta),
+        float(orig_max_pe),
+    )
+    if not try_direct_launch(
+        _mla_qkv_rope_scale_expand_fwd_kernel, gx, 1, 1, cache_key, dev_idx, align_or, runtime_args
+    ):
+        launch_triton_kernel(
+            _mla_qkv_rope_scale_expand_fwd_kernel,
+            (gx,),
+            cache_key,
+            dev_idx,
+            align_or,
+            runtime_args,
+            {
+                "NUM_HEADS": num_heads,
+                "D_NOPE": d_nope,
+                "D_ROPE": d_rope,
+                "D_V": d_v,
+                "INTERLEAVE": interleave,
+                "IN_PLACE_Q": use_in_place_q,
+                "ZERO_COPY_V": use_zero_copy_v,
+                "EVEN_DIMS": even_dims,
+                "HEAD_TILE": _KV_HEAD_TILE,
+                "N_HEAD_TILES": n_head_tiles,
+                "BLOCK_NOPE": block_nope,
+                "BLOCK_ROPE_HALF": block_rope_half,
+                "BLOCK_V": block_v,
+                "num_warps": 4,
+            },
+        )
     return (
         q_out,
         k_out,
@@ -1153,14 +1195,11 @@ class _MlaQkvRopeScaleExpand(torch.autograd.Function):
         cos_t, sin_t, pos_t = ctx.saved_tensors
         cos_b_s, cos_s_s, sin_b_s, sin_s_s, pos_b_s, pos_s_s = ctx.strides
         d_nope, d_rope, d_v, beta, orig_max_pe, interleave = ctx.dims
-        block_nope = max(16, triton.next_power_of_2(d_nope))
-        block_rope_half = max(16, triton.next_power_of_2(d_rope // 2))
         need_q = grad_q is not None and ctx.needs_input_grad[0]
         need_kv = (grad_k is not None or grad_v is not None) and (ctx.needs_input_grad[1] or ctx.needs_input_grad[2])
 
         if need_q and need_kv:
             batch_size, seq_len, num_heads, _ = grad_q.shape
-            n_tokens = batch_size * seq_len
             dy = grad_q if grad_q.is_contiguous() else grad_q.contiguous()
             dk = (
                 (grad_k if grad_k.is_contiguous() else grad_k.contiguous())
@@ -1174,7 +1213,7 @@ class _MlaQkvRopeScaleExpand(torch.autograd.Function):
             )
             dq = torch.empty_like(dy)
             dkv_b = dy.new_empty(batch_size, seq_len, num_heads, d_nope + d_v)
-            dk_rot_flat = dy.new_empty(n_tokens, d_rope)
+            dk_rot = dy.new_empty(ctx.k_rot_shape)
             block_nope, block_rope_half, block_v, even_dims, n_head_tiles, reduce_tile, even_reduce = (
                 _mla_qkv_launch_shape(num_heads, d_nope, d_rope, d_v)
             )
@@ -1188,69 +1227,75 @@ class _MlaQkvRopeScaleExpand(torch.autograd.Function):
                 | pos_t.data_ptr()
                 | dq.data_ptr()
                 | dkv_b.data_ptr()
-                | dk_rot_flat.data_ptr()
+                | dk_rot.data_ptr()
             ) & 15
-            launch_triton_kernel(
+            gx = batch_size * seq_len * (n_head_tiles + 1)
+            cache_key = (
                 _mla_qkv_rope_scale_expand_bwd_kernel,
-                (seq_len, batch_size, n_head_tiles + 1),
-                (
-                    _mla_qkv_rope_scale_expand_bwd_kernel,
-                    dev_idx,
-                    dy.dtype,
-                    dk.dtype,
-                    dv.dtype,
-                    cos_t.dtype,
-                    sin_t.dtype,
-                    pos_t.dtype,
-                    num_heads,
-                    d_nope,
-                    d_rope,
-                    d_v,
-                    interleave,
-                ),
                 dev_idx,
-                align_or,
-                (
-                    dy,
-                    dk,
-                    dv,
-                    cos_t,
-                    sin_t,
-                    pos_t,
-                    dq,
-                    dkv_b,
-                    dk_rot_flat,
-                    seq_len,
-                    cos_b_s,
-                    cos_s_s,
-                    sin_b_s,
-                    sin_s_s,
-                    pos_b_s,
-                    pos_s_s,
-                    beta,
-                    orig_max_pe,
-                ),
-                {
-                    "NUM_HEADS": num_heads,
-                    "D_NOPE": d_nope,
-                    "D_ROPE": d_rope,
-                    "D_V": d_v,
-                    "INTERLEAVE": interleave,
-                    "EVEN_DIMS": even_dims,
-                    "EVEN_REDUCE": even_reduce,
-                    "HEAD_TILE": _KV_HEAD_TILE,
-                    "N_HEAD_TILES": n_head_tiles,
-                    "REDUCE_TILE": reduce_tile,
-                    "BLOCK_NOPE": block_nope,
-                    "BLOCK_ROPE_HALF": block_rope_half,
-                    "BLOCK_V": block_v,
-                    "num_warps": 4,
-                },
+                dy.dtype,
+                dk.dtype,
+                dv.dtype,
+                cos_t.dtype,
+                sin_t.dtype,
+                pos_t.dtype,
+                num_heads,
+                d_nope,
+                d_rope,
+                d_v,
+                interleave,
             )
+            runtime_args = (
+                dy,
+                dk,
+                dv,
+                cos_t,
+                sin_t,
+                pos_t,
+                dq,
+                dkv_b,
+                dk_rot,
+                seq_len,
+                cos_b_s,
+                cos_s_s,
+                sin_b_s,
+                sin_s_s,
+                pos_b_s,
+                pos_s_s,
+                beta,
+                orig_max_pe,
+            )
+            if not try_direct_launch(
+                _mla_qkv_rope_scale_expand_bwd_kernel, gx, 1, 1, cache_key, dev_idx, align_or, runtime_args
+            ):
+                launch_triton_kernel(
+                    _mla_qkv_rope_scale_expand_bwd_kernel,
+                    (gx,),
+                    cache_key,
+                    dev_idx,
+                    align_or,
+                    runtime_args,
+                    {
+                        "NUM_HEADS": num_heads,
+                        "D_NOPE": d_nope,
+                        "D_ROPE": d_rope,
+                        "D_V": d_v,
+                        "INTERLEAVE": interleave,
+                        "EVEN_DIMS": even_dims,
+                        "EVEN_REDUCE": even_reduce,
+                        "HEAD_TILE": _KV_HEAD_TILE,
+                        "N_HEAD_TILES": n_head_tiles,
+                        "REDUCE_TILE": reduce_tile,
+                        "BLOCK_NOPE": block_nope,
+                        "BLOCK_ROPE_HALF": block_rope_half,
+                        "BLOCK_V": block_v,
+                        "num_warps": 4,
+                    },
+                )
             return (
                 dq,
                 dkv_b if ctx.needs_input_grad[1] else None,
-                dk_rot_flat.view(ctx.k_rot_shape) if ctx.needs_input_grad[2] else None,
+                dk_rot if ctx.needs_input_grad[2] else None,
                 None,
                 None,
                 None,
@@ -1263,6 +1308,9 @@ class _MlaQkvRopeScaleExpand(torch.autograd.Function):
                 None,
                 None,
             )
+
+        block_nope = max(16, triton.next_power_of_2(d_nope))
+        block_rope_half = max(16, triton.next_power_of_2(d_rope // 2))
 
         dq = None
         if need_q:
