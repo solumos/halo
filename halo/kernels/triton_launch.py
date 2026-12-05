@@ -32,7 +32,6 @@ class _CompiledEntry(NamedTuple):
     c_run: Callable[..., Any]
     function: Any
     packed_metadata: Any
-    keep_indices: tuple[int, ...] | None
 
 
 _kernel_meta_cache: dict[int, _KernelMeta] = {}
@@ -135,30 +134,19 @@ def _build_cache_key(
     return tuple(specs)
 
 
-def _extract_entry(compiled: Any, pos_names: tuple[str, ...]) -> _CompiledEntry | None:
+def _extract_entry(compiled: Any) -> _CompiledEntry | None:
     if compiled is None:
         return None
     try:
         c_run = compiled.run
         fn = compiled.function
         packed_meta = compiled.packed_metadata
-        src = getattr(compiled, "src", None)
-        sig = getattr(src, "signature", None)
         tmaps = getattr(getattr(compiled, "metadata", None), "tensormaps_info", None)
     except Exception:
         return None
-    if not callable(c_run) or fn is None or packed_meta is None or not isinstance(sig, dict) or tmaps:
+    if not callable(c_run) or fn is None or packed_meta is None or tmaps:
         return None
-    if not pos_names:
-        kept: tuple[int, ...] = ()
-    elif any(name in sig for name in pos_names):
-        kept = tuple(i for i, name in enumerate(pos_names) if name in sig and sig[name] != "constexpr")
-    elif any(i in sig for i in range(len(pos_names))):
-        kept = tuple(i for i in range(len(pos_names)) if i in sig and sig[i] != "constexpr")
-    else:
-        return None
-    keep_indices = None if len(kept) == len(pos_names) else kept
-    return _CompiledEntry(c_run=c_run, function=fn, packed_metadata=packed_meta, keep_indices=keep_indices)
+    return _CompiledEntry(c_run=c_run, function=fn, packed_metadata=packed_meta)
 
 
 def _fallback_launch(
@@ -225,25 +213,11 @@ def launch_triton_kernel(
         g2 = grid[2] if len(grid) > 2 else 1
         stream = _get_current_raw_stream(device_idx)
         _direct_launch_stats["hits"] += 1
-        if entry.keep_indices is None:
-            entry.c_run(g0, g1, g2, stream, entry.function, entry.packed_metadata, None, None, None, *args)
-        else:
-            entry.c_run(
-                g0,
-                g1,
-                g2,
-                stream,
-                entry.function,
-                entry.packed_metadata,
-                None,
-                None,
-                None,
-                *(args[i] for i in entry.keep_indices),
-            )
+        entry.c_run(g0, g1, g2, stream, entry.function, entry.packed_metadata, None, None, None, *args)
         return None
 
     _direct_launch_stats["misses"] += 1
     compiled = _fallback_launch(kernel, grid, args, constexprs, num_warps, num_stages, maxnreg, num_ctas)
     if key not in _direct_cache and len(_direct_cache) < _MAX_CACHE_ENTRIES:
-        _direct_cache[key] = _extract_entry(compiled, meta.pos_names)
+        _direct_cache[key] = _extract_entry(compiled)
     return compiled

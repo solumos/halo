@@ -83,14 +83,14 @@ def test_direct_launch_hits_cache_and_filters_none_constexpr(monkeypatch):
     assert len(kernel.jit_calls) == 1
     assert len(kernel.c_run_calls) == 0
 
-    # Second call with same specialization & different n_rows: cache hit -> c_run with None filtered out.
+    # Second call with same specialization & different n_rows: cache hit -> c_run passes all non-constexpr args verbatim.
     triton_launch.launch_triton_kernel(kernel, (16, 3), (x, None, 256), constexprs=(("BLOCK", 64),), num_warps=4)
     assert len(kernel.jit_calls) == 1
     assert len(kernel.c_run_calls) == 1
     g0, g1, g2, stream, fn, packed, lmeta, enter_h, exit_h, *rargs = kernel.c_run_calls[0]
     assert (g0, g1, g2, stream, fn, packed) == (16, 3, 1, 0x1000, "cu_fn_1", "meta_1")
     assert (lmeta, enter_h, exit_h) == (None, None, None)
-    assert rargs == [x, 256]
+    assert rargs == [x, None, 256]
 
     stats = triton_launch.get_direct_launch_stats()
     assert stats["misses"] == 1 and stats["hits"] == 1
