@@ -66,6 +66,9 @@ from halo.model_loading.tokenizer_backend import GigatokenTokenizerProxy
 _RENDER_BATCH_SIZE = 256
 # Below this row count, in-process rendering avoids process-fork overhead.
 _MIN_FORK_ROWS = 512
+# Subprocess workers import Python+PyArrow+Jinja2 (~120 ms each), so only fan out on larger corpora.
+_MIN_SUBPROCESS_ROWS = 8192
+_SUBPROCESS_ROWS_PER_WORKER = 2048
 _WORKER_POLL_SECONDS = 0.5
 _FLAG_LAST_ASSISTANT = 1
 _FLAG_LAST_TOOL_CALL = 2
@@ -256,9 +259,10 @@ def _render_all_rows(
     )
 
     if not _can_fork_render(num_workers, total_rows, tokenizer):
+        sub_workers = min(num_proc, max(1, total_rows // _SUBPROCESS_ROWS_PER_WORKER))
         if (
-            num_workers > 1
-            and total_rows >= _MIN_FORK_ROWS
+            sub_workers > 1
+            and total_rows >= _MIN_SUBPROCESS_ROWS
             and use_batched
             and first_prepped is not None
             and first_batched_render is not None
@@ -285,7 +289,7 @@ def _render_all_rows(
                         "strip_bos_token": strip_bos_token,
                         "wire_form_ok": supports_wire_form_arguments(tokenizer, with_tools=False),
                     },
-                    num_workers=num_workers,
+                    num_workers=sub_workers,
                     scratch_dir=get_scratch_cache_dir(),
                 )
                 text_chunks = [c for tbl in worker_tables for c in tbl.column("text").chunks]

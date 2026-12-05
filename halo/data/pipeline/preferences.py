@@ -85,6 +85,8 @@ _DEFAULT_COORDINATED_FILTER = coordinated_filter
 _DEFAULT_COORDINATED_MAP = coordinated_map
 _PREF_RENDER_BATCH_SIZE = 256
 _PREF_MIN_FORK_ROWS = 512
+_PREF_MIN_SUBPROCESS_ROWS = 6000
+_PREF_SUBPROCESS_ROWS_PER_WORKER = 2000
 _PREF_TOKENIZE_SLICE_ROWS = 8192
 _PREF_WORKER_POLL_SECONDS = 0.5
 _PREF_IDS_TYPE = pa.list_(pa.int32())
@@ -630,9 +632,10 @@ def _render_pref_columns(
     )
 
     if not _can_fork_pref_render(num_workers, total_rows, tokenizer):
+        sub_workers = min(num_proc, max(1, total_rows // _PREF_SUBPROCESS_ROWS_PER_WORKER))
         if (
-            num_workers > 1
-            and total_rows >= _PREF_MIN_FORK_ROWS
+            sub_workers > 1
+            and total_rows >= _PREF_MIN_SUBPROCESS_ROWS
             and use_batched
             and probe_convs is not None
             and probe_renders is not None
@@ -655,7 +658,7 @@ def _render_pref_columns(
                         "needed_columns": needed_columns,
                         "wire_form_ok": supports_wire_form_arguments(tokenizer, with_tools=False),
                     },
-                    num_workers=num_workers,
+                    num_workers=sub_workers,
                     scratch_dir=get_scratch_cache_dir(),
                 )
                 p_chunks = [c for tbl in worker_tables for c in tbl.column("p").chunks]

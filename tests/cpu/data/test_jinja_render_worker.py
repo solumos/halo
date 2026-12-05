@@ -98,8 +98,8 @@ def test_jinja_subprocess_chat_render_matches_in_process_and_runs_under_threads(
         return real_run(*args, **kwargs)
 
     monkeypatch.setattr(chat_mod, "run_jinja_render_subprocesses", _spy)
-    monkeypatch.setattr(chat_mod, "_MIN_FORK_ROWS", 16)
-    monkeypatch.setattr(chat_mod, "_RENDER_BATCH_SIZE", 64)
+    monkeypatch.setattr(chat_mod, "_MIN_SUBPROCESS_ROWS", 16)
+    monkeypatch.setattr(chat_mod, "_SUBPROCESS_ROWS_PER_WORKER", 64)
 
     stop = threading.Event()
     bg = threading.Thread(target=stop.wait, daemon=True)
@@ -140,8 +140,8 @@ def test_jinja_subprocess_pref_render_matches_in_process_and_surfaces_value_erro
         return real_run(*args, **kwargs)
 
     monkeypatch.setattr(pref_mod, "run_jinja_render_subprocesses", _spy)
-    monkeypatch.setattr(pref_mod, "_PREF_MIN_FORK_ROWS", 16)
-    monkeypatch.setattr(pref_mod, "_PREF_RENDER_BATCH_SIZE", 64)
+    monkeypatch.setattr(pref_mod, "_PREF_MIN_SUBPROCESS_ROWS", 16)
+    monkeypatch.setattr(pref_mod, "_PREF_SUBPROCESS_ROWS_PER_WORKER", 64)
 
     stop = threading.Event()
     bg = threading.Thread(target=stop.wait, daemon=True)
@@ -181,10 +181,10 @@ def test_jinja_subprocess_pref_render_matches_in_process_and_surfaces_value_erro
             ],
         }
     )
-    monkeypatch.setattr(chat_mod, "_MIN_FORK_ROWS", 16)
-    monkeypatch.setattr(chat_mod, "_RENDER_BATCH_SIZE", 16)
-    monkeypatch.setattr(pref_mod, "_PREF_MIN_FORK_ROWS", 16)
-    monkeypatch.setattr(pref_mod, "_PREF_RENDER_BATCH_SIZE", 16)
+    monkeypatch.setattr(chat_mod, "_MIN_SUBPROCESS_ROWS", 16)
+    monkeypatch.setattr(chat_mod, "_SUBPROCESS_ROWS_PER_WORKER", 16)
+    monkeypatch.setattr(pref_mod, "_PREF_MIN_SUBPROCESS_ROWS", 16)
+    monkeypatch.setattr(pref_mod, "_PREF_SUBPROCESS_ROWS_PER_WORKER", 16)
     stop2 = threading.Event()
     bg2 = threading.Thread(target=stop2.wait, daemon=True)
     bg2.start()
@@ -249,8 +249,8 @@ def test_jinja_subprocess_pref_handles_string_prompt_padded_keys_and_skywork_row
             ],
         }
     )
-    monkeypatch.setattr(pref_mod, "_PREF_MIN_FORK_ROWS", 16)
-    monkeypatch.setattr(pref_mod, "_PREF_RENDER_BATCH_SIZE", 32)
+    monkeypatch.setattr(pref_mod, "_PREF_MIN_SUBPROCESS_ROWS", 16)
+    monkeypatch.setattr(pref_mod, "_PREF_SUBPROCESS_ROWS_PER_WORKER", 32)
 
     for ds in (str_prompt_ds, skywork_ds):
         ref_p, ref_fc, ref_fr = pref_mod._render_pref_columns(
