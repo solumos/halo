@@ -13,8 +13,8 @@ from halo.kernels.lowp.quantization import E8M0_BIAS, E8M0_NAN
 FUSED_DEQUANT_BLOCK = 256
 # Contiguous elements per CTA along each flattened expert bank: keeps NVFP4/MXFP8 scale loads 128B-coalesced with zero
 # 32B sector waste and cuts CTA count 2x-8x vs 2D tiles.
-_DEQUANT_BLOCK_ELEMS = 8192
-_DEQUANT_NUM_WARPS = 8
+_DEQUANT_BLOCK_ELEMS = 2048
+_DEQUANT_NUM_WARPS = 4
 # IEEE fp32 2^126: multiplying the raw shifted e2m1 nibble (subnormal 2^-127 for code 1) via subnormal-preserving
 # mul_rn decodes all 16 codes bit-identically, including -0.0 and +-0.5.
 _E2M1_EXP_SCALE = tl.constexpr(float(1 << 126))

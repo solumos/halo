@@ -70,6 +70,29 @@ _TINY_PROJ_MAX_OUT = 128
 _CROSSING_TAPS_ATTR = "_inkling2_crossing_taps"
 _RESTARTS_ATTR = "_inkling2_restarts"
 
+_zero_scalars: dict[tuple[str, int, torch.dtype], torch.Tensor] = {}
+
+
+def _scaled_mm(mat1: torch.Tensor, mat2: torch.Tensor, scaling: float) -> torch.Tensor:
+    """Compute ``scaling * (mat1 @ mat2)``, folding non-unit ``scaling`` into the cuBLAS epilogue."""
+    if scaling == 1.0:
+        return torch.mm(mat1, mat2)
+    device = mat1.device
+    if device.type == "cuda" and torch.cuda.is_current_stream_capturing():
+        zero = torch.zeros((), device=device, dtype=mat1.dtype)
+    else:
+        dev = (
+            -1
+            if device.type != "cuda"
+            else (device.index if device.index is not None else torch.cuda.current_device())
+        )
+        key = (device.type, dev, mat1.dtype)
+        zero = _zero_scalars.get(key)
+        if zero is None:
+            zero = torch.zeros((), device=device, dtype=mat1.dtype)
+            _zero_scalars[key] = zero
+    return torch.addmm(zero, mat1, mat2, beta=0.0, alpha=scaling)
+
 
 def _router_forward(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """The upstream router matmuls fp32 hidden states against a weight transformers pins to fp32; the toolkit trains
@@ -237,15 +260,12 @@ class _FusedFrozenBaseLoraLinear(torch.autograd.Function):
             dy_2d = dy_2d.contiguous()
         grad_b = None
         if need_b:
-            grad_b = torch.mm(dy_2d.t(), h)
-            if scaling != 1.0:
-                grad_b.mul_(scaling)
+            grad_b = _scaled_mm(dy_2d.t(), h, scaling)
             if grad_b.dtype != b_dtype:
                 grad_b = grad_b.to(b_dtype)
         dh = None
         if need_a or need_x:
-            dh = torch.mm(dy_2d, b)
-            dh.mul_(scaling)
+            dh = _scaled_mm(dy_2d, b, scaling)
         grad_a = None
         if need_a:
             grad_a = torch.mm(dh.t(), x_2d)
@@ -556,15 +576,12 @@ class _FusedSharedInputProjections(torch.autograd.Function):
             if rank > 0:
                 pos = lora_pos[idx]
                 if need_b:
-                    gb = torch.mm(dy.t(), h_slices[pos])
-                    if scaling != 1.0:
-                        gb.mul_(scaling)
+                    gb = _scaled_mm(dy.t(), h_slices[pos], scaling)
                     if gb.dtype != b_dtype:
                         gb = gb.to(b_dtype)
                     grad_tensors[off + 2] = gb
                 if need_a or need_x:
-                    dh = torch.mm(dy, lora_bs[pos])
-                    dh.mul_(scaling)
+                    dh = _scaled_mm(dy, lora_bs[pos], scaling)
                     active_dh.append(dh)
                     if need_x:
                         active_a.append(lora_as[pos])
@@ -875,7 +892,7 @@ def _apply_post_conv_residual(
 
 def _maybe_prefetch_mlp_frozen_bank(mlp: nn.Module, dtype: torch.dtype, n_tokens: int) -> bool:
     """Overlap frozen ``gate_up_proj`` dequantization on a side stream with ``post_attention_layernorm`` + router +
-    DeepEP dispatch + permute, and chain ``down_proj`` ahead of ``gate_up_proj``'s grouped GEMM."""
+    DeepEP dispatch + permute."""
     if (
         not getattr(mlp, "has_frozen_banks", False)
         or not getattr(mlp, "_use_grouped_mm", False)
@@ -886,7 +903,6 @@ def _maybe_prefetch_mlp_frozen_bank(mlp: nn.Module, dtype: torch.dtype, n_tokens
         mlp.build_frozen_bank("gate_up_proj"),
         dtype,
         n_tokens=n_tokens,
-        next_bank=mlp.build_frozen_bank("down_proj"),
     )
 
 
