@@ -162,7 +162,7 @@ def _residual_add_llama_rms_norm_fwd_kernel(
     rstd = tl.math.rsqrt(tl.sum(x * x, axis=0) / hidden + eps)
     if SAVE_RSTD:
         tl.store(rstd_ptr + row, rstd)
-    if EVEN_H:
+    if EVEN_H:  # noqa: SIM108
         w = tl.load(w_ptr + cols).to(tl.float32)
     else:
         w = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)

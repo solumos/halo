@@ -614,7 +614,7 @@ def _softcap_scale_ce_kernel(
             else:
                 tl.store(row_ptr + cols, dx.to(x_dtype), mask=mask, eviction_policy="evict_first")
         p_y = tl.exp2(tl.fma(x_y_eff, _LOG2E, -lse2))
-        if HAS_SOFTCAP:
+        if HAS_SOFTCAP:  # noqa: SIM108
             dx_y = (p_y - 1.0) * (1.0 - t_y * t_y)
         else:
             dx_y = p_y - 1.0
