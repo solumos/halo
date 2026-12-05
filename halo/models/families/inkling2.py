@@ -1104,6 +1104,7 @@ def _apply_head_norm_transposed(
                     norm.log_scale.log_scaling_alpha,
                     norm.log_scale.log_scaling_n_floor,
                     transpose_out=True,
+                    position_is_arange=bool(getattr(position_ids, POSITION_IS_ARANGE_ATTR, False)),
                 )
         elif norm_t in _SCALED_L2_CLIP_TYPES or (
             getattr(norm, "log_scale", None) is None
@@ -3346,6 +3347,7 @@ def _log_scaled_l2_clip_forward(upstream):
                 position_ids,
                 self.log_scale.log_scaling_alpha,
                 self.log_scale.log_scaling_n_floor,
+                position_is_arange=bool(getattr(position_ids, POSITION_IS_ARANGE_ATTR, False)),
             )
         return upstream(self, hidden_states, position_ids)
 

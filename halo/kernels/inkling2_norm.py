@@ -13,6 +13,7 @@ from halo.kernels.triton_launch import launch_triton_kernel, try_direct_launch
 
 _SUPPORTED_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 _MAX_HEAD_DIM = 1024
+_MULTIHEAD_BLOCK_R = 32
 # A kernel reads a module-level value only as a constexpr.
 _L2_CLIP_EPS = tl.constexpr(1e-6)
 _LN2 = tl.constexpr(0.6931471805599453)
@@ -24,6 +25,14 @@ def _block_rows(block_d: int) -> int:
     if block_d <= 128:
         return 32
     return 16
+
+
+def _resolve_l2_clip_multihead_block_h(dim: int, num_heads: int, elem_size: int) -> int:
+    """Return ``BLOCK_H > 1`` when packing narrow heads coalesces ``[B, L, H, D]`` rows to >=256B."""
+    if dim * elem_size >= 128 or dim not in (16, 32):
+        return 1
+    block_h = 128 // dim
+    return block_h if (num_heads >= block_h and num_heads % block_h == 0) else 1
 
 
 @triton.jit(do_not_specialize=["n_rows"])
@@ -118,6 +127,7 @@ def _l2_clip_fwd_kernel(
     EVICT_STREAMING: tl.constexpr,
     BLOCK_R: tl.constexpr,
     BLOCK_D: tl.constexpr,
+    HAS_ARANGE_POS: tl.constexpr = False,
 ):
     """Fused ``(scale *) -> L2Clip -> (log_scale *)`` over ``[B, L, H, D]``, optionally emitting ``[B, H, L, D]``."""
     # Vary head fastest (blockIdx.x) so all heads of the same token tile share hot L2 cache lines on [B, L, H, D].
@@ -170,7 +180,9 @@ def _l2_clip_fwd_kernel(
     if HAS_LOG_SCALE:
         # Match upstream's bf16 cast between l2_clip and log_scale in registers.
         y = y.to(out_ptr.dtype.element_ty).to(tl.float32)
-        if full_tile:
+        if HAS_ARANGE_POS:
+            pos = t.to(tl.float32)
+        elif full_tile:
             pos = tl.load(pos_ptr + b * pos_batch_stride + t * pos_seq_stride).to(tl.float32)
         else:
             pos = tl.load(pos_ptr + b * pos_batch_stride + t * pos_seq_stride, mask=tok_mask, other=0).to(tl.float32)
@@ -231,6 +243,7 @@ def _l2_clip_bwd_kernel(
     EVICT_STREAMING: tl.constexpr,
     BLOCK_R: tl.constexpr,
     BLOCK_D: tl.constexpr,
+    HAS_ARANGE_POS: tl.constexpr = False,
 ):
     head = tl.program_id(0).to(tl.int64)
     tok_block = tl.program_id(1).to(tl.int64)
@@ -267,7 +280,9 @@ def _l2_clip_bwd_kernel(
             dy = tl.load(dy_ptr + dy_row[:, None] * dim + cols[None, :], mask=mask, other=0.0).to(tl.float32)
 
     if HAS_LOG_SCALE:
-        if full_tile:
+        if HAS_ARANGE_POS:
+            pos = t.to(tl.float32)
+        elif full_tile:
             pos = tl.load(pos_ptr + b * pos_batch_stride + t * pos_seq_stride).to(tl.float32)
         else:
             pos = tl.load(pos_ptr + b * pos_batch_stride + t * pos_seq_stride, mask=tok_mask, other=0).to(tl.float32)
@@ -381,6 +396,289 @@ def _l2_clip_bwd_kernel(
             tl.store(ds_part_ptr + (tok_block * num_heads + head) * dim + cols, ds, mask=col_mask)
 
 
+@triton.jit(do_not_specialize=["seq_len", "num_heads", "pos_batch_stride", "pos_seq_stride"])
+def _l2_clip_multihead_fwd_kernel(
+    x_ptr,
+    scale_ptr,
+    pos_ptr,
+    out_ptr,
+    norm_ptr,
+    seq_len,
+    num_heads,
+    pos_batch_stride,
+    pos_seq_stride,
+    threshold,
+    alpha,
+    n_floor,
+    HAS_SCALE: tl.constexpr,
+    HAS_LOG_SCALE: tl.constexpr,
+    HAS_ARANGE_POS: tl.constexpr,
+    TRANSPOSE_OUT: tl.constexpr,
+    SAVE_NORM: tl.constexpr,
+    BLOCK_R: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+    DIM: tl.constexpr,
+):
+    """Multi-head coalesced ``(scale *) -> L2Clip -> (log_scale *)`` packing ``BLOCK_H`` narrow heads (256B rows)."""
+    BLOCK_HD: tl.constexpr = BLOCK_H * DIM
+    BLOCK_RD: tl.constexpr = BLOCK_R * DIM
+    h0 = tl.program_id(0).to(tl.int64) * BLOCK_H
+    t0 = tl.program_id(1).to(tl.int64) * BLOCK_R
+    b = tl.program_id(2).to(tl.int64)
+
+    t = t0 + tl.arange(0, BLOCK_R)
+    hd_off = tl.arange(0, BLOCK_HD)
+    h_off = h0 + tl.arange(0, BLOCK_H)
+    full_tile = t0 + BLOCK_R <= seq_len
+    t_mask = t < seq_len
+    tok_off = b * seq_len + t
+    row_stride = num_heads * tl.full([], DIM, tl.int64)
+
+    if full_tile:
+        x = tl.load(
+            x_ptr + tok_off[:, None] * row_stride + (h0 * DIM + hd_off[None, :]), eviction_policy="evict_first"
+        ).to(tl.float32)
+    else:
+        x = tl.load(
+            x_ptr + tok_off[:, None] * row_stride + (h0 * DIM + hd_off[None, :]),
+            mask=t_mask[:, None],
+            other=0.0,
+            eviction_policy="evict_first",
+        ).to(tl.float32)
+
+    if HAS_SCALE:
+        s = tl.load(scale_ptr + h0 * DIM + hd_off).to(tl.float32)
+        u = x * s[None, :]
+    else:
+        u = x
+
+    u3 = tl.reshape(u, (BLOCK_R, BLOCK_H, DIM))
+    norm = tl.sqrt(tl.sum(u3 * u3, axis=2))
+    if SAVE_NORM:
+        norm_t = tl.trans(norm)
+        norm_ptrs = norm_ptr + (b * num_heads + h_off[:, None]) * seq_len + t[None, :]
+        if full_tile:
+            tl.store(norm_ptrs, norm_t, eviction_policy="evict_first")
+        else:
+            tl.store(norm_ptrs, norm_t, mask=t_mask[None, :], eviction_policy="evict_first")
+
+    clip = tl.minimum(threshold / (norm + _L2_CLIP_EPS), 1.0)
+    y3 = u3 * clip[:, :, None]
+    if HAS_LOG_SCALE:
+        y3 = y3.to(out_ptr.dtype.element_ty).to(tl.float32)
+        if HAS_ARANGE_POS:
+            pos = t.to(tl.float32)
+        elif full_tile:
+            pos = tl.load(pos_ptr + b * pos_batch_stride + t * pos_seq_stride).to(tl.float32)
+        else:
+            pos = tl.load(pos_ptr + b * pos_batch_stride + t * pos_seq_stride, mask=t_mask, other=0).to(tl.float32)
+        inv_n_floor = 1.0 / n_floor
+        tau = 1.0 + (alpha * _LN2) * tl.log2(tl.maximum((pos + 1.0) * inv_n_floor, 1.0))
+        y3 = y3 * tau[:, None, None]
+
+    y_cast = y3.to(out_ptr.dtype.element_ty)
+    if TRANSPOSE_OUT:
+        y_flat = tl.reshape(tl.permute(y_cast, (1, 0, 2)), (BLOCK_H, BLOCK_RD))
+        rd_off = tl.arange(0, BLOCK_RD)
+        out_ptrs = out_ptr + ((b * num_heads + h_off[:, None]) * seq_len + t0) * DIM + rd_off[None, :]
+        if full_tile:
+            tl.store(out_ptrs, y_flat, eviction_policy="evict_first")
+        else:
+            rem_elems = (seq_len - t0) * DIM
+            tl.store(out_ptrs, y_flat, mask=(rd_off < rem_elems)[None, :], eviction_policy="evict_first")
+    else:
+        y_flat = tl.reshape(y_cast, (BLOCK_R, BLOCK_HD))
+        out_ptrs = out_ptr + tok_off[:, None] * row_stride + (h0 * DIM + hd_off[None, :])
+        if full_tile:
+            tl.store(out_ptrs, y_flat, eviction_policy="evict_first")
+        else:
+            tl.store(out_ptrs, y_flat, mask=t_mask[:, None], eviction_policy="evict_first")
+
+
+@triton.jit(do_not_specialize=["seq_len", "num_heads", "pos_batch_stride", "pos_seq_stride"])
+def _l2_clip_multihead_bwd_kernel(
+    x_or_out_ptr,
+    norm_ptr,
+    scale_ptr,
+    pos_ptr,
+    dy_ptr,
+    dx_ptr,
+    ds_part_ptr,
+    seq_len,
+    num_heads,
+    pos_batch_stride,
+    pos_seq_stride,
+    threshold,
+    alpha,
+    n_floor,
+    HAS_SCALE: tl.constexpr,
+    HAS_LOG_SCALE: tl.constexpr,
+    HAS_ARANGE_POS: tl.constexpr,
+    TRANSPOSE_OUT: tl.constexpr,
+    FROM_OUT: tl.constexpr,
+    WRITE_X: tl.constexpr,
+    WRITE_SCALE: tl.constexpr,
+    BLOCK_R: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+    DIM: tl.constexpr,
+):
+    """Multi-head coalesced backward packing ``BLOCK_H`` narrow heads (256B ``dx`` stores, 1024B ``dy``/``y`` loads)."""
+    BLOCK_HD: tl.constexpr = BLOCK_H * DIM
+    BLOCK_RD: tl.constexpr = BLOCK_R * DIM
+    h0 = tl.program_id(0).to(tl.int64) * BLOCK_H
+    t_block = tl.program_id(1).to(tl.int64)
+    t0 = t_block * BLOCK_R
+    b = tl.program_id(2).to(tl.int64)
+
+    t = t0 + tl.arange(0, BLOCK_R)
+    hd_off = tl.arange(0, BLOCK_HD)
+    h_off = h0 + tl.arange(0, BLOCK_H)
+    full_tile = t0 + BLOCK_R <= seq_len
+    t_mask = t < seq_len
+    tok_off = b * seq_len + t
+    row_stride = num_heads * tl.full([], DIM, tl.int64)
+
+    if HAS_LOG_SCALE:
+        if HAS_ARANGE_POS:
+            pos = t.to(tl.float32)
+        elif full_tile:
+            pos = tl.load(pos_ptr + b * pos_batch_stride + t * pos_seq_stride).to(tl.float32)
+        else:
+            pos = tl.load(pos_ptr + b * pos_batch_stride + t * pos_seq_stride, mask=t_mask, other=0).to(tl.float32)
+        inv_n_floor = 1.0 / n_floor
+        tau = 1.0 + (alpha * _LN2) * tl.log2(tl.maximum((pos + 1.0) * inv_n_floor, 1.0))
+
+    if HAS_SCALE:
+        s = tl.load(scale_ptr + h0 * DIM + hd_off).to(tl.float32)
+
+    if FROM_OUT and TRANSPOSE_OUT:
+        # Hot LoRA path: compute entirely in [BLOCK_H, BLOCK_R, DIM], then 1 SMEM transpose for coalesced 256B dx store.
+        rd_off = tl.arange(0, BLOCK_RD)
+        hr_ptrs = ((b * num_heads + h_off[:, None]) * seq_len + t0) * DIM + rd_off[None, :]
+        norm_ptrs = norm_ptr + (b * num_heads + h_off[:, None]) * seq_len + t[None, :]
+        if full_tile:
+            dy_hr = tl.load(dy_ptr + hr_ptrs, eviction_policy="evict_first").to(tl.float32)
+            y_hr = tl.load(x_or_out_ptr + hr_ptrs, eviction_policy="evict_first").to(tl.float32)
+            norm = tl.load(norm_ptrs, eviction_policy="evict_first")
+        else:
+            rd_mask = (rd_off < (seq_len - t0) * DIM)[None, :]
+            dy_hr = tl.load(dy_ptr + hr_ptrs, mask=rd_mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+            y_hr = tl.load(x_or_out_ptr + hr_ptrs, mask=rd_mask, other=0.0, eviction_policy="evict_first").to(
+                tl.float32
+            )
+            norm = tl.load(norm_ptrs, mask=t_mask[None, :], other=0.0, eviction_policy="evict_first")
+        dy3 = tl.reshape(dy_hr, (BLOCK_H, BLOCK_R, DIM))
+        y3 = tl.reshape(y_hr, (BLOCK_H, BLOCK_R, DIM))
+        denom = norm + _L2_CLIP_EPS
+        raw_c = threshold / denom
+        clipped = raw_c < 1.0
+        c = tl.where(clipped, raw_c, 1.0)
+        dot = tl.sum(dy3 * y3, axis=2)
+        safe_norm = tl.maximum(norm, 1e-12)
+        inv_threshold = 1.0 / threshold
+        if HAS_LOG_SCALE:
+            tau2 = tau[None, :]
+            proj = tl.where(clipped, (dot * inv_threshold) / (safe_norm * tau2), 0.0)
+            du3 = dy3 * (tau2 * c)[:, :, None] - y3 * proj[:, :, None]
+        else:
+            proj = tl.where(clipped, (dot * inv_threshold) / safe_norm, 0.0)
+            du3 = dy3 * c[:, :, None] - y3 * proj[:, :, None]
+        if WRITE_X:
+            dx3 = du3 * tl.reshape(s, (BLOCK_H, DIM))[:, None, :] if HAS_SCALE else du3
+            dx_flat = tl.reshape(tl.permute(dx3.to(dx_ptr.dtype.element_ty), (1, 0, 2)), (BLOCK_R, BLOCK_HD))
+            dx_ptrs = dx_ptr + tok_off[:, None] * row_stride + (h0 * DIM + hd_off[None, :])
+            if full_tile:
+                tl.store(dx_ptrs, dx_flat, eviction_policy="evict_first")
+            else:
+                tl.store(dx_ptrs, dx_flat, mask=t_mask[:, None], eviction_policy="evict_first")
+        return
+
+    if TRANSPOSE_OUT:
+        rd_off = tl.arange(0, BLOCK_RD)
+        hr_ptrs = ((b * num_heads + h_off[:, None]) * seq_len + t0) * DIM + rd_off[None, :]
+        if full_tile:
+            dy_hr = tl.load(dy_ptr + hr_ptrs, eviction_policy="evict_first")
+        else:
+            rd_mask = (rd_off < (seq_len - t0) * DIM)[None, :]
+            dy_hr = tl.load(dy_ptr + hr_ptrs, mask=rd_mask, other=0.0, eviction_policy="evict_first")
+        dy3 = tl.permute(tl.reshape(dy_hr, (BLOCK_H, BLOCK_R, DIM)), (1, 0, 2)).to(tl.float32)
+    else:
+        row_ptrs = tok_off[:, None] * row_stride + (h0 * DIM + hd_off[None, :])
+        if full_tile:
+            dy_rh = tl.load(dy_ptr + row_ptrs, eviction_policy="evict_first").to(tl.float32)
+        else:
+            dy_rh = tl.load(dy_ptr + row_ptrs, mask=t_mask[:, None], other=0.0, eviction_policy="evict_first").to(
+                tl.float32
+            )
+        dy3 = tl.reshape(dy_rh, (BLOCK_R, BLOCK_H, DIM))
+
+    if FROM_OUT:
+        row_ptrs = tok_off[:, None] * row_stride + (h0 * DIM + hd_off[None, :])
+        norm_ptrs = norm_ptr + (b * num_heads + h_off[:, None]) * seq_len + t[None, :]
+        if full_tile:
+            y_rh = tl.load(x_or_out_ptr + row_ptrs, eviction_policy="evict_first").to(tl.float32)
+            norm = tl.trans(tl.load(norm_ptrs, eviction_policy="evict_first"))
+        else:
+            y_rh = tl.load(x_or_out_ptr + row_ptrs, mask=t_mask[:, None], other=0.0, eviction_policy="evict_first").to(
+                tl.float32
+            )
+            norm = tl.trans(tl.load(norm_ptrs, mask=t_mask[None, :], other=0.0, eviction_policy="evict_first"))
+        y3 = tl.reshape(y_rh, (BLOCK_R, BLOCK_H, DIM))
+        denom = norm + _L2_CLIP_EPS
+        raw_c = threshold / denom
+        clipped = raw_c < 1.0
+        c = tl.where(clipped, raw_c, 1.0)
+        dot = tl.sum(dy3 * y3, axis=2)
+        safe_norm = tl.maximum(norm, 1e-12)
+        inv_threshold = 1.0 / threshold
+        if HAS_LOG_SCALE:
+            tau2 = tau[:, None]
+            proj = tl.where(clipped, (dot * inv_threshold) / (safe_norm * tau2), 0.0)
+            du3 = dy3 * (tau2 * c)[:, :, None] - y3 * proj[:, :, None]
+        else:
+            proj = tl.where(clipped, (dot * inv_threshold) / safe_norm, 0.0)
+            du3 = dy3 * c[:, :, None] - y3 * proj[:, :, None]
+    else:
+        row_ptrs = tok_off[:, None] * row_stride + (h0 * DIM + hd_off[None, :])
+        if full_tile:
+            x_rh = tl.load(x_or_out_ptr + row_ptrs, eviction_policy="evict_first").to(tl.float32)
+        else:
+            x_rh = tl.load(x_or_out_ptr + row_ptrs, mask=t_mask[:, None], other=0.0, eviction_policy="evict_first").to(
+                tl.float32
+            )
+        x3 = tl.reshape(x_rh, (BLOCK_R, BLOCK_H, DIM))
+        u3 = x3 * tl.reshape(s, (BLOCK_H, DIM))[None, :, :] if HAS_SCALE else x3
+        norm = tl.sqrt(tl.sum(u3 * u3, axis=2))
+        denom = norm + _L2_CLIP_EPS
+        raw_c = threshold / denom
+        clipped = raw_c < 1.0
+        c = tl.where(clipped, raw_c, 1.0)
+        dot = tl.sum(dy3 * u3, axis=2)
+        if HAS_LOG_SCALE:
+            dot = dot * tau[:, None]
+        safe_norm = tl.maximum(norm, 1e-12)
+        proj = tl.where(clipped, (c * dot) / (safe_norm * denom), 0.0)
+        du3 = dy3 * ((tau[:, None] * c) if HAS_LOG_SCALE else c)[:, :, None] - u3 * proj[:, :, None]
+
+    if WRITE_X:
+        dx_flat = tl.reshape(du3, (BLOCK_R, BLOCK_HD))
+        if HAS_SCALE:
+            dx_flat = dx_flat * s[None, :]
+        dx_ptrs = dx_ptr + tok_off[:, None] * row_stride + (h0 * DIM + hd_off[None, :])
+        if full_tile:
+            tl.store(dx_ptrs, dx_flat.to(dx_ptr.dtype.element_ty), eviction_policy="evict_first")
+        else:
+            tl.store(dx_ptrs, dx_flat.to(dx_ptr.dtype.element_ty), mask=t_mask[:, None], eviction_policy="evict_first")
+    if WRITE_SCALE and not FROM_OUT:
+        du_rh = tl.reshape(du3, (BLOCK_R, BLOCK_HD))
+        if full_tile:
+            ds = tl.sum(du_rh * x_rh, axis=0)
+        else:
+            ds = tl.sum(tl.where(t_mask[:, None], du_rh * x_rh, 0.0), axis=0)
+        num_t_blocks = tl.num_programs(1).to(tl.int64)
+        tl.store(ds_part_ptr + ((b * num_t_blocks + t_block) * num_heads + h0) * DIM + hd_off, ds)
+
+
 def _launch_unweighted_rms_norm_fwd(
     hidden_states: torch.Tensor, eps: float, *, save_inv_rms: bool
 ) -> tuple[torch.Tensor, torch.Tensor, int, int]:
@@ -457,16 +755,18 @@ def _launch_l2_clip_fwd(
     transpose_out: bool,
     *,
     save_norm: bool,
+    position_is_arange: bool = False,
 ):
     orig_shape = hidden_states.shape
     dim = orig_shape[-1]
     has_scale = scale is not None
     has_log_scale = position_ids is not None
+    has_arange_pos = has_log_scale and position_is_arange
     if has_log_scale or transpose_out:
         batch, seq_len, num_heads, _ = orig_shape
         n_tokens = batch * seq_len
         x = hidden_states.contiguous().view(n_tokens, num_heads, dim)
-        if has_log_scale:
+        if has_log_scale and not has_arange_pos:
             pos = position_ids.contiguous()
             pos_b_stride = pos.stride(0) if pos.shape[0] > 1 else 0
             pos_s_stride = pos.stride(1)
@@ -495,81 +795,164 @@ def _launch_l2_clip_fwd(
 
     has_multi_batch = batch > 1 and (has_log_scale or transpose_out)
     scale_c = scale.contiguous() if has_scale else None
+    block_h = _resolve_l2_clip_multihead_block_h(dim, num_heads, x.element_size())
     out = (
         torch.empty((batch, num_heads, seq_len, dim), device=x.device, dtype=x.dtype)
         if transpose_out
         else torch.empty_like(x)
     )
-    norm_buf = torch.empty((num_heads, n_tokens), device=x.device, dtype=torch.float32) if save_norm else out
+    if save_norm:
+        norm_shape = (batch, num_heads, seq_len) if block_h > 1 else (num_heads, n_tokens)
+        norm_buf = torch.empty(norm_shape, device=x.device, dtype=torch.float32)
+    else:
+        norm_buf = out
     block_d = triton.next_power_of_2(max(dim, 16))
-    block_r = _block_rows(block_d)
+    block_r = _MULTIHEAD_BLOCK_R if block_h > 1 else _block_rows(block_d)
     if n_tokens > 0 and num_heads > 0 and dim > 0:
-        gy = triton.cdiv(n_tokens, block_r)
         scale_arg = scale_c if has_scale else x
-        pos_arg = pos if has_log_scale else x
-        evict_streaming = dim * x.element_size() >= 128
+        pos_arg = pos if (has_log_scale and not has_arange_pos) else x
         dev_idx = x.device.index if x.device.type == "cuda" else -1
-        align_or = (
-            ((x.data_ptr() | scale_arg.data_ptr() | pos_arg.data_ptr() | out.data_ptr() | norm_buf.data_ptr()) & 15)
-            | int(dim == 1)
-            | ((n_tokens | seq_len | num_heads | dim | pos_b_stride | pos_s_stride) >> 31)
-        )
-        key = (
-            _l2_clip_fwd_kernel,
-            dev_idx,
-            x.dtype,
-            scale_arg.dtype,
-            pos_arg.dtype,
-            out.dtype,
-            norm_buf.dtype,
-            (dim & 15) == 0,
-            has_scale,
-            has_log_scale,
-            has_multi_batch,
-            transpose_out,
-            save_norm,
-            dim == block_d,
-            evict_streaming,
-            block_r,
-            block_d,
-        )
-        args = (
-            x,
-            scale_arg,
-            pos_arg,
-            out,
-            norm_buf,
-            n_tokens,
-            seq_len,
-            num_heads,
-            dim,
-            pos_b_stride,
-            pos_s_stride,
-            threshold,
-            alpha,
-            n_floor,
-        )
-        if not try_direct_launch(_l2_clip_fwd_kernel, num_heads, gy, 1, key, dev_idx, align_or, args):
-            launch_triton_kernel(
-                _l2_clip_fwd_kernel,
-                (num_heads, gy),
-                key,
+        if block_h > 1:
+            gx = num_heads // block_h
+            gy = triton.cdiv(seq_len, block_r)
+            align_or = (
+                (x.data_ptr() | scale_arg.data_ptr() | pos_arg.data_ptr() | out.data_ptr() | norm_buf.data_ptr()) & 15
+            ) | ((batch | seq_len | num_heads | pos_b_stride | pos_s_stride) >> 31)
+            key = (
+                _l2_clip_multihead_fwd_kernel,
                 dev_idx,
-                align_or,
-                args,
-                {
-                    "HAS_SCALE": has_scale,
-                    "HAS_LOG_SCALE": has_log_scale,
-                    "HAS_MULTI_BATCH": has_multi_batch,
-                    "TRANSPOSE_OUT": transpose_out,
-                    "SAVE_NORM": save_norm,
-                    "EVEN_D": dim == block_d,
-                    "EVICT_STREAMING": evict_streaming,
-                    "BLOCK_R": block_r,
-                    "BLOCK_D": block_d,
-                },
+                x.dtype,
+                scale_arg.dtype,
+                pos_arg.dtype,
+                out.dtype,
+                norm_buf.dtype,
+                has_scale,
+                has_log_scale,
+                has_arange_pos,
+                transpose_out,
+                save_norm,
+                block_r,
+                block_h,
+                dim,
             )
-    return out, x, norm_buf, scale_c, pos, seq_len, pos_b_stride, pos_s_stride, has_multi_batch, block_d, block_r
+            args = (
+                x,
+                scale_arg,
+                pos_arg,
+                out,
+                norm_buf,
+                seq_len,
+                num_heads,
+                pos_b_stride,
+                pos_s_stride,
+                threshold,
+                alpha,
+                n_floor,
+            )
+            if not try_direct_launch(_l2_clip_multihead_fwd_kernel, gx, gy, batch, key, dev_idx, align_or, args):
+                launch_triton_kernel(
+                    _l2_clip_multihead_fwd_kernel,
+                    (gx, gy, batch),
+                    key,
+                    dev_idx,
+                    align_or,
+                    args,
+                    {
+                        "HAS_SCALE": has_scale,
+                        "HAS_LOG_SCALE": has_log_scale,
+                        "HAS_ARANGE_POS": has_arange_pos,
+                        "TRANSPOSE_OUT": transpose_out,
+                        "SAVE_NORM": save_norm,
+                        "BLOCK_R": block_r,
+                        "BLOCK_H": block_h,
+                        "DIM": dim,
+                    },
+                )
+        else:
+            gy = triton.cdiv(n_tokens, block_r)
+            evict_streaming = dim * x.element_size() >= 128
+            align_or = (
+                (
+                    (x.data_ptr() | scale_arg.data_ptr() | pos_arg.data_ptr() | out.data_ptr() | norm_buf.data_ptr())
+                    & 15
+                )
+                | int(dim == 1)
+                | ((n_tokens | seq_len | num_heads | dim | pos_b_stride | pos_s_stride) >> 31)
+            )
+            key = (
+                _l2_clip_fwd_kernel,
+                dev_idx,
+                x.dtype,
+                scale_arg.dtype,
+                pos_arg.dtype,
+                out.dtype,
+                norm_buf.dtype,
+                (dim & 15) == 0,
+                has_scale,
+                has_log_scale,
+                has_arange_pos,
+                has_multi_batch,
+                transpose_out,
+                save_norm,
+                dim == block_d,
+                evict_streaming,
+                block_r,
+                block_d,
+            )
+            args = (
+                x,
+                scale_arg,
+                pos_arg,
+                out,
+                norm_buf,
+                n_tokens,
+                seq_len,
+                num_heads,
+                dim,
+                pos_b_stride,
+                pos_s_stride,
+                threshold,
+                alpha,
+                n_floor,
+            )
+            if not try_direct_launch(_l2_clip_fwd_kernel, num_heads, gy, 1, key, dev_idx, align_or, args):
+                launch_triton_kernel(
+                    _l2_clip_fwd_kernel,
+                    (num_heads, gy),
+                    key,
+                    dev_idx,
+                    align_or,
+                    args,
+                    {
+                        "HAS_SCALE": has_scale,
+                        "HAS_LOG_SCALE": has_log_scale,
+                        "HAS_MULTI_BATCH": has_multi_batch,
+                        "TRANSPOSE_OUT": transpose_out,
+                        "SAVE_NORM": save_norm,
+                        "EVEN_D": dim == block_d,
+                        "EVICT_STREAMING": evict_streaming,
+                        "BLOCK_R": block_r,
+                        "BLOCK_D": block_d,
+                        "HAS_ARANGE_POS": has_arange_pos,
+                    },
+                )
+    return (
+        out,
+        x,
+        norm_buf,
+        scale_c,
+        pos,
+        batch,
+        seq_len,
+        pos_b_stride,
+        pos_s_stride,
+        has_log_scale,
+        has_arange_pos,
+        has_multi_batch,
+        block_d,
+        block_r,
+        block_h,
+    )
 
 
 class _FusedL2Clip(torch.autograd.Function):
@@ -583,6 +966,7 @@ class _FusedL2Clip(torch.autograd.Function):
         alpha: float,
         n_floor: float,
         transpose_out: bool,
+        position_is_arange: bool,
     ) -> torch.Tensor:
         has_scale = scale is not None
         has_log_scale = position_ids is not None
@@ -590,10 +974,32 @@ class _FusedL2Clip(torch.autograd.Function):
             (not has_scale or not ctx.needs_input_grad[1]) and (not has_log_scale or alpha >= 0.0) and threshold > 0
         )
         save_norm = from_out and ctx.needs_input_grad[0]
-        out, x, norm_buf, scale_c, pos, seq_len, pos_b_stride, pos_s_stride, has_multi_batch, block_d, block_r = (
-            _launch_l2_clip_fwd(
-                hidden_states, scale, position_ids, threshold, alpha, n_floor, transpose_out, save_norm=save_norm
-            )
+        (
+            out,
+            x,
+            norm_buf,
+            scale_c,
+            pos,
+            batch,
+            seq_len,
+            pos_b_stride,
+            pos_s_stride,
+            has_log_scale,
+            has_arange_pos,
+            has_multi_batch,
+            block_d,
+            block_r,
+            block_h,
+        ) = _launch_l2_clip_fwd(
+            hidden_states,
+            scale,
+            position_ids,
+            threshold,
+            alpha,
+            n_floor,
+            transpose_out,
+            save_norm=save_norm,
+            position_is_arange=position_is_arange,
         )
         if save_norm:
             ctx.save_for_backward(out, norm_buf, scale_c, pos)
@@ -602,16 +1008,20 @@ class _FusedL2Clip(torch.autograd.Function):
         ctx.from_out = save_norm
         ctx.x_shape = x.shape
         ctx.orig_shape = hidden_states.shape
+        ctx.batch = batch
         ctx.seq_len = seq_len
         ctx.pos_b_stride = pos_b_stride
         ctx.pos_s_stride = pos_s_stride
         ctx.threshold = threshold
         ctx.alpha = alpha
         ctx.n_floor = n_floor
+        ctx.has_log_scale = has_log_scale
+        ctx.has_arange_pos = has_arange_pos
         ctx.has_multi_batch = has_multi_batch
         ctx.transpose_out = transpose_out
         ctx.block_d = block_d
         ctx.block_r = block_r
+        ctx.block_h = block_h
         return out if transpose_out else out.view(hidden_states.shape)
 
     @staticmethod
@@ -621,31 +1031,40 @@ class _FusedL2Clip(torch.autograd.Function):
         need_x = ctx.needs_input_grad[0]
         need_s = scale_c is not None and ctx.needs_input_grad[1]
         if not (need_x or need_s):
-            return None, None, None, None, None, None, None
+            return None, None, None, None, None, None, None, None
         n_tokens, num_heads, dim = ctx.x_shape
         has_scale = scale_c is not None
-        has_log_scale = pos is not None
+        has_log_scale = ctx.has_log_scale
+        has_arange_pos = ctx.has_arange_pos
         transpose_out = ctx.transpose_out
         from_out = ctx.from_out
+        block_h = ctx.block_h
         dy = grad_output.contiguous() if transpose_out else grad_output.contiguous().view(n_tokens, num_heads, dim)
         dx = torch.empty((n_tokens, num_heads, dim), device=x_or_out.device, dtype=x_or_out.dtype) if need_x else None
-        num_blocks = triton.cdiv(n_tokens, ctx.block_r) if n_tokens > 0 else 0
-        ds_part = (
-            torch.empty((num_blocks, num_heads, dim), dtype=torch.float32, device=x_or_out.device)
-            if need_s and not from_out and num_blocks > 0 and num_heads > 0
-            else None
-        )
+        if block_h > 1:
+            num_t_blocks = triton.cdiv(ctx.seq_len, ctx.block_r) if ctx.seq_len > 0 else 0
+            ds_part = (
+                torch.empty((ctx.batch * num_t_blocks, num_heads, dim), dtype=torch.float32, device=x_or_out.device)
+                if need_s and not from_out and ctx.batch > 0 and num_t_blocks > 0 and num_heads > 0
+                else None
+            )
+        else:
+            num_blocks = triton.cdiv(n_tokens, ctx.block_r) if n_tokens > 0 else 0
+            ds_part = (
+                torch.empty((num_blocks, num_heads, dim), dtype=torch.float32, device=x_or_out.device)
+                if need_s and not from_out and num_blocks > 0 and num_heads > 0
+                else None
+            )
         if n_tokens > 0 and num_heads > 0 and dim > 0:
-            bwd_warps = 8 if ctx.block_d >= 128 else 4
             norm_arg = norm_buf if from_out else x_or_out
             scale_arg = scale_c if has_scale else x_or_out
-            pos_arg = pos if has_log_scale else x_or_out
+            pos_arg = pos if (has_log_scale and not has_arange_pos) else x_or_out
             dx_arg = dx if dx is not None else dy
             ds_arg = ds_part if ds_part is not None else dy
-            evict_streaming = dim * x_or_out.element_size() >= 128
             dev_idx = x_or_out.device.index if x_or_out.device.type == "cuda" else -1
-            align_or = (
-                (
+            if block_h > 1:
+                gx = num_heads // block_h
+                align_or = (
                     (
                         x_or_out.data_ptr()
                         | norm_arg.data_ptr()
@@ -656,79 +1075,157 @@ class _FusedL2Clip(torch.autograd.Function):
                         | ds_arg.data_ptr()
                     )
                     & 15
-                )
-                | int(dim == 1)
-                | ((n_tokens | ctx.seq_len | num_heads | dim | ctx.pos_b_stride | ctx.pos_s_stride) >> 31)
-            )
-            key = (
-                _l2_clip_bwd_kernel,
-                dev_idx,
-                x_or_out.dtype,
-                norm_arg.dtype,
-                scale_arg.dtype,
-                pos_arg.dtype,
-                dy.dtype,
-                dx_arg.dtype,
-                ds_arg.dtype,
-                (dim & 15) == 0,
-                has_scale,
-                has_log_scale,
-                ctx.has_multi_batch,
-                transpose_out,
-                from_out,
-                need_x,
-                need_s and not from_out,
-                dim == ctx.block_d,
-                evict_streaming,
-                ctx.block_r,
-                ctx.block_d,
-                bwd_warps,
-            )
-            args = (
-                x_or_out,
-                norm_arg,
-                scale_arg,
-                pos_arg,
-                dy,
-                dx_arg,
-                ds_arg,
-                n_tokens,
-                ctx.seq_len,
-                num_heads,
-                dim,
-                ctx.pos_b_stride,
-                ctx.pos_s_stride,
-                ctx.threshold,
-                ctx.alpha,
-                ctx.n_floor,
-            )
-            if not try_direct_launch(_l2_clip_bwd_kernel, num_heads, num_blocks, 1, key, dev_idx, align_or, args):
-                launch_triton_kernel(
-                    _l2_clip_bwd_kernel,
-                    (num_heads, num_blocks),
-                    key,
+                ) | ((ctx.batch | ctx.seq_len | num_heads | ctx.pos_b_stride | ctx.pos_s_stride) >> 31)
+                key = (
+                    _l2_clip_multihead_bwd_kernel,
                     dev_idx,
-                    align_or,
-                    args,
-                    {
-                        "HAS_SCALE": has_scale,
-                        "HAS_LOG_SCALE": has_log_scale,
-                        "HAS_MULTI_BATCH": ctx.has_multi_batch,
-                        "TRANSPOSE_OUT": transpose_out,
-                        "FROM_OUT": from_out,
-                        "WRITE_X": need_x,
-                        "WRITE_SCALE": need_s and not from_out,
-                        "EVEN_D": dim == ctx.block_d,
-                        "EVICT_STREAMING": evict_streaming,
-                        "BLOCK_R": ctx.block_r,
-                        "BLOCK_D": ctx.block_d,
-                        "num_warps": bwd_warps,
-                    },
+                    x_or_out.dtype,
+                    norm_arg.dtype,
+                    scale_arg.dtype,
+                    pos_arg.dtype,
+                    dy.dtype,
+                    dx_arg.dtype,
+                    ds_arg.dtype,
+                    has_scale,
+                    has_log_scale,
+                    has_arange_pos,
+                    transpose_out,
+                    from_out,
+                    need_x,
+                    need_s and not from_out,
+                    ctx.block_r,
+                    block_h,
+                    dim,
                 )
+                args = (
+                    x_or_out,
+                    norm_arg,
+                    scale_arg,
+                    pos_arg,
+                    dy,
+                    dx_arg,
+                    ds_arg,
+                    ctx.seq_len,
+                    num_heads,
+                    ctx.pos_b_stride,
+                    ctx.pos_s_stride,
+                    ctx.threshold,
+                    ctx.alpha,
+                    ctx.n_floor,
+                )
+                if not try_direct_launch(
+                    _l2_clip_multihead_bwd_kernel, gx, num_t_blocks, ctx.batch, key, dev_idx, align_or, args
+                ):
+                    launch_triton_kernel(
+                        _l2_clip_multihead_bwd_kernel,
+                        (gx, num_t_blocks, ctx.batch),
+                        key,
+                        dev_idx,
+                        align_or,
+                        args,
+                        {
+                            "HAS_SCALE": has_scale,
+                            "HAS_LOG_SCALE": has_log_scale,
+                            "HAS_ARANGE_POS": has_arange_pos,
+                            "TRANSPOSE_OUT": transpose_out,
+                            "FROM_OUT": from_out,
+                            "WRITE_X": need_x,
+                            "WRITE_SCALE": need_s and not from_out,
+                            "BLOCK_R": ctx.block_r,
+                            "BLOCK_H": block_h,
+                            "DIM": dim,
+                        },
+                    )
+            else:
+                bwd_warps = 8 if ctx.block_d >= 128 else 4
+                evict_streaming = dim * x_or_out.element_size() >= 128
+                align_or = (
+                    (
+                        (
+                            x_or_out.data_ptr()
+                            | norm_arg.data_ptr()
+                            | scale_arg.data_ptr()
+                            | pos_arg.data_ptr()
+                            | dy.data_ptr()
+                            | dx_arg.data_ptr()
+                            | ds_arg.data_ptr()
+                        )
+                        & 15
+                    )
+                    | int(dim == 1)
+                    | ((n_tokens | ctx.seq_len | num_heads | dim | ctx.pos_b_stride | ctx.pos_s_stride) >> 31)
+                )
+                key = (
+                    _l2_clip_bwd_kernel,
+                    dev_idx,
+                    x_or_out.dtype,
+                    norm_arg.dtype,
+                    scale_arg.dtype,
+                    pos_arg.dtype,
+                    dy.dtype,
+                    dx_arg.dtype,
+                    ds_arg.dtype,
+                    (dim & 15) == 0,
+                    has_scale,
+                    has_log_scale,
+                    has_arange_pos,
+                    ctx.has_multi_batch,
+                    transpose_out,
+                    from_out,
+                    need_x,
+                    need_s and not from_out,
+                    dim == ctx.block_d,
+                    evict_streaming,
+                    ctx.block_r,
+                    ctx.block_d,
+                    bwd_warps,
+                )
+                args = (
+                    x_or_out,
+                    norm_arg,
+                    scale_arg,
+                    pos_arg,
+                    dy,
+                    dx_arg,
+                    ds_arg,
+                    n_tokens,
+                    ctx.seq_len,
+                    num_heads,
+                    dim,
+                    ctx.pos_b_stride,
+                    ctx.pos_s_stride,
+                    ctx.threshold,
+                    ctx.alpha,
+                    ctx.n_floor,
+                )
+                if not try_direct_launch(_l2_clip_bwd_kernel, num_heads, num_blocks, 1, key, dev_idx, align_or, args):
+                    launch_triton_kernel(
+                        _l2_clip_bwd_kernel,
+                        (num_heads, num_blocks),
+                        key,
+                        dev_idx,
+                        align_or,
+                        args,
+                        {
+                            "HAS_SCALE": has_scale,
+                            "HAS_LOG_SCALE": has_log_scale,
+                            "HAS_MULTI_BATCH": ctx.has_multi_batch,
+                            "TRANSPOSE_OUT": transpose_out,
+                            "FROM_OUT": from_out,
+                            "WRITE_X": need_x,
+                            "WRITE_SCALE": need_s and not from_out,
+                            "EVEN_D": dim == ctx.block_d,
+                            "EVICT_STREAMING": evict_streaming,
+                            "BLOCK_R": ctx.block_r,
+                            "BLOCK_D": ctx.block_d,
+                            "HAS_ARANGE_POS": has_arange_pos,
+                            "num_warps": bwd_warps,
+                        },
+                    )
         ds = None
         if need_s:
             ds = torch.zeros_like(scale_c) if ds_part is None else ds_part.sum(dim=0).to(scale_c.dtype)
-        return None if dx is None else dx.view(ctx.orig_shape), ds, None, None, None, None, None
+        return None if dx is None else dx.view(ctx.orig_shape), ds, None, None, None, None, None, None
 
 
 def supports_fused_inkling2_norm(hidden_states: torch.Tensor, *extra: torch.Tensor | None) -> bool:
@@ -769,14 +1266,25 @@ def fused_l2_clip(
     log_scaling_n_floor: float = 1.0,
     *,
     transpose_out: bool = False,
+    position_is_arange: bool = False,
 ) -> torch.Tensor:
     """Fused ``L2Clip`` / ``ScaledL2Clip`` / ``LogScaledL2Clip`` in fp32, returned in ``hidden_states.dtype`` (in
     ``[B, H, L, D]`` layout when ``transpose_out=True``)."""
     th, al, nf = float(threshold), float(log_scaling_alpha), float(log_scaling_n_floor)
     if not torch.is_grad_enabled() or not (hidden_states.requires_grad or (scale is not None and scale.requires_grad)):
-        out = _launch_l2_clip_fwd(hidden_states, scale, position_ids, th, al, nf, transpose_out, save_norm=False)[0]
+        out = _launch_l2_clip_fwd(
+            hidden_states,
+            scale,
+            position_ids,
+            th,
+            al,
+            nf,
+            transpose_out,
+            save_norm=False,
+            position_is_arange=position_is_arange,
+        )[0]
         return out if transpose_out else out.view(hidden_states.shape)
-    return _FusedL2Clip.apply(hidden_states, scale, position_ids, th, al, nf, transpose_out)
+    return _FusedL2Clip.apply(hidden_states, scale, position_ids, th, al, nf, transpose_out, position_is_arange)
 
 
 def warm_inkling2_norm_kernels(
@@ -819,14 +1327,71 @@ def warm_inkling2_norm_kernels(
                         if batch_sz == 1:
                             torch.autograd.grad(fused_l2_clip(x, 10.0, s).sum(), targets)
                         torch.autograd.grad(fused_l2_clip(x, 10.0, s, transpose_out=True).sum(), targets)
-                        torch.autograd.grad(fused_l2_clip(x, 10.0, s, pos, 0.1, 128.0).sum(), targets)
-                        torch.autograd.grad(
-                            fused_l2_clip(x, 10.0, s, pos, 0.1, 128.0, transpose_out=True).sum(), targets
-                        )
+                        for pos_arange in (False, True):
+                            torch.autograd.grad(
+                                fused_l2_clip(x, 10.0, s, pos, 0.1, 128.0, position_is_arange=pos_arange).sum(),
+                                targets,
+                            )
+                            torch.autograd.grad(
+                                fused_l2_clip(
+                                    x, 10.0, s, pos, 0.1, 128.0, transpose_out=True, position_is_arange=pos_arange
+                                ).sum(),
+                                targets,
+                            )
                     s0 = torch.ones((1, dim), device=device, dtype=s_dtype)
                     with torch.no_grad():
                         if batch_sz == 1:
                             fused_l2_clip(x, 10.0, s0)
                         fused_l2_clip(x, 10.0, s0, transpose_out=True)
-                        fused_l2_clip(x, 10.0, s0, pos, 0.1, 128.0)
-                        fused_l2_clip(x, 10.0, s0, pos, 0.1, 128.0, transpose_out=True)
+                        for pos_arange in (False, True):
+                            fused_l2_clip(x, 10.0, s0, pos, 0.1, 128.0, position_is_arange=pos_arange)
+                            fused_l2_clip(
+                                x, 10.0, s0, pos, 0.1, 128.0, transpose_out=True, position_is_arange=pos_arange
+                            )
+            # Warm the multi-head coalesced kernel once per narrow dim (3D grid handles all batch sizes).
+            mh_h = _resolve_l2_clip_multihead_block_h(dim, 128 // dim if dim in (16, 32) else 1, dtype.itemsize)
+            if mh_h > 1:
+                x_mh = torch.zeros((1, 2, mh_h, dim), device=device, dtype=dtype, requires_grad=True)
+                pos_mh = torch.arange(2, device=device).unsqueeze(0).contiguous()
+                torch.autograd.grad(fused_l2_clip(x_mh, 10.0, transpose_out=True).sum(), x_mh)
+                with torch.no_grad():
+                    fused_l2_clip(x_mh, 10.0, transpose_out=True)
+                for s_dtype in sorted(scale_dtypes, key=str):
+                    if s_dtype not in _SUPPORTED_DTYPES:
+                        continue
+                    for req_s in (False, True):
+                        s_mh = torch.ones((mh_h, dim), device=device, dtype=s_dtype, requires_grad=req_s)
+                        targets_mh = (x_mh, s_mh) if req_s else (x_mh,)
+                        for transpose_out in (False, True):
+                            torch.autograd.grad(
+                                fused_l2_clip(x_mh, 10.0, s_mh, transpose_out=transpose_out).sum(), targets_mh
+                            )
+                            for pos_arange in (False, True):
+                                torch.autograd.grad(
+                                    fused_l2_clip(
+                                        x_mh,
+                                        10.0,
+                                        s_mh,
+                                        pos_mh,
+                                        0.1,
+                                        128.0,
+                                        transpose_out=transpose_out,
+                                        position_is_arange=pos_arange,
+                                    ).sum(),
+                                    targets_mh,
+                                )
+                    s0_mh = torch.ones((mh_h, dim), device=device, dtype=s_dtype)
+                    with torch.no_grad():
+                        for transpose_out in (False, True):
+                            fused_l2_clip(x_mh, 10.0, s0_mh, transpose_out=transpose_out)
+                            for pos_arange in (False, True):
+                                fused_l2_clip(
+                                    x_mh,
+                                    10.0,
+                                    s0_mh,
+                                    pos_mh,
+                                    0.1,
+                                    128.0,
+                                    transpose_out=transpose_out,
+                                    position_is_arange=pos_arange,
+                                )

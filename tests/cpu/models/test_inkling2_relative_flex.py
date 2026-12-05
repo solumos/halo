@@ -658,116 +658,22 @@ def test_inkling2_attention_kernels_compile_with_zero_local_spills(cc: int, has_
     fwd_bm, fwd_bn, fwd_bn_far, fwd_warps, fwd_stages = _resolve_fwd_config(
         torch.bfloat16, head_dim_padded, use_wide_far=has_far
     )
-    fwd_ptx = _compile_attn_ptx(
-        _inkling2_attn_fwd_kernel,
-        target,
-        signature={
-            "q_ptr": "*bf16",
-            "k_ptr": "*bf16",
-            "v_ptr": "*bf16",
-            "bias_ptr": "*bf16",
-            "sinks_ptr": "*bf16",
-            "gate_ptr": "*bf16",
-            "first_ptr": "*i32",
-            "valid_ptr": "*i32",
-            "out_ptr": "*bf16",
-            "lse_ptr": "*fp32",
-            "heads": "i32",
-            "group_size": "i32",
-            "seq_len": "i32",
-            "head_dim": "i32",
-            "extent": "i32",
-            "scaling": "fp32",
-            "stride_qb": "i32",
-            "stride_qh": "i32",
-            "stride_ql": "i32",
-            "stride_kb": "i32",
-            "stride_kh": "i32",
-            "stride_kl": "i32",
-            "stride_vb": "i32",
-            "stride_vh": "i32",
-            "stride_vl": "i32",
-            "stride_bb": "i32",
-            "stride_bh": "i32",
-            "stride_bq": "i32",
-            "stride_sb": "i32",
-            "stride_sh": "i32",
-            "stride_sq": "i32",
-            "stride_gb": "i32",
-            "stride_gh": "i32",
-            "stride_gl": "i32",
-            "stride_ob": "i32",
-            "stride_oh": "i32",
-            "stride_ol": "i32",
-            "stride_lb": "i32",
-        },
-        constexprs={
-            "HAS_PAD_MASK": False,
-            "HAS_GATE": True,
-            "HAS_FAR": has_far,
-            "SAVE_LSE": True,
-            "EVEN_D": True,
-            "EVEN_L": True,
-            "INPUT_PRECISION": "tf32",
-            "BLOCK_M": fwd_bm,
-            "BLOCK_N": fwd_bn,
-            "BLOCK_N_FAR": fwd_bn_far,
-            "HEAD_DIM_PADDED": head_dim_padded,
-        },
-        divisible=(
-            "q_ptr",
-            "k_ptr",
-            "v_ptr",
-            "bias_ptr",
-            "gate_ptr",
-            "first_ptr",
-            "valid_ptr",
-            "out_ptr",
-            "lse_ptr",
-            "stride_qb",
-            "stride_qh",
-            "stride_ql",
-            "stride_kb",
-            "stride_kh",
-            "stride_kl",
-            "stride_vb",
-            "stride_vh",
-            "stride_vl",
-            "stride_bb",
-            "stride_bh",
-            "stride_bq",
-            "stride_gb",
-            "stride_gh",
-            "stride_gl",
-            "stride_ob",
-            "stride_oh",
-            "stride_ol",
-        ),
-        num_warps=fwd_warps,
-        num_stages=fwd_stages,
-    )
-    assert _ptx_local_bytes(fwd_ptx) == 0, f"SM{cc} fwd has_far={has_far} spilled {_ptx_local_bytes(fwd_ptx)} B"
-    assert "st.local" not in fwd_ptx and "ld.local" not in fwd_ptx
-
-    dq_bm, dq_bn, dq_bn_far, dq_warps, dq_stages = _resolve_bwd_dq_config(
-        torch.bfloat16, head_dim_padded, use_wide_far=has_far
-    )
-    for in_place_dbias in (False, True):
-        dq_ptx = _compile_attn_ptx(
-            _inkling2_attn_bwd_dq_dbias_kernel,
+    tma_modes = ((False, False), (True, False)) if cc < 100 else ((False, False), (True, False), (True, True))
+    for use_tma, warp_spec in tma_modes:
+        fwd_ptx = _compile_attn_ptx(
+            _inkling2_attn_fwd_kernel,
             target,
             signature={
                 "q_ptr": "*bf16",
                 "k_ptr": "*bf16",
                 "v_ptr": "*bf16",
                 "bias_ptr": "*bf16",
-                "do_ptr": "*bf16",
-                "lse_ptr": "*fp32",
-                "delta_ptr": "*fp32",
+                "sinks_ptr": "*bf16",
+                "gate_ptr": "*bf16",
                 "first_ptr": "*i32",
                 "valid_ptr": "*i32",
-                "dq_ptr": "*bf16",
-                "dbias_ptr": "*bf16",
+                "out_ptr": "*bf16",
+                "lse_ptr": "*fp32",
                 "heads": "i32",
                 "group_size": "i32",
                 "seq_len": "i32",
@@ -786,31 +692,250 @@ def test_inkling2_attention_kernels_compile_with_zero_local_spills(cc: int, has_
                 "stride_bb": "i32",
                 "stride_bh": "i32",
                 "stride_bq": "i32",
+                "stride_sb": "i32",
+                "stride_sh": "i32",
+                "stride_sq": "i32",
+                "stride_gb": "i32",
+                "stride_gh": "i32",
+                "stride_gl": "i32",
+                "stride_ob": "i32",
+                "stride_oh": "i32",
+                "stride_ol": "i32",
+                "stride_lb": "i32",
+            },
+            constexprs={
+                "HAS_PAD_MASK": False,
+                "HAS_GATE": True,
+                "HAS_FAR": has_far,
+                "SAVE_LSE": True,
+                "EVEN_D": True,
+                "EVEN_L": True,
+                "INPUT_PRECISION": "tf32",
+                "BLOCK_M": fwd_bm,
+                "BLOCK_N": fwd_bn,
+                "BLOCK_N_FAR": fwd_bn_far,
+                "HEAD_DIM_PADDED": head_dim_padded,
+                "USE_TMA": use_tma,
+                "WARP_SPECIALIZE": warp_spec,
+            },
+            divisible=(
+                "q_ptr",
+                "k_ptr",
+                "v_ptr",
+                "bias_ptr",
+                "gate_ptr",
+                "first_ptr",
+                "valid_ptr",
+                "out_ptr",
+                "lse_ptr",
+                "stride_qb",
+                "stride_qh",
+                "stride_ql",
+                "stride_kb",
+                "stride_kh",
+                "stride_kl",
+                "stride_vb",
+                "stride_vh",
+                "stride_vl",
+                "stride_bb",
+                "stride_bh",
+                "stride_bq",
+                "stride_gb",
+                "stride_gh",
+                "stride_gl",
+                "stride_ob",
+                "stride_oh",
+                "stride_ol",
+            ),
+            num_warps=fwd_warps,
+            num_stages=fwd_stages,
+        )
+        assert _ptx_local_bytes(fwd_ptx) == 0, (
+            f"SM{cc} fwd has_far={has_far} tma={use_tma} ws={warp_spec} spilled {_ptx_local_bytes(fwd_ptx)} B"
+        )
+        assert "st.local" not in fwd_ptx and "ld.local" not in fwd_ptx
+        if use_tma:
+            assert "cp.async.bulk.tensor" in fwd_ptx, f"SM{cc} fwd has_far={has_far} missing TMA instruction"
+
+    dq_bm, dq_bn, dq_bn_far, dq_warps, dq_stages = _resolve_bwd_dq_config(
+        torch.bfloat16, head_dim_padded, use_wide_far=has_far
+    )
+    for use_tma, warp_spec in tma_modes:
+        for in_place_dbias in (False, True):
+            dq_ptx = _compile_attn_ptx(
+                _inkling2_attn_bwd_dq_dbias_kernel,
+                target,
+                signature={
+                    "q_ptr": "*bf16",
+                    "k_ptr": "*bf16",
+                    "v_ptr": "*bf16",
+                    "bias_ptr": "*bf16",
+                    "do_ptr": "*bf16",
+                    "lse_ptr": "*fp32",
+                    "delta_ptr": "*fp32",
+                    "first_ptr": "*i32",
+                    "valid_ptr": "*i32",
+                    "dq_ptr": "*bf16",
+                    "dbias_ptr": "*bf16",
+                    "heads": "i32",
+                    "group_size": "i32",
+                    "seq_len": "i32",
+                    "head_dim": "i32",
+                    "extent": "i32",
+                    "scaling": "fp32",
+                    "stride_qb": "i32",
+                    "stride_qh": "i32",
+                    "stride_ql": "i32",
+                    "stride_kb": "i32",
+                    "stride_kh": "i32",
+                    "stride_kl": "i32",
+                    "stride_vb": "i32",
+                    "stride_vh": "i32",
+                    "stride_vl": "i32",
+                    "stride_bb": "i32",
+                    "stride_bh": "i32",
+                    "stride_bq": "i32",
+                    "stride_dob": "i32",
+                    "stride_doh": "i32",
+                    "stride_dol": "i32",
+                    "stride_lb": "i32",
+                    "stride_db_s": "i32",
+                    "stride_dqb": "i32",
+                    "stride_dqh": "i32",
+                    "stride_dql": "i32",
+                    "stride_dbb": "i32",
+                    "stride_dbh": "i32",
+                    "stride_dbq": "i32",
+                },
+                constexprs={
+                    "HAS_PAD_MASK": False,
+                    "HAS_FAR": has_far,
+                    "COMPUTE_DQ": True,
+                    "COMPUTE_DBIAS": True,
+                    "IN_PLACE_DBIAS": in_place_dbias,
+                    "EVEN_D": True,
+                    "EVEN_L": True,
+                    "INPUT_PRECISION": "tf32",
+                    "BLOCK_M": dq_bm,
+                    "BLOCK_N": dq_bn,
+                    "BLOCK_N_FAR": dq_bn_far,
+                    "HEAD_DIM_PADDED": head_dim_padded,
+                    "USE_TMA": use_tma,
+                    "WARP_SPECIALIZE": warp_spec,
+                },
+                divisible=(
+                    "q_ptr",
+                    "k_ptr",
+                    "v_ptr",
+                    "bias_ptr",
+                    "do_ptr",
+                    "lse_ptr",
+                    "delta_ptr",
+                    "first_ptr",
+                    "valid_ptr",
+                    "dq_ptr",
+                    "dbias_ptr",
+                    "stride_qb",
+                    "stride_qh",
+                    "stride_ql",
+                    "stride_kb",
+                    "stride_kh",
+                    "stride_kl",
+                    "stride_vb",
+                    "stride_vh",
+                    "stride_vl",
+                    "stride_bb",
+                    "stride_bh",
+                    "stride_bq",
+                    "stride_dob",
+                    "stride_doh",
+                    "stride_dol",
+                    "stride_dqb",
+                    "stride_dqh",
+                    "stride_dql",
+                    "stride_dbb",
+                    "stride_dbh",
+                    "stride_dbq",
+                ),
+                num_warps=dq_warps,
+                num_stages=dq_stages,
+            )
+            assert _ptx_local_bytes(dq_ptx) == 0, (
+                f"SM{cc} bwd_dq has_far={has_far} in_place={in_place_dbias} tma={use_tma} ws={warp_spec} "
+                f"spilled {_ptx_local_bytes(dq_ptx)} B"
+            )
+            assert "st.local" not in dq_ptx and "ld.local" not in dq_ptx
+            if use_tma:
+                assert "cp.async.bulk.tensor" in dq_ptx, f"SM{cc} bwd_dq has_far={has_far} missing TMA instruction"
+
+    dkv_bm, dkv_bn, dkv_warps, dkv_stages = _resolve_bwd_dkv_config(torch.bfloat16, head_dim_padded)
+    for use_tma, warp_spec in tma_modes:
+        dkv_ptx = _compile_attn_ptx(
+            _inkling2_attn_bwd_dkv_kernel,
+            target,
+            signature={
+                "q_ptr": "*bf16",
+                "k_ptr": "*bf16",
+                "v_ptr": "*bf16",
+                "bias_ptr": "*bf16",
+                "do_ptr": "*bf16",
+                "lse_ptr": "*fp32",
+                "delta_ptr": "*fp32",
+                "first_ptr": "*i32",
+                "valid_ptr": "*i32",
+                "kv_q_end_ptr": "*i32",
+                "dk_ptr": "*bf16",
+                "dv_ptr": "*bf16",
+                "heads": "i32",
+                "kv_heads": "i32",
+                "group_size": "i32",
+                "split_g": "i32",
+                "group_chunk": "i32",
+                "seq_len": "i32",
+                "head_dim": "i32",
+                "extent": "i32",
+                "scaling": "fp32",
+                "num_kv_blocks": "i32",
+                "stride_qb": "i32",
+                "stride_qh": "i32",
+                "stride_ql": "i32",
+                "stride_kb": "i32",
+                "stride_kh": "i32",
+                "stride_kl": "i32",
+                "stride_vb": "i32",
+                "stride_vh": "i32",
+                "stride_vl": "i32",
+                "stride_bb": "i32",
+                "stride_bh": "i32",
+                "stride_bq": "i32",
                 "stride_dob": "i32",
                 "stride_doh": "i32",
                 "stride_dol": "i32",
                 "stride_lb": "i32",
                 "stride_db_s": "i32",
-                "stride_dqb": "i32",
-                "stride_dqh": "i32",
-                "stride_dql": "i32",
-                "stride_dbb": "i32",
-                "stride_dbh": "i32",
-                "stride_dbq": "i32",
+                "stride_dks": "i32",
+                "stride_dkb": "i32",
+                "stride_dkh": "i32",
+                "stride_dkl": "i32",
+                "stride_dvs": "i32",
+                "stride_dvb": "i32",
+                "stride_dvh": "i32",
+                "stride_dvl": "i32",
             },
             constexprs={
                 "HAS_PAD_MASK": False,
                 "HAS_FAR": has_far,
-                "COMPUTE_DQ": True,
-                "COMPUTE_DBIAS": True,
-                "IN_PLACE_DBIAS": in_place_dbias,
+                "COMPUTE_DK": True,
+                "COMPUTE_DV": True,
                 "EVEN_D": True,
                 "EVEN_L": True,
+                "SWAP_GRID": not has_far,
                 "INPUT_PRECISION": "tf32",
-                "BLOCK_M": dq_bm,
-                "BLOCK_N": dq_bn,
-                "BLOCK_N_FAR": dq_bn_far,
+                "BLOCK_M": dkv_bm,
+                "BLOCK_N": dkv_bn,
                 "HEAD_DIM_PADDED": head_dim_padded,
+                "USE_TMA": use_tma,
+                "WARP_SPECIALIZE": warp_spec,
             },
             divisible=(
                 "q_ptr",
@@ -822,8 +947,9 @@ def test_inkling2_attention_kernels_compile_with_zero_local_spills(cc: int, has_
                 "delta_ptr",
                 "first_ptr",
                 "valid_ptr",
-                "dq_ptr",
-                "dbias_ptr",
+                "kv_q_end_ptr",
+                "dk_ptr",
+                "dv_ptr",
                 "stride_qb",
                 "stride_qh",
                 "stride_ql",
@@ -839,127 +965,22 @@ def test_inkling2_attention_kernels_compile_with_zero_local_spills(cc: int, has_
                 "stride_dob",
                 "stride_doh",
                 "stride_dol",
-                "stride_dqb",
-                "stride_dqh",
-                "stride_dql",
-                "stride_dbb",
-                "stride_dbh",
-                "stride_dbq",
+                "stride_dkb",
+                "stride_dkh",
+                "stride_dkl",
+                "stride_dvb",
+                "stride_dvh",
+                "stride_dvl",
             ),
-            num_warps=dq_warps,
-            num_stages=dq_stages,
+            num_warps=dkv_warps,
+            num_stages=dkv_stages,
         )
-        assert _ptx_local_bytes(dq_ptx) == 0, (
-            f"SM{cc} bwd_dq has_far={has_far} in_place={in_place_dbias} spilled {_ptx_local_bytes(dq_ptx)} B"
+        assert _ptx_local_bytes(dkv_ptx) == 0, (
+            f"SM{cc} bwd_dkv has_far={has_far} tma={use_tma} ws={warp_spec} spilled {_ptx_local_bytes(dkv_ptx)} B"
         )
-        assert "st.local" not in dq_ptx and "ld.local" not in dq_ptx
-
-    dkv_bm, dkv_bn, dkv_warps, dkv_stages = _resolve_bwd_dkv_config(torch.bfloat16, head_dim_padded)
-    dkv_ptx = _compile_attn_ptx(
-        _inkling2_attn_bwd_dkv_kernel,
-        target,
-        signature={
-            "q_ptr": "*bf16",
-            "k_ptr": "*bf16",
-            "v_ptr": "*bf16",
-            "bias_ptr": "*bf16",
-            "do_ptr": "*bf16",
-            "lse_ptr": "*fp32",
-            "delta_ptr": "*fp32",
-            "first_ptr": "*i32",
-            "valid_ptr": "*i32",
-            "kv_q_end_ptr": "*i32",
-            "dk_ptr": "*bf16",
-            "dv_ptr": "*bf16",
-            "heads": "i32",
-            "kv_heads": "i32",
-            "group_size": "i32",
-            "split_g": "i32",
-            "group_chunk": "i32",
-            "seq_len": "i32",
-            "head_dim": "i32",
-            "extent": "i32",
-            "scaling": "fp32",
-            "num_kv_blocks": "i32",
-            "stride_qb": "i32",
-            "stride_qh": "i32",
-            "stride_ql": "i32",
-            "stride_kb": "i32",
-            "stride_kh": "i32",
-            "stride_kl": "i32",
-            "stride_vb": "i32",
-            "stride_vh": "i32",
-            "stride_vl": "i32",
-            "stride_bb": "i32",
-            "stride_bh": "i32",
-            "stride_bq": "i32",
-            "stride_dob": "i32",
-            "stride_doh": "i32",
-            "stride_dol": "i32",
-            "stride_lb": "i32",
-            "stride_db_s": "i32",
-            "stride_dks": "i32",
-            "stride_dkb": "i32",
-            "stride_dkh": "i32",
-            "stride_dkl": "i32",
-            "stride_dvs": "i32",
-            "stride_dvb": "i32",
-            "stride_dvh": "i32",
-            "stride_dvl": "i32",
-        },
-        constexprs={
-            "HAS_PAD_MASK": False,
-            "HAS_FAR": has_far,
-            "COMPUTE_DK": True,
-            "COMPUTE_DV": True,
-            "EVEN_D": True,
-            "EVEN_L": True,
-            "SWAP_GRID": not has_far,
-            "INPUT_PRECISION": "tf32",
-            "BLOCK_M": dkv_bm,
-            "BLOCK_N": dkv_bn,
-            "HEAD_DIM_PADDED": head_dim_padded,
-        },
-        divisible=(
-            "q_ptr",
-            "k_ptr",
-            "v_ptr",
-            "bias_ptr",
-            "do_ptr",
-            "lse_ptr",
-            "delta_ptr",
-            "first_ptr",
-            "valid_ptr",
-            "kv_q_end_ptr",
-            "dk_ptr",
-            "dv_ptr",
-            "stride_qb",
-            "stride_qh",
-            "stride_ql",
-            "stride_kb",
-            "stride_kh",
-            "stride_kl",
-            "stride_vb",
-            "stride_vh",
-            "stride_vl",
-            "stride_bb",
-            "stride_bh",
-            "stride_bq",
-            "stride_dob",
-            "stride_doh",
-            "stride_dol",
-            "stride_dkb",
-            "stride_dkh",
-            "stride_dkl",
-            "stride_dvb",
-            "stride_dvh",
-            "stride_dvl",
-        ),
-        num_warps=dkv_warps,
-        num_stages=dkv_stages,
-    )
-    assert _ptx_local_bytes(dkv_ptx) == 0, f"SM{cc} bwd_dkv has_far={has_far} spilled {_ptx_local_bytes(dkv_ptx)} B"
-    assert "st.local" not in dkv_ptx and "ld.local" not in dkv_ptx
+        assert "st.local" not in dkv_ptx and "ld.local" not in dkv_ptx
+        if use_tma:
+            assert "cp.async.bulk.tensor" in dkv_ptx, f"SM{cc} bwd_dkv has_far={has_far} missing TMA instruction"
 
 
 def test_static_triton_attention_schedule_cache():
@@ -1625,6 +1646,56 @@ def test_cross_layer_dx_spec_and_eligibility_guards(monkeypatch):
     monkeypatch.setattr(model2.layers[0], "is_block_boundary", True)
     monkeypatch.setattr(model2.layers[1], "attention_input", None)
     assert not inkling2_family._can_use_cross_layer_dx_accum(model2, x_cuda, {})
+
+
+def test_tma_flags_eligibility_and_fallback(monkeypatch):
+    """``_resolve_tma_flags`` enables TMA on SM90+, warp specialization on SM100+, and falls back cleanly on small
+    tensors, fp32, unaligned shapes, SM80, or explicit env overrides."""
+    monkeypatch.setattr(attention_kernel, "_ensure_triton_allocator", lambda: None)
+    monkeypatch.setattr(attention_kernel, "_device_cc", lambda _d: 90)
+    monkeypatch.setattr(triton.knobs.runtime, "interpret", False)
+    assert attention_kernel._resolve_tma_flags(0, torch.bfloat16, 128, True, True, 512, 128, 0, 262144, True) == (
+        True,
+        False,
+    )
+    monkeypatch.setattr(attention_kernel, "_device_cc", lambda _d: 103)
+    assert attention_kernel._resolve_tma_flags(0, torch.bfloat16, 128, True, True, 512, 128, 0, 262144, True) == (
+        True,
+        True,
+    )
+    # Rejections: SM80, <128 KiB, fp32, odd D/L, align_or != 0, env off.
+    monkeypatch.setattr(attention_kernel, "_device_cc", lambda _d: 80)
+    assert attention_kernel._resolve_tma_flags(0, torch.bfloat16, 128, True, True, 512, 128, 0, 262144, True) == (
+        False,
+        False,
+    )
+    monkeypatch.setattr(attention_kernel, "_device_cc", lambda _d: 103)
+    assert attention_kernel._resolve_tma_flags(0, torch.bfloat16, 128, True, True, 512, 128, 0, 65536, True) == (
+        False,
+        False,
+    )
+    assert attention_kernel._resolve_tma_flags(0, torch.float32, 128, True, True, 512, 128, 0, 262144, True) == (
+        False,
+        False,
+    )
+    assert attention_kernel._resolve_tma_flags(0, torch.bfloat16, 128, True, False, 512, 128, 0, 262144, True) == (
+        False,
+        False,
+    )
+    assert attention_kernel._resolve_tma_flags(0, torch.bfloat16, 128, True, True, 512, 128, 2, 262144, True) == (
+        False,
+        False,
+    )
+    monkeypatch.setenv("HALO_INKLING2_ATTN_WARP_SPEC", "0")
+    assert attention_kernel._resolve_tma_flags(0, torch.bfloat16, 128, True, True, 512, 128, 0, 262144, True) == (
+        True,
+        False,
+    )
+    monkeypatch.setenv("HALO_INKLING2_ATTN_TMA", "0")
+    assert attention_kernel._resolve_tma_flags(0, torch.bfloat16, 128, True, True, 512, 128, 0, 262144, True) == (
+        False,
+        False,
+    )
 
 
 if __name__ == "__main__":

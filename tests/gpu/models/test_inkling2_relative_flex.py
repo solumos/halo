@@ -381,7 +381,76 @@ def check_fused_glu_and_norms() -> None:
                 else:
                     assert sf.grad is None
 
-    # 3b. Non-power-of-2 dim (d_rel=24), mixed bf16 input + fp32 scale, and empty-row edge case.
+    # 3b. Multi-head coalesced narrow-dim norms (D=16 H=48, D=32 H=16) + HAS_ARANGE_POS (B=1,2 L=64,73).
+    for mh_dim, mh_heads in ((16, 48), (32, 16)):
+        for dtype, tol in ((torch.float32, 1e-4), (torch.bfloat16, 2e-2)):
+            for b_sz, seq_l in ((1, 64), (2, 73)):
+                x_mh = (torch.randn((b_sz, seq_l, mh_heads, mh_dim), device=DEV, generator=gen) * 2.5).to(dtype)
+                s_mh = (torch.rand((mh_heads, mh_dim), device=DEV, generator=gen) * 1.5 + 0.5).to(dtype)
+                pos_ar = torch.arange(seq_l, device=DEV).unsqueeze(0)
+                pos_2d = torch.cat([pos_ar, torch.arange(seq_l, device=DEV).flip(0).unsqueeze(0)], dim=0)[:b_sz]
+                for transpose_out in (False, True):
+                    dy_mh = (
+                        torch.randn((b_sz, mh_heads, seq_l, mh_dim), device=DEV, dtype=dtype, generator=gen)
+                        if transpose_out
+                        else torch.randn_like(x_mh)
+                    )
+                    for req_s in (False, True):
+                        for pos_in, is_ar in ((pos_2d, False), (pos_ar, True)):
+                            xr = x_mh.clone().requires_grad_(True)
+                            sr = s_mh.clone().requires_grad_(req_s)
+                            ur = xr.float() * sr.float()
+                            nr = torch.linalg.vector_norm(ur, dim=-1, keepdim=True)
+                            y1r = (ur * (12.0 / (nr + 1e-6)).clamp(max=1.0)).to(dtype)
+                            tau = 1.0 + 0.1 * torch.log(((pos_in + 1).float() / 16.0).clamp(min=1.0))
+                            yr = (y1r.float() * tau[..., None, None]).to(dtype)
+                            if transpose_out:
+                                yr = yr.transpose(1, 2).contiguous()
+                            yr.backward(dy_mh)
+                            xf = x_mh.clone().requires_grad_(True)
+                            sf = s_mh.clone().requires_grad_(req_s)
+                            yf = fused_l2_clip(
+                                xf, 12.0, sf, pos_in, 0.1, 16.0, transpose_out=transpose_out, position_is_arange=is_ar
+                            )
+                            yf.backward(dy_mh)
+                            torch.testing.assert_close(yf, yr, rtol=tol, atol=tol)
+                            torch.testing.assert_close(xf.grad, xr.grad, rtol=tol, atol=tol)
+                            if req_s:
+                                s_tol = 0.25 if dtype == torch.bfloat16 else tol
+                                torch.testing.assert_close(sf.grad, sr.grad, rtol=tol, atol=s_tol)
+                            else:
+                                assert sf.grad is None
+    # Unscaled & ScaledL2Clip (HAS_LOG_SCALE=False) multihead parity on D=16 H=48.
+    x_u = (torch.randn((2, 73, 48, 16), device=DEV, generator=gen) * 2.5).to(torch.bfloat16)
+    s_u = (torch.rand((48, 16), device=DEV, generator=gen) + 0.5).to(torch.bfloat16)
+    dy_u = torch.randn((2, 48, 73, 16), device=DEV, dtype=torch.bfloat16, generator=gen)
+    for sc_u in (None, s_u):
+        xr = x_u.clone().requires_grad_(True)
+        ur = xr.float() * sc_u.float() if sc_u is not None else xr.float()
+        nr = torch.linalg.vector_norm(ur, dim=-1, keepdim=True)
+        yr = (ur * (12.0 / (nr + 1e-6)).clamp(max=1.0)).to(torch.bfloat16).transpose(1, 2).contiguous()
+        yr.backward(dy_u)
+        xf = x_u.clone().requires_grad_(True)
+        yf = fused_l2_clip(xf, 12.0, sc_u, transpose_out=True)
+        yf.backward(dy_u)
+        torch.testing.assert_close(yf, yr, rtol=2e-2, atol=2e-2)
+        torch.testing.assert_close(xf.grad, xr.grad, rtol=2e-2, atol=2e-2)
+
+    # Single-head D=128 HAS_ARANGE_POS exact bit-parity for B=1 and B=2 (catches row % L batch wrap bugs).
+    for b_sz in (1, 2):
+        x_q = (torch.randn((b_sz, 73, 8, 128), device=DEV, generator=gen) * 2.5).to(torch.bfloat16)
+        s_q = (torch.rand((8, 128), device=DEV, generator=gen) + 0.5).to(torch.bfloat16)
+        pos_ar = torch.arange(73, device=DEV).unsqueeze(0)
+        dy_q = torch.randn((b_sz, 8, 73, 128), device=DEV, dtype=torch.bfloat16, generator=gen)
+        x_a, x_b = x_q.clone().requires_grad_(True), x_q.clone().requires_grad_(True)
+        ya = fused_l2_clip(x_a, 37.0, s_q, pos_ar, 0.1, 16.0, transpose_out=True, position_is_arange=False)
+        yb = fused_l2_clip(x_b, 37.0, s_q, pos_ar, 0.1, 16.0, transpose_out=True, position_is_arange=True)
+        ya.backward(dy_q)
+        yb.backward(dy_q)
+        torch.testing.assert_close(yb, ya, rtol=0, atol=0)
+        torch.testing.assert_close(x_b.grad, x_a.grad, rtol=0, atol=0)
+
+    # 3c. Non-power-of-2 dim (d_rel=24), mixed bf16 input + fp32 scale, and empty-row edge case.
     x_odd = (torch.randn((2, 19, 4, 24), device=DEV, generator=gen) * 2.5).to(torch.bfloat16)
     s_fp32 = (torch.rand((4, 24), device=DEV, generator=gen) + 0.5).float()
     dy_odd = torch.randn_like(x_odd)
@@ -707,6 +776,92 @@ def check_triton_attention_edge_cases_and_speed() -> None:
             torch.testing.assert_close(s_f.grad, s_d.grad, rtol=1e-4, atol=1e-4, msg="factorized grad_sinks mismatch")
         else:
             assert p_f.grad is None and s_f.grad is None
+
+    # Verify 2-loop sliding interior peeling + TMA/warp_specialize (K/V = 640 KiB >= 128 KiB, EVEN_L=True, gated,
+    # overwrite_bias=True, and use_wide_far=True on L=640 > ext+256) across packed doc boundaries (19, 151, 385).
+    tma_l, tma_h, tma_kv, tma_d, tma_ext = 640, 16, 4, 128, 256
+    layer.num_key_value_groups = tma_h // tma_kv
+    q_t0 = torch.randn((1, tma_h, tma_l, tma_d), device=DEV, dtype=torch.bfloat16, generator=gen)
+    k_t0 = torch.randn((1, tma_kv, tma_l, tma_d), device=DEV, dtype=torch.bfloat16, generator=gen)
+    v_t0 = torch.randn((1, tma_kv, tma_l, tma_d), device=DEV, dtype=torch.bfloat16, generator=gen)
+    b_t0 = torch.randn((1, tma_h, tma_l, tma_ext), device=DEV, dtype=torch.bfloat16, generator=gen) * 0.25
+    s_t0 = torch.randn((1, tma_h, tma_l, 1), device=DEV, dtype=torch.bfloat16, generator=gen)
+    g_t0 = torch.randn((1, tma_l, tma_h, tma_d), device=DEV, dtype=torch.bfloat16, generator=gen)
+    dy_t0 = torch.randn((1, tma_l, tma_h, tma_d), device=DEV, dtype=torch.bfloat16, generator=gen)
+    pos_packed = torch.cat(
+        [
+            torch.arange(19, device=DEV),
+            torch.arange(132, device=DEV),
+            torch.arange(234, device=DEV),
+            torch.arange(tma_l - 385, device=DEV),
+        ]
+    ).unsqueeze(0)
+    for win_t in (256, 128, None):
+        results_t: list[tuple[torch.Tensor, ...]] = []
+        for tma_val in ("0", "1"):
+            with env_pinned("HALO_INKLING2_ATTN_TMA", tma_val):
+                qt = q_t0.detach().clone().requires_grad_(True)
+                kt = k_t0.detach().clone().requires_grad_(True)
+                vt = v_t0.detach().clone().requires_grad_(True)
+                bt = b_t0.detach().clone().requires_grad_(True)
+                st = s_t0.detach().clone().requires_grad_(True)
+                gt = g_t0.detach().clone().requires_grad_(True)
+                out_t, _ = inkling2_relative_flex_attention(
+                    layer,
+                    qt,
+                    kt,
+                    vt,
+                    None,
+                    scaling=tma_d**-0.5,
+                    sliding_window=win_t,
+                    position_bias=bt,
+                    sinks=st,
+                    position_ids=pos_packed,
+                    output_gate=gt,
+                    overwrite_bias=True,
+                )
+                out_t.backward(dy_t0)
+                results_t.append((out_t.detach(), qt.grad, kt.grad, vt.grad, bt.grad, st.grad, gt.grad))
+        for idx_r, name_r in enumerate(("out", "dq", "dk", "dv", "dbias", "dsink", "dgate")):
+            torch.testing.assert_close(
+                results_t[1][idx_r],
+                results_t[0][idx_r],
+                rtol=2e-2,
+                atol=2e-2,
+                msg=f"TMA vs non-TMA win={win_t} {name_r} mismatch",
+            )
+        qr = q_t0.detach().clone().requires_grad_(True)
+        kr = k_t0.detach().clone().requires_grad_(True)
+        vr = v_t0.detach().clone().requires_grad_(True)
+        br = b_t0.detach().clone().requires_grad_(True)
+        sr = s_t0.detach().clone().requires_grad_(True)
+        gr = g_t0.detach().clone().requires_grad_(True)
+        with env_pinned("HALO_INKLING2_TRITON_ATTN", "0"):
+            out_ref, _ = inkling2_relative_flex_attention(
+                layer,
+                qr,
+                kr,
+                vr,
+                None,
+                scaling=tma_d**-0.5,
+                sliding_window=win_t,
+                position_bias=br,
+                sinks=sr,
+                position_ids=pos_packed,
+            )
+            out_ref = (out_ref.float() * torch.sigmoid(gr.float())).to(torch.bfloat16)
+            out_ref.backward(dy_t0)
+        for got, ref, name_r in (
+            (results_t[0][0], out_ref, "out"),
+            (results_t[0][1], qr.grad, "dq"),
+            (results_t[0][2], kr.grad, "dk"),
+            (results_t[0][3], vr.grad, "dv"),
+            (results_t[0][4], br.grad, "dbias"),
+            (results_t[0][5], sr.grad, "dsink"),
+            (results_t[0][6], gr.grad, "dgate"),
+        ):
+            rel = (got.float() - ref.float()).norm() / ref.float().norm().clamp(min=1e-6)
+            assert rel.item() < 2e-2, f"peeled sliding/full vs Flex win={win_t} {name_r}: rel={rel.item():.4e}"
 
     # Peak VRAM & speed at Inkling-2-Small L=16384 sliding (production factorized threshold: 2 chunks of 4 KV heads).
     layer.num_key_value_groups = 6

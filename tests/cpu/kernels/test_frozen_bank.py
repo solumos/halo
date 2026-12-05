@@ -308,7 +308,7 @@ def test_recompute_reuses_dequantized_weight_into_backward(make_bank, use_reentr
 
     # When memory headroom is tight, recompute cleanly falls back to a 3rd dequant in backward.
     dequant_calls = 0
-    monkeypatch.setattr(frozen_bank, "_has_recompute_cache_headroom", lambda _w, _a=0: False)
+    monkeypatch.setattr(frozen_bank, "_has_recompute_cache_headroom", lambda _w, _a=0, **_kw: False)
     x_tight = x.clone().requires_grad_(True)
     out_tight = torch.utils.checkpoint.checkpoint(
         lambda t: frozen_bank_grouped_mm(t, bank, offs=offs), x_tight, use_reentrant=use_reentrant

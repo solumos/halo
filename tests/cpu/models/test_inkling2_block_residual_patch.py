@@ -25,12 +25,22 @@ from halo.kernels.inkling2_glu import (
     _softcapped_swiglu_bwd_kernel,
     _softcapped_swiglu_fwd_kernel,
 )
+from halo.kernels.inkling2_norm import (
+    _MULTIHEAD_BLOCK_R,
+    _l2_clip_bwd_kernel,
+    _l2_clip_fwd_kernel,
+    _l2_clip_multihead_bwd_kernel,
+    _l2_clip_multihead_fwd_kernel,
+    _resolve_l2_clip_multihead_block_h,
+)
 from halo.kernels.inkling2_residual import (
     _q_pad,
     _residual_fused_bwd_kernel,
     _residual_fused_fwd_kernel,
     _residual_fused_launch,
+    _resolve_residual_cache_blocks,
     _resolve_residual_max_blocks,
+    _resolve_residual_num_warps,
 )
 from halo.models.families.inkling2 import (
     UPSTREAM_BLOCK_ATTENTION_RESIDUAL_FORWARD,
@@ -137,6 +147,12 @@ def test_split_tile_residual_ptx_barriers_and_no_local_spills():
             _, _, _, _, warps_bwd = _residual_fused_launch(hidden, num_q, True, backward=True)
             buckets = (1, 3, 8) if num_q == 1 else (2, 4, 8)
             for max_blocks in buckets:
+                cache_fwd = _resolve_residual_cache_blocks(
+                    max_blocks, num_q, hidden, True, True, False, torch.bfloat16, backward=False
+                )
+                eff_warps_fwd = _resolve_residual_num_warps(
+                    warps_fwd, num_q, hidden, max_blocks, cache_fwd, backward=False
+                )
                 fwd_src = ASTSource(
                     fn=_residual_fused_fwd_kernel,
                     signature={
@@ -167,16 +183,25 @@ def test_split_tile_residual_ptx_barriers_and_no_local_spills():
                         "SPLIT_TILE": True,
                         "BLOCK_H1": bh1,
                         "MAX_BLOCKS": max_blocks,
+                        "CACHE_BLOCKS": cache_fwd,
                     },
                 )
-                compiled_fwd = triton.compile(fwd_src, target=target, options={"num_warps": warps_fwd})
+                compiled_fwd = triton.compile(fwd_src, target=target, options={"num_warps": eff_warps_fwd})
                 ptx_fwd = compiled_fwd.asm["ptx"]
                 bars_fwd = ptx_fwd.count("bar.sync")
-                assert ".local" not in ptx_fwd, f"SM{cc} fwd num_q={num_q} max_blocks={max_blocks} spilled to .local!"
+                assert ".local" not in ptx_fwd, (
+                    f"SM{cc} fwd num_q={num_q} max_blocks={max_blocks} cache={cache_fwd} spilled to .local!"
+                )
                 assert bars_fwd <= 35, (
                     f"SM{cc} fwd num_q={num_q} max_blocks={max_blocks} too many bar.sync: {bars_fwd}"
                 )
 
+                cache_bwd = _resolve_residual_cache_blocks(
+                    max_blocks, num_q, hidden, True, True, False, torch.bfloat16, backward=True
+                )
+                eff_warps_bwd = _resolve_residual_num_warps(
+                    warps_bwd, num_q, hidden, max_blocks, cache_bwd, backward=True
+                )
                 bwd_src = ASTSource(
                     fn=_residual_fused_bwd_kernel,
                     signature={
@@ -214,12 +239,15 @@ def test_split_tile_residual_ptx_barriers_and_no_local_spills():
                         "SPLIT_TILE": True,
                         "BLOCK_H1": bh1,
                         "MAX_BLOCKS": max_blocks,
+                        "CACHE_BLOCKS": cache_bwd,
                     },
                 )
-                compiled_bwd = triton.compile(bwd_src, target=target, options={"num_warps": warps_bwd})
+                compiled_bwd = triton.compile(bwd_src, target=target, options={"num_warps": eff_warps_bwd})
                 ptx_bwd = compiled_bwd.asm["ptx"]
                 bars_bwd = ptx_bwd.count("bar.sync")
-                assert ".local" not in ptx_bwd, f"SM{cc} bwd num_q={num_q} max_blocks={max_blocks} spilled to .local!"
+                assert ".local" not in ptx_bwd, (
+                    f"SM{cc} bwd num_q={num_q} max_blocks={max_blocks} cache={cache_bwd} spilled to .local!"
+                )
                 assert bars_bwd <= 40, (
                     f"SM{cc} bwd num_q={num_q} max_blocks={max_blocks} too many bar.sync: {bars_bwd}"
                 )
@@ -348,16 +376,172 @@ def test_split_tile_residual_ptx_barriers_and_no_local_spills():
                 f"SM{cc} SoftcappedSwiGLU ROWS={rows_glu} SAME_GU={same_gu} bwd spilled to .local!"
             )
 
+        # Multi-head coalesced rel_bias.norm (D=16, BLOCK_H=8, BLOCK_R=32) & single-head HAS_ARANGE_POS PTX check.
+        for has_arange in (False, True):
+            mh_fwd_src = ASTSource(
+                fn=_l2_clip_multihead_fwd_kernel,
+                signature={
+                    "x_ptr": "*bf16",
+                    "scale_ptr": "*bf16",
+                    "pos_ptr": "*i64",
+                    "out_ptr": "*bf16",
+                    "norm_ptr": "*fp32",
+                    "seq_len": "i32",
+                    "num_heads": "i32",
+                    "pos_batch_stride": "i32",
+                    "pos_seq_stride": "i32",
+                    "threshold": "fp32",
+                    "alpha": "fp32",
+                    "n_floor": "fp32",
+                },
+                constexprs={
+                    "HAS_SCALE": True,
+                    "HAS_LOG_SCALE": True,
+                    "HAS_ARANGE_POS": has_arange,
+                    "TRANSPOSE_OUT": True,
+                    "SAVE_NORM": True,
+                    "BLOCK_R": _MULTIHEAD_BLOCK_R,
+                    "BLOCK_H": 8,
+                    "DIM": 16,
+                },
+            )
+            ptx_mhf = triton.compile(mh_fwd_src, target=target, options={"num_warps": 4}).asm["ptx"]
+            assert ".local" not in ptx_mhf, f"SM{cc} multihead norm fwd arange={has_arange} spilled to .local!"
+            for from_out in (True, False):
+                mh_bwd_src = ASTSource(
+                    fn=_l2_clip_multihead_bwd_kernel,
+                    signature={
+                        "x_or_out_ptr": "*bf16",
+                        "norm_ptr": "*fp32",
+                        "scale_ptr": "*bf16",
+                        "pos_ptr": "*i64",
+                        "dy_ptr": "*bf16",
+                        "dx_ptr": "*bf16",
+                        "ds_part_ptr": "*fp32",
+                        "seq_len": "i32",
+                        "num_heads": "i32",
+                        "pos_batch_stride": "i32",
+                        "pos_seq_stride": "i32",
+                        "threshold": "fp32",
+                        "alpha": "fp32",
+                        "n_floor": "fp32",
+                    },
+                    constexprs={
+                        "HAS_SCALE": True,
+                        "HAS_LOG_SCALE": True,
+                        "HAS_ARANGE_POS": has_arange,
+                        "TRANSPOSE_OUT": True,
+                        "FROM_OUT": from_out,
+                        "WRITE_X": True,
+                        "WRITE_SCALE": not from_out,
+                        "BLOCK_R": _MULTIHEAD_BLOCK_R,
+                        "BLOCK_H": 8,
+                        "DIM": 16,
+                    },
+                )
+                ptx_mhb = triton.compile(mh_bwd_src, target=target, options={"num_warps": 4}).asm["ptx"]
+                assert ".local" not in ptx_mhb, (
+                    f"SM{cc} multihead norm bwd arange={has_arange} from_out={from_out} spilled to .local!"
+                )
+        q_fwd_src = ASTSource(
+            fn=_l2_clip_fwd_kernel,
+            signature={
+                "x_ptr": "*bf16",
+                "scale_ptr": "*bf16",
+                "pos_ptr": "*bf16",
+                "out_ptr": "*bf16",
+                "norm_ptr": "*fp32",
+                "n_tokens": "i32",
+                "seq_len": "i32",
+                "num_heads": "i32",
+                "dim": "i32",
+                "pos_batch_stride": "i32",
+                "pos_seq_stride": "i32",
+                "threshold": "fp32",
+                "alpha": "fp32",
+                "n_floor": "fp32",
+            },
+            constexprs={
+                "HAS_SCALE": True,
+                "HAS_LOG_SCALE": True,
+                "HAS_MULTI_BATCH": False,
+                "TRANSPOSE_OUT": True,
+                "SAVE_NORM": True,
+                "EVEN_D": True,
+                "EVICT_STREAMING": True,
+                "BLOCK_R": 32,
+                "BLOCK_D": 128,
+                "HAS_ARANGE_POS": True,
+            },
+        )
+        assert ".local" not in triton.compile(q_fwd_src, target=target, options={"num_warps": 4}).asm["ptx"]
+        q_bwd_src = ASTSource(
+            fn=_l2_clip_bwd_kernel,
+            signature={
+                "x_or_out_ptr": "*bf16",
+                "norm_ptr": "*fp32",
+                "scale_ptr": "*bf16",
+                "pos_ptr": "*bf16",
+                "dy_ptr": "*bf16",
+                "dx_ptr": "*bf16",
+                "ds_part_ptr": "*bf16",
+                "n_tokens": "i32",
+                "seq_len": "i32",
+                "num_heads": "i32",
+                "dim": "i32",
+                "pos_batch_stride": "i32",
+                "pos_seq_stride": "i32",
+                "threshold": "fp32",
+                "alpha": "fp32",
+                "n_floor": "fp32",
+            },
+            constexprs={
+                "HAS_SCALE": True,
+                "HAS_LOG_SCALE": True,
+                "HAS_MULTI_BATCH": False,
+                "TRANSPOSE_OUT": True,
+                "FROM_OUT": True,
+                "WRITE_X": True,
+                "WRITE_SCALE": False,
+                "EVEN_D": True,
+                "EVICT_STREAMING": True,
+                "BLOCK_R": 32,
+                "BLOCK_D": 128,
+                "HAS_ARANGE_POS": True,
+            },
+        )
+        assert ".local" not in triton.compile(q_bwd_src, target=target, options={"num_warps": 8}).asm["ptx"]
+
 
 def test_resolve_residual_max_blocks_bucketing():
     """Hot fused-RMSNorm SPLIT_TILE paths bucket ``num_blocks`` into ``{1,3,8}`` (1q) / ``{2,4,8}`` (3q); all
-    other paths stay on ``8``."""
+    other paths stay on ``8``, and ``CACHE_BLOCKS`` / multi-head norm selectors obey dtype & hidden guards."""
     assert [_resolve_residual_max_blocks(k, 1, True, True, False) for k in range(9)] == [1, 1, 3, 3, 8, 8, 8, 8, 8]
     assert [_resolve_residual_max_blocks(k, 3, True, True, False) for k in range(9)] == [2, 2, 2, 4, 4, 8, 8, 8, 8]
     assert _resolve_residual_max_blocks(1, 1, True, True, True) == 8
     assert _resolve_residual_max_blocks(1, 1, False, True, False) == 8
     assert _resolve_residual_max_blocks(1, 1, True, False, False) == 8
     assert _resolve_residual_max_blocks(1, 2, True, True, False) == 8
+    # CACHE_BLOCKS & warp count rules
+    assert _resolve_residual_cache_blocks(1, 1, 4608, True, True, False, torch.float32, backward=False)
+    assert not _resolve_residual_cache_blocks(3, 1, 4608, True, True, False, torch.float32, backward=False)
+    assert _resolve_residual_cache_blocks(8, 1, 4608, True, True, False, torch.bfloat16, backward=True)
+    assert not _resolve_residual_cache_blocks(8, 1, 6144, True, True, False, torch.bfloat16, backward=True)
+    assert _resolve_residual_cache_blocks(2, 3, 4608, True, True, False, torch.bfloat16, backward=False)
+    assert not _resolve_residual_cache_blocks(2, 3, 4608, True, True, False, torch.bfloat16, backward=True)
+    assert _resolve_residual_num_warps(4, 1, 4608, 1, True, backward=False) == 4
+    assert _resolve_residual_num_warps(4, 1, 4608, 1, True, backward=True) == 8
+    assert _resolve_residual_num_warps(4, 1, 4608, 8, True, backward=False) == 8
+    assert _resolve_residual_num_warps(4, 1, 2304, 8, True, backward=True) == 4
+    # Multi-head norm selector
+    assert _resolve_l2_clip_multihead_block_h(16, 48, 2) == 8
+    assert _resolve_l2_clip_multihead_block_h(16, 24, 2) == 8
+    assert _resolve_l2_clip_multihead_block_h(16, 4, 2) == 1
+    assert _resolve_l2_clip_multihead_block_h(16, 48, 4) == 8
+    assert _resolve_l2_clip_multihead_block_h(32, 16, 2) == 4
+    assert _resolve_l2_clip_multihead_block_h(32, 16, 4) == 1
+    assert _resolve_l2_clip_multihead_block_h(128, 48, 2) == 1
+    assert _resolve_l2_clip_multihead_block_h(24, 48, 2) == 1
 
 
 if __name__ == "__main__":

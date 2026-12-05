@@ -826,7 +826,7 @@ def check_cross_layer_dx_blocks_accum() -> None:
 
             blks_f = [b.clone().requires_grad_(True) for b in blks]
             part_f = part.clone().requires_grad_(True)
-            use_boxes = n_blk in (1, 2)
+            use_boxes = n_blk in (1, 2, 3, 8)
             skip_val = (
                 torch.randn(1, 24, HIDDEN, device=DEV, dtype=torch.bfloat16, generator=gen) if use_boxes else None
             )
