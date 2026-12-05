@@ -1180,7 +1180,9 @@ def _wrap_upstream_lce_forward(orig_forward: Callable) -> Callable:
         return orig_forward
     sig = inspect.signature(orig_forward)
     params = sig.parameters
-    if "labels" not in params or "shift_labels" not in params:
+    has_shift_labels = "shift_labels" in params
+    var_kw_name = next((n for n, p in params.items() if p.kind is inspect.Parameter.VAR_KEYWORD), None)
+    if "labels" not in params or not (has_shift_labels or var_kw_name is not None):
         return orig_forward
     has_skip_logits = "skip_logits" in params
     has_logits_to_keep = "logits_to_keep" in params
@@ -1196,7 +1198,12 @@ def _wrap_upstream_lce_forward(orig_forward: Callable) -> Callable:
         skip_logits = arguments.get("skip_logits") if has_skip_logits else None
         logits_to_keep = arguments.get("logits_to_keep", 0) if has_logits_to_keep else 0
         labels = arguments.get("labels")
-        shift_labels = arguments.get("shift_labels")
+        extra_kw = arguments.get(var_kw_name) if var_kw_name is not None else None
+        shift_labels = (
+            arguments.get("shift_labels")
+            if has_shift_labels
+            else (extra_kw.get("shift_labels") if extra_kw is not None else None)
+        )
         if (
             skip_logits is False
             or not (isinstance(logits_to_keep, int) and logits_to_keep == 0)
@@ -1209,7 +1216,10 @@ def _wrap_upstream_lce_forward(orig_forward: Callable) -> Callable:
             return orig_forward(self, *args, **kwargs)
         if shift_labels is None:
             shift_labels = _shift_causal_labels(labels, ignore_index)
-            bound.arguments["shift_labels"] = shift_labels
+            if has_shift_labels:
+                arguments["shift_labels"] = shift_labels
+            else:
+                arguments[var_kw_name] = {**(extra_kw or {}), "shift_labels": shift_labels}
         attention_mask = arguments.get("attention_mask") if has_attention_mask else None
         flash_mask_check = resolve_flash_mask_check(attention_mask)
         flat_targets = shift_labels.reshape(-1)

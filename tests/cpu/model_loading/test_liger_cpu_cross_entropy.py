@@ -4,7 +4,9 @@ import inspect
 import os
 import subprocess
 import sys
+import types
 
+import liger_kernel.transformers.model.gpt_oss as liger_gpt_oss_modeling
 import pytest
 import torch
 import torch.nn.functional as F
@@ -246,9 +248,10 @@ def test_upstream_lce_pre_forward_hoist_orders_sync_and_clears_stash(monkeypatch
     consumed = []
 
     def fake_upstream_lce_forward(
-        self, input_ids=None, attention_mask=None, labels=None, shift_labels=None, skip_logits=None, logits_to_keep=0
+        self, input_ids=None, attention_mask=None, labels=None, skip_logits=None, logits_to_keep=0, **kwargs
     ):
         order.append("backbone")
+        shift_labels = kwargs.get("shift_labels")
         assert shift_labels is not None
         consumed.append(cross_entropy._consume_stashed_precomputed_active(shift_labels.reshape(-1)))
         if getattr(self, "boom", False):
@@ -275,10 +278,16 @@ def test_upstream_lce_pre_forward_hoist_orders_sync_and_clears_stash(monkeypatch
     monkeypatch.setattr(cross_entropy, "resolve_flash_mask_check", fake_resolve_mask)
     monkeypatch.setattr(cross_entropy, "ensure_flash_mask_memo", fake_ensure_memo)
 
-    fake_mod = type("FakeMod", (), {"_FakeUpstreamModel": _FakeUpstreamModel})()
+    # Real upstream gpt_oss lce_forward (uses **kwargs for shift_labels) must be wrappable.
+    wrapped_real = cross_entropy._wrap_upstream_lce_forward(liger_gpt_oss_modeling.lce_forward)
+    assert wrapped_real is not liger_gpt_oss_modeling.lce_forward
+    assert getattr(wrapped_real, cross_entropy._UPSTREAM_LCE_HOIST_ATTR, False) is True
+
+    fake_mod = types.SimpleNamespace(_FakeUpstreamModel=_FakeUpstreamModel)
     cross_entropy.install_upstream_lce_pre_forward_hoist(fake_mod)
     # Idempotent: wrapping twice keeps the same wrapper object.
     wrapped_once = _FakeUpstreamModel.forward
+    assert wrapped_once is not fake_upstream_lce_forward
     cross_entropy.install_upstream_lce_pre_forward_hoist(fake_mod)
     assert _FakeUpstreamModel.forward is wrapped_once
 
