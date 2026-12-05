@@ -80,8 +80,8 @@ def _hooks_or_debug_active(kernel: JITFunction) -> bool:
     if rt is None:
         return False
     return bool(
-        getattr(rt, "launch_enter_hook", None) is not None
-        or getattr(rt, "launch_exit_hook", None) is not None
+        getattr(rt, "launch_enter_hook", None)
+        or getattr(rt, "launch_exit_hook", None)
         or getattr(rt, "debug", False)
     )
 
