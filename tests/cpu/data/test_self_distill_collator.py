@@ -625,7 +625,7 @@ def test_encode_self_distill_batch_matches_row_and_checks_length_and_alignment(m
     no-teacher, and SIMD hintless cases."""
     tok = _tokenizer()
     collator = _collator(tok)
-    rows = [_row("What is 2+2?", "4"), _row("Capital of France?", "Paris", answer="Paris")]
+    rows = [_row("What is 2+2?", "4"), _row("Capital of France?", "Paris")]
     batch = {k: [r[k] for r in rows] for k in rows[0]}
 
     got = encode_self_distill_batch(batch, collator)

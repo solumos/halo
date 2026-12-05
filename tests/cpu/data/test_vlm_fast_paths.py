@@ -597,9 +597,8 @@ def test_vlm_preference_and_self_distill_dedup_image_processor_calls() -> None:
         def __call__(self, text, images=None, padding=True, return_tensors="pt", add_special_tokens=False, **kwargs):
             # Real HF VLM processors (Qwen-VL, Gemma3, Mistral3) read attributes off self.image_processor during __call__.
             assert self.image_processor.merge_size == 2
-            enc = super().__call__(
-                text=text,
-                images=None,
+            enc = self.tokenizer(
+                text,
                 padding=padding,
                 return_tensors=return_tensors,
                 add_special_tokens=add_special_tokens,
@@ -714,7 +713,7 @@ def test_peek_bpe_family_from_path_reads_past_large_added_tokens_header(tmp_path
     }
     tok_dir = tmp_path / "muse_like"
     tok_dir.mkdir()
-    (tok_dir / "tokenizer.json").write_text(json.dumps(big_tok), encoding="utf-8")
+    (tok_dir / "tokenizer.json").write_text(json.dumps(big_tok, indent=2), encoding="utf-8")
     assert (tok_dir / "tokenizer.json").stat().st_size > 300_000
     assert peek_bpe_family_from_path(str(tok_dir)) == (3, False)
 
