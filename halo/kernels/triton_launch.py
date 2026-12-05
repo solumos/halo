@@ -73,6 +73,19 @@ def _get_kernel_meta(kernel: JITFunction, n_pos: int) -> _KernelMeta:
     return meta
 
 
+def _hook_active(hook: Any) -> bool:
+    if hook is None:
+        return False
+    is_empty = getattr(hook, "is_empty", None)
+    if callable(is_empty):
+        return not is_empty()
+    for attr in ("calls", "hooks", "_hooks", "_calls"):
+        items = getattr(hook, attr, None)
+        if items is not None:
+            return bool(items)
+    return True
+
+
 def _hooks_or_debug_active(kernel: JITFunction) -> bool:
     if getattr(kernel, "pre_run_hooks", None):
         return True
@@ -80,8 +93,8 @@ def _hooks_or_debug_active(kernel: JITFunction) -> bool:
     if rt is None:
         return False
     return bool(
-        getattr(rt, "launch_enter_hook", None)
-        or getattr(rt, "launch_exit_hook", None)
+        _hook_active(getattr(rt, "launch_enter_hook", None))
+        or _hook_active(getattr(rt, "launch_exit_hook", None))
         or getattr(rt, "debug", False)
     )
 
