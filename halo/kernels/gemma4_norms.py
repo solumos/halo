@@ -45,18 +45,15 @@ def supports_triple_rmsnorm(
         and w2.shape == (hidden,)
     ):
         return False
-    if router_scale is not None and (
-        not router_scale.is_cuda
-        or router_scale.dtype != x.dtype
-        or router_scale.shape != (hidden,)
-        or router_root_size is None
-        or not isinstance(router_root_size, torch.Tensor)
-        or not router_root_size.is_cuda
-        or router_root_size.numel() != 1
-        or router_root_size.dtype != x.dtype
-    ):
-        return False
-    return True
+    return router_scale is None or (
+        router_scale.is_cuda
+        and router_scale.dtype == x.dtype
+        and router_scale.shape == (hidden,)
+        and isinstance(router_root_size, torch.Tensor)
+        and router_root_size.is_cuda
+        and router_root_size.numel() == 1
+        and router_root_size.dtype == x.dtype
+    )
 
 
 def supports_fused_residual_add_scale(residual: torch.Tensor, hidden: torch.Tensor, scale: torch.Tensor) -> bool:
