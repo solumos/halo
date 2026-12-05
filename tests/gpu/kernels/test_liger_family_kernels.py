@@ -17,7 +17,10 @@ from transformers.models.auto.configuration_auto import CONFIG_MAPPING
 
 from halo.distributed.expert_parallel.config import EPConfig
 from halo.distributed.expert_parallel.parallelize import apply_ep_layers
-from halo.model_loading.liger.cross_entropy import liger_fused_linear_cross_entropy
+from halo.model_loading.liger.cross_entropy import (
+    _SyncFreeFusedLinearCrossEntropy,
+    liger_fused_linear_cross_entropy,
+)
 from halo.model_loading.liger.family_specs import LIGER_FAMILY_SPECS
 from halo.models.families.inkling2 import apply_inkling2_patches
 from tests.common.ep_reference import compare_grad, ep_layers
@@ -490,7 +493,64 @@ def _check_flce_ignored_row_compaction(device) -> None:
     _run_pair(target_half, "mean", False, False, float("nan"), 30.0)
     _run_pair(target_all_ign, "mean", True, True, 1.0, 30.0)
     _run_pair(target_all_ign, "sum", False, False, float("nan"), 30.0)
-    log("  flce_ignored_row_compaction (50%/100% ignored, mean/sum, softcap/plain, NaN grad): PASS")
+
+    # Argmax-free y_beaten token_accuracy parity (return_token_accuracy=True, return_predicted_tokens=False) across
+    # exact left/right ties within and across 8192-column blocks and in the partial tail block.
+    v_tie = 20000  # 2 full 8192 blocks (0..16383) + tail block (16384..19999)
+    h_tie = torch.eye(8, device=device, dtype=torch.float32)
+    w_tie = torch.full((v_tie, 8), -2.0, device=device, dtype=torch.float32)
+    y_tie = torch.tensor([10000, 10000, 10000, 10000, 10000, 18000, 18000, 18000], device=device, dtype=torch.int64)
+    # Row 0: unique winner at y=10000 -> 1
+    w_tie[10000, 0] = 5.0
+    # Row 1: exact tie in earlier full block (c=100 < 8192 <= y=10000) -> 0
+    w_tie[10000, 1] = 5.0
+    w_tie[100, 1] = 5.0
+    # Row 2: exact tie in same full block to the left (c=9000 < y=10000) -> 0
+    w_tie[10000, 2] = 5.0
+    w_tie[9000, 2] = 5.0
+    # Row 3: exact tie in same full block to the right (y=10000 < c=11000) -> 1
+    w_tie[10000, 3] = 5.0
+    w_tie[11000, 3] = 5.0
+    # Row 4: exact tie in later tail block (y=10000 < c=17000) -> 1
+    w_tie[10000, 4] = 5.0
+    w_tie[17000, 4] = 5.0
+    # Row 5: unique winner in tail block (y=18000) -> 1
+    w_tie[18000, 5] = 5.0
+    # Row 6: exact tie in tail block to the left (c=17500 < y=18000) -> 0
+    w_tie[18000, 6] = 5.0
+    w_tie[17500, 6] = 5.0
+    # Row 7: exact tie in tail block to the right (y=18000 < c=19500) -> 1
+    w_tie[18000, 7] = 5.0
+    w_tie[19500, 7] = 5.0
+    expected_acc = 5.0 / 8.0
+    for sc in (30.0, None):
+        out_fast = liger_fused_linear_cross_entropy(
+            h_tie, w_tie, y_tie, softcap=sc, return_token_accuracy=True, return_predicted_tokens=False
+        )
+        out_pred = liger_fused_linear_cross_entropy(
+            h_tie, w_tie, y_tie, softcap=sc, return_token_accuracy=True, return_predicted_tokens=True
+        )
+        torch.testing.assert_close(
+            out_fast.token_accuracy, torch.tensor(expected_acc, device=device), rtol=0, atol=1e-6
+        )
+        torch.testing.assert_close(out_fast.token_accuracy, out_pred.token_accuracy, rtol=0, atol=1e-6)
+    # Also exercise HAS_SOFTCAP=False in _softcap_scale_ce_kernel via valid_vocab truncation + boundary y (0, 8192,
+    # 18999) + decoy logit in padded tail + NaN target logit (must report 0.0 accuracy).
+    h_b = torch.eye(4, device=device, dtype=torch.float32)
+    w_b = torch.full((v_tie, 4), -2.0, device=device, dtype=torch.float32)
+    y_b = torch.tensor([0, 8192, 18999, 100], device=device, dtype=torch.int64)
+    w_b[0, 0] = 5.0
+    w_b[19500, 0] = 9.0  # padded tail beyond valid_vocab=19000 must be ignored -> row 0 wins (1)
+    w_b[8192, 1] = 5.0
+    w_b[8191, 1] = 5.0  # tie in preceding block right at boundary -> row 1 beaten (0)
+    w_b[18999, 2] = 5.0
+    w_b[19100, 2] = 9.0  # padded tail ignored -> row 2 wins (1)
+    w_b[100, 3] = float("nan")  # NaN target logit -> must report 0 (beaten)
+    _, acc_trunc, _ = _SyncFreeFusedLinearCrossEntropy.apply(
+        h_b, w_b, y_b, None, -100, "mean", None, torch.float32, True, False, 1.0, 19000, None
+    )
+    torch.testing.assert_close(acc_trunc, torch.tensor(0.5, device=device), rtol=0, atol=1e-6)
+    log("  flce_ignored_row_compaction (50%/100% ignored, mean/sum, softcap/plain, NaN grad, y_beaten ties): PASS")
 
 
 @gpu_test_main(min_world_size=1, prefix="test_liger_family_kernels")

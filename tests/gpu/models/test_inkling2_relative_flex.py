@@ -762,6 +762,100 @@ def check_triton_attention_edge_cases_and_speed() -> None:
         f"factorized peak {mem_fac:.2f} GiB should save >35% vs dense {mem_dense:.2f} GiB"
     )
 
+    # Packed non-aligned multi-doc full attention (L=400+300, W=None, E=64): exercises bwd_dkv far-loop
+    # q0 + BLOCK_M <= q_end fast path AND doc-boundary partial tile, plus fwd/bwd_dq k0 >= first_q_max transition.
+    p_doc = torch.cat([torch.arange(400, device=DEV), torch.arange(300, device=DEV)]).unsqueeze(0)
+    q_pd = torch.randn(1, 6, 700, 64, device=DEV, dtype=torch.float32, generator=gen)
+    k_pd = torch.randn(1, 2, 700, 64, device=DEV, dtype=torch.float32, generator=gen)
+    v_pd = torch.randn(1, 2, 700, 64, device=DEV, dtype=torch.float32, generator=gen)
+    b_pd = torch.randn(1, 6, 700, 64, device=DEV, dtype=torch.float32, generator=gen)
+    s_pd = torch.randn(1, 6, 700, 1, device=DEV, dtype=torch.float32, generator=gen)
+    dy_pd = torch.randn(1, 700, 6, 64, device=DEV, dtype=torch.float32, generator=gen)
+    q_t, k_t, v_t, b_t, s_t = (t.clone().requires_grad_(True) for t in (q_pd, k_pd, v_pd, b_pd, s_pd))
+    q_e, k_e, v_e, b_e, s_e = (t.clone().requires_grad_(True) for t in (q_pd, k_pd, v_pd, b_pd, s_pd))
+    out_t, _ = inkling2_relative_flex_attention(
+        layer,
+        q_t,
+        k_t,
+        v_t,
+        None,
+        scaling=64**-0.5,
+        sliding_window=None,
+        position_bias=b_t,
+        sinks=s_t,
+        position_ids=p_doc,
+    )
+    out_t.backward(dy_pd)
+    # Run each document independently as reference.
+    for s0, s1 in ((0, 400), (400, 700)):
+        out_sub, _ = inkling2_relative_flex_attention(
+            layer,
+            q_e[:, :, s0:s1],
+            k_e[:, :, s0:s1],
+            v_e[:, :, s0:s1],
+            None,
+            scaling=64**-0.5,
+            sliding_window=None,
+            position_bias=b_e[:, :, s0:s1],
+            sinks=s_e[:, :, s0:s1],
+            position_ids=torch.arange(s1 - s0, device=DEV).unsqueeze(0),
+        )
+        out_sub.backward(dy_pd[:, s0:s1])
+        torch.testing.assert_close(out_t[:, s0:s1], out_sub, rtol=1e-4, atol=1e-4)
+    for g_t, g_e in (
+        (q_t.grad, q_e.grad),
+        (k_t.grad, k_e.grad),
+        (v_t.grad, v_e.grad),
+        (b_t.grad, b_e.grad),
+        (s_t.grad, s_e.grad),
+    ):
+        torch.testing.assert_close(g_t, g_e, rtol=1e-4, atol=1e-4)
+
+    # Fused _sum_split_g_cast_kernel with true BSHD-transposed k/v, EVEN_D=False (D=77), and partial need_dv-only.
+    sg_layer = _Layer()
+    sg_layer.num_key_value_groups = 6
+    q_sg_bshd = torch.randn(2, 131, 12, 77, device=DEV, dtype=torch.float32, generator=gen)
+    k_sg_bshd = torch.randn(2, 131, 2, 77, device=DEV, dtype=torch.float32, generator=gen)
+    v_sg_bshd = torch.randn(2, 131, 2, 77, device=DEV, dtype=torch.float32, generator=gen)
+    b_sg = torch.randn(2, 12, 131, 32, device=DEV, dtype=torch.float32, generator=gen)
+    s_sg = torch.randn(2, 12, 131, 1, device=DEV, dtype=torch.float32, generator=gen)
+    dy_sg = torch.randn(2, 131, 12, 77, device=DEV, dtype=torch.float32, generator=gen)
+    p_sg = torch.arange(131, device=DEV).unsqueeze(0).expand(2, -1)
+    v_sg_f = v_sg_bshd.clone().transpose(1, 2).detach().requires_grad_(True)
+    v_sg_e = v_sg_bshd.clone().transpose(1, 2).detach().requires_grad_(True)
+    out_sg_f, _ = inkling2_relative_flex_attention(
+        sg_layer,
+        q_sg_bshd.transpose(1, 2),
+        k_sg_bshd.transpose(1, 2),
+        v_sg_f,
+        None,
+        scaling=77**-0.5,
+        sliding_window=None,
+        position_bias=b_sg,
+        sinks=s_sg,
+        position_ids=p_sg,
+    )
+    out_sg_f.backward(dy_sg)
+    assert v_sg_f.grad.transpose(1, 2).is_contiguous(), "grad_v must preserve BSHD-transposed strides"
+    idx_sg = torch.arange(131, device=DEV)
+    dist_sg = idx_sg[:, None] - idx_sg[None, :]
+    dense_mask_sg = torch.where(dist_sg >= 0, 0.0, float("-inf"))[None, None, :, :].expand(2, 1, -1, -1)
+    gather_sg = dist_sg.clamp(0, 31)[None, None].expand(2, 12, -1, -1)
+    dense_bias_sg = b_sg.gather(-1, gather_sg).masked_fill((dist_sg < 0) | (dist_sg >= 32), 0.0)
+    out_sg_e, _ = inkling2_modeling.eager_attention_forward(
+        sg_layer,
+        q_sg_bshd.transpose(1, 2),
+        k_sg_bshd.transpose(1, 2),
+        v_sg_e,
+        dense_mask_sg,
+        scaling=77**-0.5,
+        position_bias=dense_bias_sg,
+        sinks=s_sg,
+    )
+    out_sg_e.backward(dy_sg)
+    torch.testing.assert_close(out_sg_f, out_sg_e, rtol=1e-4, atol=1e-4)
+    torch.testing.assert_close(v_sg_f.grad, v_sg_e.grad, rtol=1e-4, atol=1e-4)
+
 
 def check_fused_output_gate_attention() -> None:
     """Fused Triton attention output-gate epilogue (dense + factorized): exact fwd/bwd parity across extreme gates,

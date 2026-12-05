@@ -46,7 +46,13 @@ def env_flag(name: str, default: bool = False) -> bool:
     """Boolean env var, any case: ``1/true/yes/on`` → True, ``0/false/no/off`` → False, unset → ``default``. Any other
     value warns once per name and falls back to ``default``, so a typo cannot flip a default-on knob off."""
     raw = os.environ.get(name)
-    if not _is_set(raw):
+    if raw is None:
+        return default
+    if raw == "1":
+        return True
+    if raw == "0":
+        return False
+    if not raw.strip():
         return default
     value = parse_flag(raw)
     if value is not None:

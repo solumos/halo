@@ -65,6 +65,9 @@ UPSTREAM_MESSAGE_ATTENTION_RESIDUAL_FORWARD = inkling2_loop_modeling.Inkling2Loo
 
 # Plain frozen projections at or below this output width pack with LoRA A weights into one bandwidth-bound GEMM.
 _TINY_PROJ_MAX_OUT = 128
+# At >=4096 tokens, start attention LoRA / shared-proj outputs from the write-only bandwidth-bound LoRA GEMM so the
+# compute-bound base addmm_ hides the read-modify-write in its TensorCore epilogue.
+_LORA_FIRST_MIN_TOKENS = 4096
 # Set on the forward's ``position_ids``: per kernel size, the convolution taps that cross a document start, and
 # whether a row restarts.
 _CROSSING_TAPS_ATTR = "_inkling2_crossing_taps"
@@ -266,8 +269,12 @@ class _FusedFrozenBaseLoraLinear(torch.autograd.Function):
         a = lora_a_weight if lora_a_weight.dtype == compute_dtype else lora_a_weight.to(compute_dtype)
         b = lora_b_weight if lora_b_weight.dtype == compute_dtype else lora_b_weight.to(compute_dtype)
         h = torch.mm(x_2d, a.t())
-        out = torch.mm(x_2d, w.t())
-        out.addmm_(h, b.t(), alpha=scaling)
+        if x_2d.shape[0] >= _LORA_FIRST_MIN_TOKENS:
+            out = _scaled_mm(h, b.t(), scaling)
+            out.addmm_(x_2d, w.t())
+        else:
+            out = torch.mm(x_2d, w.t())
+            out.addmm_(h, b.t(), alpha=scaling)
         ctx.save_for_backward(x_2d, h, w, a, b)
         ctx.meta = (scaling, in_shape, x.dtype, lora_a_weight.dtype, lora_b_weight.dtype, compute_dtype)
         return out.view(*in_shape[:-1], w.shape[0])
@@ -300,8 +307,12 @@ class _FusedFrozenBaseLoraLinear(torch.autograd.Function):
                 grad_a = grad_a.to(a_dtype)
         grad_x = None
         if need_x:
-            grad_x = torch.mm(dy_2d, w)
-            grad_x.addmm_(dh, a)
+            if dy_2d.shape[0] >= _LORA_FIRST_MIN_TOKENS:
+                grad_x = torch.mm(dh, a)
+                grad_x.addmm_(dy_2d, w)
+            else:
+                grad_x = torch.mm(dy_2d, w)
+                grad_x.addmm_(dh, a)
             if grad_x.dtype != x_dtype:
                 grad_x = grad_x.to(x_dtype)
             grad_x = grad_x.view(in_shape)
@@ -511,15 +522,26 @@ class _FusedSharedInputProjections(torch.autograd.Function):
                     tiny_out_by_slot[slot_i] = t_out
 
         lora_pos = {slot_i: pos for pos, slot_i in enumerate(lora_slot_indices)}
+        lora_first = x_2d.shape[0] >= _LORA_FIRST_MIN_TOKENS
+        zero_fwd = (
+            _get_zero_scalar(x_2d.device, compute_dtype)
+            if (lora_first and any(slot_meta[i][1] != 1.0 for i in lora_pos))
+            else None
+        )
         outs: list[torch.Tensor] = []
         for idx in range(n_slots):
             if idx in tiny_out_by_slot:
                 out = tiny_out_by_slot[idx]
+            elif idx in lora_pos:
+                pos = lora_pos[idx]
+                if lora_first:
+                    out = _scaled_mm(h_by_slot[idx], lora_bs[pos].t(), slot_meta[idx][1], zero=zero_fwd)
+                    out.addmm_(x_2d, ws[idx].t())
+                else:
+                    out = torch.mm(x_2d, ws[idx].t())
+                    out.addmm_(h_by_slot[idx], lora_bs[pos].t(), alpha=slot_meta[idx][1])
             else:
                 out = torch.mm(x_2d, ws[idx].t())
-                if idx in lora_pos:
-                    pos = lora_pos[idx]
-                    out.addmm_(h_by_slot[idx], lora_bs[pos].t(), alpha=slot_meta[idx][1])
             outs.append(out.view(*in_shape[:-1], slot_meta[idx][0]))
 
         need_x = ctx.needs_input_grad[0]
@@ -674,13 +696,8 @@ class _FusedSharedInputProjections(torch.autograd.Function):
 
         grad_x = None
         if need_x:
-            for idx, dy in enumerate(dys):
-                if dy is None or idx in tiny_slot_set:
-                    continue
-                if grad_x is None:
-                    grad_x = torch.mm(dy, ws[idx])
-                else:
-                    grad_x.addmm_(dy, ws[idx])
+            dy_small = None
+            w_small = None
             if total_small_cols > 0:
                 if packed_small_dy is not None:
                     for idx in active_tiny_slots:
@@ -699,6 +716,16 @@ class _FusedSharedInputProjections(torch.autograd.Function):
                 else:
                     small_dx_w = [*active_a, *(ws[idx] for idx in active_tiny_slots)]
                     w_small = small_dx_w[0] if len(small_dx_w) == 1 else torch.cat(small_dx_w, dim=0)
+                if n_rows >= _LORA_FIRST_MIN_TOKENS:
+                    grad_x = torch.mm(dy_small, w_small)
+            for idx, dy in enumerate(dys):
+                if dy is None or idx in tiny_slot_set:
+                    continue
+                if grad_x is None:
+                    grad_x = torch.mm(dy, ws[idx])
+                else:
+                    grad_x.addmm_(dy, ws[idx])
+            if dy_small is not None and n_rows < _LORA_FIRST_MIN_TOKENS:
                 if grad_x is None:
                     grad_x = torch.mm(dy_small, w_small)
                 else:
