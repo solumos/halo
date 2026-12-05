@@ -34,6 +34,12 @@ _FLAG_LAST_ASSISTANT = 1
 _FLAG_LAST_TOOL_CALL = 2
 _WORKER_SCRIPT = str(Path(__file__).resolve())
 _SPECIAL_TOKEN_ATTRS = ("bos_token", "eos_token", "pad_token", "unk_token", "sep_token", "cls_token", "mask_token")
+_BASE_RENDER_KWARGS: dict[str, Any] = {
+    "tools": None,
+    "documents": None,
+    "continue_final_message": False,
+    "add_generation_prompt": False,
+}
 
 
 def _tojson(
@@ -54,7 +60,7 @@ def _strftime_now(fmt: str) -> str:
     return datetime.datetime.now().strftime(fmt)
 
 
-def compile_jinja_template(template_str: str) -> jinja2.Template:
+def _compile_jinja_template(template_str: str) -> jinja2.Template:
     """Compile a HF chat template with ``transformers``'s sandboxed Jinja2 environment."""
     env = ImmutableSandboxedEnvironment(
         trim_blocks=True,
@@ -85,14 +91,6 @@ def _collect_special_tokens(tokenizer: Any) -> dict[str, Any] | None:
             if isinstance(val, str):
                 specials[attr] = val
     return specials
-
-
-_BASE_RENDER_KWARGS: dict[str, Any] = {
-    "tools": None,
-    "documents": None,
-    "continue_final_message": False,
-    "add_generation_prompt": False,
-}
 
 
 def _is_plain_feature_dict(feat: Any) -> bool:
@@ -129,7 +127,7 @@ def extract_jinja_render_spec(
     if specials is None:
         return None
     try:
-        compiled = compile_jinja_template(template_str)
+        compiled = _compile_jinja_template(template_str)
         render_ctx = {**_BASE_RENDER_KWARGS, **specials, **static_kwargs}
         for conv, expected in zip(sample_conversations, expected_renders, strict=True):
             got = compiled.render(messages=conv, **render_ctx)
@@ -180,7 +178,7 @@ def _resolve_worker_conversation(conv: Any, *, wire_form_ok: bool) -> Any:
 
 
 def _render_chat_worker_slice(cfg: dict[str, Any], table: pa.Table, start: int, end: int) -> pa.Table:
-    compiled = compile_jinja_template(cfg["template_str"])
+    compiled = _compile_jinja_template(cfg["template_str"])
     render_ctx = {**_BASE_RENDER_KWARGS, **cfg["special_tokens"], **cfg["static_kwargs"]}
     conv_field = cfg["conv_field"]
     system_prompt = cfg["system_prompt"]
@@ -212,7 +210,7 @@ def _render_chat_worker_slice(cfg: dict[str, Any], table: pa.Table, start: int, 
 
 
 def _render_pref_worker_slice(cfg: dict[str, Any], table: pa.Table, start: int, end: int) -> pa.Table:
-    compiled = compile_jinja_template(cfg["template_str"])
+    compiled = _compile_jinja_template(cfg["template_str"])
     render_ctx = {**_BASE_RENDER_KWARGS, **cfg["special_tokens"]}
     needed = cfg["needed_columns"]
     wire_form_ok = cfg["wire_form_ok"]

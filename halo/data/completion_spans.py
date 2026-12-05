@@ -439,6 +439,22 @@ def mask_batch_to_completion_spans(
     return batch
 
 
+def build_full_sequence_labels_list(
+    input_ids: list[int],
+    attention_mask: list[int],
+    extra_ignore_token_ids: tuple[int, ...] = (),
+) -> list[int]:
+    """List-native equivalent of ``build_training_labels(..., train_on_completions_only=False, attention_mask=...)``,
+    masking ``attention_mask == 0`` and ``extra_ignore_token_ids`` without tensor round-trips."""
+    if not extra_ignore_token_ids:
+        return [tok if mask != 0 else LABEL_IGNORE_INDEX for tok, mask in zip(input_ids, attention_mask, strict=True)]
+    ignore_ids = frozenset(extra_ignore_token_ids)
+    return [
+        LABEL_IGNORE_INDEX if (mask == 0 or tok in ignore_ids) else tok
+        for tok, mask in zip(input_ids, attention_mask, strict=True)
+    ]
+
+
 def build_training_labels(
     input_ids: torch.Tensor,
     tokenizer,

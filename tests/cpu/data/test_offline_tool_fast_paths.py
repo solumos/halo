@@ -19,14 +19,13 @@ from halo.data.pipeline import tree_rows as tree_rows_mod
 from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.preprocessed.tokenization import _vlm_labels
 from halo.entrypoints.code_pool_preparation import (
-    JOINED_CHECKER_FIELD,
-    JOINED_TESTS_FIELD,
     band_configs,
     drop_listed_rows,
     join_suites,
     join_tests,
 )
 from halo.entrypoints.resumable_generation import load_prompts_with_resume
+from halo.environments.tasks.coding.contest_datasets import JOINED_CHECKER_FIELD, JOINED_TESTS_FIELD
 
 _CHAT_TEMPLATE = "{%- for m in messages -%}<|im_start|>{{ m['role'] }}\n{{ m['content'] }}<|im_end|>\n{%- endfor -%}"
 

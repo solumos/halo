@@ -4,6 +4,7 @@ import functools
 import logging
 from typing import Any
 
+import torch
 from datasets import Dataset, Features, Sequence, Value
 from jinja2 import TemplateError
 from PIL import UnidentifiedImageError
@@ -20,7 +21,9 @@ from halo.data.completion_spans import (
     PACKED_SPAN_POLICY,
     PADDED_SPAN_POLICY,
     SpanBounds,
+    build_full_sequence_labels_list,
     build_span_labels,
+    build_training_labels,
     resolve_span_bounds,
     resolve_spans_or_warn,
 )
@@ -55,6 +58,7 @@ from halo.model_loading.tokenizer_setup import (
 )
 
 logger = logging.getLogger(__name__)
+_DEFAULT_BUILD_TRAINING_LABELS = build_training_labels
 
 # Per-row data failures, dropped with a warning. Image errors are named rather than ``OSError``, so a full disk aborts.
 _VLM_ROW_DATA_ERRORS = (
@@ -377,15 +381,16 @@ def _vlm_labels(
             eos_token_ids=eos_token_ids,
             span_bounds=span_bounds,
         )
-    # Direct Python list pass matching build_training_labels(..., train_on_completions_only=False, attention_mask=...)
-    # without per-row torch.tensor allocations; preserves real EOS tokens at pad==eos.
-    ignore_ids = frozenset(image_token_ids)
-    if not ignore_ids:
-        return [tok if mask != 0 else LABEL_IGNORE_INDEX for tok, mask in zip(input_ids, attention_mask, strict=True)]
-    return [
-        LABEL_IGNORE_INDEX if (mask == 0 or tok in ignore_ids) else tok
-        for tok, mask in zip(input_ids, attention_mask, strict=True)
-    ]
+    if build_training_labels is _DEFAULT_BUILD_TRAINING_LABELS:
+        return build_full_sequence_labels_list(input_ids, attention_mask, extra_ignore_token_ids=image_token_ids)
+    return build_training_labels(
+        torch.tensor(input_ids, dtype=torch.long),
+        tokenizer,
+        config.assistant_message_template,
+        False,
+        extra_ignore_token_ids=image_token_ids,
+        attention_mask=torch.tensor(attention_mask, dtype=torch.long),
+    ).tolist()
 
 
 def tokenize_vlm_row(
