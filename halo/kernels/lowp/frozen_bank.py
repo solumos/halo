@@ -7,7 +7,6 @@ weight no gradient: a bank is the frozen base under LoRA."""
 from __future__ import annotations
 
 import logging
-import os
 import threading
 import weakref
 from collections.abc import Iterable, Sequence
@@ -76,7 +75,7 @@ _PREFETCH_HEADROOM_BYTES = 1 << 30
 _PREFETCH_MIN_TOKENS = 64
 # Minimum routed tokens per local expert before chaining a paired next-bank prefetch ahead of ``F.grouped_mm``:
 # below this threshold the GEMM is HBM-bound rather than TensorCore-bound, so overlapping adds memory contention.
-_CHAINED_PREFETCH_MIN_TOKENS_PER_EXPERT = 128
+_CHAINED_PREFETCH_MIN_TOKENS_PER_EXPERT = 1024
 
 # (format, K) of the CUDA banks already reported on the eager path.
 _eager_cuda_banks_warned: set[tuple[QuantFormat, int]] = set()
@@ -118,16 +117,6 @@ _prefetch_event_rings: dict[int, list[torch.cuda.Event]] = {}
 _prefetch_event_cursor: dict[int, int] = {}
 _prefetch_slots: dict[int, dict[_PersistentKey, _PrefetchEntry]] = {}
 _chained_prefetch_next: dict[int, tuple[_PersistentKey, int, FrozenExpertBank]] = {}
-
-
-def _encode_env_key(name: str) -> bytes | str:
-    encodekey = getattr(os.environ, "encodekey", None)
-    return encodekey(name) if callable(encodekey) else os.fsencode(name)
-
-
-_FLAG_CACHE_KEY = _encode_env_key("HALO_FROZEN_BANK_CACHE")
-_FLAG_PREFETCH_KEY = _encode_env_key("HALO_FROZEN_BANK_PREFETCH")
-_env_flag_cache: dict[tuple[str, bool], tuple[bytes | str | None, object, bool]] = {}
 
 
 @dataclass
@@ -393,22 +382,8 @@ def _device_key(device: torch.device) -> int:
     return device.index if device.index is not None else torch.cuda.current_device()
 
 
-def _cached_env_flag(name: str, encoded_key: bytes | str, *, default: bool) -> bool:
-    env_data = getattr(os.environ, "_data", None)
-    if not isinstance(env_data, dict):
-        return env_flag(name, default=default)
-    raw = env_data.get(encoded_key)
-    cache_key = (name, default)
-    cached = _env_flag_cache.get(cache_key)
-    if cached is not None and cached[0] == raw and cached[1] is env_flag:
-        return cached[2]
-    value = env_flag(name, default=default)
-    _env_flag_cache[cache_key] = (raw, env_flag, value)
-    return value
-
-
 def _uses_persistent_bank_cache() -> bool:
-    return _cached_env_flag("HALO_FROZEN_BANK_CACHE", _FLAG_CACHE_KEY, default=True)
+    return env_flag("HALO_FROZEN_BANK_CACHE", default=True)
 
 
 def _persistent_cache_key(bank: FrozenExpertBank, out_dtype: torch.dtype) -> _PersistentKey:
@@ -661,10 +636,13 @@ def _observe_and_evict_persistent(
         torch.cuda.empty_cache()
 
 
-def _lookup_persistent_weight(bank: FrozenExpertBank, out_dtype: torch.dtype) -> torch.Tensor | None:
-    if not _uses_persistent_bank_cache():
+def _lookup_persistent_weight(
+    bank: FrozenExpertBank, out_dtype: torch.dtype, *, key: _PersistentKey | None = None
+) -> torch.Tensor | None:
+    if not _persistent_cache or not _uses_persistent_bank_cache():
         return None
-    key = _persistent_cache_key(bank, out_dtype)
+    if key is None:
+        key = _persistent_cache_key(bank, out_dtype)
     with _persistent_cache_lock:
         entry = _persistent_cache.get(key)
         if entry is None:
@@ -686,11 +664,12 @@ def _lookup_persistent_weight(bank: FrozenExpertBank, out_dtype: torch.dtype) ->
         return None
 
 
-def _may_persist_bank(bank: FrozenExpertBank, out_dtype: torch.dtype) -> bool:
+def _may_persist_bank(bank: FrozenExpertBank, out_dtype: torch.dtype, *, key: _PersistentKey | None = None) -> bool:
     """Whether ``bank`` has completed warmup and could be admitted to the persistent cache on this forward pass."""
     if not _uses_persistent_bank_cache():
         return False
-    key = _persistent_cache_key(bank, out_dtype)
+    if key is None:
+        key = _persistent_cache_key(bank, out_dtype)
     dev = _device_key(bank.data.device)
     nbytes = bank.num_experts * bank.out_features * bank.in_features * out_dtype.itemsize
     with _persistent_cache_lock:
@@ -706,11 +685,14 @@ def _may_persist_bank(bank: FrozenExpertBank, out_dtype: torch.dtype) -> bool:
         return _persistent_cache_bytes.get(dev, 0) + nbytes <= budget
 
 
-def _maybe_store_persistent_weight(bank: FrozenExpertBank, weight: torch.Tensor, out_dtype: torch.dtype) -> None:
+def _maybe_store_persistent_weight(
+    bank: FrozenExpertBank, weight: torch.Tensor, out_dtype: torch.dtype, *, key: _PersistentKey | None = None
+) -> None:
     """Pin ``weight`` in the persistent bank cache once warmup transitions have completed and budget allows."""
     if not _uses_persistent_bank_cache():
         return
-    key = _persistent_cache_key(bank, out_dtype)
+    if key is None:
+        key = _persistent_cache_key(bank, out_dtype)
     data_id = id(bank.data)
     dev = _device_key(bank.data.device)
     allowed = _persistent_allowed_keys.get(dev)
@@ -789,7 +771,6 @@ def clear_persistent_bank_cache() -> None:
         _bank_step_finalizers.clear()
         _bank_was_prefetched.clear()
     clear_prefetched_frozen_bank()
-    _env_flag_cache.clear()
     if _current_graph_task_id() == -1:
         with _recompute_cache_lock:
             _recompute_cache.clear()
@@ -798,7 +779,7 @@ def clear_persistent_bank_cache() -> None:
 
 
 def _uses_frozen_bank_prefetch() -> bool:
-    return _cached_env_flag("HALO_FROZEN_BANK_PREFETCH", _FLAG_PREFETCH_KEY, default=True)
+    return env_flag("HALO_FROZEN_BANK_PREFETCH", default=True)
 
 
 def _get_prefetch_stream(device: torch.device) -> torch.cuda.Stream:
@@ -828,11 +809,14 @@ def _has_prefetch_headroom(device: torch.device, bank_bytes: int, extra_bytes: i
     return _has_cuda_headroom(device, required)
 
 
-def _pop_chained_prefetch_bank(bank: FrozenExpertBank, out_dtype: torch.dtype) -> FrozenExpertBank | None:
+def _pop_chained_prefetch_bank(
+    bank: FrozenExpertBank, out_dtype: torch.dtype, *, key: _PersistentKey | None = None
+) -> FrozenExpertBank | None:
     if not _chained_prefetch_next or not bank.data.is_cuda:
         return None
     dev = _device_key(bank.data.device)
-    key = _persistent_cache_key(bank, out_dtype)
+    if key is None:
+        key = _persistent_cache_key(bank, out_dtype)
     with _prefetch_lock:
         entry = _chained_prefetch_next.get(dev)
         if entry is None or entry[0] != key or entry[1] != id(bank.data):
@@ -1041,11 +1025,14 @@ def prefetch_frozen_bank(
     )
 
 
-def _pop_prefetched_weight(bank: FrozenExpertBank, out_dtype: torch.dtype) -> torch.Tensor | None:
+def _pop_prefetched_weight(
+    bank: FrozenExpertBank, out_dtype: torch.dtype, *, key: _PersistentKey | None = None
+) -> torch.Tensor | None:
     if not _prefetch_slots or not bank.data.is_cuda:
         return None
     dev = _device_key(bank.data.device)
-    key = _persistent_cache_key(bank, out_dtype)
+    if key is None:
+        key = _persistent_cache_key(bank, out_dtype)
     global_ver = 0 if bank.global_scale is None else bank.global_scale._version
     with _prefetch_lock:
         slots = _prefetch_slots.get(dev)
@@ -1086,28 +1073,30 @@ def _run_frozen_bank_grouped_mm_fwd(
     mat_a: torch.Tensor, offs: torch.Tensor | None, bank: FrozenExpertBank, *, need_input_grad: bool
 ) -> torch.Tensor:
     in_backward = _current_graph_task_id() != -1
+    out_dtype = mat_a.dtype
+    key = _persistent_cache_key(bank, out_dtype)
     # Look up persistent / prefetched weight BEFORE peak observation so an already-allocated side-stream prefetch
     # buffer is never double-counted in extra_alloc_bytes.
-    weight = _lookup_persistent_weight(bank, mat_a.dtype)
+    weight = _lookup_persistent_weight(bank, out_dtype, key=key)
     from_persistent = weight is not None
     if weight is None:
-        weight = _pop_prefetched_weight(bank, mat_a.dtype)
+        weight = _pop_prefetched_weight(bank, out_dtype, key=key)
     observe_peak = False
     extra_alloc = 0
     if bank.data.is_cuda and _persistent_cache_bytes.get(_device_key(bank.data.device), 0) == 0:
-        observe_peak = _bank_completed_steps(bank, mat_a.dtype) == _PERSISTENT_CACHE_MIN_COMPLETED_STEPS - 1
+        observe_peak = _bank_completed_steps(bank, out_dtype) == _PERSISTENT_CACHE_MIN_COMPLETED_STEPS - 1
         if observe_peak and weight is None:
             extra_alloc = bank.num_experts * bank.out_features * bank.in_features * mat_a.element_size()
     _observe_and_evict_persistent(
         bank.data.device, observe_peak=observe_peak, extra_alloc_bytes=extra_alloc, act_bytes=mat_a.nbytes
     )
     if weight is None:
-        can_persist = not in_backward and _may_persist_bank(bank, mat_a.dtype)
+        can_persist = not in_backward and _may_persist_bank(bank, out_dtype, key=key)
         dequant_offs = None if (can_persist or offs is None or not bank.data.is_cuda) else offs
         raw = bank.dequantize_linear(offs=dequant_offs) if dequant_offs is not None else bank.dequantize_linear()
-        weight = raw.to(mat_a.dtype).transpose(1, 2)
+        weight = raw.to(out_dtype).transpose(1, 2)
     if not from_persistent and not in_backward:
-        _maybe_store_persistent_weight(bank, weight, mat_a.dtype)
+        _maybe_store_persistent_weight(bank, weight, out_dtype, key=key)
     # During checkpoint recompute inside backward, this layer's backward runs next: hold the weight in a bounded
     # slot (covering both reentrant and non-reentrant checkpoints) so backward skips a 3rd dequantization.
     if in_backward and need_input_grad:
@@ -1117,10 +1106,10 @@ def _run_frozen_bank_grouped_mm_fwd(
     # Launch a paired next-bank prefetch (e.g. down_proj) BEFORE F.grouped_mm so ready_event precedes the GEMM and
     # side-stream dequantization overlaps with gate_up_proj's compute-bound TensorCore execution. Reserve 4x
     # out_bytes for the GEMM output + LoRA epilogue + SwiGLU while weight stays deferred-freed behind stream.
-    next_bank = _pop_chained_prefetch_bank(bank, mat_a.dtype)
+    next_bank = _pop_chained_prefetch_bank(bank, out_dtype, key=key)
     if next_bank is not None and mat_a.shape[0] >= next_bank.num_experts * _CHAINED_PREFETCH_MIN_TOKENS_PER_EXPERT:
         out_bytes = mat_a.shape[0] * weight.shape[2] * mat_a.element_size()
-        prefetch_frozen_bank(next_bank, mat_a.dtype, n_tokens=mat_a.shape[0], extra_headroom_bytes=4 * out_bytes)
+        prefetch_frozen_bank(next_bank, out_dtype, n_tokens=mat_a.shape[0], extra_headroom_bytes=4 * out_bytes)
     return F.grouped_mm(mat_a, weight, offs=offs)
 
 

@@ -24,6 +24,14 @@ DEFAULT_FS_PROBE_TIMEOUT_SECONDS = 60
 
 # Per name, as some flags are read on every call.
 _warned_flags: set[str] = set()
+_orig_environ = os.environ
+_environ_data = getattr(os.environ, "_data", None)
+if not isinstance(_environ_data, dict):
+    _environ_data = None
+_encode_env_key = getattr(os.environ, "encodekey", os.fsencode)
+_decode_env_val = getattr(os.environ, "decodevalue", os.fsdecode)
+_flag_encoded_keys: dict[str, bytes | str] = {}
+_flag_cache: dict[tuple[str, bool], tuple[bytes | str | None, bool]] = {}
 
 
 def _is_set(raw: str | None) -> TypeGuard[str]:
@@ -45,6 +53,39 @@ def parse_flag(raw: str) -> bool | None:
 def env_flag(name: str, default: bool = False) -> bool:
     """Boolean env var, any case: ``1/true/yes/on`` → True, ``0/false/no/off`` → False, unset → ``default``. Any other
     value warns once per name and falls back to ``default``, so a typo cannot flip a default-on knob off."""
+    if _environ_data is not None and os.environ is _orig_environ:
+        key_b = _flag_encoded_keys.get(name)
+        if key_b is None:
+            key_b = _encode_env_key(name)
+            _flag_encoded_keys[name] = key_b
+        raw_b = _environ_data.get(key_b)
+        cache_key = (name, default)
+        cached = _flag_cache.get(cache_key)
+        if cached is not None and cached[0] == raw_b:
+            return cached[1]
+        if raw_b is None:
+            val = default
+        elif raw_b in (b"1", "1"):
+            val = True
+        elif raw_b in (b"0", "0"):
+            val = False
+        else:
+            raw = _decode_env_val(raw_b) if isinstance(raw_b, bytes) else raw_b
+            if not _is_set(raw):
+                val = default
+            else:
+                parsed = parse_flag(raw)
+                if parsed is not None:
+                    val = parsed
+                else:
+                    if name not in _warned_flags:
+                        _warned_flags.add(name)
+                        logger.warning(
+                            f"Ignoring invalid {name}={raw!r} (expected 1/true/yes/on or 0/false/no/off); using {default}."
+                        )
+                    return default
+        _flag_cache[cache_key] = (raw_b, val)
+        return val
     raw = os.environ.get(name)
     if raw is None:
         return default

@@ -5,9 +5,11 @@ KV-cache decode step runs the eager attention."""
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import threading
 from collections import OrderedDict
+from collections.abc import Iterator
 from typing import NamedTuple
 
 import torch
@@ -44,11 +46,14 @@ _BLOCK_MASKS_ATTR = "_inkling2_relative_flex_block_masks"
 _PACKED_BLOCK_MASK_ATTR = "_inkling2_relative_flex_packed_block_mask"
 _TRITON_SCHEDULE_ATTR = "_inkling2_triton_attn_schedule"
 POSITION_RESTARTS_ATTR = "_inkling2_restarts"
+POSITION_IS_ARANGE_ATTR = "_inkling2_is_arange"
 _MAX_STATIC_TRITON_SCHEDULES = 32
 _static_triton_schedules_lock = threading.Lock()
 _static_triton_schedules: OrderedDict[
     tuple[torch.device, int | None, int, int, int], tuple[torch.Tensor, torch.Tensor]
 ] = OrderedDict()
+_text_only_input_ids_tls = threading.local()
+_mask_probe_tls = threading.local()
 
 # Inkling-2-Mini's are transformers' copies of Inkling 2's, classes of their own.
 _ATTENTION_CLASSES = (
@@ -57,6 +62,49 @@ _ATTENTION_CLASSES = (
     inkling2_loop_modeling.Inkling2LoopSlidingAttention,
     inkling2_loop_modeling.Inkling2LoopFullAttention,
 )
+
+
+@contextlib.contextmanager
+def scoped_text_only_input_ids(active: bool) -> Iterator[None]:
+    """Mark an enclosing ``CausalLM``/``ConditionalGeneration`` forward as invoked with text-only ``input_ids`` (no
+    user-supplied ``inputs_embeds`` and no vision/video inputs)."""
+    prev = getattr(_text_only_input_ids_tls, "active", False)
+    _text_only_input_ids_tls.active = bool(active)
+    try:
+        yield
+    finally:
+        _text_only_input_ids_tls.active = prev
+
+
+def is_text_only_input_ids_active() -> bool:
+    """Whether the current thread is inside a text-only ``input_ids`` top-level forward."""
+    return bool(getattr(_text_only_input_ids_tls, "active", False))
+
+
+@contextlib.contextmanager
+def scoped_mask_probe(probe: tuple[int, int, torch.Tensor, torch.cuda.Event] | None) -> Iterator[None]:
+    """Scope an async side-stream ``(attention_mask == 1).all()`` probe strictly to a single ``self.model(...)`` call
+    so recycled pinned ring slots can never outlive that forward."""
+    prev = getattr(_mask_probe_tls, "probe", None)
+    _mask_probe_tls.probe = probe
+    try:
+        yield
+    finally:
+        _mask_probe_tls.probe = prev
+
+
+def consume_mask_probe(attention_mask: torch.Tensor) -> bool | None:
+    """Consume the scoped async all-ones mask probe if it matches ``attention_mask`` and its version; else None."""
+    probe = getattr(_mask_probe_tls, "probe", None)
+    if probe is None:
+        return None
+    mask_id, mask_ver, host_slot, done_event = probe
+    if mask_id != id(attention_mask) or mask_ver != attention_mask._version:
+        return None
+    _mask_probe_tls.probe = None
+    done_event.synchronize()
+    return bool(host_slot[0].item())
+
 
 # Backward tiles of the 16-bit head_dim-128 kernels: the defaults, with a score_mod reading a captured tensor, exceed
 # SM100's 227 KiB of shared memory per block. fp32 inputs keep the defaults, whose fp32 accumulation these tiles drop.

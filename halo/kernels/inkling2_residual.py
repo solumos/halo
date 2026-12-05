@@ -69,7 +69,7 @@ def _residual_fused_launch(
         # Exact sum of two powers of two (e.g. 4608=4096+512, 2304=2048+256, 3072=2048+1024, 6144=4096+2048):
         # zero dead warps, zero masks, and eliminates the tiled loop + repeated cross-warp reductions.
         if 256 <= p1 < p0 <= 4096 and (p1 & (p1 - 1)) == 0:
-            num_warps = (16 if p1 >= 512 else 8) if (num_q == 3 and backward) else 4
+            num_warps = 8 if (num_q == 3 and backward) else 4
             return False, True, p0, p1, num_warps
         if num_q == 1:
             if hidden >= 16 and (hidden & (hidden - 1)) == 0:
@@ -505,23 +505,23 @@ def _residual_fused_fwd_kernel(
                 x1 = tl.load(b0_ptr + b_off + cols1).to(tl.float32)
                 f0_sq = _split_fold(x0 * x0, x1 * x1, SPLIT_R, BLOCK_H1)
                 f0_dot = _split_fold(x0 * qv0, x1 * qv1, SPLIT_R, BLOCK_H1)
-                f1_sq = z_fold
-                f1_dot = z_fold
-                f2_sq = z_fold
-                f2_dot = z_fold
                 if num_blocks > 1:
                     x0 = tl.load(b1_ptr + b_off + cols0).to(tl.float32)
                     x1 = tl.load(b1_ptr + b_off + cols1).to(tl.float32)
                     f1_sq = _split_fold(x0 * x0, x1 * x1, SPLIT_R, BLOCK_H1)
                     f1_dot = _split_fold(x0 * qv0, x1 * qv1, SPLIT_R, BLOCK_H1)
-                if num_blocks > 2:
-                    x0 = tl.load(b2_ptr + b_off + cols0).to(tl.float32)
-                    x1 = tl.load(b2_ptr + b_off + cols1).to(tl.float32)
-                    f2_sq = _split_fold(x0 * x0, x1 * x1, SPLIT_R, BLOCK_H1)
-                    f2_dot = _split_fold(x0 * qv0, x1 * qv1, SPLIT_R, BLOCK_H1)
-                sq_p, dot_p, sq0, dot0, sq1, dot1, sq2, dot2 = _reduce_folded8(
-                    fp_sq, fp_dot, f0_sq, f0_dot, f1_sq, f1_dot, f2_sq, f2_dot
-                )
+                    f2_sq = z_fold
+                    f2_dot = z_fold
+                    if num_blocks > 2:
+                        x0 = tl.load(b2_ptr + b_off + cols0).to(tl.float32)
+                        x1 = tl.load(b2_ptr + b_off + cols1).to(tl.float32)
+                        f2_sq = _split_fold(x0 * x0, x1 * x1, SPLIT_R, BLOCK_H1)
+                        f2_dot = _split_fold(x0 * qv0, x1 * qv1, SPLIT_R, BLOCK_H1)
+                    sq_p, dot_p, sq0, dot0, sq1, dot1, sq2, dot2 = _reduce_folded8(
+                        fp_sq, fp_dot, f0_sq, f0_dot, f1_sq, f1_dot, f2_sq, f2_dot
+                    )
+                else:
+                    sq_p, dot_p, sq0, dot0 = _reduce_folded4(fp_sq, fp_dot, f0_sq, f0_dot)
             else:
                 sq_p, dot_p = tl.split(tl.sum(tl.join(fp_sq, fp_dot), axis=0))
             if num_blocks > 3:
@@ -529,30 +529,33 @@ def _residual_fused_fwd_kernel(
                 x1 = tl.load(b3_ptr + b_off + cols1).to(tl.float32)
                 f3_sq = _split_fold(x0 * x0, x1 * x1, SPLIT_R, BLOCK_H1)
                 f3_dot = _split_fold(x0 * qv0, x1 * qv1, SPLIT_R, BLOCK_H1)
-                f4_sq = z_fold
-                f4_dot = z_fold
-                f5_sq = z_fold
-                f5_dot = z_fold
-                f6_sq = z_fold
-                f6_dot = z_fold
-                if num_blocks > 4:
+                if num_blocks > 5:
                     x0 = tl.load(b4_ptr + b_off + cols0).to(tl.float32)
                     x1 = tl.load(b4_ptr + b_off + cols1).to(tl.float32)
                     f4_sq = _split_fold(x0 * x0, x1 * x1, SPLIT_R, BLOCK_H1)
                     f4_dot = _split_fold(x0 * qv0, x1 * qv1, SPLIT_R, BLOCK_H1)
-                if num_blocks > 5:
                     x0 = tl.load(b5_ptr + b_off + cols0).to(tl.float32)
                     x1 = tl.load(b5_ptr + b_off + cols1).to(tl.float32)
                     f5_sq = _split_fold(x0 * x0, x1 * x1, SPLIT_R, BLOCK_H1)
                     f5_dot = _split_fold(x0 * qv0, x1 * qv1, SPLIT_R, BLOCK_H1)
-                if num_blocks > 6:
-                    x0 = tl.load(b6_ptr + b_off + cols0).to(tl.float32)
-                    x1 = tl.load(b6_ptr + b_off + cols1).to(tl.float32)
-                    f6_sq = _split_fold(x0 * x0, x1 * x1, SPLIT_R, BLOCK_H1)
-                    f6_dot = _split_fold(x0 * qv0, x1 * qv1, SPLIT_R, BLOCK_H1)
-                sq3, dot3, sq4, dot4, sq5, dot5, sq6, dot6 = _reduce_folded8(
-                    f3_sq, f3_dot, f4_sq, f4_dot, f5_sq, f5_dot, f6_sq, f6_dot
-                )
+                    f6_sq = z_fold
+                    f6_dot = z_fold
+                    if num_blocks > 6:
+                        x0 = tl.load(b6_ptr + b_off + cols0).to(tl.float32)
+                        x1 = tl.load(b6_ptr + b_off + cols1).to(tl.float32)
+                        f6_sq = _split_fold(x0 * x0, x1 * x1, SPLIT_R, BLOCK_H1)
+                        f6_dot = _split_fold(x0 * qv0, x1 * qv1, SPLIT_R, BLOCK_H1)
+                    sq3, dot3, sq4, dot4, sq5, dot5, sq6, dot6 = _reduce_folded8(
+                        f3_sq, f3_dot, f4_sq, f4_dot, f5_sq, f5_dot, f6_sq, f6_dot
+                    )
+                elif num_blocks > 4:
+                    x0 = tl.load(b4_ptr + b_off + cols0).to(tl.float32)
+                    x1 = tl.load(b4_ptr + b_off + cols1).to(tl.float32)
+                    f4_sq = _split_fold(x0 * x0, x1 * x1, SPLIT_R, BLOCK_H1)
+                    f4_dot = _split_fold(x0 * qv0, x1 * qv1, SPLIT_R, BLOCK_H1)
+                    sq3, dot3, sq4, dot4 = _reduce_folded4(f3_sq, f3_dot, f4_sq, f4_dot)
+                else:
+                    sq3, dot3 = tl.split(tl.sum(tl.join(f3_sq, f3_dot), axis=0))
             if num_blocks > 7:
                 x0 = tl.load(b7_ptr + b_off + cols0).to(tl.float32)
                 x1 = tl.load(b7_ptr + b_off + cols1).to(tl.float32)
@@ -640,50 +643,81 @@ def _residual_fused_fwd_kernel(
         inv_h = 1.0 / hidden
         rstd_p = tl.rsqrt(sq_p * inv_h + eps)
         lp = dot_p * (rstd_p * scale)
-        rstd0 = tl.rsqrt(sq0 * inv_h + eps)
-        rstd1 = tl.rsqrt(sq1 * inv_h + eps)
-        rstd2 = tl.rsqrt(sq2 * inv_h + eps)
-        rstd3 = tl.rsqrt(sq3 * inv_h + eps)
-        rstd4 = tl.rsqrt(sq4 * inv_h + eps)
-        rstd5 = tl.rsqrt(sq5 * inv_h + eps)
-        rstd6 = tl.rsqrt(sq6 * inv_h + eps)
-        rstd7 = tl.rsqrt(sq7 * inv_h + eps)
-        l0 = dot0 * (rstd0 * scale)
-        l1 = dot1 * (rstd1 * scale)
-        l2 = dot2 * (rstd2 * scale)
-        l3 = dot3 * (rstd3 * scale)
-        l4 = dot4 * (rstd4 * scale)
-        l5 = dot5 * (rstd5 * scale)
-        l6 = dot6 * (rstd6 * scale)
-        l7 = dot7 * (rstd7 * scale)
-
+        rstd0 = tl.full([], 0.0, tl.float32)
+        rstd1 = tl.full([], 0.0, tl.float32)
+        rstd2 = tl.full([], 0.0, tl.float32)
+        rstd3 = tl.full([], 0.0, tl.float32)
+        rstd4 = tl.full([], 0.0, tl.float32)
+        rstd5 = tl.full([], 0.0, tl.float32)
+        rstd6 = tl.full([], 0.0, tl.float32)
+        rstd7 = tl.full([], 0.0, tl.float32)
+        l0 = tl.full([], 0.0, tl.float32)
+        l1 = tl.full([], 0.0, tl.float32)
+        l2 = tl.full([], 0.0, tl.float32)
+        l3 = tl.full([], 0.0, tl.float32)
+        l4 = tl.full([], 0.0, tl.float32)
+        l5 = tl.full([], 0.0, tl.float32)
+        l6 = tl.full([], 0.0, tl.float32)
+        l7 = tl.full([], 0.0, tl.float32)
         m_max = lp
         if num_blocks > 0:
+            rstd0 = tl.rsqrt(sq0 * inv_h + eps)
+            l0 = dot0 * (rstd0 * scale)
             m_max = tl.maximum(m_max, l0)
         if num_blocks > 1:
+            rstd1 = tl.rsqrt(sq1 * inv_h + eps)
+            l1 = dot1 * (rstd1 * scale)
             m_max = tl.maximum(m_max, l1)
         if num_blocks > 2:
+            rstd2 = tl.rsqrt(sq2 * inv_h + eps)
+            l2 = dot2 * (rstd2 * scale)
             m_max = tl.maximum(m_max, l2)
         if num_blocks > 3:
+            rstd3 = tl.rsqrt(sq3 * inv_h + eps)
+            l3 = dot3 * (rstd3 * scale)
             m_max = tl.maximum(m_max, l3)
         if num_blocks > 4:
+            rstd4 = tl.rsqrt(sq4 * inv_h + eps)
+            l4 = dot4 * (rstd4 * scale)
             m_max = tl.maximum(m_max, l4)
         if num_blocks > 5:
+            rstd5 = tl.rsqrt(sq5 * inv_h + eps)
+            l5 = dot5 * (rstd5 * scale)
             m_max = tl.maximum(m_max, l5)
         if num_blocks > 6:
+            rstd6 = tl.rsqrt(sq6 * inv_h + eps)
+            l6 = dot6 * (rstd6 * scale)
             m_max = tl.maximum(m_max, l6)
         if num_blocks > 7:
+            rstd7 = tl.rsqrt(sq7 * inv_h + eps)
+            l7 = dot7 * (rstd7 * scale)
             m_max = tl.maximum(m_max, l7)
 
         ep = tl.exp(lp - m_max)
-        e0 = tl.where(num_blocks > 0, tl.exp(l0 - m_max), 0.0)
-        e1 = tl.where(num_blocks > 1, tl.exp(l1 - m_max), 0.0)
-        e2 = tl.where(num_blocks > 2, tl.exp(l2 - m_max), 0.0)
-        e3 = tl.where(num_blocks > 3, tl.exp(l3 - m_max), 0.0)
-        e4 = tl.where(num_blocks > 4, tl.exp(l4 - m_max), 0.0)
-        e5 = tl.where(num_blocks > 5, tl.exp(l5 - m_max), 0.0)
-        e6 = tl.where(num_blocks > 6, tl.exp(l6 - m_max), 0.0)
-        e7 = tl.where(num_blocks > 7, tl.exp(l7 - m_max), 0.0)
+        e0 = tl.full([], 0.0, tl.float32)
+        e1 = tl.full([], 0.0, tl.float32)
+        e2 = tl.full([], 0.0, tl.float32)
+        e3 = tl.full([], 0.0, tl.float32)
+        e4 = tl.full([], 0.0, tl.float32)
+        e5 = tl.full([], 0.0, tl.float32)
+        e6 = tl.full([], 0.0, tl.float32)
+        e7 = tl.full([], 0.0, tl.float32)
+        if num_blocks > 0:
+            e0 = tl.exp(l0 - m_max)
+        if num_blocks > 1:
+            e1 = tl.exp(l1 - m_max)
+        if num_blocks > 2:
+            e2 = tl.exp(l2 - m_max)
+        if num_blocks > 3:
+            e3 = tl.exp(l3 - m_max)
+        if num_blocks > 4:
+            e4 = tl.exp(l4 - m_max)
+        if num_blocks > 5:
+            e5 = tl.exp(l5 - m_max)
+        if num_blocks > 6:
+            e6 = tl.exp(l6 - m_max)
+        if num_blocks > 7:
+            e7 = tl.exp(l7 - m_max)
         inv_sum = 1.0 / (ep + e0 + e1 + e2 + e3 + e4 + e5 + e6 + e7)
 
         wp = ep * inv_sum
@@ -955,10 +989,6 @@ def _residual_fused_fwd_kernel(
             fa_d0 = _split_fold(x0 * q0_0, x1 * q0_1, SPLIT_R, BLOCK_H1)
             fa_d1 = _split_fold(x0 * q1_0, x1 * q1_1, SPLIT_R, BLOCK_H1)
             fa_d2 = _split_fold(x0 * q2_0, x1 * q2_1, SPLIT_R, BLOCK_H1)
-            fb_sq = z_fold
-            fb_d0 = z_fold
-            fb_d1 = z_fold
-            fb_d2 = z_fold
             if num_blocks > 2:
                 x0 = tl.load(b2_ptr + b_off + cols0).to(tl.float32)
                 x1 = tl.load(b2_ptr + b_off + cols1).to(tl.float32)
@@ -966,9 +996,11 @@ def _residual_fused_fwd_kernel(
                 fb_d0 = _split_fold(x0 * q0_0, x1 * q0_1, SPLIT_R, BLOCK_H1)
                 fb_d1 = _split_fold(x0 * q1_0, x1 * q1_1, SPLIT_R, BLOCK_H1)
                 fb_d2 = _split_fold(x0 * q2_0, x1 * q2_1, SPLIT_R, BLOCK_H1)
-            sq1, d1_0, d1_1, d1_2, sq2, d2_0, d2_1, d2_2 = _reduce_folded8(
-                fa_sq, fa_d0, fa_d1, fa_d2, fb_sq, fb_d0, fb_d1, fb_d2
-            )
+                sq1, d1_0, d1_1, d1_2, sq2, d2_0, d2_1, d2_2 = _reduce_folded8(
+                    fa_sq, fa_d0, fa_d1, fa_d2, fb_sq, fb_d0, fb_d1, fb_d2
+                )
+            else:
+                sq1, d1_0, d1_1, d1_2 = _reduce_folded4(fa_sq, fa_d0, fa_d1, fa_d2)
         if num_blocks > 3:
             x0 = tl.load(b3_ptr + b_off + cols0).to(tl.float32)
             x1 = tl.load(b3_ptr + b_off + cols1).to(tl.float32)
@@ -976,10 +1008,6 @@ def _residual_fused_fwd_kernel(
             fa_d0 = _split_fold(x0 * q0_0, x1 * q0_1, SPLIT_R, BLOCK_H1)
             fa_d1 = _split_fold(x0 * q1_0, x1 * q1_1, SPLIT_R, BLOCK_H1)
             fa_d2 = _split_fold(x0 * q2_0, x1 * q2_1, SPLIT_R, BLOCK_H1)
-            fb_sq = z_fold
-            fb_d0 = z_fold
-            fb_d1 = z_fold
-            fb_d2 = z_fold
             if num_blocks > 4:
                 x0 = tl.load(b4_ptr + b_off + cols0).to(tl.float32)
                 x1 = tl.load(b4_ptr + b_off + cols1).to(tl.float32)
@@ -987,9 +1015,11 @@ def _residual_fused_fwd_kernel(
                 fb_d0 = _split_fold(x0 * q0_0, x1 * q0_1, SPLIT_R, BLOCK_H1)
                 fb_d1 = _split_fold(x0 * q1_0, x1 * q1_1, SPLIT_R, BLOCK_H1)
                 fb_d2 = _split_fold(x0 * q2_0, x1 * q2_1, SPLIT_R, BLOCK_H1)
-            sq3, d3_0, d3_1, d3_2, sq4, d4_0, d4_1, d4_2 = _reduce_folded8(
-                fa_sq, fa_d0, fa_d1, fa_d2, fb_sq, fb_d0, fb_d1, fb_d2
-            )
+                sq3, d3_0, d3_1, d3_2, sq4, d4_0, d4_1, d4_2 = _reduce_folded8(
+                    fa_sq, fa_d0, fa_d1, fa_d2, fb_sq, fb_d0, fb_d1, fb_d2
+                )
+            else:
+                sq3, d3_0, d3_1, d3_2 = _reduce_folded4(fa_sq, fa_d0, fa_d1, fa_d2)
         if num_blocks > 5:
             x0 = tl.load(b5_ptr + b_off + cols0).to(tl.float32)
             x1 = tl.load(b5_ptr + b_off + cols1).to(tl.float32)
@@ -997,10 +1027,6 @@ def _residual_fused_fwd_kernel(
             fa_d0 = _split_fold(x0 * q0_0, x1 * q0_1, SPLIT_R, BLOCK_H1)
             fa_d1 = _split_fold(x0 * q1_0, x1 * q1_1, SPLIT_R, BLOCK_H1)
             fa_d2 = _split_fold(x0 * q2_0, x1 * q2_1, SPLIT_R, BLOCK_H1)
-            fb_sq = z_fold
-            fb_d0 = z_fold
-            fb_d1 = z_fold
-            fb_d2 = z_fold
             if num_blocks > 6:
                 x0 = tl.load(b6_ptr + b_off + cols0).to(tl.float32)
                 x1 = tl.load(b6_ptr + b_off + cols1).to(tl.float32)
@@ -1008,9 +1034,11 @@ def _residual_fused_fwd_kernel(
                 fb_d0 = _split_fold(x0 * q0_0, x1 * q0_1, SPLIT_R, BLOCK_H1)
                 fb_d1 = _split_fold(x0 * q1_0, x1 * q1_1, SPLIT_R, BLOCK_H1)
                 fb_d2 = _split_fold(x0 * q2_0, x1 * q2_1, SPLIT_R, BLOCK_H1)
-            sq5, d5_0, d5_1, d5_2, sq6, d6_0, d6_1, d6_2 = _reduce_folded8(
-                fa_sq, fa_d0, fa_d1, fa_d2, fb_sq, fb_d0, fb_d1, fb_d2
-            )
+                sq5, d5_0, d5_1, d5_2, sq6, d6_0, d6_1, d6_2 = _reduce_folded8(
+                    fa_sq, fa_d0, fa_d1, fa_d2, fb_sq, fb_d0, fb_d1, fb_d2
+                )
+            else:
+                sq5, d5_0, d5_1, d5_2 = _reduce_folded4(fa_sq, fa_d0, fa_d1, fa_d2)
         if num_blocks > 7:
             x0 = tl.load(b7_ptr + b_off + cols0).to(tl.float32)
             x1 = tl.load(b7_ptr + b_off + cols1).to(tl.float32)
@@ -1020,77 +1048,124 @@ def _residual_fused_fwd_kernel(
 
         inv_h = 1.0 / hidden
         rstd_p = tl.rsqrt(sq_p * inv_h + eps)
-        rstd0 = tl.rsqrt(sq0 * inv_h + eps)
-        rstd1 = tl.rsqrt(sq1 * inv_h + eps)
-        rstd2 = tl.rsqrt(sq2 * inv_h + eps)
-        rstd3 = tl.rsqrt(sq3 * inv_h + eps)
-        rstd4 = tl.rsqrt(sq4 * inv_h + eps)
-        rstd5 = tl.rsqrt(sq5 * inv_h + eps)
-        rstd6 = tl.rsqrt(sq6 * inv_h + eps)
-        rstd7 = tl.rsqrt(sq7 * inv_h + eps)
         sp = rstd_p * scale
-        s0 = rstd0 * scale
-        s1 = rstd1 * scale
-        s2 = rstd2 * scale
-        s3 = rstd3 * scale
-        s4 = rstd4 * scale
-        s5 = rstd5 * scale
-        s6 = rstd6 * scale
-        s7 = rstd7 * scale
-
         lp0, lp1, lp2 = dp0 * sp, dp1 * sp, dp2 * sp
-        l0_0, l0_1, l0_2 = d0_0 * s0, d0_1 * s0, d0_2 * s0
-        l1_0, l1_1, l1_2 = d1_0 * s1, d1_1 * s1, d1_2 * s1
-        l2_0, l2_1, l2_2 = d2_0 * s2, d2_1 * s2, d2_2 * s2
-        l3_0, l3_1, l3_2 = d3_0 * s3, d3_1 * s3, d3_2 * s3
-        l4_0, l4_1, l4_2 = d4_0 * s4, d4_1 * s4, d4_2 * s4
-        l5_0, l5_1, l5_2 = d5_0 * s5, d5_1 * s5, d5_2 * s5
-        l6_0, l6_1, l6_2 = d6_0 * s6, d6_1 * s6, d6_2 * s6
-        l7_0, l7_1, l7_2 = d7_0 * s7, d7_1 * s7, d7_2 * s7
+        rstd0 = tl.full([], 0.0, tl.float32)
+        rstd1 = tl.full([], 0.0, tl.float32)
+        rstd2 = tl.full([], 0.0, tl.float32)
+        rstd3 = tl.full([], 0.0, tl.float32)
+        rstd4 = tl.full([], 0.0, tl.float32)
+        rstd5 = tl.full([], 0.0, tl.float32)
+        rstd6 = tl.full([], 0.0, tl.float32)
+        rstd7 = tl.full([], 0.0, tl.float32)
+        l0_0 = tl.full([], 0.0, tl.float32)
+        l0_1 = tl.full([], 0.0, tl.float32)
+        l0_2 = tl.full([], 0.0, tl.float32)
+        l1_0 = tl.full([], 0.0, tl.float32)
+        l1_1 = tl.full([], 0.0, tl.float32)
+        l1_2 = tl.full([], 0.0, tl.float32)
+        l2_0 = tl.full([], 0.0, tl.float32)
+        l2_1 = tl.full([], 0.0, tl.float32)
+        l2_2 = tl.full([], 0.0, tl.float32)
+        l3_0 = tl.full([], 0.0, tl.float32)
+        l3_1 = tl.full([], 0.0, tl.float32)
+        l3_2 = tl.full([], 0.0, tl.float32)
+        l4_0 = tl.full([], 0.0, tl.float32)
+        l4_1 = tl.full([], 0.0, tl.float32)
+        l4_2 = tl.full([], 0.0, tl.float32)
+        l5_0 = tl.full([], 0.0, tl.float32)
+        l5_1 = tl.full([], 0.0, tl.float32)
+        l5_2 = tl.full([], 0.0, tl.float32)
+        l6_0 = tl.full([], 0.0, tl.float32)
+        l6_1 = tl.full([], 0.0, tl.float32)
+        l6_2 = tl.full([], 0.0, tl.float32)
+        l7_0 = tl.full([], 0.0, tl.float32)
+        l7_1 = tl.full([], 0.0, tl.float32)
+        l7_2 = tl.full([], 0.0, tl.float32)
 
         m0, m1, m2 = lp0, lp1, lp2
         if num_blocks > 0:
+            rstd0 = tl.rsqrt(sq0 * inv_h + eps)
+            s0 = rstd0 * scale
+            l0_0, l0_1, l0_2 = d0_0 * s0, d0_1 * s0, d0_2 * s0
             m0, m1, m2 = tl.maximum(m0, l0_0), tl.maximum(m1, l0_1), tl.maximum(m2, l0_2)
         if num_blocks > 1:
+            rstd1 = tl.rsqrt(sq1 * inv_h + eps)
+            s1 = rstd1 * scale
+            l1_0, l1_1, l1_2 = d1_0 * s1, d1_1 * s1, d1_2 * s1
             m0, m1, m2 = tl.maximum(m0, l1_0), tl.maximum(m1, l1_1), tl.maximum(m2, l1_2)
         if num_blocks > 2:
+            rstd2 = tl.rsqrt(sq2 * inv_h + eps)
+            s2 = rstd2 * scale
+            l2_0, l2_1, l2_2 = d2_0 * s2, d2_1 * s2, d2_2 * s2
             m0, m1, m2 = tl.maximum(m0, l2_0), tl.maximum(m1, l2_1), tl.maximum(m2, l2_2)
         if num_blocks > 3:
+            rstd3 = tl.rsqrt(sq3 * inv_h + eps)
+            s3 = rstd3 * scale
+            l3_0, l3_1, l3_2 = d3_0 * s3, d3_1 * s3, d3_2 * s3
             m0, m1, m2 = tl.maximum(m0, l3_0), tl.maximum(m1, l3_1), tl.maximum(m2, l3_2)
         if num_blocks > 4:
+            rstd4 = tl.rsqrt(sq4 * inv_h + eps)
+            s4 = rstd4 * scale
+            l4_0, l4_1, l4_2 = d4_0 * s4, d4_1 * s4, d4_2 * s4
             m0, m1, m2 = tl.maximum(m0, l4_0), tl.maximum(m1, l4_1), tl.maximum(m2, l4_2)
         if num_blocks > 5:
+            rstd5 = tl.rsqrt(sq5 * inv_h + eps)
+            s5 = rstd5 * scale
+            l5_0, l5_1, l5_2 = d5_0 * s5, d5_1 * s5, d5_2 * s5
             m0, m1, m2 = tl.maximum(m0, l5_0), tl.maximum(m1, l5_1), tl.maximum(m2, l5_2)
         if num_blocks > 6:
+            rstd6 = tl.rsqrt(sq6 * inv_h + eps)
+            s6 = rstd6 * scale
+            l6_0, l6_1, l6_2 = d6_0 * s6, d6_1 * s6, d6_2 * s6
             m0, m1, m2 = tl.maximum(m0, l6_0), tl.maximum(m1, l6_1), tl.maximum(m2, l6_2)
         if num_blocks > 7:
+            rstd7 = tl.rsqrt(sq7 * inv_h + eps)
+            s7 = rstd7 * scale
+            l7_0, l7_1, l7_2 = d7_0 * s7, d7_1 * s7, d7_2 * s7
             m0, m1, m2 = tl.maximum(m0, l7_0), tl.maximum(m1, l7_1), tl.maximum(m2, l7_2)
 
         ep0, ep1, ep2 = tl.exp(lp0 - m0), tl.exp(lp1 - m1), tl.exp(lp2 - m2)
-        e0_0 = tl.where(num_blocks > 0, tl.exp(l0_0 - m0), 0.0)
-        e0_1 = tl.where(num_blocks > 0, tl.exp(l0_1 - m1), 0.0)
-        e0_2 = tl.where(num_blocks > 0, tl.exp(l0_2 - m2), 0.0)
-        e1_0 = tl.where(num_blocks > 1, tl.exp(l1_0 - m0), 0.0)
-        e1_1 = tl.where(num_blocks > 1, tl.exp(l1_1 - m1), 0.0)
-        e1_2 = tl.where(num_blocks > 1, tl.exp(l1_2 - m2), 0.0)
-        e2_0 = tl.where(num_blocks > 2, tl.exp(l2_0 - m0), 0.0)
-        e2_1 = tl.where(num_blocks > 2, tl.exp(l2_1 - m1), 0.0)
-        e2_2 = tl.where(num_blocks > 2, tl.exp(l2_2 - m2), 0.0)
-        e3_0 = tl.where(num_blocks > 3, tl.exp(l3_0 - m0), 0.0)
-        e3_1 = tl.where(num_blocks > 3, tl.exp(l3_1 - m1), 0.0)
-        e3_2 = tl.where(num_blocks > 3, tl.exp(l3_2 - m2), 0.0)
-        e4_0 = tl.where(num_blocks > 4, tl.exp(l4_0 - m0), 0.0)
-        e4_1 = tl.where(num_blocks > 4, tl.exp(l4_1 - m1), 0.0)
-        e4_2 = tl.where(num_blocks > 4, tl.exp(l4_2 - m2), 0.0)
-        e5_0 = tl.where(num_blocks > 5, tl.exp(l5_0 - m0), 0.0)
-        e5_1 = tl.where(num_blocks > 5, tl.exp(l5_1 - m1), 0.0)
-        e5_2 = tl.where(num_blocks > 5, tl.exp(l5_2 - m2), 0.0)
-        e6_0 = tl.where(num_blocks > 6, tl.exp(l6_0 - m0), 0.0)
-        e6_1 = tl.where(num_blocks > 6, tl.exp(l6_1 - m1), 0.0)
-        e6_2 = tl.where(num_blocks > 6, tl.exp(l6_2 - m2), 0.0)
-        e7_0 = tl.where(num_blocks > 7, tl.exp(l7_0 - m0), 0.0)
-        e7_1 = tl.where(num_blocks > 7, tl.exp(l7_1 - m1), 0.0)
-        e7_2 = tl.where(num_blocks > 7, tl.exp(l7_2 - m2), 0.0)
+        e0_0 = tl.full([], 0.0, tl.float32)
+        e0_1 = tl.full([], 0.0, tl.float32)
+        e0_2 = tl.full([], 0.0, tl.float32)
+        e1_0 = tl.full([], 0.0, tl.float32)
+        e1_1 = tl.full([], 0.0, tl.float32)
+        e1_2 = tl.full([], 0.0, tl.float32)
+        e2_0 = tl.full([], 0.0, tl.float32)
+        e2_1 = tl.full([], 0.0, tl.float32)
+        e2_2 = tl.full([], 0.0, tl.float32)
+        e3_0 = tl.full([], 0.0, tl.float32)
+        e3_1 = tl.full([], 0.0, tl.float32)
+        e3_2 = tl.full([], 0.0, tl.float32)
+        e4_0 = tl.full([], 0.0, tl.float32)
+        e4_1 = tl.full([], 0.0, tl.float32)
+        e4_2 = tl.full([], 0.0, tl.float32)
+        e5_0 = tl.full([], 0.0, tl.float32)
+        e5_1 = tl.full([], 0.0, tl.float32)
+        e5_2 = tl.full([], 0.0, tl.float32)
+        e6_0 = tl.full([], 0.0, tl.float32)
+        e6_1 = tl.full([], 0.0, tl.float32)
+        e6_2 = tl.full([], 0.0, tl.float32)
+        e7_0 = tl.full([], 0.0, tl.float32)
+        e7_1 = tl.full([], 0.0, tl.float32)
+        e7_2 = tl.full([], 0.0, tl.float32)
+        if num_blocks > 0:
+            e0_0, e0_1, e0_2 = tl.exp(l0_0 - m0), tl.exp(l0_1 - m1), tl.exp(l0_2 - m2)
+        if num_blocks > 1:
+            e1_0, e1_1, e1_2 = tl.exp(l1_0 - m0), tl.exp(l1_1 - m1), tl.exp(l1_2 - m2)
+        if num_blocks > 2:
+            e2_0, e2_1, e2_2 = tl.exp(l2_0 - m0), tl.exp(l2_1 - m1), tl.exp(l2_2 - m2)
+        if num_blocks > 3:
+            e3_0, e3_1, e3_2 = tl.exp(l3_0 - m0), tl.exp(l3_1 - m1), tl.exp(l3_2 - m2)
+        if num_blocks > 4:
+            e4_0, e4_1, e4_2 = tl.exp(l4_0 - m0), tl.exp(l4_1 - m1), tl.exp(l4_2 - m2)
+        if num_blocks > 5:
+            e5_0, e5_1, e5_2 = tl.exp(l5_0 - m0), tl.exp(l5_1 - m1), tl.exp(l5_2 - m2)
+        if num_blocks > 6:
+            e6_0, e6_1, e6_2 = tl.exp(l6_0 - m0), tl.exp(l6_1 - m1), tl.exp(l6_2 - m2)
+        if num_blocks > 7:
+            e7_0, e7_1, e7_2 = tl.exp(l7_0 - m0), tl.exp(l7_1 - m1), tl.exp(l7_2 - m2)
 
         inv0 = 1.0 / (ep0 + e0_0 + e1_0 + e2_0 + e3_0 + e4_0 + e5_0 + e6_0 + e7_0)
         inv1 = 1.0 / (ep1 + e0_1 + e1_1 + e2_1 + e3_1 + e4_1 + e5_1 + e6_1 + e7_1)
@@ -1368,50 +1443,82 @@ def _residual_fused_fwd_kernel(
         inv_h = 1.0 / hidden
         rstd_p = tl.rsqrt(sq_p * inv_h + eps)
         lp = dot_p * (rstd_p * scale)
-        rstd0 = tl.rsqrt(sq0 * inv_h + eps)
-        rstd1 = tl.rsqrt(sq1 * inv_h + eps)
-        rstd2 = tl.rsqrt(sq2 * inv_h + eps)
-        rstd3 = tl.rsqrt(sq3 * inv_h + eps)
-        rstd4 = tl.rsqrt(sq4 * inv_h + eps)
-        rstd5 = tl.rsqrt(sq5 * inv_h + eps)
-        rstd6 = tl.rsqrt(sq6 * inv_h + eps)
-        rstd7 = tl.rsqrt(sq7 * inv_h + eps)
-        l0 = dot0 * (rstd0 * scale)
-        l1 = dot1 * (rstd1 * scale)
-        l2 = dot2 * (rstd2 * scale)
-        l3 = dot3 * (rstd3 * scale)
-        l4 = dot4 * (rstd4 * scale)
-        l5 = dot5 * (rstd5 * scale)
-        l6 = dot6 * (rstd6 * scale)
-        l7 = dot7 * (rstd7 * scale)
-
+        rstd0 = tl.full([], 0.0, tl.float32)
+        rstd1 = tl.full([], 0.0, tl.float32)
+        rstd2 = tl.full([], 0.0, tl.float32)
+        rstd3 = tl.full([], 0.0, tl.float32)
+        rstd4 = tl.full([], 0.0, tl.float32)
+        rstd5 = tl.full([], 0.0, tl.float32)
+        rstd6 = tl.full([], 0.0, tl.float32)
+        rstd7 = tl.full([], 0.0, tl.float32)
+        z_q = tl.zeros((Q_PAD,), dtype=tl.float32)
+        l0 = z_q
+        l1 = z_q
+        l2 = z_q
+        l3 = z_q
+        l4 = z_q
+        l5 = z_q
+        l6 = z_q
+        l7 = z_q
         m_max = lp
         if num_blocks > 0:
+            rstd0 = tl.rsqrt(sq0 * inv_h + eps)
+            l0 = dot0 * (rstd0 * scale)
             m_max = tl.maximum(m_max, l0)
         if num_blocks > 1:
+            rstd1 = tl.rsqrt(sq1 * inv_h + eps)
+            l1 = dot1 * (rstd1 * scale)
             m_max = tl.maximum(m_max, l1)
         if num_blocks > 2:
+            rstd2 = tl.rsqrt(sq2 * inv_h + eps)
+            l2 = dot2 * (rstd2 * scale)
             m_max = tl.maximum(m_max, l2)
         if num_blocks > 3:
+            rstd3 = tl.rsqrt(sq3 * inv_h + eps)
+            l3 = dot3 * (rstd3 * scale)
             m_max = tl.maximum(m_max, l3)
         if num_blocks > 4:
+            rstd4 = tl.rsqrt(sq4 * inv_h + eps)
+            l4 = dot4 * (rstd4 * scale)
             m_max = tl.maximum(m_max, l4)
         if num_blocks > 5:
+            rstd5 = tl.rsqrt(sq5 * inv_h + eps)
+            l5 = dot5 * (rstd5 * scale)
             m_max = tl.maximum(m_max, l5)
         if num_blocks > 6:
+            rstd6 = tl.rsqrt(sq6 * inv_h + eps)
+            l6 = dot6 * (rstd6 * scale)
             m_max = tl.maximum(m_max, l6)
         if num_blocks > 7:
+            rstd7 = tl.rsqrt(sq7 * inv_h + eps)
+            l7 = dot7 * (rstd7 * scale)
             m_max = tl.maximum(m_max, l7)
 
         ep = tl.exp(lp - m_max)
-        e0 = tl.where(num_blocks > 0, tl.exp(l0 - m_max), 0.0)
-        e1 = tl.where(num_blocks > 1, tl.exp(l1 - m_max), 0.0)
-        e2 = tl.where(num_blocks > 2, tl.exp(l2 - m_max), 0.0)
-        e3 = tl.where(num_blocks > 3, tl.exp(l3 - m_max), 0.0)
-        e4 = tl.where(num_blocks > 4, tl.exp(l4 - m_max), 0.0)
-        e5 = tl.where(num_blocks > 5, tl.exp(l5 - m_max), 0.0)
-        e6 = tl.where(num_blocks > 6, tl.exp(l6 - m_max), 0.0)
-        e7 = tl.where(num_blocks > 7, tl.exp(l7 - m_max), 0.0)
+        e0 = z_q
+        e1 = z_q
+        e2 = z_q
+        e3 = z_q
+        e4 = z_q
+        e5 = z_q
+        e6 = z_q
+        e7 = z_q
+        if num_blocks > 0:
+            e0 = tl.exp(l0 - m_max)
+        if num_blocks > 1:
+            e1 = tl.exp(l1 - m_max)
+        if num_blocks > 2:
+            e2 = tl.exp(l2 - m_max)
+        if num_blocks > 3:
+            e3 = tl.exp(l3 - m_max)
+        if num_blocks > 4:
+            e4 = tl.exp(l4 - m_max)
+        if num_blocks > 5:
+            e5 = tl.exp(l5 - m_max)
+        if num_blocks > 6:
+            e6 = tl.exp(l6 - m_max)
+        if num_blocks > 7:
+            e7 = tl.exp(l7 - m_max)
         inv_sum = 1.0 / (ep + e0 + e1 + e2 + e3 + e4 + e5 + e6 + e7)
 
         wp = ep * inv_sum
@@ -2672,72 +2779,69 @@ def _residual_fused_bwd_kernel(
             fa0 = _split_fold(dy0_0 * x0, dy0_1 * x1, SPLIT_R, BLOCK_H1)
             fa1 = _split_fold(dy1_0 * x0, dy1_1 * x1, SPLIT_R, BLOCK_H1)
             fa2 = _split_fold(dy2_0 * x0, dy2_1 * x1, SPLIT_R, BLOCK_H1)
-            fb0 = z_fold
-            fb1 = z_fold
-            fb2 = z_fold
             if num_blocks > 2:
                 x0 = tl.load(b2_ptr + b_off + cols0).to(tl.float32)
                 x1 = tl.load(b2_ptr + b_off + cols1).to(tl.float32)
                 fb0 = _split_fold(dy0_0 * x0, dy0_1 * x1, SPLIT_R, BLOCK_H1)
                 fb1 = _split_fold(dy1_0 * x0, dy1_1 * x1, SPLIT_R, BLOCK_H1)
                 fb2 = _split_fold(dy2_0 * x0, dy2_1 * x1, SPLIT_R, BLOCK_H1)
-            dw1_0, dw1_1, dw1_2, dw2_0, dw2_1, dw2_2, _, _ = _reduce_folded8(
-                fa0, fa1, fa2, fb0, fb1, fb2, z_fold, z_fold
-            )
+                dw1_0, dw1_1, dw1_2, dw2_0, dw2_1, dw2_2, _, _ = _reduce_folded8(
+                    fa0, fa1, fa2, fb0, fb1, fb2, z_fold, z_fold
+                )
+                dw2_0 *= rstd2
+                dw2_1 *= rstd2
+                dw2_2 *= rstd2
+            else:
+                dw1_0, dw1_1, dw1_2, _ = _reduce_folded4(fa0, fa1, fa2, z_fold)
             dw1_0 *= rstd1
             dw1_1 *= rstd1
             dw1_2 *= rstd1
-            dw2_0 *= rstd2
-            dw2_1 *= rstd2
-            dw2_2 *= rstd2
         if num_blocks > 3:
             x0 = tl.load(b3_ptr + b_off + cols0).to(tl.float32)
             x1 = tl.load(b3_ptr + b_off + cols1).to(tl.float32)
             fa0 = _split_fold(dy0_0 * x0, dy0_1 * x1, SPLIT_R, BLOCK_H1)
             fa1 = _split_fold(dy1_0 * x0, dy1_1 * x1, SPLIT_R, BLOCK_H1)
             fa2 = _split_fold(dy2_0 * x0, dy2_1 * x1, SPLIT_R, BLOCK_H1)
-            fb0 = z_fold
-            fb1 = z_fold
-            fb2 = z_fold
             if num_blocks > 4:
                 x0 = tl.load(b4_ptr + b_off + cols0).to(tl.float32)
                 x1 = tl.load(b4_ptr + b_off + cols1).to(tl.float32)
                 fb0 = _split_fold(dy0_0 * x0, dy0_1 * x1, SPLIT_R, BLOCK_H1)
                 fb1 = _split_fold(dy1_0 * x0, dy1_1 * x1, SPLIT_R, BLOCK_H1)
                 fb2 = _split_fold(dy2_0 * x0, dy2_1 * x1, SPLIT_R, BLOCK_H1)
-            dw3_0, dw3_1, dw3_2, dw4_0, dw4_1, dw4_2, _, _ = _reduce_folded8(
-                fa0, fa1, fa2, fb0, fb1, fb2, z_fold, z_fold
-            )
+                dw3_0, dw3_1, dw3_2, dw4_0, dw4_1, dw4_2, _, _ = _reduce_folded8(
+                    fa0, fa1, fa2, fb0, fb1, fb2, z_fold, z_fold
+                )
+                dw4_0 *= rstd4
+                dw4_1 *= rstd4
+                dw4_2 *= rstd4
+            else:
+                dw3_0, dw3_1, dw3_2, _ = _reduce_folded4(fa0, fa1, fa2, z_fold)
             dw3_0 *= rstd3
             dw3_1 *= rstd3
             dw3_2 *= rstd3
-            dw4_0 *= rstd4
-            dw4_1 *= rstd4
-            dw4_2 *= rstd4
         if num_blocks > 5:
             x0 = tl.load(b5_ptr + b_off + cols0).to(tl.float32)
             x1 = tl.load(b5_ptr + b_off + cols1).to(tl.float32)
             fa0 = _split_fold(dy0_0 * x0, dy0_1 * x1, SPLIT_R, BLOCK_H1)
             fa1 = _split_fold(dy1_0 * x0, dy1_1 * x1, SPLIT_R, BLOCK_H1)
             fa2 = _split_fold(dy2_0 * x0, dy2_1 * x1, SPLIT_R, BLOCK_H1)
-            fb0 = z_fold
-            fb1 = z_fold
-            fb2 = z_fold
             if num_blocks > 6:
                 x0 = tl.load(b6_ptr + b_off + cols0).to(tl.float32)
                 x1 = tl.load(b6_ptr + b_off + cols1).to(tl.float32)
                 fb0 = _split_fold(dy0_0 * x0, dy0_1 * x1, SPLIT_R, BLOCK_H1)
                 fb1 = _split_fold(dy1_0 * x0, dy1_1 * x1, SPLIT_R, BLOCK_H1)
                 fb2 = _split_fold(dy2_0 * x0, dy2_1 * x1, SPLIT_R, BLOCK_H1)
-            dw5_0, dw5_1, dw5_2, dw6_0, dw6_1, dw6_2, _, _ = _reduce_folded8(
-                fa0, fa1, fa2, fb0, fb1, fb2, z_fold, z_fold
-            )
+                dw5_0, dw5_1, dw5_2, dw6_0, dw6_1, dw6_2, _, _ = _reduce_folded8(
+                    fa0, fa1, fa2, fb0, fb1, fb2, z_fold, z_fold
+                )
+                dw6_0 *= rstd6
+                dw6_1 *= rstd6
+                dw6_2 *= rstd6
+            else:
+                dw5_0, dw5_1, dw5_2, _ = _reduce_folded4(fa0, fa1, fa2, z_fold)
             dw5_0 *= rstd5
             dw5_1 *= rstd5
             dw5_2 *= rstd5
-            dw6_0 *= rstd6
-            dw6_1 *= rstd6
-            dw6_2 *= rstd6
         if num_blocks > 7:
             x0 = tl.load(b7_ptr + b_off + cols0).to(tl.float32)
             x1 = tl.load(b7_ptr + b_off + cols1).to(tl.float32)
@@ -4909,25 +5013,44 @@ def supports_fused_residual_blocks_rms_norm(
     out_dtype: torch.dtype,
 ) -> bool:
     """Whether :func:`fused_attention_residual_blocks_rms_norm` supports these tensors."""
+    if (
+        len(blocks) > _MAX_DIRECT_BLOCKS
+        or not partial_block_states.is_cuda
+        or partial_block_states.dtype not in _SUPPORTED_DTYPES
+        or out_dtype not in _SUPPORTED_DTYPES
+    ):
+        return False
     device = partial_block_states.device
-    return (
-        len(blocks) <= _MAX_DIRECT_BLOCKS
-        and (len(blocks) <= 1 or all(b.dtype == blocks[0].dtype for b in blocks))
-        and all(b.device == device and b.shape == partial_block_states.shape for b in blocks)
-        and queries.device == device
-        and not hasattr(queries, "_local_tensor")
-        and out_dtype in _SUPPORTED_DTYPES
-        and len(norm_weights) == queries.shape[0]
-        and all(
-            w.ndim == 1
-            and w.shape[0] == partial_block_states.shape[-1]
-            and w.dtype == norm_weights[0].dtype
-            and w.device == device
-            and not hasattr(w, "_local_tensor")
-            for w in norm_weights
-        )
-        and supports_fused_attention_residual(partial_block_states, queries, *norm_weights, *blocks)
-    )
+    if (
+        queries.device != device
+        or queries.dtype not in _SUPPORTED_DTYPES
+        or hasattr(queries, "_local_tensor")
+        or len(norm_weights) != queries.shape[0]
+    ):
+        return False
+    shape = partial_block_states.shape
+    hidden = shape[-1]
+    if blocks:
+        b0_dtype = blocks[0].dtype
+        if b0_dtype not in _SUPPORTED_DTYPES:
+            return False
+        for b in blocks:
+            if b.device != device or b.shape != shape or b.dtype != b0_dtype:
+                return False
+    if norm_weights:
+        w0_dtype = norm_weights[0].dtype
+        if w0_dtype not in _SUPPORTED_DTYPES:
+            return False
+        for w in norm_weights:
+            if (
+                w.ndim != 1
+                or w.shape[0] != hidden
+                or w.dtype != w0_dtype
+                or w.device != device
+                or hasattr(w, "_local_tensor")
+            ):
+                return False
+    return True
 
 
 def fused_attention_residual(

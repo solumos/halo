@@ -732,7 +732,10 @@ def _launch_static_short_conv_fwd(
     pos_batch_stride = 0 if (p_c is None or p_c.shape[0] == 1) else seq_len
     target_dtype = x_c.dtype if out_dtype is None else out_dtype
 
-    out = torch.empty(x_c.shape, device=x_c.device, dtype=target_dtype)
+    if skip_kernel:
+        out = torch.zeros((), device=x_c.device, dtype=target_dtype).expand(x_c.shape)
+    else:
+        out = torch.empty(x_c.shape, device=x_c.device, dtype=target_dtype)
     if not skip_kernel and batch > 0 and seq_len > 0 and hidden > 0:
         b_arg = b_c if b_c is not None else w_c
         m_arg = m_c if m_c is not None else x_c
@@ -1256,16 +1259,17 @@ def _l2_clip_bwd_from_out(dy, y_out, norm, scale, threshold, HAS_SCALE: tl.const
 
 
 @triton.jit
-def _l2_clip_bwd_from_out_1d(dy, y_out, norm, scale, threshold, HAS_SCALE: tl.constexpr):
+def _l2_clip_bwd_from_out_1d(dy, y_out, norm, scale_or_inv, threshold, inv_threshold, HAS_SCALE: tl.constexpr):
     denom = norm + _L2_CLIP_EPS
     raw_c = threshold / denom
     clipped = raw_c < 1.0
     c = tl.where(clipped, raw_c, 1.0)
     dot = tl.sum(dy * y_out, axis=0)
     safe_norm = tl.maximum(norm, 1e-12)
-    proj = tl.where(clipped, dot / (safe_norm * threshold), 0.0)
-    du = dy * c - y_out * proj
-    return du * scale if HAS_SCALE else du
+    proj = tl.where(clipped, (dot * inv_threshold) / safe_norm, 0.0)
+    if HAS_SCALE:
+        return (dy * c - y_out * proj) * scale_or_inv
+    return dy * (c * scale_or_inv) - y_out * (proj * scale_or_inv)
 
 
 @triton.jit(do_not_specialize=["batch", "seq_len", "num_heads", "pos_batch_stride", "dyn_tok_stride"])
@@ -1297,7 +1301,8 @@ def _dynamic_conv_l2_clip_fwd_kernel(
 ):
     """Fused dynamic short conv -> optional scale -> L2Clip -> contiguous ``[B, H, L, D]`` output."""
     h = tl.program_id(0).to(tl.int64)
-    t = tl.program_id(1).to(tl.int64) * BLOCK_T + tl.arange(0, BLOCK_T)
+    t0 = tl.program_id(1).to(tl.int64) * BLOCK_T
+    t = t0 + tl.arange(0, BLOCK_T)
     b = tl.program_id(2).to(tl.int64)
     d = tl.arange(0, BLOCK_D)
     t_in = t < seq_len
@@ -1307,11 +1312,54 @@ def _dynamic_conv_l2_clip_fwd_kernel(
     hidden = num_heads * head_dim
     c = h * head_dim + d
     x_base = b * seq_len * hidden
-    res = tl.load(x_ptr + x_base + t[:, None] * hidden + c[None, :], mask=td_in, other=0.0).to(tl.float32)
-    pos = tl.load(pos_ptr + b * pos_batch_stride + t, mask=t_in, other=0).to(tl.int64) if HAS_POS else t
-
     bt = b * seq_len + t
     dyn_base = bt * dyn_tok_stride + h * KERNEL_SIZE
+
+    if not HAS_MASK and EVEN_D:
+        if HAS_POS:
+            pos = tl.load(pos_ptr + b * pos_batch_stride + t, mask=t_in, other=0).to(tl.int64)
+            is_interior = (
+                (t0 >= KERNEL_SIZE - 1) & (t0 + BLOCK_T <= seq_len) & (tl.min(pos, axis=0) >= KERNEL_SIZE - 1)
+            )
+        else:
+            pos = t
+            is_interior = (t0 >= KERNEL_SIZE - 1) & (t0 + BLOCK_T <= seq_len)
+        if is_interior:
+            res = tl.load(x_ptr + x_base + t[:, None] * hidden + c[None, :]).to(tl.float32)
+            acc = res
+            for lag in tl.static_range(KERNEL_SIZE):
+                x_lag = (
+                    res
+                    if lag == 0
+                    else tl.load(x_ptr + x_base + (t - lag)[:, None] * hidden + c[None, :]).to(tl.float32)
+                )
+                sw = tl.load(static_w_ptr + lag * hidden + c).to(tl.float32)
+                dw = tl.load(dyn_w_ptr + dyn_base + lag).to(tl.float32)
+                acc += x_lag * (sw[None, :] + dw[:, None])
+            # Round conv output to the activation dtype in registers to match unfused sconv -> norm parity.
+            conv_out = (acc * inv_scale).to(out_ptr.dtype.element_ty).to(tl.float32)
+            if HAS_SCALE:
+                s = tl.load(scale_ptr + h * head_dim + d).to(tl.float32)
+                u = conv_out * s[None, :]
+            else:
+                u = conv_out
+            norm = tl.sqrt(tl.sum(u * u, axis=1))
+            if SAVE_NORM:
+                n_tokens = batch * seq_len
+                tl.store(norm_ptr + h * n_tokens + bt, norm, eviction_policy="evict_first")
+            clip = tl.minimum(threshold / (norm + _L2_CLIP_EPS), 1.0)
+            y = u * clip[:, None]
+            out_base = (b * num_heads + h) * seq_len * head_dim
+            tl.store(
+                out_ptr + out_base + t[:, None] * head_dim + d[None, :],
+                y.to(out_ptr.dtype.element_ty),
+                eviction_policy="evict_first",
+            )
+            return
+    else:
+        pos = tl.load(pos_ptr + b * pos_batch_stride + t, mask=t_in, other=0).to(tl.int64) if HAS_POS else t
+
+    res = tl.load(x_ptr + x_base + t[:, None] * hidden + c[None, :], mask=td_in, other=0.0).to(tl.float32)
     acc = res
     for lag in tl.static_range(KERNEL_SIZE):
         if lag == 0:
@@ -1545,16 +1593,19 @@ def _dynamic_conv_l2_clip_bwd_k4_kernel(
     y_base = (b * num_heads + h) * seq_len * head_dim
     n_base = h * (batch * seq_len) + b * seq_len
 
+    inv_threshold = 1.0 / threshold
     if HAS_SCALE:
         s = (
             tl.load(scale_ptr + h * head_dim + d).to(tl.float32)
             if EVEN_D
             else tl.load(scale_ptr + h * head_dim + d, mask=d_in, other=0.0).to(tl.float32)
         )
+        s_inv = s * inv_scale
     else:
-        s = tl.zeros((BLOCK_D,), dtype=tl.float32)
+        s_inv = inv_scale
 
     sw0 = tl.zeros((BLOCK_D,), dtype=tl.float32)
+    sw0_p1 = tl.zeros((BLOCK_D,), dtype=tl.float32)
     sw1 = tl.zeros((BLOCK_D,), dtype=tl.float32)
     sw2 = tl.zeros((BLOCK_D,), dtype=tl.float32)
     sw3 = tl.zeros((BLOCK_D,), dtype=tl.float32)
@@ -1582,6 +1633,7 @@ def _dynamic_conv_l2_clip_bwd_k4_kernel(
             sw1 = tl.load(static_w_ptr + hidden + c, mask=d_in, other=0.0).to(tl.float32)
             sw2 = tl.load(static_w_ptr + 2 * hidden + c, mask=d_in, other=0.0).to(tl.float32)
             sw3 = tl.load(static_w_ptr + 3 * hidden + c, mask=d_in, other=0.0).to(tl.float32)
+        sw0_p1 = sw0 + 1.0
         if t_end < seq_len:
             dy_h = (
                 tl.load(dy_ptr + y_base + t_end * head_dim + d).to(tl.float32)
@@ -1594,7 +1646,7 @@ def _dynamic_conv_l2_clip_bwd_k4_kernel(
                 else tl.load(out_ptr + y_base + t_end * head_dim + d, mask=d_in, other=0.0).to(tl.float32)
             )
             n_h = tl.load(norm_ptr + n_base + t_end)
-            g_p1 = _l2_clip_bwd_from_out_1d(dy_h, y_h, n_h, s, threshold, HAS_SCALE) * inv_scale
+            g_p1 = _l2_clip_bwd_from_out_1d(dy_h, y_h, n_h, s_inv, threshold, inv_threshold, HAS_SCALE)
             if HAS_POS:
                 p_p1 = tl.load(pos_ptr + b * pos_batch_stride + t_end).to(tl.int64)
             db1 = (b * seq_len + t_end) * dyn_tok_stride + h * 4
@@ -1614,7 +1666,7 @@ def _dynamic_conv_l2_clip_bwd_k4_kernel(
                 else tl.load(out_ptr + y_base + h2 * head_dim + d, mask=d_in, other=0.0).to(tl.float32)
             )
             n_h = tl.load(norm_ptr + n_base + h2)
-            g_p2 = _l2_clip_bwd_from_out_1d(dy_h, y_h, n_h, s, threshold, HAS_SCALE) * inv_scale
+            g_p2 = _l2_clip_bwd_from_out_1d(dy_h, y_h, n_h, s_inv, threshold, inv_threshold, HAS_SCALE)
             if HAS_POS:
                 p_p2 = tl.load(pos_ptr + b * pos_batch_stride + h2).to(tl.int64)
             db2 = (b * seq_len + h2) * dyn_tok_stride + h * 4
@@ -1633,7 +1685,7 @@ def _dynamic_conv_l2_clip_bwd_k4_kernel(
                 else tl.load(out_ptr + y_base + h3 * head_dim + d, mask=d_in, other=0.0).to(tl.float32)
             )
             n_h = tl.load(norm_ptr + n_base + h3)
-            g_p3 = _l2_clip_bwd_from_out_1d(dy_h, y_h, n_h, s, threshold, HAS_SCALE) * inv_scale
+            g_p3 = _l2_clip_bwd_from_out_1d(dy_h, y_h, n_h, s_inv, threshold, inv_threshold, HAS_SCALE)
             if HAS_POS:
                 p_p3 = tl.load(pos_ptr + b * pos_batch_stride + h3).to(tl.int64)
             db3 = (b * seq_len + h3) * dyn_tok_stride + h * 4
@@ -1671,6 +1723,69 @@ def _dynamic_conv_l2_clip_bwd_k4_kernel(
             if HAS_MASK:
                 xm2 = tl.where(tl.load(mask_ptr + b * seq_len + r2).to(tl.float32) != 0.0, xm2, 0.0)
 
+    if not HAS_MASK and EVEN_D:
+        t_bounds_ok = (t0 + BLOCK_T + 3 <= seq_len) if COMPUTE_DX else (t0 + BLOCK_T <= seq_len)
+        if COMPUTE_DDYN:
+            t_bounds_ok = t_bounds_ok & (t0 >= 3)
+        if HAS_POS:
+            t_offs = t0 + tl.arange(0, BLOCK_T)
+            pos_tile = tl.load(pos_ptr + b * pos_batch_stride + t_offs, mask=t_offs < seq_len, other=3).to(tl.int64)
+            min_pos = tl.min(pos_tile, axis=0)
+            if COMPUTE_DX:
+                min_pos = tl.minimum(min_pos, tl.minimum(p_p1, tl.minimum(p_p2, p_p3)))
+            is_interior = t_bounds_ok & (min_pos >= 3)
+        else:
+            is_interior = t_bounds_ok
+        if is_interior:
+            lag_offs = tl.arange(0, 4)
+            for rev in range(0, BLOCK_T):
+                t_cur = t_end - 1 - rev
+                y_off = y_base + t_cur * head_dim + d
+                dy_c = tl.load(dy_ptr + y_off, eviction_policy="evict_first").to(tl.float32)
+                y_c = tl.load(out_ptr + y_off, eviction_policy="evict_first").to(tl.float32)
+                n_c = tl.load(norm_ptr + n_base + t_cur, eviction_policy="evict_first")
+                g_cur = _l2_clip_bwd_from_out_1d(dy_c, y_c, n_c, s_inv, threshold, inv_threshold, HAS_SCALE)
+
+                if COMPUTE_DDYN:
+                    r3 = t_cur - 3
+                    xm3 = tl.load(x_ptr + x_base + r3 * hidden + c).to(tl.float32)
+                    bt = b * seq_len + t_cur
+                    dyn_out_base = (bt * num_heads + h) * 4
+                    dd_mat = tl.join(tl.join(g_cur * xm0, g_cur * xm2), tl.join(g_cur * xm1, g_cur * xm3))
+                    dd_vec = tl.reshape(tl.sum(dd_mat, axis=0), (4,))
+                    tl.store(
+                        ddyn_w_ptr + dyn_out_base + lag_offs,
+                        dd_vec.to(ddyn_w_ptr.dtype.element_ty),
+                        eviction_policy="evict_first",
+                    )
+                    xm0 = xm1
+                    xm1 = xm2
+                    xm2 = xm3
+
+                if COMPUTE_DX:
+                    db_cur = (b * seq_len + t_cur) * dyn_tok_stride + h * 4
+                    dw_c0 = tl.load(dyn_w_ptr + db_cur + 0).to(tl.float32)
+                    dw_c1 = tl.load(dyn_w_ptr + db_cur + 1).to(tl.float32)
+                    dw_c2 = tl.load(dyn_w_ptr + db_cur + 2).to(tl.float32)
+                    dw_c3 = tl.load(dyn_w_ptr + db_cur + 3).to(tl.float32)
+                    dx_val = (
+                        g_cur * (sw0_p1 + dw_c0)
+                        + g_p1 * (sw1 + dw_p1_1)
+                        + g_p2 * (sw2 + dw_p2_2)
+                        + g_p3 * (sw3 + dw_p3_3)
+                    ).to(dx_ptr.dtype.element_ty)
+                    tl.store(dx_ptr + x_base + t_cur * hidden + c, dx_val, eviction_policy="evict_first")
+                    g_p3 = g_p2
+                    dw_p3_3 = dw_p2_3
+                    g_p2 = g_p1
+                    dw_p2_2 = dw_p1_2
+                    dw_p2_3 = dw_p1_3
+                    g_p1 = g_cur
+                    dw_p1_1 = dw_c1
+                    dw_p1_2 = dw_c2
+                    dw_p1_3 = dw_c3
+            return
+
     t_cur = t_end - 1
     while t_cur >= t0:
         y_off = y_base + t_cur * head_dim + d
@@ -1685,7 +1800,7 @@ def _dynamic_conv_l2_clip_bwd_k4_kernel(
             else tl.load(out_ptr + y_off, mask=d_in, other=0.0, eviction_policy="evict_first").to(tl.float32)
         )
         n_c = tl.load(norm_ptr + n_base + t_cur, eviction_policy="evict_first")
-        g_cur = _l2_clip_bwd_from_out_1d(dy_c, y_c, n_c, s, threshold, HAS_SCALE) * inv_scale
+        g_cur = _l2_clip_bwd_from_out_1d(dy_c, y_c, n_c, s_inv, threshold, inv_threshold, HAS_SCALE)
         if not EVEN_D:
             g_cur = tl.where(d_in, g_cur, 0.0)
         p_cur = tl.load(pos_ptr + b * pos_batch_stride + t_cur).to(tl.int64) if HAS_POS else t_cur

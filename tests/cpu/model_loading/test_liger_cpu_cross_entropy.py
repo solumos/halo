@@ -222,6 +222,8 @@ for return_pred in (False, True):
         token_accuracy_stride=1,
         predicted_tokens_ptr=pred_1d,
         predicted_tokens_stride=1,
+        inv_d_ptr=loss_1d,
+        inv_d_stride=0,
         n_cols=48,
         valid_cols=48,
         ignore_index=-100,
@@ -230,6 +232,7 @@ for return_pred in (False, True):
         inv_softcap=0.0,
         HAS_SOFTCAP=False,
         BOUNDED_SOFTCAP=False,
+        SINGLE_PASS_UNNORM=False,
         RETURN_TOKEN_ACCURACY=True,
         RETURN_PREDICTED_TOKENS=return_pred,
         HAS_GRADIENTS=False,
@@ -255,14 +258,18 @@ soft_logits[5, 44] = -5.0
 soft_logits[5, 40] = 4.0
 soft_logits[7, 16] = float("nan")  # NaN at target y must yield acc=0 and loss=NaN
 soft_targets = targets.clone()
-soft_targets[2] = 35
+soft_targets[1] = -100  # ignore_index row must zero x and set inv_d=1.0
+soft_targets[2] = 43    # boundary last valid column in tail tile (valid_cols - 1)
 x_ref = soft_logits.clone()
 x_bnd = soft_logits.clone()
+x_sp = soft_logits.clone()
 loss_ref, acc_ref, pred_ref = torch.empty(8), torch.empty(8), torch.empty(8, dtype=torch.int64)
 loss_bnd, acc_bnd, pred_bnd = torch.empty(8), torch.empty(8), torch.empty(8, dtype=torch.int64)
-for bounded, x_buf, l_buf, a_buf, p_buf in (
-    (False, x_ref, loss_ref, acc_ref, pred_ref),
-    (True, x_bnd, loss_bnd, acc_bnd, pred_bnd),
+loss_sp, acc_sp, pred_sp, inv_d_sp = torch.empty(8), torch.empty(8), torch.empty(8, dtype=torch.int64), torch.empty(8)
+for bounded, single_pass, x_buf, l_buf, a_buf, p_buf, d_buf in (
+    (False, False, x_ref, loss_ref, acc_ref, pred_ref, loss_ref),
+    (True, False, x_bnd, loss_bnd, acc_bnd, pred_bnd, loss_bnd),
+    (True, True, x_sp, loss_sp, acc_sp, pred_sp, inv_d_sp),
 ):
     _softcap_scale_ce_kernel[(8,)](
         X_ptr=x_buf,
@@ -275,6 +282,8 @@ for bounded, x_buf, l_buf, a_buf, p_buf in (
         token_accuracy_stride=1,
         predicted_tokens_ptr=p_buf,
         predicted_tokens_stride=1,
+        inv_d_ptr=d_buf,
+        inv_d_stride=1 if single_pass else 0,
         n_cols=48,
         valid_cols=44,
         ignore_index=-100,
@@ -283,16 +292,22 @@ for bounded, x_buf, l_buf, a_buf, p_buf in (
         inv_softcap=1.0 / 30.0,
         HAS_SOFTCAP=True,
         BOUNDED_SOFTCAP=bounded,
+        SINGLE_PASS_UNNORM=single_pass,
         RETURN_TOKEN_ACCURACY=True,
         RETURN_PREDICTED_TOKENS=False,
         HAS_GRADIENTS=True,
         BLOCK_SIZE=16,
     )
 assert torch.equal(acc_bnd, acc_ref), f"{acc_bnd.tolist()} != {acc_ref.tolist()}"
+assert torch.equal(acc_sp, acc_ref), f"{acc_sp.tolist()} != {acc_ref.tolist()}"
 assert acc_bnd[7].item() == 0.0 and torch.isnan(loss_bnd[7])
+assert acc_sp[7].item() == 0.0 and torch.isnan(loss_sp[7])
+assert inv_d_sp[1].item() == 1.0 and (x_sp[1] == 0.0).all() and loss_sp[1].item() == 0.0
 torch.testing.assert_close(loss_bnd[:7], loss_ref[:7], rtol=1e-5, atol=1e-5)
+torch.testing.assert_close(loss_sp[:7], loss_ref[:7], rtol=1e-5, atol=1e-5)
 torch.testing.assert_close(x_bnd[:7], x_ref[:7], rtol=1e-5, atol=1e-5)
-assert (x_bnd[:, 44:] == 0.0).all()
+torch.testing.assert_close(x_sp[:7] * inv_d_sp[:7, None], x_ref[:7], rtol=1e-5, atol=1e-5)
+assert (x_bnd[:, 44:] == 0.0).all() and (x_sp[:, 44:] == 0.0).all()
 print("SOFTCAP_CE_TIE_PASS")
 """
     env = {**os.environ, "TRITON_INTERPRET": "1"}
@@ -303,8 +318,10 @@ print("SOFTCAP_CE_TIE_PASS")
 
 @pytest.mark.parametrize("cc", [90, 100, 103])
 @pytest.mark.parametrize("return_acc", [False, True])
-def test_softcap_scale_ce_bounded_ptx_zero_spills_and_low_barriers(cc: int, return_acc: bool):
-    """``BOUNDED_SOFTCAP=True`` compiles with zero local spills and <=4 ``bar.sync`` barriers on SM90/100/103."""
+@pytest.mark.parametrize("single_pass", [False, True])
+def test_softcap_scale_ce_bounded_ptx_zero_spills_and_low_barriers(cc: int, return_acc: bool, single_pass: bool):
+    """``BOUNDED_SOFTCAP=True`` (both 2-pass and single-pass unnormalized) compiles with zero local spills and low
+    ``bar.sync`` barriers on SM90/100/103."""
     src = ASTSource(
         fn=cross_entropy._softcap_scale_ce_kernel,
         signature={
@@ -318,6 +335,8 @@ def test_softcap_scale_ce_bounded_ptx_zero_spills_and_low_barriers(cc: int, retu
             "token_accuracy_stride": "i32",
             "predicted_tokens_ptr": "*i64",
             "predicted_tokens_stride": "i32",
+            "inv_d_ptr": "*fp32",
+            "inv_d_stride": "i32",
             "n_cols": "i32",
             "valid_cols": "i32",
             "ignore_index": "i32",
@@ -328,6 +347,7 @@ def test_softcap_scale_ce_bounded_ptx_zero_spills_and_low_barriers(cc: int, retu
         constexprs={
             "HAS_SOFTCAP": True,
             "BOUNDED_SOFTCAP": True,
+            "SINGLE_PASS_UNNORM": single_pass,
             "RETURN_TOKEN_ACCURACY": return_acc,
             "RETURN_PREDICTED_TOKENS": False,
             "HAS_GRADIENTS": True,
@@ -338,7 +358,9 @@ def test_softcap_scale_ce_bounded_ptx_zero_spills_and_low_barriers(cc: int, retu
     compiled = triton.compile(src, target=GPUTarget("cuda", cc, 32), options={"num_warps": 8})
     ptx = compiled.asm["ptx"]
     local_bytes = sum(int(m.group(1)) for m in re.finditer(r"\.local\s+\.align\s+\d+\s+\.b8\s+\S+\[(\d+)\]", ptx))
-    assert local_bytes == 0, f"SM{cc} bounded softcap CE return_acc={return_acc} spilled {local_bytes} B"
+    assert local_bytes == 0, (
+        f"SM{cc} bounded softcap CE single_pass={single_pass} return_acc={return_acc} spilled {local_bytes} B"
+    )
     assert "st.local" not in ptx and "ld.local" not in ptx
     bar_count = len(re.findall(r"\bbar\.sync\b", ptx))
     max_bars = 6 if return_acc else 4

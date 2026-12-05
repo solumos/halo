@@ -17,7 +17,7 @@ import triton.language as tl
 from torch import Tensor
 from torch.distributed.tensor import DTensor
 
-from halo.kernels.triton_launch import launch_triton_kernel, try_launch_triton_cached
+from halo.kernels.triton_launch import launch_triton_kernel, try_direct_launch
 from halo.optimizers.param_groups import decay_groups
 from halo.optimizers.step_skip import DeviceStepSkipMixin, write_unless_skipped
 from halo.optimizers.stochastic_rounding import (
@@ -478,8 +478,8 @@ class _SteadyLaunch(NamedTuple):
     group_runs: tuple[tuple[int, int, int], ...]
     param_indices_u64: np.ndarray | None
     spec_kwargs: dict[str, Any]
-    spec_items: tuple[tuple[str, Any], ...]
-    ring_slot_views: dict[int, list[tuple[Tensor, np.ndarray, np.ndarray, Tensor, Tensor, Tensor]]]
+    spec_key: tuple
+    slot_views: dict[int, list[tuple[Tensor, np.ndarray, np.ndarray, Tensor, Tensor, Tensor] | None]]
 
 
 class _StepPlan(NamedTuple):
@@ -884,19 +884,32 @@ def _build_step_plan(
             start = end
 
         table_size = _launch_cap(dev, is_fp32)
+        dev_idx = dev.index if dev.type == "cuda" and dev.index is not None else -1
+        divisible = updates[0].divisible
         spec_kwargs: dict[str, Any] = {
             "TABLE_SIZE": table_size,
             "BLOCKS_PER_PROGRAM": blocks_per_prog,
             "BLOCK_SIZE": SR_BLOCK_SIZE,
             "num_warps": _ADAM_FP32_NUM_WARPS if is_fp32 else _ADAM_NUM_WARPS,
             "maxnreg": _ADAM_FP32_MAX_REGISTERS if is_fp32 else _ADAM_MAX_REGISTERS,
-            **_specialization([updates[0].divisible]),
+            **_specialization([divisible]),
         }
+        spec_key = (
+            dev_idx,
+            is_fp32,
+            table_size,
+            blocks_per_prog,
+            p0.dtype,
+            g0.dtype,
+            ea0.dtype,
+            easq0.dtype,
+            divisible,
+        )
         grad_offs_buf = np.zeros(n_upd, dtype=np.int64)
         launches.append(
             _SteadyLaunch(
                 device=dev,
-                device_index=dev.index if dev.type == "cuda" and dev.index is not None else -1,
+                device_index=dev_idx,
                 table_size=table_size,
                 is_fp32=is_fp32,
                 scale_slot=scale_slot,
@@ -911,15 +924,15 @@ def _build_step_plan(
                 g_dtype=g0.dtype,
                 g_elem_mask=s_g - 1,
                 g_elem_shift=s_g.bit_length() - 1,
-                g_aligned=updates[0].divisible[2],
+                g_aligned=divisible[2],
                 static_idx_np=static_idx_np,
                 grad_offs_buf=grad_offs_buf,
                 grad_offs_mv=memoryview(grad_offs_buf),
                 group_runs=tuple(runs),
                 param_indices_u64=None if is_fp32 else np.array(param_indices, dtype=np.uint64),
                 spec_kwargs=spec_kwargs,
-                spec_items=tuple(spec_kwargs.items()),
-                ring_slot_views={},
+                spec_key=spec_key,
+                slot_views={},
             )
         )
     has_fp32 = any(launch.is_fp32 for launch in launches)
@@ -967,8 +980,14 @@ def _pack_steady_launch_tables(
         if group_has_wd[group_idx]:
             has_wd = True
         hp = group_hp[group_idx]
-        for row_i in range(_HPARAM_ROWS):
-            hp_np[row_i, start:end] = hp[row_i]
+        hp_np[0, start:end] = hp[0]
+        hp_np[1, start:end] = hp[1]
+        hp_np[2, start:end] = hp[2]
+        hp_np[3, start:end] = hp[3]
+        hp_np[4, start:end] = hp[4]
+        hp_np[5, start:end] = hp[5]
+        hp_np[6, start:end] = hp[6]
+        hp_np[7, start:end] = hp[7]
     return has_wd
 
 
@@ -1688,20 +1707,26 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
 
         table_rings = self._table_rings
         slot_scale_cache: dict[tuple[torch.device, int], Tensor | None] = {}
+        has_skip = skip is not None
+        skip_ptr_align = skip.data_ptr() if has_skip else 0
         for launch, (p0_local, g0_local, ea0_local, easq0_local) in zip(plan.launches, launch_payloads, strict=True):
             n_upd = launch.n_upd
             group_hp = group_hp_fp32 if launch.is_fp32 else group_hp_bf16
             ring = self._get_table_ring(launch.device, table_rings)
             if ring is not None and n_upd <= _MAX_RING_TENSORS:
                 ring_id = id(ring)
-                views = launch.ring_slot_views.get(ring_id)
+                views = launch.slot_views.get(ring_id)
                 if views is None:
-                    views = [
-                        ring.build_slot_view(s, n_upd, launch.idx_elems, launch.hp_start, launch.total_elems)
-                        for s in range(_PINNED_RING_SLOTS)
-                    ]
-                    launch.ring_slot_views[ring_id] = views
-                host_used, host_i64_np, hp_np, dev_used, index, hparams = views[ring.next_slot_index()]
+                    views = [None] * _PINNED_RING_SLOTS
+                    launch.slot_views[ring_id] = views
+                slot_idx = ring.next_slot_index()
+                slot_view = views[slot_idx]
+                if slot_view is None:
+                    slot_view = ring.build_slot_view(
+                        slot_idx, n_upd, launch.idx_elems, launch.hp_start, launch.total_elems
+                    )
+                    views[slot_idx] = slot_view
+                host_used, host_i64_np, hp_np, dev_used, index, hparams = slot_view
                 has_wd = _pack_steady_launch_tables(
                     launch, group_hp, group_has_wd, group_step_seeds, host_i64_np, hp_np
                 )
@@ -1736,8 +1761,21 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                 param_scale_values,
                 slot_scale_cache,
             )
-            scale_arg = eff_scale if eff_scale is not None else g0_local
-            skip_arg = skip if skip is not None else g0_local
+            has_grad_scale = eff_scale is not None
+            scale_arg = eff_scale if has_grad_scale else g0_local
+            skip_arg = skip if has_skip else g0_local
+            kernel = _adam_fp32_kernel if launch.is_fp32 else _adam_bf16_sr_kernel
+            runtime_args = (
+                p0_local,
+                g0_local,
+                ea0_local,
+                easq0_local,
+                index,
+                hparams,
+                n_upd,
+                scale_arg,
+                skip_arg,
+            )
             dev_idx = launch.device_index
             align_or = (
                 (
@@ -1747,76 +1785,37 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                     | easq0_local.data_ptr()
                     | index.data_ptr()
                     | hparams.data_ptr()
-                    | scale_arg.data_ptr()
-                    | skip_arg.data_ptr()
+                    | (eff_scale.data_ptr() if has_grad_scale else 0)
+                    | skip_ptr_align
                 )
                 & 15
             ) | (n_upd >> 31)
-            k_grid = (launch.num_programs,)
-            k_args = (p0_local, g0_local, ea0_local, easq0_local, index, hparams, n_upd, scale_arg, skip_arg)
-            spec_items = launch.spec_items
-            if launch.is_fp32:
-                k_key = (
-                    _adam_fp32_kernel,
+            cache_key = (
+                kernel,
+                launch.spec_key,
+                has_grad_scale,
+                scale_arg.dtype,
+                has_skip,
+                skip_arg.dtype,
+                has_wd if launch.is_fp32 else False,
+            )
+            if not try_direct_launch(kernel, launch.num_programs, 1, 1, cache_key, dev_idx, align_or, runtime_args):
+                constexpr_kwargs = {
+                    "HAS_GRAD_SCALE": has_grad_scale,
+                    "HAS_SKIP": has_skip,
+                    **launch.spec_kwargs,
+                }
+                if launch.is_fp32:
+                    constexpr_kwargs["HAS_WEIGHT_DECAY"] = has_wd
+                launch_triton_kernel(
+                    kernel,
+                    (launch.num_programs,),
+                    cache_key,
                     dev_idx,
-                    p0_local.dtype,
-                    g0_local.dtype,
-                    ea0_local.dtype,
-                    easq0_local.dtype,
-                    index.dtype,
-                    hparams.dtype,
-                    scale_arg.dtype,
-                    skip_arg.dtype,
-                    eff_scale is not None,
-                    skip is not None,
-                    has_wd,
-                    spec_items,
+                    align_or,
+                    runtime_args,
+                    constexpr_kwargs,
                 )
-                if not try_launch_triton_cached(_adam_fp32_kernel, k_grid, k_key, dev_idx, align_or, k_args):
-                    launch_triton_kernel(
-                        _adam_fp32_kernel,
-                        k_grid,
-                        k_key,
-                        dev_idx,
-                        align_or,
-                        k_args,
-                        {
-                            "HAS_GRAD_SCALE": eff_scale is not None,
-                            "HAS_SKIP": skip is not None,
-                            "HAS_WEIGHT_DECAY": has_wd,
-                            **launch.spec_kwargs,
-                        },
-                    )
-            else:
-                k_key = (
-                    _adam_bf16_sr_kernel,
-                    dev_idx,
-                    p0_local.dtype,
-                    g0_local.dtype,
-                    ea0_local.dtype,
-                    easq0_local.dtype,
-                    index.dtype,
-                    hparams.dtype,
-                    scale_arg.dtype,
-                    skip_arg.dtype,
-                    eff_scale is not None,
-                    skip is not None,
-                    spec_items,
-                )
-                if not try_launch_triton_cached(_adam_bf16_sr_kernel, k_grid, k_key, dev_idx, align_or, k_args):
-                    launch_triton_kernel(
-                        _adam_bf16_sr_kernel,
-                        k_grid,
-                        k_key,
-                        dev_idx,
-                        align_or,
-                        k_args,
-                        {
-                            "HAS_GRAD_SCALE": eff_scale is not None,
-                            "HAS_SKIP": skip is not None,
-                            **launch.spec_kwargs,
-                        },
-                    )
         if plan.fused_params:
             torch.autograd.graph.increment_version(plan.fused_params)
         return True
