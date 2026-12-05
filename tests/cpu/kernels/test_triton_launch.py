@@ -92,10 +92,25 @@ def test_direct_launch_caches_on_aligned_hit_and_bypasses_on_unaligned_or_hooks(
     triton_launch.launch_triton_kernel(fake_jit, (16,), key, 0, 4, (t0, 4096), {"BLOCK_H": 4096, "EVEN_H": True})
     assert len(calls) == 3 and calls[2][0] == "jit_fallback"
 
-    # Installing a runtime hook must bypass cache cleanly.
-    monkeypatch.setattr(triton.knobs.runtime, "launch_enter_hook", lambda *a: None)
-    triton_launch.launch_triton_kernel(fake_jit, (16,), key, 0, 0, (t0, 4096), {"BLOCK_H": 4096, "EVEN_H": True})
-    assert len(calls) == 4 and calls[3][0] == "jit_fallback"
+    # Adding a hook to Triton's HookChain OR replacing the hook attribute must bypass cache cleanly.
+    hook = lambda *a: None  # noqa: E731
+    if hasattr(triton.knobs.runtime.launch_enter_hook, "add"):
+        triton.knobs.runtime.launch_enter_hook.add(hook)
+        try:
+            triton_launch.launch_triton_kernel(
+                fake_jit, (16,), key, 0, 0, (t0, 4096), {"BLOCK_H": 4096, "EVEN_H": True}
+            )
+            assert len(calls) == 4 and calls[3][0] == "jit_fallback"
+        finally:
+            triton.knobs.runtime.launch_enter_hook.remove(hook)
+    else:
+        monkeypatch.setattr(triton.knobs.runtime, "launch_enter_hook", hook)
+        triton_launch.launch_triton_kernel(fake_jit, (16,), key, 0, 0, (t0, 4096), {"BLOCK_H": 4096, "EVEN_H": True})
+        assert len(calls) == 4 and calls[3][0] == "jit_fallback"
+
+    # Removing the hook restores the direct C launcher fast path.
+    triton_launch.launch_triton_kernel(fake_jit, (32,), key, 0, 0, (t0, 4096), {"BLOCK_H": 4096, "EVEN_H": True})
+    assert len(calls) == 5 and calls[4][0] == "c_launch"
 
     triton_launch.clear_triton_launch_cache()
 

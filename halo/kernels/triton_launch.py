@@ -13,14 +13,21 @@ from triton.runtime.jit import JITFunction
 _compiled_launches: dict[tuple, tuple] = {}
 
 
+def _hook_is_active(hook) -> bool:
+    if hook is None:
+        return False
+    calls = getattr(hook, "calls", None)
+    return bool(calls) if calls is not None else True
+
+
 def _direct_launch_allowed(jit_fn: JITFunction) -> bool:
     rt = triton.knobs.runtime
     return not (
         rt.interpret
         or rt.debug
-        or rt.launch_enter_hook is not None
-        or rt.launch_exit_hook is not None
-        or rt.add_stages_inspection_hook is not None
+        or _hook_is_active(rt.launch_enter_hook)
+        or _hook_is_active(rt.launch_exit_hook)
+        or _hook_is_active(rt.add_stages_inspection_hook)
         or triton.knobs.compilation.instrumentation_mode
         or jit_fn.pre_run_hooks
     )
