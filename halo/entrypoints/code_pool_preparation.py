@@ -8,7 +8,9 @@ import logging
 import random
 from pathlib import Path
 
+import numpy as np
 import pyarrow as pa
+import pyarrow.compute as pc
 from datasets import Dataset, DatasetDict, Features, disable_caching, load_dataset
 from datasets.table import InMemoryTable
 
@@ -84,7 +86,7 @@ def _filter_excluded_ids(split: Dataset, exact: set[str], prefixes: tuple[str, .
     keep = [i for i, raw_id in enumerate(raw_ids) if not excluded_by(str(raw_id or ""), exact, prefixes)]
     if len(keep) == len(split):
         return split
-    return split.select(keep, keep_in_memory=True)
+    return split.select(np.asarray(keep, dtype=np.int64), keep_in_memory=True)
 
 
 def drop_listed_rows(split: Dataset, path: str, num_proc: int | None = None) -> Dataset:
@@ -259,15 +261,41 @@ def band_configs(prepared: DatasetDict) -> dict[str, DatasetDict]:
     """``full`` plus one per rating band, every one over the same test split."""
     configs = {_FULL_CONFIG: prepared}
     train = prepared["train"]
+    if "rating" not in train.column_names:
+        for name in RATING_BANDS:
+            configs[name] = DatasetDict({"train": train, "test": prepared["test"]})
+        return configs
+    rating_col: pa.ChunkedArray | None = None
+    if train._format_type is None and not train._format_kwargs and train._format_columns is None:
+        raw_col = train.data.column("rating")
+        if pa.types.is_integer(raw_col.type) or pa.types.is_floating(raw_col.type):
+            if train._indices is not None:
+                raw_col = raw_col.take(train._indices.column(0).combine_chunks())
+            rating_col = raw_col
+    if rating_col is not None:
+        for name, (low, high) in RATING_BANDS.items():
+            mask = pc.fill_null(
+                pc.and_(pc.greater_equal(rating_col, low), pc.less_equal(rating_col, high)),
+                False,
+            )
+            indices = np.flatnonzero(mask.to_numpy(zero_copy_only=False))
+            configs[name] = DatasetDict(
+                {"train": train.select(indices, keep_in_memory=True), "test": prepared["test"]}
+            )
+        return configs
     band_indices: dict[str, list[int]] = {name: [] for name in RATING_BANDS}
     for idx, raw_rating in enumerate(train["rating"]):
-        rating = raw_rating or 0
+        if raw_rating is None:
+            continue
         for name, (low, high) in RATING_BANDS.items():
-            if low <= rating <= high:
+            if low <= raw_rating <= high:
                 band_indices[name].append(idx)
     for name in RATING_BANDS:
         configs[name] = DatasetDict(
-            {"train": train.select(band_indices[name], keep_in_memory=True), "test": prepared["test"]}
+            {
+                "train": train.select(np.asarray(band_indices[name], dtype=np.int64), keep_in_memory=True),
+                "test": prepared["test"],
+            }
         )
     return configs
 

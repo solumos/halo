@@ -6,6 +6,7 @@ import signal
 import sys
 from collections.abc import Callable, Coroutine
 
+import numpy as np
 from datasets import Dataset
 
 from halo.data.conversation import build_base_prompt, resolve_system_prompt
@@ -42,7 +43,7 @@ def load_prompts_with_resume(args, output_uri: str) -> tuple[list[dict], list[di
     if not processed_ids:
         return list(dataset), existing_results
     keep_indices = [i for i, rid in enumerate(dataset[args.id_field]) if rid not in processed_ids]
-    return list(dataset.select(keep_indices, keep_in_memory=True)), existing_results
+    return list(dataset.select(np.asarray(keep_indices, dtype=np.int64), keep_in_memory=True)), existing_results
 
 
 def reject_empty_results(produced: int, pending: int, destination, *, drops: str = "", check: str) -> None:
