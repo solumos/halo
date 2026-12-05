@@ -14,7 +14,7 @@ from torch.autograd.function import once_differentiable
 from triton.language.extra.libdevice import tanh as _exact_tanh
 
 from halo.kernels.fused_glu import GluCombine, fused_glu_enabled
-from halo.kernels.triton_launch import launch_triton_kernel
+from halo.kernels.triton_launch import launch_triton_kernel, try_launch_triton_cached
 
 _SUPPORTED_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 _SIGMOID_BLOCK = 2048
@@ -245,46 +245,49 @@ def _launch_softcapped_swiglu_fwd(
         align_or = (
             (g2d.data_ptr() | u2d.data_ptr() | out.data_ptr() | cols | stride_g | stride_u | out_stride) & 15
         ) | ((n_rows | cols | stride_g | stride_u | out_stride) >> 31)
-        launch_triton_kernel(
+        key = (
             _softcapped_swiglu_fwd_kernel,
-            grid,
-            (
-                _softcapped_swiglu_fwd_kernel,
-                dev_idx,
-                g2d.dtype,
-                u2d.dtype,
-                out.dtype,
-                block_m,
-                tile_r,
-                rows,
-                even_w,
-                use_fast_tanh,
-            ),
             dev_idx,
-            align_or,
-            (
-                g2d,
-                u2d,
-                out,
-                n_rows,
-                cols,
-                stride_g,
-                stride_u,
-                out_stride,
-                gate_softcap,
-                up_softcap,
-                1.0 / gate_softcap,
-                1.0 / up_softcap,
-            ),
-            {
-                "BLOCK_M": block_m,
-                "TILE_R": tile_r,
-                "ROWS": rows,
-                "EVEN_W": even_w,
-                "USE_FAST_TANH": use_fast_tanh,
-                "num_warps": 4,
-            },
+            g2d.dtype,
+            u2d.dtype,
+            out.dtype,
+            block_m,
+            tile_r,
+            rows,
+            even_w,
+            use_fast_tanh,
         )
+        args = (
+            g2d,
+            u2d,
+            out,
+            n_rows,
+            cols,
+            stride_g,
+            stride_u,
+            out_stride,
+            gate_softcap,
+            up_softcap,
+            1.0 / gate_softcap,
+            1.0 / up_softcap,
+        )
+        if not try_launch_triton_cached(_softcapped_swiglu_fwd_kernel, grid, key, dev_idx, align_or, args):
+            launch_triton_kernel(
+                _softcapped_swiglu_fwd_kernel,
+                grid,
+                key,
+                dev_idx,
+                align_or,
+                args,
+                {
+                    "BLOCK_M": block_m,
+                    "TILE_R": tile_r,
+                    "ROWS": rows,
+                    "EVEN_W": even_w,
+                    "USE_FAST_TANH": use_fast_tanh,
+                    "num_warps": 4,
+                },
+            )
     return out
 
 
@@ -326,56 +329,59 @@ def _launch_softcapped_swiglu_bwd(
             )
             & 15
         ) | ((n_rows | cols | stride_g | stride_u | stride_dy | stride_dg | stride_du) >> 31)
-        launch_triton_kernel(
+        key = (
             _softcapped_swiglu_bwd_kernel,
-            grid,
-            (
-                _softcapped_swiglu_bwd_kernel,
-                dev_idx,
-                g2d.dtype,
-                u2d.dtype,
-                dy2d.dtype,
-                dg_arg.dtype,
-                du_arg.dtype,
-                write_g,
-                write_u,
-                block_m,
-                tile_r,
-                rows,
-                even_w,
-                use_fast_tanh,
-            ),
             dev_idx,
-            align_or,
-            (
-                g2d,
-                u2d,
-                dy2d,
-                dg_arg,
-                du_arg,
-                n_rows,
-                cols,
-                stride_g,
-                stride_u,
-                stride_dy,
-                stride_dg,
-                stride_du,
-                gate_softcap,
-                up_softcap,
-                1.0 / gate_softcap,
-                1.0 / up_softcap,
-            ),
-            {
-                "WRITE_G": write_g,
-                "WRITE_U": write_u,
-                "BLOCK_M": block_m,
-                "TILE_R": tile_r,
-                "ROWS": rows,
-                "EVEN_W": even_w,
-                "USE_FAST_TANH": use_fast_tanh,
-                "num_warps": 4,
-            },
+            g2d.dtype,
+            u2d.dtype,
+            dy2d.dtype,
+            dg_arg.dtype,
+            du_arg.dtype,
+            write_g,
+            write_u,
+            block_m,
+            tile_r,
+            rows,
+            even_w,
+            use_fast_tanh,
         )
+        args = (
+            g2d,
+            u2d,
+            dy2d,
+            dg_arg,
+            du_arg,
+            n_rows,
+            cols,
+            stride_g,
+            stride_u,
+            stride_dy,
+            stride_dg,
+            stride_du,
+            gate_softcap,
+            up_softcap,
+            1.0 / gate_softcap,
+            1.0 / up_softcap,
+        )
+        if not try_launch_triton_cached(_softcapped_swiglu_bwd_kernel, grid, key, dev_idx, align_or, args):
+            launch_triton_kernel(
+                _softcapped_swiglu_bwd_kernel,
+                grid,
+                key,
+                dev_idx,
+                align_or,
+                args,
+                {
+                    "WRITE_G": write_g,
+                    "WRITE_U": write_u,
+                    "BLOCK_M": block_m,
+                    "TILE_R": tile_r,
+                    "ROWS": rows,
+                    "EVEN_W": even_w,
+                    "USE_FAST_TANH": use_fast_tanh,
+                    "num_warps": 4,
+                },
+            )
 
 
 def _launch_sigmoid_gate_mul_fwd(

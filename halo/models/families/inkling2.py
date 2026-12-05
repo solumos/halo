@@ -48,8 +48,7 @@ from halo.kernels.inkling2_residual import (
 )
 from halo.kernels.lowp.frozen_bank import (
     clear_prefetched_frozen_bank,
-    has_persistent_frozen_bank,
-    prefetch_frozen_bank,
+    try_prefetch_frozen_bank,
 )
 from halo.kernels.rms_norm import fused_rms_norm, supports_fused_rms_norm
 from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX, inkling2_relative_flex_attention
@@ -249,7 +248,7 @@ def _has_module_hooks(module: nn.Module) -> bool:
     )
 
 
-def _is_plain_or_lockstep_frozen_linear(module: nn.Module) -> bool:
+def _is_plain_or_lockstep_frozen_linear(module: nn.Module, checked_fsdp_groups: set[int] | None = None) -> bool:
     """True for a plain hook-free ``nn.Linear`` or an unsharded lockstep-frozen FSDP2 ``nn.Linear`` subclass whose
     parent hook removed its own hooks and left ``nn.Linear.forward`` intact."""
     if "forward" in module.__dict__ or _has_module_hooks(module):
@@ -261,11 +260,16 @@ def _is_plain_or_lockstep_frozen_linear(module: nn.Module) -> bool:
         return False
     state = get_state()
     group = getattr(state, "_fsdp_param_group", None)
-    return (
-        group is not None
-        and bool(getattr(group, "is_unsharded", False))
-        and not any(p.sharded_param.requires_grad for p in group.fsdp_params)
-    )
+    if group is None or not bool(getattr(group, "is_unsharded", False)):
+        return False
+    gid = id(group)
+    if checked_fsdp_groups is not None and gid in checked_fsdp_groups:
+        return True
+    if any(p.sharded_param.requires_grad for p in group.fsdp_params):
+        return False
+    if checked_fsdp_groups is not None:
+        checked_fsdp_groups.add(gid)
+    return True
 
 
 def _run_fused_frozen_base_lora_fwd(
@@ -371,7 +375,11 @@ def _resolve_cuda_compute_dtype(
 
 
 def _extract_fused_lora_params(
-    linear: nn.Module, x: torch.Tensor, *, autocast_dtype: torch.dtype | None | bool = False
+    linear: nn.Module,
+    x: torch.Tensor,
+    *,
+    autocast_dtype: torch.dtype | None | bool = False,
+    checked_fsdp_groups: set[int] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, float, torch.dtype] | None:
     """Return ``(base_w, lora_a_w, lora_b_w, scaling, compute_dtype)`` for a plain frozen-base PEFT LoRA linear on
     CUDA without hooks, bias, dropout, or DoRA/variants; else None."""
@@ -407,7 +415,7 @@ def _extract_fused_lora_params(
     lora_a = linear.lora_A[adapter]
     lora_b = linear.lora_B[adapter]
     if (
-        not _is_plain_or_lockstep_frozen_linear(base_layer)
+        not _is_plain_or_lockstep_frozen_linear(base_layer, checked_fsdp_groups)
         or type(lora_a) is not nn.Linear
         or type(lora_b) is not nn.Linear
     ):
@@ -442,13 +450,21 @@ def _extract_fused_lora_params(
 
 
 def _extract_fused_frozen_linear_weight(
-    linear: nn.Module, x: torch.Tensor, *, autocast_dtype: torch.dtype | None | bool = False
+    linear: nn.Module,
+    x: torch.Tensor,
+    *,
+    autocast_dtype: torch.dtype | None | bool = False,
+    checked_fsdp_groups: set[int] | None = None,
 ) -> tuple[torch.Tensor, torch.dtype] | None:
     """Return ``(weight, compute_dtype)`` for a frozen bias-free hook-free ``nn.Linear`` (plain or lockstep-frozen
     FSDP2) on CUDA; else None."""
     if not x.is_cuda or x.dtype not in _FUSED_DTYPES or x.ndim < 2 or x.numel() == 0:
         return None
-    if not _is_plain_or_lockstep_frozen_linear(linear) or linear.bias is not None or linear.weight.requires_grad:
+    if (
+        not _is_plain_or_lockstep_frozen_linear(linear, checked_fsdp_groups)
+        or linear.bias is not None
+        or linear.weight.requires_grad
+    ):
         return None
     w = linear.weight
     if (
@@ -466,14 +482,22 @@ def _extract_fused_frozen_linear_weight(
 
 
 def _extract_shared_proj_spec(
-    linear: nn.Module, x: torch.Tensor, *, autocast_dtype: torch.dtype | None | bool = False
+    linear: nn.Module,
+    x: torch.Tensor,
+    *,
+    autocast_dtype: torch.dtype | None | bool = False,
+    checked_fsdp_groups: set[int] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None, float, torch.dtype] | None:
     """Extract either a frozen-base LoRA linear or a plain frozen linear for shared-input projection fusion."""
     if hasattr(linear, "lora_A"):
-        lora = _extract_fused_lora_params(linear, x, autocast_dtype=autocast_dtype)
+        lora = _extract_fused_lora_params(
+            linear, x, autocast_dtype=autocast_dtype, checked_fsdp_groups=checked_fsdp_groups
+        )
         if lora is not None:
             return lora
-    frozen = _extract_fused_frozen_linear_weight(linear, x, autocast_dtype=autocast_dtype)
+    frozen = _extract_fused_frozen_linear_weight(
+        linear, x, autocast_dtype=autocast_dtype, checked_fsdp_groups=checked_fsdp_groups
+    )
     if frozen is not None:
         w, compute_dtype = frozen
         return w, None, None, 0.0, compute_dtype
@@ -857,8 +881,16 @@ def _apply_fused_shared_projections(
     return _FusedSharedInputProjections.apply(x, tuple(slot_meta), compute_dtype, *tensors)
 
 
-def _apply_maybe_fused_lora_linear(linear: nn.Module, x: torch.Tensor) -> torch.Tensor:
-    params = _extract_fused_lora_params(linear, x)
+def _apply_maybe_fused_lora_linear(
+    linear: nn.Module,
+    x: torch.Tensor,
+    *,
+    autocast_dtype: torch.dtype | None | bool = False,
+    checked_fsdp_groups: set[int] | None = None,
+) -> torch.Tensor:
+    params = _extract_fused_lora_params(
+        linear, x, autocast_dtype=autocast_dtype, checked_fsdp_groups=checked_fsdp_groups
+    )
     if params is not None:
         return _apply_fused_frozen_base_lora_linear(x, *params)
     return linear(x)
@@ -1129,15 +1161,15 @@ def _maybe_prefetch_mlp_frozen_bank(
         ):
             return False, None
         bank = mlp.build_frozen_bank("gate_up_proj")
-        if has_persistent_frozen_bank(bank, dtype):
-            return False, None
-    prefetched = prefetch_frozen_bank(
+    status = try_prefetch_frozen_bank(
         bank,
         dtype,
         n_tokens=n_tokens,
         extra_headroom_bytes=extra_headroom_bytes,
     )
-    return prefetched, None if prefetched else bank
+    if status == 1:
+        return True, None
+    return False, (bank if status < 0 else None)
 
 
 def _decoder_layer_blocks_forward(
@@ -1858,10 +1890,13 @@ def _run_fused_gated_attention(
     fused_names: list[str] = []
     fused_specs: list[tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None, float, torch.dtype]] = []
     ac_dtype = torch.get_autocast_dtype("cuda") if torch.is_autocast_enabled("cuda") else None
+    checked_fsdp_groups: set[int] = set()
     for name, lin in candidates:
         if (name == "k_wp" and "k" not in fused_names) or (name == "v_wp" and "v" not in fused_names):
             continue
-        spec = _extract_shared_proj_spec(lin, hidden_states, autocast_dtype=ac_dtype)
+        spec = _extract_shared_proj_spec(
+            lin, hidden_states, autocast_dtype=ac_dtype, checked_fsdp_groups=checked_fsdp_groups
+        )
         if spec is not None and (not fused_specs or spec[4] == fused_specs[0][4]):
             fused_names.append(name)
             fused_specs.append(spec)
@@ -1954,7 +1989,12 @@ def _run_fused_gated_attention(
             attn_output = fused_sigmoid_gate_mul(attn_output, gate_logits)
         else:
             attn_output = (attn_output.float() * torch.sigmoid(gate_logits.float())).to(attn_output.dtype)
-    return _apply_maybe_fused_lora_linear(attn_mod.o_proj.linear, attn_output), attn_weights
+    return (
+        _apply_maybe_fused_lora_linear(
+            attn_mod.o_proj.linear, attn_output, autocast_dtype=ac_dtype, checked_fsdp_groups=checked_fsdp_groups
+        ),
+        attn_weights,
+    )
 
 
 def _sliding_attention_forward(upstream):

@@ -4,6 +4,7 @@ the same GEMM over the dequantized bf16 weight, forward and input gradient, bitw
 import gc
 import logging
 import weakref
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -853,6 +854,51 @@ def test_persistent_priority_prefers_unprefetched_and_mxfp8_and_evicts_in_revers
         # live_free = 7 GiB < 0.75 * 10 = 7.5 GiB -> evicting only k_gu_nv (+4 GiB) restores live_free to 11 GiB.
         frozen_bank._observe_and_evict_persistent(dev)
         assert set(frozen_bank._persistent_cache.keys()) == {k_dn_mx_late, k_gu_mx}
+    finally:
+        clear_persistent_bank_cache()
+
+
+def test_prefetched_bank_does_not_double_count_extra_alloc_and_no_grad_bypasses_autograd(monkeypatch):
+    """A bank already allocated by side-stream prefetch must pass ``extra_alloc_bytes=0`` to peak observation on the
+    final warmup step, and ``torch.no_grad()`` must bypass ``_FrozenBankGroupedMM.apply`` with bit-identical output."""
+    clear_persistent_bank_cache()
+    try:
+        bank = _random_nvfp4_bank(4, 16, 64, seed=77)
+        x, offs = _grouped_inputs(bank, (3, 0, 5, 2))
+        w_ref = bank.dequantize_linear().transpose(1, 2)
+        expected = F.grouped_mm(x, w_ref, offs=offs)
+
+        with torch.no_grad():
+            out_ng = frozen_bank_grouped_mm(x, bank, offs=offs)
+        assert not out_ng.requires_grad and out_ng.grad_fn is None
+        torch.testing.assert_close(out_ng, expected, rtol=0, atol=0)
+
+        # Simulate warmup step completed == MIN_COMPLETED_STEPS - 1 with a pre-populated prefetched weight.
+        observed: list[tuple[bool, int]] = []
+
+        def record_observe(_dev, *, observe_peak=False, extra_alloc_bytes=0, act_bytes=0):
+            observed.append((observe_peak, extra_alloc_bytes))
+
+        monkeypatch.setattr(frozen_bank, "_observe_and_evict_persistent", record_observe)
+        monkeypatch.setattr(frozen_bank, "_lookup_persistent_weight", lambda _b, _dt: None)
+        monkeypatch.setattr(frozen_bank, "_pop_prefetched_weight", lambda _b, _dt: w_ref)
+        monkeypatch.setattr(frozen_bank, "_maybe_store_persistent_weight", lambda _b, _w, _dt: None)
+        monkeypatch.setattr(frozen_bank, "_pop_chained_prefetch_bank", lambda _b, _dt: None)
+        monkeypatch.setattr(
+            frozen_bank, "_bank_completed_steps", lambda _b, _dt: frozen_bank._PERSISTENT_CACHE_MIN_COMPLETED_STEPS - 1
+        )
+        monkeypatch.setattr(frozen_bank, "_device_key", lambda _d: 0)
+        fake_bank = SimpleNamespace(
+            data=SimpleNamespace(is_cuda=True, device=torch.device("cuda:0")),
+            num_experts=bank.num_experts,
+            out_features=bank.out_features,
+            in_features=bank.in_features,
+        )
+        out_pref = frozen_bank._run_frozen_bank_grouped_mm_fwd(
+            x, offs.to(torch.int32), fake_bank, need_input_grad=False
+        )
+        torch.testing.assert_close(out_pref, expected, rtol=0, atol=0)
+        assert observed == [(True, 0)], f"prefetched bank double-counted extra_alloc_bytes: {observed}"
     finally:
         clear_persistent_bank_cache()
 

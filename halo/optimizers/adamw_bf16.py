@@ -17,6 +17,7 @@ import triton.language as tl
 from torch import Tensor
 from torch.distributed.tensor import DTensor
 
+from halo.kernels.triton_launch import launch_triton_kernel, try_launch_triton_cached
 from halo.optimizers.param_groups import decay_groups
 from halo.optimizers.step_skip import DeviceStepSkipMixin, write_unless_skipped
 from halo.optimizers.stochastic_rounding import (
@@ -1585,37 +1586,87 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                 param_scale_values,
                 slot_scale_cache,
             )
+            scale_arg = eff_scale if eff_scale is not None else g0_local
+            skip_arg = skip if skip is not None else g0_local
+            dev_idx = launch.device_index
+            align_or = (
+                (
+                    p0_local.data_ptr()
+                    | g0_local.data_ptr()
+                    | ea0_local.data_ptr()
+                    | easq0_local.data_ptr()
+                    | index.data_ptr()
+                    | hparams.data_ptr()
+                    | scale_arg.data_ptr()
+                    | skip_arg.data_ptr()
+                )
+                & 15
+            ) | (n_upd >> 31)
+            k_grid = (launch.num_programs,)
+            k_args = (p0_local, g0_local, ea0_local, easq0_local, index, hparams, n_upd, scale_arg, skip_arg)
+            spec_items = tuple(launch.spec_kwargs.items())
             if launch.is_fp32:
-                _adam_fp32_kernel[(launch.num_programs,)](
-                    p0_local,
-                    g0_local,
-                    ea0_local,
-                    easq0_local,
-                    index,
-                    hparams,
-                    n_upd,
-                    eff_scale if eff_scale is not None else g0_local,
-                    skip if skip is not None else g0_local,
-                    HAS_GRAD_SCALE=eff_scale is not None,
-                    HAS_SKIP=skip is not None,
-                    HAS_WEIGHT_DECAY=has_wd,
-                    **launch.spec_kwargs,
+                k_key = (
+                    _adam_fp32_kernel,
+                    dev_idx,
+                    p0_local.dtype,
+                    g0_local.dtype,
+                    ea0_local.dtype,
+                    easq0_local.dtype,
+                    index.dtype,
+                    hparams.dtype,
+                    scale_arg.dtype,
+                    skip_arg.dtype,
+                    eff_scale is not None,
+                    skip is not None,
+                    has_wd,
+                    spec_items,
                 )
+                if not try_launch_triton_cached(_adam_fp32_kernel, k_grid, k_key, dev_idx, align_or, k_args):
+                    launch_triton_kernel(
+                        _adam_fp32_kernel,
+                        k_grid,
+                        k_key,
+                        dev_idx,
+                        align_or,
+                        k_args,
+                        {
+                            "HAS_GRAD_SCALE": eff_scale is not None,
+                            "HAS_SKIP": skip is not None,
+                            "HAS_WEIGHT_DECAY": has_wd,
+                            **launch.spec_kwargs,
+                        },
+                    )
             else:
-                _adam_bf16_sr_kernel[(launch.num_programs,)](
-                    p0_local,
-                    g0_local,
-                    ea0_local,
-                    easq0_local,
-                    index,
-                    hparams,
-                    n_upd,
-                    eff_scale if eff_scale is not None else g0_local,
-                    skip if skip is not None else g0_local,
-                    HAS_GRAD_SCALE=eff_scale is not None,
-                    HAS_SKIP=skip is not None,
-                    **launch.spec_kwargs,
+                k_key = (
+                    _adam_bf16_sr_kernel,
+                    dev_idx,
+                    p0_local.dtype,
+                    g0_local.dtype,
+                    ea0_local.dtype,
+                    easq0_local.dtype,
+                    index.dtype,
+                    hparams.dtype,
+                    scale_arg.dtype,
+                    skip_arg.dtype,
+                    eff_scale is not None,
+                    skip is not None,
+                    spec_items,
                 )
+                if not try_launch_triton_cached(_adam_bf16_sr_kernel, k_grid, k_key, dev_idx, align_or, k_args):
+                    launch_triton_kernel(
+                        _adam_bf16_sr_kernel,
+                        k_grid,
+                        k_key,
+                        dev_idx,
+                        align_or,
+                        k_args,
+                        {
+                            "HAS_GRAD_SCALE": eff_scale is not None,
+                            "HAS_SKIP": skip is not None,
+                            **launch.spec_kwargs,
+                        },
+                    )
         if plan.fused_params:
             torch.autograd.graph.increment_version(plan.fused_params)
         return True

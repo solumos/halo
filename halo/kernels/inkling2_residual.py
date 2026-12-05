@@ -11,7 +11,7 @@ import triton.language as tl
 from torch.autograd.function import once_differentiable
 from triton.language.extra.libdevice import tanh
 
-from halo.kernels.triton_launch import launch_triton_kernel
+from halo.kernels.triton_launch import launch_triton_kernel, try_launch_triton_cached
 
 # Maximum block count supported by the single-CTA direct-pointer kernels (Inkling-2-Small has 8 blocks).
 _MAX_DIRECT_BLOCKS = 8
@@ -126,6 +126,15 @@ def _launch_residual_fused_fwd(
     num_warps: int,
 ) -> None:
     dev_idx = partial_2d.device.index if partial_2d.is_cuda else -1
+    b_align = b_ptrs[num_blocks].data_ptr() if num_blocks < _MAX_DIRECT_BLOCKS else 0
+    b0_dtype = b_ptrs[0].dtype
+    for i in range(num_blocks):
+        bi = b_ptrs[i]
+        b_align |= bi.data_ptr()
+        if bi.dtype != b0_dtype:
+            b_align |= 1
+    if num_blocks < _MAX_DIRECT_BLOCKS and b_ptrs[num_blocks].dtype != b0_dtype:
+        b_align |= 1
     ptr_align_or = (
         partial_2d.data_ptr()
         | queries_2d.data_ptr()
@@ -135,20 +144,10 @@ def _launch_residual_fused_fwd(
         | weights.data_ptr()
         | out_rstd.data_ptr()
         | out.data_ptr()
-        | b_ptrs[0].data_ptr()
-        | b_ptrs[1].data_ptr()
-        | b_ptrs[2].data_ptr()
-        | b_ptrs[3].data_ptr()
-        | b_ptrs[4].data_ptr()
-        | b_ptrs[5].data_ptr()
-        | b_ptrs[6].data_ptr()
-        | b_ptrs[7].data_ptr()
+        | b_align
         | hidden
     ) & 15
     if (num_rows | num_blocks | block_row_stride | hidden) >> 31:
-        ptr_align_or |= 1
-    b0_dtype = b_ptrs[0].dtype
-    if any(b.dtype != b0_dtype for b in b_ptrs[1:]):
         ptr_align_or |= 1
     cache_key = (
         _residual_fused_fwd_kernel,
@@ -173,42 +172,45 @@ def _launch_residual_fused_fwd(
         block_h1,
         num_warps,
     )
-    launch_triton_kernel(
-        _residual_fused_fwd_kernel,
-        (num_rows,),
-        cache_key,
-        dev_idx,
-        ptr_align_or,
-        (
-            *b_ptrs,
-            partial_2d,
-            queries_2d,
-            norm_w_2d,
-            rstd,
-            logits,
-            weights,
-            out_rstd,
-            out,
-            num_rows,
-            num_blocks,
-            block_row_stride,
-            hidden,
-            eps,
-            norm_eps,
-            scale,
-        ),
-        {
-            "FUSE_RMS_NORM": fuse_rms_norm,
-            "SINGLE_TILE": single_tile,
-            "SAVE_STATS": save_stats,
-            "NUM_Q": num_q,
-            "Q_PAD": q_pad,
-            "BLOCK_H": block_h,
-            "SPLIT_TILE": split_tile,
-            "BLOCK_H1": block_h1,
-            "num_warps": num_warps,
-        },
+    runtime_args = (
+        *b_ptrs,
+        partial_2d,
+        queries_2d,
+        norm_w_2d,
+        rstd,
+        logits,
+        weights,
+        out_rstd,
+        out,
+        num_rows,
+        num_blocks,
+        block_row_stride,
+        hidden,
+        eps,
+        norm_eps,
+        scale,
     )
+    grid = (num_rows,)
+    if not try_launch_triton_cached(_residual_fused_fwd_kernel, grid, cache_key, dev_idx, ptr_align_or, runtime_args):
+        launch_triton_kernel(
+            _residual_fused_fwd_kernel,
+            grid,
+            cache_key,
+            dev_idx,
+            ptr_align_or,
+            runtime_args,
+            {
+                "FUSE_RMS_NORM": fuse_rms_norm,
+                "SINGLE_TILE": single_tile,
+                "SAVE_STATS": save_stats,
+                "NUM_Q": num_q,
+                "Q_PAD": q_pad,
+                "BLOCK_H": block_h,
+                "SPLIT_TILE": split_tile,
+                "BLOCK_H1": block_h1,
+                "num_warps": num_warps,
+            },
+        )
 
 
 def _launch_residual_fused_bwd(
@@ -247,6 +249,21 @@ def _launch_residual_fused_bwd(
     num_warps: int,
 ) -> None:
     dev_idx = partial_2d.device.index if partial_2d.is_cuda else -1
+    b_align = (
+        (b_ptrs[num_blocks].data_ptr() | dx_ptrs[num_blocks].data_ptr()) if num_blocks < _MAX_DIRECT_BLOCKS else 0
+    )
+    b0_dtype = b_ptrs[0].dtype
+    dx0_dtype = dx_ptrs[0].dtype
+    for i in range(num_blocks):
+        bi = b_ptrs[i]
+        di = dx_ptrs[i]
+        b_align |= bi.data_ptr() | di.data_ptr()
+        if bi.dtype != b0_dtype or di.dtype != dx0_dtype:
+            b_align |= 1
+    if num_blocks < _MAX_DIRECT_BLOCKS and (
+        b_ptrs[num_blocks].dtype != b0_dtype or dx_ptrs[num_blocks].dtype != dx0_dtype
+    ):
+        b_align |= 1
     ptr_align_or = (
         partial_2d.data_ptr()
         | queries_2d.data_ptr()
@@ -260,29 +277,10 @@ def _launch_residual_fused_bwd(
         | dnw_partial.data_ptr()
         | dx_partial_arg.data_ptr()
         | skip_dxp_2d.data_ptr()
-        | b_ptrs[0].data_ptr()
-        | b_ptrs[1].data_ptr()
-        | b_ptrs[2].data_ptr()
-        | b_ptrs[3].data_ptr()
-        | b_ptrs[4].data_ptr()
-        | b_ptrs[5].data_ptr()
-        | b_ptrs[6].data_ptr()
-        | b_ptrs[7].data_ptr()
-        | dx_ptrs[0].data_ptr()
-        | dx_ptrs[1].data_ptr()
-        | dx_ptrs[2].data_ptr()
-        | dx_ptrs[3].data_ptr()
-        | dx_ptrs[4].data_ptr()
-        | dx_ptrs[5].data_ptr()
-        | dx_ptrs[6].data_ptr()
-        | dx_ptrs[7].data_ptr()
+        | b_align
         | hidden
     ) & 15
     if (num_rows | num_blocks | block_row_stride | write_mask | hidden) >> 31:
-        ptr_align_or |= 1
-    b0_dtype = b_ptrs[0].dtype
-    dx0_dtype = dx_ptrs[0].dtype
-    if any(b.dtype != b0_dtype for b in b_ptrs[1:]) or any(dx.dtype != dx0_dtype for dx in dx_ptrs[1:]):
         ptr_align_or |= 1
     cache_key = (
         _residual_fused_bwd_kernel,
@@ -315,49 +313,52 @@ def _launch_residual_fused_bwd(
         block_h1,
         num_warps,
     )
-    launch_triton_kernel(
-        _residual_fused_bwd_kernel,
-        (num_rows,),
-        cache_key,
-        dev_idx,
-        ptr_align_or,
-        (
-            *b_ptrs,
-            partial_2d,
-            queries_2d,
-            norm_w_2d,
-            grad_2d,
-            rstd,
-            logits,
-            weights,
-            out_rstd,
-            da,
-            dnw_partial,
-            *dx_ptrs,
-            dx_partial_arg,
-            skip_dxp_2d,
-            num_rows,
-            num_blocks,
-            block_row_stride,
-            write_mask,
-            hidden,
-            scale,
-        ),
-        {
-            "FUSE_RMS_NORM": fuse_rms_norm,
-            "SINGLE_TILE": single_tile,
-            "HAS_SKIP_DXP": has_skip_dxp,
-            "ACCUM_DX_BLOCKS": accum_dx_blocks,
-            "SAVE_DA": save_da,
-            "SAVE_DNW": save_dnw,
-            "NUM_Q": num_q,
-            "Q_PAD": q_pad,
-            "BLOCK_H": block_h,
-            "SPLIT_TILE": split_tile,
-            "BLOCK_H1": block_h1,
-            "num_warps": num_warps,
-        },
+    runtime_args = (
+        *b_ptrs,
+        partial_2d,
+        queries_2d,
+        norm_w_2d,
+        grad_2d,
+        rstd,
+        logits,
+        weights,
+        out_rstd,
+        da,
+        dnw_partial,
+        *dx_ptrs,
+        dx_partial_arg,
+        skip_dxp_2d,
+        num_rows,
+        num_blocks,
+        block_row_stride,
+        write_mask,
+        hidden,
+        scale,
     )
+    grid = (num_rows,)
+    if not try_launch_triton_cached(_residual_fused_bwd_kernel, grid, cache_key, dev_idx, ptr_align_or, runtime_args):
+        launch_triton_kernel(
+            _residual_fused_bwd_kernel,
+            grid,
+            cache_key,
+            dev_idx,
+            ptr_align_or,
+            runtime_args,
+            {
+                "FUSE_RMS_NORM": fuse_rms_norm,
+                "SINGLE_TILE": single_tile,
+                "HAS_SKIP_DXP": has_skip_dxp,
+                "ACCUM_DX_BLOCKS": accum_dx_blocks,
+                "SAVE_DA": save_da,
+                "SAVE_DNW": save_dnw,
+                "NUM_Q": num_q,
+                "Q_PAD": q_pad,
+                "BLOCK_H": block_h,
+                "SPLIT_TILE": split_tile,
+                "BLOCK_H1": block_h1,
+                "num_warps": num_warps,
+            },
+        )
 
 
 @triton.jit

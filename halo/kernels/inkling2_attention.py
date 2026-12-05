@@ -5,6 +5,7 @@ Reads strided ``[B, H, L, D]`` Q/K/V directly, fuses per-query sinks into online
 
 from __future__ import annotations
 
+import functools
 from typing import NamedTuple
 
 import torch
@@ -13,7 +14,7 @@ import triton.language as tl
 from torch.autograd.function import once_differentiable
 
 from halo.env import env_flag
-from halo.kernels.triton_launch import launch_triton_kernel
+from halo.kernels.triton_launch import launch_triton_kernel, try_launch_triton_cached
 
 _RCP_LN2 = tl.constexpr(1.4426950408889634)
 _SUPPORTED_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
@@ -204,6 +205,7 @@ def _resolve_factorized_chunks(
     return 1, triton.cdiv(kv_heads, n_chunks)
 
 
+@functools.lru_cache(maxsize=64)
 def resolve_inkling2_attention_block_n(dtype: torch.dtype, head_dim: int) -> int:
     head_dim_padded = max(16, triton.next_power_of_2(head_dim))
     return _resolve_bwd_dkv_config(dtype, head_dim_padded)[1]
@@ -253,7 +255,8 @@ def _alloc_grad_matching_layout(tensor: torch.Tensor) -> torch.Tensor:
         "stride_sh",
         "stride_sq",
         "stride_lb",
-    ]
+    ],
+    do_not_specialize_on_alignment=["sinks_ptr"],
 )
 def _inkling2_attn_fwd_kernel(
     q_ptr,
@@ -446,7 +449,8 @@ def _inkling2_attn_fwd_kernel(
         "stride_dsq",
         "stride_lb",
         "stride_db_s",
-    ]
+    ],
+    do_not_specialize_on_alignment=["sinks_ptr", "dsink_ptr"],
 )
 def _inkling2_attn_bwd_preprocess_kernel(
     out_ptr,
@@ -1140,13 +1144,13 @@ def _launch_fwd_chunk(
     lse_buf = lse_log2 if lse_log2 is not None else out
     valid_buf = valid if valid is not None else first
     grid = (batch * heads, triton.cdiv(seq_len, fwd_bm))
-    sq0, sq1, sq2 = query.stride(0), query.stride(1), query.stride(2)
-    sk0, sk1, sk2 = key.stride(0), key.stride(1), key.stride(2)
-    sv0, sv1, sv2 = value.stride(0), value.stride(1), value.stride(2)
-    sb0, sb1, sb2 = position_bias.stride(0), position_bias.stride(1), position_bias.stride(2)
-    ss0, ss1, ss2 = sinks_3d.stride(0), sinks_3d.stride(1), sinks_3d.stride(2)
-    sg0, sg1, sg2 = g_buf.stride(0), g_buf.stride(2), g_buf.stride(1)
-    so0, so1, so2 = out.stride(0), out.stride(2), out.stride(1)
+    sq0, sq1, sq2, _ = query.stride()
+    sk0, sk1, sk2, _ = key.stride()
+    sv0, sv1, sv2, _ = value.stride()
+    sb0, sb1, sb2, _ = position_bias.stride()
+    ss0, ss1, ss2 = sinks_3d.stride()
+    sg0, sg2, sg1, _ = g_buf.stride()
+    so0, so2, so1, _ = out.stride()
     sl0 = lse_buf.stride(0) if lse_log2 is not None else 0
     spec_strides_or = (
         sq0 | sq1 | sq2 | sk0 | sk1 | sk2 | sv0 | sv1 | sv2 | sb0 | sb1 | sb2 | sg0 | sg1 | sg2 | so0 | so1 | so2
@@ -1159,7 +1163,6 @@ def _launch_fwd_chunk(
             | key.data_ptr()
             | value.data_ptr()
             | position_bias.data_ptr()
-            | sinks_3d.data_ptr()
             | g_buf.data_ptr()
             | first.data_ptr()
             | valid_buf.data_ptr()
@@ -1169,92 +1172,95 @@ def _launch_fwd_chunk(
         )
         & 15
     ) | (all_int_or >> 31)
-    launch_triton_kernel(
+    cache_key = (
         _inkling2_attn_fwd_kernel,
-        grid,
-        (
-            _inkling2_attn_fwd_kernel,
-            dev_idx,
-            query.dtype,
-            key.dtype,
-            value.dtype,
-            position_bias.dtype,
-            sinks_3d.dtype,
-            g_buf.dtype,
-            first.dtype,
-            valid_buf.dtype,
-            out.dtype,
-            lse_buf.dtype,
-            valid is not None,
-            gate is not None,
-            has_far,
-            lse_log2 is not None,
-            even_d,
-            input_precision,
-            fwd_bm,
-            fwd_bn,
-            fwd_bn_far,
-            head_dim_padded,
-            fwd_warps,
-            fwd_stages,
-        ),
         dev_idx,
-        align_or,
-        (
-            query,
-            key,
-            value,
-            position_bias,
-            sinks_3d,
-            g_buf,
-            first,
-            valid_buf,
-            out,
-            lse_buf,
-            heads,
-            group_size,
-            seq_len,
-            head_dim,
-            extent,
-            float(scaling),
-            sq0,
-            sq1,
-            sq2,
-            sk0,
-            sk1,
-            sk2,
-            sv0,
-            sv1,
-            sv2,
-            sb0,
-            sb1,
-            sb2,
-            ss0,
-            ss1,
-            ss2,
-            sg0,
-            sg1,
-            sg2,
-            so0,
-            so1,
-            so2,
-            sl0,
-        ),
-        {
-            "HAS_PAD_MASK": valid is not None,
-            "HAS_GATE": gate is not None,
-            "HAS_FAR": has_far,
-            "SAVE_LSE": lse_log2 is not None,
-            "EVEN_D": even_d,
-            "INPUT_PRECISION": input_precision,
-            "BLOCK_M": fwd_bm,
-            "BLOCK_N": fwd_bn,
-            "BLOCK_N_FAR": fwd_bn_far,
-            "HEAD_DIM_PADDED": head_dim_padded,
-            "num_warps": fwd_warps,
-            "num_stages": fwd_stages,
-        },
+        query.dtype,
+        key.dtype,
+        value.dtype,
+        position_bias.dtype,
+        sinks_3d.dtype,
+        g_buf.dtype,
+        first.dtype,
+        valid_buf.dtype,
+        out.dtype,
+        lse_buf.dtype,
+        valid is not None,
+        gate is not None,
+        has_far,
+        lse_log2 is not None,
+        even_d,
+        input_precision,
+        fwd_bm,
+        fwd_bn,
+        fwd_bn_far,
+        head_dim_padded,
+        fwd_warps,
+        fwd_stages,
     )
+    runtime_args = (
+        query,
+        key,
+        value,
+        position_bias,
+        sinks_3d,
+        g_buf,
+        first,
+        valid_buf,
+        out,
+        lse_buf,
+        heads,
+        group_size,
+        seq_len,
+        head_dim,
+        extent,
+        float(scaling),
+        sq0,
+        sq1,
+        sq2,
+        sk0,
+        sk1,
+        sk2,
+        sv0,
+        sv1,
+        sv2,
+        sb0,
+        sb1,
+        sb2,
+        ss0,
+        ss1,
+        ss2,
+        sg0,
+        sg1,
+        sg2,
+        so0,
+        so1,
+        so2,
+        sl0,
+    )
+    if not try_launch_triton_cached(_inkling2_attn_fwd_kernel, grid, cache_key, dev_idx, align_or, runtime_args):
+        launch_triton_kernel(
+            _inkling2_attn_fwd_kernel,
+            grid,
+            cache_key,
+            dev_idx,
+            align_or,
+            runtime_args,
+            {
+                "HAS_PAD_MASK": valid is not None,
+                "HAS_GATE": gate is not None,
+                "HAS_FAR": has_far,
+                "SAVE_LSE": lse_log2 is not None,
+                "EVEN_D": even_d,
+                "INPUT_PRECISION": input_precision,
+                "BLOCK_M": fwd_bm,
+                "BLOCK_N": fwd_bn,
+                "BLOCK_N_FAR": fwd_bn_far,
+                "HEAD_DIM_PADDED": head_dim_padded,
+                "num_warps": fwd_warps,
+                "num_stages": fwd_stages,
+            },
+        )
 
 
 def _launch_bwd_preprocess_chunk(
@@ -1277,13 +1283,13 @@ def _launch_bwd_preprocess_chunk(
     g_buf = gate if gate is not None else out
     da_buf = grad_attn_out if grad_attn_out is not None else grad_out
     dg_buf = grad_gate if grad_gate is not None else out
-    so0, so1, so2 = out.stride(0), out.stride(2), out.stride(1)
-    sdo0, sdo1, sdo2 = grad_out.stride(0), grad_out.stride(2), grad_out.stride(1)
-    sg0, sg1, sg2 = g_buf.stride(0), g_buf.stride(2), g_buf.stride(1)
-    ss0, ss1, ss2 = sinks_3d.stride(0), sinks_3d.stride(1), sinks_3d.stride(2)
-    sds0, sds1, sds2 = ds_buf.stride(0), ds_buf.stride(1), ds_buf.stride(2)
-    sda0, sda1, sda2 = da_buf.stride(0), da_buf.stride(2), da_buf.stride(1)
-    sdg0, sdg1, sdg2 = dg_buf.stride(0), dg_buf.stride(2), dg_buf.stride(1)
+    so0, so2, so1, _ = out.stride()
+    sdo0, sdo2, sdo1, _ = grad_out.stride()
+    sg0, sg2, sg1, _ = g_buf.stride()
+    ss0, ss1, ss2 = sinks_3d.stride()
+    sds0, sds1, sds2 = ds_buf.stride()
+    sda0, sda2, sda1, _ = da_buf.stride()
+    sdg0, sdg2, sdg1, _ = dg_buf.stride()
     sl0, sd0 = lse_log2.stride(0), delta.stride(0)
     spec_strides_or = so0 | so1 | so2 | sdo0 | sdo1 | sdo2 | sg0 | sg1 | sg2 | sda0 | sda1 | sda2 | sdg0 | sdg1 | sdg2
     all_int_or = spec_strides_or | heads | seq_len | head_dim | ss0 | ss1 | ss2 | sds0 | sds1 | sds2 | sl0 | sd0
@@ -1294,89 +1300,92 @@ def _launch_bwd_preprocess_chunk(
             | grad_out.data_ptr()
             | g_buf.data_ptr()
             | lse_log2.data_ptr()
-            | sinks_3d.data_ptr()
             | delta.data_ptr()
-            | ds_buf.data_ptr()
             | da_buf.data_ptr()
             | dg_buf.data_ptr()
             | spec_strides_or
         )
         & 15
     ) | (all_int_or >> 31)
-    launch_triton_kernel(
+    cache_key = (
         _inkling2_attn_bwd_preprocess_kernel,
-        grid_q,
-        (
-            _inkling2_attn_bwd_preprocess_kernel,
-            dev_idx,
-            out.dtype,
-            grad_out.dtype,
-            g_buf.dtype,
-            lse_log2.dtype,
-            sinks_3d.dtype,
-            delta.dtype,
-            ds_buf.dtype,
-            da_buf.dtype,
-            dg_buf.dtype,
-            grad_sinks is not None,
-            gate is not None,
-            grad_attn_out is not None,
-            grad_gate is not None,
-            even_d,
-            prep_bm,
-            head_dim_padded,
-            prep_warps,
-        ),
         dev_idx,
-        align_or,
-        (
-            out,
-            grad_out,
-            g_buf,
-            lse_log2,
-            sinks_3d,
-            delta,
-            ds_buf,
-            da_buf,
-            dg_buf,
-            heads,
-            seq_len,
-            head_dim,
-            so0,
-            so1,
-            so2,
-            sdo0,
-            sdo1,
-            sdo2,
-            sg0,
-            sg1,
-            sg2,
-            ss0,
-            ss1,
-            ss2,
-            sds0,
-            sds1,
-            sds2,
-            sda0,
-            sda1,
-            sda2,
-            sdg0,
-            sdg1,
-            sdg2,
-            sl0,
-            sd0,
-        ),
-        {
-            "COMPUTE_DSINK": grad_sinks is not None,
-            "HAS_GATE": gate is not None,
-            "COMPUTE_DA": grad_attn_out is not None,
-            "COMPUTE_DGATE": grad_gate is not None,
-            "EVEN_D": even_d,
-            "BLOCK_M": prep_bm,
-            "HEAD_DIM_PADDED": head_dim_padded,
-            "num_warps": prep_warps,
-        },
+        out.dtype,
+        grad_out.dtype,
+        g_buf.dtype,
+        lse_log2.dtype,
+        sinks_3d.dtype,
+        delta.dtype,
+        ds_buf.dtype,
+        da_buf.dtype,
+        dg_buf.dtype,
+        grad_sinks is not None,
+        gate is not None,
+        grad_attn_out is not None,
+        grad_gate is not None,
+        even_d,
+        prep_bm,
+        head_dim_padded,
+        prep_warps,
     )
+    runtime_args = (
+        out,
+        grad_out,
+        g_buf,
+        lse_log2,
+        sinks_3d,
+        delta,
+        ds_buf,
+        da_buf,
+        dg_buf,
+        heads,
+        seq_len,
+        head_dim,
+        so0,
+        so1,
+        so2,
+        sdo0,
+        sdo1,
+        sdo2,
+        sg0,
+        sg1,
+        sg2,
+        ss0,
+        ss1,
+        ss2,
+        sds0,
+        sds1,
+        sds2,
+        sda0,
+        sda1,
+        sda2,
+        sdg0,
+        sdg1,
+        sdg2,
+        sl0,
+        sd0,
+    )
+    if not try_launch_triton_cached(
+        _inkling2_attn_bwd_preprocess_kernel, grid_q, cache_key, dev_idx, align_or, runtime_args
+    ):
+        launch_triton_kernel(
+            _inkling2_attn_bwd_preprocess_kernel,
+            grid_q,
+            cache_key,
+            dev_idx,
+            align_or,
+            runtime_args,
+            {
+                "COMPUTE_DSINK": grad_sinks is not None,
+                "HAS_GATE": gate is not None,
+                "COMPUTE_DA": grad_attn_out is not None,
+                "COMPUTE_DGATE": grad_gate is not None,
+                "EVEN_D": even_d,
+                "BLOCK_M": prep_bm,
+                "HEAD_DIM_PADDED": head_dim_padded,
+                "num_warps": prep_warps,
+            },
+        )
 
 
 def _launch_bwd_dq_chunk(
@@ -1407,14 +1416,14 @@ def _launch_bwd_dq_chunk(
     db_buf = grad_bias if grad_bias is not None else position_bias
     valid_buf = valid if valid is not None else first
     grid_q = (batch * heads, triton.cdiv(seq_len, dq_bm))
-    sq0, sq1, sq2 = query.stride(0), query.stride(1), query.stride(2)
-    sk0, sk1, sk2 = key.stride(0), key.stride(1), key.stride(2)
-    sv0, sv1, sv2 = value.stride(0), value.stride(1), value.stride(2)
-    sb0, sb1, sb2 = position_bias.stride(0), position_bias.stride(1), position_bias.stride(2)
-    sdo0, sdo1, sdo2 = grad_out.stride(0), grad_out.stride(2), grad_out.stride(1)
+    sq0, sq1, sq2, _ = query.stride()
+    sk0, sk1, sk2, _ = key.stride()
+    sv0, sv1, sv2, _ = value.stride()
+    sb0, sb1, sb2, _ = position_bias.stride()
+    sdo0, sdo2, sdo1, _ = grad_out.stride()
     sl0, sd0 = lse_log2.stride(0), delta.stride(0)
-    sdq0, sdq1, sdq2 = dq_buf.stride(0), dq_buf.stride(1), dq_buf.stride(2)
-    sdb0, sdb1, sdb2 = db_buf.stride(0), db_buf.stride(1), db_buf.stride(2)
+    sdq0, sdq1, sdq2, _ = dq_buf.stride()
+    sdb0, sdb1, sdb2, _ = db_buf.stride()
     spec_strides_or = (
         sq0
         | sq1
@@ -1457,95 +1466,100 @@ def _launch_bwd_dq_chunk(
         )
         & 15
     ) | (all_int_or >> 31)
-    launch_triton_kernel(
+    cache_key = (
         _inkling2_attn_bwd_dq_dbias_kernel,
-        grid_q,
-        (
-            _inkling2_attn_bwd_dq_dbias_kernel,
-            dev_idx,
-            query.dtype,
-            key.dtype,
-            value.dtype,
-            position_bias.dtype,
-            grad_out.dtype,
-            lse_log2.dtype,
-            delta.dtype,
-            first.dtype,
-            valid_buf.dtype,
-            dq_buf.dtype,
-            db_buf.dtype,
-            valid is not None,
-            has_far,
-            grad_q is not None,
-            grad_bias is not None,
-            even_d,
-            input_precision,
-            dq_bm,
-            dq_bn,
-            dq_bn_far,
-            head_dim_padded,
-            dq_warps,
-            dq_stages,
-        ),
         dev_idx,
-        align_or,
-        (
-            query,
-            key,
-            value,
-            position_bias,
-            grad_out,
-            lse_log2,
-            delta,
-            first,
-            valid_buf,
-            dq_buf,
-            db_buf,
-            heads,
-            group_size,
-            seq_len,
-            head_dim,
-            extent,
-            scaling,
-            sq0,
-            sq1,
-            sq2,
-            sk0,
-            sk1,
-            sk2,
-            sv0,
-            sv1,
-            sv2,
-            sb0,
-            sb1,
-            sb2,
-            sdo0,
-            sdo1,
-            sdo2,
-            sl0,
-            sd0,
-            sdq0,
-            sdq1,
-            sdq2,
-            sdb0,
-            sdb1,
-            sdb2,
-        ),
-        {
-            "HAS_PAD_MASK": valid is not None,
-            "HAS_FAR": has_far,
-            "COMPUTE_DQ": grad_q is not None,
-            "COMPUTE_DBIAS": grad_bias is not None,
-            "EVEN_D": even_d,
-            "INPUT_PRECISION": input_precision,
-            "BLOCK_M": dq_bm,
-            "BLOCK_N": dq_bn,
-            "BLOCK_N_FAR": dq_bn_far,
-            "HEAD_DIM_PADDED": head_dim_padded,
-            "num_warps": dq_warps,
-            "num_stages": dq_stages,
-        },
+        query.dtype,
+        key.dtype,
+        value.dtype,
+        position_bias.dtype,
+        grad_out.dtype,
+        lse_log2.dtype,
+        delta.dtype,
+        first.dtype,
+        valid_buf.dtype,
+        dq_buf.dtype,
+        db_buf.dtype,
+        valid is not None,
+        has_far,
+        grad_q is not None,
+        grad_bias is not None,
+        even_d,
+        input_precision,
+        dq_bm,
+        dq_bn,
+        dq_bn_far,
+        head_dim_padded,
+        dq_warps,
+        dq_stages,
     )
+    runtime_args = (
+        query,
+        key,
+        value,
+        position_bias,
+        grad_out,
+        lse_log2,
+        delta,
+        first,
+        valid_buf,
+        dq_buf,
+        db_buf,
+        heads,
+        group_size,
+        seq_len,
+        head_dim,
+        extent,
+        scaling,
+        sq0,
+        sq1,
+        sq2,
+        sk0,
+        sk1,
+        sk2,
+        sv0,
+        sv1,
+        sv2,
+        sb0,
+        sb1,
+        sb2,
+        sdo0,
+        sdo1,
+        sdo2,
+        sl0,
+        sd0,
+        sdq0,
+        sdq1,
+        sdq2,
+        sdb0,
+        sdb1,
+        sdb2,
+    )
+    if not try_launch_triton_cached(
+        _inkling2_attn_bwd_dq_dbias_kernel, grid_q, cache_key, dev_idx, align_or, runtime_args
+    ):
+        launch_triton_kernel(
+            _inkling2_attn_bwd_dq_dbias_kernel,
+            grid_q,
+            cache_key,
+            dev_idx,
+            align_or,
+            runtime_args,
+            {
+                "HAS_PAD_MASK": valid is not None,
+                "HAS_FAR": has_far,
+                "COMPUTE_DQ": grad_q is not None,
+                "COMPUTE_DBIAS": grad_bias is not None,
+                "EVEN_D": even_d,
+                "INPUT_PRECISION": input_precision,
+                "BLOCK_M": dq_bm,
+                "BLOCK_N": dq_bn,
+                "BLOCK_N_FAR": dq_bn_far,
+                "HEAD_DIM_PADDED": head_dim_padded,
+                "num_warps": dq_warps,
+                "num_stages": dq_stages,
+            },
+        )
 
 
 def _launch_bwd_dkv_chunk(
@@ -1616,11 +1630,11 @@ def _launch_bwd_dkv_chunk(
 
     grid_kv = (batch * kv_heads * split_g, num_kv_blocks)
     valid_buf = valid if valid is not None else first
-    sq0, sq1, sq2 = query.stride(0), query.stride(1), query.stride(2)
-    sk0, sk1, sk2 = key.stride(0), key.stride(1), key.stride(2)
-    sv0, sv1, sv2 = value.stride(0), value.stride(1), value.stride(2)
-    sb0, sb1, sb2 = position_bias.stride(0), position_bias.stride(1), position_bias.stride(2)
-    sdo0, sdo1, sdo2 = grad_out.stride(0), grad_out.stride(2), grad_out.stride(1)
+    sq0, sq1, sq2, _ = query.stride()
+    sk0, sk1, sk2, _ = key.stride()
+    sv0, sv1, sv2, _ = value.stride()
+    sb0, sb1, sb2, _ = position_bias.stride()
+    sdo0, sdo2, sdo1, _ = grad_out.stride()
     sl0, sd0 = lse_log2.stride(0), delta.stride(0)
     spec_strides_or = (
         sq0
@@ -1680,101 +1694,104 @@ def _launch_bwd_dkv_chunk(
         )
         & 15
     ) | (all_int_or >> 31)
-    launch_triton_kernel(
+    dkv_key = (
         _inkling2_attn_bwd_dkv_kernel,
-        grid_kv,
-        (
-            _inkling2_attn_bwd_dkv_kernel,
-            dev_idx,
-            query.dtype,
-            key.dtype,
-            value.dtype,
-            position_bias.dtype,
-            grad_out.dtype,
-            lse_log2.dtype,
-            delta.dtype,
-            first.dtype,
-            valid_buf.dtype,
-            kv_q_end.dtype,
-            dk_buf.dtype,
-            dv_buf.dtype,
-            valid is not None,
-            has_far,
-            need_dk,
-            need_dv,
-            even_d,
-            input_precision,
-            dkv_bm,
-            dkv_bn,
-            head_dim_padded,
-            dkv_warps,
-            dkv_stages,
-        ),
         dev_idx,
-        align_or,
-        (
-            query,
-            key,
-            value,
-            position_bias,
-            grad_out,
-            lse_log2,
-            delta,
-            first,
-            valid_buf,
-            kv_q_end,
-            dk_buf,
-            dv_buf,
-            heads,
-            kv_heads,
-            group_size,
-            split_g,
-            group_chunk,
-            seq_len,
-            head_dim,
-            extent,
-            scaling,
-            num_kv_blocks,
-            sq0,
-            sq1,
-            sq2,
-            sk0,
-            sk1,
-            sk2,
-            sv0,
-            sv1,
-            sv2,
-            sb0,
-            sb1,
-            sb2,
-            sdo0,
-            sdo1,
-            sdo2,
-            sl0,
-            sd0,
-            stride_dks,
-            stride_dkb,
-            stride_dkh,
-            stride_dkl,
-            stride_dvs,
-            stride_dvb,
-            stride_dvh,
-            stride_dvl,
-        ),
-        {
-            "HAS_PAD_MASK": valid is not None,
-            "HAS_FAR": has_far,
-            "COMPUTE_DK": need_dk,
-            "COMPUTE_DV": need_dv,
-            "EVEN_D": even_d,
-            "INPUT_PRECISION": input_precision,
-            "BLOCK_M": dkv_bm,
-            "BLOCK_N": dkv_bn,
-            "HEAD_DIM_PADDED": head_dim_padded,
-            "num_warps": dkv_warps,
-            "num_stages": dkv_stages,
-        },
+        query.dtype,
+        key.dtype,
+        value.dtype,
+        position_bias.dtype,
+        grad_out.dtype,
+        lse_log2.dtype,
+        delta.dtype,
+        first.dtype,
+        valid_buf.dtype,
+        kv_q_end.dtype,
+        dk_buf.dtype,
+        dv_buf.dtype,
+        valid is not None,
+        has_far,
+        need_dk,
+        need_dv,
+        even_d,
+        input_precision,
+        dkv_bm,
+        dkv_bn,
+        head_dim_padded,
+        dkv_warps,
+        dkv_stages,
     )
+    dkv_args = (
+        query,
+        key,
+        value,
+        position_bias,
+        grad_out,
+        lse_log2,
+        delta,
+        first,
+        valid_buf,
+        kv_q_end,
+        dk_buf,
+        dv_buf,
+        heads,
+        kv_heads,
+        group_size,
+        split_g,
+        group_chunk,
+        seq_len,
+        head_dim,
+        extent,
+        scaling,
+        num_kv_blocks,
+        sq0,
+        sq1,
+        sq2,
+        sk0,
+        sk1,
+        sk2,
+        sv0,
+        sv1,
+        sv2,
+        sb0,
+        sb1,
+        sb2,
+        sdo0,
+        sdo1,
+        sdo2,
+        sl0,
+        sd0,
+        stride_dks,
+        stride_dkb,
+        stride_dkh,
+        stride_dkl,
+        stride_dvs,
+        stride_dvb,
+        stride_dvh,
+        stride_dvl,
+    )
+    if not try_launch_triton_cached(_inkling2_attn_bwd_dkv_kernel, grid_kv, dkv_key, dev_idx, align_or, dkv_args):
+        launch_triton_kernel(
+            _inkling2_attn_bwd_dkv_kernel,
+            grid_kv,
+            dkv_key,
+            dev_idx,
+            align_or,
+            dkv_args,
+            {
+                "HAS_PAD_MASK": valid is not None,
+                "HAS_FAR": has_far,
+                "COMPUTE_DK": need_dk,
+                "COMPUTE_DV": need_dv,
+                "EVEN_D": even_d,
+                "INPUT_PRECISION": input_precision,
+                "BLOCK_M": dkv_bm,
+                "BLOCK_N": dkv_bn,
+                "HEAD_DIM_PADDED": head_dim_padded,
+                "num_warps": dkv_warps,
+                "num_stages": dkv_stages,
+            },
+        )
 
     if split_g > 1 and (need_dk or need_dv):
         sum_bl = 8 if head_dim_padded > 128 else 16

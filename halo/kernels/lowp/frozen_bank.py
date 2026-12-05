@@ -760,24 +760,16 @@ def _pop_chained_prefetch_bank(bank: FrozenExpertBank, out_dtype: torch.dtype) -
         return entry[2]
 
 
-def has_persistent_frozen_bank(bank: FrozenExpertBank, out_dtype: torch.dtype) -> bool:
-    """Return whether ``bank`` currently has a live persistent dequantized weight in ``out_dtype``."""
-    if not _persistent_cache or not bank.data.is_cuda:
-        return False
-    return _lookup_persistent_weight(bank, out_dtype) is not None
-
-
-def prefetch_frozen_bank(
+def try_prefetch_frozen_bank(
     bank: FrozenExpertBank,
     out_dtype: torch.dtype,
     *,
     n_tokens: int = _PREFETCH_MIN_TOKENS,
     next_bank: FrozenExpertBank | None = None,
     extra_headroom_bytes: int = 0,
-) -> bool:
-    """Launch full-bank bf16 dequantization on a side CUDA stream into a compute-stream-allocated buffer so it overlaps
-    with preceding layernorm, router, DeepEP dispatch, and token permute. When ``next_bank`` is given, chains its
-    prefetch ahead of ``bank``'s compute-bound ``F.grouped_mm``."""
+) -> int:
+    """Launch full-bank bf16 dequantization on a side CUDA stream into a compute-stream-allocated buffer.
+    Returns ``1`` if prefetch started, ``0`` if already persistently cached (no retry needed), or ``-1`` if skipped."""
     if (
         not _uses_frozen_bank_prefetch()
         or n_tokens < _PREFETCH_MIN_TOKENS
@@ -792,7 +784,7 @@ def prefetch_frozen_bank(
         )
         or torch.cuda.is_current_stream_capturing()
     ):
-        return False
+        return -1
     device = bank.data.device
     dev = _device_key(device)
     key = _persistent_cache_key(bank, out_dtype)
@@ -804,15 +796,15 @@ def prefetch_frozen_bank(
         if next_bank is not None:
             with _prefetch_lock:
                 _chained_prefetch_next[dev] = (key, id(bank.data), next_bank)
-            return True
-        return False
+            return 1
+        return 0
     bank_bytes = bank.num_experts * bank.out_features * bank.in_features * out_dtype.itemsize
     if not _has_prefetch_headroom(device, bank_bytes, extra_headroom_bytes):
         if next_bank is not None:
             with _prefetch_lock:
                 _chained_prefetch_next[dev] = (key, id(bank.data), next_bank)
-            return True
-        return False
+            return 1
+        return -1
     compute_stream = torch.cuda.current_stream(device)
     # Allocate buffer and dummy offs on compute_stream so the Caching Allocator never creates a side-stream pool.
     ensure_dequant_dummy_offs(device)
@@ -845,7 +837,30 @@ def prefetch_frozen_bank(
             raw,
             done_event,
         )
-    return True
+    return 1
+
+
+def prefetch_frozen_bank(
+    bank: FrozenExpertBank,
+    out_dtype: torch.dtype,
+    *,
+    n_tokens: int = _PREFETCH_MIN_TOKENS,
+    next_bank: FrozenExpertBank | None = None,
+    extra_headroom_bytes: int = 0,
+) -> bool:
+    """Launch full-bank bf16 dequantization on a side CUDA stream into a compute-stream-allocated buffer so it overlaps
+    with preceding layernorm, router, DeepEP dispatch, and token permute. When ``next_bank`` is given, chains its
+    prefetch ahead of ``bank``'s compute-bound ``F.grouped_mm``."""
+    return (
+        try_prefetch_frozen_bank(
+            bank,
+            out_dtype,
+            n_tokens=n_tokens,
+            next_bank=next_bank,
+            extra_headroom_bytes=extra_headroom_bytes,
+        )
+        == 1
+    )
 
 
 def _pop_prefetched_weight(bank: FrozenExpertBank, out_dtype: torch.dtype) -> torch.Tensor | None:
@@ -883,50 +898,53 @@ def clear_prefetched_frozen_bank(device: torch.device | None = None) -> None:
             _chained_prefetch_next.pop(dev, None)
 
 
+def _run_frozen_bank_grouped_mm_fwd(
+    mat_a: torch.Tensor, offs: torch.Tensor | None, bank: FrozenExpertBank, *, need_input_grad: bool
+) -> torch.Tensor:
+    in_backward = _current_graph_task_id() != -1
+    # Look up persistent / prefetched weight BEFORE peak observation so an already-allocated side-stream prefetch
+    # buffer is never double-counted in extra_alloc_bytes.
+    weight = _lookup_persistent_weight(bank, mat_a.dtype)
+    from_persistent = weight is not None
+    if weight is None:
+        weight = _pop_prefetched_weight(bank, mat_a.dtype)
+    observe_peak = False
+    extra_alloc = 0
+    if bank.data.is_cuda and _persistent_cache_bytes.get(_device_key(bank.data.device), 0) == 0:
+        observe_peak = _bank_completed_steps(bank, mat_a.dtype) == _PERSISTENT_CACHE_MIN_COMPLETED_STEPS - 1
+        if observe_peak and weight is None:
+            extra_alloc = bank.num_experts * bank.out_features * bank.in_features * mat_a.element_size()
+    _observe_and_evict_persistent(
+        bank.data.device, observe_peak=observe_peak, extra_alloc_bytes=extra_alloc, act_bytes=mat_a.nbytes
+    )
+    if weight is None:
+        can_persist = not in_backward and _may_persist_bank(bank, mat_a.dtype)
+        dequant_offs = None if (can_persist or offs is None or not bank.data.is_cuda) else offs
+        raw = bank.dequantize_linear(offs=dequant_offs) if dequant_offs is not None else bank.dequantize_linear()
+        weight = raw.to(mat_a.dtype).transpose(1, 2)
+    if not from_persistent and not in_backward:
+        _maybe_store_persistent_weight(bank, weight, mat_a.dtype)
+    # During checkpoint recompute inside backward, this layer's backward runs next: hold the weight in a bounded
+    # slot (covering both reentrant and non-reentrant checkpoints) so backward skips a 3rd dequantization.
+    if not from_persistent and need_input_grad and in_backward and _has_recompute_cache_headroom(weight, mat_a.nbytes):
+        _store_recompute_weight(bank, weight)
+    # Launch a paired next-bank prefetch (e.g. down_proj) BEFORE F.grouped_mm so ready_event precedes the GEMM and
+    # side-stream dequantization overlaps with gate_up_proj's compute-bound TensorCore execution. Reserve 4x
+    # out_bytes for the GEMM output + LoRA epilogue + SwiGLU while weight stays deferred-freed behind stream.
+    next_bank = _pop_chained_prefetch_bank(bank, mat_a.dtype)
+    if next_bank is not None and mat_a.shape[0] >= next_bank.num_experts * _CHAINED_PREFETCH_MIN_TOKENS_PER_EXPERT:
+        out_bytes = mat_a.shape[0] * weight.shape[2] * mat_a.element_size()
+        prefetch_frozen_bank(next_bank, mat_a.dtype, n_tokens=mat_a.shape[0], extra_headroom_bytes=4 * out_bytes)
+    return F.grouped_mm(mat_a, weight, offs=offs)
+
+
 class _FrozenBankGroupedMM(Function):
     @staticmethod
     def forward(ctx, mat_a: torch.Tensor, offs: torch.Tensor | None, bank: FrozenExpertBank) -> torch.Tensor:
         offs = None if offs is None else offs.to(torch.int32)
         ctx.bank = bank
         ctx.save_for_backward(offs)
-        in_backward = _current_graph_task_id() != -1
-        observe_peak = False
-        extra_alloc = 0
-        if bank.data.is_cuda and _persistent_cache_bytes.get(_device_key(bank.data.device), 0) == 0:
-            observe_peak = _bank_completed_steps(bank, mat_a.dtype) == _PERSISTENT_CACHE_MIN_COMPLETED_STEPS - 1
-            if observe_peak:
-                extra_alloc = bank.num_experts * bank.out_features * bank.in_features * mat_a.element_size()
-        _observe_and_evict_persistent(
-            bank.data.device, observe_peak=observe_peak, extra_alloc_bytes=extra_alloc, act_bytes=mat_a.nbytes
-        )
-        weight = _lookup_persistent_weight(bank, mat_a.dtype)
-        from_persistent = weight is not None
-        if weight is None:
-            weight = _pop_prefetched_weight(bank, mat_a.dtype)
-        if weight is None:
-            can_persist = not in_backward and _may_persist_bank(bank, mat_a.dtype)
-            dequant_offs = None if (can_persist or offs is None or not bank.data.is_cuda) else offs
-            raw = bank.dequantize_linear(offs=dequant_offs) if dequant_offs is not None else bank.dequantize_linear()
-            weight = raw.to(mat_a.dtype).transpose(1, 2)
-        if not from_persistent and not in_backward:
-            _maybe_store_persistent_weight(bank, weight, mat_a.dtype)
-        # During checkpoint recompute inside backward, this layer's backward runs next: hold the weight in a bounded
-        # slot (covering both reentrant and non-reentrant checkpoints) so backward skips a 3rd dequantization.
-        if (
-            not from_persistent
-            and ctx.needs_input_grad[0]
-            and in_backward
-            and _has_recompute_cache_headroom(weight, mat_a.nbytes)
-        ):
-            _store_recompute_weight(bank, weight)
-        # Launch a paired next-bank prefetch (e.g. down_proj) BEFORE F.grouped_mm so ready_event precedes the GEMM and
-        # side-stream dequantization overlaps with gate_up_proj's compute-bound TensorCore execution. Reserve 4x
-        # out_bytes for the GEMM output + LoRA epilogue + SwiGLU while weight stays deferred-freed behind stream.
-        next_bank = _pop_chained_prefetch_bank(bank, mat_a.dtype)
-        if next_bank is not None and mat_a.shape[0] >= next_bank.num_experts * _CHAINED_PREFETCH_MIN_TOKENS_PER_EXPERT:
-            out_bytes = mat_a.shape[0] * weight.shape[2] * mat_a.element_size()
-            prefetch_frozen_bank(next_bank, mat_a.dtype, n_tokens=mat_a.shape[0], extra_headroom_bytes=4 * out_bytes)
-        return F.grouped_mm(mat_a, weight, offs=offs)
+        return _run_frozen_bank_grouped_mm_fwd(mat_a, offs, bank, need_input_grad=ctx.needs_input_grad[0])
 
     @staticmethod
     def backward(ctx, grad_output: torch.Tensor):
@@ -965,4 +983,7 @@ class _FrozenBankGroupedMM(Function):
 
 def frozen_bank_grouped_mm(mat_a: torch.Tensor, bank: FrozenExpertBank, *, offs: torch.Tensor | None) -> torch.Tensor:
     """``[total_tokens, K]`` activations stacked by expert times the bank's ``[E, K, N]`` weights."""
+    if not torch.is_grad_enabled():
+        offs_i32 = None if offs is None else offs.to(torch.int32)
+        return _run_frozen_bank_grouped_mm_fwd(mat_a, offs_i32, bank, need_input_grad=False)
     return _FrozenBankGroupedMM.apply(mat_a, offs, bank)

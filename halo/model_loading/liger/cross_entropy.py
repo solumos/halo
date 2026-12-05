@@ -34,6 +34,7 @@ from transformers.loss import loss_utils
 
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX, chunked_token_sum, cross_entropy_sum, logit_chunk_rows
 from halo.kernels.lowp.frozen_bank import evict_persistent_for_headroom
+from halo.kernels.triton_launch import launch_triton_kernel, try_launch_triton_cached
 from halo.models.head_transform import HeadTransform, resolve_head_transform, resolve_head_transform_spec
 from halo.models.introspection.config_access import get_config_field
 from halo.models.introspection.unwrapping import base_transformers_model
@@ -51,6 +52,8 @@ _FLCE_LOW_VRAM_MIN_FREE_BYTES = 1536 * 1024 * 1024
 _FLCE_TIGHT_VRAM_MIN_FREE_BYTES = 768 * 1024 * 1024
 _FLCE_FROZEN_HEAD_LOGITS_BUDGET_BYTES = 1024 * 1024 * 1024
 _FLCE_FROZEN_HEAD_MIN_FREE_BYTES = 3 * 1024 * 1024 * 1024
+_FLCE_FROZEN_HEAD_LARGE_BUDGET_BYTES = 2 * 1024 * 1024 * 1024
+_FLCE_FROZEN_HEAD_LARGE_MIN_FREE_BYTES = 6 * 1024 * 1024 * 1024
 _FLCE_APPLICABLE_PARAMS = frozenset(inspect.signature(_UPSTREAM_FLCE).parameters)
 _SCALE_BLOCK_SIZE = 4096
 _SCALE_COLS_PER_CTA = 16384
@@ -93,7 +96,7 @@ def _mul_num_warps(cols: int) -> int:
     return 8 if cols <= 4096 else 16
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["target_stride", "ignore_index"])
 def _scale_rows_skip_ignored_kernel(
     x_ptr,
     x_stride,
@@ -198,14 +201,22 @@ def _fill_zero_or_nan(tensor: torch.Tensor, scale: torch.Tensor) -> None:
         return
     block_size = min(_SCALE_BLOCK_SIZE, triton.next_power_of_2(n_elements))
     elems_per_cta = _SCALE_COLS_PER_CTA if n_elements > _SCALE_BLOCK_SIZE else block_size
-    _fill_zero_or_nan_kernel[(triton.cdiv(n_elements, elems_per_cta),)](
-        tensor,
-        scale,
-        n_elements,
-        ELEMS_PER_CTA=elems_per_cta,
-        BLOCK_SIZE=block_size,
-        num_warps=_mul_num_warps(block_size),
-    )
+    num_warps = _mul_num_warps(block_size)
+    grid = (triton.cdiv(n_elements, elems_per_cta),)
+    dev_idx = tensor.device.index if tensor.is_cuda else -1
+    align_or = ((tensor.data_ptr() | scale.data_ptr() | n_elements) & 15) | (n_elements >> 31)
+    key = (_fill_zero_or_nan_kernel, dev_idx, tensor.dtype, scale.dtype, elems_per_cta, block_size, num_warps)
+    args = (tensor, scale, n_elements)
+    if not try_launch_triton_cached(_fill_zero_or_nan_kernel, grid, key, dev_idx, align_or, args):
+        launch_triton_kernel(
+            _fill_zero_or_nan_kernel,
+            grid,
+            key,
+            dev_idx,
+            align_or,
+            args,
+            {"ELEMS_PER_CTA": elems_per_cta, "BLOCK_SIZE": block_size, "num_warps": num_warps},
+        )
 
 
 def _scale_scatter_rows(src: torch.Tensor, dst: torch.Tensor, valid_idx: torch.Tensor, scale: torch.Tensor) -> None:
@@ -214,19 +225,35 @@ def _scale_scatter_rows(src: torch.Tensor, dst: torch.Tensor, valid_idx: torch.T
         return
     block_size = min(_SCALE_BLOCK_SIZE, triton.next_power_of_2(n_cols))
     cols_per_cta = _SCALE_COLS_PER_CTA if n_cols > _SCALE_BLOCK_SIZE else block_size
-    n_col_ctas = triton.cdiv(n_cols, cols_per_cta)
-    _scale_scatter_rows_kernel[(n_valid, n_col_ctas)](
-        src,
-        src.stride(-2),
-        dst,
-        dst.stride(-2),
-        valid_idx,
-        scale,
-        n_cols,
-        COLS_PER_CTA=cols_per_cta,
-        BLOCK_SIZE=block_size,
-        num_warps=_mul_num_warps(block_size),
+    num_warps = _mul_num_warps(block_size)
+    grid = (n_valid, triton.cdiv(n_cols, cols_per_cta))
+    src_s, dst_s = src.stride(-2), dst.stride(-2)
+    dev_idx = src.device.index if src.is_cuda else -1
+    align_or = (
+        (src.data_ptr() | dst.data_ptr() | valid_idx.data_ptr() | scale.data_ptr() | src_s | dst_s | n_cols) & 15
+    ) | ((src_s | dst_s | n_cols) >> 31)
+    key = (
+        _scale_scatter_rows_kernel,
+        dev_idx,
+        src.dtype,
+        dst.dtype,
+        valid_idx.dtype,
+        scale.dtype,
+        cols_per_cta,
+        block_size,
+        num_warps,
     )
+    args = (src, src_s, dst, dst_s, valid_idx, scale, n_cols)
+    if not try_launch_triton_cached(_scale_scatter_rows_kernel, grid, key, dev_idx, align_or, args):
+        launch_triton_kernel(
+            _scale_scatter_rows_kernel,
+            grid,
+            key,
+            dev_idx,
+            align_or,
+            args,
+            {"COLS_PER_CTA": cols_per_cta, "BLOCK_SIZE": block_size, "num_warps": num_warps},
+        )
 
 
 def _scale_rows_skip_ignored(
@@ -237,19 +264,36 @@ def _scale_rows_skip_ignored(
         return
     block_size = min(_SCALE_BLOCK_SIZE, triton.next_power_of_2(n_cols))
     cols_per_cta = _SCALE_COLS_PER_CTA if n_cols > _SCALE_BLOCK_SIZE else block_size
-    n_col_ctas = triton.cdiv(n_cols, cols_per_cta)
-    _scale_rows_skip_ignored_kernel[(n_rows, n_col_ctas)](
-        tensor,
-        tensor.stride(-2),
-        target,
-        target.stride(-1),
-        scale,
-        n_cols,
-        ignore_index,
-        COLS_PER_CTA=cols_per_cta,
-        BLOCK_SIZE=block_size,
-        num_warps=_mul_num_warps(block_size),
+    num_warps = _mul_num_warps(block_size)
+    grid = (n_rows, triton.cdiv(n_cols, cols_per_cta))
+    x_s, t_s = tensor.stride(-2), target.stride(-1)
+    dev_idx = tensor.device.index if tensor.is_cuda else -1
+    align_or = ((tensor.data_ptr() | target.data_ptr() | scale.data_ptr() | x_s | n_cols) & 15) | (
+        (x_s | t_s | n_cols) >> 31
     )
+    if ignore_index < -(1 << 31) or ignore_index >= (1 << 31):
+        align_or |= 1
+    key = (
+        _scale_rows_skip_ignored_kernel,
+        dev_idx,
+        tensor.dtype,
+        target.dtype,
+        scale.dtype,
+        cols_per_cta,
+        block_size,
+        num_warps,
+    )
+    args = (tensor, x_s, target, t_s, scale, n_cols, ignore_index)
+    if not try_launch_triton_cached(_scale_rows_skip_ignored_kernel, grid, key, dev_idx, align_or, args):
+        launch_triton_kernel(
+            _scale_rows_skip_ignored_kernel,
+            grid,
+            key,
+            dev_idx,
+            align_or,
+            args,
+            {"COLS_PER_CTA": cols_per_cta, "BLOCK_SIZE": block_size, "num_warps": num_warps},
+        )
 
 
 def _scale_flat_or_2d(tensor: torch.Tensor, scale: torch.Tensor) -> None:
@@ -259,14 +303,22 @@ def _scale_flat_or_2d(tensor: torch.Tensor, scale: torch.Tensor) -> None:
         n_elements = tensor.numel()
         block_size = min(_SCALE_BLOCK_SIZE, triton.next_power_of_2(n_elements))
         elems_per_cta = _SCALE_COLS_PER_CTA if n_elements > _SCALE_BLOCK_SIZE else block_size
-        _scale_flat_kernel[(triton.cdiv(n_elements, elems_per_cta),)](
-            tensor,
-            scale,
-            n_elements,
-            ELEMS_PER_CTA=elems_per_cta,
-            BLOCK_SIZE=block_size,
-            num_warps=_mul_num_warps(block_size),
-        )
+        num_warps = _mul_num_warps(block_size)
+        grid = (triton.cdiv(n_elements, elems_per_cta),)
+        dev_idx = tensor.device.index if tensor.is_cuda else -1
+        align_or = ((tensor.data_ptr() | scale.data_ptr() | n_elements) & 15) | (n_elements >> 31)
+        key = (_scale_flat_kernel, dev_idx, tensor.dtype, scale.dtype, elems_per_cta, block_size, num_warps)
+        args = (tensor, scale, n_elements)
+        if not try_launch_triton_cached(_scale_flat_kernel, grid, key, dev_idx, align_or, args):
+            launch_triton_kernel(
+                _scale_flat_kernel,
+                grid,
+                key,
+                dev_idx,
+                align_or,
+                args,
+                {"ELEMS_PER_CTA": elems_per_cta, "BLOCK_SIZE": block_size, "num_warps": num_warps},
+            )
         return
     rows, cols = tensor.shape
     block_size = min(MAX_FUSED_SIZE, triton.next_power_of_2(cols))
@@ -384,7 +436,20 @@ class _SyncFreeLigerCrossEntropy(torch.autograd.Function):
         return grad_logits, None, None, None
 
 
-@triton.jit(do_not_specialize=["n_cols", "valid_cols", "ignore_index", "softcap", "logit_scale", "inv_softcap"])
+@triton.jit(
+    do_not_specialize=[
+        "Y_stride",
+        "loss_stride",
+        "token_accuracy_stride",
+        "predicted_tokens_stride",
+        "n_cols",
+        "valid_cols",
+        "ignore_index",
+        "softcap",
+        "logit_scale",
+        "inv_softcap",
+    ]
+)
 def _softcap_scale_ce_kernel(
     X_ptr,
     X_stride,
@@ -700,19 +765,30 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
         ):
             cached_free = max(0, torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device))
             can_upgrade = not weight_needs_grad and full_logits_bytes > _FLCE_LOGITS_BUDGET_BYTES
-            min_cached = _FLCE_FROZEN_HEAD_MIN_FREE_BYTES if can_upgrade else _FLCE_LOW_VRAM_MIN_FREE_BYTES
-            if can_upgrade and cached_free >= _FLCE_FROZEN_HEAD_MIN_FREE_BYTES:
+            want_large = can_upgrade and full_logits_bytes > _FLCE_FROZEN_HEAD_LOGITS_BUDGET_BYTES
+            min_cached = (
+                _FLCE_FROZEN_HEAD_LARGE_MIN_FREE_BYTES
+                if want_large
+                else (_FLCE_FROZEN_HEAD_MIN_FREE_BYTES if can_upgrade else _FLCE_LOW_VRAM_MIN_FREE_BYTES)
+            )
+            if want_large and cached_free >= _FLCE_FROZEN_HEAD_LARGE_MIN_FREE_BYTES:
+                logits_budget = _FLCE_FROZEN_HEAD_LARGE_BUDGET_BYTES
+            elif can_upgrade and not want_large and cached_free >= _FLCE_FROZEN_HEAD_MIN_FREE_BYTES:
                 logits_budget = _FLCE_FROZEN_HEAD_LOGITS_BUDGET_BYTES
             elif cached_free < min_cached:
                 cuda_free, _ = torch.cuda.mem_get_info(device)
                 live_free = cached_free + cuda_free
+                evicted = False
                 if live_free < _FLCE_LOW_VRAM_MIN_FREE_BYTES and evict_persistent_for_headroom(
                     device, _FLCE_LOW_VRAM_MIN_FREE_BYTES
                 ):
+                    evicted = True
                     cached_free = max(0, torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device))
                     cuda_free, _ = torch.cuda.mem_get_info(device)
                     live_free = cached_free + cuda_free
-                if can_upgrade and live_free >= _FLCE_FROZEN_HEAD_MIN_FREE_BYTES:
+                if want_large and not evicted and live_free >= _FLCE_FROZEN_HEAD_LARGE_MIN_FREE_BYTES:
+                    logits_budget = _FLCE_FROZEN_HEAD_LARGE_BUDGET_BYTES
+                elif can_upgrade and not evicted and live_free >= _FLCE_FROZEN_HEAD_MIN_FREE_BYTES:
                     logits_budget = _FLCE_FROZEN_HEAD_LOGITS_BUDGET_BYTES
                 elif live_free < _FLCE_TIGHT_VRAM_MIN_FREE_BYTES:
                     logits_budget = _FLCE_TIGHT_VRAM_BUDGET_BYTES
@@ -764,30 +840,80 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
             pred_slice = predicted_tokens_1d[start_idx:end_idx] if return_predicted_tokens else None
 
             if use_custom_ce:
-                _softcap_scale_ce_kernel[(end_idx - start_idx,)](
-                    X_ptr=logits_chunk,
-                    X_stride=logits_chunk.stride(-2),
-                    Y_ptr=target_chunk,
-                    Y_stride=target_chunk.stride(-1),
-                    loss_ptr=loss_slice,
-                    loss_stride=loss_slice.stride(-1),
-                    token_accuracy_ptr=acc_slice,
-                    token_accuracy_stride=acc_slice.stride(-1) if return_token_accuracy else 0,
-                    predicted_tokens_ptr=pred_slice,
-                    predicted_tokens_stride=pred_slice.stride(-1) if return_predicted_tokens else 0,
-                    n_cols=vocab_size,
-                    valid_cols=valid_cols,
-                    ignore_index=ignore_index,
-                    softcap=softcap_val,
-                    logit_scale=logit_scale,
-                    inv_softcap=inv_softcap,
-                    HAS_SOFTCAP=softcap is not None,
-                    RETURN_TOKEN_ACCURACY=return_token_accuracy,
-                    RETURN_PREDICTED_TOKENS=return_predicted_tokens,
-                    HAS_GRADIENTS=needs_any_grad,
-                    BLOCK_SIZE=block_size,
-                    num_warps=custom_num_warps,
+                acc_arg = acc_slice if return_token_accuracy else loss_slice
+                pred_arg = pred_slice if return_predicted_tokens else target_chunk
+                x_s = logits_chunk.stride(-2)
+                y_s = target_chunk.stride(-1)
+                l_s = loss_slice.stride(-1)
+                a_s = acc_slice.stride(-1) if return_token_accuracy else 0
+                p_s = pred_slice.stride(-1) if return_predicted_tokens else 0
+                ce_grid = (end_idx - start_idx,)
+                ce_dev_idx = logits_chunk.device.index if logits_chunk.is_cuda else -1
+                ce_align = (
+                    (
+                        logits_chunk.data_ptr()
+                        | target_chunk.data_ptr()
+                        | loss_slice.data_ptr()
+                        | acc_arg.data_ptr()
+                        | pred_arg.data_ptr()
+                        | x_s
+                    )
+                    & 15
+                ) | ((x_s | y_s | l_s | a_s | p_s | vocab_size | valid_cols) >> 31)
+                if ignore_index < -(1 << 31) or ignore_index >= (1 << 31):
+                    ce_align |= 1
+                ce_key = (
+                    _softcap_scale_ce_kernel,
+                    ce_dev_idx,
+                    logits_chunk.dtype,
+                    target_chunk.dtype,
+                    loss_slice.dtype,
+                    acc_arg.dtype,
+                    pred_arg.dtype,
+                    softcap is not None,
+                    return_token_accuracy,
+                    return_predicted_tokens,
+                    needs_any_grad,
+                    block_size,
+                    custom_num_warps,
                 )
+                ce_args = (
+                    logits_chunk,
+                    x_s,
+                    target_chunk,
+                    y_s,
+                    loss_slice,
+                    l_s,
+                    acc_arg,
+                    a_s,
+                    pred_arg,
+                    p_s,
+                    vocab_size,
+                    valid_cols,
+                    ignore_index,
+                    softcap_val,
+                    float(logit_scale),
+                    inv_softcap,
+                )
+                if not try_launch_triton_cached(
+                    _softcap_scale_ce_kernel, ce_grid, ce_key, ce_dev_idx, ce_align, ce_args
+                ):
+                    launch_triton_kernel(
+                        _softcap_scale_ce_kernel,
+                        ce_grid,
+                        ce_key,
+                        ce_dev_idx,
+                        ce_align,
+                        ce_args,
+                        {
+                            "HAS_SOFTCAP": softcap is not None,
+                            "RETURN_TOKEN_ACCURACY": return_token_accuracy,
+                            "RETURN_PREDICTED_TOKENS": return_predicted_tokens,
+                            "HAS_GRADIENTS": needs_any_grad,
+                            "BLOCK_SIZE": block_size,
+                            "num_warps": custom_num_warps,
+                        },
+                    )
             else:
                 ce_num_warps = _ce_num_warps(device_idx, logits_chunk.element_size())
                 liger_cross_entropy_kernel[(end_idx - start_idx,)](

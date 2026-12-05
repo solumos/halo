@@ -11,6 +11,25 @@ from triton.compiler import CompiledKernel
 from triton.runtime.jit import JITFunction
 
 _compiled_launches: dict[tuple, tuple] = {}
+_RT_KNOBS = triton.knobs.runtime
+_COMP_KNOBS = triton.knobs.compilation
+_IS_COMPILING = torch.compiler.is_compiling
+_ORIG_CURRENT_DEVICE = torch.cuda.current_device
+_ORIG_CURRENT_STREAM = torch.cuda.current_stream
+_C_GET_DEVICE = getattr(torch._C, "_cuda_getDevice", None)
+_C_GET_RAW_STREAM = getattr(torch._C, "_cuda_getCurrentRawStream", None)
+
+
+def _current_cuda_device() -> int:
+    if _C_GET_DEVICE is not None and torch.cuda.current_device is _ORIG_CURRENT_DEVICE:
+        return _C_GET_DEVICE()
+    return torch.cuda.current_device()
+
+
+def _current_raw_stream(device_index: int) -> int:
+    if _C_GET_RAW_STREAM is not None and torch.cuda.current_stream is _ORIG_CURRENT_STREAM:
+        return _C_GET_RAW_STREAM(device_index)
+    return torch.cuda.current_stream(device_index).cuda_stream
 
 
 def _hook_is_active(hook) -> bool:
@@ -21,15 +40,15 @@ def _hook_is_active(hook) -> bool:
 
 
 def _direct_launch_allowed(jit_fn: JITFunction) -> bool:
-    rt = triton.knobs.runtime
+    rt = _RT_KNOBS
     return not (
         rt.interpret
         or rt.debug
-        or torch.compiler.is_compiling()
+        or _IS_COMPILING()
         or _hook_is_active(rt.launch_enter_hook)
         or _hook_is_active(rt.launch_exit_hook)
         or _hook_is_active(rt.add_stages_inspection_hook)
-        or triton.knobs.compilation.instrumentation_mode
+        or _COMP_KNOBS.instrumentation_mode
         or jit_fn.pre_run_hooks
     )
 
@@ -58,34 +77,50 @@ def _bound_prefix_matches(bound_vals: tuple, runtime_args: tuple) -> bool:
     return True
 
 
+def _device_cache_live(jit_fn: JITFunction, device_index: int, cached_dev_cache) -> bool:
+    cur = jit_fn.device_caches.get(device_index)
+    if cur is not cached_dev_cache:
+        return False
+    bins = cached_dev_cache[0]
+    if bins is not None and len(bins) == 0:
+        stale = [k for k, v in _compiled_launches.items() if v[-1] is cached_dev_cache]
+        for k in stale:
+            _compiled_launches.pop(k, None)
+        return False
+    return True
+
+
 def clear_triton_launch_cache() -> None:
     """Drop all cached direct-launch handles (for tests)."""
     _compiled_launches.clear()
 
 
-def launch_triton_kernel(
+def try_launch_triton_cached(
     jit_fn: JITFunction,
     grid: tuple[int, ...],
     cache_key: tuple,
     device_index: int,
     ptr_align_or: int,
     runtime_args: tuple,
-    constexpr_kwargs: dict,
-) -> None:
-    """Launch ``jit_fn`` directly via its cached ``CompiledKernel`` C launcher when ``ptr_align_or == 0`` and no
-    Triton runtime hooks are active; otherwise delegate to ``jit_fn[grid](*runtime_args, **constexpr_kwargs)``."""
+) -> bool:
+    """Attempt the cached direct ``CompiledKernel`` C-launcher fast path without allocating ``constexpr_kwargs``;
+    returns ``True`` if launched (or empty grid), ``False`` when the caller must invoke ``launch_triton_kernel``."""
     if device_index >= 0 and ptr_align_or == 0 and _direct_launch_allowed(jit_fn):
         entry = _compiled_launches.get(cache_key)
-        if entry is not None and device_index == torch.cuda.current_device():
+        if (
+            entry is not None
+            and device_index == _current_cuda_device()
+            and _device_cache_live(jit_fn, device_index, entry[-1])
+        ):
             n_grid = len(grid)
             gx = grid[0]
             gy = grid[1] if n_grid > 1 else 1
             gz = grid[2] if n_grid > 2 else 1
             if gx <= 0 or gy <= 0 or gz <= 0:
-                return
-            stream = torch.cuda.current_stream(device_index).cuda_stream
+                return True
+            stream = _current_raw_stream(device_index)
             if entry[0]:
-                _, c_launch, fn_handle, coop, pdl, packed_meta, arg_ann, k_sig, tail, _ = entry
+                _, c_launch, fn_handle, coop, pdl, packed_meta, arg_ann, k_sig, tail, _, _ = entry
                 c_launch(
                     gx,
                     gy,
@@ -104,10 +139,26 @@ def launch_triton_kernel(
                     k_sig,
                     runtime_args + tail,
                 )
-                return
-            _, run, fn_handle, packed_meta, tail, _ = entry
+                return True
+            _, run, fn_handle, packed_meta, tail, _, _ = entry
             run(gx, gy, gz, stream, fn_handle, packed_meta, None, None, None, *runtime_args, *tail)
-            return
+            return True
+    return False
+
+
+def launch_triton_kernel(
+    jit_fn: JITFunction,
+    grid: tuple[int, ...],
+    cache_key: tuple,
+    device_index: int,
+    ptr_align_or: int,
+    runtime_args: tuple,
+    constexpr_kwargs: dict,
+) -> None:
+    """Launch ``jit_fn`` directly via its cached ``CompiledKernel`` C launcher when ``ptr_align_or == 0`` and no
+    Triton runtime hooks are active; otherwise delegate to ``jit_fn[grid](*runtime_args, **constexpr_kwargs)``."""
+    if try_launch_triton_cached(jit_fn, grid, cache_key, device_index, ptr_align_or, runtime_args):
+        return
 
     kernel = jit_fn[grid](*runtime_args, **constexpr_kwargs)
     if (
@@ -117,7 +168,7 @@ def launch_triton_kernel(
         and _direct_launch_allowed(jit_fn)
         and _globals_are_immutable(jit_fn)
         and torch.cuda.is_available()
-        and device_index == torch.cuda.current_device()
+        and device_index == _current_cuda_device()
     ):
         device_cache = jit_fn.device_caches.get(device_index)
         if device_cache is None or len(device_cache) <= 4 or device_cache[4] is None:
@@ -149,6 +200,15 @@ def launch_triton_kernel(
                 run.kernel_signature,
                 tail,
                 kernel,
+                device_cache,
             )
         else:
-            _compiled_launches[cache_key] = (False, run, kernel.function, kernel.packed_metadata, tail, kernel)
+            _compiled_launches[cache_key] = (
+                False,
+                run,
+                kernel.function,
+                kernel.packed_metadata,
+                tail,
+                kernel,
+                device_cache,
+            )
