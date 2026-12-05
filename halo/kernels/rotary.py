@@ -25,7 +25,6 @@ def _rotary_qk_kernel(
     h_q,
     h_k,
     q_blocks,
-    cos_b,
     q_sb,
     q_sh,
     q_ss,
@@ -58,12 +57,11 @@ def _rotary_qk_kernel(
     pid_h = tl.program_id(1)
     b = bs // seq_len
     s = bs - b * seq_len
-    b_cos = 0 if cos_b == 1 else b
 
     half_cols = tl.arange(0, BLOCK_HALF)
     half_mask = half_cols < rotary_half
-    cos_base = b_cos * cos_sb + s * cos_ss
-    sin_base = b_cos * sin_sb + s * sin_ss
+    cos_base = b * cos_sb + s * cos_ss
+    sin_base = b * sin_sb + s * sin_ss
     cos1 = tl.load(cos_ptr + cos_base + half_cols, mask=half_mask, other=1.0).to(tl.float32)
     sin1 = tl.load(sin_ptr + sin_base + half_cols, mask=half_mask, other=0.0).to(tl.float32)
     if INTERLEAVED_IN:
@@ -220,6 +218,8 @@ def _launch_rotary(
 
     cos_c = cos if cos.stride(-1) == 1 else cos.contiguous()
     sin_c = sin if sin.stride(-1) == 1 else sin.contiguous()
+    cos_sb = 0 if cos_c.shape[0] == 1 else cos_c.stride(0)
+    sin_sb = 0 if sin_c.shape[0] == 1 else sin_c.stride(0)
     _rotary_qk_kernel[(bsz * seq_len, q_blocks + k_blocks)](
         q,
         k if has_k else q,
@@ -231,7 +231,6 @@ def _launch_rotary(
         h_q,
         h_k,
         q_blocks,
-        cos_c.shape[0],
         q.stride(0),
         q.stride(1),
         q.stride(2),
@@ -244,9 +243,9 @@ def _launch_rotary(
         ok_sb,
         ok_sh,
         ok_ss,
-        cos_c.stride(0),
+        cos_sb,
         cos_c.stride(1),
-        sin_c.stride(0),
+        sin_sb,
         sin_c.stride(1),
         rotary_half=rotary_half,
         pass_dim=pass_dim,
