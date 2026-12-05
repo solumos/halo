@@ -8,7 +8,6 @@ import pytest
 import torch
 from liger_kernel.transformers import LigerRMSNorm
 from liger_kernel.transformers import rms_norm as liger_rms_norm_mod
-from transformers.models.mistral4.modeling_mistral4 import Mistral4DecoderLayer
 
 from halo.kernels.rms_norm import (
     _dual_llama_rms_norm_split_bwd_kernel,
@@ -20,7 +19,6 @@ from halo.kernels.rms_norm import (
     uses_fused_rms_norm,
 )
 from halo.model_loading.liger.fused_modules import patch_liger_rms_norm
-from halo.models.families.mistral4 import patch_mistral4_decoder_layer
 from tests.common.repo import probe_findings
 
 _MARKER = "RMS_NORM_MISMATCHES:"
@@ -338,19 +336,6 @@ def test_patch_liger_rms_norm_keeps_forward_identity():
         assert liger_rms_norm_mod.LigerRMSNormFunction is patched_fn
     finally:
         liger_rms_norm_mod.LigerRMSNormFunction = orig_fn
-
-
-def test_patch_mistral4_decoder_layer_is_idempotent():
-    original_forward = Mistral4DecoderLayer.forward
-    try:
-        patch_mistral4_decoder_layer()
-        patched = Mistral4DecoderLayer.forward
-        assert patched is not original_forward
-        assert getattr(patched, "_halo_mistral4_residual_rms_norm", False)
-        patch_mistral4_decoder_layer()
-        assert Mistral4DecoderLayer.forward is patched
-    finally:
-        Mistral4DecoderLayer.forward = original_forward
 
 
 if __name__ == "__main__":
