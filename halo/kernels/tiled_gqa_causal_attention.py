@@ -22,6 +22,7 @@ _MIN_TILE_Q = 128
 _MAX_TILE_Q = 1024
 _FWD_BLOCK_K = 4096
 _FWD_SINGLE_PASS_MAX_K = 16384
+_BWD_MIN_BLOCK_K = 256
 _BWD_BLOCK_K = 2048
 _DELTA_BLOCK_D = 512
 _NUM_WARPS = 8
@@ -62,7 +63,15 @@ def _plan_query_tiles_cached(
 
 def _plan_query_tiles(batch: int, heads: int, seq: int) -> tuple[_QueryTile, ...]:
     """Adaptive lower-triangular query tiles that stay within :data:`TILE_SCORE_ELEMENTS` without host syncs."""
-    return _plan_query_tiles_cached(batch, heads, seq, TILE_SCORE_ELEMENTS, _MIN_TILE_Q, _MAX_TILE_Q)
+    # Finer Q tiles on 1k..8k shrink upper-triangle causal waste (25% fewer FLOPs at 2048x5, 37.5% at 1024x8)
+    # while keeping every batched GEMM Tensor-Core saturated and the score/prob planes L2-friendly.
+    if seq <= 1024 or (seq <= 2048 and batch >= 2):
+        max_tile_q = min(_MAX_TILE_Q, 256)
+    elif seq <= 8192:
+        max_tile_q = min(_MAX_TILE_Q, 512)
+    else:
+        max_tile_q = _MAX_TILE_Q
+    return _plan_query_tiles_cached(batch, heads, seq, TILE_SCORE_ELEMENTS, _MIN_TILE_Q, max_tile_q)
 
 
 @triton.jit(
@@ -134,7 +143,7 @@ def _causal_softmax_fwd_single_pass_kernel(
     lse = m_i + tl.log(d_i)
     lse_idx = ((b_start + b_local) * heads + h_local) * seq_len + q_pos
     tl.store(lse_ptr + lse_idx, lse)
-    tl.store(probs_ptr + row_offset + ks, e / d_i, mask=in_bounds, eviction_policy="evict_first")
+    tl.store(probs_ptr + row_offset + ks, e / d_i, mask=in_bounds)
 
 
 @triton.jit(
@@ -324,14 +333,14 @@ def _causal_softmax_bwd_kernel(
         scaled = scores if SCALE_IS_ONE else scores * scale
         probs = tl.exp(scaled - lse)
         if HAS_PROBS:
-            tl.store(probs_ptr + offsets, probs, eviction_policy="evict_first")
+            tl.store(probs_ptr + offsets, probs)
         if HAS_D_SCORES:
             upstream = tl.load(upstream_ptr + offsets, eviction_policy="evict_first").to(tl.float32)
             delta = tl.load(delta_ptr + lse_idx)
             ds = probs * (upstream - delta)
             if not SCALE_IS_ONE:
                 ds = ds * scale
-            tl.store(d_scores_ptr + offsets, ds, eviction_policy="evict_first")
+            tl.store(d_scores_ptr + offsets, ds)
         return
 
     in_bounds = ks < k_len
@@ -347,14 +356,14 @@ def _causal_softmax_bwd_kernel(
     probs = tl.where(valid, tl.exp(scaled - lse), 0.0)
 
     if HAS_PROBS:
-        tl.store(probs_ptr + offsets, probs, mask=in_bounds, eviction_policy="evict_first")
+        tl.store(probs_ptr + offsets, probs, mask=in_bounds)
     if HAS_D_SCORES:
         upstream = tl.load(upstream_ptr + offsets, mask=valid, other=0.0, eviction_policy="evict_first").to(tl.float32)
         delta = tl.load(delta_ptr + lse_idx)
         ds = probs * (upstream - delta)
         if not SCALE_IS_ONE:
             ds = ds * scale
-        tl.store(d_scores_ptr + offsets, ds, mask=in_bounds, eviction_policy="evict_first")
+        tl.store(d_scores_ptr + offsets, ds, mask=in_bounds)
 
 
 @triton.jit(do_not_specialize=["n_rows", "seq_len", "heads", "head_dim"])
@@ -607,7 +616,9 @@ def _softmax_bwd_tile(
     )
     if scores.is_cuda and scores.dtype == torch.float32:
         n_rows = b_size * heads * q_tile
-        grid = (n_rows, triton.cdiv(k_len, _BWD_BLOCK_K))
+        block_k = min(_BWD_BLOCK_K, max(_BWD_MIN_BLOCK_K, triton.next_power_of_2(k_len)))
+        num_warps = 4 if block_k <= 512 else _NUM_WARPS
+        grid = (n_rows, triton.cdiv(k_len, block_k))
         launch_triton_kernel(
             _causal_softmax_bwd_kernel,
             grid,
@@ -635,9 +646,9 @@ def _softmax_bwd_tile(
                 ("HAS_D_SCORES", d_scores is not None),
                 ("SCALE_IS_ONE", scale == 1.0),
                 ("ALIGNED_K", k_len % 8 == 0),
-                ("BLOCK_K", _BWD_BLOCK_K),
+                ("BLOCK_K", block_k),
             ),
-            num_warps=_NUM_WARPS,
+            num_warps=num_warps,
         )
         return probs, d_scores
 

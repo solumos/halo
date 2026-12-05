@@ -9,6 +9,7 @@ from collections import defaultdict
 from collections.abc import Iterable, Sequence
 from typing import Any, NamedTuple
 
+import numpy as np
 import torch
 import triton
 import triton.language as tl
@@ -21,6 +22,7 @@ from halo.optimizers.stochastic_rounding import (
     SR_BLOCK_SIZE,
     require_param_names,
     sr_first_seed,
+    sr_first_seeds_u64,
     sr_param_index,
     sr_round_to_bf16,
     sr_seed_pair,
@@ -335,6 +337,7 @@ class _SteadyChunk(NamedTuple):
     states: tuple[dict[str, Any], ...]
     cached: tuple[_CachedParam, ...]
     param_indices: tuple[int, ...]
+    param_indices_u64: np.ndarray
     hparam_runs: tuple[tuple[dict[str, Any], int, int], ...]
     device: torch.device
     g_device: torch.device
@@ -621,11 +624,13 @@ def _build_steady_chunk(
         ("BLOCKS_PER_PROGRAM", _BLOCKS_PER_PROGRAM),
         ("BLOCK_SIZE", SR_BLOCK_SIZE),
     )
+    param_indices = tuple(m[1].param_index for m in metas)
     return _SteadyChunk(
         params=tuple(u.param for u in updates),
         states=tuple(m[0] for m in metas),
         cached=tuple(m[1] for m in metas),
-        param_indices=tuple(m[1].param_index for m in metas),
+        param_indices=param_indices,
+        param_indices_u64=np.array(param_indices, dtype=np.uint64),
         hparam_runs=tuple(runs),
         device=p0.device,
         g_device=g0.device,
@@ -665,7 +670,7 @@ def _fill_steady_tables(
             if step_seed is None:
                 step_seed = sr_step_seed(_SR_KEY, step0)
                 step_seeds[step0] = step_seed
-            idx_np[2, :] = [sr_first_seed(step_seed, pi) for pi in chunk.param_indices]
+            idx_np[2, :] = sr_first_seeds_u64(step_seed, chunk.param_indices_u64)
         else:
             seeds = []
             for st, pi in zip(states, chunk.param_indices, strict=True):
@@ -979,7 +984,7 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                     if not cached.numel:
                         empty_grad.append((p, state, cached))
                         continue
-                    g_local = to_local(grad) if cached.is_dtensor else grad
+                    g_local = getattr(grad, "_local_tensor", grad) if cached.is_dtensor else grad
                     g_ptr = g_local.data_ptr()
                     divisible = (
                         cached.numel_div,
@@ -1148,7 +1153,7 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                     or cached.easq_local.data_ptr() != cached.easq_ptr
                 ):
                     return False
-                g_local = to_local(grad) if cached.is_dtensor else grad
+                g_local = getattr(grad, "_local_tensor", grad) if cached.is_dtensor else grad
                 if (
                     g_local.device != g_device
                     or g_local.dtype != g_dtype

@@ -8,10 +8,11 @@ import torch
 from transformers import Gemma4ForCausalLM, Gemma4TextConfig
 from transformers.models.gemma4 import modeling_gemma4
 
-from halo.kernels.gemma4_norms import supports_triple_rmsnorm, triple_rmsnorm
+from halo.kernels.gemma4_norms import fused_residual_add_scale, supports_triple_rmsnorm, triple_rmsnorm
 from halo.models.families.gemma4 import (
     UPSTREAM_ATTENTION_FORWARD,
     UPSTREAM_DECODER_LAYER_FORWARD,
+    _FusedStackedLinear,
     apply_gemma4_patches,
 )
 
@@ -41,6 +42,43 @@ def test_triple_rmsnorm_cpu_fallback_matches_three_native_norms():
     torch.testing.assert_close(x.grad, x_ref.grad, rtol=1e-3, atol=1e-3)
     torch.testing.assert_close(w1.grad, w1_ref.grad, rtol=1e-3, atol=1e-3)
     torch.testing.assert_close(w2.grad, w2_ref.grad, rtol=1e-3, atol=1e-3)
+
+
+def test_triple_rmsnorm_router_scale_and_residual_add_scale_and_stacked_linear():
+    torch.manual_seed(1)
+    x = torch.randn(2, 7, 64, dtype=torch.bfloat16, requires_grad=True)
+    w1 = torch.randn(64, dtype=torch.bfloat16, requires_grad=True)
+    w2 = torch.randn(64, dtype=torch.bfloat16, requires_grad=True)
+    r_scale = torch.randn(64, dtype=torch.bfloat16, requires_grad=True)
+    r_root = torch.tensor([64**-0.5], dtype=torch.bfloat16)
+    y1, y2, y3 = triple_rmsnorm(x, w1, w2, 1e-6, router_scale=r_scale, router_root_size=r_root)
+    r3_ref = torch.nn.functional.rms_norm(x.detach(), (64,), None, 1e-6) * r_scale.detach() * r_root
+    assert torch.equal(y3, r3_ref)
+    assert y1.shape == y2.shape == x.shape
+
+    res = torch.randn(2, 7, 64, dtype=torch.bfloat16, requires_grad=True)
+    hid = torch.randn(2, 7, 64, dtype=torch.bfloat16, requires_grad=True)
+    scale = torch.tensor([0.75], dtype=torch.bfloat16)
+    out = fused_residual_add_scale(res, hid, scale)
+    ref_out = (res.detach() + hid.detach()) * scale
+    assert torch.equal(out, ref_out)
+
+    x_s = torch.randn(3, 5, 32, dtype=torch.bfloat16, requires_grad=True)
+    wa = torch.randn(16, 32, dtype=torch.bfloat16, requires_grad=True)
+    wb = torch.randn(24, 32, dtype=torch.bfloat16, requires_grad=True)
+    out_s = _FusedStackedLinear.apply(x_s, wa, wb)
+    g = torch.randn_like(out_s)
+    out_s.backward(g)
+
+    x_r = x_s.detach().clone().requires_grad_(True)
+    wa_r = wa.detach().clone().requires_grad_(True)
+    wb_r = wb.detach().clone().requires_grad_(True)
+    ref_s = torch.cat((torch.nn.functional.linear(x_r, wa_r), torch.nn.functional.linear(x_r, wb_r)), dim=-1)
+    ref_s.backward(g)
+    torch.testing.assert_close(out_s, ref_s, rtol=1e-2, atol=1e-2)
+    torch.testing.assert_close(x_s.grad, x_r.grad, rtol=1e-2, atol=1e-2)
+    torch.testing.assert_close(wa.grad, wa_r.grad, rtol=1e-2, atol=1e-2)
+    torch.testing.assert_close(wb.grad, wb_r.grad, rtol=1e-2, atol=1e-2)
 
 
 def test_supports_triple_rmsnorm_rejects_cpu_and_kill_switch(monkeypatch):

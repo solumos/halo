@@ -153,11 +153,6 @@ def uses_gemma4_fused_gate_up() -> bool:
     return env_flag("HALO_GEMMA4_FUSED_GATE_UP", True)
 
 
-def uses_gemma4_mlp_overlap() -> bool:
-    """Whether Gemma 4 decoder layers overlap the sibling dense MLP branch with EP MoE on a side CUDA stream."""
-    return env_flag("HALO_GEMMA4_MLP_OVERLAP", False)
-
-
 def watchdog_bounded_seconds() -> float:
     """Longest a rank may block in one rollout call, since every peer waits at the next collective."""
     return nccl_timeout().total_seconds() * WATCHDOG_WARN_FRACTION

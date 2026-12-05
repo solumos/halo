@@ -7,6 +7,7 @@ import math
 import re
 import types
 
+import numpy as np
 import pytest
 import torch
 import torch.nn as nn
@@ -38,7 +39,14 @@ from halo.optimizers.adamw_bf16 import (
     _tensors_per_launch,
     adamw_bf16_optimizer_from_args,
 )
-from halo.optimizers.stochastic_rounding import SR_BLOCK_SIZE, sr_param_index, sr_seed_pair
+from halo.optimizers.stochastic_rounding import (
+    SR_BLOCK_SIZE,
+    sr_first_seed,
+    sr_first_seeds_u64,
+    sr_param_index,
+    sr_seed_pair,
+    sr_step_seed,
+)
 from tests.common.adamw_bf16_reference import _per_parameter_kernel
 from tests.common.repo import probe_findings
 
@@ -747,6 +755,16 @@ def test_step_plan_matches_cold_path_tables_and_invalidates_on_changes(monkeypat
     extra = _CudaParameter(torch.zeros(32, dtype=torch.bfloat16))
     opt_steady.add_param_group({"params": [extra], "param_names": ["extra"], "weight_decay": 0.0})
     assert opt_steady._step_plan is None
+
+
+def test_vectorized_sr_first_seeds_u64_matches_scalar_across_msb_set_indices():
+    indices = [0, 1, (1 << 63) - 1, 1 << 63, (1 << 64) - 1, *(sr_param_index(f"layer.{i}.w") for i in range(64))]
+    idx_u64 = np.array(indices, dtype=np.uint64)
+    for step in (1, 2, 137, 100000):
+        step_seed = sr_step_seed(_SR_KEY, step)
+        got = sr_first_seeds_u64(step_seed, idx_u64).tolist()
+        want = [sr_first_seed(step_seed, i) for i in indices]
+        assert got == want, step
 
 
 if __name__ == "__main__":

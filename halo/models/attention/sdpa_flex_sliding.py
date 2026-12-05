@@ -72,8 +72,11 @@ _DOC_IDS_ATTR = "_flex_sliding_doc_ids"
 _PURE_SLIDING_WINDOW_ATTR = "_flex_sliding_pure_window"
 # Minimum sequence length where tiled GQA causal attention beats the un-tiled matmul path on wide-head global layers.
 _TILED_WIDE_MIN_SEQ = 512
-# Past 2k tokens, lower-triangular tiled GQA runs half the matmul FLOPs and beats full-square matmul in speed and VRAM.
+# Past 2k tokens (or batched 1k rows with >=2k total tokens, e.g. 1024x8), lower-triangular tiled GQA cuts saved
+# attention probs VRAM (3.8 GiB at 1024x8) and non-GEMM softmax/mask HBM traffic vs full-square matmul.
 _TILED_PREFER_OVER_MATMUL_SEQ = 2048
+_TILED_PREFER_OVER_MATMUL_BATCHED_SEQ = 1024
+_TILED_PREFER_OVER_MATMUL_MIN_TOKENS = 2048
 # Minimum B*S on Hopper where FA3's WGMMA throughput overcomes its launch overhead over PyTorch flash SDPA.
 _FA3_UNWINDOWED_MIN_TOKENS = 2048
 # Bounded LRU size for analytic O(S) sliding-window ``BlockMask`` entries keyed on ``(seq, window, device)``.
@@ -921,7 +924,13 @@ def flex_sliding_attention(
         mem_efficient_only
         and attention_mask is None
         and causal
-        and query.shape[-2] >= _TILED_PREFER_OVER_MATMUL_SEQ
+        and (
+            query.shape[-2] >= _TILED_PREFER_OVER_MATMUL_SEQ
+            or (
+                query.shape[-2] >= _TILED_PREFER_OVER_MATMUL_BATCHED_SEQ
+                and query.shape[0] * query.shape[-2] >= _TILED_PREFER_OVER_MATMUL_MIN_TOKENS
+            )
+        )
         and _tiled_wide_serves(query, key)
     ):
         return tiled_gqa_causal_attention(query, key, value, scale), None

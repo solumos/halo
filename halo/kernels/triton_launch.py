@@ -20,6 +20,11 @@ _ALIGN_MASK = 15
 
 _get_current_raw_stream = getattr(torch._C, "_cuda_getCurrentRawStream", None)
 _triton_knobs_runtime = getattr(getattr(triton, "knobs", None), "runtime", None)
+_launch_enter_hook = getattr(_triton_knobs_runtime, "launch_enter_hook", None)
+_launch_exit_hook = getattr(_triton_knobs_runtime, "launch_exit_hook", None)
+_enter_is_empty = getattr(_launch_enter_hook, "is_empty", None)
+_exit_is_empty = getattr(_launch_exit_hook, "is_empty", None)
+_TENSOR_TYPE = torch.Tensor
 
 
 class _KernelMeta(NamedTuple):
@@ -86,11 +91,13 @@ def _hook_active(hook: Any) -> bool:
 
 
 def _hooks_or_debug_active(kernel: JITFunction) -> bool:
-    if getattr(kernel, "pre_run_hooks", None):
+    if kernel.pre_run_hooks:
         return True
     rt = _triton_knobs_runtime
     if rt is None:
         return False
+    if _enter_is_empty is not None and _exit_is_empty is not None:
+        return (not _enter_is_empty()) or (not _exit_is_empty()) or bool(rt.debug)
     return bool(
         _hook_active(getattr(rt, "launch_enter_hook", None))
         or _hook_active(getattr(rt, "launch_exit_hook", None))
@@ -111,26 +118,37 @@ def _build_cache_key(
 ) -> tuple[Any, ...]:
     skip_val = meta.skip_val_spec
     skip_align = meta.skip_align_spec
+    tensor_cls = _TENSOR_TYPE
+    align_mask = _ALIGN_MASK
     specs: list[Any] = [id(kernel), device_idx]
+    append = specs.append
     for i, arg in enumerate(args):
-        if arg is None:
-            specs.append(None)
-        elif isinstance(arg, torch.Tensor):
+        arg_type = type(arg)
+        if arg_type is tensor_cls:
             if skip_align[i]:
-                specs.append(arg.dtype)
+                append(arg.dtype)
             else:
-                specs.append((arg.dtype, (arg.data_ptr() & _ALIGN_MASK) == 0))
-        elif isinstance(arg, bool):
-            specs.append(bool if skip_val[i] else (bool, arg))
-        elif isinstance(arg, int):
+                append((arg.dtype, (arg.data_ptr() & align_mask) == 0))
+        elif arg_type is int:
             if skip_val[i]:
-                specs.append(int)
+                append(int)
             else:
-                specs.append((int, arg == 1, (arg & _ALIGN_MASK) == 0))
+                append((int, arg == 1, (arg & align_mask) == 0))
+        elif arg is None:
+            append(None)
+        elif arg_type is float:
+            append(float)
+        elif arg_type is bool:
+            append(bool if skip_val[i] else (bool, arg))
+        elif isinstance(arg, tensor_cls):
+            if skip_align[i]:
+                append(arg.dtype)
+            else:
+                append((arg.dtype, (arg.data_ptr() & align_mask) == 0))
         else:
-            specs.append(type(arg))
-    specs.append(constexprs)
-    specs.append((num_warps, num_stages, maxnreg, num_ctas))
+            append(arg_type)
+    append(constexprs)
+    append((num_warps, num_stages, maxnreg, num_ctas))
     return tuple(specs)
 
 
@@ -193,10 +211,15 @@ def launch_triton_kernel(
         return _fallback_launch(kernel, grid, args, constexprs, num_warps, num_stages, maxnreg, num_ctas)
 
     device_idx: int | None = None
-    for arg in args:
-        if isinstance(arg, torch.Tensor) and arg.is_cuda:
-            device_idx = arg.device.index
-            break
+    if args:
+        arg0 = args[0]
+        if (type(arg0) is _TENSOR_TYPE or isinstance(arg0, _TENSOR_TYPE)) and arg0.is_cuda:
+            device_idx = arg0.device.index
+        else:
+            for arg in args[1:]:
+                if isinstance(arg, _TENSOR_TYPE) and arg.is_cuda:
+                    device_idx = arg.device.index
+                    break
     if device_idx is None:
         _direct_launch_stats["fallbacks"] += 1
         return _fallback_launch(kernel, grid, args, constexprs, num_warps, num_stages, maxnreg, num_ctas)

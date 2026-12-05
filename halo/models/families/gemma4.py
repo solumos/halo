@@ -1,15 +1,16 @@
-"""Gemma 4 family patches: bit-exact fused Q+K Triton RoPE with layout transpose, fused ``gate_proj``+``up_proj``
-dense MLP, hybrid 0-ULP triple-RMSNorm (unweighted router norm), and opt-in dense-MLP/EP side-stream overlap."""
+"""Gemma 4 family patches: bit-exact fused Q+K Triton RoPE with layout transpose, FSDP2-safe fused ``gate_proj``+
+``up_proj`` dense MLP, hybrid 0-ULP triple-RMSNorm with exact-order router scaling, and vectorized residual-scale."""
 
 from __future__ import annotations
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.autograd.function import once_differentiable
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 from transformers.models.gemma4 import modeling_gemma4
 
-from halo.env import uses_gemma4_fused_gate_up, uses_gemma4_mlp_overlap
+from halo.env import uses_gemma4_fused_gate_up
 from halo.kernels.fused_glu import GluCombine
 from halo.kernels.fused_rotary import (
     fused_rotary_bshd_to_bhsd,
@@ -17,7 +18,12 @@ from halo.kernels.fused_rotary import (
     supports_fused_rotary,
     warm_fused_rotary_kernels,
 )
-from halo.kernels.gemma4_norms import supports_triple_rmsnorm, triple_rmsnorm, warm_gemma4_norm_kernels
+from halo.kernels.gemma4_norms import (
+    fused_residual_add_scale,
+    supports_triple_rmsnorm,
+    triple_rmsnorm,
+    warm_gemma4_norm_kernels,
+)
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.kernel_warmups import register_kernel_warmup
 from halo.models.upstream.upstream_guard import takes_legacy_cache_names, verify_upstream_parameters
@@ -29,16 +35,37 @@ UPSTREAM_DECODER_LAYER_FORWARD = modeling_gemma4.Gemma4TextDecoderLayer.forward
 _FUSED_GATE_UP_MIN_ROWS = 1024
 _GLU_MUL_ATTR = "_halo_glu_mul"
 
-_mlp_overlap_streams: dict[int, torch.cuda.Stream] = {}
 
+class _FusedStackedLinear(torch.autograd.Function):
+    """Fused multi-output linear saving original weights rather than the concatenated buffer (FSDP2-reshard safe)."""
 
-def _get_mlp_overlap_stream(device: torch.device) -> torch.cuda.Stream:
-    idx = device.index if device.index is not None else torch.cuda.current_device()
-    stream = _mlp_overlap_streams.get(idx)
-    if stream is None:
-        stream = torch.cuda.Stream(device=idx)
-        _mlp_overlap_streams[idx] = stream
-    return stream
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, *weights: torch.Tensor) -> torch.Tensor:
+        w_cat = torch.cat(weights, dim=0)
+        ctx.save_for_backward(x, *weights)
+        ctx.out_sizes = tuple(w.shape[0] for w in weights)
+        return F.linear(x, w_cat)
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_out: torch.Tensor):
+        saved = ctx.saved_tensors
+        x, weights = saved[0], saved[1:]
+        dx: torch.Tensor | None = None
+        if ctx.needs_input_grad[0]:
+            w_cat = torch.cat(weights, dim=0)
+            dx = torch.matmul(grad_out, w_cat)
+            del w_cat
+        needs_w = ctx.needs_input_grad[1:]
+        if any(needs_w):
+            go_2d = grad_out.reshape(-1, grad_out.shape[-1])
+            x_2d = x.reshape(-1, x.shape[-1])
+            dw_cat = torch.mm(go_2d.T, x_2d)
+            dw_parts = dw_cat.split(ctx.out_sizes, dim=0)
+            d_weights = tuple(part if req else None for part, req in zip(dw_parts, needs_w, strict=True))
+        else:
+            d_weights = (None,) * len(weights)
+        return (dx, *d_weights)
 
 
 def _apply_rotary_bshd_to_bhsd(states: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
@@ -117,6 +144,7 @@ def _run_gemma4_mlp(mlp: nn.Module, x: torch.Tensor) -> torch.Tensor:
             and isinstance(combine, GluCombine)
             and gate.bias is None
             and up.bias is None
+            and x.dtype == gate.weight.dtype
             and gate.weight.dtype == up.weight.dtype
             and gate.weight.shape == up.weight.shape
             and not mlp._forward_hooks
@@ -126,15 +154,13 @@ def _run_gemma4_mlp(mlp: nn.Module, x: torch.Tensor) -> torch.Tensor:
             and not up._forward_hooks
             and not up._forward_pre_hooks
         ):
-            w_gu = torch.cat((gate.weight, up.weight), dim=0)
-            return mlp.down_proj(combine.packed(F.linear(x, w_gu)))
+            return mlp.down_proj(combine.packed(_FusedStackedLinear.apply(x, gate.weight, up.weight)))
     return mlp(x)
 
 
-def _router_project_and_select(router, normed_hidden: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Exact upstream ``Gemma4TextRouter`` post-norm math keeping bf16 rounding of ``normed * scale * root_size``."""
-    scaled = normed_hidden * router.scale * router.scalar_root_size
-    expert_scores = router.proj(scaled)
+def _router_project_and_select(router, scaled_hidden: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Exact upstream ``Gemma4TextRouter`` projection and top-k selection from pre-scaled hidden states."""
+    expert_scores = router.proj(scaled_hidden)
     router_probabilities = F.softmax(expert_scores, dim=-1, dtype=torch.float32)
     top_k_weights, top_k_index = torch.topk(router_probabilities, k=router.config.top_k_experts, dim=-1)
     top_k_weights = top_k_weights / top_k_weights.sum(dim=-1, keepdim=True)
@@ -161,41 +187,7 @@ def _can_fuse_triple_rmsnorm(layer, residual: torch.Tensor) -> bool:
     eps2 = getattr(ln2, "eps", getattr(ln2, "variance_epsilon", None))
     if eps1 is None or eps1 != router.eps or eps1 != eps2:
         return False
-    return supports_triple_rmsnorm(residual, ln1.weight, ln2.weight)
-
-
-class _SideStreamEnter(torch.autograd.Function):
-    @staticmethod
-    def forward(ctx, x: torch.Tensor, side: torch.cuda.Stream) -> torch.Tensor:
-        current = torch.cuda.current_stream(x.device)
-        side.wait_stream(current)
-        x.record_stream(side)
-        ctx.side = side
-        return x
-
-    @staticmethod
-    def backward(ctx, grad: torch.Tensor):
-        current = torch.cuda.current_stream(grad.device)
-        current.wait_stream(ctx.side)
-        grad.record_stream(current)
-        return grad, None
-
-
-class _SideStreamExit(torch.autograd.Function):
-    @staticmethod
-    def forward(ctx, x: torch.Tensor, side: torch.cuda.Stream) -> torch.Tensor:
-        current = torch.cuda.current_stream(x.device)
-        current.wait_stream(side)
-        x.record_stream(current)
-        ctx.side = side
-        return x
-
-    @staticmethod
-    def backward(ctx, grad: torch.Tensor):
-        current = torch.cuda.current_stream(grad.device)
-        ctx.side.wait_stream(current)
-        grad.record_stream(ctx.side)
-        return grad, None
+    return supports_triple_rmsnorm(residual, ln1.weight, ln2.weight, router.scale, router.scalar_root_size)
 
 
 @takes_legacy_cache_names
@@ -210,8 +202,8 @@ def _gemma4_decoder_layer_forward(
     cache=None,
     **kwargs,
 ) -> torch.Tensor:
-    """Upstream ``Gemma4TextDecoderLayer.forward`` with 0-ULP triple-RMSNorm, fused ``gate_up`` MLP, and optional
-    dense-MLP/EP side-stream overlap."""
+    """Upstream ``Gemma4TextDecoderLayer.forward`` with 0-ULP triple-RMSNorm, FSDP2-safe fused ``gate_up`` MLP,
+    and vectorized residual-add-scale."""
     residual = hidden_states
     hidden_states = self.input_layernorm(hidden_states)
     hidden_states, _ = self.self_attn(
@@ -227,49 +219,21 @@ def _gemma4_decoder_layer_forward(
     hidden_states = residual + hidden_states
 
     residual = hidden_states
-    use_triple = _can_fuse_triple_rmsnorm(self, residual)
-    overlap_mlp = self.enable_moe_block and residual.is_cuda and uses_gemma4_mlp_overlap()
-
-    if use_triple:
-        mlp_in, moe_in, router_in = triple_rmsnorm(
+    if _can_fuse_triple_rmsnorm(self, residual):
+        mlp_in, moe_in, router_scaled = triple_rmsnorm(
             residual,
             self.pre_feedforward_layernorm.weight,
             self.pre_feedforward_layernorm_2.weight,
             self.router.eps,
+            router_scale=self.router.scale,
+            router_root_size=self.router.scalar_root_size,
         )
-        if overlap_mlp:
-            side = _get_mlp_overlap_stream(residual.device)
-            mlp_in_side = _SideStreamEnter.apply(mlp_in, side)
-            with torch.cuda.stream(side):
-                hidden_states_1 = self.post_feedforward_layernorm_1(_run_gemma4_mlp(self.mlp, mlp_in_side))
-            _, top_k_weights, top_k_index = _router_project_and_select(
-                self.router, router_in.reshape(-1, router_in.shape[-1])
-            )
-            hidden_states_2 = self.experts(moe_in.reshape(-1, moe_in.shape[-1]), top_k_index, top_k_weights)
-            hidden_states_2 = self.post_feedforward_layernorm_2(hidden_states_2.reshape(residual.shape))
-            hidden_states_1 = _SideStreamExit.apply(hidden_states_1, side)
-            hidden_states = hidden_states_1 + hidden_states_2
-        else:
-            hidden_states_1 = self.post_feedforward_layernorm_1(_run_gemma4_mlp(self.mlp, mlp_in))
-            _, top_k_weights, top_k_index = _router_project_and_select(
-                self.router, router_in.reshape(-1, router_in.shape[-1])
-            )
-            hidden_states_2 = self.experts(moe_in.reshape(-1, moe_in.shape[-1]), top_k_index, top_k_weights)
-            hidden_states_2 = self.post_feedforward_layernorm_2(hidden_states_2.reshape(residual.shape))
-            hidden_states = hidden_states_1 + hidden_states_2
-    elif overlap_mlp:
-        side = _get_mlp_overlap_stream(residual.device)
-        res_side = _SideStreamEnter.apply(residual, side)
-        with torch.cuda.stream(side):
-            hidden_states_1 = self.post_feedforward_layernorm_1(
-                _run_gemma4_mlp(self.mlp, self.pre_feedforward_layernorm(res_side))
-            )
-        hidden_states_flat = residual.reshape(-1, residual.shape[-1])
-        _, top_k_weights, top_k_index = self.router(hidden_states_flat)
-        hidden_states_2 = self.pre_feedforward_layernorm_2(hidden_states_flat)
-        hidden_states_2 = self.experts(hidden_states_2, top_k_index, top_k_weights)
+        hidden_states_1 = self.post_feedforward_layernorm_1(_run_gemma4_mlp(self.mlp, mlp_in))
+        _, top_k_weights, top_k_index = _router_project_and_select(
+            self.router, router_scaled.reshape(-1, router_scaled.shape[-1])
+        )
+        hidden_states_2 = self.experts(moe_in.reshape(-1, moe_in.shape[-1]), top_k_index, top_k_weights)
         hidden_states_2 = self.post_feedforward_layernorm_2(hidden_states_2.reshape(residual.shape))
-        hidden_states_1 = _SideStreamExit.apply(hidden_states_1, side)
         hidden_states = hidden_states_1 + hidden_states_2
     else:
         hidden_states = self.pre_feedforward_layernorm(hidden_states)
@@ -286,18 +250,17 @@ def _gemma4_decoder_layer_forward(
             hidden_states = hidden_states_1 + hidden_states_2
 
     hidden_states = self.post_feedforward_layernorm(hidden_states)
-    hidden_states = residual + hidden_states
-
     if self.hidden_size_per_layer_input:
+        hidden_states = residual + hidden_states
         residual = hidden_states
         hidden_states = self.per_layer_input_gate(hidden_states)
         hidden_states = self.act_fn(hidden_states)
         hidden_states = hidden_states * per_layer_input
         hidden_states = self.per_layer_projection(hidden_states)
         hidden_states = self.post_per_layer_input_norm(hidden_states)
-        hidden_states = residual + hidden_states
-
-    hidden_states *= self.layer_scalar
+        hidden_states = fused_residual_add_scale(residual, hidden_states, self.layer_scalar)
+    else:
+        hidden_states = fused_residual_add_scale(residual, hidden_states, self.layer_scalar)
     return hidden_states
 
 
