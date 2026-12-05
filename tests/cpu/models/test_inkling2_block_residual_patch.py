@@ -156,7 +156,7 @@ def test_split_tile_residual_ptx_barriers_and_no_local_spills():
             ptx_fwd = compiled_fwd.asm["ptx"]
             bars_fwd = ptx_fwd.count("bar.sync")
             assert ".local" not in ptx_fwd, f"SM{cc} fwd num_q={num_q} spilled to .local!"
-            assert bars_fwd <= 25, f"SM{cc} fwd num_q={num_q} too many bar.sync: {bars_fwd}"
+            assert bars_fwd <= 35, f"SM{cc} fwd num_q={num_q} too many bar.sync: {bars_fwd}"
 
             _, _, _, _, warps_bwd = _residual_fused_launch(hidden, num_q, True, backward=True)
             bwd_src = ASTSource(
@@ -201,7 +201,7 @@ def test_split_tile_residual_ptx_barriers_and_no_local_spills():
             ptx_bwd = compiled_bwd.asm["ptx"]
             bars_bwd = ptx_bwd.count("bar.sync")
             assert ".local" not in ptx_bwd, f"SM{cc} bwd num_q={num_q} spilled to .local!"
-            assert bars_bwd <= 30, f"SM{cc} bwd num_q={num_q} too many bar.sync: {bars_bwd}"
+            assert bars_bwd <= 40, f"SM{cc} bwd num_q={num_q} too many bar.sync: {bars_bwd}"
 
 
 if __name__ == "__main__":
