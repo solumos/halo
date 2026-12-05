@@ -13,10 +13,11 @@ GROUPED_MM_STRIDE_ALIGNMENT_BYTES = 16
 # torch's bf16 grouped GEMM (GroupMM.cu, SM 9.x and 10.x) takes a small CUTLASS tile where the rows per group (for the
 # weight gradient, the weight's input width) or the output width is at most this, else a large one: two per layout.
 GROUPED_MM_SMALL_TILE_DIM = 128
-# Contiguous per-expert ``torch.mm`` beats CUTLASS grouped GEMM for large tokens with few local experts (e.g. EP4/EP8
-# with <= 8 local experts and >= 32k tokens), where cuBLASLt's heuristic picks faster tiles without extra launch overhead.
+# Contiguous per-expert ``torch.mm`` beats CUTLASS grouped GEMM when few local experts each receive large slices
+# (e.g. EP8 E=4 at >=16k sorted rows, EP4 E=8 at >=32k sorted rows), where cuBLASLt picks faster tiles.
 _SLICE_MM_MAX_EXPERTS = 8
-_SLICE_MM_MIN_ROWS = 32768
+_SLICE_MM_MIN_ROWS = 16384
+_SLICE_MM_MIN_ROWS_PER_EXPERT = 4096
 
 
 def _materialize_broadcast_grad(grad_output: torch.Tensor) -> torch.Tensor:
@@ -129,16 +130,21 @@ class _GroupedMMFunction(Function):
 
 
 def _can_use_slice_mm(mat_a: torch.Tensor, mat_b: torch.Tensor, recv_counts: tuple[int, ...] | None) -> bool:
+    if (
+        recv_counts is None
+        or not uses_ep_slice_mm()
+        or not mat_a.is_cuda
+        or mat_a.ndim != 2
+        or mat_b.ndim != 3
+        or mat_a.dtype != mat_b.dtype
+    ):
+        return False
+    n_experts = len(recv_counts)
+    min_rows = max(_SLICE_MM_MIN_ROWS, _SLICE_MM_MIN_ROWS_PER_EXPERT * n_experts)
     return (
-        recv_counts is not None
-        and uses_ep_slice_mm()
-        and mat_a.is_cuda
-        and mat_a.ndim == 2
-        and mat_b.ndim == 3
-        and mat_a.dtype == mat_b.dtype
-        and len(recv_counts) == mat_b.shape[0]
-        and len(recv_counts) <= _SLICE_MM_MAX_EXPERTS
-        and mat_a.shape[0] >= _SLICE_MM_MIN_ROWS
+        n_experts == mat_b.shape[0]
+        and n_experts <= _SLICE_MM_MAX_EXPERTS
+        and mat_a.shape[0] >= min_rows
         and sum(recv_counts) == mat_a.shape[0]
     )
 
