@@ -12,6 +12,7 @@ from accelerate import init_empty_weights
 from transformers import PreTrainedModel
 from transformers.dynamic_module_utils import get_class_from_dynamic_module
 
+from halo.model_loading.buffer_repair import repair_meta_nonpersistent_buffers
 from halo.model_loading.dtype import resolve_load_dtype
 from halo.model_loading.model_preparation import find_generation_config
 from halo.models.introspection.param_roles import fp32_pin_matches
@@ -130,8 +131,8 @@ def config_only_parameter_bytes(
 def _materialize_nonpersistent_buffers_from_config_twin(
     model: nn.Module, model_class, config, dtype, trust_remote_code: bool, **model_kwargs
 ) -> None:
-    """Graft the non-persistent buffers ``device_map="meta"`` strands from a config-only twin, whose buffers are real;
-    one the twin cannot supply is named by the trainer's meta-buffer gate."""
+    """Materialize non-persistent meta buffers locally first, building a config-only twin only if any remain stranded."""
+    repaired_locally = repair_meta_nonpersistent_buffers(model, device="cpu")
     stranded = [
         (module_name, attr)
         for module_name, module in model.named_modules()
@@ -139,6 +140,11 @@ def _materialize_nonpersistent_buffers_from_config_twin(
         if buf is not None and buf.is_meta and attr in module._non_persistent_buffers_set
     ]
     if not stranded:
+        if repaired_locally:
+            logger.info(
+                f"Materialized {repaired_locally} non-persistent buffer(s) locally on {type(model).__name__} "
+                f"(skipped full config twin)"
+            )
         return
     twin = _instantiate_from_config_on_meta(model_class, config, dtype, trust_remote_code, **model_kwargs)
     grafted = 0

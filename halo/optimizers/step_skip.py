@@ -48,7 +48,7 @@ class DeviceStepSkipMixin:
             else:
                 self.state[p] = before
 
-    def _take_step_skip(self, param_groups: list[dict]) -> Tensor | None:
+    def _take_step_skip(self, param_groups: list[dict], *, step_only_verified: bool = False) -> Tensor | None:
         """A flagged step first records the state of ``param_groups``' parameters for :meth:`settle_step`."""
         flag, self._armed_skip = self._armed_skip, None
         if flag is None:
@@ -56,7 +56,7 @@ class DeviceStepSkipMixin:
             self._step_only_groups = None
             return None
         state = self.state
-        if all(
+        if step_only_verified or all(
             (st := state.get(p)) is not None and len(st) > 1 and "step" in st
             for group in param_groups
             for p in group["params"]

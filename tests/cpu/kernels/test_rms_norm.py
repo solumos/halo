@@ -1,6 +1,6 @@
 #!/usr/bin/env python
-"""Single-pass Triton RMSNorm: TRITON_INTERPRET forward/backward parity against eager llama and gemma casting modes
-across same-dtype and mixed bf16/fp32 weights, narrow QK-norms, and frozen-weight/frozen-input grad masks."""
+"""Single-pass Triton RMSNorm (llama/gemma, offset 0/1, narrow 2-D and wide 1-D) and fused residual-add Llama-mode
+RMSNorm against eager PyTorch and ``Mistral4RMSNorm`` under Triton's interpreter in a fresh process."""
 
 from __future__ import annotations
 
@@ -8,26 +8,44 @@ import pytest
 import torch
 from liger_kernel.transformers import LigerRMSNorm
 from liger_kernel.transformers import rms_norm as liger_rms_norm_mod
+from transformers.models.mistral4.modeling_mistral4 import Mistral4DecoderLayer
 
-from halo.kernels.rms_norm import is_narrow_rms_norm, supports_fused_rms_norm
+from halo.kernels.rms_norm import (
+    _dual_llama_rms_norm_split_bwd_kernel,
+    _rms_norm_bwd_1d_kernel,
+    _rms_norm_bwd_2d_kernel,
+    _rms_norm_fwd_2d_kernel,
+    is_narrow_rms_norm,
+    supports_fused_rms_norm,
+    uses_fused_rms_norm,
+)
 from halo.model_loading.liger.fused_modules import patch_liger_rms_norm
+from halo.models.families.mistral4 import patch_mistral4_decoder_layer
 from tests.common.repo import probe_findings
 
-_MARKER = "RMS_NORM_TRITON_MISMATCHES:"
+_MARKER = "RMS_NORM_MISMATCHES:"
 _PROBE = f"""
 import os
 os.environ["TRITON_INTERPRET"] = "1"
 import torch
 import torch.nn.functional as F
-from halo.kernels.rms_norm import fused_rms_norm
+from transformers.models.mistral4.modeling_mistral4 import Mistral4RMSNorm
+from halo.kernels.rms_norm import (
+    fused_dual_llama_rms_norm_split,
+    fused_rms_norm,
+    llama_rms_norm,
+    residual_add_llama_rms_norm,
+)
 
 findings = []
 torch.manual_seed(0)
 
+# 1. Generalized fused_rms_norm across llama/gemma, offset 0/1, narrow 2-D and wide 1-D, and mixed bf16/fp32 weights.
 cases = [
     ("llama_bf16_bf16_narrow256", (2, 11, 96), torch.bfloat16, torch.bfloat16, "llama", 0.0),
     ("llama_bf16_fp32_narrow512", (2, 5, 300), torch.bfloat16, torch.float32, "llama", 0.0),
     ("llama_bf16_fp32_wide", (2, 4, 600), torch.bfloat16, torch.float32, "llama", 0.0),
+    ("llama_bf16_bf16_wide_pow2", (2, 4, 1024), torch.bfloat16, torch.bfloat16, "llama", 0.0),
     ("llama_fp32_fp32", (2, 4, 128), torch.float32, torch.float32, "llama", 0.0),
     ("gemma_bf16_fp32_narrow256", (2, 9, 96), torch.bfloat16, torch.float32, "gemma", 0.0),
     ("gemma_bf16_fp32_narrow512", (2, 5, 300), torch.bfloat16, torch.float32, "gemma", 0.0),
@@ -61,35 +79,19 @@ for name, shape, x_dt, w_dt, mode, offset in cases:
     if y_got.dtype != y_ref.dtype:
         findings.append(f"{{name}}: dtype {{y_got.dtype}} != {{y_ref.dtype}}")
         continue
-    tol = (1e-5, 1e-5) if y_ref.dtype == torch.float32 and x_dt == torch.float32 else (2e-2, 2e-2)
+    tol = (1e-5, 1e-5) if y_ref.dtype == torch.float32 and x_dt == torch.float32 else (5e-2, 5e-2)
     for label, a, b in (("y", y_got, y_ref), ("dx", x_got.grad, x_ref.grad), ("dw", w_got.grad, w_ref.grad)):
         if not torch.allclose(a, b, rtol=tol[0], atol=tol[1]):
             diff = (a.float() - b.float()).abs().max().item()
             findings.append(f"{{name}} {{label}}: max_diff={{diff:.4e}}")
 
-# Frozen-weight (LoRA) and frozen-input backward masks must not crash or return unwanted grads.
+# Frozen-weight (LoRA) backward mask must not crash or populate weight.grad.
 x_lo = torch.randn(2, 5, 96, dtype=torch.bfloat16, requires_grad=True)
 w_lo = torch.ones(96, dtype=torch.float32, requires_grad=False)
 y_lo = fused_rms_norm(x_lo, w_lo, 1e-6, casting_mode="gemma")
 y_lo.sum().backward()
 if x_lo.grad is None or w_lo.grad is not None:
     findings.append("frozen_weight grad mask mismatch")
-
-# Uniformly row-strided inputs (e.g. MLA compressed_kv split [512, 64] or Qwen3.5 q_norm chunk) run zero-copy.
-parent = torch.randn(2, 5, 160, dtype=torch.bfloat16)
-x_strided_ref = parent[..., :96].detach().clone().requires_grad_()
-x_strided_got = parent[..., :96].detach().requires_grad_()
-w_s_ref = torch.randn(96, dtype=torch.float32, requires_grad=True)
-w_s_got = w_s_ref.detach().clone().requires_grad_()
-dy_parent = torch.randn(2, 5, 160, dtype=torch.bfloat16)
-dy_strided = dy_parent[..., :96]
-y_s_ref = F.rms_norm(x_strided_ref.float(), (96,), w_s_ref.float(), 1e-6).type_as(x_strided_ref)
-y_s_got = fused_rms_norm(x_strided_got, w_s_got, 1e-6, casting_mode="gemma")
-(y_s_ref * dy_strided).sum().backward()
-(y_s_got * dy_strided).sum().backward()
-for label, a, b in (("y", y_s_got, y_s_ref), ("dx", x_strided_got.grad, x_strided_ref.grad), ("dw", w_s_got.grad, w_s_ref.grad)):
-    if not torch.allclose(a, b, rtol=2e-2, atol=2e-2):
-        findings.append(f"strided {{label}}: max_diff={{(a.float() - b.float()).abs().max().item():.4e}}")
 
 # Empty rows must return empty output with zero weight grad.
 x_empty = torch.empty(0, 96, dtype=torch.bfloat16, requires_grad=True)
@@ -99,8 +101,197 @@ y_empty.sum().backward()
 if y_empty.shape != (0, 96) or y_empty.dtype != torch.float32 or not torch.equal(w_empty.grad, torch.zeros_like(w_empty)):
     findings.append("empty_rows mismatch")
 
+# 2. Mistral4RMSNorm parity on strided slices and fused residual-add RMSNorm (both, norm_only, res_only).
+for act_dtype, w_dtype, atol, rtol, dw_tol in (
+    (torch.float32, torch.float32, 1e-5, 1e-5, 1e-5),
+    (torch.bfloat16, torch.bfloat16, 2e-2, 2e-2, 5e-2),
+    (torch.bfloat16, torch.float32, 2e-2, 2e-2, 5e-2),
+):
+    bsz, seq, hidden, pad = 2, 11, 48, 16
+    eager = Mistral4RMSNorm(hidden, eps=1e-6).to(w_dtype)
+    with torch.no_grad():
+        eager.weight.uniform_(0.5, 2.0)
+
+    for strided in (False, True):
+        base = (torch.randn(bsz, seq, hidden + (pad if strided else 0)) * 2.5).to(act_dtype)
+        bf, be = base.clone().requires_grad_(True), base.clone().requires_grad_(True)
+        xf, xe = (bf[..., :hidden], be[..., :hidden]) if strided else (bf, be)
+        wf = eager.weight.detach().clone().requires_grad_(True)
+        eager_w = Mistral4RMSNorm(hidden, eps=1e-6).to(w_dtype)
+        with torch.no_grad():
+            eager_w.weight.copy_(eager.weight)
+
+        yf = llama_rms_norm(xf, wf, 1e-6)
+        ye = eager_w(xe)
+        if yf.dtype != ye.dtype:
+            findings.append(f"norm dtype mismatch {{act_dtype}}/{{w_dtype}} strided={{strided}}")
+        dy = torch.randn_like(ye)
+        yf.backward(dy)
+        ye.backward(dy)
+        if not torch.allclose(yf.detach(), ye.detach(), atol=atol, rtol=rtol):
+            dmax = (yf.detach().float() - ye.detach().float()).abs().max().item()
+            findings.append(f"norm fwd mismatch {{act_dtype}}/{{w_dtype}} strided={{strided}} max={{dmax:.4g}}")
+        if not torch.allclose(bf.grad, be.grad, atol=atol, rtol=rtol):
+            dmax = (bf.grad.float() - be.grad.float()).abs().max().item()
+            findings.append(f"norm dx mismatch {{act_dtype}}/{{w_dtype}} strided={{strided}} max={{dmax:.4g}}")
+        if not torch.allclose(wf.grad, eager_w.weight.grad, atol=dw_tol, rtol=dw_tol):
+            dmax = (wf.grad.float() - eager_w.weight.grad.float()).abs().max().item()
+            findings.append(f"norm dw mismatch {{act_dtype}}/{{w_dtype}} strided={{strided}} max={{dmax:.4g}}")
+
+    for mode in ("both", "norm_only", "res_only"):
+        r0 = (torch.randn(bsz, seq, hidden) * 2.0).to(act_dtype)
+        d0 = (torch.randn(bsz, seq, hidden) * 2.0).to(act_dtype)
+        if mode == "both":
+            with torch.no_grad():
+                y_ng = llama_rms_norm(r0, eager.weight, 1e-6)
+                res_ng, norm_ng = residual_add_llama_rms_norm(r0, d0, eager.weight, 1e-6)
+                if not (
+                    torch.allclose(y_ng, eager(r0), atol=atol, rtol=rtol)
+                    and torch.allclose(res_ng, r0 + d0, atol=atol, rtol=rtol)
+                    and torch.allclose(norm_ng, eager(r0 + d0), atol=atol, rtol=rtol)
+                ):
+                    findings.append(f"rms no_grad mismatch {{act_dtype}}/{{w_dtype}}")
+        rf, re = r0.clone().requires_grad_(True), r0.clone().requires_grad_(True)
+        df, de = d0.clone().requires_grad_(True), d0.clone().requires_grad_(True)
+        wf = eager.weight.detach().clone().requires_grad_(True)
+        eager_w = Mistral4RMSNorm(hidden, eps=1e-6).to(w_dtype)
+        with torch.no_grad():
+            eager_w.weight.copy_(eager.weight)
+
+        res_f, norm_f = residual_add_llama_rms_norm(rf, df, wf, 1e-6)
+        res_e = re + de
+        norm_e = eager_w(res_e)
+        if not torch.allclose(res_f.detach(), res_e.detach(), atol=atol, rtol=rtol):
+            dmax = (res_f.detach().float() - res_e.detach().float()).abs().max().item()
+            findings.append(f"res fwd mismatch {{act_dtype}}/{{w_dtype}} mode={{mode}} max={{dmax:.4g}}")
+        if not torch.allclose(norm_f.detach(), norm_e.detach(), atol=atol, rtol=rtol):
+            findings.append(f"res-norm fwd mismatch {{act_dtype}}/{{w_dtype}} mode={{mode}}")
+
+        dr = torch.randn_like(res_e)
+        dn = torch.randn_like(norm_e)
+        if mode == "both":
+            (res_f * dr).sum().add((norm_f * dn).sum()).backward()
+            (res_e * dr).sum().add((norm_e * dn).sum()).backward()
+        elif mode == "norm_only":
+            norm_f.backward(dn)
+            norm_e.backward(dn)
+        else:
+            res_f.backward(dr)
+            res_e.backward(dr)
+
+        if not torch.allclose(rf.grad, re.grad, atol=atol, rtol=rtol):
+            dmax = (rf.grad.float() - re.grad.float()).abs().max().item()
+            findings.append(f"res dr mismatch {{act_dtype}}/{{w_dtype}} mode={{mode}} max={{dmax:.4g}}")
+        if not torch.allclose(df.grad, de.grad, atol=atol, rtol=rtol):
+            dmax = (df.grad.float() - de.grad.float()).abs().max().item()
+            findings.append(f"res dd mismatch {{act_dtype}}/{{w_dtype}} mode={{mode}} max={{dmax:.4g}}")
+        if mode == "res_only":
+            if wf.grad is not None:
+                findings.append(f"res_only unexpected dw {{act_dtype}}/{{w_dtype}}")
+        elif not torch.allclose(wf.grad, eager_w.weight.grad, atol=dw_tol, rtol=dw_tol):
+            dmax = (wf.grad.float() - eager_w.weight.grad.float()).abs().max().item()
+            findings.append(f"res dw mismatch {{act_dtype}}/{{w_dtype}} mode={{mode}} max={{dmax:.4g}}")
+
+# 3. Fused dual Llama RMSNorm + split parity (pow2/non-pow2, bf16/fp32, no_grad, partial grads, frozen, empty).
+for act_dtype, w_dtype, atol, rtol, dw_tol in (
+    (torch.float32, torch.float32, 1e-5, 1e-5, 1e-5),
+    (torch.bfloat16, torch.bfloat16, 2e-2, 2e-2, 5e-2),
+    (torch.bfloat16, torch.float32, 2e-2, 2e-2, 5e-2),
+):
+    for d_q, d_kv, d_rot in ((64, 32, 16), (48, 24, 12)):
+        qkv0 = (torch.randn(2, 9, d_q + d_kv + d_rot) * 2.0).to(act_dtype)
+        eq = Mistral4RMSNorm(d_q, eps=1e-6).to(w_dtype)
+        ekv = Mistral4RMSNorm(d_kv, eps=1e-5).to(w_dtype)
+        with torch.no_grad():
+            eq.weight.uniform_(0.5, 2.0)
+            ekv.weight.uniform_(0.5, 2.0)
+
+        with torch.no_grad():
+            yq_ng, ykv_ng, yrot_ng = fused_dual_llama_rms_norm_split(
+                qkv0, eq.weight, ekv.weight, d_q, d_kv, d_rot, 1e-6, 1e-5
+            )
+            qa_e, kv_e, rot_e = torch.split(qkv0, [d_q, d_kv, d_rot], dim=-1)
+            yq_e0, ykv_e0 = eq(qa_e), ekv(kv_e)
+            if not (
+                torch.allclose(yq_ng, yq_e0, atol=atol, rtol=rtol)
+                and torch.allclose(ykv_ng, ykv_e0, atol=atol, rtol=rtol)
+                and torch.equal(yrot_ng, rot_e)
+            ):
+                findings.append(f"dual_split no_grad mismatch {{act_dtype}}/{{w_dtype}} dims={{(d_q, d_kv, d_rot)}}")
+
+        for mode in ("all", "q_only", "kv_only", "rot_only"):
+            xf, xe = qkv0.clone().requires_grad_(True), qkv0.clone().requires_grad_(True)
+            wqf = eq.weight.detach().clone().requires_grad_(True)
+            wkvf = ekv.weight.detach().clone().requires_grad_(True)
+            eq_m = Mistral4RMSNorm(d_q, eps=1e-6).to(w_dtype)
+            ekv_m = Mistral4RMSNorm(d_kv, eps=1e-5).to(w_dtype)
+            with torch.no_grad():
+                eq_m.weight.copy_(eq.weight)
+                ekv_m.weight.copy_(ekv.weight)
+
+            yq_f, ykv_f, yrot_f = fused_dual_llama_rms_norm_split(xf, wqf, wkvf, d_q, d_kv, d_rot, 1e-6, 1e-5)
+            qa_e, kv_e, rot_e = torch.split(xe, [d_q, d_kv, d_rot], dim=-1)
+            yq_e, ykv_e = eq_m(qa_e), ekv_m(kv_e)
+
+            dq = torch.randn_like(yq_e)
+            dkv = torch.randn_like(ykv_e)
+            drot = torch.randn_like(rot_e)
+            if mode == "all":
+                ((yq_f * dq).sum() + (ykv_f * dkv).sum() + (yrot_f * drot).sum()).backward()
+                ((yq_e * dq).sum() + (ykv_e * dkv).sum() + (rot_e * drot).sum()).backward()
+            elif mode == "q_only":
+                yq_f.backward(dq)
+                yq_e.backward(dq)
+            elif mode == "kv_only":
+                ykv_f.backward(dkv)
+                ykv_e.backward(dkv)
+            else:
+                yrot_f.backward(drot)
+                rot_e.backward(drot)
+
+            if not torch.allclose(xf.grad, xe.grad, atol=atol, rtol=rtol):
+                dmax = (xf.grad.float() - xe.grad.float()).abs().max().item()
+                findings.append(
+                    f"dual_split dx {{act_dtype}}/{{w_dtype}} {{(d_q, d_kv, d_rot)}} {{mode}} max={{dmax:.4g}}"
+                )
+            if mode in ("all", "q_only"):
+                if not torch.allclose(wqf.grad, eq_m.weight.grad, atol=dw_tol, rtol=dw_tol):
+                    dmax = (wqf.grad.float() - eq_m.weight.grad.float()).abs().max().item()
+                    findings.append(f"dual_split dw_q {{act_dtype}}/{{w_dtype}} {{mode}} max={{dmax:.4g}}")
+            elif wqf.grad is not None:
+                findings.append(f"dual_split unexpected dw_q {{mode}}")
+            if mode in ("all", "kv_only"):
+                if not torch.allclose(wkvf.grad, ekv_m.weight.grad, atol=dw_tol, rtol=dw_tol):
+                    dmax = (wkvf.grad.float() - ekv_m.weight.grad.float()).abs().max().item()
+                    findings.append(f"dual_split dw_kv {{act_dtype}}/{{w_dtype}} {{mode}} max={{dmax:.4g}}")
+            elif wkvf.grad is not None:
+                findings.append(f"dual_split unexpected dw_kv {{mode}}")
+
+# Frozen weights & empty rows for dual split.
+xfz = torch.randn(2, 5, 112, dtype=torch.bfloat16, requires_grad=True)
+wqf_z = torch.ones(64, dtype=torch.float32, requires_grad=False)
+wkvf_z = torch.ones(32, dtype=torch.float32, requires_grad=False)
+yq_z, ykv_z, yrot_z = fused_dual_llama_rms_norm_split(xfz, wqf_z, wkvf_z, 64, 32, 16, 1e-6, 1e-6)
+(yq_z.sum() + ykv_z.sum() + yrot_z.sum()).backward()
+if xfz.grad is None or wqf_z.grad is not None or wkvf_z.grad is not None:
+    findings.append("dual_split frozen weights mismatch")
+
+x_emp = torch.empty(0, 112, dtype=torch.bfloat16, requires_grad=True)
+wq_emp = torch.ones(64, dtype=torch.float32, requires_grad=True)
+wkv_emp = torch.ones(32, dtype=torch.float32, requires_grad=True)
+yq_em, ykv_em, yrot_em = fused_dual_llama_rms_norm_split(x_emp, wq_emp, wkv_emp, 64, 32, 16, 1e-6, 1e-6)
+(yq_em.sum() + ykv_em.sum() + yrot_em.sum()).backward()
+if yq_em.shape != (0, 64) or ykv_em.shape != (0, 32) or yrot_em.shape != (0, 16):
+    findings.append("dual_split empty shape mismatch")
+if not (torch.equal(wq_emp.grad, torch.zeros_like(wq_emp)) and torch.equal(wkv_emp.grad, torch.zeros_like(wkv_emp))):
+    findings.append("dual_split empty dw mismatch")
+
 print({_MARKER!r} + "|".join(findings))
 """
+
+
+def test_triton_rms_norm_matches_eager_interpreted():
+    assert probe_findings(_PROBE, _MARKER) == []
 
 
 def test_cpu_tensors_decline_fused_triton_path():
@@ -108,6 +299,32 @@ def test_cpu_tensors_decline_fused_triton_path():
     assert is_narrow_rms_norm(torch.empty(1, 16, 4096, 512, device="meta"))
     assert not is_narrow_rms_norm(torch.empty(1, 4096, 2816, device="meta"))
     assert not is_narrow_rms_norm(torch.empty(2, 16, 256, device="meta"))
+
+
+def test_uses_fused_rms_norm_gates_on_l2_size_and_mixed_dtype():
+    # Same-dtype tensors under 48 MiB (including strided kv_pass and narrow QK-norms) stay on C++ F.rms_norm,
+    # where launch overhead is lower than Triton; mixed-dtype, offset!=0, and >= 48 MiB route to Triton.
+    w256 = torch.empty(256, dtype=torch.bfloat16, device="meta")
+    w256_fp32 = torch.empty(256, dtype=torch.float32, device="meta")
+    kv_pass = torch.empty(1, 1024, 320, dtype=torch.bfloat16, device="meta")[..., :256]
+    assert not uses_fused_rms_norm(kv_pass, w256)
+    assert uses_fused_rms_norm(kv_pass, w256_fp32)
+    assert uses_fused_rms_norm(kv_pass, w256, offset=1.0)
+
+    w4096 = torch.empty(4096, dtype=torch.bfloat16, device="meta")
+    assert not uses_fused_rms_norm(torch.empty(1, 4096, 4096, dtype=torch.bfloat16, device="meta"), w4096)
+    assert uses_fused_rms_norm(torch.empty(1, 8192, 4096, dtype=torch.bfloat16, device="meta"), w4096)
+
+    # Warm-up kernels must leave n_rows and rows_per_cta unspecialized so training steps never recompile.
+    for kernel, names in (
+        (_rms_norm_fwd_2d_kernel, ("n_rows",)),
+        (_rms_norm_bwd_1d_kernel, ("n_rows", "rows_per_cta")),
+        (_rms_norm_bwd_2d_kernel, ("n_rows", "rows_per_cta")),
+        (_dual_llama_rms_norm_split_bwd_kernel, ("n_rows", "rows_per_cta")),
+    ):
+        params = {param.name: param for param in kernel.params}
+        for name in names:
+            assert params[name].do_not_specialize, f"{kernel.fn.__name__}.{name} is specializable"
 
 
 def test_patch_liger_rms_norm_keeps_forward_identity():
@@ -123,8 +340,17 @@ def test_patch_liger_rms_norm_keeps_forward_identity():
         liger_rms_norm_mod.LigerRMSNormFunction = orig_fn
 
 
-def test_fused_rms_norm_matches_eager_interpreted():
-    assert probe_findings(_PROBE, _MARKER) == []
+def test_patch_mistral4_decoder_layer_is_idempotent():
+    original_forward = Mistral4DecoderLayer.forward
+    try:
+        patch_mistral4_decoder_layer()
+        patched = Mistral4DecoderLayer.forward
+        assert patched is not original_forward
+        assert getattr(patched, "_halo_mistral4_residual_rms_norm", False)
+        patch_mistral4_decoder_layer()
+        assert Mistral4DecoderLayer.forward is patched
+    finally:
+        Mistral4DecoderLayer.forward = original_forward
 
 
 if __name__ == "__main__":

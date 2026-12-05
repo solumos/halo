@@ -5,6 +5,7 @@ it reproduces within one sharding layout only."""
 import functools
 import hashlib
 
+import numpy as np
 import torch
 import triton
 import triton.language as tl
@@ -48,6 +49,20 @@ def sr_step_seed(key: int, step: int) -> int:
 def sr_first_seed(step_seed: int, index: int) -> int:
     """First 30-bit seed of :func:`sr_seed_pair` from a pre-mixed :func:`sr_step_seed`."""
     return _splitmix64(step_seed ^ index) & _SR_SEED_MASK
+
+
+def sr_first_seeds(step_seed: int, indices_u64: np.ndarray) -> np.ndarray:
+    """Vectorized :func:`sr_first_seed` over a ``uint64`` array of parameter indices."""
+    with np.errstate(over="ignore"):
+        x = np.bitwise_xor(indices_u64, np.uint64(step_seed))
+        x += np.uint64(0x9E3779B97F4A7C15)
+        x ^= x >> np.uint64(30)
+        x *= np.uint64(0xBF58476D1CE4E5B9)
+        x ^= x >> np.uint64(27)
+        x *= np.uint64(0x94D049BB133111EB)
+        x ^= x >> np.uint64(31)
+        x &= np.uint64(_SR_SEED_MASK)
+        return x.view(np.int64)
 
 
 def sr_seed_pair(key: int, step: int, index: int) -> tuple[int, int]:

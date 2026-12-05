@@ -46,6 +46,12 @@ def env_flag(name: str, default: bool = False) -> bool:
     """Boolean env var, any case: ``1/true/yes/on`` → True, ``0/false/no/off`` → False, unset → ``default``. Any other
     value warns once per name and falls back to ``default``, so a typo cannot flip a default-on knob off."""
     raw = os.environ.get(name)
+    if raw is None:
+        return default
+    if raw == "1":
+        return True
+    if raw == "0":
+        return False
     if not _is_set(raw):
         return default
     value = parse_flag(raw)
@@ -136,7 +142,7 @@ def uses_ep_fused_wire_pad() -> bool:
 def uses_ep_slice_mm() -> bool:
     """Whether small-local-expert grouped GEMMs dispatch contiguous per-expert ``torch.mm`` slices when ``recv_counts``
     is known on host."""
-    return env_flag("HALO_EP_SLICE_MM", False)
+    return env_flag("HALO_EP_SLICE_MM", True)
 
 
 def uses_fused_moe_routing() -> bool:
