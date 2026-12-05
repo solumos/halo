@@ -13,11 +13,13 @@ from halo.kernels.triton_launch import launch_triton_kernel
 
 _MAX_NORM_BLOCK_H = 8192
 _NORM_WARPS = 8
-# Below 8k tokens, ATen's F.rms_norm launches faster; from >=8k tokens (1024x8, 2048x5, 4096x2, 8192x1, 16k, 32k),
-# sharing one ATen rstd + one 3-branch backward is faster on Hopper/Blackwell with 0-ULP forward parity.
-_TRIPLE_NORM_MIN_ROWS = 8192
+# Below 4k tokens, ATen's F.rms_norm launches faster; from >=4k tokens (4096x1: 1.25x, 8192: 1.52x, 10240: 1.52x on
+# H200), sharing one ATen rstd + exact-order router scaling + one 3-branch backward wins with 0-ULP forward parity.
+_TRIPLE_NORM_MIN_ROWS = 4096
 _BWD_MAX_CTAS = 160
 _REDUCE_BLOCK_H = 128
+# Vectorized residual-add-scale beats ATen from >=8k tokens (8192: 1.04x, 10240: 1.26x on H200) with 0-ULP parity.
+_RES_SCALE_MIN_ROWS = 8192
 _RES_SCALE_BLOCK = 4096
 _RES_SCALE_MAX_CTAS = 4096
 _SUPPORTED_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
@@ -65,6 +67,9 @@ def supports_fused_residual_add_scale(residual: torch.Tensor, hidden: torch.Tens
         and scale.is_cuda
         and not scale.requires_grad
         and residual.shape == hidden.shape
+        and residual.ndim >= 1
+        and residual.shape[-1] > 0
+        and residual.numel() // residual.shape[-1] >= _RES_SCALE_MIN_ROWS
         and residual.dtype in _SUPPORTED_DTYPES
         and hidden.dtype == residual.dtype
         and scale.dtype == residual.dtype
