@@ -125,7 +125,7 @@ def _chunk_ce_fwd_bwd_kernel(
         # Avoid 0.0 * NaN when m_i == new_max == -inf on an empty tail.
         d_i = tl.where(d_i == 0.0, 0.0, d_i * tl.exp(m_i - new_max)) + tl.sum(tl.exp(x - new_max), axis=0)
         m_i = new_max
-        if RETURN_ACC:
+        if RETURN_ACC:  # noqa: SIM102
             # CTA-uniform guard skips ~87.5% of 16-warp argmax reductions with identical strict-greater tie breaking.
             if block_max > best_val:
                 best_val = block_max

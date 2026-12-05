@@ -512,7 +512,7 @@ def _launch_fused(
     p, grad, exp_avg, exp_avg_sq = updates[0].tensors
     kernel = _adam_fp32_kernel if p.dtype == torch.float32 else _adam_bf16_sr_kernel
     spec = (
-        dict(zip(_SPECIALIZATION_FLAGS, divisible, strict=True))
+        dict(zip(_DIVISIBILITY_FLAGS, divisible, strict=True))
         if divisible is not None
         else _specialization(update.divisible for update in updates)
     )
