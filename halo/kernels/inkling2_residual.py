@@ -57,7 +57,9 @@ def _single_cta_block_h(hidden: int) -> int:
     return min(512, triton.next_power_of_2(max(hidden, 16)))
 
 
-def _residual_fused_launch(hidden: int, num_q: int, fuse_rms_norm: bool) -> tuple[bool, bool, int, int, int]:
+def _residual_fused_launch(
+    hidden: int, num_q: int, fuse_rms_norm: bool, *, backward: bool = False
+) -> tuple[bool, bool, int, int, int]:
     """Choose ``(single_tile, split_tile, block_h, block_h1, num_warps)`` for the direct-pointer residual kernels."""
     if num_q in (1, 3) and hidden <= _SINGLE_TILE_MAX_H:
         p0 = 1 << (hidden.bit_length() - 1) if hidden > 0 else 0
@@ -65,7 +67,7 @@ def _residual_fused_launch(hidden: int, num_q: int, fuse_rms_norm: bool) -> tupl
         # Exact sum of two powers of two (e.g. 4608=4096+512, 2304=2048+256, 3072=2048+1024, 6144=4096+2048):
         # zero dead warps, zero masks, and eliminates the tiled loop + repeated cross-warp reductions.
         if 256 <= p1 < p0 <= 4096 and (p1 & (p1 - 1)) == 0:
-            num_warps = 4 if num_q == 1 else (16 if hidden >= 3072 else 8)
+            num_warps = 4 if (num_q == 1 or not backward) else 8
             return False, True, p0, p1, num_warps
         if num_q == 1:
             if hidden >= 16 and (hidden & (hidden - 1)) == 0:
@@ -3366,7 +3368,9 @@ class _BlockAttentionResidualFunction(torch.autograd.Function):
                 if need_queries
                 else rstd
             )
-            single_tile, split_tile, block_h, block_h1, num_warps = _residual_fused_launch(hidden, num_q, False)
+            single_tile, split_tile, block_h, block_h1, num_warps = _residual_fused_launch(
+                hidden, num_q, False, backward=True
+            )
             _residual_fused_bwd_kernel[(num_rows,)](
                 *b_ptrs,
                 partial_2d,
@@ -3602,7 +3606,9 @@ class _BlockAttentionResidualBlocksFunction(torch.autograd.Function):
             if need_queries
             else rstd
         )
-        single_tile, split_tile, block_h, block_h1, num_warps = _residual_fused_launch(hidden, num_q, False)
+        single_tile, split_tile, block_h, block_h1, num_warps = _residual_fused_launch(
+            hidden, num_q, False, backward=True
+        )
         q_pad = _q_pad(num_q)
 
         _residual_fused_bwd_kernel[(num_rows,)](
@@ -3844,7 +3850,9 @@ class _BlockAttentionResidualBlocksRmsNormFunction(torch.autograd.Function):
             if need_norm_w
             else rstd
         )
-        single_tile, split_tile, block_h, block_h1, num_warps = _residual_fused_launch(hidden, num_q, True)
+        single_tile, split_tile, block_h, block_h1, num_warps = _residual_fused_launch(
+            hidden, num_q, True, backward=True
+        )
         q_pad = _q_pad(num_q)
 
         has_skip_dxp = skip_dxp is not None and need_partial
