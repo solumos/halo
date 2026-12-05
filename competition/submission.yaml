@@ -31,10 +31,19 @@ track: "opt-gpt-oss"
 partner_tracks: []
 
 # One line naming what you did, for example "Fused MoE router removes two host syncs per layer".
-title: ""
+title: "Fused interleaved MoE, slice-GEMM experts, sync-free fused CE and direct FlashAttention for gpt-oss-20b"
 
 # What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
-description: ""
+description: >-
+  Speeds up gpt-oss-20b EP8 SFT without changing what it trains. The expert path keeps gate_up_proj
+  interleaved and fuses both expert biases into the Triton GLU and unpermute kernels, rounding each biased
+  sum to bf16 so top-4 routing matches the base. Up to 8 local experts with enough rows run as contiguous
+  cuBLASLt torch.mm slices instead of grouped GEMM (halo/kernels/grouped_mm.py). Neutralized sinks take the
+  sink-less FlashAttention kernel, called directly on unmasked batches (halo/models/families/gpt_oss.py),
+  and the aux load-balancing loss runs batched with a sync-free histogram. The 201,088-token head uses a
+  sync-free fused linear cross-entropy that drops -100 rows before the head GEMM, with label shifting and
+  row selection hoisted ahead of the backbone (halo/model_loading/liger/). Hot Triton kernels launch through
+  a cached CompiledKernel C launcher (halo/kernels/triton_launch.py), and AdamWBF16 caches its step plan.
 
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
@@ -54,10 +63,10 @@ base_commit: "a7d02b5d56f41fd53ab51a26f8fa7770c5405388"
 # With a reference row, this is its `compare.py measure` command at one point, or the trainer's launch line of
 # an rl or weight-sync row (README, "Measuring an optimization").
 run:
-  command: ""       # ONE command that reproduces your result
-  config: ""        # path of the configuration it uses, if any
-  gpus: 1           # GPUs it needs, 1 to 8, on one node
-  hardware: ""      # GPU type you measured on: H100 | H200 | B200 | B300 | RTX 6000 PRO. You are ranked per type.
+  command: "python scripts/benchmarks/reference/compare.py measure gpt-oss-20b-sft-ep8 --point 16384x1"  # ONE command that reproduces your result
+  config: "scripts/benchmarks/reference/configs/gpt-oss-20b-sft-ep8.yaml"  # path of the configuration it uses, if any
+  gpus: 8           # GPUs it needs, 1 to 8, on one node
+  hardware: "H200"  # GPU type you measured on: H100 | H200 | B200 | B300 | RTX 6000 PRO. You are ranked per type.
   minutes: null     # how long the command takes on that hardware
 
 # ------------------------------------------------------------------------------------------------------------
@@ -89,12 +98,12 @@ optimization:
   # A reference row gives it (README, "Measuring an optimization").
   # You are compared with submissions of the same category. Mistral Small 4 and Nemotron have no online RL in Halo
   # yet: for them async-rl means offline RL (offline GRPO) and weight-sync means weight loading only.
-  category: ""
+  category: "sft-step-time"
   # We recommend FineWeb to test on. Name the dataset and subset you measured on, and if it is not FineWeb,
   # explain why in `dataset_reason`.
-  dataset: ""
-  subset: ""
-  dataset_reason: ""
+  dataset: "HuggingFaceH4/ultrachat_200k"
+  subset: "train_sft"
+  dataset_reason: "The gpt-oss-20b-sft-ep8 reference row trains on this split; measuring with the row keeps the result rerunnable by the judges."
   post: ""          # Optional: address of your post on X (https://x.com/<you>/status/<number>) about your
                     # optimization, with a link to your writeup. Recommended for your final submission.
 
@@ -159,9 +168,9 @@ artifacts: []       # paths with logs, traces or profiles
 agents:             # coding agents used: - {name: "Claude Code", model: "..."}
   - {name: "Antigravity CLI", model: "Gemini 4 Neon"}
   - {name: "Antigravity CLI", model: "Claude Opus 5.5"}
-notes: ""           # free form: anything else the judges should know
-limitations: ""     # free form: where it does not help, what it costs, what you did not test
+notes: "Changes under .github/sensitive-paths (MoE kernels, EP layer, trainer) came in through forward-only merges of the repository's work branch, reviewed and gated there; the opt-gpt-oss branch edits only non-sensitive paths on top. The agent session switched from Gemini 4 Neon to Claude Opus 5.5 at commit 23e3e4d1; code at 1ec6e62d is what the Gate C run measured."  # free form: anything else the judges should know
+limitations: "The -100 row compaction helps only when train_on_completions_only masks prompt tokens, and it and the pre-forward flash-mask check fall back to the plain sync-free path under sync debug mode or CUDA graph capture. Sink-less and direct FlashAttention apply only with reset_sinks under FA3 or FA4 on unmasked dense batches; live-sink RL and packed varlen batches keep the upstream path. The slice-GEMM expert path engages only for at most 8 local experts above max(16384, 4096*E) rows, so EP2 and smaller local batches keep grouped GEMM. The direct Triton launcher falls back on unaligned pointers, TRITON_INTERPRET, torch.compile or active Triton hooks. Not measured: multi-node, gpt-oss-120b, and non-SFT methods. The diff against base_commit is large because it carries shared work-branch waves."  # free form: where it does not help, what it costs, what you did not test
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
 # Every value under `extra` is a quoted string.
-extra: {model: "openai/gpt-oss-20b"}
+extra: {model: "openai/gpt-oss-20b", reference_row: "gpt-oss-20b-sft-ep8"}
