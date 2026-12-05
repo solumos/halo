@@ -484,7 +484,7 @@ node; the lazy path reads only each rank's expert slice and avoids full-bank sta
 
 Buffers must be real: a config-less rotary derives `inv_freq` from constructor arguments it never stores, which a
 meta build loses irrecoverably. The `from_pretrained(device_map="meta")` route strands the
-non-persistent ones on meta, so it builds a config-only twin and grafts them back.
+non-persistent ones on meta, so it first repairs known rotary and mask buffers locally (`repair_meta_nonpersistent_buffers`) and builds a config-only twin to graft back only if stranded non-persistent buffers remain.
 
 An architecture that route cannot place is built from the config alone. A failure there raises
 rather than falling back, since `from_pretrained` inside a meta context still streams the whole
