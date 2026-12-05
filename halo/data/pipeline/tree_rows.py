@@ -15,7 +15,12 @@ import pyarrow.compute as pc
 from datasets import Dataset, DatasetDict, Features, List, Value
 from transformers import PreTrainedTokenizer
 
-from halo.data.chat_render import close_final_assistant_turn, render_conversation, tokenize_rendered_batch
+from halo.data.chat_render import (
+    close_final_assistant_turn,
+    render_conversation,
+    resolve_template_conversation,
+    tokenize_rendered_batch,
+)
 from halo.data.completion_spans import (
     PACKED_SPAN_POLICY,
     SpanBounds,
@@ -24,7 +29,13 @@ from halo.data.completion_spans import (
     resolve_spans_or_warn,
     warn_completion_span_miss,
 )
-from halo.data.conversation import resolve_json_value, resolve_row_tools
+from halo.data.conversation import (
+    chat_template_kwargs,
+    fold_system_into_conversation,
+    reject_image_content,
+    resolve_json_value,
+    resolve_row_tools,
+)
 from halo.data.pipeline.coordinated_map import coordinated_filter, coordinated_map
 from halo.data.pipeline.map_cache_key import carry_cache_key
 from halo.data.pipeline.rejected_rows import dataset_total_size, report_rejected_rows
@@ -48,6 +59,17 @@ logger = info_logger(__name__)
 
 SHARE_KEY_COLUMN = "tree_key"
 _PRECOMPUTED_SHARE_KEY_COLUMN = "__halo_tree_key__"
+
+_DEFAULT_RENDER_CONVERSATION = render_conversation
+_FAST_TREE_RENDER_KEYS = frozenset(
+    {
+        "system_prompt",
+        "model_supports_system_role",
+        "add_generation_prompt",
+        "interleaved_thinking",
+        "reasoning_effort_field",
+    }
+)
 
 # A shared span under this many tokens is repeated per row, not split off.
 MIN_SHARED_TOKENS = 16
@@ -173,17 +195,53 @@ def _tokenize_tree_batch(
     **render_kwargs,
 ) -> list[list[int]]:
     """Render every row in the batch, batch-tokenize in one tokenizer call, and close open final assistant turns."""
-    rendered = [
-        render_conversation(
-            tokenizer,
-            conversation,
-            row,
-            conversation_field=conversation_field,
-            tools_field=tools_field,
-            **render_kwargs,
-        )
-        for conversation, row in zip(conversations, rows, strict=True)
-    ]
+    rendered: list[str] | None = None
+    if (
+        len(conversations) > 1
+        and tools_field is None
+        and render_kwargs.get("reasoning_effort_field") is None
+        and set(render_kwargs) <= _FAST_TREE_RENDER_KEYS
+        and render_conversation is _DEFAULT_RENDER_CONVERSATION
+    ):
+        conv_source = f"conversation_field '{conversation_field}'"
+        system_prompt = render_kwargs.get("system_prompt")
+        supports_system = render_kwargs.get("model_supports_system_role", True)
+        add_gen = render_kwargs.get("add_generation_prompt", False)
+        static_kw = chat_template_kwargs({}, render_kwargs.get("interleaved_thinking", False), None, None)
+        prepped: list[Any] = []
+        for conv in conversations:
+            reject_image_content(conv, conv_source)
+            folded = fold_system_into_conversation(conv, system_prompt, supports_system)
+            prepped.append(resolve_template_conversation(tokenizer, folded, with_tools=False))
+        try:
+            out = tokenizer.apply_chat_template(
+                prepped,
+                tokenize=False,
+                add_generation_prompt=add_gen,
+                **static_kw,
+            )
+            if isinstance(out, list) and len(out) == len(conversations) and all(isinstance(t, str) for t in out):
+                rendered = out
+        except Exception:
+            rendered = None
+        if rendered is None:
+            # Fall back per-row directly on ``prepped`` so ``fold_system_into_conversation`` is never applied twice.
+            rendered = [
+                tokenizer.apply_chat_template(p, tokenize=False, add_generation_prompt=add_gen, **static_kw)
+                for p in prepped
+            ]
+    if rendered is None:
+        rendered = [
+            render_conversation(
+                tokenizer,
+                conversation,
+                row,
+                conversation_field=conversation_field,
+                tools_field=tools_field,
+                **render_kwargs,
+            )
+            for conversation, row in zip(conversations, rows, strict=True)
+        ]
     encoded_batch = tokenize_rendered_batch(tokenizer, rendered, truncation=False, padding=False)
     for encoded, conversation, row in zip(encoded_batch, conversations, rows, strict=True):
         with_tools = resolve_row_tools(row, tools_field) is not None

@@ -39,7 +39,10 @@ def load_prompts_with_resume(args, output_uri: str) -> tuple[list[dict], list[di
         existing_results = list(existing_dataset)
         logger.info(f"Skipping {len(processed_ids)} already completed prompts")
 
-    return list(dataset.filter(lambda x: x[args.id_field] not in processed_ids)), existing_results
+    if not processed_ids:
+        return list(dataset), existing_results
+    keep_indices = [i for i, rid in enumerate(dataset[args.id_field]) if rid not in processed_ids]
+    return list(dataset.select(keep_indices, keep_in_memory=True)), existing_results
 
 
 def reject_empty_results(produced: int, pending: int, destination, *, drops: str = "", check: str) -> None:

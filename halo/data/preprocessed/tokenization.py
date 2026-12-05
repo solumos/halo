@@ -4,7 +4,6 @@ import functools
 import logging
 from typing import Any
 
-import torch
 from datasets import Dataset, Features, Sequence, Value
 from jinja2 import TemplateError
 from PIL import UnidentifiedImageError
@@ -22,7 +21,6 @@ from halo.data.completion_spans import (
     PADDED_SPAN_POLICY,
     SpanBounds,
     build_span_labels,
-    build_training_labels,
     resolve_span_bounds,
     resolve_spans_or_warn,
 )
@@ -379,15 +377,15 @@ def _vlm_labels(
             eos_token_ids=eos_token_ids,
             span_bounds=span_bounds,
         )
-    # The runtime builder, given the row's all-ones mask so its pad-value fallback cannot erase a real EOS at pad==eos.
-    return build_training_labels(
-        torch.tensor(input_ids, dtype=torch.long),
-        tokenizer,
-        None,
-        False,
-        extra_ignore_token_ids=image_token_ids,
-        attention_mask=torch.tensor(attention_mask, dtype=torch.long),
-    ).tolist()
+    # Direct Python list pass matching build_training_labels(..., train_on_completions_only=False, attention_mask=...)
+    # without per-row torch.tensor allocations; preserves real EOS tokens at pad==eos.
+    ignore_ids = frozenset(image_token_ids)
+    if not ignore_ids:
+        return [tok if mask != 0 else LABEL_IGNORE_INDEX for tok, mask in zip(input_ids, attention_mask, strict=True)]
+    return [
+        LABEL_IGNORE_INDEX if (mask == 0 or tok in ignore_ids) else tok
+        for tok, mask in zip(input_ids, attention_mask, strict=True)
+    ]
 
 
 def tokenize_vlm_row(

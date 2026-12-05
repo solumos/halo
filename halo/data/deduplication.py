@@ -45,24 +45,39 @@ def _normalize_embeddings(embeddings: np.array):
 
 
 def embed_texts(texts, batch_size, model, tokenizer, device, normalize=True):
-    """Mean-pooled over the attention mask, row-normalized by default."""
-    embeddings = []
+    """Mean-pooled over the attention mask, row-normalized by default. Batches are length-sorted to minimize
+    cross-row padding waste and scattered back into the original input order."""
     texts = list(texts)
+    n_texts = len(texts)
+    if n_texts == 0:
+        return np.empty((0, 0), dtype=np.float32)
 
-    for i in tqdm(range(0, len(texts), batch_size)):
-        batch_texts = texts[i : i + batch_size]
+    # Process longest texts first so peak memory is reserved on batch 0 and OOM fails fast.
+    order = (
+        sorted(range(n_texts), key=lambda idx: len(texts[idx]), reverse=True)
+        if n_texts > batch_size
+        else list(range(n_texts))
+    )
+    result: np.ndarray | None = None
+
+    for i in tqdm(range(0, n_texts, batch_size)):
+        batch_indices = order[i : i + batch_size]
+        batch_texts = [texts[idx] for idx in batch_indices]
         batch = tokenizer(batch_texts, return_tensors="pt", padding=True, truncation=True)
         batch = {k: v.to(device) for k, v in batch.items()}
         mask = batch["attention_mask"]
         with torch.inference_mode():
             hidden = model(**batch).last_hidden_state.masked_fill(~mask[..., None].bool(), 0.0)
             pooled_output = hidden.sum(dim=1) / mask.sum(dim=1)[..., None]
-        embeddings.append(pooled_output.detach().cpu())
+        pooled_np = pooled_output.detach().cpu().numpy()
+        if result is None:
+            result = np.empty((n_texts, pooled_np.shape[1]), dtype=pooled_np.dtype)
+        result[batch_indices] = pooled_np
 
-    embeddings = torch.cat(embeddings, dim=0).numpy()
+    assert result is not None
     if normalize:
-        embeddings = _normalize_embeddings(embeddings)
-    return embeddings
+        result = _normalize_embeddings(result)
+    return result
 
 
 def _deduplicate_block(embeddings: np.ndarray, similarity_threshold: float) -> np.ndarray:

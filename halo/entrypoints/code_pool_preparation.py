@@ -8,9 +8,12 @@ import logging
 import random
 from pathlib import Path
 
-from datasets import Dataset, DatasetDict, disable_caching, load_dataset
+import pyarrow as pa
+from datasets import Dataset, DatasetDict, Features, disable_caching, load_dataset
+from datasets.table import InMemoryTable
 
 from halo.configs.script_arguments import DEFAULT_ANSWER_FIELD
+from halo.data.arrow_ipc import FAST_IPC_MAX_SHARDS, save_dataset_dict_fast
 from halo.data.pipeline.coordinated_map import resolve_map_num_proc
 from halo.data.pipeline.rejected_rows import report_rejected_rows
 from halo.environments.sandbox.factory import build_sandbox
@@ -21,6 +24,7 @@ from halo.environments.tasks.coding.contest_datasets import (
 )
 from halo.environments.tasks.coding.suite_compaction import parquet_parts
 from halo.environments.tasks.coding.verdicts import build_verdict
+from halo.hardware import available_cpu_count
 
 logger = logging.getLogger(__name__)
 
@@ -72,9 +76,20 @@ def excluded_by(problem_id: str, exact: set[str], prefixes: tuple[str, ...]) -> 
     return problem_id in exact or problem_id.startswith(prefixes)
 
 
+def _filter_excluded_ids(split: Dataset, exact: set[str], prefixes: tuple[str, ...]) -> Dataset:
+    """Drop rows whose ``id`` matches ``exact`` or ``prefixes`` by reading only the id column."""
+    if not exact and not prefixes or len(split) == 0:
+        return split
+    raw_ids = split["id"] if "id" in split.column_names else [""] * len(split)
+    keep = [i for i, raw_id in enumerate(raw_ids) if not excluded_by(str(raw_id or ""), exact, prefixes)]
+    if len(keep) == len(split):
+        return split
+    return split.select(keep, keep_in_memory=True)
+
+
 def drop_listed_rows(split: Dataset, path: str, num_proc: int | None = None) -> Dataset:
     exact, prefixes = load_exclusions(path)
-    kept = split.filter(lambda row: not excluded_by(str(row.get("id") or ""), exact, prefixes), num_proc=num_proc)
+    kept = _filter_excluded_ids(split, exact, prefixes)
     report_rejected_rows(len(split), len(kept), f"drop {path}")
     return kept
 
@@ -91,13 +106,83 @@ def load_tests_table(path: str) -> tuple[Dataset, dict[str, int]]:
     return table, index
 
 
+def _as_arrow_table(dataset: Dataset) -> pa.Table | None:
+    """Extract ``dataset`` as a flat ``pa.Table`` respecting ``_indices``, or ``None`` if formatted/ineligible."""
+    if dataset._format_type is not None or dataset._format_kwargs or dataset._format_columns is not None:
+        return None
+    table = getattr(dataset.data, "table", None)
+    if not isinstance(table, pa.Table):
+        schema = getattr(dataset.data, "schema", None)
+        num_cols = getattr(dataset.data, "num_columns", None)
+        if isinstance(schema, pa.Schema) and isinstance(num_cols, int) and hasattr(dataset.data, "column"):
+            table = pa.Table.from_arrays([dataset.data.column(i) for i in range(num_cols)], schema=schema)
+        else:
+            return None
+    if dataset._indices is not None:
+        try:
+            table = table.take(dataset._indices.column(0).combine_chunks())
+        except (pa.ArrowInvalid, pa.ArrowCapacityError):
+            return None
+    return table if table.num_rows == len(dataset) else None
+
+
+def _join_split_arrow(split_ds: Dataset, table: Dataset, index: dict[str, int]) -> Dataset | None:
+    """Vectorized PyArrow gather for ``join_suites``, avoiding per-row ``table[position]`` Python lookups."""
+    if (
+        table._format_type is not None
+        or table._format_kwargs
+        or table._format_columns is not None
+        or "tests" not in table.column_names
+        or "checker" not in table.column_names
+    ):
+        return None
+    src_table = _as_arrow_table(split_ds)
+    if src_table is None:
+        return None
+    raw_ids = src_table.column("id").to_pylist() if "id" in src_table.column_names else [None] * len(split_ds)
+    if table._indices is not None:
+        table_idx = table._indices.column(0).combine_chunks().to_pylist()
+        pos_list = [table_idx[p] if (p := index.get(rid or "")) is not None else None for rid in raw_ids]
+    else:
+        pos_list = [index.get(rid or "") for rid in raw_ids]
+    positions = pa.array(pos_list, type=pa.int64())
+    try:
+        tests_col = table.data.column("tests").take(positions)
+        checker_col = table.data.column("checker").take(positions)
+    except (pa.ArrowInvalid, pa.ArrowCapacityError):
+        return None
+    for col_name in (JOINED_TESTS_FIELD, JOINED_CHECKER_FIELD):
+        if col_name in src_table.column_names:
+            src_table = src_table.drop([col_name])
+    joined_table = src_table.append_column(JOINED_TESTS_FIELD, tests_col).append_column(
+        JOINED_CHECKER_FIELD, checker_col
+    )
+    # Strip stale pre-join b"huggingface" schema metadata so Dataset.__init__ neither mismatches features nor reuses the old fingerprint.
+    meta = {k: v for k, v in (joined_table.schema.metadata or {}).items() if k != b"huggingface"}
+    joined_table = joined_table.replace_schema_metadata(meta or None)
+    info = split_ds.info.copy()
+    if info.features is not None:
+        features = info.features.copy()
+        inferred = Features.from_arrow_schema(
+            pa.schema([joined_table.schema.field(JOINED_TESTS_FIELD), joined_table.schema.field(JOINED_CHECKER_FIELD)])
+        )
+        src_features = table.info.features or {}
+        features[JOINED_TESTS_FIELD] = src_features.get("tests", inferred[JOINED_TESTS_FIELD])
+        features[JOINED_CHECKER_FIELD] = src_features.get("checker", inferred[JOINED_CHECKER_FIELD])
+        info.features = Features({name: features[name] for name in joined_table.column_names})
+    return Dataset(InMemoryTable(joined_table), info=info, split=split_ds.split)
+
+
 def join_suites(splits: dict[str, Dataset], table: Dataset, index: dict[str, int]) -> dict[str, Dataset]:
     """Join and log matches. A table may cover some splits only; one matching no row of any split is the wrong table,
     or keys spelled otherwise than the ids, and exits before any filtering."""
     joined: dict[str, Dataset] = {}
     for split, split_ds in splits.items():
-        # Single process: the join indexes a memory-mapped table, and forked workers would copy it.
-        joined[split] = split_ds.map(join_tests, fn_kwargs={"table": table, "index": index})
+        fast = _join_split_arrow(split_ds, table, index)
+        # Fallback: single process, since forked workers would copy the memory-mapped table.
+        joined[split] = (
+            fast if fast is not None else split_ds.map(join_tests, fn_kwargs={"table": table, "index": index})
+        )
     matched = {split: len(ds) - ds.data.column(JOINED_TESTS_FIELD).null_count for split, ds in joined.items()}
     if not any(matched.values()):
         raise SystemExit("no row of any split matched a key of the tests table; the id spellings differ")
@@ -173,9 +258,17 @@ def carve_holdout(train: Dataset, per_band: int, seed: int = HOLDOUT_SEED) -> tu
 def band_configs(prepared: DatasetDict) -> dict[str, DatasetDict]:
     """``full`` plus one per rating band, every one over the same test split."""
     configs = {_FULL_CONFIG: prepared}
-    for name, (low, high) in RATING_BANDS.items():
-        band_train = prepared["train"].filter(lambda row, low=low, high=high: low <= (row["rating"] or 0) <= high)
-        configs[name] = DatasetDict({"train": band_train, "test": prepared["test"]})
+    train = prepared["train"]
+    band_indices: dict[str, list[int]] = {name: [] for name in RATING_BANDS}
+    for idx, raw_rating in enumerate(train["rating"]):
+        rating = raw_rating or 0
+        for name, (low, high) in RATING_BANDS.items():
+            if low <= rating <= high:
+                band_indices[name].append(idx)
+    for name in RATING_BANDS:
+        configs[name] = DatasetDict(
+            {"train": train.select(band_indices[name], keep_in_memory=True), "test": prepared["test"]}
+        )
     return configs
 
 
@@ -200,11 +293,7 @@ def _stage_splits(ds: DatasetDict, adapter, args: argparse.Namespace, num_proc: 
         if adapter.normalize is not None:
             split_ds = split_ds.map(adapter.normalize, num_proc=num_proc, desc=f"normalize[{split}]")
         if exact or prefixes:
-            excluded = split_ds.filter(
-                lambda row: not excluded_by(str(row.get("id") or ""), exact, prefixes),
-                num_proc=num_proc,
-                desc=f"exclude[{split}]",
-            )
+            excluded = _filter_excluded_ids(split_ds, exact, prefixes)
             report_rejected_rows(len(split_ds), len(excluded), f"exclude[{split}]")
             split_ds = excluded
         staged[split] = split_ds
@@ -269,7 +358,9 @@ def _settle_train_and_test(
 def _publish(prepared: DatasetDict, args: argparse.Namespace) -> None:
     """Save and/or push, as one config or as the full config plus one per rating band."""
     if args.output_dir:
-        prepared.save_to_disk(args.output_dir)
+        save_dataset_dict_fast(
+            prepared, args.output_dir, num_workers=min(FAST_IPC_MAX_SHARDS, max(1, available_cpu_count()))
+        )
         logger.info("Saved to %s", args.output_dir)
     if args.push_to_hub:
         if args.push_bands:
