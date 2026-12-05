@@ -46,7 +46,11 @@ from halo.kernels.inkling2_residual import (
     supports_fused_attention_residual,
     supports_fused_residual_blocks_rms_norm,
 )
-from halo.kernels.lowp.frozen_bank import clear_prefetched_frozen_bank, prefetch_frozen_bank
+from halo.kernels.lowp.frozen_bank import (
+    clear_prefetched_frozen_bank,
+    has_persistent_frozen_bank,
+    prefetch_frozen_bank,
+)
 from halo.kernels.rms_norm import fused_rms_norm, supports_fused_rms_norm
 from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX, inkling2_relative_flex_attention
 from halo.models.gradient_checkpointing import patch_layer_forward
@@ -1011,21 +1015,26 @@ def _apply_post_conv_residual(
 
 def _maybe_prefetch_mlp_frozen_bank(
     mlp: nn.Module, dtype: torch.dtype, n_tokens: int, *, extra_headroom_bytes: int = 0
-) -> bool:
+) -> tuple[bool, bool]:
     """Overlap frozen ``gate_up_proj`` dequantization on a side stream with preceding attention, layernorm, router,
-    DeepEP dispatch, and token permute."""
+    DeepEP dispatch, and token permute. Returns ``(prefetched, should_retry)`` so callers skip a post-attention retry
+    when the layer has no frozen bank or ``gate_up_proj`` is already persistently cached."""
     if (
         not getattr(mlp, "has_frozen_banks", False)
         or not getattr(mlp, "_use_grouped_mm", False)
         or not hasattr(mlp, "build_frozen_bank")
     ):
-        return False
-    return prefetch_frozen_bank(
-        mlp.build_frozen_bank("gate_up_proj"),
+        return False, False
+    bank = mlp.build_frozen_bank("gate_up_proj")
+    if has_persistent_frozen_bank(bank, dtype):
+        return False, False
+    prefetched = prefetch_frozen_bank(
+        bank,
         dtype,
         n_tokens=n_tokens,
         extra_headroom_bytes=extra_headroom_bytes,
     )
+    return prefetched, not prefetched
 
 
 def _decoder_layer_blocks_forward(
@@ -1052,9 +1061,10 @@ def _decoder_layer_blocks_forward(
     early_attn_headroom = (512 << 20) + 8 * hidden_bytes
     prefetch_device = hidden_states.device
     prefetched = False
+    retry_prefetch = False
     try:
         if cache is None:
-            prefetched = _maybe_prefetch_mlp_frozen_bank(
+            prefetched, retry_prefetch = _maybe_prefetch_mlp_frozen_bank(
                 self.mlp, dtype, n_tokens, extra_headroom_bytes=dispatch_headroom + early_attn_headroom
             )
         if isinstance(self, inkling2_modeling.Inkling2FullDecoderLayer):
@@ -1137,8 +1147,8 @@ def _decoder_layer_blocks_forward(
                 extra=extra,
                 skip_add_res_grad_box=attn_skip_box if defer_attn_res_grad else None,
             )
-        if not prefetched:
-            prefetched = _maybe_prefetch_mlp_frozen_bank(
+        if retry_prefetch:
+            prefetched, _ = _maybe_prefetch_mlp_frozen_bank(
                 self.mlp, dtype, n_tokens, extra_headroom_bytes=dispatch_headroom
             )
         skip_box: list[torch.Tensor | None] | None = [None] if (grad_enabled and residual.requires_grad) else None
@@ -1281,48 +1291,52 @@ def _text_model_forward(upstream):
             )
         if (input_ids is None) ^ (inputs_embeds is not None):
             raise ValueError("You must specify exactly one of input_ids or inputs_embeds")
+        # Probe 2D attention_mask BEFORE embed_tokens so any all-ones check runs on an empty queue rather than
+        # stalling behind FSDP2's frozen embed_tokens all-gather.
+        causal_mask_mapping = attention_mask if isinstance(attention_mask, dict) else None
+        if (
+            causal_mask_mapping is None
+            and self.config._attn_implementation == INKLING2_RELATIVE_FLEX
+            and (attention_mask is None or (isinstance(attention_mask, torch.Tensor) and attention_mask.ndim == 2))
+        ):
+            # Under inkling2_relative_flex with cache=None, all three mask builders reduce to None (when unpadded)
+            # or the 2D padding mask; check all-ones at most once when host probing is allowed.
+            can_probe_mask = attention_mask is not None and (
+                not torch.compiler.is_compiling()
+                and not (
+                    attention_mask.is_cuda
+                    and (torch.cuda.is_current_stream_capturing() or torch.cuda.get_sync_debug_mode() != 0)
+                )
+            )
+            if attention_mask is None or (can_probe_mask and bool((attention_mask == 1).all())):
+                causal_mask_mapping = {
+                    "full_attention": None,
+                    "sliding_attention": None,
+                    "linear_attention": None,
+                }
+            else:
+                causal_mask_mapping = {
+                    "full_attention": attention_mask,
+                    "sliding_attention": attention_mask,
+                    "linear_attention": attention_mask.bool().contiguous(),
+                }
         if inputs_embeds is None:
             inputs_embeds = self.embed_tokens(input_ids)
         if position_ids is None:
             position_ids = torch.arange(inputs_embeds.shape[1], device=inputs_embeds.device).unsqueeze(0)
-        if not isinstance(causal_mask_mapping := attention_mask, dict):
-            if self.config._attn_implementation == INKLING2_RELATIVE_FLEX and (
-                attention_mask is None or (isinstance(attention_mask, torch.Tensor) and attention_mask.ndim == 2)
-            ):
-                # Under inkling2_relative_flex with cache=None, all three mask builders reduce to None (when unpadded)
-                # or the 2D padding mask; check all-ones at most once when host probing is allowed.
-                can_probe_mask = attention_mask is not None and (
-                    not torch.compiler.is_compiling()
-                    and not (
-                        attention_mask.is_cuda
-                        and (torch.cuda.is_current_stream_capturing() or torch.cuda.get_sync_debug_mode() != 0)
-                    )
-                )
-                if attention_mask is None or (can_probe_mask and bool((attention_mask == 1).all())):
-                    causal_mask_mapping = {
-                        "full_attention": None,
-                        "sliding_attention": None,
-                        "linear_attention": None,
-                    }
-                else:
-                    causal_mask_mapping = {
-                        "full_attention": attention_mask,
-                        "sliding_attention": attention_mask,
-                        "linear_attention": attention_mask.bool().contiguous(),
-                    }
-            else:
-                mask_kwargs = {
-                    "config": self.config,
-                    "inputs_embeds": inputs_embeds,
-                    "attention_mask": attention_mask,
-                    "cache": None,
-                    "position_ids": position_ids,
-                }
-                causal_mask_mapping = {
-                    "full_attention": inkling2_modeling.create_causal_mask(**mask_kwargs),
-                    "sliding_attention": inkling2_modeling.create_sliding_window_causal_mask(**mask_kwargs),
-                    "linear_attention": inkling2_modeling.create_recurrent_attention_mask(**mask_kwargs),
-                }
+        if causal_mask_mapping is None:
+            mask_kwargs = {
+                "config": self.config,
+                "inputs_embeds": inputs_embeds,
+                "attention_mask": attention_mask,
+                "cache": None,
+                "position_ids": position_ids,
+            }
+            causal_mask_mapping = {
+                "full_attention": inkling2_modeling.create_causal_mask(**mask_kwargs),
+                "sliding_attention": inkling2_modeling.create_sliding_window_causal_mask(**mask_kwargs),
+                "linear_attention": inkling2_modeling.create_recurrent_attention_mask(**mask_kwargs),
+            }
         relative_distance_mapping = {
             "full_attention": inkling2_modeling.get_relative_distance(inputs_embeds, None, is_sliding=False),
             "sliding_attention": inkling2_modeling.get_relative_distance(inputs_embeds, None, is_sliding=True),

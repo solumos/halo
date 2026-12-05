@@ -760,6 +760,13 @@ def _pop_chained_prefetch_bank(bank: FrozenExpertBank, out_dtype: torch.dtype) -
         return entry[2]
 
 
+def has_persistent_frozen_bank(bank: FrozenExpertBank, out_dtype: torch.dtype) -> bool:
+    """Return whether ``bank`` currently has a live persistent dequantized weight in ``out_dtype``."""
+    if not _persistent_cache or not bank.data.is_cuda:
+        return False
+    return _lookup_persistent_weight(bank, out_dtype) is not None
+
+
 def prefetch_frozen_bank(
     bank: FrozenExpertBank,
     out_dtype: torch.dtype,

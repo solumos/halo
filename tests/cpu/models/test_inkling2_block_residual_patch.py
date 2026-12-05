@@ -8,8 +8,17 @@ from unittest import mock
 import pytest
 import torch
 import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
+import triton
 from transformers.models.inkling2.modeling_inkling2 import Inkling2BlockAttentionResidual
+from triton.backends.compiler import GPUTarget
+from triton.compiler import ASTSource
 
+from halo.kernels.inkling2_residual import (
+    _q_pad,
+    _residual_fused_bwd_kernel,
+    _residual_fused_fwd_kernel,
+    _residual_fused_launch,
+)
 from halo.models.families.inkling2 import (
     UPSTREAM_BLOCK_ATTENTION_RESIDUAL_FORWARD,
     UPSTREAM_TEXT_MODEL_FORWARD,
@@ -101,6 +110,98 @@ def test_zero_copy_text_model_matches_upstream_under_checkpointing(use_reentrant
 def test_apply_installs_the_residual_patch():
     apply_inkling2_patches()
     assert Inkling2BlockAttentionResidual.forward is _block_attention_residual_forward
+
+
+def test_split_tile_residual_ptx_barriers_and_no_local_spills():
+    """Verify 2D-packed SPLIT_TILE (4608=4096+512) residual kernels compile cleanly on SM90/100/103 with low
+    cross-warp ``bar.sync`` counts and zero ``.local`` register spills."""
+    hidden = 4608
+    for cc in (90, 100, 103):
+        target = GPUTarget("cuda", cc, 32)
+        for num_q in (1, 3):
+            single, split, bh, bh1, warps_fwd = _residual_fused_launch(hidden, num_q, True, backward=False)
+            assert not single and split and bh == 4096 and bh1 == 512
+            fwd_src = ASTSource(
+                fn=_residual_fused_fwd_kernel,
+                signature={
+                    **{f"b{i}_ptr": "*bf16" for i in range(8)},
+                    "partial_ptr": "*fp32",
+                    "queries_ptr": "*fp32",
+                    "norm_w_ptr": "*fp32",
+                    "rstd_ptr": "*fp32",
+                    "logits_ptr": "*fp32",
+                    "weights_ptr": "*fp32",
+                    "out_rstd_ptr": "*fp32",
+                    "out_ptr": "*bf16",
+                    "num_rows": "i32",
+                    "num_blocks": "i32",
+                    "block_row_stride": "i32",
+                    "hidden": "i32",
+                    "eps": "fp32",
+                    "norm_eps": "fp32",
+                    "scale": "fp32",
+                },
+                constexprs={
+                    "FUSE_RMS_NORM": True,
+                    "SINGLE_TILE": False,
+                    "SAVE_STATS": True,
+                    "NUM_Q": num_q,
+                    "Q_PAD": _q_pad(num_q),
+                    "BLOCK_H": bh,
+                    "SPLIT_TILE": True,
+                    "BLOCK_H1": bh1,
+                },
+            )
+            compiled_fwd = triton.compile(fwd_src, target=target, options={"num_warps": warps_fwd})
+            ptx_fwd = compiled_fwd.asm["ptx"]
+            bars_fwd = ptx_fwd.count("bar.sync")
+            assert ".local" not in ptx_fwd, f"SM{cc} fwd num_q={num_q} spilled to .local!"
+            assert bars_fwd <= 25, f"SM{cc} fwd num_q={num_q} too many bar.sync: {bars_fwd}"
+
+            _, _, _, _, warps_bwd = _residual_fused_launch(hidden, num_q, True, backward=True)
+            bwd_src = ASTSource(
+                fn=_residual_fused_bwd_kernel,
+                signature={
+                    **{f"b{i}_ptr": "*bf16" for i in range(8)},
+                    "partial_ptr": "*fp32",
+                    "queries_ptr": "*fp32",
+                    "norm_w_ptr": "*fp32",
+                    "grad_out_ptr": "*bf16",
+                    "rstd_ptr": "*fp32",
+                    "logits_ptr": "*fp32",
+                    "weights_ptr": "*fp32",
+                    "out_rstd_ptr": "*fp32",
+                    "da_ptr": "*fp32",
+                    "dnw_ptr": "*fp32",
+                    **{f"dx{i}_ptr": "*bf16" for i in range(8)},
+                    "dx_partial_ptr": "*fp32",
+                    "skip_dxp_ptr": "*bf16",
+                    "num_rows": "i32",
+                    "num_blocks": "i32",
+                    "block_row_stride": "i32",
+                    "write_mask": "i32",
+                    "hidden": "i32",
+                    "scale": "fp32",
+                },
+                constexprs={
+                    "FUSE_RMS_NORM": True,
+                    "SINGLE_TILE": False,
+                    "HAS_SKIP_DXP": True,
+                    "ACCUM_DX_BLOCKS": True,
+                    "SAVE_DA": False,
+                    "SAVE_DNW": False,
+                    "NUM_Q": num_q,
+                    "Q_PAD": _q_pad(num_q),
+                    "BLOCK_H": bh,
+                    "SPLIT_TILE": True,
+                    "BLOCK_H1": bh1,
+                },
+            )
+            compiled_bwd = triton.compile(bwd_src, target=target, options={"num_warps": warps_bwd})
+            ptx_bwd = compiled_bwd.asm["ptx"]
+            bars_bwd = ptx_bwd.count("bar.sync")
+            assert ".local" not in ptx_bwd, f"SM{cc} bwd num_q={num_q} spilled to .local!"
+            assert bars_bwd <= 30, f"SM{cc} bwd num_q={num_q} too many bar.sync: {bars_bwd}"
 
 
 if __name__ == "__main__":

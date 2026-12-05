@@ -112,6 +112,7 @@ def _l2_clip_fwd_kernel(
     TRANSPOSE_OUT: tl.constexpr,
     SAVE_NORM: tl.constexpr,
     EVEN_D: tl.constexpr,
+    EVICT_STREAMING: tl.constexpr,
     BLOCK_R: tl.constexpr,
     BLOCK_D: tl.constexpr,
 ):
@@ -125,9 +126,13 @@ def _l2_clip_fwd_kernel(
     mask = tok_mask[:, None] if EVEN_D else (tok_mask[:, None] & col_mask[None, :])
 
     row_idx = tok_off * num_heads + head
-    x = tl.load(
-        x_ptr + row_idx[:, None] * dim + cols[None, :], mask=mask, other=0.0, eviction_policy="evict_first"
-    ).to(tl.float32)
+    # Sub-128B head rows (e.g. rel_bias D=16 bf16 = 32B) share cache lines across sibling head CTAs; avoid evicting them.
+    if EVICT_STREAMING:
+        x = tl.load(
+            x_ptr + row_idx[:, None] * dim + cols[None, :], mask=mask, other=0.0, eviction_policy="evict_first"
+        ).to(tl.float32)
+    else:
+        x = tl.load(x_ptr + row_idx[:, None] * dim + cols[None, :], mask=mask, other=0.0).to(tl.float32)
     if HAS_SCALE:
         if EVEN_D:
             s = tl.load(scale_ptr + head * dim + cols).to(tl.float32)
@@ -160,12 +165,15 @@ def _l2_clip_fwd_kernel(
         out_row = (b * num_heads + head) * seq_len + t
     else:
         out_row = row_idx
-    tl.store(
-        out_ptr + out_row[:, None] * dim + cols[None, :],
-        y.to(out_ptr.dtype.element_ty),
-        mask=mask,
-        eviction_policy="evict_first",
-    )
+    if TRANSPOSE_OUT or EVICT_STREAMING:
+        tl.store(
+            out_ptr + out_row[:, None] * dim + cols[None, :],
+            y.to(out_ptr.dtype.element_ty),
+            mask=mask,
+            eviction_policy="evict_first",
+        )
+    else:
+        tl.store(out_ptr + out_row[:, None] * dim + cols[None, :], y.to(out_ptr.dtype.element_ty), mask=mask)
 
 
 @triton.jit(do_not_specialize=["n_tokens", "seq_len", "num_heads", "pos_batch_stride", "pos_seq_stride"])
@@ -194,6 +202,7 @@ def _l2_clip_bwd_kernel(
     WRITE_X: tl.constexpr,
     WRITE_SCALE: tl.constexpr,
     EVEN_D: tl.constexpr,
+    EVICT_STREAMING: tl.constexpr,
     BLOCK_R: tl.constexpr,
     BLOCK_D: tl.constexpr,
 ):
@@ -216,9 +225,12 @@ def _l2_clip_bwd_kernel(
         dy_row = (b * num_heads + head) * seq_len + t
     else:
         dy_row = row_idx
-    dy = tl.load(
-        dy_ptr + dy_row[:, None] * dim + cols[None, :], mask=mask, other=0.0, eviction_policy="evict_first"
-    ).to(tl.float32)
+    if TRANSPOSE_OUT or EVICT_STREAMING:
+        dy = tl.load(
+            dy_ptr + dy_row[:, None] * dim + cols[None, :], mask=mask, other=0.0, eviction_policy="evict_first"
+        ).to(tl.float32)
+    else:
+        dy = tl.load(dy_ptr + dy_row[:, None] * dim + cols[None, :], mask=mask, other=0.0).to(tl.float32)
 
     if HAS_LOG_SCALE:
         pos = tl.load(pos_ptr + b * pos_batch_stride + t * pos_seq_stride, mask=tok_mask, other=0).to(tl.float32)
@@ -235,12 +247,15 @@ def _l2_clip_bwd_kernel(
         # When scale is frozen (LoRA), backward reads saved (out, norm) instead of pre-norm x: tau cancels in
         # dot = sum((dy * tau) * (y_out / tau)) = sum(dy * y_out), avoiding 128 vector divisions per row.
         norm = tl.load(norm_ptr + head * n_tokens + tok_off, mask=tok_mask, other=0.0, eviction_policy="evict_first")
-        y_out = tl.load(
-            x_or_out_ptr + dy_row[:, None] * dim + cols[None, :],
-            mask=mask,
-            other=0.0,
-            eviction_policy="evict_first",
-        ).to(tl.float32)
+        if TRANSPOSE_OUT or EVICT_STREAMING:
+            y_out = tl.load(
+                x_or_out_ptr + dy_row[:, None] * dim + cols[None, :],
+                mask=mask,
+                other=0.0,
+                eviction_policy="evict_first",
+            ).to(tl.float32)
+        else:
+            y_out = tl.load(x_or_out_ptr + dy_row[:, None] * dim + cols[None, :], mask=mask, other=0.0).to(tl.float32)
         denom = norm + _L2_CLIP_EPS
         raw_c = threshold / denom
         clipped = raw_c < 1.0
@@ -254,12 +269,15 @@ def _l2_clip_bwd_kernel(
             du = dy * c[:, None] - y_out * proj[:, None]
     else:
         g = dy * tau[:, None] if HAS_LOG_SCALE else dy
-        x = tl.load(
-            x_or_out_ptr + row_idx[:, None] * dim + cols[None, :],
-            mask=mask,
-            other=0.0,
-            eviction_policy="evict_first",
-        ).to(tl.float32)
+        if EVICT_STREAMING:
+            x = tl.load(
+                x_or_out_ptr + row_idx[:, None] * dim + cols[None, :],
+                mask=mask,
+                other=0.0,
+                eviction_policy="evict_first",
+            ).to(tl.float32)
+        else:
+            x = tl.load(x_or_out_ptr + row_idx[:, None] * dim + cols[None, :], mask=mask, other=0.0).to(tl.float32)
         u = x * s[None, :] if HAS_SCALE else x
         norm = tl.sqrt(tl.sum(u * u, axis=1))
         denom = norm + _L2_CLIP_EPS
@@ -273,12 +291,15 @@ def _l2_clip_bwd_kernel(
 
     if WRITE_X:
         dx = du * s[None, :] if HAS_SCALE else du
-        tl.store(
-            dx_ptr + row_idx[:, None] * dim + cols[None, :],
-            dx.to(dx_ptr.dtype.element_ty),
-            mask=mask,
-            eviction_policy="evict_first",
-        )
+        if EVICT_STREAMING:
+            tl.store(
+                dx_ptr + row_idx[:, None] * dim + cols[None, :],
+                dx.to(dx_ptr.dtype.element_ty),
+                mask=mask,
+                eviction_policy="evict_first",
+            )
+        else:
+            tl.store(dx_ptr + row_idx[:, None] * dim + cols[None, :], dx.to(dx_ptr.dtype.element_ty), mask=mask)
     if WRITE_SCALE and not FROM_OUT:
         ds = tl.sum(tl.where(mask, du * x, 0.0), axis=0)
         tl.store(ds_part_ptr + (tok_block * num_heads + head) * dim + cols, ds, mask=col_mask)
@@ -426,6 +447,7 @@ class _FusedL2Clip(torch.autograd.Function):
                 TRANSPOSE_OUT=transpose_out,
                 SAVE_NORM=save_norm,
                 EVEN_D=dim == block_d,
+                EVICT_STREAMING=dim * x.element_size() >= 128,
                 BLOCK_R=block_r,
                 BLOCK_D=block_d,
             )
@@ -497,6 +519,7 @@ class _FusedL2Clip(torch.autograd.Function):
                 WRITE_X=need_x,
                 WRITE_SCALE=need_s and not from_out,
                 EVEN_D=dim == ctx.block_d,
+                EVICT_STREAMING=dim * x_or_out.element_size() >= 128,
                 BLOCK_R=ctx.block_r,
                 BLOCK_D=ctx.block_d,
                 num_warps=bwd_warps,
@@ -564,13 +587,13 @@ def warm_inkling2_norm_kernels(
     """Precompile Inkling 2's unweighted RMSNorm and L2-clip kernels for the model's ``head_dims`` at load."""
     if device.type != "cuda" or dtype not in _SUPPORTED_DTYPES:
         return
-    warmed_keys: set[tuple[int, bool, bool, bool]] = set()
+    warmed_keys: set[tuple[int, bool, bool, bool, bool]] = set()
     with torch.enable_grad():
         for dim in sorted(head_dims):
             if dim <= 0 or dim > _MAX_HEAD_DIM:
                 continue
             block_d = triton.next_power_of_2(max(dim, 16))
-            key = (block_d, dim == block_d, dim % 16 == 0, dim == 1)
+            key = (block_d, dim == block_d, dim % 16 == 0, dim == 1, dim * dtype.itemsize >= 128)
             if key in warmed_keys:
                 continue
             warmed_keys.add(key)

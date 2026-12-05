@@ -95,6 +95,46 @@ def _pad_block_ptrs(blocks: list[torch.Tensor], dummy: torch.Tensor) -> tuple[to
     return tuple(blocks[i] if i < len(blocks) else dummy for i in range(_MAX_DIRECT_BLOCKS))
 
 
+@triton.jit
+def _split_sum1(a0, a1, SPLIT_R: tl.constexpr, BLOCK_H1: tl.constexpr):
+    """Fold ``(BLOCK_H,) + (BLOCK_H1,)`` locally in registers before one cross-warp reduction."""
+    return tl.sum(tl.sum(tl.reshape(a0, (SPLIT_R, BLOCK_H1)), axis=0) + a1, axis=0)
+
+
+@triton.jit
+def _split_sum2(a0, a1, b0, b1, SPLIT_R: tl.constexpr, BLOCK_H1: tl.constexpr):
+    """Fold two split vectors locally in registers and reduce both in one cross-warp ``tl.sum``."""
+    fa = tl.sum(tl.reshape(a0, (SPLIT_R, BLOCK_H1)), axis=0) + a1
+    fb = tl.sum(tl.reshape(b0, (SPLIT_R, BLOCK_H1)), axis=0) + b1
+    return tl.split(tl.sum(tl.join(fa, fb), axis=0))
+
+
+@triton.jit
+def _split_sum3(a0, a1, b0, b1, c0, c1, SPLIT_R: tl.constexpr, BLOCK_H1: tl.constexpr):
+    """Fold three split vectors locally in registers and reduce all three in one cross-warp ``tl.sum``."""
+    fa = tl.sum(tl.reshape(a0, (SPLIT_R, BLOCK_H1)), axis=0) + a1
+    fb = tl.sum(tl.reshape(b0, (SPLIT_R, BLOCK_H1)), axis=0) + b1
+    fc = tl.sum(tl.reshape(c0, (SPLIT_R, BLOCK_H1)), axis=0) + c1
+    fz = tl.zeros((BLOCK_H1,), dtype=tl.float32)
+    s_ab, s_cd = tl.split(tl.sum(tl.join(tl.join(fa, fb), tl.join(fc, fz)), axis=0))
+    sa, sb = tl.split(s_ab)
+    sc, _ = tl.split(s_cd)
+    return sa, sb, sc
+
+
+@triton.jit
+def _split_sum4(a0, a1, b0, b1, c0, c1, d0, d1, SPLIT_R: tl.constexpr, BLOCK_H1: tl.constexpr):
+    """Fold four split vectors locally in registers and reduce all four in one cross-warp ``tl.sum``."""
+    fa = tl.sum(tl.reshape(a0, (SPLIT_R, BLOCK_H1)), axis=0) + a1
+    fb = tl.sum(tl.reshape(b0, (SPLIT_R, BLOCK_H1)), axis=0) + b1
+    fc = tl.sum(tl.reshape(c0, (SPLIT_R, BLOCK_H1)), axis=0) + c1
+    fd = tl.sum(tl.reshape(d0, (SPLIT_R, BLOCK_H1)), axis=0) + d1
+    s_ab, s_cd = tl.split(tl.sum(tl.join(tl.join(fa, fb), tl.join(fc, fd)), axis=0))
+    sa, sb = tl.split(s_ab)
+    sc, sd = tl.split(s_cd)
+    return sa, sb, sc, sd
+
+
 @triton.jit(do_not_specialize=["num_rows", "num_blocks", "block_row_stride"])
 def _residual_fused_fwd_kernel(
     b0_ptr,
@@ -157,54 +197,46 @@ def _residual_fused_fwd_kernel(
         dot_p = tl.full([], 0.0, tl.float32)
 
         if SPLIT_TILE:
+            SPLIT_R: tl.constexpr = BLOCK_H // BLOCK_H1
             cols0 = tl.arange(0, BLOCK_H)
             cols1 = BLOCK_H + tl.arange(0, BLOCK_H1)
             qv0 = tl.load(queries_ptr + cols0).to(tl.float32)
             qv1 = tl.load(queries_ptr + cols1).to(tl.float32)
             xp0 = tl.load(partial_ptr + p_off + cols0).to(tl.float32)
             xp1 = tl.load(partial_ptr + p_off + cols1).to(tl.float32)
-            sq_p = tl.sum(xp0 * xp0, axis=0) + tl.sum(xp1 * xp1, axis=0)
-            dot_p = tl.sum(xp0 * qv0, axis=0) + tl.sum(xp1 * qv1, axis=0)
+            sq_p, dot_p = _split_sum2(xp0 * xp0, xp1 * xp1, xp0 * qv0, xp1 * qv1, SPLIT_R, BLOCK_H1)
             if num_blocks > 0:
                 x0 = tl.load(b0_ptr + b_off + cols0).to(tl.float32)
                 x1 = tl.load(b0_ptr + b_off + cols1).to(tl.float32)
-                sq0 = tl.sum(x0 * x0, axis=0) + tl.sum(x1 * x1, axis=0)
-                dot0 = tl.sum(x0 * qv0, axis=0) + tl.sum(x1 * qv1, axis=0)
+                sq0, dot0 = _split_sum2(x0 * x0, x1 * x1, x0 * qv0, x1 * qv1, SPLIT_R, BLOCK_H1)
             if num_blocks > 1:
                 x0 = tl.load(b1_ptr + b_off + cols0).to(tl.float32)
                 x1 = tl.load(b1_ptr + b_off + cols1).to(tl.float32)
-                sq1 = tl.sum(x0 * x0, axis=0) + tl.sum(x1 * x1, axis=0)
-                dot1 = tl.sum(x0 * qv0, axis=0) + tl.sum(x1 * qv1, axis=0)
+                sq1, dot1 = _split_sum2(x0 * x0, x1 * x1, x0 * qv0, x1 * qv1, SPLIT_R, BLOCK_H1)
             if num_blocks > 2:
                 x0 = tl.load(b2_ptr + b_off + cols0).to(tl.float32)
                 x1 = tl.load(b2_ptr + b_off + cols1).to(tl.float32)
-                sq2 = tl.sum(x0 * x0, axis=0) + tl.sum(x1 * x1, axis=0)
-                dot2 = tl.sum(x0 * qv0, axis=0) + tl.sum(x1 * qv1, axis=0)
+                sq2, dot2 = _split_sum2(x0 * x0, x1 * x1, x0 * qv0, x1 * qv1, SPLIT_R, BLOCK_H1)
             if num_blocks > 3:
                 x0 = tl.load(b3_ptr + b_off + cols0).to(tl.float32)
                 x1 = tl.load(b3_ptr + b_off + cols1).to(tl.float32)
-                sq3 = tl.sum(x0 * x0, axis=0) + tl.sum(x1 * x1, axis=0)
-                dot3 = tl.sum(x0 * qv0, axis=0) + tl.sum(x1 * qv1, axis=0)
+                sq3, dot3 = _split_sum2(x0 * x0, x1 * x1, x0 * qv0, x1 * qv1, SPLIT_R, BLOCK_H1)
             if num_blocks > 4:
                 x0 = tl.load(b4_ptr + b_off + cols0).to(tl.float32)
                 x1 = tl.load(b4_ptr + b_off + cols1).to(tl.float32)
-                sq4 = tl.sum(x0 * x0, axis=0) + tl.sum(x1 * x1, axis=0)
-                dot4 = tl.sum(x0 * qv0, axis=0) + tl.sum(x1 * qv1, axis=0)
+                sq4, dot4 = _split_sum2(x0 * x0, x1 * x1, x0 * qv0, x1 * qv1, SPLIT_R, BLOCK_H1)
             if num_blocks > 5:
                 x0 = tl.load(b5_ptr + b_off + cols0).to(tl.float32)
                 x1 = tl.load(b5_ptr + b_off + cols1).to(tl.float32)
-                sq5 = tl.sum(x0 * x0, axis=0) + tl.sum(x1 * x1, axis=0)
-                dot5 = tl.sum(x0 * qv0, axis=0) + tl.sum(x1 * qv1, axis=0)
+                sq5, dot5 = _split_sum2(x0 * x0, x1 * x1, x0 * qv0, x1 * qv1, SPLIT_R, BLOCK_H1)
             if num_blocks > 6:
                 x0 = tl.load(b6_ptr + b_off + cols0).to(tl.float32)
                 x1 = tl.load(b6_ptr + b_off + cols1).to(tl.float32)
-                sq6 = tl.sum(x0 * x0, axis=0) + tl.sum(x1 * x1, axis=0)
-                dot6 = tl.sum(x0 * qv0, axis=0) + tl.sum(x1 * qv1, axis=0)
+                sq6, dot6 = _split_sum2(x0 * x0, x1 * x1, x0 * qv0, x1 * qv1, SPLIT_R, BLOCK_H1)
             if num_blocks > 7:
                 x0 = tl.load(b7_ptr + b_off + cols0).to(tl.float32)
                 x1 = tl.load(b7_ptr + b_off + cols1).to(tl.float32)
-                sq7 = tl.sum(x0 * x0, axis=0) + tl.sum(x1 * x1, axis=0)
-                dot7 = tl.sum(x0 * qv0, axis=0) + tl.sum(x1 * qv1, axis=0)
+                sq7, dot7 = _split_sum2(x0 * x0, x1 * x1, x0 * qv0, x1 * qv1, SPLIT_R, BLOCK_H1)
         elif SINGLE_TILE:
             cols = tl.arange(0, BLOCK_H)
             in_col = cols < hidden
@@ -420,7 +452,7 @@ def _residual_fused_fwd_kernel(
                 acc0 += c7 * tl.load(b7_ptr + b_off + cols0).to(tl.float32)
                 acc1 += c7 * tl.load(b7_ptr + b_off + cols1).to(tl.float32)
             if FUSE_RMS_NORM:
-                out_rstd = tl.rsqrt((tl.sum(acc0 * acc0, axis=0) + tl.sum(acc1 * acc1, axis=0)) * inv_h + norm_eps)
+                out_rstd = tl.rsqrt(_split_sum1(acc0 * acc0, acc1 * acc1, SPLIT_R, BLOCK_H1) * inv_h + norm_eps)
                 if SAVE_STATS:
                     tl.store(out_rstd_ptr + row, out_rstd)
                 nw0 = tl.load(norm_w_ptr + cols0).to(tl.float32)
@@ -541,6 +573,7 @@ def _residual_fused_fwd_kernel(
                     acc += c7 * tl.load(b7_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32)
                 tl.store(out_ptr + p_off + cols, acc, mask=in_col)
     elif NUM_Q == 3 and SPLIT_TILE:
+        SPLIT_R: tl.constexpr = BLOCK_H // BLOCK_H1
         cols0 = tl.arange(0, BLOCK_H)
         cols1 = BLOCK_H + tl.arange(0, BLOCK_H1)
         q0_0 = tl.load(queries_ptr + cols0).to(tl.float32)
@@ -552,10 +585,18 @@ def _residual_fused_fwd_kernel(
 
         xp0 = tl.load(partial_ptr + p_off + cols0).to(tl.float32)
         xp1 = tl.load(partial_ptr + p_off + cols1).to(tl.float32)
-        sq_p = tl.sum(xp0 * xp0, axis=0) + tl.sum(xp1 * xp1, axis=0)
-        dp0 = tl.sum(xp0 * q0_0, axis=0) + tl.sum(xp1 * q0_1, axis=0)
-        dp1 = tl.sum(xp0 * q1_0, axis=0) + tl.sum(xp1 * q1_1, axis=0)
-        dp2 = tl.sum(xp0 * q2_0, axis=0) + tl.sum(xp1 * q2_1, axis=0)
+        sq_p, dp0, dp1, dp2 = _split_sum4(
+            xp0 * xp0,
+            xp1 * xp1,
+            xp0 * q0_0,
+            xp1 * q0_1,
+            xp0 * q1_0,
+            xp1 * q1_1,
+            xp0 * q2_0,
+            xp1 * q2_1,
+            SPLIT_R,
+            BLOCK_H1,
+        )
 
         d0_0 = tl.full([], 0.0, tl.float32)
         d0_1 = tl.full([], 0.0, tl.float32)
@@ -585,59 +626,51 @@ def _residual_fused_fwd_kernel(
         if num_blocks > 0:
             x0 = tl.load(b0_ptr + b_off + cols0).to(tl.float32)
             x1 = tl.load(b0_ptr + b_off + cols1).to(tl.float32)
-            sq0 = tl.sum(x0 * x0, axis=0) + tl.sum(x1 * x1, axis=0)
-            d0_0 = tl.sum(x0 * q0_0, axis=0) + tl.sum(x1 * q0_1, axis=0)
-            d0_1 = tl.sum(x0 * q1_0, axis=0) + tl.sum(x1 * q1_1, axis=0)
-            d0_2 = tl.sum(x0 * q2_0, axis=0) + tl.sum(x1 * q2_1, axis=0)
+            sq0, d0_0, d0_1, d0_2 = _split_sum4(
+                x0 * x0, x1 * x1, x0 * q0_0, x1 * q0_1, x0 * q1_0, x1 * q1_1, x0 * q2_0, x1 * q2_1, SPLIT_R, BLOCK_H1
+            )
         if num_blocks > 1:
             x0 = tl.load(b1_ptr + b_off + cols0).to(tl.float32)
             x1 = tl.load(b1_ptr + b_off + cols1).to(tl.float32)
-            sq1 = tl.sum(x0 * x0, axis=0) + tl.sum(x1 * x1, axis=0)
-            d1_0 = tl.sum(x0 * q0_0, axis=0) + tl.sum(x1 * q0_1, axis=0)
-            d1_1 = tl.sum(x0 * q1_0, axis=0) + tl.sum(x1 * q1_1, axis=0)
-            d1_2 = tl.sum(x0 * q2_0, axis=0) + tl.sum(x1 * q2_1, axis=0)
+            sq1, d1_0, d1_1, d1_2 = _split_sum4(
+                x0 * x0, x1 * x1, x0 * q0_0, x1 * q0_1, x0 * q1_0, x1 * q1_1, x0 * q2_0, x1 * q2_1, SPLIT_R, BLOCK_H1
+            )
         if num_blocks > 2:
             x0 = tl.load(b2_ptr + b_off + cols0).to(tl.float32)
             x1 = tl.load(b2_ptr + b_off + cols1).to(tl.float32)
-            sq2 = tl.sum(x0 * x0, axis=0) + tl.sum(x1 * x1, axis=0)
-            d2_0 = tl.sum(x0 * q0_0, axis=0) + tl.sum(x1 * q0_1, axis=0)
-            d2_1 = tl.sum(x0 * q1_0, axis=0) + tl.sum(x1 * q1_1, axis=0)
-            d2_2 = tl.sum(x0 * q2_0, axis=0) + tl.sum(x1 * q2_1, axis=0)
+            sq2, d2_0, d2_1, d2_2 = _split_sum4(
+                x0 * x0, x1 * x1, x0 * q0_0, x1 * q0_1, x0 * q1_0, x1 * q1_1, x0 * q2_0, x1 * q2_1, SPLIT_R, BLOCK_H1
+            )
         if num_blocks > 3:
             x0 = tl.load(b3_ptr + b_off + cols0).to(tl.float32)
             x1 = tl.load(b3_ptr + b_off + cols1).to(tl.float32)
-            sq3 = tl.sum(x0 * x0, axis=0) + tl.sum(x1 * x1, axis=0)
-            d3_0 = tl.sum(x0 * q0_0, axis=0) + tl.sum(x1 * q0_1, axis=0)
-            d3_1 = tl.sum(x0 * q1_0, axis=0) + tl.sum(x1 * q1_1, axis=0)
-            d3_2 = tl.sum(x0 * q2_0, axis=0) + tl.sum(x1 * q2_1, axis=0)
+            sq3, d3_0, d3_1, d3_2 = _split_sum4(
+                x0 * x0, x1 * x1, x0 * q0_0, x1 * q0_1, x0 * q1_0, x1 * q1_1, x0 * q2_0, x1 * q2_1, SPLIT_R, BLOCK_H1
+            )
         if num_blocks > 4:
             x0 = tl.load(b4_ptr + b_off + cols0).to(tl.float32)
             x1 = tl.load(b4_ptr + b_off + cols1).to(tl.float32)
-            sq4 = tl.sum(x0 * x0, axis=0) + tl.sum(x1 * x1, axis=0)
-            d4_0 = tl.sum(x0 * q0_0, axis=0) + tl.sum(x1 * q0_1, axis=0)
-            d4_1 = tl.sum(x0 * q1_0, axis=0) + tl.sum(x1 * q1_1, axis=0)
-            d4_2 = tl.sum(x0 * q2_0, axis=0) + tl.sum(x1 * q2_1, axis=0)
+            sq4, d4_0, d4_1, d4_2 = _split_sum4(
+                x0 * x0, x1 * x1, x0 * q0_0, x1 * q0_1, x0 * q1_0, x1 * q1_1, x0 * q2_0, x1 * q2_1, SPLIT_R, BLOCK_H1
+            )
         if num_blocks > 5:
             x0 = tl.load(b5_ptr + b_off + cols0).to(tl.float32)
             x1 = tl.load(b5_ptr + b_off + cols1).to(tl.float32)
-            sq5 = tl.sum(x0 * x0, axis=0) + tl.sum(x1 * x1, axis=0)
-            d5_0 = tl.sum(x0 * q0_0, axis=0) + tl.sum(x1 * q0_1, axis=0)
-            d5_1 = tl.sum(x0 * q1_0, axis=0) + tl.sum(x1 * q1_1, axis=0)
-            d5_2 = tl.sum(x0 * q2_0, axis=0) + tl.sum(x1 * q2_1, axis=0)
+            sq5, d5_0, d5_1, d5_2 = _split_sum4(
+                x0 * x0, x1 * x1, x0 * q0_0, x1 * q0_1, x0 * q1_0, x1 * q1_1, x0 * q2_0, x1 * q2_1, SPLIT_R, BLOCK_H1
+            )
         if num_blocks > 6:
             x0 = tl.load(b6_ptr + b_off + cols0).to(tl.float32)
             x1 = tl.load(b6_ptr + b_off + cols1).to(tl.float32)
-            sq6 = tl.sum(x0 * x0, axis=0) + tl.sum(x1 * x1, axis=0)
-            d6_0 = tl.sum(x0 * q0_0, axis=0) + tl.sum(x1 * q0_1, axis=0)
-            d6_1 = tl.sum(x0 * q1_0, axis=0) + tl.sum(x1 * q1_1, axis=0)
-            d6_2 = tl.sum(x0 * q2_0, axis=0) + tl.sum(x1 * q2_1, axis=0)
+            sq6, d6_0, d6_1, d6_2 = _split_sum4(
+                x0 * x0, x1 * x1, x0 * q0_0, x1 * q0_1, x0 * q1_0, x1 * q1_1, x0 * q2_0, x1 * q2_1, SPLIT_R, BLOCK_H1
+            )
         if num_blocks > 7:
             x0 = tl.load(b7_ptr + b_off + cols0).to(tl.float32)
             x1 = tl.load(b7_ptr + b_off + cols1).to(tl.float32)
-            sq7 = tl.sum(x0 * x0, axis=0) + tl.sum(x1 * x1, axis=0)
-            d7_0 = tl.sum(x0 * q0_0, axis=0) + tl.sum(x1 * q0_1, axis=0)
-            d7_1 = tl.sum(x0 * q1_0, axis=0) + tl.sum(x1 * q1_1, axis=0)
-            d7_2 = tl.sum(x0 * q2_0, axis=0) + tl.sum(x1 * q2_1, axis=0)
+            sq7, d7_0, d7_1, d7_2 = _split_sum4(
+                x0 * x0, x1 * x1, x0 * q0_0, x1 * q0_1, x0 * q1_0, x1 * q1_1, x0 * q2_0, x1 * q2_1, SPLIT_R, BLOCK_H1
+            )
 
         inv_h = 1.0 / hidden
         rstd_p = tl.rsqrt(sq_p * inv_h + eps)
@@ -881,9 +914,16 @@ def _residual_fused_fwd_kernel(
             y2_1 += (w7_2 * rstd7) * x1
 
         if FUSE_RMS_NORM:
-            or0 = tl.rsqrt((tl.sum(y0_0 * y0_0, axis=0) + tl.sum(y0_1 * y0_1, axis=0)) * inv_h + norm_eps)
+            sq_y0, sq_y1, sq_y2 = _split_sum3(
+                y0_0 * y0_0, y0_1 * y0_1, y1_0 * y1_0, y1_1 * y1_1, y2_0 * y2_0, y2_1 * y2_1, SPLIT_R, BLOCK_H1
+            )
+            or0 = tl.rsqrt(sq_y0 * inv_h + norm_eps)
+            or1 = tl.rsqrt(sq_y1 * inv_h + norm_eps)
+            or2 = tl.rsqrt(sq_y2 * inv_h + norm_eps)
             if SAVE_STATS:
                 tl.store(out_rstd_ptr + row * 3 + 0, or0)
+                tl.store(out_rstd_ptr + row * 3 + 1, or1)
+                tl.store(out_rstd_ptr + row * 3 + 2, or2)
             nw0 = tl.load(norm_w_ptr + cols0).to(tl.float32)
             nw1 = tl.load(norm_w_ptr + cols1).to(tl.float32)
             tl.store(
@@ -893,9 +933,6 @@ def _residual_fused_fwd_kernel(
                 out_ptr + p_off + cols1, (y0_1 * or0 * nw1).to(out_ptr.dtype.element_ty), eviction_policy="evict_first"
             )
 
-            or1 = tl.rsqrt((tl.sum(y1_0 * y1_0, axis=0) + tl.sum(y1_1 * y1_1, axis=0)) * inv_h + norm_eps)
-            if SAVE_STATS:
-                tl.store(out_rstd_ptr + row * 3 + 1, or1)
             nw0 = tl.load(norm_w_ptr + hidden + cols0).to(tl.float32)
             nw1 = tl.load(norm_w_ptr + hidden + cols1).to(tl.float32)
             o1 = (row + num_rows) * hidden
@@ -906,9 +943,6 @@ def _residual_fused_fwd_kernel(
                 out_ptr + o1 + cols1, (y1_1 * or1 * nw1).to(out_ptr.dtype.element_ty), eviction_policy="evict_first"
             )
 
-            or2 = tl.rsqrt((tl.sum(y2_0 * y2_0, axis=0) + tl.sum(y2_1 * y2_1, axis=0)) * inv_h + norm_eps)
-            if SAVE_STATS:
-                tl.store(out_rstd_ptr + row * 3 + 2, or2)
             nw0 = tl.load(norm_w_ptr + 2 * hidden + cols0).to(tl.float32)
             nw1 = tl.load(norm_w_ptr + 2 * hidden + cols1).to(tl.float32)
             o2 = (row + num_rows + num_rows) * hidden
@@ -1293,6 +1327,7 @@ def _residual_fused_bwd_kernel(
         dw7 = tl.full([], 0.0, tl.float32)
 
         if SPLIT_TILE:
+            SPLIT_R: tl.constexpr = BLOCK_H // BLOCK_H1
             cols0 = tl.arange(0, BLOCK_H)
             cols1 = BLOCK_H + tl.arange(0, BLOCK_H1)
             xp0 = tl.load(partial_ptr + p_off + cols0).to(tl.float32)
@@ -1344,54 +1379,94 @@ def _residual_fused_bwd_kernel(
                 nw1 = tl.load(norm_w_ptr + cols1).to(tl.float32)
                 g0 = dz0 * nw0
                 g1 = dz1 * nw1
-                gy_dot = tl.sum(g0 * y0, axis=0) + tl.sum(g1 * y1, axis=0)
+                gy_dot = _split_sum1(g0 * y0, g1 * y1, SPLIT_R, BLOCK_H1)
                 c_norm = gy_dot * inv_h * out_rstd * out_rstd
                 dy0 = out_rstd * (g0 - c_norm * y0)
                 dy1 = out_rstd * (g1 - c_norm * y1)
             else:
                 dy0 = tl.load(grad_out_ptr + p_off + cols0, eviction_policy="evict_first").to(tl.float32)
                 dy1 = tl.load(grad_out_ptr + p_off + cols1, eviction_policy="evict_first").to(tl.float32)
-            dwp = (tl.sum(dy0 * xp0, axis=0) + tl.sum(dy1 * xp1, axis=0)) * rstd_p
+            dwp = _split_sum1(dy0 * xp0, dy1 * xp1, SPLIT_R, BLOCK_H1) * rstd_p
             if num_blocks > 0:
                 dw0 = (
-                    tl.sum(dy0 * tl.load(b0_ptr + b_off + cols0).to(tl.float32), axis=0)
-                    + tl.sum(dy1 * tl.load(b0_ptr + b_off + cols1).to(tl.float32), axis=0)
-                ) * rstd0
+                    _split_sum1(
+                        dy0 * tl.load(b0_ptr + b_off + cols0).to(tl.float32),
+                        dy1 * tl.load(b0_ptr + b_off + cols1).to(tl.float32),
+                        SPLIT_R,
+                        BLOCK_H1,
+                    )
+                    * rstd0
+                )
             if num_blocks > 1:
                 dw1 = (
-                    tl.sum(dy0 * tl.load(b1_ptr + b_off + cols0).to(tl.float32), axis=0)
-                    + tl.sum(dy1 * tl.load(b1_ptr + b_off + cols1).to(tl.float32), axis=0)
-                ) * rstd1
+                    _split_sum1(
+                        dy0 * tl.load(b1_ptr + b_off + cols0).to(tl.float32),
+                        dy1 * tl.load(b1_ptr + b_off + cols1).to(tl.float32),
+                        SPLIT_R,
+                        BLOCK_H1,
+                    )
+                    * rstd1
+                )
             if num_blocks > 2:
                 dw2 = (
-                    tl.sum(dy0 * tl.load(b2_ptr + b_off + cols0).to(tl.float32), axis=0)
-                    + tl.sum(dy1 * tl.load(b2_ptr + b_off + cols1).to(tl.float32), axis=0)
-                ) * rstd2
+                    _split_sum1(
+                        dy0 * tl.load(b2_ptr + b_off + cols0).to(tl.float32),
+                        dy1 * tl.load(b2_ptr + b_off + cols1).to(tl.float32),
+                        SPLIT_R,
+                        BLOCK_H1,
+                    )
+                    * rstd2
+                )
             if num_blocks > 3:
                 dw3 = (
-                    tl.sum(dy0 * tl.load(b3_ptr + b_off + cols0).to(tl.float32), axis=0)
-                    + tl.sum(dy1 * tl.load(b3_ptr + b_off + cols1).to(tl.float32), axis=0)
-                ) * rstd3
+                    _split_sum1(
+                        dy0 * tl.load(b3_ptr + b_off + cols0).to(tl.float32),
+                        dy1 * tl.load(b3_ptr + b_off + cols1).to(tl.float32),
+                        SPLIT_R,
+                        BLOCK_H1,
+                    )
+                    * rstd3
+                )
             if num_blocks > 4:
                 dw4 = (
-                    tl.sum(dy0 * tl.load(b4_ptr + b_off + cols0).to(tl.float32), axis=0)
-                    + tl.sum(dy1 * tl.load(b4_ptr + b_off + cols1).to(tl.float32), axis=0)
-                ) * rstd4
+                    _split_sum1(
+                        dy0 * tl.load(b4_ptr + b_off + cols0).to(tl.float32),
+                        dy1 * tl.load(b4_ptr + b_off + cols1).to(tl.float32),
+                        SPLIT_R,
+                        BLOCK_H1,
+                    )
+                    * rstd4
+                )
             if num_blocks > 5:
                 dw5 = (
-                    tl.sum(dy0 * tl.load(b5_ptr + b_off + cols0).to(tl.float32), axis=0)
-                    + tl.sum(dy1 * tl.load(b5_ptr + b_off + cols1).to(tl.float32), axis=0)
-                ) * rstd5
+                    _split_sum1(
+                        dy0 * tl.load(b5_ptr + b_off + cols0).to(tl.float32),
+                        dy1 * tl.load(b5_ptr + b_off + cols1).to(tl.float32),
+                        SPLIT_R,
+                        BLOCK_H1,
+                    )
+                    * rstd5
+                )
             if num_blocks > 6:
                 dw6 = (
-                    tl.sum(dy0 * tl.load(b6_ptr + b_off + cols0).to(tl.float32), axis=0)
-                    + tl.sum(dy1 * tl.load(b6_ptr + b_off + cols1).to(tl.float32), axis=0)
-                ) * rstd6
+                    _split_sum1(
+                        dy0 * tl.load(b6_ptr + b_off + cols0).to(tl.float32),
+                        dy1 * tl.load(b6_ptr + b_off + cols1).to(tl.float32),
+                        SPLIT_R,
+                        BLOCK_H1,
+                    )
+                    * rstd6
+                )
             if num_blocks > 7:
                 dw7 = (
-                    tl.sum(dy0 * tl.load(b7_ptr + b_off + cols0).to(tl.float32), axis=0)
-                    + tl.sum(dy1 * tl.load(b7_ptr + b_off + cols1).to(tl.float32), axis=0)
-                ) * rstd7
+                    _split_sum1(
+                        dy0 * tl.load(b7_ptr + b_off + cols0).to(tl.float32),
+                        dy1 * tl.load(b7_ptr + b_off + cols1).to(tl.float32),
+                        SPLIT_R,
+                        BLOCK_H1,
+                    )
+                    * rstd7
+                )
         elif SINGLE_TILE:
             cols = tl.arange(0, BLOCK_H)
             in_col = cols < hidden
@@ -1950,6 +2025,7 @@ def _residual_fused_bwd_kernel(
                             dx += tl.load(dx7_ptr + b_off + cols, mask=in_col, other=0.0).to(tl.float32)
                         tl.store(dx7_ptr + b_off + cols, dx.to(dx7_ptr.dtype.element_ty), mask=in_col)
     elif NUM_Q == 3 and SPLIT_TILE:
+        SPLIT_R: tl.constexpr = BLOCK_H // BLOCK_H1
         cols0 = tl.arange(0, BLOCK_H)
         cols1 = BLOCK_H + tl.arange(0, BLOCK_H1)
         wp0 = tl.load(weights_ptr + (s_base + num_blocks) * 3 + 0)
@@ -2072,7 +2148,7 @@ def _residual_fused_bwd_kernel(
                 tl.atomic_add(dnw_ptr + (slot * 3 + 0) * hidden + cols1, dz1 * y0_1 * or0)
             g0 = dz0 * tl.load(norm_w_ptr + cols0).to(tl.float32)
             g1 = dz1 * tl.load(norm_w_ptr + cols1).to(tl.float32)
-            cn0 = (tl.sum(g0 * y0_0, axis=0) + tl.sum(g1 * y0_1, axis=0)) * inv_h * or0 * or0
+            cn0 = _split_sum1(g0 * y0_0, g1 * y0_1, SPLIT_R, BLOCK_H1) * inv_h * or0 * or0
             dy0_0 = or0 * (g0 - cn0 * y0_0)
             dy0_1 = or0 * (g1 - cn0 * y0_1)
 
@@ -2085,7 +2161,7 @@ def _residual_fused_bwd_kernel(
                 tl.atomic_add(dnw_ptr + (slot * 3 + 1) * hidden + cols1, dz1 * y1_1 * or1)
             g0 = dz0 * tl.load(norm_w_ptr + hidden + cols0).to(tl.float32)
             g1 = dz1 * tl.load(norm_w_ptr + hidden + cols1).to(tl.float32)
-            cn1 = (tl.sum(g0 * y1_0, axis=0) + tl.sum(g1 * y1_1, axis=0)) * inv_h * or1 * or1
+            cn1 = _split_sum1(g0 * y1_0, g1 * y1_1, SPLIT_R, BLOCK_H1) * inv_h * or1 * or1
             dy1_0 = or1 * (g0 - cn1 * y1_0)
             dy1_1 = or1 * (g1 - cn1 * y1_1)
 
@@ -2098,7 +2174,7 @@ def _residual_fused_bwd_kernel(
                 tl.atomic_add(dnw_ptr + (slot * 3 + 2) * hidden + cols1, dz1 * y2_1 * or2)
             g0 = dz0 * tl.load(norm_w_ptr + 2 * hidden + cols0).to(tl.float32)
             g1 = dz1 * tl.load(norm_w_ptr + 2 * hidden + cols1).to(tl.float32)
-            cn2 = (tl.sum(g0 * y2_0, axis=0) + tl.sum(g1 * y2_1, axis=0)) * inv_h * or2 * or2
+            cn2 = _split_sum1(g0 * y2_0, g1 * y2_1, SPLIT_R, BLOCK_H1) * inv_h * or2 * or2
             dy2_0 = or2 * (g0 - cn2 * y2_0)
             dy2_1 = or2 * (g1 - cn2 * y2_1)
         else:
@@ -2110,9 +2186,12 @@ def _residual_fused_bwd_kernel(
             dy2_0 = tl.load(grad_out_ptr + r3 + 2 * hidden + cols0, eviction_policy="evict_first").to(tl.float32)
             dy2_1 = tl.load(grad_out_ptr + r3 + 2 * hidden + cols1, eviction_policy="evict_first").to(tl.float32)
 
-        dwp0 = (tl.sum(dy0_0 * xp0, axis=0) + tl.sum(dy0_1 * xp1, axis=0)) * rstd_p
-        dwp1 = (tl.sum(dy1_0 * xp0, axis=0) + tl.sum(dy1_1 * xp1, axis=0)) * rstd_p
-        dwp2 = (tl.sum(dy2_0 * xp0, axis=0) + tl.sum(dy2_1 * xp1, axis=0)) * rstd_p
+        dwp0, dwp1, dwp2 = _split_sum3(
+            dy0_0 * xp0, dy0_1 * xp1, dy1_0 * xp0, dy1_1 * xp1, dy2_0 * xp0, dy2_1 * xp1, SPLIT_R, BLOCK_H1
+        )
+        dwp0 *= rstd_p
+        dwp1 *= rstd_p
+        dwp2 *= rstd_p
         dw0_0 = tl.full([], 0.0, tl.float32)
         dw0_1 = tl.full([], 0.0, tl.float32)
         dw0_2 = tl.full([], 0.0, tl.float32)
@@ -2141,51 +2220,75 @@ def _residual_fused_bwd_kernel(
         if num_blocks > 0:
             x0 = tl.load(b0_ptr + b_off + cols0).to(tl.float32)
             x1 = tl.load(b0_ptr + b_off + cols1).to(tl.float32)
-            dw0_0 = (tl.sum(dy0_0 * x0, axis=0) + tl.sum(dy0_1 * x1, axis=0)) * rstd0
-            dw0_1 = (tl.sum(dy1_0 * x0, axis=0) + tl.sum(dy1_1 * x1, axis=0)) * rstd0
-            dw0_2 = (tl.sum(dy2_0 * x0, axis=0) + tl.sum(dy2_1 * x1, axis=0)) * rstd0
+            dw0_0, dw0_1, dw0_2 = _split_sum3(
+                dy0_0 * x0, dy0_1 * x1, dy1_0 * x0, dy1_1 * x1, dy2_0 * x0, dy2_1 * x1, SPLIT_R, BLOCK_H1
+            )
+            dw0_0 *= rstd0
+            dw0_1 *= rstd0
+            dw0_2 *= rstd0
         if num_blocks > 1:
             x0 = tl.load(b1_ptr + b_off + cols0).to(tl.float32)
             x1 = tl.load(b1_ptr + b_off + cols1).to(tl.float32)
-            dw1_0 = (tl.sum(dy0_0 * x0, axis=0) + tl.sum(dy0_1 * x1, axis=0)) * rstd1
-            dw1_1 = (tl.sum(dy1_0 * x0, axis=0) + tl.sum(dy1_1 * x1, axis=0)) * rstd1
-            dw1_2 = (tl.sum(dy2_0 * x0, axis=0) + tl.sum(dy2_1 * x1, axis=0)) * rstd1
+            dw1_0, dw1_1, dw1_2 = _split_sum3(
+                dy0_0 * x0, dy0_1 * x1, dy1_0 * x0, dy1_1 * x1, dy2_0 * x0, dy2_1 * x1, SPLIT_R, BLOCK_H1
+            )
+            dw1_0 *= rstd1
+            dw1_1 *= rstd1
+            dw1_2 *= rstd1
         if num_blocks > 2:
             x0 = tl.load(b2_ptr + b_off + cols0).to(tl.float32)
             x1 = tl.load(b2_ptr + b_off + cols1).to(tl.float32)
-            dw2_0 = (tl.sum(dy0_0 * x0, axis=0) + tl.sum(dy0_1 * x1, axis=0)) * rstd2
-            dw2_1 = (tl.sum(dy1_0 * x0, axis=0) + tl.sum(dy1_1 * x1, axis=0)) * rstd2
-            dw2_2 = (tl.sum(dy2_0 * x0, axis=0) + tl.sum(dy2_1 * x1, axis=0)) * rstd2
+            dw2_0, dw2_1, dw2_2 = _split_sum3(
+                dy0_0 * x0, dy0_1 * x1, dy1_0 * x0, dy1_1 * x1, dy2_0 * x0, dy2_1 * x1, SPLIT_R, BLOCK_H1
+            )
+            dw2_0 *= rstd2
+            dw2_1 *= rstd2
+            dw2_2 *= rstd2
         if num_blocks > 3:
             x0 = tl.load(b3_ptr + b_off + cols0).to(tl.float32)
             x1 = tl.load(b3_ptr + b_off + cols1).to(tl.float32)
-            dw3_0 = (tl.sum(dy0_0 * x0, axis=0) + tl.sum(dy0_1 * x1, axis=0)) * rstd3
-            dw3_1 = (tl.sum(dy1_0 * x0, axis=0) + tl.sum(dy1_1 * x1, axis=0)) * rstd3
-            dw3_2 = (tl.sum(dy2_0 * x0, axis=0) + tl.sum(dy2_1 * x1, axis=0)) * rstd3
+            dw3_0, dw3_1, dw3_2 = _split_sum3(
+                dy0_0 * x0, dy0_1 * x1, dy1_0 * x0, dy1_1 * x1, dy2_0 * x0, dy2_1 * x1, SPLIT_R, BLOCK_H1
+            )
+            dw3_0 *= rstd3
+            dw3_1 *= rstd3
+            dw3_2 *= rstd3
         if num_blocks > 4:
             x0 = tl.load(b4_ptr + b_off + cols0).to(tl.float32)
             x1 = tl.load(b4_ptr + b_off + cols1).to(tl.float32)
-            dw4_0 = (tl.sum(dy0_0 * x0, axis=0) + tl.sum(dy0_1 * x1, axis=0)) * rstd4
-            dw4_1 = (tl.sum(dy1_0 * x0, axis=0) + tl.sum(dy1_1 * x1, axis=0)) * rstd4
-            dw4_2 = (tl.sum(dy2_0 * x0, axis=0) + tl.sum(dy2_1 * x1, axis=0)) * rstd4
+            dw4_0, dw4_1, dw4_2 = _split_sum3(
+                dy0_0 * x0, dy0_1 * x1, dy1_0 * x0, dy1_1 * x1, dy2_0 * x0, dy2_1 * x1, SPLIT_R, BLOCK_H1
+            )
+            dw4_0 *= rstd4
+            dw4_1 *= rstd4
+            dw4_2 *= rstd4
         if num_blocks > 5:
             x0 = tl.load(b5_ptr + b_off + cols0).to(tl.float32)
             x1 = tl.load(b5_ptr + b_off + cols1).to(tl.float32)
-            dw5_0 = (tl.sum(dy0_0 * x0, axis=0) + tl.sum(dy0_1 * x1, axis=0)) * rstd5
-            dw5_1 = (tl.sum(dy1_0 * x0, axis=0) + tl.sum(dy1_1 * x1, axis=0)) * rstd5
-            dw5_2 = (tl.sum(dy2_0 * x0, axis=0) + tl.sum(dy2_1 * x1, axis=0)) * rstd5
+            dw5_0, dw5_1, dw5_2 = _split_sum3(
+                dy0_0 * x0, dy0_1 * x1, dy1_0 * x0, dy1_1 * x1, dy2_0 * x0, dy2_1 * x1, SPLIT_R, BLOCK_H1
+            )
+            dw5_0 *= rstd5
+            dw5_1 *= rstd5
+            dw5_2 *= rstd5
         if num_blocks > 6:
             x0 = tl.load(b6_ptr + b_off + cols0).to(tl.float32)
             x1 = tl.load(b6_ptr + b_off + cols1).to(tl.float32)
-            dw6_0 = (tl.sum(dy0_0 * x0, axis=0) + tl.sum(dy0_1 * x1, axis=0)) * rstd6
-            dw6_1 = (tl.sum(dy1_0 * x0, axis=0) + tl.sum(dy1_1 * x1, axis=0)) * rstd6
-            dw6_2 = (tl.sum(dy2_0 * x0, axis=0) + tl.sum(dy2_1 * x1, axis=0)) * rstd6
+            dw6_0, dw6_1, dw6_2 = _split_sum3(
+                dy0_0 * x0, dy0_1 * x1, dy1_0 * x0, dy1_1 * x1, dy2_0 * x0, dy2_1 * x1, SPLIT_R, BLOCK_H1
+            )
+            dw6_0 *= rstd6
+            dw6_1 *= rstd6
+            dw6_2 *= rstd6
         if num_blocks > 7:
             x0 = tl.load(b7_ptr + b_off + cols0).to(tl.float32)
             x1 = tl.load(b7_ptr + b_off + cols1).to(tl.float32)
-            dw7_0 = (tl.sum(dy0_0 * x0, axis=0) + tl.sum(dy0_1 * x1, axis=0)) * rstd7
-            dw7_1 = (tl.sum(dy1_0 * x0, axis=0) + tl.sum(dy1_1 * x1, axis=0)) * rstd7
-            dw7_2 = (tl.sum(dy2_0 * x0, axis=0) + tl.sum(dy2_1 * x1, axis=0)) * rstd7
+            dw7_0, dw7_1, dw7_2 = _split_sum3(
+                dy0_0 * x0, dy0_1 * x1, dy1_0 * x0, dy1_1 * x1, dy2_0 * x0, dy2_1 * x1, SPLIT_R, BLOCK_H1
+            )
+            dw7_0 *= rstd7
+            dw7_1 *= rstd7
+            dw7_2 *= rstd7
 
         ws0 = (
             wp0 * dwp0
