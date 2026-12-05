@@ -62,6 +62,9 @@ _ROW_ONE_MINUS_BETA1 = tl.constexpr(6)
 _ROW_ONE_MINUS_BETA2 = tl.constexpr(7)
 # Each program binary-searches its launch's first-program row, one probe per halving: 8 probes at this cap.
 _MAX_TENSORS_PER_LAUNCH = 256
+# FP32 launches pack up to 1024 tensors (10 binary-search probes) so 650-param fp32 models finish in one launch.
+_MAX_FP32_TENSORS_PER_LAUNCH = 1024
+_MAX_RING_TENSORS = max(_MAX_TENSORS_PER_LAUNCH, _MAX_FP32_TENSORS_PER_LAUNCH)
 # Hopper (H100/H200) and Blackwell (B200/B300/RTX PRO 6000) multi-tensor launch capabilities.
 # Elsewhere each launch steps one tensor at TABLE_SIZE 1, which compiles to a lone tensor's per-element code.
 _MULTI_TENSOR_LAUNCH_CAPABILITIES = frozenset({(9, 0), (10, 0), (10, 3), (12, 0)})
@@ -69,6 +72,8 @@ _MULTI_TENSOR_LAUNCH_CAPABILITIES = frozenset({(9, 0), (10, 0), (10, 3), (12, 0)
 # costs about what a lone launch's program does; more would leave a launch of small tensors too few programs to fill
 # the GPU.
 _BLOCKS_PER_PROGRAM = 16
+# FP32 params use 4 blocks/program (4096 elems = 112 KiB/CTA) for 4x more CTAs on small norms/routers and 4x less tail.
+_ADAM_FP32_BLOCKS_PER_PROGRAM = 4
 # 64K registers over 2,048 threads, a lone tensor's launch's count. Uncapped, the per-tensor scalars a program holds
 # across its blocks take 48, and an SM fits 5 programs instead of 8.
 _ADAM_MAX_REGISTERS = 32
@@ -83,7 +88,7 @@ _DIVISIBILITY_FLAGS = ("NUMEL_DIVISIBLE", "P_ALIGNED", "GRAD_ALIGNED", "EA_ALIGN
 _HPARAM_ROWS = _ROW_ONE_MINUS_BETA2.value + 1
 _PACKED_INT64_ROWS = _INDEX_ROWS + _HPARAM_ROWS // 2
 # Ring of pre-allocated pinned staging buffers so async H2D copies across launches never alias.
-_PINNED_RING_SLOTS = 64
+_PINNED_RING_SLOTS = 32
 
 
 @triton.constexpr_function
@@ -452,25 +457,24 @@ class _SteadyLaunch(NamedTuple):
     device_index: int
     table_size: int
     is_fp32: bool
+    scale_slot: int
     n_upd: int
     idx_elems: int
     hp_start: int
     total_elems: int
     num_programs: int
-    params: tuple[Tensor, ...]
-    p_locals: tuple[Tensor, ...]
-    p_ptrs: tuple[int, ...]
-    ea_refs: tuple[weakref.ref[Tensor], ...]
-    ea_ptrs: tuple[int, ...]
-    easq_refs: tuple[weakref.ref[Tensor], ...]
-    easq_ptrs: tuple[int, ...]
-    numels: tuple[int, ...]
-    is_dtensor: tuple[bool, ...]
+    entries: tuple[
+        tuple[Tensor, Tensor, int, weakref.ref[Tensor], int, weakref.ref[Tensor], int, int, bool, int], ...
+    ]
+    all_plain: bool
+    all_dtensor: bool
     g_dtype: torch.dtype
     g_elem_mask: int
     g_elem_shift: int
     g_aligned: bool
-    static_idx: Tensor
+    static_idx_np: np.ndarray
+    grad_offs_buf: np.ndarray
+    grad_offs_mv: memoryview
     group_runs: tuple[tuple[int, int, int], ...]
     param_indices_u64: np.ndarray | None
     spec_kwargs: dict[str, Any]
@@ -478,6 +482,8 @@ class _SteadyLaunch(NamedTuple):
 
 class _StepPlan(NamedTuple):
     group_params: tuple[tuple[Tensor, ...], ...]
+    param_scale_subsets: tuple[tuple[Tensor, ...], ...]
+    slot_subsets: tuple[tuple[int, ...], ...]
     zero_numel_params: tuple[Tensor, ...]
     fused_params: list[Tensor]
     launches: tuple[_SteadyLaunch, ...]
@@ -489,7 +495,7 @@ class _PinnedTableRing:
 
     def __init__(self, device: torch.device) -> None:
         # Round slot stride up to 4 int64s (32 bytes) so every slot and its even hp_start stay 16/32-byte aligned.
-        slot_elems = ((_PACKED_INT64_ROWS * _MAX_TENSORS_PER_LAUNCH + 1) + 3) & ~3
+        slot_elems = ((_PACKED_INT64_ROWS * _MAX_RING_TENSORS + 1) + 3) & ~3
         self._host_storage = torch.empty((_PINNED_RING_SLOTS, slot_elems), dtype=torch.int64, pin_memory=True)
         self._dev_storage = torch.empty((_PINNED_RING_SLOTS, slot_elems), dtype=torch.int64, device=device)
         self._host_slots = [self._host_storage[i] for i in range(_PINNED_RING_SLOTS)]
@@ -566,6 +572,10 @@ def _fused_update(p: Tensor, name: str, state: dict, group: dict) -> _FusedUpdat
     return _FusedUpdate(p, tensors, hparams, seed, _divisibility(tensors))
 
 
+def _blocks_per_program(is_fp32: bool) -> int:
+    return _ADAM_FP32_BLOCKS_PER_PROGRAM if is_fp32 else _BLOCKS_PER_PROGRAM
+
+
 def _fill_packed_tables(
     updates: Sequence[_FusedUpdate],
     packed_buf: Tensor,
@@ -583,7 +593,7 @@ def _fill_packed_tables(
     p0, g0, ea0, easq0 = updates[0].tensors
     b_p, b_g, b_ea, b_easq = p0.data_ptr(), g0.data_ptr(), ea0.data_ptr(), easq0.data_ptr()
     s_p, s_g, s_ea, s_easq = p0.element_size(), g0.element_size(), ea0.element_size(), easq0.element_size()
-    per_program = SR_BLOCK_SIZE * _BLOCKS_PER_PROGRAM
+    per_program = SR_BLOCK_SIZE * _blocks_per_program(p0.dtype is torch.float32)
 
     if idx_mv is None:
         idx_mv = memoryview(packed_buf[:idx_elems].numpy())
@@ -700,7 +710,7 @@ def _launch_fused(
         HAS_GRAD_SCALE=grad_scale is not None,
         HAS_SKIP=skip is not None,
         TABLE_SIZE=table_size,
-        BLOCKS_PER_PROGRAM=_BLOCKS_PER_PROGRAM,
+        BLOCKS_PER_PROGRAM=_blocks_per_program(is_fp32),
         BLOCK_SIZE=SR_BLOCK_SIZE,
         num_warps=_ADAM_FP32_NUM_WARPS if is_fp32 else _ADAM_NUM_WARPS,
         maxnreg=_ADAM_FP32_MAX_REGISTERS if is_fp32 else _ADAM_MAX_REGISTERS,
@@ -719,16 +729,24 @@ def _tensors_per_launch(device: torch.device) -> int:
     return 1
 
 
+def _launch_cap(device: torch.device, is_fp32: bool) -> int:
+    """Keep 1-arg :func:`_tensors_per_launch` intact for tests while giving Hopper/Blackwell fp32 a 1024-tensor cap."""
+    cap = _tensors_per_launch(device)
+    return _MAX_FP32_TENSORS_PER_LAUNCH if (is_fp32 and cap == _MAX_TENSORS_PER_LAUNCH) else cap
+
+
 def _fused_adam_bf16_step(
     updates: Sequence[_FusedUpdate],
     grad_scale: Tensor | None,
     skip: Tensor | None,
     table_ring: _PinnedTableRing | None = None,
 ) -> None:
-    """Step non-empty ``updates``, at most :func:`_tensors_per_launch` sharing a group key, in one kernel launch."""
-    device = updates[0].tensors[0].device
+    """Step non-empty ``updates``, at most :func:`_launch_cap` sharing a group key, in one kernel launch."""
+    p0 = updates[0].tensors[0]
+    device = p0.device
+    is_fp32 = p0.dtype is torch.float32
     n_upd = len(updates)
-    if device.type == "cuda" and table_ring is not None and n_upd <= _MAX_TENSORS_PER_LAUNCH:
+    if device.type == "cuda" and table_ring is not None and n_upd <= _MAX_RING_TENSORS:
         host_buf, idx_mv, _, fp32_np, dev_slot = table_ring.next_slot()
         used_buf, hp_start, num_programs = _fill_packed_tables(updates, host_buf, idx_mv, fp32_np)
         dev_buf = dev_slot[: used_buf.numel()]
@@ -741,20 +759,28 @@ def _fused_adam_bf16_step(
         # A pageable copy would synchronize the stream at the step's head.
         index = index.pin_memory().to(device, non_blocking=True)
         hparams = hparams.pin_memory().to(device, non_blocking=True)
-    _launch_fused(updates, index, hparams, num_programs, grad_scale, skip, _tensors_per_launch(device))
+    _launch_fused(updates, index, hparams, num_programs, grad_scale, skip, _launch_cap(device, is_fp32))
 
 
 def _build_step_plan(
     param_groups: Sequence[dict],
     state: dict[Tensor, dict[str, Any]],
+    param_scale_subsets: tuple[tuple[Tensor, ...], ...],
+    slot_subsets: tuple[tuple[int, ...], ...],
     zero_numel_params: Sequence[Tensor],
     fused_params: list[Tensor],
-    recorded_launches: Sequence[tuple[list[_FusedUpdate], list[int], list[int]]],
+    recorded_launches: Sequence[tuple[list[_FusedUpdate], list[int], list[int], int]],
 ) -> _StepPlan:
     """Compile steady-state per-launch templates so later steps update only gradient offsets and group scalars."""
-    per_program = SR_BLOCK_SIZE * _BLOCKS_PER_PROGRAM
+    flat_index: dict[int, int] = {}
+    idx_counter = 0
+    for group in param_groups:
+        for p in group["params"]:
+            flat_index[id(p)] = idx_counter
+            idx_counter += 1
+
     launches: list[_SteadyLaunch] = []
-    for updates, group_indices, param_indices in recorded_launches:
+    for updates, group_indices, param_indices, scale_slot in recorded_launches:
         n_upd = len(updates)
         idx_elems = _INDEX_ROWS * n_upd
         hp_start = (idx_elems + 1) & ~1
@@ -762,26 +788,25 @@ def _build_step_plan(
         p0, g0, ea0, easq0 = updates[0].tensors
         dev = p0.device
         is_fp32 = p0.dtype is torch.float32
+        blocks_per_prog = _blocks_per_program(is_fp32)
+        per_program = SR_BLOCK_SIZE * blocks_per_prog
         b_p, b_ea, b_easq = p0.data_ptr(), ea0.data_ptr(), easq0.data_ptr()
         s_p, s_ea, s_easq = p0.element_size(), ea0.element_size(), easq0.element_size()
         s_g = g0.element_size()
 
         static_idx = torch.zeros(idx_elems, dtype=torch.int64)
-        idx_mv = memoryview(static_idx.numpy())
+        static_idx_np = static_idx.numpy()
+        idx_mv = memoryview(static_idx_np)
         r1 = n_upd
         r3 = 3 * n_upd
         r5 = 5 * n_upd
         r6 = 6 * n_upd
 
-        params: list[Tensor] = []
-        p_locals: list[Tensor] = []
-        p_ptrs: list[int] = []
-        ea_refs: list[weakref.ref[Tensor]] = []
-        ea_ptrs: list[int] = []
-        easq_refs: list[weakref.ref[Tensor]] = []
-        easq_ptrs: list[int] = []
-        numels: list[int] = []
-        is_dtensor: list[bool] = []
+        entries: list[
+            tuple[Tensor, Tensor, int, weakref.ref[Tensor], int, weakref.ref[Tensor], int, int, bool, int]
+        ] = []
+        any_plain = False
+        any_dtensor = False
         num_programs = 0
         for col, update in enumerate(updates):
             p = update.param
@@ -797,15 +822,25 @@ def _build_step_plan(
             idx_mv[r5 + col] = (ea_ptr - b_ea) // s_ea
             idx_mv[r6 + col] = (easq_ptr - b_easq) // s_easq
             num_programs += (n + per_program - 1) // per_program
-            params.append(p)
-            p_locals.append(p_t)
-            p_ptrs.append(p_ptr)
-            ea_refs.append(weakref.ref(st["exp_avg"]))
-            ea_ptrs.append(ea_ptr)
-            easq_refs.append(weakref.ref(st["exp_avg_sq"]))
-            easq_ptrs.append(easq_ptr)
-            numels.append(n)
-            is_dtensor.append(p_t is not p)
+            is_dt = p_t is not p
+            if is_dt:
+                any_dtensor = True
+            else:
+                any_plain = True
+            entries.append(
+                (
+                    p,
+                    p_t,
+                    p_ptr,
+                    weakref.ref(st["exp_avg"]),
+                    ea_ptr,
+                    weakref.ref(st["exp_avg_sq"]),
+                    easq_ptr,
+                    n,
+                    is_dt,
+                    flat_index[id(p)],
+                )
+            )
 
         runs: list[tuple[int, int, int]] = []
         start = 0
@@ -817,40 +852,38 @@ def _build_step_plan(
             runs.append((g_idx, start, end))
             start = end
 
-        table_size = _tensors_per_launch(dev)
+        table_size = _launch_cap(dev, is_fp32)
         spec_kwargs: dict[str, Any] = {
             "TABLE_SIZE": table_size,
-            "BLOCKS_PER_PROGRAM": _BLOCKS_PER_PROGRAM,
+            "BLOCKS_PER_PROGRAM": blocks_per_prog,
             "BLOCK_SIZE": SR_BLOCK_SIZE,
             "num_warps": _ADAM_FP32_NUM_WARPS if is_fp32 else _ADAM_NUM_WARPS,
             "maxnreg": _ADAM_FP32_MAX_REGISTERS if is_fp32 else _ADAM_MAX_REGISTERS,
             **_specialization([updates[0].divisible]),
         }
+        grad_offs_buf = np.zeros(n_upd, dtype=np.int64)
         launches.append(
             _SteadyLaunch(
                 device=dev,
                 device_index=dev.index if dev.type == "cuda" and dev.index is not None else -1,
                 table_size=table_size,
                 is_fp32=is_fp32,
+                scale_slot=scale_slot,
                 n_upd=n_upd,
                 idx_elems=idx_elems,
                 hp_start=hp_start,
                 total_elems=total_elems,
                 num_programs=num_programs,
-                params=tuple(params),
-                p_locals=tuple(p_locals),
-                p_ptrs=tuple(p_ptrs),
-                ea_refs=tuple(ea_refs),
-                ea_ptrs=tuple(ea_ptrs),
-                easq_refs=tuple(easq_refs),
-                easq_ptrs=tuple(easq_ptrs),
-                numels=tuple(numels),
-                is_dtensor=tuple(is_dtensor),
+                entries=tuple(entries),
+                all_plain=not any_dtensor,
+                all_dtensor=not any_plain,
                 g_dtype=g0.dtype,
                 g_elem_mask=s_g - 1,
                 g_elem_shift=s_g.bit_length() - 1,
                 g_aligned=updates[0].divisible[2],
-                static_idx=static_idx,
+                static_idx_np=static_idx_np,
+                grad_offs_buf=grad_offs_buf,
+                grad_offs_mv=memoryview(grad_offs_buf),
                 group_runs=tuple(runs),
                 param_indices_u64=None if is_fp32 else np.array(param_indices, dtype=np.uint64),
                 spec_kwargs=spec_kwargs,
@@ -858,6 +891,8 @@ def _build_step_plan(
         )
     return _StepPlan(
         group_params=tuple(tuple(group["params"]) for group in param_groups),
+        param_scale_subsets=param_scale_subsets,
+        slot_subsets=slot_subsets,
         zero_numel_params=tuple(zero_numel_params),
         fused_params=list(fused_params),
         launches=tuple(launches),
@@ -866,33 +901,33 @@ def _build_step_plan(
 
 def _pack_steady_launch_tables(
     launch: _SteadyLaunch,
-    grad_offs: Sequence[int],
-    group_hp: Sequence[tuple[float, ...]],
+    group_hp: Sequence[np.ndarray | None],
+    group_has_wd: Sequence[bool],
     group_step_seeds: Sequence[int],
-    host_buf: Tensor,
-    idx_mv: memoryview,
     host_i64_np: np.ndarray,
     fp32_np: np.ndarray,
 ) -> bool:
     """Fill a steady-state launch's packed staging buffer and return whether any group has non-zero weight decay."""
     n_upd = launch.n_upd
-    host_buf[: launch.idx_elems].copy_(launch.static_idx)
+    host_i64_np[: launch.idx_elems] = launch.static_idx_np
     if not launch.is_fp32:
         seed_row = host_i64_np[2 * n_upd : 3 * n_upd]
         indices_u64 = launch.param_indices_u64
-        for group_idx, start, end in launch.group_runs:
-            seed_row[start:end] = sr_first_seeds(group_step_seeds[group_idx], indices_u64[start:end])
+        runs = launch.group_runs
+        first_seed = group_step_seeds[runs[0][0]]
+        if len(runs) == 1 or all(group_step_seeds[g_idx] == first_seed for g_idx, _, _ in runs):
+            seed_row[:] = sr_first_seeds(first_seed, indices_u64)
+        else:
+            for group_idx, start, end in runs:
+                seed_row[start:end] = sr_first_seeds(group_step_seeds[group_idx], indices_u64[start:end])
     r4 = 4 * n_upd
-    for i, off in enumerate(grad_offs):
-        idx_mv[r4 + i] = off
+    host_i64_np[r4 : r4 + n_upd] = launch.grad_offs_buf
     hp_np = fp32_np[launch.hp_start * 2 : launch.total_elems * 2].reshape(_HPARAM_ROWS, n_upd)
     has_wd = False
     for group_idx, start, end in launch.group_runs:
-        h = group_hp[group_idx]
-        if h[5] != 1.0:
+        if group_has_wd[group_idx]:
             has_wd = True
-        for r in range(_HPARAM_ROWS):
-            hp_np[r, start:end] = h[r]
+        hp_np[:, start:end] = group_hp[group_idx]
     return has_wd
 
 
@@ -971,6 +1006,8 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
         require_param_names(self.param_groups, type(self).__name__)
         self._use_triton = use_triton
         self._grad_scale: Tensor | None = None
+        self._param_grad_scales: list[tuple[Sequence[Tensor], float | Tensor]] = []
+        self._scalar_cache: dict[tuple[torch.device, float], Tensor] = {}
 
     def add_param_group(self, param_group: dict[str, Any]) -> None:
         self._step_plan = None
@@ -988,10 +1025,70 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
         bit for bit and bf16 rounding absorbs the coefficient's last-bit run-to-run noise as the in-place clip does."""
         self._grad_scale = scale.detach().to(dtype=torch.float32).reshape(())
 
+    def defer_param_grad_scale(self, params: Iterable[Tensor], scale: float | Tensor) -> None:
+        """Multiply gradients of ``params`` by ``scale`` once inside the next :meth:`step`, composing multiplicatively
+        with :meth:`defer_grad_scale`. Passing a cached ``tuple`` of parameters keeps steady-state validation O(1)."""
+        normalized: float | Tensor
+        if isinstance(scale, Tensor):
+            normalized = scale.detach().to(dtype=torch.float32).reshape(())
+        else:
+            normalized = float(scale)
+            if normalized == 1.0:
+                return
+        seq = params if isinstance(params, (tuple, list)) else tuple(params)
+        if not seq:
+            return
+        self._param_grad_scales.append((seq, normalized))
+
+    def clear_deferred_grad_scale(self) -> None:
+        """Drop any global or per-subset deferred gradient scales queued for the next :meth:`step`."""
+        self._grad_scale = None
+        self._param_grad_scales.clear()
+
     def zero_grad(self, set_to_none: bool = True) -> None:
         # A scale deferred for gradients that are being discarded must not reach the next step's.
-        self._grad_scale = None
+        self.clear_deferred_grad_scale()
         super().zero_grad(set_to_none=set_to_none)
+
+    def _resolve_slot_scale(
+        self,
+        device: torch.device,
+        scale_slot: int,
+        grad_scale: Tensor | None,
+        slot_subsets: tuple[tuple[int, ...], ...],
+        param_scales: Sequence[float | Tensor],
+        cache: dict[tuple[torch.device, int], Tensor | None],
+    ) -> Tensor | None:
+        key = (device, scale_slot)
+        if key in cache:
+            return cache[key]
+        subset_idxs = slot_subsets[scale_slot]
+        if not subset_idxs:
+            out = grad_scale
+            cache[key] = out
+            return out
+        f_prod = 1.0
+        t_prod: Tensor | None = grad_scale.to(device) if grad_scale is not None else None
+        for idx in subset_idxs:
+            val = param_scales[idx]
+            if isinstance(val, Tensor):
+                vt = val.to(device)
+                t_prod = vt if t_prod is None else t_prod * vt
+            else:
+                f_prod *= val
+        if t_prod is None:
+            if f_prod == 1.0:
+                out = None
+            else:
+                skey = (device, f_prod)
+                out = self._scalar_cache.get(skey)
+                if out is None:
+                    out = torch.tensor(f_prod, dtype=torch.float32, device=device)
+                    self._scalar_cache[skey] = out
+        else:
+            out = t_prod if f_prod == 1.0 else t_prod * f_prod
+        cache[key] = out
+        return out
 
     @torch.no_grad()
     def step(self, closure=None):
@@ -1001,20 +1098,50 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                 loss = closure()
 
         grad_scale, self._grad_scale = self._grad_scale, None
-        if self._step_plan is not None and self._run_steady_step(grad_scale):
+        param_grad_scales = self._param_grad_scales
+        self._param_grad_scales = []
+        if self._step_plan is not None and self._run_steady_step(grad_scale, param_grad_scales):
             return loss
 
         skip = self._take_step_skip(self.param_groups)
+        param_slot_map: dict[int, int] = {}
+        slot_subsets_list: list[tuple[int, ...]] = [()]
+        param_scale_subsets_list: list[tuple[Tensor, ...]] = []
+        param_scale_values: list[float | Tensor] = []
+        if param_grad_scales:
+            owned_ids = {id(p) for group in self.param_groups for p in group["params"]}
+            pid_subsets: dict[int, list[int]] = {}
+            for sub_idx, (seq, val) in enumerate(param_grad_scales):
+                param_scale_subsets_list.append(seq if isinstance(seq, tuple) else tuple(seq))
+                param_scale_values.append(val)
+                for p in seq:
+                    pid = id(p)
+                    if pid not in owned_ids:
+                        raise ValueError("defer_param_grad_scale received a parameter not owned by this optimizer")
+                    pid_subsets.setdefault(pid, []).append(sub_idx)
+            subset_to_slot: dict[tuple[int, ...], int] = {(): 0}
+            for pid, idxs in pid_subsets.items():
+                key = tuple(idxs)
+                slot = subset_to_slot.get(key)
+                if slot is None:
+                    slot = len(slot_subsets_list)
+                    subset_to_slot[key] = slot
+                    slot_subsets_list.append(key)
+                param_slot_map[pid] = slot
+        slot_subsets = tuple(slot_subsets_list)
+        param_scale_subsets = tuple(param_scale_subsets_list)
+        slot_scale_cache: dict[tuple[torch.device, int], Tensor | None] = {}
+
         # A full launch goes out at once, so the GPU starts on it while the host builds the rest.
         pending: dict[tuple, list[_FusedUpdate]] = defaultdict(list)
-        pending_meta: dict[tuple, tuple[list[int], list[int]]] = {}
+        pending_meta: dict[tuple, tuple[list[int], list[int], int]] = {}
         fused_params: list[Tensor] = []
         zero_numel_params: list[Tensor] = []
         can_build_plan = self._use_triton and _launch_fused is _DEFAULT_LAUNCH_FUSED
-        recorded_launches: list[tuple[list[_FusedUpdate], list[int], list[int]]] = []
+        recorded_launches: list[tuple[list[_FusedUpdate], list[int], list[int], int]] = []
         param_cache = self._param_cache
         step_seeds: dict[int, int] = {}
-        launch_caps: dict[torch.device, int] = {}
+        launch_caps: dict[tuple[torch.device, bool], int] = {}
         table_rings = self._table_rings
         for group_idx, group in enumerate(self.param_groups):
             # They carry the group's hyperparameters, so they live per group (and dtype).
@@ -1039,6 +1166,7 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                     can_build_plan = False
                     continue
 
+                scale_slot = param_slot_map.get(id(p), 0) if param_slot_map else 0
                 p_dtype = p.dtype
                 if (p_dtype is torch.bfloat16 or p_dtype is torch.float32) and self._use_triton and p.is_cuda:
                     fused_params.append(p)
@@ -1121,31 +1249,39 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                         cached.ea_dev_dtype,
                         cached.easq_dev_dtype,
                         divisible,
+                        scale_slot,
                     )
                     launch = pending[gkey]
                     launch.append(update)
                     if can_build_plan:
                         meta = pending_meta.get(gkey)
                         if meta is None:
-                            meta = ([], [])
+                            meta = ([], [], scale_slot)
                             pending_meta[gkey] = meta
                         meta[0].append(group_idx)
                         meta[1].append(cached.param_index)
-                    cap = launch_caps.get(cached.device)
+                    cap_key = (cached.device, cached.is_fp32)
+                    cap = launch_caps.get(cap_key)
                     if cap is None:
-                        cap = _tensors_per_launch(cached.device)
-                        launch_caps[cached.device] = cap
+                        cap = _launch_cap(cached.device, cached.is_fp32)
+                        launch_caps[cap_key] = cap
                     if len(launch) == cap:
                         ring = self._get_table_ring(cached.device, table_rings)
-                        _fused_adam_bf16_step(launch, grad_scale, skip, ring)
+                        eff_scale = self._resolve_slot_scale(
+                            cached.device, scale_slot, grad_scale, slot_subsets, param_scale_values, slot_scale_cache
+                        )
+                        _fused_adam_bf16_step(launch, eff_scale, skip, ring)
                         if can_build_plan:
-                            g_idxs, p_idxs = pending_meta[gkey]
-                            recorded_launches.append((launch[:], g_idxs[:], p_idxs[:]))
+                            g_idxs, p_idxs, slot_id = pending_meta[gkey]
+                            recorded_launches.append((launch[:], g_idxs[:], p_idxs[:], slot_id))
                             g_idxs.clear()
                             p_idxs.clear()
                         launch.clear()
                     continue
                 can_build_plan = False
+                eff_scale = self._resolve_slot_scale(
+                    p.device, scale_slot, grad_scale, slot_subsets, param_scale_values, slot_scale_cache
+                )
                 beta1, beta2, step_size, bc2_sqrt, eps, wd_factor = _step_hparams(group, state["step"])
                 if p.dtype == torch.bfloat16:
                     _eager_adam_bf16_step(
@@ -1160,7 +1296,7 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                         beta1,
                         beta2,
                         sr_seed_pair(_SR_KEY, state["step"], sr_param_index(name)),
-                        grad_scale,
+                        eff_scale,
                         skip,
                     )
                     continue
@@ -1170,7 +1306,7 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                 p_data = to_local(p).detach()
                 exp_avg = to_local(state["exp_avg"])
                 exp_avg_sq = to_local(state["exp_avg_sq"])
-                grad_fp32 = _scaled_grad(to_local(p.grad), grad_scale).float()
+                grad_fp32 = _scaled_grad(to_local(p.grad), eff_scale).float()
                 ea_decay, easq_decay, p_decay, denom_eps = beta1, beta2, wd_factor, eps
                 if skip is not None:
                     if p_data.dtype not in flagged_operands:
@@ -1191,15 +1327,25 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
             if launch:
                 dev = launch[0].tensors[0].device
                 ring = self._get_table_ring(dev, table_rings)
-                _fused_adam_bf16_step(launch, grad_scale, skip, ring)
+                scale_slot = gkey[5]
+                eff_scale = self._resolve_slot_scale(
+                    dev, scale_slot, grad_scale, slot_subsets, param_scale_values, slot_scale_cache
+                )
+                _fused_adam_bf16_step(launch, eff_scale, skip, ring)
                 if can_build_plan:
-                    g_idxs, p_idxs = pending_meta[gkey]
-                    recorded_launches.append((launch[:], g_idxs[:], p_idxs[:]))
+                    g_idxs, p_idxs, slot_id = pending_meta[gkey]
+                    recorded_launches.append((launch[:], g_idxs[:], p_idxs[:], slot_id))
         if fused_params:
             torch.autograd.graph.increment_version(fused_params)
         if can_build_plan and recorded_launches:
             self._step_plan = _build_step_plan(
-                self.param_groups, self.state, zero_numel_params, fused_params, recorded_launches
+                self.param_groups,
+                self.state,
+                param_scale_subsets,
+                slot_subsets,
+                zero_numel_params,
+                fused_params,
+                recorded_launches,
             )
         else:
             self._step_plan = None
@@ -1216,23 +1362,41 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
             table_rings[device] = ring
         return ring
 
-    def _run_steady_step(self, grad_scale: Tensor | None) -> bool:
+    def _run_steady_step(
+        self, grad_scale: Tensor | None, param_grad_scales: list[tuple[Sequence[Tensor], float | Tensor]]
+    ) -> bool:
         """Fast path reusing static per-launch index templates when parameter layout and grad properties hold."""
         plan = self._step_plan
         if plan is None or _launch_fused is not _DEFAULT_LAUNCH_FUSED:
             return False
+        if len(param_grad_scales) != len(plan.param_scale_subsets):
+            self._step_plan = None
+            return False
+        param_scale_values: list[float | Tensor] = []
+        if param_grad_scales:
+            for (seq, val), exp_seq in zip(param_grad_scales, plan.param_scale_subsets, strict=True):
+                if seq is not exp_seq and (
+                    len(seq) != len(exp_seq) or any(a is not b for a, b in zip(seq, exp_seq, strict=True))
+                ):
+                    self._step_plan = None
+                    return False
+                param_scale_values.append(val)
+
         groups = self.param_groups
         if len(groups) != len(plan.group_params):
             self._step_plan = None
             return False
         state = self.state
         group_steps: list[int] = []
+        group_states: list[list[dict[str, Any]]] = []
+        all_states: list[dict[str, Any]] = []
         for group, exp_params in zip(groups, plan.group_params, strict=True):
             g_params = group["params"]
             if len(g_params) != len(exp_params):
                 self._step_plan = None
                 return False
             g_step: int | None = None
+            g_sts: list[dict[str, Any]] = []
             for p, exp_p in zip(g_params, exp_params, strict=True):
                 if p is not exp_p:
                     self._step_plan = None
@@ -1247,16 +1411,19 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                 elif s != g_step:
                     self._step_plan = None
                     return False
+                g_sts.append(st)
+                all_states.append(st)
             group_steps.append(0 if g_step is None else g_step + 1)
+            group_states.append(g_sts)
 
         for p in plan.zero_numel_params:
             if p.grad is None or to_local(p).numel() != 0:
                 self._step_plan = None
                 return False
 
-        launch_payloads: list[tuple[Tensor, Tensor, Tensor, Tensor, list[int]]] = []
+        launch_payloads: list[tuple[Tensor, Tensor, Tensor, Tensor]] = []
         for launch in plan.launches:
-            if _tensors_per_launch(launch.device) != launch.table_size:
+            if _launch_cap(launch.device, launch.is_fp32) != launch.table_size:
                 self._step_plan = None
                 return False
             g_dtype = launch.g_dtype
@@ -1270,42 +1437,34 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
             ea0_local: Tensor | None = None
             easq0_local: Tensor | None = None
             b_g = 0
-            grad_offs = [0] * launch.n_upd
-            for i, (p, p_local, p_ptr, ea_ref, ea_ptr, easq_ref, easq_ptr, numel, is_dt) in enumerate(
-                zip(
-                    launch.params,
-                    launch.p_locals,
-                    launch.p_ptrs,
-                    launch.ea_refs,
-                    launch.ea_ptrs,
-                    launch.easq_refs,
-                    launch.easq_ptrs,
-                    launch.numels,
-                    launch.is_dtensor,
-                    strict=True,
-                )
+            grad_offs_mv = launch.grad_offs_mv
+            grad_offs_mv[0] = 0
+            all_plain = launch.all_plain
+            all_dtensor = launch.all_dtensor
+            for i, (p, p_local, p_ptr, ea_ref, ea_ptr, easq_ref, easq_ptr, numel, is_dt, flat_idx) in enumerate(
+                launch.entries
             ):
                 g = p.grad
                 if g is None:
                     self._step_plan = None
                     return False
-                st = state[p]
+                st = all_states[flat_idx]
                 ea = st.get("exp_avg")
                 easq = st.get("exp_avg_sq")
                 if ea is not ea_ref() or easq is not easq_ref():
                     self._step_plan = None
                     return False
-                if is_dt:
+                if all_plain or (not all_dtensor and not is_dt):
+                    ea_local = ea
+                    easq_local = easq
+                    gl = g if type(g) is torch.Tensor else to_local(g)
+                else:
                     if p._local_tensor is not p_local:
                         self._step_plan = None
                         return False
                     ea_local = ea._local_tensor
                     easq_local = easq._local_tensor
                     gl = g._local_tensor if type(g) is DTensor else to_local(g)
-                else:
-                    ea_local = ea
-                    easq_local = easq
-                    gl = g if type(g) is torch.Tensor else to_local(g)
                 if (
                     p_local.data_ptr() != p_ptr
                     or ea_local.data_ptr() != ea_ptr
@@ -1331,46 +1490,56 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                     if diff & g_mask:
                         self._step_plan = None
                         return False
-                    grad_offs[i] = diff >> g_shift
-            launch_payloads.append((launch.p_locals[0], g0_local, ea0_local, easq0_local, grad_offs))
+                    grad_offs_mv[i] = diff >> g_shift
+            launch_payloads.append((launch.entries[0][1], g0_local, ea0_local, easq0_local))
 
         # Every check passed without side effects: commit step counts and dispatch all launches.
         skip = self._take_step_skip(groups, step_only_verified=True)
-        for group, new_step in zip(groups, group_steps, strict=True):
-            for p in group["params"]:
-                state[p]["step"] = new_step
+        for g_sts, new_step in zip(group_states, group_steps, strict=True):
+            for st in g_sts:
+                st["step"] = new_step
 
-        group_hp_fp32: list[tuple[float, ...]] = []
-        group_hp_bf16: list[tuple[float, ...]] = []
+        group_hp_fp32: list[np.ndarray | None] = []
+        group_hp_bf16: list[np.ndarray | None] = []
+        group_has_wd: list[bool] = []
         group_step_seeds: list[int] = []
         has_fp32 = any(launch.is_fp32 for launch in plan.launches)
         has_bf16 = any(not launch.is_fp32 for launch in plan.launches)
         for group, new_step in zip(groups, group_steps, strict=True):
             if new_step == 0:
-                group_hp_fp32.append(())
-                group_hp_bf16.append(())
+                group_hp_fp32.append(None)
+                group_hp_bf16.append(None)
+                group_has_wd.append(False)
                 group_step_seeds.append(0)
                 continue
             beta1, beta2, step_size, bc2_sqrt, eps, wd_factor = _step_hparams(group, new_step)
             omb1 = 1.0 - beta1
             omb2 = 1.0 - beta2
+            group_has_wd.append(wd_factor != 1.0)
             if has_fp32:
-                group_hp_fp32.append((beta1, beta2, step_size, 1.0 / bc2_sqrt, eps, wd_factor, omb1, omb2))
+                group_hp_fp32.append(
+                    np.array(
+                        (beta1, beta2, step_size, 1.0 / bc2_sqrt, eps, wd_factor, omb1, omb2), dtype=np.float32
+                    ).reshape(_HPARAM_ROWS, 1)
+                )
             if has_bf16:
-                group_hp_bf16.append((beta1, beta2, step_size, bc2_sqrt, eps, wd_factor, omb1, omb2))
+                group_hp_bf16.append(
+                    np.array(
+                        (beta1, beta2, step_size, bc2_sqrt, eps, wd_factor, omb1, omb2), dtype=np.float32
+                    ).reshape(_HPARAM_ROWS, 1)
+                )
                 group_step_seeds.append(sr_step_seed(_SR_KEY, new_step))
 
         table_rings = self._table_rings
-        for launch, (p0_local, g0_local, ea0_local, easq0_local, grad_offs) in zip(
-            plan.launches, launch_payloads, strict=True
-        ):
+        slot_scale_cache: dict[tuple[torch.device, int], Tensor | None] = {}
+        for launch, (p0_local, g0_local, ea0_local, easq0_local) in zip(plan.launches, launch_payloads, strict=True):
             n_upd = launch.n_upd
             group_hp = group_hp_fp32 if launch.is_fp32 else group_hp_bf16
             ring = self._get_table_ring(launch.device, table_rings)
-            if ring is not None and n_upd <= _MAX_TENSORS_PER_LAUNCH:
-                host_buf, idx_mv, host_i64_np, fp32_np, dev_slot = ring.next_slot()
+            if ring is not None and n_upd <= _MAX_RING_TENSORS:
+                host_buf, _, host_i64_np, fp32_np, dev_slot = ring.next_slot()
                 has_wd = _pack_steady_launch_tables(
-                    launch, grad_offs, group_hp, group_step_seeds, host_buf, idx_mv, host_i64_np, fp32_np
+                    launch, group_hp, group_has_wd, group_step_seeds, host_i64_np, fp32_np
                 )
                 dev_buf = dev_slot[: launch.total_elems]
                 dev_buf.copy_(host_buf[: launch.total_elems], non_blocking=True)
@@ -1381,11 +1550,9 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                 host_i64_np = packed.numpy()
                 has_wd = _pack_steady_launch_tables(
                     launch,
-                    grad_offs,
                     group_hp,
+                    group_has_wd,
                     group_step_seeds,
-                    packed,
-                    memoryview(host_i64_np),
                     host_i64_np,
                     packed.view(torch.float32).numpy(),
                 )
@@ -1399,6 +1566,14 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                     .pin_memory()
                     .to(launch.device, non_blocking=True)
                 )
+            eff_scale = self._resolve_slot_scale(
+                launch.device,
+                launch.scale_slot,
+                grad_scale,
+                plan.slot_subsets,
+                param_scale_values,
+                slot_scale_cache,
+            )
             if launch.is_fp32:
                 _adam_fp32_kernel[(launch.num_programs,)](
                     p0_local,
@@ -1408,9 +1583,9 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                     index,
                     hparams,
                     n_upd,
-                    grad_scale if grad_scale is not None else g0_local,
+                    eff_scale if eff_scale is not None else g0_local,
                     skip if skip is not None else g0_local,
-                    HAS_GRAD_SCALE=grad_scale is not None,
+                    HAS_GRAD_SCALE=eff_scale is not None,
                     HAS_SKIP=skip is not None,
                     HAS_WEIGHT_DECAY=has_wd,
                     **launch.spec_kwargs,
@@ -1424,9 +1599,9 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                     index,
                     hparams,
                     n_upd,
-                    grad_scale if grad_scale is not None else g0_local,
+                    eff_scale if eff_scale is not None else g0_local,
                     skip if skip is not None else g0_local,
-                    HAS_GRAD_SCALE=grad_scale is not None,
+                    HAS_GRAD_SCALE=eff_scale is not None,
                     HAS_SKIP=skip is not None,
                     **launch.spec_kwargs,
                 )
@@ -1460,7 +1635,7 @@ def adamw_bf16_optimizer_from_args(model: torch.nn.Module, args: Any, decay_para
         fp32_step = (
             "standard"
             if fp32_device is None
-            else f"fused Triton step, up to {_tensors_per_launch(fp32_device)} per launch"
+            else f"fused Triton step, up to {_launch_cap(fp32_device, True)} per launch"
         )
         logger.info(
             f"✓ AdamWBF16 optimizer: {bf16_count / 1e6:.1f}M bf16 params (SR, {bf16_step}), "

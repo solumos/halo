@@ -55,8 +55,8 @@ def eager_kv_rope_expand(kv_b, k_rot, cos, sin, d_nope, d_rope, d_v, interleave)
 findings = []
 torch.manual_seed(0)
 beta, orig_max_pe = 0.1, 8
-# Cover both EVEN_DIMS=False (ragged heads/dims) and EVEN_DIMS=True (exact power-of-2 dims + multiple-of-8 heads).
-for heads, d_nope, d_rope, d_v in ((10, 16, 16, 24), (8, 16, 32, 16)):
+# Cover ragged (EVEN_DIMS=False), 8-head (HEAD_TILE=8), and 16-head (HEAD_TILE=16) paths.
+for heads, d_nope, d_rope, d_v in ((10, 16, 16, 24), (8, 16, 32, 16), (16, 16, 32, 16)):
     for interleave in (True, False):
         for dtype, atol, rtol in ((torch.float32, 1e-5, 1e-5), (torch.bfloat16, 2e-2, 2e-2)):
             bsz, seq = 2, 11
@@ -144,7 +144,31 @@ for heads, d_nope, d_rope, d_v in ((10, 16, 16, 24), (8, 16, 32, 16)):
             if not torch.allclose(c3.grad[..., 32:], ce.grad[..., 32:], atol=atol, rtol=rtol):
                 findings.append(f"qkv k_rot bwd mismatch heads={{heads}} interleave={{interleave}} dtype={{dtype}}")
 
-            # in_place_q + zero_copy_v through nn.Linear mirrors Mistral4Attention's direct BSHD flash path.
+            # in_place_q + zero_copy_v + in_place_dq + no_grad mirror Mistral4Attention's direct BSHD flash path.
+            with torch.no_grad():
+                q_ng, k_ng, v_ng = mla_qkv_rope_scale_expand(
+                    q0.clone(),
+                    kv0.clone(),
+                    compressed[..., 32:],
+                    cos,
+                    sin,
+                    pos,
+                    d_nope=d_nope,
+                    d_rope=d_rope,
+                    d_v=d_v,
+                    beta=beta,
+                    orig_max_pe=orig_max_pe,
+                    interleave=interleave,
+                    in_place_q=True,
+                    zero_copy_v=True,
+                )
+            if not (
+                torch.allclose(q_ng, out_e.detach(), atol=atol, rtol=rtol)
+                and torch.allclose(k_ng, ke.detach(), atol=atol, rtol=rtol)
+                and torch.allclose(v_ng, ve.detach(), atol=0, rtol=0)
+            ):
+                findings.append(f"qkv no_grad mismatch heads={{heads}} interleave={{interleave}} dtype={{dtype}}")
+
             q_in_base = q0.clone().requires_grad_(True)
             kv_in_base = kv0.clone().requires_grad_(True)
             c_ip = compressed.clone().requires_grad_(True)
@@ -163,10 +187,12 @@ for heads, d_nope, d_rope, d_v in ((10, 16, 16, 24), (8, 16, 32, 16)):
                 interleave=interleave,
                 in_place_q=True,
                 zero_copy_v=True,
+                in_place_dq=True,
             )
             if v_ip_out.is_contiguous():
                 findings.append(f"zero_copy_v unexpectedly copied V heads={{heads}}")
-            ((q_ip_out * dy).sum() + (k_ip_out * dk).sum() + (v_ip_out * dv).sum()).backward()
+            dy_ip = dy.clone()
+            torch.autograd.backward((q_ip_out, k_ip_out, v_ip_out), (dy_ip, dk, dv))
             if not torch.allclose(q_ip_out.detach(), out_e.detach(), atol=atol, rtol=rtol):
                 findings.append(f"ip q fwd mismatch heads={{heads}} interleave={{interleave}} dtype={{dtype}}")
             if not torch.allclose(k_ip_out.detach(), ke.detach(), atol=atol, rtol=rtol):

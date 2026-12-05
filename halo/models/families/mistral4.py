@@ -20,7 +20,7 @@ from halo.kernels.rms_norm import (
     fused_dual_llama_rms_norm_split,
     residual_add_llama_rms_norm,
     supports_fused_rms_norm,
-    supports_triton_llama_rms_norm,
+    supports_residual_add_llama_rms_norm,
     uses_triton_llama_rms_norm,
     warm_dual_llama_rms_norm_split_kernels,
     warm_llama_rms_norm_kernels,
@@ -35,7 +35,7 @@ from halo.runtime.ranks import is_global_main_process
 logger = logging.getLogger(__name__)
 
 _SUPPORTED_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
-_MIN_FUSED_QKV_A_TOKENS = 2048
+_MIN_FUSED_QKV_A_TOKENS = 1024
 _DIRECT_FLASH_IMPLS = frozenset({"flash_attention_4", "flash_attention_3", "flash_attention_2"})
 _INERT_DIRECT_FLASH_KWARGS = frozenset({"use_cache", "cache_position", "output_attentions"})
 _SINGLE_DOC_VARLEN_KWARGS = frozenset({"cu_seq_lens_q", "cu_seq_lens_k", "max_length_q", "max_length_k"})
@@ -115,7 +115,7 @@ def _has_no_hooks(module: nn.Module) -> bool:
 
 def _can_fuse_qkv_a(module: nn.Module, batch_size: int, seq_length: int) -> bool:
     """True when ``q_a_proj`` and ``kv_a_proj_with_mqa`` can share one input GEMM (saves 1 fwd + 1 bwd read of
-    ``hidden_states`` and the ``dx`` add at ``T >= 2048``)."""
+    ``hidden_states``, the ``dx`` add, and unlocks fused dual RMSNorm + split at ``T >= 1024``)."""
     if batch_size * seq_length < _MIN_FUSED_QKV_A_TOKENS:
         return False
     q_a = module.q_a_proj
@@ -353,6 +353,7 @@ def _build_forward(original):
             interleave=interleave,
             in_place_q=in_place_q,
             zero_copy_v=zero_copy_v,
+            in_place_dq=direct_flash is not None,
         )
         if direct_flash is not None:
             flash_fn, call_kwargs = direct_flash
@@ -439,7 +440,7 @@ def _can_fuse_post_attention_norm(norm: nn.Module, residual: torch.Tensor, delta
         return False
     if not _has_no_hooks(norm) or residual.dtype != delta.dtype or residual.shape != delta.shape:
         return False
-    return supports_triton_llama_rms_norm(residual, getattr(norm, "weight", None))
+    return supports_residual_add_llama_rms_norm(residual, getattr(norm, "weight", None))
 
 
 def _build_decoder_forward(original):

@@ -141,6 +141,16 @@ for act_dtype, w_dtype, atol, rtol, dw_tol in (
     for mode in ("both", "norm_only", "res_only"):
         r0 = (torch.randn(bsz, seq, hidden) * 2.0).to(act_dtype)
         d0 = (torch.randn(bsz, seq, hidden) * 2.0).to(act_dtype)
+        if mode == "both":
+            with torch.no_grad():
+                y_ng = llama_rms_norm(r0, eager.weight, 1e-6)
+                res_ng, norm_ng = residual_add_llama_rms_norm(r0, d0, eager.weight, 1e-6)
+                if not (
+                    torch.allclose(y_ng, eager(r0), atol=atol, rtol=rtol)
+                    and torch.allclose(res_ng, r0 + d0, atol=atol, rtol=rtol)
+                    and torch.allclose(norm_ng, eager(r0 + d0), atol=atol, rtol=rtol)
+                ):
+                    findings.append(f"rms no_grad mismatch {{act_dtype}}/{{w_dtype}}")
         rf, re = r0.clone().requires_grad_(True), r0.clone().requires_grad_(True)
         df, de = d0.clone().requires_grad_(True), d0.clone().requires_grad_(True)
         wf = eager.weight.detach().clone().requires_grad_(True)

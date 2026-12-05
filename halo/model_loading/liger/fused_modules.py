@@ -231,9 +231,28 @@ def _glu_flag_on(flags: dict) -> bool:
     return any(flags.get(name) for name in GLU_FLAGS)
 
 
-def _can_fuse_gate_up(module: nn.Module, x: torch.Tensor) -> bool:
-    """True when ``gate_proj`` and ``up_proj`` can run as one packed GEMM fed directly into ``GluCombine.packed``."""
-    if not x.is_cuda or x.shape[-1] == 0 or (x.numel() // x.shape[-1]) < _MIN_FUSED_GATE_UP_TOKENS:
+def _try_alias_cat_dim0_no_grad(w1: torch.Tensor, w2: torch.Tensor) -> torch.Tensor | None:
+    """Zero-copy dim-0 concatenation view under ``no_grad`` when two 2-D weights sit back-to-back in FSDP2's buffer."""
+    if (
+        torch.is_grad_enabled()
+        or not (w1.is_contiguous() and w2.is_contiguous())
+        or w1.ndim != 2
+        or w2.ndim != 2
+        or w1.shape[1] != w2.shape[1]
+        or w1.dtype != w2.dtype
+        or w1.device != w2.device
+    ):
+        return None
+    storage = w1.untyped_storage()
+    if storage.data_ptr() != w2.untyped_storage().data_ptr() or w1.data_ptr() + w1.nbytes != w2.data_ptr():
+        return None
+    out = torch.empty((0,), dtype=w1.dtype, device=w1.device)
+    out.set_(storage, w1.storage_offset(), (w1.shape[0] + w2.shape[0], w1.shape[1]), (w1.shape[1], 1))
+    return out
+
+
+def _can_fuse_gate_up_weights(module: nn.Module, x: torch.Tensor) -> bool:
+    if not x.is_cuda or x.shape[-1] == 0:
         return False
     gate = getattr(module, "gate_proj", None)
     up = getattr(module, "up_proj", None)
@@ -262,9 +281,13 @@ def _can_fuse_gate_up(module: nn.Module, x: torch.Tensor) -> bool:
 def _fused_glu_forward(self, x: torch.Tensor) -> torch.Tensor:
     """`down(act(gate(x)) * up(x))` with the activation and multiply in one kernel."""
     glu = getattr(self, _GLU_MUL_ATTR)
-    if _can_fuse_gate_up(self, x) and hasattr(glu, "packed"):
-        w_gate_up = torch.cat((self.gate_proj.weight, self.up_proj.weight), dim=0)
-        return self.down_proj(glu.packed(F.linear(x, w_gate_up)))
+    if hasattr(glu, "packed") and _can_fuse_gate_up_weights(self, x):
+        w_gate_up = _try_alias_cat_dim0_no_grad(self.gate_proj.weight, self.up_proj.weight)
+        if w_gate_up is not None:
+            return self.down_proj(glu.packed(F.linear(x, w_gate_up)))
+        if (x.numel() // x.shape[-1]) >= _MIN_FUSED_GATE_UP_TOKENS:
+            w_gate_up = torch.cat((self.gate_proj.weight, self.up_proj.weight), dim=0)
+            return self.down_proj(glu.packed(F.linear(x, w_gate_up)))
     return self.down_proj(glu(self.gate_proj(x), self.up_proj(x)))
 
 
