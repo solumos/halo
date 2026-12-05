@@ -63,6 +63,11 @@ def clear_triton_launch_cache() -> None:
     _compiled_launches.clear()
 
 
+def _device_cache_live(jit_fn: JITFunction, device_index: int, cached_device_cache: object) -> bool:
+    device_caches = getattr(jit_fn, "device_caches", None)
+    return device_caches is not None and device_caches.get(device_index) is cached_device_cache
+
+
 def try_direct_launch(
     jit_fn: JITFunction,
     gx: int,
@@ -74,7 +79,7 @@ def try_direct_launch(
     runtime_args: tuple,
 ) -> bool:
     """Execute ``jit_fn`` directly via its cached ``CompiledKernel`` C launcher without building ``constexpr_kwargs``
-    or a grid tuple; returns ``True`` on cache hit and ``False`` when the caller must fall back to compile/launch."""
+    or a grid tuple; returns ``True`` on cache hit (or empty grid) and ``False`` when the caller must fall back."""
     if device_index < 0 or ptr_align_or != 0:
         return False
     entry = _compiled_launches.get(cache_key)
@@ -98,15 +103,17 @@ def try_direct_launch(
         if (_GET_DEVICE is not None and torch.cuda.current_device is _DEFAULT_CURRENT_DEVICE)
         else torch.cuda.current_device()
     )
-    if device_index != cur_dev:
+    if device_index != cur_dev or not _device_cache_live(jit_fn, device_index, entry[-1]):
         return False
+    if gx <= 0 or gy <= 0 or gz <= 0:
+        return True
     stream = (
         _GET_RAW_STREAM(device_index)
         if (_GET_RAW_STREAM is not None and torch.cuda.current_stream is _DEFAULT_CURRENT_STREAM)
         else torch.cuda.current_stream(device_index).cuda_stream
     )
     if entry[0]:
-        _, c_launch, fn_handle, coop, pdl, packed_meta, arg_ann, k_sig, tail = entry
+        _, c_launch, fn_handle, coop, pdl, packed_meta, arg_ann, k_sig, tail, _, _ = entry
         c_launch(
             gx,
             gy,
@@ -126,7 +133,7 @@ def try_direct_launch(
             runtime_args + tail if tail else runtime_args,
         )
         return True
-    _, run, fn_handle, packed_meta, tail = entry
+    _, run, fn_handle, packed_meta, tail, _, _ = entry
     run(gx, gy, gz, stream, fn_handle, packed_meta, None, None, None, *runtime_args, *tail)
     return True
 
@@ -166,7 +173,7 @@ def launch_triton_kernel(
         and device_index == torch.cuda.current_device()
     ):
         device_cache = jit_fn.device_caches.get(device_index)
-        if device_cache is None:
+        if device_cache is None or len(device_cache) <= 4 or device_cache[4] is None:
             return
         binder = device_cache[4]
         bound_args, _, _ = binder(*runtime_args, **constexpr_kwargs)
@@ -177,6 +184,10 @@ def launch_triton_kernel(
         run = kernel.run
         if (
             hasattr(run, "launch")
+            and hasattr(run, "launch_cooperative_grid")
+            and hasattr(run, "launch_pdl")
+            and hasattr(run, "arg_annotations")
+            and hasattr(run, "kernel_signature")
             and getattr(run, "global_scratch_size", 1) == 0
             and getattr(run, "profile_scratch_size", 1) == 0
         ):
@@ -190,6 +201,16 @@ def launch_triton_kernel(
                 run.arg_annotations,
                 run.kernel_signature,
                 tail,
+                kernel,
+                device_cache,
             )
         else:
-            _compiled_launches[cache_key] = (False, run, kernel.function, kernel.packed_metadata, tail)
+            _compiled_launches[cache_key] = (
+                False,
+                run,
+                kernel.function,
+                kernel.packed_metadata,
+                tail,
+                kernel,
+                device_cache,
+            )

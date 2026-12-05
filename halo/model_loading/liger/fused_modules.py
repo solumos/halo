@@ -272,13 +272,18 @@ def _can_fuse_gate_up_weights(module: nn.Module, x: torch.Tensor) -> bool:
         )
         and gate.weight.shape == up.weight.shape
         and gate.weight.dtype == up.weight.dtype
-        and not hasattr(gate.weight, "_local_tensor")
-        and not hasattr(up.weight, "_local_tensor")
+        and type(gate.weight.data) is torch.Tensor
+        and type(up.weight.data) is torch.Tensor
     )
 
 
 def _fused_glu_dispatch(self, x: torch.Tensor, glu) -> torch.Tensor:
-    if not torch.is_grad_enabled() and hasattr(glu, "packed") and _can_fuse_gate_up_weights(self, x):
+    if (
+        not torch.is_grad_enabled()
+        and not torch.are_deterministic_algorithms_enabled()
+        and hasattr(glu, "packed")
+        and _can_fuse_gate_up_weights(self, x)
+    ):
         w_gate_up = _try_alias_cat_dim0_no_grad(self.gate_proj.weight, self.up_proj.weight)
         if w_gate_up is not None:
             return self.down_proj(glu.packed(F.linear(x, w_gate_up)))

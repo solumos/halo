@@ -924,13 +924,14 @@ def _residual_add_llama_rms_norm_fwd(
     w = weight if weight.is_contiguous() else weight.contiguous()
     hidden = res_c.shape[-1]
     n_rows = res_c.numel() // hidden if hidden > 0 else 0
-    out_dtype = res_c.dtype if res_c.dtype == w.dtype else torch.promote_types(res_c.dtype, w.dtype)
+    res_dtype = res_c.dtype if res_c.dtype == delta_c.dtype else torch.promote_types(res_c.dtype, delta_c.dtype)
+    out_dtype = res_dtype if res_dtype == w.dtype else torch.promote_types(res_dtype, w.dtype)
     if n_rows == 0 or hidden == 0:
-        res_out = res_c.new_empty(res_c.shape)
+        res_out = res_c.new_empty(res_c.shape, dtype=res_dtype)
         rstd = res_c.new_empty((0,), dtype=torch.float32) if save_rstd else None
         return res_out, res_c.new_empty(res_c.shape, dtype=out_dtype), w, rstd
 
-    res_out = torch.empty_like(res_c)
+    res_out = torch.empty(res_c.shape, device=res_c.device, dtype=res_dtype)
     norm_out = torch.empty(res_c.shape, device=res_c.device, dtype=out_dtype)
     rstd = torch.empty((n_rows,), device=res_c.device, dtype=torch.float32) if save_rstd else res_out
     _, block_h, num_warps = _launch_shape(hidden)
@@ -1494,6 +1495,7 @@ def warm_dual_llama_rms_norm_split_kernels(
     """Compile no-grad forward, grad forward, and backward kernels for ``fused_dual_llama_rms_norm_split``."""
     if (
         not uses_triton_llama_rms_norm()
+        or device.type != "cuda"
         or act_dtype not in _TRITON_DTYPES
         or w_q_dtype not in _TRITON_DTYPES
         or w_kv_dtype not in _TRITON_DTYPES
@@ -1508,11 +1510,12 @@ def warm_dual_llama_rms_norm_split_kernels(
     wkv = torch.ones(d_kv, device=device, dtype=w_kv_dtype)
     with torch.no_grad():
         fused_dual_llama_rms_norm_split(x_ng, wq, wkv, d_q, d_kv, d_rot, 1e-6, 1e-6)
-    x = x_ng.detach().clone().requires_grad_(True)
-    wq_g = wq.detach().clone().requires_grad_(True)
-    wkv_g = wkv.detach().clone().requires_grad_(True)
-    yq, ykv, yrot = fused_dual_llama_rms_norm_split(x, wq_g, wkv_g, d_q, d_kv, d_rot, 1e-6, 1e-6)
-    torch.autograd.grad(yq.sum() + ykv.sum() + yrot.sum(), (x, wq_g, wkv_g))
+    with torch.enable_grad():
+        x = x_ng.detach().clone().requires_grad_(True)
+        wq_g = wq.detach().clone().requires_grad_(True)
+        wkv_g = wkv.detach().clone().requires_grad_(True)
+        yq, ykv, yrot = fused_dual_llama_rms_norm_split(x, wq_g, wkv_g, d_q, d_kv, d_rot, 1e-6, 1e-6)
+        torch.autograd.grad(yq.sum() + ykv.sum() + yrot.sum(), (x, wq_g, wkv_g))
 
 
 def warm_llama_rms_norm_kernels(
@@ -1526,6 +1529,7 @@ def warm_llama_rms_norm_kernels(
     """Compile forward and backward Triton Llama-mode RMSNorm kernels for one row so training steps never JIT."""
     if (
         not uses_triton_llama_rms_norm()
+        or device.type != "cuda"
         or act_dtype not in _TRITON_DTYPES
         or weight_dtype not in _TRITON_DTYPES
         or not (0 < hidden_size <= _MAX_FUSED_HIDDEN)
@@ -1535,12 +1539,14 @@ def warm_llama_rms_norm_kernels(
     w = torch.ones(hidden_size, device=device, dtype=weight_dtype, requires_grad=True)
     with torch.no_grad():
         llama_rms_norm(x, w, 1e-6)
-    y = llama_rms_norm(x, w, 1e-6)
-    torch.autograd.grad(y.sum(), (x, w))
+    with torch.enable_grad():
+        y = llama_rms_norm(x, w, 1e-6)
+        torch.autograd.grad(y.sum(), (x, w))
     if fused_residual:
         r = torch.zeros(32, hidden_size, device=device, dtype=act_dtype, requires_grad=True)
         d = torch.zeros(32, hidden_size, device=device, dtype=act_dtype, requires_grad=True)
         with torch.no_grad():
             residual_add_llama_rms_norm(r, d, w, 1e-6)
-        res_out, norm_out = residual_add_llama_rms_norm(r, d, w, 1e-6)
-        torch.autograd.grad(res_out.sum() + norm_out.sum(), (r, d, w))
+        with torch.enable_grad():
+            res_out, norm_out = residual_add_llama_rms_norm(r, d, w, 1e-6)
+            torch.autograd.grad(res_out.sum() + norm_out.sum(), (r, d, w))

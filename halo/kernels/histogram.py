@@ -198,7 +198,7 @@ def _triton_histogram_into(
     tl_dtype = _triton_dtype(out.dtype)
     if weights is None and size <= _MAX_PRIVATIZED_BINS:
         dev_idx = (flat.device.index or 0) if flat.device.type == "cuda" else -1
-        align_or = (flat.data_ptr() | out.data_ptr()) & 15
+        align_or = ((flat.data_ptr() | out.data_ptr()) & 15) | (n_elements >> 31)
         gx = triton.cdiv(n_elements, _PRIVATIZED_BLOCK_N)
         cache_key = (_privatized_histogram_kernel, dev_idx, flat.dtype, out.dtype, size)
         runtime_args = (flat, out, n_elements, size)
