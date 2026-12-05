@@ -35,7 +35,7 @@ def _globals_are_immutable(jit_fn: JITFunction) -> bool:
 def _bound_prefix_matches(bound_vals: tuple, runtime_args: tuple) -> bool:
     if len(bound_vals) < len(runtime_args):
         return False
-    for bound, raw in zip(bound_vals, runtime_args):
+    for bound, raw in zip(bound_vals, runtime_args, strict=False):
         if isinstance(raw, torch.Tensor) or raw is None:
             if bound is not raw:
                 return False
