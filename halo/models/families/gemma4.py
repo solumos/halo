@@ -31,8 +31,9 @@ from halo.models.upstream.upstream_guard import takes_legacy_cache_names, verify
 UPSTREAM_ATTENTION_FORWARD = modeling_gemma4.Gemma4TextAttention.forward
 UPSTREAM_DECODER_LAYER_FORWARD = modeling_gemma4.Gemma4TextDecoderLayer.forward
 
-# Measured faster on H200 from N=1,024 (1.08x) through N=10,240 (1.05x) on Gemma 4's H=2816, M=2112 dense MLP.
-_FUSED_GATE_UP_MIN_ROWS = 1024
+# Measured faster on 4xH200 FSDP2 from N>=4,096 (below 4k, double-concatenating 23.8 MiB weights in fwd+bwd
+# exceeds the saved activation read on Gemma 4's H=2816, M=2112 dense MLP).
+_FUSED_GATE_UP_MIN_ROWS = 4096
 _GLU_MUL_ATTR = "_halo_glu_mul"
 
 

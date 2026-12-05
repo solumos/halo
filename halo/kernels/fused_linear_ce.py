@@ -97,7 +97,7 @@ def build_label_compaction(
 ) -> PrecompactedLabels | None:
     """Launch non-blocking side-stream compaction of non-ignored target indices before backbone forward."""
     src = shift_labels if shift_labels is not None else labels
-    if src is None or not src.is_cuda or src.numel() == 0:
+    if src is None or not src.is_cuda or src.numel() <= _NO_COMPACT_MAX_ROWS:
         return None
     device = src.device
     current = torch.cuda.current_stream(device)
@@ -705,7 +705,9 @@ def warm_fused_linear_ce_kernels(
             _chunk_ce_fwd_bwd_cuda(
                 logits, targets, softcap=softcap, ignore_index=LABEL_IGNORE_INDEX, return_accuracy=return_acc
             )
-    precomp = build_label_compaction(labels=torch.zeros((1, 8), dtype=torch.long, device=device), shift_labels=None)
+    precomp = build_label_compaction(
+        labels=torch.zeros((1, _NO_COMPACT_MAX_ROWS + 1), dtype=torch.long, device=device), shift_labels=None
+    )
     if precomp is not None:
         precomp.done_event.synchronize()
     unit = torch.ones((), dtype=torch.float32, device=device)
