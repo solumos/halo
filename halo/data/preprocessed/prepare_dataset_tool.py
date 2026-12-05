@@ -348,89 +348,84 @@ def run_dataset_preparation(args: PrepareDatasetArguments, config: Preprocessing
     if args.allow_cross_document_linear_attention and not config.pack_sequences:
         raise ValueError("--allow_cross_document_linear_attention needs --pack_sequences: only packed rows cross.")
 
-    warm_bpe = (
-        not args.dry_run
-        and getattr(config, "mode", None) in ("text", "chat")
-        and not config.is_vlm
-        and getattr(config, "tokenizer_backend", "hf") == "hf"
-    )
+    is_raw_text = getattr(config, "mode", None) == "text" and not config.is_vlm
+    is_raw_chat = getattr(config, "mode", None) == "chat" and not config.is_vlm
+    warm_bpe = not args.dry_run and (is_raw_text or is_raw_chat) and getattr(config, "tokenizer_backend", "hf") == "hf"
     warm_pq = not args.dry_run and args.input.lower().endswith(".parquet") and os.path.isfile(args.input)
 
-    # Precompile C99 libraries concurrently while AutoConfig / lock / staging run on the main thread.
-    warm_pool: ThreadPoolExecutor | None = None
-    warm_futures = []
-    if warm_bpe or warm_pq:
-        n_warm = (1 if warm_bpe else 0) + (1 if warm_pq else 0)
-        warm_pool = ThreadPoolExecutor(max_workers=n_warm)
-        if warm_bpe:
-            warm_futures.append(warm_pool.submit(warm_native_bpe_encoder))
-        if warm_pq:
-            warm_futures.append(warm_pool.submit(warm_parallel_parquet_reader, args.input))
+    # Raw-text bakes operate on acyclic C99/Arrow buffers; pause cyclic GC before AutoConfig and precompilation
+    # so large pre-existing Gen-2 graphs (e.g. MistralCommonBackend) do not trigger stop-the-world sweeps.
+    with pause_cyclic_gc() if (is_raw_text and not args.dry_run) else contextlib.nullcontext():
+        # Precompile C99 libraries concurrently while AutoConfig / lock / staging run on the main thread.
+        warm_pool: ThreadPoolExecutor | None = None
+        warm_futures = []
+        if warm_bpe or warm_pq:
+            n_warm = (1 if warm_bpe else 0) + (1 if warm_pq else 0)
+            warm_pool = ThreadPoolExecutor(max_workers=n_warm)
+            if warm_bpe:
+                warm_futures.append(warm_pool.submit(warm_native_bpe_encoder))
+            if warm_pq:
+                warm_futures.append(warm_pool.submit(warm_parallel_parquet_reader, args.input))
 
-    try:
-        if config.pack_sequences:
-            hf_config = AutoConfig.from_pretrained(
-                config.model_name_or_path, trust_remote_code=config.trust_remote_code
-            )
-            reject_unpackable_family(
-                hf_config,
-                allow_cross_document_linear_attention=args.allow_cross_document_linear_attention,
-                flag="--pack_sequences",
-            )
-
-        logger.info("=" * 60)
-        logger.info(f"Dataset Preprocessing ({'VLM' if config.is_vlm else 'Text SFT'})")
-        logger.info("=" * 60)
-        logger.info(f"Input: {args.input}")
-        logger.info(f"Output: {args.output} (type: {output_type})")
-        logger.info(f"Model: {config.model_name_or_path}")
-        logger.info(f"Max length: {config.max_length}")
-        if not config.is_vlm:
-            logger.info(f"Pack sequences: {config.pack_sequences}")
-        logger.info(f"Num shards: {config.num_shards}")
-        logger.info("=" * 60)
-
-        if args.dry_run:
-            logger.info("DRY RUN - no changes will be made")
-            return
-
-        # The parsed key, not args.output: the parser strips a file:// prefix and an S3 key's trailing slashes, so
-        # every spelling of one output takes one lock.
-        if output_type == "local":
-            destination = os.path.abspath(output_key)
-        elif output_type == "s3":
-            destination = f"s3://{output_bucket}/{output_key}"
-        else:
-            destination = args.output
-        scratch = bake_scratch_path(destination)
         try:
-            held = FileLock(f"{scratch}.lock").acquire(timeout=0)
-        except Timeout:
-            sys.exit(
-                f"Another prepare_dataset.py is baking {args.output}: two bakes of one output remove each other's "
-                "scratch and staged output. Wait for it to finish, or bake to another --output."
-            )
-        with held:
+            if config.pack_sequences:
+                hf_config = AutoConfig.from_pretrained(
+                    config.model_name_or_path, trust_remote_code=config.trust_remote_code
+                )
+                reject_unpackable_family(
+                    hf_config,
+                    allow_cross_document_linear_attention=args.allow_cross_document_linear_attention,
+                    flag="--pack_sequences",
+                )
+
+            logger.info("=" * 60)
+            logger.info(f"Dataset Preprocessing ({'VLM' if config.is_vlm else 'Text SFT'})")
+            logger.info("=" * 60)
+            logger.info(f"Input: {args.input}")
+            logger.info(f"Output: {args.output} (type: {output_type})")
+            logger.info(f"Model: {config.model_name_or_path}")
+            logger.info(f"Max length: {config.max_length}")
+            if not config.is_vlm:
+                logger.info(f"Pack sequences: {config.pack_sequences}")
+            logger.info(f"Num shards: {config.num_shards}")
+            logger.info("=" * 60)
+
+            if args.dry_run:
+                logger.info("DRY RUN - no changes will be made")
+                return
+
+            # The parsed key, not args.output: the parser strips a file:// prefix and an S3 key's trailing slashes, so
+            # every spelling of one output takes one lock.
             if output_type == "local":
-                staged = stage_local_output(destination, args.overwrite)
+                destination = os.path.abspath(output_key)
+            elif output_type == "s3":
+                destination = f"s3://{output_bucket}/{output_key}"
             else:
-                staged = stage_remote_output(output_type, output_key, scratch, args)
-            load_tok = load_vlm_processor if config.is_vlm else _load_text_tokenizer_fast
-            is_raw_text = getattr(config, "mode", None) == "text" and not config.is_vlm
-            is_raw_chat = getattr(config, "mode", None) == "chat" and not config.is_vlm
-            if is_raw_text and config.text_field:
-                projected_columns: list[str] | None = [config.text_field]
-            elif is_raw_chat and config.conversation_field:
-                projected_columns = [
-                    col
-                    for col in (config.conversation_field, config.tools_field, config.reasoning_effort_field)
-                    if col
-                ]
-            else:
-                projected_columns = None
-            # Raw-text bakes operate on acyclic C99/Arrow buffers; pause cyclic GC so large pre-existing Gen-2
-            # graphs (e.g. MistralCommonBackend) do not trigger stop-the-world sweeps during load or tokenization.
-            with pause_cyclic_gc() if is_raw_text else contextlib.nullcontext():
+                destination = args.output
+            scratch = bake_scratch_path(destination)
+            try:
+                held = FileLock(f"{scratch}.lock").acquire(timeout=0)
+            except Timeout:
+                sys.exit(
+                    f"Another prepare_dataset.py is baking {args.output}: two bakes of one output remove each other's "
+                    "scratch and staged output. Wait for it to finish, or bake to another --output."
+                )
+            with held:
+                if output_type == "local":
+                    staged = stage_local_output(destination, args.overwrite)
+                else:
+                    staged = stage_remote_output(output_type, output_key, scratch, args)
+                load_tok = load_vlm_processor if config.is_vlm else _load_text_tokenizer_fast
+                if is_raw_text and config.text_field:
+                    projected_columns: list[str] | None = [config.text_field]
+                elif is_raw_chat and config.conversation_field:
+                    projected_columns = [
+                        col
+                        for col in (config.conversation_field, config.tools_field, config.reasoning_effort_field)
+                        if col
+                    ]
+                else:
+                    projected_columns = None
                 # Overlap tokenizer loading and Parquet/disk decoding while pre-warmed C99 builds finish.
                 tokenizer_or_processor = None
                 try:
@@ -457,8 +452,8 @@ def run_dataset_preparation(args: PrepareDatasetArguments, config: Preprocessing
                 finally:
                     if isinstance(tokenizer_or_processor, DirectTextTokenizer):
                         tokenizer_or_processor.close()
-    finally:
-        if warm_pool is not None:
-            warm_pool.shutdown(wait=True)
+        finally:
+            if warm_pool is not None:
+                warm_pool.shutdown(wait=True)
 
     logger.info("Done!")

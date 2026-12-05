@@ -159,19 +159,19 @@ def _load_native_library() -> ctypes.CDLL | None:
             tmp_path = f"{prefix}.tmp.so"
             obj_paths = [f"{prefix}.{idx}.o" for idx in range(len(unit_paths))]
 
-            def _compile_unit(item: tuple[Path, str, str]) -> subprocess.CompletedProcess[str]:
-                src, opt, obj = item
-                extra = _OPT_EXTRA_FLAGS if opt != "-O0" else ()
-                cmd = [compiler, "-std=c99", opt, *extra, "-pipe", "-pthread", "-fPIC", "-c", str(src), "-o", obj]
-                return subprocess.run(cmd, capture_output=True, text=True, check=False)
-
+            procs: list[subprocess.Popen[bytes]] = []
             try:
-                tasks = [(src, opt, obj) for (src, opt), obj in zip(unit_paths, obj_paths, strict=True)]
-                with ThreadPoolExecutor(max_workers=len(tasks)) as pool:
-                    results = list(pool.map(_compile_unit, tasks))
-                failed = next((r for r in results if r.returncode != 0), None)
-                if failed is not None:
-                    logger.debug("Skipping parallel Parquet reader (compile failed: %s)", failed.stderr.strip())
+                for (src, opt), obj in zip(unit_paths, obj_paths, strict=True):
+                    extra = _OPT_EXTRA_FLAGS if opt != "-O0" else ()
+                    cmd = [compiler, "-std=c99", opt, *extra, "-pipe", "-pthread", "-fPIC", "-c", str(src), "-o", obj]
+                    procs.append(subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE))
+                err_msg: str | None = None
+                for proc in procs:
+                    _, stderr_bytes = proc.communicate()
+                    if proc.returncode != 0 and err_msg is None:
+                        err_msg = stderr_bytes.decode("utf-8", errors="replace").strip()
+                if err_msg is not None:
+                    logger.debug("Skipping parallel Parquet reader (compile failed: %s)", err_msg)
                     _native_lib = False
                     return None
                 linker = (
@@ -207,6 +207,15 @@ def _load_native_library() -> ctypes.CDLL | None:
                         _native_lib = False
                         return None
             finally:
+                for proc in procs:
+                    if proc.poll() is None:
+                        with contextlib.suppress(OSError):
+                            proc.kill()
+                    with contextlib.suppress(OSError):
+                        proc.wait()
+                    if proc.stderr is not None:
+                        with contextlib.suppress(OSError):
+                            proc.stderr.close()
                 for path in (*obj_paths, tmp_path):
                     with contextlib.suppress(OSError):
                         os.unlink(path)

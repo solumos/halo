@@ -285,9 +285,24 @@ static int enter_object_field(const uint8_t *s, size_t start, size_t end, const 
     return rc;
 }
 
+static int locate_eof_merges_end(const uint8_t *s, size_t len, size_t vs, size_t *out_end) {
+    size_t p = len;
+    while (p > vs && (s[p - 1] == ' ' || s[p - 1] == '\t' || s[p - 1] == '\n' || s[p - 1] == '\r')) p--;
+    if (p <= vs || s[p - 1] != '}') return -1;
+    p--;
+    while (p > vs && (s[p - 1] == ' ' || s[p - 1] == '\t' || s[p - 1] == '\n' || s[p - 1] == '\r')) p--;
+    if (p <= vs || s[p - 1] != '}') return -1;
+    p--;
+    while (p > vs && (s[p - 1] == ' ' || s[p - 1] == '\t' || s[p - 1] == '\n' || s[p - 1] == '\r')) p--;
+    if (p <= vs || s[p - 1] != ']') return -1;
+    *out_end = p;
+    return 0;
+}
+
 int bpe_locate_model_fields(
     const uint8_t *json, size_t json_len,
-    size_t *vocab_start, size_t *vocab_end, size_t *merges_start, size_t *merges_end
+    size_t *vocab_start, size_t *vocab_end, size_t *merges_start, size_t *merges_end,
+    int allow_tail_fast
 ) {
     size_t pos = 0;
     if (enter_object_field(json, 0, json_len, "model", &pos) != 0) return -1;
@@ -305,6 +320,16 @@ int bpe_locate_model_fields(
         pos++;
         skip_ws(json, json_len, &pos);
         size_t vs = pos;
+        if (allow_tail_fast && found_vocab && !found_merges && key.len == 6u &&
+            memcmp(key.buf, "merges", 6u) == 0 && vs < json_len && json[vs] == '[') {
+            size_t tail_end = 0;
+            if (locate_eof_merges_end(json, json_len, vs, &tail_end) == 0) {
+                *merges_start = vs;
+                *merges_end = tail_end;
+                found_merges = 1;
+                break;
+            }
+        }
         if (skip_json_value(json, json_len, &pos) != 0) break;
         size_t ve = pos;
         if (!found_vocab && key.len == 5u && memcmp(key.buf, "vocab", 5u) == 0) {

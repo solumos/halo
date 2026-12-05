@@ -21,14 +21,24 @@ typedef struct {
 } MergeRec;
 
 typedef struct {
+    uint32_t cp;
+    int32_t  id;
+} SpCpRec;
+
+typedef struct {
     const uint8_t *json;
     size_t         start;
     size_t         end;
+    int32_t        is_sp_mode;
     ByteBuf        arena;
     RawVocabRec   *recs;
     size_t         count;
     size_t         cap;
     size_t         seg_counts[16];
+    size_t         seg_off[17];
+    SpCpRec       *sp_cps;
+    size_t         sp_cp_count;
+    size_t         sp_cp_cap;
     uint32_t       arena_base;
     int            err;
 } VocabSliceTask;
@@ -56,6 +66,7 @@ typedef struct {
     RawVocabRec          *recs;
     size_t                count;
     size_t                seg_counts[16];
+    size_t                seg_off[17];
     uint32_t              arena_base;
     int                   too_long;
     int                   err;
@@ -89,6 +100,7 @@ typedef struct {
     size_t           cap;
     uint32_t         entries_total;
     size_t           seg_counts[16];
+    size_t           seg_off[17];
     uint32_t         rank_base;
     int              err;
 } MergeSliceTask;
@@ -111,6 +123,7 @@ void bpe_direct_seg_insert(
     DirectVocabSlot *slots, uint32_t seg_mask, uint32_t seg_shift, uint32_t seg_and,
     const uint8_t *arena, uint32_t off, uint32_t len, int32_t id, uint64_t h
 );
+void bpe_sp_cp_populate(SpCpSlot *slots, uint32_t mask, const VocabSliceTask *slices, int32_t num_slices);
 void *bpe_vocab_parse_worker(void *arg);
 void *bpe_vocab_insert_worker(void *arg);
 void *bpe_direct_decode_worker(void *arg);

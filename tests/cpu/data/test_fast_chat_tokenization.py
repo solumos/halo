@@ -340,6 +340,7 @@ def test_fast_chat_native_unavailable_and_nonbatched_template_fallbacks(monkeypa
 
     with monkeypatch.context() as mp:
         mp.setattr(bpe_encoder_mod, "_load_native_library", lambda: None)
+        mp.setattr(bpe_encoder_mod, "_load_native_chat_pack_library", lambda: None)
         mp.setattr(tok, "apply_chat_template", _single_only_apply)
         got = tokenize_dataset(ds, tok, cfg, split_name="train", eos_token_ids=eos_ids)
 

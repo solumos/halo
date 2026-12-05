@@ -34,7 +34,7 @@ from halo.data.pipeline.map_cache_key import (
     transform_cache_name,
 )
 from halo.data.pipeline.rejected_rows import dataset_total_size, is_valid_example, report_rejected_rows
-from halo.data.preprocessed.bpe_encoder import pack_bfd_arrow_table, warm_native_bpe_encoder
+from halo.data.preprocessed.bpe_encoder import pack_bfd_arrow_table, warm_native_chat_pack
 from halo.data.sources.dataset_cache import publish_cached_download
 from halo.env import env_int
 from halo.hardware import available_cpu_count
@@ -742,7 +742,7 @@ def _pack_in_process(
     workers = min(max(1, num_workers), len(bounds))
     if workers > 1:
         if not is_wrapped:
-            warm_native_bpe_encoder()
+            warm_native_chat_pack()
         with ThreadPoolExecutor(max_workers=workers) as pool:
             packed_slices = list(pool.map(_pack_slice, bounds))
     else:

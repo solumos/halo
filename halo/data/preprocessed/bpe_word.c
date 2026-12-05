@@ -173,6 +173,26 @@ size_t bpe_sp_map_initial_symbols(const BpeModel *m, const uint8_t *word, size_t
 
 /* ---------------------- Out-of-line ByteLevel & SP-BPE word encoder ------ */
 
+static __attribute__((noinline)) int direct_vocab_lookup(
+    const DirectVocabSlot *slots, uint32_t seg_mask, uint32_t seg_shift, uint32_t seg_and,
+    const uint8_t *arena, const uint8_t *key, size_t len, int32_t *out_id
+) {
+    if (len > 255u) return 0;
+    uint64_t h = hash_bytes(key, len);
+    uint32_t base = ((uint32_t)(h >> 60) & seg_and) << seg_shift;
+    uint32_t pos = (uint32_t)h & seg_mask;
+    for (;;) {
+        const DirectVocabSlot *sl = &slots[base + pos];
+        if (sl->hash == 0) return 0;
+        if (sl->hash == h && (sl->off_len & 0xFFu) == (uint32_t)len &&
+            memcmp(arena + (sl->off_len >> 8), key, len) == 0) {
+            *out_id = sl->id;
+            return 1;
+        }
+        pos = (pos + 1u) & seg_mask;
+    }
+}
+
 int bpe_encode_word_slow(
     const BpeModel *m, BpeWorkerCache *cache, const uint8_t *word, size_t wlen, size_t avail, IdVec *out
 ) {

@@ -24,7 +24,8 @@ void *bpe_merge_parse_worker(void *arg) {
 
     while (pos < end) {
         skip_ws(s, end, &pos);
-        if (pos >= end || s[pos] == ']') break;
+        if (pos >= end) break;
+        if (s[pos] == ']') { t->err = -1; break; }
         const uint8_t *p1 = NULL, *p2 = NULL;
         size_t l1 = 0, l2 = 0;
         if (s[pos] == '[') {
@@ -112,7 +113,6 @@ void *bpe_merge_parse_worker(void *arg) {
 
         skip_ws(s, end, &pos);
         if (pos < end && s[pos] == ',') pos++;
-        else if (pos < end && s[pos] == ']') break;
         else if (pos < end) { t->err = -1; break; }
     }
 
@@ -120,6 +120,26 @@ void *bpe_merge_parse_worker(void *arg) {
     free(sc1.buf);
     free(sc2.buf);
     free(combined.buf);
+    if (t->err == 0) {
+        size_t cur[16];
+        size_t acc = 0;
+        for (int seg = 0; seg < 16; seg++) {
+            t->seg_off[seg] = acc;
+            cur[seg] = acc;
+            acc += t->seg_counts[seg];
+        }
+        t->seg_off[16] = acc;
+        if (t->count > 0) {
+            MergeRec *sorted = (MergeRec *)malloc(t->count * sizeof(MergeRec));
+            if (!sorted) { t->err = -1; return NULL; }
+            for (size_t i = 0; i < t->count; i++) {
+                uint32_t seg = (uint32_t)(hash_u64(t->recs[i].key) >> 60) & 15u;
+                sorted[cur[seg]++] = t->recs[i];
+            }
+            free(t->recs);
+            t->recs = sorted;
+        }
+    }
     return NULL;
 }
 
@@ -130,13 +150,15 @@ void *bpe_merge_insert_worker(void *arg) {
     uint32_t base = seg << t->seg_shift;
     for (uint32_t i = 0; i < seg_sz; i++) t->merges[base + i].key = MERGE_EMPTY_KEY;
 
+    int segmented = (t->seg_and == 15u);
     for (int32_t s = 0; s < t->num_slices; s++) {
         MergeSliceTask *sl = &t->slices[s];
         uint32_t rbase = sl->rank_base;
-        for (size_t i = 0; i < sl->count; i++) {
+        size_t i0 = segmented ? sl->seg_off[seg] : 0u;
+        size_t i1 = segmented ? sl->seg_off[seg + 1] : sl->count;
+        for (size_t i = i0; i < i1; i++) {
             uint64_t k = sl->recs[i].key;
             uint64_t h = hash_u64(k);
-            if (((uint32_t)(h >> 60) & t->seg_and) != seg) continue;
             uint32_t pos = (uint32_t)h & t->seg_mask;
             uint32_t rank = rbase + sl->recs[i].rank;
             for (;;) {

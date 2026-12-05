@@ -388,26 +388,6 @@ static inline int vocab_seg_lookup(
     }
 }
 
-static inline int direct_vocab_lookup(
-    const DirectVocabSlot *slots, uint32_t seg_mask, uint32_t seg_shift, uint32_t seg_and,
-    const uint8_t *arena, const uint8_t *key, size_t len, int32_t *out_id
-) {
-    if (len > 255u) return 0;
-    uint64_t h = hash_bytes(key, len);
-    uint32_t base = ((uint32_t)(h >> 60) & seg_and) << seg_shift;
-    uint32_t pos = (uint32_t)h & seg_mask;
-    for (;;) {
-        const DirectVocabSlot *sl = &slots[base + pos];
-        if (sl->hash == 0) return 0;
-        if (sl->hash == h && (sl->off_len & 0xFFu) == (uint32_t)len &&
-            memcmp(arena + (sl->off_len >> 8), key, len) == 0) {
-            *out_id = sl->id;
-            return 1;
-        }
-        pos = (pos + 1u) & seg_mask;
-    }
-}
-
 /* Decode one valid non-ASCII UTF-8 codepoint at s[p..end). Returns byte length (2..4), or 0 if invalid. */
 static inline size_t decode_utf8_cp(const uint8_t *s, size_t p, size_t end, uint32_t *out_cp) {
     uint8_t b0 = s[p];
@@ -540,7 +520,7 @@ int bpe_encode_segment_o200k_tekken(
     IdVec *out, int64_t stop_at_len, int has_nfc, int allow_contraction, int max_digits
 );
 
-/* bpe_model.c */
+/* bpe_nfc.c */
 int bpe_nfc_normalize_utf8(
     const uint8_t *src, size_t len, uint8_t *stack_buf, size_t stack_cap,
     uint8_t **out_buf, size_t *out_len
@@ -564,6 +544,8 @@ BpePackedResult *bpe_pack_bfd(
     int32_t num_rows, int32_t seq_length, int32_t split_overflow
 );
 void bpe_packed_result_free(BpePackedResult *res);
+
+/* bpe_pack_chat.c */
 int32_t bpe_finalize_chat_ids(
     const int32_t *in_ids, const int32_t *in_offs, int32_t num_rows,
     int32_t bos_id, const int32_t *row_closer_id, int32_t max_length,

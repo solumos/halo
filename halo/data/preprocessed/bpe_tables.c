@@ -90,11 +90,54 @@ void bpe_direct_seg_insert(
     }
 }
 
+static int radix_partition_vocab_recs(RawVocabRec **recs_p, size_t count, const size_t seg_counts[16], size_t seg_off[17]) {
+    size_t cur[16];
+    size_t acc = 0;
+    for (int s = 0; s < 16; s++) {
+        seg_off[s] = acc;
+        cur[s] = acc;
+        acc += seg_counts[s];
+    }
+    seg_off[16] = acc;
+    if (count == 0) return 0;
+    RawVocabRec *sorted = (RawVocabRec *)malloc(count * sizeof(RawVocabRec));
+    if (!sorted) return -1;
+    const RawVocabRec *src = *recs_p;
+    for (size_t i = 0; i < count; i++) {
+        uint32_t seg = (uint32_t)(src[i].hash >> 60) & 15u;
+        sorted[cur[seg]++] = src[i];
+    }
+    free(*recs_p);
+    *recs_p = sorted;
+    return 0;
+}
+
+void bpe_sp_cp_populate(SpCpSlot *slots, uint32_t mask, const VocabSliceTask *slices, int32_t num_slices) {
+    for (int32_t t = 0; t < num_slices; t++) {
+        const SpCpRec *recs = slices[t].sp_cps;
+        size_t n = slices[t].sp_cp_count;
+        for (size_t i = 0; i < n; i++) {
+            uint32_t cp = recs[i].cp;
+            uint32_t pos = (uint32_t)hash_u64((uint64_t)cp) & mask;
+            for (;;) {
+                SpCpSlot *sl = &slots[pos];
+                if (sl->cp == 0u || sl->cp == cp) {
+                    sl->cp = cp;
+                    sl->id = recs[i].id;
+                    break;
+                }
+                pos = (pos + 1u) & mask;
+            }
+        }
+    }
+}
+
 void *bpe_vocab_parse_worker(void *arg) {
     VocabSliceTask *t = (VocabSliceTask *)arg;
     const uint8_t *s = t->json;
     size_t pos = t->start;
     size_t end = t->end;
+    int is_sp = t->is_sp_mode;
     t->cap = (end - pos) / 12 + 256;
     t->recs = (RawVocabRec *)malloc(t->cap * sizeof(RawVocabRec));
     if (!t->recs || bpe_bytebuf_reserve(&t->arena, (end - pos) / 2 + 256) != 0) {
@@ -119,7 +162,8 @@ void *bpe_vocab_parse_worker(void *arg) {
             t->recs = nr;
             t->cap = ncap;
         }
-        uint64_t h = hash_bytes(t->arena.buf + koff, klen);
+        const uint8_t *kptr = t->arena.buf + koff;
+        uint64_t h = hash_bytes(kptr, klen);
         t->recs[t->count].off = (uint32_t)koff;
         t->recs[t->count].len = (uint32_t)klen;
         t->recs[t->count].id = tid;
@@ -127,27 +171,46 @@ void *bpe_vocab_parse_worker(void *arg) {
         t->count++;
         t->seg_counts[(uint32_t)(h >> 60)]++;
 
+        if (is_sp && klen >= 2u && klen <= 4u && kptr[0] >= 0x80u) {
+            uint32_t cp = 0;
+            if (decode_utf8_cp(kptr, 0, klen, &cp) == klen) {
+                if (t->sp_cp_count == t->sp_cp_cap) {
+                    size_t ncap = t->sp_cp_cap ? t->sp_cp_cap * 2 : 512;
+                    SpCpRec *np = (SpCpRec *)realloc(t->sp_cps, ncap * sizeof(SpCpRec));
+                    if (!np) { t->err = -1; return NULL; }
+                    t->sp_cps = np;
+                    t->sp_cp_cap = ncap;
+                }
+                t->sp_cps[t->sp_cp_count].cp = cp;
+                t->sp_cps[t->sp_cp_count].id = tid;
+                t->sp_cp_count++;
+            }
+        }
+
         skip_ws(s, end, &pos);
         if (pos < end && s[pos] == ',') pos++;
         else if (pos < end && s[pos] == '}') break;
         else if (pos < end) { t->err = -1; return NULL; }
     }
+    if (radix_partition_vocab_recs(&t->recs, t->count, t->seg_counts, t->seg_off) != 0) t->err = -1;
     return NULL;
 }
 
 void *bpe_vocab_insert_worker(void *arg) {
     VocabInsertTask *t = (VocabInsertTask *)arg;
     uint32_t seg = t->seg_id;
+    size_t seg_sz = (size_t)t->seg_mask + 1u;
+    memset(t->v_map + ((size_t)seg << t->seg_shift), 0, seg_sz * sizeof(VocabSlot));
     size_t uniq = 0;
     for (int32_t s = 0; s < t->num_slices; s++) {
         VocabSliceTask *sl = &t->slices[s];
         uint32_t base_off = sl->arena_base;
-        for (size_t i = 0; i < sl->count; i++) {
-            uint64_t h = sl->recs[i].hash;
-            if (((uint32_t)(h >> 60) & t->seg_and) != seg) continue;
+        size_t i0 = sl->seg_off[seg];
+        size_t i1 = sl->seg_off[seg + 1];
+        for (size_t i = i0; i < i1; i++) {
             uniq += (size_t)bpe_vocab_seg_insert(
                 t->v_map, t->seg_mask, t->seg_shift, t->seg_and,
-                t->arena, base_off + sl->recs[i].off, sl->recs[i].len, sl->recs[i].id, h
+                t->arena, base_off + sl->recs[i].off, sl->recs[i].len, sl->recs[i].id, sl->recs[i].hash
             );
         }
     }
@@ -216,21 +279,24 @@ void *bpe_direct_decode_worker(void *arg) {
     }
     free(dec_buf.buf);
     t->count = d_count;
+    if (radix_partition_vocab_recs(&t->recs, d_count, t->seg_counts, t->seg_off) != 0) t->err = -1;
     return NULL;
 }
 
 void *bpe_direct_insert_worker(void *arg) {
     DirectInsertTask *t = (DirectInsertTask *)arg;
     uint32_t seg = t->seg_id;
+    size_t seg_sz = (size_t)t->seg_mask + 1u;
+    memset(t->v_map + ((size_t)seg << t->seg_shift), 0, seg_sz * sizeof(DirectVocabSlot));
     for (int32_t s = 0; s < t->num_slices; s++) {
         DirectDecodeTask *sl = &t->slices[s];
         uint32_t base_off = sl->arena_base;
-        for (size_t i = 0; i < sl->count; i++) {
-            uint64_t h = sl->recs[i].hash;
-            if (((uint32_t)(h >> 60) & t->seg_and) != seg) continue;
+        size_t i0 = sl->seg_off[seg];
+        size_t i1 = sl->seg_off[seg + 1];
+        for (size_t i = i0; i < i1; i++) {
             bpe_direct_seg_insert(
                 t->v_map, t->seg_mask, t->seg_shift, t->seg_and,
-                t->arena, base_off + sl->recs[i].off, sl->recs[i].len, sl->recs[i].id, h
+                t->arena, base_off + sl->recs[i].off, sl->recs[i].len, sl->recs[i].id, sl->recs[i].hash
             );
         }
     }
