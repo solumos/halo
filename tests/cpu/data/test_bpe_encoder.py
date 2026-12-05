@@ -9,14 +9,13 @@ import random
 
 import pyarrow as pa
 import pytest
-from datasets import Dataset, DatasetDict, load_from_disk
+from datasets import Dataset
 from tokenizers import AddedToken, Regex, Tokenizer, decoders, models, normalizers, pre_tokenizers, processors
 from transformers import PreTrainedTokenizerFast
 from trl.data_utils import _pack_bfd
 
 from halo.data.pipeline.text_rows import build_text_row_processor
 from halo.data.preprocessed import bpe_encoder as bpe_encoder_mod
-from halo.data.preprocessed import text_tokenization as text_tok_mod
 from halo.data.preprocessed.bpe_encoder import (
     _SUPPORTED_REGEX_MODES,
     DirectTextTokenizer,
@@ -29,12 +28,7 @@ from halo.data.preprocessed.bpe_encoder import (
     pack_bfd_list_array,
 )
 from halo.data.preprocessed.metadata import PreprocessingConfig
-from halo.data.preprocessed.preparation import preprocess_dataset
-from halo.data.preprocessed.text_tokenization import (
-    stream_tokenize_and_pack_to_ipc,
-    tokenize_and_pack_text_dataset,
-    tokenize_text_dataset,
-)
+from halo.data.preprocessed.text_tokenization import tokenize_and_pack_text_dataset, tokenize_text_dataset
 
 _REGEX_BY_NAME = dict(zip(("qwen3", "llama3", "o200k", "tekken"), _SUPPORTED_REGEX_MODES.keys(), strict=True))
 
@@ -2238,68 +2232,6 @@ def test_inline_c99_simple_added_tokens_zero_fallbacks_and_prefix_guard(monkeypa
         assert ov_got == [ov_tok.encode(d, add_special_tokens=False).ids for d in ov_docs]
     finally:
         ov_enc.close()
-
-
-@pytest.mark.parametrize("packing_strategy", ["bfd", "bfd_split"])
-def test_stream_tokenize_and_pack_to_ipc_matches_reference(tmp_path, monkeypatch, packing_strategy: str):
-    """Streaming raw-text BFD IPC bake matches ``tokenize_and_pack_text_dataset`` across multi-worker/multi-file chunks."""
-    backend = _build_real_bpe_backend(_REGEX_BY_NAME["qwen3"], nfc=True)
-    backend.add_special_tokens([AddedToken("<|complex|>", special=True, lstrip=True)])
-    # Enable truncation on the Rust backend to verify ``unpadded_untruncated`` guards fallback resolution too.
-    backend.enable_truncation(max_length=2)
-    tokenizer = PreTrainedTokenizerFast(tokenizer_object=backend, eos_token="<|endoftext|>")
-    train_docs = [
-        f"Sample doc {i}: hello world café — 🚀"
-        if i % 11 == 0
-        else (f"Doc {i} <|complex|> fallback text" if i % 17 == 0 else ("" if i % 29 == 0 else f"Plain row {i} words"))
-        for i in range(120)
-    ]
-    test_docs = [f"Eval row {i}: hello world" for i in range(45)]
-    # Multi-chunk Arrow table so streaming exercises chunk-straddling spans and bisect lookup.
-    train_table = pa.table(
-        {"text": pa.chunked_array([pa.array(train_docs[:40]), pa.array(train_docs[40:85]), pa.array(train_docs[85:])])}
-    )
-    ds_dict = DatasetDict({"train": Dataset(train_table), "test": Dataset.from_dict({"text": test_docs})})
-
-    # Force 8 batches across 4 workers and multiple IPC shard files.
-    monkeypatch.setattr(text_tok_mod, "PACK_BATCH_ROWS", 17)
-    cfg = PreprocessingConfig(
-        model_name_or_path="synthetic-qwen3",
-        mode="text",
-        text_field="text",
-        max_length=24,
-        pack_sequences=True,
-        packing_strategy=packing_strategy,
-        append_eos=True,
-        num_proc=4,
-        num_shards=1,
-    )
-    out_dir = tmp_path / f"stream_{packing_strategy}"
-    stream_res = preprocess_dataset(ds_dict, tokenizer, cfg, output_dir=str(out_dir), return_splits=False)
-    assert "train" not in stream_res and "test" not in stream_res
-    arrow_files = sorted(f for f in (out_dir / "train").iterdir() if f.suffix == ".arrow")
-    assert len(arrow_files) > 1, f"expected multi-file streaming output, got {arrow_files}"
-    loaded = load_from_disk(str(out_dir))
-
-    ref_train = tokenize_and_pack_text_dataset(ds_dict["train"], tokenizer, cfg, split_name="train")
-    ref_test = tokenize_and_pack_text_dataset(ds_dict["test"], tokenizer, cfg, split_name="test")
-    assert loaded["train"]["input_ids"] == ref_train["input_ids"]
-    assert loaded["train"]["seq_lengths"] == ref_train["seq_lengths"]
-    assert loaded["test"]["input_ids"] == ref_test["input_ids"]
-    assert loaded["test"]["seq_lengths"] == ref_test["seq_lengths"]
-    assert stream_res["metadata"].total_train_examples == len(ref_train)
-    assert stream_res["metadata"].total_test_examples == len(ref_test)
-
-    # Also verify ``return_splits=True`` and direct split-level streaming call.
-    ret_dir = tmp_path / f"return_splits_{packing_strategy}"
-    ret_res = preprocess_dataset(ds_dict, tokenizer, cfg, output_dir=str(ret_dir), return_splits=True)
-    assert ret_res["train"]["input_ids"] == ref_train["input_ids"]
-    assert ret_res["test"]["input_ids"] == ref_test["input_ids"]
-
-    direct_dir = tmp_path / f"direct_{packing_strategy}"
-    counts = stream_tokenize_and_pack_to_ipc(ds_dict["train"], tokenizer, cfg, str(direct_dir), split_name="train")
-    assert counts is not None and counts[0] == len(ref_train)
-    assert load_from_disk(str(direct_dir))["input_ids"] == ref_train["input_ids"]
 
 
 if __name__ == "__main__":

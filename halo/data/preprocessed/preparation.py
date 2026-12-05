@@ -1,14 +1,12 @@
 """Offline dataset preparation: tokenize, optionally pack, then save or shard the artifact beside its stamp."""
 
-import json
 import logging
 import os
-import shutil
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
 from typing import Any
 
-from datasets import Dataset, DatasetDict, load_from_disk
+from datasets import Dataset, DatasetDict
 
 from halo.data.arrow_ipc import (
     FAST_IPC_MAX_SHARDS,
@@ -20,11 +18,7 @@ from halo.data.chat_render import resolve_final_turn_closers
 from halo.data.pipeline.coordinated_map import coordinated_pack, resolve_map_num_proc
 from halo.data.preprocessed.metadata import PreprocessedDatasetMetadata, PreprocessingConfig, is_chat_bake
 from halo.data.preprocessed.shard_index import SHARD_INDEX_FILE, ShardIndex, ShardInfo, write_stamped_sidecar
-from halo.data.preprocessed.text_tokenization import (
-    can_fuse_text_pack,
-    stream_tokenize_and_pack_to_ipc,
-    tokenize_and_pack_text_dataset,
-)
+from halo.data.preprocessed.text_tokenization import can_fuse_text_pack, tokenize_and_pack_text_dataset
 from halo.data.preprocessed.tokenization import resolve_label_eos_token_ids, tokenize_dataset, tokenize_vlm_dataset
 from halo.data.sources.paths import METADATA_FILE, eval_split_name
 from halo.data.vlm_detection import carried_image_columns
@@ -227,8 +221,6 @@ def preprocess_dataset(
     tokenizer_or_processor: Any,
     config: PreprocessingConfig,
     output_dir: str | None = None,
-    *,
-    return_splits: bool = True,
 ) -> dict[str, Any]:
     """Returns the baked ``train``/``test`` splits, ``metadata`` and, when sharded, ``shard_indices``."""
     _reject_unconsumed_image_columns(dataset, config)
@@ -249,63 +241,6 @@ def preprocess_dataset(
         resolve_label_eos_token_ids(config, tokenizer) if is_chat_bake(config.mode, config.is_vlm) else None
     )
     splits = {"train": train_data, "test": test_data}
-
-    # Streaming fast path for unsharded raw-text BFD bakes: encode -> pack -> write Arrow IPC directly from L3 scratch.
-    non_null_splits = {split: split_data for split, split_data in splits.items() if split_data is not None}
-    if (
-        output_dir is not None
-        and config.num_shards == 1
-        and non_null_splits
-        and all(len(split_data) > 0 for split_data in non_null_splits.values())
-        and can_fuse_text_pack(config, tokenizer)
-        and config.packing_strategy in ("bfd", "bfd_split")
-    ):
-        os.makedirs(output_dir, exist_ok=True)
-        streamed_counts: dict[str, int] = {}
-        streamed_all = True
-        try:
-            for split, split_data in non_null_splits.items():
-                out = stream_tokenize_and_pack_to_ipc(
-                    split_data, tokenizer, config, os.path.join(output_dir, split), split_name=split
-                )
-                if out is None:
-                    for done_split in streamed_counts:
-                        shutil.rmtree(os.path.join(output_dir, done_split), ignore_errors=True)
-                    streamed_all = False
-                    break
-                streamed_counts[split] = out[0]
-        except BaseException:
-            for done_split in streamed_counts:
-                shutil.rmtree(os.path.join(output_dir, done_split), ignore_errors=True)
-            raise
-        if streamed_all and streamed_counts:
-            with open(os.path.join(output_dir, "dataset_dict.json"), "w", encoding="utf-8") as handle:
-                json.dump({"splits": list(streamed_counts)}, handle)
-            metadata = PreprocessedDatasetMetadata(
-                model_name=config.model_name_or_path,
-                tokenizer_vocab_size=len(tokenizer),
-                rendered_chat_template=None,
-                eos_token_ids=None,
-                final_turn_closer_ids=None,
-                max_length=config.max_length,
-                packed=True,
-                packing_strategy=config.packing_strategy,
-                train_on_completions_only=False,
-                is_vlm=False,
-                has_pixel_values=False,
-                num_shards=1,
-                total_train_examples=streamed_counts.get("train", 0),
-                total_test_examples=streamed_counts.get("test", 0),
-                config=asdict(config),
-            )
-            write_stamped_sidecar(os.path.join(output_dir, METADATA_FILE), metadata)
-            logger.info(f"Saved metadata to {os.path.join(output_dir, METADATA_FILE)}")
-            result: dict[str, Any] = {"metadata": metadata}
-            if return_splits:
-                for split in streamed_counts:
-                    result[split] = load_from_disk(os.path.join(output_dir, split))
-            return result
-
     tokenized = _tokenize_splits(splits, tokenizer_or_processor, config, eos_token_ids)
     metadata = PreprocessedDatasetMetadata(
         model_name=config.model_name_or_path,

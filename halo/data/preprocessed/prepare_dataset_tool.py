@@ -185,7 +185,6 @@ def load_input_dataset(args: PrepareDatasetArguments, *, columns: list[str] | No
 
 
 _DEFAULT_LOAD_INPUT_DATASET = load_input_dataset
-_DEFAULT_PREPROCESS_DATASET = preprocess_dataset
 
 
 def _load_input_dataset_projected(args: PrepareDatasetArguments, columns: list[str] | None) -> DatasetDict:
@@ -314,21 +313,9 @@ def bake(
     logger.info(f"Processing dataset into {output_dir}")
     shutil.rmtree(scratch, ignore_errors=True)
     with scratch_dataset_maps(scratch):
-        if preprocess_dataset is _DEFAULT_PREPROCESS_DATASET:
-            metadata = preprocess_dataset(
-                dataset=dataset,
-                tokenizer_or_processor=tokenizer_or_processor,
-                config=config,
-                output_dir=output_dir,
-                return_splits=False,
-            )["metadata"]
-        else:
-            metadata = preprocess_dataset(
-                dataset=dataset,
-                tokenizer_or_processor=tokenizer_or_processor,
-                config=config,
-                output_dir=output_dir,
-            )["metadata"]
+        metadata = preprocess_dataset(
+            dataset=dataset, tokenizer_or_processor=tokenizer_or_processor, config=config, output_dir=output_dir
+        )["metadata"]
 
     logger.info("=" * 60)
     logger.info("Preprocessing Complete")

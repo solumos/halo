@@ -14,7 +14,7 @@ from safetensors.torch import save_file
 from transformers import LlamaConfig, LlamaForCausalLM
 
 from halo.checkpoint.reading import load_full_state_dict, resolve_checkpoint_weights
-from halo.checkpoint.tools.adapter_stream_merge import _LinearAdapter, _linear_folds, _lora_layer
+from halo.checkpoint.tools.adapter_stream_merge import _linear_folds, _LinearAdapter, _lora_layer
 from halo.checkpoint.tools.fp8_dequant import dequantize_block_fp8
 from halo.checkpoint.tools.model_merge import _merge_linear, _merge_task_arithmetic, _merge_ties
 from halo.model_loading.lazy_safetensors import meta_shell

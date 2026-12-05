@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import bisect
 import contextlib
 import ctypes
 import gc
@@ -206,21 +205,6 @@ class _BpeBatchesResult(ctypes.Structure):
     ]
 
 
-class _BpeStreamBatchOut(ctypes.Structure):
-    _fields_ = [
-        ("ids", ctypes.c_void_p),
-        ("offsets", ctypes.c_void_p),
-        ("seq_lengths", ctypes.c_void_p),
-        ("seq_offsets", ctypes.c_void_p),
-        ("num_ids", ctypes.c_int64),
-        ("num_bins", ctypes.c_int32),
-        ("num_frags", ctypes.c_int32),
-        ("kept_rows", ctypes.c_int32),
-        ("pending_res", ctypes.POINTER(_BpeChunkResult)),
-        ("fb_chunk_idx", ctypes.POINTER(ctypes.c_int32)),
-    ]
-
-
 class _MultiPackedOwner:
     """Lifetime anchor freeing C multi-column packed buffers when Arrow releases all references."""
 
@@ -245,22 +229,6 @@ class _BatchesResultOwner:
         if self._res_ptr:
             self._lib.bpe_batches_result_free(self._res_ptr)
             self._res_ptr = None
-
-
-class _StreamWorkerOwner:
-    """Lifetime anchor freeing a C streaming worker only after all Arrow ``foreign_buffer`` views drop."""
-
-    def __init__(self, lib: ctypes.CDLL, worker_ptr: int) -> None:
-        self._lib = lib
-        self._worker_ptr = worker_ptr
-
-    def close(self) -> None:
-        if self._worker_ptr:
-            self._lib.bpe_stream_worker_free(self._worker_ptr)
-            self._worker_ptr = 0
-
-    def __del__(self) -> None:
-        self.close()
 
 
 def _configure_signatures(lib: ctypes.CDLL) -> None:
@@ -400,43 +368,6 @@ def _configure_signatures(lib: ctypes.CDLL) -> None:
 
     lib.bpe_batches_result_free.argtypes = [ctypes.POINTER(_BpeBatchesResult)]
     lib.bpe_batches_result_free.restype = None
-
-    lib.bpe_stream_worker_create.argtypes = [ctypes.c_int32]
-    lib.bpe_stream_worker_create.restype = ctypes.c_void_p
-
-    lib.bpe_stream_worker_free.argtypes = [ctypes.c_void_p]
-    lib.bpe_stream_worker_free.restype = None
-
-    lib.bpe_stream_pending_free.argtypes = [ctypes.POINTER(_BpeStreamBatchOut)]
-    lib.bpe_stream_pending_free.restype = None
-
-    lib.bpe_stream_encode_pack_batch.argtypes = [
-        ctypes.c_void_p,
-        ctypes.c_void_p,
-        ctypes.POINTER(_ArrowChunkDesc),
-        ctypes.c_int32,
-        ctypes.c_int64,
-        ctypes.c_int32,
-        ctypes.c_int32,
-        ctypes.c_int32,
-        ctypes.c_int32,
-        ctypes.c_int32,
-        ctypes.c_int32,
-        ctypes.POINTER(_BpeStreamBatchOut),
-    ]
-    lib.bpe_stream_encode_pack_batch.restype = ctypes.c_int32
-
-    lib.bpe_stream_splice_and_pack.argtypes = [
-        ctypes.c_void_p,
-        ctypes.POINTER(_BpeStreamBatchOut),
-        c_i32_p,
-        c_i32_p,
-        ctypes.c_int32,
-        ctypes.c_int32,
-        ctypes.c_int32,
-        ctypes.c_int32,
-    ]
-    lib.bpe_stream_splice_and_pack.restype = ctypes.c_int32
 
 
 def _configure_chat_pack_signatures(lib: ctypes.CDLL) -> None:
@@ -1293,245 +1224,6 @@ class NativeBpeEncoder:
                 kept_rows,
             )
         return pa.Table.from_arrays([pa.chunked_array(id_chunks)], names=["input_ids"]), kept_rows
-
-    def stream_pack_to_ipc(
-        self,
-        column: pa.ChunkedArray | pa.Array,
-        backend: Any,
-        *,
-        batch_size: int,
-        eos_id: int | None,
-        append_eos: bool,
-        truncate: bool,
-        max_length: int,
-        split_overflow: bool,
-        num_threads: int,
-        split_dir: str,
-        schema: pa.Schema,
-    ) -> tuple[list[str], int, int, int]:
-        """Stream-encode, BFD-pack, and write L3-hot Arrow IPC split files directly without materializing the full table."""
-        chunks = column.chunks if isinstance(column, pa.ChunkedArray) else [column]
-        non_empty = [c for c in chunks if len(c) > 0]
-        if not non_empty:
-            return [], 0, 0, 0
-
-        descs: list[_ArrowChunkDesc] = []
-        keep_bufs: list[Any] = []
-        data_views: list[memoryview] = []
-        chunk_offs_np: list[np.ndarray] = []
-        chunk_row_starts: list[int] = []
-        chunk_arr_offs: list[int] = []
-        row_start = 0
-        for arr in non_empty:
-            if arr.null_count != 0:
-                raise ValueError("NativeBpeEncoder requires null-free Arrow string arrays.")
-            is_large = pa.types.is_large_string(arr.type)
-            if not is_large and not pa.types.is_string(arr.type):
-                raise TypeError(f"Expected Arrow string or large_string array, got {arr.type}.")
-            bufs = arr.buffers()
-            off_buf, data_buf = bufs[1], bufs[2]
-            keep_bufs.extend((arr, off_buf, data_buf))
-            data_views.append(memoryview(data_buf) if data_buf is not None else memoryview(b""))
-            chunk_offs_np.append(np.frombuffer(off_buf, dtype=np.int64 if is_large else np.int32))
-            chunk_row_starts.append(row_start)
-            chunk_arr_offs.append(int(arr.offset))
-            descs.append(
-                _ArrowChunkDesc(
-                    data=data_buf.address if data_buf is not None and data_buf.size > 0 else 0,
-                    offsets=off_buf.address,
-                    is_large=1 if is_large else 0,
-                    arr_offset=int(arr.offset),
-                    num_rows=len(arr),
-                    row_start=row_start,
-                )
-            )
-            row_start += len(arr)
-
-        total_rows = row_start
-        num_batches = (total_rows + batch_size - 1) // batch_size
-        workers = max(1, min(num_threads, 64, num_batches))
-        num_files = min(max(workers * 3, 1), 48, num_batches)
-        file_ranges = [
-            ((f * num_batches) // num_files, ((f + 1) * num_batches) // num_files) for f in range(num_files)
-        ]
-
-        # Estimate bytes per file for LPT descending-byte dispatch so workers finish together.
-        def _span_bytes(r0: int, r1: int) -> int:
-            total_b = 0
-            cur = r0
-            ci = max(0, bisect.bisect_right(chunk_row_starts, cur) - 1)
-            n_chunks = len(chunk_row_starts)
-            while ci < n_chunks and cur < r1:
-                r_start = chunk_row_starts[ci]
-                c_end = r_start + descs[ci].num_rows
-                if c_end <= cur:
-                    ci += 1
-                    continue
-                take_end = min(r1, c_end)
-                l0 = chunk_arr_offs[ci] + (cur - r_start)
-                l1 = chunk_arr_offs[ci] + (take_end - r_start)
-                total_b += int(chunk_offs_np[ci][l1]) - int(chunk_offs_np[ci][l0])
-                cur = take_end
-                ci += 1
-            return total_b
-
-        file_order = sorted(
-            range(num_files),
-            key=lambda f: _span_bytes(file_ranges[f][0] * batch_size, min(total_rows, file_ranges[f][1] * batch_size)),
-            reverse=True,
-        )
-
-        os.makedirs(split_dir, exist_ok=True)
-        filenames = [f"data-{f:05d}-of-{num_files:05d}.arrow" for f in range(num_files)]
-        desc_arr = (_ArrowChunkDesc * len(descs))(*descs)
-        add_eos = append_eos and eos_id is not None
-        c_eos_id = int(eos_id) if add_eos else -1
-        c_cap = (max(0, max_length - 1) if add_eos else max(0, max_length)) if truncate else -1
-        c_split = 1 if split_overflow else 0
-        encode_flags = _BPE_FLAG_NO_INLINE_ADDED if getattr(backend, "encode_special_tokens", False) else 0
-
-        next_idx = 0
-        aborted = False
-        idx_lock = threading.Lock()
-        fb_lock = threading.Lock()
-        file_bins = [0] * num_files
-        file_kept = [0] * num_files
-        file_bytes = [0] * num_files
-
-        def _worker() -> None:
-            nonlocal next_idx, aborted
-            worker_ptr = self._lib.bpe_stream_worker_create(int(batch_size))
-            if not worker_ptr:
-                with idx_lock:
-                    aborted = True
-                raise MemoryError("Failed to allocate native BPE stream worker.")
-            worker_owner = _StreamWorkerOwner(self._lib, worker_ptr)
-            out = _BpeStreamBatchOut()
-            try:
-                while True:
-                    with idx_lock:
-                        if aborted or next_idx >= num_files:
-                            break
-                        f = file_order[next_idx]
-                        next_idx += 1
-                    b0, b1 = file_ranges[f]
-                    path = os.path.join(split_dir, filenames[f])
-                    bins_f = 0
-                    kept_f = 0
-                    with pa.OSFile(path, "wb") as sink, pa.ipc.new_stream(sink, schema) as writer:
-                        for b in range(b0, b1):
-                            if aborted:
-                                return
-                            g_start = b * batch_size
-                            ndocs = min(batch_size, total_rows - g_start)
-                            rc = int(
-                                self._lib.bpe_stream_encode_pack_batch(
-                                    self._model_ptr,
-                                    worker_ptr,
-                                    desc_arr,
-                                    len(descs),
-                                    g_start,
-                                    ndocs,
-                                    c_eos_id,
-                                    c_cap,
-                                    int(max_length),
-                                    c_split,
-                                    encode_flags,
-                                    ctypes.byref(out),
-                                )
-                            )
-                            if rc == 1:
-                                try:
-                                    cr = out.pending_res.contents
-                                    nf = int(cr.num_fallbacks)
-                                    c_idx = np.ctypeslib.as_array(out.fb_chunk_idx, shape=(nf,))
-                                    b_starts = np.ctypeslib.as_array(cr.fb_byte_start, shape=(nf,))
-                                    b_ends = np.ctypeslib.as_array(cr.fb_byte_end, shape=(nf,))
-                                    fb_texts = [
-                                        bytes(data_views[int(c_idx[i])][int(b_starts[i]) : int(b_ends[i])]).decode(
-                                            "utf-8"
-                                        )
-                                        for i in range(nf)
-                                    ]
-                                    with fb_lock:
-                                        fb_ids, fb_offsets = self._resolve_fallbacks(backend, fb_texts, num_threads=1)
-                                    rc = int(
-                                        self._lib.bpe_stream_splice_and_pack(
-                                            worker_ptr,
-                                            ctypes.byref(out),
-                                            fb_ids.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
-                                            fb_offsets.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
-                                            c_eos_id,
-                                            c_cap,
-                                            int(max_length),
-                                            c_split,
-                                        )
-                                    )
-                                except BaseException:
-                                    self._lib.bpe_stream_pending_free(ctypes.byref(out))
-                                    raise
-                            if rc == -2:
-                                raise OverflowError("Native BPE splice output exceeded int32 Arrow list offsets.")
-                            if rc != 0:
-                                raise MemoryError("Native BPE streaming encode/pack failed.")
-                            kept_f += int(out.kept_rows)
-                            nbins = int(out.num_bins)
-                            if nbins <= 0:
-                                continue
-                            nids = int(out.num_ids)
-                            nfrags = int(out.num_frags)
-                            offs_buf = pa.foreign_buffer(int(out.offsets), (nbins + 1) * 4, base=worker_owner)
-                            ids_buf = (
-                                pa.foreign_buffer(int(out.ids), nids * 4, base=worker_owner)
-                                if nids > 0
-                                else pa.py_buffer(b"")
-                            )
-                            sq_offs_buf = pa.foreign_buffer(int(out.seq_offsets), (nbins + 1) * 4, base=worker_owner)
-                            sq_buf = (
-                                pa.foreign_buffer(int(out.seq_lengths), nfrags * 4, base=worker_owner)
-                                if nfrags > 0
-                                else pa.py_buffer(b"")
-                            )
-                            packed_ids = pa.ListArray.from_arrays(
-                                pa.Array.from_buffers(pa.int32(), nbins + 1, [None, offs_buf]),
-                                pa.Array.from_buffers(pa.int32(), nids, [None, ids_buf]),
-                            )
-                            packed_lens = pa.ListArray.from_arrays(
-                                pa.Array.from_buffers(pa.int32(), nbins + 1, [None, sq_offs_buf]),
-                                pa.Array.from_buffers(pa.int32(), nfrags, [None, sq_buf]),
-                            )
-                            rb = pa.RecordBatch.from_arrays([packed_ids, packed_lens], schema=schema)
-                            writer.write_batch(rb)
-                            del rb, packed_ids, packed_lens, offs_buf, ids_buf, sq_offs_buf, sq_buf
-                            bins_f += nbins
-                    if bins_f > 0:
-                        file_bins[f] = bins_f
-                        file_kept[f] = kept_f
-                        file_bytes[f] = os.path.getsize(path)
-                    else:
-                        file_kept[f] = kept_f
-                        with contextlib.suppress(OSError):
-                            os.unlink(path)
-                worker_owner.close()
-            except BaseException:
-                with idx_lock:
-                    aborted = True
-                # Leave worker_owner for refcounted GC teardown so any traceback frame holding foreign_buffer stays valid.
-                raise
-
-        try:
-            if workers == 1:
-                _worker()
-            else:
-                with ThreadPoolExecutor(max_workers=workers) as pool:
-                    futs = [pool.submit(_worker) for _ in range(workers)]
-                    for fut in futs:
-                        fut.result()
-        finally:
-            del keep_bufs
-
-        written_files = [filenames[f] for f in range(num_files) if file_bins[f] > 0]
-        return written_files, sum(file_bins), sum(file_kept), sum(file_bytes)
 
     def _encode_native_gap_slice(
         self, gaps: list[str], cache_ptr: int | None
