@@ -995,8 +995,9 @@ def test_recompute_fwd_depth_clears_phantom_sibling_reserve(monkeypatch):
     monkeypatch.setattr(torch.cuda, "memory_allocated", lambda _d: 139 * gib)
     monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _d: (600 * mib, 141 * gib))
     monkeypatch.setattr(frozen_bank, "_current_graph_task_id", lambda: 777)
-    monkeypatch.setattr(torch.autograd.Variable._execution_engine, "queue_callback", lambda _cb: None)
     try:
+        with frozen_bank._recompute_cache_lock:
+            frozen_bank._recompute_callbacks_queued.add(777)
         # Depth 0 (gate_up_proj): needs 2 GiB sibling + 1 GiB = 3 GiB -> False at 600 MiB free.
         assert not frozen_bank._has_recompute_cache_headroom(weight, act_bytes=0)
         # Note first projection completed (even though persistent / skipped recompute cache).
@@ -1012,6 +1013,10 @@ def test_recompute_fwd_depth_clears_phantom_sibling_reserve(monkeypatch):
         frozen_bank._pop_recompute_weight(fake_bank)
         assert not frozen_bank._has_recompute_cache_headroom(weight, act_bytes=0)
     finally:
+        with frozen_bank._recompute_cache_lock:
+            frozen_bank._recompute_callbacks_queued.discard(777)
+            frozen_bank._recompute_fwd_depth.clear()
+            frozen_bank._recompute_fwd_task_id.clear()
         clear_persistent_bank_cache()
 
 

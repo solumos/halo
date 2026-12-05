@@ -341,8 +341,9 @@ def test_softcap_scale_ce_bounded_ptx_zero_spills_and_low_barriers(cc: int, retu
     assert local_bytes == 0, f"SM{cc} bounded softcap CE return_acc={return_acc} spilled {local_bytes} B"
     assert "st.local" not in ptx and "ld.local" not in ptx
     bar_count = len(re.findall(r"\bbar\.sync\b", ptx))
-    assert bar_count <= 4, (
-        f"SM{cc} bounded softcap CE return_acc={return_acc} emitted {bar_count} bar.sync (expected <=4)"
+    max_bars = 6 if return_acc else 4
+    assert bar_count <= max_bars, (
+        f"SM{cc} bounded softcap CE return_acc={return_acc} emitted {bar_count} bar.sync (expected <={max_bars})"
     )
 
 

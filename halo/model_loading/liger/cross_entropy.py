@@ -84,7 +84,7 @@ _UPSTREAM_LCE_HOIST_ATTR = "_halo_upstream_lce_hoist"
 _stashed_precomputed_active: tuple[int, int, torch.device, torch.Tensor | None, int | None] | None = None
 _compact_lock = threading.Lock()
 _compact_streams: dict[int, torch.cuda.Stream] = {}
-_compact_host_rings: dict[int, list[tuple[torch.Tensor, torch.cuda.Event]]] = {}
+_compact_host_rings: dict[int, list[tuple[torch.Tensor, torch.cuda.Event | None]]] = {}
 _compact_ring_cursor: dict[int, int] = {}
 
 
@@ -100,7 +100,7 @@ class _PrecompactedLabels(NamedTuple):
 
 @triton.jit(do_not_specialize=["n_rows"])
 def _scatter_valid_indices_kernel(mask_ptr, pos_ptr, out_ptr, n_rows, BLOCK_SIZE: tl.constexpr):
-    pid = tl.program_id(0)
+    pid = tl.program_id(0).to(tl.int64)
     offs = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     in_bounds = offs < n_rows
     valid = tl.load(mask_ptr + offs, mask=in_bounds, other=0) != 0
@@ -114,6 +114,7 @@ def _launch_async_label_compaction(shift_labels: torch.Tensor, ignore_index: int
     n_rows = target_flat.numel()
     device = target_flat.device
     dev = device.index if device.index is not None else torch.cuda.current_device()
+    done_event = torch.cuda.Event()
     with _compact_lock:
         side = _compact_streams.get(dev)
         if side is None:
@@ -121,16 +122,15 @@ def _launch_async_label_compaction(shift_labels: torch.Tensor, ignore_index: int
             _compact_streams[dev] = side
         ring = _compact_host_rings.get(dev)
         if ring is None:
-            ring = [
-                (torch.empty((1,), dtype=torch.int64, pin_memory=True), torch.cuda.Event())
-                for _ in range(_COMPACT_RING_SIZE)
-            ]
+            ring = [(torch.empty((1,), dtype=torch.int64, pin_memory=True), None) for _ in range(_COMPACT_RING_SIZE)]
             _compact_host_rings[dev] = ring
         cursor = _compact_ring_cursor.get(dev, 0)
         _compact_ring_cursor[dev] = (cursor + 1) % _COMPACT_RING_SIZE
-        n_valid_host, done_event = ring[cursor]
+        n_valid_host, prev_event = ring[cursor]
+        ring[cursor] = (n_valid_host, done_event)
     # Ensure any prior step's D2H copy into this pinned slot completed before overwriting it.
-    done_event.synchronize()
+    if prev_event is not None:
+        prev_event.synchronize()
     current = torch.cuda.current_stream(device)
     side.wait_stream(current)
     target_flat.record_stream(side)
@@ -140,7 +140,19 @@ def _launch_async_label_compaction(shift_labels: torch.Tensor, ignore_index: int
         valid_mask = target_flat != ignore_index
         pos = valid_mask.cumsum(0, dtype=torch.int64)
         grid = (triton.cdiv(n_rows, _COMPACT_SCATTER_BLOCK),)
-        _scatter_valid_indices_kernel[grid](valid_mask, pos, valid_idx_buf, n_rows, BLOCK_SIZE=_COMPACT_SCATTER_BLOCK)
+        align_or = ((valid_mask.data_ptr() | pos.data_ptr() | valid_idx_buf.data_ptr()) & 15) | (n_rows >> 31)
+        sc_key = (_scatter_valid_indices_kernel, dev, valid_mask.dtype, pos.dtype, valid_idx_buf.dtype)
+        sc_args = (valid_mask, pos, valid_idx_buf, n_rows)
+        if not try_launch_triton_cached(_scatter_valid_indices_kernel, grid, sc_key, dev, align_or, sc_args):
+            launch_triton_kernel(
+                _scatter_valid_indices_kernel,
+                grid,
+                sc_key,
+                dev,
+                align_or,
+                sc_args,
+                {"BLOCK_SIZE": _COMPACT_SCATTER_BLOCK},
+            )
         n_valid_host.copy_(pos[-1:], non_blocking=True)
         done_event.record(side)
     return _PrecompactedLabels(target_flat, valid_idx_buf, n_valid_host, done_event, n_rows, ignore_index, device)
