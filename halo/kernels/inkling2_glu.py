@@ -29,9 +29,9 @@ def _fast_tanh(x):
 
 def _glu_launch(n_rows: int, cols: int) -> tuple[int, int, int, int, int, bool]:
     """Keyed on width alone so load-time warmup compiles the binary full dispatches run. ``TILE_R=4, BLOCK_M=256`` at
-    ``num_warps=4`` assigns one warp per 256-col row (8 bf16 elements/thread = 128-bit coalesced loads/stores) and
-    divides Inkling 2's 2304 intermediate width evenly (``EVEN_W=True``, zero masked tail lanes)."""
-    block_m, tile_r, rows = 256, 4, 2
+    ``num_warps=4`` assigns one warp per 256-col row (8 bf16 elements/thread = 128-bit coalesced loads/stores),
+    ``ROWS=4`` (16 rows/CTA) halves CTA count, and ``256`` divides Inkling 2's 2304 width evenly (``EVEN_W=True``)."""
+    block_m, tile_r, rows = 256, 4, 4
     return (
         triton.cdiv(n_rows, tile_r * rows),
         triton.cdiv(cols, block_m),
@@ -82,42 +82,48 @@ def _softcapped_swiglu_fwd_kernel(
     ROWS: tl.constexpr,
     EVEN_W: tl.constexpr,
     USE_FAST_TANH: tl.constexpr,
+    SAME_IN_STRIDE: tl.constexpr = False,
 ):
     row0 = tl.program_id(0).to(tl.int64) * (TILE_R * ROWS)
     col = tl.program_id(1).to(tl.int64) * BLOCK_M + tl.arange(0, BLOCK_M)
     r_offs = tl.arange(0, TILE_R)
     cap_prod = gate_softcap * up_softcap
     if EVEN_W and row0 + TILE_R * ROWS <= n_rows:
-        for step in tl.static_range(ROWS):
-            rows = row0 + step * TILE_R + r_offs
-            g = tl.load(g_ptr + rows[:, None] * stride_g + col[None, :], eviction_policy="evict_first").to(tl.float32)
-            u = tl.load(u_ptr + rows[:, None] * stride_u + col[None, :], eviction_policy="evict_first").to(tl.float32)
+        # Runtime range(ROWS) loop keeps 1 tile live (~64 VGPRs, 0 spills); stepping 1D [TILE_R] int64 row offsets
+        # avoids per-step IMAD.WIDE and 2D pointer registers while staying int64-safe above 2^31 elements.
+        base_rows = row0 + r_offs
+        g_row = base_rows * stride_g
+        o_row = base_rows * stride_o
+        step_g = tl.full([], TILE_R, tl.int64) * stride_g
+        step_o = tl.full([], TILE_R, tl.int64) * stride_o
+        if not SAME_IN_STRIDE:
+            u_row = base_rows * stride_u
+            step_u = tl.full([], TILE_R, tl.int64) * stride_u
+        for _ in range(ROWS):
+            g_off = g_row[:, None] + col[None, :]
+            g = tl.load(g_ptr + g_off, eviction_policy="evict_first").to(tl.float32)
+            u_off = g_off if SAME_IN_STRIDE else (u_row[:, None] + col[None, :])
+            u = tl.load(u_ptr + u_off, eviction_policy="evict_first").to(tl.float32)
             tg = _fast_tanh(g * inv_gate_softcap) if USE_FAST_TANH else _exact_tanh(g * inv_gate_softcap)
             tu = _fast_tanh(u * inv_up_softcap) if USE_FAST_TANH else _exact_tanh(u * inv_up_softcap)
             out = (tg * cap_prod) * tl.sigmoid(g) * tu
             tl.store(
-                o_ptr + rows[:, None] * stride_o + col[None, :],
-                out.to(o_ptr.dtype.element_ty),
-                eviction_policy="evict_first",
+                o_ptr + (o_row[:, None] + col[None, :]), out.to(o_ptr.dtype.element_ty), eviction_policy="evict_first"
             )
+            g_row += step_g
+            o_row += step_o
+            if not SAME_IN_STRIDE:
+                u_row += step_u
         return
     col_mask = col < cols
-    for step in tl.static_range(ROWS):
+    for step in range(ROWS):
         rows = row0 + step * TILE_R + r_offs
         row_mask = rows < n_rows
         mask = row_mask[:, None] if EVEN_W else (row_mask[:, None] & col_mask[None, :])
-        g = tl.load(
-            g_ptr + rows[:, None] * stride_g + col[None, :],
-            mask=mask,
-            other=0.0,
-            eviction_policy="evict_first",
-        ).to(tl.float32)
-        u = tl.load(
-            u_ptr + rows[:, None] * stride_u + col[None, :],
-            mask=mask,
-            other=0.0,
-            eviction_policy="evict_first",
-        ).to(tl.float32)
+        g_off = rows[:, None] * stride_g + col[None, :]
+        g = tl.load(g_ptr + g_off, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+        u_off = g_off if SAME_IN_STRIDE else (rows[:, None] * stride_u + col[None, :])
+        u = tl.load(u_ptr + u_off, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
         tg = _fast_tanh(g * inv_gate_softcap) if USE_FAST_TANH else _exact_tanh(g * inv_gate_softcap)
         tu = _fast_tanh(u * inv_up_softcap) if USE_FAST_TANH else _exact_tanh(u * inv_up_softcap)
         out = (tg * cap_prod) * tl.sigmoid(g) * tu
@@ -154,18 +160,30 @@ def _softcapped_swiglu_bwd_kernel(
     ROWS: tl.constexpr,
     EVEN_W: tl.constexpr,
     USE_FAST_TANH: tl.constexpr,
+    SAME_GU_STRIDE: tl.constexpr = False,
 ):
     row0 = tl.program_id(0).to(tl.int64) * (TILE_R * ROWS)
     col = tl.program_id(1).to(tl.int64) * BLOCK_M + tl.arange(0, BLOCK_M)
     r_offs = tl.arange(0, TILE_R)
     if EVEN_W and row0 + TILE_R * ROWS <= n_rows:
-        for step in tl.static_range(ROWS):
-            rows = row0 + step * TILE_R + r_offs
-            g = tl.load(g_ptr + rows[:, None] * stride_g + col[None, :], eviction_policy="evict_first").to(tl.float32)
-            u = tl.load(u_ptr + rows[:, None] * stride_u + col[None, :], eviction_policy="evict_first").to(tl.float32)
-            dy = tl.load(dy_ptr + rows[:, None] * stride_dy + col[None, :], eviction_policy="evict_first").to(
-                tl.float32
-            )
+        base_rows = row0 + r_offs
+        gu_row = base_rows * stride_g
+        dy_row = base_rows * stride_dy
+        step_gu = tl.full([], TILE_R, tl.int64) * stride_g
+        step_dy = tl.full([], TILE_R, tl.int64) * stride_dy
+        if not SAME_GU_STRIDE:
+            u_row = base_rows * stride_u
+            dg_row = base_rows * stride_dg
+            du_row = base_rows * stride_du
+            step_u = tl.full([], TILE_R, tl.int64) * stride_u
+            step_dg = tl.full([], TILE_R, tl.int64) * stride_dg
+            step_du = tl.full([], TILE_R, tl.int64) * stride_du
+        for _ in range(ROWS):
+            gu_off = gu_row[:, None] + col[None, :]
+            g = tl.load(g_ptr + gu_off, eviction_policy="evict_first").to(tl.float32)
+            u_off = gu_off if SAME_GU_STRIDE else (u_row[:, None] + col[None, :])
+            u = tl.load(u_ptr + u_off, eviction_policy="evict_first").to(tl.float32)
+            dy = tl.load(dy_ptr + (dy_row[:, None] + col[None, :]), eviction_policy="evict_first").to(tl.float32)
             tg = _fast_tanh(g * inv_gate_softcap) if USE_FAST_TANH else _exact_tanh(g * inv_gate_softcap)
             sg = tl.sigmoid(g)
             tu = _fast_tanh(u * inv_up_softcap) if USE_FAST_TANH else _exact_tanh(u * inv_up_softcap)
@@ -174,36 +192,28 @@ def _softcapped_swiglu_bwd_kernel(
             if WRITE_G:
                 u_capped = tu * up_softcap
                 dg = (dy_sg * u_capped) * ((1.0 - tg * tg) + g_capped * (1.0 - sg))
-                tl.store(
-                    dg_ptr + rows[:, None] * stride_dg + col[None, :],
-                    dg.to(dg_ptr.dtype.element_ty),
-                    eviction_policy="evict_first",
-                )
+                dg_off = gu_off if SAME_GU_STRIDE else (dg_row[:, None] + col[None, :])
+                tl.store(dg_ptr + dg_off, dg.to(dg_ptr.dtype.element_ty), eviction_policy="evict_first")
             if WRITE_U:
                 du = (dy_sg * g_capped) * (1.0 - tu * tu)
-                tl.store(
-                    du_ptr + rows[:, None] * stride_du + col[None, :],
-                    du.to(du_ptr.dtype.element_ty),
-                    eviction_policy="evict_first",
-                )
+                du_off = gu_off if SAME_GU_STRIDE else (du_row[:, None] + col[None, :])
+                tl.store(du_ptr + du_off, du.to(du_ptr.dtype.element_ty), eviction_policy="evict_first")
+            gu_row += step_gu
+            dy_row += step_dy
+            if not SAME_GU_STRIDE:
+                u_row += step_u
+                dg_row += step_dg
+                du_row += step_du
         return
     col_mask = col < cols
-    for step in tl.static_range(ROWS):
+    for step in range(ROWS):
         rows = row0 + step * TILE_R + r_offs
         row_mask = rows < n_rows
         mask = row_mask[:, None] if EVEN_W else (row_mask[:, None] & col_mask[None, :])
-        g = tl.load(
-            g_ptr + rows[:, None] * stride_g + col[None, :],
-            mask=mask,
-            other=0.0,
-            eviction_policy="evict_first",
-        ).to(tl.float32)
-        u = tl.load(
-            u_ptr + rows[:, None] * stride_u + col[None, :],
-            mask=mask,
-            other=0.0,
-            eviction_policy="evict_first",
-        ).to(tl.float32)
+        gu_off = rows[:, None] * stride_g + col[None, :]
+        g = tl.load(g_ptr + gu_off, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+        u_off = gu_off if SAME_GU_STRIDE else (rows[:, None] * stride_u + col[None, :])
+        u = tl.load(u_ptr + u_off, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
         dy = tl.load(
             dy_ptr + rows[:, None] * stride_dy + col[None, :],
             mask=mask,
@@ -218,20 +228,12 @@ def _softcapped_swiglu_bwd_kernel(
         if WRITE_G:
             u_capped = tu * up_softcap
             dg = (dy_sg * u_capped) * ((1.0 - tg * tg) + g_capped * (1.0 - sg))
-            tl.store(
-                dg_ptr + rows[:, None] * stride_dg + col[None, :],
-                dg.to(dg_ptr.dtype.element_ty),
-                mask=mask,
-                eviction_policy="evict_first",
-            )
+            dg_off = gu_off if SAME_GU_STRIDE else (rows[:, None] * stride_dg + col[None, :])
+            tl.store(dg_ptr + dg_off, dg.to(dg_ptr.dtype.element_ty), mask=mask, eviction_policy="evict_first")
         if WRITE_U:
             du = (dy_sg * g_capped) * (1.0 - tu * tu)
-            tl.store(
-                du_ptr + rows[:, None] * stride_du + col[None, :],
-                du.to(du_ptr.dtype.element_ty),
-                mask=mask,
-                eviction_policy="evict_first",
-            )
+            du_off = gu_off if SAME_GU_STRIDE else (rows[:, None] * stride_du + col[None, :])
+            tl.store(du_ptr + du_off, du.to(du_ptr.dtype.element_ty), mask=mask, eviction_policy="evict_first")
 
 
 @triton.jit(do_not_specialize=["n_elem"])
@@ -289,6 +291,7 @@ def _launch_softcapped_swiglu_fwd(
         out_stride = out.stride(0)
         dev_idx = g2d.device.index if g2d.device.type == "cuda" else -1
         use_fast_tanh = g2d.dtype != torch.float32
+        same_in_stride = stride_g == stride_u
         align_or = (
             (g2d.data_ptr() | u2d.data_ptr() | out.data_ptr() | cols | stride_g | stride_u | out_stride) & 15
         ) | ((n_rows | cols | stride_g | stride_u | out_stride) >> 31)
@@ -303,6 +306,7 @@ def _launch_softcapped_swiglu_fwd(
             rows,
             even_w,
             use_fast_tanh,
+            same_in_stride,
         )
         args = (
             g2d,
@@ -332,6 +336,7 @@ def _launch_softcapped_swiglu_fwd(
                     "ROWS": rows,
                     "EVEN_W": even_w,
                     "USE_FAST_TANH": use_fast_tanh,
+                    "SAME_IN_STRIDE": same_in_stride,
                     "num_warps": 4,
                 },
             )
@@ -360,6 +365,7 @@ def _launch_softcapped_swiglu_bwd(
         gx, gy, block_m, tile_r, rows, even_w = _glu_launch(n_rows, cols)
         dev_idx = g2d.device.index if g2d.device.type == "cuda" else -1
         use_fast_tanh = g2d.dtype != torch.float32
+        same_gu_stride = stride_g == stride_u and stride_g == stride_dg and stride_g == stride_du
         align_or = (
             (
                 g2d.data_ptr()
@@ -391,6 +397,7 @@ def _launch_softcapped_swiglu_bwd(
             rows,
             even_w,
             use_fast_tanh,
+            same_gu_stride,
         )
         args = (
             g2d,
@@ -426,6 +433,7 @@ def _launch_softcapped_swiglu_bwd(
                     "ROWS": rows,
                     "EVEN_W": even_w,
                     "USE_FAST_TANH": use_fast_tanh,
+                    "SAME_GU_STRIDE": same_gu_stride,
                     "num_warps": 4,
                 },
             )

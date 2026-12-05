@@ -626,10 +626,17 @@ def test_flce_all_ignored_backward_zero_and_nonfinite_scale(monkeypatch):
 
 
 def test_flce_chunk_size_strictly_obeys_low_vram_budgets():
-    """Tight-VRAM FLCE tiers (<512 MiB) never allow large-T ``base`` to exceed the byte cap."""
+    """All FLCE budget tiers (128/256/512 MiB, 1/2 GiB) strictly obey their byte cap even at ``T=65536..131072``."""
     vocab, hidden, elem = 200064, 4608, 2
-    for n_rows in (64, 21300, 32768, 42600, 65536):
-        for budget in (cross_entropy._FLCE_LOW_VRAM_BUDGET_BYTES, cross_entropy._FLCE_TIGHT_VRAM_BUDGET_BYTES):
+    assert cross_entropy._flce_chunk_size(0, hidden, vocab, elem) == 1
+    for n_rows in (64, 21300, 32768, 42600, 65536, 131072):
+        for budget in (
+            cross_entropy._FLCE_FROZEN_HEAD_LARGE_BUDGET_BYTES,
+            cross_entropy._FLCE_FROZEN_HEAD_LOGITS_BUDGET_BYTES,
+            cross_entropy._FLCE_LOGITS_BUDGET_BYTES,
+            cross_entropy._FLCE_LOW_VRAM_BUDGET_BYTES,
+            cross_entropy._FLCE_TIGHT_VRAM_BUDGET_BYTES,
+        ):
             chunk = cross_entropy._flce_chunk_size(n_rows, hidden, vocab, elem, budget_bytes=budget)
             assert chunk > 0
             assert chunk * vocab * elem <= budget, f"n_rows={n_rows} budget={budget} chunk={chunk} exceeded cap"

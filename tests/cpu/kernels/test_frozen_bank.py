@@ -1167,6 +1167,29 @@ def test_high_token_oom_guards_recompute_persistent_and_dual_prefetch(monkeypatc
         finally:
             with frozen_bank._prefetch_lock:
                 frozen_bank._prefetch_slots.clear()
+
+        # When down_proj sibling is persistently cached, gate_up recompute headroom drops the 1.9 GiB sibling reserve.
+        w_gu = SimpleNamespace(device=torch.device("cuda:0"), ndim=3, shape=(96, 4608, 4608), nbytes=3800 * (1 << 20))
+        observed_req: list[int] = []
+        monkeypatch.setattr(frozen_bank, "_has_cuda_headroom", lambda _d, req: observed_req.append(req) or True)
+        with frozen_bank._recompute_cache_lock:
+            frozen_bank._recompute_fwd_depth[0] = 0
+        frozen_bank._has_recompute_cache_headroom(w_gu, act_bytes=gib, sibling_cached=False)
+        frozen_bank._has_recompute_cache_headroom(w_gu, act_bytes=gib, sibling_cached=True)
+        assert observed_req[0] == w_gu.nbytes // 2 + 3 * gib
+        assert observed_req[1] == 3 * gib
+
+        # Sibling registration tracks (first_data_id, sib_data_id, sib_key), survives mismatched-data_id finalizers,
+        # and clears on matching finalizer or clear_persistent_bank_cache().
+        k1 = frozen_bank._persistent_cache_key(b1, torch.bfloat16)
+        monkeypatch.setattr(frozen_bank, "_has_prefetch_headroom", lambda *_a, **_kw: False)
+        frozen_bank.try_prefetch_frozen_banks((b0, b1), torch.bfloat16, n_tokens=256)
+        assert frozen_bank._bank_sibling_key[k0] == (id(b0.data), id(b1.data), k1)
+        frozen_bank._bank_step_state[k0] = (id(b0.data), 1, False)
+        frozen_bank._finalize_bank_step_state(k0, id(b0.data) + 1)
+        assert k0 in frozen_bank._bank_sibling_key
+        frozen_bank._finalize_bank_step_state(k0, id(b0.data))
+        assert k0 not in frozen_bank._bank_sibling_key
     finally:
         with frozen_bank._recompute_cache_lock:
             frozen_bank._recompute_callbacks_queued.discard(901)

@@ -684,18 +684,17 @@ def _supports_mm_out(x: torch.Tensor, weight: torch.Tensor) -> bool:
 def _flce_chunk_size(
     n_rows: int, hidden: int, vocab: int, elem_size: int, *, budget_bytes: int = _FLCE_LOGITS_BUDGET_BYTES
 ) -> int:
-    inc_factor = triton.cdiv(vocab, hidden)
-    base = triton.next_power_of_2(triton.cdiv(n_rows, inc_factor))
+    del hidden
+    if n_rows <= 0:
+        return 1
     budget_rows = max(1, budget_bytes // max(1, vocab * elem_size))
     aligned_budget = (budget_rows // 128) * 128 if budget_rows >= 128 else budget_rows
-    # Under tight-VRAM tiers (<512 MiB), enforce the byte cap strictly so large-T base does not trigger OOM.
-    max_chunk = aligned_budget if budget_bytes < _FLCE_LOGITS_BUDGET_BYTES else max(base, aligned_budget)
-    if max_chunk >= n_rows:
+    if aligned_budget >= n_rows:
         return n_rows
-    n_chunks = triton.cdiv(n_rows, max_chunk)
+    n_chunks = triton.cdiv(n_rows, aligned_budget)
     balanced = triton.cdiv(n_rows, n_chunks)
     rounded = triton.cdiv(balanced, 128) * 128 if balanced >= 128 else balanced
-    return min(n_rows, max_chunk, rounded) if budget_bytes < _FLCE_LOGITS_BUDGET_BYTES else min(n_rows, rounded)
+    return min(n_rows, aligned_budget, rounded)
 
 
 class _SyncFreeLigerCrossEntropy(torch.autograd.Function):

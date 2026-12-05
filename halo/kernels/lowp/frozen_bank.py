@@ -106,6 +106,8 @@ _bank_step_state: dict[_PersistentKey, tuple[int, int, bool]] = {}
 _bank_registered_bytes: dict[_PersistentKey, int] = {}
 _bank_step_finalizers: dict[_PersistentKey, weakref.finalize] = {}
 _bank_was_prefetched: dict[_PersistentKey, int] = {}
+# Maps first-bank key -> (first_data_id, sibling_data_id, sibling_key) for paired 2-bank MLP prefetches.
+_bank_sibling_key: dict[_PersistentKey, tuple[int, int, _PersistentKey]] = {}
 # Side-stream prefetch slots per CUDA device to overlap gate_up + down dequant with preceding attention, layernorm,
 # router, DeepEP dispatch, and token permute, plus an optional chained next-bank fallback.
 _PersistentKey = tuple[int, int, int, int, QuantFormat, tuple[int, ...], torch.dtype]
@@ -349,7 +351,7 @@ def _has_cuda_headroom(device: torch.device, required: int) -> bool:
     return cached_free + cuda_free >= required
 
 
-def _has_recompute_cache_headroom(weight: torch.Tensor, act_bytes: int = 0) -> bool:
+def _has_recompute_cache_headroom(weight: torch.Tensor, act_bytes: int = 0, *, sibling_cached: bool = False) -> bool:
     """Whether the device has enough additional free memory (``weight`` is already counted in ``memory_allocated``)
     to cover any remaining sibling projection and layer activations without OOM."""
     if weight.device.type != "cuda":
@@ -369,8 +371,11 @@ def _has_recompute_cache_headroom(weight: torch.Tensor, act_bytes: int = 0) -> b
         # Final projection (down_proj) still allocates expert_out + grad_out + grad_expert (~5.1x act_bytes) before pop.
         required = max(_RECOMPUTE_CACHE_FINAL_HEADROOM_BYTES, 6 * act_bytes)
     else:
-        is_square_glu = weight.ndim == 3 and weight.shape[1] == weight.shape[2]
-        sibling_bytes = weight.nbytes // 2 if is_square_glu else weight.nbytes
+        if sibling_cached:
+            sibling_bytes = 0
+        else:
+            is_square_glu = weight.ndim == 3 and weight.shape[1] == weight.shape[2]
+            sibling_bytes = weight.nbytes // 2 if is_square_glu else weight.nbytes
         act_headroom = max(_RECOMPUTE_CACHE_HEADROOM_BYTES, 3 * act_bytes)
         required = sibling_bytes + act_headroom
     return _has_cuda_headroom(weight.device, required)
@@ -428,6 +433,9 @@ def _finalize_bank_step_state(key: _PersistentKey, expected_data_id: int) -> Non
             _bank_step_finalizers.pop(key, None)
             if _bank_was_prefetched.get(key) == expected_data_id:
                 _bank_was_prefetched.pop(key, None)
+            sib_meta = _bank_sibling_key.get(key)
+            if sib_meta is not None and sib_meta[0] == expected_data_id:
+                _bank_sibling_key.pop(key, None)
             if (allowed := _persistent_allowed_keys.get(key[0])) is not None:
                 allowed.discard(key)
 
@@ -720,6 +728,9 @@ def _maybe_store_persistent_weight(
                 old_fin.detach()
             if _bank_was_prefetched.get(key) not in (None, data_id):
                 _bank_was_prefetched.pop(key, None)
+            sib_meta = _bank_sibling_key.get(key)
+            if sib_meta is not None and sib_meta[0] != data_id:
+                _bank_sibling_key.pop(key, None)
             completed = 0
             _bank_step_state[key] = (data_id, completed, True)
             _bank_registered_bytes[key] = nbytes
@@ -781,6 +792,7 @@ def clear_persistent_bank_cache() -> None:
         _bank_registered_bytes.clear()
         _bank_step_finalizers.clear()
         _bank_was_prefetched.clear()
+        _bank_sibling_key.clear()
     clear_prefetched_frozen_bank()
     if _current_graph_task_id() == -1:
         with _recompute_cache_lock:
@@ -954,7 +966,9 @@ def try_prefetch_frozen_banks(
     chain_from_bank: FrozenExpertBank | None = None,
 ) -> tuple[int, tuple[FrozenExpertBank, ...]]:
     """Launch up to two frozen expert banks back-to-back on the side prefetch stream with independent completion
-    events. Returns ``(launched_count, retry_banks)`` where ``retry_banks`` holds uncached banks skipped for headroom."""
+    events. When two banks are passed as ``(first_proj, sibling_proj)``, also records ``sibling_proj`` so recompute
+    headroom checks for ``first_proj`` can drop the sibling dequant reserve if ``sibling_proj`` is persistently cached.
+    Returns ``(launched_count, retry_banks)`` where ``retry_banks`` holds uncached banks skipped for headroom."""
     if (
         not banks
         or not _uses_frozen_bank_prefetch()
@@ -974,6 +988,13 @@ def try_prefetch_frozen_banks(
         with _prefetch_lock:
             seen_keys = set(_prefetch_slots.get(dev, ()))
     has_existing_slot = bool(seen_keys)
+    if len(banks) == 2 and banks[0].data.device == device and banks[1].data.device == device:
+        with _persistent_cache_lock:
+            _bank_sibling_key[_persistent_cache_key(banks[0], out_dtype)] = (
+                id(banks[0].data),
+                id(banks[1].data),
+                _persistent_cache_key(banks[1], out_dtype),
+            )
     pending: list[tuple[_PersistentKey, FrozenExpertBank, int]] = []
     for bank in banks:
         if bank.data.device != device or not _can_prefetch_bank(bank, out_dtype):
@@ -1114,8 +1135,17 @@ def _run_frozen_bank_grouped_mm_fwd(
     # During checkpoint recompute inside backward, this layer's backward runs next: hold the weight in a bounded
     # slot (covering both reentrant and non-reentrant checkpoints) so backward skips a 3rd dequantization.
     if in_backward and need_input_grad:
-        if not from_persistent and _has_recompute_cache_headroom(weight, mat_a.nbytes):
-            _store_recompute_weight(bank, weight)
+        if not from_persistent:
+            sib_cached = False
+            if key is not None:
+                data_id = id(bank.data)
+                with _persistent_cache_lock:
+                    sib_meta = _bank_sibling_key.get(key)
+                    if sib_meta is not None and sib_meta[0] == data_id:
+                        sib_entry = _persistent_cache.get(sib_meta[2])
+                        sib_cached = sib_entry is not None and sib_entry.data_id == sib_meta[1]
+            if _has_recompute_cache_headroom(weight, mat_a.nbytes, sibling_cached=sib_cached):
+                _store_recompute_weight(bank, weight)
         _note_recompute_fwd_proj(bank.data.device)
     # Launch a paired next-bank prefetch (e.g. down_proj) BEFORE F.grouped_mm so ready_event precedes the GEMM and
     # side-stream dequantization overlaps with gate_up_proj's compute-bound TensorCore execution. Reserve 4x

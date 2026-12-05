@@ -4713,16 +4713,24 @@ class _BlockAttentionResidualBlocksRmsNormFunction(torch.autograd.Function):
         b_ptrs = _pad_block_ptrs(blocks_2d, dummy_b)
 
         eff_needs = [need or bool((emit_mask >> idx) & 1) for idx, need in enumerate(need_blocks)]
+        accum_2d: list[torch.Tensor | None] | None = None
+        if accum_dx is not None:
+            accum_2d = [
+                t.view(num_rows, hidden)
+                if (t is not None and t.is_contiguous() and t.numel() == num_rows * hidden and t.shape[-1] == hidden)
+                else (t.reshape(num_rows, hidden) if (t is not None and t.numel() == num_rows * hidden) else t)
+                for t in accum_dx
+            ]
         use_accum = (
-            accum_dx is not None
-            and len(accum_dx) == num_blocks
+            accum_2d is not None
+            and len(accum_2d) == num_blocks
             and any(eff_needs)
             and all(
-                accum_dx[idx] is not None
-                and accum_dx[idx].is_contiguous()
-                and accum_dx[idx].device == blocks_2d[idx].device
-                and accum_dx[idx].shape == blocks_2d[idx].shape
-                and accum_dx[idx].dtype == blocks_2d[idx].dtype
+                accum_2d[idx] is not None
+                and accum_2d[idx].is_contiguous()
+                and accum_2d[idx].device == blocks_2d[idx].device
+                and accum_2d[idx].shape == blocks_2d[idx].shape
+                and accum_2d[idx].dtype == blocks_2d[idx].dtype
                 for idx, need in enumerate(eff_needs)
                 if need
             )
@@ -4733,7 +4741,7 @@ class _BlockAttentionResidualBlocksRmsNormFunction(torch.autograd.Function):
         for idx, (b_2d, need) in enumerate(zip(blocks_2d, eff_needs, strict=True)):
             if need:
                 write_mask |= 1 << idx
-                buf = accum_dx[idx] if use_accum else torch.empty_like(b_2d)
+                buf = accum_2d[idx] if use_accum else torch.empty_like(b_2d)
                 dx_blocks.append(buf)
                 dx_args.append(buf)
             else:
@@ -4794,10 +4802,10 @@ class _BlockAttentionResidualBlocksRmsNormFunction(torch.autograd.Function):
         )
 
         # Fallback accumulation if accum_dx was only partially populated (never drop an emitted block grad).
-        if accum_dx is not None and not use_accum:
+        if accum_2d is not None and not use_accum:
             for idx, need in enumerate(eff_needs):
-                if need and idx < len(accum_dx) and accum_dx[idx] is not None:
-                    dx_blocks[idx].add_(accum_dx[idx])
+                if need and idx < len(accum_2d) and accum_2d[idx] is not None:
+                    dx_blocks[idx].add_(accum_2d[idx])
 
         grad_queries = None
         if need_queries:

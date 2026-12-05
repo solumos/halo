@@ -1411,9 +1411,9 @@ def test_scoped_mask_probe_consume_aliasing_version_and_nesting():
 
 
 def test_should_factorize_relative_bias_vram_aware_and_override(monkeypatch):
-    """Multi-tier VRAM-aware bias budget materializes 8k/16k/32k when >=6/14/22 GiB VRAM is free, upgrades the
-    factorized chunk budget to 800 MiB when >=6 GiB free, factorizes when tight or graph-capturing, and respects
-    low ``_FACTORIZED_BIAS_BUDGET_BYTES`` overrides."""
+    """Multi-tier VRAM-aware bias budget uses tighter 7.5/10 GiB floors under ``no_grad`` (where bias dies before
+    ``self.mlp``) and conservative 14/22 GiB floors when grad is enabled (where saved bias coexists with ``self.mlp``
+    recompute), upgrades the factorized chunk budget to 800 MiB when >=6 GiB free, and respects low overrides."""
     gib = 1 << 30
     dev = torch.device("cuda:0")
     try:
@@ -1422,28 +1422,47 @@ def test_should_factorize_relative_bias_vram_aware_and_override(monkeypatch):
         monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
         monkeypatch.setattr(torch.cuda, "memory_allocated", lambda _d: 110 * gib)
         monkeypatch.setattr(torch.cuda, "memory_reserved", lambda _d: 110 * gib)
-        monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _d: (20 * gib, 130 * gib))
-        # With 20 GiB free: 8k (768 MiB) and 16k (1536 MiB) materialize; 32k (3072 MiB, needs 22 GiB) factorizes.
-        assert not should_factorize_relative_bias(1, 48, 8192, 1024, 2, device=dev)
-        assert not should_factorize_relative_bias(1, 48, 16384, 1024, 2, device=dev)
-        assert should_factorize_relative_bias(1, 48, 32768, 1024, 2, device=dev)
+        monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _d: (9 * gib, 119 * gib))
+        # With 9 GiB free under no_grad: 8k (6 GiB) and 16k (7.5 GiB) materialize; 32k (10 GiB) factorizes.
+        with torch.no_grad():
+            assert not should_factorize_relative_bias(1, 48, 8192, 1024, 2, device=dev)
+            assert not should_factorize_relative_bias(1, 48, 16384, 1024, 2, device=dev)
+            assert should_factorize_relative_bias(1, 48, 32768, 1024, 2, device=dev)
+        # Under grad-enabled recompute, 9 GiB free is below the 14 GiB XL floor so 16k factorizes safely.
+        with torch.enable_grad():
+            assert not should_factorize_relative_bias(1, 48, 8192, 1024, 2, device=dev)
+            assert should_factorize_relative_bias(1, 48, 16384, 1024, 2, device=dev)
+            assert should_factorize_relative_bias(1, 48, 32768, 1024, 2, device=dev)
         # Factorized chunk budget upgrades to 800 MiB when >=6 GiB free -> 16k=(1,4), 32k=(1,2).
         active_budget = attention_kernel._resolve_active_factorized_budget_bytes(dev)
         assert active_budget == attention_kernel._FACTORIZED_BIAS_LARGE_BUDGET_BYTES
         assert _resolve_factorized_chunks(1, 8, 6, 16384, 1024, 2, budget_bytes=active_budget) == (1, 4)
         assert _resolve_factorized_chunks(1, 8, 6, 32768, 1024, 2, budget_bytes=active_budget) == (1, 2)
-        # With 24 GiB free: 32k materializes while 64k (6144 MiB > 3200 MiB cap) stays factorized.
+        # With 12 GiB free: under no_grad 32k materializes (10 GiB); under grad 16k/32k still factorize (14/22 GiB).
+        attention_kernel._bias_usable_total.clear()
+        attention_kernel._bias_poll_count.clear()
+        monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _d: (12 * gib, 122 * gib))
+        with torch.no_grad():
+            assert not should_factorize_relative_bias(1, 48, 32768, 1024, 2, device=dev)
+            assert should_factorize_relative_bias(1, 48, 65536, 1024, 2, device=dev)
+        with torch.enable_grad():
+            assert should_factorize_relative_bias(1, 48, 16384, 1024, 2, device=dev)
+            assert should_factorize_relative_bias(1, 48, 32768, 1024, 2, device=dev)
+        # With 24 GiB free: grad-enabled 16k and 32k both materialize while 64k (>3200 MiB cap) factorizes.
         attention_kernel._bias_usable_total.clear()
         attention_kernel._bias_poll_count.clear()
         monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _d: (24 * gib, 134 * gib))
-        assert not should_factorize_relative_bias(1, 48, 32768, 1024, 2, device=dev)
-        assert should_factorize_relative_bias(1, 48, 65536, 1024, 2, device=dev)
-        # With 10 GiB free: 8k materializes while 16k (needs 14 GiB) factorizes.
+        with torch.enable_grad():
+            assert not should_factorize_relative_bias(1, 48, 16384, 1024, 2, device=dev)
+            assert not should_factorize_relative_bias(1, 48, 32768, 1024, 2, device=dev)
+            assert should_factorize_relative_bias(1, 48, 65536, 1024, 2, device=dev)
+        # With 7.4 GiB free: 8k materializes while 16k (needs exact 7.5 GiB under no_grad) factorizes.
         attention_kernel._bias_usable_total.clear()
         attention_kernel._bias_poll_count.clear()
-        monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _d: (10 * gib, 120 * gib))
-        assert not should_factorize_relative_bias(1, 48, 8192, 1024, 2, device=dev)
-        assert should_factorize_relative_bias(1, 48, 16384, 1024, 2, device=dev)
+        monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _d: (int(7.4 * gib), int(117.4 * gib)))
+        with torch.no_grad():
+            assert not should_factorize_relative_bias(1, 48, 8192, 1024, 2, device=dev)
+            assert should_factorize_relative_bias(1, 48, 16384, 1024, 2, device=dev)
         # Cached allocator free >= 6 GiB succeeds without polling mem_get_info.
         monkeypatch.setattr(torch.cuda, "memory_reserved", lambda _d: 118 * gib)
         monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _d: (_ for _ in ()).throw(AssertionError("polled")))

@@ -20,6 +20,11 @@ from halo.kernels.inkling2_conv import (
     _static_conv_dx_bwd_k4_kernel,
     _static_conv_fwd_k4_kernel,
 )
+from halo.kernels.inkling2_glu import (
+    _glu_launch,
+    _softcapped_swiglu_bwd_kernel,
+    _softcapped_swiglu_fwd_kernel,
+)
 from halo.kernels.inkling2_residual import (
     _q_pad,
     _residual_fused_bwd_kernel,
@@ -275,6 +280,73 @@ def test_split_tile_residual_ptx_barriers_and_no_local_spills():
         )
         ptx_cb = triton.compile(conv_bwd_src, target=target, options={"num_warps": _STATIC_K4_NUM_WARPS}).asm["ptx"]
         assert ".local" not in ptx_cb, f"SM{cc} static conv K=4 bwd spilled to .local!"
+
+        # SoftcappedSwiGLU ROWS=4 + SAME_GU_STRIDE compiles with zero .local spills on SM90/100/103.
+        _, _, bm, tr, rows_glu, even_w = _glu_launch(65536, 2304)
+        glu_fwd_src = ASTSource(
+            fn=_softcapped_swiglu_fwd_kernel,
+            signature={
+                "g_ptr": "*bf16",
+                "u_ptr": "*bf16",
+                "o_ptr": "*bf16",
+                "n_rows": "i32",
+                "cols": "i32",
+                "stride_g": "i32",
+                "stride_u": "i32",
+                "stride_o": "i32",
+                "gate_softcap": "fp32",
+                "up_softcap": "fp32",
+                "inv_gate_softcap": "fp32",
+                "inv_up_softcap": "fp32",
+            },
+            constexprs={
+                "BLOCK_M": bm,
+                "TILE_R": tr,
+                "ROWS": rows_glu,
+                "EVEN_W": even_w,
+                "USE_FAST_TANH": True,
+                "SAME_IN_STRIDE": True,
+            },
+        )
+        ptx_gf = triton.compile(glu_fwd_src, target=target, options={"num_warps": 4}).asm["ptx"]
+        assert ".local" not in ptx_gf, f"SM{cc} SoftcappedSwiGLU ROWS={rows_glu} fwd spilled to .local!"
+
+        for same_gu in (True, False):
+            glu_bwd_src = ASTSource(
+                fn=_softcapped_swiglu_bwd_kernel,
+                signature={
+                    "g_ptr": "*bf16",
+                    "u_ptr": "*bf16",
+                    "dy_ptr": "*bf16",
+                    "dg_ptr": "*bf16",
+                    "du_ptr": "*bf16",
+                    "n_rows": "i32",
+                    "cols": "i32",
+                    "stride_g": "i32",
+                    "stride_u": "i32",
+                    "stride_dy": "i32",
+                    "stride_dg": "i32",
+                    "stride_du": "i32",
+                    "gate_softcap": "fp32",
+                    "up_softcap": "fp32",
+                    "inv_gate_softcap": "fp32",
+                    "inv_up_softcap": "fp32",
+                },
+                constexprs={
+                    "WRITE_G": True,
+                    "WRITE_U": True,
+                    "BLOCK_M": bm,
+                    "TILE_R": tr,
+                    "ROWS": rows_glu,
+                    "EVEN_W": even_w,
+                    "USE_FAST_TANH": True,
+                    "SAME_GU_STRIDE": same_gu,
+                },
+            )
+            ptx_gb = triton.compile(glu_bwd_src, target=target, options={"num_warps": 4}).asm["ptx"]
+            assert ".local" not in ptx_gb, (
+                f"SM{cc} SoftcappedSwiGLU ROWS={rows_glu} SAME_GU={same_gu} bwd spilled to .local!"
+            )
 
 
 def test_resolve_residual_max_blocks_bucketing():

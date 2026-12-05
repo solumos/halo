@@ -21,16 +21,20 @@ _SUPPORTED_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 _MAX_HEAD_DIM = 256
 # Chunk materialized bias above 512 MiB by default (holding one 384 MiB buffer overwritten in place by dbias while
 # keeping >=512 dKV CTAs per chunk). On CUDA with ample free VRAM, step the single-shot budget up to 800/1600/3200 MiB
-# (at >=6/14/22 GiB free) to skip 48 backward rel @ proj recompute GEMMs, and upgrade the factorized chunk budget to
-# 800 MiB when >=6 GiB free so 16k/32k avoid under-subscribed split_g=2 chunks on 160-SM Blackwell GPUs.
+# to skip 48 backward rel @ proj recompute GEMMs (using tighter 7.5/10 GiB floors only under no_grad, where bias dies
+# before self.mlp runs, and conservative 14/22 GiB floors when grad is enabled so saved bias cannot OOM self.mlp
+# recompute), and upgrade the factorized chunk budget to 800 MiB when >=6 GiB free so 16k/32k avoid under-subscribed
+# split_g=2 chunks on 160-SM Blackwell GPUs.
 _FACTORIZED_BIAS_DEFAULT_BUDGET_BYTES = 512 * 1024 * 1024
 _FACTORIZED_BIAS_BUDGET_BYTES = _FACTORIZED_BIAS_DEFAULT_BUDGET_BYTES
 _FACTORIZED_BIAS_LARGE_BUDGET_BYTES = 800 * 1024 * 1024
 _FACTORIZED_BIAS_LARGE_MIN_FREE_BYTES = 6 * 1024 * 1024 * 1024
 _FACTORIZED_BIAS_XL_BUDGET_BYTES = 1600 * 1024 * 1024
-_FACTORIZED_BIAS_XL_MIN_FREE_BYTES = 14 * 1024 * 1024 * 1024
+_FACTORIZED_BIAS_XL_NOGRAD_MIN_FREE_BYTES = (15 << 30) // 2
+_FACTORIZED_BIAS_XL_GRAD_MIN_FREE_BYTES = 14 * 1024 * 1024 * 1024
 _FACTORIZED_BIAS_XXL_BUDGET_BYTES = 3200 * 1024 * 1024
-_FACTORIZED_BIAS_XXL_MIN_FREE_BYTES = 22 * 1024 * 1024 * 1024
+_FACTORIZED_BIAS_XXL_NOGRAD_MIN_FREE_BYTES = 10 * 1024 * 1024 * 1024
+_FACTORIZED_BIAS_XXL_GRAD_MIN_FREE_BYTES = 22 * 1024 * 1024 * 1024
 _BIAS_HEADROOM_POLL_INTERVAL = 64
 # Split dKV across GQA heads when base CTA count under-subscribes Hopper/Blackwell SMs.
 _DKV_SPLIT_THRESHOLD_CTAS = 384
@@ -110,9 +114,17 @@ def should_factorize_relative_bias(
     if nbytes <= _FACTORIZED_BIAS_LARGE_BUDGET_BYTES:
         min_free = _FACTORIZED_BIAS_LARGE_MIN_FREE_BYTES
     elif nbytes <= _FACTORIZED_BIAS_XL_BUDGET_BYTES:
-        min_free = _FACTORIZED_BIAS_XL_MIN_FREE_BYTES
+        min_free = (
+            _FACTORIZED_BIAS_XL_GRAD_MIN_FREE_BYTES
+            if torch.is_grad_enabled()
+            else _FACTORIZED_BIAS_XL_NOGRAD_MIN_FREE_BYTES
+        )
     else:
-        min_free = _FACTORIZED_BIAS_XXL_MIN_FREE_BYTES
+        min_free = (
+            _FACTORIZED_BIAS_XXL_GRAD_MIN_FREE_BYTES
+            if torch.is_grad_enabled()
+            else _FACTORIZED_BIAS_XXL_NOGRAD_MIN_FREE_BYTES
+        )
     return not _has_bias_headroom(device, min_free)
 
 
