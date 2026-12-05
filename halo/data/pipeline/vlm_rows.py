@@ -8,8 +8,6 @@ from typing import Any
 import datasets
 import numpy as np
 from datasets.features import Json
-from PIL import Image
-from transformers import PreTrainedTokenizerBase
 
 from halo.data.chat_render import has_open_final_assistant_turn, resolve_final_turn_closer
 from halo.data.conversation import (
@@ -28,7 +26,9 @@ from halo.data.turn_markers import reject_missing_response_marker
 from halo.data.vlm_detection import VLM_RAW_IMAGE_COLUMNS, feature_carries_image
 from halo.data.vlm_render import (
     MESSAGE_FIELDS_KEY,
+    batch_encode_no_specials,
     decode_message_fields,
+    disable_image_decoding,
     extract_conversation_images,
     render_vlm_text,
     render_vlm_training_text,
@@ -45,6 +45,7 @@ from halo.runtime.consensus import (
 from halo.runtime.ranks import is_global_main_process
 
 _DEFAULT_COORDINATED_FILTER = coordinated_filter
+_DEFAULT_COORDINATED_MAP = coordinated_map
 _VLM_LENGTH_BATCH_SIZE = 512
 
 # A row's history to the longest conversation its collator renders from it, for the over-length filter.
@@ -109,7 +110,8 @@ def build_vlm_history(
     *,
     system_prompt: str | None = None,
     model_supports_system_role: bool = True,
-) -> tuple[list[dict[str, Any]], list[Image.Image]]:
+    passthrough_raw_images: bool = False,
+) -> tuple[list[dict[str, Any]], list[Any]]:
     """Shared by the runtime row map and the offline tokenizer. An empty conversation passes through; ``None`` or a
     non-JSON string raises as a malformed column."""
     conversation = resolve_json_value(raw_conversation)
@@ -122,6 +124,7 @@ def build_vlm_history(
         normalize_vlm_conversation(conversation, images),
         system_prompt=system_prompt,
         model_supports_system_role=model_supports_system_role,
+        passthrough_raw_images=passthrough_raw_images,
     )
 
 
@@ -160,6 +163,66 @@ def build_vlm_row_processor(
     return process_row
 
 
+_DEFAULT_BUILD_VLM_ROW_PROCESSOR = build_vlm_row_processor
+
+
+def build_vlm_batch_processor(
+    conversation_field: str,
+    system_prompt: str | None = None,
+    model_supports_system_role: bool = True,
+    tools_field: str | None = None,
+    reasoning_effort_field: str | None = None,
+    images_field: str | None = None,
+    *,
+    passthrough_raw_images: bool = False,
+) -> Callable[[dict[str, list[Any]]], dict[str, list[Any]]]:
+    """Batched equivalent of :func:`build_vlm_row_processor`, preserving raw JPEG/encoded bytes when undecoded."""
+
+    def process_batch(batch: dict[str, list[Any]]) -> dict[str, list[Any]]:
+        raw_convs = batch[conversation_field]
+        n_rows = len(raw_convs)
+        raw_images = batch.get(images_field) if images_field else None
+        raw_tools = batch.get(tools_field) if tools_field else None
+        raw_efforts = batch.get(reasoning_effort_field) if reasoning_effort_field else None
+
+        histories: list[list[dict[str, Any]]] = []
+        out_images: list[list[Any]] = []
+        tools_out: list[str | None] = []
+        efforts_out: list[str | None] = []
+
+        for idx in range(n_rows):
+            history, images = build_vlm_history(
+                raw_convs[idx],
+                raw_images[idx] if raw_images is not None else None,
+                system_prompt=system_prompt,
+                model_supports_system_role=model_supports_system_role,
+                passthrough_raw_images=passthrough_raw_images,
+            )
+            histories.append(history)
+            out_images.append(images)
+
+            if raw_tools is not None and raw_tools[idx] is not None:
+                raw_t = raw_tools[idx]
+                tools_out.append(raw_t if isinstance(raw_t, str) else json.dumps(raw_t))
+            else:
+                tools_out.append(None)
+
+            efforts_out.append(
+                resolve_row_reasoning_effort({reasoning_effort_field: raw_efforts[idx]}, reasoning_effort_field)
+                if reasoning_effort_field and raw_efforts is not None
+                else None
+            )
+
+        return {
+            "history": histories,
+            "images": out_images,
+            "tools_json": tools_out,
+            "reasoning_effort": efforts_out,
+        }
+
+    return process_batch
+
+
 def vlm_map_features() -> datasets.Features:
     """Pinned because inference per shard or writer batch disagrees on a mixed dataset (text-only ``content`` infers
     ``List(struct)``, image parts ``Json``, no images ``List(null)``, no tools or level ``null``), failing a
@@ -179,17 +242,6 @@ def vlm_map_features() -> datasets.Features:
 
 # The columns a mapped VLM dataset carries into collation: the map's output plus a preprocessed artifact's.
 _VLM_SIGNATURE_COLUMNS = ("input_ids", "labels", "attention_mask", *vlm_map_features())
-
-
-def _batch_encode_no_specials(tokenizer, texts: list[str]) -> list[list[int]]:
-    if isinstance(tokenizer, PreTrainedTokenizerBase) and len(texts) > 1:
-        try:
-            encoded = tokenizer(texts, add_special_tokens=False)["input_ids"]
-            if isinstance(encoded, list) and len(encoded) == len(texts) and isinstance(encoded[0], list):
-                return encoded
-        except Exception:
-            pass
-    return [tokenizer(text, add_special_tokens=False)["input_ids"] for text in texts]
 
 
 def _resolve_vlm_keep_indices(
@@ -220,7 +272,7 @@ def _resolve_vlm_keep_indices(
         ]
         kwargs_list = [vlm_row_template_kwargs(row) for row in rows]
         texts = [render_vlm_text(processor, history, **kw) for history, kw in zip(histories, kwargs_list, strict=True)]
-        batch_ids = _batch_encode_no_specials(tokenizer, texts)
+        batch_ids = batch_encode_no_specials(tokenizer, texts)
 
         open_positions: list[int] = []
         closed_texts: list[str] = []
@@ -237,7 +289,7 @@ def _resolve_vlm_keep_indices(
                 open_positions.append(rel)
                 closed_texts.append(text + tokenizer.convert_ids_to_tokens(closer))
         if open_positions:
-            closed_ids = _batch_encode_no_specials(tokenizer, closed_texts)
+            closed_ids = batch_encode_no_specials(tokenizer, closed_texts)
             for rel, c_ids in zip(open_positions, closed_ids, strict=True):
                 lengths[rel] = len(c_ids)
 
@@ -253,10 +305,11 @@ def _apply_vlm_keep_indices(
 ) -> datasets.Dataset:
     if keep_indices is None:
         return split
-    sel_digest = hashlib.md5(np.asarray(keep_indices, dtype=np.int64).tobytes()).hexdigest()[:16]
+    keep_arr = np.asarray(keep_indices, dtype=np.int64)
+    sel_digest = hashlib.md5(keep_arr.tobytes()).hexdigest()[:16]
     return carry_cache_key(
         split,
-        split.select(keep_indices, keep_in_memory=True),
+        split.select(keep_arr, keep_in_memory=True),
         f"vlm_max_len_{max_length}_{len(keep_indices)}_{sel_digest}",
     )
 
@@ -362,17 +415,26 @@ def prepare_vlm_dataset(
         "images_field": args.images_field
         or next((column for column in VLM_RAW_IMAGE_COLUMNS if column in ds["train"].column_names), None),
     }
-    process_row = build_vlm_row_processor(**cache_key_extras)
+    use_batched = (
+        build_vlm_row_processor is _DEFAULT_BUILD_VLM_ROW_PROCESSOR and coordinated_map is _DEFAULT_COORDINATED_MAP
+    )
+    process_fn = (
+        build_vlm_batch_processor(**cache_key_extras, passthrough_raw_images=True)
+        if use_batched
+        else build_vlm_row_processor(**cache_key_extras)
+    )
     mapped = {}
     for name, split in ds.items():
         # Sorted: the list feeds the cache key, and set order is hash-randomized per process.
         dropped = sorted(set(split.column_names) - set(_VLM_SIGNATURE_COLUMNS) - set(keep))
         # Split by split: the pinned schema names every output column, and splits may type a passed-through one apart.
         passed = {column: split.features[column] for column in split.column_names if column not in dropped}
+        work_split = disable_image_decoding(split) if use_batched else split
         mapped[name] = coordinated_map(
-            datasets.DatasetDict({name: split}),
-            process_row,
+            datasets.DatasetDict({name: work_split}),
+            process_fn,
             num_proc=num_proc,
+            batched=use_batched,
             remove_columns=dropped,
             desc=desc,
             cache_key_extras=cache_key_extras,

@@ -2,6 +2,7 @@
 """Vision-language Bradley-Terry reward modeling.
 A text recipe on a multimodal checkpoint gets a plain tokenizer; a run with image data loads an ``AutoProcessor``."""
 
+import os
 import sys
 from types import SimpleNamespace
 from unittest import mock
@@ -124,6 +125,7 @@ def _run_rewards(tmp_path, dataset: DatasetDict, yaml_body: str = "", processor=
         mock.patch.object(module, "DistributedRewardTrainer", side_effect=capture_trainer),
         mock.patch.object(module, "run_trainer"),
         mock.patch("halo.entrypoints.script.install_log_tee"),
+        mock.patch.dict(os.environ, {"HF_DATASETS_CACHE": str(tmp_path / "cache")}),
         mock.patch.object(sys, "argv", ["prog", str(config)]),
     ]
     with mock.patch.object(module, "with_distributed_teardown", lambda fn: fn):
@@ -184,7 +186,10 @@ def test_the_reward_script_drops_a_pair_with_an_empty_reply(tmp_path, modality):
 
     for key in ("train_dataset", "eval_dataset"):
         assert len(captured[key]) == 1, f"{key} kept the empty-reply pair"
-        assert captured[key]["rejected"][0][-1]["content"] == "A blue circle"
+        if modality == "image":
+            assert "A blue circle" in captured[key]["rejected_text"][0]
+        else:
+            assert captured[key]["rejected"][0][-1]["content"] == "A blue circle"
 
 
 def test_a_text_checkpoint_on_text_pairs_stays_a_text_run(tmp_path):

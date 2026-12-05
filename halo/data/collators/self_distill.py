@@ -31,7 +31,7 @@ from halo.data.conversation import (
     resolve_row_tools,
 )
 from halo.data.turn_markers import reject_missing_response_marker, resolve_eos_token_ids, tokenize_response_template
-from halo.data.vlm_render import SEQUENCE_ALIGNED_VISION_KEYS
+from halo.data.vlm_render import SEQUENCE_ALIGNED_VISION_KEYS, batch_encode_no_specials
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 
 
@@ -324,6 +324,80 @@ class SelfDistillVLMDataCollator(SelfDistillBranchMixin, VLMDataCollator):
         require_aligned_responses({"labels": labels[0], "teacher_labels": labels[1]})
         return {}
 
+    def audit_batch(self, batch: dict[str, list[Any]]) -> dict[str, list[Any]]:
+        """Batched equivalent of :meth:`audit_row`: renders and tokenizes student+teacher texts together."""
+        if not self.builds_teacher_branch or not batch:
+            return {}
+        n_rows = len(next(iter(batch.values())))
+        if n_rows == 0:
+            return {}
+        histories = batch.get("history")
+        if histories is None:
+            histories = [[] for _ in range(n_rows)]
+        batch_keys = tuple(batch.keys())
+        rows = [{k: batch[k][idx] for k in batch_keys} for idx in range(n_rows)]
+        student_texts = [self._render(histories[idx], rows[idx]) for idx in range(n_rows)]
+        teacher_texts = [
+            self._render(self._teacher_history(histories[idx], rows[idx]), rows[idx]) for idx in range(n_rows)
+        ]
+        encoded_ids = batch_encode_no_specials(self.tokenizer, student_texts + teacher_texts)
+        response_token_ids = (
+            tokenize_response_template(self.response_prompt_template, self.tokenizer)
+            if self.train_on_completions_only
+            else None
+        )
+        ignore_set = frozenset(self.image_token_ids) if self.image_token_ids else frozenset()
+        for idx in range(n_rows):
+            s_ids = encoded_ids[idx]
+            t_ids = encoded_ids[n_rows + idx]
+            if self.train_on_completions_only:
+                if s_ids:
+                    s_spans = resolve_spans_or_warn(
+                        s_ids,
+                        response_token_ids,
+                        self.eos_token_ids,
+                        train_on_last_assistant_only=False,
+                        span_policy=self._COMPLETION_SPAN_POLICY,
+                        response_prompt_template=self.response_prompt_template,
+                        tokenizer=self.tokenizer,
+                        row_label="example 0",
+                        span_bounds=self.span_bounds,
+                    )
+                    s_lbl = build_span_labels(s_ids, s_ids, s_spans)
+                else:
+                    s_lbl = []
+                if t_ids:
+                    t_spans = resolve_spans_or_warn(
+                        t_ids,
+                        response_token_ids,
+                        self.eos_token_ids,
+                        train_on_last_assistant_only=False,
+                        span_policy=self._COMPLETION_SPAN_POLICY,
+                        response_prompt_template=self.response_prompt_template,
+                        tokenizer=self.tokenizer,
+                        row_label="example 0",
+                        span_bounds=self.span_bounds,
+                    )
+                    t_lbl = build_span_labels(t_ids, t_ids, t_spans)
+                else:
+                    t_lbl = []
+            else:
+                s_lbl = list(s_ids)
+                t_lbl = list(t_ids)
+            if ignore_set:
+                s_lbl = [LABEL_IGNORE_INDEX if v in ignore_set else v for v in s_lbl]
+                t_lbl = [LABEL_IGNORE_INDEX if v in ignore_set else v for v in t_lbl]
+            s_sup = [v for v in s_lbl[1:] if v != LABEL_IGNORE_INDEX]
+            t_sup = [v for v in t_lbl[1:] if v != LABEL_IGNORE_INDEX]
+            if s_sup != t_sup:
+                require_aligned_responses(
+                    {
+                        "labels": torch.tensor([s_lbl], dtype=torch.long),
+                        "teacher_labels": torch.tensor([t_lbl], dtype=torch.long),
+                    }
+                )
+        return {}
+
     def __call__(self, examples):
         batch = super().__call__(examples)
 
@@ -595,3 +669,8 @@ def encode_self_distill_batch(
 def audit_self_distill_row(example: dict[str, Any], collator) -> dict[str, Any]:
     """Module-level seam for mapping ``audit_row`` with ``num_proc`` workers."""
     return collator.audit_row(example)
+
+
+def audit_self_distill_batch(batch: dict[str, list[Any]], collator) -> dict[str, list[Any]]:
+    """Module-level batched seam for mapping ``audit_batch`` with ``num_proc`` workers."""
+    return collator.audit_batch(batch)

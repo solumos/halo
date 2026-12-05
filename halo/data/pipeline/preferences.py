@@ -42,12 +42,13 @@ from halo.data.pipeline.coordinated_map import (
     coordinated_map,
     get_scratch_cache_dir,
 )
-from halo.data.pipeline.map_cache_key import carry_cache_key, map_cache_file_name
+from halo.data.pipeline.map_cache_key import carry_cache_key, dataset_identity_key, map_cache_file_name
 from halo.data.pipeline.prompt_completion import (
     render_prompt_completions,
     render_prompt_completions_batch,
     strip_prompt_prefix,
     tokenize_completions_jointly,
+    tokenize_completions_jointly_batch,
     tokenize_prompt_completions,
 )
 from halo.data.pipeline.rejected_rows import is_content_bearing, report_rejected_rows
@@ -62,10 +63,22 @@ from halo.data.preprocessed.text_tokenization import (
 )
 from halo.data.turn_markers import resolve_eos_token_ids
 from halo.data.vlm_detection import VLM_RAW_IMAGE_COLUMNS
-from halo.data.vlm_render import extract_conversation_images, render_vlm_text
+from halo.data.vlm_render import (
+    batch_encode_no_specials,
+    disable_image_decoding,
+    extract_conversation_images,
+    render_vlm_text,
+)
 from halo.model_loading.tokenizer_setup import resolve_tokenizer
 from halo.models.introspection.context_window import is_bounded_length
-from halo.runtime.consensus import agree_probe_across_ranks, rank_consensus
+from halo.runtime.collectives import broadcast_from_rank0
+from halo.runtime.consensus import (
+    agree_across_ranks,
+    agree_probe_across_ranks,
+    rank_consensus,
+    store_join_recorded_failure,
+)
+from halo.runtime.ranks import is_global_main_process
 
 VLM_PREFERENCE_COLUMNS = ("chosen_text", "rejected_text", "images")
 
@@ -111,6 +124,10 @@ VLM_SMPO_FEATURES = Features(
         "rejected_input_ids": Sequence(Value("int64")),
     }
 )
+_VLM_LENGTH_BATCH_SIZE = 512
+_VLM_REWARD_RENDERED_COLUMNS = frozenset({"chosen_text", "rejected_text"})
+_VLM_SMPO_PREPARED_COLUMNS = frozenset(VLM_SMPO_FEATURES.keys())
+_VLM_RAW_PAIR_COLUMNS = frozenset({"chosen", "rejected"})
 
 
 @dataclass(frozen=True)
@@ -320,18 +337,22 @@ def drop_empty_reply_pairs_from_splits(ds, num_proc: int | None) -> tuple[Datase
 
 
 def split_vlm_preference_row(
-    features: dict[str, Any], subject: str
+    features: dict[str, Any], subject: str, *, passthrough_raw_images: bool = False
 ) -> tuple[list[dict[str, Any]], list, dict[str, list[dict[str, Any]]]]:
     """Raw row to prompt history, images and completions. Images may sit only in the prompt, the one region both sides
     render identically; ``subject`` names the route in that refusal."""
     row = normalize_preference_row({key: features[key] for key in ("prompt", "chosen", "rejected") if key in features})
 
     images = next((features[column] for column in VLM_RAW_IMAGE_COLUMNS if features.get(column) is not None), None)
-    prompt_history, pil_images = extract_conversation_images(normalize_vlm_conversation(row["prompt"], images))
+    prompt_history, pil_images = extract_conversation_images(
+        normalize_vlm_conversation(row["prompt"], images), passthrough_raw_images=passthrough_raw_images
+    )
 
     completions = {}
     for field in ("chosen", "rejected"):
-        completion_history, completion_images = extract_conversation_images(row[field])
+        completion_history, completion_images = extract_conversation_images(
+            row[field], passthrough_raw_images=passthrough_raw_images
+        )
         if completion_images:
             raise ValueError(
                 f"{subject} carries images inside the '{field}' completion — completions must be "
@@ -359,6 +380,193 @@ def render_vlm_preference_row(features: dict[str, Any], processing_class: Proces
         for field, history in completions.items()
     }
     return {**rendered, "images": pil_images}
+
+
+def render_vlm_preference_batch(
+    batch: dict[str, list[Any]], processing_class: ProcessorMixin, *, passthrough_raw_images: bool = True
+) -> dict[str, list[Any]]:
+    """Batched equivalent of :func:`render_vlm_preference_row`, passing undecoded image dicts straight through."""
+    n_rows = len(batch["chosen"])
+    if n_rows == 0:
+        return {"chosen_text": [], "rejected_text": [], "images": []}
+    batch_keys = tuple(batch.keys())
+    chosen_texts: list[str] = []
+    rejected_texts: list[str] = []
+    images_out: list[list[Any]] = []
+    for idx in range(n_rows):
+        row = {k: batch[k][idx] for k in batch_keys}
+        prompt_history, row_images, completions = split_vlm_preference_row(
+            row, "VLM preference row", passthrough_raw_images=passthrough_raw_images
+        )
+        chosen_texts.append(render_vlm_text(processing_class, prompt_history + completions["chosen"]))
+        rejected_texts.append(render_vlm_text(processing_class, prompt_history + completions["rejected"]))
+        images_out.append(row_images)
+    return {"chosen_text": chosen_texts, "rejected_text": rejected_texts, "images": images_out}
+
+
+def tokenize_vlm_preference_batch(
+    batch: dict[str, list[Any]],
+    processing_class: ProcessorMixin,
+    *,
+    max_completion_length: int | None,
+    eos_token_ids: frozenset[int] = frozenset(),
+    passthrough_raw_images: bool = True,
+) -> dict[str, list[Any]]:
+    """Batched equivalent of :func:`tokenize_vlm_preference_row` with single-call fast-tokenizer encoding."""
+    n_rows = len(batch["chosen"])
+    if n_rows == 0:
+        return {
+            "prompt_text": [],
+            PROMPT_OVERLAP_COLUMN: [],
+            "images": [],
+            "chosen_input_ids": [],
+            "rejected_input_ids": [],
+        }
+    batch_keys = tuple(batch.keys())
+    prompt_texts: list[str] = []
+    comp_text_groups: list[list[str]] = []
+    images_out: list[list[Any]] = []
+    render_fn = partial(render_vlm_text, processing_class)
+    for idx in range(n_rows):
+        row = {k: batch[k][idx] for k in batch_keys}
+        prompt_history, row_images, completions = split_vlm_preference_row(
+            row, "VLM SMPO row", passthrough_raw_images=passthrough_raw_images
+        )
+        p_text, c_texts = render_prompt_completions(render_fn, prompt_history, completions.items())
+        prompt_texts.append(p_text)
+        comp_text_groups.append(c_texts)
+        images_out.append(row_images)
+
+    tokenizer = resolve_tokenizer(processing_class)
+    all_comp_ids, overlaps = tokenize_completions_jointly_batch(
+        prompt_texts,
+        comp_text_groups,
+        tokenizer,
+        max_completion_length=max_completion_length,
+        eos_token_ids=eos_token_ids,
+    )
+    return {
+        "prompt_text": prompt_texts,
+        PROMPT_OVERLAP_COLUMN: overlaps,
+        "images": images_out,
+        "chosen_input_ids": [pair[0] for pair in all_comp_ids],
+        "rejected_input_ids": [pair[1] for pair in all_comp_ids],
+    }
+
+
+def _resolve_vlm_reward_keep_indices(split: Dataset, tokenizer: Any, max_length: int) -> np.ndarray | None:
+    """Indices of rendered VLM reward rows whose chosen and rejected text fit ``max_length``, without decoding images."""
+    n_rows = len(split)
+    if n_rows == 0:
+        return None
+    text_view = split.select_columns(["chosen_text", "rejected_text"])
+    keep: list[int] = []
+    for start in range(0, n_rows, _VLM_LENGTH_BATCH_SIZE):
+        stop = min(start + _VLM_LENGTH_BATCH_SIZE, n_rows)
+        chunk = text_view[start:stop]
+        chosen_texts = chunk["chosen_text"]
+        rejected_texts = chunk["rejected_text"]
+        batch_len = stop - start
+        encoded_ids = batch_encode_no_specials(tokenizer, chosen_texts + rejected_texts)
+        for rel in range(batch_len):
+            if len(encoded_ids[rel]) <= max_length and len(encoded_ids[batch_len + rel]) <= max_length:
+                keep.append(start + rel)
+    return None if len(keep) == n_rows else np.asarray(keep, dtype=np.int64)
+
+
+def prepare_vlm_reward_dataset(
+    dataset: Dataset,
+    processing_class: ProcessorMixin,
+    *,
+    max_length: int | None,
+    num_proc: int = DATASET_NUM_PROC,
+    split_name: str = "train",
+) -> Dataset:
+    """COLLECTIVE: pre-render VLM reward pairs without JPEG→PNG round-trips and filter over-length rows image-free
+    so ``DistributedRewardTrainer._prepare_dataset`` short-circuits in O(1)."""
+    if not isinstance(dataset, Dataset) or _VLM_REWARD_RENDERED_COLUMNS.issubset(dataset.column_names):
+        return dataset
+    work_ds = disable_image_decoding(dataset)
+    rendered = coordinated_map(
+        work_ds,
+        render_vlm_preference_batch,
+        num_proc=num_proc,
+        batched=True,
+        remove_columns=[column for column in work_ds.column_names if column != MARGIN_COLUMN],
+        desc=f"Rendering {split_name} VLM preference dataset",
+        features=vlm_preference_features(work_ds),
+        fn_kwargs={"processing_class": processing_class, "passthrough_raw_images": True},
+    )
+    if max_length is None:
+        return rendered
+
+    before = len(rendered)
+    tokenizer = resolve_tokenizer(processing_class)
+    same_dataset = agree_across_ranks(dataset_identity_key(rendered))
+    keep_arr: np.ndarray | None = None
+    failure: BaseException | None = None
+    if not same_dataset or is_global_main_process():
+        try:
+            keep_arr = _resolve_vlm_reward_keep_indices(rendered, tokenizer, max_length)
+        except BaseException as exc:
+            failure = exc
+    store_join_recorded_failure(f"vlm_reward_len_{split_name}", failure, f"VLM reward length filter ({split_name})")
+    if same_dataset:
+        keep_arr = broadcast_from_rank0(keep_arr)
+    if keep_arr is not None:
+        sel_digest = hashlib.md5(keep_arr.tobytes()).hexdigest()[:16]
+        rendered = carry_cache_key(
+            rendered,
+            rendered.select(keep_arr, keep_in_memory=True),
+            f"vlm_reward_max_len_{max_length}_{len(keep_arr)}_{sel_digest}",
+        )
+    if agree_probe_across_ranks(len(rendered) == 0, f"the {split_name} split", "split emptied by the length filter"):
+        raise ValueError(
+            f"All {before} rows of the {split_name} split exceed max_length={max_length} on at "
+            f"least one data-parallel rank, by rendered text alone (image tokens are on top of that) — "
+            f"raise the budget."
+        )
+    report_rejected_rows(
+        before,
+        len(rendered),
+        f"the VLM {split_name} split's max_length={max_length} (text tokens alone)",
+    )
+    return rendered
+
+
+def prepare_vlm_smpo_dataset(
+    dataset: Dataset,
+    processing_class: ProcessorMixin,
+    *,
+    max_completion_length: int | None,
+    eos_token_ids: frozenset[int] = frozenset(),
+    num_proc: int = DATASET_NUM_PROC,
+    split_name: str = "train",
+) -> Dataset:
+    """COLLECTIVE: pre-render and batch-tokenize VLM SMPO pairs without JPEG→PNG round-trips so
+    ``SMPOTrainer._prepare_dataset`` short-circuits in O(1)."""
+    if (
+        not isinstance(dataset, Dataset)
+        or _VLM_SMPO_PREPARED_COLUMNS.issubset(dataset.column_names)
+        or not _VLM_RAW_PAIR_COLUMNS.issubset(dataset.column_names)
+    ):
+        return dataset
+    work_ds = disable_image_decoding(dataset)
+    return coordinated_map(
+        work_ds,
+        tokenize_vlm_preference_batch,
+        num_proc=num_proc,
+        batched=True,
+        remove_columns=work_ds.column_names,
+        desc=f"Tokenizing {split_name} dataset",
+        features=VLM_SMPO_FEATURES,
+        fn_kwargs={
+            "processing_class": processing_class,
+            "max_completion_length": max_completion_length,
+            "eos_token_ids": eos_token_ids,
+            "passthrough_raw_images": True,
+        },
+    )
 
 
 def tokenize_preference_row(

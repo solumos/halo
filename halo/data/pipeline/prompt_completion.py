@@ -177,3 +177,56 @@ def tokenize_completions_jointly(
     of the prompt's last tokens moved into them, which that prompt must end without or the sequence repeats them."""
     _, overlap, completion_ids = _split_jointly(prompt, completions, tokenizer)
     return _close_completions(completion_ids, tokenizer, eos_token_ids, max_completion_length), overlap
+
+
+def tokenize_completions_jointly_batch(
+    prompts: Sequence[str],
+    completion_groups: Sequence[Sequence[str]],
+    tokenizer: PreTrainedTokenizerBase,
+    *,
+    max_completion_length: int | None,
+    eos_token_ids: frozenset[int],
+) -> tuple[list[list[list[int]]], list[int]]:
+    """Batched equivalent of :func:`tokenize_completions_jointly`, encoding all prompts and full pairs in one call."""
+    if len(prompts) != len(completion_groups):
+        raise ValueError(
+            f"prompts ({len(prompts)}) and completion_groups ({len(completion_groups)}) must have the same length"
+        )
+    n_rows = len(prompts)
+    if n_rows == 0:
+        return [], []
+    if n_rows == 1 or not getattr(tokenizer, "is_fast", False):
+        all_comp_ids: list[list[list[int]]] = []
+        overlaps: list[int] = []
+        for prompt, comps in zip(prompts, completion_groups, strict=True):
+            c_ids, ov = tokenize_completions_jointly(
+                prompt, comps, tokenizer, max_completion_length=max_completion_length, eos_token_ids=eos_token_ids
+            )
+            all_comp_ids.append(c_ids)
+            overlaps.append(ov)
+        return all_comp_ids, overlaps
+
+    all_texts: list[str] = list(prompts)
+    for prompt, comps in zip(prompts, completion_groups, strict=True):
+        for text in comps:
+            all_texts.append(prompt + text)
+    encoded_all = tokenizer(all_texts, add_special_tokens=False)["input_ids"]
+
+    all_comp_ids = []
+    overlaps = []
+    cursor = n_rows
+    for idx, comps in enumerate(completion_groups):
+        prompt_ids = encoded_all[idx]
+        count = len(comps)
+        full_ids = encoded_all[cursor : cursor + count]
+        cursor += count
+        split = len(prompt_ids)
+        if any(ids[:split] != prompt_ids for ids in full_ids):
+            split -= 1
+        overlap = len(prompt_ids) - split
+        comp_ids = _close_completions(
+            [ids[split:] for ids in full_ids], tokenizer, eos_token_ids, max_completion_length
+        )
+        all_comp_ids.append(comp_ids)
+        overlaps.append(overlap)
+    return all_comp_ids, overlaps

@@ -9,7 +9,8 @@ import weakref
 from collections.abc import Mapping
 from typing import Any, get_type_hints
 
-from datasets import Features, Sequence, Value
+from datasets import Dataset, Features, Sequence, Value
+from datasets import Image as ImageFeature
 from PIL import Image
 from transformers import PreTrainedTokenizerBase
 
@@ -21,6 +22,7 @@ from halo.data.conversation import (
     fold_system_into_conversation,
     reject_unsupported_media_parts,
 )
+from halo.data.pipeline.map_cache_key import CACHE_KEY_ATTR, stamp_cache_key
 from halo.data.turn_markers import ends_with_terminator
 
 # The per-image patch grid a processor emits beside ``pixel_values``: Qwen's (temporal, height, width), Nemotron's
@@ -263,11 +265,69 @@ def _decode_chat_format_source(key: str, source: str) -> Image.Image:
     return decode_image(source.removeprefix("file://"))
 
 
-def decode_image_part(part: dict[str, Any]) -> Image.Image:
+def _without_image_decode(feature: Any) -> Any | None:
+    """Return a ``decode=False`` equivalent for a default-mode ``Image`` or list of ``Image`` features, else ``None``."""
+    if isinstance(feature, ImageFeature):
+        return ImageFeature(decode=False) if feature.decode and feature.mode is None else None
+    if isinstance(feature, list) and len(feature) == 1:
+        inner = _without_image_decode(feature[0])
+        return [inner] if inner is not None else None
+    inner_feat = getattr(feature, "feature", None)
+    if inner_feat is not None:
+        inner = _without_image_decode(inner_feat)
+        if inner is not None:
+            length = getattr(feature, "length", -1)
+            return type(feature)(inner, length=length) if length != -1 else type(feature)(inner)
+    return None
+
+
+def batch_encode_no_specials(tokenizer: Any, texts: list[str]) -> list[list[int]]:
+    """Batch-tokenize ``texts`` with ``add_special_tokens=False``, falling back per-item for stub/slow tokenizers."""
+    if not texts:
+        return []
+    if isinstance(tokenizer, PreTrainedTokenizerBase) and len(texts) > 1:
+        try:
+            encoded = tokenizer(texts, add_special_tokens=False)["input_ids"]
+            if isinstance(encoded, list) and len(encoded) == len(texts) and isinstance(encoded[0], list):
+                return encoded
+        except Exception:
+            pass
+    return [tokenizer(text, add_special_tokens=False)["input_ids"] for text in texts]
+
+
+def disable_image_decoding(dataset: Any) -> Any:
+    """Return a zero-copy view with default-mode ``Image`` columns set to ``decode=False`` to skip JPEG→PNG round-trips."""
+    if not isinstance(dataset, Dataset) or dataset.features is None:
+        return dataset
+    view = dataset
+    for col, feat in dataset.features.items():
+        new_feat = _without_image_decode(feat)
+        if new_feat is not None:
+            view = view.cast_column(col, new_feat)
+    if view is not dataset:
+        stamp = getattr(dataset, CACHE_KEY_ATTR, None)
+        if stamp:
+            stamp_cache_key(view, stamp)
+    return view
+
+
+def decode_image_part(part: dict[str, Any], *, passthrough_raw_images: bool = False) -> Image.Image | dict[str, Any]:
     """Presence, not truthiness, so an empty payload reaches the decoder and raises. By now the images column has filled
     every placeholder, so a part with no source has no pixels anywhere."""
-    if part.get(IMAGE_PART_PAYLOAD_KEY) is not None:
-        return decode_image(part[IMAGE_PART_PAYLOAD_KEY])
+    payload = part.get(IMAGE_PART_PAYLOAD_KEY)
+    if payload is not None:
+        if passthrough_raw_images and isinstance(payload, dict) and "bytes" in payload and "path" in payload:
+            raw_bytes = payload["bytes"]
+            raw_path = payload["path"]
+            has_valid_bytes = (
+                isinstance(raw_bytes, (bytes, bytearray))
+                and len(raw_bytes) > 0
+                and (raw_path is None or isinstance(raw_path, str))
+            )
+            has_valid_path = raw_bytes is None and isinstance(raw_path, str) and bool(raw_path)
+            if has_valid_bytes or has_valid_path:
+                return {"bytes": raw_bytes, "path": raw_path}
+        return decode_image(payload)
     for key in IMAGE_PART_SOURCE_KEYS:
         if part.get(key) is not None:
             return _decode_chat_format_source(key, part[key])
@@ -333,9 +393,11 @@ def extract_conversation_images(
     conversation: list[dict[str, Any]],
     system_prompt: str | None = None,
     model_supports_system_role: bool = True,
-) -> tuple[list[dict[str, Any]], list[Image.Image]]:
-    """The conversation with each image replaced by a bare placeholder, and the decoded images. Each message keeps every
-    key it carries, those beside its role and content under :data:`MESSAGE_FIELDS_KEY`."""
+    *,
+    passthrough_raw_images: bool = False,
+) -> tuple[list[dict[str, Any]], list[Any]]:
+    """The conversation with each image replaced by a bare placeholder, and the decoded (or raw-passthrough) images.
+    Each message keeps every key it carries, those beside its role and content under :data:`MESSAGE_FIELDS_KEY`."""
     reject_unsupported_media_parts(conversation, "This row")
     # Without a system role the prompt is folded into the first turn, not emitted as one the template drops.
     conversation = fold_system_into_conversation(
@@ -362,7 +424,7 @@ def extract_conversation_images(
             new_content = []
             for item in content:
                 if item.get("type") == IMAGE_PART_TYPE:
-                    images.append(decode_image_part(item))
+                    images.append(decode_image_part(item, passthrough_raw_images=passthrough_raw_images))
                     new_content.append({"type": IMAGE_PART_TYPE})  # processor expects this placeholder
                 else:
                     # Arrow pads a text part with a null image key, which templates test for (Qwen-VL).

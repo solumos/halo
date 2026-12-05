@@ -5,23 +5,41 @@ prompt-completion tokenization."""
 from __future__ import annotations
 
 import io
+import types
 from functools import partial
 
 import numpy as np
 import pytest
-from datasets import Dataset, DatasetDict, Features, Value, concatenate_datasets
+from datasets import Dataset, DatasetDict, Features, Sequence, Value, concatenate_datasets
 from datasets import Image as ImageFeature
 from datasets.features import Json
 from PIL import Image
 from tokenizers import AddedToken, Tokenizer, models
 from transformers import PreTrainedTokenizerFast
 
+from halo.data.collators.self_distill import SelfDistillVLMDataCollator, audit_self_distill_batch
 from halo.data.conversation import reject_image_content, reject_unsupported_media_parts
 from halo.data.pipeline.map_cache_key import rank_stable_dataset_id, stamp_cache_key
+from halo.data.pipeline.preferences import (
+    prepare_vlm_reward_dataset,
+    prepare_vlm_smpo_dataset,
+    render_vlm_preference_row,
+    tokenize_vlm_preference_row,
+)
 from halo.data.pipeline.prompt_completion import tokenize_prompt_completions
-from halo.data.pipeline.vlm_rows import _filter_vlm_over_length, vlm_map_features
+from halo.data.pipeline.vlm_rows import (
+    _filter_vlm_over_length,
+    build_vlm_row_processor,
+    prepare_vlm_dataset,
+    vlm_map_features,
+)
 from halo.data.vlm_detection import _column_passes_media_check_fast, reject_unsupported_media_across_ranks
-from halo.data.vlm_render import _safe_eos_suffixes, render_vlm_training_text
+from halo.data.vlm_render import (
+    _safe_eos_suffixes,
+    decode_image_part,
+    disable_image_decoding,
+    render_vlm_training_text,
+)
 
 
 def _build_fast_tokenizer() -> PreTrainedTokenizerFast:
@@ -339,6 +357,205 @@ def test_prompt_completions_batched_non_joint_matches_per_item(monkeypatch) -> N
                 assert ep == got_p
                 exp_c.extend(ec)
             assert got_c == exp_c
+
+
+def _make_jpeg_bytes(seed: int) -> bytes:
+    rng = np.random.default_rng(seed)
+    arr = rng.integers(0, 256, size=(16, 16, 3), dtype=np.uint8)
+    buf = io.BytesIO()
+    Image.fromarray(arr).save(buf, format="JPEG", quality=85)
+    return buf.getvalue()
+
+
+def test_prepare_vlm_dataset_preserves_raw_jpeg_bytes_and_matches_row_processor(monkeypatch, tmp_path) -> None:
+    """prepare_vlm_dataset skips JPEG->PIL->PNG recompression while returning pixel-identical PIL images."""
+    monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path))
+    tok = _build_fast_tokenizer()
+    proc = _SimpleProcessor(tok)
+    eos_ids = frozenset({tok.eos_token_id})
+    jpegs = [_make_jpeg_bytes(i) for i in range(4)]
+
+    raw_ds = DatasetDict(
+        {
+            "train": Dataset.from_dict(
+                {
+                    "conversation": [
+                        [{"role": "user", "content": f"desc {i}"}, {"role": "assistant", "content": f"ans {i}"}]
+                        for i in range(4)
+                    ],
+                    "images": [[{"bytes": b, "path": None}] for b in jpegs],
+                },
+                features=Features(
+                    {
+                        "conversation": [{"role": Value("string"), "content": Value("string")}],
+                        "images": Sequence(ImageFeature()),
+                    }
+                ),
+            )
+        }
+    )
+    # disable_image_decoding preserves rank-stable _halo_cache_key and skips non-default Image(mode="RGB").
+    stamp_cache_key(raw_ds["train"], "pinned_vlm_key")
+    casted = disable_image_decoding(raw_ds["train"])
+    assert rank_stable_dataset_id(casted) == rank_stable_dataset_id(raw_ds["train"])
+    rgb_ds = Dataset.from_dict(
+        {"image": [{"bytes": jpegs[0], "path": None}]},
+        features=Features({"image": ImageFeature(mode="RGB")}),
+    )
+    assert disable_image_decoding(rgb_ds) is rgb_ds
+    with pytest.raises(ValueError, match="Unsupported image format"):
+        decode_image_part({"type": "image", "image": {"bytes": b"", "path": None}}, passthrough_raw_images=True)
+    with pytest.raises(ValueError, match="Unsupported image format"):
+        decode_image_part({"type": "image", "image": {"bytes": None, "path": ""}}, passthrough_raw_images=True)
+
+    args = types.SimpleNamespace(
+        assistant_message_template="<|im_start|>assistant\n",
+        train_on_completions_only=False,
+        interleaved_thinking=False,
+        reasoning_effort_field=None,
+        tools_field=None,
+        images_field="images",
+        dataset="synthetic",
+        conversation_field="conversation",
+        system_prompt=None,
+        model_supports_system_role=True,
+    )
+
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            ImageFeature,
+            "decode_example",
+            lambda *a, **kw: (_ for _ in ()).throw(AssertionError("prepare_vlm_dataset must not decode JPEG images")),
+        )
+        mapped = prepare_vlm_dataset(raw_ds, args, proc, tok, 256, 1, eos_token_ids=eos_ids)
+
+    raw_view = disable_image_decoding(mapped["train"])
+    for idx, expected_jpeg in enumerate(jpegs):
+        stored = raw_view[idx]["images"][0]["bytes"]
+        assert stored == expected_jpeg, "raw JPEG bytes must be preserved verbatim without PNG re-encoding"
+
+    legacy_fn = build_vlm_row_processor(conversation_field="conversation", images_field="images")
+    for idx in range(len(jpegs)):
+        legacy_row = legacy_fn(raw_ds["train"][idx])
+        got_row = mapped["train"][idx]
+        assert got_row["history"] == legacy_row["history"]
+        assert np.array_equal(np.asarray(got_row["images"][0]), np.asarray(legacy_row["images"][0]))
+
+
+def test_prepare_vlm_smpo_and_reward_preserve_jpeg_and_match_row_reference(monkeypatch, tmp_path) -> None:
+    """VLM SMPO and VLM Reward prep skip JPEG->PNG round-trips and match per-row reference outputs bit-for-bit."""
+    monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path))
+    tok = _build_fast_tokenizer()
+    proc = _SimpleProcessor(tok)
+    eos_ids = frozenset({tok.eos_token_id})
+    jpegs = [_make_jpeg_bytes(10 + i) for i in range(4)]
+
+    raw_pref = Dataset.from_dict(
+        {
+            "prompt": [
+                [{"role": "user", "content": [{"type": "image"}, {"type": "text", "text": f"q {i}"}]}]
+                for i in range(4)
+            ],
+            "chosen": [[{"role": "assistant", "content": f"good answer {i}"}] for i in range(4)],
+            "rejected": [
+                [{"role": "assistant", "content": ("long " * 40) if i == 2 else f"bad answer {i}"}] for i in range(4)
+            ],
+            "images": [[{"bytes": b, "path": None}] for b in jpegs],
+            "margin": [0.5, 1.0, 1.5, 2.0],
+        },
+        features=Features(
+            {
+                "prompt": [{"role": Value("string"), "content": [{"type": Value("string"), "text": Value("string")}]}],
+                "chosen": [{"role": Value("string"), "content": Value("string")}],
+                "rejected": [{"role": Value("string"), "content": Value("string")}],
+                "images": Sequence(ImageFeature()),
+                "margin": Value("float32"),
+            }
+        ),
+    )
+
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            ImageFeature,
+            "decode_example",
+            lambda *a, **kw: (_ for _ in ()).throw(AssertionError("VLM preference prep must not decode JPEG images")),
+        )
+        smpo_ds = prepare_vlm_smpo_dataset(
+            raw_pref, proc, max_completion_length=32, eos_token_ids=eos_ids, num_proc=1, split_name="train"
+        )
+        reward_ds = prepare_vlm_reward_dataset(raw_pref, proc, max_length=120, num_proc=1, split_name="train")
+
+    # Verify zero PNG re-encoding on both outputs.
+    smpo_raw = disable_image_decoding(smpo_ds)
+    for idx, expected_jpeg in enumerate(jpegs):
+        assert smpo_raw[idx]["images"][0]["bytes"] == expected_jpeg
+    reward_raw = disable_image_decoding(reward_ds)
+    assert len(reward_ds) == 3, "row 2 exceeds max_length=120 and must be dropped image-free"
+    for out_idx, orig_idx in enumerate((0, 1, 3)):
+        assert reward_raw[out_idx]["images"][0]["bytes"] == jpegs[orig_idx]
+
+    # Verify exact parity against per-row reference functions.
+    for idx in range(len(raw_pref)):
+        ref_smpo = tokenize_vlm_preference_row(
+            raw_pref[idx],
+            proc,
+            max_prompt_length=None,
+            max_completion_length=32,
+            truncation_mode="keep_end",
+            eos_token_ids=eos_ids,
+        )
+        got_smpo = smpo_ds[idx]
+        assert got_smpo["prompt_text"] == ref_smpo["prompt_text"]
+        assert got_smpo["prompt_overlap"] == ref_smpo["prompt_overlap"]
+        assert got_smpo["chosen_input_ids"] == ref_smpo["chosen_input_ids"]
+        assert got_smpo["rejected_input_ids"] == ref_smpo["rejected_input_ids"]
+        assert np.array_equal(np.asarray(got_smpo["images"][0]), np.asarray(ref_smpo["images"][0]))
+
+    for out_idx, orig_idx in enumerate((0, 1, 3)):
+        ref_rew = render_vlm_preference_row(raw_pref[orig_idx], proc)
+        got_rew = reward_ds[out_idx]
+        assert got_rew["chosen_text"] == ref_rew["chosen_text"]
+        assert got_rew["rejected_text"] == ref_rew["rejected_text"]
+        assert got_rew["margin"] == pytest.approx(raw_pref[orig_idx]["margin"])
+        assert np.array_equal(np.asarray(got_rew["images"][0]), np.asarray(ref_rew["images"][0]))
+
+
+def test_audit_self_distill_vlm_batch_matches_row_alignment_contract() -> None:
+    """audit_self_distill_batch accepts aligned VLM rows and raises on misaligned response tokens."""
+    tok = _build_fast_tokenizer()
+    proc = _SimpleProcessor(tok)
+    collator = SelfDistillVLMDataCollator(
+        processor=proc,
+        tokenizer=tok,
+        max_length=256,
+        response_prompt_template="<|im_start|>assistant\n",
+        train_on_completions_only=True,
+        hint_template="Hint: {answer}",
+        answer_field="answer",
+        solution_field=None,
+        confidence_power=1.0,
+    )
+    ok_history = [
+        {"role": "user", "content": [{"type": "text", "text": "What is 2+2?"}], "fields_json": None},
+        {"role": "assistant", "content": [{"type": "text", "text": "4"}], "fields_json": None},
+    ]
+    batch = {
+        "history": [ok_history, ok_history],
+        "answer": ["4", "four"],
+        "tools_json": [None, None],
+        "reasoning_effort": [None, None],
+    }
+    assert audit_self_distill_batch(batch, collator) == {}
+
+    # A hint containing the response template marker shifts supervised teacher spans and must raise.
+    bad_batch = {
+        "history": [ok_history],
+        "answer": ["<|im_start|>assistant\nspoiler"],
+        "tools_json": [None],
+        "reasoning_effort": [None],
+    }
+    with pytest.raises(ValueError):
+        audit_self_distill_batch(bad_batch, collator)
 
 
 if __name__ == "__main__":

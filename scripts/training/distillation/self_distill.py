@@ -23,7 +23,7 @@ from halo.configs.script_arguments import ModelArguments
 from halo.data.collators.self_distill import (
     SelfDistillTextCollator,
     SelfDistillVLMDataCollator,
-    audit_self_distill_row,
+    audit_self_distill_batch,
     confidence_normalizer,
     encode_self_distill_batch,
     format_field_names,
@@ -172,9 +172,10 @@ def _audit_rows(collator, train_dataset, eval_dataset, num_proc) -> None:
                     audit_ds = dataset.select_columns(text_cols)
             coordinated_map(
                 audit_ds,
-                audit_self_distill_row,
+                audit_self_distill_batch,
                 desc=f"Auditing self-distill {split} rows",
                 num_proc=num_proc,
+                batched=True,
                 remove_columns=audit_ds.column_names,
                 fn_kwargs={"collator": collator},
                 cache_key_extras=collator.cache_signature(),
