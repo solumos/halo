@@ -18,7 +18,7 @@ _TRITON_INDEX_DTYPES = (torch.int16, torch.int32, torch.int64)
 _TRITON_MASK_DTYPES = (torch.bool, torch.uint8, torch.int8, torch.int16, torch.int32, torch.int64)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["n_elements"])
 def _privatized_histogram_kernel(
     idx_ptr,
     out_ptr,
@@ -39,7 +39,7 @@ def _privatized_histogram_kernel(
     tl.atomic_add(out_ptr + bins, counts.to(OUT_DTYPE), mask=bins < size)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["n_elements"])
 def _scatter_histogram_kernel(
     idx_ptr,
     weights_ptr,
@@ -61,7 +61,7 @@ def _scatter_histogram_kernel(
     tl.atomic_add(out_ptr + idx, vals, mask=mask)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["n_elements", "num_tokens"])
 def _privatized_repeated_masked_histogram_kernel(
     idx_ptr,
     mask_ptr,
@@ -86,7 +86,7 @@ def _privatized_repeated_masked_histogram_kernel(
     tl.atomic_add(out_ptr + bins, counts.to(OUT_DTYPE), mask=bins < size)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["n_elements", "num_tokens"])
 def _scatter_repeated_masked_histogram_kernel(
     idx_ptr,
     mask_ptr,
@@ -171,10 +171,6 @@ def _triton_masked_histogram_into(
                 flat.dtype,
                 mask_flat.dtype,
                 out.dtype,
-                (n_elements & 15) == 0,
-                n_elements == 1,
-                (num_tokens & 15) == 0,
-                num_tokens == 1,
                 top_k,
                 size,
                 num_bins,
@@ -214,16 +210,7 @@ def _triton_histogram_into(
         launch_triton_kernel(
             _privatized_histogram_kernel,
             grid,
-            (
-                _privatized_histogram_kernel,
-                dev_idx,
-                flat.dtype,
-                out.dtype,
-                (n_elements & 15) == 0,
-                n_elements == 1,
-                size,
-                num_bins,
-            ),
+            (_privatized_histogram_kernel, dev_idx, flat.dtype, out.dtype, size, num_bins),
             dev_idx,
             (flat.data_ptr() | out.data_ptr()) & 15,
             (flat, out, n_elements, size),
