@@ -162,7 +162,13 @@ def test_jinja_subprocess_pref_render_matches_in_process_and_surfaces_value_erro
     # Error propagation: an image content part in a later worker slice must still raise ValueError (chat AND pref).
     bad_rows = [[{"role": "user", "content": [{"type": "text", "text": f"ok {i}"}]}] for i in range(64)]
     bad_rows[-1] = [{"role": "user", "content": [{"type": "image", "image": "img.png"}]}]
-    bad_ds = Dataset.from_dict({"messages": [[*msgs, {"role": "assistant", "content": "reply"}] for msgs in bad_rows]})
+    bad_ds = Dataset.from_dict(
+        {
+            "messages": [
+                [*msgs, {"role": "assistant", "content": [{"type": "text", "text": "reply"}]}] for msgs in bad_rows
+            ]
+        }
+    )
     bad_pref_ds = Dataset.from_dict(
         {
             "prompt": [[{"role": "user", "content": f"Q {i}"}] for i in range(64)],
