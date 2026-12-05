@@ -37,6 +37,7 @@ _SCALE_BLOCK = 4096
 _SCALE_MAX_CTAS = 4096
 _COMPACT_BLOCK = 1024
 _COMPACT_RING_SLOTS = 4
+_LOG2E = tl.constexpr(1.4426950408889634)
 
 _compact_streams: dict[int, torch.cuda.Stream] = {}
 _compact_host_rings: dict[int, tuple[list[torch.Tensor], int]] = {}
@@ -209,8 +210,9 @@ def _chunk_ce_fwd_bwd_kernel(
 
     m_i = -float("inf")
     d_i = 0.0
-    best_val = -float("inf")
-    best_idx = 0
+    if RETURN_ACC:
+        # A NaN target logit fails every comparison below; mark it beaten so accuracy stays 0.
+        y_beaten = tl.where(target_logit != target_logit, 1, 0).to(tl.int32)
 
     for col_start in range(0, vocab_size, BLOCK_V):
         cols = col_start + tl.arange(0, BLOCK_V)
@@ -228,22 +230,27 @@ def _chunk_ce_fwd_bwd_kernel(
                 x = softcap * tanh(x * inv_softcap)
                 x = tl.where(mask, x, -float("inf"))
         block_max = tl.max(x, axis=0)
+        if RETURN_ACC:
+            if (block_max > target_logit) | ((block_max == target_logit) & (col_start + BLOCK_V <= target)):
+                y_beaten = tl.full((), 1, dtype=tl.int32)
+            elif (block_max == target_logit) & (col_start < target):
+                tie_left = tl.max(tl.where(cols < target, x, -float("inf")), axis=0)
+                y_beaten = tl.where(tie_left >= target_logit, 1, y_beaten)
         new_max = tl.maximum(m_i, block_max)
+        m2_new = new_max * _LOG2E
         # Avoid 0.0 * NaN when m_i == new_max == -inf on an empty tail.
-        d_i = tl.where(d_i == 0.0, 0.0, d_i * tl.exp(m_i - new_max)) + tl.sum(tl.exp(x - new_max), axis=0)
+        d_i = tl.where(d_i == 0.0, 0.0, d_i * tl.exp2((m_i - new_max) * _LOG2E)) + tl.sum(
+            tl.exp2(tl.fma(x, _LOG2E, -m2_new)), axis=0
+        )
         m_i = new_max
-        if RETURN_ACC:  # noqa: SIM102
-            # CTA-uniform guard skips ~87.5% of 16-warp argmax reductions with identical strict-greater tie breaking.
-            if block_max > best_val:
-                best_val = block_max
-                best_idx = col_start + tl.argmax(x, axis=0)
 
     lse = m_i + tl.log(d_i)
     tl.store(loss_ptr + row, lse - target_logit)
     if RETURN_ACC:
-        tl.store(correct_ptr + row, (best_idx == target).to(tl.int32))
+        tl.store(correct_ptr + row, (y_beaten == 0).to(tl.int32))
 
     grad_scale = tl.load(grad_scale_ptr).to(tl.float32) if APPLY_GRAD_SCALE else 1.0
+    lse2 = lse * _LOG2E
     for col_start in range(0, vocab_size, BLOCK_V):
         cols = col_start + tl.arange(0, BLOCK_V)
         if EVEN_V:
@@ -256,12 +263,12 @@ def _chunk_ce_fwd_bwd_kernel(
         has_target = (target >= col_start) & (target < col_start + BLOCK_V)
         if HAS_SOFTCAP:
             t = tanh(x_raw * inv_softcap)
-            prob = tl.exp(softcap * t - lse)
+            prob = tl.exp2(tl.fma(softcap * t, _LOG2E, -lse2))
             if has_target:
                 prob = prob - tl.where(cols == target, 1.0, 0.0)
             grad = prob * (1.0 - t * t)
         else:
-            grad = tl.exp(x_raw - lse)
+            grad = tl.exp2(tl.fma(x_raw, _LOG2E, -lse2))
             if has_target:
                 grad = grad - tl.where(cols == target, 1.0, 0.0)
         if APPLY_GRAD_SCALE:
