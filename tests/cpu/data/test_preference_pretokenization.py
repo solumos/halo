@@ -337,7 +337,10 @@ def _legacy_trl_reward_rows(dataset: Dataset, tokenizer, *, max_length: int | No
         chat_template_path=None,
     )
     out = RewardTrainer._prepare_dataset(stub, dataset, tokenizer, stub.args, "train")
-    return list(out)
+    keep = ["chosen_ids", "rejected_ids"]
+    if "margin" in out.column_names:
+        keep.append("margin")
+    return list(out.select_columns(keep))
 
 
 def test_text_reward_pretokenization_conversational_parity_with_trl():
@@ -485,27 +488,33 @@ def test_text_reward_pretokenization_edge_cases():
 
 def test_text_reward_cow_fork_and_subprocess_paths_execute_and_match_trl(tmp_path):
     # Clean single-threaded subprocess proves the COW-fork branch executes (not silently bypassed by thread count > 1).
-    script = (
-        "import os; os.environ['TOKENIZERS_PARALLELISM'] = 'false'; "
-        "from datasets import Dataset; "
-        "from halo.data.pipeline import preferences as p; "
-        "from tests.common.models import QWEN3_0_6B; "
-        "from tests.common.tokenizers import load_cached_tokenizer; "
-        "tok = load_cached_tokenizer(QWEN3_0_6B); "
-        "ds = Dataset.from_dict({"
-        "'prompt': [[{'role': 'user', 'content': f'Q{i}'}] for i in range(600)], "
-        "'chosen': [[{'role': 'assistant', 'content': f'Good {i}'}] for i in range(600)], "
-        "'rejected': [[{'role': 'assistant', 'content': f'Bad {i}'}] for i in range(600)]"
-        "}); "
-        "orig = p._can_fork_pref_render; called = []; "
-        "def spy(*a, **kw): r = orig(*a, **kw); called.append(r); return r\n"
-        "p._can_fork_pref_render = spy; "
-        "out = p.prepare_text_reward_dataset(ds, tok, max_length=128, num_proc=2, split_name='train'); "
-        "assert called and called[0] is True, f'COW-fork was not taken: {called}'; "
-        "assert len(out) == 600 and out[0]['chosen_ids'] == tok.apply_chat_template("
-        "ds[0]['prompt'] + ds[0]['chosen'], tokenize=True, return_dict=True)['input_ids']; "
-        "assert out[599]['rejected_ids'] == tok.apply_chat_template("
-        "ds[599]['prompt'] + ds[599]['rejected'], tokenize=True, return_dict=True)['input_ids']"
+    script = "\n".join(
+        [
+            "import os",
+            "os.environ['TOKENIZERS_PARALLELISM'] = 'false'",
+            "from datasets import Dataset",
+            "from halo.data.pipeline import preferences as p",
+            "from tests.common.models import QWEN3_0_6B",
+            "from tests.common.tokenizers import load_cached_tokenizer",
+            "tok = load_cached_tokenizer(QWEN3_0_6B)",
+            "ds = Dataset.from_dict({",
+            "    'prompt': [[{'role': 'user', 'content': f'Q{i}'}] for i in range(600)],",
+            "    'chosen': [[{'role': 'assistant', 'content': f'Good {i}'}] for i in range(600)],",
+            "    'rejected': [[{'role': 'assistant', 'content': f'Bad {i}'}] for i in range(600)],",
+            "})",
+            "orig = p._can_fork_pref_render",
+            "called = []",
+            "def spy(*a, **kw):",
+            "    r = orig(*a, **kw)",
+            "    called.append(r)",
+            "    return r",
+            "p._can_fork_pref_render = spy",
+            "out = p.prepare_text_reward_dataset(ds, tok, max_length=128, num_proc=2, split_name='train')",
+            "assert called and called[0] is True, f'COW-fork was not taken: {called}'",
+            "assert len(out) == 600",
+            "assert out[0]['chosen_ids'] == tok.apply_chat_template(ds[0]['prompt'] + ds[0]['chosen'], tokenize=True, return_dict=True)['input_ids']",
+            "assert out[599]['rejected_ids'] == tok.apply_chat_template(ds[599]['prompt'] + ds[599]['rejected'], tokenize=True, return_dict=True)['input_ids']",
+        ]
     )
     env = {**os.environ, "HF_DATASETS_CACHE": str(tmp_path / "fork_cache"), "TOKENIZERS_PARALLELISM": "false"}
     res = subprocess.run([sys.executable, "-c", script], env=env, capture_output=True, text=True, check=False)

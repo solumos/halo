@@ -12,7 +12,12 @@ from safetensors import safe_open
 
 from halo.checkpoint.atomic import save_safetensors_file
 from halo.checkpoint.format import ADAPTER_SAFETENSORS_FILE, DEFAULT_MAX_SHARD_SIZE, SAFETENSORS_METADATA
-from halo.checkpoint.reading import header_numel, iter_checkpoint_shard_entries, reject_partial_checkpoint
+from halo.checkpoint.reading import (
+    advise_willneed,
+    header_numel,
+    iter_checkpoint_shard_entries,
+    reject_partial_checkpoint,
+)
 from halo.checkpoint.sidecars import apply_training_sidecars, copy_training_sidecars
 from halo.checkpoint.tools.adapter_merge import (
     adapter_base_trust,
@@ -23,17 +28,24 @@ from halo.checkpoint.tools.adapter_merge import (
 from halo.checkpoint.tools.offline_export import (
     ADAPTER_TASKS,
     TASK_MODEL_CLASSES,
+    build_streaming_checkpoint_plan,
     carried_mtp_tail,
     cast_norms_to_fp32,
     copy_checkpoint_aux_files,
+    finalize_streaming_checkpoint,
     load_task_model,
+    normalize_shard_size_str,
     preflight_model_load_resources,
+    preflight_resource_warning,
     reject_in_place_conversion,
     resolve_adapter_base_revision,
+    resolve_streaming_target_dtypes,
     save_full_checkpoint,
 )
+from halo.checkpoint.writing import StreamingShardWriter
 from halo.model_loading.finalization import finalize_loaded_model
 from halo.model_loading.tokenizer_setup import load_processing_class, resolve_tokenizer
+from halo.models.moe.balancing import is_balancing_state_key
 
 logger = logging.getLogger(__name__)
 
@@ -76,14 +88,15 @@ def _load_adapter_model(adapter_dir, task, load_kwargs) -> PeftModel:
             **load_kwargs,
         )
 
+    trust_remote_code = load_kwargs.get("trust_remote_code", False)
     base = load_base_for_adapter(
         adapter_dir,
         peft_config.base_model_name_or_path,
         load_base_model,
         excuse_task_head=bool(getattr(peft_config, "modules_to_save", None)),
         log=logger.info,
+        trust_remote_code=trust_remote_code,
     )
-    trust_remote_code = load_kwargs.get("trust_remote_code", False)
     return apply_adapter(
         adapter_dir,
         base.model,
@@ -105,6 +118,9 @@ def load_model(model_path, task, is_peft=False, **load_kwargs):
     if not is_peft:
         return _load_verified(model_path, task, excuse_task_head=False, **load_kwargs)
     return _load_adapter_model(model_path, task, load_kwargs)
+
+
+_DEFAULT_LOAD_MODEL = load_model
 
 
 def _stored_bf16_share_passes(headers: Iterable, model_path: str) -> bool:
@@ -227,6 +243,62 @@ def _convert_adapter_to_bf16(adapter_dir, output_path) -> None:
     save_safetensors_file(tensors, os.path.join(output_path, ADAPTER_SAFETENSORS_FILE), metadata=SAFETENSORS_METADATA)
 
 
+def _try_convert_checkpoint_to_bf16_streaming(
+    model_path: str,
+    output_path: str,
+    task: str,
+    *,
+    processing_class,
+    device_map,
+    max_shard_size: str,
+    trust_remote_code: bool,
+) -> bool:
+    """Stream local safetensors shards directly to bf16 (norms in fp32) without materializing the full model in RAM."""
+    shard_size_str = normalize_shard_size_str(max_shard_size)
+    if device_map is not None or shard_size_str is None or load_model is not _DEFAULT_LOAD_MODEL:
+        return False
+    plan = build_streaming_checkpoint_plan(
+        model_path, task=task, target_dtype=torch.bfloat16, trust_remote_code=trust_remote_code
+    )
+    if plan is None:
+        return False
+
+    cast_norms_to_fp32(plan.shell)
+    target_dtypes = resolve_streaming_target_dtypes(plan.shell)
+
+    os.makedirs(output_path, exist_ok=True)
+    with StreamingShardWriter(output_path, shard_size_str, enabled=True) as writer:
+        preflight_resource_warning(
+            "convert_to_bf16",
+            output_path,
+            disk_bytes=plan.source_bytes,
+            ram_bytes=min(plan.source_bytes, writer.max_resident_bytes),
+        )
+        copy_checkpoint_aux_files(model_path, output_path, include_resume_sidecars=True)
+        logger.info(f"Streaming BF16 conversion across {len(plan.shards)} shard(s) to {output_path}...")
+        for idx, (shard, keys) in enumerate(plan.shard_keys):
+            if idx + 1 < len(plan.shard_keys):
+                advise_willneed(plan.shard_keys[idx + 1][0])
+            with safe_open(shard, framework="pt", device="cpu") as reader:
+                for key in keys:
+                    tensor = reader.get_tensor(key)
+                    if tensor.is_floating_point() and not is_balancing_state_key(key):
+                        want_dtype = target_dtypes[key]
+                        if tensor.dtype != want_dtype:
+                            tensor = tensor.to(want_dtype)
+                    writer.add(key, tensor)
+        writer.close_as_hf_checkpoint()
+
+    finalize_streaming_checkpoint(
+        plan.shell,
+        output_path,
+        target_dtype=torch.bfloat16,
+        processing_class=processing_class,
+        source_dir=model_path,
+    )
+    return True
+
+
 def _convert_checkpoint_to_bf16(
     model_path, output_path, task, load_kwargs, *, device_map, max_shard_size, trust_remote_code
 ) -> None:
@@ -236,6 +308,17 @@ def _convert_checkpoint_to_bf16(
     reject_partial_checkpoint(model_path)
     reject_in_place_conversion(model_path, output_path)
     processing_class = load_processing_class(model_path, trust_remote_code=trust_remote_code)
+
+    if _try_convert_checkpoint_to_bf16_streaming(
+        model_path,
+        output_path,
+        task,
+        processing_class=processing_class,
+        device_map=device_map,
+        max_shard_size=max_shard_size,
+        trust_remote_code=trust_remote_code,
+    ):
+        return
 
     # from_pretrained lands the whole checkpoint in host RAM unless --device_map routes it; output is source-sized.
     preflight_model_load_resources(model_path, output_path, tool="convert_to_bf16", device_map=device_map)

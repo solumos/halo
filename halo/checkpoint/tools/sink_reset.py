@@ -1,6 +1,7 @@
 """Reset a checkpoint's attention sinks to their dtype minimum, rewriting only the shards holding one, each staged and
 verified before it replaces its target; a checkpoint with no sinks is copied through."""
 
+import concurrent.futures
 import functools
 import logging
 import os
@@ -28,10 +29,12 @@ from halo.checkpoint.tools.offline_export import (
     resolve_checkpoint_source,
 )
 from halo.checkpoint.writing import sweep_after_full_save
+from halo.hardware import available_host_ram_bytes
 from halo.models.attention.gpt_oss_sinks import is_sink_key, neutralized_sink_value
 from halo.models.moe.family_specs import GPT_OSS, find_moe_family_spec
 
 logger = logging.getLogger(__name__)
+_MAX_STAGE_WORKERS = 4
 
 
 def _assert_sinks_at_min(tensors: dict[str, torch.Tensor], sink_keys: list[str], where: str) -> None:
@@ -126,13 +129,62 @@ def _stage_reset_shard(shard: str, keys: list[str], output_dir: Path) -> Path:
     return staged
 
 
-def _publish_reset_shards(sink_keys: dict[str, list[str]], output_dir: Path) -> None:
+def _resolve_stage_workers(sink_keys: dict[str, list[str]]) -> int:
+    """Bound concurrent sink-shard staging by host RAM so 5 GB shards never OOM smaller CPU hosts."""
+    count = len(sink_keys)
+    if count <= 1:
+        return 1
+    max_shard = max((os.path.getsize(shard) for shard in sink_keys), default=0)
+    avail = available_host_ram_bytes()
+    if avail is not None and max_shard > 0:
+        # Leave half of available host RAM as headroom; each worker holds ~2x shard size transiently.
+        ram_cap = max(1, int(avail // (4 * max_shard)))
+        return min(_MAX_STAGE_WORKERS, count, ram_cap)
+    return min(_MAX_STAGE_WORKERS, count)
+
+
+def _publish_reset_shards(sink_keys: dict[str, list[str]], output_dir: Path, *, workers: int | None = None) -> None:
     """Stage and verify every sink shard, then rename each over its name, only once every stage verified."""
     staged: dict[str, Path] = {}
+    items = list(sink_keys.items())
+    max_workers = _resolve_stage_workers(sink_keys) if workers is None else max(1, min(workers, len(items)))
+    futures: dict[concurrent.futures.Future[Path], str] = {}
     try:
-        for shard, keys in sink_keys.items():
-            staged[os.path.basename(shard)] = _stage_reset_shard(shard, keys, output_dir)
+        if max_workers <= 1:
+            for shard, keys in items:
+                staged[os.path.basename(shard)] = _stage_reset_shard(shard, keys, output_dir)
+        else:
+            with concurrent.futures.ThreadPoolExecutor(
+                max_workers=max_workers, thread_name_prefix="halo-sink-stage"
+            ) as pool:
+                futures = {
+                    pool.submit(_stage_reset_shard, shard, keys, output_dir): os.path.basename(shard)
+                    for shard, keys in items
+                }
+                first_error: BaseException | None = None
+                try:
+                    for future in concurrent.futures.as_completed(futures):
+                        name = futures[future]
+                        try:
+                            staged[name] = future.result()
+                        except BaseException as exc:
+                            if first_error is None:
+                                first_error = exc
+                                for pending in futures:
+                                    pending.cancel()
+                except BaseException:
+                    for pending in futures:
+                        pending.cancel()
+                    raise
+                if first_error is not None:
+                    raise first_error
+            # Preserve deterministic publish order matching ``sink_keys``.
+            staged = {os.path.basename(shard): staged[os.path.basename(shard)] for shard, _ in items}
     except BaseException:
+        # Harvest any already-running worker that finished during pool shutdown so no staged file leaks.
+        for future, name in futures.items():
+            if name not in staged and future.done() and not future.cancelled() and future.exception() is None:
+                staged[name] = future.result()
         for path in staged.values():
             path.unlink(missing_ok=True)
         raise
@@ -216,18 +268,20 @@ def reset_sinks(
         logger.info("Dry run — no changes written.")
         return count
 
-    # One sink-holding shard is resident at a time; a new output gains every shard (linked where the
-    # filesystem allows), an in-place one only the staged copies of the rewritten shards.
-    rewritten = [os.path.getsize(shard) for shard in sink_keys]
+    # Up to ``stage_workers`` sink-holding shards are resident at once; a new output gains every shard (linked where
+    # the filesystem allows), an in-place one only the staged copies of the rewritten shards.
+    stage_workers = _resolve_stage_workers(sink_keys)
+    rewritten = sorted((os.path.getsize(shard) for shard in sink_keys), reverse=True)
+    concurrent_bytes = sum(rewritten[:stage_workers])
     preflight_resource_warning(
         "reset_sinks",
         str(output_path),
         disk_bytes=sum(rewritten) if output_path == source else sum(os.path.getsize(s) for s in shards),
-        ram_bytes=2 * max(rewritten),
+        ram_bytes=2 * concurrent_bytes,
     )
 
     if output_path == source:
-        _publish_reset_shards(sink_keys, output_path)
+        _publish_reset_shards(sink_keys, output_path, workers=stage_workers)
         tag_exported_model_card(str(output_path), source_dir=str(source))
     else:
         os.makedirs(output_path, exist_ok=True)
@@ -238,7 +292,7 @@ def reset_sinks(
         if (source / SAFETENSORS_INDEX_FILE).is_file():
             # A fresh mtime: the sweep below breaks an index-versus-single-file tie by it.
             shutil.copyfile(source / SAFETENSORS_INDEX_FILE, output_path / SAFETENSORS_INDEX_FILE)
-        _publish_reset_shards(sink_keys, output_path)
+        _publish_reset_shards(sink_keys, output_path, workers=stage_workers)
         # The reset defines the directory: drop weight files it did not produce (an earlier run's shards or file).
         sweep_after_full_save(str(output_path))
 
