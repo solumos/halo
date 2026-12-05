@@ -874,10 +874,10 @@ def test_adamw_bf16_settle_step_skipped_clears_caches():
     p.grad = torch.ones_like(p)
     opt = AdamWBF16([{"params": [p], "param_names": ["w"]}], lr=1e-2)
     opt.step()
-    opt._param_cache[id(p)] = object()
-    opt._step_plan = object()
     opt.skip_next_step_if(torch.tensor(True))
     opt.step()
+    opt._param_cache[id(p)] = object()
+    opt._step_plan = object()
     opt.settle_step(True)
     assert opt.state[p]["step"] == 1
     assert opt._step_plan is None

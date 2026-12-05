@@ -8,8 +8,11 @@ import logging
 import math
 import os
 import re
+import threading
+from collections import OrderedDict
 from collections.abc import Callable
-from typing import NamedTuple
+from concurrent.futures import ThreadPoolExecutor
+from typing import Any, NamedTuple
 
 import torch
 from safetensors import safe_open
@@ -33,6 +36,8 @@ from halo.models.mtp.spec import tail_load_patterns
 logger = logging.getLogger(__name__)
 
 _SLERP_DOT_THRESHOLD = 0.9995  # above this the vectors are ~colinear → lerp (slerp is unstable)
+_MAX_OPEN_SHARDS = 16
+_TASK_ARITHMETIC_OVERFLOW_GUARD = 1e37
 
 # Outside these ranges the ops merge something else without raising: a density outside (0, 1] keeps every delta, a t
 # outside [0, 1] extrapolates past both models, and a non-finite value writes non-finite weights.
@@ -58,35 +63,58 @@ def _parse_model_spec(spec: str) -> tuple[str, float | None]:
 
 
 class _TensorReader:
-    """Lazy per-key tensor reader over a checkpoint's safetensors, caching open file handles."""
+    """Lazy per-key tensor reader over a checkpoint's safetensors, caching header metadata and a bounded LRU of handles."""
 
     def __init__(self, model_dir: str):
         self.model_dir = model_dir
-        # Keys come from the shards themselves, so a checkpoint whose index drifted still merges the tensors there.
-        self.weight_map = {key: shard for shard, _reader, key in iter_checkpoint_shard_entries(model_dir)}
-        self._handles: dict[str, object] = {}
+        self.weight_map: dict[str, str] = {}
+        self._shapes: dict[str, tuple[int, ...]] = {}
+        self._numels: dict[str, int] = {}
+        self._nbytes: dict[str, int] = {}
+        # Keys and metadata come from the shards themselves in one pass so later checks need no extra shard opens.
+        for shard, reader, key in iter_checkpoint_shard_entries(model_dir):
+            self.weight_map[key] = shard
+            header = reader.get_slice(key)
+            self._shapes[key] = tuple(header.get_shape())
+            self._numels[key] = header_numel(header)
+            self._nbytes[key] = header_nbytes(header)
+        self._handles: OrderedDict[str, Any] = OrderedDict()
+        self._lock = threading.Lock()
 
     def keys(self) -> set[str]:
         return set(self.weight_map)
 
     def get(self, key: str) -> torch.Tensor:
-        return self._handle(key).get_tensor(key)
+        with self._lock:
+            return self._handle_locked(key).get_tensor(key)
 
     def nbytes(self, key: str) -> int:
-        return header_nbytes(self._handle(key).get_slice(key))
+        return self._nbytes[key]
 
     def numel(self, key: str) -> int:
-        return header_numel(self._handle(key).get_slice(key))
+        return self._numels[key]
 
     def shape(self, key: str) -> tuple[int, ...]:
-        return tuple(self._handle(key).get_slice(key).get_shape())
+        return self._shapes[key]
 
-    def _handle(self, key: str):
+    def close(self) -> None:
+        with self._lock:
+            while self._handles:
+                _path, handle = self._handles.popitem(last=False)
+                handle.__exit__(None, None, None)
+
+    def _handle_locked(self, key: str):
         path = self.weight_map[key]
         handle = self._handles.get(path)
-        if handle is None:
-            handle = safe_open(path, framework="pt", device="cpu")
-            self._handles[path] = handle
+        if handle is not None:
+            self._handles.move_to_end(path)
+            return handle
+        if len(self._handles) >= _MAX_OPEN_SHARDS:
+            _evicted_path, evicted = self._handles.popitem(last=False)
+            evicted.__exit__(None, None, None)
+        handle = safe_open(path, framework="pt", device="cpu")
+        handle.__enter__()
+        self._handles[path] = handle
         return handle
 
 
@@ -173,10 +201,9 @@ def _merge_slerp(t0: torch.Tensor, t1: torch.Tensor, t: float) -> torch.Tensor:
     v1 = t1.to(torch.float32, copy=True).flatten()
     if v0.numel() == 0:
         return v0.reshape(t0.shape)
-    scale = torch.maximum(
-        torch.linalg.vector_norm(v0, ord=float("inf")),
-        torch.linalg.vector_norm(v1, ord=float("inf")),
-    )
+    lo0, hi0 = torch.aminmax(v0)
+    lo1, hi1 = torch.aminmax(v1)
+    scale = torch.maximum(torch.maximum(hi0.abs(), lo0.abs()), torch.maximum(hi1.abs(), lo1.abs()))
     if scale == 0:
         return v0.lerp_(v1, t).reshape(t0.shape)
     v0.div_(scale)
@@ -199,10 +226,27 @@ def _merge_slerp(t0: torch.Tensor, t1: torch.Tensor, t: float) -> torch.Tensor:
 
 
 def _merge_task_arithmetic(base: torch.Tensor, tensors: list[torch.Tensor], weights: list[float]) -> torch.Tensor:
-    base_f = base.float()
-    out = base_f.clone()
+    base_coeff = 1.0 - sum(weights)
+    amp = abs(base_coeff) + sum(abs(w) for w in weights)
+    out = base.to(torch.float32, copy=True)
+    if amp > 1.0 and out.numel() > 0:
+        lo, hi = torch.aminmax(out)
+        if (
+            not (torch.isfinite(lo) and torch.isfinite(hi))
+            or float(torch.maximum(hi.abs(), lo.abs())) * amp > _TASK_ARITHMETIC_OVERFLOW_GUARD
+        ):
+            # Extreme finite magnitudes (e.g. neutralized sinks) could overflow scaled sums; fall back to deltas.
+            base_f = out
+            res = base_f.clone()
+            for t, w in zip(tensors, weights, strict=True):
+                res.add_(t.to(torch.float32, copy=True).sub_(base_f), alpha=w)
+            return res
+    if base_coeff == 0.0:
+        out.zero_()
+    elif base_coeff != 1.0:
+        out.mul_(base_coeff)
     for t, w in zip(tensors, weights, strict=True):
-        out.add_(t.to(torch.float32, copy=True).sub_(base_f), alpha=w)
+        out.add_(t.float(), alpha=w)
     return out
 
 
@@ -273,12 +317,12 @@ class _MergeMethod(NamedTuple):
 MERGE_METHODS: dict[str, _MergeMethod] = {
     "linear": _MergeMethod(_merge_linear, ("tensors", "weights"), {}, lambda n_models: 2),
     "slerp": _MergeMethod(_merge_slerp, ("t0", "t1"), {"t": 0.5}, lambda n_models: 2),
-    "task_arithmetic": _MergeMethod(_merge_task_arithmetic, ("base", "tensors", "weights"), {}, lambda n_models: 3),
+    "task_arithmetic": _MergeMethod(_merge_task_arithmetic, ("base", "tensors", "weights"), {}, lambda n_models: 2),
     "ties": _MergeMethod(
         _merge_ties,
         ("base", "tensors", "weights"),
         {"density": 0.6, "lambda": 1.0},
-        lambda n_models: n_models + 3.25,
+        lambda n_models: n_models + 5,
     ),
 }
 # Effective values for consumed knobs the caller left unset (None = unset, so explicitness shows).
@@ -359,6 +403,11 @@ def _validated_request(
     return paths, weights, knob_values
 
 
+def _read_tensor_into(slots: list[torch.Tensor | None], idx: int, reader: _TensorReader, key: str) -> None:
+    """Write ``reader.get(key)`` into ``slots[idx]`` so futures never hold tensor references past clear()."""
+    slots[idx] = reader.get(key)
+
+
 def _stream_merged_tensors(
     ref_keys: list[str],
     readers: list[_TensorReader],
@@ -373,34 +422,51 @@ def _stream_merged_tensors(
     """Merge ``ref_keys`` one at a time through ``method``'s op, so only one key's copies are resident."""
     spec = MERGE_METHODS[method]
     op_knobs = {knob_dest(knob): knob_values[knob] for knob in spec.knobs}
-    for i, key in enumerate(ref_keys):
-        tensors = [r.get(key) for r in readers]
+    n_workers = min(len(readers), 4)
+    pool = ThreadPoolExecutor(max_workers=n_workers) if n_workers >= 2 and len(ref_keys) >= 4 else None
+    try:
+        for i, key in enumerate(ref_keys):
+            if pool is not None:
+                slots: list[torch.Tensor | None] = [None] * len(readers)
+                futs = [pool.submit(_read_tensor_into, slots, idx, r, key) for idx, r in enumerate(readers)]
+                try:
+                    for fut in futs:
+                        fut.result()
+                    tensors = [t for t in slots if t is not None]
+                finally:
+                    slots.clear()
+                    del futs
+            else:
+                tensors = [r.get(key) for r in readers]
 
-        # Integer/bool entries are structure (DeepSeek-V4's int64 tid2eid, expert-count buffers), and averaging them
-        # into bf16 would corrupt the model, so they pass through when they agree.
-        if not tensors[0].is_floating_point():
-            if any(not torch.equal(t, tensors[0]) for t in tensors[1:]):
-                raise ValueError(
-                    f"{key!r} is a non-floating-point tensor ({tensors[0].dtype}) that differs "
-                    f"between the models — it encodes structure (e.g. a routing table), and there is "
-                    f"no meaningful average. Merge models that share it."
-                )
-            writer.add(key, tensors[0])
-            # Left bound, the other models' copies would sit beside the next key's reads.
-            del tensors
-            continue
+            # Integer/bool entries are structure (DeepSeek-V4's int64 tid2eid, expert-count buffers), and averaging them
+            # into bf16 would corrupt the model, so they pass through when they agree.
+            if not tensors[0].is_floating_point():
+                if any(not torch.equal(t, tensors[0]) for t in tensors[1:]):
+                    raise ValueError(
+                        f"{key!r} is a non-floating-point tensor ({tensors[0].dtype}) that differs "
+                        f"between the models — it encodes structure (e.g. a routing table), and there is "
+                        f"no meaningful average. Merge models that share it."
+                    )
+                writer.add(key, tensors[0])
+                # Left bound, the other models' copies would sit beside the next key's reads.
+                del tensors
+                continue
 
-        per_key = {"tensors": tensors, "t0": tensors[0], "t1": tensors[-1], "weights": weights}
-        if base_reader is not None:
-            per_key["base"] = base_reader.get(key)
-        out = spec.op(**{name: per_key[name] for name in spec.tensor_args}, **op_knobs)
+            per_key = {"tensors": tensors, "t0": tensors[0], "t1": tensors[-1], "weights": weights}
+            if base_reader is not None:
+                per_key["base"] = base_reader.get(key)
+            out = spec.op(**{name: per_key[name] for name in spec.tensor_args}, **op_knobs)
 
-        # Balancing tensors keep their trained dtype; casting the fp32 biases to --dtype quantizes the routing.
-        writer.add(key, out.to(tensors[0].dtype if is_balancing_state_key(key) else out_dtype))
-        # per_key holds the inputs too: left bound, they would sit beside the next key's reads.
-        del out, tensors, per_key
-        if verbose and (i + 1) % 100 == 0:
-            logger.info(f"  merged {i + 1}/{len(ref_keys)} tensors")
+            # Balancing tensors keep their trained dtype; casting the fp32 biases to --dtype quantizes the routing.
+            writer.add(key, out.to(tensors[0].dtype if is_balancing_state_key(key) else out_dtype))
+            # per_key holds the inputs too: left bound, they would sit beside the next key's reads.
+            del out, tensors, per_key
+            if verbose and (i + 1) % 100 == 0:
+                logger.info(f"  merged {i + 1}/{len(ref_keys)} tensors")
+    finally:
+        if pool is not None:
+            pool.shutdown(wait=True)
 
 
 def _copy_aux_files(
@@ -465,43 +531,47 @@ def merge_models(
     base_reader = _TensorReader(base_model) if base_model else None
     contributors = [*readers, *([base_reader] if base_reader is not None else [])]
 
-    # Minus the base keys the shipped model rebuilds or drops at load; every contributor must provide exactly these.
-    aux_source = tokenizer_source or base_model or paths[0]
-    ref_keys = _reference_keys(readers, base_reader)
-    excused = _excused_base_keys(ref_keys, readers, aux_source, trust_remote_code=trust_remote_code)
-    ref_keys = [key for key in ref_keys if key not in excused]
-    _check_key_coverage(set(ref_keys), contributors, excused)
+    try:
+        # Minus the base keys the shipped model rebuilds or drops at load; every contributor must provide exactly these.
+        aux_source = tokenizer_source or base_model or paths[0]
+        ref_keys = _reference_keys(readers, base_reader)
+        excused = _excused_base_keys(ref_keys, readers, aux_source, trust_remote_code=trust_remote_code)
+        ref_keys = [key for key in ref_keys if key not in excused]
+        _check_key_coverage(set(ref_keys), contributors, excused)
 
-    # Created past the last input gate, so a refused merge leaves no directory behind.
-    os.makedirs(output_dir, exist_ok=True)
+        # Created past the last input gate, so a refused merge leaves no directory behind.
+        os.makedirs(output_dir, exist_ok=True)
 
-    if verbose:
-        logger.info(f"Merging {len(paths)} models via '{method}' over {len(ref_keys)} tensors → {output_dir}")
+        if verbose:
+            logger.info(f"Merging {len(paths)} models via '{method}' over {len(ref_keys)} tensors → {output_dir}")
 
-    with StreamingShardWriter(output_dir, max_shard_size, enabled=True) as writer:
-        # Peak RAM is the costliest key (every contributor's stored copy plus the method's fp32 working set) and the
-        # writer's staged parts. On disk the artifact is one input's size.
-        working_bytes_per_element = MERGE_METHODS[method].fp32_copies(len(readers)) * torch.float32.itemsize
-        costliest_key_bytes = max(
-            (
-                sum(reader.nbytes(key) for reader in contributors)
-                + math.ceil(working_bytes_per_element * readers[0].numel(key))
-                for key in ref_keys
-            ),
-            default=0,
-        )
-        preflight_resource_warning(
-            "merge_models",
-            output_dir,
-            disk_bytes=sum(os.path.getsize(shard) for shard in set(readers[0].weight_map.values())),
-            ram_bytes=costliest_key_bytes + writer.max_resident_bytes,
-        )
+        with StreamingShardWriter(output_dir, max_shard_size, enabled=True) as writer:
+            # Peak RAM is the costliest key (every contributor's stored copy plus the method's fp32 working set) and the
+            # writer's staged parts. On disk the artifact is one input's size.
+            working_bytes_per_element = MERGE_METHODS[method].fp32_copies(len(readers)) * torch.float32.itemsize
+            costliest_key_bytes = max(
+                (
+                    sum(reader.nbytes(key) for reader in contributors)
+                    + math.ceil(working_bytes_per_element * readers[0].numel(key))
+                    for key in ref_keys
+                ),
+                default=0,
+            )
+            preflight_resource_warning(
+                "merge_models",
+                output_dir,
+                disk_bytes=sum(os.path.getsize(shard) for shard in set(readers[0].weight_map.values())),
+                ram_bytes=costliest_key_bytes + writer.max_resident_bytes,
+            )
 
-        _stream_merged_tensors(
-            ref_keys, readers, base_reader, method, weights, knob_values, DTYPE_BY_NAME[dtype], writer, verbose
-        )
+            _stream_merged_tensors(
+                ref_keys, readers, base_reader, method, weights, knob_values, DTYPE_BY_NAME[dtype], writer, verbose
+            )
 
-        writer.close_as_hf_checkpoint()
+            writer.close_as_hf_checkpoint()
+    finally:
+        for reader in contributors:
+            reader.close()
     if verbose:
         logger.info(f"  wrote merged weights to {output_dir}")
     _copy_aux_files(
