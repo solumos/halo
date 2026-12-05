@@ -58,7 +58,20 @@ static inline int emit_cache_slot(
         out->len += 2;
         return 0;
     }
-    memcpy(out->data + out->len, cache->val_arena + sl->val0, (size_t)vn * sizeof(int32_t));
+    const int32_t *src = cache->val_arena + sl->val0;
+    int32_t *dst = out->data + out->len;
+    if (vn == 3u) {
+        dst[0] = src[0];
+        dst[1] = src[1];
+        dst[2] = src[2];
+    } else if (vn == 4u) {
+        dst[0] = src[0];
+        dst[1] = src[1];
+        dst[2] = src[2];
+        dst[3] = src[3];
+    } else {
+        memcpy(dst, src, (size_t)vn * sizeof(int32_t));
+    }
     out->len += (int64_t)vn;
     return 0;
 }
@@ -70,11 +83,24 @@ static inline void word_cache_put_short(
     if (n > 2 && cache->val_used + (size_t)n > WORD_CACHE_VAL_CAP) {
         bpe_cache_reset(cache);
     }
-    /* Protect way 0 (inline 9..16B hot slot) and evict uniformly across ways 1..3 (h32 bit 0 is always 1). */
     uint32_t target = slot_idx + 1u + ((h32 >> 1) % 3u);
-    for (uint32_t probe = 0; probe < 4u; probe++) {
-        uint32_t cand = slot_idx + probe;
-        if (cache->slots[cand].hash32 == 0u) { target = cand; break; }
+    int is_way0_hot = (wlen > 8u && (unsigned)(n - 1) <= 1u);
+    WordCacheSlot *w0_sl = &cache->slots[slot_idx];
+    if (is_way0_hot && w0_sl->hash32 != 0u &&
+        (w0_sl->key_len <= 8u || w0_sl->key_len > 16u || (unsigned)(w0_sl->val_len - 1u) > 1u)) {
+        /* Evict non-9..16B occupant out of way 0 into ways 1..3 so hot 9..16B words never starve. */
+        uint32_t demote = target;
+        for (uint32_t probe = 1u; probe < 4u; probe++) {
+            uint32_t cand = slot_idx + probe;
+            if (cache->slots[cand].hash32 == 0u) { demote = cand; break; }
+        }
+        cache->slots[demote] = *w0_sl;
+        target = slot_idx;
+    } else {
+        for (uint32_t probe = 0; probe < 4u; probe++) {
+            uint32_t cand = slot_idx + probe;
+            if (cache->slots[cand].hash32 == 0u) { target = cand; break; }
+        }
     }
     WordCacheSlot *sl = &cache->slots[target];
     sl->k0 = w0;
@@ -241,7 +267,9 @@ int bpe_encode_word_slow(
             }
         }
         if (n == 0) {
-            if (is_sp) {
+            if (((w0 | w1) & 0x8080808080808080ULL) == 0ULL && m->ascii_pair != NULL) {
+                n = bpe_merge_stack_ascii(m, word, (int)wlen, syms);
+            } else if (is_sp) {
                 n = bpe_merge_stack_ids(m, syms, (int)bpe_sp_map_initial_symbols(m, word, wlen, syms));
             } else {
                 for (size_t i = 0; i < wlen; i++) syms[i] = m->byte_to_id[word[i]];

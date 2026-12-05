@@ -124,6 +124,7 @@ void bpe_direct_seg_insert(
     const uint8_t *arena, uint32_t off, uint32_t len, int32_t id, uint64_t h
 );
 void bpe_sp_cp_populate(SpCpSlot *slots, uint32_t mask, const VocabSliceTask *slices, int32_t num_slices);
+void bpe_build_ascii_pair_table(BpeModel *m);
 void *bpe_vocab_parse_worker(void *arg);
 void *bpe_vocab_insert_worker(void *arg);
 void *bpe_direct_decode_worker(void *arg);

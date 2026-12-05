@@ -52,6 +52,7 @@ static void init_bytelevel_tables(uint16_t byte_to_cp[256], int16_t cp_to_byte[3
 void bpe_model_free(BpeModel *m) {
     if (!m) return;
     free(m->sp_cp_map);
+    free(m->ascii_pair);
     free(m->merges);
     free(m->direct_vocab);
     free(m->direct_arena);
@@ -472,6 +473,9 @@ BpeModel *bpe_model_create(
         free(mtasks[t].recs);
         mtasks[t].recs = NULL;
     }
+
+    m->ascii_pair = (AsciiPairMerge *)malloc(128u * 128u * sizeof(AsciiPairMerge));
+    if (m->ascii_pair) bpe_build_ascii_pair_table(m);
 
     /* 4. Build direct raw-byte vocab table (merge-verified for SP-BPE and ignore_merges == 0). */
     {

@@ -112,6 +112,26 @@ static int radix_partition_vocab_recs(RawVocabRec **recs_p, size_t count, const 
     return 0;
 }
 
+void bpe_build_ascii_pair_table(BpeModel *m) {
+    AsciiPairMerge *tbl = m->ascii_pair;
+    if (!tbl) return;
+    const int32_t *a2id = (m->regex_mode == BPE_REGEX_SP_REPLACE_SPACE) ? m->sp_ascii_to_id : m->byte_to_id;
+    for (int a = 0; a < 128; a++) {
+        int32_t id_a = a2id[a];
+        AsciiPairMerge *row = tbl + (a << 7);
+        for (int b = 0; b < 128; b++) {
+            uint32_t r = UINT32_MAX;
+            int32_t mid = 0;
+            if (!merge_lookup(m, id_a, a2id[b], &r, &mid)) {
+                r = UINT32_MAX;
+                mid = 0;
+            }
+            row[b].rank = r;
+            row[b].merged = mid;
+        }
+    }
+}
+
 void bpe_sp_cp_populate(SpCpSlot *slots, uint32_t mask, const VocabSliceTask *slices, int32_t num_slices) {
     for (int32_t t = 0; t < num_slices; t++) {
         const SpCpRec *recs = slices[t].sp_cps;

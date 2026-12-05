@@ -27,8 +27,16 @@ static void *alloc_batch_ids(size_t nbytes) {
 int idvec_grow(IdVec *v, int64_t extra) {
     int64_t ncap = v->cap ? v->cap * 2 : 4096;
     while (ncap < v->len + extra) ncap *= 2;
-    int32_t *nd = (int32_t *)realloc(v->data, (size_t)ncap * sizeof(int32_t));
-    if (!nd) return -1;
+    int32_t *nd;
+    if (v->is_slab) {
+        nd = (int32_t *)malloc((size_t)ncap * sizeof(int32_t));
+        if (!nd) return -1;
+        if (v->len > 0) memcpy(nd, v->data, (size_t)v->len * sizeof(int32_t));
+        v->is_slab = 0;
+    } else {
+        nd = (int32_t *)realloc(v->data, (size_t)ncap * sizeof(int32_t));
+        if (!nd) return -1;
+    }
     v->data = nd;
     v->cap = ncap;
     return 0;
@@ -399,7 +407,7 @@ void bpe_batches_result_free(BpeBatchesResult *r) {
     if (!r) return;
     if (r->batches) {
         for (int32_t b = 0; b < r->num_batches; b++) {
-            free(r->batches[b].ids);
+            if (!r->batches[b].ids_from_slab) free(r->batches[b].ids);
             free(r->batches[b].offsets);
             free(r->batches[b].seq_lengths);
             free(r->batches[b].seq_offsets);
@@ -407,6 +415,13 @@ void bpe_batches_result_free(BpeBatchesResult *r) {
             free(r->batches[b].fb_chunk_idx);
         }
         free(r->batches);
+    }
+    BpeSlabNode *slab = r->id_slabs;
+    while (slab) {
+        BpeSlabNode *next = slab->next;
+        free(slab->data);
+        free(slab);
+        slab = next;
     }
     free(r->fb_chunk_idx);
     free(r->fb_byte_start);
@@ -585,6 +600,7 @@ static int finish_encoded_batch(
             return pack_ids_into_slot(slot, ids_p->data, doc_offs, out_docs, res->seq_length, res->pack_mode == 2, bfd_sc);
         }
         slot->ids = ids_p->data;
+        slot->ids_from_slab = ids_p->is_slab;
         slot->offsets = doc_offs;
         slot->num_ids = ids_p->len;
         slot->num_rows = out_docs;
@@ -596,16 +612,20 @@ static int finish_encoded_batch(
         fbvec_free(fb);
         return -1;
     }
-    if (res->pack_mode != 0) {
+    if (res->pack_mode != 0 || ids_p->is_slab) {
         cr->ids = ids_p->len ? (int32_t *)malloc((size_t)ids_p->len * sizeof(int32_t)) : NULL;
-        cr->doc_offsets = (int32_t *)malloc(((size_t)num_docs + 1u) * sizeof(int32_t));
+        cr->doc_offsets = (res->pack_mode != 0)
+            ? (int32_t *)malloc(((size_t)num_docs + 1u) * sizeof(int32_t))
+            : doc_offs;
         if ((ids_p->len && !cr->ids) || !cr->doc_offsets) {
-            free(cr->ids); free(cr->doc_offsets); free(cr);
+            free(cr->ids);
+            if (res->pack_mode != 0) free(cr->doc_offsets);
+            free(cr);
             fbvec_free(fb);
             return -1;
         }
         if (ids_p->len) memcpy(cr->ids, ids_p->data, (size_t)ids_p->len * sizeof(int32_t));
-        memcpy(cr->doc_offsets, doc_offs, (size_t)(num_docs + 1) * sizeof(int32_t));
+        if (res->pack_mode != 0) memcpy(cr->doc_offsets, doc_offs, (size_t)(num_docs + 1) * sizeof(int32_t));
     } else {
         cr->ids = ids_p->data;
         cr->doc_offsets = doc_offs;
@@ -705,6 +725,11 @@ static void *batch_encode_worker(void *arg) {
 
     IdVec scratch_ids = {0};
     BfdScratch bfd_sc = {0};
+    BpeSlabNode *local_slabs = NULL;
+    BpeSlabNode *local_slabs_tail = NULL;
+    int32_t *slab_buf = NULL;
+    int64_t slab_cap = 0, slab_used = 0;
+    const int64_t SLAB_INTS = (int64_t)(4u << 20); /* 16 MiB THP slab per worker for unpacked batches */
     int32_t *scratch_offs = (int32_t *)malloc(((size_t)ctx->batch_size + 1u) * sizeof(int32_t));
     if (!scratch_offs) {
         bpe_cache_free(cache);
@@ -712,6 +737,7 @@ static void *batch_encode_worker(void *arg) {
         return NULL;
     }
 
+    int use_slabs = (res->pack_mode == 0 && res->num_batches > res->num_threads);
     for (;;) {
         if (__atomic_load_n(&ctx->err, __ATOMIC_ACQUIRE) != 0) break;
         int32_t w_idx = __atomic_fetch_add(&ctx->next_whole, 1, __ATOMIC_RELAXED);
@@ -729,7 +755,28 @@ static void *batch_encode_worker(void *arg) {
         IdVec local_ids = {0};
         IdVec *ids_p = (res->pack_mode != 0) ? &scratch_ids : &local_ids;
         ids_p->len = 0;
-        if (est > ids_p->cap) {
+        if (use_slabs && est > 0 && est <= SLAB_INTS) {
+            if (slab_cap - slab_used < est) {
+                BpeSlabNode *node = (BpeSlabNode *)malloc(sizeof(BpeSlabNode));
+                int32_t *mem = node ? (int32_t *)alloc_batch_ids((size_t)SLAB_INTS * sizeof(int32_t)) : NULL;
+                if (!node || !mem) {
+                    free(mem);
+                    free(node);
+                    __atomic_store_n(&ctx->err, -1, __ATOMIC_RELEASE);
+                    break;
+                }
+                node->data = mem;
+                node->next = local_slabs;
+                local_slabs = node;
+                if (!local_slabs_tail) local_slabs_tail = node;
+                slab_buf = mem;
+                slab_cap = SLAB_INTS;
+                slab_used = 0;
+            }
+            local_ids.data = slab_buf + slab_used;
+            local_ids.cap = slab_cap - slab_used;
+            local_ids.is_slab = 1;
+        } else if (est > ids_p->cap) {
             if (res->pack_mode == 0 && local_ids.data == NULL) {
                 local_ids.data = (int32_t *)alloc_batch_ids((size_t)est * sizeof(int32_t));
                 if (!local_ids.data) {
@@ -738,7 +785,6 @@ static void *batch_encode_worker(void *arg) {
                 }
                 local_ids.cap = est;
             } else if (idvec_reserve(ids_p, est) != 0) {
-                free(local_ids.data);
                 __atomic_store_n(&ctx->err, -1, __ATOMIC_RELEASE);
                 break;
             }
@@ -748,7 +794,7 @@ static void *batch_encode_worker(void *arg) {
             ? scratch_offs
             : (int32_t *)malloc(((size_t)num_docs + 1u) * sizeof(int32_t));
         if (!doc_offs) {
-            free(local_ids.data);
+            if (!local_ids.is_slab) free(local_ids.data);
             __atomic_store_n(&ctx->err, -1, __ATOMIC_RELEASE);
             break;
         }
@@ -758,14 +804,24 @@ static void *batch_encode_worker(void *arg) {
         int has_empty_doc = 0;
         if (encode_row_range(ctx, cache, g_start, num_docs, ac, ids_p, doc_offs, &fb, &has_empty_doc) != 0) {
             fbvec_free(&fb);
-            if (res->pack_mode == 0) { free(local_ids.data); free(doc_offs); }
+            if (res->pack_mode == 0) {
+                if (!local_ids.is_slab) free(local_ids.data);
+                free(doc_offs);
+            }
             __atomic_store_n(&ctx->err, -1, __ATOMIC_RELEASE);
             break;
         }
+        int had_fb = (fb.len > 0);
         if (finish_encoded_batch(res, &res->batches[b], ids_p, doc_offs, num_docs, &fb, has_empty_doc, &bfd_sc) != 0) {
-            if (res->pack_mode == 0) { free(local_ids.data); free(doc_offs); }
+            if (res->pack_mode == 0) {
+                if (!local_ids.is_slab) free(local_ids.data);
+                free(doc_offs);
+            }
             __atomic_store_n(&ctx->err, -1, __ATOMIC_RELEASE);
             break;
+        }
+        if (res->pack_mode == 0 && local_ids.is_slab && !had_fb) {
+            slab_used += local_ids.len;
         }
     }
 
@@ -825,6 +881,18 @@ static void *batch_encode_worker(void *arg) {
         if (__atomic_sub_fetch(&tb->remaining, 1, __ATOMIC_ACQ_REL) == 0) {
             if (merge_and_finish_tail_batch(res, tb, &scratch_ids, scratch_offs, &bfd_sc) != 0) {
                 __atomic_store_n(&ctx->err, -1, __ATOMIC_RELEASE);
+                break;
+            }
+        }
+    }
+
+    if (local_slabs != NULL) {
+        BpeSlabNode *old_head = __atomic_load_n(&res->id_slabs, __ATOMIC_ACQUIRE);
+        for (;;) {
+            local_slabs_tail->next = old_head;
+            if (__atomic_compare_exchange_n(
+                    &res->id_slabs, &old_head, local_slabs, 1, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE
+                )) {
                 break;
             }
         }

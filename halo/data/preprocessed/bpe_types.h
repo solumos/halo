@@ -79,14 +79,14 @@ static inline unsigned bpe_v32_movemask(bpe_v32c v) {
 
 #define MERGE_EMPTY_KEY UINT64_MAX
 
-/* Per-worker L2-hot direct-mapped short-word cache (256 KiB) + 4-way set-associative word cache (512 KiB). */
-#define FAST_CACHE_BITS     14u
+/* Per-worker L2-hot direct-mapped short-word cache (512 KiB) + 4-way set-associative word cache (256 KiB). */
+#define FAST_CACHE_BITS     15u
 #define FAST_CACHE_SLOTS    (1u << FAST_CACHE_BITS)
-#define WORD_CACHE_SLOTS    16384u
+#define WORD_CACHE_SLOTS    8192u
 #define WORD_CACHE_MASK     (WORD_CACHE_SLOTS - 1u)
 #define WORD_CACHE_SET_MASK (WORD_CACHE_MASK & ~3u)
-#define WORD_CACHE_KEY_CAP  (512u * 1024u)
-#define WORD_CACHE_VAL_CAP  (128u * 1024u)
+#define WORD_CACHE_KEY_CAP  (1024u * 1024u)
+#define WORD_CACHE_VAL_CAP  (256u * 1024u)
 #define WORD_CACHE_MAX_WORD 64u
 
 #define STACK_BPE_LIMIT 64
@@ -133,6 +133,11 @@ typedef struct {
 } SpCpSlot;
 
 typedef struct {
+    uint32_t rank;
+    int32_t  merged;
+} AsciiPairMerge;
+
+typedef struct {
     int32_t    regex_mode;
     int32_t    ignore_merges;
     int32_t    has_nfc;
@@ -151,6 +156,7 @@ typedef struct {
     uint32_t   merge_seg_mask;
     uint32_t   merge_seg_shift;
     uint32_t   merge_seg_and;
+    AsciiPairMerge *ascii_pair; /* 128x128 L2-resident initial ASCII pair merge cache (128 KiB) */
 
     /* Direct raw-byte vocab map (merge-verified when SP-BPE or ignore_merges == 0). */
     DirectVocabSlot *direct_vocab;
@@ -213,6 +219,7 @@ typedef struct {
     int32_t *data;
     int64_t  len;
     int64_t  cap;
+    int32_t  is_slab;
 } IdVec;
 
 typedef struct {
@@ -301,7 +308,13 @@ typedef struct {
     BpeChunkResult *pending_res;
     int32_t        *fb_chunk_idx;
     int32_t         fb_global_start;
+    int32_t         ids_from_slab;
 } BatchSlot;
+
+typedef struct BpeSlabNode {
+    struct BpeSlabNode *next;
+    int32_t            *data;
+} BpeSlabNode;
 
 typedef struct {
     int32_t    num_batches;
@@ -314,10 +327,11 @@ typedef struct {
     int32_t    total_fallbacks;
     int32_t    error_code;
 
-    BatchSlot *batches;
-    int32_t   *fb_chunk_idx;
-    int64_t   *fb_byte_start;
-    int64_t   *fb_byte_end;
+    BatchSlot   *batches;
+    int32_t     *fb_chunk_idx;
+    int64_t     *fb_byte_start;
+    int64_t     *fb_byte_end;
+    BpeSlabNode *id_slabs;
 } BpeBatchesResult;
 
 /* ---------------------- Inline hashing, UTF-8, cache & merge helpers ----- */
@@ -480,6 +494,7 @@ size_t bpe_find_entry_sync(const uint8_t *s, size_t start, size_t end, uint8_t e
 
 /* bpe_stack_merge.c */
 int bpe_merge_stack_ids(const BpeModel *m, int32_t *syms, int n);
+int bpe_merge_stack_ascii(const BpeModel *m, const uint8_t *word, int n, int32_t *syms);
 
 /* bpe_word.c */
 size_t bpe_sp_map_initial_symbols(const BpeModel *m, const uint8_t *word, size_t wlen, int32_t *syms);

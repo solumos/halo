@@ -182,6 +182,7 @@ class _BatchSlot(ctypes.Structure):
         ("pending_res", ctypes.c_void_p),
         ("fb_chunk_idx", ctypes.c_void_p),
         ("fb_global_start", ctypes.c_int32),
+        ("ids_from_slab", ctypes.c_int32),
     ]
 
 
@@ -200,6 +201,7 @@ class _BpeBatchesResult(ctypes.Structure):
         ("fb_chunk_idx", ctypes.POINTER(ctypes.c_int32)),
         ("fb_byte_start", ctypes.POINTER(ctypes.c_int64)),
         ("fb_byte_end", ctypes.POINTER(ctypes.c_int64)),
+        ("id_slabs", ctypes.c_void_p),
     ]
 
 
