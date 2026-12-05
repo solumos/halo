@@ -18,8 +18,8 @@ from halo.kernels.triton_launch import launch_triton_kernel, try_launch_triton_c
 _STATIC_BLOCK_T = 32
 _STATIC_BLOCK_C = 128
 _STATIC_K4_BLOCK_T = 32
-_STATIC_K4_BLOCK_C = 256
-_STATIC_K4_NUM_WARPS = 2
+_STATIC_K4_BLOCK_C = 512
+_STATIC_K4_NUM_WARPS = 4
 _DYNAMIC_BLOCK_T = 16
 _DYNAMIC_K4_BLOCK_T = 32
 _DYNAMIC_K4_NUM_WARPS = 1
@@ -280,6 +280,14 @@ def _static_conv_fwd_k4_kernel(
             else tl.zeros((BLOCK_C,), dtype=tl.float32)
         )
 
+    w0_s = w0 * inv_scale
+    w1_s = w1 * inv_scale
+    w2_s = w2 * inv_scale
+    w3_s = w3 * inv_scale
+    w0_res_s = (1.0 + w0) * inv_scale
+    if HAS_BIAS:
+        bias_s = bias_c * inv_scale
+
     xm3 = tl.zeros((BLOCK_C,), dtype=tl.float32)
     xm2 = tl.zeros((BLOCK_C,), dtype=tl.float32)
     xm1 = tl.zeros((BLOCK_C,), dtype=tl.float32)
@@ -314,56 +322,123 @@ def _static_conv_fwd_k4_kernel(
             m_h = tl.load(mask_ptr + b * seq_len + h1).to(tl.float32)
             xm1 = tl.where(m_h != 0.0, xm1, 0.0)
 
-    t_cur = t0
-    while t_cur < t_end:
-        row_off = x_base + t_cur * hidden + c
-        x_cur = (
-            tl.load(x_ptr + row_off).to(tl.float32)
-            if EVEN_C
-            else tl.load(x_ptr + row_off, mask=c_in, other=0.0).to(tl.float32)
-        )
-        if HAS_MASK:
-            m_cur = tl.load(mask_ptr + b * seq_len + t_cur).to(tl.float32)
-            xm0 = tl.where(m_cur != 0.0, x_cur, 0.0)
-        else:
-            xm0 = x_cur
-        acc = x_cur + bias_c if HAS_BIAS else x_cur
-        if HAS_POS:
-            pos_cur = tl.load(pos_ptr + b * pos_batch_stride + t_cur).to(tl.int64)
-            if pos_cur >= 0:
-                acc += xm0 * w0
-            if (t_cur >= 1) & (pos_cur >= 1):
-                acc += xm1 * w1
-            if (t_cur >= 2) & (pos_cur >= 2):
-                acc += xm2 * w2
-            if (t_cur >= 3) & (pos_cur >= 3):
-                acc += xm3 * w3
-        else:
-            acc += xm0 * w0
-            if t_cur >= 1:
-                acc += xm1 * w1
-            if t_cur >= 2:
-                acc += xm2 * w2
-            if t_cur >= 3:
-                acc += xm3 * w3
-        conv_out = (acc * inv_scale).to(x_ptr.dtype.element_ty)
-        if HAS_ADD_RES:
-            add_r = (
-                tl.load(add_res_ptr + row_off, eviction_policy="evict_first").to(tl.float32)
+    if HAS_POS:
+        t_offs = t0 + tl.arange(0, BLOCK_T)
+        pos_tile = tl.load(pos_ptr + b * pos_batch_stride + t_offs, mask=t_offs < seq_len, other=3).to(tl.int64)
+        is_interior = (t0 >= 3) & (t0 + BLOCK_T <= seq_len) & (tl.min(pos_tile, axis=0) >= 3)
+    else:
+        is_interior = (t0 >= 3) & (t0 + BLOCK_T <= seq_len)
+
+    if is_interior:
+        for step in range(0, BLOCK_T):
+            t_cur = t0 + step
+            row_off = x_base + t_cur * hidden + c
+            x_cur = (
+                tl.load(x_ptr + row_off).to(tl.float32)
                 if EVEN_C
-                else tl.load(add_res_ptr + row_off, mask=c_in, other=0.0, eviction_policy="evict_first").to(tl.float32)
+                else tl.load(x_ptr + row_off, mask=c_in, other=0.0).to(tl.float32)
             )
-            val = add_r + conv_out.to(tl.float32)
-        else:
-            val = conv_out.to(tl.float32)
-        if EVEN_C:
-            tl.store(out_ptr + row_off, val.to(out_ptr.dtype.element_ty), eviction_policy="evict_first")
-        else:
-            tl.store(out_ptr + row_off, val.to(out_ptr.dtype.element_ty), mask=c_in, eviction_policy="evict_first")
-        xm3 = xm2
-        xm2 = xm1
-        xm1 = xm0
-        t_cur += 1
+            if HAS_MASK:
+                m_cur = tl.load(mask_ptr + b * seq_len + t_cur).to(tl.float32)
+                xm0 = tl.where(m_cur != 0.0, x_cur, 0.0)
+                acc = (x_cur * inv_scale + bias_s) if HAS_BIAS else (x_cur * inv_scale)
+                acc += xm0 * w0_s + xm1 * w1_s + xm2 * w2_s + xm3 * w3_s
+            else:
+                xm0 = x_cur
+                acc = (x_cur * w0_res_s + bias_s) if HAS_BIAS else (x_cur * w0_res_s)
+                acc += xm1 * w1_s + xm2 * w2_s + xm3 * w3_s
+            conv_out = acc.to(x_ptr.dtype.element_ty)
+            if HAS_ADD_RES:
+                add_r = (
+                    tl.load(add_res_ptr + row_off, eviction_policy="evict_first").to(tl.float32)
+                    if EVEN_C
+                    else tl.load(add_res_ptr + row_off, mask=c_in, other=0.0, eviction_policy="evict_first").to(
+                        tl.float32
+                    )
+                )
+                val = add_r + conv_out.to(tl.float32)
+            else:
+                val = conv_out.to(tl.float32)
+            if EVEN_C:
+                tl.store(out_ptr + row_off, val.to(out_ptr.dtype.element_ty), eviction_policy="evict_first")
+            else:
+                tl.store(out_ptr + row_off, val.to(out_ptr.dtype.element_ty), mask=c_in, eviction_policy="evict_first")
+            xm3 = xm2
+            xm2 = xm1
+            xm1 = xm0
+    else:
+        t_cur = t0
+        while t_cur < t_end:
+            row_off = x_base + t_cur * hidden + c
+            x_cur = (
+                tl.load(x_ptr + row_off).to(tl.float32)
+                if EVEN_C
+                else tl.load(x_ptr + row_off, mask=c_in, other=0.0).to(tl.float32)
+            )
+            if HAS_MASK:
+                m_cur = tl.load(mask_ptr + b * seq_len + t_cur).to(tl.float32)
+                xm0 = tl.where(m_cur != 0.0, x_cur, 0.0)
+                acc = (x_cur * inv_scale + bias_s) if HAS_BIAS else (x_cur * inv_scale)
+                if HAS_POS:
+                    pos_cur = tl.load(pos_ptr + b * pos_batch_stride + t_cur).to(tl.int64)
+                    if pos_cur >= 0:
+                        acc += xm0 * w0_s
+                    if (t_cur >= 1) & (pos_cur >= 1):
+                        acc += xm1 * w1_s
+                    if (t_cur >= 2) & (pos_cur >= 2):
+                        acc += xm2 * w2_s
+                    if (t_cur >= 3) & (pos_cur >= 3):
+                        acc += xm3 * w3_s
+                else:
+                    acc += xm0 * w0_s
+                    if t_cur >= 1:
+                        acc += xm1 * w1_s
+                    if t_cur >= 2:
+                        acc += xm2 * w2_s
+                    if t_cur >= 3:
+                        acc += xm3 * w3_s
+            else:
+                xm0 = x_cur
+                if HAS_POS:
+                    pos_cur = tl.load(pos_ptr + b * pos_batch_stride + t_cur).to(tl.int64)
+                    if pos_cur >= 0:
+                        acc = (x_cur * w0_res_s + bias_s) if HAS_BIAS else (x_cur * w0_res_s)
+                    else:
+                        acc = (x_cur * inv_scale + bias_s) if HAS_BIAS else (x_cur * inv_scale)
+                    if (t_cur >= 1) & (pos_cur >= 1):
+                        acc += xm1 * w1_s
+                    if (t_cur >= 2) & (pos_cur >= 2):
+                        acc += xm2 * w2_s
+                    if (t_cur >= 3) & (pos_cur >= 3):
+                        acc += xm3 * w3_s
+                else:
+                    acc = (x_cur * w0_res_s + bias_s) if HAS_BIAS else (x_cur * w0_res_s)
+                    if t_cur >= 1:
+                        acc += xm1 * w1_s
+                    if t_cur >= 2:
+                        acc += xm2 * w2_s
+                    if t_cur >= 3:
+                        acc += xm3 * w3_s
+            conv_out = acc.to(x_ptr.dtype.element_ty)
+            if HAS_ADD_RES:
+                add_r = (
+                    tl.load(add_res_ptr + row_off, eviction_policy="evict_first").to(tl.float32)
+                    if EVEN_C
+                    else tl.load(add_res_ptr + row_off, mask=c_in, other=0.0, eviction_policy="evict_first").to(
+                        tl.float32
+                    )
+                )
+                val = add_r + conv_out.to(tl.float32)
+            else:
+                val = conv_out.to(tl.float32)
+            if EVEN_C:
+                tl.store(out_ptr + row_off, val.to(out_ptr.dtype.element_ty), eviction_policy="evict_first")
+            else:
+                tl.store(out_ptr + row_off, val.to(out_ptr.dtype.element_ty), mask=c_in, eviction_policy="evict_first")
+            xm3 = xm2
+            xm2 = xm1
+            xm1 = xm0
+            t_cur += 1
 
 
 @triton.jit(do_not_specialize=["batch", "seq_len", "pos_batch_stride"])
@@ -405,6 +480,12 @@ def _static_conv_dx_bwd_k4_kernel(
         w2 = tl.load(weight_ptr + c * 4 + 1, mask=c_in, other=0.0).to(tl.float32)
         w3 = tl.load(weight_ptr + c * 4 + 0, mask=c_in, other=0.0).to(tl.float32)
 
+    w0_s = w0 * inv_scale
+    w1_s = w1 * inv_scale
+    w2_s = w2 * inv_scale
+    w3_s = w3 * inv_scale
+    w0_res_s = (1.0 + w0) * inv_scale
+
     g_p1 = tl.zeros((BLOCK_C,), dtype=tl.float32)
     g_p2 = tl.zeros((BLOCK_C,), dtype=tl.float32)
     g_p3 = tl.zeros((BLOCK_C,), dtype=tl.float32)
@@ -438,60 +519,130 @@ def _static_conv_dx_bwd_k4_kernel(
         if HAS_POS:
             p_p3 = tl.load(pos_ptr + b * pos_batch_stride + h3).to(tl.int64)
 
-    t_cur = t_end - 1
-    while t_cur >= t0:
-        row_off = x_base + t_cur * hidden + c
-        g_cur = (
-            tl.load(dy_ptr + row_off).to(tl.float32)
-            if EVEN_C
-            else tl.load(dy_ptr + row_off, mask=c_in, other=0.0).to(tl.float32)
-        )
-        if WRITE_D_ADD_RES:
-            if EVEN_C:
-                tl.store(
-                    d_add_res_ptr + row_off, g_cur.to(d_add_res_ptr.dtype.element_ty), eviction_policy="evict_first"
-                )
+    if HAS_POS:
+        t_offs = t0 + tl.arange(0, BLOCK_T)
+        pos_tile = tl.load(pos_ptr + b * pos_batch_stride + t_offs, mask=t_offs < seq_len, other=3).to(tl.int64)
+        min_pos = tl.minimum(tl.min(pos_tile, axis=0), tl.minimum(p_p1, tl.minimum(p_p2, p_p3)))
+        is_interior = (t0 + BLOCK_T + 3 <= seq_len) & (min_pos >= 3)
+    else:
+        is_interior = t0 + BLOCK_T + 3 <= seq_len
+
+    if is_interior:
+        for rev in range(0, BLOCK_T):
+            t_cur = t_end - 1 - rev
+            row_off = x_base + t_cur * hidden + c
+            g_cur = (
+                tl.load(dy_ptr + row_off).to(tl.float32)
+                if EVEN_C
+                else tl.load(dy_ptr + row_off, mask=c_in, other=0.0).to(tl.float32)
+            )
+            if WRITE_D_ADD_RES:
+                if EVEN_C:
+                    tl.store(
+                        d_add_res_ptr + row_off,
+                        g_cur.to(d_add_res_ptr.dtype.element_ty),
+                        eviction_policy="evict_first",
+                    )
+                else:
+                    tl.store(
+                        d_add_res_ptr + row_off,
+                        g_cur.to(d_add_res_ptr.dtype.element_ty),
+                        mask=c_in,
+                        eviction_policy="evict_first",
+                    )
+            if HAS_MASK:
+                m_cur = tl.load(mask_ptr + b * seq_len + t_cur).to(tl.float32)
+                if m_cur != 0.0:  # noqa: SIM108
+                    acc = g_cur * w0_res_s + g_p1 * w1_s + g_p2 * w2_s + g_p3 * w3_s
+                else:
+                    acc = g_cur * inv_scale
             else:
-                tl.store(
-                    d_add_res_ptr + row_off,
-                    g_cur.to(d_add_res_ptr.dtype.element_ty),
-                    mask=c_in,
-                    eviction_policy="evict_first",
-                )
-        p_cur = tl.load(pos_ptr + b * pos_batch_stride + t_cur).to(tl.int64) if HAS_POS else t_cur
-        conv_dx = tl.zeros((BLOCK_C,), dtype=tl.float32)
-        if HAS_POS:
-            if p_cur >= 0:
-                conv_dx += g_cur * w0
-            if (t_cur + 1 < seq_len) & (p_p1 >= 1):
-                conv_dx += g_p1 * w1
-            if (t_cur + 2 < seq_len) & (p_p2 >= 2):
-                conv_dx += g_p2 * w2
-            if (t_cur + 3 < seq_len) & (p_p3 >= 3):
-                conv_dx += g_p3 * w3
-        else:
-            conv_dx += g_cur * w0
-            if t_cur + 1 < seq_len:
-                conv_dx += g_p1 * w1
-            if t_cur + 2 < seq_len:
-                conv_dx += g_p2 * w2
-            if t_cur + 3 < seq_len:
-                conv_dx += g_p3 * w3
-        if HAS_MASK:
-            m_cur = tl.load(mask_ptr + b * seq_len + t_cur).to(tl.float32)
-            conv_dx = tl.where(m_cur != 0.0, conv_dx, 0.0)
-        out_val = ((g_cur + conv_dx) * inv_scale).to(dx_ptr.dtype.element_ty)
-        if EVEN_C:
-            tl.store(dx_ptr + row_off, out_val, eviction_policy="evict_first")
-        else:
-            tl.store(dx_ptr + row_off, out_val, mask=c_in, eviction_policy="evict_first")
-        g_p3 = g_p2
-        p_p3 = p_p2
-        g_p2 = g_p1
-        p_p2 = p_p1
-        g_p1 = g_cur
-        p_p1 = p_cur
-        t_cur -= 1
+                acc = g_cur * w0_res_s + g_p1 * w1_s + g_p2 * w2_s + g_p3 * w3_s
+            out_val = acc.to(dx_ptr.dtype.element_ty)
+            if EVEN_C:
+                tl.store(dx_ptr + row_off, out_val, eviction_policy="evict_first")
+            else:
+                tl.store(dx_ptr + row_off, out_val, mask=c_in, eviction_policy="evict_first")
+            g_p3 = g_p2
+            g_p2 = g_p1
+            g_p1 = g_cur
+    else:
+        t_cur = t_end - 1
+        while t_cur >= t0:
+            row_off = x_base + t_cur * hidden + c
+            g_cur = (
+                tl.load(dy_ptr + row_off).to(tl.float32)
+                if EVEN_C
+                else tl.load(dy_ptr + row_off, mask=c_in, other=0.0).to(tl.float32)
+            )
+            if WRITE_D_ADD_RES:
+                if EVEN_C:
+                    tl.store(
+                        d_add_res_ptr + row_off,
+                        g_cur.to(d_add_res_ptr.dtype.element_ty),
+                        eviction_policy="evict_first",
+                    )
+                else:
+                    tl.store(
+                        d_add_res_ptr + row_off,
+                        g_cur.to(d_add_res_ptr.dtype.element_ty),
+                        mask=c_in,
+                        eviction_policy="evict_first",
+                    )
+            p_cur = tl.load(pos_ptr + b * pos_batch_stride + t_cur).to(tl.int64) if HAS_POS else t_cur
+            if HAS_MASK:
+                conv_dx = tl.zeros((BLOCK_C,), dtype=tl.float32)
+                if HAS_POS:
+                    if p_cur >= 0:
+                        conv_dx += g_cur * w0_s
+                    if (t_cur + 1 < seq_len) & (p_p1 >= 1):
+                        conv_dx += g_p1 * w1_s
+                    if (t_cur + 2 < seq_len) & (p_p2 >= 2):
+                        conv_dx += g_p2 * w2_s
+                    if (t_cur + 3 < seq_len) & (p_p3 >= 3):
+                        conv_dx += g_p3 * w3_s
+                else:
+                    conv_dx += g_cur * w0_s
+                    if t_cur + 1 < seq_len:
+                        conv_dx += g_p1 * w1_s
+                    if t_cur + 2 < seq_len:
+                        conv_dx += g_p2 * w2_s
+                    if t_cur + 3 < seq_len:
+                        conv_dx += g_p3 * w3_s
+                m_cur = tl.load(mask_ptr + b * seq_len + t_cur).to(tl.float32)
+                acc = tl.where(m_cur != 0.0, g_cur * inv_scale + conv_dx, g_cur * inv_scale)
+            else:
+                if HAS_POS:
+                    if p_cur >= 0:  # noqa: SIM108
+                        acc = g_cur * w0_res_s
+                    else:
+                        acc = g_cur * inv_scale
+                    if (t_cur + 1 < seq_len) & (p_p1 >= 1):
+                        acc += g_p1 * w1_s
+                    if (t_cur + 2 < seq_len) & (p_p2 >= 2):
+                        acc += g_p2 * w2_s
+                    if (t_cur + 3 < seq_len) & (p_p3 >= 3):
+                        acc += g_p3 * w3_s
+                else:
+                    acc = g_cur * w0_res_s
+                    if t_cur + 1 < seq_len:
+                        acc += g_p1 * w1_s
+                    if t_cur + 2 < seq_len:
+                        acc += g_p2 * w2_s
+                    if t_cur + 3 < seq_len:
+                        acc += g_p3 * w3_s
+            out_val = acc.to(dx_ptr.dtype.element_ty)
+            if EVEN_C:
+                tl.store(dx_ptr + row_off, out_val, eviction_policy="evict_first")
+            else:
+                tl.store(dx_ptr + row_off, out_val, mask=c_in, eviction_policy="evict_first")
+            g_p3 = g_p2
+            p_p3 = p_p2
+            g_p2 = g_p1
+            p_p2 = p_p1
+            g_p1 = g_cur
+            p_p1 = p_cur
+            t_cur -= 1
 
 
 @triton.jit(do_not_specialize=["batch", "seq_len", "pos_batch_stride", "num_t_blocks"])

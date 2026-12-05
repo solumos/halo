@@ -7,6 +7,8 @@ from __future__ import annotations
 import functools
 import inspect
 import math
+import threading
+from types import MappingProxyType
 
 import torch
 import torch.nn as nn
@@ -19,6 +21,8 @@ from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 from halo.kernels.inkling2_attention import (
     FactorizedRelativeBias,
     should_factorize_relative_bias,
+    supports_factorized_inkling2_attention,
+    supports_fused_inkling2_attention,
     uses_fused_inkling2_attention,
 )
 from halo.kernels.inkling2_conv import (
@@ -48,10 +52,15 @@ from halo.kernels.inkling2_residual import (
 )
 from halo.kernels.lowp.frozen_bank import (
     clear_prefetched_frozen_bank,
-    try_prefetch_frozen_bank,
+    try_prefetch_frozen_banks,
 )
 from halo.kernels.rms_norm import fused_rms_norm, supports_fused_rms_norm
-from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX, inkling2_relative_flex_attention
+from halo.models.attention.inkling2_relative_flex import (
+    INKLING2_RELATIVE_FLEX,
+    POSITION_RESTARTS_ATTR,
+    inkling2_relative_flex_attention,
+    run_triton_inkling2_attention,
+)
 from halo.models.gradient_checkpointing import active_recompute_scope, patch_layer_forward
 from halo.models.introspection.param_roles import FP32_INTERLAYER_RESIDUAL_ATTR
 from halo.models.segment_markers import positions_restart
@@ -71,10 +80,9 @@ _TINY_PROJ_MAX_OUT = 128
 # At >=4096 tokens, start attention LoRA / shared-proj outputs from the write-only bandwidth-bound LoRA GEMM so the
 # compute-bound base addmm_ hides the read-modify-write in its TensorCore epilogue.
 _LORA_FIRST_MIN_TOKENS = 4096
-# Set on the forward's ``position_ids``: per kernel size, the convolution taps that cross a document start, and
-# whether a row restarts.
+# Set on the forward's ``position_ids``: per kernel size, the convolution taps that cross a document start.
 _CROSSING_TAPS_ATTR = "_inkling2_crossing_taps"
-_RESTARTS_ATTR = "_inkling2_restarts"
+_doc_positions_tls = threading.local()
 _FUSED_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 _QUERY_PROJ_TYPES = (inkling2_modeling.Inkling2QueryProjection, inkling2_loop_modeling.Inkling2LoopQueryProjection)
 _KV_PROJ_TYPES = (inkling2_modeling.Inkling2KeyValueProjection, inkling2_loop_modeling.Inkling2LoopKeyValueProjection)
@@ -593,6 +601,53 @@ def _run_fused_shared_projections_fwd(
     )
 
 
+@functools.lru_cache(maxsize=64)
+def _resolve_shared_proj_plan(
+    slot_meta: tuple[tuple[int, float, torch.dtype | None, torch.dtype | None, int], ...],
+) -> tuple[
+    tuple[int, ...],
+    tuple[int, ...],
+    tuple[int, ...],
+    tuple[int, ...],
+    dict[int, int],
+    tuple[tuple[int, int], ...],
+    tuple[int, ...],
+    frozenset[int],
+    int,
+]:
+    tensor_offsets: list[int] = []
+    out_widths: list[int] = []
+    lora_slot_indices: list[int] = []
+    lora_ranks: list[int] = []
+    tiny_slots: list[tuple[int, int]] = []
+    tiny_slot_indices: list[int] = []
+    off = 0
+    for idx, (out_f, _scaling, _a_dtype, _b_dtype, rank) in enumerate(slot_meta):
+        tensor_offsets.append(off)
+        out_widths.append(out_f)
+        if rank > 0:
+            lora_slot_indices.append(idx)
+            lora_ranks.append(rank)
+            off += 3
+        else:
+            if out_f <= _TINY_PROJ_MAX_OUT:
+                tiny_slots.append((idx, out_f))
+                tiny_slot_indices.append(idx)
+            off += 1
+    lora_pos = MappingProxyType({slot_i: pos for pos, slot_i in enumerate(lora_slot_indices)})
+    return (
+        tuple(tensor_offsets),
+        tuple(out_widths),
+        tuple(lora_slot_indices),
+        tuple(lora_ranks),
+        lora_pos,
+        tuple(tiny_slots),
+        tuple(tiny_slot_indices),
+        frozenset(tiny_slot_indices),
+        len(lora_slot_indices) + len(tiny_slot_indices),
+    )
+
+
 class _FusedSharedInputProjections(torch.autograd.Function):
     """Run multiple frozen-base (with optional PEFT LoRA) projections sharing one input ``x`` in one autograd node:
     packs all LoRA ``A`` and tiny frozen projections into one ``[N, H] @ [H, sum_small]`` pass in forward and backward,
@@ -607,27 +662,27 @@ class _FusedSharedInputProjections(torch.autograd.Function):
         *tensors: torch.Tensor,
     ) -> tuple[torch.Tensor, ...]:
         ctx.set_materialize_grads(False)
-        ws_raw: list[torch.Tensor] = []
+        (
+            tensor_offsets,
+            out_widths,
+            lora_slot_indices,
+            lora_ranks,
+            lora_pos,
+            tiny_slots,
+            tiny_slot_indices,
+            tiny_slot_set,
+            n_small_ws,
+        ) = _resolve_shared_proj_plan(slot_meta)
+        ws_raw = [tensors[off] for off in tensor_offsets]
         lora_pairs: list[tuple[int, torch.Tensor, torch.Tensor, float]] = []
-        tiny_slots: list[tuple[int, int]] = []
-        out_widths: list[int] = []
-        tensor_offsets: list[int] = []
         any_need_a = False
         any_need_b = False
-        off = 0
-        for idx, (out_f, scaling, _a_dtype, _b_dtype, rank) in enumerate(slot_meta):
-            tensor_offsets.append(off)
-            ws_raw.append(tensors[off])
-            out_widths.append(out_f)
-            if rank > 0:
-                lora_pairs.append((idx, tensors[off + 1], tensors[off + 2], scaling))
-                any_need_a = any_need_a or ctx.needs_input_grad[3 + off + 1]
-                any_need_b = any_need_b or ctx.needs_input_grad[3 + off + 2]
-                off += 3
-            else:
-                if out_f <= _TINY_PROJ_MAX_OUT:
-                    tiny_slots.append((idx, out_f))
-                off += 1
+        needs_grad = ctx.needs_input_grad
+        for idx in lora_slot_indices:
+            off = tensor_offsets[idx]
+            lora_pairs.append((idx, tensors[off + 1], tensors[off + 2], slot_meta[idx][1]))
+            any_need_a = any_need_a or needs_grad[3 + off + 1]
+            any_need_b = any_need_b or needs_grad[3 + off + 2]
 
         (
             outs,
@@ -635,15 +690,15 @@ class _FusedSharedInputProjections(torch.autograd.Function):
             ws,
             lora_as,
             lora_bs,
-            lora_ranks,
-            lora_slot_indices,
-            tiny_slot_indices,
+            _lora_ranks,
+            _lora_slot_indices,
+            _tiny_slot_indices,
             h_cat,
             small_w_cat,
-            n_small_ws,
+            _n_small_ws,
         ) = _run_fused_shared_projections_fwd(x, ws_raw, lora_pairs, tiny_slots, out_widths, compute_dtype)
 
-        need_x = ctx.needs_input_grad[0]
+        need_x = needs_grad[0]
         save_b = need_x or any_need_a
         saved_h = h_cat if (any_need_b and h_cat is not None) else None
         saved_small_w = small_w_cat if (need_x and n_small_ws > 1) else None
@@ -657,11 +712,12 @@ class _FusedSharedInputProjections(torch.autograd.Function):
         )
         ctx.meta = (
             slot_meta,
-            tuple(tensor_offsets),
-            tuple(lora_slot_indices),
-            tuple(lora_ranks),
-            tuple(tiny_slot_indices),
-            frozenset(tiny_slot_indices),
+            tensor_offsets,
+            lora_slot_indices,
+            lora_ranks,
+            lora_pos,
+            tiny_slot_indices,
+            tiny_slot_set,
             x.shape,
             x.dtype,
             compute_dtype,
@@ -679,6 +735,7 @@ class _FusedSharedInputProjections(torch.autograd.Function):
             tensor_offsets,
             lora_slot_indices,
             lora_ranks,
+            lora_pos,
             tiny_slot_indices,
             tiny_slot_set,
             in_shape,
@@ -706,7 +763,6 @@ class _FusedSharedInputProjections(torch.autograd.Function):
         need_x = ctx.needs_input_grad[0]
         grad_tensors: list[torch.Tensor | None] = [None] * n_tensors
         h_slices = () if h_cat is None else ((h_cat,) if n_lora == 1 else torch.split(h_cat, lora_ranks, dim=1))
-        lora_pos = {slot_i: pos for pos, slot_i in enumerate(lora_slot_indices)}
 
         dys: list[torch.Tensor | None] = [None] * n_slots
         active_lora_dh_slots: list[tuple[int, int, float, int, int, torch.dtype | None, bool]] = []
@@ -1149,29 +1205,60 @@ def _apply_post_conv_residual(
     return (add_residual.float() + out.float()).to(out_dtype)
 
 
-def _maybe_prefetch_mlp_frozen_bank(
-    mlp: nn.Module, dtype: torch.dtype, n_tokens: int, *, extra_headroom_bytes: int = 0, bank=None
-) -> tuple[bool, object | None]:
-    """Overlap frozen ``gate_up_proj`` dequantization on a side stream with preceding attention, layernorm, router,
-    DeepEP dispatch, and token permute. Returns ``(prefetched, retry_bank)`` so callers skip a post-attention retry
-    when the layer has no frozen bank or ``gate_up_proj`` is already persistently cached, and reuse ``bank`` on retry."""
-    if bank is None:
-        if (
-            not getattr(mlp, "has_frozen_banks", False)
-            or not getattr(mlp, "_use_grouped_mm", False)
-            or not hasattr(mlp, "build_frozen_bank")
+def _cached_mlp_frozen_banks(mlp: nn.Module) -> tuple[object, ...]:
+    """Return cached ``(gate_up_proj[, down_proj])`` ``FrozenExpertBank`` descriptors, invalidated if buffers move."""
+    if (
+        not getattr(mlp, "has_frozen_banks", False)
+        or not getattr(mlp, "_use_grouped_mm", False)
+        or not hasattr(mlp, "build_frozen_bank")
+    ):
+        return ()
+    cached = getattr(mlp, "_inkling2_prefetch_banks_cache", None)
+    bufs = mlp._buffers
+    if cached is not None:
+        names, banks = cached
+        if all(
+            bufs.get(f"{name}_frozen_data") is bank.data
+            and bufs.get(f"{name}_frozen_scales") is bank.scales
+            and bufs.get(f"{name}_frozen_global") is bank.global_scale
+            for name, bank in zip(names, banks, strict=True)
         ):
-            return False, None
-        bank = mlp.build_frozen_bank("gate_up_proj")
-    status = try_prefetch_frozen_bank(
-        bank,
+            return banks
+    formats = getattr(mlp, "_frozen_formats", None)
+    names = ("gate_up_proj", "down_proj") if (formats is None or "down_proj" in formats) else ("gate_up_proj",)
+    banks = tuple(mlp.build_frozen_bank(name) for name in names)
+    mlp._inkling2_prefetch_banks_cache = (names, banks)
+    return banks
+
+
+def _maybe_prefetch_mlp_frozen_banks(
+    mlp: nn.Module,
+    dtype: torch.dtype,
+    n_tokens: int,
+    *,
+    extra_headroom_bytes: int = 0,
+    banks: tuple[object, ...] | None = None,
+    clear_existing: bool = True,
+    fallback_smaller: bool = False,
+    chain_from_bank=None,
+) -> tuple[bool, tuple[object, ...], object | None]:
+    """Overlap frozen ``gate_up_proj`` (+ ``down_proj`` when headroom permits) dequantization on a side stream with
+    preceding attention, layernorm, router, DeepEP dispatch, and token permute."""
+    if banks is None:
+        banks = _cached_mlp_frozen_banks(mlp)
+        if not banks:
+            return False, (), None
+    gate_up_ref = banks[0]
+    launched, retry_banks = try_prefetch_frozen_banks(
+        banks,
         dtype,
         n_tokens=n_tokens,
         extra_headroom_bytes=extra_headroom_bytes,
+        clear_existing=clear_existing,
+        fallback_smaller=fallback_smaller,
+        chain_from_bank=chain_from_bank,
     )
-    if status == 1:
-        return True, None
-    return False, (bank if status < 0 else None)
+    return launched > 0, retry_banks, gate_up_ref
 
 
 def _decoder_layer_blocks_forward(
@@ -1208,10 +1295,11 @@ def _decoder_layer_blocks_forward(
     early_attn_headroom = (512 << 20) + 8 * hidden_bytes
     prefetch_device = hidden_states.device
     prefetched = False
-    retry_bank = None
+    retry_banks: tuple[object, ...] = ()
+    gate_up_bank = None
     try:
         if cache is None:
-            prefetched, retry_bank = _maybe_prefetch_mlp_frozen_bank(
+            prefetched, retry_banks, gate_up_bank = _maybe_prefetch_mlp_frozen_banks(
                 self.mlp, dtype, n_tokens, extra_headroom_bytes=dispatch_headroom + early_attn_headroom
             )
         if isinstance(self, inkling2_modeling.Inkling2FullDecoderLayer):
@@ -1294,10 +1382,19 @@ def _decoder_layer_blocks_forward(
                 extra=extra,
                 skip_add_res_grad_box=attn_skip_box if defer_attn_res_grad else None,
             )
-        if retry_bank is not None:
-            prefetched, _ = _maybe_prefetch_mlp_frozen_bank(
-                self.mlp, dtype, n_tokens, extra_headroom_bytes=dispatch_headroom, bank=retry_bank
+        if retry_banks:
+            chain_from = gate_up_bank if (len(retry_banks) == 1 and retry_banks[0] is not gate_up_bank) else None
+            retry_launched, _, _ = _maybe_prefetch_mlp_frozen_banks(
+                self.mlp,
+                dtype,
+                n_tokens,
+                extra_headroom_bytes=dispatch_headroom,
+                banks=retry_banks,
+                clear_existing=not prefetched,
+                fallback_smaller=True,
+                chain_from_bank=chain_from,
             )
+            prefetched = prefetched or retry_launched
         skip_box: list[torch.Tensor | None] | None = [None] if (grad_enabled and residual.requires_grad) else None
         mlp_blocks = blocks
         emit_mask = 0
@@ -1334,14 +1431,17 @@ def _decoder_layer_blocks_forward(
             emit_last_skip_box=emit_last_box,
             prechecked_spec=mlp_spec,
         )
-        hidden_states = self.mlp(mlp_in)
+        mlp_in_needs_grad = mlp_in.requires_grad
+        mlp_in_ref = [mlp_in]
+        del mlp_in
+        hidden_states = self.mlp(mlp_in_ref.pop())
     finally:
-        if prefetched:
+        if prefetched or retry_banks:
             clear_prefetched_frozen_bank(prefetch_device)
     defer_res_grad = (
         fused_mlp_in
         and skip_box is not None
-        and mlp_in.requires_grad
+        and mlp_in_needs_grad
         and hidden_states.requires_grad
         and hidden_states.shape == residual.shape
     )
@@ -1390,16 +1490,29 @@ def _decoder_layer_forward(upstream):
             self.post_attention_convolution,
             self.post_mlp_convolution,
         )
+        use_blocks_fast = (
+            isinstance(self, _BLOCK_DECODER_LAYER_TYPES)
+            and args
+            and "block_states" not in kwargs
+            and isinstance(args[0], torch.Tensor)
+            and all(isinstance(b, torch.Tensor) and b.ndim == args[0].ndim for b in args[1:])
+        )
+        if (
+            use_blocks_fast
+            and not torch.nn.modules.module._global_forward_pre_hooks
+            and not torch.nn.modules.module._global_forward_hooks
+            and not any(_has_module_hooks(c) for c in convolutions)
+        ):
+            prev_positions = getattr(_doc_positions_tls, "positions", None)
+            _doc_positions_tls.positions = positions
+            try:
+                return _decoder_layer_blocks_forward(self, args[0], args[1:], kwargs)
+            finally:
+                _doc_positions_tls.positions = prev_positions
         for convolution in convolutions:
             convolution.document_positions = positions
         try:
-            if (
-                isinstance(self, _BLOCK_DECODER_LAYER_TYPES)
-                and args
-                and "block_states" not in kwargs
-                and isinstance(args[0], torch.Tensor)
-                and all(isinstance(b, torch.Tensor) and b.ndim == args[0].ndim for b in args[1:])
-            ):
+            if use_blocks_fast:
                 return _decoder_layer_blocks_forward(self, args[0], args[1:], kwargs)
             return upstream(self, *args, **kwargs)
         finally:
@@ -1464,7 +1577,7 @@ def _text_model_forward(upstream):
             and position_ids.ndim == 2
             and position_ids.shape[-1] > 1
             and (position_ids.shape[0] != 1 or batch_size != 1)
-            and getattr(position_ids, _RESTARTS_ATTR, None) is None
+            and getattr(position_ids, POSITION_RESTARTS_ATTR, None) is None
             and can_probe_cuda
         )
         if (
@@ -1478,7 +1591,7 @@ def _text_model_forward(upstream):
             if attention_mask is None:
                 all_ones = True
                 if need_pos_restart_probe:
-                    setattr(position_ids, _RESTARTS_ATTR, bool((position_ids[..., 1:] == 0).any()))
+                    setattr(position_ids, POSITION_RESTARTS_ATTR, bool((position_ids[..., 1:] == 0).any()))
             elif (
                 can_probe_mask
                 and need_pos_restart_probe
@@ -1489,11 +1602,11 @@ def _text_model_forward(upstream):
                 pos_rst_t = (position_ids[..., 1:] == 0).any()
                 mask_ok, pos_rst = torch.stack((mask_ok_t, pos_rst_t)).tolist()
                 all_ones = bool(mask_ok)
-                setattr(position_ids, _RESTARTS_ATTR, bool(pos_rst))
+                setattr(position_ids, POSITION_RESTARTS_ATTR, bool(pos_rst))
             else:
                 all_ones = bool((attention_mask == 1).all()) if can_probe_mask else False
                 if need_pos_restart_probe:
-                    setattr(position_ids, _RESTARTS_ATTR, bool((position_ids[..., 1:] == 0).any()))
+                    setattr(position_ids, POSITION_RESTARTS_ATTR, bool((position_ids[..., 1:] == 0).any()))
             if all_ones:
                 causal_mask_mapping = {
                     "full_attention": None,
@@ -1507,12 +1620,12 @@ def _text_model_forward(upstream):
                     "linear_attention": attention_mask.bool().contiguous(),
                 }
         elif need_pos_restart_probe:
-            setattr(position_ids, _RESTARTS_ATTR, bool((position_ids[..., 1:] == 0).any()))
+            setattr(position_ids, POSITION_RESTARTS_ATTR, bool((position_ids[..., 1:] == 0).any()))
         if inputs_embeds is None:
             inputs_embeds = self.embed_tokens(input_ids)
         if position_ids is None:
             position_ids = torch.arange(inputs_embeds.shape[1], device=inputs_embeds.device).unsqueeze(0)
-            setattr(position_ids, _RESTARTS_ATTR, False)
+            setattr(position_ids, POSITION_RESTARTS_ATTR, False)
         if causal_mask_mapping is None:
             mask_kwargs = {
                 "config": self.config,
@@ -1581,10 +1694,10 @@ def crossing_taps(position_ids: torch.Tensor, kernel_size: int) -> tuple[tuple[i
 
 
 def _has_restart(position_ids: torch.Tensor) -> bool:
-    restarts = getattr(position_ids, _RESTARTS_ATTR, None)
+    restarts = getattr(position_ids, POSITION_RESTARTS_ATTR, None)
     if restarts is None:
         restarts = positions_restart(position_ids)
-        setattr(position_ids, _RESTARTS_ATTR, restarts)
+        setattr(position_ids, POSITION_RESTARTS_ATTR, restarts)
     return restarts
 
 
@@ -1592,6 +1705,8 @@ def _resolve_conv_positions(convolution, hidden_states: torch.Tensor) -> torch.T
     """Validate ``document_positions`` against the packed-row contract and return the single ``[1, N]`` row when
     document-boundary masking applies, else None."""
     positions = getattr(convolution, "document_positions", None)
+    if positions is None:
+        positions = getattr(_doc_positions_tls, "positions", None)
     if positions is None or positions.dim() != 2:
         return None
     if positions.shape[0] != 1:
@@ -1693,7 +1808,7 @@ def _dynamic_short_convolution_forward(upstream):
         dynamic_weights = dynamic_weights.view(batch_size, seq_len, self.num_heads, 1, kernel_size)
         weights = self.static_weight.float().T.view(self.num_heads, -1, kernel_size) + dynamic_weights
         # The tap at lag l reads the token l back, which is in this token's document only while l <= its position.
-        positions = self.document_positions[0]
+        positions = positions[0]
         reach = positions[:, None] >= torch.arange(kernel_size, device=positions.device)
         weights = weights * reach[None, :, None, None, :]
 
@@ -2041,21 +2156,70 @@ def _run_fused_gated_attention(
     heads, head_dim = query_states.shape[1], query_states.shape[3]
     fused_gate = gate_logits.shape == (*input_shape, heads * head_dim) and gate_logits.device == query_states.device
     output_gate = gate_logits.reshape(*input_shape, heads, head_dim) if fused_gate else None
-    attn_output, attn_weights = inkling2_relative_flex_attention(
-        attn_mod,
-        query_states,
-        key_states,
-        value_states,
-        attention_mask,
-        dropout=0.0,
-        scaling=attn_mod.scaling,
-        sliding_window=attn_mod.sliding_window,
-        position_bias=position_bias,
-        sinks=sinks,
-        output_gate=output_gate,
-        overwrite_bias=fresh_internal_bias,
-        **kwargs,
+    batch_sz, seq_len = input_shape[0], input_shape[1]
+    triton_mask_ok = attention_mask is None or (
+        attention_mask.ndim == 2
+        and attention_mask.device == query_states.device
+        and attention_mask.shape == (batch_sz, seq_len)
     )
+    direct_triton = (
+        position_ids is not None
+        and position_bias is not None
+        and position_ids.device == query_states.device
+        and triton_mask_ok
+        and key_states.shape[2] == seq_len
+        and (
+            supports_factorized_inkling2_attention(
+                query_states,
+                key_states,
+                value_states,
+                position_bias.relative_states,
+                position_bias.proj,
+                sinks,
+                output_gate=output_gate,
+            )
+            if isinstance(position_bias, FactorizedRelativeBias)
+            else supports_fused_inkling2_attention(
+                query_states,
+                key_states,
+                value_states,
+                position_bias,
+                sinks,
+                output_gate=output_gate,
+            )
+        )
+    )
+    if direct_triton:
+        attn_output = run_triton_inkling2_attention(
+            query_states,
+            key_states,
+            value_states,
+            position_bias,
+            sinks,
+            position_ids,
+            attention_mask,
+            attn_mod.sliding_window,
+            attn_mod.scaling,
+            output_gate=output_gate,
+            overwrite_bias=fresh_internal_bias,
+        )
+        attn_weights = None
+    else:
+        attn_output, attn_weights = inkling2_relative_flex_attention(
+            attn_mod,
+            query_states,
+            key_states,
+            value_states,
+            attention_mask,
+            dropout=0.0,
+            scaling=attn_mod.scaling,
+            sliding_window=attn_mod.sliding_window,
+            position_bias=position_bias,
+            sinks=sinks,
+            output_gate=output_gate,
+            overwrite_bias=fresh_internal_bias,
+            **kwargs,
+        )
     attn_output = attn_output.reshape(*input_shape, -1)
     if not attn_output.is_contiguous():
         attn_output = attn_output.contiguous()

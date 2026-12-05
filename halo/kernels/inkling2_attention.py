@@ -425,7 +425,8 @@ def _inkling2_attn_fwd_kernel(
             alpha = tl.math.exp2(m_i - m_ij)
             p = tl.math.exp2(s_log2 - m_ij[:, None])
             l_i = l_i * alpha + tl.sum(p, axis=1)
-            acc = acc * alpha[:, None] + tl.dot(p.to(v.dtype), v, input_precision=INPUT_PRECISION)
+            acc = acc * alpha[:, None]
+            acc = tl.dot(p.to(v.dtype), v, acc=acc, input_precision=INPUT_PRECISION)
             m_i = m_ij
             k0 += BLOCK_N_FAR
 
@@ -454,12 +455,27 @@ def _inkling2_attn_fwd_kernel(
                 k = tl.load(k_base + k_off, mask=k_in[:, None] & d_in[None, :], other=0.0)
                 v = tl.load(v_base + v_off, mask=k_in[:, None] & d_in[None, :], other=0.0)
 
-        qk = tl.dot(q, tl.trans(k), input_precision=INPUT_PRECISION)
-        use_fast_near = ((k0 >= fast_near_lo) & (k0 <= fast_near_hi)) if (not HAS_FAR and not HAS_PAD_MASK) else False
-        if use_fast_near:
-            bias_ptrs = bias_row_ptrs - offs_n[None, :].to(tl.int64)
-            bias = tl.load(bias_ptrs).to(tl.float32)
-            s_log2 = qk * scale_log2 + bias * _RCP_LN2
+        bias_ptrs = bias_row_ptrs - offs_n[None, :].to(tl.int64)
+        if not HAS_FAR and not HAS_PAD_MASK:
+            use_fast_near = (k0 >= fast_near_lo) & (k0 <= fast_near_hi)
+            if use_fast_near:
+                bias = tl.load(bias_ptrs)
+            else:
+                dist = offs_m[:, None] - offs_n[None, :]
+                if EVEN_L:
+                    valid_pair_pre = (dist >= 0) & (offs_n[None, :] >= first_q[:, None])
+                else:
+                    valid_pair_pre = q_in[:, None] & (dist >= 0) & (offs_n[None, :] >= first_q[:, None])
+                bias = tl.load(bias_ptrs, mask=valid_pair_pre & (dist < extent), other=0.0)
+            qk = tl.dot(q, tl.trans(k), input_precision=INPUT_PRECISION)
+            s_log2 = qk * scale_log2 + bias.to(tl.float32) * _RCP_LN2
+            if not use_fast_near:
+                dist = offs_m[:, None] - offs_n[None, :]
+                if EVEN_L:
+                    valid_pair = (dist >= 0) & (offs_n[None, :] >= first_q[:, None])
+                else:
+                    valid_pair = q_in[:, None] & (dist >= 0) & (offs_n[None, :] >= first_q[:, None])
+                s_log2 = tl.where(valid_pair, s_log2, float("-inf"))
         else:
             dist = offs_m[:, None] - offs_n[None, :]
             if EVEN_L:
@@ -472,17 +488,15 @@ def _inkling2_attn_fwd_kernel(
                 else:
                     valid_k = tl.load(valid_base + offs_n, mask=k_in, other=0) > 0
                 valid_pair = valid_pair & valid_k[None, :]
-
-            bias_mask = valid_pair & (dist < extent)
-            bias_ptrs = bias_row_ptrs - offs_n[None, :].to(tl.int64)
-            bias = tl.load(bias_ptrs, mask=bias_mask, other=0.0).to(tl.float32)
-
-            s_log2 = tl.where(valid_pair, qk * scale_log2 + bias * _RCP_LN2, float("-inf"))
+            bias = tl.load(bias_ptrs, mask=valid_pair & (dist < extent), other=0.0)
+            qk = tl.dot(q, tl.trans(k), input_precision=INPUT_PRECISION)
+            s_log2 = tl.where(valid_pair, qk * scale_log2 + bias.to(tl.float32) * _RCP_LN2, float("-inf"))
         m_ij = tl.maximum(m_i, tl.max(s_log2, axis=1))
         alpha = tl.math.exp2(m_i - m_ij)
         p = tl.math.exp2(s_log2 - m_ij[:, None])
         l_i = l_i * alpha + tl.sum(p, axis=1)
-        acc = acc * alpha[:, None] + tl.dot(p.to(v.dtype), v, input_precision=INPUT_PRECISION)
+        acc = acc * alpha[:, None]
+        acc = tl.dot(p.to(v.dtype), v, acc=acc, input_precision=INPUT_PRECISION)
         m_i = m_ij
         k0 += BLOCK_N
 
@@ -490,13 +504,15 @@ def _inkling2_attn_fwd_kernel(
     if HAS_GATE:
         g_ptrs = gate_ptr + b * stride_gb + h * stride_gh + offs_m[:, None].to(tl.int64) * stride_gl + offs_d[None, :]
         if EVEN_L and EVEN_D:
-            g = tl.load(g_ptrs).to(tl.float32)
+            g = tl.load(g_ptrs, eviction_policy="evict_first").to(tl.float32)
         elif EVEN_L:
-            g = tl.load(g_ptrs, mask=d_in[None, :], other=0.0).to(tl.float32)
+            g = tl.load(g_ptrs, mask=d_in[None, :], other=0.0, eviction_policy="evict_first").to(tl.float32)
         elif EVEN_D:
-            g = tl.load(g_ptrs, mask=q_in[:, None], other=0.0).to(tl.float32)
+            g = tl.load(g_ptrs, mask=q_in[:, None], other=0.0, eviction_policy="evict_first").to(tl.float32)
         else:
-            g = tl.load(g_ptrs, mask=q_in[:, None] & d_in[None, :], other=0.0).to(tl.float32)
+            g = tl.load(g_ptrs, mask=q_in[:, None] & d_in[None, :], other=0.0, eviction_policy="evict_first").to(
+                tl.float32
+            )
         out = out * tl.sigmoid(g)
 
     o_ptrs = out_ptr + b * stride_ob + h * stride_oh + offs_m[:, None].to(tl.int64) * stride_ol + offs_d[None, :]
@@ -723,6 +739,7 @@ def _inkling2_attn_bwd_dq_dbias_kernel(
     HAS_FAR: tl.constexpr,
     COMPUTE_DQ: tl.constexpr,
     COMPUTE_DBIAS: tl.constexpr,
+    IN_PLACE_DBIAS: tl.constexpr,
     EVEN_D: tl.constexpr,
     EVEN_L: tl.constexpr,
     INPUT_PRECISION: tl.constexpr,
@@ -776,7 +793,7 @@ def _inkling2_attn_bwd_dq_dbias_kernel(
     k_base = k_ptr + b * stride_kb + kv_h * stride_kh
     v_base = v_ptr + b * stride_vb + kv_h * stride_vh
     bias_base = bias_ptr + b * stride_bb + h * stride_bh
-    if COMPUTE_DBIAS:
+    if COMPUTE_DBIAS and not IN_PLACE_DBIAS:
         dbias_base = dbias_ptr + b * stride_dbb + h * stride_dbh
     if HAS_PAD_MASK:
         valid_base = valid_ptr + b * seq_len
@@ -815,7 +832,7 @@ def _inkling2_attn_bwd_dq_dbias_kernel(
                         valid_pair = valid_pair & valid_k[None, :]
                     p = tl.math.exp2(tl.where(valid_pair, qk * scale_log2 - lse_log2[:, None], float("-inf")))
                 ds = p * (dp - delta[:, None])
-                dq += tl.dot(ds.to(k.dtype), k, input_precision=INPUT_PRECISION)
+                dq = tl.dot(ds.to(k.dtype), k, acc=dq, input_precision=INPUT_PRECISION)
                 k0 += BLOCK_N_FAR
         elif far_end > k0:
             steps = (far_end - k0 + BLOCK_N_FAR - 1) // BLOCK_N_FAR
@@ -823,7 +840,7 @@ def _inkling2_attn_bwd_dq_dbias_kernel(
 
     k0_near = k0
     bias_row_ptrs = bias_base + offs_m[:, None].to(tl.int64) * (stride_bq + 1)
-    if COMPUTE_DBIAS:
+    if COMPUTE_DBIAS and not IN_PLACE_DBIAS:
         dbias_row_ptrs = dbias_base + offs_m[:, None].to(tl.int64) * (stride_dbq + 1)
     while k0 < k_end:
         offs_n = k0 + tl.arange(0, BLOCK_N)
@@ -877,10 +894,13 @@ def _inkling2_attn_bwd_dq_dbias_kernel(
                 store_mask = ge0 & in_ext
             else:
                 store_mask = q_in[:, None] & ge0 & in_ext
-            dbias_ptrs = dbias_row_ptrs - offs_n[None, :].to(tl.int64)
-            tl.store(dbias_ptrs, ds.to(dbias_ptr.dtype.element_ty), mask=store_mask)
+            if IN_PLACE_DBIAS:
+                tl.store(bias_ptrs, ds.to(bias_ptr.dtype.element_ty), mask=store_mask)
+            else:
+                dbias_ptrs = dbias_row_ptrs - offs_n[None, :].to(tl.int64)
+                tl.store(dbias_ptrs, ds.to(dbias_ptr.dtype.element_ty), mask=store_mask)
         if COMPUTE_DQ:
-            dq += tl.dot(ds.to(k.dtype), k, input_precision=INPUT_PRECISION)
+            dq = tl.dot(ds.to(k.dtype), k, acc=dq, input_precision=INPUT_PRECISION)
         k0 += BLOCK_N
 
     if COMPUTE_DBIAS:
@@ -888,7 +908,9 @@ def _inkling2_attn_bwd_dq_dbias_kernel(
         unvisited_start = q0 - k0_near + 1
         if unvisited_start < extent:
             d0 = (unvisited_start // BLOCK_N) * BLOCK_N
-            zeros_tile = tl.zeros([BLOCK_M, BLOCK_N], dtype=dbias_ptr.dtype.element_ty)
+            zeros_tile = tl.zeros(
+                [BLOCK_M, BLOCK_N], dtype=bias_ptr.dtype.element_ty if IN_PLACE_DBIAS else dbias_ptr.dtype.element_ty
+            )
             row_tail_start = offs_m[:, None] - k0_near + 1
             while d0 < extent:
                 offs_e = d0 + tl.arange(0, BLOCK_N)
@@ -896,7 +918,10 @@ def _inkling2_attn_bwd_dq_dbias_kernel(
                     zero_mask = (offs_e[None, :] >= row_tail_start) & (offs_e[None, :] < extent)
                 else:
                     zero_mask = q_in[:, None] & (offs_e[None, :] >= row_tail_start) & (offs_e[None, :] < extent)
-                zero_ptrs = dbias_base + offs_m[:, None].to(tl.int64) * stride_dbq + offs_e[None, :].to(tl.int64)
+                if IN_PLACE_DBIAS:
+                    zero_ptrs = bias_base + offs_m[:, None].to(tl.int64) * stride_bq + offs_e[None, :].to(tl.int64)
+                else:
+                    zero_ptrs = dbias_base + offs_m[:, None].to(tl.int64) * stride_dbq + offs_e[None, :].to(tl.int64)
                 tl.store(zero_ptrs, zeros_tile, mask=zero_mask)
                 d0 += BLOCK_N
 
@@ -906,13 +931,18 @@ def _inkling2_attn_bwd_dq_dbias_kernel(
             dq_ptr + b * stride_dqb + h * stride_dqh + offs_m[:, None].to(tl.int64) * stride_dql + offs_d[None, :]
         )
         if EVEN_L and EVEN_D:
-            tl.store(dq_ptrs, dq.to(dq_ptr.dtype.element_ty))
+            tl.store(dq_ptrs, dq.to(dq_ptr.dtype.element_ty), eviction_policy="evict_first")
         elif EVEN_L:
-            tl.store(dq_ptrs, dq.to(dq_ptr.dtype.element_ty), mask=d_in[None, :])
+            tl.store(dq_ptrs, dq.to(dq_ptr.dtype.element_ty), mask=d_in[None, :], eviction_policy="evict_first")
         elif EVEN_D:
-            tl.store(dq_ptrs, dq.to(dq_ptr.dtype.element_ty), mask=q_in[:, None])
+            tl.store(dq_ptrs, dq.to(dq_ptr.dtype.element_ty), mask=q_in[:, None], eviction_policy="evict_first")
         else:
-            tl.store(dq_ptrs, dq.to(dq_ptr.dtype.element_ty), mask=q_in[:, None] & d_in[None, :])
+            tl.store(
+                dq_ptrs,
+                dq.to(dq_ptr.dtype.element_ty),
+                mask=q_in[:, None] & d_in[None, :],
+                eviction_policy="evict_first",
+            )
 
 
 @triton.jit(
@@ -1112,14 +1142,15 @@ def _inkling2_attn_bwd_dkv_kernel(
             bias = tl.load(bias_ptrs, mask=bias_mask, other=0.0)
 
             qk = tl.dot(q, tl.trans(k), input_precision=INPUT_PRECISION)
+            if COMPUTE_DK:
+                dp = tl.dot(do, tl.trans(v), input_precision=INPUT_PRECISION)
             s_shifted = qk * scale_log2 + (bias.to(tl.float32) * _RCP_LN2 - lse_log2[:, None])
             p = tl.math.exp2(tl.where(valid_pair, s_shifted, float("-inf")))
             if COMPUTE_DV:
-                dv += tl.dot(tl.trans(p.to(do.dtype)), do, input_precision=INPUT_PRECISION)
+                dv = tl.dot(tl.trans(p.to(do.dtype)), do, acc=dv, input_precision=INPUT_PRECISION)
             if COMPUTE_DK:
-                dp = tl.dot(do, tl.trans(v), input_precision=INPUT_PRECISION)
                 ds = p * (dp - delta[:, None])
-                dk += tl.dot(tl.trans(ds.to(q.dtype)), q, input_precision=INPUT_PRECISION)
+                dk = tl.dot(tl.trans(ds.to(q.dtype)), q, acc=dk, input_precision=INPUT_PRECISION)
             q0 += BLOCK_M
 
         # Far Q blocks: q - k >= extent and strictly causal, so no position bias is read.
@@ -1153,6 +1184,8 @@ def _inkling2_attn_bwd_dkv_kernel(
                         delta = tl.load(delta_ptr + delta_base + offs_m, mask=q_in, other=0.0)
 
                 qk = tl.dot(q, tl.trans(k), input_precision=INPUT_PRECISION)
+                if COMPUTE_DK:
+                    dp = tl.dot(do, tl.trans(v), input_precision=INPUT_PRECISION)
                 use_fast_far = (fast_far_block & (q0 + BLOCK_M <= q_end)) if not HAS_PAD_MASK else False
                 if use_fast_far:
                     p = tl.math.exp2(qk * scale_log2 - lse_log2[:, None])
@@ -1168,11 +1201,10 @@ def _inkling2_attn_bwd_dkv_kernel(
                         valid_pair = q_in[:, None] & k_active[None, :] & (offs_n[None, :] >= first_q[:, None])
                     p = tl.math.exp2(tl.where(valid_pair, qk * scale_log2 - lse_log2[:, None], float("-inf")))
                 if COMPUTE_DV:
-                    dv += tl.dot(tl.trans(p.to(do.dtype)), do, input_precision=INPUT_PRECISION)
+                    dv = tl.dot(tl.trans(p.to(do.dtype)), do, acc=dv, input_precision=INPUT_PRECISION)
                 if COMPUTE_DK:
-                    dp = tl.dot(do, tl.trans(v), input_precision=INPUT_PRECISION)
                     ds = p * (dp - delta[:, None])
-                    dk += tl.dot(tl.trans(ds.to(q.dtype)), q, input_precision=INPUT_PRECISION)
+                    dk = tl.dot(tl.trans(ds.to(q.dtype)), q, acc=dk, input_precision=INPUT_PRECISION)
                 q0 += BLOCK_M
 
     if COMPUTE_DK:
@@ -1626,6 +1658,12 @@ def _launch_bwd_dq_chunk(
     even_l = seq_len % dq_bm == 0
     dq_buf = grad_q if grad_q is not None else query
     db_buf = grad_bias if grad_bias is not None else position_bias
+    in_place_dbias = (
+        grad_bias is not None
+        and grad_bias.data_ptr() == position_bias.data_ptr()
+        and grad_bias.dtype == position_bias.dtype
+        and grad_bias.stride() == position_bias.stride()
+    )
     valid_buf = valid if valid is not None else first
     grid_q = (batch * heads, triton.cdiv(seq_len, dq_bm))
     sq0, sq1, sq2, _ = query.stride()
@@ -1696,6 +1734,7 @@ def _launch_bwd_dq_chunk(
         has_far,
         grad_q is not None,
         grad_bias is not None,
+        in_place_dbias,
         even_d,
         even_l,
         input_precision,
@@ -1763,6 +1802,7 @@ def _launch_bwd_dq_chunk(
                 "HAS_FAR": has_far,
                 "COMPUTE_DQ": grad_q is not None,
                 "COMPUTE_DBIAS": grad_bias is not None,
+                "IN_PLACE_DBIAS": in_place_dbias,
                 "EVEN_D": even_d,
                 "EVEN_L": even_l,
                 "INPUT_PRECISION": input_precision,
@@ -2843,6 +2883,7 @@ def warm_inkling2_attention_kernels(
                 delta0 = torch.zeros((1, heads, seq_len), device=device, dtype=torch.float32)
                 dq0 = _alloc_grad_matching_layout(q0)
                 db0 = torch.zeros_like(b0)
+                b0_ip = torch.zeros_like(b0)
                 for wide_far in (False, True):
                     for gated_far in (False, True):
                         for lse_opt in (lse0, None):
@@ -2864,12 +2905,12 @@ def warm_inkling2_attention_kernels(
                                 has_far=True,
                                 use_wide_far=wide_far,
                             )
-                    for db_far in (db0, None):
+                    for db_far in (db0, b0_ip, None):
                         _launch_bwd_dq_chunk(
                             q0,
                             k0,
                             v0,
-                            b0,
+                            b0_ip if db_far is b0_ip else b0,
                             go0,
                             lse0,
                             delta0,
@@ -2903,6 +2944,25 @@ def warm_inkling2_attention_kernels(
                         has_far=False,
                         use_wide_far=False,
                     )
+                _launch_bwd_dq_chunk(
+                    q0,
+                    k0,
+                    v0,
+                    b0_ip,
+                    go0,
+                    lse0,
+                    delta0,
+                    first,
+                    valid,
+                    dq0,
+                    b0_ip,
+                    float(scaling),
+                    padded,
+                    even_d,
+                    input_precision,
+                    has_far=False,
+                    use_wide_far=False,
+                )
                 dk0 = _alloc_grad_matching_layout(k0)
                 dv0 = _alloc_grad_matching_layout(v0)
                 for has_far_dkv in (False, True):

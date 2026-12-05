@@ -6,6 +6,8 @@ KV-cache decode step runs the eager attention."""
 from __future__ import annotations
 
 import logging
+import threading
+from collections import OrderedDict
 from typing import NamedTuple
 
 import torch
@@ -41,6 +43,12 @@ INKLING2_RELATIVE_FLEX = "inkling2_relative_flex"
 _BLOCK_MASKS_ATTR = "_inkling2_relative_flex_block_masks"
 _PACKED_BLOCK_MASK_ATTR = "_inkling2_relative_flex_packed_block_mask"
 _TRITON_SCHEDULE_ATTR = "_inkling2_triton_attn_schedule"
+POSITION_RESTARTS_ATTR = "_inkling2_restarts"
+_MAX_STATIC_TRITON_SCHEDULES = 32
+_static_triton_schedules_lock = threading.Lock()
+_static_triton_schedules: OrderedDict[
+    tuple[torch.device, int | None, int, int, int], tuple[torch.Tensor, torch.Tensor]
+] = OrderedDict()
 
 # Inkling-2-Mini's are transformers' copies of Inkling 2's, classes of their own.
 _ATTENTION_CLASSES = (
@@ -104,11 +112,86 @@ def _triton_attention_schedule(
     if entry is not None and entry[0] is padding_mask:
         return entry[1], entry[2], entry[3]
 
-    first = _first_keys(position_ids, window, batch, length).contiguous()
     valid = None if padding_mask is None else padding_mask.bool().to(torch.int8).contiguous()
-    kv_q_end = resolve_kv_q_end(first, block_n)
+    no_restarts = getattr(position_ids, POSITION_RESTARTS_ATTR, None) is False
+    capturing = position_ids.is_cuda and torch.cuda.is_current_stream_capturing()
+    if no_restarts and not capturing:
+        static_key = (position_ids.device, window, batch, length, block_n)
+        with _static_triton_schedules_lock:
+            static_entry = _static_triton_schedules.get(static_key)
+            if static_entry is not None:
+                _static_triton_schedules.move_to_end(static_key)
+        if static_entry is not None:
+            first, kv_q_end = static_entry
+        else:
+            if window is None:
+                first = torch.zeros((batch, length), device=position_ids.device, dtype=torch.int32)
+            else:
+                index = torch.arange(length, device=position_ids.device, dtype=torch.int32)
+                first = torch.clamp(index - (window - 1), min=0).unsqueeze(0).expand(batch, -1).contiguous()
+            kv_q_end = resolve_kv_q_end(first, block_n)
+            with _static_triton_schedules_lock:
+                _static_triton_schedules[static_key] = (first, kv_q_end)
+                _static_triton_schedules.move_to_end(static_key)
+                while len(_static_triton_schedules) > _MAX_STATIC_TRITON_SCHEDULES:
+                    _static_triton_schedules.popitem(last=False)
+    else:
+        first = _first_keys(position_ids, window, batch, length).contiguous()
+        kv_q_end = resolve_kv_q_end(first, block_n)
     cache[key] = (padding_mask, first, valid, kv_q_end)
     return first, valid, kv_q_end
+
+
+def run_triton_inkling2_attention(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    position_bias: torch.Tensor | FactorizedRelativeBias,
+    sinks: torch.Tensor,
+    position_ids: torch.Tensor,
+    attention_mask: torch.Tensor | None,
+    sliding_window: int | None,
+    scaling: float,
+    *,
+    output_gate: torch.Tensor | None = None,
+    overwrite_bias: bool = False,
+) -> torch.Tensor:
+    """Direct Triton attention dispatch for callers that already verified shapes, dtypes, and ``uses_fused_inkling2_attention``."""
+    batch, _, length, head_dim = query.shape
+    block_n = resolve_inkling2_attention_block_n(query.dtype, head_dim)
+    first, valid, kv_q_end = _triton_attention_schedule(
+        position_ids, attention_mask, sliding_window, batch, length, block_n
+    )
+    if isinstance(position_bias, FactorizedRelativeBias):
+        relative_states, proj = position_bias
+        return fused_inkling2_attention_factorized(
+            query,
+            key,
+            value,
+            relative_states,
+            proj,
+            sinks,
+            first,
+            valid,
+            kv_q_end,
+            scaling,
+            output_gate=output_gate,
+            has_far=sliding_window is None or sliding_window > proj.shape[1],
+        )
+    return fused_inkling2_attention(
+        query,
+        key,
+        value,
+        position_bias,
+        sinks,
+        first,
+        valid,
+        kv_q_end,
+        scaling,
+        output_gate=output_gate,
+        has_far=sliding_window is None or sliding_window > position_bias.shape[-1],
+        overwrite_bias=overwrite_bias,
+    )
 
 
 def _row_block_mask(first: torch.Tensor, valid: torch.Tensor) -> BlockMask:
@@ -309,6 +392,7 @@ def inkling2_relative_flex_attention(
         )
     if position_ids is None:
         position_ids = torch.arange(length, device=query.device).unsqueeze(0)
+        setattr(position_ids, POSITION_RESTARTS_ATTR, False)
     if attention_mask is not None and attention_mask.dim() != 2:
         raise ValueError(f"{INKLING2_RELATIVE_FLEX} takes a 2D padding mask, got shape {tuple(attention_mask.shape)}.")
 

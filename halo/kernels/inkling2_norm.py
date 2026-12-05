@@ -15,6 +15,7 @@ _SUPPORTED_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 _MAX_HEAD_DIM = 1024
 # A kernel reads a module-level value only as a constexpr.
 _L2_CLIP_EPS = tl.constexpr(1e-6)
+_LN2 = tl.constexpr(0.6931471805599453)
 
 
 def _block_rows(block_d: int) -> int:
@@ -160,14 +161,15 @@ def _l2_clip_fwd_kernel(
         # Match upstream's bf16 cast between l2_clip and log_scale in registers.
         y = y.to(out_ptr.dtype.element_ty).to(tl.float32)
         pos = tl.load(pos_ptr + b * pos_batch_stride + t * pos_seq_stride, mask=tok_mask, other=0).to(tl.float32)
-        ratio = tl.maximum((pos + 1.0) / n_floor, 1.0)
-        tau = 1.0 + alpha * tl.log(ratio)
+        inv_n_floor = 1.0 / n_floor
+        ratio = tl.maximum((pos + 1.0) * inv_n_floor, 1.0)
+        tau = 1.0 + (alpha * _LN2) * tl.log2(ratio)
         y = y * tau[:, None]
     if TRANSPOSE_OUT:  # noqa: SIM108
         out_row = (b * num_heads + head) * seq_len + t
     else:
         out_row = row_idx
-    if TRANSPOSE_OUT or EVICT_STREAMING:
+    if EVICT_STREAMING:
         tl.store(
             out_ptr + out_row[:, None] * dim + cols[None, :],
             y.to(out_ptr.dtype.element_ty),
@@ -227,7 +229,7 @@ def _l2_clip_bwd_kernel(
         dy_row = (b * num_heads + head) * seq_len + t
     else:
         dy_row = row_idx
-    if TRANSPOSE_OUT or EVICT_STREAMING:
+    if EVICT_STREAMING:
         dy = tl.load(
             dy_ptr + dy_row[:, None] * dim + cols[None, :], mask=mask, other=0.0, eviction_policy="evict_first"
         ).to(tl.float32)
@@ -236,8 +238,9 @@ def _l2_clip_bwd_kernel(
 
     if HAS_LOG_SCALE:
         pos = tl.load(pos_ptr + b * pos_batch_stride + t * pos_seq_stride, mask=tok_mask, other=0).to(tl.float32)
-        ratio = tl.maximum((pos + 1.0) / n_floor, 1.0)
-        tau = 1.0 + alpha * tl.log(ratio)
+        inv_n_floor = 1.0 / n_floor
+        ratio = tl.maximum((pos + 1.0) * inv_n_floor, 1.0)
+        tau = 1.0 + (alpha * _LN2) * tl.log2(ratio)
 
     if HAS_SCALE:
         if EVEN_D:
@@ -249,7 +252,7 @@ def _l2_clip_bwd_kernel(
         # When scale is frozen (LoRA), backward reads saved (out, norm) instead of pre-norm x: tau cancels in
         # dot = sum((dy * tau) * (y_out / tau)) = sum(dy * y_out), avoiding 128 vector divisions per row.
         norm = tl.load(norm_ptr + head * n_tokens + tok_off, mask=tok_mask, other=0.0, eviction_policy="evict_first")
-        if TRANSPOSE_OUT or EVICT_STREAMING:
+        if EVICT_STREAMING:
             y_out = tl.load(
                 x_or_out_ptr + dy_row[:, None] * dim + cols[None, :],
                 mask=mask,
@@ -264,13 +267,14 @@ def _l2_clip_bwd_kernel(
         c = tl.where(clipped, raw_c, 1.0)
         dot = tl.sum(dy * y_out, axis=1)
         safe_norm = tl.maximum(norm, 1e-12)
-        proj = tl.where(clipped, dot / (safe_norm * threshold), 0.0)
+        inv_threshold = 1.0 / threshold
         if HAS_LOG_SCALE:
-            du = dy * (tau * c)[:, None] - y_out * (proj / tau)[:, None]
+            proj = tl.where(clipped, (dot * inv_threshold) / (safe_norm * tau), 0.0)
+            du = dy * (tau * c)[:, None] - y_out * proj[:, None]
         else:
+            proj = tl.where(clipped, (dot * inv_threshold) / safe_norm, 0.0)
             du = dy * c[:, None] - y_out * proj[:, None]
     else:
-        g = dy * tau[:, None] if HAS_LOG_SCALE else dy
         if EVICT_STREAMING:
             x = tl.load(
                 x_or_out_ptr + row_idx[:, None] * dim + cols[None, :],
@@ -286,10 +290,12 @@ def _l2_clip_bwd_kernel(
         raw_c = threshold / denom
         clipped = raw_c < 1.0
         c = tl.where(clipped, raw_c, 1.0)
-        dot = tl.sum(g * u, axis=1)
+        dot = tl.sum(dy * u, axis=1)
+        if HAS_LOG_SCALE:
+            dot = dot * tau
         safe_norm = tl.maximum(norm, 1e-12)
         proj = tl.where(clipped, (c * dot) / (safe_norm * denom), 0.0)
-        du = g * c[:, None] - u * proj[:, None]
+        du = dy * ((tau * c) if HAS_LOG_SCALE else c)[:, None] - u * proj[:, None]
 
     if WRITE_X:
         dx = du * s[None, :] if HAS_SCALE else du

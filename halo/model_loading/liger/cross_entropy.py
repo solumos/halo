@@ -5,8 +5,11 @@ from __future__ import annotations
 
 import functools
 import inspect
+import math
+import threading
 from collections.abc import Callable
 from types import MethodType
+from typing import NamedTuple
 
 import torch
 import torch.nn as nn
@@ -71,12 +74,90 @@ _COMPACT_MIN_ROWS = 256
 _FLCE_COMPACT_MIN_ROWS = _COMPACT_MIN_ROWS
 _COMPACT_MIN_LOGITS = 32_000_000
 _COMPACT_MAX_KEEP_RATIO = 0.90
-_FLCE_WORK_ROWS_ALIGN = 16
+_FLCE_WORK_ROWS_ALIGN = 64
+_COMPACT_SCATTER_BLOCK = 1024
+_COMPACT_RING_SIZE = 4
 _UPSTREAM_LCE_HOIST_ATTR = "_halo_upstream_lce_hoist"
 
 # Single-step handoff from an upstream Liger ``lce_forward`` pre-forward hoist into ``liger_fused_linear_cross_entropy``,
 # keyed on ``(data_ptr, numel, device)`` and cleared in ``finally`` so a stale entry can never match another tensor.
 _stashed_precomputed_active: tuple[int, int, torch.device, torch.Tensor | None, int | None] | None = None
+_compact_lock = threading.Lock()
+_compact_streams: dict[int, torch.cuda.Stream] = {}
+_compact_host_rings: dict[int, list[tuple[torch.Tensor, torch.cuda.Event]]] = {}
+_compact_ring_cursor: dict[int, int] = {}
+
+
+class _PrecompactedLabels(NamedTuple):
+    target_flat: torch.Tensor
+    valid_idx_buf: torch.Tensor
+    n_valid_host: torch.Tensor
+    done_event: torch.cuda.Event
+    n_rows: int
+    ignore_index: int
+    device: torch.device
+
+
+@triton.jit(do_not_specialize=["n_rows"])
+def _scatter_valid_indices_kernel(mask_ptr, pos_ptr, out_ptr, n_rows, BLOCK_SIZE: tl.constexpr):
+    pid = tl.program_id(0)
+    offs = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    in_bounds = offs < n_rows
+    valid = tl.load(mask_ptr + offs, mask=in_bounds, other=0) != 0
+    dest = tl.load(pos_ptr + offs, mask=in_bounds & valid, other=1) - 1
+    tl.store(out_ptr + dest, offs.to(tl.int64), mask=in_bounds & valid)
+
+
+def _launch_async_label_compaction(shift_labels: torch.Tensor, ignore_index: int) -> _PrecompactedLabels:
+    """Overlap active-row index compaction + pinned D2H count readback on a side CUDA stream with backbone forward."""
+    target_flat = shift_labels.reshape(-1)
+    n_rows = target_flat.numel()
+    device = target_flat.device
+    dev = device.index if device.index is not None else torch.cuda.current_device()
+    with _compact_lock:
+        side = _compact_streams.get(dev)
+        if side is None:
+            side = torch.cuda.Stream(device=device)
+            _compact_streams[dev] = side
+        ring = _compact_host_rings.get(dev)
+        if ring is None:
+            ring = [
+                (torch.empty((1,), dtype=torch.int64, pin_memory=True), torch.cuda.Event())
+                for _ in range(_COMPACT_RING_SIZE)
+            ]
+            _compact_host_rings[dev] = ring
+        cursor = _compact_ring_cursor.get(dev, 0)
+        _compact_ring_cursor[dev] = (cursor + 1) % _COMPACT_RING_SIZE
+        n_valid_host, done_event = ring[cursor]
+    # Ensure any prior step's D2H copy into this pinned slot completed before overwriting it.
+    done_event.synchronize()
+    current = torch.cuda.current_stream(device)
+    side.wait_stream(current)
+    target_flat.record_stream(side)
+    valid_idx_buf = torch.empty((n_rows,), dtype=torch.int64, device=device)
+    valid_idx_buf.record_stream(side)
+    with torch.cuda.stream(side):
+        valid_mask = target_flat != ignore_index
+        pos = valid_mask.cumsum(0, dtype=torch.int64)
+        grid = (triton.cdiv(n_rows, _COMPACT_SCATTER_BLOCK),)
+        _scatter_valid_indices_kernel[grid](valid_mask, pos, valid_idx_buf, n_rows, BLOCK_SIZE=_COMPACT_SCATTER_BLOCK)
+        n_valid_host.copy_(pos[-1:], non_blocking=True)
+        done_event.record(side)
+    return _PrecompactedLabels(target_flat, valid_idx_buf, n_valid_host, done_event, n_rows, ignore_index, device)
+
+
+def _consume_async_precompacted(
+    pre: _PrecompactedLabels, n_rows: int, ignore_index: int, device: torch.device
+) -> tuple[torch.Tensor, int] | None:
+    if pre.n_rows != n_rows or pre.ignore_index != ignore_index or pre.device != device:
+        return None
+    pre.done_event.synchronize()
+    current = torch.cuda.current_stream(device)
+    current.wait_event(pre.done_event)
+    pre.target_flat.record_stream(current)
+    pre.valid_idx_buf.record_stream(current)
+    n_valid = int(pre.n_valid_host[0].item())
+    return pre.valid_idx_buf[:n_valid], n_valid
 
 
 @triton.jit
@@ -490,6 +571,7 @@ def _softcap_scale_ce_kernel(
     logit_scale,
     inv_softcap,
     HAS_SOFTCAP: tl.constexpr,
+    BOUNDED_SOFTCAP: tl.constexpr,
     RETURN_TOKEN_ACCURACY: tl.constexpr,
     RETURN_PREDICTED_TOKENS: tl.constexpr,
     HAS_GRADIENTS: tl.constexpr,
@@ -501,6 +583,7 @@ def _softcap_scale_ce_kernel(
     row_ptr = X_ptr + row * X_stride
     x_dtype = X_ptr.dtype.element_ty
     y_raw = tl.load(Y_ptr + row * Y_stride).to(tl.int64)
+    offs = tl.arange(0, BLOCK_SIZE)
     if y_raw == ignore_index:
         tl.store(loss_ptr + row * loss_stride, 0.0)
         if RETURN_TOKEN_ACCURACY:
@@ -510,8 +593,7 @@ def _softcap_scale_ce_kernel(
         if HAS_GRADIENTS:
             zeros = tl.zeros((BLOCK_SIZE,), dtype=x_dtype)
             for start in range(0, n_cols, BLOCK_SIZE):
-                cols = start + tl.arange(0, BLOCK_SIZE)
-                tl.store(row_ptr + cols, zeros, mask=cols < n_cols, eviction_policy="evict_first")
+                tl.store(row_ptr + start + offs, zeros, mask=offs < (n_cols - start), eviction_policy="evict_first")
         return
     y = y_raw.to(tl.int32)
 
@@ -525,55 +607,96 @@ def _softcap_scale_ce_kernel(
         t_y = 0.0
         x_y_eff_log2 = x_y * logit_scale_log2
 
-    m = -float("inf")
-    d = 0.0
-    arg_best = tl.zeros((), dtype=tl.int64)
-    y_beaten = x_y_eff_log2 != x_y_eff_log2
     full_end = (valid_cols // BLOCK_SIZE) * BLOCK_SIZE
-    for start in range(0, full_end, BLOCK_SIZE):
-        cols = start + tl.arange(0, BLOCK_SIZE)
-        x = tl.load(row_ptr + cols, eviction_policy="evict_first").to(tl.float32)
-        x_eff = softcap_log2 * _fast_tanh(x * inv_softcap) if HAS_SOFTCAP else x * logit_scale_log2
-        blk_max = tl.max(x_eff, axis=0)
-        if RETURN_PREDICTED_TOKENS:
-            if blk_max > m:
-                arg_best = start + tl.argmax(x_eff, axis=0).to(tl.int64)
-        elif RETURN_TOKEN_ACCURACY:
-            if blk_max > x_y_eff_log2:
-                y_beaten = tl.full((), True, dtype=tl.int1)
-            elif blk_max == x_y_eff_log2:
+    arg_best = tl.zeros((), dtype=tl.int64)
+    if BOUNDED_SOFTCAP:
+        # |softcap_log2 * tanh(z)| <= 60 * log2(e) = 86.562; sum over <= 2^24 cols lies in [2^-86.56, 2^110.56],
+        # strictly normal in fp32 (zero overflow/subnormal risk), cutting 50 cross-warp barriers down to 1 or 2.
+        d_vec = tl.zeros((BLOCK_SIZE,), dtype=tl.float32)
+        if RETURN_TOKEN_ACCURACY:
+            beaten_vec = tl.zeros((BLOCK_SIZE,), dtype=tl.int32)
+        for start in range(0, full_end, BLOCK_SIZE):
+            tile_ptr = row_ptr + start
+            x = tl.load(tile_ptr + offs, eviction_policy="evict_first").to(tl.float32)
+            x_eff = softcap_log2 * _fast_tanh(x * inv_softcap)
+            d_vec += tl.math.exp2(x_eff)
+            if RETURN_TOKEN_ACCURACY:
                 if start + BLOCK_SIZE <= y:
-                    y_beaten = tl.full((), True, dtype=tl.int1)
+                    tile_beaten = x_eff >= x_y_eff_log2
                 elif start < y:
-                    left_max = tl.max(tl.where(cols < y, x_eff, -float("inf")), axis=0)
-                    y_beaten = y_beaten | (left_max >= x_y_eff_log2)
-        m_new = tl.maximum(m, blk_max)
-        d = d * tl.math.exp2(m - m_new) + tl.sum(tl.math.exp2(x_eff - m_new), axis=0)
-        m = m_new
-    if full_end < valid_cols:
-        cols = full_end + tl.arange(0, BLOCK_SIZE)
-        mask = cols < valid_cols
-        x = tl.load(row_ptr + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
-        x_eff = softcap_log2 * _fast_tanh(x * inv_softcap) if HAS_SOFTCAP else x * logit_scale_log2
-        x_masked = tl.where(mask, x_eff, -float("inf"))
-        blk_max = tl.max(x_masked, axis=0)
-        if RETURN_PREDICTED_TOKENS:
-            if blk_max > m:
-                arg_best = full_end + tl.argmax(x_masked, axis=0).to(tl.int64)
-        elif RETURN_TOKEN_ACCURACY:
-            if blk_max > x_y_eff_log2:
-                y_beaten = tl.full((), True, dtype=tl.int1)
-            elif blk_max == x_y_eff_log2:
+                    tile_beaten = (x_eff > x_y_eff_log2) | ((x_eff == x_y_eff_log2) & (offs < (y - start)))
+                else:
+                    tile_beaten = x_eff > x_y_eff_log2
+                beaten_vec = tl.where(tile_beaten, 1, beaten_vec)
+        if full_end < valid_cols:
+            tile_ptr = row_ptr + full_end
+            mask = offs < (valid_cols - full_end)
+            x = tl.load(tile_ptr + offs, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+            x_eff = softcap_log2 * _fast_tanh(x * inv_softcap)
+            d_vec += tl.where(mask, tl.math.exp2(x_eff), 0.0)
+            if RETURN_TOKEN_ACCURACY:
                 if full_end + BLOCK_SIZE <= y:
-                    y_beaten = tl.full((), True, dtype=tl.int1)
+                    tile_beaten = mask & (x_eff >= x_y_eff_log2)
                 elif full_end < y:
-                    left_max = tl.max(tl.where(cols < y, x_masked, -float("inf")), axis=0)
-                    y_beaten = y_beaten | (left_max >= x_y_eff_log2)
-        m_new = tl.maximum(m, blk_max)
-        d = d * tl.math.exp2(m - m_new) + tl.sum(tl.math.exp2(x_masked - m_new), axis=0)
-        m = m_new
+                    tile_beaten = mask & ((x_eff > x_y_eff_log2) | ((x_eff == x_y_eff_log2) & (offs < (y - full_end))))
+                else:
+                    tile_beaten = mask & (x_eff > x_y_eff_log2)
+                beaten_vec = tl.where(tile_beaten, 1, beaten_vec)
+        d = tl.sum(d_vec, axis=0)
+        lse_log2 = tl.math.log2(d)
+        y_beaten = (
+            (x_y_eff_log2 != x_y_eff_log2) | (tl.max(beaten_vec, axis=0) != 0)
+            if RETURN_TOKEN_ACCURACY
+            else tl.full((), False, dtype=tl.int1)
+        )
+    else:
+        m = -float("inf")
+        d = 0.0
+        y_beaten = x_y_eff_log2 != x_y_eff_log2
+        for start in range(0, full_end, BLOCK_SIZE):
+            tile_ptr = row_ptr + start
+            x = tl.load(tile_ptr + offs, eviction_policy="evict_first").to(tl.float32)
+            x_eff = softcap_log2 * _fast_tanh(x * inv_softcap) if HAS_SOFTCAP else x * logit_scale_log2
+            blk_max = tl.max(x_eff, axis=0)
+            if RETURN_PREDICTED_TOKENS:
+                if blk_max > m:
+                    arg_best = start + tl.argmax(x_eff, axis=0).to(tl.int64)
+            elif RETURN_TOKEN_ACCURACY:
+                if blk_max > x_y_eff_log2:
+                    y_beaten = tl.full((), True, dtype=tl.int1)
+                elif blk_max == x_y_eff_log2:
+                    if start + BLOCK_SIZE <= y:
+                        y_beaten = tl.full((), True, dtype=tl.int1)
+                    elif start < y:
+                        left_max = tl.max(tl.where(offs < (y - start), x_eff, -float("inf")), axis=0)
+                        y_beaten = y_beaten | (left_max >= x_y_eff_log2)
+            m_new = tl.maximum(m, blk_max)
+            d = d * tl.math.exp2(m - m_new) + tl.sum(tl.math.exp2(x_eff - m_new), axis=0)
+            m = m_new
+        if full_end < valid_cols:
+            tile_ptr = row_ptr + full_end
+            mask = offs < (valid_cols - full_end)
+            x = tl.load(tile_ptr + offs, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+            x_eff = softcap_log2 * _fast_tanh(x * inv_softcap) if HAS_SOFTCAP else x * logit_scale_log2
+            x_masked = tl.where(mask, x_eff, -float("inf"))
+            blk_max = tl.max(x_masked, axis=0)
+            if RETURN_PREDICTED_TOKENS:
+                if blk_max > m:
+                    arg_best = full_end + tl.argmax(x_masked, axis=0).to(tl.int64)
+            elif RETURN_TOKEN_ACCURACY:
+                if blk_max > x_y_eff_log2:
+                    y_beaten = tl.full((), True, dtype=tl.int1)
+                elif blk_max == x_y_eff_log2:
+                    if full_end + BLOCK_SIZE <= y:
+                        y_beaten = tl.full((), True, dtype=tl.int1)
+                    elif full_end < y:
+                        left_max = tl.max(tl.where(offs < (y - full_end), x_masked, -float("inf")), axis=0)
+                        y_beaten = y_beaten | (left_max >= x_y_eff_log2)
+            m_new = tl.maximum(m, blk_max)
+            d = d * tl.math.exp2(m - m_new) + tl.sum(tl.math.exp2(x_masked - m_new), axis=0)
+            m = m_new
+        lse_log2 = m + tl.math.log2(d)
 
-    lse_log2 = m + tl.math.log2(d)
     tl.store(loss_ptr + row * loss_stride, (lse_log2 - x_y_eff_log2) * _LN2)
     if RETURN_TOKEN_ACCURACY:
         acc_val = tl.where(arg_best == y, 1.0, 0.0) if RETURN_PREDICTED_TOKENS else tl.where(y_beaten, 0.0, 1.0)
@@ -587,32 +710,32 @@ def _softcap_scale_ce_kernel(
         # Reverse tile sweep hits the tail of Pass 1 still warm in L2; a CTA-uniform guard injects precomputed dx_y
         # only on the single tile owning y (zero warp race, zero barrier, zero per-tile vector work on other tiles).
         for start in range(full_end, n_cols, BLOCK_SIZE):
-            cols = start + tl.arange(0, BLOCK_SIZE)
-            store_mask = cols < n_cols
-            valid_mask = cols < valid_cols
-            x = tl.load(row_ptr + cols, mask=valid_mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+            tile_ptr = row_ptr + start
+            store_mask = offs < (n_cols - start)
+            valid_mask = offs < (valid_cols - start)
+            x = tl.load(tile_ptr + offs, mask=valid_mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
             if HAS_SOFTCAP:
                 t = _fast_tanh(x * inv_softcap)
                 dx = tl.math.exp2(softcap_log2 * t - lse_log2) * (1.0 - t * t)
             else:
                 dx = tl.math.exp2(x * logit_scale_log2 - lse_log2)
             if (y >= start) & (y < start + BLOCK_SIZE):
-                dx = tl.where(cols == y, dx_y, dx)
+                dx = tl.where(offs == (y - start), dx_y, dx)
             dx = tl.where(valid_mask, dx, 0.0)
-            tl.store(row_ptr + cols, dx.to(x_dtype), mask=store_mask, eviction_policy="evict_first")
+            tl.store(tile_ptr + offs, dx.to(x_dtype), mask=store_mask, eviction_policy="evict_first")
         n_full_tiles = full_end // BLOCK_SIZE
         for tile_rev in range(0, n_full_tiles):
             start = (n_full_tiles - 1 - tile_rev) * BLOCK_SIZE
-            cols = start + tl.arange(0, BLOCK_SIZE)
-            x = tl.load(row_ptr + cols, eviction_policy="evict_first").to(tl.float32)
+            tile_ptr = row_ptr + start
+            x = tl.load(tile_ptr + offs, eviction_policy="evict_first").to(tl.float32)
             if HAS_SOFTCAP:
                 t = _fast_tanh(x * inv_softcap)
                 dx = tl.math.exp2(softcap_log2 * t - lse_log2) * (1.0 - t * t)
             else:
                 dx = tl.math.exp2(x * logit_scale_log2 - lse_log2)
             if (y >= start) & (y < start + BLOCK_SIZE):
-                dx = tl.where(cols == y, dx_y, dx)
-            tl.store(row_ptr + cols, dx.to(x_dtype), eviction_policy="evict_first")
+                dx = tl.where(offs == (y - start), dx_y, dx)
+            tl.store(tile_ptr + offs, dx.to(x_dtype), eviction_policy="evict_first")
 
 
 def _is_plain_cuda_tensor(t: torch.Tensor) -> bool:
@@ -702,7 +825,14 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
             and not torch.compiler.is_compiling()
             and torch.cuda.get_sync_debug_mode() == 0
         ):
-            if precomputed_active is not None:
+            if isinstance(precomputed_active, _PrecompactedLabels):
+                consumed = _consume_async_precompacted(precomputed_active, n_rows, ignore_index, device)
+                if consumed is not None:
+                    cand_idx, n_valid = consumed
+                else:
+                    cand_idx = torch.nonzero(target != ignore_index, as_tuple=True)[0]
+                    n_valid = int(cand_idx.shape[0])
+            elif precomputed_active is not None:
                 if len(precomputed_active) == 3:
                     p_idx, p_valid, p_rows = precomputed_active
                     if p_rows == n_rows and (p_idx is None or p_idx.device == device):
@@ -870,8 +1000,16 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
             custom_num_warps = 8 if block_size >= 4096 else 4
             softcap_val = 0.0 if softcap is None else float(softcap)
             inv_softcap = (logit_scale / softcap_val) if softcap is not None else 0.0
+            bounded_softcap = (
+                softcap is not None
+                and 0.0 < softcap_val <= 60.0
+                and 0 < valid_cols <= 16_777_216
+                and not return_predicted_tokens
+                and math.isfinite(logit_scale)
+            )
         else:
             block_size = min(MAX_FUSED_SIZE, triton.next_power_of_2(vocab_size))
+            bounded_softcap = False
         sm_major = _cuda_major(device_idx)
 
         for start_idx in range(0, active_rows, chunk_size):
@@ -945,6 +1083,7 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
                     acc_arg.dtype,
                     pred_arg.dtype,
                     softcap is not None,
+                    bounded_softcap,
                     return_token_accuracy,
                     return_predicted_tokens,
                     needs_any_grad,
@@ -981,6 +1120,7 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
                         ce_args,
                         {
                             "HAS_SOFTCAP": softcap is not None,
+                            "BOUNDED_SOFTCAP": bounded_softcap,
                             "RETURN_TOKEN_ACCURACY": return_token_accuracy,
                             "RETURN_PREDICTED_TOKENS": return_predicted_tokens,
                             "HAS_GRADIENTS": needs_any_grad,
@@ -1832,8 +1972,7 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
                             shift_labels = _shift_causal_labels(labels, ignore_idx)
                         else:
                             shift_labels = shift_labels.contiguous()
-                        cand_idx = torch.nonzero(shift_labels.reshape(-1) != ignore_idx, as_tuple=True)[0]
-                        precomputed_active = (cand_idx, int(cand_idx.shape[0]))
+                        precomputed_active = _launch_async_label_compaction(shift_labels, ignore_idx)
 
         cache_name = resolve_cache_name(self.model.forward)
         outputs = self.model(

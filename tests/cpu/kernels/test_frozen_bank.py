@@ -932,5 +932,105 @@ def test_prefetched_bank_does_not_double_count_extra_alloc_and_no_grad_bypasses_
         clear_persistent_bank_cache()
 
 
+def test_symmetric_headroom_fast_path_and_cached_env_flag(monkeypatch):
+    """``_has_cuda_headroom`` fast-paths both True and False when usable total is populated, refreshes on poll 64,
+    and ``_cached_env_flag`` immediately observes ``monkeypatch.setenv``/``delenv`` and ``env_flag`` patches."""
+    clear_persistent_bank_cache()
+    gib = 1 << 30
+    dev = torch.device("cuda:0")
+    calls = 0
+    free_state = [2 * gib]
+
+    def fake_mem_get_info(_d):
+        nonlocal calls
+        calls += 1
+        return free_state[0], 141 * gib
+
+    try:
+        frozen_bank._persistent_device_usable_total[0] = 141 * gib
+        monkeypatch.setattr(torch.cuda, "memory_allocated", lambda _d: 139 * gib)
+        monkeypatch.setattr(torch.cuda, "memory_reserved", lambda _d: 139 * gib)
+        monkeypatch.setattr(torch.cuda, "mem_get_info", fake_mem_get_info)
+        # est_free = 2 GiB, required = 4 GiB -> est_free + 1 GiB < required -> False fast-path for 63 calls!
+        for _ in range(frozen_bank._PERSISTENT_MEM_POLL_INTERVAL - 1):
+            assert not frozen_bank._has_cuda_headroom(dev, 4 * gib)
+        assert calls == 0
+        # 64th call refreshes usable_total via mem_get_info; simulate freed VRAM so call 65 fast-paths True!
+        free_state[0] = 6 * gib
+        assert frozen_bank._has_cuda_headroom(dev, 4 * gib)
+        assert calls == 1
+        assert frozen_bank._has_cuda_headroom(dev, 4 * gib)
+        assert calls == 1
+        # Inside uncertainty band [required - 1 GiB, required + 1 GiB): always queries mem_get_info.
+        assert frozen_bank._has_cuda_headroom(dev, 6 * gib)
+        assert calls == 2
+
+        monkeypatch.setenv("HALO_FROZEN_BANK_CACHE", "0")
+        assert not frozen_bank._uses_persistent_bank_cache()
+        monkeypatch.setenv("HALO_FROZEN_BANK_CACHE", "1")
+        assert frozen_bank._uses_persistent_bank_cache()
+        monkeypatch.delenv("HALO_FROZEN_BANK_PREFETCH", raising=False)
+        assert frozen_bank._uses_frozen_bank_prefetch()
+        monkeypatch.setenv("HALO_FROZEN_BANK_PREFETCH", "0")
+        assert not frozen_bank._uses_frozen_bank_prefetch()
+    finally:
+        clear_persistent_bank_cache()
+
+
+def test_recompute_fwd_depth_clears_phantom_sibling_reserve(monkeypatch):
+    """When ``gate_up_proj`` hits persistent cache (leaving ``_recompute_cache`` empty), ``down_proj`` still sees
+    ``fwd_depth == 1`` and checks ``max(512 MiB, 4 * act_bytes)`` instead of reserving a phantom 1.9 GiB sibling."""
+    clear_persistent_bank_cache()
+    gib = 1 << 30
+    mib = 1 << 20
+
+    class _FakeDownWeight:
+        device = torch.device("cuda:0")
+        ndim = 3
+        shape = (96, 2304, 4608)
+        nbytes = 2 * gib
+
+    weight = _FakeDownWeight()
+    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda _d: 139 * gib)
+    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda _d: 139 * gib)
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _d: (600 * mib, 141 * gib))
+    monkeypatch.setattr(frozen_bank, "_current_graph_task_id", lambda: 777)
+    monkeypatch.setattr(torch.autograd.Variable._execution_engine, "queue_callback", lambda _cb: None)
+    try:
+        # Depth 0 (gate_up_proj): needs 2 GiB sibling + 1 GiB = 3 GiB -> False at 600 MiB free.
+        assert not frozen_bank._has_recompute_cache_headroom(weight, act_bytes=0)
+        # Note first projection completed (even though persistent / skipped recompute cache).
+        frozen_bank._note_recompute_fwd_proj(weight.device)
+        # Depth 1 (down_proj): final projection only needs 512 MiB -> True at 600 MiB free!
+        assert frozen_bank._has_recompute_cache_headroom(weight, act_bytes=0)
+        # Backward entry resets depth for the next layer.
+        fake_bank = SimpleNamespace(
+            data=SimpleNamespace(device=weight.device, data_ptr=lambda: 1, shape=(1,)),
+            scales=SimpleNamespace(data_ptr=lambda: 2),
+            quant_format="nvfp4",
+        )
+        frozen_bank._pop_recompute_weight(fake_bank)
+        assert not frozen_bank._has_recompute_cache_headroom(weight, act_bytes=0)
+    finally:
+        clear_persistent_bank_cache()
+
+
+def test_b300_small_act_persistent_headroom_capped_at_3gib(monkeypatch):
+    """Small-act persistent headroom caps at 3 GiB on 268 GiB B300 (instead of 2% = 5.36 GiB)."""
+    clear_persistent_bank_cache()
+    gib = 1 << 30
+    dev = torch.device("cuda:0")
+    try:
+        frozen_bank._persistent_device_max_act_bytes[0] = 128 << 20
+        frozen_bank._persistent_device_peak_allocated[0] = 100 * gib
+        monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _d: (168 * gib, 268 * gib))
+        monkeypatch.setattr(torch.cuda, "memory_reserved", lambda _d: 100 * gib)
+        monkeypatch.setattr(torch.cuda, "memory_allocated", lambda _d: 100 * gib)
+        _, headroom = frozen_bank._resolve_persistent_budget(dev)
+        assert headroom == 3 * gib
+    finally:
+        clear_persistent_bank_cache()
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

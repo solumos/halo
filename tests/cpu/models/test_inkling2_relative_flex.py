@@ -748,103 +748,107 @@ def test_inkling2_attention_kernels_compile_with_zero_local_spills(cc: int, has_
     dq_bm, dq_bn, dq_bn_far, dq_warps, dq_stages = _resolve_bwd_dq_config(
         torch.bfloat16, head_dim_padded, use_wide_far=has_far
     )
-    dq_ptx = _compile_attn_ptx(
-        _inkling2_attn_bwd_dq_dbias_kernel,
-        target,
-        signature={
-            "q_ptr": "*bf16",
-            "k_ptr": "*bf16",
-            "v_ptr": "*bf16",
-            "bias_ptr": "*bf16",
-            "do_ptr": "*bf16",
-            "lse_ptr": "*fp32",
-            "delta_ptr": "*fp32",
-            "first_ptr": "*i32",
-            "valid_ptr": "*i32",
-            "dq_ptr": "*bf16",
-            "dbias_ptr": "*bf16",
-            "heads": "i32",
-            "group_size": "i32",
-            "seq_len": "i32",
-            "head_dim": "i32",
-            "extent": "i32",
-            "scaling": "fp32",
-            "stride_qb": "i32",
-            "stride_qh": "i32",
-            "stride_ql": "i32",
-            "stride_kb": "i32",
-            "stride_kh": "i32",
-            "stride_kl": "i32",
-            "stride_vb": "i32",
-            "stride_vh": "i32",
-            "stride_vl": "i32",
-            "stride_bb": "i32",
-            "stride_bh": "i32",
-            "stride_bq": "i32",
-            "stride_dob": "i32",
-            "stride_doh": "i32",
-            "stride_dol": "i32",
-            "stride_lb": "i32",
-            "stride_db_s": "i32",
-            "stride_dqb": "i32",
-            "stride_dqh": "i32",
-            "stride_dql": "i32",
-            "stride_dbb": "i32",
-            "stride_dbh": "i32",
-            "stride_dbq": "i32",
-        },
-        constexprs={
-            "HAS_PAD_MASK": False,
-            "HAS_FAR": has_far,
-            "COMPUTE_DQ": True,
-            "COMPUTE_DBIAS": True,
-            "EVEN_D": True,
-            "EVEN_L": True,
-            "INPUT_PRECISION": "tf32",
-            "BLOCK_M": dq_bm,
-            "BLOCK_N": dq_bn,
-            "BLOCK_N_FAR": dq_bn_far,
-            "HEAD_DIM_PADDED": head_dim_padded,
-        },
-        divisible=(
-            "q_ptr",
-            "k_ptr",
-            "v_ptr",
-            "bias_ptr",
-            "do_ptr",
-            "lse_ptr",
-            "delta_ptr",
-            "first_ptr",
-            "valid_ptr",
-            "dq_ptr",
-            "dbias_ptr",
-            "stride_qb",
-            "stride_qh",
-            "stride_ql",
-            "stride_kb",
-            "stride_kh",
-            "stride_kl",
-            "stride_vb",
-            "stride_vh",
-            "stride_vl",
-            "stride_bb",
-            "stride_bh",
-            "stride_bq",
-            "stride_dob",
-            "stride_doh",
-            "stride_dol",
-            "stride_dqb",
-            "stride_dqh",
-            "stride_dql",
-            "stride_dbb",
-            "stride_dbh",
-            "stride_dbq",
-        ),
-        num_warps=dq_warps,
-        num_stages=dq_stages,
-    )
-    assert _ptx_local_bytes(dq_ptx) == 0, f"SM{cc} bwd_dq has_far={has_far} spilled {_ptx_local_bytes(dq_ptx)} B"
-    assert "st.local" not in dq_ptx and "ld.local" not in dq_ptx
+    for in_place_dbias in (False, True):
+        dq_ptx = _compile_attn_ptx(
+            _inkling2_attn_bwd_dq_dbias_kernel,
+            target,
+            signature={
+                "q_ptr": "*bf16",
+                "k_ptr": "*bf16",
+                "v_ptr": "*bf16",
+                "bias_ptr": "*bf16",
+                "do_ptr": "*bf16",
+                "lse_ptr": "*fp32",
+                "delta_ptr": "*fp32",
+                "first_ptr": "*i32",
+                "valid_ptr": "*i32",
+                "dq_ptr": "*bf16",
+                "dbias_ptr": "*bf16",
+                "heads": "i32",
+                "group_size": "i32",
+                "seq_len": "i32",
+                "head_dim": "i32",
+                "extent": "i32",
+                "scaling": "fp32",
+                "stride_qb": "i32",
+                "stride_qh": "i32",
+                "stride_ql": "i32",
+                "stride_kb": "i32",
+                "stride_kh": "i32",
+                "stride_kl": "i32",
+                "stride_vb": "i32",
+                "stride_vh": "i32",
+                "stride_vl": "i32",
+                "stride_bb": "i32",
+                "stride_bh": "i32",
+                "stride_bq": "i32",
+                "stride_dob": "i32",
+                "stride_doh": "i32",
+                "stride_dol": "i32",
+                "stride_lb": "i32",
+                "stride_db_s": "i32",
+                "stride_dqb": "i32",
+                "stride_dqh": "i32",
+                "stride_dql": "i32",
+                "stride_dbb": "i32",
+                "stride_dbh": "i32",
+                "stride_dbq": "i32",
+            },
+            constexprs={
+                "HAS_PAD_MASK": False,
+                "HAS_FAR": has_far,
+                "COMPUTE_DQ": True,
+                "COMPUTE_DBIAS": True,
+                "IN_PLACE_DBIAS": in_place_dbias,
+                "EVEN_D": True,
+                "EVEN_L": True,
+                "INPUT_PRECISION": "tf32",
+                "BLOCK_M": dq_bm,
+                "BLOCK_N": dq_bn,
+                "BLOCK_N_FAR": dq_bn_far,
+                "HEAD_DIM_PADDED": head_dim_padded,
+            },
+            divisible=(
+                "q_ptr",
+                "k_ptr",
+                "v_ptr",
+                "bias_ptr",
+                "do_ptr",
+                "lse_ptr",
+                "delta_ptr",
+                "first_ptr",
+                "valid_ptr",
+                "dq_ptr",
+                "dbias_ptr",
+                "stride_qb",
+                "stride_qh",
+                "stride_ql",
+                "stride_kb",
+                "stride_kh",
+                "stride_kl",
+                "stride_vb",
+                "stride_vh",
+                "stride_vl",
+                "stride_bb",
+                "stride_bh",
+                "stride_bq",
+                "stride_dob",
+                "stride_doh",
+                "stride_dol",
+                "stride_dqb",
+                "stride_dqh",
+                "stride_dql",
+                "stride_dbb",
+                "stride_dbh",
+                "stride_dbq",
+            ),
+            num_warps=dq_warps,
+            num_stages=dq_stages,
+        )
+        assert _ptx_local_bytes(dq_ptx) == 0, (
+            f"SM{cc} bwd_dq has_far={has_far} in_place={in_place_dbias} spilled {_ptx_local_bytes(dq_ptx)} B"
+        )
+        assert "st.local" not in dq_ptx and "ld.local" not in dq_ptx
 
     dkv_bm, dkv_bn, dkv_warps, dkv_stages = _resolve_bwd_dkv_config(torch.bfloat16, head_dim_padded)
     dkv_ptx = _compile_attn_ptx(
@@ -952,6 +956,37 @@ def test_inkling2_attention_kernels_compile_with_zero_local_spills(cc: int, has_
     )
     assert _ptx_local_bytes(dkv_ptx) == 0, f"SM{cc} bwd_dkv has_far={has_far} spilled {_ptx_local_bytes(dkv_ptx)} B"
     assert "st.local" not in dkv_ptx and "ld.local" not in dkv_ptx
+
+
+def test_static_triton_attention_schedule_cache():
+    """Canonical restart-free ``position_ids`` reuse static ``(first, kv_q_end)`` across steps via bounded LRU."""
+    kernel._static_triton_schedules.clear()
+    try:
+        p1 = torch.arange(128).unsqueeze(0)
+        p2 = torch.arange(128).unsqueeze(0)
+        setattr(p1, kernel.POSITION_RESTARTS_ATTR, False)
+        setattr(p2, kernel.POSITION_RESTARTS_ATTR, False)
+        mask_a = torch.ones((1, 128), dtype=torch.long)
+        mask_b = torch.zeros((1, 128), dtype=torch.long)
+        f1, v1, q1 = kernel._triton_attention_schedule(p1, mask_a, 64, 1, 128, 32)
+        f2, v2, q2 = kernel._triton_attention_schedule(p2, mask_b, 64, 1, 128, 32)
+        assert f1 is f2 and q1 is q2
+        assert v1.sum().item() == 128 and v2.sum().item() == 0
+
+        # Packed position_ids (restarts=True or unset) never hit or pollute the static cache.
+        p_packed = torch.cat([torch.arange(64), torch.arange(64)]).unsqueeze(0)
+        setattr(p_packed, kernel.POSITION_RESTARTS_ATTR, True)
+        fp, _, qp = kernel._triton_attention_schedule(p_packed, None, 64, 1, 128, 32)
+        assert fp is not f1 and qp is not q1 and fp[0, 64].item() == 64
+
+        # Bounded LRU eviction past _MAX_STATIC_TRITON_SCHEDULES.
+        for extra in range(kernel._MAX_STATIC_TRITON_SCHEDULES + 4):
+            pe = torch.arange(32 + extra).unsqueeze(0)
+            setattr(pe, kernel.POSITION_RESTARTS_ATTR, False)
+            kernel._triton_attention_schedule(pe, None, None, 1, 32 + extra, 32)
+        assert len(kernel._static_triton_schedules) == kernel._MAX_STATIC_TRITON_SCHEDULES
+    finally:
+        kernel._static_triton_schedules.clear()
 
 
 if __name__ == "__main__":

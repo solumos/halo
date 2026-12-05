@@ -86,6 +86,7 @@ def _softcapped_swiglu_fwd_kernel(
     col = tl.program_id(1).to(tl.int64) * BLOCK_M + tl.arange(0, BLOCK_M)
     col_mask = col < cols
     r_offs = tl.arange(0, TILE_R)
+    cap_prod = gate_softcap * up_softcap
     for step in tl.static_range(ROWS):
         rows = row0 + step * TILE_R + r_offs
         row_mask = rows < n_rows
@@ -104,7 +105,7 @@ def _softcapped_swiglu_fwd_kernel(
         ).to(tl.float32)
         tg = _fast_tanh(g * inv_gate_softcap) if USE_FAST_TANH else _exact_tanh(g * inv_gate_softcap)
         tu = _fast_tanh(u * inv_up_softcap) if USE_FAST_TANH else _exact_tanh(u * inv_up_softcap)
-        out = (tg * gate_softcap) * tl.sigmoid(g) * (tu * up_softcap)
+        out = (tg * cap_prod) * tl.sigmoid(g) * tu
         tl.store(
             o_ptr + rows[:, None] * stride_o + col[None, :],
             out.to(o_ptr.dtype.element_ty),
@@ -168,10 +169,11 @@ def _softcapped_swiglu_bwd_kernel(
         tg = _fast_tanh(g * inv_gate_softcap) if USE_FAST_TANH else _exact_tanh(g * inv_gate_softcap)
         sg = tl.sigmoid(g)
         tu = _fast_tanh(u * inv_up_softcap) if USE_FAST_TANH else _exact_tanh(u * inv_up_softcap)
+        dy_sg = dy * sg
         g_capped = tg * gate_softcap
-        u_capped = tu * up_softcap
         if WRITE_G:
-            dg = dy * u_capped * ((1.0 - tg * tg) * sg + g_capped * sg * (1.0 - sg))
+            u_capped = tu * up_softcap
+            dg = (dy_sg * u_capped) * ((1.0 - tg * tg) + g_capped * (1.0 - sg))
             tl.store(
                 dg_ptr + rows[:, None] * stride_dg + col[None, :],
                 dg.to(dg_ptr.dtype.element_ty),
@@ -179,7 +181,7 @@ def _softcapped_swiglu_bwd_kernel(
                 eviction_policy="evict_first",
             )
         if WRITE_U:
-            du = dy * (g_capped * sg) * (1.0 - tu * tu)
+            du = (dy_sg * g_capped) * (1.0 - tu * tu)
             tl.store(
                 du_ptr + rows[:, None] * stride_du + col[None, :],
                 du.to(du_ptr.dtype.element_ty),
@@ -212,16 +214,17 @@ def _sigmoid_gate_mul_bwd_kernel(
 ):
     offs = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
     mask = offs < n_elem
-    a = tl.load(a_ptr + offs, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
     g = tl.load(g_ptr + offs, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
     dy = tl.load(dy_ptr + offs, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
     s = tl.sigmoid(g)
+    dy_s = dy * s
     if WRITE_A:
-        tl.store(da_ptr + offs, (dy * s).to(da_ptr.dtype.element_ty), mask=mask, eviction_policy="evict_first")
+        tl.store(da_ptr + offs, dy_s.to(da_ptr.dtype.element_ty), mask=mask, eviction_policy="evict_first")
     if WRITE_G:
+        a = tl.load(a_ptr + offs, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
         tl.store(
             dg_ptr + offs,
-            (dy * a * s * (1.0 - s)).to(dg_ptr.dtype.element_ty),
+            (dy_s * a * (1.0 - s)).to(dg_ptr.dtype.element_ty),
             mask=mask,
             eviction_policy="evict_first",
         )

@@ -2,6 +2,7 @@
 
 import inspect
 import os
+import re
 import subprocess
 import sys
 import types
@@ -10,8 +11,11 @@ import liger_kernel.transformers.model.gpt_oss as liger_gpt_oss_modeling
 import pytest
 import torch
 import torch.nn.functional as F
+import triton
 from liger_kernel.transformers import functional as liger_functional
 from liger_kernel.transformers.model import loss_utils as liger_loss_utils
+from triton.backends.compiler import GPUTarget
+from triton.compiler import ASTSource
 
 from halo.model_loading.liger import cross_entropy
 from halo.model_loading.liger.cross_entropy import liger_cross_entropy
@@ -225,18 +229,121 @@ for return_pred in (False, True):
         logit_scale=1.0,
         inv_softcap=0.0,
         HAS_SOFTCAP=False,
+        BOUNDED_SOFTCAP=False,
         RETURN_TOKEN_ACCURACY=True,
         RETURN_PREDICTED_TOKENS=return_pred,
         HAS_GRADIENTS=False,
         BLOCK_SIZE=16,
     )
     assert torch.equal(acc_1d, expected), f"return_pred={return_pred}: {acc_1d.tolist()} != {expected.tolist()}"
+
+# Verify BOUNDED_SOFTCAP=True (softcap=30.0) matches BOUNDED_SOFTCAP=False on ties, padded tail (valid_cols=44),
+# and a NaN target row across loss, grad, and token_accuracy.
+import triton
+import triton.language as tl
+from halo.model_loading.liger import cross_entropy as ce_mod
+
+@triton.jit
+def _interp_tanh(x):
+    return 2.0 * tl.sigmoid(2.0 * x.to(tl.float32)) - 1.0
+
+ce_mod._fast_tanh = _interp_tanh
+
+soft_logits = logits.clone()
+soft_logits[:, 44:] = 100.0  # padded decoy columns must be ignored!
+soft_logits[5, 44] = -5.0
+soft_logits[5, 40] = 4.0
+soft_logits[7, 16] = float("nan")  # NaN at target y must yield acc=0 and loss=NaN
+soft_targets = targets.clone()
+soft_targets[2] = 35
+x_ref = soft_logits.clone()
+x_bnd = soft_logits.clone()
+loss_ref, acc_ref, pred_ref = torch.empty(8), torch.empty(8), torch.empty(8, dtype=torch.int64)
+loss_bnd, acc_bnd, pred_bnd = torch.empty(8), torch.empty(8), torch.empty(8, dtype=torch.int64)
+for bounded, x_buf, l_buf, a_buf, p_buf in (
+    (False, x_ref, loss_ref, acc_ref, pred_ref),
+    (True, x_bnd, loss_bnd, acc_bnd, pred_bnd),
+):
+    _softcap_scale_ce_kernel[(8,)](
+        X_ptr=x_buf,
+        X_stride=48,
+        Y_ptr=soft_targets,
+        Y_stride=1,
+        loss_ptr=l_buf,
+        loss_stride=1,
+        token_accuracy_ptr=a_buf,
+        token_accuracy_stride=1,
+        predicted_tokens_ptr=p_buf,
+        predicted_tokens_stride=1,
+        n_cols=48,
+        valid_cols=44,
+        ignore_index=-100,
+        softcap=30.0,
+        logit_scale=1.0,
+        inv_softcap=1.0 / 30.0,
+        HAS_SOFTCAP=True,
+        BOUNDED_SOFTCAP=bounded,
+        RETURN_TOKEN_ACCURACY=True,
+        RETURN_PREDICTED_TOKENS=False,
+        HAS_GRADIENTS=True,
+        BLOCK_SIZE=16,
+    )
+assert torch.equal(acc_bnd, acc_ref), f"{acc_bnd.tolist()} != {acc_ref.tolist()}"
+assert acc_bnd[7].item() == 0.0 and torch.isnan(loss_bnd[7])
+torch.testing.assert_close(loss_bnd[:7], loss_ref[:7], rtol=1e-5, atol=1e-5)
+torch.testing.assert_close(x_bnd[:7], x_ref[:7], rtol=1e-5, atol=1e-5)
+assert (x_bnd[:, 44:] == 0.0).all()
 print("SOFTCAP_CE_TIE_PASS")
 """
     env = {**os.environ, "TRITON_INTERPRET": "1"}
     proc = subprocess.run([sys.executable, "-c", script], env=env, capture_output=True, text=True, check=False)
     assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
     assert "SOFTCAP_CE_TIE_PASS" in proc.stdout
+
+
+@pytest.mark.parametrize("cc", [90, 100, 103])
+@pytest.mark.parametrize("return_acc", [False, True])
+def test_softcap_scale_ce_bounded_ptx_zero_spills_and_low_barriers(cc: int, return_acc: bool):
+    """``BOUNDED_SOFTCAP=True`` compiles with zero local spills and <=4 ``bar.sync`` barriers on SM90/100/103."""
+    src = ASTSource(
+        fn=cross_entropy._softcap_scale_ce_kernel,
+        signature={
+            "X_ptr": "*bf16",
+            "X_stride": "i32",
+            "Y_ptr": "*i64",
+            "Y_stride": "i32",
+            "loss_ptr": "*fp32",
+            "loss_stride": "i32",
+            "token_accuracy_ptr": "*fp32",
+            "token_accuracy_stride": "i32",
+            "predicted_tokens_ptr": "*i64",
+            "predicted_tokens_stride": "i32",
+            "n_cols": "i32",
+            "valid_cols": "i32",
+            "ignore_index": "i32",
+            "softcap": "fp32",
+            "logit_scale": "fp32",
+            "inv_softcap": "fp32",
+        },
+        constexprs={
+            "HAS_SOFTCAP": True,
+            "BOUNDED_SOFTCAP": True,
+            "RETURN_TOKEN_ACCURACY": return_acc,
+            "RETURN_PREDICTED_TOKENS": False,
+            "HAS_GRADIENTS": True,
+            "BLOCK_SIZE": cross_entropy._SOFTCAP_CE_BLOCK_SIZE,
+        },
+        attrs={(0,): [["tt.divisibility", 16]], (1,): [["tt.divisibility", 16]]},
+    )
+    compiled = triton.compile(src, target=GPUTarget("cuda", cc, 32), options={"num_warps": 8})
+    ptx = compiled.asm["ptx"]
+    local_bytes = sum(int(m.group(1)) for m in re.finditer(r"\.local\s+\.align\s+\d+\s+\.b8\s+\S+\[(\d+)\]", ptx))
+    assert local_bytes == 0, f"SM{cc} bounded softcap CE return_acc={return_acc} spilled {local_bytes} B"
+    assert "st.local" not in ptx and "ld.local" not in ptx
+    bar_count = len(re.findall(r"\bbar\.sync\b", ptx))
+    assert bar_count <= 4, (
+        f"SM{cc} bounded softcap CE return_acc={return_acc} emitted {bar_count} bar.sync (expected <=4)"
+    )
 
 
 def test_upstream_lce_pre_forward_hoist_orders_sync_and_clears_stash(monkeypatch):
