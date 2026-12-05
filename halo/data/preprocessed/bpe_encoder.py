@@ -41,7 +41,7 @@ _C_COMMON_UNITS: tuple[tuple[str, str], ...] = (
     ("bpe_scan.c", "-O1"),
     ("bpe_model.c", "-O0"),
     ("bpe_stack_merge.c", "-O2"),
-    ("bpe_doc.c", "-O0"),
+    ("bpe_doc.c", "-O1"),
     ("bpe_nfc.c", "-O0"),
 )
 _C_UNITS: tuple[tuple[str, str], ...] = (
