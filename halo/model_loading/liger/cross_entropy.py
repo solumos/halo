@@ -34,6 +34,7 @@ from transformers.loss import loss_utils
 from triton.language.extra.libdevice import tanh as _libdevice_tanh
 
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX, chunked_token_sum, cross_entropy_sum, logit_chunk_rows
+from halo.models.attention.backend_setup import ensure_flash_mask_memo, resolve_flash_mask_check
 from halo.models.head_transform import HeadTransform, resolve_head_transform, resolve_head_transform_spec
 from halo.models.introspection.config_access import get_config_field
 from halo.models.introspection.unwrapping import base_transformers_model
@@ -416,7 +417,10 @@ def _softcap_scale_ce_kernel(
 
     m = -float("inf")
     d = 0.0
-    arg_best = tl.zeros((), dtype=tl.int32)
+    if RETURN_PREDICTED_TOKENS:
+        arg_best = tl.zeros((), dtype=tl.int32)
+    elif RETURN_TOKEN_ACCURACY:
+        y_beaten = tl.zeros((), dtype=tl.int32)
     for start in range(0, n_cols, BLOCK_SIZE):
         cols = start + tl.arange(0, BLOCK_SIZE)
         if EVEN_COLS:
@@ -438,9 +442,15 @@ def _softcap_scale_ce_kernel(
                 x_eff = x
             x_masked = tl.where(mask, x_eff, -float("inf"))
         blk_max = tl.max(x_masked, axis=0)
-        if RETURN_TOKEN_ACCURACY or RETURN_PREDICTED_TOKENS:  # noqa: SIM102
+        if RETURN_PREDICTED_TOKENS:  # noqa: SIM102
             if blk_max > m:
                 arg_best = start + tl.argmax(x_masked, axis=0).to(tl.int32)
+        elif RETURN_TOKEN_ACCURACY:
+            if (blk_max > x_y_eff) | ((blk_max == x_y_eff) & (start + BLOCK_SIZE <= y)):
+                y_beaten = tl.full((), 1, dtype=tl.int32)
+            elif (blk_max == x_y_eff) & (start < y):
+                tie_left = tl.max(tl.where(cols < y, x_masked, -float("inf")), axis=0)
+                y_beaten = tl.where(tie_left >= x_y_eff, 1, y_beaten)
         m_new = tl.maximum(m, blk_max)
         m2_new = m_new * _LOG2E
         d = d * tl.exp2((m - m_new) * _LOG2E) + tl.sum(tl.exp2(tl.fma(x_masked, _LOG2E, -m2_new)), axis=0)
@@ -449,7 +459,8 @@ def _softcap_scale_ce_kernel(
     lse = m + tl.log(d)
     tl.store(loss_ptr + row * loss_stride, lse - x_y_eff)
     if RETURN_TOKEN_ACCURACY:
-        tl.store(token_accuracy_ptr + row * token_accuracy_stride, tl.where(arg_best == y, 1.0, 0.0))
+        is_correct = (arg_best == y) if RETURN_PREDICTED_TOKENS else (y_beaten == 0)
+        tl.store(token_accuracy_ptr + row * token_accuracy_stride, tl.where(is_correct, 1.0, 0.0))
     if RETURN_PREDICTED_TOKENS:
         tl.store(predicted_tokens_ptr + row * predicted_tokens_stride, arg_best.to(tl.int64))
 
@@ -640,9 +651,9 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
             else None
         )
 
-        loss_1d = torch.zeros(work_rows, dtype=torch.float32, device=device)
+        loss_1d = torch.empty(work_rows, dtype=torch.float32, device=device)
         token_accuracy_1d = (
-            torch.zeros(work_rows, dtype=torch.float32, device=device) if return_token_accuracy else None
+            torch.empty(work_rows, dtype=torch.float32, device=device) if return_token_accuracy else None
         )
         predicted_tokens_work = (
             torch.full((work_rows,), -1, dtype=torch.int64, device=device) if return_predicted_tokens else None
@@ -762,15 +773,28 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
         del logits_storage, w_mm, h_mm, b_mm, work_hidden, work_target
 
         valid_count: torch.Tensor | None = None
-        if reduction == "mean" or return_token_accuracy:
+        valid_count_scalar: float | None = None
+        if reduction == "mean":
             if n_valid is not None:
                 valid_count = torch.full((), float(max(n_valid, 1)), dtype=torch.float32, device=device)
+            else:
+                valid_count = (target != ignore_index).sum().clamp(min=1).to(torch.float32)
+        elif return_token_accuracy:
+            if n_valid is not None:
+                valid_count_scalar = float(max(n_valid, 1))
             else:
                 valid_count = (target != ignore_index).sum().clamp(min=1).to(torch.float32)
 
         denom = valid_count if reduction == "mean" else None
         loss = torch.sum(loss_1d) if denom is None else (torch.sum(loss_1d) / denom)
-        token_accuracy = (torch.sum(token_accuracy_1d) / valid_count) if return_token_accuracy else None
+        if return_token_accuracy:
+            token_accuracy = (
+                torch.sum(token_accuracy_1d) / valid_count_scalar
+                if valid_count_scalar is not None
+                else (torch.sum(token_accuracy_1d) / valid_count)
+            )
+        else:
+            token_accuracy = None
         if return_predicted_tokens:
             if compacted:
                 predicted_tokens = torch.full((n_rows,), -1, dtype=torch.int64, device=device)
@@ -1267,7 +1291,8 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
 
         loss_only = {k: kwargs.pop(k) for k in ("num_items_in_batch", "return_token_accuracy") if k in kwargs}
 
-        # Hoist shift_labels + active-row nonzero before self.model() so its sync never drains the forward queue.
+        # Hoist shift_labels + active-row nonzero (and async flash-mask check) before self.model() so neither sync
+        # drains the 36-layer forward queue or stalls behind embed_tokens all-gather.
         if (
             skip_logits
             and isinstance(logits_to_keep, int)
@@ -1280,10 +1305,13 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
             if shift_labels is None:
                 shift_labels = _shift_causal_labels(labels, ignore_index)
             if shift_labels.is_cuda:
+                flash_mask_check = resolve_flash_mask_check(attention_mask)
                 flat_targets = shift_labels.reshape(-1)
                 active_idx, n_valid = _select_active_rows(flat_targets, ignore_index)
                 if n_valid is not None:
                     loss_only["_precomputed_active"] = (active_idx, n_valid, flat_targets.size(0))
+                    if flash_mask_check is not None:
+                        ensure_flash_mask_memo(*flash_mask_check)
 
         cache_name = resolve_cache_name(self.model.forward)
         outputs = self.model(

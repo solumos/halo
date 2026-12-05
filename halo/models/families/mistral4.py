@@ -37,7 +37,16 @@ logger = logging.getLogger(__name__)
 _SUPPORTED_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 _MIN_FUSED_QKV_A_TOKENS = 1024
 _DIRECT_FLASH_IMPLS = frozenset({"flash_attention_4", "flash_attention_3", "flash_attention_2"})
-_INERT_DIRECT_FLASH_KWARGS = frozenset({"use_cache", "cache_position", "output_attentions"})
+_INERT_DIRECT_FLASH_KWARGS = frozenset(
+    {
+        "use_cache",
+        "cache_position",
+        "output_attentions",
+        "output_hidden_states",
+        "output_router_logits",
+        "return_dict",
+    }
+)
 _SINGLE_DOC_VARLEN_KWARGS = frozenset({"cu_seq_lens_q", "cu_seq_lens_k", "max_length_q", "max_length_k"})
 _ALLOWED_DIRECT_FLASH_KWARGS = _INERT_DIRECT_FLASH_KWARGS | _SINGLE_DOC_VARLEN_KWARGS
 _FORWARD_ATTR = "_halo_mistral4_mla_kernels"

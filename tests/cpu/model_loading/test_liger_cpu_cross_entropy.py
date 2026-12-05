@@ -1,6 +1,9 @@
 """``liger_cross_entropy`` CPU fallback and sync-free CUDA dispatch guard (``halo/model_loading/liger/cross_entropy.py``)."""
 
 import inspect
+import os
+import subprocess
+import sys
 
 import pytest
 import torch
@@ -174,6 +177,67 @@ def test_lce_forward_hoists_active_row_compaction_before_model_forward(monkeypat
     assert order == ["select_active_rows", "model", "loss"], order
     assert seen_precomputed[0][1:] == (256, 512)
 
+
+
+def test_softcap_scale_ce_accuracy_matches_left_tie_break_argmax():
+    """The argmax-free accuracy path in ``_softcap_scale_ce_kernel`` matches left tie-breaking argmax on every tile."""
+    script = r"""
+import torch
+from halo.model_loading.liger.cross_entropy import _softcap_scale_ce_kernel
+
+# 3 tiles of BLOCK_SIZE=16 (n_cols=48): unique win, same-tile left tie, earlier-tile left tie,
+# same-tile right tie, later-tile right tie, strict loser, y=0 all-tie, and start==y boundary win.
+logits = torch.full((8, 48), -5.0, dtype=torch.float32)
+targets = torch.tensor([20, 20, 35, 20, 5, 20, 0, 16], dtype=torch.int64)
+logits[0, 20] = 3.0                                   # unique winner -> 1
+logits[1, 18] = 3.0; logits[1, 20] = 3.0              # same-tile left tie -> 0
+logits[2, 3] = 3.0; logits[2, 35] = 3.0               # earlier-tile left tie -> 0
+logits[3, 20] = 3.0; logits[3, 25] = 3.0              # same-tile right tie -> 1
+logits[4, 5] = 3.0; logits[4, 40] = 3.0               # later-tile right tie -> 1
+logits[5, 20] = 3.0; logits[5, 44] = 4.0              # strict loser -> 0
+logits[6, :] = 2.0                                    # y=0 all-tie -> 1
+logits[7, 16] = 3.0; logits[7, 17] = 3.0              # tile-start right tie -> 1
+
+expected = (logits.argmax(dim=-1) == targets).to(torch.float32)
+assert expected.tolist() == [1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 1.0, 1.0], expected.tolist()
+
+for return_pred in (False, True):
+    x = logits.clone()
+    loss_1d = torch.empty(8, dtype=torch.float32)
+    acc_1d = torch.empty(8, dtype=torch.float32)
+    pred_1d = torch.empty(8, dtype=torch.int64)
+    _softcap_scale_ce_kernel[(8,)](
+        X_ptr=x,
+        X_stride=48,
+        Y_ptr=targets,
+        Y_stride=1,
+        loss_ptr=loss_1d,
+        loss_stride=1,
+        token_accuracy_ptr=acc_1d,
+        token_accuracy_stride=1,
+        predicted_tokens_ptr=pred_1d,
+        predicted_tokens_stride=1,
+        n_cols=48,
+        ignore_index=-100,
+        softcap=0.0,
+        logit_scale=1.0,
+        inv_softcap=0.0,
+        HAS_SOFTCAP=False,
+        HAS_LOGIT_SCALE=False,
+        NO_IGNORE=True,
+        EVEN_COLS=True,
+        RETURN_TOKEN_ACCURACY=True,
+        RETURN_PREDICTED_TOKENS=return_pred,
+        HAS_GRADIENTS=False,
+        BLOCK_SIZE=16,
+    )
+    assert torch.equal(acc_1d, expected), f"return_pred={return_pred}: {acc_1d.tolist()} != {expected.tolist()}"
+print("SOFTCAP_CE_TIE_PASS")
+"""
+    env = {**os.environ, "TRITON_INTERPRET": "1"}
+    proc = subprocess.run([sys.executable, "-c", script], env=env, capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    assert "SOFTCAP_CE_TIE_PASS" in proc.stdout
 
 
 if __name__ == "__main__":

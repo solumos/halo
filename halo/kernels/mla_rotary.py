@@ -4,6 +4,8 @@ warm-up compiles the binary every sequence length uses."""
 
 from __future__ import annotations
 
+import functools
+
 import torch
 import triton
 import triton.language as tl
@@ -963,6 +965,25 @@ class _MlaKvRopeExpand(torch.autograd.Function):
         return dkv_b, dk_rot.view(ctx.k_rot_shape), None, None, None, None, None, None
 
 
+@functools.cache
+def _mla_qkv_launch_shape(
+    num_heads: int, d_nope: int, d_rope: int, d_v: int
+) -> tuple[int, int, int, bool, int, int, bool]:
+    block_nope = max(16, triton.next_power_of_2(d_nope))
+    block_rope_half = max(16, triton.next_power_of_2(d_rope // 2))
+    block_v = max(16, triton.next_power_of_2(d_v))
+    even_dims = (
+        d_nope == block_nope
+        and d_rope == 2 * block_rope_half
+        and d_v == block_v
+        and num_heads % _KV_HEAD_TILE == 0
+    )
+    n_head_tiles = triton.cdiv(num_heads, _KV_HEAD_TILE)
+    reduce_tile = min(32, max(_KV_HEAD_TILE, triton.next_power_of_2(num_heads)))
+    even_reduce = (num_heads % reduce_tile == 0) and (d_rope == 2 * block_rope_half)
+    return block_nope, block_rope_half, block_v, even_dims, n_head_tiles, reduce_tile, even_reduce
+
+
 def _launch_mla_qkv_fwd(
     q: torch.Tensor,
     kv_b: torch.Tensor,
@@ -992,16 +1013,9 @@ def _launch_mla_qkv_fwd(
     q_out = q_c if use_in_place_q else torch.empty_like(q_c)
     k_out = torch.empty_like(q_c)
     v_out = kv_b_c[..., d_nope:] if use_zero_copy_v else kv_b_c.new_empty(batch_size, seq_len, num_heads, d_v)
-    block_nope = max(16, triton.next_power_of_2(d_nope))
-    block_rope_half = max(16, triton.next_power_of_2(d_rope // 2))
-    block_v = max(16, triton.next_power_of_2(d_v))
-    even_dims = (
-        d_nope == block_nope
-        and d_rope == 2 * block_rope_half
-        and d_v == block_v
-        and num_heads % _KV_HEAD_TILE == 0
+    block_nope, block_rope_half, block_v, even_dims, n_head_tiles, _, _ = _mla_qkv_launch_shape(
+        num_heads, d_nope, d_rope, d_v
     )
-    n_head_tiles = triton.cdiv(num_heads, _KV_HEAD_TILE)
     _mla_qkv_rope_scale_expand_fwd_kernel[(seq_len, batch_size, n_head_tiles)](
         q_c,
         kv_b_c,
@@ -1122,16 +1136,9 @@ class _MlaQkvRopeScaleExpand(torch.autograd.Function):
             dq = torch.empty_like(dy)
             dkv_b = dy.new_empty(batch_size, seq_len, num_heads, d_nope + d_v)
             dk_rot_flat = dy.new_empty(n_tokens, d_rope)
-            block_v = max(16, triton.next_power_of_2(d_v))
-            even_dims = (
-                d_nope == block_nope
-                and d_rope == 2 * block_rope_half
-                and d_v == block_v
-                and num_heads % _KV_HEAD_TILE == 0
+            block_nope, block_rope_half, block_v, even_dims, n_head_tiles, reduce_tile, even_reduce = (
+                _mla_qkv_launch_shape(num_heads, d_nope, d_rope, d_v)
             )
-            n_head_tiles = triton.cdiv(num_heads, _KV_HEAD_TILE)
-            reduce_tile = min(32, max(_KV_HEAD_TILE, triton.next_power_of_2(num_heads)))
-            even_reduce = (num_heads % reduce_tile == 0) and (d_rope == 2 * block_rope_half)
             _mla_qkv_rope_scale_expand_bwd_kernel[(seq_len, batch_size, n_head_tiles + 1)](
                 dy,
                 dk,

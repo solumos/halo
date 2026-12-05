@@ -36,7 +36,10 @@ _WRAPPER_HEAD_CLASS_NAMES = frozenset(class_name for _, class_name in WRAPPER_CA
 
 # The resolved fused activation-and-multiply, latched per module at construction.
 _GLU_MUL_ATTR = "_halo_glu_mul"
-_MIN_FUSED_GATE_UP_TOKENS = 4096
+# Shape-aware gate+up weight-cat thresholds: grad saves 6*T*H activation bytes (fwd+wgrad+dgrad add) vs 4*M*H cat,
+# winning from T >= max(1024, M // 2); no_grad saves 1*T*H vs 4*M*H cat, winning from T >= max(4096, 2 * M).
+_MIN_FUSED_GATE_UP_GRAD_TOKENS = 1024
+_MIN_FUSED_GATE_UP_NO_GRAD_TOKENS = 4096
 
 # Liger's two spellings of the gated-MLP flag; a non-delegating spec offers the first, a delegating one
 # whichever upstream declares. The kernel follows the module's own activation, not the spelling.
@@ -278,17 +281,34 @@ def _can_fuse_gate_up_weights(module: nn.Module, x: torch.Tensor) -> bool:
     )
 
 
+def _fused_glu_dispatch(self, x: torch.Tensor, glu) -> torch.Tensor:
+    if hasattr(glu, "packed"):
+        hidden = x.shape[-1]
+        if hidden > 0 and x.is_cuda:
+            n_tokens = x.numel() // hidden
+            grad_on = torch.is_grad_enabled()
+            gate = getattr(self, "gate_proj", None)
+            if grad_on:
+                min_tokens = max(
+                    _MIN_FUSED_GATE_UP_GRAD_TOKENS, (gate.weight.shape[0] // 2) if isinstance(gate, nn.Linear) else 0
+                )
+                if n_tokens >= min_tokens and _can_fuse_gate_up_weights(self, x):
+                    w_gate_up = torch.cat((self.gate_proj.weight, self.up_proj.weight), dim=0)
+                    return self.down_proj(glu.packed(F.linear(x, w_gate_up)))
+            elif _can_fuse_gate_up_weights(self, x):
+                w_gate_up = _try_alias_cat_dim0_no_grad(self.gate_proj.weight, self.up_proj.weight)
+                if w_gate_up is not None:
+                    return self.down_proj(glu.packed(F.linear(x, w_gate_up)))
+                min_tokens = max(_MIN_FUSED_GATE_UP_NO_GRAD_TOKENS, 2 * self.gate_proj.weight.shape[0])
+                if n_tokens >= min_tokens:
+                    w_gate_up = torch.cat((self.gate_proj.weight, self.up_proj.weight), dim=0)
+                    return self.down_proj(glu.packed(F.linear(x, w_gate_up)))
+    return self.down_proj(glu(self.gate_proj(x), self.up_proj(x)))
+
+
 def _fused_glu_forward(self, x: torch.Tensor) -> torch.Tensor:
     """`down(act(gate(x)) * up(x))` with the activation and multiply in one kernel."""
-    glu = getattr(self, _GLU_MUL_ATTR)
-    if hasattr(glu, "packed") and _can_fuse_gate_up_weights(self, x):
-        w_gate_up = _try_alias_cat_dim0_no_grad(self.gate_proj.weight, self.up_proj.weight)
-        if w_gate_up is not None:
-            return self.down_proj(glu.packed(F.linear(x, w_gate_up)))
-        if (x.numel() // x.shape[-1]) >= _MIN_FUSED_GATE_UP_TOKENS:
-            w_gate_up = torch.cat((self.gate_proj.weight, self.up_proj.weight), dim=0)
-            return self.down_proj(glu.packed(F.linear(x, w_gate_up)))
-    return self.down_proj(glu(self.gate_proj(x), self.up_proj(x)))
+    return _fused_glu_dispatch(self, x, getattr(self, _GLU_MUL_ATTR))
 
 
 def _fused_glu_mlp_class(original: type) -> type:
@@ -301,9 +321,10 @@ def _fused_glu_mlp_class(original: type) -> type:
             setattr(self, _GLU_MUL_ATTR, resolve_fused_glu_mul(getattr(self, "act_fn", None)))
 
         def forward(self, x: torch.Tensor) -> torch.Tensor:
-            if getattr(self, _GLU_MUL_ATTR) is None:
+            glu = getattr(self, _GLU_MUL_ATTR)
+            if glu is None:
                 return original.forward(self, x)
-            return _fused_glu_forward(self, x)
+            return _fused_glu_dispatch(self, x, glu)
 
     return _rebrand(_FusedGluMLP, original, "glu_mlp")
 

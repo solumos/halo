@@ -546,6 +546,56 @@ def _dual_llama_rms_norm_split_bwd_kernel(
             tl.store(dw_part_ptr + pid * dw_row_stride + d_q + cols_kv, dw_kv_acc, mask=mask_kv)
 
 
+@triton.jit(do_not_specialize=["n_rows"])
+def _reduce_dw_part_kernel(
+    dw_part_ptr,
+    out_dw_ptr,
+    n_rows,
+    width,
+    BLOCK_R: tl.constexpr,
+    BLOCK_W: tl.constexpr,
+    EVEN_W: tl.constexpr,
+):
+    """Reduce ``[n_rows, width]`` fp32 partial weight grads in fp32 and cast directly to ``out_dw_ptr`` dtype."""
+    pid = tl.program_id(0).to(tl.int64)
+    cols = pid * BLOCK_W + tl.arange(0, BLOCK_W)
+    if not EVEN_W:
+        col_mask = cols < width
+    acc = tl.zeros([BLOCK_W], dtype=tl.float32)
+    for row_base in range(0, n_rows, BLOCK_R):
+        rows = row_base + tl.arange(0, BLOCK_R)
+        row_mask = rows < n_rows
+        mask = row_mask[:, None] if EVEN_W else (row_mask[:, None] & col_mask[None, :])
+        vals = tl.load(dw_part_ptr + rows[:, None] * width + cols[None, :], mask=mask, other=0.0)
+        acc += tl.sum(vals, axis=0)
+    out = acc.to(out_dw_ptr.dtype.element_ty)
+    if EVEN_W:
+        tl.store(out_dw_ptr + cols, out)
+    else:
+        tl.store(out_dw_ptr + cols, out, mask=col_mask)
+
+
+def _reduce_dw_part(dw_part: torch.Tensor, out_dtype: torch.dtype) -> torch.Tensor:
+    """Sum ``dw_part [n_ctas, width]`` in fp32 and cast to ``out_dtype`` in one launch."""
+    n_ctas, width = dw_part.shape
+    if n_ctas == 1:
+        row0 = dw_part[0]
+        return row0 if row0.dtype == out_dtype else row0.to(out_dtype)
+    out = torch.empty((width,), device=dw_part.device, dtype=out_dtype)
+    block_w = min(128, max(32, triton.next_power_of_2(width)))
+    _reduce_dw_part_kernel[(triton.cdiv(width, block_w),)](
+        dw_part,
+        out,
+        n_ctas,
+        width,
+        BLOCK_R=32,
+        BLOCK_W=block_w,
+        EVEN_W=(width % block_w) == 0,
+        num_warps=4,
+    )
+    return out
+
+
 @functools.cache
 def _sm_count(device_index: int) -> int:
     return torch.cuda.get_device_properties(device_index).multi_processor_count
@@ -595,16 +645,22 @@ def _launch_shape(hidden: int) -> tuple[int, int, int]:
     return block_m, block_h, num_warps
 
 
-def _bwd_grid(device: torch.device, n_rows: int, block_m: int, num_warps: int, compute_dw: bool) -> tuple[int, int]:
+@functools.lru_cache(maxsize=128)
+def _bwd_grid_cached(dev_index: int, n_rows: int, block_m: int, num_warps: int, compute_dw: bool) -> tuple[int, int]:
     if not compute_dw:
         return block_m, triton.cdiv(n_rows, block_m)
-    sm_count = _sm_count(device.index or 0) if device.type == "cuda" else 1
-    # Cap CTA count so dw_part stays <= ~4.5 MiB at H=4096 and <= 256 KiB at H=1024 instead of matching input size.
+    sm_count = _sm_count(dev_index) if dev_index >= 0 else 1
+    # Cap CTA count so dw_part stays <= ~5 MiB at H=4096 while saturating all SMs from T >= 1024 (min_rows=4).
     ctas_per_sm = 4 if num_warps <= 4 else 2
-    min_rows = max(block_m, 16)
+    min_rows = max(block_m, 4)
     raw_rows = max(min_rows, triton.cdiv(n_rows, sm_count * ctas_per_sm))
     rows_per_cta = triton.cdiv(raw_rows, block_m) * block_m
     return rows_per_cta, triton.cdiv(n_rows, rows_per_cta)
+
+
+def _bwd_grid(device: torch.device, n_rows: int, block_m: int, num_warps: int, compute_dw: bool) -> tuple[int, int]:
+    dev_index = (device.index or 0) if device.type == "cuda" else -1
+    return _bwd_grid_cached(dev_index, n_rows, block_m, num_warps, compute_dw)
 
 
 def _rms_norm_fwd(
@@ -621,7 +677,7 @@ def _rms_norm_fwd(
     x2d, x_row_stride = _as_strided_2d(x)
     w = weight if weight.is_contiguous() else weight.contiguous()
     n_rows = x2d.shape[0]
-    out_dtype = torch.promote_types(x2d.dtype, w.dtype) if llama_cast else x2d.dtype
+    out_dtype = x2d.dtype if (not llama_cast or x2d.dtype == w.dtype) else torch.promote_types(x2d.dtype, w.dtype)
     if n_rows == 0 or hidden == 0:
         rstd = x2d.new_empty((0,), dtype=torch.float32) if save_rstd else None
         return x2d.new_empty(shape, dtype=out_dtype), x2d, w, rstd, x_row_stride
@@ -742,12 +798,7 @@ class _FusedRMSNorm(torch.autograd.Function):
                 num_warps=num_warps,
             )
         out_dx = dx.view(grad_out.shape) if compute_dx else None
-        if compute_dw:
-            out_dw = dw_part.sum(dim=0)
-            if out_dw.dtype != w.dtype:
-                out_dw = out_dw.to(w.dtype)
-        else:
-            out_dw = None
+        out_dw = _reduce_dw_part(dw_part, w.dtype) if compute_dw else None
         return out_dx, out_dw, None, None, None
 
 
@@ -764,7 +815,7 @@ def _residual_add_llama_rms_norm_fwd(
     w = weight if weight.is_contiguous() else weight.contiguous()
     hidden = res_c.shape[-1]
     n_rows = res_c.numel() // hidden if hidden > 0 else 0
-    out_dtype = torch.promote_types(res_c.dtype, w.dtype)
+    out_dtype = res_c.dtype if res_c.dtype == w.dtype else torch.promote_types(res_c.dtype, w.dtype)
     if n_rows == 0 or hidden == 0:
         res_out = res_c.new_empty(res_c.shape)
         rstd = res_c.new_empty((0,), dtype=torch.float32) if save_rstd else None
@@ -775,11 +826,11 @@ def _residual_add_llama_rms_norm_fwd(
     rstd = torch.empty((n_rows,), device=res_c.device, dtype=torch.float32) if save_rstd else res_out
     _, block_h, num_warps = _launch_shape(hidden)
     _residual_add_llama_rms_norm_fwd_kernel[(n_rows,)](
-        res_c.view(n_rows, hidden),
-        delta_c.view(n_rows, hidden),
+        res_c,
+        delta_c,
         w,
-        res_out.view(n_rows, hidden),
-        norm_out.view(n_rows, hidden),
+        res_out,
+        norm_out,
         rstd,
         hidden,
         float(eps),
@@ -859,12 +910,7 @@ class _ResidualAddLlamaRmsNorm(torch.autograd.Function):
             num_warps=num_warps,
         )
         d_total = dx.view(res_out.shape) if compute_dx else None
-        if compute_dw:
-            out_dw = dw_part.sum(dim=0)
-            if out_dw.dtype != w.dtype:
-                out_dw = out_dw.to(w.dtype)
-        else:
-            out_dw = None
+        out_dw = _reduce_dw_part(dw_part, w.dtype) if compute_dw else None
         return (
             d_total if ctx.needs_input_grad[0] else None,
             d_total if ctx.needs_input_grad[1] else None,
@@ -897,8 +943,8 @@ def _dual_llama_rms_norm_split_fwd(
     save_rstd: bool,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
     n_rows = x2d.shape[0]
-    out_q_dtype = torch.promote_types(x2d.dtype, w_q.dtype)
-    out_kv_dtype = torch.promote_types(x2d.dtype, w_kv.dtype)
+    out_q_dtype = x2d.dtype if x2d.dtype == w_q.dtype else torch.promote_types(x2d.dtype, w_q.dtype)
+    out_kv_dtype = x2d.dtype if x2d.dtype == w_kv.dtype else torch.promote_types(x2d.dtype, w_kv.dtype)
     y_q = torch.empty((n_rows, d_q), device=x2d.device, dtype=out_q_dtype)
     y_kv = torch.empty((n_rows, d_kv), device=x2d.device, dtype=out_kv_dtype)
     y_rot = torch.empty((n_rows, d_rot), device=x2d.device, dtype=x2d.dtype)
@@ -1028,15 +1074,16 @@ class _DualLlamaRmsNormSplit(torch.autograd.Function):
         out_dw_q: torch.Tensor | None = None
         out_dw_kv: torch.Tensor | None = None
         if compute_any_dw:
-            dw_sum = dw_part.sum(dim=0)
-            if compute_dw_q:
+            if compute_dw_q and compute_dw_kv and wq.dtype == wkv.dtype:
+                dw_sum = _reduce_dw_part(dw_part, wq.dtype)
                 out_dw_q = dw_sum[:d_q]
-                if out_dw_q.dtype != wq.dtype:
-                    out_dw_q = out_dw_q.to(wq.dtype)
-            if compute_dw_kv:
                 out_dw_kv = dw_sum[d_q:]
-                if out_dw_kv.dtype != wkv.dtype:
-                    out_dw_kv = out_dw_kv.to(wkv.dtype)
+            else:
+                dw_sum = _reduce_dw_part(dw_part, torch.float32)
+                if compute_dw_q:
+                    out_dw_q = dw_sum[:d_q] if wq.dtype == torch.float32 else dw_sum[:d_q].to(wq.dtype)
+                if compute_dw_kv:
+                    out_dw_kv = dw_sum[d_q:] if wkv.dtype == torch.float32 else dw_sum[d_q:].to(wkv.dtype)
         return out_dx, out_dw_q, out_dw_kv, None, None, None, None, None
 
 
