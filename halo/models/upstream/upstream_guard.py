@@ -24,11 +24,16 @@ def takes_legacy_cache_names(forward):
     return with_legacy_cache_names
 
 
+@functools.lru_cache(maxsize=64)
+def _resolve_cache_name_for_func(func) -> str:
+    parameters = inspect.signature(func).parameters
+    return next((name for name in ("cache", *_LEGACY_CACHE_NAMES) if name in parameters), "cache")
+
+
 def resolve_cache_name(forward) -> str:
     """The keyword ``forward`` takes a cache under, and returns it under: ``cache`` on a forward transformers ships, else
     the legacy name a remote-code forward declares. A forward declaring none takes ``cache`` through ``**kwargs``."""
-    parameters = inspect.signature(forward).parameters
-    return next((name for name in ("cache", *_LEGACY_CACHE_NAMES) if name in parameters), "cache")
+    return _resolve_cache_name_for_func(getattr(forward, "__func__", forward))
 
 
 def verify_upstream_parameters(function, expected: tuple[str, ...], patch: str) -> None:

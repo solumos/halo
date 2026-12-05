@@ -7,6 +7,8 @@ import torch
 import triton
 import triton.language as tl
 
+from halo.kernels.triton_launch import launch_triton_kernel
+
 _MAX_PRIVATIZED_BINS = 512
 _MIN_PRIVATIZED_BINS = 16
 _PRIVATIZED_BLOCK_N = 4096
@@ -16,7 +18,7 @@ _TRITON_INDEX_DTYPES = (torch.int16, torch.int32, torch.int64)
 _TRITON_MASK_DTYPES = (torch.bool, torch.uint8, torch.int8, torch.int16, torch.int32, torch.int64)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["n_elements"])
 def _privatized_histogram_kernel(
     idx_ptr,
     out_ptr,
@@ -37,7 +39,7 @@ def _privatized_histogram_kernel(
     tl.atomic_add(out_ptr + bins, counts.to(OUT_DTYPE), mask=bins < size)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["n_elements"])
 def _scatter_histogram_kernel(
     idx_ptr,
     weights_ptr,
@@ -59,7 +61,7 @@ def _scatter_histogram_kernel(
     tl.atomic_add(out_ptr + idx, vals, mask=mask)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["n_elements", "num_tokens"])
 def _privatized_repeated_masked_histogram_kernel(
     idx_ptr,
     mask_ptr,
@@ -84,7 +86,7 @@ def _privatized_repeated_masked_histogram_kernel(
     tl.atomic_add(out_ptr + bins, counts.to(OUT_DTYPE), mask=bins < size)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["n_elements", "num_tokens"])
 def _scatter_repeated_masked_histogram_kernel(
     idx_ptr,
     mask_ptr,
@@ -159,17 +161,24 @@ def _triton_masked_histogram_into(
     if size <= _MAX_PRIVATIZED_BINS:
         num_bins = max(_MIN_PRIVATIZED_BINS, triton.next_power_of_2(size))
         grid = (triton.cdiv(n_elements, _PRIVATIZED_BLOCK_N),)
-        _privatized_repeated_masked_histogram_kernel[grid](
-            flat,
-            mask_flat,
-            out,
-            n_elements,
-            num_tokens,
-            top_k,
-            size,
-            BLOCK_N=_PRIVATIZED_BLOCK_N,
-            NUM_BINS=num_bins,
-            OUT_DTYPE=tl_dtype,
+        dev_idx = (flat.device.index or 0) if flat.device.type == "cuda" else -1
+        launch_triton_kernel(
+            _privatized_repeated_masked_histogram_kernel,
+            grid,
+            (
+                _privatized_repeated_masked_histogram_kernel,
+                dev_idx,
+                flat.dtype,
+                mask_flat.dtype,
+                out.dtype,
+                top_k,
+                size,
+                num_bins,
+            ),
+            dev_idx,
+            (flat.data_ptr() | mask_flat.data_ptr() | out.data_ptr()) & 15,
+            (flat, mask_flat, out, n_elements, num_tokens, top_k, size),
+            {"BLOCK_N": _PRIVATIZED_BLOCK_N, "NUM_BINS": num_bins, "OUT_DTYPE": tl_dtype},
         )
         return out
     grid = (triton.cdiv(n_elements, _SCATTER_BLOCK_N),)
@@ -197,14 +206,15 @@ def _triton_histogram_into(
     if weights is None and size <= _MAX_PRIVATIZED_BINS:
         num_bins = max(_MIN_PRIVATIZED_BINS, triton.next_power_of_2(size))
         grid = (triton.cdiv(n_elements, _PRIVATIZED_BLOCK_N),)
-        _privatized_histogram_kernel[grid](
-            flat,
-            out,
-            n_elements,
-            size,
-            BLOCK_N=_PRIVATIZED_BLOCK_N,
-            NUM_BINS=num_bins,
-            OUT_DTYPE=tl_dtype,
+        dev_idx = (flat.device.index or 0) if flat.device.type == "cuda" else -1
+        launch_triton_kernel(
+            _privatized_histogram_kernel,
+            grid,
+            (_privatized_histogram_kernel, dev_idx, flat.dtype, out.dtype, size, num_bins),
+            dev_idx,
+            (flat.data_ptr() | out.data_ptr()) & 15,
+            (flat, out, n_elements, size),
+            {"BLOCK_N": _PRIVATIZED_BLOCK_N, "NUM_BINS": num_bins, "OUT_DTYPE": tl_dtype},
         )
         return out
     w_flat = flat if weights is None else (weights if weights.is_contiguous() else weights.contiguous())

@@ -35,15 +35,18 @@ from halo.kernels.moe_route_sort import (
     sort_routing_by_expert_with_replay,
 )
 from halo.kernels.muse_spark import (
+    centered_rms_norm,
     input_scaled_rms_norm,
     input_scaled_rms_norm_residual_gate,
     input_scaled_rms_norm_weighted_unpermute,
     qk_rms_norm_rope_bthd,
     replay_frozen_sigmoid_router,
+    replay_input_scaled_rms_norm_residual_gate,
     replay_input_scaled_rms_norm_weighted_unpermute,
     rms_norm_residual_gate,
     rms_norm_residual_gate_centered_norm,
     rms_norm_sigmoid_gate,
+    rms_norm_sigmoid_gate_lora_a,
     split3_bf16_weight,
     split3_fp32_linear,
 )
@@ -953,6 +956,80 @@ def _check_flce_ignored_row_compaction():
             assert torch.equal(h_fus.grad[targets == -100], torch.zeros_like(h_fus.grad[targets == -100]))
 
 
+def _check_pass1_and_replay_ffn_residual():
+    """Pass-1 ``no_grad`` fast paths match grad-enabled outputs bit-exactly (and skip autograd/rstd work), while
+    Pass-2 ``replay_input_scaled_rms_norm_residual_gate`` returns a 2-byte expanded view with exact backward parity."""
+    torch.manual_seed(97)
+    rows, hidden = 128, 8192
+    x = torch.randn(rows, hidden, device="cuda", dtype=torch.bfloat16)
+    res = torch.randn(rows, hidden, device="cuda", dtype=torch.bfloat16)
+    w = torch.randn(hidden, device="cuda", dtype=torch.bfloat16) * 0.1
+    pw = torch.randn(hidden, device="cuda", dtype=torch.bfloat16) * 0.1
+    gate = torch.randn(hidden, device="cuda", dtype=torch.bfloat16) * 0.2
+
+    # 1. Pass-1 no_grad exact parity on all hot Muse Spark ops.
+    y_grad = centered_rms_norm(x.clone().requires_grad_(True), w, 1e-5).detach()
+    with torch.no_grad():
+        y_ng = centered_rms_norm(x, w, 1e-5)
+    assert torch.equal(y_ng, y_grad), "centered_rms_norm no_grad mismatch"
+
+    r_g, n_g = rms_norm_residual_gate_centered_norm(
+        res.clone().requires_grad_(True), x.clone().requires_grad_(True), gate, pw, 0.3, 1e-3, 1e-5, 1e-5
+    )
+    with torch.no_grad():
+        r_ng, n_ng = rms_norm_residual_gate_centered_norm(res, x, gate, pw, 0.3, 1e-3, 1e-5, 1e-5)
+    assert torch.equal(r_ng, r_g.detach()) and torch.equal(n_ng, n_g.detach()), "3-op fused no_grad mismatch"
+
+    q = torch.randn(1, 32, 128, 64, device="cuda", dtype=torch.bfloat16)
+    k = torch.randn(1, 32, 16, 64, device="cuda", dtype=torch.bfloat16)
+    cos = torch.randn(1, 32, 64, device="cuda", dtype=torch.bfloat16)
+    sin = torch.randn(1, 32, 64, device="cuda", dtype=torch.bfloat16)
+    qo_g, ko_g = qk_rms_norm_rope_bthd(
+        q.clone().requires_grad_(True), k.clone().requires_grad_(True), cos, sin, 1e-5, 1.0, orthogonal_rope=True
+    )
+    with torch.no_grad():
+        qo_ng, ko_ng = qk_rms_norm_rope_bthd(q, k, cos, sin, 1e-5, 1.0, orthogonal_rope=True)
+    assert torch.equal(qo_ng, qo_g.detach()) and torch.equal(ko_ng, ko_g.detach()), "qk_rope no_grad mismatch"
+    qno_g, kno_g = qk_rms_norm_rope_bthd(q.clone().requires_grad_(True), k.clone().requires_grad_(True), None, None, 1e-5, 1.0)
+    with torch.no_grad():
+        qno_ng, kno_ng = qk_rms_norm_rope_bthd(q, k, None, None, 1e-5, 1.0)
+    assert torch.equal(qno_ng, qno_g.detach()) and torch.equal(kno_ng, kno_g.detach()), "qk_nope no_grad mismatch"
+
+    g_attn = torch.randn(1, 32, 128, 64, device="cuda", dtype=torch.bfloat16)
+    a_w = torch.randn(32, 8192, device="cuda", dtype=torch.bfloat16) * 0.02
+    og_g, h_g = rms_norm_sigmoid_gate_lora_a(q.clone().requires_grad_(True), g_attn.clone().requires_grad_(True), a_w, 1e-5)
+    with torch.no_grad():
+        og_ng, h_ng = rms_norm_sigmoid_gate_lora_a(q, g_attn, a_w, 1e-5)
+    assert torch.equal(og_ng, og_g.detach()) and torch.equal(h_ng, h_g.detach()), "o_norm_lora_a no_grad mismatch"
+
+    w_cat3 = split3_bf16_weight(torch.randn(256, 8192, device="cuda", dtype=torch.float32) * 0.02)
+    s3_g = split3_fp32_linear(x.clone().requires_grad_(True), w_cat3, 0.1767767).detach()
+    with torch.no_grad():
+        s3_ng = split3_fp32_linear(x, w_cat3, 0.1767767)
+    assert torch.equal(s3_ng, s3_g), "split3_fp32_linear no_grad mismatch"
+
+    # 2. Pass-1 rstd_slot + Pass-2 zero-launch replay_input_scaled_rms_norm_residual_gate exact backward parity.
+    dy = torch.randn(rows, hidden, device="cuda", dtype=torch.bfloat16)
+    r_ref = res.clone().requires_grad_(True)
+    x_ref = x.clone().requires_grad_(True)
+    y_ref = input_scaled_rms_norm_residual_gate(r_ref, x_ref, w, gate, 0.3, 1e-3, 1e-8)
+    y_ref.backward(dy)
+
+    slot: dict = {}
+    with torch.no_grad():
+        y_p1 = input_scaled_rms_norm_residual_gate(res, x, w, gate, 0.3, 1e-3, 1e-8, rstd_slot=slot)
+    assert torch.equal(y_p1, y_ref.detach()), "post_ffn_res Pass-1 no_grad mismatch"
+    assert "rstd" in slot and slot["rstd"].shape == (rows,)
+
+    r_rep = res.clone().requires_grad_(True)
+    x_rep = x.clone().requires_grad_(True)
+    y_rep = replay_input_scaled_rms_norm_residual_gate(r_rep, x_rep, w, gate, slot["rstd"], 0.3, 1e-3)
+    assert y_rep.shape == (rows, hidden) and y_rep.untyped_storage().nbytes() == y_rep.element_size()
+    y_rep.backward(dy)
+    assert torch.equal(r_rep.grad, r_ref.grad), "post_ffn_res replay d_res mismatch"
+    assert torch.equal(x_rep.grad, x_ref.grad), "post_ffn_res replay d_x mismatch"
+
+
 @gpu_test_main(exact_world_size=1, prefix="muse_spark_kernels", partial_state=False)
 def run(ctx) -> dict:
     apply_muse_spark_patches()
@@ -980,6 +1057,7 @@ def run(ctx) -> dict:
     record_check(checks, "muse_spark_flce_cuda", _check_muse_spark_flce_cuda)
     record_check(checks, "flce_ignored_row_compaction", _check_flce_ignored_row_compaction)
     record_check(checks, "ep_moe_activation_retention", _check_ep_moe_activation_retention)
+    record_check(checks, "pass1_and_replay_ffn_residual", _check_pass1_and_replay_ffn_residual)
     return {"checks": checks}
 
 
