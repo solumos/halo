@@ -42,15 +42,25 @@ def _rotate_bshd_tile_inplace(
 
     p1 = ptr + rows[:, None] + j[None, :]
     p2 = ptr + rows[:, None] + half_dim + j[None, :]
-    x1 = tl.load(p1, mask=mask, other=0.0, eviction_policy="evict_first").to(c.dtype)
-    x2 = tl.load(p2, mask=mask, other=0.0, eviction_policy="evict_first").to(c.dtype)
+    c_dtype = c.dtype
+    c_f = c.to(tl.float32)
+    s_f = s.to(tl.float32)
+    x1 = tl.load(p1, mask=mask, other=0.0, eviction_policy="evict_first").to(c_dtype).to(tl.float32)
+    x2 = tl.load(p2, mask=mask, other=0.0, eviction_policy="evict_first").to(c_dtype).to(tl.float32)
+
+    # Match LigerRopeFunction's native cos.dtype rounding (round each product before add/sub) to avoid bf16 routing
+    # flips while staying portable across CUDA PTX and TRITON_INTERPRET.
+    p_x1c = (x1 * c_f[None, :]).to(c_dtype).to(tl.float32)
+    p_x2s = (x2 * s_f[None, :]).to(c_dtype).to(tl.float32)
+    p_x2c = (x2 * c_f[None, :]).to(c_dtype).to(tl.float32)
+    p_x1s = (x1 * s_f[None, :]).to(c_dtype).to(tl.float32)
 
     if IS_BACKWARD:
-        y1 = x1 * c[None, :] + x2 * s[None, :]
-        y2 = x2 * c[None, :] - x1 * s[None, :]
+        y1 = (p_x1c + p_x2s).to(c_dtype)
+        y2 = (p_x2c - p_x1s).to(c_dtype)
     else:
-        y1 = x1 * c[None, :] - x2 * s[None, :]
-        y2 = x2 * c[None, :] + x1 * s[None, :]
+        y1 = (p_x1c - p_x2s).to(c_dtype)
+        y2 = (p_x2c + p_x1s).to(c_dtype)
 
     tl.store(p1, y1.to(out_dtype), mask=mask, eviction_policy="evict_first")
     tl.store(p2, y2.to(out_dtype), mask=mask, eviction_policy="evict_first")
