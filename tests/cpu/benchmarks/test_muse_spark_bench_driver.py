@@ -12,7 +12,7 @@ import halo.distributed.parallelism_config as parallelism_config_module
 from halo.configs.parallelism_arguments import ParallelismArguments, parallelism_config_from_args
 from halo.model_loading.parallel.peft_setup import split_expert_lora_targets
 from halo.trainers.sft import DistributedSFTTrainer
-from scripts.benchmarks.muse_spark import run_compare
+from scripts.benchmarks.muse_spark import build_data, run_compare
 from scripts.benchmarks.reference import judging, launching
 from scripts.benchmarks.reference.rows import KIT_DIR, REPO_ROOT, Point, resolve_row_points
 from tests.cpu.config.test_examples_parse import (
@@ -91,6 +91,8 @@ def test_muse_spark_config_matches_reference_protocol_and_parses_strictly(tmp_pa
     assert parallelism.data_parallel_size == 8
     assert (training_args.gradient_checkpointing_kwargs or {}).get("use_reentrant") is True
     assert (REPO_ROOT / script_args.chat_template).is_file()
+    template_text = (REPO_ROOT / script_args.chat_template).read_text(encoding="utf-8")
+    assert "strftime_now" not in build_data.strip_jinja_comments(template_text)
 
     bad_config = _render_config(tmp_path / "bad", extra="\nnonexistent_custom_key: 123\n")
     with pytest.raises(ValueError, match="nonexistent_custom_key"):
