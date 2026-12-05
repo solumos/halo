@@ -498,13 +498,11 @@ def _mla_qkv_rope_scale_expand_fwd_kernel(
     out_dtype = q_out_ptr.dtype.element_ty
 
     pos_val = tl.load(pos_ptr + pos_off).to(tl.float32)
-    # Warp-uniform check: 100% of tokens at pos < orig_max_pe (16384 on Mistral4) have exact scale == 1.0.
-    is_unit_scale = pos_val < orig_max_pe
-    scale = (
-        1.0
-        if is_unit_scale
-        else (1.0 + beta * tl.math.log(1.0 + tl.math.floor(pos_val / orig_max_pe))).to(out_dtype).to(tl.float32)
-    )
+    # Warp-uniform check: 100% of tokens at 0 <= pos < orig_max_pe (16384 on Mistral4) have exact scale == 1.0.
+    is_unit_scale = (pos_val >= 0.0) & (pos_val < orig_max_pe)
+    scale = tl.full((), 1.0, dtype=tl.float32)
+    if not is_unit_scale:
+        scale = (1.0 + beta * tl.math.log(1.0 + tl.math.floor(pos_val / orig_max_pe))).to(out_dtype).to(tl.float32)
 
     token_heads = token * NUM_HEADS
     q_tok_ptr = q_ptr + token_heads * D_Q
@@ -728,12 +726,10 @@ def _mla_qkv_rope_scale_expand_bwd_kernel(
 
     pos_off = batch_idx * pos_b_stride + seq_idx * pos_s_stride
     pos_val = tl.load(pos_ptr + pos_off).to(tl.float32)
-    is_unit_scale = pos_val < orig_max_pe
-    scale = (
-        1.0
-        if is_unit_scale
-        else (1.0 + beta * tl.math.log(1.0 + tl.math.floor(pos_val / orig_max_pe))).to(out_dtype).to(tl.float32)
-    )
+    is_unit_scale = (pos_val >= 0.0) & (pos_val < orig_max_pe)
+    scale = tl.full((), 1.0, dtype=tl.float32)
+    if not is_unit_scale:
+        scale = (1.0 + beta * tl.math.log(1.0 + tl.math.floor(pos_val / orig_max_pe))).to(out_dtype).to(tl.float32)
 
     dq_out_tok_ptr = dq_out_ptr + token_heads * D_Q
     dq_tok_ptr = dq_ptr + token_heads * D_Q
