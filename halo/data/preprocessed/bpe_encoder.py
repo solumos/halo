@@ -17,7 +17,7 @@ import tempfile
 import threading
 import unicodedata
 import uuid
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
@@ -31,23 +31,26 @@ from halo.hardware import available_cpu_count
 logger = logging.getLogger(__name__)
 
 _C_DIR = Path(__file__).parent
-_C_UNITS: tuple[tuple[str, str], ...] = (
+_C_COMMON_UNITS: tuple[tuple[str, str], ...] = (
     ("bpe_tables.c", "-O1"),
     ("bpe_json.c", "-O1"),
     ("bpe_word.c", "-O1"),
-    ("bpe_encode.c", "-O2"),
-    ("bpe_encode_tekken.c", "-O2"),
-    ("bpe_encode_qwen.c", "-O2"),
     ("bpe_merges.c", "-O1"),
     ("bpe_pack.c", "-O1"),
     ("bpe_batches.c", "-O0"),
     ("bpe_scan.c", "-O1"),
-    ("bpe_encode_sp.c", "-O2"),
     ("bpe_model.c", "-O0"),
     ("bpe_stack_merge.c", "-O2"),
-    ("bpe_dfa_slow.c", "-O1"),
     ("bpe_doc.c", "-O0"),
     ("bpe_nfc.c", "-O0"),
+)
+_C_UNITS: tuple[tuple[str, str], ...] = (
+    ("bpe_encode.c", "-O2"),
+    ("bpe_encode_tekken.c", "-O2"),
+    ("bpe_encode_qwen.c", "-O2"),
+    ("bpe_encode_sp.c", "-O2"),
+    ("bpe_dfa_slow.c", "-O1"),
+    *_C_COMMON_UNITS,
 )
 _H_FILES: tuple[str, ...] = (
     "bpe_types.h",
@@ -86,6 +89,20 @@ _REGEX_O200K = 3
 _REGEX_TEKKEN = 4
 _REGEX_SP_REPLACE_SPACE = 5
 
+_C_FAMILY_UNITS: dict[int, tuple[tuple[str, str], ...]] = {
+    0: (
+        ("bpe_encode.c", "-O2"),
+        ("bpe_encode_tekken.c", "-O2"),
+        ("bpe_encode_qwen.c", "-O2"),
+        ("bpe_encode_sp.c", "-O2"),
+        ("bpe_dfa_slow.c", "-O1"),
+    ),
+    _REGEX_QWEN3: (("bpe_encode_qwen.c", "-O2"), ("bpe_dfa_slow.c", "-O1")),
+    _REGEX_O200K: (("bpe_encode.c", "-O2"), ("bpe_dfa_slow.c", "-O1")),
+    _REGEX_TEKKEN: (("bpe_encode_tekken.c", "-O2"), ("bpe_dfa_slow.c", "-O1")),
+    _REGEX_SP_REPLACE_SPACE: (("bpe_encode_sp.c", "-O2"),),
+}
+
 _SUPPORTED_REGEX_MODES: dict[str, int] = {
     # Qwen2 / Qwen3 / Qwen3.5
     (
@@ -113,12 +130,18 @@ _SUPPORTED_REGEX_MODES: dict[str, int] = {
     ): _REGEX_TEKKEN,
 }
 
+_SUPPORTED_REGEX_BYTES: tuple[tuple[bytes, int], ...] = tuple(
+    (json.dumps(pattern).encode("utf-8"), _REGEX_QWEN3 if mode == _REGEX_LLAMA3 else mode)
+    for pattern, mode in _SUPPORTED_REGEX_MODES.items()
+)
+
 _FALLBACK_BATCH_SIZE = 256
 _EMPTY_IDS_ARRAY = pa.array([], type=pa.list_(pa.int32()))
 _UNSET = object()
 
 # Lazily compiled ctypes handles for the native C99 BPE and chat-pack libraries (False means unavailable).
 _native_lib: ctypes.CDLL | None | bool = None
+_native_libs: dict[tuple[int, bool], ctypes.CDLL | bool] = {}
 _native_lib_lock = threading.Lock()
 _native_chat_pack_lib: ctypes.CDLL | None | bool = None
 _native_chat_pack_lock = threading.Lock()
@@ -439,6 +462,8 @@ def _compile_and_load_so(
     headers: tuple[str, ...],
     configure_fn: Any,
     label: str,
+    *,
+    extra_flags: tuple[str, ...] = (),
 ) -> ctypes.CDLL | None:
     """Compile C99 units in parallel via tight-loop Popen, link, and dlopen once per digest."""
     compiler = shutil.which("gcc") or shutil.which("cc")
@@ -448,7 +473,7 @@ def _compile_and_load_so(
         return None
 
     hasher = hashlib.sha256()
-    for flag in (*_BASE_COMPILE_FLAGS, *_OPT_EXTRA_FLAGS, *_LINUX_LINK_FLAGS, "-shared", "-Bsymbolic"):
+    for flag in (*_BASE_COMPILE_FLAGS, *_OPT_EXTRA_FLAGS, *extra_flags, *_LINUX_LINK_FLAGS, "-shared", "-Bsymbolic"):
         hasher.update(flag.encode("ascii"))
     for src_path, opt in unit_paths:
         hasher.update(opt.encode("ascii"))
@@ -469,7 +494,7 @@ def _compile_and_load_so(
         try:
             for (src, opt), obj in zip(unit_paths, obj_paths, strict=True):
                 extra = _OPT_EXTRA_FLAGS if opt != "-O0" else ()
-                cmd = [compiler, *_BASE_COMPILE_FLAGS, opt, *extra, "-c", str(src), "-o", obj]
+                cmd = [compiler, *_BASE_COMPILE_FLAGS, *extra_flags, opt, *extra, "-c", str(src), "-o", obj]
                 procs.append(subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE))
             err_msg: str | None = None
             for proc in procs:
@@ -534,6 +559,34 @@ def _compile_and_load_so(
     return lib
 
 
+def _normalize_family_cap(family_key: int, has_nfc: bool) -> tuple[int, bool]:
+    if family_key == _REGEX_LLAMA3:
+        family_key = _REGEX_QWEN3
+    if family_key not in _C_FAMILY_UNITS:
+        family_key = 0
+    eff_nfc = bool(has_nfc) and family_key != _REGEX_SP_REPLACE_SPACE
+    return family_key, eff_nfc
+
+
+def _lib_supports_cap(lib: ctypes.CDLL, regex_mode: int, has_nfc: bool) -> bool:
+    req_family, req_nfc = _normalize_family_cap(regex_mode, has_nfc)
+    lib_family, lib_nfc = getattr(lib, "_halo_bpe_cap", (0, True))
+    return (lib_family == 0 or lib_family == req_family) and (lib_nfc or not req_nfc)
+
+
+def _find_cached_lib(family_key: int, eff_nfc: bool) -> ctypes.CDLL | None:
+    with _native_lib_lock:
+        snapshot = tuple(_native_libs.items())
+    for (cached_fam, cached_nfc), lib in snapshot:
+        if (
+            isinstance(lib, ctypes.CDLL)
+            and (cached_fam == 0 or cached_fam == family_key)
+            and (cached_nfc or not eff_nfc)
+        ):
+            return lib
+    return None
+
+
 def _load_native_library() -> ctypes.CDLL | None:
     """Compile and load the split C99 BPE units in parallel once per process; returns ``None`` if unavailable."""
     global _native_lib
@@ -548,8 +601,107 @@ def _load_native_library() -> ctypes.CDLL | None:
         if isinstance(_native_lib, ctypes.CDLL):
             return _native_lib
         lib = _compile_and_load_so("halo-bpe-encoder", _C_UNITS, _H_FILES, _configure_signatures, "native BPE encoder")
+        if lib is not None:
+            lib._halo_bpe_cap = (0, True)
+            _native_libs[(0, True)] = lib
         _native_lib = lib if lib is not None else False
         return lib
+
+
+_DEFAULT_LOAD_NATIVE_LIBRARY = _load_native_library
+
+
+def _load_native_library_for(family_key: int = 0, has_nfc: bool = True) -> ctypes.CDLL | None:
+    """Compile only the active BPE family's encoder TU (11-13 units vs 16) when ``family_key`` is known."""
+    if _load_native_library is not _DEFAULT_LOAD_NATIVE_LIBRARY:
+        return _load_native_library()
+    fam, eff_nfc = _normalize_family_cap(family_key, has_nfc)
+    if fam == 0 and eff_nfc:
+        return _load_native_library()
+    if _native_lib is False:
+        return None
+    cached = _find_cached_lib(fam, eff_nfc)
+    if cached is not None:
+        return cached
+    key = (fam, eff_nfc)
+    if _native_libs.get(key) is False:
+        return None
+
+    with _native_lib_lock:
+        if _native_lib is False:
+            return None
+        for (cached_fam, cached_nfc), cached_lib in _native_libs.items():
+            if (
+                isinstance(cached_lib, ctypes.CDLL)
+                and (cached_fam == 0 or cached_fam == fam)
+                and (cached_nfc or not eff_nfc)
+            ):
+                return cached_lib
+        if _native_libs.get(key) is False:
+            return None
+        family_units = _C_FAMILY_UNITS[fam]
+        units = (*family_units, *_C_COMMON_UNITS)
+        headers = _H_FILES if eff_nfc else tuple(h for h in _H_FILES if h != "bpe_nfc_table.h")
+        extra_flags = tuple(
+            flag
+            for flag in (
+                f"-DBPE_ACTIVE_FAMILY={fam}" if fam != 0 else "",
+                "-DBPE_NO_NFC" if not eff_nfc else "",
+            )
+            if flag
+        )
+        lib = _compile_and_load_so(
+            f"halo-bpe-f{fam}{'n' if eff_nfc else ''}",
+            units,
+            headers,
+            _configure_signatures,
+            f"native BPE encoder (family={fam}, nfc={int(eff_nfc)})",
+            extra_flags=extra_flags,
+        )
+        if lib is not None:
+            lib._halo_bpe_cap = key
+            _native_libs[key] = lib
+        else:
+            _native_libs[key] = False
+        return lib
+
+
+def _load_any_native_library() -> ctypes.CDLL | None:
+    """Reuse any already-compiled BPE library for family-agnostic C99 packing, else compile the full library."""
+    if _load_native_library is not _DEFAULT_LOAD_NATIVE_LIBRARY:
+        return _load_native_library()
+    with _native_lib_lock:
+        libs = tuple(_native_libs.values())
+    for lib in libs:
+        if isinstance(lib, ctypes.CDLL):
+            return lib
+    return _load_native_library()
+
+
+def peek_bpe_family_from_bytes(raw_json: bytes) -> tuple[int, bool]:
+    """Quickly detect ``(family_key, has_nfc)`` from the header before ``"model"`` (``(0, True)`` if uncertain)."""
+    model_pos = raw_json.find(b'"model"')
+    head = raw_json[:model_pos] if model_pos > 0 else raw_json[:65536]
+    has_nfc = b'"NFC"' in head
+    for pattern_bytes, family in _SUPPORTED_REGEX_BYTES:
+        if pattern_bytes in head:
+            return family, has_nfc
+    if b'"Replace"' in head and (b"\\u2581" in head or "\u2581".encode() in head):
+        return _REGEX_SP_REPLACE_SPACE, False
+    return 0, True
+
+
+def peek_bpe_family_from_path(model_dir: str) -> tuple[int, bool]:
+    """Quickly detect ``(family_key, has_nfc)`` from a local model directory's ``tokenizer.json`` prefix."""
+    tok_json_path = os.path.join(model_dir, "tokenizer.json")
+    if not os.path.isfile(tok_json_path):
+        return 0, True
+    try:
+        with open(tok_json_path, "rb") as handle:
+            prefix = handle.read(262_144)
+    except OSError:
+        return 0, True
+    return peek_bpe_family_from_bytes(prefix)
 
 
 def _load_native_chat_pack_library() -> ctypes.CDLL | None:
@@ -576,9 +728,9 @@ def _load_native_chat_pack_library() -> ctypes.CDLL | None:
         return lib
 
 
-def warm_native_bpe_encoder() -> None:
+def warm_native_bpe_encoder(*, family_key: int = 0, has_nfc: bool = True) -> None:
     """Precompile the native C99 BPE shared library so later tokenization pays zero compile latency."""
-    _load_native_library()
+    _load_native_library_for(family_key=family_key, has_nfc=has_nfc)
 
 
 def warm_native_chat_pack() -> None:
@@ -1564,7 +1716,7 @@ def pack_bfd_list_array(ids_array: pa.ListArray, seq_length: int, *, split_overf
     values = ids_array.values
     if values.null_count != 0:
         return None
-    lib = _load_native_library()
+    lib = _load_any_native_library()
     if lib is None:
         return None
 
@@ -1791,6 +1943,10 @@ def _build_from_parsed(
         if spec is None:
             return None
         regex_mode, ignore_merges, has_nfc, added_bytes, added_ids, num_vocab_added, inline_simple_added = spec
+        if not _lib_supports_cap(lib, regex_mode, has_nfc):
+            lib = _load_native_library_for(family_key=0, has_nfc=True)
+            if lib is None:
+                return None
 
         added_offsets = np.empty(len(added_bytes) + 1, dtype=np.int32)
         added_offsets[0] = 0
@@ -1895,7 +2051,8 @@ def build_native_bpe_encoder_from_json(
     raw_json: bytes, *, num_threads: int | None = None
 ) -> tuple[NativeBpeEncoder, dict[str, Any]] | None:
     """Build a :class:`NativeBpeEncoder` directly from raw ``tokenizer.json`` bytes and return ``(encoder, meta)``."""
-    lib = _load_native_library()
+    family_key, has_nfc = peek_bpe_family_from_bytes(raw_json)
+    lib = _load_native_library_for(family_key=family_key, has_nfc=has_nfc)
     if lib is None:
         return None
     threads = num_threads if num_threads is not None else max(1, min(16, available_cpu_count()))
@@ -1914,22 +2071,18 @@ def build_native_bpe_encoder(
     # Fast path: read unmodified local tokenizer.json directly to avoid Rust->JSON serialization.
     if tokenizer_file and os.path.isfile(tokenizer_file):
         backend_snap: tuple[dict[int, Any], bool] | None = None
-        if _native_lib is None:
+        try:
+            disk_json = Path(tokenizer_file).read_bytes()
+        except OSError:
+            disk_json = b""
+        fam, nfc = peek_bpe_family_from_bytes(disk_json) if disk_json else (0, True)
+        if _find_cached_lib(*_normalize_family_cap(fam, nfc)) is None and disk_json:
             with ThreadPoolExecutor(max_workers=2) as pool:
-                lib_future = pool.submit(_load_native_library)
-                try:
-                    disk_json = Path(tokenizer_file).read_bytes()
-                except OSError:
-                    disk_json = b""
-                if disk_json:
-                    backend_snap = _snapshot_backend_meta(backend)
+                lib_future = pool.submit(_load_native_library_for, fam, nfc)
+                backend_snap = _snapshot_backend_meta(backend)
                 lib = lib_future.result()
         else:
-            lib = _load_native_library()
-            try:
-                disk_json = Path(tokenizer_file).read_bytes()
-            except OSError:
-                disk_json = b""
+            lib = _load_native_library_for(family_key=fam, has_nfc=nfc)
         if lib is None:
             return None
         if disk_json:
@@ -1946,7 +2099,7 @@ def build_native_bpe_encoder(
             raw_json = backend.to_str().encode("utf-8")
         except Exception:
             return None
-    elif _native_lib is None:
+    elif _native_lib is None and not _native_libs:
         # Overlap first-time C compilation with Rust backend JSON serialization on cold launches.
         with ThreadPoolExecutor(max_workers=2) as pool:
             lib_future = pool.submit(_load_native_library)
@@ -1958,12 +2111,13 @@ def build_native_bpe_encoder(
         if lib is None:
             return None
     else:
-        lib = _load_native_library()
-        if lib is None:
-            return None
         try:
             raw_json = backend.to_str().encode("utf-8")
         except Exception:
+            return None
+        fam, nfc = peek_bpe_family_from_bytes(raw_json)
+        lib = _load_native_library_for(family_key=fam, has_nfc=nfc)
+        if lib is None:
             return None
 
     built = _build_with_tail_fallback(lib, raw_json, threads)
@@ -1980,16 +2134,51 @@ def _extract_token_str(value: Any) -> str | None:
     return None
 
 
+class _FullTokenizerHolder:
+    """Acyclic lazy holder for a full HF tokenizer shared by :class:`DirectTextTokenizer` and its backend."""
+
+    def __init__(self, loader: Callable[[], Any]) -> None:
+        self._loader = loader
+        self._tokenizer: Any | None = None
+        self._lock = threading.Lock()
+
+    def get(self) -> Any:
+        if self._tokenizer is not None:
+            return self._tokenizer
+        with self._lock:
+            if self._tokenizer is None:
+                self._tokenizer = self._loader()
+            return self._tokenizer
+
+
 class _LazyRustBackend:
     """Thread-safe lazy ``tokenizers.Tokenizer`` materialized from raw JSON bytes only on a rare fallback."""
 
-    def __init__(self, raw_json: bytes) -> None:
+    def __init__(self, raw_json: bytes, *, full_holder: _FullTokenizerHolder | None = None) -> None:
         self._raw_json = raw_json
+        self._full_holder = full_holder
         self._backend: Any | None = None
         self._lock = threading.Lock()
         self.padding = None
         self.truncation = None
         self.encode_special_tokens = False
+
+    def encode_batch_fast(self, texts: list[str], *, add_special_tokens: bool = False) -> Any:
+        tok = self._materialize()
+        encode_fn = getattr(tok, "encode_batch_fast", tok.encode_batch)
+        return encode_fn(texts, add_special_tokens=add_special_tokens)
+
+    def encode_batch(self, texts: list[str], *, add_special_tokens: bool = False) -> Any:
+        return self._materialize().encode_batch(texts, add_special_tokens=add_special_tokens)
+
+    def to_str(self, pretty: bool = False) -> str:
+        """Return the serialized backend JSON matching HF ``AutoTokenizer`` when a full loader was supplied."""
+        if self._full_holder is not None:
+            full_tok = self._full_holder.get()
+            full_backend = getattr(full_tok, "backend_tokenizer", None)
+            if full_backend is not None:
+                return full_backend.to_str(pretty=pretty)
+        return self._materialize().to_str(pretty=pretty)
 
     def _materialize(self) -> Any:
         if self._backend is not None:
@@ -2006,14 +2195,6 @@ class _LazyRustBackend:
                 self._backend = tok
             return self._backend
 
-    def encode_batch_fast(self, texts: list[str], *, add_special_tokens: bool = False) -> Any:
-        tok = self._materialize()
-        encode_fn = getattr(tok, "encode_batch_fast", tok.encode_batch)
-        return encode_fn(texts, add_special_tokens=add_special_tokens)
-
-    def encode_batch(self, texts: list[str], *, add_special_tokens: bool = False) -> Any:
-        return self._materialize().encode_batch(texts, add_special_tokens=add_special_tokens)
-
 
 class DirectTextTokenizer:
     """Lightweight text-only tokenizer backed by :class:`NativeBpeEncoder` and a lazy Rust fallback."""
@@ -2028,25 +2209,49 @@ class DirectTextTokenizer:
         eos_token_id: int,
         pad_token: str,
         bos_token: str | None,
+        pad_token_id: int | None = None,
+        bos_token_id: int | None = None,
+        full_tokenizer_loader: Callable[[], Any] | None = None,
     ) -> None:
         self.name_or_path = name_or_path
         self.native_encoder = native_encoder
-        self.backend_tokenizer = _LazyRustBackend(raw_json)
+        self._full_holder = _FullTokenizerHolder(full_tokenizer_loader) if full_tokenizer_loader is not None else None
+        self.backend_tokenizer = _LazyRustBackend(raw_json, full_holder=self._full_holder)
         self.eos_token = eos_token
         self.eos_token_id = eos_token_id
         self.pad_token = pad_token
+        self.pad_token_id = eos_token_id if pad_token_id is None else pad_token_id
         self.bos_token = bos_token
-        self.chat_template = None
+        self.bos_token_id = bos_token_id
+        if self._full_holder is None:
+            self.chat_template = None
         self.split_special_tokens = False
 
     def __len__(self) -> int:
         return self.native_encoder.vocab_size
 
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        if self._full_holder is None:
+            raise TypeError("DirectTextTokenizer without a full_tokenizer_loader is not callable")
+        return self._full_holder.get()(*args, **kwargs)
+
+    def __getattr__(self, name: str) -> Any:
+        if name.startswith("__") and name.endswith("__"):
+            raise AttributeError(name)
+        if self._full_holder is None:
+            raise AttributeError(f"'{type(self).__name__}' object has no attribute {name!r}")
+        return getattr(self._full_holder.get(), name)
+
     def close(self) -> None:
         self.native_encoder.close()
 
 
-def load_direct_text_tokenizer(model_dir: str, *, num_threads: int | None = None) -> DirectTextTokenizer | None:
+def load_direct_text_tokenizer(
+    model_dir: str,
+    *,
+    num_threads: int | None = None,
+    full_tokenizer_loader: Callable[[], Any] | None = None,
+) -> DirectTextTokenizer | None:
     """Load a local ByteLevel-BPE tokenizer directly from ``tokenizer.json`` for raw-text bakes, else ``None``."""
     if not os.path.isdir(model_dir):
         return None
@@ -2065,6 +2270,8 @@ def load_direct_text_tokenizer(model_dir: str, *, num_threads: int | None = None
     if not isinstance(tok_cfg, dict):
         return None
     if "auto_map" in tok_cfg or tok_cfg.get("split_special_tokens", False):
+        return None
+    if tok_cfg.get("tokenizer_class") == "MistralCommonBackend":
         return None
 
     eos_token = _extract_token_str(tok_cfg.get("eos_token"))
@@ -2150,6 +2357,8 @@ def load_direct_text_tokenizer(model_dir: str, *, num_threads: int | None = None
                 return None
 
         eos_token_id = added_by_content[eos_token]
+        pad_token_id = added_by_content[pad_token]
+        bos_token_id = added_by_content.get(bos_token) if bos_token is not None else None
 
         return DirectTextTokenizer(
             name_or_path=model_dir,
@@ -2159,4 +2368,7 @@ def load_direct_text_tokenizer(model_dir: str, *, num_threads: int | None = None
             eos_token_id=eos_token_id,
             pad_token=pad_token,
             bos_token=bos_token,
+            pad_token_id=pad_token_id,
+            bos_token_id=bos_token_id,
+            full_tokenizer_loader=full_tokenizer_loader,
         )

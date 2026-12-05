@@ -5,6 +5,8 @@
  */
 #include "bpe_types.h"
 #include "bpe_unicode_table.h"
+
+#if !defined(BPE_NO_NFC)
 #include "bpe_nfc_table.h"
 
 #define HANGUL_SBASE  0xAC00u
@@ -177,3 +179,4 @@ int bpe_nfc_normalize_utf8(
     *out_len = w;
     return 0;
 }
+#endif

@@ -14,7 +14,7 @@ from halo.hardware import available_cpu_count
 
 # Minimum Arrow table size before splitting a single split's IPC output across parallel writer threads.
 FAST_IPC_MIN_SHARD_BYTES = 8 * 1024 * 1024
-FAST_IPC_MAX_SHARDS = 16
+FAST_IPC_MAX_SHARDS = 8
 
 
 def _is_simple_scalar_arrow_type(dt: pa.DataType) -> bool:

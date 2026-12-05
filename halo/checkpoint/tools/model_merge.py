@@ -278,7 +278,7 @@ MERGE_METHODS: dict[str, _MergeMethod] = {
         _merge_ties,
         ("base", "tensors", "weights"),
         {"density": 0.6, "lambda": 1.0},
-        lambda n_models: n_models + 3.25,
+        lambda n_models: n_models + 5,
     ),
 }
 # Effective values for consumed knobs the caller left unset (None = unset, so explicitness shows).

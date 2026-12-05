@@ -3,12 +3,16 @@ arguments, input, staging and the publish to a local path, S3 or the Hub."""
 
 import contextlib
 import hashlib
+import json
 import logging
 import os
 import shutil
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
 
 from accelerate import PartialState
 from datasets import Dataset, DatasetDict
@@ -25,6 +29,7 @@ from halo.data.preprocessed.bpe_encoder import (
     DirectTextTokenizer,
     load_direct_text_tokenizer,
     pause_cyclic_gc,
+    peek_bpe_family_from_path,
     warm_native_bpe_encoder,
 )
 from halo.data.preprocessed.metadata import PreprocessingConfig
@@ -37,11 +42,50 @@ from halo.data.sources.s3_client import S3Client
 from halo.data.vlm_render import apply_image_pixel_bounds
 from halo.hardware import available_cpu_count
 from halo.model_loading.tokenizer_setup import adopt_tokenizer_chat_template, resolve_tokenizer, set_run_chat_template
+from halo.models.segment_markers import has_dense_packing_leak
 
 logger = logging.getLogger(__name__)
 
 # CPUs the bake's default worker count leaves to the tool's own process and the host.
 _BAKE_RESERVED_CPUS = 2
+_DEFAULT_AUTO_TOKENIZER = AutoTokenizer
+_DEFAULT_AUTO_TOKENIZER_LOAD = AutoTokenizer.from_pretrained
+_DEFAULT_AUTO_CONFIG = AutoConfig
+_DEFAULT_AUTO_CONFIG_LOAD = AutoConfig.from_pretrained
+# Known model_types whose PretrainedConfig.__init__ never synthesizes compressed-KV or unmarked linear-attention
+# layer_types when reading config.json directly; every other family falls back to AutoConfig.from_pretrained.
+_FAST_PACKING_CHECK_MODEL_TYPES = frozenset(
+    {
+        "bailing_moe_v2",
+        "cohere2",
+        "cohere2_moe",
+        "gemma",
+        "gemma2",
+        "gemma3",
+        "gemma3_text",
+        "gemma4",
+        "gemma4_text",
+        "glm4_moe",
+        "llama",
+        "mistral",
+        "mistral3",
+        "mistral4",
+        "mixtral",
+        "nemotron_h",
+        "nemotron_h_vl",
+        "olmo3",
+        "qwen2",
+        "qwen3",
+        "qwen3_moe",
+    }
+)
+
+
+class _RawJsonConfig(SimpleNamespace):
+    """Minimal view over local ``config.json`` for packing-family checks without importing model modules."""
+
+    def get_text_config(self) -> Any:
+        return getattr(self, "text_config", None) or self
 
 
 @dataclass
@@ -67,6 +111,42 @@ class PrepareDatasetArguments:
     )
 
 
+def _build_raw_json_config(data: dict[str, Any]) -> _RawJsonConfig:
+    converted = {
+        key: _build_raw_json_config(val) if isinstance(val, dict) and key.endswith("_config") else val
+        for key, val in data.items()
+    }
+    return _RawJsonConfig(**converted)
+
+
+def _load_packing_check_config(config: PreprocessingConfig) -> Any:
+    """Read local ``config.json`` directly for known safe model types, else ``AutoConfig.from_pretrained``."""
+    model_path = config.model_name_or_path
+    config_json = os.path.join(model_path, "config.json") if os.path.isdir(model_path) else ""
+    if (
+        AutoConfig is _DEFAULT_AUTO_CONFIG
+        and AutoConfig.from_pretrained == _DEFAULT_AUTO_CONFIG_LOAD
+        and not config.trust_remote_code
+        and config_json
+        and os.path.isfile(config_json)
+    ):
+        try:
+            raw = json.loads(Path(config_json).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            raw = None
+        if isinstance(raw, dict) and "auto_map" not in raw:
+            text_raw = raw.get("text_config") if isinstance(raw.get("text_config"), dict) else raw
+            text_model_type = text_raw.get("model_type") or raw.get("model_type")
+            raw_layer_types = text_raw.get("layer_types")
+            layer_types_ok = "layer_types" not in text_raw or isinstance(raw_layer_types, list)
+            if text_model_type in _FAST_PACKING_CHECK_MODEL_TYPES and layer_types_ok:
+                ns = _build_raw_json_config(raw)
+                # Dense-packing-leak families (e.g. gpt_oss) need the real PretrainedConfig class for flash check.
+                if not has_dense_packing_leak(ns):
+                    return ns
+    return AutoConfig.from_pretrained(config.model_name_or_path, trust_remote_code=config.trust_remote_code)
+
+
 def bake_num_proc() -> int:
     """``HALO_DATASET_NUM_PROC``, else every CPU but :data:`_BAKE_RESERVED_CPUS`: the tool runs alone on its host, so
     the training default's share and cap would idle most of a large one."""
@@ -89,25 +169,16 @@ def apply_tokenizer_overrides(tokenizer, config: PreprocessingConfig) -> None:
         tokenizer.pad_token = tokenizer.eos_token
 
 
-def load_tokenizer(config: PreprocessingConfig) -> PreTrainedTokenizer:
-    logger.info(f"Loading tokenizer from {config.model_name_or_path}")
+def _load_hf_tokenizer(config: PreprocessingConfig) -> PreTrainedTokenizer:
     tokenizer = AutoTokenizer.from_pretrained(config.model_name_or_path, trust_remote_code=config.trust_remote_code)
     apply_tokenizer_overrides(tokenizer, config)
-
-    logger.info(f"Tokenizer vocab size: {len(tokenizer)}")
-    logger.info(f"Pad token: {tokenizer.pad_token}")
-    logger.info(f"EOS token: {tokenizer.eos_token}")
-
     return tokenizer
 
 
-_DEFAULT_LOAD_TOKENIZER = load_tokenizer
-
-
-def _load_text_tokenizer_fast(config: PreprocessingConfig):
-    """Use :func:`load_direct_text_tokenizer` for unmodified local raw-text bakes, else :func:`load_tokenizer`."""
+def load_tokenizer(config: PreprocessingConfig) -> PreTrainedTokenizer:
     if (
-        load_tokenizer is _DEFAULT_LOAD_TOKENIZER
+        AutoTokenizer is _DEFAULT_AUTO_TOKENIZER
+        and AutoTokenizer.from_pretrained == _DEFAULT_AUTO_TOKENIZER_LOAD
         and getattr(config, "mode", None) == "text"
         and not config.is_vlm
         and getattr(config, "tokenizer_backend", "hf") == "hf"
@@ -118,14 +189,25 @@ def _load_text_tokenizer_fast(config: PreprocessingConfig):
             or getattr(config, "chat_template", None)
         )
     ):
-        direct = load_direct_text_tokenizer(config.model_name_or_path, num_threads=getattr(config, "num_proc", None))
+        direct = load_direct_text_tokenizer(
+            config.model_name_or_path,
+            num_threads=getattr(config, "num_proc", None),
+            full_tokenizer_loader=lambda: _load_hf_tokenizer(config),
+        )
         if direct is not None:
             logger.info(f"Loading tokenizer from {config.model_name_or_path}")
             logger.info(f"Tokenizer vocab size: {len(direct)}")
             logger.info(f"Pad token: {direct.pad_token}")
             logger.info(f"EOS token: {direct.eos_token}")
             return direct
-    return load_tokenizer(config)
+    logger.info(f"Loading tokenizer from {config.model_name_or_path}")
+    tokenizer = _load_hf_tokenizer(config)
+
+    logger.info(f"Tokenizer vocab size: {len(tokenizer)}")
+    logger.info(f"Pad token: {tokenizer.pad_token}")
+    logger.info(f"EOS token: {tokenizer.eos_token}")
+
+    return tokenizer
 
 
 def load_vlm_processor(config: PreprocessingConfig):
@@ -363,15 +445,14 @@ def run_dataset_preparation(args: PrepareDatasetArguments, config: Preprocessing
             n_warm = (1 if warm_bpe else 0) + (1 if warm_pq else 0)
             warm_pool = ThreadPoolExecutor(max_workers=n_warm)
             if warm_bpe:
-                warm_futures.append(warm_pool.submit(warm_native_bpe_encoder))
+                fam_key, fam_nfc = peek_bpe_family_from_path(config.model_name_or_path)
+                warm_futures.append(warm_pool.submit(warm_native_bpe_encoder, family_key=fam_key, has_nfc=fam_nfc))
             if warm_pq:
                 warm_futures.append(warm_pool.submit(warm_parallel_parquet_reader, args.input))
 
         try:
             if config.pack_sequences:
-                hf_config = AutoConfig.from_pretrained(
-                    config.model_name_or_path, trust_remote_code=config.trust_remote_code
-                )
+                hf_config = _load_packing_check_config(config)
                 reject_unpackable_family(
                     hf_config,
                     allow_cross_document_linear_attention=args.allow_cross_document_linear_attention,
@@ -415,7 +496,7 @@ def run_dataset_preparation(args: PrepareDatasetArguments, config: Preprocessing
                     staged = stage_local_output(destination, args.overwrite)
                 else:
                     staged = stage_remote_output(output_type, output_key, scratch, args)
-                load_tok = load_vlm_processor if config.is_vlm else _load_text_tokenizer_fast
+                load_tok = load_vlm_processor if config.is_vlm else load_tokenizer
                 if is_raw_text and config.text_field:
                     projected_columns: list[str] | None = [config.text_field]
                 elif is_raw_chat and config.conversation_field:

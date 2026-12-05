@@ -15,19 +15,37 @@ static inline int encode_segment(
     const uint8_t *s, size_t start, size_t end, IdVec *out, int64_t stop_at_len, int has_nfc
 ) {
     int mode = m->regex_mode;
+#if !defined(BPE_ACTIVE_FAMILY) || BPE_ACTIVE_FAMILY == 5
     if (mode == BPE_REGEX_SP_REPLACE_SPACE) {
         return bpe_encode_segment_sp(m, cache, s, start, end, out, stop_at_len);
     }
+#endif
+#if !defined(BPE_ACTIVE_FAMILY) || BPE_ACTIVE_FAMILY == 1
     if (mode == BPE_REGEX_QWEN3) {
         return bpe_encode_segment_qwen3_llama3(m, cache, s, start, end, out, stop_at_len, has_nfc, 1);
     }
     if (mode == BPE_REGEX_LLAMA3) {
         return bpe_encode_segment_qwen3_llama3(m, cache, s, start, end, out, stop_at_len, has_nfc, 3);
     }
+#endif
+#if !defined(BPE_ACTIVE_FAMILY) || BPE_ACTIVE_FAMILY == 3
     if (mode == BPE_REGEX_O200K) {
         return bpe_encode_segment_o200k(m, cache, s, start, end, out, stop_at_len, has_nfc);
     }
-    return bpe_encode_segment_tekken(m, cache, s, start, end, out, stop_at_len, has_nfc);
+#endif
+#if !defined(BPE_ACTIVE_FAMILY) || BPE_ACTIVE_FAMILY == 4
+    if (mode == BPE_REGEX_TEKKEN) {
+        return bpe_encode_segment_tekken(m, cache, s, start, end, out, stop_at_len, has_nfc);
+    }
+#endif
+    (void)cache;
+    (void)s;
+    (void)start;
+    (void)end;
+    (void)out;
+    (void)stop_at_len;
+    (void)has_nfc;
+    return -1;
 }
 
 /* Encode a piece [0, plen) guaranteed free of added tokens, resolving NFC gaps inline; sets *hit_unhandled if any
@@ -65,6 +83,7 @@ static int encode_piece_no_added(
             scan++;
         }
         int handled_inline = 0;
+#if !defined(BPE_NO_NFC)
         if (eff_nfc && m->regex_mode != BPE_REGEX_SP_REPLACE_SPACE) {
             uint8_t *nfc_buf = NULL;
             size_t nfc_len = 0;
@@ -80,6 +99,9 @@ static int encode_piece_no_added(
                 }
             }
         }
+#else
+        (void)nfc_stack;
+#endif
         if (!handled_inline) {
             *hit_unhandled = 1;
             return 0;
@@ -229,6 +251,7 @@ int bpe_encode_one_doc_flags(
             scan++;
         }
         int handled_inline = 0;
+#if !defined(BPE_NO_NFC)
         if (eff_nfc && m->regex_mode != BPE_REGEX_SP_REPLACE_SPACE) {
             uint8_t *nfc_buf = NULL;
             size_t nfc_len = 0;
@@ -245,6 +268,9 @@ int bpe_encode_one_doc_flags(
                 }
             }
         }
+#else
+        (void)nfc_stack;
+#endif
         if (!handled_inline) {
             int32_t ins_pos = (int32_t)(ids->len - doc_id_start);
             if (fbvec_push(fb, doc_idx, ins_pos, b0 + (int64_t)b_lo, b0 + (int64_t)b_hi, chunk_id) != 0) return -1;
