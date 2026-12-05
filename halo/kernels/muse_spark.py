@@ -1184,51 +1184,6 @@ def _input_scaled_norm_unpermute_fwd_kernel(
 
 
 @triton.jit(do_not_specialize=["n_src"])
-def _input_scaled_norm_unpermute_inv_bwd_kernel(
-    grad_out_ptr,
-    y_raw_ptr,
-    weight_ptr,
-    rstd_ptr,
-    weight_sw_ptr,
-    inv_map_ptr,
-    dy_raw_ptr,
-    grad_weight_ptr,
-    n_src,
-    hidden,
-    inv_hidden,
-    grad_out_stride,
-    TOP_K: tl.constexpr,
-    WRITE_Y: tl.constexpr,
-    WRITE_SW: tl.constexpr,
-    BLOCK: tl.constexpr,
-):
-    # One program per output token row: loads grad_out[row] and scale once into registers across TOP_K slots,
-    # cutting grad_out and weight HBM reads by 8x vs per-src-row dispatch. Atomic-free and deterministic because
-    # every src_row appears at most once across inv_map.
-    row = tl.program_id(0).to(tl.int64)
-    cols = tl.arange(0, BLOCK)
-    mask = cols < hidden
-    y_dtype = y_raw_ptr.dtype.element_ty
-    grad = tl.load(grad_out_ptr + row * grad_out_stride + cols, mask=mask, other=0.0).to(tl.float32)
-    scale = _load_centered_scale(weight_ptr, cols, mask)
-    for k in range(TOP_K):
-        src_row = tl.load(inv_map_ptr + row * TOP_K + k).to(tl.int64)
-        if src_row < n_src:
-            y = tl.load(y_raw_ptr + src_row * hidden + cols, mask=mask, other=0.0).to(tl.float32)
-            rstd = tl.load(rstd_ptr + src_row)
-            z = (y * scale).to(y_dtype).to(tl.float32)
-            if WRITE_SW:
-                normed = (z * rstd).to(y_dtype).to(tl.float32)
-                tl.store(grad_weight_ptr + src_row, tl.sum(grad * normed, axis=0))
-            if WRITE_Y:
-                w = tl.load(weight_sw_ptr + src_row).to(tl.float32)
-                d_normed = (grad * w).to(y_dtype).to(tl.float32)
-                coeff = rstd * rstd * rstd * (tl.sum(d_normed * z, axis=0) * inv_hidden)
-                dz = d_normed * rstd - z * coeff
-                tl.store(dy_raw_ptr + src_row * hidden + cols, (dz * scale).to(dy_raw_ptr.dtype.element_ty), mask=mask)
-
-
-@triton.jit(do_not_specialize=["n_src"])
 def _input_scaled_norm_unpermute_bwd_kernel(
     grad_out_ptr,
     y_raw_ptr,
@@ -2307,7 +2262,7 @@ class _QKRMSNormRopeBTHD(torch.autograd.Function):
 
 
 def _input_scaled_norm_unpermute_bwd_impl(ctx, grad_out: torch.Tensor):
-    y_2d, nw_1d, rstd, w_1d, sorted_token_idx, inv_2d = ctx.saved_tensors
+    y_2d, nw_1d, rstd, w_1d, sorted_token_idx = ctx.saved_tensors
     n_src, hidden = y_2d.shape
     if grad_out.stride(-1) != 1:
         grad_out = grad_out.contiguous()
@@ -2319,46 +2274,24 @@ def _input_scaled_norm_unpermute_bwd_impl(ctx, grad_out: torch.Tensor):
     if n_src > 0 and (need_y or need_sw):
         block = triton.next_power_of_2(hidden)
         num_warps = 8 if block >= 2048 else 4
-        if inv_2d is not None and inv_2d.shape[0] > 0:
-            n_out, top_k = inv_2d.shape
-            _input_scaled_norm_unpermute_inv_bwd_kernel[(n_out,)](
-                grad_out,
-                y_2d,
-                nw_1d,
-                rstd,
-                w_1d,
-                inv_2d,
-                dy_raw,
-                d_sw,
-                n_src,
-                hidden,
-                1.0 / hidden,
-                grad_out.stride(0),
-                TOP_K=top_k,
-                WRITE_Y=need_y,
-                WRITE_SW=need_sw,
-                BLOCK=block,
-                num_warps=num_warps,
-            )
-        else:
-            _input_scaled_norm_unpermute_bwd_kernel[(n_src,)](
-                grad_out,
-                y_2d,
-                nw_1d,
-                rstd,
-                w_1d,
-                sorted_token_idx,
-                dy_raw,
-                d_sw,
-                n_src,
-                hidden,
-                1.0 / hidden,
-                grad_out.stride(0),
-                WRITE_Y=need_y,
-                WRITE_SW=need_sw,
-                BLOCK=block,
-                num_warps=num_warps,
-            )
+        _input_scaled_norm_unpermute_bwd_kernel[(n_src,)](
+            grad_out,
+            y_2d,
+            nw_1d,
+            rstd,
+            w_1d,
+            sorted_token_idx,
+            dy_raw,
+            d_sw,
+            n_src,
+            hidden,
+            1.0 / hidden,
+            grad_out.stride(0),
+            WRITE_Y=need_y,
+            WRITE_SW=need_sw,
+            BLOCK=block,
+            num_warps=num_warps,
+        )
     d_nw = None
     if need_nw:
         scale = (1.0 + nw_1d).float()
@@ -2418,9 +2351,8 @@ class _InputScaledRMSNormWeightedUnpermute(torch.autograd.Function):
             )
         if rstd_slot is not None:
             rstd._halo_n_out = n_out
-            rstd._halo_inv_map = inv_2d
             rstd_slot["rstd"] = rstd
-        ctx.save_for_backward(y_2d, nw_1d, rstd, w_1d, sorted_token_idx.contiguous(), inv_2d)
+        ctx.save_for_backward(y_2d, nw_1d, rstd, w_1d, sorted_token_idx.contiguous())
         ctx.weight_shape = norm_weight.shape
         return out
 
@@ -2446,14 +2378,12 @@ class _ReplayInputScaledRMSNormWeightedUnpermute(torch.autograd.Function):
         rstd: torch.Tensor,
         n_out: int | None = None,
     ) -> torch.Tensor:
-        inv_2d = getattr(rstd, "_halo_inv_map", None)
         ctx.save_for_backward(
             y_raw.contiguous(),
             norm_weight.contiguous(),
             rstd,
             sorted_weights.contiguous(),
             sorted_token_idx.contiguous(),
-            inv_2d,
         )
         ctx.weight_shape = norm_weight.shape
         rows = getattr(rstd, "_halo_n_out", 0) if n_out is None else n_out

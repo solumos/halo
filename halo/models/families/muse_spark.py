@@ -108,16 +108,27 @@ class _FusedAttnProjLoRA(torch.autograd.Function):
         outs = []
         b_cast = []
         out_prefix = x_shape[:-1]
+        use_lora_first = x_2d.shape[0] >= 4096
+        zero_1 = _cached_zero_1(x_2d.device, x_2d.dtype) if use_lora_first else None
         for w_base, b_base, h_i, b_w, scale_i in zip(
             (wq, wk, wv, wg), (bq, bk, bv, bg), h_parts, (qb, kb, vb, gb), scales, strict=True
         ):
-            out_i = F.linear(x_2d, w_base, b_base)
             b_c = b_w if b_w.dtype == compute_dtype else b_w.to(compute_dtype)
             b_cast.append(b_c)
-            if b_c.dtype == out_i.dtype:
-                out_i.addmm_(h_i, b_c.t(), beta=1.0, alpha=scale_i)
+            if use_lora_first and b_base is None and b_c.dtype == x_2d.dtype == w_base.dtype:
+                # Start out from write-only low-rank GEMM so the compute-bound base addmm_ epilogue hides the read.
+                out_i = (
+                    torch.mm(h_i, b_c.t())
+                    if scale_i == 1.0
+                    else torch.addmm(zero_1, h_i, b_c.t(), beta=0.0, alpha=scale_i)
+                )
+                out_i.addmm_(x_2d, w_base.t())
             else:
-                out_i = out_i + (F.linear(h_i, b_c) * scale_i).to(out_i.dtype)
+                out_i = F.linear(x_2d, w_base, b_base)
+                if b_c.dtype == out_i.dtype:
+                    out_i.addmm_(h_i, b_c.t(), beta=1.0, alpha=scale_i)
+                else:
+                    out_i = out_i + (F.linear(h_i, b_c) * scale_i).to(out_i.dtype)
             outs.append(out_i.view(*out_prefix, w_base.shape[0]))
 
         ctx.save_for_backward(x_lora, h_all, a_cat, wq, wk, wv, wg, *b_cast)
@@ -258,11 +269,18 @@ class _FusedSingleProjLoRA(torch.autograd.Function):
         a_c = a_w if a_w.dtype == compute_dtype else a_w.to(compute_dtype)
         b_c = b_w if b_w.dtype == compute_dtype else b_w.to(compute_dtype)
         h = precomputed_h if precomputed_h is not None else F.linear(x_lora, a_c)
-        out = F.linear(x_2d, w_base, b_base)
-        if b_c.dtype == out.dtype:
-            out.addmm_(h, b_c.t(), beta=1.0, alpha=scale)
+        if b_base is None and x_2d.shape[0] >= 4096 and b_c.dtype == x_2d.dtype == w_base.dtype:
+            if scale == 1.0:
+                out = torch.mm(h, b_c.t())
+            else:
+                out = torch.addmm(_cached_zero_1(x_2d.device, x_2d.dtype), h, b_c.t(), beta=0.0, alpha=scale)
+            out.addmm_(x_2d, w_base.t())
         else:
-            out = out + (F.linear(h, b_c) * scale).to(out.dtype)
+            out = F.linear(x_2d, w_base, b_base)
+            if b_c.dtype == out.dtype:
+                out.addmm_(h, b_c.t(), beta=1.0, alpha=scale)
+            else:
+                out = out + (F.linear(h, b_c) * scale).to(out.dtype)
         ctx.save_for_backward(x_lora, h, w_base, a_c, b_c)
         ctx.x_shape = x_shape
         ctx.x_dtype = x.dtype
