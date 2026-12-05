@@ -14,7 +14,7 @@ from triton.language.extra.libdevice import tanh
 from halo.kernels.triton_launch import launch_triton_kernel, try_direct_launch
 
 # Maximum block count supported by the single-CTA direct-pointer kernels (Inkling-2-Small has 8 blocks).
-_MAX_DIRECT_BLOCKS = 8
+MAX_DIRECT_BLOCKS = 8
 # Hidden width up to which fused residual kernels keep the full row in registers (one or split tile, no loop).
 _SINGLE_TILE_MAX_H = 8192
 # Columns per tile in the fallback multi-block (>8) kernels.
@@ -94,7 +94,7 @@ def _q_pad(num_queries: int) -> int:
 
 
 def _pad_block_ptrs(blocks: list[torch.Tensor], dummy: torch.Tensor) -> tuple[torch.Tensor, ...]:
-    return tuple(blocks[i] if i < len(blocks) else dummy for i in range(_MAX_DIRECT_BLOCKS))
+    return tuple(blocks[i] if i < len(blocks) else dummy for i in range(MAX_DIRECT_BLOCKS))
 
 
 def _launch_residual_fused_fwd(
@@ -126,14 +126,14 @@ def _launch_residual_fused_fwd(
     num_warps: int,
 ) -> None:
     dev_idx = partial_2d.device.index if partial_2d.is_cuda else -1
-    b_align = b_ptrs[num_blocks].data_ptr() if num_blocks < _MAX_DIRECT_BLOCKS else 0
+    b_align = b_ptrs[num_blocks].data_ptr() if num_blocks < MAX_DIRECT_BLOCKS else 0
     b0_dtype = b_ptrs[0].dtype
     for i in range(num_blocks):
         bi = b_ptrs[i]
         b_align |= bi.data_ptr()
         if bi.dtype != b0_dtype:
             b_align |= 1
-    if num_blocks < _MAX_DIRECT_BLOCKS and b_ptrs[num_blocks].dtype != b0_dtype:
+    if num_blocks < MAX_DIRECT_BLOCKS and b_ptrs[num_blocks].dtype != b0_dtype:
         b_align |= 1
     ptr_align_or = (
         partial_2d.data_ptr()
@@ -250,9 +250,7 @@ def _launch_residual_fused_bwd(
     num_warps: int,
 ) -> None:
     dev_idx = partial_2d.device.index if partial_2d.is_cuda else -1
-    b_align = (
-        (b_ptrs[num_blocks].data_ptr() | dx_ptrs[num_blocks].data_ptr()) if num_blocks < _MAX_DIRECT_BLOCKS else 0
-    )
+    b_align = (b_ptrs[num_blocks].data_ptr() | dx_ptrs[num_blocks].data_ptr()) if num_blocks < MAX_DIRECT_BLOCKS else 0
     b0_dtype = b_ptrs[0].dtype
     dx0_dtype = dx_ptrs[0].dtype
     for i in range(num_blocks):
@@ -261,7 +259,7 @@ def _launch_residual_fused_bwd(
         b_align |= bi.data_ptr() | di.data_ptr()
         if bi.dtype != b0_dtype or di.dtype != dx0_dtype:
             b_align |= 1
-    if num_blocks < _MAX_DIRECT_BLOCKS and (
+    if num_blocks < MAX_DIRECT_BLOCKS and (
         b_ptrs[num_blocks].dtype != b0_dtype or dx_ptrs[num_blocks].dtype != dx0_dtype
     ):
         b_align |= 1
@@ -3970,7 +3968,7 @@ class _BlockAttentionResidualFunction(torch.autograd.Function):
         save_stats = any(ctx.needs_input_grad)
         out = torch.empty((num_rows, num_q, hidden), device=partial_2d.device, dtype=torch.float32)
         q_pad = _q_pad(num_q)
-        if num_blocks <= _MAX_DIRECT_BLOCKS:
+        if num_blocks <= MAX_DIRECT_BLOCKS:
             rstd = (
                 torch.empty((num_rows, total_states), device=partial_2d.device, dtype=torch.float32)
                 if save_stats
@@ -4078,7 +4076,7 @@ class _BlockAttentionResidualFunction(torch.autograd.Function):
 
         grad_block = None
         grad_partial = None
-        if num_blocks <= _MAX_DIRECT_BLOCKS:
+        if num_blocks <= MAX_DIRECT_BLOCKS:
             dummy_b = _get_dummy_tensor(partial_2d.device, block_2d.dtype)
             b_ptrs = _pad_block_ptrs([block_2d[:, m, :] for m in range(num_blocks)], dummy_b)
             write_mask = (256 if need_partial else 0) | (((1 << num_blocks) - 1) if need_block else 0)
@@ -4086,7 +4084,7 @@ class _BlockAttentionResidualFunction(torch.autograd.Function):
             dx_ptrs = (
                 _pad_block_ptrs([dx_block[:, m, :] for m in range(num_blocks)], dummy_b)
                 if dx_block is not None
-                else (dummy_b,) * _MAX_DIRECT_BLOCKS
+                else (dummy_b,) * MAX_DIRECT_BLOCKS
             )
             dx_partial = torch.empty_like(partial_2d) if need_partial else None
             da = (
@@ -4972,7 +4970,7 @@ def supports_fused_residual_blocks_rms_norm(
 ) -> bool:
     """Whether :func:`fused_attention_residual_blocks_rms_norm` supports these tensors."""
     if (
-        len(blocks) > _MAX_DIRECT_BLOCKS
+        len(blocks) > MAX_DIRECT_BLOCKS
         or not partial_block_states.is_cuda
         or partial_block_states.dtype not in _SUPPORTED_DTYPES
         or out_dtype not in _SUPPORTED_DTYPES
@@ -5022,7 +5020,7 @@ def fused_attention_residual_blocks(
     partial_block_states: torch.Tensor, queries: torch.Tensor, eps: float, *blocks: torch.Tensor
 ) -> torch.Tensor:
     """Zero-copy attention residual over separate ``[B, L, H]`` block tensors without ``torch.cat``."""
-    if len(blocks) <= _MAX_DIRECT_BLOCKS and (len(blocks) <= 1 or all(b.dtype == blocks[0].dtype for b in blocks)):
+    if len(blocks) <= MAX_DIRECT_BLOCKS and (len(blocks) <= 1 or all(b.dtype == blocks[0].dtype for b in blocks)):
         if not torch.is_grad_enabled():
             out, _, _ = _run_attention_residual_blocks_fwd(
                 partial_block_states, queries, float(eps), blocks, save_stats=False
@@ -5152,25 +5150,24 @@ def warm_inkling2_residual_kernels(
                             partial, queries_f, norm_w, eps, eps, block_dtype, blk_1, skip_dxp_box=skip_box
                         )
                         torch.autograd.grad(out_rn_skip.sum(), rn_targets)
-                        if partial_dtype == block_dtype:
-                            accum_box2: list[list[torch.Tensor | None] | None] = [
-                                [torch.zeros(1, hidden, device=device, dtype=block_dtype)]
-                            ]
-                            skip_box2: list[torch.Tensor | None] = [
-                                torch.zeros(1, hidden, device=device, dtype=block_dtype)
-                            ]
-                            out_rn_both = fused_attention_residual_blocks_rms_norm(
-                                partial,
-                                queries_f,
-                                norm_w,
-                                eps,
-                                eps,
-                                block_dtype,
-                                blk_1,
-                                skip_dxp_box=skip_box2,
-                                accum_dx_blocks_box=accum_box2,
-                            )
-                            torch.autograd.grad(out_rn_both.sum(), rn_targets)
+                        accum_box2: list[list[torch.Tensor | None] | None] = [
+                            [torch.zeros(1, hidden, device=device, dtype=block_dtype)]
+                        ]
+                        skip_box2: list[torch.Tensor | None] = [
+                            torch.zeros(1, hidden, device=device, dtype=block_dtype)
+                        ]
+                        out_rn_both = fused_attention_residual_blocks_rms_norm(
+                            partial,
+                            queries_f,
+                            norm_w,
+                            eps,
+                            eps,
+                            block_dtype,
+                            blk_1,
+                            skip_dxp_box=skip_box2,
+                            accum_dx_blocks_box=accum_box2,
+                        )
+                        torch.autograd.grad(out_rn_both.sum(), rn_targets)
         if with_message_gate:
             for h_dtype in {block_dtype, torch.float32}:
                 h = torch.zeros(1, hidden, device=device, dtype=h_dtype, requires_grad=True)

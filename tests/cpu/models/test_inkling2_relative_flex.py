@@ -11,6 +11,7 @@ from unittest import mock
 
 import pytest
 import torch
+import torch.utils._pytree as pytree
 import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
 import triton
 from peft import LoraConfig, inject_adapter_in_model
@@ -1479,6 +1480,104 @@ def test_overwrite_gate_retain_graph_raises_for_dense_and_factorized(monkeypatch
     out_f.sum().backward(retain_graph=True)
     with pytest.raises(RuntimeError, match="overwrite_gate=True does not support retain_graph=True"):
         out_f.sum().backward()
+
+
+def test_cross_layer_dx_spec_and_eligibility_guards(monkeypatch):
+    """``_CrossLayerDxSpec`` survives pytree ``tree_map`` without cloning its shared box, and
+    ``_can_use_cross_layer_dx_accum`` allows FSDP2 hooks/DTensors while rejecting unsafe hooks, dtype casts, and
+    excessive block counts."""
+    box: list[list[torch.Tensor | None] | None] = [None]
+    spec = inkling2_family._CrossLayerDxSpec(box, 0b10, 0b110)
+    mapped = pytree.tree_map(lambda x: x, {"_cross_dx_spec": spec, "x": torch.zeros(1)})
+    assert mapped["_cross_dx_spec"] is spec and mapped["_cross_dx_spec"].box is box
+
+    model = _model().model
+    hidden = model.config.hidden_size
+
+    class _FakeCudaTensor(torch.Tensor):
+        @property
+        def is_cuda(self):
+            return True
+
+    # On CPU tensors, eligibility must be False.
+    x_cpu = torch.randn(1, 4, hidden, requires_grad=True)
+    assert not inkling2_family._can_use_cross_layer_dx_accum(model, x_cpu, {})
+
+    # With CUDA-flagged tensors and valid structure, eligibility must be True.
+    x_cuda = x_cpu.as_subclass(_FakeCudaTensor)
+    assert inkling2_family._can_use_cross_layer_dx_accum(model, x_cuda, {})
+    assert not inkling2_family._can_use_cross_layer_dx_accum(model, x_cuda, {"block_states": x_cuda})
+
+    # Non-FSDP forward hook or forward_pre hook on a decoder layer must reject.
+    h_fwd = model.layers[1].register_forward_hook(lambda *_a: None)
+    try:
+        assert not inkling2_family._can_use_cross_layer_dx_accum(model, x_cuda, {})
+    finally:
+        h_fwd.remove()
+    h_pre = model.layers[1].register_forward_pre_hook(lambda *_a: None)
+    try:
+        assert not inkling2_family._can_use_cross_layer_dx_accum(model, x_cuda, {})
+    finally:
+        h_pre.remove()
+
+    # FSDP2 state hooks and FSDP-owned sharded DTensors are allowed unless cast_forward_inputs/output_dtype changes
+    # dtype; unowned DTensors (e.g. ignored_params) must reject.
+    layer1 = model.layers[1]
+
+    class _FakeFSDPState:
+        _mp_policy = types.SimpleNamespace(cast_forward_inputs=True, param_dtype=x_cuda.dtype, output_dtype=None)
+        _fsdp_param_group = types.SimpleNamespace(
+            fsdp_params=[types.SimpleNamespace(sharded_param=layer1.mlp_input.query)]
+        )
+
+        def _pre(self, *_a):
+            pass
+
+        def _post(self, *_a):
+            pass
+
+    state = _FakeFSDPState()
+    monkeypatch.setattr(layer1, "_get_fsdp_state", lambda: state, raising=False)
+    h_fp = layer1.register_forward_pre_hook(state._pre)
+    h_fo = layer1.register_forward_hook(state._post)
+    monkeypatch.setattr(layer1.mlp_input.query, "_local_tensor", torch.zeros(1), raising=False)
+    try:
+        assert inkling2_family._can_use_cross_layer_dx_accum(model, x_cuda, {})
+        # Unowned DTensor (not in fsdp_params) on an FSDP layer must reject.
+        state._fsdp_param_group = types.SimpleNamespace(fsdp_params=[])
+        assert not inkling2_family._can_use_cross_layer_dx_accum(model, x_cuda, {})
+        state._fsdp_param_group = types.SimpleNamespace(
+            fsdp_params=[types.SimpleNamespace(sharded_param=layer1.mlp_input.query)]
+        )
+        # cast_forward_inputs mismatch and output_dtype mismatch must both reject.
+        state._mp_policy = types.SimpleNamespace(
+            cast_forward_inputs=True, param_dtype=torch.bfloat16, output_dtype=None
+        )
+        assert not inkling2_family._can_use_cross_layer_dx_accum(model, x_cuda, {})
+        state._mp_policy = types.SimpleNamespace(
+            cast_forward_inputs=False, param_dtype=x_cuda.dtype, output_dtype=torch.bfloat16
+        )
+        assert not inkling2_family._can_use_cross_layer_dx_accum(model, x_cuda, {})
+    finally:
+        h_fp.remove()
+        h_fo.remove()
+
+    # Non-FSDP DTensor on a decoder layer must reject.
+    monkeypatch.setattr(model.layers[2].mlp_input.query, "_local_tensor", torch.zeros(1), raising=False)
+    assert not inkling2_family._can_use_cross_layer_dx_accum(model, x_cuda, {})
+
+    # Excessive block count (> MAX_DIRECT_BLOCKS), zero blocks, and attention_input=None after a boundary must reject.
+    model2 = _model().model
+    assert inkling2_family._can_use_cross_layer_dx_accum(model2, x_cuda, {})
+    monkeypatch.setattr(inkling2_family, "MAX_DIRECT_BLOCKS", 1)
+    assert not inkling2_family._can_use_cross_layer_dx_accum(model2, x_cuda, {})
+    monkeypatch.setattr(inkling2_family, "MAX_DIRECT_BLOCKS", 8)
+    for layer in model2.layers:
+        monkeypatch.setattr(layer, "is_block_boundary", False)
+    assert not inkling2_family._can_use_cross_layer_dx_accum(model2, x_cuda, {})
+    monkeypatch.setattr(model2.layers[0], "is_block_boundary", True)
+    monkeypatch.setattr(model2.layers[1], "attention_input", None)
+    assert not inkling2_family._can_use_cross_layer_dx_accum(model2, x_cuda, {})
 
 
 if __name__ == "__main__":

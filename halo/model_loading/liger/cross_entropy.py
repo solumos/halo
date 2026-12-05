@@ -67,9 +67,9 @@ _FLCE_APPLICABLE_PARAMS = frozenset(inspect.signature(_UPSTREAM_FLCE).parameters
 _SCALE_BLOCK_SIZE = 4096
 _SCALE_COLS_PER_CTA = 16384
 # 8192 cols / 256 threads (num_warps=8) = 32 elems/thread for 2-pass CE; single-pass writes gradients in Pass 1 and
-# drops to 4096 cols / 256 threads (16 elems/thread) to double SM occupancy (1.16 ms vs 1.84 ms on H200).
+# drops to 2048 cols / 256 threads (8 elems/thread) to maximize SM occupancy (0.90 ms vs 1.00 ms at 4096 on H200).
 _SOFTCAP_CE_BLOCK_SIZE = 8192
-_SOFTCAP_CE_SINGLE_PASS_BLOCK_SIZE = 4096
+_SOFTCAP_CE_SINGLE_PASS_BLOCK_SIZE = 2048
 _VOCAB_ALIGN = 64
 _LOG2E = tl.constexpr(1.4426950408889634)
 _LN2 = tl.constexpr(0.6931471805599453)
@@ -1331,7 +1331,7 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
             )
             max_block = _SOFTCAP_CE_SINGLE_PASS_BLOCK_SIZE if single_pass_unnorm else _SOFTCAP_CE_BLOCK_SIZE
             block_size = min(max_block, triton.next_power_of_2(vocab_size))
-            custom_num_warps = 8 if block_size >= 4096 else 4
+            custom_num_warps = 8 if (block_size >= 4096 or (single_pass_unnorm and block_size >= 2048)) else 4
         else:
             block_size = min(MAX_FUSED_SIZE, triton.next_power_of_2(vocab_size))
             bounded_softcap = False

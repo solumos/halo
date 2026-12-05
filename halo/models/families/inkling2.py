@@ -43,6 +43,7 @@ from halo.kernels.inkling2_norm import (
     supports_fused_inkling2_norm,
 )
 from halo.kernels.inkling2_residual import (
+    MAX_DIRECT_BLOCKS,
     fused_attention_residual,
     fused_attention_residual_blocks,
     fused_attention_residual_blocks_rms_norm,
@@ -122,8 +123,20 @@ _L2_CLIP_TYPES = (
 )
 _EMPTY_MAP = MappingProxyType({})
 _DECODER_RESERVED_KWARGS = frozenset(
-    ("attention_mask", "relative_distance", "conv_mask", "cache", "_detach_frozen_input")
+    ("attention_mask", "relative_distance", "conv_mask", "cache", "_detach_frozen_input", "_cross_dx_spec")
 )
+
+
+class _CrossLayerDxSpec:
+    """Opaque non-pytree handoff for cross-layer in-place ``dx_blocks`` accumulation (survives FSDP2 ``tree_map``)."""
+
+    __slots__ = ("box", "in_mask", "out_mask")
+
+    def __init__(self, box: list[list[torch.Tensor | None] | None], in_mask: int, out_mask: int) -> None:
+        self.box = box
+        self.in_mask = in_mask
+        self.out_mask = out_mask
+
 
 _zero_scalars: dict[tuple[str, int, torch.dtype], torch.Tensor] = {}
 
@@ -283,6 +296,18 @@ def _is_fsdp_post_forward_hook(hook: object, fsdp_state: object | None) -> bool:
     return getattr(hook, "__module__", None) == "halo.distributed.fsdp" and getattr(hook, "__name__", None) in (
         "first_post_forward",
         "last_post_forward",
+        "post_forward",
+    )
+
+
+def _is_fsdp_pre_forward_hook(hook: object, fsdp_state: object | None) -> bool:
+    if fsdp_state is not None and getattr(hook, "__self__", None) is fsdp_state:
+        return True
+    return getattr(hook, "__module__", None) == "halo.distributed.fsdp" and getattr(hook, "__name__", None) in (
+        "_pre_forward",
+        "first_pre_forward",
+        "later_pre_forward",
+        "pre_forward",
     )
 
 
@@ -295,6 +320,15 @@ def _has_non_fsdp_forward_hooks(module: nn.Module) -> bool:
     get_state = getattr(module, "_get_fsdp_state", None)
     fsdp_state = get_state() if callable(get_state) else None
     return any(not _is_fsdp_post_forward_hook(h, fsdp_state) for h in hooks.values())
+
+
+def _has_non_fsdp_forward_pre_hooks(module: nn.Module) -> bool:
+    hooks = module._forward_pre_hooks
+    if not hooks:
+        return False
+    get_state = getattr(module, "_get_fsdp_state", None)
+    fsdp_state = get_state() if callable(get_state) else None
+    return any(not _is_fsdp_pre_forward_hook(h, fsdp_state) for h in hooks.values())
 
 
 def _has_active_trainable_attn(attn_mod: nn.Module) -> bool:
@@ -1361,6 +1395,131 @@ def _maybe_prefetch_mlp_frozen_banks(
     return launched > 0, retry_banks, gate_up_ref
 
 
+def _can_fuse_residual_site_structural(
+    residual_mod: nn.Module,
+    norms: tuple[nn.Module, ...],
+    device: torch.device,
+    hidden: int,
+    *,
+    fsdp_owned_param_ids: frozenset[int] = frozenset(),
+) -> bool:
+    if (
+        not isinstance(residual_mod, inkling2_modeling.Inkling2BlockAttentionResidual)
+        or _has_module_hooks(residual_mod)
+        or _has_module_hooks(residual_mod.norm)
+        or _unweighted_norm_eps(residual_mod.norm) is None
+    ):
+        return False
+    q = residual_mod.query
+    if (
+        q.device != device
+        or q.dtype not in _FUSED_DTYPES
+        or q.numel() != len(norms) * hidden
+        or (hasattr(q, "_local_tensor") and id(q) not in fsdp_owned_param_ids)
+    ):
+        return False
+    eps0: float | None = None
+    w0_dtype: torch.dtype | None = None
+    for n in norms:
+        if not isinstance(n, inkling2_modeling.Inkling2RMSNorm) or _has_module_hooks(n) or n.weight is None:
+            return False
+        eps = getattr(n, "variance_epsilon", getattr(n, "eps", 1e-6))
+        if eps0 is None:
+            eps0 = eps
+        elif eps != eps0:
+            return False
+        w = n.weight
+        if (
+            w.ndim != 1
+            or w.shape[0] != hidden
+            or w.device != device
+            or w.dtype not in _FUSED_DTYPES
+            or (hasattr(w, "_local_tensor") and id(w) not in fsdp_owned_param_ids)
+        ):
+            return False
+        if w0_dtype is None:
+            w0_dtype = w.dtype
+        elif w.dtype != w0_dtype:
+            return False
+    return True
+
+
+def _can_use_cross_layer_dx_accum(model: nn.Module, inputs_embeds: torch.Tensor, kwargs: dict) -> bool:
+    """True when every decoder layer and ``final_input`` can accumulate ``dx_blocks`` in place across layers via one
+    shared ``_CrossLayerDxSpec`` box without autograd ``InputBuffer`` duplication."""
+    if (
+        not torch.is_grad_enabled()
+        or torch.compiler.is_compiling()
+        or "block_states" in kwargs
+        or not inputs_embeds.is_cuda
+        or inputs_embeds.numel() == 0
+        or inputs_embeds.dtype not in _FUSED_DTYPES
+        or torch.nn.modules.module._global_forward_hooks
+        or torch.nn.modules.module._global_forward_pre_hooks
+        or torch.nn.modules.module._global_backward_hooks
+        or torch.nn.modules.module._global_backward_pre_hooks
+    ):
+        return False
+    device = inputs_embeds.device
+    hidden = inputs_embeds.shape[-1]
+    if not _can_fuse_residual_site_structural(model.final_input, (model.norm,), device, hidden):
+        return False
+    blocks_before = 0
+    for layer in model.layers:
+        if (
+            not isinstance(layer, _BLOCK_DECODER_LAYER_TYPES)
+            or "forward" in layer.__dict__
+            or layer._backward_hooks
+            or layer._backward_pre_hooks
+            or _has_non_fsdp_forward_hooks(layer)
+            or _has_non_fsdp_forward_pre_hooks(layer)
+        ):
+            return False
+        get_state = getattr(layer, "_get_fsdp_state", None)
+        fsdp_state = get_state() if callable(get_state) else None
+        fsdp_owned_ids: frozenset[int] = frozenset()
+        if fsdp_state is not None:
+            mp_policy = getattr(fsdp_state, "_mp_policy", None)
+            if mp_policy is not None:
+                param_dtype = getattr(mp_policy, "param_dtype", None)
+                output_dtype = getattr(mp_policy, "output_dtype", None)
+                if param_dtype is not None and param_dtype not in _FUSED_DTYPES:
+                    return False
+                if (
+                    getattr(mp_policy, "cast_forward_inputs", False)
+                    and param_dtype is not None
+                    and param_dtype != inputs_embeds.dtype
+                ):
+                    return False
+                if output_dtype is not None and output_dtype != inputs_embeds.dtype:
+                    return False
+            param_group = getattr(fsdp_state, "_fsdp_param_group", None)
+            if param_group is not None:
+                fsdp_owned_ids = frozenset(
+                    id(p.sharded_param) for p in getattr(param_group, "fsdp_params", ()) if hasattr(p, "sharded_param")
+                )
+        if layer.attention_input is None:
+            if blocks_before > 0:
+                return False
+        else:
+            attn_norms = (
+                (layer.q_input_layernorm, layer.k_input_layernorm, layer.v_input_layernorm)
+                if isinstance(layer, inkling2_modeling.Inkling2FullDecoderLayer)
+                else (layer.input_layernorm,)
+            )
+            if not _can_fuse_residual_site_structural(
+                layer.attention_input, attn_norms, device, hidden, fsdp_owned_param_ids=fsdp_owned_ids
+            ):
+                return False
+        if not _can_fuse_residual_site_structural(
+            layer.mlp_input, (layer.post_attention_layernorm,), device, hidden, fsdp_owned_param_ids=fsdp_owned_ids
+        ):
+            return False
+        if layer.is_block_boundary:
+            blocks_before += 1
+    return 1 <= blocks_before <= MAX_DIRECT_BLOCKS
+
+
 def _decoder_layer_blocks_forward(
     self, hidden_states: torch.Tensor, blocks: tuple[torch.Tensor, ...], kwargs: dict
 ) -> torch.Tensor:
@@ -1372,7 +1531,7 @@ def _decoder_layer_blocks_forward(
     conv_mask = kwargs.get("conv_mask")
     cache = kwargs.get("cache")
     if (
-        len(kwargs) == 5
+        (len(kwargs) == 5 or (len(kwargs) == 6 and "_cross_dx_spec" in kwargs))
         and "position_ids" in kwargs
         and "attention_mask" in kwargs
         and "relative_distance" in kwargs
@@ -1383,6 +1542,8 @@ def _decoder_layer_blocks_forward(
     else:
         extra = {k: v for k, v in kwargs.items() if k not in _DECODER_RESERVED_KWARGS}
     grad_enabled = torch.is_grad_enabled()
+    cross_spec = kwargs.get("_cross_dx_spec")
+    use_cross = grad_enabled and isinstance(cross_spec, _CrossLayerDxSpec) and cross_spec.out_mask != 0
     detach_frozen_input = bool(kwargs.get("_detach_frozen_input", False))
     if (
         detach_frozen_input
@@ -1399,7 +1560,20 @@ def _decoder_layer_blocks_forward(
     ):
         hidden_states = hidden_states.detach()
         block_residual = hidden_states
-    attn_accum_box: list[list[torch.Tensor | None] | None] | None = [None] if (grad_enabled and blocks) else None
+    if use_cross:
+        cross_box = cross_spec.box
+        cross_in_mask = cross_spec.in_mask
+        cross_out_mask = cross_spec.out_mask
+        attn_accum_box: list[list[torch.Tensor | None] | None] | None = cross_box if cross_in_mask != 0 else None
+        attn_emit_box: list[list[torch.Tensor | None] | None] | None = cross_box if cross_in_mask != 0 else None
+        attn_emit_mask = cross_in_mask
+    else:
+        cross_box = None
+        cross_in_mask = 0
+        cross_out_mask = 0
+        attn_accum_box = [None] if (grad_enabled and blocks) else None
+        attn_emit_box = None
+        attn_emit_mask = 0
     attn_skip_box: list[torch.Tensor | None] | None = [None] if grad_enabled else None
     fused_attn_in = False
     attn_inputs_need_grad = False
@@ -1438,6 +1612,8 @@ def _decoder_layer_blocks_forward(
                     dtype,
                     skip_dxp_box=attn_skip_box,
                     accum_dx_blocks_box=attn_accum_box,
+                    emit_dx_blocks_box=attn_emit_box,
+                    emit_block_grad_mask=attn_emit_mask,
                 )
                 attn_inputs_need_grad = q_in.requires_grad or k_in.requires_grad or v_in.requires_grad
             hidden_states, _ = self.self_attn(
@@ -1463,6 +1639,8 @@ def _decoder_layer_blocks_forward(
                     dtype,
                     skip_dxp_box=attn_skip_box,
                     accum_dx_blocks_box=attn_accum_box,
+                    emit_dx_blocks_box=attn_emit_box,
+                    emit_block_grad_mask=attn_emit_mask,
                 )
                 attn_inputs_need_grad = attn_in.requires_grad
             hidden_states, _ = self.self_attn(
@@ -1474,6 +1652,15 @@ def _decoder_layer_blocks_forward(
                 **extra,
             )
             attn_out_needs_grad = hidden_states.requires_grad
+        if (
+            use_cross
+            and self.attention_input is not None
+            and not (fused_attn_in and attn_inputs_need_grad and attn_out_needs_grad)
+        ):
+            raise RuntimeError(
+                "Cross-layer dx_blocks accumulation expected fused attention_input with active gradients; "
+                "falling back mid-forward would drop detached block gradients."
+            )
         if self.is_block_boundary:
             residual = hidden_states = _apply_post_conv_residual(
                 self.post_attention_convolution,
@@ -1519,13 +1706,32 @@ def _decoder_layer_blocks_forward(
             prefetched = prefetched or retry_launched
         skip_box: list[torch.Tensor | None] | None = [None] if (grad_enabled and residual.requires_grad) else None
         mlp_blocks = blocks
+        mlp_accum_box: list[list[torch.Tensor | None] | None] | None = None
         emit_mask = 0
         emit_dx_box: list[list[torch.Tensor | None] | None] | None = None
         emit_last_box: list[torch.Tensor | None] | None = None
         mlp_spec = _can_fuse_residual_rms_norm_cast(
             self.mlp_input, (self.post_attention_layernorm,), blocks, hidden_states, dtype
         )
-        if (
+        if use_cross:
+            if mlp_spec is None or not residual.requires_grad:
+                raise RuntimeError(
+                    "Cross-layer dx_blocks accumulation expected fused mlp_input with active residual gradients; "
+                    "falling back mid-forward would drop detached block gradients."
+                )
+            mlp_accum_box = cross_box
+            if self.attention_input is not None:
+                emit_mask = cross_out_mask
+                emit_last_box = (
+                    attn_skip_box
+                    if (self.is_block_boundary and blocks and ((cross_out_mask >> (len(blocks) - 1)) & 1))
+                    else None
+                )
+                emit_dx_box = cross_box if cross_in_mask != 0 else None
+                mlp_blocks = tuple(
+                    blk.detach() if ((cross_out_mask >> idx) & 1) else blk for idx, blk in enumerate(blocks)
+                )
+        elif (
             fused_attn_in
             and attn_inputs_need_grad
             and attn_out_needs_grad
@@ -1548,6 +1754,7 @@ def _decoder_layer_blocks_forward(
             hidden_states,
             dtype,
             skip_dxp_box=skip_box,
+            accum_dx_blocks_box=mlp_accum_box,
             emit_dx_blocks_box=emit_dx_box,
             emit_block_grad_mask=emit_mask,
             emit_last_skip_box=emit_last_box,
@@ -1557,6 +1764,11 @@ def _decoder_layer_blocks_forward(
         mlp_in_ref = [mlp_in]
         del mlp_in
         hidden_states = self.mlp(mlp_in_ref.pop())
+        if use_cross and not (fused_mlp_in and mlp_in_needs_grad and hidden_states.requires_grad):
+            raise RuntimeError(
+                "Cross-layer dx_blocks accumulation expected fused mlp_input and active MLP output gradients; "
+                "falling back mid-forward would drop detached block gradients."
+            )
     finally:
         if prefetched or retry_banks:
             clear_prefetched_frozen_bank(prefetch_device)
@@ -1828,13 +2040,36 @@ def _text_model_forward(upstream):
             conv_mask = conv_mask.bool().contiguous()
         hidden_states = inputs_embeds
         blocks: list[torch.Tensor] = []
+        cross_dx_box: list[list[torch.Tensor | None] | None] | None = (
+            [None] if _can_use_cross_layer_dx_accum(self, inputs_embeds, kwargs) else None
+        )
+        cross_mask = 0
         for layer_idx, decoder_layer in enumerate(self.layers):
             if blocks and blocks[-1].device != hidden_states.device:
                 blocks = [b.to(hidden_states.device) for b in blocks]
+            if cross_dx_box is not None:
+                in_mask = cross_mask
+                if in_mask != 0 and not hidden_states.requires_grad:
+                    raise RuntimeError(
+                        "Cross-layer dx_blocks accumulation expected hidden_states.requires_grad=True once blocks "
+                        "are tracked."
+                    )
+                track_new = (
+                    decoder_layer.is_block_boundary
+                    and hidden_states.requires_grad
+                    and not (layer_idx == 0 and frozen_embed_leaf)
+                )
+                out_mask = (in_mask | (1 << len(blocks))) if track_new else in_mask
+                layer_blocks = tuple(b.detach() if ((in_mask >> k) & 1) else b for k, b in enumerate(blocks))
+                cross_spec = _CrossLayerDxSpec(cross_dx_box, in_mask, out_mask) if out_mask != 0 else None
+            else:
+                out_mask = 0
+                layer_blocks = tuple(blocks)
+                cross_spec = None
             if layer_idx == 0 and frozen_embed_leaf:
                 new_hidden_states = decoder_layer(
                     hidden_states,
-                    *blocks,
+                    *layer_blocks,
                     attention_mask=causal_mask_mapping[decoder_layer.attention_type],
                     relative_distance=relative_distance_mapping[decoder_layer.attention_type],
                     conv_mask=conv_mask,
@@ -1843,10 +2078,22 @@ def _text_model_forward(upstream):
                     _detach_frozen_input=True,
                     **kwargs,
                 )
+            elif cross_spec is not None:
+                new_hidden_states = decoder_layer(
+                    hidden_states,
+                    *layer_blocks,
+                    attention_mask=causal_mask_mapping[decoder_layer.attention_type],
+                    relative_distance=relative_distance_mapping[decoder_layer.attention_type],
+                    conv_mask=conv_mask,
+                    cache=None,
+                    position_ids=position_ids,
+                    _cross_dx_spec=cross_spec,
+                    **kwargs,
+                )
             else:
                 new_hidden_states = decoder_layer(
                     hidden_states,
-                    *blocks,
+                    *layer_blocks,
                     attention_mask=causal_mask_mapping[decoder_layer.attention_type],
                     relative_distance=relative_distance_mapping[decoder_layer.attention_type],
                     conv_mask=conv_mask,
@@ -1859,12 +2106,35 @@ def _text_model_forward(upstream):
                     blocks.append(hidden_states.detach())
                 else:
                     blocks.append(hidden_states)
+            if cross_dx_box is not None:
+                cross_mask = out_mask
             hidden_states = new_hidden_states
         if blocks and blocks[-1].device != hidden_states.device:
             blocks = [b.to(hidden_states.device) for b in blocks]
-        (hidden_states,), _ = _apply_residual_rms_norm_cast(
-            self.final_input, (self.norm,), tuple(blocks), hidden_states, inputs_embeds.dtype
-        )
+        if cross_dx_box is not None and cross_mask != 0:
+            if not hidden_states.requires_grad:
+                raise RuntimeError(
+                    "Cross-layer dx_blocks accumulation expected hidden_states.requires_grad=True at final_input."
+                )
+            final_blocks = tuple(b.detach() if ((cross_mask >> k) & 1) else b for k, b in enumerate(blocks))
+            (hidden_states,), fused_final = _apply_residual_rms_norm_cast(
+                self.final_input,
+                (self.norm,),
+                final_blocks,
+                hidden_states,
+                inputs_embeds.dtype,
+                emit_dx_blocks_box=cross_dx_box,
+                emit_block_grad_mask=cross_mask,
+            )
+            if not fused_final:
+                raise RuntimeError(
+                    "Cross-layer dx_blocks accumulation expected fused final_input; falling back would drop "
+                    "detached block gradients."
+                )
+        else:
+            (hidden_states,), _ = _apply_residual_rms_norm_cast(
+                self.final_input, (self.norm,), tuple(blocks), hidden_states, inputs_embeds.dtype
+            )
         return inkling2_modeling.MoeModelOutputWithPast(last_hidden_state=hidden_states, cache=None)
 
     return forward

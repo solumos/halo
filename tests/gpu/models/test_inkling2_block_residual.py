@@ -25,6 +25,7 @@ from halo.kernels.inkling2_residual import (
     fused_dual_norm_cat,
 )
 from halo.kernels.rms_norm import fused_rms_norm
+from halo.models.families import inkling2 as inkling2_family
 from halo.models.families.inkling2 import (
     UPSTREAM_BLOCK_ATTENTION_RESIDUAL_FORWARD,
     UPSTREAM_TEXT_MODEL_FORWARD,
@@ -717,6 +718,85 @@ def check_dx_blocks_accum_and_no_grad_stats() -> None:
     log("  in-place dx_blocks accum (non-boundary & boundary, 1q/3q/9000, mixed frozen) + no_grad SAVE_STATS: PASS")
 
 
+def check_cross_layer_dx_blocks_accum() -> None:
+    """Cross-layer in-place ``dx_blocks`` accumulation (``final_input`` -> layers -> boundary layers) matches
+    ``UPSTREAM_TEXT_MODEL_FORWARD`` across GC off/reentrant/non-reentrant, Full FT (active ``b_0``) and LoRA
+    (frozen ``embed_tokens`` / ``b_0``), and ``retain_graph=True``."""
+    apply_inkling2_patches()
+    gen = torch.Generator(device=DEV).manual_seed(71)
+    base_cfg = TINY_MOE_FAMILIES["inkling2_text"].build_config()
+    base_cfg.num_hidden_layers = 9
+    base_cfg.block_size = 3
+    base_cfg.layer_types = [
+        "full_attention" if (i + 1) % 3 == 0 else "sliding_attention" for i in range(base_cfg.num_hidden_layers)
+    ]
+
+    cases = [
+        ("full_ft", torch.float32, None, True),
+        ("full_ft", torch.float32, True, False),
+        ("full_ft", torch.float32, False, False),
+        ("lora_frozen_embed_leaf", torch.float32, None, False),
+        ("lora_frozen_embed_leaf", torch.float32, True, False),
+        ("lora_frozen_embed_leaf", torch.float32, False, False),
+        ("lora_frozen_embed_leaf", torch.bfloat16, True, False),
+        ("partial_frozen_prefix", torch.float32, True, False),
+    ]
+    for mode_name, run_dtype, gc_mode, retain in cases:
+        torch.manual_seed(17)
+        model = inkling2_modeling.Inkling2ForCausalLM(base_cfg).to(device=DEV, dtype=run_dtype).train()
+        for module in model.modules():
+            if isinstance(module, Inkling2BlockAttentionResidual):
+                torch.nn.init.normal_(module.query, std=0.4)
+        model.config._attn_implementation = "eager"
+        if mode_name in ("lora_frozen_embed_leaf", "partial_frozen_prefix"):
+            for p in model.parameters():
+                p.requires_grad_(False)
+            start_layer = 3 if mode_name == "partial_frozen_prefix" else 0
+            for layer in model.model.layers[start_layer:]:
+                for proj_name in ("q_proj", "k_proj", "v_proj", "o_proj"):
+                    getattr(layer.self_attn, proj_name).linear.weight.requires_grad_(True)
+                layer.self_attn.relative_position_bias.linear.weight.requires_grad_(True)
+            model.lm_head.weight.requires_grad_(False)
+            if mode_name == "lora_frozen_embed_leaf":
+                # Matches PEFT/TRL LoRA+GC training so frozen_embed_leaf=True activates on Layer 0 and blocks[0].
+                model.enable_input_require_grads()
+        if gc_mode is not None:
+            model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": gc_mode})
+
+        input_ids = torch.randint(3, model.config.vocab_size, (2, 20), device=DEV, generator=gen)
+        probe_embeds = model.model.embed_tokens(input_ids)
+        assert inkling2_family._can_use_cross_layer_dx_accum(model.model, probe_embeds, {})
+
+        def _run():
+            model.zero_grad(set_to_none=True)
+            logits = model(input_ids=input_ids, use_cache=False).logits
+            loss = logits.float().square().mean()
+            loss.backward(retain_graph=retain)
+            if retain:
+                loss.backward()
+            return logits.detach().clone(), {
+                n: p.grad.detach().clone() for n, p in model.named_parameters() if p.grad is not None
+            }
+
+        patched_logits, patched_grads = _run()
+        with mock.patch.object(inkling2_modeling.Inkling2TextModel, "forward", UPSTREAM_TEXT_MODEL_FORWARD):
+            upstream_logits, upstream_grads = _run()
+        tol = 2e-2 if run_dtype == torch.bfloat16 else 1e-3
+        l_tol = 1e-2 if run_dtype == torch.bfloat16 else 1e-4
+        torch.testing.assert_close(patched_logits, upstream_logits, rtol=l_tol, atol=l_tol)
+        assert patched_grads.keys() == upstream_grads.keys()
+        for name in upstream_grads:
+            if run_dtype == torch.bfloat16:
+                g_p, g_u = patched_grads[name].float(), upstream_grads[name].float()
+                rel = (g_p - g_u).norm() / g_u.norm().clamp(min=1e-6)
+                assert rel.item() < tol, f"{mode_name} bf16 {name}: rel_err={rel.item():.4e}"
+            else:
+                torch.testing.assert_close(patched_grads[name], upstream_grads[name], rtol=tol, atol=tol, msg=name)
+    log(
+        "  cross-layer in-place dx_blocks accum (fp32+bf16, GC off/reentrant/non-reentrant, Full FT/LoRA/partial): PASS"
+    )
+
+
 @gpu_test_main(exact_world_size=1, prefix="inkling2_block_residual", partial_state=False)
 def run(ctx) -> dict:
     checks: dict[str, bool] = {}
@@ -731,6 +811,7 @@ def run(ctx) -> dict:
         check_fused_residual_rms_norm_and_multitile_fallback,
     )
     record_check(checks, "dx_blocks_accum_and_no_grad_stats", check_dx_blocks_accum_and_no_grad_stats)
+    record_check(checks, "cross_layer_dx_blocks_accum", check_cross_layer_dx_blocks_accum)
     return {"checks": checks}
 
 
