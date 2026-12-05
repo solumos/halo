@@ -344,7 +344,8 @@ def check_short_conv_parity() -> None:
         xf2, sw_bf, dwf2_base[:, :, 8 : 8 + kv_heads * k], sc_bf, 1.5, None, None, kv_heads
     )
     yf2.backward(dy_b2)
-    torch.testing.assert_close(yf2, yr2, rtol=0, atol=0)
+    # 1D vs 2D fp32 sum-of-squares reduction trees can differ by 1 fp32 ULP on bf16 half-ULP ties (exact in fp32 above).
+    torch.testing.assert_close(yf2, yr2, rtol=1e-2, atol=2e-3)
     torch.testing.assert_close(xf2.grad, xr2.grad, rtol=2e-2, atol=2e-2)
     torch.testing.assert_close(dwf2_base.grad, dwr2_base.grad, rtol=2e-2, atol=2e-2)
 
