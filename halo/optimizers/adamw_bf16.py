@@ -1060,6 +1060,12 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
         self._param_cache.clear()
         super().load_state_dict(state_dict)
 
+    def settle_step(self, skipped: bool) -> None:
+        if skipped:
+            self._step_plan = None
+            self._param_cache.clear()
+        super().settle_step(skipped)
+
     def defer_grad_scale(self, scale: Tensor) -> None:
         """Multiply every gradient by ``scale`` (a device fp32 scalar) once, inside the next :meth:`step`. Each is
         scaled exactly as ``grad.mul_(scale)`` would, product rounded to its dtype, so the step matches clip-then-step

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import unittest
 from unittest.mock import patch
 
@@ -13,6 +14,7 @@ from halo.kernels.expert_gemm import expert_gemm
 from halo.kernels.grouped_mm import (
     _SLICE_MM_MAX_EXPERTS,
     _SLICE_MM_MIN_ROWS,
+    _SLICE_MM_MIN_ROWS_PER_EXPERT,
     _can_use_slice_mm,
     _slice_grouped_mm_forward,
     _SliceGroupedMMFunction,
@@ -118,21 +120,28 @@ class TestSliceGroupedMM(unittest.TestCase):
                 self.dtype = dtype
                 self.is_cuda = True
 
-        mat_a = _FakeCudaTensor((_SLICE_MM_MIN_ROWS, 16))
+        rows_e8 = max(_SLICE_MM_MIN_ROWS, _SLICE_MM_MIN_ROWS_PER_EXPERT * _SLICE_MM_MAX_EXPERTS)
+        mat_a = _FakeCudaTensor((rows_e8, 16))
         mat_b = _FakeCudaTensor((_SLICE_MM_MAX_EXPERTS, 16, 16))
-        counts = (_SLICE_MM_MIN_ROWS // _SLICE_MM_MAX_EXPERTS,) * _SLICE_MM_MAX_EXPERTS
+        counts = (rows_e8 // _SLICE_MM_MAX_EXPERTS,) * _SLICE_MM_MAX_EXPERTS
 
-        # Default-OFF unless HALO_EP_SLICE_MM=1.
+        # Default-ON unless HALO_EP_SLICE_MM=0.
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("HALO_EP_SLICE_MM", None)
+            self.assertTrue(_can_use_slice_mm(mat_a, mat_b, counts))
         with env_pinned("HALO_EP_SLICE_MM", "0"):
             self.assertFalse(_can_use_slice_mm(mat_a, mat_b, counts))
         with env_pinned("HALO_EP_SLICE_MM", "1"):
             self.assertTrue(_can_use_slice_mm(mat_a, mat_b, counts))
+            # E=4 (EP8 on 32-expert MoE) engages at 16,384 sorted rows (4096x1), while E=8 needs 32,768.
+            self.assertTrue(_can_use_slice_mm(_FakeCudaTensor((16384, 16)), _FakeCudaTensor((4, 16, 16)), (4096,) * 4))
+            self.assertFalse(_can_use_slice_mm(_FakeCudaTensor((16384, 16)), mat_b, (2048,) * 8))
             # Too few rows
             self.assertFalse(_can_use_slice_mm(_FakeCudaTensor((1024, 16)), mat_b, (128,) * 8))
             # Too many local experts
             self.assertFalse(
                 _can_use_slice_mm(
-                    _FakeCudaTensor((_SLICE_MM_MIN_ROWS, 16)),
+                    _FakeCudaTensor((rows_e8, 16)),
                     _FakeCudaTensor((_SLICE_MM_MAX_EXPERTS + 1, 16, 16)),
                     (4096,) * 8 + (0,),
                 )

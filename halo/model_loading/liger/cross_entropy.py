@@ -6,6 +6,7 @@ from __future__ import annotations
 import functools
 import inspect
 from collections.abc import Callable
+from types import MethodType
 
 import torch
 import torch.nn as nn
@@ -35,6 +36,7 @@ from transformers.loss import loss_utils
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX, chunked_token_sum, cross_entropy_sum, logit_chunk_rows
 from halo.kernels.lowp.frozen_bank import evict_persistent_for_headroom
 from halo.kernels.triton_launch import launch_triton_kernel, try_launch_triton_cached
+from halo.models.attention.backend_setup import ensure_flash_mask_memo, resolve_flash_mask_check
 from halo.models.head_transform import HeadTransform, resolve_head_transform, resolve_head_transform_spec
 from halo.models.introspection.config_access import get_config_field
 from halo.models.introspection.unwrapping import base_transformers_model
@@ -54,6 +56,8 @@ _FLCE_FROZEN_HEAD_LOGITS_BUDGET_BYTES = 1024 * 1024 * 1024
 _FLCE_FROZEN_HEAD_MIN_FREE_BYTES = 3 * 1024 * 1024 * 1024
 _FLCE_FROZEN_HEAD_LARGE_BUDGET_BYTES = 2 * 1024 * 1024 * 1024
 _FLCE_FROZEN_HEAD_LARGE_MIN_FREE_BYTES = 6 * 1024 * 1024 * 1024
+_FLCE_LARGE_VRAM_LOGITS_BUDGET_BYTES = 1024 * 1024 * 1024
+_FLCE_XL_VRAM_LOGITS_BUDGET_BYTES = 2048 * 1024 * 1024
 _FLCE_APPLICABLE_PARAMS = frozenset(inspect.signature(_UPSTREAM_FLCE).parameters)
 _SCALE_BLOCK_SIZE = 4096
 _SCALE_COLS_PER_CTA = 16384
@@ -64,9 +68,15 @@ _LOG2E = tl.constexpr(1.4426950408889634)
 _LN2 = tl.constexpr(0.6931471805599453)
 # Compact ignore_index rows only on large-vocab CUDA workloads where skipping >=10% of rows dwarfs 1 nonzero sync.
 _COMPACT_MIN_ROWS = 256
+_FLCE_COMPACT_MIN_ROWS = _COMPACT_MIN_ROWS
 _COMPACT_MIN_LOGITS = 32_000_000
 _COMPACT_MAX_KEEP_RATIO = 0.90
 _FLCE_WORK_ROWS_ALIGN = 16
+_UPSTREAM_LCE_HOIST_ATTR = "_halo_upstream_lce_hoist"
+
+# Single-step handoff from an upstream Liger ``lce_forward`` pre-forward hoist into ``liger_fused_linear_cross_entropy``,
+# keyed on ``(data_ptr, numel, device)`` and cleared in ``finally`` so a stale entry can never match another tensor.
+_stashed_precomputed_active: tuple[int, int, torch.device, torch.Tensor | None, int | None] | None = None
 
 
 @triton.jit
@@ -692,11 +702,24 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
             and not torch.compiler.is_compiling()
             and torch.cuda.get_sync_debug_mode() == 0
         ):
-            if precomputed_active is not None and precomputed_active[0].device == device:
-                cand_idx, n_valid = precomputed_active
+            if precomputed_active is not None:
+                if len(precomputed_active) == 3:
+                    p_idx, p_valid, p_rows = precomputed_active
+                    if p_rows == n_rows and (p_idx is None or p_idx.device == device):
+                        cand_idx, n_valid = p_idx, p_valid
+                    else:
+                        cand_idx = torch.nonzero(target != ignore_index, as_tuple=True)[0]
+                        n_valid = int(cand_idx.shape[0])
+                elif precomputed_active[0] is not None and precomputed_active[0].device == device:
+                    cand_idx, n_valid = precomputed_active
+                else:
+                    cand_idx = torch.nonzero(target != ignore_index, as_tuple=True)[0]
+                    n_valid = int(cand_idx.shape[0])
             else:
                 cand_idx = torch.nonzero(target != ignore_index, as_tuple=True)[0]
                 n_valid = int(cand_idx.shape[0])
+            if n_valid is None:
+                cand_idx = None
             if n_valid == 0:
                 loss = torch.zeros((), dtype=torch.float32, device=device)
                 token_accuracy = torch.zeros((), dtype=torch.float32, device=device) if return_token_accuracy else None
@@ -722,7 +745,7 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
                     1.0,
                 )
                 return loss, token_accuracy, predicted_tokens
-            if n_valid <= int(n_rows * _COMPACT_MAX_KEEP_RATIO):
+            if n_valid is not None and n_valid <= int(n_rows * _COMPACT_MAX_KEEP_RATIO):
                 valid_idx = cand_idx
 
         active_rows = int(valid_idx.shape[0]) if valid_idx is not None else n_rows
@@ -1168,6 +1191,31 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
         return grad_input, grad_weight, None, grad_bias, None, None, None, None, None, None, None, None, None
 
 
+def _select_active_rows(target: torch.Tensor, ignore_index: int) -> tuple[torch.Tensor | None, int | None]:
+    """Select active (non-ignored) row indices for FLCE compaction, staying sync-free under ``sync_debug_mode``."""
+    n_rows = target.numel()
+    if n_rows < _FLCE_COMPACT_MIN_ROWS or torch.compiler.is_compiling():
+        return None, None
+    if target.is_cuda and (torch.cuda.get_sync_debug_mode() != 0 or torch.cuda.is_current_stream_capturing()):
+        return None, None
+    active_idx = torch.nonzero(target.reshape(-1) != ignore_index, as_tuple=True)[0]
+    return active_idx, int(active_idx.shape[0])
+
+
+def _consume_stashed_precomputed_active(
+    target: torch.Tensor,
+) -> tuple[torch.Tensor | None, int | None, int] | None:
+    global _stashed_precomputed_active
+    stashed = _stashed_precomputed_active
+    if stashed is None:
+        return None
+    ptr, numel, dev, active_idx, n_valid = stashed
+    if target.data_ptr() == ptr and target.numel() == numel and target.device == dev:
+        _stashed_precomputed_active = None
+        return active_idx, n_valid, numel
+    return None
+
+
 @functools.wraps(_UPSTREAM_FLCE)
 def liger_fused_linear_cross_entropy(
     input: torch.Tensor,
@@ -1190,6 +1238,9 @@ def liger_fused_linear_cross_entropy(
 ):
     """Drop-in ``liger_fused_linear_cross_entropy`` routed through :class:`_SyncFreeFusedLinearCrossEntropy` on plain
     CUDA tensors for the standard training path."""
+    precomputed_active = extra_kwargs.pop("_precomputed_active", None)
+    if precomputed_active is None:
+        precomputed_active = _consume_stashed_precomputed_active(target)
     if _can_use_sync_free_flce(
         input,
         weight,
@@ -1219,7 +1270,7 @@ def liger_fused_linear_cross_entropy(
             return_predicted_tokens,
             1.0,
             None,
-            None,
+            precomputed_active,
         )
         if return_token_accuracy or return_predicted_tokens:
             return CrossEntropyOutput(
@@ -1267,6 +1318,7 @@ def LigerForCausalLMLoss(
     **kwargs,
 ):
     """Sync-free ``LigerForCausalLMLoss`` routing through :func:`liger_fused_linear_cross_entropy`."""
+    precomputed_active = kwargs.pop("_precomputed_active", None)
     filtered = {
         k: v
         for k, v in kwargs.items()
@@ -1290,6 +1342,7 @@ def LigerForCausalLMLoss(
         softcap=final_logit_softcapping,
         return_token_accuracy=return_token_accuracy,
         return_predicted_tokens=return_predicted_tokens,
+        _precomputed_active=precomputed_active,
         **filtered,
     )
     if num_items_in_batch is not None:
@@ -1395,6 +1448,105 @@ def patch_liger_fused_linear_cross_entropy() -> None:
     """Route upstream ``liger_kernel.transformers.model.loss_utils``'s FLCE through the sync-free wrapper.
     Idempotent."""
     liger_loss_utils.F = _LIGER_LOSS_UTILS_F
+
+
+def _wrap_upstream_lce_forward(orig_forward: Callable) -> Callable:
+    """Wrap an upstream Liger ``lce_forward`` to hoist ``_shift_causal_labels``, ``resolve_flash_mask_check``, and
+    ``_select_active_rows`` before the backbone runs, avoiding a mid-forward mask sync and end-of-forward queue drain."""
+    if getattr(orig_forward, _UPSTREAM_LCE_HOIST_ATTR, False):
+        return orig_forward
+    sig = inspect.signature(orig_forward)
+    params = sig.parameters
+    has_shift_labels = "shift_labels" in params
+    var_kw_name = next((n for n, p in params.items() if p.kind is inspect.Parameter.VAR_KEYWORD), None)
+    if "labels" not in params or not (has_shift_labels or var_kw_name is not None):
+        return orig_forward
+    has_skip_logits = "skip_logits" in params
+    has_logits_to_keep = "logits_to_keep" in params
+    has_attention_mask = "attention_mask" in params
+
+    @functools.wraps(orig_forward)
+    def hoisted_lce_forward(self, *args, **kwargs):
+        global _stashed_precomputed_active
+        if not self.training:
+            return orig_forward(self, *args, **kwargs)
+        bound = sig.bind_partial(self, *args, **kwargs)
+        arguments = bound.arguments
+        skip_logits = arguments.get("skip_logits") if has_skip_logits else None
+        logits_to_keep = arguments.get("logits_to_keep", 0) if has_logits_to_keep else 0
+        labels = arguments.get("labels")
+        extra_kw = arguments.get(var_kw_name) if var_kw_name is not None else None
+        shift_labels = (
+            arguments.get("shift_labels")
+            if has_shift_labels
+            else (extra_kw.get("shift_labels") if extra_kw is not None else None)
+        )
+        if (
+            skip_logits is False
+            or not (isinstance(logits_to_keep, int) and logits_to_keep == 0)
+            or (labels is None and shift_labels is None)
+        ):
+            return orig_forward(self, *args, **kwargs)
+        ignore_index = kwargs.get("ignore_index", LABEL_IGNORE_INDEX)
+        target_tensor = shift_labels if shift_labels is not None else labels
+        if not torch.is_tensor(target_tensor) or not target_tensor.is_cuda:
+            return orig_forward(self, *args, **kwargs)
+        if shift_labels is None:
+            shift_labels = _shift_causal_labels(labels, ignore_index)
+            if has_shift_labels:
+                arguments["shift_labels"] = shift_labels
+            else:
+                arguments[var_kw_name] = {**(extra_kw or {}), "shift_labels": shift_labels}
+        attention_mask = arguments.get("attention_mask") if has_attention_mask else None
+        flash_mask_check = resolve_flash_mask_check(attention_mask)
+        flat_targets = shift_labels.reshape(-1)
+        active_idx, n_valid = _select_active_rows(flat_targets, ignore_index)
+        if n_valid is None:
+            return orig_forward(*bound.args, **bound.kwargs)
+        if flash_mask_check is not None:
+            ensure_flash_mask_memo(*flash_mask_check)
+        prev_stashed = _stashed_precomputed_active
+        _stashed_precomputed_active = (
+            flat_targets.data_ptr(),
+            flat_targets.numel(),
+            flat_targets.device,
+            active_idx,
+            n_valid,
+        )
+        try:
+            return orig_forward(*bound.args, **bound.kwargs)
+        finally:
+            _stashed_precomputed_active = prev_stashed
+
+    setattr(hoisted_lce_forward, _UPSTREAM_LCE_HOIST_ATTR, True)
+    hoisted_lce_forward.__signature__ = sig
+    return hoisted_lce_forward
+
+
+def install_upstream_lce_pre_forward_hoist(module_or_model) -> None:
+    """Install the pre-forward active-row and flash-mask hoist on upstream Liger ``lce_forward`` hooks on a modeling
+    module or live model. Idempotent."""
+    if isinstance(module_or_model, nn.Module):
+        bound_fwd = module_or_model.forward
+        func = getattr(bound_fwd, "__func__", bound_fwd)
+        if getattr(func, "__module__", "").startswith("liger_kernel.") and not getattr(
+            func, _UPSTREAM_LCE_HOIST_ATTR, False
+        ):
+            wrapped = _wrap_upstream_lce_forward(func)
+            if wrapped is not func:
+                if "forward" in module_or_model.__dict__:
+                    module_or_model.forward = MethodType(wrapped, module_or_model)
+                else:
+                    type(module_or_model).forward = wrapped
+        return
+    for attr_val in vars(module_or_model).values():
+        if not isinstance(attr_val, type) or not issubclass(attr_val, nn.Module):
+            continue
+        fwd = attr_val.__dict__.get("forward")
+        if callable(fwd) and getattr(fwd, "__module__", "").startswith("liger_kernel."):
+            wrapped = _wrap_upstream_lce_forward(fwd)
+            if wrapped is not fwd:
+                attr_val.forward = wrapped
 
 
 def _resolve_fused_scoring(model: nn.Module, skip_logits: bool | None, has_labels: bool) -> tuple[bool, HeadTransform]:
@@ -1643,34 +1795,45 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
 
         loss_only = {k: kwargs.pop(k) for k in ("num_items_in_batch", "return_token_accuracy") if k in kwargs}
 
-        # Hoist label shifting + active-row nonzero BEFORE self.model(...) so the GPU->CPU readback runs on an empty
-        # queue instead of draining the entire 48-layer forward pipeline at lm_head.
+        # Hoist label shifting + active-row nonzero (and async flash-mask check) BEFORE self.model(...) so neither sync
+        # drains the backbone forward pipeline or stalls behind embed_tokens all-gather.
         precomputed_active: tuple[torch.Tensor, int] | None = None
         if (
             skip_logits
             and isinstance(logits_to_keep, int)
             and logits_to_keep == 0
-            and (transform.softcap is not None or transform.vocab_size is not None)
             and (labels is not None or shift_labels is not None)
             and not torch.compiler.is_compiling()
         ):
-            src_labels = shift_labels if shift_labels is not None else labels
-            if (
-                isinstance(src_labels, torch.Tensor)
-                and src_labels.is_cuda
-                and torch.cuda.get_sync_debug_mode() == 0
-                and not torch.cuda.is_current_stream_capturing()
-            ):
-                ignore_idx = kwargs.get("ignore_index", LABEL_IGNORE_INDEX)
-                vocab_est = int(self.lm_head.weight.shape[0]) if hasattr(self, "lm_head") else 0
-                n_label_rows = src_labels.numel()
-                if n_label_rows >= _COMPACT_MIN_ROWS and n_label_rows * vocab_est >= _COMPACT_MIN_LOGITS:
-                    if shift_labels is None:
-                        shift_labels = _shift_causal_labels(labels, ignore_idx)
-                    else:
-                        shift_labels = shift_labels.contiguous()
-                    cand_idx = torch.nonzero(shift_labels.reshape(-1) != ignore_idx, as_tuple=True)[0]
-                    precomputed_active = (cand_idx, int(cand_idx.shape[0]))
+            ignore_idx = kwargs.get("ignore_index", LABEL_IGNORE_INDEX)
+            if transform.softcap is None and transform.vocab_size is None:
+                if shift_labels is None:
+                    shift_labels = _shift_causal_labels(labels, ignore_idx)
+                if shift_labels.is_cuda:
+                    flash_mask_check = resolve_flash_mask_check(attention_mask)
+                    flat_targets = shift_labels.reshape(-1)
+                    active_idx, n_valid = _select_active_rows(flat_targets, ignore_idx)
+                    if n_valid is not None:
+                        loss_only["_precomputed_active"] = (active_idx, n_valid, flat_targets.size(0))
+                        if flash_mask_check is not None:
+                            ensure_flash_mask_memo(*flash_mask_check)
+            else:
+                src_labels = shift_labels if shift_labels is not None else labels
+                if (
+                    isinstance(src_labels, torch.Tensor)
+                    and src_labels.is_cuda
+                    and torch.cuda.get_sync_debug_mode() == 0
+                    and not torch.cuda.is_current_stream_capturing()
+                ):
+                    vocab_est = int(self.lm_head.weight.shape[0]) if hasattr(self, "lm_head") else 0
+                    n_label_rows = src_labels.numel()
+                    if n_label_rows >= _COMPACT_MIN_ROWS and n_label_rows * vocab_est >= _COMPACT_MIN_LOGITS:
+                        if shift_labels is None:
+                            shift_labels = _shift_causal_labels(labels, ignore_idx)
+                        else:
+                            shift_labels = shift_labels.contiguous()
+                        cand_idx = torch.nonzero(shift_labels.reshape(-1) != ignore_idx, as_tuple=True)[0]
+                        precomputed_active = (cand_idx, int(cand_idx.shape[0]))
 
         cache_name = resolve_cache_name(self.model.forward)
         outputs = self.model(

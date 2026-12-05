@@ -25,7 +25,6 @@ def _rotary_qk_kernel(
     h_q,
     h_k,
     q_blocks,
-    cos_b,
     q_sb,
     q_sh,
     q_ss,
@@ -58,12 +57,11 @@ def _rotary_qk_kernel(
     pid_h = tl.program_id(1)
     b = bs // seq_len
     s = bs - b * seq_len
-    b_cos = 0 if cos_b == 1 else b
 
     half_cols = tl.arange(0, BLOCK_HALF)
     half_mask = half_cols < rotary_half
-    cos_base = b_cos * cos_sb + s * cos_ss
-    sin_base = b_cos * sin_sb + s * sin_ss
+    cos_base = b * cos_sb + s * cos_ss
+    sin_base = b * sin_sb + s * sin_ss
     cos1 = tl.load(cos_ptr + cos_base + half_cols, mask=half_mask, other=1.0).to(tl.float32)
     sin1 = tl.load(sin_ptr + sin_base + half_cols, mask=half_mask, other=0.0).to(tl.float32)
     if INTERLEAVED_IN:
@@ -220,6 +218,8 @@ def _launch_rotary(
 
     cos_c = cos if cos.stride(-1) == 1 else cos.contiguous()
     sin_c = sin if sin.stride(-1) == 1 else sin.contiguous()
+    cos_sb = 0 if cos_c.shape[0] == 1 else cos_c.stride(0)
+    sin_sb = 0 if sin_c.shape[0] == 1 else sin_c.stride(0)
     _rotary_qk_kernel[(bsz * seq_len, q_blocks + k_blocks)](
         q,
         k if has_k else q,
@@ -231,7 +231,6 @@ def _launch_rotary(
         h_q,
         h_k,
         q_blocks,
-        cos_c.shape[0],
         q.stride(0),
         q.stride(1),
         q.stride(2),
@@ -244,9 +243,9 @@ def _launch_rotary(
         ok_sb,
         ok_sh,
         ok_ss,
-        cos_c.stride(0),
+        cos_sb,
         cos_c.stride(1),
-        sin_c.stride(0),
+        sin_sb,
         sin_c.stride(1),
         rotary_half=rotary_half,
         pass_dim=pass_dim,
@@ -416,6 +415,18 @@ def fused_rotary_pos_emb_single(
     """Single-tensor ``(x * cos) + (rotate_half(x) * sin)`` (full or leading-partial), matching Gemma 4's
     ``apply_rotary_pos_emb``."""
     if supports_fused_rotary(x, cos, sin, unsqueeze_dim):
+        if not torch.is_grad_enabled() or not x.requires_grad:
+            x4 = _prepare_4d(x, unsqueeze_dim)
+            out, _ = _launch_rotary(
+                x4,
+                None,
+                cos,
+                sin,
+                out_q_dtype=torch.promote_types(x4.dtype, cos.dtype),
+                out_k_dtype=None,
+                is_bwd=False,
+            )
+            return out.transpose(1, 2) if unsqueeze_dim == 2 else out
         return _FusedRotarySingle.apply(x, cos, sin, unsqueeze_dim)
     return _eager_single(x, cos, sin, unsqueeze_dim)
 
@@ -430,6 +441,22 @@ def fused_rotary_pos_emb(
     """Fused Q/K ``rotate_half`` RoPE (full or leading-partial) in one Triton launch, matching Qwen3.5, Qwen3-Next,
     Zaya, Laguna, Mistral 4, and GLM-4.7-Flash's ``apply_rotary_pos_emb``."""
     if supports_fused_rotary_pair(q, k, cos, sin, unsqueeze_dim):
+        if not torch.is_grad_enabled() or not (q.requires_grad or k.requires_grad):
+            q4 = _prepare_4d(q, unsqueeze_dim)
+            k4 = _prepare_4d(k, unsqueeze_dim)
+            out_q, out_k = _launch_rotary(
+                q4,
+                k4,
+                cos,
+                sin,
+                out_q_dtype=torch.promote_types(q4.dtype, cos.dtype),
+                out_k_dtype=torch.promote_types(k4.dtype, cos.dtype),
+                interleaved_in=False,
+                is_bwd=False,
+            )
+            if unsqueeze_dim == 2:
+                return out_q.transpose(1, 2), out_k.transpose(1, 2)
+            return out_q, out_k
         return _FusedRotaryQK.apply(q, k, cos, sin, unsqueeze_dim, False)
     return _eager_single(q, cos, sin, unsqueeze_dim), _eager_single(k, cos, sin, unsqueeze_dim)
 
@@ -446,5 +473,21 @@ def fused_rotary_pos_emb_interleave(
     ``apply_rotary_pos_emb_interleave``."""
     del position_ids
     if supports_fused_rotary_pair(q, k, cos, sin, unsqueeze_dim) and cos.shape[-1] == q.shape[-1]:
+        if not torch.is_grad_enabled() or not (q.requires_grad or k.requires_grad):
+            q4 = _prepare_4d(q, unsqueeze_dim)
+            k4 = _prepare_4d(k, unsqueeze_dim)
+            out_q, out_k = _launch_rotary(
+                q4,
+                k4,
+                cos,
+                sin,
+                out_q_dtype=torch.promote_types(q4.dtype, cos.dtype),
+                out_k_dtype=torch.promote_types(k4.dtype, cos.dtype),
+                interleaved_in=True,
+                is_bwd=False,
+            )
+            if unsqueeze_dim == 2:
+                return out_q.transpose(1, 2), out_k.transpose(1, 2)
+            return out_q, out_k
         return _FusedRotaryQK.apply(q, k, cos, sin, unsqueeze_dim, True)
     return _eager_interleave_single(q, cos, sin, unsqueeze_dim), _eager_interleave_single(k, cos, sin, unsqueeze_dim)

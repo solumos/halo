@@ -237,6 +237,42 @@ def patch_transformers_flash_mask_memo() -> None:
             mapping[impl] = memoized
 
 
+def resolve_flash_mask_check(attention_mask: torch.Tensor | None) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """Launch ``bool_mask.all()`` asynchronously before a pre-model sync so ``ensure_flash_mask_memo`` can populate
+    the all-ones flash mask cache without adding a second mid-forward sync behind ``embed_tokens`` all-gather."""
+    if (
+        attention_mask is None
+        or not torch.is_tensor(attention_mask)
+        or not attention_mask.is_cuda
+        or attention_mask.ndim != 2
+        or attention_mask.is_inference()
+        or torch.cuda.get_sync_debug_mode() != 0
+        or torch.cuda.is_current_stream_capturing()
+    ):
+        return None
+    if attention_mask.dtype == torch.bool:
+        bool_mask = attention_mask
+    else:
+        key = (attention_mask._version, attention_mask.device)
+        memo = getattr(attention_mask, _BOOL_MASK_MEMO_ATTR, None)
+        if memo is None or memo[0] != key:
+            memo = (key, attention_mask.to(dtype=torch.bool))
+            setattr(attention_mask, _BOOL_MASK_MEMO_ATTR, memo)
+        bool_mask = memo[1]
+    return bool_mask, bool_mask.all()
+
+
+def ensure_flash_mask_memo(bool_mask: torch.Tensor, mask_all: torch.Tensor) -> None:
+    """Record an all-ones 2-D flash mask in ``_FLASH_MASK_MEMO_ATTR`` after ``mask_all`` has synced."""
+    if bool(mask_all):
+        version = bool_mask._version
+        memo = getattr(bool_mask, _FLASH_MASK_MEMO_ATTR, None)
+        if memo is None or memo[0] != version:
+            memo = (version, {})
+            setattr(bool_mask, _FLASH_MASK_MEMO_ATTR, memo)
+        memo[1][bool_mask.shape[1]] = None
+
+
 def _with_varlen_softcap_refusal(fn, varlen: bool):
     """The dense entry point, which trains a softcap, is returned as is."""
     if not varlen:

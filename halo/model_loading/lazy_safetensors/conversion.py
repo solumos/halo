@@ -6,7 +6,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from functools import partial
+from functools import cache, partial
 from typing import Protocol, runtime_checkable
 
 import torch
@@ -135,6 +135,14 @@ def merges_message_queries(entry) -> bool:
     )
 
 
+@cache
+def _nvfp4_byte_lut(device: torch.device) -> torch.Tensor:
+    with torch.inference_mode(False):
+        e2m1 = torch.tensor(Inkling2LoopDequantizeExperts.E2M1_VALUES, dtype=torch.float32, device=device)
+        byte = torch.arange(256, device=device)
+        return torch.stack((e2m1[byte & 0xF], e2m1[byte >> 4]), dim=-1)
+
+
 @dataclass(frozen=True)
 class DequantizeLoopExperts:
     """Fan-in of an Inkling-2-Mini release expert tensor, mirroring transformers' ``Inkling2LoopDequantizeExperts``:
@@ -160,14 +168,14 @@ class DequantizeLoopExperts:
         num_experts, rows = first.shape[:2]
         block_scale = scale.float()
         if not nvfp4:
-            values = first.float().view(*block_scale.shape, 32) * torch.exp2(block_scale - 127)[..., None]
+            values = first.to(torch.float32, copy=True).view(*block_scale.shape, 32)
+            values.mul_(torch.exp2(block_scale - 127)[..., None])
             return values.reshape(num_experts, rows, -1)
         amax, denominator = nvfp4
-        e2m1 = torch.tensor(Inkling2LoopDequantizeExperts.E2M1_VALUES, device=first.device)
-        byte = torch.arange(256, device=first.device)
-        byte_to_values = torch.stack((e2m1[byte & 0xF], e2m1[byte >> 4]), dim=-1)
-        values = byte_to_values[first.to(torch.uint8).long()].view(*block_scale.shape, 16) * block_scale[..., None]
-        values = values * (amax.float() / denominator.float())[:, None, None, None]
+        idx = first.to(torch.uint8).to(torch.int32)
+        values = _nvfp4_byte_lut(first.device)[idx].view(*block_scale.shape, 16)
+        values.mul_(block_scale[..., None])
+        values.mul_((amax.float() / denominator.float())[:, None, None, None])
         return values.reshape(num_experts, rows, -1)
 
 

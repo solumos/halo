@@ -9,7 +9,7 @@ import math
 import os
 import re
 from collections.abc import Callable, Iterable, Iterator
-from contextlib import ExitStack
+from contextlib import ExitStack, suppress
 from dataclasses import dataclass
 from functools import cached_property
 from typing import Any
@@ -264,6 +264,18 @@ def find_checkpoint_config(path: str) -> dict | None:
     return read_checkpoint_config(os.path.dirname(cached)) if isinstance(cached, str) else None
 
 
+def advise_willneed(path: str) -> None:
+    """Best-effort Linux page-cache readahead hint for a safetensors shard."""
+    if not hasattr(os, "posix_fadvise"):
+        return
+    with suppress(OSError):
+        fd = os.open(path, os.O_RDONLY)
+        try:
+            os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_WILLNEED)
+        finally:
+            os.close(fd)
+
+
 def load_full_state_dict(checkpoint_dir: str, device: str = "cpu") -> dict[str, torch.Tensor] | None:
     """A gathered checkpoint as one state dict, ``None`` without one; raises on a per-rank EP save or torn index."""
     index_path = os.path.join(checkpoint_dir, SAFETENSORS_INDEX_FILE)
@@ -285,9 +297,10 @@ def load_full_state_dict(checkpoint_dir: str, device: str = "cpu") -> dict[str, 
                 f"Resume from a complete checkpoint."
             )
     if layout.shard_files:
+        st_device = str(device) if isinstance(device, torch.device) else device
         state_dict: dict[str, torch.Tensor] = {}
         for shard_file in layout.shard_files:
-            state_dict.update(_safetensors_load_file(layout.path(shard_file), device=device))
+            state_dict.update(_safetensors_load_file(layout.path(shard_file), device=st_device))
         return state_dict
     if layout.legacy_bin is not None:
         return torch.load(layout.path(layout.legacy_bin), map_location=device, weights_only=True)

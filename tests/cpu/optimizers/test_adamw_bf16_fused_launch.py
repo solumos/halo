@@ -870,5 +870,20 @@ def test_defer_param_grad_scale_composes_and_reuses_steady_plan(monkeypatch, cap
     assert {r[1] for r in recorded} == {0.5, 0.125}
 
 
+def test_adamw_bf16_settle_step_skipped_clears_caches():
+    p = torch.nn.Parameter(torch.ones(16, dtype=torch.bfloat16))
+    p.grad = torch.ones_like(p)
+    opt = AdamWBF16([{"params": [p], "param_names": ["w"]}], lr=1e-2)
+    opt.step()
+    opt.skip_next_step_if(torch.tensor(True))
+    opt.step()
+    opt._param_cache[id(p)] = object()
+    opt._step_plan = object()
+    opt.settle_step(True)
+    assert opt.state[p]["step"] == 1
+    assert opt._step_plan is None
+    assert not opt._param_cache
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
