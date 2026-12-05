@@ -84,11 +84,6 @@ int pq_snappy_decompress(const uint8_t *src, size_t src_len, uint8_t *dst, size_
                 out += clen;
                 continue;
             }
-            if (__builtin_expect(off >= 8u && clen <= 8u && off <= (size_t)(out - dst), 1)) {
-                memcpy(out, out - off, 8);
-                out += clen;
-                continue;
-            }
             if (off == 0 || off > (size_t)(out - dst)) return -1;
             pq_snappy_copy_slow(out, off, clen);
             out += clen;

@@ -248,7 +248,7 @@ def _linear_folds(config: dict, module: str, adapter: _LinearAdapter) -> dict[st
         def fold_weight(weight: torch.Tensor) -> torch.Tensor:
             folded = weight.detach().clone()
             # Matches PEFT Linear.get_delta_weight + lora_folded's in-place addition without building a LoraLinear shell.
-            folded += (adapter.b @ adapter.a) * scaling
+            folded += torch.mm(adapter.b, adapter.a).mul_(scaling)
             return folded
 
     folds = {f"{module}.weight": fold_weight}
