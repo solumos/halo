@@ -6,7 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 import pyarrow as pa
-from datasets import Dataset
+from datasets import Dataset, DatasetInfo
 from datasets.fingerprint import generate_fingerprint
 from datasets.splits import SplitDict, SplitInfo
 
@@ -83,6 +83,49 @@ def extract_fast_ipc_table(dataset: Dataset) -> pa.Table | None:
     return table
 
 
+def write_arrow_ipc_split_metadata(
+    split_dir: str,
+    filenames: list[str],
+    total_arrow_bytes: int,
+    num_rows: int,
+    features: Any,
+    *,
+    split_name: str | None = None,
+    fingerprint: str,
+    info: Any = None,
+    format_columns: Any = None,
+    format_kwargs: Any = None,
+    format_type: Any = None,
+    output_all_columns: bool = False,
+) -> int:
+    """Write ``dataset_info.json`` and ``state.json`` beside already-written Arrow IPC split files."""
+    split_info = DatasetInfo(features=features) if info is None else info.copy()
+    split_info.dataset_size = total_arrow_bytes
+    split_info.size_in_bytes = total_arrow_bytes
+    if split_name is not None:
+        split_info.splits = SplitDict(
+            {split_name: SplitInfo(name=split_name, num_bytes=total_arrow_bytes, num_examples=num_rows)}
+        )
+    else:
+        split_info.splits = None
+    split_info.write_to_directory(split_dir)
+
+    state = {
+        "_data_files": [{"filename": name} for name in filenames],
+        "_fingerprint": fingerprint,
+        "_format_columns": format_columns,
+        "_format_kwargs": format_kwargs or {},
+        "_format_type": format_type,
+        "_output_all_columns": output_all_columns,
+        "_split": split_name,
+    }
+    state_path = os.path.join(split_dir, "state.json")
+    with open(state_path, "w", encoding="utf-8") as handle:
+        json.dump(state, handle, indent=2, sort_keys=True)
+
+    return sum(os.path.getsize(os.path.join(split_dir, f)) for f in os.listdir(split_dir))
+
+
 def write_arrow_ipc_split(
     table: pa.Table,
     dataset: Dataset,
@@ -127,35 +170,20 @@ def write_arrow_ipc_split(
         with ThreadPoolExecutor(max_workers=num_files) as pool:
             total_arrow_bytes = sum(pool.map(_write_file, enumerate(groups)))
 
-    info = dataset.info.copy()
-    info.dataset_size = total_arrow_bytes
-    info.size_in_bytes = total_arrow_bytes
-    if dataset.split is not None:
-        info.splits = SplitDict(
-            {
-                str(dataset.split): SplitInfo(
-                    name=str(dataset.split), num_bytes=total_arrow_bytes, num_examples=table.num_rows
-                )
-            }
-        )
-    else:
-        info.splits = None
-    info.write_to_directory(split_dir)
-
-    state = {
-        "_data_files": [{"filename": name} for name in filenames],
-        "_fingerprint": fingerprint or dataset._fingerprint or generate_fingerprint(dataset),
-        "_format_columns": dataset._format_columns,
-        "_format_kwargs": dataset._format_kwargs,
-        "_format_type": dataset._format_type,
-        "_output_all_columns": dataset._output_all_columns,
-        "_split": str(dataset.split) if dataset.split is not None else None,
-    }
-    state_path = os.path.join(split_dir, "state.json")
-    with open(state_path, "w", encoding="utf-8") as handle:
-        json.dump(state, handle, indent=2, sort_keys=True)
-
-    return sum(os.path.getsize(os.path.join(split_dir, f)) for f in os.listdir(split_dir))
+    return write_arrow_ipc_split_metadata(
+        split_dir,
+        filenames,
+        total_arrow_bytes,
+        table.num_rows,
+        dataset.info.features,
+        split_name=str(dataset.split) if dataset.split is not None else None,
+        fingerprint=fingerprint or dataset._fingerprint or generate_fingerprint(dataset),
+        info=dataset.info,
+        format_columns=dataset._format_columns,
+        format_kwargs=dataset._format_kwargs,
+        format_type=dataset._format_type,
+        output_all_columns=dataset._output_all_columns,
+    )
 
 
 def save_dataset_fast(dataset: Dataset, output_dir: str, *, num_workers: int | None = None) -> None:

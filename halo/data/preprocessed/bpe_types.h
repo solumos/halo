@@ -270,6 +270,33 @@ typedef struct {
 } BpeMultiPackedResult;
 
 typedef struct {
+    int32_t *ids;
+    int64_t  ids_cap;
+    int32_t *offsets;
+    int32_t  offs_cap;
+    int32_t *seq_lengths;
+    int32_t  sq_cap;
+    int32_t *seq_offsets;
+    int32_t  sq_offs_cap;
+    int64_t  num_ids;
+    int32_t  num_frags;
+    int32_t  num_bins;
+} BpePackedBuf;
+
+typedef struct {
+    int32_t        *ids;
+    int32_t        *offsets;
+    int32_t        *seq_lengths;
+    int32_t        *seq_offsets;
+    int64_t         num_ids;
+    int32_t         num_bins;
+    int32_t         num_frags;
+    int32_t         kept_rows;
+    BpeChunkResult *pending_res;
+    int32_t        *fb_chunk_idx;
+} BpeStreamBatchOut;
+
+typedef struct {
     int32_t  frag_cap;
     int32_t  seq_cap;
     int32_t  tree_cap;
@@ -550,6 +577,11 @@ int bpe_encode_one_doc_flags(
 
 /* bpe_pack.c */
 void bfd_scratch_free(BfdScratch *sc);
+void bpe_packed_buf_free(BpePackedBuf *buf);
+int bpe_pack_bfd_into(
+    const int32_t *in_ids, const int32_t *in_offsets, int64_t arr_offset,
+    int32_t num_rows, int32_t seq_length, int32_t split_overflow, BfdScratch *sc, BpePackedBuf *out
+);
 BpePackedResult *bpe_pack_bfd_with_scratch(
     const int32_t *in_ids, const int32_t *in_offsets, int64_t arr_offset,
     int32_t num_rows, int32_t seq_length, int32_t split_overflow, BfdScratch *sc

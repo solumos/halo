@@ -1170,3 +1170,194 @@ int32_t bpe_finalize_batches_mt(BpeBatchesResult *res, const int32_t *fb_ids, co
     res->kept_rows = kept;
     return 0;
 }
+
+/* ---------------------- Streaming per-worker encode+BFD packer ----------- */
+
+typedef struct {
+    BpeWorkerCache *cache;
+    IdVec           ids;
+    int32_t        *doc_offs;
+    int32_t         doc_offs_cap;
+    BfdScratch      bfd_sc;
+    BpePackedBuf    packed;
+    IdVec           splice_ids;
+    int32_t        *splice_offs;
+    int32_t         splice_offs_cap;
+} BpeStreamWorker;
+
+BpeStreamWorker *bpe_stream_worker_create(int32_t max_batch_rows) {
+    BpeStreamWorker *w = (BpeStreamWorker *)calloc(1, sizeof(BpeStreamWorker));
+    if (!w) return NULL;
+    w->cache = bpe_cache_create();
+    if (!w->cache) { free(w); return NULL; }
+    int32_t cap = max_batch_rows > 0 ? max_batch_rows + 1 : 1025;
+    w->doc_offs = (int32_t *)malloc((size_t)cap * sizeof(int32_t));
+    if (!w->doc_offs) { bpe_cache_free(w->cache); free(w); return NULL; }
+    w->doc_offs_cap = cap;
+    return w;
+}
+
+void bpe_stream_worker_free(BpeStreamWorker *w) {
+    if (!w) return;
+    bpe_cache_free(w->cache);
+    free(w->ids.data);
+    free(w->doc_offs);
+    bfd_scratch_free(&w->bfd_sc);
+    bpe_packed_buf_free(&w->packed);
+    free(w->splice_ids.data);
+    free(w->splice_offs);
+    free(w);
+}
+
+void bpe_stream_pending_free(BpeStreamBatchOut *out) {
+    if (!out) return;
+    bpe_chunk_result_free(out->pending_res);
+    out->pending_res = NULL;
+    free(out->fb_chunk_idx);
+    out->fb_chunk_idx = NULL;
+}
+
+int32_t bpe_stream_encode_pack_batch(
+    const BpeModel *m,
+    BpeStreamWorker *w,
+    const ArrowChunkDesc *chunks,
+    int32_t num_chunks,
+    int64_t g_start,
+    int32_t num_docs,
+    int32_t eos_id,
+    int32_t cap,
+    int32_t seq_length,
+    int32_t split_overflow,
+    int32_t encode_flags,
+    BpeStreamBatchOut *out
+) {
+    if (!m || !w || !chunks || num_chunks <= 0 || num_docs <= 0 || !out) return -1;
+    memset(out, 0, sizeof(*out));
+    if (num_docs + 1 > w->doc_offs_cap) {
+        int32_t *nb = (int32_t *)malloc((size_t)(num_docs + 1) * sizeof(int32_t));
+        if (!nb) return -1;
+        free(w->doc_offs);
+        w->doc_offs = nb;
+        w->doc_offs_cap = num_docs + 1;
+    }
+    int32_t ac = find_arrow_chunk(chunks, num_chunks, g_start);
+    int64_t span_bytes = compute_span_bytes(chunks, num_chunks, g_start, num_docs, ac);
+    int64_t est = estimate_ids_capacity(span_bytes, num_docs, cap);
+    w->ids.len = 0;
+    if (est > w->ids.cap && idvec_reserve(&w->ids, est) != 0) return -1;
+
+    BpeBatchesResult dummy_res = {0};
+    dummy_res.eos_id = eos_id;
+    dummy_res.cap = cap;
+    BatchEncodeCtx dummy_ctx = {0};
+    dummy_ctx.model = m;
+    dummy_ctx.chunks = chunks;
+    dummy_ctx.num_chunks = num_chunks;
+    dummy_ctx.encode_flags = encode_flags;
+    dummy_ctx.res = &dummy_res;
+
+    FbVec fb = {0};
+    fb.track_chunk = 1;
+    int has_empty_doc = 0;
+    if (encode_row_range(&dummy_ctx, w->cache, g_start, num_docs, ac, &w->ids, w->doc_offs, &fb, &has_empty_doc) != 0) {
+        fbvec_free(&fb);
+        return -1;
+    }
+    if (fb.len == 0) {
+        fbvec_free(&fb);
+        int32_t out_docs = num_docs;
+        if (has_empty_doc) {
+            int32_t out_d = 0;
+            for (int32_t d = 0; d < num_docs; d++) {
+                int32_t s0 = w->doc_offs[d], s1 = w->doc_offs[d + 1];
+                if (s1 > s0) w->doc_offs[++out_d] = s1;
+            }
+            out_docs = out_d;
+        }
+        if (bpe_pack_bfd_into(
+                w->ids.data, w->doc_offs, 0, out_docs, seq_length, split_overflow, &w->bfd_sc, &w->packed
+            ) != 0) {
+            return -1;
+        }
+        out->ids = w->packed.ids;
+        out->offsets = w->packed.offsets;
+        out->seq_lengths = w->packed.seq_lengths;
+        out->seq_offsets = w->packed.seq_offsets;
+        out->num_ids = w->packed.num_ids;
+        out->num_bins = w->packed.num_bins;
+        out->num_frags = w->packed.num_frags;
+        out->kept_rows = out_docs;
+        return 0;
+    }
+
+    BpeChunkResult *cr = (BpeChunkResult *)calloc(1, sizeof(BpeChunkResult));
+    if (!cr) { fbvec_free(&fb); return -1; }
+    cr->ids = w->ids.len ? (int32_t *)malloc((size_t)w->ids.len * sizeof(int32_t)) : NULL;
+    cr->doc_offsets = (int32_t *)malloc(((size_t)num_docs + 1u) * sizeof(int32_t));
+    if ((w->ids.len && !cr->ids) || !cr->doc_offsets) {
+        free(cr->ids); free(cr->doc_offsets); free(cr);
+        fbvec_free(&fb);
+        return -1;
+    }
+    if (w->ids.len) memcpy(cr->ids, w->ids.data, (size_t)w->ids.len * sizeof(int32_t));
+    memcpy(cr->doc_offsets, w->doc_offs, (size_t)(num_docs + 1) * sizeof(int32_t));
+    cr->num_ids = w->ids.len;
+    cr->num_docs = num_docs;
+    cr->out_docs = num_docs;
+    cr->fb_doc_idx = fb.doc_idx;
+    cr->fb_insert_pos = fb.insert_pos;
+    cr->fb_byte_start = fb.byte_start;
+    cr->fb_byte_end = fb.byte_end;
+    cr->num_fallbacks = fb.len;
+    out->pending_res = cr;
+    out->fb_chunk_idx = fb.chunk_idx;
+    return 1;
+}
+
+int32_t bpe_stream_splice_and_pack(
+    BpeStreamWorker *w,
+    BpeStreamBatchOut *out,
+    const int32_t *fb_ids,
+    const int32_t *fb_offsets,
+    int32_t eos_id,
+    int32_t cap,
+    int32_t seq_length,
+    int32_t split_overflow
+) {
+    if (!w || !out || !out->pending_res || !fb_offsets) return -1;
+    BpeChunkResult *cr = out->pending_res;
+    int32_t nf = cr->num_fallbacks;
+    int64_t max_out = cr->num_ids + (int64_t)fb_offsets[nf] + (int64_t)cr->num_docs + 16;
+    w->splice_ids.len = 0;
+    if (max_out > w->splice_ids.cap && idvec_reserve(&w->splice_ids, max_out) != 0) {
+        bpe_stream_pending_free(out);
+        return -1;
+    }
+    if (cr->num_docs + 1 > w->splice_offs_cap) {
+        int32_t *nb = (int32_t *)malloc((size_t)(cr->num_docs + 1) * sizeof(int32_t));
+        if (!nb) { bpe_stream_pending_free(out); return -1; }
+        free(w->splice_offs);
+        w->splice_offs = nb;
+        w->splice_offs_cap = cr->num_docs + 1;
+    }
+    int64_t out_nids = 0;
+    int32_t out_docs = bpe_splice_fallbacks(
+        cr, fb_ids, fb_offsets, eos_id, cap, w->splice_ids.data, w->splice_offs, &out_nids
+    );
+    bpe_stream_pending_free(out);
+    if (out_docs < 0) return -2;
+    if (bpe_pack_bfd_into(
+            w->splice_ids.data, w->splice_offs, 0, out_docs, seq_length, split_overflow, &w->bfd_sc, &w->packed
+        ) != 0) {
+        return -1;
+    }
+    out->ids = w->packed.ids;
+    out->offsets = w->packed.offsets;
+    out->seq_lengths = w->packed.seq_lengths;
+    out->seq_offsets = w->packed.seq_offsets;
+    out->num_ids = w->packed.num_ids;
+    out->num_bins = w->packed.num_bins;
+    out->num_frags = w->packed.num_frags;
+    out->kept_rows = out_docs;
+    return 0;
+}
