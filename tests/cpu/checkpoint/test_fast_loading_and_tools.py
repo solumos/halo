@@ -12,12 +12,15 @@ import torch
 import torch.nn as nn
 from safetensors.torch import save_file
 from transformers import LlamaConfig, LlamaForCausalLM
+from transformers.core_model_loading import Inkling2LoopDequantizeExperts
 
 from halo.checkpoint.reading import load_full_state_dict, resolve_checkpoint_weights
 from halo.checkpoint.tools.adapter_stream_merge import _linear_folds, _LinearAdapter, _lora_layer
-from halo.checkpoint.tools.fp8_dequant import dequantize_block_fp8
-from halo.checkpoint.tools.model_merge import _merge_linear, _merge_task_arithmetic, _merge_ties
+from halo.checkpoint.tools.fp8_dequant import _dequantize_static_fp8, dequantize_block_fp8
+from halo.checkpoint.tools.model_merge import _merge_linear, _merge_slerp, _merge_task_arithmetic, _merge_ties
+from halo.kernels.lowp.block_fp8 import BLOCK, quantize_block_fp8
 from halo.model_loading.lazy_safetensors import meta_shell
+from halo.model_loading.lazy_safetensors.conversion import DequantizeLoopExperts
 from halo.model_loading.lazy_safetensors.materialization import SafetensorsWeightLoader, WeightAction, WeightPlan
 from halo.model_loading.lazy_safetensors.meta_shell import instantiate_on_meta
 from halo.models.peft_adapters import lora_folded
@@ -180,6 +183,7 @@ def test_model_merge_ops_do_not_mutate_fp32_inputs() -> None:
     base_orig, t0_orig, t1_orig = base.clone(), t0.clone(), t1.clone()
 
     lin = _merge_linear([t0, t1], [0.25, 0.75])
+    slerp = _merge_slerp(t0, t1, 0.4)
     ta = _merge_task_arithmetic(base, [t0, t1], [0.5, 0.5])
     ties = _merge_ties(base, [t0, t1], [1.0, 1.0], density=0.5, lambda_=0.8)
 
@@ -187,8 +191,100 @@ def test_model_merge_ops_do_not_mutate_fp32_inputs() -> None:
     assert torch.equal(t0, t0_orig)
     assert torch.equal(t1, t1_orig)
     assert torch.allclose(lin, 0.25 * t0_orig + 0.75 * t1_orig)
+    assert slerp.shape == base.shape
+    # Obtuse angle with large magnitude must not overflow s0 * scale to inf/NaN.
+    obt_a = torch.tensor([3.0e38, 1.0e38], dtype=torch.float32)
+    obt_b = torch.tensor([-3.0e38, 1.0e38], dtype=torch.float32)
+    obt_got = _merge_slerp(obt_a, obt_b, 0.5)
+    assert torch.isfinite(obt_got).all()
+    assert torch.allclose(obt_got, torch.tensor([0.0, math.sqrt(10.0) * 1.0e38], dtype=torch.float32), rtol=1e-5)
+    # Colinear fallback must not flush small entries to zero via div_(scale).
+    colin = torch.tensor([3.0e38, 1.0e-8], dtype=torch.float32)
+    assert torch.equal(_merge_slerp(colin, colin, 0.5), colin)
     assert torch.allclose(ta, base_orig + 0.5 * (t0_orig - base_orig) + 0.5 * (t1_orig - base_orig))
     assert ties.shape == base.shape
+
+    # Verify in-place TIES matches reference stacked implementation across densities and dtypes.
+    for dtype in (torch.bfloat16, torch.float32):
+        b = base_orig.to(dtype)
+        ms = [t0_orig.to(dtype), t1_orig.to(dtype)]
+        got_ties = _merge_ties(b, ms, [0.7, 1.3], density=0.6, lambda_=0.9)
+        ref_deltas = []
+        for m_i, w_i in zip(ms, [0.7, 1.3], strict=True):
+            d = (m_i.float() - b.float()) * w_i
+            k = max(1, round(0.6 * d.numel()))
+            th = d.abs().flatten().kthvalue(d.numel() - k + 1).values
+            ref_deltas.append(torch.where(d.abs() >= th, d, torch.zeros_like(d)))
+        stacked = torch.stack(ref_deltas, dim=0)
+        elected = torch.sign(stacked.sum(dim=0))
+        agree = (torch.sign(stacked) == elected) & (elected != 0)
+        ref_ties = b.float() + 0.9 * ((stacked * agree).sum(dim=0) / agree.sum(dim=0).clamp(min=1))
+        assert torch.allclose(got_ties, ref_ties, atol=1e-6, rtol=1e-6)
+
+
+@pytest.mark.parametrize("shape", [(256, 256), (135, 141), (2, 256, 256), (2, 130, 131)])
+def test_quantize_block_fp8_in_place_matches_reference_and_preserves_fp32_input(shape: tuple[int, ...]) -> None:
+    torch.manual_seed(11)
+    w_fp32 = torch.randn(shape, dtype=torch.float32) * 3.0
+    w_orig = w_fp32.clone()
+    q_got, s_got = quantize_block_fp8(w_fp32)
+    assert torch.equal(w_fp32, w_orig), "quantize_block_fp8 mutated fp32 input"
+
+    # Reference implementation with explicit padding and out-of-place ops.
+    n, k = w_orig.shape[-2:]
+    padded = torch.nn.functional.pad(w_orig, (0, -k % BLOCK, 0, -n % BLOCK))
+    blocks = padded.reshape(*padded.shape[:-2], padded.shape[-2] // BLOCK, BLOCK, padded.shape[-1] // BLOCK, BLOCK)
+    amax = blocks.abs().amax(dim=(-3, -1), keepdim=True).clamp_min(1e-12)
+    mantissa, exp = torch.frexp(amax / 448.0)
+    s_ref = torch.ldexp(torch.ones_like(amax), exp - (mantissa == 0.5).to(exp.dtype))
+    q_ref = (
+        (blocks / s_ref).clamp(-448.0, 448.0).to(torch.float8_e4m3fn).reshape(padded.shape)[..., :n, :k].contiguous()
+    )
+    assert torch.equal(q_got.view(torch.uint8), q_ref.view(torch.uint8))
+    assert torch.equal(s_got, s_ref[..., 0, :, 0].contiguous())
+
+
+def test_static_fp8_and_loop_expert_dequant_preserve_inputs_and_match_reference() -> None:
+    torch.manual_seed(19)
+    w_fp32 = torch.randn(2, 16, 32, dtype=torch.float32)
+    w_orig = w_fp32.clone()
+    sc_per_exp = torch.tensor([0.5, 1.25], dtype=torch.float32)
+    got_static = _dequantize_static_fp8(w_fp32, sc_per_exp, "w")
+    assert torch.equal(w_fp32, w_orig)
+    assert torch.equal(got_static, (w_orig * sc_per_exp.view(-1, 1, 1)).to(torch.bfloat16))
+
+    # MXFP8 DequantizeLoopExperts
+    op_mx = DequantizeLoopExperts(siblings=("scale",))
+    mx_w = torch.randn(2, 4, 64, dtype=torch.float32).to(torch.float8_e4m3fn)
+    mx_s = torch.randint(120, 134, (2, 4, 2), dtype=torch.uint8)
+    got_mx = op_mx.combine(mx_w, [mx_s])
+    ref_mx = (mx_w.float().view(2, 4, 2, 32) * torch.exp2(mx_s.float() - 127)[..., None]).reshape(2, 4, 64)
+    assert torch.equal(got_mx, ref_mx)
+
+    # NVFP4 DequantizeLoopExperts
+    op_nv = DequantizeLoopExperts(siblings=("scale", "amax", "denom"))
+    nv_w = torch.randint(0, 256, (2, 4, 16), dtype=torch.uint8)
+    nv_s = torch.rand(2, 4, 2, dtype=torch.float32)
+    nv_amax = torch.rand(2, dtype=torch.float32) + 0.1
+    nv_denom = torch.tensor([6.0, 6.0], dtype=torch.float32)
+    got_nv = op_nv.combine(nv_w, [nv_s, nv_amax, nv_denom])
+    e2m1 = torch.tensor(Inkling2LoopDequantizeExperts.E2M1_VALUES)
+    byte = torch.arange(256)
+    lut = torch.stack((e2m1[byte & 0xF], e2m1[byte >> 4]), dim=-1)
+    ref_nv = (
+        lut[nv_w.long()].view(2, 4, 2, 16) * nv_s[..., None] * (nv_amax / nv_denom)[:, None, None, None]
+    ).reshape(2, 4, 32)
+    assert torch.equal(got_nv, ref_nv)
+
+    # Signed int8 input under default_dtype=bfloat16 must still decode to exact float32.
+    old_dtype = torch.get_default_dtype()
+    try:
+        torch.set_default_dtype(torch.bfloat16)
+        got_nv_i8 = op_nv.combine(nv_w.view(torch.int8), [nv_s, nv_amax, nv_denom])
+    finally:
+        torch.set_default_dtype(old_dtype)
+    assert got_nv_i8.dtype == torch.float32
+    assert torch.equal(got_nv_i8, ref_nv)
 
 
 if __name__ == "__main__":

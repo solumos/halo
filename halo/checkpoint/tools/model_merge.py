@@ -169,23 +169,33 @@ def _merge_slerp(t0: torch.Tensor, t1: torch.Tensor, t: float) -> torch.Tensor:
     """Per-tensor spherical interpolation, the cosine taken on magnitude-normalized copies: a neutralized GptOss sink's
     ``dtype.min`` squared overflows fp32, so a raw norm reads ``inf`` and the arc sums to ``-inf`` from finite
     input."""
-    v0 = t0.float().flatten()
-    v1 = t1.float().flatten()
-    scale = torch.maximum(v0.abs().max(), v1.abs().max())
+    v0 = t0.to(torch.float32, copy=True).flatten()
+    v1 = t1.to(torch.float32, copy=True).flatten()
+    if v0.numel() == 0:
+        return v0.reshape(t0.shape)
+    scale = torch.maximum(
+        torch.linalg.vector_norm(v0, ord=float("inf")),
+        torch.linalg.vector_norm(v1, ord=float("inf")),
+    )
     if scale == 0:
-        return torch.lerp(t0.float(), t1.float(), t)
-    v0, v1 = v0 / scale, v1 / scale
+        return v0.lerp_(v1, t).reshape(t0.shape)
+    v0.div_(scale)
+    v1.div_(scale)
     n0, n1 = v0.norm(), v1.norm()
     if n0 == 0 or n1 == 0:
-        return torch.lerp(t0.float(), t1.float(), t)
-    dot = torch.dot(v0 / n0, v1 / n1).clamp(-1.0, 1.0)
+        v0.copy_(t0.flatten())
+        v1.copy_(t1.flatten())
+        return v0.lerp_(v1, t).reshape(t0.shape)
+    dot = (torch.dot(v0, v1) / (n0 * n1)).clamp(-1.0, 1.0)
     if dot.abs() > _SLERP_DOT_THRESHOLD:
-        return torch.lerp(t0.float(), t1.float(), t)
+        v0.copy_(t0.flatten())
+        v1.copy_(t1.flatten())
+        return v0.lerp_(v1, t).reshape(t0.shape)
     theta0 = torch.acos(dot)
     sin0 = torch.sin(theta0)
     s0 = torch.sin((1.0 - t) * theta0) / sin0
     s1 = torch.sin(t * theta0) / sin0
-    return ((s0 * v0 + s1 * v1) * scale).reshape(t0.shape)
+    return v0.mul_(s0).add_(v1, alpha=s1.item()).mul_(scale).reshape(t0.shape)
 
 
 def _merge_task_arithmetic(base: torch.Tensor, tensors: list[torch.Tensor], weights: list[float]) -> torch.Tensor:
@@ -206,23 +216,47 @@ def _merge_ties(
     """TIES: trim each task vector to its top-``density`` magnitudes, elect a per-element sign, then
     average the sign-agreeing (weighted) deltas and add ``lambda_`` × that onto the base."""
     base_f = base.float()
-    deltas = []
+    deltas: list[torch.Tensor] = []
     for t, w in zip(tensors, weights, strict=True):
         delta = t.to(torch.float32, copy=True).sub_(base_f).mul_(w)
         if 0.0 < density < 1.0 and delta.numel() > 0:
             k = max(1, round(density * delta.numel()))
             abs_delta = delta.abs()
             thresh = abs_delta.flatten().kthvalue(delta.numel() - k + 1).values
-            delta = torch.where(abs_delta >= thresh, delta, torch.zeros_like(delta))
+            delta.masked_fill_(abs_delta < thresh, 0.0)
             del abs_delta
         deltas.append(delta)
-    stacked = torch.stack(deltas, dim=0)
-    elected_sign = torch.sign(stacked.sum(dim=0))
-    agree = (torch.sign(stacked) == elected_sign) & (elected_sign != 0)
-    weighted = stacked * agree
-    count = agree.sum(dim=0).clamp(min=1)
-    merged_delta = weighted.sum(dim=0) / count
-    return base_f + lambda_ * merged_delta
+
+    elected_sum = torch.zeros_like(base_f)
+    for delta in deltas:
+        elected_sum.add_(delta)
+    pos_elected = elected_sum > 0
+    neg_elected = elected_sum < 0
+    del elected_sum
+
+    merged_sum = torch.zeros_like(base_f)
+    count_dtype = torch.uint8 if len(deltas) <= 255 else torch.int32
+    count = torch.zeros(base_f.shape, dtype=count_dtype, device=base_f.device)
+    for idx in range(len(deltas)):
+        delta = deltas[idx]
+        agree = delta > 0
+        agree.bitwise_and_(pos_elected)
+        neg_agree = delta < 0
+        neg_agree.bitwise_and_(neg_elected)
+        agree.bitwise_or_(neg_agree)
+        del neg_agree
+        count.add_(agree)
+        agree.logical_not_()
+        delta.masked_fill_(agree, 0.0)
+        del agree
+        merged_sum.add_(delta)
+        deltas[idx] = torch.empty(0)
+    del deltas, pos_elected, neg_elected
+
+    count.clamp_(min=1)
+    merged_sum.div_(count)
+    del count
+    return merged_sum.mul_(lambda_).add_(base_f)
 
 
 class _MergeMethod(NamedTuple):
@@ -238,13 +272,13 @@ class _MergeMethod(NamedTuple):
 # fp32_copies: the allocator's peak with bf16 inputs (every ``.float()`` copies), as test_merge_models pins it.
 MERGE_METHODS: dict[str, _MergeMethod] = {
     "linear": _MergeMethod(_merge_linear, ("tensors", "weights"), {}, lambda n_models: 2),
-    "slerp": _MergeMethod(_merge_slerp, ("t0", "t1"), {"t": 0.5}, lambda n_models: 5),
+    "slerp": _MergeMethod(_merge_slerp, ("t0", "t1"), {"t": 0.5}, lambda n_models: 2),
     "task_arithmetic": _MergeMethod(_merge_task_arithmetic, ("base", "tensors", "weights"), {}, lambda n_models: 3),
     "ties": _MergeMethod(
         _merge_ties,
         ("base", "tensors", "weights"),
         {"density": 0.6, "lambda": 1.0},
-        lambda n_models: 5.25 * n_models + 5,
+        lambda n_models: n_models + 3.25,
     ),
 }
 # Effective values for consumed knobs the caller left unset (None = unset, so explicitness shows).
