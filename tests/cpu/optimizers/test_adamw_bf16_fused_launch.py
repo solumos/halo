@@ -759,16 +759,24 @@ def test_steady_step_plan_reuses_plan_and_invalidates_on_mutations(monkeypatch, 
     assert optimizer._step_plan is not None and optimizer._step_plan is not plan1
     assert all(optimizer.state[p]["step"] == 2 for p in params)
 
-    # Step 4: missing grad disables steady plan and falls back cleanly.
+    # Step 4: missing grad rebuilds a steady plan tracking no_grad_params (e.g. text-only VLM steps where vision
+    # weights have grad=None), reuses it while grad stays None, and invalidates when grad reappears.
     p_fp32_b.grad = None
     optimizer.step()
-    assert optimizer._step_plan is None
+    plan3 = optimizer._step_plan
+    assert plan3 is not None and plan3 is not plan1 and plan3.no_grad_params == (p_fp32_b,)
     assert all(optimizer.state[p]["step"] == 3 for p in params)
+
+    optimizer.step()
+    assert optimizer._step_plan is plan3
+    assert all(optimizer.state[p]["step"] == 4 for p in params)
 
     # Clearing state releases old tensors immediately (no strong refs in _step_plan or _param_cache).
     p_fp32_b.grad = torch.ones_like(p_fp32_b)
     optimizer.step()
-    assert optimizer._step_plan is not None
+    assert optimizer._step_plan is not None and optimizer._step_plan is not plan3
+    assert optimizer._step_plan.no_grad_params == ()
+    assert all(optimizer.state[p]["step"] == 5 for p in params)
     old_ea = weakref.ref(optimizer.state[p_fp32_a]["exp_avg"])
     optimizer.state.clear()
     assert old_ea() is None

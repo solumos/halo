@@ -197,11 +197,7 @@ def _moe_routing_bwd_kernel(
 
 def _needs_saved_softmax_scores(use_softmax: bool, has_bias: bool, norm_topk_prob: bool, norm_eps: float) -> bool:
     """True when full-E softmax backward needs ``saved_scores`` (skip when ``dot == 0`` identically in fp32)."""
-    if not use_softmax:
-        return False
-    if norm_topk_prob and (norm_eps == 0.0 or (not has_bias and norm_eps <= 1e-12)):
-        return False
-    return True
+    return use_softmax and not (norm_topk_prob and (norm_eps == 0.0 or (not has_bias and norm_eps <= 1e-12)))
 
 
 def _launch_moe_routing_fwd(

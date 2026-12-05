@@ -484,6 +484,7 @@ class _StepPlan(NamedTuple):
     group_params: tuple[tuple[Tensor, ...], ...]
     param_scale_subsets: tuple[tuple[Tensor, ...], ...]
     slot_subsets: tuple[tuple[int, ...], ...]
+    no_grad_params: tuple[Tensor, ...]
     zero_numel_params: tuple[Tensor, ...]
     fused_params: list[Tensor]
     launches: tuple[_SteadyLaunch, ...]
@@ -767,6 +768,7 @@ def _build_step_plan(
     state: dict[Tensor, dict[str, Any]],
     param_scale_subsets: tuple[tuple[Tensor, ...], ...],
     slot_subsets: tuple[tuple[int, ...], ...],
+    no_grad_params: Sequence[Tensor],
     zero_numel_params: Sequence[Tensor],
     fused_params: list[Tensor],
     recorded_launches: Sequence[tuple[list[_FusedUpdate], list[int], list[int], int]],
@@ -893,6 +895,7 @@ def _build_step_plan(
         group_params=tuple(tuple(group["params"]) for group in param_groups),
         param_scale_subsets=param_scale_subsets,
         slot_subsets=slot_subsets,
+        no_grad_params=tuple(no_grad_params),
         zero_numel_params=tuple(zero_numel_params),
         fused_params=list(fused_params),
         launches=tuple(launches),
@@ -1136,6 +1139,7 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
         pending: dict[tuple, list[_FusedUpdate]] = defaultdict(list)
         pending_meta: dict[tuple, tuple[list[int], list[int], int]] = {}
         fused_params: list[Tensor] = []
+        no_grad_params: list[Tensor] = []
         zero_numel_params: list[Tensor] = []
         can_build_plan = self._use_triton and _launch_fused is _DEFAULT_LAUNCH_FUSED
         recorded_launches: list[tuple[list[_FusedUpdate], list[int], list[int], int]] = []
@@ -1163,7 +1167,7 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                     can_build_plan = False
                 grad = p.grad
                 if grad is None:
-                    can_build_plan = False
+                    no_grad_params.append(p)
                     continue
 
                 scale_slot = param_slot_map.get(id(p), 0) if param_slot_map else 0
@@ -1343,6 +1347,7 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                 self.state,
                 param_scale_subsets,
                 slot_subsets,
+                no_grad_params,
                 zero_numel_params,
                 fused_params,
                 recorded_launches,
@@ -1415,6 +1420,11 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                 all_states.append(st)
             group_steps.append(0 if g_step is None else g_step + 1)
             group_states.append(g_sts)
+
+        for p in plan.no_grad_params:
+            if p.grad is not None:
+                self._step_plan = None
+                return False
 
         for p in plan.zero_numel_params:
             if p.grad is None or to_local(p).numel() != 0:
