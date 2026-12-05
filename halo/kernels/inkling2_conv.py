@@ -15,7 +15,12 @@ from torch.autograd.function import once_differentiable
 
 _STATIC_BLOCK_T = 32
 _STATIC_BLOCK_C = 128
+_STATIC_K4_BLOCK_T = 32
+_STATIC_K4_BLOCK_C = 256
+_STATIC_K4_NUM_WARPS = 4
 _DYNAMIC_BLOCK_T = 16
+_DYNAMIC_K4_BLOCK_T = 32
+_DYNAMIC_K4_NUM_WARPS = 2
 _WGRAD_BLOCK_T = 128
 _WGRAD_BLOCK_C = 64
 _L2_CLIP_EPS = tl.constexpr(1e-6)
@@ -226,6 +231,267 @@ def _static_conv_dx_bwd_kernel(
     )
 
 
+@triton.jit(do_not_specialize=["batch", "seq_len", "pos_batch_stride"])
+def _static_conv_fwd_k4_kernel(
+    x_ptr,
+    weight_ptr,
+    bias_ptr,
+    mask_ptr,
+    pos_ptr,
+    add_res_ptr,
+    out_ptr,
+    batch,
+    seq_len,
+    hidden,
+    pos_batch_stride,
+    inv_scale,
+    HAS_BIAS: tl.constexpr,
+    HAS_MASK: tl.constexpr,
+    HAS_POS: tl.constexpr,
+    HAS_ADD_RES: tl.constexpr,
+    EVEN_C: tl.constexpr,
+    BLOCK_T: tl.constexpr,
+    BLOCK_C: tl.constexpr,
+):
+    """1D shift-register ``K == 4`` static causal short conv: preloads weights/halo once and reads each row once."""
+    c = tl.program_id(0).to(tl.int64) * BLOCK_C + tl.arange(0, BLOCK_C)
+    t0 = tl.program_id(1).to(tl.int64) * BLOCK_T
+    b = tl.program_id(2).to(tl.int64)
+    c_in = c < hidden
+    t_end = tl.minimum(t0 + BLOCK_T, seq_len)
+
+    x_base = b * seq_len * hidden
+    if EVEN_C:
+        w0 = tl.load(weight_ptr + c * 4 + 3).to(tl.float32)
+        w1 = tl.load(weight_ptr + c * 4 + 2).to(tl.float32)
+        w2 = tl.load(weight_ptr + c * 4 + 1).to(tl.float32)
+        w3 = tl.load(weight_ptr + c * 4 + 0).to(tl.float32)
+        bias_c = tl.load(bias_ptr + c).to(tl.float32) if HAS_BIAS else tl.zeros((BLOCK_C,), dtype=tl.float32)
+    else:
+        w0 = tl.load(weight_ptr + c * 4 + 3, mask=c_in, other=0.0).to(tl.float32)
+        w1 = tl.load(weight_ptr + c * 4 + 2, mask=c_in, other=0.0).to(tl.float32)
+        w2 = tl.load(weight_ptr + c * 4 + 1, mask=c_in, other=0.0).to(tl.float32)
+        w3 = tl.load(weight_ptr + c * 4 + 0, mask=c_in, other=0.0).to(tl.float32)
+        bias_c = (
+            tl.load(bias_ptr + c, mask=c_in, other=0.0).to(tl.float32)
+            if HAS_BIAS
+            else tl.zeros((BLOCK_C,), dtype=tl.float32)
+        )
+
+    xm3 = tl.zeros((BLOCK_C,), dtype=tl.float32)
+    xm2 = tl.zeros((BLOCK_C,), dtype=tl.float32)
+    xm1 = tl.zeros((BLOCK_C,), dtype=tl.float32)
+    if t0 >= 3:
+        h3 = t0 - 3
+        xm3 = (
+            tl.load(x_ptr + x_base + h3 * hidden + c).to(tl.float32)
+            if EVEN_C
+            else tl.load(x_ptr + x_base + h3 * hidden + c, mask=c_in, other=0.0).to(tl.float32)
+        )
+        if HAS_MASK:
+            m_h = tl.load(mask_ptr + b * seq_len + h3).to(tl.float32)
+            xm3 = tl.where(m_h != 0.0, xm3, 0.0)
+    if t0 >= 2:
+        h2 = t0 - 2
+        xm2 = (
+            tl.load(x_ptr + x_base + h2 * hidden + c).to(tl.float32)
+            if EVEN_C
+            else tl.load(x_ptr + x_base + h2 * hidden + c, mask=c_in, other=0.0).to(tl.float32)
+        )
+        if HAS_MASK:
+            m_h = tl.load(mask_ptr + b * seq_len + h2).to(tl.float32)
+            xm2 = tl.where(m_h != 0.0, xm2, 0.0)
+    if t0 >= 1:
+        h1 = t0 - 1
+        xm1 = (
+            tl.load(x_ptr + x_base + h1 * hidden + c).to(tl.float32)
+            if EVEN_C
+            else tl.load(x_ptr + x_base + h1 * hidden + c, mask=c_in, other=0.0).to(tl.float32)
+        )
+        if HAS_MASK:
+            m_h = tl.load(mask_ptr + b * seq_len + h1).to(tl.float32)
+            xm1 = tl.where(m_h != 0.0, xm1, 0.0)
+
+    t_cur = t0
+    while t_cur < t_end:
+        row_off = x_base + t_cur * hidden + c
+        x_cur = (
+            tl.load(x_ptr + row_off).to(tl.float32)
+            if EVEN_C
+            else tl.load(x_ptr + row_off, mask=c_in, other=0.0).to(tl.float32)
+        )
+        if HAS_MASK:
+            m_cur = tl.load(mask_ptr + b * seq_len + t_cur).to(tl.float32)
+            xm0 = tl.where(m_cur != 0.0, x_cur, 0.0)
+        else:
+            xm0 = x_cur
+        acc = x_cur + bias_c if HAS_BIAS else x_cur
+        if HAS_POS:
+            pos_cur = tl.load(pos_ptr + b * pos_batch_stride + t_cur).to(tl.int64)
+            if pos_cur >= 0:
+                acc += xm0 * w0
+            if (t_cur >= 1) & (pos_cur >= 1):
+                acc += xm1 * w1
+            if (t_cur >= 2) & (pos_cur >= 2):
+                acc += xm2 * w2
+            if (t_cur >= 3) & (pos_cur >= 3):
+                acc += xm3 * w3
+        else:
+            acc += xm0 * w0
+            if t_cur >= 1:
+                acc += xm1 * w1
+            if t_cur >= 2:
+                acc += xm2 * w2
+            if t_cur >= 3:
+                acc += xm3 * w3
+        conv_out = (acc * inv_scale).to(x_ptr.dtype.element_ty)
+        if HAS_ADD_RES:
+            add_r = (
+                tl.load(add_res_ptr + row_off, eviction_policy="evict_first").to(tl.float32)
+                if EVEN_C
+                else tl.load(add_res_ptr + row_off, mask=c_in, other=0.0, eviction_policy="evict_first").to(tl.float32)
+            )
+            val = add_r + conv_out.to(tl.float32)
+        else:
+            val = conv_out.to(tl.float32)
+        if EVEN_C:
+            tl.store(out_ptr + row_off, val.to(out_ptr.dtype.element_ty), eviction_policy="evict_first")
+        else:
+            tl.store(out_ptr + row_off, val.to(out_ptr.dtype.element_ty), mask=c_in, eviction_policy="evict_first")
+        xm3 = xm2
+        xm2 = xm1
+        xm1 = xm0
+        t_cur += 1
+
+
+@triton.jit(do_not_specialize=["batch", "seq_len", "pos_batch_stride"])
+def _static_conv_dx_bwd_k4_kernel(
+    dy_ptr,
+    weight_ptr,
+    mask_ptr,
+    pos_ptr,
+    dx_ptr,
+    d_add_res_ptr,
+    batch,
+    seq_len,
+    hidden,
+    pos_batch_stride,
+    inv_scale,
+    HAS_MASK: tl.constexpr,
+    HAS_POS: tl.constexpr,
+    WRITE_D_ADD_RES: tl.constexpr,
+    EVEN_C: tl.constexpr,
+    BLOCK_T: tl.constexpr,
+    BLOCK_C: tl.constexpr,
+):
+    """Reverse 1D shift-register ``K == 4`` static conv dx backward: reads each ``dy`` row and ``pos`` scalar once."""
+    c = tl.program_id(0).to(tl.int64) * BLOCK_C + tl.arange(0, BLOCK_C)
+    t0 = tl.program_id(1).to(tl.int64) * BLOCK_T
+    b = tl.program_id(2).to(tl.int64)
+    c_in = c < hidden
+    t_end = tl.minimum(t0 + BLOCK_T, seq_len)
+
+    x_base = b * seq_len * hidden
+    if EVEN_C:
+        w0 = tl.load(weight_ptr + c * 4 + 3).to(tl.float32)
+        w1 = tl.load(weight_ptr + c * 4 + 2).to(tl.float32)
+        w2 = tl.load(weight_ptr + c * 4 + 1).to(tl.float32)
+        w3 = tl.load(weight_ptr + c * 4 + 0).to(tl.float32)
+    else:
+        w0 = tl.load(weight_ptr + c * 4 + 3, mask=c_in, other=0.0).to(tl.float32)
+        w1 = tl.load(weight_ptr + c * 4 + 2, mask=c_in, other=0.0).to(tl.float32)
+        w2 = tl.load(weight_ptr + c * 4 + 1, mask=c_in, other=0.0).to(tl.float32)
+        w3 = tl.load(weight_ptr + c * 4 + 0, mask=c_in, other=0.0).to(tl.float32)
+
+    g_p1 = tl.zeros((BLOCK_C,), dtype=tl.float32)
+    g_p2 = tl.zeros((BLOCK_C,), dtype=tl.float32)
+    g_p3 = tl.zeros((BLOCK_C,), dtype=tl.float32)
+    p_p1 = tl.full([], 0, tl.int64)
+    p_p2 = tl.full([], 0, tl.int64)
+    p_p3 = tl.full([], 0, tl.int64)
+    if t_end < seq_len:
+        g_p1 = (
+            tl.load(dy_ptr + x_base + t_end * hidden + c).to(tl.float32)
+            if EVEN_C
+            else tl.load(dy_ptr + x_base + t_end * hidden + c, mask=c_in, other=0.0).to(tl.float32)
+        )
+        if HAS_POS:
+            p_p1 = tl.load(pos_ptr + b * pos_batch_stride + t_end).to(tl.int64)
+    if t_end + 1 < seq_len:
+        h2 = t_end + 1
+        g_p2 = (
+            tl.load(dy_ptr + x_base + h2 * hidden + c).to(tl.float32)
+            if EVEN_C
+            else tl.load(dy_ptr + x_base + h2 * hidden + c, mask=c_in, other=0.0).to(tl.float32)
+        )
+        if HAS_POS:
+            p_p2 = tl.load(pos_ptr + b * pos_batch_stride + h2).to(tl.int64)
+    if t_end + 2 < seq_len:
+        h3 = t_end + 2
+        g_p3 = (
+            tl.load(dy_ptr + x_base + h3 * hidden + c).to(tl.float32)
+            if EVEN_C
+            else tl.load(dy_ptr + x_base + h3 * hidden + c, mask=c_in, other=0.0).to(tl.float32)
+        )
+        if HAS_POS:
+            p_p3 = tl.load(pos_ptr + b * pos_batch_stride + h3).to(tl.int64)
+
+    t_cur = t_end - 1
+    while t_cur >= t0:
+        row_off = x_base + t_cur * hidden + c
+        g_cur = (
+            tl.load(dy_ptr + row_off).to(tl.float32)
+            if EVEN_C
+            else tl.load(dy_ptr + row_off, mask=c_in, other=0.0).to(tl.float32)
+        )
+        if WRITE_D_ADD_RES:
+            if EVEN_C:
+                tl.store(
+                    d_add_res_ptr + row_off, g_cur.to(d_add_res_ptr.dtype.element_ty), eviction_policy="evict_first"
+                )
+            else:
+                tl.store(
+                    d_add_res_ptr + row_off,
+                    g_cur.to(d_add_res_ptr.dtype.element_ty),
+                    mask=c_in,
+                    eviction_policy="evict_first",
+                )
+        p_cur = tl.load(pos_ptr + b * pos_batch_stride + t_cur).to(tl.int64) if HAS_POS else t_cur
+        conv_dx = tl.zeros((BLOCK_C,), dtype=tl.float32)
+        if HAS_POS:
+            if p_cur >= 0:
+                conv_dx += g_cur * w0
+            if (t_cur + 1 < seq_len) & (p_p1 >= 1):
+                conv_dx += g_p1 * w1
+            if (t_cur + 2 < seq_len) & (p_p2 >= 2):
+                conv_dx += g_p2 * w2
+            if (t_cur + 3 < seq_len) & (p_p3 >= 3):
+                conv_dx += g_p3 * w3
+        else:
+            conv_dx += g_cur * w0
+            if t_cur + 1 < seq_len:
+                conv_dx += g_p1 * w1
+            if t_cur + 2 < seq_len:
+                conv_dx += g_p2 * w2
+            if t_cur + 3 < seq_len:
+                conv_dx += g_p3 * w3
+        if HAS_MASK:
+            m_cur = tl.load(mask_ptr + b * seq_len + t_cur).to(tl.float32)
+            conv_dx = tl.where(m_cur != 0.0, conv_dx, 0.0)
+        out_val = ((g_cur + conv_dx) * inv_scale).to(dx_ptr.dtype.element_ty)
+        if EVEN_C:
+            tl.store(dx_ptr + row_off, out_val, eviction_policy="evict_first")
+        else:
+            tl.store(dx_ptr + row_off, out_val, mask=c_in, eviction_policy="evict_first")
+        g_p3 = g_p2
+        p_p3 = p_p2
+        g_p2 = g_p1
+        p_p2 = p_p1
+        g_p1 = g_cur
+        p_p1 = p_cur
+        t_cur -= 1
+
+
 @triton.jit(do_not_specialize=["batch", "seq_len", "pos_batch_stride", "num_t_blocks"])
 def _static_conv_wgrad_partial_kernel(
     x_ptr,
@@ -319,30 +585,55 @@ class _FusedStaticShortConv(torch.autograd.Function):
 
         out = torch.empty(x_c.shape, device=x_c.device, dtype=target_dtype)
         if batch > 0 and seq_len > 0 and hidden > 0:
-            grid = (triton.cdiv(hidden, _STATIC_BLOCK_C), triton.cdiv(seq_len, _STATIC_BLOCK_T), batch)
-            _static_conv_fwd_kernel[grid](
-                x_c,
-                w_c,
-                b_c if b_c is not None else w_c,
-                m_c if m_c is not None else x_c,
-                p_c if p_c is not None else x_c,
-                res_c if res_c is not None else x_c,
-                out,
-                batch,
-                seq_len,
-                hidden,
-                pos_batch_stride,
-                inv_scale,
-                HAS_BIAS=b_c is not None,
-                HAS_MASK=m_c is not None,
-                HAS_POS=p_c is not None,
-                HAS_ADD_RES=res_c is not None,
-                EVEN_C=hidden % _STATIC_BLOCK_C == 0,
-                KERNEL_SIZE=kernel_size,
-                BLOCK_T=_STATIC_BLOCK_T,
-                BLOCK_C=_STATIC_BLOCK_C,
-                num_warps=8,
-            )
+            if kernel_size == 4:
+                grid = (triton.cdiv(hidden, _STATIC_K4_BLOCK_C), triton.cdiv(seq_len, _STATIC_K4_BLOCK_T), batch)
+                _static_conv_fwd_k4_kernel[grid](
+                    x_c,
+                    w_c,
+                    b_c if b_c is not None else w_c,
+                    m_c if m_c is not None else x_c,
+                    p_c if p_c is not None else x_c,
+                    res_c if res_c is not None else x_c,
+                    out,
+                    batch,
+                    seq_len,
+                    hidden,
+                    pos_batch_stride,
+                    inv_scale,
+                    HAS_BIAS=b_c is not None,
+                    HAS_MASK=m_c is not None,
+                    HAS_POS=p_c is not None,
+                    HAS_ADD_RES=res_c is not None,
+                    EVEN_C=hidden % _STATIC_K4_BLOCK_C == 0,
+                    BLOCK_T=_STATIC_K4_BLOCK_T,
+                    BLOCK_C=_STATIC_K4_BLOCK_C,
+                    num_warps=_STATIC_K4_NUM_WARPS,
+                )
+            else:
+                grid = (triton.cdiv(hidden, _STATIC_BLOCK_C), triton.cdiv(seq_len, _STATIC_BLOCK_T), batch)
+                _static_conv_fwd_kernel[grid](
+                    x_c,
+                    w_c,
+                    b_c if b_c is not None else w_c,
+                    m_c if m_c is not None else x_c,
+                    p_c if p_c is not None else x_c,
+                    res_c if res_c is not None else x_c,
+                    out,
+                    batch,
+                    seq_len,
+                    hidden,
+                    pos_batch_stride,
+                    inv_scale,
+                    HAS_BIAS=b_c is not None,
+                    HAS_MASK=m_c is not None,
+                    HAS_POS=p_c is not None,
+                    HAS_ADD_RES=res_c is not None,
+                    EVEN_C=hidden % _STATIC_BLOCK_C == 0,
+                    KERNEL_SIZE=kernel_size,
+                    BLOCK_T=_STATIC_BLOCK_T,
+                    BLOCK_C=_STATIC_BLOCK_C,
+                    num_warps=8,
+                )
 
         # Key on the original inputs: `.contiguous()` runs under no_grad inside Function.forward and clears requires_grad.
         ctx.save_for_backward(
@@ -399,28 +690,51 @@ class _FusedStaticShortConv(torch.autograd.Function):
             if need_add_res:
                 grad_add_res = torch.empty(dy_c.shape, device=dy_c.device, dtype=add_res_dtype)
             if batch > 0 and seq_len > 0 and hidden > 0:
-                grid = (triton.cdiv(hidden, _STATIC_BLOCK_C), triton.cdiv(seq_len, _STATIC_BLOCK_T), batch)
-                _static_conv_dx_bwd_kernel[grid](
-                    dy_c,
-                    w_c,
-                    m_c if m_c is not None else dy_c,
-                    p_c if p_c is not None else dy_c,
-                    grad_x,
-                    grad_add_res if grad_add_res is not None else grad_x,
-                    batch,
-                    seq_len,
-                    hidden,
-                    pos_batch_stride,
-                    inv_scale,
-                    HAS_MASK=m_c is not None,
-                    HAS_POS=p_c is not None,
-                    WRITE_D_ADD_RES=need_add_res,
-                    EVEN_C=hidden % _STATIC_BLOCK_C == 0,
-                    KERNEL_SIZE=kernel_size,
-                    BLOCK_T=_STATIC_BLOCK_T,
-                    BLOCK_C=_STATIC_BLOCK_C,
-                    num_warps=8,
-                )
+                if kernel_size == 4:
+                    grid = (triton.cdiv(hidden, _STATIC_K4_BLOCK_C), triton.cdiv(seq_len, _STATIC_K4_BLOCK_T), batch)
+                    _static_conv_dx_bwd_k4_kernel[grid](
+                        dy_c,
+                        w_c,
+                        m_c if m_c is not None else dy_c,
+                        p_c if p_c is not None else dy_c,
+                        grad_x,
+                        grad_add_res if grad_add_res is not None else grad_x,
+                        batch,
+                        seq_len,
+                        hidden,
+                        pos_batch_stride,
+                        inv_scale,
+                        HAS_MASK=m_c is not None,
+                        HAS_POS=p_c is not None,
+                        WRITE_D_ADD_RES=need_add_res,
+                        EVEN_C=hidden % _STATIC_K4_BLOCK_C == 0,
+                        BLOCK_T=_STATIC_K4_BLOCK_T,
+                        BLOCK_C=_STATIC_K4_BLOCK_C,
+                        num_warps=_STATIC_K4_NUM_WARPS,
+                    )
+                else:
+                    grid = (triton.cdiv(hidden, _STATIC_BLOCK_C), triton.cdiv(seq_len, _STATIC_BLOCK_T), batch)
+                    _static_conv_dx_bwd_kernel[grid](
+                        dy_c,
+                        w_c,
+                        m_c if m_c is not None else dy_c,
+                        p_c if p_c is not None else dy_c,
+                        grad_x,
+                        grad_add_res if grad_add_res is not None else grad_x,
+                        batch,
+                        seq_len,
+                        hidden,
+                        pos_batch_stride,
+                        inv_scale,
+                        HAS_MASK=m_c is not None,
+                        HAS_POS=p_c is not None,
+                        WRITE_D_ADD_RES=need_add_res,
+                        EVEN_C=hidden % _STATIC_BLOCK_C == 0,
+                        KERNEL_SIZE=kernel_size,
+                        BLOCK_T=_STATIC_BLOCK_T,
+                        BLOCK_C=_STATIC_BLOCK_C,
+                        num_warps=8,
+                    )
         elif need_add_res:
             grad_add_res = dy_c.to(add_res_dtype)
 
@@ -672,6 +986,19 @@ def _l2_clip_bwd_from_out(dy, y_out, norm, scale, threshold, HAS_SCALE: tl.const
     return du * scale[None, :] if HAS_SCALE else du
 
 
+@triton.jit
+def _l2_clip_bwd_from_out_1d(dy, y_out, norm, scale, threshold, HAS_SCALE: tl.constexpr):
+    denom = norm + _L2_CLIP_EPS
+    raw_c = threshold / denom
+    clipped = raw_c < 1.0
+    c = tl.where(clipped, raw_c, 1.0)
+    dot = tl.sum(dy * y_out, axis=0)
+    safe_norm = tl.maximum(norm, 1e-12)
+    proj = tl.where(clipped, dot / (safe_norm * threshold), 0.0)
+    du = dy * c - y_out * proj
+    return du * scale if HAS_SCALE else du
+
+
 @triton.jit(do_not_specialize=["batch", "seq_len", "num_heads", "pos_batch_stride", "dyn_tok_stride"])
 def _dynamic_conv_l2_clip_fwd_kernel(
     x_ptr,
@@ -902,6 +1229,423 @@ def _dynamic_conv_l2_clip_bwd_kernel(
             mask=td_in,
             eviction_policy="evict_first",
         )
+
+
+@triton.jit(do_not_specialize=["batch", "seq_len", "num_heads", "pos_batch_stride", "dyn_tok_stride"])
+def _dynamic_conv_l2_clip_fwd_k4_kernel(
+    x_ptr,
+    static_w_ptr,
+    dyn_w_ptr,
+    scale_ptr,
+    mask_ptr,
+    pos_ptr,
+    out_ptr,
+    norm_ptr,
+    batch,
+    seq_len,
+    num_heads,
+    head_dim,
+    pos_batch_stride,
+    dyn_tok_stride,
+    inv_scale,
+    threshold,
+    HAS_SCALE: tl.constexpr,
+    HAS_MASK: tl.constexpr,
+    HAS_POS: tl.constexpr,
+    SAVE_NORM: tl.constexpr,
+    EVEN_D: tl.constexpr,
+    BLOCK_T: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+):
+    """1D shift-register ``K == 4`` dynamic short conv -> scale -> L2Clip -> contiguous ``[B, H, L, D]``."""
+    h = tl.program_id(0).to(tl.int64)
+    t0 = tl.program_id(1).to(tl.int64) * BLOCK_T
+    b = tl.program_id(2).to(tl.int64)
+    d = tl.arange(0, BLOCK_D)
+    d_in = d < head_dim
+    t_end = tl.minimum(t0 + BLOCK_T, seq_len)
+
+    hidden = num_heads * head_dim
+    c = h * head_dim + d
+    x_base = b * seq_len * hidden
+    out_base = (b * num_heads + h) * seq_len * head_dim
+    n_base = h * (batch * seq_len) + b * seq_len
+
+    if EVEN_D:
+        sw0 = tl.load(static_w_ptr + c).to(tl.float32)
+        sw1 = tl.load(static_w_ptr + hidden + c).to(tl.float32)
+        sw2 = tl.load(static_w_ptr + 2 * hidden + c).to(tl.float32)
+        sw3 = tl.load(static_w_ptr + 3 * hidden + c).to(tl.float32)
+        s = (
+            tl.load(scale_ptr + h * head_dim + d).to(tl.float32)
+            if HAS_SCALE
+            else tl.zeros((BLOCK_D,), dtype=tl.float32)
+        )
+    else:
+        sw0 = tl.load(static_w_ptr + c, mask=d_in, other=0.0).to(tl.float32)
+        sw1 = tl.load(static_w_ptr + hidden + c, mask=d_in, other=0.0).to(tl.float32)
+        sw2 = tl.load(static_w_ptr + 2 * hidden + c, mask=d_in, other=0.0).to(tl.float32)
+        sw3 = tl.load(static_w_ptr + 3 * hidden + c, mask=d_in, other=0.0).to(tl.float32)
+        s = (
+            tl.load(scale_ptr + h * head_dim + d, mask=d_in, other=0.0).to(tl.float32)
+            if HAS_SCALE
+            else tl.zeros((BLOCK_D,), dtype=tl.float32)
+        )
+
+    xm3 = tl.zeros((BLOCK_D,), dtype=tl.float32)
+    xm2 = tl.zeros((BLOCK_D,), dtype=tl.float32)
+    xm1 = tl.zeros((BLOCK_D,), dtype=tl.float32)
+    if t0 >= 3:
+        h3 = t0 - 3
+        xm3 = (
+            tl.load(x_ptr + x_base + h3 * hidden + c).to(tl.float32)
+            if EVEN_D
+            else tl.load(x_ptr + x_base + h3 * hidden + c, mask=d_in, other=0.0).to(tl.float32)
+        )
+        if HAS_MASK:
+            xm3 = tl.where(tl.load(mask_ptr + b * seq_len + h3).to(tl.float32) != 0.0, xm3, 0.0)
+    if t0 >= 2:
+        h2 = t0 - 2
+        xm2 = (
+            tl.load(x_ptr + x_base + h2 * hidden + c).to(tl.float32)
+            if EVEN_D
+            else tl.load(x_ptr + x_base + h2 * hidden + c, mask=d_in, other=0.0).to(tl.float32)
+        )
+        if HAS_MASK:
+            xm2 = tl.where(tl.load(mask_ptr + b * seq_len + h2).to(tl.float32) != 0.0, xm2, 0.0)
+    if t0 >= 1:
+        h1 = t0 - 1
+        xm1 = (
+            tl.load(x_ptr + x_base + h1 * hidden + c).to(tl.float32)
+            if EVEN_D
+            else tl.load(x_ptr + x_base + h1 * hidden + c, mask=d_in, other=0.0).to(tl.float32)
+        )
+        if HAS_MASK:
+            xm1 = tl.where(tl.load(mask_ptr + b * seq_len + h1).to(tl.float32) != 0.0, xm1, 0.0)
+
+    t_cur = t0
+    while t_cur < t_end:
+        x_cur = (
+            tl.load(x_ptr + x_base + t_cur * hidden + c).to(tl.float32)
+            if EVEN_D
+            else tl.load(x_ptr + x_base + t_cur * hidden + c, mask=d_in, other=0.0).to(tl.float32)
+        )
+        if HAS_MASK:
+            m_cur = tl.load(mask_ptr + b * seq_len + t_cur).to(tl.float32)
+            xm0 = tl.where(m_cur != 0.0, x_cur, 0.0)
+        else:
+            xm0 = x_cur
+        dyn_base = (b * seq_len + t_cur) * dyn_tok_stride + h * 4
+        dw0 = tl.load(dyn_w_ptr + dyn_base + 0).to(tl.float32)
+        dw1 = tl.load(dyn_w_ptr + dyn_base + 1).to(tl.float32)
+        dw2 = tl.load(dyn_w_ptr + dyn_base + 2).to(tl.float32)
+        dw3 = tl.load(dyn_w_ptr + dyn_base + 3).to(tl.float32)
+        acc = x_cur
+        if HAS_POS:
+            pos_cur = tl.load(pos_ptr + b * pos_batch_stride + t_cur).to(tl.int64)
+            if pos_cur >= 0:
+                acc += xm0 * (sw0 + dw0)
+            if (t_cur >= 1) & (pos_cur >= 1):
+                acc += xm1 * (sw1 + dw1)
+            if (t_cur >= 2) & (pos_cur >= 2):
+                acc += xm2 * (sw2 + dw2)
+            if (t_cur >= 3) & (pos_cur >= 3):
+                acc += xm3 * (sw3 + dw3)
+        else:
+            acc += xm0 * (sw0 + dw0)
+            if t_cur >= 1:
+                acc += xm1 * (sw1 + dw1)
+            if t_cur >= 2:
+                acc += xm2 * (sw2 + dw2)
+            if t_cur >= 3:
+                acc += xm3 * (sw3 + dw3)
+
+        # Round conv output to the activation dtype in registers to match unfused sconv -> norm parity.
+        conv_out = (acc * inv_scale).to(out_ptr.dtype.element_ty).to(tl.float32)
+        u = conv_out * s if HAS_SCALE else conv_out
+        if not EVEN_D:
+            u = tl.where(d_in, u, 0.0)
+        norm = tl.sqrt(tl.sum(u * u, axis=0))
+        if SAVE_NORM:
+            tl.store(norm_ptr + n_base + t_cur, norm, eviction_policy="evict_first")
+        clip = tl.minimum(threshold / (norm + _L2_CLIP_EPS), 1.0)
+        y = (u * clip).to(out_ptr.dtype.element_ty)
+        if EVEN_D:
+            tl.store(out_ptr + out_base + t_cur * head_dim + d, y, eviction_policy="evict_first")
+        else:
+            tl.store(out_ptr + out_base + t_cur * head_dim + d, y, mask=d_in, eviction_policy="evict_first")
+        xm3 = xm2
+        xm2 = xm1
+        xm1 = xm0
+        t_cur += 1
+
+
+@triton.jit(do_not_specialize=["batch", "seq_len", "num_heads", "pos_batch_stride", "dyn_tok_stride"])
+def _dynamic_conv_l2_clip_bwd_k4_kernel(
+    x_ptr,
+    static_w_ptr,
+    dyn_w_ptr,
+    out_ptr,
+    norm_ptr,
+    scale_ptr,
+    dy_ptr,
+    mask_ptr,
+    pos_ptr,
+    dx_ptr,
+    ddyn_w_ptr,
+    batch,
+    seq_len,
+    num_heads,
+    head_dim,
+    pos_batch_stride,
+    dyn_tok_stride,
+    inv_scale,
+    threshold,
+    HAS_SCALE: tl.constexpr,
+    HAS_MASK: tl.constexpr,
+    HAS_POS: tl.constexpr,
+    COMPUTE_DX: tl.constexpr,
+    COMPUTE_DDYN: tl.constexpr,
+    EVEN_D: tl.constexpr,
+    BLOCK_T: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+):
+    """Reverse 1D shift-register ``K == 4`` L2Clip-from-out + dynamic conv backward: computes L2Clip backward once per
+    token (instead of 4x) and streams each ``dy/y/norm/x`` row once."""
+    h = tl.program_id(0).to(tl.int64)
+    t0 = tl.program_id(1).to(tl.int64) * BLOCK_T
+    b = tl.program_id(2).to(tl.int64)
+    d = tl.arange(0, BLOCK_D)
+    d_in = d < head_dim
+    t_end = tl.minimum(t0 + BLOCK_T, seq_len)
+
+    hidden = num_heads * head_dim
+    c = h * head_dim + d
+    x_base = b * seq_len * hidden
+    y_base = (b * num_heads + h) * seq_len * head_dim
+    n_base = h * (batch * seq_len) + b * seq_len
+
+    if HAS_SCALE:
+        s = (
+            tl.load(scale_ptr + h * head_dim + d).to(tl.float32)
+            if EVEN_D
+            else tl.load(scale_ptr + h * head_dim + d, mask=d_in, other=0.0).to(tl.float32)
+        )
+    else:
+        s = tl.zeros((BLOCK_D,), dtype=tl.float32)
+
+    sw0 = tl.zeros((BLOCK_D,), dtype=tl.float32)
+    sw1 = tl.zeros((BLOCK_D,), dtype=tl.float32)
+    sw2 = tl.zeros((BLOCK_D,), dtype=tl.float32)
+    sw3 = tl.zeros((BLOCK_D,), dtype=tl.float32)
+    g_p1 = tl.zeros((BLOCK_D,), dtype=tl.float32)
+    g_p2 = tl.zeros((BLOCK_D,), dtype=tl.float32)
+    g_p3 = tl.zeros((BLOCK_D,), dtype=tl.float32)
+    p_p1 = tl.full([], 0, tl.int64)
+    p_p2 = tl.full([], 0, tl.int64)
+    p_p3 = tl.full([], 0, tl.int64)
+    dw_p1_1 = tl.full([], 0.0, tl.float32)
+    dw_p1_2 = tl.full([], 0.0, tl.float32)
+    dw_p1_3 = tl.full([], 0.0, tl.float32)
+    dw_p2_2 = tl.full([], 0.0, tl.float32)
+    dw_p2_3 = tl.full([], 0.0, tl.float32)
+    dw_p3_3 = tl.full([], 0.0, tl.float32)
+
+    if COMPUTE_DX:
+        if EVEN_D:
+            sw0 = tl.load(static_w_ptr + c).to(tl.float32)
+            sw1 = tl.load(static_w_ptr + hidden + c).to(tl.float32)
+            sw2 = tl.load(static_w_ptr + 2 * hidden + c).to(tl.float32)
+            sw3 = tl.load(static_w_ptr + 3 * hidden + c).to(tl.float32)
+        else:
+            sw0 = tl.load(static_w_ptr + c, mask=d_in, other=0.0).to(tl.float32)
+            sw1 = tl.load(static_w_ptr + hidden + c, mask=d_in, other=0.0).to(tl.float32)
+            sw2 = tl.load(static_w_ptr + 2 * hidden + c, mask=d_in, other=0.0).to(tl.float32)
+            sw3 = tl.load(static_w_ptr + 3 * hidden + c, mask=d_in, other=0.0).to(tl.float32)
+        if t_end < seq_len:
+            dy_h = (
+                tl.load(dy_ptr + y_base + t_end * head_dim + d).to(tl.float32)
+                if EVEN_D
+                else tl.load(dy_ptr + y_base + t_end * head_dim + d, mask=d_in, other=0.0).to(tl.float32)
+            )
+            y_h = (
+                tl.load(out_ptr + y_base + t_end * head_dim + d).to(tl.float32)
+                if EVEN_D
+                else tl.load(out_ptr + y_base + t_end * head_dim + d, mask=d_in, other=0.0).to(tl.float32)
+            )
+            n_h = tl.load(norm_ptr + n_base + t_end)
+            g_p1 = _l2_clip_bwd_from_out_1d(dy_h, y_h, n_h, s, threshold, HAS_SCALE) * inv_scale
+            if HAS_POS:
+                p_p1 = tl.load(pos_ptr + b * pos_batch_stride + t_end).to(tl.int64)
+            db1 = (b * seq_len + t_end) * dyn_tok_stride + h * 4
+            dw_p1_1 = tl.load(dyn_w_ptr + db1 + 1).to(tl.float32)
+            dw_p1_2 = tl.load(dyn_w_ptr + db1 + 2).to(tl.float32)
+            dw_p1_3 = tl.load(dyn_w_ptr + db1 + 3).to(tl.float32)
+        if t_end + 1 < seq_len:
+            h2 = t_end + 1
+            dy_h = (
+                tl.load(dy_ptr + y_base + h2 * head_dim + d).to(tl.float32)
+                if EVEN_D
+                else tl.load(dy_ptr + y_base + h2 * head_dim + d, mask=d_in, other=0.0).to(tl.float32)
+            )
+            y_h = (
+                tl.load(out_ptr + y_base + h2 * head_dim + d).to(tl.float32)
+                if EVEN_D
+                else tl.load(out_ptr + y_base + h2 * head_dim + d, mask=d_in, other=0.0).to(tl.float32)
+            )
+            n_h = tl.load(norm_ptr + n_base + h2)
+            g_p2 = _l2_clip_bwd_from_out_1d(dy_h, y_h, n_h, s, threshold, HAS_SCALE) * inv_scale
+            if HAS_POS:
+                p_p2 = tl.load(pos_ptr + b * pos_batch_stride + h2).to(tl.int64)
+            db2 = (b * seq_len + h2) * dyn_tok_stride + h * 4
+            dw_p2_2 = tl.load(dyn_w_ptr + db2 + 2).to(tl.float32)
+            dw_p2_3 = tl.load(dyn_w_ptr + db2 + 3).to(tl.float32)
+        if t_end + 2 < seq_len:
+            h3 = t_end + 2
+            dy_h = (
+                tl.load(dy_ptr + y_base + h3 * head_dim + d).to(tl.float32)
+                if EVEN_D
+                else tl.load(dy_ptr + y_base + h3 * head_dim + d, mask=d_in, other=0.0).to(tl.float32)
+            )
+            y_h = (
+                tl.load(out_ptr + y_base + h3 * head_dim + d).to(tl.float32)
+                if EVEN_D
+                else tl.load(out_ptr + y_base + h3 * head_dim + d, mask=d_in, other=0.0).to(tl.float32)
+            )
+            n_h = tl.load(norm_ptr + n_base + h3)
+            g_p3 = _l2_clip_bwd_from_out_1d(dy_h, y_h, n_h, s, threshold, HAS_SCALE) * inv_scale
+            if HAS_POS:
+                p_p3 = tl.load(pos_ptr + b * pos_batch_stride + h3).to(tl.int64)
+            db3 = (b * seq_len + h3) * dyn_tok_stride + h * 4
+            dw_p3_3 = tl.load(dyn_w_ptr + db3 + 3).to(tl.float32)
+
+    xm0 = tl.zeros((BLOCK_D,), dtype=tl.float32)
+    xm1 = tl.zeros((BLOCK_D,), dtype=tl.float32)
+    xm2 = tl.zeros((BLOCK_D,), dtype=tl.float32)
+    if COMPUTE_DDYN:
+        if t_end >= 1:
+            r0 = t_end - 1
+            xm0 = (
+                tl.load(x_ptr + x_base + r0 * hidden + c).to(tl.float32)
+                if EVEN_D
+                else tl.load(x_ptr + x_base + r0 * hidden + c, mask=d_in, other=0.0).to(tl.float32)
+            )
+            if HAS_MASK:
+                xm0 = tl.where(tl.load(mask_ptr + b * seq_len + r0).to(tl.float32) != 0.0, xm0, 0.0)
+        if t_end >= 2:
+            r1 = t_end - 2
+            xm1 = (
+                tl.load(x_ptr + x_base + r1 * hidden + c).to(tl.float32)
+                if EVEN_D
+                else tl.load(x_ptr + x_base + r1 * hidden + c, mask=d_in, other=0.0).to(tl.float32)
+            )
+            if HAS_MASK:
+                xm1 = tl.where(tl.load(mask_ptr + b * seq_len + r1).to(tl.float32) != 0.0, xm1, 0.0)
+        if t_end >= 3:
+            r2 = t_end - 3
+            xm2 = (
+                tl.load(x_ptr + x_base + r2 * hidden + c).to(tl.float32)
+                if EVEN_D
+                else tl.load(x_ptr + x_base + r2 * hidden + c, mask=d_in, other=0.0).to(tl.float32)
+            )
+            if HAS_MASK:
+                xm2 = tl.where(tl.load(mask_ptr + b * seq_len + r2).to(tl.float32) != 0.0, xm2, 0.0)
+
+    t_cur = t_end - 1
+    while t_cur >= t0:
+        y_off = y_base + t_cur * head_dim + d
+        dy_c = (
+            tl.load(dy_ptr + y_off, eviction_policy="evict_first").to(tl.float32)
+            if EVEN_D
+            else tl.load(dy_ptr + y_off, mask=d_in, other=0.0, eviction_policy="evict_first").to(tl.float32)
+        )
+        y_c = (
+            tl.load(out_ptr + y_off, eviction_policy="evict_first").to(tl.float32)
+            if EVEN_D
+            else tl.load(out_ptr + y_off, mask=d_in, other=0.0, eviction_policy="evict_first").to(tl.float32)
+        )
+        n_c = tl.load(norm_ptr + n_base + t_cur, eviction_policy="evict_first")
+        g_cur = _l2_clip_bwd_from_out_1d(dy_c, y_c, n_c, s, threshold, HAS_SCALE) * inv_scale
+        if not EVEN_D:
+            g_cur = tl.where(d_in, g_cur, 0.0)
+        p_cur = tl.load(pos_ptr + b * pos_batch_stride + t_cur).to(tl.int64) if HAS_POS else t_cur
+
+        if COMPUTE_DDYN:
+            xm3 = tl.zeros((BLOCK_D,), dtype=tl.float32)
+            if t_cur >= 3:
+                r3 = t_cur - 3
+                xm3 = (
+                    tl.load(x_ptr + x_base + r3 * hidden + c).to(tl.float32)
+                    if EVEN_D
+                    else tl.load(x_ptr + x_base + r3 * hidden + c, mask=d_in, other=0.0).to(tl.float32)
+                )
+                if HAS_MASK:
+                    xm3 = tl.where(tl.load(mask_ptr + b * seq_len + r3).to(tl.float32) != 0.0, xm3, 0.0)
+            bt = b * seq_len + t_cur
+            dyn_out_base = (bt * num_heads + h) * 4
+            if HAS_POS:
+                dd0 = tl.where(p_cur >= 0, tl.sum(g_cur * xm0, axis=0), 0.0)
+                dd1 = tl.where((t_cur >= 1) & (p_cur >= 1), tl.sum(g_cur * xm1, axis=0), 0.0)
+                dd2 = tl.where((t_cur >= 2) & (p_cur >= 2), tl.sum(g_cur * xm2, axis=0), 0.0)
+                dd3 = tl.where((t_cur >= 3) & (p_cur >= 3), tl.sum(g_cur * xm3, axis=0), 0.0)
+            else:
+                dd0 = tl.sum(g_cur * xm0, axis=0)
+                dd1 = tl.where(t_cur >= 1, tl.sum(g_cur * xm1, axis=0), 0.0)
+                dd2 = tl.where(t_cur >= 2, tl.sum(g_cur * xm2, axis=0), 0.0)
+                dd3 = tl.where(t_cur >= 3, tl.sum(g_cur * xm3, axis=0), 0.0)
+            tl.store(ddyn_w_ptr + dyn_out_base + 0, dd0.to(ddyn_w_ptr.dtype.element_ty), eviction_policy="evict_first")
+            tl.store(ddyn_w_ptr + dyn_out_base + 1, dd1.to(ddyn_w_ptr.dtype.element_ty), eviction_policy="evict_first")
+            tl.store(ddyn_w_ptr + dyn_out_base + 2, dd2.to(ddyn_w_ptr.dtype.element_ty), eviction_policy="evict_first")
+            tl.store(ddyn_w_ptr + dyn_out_base + 3, dd3.to(ddyn_w_ptr.dtype.element_ty), eviction_policy="evict_first")
+            xm0 = xm1
+            xm1 = xm2
+            xm2 = xm3
+
+        if COMPUTE_DX:
+            db_cur = (b * seq_len + t_cur) * dyn_tok_stride + h * 4
+            dw_c0 = tl.load(dyn_w_ptr + db_cur + 0).to(tl.float32)
+            dw_c1 = tl.load(dyn_w_ptr + db_cur + 1).to(tl.float32)
+            dw_c2 = tl.load(dyn_w_ptr + db_cur + 2).to(tl.float32)
+            dw_c3 = tl.load(dyn_w_ptr + db_cur + 3).to(tl.float32)
+            conv_dx = tl.zeros((BLOCK_D,), dtype=tl.float32)
+            if HAS_POS:
+                if p_cur >= 0:
+                    conv_dx += g_cur * (sw0 + dw_c0)
+                if (t_cur + 1 < seq_len) & (p_p1 >= 1):
+                    conv_dx += g_p1 * (sw1 + dw_p1_1)
+                if (t_cur + 2 < seq_len) & (p_p2 >= 2):
+                    conv_dx += g_p2 * (sw2 + dw_p2_2)
+                if (t_cur + 3 < seq_len) & (p_p3 >= 3):
+                    conv_dx += g_p3 * (sw3 + dw_p3_3)
+            else:
+                conv_dx += g_cur * (sw0 + dw_c0)
+                if t_cur + 1 < seq_len:
+                    conv_dx += g_p1 * (sw1 + dw_p1_1)
+                if t_cur + 2 < seq_len:
+                    conv_dx += g_p2 * (sw2 + dw_p2_2)
+                if t_cur + 3 < seq_len:
+                    conv_dx += g_p3 * (sw3 + dw_p3_3)
+            if HAS_MASK:
+                conv_dx = tl.where(tl.load(mask_ptr + b * seq_len + t_cur).to(tl.float32) != 0.0, conv_dx, 0.0)
+            dx_val = (g_cur + conv_dx).to(dx_ptr.dtype.element_ty)
+            if EVEN_D:
+                tl.store(dx_ptr + x_base + t_cur * hidden + c, dx_val, eviction_policy="evict_first")
+            else:
+                tl.store(dx_ptr + x_base + t_cur * hidden + c, dx_val, mask=d_in, eviction_policy="evict_first")
+            g_p3 = g_p2
+            p_p3 = p_p2
+            dw_p3_3 = dw_p2_3
+            g_p2 = g_p1
+            p_p2 = p_p1
+            dw_p2_2 = dw_p1_2
+            dw_p2_3 = dw_p1_3
+            g_p1 = g_cur
+            p_p1 = p_cur
+            dw_p1_1 = dw_c1
+            dw_p1_2 = dw_c2
+            dw_p1_3 = dw_c3
+
+        t_cur -= 1
 
 
 @triton.jit(do_not_specialize=["batch", "seq_len", "pos_batch_stride", "num_t_blocks"])
@@ -1177,33 +1921,62 @@ class _FusedDynamicShortConvL2Clip(torch.autograd.Function):
         )
         block_d = triton.next_power_of_2(head_dim)
         if batch > 0 and seq_len > 0 and num_heads > 0 and head_dim > 0:
-            grid = (num_heads, triton.cdiv(seq_len, _DYNAMIC_BLOCK_T), batch)
-            _dynamic_conv_l2_clip_fwd_kernel[grid](
-                x_c,
-                sw_c,
-                dw_c,
-                s_c if s_c is not None else x_c,
-                m_c if m_c is not None else x_c,
-                p_c if p_c is not None else x_c,
-                out,
-                norm_buf,
-                batch,
-                seq_len,
-                num_heads,
-                head_dim,
-                pos_batch_stride,
-                dyn_tok_stride,
-                inv_scale,
-                float(threshold),
-                HAS_SCALE=s_c is not None,
-                HAS_MASK=m_c is not None,
-                HAS_POS=p_c is not None,
-                SAVE_NORM=save_norm,
-                EVEN_D=head_dim == block_d,
-                KERNEL_SIZE=kernel_size,
-                BLOCK_T=_DYNAMIC_BLOCK_T,
-                BLOCK_D=block_d,
-            )
+            if kernel_size == 4:
+                grid = (num_heads, triton.cdiv(seq_len, _DYNAMIC_K4_BLOCK_T), batch)
+                _dynamic_conv_l2_clip_fwd_k4_kernel[grid](
+                    x_c,
+                    sw_c,
+                    dw_c,
+                    s_c if s_c is not None else x_c,
+                    m_c if m_c is not None else x_c,
+                    p_c if p_c is not None else x_c,
+                    out,
+                    norm_buf,
+                    batch,
+                    seq_len,
+                    num_heads,
+                    head_dim,
+                    pos_batch_stride,
+                    dyn_tok_stride,
+                    inv_scale,
+                    float(threshold),
+                    HAS_SCALE=s_c is not None,
+                    HAS_MASK=m_c is not None,
+                    HAS_POS=p_c is not None,
+                    SAVE_NORM=save_norm,
+                    EVEN_D=head_dim == block_d,
+                    BLOCK_T=_DYNAMIC_K4_BLOCK_T,
+                    BLOCK_D=block_d,
+                    num_warps=_DYNAMIC_K4_NUM_WARPS,
+                )
+            else:
+                grid = (num_heads, triton.cdiv(seq_len, _DYNAMIC_BLOCK_T), batch)
+                _dynamic_conv_l2_clip_fwd_kernel[grid](
+                    x_c,
+                    sw_c,
+                    dw_c,
+                    s_c if s_c is not None else x_c,
+                    m_c if m_c is not None else x_c,
+                    p_c if p_c is not None else x_c,
+                    out,
+                    norm_buf,
+                    batch,
+                    seq_len,
+                    num_heads,
+                    head_dim,
+                    pos_batch_stride,
+                    dyn_tok_stride,
+                    inv_scale,
+                    float(threshold),
+                    HAS_SCALE=s_c is not None,
+                    HAS_MASK=m_c is not None,
+                    HAS_POS=p_c is not None,
+                    SAVE_NORM=save_norm,
+                    EVEN_D=head_dim == block_d,
+                    KERNEL_SIZE=kernel_size,
+                    BLOCK_T=_DYNAMIC_BLOCK_T,
+                    BLOCK_D=block_d,
+                )
 
         ctx.save_for_backward(
             x_c if need_ddyn else None,
@@ -1265,37 +2038,70 @@ class _FusedDynamicShortConvL2Clip(torch.autograd.Function):
         )
         if batch > 0 and seq_len > 0 and num_heads > 0 and head_dim > 0:
             block_d = triton.next_power_of_2(head_dim)
-            grid = (num_heads, triton.cdiv(seq_len, _DYNAMIC_BLOCK_T), batch)
-            _dynamic_conv_l2_clip_bwd_kernel[grid](
-                x_c if x_c is not None else dy_c,
-                sw_c if sw_c is not None else dy_c,
-                dw_c if dw_c is not None else dy_c,
-                out_y,
-                norm_buf,
-                s_c if s_c is not None else dy_c,
-                dy_c,
-                m_c if m_c is not None else dy_c,
-                p_c if p_c is not None else dy_c,
-                grad_x if grad_x is not None else dy_c,
-                grad_dyn if grad_dyn is not None else dy_c,
-                batch,
-                seq_len,
-                num_heads,
-                head_dim,
-                pos_batch_stride,
-                dyn_tok_stride,
-                inv_scale,
-                threshold,
-                HAS_SCALE=s_c is not None,
-                HAS_MASK=m_c is not None,
-                HAS_POS=p_c is not None,
-                COMPUTE_DX=need_dx,
-                COMPUTE_DDYN=need_ddyn,
-                EVEN_D=head_dim == block_d,
-                KERNEL_SIZE=kernel_size,
-                BLOCK_T=_DYNAMIC_BLOCK_T,
-                BLOCK_D=block_d,
-            )
+            if kernel_size == 4:
+                grid = (num_heads, triton.cdiv(seq_len, _DYNAMIC_K4_BLOCK_T), batch)
+                _dynamic_conv_l2_clip_bwd_k4_kernel[grid](
+                    x_c if x_c is not None else dy_c,
+                    sw_c if sw_c is not None else dy_c,
+                    dw_c if dw_c is not None else dy_c,
+                    out_y,
+                    norm_buf,
+                    s_c if s_c is not None else dy_c,
+                    dy_c,
+                    m_c if m_c is not None else dy_c,
+                    p_c if p_c is not None else dy_c,
+                    grad_x if grad_x is not None else dy_c,
+                    grad_dyn if grad_dyn is not None else dy_c,
+                    batch,
+                    seq_len,
+                    num_heads,
+                    head_dim,
+                    pos_batch_stride,
+                    dyn_tok_stride,
+                    inv_scale,
+                    threshold,
+                    HAS_SCALE=s_c is not None,
+                    HAS_MASK=m_c is not None,
+                    HAS_POS=p_c is not None,
+                    COMPUTE_DX=need_dx,
+                    COMPUTE_DDYN=need_ddyn,
+                    EVEN_D=head_dim == block_d,
+                    BLOCK_T=_DYNAMIC_K4_BLOCK_T,
+                    BLOCK_D=block_d,
+                    num_warps=_DYNAMIC_K4_NUM_WARPS,
+                )
+            else:
+                grid = (num_heads, triton.cdiv(seq_len, _DYNAMIC_BLOCK_T), batch)
+                _dynamic_conv_l2_clip_bwd_kernel[grid](
+                    x_c if x_c is not None else dy_c,
+                    sw_c if sw_c is not None else dy_c,
+                    dw_c if dw_c is not None else dy_c,
+                    out_y,
+                    norm_buf,
+                    s_c if s_c is not None else dy_c,
+                    dy_c,
+                    m_c if m_c is not None else dy_c,
+                    p_c if p_c is not None else dy_c,
+                    grad_x if grad_x is not None else dy_c,
+                    grad_dyn if grad_dyn is not None else dy_c,
+                    batch,
+                    seq_len,
+                    num_heads,
+                    head_dim,
+                    pos_batch_stride,
+                    dyn_tok_stride,
+                    inv_scale,
+                    threshold,
+                    HAS_SCALE=s_c is not None,
+                    HAS_MASK=m_c is not None,
+                    HAS_POS=p_c is not None,
+                    COMPUTE_DX=need_dx,
+                    COMPUTE_DDYN=need_ddyn,
+                    EVEN_D=head_dim == block_d,
+                    KERNEL_SIZE=kernel_size,
+                    BLOCK_T=_DYNAMIC_BLOCK_T,
+                    BLOCK_D=block_d,
+                )
         return (
             grad_x,
             None,

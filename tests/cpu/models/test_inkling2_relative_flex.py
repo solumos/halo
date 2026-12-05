@@ -15,6 +15,7 @@ from torch.nn.attention import flex_attention as flex_attention_module
 from torch.nn.attention.flex_attention import create_block_mask, create_mask, flex_attention
 
 from halo.kernels.inkling2_attention import (
+    _resolve_factorized_chunks,
     resolve_kv_q_end,
     should_factorize_relative_bias,
     supports_factorized_inkling2_attention,
@@ -586,6 +587,15 @@ def test_lockstep_frozen_fsdp_linear_guard_accepts_unsharded_and_rejects_unsafe(
     assert not inkling2_family._is_plain_or_lockstep_frozen_linear(fsdp_lin)
     fsdp_lin._fake_state = _make_state(unsharded=True, trainable=True)
     assert not inkling2_family._is_plain_or_lockstep_frozen_linear(fsdp_lin)
+
+
+def test_factorized_chunks_prefer_contiguous_batch_slices():
+    """For ``B > 1`` when all KV heads of a single batch row fit in the 512 MiB budget (e.g. ``4096x2``), chunk along
+    batch rather than splitting KV heads so ``relative_states[b0:b1]`` stays contiguous with zero copies."""
+    assert _resolve_factorized_chunks(2, 8, 6, 4096, 1024, 2) == (1, 8)
+    assert _resolve_factorized_chunks(4, 8, 6, 2048, 1024, 2) == (2, 8)
+    assert _resolve_factorized_chunks(1, 8, 6, 8192, 1024, 2) == (1, 4)
+    assert _resolve_factorized_chunks(2, 8, 6, 8192, 1024, 2) == (1, 4)
 
 
 if __name__ == "__main__":

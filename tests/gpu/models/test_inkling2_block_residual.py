@@ -362,6 +362,59 @@ def check_short_conv_parity() -> None:
         )
         torch.testing.assert_close(yf_ng, yr_ng, rtol=1e-4, atol=1e-4)
 
+    # Edge-case parity for K==4 1D shift-register kernels: EVEN_C=False, EVEN_D=False, tiny seq_len (1..4),
+    # masked tokens directly on a BLOCK_T=32 halo boundary (t=31, 32), and position_ids=None.
+    for edge_len in (1, 2, 3, 4, 37):
+        xe = torch.randn(2, edge_len, 300, device=DEV, dtype=torch.float32, generator=gen)
+        we = torch.randn(300, 4, device=DEV, dtype=torch.float32, generator=gen)
+        be = torch.randn(300, device=DEV, dtype=torch.float32, generator=gen)
+        re = torch.randn(2, edge_len, 300, device=DEV, dtype=torch.float32, generator=gen)
+        dye = torch.randn(2, edge_len, 300, device=DEV, dtype=torch.float32, generator=gen)
+        me = torch.ones(2, edge_len, device=DEV, dtype=torch.bool)
+        if edge_len > 32:
+            me[0, 31] = False
+            me[1, 32] = False
+        elif edge_len > 1:
+            me[0, 0] = False
+        xr_e, wr_e, br_e, rr_e = (t.clone().requires_grad_(True) for t in (xe, we, be, re))
+        ctx_e = xr_e * me.unsqueeze(-1).float()
+        conv_e = F.conv1d(ctx_e.transpose(1, 2), wr_e.unsqueeze(1), br_e, padding=3, groups=300)[:, :, :edge_len]
+        yr_e = rr_e + (conv_e.transpose(1, 2) + xr_e) / math.sqrt(5)
+        yr_e.backward(dye)
+        xf_e, wf_e, bf_e, rf_e = (t.clone().requires_grad_(True) for t in (xe, we, be, re))
+        yf_e = fused_static_short_conv(xf_e, wf_e, bf_e, me, None, add_residual=rf_e, out_dtype=torch.float32)
+        yf_e.backward(dye)
+        torch.testing.assert_close(yf_e, yr_e, rtol=1e-4, atol=1e-4)
+        for g_f, g_r in (
+            (xf_e.grad, xr_e.grad),
+            (wf_e.grad, wr_e.grad),
+            (bf_e.grad, br_e.grad),
+            (rf_e.grad, rr_e.grad),
+        ):
+            torch.testing.assert_close(g_f, g_r, rtol=1e-4, atol=1e-4)
+
+        # EVEN_D=False (head_dim=48) dynamic short conv + L2Clip with halo-boundary mask and tiny seq_len.
+        eh, ed = 4, 48
+        xde = torch.randn(2, edge_len, eh * ed, device=DEV, dtype=torch.float32, generator=gen)
+        swe = torch.randn(4, eh * ed, device=DEV, dtype=torch.float32, generator=gen)
+        dwe = torch.randn(2, edge_len, eh * 4, device=DEV, dtype=torch.float32, generator=gen)
+        sce = torch.randn(eh, ed, device=DEV, dtype=torch.float32, generator=gen)
+        dyde = torch.randn(2, eh, edge_len, ed, device=DEV, dtype=torch.float32, generator=gen)
+        xr_d, dw_r_d = xde.clone().requires_grad_(True), dwe.clone().requires_grad_(True)
+        yr_d = fused_l2_clip(
+            fused_dynamic_short_conv(xr_d, swe, dw_r_d, me, None, eh).view(2, edge_len, eh, ed),
+            1.5,
+            sce,
+            transpose_out=True,
+        )
+        yr_d.backward(dyde)
+        xf_d, dw_f_d = xde.clone().requires_grad_(True), dwe.clone().requires_grad_(True)
+        yf_d = fused_dynamic_short_conv_l2_clip(xf_d, swe, dw_f_d, sce, 1.5, me, None, eh)
+        yf_d.backward(dyde)
+        torch.testing.assert_close(yf_d, yr_d, rtol=1e-4, atol=1e-4)
+        torch.testing.assert_close(xf_d.grad, xr_d.grad, rtol=1e-4, atol=1e-4)
+        torch.testing.assert_close(dw_f_d.grad, dw_r_d.grad, rtol=1e-4, atol=1e-4)
+
     # Fail-loud guards on trainable static_weight/scale and non-positive threshold.
     for bad_args in (
         (xk0, sw0.clone().requires_grad_(True), dw0, scale0, 1.5),
