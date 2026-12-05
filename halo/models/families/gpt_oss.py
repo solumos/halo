@@ -38,6 +38,11 @@ _INERT_DIRECT_FLASH_KWARGS = frozenset(
         "output_hidden_states",
         "output_router_logits",
         "return_dict",
+        "shift_labels",
+        "num_items_in_batch",
+        "return_token_accuracy",
+        "ignore_index",
+        "logits_to_keep",
     }
 )
 _SINGLE_DOC_VARLEN_KWARGS = frozenset({"cu_seq_lens_q", "cu_seq_lens_k", "max_length_q", "max_length_k"})
