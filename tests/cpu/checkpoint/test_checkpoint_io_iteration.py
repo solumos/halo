@@ -121,6 +121,24 @@ def test_a_predicate_matching_nothing_reads_nothing(tmp_path, monkeypatch):
 
     assert dict(iter_checkpoint_tensors(str(root), predicate=lambda key: False)) == {}
     assert [kind for kind, _ in events if kind == "read"] == []
+    assert [kind for kind, _ in events if kind == "open"] == [], "indexed walk skips shards with zero matches"
+
+
+def test_predicate_skips_opening_unmatched_shards_in_indexed_checkpoint(tmp_path, monkeypatch):
+    """Selective callers (vision reattach, MTP tail) skip safe_open on shards holding no accepted keys."""
+    root = _sharded_checkpoint(tmp_path)
+    events = _record_shard_io(monkeypatch)
+    offered: list[str] = []
+
+    def layer1_only(key: str) -> bool:
+        offered.append(key)
+        return ".layers.1." in key
+
+    read = dict(iter_checkpoint_tensors(str(root), predicate=layer1_only))
+
+    assert len(offered) == 4
+    assert sorted(read) == ["model.layers.1.mlp.weight", "model.layers.1.self_attn.sinks"]
+    assert [name for kind, name in events if kind == "open"] == [_SHARD_B]
 
 
 def test_each_shard_is_opened_only_while_the_walk_is_on_it(tmp_path, monkeypatch):

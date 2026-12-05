@@ -330,29 +330,113 @@ def _stage_splits(ds: DatasetDict, adapter, args: argparse.Namespace, num_proc: 
     return staged
 
 
+def _classify_split_batch(
+    batch: dict[str, list],
+    *,
+    adapter,
+    min_rating: int | None,
+    max_rating: int | None,
+    filter_examples_only: bool,
+) -> dict[str, list[int]]:
+    """Batched drop-reason classifier returning only an int64 column (0=keep, 1=filter, 2=examples_only)."""
+    keys = tuple(batch.keys())
+    n_rows = len(batch[keys[0]]) if keys else 0
+    drop_reasons: list[int] = []
+    for idx in range(n_rows):
+        row = {k: batch[k][idx] for k in keys}
+        if not keep_row(row, adapter, min_rating, max_rating):
+            drop_reasons.append(1)
+        elif filter_examples_only and adapter.is_examples_only(row):
+            drop_reasons.append(2)
+        else:
+            drop_reasons.append(0)
+    return {"_halo_drop_reason": drop_reasons}
+
+
+def _format_rl_batch(batch: dict[str, list], *, adapter) -> dict[str, list]:
+    """Batched wrapper around :func:`to_rl_row` avoiding per-row datasets.map Python dispatch overhead."""
+    keys = tuple(batch.keys())
+    n_rows = len(batch[keys[0]]) if keys else 0
+    ids: list[str] = []
+    prompts: list[str] = []
+    answers: list[str] = []
+    ratings: list = []
+    tags: list = []
+    for idx in range(n_rows):
+        rl = to_rl_row({k: batch[k][idx] for k in keys}, adapter)
+        ids.append(rl["id"])
+        prompts.append(rl["prompt"])
+        answers.append(rl[DEFAULT_ANSWER_FIELD])
+        ratings.append(rl["rating"])
+        tags.append(rl["tags"])
+    return {
+        "id": ids,
+        "prompt": prompts,
+        DEFAULT_ANSWER_FIELD: answers,
+        "rating": ratings,
+        "tags": tags,
+    }
+
+
 def _prepare_split(split: str, split_ds: Dataset, adapter, args: argparse.Namespace, num_proc: int | None) -> Dataset:
     """One staged split filtered, formatted as RL rows and passed through the suite checks, each drop reported."""
-    keep_kwargs = {"adapter": adapter, "min_rating": args.min_rating, "max_rating": args.max_rating}
-    kept = split_ds.filter(keep_row, fn_kwargs=keep_kwargs, num_proc=num_proc, desc=f"filter[{split}]")
-    report_rejected_rows(len(split_ds), len(kept), f"filter[{split}]")
-    if adapter.examples_only is not None and not args.include_examples_only:
-        graded = kept.filter(
-            lambda row: not adapter.is_examples_only(row), num_proc=num_proc, desc=f"examples_only[{split}]"
+    filter_examples = adapter.examples_only is not None and not args.include_examples_only
+    n_input = len(split_ds)
+    if n_input == 0:
+        report_rejected_rows(0, 0, f"filter[{split}]")
+        if filter_examples:
+            logger.info(
+                "  %s: left out %d problems graded only on their statement's examples (--include_examples_only "
+                "keeps them)",
+                split,
+                0,
+            )
+        kept = split_ds
+    else:
+        classified = split_ds.map(
+            _classify_split_batch,
+            batched=True,
+            fn_kwargs={
+                "adapter": adapter,
+                "min_rating": args.min_rating,
+                "max_rating": args.max_rating,
+                "filter_examples_only": filter_examples,
+            },
+            num_proc=num_proc,
+            remove_columns=split_ds.column_names,
+            desc=f"filter[{split}]",
         )
-        logger.info(
-            "  %s: left out %d problems graded only on their statement's examples (--include_examples_only "
-            "keeps them)",
-            split,
-            len(kept) - len(graded),
+        reasons_np = classified.data.column("_halo_drop_reason").combine_chunks().to_numpy(zero_copy_only=False)
+        n_filter_drop = int(np.count_nonzero(reasons_np == 1))
+        report_rejected_rows(n_input, n_input - n_filter_drop, f"filter[{split}]")
+        if filter_examples:
+            n_examples_drop = int(np.count_nonzero(reasons_np == 2))
+            logger.info(
+                "  %s: left out %d problems graded only on their statement's examples (--include_examples_only "
+                "keeps them)",
+                split,
+                n_examples_drop,
+            )
+        keep_idx = np.flatnonzero(reasons_np == 0)
+        kept = split_ds if len(keep_idx) == n_input else split_ds.select(keep_idx, keep_in_memory=True)
+
+    if len(kept) == 0:
+        mapped = kept.map(
+            to_rl_row,
+            fn_kwargs={"adapter": adapter},
+            num_proc=None,
+            remove_columns=kept.column_names,
+            desc=f"format[{split}]",
         )
-        kept = graded
-    mapped = kept.map(
-        to_rl_row,
-        fn_kwargs={"adapter": adapter},
-        num_proc=num_proc,
-        remove_columns=kept.column_names,
-        desc=f"format[{split}]",
-    )
+    else:
+        mapped = kept.map(
+            _format_rl_batch,
+            batched=True,
+            fn_kwargs={"adapter": adapter},
+            num_proc=num_proc,
+            remove_columns=kept.column_names,
+            desc=f"format[{split}]",
+        )
     if args.verify_checkers:
         sound = mapped.filter(checker_is_sound, num_proc=num_proc, desc=f"verify[{split}]")
         report_rejected_rows(len(mapped), len(sound), f"verify[{split}]")
