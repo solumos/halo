@@ -2,17 +2,21 @@
 the placeholder token ids, shared by every VLM path so a runtime batch and an offline bake tokenize alike."""
 
 import base64
+import contextlib
 import dataclasses
 import io
 import json
+import threading
 import weakref
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from typing import Any, get_type_hints
 
+import numpy as np
+import torch
 from datasets import Dataset, Features, Sequence, Value
 from datasets import Image as ImageFeature
 from PIL import Image
-from transformers import PreTrainedTokenizerBase
+from transformers import BatchFeature, PreTrainedTokenizerBase
 
 from halo.data.chat_render import has_open_final_assistant_turn, render_chat_template, resolve_final_turn_closer
 from halo.data.conversation import (
@@ -49,6 +53,8 @@ MESSAGE_FIELDS_KEY = "fields_json"
 
 _safe_eos_suffix_cache: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
 _trailing_ws_cache: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+_image_processor_locks: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+_image_processor_locks_guard = threading.Lock()
 _HF_IMAGE_DECODER = ImageFeature(decode=True)
 
 
@@ -201,6 +207,187 @@ def apply_image_pixel_bounds(processor, min_pixels: int | None, max_pixels: int 
         shortest_edge=size.shortest_edge if min_pixels is None else min_pixels,
         longest_edge=size.longest_edge if max_pixels is None else max_pixels,
     )
+
+
+class _ImageProcessorProxy:
+    """Transparent callable proxy forwarding HF processor attribute lookups (e.g. ``merge_size``, ``patch_size``)."""
+
+    def __init__(self, target: Any, call_fn: Any) -> None:
+        self._target = target
+        self._call_fn = call_fn
+
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        return self._call_fn(*args, **kwargs)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._target, name)
+
+
+def _processor_lock(processor: Any) -> threading.Lock | None:
+    try:
+        with _image_processor_locks_guard:
+            lock = _image_processor_locks.get(processor)
+            if lock is None:
+                lock = threading.Lock()
+                _image_processor_locks[processor] = lock
+            return lock
+    except TypeError:
+        return None
+
+
+def _same_image_item(left: Any, right: Any) -> bool:
+    if left is right:
+        return True
+    if isinstance(left, list) and isinstance(right, list) and len(left) == len(right):
+        return all(x is y for x, y in zip(left, right, strict=True))
+    return False
+
+
+def _same_image_sequence(left: Any, right: Any) -> bool:
+    return (
+        isinstance(left, list)
+        and isinstance(right, list)
+        and len(left) == len(right)
+        and all(_same_image_item(a, b) for a, b in zip(left, right, strict=True))
+    )
+
+
+def _snapshot_image_sequence(imgs: list[Any]) -> list[Any]:
+    return [list(item) if isinstance(item, list) else item for item in imgs]
+
+
+def _safe_equal(left: Any, right: Any) -> bool:
+    try:
+        return bool(left == right)
+    except (TypeError, ValueError, RuntimeError):
+        return False
+
+
+def _clone_nested_list(val: list[Any]) -> list[Any]:
+    return [_clone_nested_list(item) if isinstance(item, list) else item for item in val]
+
+
+def _extract_images_call(args: tuple[Any, ...], kwargs: dict[str, Any]) -> tuple[Any, bool, dict[str, Any]] | None:
+    if args and "images" not in kwargs:
+        return args[0], True, kwargs
+    if not args and "images" in kwargs:
+        rest = {k: v for k, v in kwargs.items() if k != "images"}
+        return kwargs["images"], False, rest
+    return None
+
+
+def _double_image_features(result: Any) -> Any | None:
+    if not isinstance(result, Mapping) or not result:
+        return None
+    doubled: dict[str, Any] = {}
+    for key, val in result.items():
+        if isinstance(val, torch.Tensor):
+            if val.ndim < 1:
+                return None
+            doubled[key] = torch.cat((val, val), dim=0)
+        elif isinstance(val, np.ndarray):
+            if val.ndim < 1:
+                return None
+            doubled[key] = np.concatenate((val, val), axis=0)
+        elif isinstance(val, list):
+            doubled[key] = _clone_nested_list(val) + _clone_nested_list(val)
+        else:
+            return None
+    return BatchFeature(doubled) if isinstance(result, BatchFeature) else doubled
+
+
+def _clone_feature_container(snapshot: dict[str, Any], as_batch_feature: bool) -> Any:
+    copied = {k: (_clone_nested_list(v) if isinstance(v, list) else v) for k, v in snapshot.items()}
+    return BatchFeature(copied) if as_batch_feature else copied
+
+
+@contextlib.contextmanager
+def dedup_repeated_vlm_images(processor: Any) -> Iterator[None]:
+    """Run ``processor.image_processor`` once when called on ``images + images`` and double outputs along dim 0."""
+    proc_dict = getattr(processor, "__dict__", None)
+    lock = _processor_lock(processor) if isinstance(proc_dict, dict) else None
+    if lock is None or not isinstance(proc_dict, dict):
+        yield
+        return
+
+    with lock:
+        real_ip = proc_dict.get("image_processor")
+        if not callable(real_ip):
+            yield
+            return
+
+        def _dedup_ip(*args: Any, **kwargs: Any) -> Any:
+            parsed = _extract_images_call(args, kwargs)
+            if parsed is not None:
+                imgs, positional, rest = parsed
+                if isinstance(imgs, list) and len(imgs) >= 2 and len(imgs) % 2 == 0:
+                    half = len(imgs) // 2
+                    if all(_same_image_item(imgs[i], imgs[half + i]) for i in range(half)):
+                        half_imgs = imgs[:half]
+                        first = (
+                            real_ip(half_imgs, *args[1:], **rest) if positional else real_ip(images=half_imgs, **rest)
+                        )
+                        doubled = _double_image_features(first)
+                        if doubled is not None:
+                            return doubled
+            return real_ip(*args, **kwargs)
+
+        processor.image_processor = _ImageProcessorProxy(real_ip, _dedup_ip)
+        try:
+            yield
+        finally:
+            processor.image_processor = real_ip
+
+
+@contextlib.contextmanager
+def reuse_vlm_image_features(processor: Any) -> Iterator[None]:
+    """Replay the first ``processor.image_processor`` output on repeated calls with identical image objects."""
+    proc_dict = getattr(processor, "__dict__", None)
+    lock = _processor_lock(processor) if isinstance(proc_dict, dict) else None
+    if lock is None or not isinstance(proc_dict, dict):
+        yield
+        return
+
+    with lock:
+        real_ip = proc_dict.get("image_processor")
+        if not callable(real_ip):
+            yield
+            return
+
+        captured: tuple[list[Any], tuple[Any, ...], dict[str, Any], dict[str, Any], bool] | None = None
+
+        def _reuse_ip(*args: Any, **kwargs: Any) -> Any:
+            nonlocal captured
+            parsed = _extract_images_call(args, kwargs)
+            if parsed is not None:
+                imgs, positional, rest = parsed
+                extra_args = args[1:] if positional else ()
+                if captured is not None:
+                    cap_imgs, cap_extra, cap_rest, snapshot, as_bf = captured
+                    if (
+                        _same_image_sequence(imgs, cap_imgs)
+                        and _safe_equal(extra_args, cap_extra)
+                        and _safe_equal(rest, cap_rest)
+                    ):
+                        return _clone_feature_container(snapshot, as_bf)
+                out = real_ip(*args, **kwargs)
+                if captured is None and isinstance(imgs, list) and isinstance(out, Mapping):
+                    snapshot = {k: (_clone_nested_list(v) if isinstance(v, list) else v) for k, v in out.items()}
+                    captured = (
+                        _snapshot_image_sequence(imgs),
+                        extra_args,
+                        dict(rest),
+                        snapshot,
+                        isinstance(out, BatchFeature),
+                    )
+                return out
+            return real_ip(*args, **kwargs)
+
+        processor.image_processor = _ImageProcessorProxy(real_ip, _reuse_ip)
+        try:
+            yield
+        finally:
+            processor.image_processor = real_ip
 
 
 def run_vlm_processor(processor, texts, row_images, **overrides):

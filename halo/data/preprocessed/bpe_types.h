@@ -599,7 +599,8 @@ int32_t bpe_finalize_chat_ids(
 int bpe_build_chat_labels(
     const int32_t *ids, const int32_t *offs, int32_t num_rows,
     const int32_t *resp, int32_t resp_len, const int32_t *eos, int32_t n_eos,
-    int32_t include_marker, int32_t eos_fallback_to_end, int32_t turn_opener,
+    int32_t include_marker, int32_t bound_by_next_start, int32_t eos_fallback_to_end,
+    int32_t last_assistant_only, int32_t turn_opener,
     int32_t inj_opener, int32_t inj_head, int32_t inj_closer, int32_t ignore_index,
     int32_t num_threads, int32_t *out_labels, uint8_t *out_miss
 );

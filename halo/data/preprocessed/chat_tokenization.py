@@ -749,6 +749,7 @@ def tokenize_chat_split_to_table(
                 response_token_ids=response_token_ids,
                 eos_token_ids=eos_token_ids,
                 include_marker=bool(eff_policy.get("include_marker", True)),
+                bound_by_next_start=bool(eff_policy.get("bound_by_next_start", True)),
                 eos_fallback_to_end=bool(eff_policy.get("eos_fallback_to_end", False)),
                 turn_opener=sb.turn_opener,
                 inj_opener=inj.opener if inj is not None else None,

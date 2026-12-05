@@ -14,7 +14,11 @@ from halo.data.completion_spans import (
     reject_untrainable_completions,
     resolve_span_bounds,
 )
-from halo.data.turn_markers import reject_missing_response_marker, resolve_eos_token_ids
+from halo.data.turn_markers import (
+    reject_missing_response_marker,
+    resolve_eos_token_ids,
+    tokenize_response_template,
+)
 from halo.data.vlm_render import (
     VLM_GRID_COLUMNS,
     VLM_OUTPUT_FEATURES,
@@ -72,8 +76,11 @@ class VLMDataCollator:
         self.response_prompt_template = response_prompt_template
         self.train_on_completions_only = train_on_completions_only
         self.eos_token_ids = resolve_eos_token_ids(tokenizer, model_config, generation_config)
+        self.response_token_ids = (
+            tokenize_response_template(response_prompt_template, tokenizer) if train_on_completions_only else None
+        )
         self.span_bounds = (
-            resolve_span_bounds(tokenizer, response_prompt_template, self.eos_token_ids, template_owner=processor)
+            resolve_span_bounds(tokenizer, self.response_token_ids, self.eos_token_ids, template_owner=processor)
             if train_on_completions_only
             else None
         )
@@ -149,6 +156,7 @@ class VLMDataCollator:
             eos_token_ids=self.eos_token_ids,
             span_policy=self._COMPLETION_SPAN_POLICY,
             span_bounds=self.span_bounds,
+            response_token_ids=self.response_token_ids,
         )
 
 

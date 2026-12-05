@@ -31,7 +31,7 @@ from halo.data.conversation import (
     resolve_row_tools,
 )
 from halo.data.turn_markers import reject_missing_response_marker, resolve_eos_token_ids, tokenize_response_template
-from halo.data.vlm_render import SEQUENCE_ALIGNED_VISION_KEYS, batch_encode_no_specials
+from halo.data.vlm_render import SEQUENCE_ALIGNED_VISION_KEYS, batch_encode_no_specials, reuse_vlm_image_features
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 
 
@@ -341,11 +341,7 @@ class SelfDistillVLMDataCollator(SelfDistillBranchMixin, VLMDataCollator):
             self._render(self._teacher_history(histories[idx], rows[idx]), rows[idx]) for idx in range(n_rows)
         ]
         encoded_ids = batch_encode_no_specials(self.tokenizer, student_texts + teacher_texts)
-        response_token_ids = (
-            tokenize_response_template(self.response_prompt_template, self.tokenizer)
-            if self.train_on_completions_only
-            else None
-        )
+        response_token_ids = self.response_token_ids if self.train_on_completions_only else None
         ignore_set = frozenset(self.image_token_ids) if self.image_token_ids else frozenset()
         for idx in range(n_rows):
             s_ids = encoded_ids[idx]
@@ -399,15 +395,15 @@ class SelfDistillVLMDataCollator(SelfDistillBranchMixin, VLMDataCollator):
         return {}
 
     def __call__(self, examples):
-        batch = super().__call__(examples)
-
         if self.builds_teacher_branch:
-            # Never truncated: the hinted teacher is longer, and a cut would take response tokens the student keeps.
-            teacher_batch = self._collate(
-                examples,
-                lambda example: self._teacher_history(example.get("history", []), example),
-                "teacher branch (student history + privileged hint)",
-            )
+            with reuse_vlm_image_features(self.processor):
+                batch = super().__call__(examples)
+                # Never truncated: the hinted teacher is longer, and a cut would take response tokens the student keeps.
+                teacher_batch = self._collate(
+                    examples,
+                    lambda example: self._teacher_history(example.get("history", []), example),
+                    "teacher branch (student history + privileged hint)",
+                )
             batch["teacher_input_ids"] = teacher_batch["input_ids"]
             batch["teacher_attention_mask"] = teacher_batch["attention_mask"]
             batch["teacher_labels"] = teacher_batch["labels"]
@@ -416,6 +412,8 @@ class SelfDistillVLMDataCollator(SelfDistillBranchMixin, VLMDataCollator):
                 if key in teacher_batch:
                     batch[f"teacher_{key}"] = teacher_batch[key]
             require_aligned_responses(batch)
+        else:
+            batch = super().__call__(examples)
 
         self._add_confidence_weights(batch, examples)
         return batch

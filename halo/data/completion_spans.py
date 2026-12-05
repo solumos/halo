@@ -352,9 +352,7 @@ def mask_batch_to_completion_spans(
     used_c99 = False
     if (
         resolve_spans_or_warn is _DEFAULT_RESOLVE_SPANS_OR_WARN
-        and not train_on_last_assistant_only
         and set(span_policy.keys()) <= _KNOWN_SPAN_POLICY_KEYS
-        and span_policy.get("bound_by_next_start", False)
         and response_token_ids
         and n_rows > 0
         and batch["input_ids"].device.type == "cpu"
@@ -383,7 +381,9 @@ def mask_batch_to_completion_spans(
                     response_token_ids=response_token_ids,
                     eos_token_ids=eos_token_ids,
                     include_marker=bool(span_policy.get("include_marker", True)),
+                    bound_by_next_start=bool(span_policy.get("bound_by_next_start", True)),
                     eos_fallback_to_end=bool(span_policy.get("eos_fallback_to_end", False)),
+                    train_on_last_assistant_only=train_on_last_assistant_only,
                     turn_opener=sb.turn_opener,
                     inj_opener=inj.opener if inj is not None else None,
                     inj_head=inj.head if inj is not None else None,
@@ -465,27 +465,34 @@ def build_training_labels(
     eos_token_ids: frozenset[int] | None = None,
     span_policy: dict[str, bool] = SELF_DISTILL_SPAN_POLICY,
     span_bounds: SpanBounds | None = None,
+    response_token_ids: list[int] | None = None,
 ) -> torch.Tensor:
     """Labels from ``input_ids``: pad and ``extra_ignore_token_ids`` masked, and with ``train_on_completions_only``
     everything outside completions. Shared by text and VLM collators so both branches select the same tokens. Callers
     with an ``attention_mask`` must pass it: the fallback masks ``== pad_token_id``, erasing real EOS at pad == eos."""
     reject_missing_response_marker(response_prompt_template, train_on_completions_only, "completion-only labels")
-    labels = input_ids.clone()
-    if attention_mask is not None:
-        labels[attention_mask == 0] = LABEL_IGNORE_INDEX
-    elif tokenizer.pad_token_id is not None:
-        labels[labels == tokenizer.pad_token_id] = LABEL_IGNORE_INDEX
-    for token_id in extra_ignore_token_ids:
-        labels[labels == token_id] = LABEL_IGNORE_INDEX
-
     if not train_on_completions_only:
+        labels = input_ids.clone()
+        if attention_mask is not None:
+            labels[attention_mask == 0] = LABEL_IGNORE_INDEX
+        elif tokenizer.pad_token_id is not None:
+            labels[labels == tokenizer.pad_token_id] = LABEL_IGNORE_INDEX
+        for token_id in extra_ignore_token_ids:
+            labels[labels == token_id] = LABEL_IGNORE_INDEX
         return labels
 
     if eos_token_ids is None:
         eos_token_ids = resolve_eos_token_ids(tokenizer)
+    # mask_batch_to_completion_spans overwrites every position from input_ids, so skip the full-tensor clone & masks.
+    labels = torch.empty_like(input_ids)
+    resolved_response_ids = (
+        response_token_ids
+        if response_token_ids is not None
+        else tokenize_response_template(response_prompt_template, tokenizer)
+    )
     batch = mask_batch_to_completion_spans(
         {"input_ids": input_ids, "labels": labels},
-        tokenize_response_template(response_prompt_template, tokenizer),
+        resolved_response_ids,
         eos_token_ids,
         train_on_last_assistant_only=False,
         response_prompt_template=response_prompt_template,

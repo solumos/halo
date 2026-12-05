@@ -450,6 +450,8 @@ def _configure_chat_pack_signatures(lib: ctypes.CDLL) -> None:
         ctypes.c_int32,
         ctypes.c_int32,
         ctypes.c_int32,
+        ctypes.c_int32,
+        ctypes.c_int32,
         c_i32_p,
         c_u8_p,
     ]
@@ -698,7 +700,7 @@ def peek_bpe_family_from_path(model_dir: str) -> tuple[int, bool]:
         return 0, True
     try:
         with open(tok_json_path, "rb") as handle:
-            prefix = handle.read(262_144)
+            prefix = handle.read(1_048_576)
     except OSError:
         return 0, True
     return peek_bpe_family_from_bytes(prefix)
@@ -1848,6 +1850,8 @@ def build_chat_labels_array(
     inj_closer: int | None,
     ignore_index: int,
     num_threads: int,
+    bound_by_next_start: bool = True,
+    train_on_last_assistant_only: bool = False,
 ) -> tuple[np.ndarray, np.ndarray] | None:
     """Build completion-only ``int32`` labels and per-row miss flags in C99 pthreads, bit-exact with span rules."""
     lib = _load_native_chat_pack_library()
@@ -1882,7 +1886,9 @@ def build_chat_labels_array(
             eos_arr.ctypes.data_as(c_i32_p) if len(eos_arr) > 0 else c_i32_p(),
             len(eos_arr),
             1 if include_marker else 0,
+            1 if bound_by_next_start else 0,
             1 if eos_fallback_to_end else 0,
+            1 if train_on_last_assistant_only else 0,
             -1 if turn_opener is None else int(turn_opener),
             -1 if inj_opener is None else int(inj_opener),
             -1 if inj_head is None else int(inj_head),

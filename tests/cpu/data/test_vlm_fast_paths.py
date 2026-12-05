@@ -5,19 +5,22 @@ prompt-completion tokenization."""
 from __future__ import annotations
 
 import io
+import json
 import types
 from functools import partial
 
 import numpy as np
 import pytest
+import torch
 from datasets import Dataset, DatasetDict, Features, Sequence, Value, concatenate_datasets
 from datasets import Image as ImageFeature
 from datasets.features import Json
 from PIL import Image
 from tokenizers import AddedToken, Tokenizer, models
-from transformers import PreTrainedTokenizerFast
+from transformers import BatchFeature, PreTrainedTokenizerFast
 
 from halo.data.collators.self_distill import SelfDistillVLMDataCollator, audit_self_distill_batch
+from halo.data.collators.vlm_preference import DataCollatorForVLMPreference
 from halo.data.conversation import reject_image_content, reject_unsupported_media_parts
 from halo.data.pipeline.map_cache_key import rank_stable_dataset_id, stamp_cache_key
 from halo.data.pipeline.preferences import (
@@ -33,6 +36,7 @@ from halo.data.pipeline.vlm_rows import (
     prepare_vlm_dataset,
     vlm_map_features,
 )
+from halo.data.preprocessed.bpe_encoder import peek_bpe_family_from_path
 from halo.data.vlm_detection import _column_passes_media_check_fast, reject_unsupported_media_across_ranks
 from halo.data.vlm_render import (
     _safe_eos_suffixes,
@@ -557,6 +561,162 @@ def test_audit_self_distill_vlm_batch_matches_row_alignment_contract() -> None:
     }
     with pytest.raises(ValueError):
         audit_self_distill_batch(bad_batch, collator)
+
+
+def test_vlm_preference_and_self_distill_dedup_image_processor_calls() -> None:
+    """DataCollatorForVLMPreference and SelfDistillVLMDataCollator run image_processor once per unique image batch."""
+    tok = _build_fast_tokenizer()
+
+    class _CountingImageProcessor:
+        merge_size = 2
+
+        def __init__(self, *, return_scalar: bool = False) -> None:
+            self.calls: list[int] = []
+            self.return_scalar = return_scalar
+
+        def __call__(self, images, **kwargs):
+            flat = [img for group in images for img in (group if isinstance(group, list) else [group])]
+            self.calls.append(len(flat))
+            out = {
+                "pixel_values": torch.stack(
+                    [torch.full((3, 4, 4), float(img.size[0]), dtype=torch.float32) for img in flat], dim=0
+                ),
+                "image_grid_thw": torch.tensor([[1, img.size[1], img.size[0]] for img in flat], dtype=torch.long),
+                "num_crops": [[1] for _ in flat],
+            }
+            if self.return_scalar:
+                out["scalar_flag"] = torch.tensor(1)
+            return BatchFeature(out)
+
+    class _CountingProcessor(_SimpleProcessor):
+        def __init__(self, tokenizer, *, return_scalar: bool = False, pass_tensor_kwarg: bool = False) -> None:
+            super().__init__(tokenizer)
+            self.image_processor = _CountingImageProcessor(return_scalar=return_scalar)
+            self.pass_tensor_kwarg = pass_tensor_kwarg
+
+        def __call__(self, text, images=None, padding=True, return_tensors="pt", add_special_tokens=False, **kwargs):
+            # Real HF VLM processors (Qwen-VL, Gemma3, Mistral3) read attributes off self.image_processor during __call__.
+            assert self.image_processor.merge_size == 2
+            enc = super().__call__(
+                text=text,
+                images=None,
+                padding=padding,
+                return_tensors=return_tensors,
+                add_special_tokens=add_special_tokens,
+            )
+            if images is not None:
+                ip_kwargs: dict[str, object] = {"return_tensors": return_tensors}
+                if self.pass_tensor_kwarg:
+                    ip_kwargs["extra_mean"] = torch.tensor([0.5, 0.5, 0.5])
+                vis = self.image_processor(images, **ip_kwargs)
+                # Simulate HF processors (e.g. Gemma3) that pop and mutate nested list metadata keys.
+                crops = vis.pop("num_crops", None)
+                if crops:
+                    crops[0].append(99)
+                enc.update(vis)
+            return enc
+
+    img_a = Image.new("RGB", (6, 4), color=(10, 20, 30))
+    img_b = Image.new("RGB", (8, 5), color=(40, 50, 60))
+
+    # 1. DataCollatorForVLMPreference: image_processor runs ONCE on 2 images (not 4), including mixed image/text-only rows.
+    proc_dedup = _CountingProcessor(tok)
+    rows = [
+        {"chosen_text": "<|image_pad|> good 1", "rejected_text": "<|image_pad|> bad 1", "images": [img_a]},
+        {"chosen_text": "text only good", "rejected_text": "text only bad", "images": []},
+        {"chosen_text": "<|image_pad|> good 2", "rejected_text": "<|image_pad|> bad 2", "images": [img_b]},
+    ]
+    got_pref = DataCollatorForVLMPreference(processor=proc_dedup)(rows)
+    assert proc_dedup.image_processor.calls == [2]
+
+    ref_vis = _CountingImageProcessor()([[img_a], [], [img_b], [img_a], [], [img_b]])
+    assert torch.equal(got_pref["pixel_values"], ref_vis["pixel_values"])
+    assert torch.equal(got_pref["image_grid_thw"], ref_vis["image_grid_thw"])
+
+    # Scalar value in BatchFeature must safely fall back to full un-deduped call.
+    proc_scalar = _CountingProcessor(tok, return_scalar=True)
+    got_scalar = DataCollatorForVLMPreference(processor=proc_scalar)(rows)
+    assert proc_scalar.image_processor.calls == [2, 4]
+    assert torch.equal(got_scalar["pixel_values"], ref_vis["pixel_values"])
+
+    # 2. SelfDistillVLMDataCollator: student + teacher invoke image_processor ONCE (teacher replays snapshot).
+    proc_sd = _CountingProcessor(tok)
+    sd_collator = SelfDistillVLMDataCollator(
+        processor=proc_sd,
+        tokenizer=tok,
+        max_length=256,
+        response_prompt_template="<|im_start|>assistant\n",
+        train_on_completions_only=True,
+        hint_template="Hint: {answer}",
+        answer_field="answer",
+        solution_field=None,
+        confidence_power=1.0,
+    )
+    sd_rows = [
+        {
+            "history": [
+                {"role": "user", "content": [{"type": "image"}, {"type": "text", "text": "Q1"}], "fields_json": None},
+                {"role": "assistant", "content": [{"type": "text", "text": "A1"}], "fields_json": None},
+            ],
+            "images": [img_a],
+            "answer": "A1",
+            "tools_json": None,
+            "reasoning_effort": None,
+        },
+        {
+            "history": [
+                {"role": "user", "content": [{"type": "image"}, {"type": "text", "text": "Q2"}], "fields_json": None},
+                {"role": "assistant", "content": [{"type": "text", "text": "A2"}], "fields_json": None},
+            ],
+            "images": [img_b],
+            "answer": "A2",
+            "tools_json": None,
+            "reasoning_effort": None,
+        },
+    ]
+    sd_batch = sd_collator(sd_rows)
+    assert proc_sd.image_processor.calls == [2]
+    assert "teacher_input_ids" in sd_batch and "teacher_labels" in sd_batch
+    assert sd_batch["pixel_values"].shape[0] == 2
+
+    # Multi-element tensor kwargs must not raise RuntimeError on cache comparison (safe cache miss).
+    proc_tensor_kw = _CountingProcessor(tok, pass_tensor_kwarg=True)
+    sd_tensor_kw = SelfDistillVLMDataCollator(
+        processor=proc_tensor_kw,
+        tokenizer=tok,
+        max_length=256,
+        response_prompt_template="<|im_start|>assistant\n",
+        train_on_completions_only=True,
+        hint_template="Hint: {answer}",
+        answer_field="answer",
+        solution_field=None,
+        confidence_power=1.0,
+    )
+    sd_tensor_kw(sd_rows)
+    assert proc_tensor_kw.image_processor.calls == [2, 2]
+
+
+def test_peek_bpe_family_from_path_reads_past_large_added_tokens_header(tmp_path) -> None:
+    """peek_bpe_family_from_path detects O200K regex even after a >300 KiB added_tokens header (Muse Glimmer/Spark)."""
+    o200k_regex = (
+        r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+"
+        r"(?i:'s|'t|'re|'ve|'m|'ll|'d)?|"
+        r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*"
+        r"(?i:'s|'t|'re|'ve|'m|'ll|'d)?|"
+        r"\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+    )
+    padding_tokens = [{"id": 200000 + i, "content": f"<|reserved_special_token_{i:04d}|>"} for i in range(2100)]
+    big_tok = {
+        "added_tokens": padding_tokens,
+        "normalizer": None,
+        "pre_tokenizer": {"type": "Split", "pattern": {"Regex": o200k_regex}},
+        "model": {"type": "BPE", "vocab": {}, "merges": []},
+    }
+    tok_dir = tmp_path / "muse_like"
+    tok_dir.mkdir()
+    (tok_dir / "tokenizer.json").write_text(json.dumps(big_tok), encoding="utf-8")
+    assert (tok_dir / "tokenizer.json").stat().st_size > 300_000
+    assert peek_bpe_family_from_path(str(tok_dir)) == (3, False)
 
 
 if __name__ == "__main__":

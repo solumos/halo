@@ -3,9 +3,15 @@
 from __future__ import annotations
 
 import types
+import warnings
 
+import numpy as np
 import pytest
 import torch
+from tokenizers import Tokenizer as RustTokenizer
+from tokenizers.models import WordLevel
+from tokenizers.pre_tokenizers import Whitespace
+from transformers import PreTrainedTokenizerFast
 from trl.trainer.sft_trainer import DataCollatorForLanguageModeling as TRLDataCollatorForLanguageModeling
 from trl.trainer.utils import pad
 
@@ -14,9 +20,21 @@ from halo.data.collators.offline_grpo import (
     OfflineGRPOCPDataCollatorWithPadding,
     OfflineGRPODataCollatorWithPadding,
 )
+from halo.data.collators.packing import DataCollatorForCompletionOnlyLMWithPacking, DataCollatorWithPacking
 from halo.data.collators.padded import DataCollatorForLanguageModelingWithVarlen, _try_collate_trl_lm_direct
 from halo.data.collators.self_distill import SelfDistillTextCollator
 from halo.data.collators.smpo import DataCollatorForSMPO
+from halo.data.completion_spans import (
+    PACKED_SPAN_POLICY,
+    PADDED_SPAN_POLICY,
+    SELF_DISTILL_SPAN_POLICY,
+    InjectedBlock,
+    SpanBounds,
+    build_span_labels,
+    mask_batch_to_completion_spans,
+    resolve_spans_or_warn,
+)
+from halo.data.preprocessed.bpe_encoder import build_chat_labels_array
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 
 
@@ -207,6 +225,171 @@ def test_trl_lm_varlen_collator_matches_trl_parent(pad_to_multiple_of, with_labe
         )
         is None
     )
+
+
+@pytest.mark.parametrize("policy", [PADDED_SPAN_POLICY, PACKED_SPAN_POLICY, SELF_DISTILL_SPAN_POLICY])
+@pytest.mark.parametrize("last_only", [False, True])
+def test_c99_chat_labels_match_python_across_all_policies_and_last_only(policy, last_only):
+    """C99 build_chat_labels_array matches Python resolve_spans_or_warn across sequential, bounded, and last-only."""
+    resp = [10, 11]
+    eos = frozenset({2, 20})
+    sb = SpanBounds(turn_opener=10, injected_block=InjectedBlock(opener=20, head=21, closer=22))
+    sequences = [
+        # Two assistant turns, both closed
+        [10, 50, 5, 10, 11, 30, 31, 2, 10, 50, 6, 10, 11, 40, 41, 2],
+        # First turn closed, second turn truncated (no terminator)
+        [10, 50, 5, 10, 11, 30, 2, 10, 50, 6, 10, 11, 40, 41],
+        # Injected tool-reply block inside final assistant turn followed by resumed span
+        [10, 50, 5, 10, 11, 30, 20, 70, 22, 21, 71, 22, 40, 41, 2],
+        # No marker at all
+        [1, 3, 4, 5, 2],
+        # Unclosed turn cut by another turn_opener
+        [10, 11, 30, 31, 10, 50, 6, 2],
+        # Marker right at end of sequence
+        [1, 3, 10, 11],
+        # Consecutive markers inside one sequential span
+        [10, 11, 30, 10, 11, 31, 2],
+    ]
+    flat = np.asarray([tok for seq in sequences for tok in seq], dtype=np.int32)
+    offs = np.zeros(len(sequences) + 1, dtype=np.int32)
+    np.cumsum([len(seq) for seq in sequences], out=offs[1:])
+
+    built = build_chat_labels_array(
+        flat,
+        offs,
+        response_token_ids=resp,
+        eos_token_ids=eos,
+        include_marker=bool(policy["include_marker"]),
+        bound_by_next_start=bool(policy["bound_by_next_start"]),
+        eos_fallback_to_end=bool(policy["eos_fallback_to_end"]),
+        train_on_last_assistant_only=last_only,
+        turn_opener=sb.turn_opener,
+        inj_opener=sb.injected_block.opener,
+        inj_head=sb.injected_block.head,
+        inj_closer=sb.injected_block.closer,
+        ignore_index=LABEL_IGNORE_INDEX,
+        num_threads=1,
+    )
+    assert built is not None
+    c_labels, c_miss = built
+
+    for idx, seq in enumerate(sequences):
+        s0, s1 = int(offs[idx]), int(offs[idx + 1])
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            spans = resolve_spans_or_warn(
+                seq,
+                resp,
+                eos,
+                train_on_last_assistant_only=last_only,
+                span_policy=policy,
+                response_prompt_template=resp,
+                tokenizer=None,
+                row_label=f"row {idx}",
+                span_bounds=sb,
+            )
+        ref = build_span_labels(seq, seq, spans)
+        assert c_labels[s0:s1].tolist() == ref
+        assert bool(c_miss[idx]) == (spans is None)
+        if spans is None:
+            assert caught
+            msg = str(caught[0].message)
+            if int(c_miss[idx]) == 2:
+                assert "matched but no completion span has a terminator" in msg
+            else:
+                assert "Could not find response key" in msg
+
+
+def test_mask_batch_to_completion_spans_self_distill_and_last_only_parity():
+    """mask_batch_to_completion_spans matches Python reference on SELF_DISTILL_SPAN_POLICY and last_only."""
+    input_ids = torch.tensor(
+        [
+            [10, 50, 10, 11, 30, 2, 10, 50, 10, 11, 40, 2, 0, 0],
+            [10, 50, 10, 11, 30, 31, 0, 0, 0, 0, 0, 0, 0, 0],
+        ],
+        dtype=torch.long,
+    )
+    attention_mask = (input_ids != 0).long()
+    resp = [10, 11]
+    eos = frozenset({2})
+
+    for policy, last_only in ((SELF_DISTILL_SPAN_POLICY, False), (PADDED_SPAN_POLICY, True)):
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            got = mask_batch_to_completion_spans(
+                {"input_ids": input_ids.clone(), "labels": torch.empty_like(input_ids)},
+                resp,
+                eos,
+                train_on_last_assistant_only=last_only,
+                response_prompt_template=resp,
+                span_policy=policy,
+                attention_mask=attention_mask,
+            )["labels"]
+
+        expected = torch.full_like(input_ids, LABEL_IGNORE_INDEX)
+        for row_i in range(input_ids.shape[0]):
+            real_len = int(attention_mask[row_i].sum())
+            real_ids = input_ids[row_i, :real_len]
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                spans = resolve_spans_or_warn(
+                    real_ids.tolist(),
+                    resp,
+                    eos,
+                    train_on_last_assistant_only=last_only,
+                    span_policy=policy,
+                    response_prompt_template=resp,
+                    tokenizer=None,
+                    row_label=f"example {row_i}",
+                )
+            expected[row_i, :real_len] = build_span_labels(real_ids, real_ids, spans)
+        assert torch.equal(got, expected)
+
+
+@pytest.mark.parametrize("mode", ["plain", "precomputed", "completion_all", "completion_last"])
+@pytest.mark.parametrize("pad_is_eos", [False, True])
+def test_pp_packed_collator_fast_path_matches_slow_path_exactly(mode, pad_is_eos, monkeypatch):
+    """DataCollatorWithPacking(flatten_to_single_row=False) fast path matches parent HF pad path bit-for-bit."""
+    vocab = {"<pad>": 0, "<eos>": 1, "<asst>": 2, "a": 3, "b": 4, "c": 5, "d": 6}
+    rt = RustTokenizer(WordLevel(vocab=vocab, unk_token="<pad>"))
+    rt.pre_tokenizer = Whitespace()
+    pad_tok = "<eos>" if pad_is_eos else "<pad>"
+    tok = PreTrainedTokenizerFast(tokenizer_object=rt, pad_token=pad_tok, eos_token="<eos>", padding_side="right")
+
+    examples = [
+        {"input_ids": [3, 2, 4, 1, 5, 2, 6, 1], "seq_lengths": [4, 4]},
+        # Include trailing pad token beyond sum(seq_lengths) to pin trailing-pad parity.
+        {"input_ids": [3, 2, 4, 1, 5, 2, 6, 1, 3, 2, 5, 1, tok.pad_token_id], "seq_lengths": [8, 4]},
+    ]
+    if mode == "precomputed":
+        examples[0]["labels"] = [-100, -100, 4, 1, -100, -100, 6, 1]
+        examples[1]["labels"] = [-100, -100, 4, 1, -100, -100, 6, 1, -100, -100, 5, 1, -100]
+
+    for batch_examples, emit_one_doc in ((examples, False), (examples[:1], True)):
+        if mode in ("plain", "precomputed"):
+            collator = DataCollatorWithPacking(
+                tokenizer=tok, return_seq_idx=True, emit_varlen_one_document=emit_one_doc
+            )
+        else:
+            collator = DataCollatorForCompletionOnlyLMWithPacking(
+                response_prompt_template=[2],
+                tokenizer=tok,
+                train_on_last_assistant_only=(mode == "completion_last"),
+                return_seq_idx=True,
+                emit_varlen_one_document=emit_one_doc,
+            )
+        collator.flatten_to_single_row = False
+
+        fast_out = collator(batch_examples)
+        monkeypatch.setattr(collator, "_try_collate_packed_direct", lambda _ex: None)
+        slow_out = collator(batch_examples)
+        monkeypatch.undo()
+
+        assert set(fast_out.keys()) == set(slow_out.keys())
+        for key in slow_out:
+            assert torch.equal(fast_out[key], slow_out[key]), (
+                f"mismatch on key {key!r} in mode={mode!r}, pad_is_eos={pad_is_eos}, emit_one_doc={emit_one_doc}"
+            )
 
 
 if __name__ == "__main__":

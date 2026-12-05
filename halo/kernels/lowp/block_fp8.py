@@ -33,9 +33,13 @@ def quantize_block_fp8(weight: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor
         else F.pad(weight.float(), (0, pad_k, 0, pad_n))
     )
     blocks = padded.reshape(*padded.shape[:-2], padded.shape[-2] // BLOCK, BLOCK, padded.shape[-1] // BLOCK, BLOCK)
-    amax = torch.linalg.vector_norm(blocks, ord=float("inf"), dim=(-3, -1), keepdim=True).clamp_min_(_AMAX_FLOOR)
+    lo, hi = torch.aminmax(blocks, dim=-1, keepdim=True)
+    amax = torch.maximum(hi.amax(dim=-3, keepdim=True).abs_(), lo.amin(dim=-3, keepdim=True).abs_()).clamp_min_(
+        _AMAX_FLOOR
+    )
     scale = _pow2_ceil(amax.div_(E4M3_MAX))
-    blocks.div_(scale).clamp_(-E4M3_MAX, E4M3_MAX)
+    # scale is an exact power of two in normal fp32 range, so mul_(1 / scale) is bit-identical to div_(scale).
+    blocks.mul_(scale.reciprocal()).clamp_(-E4M3_MAX, E4M3_MAX)
     quantized = blocks.reshape(padded.shape)[..., :n, :k].to(torch.float8_e4m3fn).contiguous()
     return quantized, scale[..., 0, :, 0].contiguous()
 
