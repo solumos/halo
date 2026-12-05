@@ -9,7 +9,8 @@ import math
 import os
 import re
 from collections.abc import Callable, Iterable, Iterator
-from contextlib import ExitStack
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, suppress
 from dataclasses import dataclass
 from functools import cached_property
 from typing import Any
@@ -31,6 +32,7 @@ from halo.checkpoint.format import (
     WHOLE_MODEL_WEIGHT_FILES,
     index_declares_ep_shards,
 )
+from halo.hardware import available_cpu_count
 
 SAFETENSORS_FLOAT_DTYPES = frozenset({"F64", "F32", "F16", "BF16"})
 FP8_HEADER_DTYPE = "F8_E4M3"
@@ -41,6 +43,7 @@ _SAFETENSORS_DTYPE_BYTES = {
     **dict.fromkeys(("F16", "BF16", "I16", "U16"), 2),
     **dict.fromkeys(("F8_E4M3", "F8_E5M2", "I8", "U8", "BOOL"), 1),
 }
+_MAX_SHARD_READ_WORKERS = 8
 # Each node's directory holds only the shards of the stages that node ran.
 PER_NODE_PLACEMENT_REMEDY = (
     "A per-node pipeline checkpoint resumes only onto the same topology and rank placement; for "
@@ -264,6 +267,18 @@ def find_checkpoint_config(path: str) -> dict | None:
     return read_checkpoint_config(os.path.dirname(cached)) if isinstance(cached, str) else None
 
 
+def advise_willneed(path: str) -> None:
+    """Best-effort Linux page-cache readahead hint for a safetensors shard."""
+    if not hasattr(os, "posix_fadvise"):
+        return
+    with suppress(OSError):
+        fd = os.open(path, os.O_RDONLY)
+        try:
+            os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_WILLNEED)
+        finally:
+            os.close(fd)
+
+
 def load_full_state_dict(checkpoint_dir: str, device: str = "cpu") -> dict[str, torch.Tensor] | None:
     """A gathered checkpoint as one state dict, ``None`` without one; raises on a per-rank EP save or torn index."""
     index_path = os.path.join(checkpoint_dir, SAFETENSORS_INDEX_FILE)
@@ -285,9 +300,27 @@ def load_full_state_dict(checkpoint_dir: str, device: str = "cpu") -> dict[str, 
                 f"Resume from a complete checkpoint."
             )
     if layout.shard_files:
-        state_dict: dict[str, torch.Tensor] = {}
-        for shard_file in layout.shard_files:
-            state_dict.update(_safetensors_load_file(layout.path(shard_file), device=device))
+        paths = [layout.path(shard_file) for shard_file in layout.shard_files]
+        for path in paths:
+            advise_willneed(path)
+        local_world = max(1, int(os.environ.get("LOCAL_WORLD_SIZE", "1")))
+        workers = min(_MAX_SHARD_READ_WORKERS, max(1, available_cpu_count() // local_world), len(paths))
+        if torch.device(device).type == "cpu" and workers > 1:
+            pool = ThreadPoolExecutor(max_workers=workers)
+            futures = [pool.submit(_safetensors_load_file, path, device=device) for path in paths]
+            try:
+                state_dict: dict[str, torch.Tensor] = {}
+                for fut in futures:
+                    state_dict.update(fut.result())
+            except BaseException:
+                pool.shutdown(wait=True, cancel_futures=True)
+                raise
+            else:
+                pool.shutdown(wait=True)
+            return state_dict
+        state_dict = {}
+        for path in paths:
+            state_dict.update(_safetensors_load_file(path, device=device))
         return state_dict
     if layout.legacy_bin is not None:
         return torch.load(layout.path(layout.legacy_bin), map_location=device, weights_only=True)

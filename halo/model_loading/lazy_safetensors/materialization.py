@@ -6,8 +6,10 @@ from __future__ import annotations
 import gc
 import logging
 import os
-from collections import defaultdict
+import threading
+from collections import defaultdict, deque
 from collections.abc import Callable
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from enum import Enum
 from functools import partial
@@ -17,6 +19,8 @@ import torch.nn as nn
 from safetensors import safe_open
 from transformers import PreTrainedModel
 
+from halo.checkpoint.reading import advise_willneed
+from halo.hardware import available_cpu_count
 from halo.log import KEY_PREVIEW_COUNT
 from halo.model_loading.checkpoint_coverage import verify_checkpoint_coverage
 from halo.model_loading.dtype import reject_fp8_tensor
@@ -24,6 +28,7 @@ from halo.model_loading.lazy_safetensors.conversion import FanIn
 from halo.models.introspection.param_roles import fp32_pinned_names
 
 logger = logging.getLogger(__name__)
+_MAX_LOAD_WORKERS = 8
 
 
 class WeightAction(Enum):
@@ -134,6 +139,7 @@ class SafetensorsWeightLoader:
         self._weight_map = weight_map
         self._device = device
         self._handles: dict = {}
+        self._handle_lock = threading.Lock()
 
     def load_into_model(
         self,
@@ -147,41 +153,119 @@ class SafetensorsWeightLoader:
         the family pins it."""
         pinned = fp32_pinned_names(model, include_buffers=True)
         live = [plan for plan in plans if plan.action != WeightAction.IGNORE]
+        # Group by shard_file so sequential page-cache reads stay contiguous across each shard.
+        ordered: list[WeightPlan] = []
+        by_shard: dict[str, list[WeightPlan]] = defaultdict(list)
+        for plan in live:
+            by_shard[plan.shard_file].append(plan)
+        shard_files = sorted(by_shard)
+        for shard_file in shard_files:
+            ordered.extend(by_shard[shard_file])
+
+        # Capture parameter-vs-buffer roles on the main thread so workers never touch ``model``.
+        is_param_by_key = {
+            plan.model_key: isinstance(_target_tensor(model, plan.model_key), nn.Parameter) for plan in ordered
+        }
+
+        def _install(plan: WeightPlan, tensor: torch.Tensor) -> bool:
+            sharded = plan.action == WeightAction.EXPERT_SHARD
+            verify_loaded_shape(
+                model,
+                plan.model_key,
+                f"checkpoint key(s) {plan.disk_keys}",
+                tensor,
+                shard_dim=plan.shard_dim if sharded else None,
+                shard_len=plan.shard_end - plan.shard_start if sharded else None,
+            )
+            if tensor.is_floating_point() and is_param_by_key[plan.model_key]:
+                reject_fp8_tensor(plan.model_key, tensor, dtype)
+                if dtype is not None:
+                    target_dtype = torch.float32 if plan.model_key in keep_fp32 else dtype
+                    if tensor.dtype != target_dtype:
+                        tensor = tensor.to(target_dtype)
+            elif tensor.is_floating_point() and plan.model_key in pinned and tensor.dtype != torch.float32:
+                tensor = tensor.to(torch.float32)
+            assign_tensor_to_model(model, plan.model_key, tensor)
+            return sharded
+
+        # Pre-check expected shapes in workers so valid casts also overlap across threads while preserving shape-first errors.
+        expected_shapes: dict[str, list[int] | None] = {}
+        for plan in ordered:
+            live_t = _target_tensor(model, plan.model_key)
+            if isinstance(live_t, torch.Tensor):
+                exp = list(live_t.shape)
+                if plan.action == WeightAction.EXPERT_SHARD:
+                    exp[plan.shard_dim] = plan.shard_end - plan.shard_start
+                expected_shapes[plan.model_key] = exp
+            else:
+                expected_shapes[plan.model_key] = None
+
+        def _prepare(plan: WeightPlan) -> torch.Tensor:
+            # Ops act on non-shard dims (asserted at planning), so the ranged reads stay valid.
+            tensor = materialize_weight_plan(plan, self._read)
+            exp = expected_shapes[plan.model_key]
+            if exp is None or list(tensor.shape) != exp:
+                # Defer to main-thread verify_loaded_shape so shape-mismatch errors always precede fp8/dtype checks.
+                return tensor
+            if tensor.is_floating_point() and is_param_by_key[plan.model_key]:
+                reject_fp8_tensor(plan.model_key, tensor, dtype)
+                if dtype is not None:
+                    target_dtype = torch.float32 if plan.model_key in keep_fp32 else dtype
+                    if tensor.dtype != target_dtype:
+                        tensor = tensor.to(target_dtype)
+            elif tensor.is_floating_point() and plan.model_key in pinned and tensor.dtype != torch.float32:
+                tensor = tensor.to(torch.float32)
+            return tensor
+
         try:
-            for shard_file in sorted({plan.shard_file for plan in live}):
+            for shard_file in shard_files:
+                advise_willneed(os.path.join(self._model_path, shard_file))
                 self._handle(shard_file)
             expert_sharded = 0
-            for plan in live:
-                # Ops act on non-shard dims (asserted at planning), so the ranged reads stay valid.
-                tensor = materialize_weight_plan(plan, self._read)
-                sharded = plan.action == WeightAction.EXPERT_SHARD
-                verify_loaded_shape(
-                    model,
-                    plan.model_key,
-                    f"checkpoint key(s) {plan.disk_keys}",
-                    tensor,
-                    shard_dim=plan.shard_dim if sharded else None,
-                    shard_len=plan.shard_end - plan.shard_start if sharded else None,
-                )
-                if tensor.is_floating_point() and isinstance(_target_tensor(model, plan.model_key), nn.Parameter):
-                    reject_fp8_tensor(plan.model_key, tensor, dtype)
-                    if dtype is not None:
-                        tensor = tensor.to(torch.float32 if plan.model_key in keep_fp32 else dtype)
-                elif tensor.is_floating_point() and plan.model_key in pinned:
-                    tensor = tensor.to(torch.float32)
-                assign_tensor_to_model(model, plan.model_key, tensor)
-                expert_sharded += sharded
-            logger.info(f"Loaded {len(live)} parameters ({expert_sharded} expert-sharded) to device={self._device}")
+            local_world = max(1, int(os.environ.get("LOCAL_WORLD_SIZE", "1")))
+            workers = min(_MAX_LOAD_WORKERS, max(1, available_cpu_count() // local_world), len(ordered))
+            if torch.device(self._device).type == "cpu" and workers > 1:
+                # Bounded in-flight window caps transient RAM to <= workers tensors while keeping all threads busy.
+                max_in_flight = workers
+                pool = ThreadPoolExecutor(max_workers=workers)
+                pending: deque[tuple[WeightPlan, Future[torch.Tensor]]] = deque()
+                plan_iter = iter(ordered)
+                try:
+                    for _ in range(min(max_in_flight, len(ordered))):
+                        p = next(plan_iter)
+                        pending.append((p, pool.submit(_prepare, p)))
+                    while pending:
+                        p, fut = pending.popleft()
+                        tensor = fut.result()
+                        expert_sharded += _install(p, tensor)
+                        nxt = next(plan_iter, None)
+                        if nxt is not None:
+                            pending.append((nxt, pool.submit(_prepare, nxt)))
+                except BaseException:
+                    for _, rem_fut in pending:
+                        rem_fut.cancel()
+                    pool.shutdown(wait=True, cancel_futures=True)
+                    raise
+                else:
+                    pool.shutdown(wait=True)
+            else:
+                for plan in ordered:
+                    expert_sharded += _install(plan, _prepare(plan))
+            logger.info(f"Loaded {len(ordered)} parameters ({expert_sharded} expert-sharded) to device={self._device}")
         finally:
             self._handles.clear()
 
     def _handle(self, shard_file: str):
         handle = self._handles.get(shard_file)
-        if handle is None:
-            handle = self._handles[shard_file] = safe_open(
-                os.path.join(self._model_path, shard_file), framework="pt", device=self._device
-            )
-        return handle
+        if handle is not None:
+            return handle
+        with self._handle_lock:
+            handle = self._handles.get(shard_file)
+            if handle is None:
+                handle = self._handles[shard_file] = safe_open(
+                    os.path.join(self._model_path, shard_file), framework="pt", device=self._device
+                )
+            return handle
 
     def _read(self, disk_key: str, plan: WeightPlan) -> torch.Tensor:
         """``disk_key`` read the way ``plan`` reads its own key: whole, or this rank's expert slice."""

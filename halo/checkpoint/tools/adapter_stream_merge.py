@@ -232,19 +232,33 @@ def _lora_layer(config: dict, module: str, adapter: _LinearAdapter, weight: torc
 
 def _linear_folds(config: dict, module: str, adapter: _LinearAdapter) -> dict[str, Fold]:
     """``{base key: fold}`` for one module's weight, and its bias where the adapter trained one."""
+    alpha, use_rslora, use_dora = _linear_scalars(config, module)
+    r = adapter.a.shape[0]
+    scaling = alpha / math.sqrt(r) if use_rslora else alpha / r
 
-    def fold_weight(weight: torch.Tensor) -> torch.Tensor:
-        layer = _lora_layer(config, module, adapter, weight, None)
-        return lora_folded(layer.get_base_layer().weight, [layer])
+    if use_dora:
+
+        def fold_weight(weight: torch.Tensor) -> torch.Tensor:
+            layer = _lora_layer(config, module, adapter, weight, None)
+            return lora_folded(layer.get_base_layer().weight, [layer])
+
+    else:
+
+        @torch.no_grad()
+        def fold_weight(weight: torch.Tensor) -> torch.Tensor:
+            folded = weight.detach().clone()
+            # Matches PEFT Linear.get_delta_weight + lora_folded's in-place addition without building a LoraLinear shell.
+            folded += (adapter.b @ adapter.a) * scaling
+            return folded
 
     folds = {f"{module}.weight": fold_weight}
     if adapter.b_bias is not None:
 
+        @torch.no_grad()
         def fold_bias(bias: torch.Tensor) -> torch.Tensor:
-            # Never read: only the bias folds, and an unwritten allocation costs no memory.
-            shell = torch.empty(bias.shape[0], adapter.a.shape[1])
-            layer = _lora_layer(config, module, adapter, shell, bias)
-            return lora_folded(layer.get_base_layer().bias, [layer])
+            folded = bias.detach().clone()
+            folded += adapter.b_bias * scaling
+            return folded
 
         folds[f"{module}.bias"] = fold_bias
     return folds

@@ -161,7 +161,7 @@ def _merge_linear(tensors: list[torch.Tensor], weights: list[float]) -> torch.Te
         raise ValueError("linear merge weights sum to zero")
     out = torch.zeros_like(tensors[0], dtype=torch.float32)
     for t, w in zip(tensors, weights, strict=True):
-        out += (w / total) * t.float()
+        out.add_(t.float(), alpha=w / total)
     return out
 
 
@@ -189,9 +189,10 @@ def _merge_slerp(t0: torch.Tensor, t1: torch.Tensor, t: float) -> torch.Tensor:
 
 
 def _merge_task_arithmetic(base: torch.Tensor, tensors: list[torch.Tensor], weights: list[float]) -> torch.Tensor:
-    out = base.float().clone()
+    base_f = base.float()
+    out = base_f.clone()
     for t, w in zip(tensors, weights, strict=True):
-        out += w * (t.float() - base.float())
+        out.add_(t.to(torch.float32, copy=True).sub_(base_f), alpha=w)
     return out
 
 
@@ -207,11 +208,12 @@ def _merge_ties(
     base_f = base.float()
     deltas = []
     for t, w in zip(tensors, weights, strict=True):
-        delta = (t.float() - base_f) * w
+        delta = t.to(torch.float32, copy=True).sub_(base_f).mul_(w)
         if 0.0 < density < 1.0 and delta.numel() > 0:
             k = max(1, round(density * delta.numel()))
-            thresh = delta.abs().flatten().kthvalue(delta.numel() - k + 1).values
-            delta = torch.where(delta.abs() >= thresh, delta, torch.zeros_like(delta))
+            abs_delta = delta.abs()
+            thresh = abs_delta.flatten().kthvalue(delta.numel() - k + 1).values
+            delta = torch.where(abs_delta >= thresh, delta, torch.zeros_like(delta))
         deltas.append(delta)
     stacked = torch.stack(deltas, dim=0)
     elected_sign = torch.sign(stacked.sum(dim=0))
@@ -234,9 +236,9 @@ class _MergeMethod(NamedTuple):
 
 # fp32_copies: the allocator's peak with bf16 inputs (every ``.float()`` copies), as test_merge_models pins it.
 MERGE_METHODS: dict[str, _MergeMethod] = {
-    "linear": _MergeMethod(_merge_linear, ("tensors", "weights"), {}, lambda n_models: 3),
+    "linear": _MergeMethod(_merge_linear, ("tensors", "weights"), {}, lambda n_models: 2),
     "slerp": _MergeMethod(_merge_slerp, ("t0", "t1"), {"t": 0.5}, lambda n_models: 5),
-    "task_arithmetic": _MergeMethod(_merge_task_arithmetic, ("base", "tensors", "weights"), {}, lambda n_models: 4),
+    "task_arithmetic": _MergeMethod(_merge_task_arithmetic, ("base", "tensors", "weights"), {}, lambda n_models: 3),
     "ties": _MergeMethod(
         _merge_ties,
         ("base", "tensors", "weights"),

@@ -83,15 +83,17 @@ def load_reward_model(
     # pin turns off the backends CPU SDPA runs on.
     build_attn_impl = apply_family_patches(config, attn_impl) if device.type == "cuda" else attn_impl
     # excuse_task_head=False: on a plain causal-LM directory the head would be random and every score noise.
+    target_dtype = DTYPE_BY_NAME[dtype]
     model = from_pretrained_verified(
         AutoModelForSequenceClassification,
         model_path,
         config=config,
         excuse_task_head=False,
+        dtype=target_dtype,
         attn_implementation=build_attn_impl,
         trust_remote_code=trust_remote_code,
     )
-    model.to(dtype=DTYPE_BY_NAME[dtype], device=device).eval()
+    model.to(dtype=target_dtype, device=device).eval()
     # After the cast: transformers 5 hands non-persistent buffers back uninitialized, and ``Module.to(dtype=...)``
     # downcasts float buffers too, so repairing first would round the fp32 rotary table to bf16.
     finalize_loaded_model(model)

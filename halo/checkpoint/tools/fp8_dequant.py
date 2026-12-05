@@ -164,10 +164,25 @@ def dequantize_block_fp8(
             f"{name}: scale grid {tuple(scale_inv.shape)} does not match "
             f"ceil({rows}/{block_rows}) x ceil({cols}/{block_cols}) = {grid}"
         )
-    # Expand then crop, so a tail block short of the block size still gets its own scale entry.
-    scales = scale_inv.float().repeat_interleave(block_rows, dim=0)[:rows]
-    scales = scales.repeat_interleave(block_cols, dim=1)[:, :cols]
-    return (weight.float() * scales).to(torch.bfloat16)
+    w_f = weight.to(torch.float32, copy=True)
+    s_f = scale_inv.float()
+    n_br = rows // block_rows
+    n_bc = cols // block_cols
+    full_rows = n_br * block_rows
+    full_cols = n_bc * block_cols
+    # Zero-copy 4D broadcast avoids materializing a full-sized fp32 scale matrix (3x lower peak RAM).
+    if full_rows > 0 and full_cols > 0:
+        w_f[:full_rows, :full_cols].unflatten(0, (n_br, block_rows)).unflatten(2, (n_bc, block_cols)).mul_(
+            s_f[:n_br, None, :n_bc, None]
+        )
+    if full_cols < cols and full_rows > 0:
+        w_f[:full_rows, full_cols:].unflatten(0, (n_br, block_rows)).mul_(s_f[:n_br, None, -1:])
+    if full_rows < rows:
+        if full_cols > 0:
+            w_f[full_rows:, :full_cols].unflatten(1, (n_bc, block_cols)).mul_(s_f[-1:, :n_bc, None])
+        if full_cols < cols:
+            w_f[full_rows:, full_cols:].mul_(s_f[-1, -1])
+    return w_f.to(torch.bfloat16)
 
 
 def block_fp8_rules(source: str) -> DequantRules:
