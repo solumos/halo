@@ -1,4 +1,4 @@
-"""CPU parity tests for direct preallocated tensor collation in SMPO, Offline GRPO, and Self-Distill collators."""
+"""CPU parity tests for direct preallocated tensor collation across SMPO, DPO, Reward, Offline GRPO, and Self-Distill."""
 
 from __future__ import annotations
 
@@ -12,6 +12,8 @@ from tokenizers import Tokenizer as RustTokenizer
 from tokenizers.models import WordLevel
 from tokenizers.pre_tokenizers import Whitespace
 from transformers import PreTrainedTokenizerFast
+from trl.trainer.dpo_trainer import DataCollatorForPreference as TRLDPODataCollatorForPreference
+from trl.trainer.reward_trainer import DataCollatorForPreference as TRLRewardDataCollatorForPreference
 from trl.trainer.sft_trainer import DataCollatorForLanguageModeling as TRLDataCollatorForLanguageModeling
 from trl.trainer.utils import pad
 
@@ -22,6 +24,10 @@ from halo.data.collators.offline_grpo import (
 )
 from halo.data.collators.packing import DataCollatorForCompletionOnlyLMWithPacking, DataCollatorWithPacking
 from halo.data.collators.padded import DataCollatorForLanguageModelingWithVarlen, _try_collate_trl_lm_direct
+from halo.data.collators.preference import (
+    DirectDataCollatorForDPOPreference,
+    DirectDataCollatorForRewardPreference,
+)
 from halo.data.collators.self_distill import SelfDistillTextCollator
 from halo.data.collators.smpo import DataCollatorForSMPO
 from halo.data.completion_spans import (
@@ -390,6 +396,128 @@ def test_pp_packed_collator_fast_path_matches_slow_path_exactly(mode, pad_is_eos
             assert torch.equal(fast_out[key], slow_out[key]), (
                 f"mismatch on key {key!r} in mode={mode!r}, pad_is_eos={pad_is_eos}, emit_one_doc={emit_one_doc}"
             )
+
+
+@pytest.mark.parametrize("truncation_mode", ["keep_start", "keep_end"])
+@pytest.mark.parametrize("max_length", [None, 3, 5, 8, 20])
+@pytest.mark.parametrize("pad_to_multiple_of", [None, 4, 8])
+@pytest.mark.parametrize("with_ref_logps", [False, True])
+@pytest.mark.parametrize("as_tensors", [False, True])
+def test_direct_dpo_preference_collator_matches_trl_parent_bit_for_bit(
+    truncation_mode, max_length, pad_to_multiple_of, with_ref_logps, as_tensors
+):
+    raw = [
+        {"prompt_ids": [1, 2, 3, 4], "chosen_ids": [10, 11, 12], "rejected_ids": [20]},
+        {"prompt_ids": [5, 6], "chosen_ids": [13], "rejected_ids": [21, 22, 23, 24, 25]},
+        {"prompt_ids": [], "chosen_ids": [14, 15], "rejected_ids": []},
+    ]
+    if with_ref_logps:
+        for idx, ex in enumerate(raw):
+            ex["ref_chosen_logps"] = -0.5 * (idx + 1)
+            ex["ref_rejected_logps"] = -1.25 * (idx + 1)
+    examples = (
+        [
+            {
+                **ex,
+                "prompt_ids": torch.tensor(ex["prompt_ids"], dtype=torch.long),
+                "chosen_ids": torch.tensor(ex["chosen_ids"], dtype=torch.long),
+                "rejected_ids": torch.tensor(ex["rejected_ids"], dtype=torch.long),
+            }
+            for ex in raw
+        ]
+        if as_tensors
+        else raw
+    )
+    direct = DirectDataCollatorForDPOPreference(
+        pad_token_id=99,
+        max_length=max_length,
+        truncation_mode=truncation_mode,
+        pad_to_multiple_of=pad_to_multiple_of,
+    )
+    ref = TRLDPODataCollatorForPreference(
+        pad_token_id=99,
+        max_length=max_length,
+        truncation_mode=truncation_mode,
+        pad_to_multiple_of=pad_to_multiple_of,
+    )
+
+    assert direct._try_collate_direct(examples) is not None
+    got = direct(examples)
+    expected = ref(raw)
+    assert set(got) == set(expected)
+    for key in expected:
+        assert got[key].dtype == expected[key].dtype, f"dtype mismatch on {key}"
+        assert torch.equal(got[key], expected[key]), f"value mismatch on {key}"
+
+
+def test_direct_preference_collators_fallback_edge_cases():
+    dpo_bad = DirectDataCollatorForDPOPreference(pad_token_id=0, max_length=4, truncation_mode="bogus")
+    with pytest.raises(ValueError, match="Unsupported truncation mode"):
+        dpo_bad([{"prompt_ids": [1, 2], "chosen_ids": [3, 4, 5], "rejected_ids": [6]}])
+
+    # Empty row 0 in plain lists: must fall back to TRL parent to preserve float32 dtype parity.
+    dpo = DirectDataCollatorForDPOPreference(pad_token_id=0)
+    dpo_ref = TRLDPODataCollatorForPreference(pad_token_id=0)
+    dpo_empty_r0 = [
+        {"prompt_ids": [], "chosen_ids": [], "rejected_ids": [1]},
+        {"prompt_ids": [2], "chosen_ids": [3], "rejected_ids": [4]},
+    ]
+    assert dpo._try_collate_direct(dpo_empty_r0) is None
+    for k, exp in dpo_ref(dpo_empty_r0).items():
+        got = dpo(dpo_empty_r0)[k]
+        assert got.dtype == exp.dtype and torch.equal(got, exp)
+
+    rew = DirectDataCollatorForRewardPreference(pad_token_id=0)
+    rew_ref = TRLRewardDataCollatorForPreference(pad_token_id=0)
+    rew_empty_r0 = [{"chosen_ids": [], "rejected_ids": [1]}, {"chosen_ids": [2, 3], "rejected_ids": [4]}]
+    assert rew._try_collate_direct(rew_empty_r0) is None
+    for k, exp in rew_ref(rew_empty_r0).items():
+        got = rew(rew_empty_r0)[k]
+        assert got.dtype == exp.dtype and torch.equal(got, exp)
+
+    # Float at index > 0 must NOT silently truncate to int64; falls back cleanly to parent.
+    dpo_float = [{"prompt_ids": [1, 2.5], "chosen_ids": [3], "rejected_ids": [4]}]
+    assert dpo._try_collate_direct(dpo_float) is None
+    assert dpo(dpo_float)["input_ids"].dtype == dpo_ref(dpo_float)["input_ids"].dtype
+    rew_float = [{"chosen_ids": [1, 2.5], "rejected_ids": [3]}]
+    assert rew._try_collate_direct(rew_float) is None
+    assert rew(rew_float)["input_ids"].dtype == rew_ref(rew_float)["input_ids"].dtype
+
+
+@pytest.mark.parametrize("pad_to_multiple_of", [None, 4, 8])
+@pytest.mark.parametrize("with_margin", [False, True])
+@pytest.mark.parametrize("as_tensors", [False, True])
+def test_direct_reward_preference_collator_matches_trl_parent_bit_for_bit(pad_to_multiple_of, with_margin, as_tensors):
+    raw = [
+        {"chosen_ids": [1, 2, 3, 4, 5], "rejected_ids": [6, 7]},
+        {"chosen_ids": [8], "rejected_ids": [9, 10, 11, 12, 13, 14]},
+        {"chosen_ids": [], "rejected_ids": [15, 16]},
+    ]
+    if with_margin:
+        for idx, ex in enumerate(raw):
+            ex["margin"] = float(idx) * 0.5
+    examples = (
+        [
+            {
+                **ex,
+                "chosen_ids": torch.tensor(ex["chosen_ids"], dtype=torch.long),
+                "rejected_ids": torch.tensor(ex["rejected_ids"], dtype=torch.long),
+            }
+            for ex in raw
+        ]
+        if as_tensors
+        else raw
+    )
+    direct = DirectDataCollatorForRewardPreference(pad_token_id=99, pad_to_multiple_of=pad_to_multiple_of)
+    ref = TRLRewardDataCollatorForPreference(pad_token_id=99, pad_to_multiple_of=pad_to_multiple_of)
+
+    assert direct._try_collate_direct(examples) is not None
+    got = direct(examples)
+    expected = ref(raw)
+    assert set(got) == set(expected)
+    for key in expected:
+        assert got[key].dtype == expected[key].dtype, f"dtype mismatch on {key}"
+        assert torch.equal(got[key], expected[key]), f"value mismatch on {key}"
 
 
 if __name__ == "__main__":
