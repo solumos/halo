@@ -741,5 +741,75 @@ def test_chained_prefetch_headroom_gating_and_cleanup(monkeypatch):
         frozen_bank.clear_prefetched_frozen_bank()
 
 
+def test_persistent_priority_prefers_unprefetched_and_mxfp8_and_evicts_in_reverse(monkeypatch):
+    """Unprefetched banks (critical-path ``down_proj``) pin ahead of prefetched banks (``gate_up_proj``), MXFP8 pins
+    ahead of NVFP4 within each group, suffix order is preserved within each tier, and eviction drops lowest-priority
+    banks first."""
+    clear_persistent_bank_cache()
+    try:
+        gib = 1 << 30
+        dev = torch.device("cuda:0")
+        k_gu_nv = (0, 1, 101, 0, "nvfp4", (96, 4608, 4608), torch.bfloat16)
+        k_dn_nv = (0, 2, 102, 0, "nvfp4", (96, 4608, 2304), torch.bfloat16)
+        k_gu_mx = (0, 3, 103, 0, "mxfp8", (96, 4608, 4608), torch.bfloat16)
+        k_dn_mx_early = (0, 4, 104, 0, "mxfp8", (96, 4608, 2304), torch.bfloat16)
+        k_dn_mx_late = (0, 5, 105, 0, "mxfp8", (96, 4608, 2304), torch.bfloat16)
+        for key, sz in (
+            (k_gu_nv, 4 * gib),
+            (k_dn_nv, 2 * gib),
+            (k_gu_mx, 4 * gib),
+            (k_dn_mx_early, 2 * gib),
+            (k_dn_mx_late, 2 * gib),
+        ):
+            frozen_bank._bank_registered_bytes[key] = sz
+        frozen_bank._bank_was_prefetched[k_gu_nv] = 1
+        frozen_bank._bank_was_prefetched[k_gu_mx] = 3
+
+        # 6 GiB budget fits all three 2 GiB unprefetched banks (both MXFP8 then NVFP4), NOT prefetched 4 GiB banks.
+        allowed_6 = frozen_bank._select_suffix_allowed_keys_locked(0, 6 * gib)
+        assert allowed_6 == {k_dn_mx_late, k_dn_mx_early, k_dn_nv}
+
+        # 2 GiB budget picks the latest unprefetched MXFP8 bank first.
+        allowed_2 = frozen_bank._select_suffix_allowed_keys_locked(0, 2 * gib)
+        assert allowed_2 == {k_dn_mx_late}
+
+        # 10 GiB budget picks all three unprefetched banks (6 GiB) + prefetched MXFP8 (4 GiB), NOT prefetched NVFP4.
+        allowed_10 = frozen_bank._select_suffix_allowed_keys_locked(0, 10 * gib)
+        assert allowed_10 == {k_dn_mx_late, k_dn_mx_early, k_dn_nv, k_gu_mx}
+
+        # Eviction must drop prefetched NVFP4 first, keeping unprefetched MXFP8 pinned.
+        dummy_tensors = [torch.zeros(1) for _ in range(3)]
+        for t, (key, sz) in zip(
+            dummy_tensors, ((k_dn_mx_late, 2 * gib), (k_gu_nv, 4 * gib), (k_gu_mx, 4 * gib)), strict=True
+        ):
+            frozen_bank._persistent_cache[key] = frozen_bank._PersistentEntry(
+                data_id=id(t),
+                data_ref=weakref.ref(t),
+                scales_ref=weakref.ref(t),
+                global_ref=None,
+                data_ver=0,
+                scales_ver=0,
+                global_ver=0,
+                weight=t,
+                nbytes=sz,
+                device_index=0,
+                finalizer=weakref.finalize(t, lambda: None),
+            )
+        frozen_bank._persistent_allowed_keys[0] = {k_dn_mx_late, k_gu_nv, k_gu_mx}
+        frozen_bank._persistent_cache_bytes[0] = 10 * gib
+        frozen_bank._persistent_device_usable_total[0] = 140 * gib
+        frozen_bank._persistent_device_headroom[0] = 10 * gib
+        frozen_bank._persistent_device_budget[0] = 10 * gib
+        monkeypatch.setattr(torch.cuda, "memory_allocated", lambda _d: 133 * gib)
+        monkeypatch.setattr(torch.cuda, "memory_reserved", lambda _d: 133 * gib)
+        monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _d: (7 * gib, 140 * gib))
+        monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+        # live_free = 7 GiB < 0.75 * 10 = 7.5 GiB -> evicting only k_gu_nv (+4 GiB) restores live_free to 11 GiB.
+        frozen_bank._observe_and_evict_persistent(dev)
+        assert set(frozen_bank._persistent_cache.keys()) == {k_dn_mx_late, k_gu_mx}
+    finally:
+        clear_persistent_bank_cache()
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

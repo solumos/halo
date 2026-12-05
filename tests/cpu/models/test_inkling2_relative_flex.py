@@ -5,6 +5,7 @@ rows, the family's short convolutions on packed rows, and the resolver's choice 
 from __future__ import annotations
 
 import contextlib
+import types
 from unittest import mock
 
 import pytest
@@ -538,6 +539,53 @@ def test_a_pin_the_kernel_replaces_is_named_in_a_warning(monkeypatch, caplog):
         _resolve(monkeypatch, None, cuda=True)
         _resolve(monkeypatch, "eager", cuda=True)
         assert "ignoring attn_implementation" not in caplog.text
+
+
+def test_lockstep_frozen_fsdp_linear_guard_accepts_unsharded_and_rejects_unsafe():
+    """Lockstep frozen FSDP2 wraps ``base_layer`` as an ``nn.Linear`` subclass whose parent hook removes its hooks;
+    ``_is_plain_or_lockstep_frozen_linear`` must accept hook-free unsharded frozen groups while rejecting sharded,
+    trainable, custom-subclass, or hooked modules."""
+
+    class _FakeFSDPLinear(torch.nn.Linear):
+        def _get_fsdp_state(self):
+            return self._fake_state
+
+    class _CustomSubLinear(torch.nn.Linear):
+        pass
+
+    def _make_state(*, unsharded: bool = True, trainable: bool = False):
+        param = torch.nn.Parameter(torch.zeros(2, 2), requires_grad=trainable)
+        group = types.SimpleNamespace(
+            is_unsharded=unsharded,
+            fsdp_params=[types.SimpleNamespace(sharded_param=param)],
+        )
+        return types.SimpleNamespace(_fsdp_param_group=group)
+
+    plain = torch.nn.Linear(4, 4, bias=False)
+    assert inkling2_family._is_plain_or_lockstep_frozen_linear(plain)
+    h_plain = plain.register_forward_hook(lambda *_a: None)
+    assert not inkling2_family._is_plain_or_lockstep_frozen_linear(plain)
+    h_plain.remove()
+    assert not inkling2_family._is_plain_or_lockstep_frozen_linear(_CustomSubLinear(4, 4, bias=False))
+
+    fsdp_lin = _FakeFSDPLinear(4, 4, bias=False)
+    fsdp_lin.weight.requires_grad_(False)
+    fsdp_lin._fake_state = _make_state(unsharded=True, trainable=False)
+    assert inkling2_family._is_plain_or_lockstep_frozen_linear(fsdp_lin)
+
+    # Any attached forward or pre-forward hook must be rejected so FSDP2/user hooks are never skipped.
+    fwd_h = fsdp_lin.register_forward_hook(lambda *_a: None)
+    assert not inkling2_family._is_plain_or_lockstep_frozen_linear(fsdp_lin)
+    fwd_h.remove()
+    pre_h = fsdp_lin.register_forward_pre_hook(lambda *_a: None)
+    assert not inkling2_family._is_plain_or_lockstep_frozen_linear(fsdp_lin)
+    pre_h.remove()
+
+    # Sharded or trainable groups must be rejected.
+    fsdp_lin._fake_state = _make_state(unsharded=False, trainable=False)
+    assert not inkling2_family._is_plain_or_lockstep_frozen_linear(fsdp_lin)
+    fsdp_lin._fake_state = _make_state(unsharded=True, trainable=True)
+    assert not inkling2_family._is_plain_or_lockstep_frozen_linear(fsdp_lin)
 
 
 if __name__ == "__main__":

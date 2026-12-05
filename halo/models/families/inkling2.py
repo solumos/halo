@@ -214,6 +214,25 @@ def _has_module_hooks(module: nn.Module) -> bool:
     )
 
 
+def _is_plain_or_lockstep_frozen_linear(module: nn.Module) -> bool:
+    """True for a plain hook-free ``nn.Linear`` or an unsharded lockstep-frozen FSDP2 ``nn.Linear`` subclass whose
+    parent hook removed its own hooks and left ``nn.Linear.forward`` intact."""
+    if "forward" in module.__dict__ or _has_module_hooks(module):
+        return False
+    if type(module) is nn.Linear:
+        return True
+    get_state = getattr(module, "_get_fsdp_state", None)
+    if not (isinstance(module, nn.Linear) and type(module).forward is nn.Linear.forward and callable(get_state)):
+        return False
+    state = get_state()
+    group = getattr(state, "_fsdp_param_group", None)
+    return (
+        group is not None
+        and bool(getattr(group, "is_unsharded", False))
+        and not any(p.sharded_param.requires_grad for p in group.fsdp_params)
+    )
+
+
 class _FusedFrozenBaseLoraLinear(torch.autograd.Function):
     """Fused ``base(x) + scaling * lora_B(lora_A(x))`` for a frozen bias-free base with active dropout-free LoRA:
     uses in-place ``addmm_`` in forward (1 ``[N, out]`` buffer instead of 4) and scales only the rank-``r`` hidden
@@ -317,7 +336,11 @@ def _extract_fused_lora_params(
     base_layer = linear.base_layer
     lora_a = linear.lora_A[adapter]
     lora_b = linear.lora_B[adapter]
-    if type(base_layer) is not nn.Linear or type(lora_a) is not nn.Linear or type(lora_b) is not nn.Linear:
+    if (
+        not _is_plain_or_lockstep_frozen_linear(base_layer)
+        or type(lora_a) is not nn.Linear
+        or type(lora_b) is not nn.Linear
+    ):
         return None
     if base_layer.bias is not None or lora_a.bias is not None or lora_b.bias is not None:
         return None
@@ -325,11 +348,9 @@ def _extract_fused_lora_params(
         return None
     if (
         _has_module_hooks(linear)
-        or _has_module_hooks(base_layer)
         or _has_module_hooks(lora_a)
         or _has_module_hooks(lora_b)
         or "forward" in linear.__dict__
-        or "forward" in base_layer.__dict__
         or "forward" in lora_a.__dict__
         or "forward" in lora_b.__dict__
     ):
@@ -357,16 +378,11 @@ def _extract_fused_lora_params(
 
 
 def _extract_fused_frozen_linear_weight(linear: nn.Module, x: torch.Tensor) -> tuple[torch.Tensor, torch.dtype] | None:
-    """Return ``(weight, compute_dtype)`` for a plain frozen bias-free hook-free ``nn.Linear`` on CUDA; else None."""
+    """Return ``(weight, compute_dtype)`` for a frozen bias-free hook-free ``nn.Linear`` (plain or lockstep-frozen
+    FSDP2) on CUDA; else None."""
     if not x.is_cuda or x.dtype not in (torch.bfloat16, torch.float16, torch.float32) or x.ndim < 2 or x.numel() == 0:
         return None
-    if (
-        type(linear) is not nn.Linear
-        or linear.bias is not None
-        or linear.weight.requires_grad
-        or "forward" in linear.__dict__
-        or _has_module_hooks(linear)
-    ):
+    if not _is_plain_or_lockstep_frozen_linear(linear) or linear.bias is not None or linear.weight.requires_grad:
         return None
     w = linear.weight
     if (

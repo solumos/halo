@@ -95,6 +95,7 @@ _persistent_allowed_keys: dict[int, set[_PersistentKey]] = {}
 _bank_step_state: dict[_PersistentKey, tuple[int, int, bool]] = {}
 _bank_registered_bytes: dict[_PersistentKey, int] = {}
 _bank_step_finalizers: dict[_PersistentKey, weakref.finalize] = {}
+_bank_was_prefetched: dict[_PersistentKey, int] = {}
 # One side-stream prefetch slot per CUDA device to overlap gate_up dequant with router + DeepEP dispatch + permute,
 # plus an optional paired next-bank (down_proj) to launch ahead of gate_up_proj's compute-bound grouped_mm.
 _prefetch_lock = threading.Lock()
@@ -377,6 +378,8 @@ def _finalize_bank_step_state(key: _PersistentKey, expected_data_id: int) -> Non
             _bank_step_state.pop(key, None)
             _bank_registered_bytes.pop(key, None)
             _bank_step_finalizers.pop(key, None)
+            if _bank_was_prefetched.get(key) == expected_data_id:
+                _bank_was_prefetched.pop(key, None)
             if (allowed := _persistent_allowed_keys.get(key[0])) is not None:
                 allowed.discard(key)
 
@@ -409,16 +412,25 @@ def _device_min_registered_bank_bytes_locked(dev: int) -> int:
     return min(sizes) if sizes else 0
 
 
+def _persistent_bank_priority_tier(key: _PersistentKey) -> int:
+    """Lower tier pins first: unprefetched banks sit on the critical path (e.g. ``down_proj``) while prefetched banks
+    overlap with dispatch/permute, and MXFP8 dequantizes slower than NVFP4."""
+    pref_id = _bank_was_prefetched.get(key)
+    state = _bank_step_state.get(key)
+    is_prefetched = pref_id is not None and (state is None or state[0] == pref_id)
+    return (2 if is_prefetched else 0) + (0 if key[4] == "mxfp8" else 1)
+
+
 def _select_suffix_allowed_keys_locked(dev: int, budget: int) -> set[_PersistentKey]:
-    """Select the suffix of registered banks (late/MXFP8 layers first) that fits within ``budget`` so pinning
-    eliminates the final layer's transient bank allocation at global peak VRAM."""
+    """Select registered banks that fit within ``budget`` by priority tier (unprefetched MXFP8 -> unprefetched NVFP4 ->
+    prefetched MXFP8 -> prefetched NVFP4), keeping late/suffix layers first within each tier."""
     if budget <= 0:
         return set()
     allowed: set[_PersistentKey] = set()
     remaining = budget
-    for key, nbytes in reversed(list(_bank_registered_bytes.items())):
-        if key[0] != dev:
-            continue
+    candidates = [(key, nbytes) for key, nbytes in reversed(list(_bank_registered_bytes.items())) if key[0] == dev]
+    candidates.sort(key=lambda item: _persistent_bank_priority_tier(item[0]))
+    for key, nbytes in candidates:
         if nbytes <= remaining:
             allowed.add(key)
             remaining -= nbytes
@@ -465,7 +477,7 @@ def _observe_and_evict_persistent(
     device: torch.device, *, observe_peak: bool = True, extra_alloc_bytes: int = 0
 ) -> None:
     """Track steady-state non-cache peak allocated VRAM during the final warmup step, refresh usable VRAM periodically
-    to detect non-PyTorch CUDA allocations, and evict lowest-index cached banks immediately if live free VRAM dips
+    to detect non-PyTorch CUDA allocations, and evict lowest-priority cached banks immediately if live free VRAM dips
     below the eviction threshold."""
     if device.type != "cuda":
         return
@@ -496,8 +508,10 @@ def _observe_and_evict_persistent(
         live_free = cuda_free + max(0, reserved - allocated)
         if live_free >= int(headroom * _PERSISTENT_CACHE_EVICT_RATIO):
             return
-        # Evict lowest-index (earliest inserted) cached layers first, keeping the peak-saving suffix pinned longest.
+        # Evict lowest-priority (prefetched NVFP4 -> prefetched MXFP8 -> unprefetched NVFP4 -> unprefetched MXFP8),
+        # earliest-inserted layers first, keeping the critical-path peak-saving suffix pinned longest.
         evict_keys = [key for key, entry in list(_persistent_cache.items()) if entry.device_index == dev]
+        evict_keys.sort(key=lambda key: -_persistent_bank_priority_tier(key))
         evicted_any = False
         allowed = _persistent_allowed_keys.get(dev)
         for key in evict_keys:
@@ -575,6 +589,8 @@ def _maybe_store_persistent_weight(bank: FrozenExpertBank, weight: torch.Tensor,
             old_fin = _bank_step_finalizers.pop(key, None)
             if old_fin is not None:
                 old_fin.detach()
+            if _bank_was_prefetched.get(key) not in (None, data_id):
+                _bank_was_prefetched.pop(key, None)
             completed = 0
             _bank_step_state[key] = (data_id, completed, True)
             _bank_registered_bytes[key] = nbytes
@@ -634,6 +650,7 @@ def clear_persistent_bank_cache() -> None:
         _bank_step_state.clear()
         _bank_registered_bytes.clear()
         _bank_step_finalizers.clear()
+        _bank_was_prefetched.clear()
     clear_prefetched_frozen_bank()
     if _current_graph_task_id() == -1:
         with _recompute_cache_lock:
@@ -748,6 +765,8 @@ def prefetch_frozen_bank(
         dequantize_bank_triton(bank.data, bank.scales, bank.global_scale, bank.quant_format, out=raw)
         done_event.record(stream)
     global_ver = 0 if bank.global_scale is None else bank.global_scale._version
+    with _persistent_cache_lock:
+        _bank_was_prefetched[key] = id(bank.data)
     with _prefetch_lock:
         if next_bank is not None:
             _chained_prefetch_next[dev] = (key, id(bank.data), next_bank)
