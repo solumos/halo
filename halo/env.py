@@ -138,6 +138,26 @@ def uses_fsdp_forward_prefetch() -> bool:
     return env_flag("HALO_FSDP_FORWARD_PREFETCH", True)
 
 
+def uses_triton_direct_launch() -> bool:
+    """Whether cached Triton kernels invoke ``CompiledKernel.run`` directly to bypass Python JIT dispatch."""
+    return env_flag("HALO_TRITON_DIRECT_LAUNCH", True)
+
+
+def uses_gemma4_fused_layer() -> bool:
+    """Whether Gemma 4 decoder layers fuse the shared-residual RMSNorms on long batches."""
+    return env_flag("HALO_FUSED_GEMMA4_LAYER", True)
+
+
+def uses_gemma4_fused_gate_up() -> bool:
+    """Whether Gemma 4 dense MLPs concatenate ``gate_proj`` and ``up_proj`` weights into one GEMM + packed GLU."""
+    return env_flag("HALO_GEMMA4_FUSED_GATE_UP", True)
+
+
+def uses_gemma4_mlp_overlap() -> bool:
+    """Whether Gemma 4 decoder layers overlap the sibling dense MLP branch with EP MoE on a side CUDA stream."""
+    return env_flag("HALO_GEMMA4_MLP_OVERLAP", False)
+
+
 def watchdog_bounded_seconds() -> float:
     """Longest a rank may block in one rollout call, since every peer waits at the next collective."""
     return nccl_timeout().total_seconds() * WATCHDOG_WARN_FRACTION

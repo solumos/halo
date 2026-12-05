@@ -7,8 +7,12 @@ import torch
 from transformers import Gemma4ForCausalLM, Gemma4TextConfig
 from transformers.models.gemma4 import modeling_gemma4
 
-from halo.kernels.fused_rotary import fused_rotary_bshd_to_bhsd, supports_fused_rotary
-from halo.models.families.gemma4 import UPSTREAM_ATTENTION_FORWARD, apply_gemma4_patches
+from halo.kernels.fused_rotary import fused_rotary_bshd_to_bhsd, fused_rotary_qk_bshd_to_bhsd, supports_fused_rotary
+from halo.models.families.gemma4 import (
+    UPSTREAM_ATTENTION_FORWARD,
+    UPSTREAM_DECODER_LAYER_FORWARD,
+    apply_gemma4_patches,
+)
 
 
 def test_fused_rotary_cpu_fallback_matches_eager_bitwise():
@@ -34,6 +38,30 @@ def test_fused_rotary_cpu_fallback_matches_eager_bitwise():
 
             assert torch.equal(out, ref)
             assert torch.equal(x.grad, x_ref.grad)
+
+
+def test_fused_rotary_qk_cpu_fallback_matches_eager_bitwise():
+    torch.manual_seed(1)
+    q = torch.randn(2, 11, 8, 32, dtype=torch.bfloat16, requires_grad=True)
+    k = torch.randn(2, 11, 2, 32, dtype=torch.bfloat16, requires_grad=True)
+    cos = torch.randn(1, 11, 32, dtype=torch.bfloat16)
+    sin = torch.randn(1, 11, 32, dtype=torch.bfloat16)
+    gq = torch.randn(2, 8, 11, 32, dtype=torch.bfloat16)
+    gk = torch.randn(2, 2, 11, 32, dtype=torch.bfloat16)
+
+    oq, ok = fused_rotary_qk_bshd_to_bhsd(q, k, cos, sin)
+    (oq * gq).sum().add((ok * gk).sum()).backward()
+
+    q_ref = q.detach().clone().requires_grad_(True)
+    k_ref = k.detach().clone().requires_grad_(True)
+    rq = modeling_gemma4.apply_rotary_pos_emb(q_ref, cos, sin, unsqueeze_dim=2).transpose(1, 2)
+    rk = modeling_gemma4.apply_rotary_pos_emb(k_ref, cos, sin, unsqueeze_dim=2).transpose(1, 2)
+    (rq * gq).sum().add((rk * gk).sum()).backward()
+
+    assert torch.equal(oq, rq)
+    assert torch.equal(ok, rk)
+    assert torch.equal(q.grad, q_ref.grad)
+    assert torch.equal(k.grad, k_ref.grad)
 
 
 def test_supports_fused_rotary_guards():
@@ -65,8 +93,9 @@ def test_apply_gemma4_patches_is_idempotent_and_matches_upstream():
     torch.manual_seed(0)
     ids = torch.randint(3, 256, (2, 12))
 
-    # Restore upstream forward if another test already ran apply_gemma4_patches.
+    # Restore upstream forwards if another test already ran apply_gemma4_patches.
     modeling_gemma4.Gemma4TextAttention.forward = UPSTREAM_ATTENTION_FORWARD
+    modeling_gemma4.Gemma4TextDecoderLayer.forward = UPSTREAM_DECODER_LAYER_FORWARD
     ref_model = Gemma4ForCausalLM(cfg).to(torch.bfloat16)
     cand_model = Gemma4ForCausalLM(cfg).to(torch.bfloat16)
     cand_model.load_state_dict(ref_model.state_dict())

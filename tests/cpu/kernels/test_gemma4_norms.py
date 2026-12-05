@@ -1,0 +1,101 @@
+#!/usr/bin/env python
+"""CPU tests for Gemma 4 hybrid 0-ULP triple-RMSNorm (unweighted router norm) and decoder-layer patch guards."""
+
+from __future__ import annotations
+
+import pytest
+import torch
+from transformers import Gemma4ForCausalLM, Gemma4TextConfig
+from transformers.models.gemma4 import modeling_gemma4
+
+from halo.kernels.gemma4_norms import supports_triple_rmsnorm, triple_rmsnorm
+from halo.models.families.gemma4 import (
+    UPSTREAM_ATTENTION_FORWARD,
+    UPSTREAM_DECODER_LAYER_FORWARD,
+    apply_gemma4_patches,
+)
+
+
+def test_triple_rmsnorm_cpu_fallback_matches_three_native_norms():
+    torch.manual_seed(0)
+    x = torch.randn(2, 7, 64, dtype=torch.bfloat16, requires_grad=True)
+    w1 = torch.randn(64, dtype=torch.bfloat16, requires_grad=True)
+    w2 = torch.randn(64, dtype=torch.bfloat16, requires_grad=True)
+    eps = 1e-6
+
+    y1, y2, y3 = triple_rmsnorm(x, w1, w2, eps)
+    g1, g2, g3 = torch.randn_like(y1), torch.randn_like(y2), torch.randn_like(y3)
+    (y1 * g1 + y2 * g2 + y3 * g3).sum().backward()
+
+    x_ref = x.detach().clone().requires_grad_(True)
+    w1_ref = w1.detach().clone().requires_grad_(True)
+    w2_ref = w2.detach().clone().requires_grad_(True)
+    r1 = torch.nn.functional.rms_norm(x_ref, (64,), w1_ref, eps)
+    r2 = torch.nn.functional.rms_norm(x_ref, (64,), w2_ref, eps)
+    r3 = torch.nn.functional.rms_norm(x_ref, (64,), None, eps)
+    (r1 * g1 + r2 * g2 + r3 * g3).sum().backward()
+
+    assert torch.equal(y1, r1)
+    assert torch.equal(y2, r2)
+    assert torch.equal(y3, r3)
+    torch.testing.assert_close(x.grad, x_ref.grad, rtol=1e-3, atol=1e-3)
+    torch.testing.assert_close(w1.grad, w1_ref.grad, rtol=1e-3, atol=1e-3)
+    torch.testing.assert_close(w2.grad, w2_ref.grad, rtol=1e-3, atol=1e-3)
+
+
+def test_supports_triple_rmsnorm_rejects_cpu_and_kill_switch(monkeypatch):
+    x = torch.randn(2, 8, 64, dtype=torch.bfloat16)
+    w1 = torch.ones(64, dtype=torch.bfloat16)
+    w2 = torch.ones(64, dtype=torch.bfloat16)
+    assert not supports_triple_rmsnorm(x, w1, w2)
+    monkeypatch.setenv("HALO_FUSED_GEMMA4_LAYER", "0")
+    assert not supports_triple_rmsnorm(x, w1, w2)
+
+
+def test_gemma4_decoder_layer_patch_matches_upstream_with_moe_enabled():
+    cfg = Gemma4TextConfig(
+        vocab_size=128,
+        hidden_size=64,
+        intermediate_size=128,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=16,
+        global_head_dim=32,
+        sliding_window=8,
+        layer_types=["sliding_attention", "full_attention"],
+        attention_k_eq_v=False,
+        num_kv_shared_layers=0,
+        hidden_size_per_layer_input=0,
+        enable_moe_block=True,
+        num_experts=8,
+        top_k_experts=2,
+        moe_intermediate_size=32,
+        use_cache=False,
+    )
+    cfg._attn_implementation = "sdpa"
+    torch.manual_seed(42)
+    ids = torch.randint(3, 128, (2, 10))
+
+    modeling_gemma4.Gemma4TextAttention.forward = UPSTREAM_ATTENTION_FORWARD
+    modeling_gemma4.Gemma4TextDecoderLayer.forward = UPSTREAM_DECODER_LAYER_FORWARD
+    ref_model = Gemma4ForCausalLM(cfg).to(torch.bfloat16)
+    cand_model = Gemma4ForCausalLM(cfg).to(torch.bfloat16)
+    cand_model.load_state_dict(ref_model.state_dict())
+
+    ref_loss = ref_model(input_ids=ids, labels=ids, use_cache=False).loss
+    ref_loss.backward()
+
+    apply_gemma4_patches()
+    apply_gemma4_patches()
+    cand_loss = cand_model(input_ids=ids, labels=ids, use_cache=False).loss
+    cand_loss.backward()
+
+    assert torch.equal(cand_loss, ref_loss)
+    for (n, p_ref), (_, p_cand) in zip(ref_model.named_parameters(), cand_model.named_parameters(), strict=True):
+        if p_ref.grad is not None:
+            assert torch.equal(p_cand.grad, p_ref.grad), f"grad mismatch on {n}"
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

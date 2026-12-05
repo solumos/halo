@@ -78,8 +78,12 @@ def _norm_epsilon(module: nn.Module) -> float:
 def native_rms_norm_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
     """``x * rsqrt(mean(x²) + eps) * w`` through torch's fused kernel. Gemma mode multiplies the weight inside it in
     fp32; llama mode casts the normalized activations back first and multiplies in the activation dtype."""
+    eps = self.__dict__.get("_halo_rms_eps")
+    if eps is None:
+        eps = _norm_epsilon(self)
+        self.__dict__["_halo_rms_eps"] = eps
     weight = self.weight if getattr(self, "with_scale", True) else None
-    shape, eps = (hidden_states.shape[-1],), _norm_epsilon(self)
+    shape = (hidden_states.shape[-1],)
     if self.native_rms_casting_mode == "llama":
         normed = torch.nn.functional.rms_norm(hidden_states, shape, None, eps)
         return normed if weight is None else weight * normed
@@ -179,9 +183,10 @@ def _fused_glu_mlp_class(original: type) -> type:
             setattr(self, _GLU_MUL_ATTR, resolve_fused_glu_mul(getattr(self, "act_fn", None)))
 
         def forward(self, x: torch.Tensor) -> torch.Tensor:
-            if getattr(self, _GLU_MUL_ATTR) is None:
+            fused_mul = getattr(self, _GLU_MUL_ATTR)
+            if fused_mul is None:
                 return original.forward(self, x)
-            return _fused_glu_forward(self, x)
+            return self.down_proj(fused_mul(self.gate_proj(x), self.up_proj(x)))
 
     return _rebrand(_FusedGluMLP, original, "glu_mlp")
 

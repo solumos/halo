@@ -4,19 +4,24 @@ weight gradients in fp32 across chunks without materializing a full ``[N, V]`` l
 
 from __future__ import annotations
 
+import functools
+
 import torch
 import triton
 import triton.language as tl
 from torch.autograd.function import once_differentiable
 from triton.language.extra.libdevice import tanh
 
-from halo.env import env_positive_int
+from halo.env import env_int
 from halo.kernels.fp32_matmul import mm_fp32, to_autocast_dtype
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
+from halo.kernels.triton_launch import launch_triton_kernel
 
-# 3,072 rows x 262,144 vocab is 1.5 GiB in bf16: stays within the existing fp32+bf16 d_weight memory envelope while
-# cutting multi-chunk d_weight_fp32 and lm_head.weight streaming passes by 33%.
+# 3,072 rows x 262,144 vocab is 1.5 GiB in bf16 on 80 GiB GPUs; >=120 GiB GPUs (H200/B200/B300) promote to 6,144 rows
+# (3.0 GiB), halving multi-chunk lm_head.weight and d_weight_fp32 streaming passes at batch=max.
 DEFAULT_FLCE_CHUNK_ROWS = 3072
+_LARGE_VRAM_FLCE_CHUNK_ROWS = 6144
+_LARGE_VRAM_MIN_BYTES = 120 * 2**30
 # Up to 5,632 rows (2.8 GiB in bf16 at 262k vocab) avoids allocating the 2.95 GB fp32 grad_weight accumulator when a
 # default-chunk call fits in one chunk (lower peak memory than 2 chunks + fp32 accum and cuts 16 GB of HBM traffic).
 _SINGLE_CHUNK_MAX_ROWS = 5632
@@ -47,12 +52,24 @@ def _plan_chunk_rows(n_valid: int, max_chunk_rows: int, vocab_size: int, elem_by
     return balanced
 
 
-def resolve_flce_chunk_rows() -> int:
+@functools.cache
+def _device_total_memory_bytes(device_index: int) -> int:
+    return int(torch.cuda.get_device_properties(device_index).total_memory)
+
+
+def resolve_flce_chunk_rows(device: torch.device | None = None) -> int:
     """Maximum supervised rows projected per chunk, read at call time so env overrides take effect."""
-    return env_positive_int("HALO_FLCE_CHUNK_ROWS", DEFAULT_FLCE_CHUNK_ROWS)
+    override = env_int("HALO_FLCE_CHUNK_ROWS", None)
+    if override is not None and override >= 1:
+        return override
+    if device is not None and device.type == "cuda":
+        idx = device.index if device.index is not None else torch.cuda.current_device()
+        if _device_total_memory_bytes(idx) >= _LARGE_VRAM_MIN_BYTES:
+            return _LARGE_VRAM_FLCE_CHUNK_ROWS
+    return DEFAULT_FLCE_CHUNK_ROWS
 
 
-@triton.jit(do_not_specialize=["n_rows", "vocab_size", "stride_row"])
+@triton.jit(do_not_specialize=["n_rows", "vocab_size", "stride_row", "ignore_index"])
 def _chunk_ce_fwd_bwd_kernel(
     logits_ptr,
     targets_ptr,
@@ -96,8 +113,9 @@ def _chunk_ce_fwd_bwd_kernel(
     for col_start in range(0, vocab_size, BLOCK_V):
         cols = col_start + tl.arange(0, BLOCK_V)
         mask = cols < vocab_size
+        # Retain logits in L2 for Pass 2 rather than evicting them immediately.
         x = tl.load(
-            logits_ptr + row_offset + cols, mask=mask, other=-float("inf"), eviction_policy="evict_first"
+            logits_ptr + row_offset + cols, mask=mask, other=-float("inf"), eviction_policy="evict_last"
         ).to(tl.float32)
         if HAS_SOFTCAP:
             x = softcap * tanh(x * inv_softcap)
@@ -108,10 +126,10 @@ def _chunk_ce_fwd_bwd_kernel(
         d_i = tl.where(d_i == 0.0, 0.0, d_i * tl.exp(m_i - new_max)) + tl.sum(tl.exp(x - new_max), axis=0)
         m_i = new_max
         if RETURN_ACC:
-            block_argmax = col_start + tl.argmax(x, axis=0)
-            better = block_max > best_val
-            best_val = tl.where(better, block_max, best_val)
-            best_idx = tl.where(better, block_argmax, best_idx)
+            # CTA-uniform guard skips ~87.5% of 16-warp argmax reductions with identical strict-greater tie breaking.
+            if block_max > best_val:
+                best_val = block_max
+                best_idx = col_start + tl.argmax(x, axis=0)
 
     lse = m_i + tl.log(d_i)
     tl.store(loss_ptr + row, lse - target_logit)
@@ -177,8 +195,12 @@ def _scale_cast_fp32(src: torch.Tensor, scale: torch.Tensor, out_dtype: torch.dt
     n_elements = src_c.numel()
     if n_elements > 0:
         n_ctas = min(triton.cdiv(n_elements, _SCALE_BLOCK), _SCALE_MAX_CTAS)
-        _scale_cast_kernel[(n_ctas,)](
-            src_c, scale, dst, n_elements, n_ctas * _SCALE_BLOCK, BLOCK_SIZE=_SCALE_BLOCK, num_warps=8
+        launch_triton_kernel(
+            _scale_cast_kernel,
+            (n_ctas,),
+            (src_c, scale, dst, n_elements, n_ctas * _SCALE_BLOCK),
+            constexprs=(("BLOCK_SIZE", _SCALE_BLOCK),),
+            num_warps=8,
         )
     return dst
 
@@ -191,8 +213,12 @@ def _scale_in_place_if_not_one(tensor: torch.Tensor, scale: torch.Tensor) -> Non
     if n_elements == 0:
         return
     n_ctas = min(triton.cdiv(n_elements, _SCALE_BLOCK), _SCALE_MAX_CTAS)
-    _scale_if_not_one_kernel[(n_ctas,)](
-        tensor, scale, n_elements, n_ctas * _SCALE_BLOCK, BLOCK_SIZE=_SCALE_BLOCK, num_warps=8
+    launch_triton_kernel(
+        _scale_if_not_one_kernel,
+        (n_ctas,),
+        (tensor, scale, n_elements, n_ctas * _SCALE_BLOCK),
+        constexprs=(("BLOCK_SIZE", _SCALE_BLOCK),),
+        num_warps=8,
     )
 
 
@@ -214,22 +240,28 @@ def _chunk_ce_fwd_bwd_cuda(
     cap = float(softcap) if has_softcap else 0.0
     inv_cap = (1.0 / cap) if has_softcap else 0.0
     apply_scale = grad_scale is not None
-    _chunk_ce_fwd_bwd_kernel[(n_rows,)](
-        logits,
-        targets,
-        losses,
-        correct,
-        grad_scale if apply_scale else losses,
-        n_rows,
-        vocab_size,
-        logits.stride(0),
-        cap,
-        inv_cap,
-        ignore_index,
-        HAS_SOFTCAP=has_softcap,
-        RETURN_ACC=return_accuracy,
-        APPLY_GRAD_SCALE=apply_scale,
-        BLOCK_V=_BLOCK_V,
+    launch_triton_kernel(
+        _chunk_ce_fwd_bwd_kernel,
+        (n_rows,),
+        (
+            logits,
+            targets,
+            losses,
+            correct,
+            grad_scale if apply_scale else losses,
+            n_rows,
+            vocab_size,
+            logits.stride(0),
+            cap,
+            inv_cap,
+            ignore_index,
+        ),
+        constexprs=(
+            ("HAS_SOFTCAP", has_softcap),
+            ("RETURN_ACC", return_accuracy),
+            ("APPLY_GRAD_SCALE", apply_scale),
+            ("BLOCK_V", _BLOCK_V),
+        ),
         num_warps=_NUM_WARPS,
     )
     return losses, (correct if return_accuracy else None)
@@ -475,7 +507,7 @@ def coarse_chunk_fused_linear_cross_entropy(
     if flat_hidden.dtype != weight.dtype:
         flat_hidden = flat_hidden.to(weight.dtype)
 
-    resolved_chunk = resolve_flce_chunk_rows() if chunk_rows is None else chunk_rows
+    resolved_chunk = resolve_flce_chunk_rows(flat_hidden.device) if chunk_rows is None else chunk_rows
     with torch.autocast(flat_hidden.device.type, enabled=False):
         loss, accuracy = _CoarseChunkFusedLinearCE.apply(
             flat_hidden,

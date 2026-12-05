@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import functools
 import logging
+import weakref
 
 import torch
 import torch.nn.functional as F
@@ -36,9 +37,6 @@ from halo.models.attention.selection import (
 logger = logging.getLogger(__name__)
 
 SDPA_FLEX_SLIDING = "sdpa_flex_sliding"
-
-# A call carrying any of these keeps SDPA.
-_SDPA_ONLY_KWARGS = ("s_aux", "softcap", "position_bias")
 
 # Saved for backward per score: the fp32 softmax output and the 16-bit weights.
 _SAVED_BYTES_PER_SCORE = 6
@@ -91,6 +89,7 @@ _compiled_flex_batched = torch.compile(flex_attention, dynamic=True)
 
 # The deterministic-algorithms mode the warm-up compiled under, ``None`` in a process that ran none.
 _warmed_deterministic: bool | None = None
+_flex_call_cache: weakref.WeakKeyDictionary[torch.nn.Module, AttentionCall | None] = weakref.WeakKeyDictionary()
 
 _warned_unwarmed_calls: set[tuple] = set()
 _sliding_block_mask_cache: dict[tuple[int, int, torch.device], BlockMask] = {}
@@ -527,7 +526,9 @@ def _block_sparse_attention(
                 enable_gqa=enable_gqa,
                 kernel_options=kernel_options,
             )
-        return out[:, :, :q_len].transpose(1, 2).contiguous()
+        if out.shape[-2] != q_len:
+            out = out[:, :, :q_len]
+        return out.transpose(1, 2).contiguous()
     rows = zip(_padded_rows(query), _padded_rows(key), _padded_rows(value), block_masks, strict=True)
     with torch.set_grad_enabled(records_grad), torch.autocast(query.device.type, enabled=False):
         out = torch.cat(
@@ -544,7 +545,9 @@ def _block_sparse_attention(
                 for q, k, v, block_mask in rows
             ]
         )
-    return out[:, :, :q_len].transpose(1, 2).contiguous()
+    if out.shape[-2] != q_len:
+        out = out[:, :, :q_len]
+    return out.transpose(1, 2).contiguous()
 
 
 class _Fp32ScoreMatmul(torch.autograd.Function):
@@ -688,8 +691,16 @@ def _flex_runs(call: AttentionCall) -> bool:
 
 
 def _flex_call(module: torch.nn.Module) -> AttentionCall | None:
+    try:
+        if module in _flex_call_cache:
+            return _flex_call_cache[module]
+    except TypeError:
+        call = attention_call(module)
+        return call if call is not None and _flex_runs(call) else None
     call = attention_call(module)
-    return call if call is not None and _flex_runs(call) else None
+    resolved = call if call is not None and _flex_runs(call) else None
+    _flex_call_cache[module] = resolved
+    return resolved
 
 
 def _flex_serves(
@@ -828,16 +839,16 @@ def _flash_sliding_window(
     """``(use_flash, active_window)`` for pure-causal ``D <= 256`` sliding layers. ``active_window`` is ``None``
     when ``seq <= sliding_window`` (no window mask needed) and ``sliding_window`` on Hopper FA3 past the window."""
     if (
-        not sliding_flash_attn_enabled()
-        or sliding_window is None
+        sliding_window is None
         or not causal
-        or torch.are_deterministic_algorithms_enabled()
         or query.shape[-1] != value.shape[-1]
         or not _flex_widths(query.shape[-1], value.shape[-1])
         or query.shape[-2] != key.shape[-2]
         or query.shape[-2] != value.shape[-2]
         or query.shape[1] % key.shape[1] != 0
         or not (query.dtype in (torch.bfloat16, torch.float16) or torch.is_autocast_enabled(query.device.type))
+        or not sliding_flash_attn_enabled()
+        or torch.are_deterministic_algorithms_enabled()
     ):
         return False, None
     seq = query.shape[-2]
@@ -855,12 +866,12 @@ def _flash_sliding_window(
 
 def _tiled_wide_serves(query: torch.Tensor, key: torch.Tensor) -> bool:
     return (
-        tiled_wide_attn_enabled()
-        and query.shape[-1] > FLASH_MAX_HEAD_DIM
+        query.shape[-1] > FLASH_MAX_HEAD_DIM
         and query.shape[-2] == key.shape[-2]
         and query.shape[-2] >= _TILED_WIDE_MIN_SEQ
         and query.shape[1] % key.shape[1] == 0
         and (query.dtype in (torch.bfloat16, torch.float16) or torch.is_autocast_enabled(query.device.type))
+        and tiled_wide_attn_enabled()
     )
 
 
@@ -888,7 +899,7 @@ def flex_sliding_attention(
         and not kwargs.get("output_attentions", False)
         and boolean_mask
         and getattr(module, "is_causal", False)
-        and all(kwargs.get(name) is None for name in _SDPA_ONLY_KWARGS)
+        and (not kwargs or (kwargs.get("s_aux") is None and kwargs.get("softcap") is None and kwargs.get("position_bias") is None))
     )
     mem_efficient_only = (
         eligible

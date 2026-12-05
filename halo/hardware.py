@@ -19,32 +19,55 @@ _CGROUP_ROOT = "/sys/fs/cgroup"
 _PROC_SELF_CGROUP = "/proc/self/cgroup"
 
 
+# Captured at import so monkeypatched test stubs bypass the cached device-capability lookup.
+_ORIG_CUDA_IS_AVAILABLE = torch.cuda.is_available
+_ORIG_CUDA_GET_DEVICE_CAPABILITY = torch.cuda.get_device_capability
+_cached_device_capability: tuple[int, int] | None = None
+_device_capability_probed = False
+
+
+def _device_capability() -> tuple[int, int] | None:
+    global _cached_device_capability, _device_capability_probed
+    if (
+        torch.cuda.is_available is _ORIG_CUDA_IS_AVAILABLE
+        and torch.cuda.get_device_capability is _ORIG_CUDA_GET_DEVICE_CAPABILITY
+    ):
+        if not _device_capability_probed:
+            _cached_device_capability = (
+                torch.cuda.get_device_capability() if torch.cuda.is_available() else None
+            )
+            _device_capability_probed = True
+        return _cached_device_capability
+    return torch.cuda.get_device_capability() if torch.cuda.is_available() else None
+
+
 def current_device() -> torch.device:
     return torch.device("cuda", torch.cuda.current_device()) if torch.cuda.is_available() else torch.device("cpu")
 
 
 def is_blackwell_gpu() -> bool:
     """Data-center Blackwell (SM100+), the FA4 architecture; open-ended so a later SM keeps FA4."""
-    return torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 10
+    cap = _device_capability()
+    return cap is not None and cap[0] >= 10
 
 
 def is_hopper_gpu() -> bool:
     """Hopper (SM90), the FA3 architecture."""
-    return torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 9
+    cap = _device_capability()
+    return cap is not None and cap[0] == 9
 
 
 def supports_flash_attention() -> bool:
     """Ampere (SM80) or newer, the floor of every FlashAttention build."""
-    return torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 8
+    cap = _device_capability()
+    return cap is not None and cap[0] >= 8
 
 
 def supports_grouped_mm() -> bool:
     """SM90+ compute capability. A failing read propagates: the answer picks the expert weight layout, and a rank
     answering differently from its peers would hang the expert all-gather."""
-    if not torch.cuda.is_available():
-        return False
-    major, minor = torch.cuda.get_device_capability()
-    return (major * 10 + minor) >= 90
+    cap = _device_capability()
+    return cap is not None and (cap[0] * 10 + cap[1]) >= 90
 
 
 @dataclass(frozen=True)
