@@ -1473,12 +1473,12 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
             and (transform.softcap is not None or transform.vocab_size is not None)
             and (labels is not None or shift_labels is not None)
             and not torch.compiler.is_compiling()
-            and torch.cuda.get_sync_debug_mode() == 0
         ):
             src_labels = shift_labels if shift_labels is not None else labels
             if (
                 isinstance(src_labels, torch.Tensor)
                 and src_labels.is_cuda
+                and torch.cuda.get_sync_debug_mode() == 0
                 and not torch.cuda.is_current_stream_capturing()
             ):
                 ignore_idx = kwargs.get("ignore_index", LABEL_IGNORE_INDEX)

@@ -60,9 +60,22 @@ for use_softmax in (False, True):
                     norm_eps=eps,
                     routed_scaling_factor=scale,
                 )
+                with torch.no_grad():
+                    idx_ng, w_ng = fused_moe_routing(
+                        logits.detach(),
+                        bias=bias,
+                        top_k=top_k,
+                        use_softmax=use_softmax,
+                        norm_topk_prob=norm_topk_prob,
+                        norm_eps=eps,
+                        routed_scaling_factor=scale,
+                    )
                 idx_r, w_r = eager_ref(logits_ref, bias, top_k, use_softmax, norm_topk_prob, eps, scale)
                 assert torch.equal(idx_f, idx_r), f"idx mismatch: sm={use_softmax} bias={has_bias}"
+                assert torch.equal(idx_ng, idx_r), f"no_grad idx mismatch: sm={use_softmax} bias={has_bias}"
                 torch.testing.assert_close(w_f, w_r, rtol=1e-5, atol=1e-5)
+                assert torch.equal(w_ng, w_f.detach()), f"no_grad w mismatch: sm={use_softmax} bias={has_bias}"
+                assert not w_ng.requires_grad
 
                 if n_tok > 0:
                     gw = torch.randn_like(w_f)
@@ -99,33 +112,35 @@ print("INTERP_MOE_ROUTING_PASS")
                 (False, False, 512, 8),
                 (True, False, 512, 8),
             ):
-                k_pad = 16
-                fwd_src = ASTSource(
-                    fn=_moe_routing_fwd_kernel,
-                    signature={
-                        "logits_ptr": "*fp32",
-                        "bias_ptr": "*fp32",
-                        "topk_idx_ptr": "*i64",
-                        "raw_scores_ptr": "*fp32",
-                        "topk_weights_ptr": "*fp32",
-                        "saved_scores_ptr": "*fp32",
-                        "n_tokens": "i32",
-                        "num_experts": "i32",
-                        "stride_r": "i32",
-                        "stride_s": "i32",
-                        "norm_eps": "fp32",
-                        "routed_scaling_factor": "fp32",
-                    },
-                    constexprs={
-                        "TOP_K": top_k,
-                        "K_PAD": k_pad,
-                        "E_PAD": e_pad,
-                        "USE_SOFTMAX": use_softmax,
-                        "HAS_BIAS": not use_softmax,
-                        "NORM_TOPK_PROB": norm_topk_prob,
-                    },
-                )
-                triton.compile(fwd_src, target=target, options={"num_warps": _routing_num_warps(e_pad)})
+                k_pad = max(4, triton.next_power_of_2(top_k))
+                for save_for_bwd in (False, True):
+                    fwd_src = ASTSource(
+                        fn=_moe_routing_fwd_kernel,
+                        signature={
+                            "logits_ptr": "*fp32",
+                            "bias_ptr": "*fp32",
+                            "topk_idx_ptr": "*i64",
+                            "raw_scores_ptr": "*fp32",
+                            "topk_weights_ptr": "*fp32",
+                            "saved_scores_ptr": "*fp32",
+                            "n_tokens": "i32",
+                            "num_experts": "i32",
+                            "stride_r": "i32",
+                            "stride_s": "i32",
+                            "norm_eps": "fp32",
+                            "routed_scaling_factor": "fp32",
+                        },
+                        constexprs={
+                            "TOP_K": top_k,
+                            "K_PAD": k_pad,
+                            "E_PAD": e_pad,
+                            "USE_SOFTMAX": use_softmax,
+                            "HAS_BIAS": not use_softmax,
+                            "NORM_TOPK_PROB": norm_topk_prob,
+                            "SAVE_FOR_BWD": save_for_bwd,
+                        },
+                    )
+                    triton.compile(fwd_src, target=target, options={"num_warps": _routing_num_warps(e_pad)})
 
                 bwd_src = ASTSource(
                     fn=_moe_routing_bwd_kernel,
@@ -144,7 +159,6 @@ print("INTERP_MOE_ROUTING_PASS")
                     },
                     constexprs={
                         "TOP_K": top_k,
-                        "K_PAD": k_pad,
                         "E_PAD": e_pad,
                         "USE_SOFTMAX": use_softmax,
                         "NORM_TOPK_PROB": norm_topk_prob,
