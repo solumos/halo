@@ -18,8 +18,6 @@ from halo.env import env_flag
 from halo.hardware import is_blackwell_gpu, is_hopper_gpu
 from halo.kernels.fp32_matmul import bmm_fp32, to_autocast_dtype
 from halo.kernels.tiled_gqa_causal_attention import (
-    fused_causal_softmax_to_dtype,
-    supports_fused_causal_softmax,
     tiled_gqa_causal_attention,
     warm_tiled_gqa_causal_kernels,
 )
@@ -588,11 +586,6 @@ def _matmul_global_attention(
     k = key.reshape(batch * kv_heads, kv_len, dim)
     q, k = to_autocast_dtype(q, k)  # bmm's out_dtype form falls through autocast
     scores = _Fp32ScoreMatmul.apply(q, k.transpose(1, 2))
-    if causal and supports_fused_causal_softmax(scores, q_len):
-        probs = fused_causal_softmax_to_dtype(scores, q_len, scaling, query.dtype)
-        del scores
-        out = torch.matmul(probs.view(batch, kv_heads, group * q_len, kv_len), value)
-        return out.view(batch, heads, q_len, dim).transpose(1, 2).contiguous()
     if scaling != 1.0:
         scores.mul_(scaling)
     scores = scores.view(batch, kv_heads, group, q_len, kv_len)

@@ -12,7 +12,6 @@ from torch.nn.attention import SDPBackend, sdpa_kernel
 from torch.nn.attention.flex_attention import flex_attention
 from transformers import Gemma4ForCausalLM, Gemma4TextConfig, GptOssConfig, MistralConfig, MistralForCausalLM
 
-from halo.kernels.tiled_gqa_causal_attention import fused_causal_softmax_to_dtype
 from halo.models.attention import sdpa_flex_sliding
 from halo.models.attention.backend_setup import patch_sdpa_for_wide_heads
 from halo.models.attention.sdpa_flex_sliding import (
@@ -285,28 +284,24 @@ def test_global_logits_stay_fp32_at_gemma4_scale():
 
 
 def test_global_matmul_saves_the_budgeted_bytes():
-    """``MATMUL_GLOBAL_BUDGET_BYTES`` is spent at up to ``_SAVED_BYTES_PER_SCORE`` per score: the fused causal path
-    saves only the 16-bit weights (2 bytes/score), and the general fallback saves fp32 softmax + 16-bit weights
-    (6 bytes/score) — never the fp32 logits."""
+    """``MATMUL_GLOBAL_BUDGET_BYTES`` is spent at ``_SAVED_BYTES_PER_SCORE`` per score: fp32 softmax output plus
+    16-bit weights (6 bytes/score), never the fp32 logits."""
     seq, heads, kv_heads, dim = 2048, 16, 2, 512
     q = torch.randn(1, heads, seq, dim, device="cuda", dtype=torch.bfloat16, requires_grad=True)
     k = torch.randn(1, kv_heads, seq, dim, device="cuda", dtype=torch.bfloat16, requires_grad=True)
     v = torch.randn(1, kv_heads, seq, dim, device="cuda", dtype=torch.bfloat16, requires_grad=True)
     scores = heads * seq * seq
 
-    cases = ((True, q.element_size()), (False, sdpa_flex_sliding._SAVED_BYTES_PER_SCORE))
-    for is_causal, expected_bytes_per_score in cases:
-        saved = {}
+    saved = {}
 
-        def pack(tensor):
-            saved[tensor.untyped_storage().data_ptr()] = tensor.untyped_storage().nbytes()
-            return tensor
+    def pack(tensor):
+        saved[tensor.untyped_storage().data_ptr()] = tensor.untyped_storage().nbytes()
+        return tensor
 
-        with torch.autograd.graph.saved_tensors_hooks(pack, lambda tensor: tensor):
-            sdpa_flex_sliding._matmul_global_attention(q, k, v, None, 1.0, is_causal)
-        score_sized = sum(nbytes for nbytes in saved.values() if nbytes >= scores)  # q, k, v save under a byte/score.
-        assert score_sized <= sdpa_flex_sliding._SAVED_BYTES_PER_SCORE * scores, score_sized / scores
-        assert score_sized == expected_bytes_per_score * scores, (is_causal, score_sized / scores)
+    with torch.autograd.graph.saved_tensors_hooks(pack, lambda tensor: tensor):
+        sdpa_flex_sliding._matmul_global_attention(q, k, v, None, 1.0, True)
+    score_sized = sum(nbytes for nbytes in saved.values() if nbytes >= scores)  # q, k, v save under a byte/score.
+    assert score_sized == sdpa_flex_sliding._SAVED_BYTES_PER_SCORE * scores, score_sized / scores
 
 
 def test_global_layers_without_a_mask_attend_as_sdpa():
@@ -833,26 +828,6 @@ def test_rows_past_46k_tokens_match_sdpa():
         torch.cuda.empty_cache()
 
 
-def test_fused_causal_softmax_to_dtype_matches_torch_softmax():
-    """Direct GPU parity of single-pass fused_causal_softmax_to_dtype fwd+bwd against fp32 torch.softmax."""
-    torch.manual_seed(0)
-    for seq, scale in ((256, 1.0), (1024, 0.5)):
-        scores = torch.randn(2, 4 * seq, seq, device="cuda", dtype=torch.float32, requires_grad=True)
-        scores_ref = scores.detach().clone().requires_grad_(True)
-        grad = torch.randn(2, 4 * seq, seq, device="cuda", dtype=torch.bfloat16)
-
-        probs = fused_causal_softmax_to_dtype(scores, seq, scale, torch.bfloat16)
-        probs.backward(grad)
-
-        allowed = torch.ones(seq, seq, dtype=torch.bool, device="cuda").tril()
-        s_ref = (scores_ref.view(2, 4, seq, seq) * scale).masked_fill(~allowed, float("-inf"))
-        p_ref = torch.softmax(s_ref, dim=-1).to(torch.bfloat16).view_as(scores_ref)
-        p_ref.backward(grad)
-
-        assert fro_rel_err(probs.float(), p_ref.float()) < 1e-3, f"seq={seq}: probs diverged"
-        assert fro_rel_err(scores.grad.float(), scores_ref.grad.float()) < 5e-3, f"seq={seq}: d_scores diverged"
-
-
 @gpu_test_main(exact_world_size=1, prefix="flex_sliding")
 def run(ctx) -> dict:
     checks: dict[str, bool] = {}
@@ -909,11 +884,6 @@ def run(ctx) -> dict:
         checks,
         "pure_causal_sliding_uses_native_flash_and_matches_sdpa",
         test_pure_causal_sliding_uses_native_flash_and_matches_sdpa,
-    )
-    record_check(
-        checks,
-        "fused_causal_softmax_to_dtype_matches_torch_softmax",
-        test_fused_causal_softmax_to_dtype_matches_torch_softmax,
     )
     record_check(
         checks, "a_warmed_gemma4_model_runs_without_compiling", test_a_warmed_gemma4_model_runs_without_compiling

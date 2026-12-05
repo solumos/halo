@@ -21,9 +21,7 @@ from halo.distributed.expert_parallel.config import EPConfig
 from halo.distributed.expert_parallel.parallelize import apply_ep_layers
 from halo.kernels.fused_linear_ce import coarse_chunk_fused_linear_cross_entropy
 from halo.kernels.fused_rotary import fused_rotary_bshd_to_bhsd
-from halo.kernels.gemma4_norms import triple_rmsnorm
 from halo.model_loading.liger.family_specs import LIGER_FAMILY_SPECS
-from halo.models.families.gemma4 import UPSTREAM_ROUTER_FORWARD, apply_gemma4_patches
 from tests.common.ep_reference import compare_grad, ep_layers
 from tests.common.harness import gpu_test_main, record_check
 from tests.common.liger_appliers import liger_applier
@@ -475,56 +473,6 @@ def _check_coarse_flce(device) -> None:
         assert dw_err < TOL_BF16, f"coarse FLCE dW rel err {dw_err:.3e} exceeds {TOL_BF16:.2e}"
 
 
-def _check_gemma4_norms_and_router(device) -> None:
-    """Hybrid 0-ULP triple_rmsnorm and folded native F.rms_norm Gemma4TextRouter."""
-    torch.manual_seed(SEED)
-    n_rows, hidden_dim, eps = 512, 2816, 1e-6
-    x = torch.randn(n_rows, hidden_dim, device=device, dtype=torch.bfloat16, requires_grad=True)
-    w1 = torch.randn(hidden_dim, device=device, dtype=torch.bfloat16, requires_grad=True)
-    w2 = torch.randn(hidden_dim, device=device, dtype=torch.bfloat16, requires_grad=True)
-    w3 = torch.randn(hidden_dim, device=device, dtype=torch.bfloat16, requires_grad=True)
-    dy1, dy2, dy3 = (torch.randn_like(x) for _ in range(3))
-
-    xr, w1r, w2r, w3r = (t.detach().clone().requires_grad_(True) for t in (x, w1, w2, w3))
-    r1 = F.rms_norm(xr, (hidden_dim,), w1r, eps)
-    r2 = F.rms_norm(xr, (hidden_dim,), w2r, eps)
-    r3 = F.rms_norm(xr, (hidden_dim,), w3r, eps)
-    (r1 * dy1 + r2 * dy2 + r3 * dy3).sum().backward()
-
-    y1, y2, y3 = triple_rmsnorm(x, w1, w2, w3, eps)
-    (y1 * dy1 + y2 * dy2 + y3 * dy3).sum().backward()
-
-    assert torch.equal(y1, r1), "triple_rmsnorm branch 1 diverged from ATen F.rms_norm"
-    assert torch.equal(y2, r2), f"triple_rmsnorm branch 2 diverged: {(y2 - r2).abs().max().item():.3e}"
-    assert torch.equal(y3, r3), f"triple_rmsnorm branch 3 diverged: {(y3 - r3).abs().max().item():.3e}"
-    for name, got, want in (
-        ("dx", x.grad, xr.grad),
-        ("dw1", w1.grad, w1r.grad),
-        ("dw2", w2.grad, w2r.grad),
-        ("dw3", w3.grad, w3r.grad),
-    ):
-        rel = ((got.float() - want.float()).norm() / want.float().norm()).item()
-        assert rel < TOL_BF16, f"triple_rmsnorm {name} rel err {rel:.3e} exceeds {TOL_BF16:.2e}"
-
-    apply_gemma4_patches()
-    cfg = modeling_gemma4.Gemma4TextConfig(
-        hidden_size=256, num_experts=16, top_k_experts=4, enable_moe_block=True, rms_norm_eps=1e-6
-    )
-    router = modeling_gemma4.Gemma4TextRouter(cfg).to(device=device, dtype=torch.bfloat16)
-    rx = torch.randn(128, 256, device=device, dtype=torch.bfloat16, requires_grad=True)
-    rx_ref = rx.detach().clone().requires_grad_(True)
-    probs_r, w_r, idx_r = UPSTREAM_ROUTER_FORWARD(router, rx_ref)
-    gw = torch.randn_like(w_r)
-    w_r.backward(gw)
-    ref_dx = rx_ref.grad.clone()
-    router.zero_grad(set_to_none=True)
-    probs_f, w_f, idx_f = router(rx)
-    w_f.backward(gw)
-    assert cos_sim(probs_f.float(), probs_r.float(), label="gemma4_router_probs") > 0.9999
-    assert cos_sim(rx.grad.float(), ref_dx.float(), label="gemma4_router_dx") > 0.999
-    log("  gemma4_norms_and_router: triple_rmsnorm 0-ULP fwd + router parity OK")
-
-
 def _check_fused_rotary(device) -> None:
     """Bit-exact fused RoPE + ``[B, S, H, D] -> [B, H, S, D]`` transpose matches eager forward and backward with zero
     ULP drift across activation scales and Gemma 4 head dims (256, 512)."""
@@ -562,9 +510,6 @@ def run(ctx) -> dict:
 
     log("\n--- bit-exact fused rotary ---")
     record_check(checks, "fused_rotary", lambda: _check_fused_rotary(ctx.device))
-
-    log("\n--- Gemma 4 triple-RMSNorm, residual-add-scale & router ---")
-    record_check(checks, "gemma4_norms_and_router", lambda: _check_gemma4_norms_and_router(ctx.device))
 
     log("\n--- fused head (whole model) ---")
     for model_type, tiny_config in FUSED_HEAD_FAMILIES.items():

@@ -114,9 +114,5 @@ def test_plan_query_tiles_covers_sequence_and_bounds_score_elements():
         assert len({b for b, _ in covered}) == batch
 
 
-def test_fused_causal_softmax_guard_rejects_cpu():
-    assert not tiled_attn.supports_fused_causal_softmax(torch.randn(1, 64, 64), 64)
-
-
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

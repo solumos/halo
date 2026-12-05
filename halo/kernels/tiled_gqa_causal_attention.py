@@ -22,7 +22,6 @@ _FWD_BLOCK_K = 4096
 _FWD_SINGLE_PASS_MAX_K = 16384
 _BWD_BLOCK_K = 2048
 _DELTA_BLOCK_D = 512
-_FULL_SOFTMAX_MAX_K = 4096
 _NUM_WARPS = 8
 
 
@@ -293,125 +292,6 @@ def compute_attention_delta(grad_c: torch.Tensor, out: torch.Tensor, wide: torch
             )
         return delta
     return (grad_c.to(wide) * out.to(wide)).sum(-1).transpose(1, 2).contiguous()
-
-
-@triton.jit(do_not_specialize=["n_rows", "q_len", "kv_len", "scale"])
-def _causal_softmax_full_fwd_kernel(
-    scores_ptr,
-    probs_ptr,
-    n_rows,
-    q_len,
-    kv_len,
-    scale,
-    BLOCK_K: tl.constexpr,
-):
-    """Single-pass fp32 causal softmax writing only storage-dtype ``probs`` (cuts saved memory 3x vs fp32+bf16)."""
-    row = tl.program_id(0).to(tl.int64)
-    if row >= n_rows:
-        return
-    q_pos = row % q_len
-    cols = tl.arange(0, BLOCK_K)
-    valid = cols <= q_pos
-    base = row * kv_len
-    x = tl.load(scores_ptr + base + cols, mask=valid, other=-float("inf"), eviction_policy="evict_first").to(tl.float32)
-    x = tl.where(valid, x * scale, -float("inf"))
-    m = tl.max(x, axis=0)
-    e = tl.exp(x - m)
-    p = e / tl.sum(e, axis=0)
-    tl.store(
-        probs_ptr + base + cols,
-        p.to(probs_ptr.dtype.element_ty),
-        mask=cols < kv_len,
-        eviction_policy="evict_first",
-    )
-
-
-@triton.jit(do_not_specialize=["n_rows", "q_len", "kv_len", "scale"])
-def _causal_softmax_full_bwd_kernel(
-    probs_ptr,
-    dprobs_ptr,
-    dscores_ptr,
-    n_rows,
-    q_len,
-    kv_len,
-    scale,
-    BLOCK_K: tl.constexpr,
-):
-    """Single-pass backward for :func:`_causal_softmax_full_fwd_kernel`, returning storage-dtype ``d_scores``."""
-    row = tl.program_id(0).to(tl.int64)
-    if row >= n_rows:
-        return
-    q_pos = row % q_len
-    cols = tl.arange(0, BLOCK_K)
-    valid = cols <= q_pos
-    base = row * kv_len
-    p = tl.load(probs_ptr + base + cols, mask=valid, other=0.0, eviction_policy="evict_first").to(tl.float32)
-    dp = tl.load(dprobs_ptr + base + cols, mask=valid, other=0.0, eviction_policy="evict_first").to(tl.float32)
-    dot = tl.sum(p * dp, axis=0)
-    ds = p * (dp - dot) * scale
-    tl.store(
-        dscores_ptr + base + cols,
-        ds.to(dscores_ptr.dtype.element_ty),
-        mask=cols < kv_len,
-        eviction_policy="evict_first",
-    )
-
-
-class _FusedCausalSoftmaxToDtype(torch.autograd.Function):
-    @staticmethod
-    def forward(ctx, scores: torch.Tensor, q_len: int, scale: float, out_dtype: torch.dtype) -> torch.Tensor:
-        scores_c = scores.contiguous()
-        kv_len = scores_c.shape[-1]
-        n_rows = scores_c.numel() // kv_len
-        probs = torch.empty(scores_c.shape, dtype=out_dtype, device=scores_c.device)
-        if n_rows > 0:
-            block_k = max(16, triton.next_power_of_2(kv_len))
-            num_warps = 16 if block_k >= 4096 else (8 if block_k >= 1024 else 4)
-            _causal_softmax_full_fwd_kernel[(n_rows,)](
-                scores_c, probs, n_rows, q_len, kv_len, float(scale), BLOCK_K=block_k, num_warps=num_warps
-            )
-        if ctx.needs_input_grad[0]:
-            ctx.save_for_backward(probs)
-            ctx.q_len = q_len
-            ctx.scale = float(scale)
-            ctx.out_dtype = out_dtype
-        return probs
-
-    @staticmethod
-    @once_differentiable
-    def backward(ctx, grad_probs: torch.Tensor):
-        if not ctx.needs_input_grad[0]:
-            return None, None, None, None
-        (probs,) = ctx.saved_tensors
-        dp_c = grad_probs.to(probs.dtype).contiguous()
-        kv_len = probs.shape[-1]
-        n_rows = probs.numel() // kv_len
-        d_scores = torch.empty(probs.shape, dtype=ctx.out_dtype, device=probs.device)
-        if n_rows > 0:
-            block_k = max(16, triton.next_power_of_2(kv_len))
-            num_warps = 16 if block_k >= 4096 else (8 if block_k >= 1024 else 4)
-            _causal_softmax_full_bwd_kernel[(n_rows,)](
-                probs, dp_c, d_scores, n_rows, ctx.q_len, kv_len, ctx.scale, BLOCK_K=block_k, num_warps=num_warps
-            )
-        return d_scores, None, None, None
-
-
-def supports_fused_causal_softmax(scores: torch.Tensor, q_len: int) -> bool:
-    """Whether ``scores`` qualifies for single-pass fused causal softmax saving only storage-dtype ``probs``."""
-    kv_len = scores.shape[-1]
-    return (
-        scores.is_cuda
-        and scores.dtype == torch.float32
-        and kv_len == q_len
-        and 1 < kv_len <= _FULL_SOFTMAX_MAX_K
-    )
-
-
-def fused_causal_softmax_to_dtype(
-    scores: torch.Tensor, q_len: int, scale: float, out_dtype: torch.dtype
-) -> torch.Tensor:
-    """Fused single-pass causal softmax over fp32 ``scores`` returning ``out_dtype`` probabilities."""
-    return _FusedCausalSoftmaxToDtype.apply(scores, q_len, scale, out_dtype)
 
 
 def _causal_mask_torch(tile: _QueryTile, doc_ids: torch.Tensor | None, device: torch.device) -> torch.Tensor:
@@ -721,6 +601,3 @@ def warm_tiled_gqa_causal_kernels(*, dtype: torch.dtype, device: torch.device | 
         _softmax_bwd_tile(scores, scores, lse, lse, doc_ids, tile, 1, side, 1.0, True, dtype)
         _softmax_bwd_tile(scores, scores, lse, lse, doc_ids, tile, 1, side, 1.0, False, dtype)
         _softmax_bwd_tile(scores, None, lse, None, doc_ids, tile, 1, side, 1.0, True, dtype)
-    for k_side in (1024, 2048, 4096):
-        s_probe = torch.zeros((1, 2, k_side), dtype=torch.float32, device=device, requires_grad=True)
-        fused_causal_softmax_to_dtype(s_probe, k_side, 1.0, dtype).sum().backward()
