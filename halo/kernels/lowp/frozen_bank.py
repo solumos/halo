@@ -51,6 +51,7 @@ _MAX_RECOMPUTE_CACHE_ENTRIES = 2
 # gradients, and optimizer states on the final warmup step without Step-1 warmup peak pollution).
 _PERSISTENT_CACHE_MIN_COMPLETED_STEPS = 4
 _PERSISTENT_CACHE_MIN_HEADROOM_BYTES = 4 << 30
+_PERSISTENT_CACHE_MAX_HEADROOM_BYTES = 6 << 30
 _PERSISTENT_CACHE_SMALL_ACT_HEADROOM_BYTES = 2 << 30
 _PERSISTENT_CACHE_HEADROOM_FRACTION = 0.04
 _PERSISTENT_CACHE_SMALL_ACT_HEADROOM_FRACTION = 0.02
@@ -430,13 +431,14 @@ def _persistent_bank_priority_tier(key: _PersistentKey) -> int:
 
 def _select_suffix_allowed_keys_locked(dev: int, budget: int) -> set[_PersistentKey]:
     """Select registered banks that fit within ``budget`` by priority tier (unprefetched MXFP8 -> unprefetched NVFP4 ->
-    prefetched MXFP8 -> prefetched NVFP4), keeping late/suffix layers first within each tier."""
+    prefetched MXFP8 -> prefetched NVFP4), preferring smaller banks (``down_proj`` before unprefetched ``gate_up_proj``)
+    and late/suffix layers first within each tier."""
     if budget <= 0:
         return set()
     allowed: set[_PersistentKey] = set()
     remaining = budget
     candidates = [(key, nbytes) for key, nbytes in reversed(list(_bank_registered_bytes.items())) if key[0] == dev]
-    candidates.sort(key=lambda item: _persistent_bank_priority_tier(item[0]))
+    candidates.sort(key=lambda item: (_persistent_bank_priority_tier(item[0]), item[1]))
     for key, nbytes in candidates:
         if nbytes <= remaining:
             allowed.add(key)
@@ -462,7 +464,10 @@ def _resolve_persistent_budget(device: torch.device) -> tuple[int, int]:
             int(usable_total * _PERSISTENT_CACHE_SMALL_ACT_HEADROOM_FRACTION),
         )
     else:
-        headroom = max(_PERSISTENT_CACHE_MIN_HEADROOM_BYTES, int(usable_total * _PERSISTENT_CACHE_HEADROOM_FRACTION))
+        headroom = min(
+            _PERSISTENT_CACHE_MAX_HEADROOM_BYTES,
+            max(_PERSISTENT_CACHE_MIN_HEADROOM_BYTES, int(usable_total * _PERSISTENT_CACHE_HEADROOM_FRACTION)),
+        )
     steady_peak = _persistent_device_peak_allocated.get(dev, 0)
     if steady_peak > 0:
         slack = (
@@ -498,7 +503,7 @@ def _evict_persistent_locked(dev: int, live_free: int, target_free: int, cuda_fr
     # Evict lowest-priority (prefetched NVFP4 -> prefetched MXFP8 -> unprefetched NVFP4 -> unprefetched MXFP8),
     # earliest-inserted layers first, keeping the critical-path peak-saving suffix pinned longest.
     evict_keys = [key for key, entry in list(_persistent_cache.items()) if entry.device_index == dev]
-    evict_keys.sort(key=lambda key: -_persistent_bank_priority_tier(key))
+    evict_keys.sort(key=lambda key: (-_persistent_bank_priority_tier(key), -_persistent_cache[key].nbytes))
     evicted_any = False
     allowed = _persistent_allowed_keys.get(dev)
     for key in evict_keys:
@@ -640,6 +645,11 @@ def _maybe_store_persistent_weight(bank: FrozenExpertBank, weight: torch.Tensor,
     key = _persistent_cache_key(bank, out_dtype)
     data_id = id(bank.data)
     dev = _device_key(bank.data.device)
+    allowed = _persistent_allowed_keys.get(dev)
+    if allowed is not None and key not in allowed:
+        prev = _bank_step_state.get(key)
+        if prev is not None and prev[0] == data_id and prev[1] >= _PERSISTENT_CACHE_MIN_COMPLETED_STEPS:
+            return
     nbytes = weight.numel() * weight.element_size()
     with _persistent_cache_lock:
         prev = _bank_step_state.get(key)

@@ -66,6 +66,7 @@ _LN2 = tl.constexpr(0.6931471805599453)
 _COMPACT_MIN_ROWS = 256
 _COMPACT_MIN_LOGITS = 32_000_000
 _COMPACT_MAX_KEEP_RATIO = 0.90
+_FLCE_WORK_ROWS_ALIGN = 16
 
 
 @triton.jit
@@ -112,6 +113,8 @@ def _scale_rows_skip_ignored_kernel(
     forward) whenever ``scale`` is finite and non-negative."""
     row = tl.program_id(0).to(tl.int64)
     scale = tl.load(scale_ptr).to(tl.float32)
+    if scale == 1.0:
+        return
     is_ignored = tl.load(target_ptr + row * target_stride) == ignore_index
     is_finite_nonneg = ((scale - scale) == 0.0) & (scale >= 0.0)
     if is_ignored & is_finite_nonneg:
@@ -136,6 +139,8 @@ def _scale_flat_kernel(
 ):
     """Coalesced 1-D in-place scaling by a 0-D fp32 scalar with zero masked tail lanes across hidden dims."""
     scale = tl.load(scale_ptr).to(tl.float32)
+    if scale == 1.0:
+        return
     base = tl.program_id(0).to(tl.int64) * ELEMS_PER_CTA
     end = tl.minimum(base + ELEMS_PER_CTA, n_elements)
     for start in range(base, end, BLOCK_SIZE):
@@ -183,6 +188,13 @@ def _scale_scatter_rows_kernel(
     col_end = tl.minimum(col_base + COLS_PER_CTA, n_cols)
     src_row_ptr = src_ptr + row * src_stride
     dst_row_ptr = dst_ptr + dst_row * dst_stride
+    if scale == 1.0:
+        for col_start in range(col_base, col_end, BLOCK_SIZE):
+            cols = col_start + tl.arange(0, BLOCK_SIZE)
+            mask = cols < col_end
+            val = tl.load(src_row_ptr + cols, mask=mask, eviction_policy="evict_first")
+            tl.store(dst_row_ptr + cols, val.to(dst_ptr.dtype.element_ty), mask=mask, eviction_policy="evict_first")
+        return
     for col_start in range(col_base, col_end, BLOCK_SIZE):
         cols = col_start + tl.arange(0, BLOCK_SIZE)
         mask = cols < col_end
@@ -496,7 +508,12 @@ def _softcap_scale_ce_kernel(
     softcap_log2 = softcap * _LOG2E
     logit_scale_log2 = logit_scale * _LOG2E
     x_y = tl.load(row_ptr + y).to(tl.float32)
-    x_y_eff_log2 = softcap_log2 * _fast_tanh(x_y * inv_softcap) if HAS_SOFTCAP else x_y * logit_scale_log2
+    if HAS_SOFTCAP:
+        t_y = _fast_tanh(x_y * inv_softcap)
+        x_y_eff_log2 = softcap_log2 * t_y
+    else:
+        t_y = 0.0
+        x_y_eff_log2 = x_y * logit_scale_log2
 
     m = -float("inf")
     d = 0.0
@@ -505,7 +522,7 @@ def _softcap_scale_ce_kernel(
     full_end = (valid_cols // BLOCK_SIZE) * BLOCK_SIZE
     for start in range(0, full_end, BLOCK_SIZE):
         cols = start + tl.arange(0, BLOCK_SIZE)
-        x = tl.load(row_ptr + cols).to(tl.float32)
+        x = tl.load(row_ptr + cols, eviction_policy="evict_first").to(tl.float32)
         x_eff = softcap_log2 * _fast_tanh(x * inv_softcap) if HAS_SOFTCAP else x * logit_scale_log2
         blk_max = tl.max(x_eff, axis=0)
         if RETURN_PREDICTED_TOKENS:
@@ -526,7 +543,7 @@ def _softcap_scale_ce_kernel(
     if full_end < valid_cols:
         cols = full_end + tl.arange(0, BLOCK_SIZE)
         mask = cols < valid_cols
-        x = tl.load(row_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+        x = tl.load(row_ptr + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
         x_eff = softcap_log2 * _fast_tanh(x * inv_softcap) if HAS_SOFTCAP else x * logit_scale_log2
         x_masked = tl.where(mask, x_eff, -float("inf"))
         blk_max = tl.max(x_masked, axis=0)
@@ -555,22 +572,10 @@ def _softcap_scale_ce_kernel(
         tl.store(predicted_tokens_ptr + row * predicted_tokens_stride, arg_best)
 
     if HAS_GRADIENTS:
-        for start in range(0, full_end, BLOCK_SIZE):
-            cols = start + tl.arange(0, BLOCK_SIZE)
-            x = tl.load(row_ptr + cols, eviction_policy="evict_first").to(tl.float32)
-            has_y = (start <= y) & (y < start + BLOCK_SIZE)
-            if HAS_SOFTCAP:
-                t = _fast_tanh(x * inv_softcap)
-                p = tl.math.exp2(softcap_log2 * t - lse_log2)
-                if has_y:
-                    p = tl.where(cols == y, p - 1.0, p)
-                dx = p * (1.0 - t * t)
-            else:
-                p = tl.math.exp2(x * logit_scale_log2 - lse_log2)
-                if has_y:
-                    p = tl.where(cols == y, p - 1.0, p)
-                dx = p
-            tl.store(row_ptr + cols, dx.to(x_dtype), eviction_policy="evict_first")
+        p_y = tl.math.exp2(x_y_eff_log2 - lse_log2)
+        dx_y = (p_y - 1.0) * (1.0 - t_y * t_y) if HAS_SOFTCAP else (p_y - 1.0)
+        # Reverse tile sweep hits the tail of Pass 1 still warm in L2; a CTA-uniform guard injects precomputed dx_y
+        # only on the single tile owning y (zero warp race, zero barrier, zero per-tile vector work on other tiles).
         for start in range(full_end, n_cols, BLOCK_SIZE):
             cols = start + tl.arange(0, BLOCK_SIZE)
             store_mask = cols < n_cols
@@ -578,13 +583,26 @@ def _softcap_scale_ce_kernel(
             x = tl.load(row_ptr + cols, mask=valid_mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
             if HAS_SOFTCAP:
                 t = _fast_tanh(x * inv_softcap)
-                p = tl.math.exp2(softcap_log2 * t - lse_log2)
-                dx = tl.where(cols == y, p - 1.0, p) * (1.0 - t * t)
+                dx = tl.math.exp2(softcap_log2 * t - lse_log2) * (1.0 - t * t)
             else:
-                p = tl.math.exp2(x * logit_scale_log2 - lse_log2)
-                dx = tl.where(cols == y, p - 1.0, p)
+                dx = tl.math.exp2(x * logit_scale_log2 - lse_log2)
+            if (y >= start) & (y < start + BLOCK_SIZE):
+                dx = tl.where(cols == y, dx_y, dx)
             dx = tl.where(valid_mask, dx, 0.0)
             tl.store(row_ptr + cols, dx.to(x_dtype), mask=store_mask, eviction_policy="evict_first")
+        n_full_tiles = full_end // BLOCK_SIZE
+        for tile_rev in range(0, n_full_tiles):
+            start = (n_full_tiles - 1 - tile_rev) * BLOCK_SIZE
+            cols = start + tl.arange(0, BLOCK_SIZE)
+            x = tl.load(row_ptr + cols, eviction_policy="evict_first").to(tl.float32)
+            if HAS_SOFTCAP:
+                t = _fast_tanh(x * inv_softcap)
+                dx = tl.math.exp2(softcap_log2 * t - lse_log2) * (1.0 - t * t)
+            else:
+                dx = tl.math.exp2(x * logit_scale_log2 - lse_log2)
+            if (y >= start) & (y < start + BLOCK_SIZE):
+                dx = tl.where(cols == y, dx_y, dx)
+            tl.store(row_ptr + cols, dx.to(x_dtype), eviction_policy="evict_first")
 
 
 def _is_plain_cuda_tensor(t: torch.Tensor) -> bool:
@@ -708,9 +726,22 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
                 valid_idx = cand_idx
 
         active_rows = int(valid_idx.shape[0]) if valid_idx is not None else n_rows
-        grad_input = (
-            torch.empty((active_rows, hidden_size), dtype=hidden.dtype, device=device) if input_requires_grad else None
+        pad_compacted_mm = (
+            valid_idx is not None
+            and not (weight_needs_grad and needs_any_grad)
+            and not (bias_needs_grad and needs_any_grad)
         )
+        grad_input_rows = (
+            triton.cdiv(active_rows, _FLCE_WORK_ROWS_ALIGN) * _FLCE_WORK_ROWS_ALIGN
+            if (pad_compacted_mm and active_rows > 0)
+            else active_rows
+        )
+        grad_input_storage = (
+            torch.empty((grad_input_rows, hidden_size), dtype=hidden.dtype, device=device)
+            if input_requires_grad
+            else None
+        )
+        grad_input = grad_input_storage[:active_rows] if grad_input_storage is not None else None
         grad_weight = (
             torch.empty_like(weight, dtype=accum_dtype or weight.dtype, device=device)
             if (weight_needs_grad and needs_any_grad)
@@ -779,8 +810,10 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
                 cuda_free, _ = torch.cuda.mem_get_info(device)
                 live_free = cached_free + cuda_free
                 evicted = False
-                if live_free < _FLCE_LOW_VRAM_MIN_FREE_BYTES and evict_persistent_for_headroom(
-                    device, _FLCE_LOW_VRAM_MIN_FREE_BYTES
+                # Step FLCE down to 256 MiB before evicting a 1.9-3.8 GiB persistent frozen expert bank; only evict
+                # when free VRAM drops below _FLCE_TIGHT_VRAM_MIN_FREE_BYTES (768 MiB).
+                if live_free < _FLCE_TIGHT_VRAM_MIN_FREE_BYTES and evict_persistent_for_headroom(
+                    device, _FLCE_TIGHT_VRAM_MIN_FREE_BYTES
                 ):
                     evicted = True
                     cached_free = max(0, torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device))
@@ -799,8 +832,13 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
             active_rows, hidden_size, vocab_size, h_mm.element_size(), budget_bytes=logits_budget
         )
         use_mm_out = _supports_mm_out(h_mm, w_mm)
+        storage_rows = (
+            triton.cdiv(chunk_size, _FLCE_WORK_ROWS_ALIGN) * _FLCE_WORK_ROWS_ALIGN
+            if (pad_compacted_mm and chunk_size > 0)
+            else chunk_size
+        )
         logits_storage = (
-            torch.empty((chunk_size, vocab_size), dtype=h_mm.dtype, device=device)
+            torch.empty((storage_rows, vocab_size), dtype=h_mm.dtype, device=device)
             if use_mm_out and (b_mm is None or b_mm.dtype == h_mm.dtype)
             else None
         )
@@ -815,25 +853,38 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
 
         for start_idx in range(0, active_rows, chunk_size):
             end_idx = min(start_idx + chunk_size, active_rows)
+            chunk_rows = end_idx - start_idx
+            pad_rows = (
+                triton.cdiv(chunk_rows, _FLCE_WORK_ROWS_ALIGN) * _FLCE_WORK_ROWS_ALIGN
+                if (pad_compacted_mm and logits_storage is not None and chunk_rows % _FLCE_WORK_ROWS_ALIGN != 0)
+                else chunk_rows
+            )
             if valid_idx is not None:
                 idx_chunk = valid_idx[start_idx:end_idx]
-                hidden_chunk = h_mm.index_select(0, idx_chunk)
+                if pad_rows > chunk_rows:
+                    hidden_chunk = torch.empty((pad_rows, hidden_size), dtype=h_mm.dtype, device=device)
+                    torch.index_select(h_mm, 0, idx_chunk, out=hidden_chunk[:chunk_rows])
+                    hidden_chunk[chunk_rows:].zero_()
+                else:
+                    hidden_chunk = h_mm.index_select(0, idx_chunk)
                 target_chunk = target.index_select(0, idx_chunk)
             else:
                 hidden_chunk = h_mm[start_idx:end_idx]
                 target_chunk = target[start_idx:end_idx]
             if logits_storage is not None:
-                logits_chunk = logits_storage[: end_idx - start_idx]
+                logits_mm = logits_storage[:pad_rows]
                 if b_mm is not None:
-                    torch.addmm(b_mm, hidden_chunk, w_mm.t(), out=logits_chunk)
+                    torch.addmm(b_mm, hidden_chunk, w_mm.t(), out=logits_mm)
                 else:
-                    torch.mm(hidden_chunk, w_mm.t(), out=logits_chunk)
+                    torch.mm(hidden_chunk, w_mm.t(), out=logits_mm)
+                logits_chunk = logits_mm[:chunk_rows]
             else:
                 logits_chunk = hidden_chunk @ w_mm.t()
                 if b_mm is not None:
                     logits_chunk = logits_chunk + b_mm
                 if not logits_chunk.is_contiguous():
                     logits_chunk = logits_chunk.contiguous()
+                logits_mm = logits_chunk
 
             loss_slice = loss_1d[start_idx:end_idx]
             acc_slice = token_accuracy_1d[start_idx:end_idx] if return_token_accuracy else None
@@ -950,7 +1001,10 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
 
             if input_requires_grad:
                 if use_mm_out and logits_chunk.dtype == grad_input.dtype:
-                    torch.mm(logits_chunk, w_mm, out=grad_input[start_idx:end_idx])
+                    if pad_rows > chunk_rows and start_idx + pad_rows <= grad_input_rows:
+                        torch.mm(logits_mm, w_mm, out=grad_input_storage[start_idx : start_idx + pad_rows])
+                    else:
+                        torch.mm(logits_chunk, w_mm, out=grad_input[start_idx:end_idx])
                 else:
                     grad_input[start_idx:end_idx] = logits_chunk @ w_mm
 

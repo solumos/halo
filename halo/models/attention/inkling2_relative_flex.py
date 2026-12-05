@@ -260,6 +260,7 @@ def inkling2_relative_flex_attention(
     sinks: torch.Tensor | None = None,
     position_ids: torch.Tensor | None = None,
     output_gate: torch.Tensor | None = None,
+    overwrite_bias: bool = False,
     **kwargs,
 ) -> tuple[torch.Tensor, None]:
     """``query`` ``[B, H, Q, D]``, ``key``/``value`` ``[B, KV, Q, D]``, ``position_bias`` the compact
@@ -371,6 +372,7 @@ def inkling2_relative_flex_attention(
             scaling,
             output_gate=output_gate,
             has_far=sliding_window is None or sliding_window > extent,
+            overwrite_bias=overwrite_bias,
         ), None
 
     # On CUDA with batch > 1, pack all batch rows along the sequence axis so FlexAttention runs once with B=1 (reusing

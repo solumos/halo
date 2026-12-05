@@ -825,6 +825,35 @@ def test_persistent_priority_prefers_unprefetched_and_mxfp8_and_evicts_in_revers
         assert allowed_10 == {k_dn_mx_late, k_dn_mx_early, k_dn_nv, k_gu_mx}
 
         # Eviction must drop prefetched NVFP4 first, keeping unprefetched MXFP8 pinned.
+        # Within the same unprefetched tier, smaller banks (down_proj 2 GiB) pin ahead of unprefetched larger banks (4 GiB).
+        k_gu_nv_unpref = (0, 6, 106, 0, "nvfp4", (96, 4608, 4608), torch.bfloat16)
+        frozen_bank._bank_registered_bytes[k_gu_nv_unpref] = 4 * gib
+        assert frozen_bank._select_suffix_allowed_keys_locked(0, 6 * gib) == {k_dn_mx_late, k_dn_mx_early, k_dn_nv}
+        frozen_bank._bank_registered_bytes.pop(k_gu_nv_unpref, None)
+
+        # On 256+ GiB GPUs (e.g. B300 268 GiB usable), 4% headroom is capped at _PERSISTENT_CACHE_MAX_HEADROOM_BYTES (6 GiB).
+        clear_persistent_bank_cache()
+        frozen_bank._persistent_device_peak_allocated[0] = 150 * gib
+        frozen_bank._persistent_device_max_act_bytes[0] = 512 << 20
+        frozen_bank._bank_registered_bytes[k_dn_mx_late] = 2 * gib
+        monkeypatch.setattr(torch.cuda, "memory_allocated", lambda _d: 150 * gib)
+        monkeypatch.setattr(torch.cuda, "memory_reserved", lambda _d: 150 * gib)
+        monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _d: (118 * gib, 268 * gib))
+        budget_b300, headroom_b300 = frozen_bank._resolve_persistent_budget(dev)
+        assert headroom_b300 == frozen_bank._PERSISTENT_CACHE_MAX_HEADROOM_BYTES
+        assert budget_b300 > 100 * gib
+        clear_persistent_bank_cache()
+        for key, sz in (
+            (k_gu_nv, 4 * gib),
+            (k_dn_nv, 2 * gib),
+            (k_gu_mx, 4 * gib),
+            (k_dn_mx_early, 2 * gib),
+            (k_dn_mx_late, 2 * gib),
+        ):
+            frozen_bank._bank_registered_bytes[key] = sz
+        frozen_bank._bank_was_prefetched[k_gu_nv] = 1
+        frozen_bank._bank_was_prefetched[k_gu_mx] = 3
+
         dummy_tensors = [torch.zeros(1) for _ in range(3)]
         for t, (key, sz) in zip(
             dummy_tensors, ((k_dn_mx_late, 2 * gib), (k_gu_nv, 4 * gib), (k_gu_mx, 4 * gib)), strict=True

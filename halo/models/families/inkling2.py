@@ -52,7 +52,7 @@ from halo.kernels.lowp.frozen_bank import (
 )
 from halo.kernels.rms_norm import fused_rms_norm, supports_fused_rms_norm
 from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX, inkling2_relative_flex_attention
-from halo.models.gradient_checkpointing import patch_layer_forward
+from halo.models.gradient_checkpointing import active_recompute_scope, patch_layer_forward
 from halo.models.introspection.param_roles import FP32_INTERLAYER_RESIDUAL_ATTR
 from halo.models.segment_markers import positions_restart
 from halo.models.upstream.upstream_guard import takes_legacy_cache_names, verify_upstream_parameters
@@ -334,14 +334,15 @@ class _FusedFrozenBaseLoraLinear(torch.autograd.Function):
             dy_2d = dy_2d.to(compute_dtype)
         if not dy_2d.is_contiguous():
             dy_2d = dy_2d.contiguous()
+        zero = None if scaling == 1.0 else _get_zero_scalar(dy_2d.device, dy_2d.dtype)
         grad_b = None
         if need_b:
-            grad_b = _scaled_mm(dy_2d.t(), h, scaling)
+            grad_b = _scaled_mm(dy_2d.t(), h, scaling, zero=zero)
             if grad_b.dtype != b_dtype:
                 grad_b = grad_b.to(b_dtype)
         dh = None
         if need_a or need_x:
-            dh = _scaled_mm(dy_2d, b, scaling)
+            dh = _scaled_mm(dy_2d, b, scaling, zero=zero)
         grad_a = None
         if need_a:
             grad_a = torch.mm(dh.t(), x_2d)
@@ -1025,13 +1026,12 @@ def _can_fuse_residual_rms_norm_cast(
             for n in norms
         )
     ):
-        eps_vals = {getattr(n, "variance_epsilon", getattr(n, "eps", 1e-6)) for n in norms}
-        queries = residual_mod.query.view(-1, partial_block_states.shape[-1])
-        norm_weights = tuple(n.weight for n in norms)
-        if len(eps_vals) == 1 and supports_fused_residual_blocks_rms_norm(
-            blocks, partial_block_states, queries, norm_weights, out_dtype
-        ):
-            return res_eps, next(iter(eps_vals)), queries, norm_weights
+        eps0 = getattr(norms[0], "variance_epsilon", getattr(norms[0], "eps", 1e-6))
+        if len(norms) == 1 or all(getattr(n, "variance_epsilon", getattr(n, "eps", 1e-6)) == eps0 for n in norms[1:]):
+            queries = residual_mod.query.view(-1, partial_block_states.shape[-1])
+            norm_weights = tuple(n.weight for n in norms)
+            if supports_fused_residual_blocks_rms_norm(blocks, partial_block_states, queries, norm_weights, out_dtype):
+                return res_eps, eps0, queries, norm_weights
     return None
 
 
@@ -1104,6 +1104,7 @@ def _apply_post_conv_residual(
     conv_mask: torch.Tensor | None,
     extra: dict,
     skip_add_res_grad_box: list[torch.Tensor | None] | None = None,
+    skip_fwd_kernel: bool = False,
 ) -> torch.Tensor:
     """Fuse ``post_attention_convolution`` / ``post_mlp_convolution`` with the fp32 residual add and output cast."""
     if (
@@ -1140,6 +1141,7 @@ def _apply_post_conv_residual(
                 add_residual=add_residual.detach() if defer_res else add_residual,
                 out_dtype=out_dtype,
                 skip_add_res_grad_box=skip_add_res_grad_box if defer_res else None,
+                skip_fwd_kernel=skip_fwd_kernel,
             )
     out = conv(hidden_states, cache=cache, conv_mask=conv_mask, **extra)
     if add_residual is None:
@@ -1343,6 +1345,19 @@ def _decoder_layer_blocks_forward(
         and hidden_states.requires_grad
         and hidden_states.shape == residual.shape
     )
+    # In Pass-2 reentrant checkpoint recompute of a single decoder layer, torch.utils.checkpoint discards the layer
+    # output's data immediately (keeping only grad_fn/shape/dtype), and frozen post_mlp_convolution saves neither x
+    # nor out for backward: skip the dead forward Triton kernel.
+    scope = active_recompute_scope() if grad_enabled else None
+    skip_terminal_conv_fwd = (
+        scope is not None
+        and scope.is_recompute
+        and scope.is_reentrant
+        and self.training
+        and bool(getattr(self, "gradient_checkpointing", False))
+        and not _has_module_hooks(self)
+        and not torch.nn.modules.module._global_forward_hooks
+    )
     return _apply_post_conv_residual(
         self.post_mlp_convolution,
         hidden_states,
@@ -1352,6 +1367,7 @@ def _decoder_layer_blocks_forward(
         conv_mask=conv_mask,
         extra=extra,
         skip_add_res_grad_box=skip_box if defer_res_grad else None,
+        skip_fwd_kernel=skip_terminal_conv_fwd,
     )
 
 
@@ -1434,9 +1450,23 @@ def _text_model_forward(upstream):
             )
         if (input_ids is None) ^ (inputs_embeds is not None):
             raise ValueError("You must specify exactly one of input_ids or inputs_embeds")
-        # Probe 2D attention_mask BEFORE embed_tokens so any all-ones check runs on an empty queue rather than
-        # stalling behind FSDP2's frozen embed_tokens all-gather.
+        # Probe 2D attention_mask (and multi-row CUDA position_ids restart flag) BEFORE embed_tokens so host probes
+        # run on an empty queue and coalesce into one sync instead of stalling behind FSDP2 all-gather.
         causal_mask_mapping = attention_mask if isinstance(attention_mask, dict) else None
+        batch_size = input_ids.shape[0] if input_ids is not None else inputs_embeds.shape[0]
+        can_probe_cuda = not torch.compiler.is_compiling() and not (
+            torch.cuda.is_available()
+            and (torch.cuda.is_current_stream_capturing() or torch.cuda.get_sync_debug_mode() != 0)
+        )
+        need_pos_restart_probe = (
+            position_ids is not None
+            and position_ids.is_cuda
+            and position_ids.ndim == 2
+            and position_ids.shape[-1] > 1
+            and (position_ids.shape[0] != 1 or batch_size != 1)
+            and getattr(position_ids, _RESTARTS_ATTR, None) is None
+            and can_probe_cuda
+        )
         if (
             causal_mask_mapping is None
             and self.config._attn_implementation == INKLING2_RELATIVE_FLEX
@@ -1444,14 +1474,27 @@ def _text_model_forward(upstream):
         ):
             # Under inkling2_relative_flex with cache=None, all three mask builders reduce to None (when unpadded)
             # or the 2D padding mask; check all-ones at most once when host probing is allowed.
-            can_probe_mask = attention_mask is not None and (
-                not torch.compiler.is_compiling()
-                and not (
-                    attention_mask.is_cuda
-                    and (torch.cuda.is_current_stream_capturing() or torch.cuda.get_sync_debug_mode() != 0)
-                )
-            )
-            if attention_mask is None or (can_probe_mask and bool((attention_mask == 1).all())):
+            can_probe_mask = attention_mask is not None and (not attention_mask.is_cuda or can_probe_cuda)
+            if attention_mask is None:
+                all_ones = True
+                if need_pos_restart_probe:
+                    setattr(position_ids, _RESTARTS_ATTR, bool((position_ids[..., 1:] == 0).any()))
+            elif (
+                can_probe_mask
+                and need_pos_restart_probe
+                and attention_mask.is_cuda
+                and attention_mask.device == position_ids.device
+            ):
+                mask_ok_t = (attention_mask == 1).all()
+                pos_rst_t = (position_ids[..., 1:] == 0).any()
+                mask_ok, pos_rst = torch.stack((mask_ok_t, pos_rst_t)).tolist()
+                all_ones = bool(mask_ok)
+                setattr(position_ids, _RESTARTS_ATTR, bool(pos_rst))
+            else:
+                all_ones = bool((attention_mask == 1).all()) if can_probe_mask else False
+                if need_pos_restart_probe:
+                    setattr(position_ids, _RESTARTS_ATTR, bool((position_ids[..., 1:] == 0).any()))
+            if all_ones:
                 causal_mask_mapping = {
                     "full_attention": None,
                     "sliding_attention": None,
@@ -1463,10 +1506,13 @@ def _text_model_forward(upstream):
                     "sliding_attention": attention_mask,
                     "linear_attention": attention_mask.bool().contiguous(),
                 }
+        elif need_pos_restart_probe:
+            setattr(position_ids, _RESTARTS_ATTR, bool((position_ids[..., 1:] == 0).any()))
         if inputs_embeds is None:
             inputs_embeds = self.embed_tokens(input_ids)
         if position_ids is None:
             position_ids = torch.arange(inputs_embeds.shape[1], device=inputs_embeds.device).unsqueeze(0)
+            setattr(position_ids, _RESTARTS_ATTR, False)
         if causal_mask_mapping is None:
             mask_kwargs = {
                 "config": self.config,
@@ -1806,6 +1852,9 @@ def _run_fused_kv_projection(
     conv_mask: torch.Tensor | None,
     cache_offset: int,
     kwargs: dict,
+    *,
+    autocast_dtype: torch.dtype | None | bool = False,
+    checked_fsdp_groups: set[int] | None = None,
 ) -> torch.Tensor:
     """Fuse ``kv_mod.linear`` with ``kv_mod.sconv.weight_proj`` on full-attention dynamic convolutions so both share
     one packed tiny GEMM and one in-place ``grad_x.addmm_``."""
@@ -1820,8 +1869,15 @@ def _run_fused_kv_projection(
             conv_mask is None
             or (conv_mask.is_cuda and conv_mask.numel() == kv_hidden_states.shape[0] * kv_hidden_states.shape[1])
         ) and (positions is None or positions.is_cuda)
-        lin_spec = _extract_shared_proj_spec(kv_mod.linear, kv_hidden_states)
-        wp_spec = _extract_shared_proj_spec(sconv.weight_proj, kv_hidden_states)
+        lin_spec = _extract_shared_proj_spec(
+            kv_mod.linear, kv_hidden_states, autocast_dtype=autocast_dtype, checked_fsdp_groups=checked_fsdp_groups
+        )
+        wp_spec = _extract_shared_proj_spec(
+            sconv.weight_proj,
+            kv_hidden_states,
+            autocast_dtype=autocast_dtype,
+            checked_fsdp_groups=checked_fsdp_groups,
+        )
         if (
             mask_ok
             and lin_spec is not None
@@ -1928,7 +1984,16 @@ def _run_fused_gated_attention(
             )
             key_states = _apply_head_norm_transposed(k_mod.norm, k_states.view(*input_shape, -1, k_mod.head_dim))
     else:
-        key_states = _run_fused_kv_projection(k_mod, key_hidden_states, input_shape, conv_mask, cache_offset, kwargs)
+        key_states = _run_fused_kv_projection(
+            k_mod,
+            key_hidden_states,
+            input_shape,
+            conv_mask,
+            cache_offset,
+            kwargs,
+            autocast_dtype=ac_dtype,
+            checked_fsdp_groups=checked_fsdp_groups,
+        )
 
     if "v" in fused_outs:
         if "v_wp" in fused_outs:
@@ -1947,12 +2012,21 @@ def _run_fused_gated_attention(
             value_states = _apply_head_norm_transposed(v_mod.norm, v_states.view(*input_shape, -1, v_mod.head_dim))
     else:
         value_states = _run_fused_kv_projection(
-            v_mod, value_hidden_states, input_shape, conv_mask, cache_offset, kwargs
+            v_mod,
+            value_hidden_states,
+            input_shape,
+            conv_mask,
+            cache_offset,
+            kwargs,
+            autocast_dtype=ac_dtype,
+            checked_fsdp_groups=checked_fsdp_groups,
         )
 
+    fresh_internal_bias = False
     if "rel" in fused_outs:
         rel_states = fused_outs["rel"].view(*input_shape, rel_mod.num_heads, -1)
         position_bias = _relative_position_bias_from_states(rel_mod, rel_states, position_ids, triton_attn_ok=True)
+        fresh_internal_bias = not isinstance(position_bias, FactorizedRelativeBias)
     else:
         position_bias = rel_mod(hidden_states, relative_distance, position_ids)
 
@@ -1979,6 +2053,7 @@ def _run_fused_gated_attention(
         position_bias=position_bias,
         sinks=sinks,
         output_gate=output_gate,
+        overwrite_bias=fresh_internal_bias,
         **kwargs,
     )
     attn_output = attn_output.reshape(*input_shape, -1)

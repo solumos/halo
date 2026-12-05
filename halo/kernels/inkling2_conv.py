@@ -560,13 +560,15 @@ def _launch_static_short_conv_fwd(
     position_ids: torch.Tensor | None,
     add_residual: torch.Tensor | None,
     out_dtype: torch.dtype | None,
+    *,
+    skip_kernel: bool = False,
 ):
     batch, seq_len, hidden = hidden_states.shape
     kernel_size = weight.shape[-1]
     inv_scale = 1.0 / math.sqrt(kernel_size + 1)
-    x_c = hidden_states.contiguous()
+    x_c = hidden_states if skip_kernel else hidden_states.contiguous()
     w_c = weight.contiguous()
-    b_c = None if bias is None else bias.contiguous()
+    b_c = None if bias is None else (bias if skip_kernel else bias.contiguous())
     m_c = (
         None
         if conv_mask is None
@@ -575,12 +577,12 @@ def _launch_static_short_conv_fwd(
         ).reshape(batch, seq_len)
     )
     p_c = None if position_ids is None else position_ids.contiguous()
-    res_c = None if add_residual is None else add_residual.contiguous()
+    res_c = None if add_residual is None else (add_residual if skip_kernel else add_residual.contiguous())
     pos_batch_stride = 0 if (p_c is None or p_c.shape[0] == 1) else seq_len
     target_dtype = x_c.dtype if out_dtype is None else out_dtype
 
     out = torch.empty(x_c.shape, device=x_c.device, dtype=target_dtype)
-    if batch > 0 and seq_len > 0 and hidden > 0:
+    if not skip_kernel and batch > 0 and seq_len > 0 and hidden > 0:
         b_arg = b_c if b_c is not None else w_c
         m_arg = m_c if m_c is not None else x_c
         p_arg = p_c if p_c is not None else x_c
@@ -685,10 +687,12 @@ class _FusedStaticShortConv(torch.autograd.Function):
         add_residual: torch.Tensor | None,
         out_dtype: torch.dtype | None,
         skip_add_res_grad_box: list[torch.Tensor | None] | None,
+        skip_fwd_kernel: bool = False,
     ) -> torch.Tensor:
+        skip_kernel = bool(skip_fwd_kernel) and not weight.requires_grad and (bias is None or not bias.requires_grad)
         out, x_c, w_c, b_c, m_c, p_c, res_c, batch, seq_len, hidden, kernel_size, pos_batch_stride, inv_scale = (
             _launch_static_short_conv_fwd(
-                hidden_states, weight, bias, conv_mask, position_ids, add_residual, out_dtype
+                hidden_states, weight, bias, conv_mask, position_ids, add_residual, out_dtype, skip_kernel=skip_kernel
             )
         )
         # Key on the original inputs: `.contiguous()` runs under no_grad inside Function.forward and clears requires_grad.
@@ -897,7 +901,7 @@ class _FusedStaticShortConv(torch.autograd.Function):
             else:
                 grad_b = (dy_c.float().sum(dim=(0, 1)) * inv_scale).to(bias_dtype)
 
-        return grad_x, grad_w, grad_b, None, None, grad_add_res, None, None
+        return grad_x, grad_w, grad_b, None, None, grad_add_res, None, None, None
 
 
 @triton.jit(do_not_specialize=["batch", "seq_len", "num_heads", "pos_batch_stride", "dyn_tok_stride"])
@@ -2236,6 +2240,7 @@ def fused_static_short_conv(
     out_dtype: torch.dtype | None = None,
     *,
     skip_add_res_grad_box: list[torch.Tensor | None] | None = None,
+    skip_fwd_kernel: bool = False,
 ) -> torch.Tensor:
     """``(causal_conv1d(masked(x), weight, bias) + x) / sqrt(K + 1)``, optionally fused with ``+ add_residual`` and
     casting to ``out_dtype`` while respecting document starts in ``position_ids``."""
@@ -2244,7 +2249,15 @@ def fused_static_short_conv(
             hidden_states, weight, bias, conv_mask, position_ids, add_residual, out_dtype
         )[0]
     return _FusedStaticShortConv.apply(
-        hidden_states, weight, bias, conv_mask, position_ids, add_residual, out_dtype, skip_add_res_grad_box
+        hidden_states,
+        weight,
+        bias,
+        conv_mask,
+        position_ids,
+        add_residual,
+        out_dtype,
+        skip_add_res_grad_box,
+        skip_fwd_kernel,
     )
 
 

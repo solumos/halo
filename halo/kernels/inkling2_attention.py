@@ -25,6 +25,20 @@ _FACTORIZED_BIAS_BUDGET_BYTES = 512 * 1024 * 1024
 # Split dKV across GQA heads when base CTA count under-subscribes Hopper/Blackwell SMs.
 _DKV_SPLIT_THRESHOLD_CTAS = 384
 _DKV_TARGET_CTAS = 768
+_DKV_WAVE_EFF_THRESHOLD = 0.85
+_DKV_WAVE_EFF_TARGET = 0.90
+
+_device_sm_counts: dict[int, int] = {}
+
+
+def _device_sm_count(dev_idx: int) -> int:
+    if dev_idx < 0:
+        return 0
+    count = _device_sm_counts.get(dev_idx)
+    if count is None:
+        count = int(torch.cuda.get_device_properties(dev_idx).multi_processor_count)
+        _device_sm_counts[dev_idx] = count
+    return count
 
 
 class FactorizedRelativeBias(NamedTuple):
@@ -161,18 +175,37 @@ def _resolve_bwd_dkv_config(dtype: torch.dtype, head_dim_padded: int) -> tuple[i
     return 128, 64, 8, 2
 
 
-def _resolve_dkv_split_g(batch: int, kv_heads: int, group_size: int, num_kv_blocks: int) -> int:
-    """Split across GQA heads only when ``base_ctas < _DKV_SPLIT_THRESHOLD_CTAS`` (under-subscribed short sequences)."""
+def _resolve_dkv_split_g(
+    batch: int,
+    kv_heads: int,
+    group_size: int,
+    num_kv_blocks: int,
+    *,
+    has_far: bool = True,
+    num_sms: int = 0,
+) -> int:
+    """Split across GQA heads when ``base_ctas`` under-subscribes SMs, or when uniform-work sliding layers land in a
+    bad partial wave tail on high-SM GPUs (e.g. 512 CTAs on 160-SM B300 = 3.20 waves -> split_g=2 = 91.4% eff)."""
     base_ctas = batch * kv_heads * num_kv_blocks
-    if group_size <= 1 or base_ctas >= _DKV_SPLIT_THRESHOLD_CTAS:
+    if group_size <= 1 or base_ctas <= 0:
         return 1
-    best = 1
-    for divisor in range(2, group_size + 1):
-        if group_size % divisor == 0:
-            best = divisor
-            if base_ctas * divisor >= _DKV_TARGET_CTAS:
-                break
-    return best
+    if base_ctas < _DKV_SPLIT_THRESHOLD_CTAS:
+        best = 1
+        for divisor in range(2, group_size + 1):
+            if group_size % divisor == 0:
+                best = divisor
+                if base_ctas * divisor >= _DKV_TARGET_CTAS:
+                    break
+        return best
+    if not has_far and num_sms > 0 and base_ctas <= 6 * num_sms:
+        base_eff = base_ctas / (triton.cdiv(base_ctas, num_sms) * num_sms)
+        if base_eff < _DKV_WAVE_EFF_THRESHOLD:
+            for divisor in range(2, group_size + 1):
+                if group_size % divisor == 0:
+                    ctas = base_ctas * divisor
+                    if ctas / (triton.cdiv(ctas, num_sms) * num_sms) >= _DKV_WAVE_EFF_TARGET:
+                        return divisor
+    return 1
 
 
 def _resolve_bwd_preprocess_config(head_dim_padded: int) -> tuple[int, int]:
@@ -302,6 +335,7 @@ def _inkling2_attn_fwd_kernel(
     HAS_FAR: tl.constexpr,
     SAVE_LSE: tl.constexpr,
     EVEN_D: tl.constexpr,
+    EVEN_L: tl.constexpr,
     INPUT_PRECISION: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
@@ -318,19 +352,29 @@ def _inkling2_attn_fwd_kernel(
     q0 = pid_m * BLOCK_M
     offs_m = q0 + tl.arange(0, BLOCK_M)
     offs_d = tl.arange(0, HEAD_DIM_PADDED)
-    q_in = offs_m < seq_len
-    d_in = offs_d < head_dim
+    if not EVEN_L:
+        q_in = offs_m < seq_len
+    if not EVEN_D:
+        d_in = offs_d < head_dim
 
     q_ptrs = q_ptr + b * stride_qb + h * stride_qh + offs_m[:, None].to(tl.int64) * stride_ql + offs_d[None, :]
-    if EVEN_D:
+    if EVEN_L and EVEN_D:
+        q = tl.load(q_ptrs)
+    elif EVEN_L:
+        q = tl.load(q_ptrs, mask=d_in[None, :], other=0.0)
+    elif EVEN_D:
         q = tl.load(q_ptrs, mask=q_in[:, None], other=0.0)
     else:
         q = tl.load(q_ptrs, mask=q_in[:, None] & d_in[None, :], other=0.0)
 
     first_base = first_ptr + b * seq_len
-    first_q = tl.load(first_base + offs_m, mask=q_in, other=seq_len)
     sink_ptrs = sinks_ptr + b * stride_sb + h * stride_sh + offs_m.to(tl.int64) * stride_sq
-    sink_log2 = tl.load(sink_ptrs, mask=q_in, other=0.0).to(tl.float32) * _RCP_LN2
+    if EVEN_L:
+        first_q = tl.load(first_base + offs_m)
+        sink_log2 = tl.load(sink_ptrs).to(tl.float32) * _RCP_LN2
+    else:
+        first_q = tl.load(first_base + offs_m, mask=q_in, other=seq_len)
+        sink_log2 = tl.load(sink_ptrs, mask=q_in, other=0.0).to(tl.float32) * _RCP_LN2
 
     # Virtual sink column (logit=sink, value=0) initializes online softmax cleanly even for all-masked queries.
     m_i = sink_log2
@@ -339,7 +383,7 @@ def _inkling2_attn_fwd_kernel(
 
     k_first = tl.load(first_base + q0)
     k_start = (k_first // BLOCK_N) * BLOCK_N
-    k_end = tl.minimum(q0 + BLOCK_M, seq_len)
+    k_end = (q0 + BLOCK_M) if EVEN_L else tl.minimum(q0 + BLOCK_M, seq_len)
 
     k_base = k_ptr + b * stride_kb + kv_h * stride_kh
     v_base = v_ptr + b * stride_vb + kv_h * stride_vh
@@ -369,7 +413,10 @@ def _inkling2_attn_fwd_kernel(
             if use_fast_far:
                 s_log2 = qk * scale_log2
             else:
-                valid_pair = q_in[:, None] & (offs_n[None, :] >= first_q[:, None])
+                if EVEN_L:
+                    valid_pair = offs_n[None, :] >= first_q[:, None]
+                else:
+                    valid_pair = q_in[:, None] & (offs_n[None, :] >= first_q[:, None])
                 if HAS_PAD_MASK:
                     valid_k = tl.load(valid_base + offs_n) > 0
                     valid_pair = valid_pair & valid_k[None, :]
@@ -386,19 +433,26 @@ def _inkling2_attn_fwd_kernel(
     if not HAS_FAR and not HAS_PAD_MASK:
         first_q_max = tl.load(first_base + k_end - 1)
         fast_near_lo = tl.maximum(first_q_max, q0 + BLOCK_M - extent)
-        fast_near_hi = tl.where(q0 + BLOCK_M <= seq_len, q0 + 1 - BLOCK_N, -1)
+        fast_near_hi = (q0 + 1 - BLOCK_N) if EVEN_L else tl.where(q0 + BLOCK_M <= seq_len, q0 + 1 - BLOCK_N, -1)
     bias_row_ptrs = bias_base + offs_m[:, None].to(tl.int64) * (stride_bq + 1)
     while k0 < k_end:
         offs_n = k0 + tl.arange(0, BLOCK_N)
-        k_in = offs_n < seq_len
         k_off = offs_n[:, None].to(tl.int64) * stride_kl + offs_d[None, :]
         v_off = offs_n[:, None].to(tl.int64) * stride_vl + offs_d[None, :]
-        if EVEN_D:
-            k = tl.load(k_base + k_off, mask=k_in[:, None], other=0.0)
-            v = tl.load(v_base + v_off, mask=k_in[:, None], other=0.0)
+        if EVEN_L and EVEN_D:
+            k = tl.load(k_base + k_off)
+            v = tl.load(v_base + v_off)
+        elif EVEN_L:
+            k = tl.load(k_base + k_off, mask=d_in[None, :], other=0.0)
+            v = tl.load(v_base + v_off, mask=d_in[None, :], other=0.0)
         else:
-            k = tl.load(k_base + k_off, mask=k_in[:, None] & d_in[None, :], other=0.0)
-            v = tl.load(v_base + v_off, mask=k_in[:, None] & d_in[None, :], other=0.0)
+            k_in = offs_n < seq_len
+            if EVEN_D:
+                k = tl.load(k_base + k_off, mask=k_in[:, None], other=0.0)
+                v = tl.load(v_base + v_off, mask=k_in[:, None], other=0.0)
+            else:
+                k = tl.load(k_base + k_off, mask=k_in[:, None] & d_in[None, :], other=0.0)
+                v = tl.load(v_base + v_off, mask=k_in[:, None] & d_in[None, :], other=0.0)
 
         qk = tl.dot(q, tl.trans(k), input_precision=INPUT_PRECISION)
         use_fast_near = ((k0 >= fast_near_lo) & (k0 <= fast_near_hi)) if (not HAS_FAR and not HAS_PAD_MASK) else False
@@ -408,9 +462,15 @@ def _inkling2_attn_fwd_kernel(
             s_log2 = qk * scale_log2 + bias * _RCP_LN2
         else:
             dist = offs_m[:, None] - offs_n[None, :]
-            valid_pair = q_in[:, None] & k_in[None, :] & (dist >= 0) & (offs_n[None, :] >= first_q[:, None])
+            if EVEN_L:
+                valid_pair = (dist >= 0) & (offs_n[None, :] >= first_q[:, None])
+            else:
+                valid_pair = q_in[:, None] & (dist >= 0) & (offs_n[None, :] >= first_q[:, None])
             if HAS_PAD_MASK:
-                valid_k = tl.load(valid_base + offs_n, mask=k_in, other=0) > 0
+                if EVEN_L:
+                    valid_k = tl.load(valid_base + offs_n) > 0
+                else:
+                    valid_k = tl.load(valid_base + offs_n, mask=k_in, other=0) > 0
                 valid_pair = valid_pair & valid_k[None, :]
 
             bias_mask = valid_pair & (dist < extent)
@@ -429,21 +489,32 @@ def _inkling2_attn_fwd_kernel(
     out = acc / l_i[:, None]
     if HAS_GATE:
         g_ptrs = gate_ptr + b * stride_gb + h * stride_gh + offs_m[:, None].to(tl.int64) * stride_gl + offs_d[None, :]
-        if EVEN_D:
+        if EVEN_L and EVEN_D:
+            g = tl.load(g_ptrs).to(tl.float32)
+        elif EVEN_L:
+            g = tl.load(g_ptrs, mask=d_in[None, :], other=0.0).to(tl.float32)
+        elif EVEN_D:
             g = tl.load(g_ptrs, mask=q_in[:, None], other=0.0).to(tl.float32)
         else:
             g = tl.load(g_ptrs, mask=q_in[:, None] & d_in[None, :], other=0.0).to(tl.float32)
         out = out * tl.sigmoid(g)
 
     o_ptrs = out_ptr + b * stride_ob + h * stride_oh + offs_m[:, None].to(tl.int64) * stride_ol + offs_d[None, :]
-    if EVEN_D:
+    if EVEN_L and EVEN_D:
+        tl.store(o_ptrs, out.to(out_ptr.dtype.element_ty))
+    elif EVEN_L:
+        tl.store(o_ptrs, out.to(out_ptr.dtype.element_ty), mask=d_in[None, :])
+    elif EVEN_D:
         tl.store(o_ptrs, out.to(out_ptr.dtype.element_ty), mask=q_in[:, None])
     else:
         tl.store(o_ptrs, out.to(out_ptr.dtype.element_ty), mask=q_in[:, None] & d_in[None, :])
     if SAVE_LSE:
         lse_log2 = m_i + tl.math.log2(l_i)
         lse_ptrs = lse_ptr + b * stride_lb + h * seq_len + offs_m
-        tl.store(lse_ptrs, lse_log2, mask=q_in)
+        if EVEN_L:
+            tl.store(lse_ptrs, lse_log2)
+        else:
+            tl.store(lse_ptrs, lse_log2, mask=q_in)
 
 
 @triton.jit(
@@ -503,6 +574,7 @@ def _inkling2_attn_bwd_preprocess_kernel(
     COMPUTE_DA: tl.constexpr,
     COMPUTE_DGATE: tl.constexpr,
     EVEN_D: tl.constexpr,
+    EVEN_L: tl.constexpr,
     BLOCK_M: tl.constexpr,
     HEAD_DIM_PADDED: tl.constexpr,
 ):
@@ -513,51 +585,56 @@ def _inkling2_attn_bwd_preprocess_kernel(
 
     offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
     offs_d = tl.arange(0, HEAD_DIM_PADDED)
-    q_in = offs_m < seq_len
-    d_in = offs_d < head_dim
+    if not EVEN_L:
+        q_in = offs_m < seq_len
+    if not EVEN_D:
+        d_in = offs_d < head_dim
 
     o_ptrs = out_ptr + b * stride_ob + h * stride_oh + offs_m[:, None].to(tl.int64) * stride_ol + offs_d[None, :]
     do_ptrs = do_ptr + b * stride_dob + h * stride_doh + offs_m[:, None].to(tl.int64) * stride_dol + offs_d[None, :]
-    if EVEN_D:
-        o = tl.load(o_ptrs, mask=q_in[:, None], other=0.0, eviction_policy="evict_first").to(tl.float32)
+    if EVEN_L and EVEN_D:
+        o = tl.load(o_ptrs, eviction_policy="evict_first").to(tl.float32)
         if HAS_GATE:
-            do = tl.load(do_ptrs, mask=q_in[:, None], other=0.0, eviction_policy="evict_first").to(tl.float32)
+            do = tl.load(do_ptrs, eviction_policy="evict_first").to(tl.float32)
         else:
-            do = tl.load(do_ptrs, mask=q_in[:, None], other=0.0).to(tl.float32)
+            do = tl.load(do_ptrs).to(tl.float32)
     else:
-        o = tl.load(o_ptrs, mask=q_in[:, None] & d_in[None, :], other=0.0, eviction_policy="evict_first").to(
-            tl.float32
-        )
-        if HAS_GATE:
-            do = tl.load(do_ptrs, mask=q_in[:, None] & d_in[None, :], other=0.0, eviction_policy="evict_first").to(
-                tl.float32
-            )
+        if EVEN_L:
+            md_mask = d_in[None, :]
+        elif EVEN_D:
+            md_mask = q_in[:, None]
         else:
-            do = tl.load(do_ptrs, mask=q_in[:, None] & d_in[None, :], other=0.0).to(tl.float32)
+            md_mask = q_in[:, None] & d_in[None, :]
+        o = tl.load(o_ptrs, mask=md_mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+        if HAS_GATE:
+            do = tl.load(do_ptrs, mask=md_mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+        else:
+            do = tl.load(do_ptrs, mask=md_mask, other=0.0).to(tl.float32)
 
     # With HAS_GATE, o = y = a * s and do = dy, so dy * y = (dy * s) * a = da * a with zero division by s.
     do_o = do * o
     delta = tl.sum(do_o, axis=1)
     delta_off = b * stride_db_s + h * seq_len + offs_m
-    tl.store(delta_ptr + delta_off, delta, mask=q_in)
+    if EVEN_L:
+        tl.store(delta_ptr + delta_off, delta)
+    else:
+        tl.store(delta_ptr + delta_off, delta, mask=q_in)
 
     if HAS_GATE and (COMPUTE_DA or COMPUTE_DGATE):
         g_ptrs = gate_ptr + b * stride_gb + h * stride_gh + offs_m[:, None].to(tl.int64) * stride_gl + offs_d[None, :]
-        if EVEN_D:
-            g = tl.load(g_ptrs, mask=q_in[:, None], other=0.0, eviction_policy="evict_first").to(tl.float32)
+        if EVEN_L and EVEN_D:
+            g = tl.load(g_ptrs, eviction_policy="evict_first").to(tl.float32)
         else:
-            g = tl.load(g_ptrs, mask=q_in[:, None] & d_in[None, :], other=0.0, eviction_policy="evict_first").to(
-                tl.float32
-            )
+            g = tl.load(g_ptrs, mask=md_mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
         if COMPUTE_DA:
             da = do * tl.sigmoid(g)
             da_ptrs = (
                 da_ptr + b * stride_dab + h * stride_dah + offs_m[:, None].to(tl.int64) * stride_dal + offs_d[None, :]
             )
-            if EVEN_D:
-                tl.store(da_ptrs, da.to(da_ptr.dtype.element_ty), mask=q_in[:, None])
+            if EVEN_L and EVEN_D:
+                tl.store(da_ptrs, da.to(da_ptr.dtype.element_ty))
             else:
-                tl.store(da_ptrs, da.to(da_ptr.dtype.element_ty), mask=q_in[:, None] & d_in[None, :])
+                tl.store(da_ptrs, da.to(da_ptr.dtype.element_ty), mask=md_mask)
         if COMPUTE_DGATE:
             dg = do_o * tl.sigmoid(-g)
             dg_ptrs = (
@@ -567,24 +644,26 @@ def _inkling2_attn_bwd_preprocess_kernel(
                 + offs_m[:, None].to(tl.int64) * stride_dgl
                 + offs_d[None, :]
             )
-            if EVEN_D:
-                tl.store(dg_ptrs, dg.to(dgate_ptr.dtype.element_ty), mask=q_in[:, None], eviction_policy="evict_first")
+            if EVEN_L and EVEN_D:
+                tl.store(dg_ptrs, dg.to(dgate_ptr.dtype.element_ty), eviction_policy="evict_first")
             else:
-                tl.store(
-                    dg_ptrs,
-                    dg.to(dgate_ptr.dtype.element_ty),
-                    mask=q_in[:, None] & d_in[None, :],
-                    eviction_policy="evict_first",
-                )
+                tl.store(dg_ptrs, dg.to(dgate_ptr.dtype.element_ty), mask=md_mask, eviction_policy="evict_first")
 
     if COMPUTE_DSINK:
         lse_off = b * stride_lb + h * seq_len + offs_m
-        lse_log2 = tl.load(lse_ptr + lse_off, mask=q_in, other=0.0)
         sink_ptrs = sinks_ptr + b * stride_sb + h * stride_sh + offs_m.to(tl.int64) * stride_sq
-        sink_log2 = tl.load(sink_ptrs, mask=q_in, other=0.0).to(tl.float32) * _RCP_LN2
+        if EVEN_L:
+            lse_log2 = tl.load(lse_ptr + lse_off)
+            sink_log2 = tl.load(sink_ptrs).to(tl.float32) * _RCP_LN2
+        else:
+            lse_log2 = tl.load(lse_ptr + lse_off, mask=q_in, other=0.0)
+            sink_log2 = tl.load(sink_ptrs, mask=q_in, other=0.0).to(tl.float32) * _RCP_LN2
         dsink = -tl.math.exp2(sink_log2 - lse_log2) * delta
         dsink_ptrs = dsink_ptr + b * stride_dsb + h * stride_dsh + offs_m.to(tl.int64) * stride_dsq
-        tl.store(dsink_ptrs, dsink.to(dsink_ptr.dtype.element_ty), mask=q_in)
+        if EVEN_L:
+            tl.store(dsink_ptrs, dsink.to(dsink_ptr.dtype.element_ty))
+        else:
+            tl.store(dsink_ptrs, dsink.to(dsink_ptr.dtype.element_ty), mask=q_in)
 
 
 @triton.jit(
@@ -645,6 +724,7 @@ def _inkling2_attn_bwd_dq_dbias_kernel(
     COMPUTE_DQ: tl.constexpr,
     COMPUTE_DBIAS: tl.constexpr,
     EVEN_D: tl.constexpr,
+    EVEN_L: tl.constexpr,
     INPUT_PRECISION: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
@@ -660,26 +740,38 @@ def _inkling2_attn_bwd_dq_dbias_kernel(
     q0 = pid_m * BLOCK_M
     offs_m = q0 + tl.arange(0, BLOCK_M)
     offs_d = tl.arange(0, HEAD_DIM_PADDED)
-    q_in = offs_m < seq_len
-    d_in = offs_d < head_dim
+    if not EVEN_L:
+        q_in = offs_m < seq_len
+    if not EVEN_D:
+        d_in = offs_d < head_dim
 
     q_ptrs = q_ptr + b * stride_qb + h * stride_qh + offs_m[:, None].to(tl.int64) * stride_ql + offs_d[None, :]
     do_ptrs = do_ptr + b * stride_dob + h * stride_doh + offs_m[:, None].to(tl.int64) * stride_dol + offs_d[None, :]
-    if EVEN_D:
+    if EVEN_L and EVEN_D:
+        q = tl.load(q_ptrs)
+        do = tl.load(do_ptrs)
+    elif EVEN_L:
+        q = tl.load(q_ptrs, mask=d_in[None, :], other=0.0)
+        do = tl.load(do_ptrs, mask=d_in[None, :], other=0.0)
+    elif EVEN_D:
         q = tl.load(q_ptrs, mask=q_in[:, None], other=0.0)
         do = tl.load(do_ptrs, mask=q_in[:, None], other=0.0)
     else:
         q = tl.load(q_ptrs, mask=q_in[:, None] & d_in[None, :], other=0.0)
         do = tl.load(do_ptrs, mask=q_in[:, None] & d_in[None, :], other=0.0)
 
-    lse_log2 = tl.load(lse_ptr + b * stride_lb + h * seq_len + offs_m, mask=q_in, other=0.0)
-    delta = tl.load(delta_ptr + b * stride_db_s + h * seq_len + offs_m, mask=q_in, other=0.0)
-
     first_base = first_ptr + b * seq_len
-    first_q = tl.load(first_base + offs_m, mask=q_in, other=seq_len)
+    if EVEN_L:
+        lse_log2 = tl.load(lse_ptr + b * stride_lb + h * seq_len + offs_m)
+        delta = tl.load(delta_ptr + b * stride_db_s + h * seq_len + offs_m)
+        first_q = tl.load(first_base + offs_m)
+    else:
+        lse_log2 = tl.load(lse_ptr + b * stride_lb + h * seq_len + offs_m, mask=q_in, other=0.0)
+        delta = tl.load(delta_ptr + b * stride_db_s + h * seq_len + offs_m, mask=q_in, other=0.0)
+        first_q = tl.load(first_base + offs_m, mask=q_in, other=seq_len)
     k_first = tl.load(first_base + q0)
     k_start = (k_first // BLOCK_N) * BLOCK_N
-    k_end = tl.minimum(q0 + BLOCK_M, seq_len)
+    k_end = (q0 + BLOCK_M) if EVEN_L else tl.minimum(q0 + BLOCK_M, seq_len)
 
     k_base = k_ptr + b * stride_kb + kv_h * stride_kh
     v_base = v_ptr + b * stride_vb + kv_h * stride_vh
@@ -713,14 +805,16 @@ def _inkling2_attn_bwd_dq_dbias_kernel(
                 use_fast_far = (k0 >= first_q_max) if not HAS_PAD_MASK else False
                 if use_fast_far:
                     p = tl.math.exp2(qk * scale_log2 - lse_log2[:, None])
-                    ds = p * (dp - delta[:, None])
                 else:
-                    valid_pair = q_in[:, None] & (offs_n[None, :] >= first_q[:, None])
+                    if EVEN_L:
+                        valid_pair = offs_n[None, :] >= first_q[:, None]
+                    else:
+                        valid_pair = q_in[:, None] & (offs_n[None, :] >= first_q[:, None])
                     if HAS_PAD_MASK:
                         valid_k = tl.load(valid_base + offs_n) > 0
                         valid_pair = valid_pair & valid_k[None, :]
                     p = tl.math.exp2(tl.where(valid_pair, qk * scale_log2 - lse_log2[:, None], float("-inf")))
-                    ds = tl.where(valid_pair, p * (dp - delta[:, None]), 0.0)
+                ds = p * (dp - delta[:, None])
                 dq += tl.dot(ds.to(k.dtype), k, input_precision=INPUT_PRECISION)
                 k0 += BLOCK_N_FAR
         elif far_end > k0:
@@ -733,39 +827,56 @@ def _inkling2_attn_bwd_dq_dbias_kernel(
         dbias_row_ptrs = dbias_base + offs_m[:, None].to(tl.int64) * (stride_dbq + 1)
     while k0 < k_end:
         offs_n = k0 + tl.arange(0, BLOCK_N)
-        k_in = offs_n < seq_len
         k_off = offs_n[:, None].to(tl.int64) * stride_kl + offs_d[None, :]
         v_off = offs_n[:, None].to(tl.int64) * stride_vl + offs_d[None, :]
-        if EVEN_D:
-            k = tl.load(k_base + k_off, mask=k_in[:, None], other=0.0)
-            v = tl.load(v_base + v_off, mask=k_in[:, None], other=0.0)
+        if EVEN_L and EVEN_D:
+            k = tl.load(k_base + k_off)
+            v = tl.load(v_base + v_off)
+        elif EVEN_L:
+            k = tl.load(k_base + k_off, mask=d_in[None, :], other=0.0)
+            v = tl.load(v_base + v_off, mask=d_in[None, :], other=0.0)
         else:
-            k = tl.load(k_base + k_off, mask=k_in[:, None] & d_in[None, :], other=0.0)
-            v = tl.load(v_base + v_off, mask=k_in[:, None] & d_in[None, :], other=0.0)
+            k_in = offs_n < seq_len
+            if EVEN_D:
+                k = tl.load(k_base + k_off, mask=k_in[:, None], other=0.0)
+                v = tl.load(v_base + v_off, mask=k_in[:, None], other=0.0)
+            else:
+                k = tl.load(k_base + k_off, mask=k_in[:, None] & d_in[None, :], other=0.0)
+                v = tl.load(v_base + v_off, mask=k_in[:, None] & d_in[None, :], other=0.0)
 
-        qk = tl.dot(q, tl.trans(k), input_precision=INPUT_PRECISION)
         dist = offs_m[:, None] - offs_n[None, :]
         ge0 = dist >= 0
         in_ext = dist < extent
-        valid_pair = q_in[:, None] & k_in[None, :] & ge0 & (offs_n[None, :] >= first_q[:, None])
+        if EVEN_L:
+            valid_pair = ge0 & (offs_n[None, :] >= first_q[:, None])
+        else:
+            valid_pair = q_in[:, None] & ge0 & (offs_n[None, :] >= first_q[:, None])
         if HAS_PAD_MASK:
-            valid_k = tl.load(valid_base + offs_n, mask=k_in, other=0) > 0
+            if EVEN_L:
+                valid_k = tl.load(valid_base + offs_n) > 0
+            else:
+                valid_k = tl.load(valid_base + offs_n, mask=k_in, other=0) > 0
             valid_pair = valid_pair & valid_k[None, :]
-        if COMPUTE_DBIAS:
-            store_mask = q_in[:, None] & ge0 & in_ext
 
+        # Issue bias load in input dtype BEFORE both WGMMAs to overlap HBM latency with qk and dp TensorCore math.
         bias_mask = valid_pair & in_ext
         bias_ptrs = bias_row_ptrs - offs_n[None, :].to(tl.int64)
-        bias = tl.load(bias_ptrs, mask=bias_mask, other=0.0).to(tl.float32)
+        bias = tl.load(bias_ptrs, mask=bias_mask, other=0.0)
 
-        s_log2 = qk * scale_log2 + bias * _RCP_LN2
-        p = tl.math.exp2(tl.where(valid_pair, s_log2 - lse_log2[:, None], float("-inf")))
+        qk = tl.dot(q, tl.trans(k), input_precision=INPUT_PRECISION)
         dp = tl.dot(do, tl.trans(v), input_precision=INPUT_PRECISION)
-        ds = tl.where(valid_pair, p * (dp - delta[:, None]), 0.0)
+
+        s_shifted = qk * scale_log2 + (bias.to(tl.float32) * _RCP_LN2 - lse_log2[:, None])
+        p = tl.math.exp2(tl.where(valid_pair, s_shifted, float("-inf")))
+        ds = p * (dp - delta[:, None])
 
         if COMPUTE_DBIAS:
             # Each (b, h, q, q - k) maps 1-to-1 to a unique (b, h, q, k): plain coalesced store, zero atomics.
-            # Under store_mask (dist < extent), ds is already 0 wherever valid_pair is False, so no extra where needed.
+            # Under store_mask (dist < extent), p=exp2(-inf)=0 wherever valid_pair is False so ds is already 0.
+            if EVEN_L:  # noqa: SIM108
+                store_mask = ge0 & in_ext
+            else:
+                store_mask = q_in[:, None] & ge0 & in_ext
             dbias_ptrs = dbias_row_ptrs - offs_n[None, :].to(tl.int64)
             tl.store(dbias_ptrs, ds.to(dbias_ptr.dtype.element_ty), mask=store_mask)
         if COMPUTE_DQ:
@@ -781,7 +892,10 @@ def _inkling2_attn_bwd_dq_dbias_kernel(
             row_tail_start = offs_m[:, None] - k0_near + 1
             while d0 < extent:
                 offs_e = d0 + tl.arange(0, BLOCK_N)
-                zero_mask = q_in[:, None] & (offs_e[None, :] >= row_tail_start) & (offs_e[None, :] < extent)
+                if EVEN_L:
+                    zero_mask = (offs_e[None, :] >= row_tail_start) & (offs_e[None, :] < extent)
+                else:
+                    zero_mask = q_in[:, None] & (offs_e[None, :] >= row_tail_start) & (offs_e[None, :] < extent)
                 zero_ptrs = dbias_base + offs_m[:, None].to(tl.int64) * stride_dbq + offs_e[None, :].to(tl.int64)
                 tl.store(zero_ptrs, zeros_tile, mask=zero_mask)
                 d0 += BLOCK_N
@@ -791,7 +905,11 @@ def _inkling2_attn_bwd_dq_dbias_kernel(
         dq_ptrs = (
             dq_ptr + b * stride_dqb + h * stride_dqh + offs_m[:, None].to(tl.int64) * stride_dql + offs_d[None, :]
         )
-        if EVEN_D:
+        if EVEN_L and EVEN_D:
+            tl.store(dq_ptrs, dq.to(dq_ptr.dtype.element_ty))
+        elif EVEN_L:
+            tl.store(dq_ptrs, dq.to(dq_ptr.dtype.element_ty), mask=d_in[None, :])
+        elif EVEN_D:
             tl.store(dq_ptrs, dq.to(dq_ptr.dtype.element_ty), mask=q_in[:, None])
         else:
             tl.store(dq_ptrs, dq.to(dq_ptr.dtype.element_ty), mask=q_in[:, None] & d_in[None, :])
@@ -868,13 +986,19 @@ def _inkling2_attn_bwd_dkv_kernel(
     COMPUTE_DK: tl.constexpr,
     COMPUTE_DV: tl.constexpr,
     EVEN_D: tl.constexpr,
+    EVEN_L: tl.constexpr,
+    SWAP_GRID: tl.constexpr,
     INPUT_PRECISION: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     HEAD_DIM_PADDED: tl.constexpr,
 ):
-    pid_bkvg = tl.program_id(0).to(tl.int64)
-    pid_n = tl.program_id(1)
+    if SWAP_GRID:
+        pid_n = tl.program_id(0)
+        pid_bkvg = tl.program_id(1).to(tl.int64)
+    else:
+        pid_bkvg = tl.program_id(0).to(tl.int64)
+        pid_n = tl.program_id(1)
     sg = pid_bkvg % split_g
     pid_bkv = pid_bkvg // split_g
     kv_h = pid_bkv % kv_heads
@@ -885,12 +1009,20 @@ def _inkling2_attn_bwd_dkv_kernel(
     k0 = pid_n * BLOCK_N
     offs_n = k0 + tl.arange(0, BLOCK_N)
     offs_d = tl.arange(0, HEAD_DIM_PADDED)
-    k_in = offs_n < seq_len
-    d_in = offs_d < head_dim
+    if not EVEN_L:
+        k_in = offs_n < seq_len
+    if not EVEN_D:
+        d_in = offs_d < head_dim
 
     k_ptrs = k_ptr + b * stride_kb + kv_h * stride_kh + offs_n[:, None].to(tl.int64) * stride_kl + offs_d[None, :]
     v_ptrs = v_ptr + b * stride_vb + kv_h * stride_vh + offs_n[:, None].to(tl.int64) * stride_vl + offs_d[None, :]
-    if EVEN_D:
+    if EVEN_L and EVEN_D:
+        k = tl.load(k_ptrs)
+        v = tl.load(v_ptrs)
+    elif EVEN_L:
+        k = tl.load(k_ptrs, mask=d_in[None, :], other=0.0)
+        v = tl.load(v_ptrs, mask=d_in[None, :], other=0.0)
+    elif EVEN_D:
         k = tl.load(k_ptrs, mask=k_in[:, None], other=0.0)
         v = tl.load(v_ptrs, mask=k_in[:, None], other=0.0)
     else:
@@ -898,13 +1030,17 @@ def _inkling2_attn_bwd_dkv_kernel(
         v = tl.load(v_ptrs, mask=k_in[:, None] & d_in[None, :], other=0.0)
 
     if HAS_PAD_MASK:
-        valid_k = tl.load(valid_ptr + b * seq_len + offs_n, mask=k_in, other=0) > 0
-        k_active = k_in & valid_k
-    else:
+        if EVEN_L:
+            k_active = tl.load(valid_ptr + b * seq_len + offs_n) > 0
+        else:
+            valid_k = tl.load(valid_ptr + b * seq_len + offs_n, mask=k_in, other=0) > 0
+            k_active = k_in & valid_k
+    elif not EVEN_L:
         k_active = k_in
 
-    # Start directly at k0: causal attention never has q < k0, eliminating odd-block wasted masked rows.
-    q_start = k0
+    # Under EVEN_L, aligning q_start to BLOCK_M keeps every near/far Q tile 128-row-aligned and unmasked with zero
+    # extra iterations on odd pid_n while letting odd/even pid_n share identical Q/dO tiles in L2.
+    q_start = (k0 // BLOCK_M) * BLOCK_M if EVEN_L else k0
     q_end = tl.load(kv_q_end_ptr + b * num_kv_blocks + pid_n)
     if HAS_FAR:  # noqa: SIM108
         near_q_end = tl.minimum(q_end, k0 + BLOCK_N - 1 + extent)
@@ -919,7 +1055,7 @@ def _inkling2_attn_bwd_dkv_kernel(
     scale_log2 = scaling * _RCP_LN2
     fast_far_block = tl.full((), False, dtype=tl.int1)
     if HAS_FAR and not HAS_PAD_MASK:  # noqa: SIM102
-        if (k0 + BLOCK_N <= seq_len) & (q_end > near_q_end):
+        if (q_end > near_q_end) if EVEN_L else ((k0 + BLOCK_N <= seq_len) & (q_end > near_q_end)):
             fast_far_block = tl.load(first_base + q_end - 1) <= k0
 
     for g in range(g_start, g_end):
@@ -934,46 +1070,16 @@ def _inkling2_attn_bwd_dkv_kernel(
         q0 = q_start
         while q0 < near_q_end:
             offs_m = q0 + tl.arange(0, BLOCK_M)
-            q_in = offs_m < seq_len
             q_off = offs_m[:, None].to(tl.int64) * stride_ql + offs_d[None, :]
             do_off = offs_m[:, None].to(tl.int64) * stride_dol + offs_d[None, :]
-            if EVEN_D:
-                q = tl.load(q_base + q_off, mask=q_in[:, None], other=0.0)
-                do = tl.load(do_base + do_off, mask=q_in[:, None], other=0.0)
+            if EVEN_L and EVEN_D:
+                q = tl.load(q_base + q_off)
+                do = tl.load(do_base + do_off)
+            elif EVEN_L:
+                q = tl.load(q_base + q_off, mask=d_in[None, :], other=0.0)
+                do = tl.load(do_base + do_off, mask=d_in[None, :], other=0.0)
             else:
-                q = tl.load(q_base + q_off, mask=q_in[:, None] & d_in[None, :], other=0.0)
-                do = tl.load(do_base + do_off, mask=q_in[:, None] & d_in[None, :], other=0.0)
-
-            lse_log2 = tl.load(lse_ptr + lse_base + offs_m, mask=q_in, other=0.0)
-            first_q = tl.load(first_base + offs_m, mask=q_in, other=seq_len)
-            if COMPUTE_DK:
-                delta = tl.load(delta_ptr + delta_base + offs_m, mask=q_in, other=0.0)
-
-            qk = tl.dot(q, tl.trans(k), input_precision=INPUT_PRECISION)
-            dist = offs_m[:, None] - offs_n[None, :]
-            valid_pair = q_in[:, None] & k_active[None, :] & (dist >= 0) & (offs_n[None, :] >= first_q[:, None])
-
-            bias_mask = valid_pair & (dist < extent)
-            bias_ptrs = bias_col_base + offs_m[:, None].to(tl.int64) * stride_bq_p1
-            bias = tl.load(bias_ptrs, mask=bias_mask, other=0.0).to(tl.float32)
-
-            s_log2 = qk * scale_log2 + bias * _RCP_LN2
-            p = tl.math.exp2(tl.where(valid_pair, s_log2 - lse_log2[:, None], float("-inf")))
-            if COMPUTE_DV:
-                dv += tl.dot(tl.trans(p.to(do.dtype)), do, input_precision=INPUT_PRECISION)
-            if COMPUTE_DK:
-                dp = tl.dot(do, tl.trans(v), input_precision=INPUT_PRECISION)
-                ds = tl.where(valid_pair, p * (dp - delta[:, None]), 0.0)
-                dk += tl.dot(tl.trans(ds.to(q.dtype)), q, input_precision=INPUT_PRECISION)
-            q0 += BLOCK_M
-
-        # Far Q blocks: q - k >= extent and strictly causal, so no position bias is read.
-        if HAS_FAR:
-            while q0 < q_end:
-                offs_m = q0 + tl.arange(0, BLOCK_M)
                 q_in = offs_m < seq_len
-                q_off = offs_m[:, None].to(tl.int64) * stride_ql + offs_d[None, :]
-                do_off = offs_m[:, None].to(tl.int64) * stride_dol + offs_d[None, :]
                 if EVEN_D:
                     q = tl.load(q_base + q_off, mask=q_in[:, None], other=0.0)
                     do = tl.load(do_base + do_off, mask=q_in[:, None], other=0.0)
@@ -981,30 +1087,92 @@ def _inkling2_attn_bwd_dkv_kernel(
                     q = tl.load(q_base + q_off, mask=q_in[:, None] & d_in[None, :], other=0.0)
                     do = tl.load(do_base + do_off, mask=q_in[:, None] & d_in[None, :], other=0.0)
 
+            if EVEN_L:
+                lse_log2 = tl.load(lse_ptr + lse_base + offs_m)
+                first_q = tl.load(first_base + offs_m)
+                if COMPUTE_DK:
+                    delta = tl.load(delta_ptr + delta_base + offs_m)
+            else:
                 lse_log2 = tl.load(lse_ptr + lse_base + offs_m, mask=q_in, other=0.0)
+                first_q = tl.load(first_base + offs_m, mask=q_in, other=seq_len)
                 if COMPUTE_DK:
                     delta = tl.load(delta_ptr + delta_base + offs_m, mask=q_in, other=0.0)
+
+            dist = offs_m[:, None] - offs_n[None, :]
+            if EVEN_L and not HAS_PAD_MASK:
+                valid_pair = (dist >= 0) & (offs_n[None, :] >= first_q[:, None])
+            elif EVEN_L:
+                valid_pair = k_active[None, :] & (dist >= 0) & (offs_n[None, :] >= first_q[:, None])
+            else:
+                valid_pair = q_in[:, None] & k_active[None, :] & (dist >= 0) & (offs_n[None, :] >= first_q[:, None])
+
+            # Issue bias load in input dtype BEFORE qk WGMMA to hide HBM latency behind q/do arrival and qk math.
+            bias_mask = valid_pair & (dist < extent)
+            bias_ptrs = bias_col_base + offs_m[:, None].to(tl.int64) * stride_bq_p1
+            bias = tl.load(bias_ptrs, mask=bias_mask, other=0.0)
+
+            qk = tl.dot(q, tl.trans(k), input_precision=INPUT_PRECISION)
+            s_shifted = qk * scale_log2 + (bias.to(tl.float32) * _RCP_LN2 - lse_log2[:, None])
+            p = tl.math.exp2(tl.where(valid_pair, s_shifted, float("-inf")))
+            if COMPUTE_DV:
+                dv += tl.dot(tl.trans(p.to(do.dtype)), do, input_precision=INPUT_PRECISION)
+            if COMPUTE_DK:
+                dp = tl.dot(do, tl.trans(v), input_precision=INPUT_PRECISION)
+                ds = p * (dp - delta[:, None])
+                dk += tl.dot(tl.trans(ds.to(q.dtype)), q, input_precision=INPUT_PRECISION)
+            q0 += BLOCK_M
+
+        # Far Q blocks: q - k >= extent and strictly causal, so no position bias is read.
+        if HAS_FAR:
+            while q0 < q_end:
+                offs_m = q0 + tl.arange(0, BLOCK_M)
+                q_off = offs_m[:, None].to(tl.int64) * stride_ql + offs_d[None, :]
+                do_off = offs_m[:, None].to(tl.int64) * stride_dol + offs_d[None, :]
+                if EVEN_L and EVEN_D:
+                    q = tl.load(q_base + q_off)
+                    do = tl.load(do_base + do_off)
+                elif EVEN_L:
+                    q = tl.load(q_base + q_off, mask=d_in[None, :], other=0.0)
+                    do = tl.load(do_base + do_off, mask=d_in[None, :], other=0.0)
+                else:
+                    q_in = offs_m < seq_len
+                    if EVEN_D:
+                        q = tl.load(q_base + q_off, mask=q_in[:, None], other=0.0)
+                        do = tl.load(do_base + do_off, mask=q_in[:, None], other=0.0)
+                    else:
+                        q = tl.load(q_base + q_off, mask=q_in[:, None] & d_in[None, :], other=0.0)
+                        do = tl.load(do_base + do_off, mask=q_in[:, None] & d_in[None, :], other=0.0)
+
+                if EVEN_L:
+                    lse_log2 = tl.load(lse_ptr + lse_base + offs_m)
+                    if COMPUTE_DK:
+                        delta = tl.load(delta_ptr + delta_base + offs_m)
+                else:
+                    lse_log2 = tl.load(lse_ptr + lse_base + offs_m, mask=q_in, other=0.0)
+                    if COMPUTE_DK:
+                        delta = tl.load(delta_ptr + delta_base + offs_m, mask=q_in, other=0.0)
 
                 qk = tl.dot(q, tl.trans(k), input_precision=INPUT_PRECISION)
                 use_fast_far = (fast_far_block & (q0 + BLOCK_M <= q_end)) if not HAS_PAD_MASK else False
                 if use_fast_far:
                     p = tl.math.exp2(qk * scale_log2 - lse_log2[:, None])
-                    if COMPUTE_DV:
-                        dv += tl.dot(tl.trans(p.to(do.dtype)), do, input_precision=INPUT_PRECISION)
-                    if COMPUTE_DK:
-                        dp = tl.dot(do, tl.trans(v), input_precision=INPUT_PRECISION)
-                        ds = p * (dp - delta[:, None])
-                        dk += tl.dot(tl.trans(ds.to(q.dtype)), q, input_precision=INPUT_PRECISION)
                 else:
-                    first_q = tl.load(first_base + offs_m, mask=q_in, other=seq_len)
-                    valid_pair = q_in[:, None] & k_active[None, :] & (offs_n[None, :] >= first_q[:, None])
+                    if EVEN_L:
+                        first_q = tl.load(first_base + offs_m)
+                        if HAS_PAD_MASK:
+                            valid_pair = k_active[None, :] & (offs_n[None, :] >= first_q[:, None])
+                        else:
+                            valid_pair = offs_n[None, :] >= first_q[:, None]
+                    else:
+                        first_q = tl.load(first_base + offs_m, mask=q_in, other=seq_len)
+                        valid_pair = q_in[:, None] & k_active[None, :] & (offs_n[None, :] >= first_q[:, None])
                     p = tl.math.exp2(tl.where(valid_pair, qk * scale_log2 - lse_log2[:, None], float("-inf")))
-                    if COMPUTE_DV:
-                        dv += tl.dot(tl.trans(p.to(do.dtype)), do, input_precision=INPUT_PRECISION)
-                    if COMPUTE_DK:
-                        dp = tl.dot(do, tl.trans(v), input_precision=INPUT_PRECISION)
-                        ds = tl.where(valid_pair, p * (dp - delta[:, None]), 0.0)
-                        dk += tl.dot(tl.trans(ds.to(q.dtype)), q, input_precision=INPUT_PRECISION)
+                if COMPUTE_DV:
+                    dv += tl.dot(tl.trans(p.to(do.dtype)), do, input_precision=INPUT_PRECISION)
+                if COMPUTE_DK:
+                    dp = tl.dot(do, tl.trans(v), input_precision=INPUT_PRECISION)
+                    ds = p * (dp - delta[:, None])
+                    dk += tl.dot(tl.trans(ds.to(q.dtype)), q, input_precision=INPUT_PRECISION)
                 q0 += BLOCK_M
 
     if COMPUTE_DK:
@@ -1017,7 +1185,11 @@ def _inkling2_attn_bwd_dkv_kernel(
             + offs_n[:, None].to(tl.int64) * stride_dkl
             + offs_d[None, :]
         )
-        if EVEN_D:
+        if EVEN_L and EVEN_D:
+            tl.store(dk_ptrs, dk.to(dk_ptr.dtype.element_ty))
+        elif EVEN_L:
+            tl.store(dk_ptrs, dk.to(dk_ptr.dtype.element_ty), mask=d_in[None, :])
+        elif EVEN_D:
             tl.store(dk_ptrs, dk.to(dk_ptr.dtype.element_ty), mask=k_in[:, None])
         else:
             tl.store(dk_ptrs, dk.to(dk_ptr.dtype.element_ty), mask=k_in[:, None] & d_in[None, :])
@@ -1030,7 +1202,11 @@ def _inkling2_attn_bwd_dkv_kernel(
             + offs_n[:, None].to(tl.int64) * stride_dvl
             + offs_d[None, :]
         )
-        if EVEN_D:
+        if EVEN_L and EVEN_D:
+            tl.store(dv_ptrs, dv.to(dv_ptr.dtype.element_ty))
+        elif EVEN_L:
+            tl.store(dv_ptrs, dv.to(dv_ptr.dtype.element_ty), mask=d_in[None, :])
+        elif EVEN_D:
             tl.store(dv_ptrs, dv.to(dv_ptr.dtype.element_ty), mask=k_in[:, None])
         else:
             tl.store(dv_ptrs, dv.to(dv_ptr.dtype.element_ty), mask=k_in[:, None] & d_in[None, :])
@@ -1084,6 +1260,7 @@ def _sum_split_g_cast_kernel(
     COMPUTE_DK: tl.constexpr,
     COMPUTE_DV: tl.constexpr,
     EVEN_D: tl.constexpr,
+    EVEN_L: tl.constexpr,
     BLOCK_L: tl.constexpr,
     HEAD_DIM_PADDED: tl.constexpr,
 ):
@@ -1094,9 +1271,17 @@ def _sum_split_g_cast_kernel(
     b = pid_bh // kv_heads
     offs_l = pid_l * BLOCK_L + tl.arange(0, BLOCK_L)
     offs_d = tl.arange(0, HEAD_DIM_PADDED)
-    l_in = offs_l < seq_len
-    d_in = offs_d < head_dim
-    mask = l_in[:, None] if EVEN_D else (l_in[:, None] & d_in[None, :])
+    if not EVEN_L:
+        l_in = offs_l < seq_len
+    if not EVEN_D:
+        d_in = offs_d < head_dim
+    if not (EVEN_L and EVEN_D):
+        if EVEN_L:
+            mask = d_in[None, :]
+        elif EVEN_D:
+            mask = l_in[:, None]
+        else:
+            mask = l_in[:, None] & d_in[None, :]
 
     if COMPUTE_DK:
         base = dk_buf_ptr + b * stride_dkb + h * stride_dkh
@@ -1104,13 +1289,18 @@ def _sum_split_g_cast_kernel(
         step_s = tl.full((), 1, dtype=tl.int64) * stride_dks
         acc = tl.zeros([BLOCK_L, HEAD_DIM_PADDED], dtype=tl.float32)
         for s in range(split_g):
-            acc += tl.load(
-                base + s * step_s + row_off + offs_d[None, :], mask=mask, other=0.0, eviction_policy="evict_first"
-            )
+            ptrs = base + s * step_s + row_off + offs_d[None, :]
+            if EVEN_L and EVEN_D:
+                acc += tl.load(ptrs, eviction_policy="evict_first")
+            else:
+                acc += tl.load(ptrs, mask=mask, other=0.0, eviction_policy="evict_first")
         out_ptrs = (
             out_k_ptr + b * stride_okb + h * stride_okh + offs_l[:, None].to(tl.int64) * stride_okl + offs_d[None, :]
         )
-        tl.store(out_ptrs, acc.to(out_k_ptr.dtype.element_ty), mask=mask)
+        if EVEN_L and EVEN_D:
+            tl.store(out_ptrs, acc.to(out_k_ptr.dtype.element_ty))
+        else:
+            tl.store(out_ptrs, acc.to(out_k_ptr.dtype.element_ty), mask=mask)
 
     if COMPUTE_DV:
         base = dv_buf_ptr + b * stride_dvb + h * stride_dvh
@@ -1118,13 +1308,18 @@ def _sum_split_g_cast_kernel(
         step_s = tl.full((), 1, dtype=tl.int64) * stride_dvs
         acc = tl.zeros([BLOCK_L, HEAD_DIM_PADDED], dtype=tl.float32)
         for s in range(split_g):
-            acc += tl.load(
-                base + s * step_s + row_off + offs_d[None, :], mask=mask, other=0.0, eviction_policy="evict_first"
-            )
+            ptrs = base + s * step_s + row_off + offs_d[None, :]
+            if EVEN_L and EVEN_D:
+                acc += tl.load(ptrs, eviction_policy="evict_first")
+            else:
+                acc += tl.load(ptrs, mask=mask, other=0.0, eviction_policy="evict_first")
         out_ptrs = (
             out_v_ptr + b * stride_ovb + h * stride_ovh + offs_l[:, None].to(tl.int64) * stride_ovl + offs_d[None, :]
         )
-        tl.store(out_ptrs, acc.to(out_v_ptr.dtype.element_ty), mask=mask)
+        if EVEN_L and EVEN_D:
+            tl.store(out_ptrs, acc.to(out_v_ptr.dtype.element_ty))
+        else:
+            tl.store(out_ptrs, acc.to(out_v_ptr.dtype.element_ty), mask=mask)
 
 
 def _launch_fwd_chunk(
@@ -1150,6 +1345,7 @@ def _launch_fwd_chunk(
     group_size = heads // kv_heads
     extent = position_bias.shape[-1]
     fwd_bm, fwd_bn, fwd_bn_far, fwd_warps, fwd_stages = _resolve_fwd_config(query.dtype, head_dim_padded, use_wide_far)
+    even_l = seq_len % fwd_bm == 0
     g_buf = gate if gate is not None else out
     lse_buf = lse_log2 if lse_log2 is not None else out
     valid_buf = valid if valid is not None else first
@@ -1200,6 +1396,7 @@ def _launch_fwd_chunk(
         has_far,
         lse_log2 is not None,
         even_d,
+        even_l,
         input_precision,
         fwd_bm,
         fwd_bn,
@@ -1262,6 +1459,7 @@ def _launch_fwd_chunk(
                 "HAS_FAR": has_far,
                 "SAVE_LSE": lse_log2 is not None,
                 "EVEN_D": even_d,
+                "EVEN_L": even_l,
                 "INPUT_PRECISION": input_precision,
                 "BLOCK_M": fwd_bm,
                 "BLOCK_N": fwd_bn,
@@ -1288,6 +1486,7 @@ def _launch_bwd_preprocess_chunk(
 ) -> None:
     batch, seq_len, heads, head_dim = out.shape
     prep_bm, prep_warps = _resolve_bwd_preprocess_config(head_dim_padded)
+    even_l = seq_len % prep_bm == 0
     grid_q = (batch * heads, triton.cdiv(seq_len, prep_bm))
     ds_buf = grad_sinks if grad_sinks is not None else sinks_3d
     g_buf = gate if gate is not None else out
@@ -1334,6 +1533,7 @@ def _launch_bwd_preprocess_chunk(
         grad_attn_out is not None,
         grad_gate is not None,
         even_d,
+        even_l,
         prep_bm,
         head_dim_padded,
         prep_warps,
@@ -1391,6 +1591,7 @@ def _launch_bwd_preprocess_chunk(
                 "COMPUTE_DA": grad_attn_out is not None,
                 "COMPUTE_DGATE": grad_gate is not None,
                 "EVEN_D": even_d,
+                "EVEN_L": even_l,
                 "BLOCK_M": prep_bm,
                 "HEAD_DIM_PADDED": head_dim_padded,
                 "num_warps": prep_warps,
@@ -1422,6 +1623,7 @@ def _launch_bwd_dq_chunk(
     group_size = heads // kv_heads
     extent = position_bias.shape[-1]
     dq_bm, dq_bn, dq_bn_far, dq_warps, dq_stages = _resolve_bwd_dq_config(query.dtype, head_dim_padded, use_wide_far)
+    even_l = seq_len % dq_bm == 0
     dq_buf = grad_q if grad_q is not None else query
     db_buf = grad_bias if grad_bias is not None else position_bias
     valid_buf = valid if valid is not None else first
@@ -1495,6 +1697,7 @@ def _launch_bwd_dq_chunk(
         grad_q is not None,
         grad_bias is not None,
         even_d,
+        even_l,
         input_precision,
         dq_bm,
         dq_bn,
@@ -1561,6 +1764,7 @@ def _launch_bwd_dq_chunk(
                 "COMPUTE_DQ": grad_q is not None,
                 "COMPUTE_DBIAS": grad_bias is not None,
                 "EVEN_D": even_d,
+                "EVEN_L": even_l,
                 "INPUT_PRECISION": input_precision,
                 "BLOCK_M": dq_bm,
                 "BLOCK_N": dq_bn,
@@ -1598,10 +1802,14 @@ def _launch_bwd_dkv_chunk(
     extent = position_bias.shape[-1]
     num_kv_blocks = kv_q_end.shape[1]
     dkv_bm, dkv_bn, dkv_warps, dkv_stages = _resolve_bwd_dkv_config(query.dtype, head_dim_padded)
+    even_l = seq_len % dkv_bm == 0
+    dev_idx = query.device.index if query.device.type == "cuda" else -1
     split_g = (
         split_g_override
         if split_g_override is not None
-        else _resolve_dkv_split_g(batch, kv_heads, group_size, num_kv_blocks)
+        else _resolve_dkv_split_g(
+            batch, kv_heads, group_size, num_kv_blocks, has_far=has_far, num_sms=_device_sm_count(dev_idx)
+        )
     )
     group_chunk = group_size // split_g
     need_dk = grad_k is not None
@@ -1638,7 +1846,8 @@ def _launch_bwd_dkv_chunk(
         stride_dvs = 0
         stride_dvb, stride_dvh, stride_dvl = dv_buf.stride(0), dv_buf.stride(1), dv_buf.stride(2)
 
-    grid_kv = (batch * kv_heads * split_g, num_kv_blocks)
+    swap_grid = (not has_far) and (batch * kv_heads * split_g <= 65535)
+    grid_kv = (num_kv_blocks, batch * kv_heads * split_g) if swap_grid else (batch * kv_heads * split_g, num_kv_blocks)
     valid_buf = valid if valid is not None else first
     sq0, sq1, sq2, _ = query.stride()
     sk0, sk1, sk2, _ = key.stride()
@@ -1685,7 +1894,6 @@ def _launch_bwd_dkv_chunk(
         | stride_dks
         | stride_dvs
     )
-    dev_idx = query.device.index if query.device.type == "cuda" else -1
     align_or = (
         (
             query.data_ptr()
@@ -1724,6 +1932,8 @@ def _launch_bwd_dkv_chunk(
         need_dk,
         need_dv,
         even_d,
+        even_l,
+        swap_grid,
         input_precision,
         dkv_bm,
         dkv_bn,
@@ -1794,6 +2004,8 @@ def _launch_bwd_dkv_chunk(
                 "COMPUTE_DK": need_dk,
                 "COMPUTE_DV": need_dv,
                 "EVEN_D": even_d,
+                "EVEN_L": even_l,
+                "SWAP_GRID": swap_grid,
                 "INPUT_PRECISION": input_precision,
                 "BLOCK_M": dkv_bm,
                 "BLOCK_N": dkv_bn,
@@ -1805,6 +2017,7 @@ def _launch_bwd_dkv_chunk(
 
     if split_g > 1 and (need_dk or need_dv):
         sum_bl = 8 if head_dim_padded > 128 else 16
+        sum_even_l = seq_len % sum_bl == 0
         out_k = grad_k if need_dk else key
         out_v = grad_v if need_dv else value
         grid_sum = (batch * kv_heads, triton.cdiv(seq_len, sum_bl))
@@ -1833,57 +2046,62 @@ def _launch_bwd_dkv_chunk(
         sum_align_or = ((dk_buf.data_ptr() | dv_buf.data_ptr() | out_k.data_ptr() | out_v.data_ptr()) & 15) | (
             sum_int_or >> 31
         )
-        launch_triton_kernel(
+        sum_key = (
             _sum_split_g_cast_kernel,
-            grid_sum,
-            (
-                _sum_split_g_cast_kernel,
-                dev_idx,
-                dk_buf.dtype,
-                dv_buf.dtype,
-                out_k.dtype,
-                out_v.dtype,
-                need_dk,
-                need_dv,
-                even_d,
-                sum_bl,
-                head_dim_padded,
-            ),
             dev_idx,
-            sum_align_or,
-            (
-                dk_buf,
-                dv_buf,
-                out_k,
-                out_v,
-                split_g,
-                kv_heads,
-                seq_len,
-                head_dim,
-                stride_dks,
-                stride_dkb,
-                stride_dkh,
-                stride_dkl,
-                stride_dvs,
-                stride_dvb,
-                stride_dvh,
-                stride_dvl,
-                ok0,
-                ok1,
-                ok2,
-                ov0,
-                ov1,
-                ov2,
-            ),
-            {
-                "COMPUTE_DK": need_dk,
-                "COMPUTE_DV": need_dv,
-                "EVEN_D": even_d,
-                "BLOCK_L": sum_bl,
-                "HEAD_DIM_PADDED": head_dim_padded,
-                "num_warps": 4,
-            },
+            dk_buf.dtype,
+            dv_buf.dtype,
+            out_k.dtype,
+            out_v.dtype,
+            need_dk,
+            need_dv,
+            even_d,
+            sum_even_l,
+            sum_bl,
+            head_dim_padded,
         )
+        sum_args = (
+            dk_buf,
+            dv_buf,
+            out_k,
+            out_v,
+            split_g,
+            kv_heads,
+            seq_len,
+            head_dim,
+            stride_dks,
+            stride_dkb,
+            stride_dkh,
+            stride_dkl,
+            stride_dvs,
+            stride_dvb,
+            stride_dvh,
+            stride_dvl,
+            ok0,
+            ok1,
+            ok2,
+            ov0,
+            ov1,
+            ov2,
+        )
+        if not try_launch_triton_cached(_sum_split_g_cast_kernel, grid_sum, sum_key, dev_idx, sum_align_or, sum_args):
+            launch_triton_kernel(
+                _sum_split_g_cast_kernel,
+                grid_sum,
+                sum_key,
+                dev_idx,
+                sum_align_or,
+                sum_args,
+                {
+                    "COMPUTE_DK": need_dk,
+                    "COMPUTE_DV": need_dv,
+                    "EVEN_D": even_d,
+                    "EVEN_L": sum_even_l,
+                    "BLOCK_L": sum_bl,
+                    "HEAD_DIM_PADDED": head_dim_padded,
+                    "num_warps": 4,
+                },
+            )
 
 
 def _run_inkling2_attention_fwd(
@@ -1966,15 +2184,29 @@ class _FusedInkling2Attention(torch.autograd.Function):
         scaling: float,
         output_gate: torch.Tensor | None = None,
         has_far: bool = False,
+        overwrite_bias: bool = False,
     ) -> torch.Tensor:
         save_lse = any(ctx.needs_input_grad[:5]) or (output_gate is not None and ctx.needs_input_grad[9])
         out, tensors, meta = _run_inkling2_attention_fwd(
             query, key, value, position_bias, sinks, first, valid, scaling, output_gate, has_far, save_lse=save_lse
         )
         q, k, v, pb, sinks_3d, out_t, lse_log2, first_c, valid_c, gate_c = tensors
-        ctx.save_for_backward(q, k, v, pb, sinks_3d, out_t, lse_log2, first_c, kv_q_end.contiguous(), valid_c, gate_c)
+        ctx.save_for_backward(
+            q,
+            k,
+            v,
+            pb,
+            sinks_3d,
+            out_t,
+            lse_log2,
+            first_c,
+            kv_q_end if kv_q_end.is_contiguous() else kv_q_end.contiguous(),
+            valid_c,
+            gate_c,
+        )
         ctx.scaling = float(scaling)
         ctx.meta = meta
+        ctx.overwrite_bias = bool(overwrite_bias) and pb is position_bias
         return out
 
     @staticmethod
@@ -1990,7 +2222,7 @@ class _FusedInkling2Attention(torch.autograd.Function):
         need_dgate = output_gate is not None and ctx.needs_input_grad[9]
         need_attn_bwd = need_dq or need_dk or need_dv or need_dbias
         if not (need_attn_bwd or need_dsink or need_dgate):
-            return None, None, None, None, None, None, None, None, None, None, None
+            return None, None, None, None, None, None, None, None, None, None, None, None
 
         if grad_out.dtype != query.dtype:
             grad_out = grad_out.to(query.dtype)
@@ -2003,18 +2235,29 @@ class _FusedInkling2Attention(torch.autograd.Function):
         grad_q = _alloc_grad_matching_layout(query) if need_dq else None
         grad_k = _alloc_grad_matching_layout(key) if need_dk else None
         grad_v = _alloc_grad_matching_layout(value) if need_dv else None
-        grad_bias = (
-            torch.empty((batch, heads, seq_len, extent), device=position_bias.device, dtype=position_bias.dtype)
-            if need_dbias
-            else None
-        )
+        overwrite_bias = ctx.overwrite_bias and need_dbias
+        if overwrite_bias:
+            if getattr(ctx, "_bias_overwritten", False):
+                raise RuntimeError(
+                    "_FusedInkling2Attention backward with overwrite_bias=True does not support retain_graph=True: "
+                    "saved position_bias was already overwritten in place."
+                )
+            ctx._bias_overwritten = True
+            grad_bias = position_bias.detach()
+        elif need_dbias:
+            grad_bias = torch.empty(
+                (batch, heads, seq_len, extent), device=position_bias.device, dtype=position_bias.dtype
+            )
+        else:
+            grad_bias = None
         grad_sinks = _alloc_grad_matching_sinks(sinks_3d) if need_dsink else None
         grad_gate = torch.empty_like(output_gate) if need_dgate else None
 
         if batch > 0 and seq_len > 0:
             delta = torch.empty((batch, heads, seq_len), device=query.device, dtype=torch.float32)
+            # Head-first [B, H, L, D] transposed to [B, L, H, D] gives contiguous stride_dol=D instead of H*D (12 KB).
             grad_attn_out = (
-                torch.empty((batch, seq_len, heads, head_dim), device=query.device, dtype=query.dtype)
+                torch.empty((batch, heads, seq_len, head_dim), device=query.device, dtype=query.dtype).transpose(1, 2)
                 if output_gate is not None and need_attn_bwd
                 else None
             )
@@ -2032,46 +2275,89 @@ class _FusedInkling2Attention(torch.autograd.Function):
                 grad_gate=grad_gate,
             )
             attn_do = grad_attn_out if output_gate is not None else grad_out
-            if need_dq or need_dbias:
-                _launch_bwd_dq_chunk(
-                    query,
-                    key,
-                    value,
-                    position_bias,
-                    attn_do,
-                    lse_log2,
-                    delta,
-                    first,
-                    valid,
-                    grad_q,
-                    grad_bias,
-                    scaling,
-                    head_dim_padded,
-                    even_d,
-                    input_precision,
-                    has_far=has_far_active,
-                    use_wide_far=use_wide_far,
-                )
-            if need_dk or need_dv:
-                _launch_bwd_dkv_chunk(
-                    query,
-                    key,
-                    value,
-                    position_bias,
-                    attn_do,
-                    lse_log2,
-                    delta,
-                    first,
-                    valid,
-                    kv_q_end,
-                    grad_k,
-                    grad_v,
-                    scaling,
-                    head_dim_padded,
-                    even_d,
-                    input_precision,
-                    has_far=has_far_active,
-                )
+            if overwrite_bias:
+                # Run dKV before in-place dbias overwrite (each dQ CTA owns disjoint (b, h, q) rows).
+                if need_dk or need_dv:
+                    _launch_bwd_dkv_chunk(
+                        query,
+                        key,
+                        value,
+                        position_bias,
+                        attn_do,
+                        lse_log2,
+                        delta,
+                        first,
+                        valid,
+                        kv_q_end,
+                        grad_k,
+                        grad_v,
+                        scaling,
+                        head_dim_padded,
+                        even_d,
+                        input_precision,
+                        has_far=has_far_active,
+                    )
+                if need_dq or need_dbias:
+                    _launch_bwd_dq_chunk(
+                        query,
+                        key,
+                        value,
+                        position_bias,
+                        attn_do,
+                        lse_log2,
+                        delta,
+                        first,
+                        valid,
+                        grad_q,
+                        grad_bias,
+                        scaling,
+                        head_dim_padded,
+                        even_d,
+                        input_precision,
+                        has_far=has_far_active,
+                        use_wide_far=use_wide_far,
+                    )
+            else:
+                if need_dq or need_dbias:
+                    _launch_bwd_dq_chunk(
+                        query,
+                        key,
+                        value,
+                        position_bias,
+                        attn_do,
+                        lse_log2,
+                        delta,
+                        first,
+                        valid,
+                        grad_q,
+                        grad_bias,
+                        scaling,
+                        head_dim_padded,
+                        even_d,
+                        input_precision,
+                        has_far=has_far_active,
+                        use_wide_far=use_wide_far,
+                    )
+                if need_dk or need_dv:
+                    _launch_bwd_dkv_chunk(
+                        query,
+                        key,
+                        value,
+                        position_bias,
+                        attn_do,
+                        lse_log2,
+                        delta,
+                        first,
+                        valid,
+                        kv_q_end,
+                        grad_k,
+                        grad_v,
+                        scaling,
+                        head_dim_padded,
+                        even_d,
+                        input_precision,
+                        has_far=has_far_active,
+                    )
 
         return (
             grad_q,
@@ -2084,6 +2370,7 @@ class _FusedInkling2Attention(torch.autograd.Function):
             None,
             None,
             grad_gate,
+            None,
             None,
         )
 
@@ -2218,7 +2505,18 @@ class _FusedInkling2AttentionFactorized(torch.autograd.Function):
         )
         q, k, v, rel_c, proj_c, sinks_3d, out_t, lse_log2, first_c, valid_c, gate_c = tensors
         ctx.save_for_backward(
-            q, k, v, rel_c, proj_c, sinks_3d, out_t, lse_log2, first_c, kv_q_end.contiguous(), valid_c, gate_c
+            q,
+            k,
+            v,
+            rel_c,
+            proj_c,
+            sinks_3d,
+            out_t,
+            lse_log2,
+            first_c,
+            kv_q_end if kv_q_end.is_contiguous() else kv_q_end.contiguous(),
+            valid_c,
+            gate_c,
         )
         ctx.scaling = float(scaling)
         ctx.meta = meta
@@ -2306,7 +2604,7 @@ class _FusedInkling2AttentionFactorized(torch.autograd.Function):
                     gate_c = None if output_gate is None else output_gate[b0:b1, :, h0:h1]
                     dgate_c = None if grad_gate is None else grad_gate[b0:b1, :, h0:h1]
                     da_c = (
-                        da_buf[: b_len * seq_len * h_len].view(b_len, seq_len, h_len, head_dim)
+                        da_buf[: b_len * h_len * seq_len].view(b_len, h_len, seq_len, head_dim).transpose(1, 2)
                         if da_buf is not None
                         else None
                     )
@@ -2419,6 +2717,7 @@ def fused_inkling2_attention(
     scaling: float,
     output_gate: torch.Tensor | None = None,
     has_far: bool = False,
+    overwrite_bias: bool = False,
 ) -> torch.Tensor:
     """Inkling 2 attention with relative bias, per-query sinks, and optional output sigmoid gate, returning contiguous
     ``[B, L, H, D]``."""
@@ -2427,7 +2726,7 @@ def fused_inkling2_attention(
             query, key, value, position_bias, sinks, first, valid, scaling, output_gate, has_far, save_lse=False
         )[0]
     return _FusedInkling2Attention.apply(
-        query, key, value, position_bias, sinks, first, valid, kv_q_end, scaling, output_gate, has_far
+        query, key, value, position_bias, sinks, first, valid, kv_q_end, scaling, output_gate, has_far, overwrite_bias
     )
 
 
@@ -2497,131 +2796,134 @@ def warm_inkling2_attention_kernels(
 
         block_n = resolve_inkling2_attention_block_n(dtype, head_dim)
         warm_extent = min(extent, 64)
-        seq_len = 2 * block_n + 3
-        first = torch.zeros((1, seq_len), device=device, dtype=torch.int32)
-        kv_q_end = resolve_kv_q_end(first, block_n)
-        valid_mask = torch.ones((1, seq_len), device=device, dtype=torch.int8)
         input_precision = "ieee" if dtype == torch.float32 else "tf32"
         even_d = head_dim == padded
 
-        for valid in (None, valid_mask):
-            for bias_grad, sink_grad, gated, gate_grad in (
-                (True, False, False, False),
-                (True, True, False, False),
-                (False, False, False, False),
-                (True, False, True, True),
-                (True, False, True, False),
-                (True, True, True, True),
-            ):
-                q = torch.zeros((1, seq_len, heads, head_dim), device=device, dtype=dtype).transpose(1, 2)
-                k = torch.zeros((1, seq_len, kv_heads, head_dim), device=device, dtype=dtype).transpose(1, 2)
-                v = torch.zeros((1, seq_len, kv_heads, head_dim), device=device, dtype=dtype).transpose(1, 2)
-                bias = torch.zeros((1, heads, seq_len, warm_extent), device=device, dtype=dtype)
-                sinks = torch.zeros((1, heads, seq_len, 1), device=device, dtype=dtype)
-                gate = torch.zeros((1, seq_len, heads, head_dim), device=device, dtype=dtype) if gated else None
-                q.requires_grad_(True)
-                k.requires_grad_(True)
-                v.requires_grad_(True)
-                bias.requires_grad_(bias_grad)
-                sinks.requires_grad_(sink_grad)
-                if gate is not None:
-                    gate.requires_grad_(gate_grad)
-                out = fused_inkling2_attention(q, k, v, bias, sinks, first, valid, kv_q_end, scaling, output_gate=gate)
-                out.sum().backward()
+        for seq_len in (2 * block_n, 2 * block_n + 3):
+            first = torch.zeros((1, seq_len), device=device, dtype=torch.int32)
+            kv_q_end = resolve_kv_q_end(first, block_n)
+            valid_mask = torch.ones((1, seq_len), device=device, dtype=torch.int8)
 
-            # Also precompile HAS_FAR=True (both narrow and wide-far) fwd/dq and (split/unsplit) dKV variants.
-            q0 = torch.zeros((1, seq_len, heads, head_dim), device=device, dtype=dtype).transpose(1, 2)
-            k0 = torch.zeros((1, seq_len, kv_heads, head_dim), device=device, dtype=dtype).transpose(1, 2)
-            v0 = torch.zeros((1, seq_len, kv_heads, head_dim), device=device, dtype=dtype).transpose(1, 2)
-            b0 = torch.zeros((1, heads, seq_len, warm_extent), device=device, dtype=dtype)
-            s0 = torch.zeros((1, heads, seq_len), device=device, dtype=dtype)
-            go0 = torch.zeros((1, seq_len, heads, head_dim), device=device, dtype=dtype)
-            out0 = torch.zeros((1, seq_len, heads, head_dim), device=device, dtype=dtype)
-            lse0 = torch.zeros((1, heads, seq_len), device=device, dtype=torch.float32)
-            delta0 = torch.zeros((1, heads, seq_len), device=device, dtype=torch.float32)
-            dq0 = _alloc_grad_matching_layout(q0)
-            db0 = torch.zeros_like(b0)
-            for wide_far in (False, True):
-                for gated_far in (False, True):
-                    for lse_opt in (lse0, None):
-                        _launch_fwd_chunk(
+            for valid in (None, valid_mask):
+                for bias_grad, sink_grad, gated, gate_grad in (
+                    (True, False, False, False),
+                    (True, True, False, False),
+                    (False, False, False, False),
+                    (True, False, True, True),
+                    (True, False, True, False),
+                    (True, True, True, True),
+                ):
+                    q = torch.zeros((1, seq_len, heads, head_dim), device=device, dtype=dtype).transpose(1, 2)
+                    k = torch.zeros((1, seq_len, kv_heads, head_dim), device=device, dtype=dtype).transpose(1, 2)
+                    v = torch.zeros((1, seq_len, kv_heads, head_dim), device=device, dtype=dtype).transpose(1, 2)
+                    bias = torch.zeros((1, heads, seq_len, warm_extent), device=device, dtype=dtype)
+                    sinks = torch.zeros((1, heads, seq_len, 1), device=device, dtype=dtype)
+                    gate = torch.zeros((1, seq_len, heads, head_dim), device=device, dtype=dtype) if gated else None
+                    q.requires_grad_(True)
+                    k.requires_grad_(True)
+                    v.requires_grad_(True)
+                    bias.requires_grad_(bias_grad)
+                    sinks.requires_grad_(sink_grad)
+                    if gate is not None:
+                        gate.requires_grad_(gate_grad)
+                    out = fused_inkling2_attention(
+                        q, k, v, bias, sinks, first, valid, kv_q_end, scaling, output_gate=gate
+                    )
+                    out.sum().backward()
+
+                # Also precompile HAS_FAR=True (both narrow and wide-far) fwd/dq and (split/unsplit) dKV variants.
+                q0 = torch.zeros((1, seq_len, heads, head_dim), device=device, dtype=dtype).transpose(1, 2)
+                k0 = torch.zeros((1, seq_len, kv_heads, head_dim), device=device, dtype=dtype).transpose(1, 2)
+                v0 = torch.zeros((1, seq_len, kv_heads, head_dim), device=device, dtype=dtype).transpose(1, 2)
+                b0 = torch.zeros((1, heads, seq_len, warm_extent), device=device, dtype=dtype)
+                s0 = torch.zeros((1, heads, seq_len), device=device, dtype=dtype)
+                go0 = torch.zeros((1, seq_len, heads, head_dim), device=device, dtype=dtype)
+                out0 = torch.zeros((1, seq_len, heads, head_dim), device=device, dtype=dtype)
+                lse0 = torch.zeros((1, heads, seq_len), device=device, dtype=torch.float32)
+                delta0 = torch.zeros((1, heads, seq_len), device=device, dtype=torch.float32)
+                dq0 = _alloc_grad_matching_layout(q0)
+                db0 = torch.zeros_like(b0)
+                for wide_far in (False, True):
+                    for gated_far in (False, True):
+                        for lse_opt in (lse0, None):
+                            _launch_fwd_chunk(
+                                q0,
+                                k0,
+                                v0,
+                                b0,
+                                s0,
+                                first,
+                                valid,
+                                out0,
+                                lse_opt,
+                                float(scaling),
+                                padded,
+                                even_d,
+                                input_precision,
+                                gate=go0 if gated_far else None,
+                                has_far=True,
+                                use_wide_far=wide_far,
+                            )
+                    for db_far in (db0, None):
+                        _launch_bwd_dq_chunk(
                             q0,
                             k0,
                             v0,
                             b0,
-                            s0,
+                            go0,
+                            lse0,
+                            delta0,
                             first,
                             valid,
-                            out0,
-                            lse_opt,
+                            dq0,
+                            db_far,
                             float(scaling),
                             padded,
                             even_d,
                             input_precision,
-                            gate=go0 if gated_far else None,
                             has_far=True,
                             use_wide_far=wide_far,
                         )
-                for db_far in (db0, None):
-                    _launch_bwd_dq_chunk(
+                for gated_nf in (False, True):
+                    _launch_fwd_chunk(
                         q0,
                         k0,
                         v0,
                         b0,
-                        go0,
-                        lse0,
-                        delta0,
+                        s0,
                         first,
                         valid,
-                        dq0,
-                        db_far,
+                        out0,
+                        None,
                         float(scaling),
                         padded,
                         even_d,
                         input_precision,
-                        has_far=True,
-                        use_wide_far=wide_far,
+                        gate=go0 if gated_nf else None,
+                        has_far=False,
+                        use_wide_far=False,
                     )
-            for gated_nf in (False, True):
-                _launch_fwd_chunk(
-                    q0,
-                    k0,
-                    v0,
-                    b0,
-                    s0,
-                    first,
-                    valid,
-                    out0,
-                    None,
-                    float(scaling),
-                    padded,
-                    even_d,
-                    input_precision,
-                    gate=go0 if gated_nf else None,
-                    has_far=False,
-                    use_wide_far=False,
-                )
-            dk0 = _alloc_grad_matching_layout(k0)
-            dv0 = _alloc_grad_matching_layout(v0)
-            for has_far_dkv in (False, True):
-                for sg_ov in (1, None):
-                    _launch_bwd_dkv_chunk(
-                        q0,
-                        k0,
-                        v0,
-                        b0,
-                        go0,
-                        lse0,
-                        delta0,
-                        first,
-                        valid,
-                        kv_q_end,
-                        dk0,
-                        dv0,
-                        float(scaling),
-                        padded,
-                        even_d,
-                        input_precision,
-                        has_far=has_far_dkv,
-                        split_g_override=sg_ov,
-                    )
+                dk0 = _alloc_grad_matching_layout(k0)
+                dv0 = _alloc_grad_matching_layout(v0)
+                for has_far_dkv in (False, True):
+                    for sg_ov in (1, None):
+                        _launch_bwd_dkv_chunk(
+                            q0,
+                            k0,
+                            v0,
+                            b0,
+                            go0,
+                            lse0,
+                            delta0,
+                            first,
+                            valid,
+                            kv_q_end,
+                            dk0,
+                            dv0,
+                            float(scaling),
+                            padded,
+                            even_d,
+                            input_precision,
+                            has_far=has_far_dkv,
+                            split_g_override=sg_ov,
+                        )
