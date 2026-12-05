@@ -344,8 +344,7 @@ def check_short_conv_parity() -> None:
         xf2, sw_bf, dwf2_base[:, :, 8 : 8 + kv_heads * k], sc_bf, 1.5, None, None, kv_heads
     )
     yf2.backward(dy_b2)
-    # 1D vs 2D fp32 sum-of-squares reduction trees can differ by 1 fp32 ULP on bf16 half-ULP ties (exact in fp32 above).
-    torch.testing.assert_close(yf2, yr2, rtol=1e-2, atol=2e-3)
+    torch.testing.assert_close(yf2, yr2, rtol=0, atol=0)
     torch.testing.assert_close(xf2.grad, xr2.grad, rtol=2e-2, atol=2e-2)
     torch.testing.assert_close(dwf2_base.grad, dwr2_base.grad, rtol=2e-2, atol=2e-2)
 
@@ -415,6 +414,32 @@ def check_short_conv_parity() -> None:
         torch.testing.assert_close(yf_d, yr_d, rtol=1e-4, atol=1e-4)
         torch.testing.assert_close(xf_d.grad, xr_d.grad, rtol=1e-4, atol=1e-4)
         torch.testing.assert_close(dw_f_d.grad, dw_r_d.grad, rtol=1e-4, atol=1e-4)
+
+    # Narrow-dtype (bf16 add_residual, fp32 out) skip_add_res_grad_box deferral (post_attention_convolution path).
+    x_pa = torch.randn(1, 37, 256, device=DEV, dtype=torch.bfloat16, generator=gen)
+    w_pa = torch.randn(256, 4, device=DEV, dtype=torch.bfloat16, generator=gen)
+    r_pa = torch.randn(1, 37, 256, device=DEV, dtype=torch.bfloat16, generator=gen)
+    dy_pa = torch.randn(1, 37, 256, device=DEV, dtype=torch.float32, generator=gen)
+    xr_pa, rr_pa = x_pa.clone().requires_grad_(True), r_pa.clone().requires_grad_(True)
+    yr_pa = fused_static_short_conv(xr_pa, w_pa, None, None, None, add_residual=rr_pa, out_dtype=torch.float32)
+    yr_pa.backward(dy_pa)
+    xf_pa, rf_pa = x_pa.clone().requires_grad_(True), r_pa.clone().requires_grad_(True)
+    pa_box: list[torch.Tensor | None] = [None]
+    yf_pa = fused_static_short_conv(
+        xf_pa,
+        w_pa,
+        None,
+        None,
+        None,
+        add_residual=rf_pa.detach(),
+        out_dtype=torch.float32,
+        skip_add_res_grad_box=pa_box,
+    )
+    yf_pa.backward(dy_pa)
+    torch.testing.assert_close(yf_pa, yr_pa, rtol=0, atol=0)
+    torch.testing.assert_close(xf_pa.grad, xr_pa.grad, rtol=0, atol=0)
+    assert pa_box[0] is not None and pa_box[0].dtype == torch.bfloat16
+    torch.testing.assert_close(pa_box[0], rr_pa.grad, rtol=0, atol=0)
 
     # Fail-loud guards on trainable static_weight/scale and non-positive threshold.
     for bad_args in (

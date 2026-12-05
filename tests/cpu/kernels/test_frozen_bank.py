@@ -523,6 +523,47 @@ def test_persistent_budget_gates_sub_bank_and_admits_late_suffix(monkeypatch):
         # Cached usable_total also skips cudaMemGetInfo when headroom has >=1 GiB cushion.
         assert frozen_bank._has_prefetch_headroom(dev, 2 * gib, extra_bytes=1 * gib)
         assert mem_info_calls[0] == 0
+
+        # Activity-scaled budget: small activations (<384 MiB) use 2% headroom + 1 GiB slack; large activations scale up.
+        clear_persistent_bank_cache()
+        frozen_bank._bank_registered_bytes[keys[-1]] = 2 * gib
+        frozen_bank._persistent_device_peak_allocated[0] = 100 * gib
+        frozen_bank._persistent_device_max_act_bytes[0] = 128 << 20
+        monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _d: (11 * gib, 141 * gib))
+        monkeypatch.setattr(torch.cuda, "memory_reserved", lambda _d: 130 * gib)
+        monkeypatch.setattr(torch.cuda, "memory_allocated", lambda _d: 96 * gib)
+        budget_small, headroom_small = frozen_bank._resolve_persistent_budget(dev)
+        assert headroom_small == int(141 * gib * frozen_bank._PERSISTENT_CACHE_SMALL_ACT_HEADROOM_FRACTION)
+        assert budget_small == 141 * gib - (100 * gib + frozen_bank._PERSISTENT_CACHE_MIN_SLACK_BYTES) - headroom_small
+
+        frozen_bank._persistent_device_budget.clear()
+        frozen_bank._persistent_device_max_act_bytes[0] = 1 * gib
+        budget_large, headroom_large = frozen_bank._resolve_persistent_budget(dev)
+        assert headroom_large == int(141 * gib * frozen_bank._PERSISTENT_CACHE_HEADROOM_FRACTION)
+        assert budget_large == 141 * gib - (100 * gib + 3 * gib) - headroom_large
+
+        # evict_persistent_for_headroom drops pinned banks on demand when free VRAM dips below required_bytes.
+        t_ev = torch.empty(1)
+        frozen_bank._persistent_cache[keys[-1]] = frozen_bank._PersistentEntry(
+            data_id=id(t_ev),
+            data_ref=weakref.ref(t_ev),
+            scales_ref=weakref.ref(t_ev),
+            global_ref=None,
+            data_ver=0,
+            scales_ver=0,
+            global_ver=0,
+            weight=t_ev,
+            nbytes=2 * gib,
+            device_index=0,
+            finalizer=weakref.finalize(t_ev, lambda: None),
+        )
+        frozen_bank._persistent_cache_bytes[0] = 2 * gib
+        monkeypatch.setattr(torch.cuda, "memory_reserved", lambda _d: 140 * gib)
+        monkeypatch.setattr(torch.cuda, "memory_allocated", lambda _d: 140 * gib)
+        monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _d: (1 * gib, 141 * gib))
+        monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+        assert frozen_bank.evict_persistent_for_headroom(dev, 2 * gib)
+        assert frozen_bank._persistent_cache_bytes.get(0, 0) == 0
     finally:
         clear_persistent_bank_cache()
 
@@ -663,13 +704,17 @@ def test_recompute_cache_headroom_scales_for_first_vs_final_projection(monkeypat
         monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _d: (5 * gib, 141 * gib))
         assert frozen_bank._has_recompute_cache_headroom(weight, act_bytes=gib)
 
-        # Final projection (1 entry already cached) needs only 512 MiB.
+        # Final projection (1 entry already cached) reserves max(512 MiB, 4 * act_bytes) for unpermute backward.
         dummy = torch.empty(1)
         with frozen_bank._recompute_cache_lock:
             frozen_bank._recompute_cache[(1, 2, 3, "nvfp4", (1,))] = (weakref.ref(dummy), dummy)
         monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _d: (512 * mib - 1, 141 * gib))
-        assert not frozen_bank._has_recompute_cache_headroom(weight, act_bytes=gib)
+        assert not frozen_bank._has_recompute_cache_headroom(weight, act_bytes=0)
         monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _d: (512 * mib, 141 * gib))
+        assert frozen_bank._has_recompute_cache_headroom(weight, act_bytes=0)
+        monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _d: (4 * gib - 1, 141 * gib))
+        assert not frozen_bank._has_recompute_cache_headroom(weight, act_bytes=gib)
+        monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _d: (4 * gib, 141 * gib))
         assert frozen_bank._has_recompute_cache_headroom(weight, act_bytes=gib)
     finally:
         with frozen_bank._recompute_cache_lock:

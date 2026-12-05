@@ -73,25 +73,33 @@ _RESTARTS_ATTR = "_inkling2_restarts"
 _zero_scalars: dict[tuple[str, int, torch.dtype], torch.Tensor] = {}
 
 
-def _scaled_mm(mat1: torch.Tensor, mat2: torch.Tensor, scaling: float) -> torch.Tensor:
+def _get_zero_scalar(device: torch.device, dtype: torch.dtype) -> torch.Tensor:
+    if device.type == "cuda" and torch.cuda.is_current_stream_capturing():
+        return torch.zeros((), device=device, dtype=dtype)
+    dev = -1 if device.type != "cuda" else (device.index if device.index is not None else torch.cuda.current_device())
+    key = (device.type, dev, dtype)
+    zero = _zero_scalars.get(key)
+    if zero is None:
+        zero = torch.zeros((), device=device, dtype=dtype)
+        _zero_scalars[key] = zero
+    return zero
+
+
+def _scaled_mm(
+    mat1: torch.Tensor,
+    mat2: torch.Tensor,
+    scaling: float,
+    *,
+    zero: torch.Tensor | None = None,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
     """Compute ``scaling * (mat1 @ mat2)``, folding non-unit ``scaling`` into the cuBLAS epilogue."""
     if scaling == 1.0:
-        return torch.mm(mat1, mat2)
-    device = mat1.device
-    if device.type == "cuda" and torch.cuda.is_current_stream_capturing():
-        zero = torch.zeros((), device=device, dtype=mat1.dtype)
-    else:
-        dev = (
-            -1
-            if device.type != "cuda"
-            else (device.index if device.index is not None else torch.cuda.current_device())
-        )
-        key = (device.type, dev, mat1.dtype)
-        zero = _zero_scalars.get(key)
-        if zero is None:
-            zero = torch.zeros((), device=device, dtype=mat1.dtype)
-            _zero_scalars[key] = zero
-    return torch.addmm(zero, mat1, mat2, beta=0.0, alpha=scaling)
+        return torch.mm(mat1, mat2, out=out) if out is not None else torch.mm(mat1, mat2)
+    z = _get_zero_scalar(mat1.device, mat1.dtype) if zero is None else zero
+    if out is not None:
+        return torch.addmm(z, mat1, mat2, beta=0.0, alpha=scaling, out=out)
+    return torch.addmm(z, mat1, mat2, beta=0.0, alpha=scaling)
 
 
 def _router_forward(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -300,8 +308,21 @@ class _FusedFrozenBaseLoraLinear(torch.autograd.Function):
         return grad_x, None, grad_a, grad_b, None, None
 
 
+def _resolve_cuda_compute_dtype(
+    x_dtype: torch.dtype, weights: tuple[torch.Tensor, ...], autocast_dtype: torch.dtype | None | bool = False
+) -> torch.dtype | None:
+    """Resolve matmul compute dtype under CUDA autocast (or verify exact dtype match when autocast is off)."""
+    if autocast_dtype is False:
+        ac_dtype = torch.get_autocast_dtype("cuda") if torch.is_autocast_enabled("cuda") else None
+    else:
+        ac_dtype = autocast_dtype
+    if ac_dtype is not None:
+        return ac_dtype if ac_dtype in (torch.bfloat16, torch.float16) else None
+    return x_dtype if all(w.dtype == x_dtype for w in weights) else None
+
+
 def _extract_fused_lora_params(
-    linear: nn.Module, x: torch.Tensor
+    linear: nn.Module, x: torch.Tensor, *, autocast_dtype: torch.dtype | None | bool = False
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, float, torch.dtype] | None:
     """Return ``(base_w, lora_a_w, lora_b_w, scaling, compute_dtype)`` for a plain frozen-base PEFT LoRA linear on
     CUDA without hooks, bias, dropout, or DoRA/variants; else None."""
@@ -365,19 +386,15 @@ def _extract_fused_lora_params(
         for t in (base_w, lora_a_w, lora_b_w)
     ):
         return None
-    if torch.is_autocast_enabled("cuda"):
-        ac_dtype = torch.get_autocast_dtype("cuda")
-        if ac_dtype not in (torch.bfloat16, torch.float16):
-            return None
-        compute_dtype = ac_dtype
-    else:
-        if not (base_w.dtype == x.dtype and lora_a_w.dtype == x.dtype and lora_b_w.dtype == x.dtype):
-            return None
-        compute_dtype = x.dtype
+    compute_dtype = _resolve_cuda_compute_dtype(x.dtype, (base_w, lora_a_w, lora_b_w), autocast_dtype)
+    if compute_dtype is None:
+        return None
     return base_w, lora_a_w, lora_b_w, float(linear.scaling[adapter]), compute_dtype
 
 
-def _extract_fused_frozen_linear_weight(linear: nn.Module, x: torch.Tensor) -> tuple[torch.Tensor, torch.dtype] | None:
+def _extract_fused_frozen_linear_weight(
+    linear: nn.Module, x: torch.Tensor, *, autocast_dtype: torch.dtype | None | bool = False
+) -> tuple[torch.Tensor, torch.dtype] | None:
     """Return ``(weight, compute_dtype)`` for a frozen bias-free hook-free ``nn.Linear`` (plain or lockstep-frozen
     FSDP2) on CUDA; else None."""
     if not x.is_cuda or x.dtype not in (torch.bfloat16, torch.float16, torch.float32) or x.ndim < 2 or x.numel() == 0:
@@ -393,26 +410,21 @@ def _extract_fused_frozen_linear_weight(linear: nn.Module, x: torch.Tensor) -> t
         or hasattr(w, "_local_tensor")
     ):
         return None
-    if torch.is_autocast_enabled("cuda"):
-        ac_dtype = torch.get_autocast_dtype("cuda")
-        if ac_dtype not in (torch.bfloat16, torch.float16):
-            return None
-        compute_dtype = ac_dtype
-    else:
-        if w.dtype != x.dtype:
-            return None
-        compute_dtype = x.dtype
+    compute_dtype = _resolve_cuda_compute_dtype(x.dtype, (w,), autocast_dtype)
+    if compute_dtype is None:
+        return None
     return w, compute_dtype
 
 
 def _extract_shared_proj_spec(
-    linear: nn.Module, x: torch.Tensor
+    linear: nn.Module, x: torch.Tensor, *, autocast_dtype: torch.dtype | None | bool = False
 ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None, float, torch.dtype] | None:
     """Extract either a frozen-base LoRA linear or a plain frozen linear for shared-input projection fusion."""
-    lora = _extract_fused_lora_params(linear, x)
-    if lora is not None:
-        return lora
-    frozen = _extract_fused_frozen_linear_weight(linear, x)
+    if hasattr(linear, "lora_A"):
+        lora = _extract_fused_lora_params(linear, x, autocast_dtype=autocast_dtype)
+        if lora is not None:
+            return lora
+    frozen = _extract_fused_frozen_linear_weight(linear, x, autocast_dtype=autocast_dtype)
     if frozen is not None:
         w, compute_dtype = frozen
         return w, None, None, 0.0, compute_dtype
@@ -477,6 +489,7 @@ class _FusedSharedInputProjections(torch.autograd.Function):
 
         # Pack all tiny bandwidth-bound matrices (LoRA A + small plain frozen heads like sink/weight_proj) into 1 GEMM.
         small_ws = [*lora_as, *(ws[idx] for idx in tiny_slot_indices)]
+        small_w_cat = None
         h_cat = None
         h_by_slot: dict[int, torch.Tensor] = {}
         tiny_out_by_slot: dict[int, torch.Tensor] = {}
@@ -512,9 +525,11 @@ class _FusedSharedInputProjections(torch.autograd.Function):
         need_x = ctx.needs_input_grad[0]
         save_b = need_x or any_need_a
         saved_h = h_cat if (any_need_b and h_cat is not None) else None
+        saved_small_w = small_w_cat if (need_x and len(small_ws) > 1) else None
         ctx.save_for_backward(
             x_2d if any_need_a else None,
             saved_h,
+            saved_small_w,
             *(ws if need_x else ()),
             *(lora_as if need_x else ()),
             *(lora_bs if save_b else ()),
@@ -524,6 +539,7 @@ class _FusedSharedInputProjections(torch.autograd.Function):
             tuple(tensor_offsets),
             tuple(lora_slot_indices),
             tuple(lora_ranks),
+            tuple(tiny_slot_indices),
             frozenset(tiny_slot_indices),
             in_shape,
             x.dtype,
@@ -542,6 +558,7 @@ class _FusedSharedInputProjections(torch.autograd.Function):
             tensor_offsets,
             lora_slot_indices,
             lora_ranks,
+            tiny_slot_indices,
             tiny_slot_set,
             in_shape,
             x_dtype,
@@ -555,7 +572,8 @@ class _FusedSharedInputProjections(torch.autograd.Function):
         saved = ctx.saved_tensors
         x_2d = saved[0]
         h_cat = saved[1]
-        pos_s = 2
+        saved_small_w = saved[2]
+        pos_s = 3
         ws = saved[pos_s : pos_s + n_slots] if saved_x_weights else ()
         if saved_x_weights:
             pos_s += n_slots
@@ -570,10 +588,12 @@ class _FusedSharedInputProjections(torch.autograd.Function):
         lora_pos = {slot_i: pos for pos, slot_i in enumerate(lora_slot_indices)}
 
         dys: list[torch.Tensor | None] = [None] * n_slots
-        active_dh: list[torch.Tensor] = []
-        active_a: list[torch.Tensor] = []
-        active_lora_need_a: list[tuple[int, int, torch.dtype | None]] = []
+        active_lora_dh_slots: list[tuple[int, int, float, int, int, torch.dtype | None, bool]] = []
+        active_tiny_slots: list[int] = []
         all_active_lora_need_a = True
+        zero: torch.Tensor | None = None
+        n_rows = 0
+        device: torch.device | None = None
         for idx, grad_out in enumerate(grad_outs):
             if grad_out is None:
                 continue
@@ -589,28 +609,56 @@ class _FusedSharedInputProjections(torch.autograd.Function):
             if not dy.is_contiguous():
                 dy = dy.contiguous()
             dys[idx] = dy
+            if device is None:
+                device = dy.device
+                n_rows = dy.shape[0]
             if rank > 0:
                 pos = lora_pos[idx]
                 if need_b:
-                    gb = _scaled_mm(dy.t(), h_slices[pos], scaling)
+                    if zero is None and scaling != 1.0:
+                        zero = _get_zero_scalar(dy.device, compute_dtype)
+                    gb = _scaled_mm(dy.t(), h_slices[pos], scaling, zero=zero)
                     if gb.dtype != b_dtype:
                         gb = gb.to(b_dtype)
                     grad_tensors[off + 2] = gb
                 if need_a or need_x:
-                    dh = _scaled_mm(dy, lora_bs[pos], scaling)
-                    active_dh.append(dh)
-                    if need_x:
-                        active_a.append(lora_as[pos])
-                    if need_a:
-                        active_lora_need_a.append((len(active_dh) - 1, off + 1, a_dtype))
-                    else:
+                    if zero is None and scaling != 1.0:
+                        zero = _get_zero_scalar(dy.device, compute_dtype)
+                    active_lora_dh_slots.append((idx, pos, scaling, rank, off + 1, a_dtype, need_a))
+                    if not need_a:
                         all_active_lora_need_a = False
+            elif need_x and idx in tiny_slot_set:
+                active_tiny_slots.append(idx)
 
-        dh_a_all = None
+        # Pre-allocate one packed buffer for all small backward inputs (LoRA dh + tiny dy) so dh_a and dy_small are
+        # zero-copy views with zero torch.cat launches.
+        lora_dh_cols = sum(item[3] for item in active_lora_dh_slots)
+        tiny_dx_cols = sum(slot_meta[idx][0] for idx in active_tiny_slots) if need_x else 0
+        total_small_cols = lora_dh_cols + tiny_dx_cols
+        packed_small_dy: torch.Tensor | None = None
+        active_dh: list[torch.Tensor] = []
+        active_a: list[torch.Tensor] = []
+        active_lora_need_a: list[tuple[int, int, torch.dtype | None]] = []
+        if total_small_cols > 0 and device is not None and (len(active_lora_dh_slots) + len(active_tiny_slots)) > 1:
+            packed_small_dy = torch.empty((n_rows, total_small_cols), device=device, dtype=compute_dtype)
+        col = 0
+        for idx, pos, scaling, rank, grad_a_idx, a_dtype, need_a in active_lora_dh_slots:
+            dy = dys[idx]
+            if packed_small_dy is not None:
+                dh = packed_small_dy[:, col : col + rank]
+                _scaled_mm(dy, lora_bs[pos], scaling, zero=zero, out=dh)
+                col += rank
+            else:
+                dh = _scaled_mm(dy, lora_bs[pos], scaling, zero=zero)
+            active_dh.append(dh)
+            if need_x:
+                active_a.append(lora_as[pos])
+            if need_a:
+                active_lora_need_a.append((len(active_dh) - 1, grad_a_idx, a_dtype))
+
         if active_dh and active_lora_need_a:
             if all_active_lora_need_a:
-                dh_a_all = active_dh[0] if len(active_dh) == 1 else torch.cat(active_dh, dim=1)
-                dh_a = dh_a_all
+                dh_a = packed_small_dy[:, :lora_dh_cols] if packed_small_dy is not None else active_dh[0]
                 ga_ranks = [dh.shape[1] for dh in active_dh]
             else:
                 dh_a = (
@@ -626,25 +674,31 @@ class _FusedSharedInputProjections(torch.autograd.Function):
 
         grad_x = None
         if need_x:
-            small_dx_dy: list[torch.Tensor] = list(active_dh)
-            small_dx_w: list[torch.Tensor] = list(active_a)
             for idx, dy in enumerate(dys):
-                if dy is None:
-                    continue
-                if idx in tiny_slot_set:
-                    small_dx_dy.append(dy)
-                    small_dx_w.append(ws[idx])
+                if dy is None or idx in tiny_slot_set:
                     continue
                 if grad_x is None:
                     grad_x = torch.mm(dy, ws[idx])
                 else:
                     grad_x.addmm_(dy, ws[idx])
-            if small_dx_dy:
-                if dh_a_all is not None and len(small_dx_dy) == len(active_dh):
-                    dy_small = dh_a_all
+            if total_small_cols > 0:
+                if packed_small_dy is not None:
+                    for idx in active_tiny_slots:
+                        w_out = slot_meta[idx][0]
+                        packed_small_dy[:, col : col + w_out].copy_(dys[idx])
+                        col += w_out
+                    dy_small = packed_small_dy
                 else:
-                    dy_small = small_dx_dy[0] if len(small_dx_dy) == 1 else torch.cat(small_dx_dy, dim=1)
-                w_small = small_dx_w[0] if len(small_dx_w) == 1 else torch.cat(small_dx_w, dim=0)
+                    dy_small = active_dh[0] if active_dh else dys[active_tiny_slots[0]]
+                if (
+                    saved_small_w is not None
+                    and len(active_a) == n_lora
+                    and len(active_tiny_slots) == len(tiny_slot_indices)
+                ):
+                    w_small = saved_small_w
+                else:
+                    small_dx_w = [*active_a, *(ws[idx] for idx in active_tiny_slots)]
+                    w_small = small_dx_w[0] if len(small_dx_w) == 1 else torch.cat(small_dx_w, dim=0)
                 if grad_x is None:
                     grad_x = torch.mm(dy_small, w_small)
                 else:
@@ -816,6 +870,23 @@ def _can_fuse_residual_rms_norm_cast(
     return None
 
 
+def _get_stacked_norm_weights(residual_mod: nn.Module, norm_weights: tuple[torch.Tensor, ...]) -> torch.Tensor:
+    """Stack multi-query norm weights, caching the stacked tensor when all weights are frozen and unchanged."""
+    if len(norm_weights) == 1:
+        return norm_weights[0].unsqueeze(0)
+    if not any(w.requires_grad for w in norm_weights) and not (
+        norm_weights[0].is_cuda and torch.cuda.is_current_stream_capturing()
+    ):
+        key = tuple((id(w), w.data_ptr(), w._version, w.device, w.dtype, w.shape, w.stride()) for w in norm_weights)
+        cached = getattr(residual_mod, "_inkling2_stacked_norm_w", None)
+        if cached is not None and cached[0] == key:
+            return cached[1]
+        stacked = torch.stack(norm_weights, dim=0)
+        residual_mod._inkling2_stacked_norm_w = (key, stacked)
+        return stacked
+    return torch.stack(norm_weights, dim=0)
+
+
 def _apply_residual_rms_norm_cast(
     residual_mod: nn.Module,
     norms: tuple[nn.Module, ...],
@@ -828,12 +899,17 @@ def _apply_residual_rms_norm_cast(
     emit_dx_blocks_box: list[list[torch.Tensor | None] | None] | None = None,
     emit_block_grad_mask: int = 0,
     emit_last_skip_box: list[torch.Tensor | None] | None = None,
+    prechecked_spec: tuple[float, float, torch.Tensor, tuple[torch.Tensor, ...]] | None = None,
 ) -> tuple[tuple[torch.Tensor, ...], bool]:
     """Fuse ``BlockAttentionResidual`` with ``Inkling2RMSNorm`` + output cast; returns ``(outputs, fused_used)``."""
-    spec = _can_fuse_residual_rms_norm_cast(residual_mod, norms, blocks, partial_block_states, out_dtype)
+    spec = (
+        prechecked_spec
+        if prechecked_spec is not None
+        else _can_fuse_residual_rms_norm_cast(residual_mod, norms, blocks, partial_block_states, out_dtype)
+    )
     if spec is not None:
         res_eps, norm_eps, queries, norm_weights = spec
-        stacked_w = norm_weights[0].unsqueeze(0) if len(norm_weights) == 1 else torch.stack(norm_weights, dim=0)
+        stacked_w = _get_stacked_norm_weights(residual_mod, norm_weights)
         out = fused_attention_residual_blocks_rms_norm(
             partial_block_states,
             queries,
@@ -906,9 +982,11 @@ def _apply_post_conv_residual(
     return (add_residual.float() + out.float()).to(out_dtype)
 
 
-def _maybe_prefetch_mlp_frozen_bank(mlp: nn.Module, dtype: torch.dtype, n_tokens: int) -> bool:
-    """Overlap frozen ``gate_up_proj`` dequantization on a side stream with ``post_attention_layernorm`` + router +
-    DeepEP dispatch + permute."""
+def _maybe_prefetch_mlp_frozen_bank(
+    mlp: nn.Module, dtype: torch.dtype, n_tokens: int, *, extra_headroom_bytes: int = 0
+) -> bool:
+    """Overlap frozen ``gate_up_proj`` dequantization on a side stream with preceding attention, layernorm, router,
+    DeepEP dispatch, and token permute."""
     if (
         not getattr(mlp, "has_frozen_banks", False)
         or not getattr(mlp, "_use_grouped_mm", False)
@@ -919,6 +997,7 @@ def _maybe_prefetch_mlp_frozen_bank(mlp: nn.Module, dtype: torch.dtype, n_tokens
         mlp.build_frozen_bank("gate_up_proj"),
         dtype,
         n_tokens=n_tokens,
+        extra_headroom_bytes=extra_headroom_bytes,
     )
 
 
@@ -935,106 +1014,130 @@ def _decoder_layer_blocks_forward(
     extra = {k: v for k, v in kwargs.items() if k not in ("attention_mask", "relative_distance", "conv_mask", "cache")}
     grad_enabled = torch.is_grad_enabled()
     attn_accum_box: list[list[torch.Tensor | None] | None] | None = [None] if (grad_enabled and blocks) else None
-    attn_skip_box: list[torch.Tensor | None] | None = [None] if (grad_enabled and self.is_block_boundary) else None
+    attn_skip_box: list[torch.Tensor | None] | None = [None] if grad_enabled else None
     fused_attn_in = False
     attn_inputs_need_grad = False
-    if isinstance(self, inkling2_modeling.Inkling2FullDecoderLayer):
-        if self.attention_input is None:
-            q_in = _apply_rms_norm_cast(self.q_input_layernorm, hidden_states, dtype)
-            k_in = _apply_rms_norm_cast(self.k_input_layernorm, hidden_states, dtype)
-            v_in = _apply_rms_norm_cast(self.v_input_layernorm, hidden_states, dtype)
-        else:
-            (q_in, k_in, v_in), fused_attn_in = _apply_residual_rms_norm_cast(
-                self.attention_input,
-                (self.q_input_layernorm, self.k_input_layernorm, self.v_input_layernorm),
-                blocks,
-                hidden_states,
-                dtype,
-                skip_dxp_box=attn_skip_box,
-                accum_dx_blocks_box=attn_accum_box,
+    n_tokens = hidden_states.shape[0] * hidden_states.shape[1]
+    hidden_bytes = n_tokens * hidden_states.shape[-1] * dtype.itemsize
+    # Reserve headroom for MLP dispatch/permute transients (12x [T, H] bf16); when launching prefetch before self_attn
+    # (overlaps dequant with FlashAttention + FSDP2 all-gather + Pass-2 zero-dispatch), also reserve attention transients.
+    dispatch_headroom = 12 * hidden_bytes
+    early_attn_headroom = (512 << 20) + 8 * hidden_bytes
+    prefetch_device = hidden_states.device
+    prefetched = False
+    try:
+        if cache is None:
+            prefetched = _maybe_prefetch_mlp_frozen_bank(
+                self.mlp, dtype, n_tokens, extra_headroom_bytes=dispatch_headroom + early_attn_headroom
             )
-            attn_inputs_need_grad = q_in.requires_grad or k_in.requires_grad or v_in.requires_grad
-        hidden_states, _ = self.self_attn(
-            hidden_states=q_in,
-            key_hidden_states=k_in,
-            value_hidden_states=v_in,
-            attention_mask=attention_mask,
-            relative_distance=relative_distance,
-            conv_mask=conv_mask,
-            cache=cache,
-            **extra,
-        )
-        attn_out_needs_grad = hidden_states.requires_grad
-    else:
-        if self.attention_input is None:
-            attn_in = _apply_rms_norm_cast(self.input_layernorm, hidden_states, dtype)
-        else:
-            (attn_in,), fused_attn_in = _apply_residual_rms_norm_cast(
-                self.attention_input,
-                (self.input_layernorm,),
-                blocks,
-                hidden_states,
-                dtype,
-                skip_dxp_box=attn_skip_box,
-                accum_dx_blocks_box=attn_accum_box,
+        if isinstance(self, inkling2_modeling.Inkling2FullDecoderLayer):
+            if self.attention_input is None:
+                q_in = _apply_rms_norm_cast(self.q_input_layernorm, hidden_states, dtype)
+                k_in = _apply_rms_norm_cast(self.k_input_layernorm, hidden_states, dtype)
+                v_in = _apply_rms_norm_cast(self.v_input_layernorm, hidden_states, dtype)
+            else:
+                (q_in, k_in, v_in), fused_attn_in = _apply_residual_rms_norm_cast(
+                    self.attention_input,
+                    (self.q_input_layernorm, self.k_input_layernorm, self.v_input_layernorm),
+                    blocks,
+                    hidden_states,
+                    dtype,
+                    skip_dxp_box=attn_skip_box,
+                    accum_dx_blocks_box=attn_accum_box,
+                )
+                attn_inputs_need_grad = q_in.requires_grad or k_in.requires_grad or v_in.requires_grad
+            hidden_states, _ = self.self_attn(
+                hidden_states=q_in,
+                key_hidden_states=k_in,
+                value_hidden_states=v_in,
+                attention_mask=attention_mask,
+                relative_distance=relative_distance,
+                conv_mask=conv_mask,
+                cache=cache,
+                **extra,
             )
-            attn_inputs_need_grad = attn_in.requires_grad
-        hidden_states, _ = self.self_attn(
-            hidden_states=attn_in,
-            attention_mask=attention_mask,
-            relative_distance=relative_distance,
-            conv_mask=conv_mask,
-            cache=cache,
-            **extra,
-        )
-        attn_out_needs_grad = hidden_states.requires_grad
-    if self.is_block_boundary:
-        residual = hidden_states = _apply_post_conv_residual(
-            self.post_attention_convolution,
-            hidden_states,
-            None,
-            torch.float32,
-            cache=cache,
-            conv_mask=conv_mask,
-            extra=extra,
-        )
-        blocks = (*blocks, block_residual)
-    else:
-        residual = hidden_states = _apply_post_conv_residual(
-            self.post_attention_convolution,
-            hidden_states,
-            block_residual,
-            torch.float32,
-            cache=cache,
-            conv_mask=conv_mask,
-            extra=extra,
-        )
-    prefetched = _maybe_prefetch_mlp_frozen_bank(self.mlp, dtype, hidden_states.shape[0] * hidden_states.shape[1])
-    skip_box: list[torch.Tensor | None] | None = [None] if (grad_enabled and residual.requires_grad) else None
-    mlp_blocks = blocks
-    emit_mask = 0
-    emit_dx_box: list[list[torch.Tensor | None] | None] | None = None
-    emit_last_box: list[torch.Tensor | None] | None = None
-    if (
-        fused_attn_in
-        and attn_inputs_need_grad
-        and attn_out_needs_grad
-        and grad_enabled
-        and residual.requires_grad
-        and (attn_accum_box is not None or attn_skip_box is not None)
-        and _can_fuse_residual_rms_norm_cast(
+            attn_out_needs_grad = hidden_states.requires_grad
+        else:
+            if self.attention_input is None:
+                attn_in = _apply_rms_norm_cast(self.input_layernorm, hidden_states, dtype)
+            else:
+                (attn_in,), fused_attn_in = _apply_residual_rms_norm_cast(
+                    self.attention_input,
+                    (self.input_layernorm,),
+                    blocks,
+                    hidden_states,
+                    dtype,
+                    skip_dxp_box=attn_skip_box,
+                    accum_dx_blocks_box=attn_accum_box,
+                )
+                attn_inputs_need_grad = attn_in.requires_grad
+            hidden_states, _ = self.self_attn(
+                hidden_states=attn_in,
+                attention_mask=attention_mask,
+                relative_distance=relative_distance,
+                conv_mask=conv_mask,
+                cache=cache,
+                **extra,
+            )
+            attn_out_needs_grad = hidden_states.requires_grad
+        if self.is_block_boundary:
+            residual = hidden_states = _apply_post_conv_residual(
+                self.post_attention_convolution,
+                hidden_states,
+                None,
+                torch.float32,
+                cache=cache,
+                conv_mask=conv_mask,
+                extra=extra,
+            )
+            blocks = (*blocks, block_residual)
+        else:
+            defer_attn_res_grad = (
+                fused_attn_in
+                and attn_skip_box is not None
+                and attn_inputs_need_grad
+                and attn_out_needs_grad
+                and block_residual.requires_grad
+                and hidden_states.shape == block_residual.shape
+            )
+            residual = hidden_states = _apply_post_conv_residual(
+                self.post_attention_convolution,
+                hidden_states,
+                block_residual,
+                torch.float32,
+                cache=cache,
+                conv_mask=conv_mask,
+                extra=extra,
+                skip_add_res_grad_box=attn_skip_box if defer_attn_res_grad else None,
+            )
+        if not prefetched:
+            prefetched = _maybe_prefetch_mlp_frozen_bank(
+                self.mlp, dtype, n_tokens, extra_headroom_bytes=dispatch_headroom
+            )
+        skip_box: list[torch.Tensor | None] | None = [None] if (grad_enabled and residual.requires_grad) else None
+        mlp_blocks = blocks
+        emit_mask = 0
+        emit_dx_box: list[list[torch.Tensor | None] | None] | None = None
+        emit_last_box: list[torch.Tensor | None] | None = None
+        mlp_spec = _can_fuse_residual_rms_norm_cast(
             self.mlp_input, (self.post_attention_layernorm,), blocks, hidden_states, dtype
         )
-        is not None
-    ):
-        for idx, blk in enumerate(blocks):
-            if blk.requires_grad:
-                emit_mask |= 1 << idx
-        if emit_mask != 0:
-            mlp_blocks = tuple(blk.detach() if blk.requires_grad else blk for blk in blocks)
-            emit_dx_box = attn_accum_box
-            emit_last_box = attn_skip_box
-    try:
+        if (
+            fused_attn_in
+            and attn_inputs_need_grad
+            and attn_out_needs_grad
+            and grad_enabled
+            and residual.requires_grad
+            and (attn_accum_box is not None or (self.is_block_boundary and attn_skip_box is not None))
+            and mlp_spec is not None
+        ):
+            for idx, blk in enumerate(blocks):
+                if blk.requires_grad:
+                    emit_mask |= 1 << idx
+            if emit_mask != 0:
+                mlp_blocks = tuple(blk.detach() if blk.requires_grad else blk for blk in blocks)
+                emit_dx_box = attn_accum_box
+                emit_last_box = attn_skip_box if self.is_block_boundary else None
         (mlp_in,), fused_mlp_in = _apply_residual_rms_norm_cast(
             self.mlp_input,
             (self.post_attention_layernorm,),
@@ -1045,11 +1148,12 @@ def _decoder_layer_blocks_forward(
             emit_dx_blocks_box=emit_dx_box,
             emit_block_grad_mask=emit_mask,
             emit_last_skip_box=emit_last_box,
+            prechecked_spec=mlp_spec,
         )
         hidden_states = self.mlp(mlp_in)
     finally:
         if prefetched:
-            clear_prefetched_frozen_bank(hidden_states.device)
+            clear_prefetched_frozen_bank(prefetch_device)
     defer_res_grad = (
         fused_mlp_in
         and skip_box is not None
@@ -1155,18 +1259,43 @@ def _text_model_forward(upstream):
         if position_ids is None:
             position_ids = torch.arange(inputs_embeds.shape[1], device=inputs_embeds.device).unsqueeze(0)
         if not isinstance(causal_mask_mapping := attention_mask, dict):
-            mask_kwargs = {
-                "config": self.config,
-                "inputs_embeds": inputs_embeds,
-                "attention_mask": attention_mask,
-                "cache": None,
-                "position_ids": position_ids,
-            }
-            causal_mask_mapping = {
-                "full_attention": inkling2_modeling.create_causal_mask(**mask_kwargs),
-                "sliding_attention": inkling2_modeling.create_sliding_window_causal_mask(**mask_kwargs),
-                "linear_attention": inkling2_modeling.create_recurrent_attention_mask(**mask_kwargs),
-            }
+            if self.config._attn_implementation == INKLING2_RELATIVE_FLEX and (
+                attention_mask is None or (isinstance(attention_mask, torch.Tensor) and attention_mask.ndim == 2)
+            ):
+                # Under inkling2_relative_flex with cache=None, all three mask builders reduce to None (when unpadded)
+                # or the 2D padding mask; check all-ones at most once when host probing is allowed.
+                can_probe_mask = attention_mask is not None and (
+                    not torch.compiler.is_compiling()
+                    and not (
+                        attention_mask.is_cuda
+                        and (torch.cuda.is_current_stream_capturing() or torch.cuda.get_sync_debug_mode() != 0)
+                    )
+                )
+                if attention_mask is None or (can_probe_mask and bool((attention_mask == 1).all())):
+                    causal_mask_mapping = {
+                        "full_attention": None,
+                        "sliding_attention": None,
+                        "linear_attention": None,
+                    }
+                else:
+                    causal_mask_mapping = {
+                        "full_attention": attention_mask,
+                        "sliding_attention": attention_mask,
+                        "linear_attention": attention_mask.bool().contiguous(),
+                    }
+            else:
+                mask_kwargs = {
+                    "config": self.config,
+                    "inputs_embeds": inputs_embeds,
+                    "attention_mask": attention_mask,
+                    "cache": None,
+                    "position_ids": position_ids,
+                }
+                causal_mask_mapping = {
+                    "full_attention": inkling2_modeling.create_causal_mask(**mask_kwargs),
+                    "sliding_attention": inkling2_modeling.create_sliding_window_causal_mask(**mask_kwargs),
+                    "linear_attention": inkling2_modeling.create_recurrent_attention_mask(**mask_kwargs),
+                }
         relative_distance_mapping = {
             "full_attention": inkling2_modeling.get_relative_distance(inputs_embeds, None, is_sliding=False),
             "sliding_attention": inkling2_modeling.get_relative_distance(inputs_embeds, None, is_sliding=True),
@@ -1603,10 +1732,11 @@ def _run_fused_gated_attention(
 
     fused_names: list[str] = []
     fused_specs: list[tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None, float, torch.dtype]] = []
+    ac_dtype = torch.get_autocast_dtype("cuda") if torch.is_autocast_enabled("cuda") else None
     for name, lin in candidates:
         if (name == "k_wp" and "k" not in fused_names) or (name == "v_wp" and "v" not in fused_names):
             continue
-        spec = _extract_shared_proj_spec(lin, hidden_states)
+        spec = _extract_shared_proj_spec(lin, hidden_states, autocast_dtype=ac_dtype)
         if spec is not None and (not fused_specs or spec[4] == fused_specs[0][4]):
             fused_names.append(name)
             fused_specs.append(spec)

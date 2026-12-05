@@ -39,8 +39,8 @@ logger = logging.getLogger(__name__)
 # ``dequantize`` holds int64 nibble indices and fp32 elements, ~15x its bf16 output, so it runs a few experts at a time.
 _DEQUANT_EXPERT_CHUNK = 4
 # Extra free GPU memory reserved beyond the sibling projection before holding a recomputed weight into backward:
-# the first projection (gate/up) reserves its sibling + 1 GiB; the final projection (down) has no sibling and needs
-# only 512 MiB for epilogue activations before its immediate backward runs.
+# the first projection (gate/up) reserves its sibling + max(1 GiB, 3 * act_bytes); the final projection (down) has no
+# sibling and reserves max(512 MiB, 4 * act_bytes) for MoEWeightedUnpermute.backward() before popping this slot.
 _RECOMPUTE_CACHE_HEADROOM_BYTES = 1 << 30
 _RECOMPUTE_CACHE_FINAL_HEADROOM_BYTES = 512 << 20
 # At most one layer's gate/up + down weights stay live between recompute and immediate backward.
@@ -51,10 +51,15 @@ _MAX_RECOMPUTE_CACHE_ENTRIES = 2
 # gradients, and optimizer states on the final warmup step without Step-1 warmup peak pollution).
 _PERSISTENT_CACHE_MIN_COMPLETED_STEPS = 4
 _PERSISTENT_CACHE_MIN_HEADROOM_BYTES = 4 << 30
+_PERSISTENT_CACHE_SMALL_ACT_HEADROOM_BYTES = 2 << 30
 _PERSISTENT_CACHE_HEADROOM_FRACTION = 0.04
-# Small margin above steady-state peak allocated memory to cover Caching Allocator rounding and FLCE transient logits
-# without locking out gigabytes of Step-1 warmup reserved segments.
+_PERSISTENT_CACHE_SMALL_ACT_HEADROOM_FRACTION = 0.02
+_PERSISTENT_CACHE_SMALL_ACT_THRESHOLD_BYTES = 384 << 20
+# Margin above steady-state peak allocated memory to cover Caching Allocator rounding, MoE unpermute backward spikes,
+# and FLCE transient logits without locking out gigabytes of Step-1 warmup reserved segments.
 _PERSISTENT_CACHE_ALLOCATOR_SLACK_BYTES = 2 << 30
+_PERSISTENT_CACHE_MIN_SLACK_BYTES = 1 << 30
+_PERSISTENT_CACHE_MAX_SLACK_BYTES = 4 << 30
 _PERSISTENT_CACHE_EVICT_RATIO = 0.75
 _PERSISTENT_MEM_POLL_FAST_RATIO = 0.90
 _PERSISTENT_MEM_POLL_INTERVAL = 64
@@ -85,6 +90,7 @@ _persistent_cache_lock = threading.RLock()
 _persistent_cache: dict[_PersistentKey, _PersistentEntry] = {}
 _persistent_cache_bytes: dict[int, int] = {}
 _persistent_device_peak_allocated: dict[int, int] = {}
+_persistent_device_max_act_bytes: dict[int, int] = {}
 _persistent_device_budget: dict[int, int] = {}
 _persistent_device_usable_total: dict[int, int] = {}
 _persistent_device_headroom: dict[int, int] = {}
@@ -319,7 +325,8 @@ def _has_recompute_cache_headroom(weight: torch.Tensor, act_bytes: int = 0) -> b
     with _recompute_cache_lock:
         cached_count = len(_recompute_cache)
     if cached_count >= _MAX_RECOMPUTE_CACHE_ENTRIES - 1:
-        required = _RECOMPUTE_CACHE_FINAL_HEADROOM_BYTES
+        # Final projection (down_proj) still runs MoEWeightedUnpermute.backward() before popping this slot.
+        required = max(_RECOMPUTE_CACHE_FINAL_HEADROOM_BYTES, 4 * act_bytes)
     else:
         is_square_glu = weight.ndim == 3 and weight.shape[1] == weight.shape[2]
         sibling_bytes = weight.nbytes // 2 if is_square_glu else weight.nbytes
@@ -448,10 +455,22 @@ def _resolve_persistent_budget(device: torch.device) -> tuple[int, int]:
     cuda_free, _ = torch.cuda.mem_get_info(device)
     reserved = torch.cuda.memory_reserved(device)
     usable_total = cuda_free + reserved
-    headroom = max(_PERSISTENT_CACHE_MIN_HEADROOM_BYTES, int(usable_total * _PERSISTENT_CACHE_HEADROOM_FRACTION))
+    max_act = _persistent_device_max_act_bytes.get(dev, 0)
+    if 0 < max_act < _PERSISTENT_CACHE_SMALL_ACT_THRESHOLD_BYTES:
+        headroom = max(
+            _PERSISTENT_CACHE_SMALL_ACT_HEADROOM_BYTES,
+            int(usable_total * _PERSISTENT_CACHE_SMALL_ACT_HEADROOM_FRACTION),
+        )
+    else:
+        headroom = max(_PERSISTENT_CACHE_MIN_HEADROOM_BYTES, int(usable_total * _PERSISTENT_CACHE_HEADROOM_FRACTION))
     steady_peak = _persistent_device_peak_allocated.get(dev, 0)
     if steady_peak > 0:
-        peak = max(steady_peak, torch.cuda.memory_allocated(device)) + _PERSISTENT_CACHE_ALLOCATOR_SLACK_BYTES
+        slack = (
+            max(_PERSISTENT_CACHE_MIN_SLACK_BYTES, min(_PERSISTENT_CACHE_MAX_SLACK_BYTES, 3 * max_act))
+            if max_act > 0
+            else _PERSISTENT_CACHE_ALLOCATOR_SLACK_BYTES
+        )
+        peak = max(steady_peak, torch.cuda.memory_allocated(device)) + slack
     else:
         peak = max(torch.cuda.max_memory_reserved(device), reserved)
     budget = max(0, usable_total - peak - headroom)
@@ -473,8 +492,62 @@ def _has_persistent_admission_headroom(device: torch.device, headroom: int) -> b
     return cuda_free + cached_free >= headroom
 
 
+def _evict_persistent_locked(dev: int, live_free: int, target_free: int, cuda_free: int) -> bool:
+    """Evict lowest-priority cached banks on ``dev`` until ``live_free >= target_free``; returns whether to call
+    ``torch.cuda.empty_cache()`` after releasing the lock."""
+    # Evict lowest-priority (prefetched NVFP4 -> prefetched MXFP8 -> unprefetched NVFP4 -> unprefetched MXFP8),
+    # earliest-inserted layers first, keeping the critical-path peak-saving suffix pinned longest.
+    evict_keys = [key for key, entry in list(_persistent_cache.items()) if entry.device_index == dev]
+    evict_keys.sort(key=lambda key: -_persistent_bank_priority_tier(key))
+    evicted_any = False
+    allowed = _persistent_allowed_keys.get(dev)
+    for key in evict_keys:
+        if live_free >= target_free:
+            break
+        removed = _remove_persistent_entry_locked(key)
+        if removed is not None:
+            live_free += removed.nbytes
+            evicted_any = True
+            if allowed is not None:
+                allowed.discard(key)
+    remaining_bytes = _persistent_cache_bytes.get(dev, 0)
+    _persistent_device_budget[dev] = remaining_bytes
+    return evicted_any and cuda_free < target_free // 2
+
+
+def evict_persistent_for_headroom(device: torch.device, required_bytes: int) -> bool:
+    """Proactively evict lowest-priority persistently cached frozen banks if free VRAM on ``device`` is below
+    ``required_bytes`` (used before large transient allocations such as FLCE logits)."""
+    if device.type != "cuda" or required_bytes <= 0 or torch.cuda.is_current_stream_capturing():
+        return False
+    dev = _device_key(device)
+    if _persistent_cache_bytes.get(dev, 0) == 0:
+        return False
+    need_empty_cache = False
+    evicted = False
+    with _persistent_cache_lock:
+        if _persistent_cache_bytes.get(dev, 0) == 0:
+            return False
+        allocated = torch.cuda.memory_allocated(device)
+        reserved = torch.cuda.memory_reserved(device)
+        cached_free = max(0, reserved - allocated)
+        if cached_free >= required_bytes:
+            return False
+        cuda_free, _ = torch.cuda.mem_get_info(device)
+        _persistent_device_usable_total[dev] = cuda_free + reserved
+        live_free = cached_free + cuda_free
+        if live_free >= required_bytes:
+            return False
+        before = _persistent_cache_bytes.get(dev, 0)
+        need_empty_cache = _evict_persistent_locked(dev, live_free, required_bytes, cuda_free)
+        evicted = _persistent_cache_bytes.get(dev, 0) < before
+    if need_empty_cache:
+        torch.cuda.empty_cache()
+    return evicted
+
+
 def _observe_and_evict_persistent(
-    device: torch.device, *, observe_peak: bool = True, extra_alloc_bytes: int = 0
+    device: torch.device, *, observe_peak: bool = True, extra_alloc_bytes: int = 0, act_bytes: int = 0
 ) -> None:
     """Track steady-state non-cache peak allocated VRAM during the final warmup step, refresh usable VRAM periodically
     to detect non-PyTorch CUDA allocations, and evict lowest-priority cached banks immediately if live free VRAM dips
@@ -491,6 +564,8 @@ def _observe_and_evict_persistent(
                 peak = torch.cuda.memory_allocated(device) + extra_alloc_bytes
                 if peak > _persistent_device_peak_allocated.get(dev, 0):
                     _persistent_device_peak_allocated[dev] = peak
+                if act_bytes > _persistent_device_max_act_bytes.get(dev, 0):
+                    _persistent_device_max_act_bytes[dev] = act_bytes
             return
         usable = _persistent_device_usable_total.get(dev, 0)
         headroom = _persistent_device_headroom.get(dev, _PERSISTENT_CACHE_MIN_HEADROOM_BYTES)
@@ -508,24 +583,7 @@ def _observe_and_evict_persistent(
         live_free = cuda_free + max(0, reserved - allocated)
         if live_free >= int(headroom * _PERSISTENT_CACHE_EVICT_RATIO):
             return
-        # Evict lowest-priority (prefetched NVFP4 -> prefetched MXFP8 -> unprefetched NVFP4 -> unprefetched MXFP8),
-        # earliest-inserted layers first, keeping the critical-path peak-saving suffix pinned longest.
-        evict_keys = [key for key, entry in list(_persistent_cache.items()) if entry.device_index == dev]
-        evict_keys.sort(key=lambda key: -_persistent_bank_priority_tier(key))
-        evicted_any = False
-        allowed = _persistent_allowed_keys.get(dev)
-        for key in evict_keys:
-            if live_free >= headroom:
-                break
-            removed = _remove_persistent_entry_locked(key)
-            if removed is not None:
-                live_free += removed.nbytes
-                evicted_any = True
-                if allowed is not None:
-                    allowed.discard(key)
-        remaining_bytes = _persistent_cache_bytes.get(dev, 0)
-        _persistent_device_budget[dev] = remaining_bytes
-        need_empty_cache = evicted_any and cuda_free < headroom // 2
+        need_empty_cache = _evict_persistent_locked(dev, live_free, headroom, cuda_free)
     if need_empty_cache:
         torch.cuda.empty_cache()
 
@@ -641,6 +699,7 @@ def clear_persistent_bank_cache() -> None:
         _persistent_cache.clear()
         _persistent_cache_bytes.clear()
         _persistent_device_peak_allocated.clear()
+        _persistent_device_max_act_bytes.clear()
         _persistent_device_budget.clear()
         _persistent_device_usable_total.clear()
         _persistent_device_headroom.clear()
@@ -689,7 +748,7 @@ def _has_prefetch_headroom(device: torch.device, bank_bytes: int, extra_bytes: i
 
 
 def _pop_chained_prefetch_bank(bank: FrozenExpertBank, out_dtype: torch.dtype) -> FrozenExpertBank | None:
-    if not bank.data.is_cuda:
+    if not _chained_prefetch_next or not bank.data.is_cuda:
         return None
     dev = _device_key(bank.data.device)
     key = _persistent_cache_key(bank, out_dtype)
@@ -830,7 +889,9 @@ class _FrozenBankGroupedMM(Function):
             observe_peak = _bank_completed_steps(bank, mat_a.dtype) == _PERSISTENT_CACHE_MIN_COMPLETED_STEPS - 1
             if observe_peak:
                 extra_alloc = bank.num_experts * bank.out_features * bank.in_features * mat_a.element_size()
-        _observe_and_evict_persistent(bank.data.device, observe_peak=observe_peak, extra_alloc_bytes=extra_alloc)
+        _observe_and_evict_persistent(
+            bank.data.device, observe_peak=observe_peak, extra_alloc_bytes=extra_alloc, act_bytes=mat_a.nbytes
+        )
         weight = _lookup_persistent_weight(bank, mat_a.dtype)
         from_persistent = weight is not None
         if weight is None:
@@ -877,12 +938,13 @@ class _FrozenBankGroupedMM(Function):
             ctx.bank.data.device,
             observe_peak=observe_peak,
             extra_alloc_bytes=extra_alloc,
+            act_bytes=grad_output.nbytes,
         )
-        weight = _lookup_persistent_weight(ctx.bank, grad_output.dtype)
-        if weight is None:
-            if recompute_weight is not None:
-                weight = recompute_weight.to(grad_output.dtype)
-            else:
+        if recompute_weight is not None:
+            weight = recompute_weight.to(grad_output.dtype)
+        else:
+            weight = _lookup_persistent_weight(ctx.bank, grad_output.dtype)
+            if weight is None:
                 dequant_offs = offs if (offs is not None and ctx.bank.data.is_cuda) else None
                 raw = (
                     ctx.bank.dequantize_linear(offs=dequant_offs)

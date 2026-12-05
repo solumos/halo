@@ -33,6 +33,7 @@ from liger_kernel.transformers.model.output_classes import LigerMoeCausalLMOutpu
 from transformers.loss import loss_utils
 
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX, chunked_token_sum, cross_entropy_sum, logit_chunk_rows
+from halo.kernels.lowp.frozen_bank import evict_persistent_for_headroom
 from halo.models.head_transform import HeadTransform, resolve_head_transform, resolve_head_transform_spec
 from halo.models.introspection.config_access import get_config_field
 from halo.models.introspection.unwrapping import base_transformers_model
@@ -40,9 +41,14 @@ from halo.models.upstream.upstream_guard import resolve_cache_name, takes_legacy
 
 # Captured before any patch so the CPU / unsupported-kwarg fallback below cannot recurse.
 _TORCH_CROSS_ENTROPY = F.cross_entropy
-# Transient logits budget for sync-free FLCE: bounded <= 512 MiB when training lm_head (1024-2048-row chunks), and up
-# to 1 GiB when lm_head is frozen (LoRA) and >=3 GiB VRAM is free, cutting 1.7 GiB lm_head HBM reads in half.
+# Transient logits budget for sync-free FLCE: bounded <= 512 MiB when training lm_head (1024-2048-row chunks), up to
+# 1 GiB when lm_head is frozen (LoRA) and >=3 GiB VRAM is free, and gracefully stepped down to 256/128 MiB under tight
+# memory so peak-headroom runs never OOM on the final loss step.
 _FLCE_LOGITS_BUDGET_BYTES = 512 * 1024 * 1024
+_FLCE_LOW_VRAM_BUDGET_BYTES = 256 * 1024 * 1024
+_FLCE_TIGHT_VRAM_BUDGET_BYTES = 128 * 1024 * 1024
+_FLCE_LOW_VRAM_MIN_FREE_BYTES = 1536 * 1024 * 1024
+_FLCE_TIGHT_VRAM_MIN_FREE_BYTES = 768 * 1024 * 1024
 _FLCE_FROZEN_HEAD_LOGITS_BUDGET_BYTES = 1024 * 1024 * 1024
 _FLCE_FROZEN_HEAD_MIN_FREE_BYTES = 3 * 1024 * 1024 * 1024
 _FLCE_APPLICABLE_PARAMS = frozenset(inspect.signature(_UPSTREAM_FLCE).parameters)
@@ -655,21 +661,34 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
             w_mm, h_mm, b_mm = weight, hidden, bias
 
         logits_budget = _FLCE_LOGITS_BUDGET_BYTES
+        full_logits_bytes = active_rows * vocab_size * h_mm.element_size()
         if (
-            not weight_needs_grad
-            and device.type == "cuda"
-            and active_rows * vocab_size * h_mm.element_size() > _FLCE_LOGITS_BUDGET_BYTES
+            device.type == "cuda"
+            and full_logits_bytes > _FLCE_TIGHT_VRAM_BUDGET_BYTES
             and not torch.cuda.is_current_stream_capturing()
             and not torch.compiler.is_compiling()
             and torch.cuda.get_sync_debug_mode() == 0
         ):
             cached_free = max(0, torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device))
-            if cached_free >= _FLCE_FROZEN_HEAD_MIN_FREE_BYTES:
+            can_upgrade = not weight_needs_grad and full_logits_bytes > _FLCE_LOGITS_BUDGET_BYTES
+            min_cached = _FLCE_FROZEN_HEAD_MIN_FREE_BYTES if can_upgrade else _FLCE_LOW_VRAM_MIN_FREE_BYTES
+            if can_upgrade and cached_free >= _FLCE_FROZEN_HEAD_MIN_FREE_BYTES:
                 logits_budget = _FLCE_FROZEN_HEAD_LOGITS_BUDGET_BYTES
-            else:
+            elif cached_free < min_cached:
                 cuda_free, _ = torch.cuda.mem_get_info(device)
-                if cached_free + cuda_free >= _FLCE_FROZEN_HEAD_MIN_FREE_BYTES:
+                live_free = cached_free + cuda_free
+                if live_free < _FLCE_LOW_VRAM_MIN_FREE_BYTES and evict_persistent_for_headroom(
+                    device, _FLCE_LOW_VRAM_MIN_FREE_BYTES
+                ):
+                    cached_free = max(0, torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device))
+                    cuda_free, _ = torch.cuda.mem_get_info(device)
+                    live_free = cached_free + cuda_free
+                if can_upgrade and live_free >= _FLCE_FROZEN_HEAD_MIN_FREE_BYTES:
                     logits_budget = _FLCE_FROZEN_HEAD_LOGITS_BUDGET_BYTES
+                elif live_free < _FLCE_TIGHT_VRAM_MIN_FREE_BYTES:
+                    logits_budget = _FLCE_TIGHT_VRAM_BUDGET_BYTES
+                elif live_free < _FLCE_LOW_VRAM_MIN_FREE_BYTES:
+                    logits_budget = _FLCE_LOW_VRAM_BUDGET_BYTES
 
         chunk_size = _flce_chunk_size(
             active_rows, hidden_size, vocab_size, h_mm.element_size(), budget_bytes=logits_budget
