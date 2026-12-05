@@ -1,9 +1,7 @@
 """Bit-exact single-pass Triton rotary embedding with fused ``[B, S, H, D] -> [B, H, S, D]`` layout.
 
-Matches eager ``(x * cos.unsqueeze(2)) + (rotate_half(x) * sin.unsqueeze(2))`` bit-for-bit in both forward and
-backward for bfloat16 and float16 by rounding each product to the operand dtype before summing. One CTA per ``(b, s)``
-loads ``cos/sin`` once into registers and loops over heads (or both Q and K heads in ``fused_rotary_qk_bshd_to_bhsd``),
-eliminating L2 thrashing on long/batched sequences and halving kernel launches."""
+Matches eager ``(x * cos.unsqueeze(2)) + (rotate_half(x) * sin.unsqueeze(2))`` bit-for-bit in forward and backward.
+One CTA per ``(b, s)`` loads ``cos/sin`` once and loops over Q/K heads to eliminate L2 thrashing and halve launches."""
 
 from __future__ import annotations
 
