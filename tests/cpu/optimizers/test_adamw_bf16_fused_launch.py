@@ -759,16 +759,24 @@ def test_steady_step_plan_reuses_plan_and_invalidates_on_mutations(monkeypatch, 
     assert optimizer._step_plan is not None and optimizer._step_plan is not plan1
     assert all(optimizer.state[p]["step"] == 2 for p in params)
 
-    # Step 4: missing grad disables steady plan and falls back cleanly.
+    # Step 4: missing grad rebuilds a steady plan tracking no_grad_params (e.g. text-only VLM steps where vision
+    # weights have grad=None), reuses it while grad stays None, and invalidates when grad reappears.
     p_fp32_b.grad = None
     optimizer.step()
-    assert optimizer._step_plan is None
+    plan3 = optimizer._step_plan
+    assert plan3 is not None and plan3 is not plan1 and plan3.no_grad_params == (p_fp32_b,)
     assert all(optimizer.state[p]["step"] == 3 for p in params)
+
+    optimizer.step()
+    assert optimizer._step_plan is plan3
+    assert all(optimizer.state[p]["step"] == 4 for p in params)
 
     # Clearing state releases old tensors immediately (no strong refs in _step_plan or _param_cache).
     p_fp32_b.grad = torch.ones_like(p_fp32_b)
     optimizer.step()
-    assert optimizer._step_plan is not None
+    assert optimizer._step_plan is not None and optimizer._step_plan is not plan3
+    assert optimizer._step_plan.no_grad_params == ()
+    assert all(optimizer.state[p]["step"] == 5 for p in params)
     old_ea = weakref.ref(optimizer.state[p_fp32_a]["exp_avg"])
     optimizer.state.clear()
     assert old_ea() is None
@@ -859,6 +867,21 @@ def test_defer_param_grad_scale_composes_and_reuses_steady_plan(monkeypatch, cap
     opt.step()
     assert opt._step_plan is plan1
     assert {r[1] for r in recorded} == {0.5, 0.125}
+
+
+def test_adamw_bf16_settle_step_skipped_clears_caches():
+    p = torch.nn.Parameter(torch.ones(16, dtype=torch.bfloat16))
+    p.grad = torch.ones_like(p)
+    opt = AdamWBF16([{"params": [p], "param_names": ["w"]}], lr=1e-2)
+    opt.step()
+    opt.skip_next_step_if(torch.tensor(True))
+    opt.step()
+    opt._param_cache[id(p)] = object()
+    opt._step_plan = object()
+    opt.settle_step(True)
+    assert opt.state[p]["step"] == 1
+    assert opt._step_plan is None
+    assert not opt._param_cache
 
 
 if __name__ == "__main__":

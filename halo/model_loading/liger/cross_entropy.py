@@ -44,12 +44,18 @@ from halo.models.upstream.upstream_guard import resolve_cache_name, takes_legacy
 
 # Captured before any patch so the CPU / unsupported-kwarg fallback below cannot recurse.
 _TORCH_CROSS_ENTROPY = F.cross_entropy
-# Transient logits budget for sync-free FLCE: 512 MiB on <=80 GiB GPUs, 1024 MiB on >=140 GiB GPUs (H200/B200),
-# and 2048 MiB on >=220 GiB GPUs (B300) to halve grad_weight addmm HBM passes on 131k-262k vocabularies.
+# Transient logits budget for sync-free FLCE: up to 1 GiB (2 GiB when lm_head is frozen on roomy GPUs) when VRAM
+# headroom is ample, stepping down to 256/128 MiB under tight memory so peak-headroom runs never OOM at the loss step.
 _FLCE_LOGITS_BUDGET_BYTES = 512 * 1024 * 1024
+_FLCE_LOW_VRAM_BUDGET_BYTES = 256 * 1024 * 1024
+_FLCE_TIGHT_VRAM_BUDGET_BYTES = 128 * 1024 * 1024
+_FLCE_LOW_VRAM_MIN_FREE_BYTES = 1536 * 1024 * 1024
+_FLCE_TIGHT_VRAM_MIN_FREE_BYTES = 768 * 1024 * 1024
 _FLCE_LARGE_VRAM_LOGITS_BUDGET_BYTES = 1024 * 1024 * 1024
+_FLCE_LARGE_VRAM_MIN_FREE_BYTES = 3 * 1024 * 1024 * 1024
 _FLCE_LARGE_VRAM_THRESHOLD_BYTES = 140 * 1024**3
 _FLCE_XL_VRAM_LOGITS_BUDGET_BYTES = 2048 * 1024 * 1024
+_FLCE_XL_VRAM_MIN_FREE_BYTES = 6 * 1024 * 1024 * 1024
 _FLCE_XL_VRAM_THRESHOLD_BYTES = 220 * 1024**3
 _FLCE_COMPACT_MIN_ROWS = 256
 _FLCE_COMPACT_MAX_ACTIVE_RATIO = 0.90
@@ -67,8 +73,33 @@ _stashed_precomputed_active: tuple[int, int, torch.device, torch.Tensor | None, 
 
 
 @functools.cache
-def _flce_logits_budget_bytes(device_index: int) -> int:
-    total_mem = torch.cuda.get_device_properties(device_index).total_memory
+def _device_total_memory(device_index: int) -> int:
+    return torch.cuda.get_device_properties(device_index).total_memory
+
+
+def _flce_logits_budget_bytes(device_index: int, *, weight_requires_grad: bool = True) -> int:
+    try:
+        free_mem, _ = torch.cuda.mem_get_info(device_index)
+    except RuntimeError:
+        free_mem = None
+    if free_mem is not None:
+        if free_mem < _FLCE_TIGHT_VRAM_MIN_FREE_BYTES:
+            return _FLCE_TIGHT_VRAM_BUDGET_BYTES
+        if free_mem < _FLCE_LOW_VRAM_MIN_FREE_BYTES:
+            return _FLCE_LOW_VRAM_BUDGET_BYTES
+        if not weight_requires_grad:
+            if free_mem >= _FLCE_XL_VRAM_MIN_FREE_BYTES:
+                return _FLCE_XL_VRAM_LOGITS_BUDGET_BYTES
+            if free_mem >= _FLCE_LARGE_VRAM_MIN_FREE_BYTES:
+                return _FLCE_LARGE_VRAM_LOGITS_BUDGET_BYTES
+            return _FLCE_LOGITS_BUDGET_BYTES
+        total_mem = _device_total_memory(device_index)
+        if total_mem >= _FLCE_XL_VRAM_THRESHOLD_BYTES and free_mem >= _FLCE_XL_VRAM_MIN_FREE_BYTES:
+            return _FLCE_XL_VRAM_LOGITS_BUDGET_BYTES
+        if total_mem >= _FLCE_LARGE_VRAM_THRESHOLD_BYTES and free_mem >= _FLCE_LARGE_VRAM_MIN_FREE_BYTES:
+            return _FLCE_LARGE_VRAM_LOGITS_BUDGET_BYTES
+        return _FLCE_LOGITS_BUDGET_BYTES
+    total_mem = _device_total_memory(device_index)
     if total_mem >= _FLCE_XL_VRAM_THRESHOLD_BYTES:
         return _FLCE_XL_VRAM_LOGITS_BUDGET_BYTES
     if total_mem >= _FLCE_LARGE_VRAM_THRESHOLD_BYTES:
@@ -251,7 +282,7 @@ def _scale_flat_or_2d(tensor: torch.Tensor, scale: torch.Tensor) -> None:
             (triton.cdiv(n_elements, elems_per_cta),),
             (_scale_flat_kernel, dev_idx, tensor.dtype, scale.dtype, elems_per_cta, block_size, n_warps),
             dev_idx,
-            (tensor.data_ptr() | scale.data_ptr()) & 15,
+            ((tensor.data_ptr() | scale.data_ptr()) & 15) | (n_elements >> 31),
             (tensor, scale, n_elements),
             {"ELEMS_PER_CTA": elems_per_cta, "BLOCK_SIZE": block_size, "num_warps": n_warps},
         )
@@ -446,7 +477,8 @@ def _softcap_scale_ce_kernel(
     if RETURN_PREDICTED_TOKENS:
         arg_best = tl.zeros((), dtype=tl.int32)
     elif RETURN_TOKEN_ACCURACY:
-        y_beaten = tl.zeros((), dtype=tl.int32)
+        # A NaN target logit cannot satisfy either comparison below; mark it beaten so accuracy stays 0.0.
+        y_beaten = tl.where(x_y_eff != x_y_eff, 1, 0).to(tl.int32)
     for start in range(0, n_cols, BLOCK_SIZE):
         cols = start + tl.arange(0, BLOCK_SIZE)
         if EVEN_COLS:
@@ -656,7 +688,11 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
         else:
             w_mm, h_mm, b_mm = weight, work_hidden, bias
 
-        budget_bytes = _flce_logits_budget_bytes(device_idx) if device.type == "cuda" else _FLCE_LOGITS_BUDGET_BYTES
+        budget_bytes = (
+            _flce_logits_budget_bytes(device_idx, weight_requires_grad=weight_needs_grad)
+            if device.type == "cuda"
+            else _FLCE_LOGITS_BUDGET_BYTES
+        )
         chunk_size = _flce_chunk_size(work_rows, hidden_size, vocab_size, h_mm.element_size(), budget_bytes)
         use_mm_out = _supports_mm_out(h_mm, w_mm)
         # Compacted work_hidden is freshly allocated here; reuse it in-place for grad_input after grad_weight reads it.
@@ -700,7 +736,7 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
         has_logit_scale = logit_scale != 1.0
         no_ignore = compacted or all_valid
         even_cols = (vocab_size % block_size) == 0
-        sm_major = _cuda_major(device_idx)
+        sm_major = _cuda_major(device_idx) if device.type == "cuda" else 0
 
         for start_idx in range(0, work_rows, chunk_size):
             end_idx = min(start_idx + chunk_size, work_rows)

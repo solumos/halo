@@ -17,7 +17,12 @@ import torch.nn.functional as F
 from torch.autograd import Function
 
 from halo.kernels.grouped_mm import grouped_mm_grads
-from halo.kernels.lowp.dequant_triton import FUSED_DEQUANT_BLOCK, dequantize_bank_triton, supports_fused_dequant
+from halo.kernels.lowp.dequant_triton import (
+    FUSED_DEQUANT_BLOCK,
+    dequantize_bank_triton,
+    is_even_dequant_bank,
+    supports_fused_dequant,
+)
 from halo.kernels.lowp.quantization import FORMAT_BLOCK_SIZE, BlockScaledTensor, dequantize
 from halo.kernels.lowp.spec import QuantFormat
 from halo.log import warn_once
@@ -114,7 +119,7 @@ def warm_fused_dequant_kernels(banks: Iterable[FrozenExpertBank]) -> None:
     compiles it. A bank on the eager path launches nothing."""
     warmed = set()
     for bank in banks:
-        variant = (bank.quant_format, bank.in_features)
+        variant = (bank.quant_format, bank.in_features, is_even_dequant_bank(bank.out_features, bank.in_features))
         if variant not in warmed and supports_fused_dequant(bank.data, bank.in_features):
             warmed.add(variant)
             bank.dequantize_linear(0, 1)

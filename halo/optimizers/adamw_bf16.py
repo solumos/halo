@@ -17,6 +17,7 @@ import triton.language as tl
 from torch import Tensor
 from torch.distributed.tensor import DTensor
 
+from halo.kernels.triton_launch import launch_triton_kernel, try_launch_triton_cached
 from halo.optimizers.param_groups import decay_groups
 from halo.optimizers.step_skip import DeviceStepSkipMixin, write_unless_skipped
 from halo.optimizers.stochastic_rounding import (
@@ -482,6 +483,7 @@ class _StepPlan(NamedTuple):
     group_params: tuple[tuple[Tensor, ...], ...]
     param_scale_subsets: tuple[tuple[Tensor, ...], ...]
     slot_subsets: tuple[tuple[int, ...], ...]
+    no_grad_params: tuple[Tensor, ...]
     zero_numel_params: tuple[Tensor, ...]
     fused_params: list[Tensor]
     launches: tuple[_SteadyLaunch, ...]
@@ -765,6 +767,7 @@ def _build_step_plan(
     state: dict[Tensor, dict[str, Any]],
     param_scale_subsets: tuple[tuple[Tensor, ...], ...],
     slot_subsets: tuple[tuple[int, ...], ...],
+    no_grad_params: Sequence[Tensor],
     zero_numel_params: Sequence[Tensor],
     fused_params: list[Tensor],
     recorded_launches: Sequence[tuple[list[_FusedUpdate], list[int], list[int], int]],
@@ -891,6 +894,7 @@ def _build_step_plan(
         group_params=tuple(tuple(group["params"]) for group in param_groups),
         param_scale_subsets=param_scale_subsets,
         slot_subsets=slot_subsets,
+        no_grad_params=tuple(no_grad_params),
         zero_numel_params=tuple(zero_numel_params),
         fused_params=list(fused_params),
         launches=tuple(launches),
@@ -1017,6 +1021,12 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
         self._param_cache.clear()
         super().load_state_dict(state_dict)
 
+    def settle_step(self, skipped: bool) -> None:
+        if skipped:
+            self._step_plan = None
+            self._param_cache.clear()
+        super().settle_step(skipped)
+
     def defer_grad_scale(self, scale: Tensor) -> None:
         """Multiply every gradient by ``scale`` (a device fp32 scalar) once, inside the next :meth:`step`. Each is
         scaled exactly as ``grad.mul_(scale)`` would, product rounded to its dtype, so the step matches clip-then-step
@@ -1134,6 +1144,7 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
         pending: dict[tuple, list[_FusedUpdate]] = defaultdict(list)
         pending_meta: dict[tuple, tuple[list[int], list[int], int]] = {}
         fused_params: list[Tensor] = []
+        no_grad_params: list[Tensor] = []
         zero_numel_params: list[Tensor] = []
         can_build_plan = self._use_triton and _launch_fused is _DEFAULT_LAUNCH_FUSED
         recorded_launches: list[tuple[list[_FusedUpdate], list[int], list[int], int]] = []
@@ -1161,7 +1172,7 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                     can_build_plan = False
                 grad = p.grad
                 if grad is None:
-                    can_build_plan = False
+                    no_grad_params.append(p)
                     continue
 
                 scale_slot = param_slot_map.get(id(p), 0) if param_slot_map else 0
@@ -1341,6 +1352,7 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                 self.state,
                 param_scale_subsets,
                 slot_subsets,
+                no_grad_params,
                 zero_numel_params,
                 fused_params,
                 recorded_launches,
@@ -1413,6 +1425,11 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                 all_states.append(st)
             group_steps.append(0 if g_step is None else g_step + 1)
             group_states.append(g_sts)
+
+        for p in plan.no_grad_params:
+            if p.grad is not None:
+                self._step_plan = None
+                return False
 
         for p in plan.zero_numel_params:
             if p.grad is None or to_local(p).numel() != 0:
@@ -1575,37 +1592,87 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                 param_scale_values,
                 slot_scale_cache,
             )
+            scale_arg = eff_scale if eff_scale is not None else g0_local
+            skip_arg = skip if skip is not None else g0_local
+            dev_idx = launch.device.index if launch.device.type == "cuda" else -1
+            align_or = (
+                (
+                    p0_local.data_ptr()
+                    | g0_local.data_ptr()
+                    | ea0_local.data_ptr()
+                    | easq0_local.data_ptr()
+                    | index.data_ptr()
+                    | hparams.data_ptr()
+                    | scale_arg.data_ptr()
+                    | skip_arg.data_ptr()
+                )
+                & 15
+            ) | (n_upd >> 31)
+            k_grid = (launch.num_programs,)
+            k_args = (p0_local, g0_local, ea0_local, easq0_local, index, hparams, n_upd, scale_arg, skip_arg)
+            spec_items = tuple(launch.spec_kwargs.items())
             if launch.is_fp32:
-                _adam_fp32_kernel[(launch.num_programs,)](
-                    p0_local,
-                    g0_local,
-                    ea0_local,
-                    easq0_local,
-                    index,
-                    hparams,
-                    n_upd,
-                    eff_scale if eff_scale is not None else g0_local,
-                    skip if skip is not None else g0_local,
-                    HAS_GRAD_SCALE=eff_scale is not None,
-                    HAS_SKIP=skip is not None,
-                    HAS_WEIGHT_DECAY=has_wd,
-                    **launch.spec_kwargs,
+                k_key = (
+                    _adam_fp32_kernel,
+                    dev_idx,
+                    p0_local.dtype,
+                    g0_local.dtype,
+                    ea0_local.dtype,
+                    easq0_local.dtype,
+                    index.dtype,
+                    hparams.dtype,
+                    scale_arg.dtype,
+                    skip_arg.dtype,
+                    eff_scale is not None,
+                    skip is not None,
+                    has_wd,
+                    spec_items,
                 )
+                if not try_launch_triton_cached(_adam_fp32_kernel, k_grid, k_key, dev_idx, align_or, k_args):
+                    launch_triton_kernel(
+                        _adam_fp32_kernel,
+                        k_grid,
+                        k_key,
+                        dev_idx,
+                        align_or,
+                        k_args,
+                        {
+                            "HAS_GRAD_SCALE": eff_scale is not None,
+                            "HAS_SKIP": skip is not None,
+                            "HAS_WEIGHT_DECAY": has_wd,
+                            **launch.spec_kwargs,
+                        },
+                    )
             else:
-                _adam_bf16_sr_kernel[(launch.num_programs,)](
-                    p0_local,
-                    g0_local,
-                    ea0_local,
-                    easq0_local,
-                    index,
-                    hparams,
-                    n_upd,
-                    eff_scale if eff_scale is not None else g0_local,
-                    skip if skip is not None else g0_local,
-                    HAS_GRAD_SCALE=eff_scale is not None,
-                    HAS_SKIP=skip is not None,
-                    **launch.spec_kwargs,
+                k_key = (
+                    _adam_bf16_sr_kernel,
+                    dev_idx,
+                    p0_local.dtype,
+                    g0_local.dtype,
+                    ea0_local.dtype,
+                    easq0_local.dtype,
+                    index.dtype,
+                    hparams.dtype,
+                    scale_arg.dtype,
+                    skip_arg.dtype,
+                    eff_scale is not None,
+                    skip is not None,
+                    spec_items,
                 )
+                if not try_launch_triton_cached(_adam_bf16_sr_kernel, k_grid, k_key, dev_idx, align_or, k_args):
+                    launch_triton_kernel(
+                        _adam_bf16_sr_kernel,
+                        k_grid,
+                        k_key,
+                        dev_idx,
+                        align_or,
+                        k_args,
+                        {
+                            "HAS_GRAD_SCALE": eff_scale is not None,
+                            "HAS_SKIP": skip is not None,
+                            **launch.spec_kwargs,
+                        },
+                    )
         if plan.fused_params:
             torch.autograd.graph.increment_version(plan.fused_params)
         return True

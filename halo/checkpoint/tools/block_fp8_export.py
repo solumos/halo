@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import logging
 import os
+from collections import deque
+from concurrent.futures import Future, ThreadPoolExecutor
 
 import torch
 from transformers import AutoConfig
@@ -18,10 +20,25 @@ from halo.checkpoint.tools.offline_export import (
     reject_in_place_conversion,
 )
 from halo.checkpoint.writing import StreamingShardWriter
+from halo.hardware import available_cpu_count
 from halo.kernels.lowp.block_fp8 import block_fp8_quantization_config
 from halo.models.fp8_rollout import Fp8RolloutPlan
 
 logger = logging.getLogger(__name__)
+_MAX_CPU_EXPORT_WORKERS = 4
+
+
+def _expand_on_cpu(plan: Fp8RolloutPlan, key: str, tensor: torch.Tensor) -> list[tuple[str, torch.Tensor]]:
+    return list(plan.expand(key, tensor))
+
+
+def _record_and_write(
+    writer: StreamingShardWriter, kept_bf16: set[str], outputs: list[tuple[str, torch.Tensor]]
+) -> None:
+    for name, stored in outputs:
+        if stored.ndim == 2 and name.endswith(".weight") and stored.dtype != torch.float8_e4m3fn:
+            kept_bf16.add(name.removesuffix(".weight"))
+        writer.add(name, stored)
 
 
 def export_block_fp8_checkpoint(input_dir: str, output_dir: str, max_shard_size: str = DEFAULT_MAX_SHARD_SIZE) -> None:
@@ -44,11 +61,40 @@ def export_block_fp8_checkpoint(input_dir: str, output_dir: str, max_shard_size:
             ram_bytes=writer.max_resident_bytes,
         )
         os.makedirs(output_dir, exist_ok=True)
-        for key, tensor in iter_checkpoint_tensors(input_dir):
-            for name, stored in plan.expand(key, tensor.to(device)):
-                if stored.ndim == 2 and name.endswith(".weight") and stored.dtype != torch.float8_e4m3fn:
-                    kept_bf16.add(name.removesuffix(".weight"))
-                writer.add(name, stored.cpu())
+        local_world = max(1, int(os.environ.get("LOCAL_WORLD_SIZE") or "1"))
+        cpu_workers = (
+            min(_MAX_CPU_EXPORT_WORKERS, max(1, available_cpu_count() // local_world)) if device == "cpu" else 1
+        )
+        if cpu_workers > 1:
+            max_in_flight = cpu_workers * 2
+            pool = ThreadPoolExecutor(max_workers=cpu_workers)
+            pending: deque[Future[list[tuple[str, torch.Tensor]]] | list[tuple[str, torch.Tensor]]] = deque()
+            try:
+                for key, tensor in iter_checkpoint_tensors(input_dir):
+                    if plan.quantizes(key, tensor):
+                        pending.append(pool.submit(_expand_on_cpu, plan, key, tensor))
+                    else:
+                        pending.append([(key, tensor)])
+                    if len(pending) >= max_in_flight:
+                        item = pending.popleft()
+                        _record_and_write(writer, kept_bf16, item.result() if isinstance(item, Future) else item)
+                while pending:
+                    item = pending.popleft()
+                    _record_and_write(writer, kept_bf16, item.result() if isinstance(item, Future) else item)
+            except BaseException:
+                pool.shutdown(wait=True, cancel_futures=True)
+                raise
+            else:
+                pool.shutdown(wait=True)
+        else:
+            for key, tensor in iter_checkpoint_tensors(input_dir):
+                if not plan.quantizes(key, tensor):
+                    _record_and_write(writer, kept_bf16, [(key, tensor)])
+                    continue
+                for name, stored in plan.expand(key, tensor.to(device)):
+                    if stored.ndim == 2 and name.endswith(".weight") and stored.dtype != torch.float8_e4m3fn:
+                        kept_bf16.add(name.removesuffix(".weight"))
+                    writer.add(name, stored.cpu())
         writer.close_as_hf_checkpoint()
 
     copy_checkpoint_aux_files(input_dir, output_dir)

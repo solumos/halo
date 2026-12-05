@@ -46,11 +46,21 @@ torch.manual_seed(42)
 for use_softmax in (False, True):
     for has_bias in (False, True):
         for norm_topk_prob, eps in ((True, 0.0), (True, 1e-15), (True, 1e-20), (False, 0.0)):
-            for n_tok, n_exp, top_k, scale in ((0, 12, 4, 2.5), (7, 12, 4, 2.5), (5, 24, 6, 1.0)):
+            for n_tok, n_exp, top_k, scale in ((0, 12, 4, 2.5), (7, 12, 4, 2.5), (5, 16, 4, 1.0), (5, 24, 6, 1.0)):
                 logits = torch.randn((n_tok, n_exp), dtype=torch.float32, requires_grad=True)
                 logits_ref = logits.detach().clone().requires_grad_(True)
                 bias = torch.randn((n_exp,), dtype=torch.float32) * 0.25 if has_bias else None
 
+                with torch.no_grad():
+                    idx_ng, w_ng = fused_moe_routing(
+                        logits,
+                        bias=bias,
+                        top_k=top_k,
+                        use_softmax=use_softmax,
+                        norm_topk_prob=norm_topk_prob,
+                        norm_eps=eps,
+                        routed_scaling_factor=scale,
+                    )
                 idx_f, w_f = fused_moe_routing(
                     logits,
                     bias=bias,
@@ -61,6 +71,8 @@ for use_softmax in (False, True):
                     routed_scaling_factor=scale,
                 )
                 idx_r, w_r = eager_ref(logits_ref, bias, top_k, use_softmax, norm_topk_prob, eps, scale)
+                assert torch.equal(idx_ng, idx_r), f"no_grad idx mismatch: sm={use_softmax} bias={has_bias}"
+                torch.testing.assert_close(w_ng, w_r, rtol=1e-5, atol=1e-5)
                 assert torch.equal(idx_f, idx_r), f"idx mismatch: sm={use_softmax} bias={has_bias}"
                 torch.testing.assert_close(w_f, w_r, rtol=1e-5, atol=1e-5)
 
@@ -90,38 +102,51 @@ print("INTERP_MOE_ROUTING_PASS")
         self.assertIn("INTERP_MOE_ROUTING_PASS", proc.stdout)
 
     def test_offline_ptx_compile_sm90_sm100_sm103(self) -> None:
-        """Compile both forward and backward routing kernels offline across Hopper (sm_90) and Blackwell (sm_100/103)."""
+        """Compile forward and backward routing kernels offline across Hopper (sm_90) and Blackwell (sm_100/103)
+        and verify zero spills, zero bar.sync, zero shared memory, and 128-bit v4 vectorization."""
         for cc in (90, 100, 103):
             target = GPUTarget("cuda", cc, 32)
             for use_softmax in (False, True):
                 e_pad = 128
-                k_pad = 16
-                fwd_src = ASTSource(
-                    fn=_moe_routing_fwd_kernel,
-                    signature={
-                        "logits_ptr": "*fp32",
-                        "bias_ptr": "*fp32",
-                        "topk_idx_ptr": "*i64",
-                        "raw_scores_ptr": "*fp32",
-                        "topk_weights_ptr": "*fp32",
-                        "saved_scores_ptr": "*fp32",
-                        "n_tokens": "i32",
-                        "num_experts": "i32",
-                        "stride_r": "i32",
-                        "stride_s": "i32",
-                        "norm_eps": "fp32",
-                        "routed_scaling_factor": "fp32",
-                    },
-                    constexprs={
-                        "TOP_K": 4,
-                        "K_PAD": k_pad,
-                        "E_PAD": e_pad,
-                        "USE_SOFTMAX": use_softmax,
-                        "HAS_BIAS": not use_softmax,
-                        "NORM_TOPK_PROB": True,
-                    },
-                )
-                triton.compile(fwd_src, target=target, options={"num_warps": _routing_num_warps(e_pad)})
+                k_pad = 4
+                num_warps = _routing_num_warps(e_pad)
+                for save_for_bwd in (False, True):
+                    fwd_src = ASTSource(
+                        fn=_moe_routing_fwd_kernel,
+                        signature={
+                            "logits_ptr": "*fp32",
+                            "bias_ptr": "*fp32",
+                            "topk_idx_ptr": "*i64",
+                            "raw_scores_ptr": "*fp32",
+                            "topk_weights_ptr": "*fp32",
+                            "saved_scores_ptr": "*fp32",
+                            "num_experts": "i32",
+                            "norm_eps": "fp32",
+                            "routed_scaling_factor": "fp32",
+                        },
+                        constexprs={
+                            "TOP_K": 4,
+                            "K_PAD": k_pad,
+                            "E_PAD": e_pad,
+                            "EVEN_E": True,
+                            "USE_SOFTMAX": use_softmax,
+                            "HAS_BIAS": True,
+                            "NORM_TOPK_PROB": True,
+                            "SAVE_FOR_BWD": save_for_bwd,
+                            "SAVE_SCORES": save_for_bwd and use_softmax,
+                        },
+                        attrs={
+                            (0,): [["tt.divisibility", 16]],
+                            (1,): [["tt.divisibility", 16]],
+                            (5,): [["tt.divisibility", 16]],
+                        },
+                    )
+                    fwd_c = triton.compile(fwd_src, target=target, options={"num_warps": num_warps})
+                    fwd_ptx = fwd_c.asm["ptx"]
+                    self.assertNotIn(".local", fwd_ptx)
+                    self.assertNotIn("bar.sync", fwd_ptx)
+                    self.assertEqual(fwd_c.metadata.shared, 0)
+                    self.assertIn(".v4.", fwd_ptx)
 
                 bwd_src = ASTSource(
                     fn=_moe_routing_bwd_kernel,
@@ -131,22 +156,26 @@ print("INTERP_MOE_ROUTING_PASS")
                         "raw_scores_ptr": "*fp32",
                         "saved_scores_ptr": "*fp32",
                         "grad_logits_ptr": "*fp32",
-                        "n_tokens": "i32",
                         "num_experts": "i32",
-                        "stride_s": "i32",
-                        "stride_g": "i32",
                         "norm_eps": "fp32",
                         "routed_scaling_factor": "fp32",
                     },
                     constexprs={
                         "TOP_K": 4,
-                        "K_PAD": k_pad,
                         "E_PAD": e_pad,
+                        "EVEN_E": True,
                         "USE_SOFTMAX": use_softmax,
+                        "HAS_SAVED_SCORES": use_softmax,
                         "NORM_TOPK_PROB": True,
                     },
+                    attrs={(3,): [["tt.divisibility", 16]], (4,): [["tt.divisibility", 16]]},
                 )
-                triton.compile(bwd_src, target=target, options={"num_warps": _routing_num_warps(e_pad)})
+                bwd_c = triton.compile(bwd_src, target=target, options={"num_warps": num_warps})
+                bwd_ptx = bwd_c.asm["ptx"]
+                self.assertNotIn(".local", bwd_ptx)
+                self.assertNotIn("bar.sync", bwd_ptx)
+                self.assertEqual(bwd_c.metadata.shared, 0)
+                self.assertIn(".v4.", bwd_ptx)
 
     def test_group_limited_fallback_guards_and_mistral4_score_kind(self) -> None:
         self.assertEqual(EPGroupLimitedMoELayerBase._ROUTING_SCORE_KIND, "sigmoid")
