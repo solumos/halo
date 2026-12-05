@@ -9,8 +9,10 @@ import pytest
 import torch
 import transformers.models.gpt_oss.modeling_gpt_oss as gpt_oss_modeling
 from transformers import GptOssConfig, GptOssForCausalLM
+from transformers.integrations.flash_attention import flash_attention_forward
 
 from halo.models.attention.gpt_oss_sinks import SKIP_FLASH_SINKS_ATTR, SinksPolicy, apply_sinks_policy
+from halo.models.families import gpt_oss as gpt_oss_family
 from halo.models.families.gpt_oss import (
     UPSTREAM_LIGER_LOAD_BALANCING_LOSS_FUNC,
     UPSTREAM_LOAD_BALANCING_LOSS_FUNC,
@@ -172,6 +174,61 @@ def test_apply_gpt_oss_patches_is_idempotent_and_patches_both_modules():
     assert isinstance(out.aux_loss, torch.Tensor)
     assert torch.isfinite(out.aux_loss)
     out.loss.backward()
+
+
+def test_direct_flash_resolution_and_sliding_window_guards(monkeypatch):
+    """Direct BSHD FlashAttention engages under neutralized FA3/FA4 with ``attention_mask=None``, applies
+    ``window_size=(w-1, w-1)`` only when ``seq_length > sliding_window``, and falls back on masks or varlen."""
+
+    class _FakeCudaBF16(torch.Tensor):
+        @property
+        def is_cuda(self):
+            return True
+
+    model, config = _tiny_gpt_oss("flash_attention_3")
+    apply_sinks_policy(model, config, policy=SinksPolicy.NEUTRALIZED, attn_implementation="flash_attention_3")
+    attn = model.model.layers[0].self_attn
+    attn.sliding_window = 128
+
+    fake_flash = object()
+    monkeypatch.setattr(
+        gpt_oss_modeling.ALL_ATTENTION_FUNCTIONS,
+        "get_interface",
+        lambda impl, default=None: flash_attention_forward if impl == "flash_attention_3" else default,
+    )
+    monkeypatch.setattr(gpt_oss_family, "_direct_flash_backend", lambda impl: (fake_flash, True, True, True))
+    monkeypatch.setattr(gpt_oss_family, "flash_attention_deterministic", lambda: False)
+
+    q_cuda = torch.zeros((1, 4, 256, 8), dtype=torch.bfloat16).as_subclass(_FakeCudaBF16)
+    res_long = gpt_oss_family._resolve_direct_flash(attn, "flash_attention_3", None, 1, 256, q_cuda, {})
+    assert res_long is not None
+    fn, kw = res_long
+    assert fn is fake_flash
+    assert kw["causal"] is True
+    assert kw["window_size"] == (127, 127)
+    assert kw["dropout_p"] == 0.0
+
+    # seq_length <= sliding_window omits window_size (dispatches windowless kernel).
+    res_short = gpt_oss_family._resolve_direct_flash(attn, "flash_attention_3", None, 1, 64, q_cuda, {})
+    assert res_short is not None and "window_size" not in res_short[1]
+
+    # Non-None attention_mask, output_attentions=True, or multi-doc varlen falls back cleanly.
+    assert (
+        gpt_oss_family._resolve_direct_flash(attn, "flash_attention_3", torch.ones(1, 64), 1, 64, q_cuda, {}) is None
+    )
+    assert (
+        gpt_oss_family._resolve_direct_flash(
+            attn, "flash_attention_3", None, 1, 64, q_cuda, {"output_attentions": True}
+        )
+        is None
+    )
+    multi_doc = {
+        "cu_seq_lens_q": torch.tensor([0, 32, 64], dtype=torch.int32),
+        "cu_seq_lens_k": torch.tensor([0, 32, 64], dtype=torch.int32),
+        "max_length_q": 32,
+        "max_length_k": 32,
+    }
+    assert gpt_oss_family._resolve_direct_flash(attn, "flash_attention_3", None, 1, 64, q_cuda, multi_doc) is None
 
 
 if __name__ == "__main__":

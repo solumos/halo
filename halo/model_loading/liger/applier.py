@@ -14,6 +14,7 @@ from types import ModuleType
 from liger_kernel.transformers.auto_model import MODEL_TYPE_TO_APPLY_LIGER_FN
 
 from halo.model_loading.liger.cross_entropy import (
+    install_upstream_lce_pre_forward_hoist,
     patch_liger_fused_linear_cross_entropy,
     patch_loss_utils_cross_entropy,
 )
@@ -138,11 +139,15 @@ class LigerApplier:
             patched.append("CrossEntropy")
         if flags.get("fused_linear_cross_entropy"):
             patch_liger_fused_linear_cross_entropy()
+            if self.upstream is not None and spec.modeling_module:
+                install_upstream_lce_pre_forward_hoist(importlib.import_module(spec.modeling_module))
         if flags.get("rms_norm"):
             patch_liger_rms_norm()
 
         if model is not None:
             apply_fused_modules_to_model(model, spec, flags)
+            if self.upstream is not None and flags.get("fused_linear_cross_entropy"):
+                install_upstream_lce_pre_forward_hoist(model)
 
         if is_global_main_process():
             logger.info(f"Liger Kernel applied to {spec.model_types[0]}: {', '.join(patched) or 'nothing'}")

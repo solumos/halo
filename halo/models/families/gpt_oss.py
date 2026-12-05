@@ -10,9 +10,12 @@ import liger_kernel.transformers.model.gpt_oss as liger_gpt_oss_modeling
 import torch
 import torch.nn.functional as F
 import transformers.models.gpt_oss.modeling_gpt_oss as gpt_oss_modeling
+from transformers import modeling_flash_attention_utils as flash_utils
+from transformers.integrations.flash_attention import flash_attention_forward
 
 from halo.kernels.histogram import sync_free_bincount, sync_free_masked_bincount
 from halo.models.attention.gpt_oss_sinks import FLASH_SINK_ATTN_IMPLEMENTATIONS, SKIP_FLASH_SINKS_ATTR
+from halo.models.attention.selection import flash_attention_deterministic
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.upstream.upstream_guard import takes_legacy_cache_names, verify_upstream_parameters
 from halo.runtime.ranks import is_global_main_process
@@ -25,6 +28,112 @@ UPSTREAM_LOAD_BALANCING_LOSS_FUNC = gpt_oss_modeling.load_balancing_loss_func
 UPSTREAM_LIGER_LOAD_BALANCING_LOSS_FUNC = liger_gpt_oss_modeling.load_balancing_loss_func
 
 _LOAD_BALANCING_PARAMS = ("gate_logits", "num_experts", "top_k", "attention_mask")
+_DIRECT_FLASH_IMPLS = frozenset({"flash_attention_4", "flash_attention_3", "flash_attention_2"})
+_INERT_DIRECT_FLASH_KWARGS = frozenset(
+    {
+        "use_cache",
+        "cache_position",
+        "position_ids",
+        "output_attentions",
+        "output_hidden_states",
+        "output_router_logits",
+        "return_dict",
+    }
+)
+_SINGLE_DOC_VARLEN_KWARGS = frozenset({"cu_seq_lens_q", "cu_seq_lens_k", "max_length_q", "max_length_k"})
+_ALLOWED_DIRECT_FLASH_KWARGS = _INERT_DIRECT_FLASH_KWARGS | _SINGLE_DOC_VARLEN_KWARGS
+
+
+@functools.cache
+def _direct_flash_backend(impl: str):
+    """Cache the resolved FlashAttention callable and its supported keyword flags per implementation name."""
+    (flash_fn, *_), (process_fn, _) = flash_utils.lazy_import_flash_attention(impl)
+    supports = getattr(process_fn, "keywords", None)
+    supports = supports.get("supports_mapping") if isinstance(supports, dict) else None
+    if not isinstance(supports, dict):
+        return None
+    return (
+        flash_fn,
+        bool(supports.get("dropout_p")),
+        bool(supports.get("deterministic")),
+        bool(supports.get("window_size")),
+    )
+
+
+def _is_single_dense_varlen(kwargs: dict, batch_size: int, seq_length: int) -> bool:
+    """True when ``kwargs`` carries Halo's single-row ``[0, seq_length]`` varlen markers for an unpacked B=1 batch."""
+    cu_q = kwargs.get("cu_seq_lens_q")
+    cu_k = kwargs.get("cu_seq_lens_k")
+    max_q = kwargs.get("max_length_q")
+    max_k = kwargs.get("max_length_k")
+    return (
+        batch_size == 1
+        and isinstance(cu_q, torch.Tensor)
+        and isinstance(cu_k, torch.Tensor)
+        and cu_q.ndim == 1
+        and cu_q.numel() == 2
+        and cu_k.ndim == 1
+        and cu_k.numel() == 2
+        and isinstance(max_q, int)
+        and isinstance(max_k, int)
+        and max_q == seq_length
+        and max_k == seq_length
+    )
+
+
+def _resolve_direct_flash(
+    module,
+    attn_impl: str,
+    attention_mask: torch.Tensor | None,
+    batch_size: int,
+    seq_length: int,
+    query_states: torch.Tensor,
+    kwargs: dict,
+):
+    """Return ``(flash_fn, call_kwargs)`` to call dense BSHD FlashAttention directly when sinks are neutralized,
+    skipping transformers' per-layer wrapper chain and double V transposes, or ``None`` on any fallback condition."""
+    if (
+        attention_mask is not None
+        or not query_states.is_cuda
+        or query_states.dtype not in (torch.bfloat16, torch.float16)
+        or (module.training and module.attention_dropout != 0.0)
+        or attn_impl not in _DIRECT_FLASH_IMPLS
+    ):
+        return None
+    has_varlen_keys = False
+    if kwargs:
+        if kwargs.get("output_attentions"):
+            return None
+        for key in kwargs:
+            if key not in _ALLOWED_DIRECT_FLASH_KWARGS:
+                return None
+            if key in _SINGLE_DOC_VARLEN_KWARGS:
+                has_varlen_keys = True
+        if has_varlen_keys and not _is_single_dense_varlen(kwargs, batch_size, seq_length):
+            return None
+    if gpt_oss_modeling.ALL_ATTENTION_FUNCTIONS.get_interface(attn_impl, None) is not flash_attention_forward:
+        return None
+    position_ids = kwargs.get("position_ids")
+    if not has_varlen_keys and position_ids is not None and flash_utils._is_packed_sequence(position_ids, batch_size):
+        return None
+    backend = _direct_flash_backend(attn_impl)
+    if backend is None:
+        return None
+    flash_fn, supports_dropout, supports_deterministic, supports_window_size = backend
+    call_kwargs: dict = {
+        "causal": getattr(module, "is_causal", True) and seq_length > 1,
+        "softmax_scale": module.scaling,
+    }
+    sliding_window = module.sliding_window
+    if sliding_window is not None and seq_length > sliding_window:
+        if not supports_window_size:
+            return None
+        call_kwargs["window_size"] = (sliding_window - 1, sliding_window - 1)
+    if supports_dropout:
+        call_kwargs["dropout_p"] = 0.0
+    if supports_deterministic:
+        call_kwargs["deterministic"] = flash_attention_deterministic()
+    return flash_fn, call_kwargs
 
 
 def _batched_load_balancing_loss_func(
@@ -107,19 +216,34 @@ def patch_gpt_oss_attention_sinks_fast_path() -> None:
 
         query_states = self.q_proj(hidden_states).view(hidden_shape).transpose(1, 2)
         key_states = self.k_proj(hidden_states).view(hidden_shape).transpose(1, 2)
-        value_states = self.v_proj(hidden_states).view(hidden_shape).transpose(1, 2)
+        value_states = self.v_proj(hidden_states).view(hidden_shape)
 
         cos, sin = position_embeddings
         query_states, key_states = gpt_oss_modeling.apply_rotary_pos_emb(query_states, key_states, cos, sin)
 
+        attn_impl = self.config._attn_implementation
+        skip_sinks = getattr(self, SKIP_FLASH_SINKS_ATTR, False) and attn_impl in FLASH_SINK_ATTN_IMPLEMENTATIONS
+        if cache is None and skip_sinks and len(input_shape) == 2:
+            direct = _resolve_direct_flash(
+                self, attn_impl, attention_mask, input_shape[0], input_shape[1], query_states, kwargs
+            )
+            if direct is not None:
+                flash_fn, call_kwargs = direct
+                attn_output = flash_fn(
+                    query_states.transpose(1, 2), key_states.transpose(1, 2), value_states, **call_kwargs
+                )
+                if isinstance(attn_output, tuple):
+                    attn_output = attn_output[0]
+                attn_output = attn_output.reshape(*input_shape, -1).contiguous()
+                return self.o_proj(attn_output), None
+
+        value_states = value_states.transpose(1, 2)
         if cache is not None:
             key_states, value_states = cache.update(key_states, value_states, self.layer_idx, kwargs=kwargs)
 
-        attn_impl = self.config._attn_implementation
         attention_interface = gpt_oss_modeling.ALL_ATTENTION_FUNCTIONS.get_interface(
             attn_impl, gpt_oss_modeling.eager_attention_forward
         )
-        skip_sinks = getattr(self, SKIP_FLASH_SINKS_ATTR, False) and attn_impl in FLASH_SINK_ATTN_IMPLEMENTATIONS
         attn_output, attn_weights = attention_interface(
             self,
             query_states,
