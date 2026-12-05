@@ -36,9 +36,6 @@ _WRAPPER_HEAD_CLASS_NAMES = frozenset(class_name for _, class_name in WRAPPER_CA
 
 # The resolved fused activation-and-multiply, latched per module at construction.
 _GLU_MUL_ATTR = "_halo_glu_mul"
-# Weight-cat gate+up fusion only beats L2-cached separate gate/up projections once x exceeds L2 (T >= 8192);
-# zero-copy FSDP2 adjacent-weight aliasing under no_grad still fires at all token counts.
-_MIN_FUSED_GATE_UP_TOKENS = 8192
 
 # Liger's two spellings of the gated-MLP flag; a non-delegating spec offers the first, a delegating one
 # whichever upstream declares. The kernel follows the module's own activation, not the spelling.
@@ -281,21 +278,10 @@ def _can_fuse_gate_up_weights(module: nn.Module, x: torch.Tensor) -> bool:
 
 
 def _fused_glu_dispatch(self, x: torch.Tensor, glu) -> torch.Tensor:
-    if hasattr(glu, "packed"):
-        hidden = x.shape[-1]
-        if hidden > 0 and x.is_cuda:
-            n_tokens = x.numel() // hidden
-            if torch.is_grad_enabled():
-                if n_tokens >= _MIN_FUSED_GATE_UP_TOKENS and _can_fuse_gate_up_weights(self, x):
-                    w_gate_up = torch.cat((self.gate_proj.weight, self.up_proj.weight), dim=0)
-                    return self.down_proj(glu.packed(F.linear(x, w_gate_up)))
-            elif _can_fuse_gate_up_weights(self, x):
-                w_gate_up = _try_alias_cat_dim0_no_grad(self.gate_proj.weight, self.up_proj.weight)
-                if w_gate_up is not None:
-                    return self.down_proj(glu.packed(F.linear(x, w_gate_up)))
-                if n_tokens >= _MIN_FUSED_GATE_UP_TOKENS:
-                    w_gate_up = torch.cat((self.gate_proj.weight, self.up_proj.weight), dim=0)
-                    return self.down_proj(glu.packed(F.linear(x, w_gate_up)))
+    if not torch.is_grad_enabled() and hasattr(glu, "packed") and _can_fuse_gate_up_weights(self, x):
+        w_gate_up = _try_alias_cat_dim0_no_grad(self.gate_proj.weight, self.up_proj.weight)
+        if w_gate_up is not None:
+            return self.down_proj(glu.packed(F.linear(x, w_gate_up)))
     return self.down_proj(glu(self.gate_proj(x), self.up_proj(x)))
 
 
