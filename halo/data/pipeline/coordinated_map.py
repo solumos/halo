@@ -828,7 +828,7 @@ def coordinated_pack(
         )
         if _maps_in_workers(operation_kwargs.get("num_proc")):
             if strategy in ("bfd", "bfd_split") and _pack_batches is _DEFAULT_PACK_BATCHES:
-                warm_native_bpe_encoder()
+                warm_native_chat_pack()
             pack = _PickledOnceCallable(pack, None, cache_file_name)
         return batch_starts.with_format("arrow").map(
             pack, batched=True, batch_size=1, remove_columns=["batch_start"], desc=operation_name, **operation_kwargs
