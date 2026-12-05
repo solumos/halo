@@ -353,7 +353,6 @@ def _build_forward(original):
             interleave=interleave,
             in_place_q=in_place_q,
             zero_copy_v=zero_copy_v,
-            in_place_dq=direct_flash is not None,
         )
         if direct_flash is not None:
             flash_fn, call_kwargs = direct_flash

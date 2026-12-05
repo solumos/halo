@@ -189,7 +189,6 @@ for heads, d_nope, d_rope, d_v in ((10, 16, 16, 24), (8, 16, 32, 16), (16, 16, 3
                 interleave=interleave,
                 in_place_q=True,
                 zero_copy_v=True,
-                in_place_dq=True,
             )
             if v_ip_out.is_contiguous():
                 findings.append(f"zero_copy_v unexpectedly copied V heads={{heads}}")

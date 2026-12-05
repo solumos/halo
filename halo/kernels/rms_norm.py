@@ -20,8 +20,8 @@ _NARROW_512_BLOCK_M = 8
 _NARROW_MIN_ROWS = 4096
 # Below ~48 MiB on same-dtype offset-0 inputs, C++ F.rms_norm has lower dispatch overhead than Triton.
 _MIN_SAME_DTYPE_TRITON_BYTES = 48 * 1024 * 1024
-# Fused residual-add + RMSNorm saves a full residual R+W pass and 5+ launches, winning at smaller sizes than standalone.
-_MIN_SAME_DTYPE_RES_NORM_BYTES = 16 * 1024 * 1024
+# Fused residual-add + RMSNorm saves a full residual R+W pass and 5+ launches, winning from T >= 1024 (8 MiB @ H=4096).
+_MIN_SAME_DTYPE_RES_NORM_BYTES = 8 * 1024 * 1024
 _TRITON_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 
 
