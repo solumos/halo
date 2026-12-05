@@ -14,6 +14,7 @@ from torch.autograd.function import once_differentiable
 from triton.language.extra.libdevice import tanh as _exact_tanh
 
 from halo.kernels.fused_glu import GluCombine, fused_glu_enabled
+from halo.kernels.triton_launch import launch_triton_kernel
 
 _SUPPORTED_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 _SIGMOID_BLOCK = 2048
@@ -226,17 +227,42 @@ def _sigmoid_gate_mul_bwd_kernel(
         )
 
 
-class _FusedSoftcappedSwiGLU(torch.autograd.Function):
-    @staticmethod
-    def forward(ctx, gate: torch.Tensor, up: torch.Tensor, gate_softcap: float, up_softcap: float) -> torch.Tensor:
-        orig_shape = gate.shape
-        g2d, stride_g = _flatten_row_strided(gate)
-        u2d, stride_u = _flatten_row_strided(up)
-        n_rows, cols = g2d.shape
-        out = torch.empty((n_rows, cols), dtype=gate.dtype, device=gate.device)
-        if n_rows > 0 and cols > 0:
-            grid, block_m, tile_r, rows, even_w = _glu_launch(n_rows, cols)
-            _softcapped_swiglu_fwd_kernel[grid](
+def _launch_softcapped_swiglu_fwd(
+    g2d: torch.Tensor,
+    u2d: torch.Tensor,
+    stride_g: int,
+    stride_u: int,
+    gate_softcap: float,
+    up_softcap: float,
+) -> torch.Tensor:
+    n_rows, cols = g2d.shape
+    out = torch.empty((n_rows, cols), dtype=g2d.dtype, device=g2d.device)
+    if n_rows > 0 and cols > 0:
+        grid, block_m, tile_r, rows, even_w = _glu_launch(n_rows, cols)
+        out_stride = out.stride(0)
+        dev_idx = g2d.device.index if g2d.device.type == "cuda" else -1
+        use_fast_tanh = g2d.dtype != torch.float32
+        align_or = (
+            (g2d.data_ptr() | u2d.data_ptr() | out.data_ptr() | cols | stride_g | stride_u | out_stride) & 15
+        ) | ((n_rows | cols | stride_g | stride_u | out_stride) >> 31)
+        launch_triton_kernel(
+            _softcapped_swiglu_fwd_kernel,
+            grid,
+            (
+                _softcapped_swiglu_fwd_kernel,
+                dev_idx,
+                g2d.dtype,
+                u2d.dtype,
+                out.dtype,
+                block_m,
+                tile_r,
+                rows,
+                even_w,
+                use_fast_tanh,
+            ),
+            dev_idx,
+            align_or,
+            (
                 g2d,
                 u2d,
                 out,
@@ -244,18 +270,133 @@ class _FusedSoftcappedSwiGLU(torch.autograd.Function):
                 cols,
                 stride_g,
                 stride_u,
-                out.stride(0),
+                out_stride,
                 gate_softcap,
                 up_softcap,
                 1.0 / gate_softcap,
                 1.0 / up_softcap,
-                BLOCK_M=block_m,
-                TILE_R=tile_r,
-                ROWS=rows,
-                EVEN_W=even_w,
-                USE_FAST_TANH=gate.dtype != torch.float32,
-                num_warps=4,
+            ),
+            {
+                "BLOCK_M": block_m,
+                "TILE_R": tile_r,
+                "ROWS": rows,
+                "EVEN_W": even_w,
+                "USE_FAST_TANH": use_fast_tanh,
+                "num_warps": 4,
+            },
+        )
+    return out
+
+
+def _launch_softcapped_swiglu_bwd(
+    g2d: torch.Tensor,
+    u2d: torch.Tensor,
+    dy2d: torch.Tensor,
+    dg_arg: torch.Tensor,
+    du_arg: torch.Tensor,
+    stride_g: int,
+    stride_u: int,
+    stride_dy: int,
+    stride_dg: int,
+    stride_du: int,
+    gate_softcap: float,
+    up_softcap: float,
+    *,
+    write_g: bool,
+    write_u: bool,
+) -> None:
+    n_rows, cols = g2d.shape
+    if n_rows > 0 and cols > 0:
+        grid, block_m, tile_r, rows, even_w = _glu_launch(n_rows, cols)
+        dev_idx = g2d.device.index if g2d.device.type == "cuda" else -1
+        use_fast_tanh = g2d.dtype != torch.float32
+        align_or = (
+            (
+                g2d.data_ptr()
+                | u2d.data_ptr()
+                | dy2d.data_ptr()
+                | dg_arg.data_ptr()
+                | du_arg.data_ptr()
+                | cols
+                | stride_g
+                | stride_u
+                | stride_dy
+                | stride_dg
+                | stride_du
             )
+            & 15
+        ) | ((n_rows | cols | stride_g | stride_u | stride_dy | stride_dg | stride_du) >> 31)
+        launch_triton_kernel(
+            _softcapped_swiglu_bwd_kernel,
+            grid,
+            (
+                _softcapped_swiglu_bwd_kernel,
+                dev_idx,
+                g2d.dtype,
+                u2d.dtype,
+                dy2d.dtype,
+                dg_arg.dtype,
+                du_arg.dtype,
+                write_g,
+                write_u,
+                block_m,
+                tile_r,
+                rows,
+                even_w,
+                use_fast_tanh,
+            ),
+            dev_idx,
+            align_or,
+            (
+                g2d,
+                u2d,
+                dy2d,
+                dg_arg,
+                du_arg,
+                n_rows,
+                cols,
+                stride_g,
+                stride_u,
+                stride_dy,
+                stride_dg,
+                stride_du,
+                gate_softcap,
+                up_softcap,
+                1.0 / gate_softcap,
+                1.0 / up_softcap,
+            ),
+            {
+                "WRITE_G": write_g,
+                "WRITE_U": write_u,
+                "BLOCK_M": block_m,
+                "TILE_R": tile_r,
+                "ROWS": rows,
+                "EVEN_W": even_w,
+                "USE_FAST_TANH": use_fast_tanh,
+                "num_warps": 4,
+            },
+        )
+
+
+def _launch_sigmoid_gate_mul_fwd(
+    attn_output: torch.Tensor, gate_logits: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    a = attn_output.contiguous()
+    g = gate_logits.contiguous()
+    out = torch.empty_like(a)
+    n_elem = a.numel()
+    if n_elem > 0:
+        _sigmoid_gate_mul_fwd_kernel[(triton.cdiv(n_elem, _SIGMOID_BLOCK),)](a, g, out, n_elem, BLOCK=_SIGMOID_BLOCK)
+    return out, a, g
+
+
+class _FusedSoftcappedSwiGLU(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, gate: torch.Tensor, up: torch.Tensor, gate_softcap: float, up_softcap: float) -> torch.Tensor:
+        orig_shape = gate.shape
+        g2d, stride_g = _flatten_row_strided(gate)
+        u2d, stride_u = _flatten_row_strided(up)
+        out = _launch_softcapped_swiglu_fwd(g2d, u2d, stride_g, stride_u, gate_softcap, up_softcap)
         ctx.save_for_backward(g2d, u2d)
         ctx.orig_shape = orig_shape
         ctx.gate_softcap = gate_softcap
@@ -273,34 +414,22 @@ class _FusedSoftcappedSwiGLU(torch.autograd.Function):
         dy2d, stride_dy = _flatten_row_strided(grad_output)
         dg = torch.empty((n_rows, cols), dtype=g2d.dtype, device=g2d.device) if need_g else None
         du = torch.empty((n_rows, cols), dtype=u2d.dtype, device=u2d.device) if need_u else None
-        if n_rows > 0 and cols > 0:
-            grid, block_m, tile_r, rows, even_w = _glu_launch(n_rows, cols)
-            _softcapped_swiglu_bwd_kernel[grid](
-                g2d,
-                u2d,
-                dy2d,
-                dg if dg is not None else dy2d,
-                du if du is not None else dy2d,
-                n_rows,
-                cols,
-                g2d.stride(0),
-                u2d.stride(0),
-                stride_dy,
-                dg.stride(0) if dg is not None else stride_dy,
-                du.stride(0) if du is not None else stride_dy,
-                ctx.gate_softcap,
-                ctx.up_softcap,
-                1.0 / ctx.gate_softcap,
-                1.0 / ctx.up_softcap,
-                WRITE_G=need_g,
-                WRITE_U=need_u,
-                BLOCK_M=block_m,
-                TILE_R=tile_r,
-                ROWS=rows,
-                EVEN_W=even_w,
-                USE_FAST_TANH=g2d.dtype != torch.float32,
-                num_warps=4,
-            )
+        _launch_softcapped_swiglu_bwd(
+            g2d,
+            u2d,
+            dy2d,
+            dg if dg is not None else dy2d,
+            du if du is not None else dy2d,
+            g2d.stride(0),
+            u2d.stride(0),
+            stride_dy,
+            dg.stride(0) if dg is not None else stride_dy,
+            du.stride(0) if du is not None else stride_dy,
+            ctx.gate_softcap,
+            ctx.up_softcap,
+            write_g=need_g,
+            write_u=need_u,
+        )
         return (
             None if dg is None else dg.view(ctx.orig_shape),
             None if du is None else du.view(ctx.orig_shape),
@@ -318,31 +447,8 @@ class _FusedPackedSoftcappedSwiGLU(torch.autograd.Function):
         orig_shape = gate_up.shape
         cols = orig_shape[-1] // 2
         gu2d, stride_gu = _flatten_row_strided(gate_up)
-        n_rows = gu2d.shape[0]
         g2d, u2d = gu2d[:, :cols], gu2d[:, cols:]
-        out = torch.empty((n_rows, cols), dtype=gate_up.dtype, device=gate_up.device)
-        if n_rows > 0 and cols > 0:
-            grid, block_m, tile_r, rows, even_w = _glu_launch(n_rows, cols)
-            _softcapped_swiglu_fwd_kernel[grid](
-                g2d,
-                u2d,
-                out,
-                n_rows,
-                cols,
-                stride_gu,
-                stride_gu,
-                out.stride(0),
-                gate_softcap,
-                up_softcap,
-                1.0 / gate_softcap,
-                1.0 / up_softcap,
-                BLOCK_M=block_m,
-                TILE_R=tile_r,
-                ROWS=rows,
-                EVEN_W=even_w,
-                USE_FAST_TANH=gate_up.dtype != torch.float32,
-                num_warps=4,
-            )
+        out = _launch_softcapped_swiglu_fwd(g2d, u2d, stride_gu, stride_gu, gate_softcap, up_softcap)
         ctx.save_for_backward(gu2d)
         ctx.orig_shape = orig_shape
         ctx.gate_softcap = gate_softcap
@@ -360,48 +466,29 @@ class _FusedPackedSoftcappedSwiGLU(torch.autograd.Function):
         g2d, u2d = gu2d[:, :cols], gu2d[:, cols:]
         dy2d, stride_dy = _flatten_row_strided(grad_output)
         dgu = torch.empty((n_rows, two_cols), dtype=gu2d.dtype, device=gu2d.device)
-        if n_rows > 0 and cols > 0:
-            grid, block_m, tile_r, rows, even_w = _glu_launch(n_rows, cols)
-            _softcapped_swiglu_bwd_kernel[grid](
-                g2d,
-                u2d,
-                dy2d,
-                dgu[:, :cols],
-                dgu[:, cols:],
-                n_rows,
-                cols,
-                gu2d.stride(0),
-                gu2d.stride(0),
-                stride_dy,
-                dgu.stride(0),
-                dgu.stride(0),
-                ctx.gate_softcap,
-                ctx.up_softcap,
-                1.0 / ctx.gate_softcap,
-                1.0 / ctx.up_softcap,
-                WRITE_G=True,
-                WRITE_U=True,
-                BLOCK_M=block_m,
-                TILE_R=tile_r,
-                ROWS=rows,
-                EVEN_W=even_w,
-                USE_FAST_TANH=gu2d.dtype != torch.float32,
-                num_warps=4,
-            )
+        _launch_softcapped_swiglu_bwd(
+            g2d,
+            u2d,
+            dy2d,
+            dgu[:, :cols],
+            dgu[:, cols:],
+            gu2d.stride(0),
+            gu2d.stride(0),
+            stride_dy,
+            dgu.stride(0),
+            dgu.stride(0),
+            ctx.gate_softcap,
+            ctx.up_softcap,
+            write_g=True,
+            write_u=True,
+        )
         return dgu.view(ctx.orig_shape), None, None
 
 
 class _FusedSigmoidGateMul(torch.autograd.Function):
     @staticmethod
     def forward(ctx, attn_output: torch.Tensor, gate_logits: torch.Tensor) -> torch.Tensor:
-        a = attn_output.contiguous()
-        g = gate_logits.contiguous()
-        out = torch.empty_like(a)
-        n_elem = a.numel()
-        if n_elem > 0:
-            _sigmoid_gate_mul_fwd_kernel[(triton.cdiv(n_elem, _SIGMOID_BLOCK),)](
-                a, g, out, n_elem, BLOCK=_SIGMOID_BLOCK
-            )
+        out, a, g = _launch_sigmoid_gate_mul_fwd(attn_output, gate_logits)
         ctx.save_for_backward(a, g)
         return out
 
@@ -450,12 +537,26 @@ def fused_softcapped_swiglu(
 ) -> torch.Tensor:
     """``(gate_softcap * tanh(gate / gate_softcap)) * sigmoid(gate) * (up_softcap * tanh(up / up_softcap))`` in fp32,
     returned in ``gate.dtype``."""
-    return _FusedSoftcappedSwiGLU.apply(gate, up, float(gate_softcap), float(up_softcap))
+    gs, us = float(gate_softcap), float(up_softcap)
+    if not torch.is_grad_enabled() or not (gate.requires_grad or up.requires_grad):
+        orig_shape = gate.shape
+        g2d, stride_g = _flatten_row_strided(gate)
+        u2d, stride_u = _flatten_row_strided(up)
+        return _launch_softcapped_swiglu_fwd(g2d, u2d, stride_g, stride_u, gs, us).view(orig_shape)
+    return _FusedSoftcappedSwiGLU.apply(gate, up, gs, us)
 
 
 def fused_packed_softcapped_swiglu(gate_up: torch.Tensor, gate_softcap: float, up_softcap: float) -> torch.Tensor:
     """Packed ``[*, 2*M]`` softcapped SwiGLU with single-buffer backward gradient output."""
-    return _FusedPackedSoftcappedSwiGLU.apply(gate_up, float(gate_softcap), float(up_softcap))
+    gs, us = float(gate_softcap), float(up_softcap)
+    if not torch.is_grad_enabled() or not gate_up.requires_grad:
+        orig_shape = gate_up.shape
+        cols = orig_shape[-1] // 2
+        gu2d, stride_gu = _flatten_row_strided(gate_up)
+        return _launch_softcapped_swiglu_fwd(gu2d[:, :cols], gu2d[:, cols:], stride_gu, stride_gu, gs, us).view(
+            *orig_shape[:-1], cols
+        )
+    return _FusedPackedSoftcappedSwiGLU.apply(gate_up, gs, us)
 
 
 def softcapped_swiglu_eager(
@@ -524,6 +625,8 @@ def supports_fused_sigmoid_gate_mul(attn_output: torch.Tensor, gate_logits: torc
 
 def fused_sigmoid_gate_mul(attn_output: torch.Tensor, gate_logits: torch.Tensor) -> torch.Tensor:
     """``(attn_output.float() * sigmoid(gate_logits.float())).to(attn_output.dtype)`` in one fused pass."""
+    if not torch.is_grad_enabled() or not (attn_output.requires_grad or gate_logits.requires_grad):
+        return _launch_sigmoid_gate_mul_fwd(attn_output, gate_logits)[0]
     return _FusedSigmoidGateMul.apply(attn_output, gate_logits)
 
 

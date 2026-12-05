@@ -11,6 +11,8 @@ import triton.language as tl
 from torch.autograd.function import once_differentiable
 from triton.language.extra.libdevice import tanh
 
+from halo.kernels.triton_launch import launch_triton_kernel
+
 # Maximum block count supported by the single-CTA direct-pointer kernels (Inkling-2-Small has 8 blocks).
 _MAX_DIRECT_BLOCKS = 8
 # Hidden width up to which fused residual kernels keep the full row in registers (one or split tile, no loop).
@@ -93,6 +95,269 @@ def _q_pad(num_queries: int) -> int:
 
 def _pad_block_ptrs(blocks: list[torch.Tensor], dummy: torch.Tensor) -> tuple[torch.Tensor, ...]:
     return tuple(blocks[i] if i < len(blocks) else dummy for i in range(_MAX_DIRECT_BLOCKS))
+
+
+def _launch_residual_fused_fwd(
+    b_ptrs: tuple[torch.Tensor, ...],
+    partial_2d: torch.Tensor,
+    queries_2d: torch.Tensor,
+    norm_w_2d: torch.Tensor,
+    rstd: torch.Tensor,
+    logits: torch.Tensor,
+    weights: torch.Tensor,
+    out_rstd: torch.Tensor,
+    out: torch.Tensor,
+    num_rows: int,
+    num_blocks: int,
+    block_row_stride: int,
+    hidden: int,
+    eps: float,
+    norm_eps: float,
+    scale: float,
+    *,
+    fuse_rms_norm: bool,
+    single_tile: bool,
+    save_stats: bool,
+    num_q: int,
+    q_pad: int,
+    block_h: int,
+    split_tile: bool,
+    block_h1: int,
+    num_warps: int,
+) -> None:
+    dev_idx = partial_2d.device.index if partial_2d.is_cuda else -1
+    ptr_align_or = (
+        partial_2d.data_ptr()
+        | queries_2d.data_ptr()
+        | norm_w_2d.data_ptr()
+        | rstd.data_ptr()
+        | logits.data_ptr()
+        | weights.data_ptr()
+        | out_rstd.data_ptr()
+        | out.data_ptr()
+        | b_ptrs[0].data_ptr()
+        | b_ptrs[1].data_ptr()
+        | b_ptrs[2].data_ptr()
+        | b_ptrs[3].data_ptr()
+        | b_ptrs[4].data_ptr()
+        | b_ptrs[5].data_ptr()
+        | b_ptrs[6].data_ptr()
+        | b_ptrs[7].data_ptr()
+        | hidden
+    ) & 15
+    if (num_rows | num_blocks | block_row_stride | hidden) >> 31:
+        ptr_align_or |= 1
+    b0_dtype = b_ptrs[0].dtype
+    if any(b.dtype != b0_dtype for b in b_ptrs[1:]):
+        ptr_align_or |= 1
+    cache_key = (
+        _residual_fused_fwd_kernel,
+        dev_idx,
+        b0_dtype,
+        partial_2d.dtype,
+        queries_2d.dtype,
+        norm_w_2d.dtype,
+        rstd.dtype,
+        logits.dtype,
+        weights.dtype,
+        out_rstd.dtype,
+        out.dtype,
+        hidden,
+        fuse_rms_norm,
+        single_tile,
+        save_stats,
+        num_q,
+        q_pad,
+        block_h,
+        split_tile,
+        block_h1,
+        num_warps,
+    )
+    launch_triton_kernel(
+        _residual_fused_fwd_kernel,
+        (num_rows,),
+        cache_key,
+        dev_idx,
+        ptr_align_or,
+        (
+            *b_ptrs,
+            partial_2d,
+            queries_2d,
+            norm_w_2d,
+            rstd,
+            logits,
+            weights,
+            out_rstd,
+            out,
+            num_rows,
+            num_blocks,
+            block_row_stride,
+            hidden,
+            eps,
+            norm_eps,
+            scale,
+        ),
+        {
+            "FUSE_RMS_NORM": fuse_rms_norm,
+            "SINGLE_TILE": single_tile,
+            "SAVE_STATS": save_stats,
+            "NUM_Q": num_q,
+            "Q_PAD": q_pad,
+            "BLOCK_H": block_h,
+            "SPLIT_TILE": split_tile,
+            "BLOCK_H1": block_h1,
+            "num_warps": num_warps,
+        },
+    )
+
+
+def _launch_residual_fused_bwd(
+    b_ptrs: tuple[torch.Tensor, ...],
+    partial_2d: torch.Tensor,
+    queries_2d: torch.Tensor,
+    norm_w_2d: torch.Tensor,
+    grad_2d: torch.Tensor,
+    rstd: torch.Tensor,
+    logits: torch.Tensor,
+    weights: torch.Tensor,
+    out_rstd: torch.Tensor,
+    da: torch.Tensor,
+    dnw_partial: torch.Tensor,
+    dx_ptrs: tuple[torch.Tensor, ...],
+    dx_partial_arg: torch.Tensor,
+    skip_dxp_2d: torch.Tensor,
+    num_rows: int,
+    num_blocks: int,
+    block_row_stride: int,
+    write_mask: int,
+    hidden: int,
+    scale: float,
+    *,
+    fuse_rms_norm: bool,
+    single_tile: bool,
+    has_skip_dxp: bool,
+    accum_dx_blocks: bool,
+    save_da: bool,
+    save_dnw: bool,
+    num_q: int,
+    q_pad: int,
+    block_h: int,
+    split_tile: bool,
+    block_h1: int,
+    num_warps: int,
+) -> None:
+    dev_idx = partial_2d.device.index if partial_2d.is_cuda else -1
+    ptr_align_or = (
+        partial_2d.data_ptr()
+        | queries_2d.data_ptr()
+        | norm_w_2d.data_ptr()
+        | grad_2d.data_ptr()
+        | rstd.data_ptr()
+        | logits.data_ptr()
+        | weights.data_ptr()
+        | out_rstd.data_ptr()
+        | da.data_ptr()
+        | dnw_partial.data_ptr()
+        | dx_partial_arg.data_ptr()
+        | skip_dxp_2d.data_ptr()
+        | b_ptrs[0].data_ptr()
+        | b_ptrs[1].data_ptr()
+        | b_ptrs[2].data_ptr()
+        | b_ptrs[3].data_ptr()
+        | b_ptrs[4].data_ptr()
+        | b_ptrs[5].data_ptr()
+        | b_ptrs[6].data_ptr()
+        | b_ptrs[7].data_ptr()
+        | dx_ptrs[0].data_ptr()
+        | dx_ptrs[1].data_ptr()
+        | dx_ptrs[2].data_ptr()
+        | dx_ptrs[3].data_ptr()
+        | dx_ptrs[4].data_ptr()
+        | dx_ptrs[5].data_ptr()
+        | dx_ptrs[6].data_ptr()
+        | dx_ptrs[7].data_ptr()
+        | hidden
+    ) & 15
+    if (num_rows | num_blocks | block_row_stride | write_mask | hidden) >> 31:
+        ptr_align_or |= 1
+    b0_dtype = b_ptrs[0].dtype
+    dx0_dtype = dx_ptrs[0].dtype
+    if any(b.dtype != b0_dtype for b in b_ptrs[1:]) or any(dx.dtype != dx0_dtype for dx in dx_ptrs[1:]):
+        ptr_align_or |= 1
+    cache_key = (
+        _residual_fused_bwd_kernel,
+        dev_idx,
+        b0_dtype,
+        partial_2d.dtype,
+        queries_2d.dtype,
+        norm_w_2d.dtype,
+        grad_2d.dtype,
+        rstd.dtype,
+        logits.dtype,
+        weights.dtype,
+        out_rstd.dtype,
+        da.dtype,
+        dnw_partial.dtype,
+        dx0_dtype,
+        dx_partial_arg.dtype,
+        skip_dxp_2d.dtype,
+        hidden,
+        fuse_rms_norm,
+        single_tile,
+        has_skip_dxp,
+        accum_dx_blocks,
+        save_da,
+        save_dnw,
+        num_q,
+        q_pad,
+        block_h,
+        split_tile,
+        block_h1,
+        num_warps,
+    )
+    launch_triton_kernel(
+        _residual_fused_bwd_kernel,
+        (num_rows,),
+        cache_key,
+        dev_idx,
+        ptr_align_or,
+        (
+            *b_ptrs,
+            partial_2d,
+            queries_2d,
+            norm_w_2d,
+            grad_2d,
+            rstd,
+            logits,
+            weights,
+            out_rstd,
+            da,
+            dnw_partial,
+            *dx_ptrs,
+            dx_partial_arg,
+            skip_dxp_2d,
+            num_rows,
+            num_blocks,
+            block_row_stride,
+            write_mask,
+            hidden,
+            scale,
+        ),
+        {
+            "FUSE_RMS_NORM": fuse_rms_norm,
+            "SINGLE_TILE": single_tile,
+            "HAS_SKIP_DXP": has_skip_dxp,
+            "ACCUM_DX_BLOCKS": accum_dx_blocks,
+            "SAVE_DA": save_da,
+            "SAVE_DNW": save_dnw,
+            "NUM_Q": num_q,
+            "Q_PAD": q_pad,
+            "BLOCK_H": block_h,
+            "SPLIT_TILE": split_tile,
+            "BLOCK_H1": block_h1,
+            "num_warps": num_warps,
+        },
+    )
 
 
 @triton.jit
@@ -3366,8 +3631,8 @@ class _BlockAttentionResidualFunction(torch.autograd.Function):
             dummy = _get_dummy_tensor(partial_2d.device, block_2d.dtype)
             b_ptrs = _pad_block_ptrs([block_2d[:, m, :] for m in range(num_blocks)], dummy)
             single_tile, split_tile, block_h, block_h1, num_warps = _residual_fused_launch(hidden, num_q, False)
-            _residual_fused_fwd_kernel[(num_rows,)](
-                *b_ptrs,
+            _launch_residual_fused_fwd(
+                b_ptrs,
                 partial_2d,
                 queries_2d,
                 queries_2d,
@@ -3383,14 +3648,14 @@ class _BlockAttentionResidualFunction(torch.autograd.Function):
                 eps,
                 0.0,
                 scale,
-                FUSE_RMS_NORM=False,
-                SINGLE_TILE=single_tile,
-                SAVE_STATS=save_stats,
-                NUM_Q=num_q,
-                Q_PAD=q_pad,
-                BLOCK_H=block_h,
-                SPLIT_TILE=split_tile,
-                BLOCK_H1=block_h1,
+                fuse_rms_norm=False,
+                single_tile=single_tile,
+                save_stats=save_stats,
+                num_q=num_q,
+                q_pad=q_pad,
+                block_h=block_h,
+                split_tile=split_tile,
+                block_h1=block_h1,
                 num_warps=num_warps,
             )
         else:
@@ -3474,8 +3739,8 @@ class _BlockAttentionResidualFunction(torch.autograd.Function):
             single_tile, split_tile, block_h, block_h1, num_warps = _residual_fused_launch(
                 hidden, num_q, False, backward=True
             )
-            _residual_fused_bwd_kernel[(num_rows,)](
-                *b_ptrs,
+            _launch_residual_fused_bwd(
+                b_ptrs,
                 partial_2d,
                 queries_2d,
                 queries_2d,
@@ -3486,7 +3751,7 @@ class _BlockAttentionResidualFunction(torch.autograd.Function):
                 rstd,
                 da,
                 rstd,
-                *dx_ptrs,
+                dx_ptrs,
                 dx_partial if dx_partial is not None else partial_2d,
                 partial_2d,
                 num_rows,
@@ -3495,17 +3760,17 @@ class _BlockAttentionResidualFunction(torch.autograd.Function):
                 write_mask,
                 hidden,
                 scale,
-                FUSE_RMS_NORM=False,
-                SINGLE_TILE=single_tile,
-                HAS_SKIP_DXP=False,
-                ACCUM_DX_BLOCKS=False,
-                SAVE_DA=need_queries,
-                SAVE_DNW=False,
-                NUM_Q=num_q,
-                Q_PAD=q_pad,
-                BLOCK_H=block_h,
-                SPLIT_TILE=split_tile,
-                BLOCK_H1=block_h1,
+                fuse_rms_norm=False,
+                single_tile=single_tile,
+                has_skip_dxp=False,
+                accum_dx_blocks=False,
+                save_da=need_queries,
+                save_dnw=False,
+                num_q=num_q,
+                q_pad=q_pad,
+                block_h=block_h,
+                split_tile=split_tile,
+                block_h1=block_h1,
                 num_warps=num_warps,
             )
             if need_block:
@@ -3582,6 +3847,80 @@ class _BlockAttentionResidualFunction(torch.autograd.Function):
         return grad_block, grad_partial, grad_queries, None
 
 
+def _run_attention_residual_blocks_fwd(
+    partial_block_states: torch.Tensor,
+    queries: torch.Tensor,
+    eps: float,
+    blocks: tuple[torch.Tensor, ...],
+    *,
+    save_stats: bool,
+):
+    hidden = partial_block_states.shape[-1]
+    lead_shape = partial_block_states.shape[:-1]
+    num_rows = partial_block_states.numel() // hidden
+    num_blocks = len(blocks)
+    num_q = queries.shape[0]
+    total_states = num_blocks + 1
+    scale = hidden**-0.5
+
+    if num_rows == 0:
+        out = torch.empty((*lead_shape, num_q, hidden), device=partial_block_states.device, dtype=torch.float32)
+        return out, None, (num_rows, num_blocks, hidden, num_q, scale, partial_block_states.shape)
+
+    partial_2d = partial_block_states.contiguous().reshape(num_rows, hidden)
+    queries_2d = queries.contiguous().reshape(num_q, hidden)
+    blocks_2d = [b.contiguous().reshape(num_rows, hidden) for b in blocks]
+    block_dtype = blocks_2d[0].dtype if num_blocks > 0 else queries_2d.dtype
+    dummy = _get_dummy_tensor(partial_2d.device, block_dtype)
+    b_ptrs = _pad_block_ptrs(blocks_2d, dummy)
+
+    out = torch.empty((num_rows, num_q, hidden), device=partial_2d.device, dtype=torch.float32)
+    rstd = torch.empty((num_rows, total_states), device=partial_2d.device, dtype=torch.float32) if save_stats else out
+    logits = (
+        torch.empty((num_rows, total_states, num_q), device=partial_2d.device, dtype=torch.float32)
+        if save_stats
+        else out
+    )
+    weights = (
+        torch.empty((num_rows, total_states, num_q), device=partial_2d.device, dtype=torch.float32)
+        if save_stats
+        else out
+    )
+    single_tile, split_tile, block_h, block_h1, num_warps = _residual_fused_launch(hidden, num_q, False)
+    q_pad = _q_pad(num_q)
+
+    _launch_residual_fused_fwd(
+        b_ptrs,
+        partial_2d,
+        queries_2d,
+        queries_2d,
+        rstd,
+        logits,
+        weights,
+        rstd,
+        out,
+        num_rows,
+        num_blocks,
+        hidden,
+        hidden,
+        eps,
+        0.0,
+        scale,
+        fuse_rms_norm=False,
+        single_tile=single_tile,
+        save_stats=save_stats,
+        num_q=num_q,
+        q_pad=q_pad,
+        block_h=block_h,
+        split_tile=split_tile,
+        block_h1=block_h1,
+        num_warps=num_warps,
+    )
+    saved = (partial_2d, queries_2d, rstd, logits, weights, *blocks_2d) if save_stats else None
+    meta = (num_rows, num_blocks, hidden, num_q, scale, partial_block_states.shape)
+    return out.reshape(*lead_shape, num_q, hidden), saved, meta
+
+
 class _BlockAttentionResidualBlocksFunction(torch.autograd.Function):
     """Zero-copy single-CTA attention residual over ``0..8`` separate ``[B, L, H]`` block tensors."""
 
@@ -3593,76 +3932,16 @@ class _BlockAttentionResidualBlocksFunction(torch.autograd.Function):
         eps: float,
         *blocks: torch.Tensor,
     ) -> torch.Tensor:
-        hidden = partial_block_states.shape[-1]
-        lead_shape = partial_block_states.shape[:-1]
-        num_rows = partial_block_states.numel() // hidden
-        num_blocks = len(blocks)
-        num_q = queries.shape[0]
-        total_states = num_blocks + 1
-        scale = hidden**-0.5
-
-        if num_rows == 0:
-            out = torch.empty((*lead_shape, num_q, hidden), device=partial_block_states.device, dtype=torch.float32)
-            ctx.save_for_backward(partial_block_states, queries, *blocks)
-            ctx.meta = (num_rows, num_blocks, hidden, num_q, scale, partial_block_states.shape)
-            return out
-
-        partial_2d = partial_block_states.contiguous().reshape(num_rows, hidden)
-        queries_2d = queries.contiguous().reshape(num_q, hidden)
-        blocks_2d = [b.contiguous().reshape(num_rows, hidden) for b in blocks]
-        block_dtype = blocks_2d[0].dtype if num_blocks > 0 else queries_2d.dtype
-        dummy = _get_dummy_tensor(partial_2d.device, block_dtype)
-        b_ptrs = _pad_block_ptrs(blocks_2d, dummy)
-
         save_stats = any(ctx.needs_input_grad)
-        out = torch.empty((num_rows, num_q, hidden), device=partial_2d.device, dtype=torch.float32)
-        rstd = (
-            torch.empty((num_rows, total_states), device=partial_2d.device, dtype=torch.float32) if save_stats else out
+        out, saved, meta = _run_attention_residual_blocks_fwd(
+            partial_block_states, queries, eps, blocks, save_stats=save_stats
         )
-        logits = (
-            torch.empty((num_rows, total_states, num_q), device=partial_2d.device, dtype=torch.float32)
-            if save_stats
-            else out
-        )
-        weights = (
-            torch.empty((num_rows, total_states, num_q), device=partial_2d.device, dtype=torch.float32)
-            if save_stats
-            else out
-        )
-        single_tile, split_tile, block_h, block_h1, num_warps = _residual_fused_launch(hidden, num_q, False)
-        q_pad = _q_pad(num_q)
-
-        _residual_fused_fwd_kernel[(num_rows,)](
-            *b_ptrs,
-            partial_2d,
-            queries_2d,
-            queries_2d,
-            rstd,
-            logits,
-            weights,
-            rstd,
-            out,
-            num_rows,
-            num_blocks,
-            hidden,
-            hidden,
-            eps,
-            0.0,
-            scale,
-            FUSE_RMS_NORM=False,
-            SINGLE_TILE=single_tile,
-            SAVE_STATS=save_stats,
-            NUM_Q=num_q,
-            Q_PAD=q_pad,
-            BLOCK_H=block_h,
-            SPLIT_TILE=split_tile,
-            BLOCK_H1=block_h1,
-            num_warps=num_warps,
-        )
-        if save_stats:
-            ctx.save_for_backward(partial_2d, queries_2d, rstd, logits, weights, *blocks_2d)
-        ctx.meta = (num_rows, num_blocks, hidden, num_q, scale, partial_block_states.shape)
-        return out.reshape(*lead_shape, num_q, hidden)
+        if meta[0] == 0:
+            ctx.save_for_backward(partial_block_states, queries, *blocks)
+        elif saved is not None:
+            ctx.save_for_backward(*saved)
+        ctx.meta = meta
+        return out
 
     @staticmethod
     @once_differentiable
@@ -3714,8 +3993,8 @@ class _BlockAttentionResidualBlocksFunction(torch.autograd.Function):
         )
         q_pad = _q_pad(num_q)
 
-        _residual_fused_bwd_kernel[(num_rows,)](
-            *b_ptrs,
+        _launch_residual_fused_bwd(
+            b_ptrs,
             partial_2d,
             queries_2d,
             queries_2d,
@@ -3726,7 +4005,7 @@ class _BlockAttentionResidualBlocksFunction(torch.autograd.Function):
             rstd,
             da,
             rstd,
-            *dx_ptrs,
+            dx_ptrs,
             dx_partial if dx_partial is not None else partial_2d,
             partial_2d,
             num_rows,
@@ -3735,17 +4014,17 @@ class _BlockAttentionResidualBlocksFunction(torch.autograd.Function):
             write_mask,
             hidden,
             scale,
-            FUSE_RMS_NORM=False,
-            SINGLE_TILE=single_tile,
-            HAS_SKIP_DXP=False,
-            ACCUM_DX_BLOCKS=False,
-            SAVE_DA=need_queries,
-            SAVE_DNW=False,
-            NUM_Q=num_q,
-            Q_PAD=q_pad,
-            BLOCK_H=block_h,
-            SPLIT_TILE=split_tile,
-            BLOCK_H1=block_h1,
+            fuse_rms_norm=False,
+            single_tile=single_tile,
+            has_skip_dxp=False,
+            accum_dx_blocks=False,
+            save_da=need_queries,
+            save_dnw=False,
+            num_q=num_q,
+            q_pad=q_pad,
+            block_h=block_h,
+            split_tile=split_tile,
+            block_h1=block_h1,
             num_warps=num_warps,
         )
 
@@ -3768,6 +4047,85 @@ class _BlockAttentionResidualBlocksFunction(torch.autograd.Function):
         )
 
 
+def _run_attention_residual_blocks_rms_norm_fwd(
+    partial_block_states: torch.Tensor,
+    queries: torch.Tensor,
+    norm_weights: torch.Tensor,
+    eps: float,
+    norm_eps: float,
+    out_dtype: torch.dtype,
+    blocks: tuple[torch.Tensor, ...],
+    *,
+    save_stats: bool,
+):
+    hidden = partial_block_states.shape[-1]
+    lead_shape = partial_block_states.shape[:-1]
+    num_rows = partial_block_states.numel() // hidden
+    num_blocks = len(blocks)
+    num_q = queries.shape[0]
+    total_states = num_blocks + 1
+    scale = hidden**-0.5
+
+    if num_rows == 0:
+        out = torch.empty((num_q, *lead_shape, hidden), device=partial_block_states.device, dtype=out_dtype)
+        return out, None, (num_rows, num_blocks, hidden, num_q, scale, partial_block_states.shape, out_dtype)
+
+    partial_2d = partial_block_states.contiguous().reshape(num_rows, hidden)
+    queries_2d = queries.contiguous().reshape(num_q, hidden)
+    norm_w_2d = norm_weights.contiguous().reshape(num_q, hidden)
+    blocks_2d = [b.contiguous().reshape(num_rows, hidden) for b in blocks]
+    block_dtype = blocks_2d[0].dtype if num_blocks > 0 else out_dtype
+    dummy = _get_dummy_tensor(partial_2d.device, block_dtype)
+    b_ptrs = _pad_block_ptrs(blocks_2d, dummy)
+
+    out = torch.empty((num_q, num_rows, hidden), device=partial_2d.device, dtype=out_dtype)
+    rstd = torch.empty((num_rows, total_states), device=partial_2d.device, dtype=torch.float32) if save_stats else out
+    logits = (
+        torch.empty((num_rows, total_states, num_q), device=partial_2d.device, dtype=torch.float32)
+        if save_stats
+        else out
+    )
+    weights = (
+        torch.empty((num_rows, total_states, num_q), device=partial_2d.device, dtype=torch.float32)
+        if save_stats
+        else out
+    )
+    out_rstd = torch.empty((num_rows, num_q), device=partial_2d.device, dtype=torch.float32) if save_stats else out
+    single_tile, split_tile, block_h, block_h1, num_warps = _residual_fused_launch(hidden, num_q, True)
+    q_pad = _q_pad(num_q)
+
+    _launch_residual_fused_fwd(
+        b_ptrs,
+        partial_2d,
+        queries_2d,
+        norm_w_2d,
+        rstd,
+        logits,
+        weights,
+        out_rstd,
+        out,
+        num_rows,
+        num_blocks,
+        hidden,
+        hidden,
+        eps,
+        norm_eps,
+        scale,
+        fuse_rms_norm=True,
+        single_tile=single_tile,
+        save_stats=save_stats,
+        num_q=num_q,
+        q_pad=q_pad,
+        block_h=block_h,
+        split_tile=split_tile,
+        block_h1=block_h1,
+        num_warps=num_warps,
+    )
+    saved = (partial_2d, queries_2d, norm_w_2d, rstd, logits, weights, out_rstd, *blocks_2d) if save_stats else None
+    meta = (num_rows, num_blocks, hidden, num_q, scale, partial_block_states.shape, out_dtype)
+    return out.reshape(num_q, *lead_shape, hidden), saved, meta
+
+
 class _BlockAttentionResidualBlocksRmsNormFunction(torch.autograd.Function):
     """Zero-copy single-CTA attention residual fused with ``Inkling2RMSNorm`` and output dtype cast, emitting
     contiguous ``[num_q, *lead_shape, hidden]`` in ``out_dtype`` without saving fp32 pre-norm intermediates."""
@@ -3788,88 +4146,21 @@ class _BlockAttentionResidualBlocksRmsNormFunction(torch.autograd.Function):
         emit_last_skip_box: list[torch.Tensor | None] | None,
         *blocks: torch.Tensor,
     ) -> torch.Tensor:
-        hidden = partial_block_states.shape[-1]
-        lead_shape = partial_block_states.shape[:-1]
-        num_rows = partial_block_states.numel() // hidden
-        num_blocks = len(blocks)
-        num_q = queries.shape[0]
-        total_states = num_blocks + 1
-        scale = hidden**-0.5
-
-        if num_rows == 0:
-            out = torch.empty((num_q, *lead_shape, hidden), device=partial_block_states.device, dtype=out_dtype)
-            ctx.save_for_backward(partial_block_states, queries, norm_weights, *blocks)
-            ctx.meta = (num_rows, num_blocks, hidden, num_q, scale, partial_block_states.shape, out_dtype)
-            ctx.skip_dxp_box = skip_dxp_box
-            ctx.accum_dx_blocks_box = accum_dx_blocks_box
-            ctx.emit_dx_blocks_box = emit_dx_blocks_box
-            ctx.emit_block_grad_mask = emit_block_grad_mask
-            ctx.emit_last_skip_box = emit_last_skip_box
-            return out
-
-        partial_2d = partial_block_states.contiguous().reshape(num_rows, hidden)
-        queries_2d = queries.contiguous().reshape(num_q, hidden)
-        norm_w_2d = norm_weights.contiguous().reshape(num_q, hidden)
-        blocks_2d = [b.contiguous().reshape(num_rows, hidden) for b in blocks]
-        block_dtype = blocks_2d[0].dtype if num_blocks > 0 else out_dtype
-        dummy = _get_dummy_tensor(partial_2d.device, block_dtype)
-        b_ptrs = _pad_block_ptrs(blocks_2d, dummy)
-
         save_stats = any(ctx.needs_input_grad) or emit_block_grad_mask != 0
-        out = torch.empty((num_q, num_rows, hidden), device=partial_2d.device, dtype=out_dtype)
-        rstd = (
-            torch.empty((num_rows, total_states), device=partial_2d.device, dtype=torch.float32) if save_stats else out
+        out, saved, meta = _run_attention_residual_blocks_rms_norm_fwd(
+            partial_block_states, queries, norm_weights, eps, norm_eps, out_dtype, blocks, save_stats=save_stats
         )
-        logits = (
-            torch.empty((num_rows, total_states, num_q), device=partial_2d.device, dtype=torch.float32)
-            if save_stats
-            else out
-        )
-        weights = (
-            torch.empty((num_rows, total_states, num_q), device=partial_2d.device, dtype=torch.float32)
-            if save_stats
-            else out
-        )
-        out_rstd = torch.empty((num_rows, num_q), device=partial_2d.device, dtype=torch.float32) if save_stats else out
-        single_tile, split_tile, block_h, block_h1, num_warps = _residual_fused_launch(hidden, num_q, True)
-        q_pad = _q_pad(num_q)
-
-        _residual_fused_fwd_kernel[(num_rows,)](
-            *b_ptrs,
-            partial_2d,
-            queries_2d,
-            norm_w_2d,
-            rstd,
-            logits,
-            weights,
-            out_rstd,
-            out,
-            num_rows,
-            num_blocks,
-            hidden,
-            hidden,
-            eps,
-            norm_eps,
-            scale,
-            FUSE_RMS_NORM=True,
-            SINGLE_TILE=single_tile,
-            SAVE_STATS=save_stats,
-            NUM_Q=num_q,
-            Q_PAD=q_pad,
-            BLOCK_H=block_h,
-            SPLIT_TILE=split_tile,
-            BLOCK_H1=block_h1,
-            num_warps=num_warps,
-        )
-        if save_stats:
-            ctx.save_for_backward(partial_2d, queries_2d, norm_w_2d, rstd, logits, weights, out_rstd, *blocks_2d)
-        ctx.meta = (num_rows, num_blocks, hidden, num_q, scale, partial_block_states.shape, out_dtype)
+        if meta[0] == 0:
+            ctx.save_for_backward(partial_block_states, queries, norm_weights, *blocks)
+        elif saved is not None:
+            ctx.save_for_backward(*saved)
+        ctx.meta = meta
         ctx.skip_dxp_box = skip_dxp_box
         ctx.accum_dx_blocks_box = accum_dx_blocks_box
         ctx.emit_dx_blocks_box = emit_dx_blocks_box
         ctx.emit_block_grad_mask = emit_block_grad_mask
         ctx.emit_last_skip_box = emit_last_skip_box
-        return out.reshape(num_q, *lead_shape, hidden)
+        return out
 
     @staticmethod
     @once_differentiable
@@ -3960,8 +4251,8 @@ class _BlockAttentionResidualBlocksRmsNormFunction(torch.autograd.Function):
 
         has_skip_dxp = skip_dxp is not None and need_partial
         skip_dxp_2d = skip_dxp.contiguous().reshape(num_rows, hidden) if has_skip_dxp else partial_2d
-        _residual_fused_bwd_kernel[(num_rows,)](
-            *b_ptrs,
+        _launch_residual_fused_bwd(
+            b_ptrs,
             partial_2d,
             queries_2d,
             norm_w_2d,
@@ -3972,7 +4263,7 @@ class _BlockAttentionResidualBlocksRmsNormFunction(torch.autograd.Function):
             out_rstd,
             da,
             dnw_partial,
-            *dx_ptrs,
+            dx_ptrs,
             dx_partial if dx_partial is not None else partial_2d,
             skip_dxp_2d,
             num_rows,
@@ -3981,17 +4272,17 @@ class _BlockAttentionResidualBlocksRmsNormFunction(torch.autograd.Function):
             write_mask,
             hidden,
             scale,
-            FUSE_RMS_NORM=True,
-            SINGLE_TILE=single_tile,
-            HAS_SKIP_DXP=has_skip_dxp,
-            ACCUM_DX_BLOCKS=use_accum,
-            SAVE_DA=need_queries,
-            SAVE_DNW=need_norm_w,
-            NUM_Q=num_q,
-            Q_PAD=q_pad,
-            BLOCK_H=block_h,
-            SPLIT_TILE=split_tile,
-            BLOCK_H1=block_h1,
+            fuse_rms_norm=True,
+            single_tile=single_tile,
+            has_skip_dxp=has_skip_dxp,
+            accum_dx_blocks=use_accum,
+            save_da=need_queries,
+            save_dnw=need_norm_w,
+            num_q=num_q,
+            q_pad=q_pad,
+            block_h=block_h,
+            split_tile=split_tile,
+            block_h1=block_h1,
             num_warps=num_warps,
         )
 
@@ -4355,6 +4646,11 @@ def fused_attention_residual_blocks(
 ) -> torch.Tensor:
     """Zero-copy attention residual over separate ``[B, L, H]`` block tensors without ``torch.cat``."""
     if len(blocks) <= _MAX_DIRECT_BLOCKS and (len(blocks) <= 1 or all(b.dtype == blocks[0].dtype for b in blocks)):
+        if not torch.is_grad_enabled():
+            out, _, _ = _run_attention_residual_blocks_fwd(
+                partial_block_states, queries, float(eps), blocks, save_stats=False
+            )
+            return out
         return _BlockAttentionResidualBlocksFunction.apply(partial_block_states, queries, float(eps), *blocks)
     stacked = torch.stack(blocks, dim=-2)
     return _BlockAttentionResidualFunction.apply(stacked, partial_block_states, queries, float(eps))
@@ -4375,6 +4671,18 @@ def fused_attention_residual_blocks_rms_norm(
     emit_last_skip_box: list[torch.Tensor | None] | None = None,
 ) -> torch.Tensor:
     """Fused zero-copy attention residual + ``Inkling2RMSNorm`` + cast returning contiguous ``[num_q, *lead, H]``."""
+    if not torch.is_grad_enabled():
+        out, _, _ = _run_attention_residual_blocks_rms_norm_fwd(
+            partial_block_states,
+            queries,
+            norm_weights,
+            float(eps),
+            float(norm_eps),
+            out_dtype,
+            blocks,
+            save_stats=False,
+        )
+        return out
     return _BlockAttentionResidualBlocksRmsNormFunction.apply(
         partial_block_states,
         queries,

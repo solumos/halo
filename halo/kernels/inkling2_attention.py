@@ -13,6 +13,7 @@ import triton.language as tl
 from torch.autograd.function import once_differentiable
 
 from halo.env import env_flag
+from halo.kernels.triton_launch import launch_triton_kernel
 
 _RCP_LN2 = tl.constexpr(1.4426950408889634)
 _SUPPORTED_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
@@ -1132,62 +1133,127 @@ def _launch_fwd_chunk(
 ) -> None:
     batch, heads, seq_len, head_dim = query.shape
     kv_heads = key.shape[1]
+    group_size = heads // kv_heads
     extent = position_bias.shape[-1]
     fwd_bm, fwd_bn, fwd_bn_far, fwd_warps, fwd_stages = _resolve_fwd_config(query.dtype, head_dim_padded, use_wide_far)
     g_buf = gate if gate is not None else out
     lse_buf = lse_log2 if lse_log2 is not None else out
+    valid_buf = valid if valid is not None else first
     grid = (batch * heads, triton.cdiv(seq_len, fwd_bm))
-    _inkling2_attn_fwd_kernel[grid](
-        query,
-        key,
-        value,
-        position_bias,
-        sinks_3d,
-        g_buf,
-        first,
-        valid if valid is not None else first,
-        out,
-        lse_buf,
-        heads,
-        heads // kv_heads,
-        seq_len,
-        head_dim,
-        extent,
-        float(scaling),
-        query.stride(0),
-        query.stride(1),
-        query.stride(2),
-        key.stride(0),
-        key.stride(1),
-        key.stride(2),
-        value.stride(0),
-        value.stride(1),
-        value.stride(2),
-        position_bias.stride(0),
-        position_bias.stride(1),
-        position_bias.stride(2),
-        sinks_3d.stride(0),
-        sinks_3d.stride(1),
-        sinks_3d.stride(2),
-        g_buf.stride(0),
-        g_buf.stride(2),
-        g_buf.stride(1),
-        out.stride(0),
-        out.stride(2),
-        out.stride(1),
-        lse_buf.stride(0) if lse_log2 is not None else 0,
-        HAS_PAD_MASK=valid is not None,
-        HAS_GATE=gate is not None,
-        HAS_FAR=has_far,
-        SAVE_LSE=lse_log2 is not None,
-        EVEN_D=even_d,
-        INPUT_PRECISION=input_precision,
-        BLOCK_M=fwd_bm,
-        BLOCK_N=fwd_bn,
-        BLOCK_N_FAR=fwd_bn_far,
-        HEAD_DIM_PADDED=head_dim_padded,
-        num_warps=fwd_warps,
-        num_stages=fwd_stages,
+    sq0, sq1, sq2 = query.stride(0), query.stride(1), query.stride(2)
+    sk0, sk1, sk2 = key.stride(0), key.stride(1), key.stride(2)
+    sv0, sv1, sv2 = value.stride(0), value.stride(1), value.stride(2)
+    sb0, sb1, sb2 = position_bias.stride(0), position_bias.stride(1), position_bias.stride(2)
+    ss0, ss1, ss2 = sinks_3d.stride(0), sinks_3d.stride(1), sinks_3d.stride(2)
+    sg0, sg1, sg2 = g_buf.stride(0), g_buf.stride(2), g_buf.stride(1)
+    so0, so1, so2 = out.stride(0), out.stride(2), out.stride(1)
+    sl0 = lse_buf.stride(0) if lse_log2 is not None else 0
+    spec_strides_or = (
+        sq0 | sq1 | sq2 | sk0 | sk1 | sk2 | sv0 | sv1 | sv2 | sb0 | sb1 | sb2 | sg0 | sg1 | sg2 | so0 | so1 | so2
+    )
+    all_int_or = spec_strides_or | heads | group_size | seq_len | head_dim | extent | ss0 | ss1 | ss2 | sl0
+    dev_idx = query.device.index if query.device.type == "cuda" else -1
+    align_or = (
+        (
+            query.data_ptr()
+            | key.data_ptr()
+            | value.data_ptr()
+            | position_bias.data_ptr()
+            | sinks_3d.data_ptr()
+            | g_buf.data_ptr()
+            | first.data_ptr()
+            | valid_buf.data_ptr()
+            | out.data_ptr()
+            | lse_buf.data_ptr()
+            | spec_strides_or
+        )
+        & 15
+    ) | (all_int_or >> 31)
+    launch_triton_kernel(
+        _inkling2_attn_fwd_kernel,
+        grid,
+        (
+            _inkling2_attn_fwd_kernel,
+            dev_idx,
+            query.dtype,
+            key.dtype,
+            value.dtype,
+            position_bias.dtype,
+            sinks_3d.dtype,
+            g_buf.dtype,
+            first.dtype,
+            valid_buf.dtype,
+            out.dtype,
+            lse_buf.dtype,
+            valid is not None,
+            gate is not None,
+            has_far,
+            lse_log2 is not None,
+            even_d,
+            input_precision,
+            fwd_bm,
+            fwd_bn,
+            fwd_bn_far,
+            head_dim_padded,
+            fwd_warps,
+            fwd_stages,
+        ),
+        dev_idx,
+        align_or,
+        (
+            query,
+            key,
+            value,
+            position_bias,
+            sinks_3d,
+            g_buf,
+            first,
+            valid_buf,
+            out,
+            lse_buf,
+            heads,
+            group_size,
+            seq_len,
+            head_dim,
+            extent,
+            float(scaling),
+            sq0,
+            sq1,
+            sq2,
+            sk0,
+            sk1,
+            sk2,
+            sv0,
+            sv1,
+            sv2,
+            sb0,
+            sb1,
+            sb2,
+            ss0,
+            ss1,
+            ss2,
+            sg0,
+            sg1,
+            sg2,
+            so0,
+            so1,
+            so2,
+            sl0,
+        ),
+        {
+            "HAS_PAD_MASK": valid is not None,
+            "HAS_GATE": gate is not None,
+            "HAS_FAR": has_far,
+            "SAVE_LSE": lse_log2 is not None,
+            "EVEN_D": even_d,
+            "INPUT_PRECISION": input_precision,
+            "BLOCK_M": fwd_bm,
+            "BLOCK_N": fwd_bn,
+            "BLOCK_N_FAR": fwd_bn_far,
+            "HEAD_DIM_PADDED": head_dim_padded,
+            "num_warps": fwd_warps,
+            "num_stages": fwd_stages,
+        },
     )
 
 
@@ -1211,50 +1277,105 @@ def _launch_bwd_preprocess_chunk(
     g_buf = gate if gate is not None else out
     da_buf = grad_attn_out if grad_attn_out is not None else grad_out
     dg_buf = grad_gate if grad_gate is not None else out
-    _inkling2_attn_bwd_preprocess_kernel[grid_q](
-        out,
-        grad_out,
-        g_buf,
-        lse_log2,
-        sinks_3d,
-        delta,
-        ds_buf,
-        da_buf,
-        dg_buf,
-        heads,
-        seq_len,
-        head_dim,
-        out.stride(0),
-        out.stride(2),
-        out.stride(1),
-        grad_out.stride(0),
-        grad_out.stride(2),
-        grad_out.stride(1),
-        g_buf.stride(0),
-        g_buf.stride(2),
-        g_buf.stride(1),
-        sinks_3d.stride(0),
-        sinks_3d.stride(1),
-        sinks_3d.stride(2),
-        ds_buf.stride(0),
-        ds_buf.stride(1),
-        ds_buf.stride(2),
-        da_buf.stride(0),
-        da_buf.stride(2),
-        da_buf.stride(1),
-        dg_buf.stride(0),
-        dg_buf.stride(2),
-        dg_buf.stride(1),
-        lse_log2.stride(0),
-        delta.stride(0),
-        COMPUTE_DSINK=grad_sinks is not None,
-        HAS_GATE=gate is not None,
-        COMPUTE_DA=grad_attn_out is not None,
-        COMPUTE_DGATE=grad_gate is not None,
-        EVEN_D=even_d,
-        BLOCK_M=prep_bm,
-        HEAD_DIM_PADDED=head_dim_padded,
-        num_warps=prep_warps,
+    so0, so1, so2 = out.stride(0), out.stride(2), out.stride(1)
+    sdo0, sdo1, sdo2 = grad_out.stride(0), grad_out.stride(2), grad_out.stride(1)
+    sg0, sg1, sg2 = g_buf.stride(0), g_buf.stride(2), g_buf.stride(1)
+    ss0, ss1, ss2 = sinks_3d.stride(0), sinks_3d.stride(1), sinks_3d.stride(2)
+    sds0, sds1, sds2 = ds_buf.stride(0), ds_buf.stride(1), ds_buf.stride(2)
+    sda0, sda1, sda2 = da_buf.stride(0), da_buf.stride(2), da_buf.stride(1)
+    sdg0, sdg1, sdg2 = dg_buf.stride(0), dg_buf.stride(2), dg_buf.stride(1)
+    sl0, sd0 = lse_log2.stride(0), delta.stride(0)
+    spec_strides_or = so0 | so1 | so2 | sdo0 | sdo1 | sdo2 | sg0 | sg1 | sg2 | sda0 | sda1 | sda2 | sdg0 | sdg1 | sdg2
+    all_int_or = spec_strides_or | heads | seq_len | head_dim | ss0 | ss1 | ss2 | sds0 | sds1 | sds2 | sl0 | sd0
+    dev_idx = out.device.index if out.device.type == "cuda" else -1
+    align_or = (
+        (
+            out.data_ptr()
+            | grad_out.data_ptr()
+            | g_buf.data_ptr()
+            | lse_log2.data_ptr()
+            | sinks_3d.data_ptr()
+            | delta.data_ptr()
+            | ds_buf.data_ptr()
+            | da_buf.data_ptr()
+            | dg_buf.data_ptr()
+            | spec_strides_or
+        )
+        & 15
+    ) | (all_int_or >> 31)
+    launch_triton_kernel(
+        _inkling2_attn_bwd_preprocess_kernel,
+        grid_q,
+        (
+            _inkling2_attn_bwd_preprocess_kernel,
+            dev_idx,
+            out.dtype,
+            grad_out.dtype,
+            g_buf.dtype,
+            lse_log2.dtype,
+            sinks_3d.dtype,
+            delta.dtype,
+            ds_buf.dtype,
+            da_buf.dtype,
+            dg_buf.dtype,
+            grad_sinks is not None,
+            gate is not None,
+            grad_attn_out is not None,
+            grad_gate is not None,
+            even_d,
+            prep_bm,
+            head_dim_padded,
+            prep_warps,
+        ),
+        dev_idx,
+        align_or,
+        (
+            out,
+            grad_out,
+            g_buf,
+            lse_log2,
+            sinks_3d,
+            delta,
+            ds_buf,
+            da_buf,
+            dg_buf,
+            heads,
+            seq_len,
+            head_dim,
+            so0,
+            so1,
+            so2,
+            sdo0,
+            sdo1,
+            sdo2,
+            sg0,
+            sg1,
+            sg2,
+            ss0,
+            ss1,
+            ss2,
+            sds0,
+            sds1,
+            sds2,
+            sda0,
+            sda1,
+            sda2,
+            sdg0,
+            sdg1,
+            sdg2,
+            sl0,
+            sd0,
+        ),
+        {
+            "COMPUTE_DSINK": grad_sinks is not None,
+            "HAS_GATE": gate is not None,
+            "COMPUTE_DA": grad_attn_out is not None,
+            "COMPUTE_DGATE": grad_gate is not None,
+            "EVEN_D": even_d,
+            "BLOCK_M": prep_bm,
+            "HEAD_DIM_PADDED": head_dim_padded,
+            "num_warps": prep_warps,
+        },
     )
 
 
@@ -1279,64 +1400,151 @@ def _launch_bwd_dq_chunk(
 ) -> None:
     batch, heads, seq_len, head_dim = query.shape
     kv_heads = key.shape[1]
+    group_size = heads // kv_heads
     extent = position_bias.shape[-1]
     dq_bm, dq_bn, dq_bn_far, dq_warps, dq_stages = _resolve_bwd_dq_config(query.dtype, head_dim_padded, use_wide_far)
     dq_buf = grad_q if grad_q is not None else query
     db_buf = grad_bias if grad_bias is not None else position_bias
+    valid_buf = valid if valid is not None else first
     grid_q = (batch * heads, triton.cdiv(seq_len, dq_bm))
-    _inkling2_attn_bwd_dq_dbias_kernel[grid_q](
-        query,
-        key,
-        value,
-        position_bias,
-        grad_out,
-        lse_log2,
-        delta,
-        first,
-        valid if valid is not None else first,
-        dq_buf,
-        db_buf,
-        heads,
-        heads // kv_heads,
-        seq_len,
-        head_dim,
-        extent,
-        scaling,
-        query.stride(0),
-        query.stride(1),
-        query.stride(2),
-        key.stride(0),
-        key.stride(1),
-        key.stride(2),
-        value.stride(0),
-        value.stride(1),
-        value.stride(2),
-        position_bias.stride(0),
-        position_bias.stride(1),
-        position_bias.stride(2),
-        grad_out.stride(0),
-        grad_out.stride(2),
-        grad_out.stride(1),
-        lse_log2.stride(0),
-        delta.stride(0),
-        dq_buf.stride(0),
-        dq_buf.stride(1),
-        dq_buf.stride(2),
-        db_buf.stride(0),
-        db_buf.stride(1),
-        db_buf.stride(2),
-        HAS_PAD_MASK=valid is not None,
-        HAS_FAR=has_far,
-        COMPUTE_DQ=grad_q is not None,
-        COMPUTE_DBIAS=grad_bias is not None,
-        EVEN_D=even_d,
-        INPUT_PRECISION=input_precision,
-        BLOCK_M=dq_bm,
-        BLOCK_N=dq_bn,
-        BLOCK_N_FAR=dq_bn_far,
-        HEAD_DIM_PADDED=head_dim_padded,
-        num_warps=dq_warps,
-        num_stages=dq_stages,
+    sq0, sq1, sq2 = query.stride(0), query.stride(1), query.stride(2)
+    sk0, sk1, sk2 = key.stride(0), key.stride(1), key.stride(2)
+    sv0, sv1, sv2 = value.stride(0), value.stride(1), value.stride(2)
+    sb0, sb1, sb2 = position_bias.stride(0), position_bias.stride(1), position_bias.stride(2)
+    sdo0, sdo1, sdo2 = grad_out.stride(0), grad_out.stride(2), grad_out.stride(1)
+    sl0, sd0 = lse_log2.stride(0), delta.stride(0)
+    sdq0, sdq1, sdq2 = dq_buf.stride(0), dq_buf.stride(1), dq_buf.stride(2)
+    sdb0, sdb1, sdb2 = db_buf.stride(0), db_buf.stride(1), db_buf.stride(2)
+    spec_strides_or = (
+        sq0
+        | sq1
+        | sq2
+        | sk0
+        | sk1
+        | sk2
+        | sv0
+        | sv1
+        | sv2
+        | sb0
+        | sb1
+        | sb2
+        | sdo0
+        | sdo1
+        | sdo2
+        | sdq0
+        | sdq1
+        | sdq2
+        | sdb0
+        | sdb1
+        | sdb2
+    )
+    all_int_or = spec_strides_or | heads | group_size | seq_len | head_dim | extent | sl0 | sd0
+    dev_idx = query.device.index if query.device.type == "cuda" else -1
+    align_or = (
+        (
+            query.data_ptr()
+            | key.data_ptr()
+            | value.data_ptr()
+            | position_bias.data_ptr()
+            | grad_out.data_ptr()
+            | lse_log2.data_ptr()
+            | delta.data_ptr()
+            | first.data_ptr()
+            | valid_buf.data_ptr()
+            | dq_buf.data_ptr()
+            | db_buf.data_ptr()
+            | spec_strides_or
+        )
+        & 15
+    ) | (all_int_or >> 31)
+    launch_triton_kernel(
+        _inkling2_attn_bwd_dq_dbias_kernel,
+        grid_q,
+        (
+            _inkling2_attn_bwd_dq_dbias_kernel,
+            dev_idx,
+            query.dtype,
+            key.dtype,
+            value.dtype,
+            position_bias.dtype,
+            grad_out.dtype,
+            lse_log2.dtype,
+            delta.dtype,
+            first.dtype,
+            valid_buf.dtype,
+            dq_buf.dtype,
+            db_buf.dtype,
+            valid is not None,
+            has_far,
+            grad_q is not None,
+            grad_bias is not None,
+            even_d,
+            input_precision,
+            dq_bm,
+            dq_bn,
+            dq_bn_far,
+            head_dim_padded,
+            dq_warps,
+            dq_stages,
+        ),
+        dev_idx,
+        align_or,
+        (
+            query,
+            key,
+            value,
+            position_bias,
+            grad_out,
+            lse_log2,
+            delta,
+            first,
+            valid_buf,
+            dq_buf,
+            db_buf,
+            heads,
+            group_size,
+            seq_len,
+            head_dim,
+            extent,
+            scaling,
+            sq0,
+            sq1,
+            sq2,
+            sk0,
+            sk1,
+            sk2,
+            sv0,
+            sv1,
+            sv2,
+            sb0,
+            sb1,
+            sb2,
+            sdo0,
+            sdo1,
+            sdo2,
+            sl0,
+            sd0,
+            sdq0,
+            sdq1,
+            sdq2,
+            sdb0,
+            sdb1,
+            sdb2,
+        ),
+        {
+            "HAS_PAD_MASK": valid is not None,
+            "HAS_FAR": has_far,
+            "COMPUTE_DQ": grad_q is not None,
+            "COMPUTE_DBIAS": grad_bias is not None,
+            "EVEN_D": even_d,
+            "INPUT_PRECISION": input_precision,
+            "BLOCK_M": dq_bm,
+            "BLOCK_N": dq_bn,
+            "BLOCK_N_FAR": dq_bn_far,
+            "HEAD_DIM_PADDED": head_dim_padded,
+            "num_warps": dq_warps,
+            "num_stages": dq_stages,
+        },
     )
 
 
@@ -1407,81 +1615,143 @@ def _launch_bwd_dkv_chunk(
         stride_dvb, stride_dvh, stride_dvl = dv_buf.stride(0), dv_buf.stride(1), dv_buf.stride(2)
 
     grid_kv = (batch * kv_heads * split_g, num_kv_blocks)
-    _inkling2_attn_bwd_dkv_kernel[grid_kv](
-        query,
-        key,
-        value,
-        position_bias,
-        grad_out,
-        lse_log2,
-        delta,
-        first,
-        valid if valid is not None else first,
-        kv_q_end,
-        dk_buf,
-        dv_buf,
-        heads,
-        kv_heads,
-        group_size,
-        split_g,
-        group_chunk,
-        seq_len,
-        head_dim,
-        extent,
-        scaling,
-        num_kv_blocks,
-        query.stride(0),
-        query.stride(1),
-        query.stride(2),
-        key.stride(0),
-        key.stride(1),
-        key.stride(2),
-        value.stride(0),
-        value.stride(1),
-        value.stride(2),
-        position_bias.stride(0),
-        position_bias.stride(1),
-        position_bias.stride(2),
-        grad_out.stride(0),
-        grad_out.stride(2),
-        grad_out.stride(1),
-        lse_log2.stride(0),
-        delta.stride(0),
-        stride_dks,
-        stride_dkb,
-        stride_dkh,
-        stride_dkl,
-        stride_dvs,
-        stride_dvb,
-        stride_dvh,
-        stride_dvl,
-        HAS_PAD_MASK=valid is not None,
-        HAS_FAR=has_far,
-        COMPUTE_DK=need_dk,
-        COMPUTE_DV=need_dv,
-        EVEN_D=even_d,
-        INPUT_PRECISION=input_precision,
-        BLOCK_M=dkv_bm,
-        BLOCK_N=dkv_bn,
-        HEAD_DIM_PADDED=head_dim_padded,
-        num_warps=dkv_warps,
-        num_stages=dkv_stages,
+    valid_buf = valid if valid is not None else first
+    sq0, sq1, sq2 = query.stride(0), query.stride(1), query.stride(2)
+    sk0, sk1, sk2 = key.stride(0), key.stride(1), key.stride(2)
+    sv0, sv1, sv2 = value.stride(0), value.stride(1), value.stride(2)
+    sb0, sb1, sb2 = position_bias.stride(0), position_bias.stride(1), position_bias.stride(2)
+    sdo0, sdo1, sdo2 = grad_out.stride(0), grad_out.stride(2), grad_out.stride(1)
+    sl0, sd0 = lse_log2.stride(0), delta.stride(0)
+    spec_strides_or = (
+        sq0
+        | sq1
+        | sq2
+        | sk0
+        | sk1
+        | sk2
+        | sv0
+        | sv1
+        | sv2
+        | sb0
+        | sb1
+        | sb2
+        | sdo0
+        | sdo1
+        | sdo2
+        | stride_dkb
+        | stride_dkh
+        | stride_dkl
+        | stride_dvb
+        | stride_dvh
+        | stride_dvl
     )
-
-    if split_g > 1 and (need_dk or need_dv):
-        sum_bl = 8 if head_dim_padded > 128 else 16
-        out_k = grad_k if need_dk else key
-        out_v = grad_v if need_dv else value
-        grid_sum = (batch * kv_heads, triton.cdiv(seq_len, sum_bl))
-        _sum_split_g_cast_kernel[grid_sum](
+    all_int_or = (
+        spec_strides_or
+        | heads
+        | kv_heads
+        | group_size
+        | split_g
+        | group_chunk
+        | seq_len
+        | head_dim
+        | extent
+        | num_kv_blocks
+        | sl0
+        | sd0
+        | stride_dks
+        | stride_dvs
+    )
+    dev_idx = query.device.index if query.device.type == "cuda" else -1
+    align_or = (
+        (
+            query.data_ptr()
+            | key.data_ptr()
+            | value.data_ptr()
+            | position_bias.data_ptr()
+            | grad_out.data_ptr()
+            | lse_log2.data_ptr()
+            | delta.data_ptr()
+            | first.data_ptr()
+            | valid_buf.data_ptr()
+            | kv_q_end.data_ptr()
+            | dk_buf.data_ptr()
+            | dv_buf.data_ptr()
+            | spec_strides_or
+        )
+        & 15
+    ) | (all_int_or >> 31)
+    launch_triton_kernel(
+        _inkling2_attn_bwd_dkv_kernel,
+        grid_kv,
+        (
+            _inkling2_attn_bwd_dkv_kernel,
+            dev_idx,
+            query.dtype,
+            key.dtype,
+            value.dtype,
+            position_bias.dtype,
+            grad_out.dtype,
+            lse_log2.dtype,
+            delta.dtype,
+            first.dtype,
+            valid_buf.dtype,
+            kv_q_end.dtype,
+            dk_buf.dtype,
+            dv_buf.dtype,
+            valid is not None,
+            has_far,
+            need_dk,
+            need_dv,
+            even_d,
+            input_precision,
+            dkv_bm,
+            dkv_bn,
+            head_dim_padded,
+            dkv_warps,
+            dkv_stages,
+        ),
+        dev_idx,
+        align_or,
+        (
+            query,
+            key,
+            value,
+            position_bias,
+            grad_out,
+            lse_log2,
+            delta,
+            first,
+            valid_buf,
+            kv_q_end,
             dk_buf,
             dv_buf,
-            out_k,
-            out_v,
-            split_g,
+            heads,
             kv_heads,
+            group_size,
+            split_g,
+            group_chunk,
             seq_len,
             head_dim,
+            extent,
+            scaling,
+            num_kv_blocks,
+            sq0,
+            sq1,
+            sq2,
+            sk0,
+            sk1,
+            sk2,
+            sv0,
+            sv1,
+            sv2,
+            sb0,
+            sb1,
+            sb2,
+            sdo0,
+            sdo1,
+            sdo2,
+            sl0,
+            sd0,
             stride_dks,
             stride_dkb,
             stride_dkh,
@@ -1490,19 +1760,168 @@ def _launch_bwd_dkv_chunk(
             stride_dvb,
             stride_dvh,
             stride_dvl,
-            out_k.stride(0),
-            out_k.stride(1),
-            out_k.stride(2),
-            out_v.stride(0),
-            out_v.stride(1),
-            out_v.stride(2),
-            COMPUTE_DK=need_dk,
-            COMPUTE_DV=need_dv,
-            EVEN_D=even_d,
-            BLOCK_L=sum_bl,
-            HEAD_DIM_PADDED=head_dim_padded,
-            num_warps=4,
+        ),
+        {
+            "HAS_PAD_MASK": valid is not None,
+            "HAS_FAR": has_far,
+            "COMPUTE_DK": need_dk,
+            "COMPUTE_DV": need_dv,
+            "EVEN_D": even_d,
+            "INPUT_PRECISION": input_precision,
+            "BLOCK_M": dkv_bm,
+            "BLOCK_N": dkv_bn,
+            "HEAD_DIM_PADDED": head_dim_padded,
+            "num_warps": dkv_warps,
+            "num_stages": dkv_stages,
+        },
+    )
+
+    if split_g > 1 and (need_dk or need_dv):
+        sum_bl = 8 if head_dim_padded > 128 else 16
+        out_k = grad_k if need_dk else key
+        out_v = grad_v if need_dv else value
+        grid_sum = (batch * kv_heads, triton.cdiv(seq_len, sum_bl))
+        ok0, ok1, ok2 = out_k.stride(0), out_k.stride(1), out_k.stride(2)
+        ov0, ov1, ov2 = out_v.stride(0), out_v.stride(1), out_v.stride(2)
+        sum_int_or = (
+            split_g
+            | kv_heads
+            | seq_len
+            | head_dim
+            | stride_dks
+            | stride_dkb
+            | stride_dkh
+            | stride_dkl
+            | stride_dvs
+            | stride_dvb
+            | stride_dvh
+            | stride_dvl
+            | ok0
+            | ok1
+            | ok2
+            | ov0
+            | ov1
+            | ov2
         )
+        sum_align_or = ((dk_buf.data_ptr() | dv_buf.data_ptr() | out_k.data_ptr() | out_v.data_ptr()) & 15) | (
+            sum_int_or >> 31
+        )
+        launch_triton_kernel(
+            _sum_split_g_cast_kernel,
+            grid_sum,
+            (
+                _sum_split_g_cast_kernel,
+                dev_idx,
+                dk_buf.dtype,
+                dv_buf.dtype,
+                out_k.dtype,
+                out_v.dtype,
+                need_dk,
+                need_dv,
+                even_d,
+                sum_bl,
+                head_dim_padded,
+            ),
+            dev_idx,
+            sum_align_or,
+            (
+                dk_buf,
+                dv_buf,
+                out_k,
+                out_v,
+                split_g,
+                kv_heads,
+                seq_len,
+                head_dim,
+                stride_dks,
+                stride_dkb,
+                stride_dkh,
+                stride_dkl,
+                stride_dvs,
+                stride_dvb,
+                stride_dvh,
+                stride_dvl,
+                ok0,
+                ok1,
+                ok2,
+                ov0,
+                ov1,
+                ov2,
+            ),
+            {
+                "COMPUTE_DK": need_dk,
+                "COMPUTE_DV": need_dv,
+                "EVEN_D": even_d,
+                "BLOCK_L": sum_bl,
+                "HEAD_DIM_PADDED": head_dim_padded,
+                "num_warps": 4,
+            },
+        )
+
+
+def _run_inkling2_attention_fwd(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    position_bias: torch.Tensor,
+    sinks: torch.Tensor,
+    first: torch.Tensor,
+    valid: torch.Tensor | None,
+    scaling: float,
+    output_gate: torch.Tensor | None,
+    has_far: bool,
+    *,
+    save_lse: bool,
+):
+    if query.stride(-1) != 1:
+        query = query.contiguous()
+    if key.stride(-1) != 1:
+        key = key.contiguous()
+    if value.stride(-1) != 1:
+        value = value.contiguous()
+    if position_bias.stride(-1) != 1:
+        position_bias = position_bias.contiguous()
+    if output_gate is not None and output_gate.stride(-1) != 1:
+        output_gate = output_gate.contiguous()
+    sinks_3d = sinks.squeeze(-1)
+    first = first.contiguous()
+    if valid is not None:
+        valid = valid.contiguous()
+
+    batch, heads, seq_len, head_dim = query.shape
+    out = torch.empty((batch, seq_len, heads, head_dim), device=query.device, dtype=query.dtype)
+    lse_log2 = torch.empty((batch, heads, seq_len), device=query.device, dtype=torch.float32) if save_lse else None
+
+    head_dim_padded = max(16, triton.next_power_of_2(head_dim))
+    input_precision = "ieee" if query.dtype == torch.float32 else "tf32"
+    even_d = head_dim == head_dim_padded
+    has_far_active = bool(has_far) and seq_len > position_bias.shape[-1]
+    use_wide_far = has_far_active and seq_len > position_bias.shape[-1] + 256
+
+    if batch > 0 and seq_len > 0:
+        _launch_fwd_chunk(
+            query,
+            key,
+            value,
+            position_bias,
+            sinks_3d,
+            first,
+            valid,
+            out,
+            lse_log2,
+            float(scaling),
+            head_dim_padded,
+            even_d,
+            input_precision,
+            gate=output_gate,
+            has_far=has_far_active,
+            use_wide_far=use_wide_far,
+        )
+    return (
+        out,
+        (query, key, value, position_bias, sinks_3d, out, lse_log2, first, valid, output_gate),
+        (head_dim_padded, even_d, input_precision, has_far_active, use_wide_far),
+    )
 
 
 class _FusedInkling2Attention(torch.autograd.Function):
@@ -1521,58 +1940,14 @@ class _FusedInkling2Attention(torch.autograd.Function):
         output_gate: torch.Tensor | None = None,
         has_far: bool = False,
     ) -> torch.Tensor:
-        if query.stride(-1) != 1:
-            query = query.contiguous()
-        if key.stride(-1) != 1:
-            key = key.contiguous()
-        if value.stride(-1) != 1:
-            value = value.contiguous()
-        if position_bias.stride(-1) != 1:
-            position_bias = position_bias.contiguous()
-        if output_gate is not None and output_gate.stride(-1) != 1:
-            output_gate = output_gate.contiguous()
-        sinks_3d = sinks.squeeze(-1)
-        first = first.contiguous()
-        kv_q_end = kv_q_end.contiguous()
-        if valid is not None:
-            valid = valid.contiguous()
-
-        batch, heads, seq_len, head_dim = query.shape
-        out = torch.empty((batch, seq_len, heads, head_dim), device=query.device, dtype=query.dtype)
         save_lse = any(ctx.needs_input_grad[:5]) or (output_gate is not None and ctx.needs_input_grad[9])
-        lse_log2 = torch.empty((batch, heads, seq_len), device=query.device, dtype=torch.float32) if save_lse else None
-
-        head_dim_padded = max(16, triton.next_power_of_2(head_dim))
-        input_precision = "ieee" if query.dtype == torch.float32 else "tf32"
-        even_d = head_dim == head_dim_padded
-        has_far_active = bool(has_far) and seq_len > position_bias.shape[-1]
-        use_wide_far = has_far_active and seq_len > position_bias.shape[-1] + 256
-
-        if batch > 0 and seq_len > 0:
-            _launch_fwd_chunk(
-                query,
-                key,
-                value,
-                position_bias,
-                sinks_3d,
-                first,
-                valid,
-                out,
-                lse_log2,
-                float(scaling),
-                head_dim_padded,
-                even_d,
-                input_precision,
-                gate=output_gate,
-                has_far=has_far_active,
-                use_wide_far=use_wide_far,
-            )
-
-        ctx.save_for_backward(
-            query, key, value, position_bias, sinks_3d, out, lse_log2, first, kv_q_end, valid, output_gate
+        out, tensors, meta = _run_inkling2_attention_fwd(
+            query, key, value, position_bias, sinks, first, valid, scaling, output_gate, has_far, save_lse=save_lse
         )
+        q, k, v, pb, sinks_3d, out_t, lse_log2, first_c, valid_c, gate_c = tensors
+        ctx.save_for_backward(q, k, v, pb, sinks_3d, out_t, lse_log2, first_c, kv_q_end.contiguous(), valid_c, gate_c)
         ctx.scaling = float(scaling)
-        ctx.meta = (head_dim_padded, even_d, input_precision, has_far_active, use_wide_far)
+        ctx.meta = meta
         return out
 
     @staticmethod
@@ -1686,6 +2061,100 @@ class _FusedInkling2Attention(torch.autograd.Function):
         )
 
 
+def _run_inkling2_attention_factorized_fwd(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    relative_states: torch.Tensor,
+    proj: torch.Tensor,
+    sinks: torch.Tensor,
+    first: torch.Tensor,
+    valid: torch.Tensor | None,
+    scaling: float,
+    output_gate: torch.Tensor | None,
+    has_far: bool,
+    *,
+    save_lse: bool,
+):
+    if query.stride(-1) != 1:
+        query = query.contiguous()
+    if key.stride(-1) != 1:
+        key = key.contiguous()
+    if value.stride(-1) != 1:
+        value = value.contiguous()
+    if output_gate is not None and output_gate.stride(-1) != 1:
+        output_gate = output_gate.contiguous()
+    relative_states = relative_states.contiguous()
+    proj = proj.contiguous()
+    sinks_3d = sinks.squeeze(-1)
+    first = first.contiguous()
+    if valid is not None:
+        valid = valid.contiguous()
+
+    batch, heads, seq_len, head_dim = query.shape
+    kv_heads = key.shape[1]
+    group_size = heads // kv_heads
+    d_rel, extent = proj.shape
+    out = torch.empty((batch, seq_len, heads, head_dim), device=query.device, dtype=query.dtype)
+    lse_log2 = torch.empty((batch, heads, seq_len), device=query.device, dtype=torch.float32) if save_lse else None
+
+    head_dim_padded = max(16, triton.next_power_of_2(head_dim))
+    input_precision = "ieee" if query.dtype == torch.float32 else "tf32"
+    even_d = head_dim == head_dim_padded
+    has_far_active = bool(has_far) and seq_len > extent
+    use_wide_far = has_far_active and seq_len > extent + 256
+
+    if batch > 0 and seq_len > 0:
+        b_chunk, kv_chunk = _resolve_factorized_chunks(
+            batch, kv_heads, group_size, seq_len, extent, relative_states.element_size()
+        )
+        max_h_chunk = kv_chunk * group_size
+        bias_buf = torch.empty(
+            (b_chunk * max_h_chunk * seq_len, extent),
+            device=relative_states.device,
+            dtype=relative_states.dtype,
+        )
+        for b0 in range(0, batch, b_chunk):
+            b1 = min(b0 + b_chunk, batch)
+            b_len = b1 - b0
+            first_b = first[b0:b1]
+            valid_b = None if valid is None else valid[b0:b1]
+            for kv0 in range(0, kv_heads, kv_chunk):
+                kv1 = min(kv0 + kv_chunk, kv_heads)
+                h0, h1 = kv0 * group_size, kv1 * group_size
+                h_len = h1 - h0
+                rows = b_len * h_len * seq_len
+                rel_c = relative_states[b0:b1, h0:h1]
+                if b_len > 1 and h_len < heads:
+                    rel_c = rel_c.contiguous()
+                bias_2d = bias_buf[:rows]
+                torch.mm(rel_c.view(rows, d_rel), proj, out=bias_2d)
+                bias_c = bias_2d.view(b_len, h_len, seq_len, extent)
+                _launch_fwd_chunk(
+                    query[b0:b1, h0:h1],
+                    key[b0:b1, kv0:kv1],
+                    value[b0:b1, kv0:kv1],
+                    bias_c,
+                    sinks_3d[b0:b1, h0:h1],
+                    first_b,
+                    valid_b,
+                    out[b0:b1, :, h0:h1],
+                    None if lse_log2 is None else lse_log2[b0:b1, h0:h1],
+                    float(scaling),
+                    head_dim_padded,
+                    even_d,
+                    input_precision,
+                    gate=None if output_gate is None else output_gate[b0:b1, :, h0:h1],
+                    has_far=has_far_active,
+                    use_wide_far=use_wide_far,
+                )
+    return (
+        out,
+        (query, key, value, relative_states, proj, sinks_3d, out, lse_log2, first, valid, output_gate),
+        (head_dim_padded, even_d, input_precision, has_far_active, use_wide_far),
+    )
+
+
 class _FusedInkling2AttentionFactorized(torch.autograd.Function):
     """Chunked attention keeping ``position_bias`` factorized as ``(relative_states, proj)`` for large shapes."""
 
@@ -1705,86 +2174,27 @@ class _FusedInkling2AttentionFactorized(torch.autograd.Function):
         output_gate: torch.Tensor | None = None,
         has_far: bool = False,
     ) -> torch.Tensor:
-        if query.stride(-1) != 1:
-            query = query.contiguous()
-        if key.stride(-1) != 1:
-            key = key.contiguous()
-        if value.stride(-1) != 1:
-            value = value.contiguous()
-        if output_gate is not None and output_gate.stride(-1) != 1:
-            output_gate = output_gate.contiguous()
-        relative_states = relative_states.contiguous()
-        proj = proj.contiguous()
-        sinks_3d = sinks.squeeze(-1)
-        first = first.contiguous()
-        kv_q_end = kv_q_end.contiguous()
-        if valid is not None:
-            valid = valid.contiguous()
-
-        batch, heads, seq_len, head_dim = query.shape
-        kv_heads = key.shape[1]
-        group_size = heads // kv_heads
-        d_rel, extent = proj.shape
-        out = torch.empty((batch, seq_len, heads, head_dim), device=query.device, dtype=query.dtype)
         save_lse = any(ctx.needs_input_grad[:6]) or (output_gate is not None and ctx.needs_input_grad[10])
-        lse_log2 = torch.empty((batch, heads, seq_len), device=query.device, dtype=torch.float32) if save_lse else None
-
-        head_dim_padded = max(16, triton.next_power_of_2(head_dim))
-        input_precision = "ieee" if query.dtype == torch.float32 else "tf32"
-        even_d = head_dim == head_dim_padded
-        has_far_active = bool(has_far) and seq_len > extent
-        use_wide_far = has_far_active and seq_len > extent + 256
-
-        if batch > 0 and seq_len > 0:
-            b_chunk, kv_chunk = _resolve_factorized_chunks(
-                batch, kv_heads, group_size, seq_len, extent, relative_states.element_size()
-            )
-            max_h_chunk = kv_chunk * group_size
-            bias_buf = torch.empty(
-                (b_chunk * max_h_chunk * seq_len, extent),
-                device=relative_states.device,
-                dtype=relative_states.dtype,
-            )
-            for b0 in range(0, batch, b_chunk):
-                b1 = min(b0 + b_chunk, batch)
-                b_len = b1 - b0
-                first_b = first[b0:b1]
-                valid_b = None if valid is None else valid[b0:b1]
-                for kv0 in range(0, kv_heads, kv_chunk):
-                    kv1 = min(kv0 + kv_chunk, kv_heads)
-                    h0, h1 = kv0 * group_size, kv1 * group_size
-                    h_len = h1 - h0
-                    rows = b_len * h_len * seq_len
-                    rel_c = relative_states[b0:b1, h0:h1]
-                    if b_len > 1 and h_len < heads:
-                        rel_c = rel_c.contiguous()
-                    bias_2d = bias_buf[:rows]
-                    torch.mm(rel_c.view(rows, d_rel), proj, out=bias_2d)
-                    bias_c = bias_2d.view(b_len, h_len, seq_len, extent)
-                    _launch_fwd_chunk(
-                        query[b0:b1, h0:h1],
-                        key[b0:b1, kv0:kv1],
-                        value[b0:b1, kv0:kv1],
-                        bias_c,
-                        sinks_3d[b0:b1, h0:h1],
-                        first_b,
-                        valid_b,
-                        out[b0:b1, :, h0:h1],
-                        None if lse_log2 is None else lse_log2[b0:b1, h0:h1],
-                        float(scaling),
-                        head_dim_padded,
-                        even_d,
-                        input_precision,
-                        gate=None if output_gate is None else output_gate[b0:b1, :, h0:h1],
-                        has_far=has_far_active,
-                        use_wide_far=use_wide_far,
-                    )
-
+        out, tensors, meta = _run_inkling2_attention_factorized_fwd(
+            query,
+            key,
+            value,
+            relative_states,
+            proj,
+            sinks,
+            first,
+            valid,
+            scaling,
+            output_gate,
+            has_far,
+            save_lse=save_lse,
+        )
+        q, k, v, rel_c, proj_c, sinks_3d, out_t, lse_log2, first_c, valid_c, gate_c = tensors
         ctx.save_for_backward(
-            query, key, value, relative_states, proj, sinks_3d, out, lse_log2, first, kv_q_end, valid, output_gate
+            q, k, v, rel_c, proj_c, sinks_3d, out_t, lse_log2, first_c, kv_q_end.contiguous(), valid_c, gate_c
         )
         ctx.scaling = float(scaling)
-        ctx.meta = (head_dim_padded, even_d, input_precision, has_far_active, use_wide_far)
+        ctx.meta = meta
         return out
 
     @staticmethod
@@ -1985,6 +2395,10 @@ def fused_inkling2_attention(
 ) -> torch.Tensor:
     """Inkling 2 attention with relative bias, per-query sinks, and optional output sigmoid gate, returning contiguous
     ``[B, L, H, D]``."""
+    if not torch.is_grad_enabled():
+        return _run_inkling2_attention_fwd(
+            query, key, value, position_bias, sinks, first, valid, scaling, output_gate, has_far, save_lse=False
+        )[0]
     return _FusedInkling2Attention.apply(
         query, key, value, position_bias, sinks, first, valid, kv_q_end, scaling, output_gate, has_far
     )
@@ -2006,6 +2420,21 @@ def fused_inkling2_attention_factorized(
 ) -> torch.Tensor:
     """Inkling 2 attention with chunked factorized relative bias and optional output sigmoid gate, returning contiguous
     ``[B, L, H, D]``."""
+    if not torch.is_grad_enabled():
+        return _run_inkling2_attention_factorized_fwd(
+            query,
+            key,
+            value,
+            relative_states,
+            proj,
+            sinks,
+            first,
+            valid,
+            scaling,
+            output_gate,
+            has_far,
+            save_lse=False,
+        )[0]
     return _FusedInkling2AttentionFactorized.apply(
         query, key, value, relative_states, proj, sinks, first, valid, kv_q_end, scaling, output_gate, has_far
     )

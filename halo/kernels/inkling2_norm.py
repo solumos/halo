@@ -9,6 +9,8 @@ import triton
 import triton.language as tl
 from torch.autograd.function import once_differentiable
 
+from halo.kernels.triton_launch import launch_triton_kernel
+
 _SUPPORTED_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 _MAX_HEAD_DIM = 1024
 # A kernel reads a module-level value only as a constexpr.
@@ -305,32 +307,40 @@ def _l2_clip_bwd_kernel(
         tl.store(ds_part_ptr + (tok_block * num_heads + head) * dim + cols, ds, mask=col_mask)
 
 
+def _launch_unweighted_rms_norm_fwd(
+    hidden_states: torch.Tensor, eps: float, *, save_inv_rms: bool
+) -> tuple[torch.Tensor, torch.Tensor, int, int]:
+    orig_shape = hidden_states.shape
+    dim = orig_shape[-1]
+    x = hidden_states.contiguous().view(-1, dim)
+    n_rows = x.shape[0]
+    out = torch.empty_like(x)
+    inv_rms = torch.empty((n_rows,), device=x.device, dtype=torch.float32) if save_inv_rms else out
+    block_d = triton.next_power_of_2(max(dim, 16))
+    block_r = _block_rows(block_d)
+    if n_rows > 0 and dim > 0:
+        grid = (triton.cdiv(n_rows, block_r),)
+        _unweighted_rms_norm_fwd_kernel[grid](
+            x,
+            out,
+            inv_rms,
+            n_rows,
+            dim,
+            eps,
+            SAVE_INV_RMS=save_inv_rms,
+            EVEN_D=dim == block_d,
+            BLOCK_R=block_r,
+            BLOCK_D=block_d,
+        )
+    return out, inv_rms, block_d, block_r
+
+
 class _FusedUnweightedRMSNorm(torch.autograd.Function):
     @staticmethod
     def forward(ctx, hidden_states: torch.Tensor, eps: float) -> torch.Tensor:
         orig_shape = hidden_states.shape
-        dim = orig_shape[-1]
-        x = hidden_states.contiguous().view(-1, dim)
-        n_rows = x.shape[0]
-        out = torch.empty_like(x)
         save_inv_rms = ctx.needs_input_grad[0]
-        inv_rms = torch.empty((n_rows,), device=x.device, dtype=torch.float32) if save_inv_rms else out
-        block_d = triton.next_power_of_2(max(dim, 16))
-        block_r = _block_rows(block_d)
-        if n_rows > 0 and dim > 0:
-            grid = (triton.cdiv(n_rows, block_r),)
-            _unweighted_rms_norm_fwd_kernel[grid](
-                x,
-                out,
-                inv_rms,
-                n_rows,
-                dim,
-                eps,
-                SAVE_INV_RMS=save_inv_rms,
-                EVEN_D=dim == block_d,
-                BLOCK_R=block_r,
-                BLOCK_D=block_d,
-            )
+        out, inv_rms, block_d, block_r = _launch_unweighted_rms_norm_fwd(hidden_states, eps, save_inv_rms=save_inv_rms)
         if save_inv_rms:
             ctx.save_for_backward(out, inv_rms)
         ctx.orig_shape = orig_shape
@@ -363,6 +373,128 @@ class _FusedUnweightedRMSNorm(torch.autograd.Function):
         return dx.view(ctx.orig_shape), None
 
 
+def _launch_l2_clip_fwd(
+    hidden_states: torch.Tensor,
+    scale: torch.Tensor | None,
+    position_ids: torch.Tensor | None,
+    threshold: float,
+    alpha: float,
+    n_floor: float,
+    transpose_out: bool,
+    *,
+    save_norm: bool,
+):
+    orig_shape = hidden_states.shape
+    dim = orig_shape[-1]
+    has_scale = scale is not None
+    has_log_scale = position_ids is not None
+    if has_log_scale or transpose_out:
+        batch, seq_len, num_heads, _ = orig_shape
+        n_tokens = batch * seq_len
+        x = hidden_states.contiguous().view(n_tokens, num_heads, dim)
+        if has_log_scale:
+            pos = position_ids.contiguous()
+            pos_b_stride = pos.stride(0) if pos.shape[0] > 1 else 0
+            pos_s_stride = pos.stride(1)
+        else:
+            pos = None
+            pos_b_stride = 0
+            pos_s_stride = 0
+    elif has_scale:
+        batch = 1
+        num_heads = scale.shape[0]
+        n_tokens = math.prod(orig_shape[:-2])
+        x = hidden_states.contiguous().view(n_tokens, num_heads, dim)
+        seq_len = n_tokens
+        pos = None
+        pos_b_stride = 0
+        pos_s_stride = 0
+    else:
+        batch = 1
+        num_heads = 1
+        n_tokens = math.prod(orig_shape[:-1])
+        x = hidden_states.contiguous().view(n_tokens, 1, dim)
+        seq_len = n_tokens
+        pos = None
+        pos_b_stride = 0
+        pos_s_stride = 0
+
+    has_multi_batch = batch > 1 and (has_log_scale or transpose_out)
+    scale_c = scale.contiguous() if has_scale else None
+    out = (
+        torch.empty((batch, num_heads, seq_len, dim), device=x.device, dtype=x.dtype)
+        if transpose_out
+        else torch.empty_like(x)
+    )
+    norm_buf = torch.empty((num_heads, n_tokens), device=x.device, dtype=torch.float32) if save_norm else out
+    block_d = triton.next_power_of_2(max(dim, 16))
+    block_r = _block_rows(block_d)
+    if n_tokens > 0 and num_heads > 0 and dim > 0:
+        grid = (num_heads, triton.cdiv(n_tokens, block_r))
+        scale_arg = scale_c if has_scale else x
+        pos_arg = pos if has_log_scale else x
+        evict_streaming = dim * x.element_size() >= 128
+        dev_idx = x.device.index if x.device.type == "cuda" else -1
+        align_or = (
+            ((x.data_ptr() | scale_arg.data_ptr() | pos_arg.data_ptr() | out.data_ptr() | norm_buf.data_ptr()) & 15)
+            | int(dim == 1)
+            | ((n_tokens | seq_len | num_heads | dim | pos_b_stride | pos_s_stride) >> 31)
+        )
+        launch_triton_kernel(
+            _l2_clip_fwd_kernel,
+            grid,
+            (
+                _l2_clip_fwd_kernel,
+                dev_idx,
+                x.dtype,
+                scale_arg.dtype,
+                pos_arg.dtype,
+                out.dtype,
+                norm_buf.dtype,
+                (dim & 15) == 0,
+                has_scale,
+                has_log_scale,
+                has_multi_batch,
+                transpose_out,
+                save_norm,
+                dim == block_d,
+                evict_streaming,
+                block_r,
+                block_d,
+            ),
+            dev_idx,
+            align_or,
+            (
+                x,
+                scale_arg,
+                pos_arg,
+                out,
+                norm_buf,
+                n_tokens,
+                seq_len,
+                num_heads,
+                dim,
+                pos_b_stride,
+                pos_s_stride,
+                threshold,
+                alpha,
+                n_floor,
+            ),
+            {
+                "HAS_SCALE": has_scale,
+                "HAS_LOG_SCALE": has_log_scale,
+                "HAS_MULTI_BATCH": has_multi_batch,
+                "TRANSPOSE_OUT": transpose_out,
+                "SAVE_NORM": save_norm,
+                "EVEN_D": dim == block_d,
+                "EVICT_STREAMING": evict_streaming,
+                "BLOCK_R": block_r,
+                "BLOCK_D": block_d,
+            },
+        )
+    return out, x, norm_buf, scale_c, pos, seq_len, pos_b_stride, pos_s_stride, has_multi_batch, block_d, block_r
+
+
 class _FusedL2Clip(torch.autograd.Function):
     @staticmethod
     def forward(
@@ -375,89 +507,24 @@ class _FusedL2Clip(torch.autograd.Function):
         n_floor: float,
         transpose_out: bool,
     ) -> torch.Tensor:
-        orig_shape = hidden_states.shape
-        dim = orig_shape[-1]
         has_scale = scale is not None
         has_log_scale = position_ids is not None
-        if has_log_scale or transpose_out:
-            batch, seq_len, num_heads, _ = orig_shape
-            n_tokens = batch * seq_len
-            x = hidden_states.contiguous().view(n_tokens, num_heads, dim)
-            if has_log_scale:
-                pos = position_ids.contiguous()
-                pos_b_stride = pos.stride(0) if pos.shape[0] > 1 else 0
-                pos_s_stride = pos.stride(1)
-            else:
-                pos = None
-                pos_b_stride = 0
-                pos_s_stride = 0
-        elif has_scale:
-            batch = 1
-            num_heads = scale.shape[0]
-            n_tokens = math.prod(orig_shape[:-2])
-            x = hidden_states.contiguous().view(n_tokens, num_heads, dim)
-            seq_len = n_tokens
-            pos = None
-            pos_b_stride = 0
-            pos_s_stride = 0
-        else:
-            batch = 1
-            num_heads = 1
-            n_tokens = math.prod(orig_shape[:-1])
-            x = hidden_states.contiguous().view(n_tokens, 1, dim)
-            seq_len = n_tokens
-            pos = None
-            pos_b_stride = 0
-            pos_s_stride = 0
-
-        has_multi_batch = batch > 1 and (has_log_scale or transpose_out)
-        scale_c = scale.contiguous() if has_scale else None
-        out = (
-            torch.empty((batch, num_heads, seq_len, dim), device=x.device, dtype=x.dtype)
-            if transpose_out
-            else torch.empty_like(x)
-        )
         from_out = (
             (not has_scale or not ctx.needs_input_grad[1]) and (not has_log_scale or alpha >= 0.0) and threshold > 0
         )
         save_norm = from_out and ctx.needs_input_grad[0]
-        norm_buf = torch.empty((num_heads, n_tokens), device=x.device, dtype=torch.float32) if save_norm else out
-        block_d = triton.next_power_of_2(max(dim, 16))
-        block_r = _block_rows(block_d)
-        if n_tokens > 0 and num_heads > 0 and dim > 0:
-            grid = (num_heads, triton.cdiv(n_tokens, block_r))
-            _l2_clip_fwd_kernel[grid](
-                x,
-                scale_c if has_scale else x,
-                pos if has_log_scale else x,
-                out,
-                norm_buf,
-                n_tokens,
-                seq_len,
-                num_heads,
-                dim,
-                pos_b_stride,
-                pos_s_stride,
-                threshold,
-                alpha,
-                n_floor,
-                HAS_SCALE=has_scale,
-                HAS_LOG_SCALE=has_log_scale,
-                HAS_MULTI_BATCH=has_multi_batch,
-                TRANSPOSE_OUT=transpose_out,
-                SAVE_NORM=save_norm,
-                EVEN_D=dim == block_d,
-                EVICT_STREAMING=dim * x.element_size() >= 128,
-                BLOCK_R=block_r,
-                BLOCK_D=block_d,
+        out, x, norm_buf, scale_c, pos, seq_len, pos_b_stride, pos_s_stride, has_multi_batch, block_d, block_r = (
+            _launch_l2_clip_fwd(
+                hidden_states, scale, position_ids, threshold, alpha, n_floor, transpose_out, save_norm=save_norm
             )
+        )
         if save_norm:
             ctx.save_for_backward(out, norm_buf, scale_c, pos)
         else:
             ctx.save_for_backward(x, None, scale_c, pos)
         ctx.from_out = save_norm
         ctx.x_shape = x.shape
-        ctx.orig_shape = orig_shape
+        ctx.orig_shape = hidden_states.shape
         ctx.seq_len = seq_len
         ctx.pos_b_stride = pos_b_stride
         ctx.pos_s_stride = pos_s_stride
@@ -468,7 +535,7 @@ class _FusedL2Clip(torch.autograd.Function):
         ctx.transpose_out = transpose_out
         ctx.block_d = block_d
         ctx.block_r = block_r
-        return out if transpose_out else out.view(orig_shape)
+        return out if transpose_out else out.view(hidden_states.shape)
 
     @staticmethod
     @once_differentiable
@@ -494,35 +561,90 @@ class _FusedL2Clip(torch.autograd.Function):
         if n_tokens > 0 and num_heads > 0 and dim > 0:
             grid = (num_heads, num_blocks)
             bwd_warps = 8 if ctx.block_d >= 128 else 4
-            _l2_clip_bwd_kernel[grid](
-                x_or_out,
-                norm_buf if from_out else x_or_out,
-                scale_c if has_scale else x_or_out,
-                pos if has_log_scale else x_or_out,
-                dy,
-                dx if dx is not None else dy,
-                ds_part if ds_part is not None else dy,
-                n_tokens,
-                ctx.seq_len,
-                num_heads,
-                dim,
-                ctx.pos_b_stride,
-                ctx.pos_s_stride,
-                ctx.threshold,
-                ctx.alpha,
-                ctx.n_floor,
-                HAS_SCALE=has_scale,
-                HAS_LOG_SCALE=has_log_scale,
-                HAS_MULTI_BATCH=ctx.has_multi_batch,
-                TRANSPOSE_OUT=transpose_out,
-                FROM_OUT=from_out,
-                WRITE_X=need_x,
-                WRITE_SCALE=need_s and not from_out,
-                EVEN_D=dim == ctx.block_d,
-                EVICT_STREAMING=dim * x_or_out.element_size() >= 128,
-                BLOCK_R=ctx.block_r,
-                BLOCK_D=ctx.block_d,
-                num_warps=bwd_warps,
+            norm_arg = norm_buf if from_out else x_or_out
+            scale_arg = scale_c if has_scale else x_or_out
+            pos_arg = pos if has_log_scale else x_or_out
+            dx_arg = dx if dx is not None else dy
+            ds_arg = ds_part if ds_part is not None else dy
+            evict_streaming = dim * x_or_out.element_size() >= 128
+            dev_idx = x_or_out.device.index if x_or_out.device.type == "cuda" else -1
+            align_or = (
+                (
+                    (
+                        x_or_out.data_ptr()
+                        | norm_arg.data_ptr()
+                        | scale_arg.data_ptr()
+                        | pos_arg.data_ptr()
+                        | dy.data_ptr()
+                        | dx_arg.data_ptr()
+                        | ds_arg.data_ptr()
+                    )
+                    & 15
+                )
+                | int(dim == 1)
+                | ((n_tokens | ctx.seq_len | num_heads | dim | ctx.pos_b_stride | ctx.pos_s_stride) >> 31)
+            )
+            launch_triton_kernel(
+                _l2_clip_bwd_kernel,
+                grid,
+                (
+                    _l2_clip_bwd_kernel,
+                    dev_idx,
+                    x_or_out.dtype,
+                    norm_arg.dtype,
+                    scale_arg.dtype,
+                    pos_arg.dtype,
+                    dy.dtype,
+                    dx_arg.dtype,
+                    ds_arg.dtype,
+                    (dim & 15) == 0,
+                    has_scale,
+                    has_log_scale,
+                    ctx.has_multi_batch,
+                    transpose_out,
+                    from_out,
+                    need_x,
+                    need_s and not from_out,
+                    dim == ctx.block_d,
+                    evict_streaming,
+                    ctx.block_r,
+                    ctx.block_d,
+                    bwd_warps,
+                ),
+                dev_idx,
+                align_or,
+                (
+                    x_or_out,
+                    norm_arg,
+                    scale_arg,
+                    pos_arg,
+                    dy,
+                    dx_arg,
+                    ds_arg,
+                    n_tokens,
+                    ctx.seq_len,
+                    num_heads,
+                    dim,
+                    ctx.pos_b_stride,
+                    ctx.pos_s_stride,
+                    ctx.threshold,
+                    ctx.alpha,
+                    ctx.n_floor,
+                ),
+                {
+                    "HAS_SCALE": has_scale,
+                    "HAS_LOG_SCALE": has_log_scale,
+                    "HAS_MULTI_BATCH": ctx.has_multi_batch,
+                    "TRANSPOSE_OUT": transpose_out,
+                    "FROM_OUT": from_out,
+                    "WRITE_X": need_x,
+                    "WRITE_SCALE": need_s and not from_out,
+                    "EVEN_D": dim == ctx.block_d,
+                    "EVICT_STREAMING": evict_streaming,
+                    "BLOCK_R": ctx.block_r,
+                    "BLOCK_D": ctx.block_d,
+                    "num_warps": bwd_warps,
+                },
             )
         ds = None
         if need_s:
@@ -552,6 +674,10 @@ def supports_fused_inkling2_norm(hidden_states: torch.Tensor, *extra: torch.Tens
 
 def fused_unweighted_rms_norm(hidden_states: torch.Tensor, eps: float) -> torch.Tensor:
     """``(x.float() * rsqrt(x.float().square().mean(-1, keepdim=True) + eps)).to(x.dtype)`` in one fused pass."""
+    if not torch.is_grad_enabled() or not hidden_states.requires_grad:
+        return _launch_unweighted_rms_norm_fwd(hidden_states, float(eps), save_inv_rms=False)[0].view(
+            hidden_states.shape
+        )
     return _FusedUnweightedRMSNorm.apply(hidden_states, float(eps))
 
 
@@ -567,15 +693,11 @@ def fused_l2_clip(
 ) -> torch.Tensor:
     """Fused ``L2Clip`` / ``ScaledL2Clip`` / ``LogScaledL2Clip`` in fp32, returned in ``hidden_states.dtype`` (in
     ``[B, H, L, D]`` layout when ``transpose_out=True``)."""
-    return _FusedL2Clip.apply(
-        hidden_states,
-        scale,
-        position_ids,
-        float(threshold),
-        float(log_scaling_alpha),
-        float(log_scaling_n_floor),
-        transpose_out,
-    )
+    th, al, nf = float(threshold), float(log_scaling_alpha), float(log_scaling_n_floor)
+    if not torch.is_grad_enabled() or not (hidden_states.requires_grad or (scale is not None and scale.requires_grad)):
+        out = _launch_l2_clip_fwd(hidden_states, scale, position_ids, th, al, nf, transpose_out, save_norm=False)[0]
+        return out if transpose_out else out.view(hidden_states.shape)
+    return _FusedL2Clip.apply(hidden_states, scale, position_ids, th, al, nf, transpose_out)
 
 
 def warm_inkling2_norm_kernels(

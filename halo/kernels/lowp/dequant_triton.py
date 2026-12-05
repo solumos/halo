@@ -8,6 +8,7 @@ import triton.language as tl
 
 from halo.kernels.lowp.fake_quant_triton import mul_rn, pow2
 from halo.kernels.lowp.quantization import E8M0_BIAS, E8M0_NAN
+from halo.kernels.triton_launch import launch_triton_kernel
 
 # Output elements per K-axis alignment requirement: divides 2304 and 4608 and aligns 16- and 32-element scale blocks.
 FUSED_DEQUANT_BLOCK = 256
@@ -235,36 +236,66 @@ def dequantize_bank_triton(
     scales_c = scales if scales.is_contiguous() else scales.contiguous()
     even_elems = is_even_dequant_bank(rows_per_expert, in_features)
     grid = (triton.cdiv(rows_per_expert * in_features, _DEQUANT_BLOCK_ELEMS), num_experts)
+    dev_idx = data_c.device.index if data_c.device.type == "cuda" else -1
+    int_hi = (rows_per_expert | has_offs) >> 31
     if quant_format == "nvfp4":
         global_c = (
             global_scale
             if (global_scale.dtype == torch.float32 and global_scale.is_contiguous())
             else global_scale.float().contiguous()
         )
-        _nvfp4_bank_kernel[grid](
-            data_c,
-            scales_c,
-            global_c,
-            offs_arg,
-            out,
-            rows_per_expert,
-            has_offs,
-            K=in_features,
-            BLOCK_ELEMS=_DEQUANT_BLOCK_ELEMS,
-            EVEN_ELEMS=even_elems,
-            num_warps=_DEQUANT_NUM_WARPS,
+        align_or = ((data_c.data_ptr() | scales_c.data_ptr() | out.data_ptr()) & 15) | int_hi
+        launch_triton_kernel(
+            _nvfp4_bank_kernel,
+            grid,
+            (
+                _nvfp4_bank_kernel,
+                dev_idx,
+                data_c.dtype,
+                scales_c.dtype,
+                global_c.dtype,
+                offs_arg.dtype,
+                out.dtype,
+                in_features,
+                _DEQUANT_BLOCK_ELEMS,
+                even_elems,
+                _DEQUANT_NUM_WARPS,
+            ),
+            dev_idx,
+            align_or,
+            (data_c, scales_c, global_c, offs_arg, out, rows_per_expert, has_offs),
+            {
+                "K": in_features,
+                "BLOCK_ELEMS": _DEQUANT_BLOCK_ELEMS,
+                "EVEN_ELEMS": even_elems,
+                "num_warps": _DEQUANT_NUM_WARPS,
+            },
         )
     else:
-        _mxfp8_bank_kernel[grid](
-            data_c,
-            scales_c,
-            offs_arg,
-            out,
-            rows_per_expert,
-            has_offs,
-            K=in_features,
-            BLOCK_ELEMS=_DEQUANT_BLOCK_ELEMS,
-            EVEN_ELEMS=even_elems,
-            num_warps=_DEQUANT_NUM_WARPS,
+        align_or = ((data_c.data_ptr() | out.data_ptr()) & 15) | int_hi
+        launch_triton_kernel(
+            _mxfp8_bank_kernel,
+            grid,
+            (
+                _mxfp8_bank_kernel,
+                dev_idx,
+                data_c.dtype,
+                scales_c.dtype,
+                offs_arg.dtype,
+                out.dtype,
+                in_features,
+                _DEQUANT_BLOCK_ELEMS,
+                even_elems,
+                _DEQUANT_NUM_WARPS,
+            ),
+            dev_idx,
+            align_or,
+            (data_c, scales_c, offs_arg, out, rows_per_expert, has_offs),
+            {
+                "K": in_features,
+                "BLOCK_ELEMS": _DEQUANT_BLOCK_ELEMS,
+                "EVEN_ELEMS": even_elems,
+                "num_warps": _DEQUANT_NUM_WARPS,
+            },
         )
     return out
