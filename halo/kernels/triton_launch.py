@@ -26,12 +26,6 @@ def _current_cuda_device() -> int:
     return torch.cuda.current_device()
 
 
-def _current_raw_stream(device_index: int) -> int:
-    if _C_GET_RAW_STREAM is not None and torch.cuda.current_stream is _ORIG_CURRENT_STREAM:
-        return _C_GET_RAW_STREAM(device_index)
-    return torch.cuda.current_stream(device_index).cuda_stream
-
-
 def _hook_is_active(hook) -> bool:
     if hook is None:
         return False
@@ -77,17 +71,10 @@ def _bound_prefix_matches(bound_vals: tuple, runtime_args: tuple) -> bool:
     return True
 
 
-def _device_cache_live(jit_fn: JITFunction, device_index: int, cached_dev_cache) -> bool:
-    cur = jit_fn.device_caches.get(device_index)
-    if cur is not cached_dev_cache:
-        return False
-    bins = cached_dev_cache[0]
-    if bins is not None and len(bins) == 0:
-        stale = [k for k, v in _compiled_launches.items() if v[-1] is cached_dev_cache]
-        for k in stale:
-            _compiled_launches.pop(k, None)
-        return False
-    return True
+def _evict_stale_device_cache(cached_dev_cache) -> None:
+    stale = [k for k, v in _compiled_launches.items() if v[-1] is cached_dev_cache]
+    for k in stale:
+        _compiled_launches.pop(k, None)
 
 
 def clear_triton_launch_cache() -> None:
@@ -115,17 +102,35 @@ def try_direct_launch(
     rt = _RT_KNOBS
     if rt.interpret or rt.debug or _IS_COMPILING() or _COMP_KNOBS.instrumentation_mode or jit_fn.pre_run_hooks:
         return False
-    for hook in (rt.launch_enter_hook, rt.launch_exit_hook, rt.add_stages_inspection_hook):
-        if hook is not None:
-            calls = getattr(hook, "calls", None)
-            if calls is None or calls:
-                return False
+    h = rt.launch_enter_hook
+    if h is not None:
+        calls = getattr(h, "calls", None)
+        if calls is None or calls:
+            return False
+    h = rt.launch_exit_hook
+    if h is not None:
+        calls = getattr(h, "calls", None)
+        if calls is None or calls:
+            return False
+    h = rt.add_stages_inspection_hook
+    if h is not None:
+        calls = getattr(h, "calls", None)
+        if calls is None or calls:
+            return False
     cur_dev = (
         _C_GET_DEVICE()
         if (_C_GET_DEVICE is not None and torch.cuda.current_device is _ORIG_CURRENT_DEVICE)
         else torch.cuda.current_device()
     )
-    if device_index != cur_dev or not _device_cache_live(jit_fn, device_index, entry[-1]):
+    if device_index != cur_dev:
+        return False
+    cached_dev = entry[-1]
+    if jit_fn.device_caches.get(device_index) is not cached_dev:
+        _evict_stale_device_cache(cached_dev)
+        return False
+    bins = cached_dev[0]
+    if bins is not None and not bins:
+        _evict_stale_device_cache(cached_dev)
         return False
     if gx <= 0 or gy <= 0 or gz <= 0:
         return True

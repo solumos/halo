@@ -13,6 +13,7 @@ import pytest
 import torch
 import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
 import triton
+from peft import LoraConfig, inject_adapter_in_model
 from torch.nn.attention import flex_attention as flex_attention_module
 from torch.nn.attention.flex_attention import create_block_mask, create_mask, flex_attention
 from triton.backends.compiler import GPUTarget
@@ -988,6 +989,423 @@ def test_static_triton_attention_schedule_cache():
         assert len(kernel._static_triton_schedules) == kernel._MAX_STATIC_TRITON_SCHEDULES
     finally:
         kernel._static_triton_schedules.clear()
+
+
+def test_attn_fusion_plan_hit_live_weights_and_invalidation():
+    """``_try_run_attn_fusion_plan`` matches unfused PEFT projections + backward grads, picks up live weight updates
+    without stale caching, validates ``o_slot``, and invalidates on every unsafe adapter/hook/FSDP/weight mutation."""
+    torch.manual_seed(0)
+
+    class _FakeFSDPLinear(torch.nn.Linear):
+        def _get_fsdp_state(self):
+            return self._fake_state
+
+    model = _model(dtype=torch.float32)
+    attn_mod = model.model.layers[0].self_attn
+    for p in attn_mod.parameters():
+        p.requires_grad_(False)
+    fsdp_group = types.SimpleNamespace(
+        is_unsharded=True,
+        fsdp_params=[types.SimpleNamespace(sharded_param=torch.nn.Parameter(torch.zeros(2, 2), requires_grad=False))],
+    )
+    fake_state = types.SimpleNamespace(_fsdp_param_group=fsdp_group)
+    q_base = _FakeFSDPLinear(attn_mod.q_proj.linear.in_features, attn_mod.q_proj.linear.out_features, bias=False)
+    q_base.weight.data.copy_(attn_mod.q_proj.linear.weight.data)
+    q_base.weight.requires_grad_(False)
+    q_base._fake_state = fake_state
+    attn_mod.q_proj.linear = q_base
+
+    lora_cfg = LoraConfig(r=4, lora_alpha=8, target_modules=["linear"], lora_dropout=0.0)
+    inject_adapter_in_model(lora_cfg, attn_mod)
+    for name, p in attn_mod.named_parameters():
+        p.requires_grad_("lora_" in name)
+        if "lora_B" in name:
+            torch.nn.init.normal_(p, std=0.05)
+
+    x = torch.randn(2, 8, attn_mod.q_proj.linear.in_features, dtype=torch.float32, requires_grad=True)
+    q_lin = attn_mod.q_proj.linear
+    k_lin = attn_mod.k_proj.linear
+    o_lin = attn_mod.o_proj.linear
+    sink_lin = attn_mod.sink_proj
+    gate_lin = attn_mod.o_proj.gate_proj
+
+    fsdp_groups: list[object] = []
+    fsdp_seen: set[int] = set()
+    hook_mods: list[torch.nn.Module] = [attn_mod.q_proj, attn_mod.k_proj]
+    slots: list[inkling2_family._AttnFusionSlot] = []
+    for lin in (q_lin, k_lin, sink_lin, gate_lin):
+        if hasattr(lin, "lora_A"):
+            ad = lin.active_adapters[0]
+            spec = (
+                lin.base_layer.weight,
+                lin.lora_A[ad].weight,
+                lin.lora_B[ad].weight,
+                float(lin.scaling[ad]),
+                x.dtype,
+            )
+        else:
+            spec = (lin.weight, None, None, 0.0, x.dtype)
+        slots.append(inkling2_family._build_attn_fusion_slot(lin, spec, fsdp_groups, fsdp_seen, hook_mods))
+    ad_o = o_lin.active_adapters[0]
+    o_slot = inkling2_family._build_attn_fusion_slot(
+        o_lin,
+        (
+            o_lin.base_layer.weight,
+            o_lin.lora_A[ad_o].weight,
+            o_lin.lora_B[ad_o].weight,
+            float(o_lin.scaling[ad_o]),
+            x.dtype,
+        ),
+        fsdp_groups,
+        fsdp_seen,
+        hook_mods,
+    )
+    key = ("test_key", x.device, x.dtype)
+    mod_refs = (q_lin, k_lin, sink_lin, gate_lin, o_lin)
+    plan = inkling2_family._AttnFusionPlan(
+        key=key,
+        mod_refs=mod_refs,
+        slots=tuple(slots),
+        slot_pos=(0, 1, -1, -1, -1, -1, 2, 3),
+        fsdp_groups=tuple(fsdp_groups),
+        hook_modules=tuple(hook_mods),
+        compute_dtype=torch.float32,
+        strict_dtype=True,
+        k_sconv=None,
+        v_sconv=None,
+        o_slot=o_slot,
+    )
+
+    res = inkling2_family._try_run_attn_fusion_plan(plan, x, key, mod_refs)
+    assert res is not None
+    raw_outs, o_spec, _, _ = res
+    assert o_spec is not None
+    ref_outs = (q_lin(x), k_lin(x), sink_lin(x), gate_lin(x))
+    for got, ref in zip(raw_outs, ref_outs, strict=True):
+        torch.testing.assert_close(got, ref, rtol=1e-4, atol=1e-5)
+
+    loss_fused = sum(t.square().mean() for t in raw_outs)
+    grads_fused = torch.autograd.grad(
+        loss_fused, (x, q_lin.lora_A["default"].weight, q_lin.lora_B["default"].weight, k_lin.lora_A["default"].weight)
+    )
+    loss_ref = sum(t.square().mean() for t in ref_outs)
+    grads_ref = torch.autograd.grad(
+        loss_ref, (x, q_lin.lora_A["default"].weight, q_lin.lora_B["default"].weight, k_lin.lora_A["default"].weight)
+    )
+    for gf, gr in zip(grads_fused, grads_ref, strict=True):
+        torch.testing.assert_close(gf, gr, rtol=1e-4, atol=1e-5)
+
+    # Live weight mutation (in-place LoRA update + base weight reassignment) MUST stay a hit and reflect new weights.
+    with torch.no_grad():
+        q_lin.lora_A["default"].weight.add_(0.25)
+        q_lin.base_layer.weight = torch.nn.Parameter(q_lin.base_layer.weight.data * 2.0, requires_grad=False)
+    res2 = inkling2_family._try_run_attn_fusion_plan(plan, x, key, mod_refs)
+    assert res2 is not None
+    torch.testing.assert_close(res2[0][0], q_lin(x), rtol=1e-4, atol=1e-5)
+
+    # Every unsafe mutation must invalidate (return None) and restore cleanly afterward.
+    def _assert_invalid():
+        assert inkling2_family._try_run_attn_fusion_plan(plan, x, key, mod_refs) is None
+
+    assert inkling2_family._try_run_attn_fusion_plan(plan, x, ("wrong",), mod_refs) is None
+    assert inkling2_family._try_run_attn_fusion_plan(plan, x, key, (*mod_refs[:-1], None)) is None
+
+    fsdp_group.is_unsharded = False
+    _assert_invalid()
+    fsdp_group.is_unsharded = True
+
+    h = q_lin.register_forward_hook(lambda *_a: None)
+    _assert_invalid()
+    h.remove()
+
+    q_lin.forward = q_lin.forward
+    _assert_invalid()
+    del q_lin.__dict__["forward"]
+
+    q_lin.enable_adapters(False)
+    _assert_invalid()
+    q_lin.enable_adapters(True)
+
+    q_lin.merge()
+    _assert_invalid()
+    q_lin.unmerge()
+
+    q_lin.fan_in_fan_out = True
+    _assert_invalid()
+    q_lin.fan_in_fan_out = False
+
+    prev_active = list(q_lin._active_adapter)
+    q_lin._active_adapter = ["default", "alt"]
+    _assert_invalid()
+    q_lin._active_adapter = ["alt"]
+    _assert_invalid()
+    q_lin._active_adapter = prev_active
+
+    orig_base = q_lin.base_layer
+    q_lin.base_layer = torch.nn.Linear(orig_base.in_features, orig_base.out_features, bias=False)
+    _assert_invalid()
+    q_lin.base_layer = orig_base
+
+    q_lin.base_layer.weight.requires_grad_(True)
+    _assert_invalid()
+    q_lin.base_layer.weight.requires_grad_(False)
+
+    q_lin.base_layer.weight._local_tensor = q_lin.base_layer.weight.data
+    _assert_invalid()
+    delattr(q_lin.base_layer.weight, "_local_tensor")
+
+    orig_a = q_lin.lora_A["default"]
+    q_lin.lora_A["default"] = torch.nn.Linear(orig_a.in_features, orig_a.out_features, bias=False)
+    _assert_invalid()
+    q_lin.lora_A["default"] = orig_a
+
+    orig_drop = q_lin.lora_dropout["default"]
+    q_lin.lora_dropout["default"] = torch.nn.Dropout(0.1)
+    _assert_invalid()
+    q_lin.lora_dropout["default"] = orig_drop
+
+    orig_scale = q_lin.scaling["default"]
+    q_lin.scaling["default"] = 99.0
+    _assert_invalid()
+    q_lin.scaling["default"] = orig_scale
+
+    q_lin.use_dora["default"] = True
+    _assert_invalid()
+    q_lin.use_dora["default"] = False
+
+    # Mutating o_slot also invalidates the plan.
+    o_lin.enable_adapters(False)
+    _assert_invalid()
+    o_lin.enable_adapters(True)
+    assert inkling2_family._try_run_attn_fusion_plan(plan, x, key, mod_refs) is not None
+
+
+def test_frozen_embed_leaf_detaches_blocks0_and_layer0_safely():
+    """Frozen ``embed_tokens`` under reentrant GC detaches ``blocks[0]`` and Layer 0 input with exact LoRA grad parity,
+    while preserving gradients for user ``inputs_embeds``, ``disable_adapters``/``merged`` Layer 0, and backward hooks."""
+    torch.manual_seed(0)
+    apply_inkling2_patches()
+
+    def _build_lora_model():
+        m = tiny_family_model(TINY_MOE_FAMILIES["inkling2_text"])
+        m.config._attn_implementation = "eager"
+        for p in m.parameters():
+            p.requires_grad_(False)
+        lora_cfg = LoraConfig(r=4, lora_alpha=8, target_modules=["linear"], lora_dropout=0.0)
+        for layer in m.model.layers:
+            inject_adapter_in_model(lora_cfg, layer.self_attn)
+        for name, p in m.named_parameters():
+            p.requires_grad_("lora_" in name)
+            if "lora_B" in name:
+                torch.nn.init.normal_(p, std=0.05)
+        return m
+
+    ids = torch.randint(0, 32, (2, 10))
+    ref_model = _build_lora_model()
+    gc_model = _build_lora_model()
+    gc_model.load_state_dict(ref_model.state_dict())
+    gc_model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": True})
+    gc_model.enable_input_require_grads()
+
+    # Reference (no GC) gradients.
+    ref_out = ref_model(input_ids=ids, use_cache=False).logits
+    ref_out.square().mean().backward()
+    ref_grads = {n: p.grad.detach().clone() for n, p in ref_model.named_parameters() if p.requires_grad}
+
+    # Observe Layer 0 self_attn input (output of frozen input_layernorm; attaching to input_layernorm would disable
+    # detach via _has_module_hooks) and Layer 1 blocks[0] (passed positionally as args[1]).
+    l0_attn_in_req: list[bool] = []
+    l1_b0_req: list[bool] = []
+    h0 = gc_model.model.layers[0].self_attn.register_forward_pre_hook(
+        lambda _m, _args, kw: l0_attn_in_req.append(kw["hidden_states"].requires_grad),
+        with_kwargs=True,
+    )
+    h1 = gc_model.model.layers[1].register_forward_pre_hook(
+        lambda _m, args: l1_b0_req.append(len(args) >= 2 and args[1].requires_grad),
+    )
+    try:
+        gc_out = gc_model(input_ids=ids, use_cache=False).logits
+        gc_out.square().mean().backward()
+    finally:
+        h0.remove()
+        h1.remove()
+
+    assert l0_attn_in_req and all(not r for r in l0_attn_in_req), f"Layer 0 input not detached: {l0_attn_in_req}"
+    assert l1_b0_req and all(not r for r in l1_b0_req), f"blocks[0] not detached: {l1_b0_req}"
+    for n, p in gc_model.named_parameters():
+        if p.requires_grad:
+            assert p.grad is not None and p.grad.abs().max().item() > 0
+            torch.testing.assert_close(p.grad, ref_grads[n], rtol=1e-4, atol=1e-5)
+
+    # User-supplied inputs_embeds with requires_grad=True MUST receive exact gradients (never detached).
+    gc_model.zero_grad(set_to_none=True)
+    ref_model.zero_grad(set_to_none=True)
+    user_emb_ref = ref_model.get_input_embeddings()(ids).detach().requires_grad_(True)
+    ref_model(inputs_embeds=user_emb_ref, use_cache=False).logits.square().mean().backward()
+    user_emb_gc = user_emb_ref.detach().clone().requires_grad_(True)
+    gc_model(inputs_embeds=user_emb_gc, use_cache=False).logits.square().mean().backward()
+    assert user_emb_gc.grad is not None
+    torch.testing.assert_close(user_emb_gc.grad, user_emb_ref.grad, rtol=1e-4, atol=1e-5)
+
+    # disable_adapters and merged on Layer 0 self_attn must disable Layer 0 detach so downstream trainable Layer 0
+    # params (e.g. post_attention_layernorm) still receive exact gradients under reentrant GC!
+    l0 = gc_model.model.layers[0]
+    l0.post_attention_layernorm.weight.requires_grad_(True)
+    ref_model.model.layers[0].post_attention_layernorm.weight.requires_grad_(True)
+    proj_names = ("q_proj", "k_proj", "v_proj", "relative_position_bias", "o_proj")
+    for mode in ("disable", "merge"):
+        for proj_name in proj_names:
+            gc_lin = getattr(l0.self_attn, proj_name).linear
+            ref_lin = getattr(ref_model.model.layers[0].self_attn, proj_name).linear
+            if mode == "disable":
+                gc_lin.enable_adapters(False)
+                ref_lin.enable_adapters(False)
+            else:
+                gc_lin.merge()
+                ref_lin.merge()
+        assert not inkling2_family._has_active_trainable_attn(l0.self_attn)
+        gc_model.zero_grad(set_to_none=True)
+        ref_model.zero_grad(set_to_none=True)
+        ref_model(input_ids=ids, use_cache=False).logits.square().mean().backward()
+        gc_model(input_ids=ids, use_cache=False).logits.square().mean().backward()
+        assert l0.post_attention_layernorm.weight.grad is not None
+        torch.testing.assert_close(
+            l0.post_attention_layernorm.weight.grad,
+            ref_model.model.layers[0].post_attention_layernorm.weight.grad,
+            rtol=1e-4,
+            atol=1e-5,
+        )
+        for proj_name in proj_names:
+            gc_lin = getattr(l0.self_attn, proj_name).linear
+            ref_lin = getattr(ref_model.model.layers[0].self_attn, proj_name).linear
+            if mode == "disable":
+                gc_lin.enable_adapters(True)
+                ref_lin.enable_adapters(True)
+            else:
+                gc_lin.unmerge()
+                ref_lin.unmerge()
+    l0.post_attention_layernorm.weight.requires_grad_(False)
+
+    # Backward hooks on embed_tokens or Layer 0 must prevent detach and receive non-zero gradients.
+    fired: list[str] = []
+    hb_emb = gc_model.model.embed_tokens.register_full_backward_hook(
+        lambda _m, _gi, go: fired.append("embed") if (go[0] is not None and go[0].abs().max().item() > 0) else None
+    )
+    try:
+        gc_model.zero_grad(set_to_none=True)
+        gc_model(input_ids=ids, use_cache=False).logits.square().mean().backward()
+    finally:
+        hb_emb.remove()
+    assert "embed" in fired
+
+    fired.clear()
+    hb_l0 = l0.register_full_backward_hook(
+        lambda _m, gi, _go: fired.append("layer0") if (gi[0] is not None and gi[0].abs().max().item() > 0) else None
+    )
+    try:
+        gc_model.zero_grad(set_to_none=True)
+        gc_model(input_ids=ids, use_cache=False).logits.square().mean().backward()
+    finally:
+        hb_l0.remove()
+    assert "layer0" in fired
+
+
+def test_has_non_fsdp_forward_hooks_classifies_fsdp_vs_user_hooks():
+    """``_has_non_fsdp_forward_hooks`` ignores bound FSDP2 ``_post_forward`` and 2-layer ZeRO-2 ``halo.distributed.fsdp``
+    closures, while flagging user hooks (including spoofed hook names from other modules)."""
+
+    class _FakeFSDPState:
+        def _post_forward(self, _m, _i, _o):
+            return None
+
+    class _FakeFSDPModule(torch.nn.Linear):
+        def __init__(self, state):
+            super().__init__(4, 4, bias=False)
+            self._state = state
+
+        def _get_fsdp_state(self):
+            return self._state
+
+    plain = torch.nn.Linear(4, 4, bias=False)
+    assert not inkling2_family._has_non_fsdp_forward_hooks(plain)
+
+    state = _FakeFSDPState()
+    mod = _FakeFSDPModule(state)
+    h_bound = mod.register_forward_hook(state._post_forward)
+    assert not inkling2_family._has_non_fsdp_forward_hooks(mod)
+
+    def first_post_forward(_m, _i, _o):
+        return None
+
+    first_post_forward.__module__ = "halo.distributed.fsdp"
+    h_zero2 = mod.register_forward_hook(first_post_forward)
+    assert not inkling2_family._has_non_fsdp_forward_hooks(mod)
+
+    def spoofed_hook(_m, _i, _o):
+        return None
+
+    spoofed_hook.__name__ = "first_post_forward"
+    spoofed_hook.__module__ = "user_custom_module"
+    h_spoof = mod.register_forward_hook(spoofed_hook)
+    assert inkling2_family._has_non_fsdp_forward_hooks(mod)
+    h_spoof.remove()
+    assert not inkling2_family._has_non_fsdp_forward_hooks(mod)
+
+    h_user = mod.register_forward_hook(lambda _m, _i, o: o)
+    assert inkling2_family._has_non_fsdp_forward_hooks(mod)
+    h_user.remove()
+    h_zero2.remove()
+    h_bound.remove()
+    assert not inkling2_family._has_non_fsdp_forward_hooks(mod)
+
+
+def test_scoped_mask_probe_consume_aliasing_version_and_nesting():
+    """``scoped_mask_probe`` + ``consume_mask_and_pos_probe`` validate identity/version, consume once, isolate nested
+    scopes on exception, and coalesce ``position_ids`` restart results."""
+
+    class _FakeEvent:
+        def __init__(self):
+            self.syncs = 0
+
+        def synchronize(self):
+            self.syncs += 1
+
+    m1 = torch.ones((2, 8), dtype=torch.long)
+    p1 = torch.arange(8).unsqueeze(0).expand(2, -1).contiguous()
+    m2 = torch.ones((2, 8), dtype=torch.long)
+    ev1, ev2 = _FakeEvent(), _FakeEvent()
+    slot1 = torch.tensor([True, False], dtype=torch.bool)
+    slot2 = torch.tensor([False, True], dtype=torch.bool)
+
+    with kernel.scoped_mask_probe((id(m1), m1._version, id(p1), p1._version, slot1, ev1)):
+        assert kernel.has_active_mask_probe(m1)
+        assert not kernel.has_active_mask_probe(m2)
+        # Wrong tensor object must not consume or sync.
+        assert kernel.consume_mask_and_pos_probe(m2, p1) == (None, None)
+        assert ev1.syncs == 0
+        # Nested scope isolates inner probe and restores outer on exception.
+        with pytest.raises(RuntimeError, match="inner"), kernel.scoped_mask_probe((id(m2), m2._version, slot2, ev2)):
+            assert kernel.consume_mask_probe(m2) is False
+            assert ev2.syncs == 1
+            assert kernel.consume_mask_probe(m2) is None
+            raise RuntimeError("inner")
+        assert kernel.consume_mask_and_pos_probe(m1, p1) == (True, False)
+        assert ev1.syncs == 1
+        assert kernel.consume_mask_and_pos_probe(m1, p1) == (None, None)
+        assert ev1.syncs == 1
+
+    # Version bump on position_ids drops pos_restarts while still returning all_ones; mask bump invalidates both.
+    ev3 = _FakeEvent()
+    with kernel.scoped_mask_probe((id(m1), m1._version, id(p1), p1._version, slot1, ev3)):
+        p1.add_(1)
+        assert kernel.consume_mask_and_pos_probe(m1, p1) == (True, None)
+        assert ev3.syncs == 1
+    ev4 = _FakeEvent()
+    with kernel.scoped_mask_probe((id(m1), m1._version, id(p1), p1._version, slot1, ev4)):
+        m1.fill_(0)
+        assert not kernel.has_active_mask_probe(m1)
+        assert kernel.consume_mask_and_pos_probe(m1, p1) == (None, None)
+        assert ev4.syncs == 0
 
 
 if __name__ == "__main__":

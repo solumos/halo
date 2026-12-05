@@ -11,7 +11,7 @@ import triton.language as tl
 from torch.autograd.function import once_differentiable
 from triton.language.extra.libdevice import tanh
 
-from halo.kernels.triton_launch import launch_triton_kernel, try_launch_triton_cached
+from halo.kernels.triton_launch import launch_triton_kernel, try_direct_launch
 
 # Maximum block count supported by the single-CTA direct-pointer kernels (Inkling-2-Small has 8 blocks).
 _MAX_DIRECT_BLOCKS = 8
@@ -190,11 +190,12 @@ def _launch_residual_fused_fwd(
         norm_eps,
         scale,
     )
-    grid = (num_rows,)
-    if not try_launch_triton_cached(_residual_fused_fwd_kernel, grid, cache_key, dev_idx, ptr_align_or, runtime_args):
+    if not try_direct_launch(
+        _residual_fused_fwd_kernel, num_rows, 1, 1, cache_key, dev_idx, ptr_align_or, runtime_args
+    ):
         launch_triton_kernel(
             _residual_fused_fwd_kernel,
-            grid,
+            (num_rows,),
             cache_key,
             dev_idx,
             ptr_align_or,
@@ -335,11 +336,12 @@ def _launch_residual_fused_bwd(
         hidden,
         scale,
     )
-    grid = (num_rows,)
-    if not try_launch_triton_cached(_residual_fused_bwd_kernel, grid, cache_key, dev_idx, ptr_align_or, runtime_args):
+    if not try_direct_launch(
+        _residual_fused_bwd_kernel, num_rows, 1, 1, cache_key, dev_idx, ptr_align_or, runtime_args
+    ):
         launch_triton_kernel(
             _residual_fused_bwd_kernel,
-            grid,
+            (num_rows,),
             cache_key,
             dev_idx,
             ptr_align_or,
@@ -2593,9 +2595,9 @@ def _residual_fused_bwd_kernel(
         w7_1 = tl.load(weights_ptr + (s_base + 7) * 3 + 1, mask=num_blocks > 7, other=0.0)
         w7_2 = tl.load(weights_ptr + (s_base + 7) * 3 + 2, mask=num_blocks > 7, other=0.0)
 
-        xp0 = tl.load(partial_ptr + p_off + cols0).to(tl.float32)
-        xp1 = tl.load(partial_ptr + p_off + cols1).to(tl.float32)
         if FUSE_RMS_NORM:
+            xp0 = tl.load(partial_ptr + p_off + cols0).to(tl.float32)
+            xp1 = tl.load(partial_ptr + p_off + cols1).to(tl.float32)
             y0_0 = (wp0 * rstd_p) * xp0
             y0_1 = (wp0 * rstd_p) * xp1
             y1_0 = (wp1 * rstd_p) * xp0
@@ -2677,16 +2679,20 @@ def _residual_fused_bwd_kernel(
 
             z_fold = tl.zeros((BLOCK_H1,), dtype=tl.float32)
             slot = row & _DNW_STRIPE_MASK
-            # Fold all three RMSNorm dot products into one _reduce_folded4 (3 -> 1 cross-warp reduction).
+            # Transform each y_q -> dy_q sequentially so only one g_q vector is live at a time (-36 VGPRs vs holding
+            # g0/g1/g2 simultaneously), keeping 3q SPLIT_TILE backward below the 2-CTA/SM occupancy ceiling at w=8.
             or0 = tl.load(out_rstd_ptr + row * 3 + 0)
             dz0 = tl.load(grad_out_ptr + p_off + cols0, eviction_policy="evict_first").to(tl.float32)
             dz1 = tl.load(grad_out_ptr + p_off + cols1, eviction_policy="evict_first").to(tl.float32)
             if SAVE_DNW:
                 tl.atomic_add(dnw_ptr + (slot * 3 + 0) * hidden + cols0, dz0 * y0_0 * or0)
                 tl.atomic_add(dnw_ptr + (slot * 3 + 0) * hidden + cols1, dz1 * y0_1 * or0)
-            g0_0 = dz0 * tl.load(norm_w_ptr + cols0).to(tl.float32)
-            g0_1 = dz1 * tl.load(norm_w_ptr + cols1).to(tl.float32)
-            fg0 = _split_fold(g0_0 * y0_0, g0_1 * y0_1, SPLIT_R, BLOCK_H1)
+            g0 = dz0 * tl.load(norm_w_ptr + cols0).to(tl.float32)
+            g1 = dz1 * tl.load(norm_w_ptr + cols1).to(tl.float32)
+            gy0 = _split_sum1(g0 * y0_0, g1 * y0_1, SPLIT_R, BLOCK_H1)
+            cn0 = gy0 * inv_h * or0 * or0
+            dy0_0 = or0 * (g0 - cn0 * y0_0)
+            dy0_1 = or0 * (g1 - cn0 * y0_1)
 
             or1 = tl.load(out_rstd_ptr + row * 3 + 1)
             o1 = (row + num_rows) * hidden
@@ -2695,9 +2701,12 @@ def _residual_fused_bwd_kernel(
             if SAVE_DNW:
                 tl.atomic_add(dnw_ptr + (slot * 3 + 1) * hidden + cols0, dz0 * y1_0 * or1)
                 tl.atomic_add(dnw_ptr + (slot * 3 + 1) * hidden + cols1, dz1 * y1_1 * or1)
-            g1_0 = dz0 * tl.load(norm_w_ptr + hidden + cols0).to(tl.float32)
-            g1_1 = dz1 * tl.load(norm_w_ptr + hidden + cols1).to(tl.float32)
-            fg1 = _split_fold(g1_0 * y1_0, g1_1 * y1_1, SPLIT_R, BLOCK_H1)
+            g0 = dz0 * tl.load(norm_w_ptr + hidden + cols0).to(tl.float32)
+            g1 = dz1 * tl.load(norm_w_ptr + hidden + cols1).to(tl.float32)
+            gy1 = _split_sum1(g0 * y1_0, g1 * y1_1, SPLIT_R, BLOCK_H1)
+            cn1 = gy1 * inv_h * or1 * or1
+            dy1_0 = or1 * (g0 - cn1 * y1_0)
+            dy1_1 = or1 * (g1 - cn1 * y1_1)
 
             or2 = tl.load(out_rstd_ptr + row * 3 + 2)
             o2 = (row + num_rows + num_rows) * hidden
@@ -2706,20 +2715,12 @@ def _residual_fused_bwd_kernel(
             if SAVE_DNW:
                 tl.atomic_add(dnw_ptr + (slot * 3 + 2) * hidden + cols0, dz0 * y2_0 * or2)
                 tl.atomic_add(dnw_ptr + (slot * 3 + 2) * hidden + cols1, dz1 * y2_1 * or2)
-            g2_0 = dz0 * tl.load(norm_w_ptr + 2 * hidden + cols0).to(tl.float32)
-            g2_1 = dz1 * tl.load(norm_w_ptr + 2 * hidden + cols1).to(tl.float32)
-            fg2 = _split_fold(g2_0 * y2_0, g2_1 * y2_1, SPLIT_R, BLOCK_H1)
-
-            gy0, gy1, gy2, _ = _reduce_folded4(fg0, fg1, fg2, z_fold)
-            cn0 = gy0 * inv_h * or0 * or0
-            dy0_0 = or0 * (g0_0 - cn0 * y0_0)
-            dy0_1 = or0 * (g0_1 - cn0 * y0_1)
-            cn1 = gy1 * inv_h * or1 * or1
-            dy1_0 = or1 * (g1_0 - cn1 * y1_0)
-            dy1_1 = or1 * (g1_1 - cn1 * y1_1)
+            g0 = dz0 * tl.load(norm_w_ptr + 2 * hidden + cols0).to(tl.float32)
+            g1 = dz1 * tl.load(norm_w_ptr + 2 * hidden + cols1).to(tl.float32)
+            gy2 = _split_sum1(g0 * y2_0, g1 * y2_1, SPLIT_R, BLOCK_H1)
             cn2 = gy2 * inv_h * or2 * or2
-            dy2_0 = or2 * (g2_0 - cn2 * y2_0)
-            dy2_1 = or2 * (g2_1 - cn2 * y2_1)
+            dy2_0 = or2 * (g0 - cn2 * y2_0)
+            dy2_1 = or2 * (g1 - cn2 * y2_1)
         else:
             z_fold = tl.zeros((BLOCK_H1,), dtype=tl.float32)
             r3 = row * 3 * hidden
@@ -2755,9 +2756,11 @@ def _residual_fused_bwd_kernel(
         dw7_1 = tl.full([], 0.0, tl.float32)
         dw7_2 = tl.full([], 0.0, tl.float32)
 
-        fa0 = _split_fold(dy0_0 * xp0, dy0_1 * xp1, SPLIT_R, BLOCK_H1)
-        fa1 = _split_fold(dy1_0 * xp0, dy1_1 * xp1, SPLIT_R, BLOCK_H1)
-        fa2 = _split_fold(dy2_0 * xp0, dy2_1 * xp1, SPLIT_R, BLOCK_H1)
+        x0 = tl.load(partial_ptr + p_off + cols0).to(tl.float32)
+        x1 = tl.load(partial_ptr + p_off + cols1).to(tl.float32)
+        fa0 = _split_fold(dy0_0 * x0, dy0_1 * x1, SPLIT_R, BLOCK_H1)
+        fa1 = _split_fold(dy1_0 * x0, dy1_1 * x1, SPLIT_R, BLOCK_H1)
+        fa2 = _split_fold(dy2_0 * x0, dy2_1 * x1, SPLIT_R, BLOCK_H1)
         if num_blocks > 0:
             x0 = tl.load(b0_ptr + b_off + cols0).to(tl.float32)
             x1 = tl.load(b0_ptr + b_off + cols1).to(tl.float32)
@@ -2934,12 +2937,12 @@ def _residual_fused_bwd_kernel(
                 tl.store(da_ptr + (s_base + 7) * 3 + 2, da7_2)
 
         if write_mask != 0:
-            qv0_0 = tl.load(queries_ptr + cols0).to(tl.float32)
-            qv0_1 = tl.load(queries_ptr + cols1).to(tl.float32)
-            qv1_0 = tl.load(queries_ptr + hidden + cols0).to(tl.float32)
-            qv1_1 = tl.load(queries_ptr + hidden + cols1).to(tl.float32)
-            qv2_0 = tl.load(queries_ptr + 2 * hidden + cols0).to(tl.float32)
-            qv2_1 = tl.load(queries_ptr + 2 * hidden + cols1).to(tl.float32)
+            qv0_0 = tl.load(queries_ptr + cols0)
+            qv0_1 = tl.load(queries_ptr + cols1)
+            qv1_0 = tl.load(queries_ptr + hidden + cols0)
+            qv1_1 = tl.load(queries_ptr + hidden + cols1)
+            qv2_0 = tl.load(queries_ptr + 2 * hidden + cols0)
+            qv2_1 = tl.load(queries_ptr + 2 * hidden + cols1)
 
             if (write_mask & 256) != 0:
                 lp0 = tl.load(logits_ptr + (s_base + num_blocks) * 3 + 0)
@@ -2954,23 +2957,25 @@ def _residual_fused_bwd_kernel(
                 rsp = rstd_p * scale
                 cwp0, cwp1, cwp2 = rstd_p * wp0, rstd_p * wp1, rstd_p * wp2
                 cdap0, cdap1, cdap2 = rsp * dap0, rsp * dap1, rsp * dap2
+                x0 = tl.load(partial_ptr + p_off + cols0, eviction_policy="evict_first").to(tl.float32)
+                x1 = tl.load(partial_ptr + p_off + cols1, eviction_policy="evict_first").to(tl.float32)
                 dxp0 = (
                     cwp0 * dy0_0
                     + cwp1 * dy1_0
                     + cwp2 * dy2_0
-                    + cdap0 * qv0_0
-                    + cdap1 * qv1_0
-                    + cdap2 * qv2_0
-                    - pp * xp0
+                    + cdap0 * qv0_0.to(tl.float32)
+                    + cdap1 * qv1_0.to(tl.float32)
+                    + cdap2 * qv2_0.to(tl.float32)
+                    - pp * x0
                 )
                 dxp1 = (
                     cwp0 * dy0_1
                     + cwp1 * dy1_1
                     + cwp2 * dy2_1
-                    + cdap0 * qv0_1
-                    + cdap1 * qv1_1
-                    + cdap2 * qv2_1
-                    - pp * xp1
+                    + cdap0 * qv0_1.to(tl.float32)
+                    + cdap1 * qv1_1.to(tl.float32)
+                    + cdap2 * qv2_1.to(tl.float32)
+                    - pp * x1
                 )
                 if HAS_SKIP_DXP:
                     dxp0 += tl.load(skip_dxp_ptr + p_off + cols0, eviction_policy="evict_first").to(tl.float32)
@@ -3004,18 +3009,18 @@ def _residual_fused_bwd_kernel(
                     cw0_0 * dy0_0
                     + cw0_1 * dy1_0
                     + cw0_2 * dy2_0
-                    + cda0_0 * qv0_0
-                    + cda0_1 * qv1_0
-                    + cda0_2 * qv2_0
+                    + cda0_0 * qv0_0.to(tl.float32)
+                    + cda0_1 * qv1_0.to(tl.float32)
+                    + cda0_2 * qv2_0.to(tl.float32)
                     - p0 * x0
                 )
                 dx1 = (
                     cw0_0 * dy0_1
                     + cw0_1 * dy1_1
                     + cw0_2 * dy2_1
-                    + cda0_0 * qv0_1
-                    + cda0_1 * qv1_1
-                    + cda0_2 * qv2_1
+                    + cda0_0 * qv0_1.to(tl.float32)
+                    + cda0_1 * qv1_1.to(tl.float32)
+                    + cda0_2 * qv2_1.to(tl.float32)
                     - p0 * x1
                 )
                 if ACCUM_DX_BLOCKS:
@@ -3042,18 +3047,18 @@ def _residual_fused_bwd_kernel(
                     cw1_0 * dy0_0
                     + cw1_1 * dy1_0
                     + cw1_2 * dy2_0
-                    + cda1_0 * qv0_0
-                    + cda1_1 * qv1_0
-                    + cda1_2 * qv2_0
+                    + cda1_0 * qv0_0.to(tl.float32)
+                    + cda1_1 * qv1_0.to(tl.float32)
+                    + cda1_2 * qv2_0.to(tl.float32)
                     - p1 * x0
                 )
                 dx1 = (
                     cw1_0 * dy0_1
                     + cw1_1 * dy1_1
                     + cw1_2 * dy2_1
-                    + cda1_0 * qv0_1
-                    + cda1_1 * qv1_1
-                    + cda1_2 * qv2_1
+                    + cda1_0 * qv0_1.to(tl.float32)
+                    + cda1_1 * qv1_1.to(tl.float32)
+                    + cda1_2 * qv2_1.to(tl.float32)
                     - p1 * x1
                 )
                 if ACCUM_DX_BLOCKS:
@@ -3080,18 +3085,18 @@ def _residual_fused_bwd_kernel(
                     cw2_0 * dy0_0
                     + cw2_1 * dy1_0
                     + cw2_2 * dy2_0
-                    + cda2_0 * qv0_0
-                    + cda2_1 * qv1_0
-                    + cda2_2 * qv2_0
+                    + cda2_0 * qv0_0.to(tl.float32)
+                    + cda2_1 * qv1_0.to(tl.float32)
+                    + cda2_2 * qv2_0.to(tl.float32)
                     - p2 * x0
                 )
                 dx1 = (
                     cw2_0 * dy0_1
                     + cw2_1 * dy1_1
                     + cw2_2 * dy2_1
-                    + cda2_0 * qv0_1
-                    + cda2_1 * qv1_1
-                    + cda2_2 * qv2_1
+                    + cda2_0 * qv0_1.to(tl.float32)
+                    + cda2_1 * qv1_1.to(tl.float32)
+                    + cda2_2 * qv2_1.to(tl.float32)
                     - p2 * x1
                 )
                 if ACCUM_DX_BLOCKS:
@@ -3118,18 +3123,18 @@ def _residual_fused_bwd_kernel(
                     cw3_0 * dy0_0
                     + cw3_1 * dy1_0
                     + cw3_2 * dy2_0
-                    + cda3_0 * qv0_0
-                    + cda3_1 * qv1_0
-                    + cda3_2 * qv2_0
+                    + cda3_0 * qv0_0.to(tl.float32)
+                    + cda3_1 * qv1_0.to(tl.float32)
+                    + cda3_2 * qv2_0.to(tl.float32)
                     - p3 * x0
                 )
                 dx1 = (
                     cw3_0 * dy0_1
                     + cw3_1 * dy1_1
                     + cw3_2 * dy2_1
-                    + cda3_0 * qv0_1
-                    + cda3_1 * qv1_1
-                    + cda3_2 * qv2_1
+                    + cda3_0 * qv0_1.to(tl.float32)
+                    + cda3_1 * qv1_1.to(tl.float32)
+                    + cda3_2 * qv2_1.to(tl.float32)
                     - p3 * x1
                 )
                 if ACCUM_DX_BLOCKS:
@@ -3156,18 +3161,18 @@ def _residual_fused_bwd_kernel(
                     cw4_0 * dy0_0
                     + cw4_1 * dy1_0
                     + cw4_2 * dy2_0
-                    + cda4_0 * qv0_0
-                    + cda4_1 * qv1_0
-                    + cda4_2 * qv2_0
+                    + cda4_0 * qv0_0.to(tl.float32)
+                    + cda4_1 * qv1_0.to(tl.float32)
+                    + cda4_2 * qv2_0.to(tl.float32)
                     - p4 * x0
                 )
                 dx1 = (
                     cw4_0 * dy0_1
                     + cw4_1 * dy1_1
                     + cw4_2 * dy2_1
-                    + cda4_0 * qv0_1
-                    + cda4_1 * qv1_1
-                    + cda4_2 * qv2_1
+                    + cda4_0 * qv0_1.to(tl.float32)
+                    + cda4_1 * qv1_1.to(tl.float32)
+                    + cda4_2 * qv2_1.to(tl.float32)
                     - p4 * x1
                 )
                 if ACCUM_DX_BLOCKS:
@@ -3194,18 +3199,18 @@ def _residual_fused_bwd_kernel(
                     cw5_0 * dy0_0
                     + cw5_1 * dy1_0
                     + cw5_2 * dy2_0
-                    + cda5_0 * qv0_0
-                    + cda5_1 * qv1_0
-                    + cda5_2 * qv2_0
+                    + cda5_0 * qv0_0.to(tl.float32)
+                    + cda5_1 * qv1_0.to(tl.float32)
+                    + cda5_2 * qv2_0.to(tl.float32)
                     - p5 * x0
                 )
                 dx1 = (
                     cw5_0 * dy0_1
                     + cw5_1 * dy1_1
                     + cw5_2 * dy2_1
-                    + cda5_0 * qv0_1
-                    + cda5_1 * qv1_1
-                    + cda5_2 * qv2_1
+                    + cda5_0 * qv0_1.to(tl.float32)
+                    + cda5_1 * qv1_1.to(tl.float32)
+                    + cda5_2 * qv2_1.to(tl.float32)
                     - p5 * x1
                 )
                 if ACCUM_DX_BLOCKS:
@@ -3232,18 +3237,18 @@ def _residual_fused_bwd_kernel(
                     cw6_0 * dy0_0
                     + cw6_1 * dy1_0
                     + cw6_2 * dy2_0
-                    + cda6_0 * qv0_0
-                    + cda6_1 * qv1_0
-                    + cda6_2 * qv2_0
+                    + cda6_0 * qv0_0.to(tl.float32)
+                    + cda6_1 * qv1_0.to(tl.float32)
+                    + cda6_2 * qv2_0.to(tl.float32)
                     - p6 * x0
                 )
                 dx1 = (
                     cw6_0 * dy0_1
                     + cw6_1 * dy1_1
                     + cw6_2 * dy2_1
-                    + cda6_0 * qv0_1
-                    + cda6_1 * qv1_1
-                    + cda6_2 * qv2_1
+                    + cda6_0 * qv0_1.to(tl.float32)
+                    + cda6_1 * qv1_1.to(tl.float32)
+                    + cda6_2 * qv2_1.to(tl.float32)
                     - p6 * x1
                 )
                 if ACCUM_DX_BLOCKS:
@@ -3270,18 +3275,18 @@ def _residual_fused_bwd_kernel(
                     cw7_0 * dy0_0
                     + cw7_1 * dy1_0
                     + cw7_2 * dy2_0
-                    + cda7_0 * qv0_0
-                    + cda7_1 * qv1_0
-                    + cda7_2 * qv2_0
+                    + cda7_0 * qv0_0.to(tl.float32)
+                    + cda7_1 * qv1_0.to(tl.float32)
+                    + cda7_2 * qv2_0.to(tl.float32)
                     - p7 * x0
                 )
                 dx1 = (
                     cw7_0 * dy0_1
                     + cw7_1 * dy1_1
                     + cw7_2 * dy2_1
-                    + cda7_0 * qv0_1
-                    + cda7_1 * qv1_1
-                    + cda7_2 * qv2_1
+                    + cda7_0 * qv0_1.to(tl.float32)
+                    + cda7_1 * qv1_1.to(tl.float32)
+                    + cda7_2 * qv2_1.to(tl.float32)
                     - p7 * x1
                 )
                 if ACCUM_DX_BLOCKS:

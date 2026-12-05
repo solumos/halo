@@ -1074,7 +1074,7 @@ def _run_frozen_bank_grouped_mm_fwd(
 ) -> torch.Tensor:
     in_backward = _current_graph_task_id() != -1
     out_dtype = mat_a.dtype
-    key = _persistent_cache_key(bank, out_dtype)
+    key = _persistent_cache_key(bank, out_dtype) if isinstance(bank, FrozenExpertBank) else None
     # Look up persistent / prefetched weight BEFORE peak observation so an already-allocated side-stream prefetch
     # buffer is never double-counted in extra_alloc_bytes.
     weight = _lookup_persistent_weight(bank, out_dtype, key=key)

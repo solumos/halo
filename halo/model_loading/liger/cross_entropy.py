@@ -38,7 +38,7 @@ from transformers.loss import loss_utils
 
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX, chunked_token_sum, cross_entropy_sum, logit_chunk_rows
 from halo.kernels.lowp.frozen_bank import evict_persistent_for_headroom
-from halo.kernels.triton_launch import launch_triton_kernel, try_launch_triton_cached
+from halo.kernels.triton_launch import launch_triton_kernel, try_direct_launch
 from halo.models.attention.backend_setup import ensure_flash_mask_memo, resolve_flash_mask_check
 from halo.models.attention.inkling2_relative_flex import scoped_mask_probe, scoped_text_only_input_ids
 from halo.models.head_transform import HeadTransform, resolve_head_transform, resolve_head_transform_spec
@@ -85,15 +85,16 @@ _UPSTREAM_LCE_HOIST_ATTR = "_halo_upstream_lce_hoist"
 _stashed_precomputed_active: tuple[int, int, torch.device, torch.Tensor | None, int | None] | None = None
 _compact_lock = threading.Lock()
 _compact_streams: dict[int, torch.cuda.Stream] = {}
-_compact_host_rings: dict[int, list[tuple[torch.Tensor, torch.cuda.Event | None]]] = {}
+_compact_host_rings: dict[int, list[tuple[torch.Tensor, torch.cuda.Event, bool]]] = {}
 _compact_ring_cursor: dict[int, int] = {}
-_mask_probe_rings: dict[int, list[tuple[torch.Tensor, torch.cuda.Event | None]]] = {}
+_mask_probe_rings: dict[int, list[tuple[torch.Tensor, torch.cuda.Event, bool]]] = {}
 _mask_probe_cursor: dict[int, int] = {}
 
 
 class _PrecompactedLabels(NamedTuple):
     target_flat: torch.Tensor
     valid_idx_buf: torch.Tensor
+    row_to_compact_buf: torch.Tensor
     n_valid_host: torch.Tensor
     done_event: torch.cuda.Event
     n_rows: int
@@ -102,22 +103,29 @@ class _PrecompactedLabels(NamedTuple):
 
 
 @triton.jit(do_not_specialize=["n_rows"])
-def _scatter_valid_indices_kernel(mask_ptr, pos_ptr, out_ptr, n_rows, BLOCK_SIZE: tl.constexpr):
+def _scatter_valid_indices_kernel(mask_ptr, pos_ptr, out_ptr, row_to_compact_ptr, n_rows, BLOCK_SIZE: tl.constexpr):
     pid = tl.program_id(0).to(tl.int64)
     offs = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     in_bounds = offs < n_rows
     valid = tl.load(mask_ptr + offs, mask=in_bounds, other=0) != 0
-    dest = tl.load(pos_ptr + offs, mask=in_bounds & valid, other=1) - 1
-    tl.store(out_ptr + dest, offs.to(out_ptr.dtype.element_ty), mask=in_bounds & valid)
+    compact = tl.load(pos_ptr + offs, mask=in_bounds, other=0) - 1
+    tl.store(out_ptr + compact, offs.to(out_ptr.dtype.element_ty), mask=in_bounds & valid)
+    tl.store(
+        row_to_compact_ptr + offs,
+        tl.where(valid, compact, -1).to(row_to_compact_ptr.dtype.element_ty),
+        mask=in_bounds,
+    )
 
 
-def _launch_async_mask_probe(attention_mask: torch.Tensor) -> tuple[int, int, torch.Tensor, torch.cuda.Event] | None:
-    """Overlap ``(attention_mask == 1).all()`` D2H readback on the compaction side stream before ``embed_tokens``."""
+def _launch_async_mask_probe(
+    attention_mask: torch.Tensor | None, position_ids: torch.Tensor | None = None
+) -> tuple[int, int, int, int, torch.Tensor, torch.cuda.Event] | None:
+    """Overlap ``(attention_mask == 1).all()`` (and optional ``position_ids`` restart check) D2H readback on the
+    compaction side stream ahead of ``embed_tokens``."""
     if not isinstance(attention_mask, torch.Tensor) or attention_mask.ndim != 2 or not attention_mask.is_cuda:
         return None
     device = attention_mask.device
     dev = device.index if device.index is not None else torch.cuda.current_device()
-    done_event = torch.cuda.Event()
     with _compact_lock:
         side = _compact_streams.get(dev)
         if side is None:
@@ -125,63 +133,102 @@ def _launch_async_mask_probe(attention_mask: torch.Tensor) -> tuple[int, int, to
             _compact_streams[dev] = side
         ring = _mask_probe_rings.get(dev)
         if ring is None:
-            ring = [(torch.empty((1,), dtype=torch.bool, pin_memory=True), None) for _ in range(_COMPACT_RING_SIZE)]
+            ring = [
+                (torch.empty((2,), dtype=torch.bool, pin_memory=True), torch.cuda.Event(), False)
+                for _ in range(_COMPACT_RING_SIZE)
+            ]
             _mask_probe_rings[dev] = ring
         cursor = _mask_probe_cursor.get(dev, 0)
         _mask_probe_cursor[dev] = (cursor + 1) % _COMPACT_RING_SIZE
-        host_slot, prev_event = ring[cursor]
-        ring[cursor] = (host_slot, done_event)
-    if prev_event is not None:
-        prev_event.synchronize()
+        host_slot, done_event, was_recorded = ring[cursor]
+    if was_recorded:
+        done_event.synchronize()
+    probe_pos = (
+        isinstance(position_ids, torch.Tensor)
+        and position_ids.is_cuda
+        and position_ids.device == device
+        and position_ids.ndim >= 2
+        and position_ids.shape[-1] > 1
+    )
     current = torch.cuda.current_stream(device)
     side.wait_stream(current)
     attention_mask.record_stream(side)
+    if probe_pos:
+        position_ids.record_stream(side)
     with torch.cuda.stream(side):
-        host_slot.copy_((attention_mask == 1).all().unsqueeze(0), non_blocking=True)
+        if probe_pos:
+            packed = torch.stack(((attention_mask == 1).all(), (position_ids[..., 1:] == 0).any()))
+            host_slot.copy_(packed, non_blocking=True)
+        else:
+            host_slot[:1].copy_((attention_mask == 1).all().unsqueeze(0), non_blocking=True)
         done_event.record(side)
-    return id(attention_mask), attention_mask._version, host_slot, done_event
+    with _compact_lock:
+        ring[cursor] = (host_slot, done_event, True)
+    pos_id = id(position_ids) if probe_pos else 0
+    pos_ver = position_ids._version if probe_pos else 0
+    return id(attention_mask), attention_mask._version, pos_id, pos_ver, host_slot, done_event
 
 
 def _launch_async_label_compaction(shift_labels: torch.Tensor, ignore_index: int) -> _PrecompactedLabels:
-    """Overlap active-row index compaction + pinned D2H count readback on a side CUDA stream with backbone forward."""
+    """Overlap active-row index compaction, reverse row map, and pinned D2H count readback on a side CUDA stream."""
     target_flat = shift_labels.reshape(-1)
     n_rows = target_flat.numel()
     device = target_flat.device
     dev = device.index if device.index is not None else torch.cuda.current_device()
-    done_event = torch.cuda.Event()
+    use_i32 = n_rows <= 2_000_000_000
+    idx_dtype = torch.int32 if use_i32 else torch.int64
     with _compact_lock:
         side = _compact_streams.get(dev)
         if side is None:
             side = torch.cuda.Stream(device=device)
             _compact_streams[dev] = side
-        ring = _compact_host_rings.get(dev)
-        if ring is None:
-            ring = [(torch.empty((1,), dtype=torch.int64, pin_memory=True), None) for _ in range(_COMPACT_RING_SIZE)]
-            _compact_host_rings[dev] = ring
-        cursor = _compact_ring_cursor.get(dev, 0)
-        _compact_ring_cursor[dev] = (cursor + 1) % _COMPACT_RING_SIZE
-        n_valid_host, prev_event = ring[cursor]
-        ring[cursor] = (n_valid_host, done_event)
+        if use_i32:
+            ring = _compact_host_rings.get(dev)
+            if ring is None:
+                ring = [
+                    (torch.empty((1,), dtype=torch.int32, pin_memory=True), torch.cuda.Event(), False)
+                    for _ in range(_COMPACT_RING_SIZE)
+                ]
+                _compact_host_rings[dev] = ring
+            cursor = _compact_ring_cursor.get(dev, 0)
+            _compact_ring_cursor[dev] = (cursor + 1) % _COMPACT_RING_SIZE
+            n_valid_host, done_event, was_recorded = ring[cursor]
+        else:
+            ring = None
+            cursor = 0
+            n_valid_host = torch.empty((1,), dtype=torch.int64, pin_memory=True)
+            done_event = torch.cuda.Event()
+            was_recorded = False
     # Ensure any prior step's D2H copy into this pinned slot completed before overwriting it.
-    if prev_event is not None:
-        prev_event.synchronize()
+    if was_recorded:
+        done_event.synchronize()
     current = torch.cuda.current_stream(device)
     side.wait_stream(current)
     target_flat.record_stream(side)
-    idx_dtype = torch.int32 if n_rows <= 2_000_000_000 else torch.int64
     valid_idx_buf = torch.empty((n_rows,), dtype=idx_dtype, device=device)
+    row_to_compact_buf = torch.empty((n_rows,), dtype=idx_dtype, device=device)
     valid_idx_buf.record_stream(side)
+    row_to_compact_buf.record_stream(side)
     with torch.cuda.stream(side):
         valid_mask = target_flat != ignore_index
-        pos = valid_mask.cumsum(0, dtype=torch.int64)
-        grid = (triton.cdiv(n_rows, _COMPACT_SCATTER_BLOCK),)
-        align_or = ((valid_mask.data_ptr() | pos.data_ptr() | valid_idx_buf.data_ptr()) & 15) | (n_rows >> 31)
-        sc_key = (_scatter_valid_indices_kernel, dev, valid_mask.dtype, pos.dtype, valid_idx_buf.dtype)
-        sc_args = (valid_mask, pos, valid_idx_buf, n_rows)
-        if not try_launch_triton_cached(_scatter_valid_indices_kernel, grid, sc_key, dev, align_or, sc_args):
+        pos = valid_mask.cumsum(0, dtype=idx_dtype)
+        gx = triton.cdiv(n_rows, _COMPACT_SCATTER_BLOCK)
+        align_or = (
+            (valid_mask.data_ptr() | pos.data_ptr() | valid_idx_buf.data_ptr() | row_to_compact_buf.data_ptr()) & 15
+        ) | (n_rows >> 31)
+        sc_key = (
+            _scatter_valid_indices_kernel,
+            dev,
+            valid_mask.dtype,
+            pos.dtype,
+            valid_idx_buf.dtype,
+            row_to_compact_buf.dtype,
+        )
+        sc_args = (valid_mask, pos, valid_idx_buf, row_to_compact_buf, n_rows)
+        if not try_direct_launch(_scatter_valid_indices_kernel, gx, 1, 1, sc_key, dev, align_or, sc_args):
             launch_triton_kernel(
                 _scatter_valid_indices_kernel,
-                grid,
+                (gx,),
                 sc_key,
                 dev,
                 align_or,
@@ -190,12 +237,17 @@ def _launch_async_label_compaction(shift_labels: torch.Tensor, ignore_index: int
             )
         n_valid_host.copy_(pos[-1:], non_blocking=True)
         done_event.record(side)
-    return _PrecompactedLabels(target_flat, valid_idx_buf, n_valid_host, done_event, n_rows, ignore_index, device)
+    if ring is not None:
+        with _compact_lock:
+            ring[cursor] = (n_valid_host, done_event, True)
+    return _PrecompactedLabels(
+        target_flat, valid_idx_buf, row_to_compact_buf, n_valid_host, done_event, n_rows, ignore_index, device
+    )
 
 
 def _consume_async_precompacted(
     pre: _PrecompactedLabels, n_rows: int, ignore_index: int, device: torch.device
-) -> tuple[torch.Tensor, int] | None:
+) -> tuple[torch.Tensor, int, torch.Tensor] | None:
     if (
         pre.n_rows != n_rows
         or pre.ignore_index != ignore_index
@@ -207,8 +259,9 @@ def _consume_async_precompacted(
     current = torch.cuda.current_stream(device)
     pre.target_flat.record_stream(current)
     pre.valid_idx_buf.record_stream(current)
+    pre.row_to_compact_buf.record_stream(current)
     n_valid = int(pre.n_valid_host[0].item())
-    return pre.valid_idx_buf[:n_valid], n_valid
+    return pre.valid_idx_buf[:n_valid], n_valid, pre.row_to_compact_buf
 
 
 @triton.jit
@@ -239,6 +292,26 @@ def _mul_num_warps(cols: int) -> int:
     return 8 if cols <= 4096 else 16
 
 
+def _resolve_row_scale_tile(n_cols: int) -> tuple[int, int, int, bool]:
+    """Return ``(cols_per_cta, block_size, num_warps, even_cols)`` with 128-bit vectorization and zero dead tail lanes
+    on non-power-of-two widths like ``H=4608`` (``9 * 512``)."""
+    if n_cols > _SCALE_COLS_PER_CTA:
+        return (
+            _SCALE_COLS_PER_CTA,
+            _SCALE_BLOCK_SIZE,
+            _mul_num_warps(_SCALE_BLOCK_SIZE),
+            (n_cols % _SCALE_BLOCK_SIZE) == 0,
+        )
+    if n_cols >= 1024 and (n_cols % 1024) == 0:
+        return _SCALE_COLS_PER_CTA, 1024, 4, True
+    if n_cols >= 512 and (n_cols % 512) == 0:
+        return _SCALE_COLS_PER_CTA, 512, 2, True
+    if n_cols >= 256 and (n_cols % 256) == 0:
+        return _SCALE_COLS_PER_CTA, 256, 1, True
+    block_size = min(1024, triton.next_power_of_2(max(n_cols, 16)))
+    return _SCALE_COLS_PER_CTA, block_size, (4 if block_size >= 1024 else 2), (n_cols % block_size) == 0
+
+
 @triton.jit(do_not_specialize=["target_stride", "ignore_index"])
 def _scale_rows_skip_ignored_kernel(
     x_ptr,
@@ -250,6 +323,7 @@ def _scale_rows_skip_ignored_kernel(
     n_cols,
     ignore_index,
     HAS_ROW_SCALE: tl.constexpr,
+    EVEN_COLS: tl.constexpr,
     COLS_PER_CTA: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
@@ -263,17 +337,29 @@ def _scale_rows_skip_ignored_kernel(
     is_finite_nonneg = ((scale - scale) == 0.0) & (scale >= 0.0)
     if is_ignored & is_finite_nonneg:
         return
-    row_scale = scale * tl.load(row_scale_ptr + row).to(tl.float32) if HAS_ROW_SCALE else scale
+    if HAS_ROW_SCALE:
+        row_scale = scale * tl.load(row_scale_ptr + row, mask=~is_ignored, other=1.0).to(tl.float32)
+    else:
+        row_scale = scale
     col_base = tl.program_id(1) * COLS_PER_CTA
     col_end = tl.minimum(col_base + COLS_PER_CTA, n_cols)
     row_ptr = x_ptr + row * x_stride
-    for col_start in range(col_base, col_end, BLOCK_SIZE):
-        cols = col_start + tl.arange(0, BLOCK_SIZE)
-        mask = cols < col_end
-        val = tl.load(row_ptr + cols, mask=mask, eviction_policy="evict_first")
-        tl.store(
-            row_ptr + cols, (val.to(tl.float32) * row_scale).to(val.dtype), mask=mask, eviction_policy="evict_first"
-        )
+    if EVEN_COLS:
+        for col_start in range(col_base, col_end, BLOCK_SIZE):
+            cols = col_start + tl.arange(0, BLOCK_SIZE)
+            val = tl.load(row_ptr + cols, eviction_policy="evict_first")
+            tl.store(row_ptr + cols, (val.to(tl.float32) * row_scale).to(val.dtype), eviction_policy="evict_first")
+    else:
+        for col_start in range(col_base, col_end, BLOCK_SIZE):
+            cols = col_start + tl.arange(0, BLOCK_SIZE)
+            mask = cols < col_end
+            val = tl.load(row_ptr + cols, mask=mask, eviction_policy="evict_first")
+            tl.store(
+                row_ptr + cols,
+                (val.to(tl.float32) * row_scale).to(val.dtype),
+                mask=mask,
+                eviction_policy="evict_first",
+            )
 
 
 @triton.jit(do_not_specialize=["n_elements"])
@@ -327,46 +413,78 @@ def _fill_zero_or_nan_kernel(
 
 
 @triton.jit
-def _scale_scatter_rows_kernel(
+def _scatter_or_zero_rows_kernel(
     src_ptr,
     src_stride,
     dst_ptr,
     dst_stride,
-    idx_ptr,
+    row_to_compact_ptr,
     scale_ptr,
     row_scale_ptr,
     n_cols,
     HAS_ROW_SCALE: tl.constexpr,
+    EVEN_COLS: tl.constexpr,
     COLS_PER_CTA: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
-    """Scale compacted valid rows by a 0-D fp32 scalar (and optional per-row fp32 factor) and scatter into disjoint
-    destination rows."""
+    """Write every full destination row once in a single coalesced pass: ignored rows (``compact_idx < 0``) receive
+    ``scale - scale`` (0 for finite, NaN for NaN/Inf), active rows receive scaled compacted gradients."""
     row = tl.program_id(0).to(tl.int64)
-    dst_row = tl.load(idx_ptr + row).to(tl.int64)
+    compact_idx = tl.load(row_to_compact_ptr + row).to(tl.int64)
     scale = tl.load(scale_ptr).to(tl.float32)
     col_base = tl.program_id(1) * COLS_PER_CTA
     col_end = tl.minimum(col_base + COLS_PER_CTA, n_cols)
-    src_row_ptr = src_ptr + row * src_stride
-    dst_row_ptr = dst_ptr + dst_row * dst_stride
+    dst_row_ptr = dst_ptr + row * dst_stride
+
+    if compact_idx < 0:
+        fill_vec = (tl.zeros((BLOCK_SIZE,), dtype=tl.float32) + (scale - scale)).to(dst_ptr.dtype.element_ty)
+        if EVEN_COLS:
+            for col_start in range(col_base, col_end, BLOCK_SIZE):
+                tl.store(dst_row_ptr + col_start + tl.arange(0, BLOCK_SIZE), fill_vec, eviction_policy="evict_first")
+        else:
+            for col_start in range(col_base, col_end, BLOCK_SIZE):
+                cols = col_start + tl.arange(0, BLOCK_SIZE)
+                tl.store(dst_row_ptr + cols, fill_vec, mask=cols < col_end, eviction_policy="evict_first")
+        return
+
+    src_row_ptr = src_ptr + compact_idx * src_stride
     if not HAS_ROW_SCALE and scale == 1.0:
+        if EVEN_COLS:
+            for col_start in range(col_base, col_end, BLOCK_SIZE):
+                cols = col_start + tl.arange(0, BLOCK_SIZE)
+                val = tl.load(src_row_ptr + cols, eviction_policy="evict_first")
+                tl.store(dst_row_ptr + cols, val.to(dst_ptr.dtype.element_ty), eviction_policy="evict_first")
+        else:
+            for col_start in range(col_base, col_end, BLOCK_SIZE):
+                cols = col_start + tl.arange(0, BLOCK_SIZE)
+                mask = cols < col_end
+                val = tl.load(src_row_ptr + cols, mask=mask, eviction_policy="evict_first")
+                tl.store(
+                    dst_row_ptr + cols, val.to(dst_ptr.dtype.element_ty), mask=mask, eviction_policy="evict_first"
+                )
+        return
+
+    row_scale = scale * tl.load(row_scale_ptr + compact_idx).to(tl.float32) if HAS_ROW_SCALE else scale
+    if EVEN_COLS:
+        for col_start in range(col_base, col_end, BLOCK_SIZE):
+            cols = col_start + tl.arange(0, BLOCK_SIZE)
+            val = tl.load(src_row_ptr + cols, eviction_policy="evict_first")
+            tl.store(
+                dst_row_ptr + cols,
+                (val.to(tl.float32) * row_scale).to(dst_ptr.dtype.element_ty),
+                eviction_policy="evict_first",
+            )
+    else:
         for col_start in range(col_base, col_end, BLOCK_SIZE):
             cols = col_start + tl.arange(0, BLOCK_SIZE)
             mask = cols < col_end
             val = tl.load(src_row_ptr + cols, mask=mask, eviction_policy="evict_first")
-            tl.store(dst_row_ptr + cols, val.to(dst_ptr.dtype.element_ty), mask=mask, eviction_policy="evict_first")
-        return
-    row_scale = scale * tl.load(row_scale_ptr + row).to(tl.float32) if HAS_ROW_SCALE else scale
-    for col_start in range(col_base, col_end, BLOCK_SIZE):
-        cols = col_start + tl.arange(0, BLOCK_SIZE)
-        mask = cols < col_end
-        val = tl.load(src_row_ptr + cols, mask=mask, eviction_policy="evict_first")
-        tl.store(
-            dst_row_ptr + cols,
-            (val.to(tl.float32) * row_scale).to(dst_ptr.dtype.element_ty),
-            mask=mask,
-            eviction_policy="evict_first",
-        )
+            tl.store(
+                dst_row_ptr + cols,
+                (val.to(tl.float32) * row_scale).to(dst_ptr.dtype.element_ty),
+                mask=mask,
+                eviction_policy="evict_first",
+            )
 
 
 def _fill_zero_or_nan(tensor: torch.Tensor, scale: torch.Tensor) -> None:
@@ -376,15 +494,15 @@ def _fill_zero_or_nan(tensor: torch.Tensor, scale: torch.Tensor) -> None:
     block_size = min(_SCALE_BLOCK_SIZE, triton.next_power_of_2(n_elements))
     elems_per_cta = _SCALE_COLS_PER_CTA if n_elements > _SCALE_BLOCK_SIZE else block_size
     num_warps = _mul_num_warps(block_size)
-    grid = (triton.cdiv(n_elements, elems_per_cta),)
+    gx = triton.cdiv(n_elements, elems_per_cta)
     dev_idx = tensor.device.index if tensor.is_cuda else -1
     align_or = ((tensor.data_ptr() | scale.data_ptr()) & 15) | (n_elements >> 31)
     key = (_fill_zero_or_nan_kernel, dev_idx, tensor.dtype, scale.dtype, elems_per_cta, block_size, num_warps)
     args = (tensor, scale, n_elements)
-    if not try_launch_triton_cached(_fill_zero_or_nan_kernel, grid, key, dev_idx, align_or, args):
+    if not try_direct_launch(_fill_zero_or_nan_kernel, gx, 1, 1, key, dev_idx, align_or, args):
         launch_triton_kernel(
             _fill_zero_or_nan_kernel,
-            grid,
+            (gx,),
             key,
             dev_idx,
             align_or,
@@ -393,21 +511,19 @@ def _fill_zero_or_nan(tensor: torch.Tensor, scale: torch.Tensor) -> None:
         )
 
 
-def _scale_scatter_rows(
+def _scatter_or_zero_rows(
     src: torch.Tensor,
     dst: torch.Tensor,
-    valid_idx: torch.Tensor,
+    row_to_compact: torch.Tensor,
     scale: torch.Tensor,
     *,
     row_scale: torch.Tensor | None = None,
 ) -> None:
-    n_valid, n_cols = src.shape
-    if n_valid == 0 or n_cols == 0:
+    n_rows, n_cols = dst.shape
+    if n_rows == 0 or n_cols == 0:
         return
-    block_size = min(_SCALE_BLOCK_SIZE, triton.next_power_of_2(n_cols))
-    cols_per_cta = _SCALE_COLS_PER_CTA if n_cols > _SCALE_BLOCK_SIZE else block_size
-    num_warps = _mul_num_warps(block_size)
-    grid = (n_valid, triton.cdiv(n_cols, cols_per_cta))
+    cols_per_cta, block_size, num_warps, even_cols = _resolve_row_scale_tile(n_cols)
+    gy = triton.cdiv(n_cols, cols_per_cta)
     src_s, dst_s = src.stride(-2), dst.stride(-2)
     has_row_scale = row_scale is not None
     rs_arg = row_scale if has_row_scale else scale
@@ -416,7 +532,7 @@ def _scale_scatter_rows(
         (
             src.data_ptr()
             | dst.data_ptr()
-            | valid_idx.data_ptr()
+            | row_to_compact.data_ptr()
             | scale.data_ptr()
             | rs_arg.data_ptr()
             | src_s
@@ -426,29 +542,31 @@ def _scale_scatter_rows(
         & 15
     ) | ((src_s | dst_s | n_cols) >> 31)
     key = (
-        _scale_scatter_rows_kernel,
+        _scatter_or_zero_rows_kernel,
         dev_idx,
         src.dtype,
         dst.dtype,
-        valid_idx.dtype,
+        row_to_compact.dtype,
         scale.dtype,
         rs_arg.dtype,
         has_row_scale,
+        even_cols,
         cols_per_cta,
         block_size,
         num_warps,
     )
-    args = (src, src_s, dst, dst_s, valid_idx, scale, rs_arg, n_cols)
-    if not try_launch_triton_cached(_scale_scatter_rows_kernel, grid, key, dev_idx, align_or, args):
+    args = (src, src_s, dst, dst_s, row_to_compact, scale, rs_arg, n_cols)
+    if not try_direct_launch(_scatter_or_zero_rows_kernel, n_rows, gy, 1, key, dev_idx, align_or, args):
         launch_triton_kernel(
-            _scale_scatter_rows_kernel,
-            grid,
+            _scatter_or_zero_rows_kernel,
+            (n_rows, gy),
             key,
             dev_idx,
             align_or,
             args,
             {
                 "HAS_ROW_SCALE": has_row_scale,
+                "EVEN_COLS": even_cols,
                 "COLS_PER_CTA": cols_per_cta,
                 "BLOCK_SIZE": block_size,
                 "num_warps": num_warps,
@@ -467,10 +585,8 @@ def _scale_rows_skip_ignored(
     n_rows, n_cols = tensor.shape
     if n_rows == 0 or n_cols == 0:
         return
-    block_size = min(_SCALE_BLOCK_SIZE, triton.next_power_of_2(n_cols))
-    cols_per_cta = _SCALE_COLS_PER_CTA if n_cols > _SCALE_BLOCK_SIZE else block_size
-    num_warps = _mul_num_warps(block_size)
-    grid = (n_rows, triton.cdiv(n_cols, cols_per_cta))
+    cols_per_cta, block_size, num_warps, even_cols = _resolve_row_scale_tile(n_cols)
+    gy = triton.cdiv(n_cols, cols_per_cta)
     x_s, t_s = tensor.stride(-2), target.stride(-1)
     has_row_scale = row_scale is not None
     rs_arg = row_scale if has_row_scale else scale
@@ -488,21 +604,23 @@ def _scale_rows_skip_ignored(
         scale.dtype,
         rs_arg.dtype,
         has_row_scale,
+        even_cols,
         cols_per_cta,
         block_size,
         num_warps,
     )
     args = (tensor, x_s, target, t_s, scale, rs_arg, n_cols, ignore_index)
-    if not try_launch_triton_cached(_scale_rows_skip_ignored_kernel, grid, key, dev_idx, align_or, args):
+    if not try_direct_launch(_scale_rows_skip_ignored_kernel, n_rows, gy, 1, key, dev_idx, align_or, args):
         launch_triton_kernel(
             _scale_rows_skip_ignored_kernel,
-            grid,
+            (n_rows, gy),
             key,
             dev_idx,
             align_or,
             args,
             {
                 "HAS_ROW_SCALE": has_row_scale,
+                "EVEN_COLS": even_cols,
                 "COLS_PER_CTA": cols_per_cta,
                 "BLOCK_SIZE": block_size,
                 "num_warps": num_warps,
@@ -518,15 +636,15 @@ def _scale_flat_or_2d(tensor: torch.Tensor, scale: torch.Tensor) -> None:
         block_size = min(_SCALE_BLOCK_SIZE, triton.next_power_of_2(n_elements))
         elems_per_cta = _SCALE_COLS_PER_CTA if n_elements > _SCALE_BLOCK_SIZE else block_size
         num_warps = _mul_num_warps(block_size)
-        grid = (triton.cdiv(n_elements, elems_per_cta),)
+        gx = triton.cdiv(n_elements, elems_per_cta)
         dev_idx = tensor.device.index if tensor.is_cuda else -1
         align_or = ((tensor.data_ptr() | scale.data_ptr()) & 15) | (n_elements >> 31)
         key = (_scale_flat_kernel, dev_idx, tensor.dtype, scale.dtype, elems_per_cta, block_size, num_warps)
         args = (tensor, scale, n_elements)
-        if not try_launch_triton_cached(_scale_flat_kernel, grid, key, dev_idx, align_or, args):
+        if not try_direct_launch(_scale_flat_kernel, gx, 1, 1, key, dev_idx, align_or, args):
             launch_triton_kernel(
                 _scale_flat_kernel,
-                grid,
+                (gx,),
                 key,
                 dev_idx,
                 align_or,
@@ -1003,6 +1121,7 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
         # Under train_on_completions_only (35-75% ignored rows), one nonzero sync (hoisted before backbone forward when
         # called from build_lce_forward) lets us skip forward/CE/dX GEMMs on all ignored rows.
         valid_idx: torch.Tensor | None = None
+        row_to_compact: torch.Tensor | None = None
         if (
             device.type == "cuda"
             and n_rows >= _COMPACT_MIN_ROWS
@@ -1011,10 +1130,11 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
             and not torch.compiler.is_compiling()
             and torch.cuda.get_sync_debug_mode() == 0
         ):
+            cand_row_to_compact: torch.Tensor | None = None
             if isinstance(precomputed_active, _PrecompactedLabels):
                 consumed = _consume_async_precompacted(precomputed_active, n_rows, ignore_index, device)
                 if consumed is not None:
-                    cand_idx, n_valid = consumed
+                    cand_idx, n_valid, cand_row_to_compact = consumed
                 else:
                     cand_idx = torch.nonzero(target != ignore_index, as_tuple=True)[0]
                     n_valid = int(cand_idx.shape[0])
@@ -1036,6 +1156,7 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
                 n_valid = int(cand_idx.shape[0])
             if n_valid is None:
                 cand_idx = None
+                cand_row_to_compact = None
             if n_valid == 0:
                 loss = torch.zeros((), dtype=torch.float32, device=device)
                 token_accuracy = torch.zeros((), dtype=torch.float32, device=device) if return_token_accuracy else None
@@ -1063,6 +1184,7 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
                 return loss, token_accuracy, predicted_tokens
             if n_valid is not None and n_valid <= int(n_rows * _COMPACT_MAX_KEEP_RATIO):
                 valid_idx = cand_idx
+                row_to_compact = cand_row_to_compact
 
         active_rows = int(valid_idx.shape[0]) if valid_idx is not None else n_rows
         pad_compacted_mm = (
@@ -1261,7 +1383,7 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
                 a_s = acc_slice.stride(-1) if return_token_accuracy else 0
                 p_s = pred_slice.stride(-1) if return_predicted_tokens else 0
                 d_s = inv_d_slice.stride(-1) if inv_d_slice is not None else 0
-                ce_grid = (end_idx - start_idx,)
+                ce_gx = end_idx - start_idx
                 ce_dev_idx = logits_chunk.device.index if logits_chunk.is_cuda else -1
                 ce_align = (
                     (
@@ -1315,12 +1437,10 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
                     float(logit_scale),
                     inv_softcap,
                 )
-                if not try_launch_triton_cached(
-                    _softcap_scale_ce_kernel, ce_grid, ce_key, ce_dev_idx, ce_align, ce_args
-                ):
+                if not try_direct_launch(_softcap_scale_ce_kernel, ce_gx, 1, 1, ce_key, ce_dev_idx, ce_align, ce_args):
                     launch_triton_kernel(
                         _softcap_scale_ce_kernel,
-                        ce_grid,
+                        (ce_gx,),
                         ce_key,
                         ce_dev_idx,
                         ce_align,
@@ -1436,15 +1556,18 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
             else:
                 predicted_tokens = None
             denom = None
-            saved_idx = (
-                (
-                    valid_idx
-                    if (valid_idx.dtype == torch.int32 or n_rows > 2_000_000_000)
-                    else valid_idx.to(torch.int32)
-                )
-                if grad_input is not None
-                else None
-            )
+            if grad_input is not None:
+                if row_to_compact is None:
+                    idx_dtype = torch.int32 if n_rows <= 2_000_000_000 else torch.int64
+                    row_to_compact = torch.full((n_rows,), -1, dtype=idx_dtype, device=device)
+                    row_to_compact.scatter_(
+                        0,
+                        valid_idx if valid_idx.dtype == torch.int64 else valid_idx.to(torch.int64),
+                        torch.arange(active_rows, dtype=idx_dtype, device=device),
+                    )
+                saved_idx = row_to_compact
+            else:
+                saved_idx = None
             ctx.compact_meta = (
                 n_rows,
                 hidden_size,
@@ -1524,8 +1647,7 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
                 return grad_input, grad_weight, None, grad_bias, None, None, None, None, None, None, None, None, None
             if grad_input is not None and target_or_idx is not None:
                 full_grad_input = torch.empty((n_rows, hidden_size), device=device, dtype=grad_input.dtype)
-                _fill_zero_or_nan(full_grad_input, scale)
-                _scale_scatter_rows(grad_input, full_grad_input, target_or_idx, scale, row_scale=inv_d_1d)
+                _scatter_or_zero_rows(grad_input, full_grad_input, target_or_idx, scale, row_scale=inv_d_1d)
                 grad_input = full_grad_input
             if grad_weight is not None:
                 _scale_flat_or_2d(grad_weight, scale)
@@ -2152,7 +2274,7 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
         # Hoist label shifting + active-row nonzero (and async flash-mask check) BEFORE self.model(...) so neither sync
         # drains the backbone forward pipeline or stalls behind embed_tokens all-gather.
         precomputed_active: tuple[torch.Tensor, int] | None = None
-        mask_probe: tuple[int, int, torch.Tensor, torch.cuda.Event] | None = None
+        mask_probe: tuple[int, int, int, int, torch.Tensor, torch.cuda.Event] | None = None
         if (
             skip_logits
             and isinstance(logits_to_keep, int)
@@ -2180,6 +2302,9 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
                     and torch.cuda.get_sync_debug_mode() == 0
                     and not torch.cuda.is_current_stream_capturing()
                 ):
+                    # Launch the tiny mask/position probe FIRST on the side stream so it never waits behind
+                    # shift_labels + cumsum/scatter compaction when consumed right after embed_tokens.
+                    mask_probe = _launch_async_mask_probe(attention_mask, position_ids)
                     vocab_est = int(self.lm_head.weight.shape[0]) if hasattr(self, "lm_head") else 0
                     n_label_rows = src_labels.numel()
                     if n_label_rows >= _COMPACT_MIN_ROWS and n_label_rows * vocab_est >= _COMPACT_MIN_LOGITS:
@@ -2188,7 +2313,6 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
                         else:
                             shift_labels = shift_labels.contiguous()
                         precomputed_active = _launch_async_label_compaction(shift_labels, ignore_idx)
-                    mask_probe = _launch_async_mask_probe(attention_mask)
 
         cache_name = resolve_cache_name(self.model.forward)
         text_only_input_ids = (

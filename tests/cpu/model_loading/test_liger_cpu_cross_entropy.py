@@ -435,5 +435,192 @@ def test_upstream_lce_pre_forward_hoist_orders_sync_and_clears_stash(monkeypatch
     assert cross_entropy._stashed_precomputed_active is None
 
 
+def test_scatter_or_zero_rows_and_fill_zero_or_nan_interpret_parity():
+    """``_scatter_valid_indices_kernel``, 1-pass ``_scatter_or_zero_rows_kernel``, ``_scale_rows_skip_ignored_kernel``,
+    and ``_fill_zero_or_nan_kernel`` preserve exact IEEE-754 semantics across finite/0/1/Inf/NaN scales and tiles."""
+    assert cross_entropy._resolve_row_scale_tile(4608) == (16384, 512, 2, True)
+    assert cross_entropy._resolve_row_scale_tile(2304) == (16384, 256, 1, True)
+    assert cross_entropy._resolve_row_scale_tile(4096) == (16384, 1024, 4, True)
+    assert cross_entropy._resolve_row_scale_tile(4610)[3] is False
+    script = """
+import torch
+from halo.model_loading.liger import cross_entropy as ce_mod
+
+# 1. _scatter_valid_indices_kernel builds both valid_idx and reverse row_to_compact (-1 for ignored).
+targets = torch.tensor([-100, 5, -100, 12, 0, -100, 9, 3], dtype=torch.int64)
+valid_mask = targets != -100
+pos = valid_mask.cumsum(0, dtype=torch.int32)
+valid_idx = torch.full((8,), -99, dtype=torch.int32)
+row_to_compact = torch.full((8,), -99, dtype=torch.int32)
+ce_mod._scatter_valid_indices_kernel[(2,)](valid_mask, pos, valid_idx, row_to_compact, 8, BLOCK_SIZE=4)
+assert valid_idx[:5].tolist() == [1, 3, 4, 6, 7]
+assert row_to_compact.tolist() == [-1, 0, -1, 1, 2, -1, 3, 4]
+
+# 2. _scatter_or_zero_rows_kernel across EVEN_COLS=True/False, HAS_ROW_SCALE=True/False, and finite/0/1/Inf/NaN scales.
+src = torch.arange(1, 5 * 18 + 1, dtype=torch.float32).reshape(5, 18)
+inv_d = torch.tensor([0.5, 0.25, 2.0, 1.5, 0.1], dtype=torch.float32)
+for n_cols, even_cols, block_size in ((16, True, 8), (18, False, 8)):
+    src_c = src[:, :n_cols].contiguous()
+    for has_rs in (False, True):
+        for scale_val in (1.0, 0.0, -2.5, float("inf"), float("-inf"), float("nan")):
+            scale_t = torch.tensor(scale_val, dtype=torch.float32)
+            # Poison destination with NaN/Inf to verify every element is overwritten.
+            dst = torch.full((8, n_cols), float("nan"), dtype=torch.float32)
+            ce_mod._scatter_or_zero_rows_kernel[(8, 1)](
+                src_c, n_cols, dst, n_cols, row_to_compact, scale_t, inv_d if has_rs else scale_t,
+                n_cols, HAS_ROW_SCALE=has_rs, EVEN_COLS=even_cols, COLS_PER_CTA=64, BLOCK_SIZE=block_size,
+            )
+            for r in range(8):
+                c = row_to_compact[r].item()
+                if c < 0:
+                    if torch.isfinite(scale_t):
+                        assert (dst[r] == 0.0).all(), (n_cols, has_rs, scale_val, r, dst[r])
+                    else:
+                        assert torch.isnan(dst[r]).all(), (n_cols, has_rs, scale_val, r, dst[r])
+                else:
+                    eff = scale_t * (inv_d[c] if has_rs else 1.0)
+                    expected = src_c[c] * eff
+                    if torch.isfinite(eff):
+                        torch.testing.assert_close(dst[r], expected, rtol=1e-6, atol=1e-6)
+                    else:
+                        assert torch.equal(torch.isnan(dst[r]), torch.isnan(expected))
+                        assert torch.equal(torch.isinf(dst[r]), torch.isinf(expected))
+
+# 3. _fill_zero_or_nan_kernel across unmasked full CTA + masked tail CTA with poisoned buffer.
+for scale_val in (0.0, 1.0, -2.5, float("inf"), float("-inf"), float("nan")):
+    buf = torch.full((40,), float("nan"), dtype=torch.float32)
+    buf[0] = float("inf")
+    buf[1] = -3.5
+    s = torch.tensor(scale_val, dtype=torch.float32)
+    ce_mod._fill_zero_or_nan_kernel[(3,)](buf, s, 40, ELEMS_PER_CTA=16, BLOCK_SIZE=8)
+    if torch.isfinite(s):
+        assert (buf == 0.0).all()
+    else:
+        assert torch.isnan(buf).all()
+
+# 4. _scale_rows_skip_ignored_kernel with EVEN_COLS=True/False and HAS_ROW_SCALE=True (including ignored row with NaN inv_d).
+inv_d_full = torch.tensor([float("nan"), 0.5, float("nan"), 0.25, 2.0, float("nan"), 1.5, 0.1], dtype=torch.float32)
+for n_cols, even_cols in ((16, True), (18, False)):
+    x_in = torch.zeros((8, n_cols), dtype=torch.float32)
+    for r in range(8):
+        if targets[r] != -100:
+            x_in[r] = float(r + 1)
+    for scale_val in (0.0, 1.0, -2.0, float("inf"), float("nan")):
+        x_buf = x_in.clone()
+        s = torch.tensor(scale_val, dtype=torch.float32)
+        ce_mod._scale_rows_skip_ignored_kernel[(8, 1)](
+            x_buf, n_cols, targets, 1, s, inv_d_full, n_cols, -100,
+            HAS_ROW_SCALE=True, EVEN_COLS=even_cols, COLS_PER_CTA=64, BLOCK_SIZE=8,
+        )
+        for r in range(8):
+            if targets[r] == -100:
+                if torch.isfinite(s):
+                    assert (x_buf[r] == 0.0).all()
+                else:
+                    assert torch.isnan(x_buf[r]).all()
+            else:
+                expected = x_in[r] * (s * inv_d_full[r])
+                if torch.isfinite(s):
+                    torch.testing.assert_close(x_buf[r], expected)
+                else:
+                    assert torch.equal(torch.isnan(x_buf[r]), torch.isnan(expected))
+                    assert torch.equal(torch.isinf(x_buf[r]), torch.isinf(expected))
+print("SCATTER_ZERO_FILL_PASS")
+"""
+    env = {**os.environ, "TRITON_INTERPRET": "1"}
+    proc = subprocess.run([sys.executable, "-c", script], env=env, capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    assert "SCATTER_ZERO_FILL_PASS" in proc.stdout
+
+
+@pytest.mark.parametrize("cc", [90, 100, 103])
+def test_scatter_or_zero_and_scale_rows_ptx_compile_zero_spills(cc: int):
+    """1-pass ``_scatter_or_zero_rows_kernel`` and ``_scale_rows_skip_ignored_kernel`` compile with zero local spills on
+    SM90/100/103 for Inkling 2's ``H=4608`` (``BLOCK_SIZE=512, num_warps=2, EVEN_COLS=True``)."""
+    src_scatter = ASTSource(
+        fn=cross_entropy._scatter_or_zero_rows_kernel,
+        signature={
+            "src_ptr": "*bf16",
+            "src_stride": "i32",
+            "dst_ptr": "*bf16",
+            "dst_stride": "i32",
+            "row_to_compact_ptr": "*i32",
+            "scale_ptr": "*fp32",
+            "row_scale_ptr": "*fp32",
+            "n_cols": "i32",
+        },
+        constexprs={"HAS_ROW_SCALE": True, "EVEN_COLS": True, "COLS_PER_CTA": 16384, "BLOCK_SIZE": 512},
+        attrs={(0,): [["tt.divisibility", 16]], (2,): [["tt.divisibility", 16]], (7,): [["tt.divisibility", 16]]},
+    )
+    ptx_scatter = triton.compile(src_scatter, target=GPUTarget("cuda", cc, 32), options={"num_warps": 2}).asm["ptx"]
+    assert "st.local" not in ptx_scatter and "ld.local" not in ptx_scatter
+
+    src_skip = ASTSource(
+        fn=cross_entropy._scale_rows_skip_ignored_kernel,
+        signature={
+            "x_ptr": "*bf16",
+            "x_stride": "i32",
+            "target_ptr": "*i64",
+            "target_stride": "i32",
+            "scale_ptr": "*fp32",
+            "row_scale_ptr": "*fp32",
+            "n_cols": "i32",
+            "ignore_index": "i32",
+        },
+        constexprs={"HAS_ROW_SCALE": True, "EVEN_COLS": True, "COLS_PER_CTA": 16384, "BLOCK_SIZE": 512},
+        attrs={(0,): [["tt.divisibility", 16]], (6,): [["tt.divisibility", 16]]},
+    )
+    ptx_skip = triton.compile(src_skip, target=GPUTarget("cuda", cc, 32), options={"num_warps": 2}).asm["ptx"]
+    assert "st.local" not in ptx_skip and "ld.local" not in ptx_skip
+
+
+def test_flce_all_ignored_backward_zero_and_nonfinite_scale(monkeypatch):
+    """``_SyncFreeFusedLinearCrossEntropy`` with ``n_valid == 0`` saves 6 slots matching backward's unpack and returns
+    exact zeros for finite ``grad_output`` and NaNs for non-finite ``grad_output``."""
+
+    class _FakeCudaDeviceTensor(torch.Tensor):
+        @property
+        def device(self):
+            return torch.device("cuda", 0)
+
+    monkeypatch.setattr(cross_entropy, "_COMPACT_MIN_ROWS", 4)
+    monkeypatch.setattr(cross_entropy, "_COMPACT_MIN_LOGITS", 16)
+    monkeypatch.setattr(
+        cross_entropy,
+        "_fill_zero_or_nan",
+        lambda t, s: t.fill_(0.0 if torch.isfinite(s).item() else float("nan")),
+    )
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(torch.cuda, "get_sync_debug_mode", lambda: 0)
+
+    orig_zeros = torch.zeros
+    orig_full = torch.full
+    orig_empty = torch.empty
+    for scale_val in (1.0, float("inf"), float("nan")):
+        h = torch.randn(8, 6, dtype=torch.float32).as_subclass(_FakeCudaDeviceTensor).requires_grad_(True)
+        w = torch.randn(8, 6, dtype=torch.float32).as_subclass(_FakeCudaDeviceTensor).requires_grad_(True)
+        b = torch.randn(8, dtype=torch.float32).as_subclass(_FakeCudaDeviceTensor).requires_grad_(True)
+        y = torch.full((8,), -100, dtype=torch.int64)
+        monkeypatch.setattr(torch, "zeros", lambda *a, **kw: orig_zeros(*a, **{**kw, "device": "cpu"}))
+        monkeypatch.setattr(torch, "full", lambda *a, **kw: orig_full(*a, **{**kw, "device": "cpu"}))
+        monkeypatch.setattr(torch, "empty", lambda *a, **kw: orig_empty(*a, **{**kw, "device": "cpu"}))
+        try:
+            loss, acc, pred = cross_entropy._SyncFreeFusedLinearCrossEntropy.apply(
+                h, w, y, b, -100, "mean", 30.0, None, True, True, 1.0, 8, None
+            )
+            assert loss.item() == 0.0 and acc.item() == 0.0 and (pred == -1).all()
+            loss.backward(torch.tensor(scale_val, dtype=torch.float32))
+        finally:
+            monkeypatch.setattr(torch, "zeros", orig_zeros)
+            monkeypatch.setattr(torch, "full", orig_full)
+            monkeypatch.setattr(torch, "empty", orig_empty)
+        for g in (h.grad, w.grad, b.grad):
+            assert g is not None
+            if torch.isfinite(torch.tensor(scale_val)):
+                assert (g == 0.0).all()
+            else:
+                assert torch.isnan(g).all()
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

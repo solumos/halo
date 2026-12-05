@@ -13,7 +13,7 @@ import triton
 import triton.language as tl
 from torch.autograd.function import once_differentiable
 
-from halo.kernels.triton_launch import launch_triton_kernel, try_launch_triton_cached
+from halo.kernels.triton_launch import launch_triton_kernel, try_direct_launch
 
 _STATIC_BLOCK_T = 32
 _STATIC_BLOCK_C = 128
@@ -742,7 +742,8 @@ def _launch_static_short_conv_fwd(
         p_arg = p_c if p_c is not None else x_c
         res_arg = res_c if res_c is not None else x_c
         if kernel_size == 4:
-            grid = (triton.cdiv(hidden, _STATIC_K4_BLOCK_C), triton.cdiv(seq_len, _STATIC_K4_BLOCK_T), batch)
+            gx = triton.cdiv(hidden, _STATIC_K4_BLOCK_C)
+            gy = triton.cdiv(seq_len, _STATIC_K4_BLOCK_T)
             dev_idx = x_c.device.index if x_c.device.type == "cuda" else -1
             even_c = hidden % _STATIC_K4_BLOCK_C == 0
             align_or = (
@@ -782,10 +783,10 @@ def _launch_static_short_conv_fwd(
                 _STATIC_K4_NUM_WARPS,
             )
             args = (x_c, w_c, b_arg, m_arg, p_arg, res_arg, out, batch, seq_len, hidden, pos_batch_stride, inv_scale)
-            if not try_launch_triton_cached(_static_conv_fwd_k4_kernel, grid, key, dev_idx, align_or, args):
+            if not try_direct_launch(_static_conv_fwd_k4_kernel, gx, gy, batch, key, dev_idx, align_or, args):
                 launch_triton_kernel(
                     _static_conv_fwd_k4_kernel,
-                    grid,
+                    (gx, gy, batch),
                     key,
                     dev_idx,
                     align_or,
@@ -911,7 +912,8 @@ class _FusedStaticShortConv(torch.autograd.Function):
                 grad_add_res = torch.empty(dy_c.shape, device=dy_c.device, dtype=add_res_dtype)
             if batch > 0 and seq_len > 0 and hidden > 0:
                 if kernel_size == 4:
-                    grid = (triton.cdiv(hidden, _STATIC_K4_BLOCK_C), triton.cdiv(seq_len, _STATIC_K4_BLOCK_T), batch)
+                    gx = triton.cdiv(hidden, _STATIC_K4_BLOCK_C)
+                    gy = triton.cdiv(seq_len, _STATIC_K4_BLOCK_T)
                     m_arg = m_c if m_c is not None else dy_c
                     p_arg = p_c if p_c is not None else dy_c
                     res_arg = grad_add_res if grad_add_res is not None else grad_x
@@ -963,10 +965,12 @@ class _FusedStaticShortConv(torch.autograd.Function):
                         pos_batch_stride,
                         inv_scale,
                     )
-                    if not try_launch_triton_cached(_static_conv_dx_bwd_k4_kernel, grid, key, dev_idx, align_or, args):
+                    if not try_direct_launch(
+                        _static_conv_dx_bwd_k4_kernel, gx, gy, batch, key, dev_idx, align_or, args
+                    ):
                         launch_triton_kernel(
                             _static_conv_dx_bwd_k4_kernel,
-                            grid,
+                            (gx, gy, batch),
                             key,
                             dev_idx,
                             align_or,
@@ -2144,7 +2148,7 @@ def _launch_dynamic_short_conv_l2_clip_fwd(
     if batch > 0 and seq_len > 0 and num_heads > 0 and head_dim > 0:
         # 2D forward beats 1D sequential loop on H200 (parallel row norms with zero loop barriers); K=4 backward
         # switches to the 1D warp-shuffle shift-register kernel (computes L2Clip backward once per token).
-        grid = (num_heads, triton.cdiv(seq_len, _DYNAMIC_BLOCK_T), batch)
+        gy = triton.cdiv(seq_len, _DYNAMIC_BLOCK_T)
         s_arg = s_c if s_c is not None else x_c
         m_arg = m_c if m_c is not None else x_c
         p_arg = p_c if p_c is not None else x_c
@@ -2205,10 +2209,10 @@ def _launch_dynamic_short_conv_l2_clip_fwd(
             inv_scale,
             float(threshold),
         )
-        if not try_launch_triton_cached(_dynamic_conv_l2_clip_fwd_kernel, grid, key, dev_idx, align_or, args):
+        if not try_direct_launch(_dynamic_conv_l2_clip_fwd_kernel, num_heads, gy, batch, key, dev_idx, align_or, args):
             launch_triton_kernel(
                 _dynamic_conv_l2_clip_fwd_kernel,
-                grid,
+                (num_heads, gy, batch),
                 key,
                 dev_idx,
                 align_or,
@@ -2354,7 +2358,7 @@ class _FusedDynamicShortConvL2Clip(torch.autograd.Function):
         if batch > 0 and seq_len > 0 and num_heads > 0 and head_dim > 0:
             block_d = triton.next_power_of_2(head_dim)
             if kernel_size == 4:
-                grid = (num_heads, triton.cdiv(seq_len, _DYNAMIC_K4_BLOCK_T), batch)
+                gy = triton.cdiv(seq_len, _DYNAMIC_K4_BLOCK_T)
                 x_arg = x_c if x_c is not None else dy_c
                 sw_arg = sw_c if sw_c is not None else dy_c
                 dw_arg = dw_c if dw_c is not None else dy_c
@@ -2430,12 +2434,12 @@ class _FusedDynamicShortConvL2Clip(torch.autograd.Function):
                     inv_scale,
                     threshold,
                 )
-                if not try_launch_triton_cached(
-                    _dynamic_conv_l2_clip_bwd_k4_kernel, grid, key, dev_idx, align_or, args
+                if not try_direct_launch(
+                    _dynamic_conv_l2_clip_bwd_k4_kernel, num_heads, gy, batch, key, dev_idx, align_or, args
                 ):
                     launch_triton_kernel(
                         _dynamic_conv_l2_clip_bwd_k4_kernel,
-                        grid,
+                        (num_heads, gy, batch),
                         key,
                         dev_idx,
                         align_or,

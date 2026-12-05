@@ -60,7 +60,8 @@ from halo.models.attention.inkling2_relative_flex import (
     INKLING2_RELATIVE_FLEX,
     POSITION_IS_ARANGE_ATTR,
     POSITION_RESTARTS_ATTR,
-    consume_mask_probe,
+    consume_mask_and_pos_probe,
+    has_active_mask_probe,
     inkling2_relative_flex_attention,
     is_text_only_input_ids_active,
     run_triton_inkling2_attention,
@@ -296,7 +297,7 @@ def _has_active_trainable_attn(attn_mod: nn.Module) -> bool:
         if proj is None:
             continue
         if hasattr(proj, "lora_A") and hasattr(proj, "lora_B"):
-            if getattr(proj, "disable_adapters", False):
+            if getattr(proj, "disable_adapters", False) or getattr(proj, "merged", False):
                 base_layer = getattr(proj, "base_layer", None)
                 if (
                     base_layer is not None
@@ -1657,54 +1658,91 @@ def _text_model_forward(upstream):
             and getattr(position_ids, POSITION_RESTARTS_ATTR, None) is None
             and can_probe_cuda
         )
-        if (
+        deferred_mask_probe = (
             causal_mask_mapping is None
             and self.config._attn_implementation == INKLING2_RELATIVE_FLEX
-            and (attention_mask is None or (isinstance(attention_mask, torch.Tensor) and attention_mask.ndim == 2))
-        ):
-            # Under inkling2_relative_flex with cache=None, all three mask builders reduce to None (when unpadded)
-            # or the 2D padding mask; check all-ones at most once when host probing is allowed.
-            can_probe_mask = attention_mask is not None and (not attention_mask.is_cuda or can_probe_cuda)
-            if attention_mask is None:
-                all_ones = True
-                if need_pos_restart_probe:
-                    setattr(position_ids, POSITION_RESTARTS_ATTR, bool((position_ids[..., 1:] == 0).any()))
-            elif can_probe_mask and (probed_all_ones := consume_mask_probe(attention_mask)) is not None:
-                all_ones = probed_all_ones
-                if need_pos_restart_probe:
-                    setattr(position_ids, POSITION_RESTARTS_ATTR, bool((position_ids[..., 1:] == 0).any()))
-            elif (
-                can_probe_mask
+            and isinstance(attention_mask, torch.Tensor)
+            and attention_mask.ndim == 2
+            and (not attention_mask.is_cuda or can_probe_cuda)
+            and has_active_mask_probe(attention_mask)
+        )
+        if not deferred_mask_probe:
+            if (
+                causal_mask_mapping is None
+                and self.config._attn_implementation == INKLING2_RELATIVE_FLEX
+                and (attention_mask is None or (isinstance(attention_mask, torch.Tensor) and attention_mask.ndim == 2))
+            ):
+                # Under inkling2_relative_flex with cache=None, all three mask builders reduce to None (when unpadded)
+                # or the 2D padding mask; check all-ones at most once when host probing is allowed.
+                can_probe_mask = attention_mask is not None and (not attention_mask.is_cuda or can_probe_cuda)
+                if attention_mask is None:
+                    all_ones = True
+                    if need_pos_restart_probe:
+                        setattr(position_ids, POSITION_RESTARTS_ATTR, bool((position_ids[..., 1:] == 0).any()))
+                elif (
+                    can_probe_mask
+                    and need_pos_restart_probe
+                    and attention_mask.is_cuda
+                    and attention_mask.device == position_ids.device
+                ):
+                    mask_ok_t = (attention_mask == 1).all()
+                    pos_rst_t = (position_ids[..., 1:] == 0).any()
+                    mask_ok, pos_rst = torch.stack((mask_ok_t, pos_rst_t)).tolist()
+                    all_ones = bool(mask_ok)
+                    setattr(position_ids, POSITION_RESTARTS_ATTR, bool(pos_rst))
+                else:
+                    all_ones = bool((attention_mask == 1).all()) if can_probe_mask else False
+                    if need_pos_restart_probe:
+                        setattr(position_ids, POSITION_RESTARTS_ATTR, bool((position_ids[..., 1:] == 0).any()))
+                if all_ones:
+                    causal_mask_mapping = {
+                        "full_attention": None,
+                        "sliding_attention": None,
+                        "linear_attention": None,
+                    }
+                else:
+                    causal_mask_mapping = {
+                        "full_attention": attention_mask,
+                        "sliding_attention": attention_mask,
+                        "linear_attention": attention_mask.bool().contiguous(),
+                    }
+            elif need_pos_restart_probe:
+                setattr(position_ids, POSITION_RESTARTS_ATTR, bool((position_ids[..., 1:] == 0).any()))
+        from_embed_tokens = inputs_embeds is None
+        if inputs_embeds is None:
+            inputs_embeds = self.embed_tokens(input_ids)
+        if deferred_mask_probe:
+            # Consume the side-stream probe right after embed_tokens so FSDP2's embed_tokens all_gather hides the D2H.
+            probed_all_ones, probed_pos_restarts = consume_mask_and_pos_probe(attention_mask, position_ids)
+            if (
+                probed_all_ones is None
                 and need_pos_restart_probe
                 and attention_mask.is_cuda
                 and attention_mask.device == position_ids.device
             ):
-                mask_ok_t = (attention_mask == 1).all()
-                pos_rst_t = (position_ids[..., 1:] == 0).any()
-                mask_ok, pos_rst = torch.stack((mask_ok_t, pos_rst_t)).tolist()
+                mask_ok, pos_rst = torch.stack(
+                    ((attention_mask == 1).all(), (position_ids[..., 1:] == 0).any())
+                ).tolist()
                 all_ones = bool(mask_ok)
                 setattr(position_ids, POSITION_RESTARTS_ATTR, bool(pos_rst))
             else:
-                all_ones = bool((attention_mask == 1).all()) if can_probe_mask else False
+                all_ones = bool((attention_mask == 1).all()) if probed_all_ones is None else probed_all_ones
                 if need_pos_restart_probe:
-                    setattr(position_ids, POSITION_RESTARTS_ATTR, bool((position_ids[..., 1:] == 0).any()))
-            if all_ones:
-                causal_mask_mapping = {
-                    "full_attention": None,
-                    "sliding_attention": None,
-                    "linear_attention": None,
-                }
-            else:
-                causal_mask_mapping = {
+                    pos_rst = (
+                        probed_pos_restarts
+                        if probed_pos_restarts is not None
+                        else bool((position_ids[..., 1:] == 0).any())
+                    )
+                    setattr(position_ids, POSITION_RESTARTS_ATTR, pos_rst)
+            causal_mask_mapping = (
+                {"full_attention": None, "sliding_attention": None, "linear_attention": None}
+                if all_ones
+                else {
                     "full_attention": attention_mask,
                     "sliding_attention": attention_mask,
                     "linear_attention": attention_mask.bool().contiguous(),
                 }
-        elif need_pos_restart_probe:
-            setattr(position_ids, POSITION_RESTARTS_ATTR, bool((position_ids[..., 1:] == 0).any()))
-        from_embed_tokens = inputs_embeds is None
-        if inputs_embeds is None:
-            inputs_embeds = self.embed_tokens(input_ids)
+            )
         embed_w = getattr(self.embed_tokens, "weight", None)
         frozen_embed_leaf = (
             torch.is_grad_enabled()
@@ -2141,6 +2179,9 @@ class _AttnFusionPlan(NamedTuple):
     strict_dtype: bool
     k_sconv: nn.Module | None
     v_sconv: nn.Module | None
+    o_slot: _AttnFusionSlot | None = None
+    k_kv_slots: tuple[_AttnFusionSlot, _AttnFusionSlot] | None = None
+    v_kv_slots: tuple[_AttnFusionSlot, _AttnFusionSlot] | None = None
 
 
 _ATTN_SLOT_MAP = MappingProxyType({"q": 0, "k": 1, "k_wp": 2, "v": 3, "v_wp": 4, "rel": 5, "sink": 6, "gate": 7})
@@ -2157,14 +2198,115 @@ def _collect_fsdp_group(module: nn.Module, out: list[object], seen: set[int]) ->
             out.append(group)
 
 
+def _build_attn_fusion_slot(
+    lin: nn.Module,
+    spec: tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None, float, torch.dtype],
+    fsdp_groups: list[object],
+    fsdp_seen: set[int],
+    hook_mods: list[nn.Module],
+) -> _AttnFusionSlot:
+    if spec[1] is not None:
+        adapter = lin.active_adapters[0]
+        base_layer = lin.base_layer
+        lora_a = lin.lora_A[adapter]
+        lora_b = lin.lora_B[adapter]
+        lora_drop = lin.lora_dropout[adapter]
+        _collect_fsdp_group(base_layer, fsdp_groups, fsdp_seen)
+        hook_mods.extend((lin, base_layer, lora_a, lora_b))
+        return _AttnFusionSlot(True, lin, base_layer, lora_a, lora_b, lora_drop, adapter, spec[3])
+    _collect_fsdp_group(lin, fsdp_groups, fsdp_seen)
+    hook_mods.append(lin)
+    return _AttnFusionSlot(False, lin, lin, None, None, None, "", 0.0)
+
+
+def _validate_attn_fusion_slot(
+    slot: _AttnFusionSlot,
+    dev: torch.device,
+    x_dtype: torch.dtype,
+    strict_dtype: bool,
+    compute_dtype: torch.dtype,
+) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None, float, torch.dtype] | None:
+    base_layer = slot.base_layer
+    if slot.is_lora and slot.lin.base_layer is not base_layer:
+        return None
+    if base_layer.bias is not None:
+        return None
+    base_w = base_layer.weight
+    if (
+        base_w.requires_grad
+        or base_w.ndim != 2
+        or base_w.numel() == 0
+        or base_w.device != dev
+        or (base_w.dtype != x_dtype if strict_dtype else base_w.dtype not in _FUSED_DTYPES)
+        or hasattr(base_w, "_local_tensor")
+    ):
+        return None
+    if not slot.is_lora:
+        return base_w, None, None, 0.0, compute_dtype
+    lin = slot.lin
+    adapter = slot.adapter
+    active = lin.active_adapters
+    if (
+        lin.merged
+        or lin.disable_adapters
+        or getattr(lin, "fan_in_fan_out", False)
+        or len(active) != 1
+        or active[0] != adapter
+        or adapter not in lin.lora_A
+        or lin.lora_A[adapter] is not slot.lora_a
+        or adapter not in lin.lora_B
+        or lin.lora_B[adapter] is not slot.lora_b
+        or adapter not in lin.lora_dropout
+        or lin.lora_dropout[adapter] is not slot.lora_dropout
+        or lin.scaling.get(adapter) != slot.scaling
+        or getattr(lin, "lora_variant", {}).get(adapter)
+        or getattr(lin, "use_dora", {}).get(adapter, False)
+        or getattr(lin, "lora_magnitude_vector", None)
+        or slot.lora_a.bias is not None
+        or slot.lora_b.bias is not None
+    ):
+        return None
+    a_w = slot.lora_a.weight
+    b_w = slot.lora_b.weight
+    if (
+        a_w.ndim != 2
+        or b_w.ndim != 2
+        or a_w.numel() == 0
+        or b_w.numel() == 0
+        or a_w.device != dev
+        or b_w.device != dev
+        or (
+            a_w.dtype != x_dtype or b_w.dtype != x_dtype
+            if strict_dtype
+            else (a_w.dtype not in _FUSED_DTYPES or b_w.dtype not in _FUSED_DTYPES)
+        )
+        or hasattr(a_w, "_local_tensor")
+        or hasattr(b_w, "_local_tensor")
+    ):
+        return None
+    return base_w, a_w, b_w, slot.scaling, compute_dtype
+
+
 def _try_run_attn_fusion_plan(
     plan: _AttnFusionPlan,
     hidden_states: torch.Tensor,
     key: tuple,
     mod_refs: tuple,
-) -> tuple[torch.Tensor, ...] | None:
+    *,
+    key_hidden_states: torch.Tensor | None = None,
+    value_hidden_states: torch.Tensor | None = None,
+) -> (
+    tuple[
+        tuple[torch.Tensor, ...],
+        tuple[torch.Tensor, torch.Tensor, torch.Tensor, float, torch.dtype] | None,
+        list[tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None, float, torch.dtype]] | None,
+        list[tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None, float, torch.dtype]] | None,
+    ]
+    | None
+):
     """Validate live FSDP, hook, LoRA-adapter, and weight invariants without caching weight tensors; execute the
-    shared projection fusion directly or return ``None`` to rebuild."""
+    shared projection fusion directly and return live validated specs for ``o_proj`` and full-layer ``k/v``, or
+    ``None`` to rebuild."""
     if plan.key != key or plan.mod_refs != mod_refs:
         return None
     for group in plan.fsdp_groups:
@@ -2193,67 +2335,56 @@ def _try_run_attn_fusion_plan(
     strict_dtype = plan.strict_dtype
     specs: list[tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None, float, torch.dtype]] = []
     for slot in plan.slots:
-        base_layer = slot.base_layer
-        if slot.is_lora and slot.lin.base_layer is not base_layer:
+        spec = _validate_attn_fusion_slot(slot, dev, x_dtype, strict_dtype, compute_dtype)
+        if spec is None:
             return None
-        if base_layer.bias is not None:
+        specs.append(spec)
+
+    o_spec = None
+    if plan.o_slot is not None:
+        if not plan.o_slot.is_lora:
             return None
-        base_w = base_layer.weight
+        o_spec = _validate_attn_fusion_slot(plan.o_slot, dev, x_dtype, strict_dtype, compute_dtype)
+        if o_spec is None:
+            return None
+
+    k_kv_specs = None
+    if plan.k_kv_slots is not None:
         if (
-            base_w.requires_grad
-            or base_w.ndim != 2
-            or base_w.numel() == 0
-            or base_w.device != dev
-            or (base_w.dtype != x_dtype if strict_dtype else base_w.dtype not in _FUSED_DTYPES)
-            or hasattr(base_w, "_local_tensor")
+            key_hidden_states is None
+            or key_hidden_states.device != dev
+            or key_hidden_states.dtype != x_dtype
+            or key_hidden_states.shape[:-1] != hidden_states.shape[:-1]
+            or type(key_hidden_states) not in (torch.Tensor, nn.Parameter)
+            or key_hidden_states.ndim != 3
+            or key_hidden_states.numel() == 0
         ):
             return None
-        if slot.is_lora:
-            lin = slot.lin
-            adapter = slot.adapter
-            active = lin.active_adapters
-            if (
-                lin.merged
-                or lin.disable_adapters
-                or getattr(lin, "fan_in_fan_out", False)
-                or len(active) != 1
-                or active[0] != adapter
-                or adapter not in lin.lora_A
-                or lin.lora_A[adapter] is not slot.lora_a
-                or adapter not in lin.lora_B
-                or lin.lora_B[adapter] is not slot.lora_b
-                or adapter not in lin.lora_dropout
-                or lin.lora_dropout[adapter] is not slot.lora_dropout
-                or lin.scaling.get(adapter) != slot.scaling
-                or getattr(lin, "lora_variant", {}).get(adapter)
-                or getattr(lin, "use_dora", {}).get(adapter, False)
-                or getattr(lin, "lora_magnitude_vector", None)
-                or slot.lora_a.bias is not None
-                or slot.lora_b.bias is not None
-            ):
-                return None
-            a_w = slot.lora_a.weight
-            b_w = slot.lora_b.weight
-            if (
-                a_w.ndim != 2
-                or b_w.ndim != 2
-                or a_w.numel() == 0
-                or b_w.numel() == 0
-                or a_w.device != dev
-                or b_w.device != dev
-                or (
-                    a_w.dtype != x_dtype or b_w.dtype != x_dtype
-                    if strict_dtype
-                    else (a_w.dtype not in _FUSED_DTYPES or b_w.dtype not in _FUSED_DTYPES)
-                )
-                or hasattr(a_w, "_local_tensor")
-                or hasattr(b_w, "_local_tensor")
-            ):
-                return None
-            specs.append((base_w, a_w, b_w, slot.scaling, compute_dtype))
-        else:
-            specs.append((base_w, None, None, 0.0, compute_dtype))
-    return _apply_fused_shared_projections(hidden_states, specs)
+        s0 = _validate_attn_fusion_slot(plan.k_kv_slots[0], dev, x_dtype, strict_dtype, compute_dtype)
+        s1 = _validate_attn_fusion_slot(plan.k_kv_slots[1], dev, x_dtype, strict_dtype, compute_dtype)
+        if s0 is None or s1 is None:
+            return None
+        k_kv_specs = [s0, s1]
+
+    v_kv_specs = None
+    if plan.v_kv_slots is not None:
+        if (
+            value_hidden_states is None
+            or value_hidden_states.device != dev
+            or value_hidden_states.dtype != x_dtype
+            or value_hidden_states.shape[:-1] != hidden_states.shape[:-1]
+            or type(value_hidden_states) not in (torch.Tensor, nn.Parameter)
+            or value_hidden_states.ndim != 3
+            or value_hidden_states.numel() == 0
+        ):
+            return None
+        s0 = _validate_attn_fusion_slot(plan.v_kv_slots[0], dev, x_dtype, strict_dtype, compute_dtype)
+        s1 = _validate_attn_fusion_slot(plan.v_kv_slots[1], dev, x_dtype, strict_dtype, compute_dtype)
+        if s0 is None or s1 is None:
+            return None
+        v_kv_specs = [s0, s1]
+
+    return _apply_fused_shared_projections(hidden_states, specs), o_spec, k_kv_specs, v_kv_specs
 
 
 def _run_fused_gated_attention(
@@ -2280,19 +2411,19 @@ def _run_fused_gated_attention(
 
     same_k = key_hidden_states is hidden_states
     same_v = value_hidden_states is hidden_states
-    k_sconv = getattr(k_mod, "sconv", None) if same_k else None
-    v_sconv = getattr(v_mod, "sconv", None) if same_v else None
+    k_sconv = getattr(k_mod, "sconv", None)
+    v_sconv = getattr(v_mod, "sconv", None)
     no_seq_idx = kwargs.get("seq_idx") is None
     sconv_mask_ok = conv_mask is None or (
         conv_mask.is_cuda and conv_mask.numel() == hidden_states.shape[0] * hidden_states.shape[1]
     )
     k_sconv_pos = (
-        _resolve_conv_positions(k_sconv, hidden_states)
+        _resolve_conv_positions(k_sconv, key_hidden_states)
         if (k_sconv is not None and no_seq_idx and sconv_mask_ok)
         else None
     )
     v_sconv_pos = (
-        _resolve_conv_positions(v_sconv, hidden_states)
+        _resolve_conv_positions(v_sconv, value_hidden_states)
         if (v_sconv is not None and no_seq_idx and sconv_mask_ok)
         else None
     )
@@ -2303,6 +2434,7 @@ def _run_fused_gated_attention(
         and relative_distance.shape[-2] == relative_distance.shape[-1]
     )
     ac_dtype = torch.get_autocast_dtype("cuda") if torch.is_autocast_enabled("cuda") else None
+    o_lin = getattr(attn_mod.o_proj, "linear", None)
     plan_key = (
         same_k,
         same_v,
@@ -2330,14 +2462,26 @@ def _run_fused_gated_attention(
         getattr(rel_mod, "linear", None),
         sink_proj,
         gate_proj,
+        o_lin,
     )
 
     raw_outs: tuple[torch.Tensor, ...] | None = None
+    o_spec = None
+    k_kv_specs = None
+    v_kv_specs = None
     slot_pos = (-1, -1, -1, -1, -1, -1, -1, -1)
     cached_plan = getattr(attn_mod, "_inkling2_attn_fusion_plan", None)
     if cached_plan is not None:
-        raw_outs = _try_run_attn_fusion_plan(cached_plan, hidden_states, plan_key, mod_refs)
-        if raw_outs is not None:
+        plan_res = _try_run_attn_fusion_plan(
+            cached_plan,
+            hidden_states,
+            plan_key,
+            mod_refs,
+            key_hidden_states=key_hidden_states,
+            value_hidden_states=value_hidden_states,
+        )
+        if plan_res is not None:
+            raw_outs, o_spec, k_kv_specs, v_kv_specs = plan_res
             slot_pos = cached_plan.slot_pos
 
     checked_fsdp_groups: set[int] | None = None
@@ -2394,6 +2538,7 @@ def _run_fused_gated_attention(
 
         if len(fused_specs) >= 2:
             raw_outs = _apply_fused_shared_projections(hidden_states, fused_specs)
+            compute_dtype = fused_specs[0][4]
             pos_list = [-1, -1, -1, -1, -1, -1, -1, -1]
             plan_slots: list[_AttnFusionSlot] = []
             fsdp_groups: list[object] = []
@@ -2401,22 +2546,94 @@ def _run_fused_gated_attention(
             hook_mods: list[nn.Module] = list(wrapper_mods)
             for out_idx, (name, lin, spec) in enumerate(zip(fused_names, fused_lins, fused_specs, strict=True)):
                 pos_list[_ATTN_SLOT_MAP[name]] = out_idx
-                is_lora = spec[1] is not None
-                if is_lora:
-                    adapter = lin.active_adapters[0]
-                    base_layer = lin.base_layer
-                    lora_a = lin.lora_A[adapter]
-                    lora_b = lin.lora_B[adapter]
-                    lora_drop = lin.lora_dropout[adapter]
-                    plan_slots.append(
-                        _AttnFusionSlot(True, lin, base_layer, lora_a, lora_b, lora_drop, adapter, spec[3])
+                plan_slots.append(_build_attn_fusion_slot(lin, spec, fsdp_groups, fsdp_seen, hook_mods))
+
+            o_slot: _AttnFusionSlot | None = None
+            if o_lin is not None:
+                o_params = _extract_fused_lora_params(
+                    o_lin, hidden_states, autocast_dtype=ac_dtype, checked_fsdp_groups=checked_fsdp_groups
+                )
+                if o_params is not None and o_params[4] == compute_dtype:
+                    o_spec = o_params
+                    o_slot = _build_attn_fusion_slot(o_lin, o_params, fsdp_groups, fsdp_seen, hook_mods)
+
+            k_kv_slots: tuple[_AttnFusionSlot, _AttnFusionSlot] | None = None
+            k_plan_sconv = k_sconv if pos_list[2] >= 0 else None
+            if (
+                not same_k
+                and no_seq_idx
+                and sconv_mask_ok
+                and k_pos_ok
+                and key_hidden_states.ndim == 3
+                and key_hidden_states.shape[:-1] == input_shape
+                and key_hidden_states.device == hidden_states.device
+                and key_hidden_states.dtype == hidden_states.dtype
+                and _is_plain_wrapper(k_mod, _KV_PROJ_TYPES)
+                and _is_plain_wrapper(k_sconv, _DYNAMIC_SCONV_TYPES)
+                and supports_fused_short_conv(key_hidden_states, k_sconv.static_weight)
+            ):
+                k_ls = _extract_shared_proj_spec(
+                    k_mod.linear, key_hidden_states, autocast_dtype=ac_dtype, checked_fsdp_groups=checked_fsdp_groups
+                )
+                k_ws = (
+                    _extract_shared_proj_spec(
+                        k_sconv.weight_proj,
+                        key_hidden_states,
+                        autocast_dtype=ac_dtype,
+                        checked_fsdp_groups=checked_fsdp_groups,
                     )
-                    _collect_fsdp_group(base_layer, fsdp_groups, fsdp_seen)
-                    hook_mods.extend((lin, base_layer, lora_a, lora_b))
-                else:
-                    plan_slots.append(_AttnFusionSlot(False, lin, lin, None, None, None, "", 0.0))
-                    _collect_fsdp_group(lin, fsdp_groups, fsdp_seen)
-                    hook_mods.append(lin)
+                    if k_ls is not None and k_ls[4] == compute_dtype
+                    else None
+                )
+                if k_ws is not None and k_ws[4] == compute_dtype:
+                    hook_mods.extend((k_mod, k_sconv))
+                    k_kv_slots = (
+                        _build_attn_fusion_slot(k_mod.linear, k_ls, fsdp_groups, fsdp_seen, hook_mods),
+                        _build_attn_fusion_slot(k_sconv.weight_proj, k_ws, fsdp_groups, fsdp_seen, hook_mods),
+                    )
+                    k_kv_specs = [k_ls, k_ws]
+                    k_plan_sconv = k_sconv
+
+            v_kv_slots: tuple[_AttnFusionSlot, _AttnFusionSlot] | None = None
+            v_plan_sconv = v_sconv if pos_list[4] >= 0 else None
+            if (
+                not same_v
+                and no_seq_idx
+                and sconv_mask_ok
+                and v_pos_ok
+                and value_hidden_states.ndim == 3
+                and value_hidden_states.shape[:-1] == input_shape
+                and value_hidden_states.device == hidden_states.device
+                and value_hidden_states.dtype == hidden_states.dtype
+                and _is_plain_wrapper(v_mod, _KV_PROJ_TYPES)
+                and _is_plain_wrapper(v_sconv, _DYNAMIC_SCONV_TYPES)
+                and supports_fused_short_conv(value_hidden_states, v_sconv.static_weight)
+            ):
+                v_ls = _extract_shared_proj_spec(
+                    v_mod.linear,
+                    value_hidden_states,
+                    autocast_dtype=ac_dtype,
+                    checked_fsdp_groups=checked_fsdp_groups,
+                )
+                v_ws = (
+                    _extract_shared_proj_spec(
+                        v_sconv.weight_proj,
+                        value_hidden_states,
+                        autocast_dtype=ac_dtype,
+                        checked_fsdp_groups=checked_fsdp_groups,
+                    )
+                    if v_ls is not None and v_ls[4] == compute_dtype
+                    else None
+                )
+                if v_ws is not None and v_ws[4] == compute_dtype:
+                    hook_mods.extend((v_mod, v_sconv))
+                    v_kv_slots = (
+                        _build_attn_fusion_slot(v_mod.linear, v_ls, fsdp_groups, fsdp_seen, hook_mods),
+                        _build_attn_fusion_slot(v_sconv.weight_proj, v_ws, fsdp_groups, fsdp_seen, hook_mods),
+                    )
+                    v_kv_specs = [v_ls, v_ws]
+                    v_plan_sconv = v_sconv
+
             slot_pos = tuple(pos_list)
             attn_mod._inkling2_attn_fusion_plan = _AttnFusionPlan(
                 key=plan_key,
@@ -2425,10 +2642,13 @@ def _run_fused_gated_attention(
                 slot_pos=slot_pos,
                 fsdp_groups=tuple(fsdp_groups),
                 hook_modules=tuple(hook_mods),
-                compute_dtype=fused_specs[0][4],
+                compute_dtype=compute_dtype,
                 strict_dtype=ac_dtype is None,
-                k_sconv=k_sconv if pos_list[2] >= 0 else None,
-                v_sconv=v_sconv if pos_list[4] >= 0 else None,
+                k_sconv=k_plan_sconv,
+                v_sconv=v_plan_sconv,
+                o_slot=o_slot,
+                k_kv_slots=k_kv_slots,
+                v_kv_slots=v_kv_slots,
             )
         else:
             attn_mod._inkling2_attn_fusion_plan = None
@@ -2456,6 +2676,9 @@ def _run_fused_gated_attention(
                 **kwargs,
             )
             key_states = _apply_head_norm_transposed(k_mod.norm, k_states.view(*input_shape, -1, k_mod.head_dim))
+    elif k_kv_specs is not None:
+        k_states, k_dyn = _apply_fused_shared_projections(key_hidden_states, k_kv_specs)
+        key_states = _apply_dynamic_conv_and_norm(k_mod, k_states, k_dyn, conv_mask, k_sconv_pos, input_shape)
     else:
         key_states = _run_fused_kv_projection(
             k_mod,
@@ -2483,6 +2706,9 @@ def _run_fused_gated_attention(
                 **kwargs,
             )
             value_states = _apply_head_norm_transposed(v_mod.norm, v_states.view(*input_shape, -1, v_mod.head_dim))
+    elif v_kv_specs is not None:
+        v_states, v_dyn = _apply_fused_shared_projections(value_hidden_states, v_kv_specs)
+        value_states = _apply_dynamic_conv_and_norm(v_mod, v_states, v_dyn, conv_mask, v_sconv_pos, input_shape)
     else:
         value_states = _run_fused_kv_projection(
             v_mod,
@@ -2586,6 +2812,13 @@ def _run_fused_gated_attention(
             attn_output = fused_sigmoid_gate_mul(attn_output, gate_logits)
         else:
             attn_output = (attn_output.float() * torch.sigmoid(gate_logits.float())).to(attn_output.dtype)
+    if (
+        o_spec is not None
+        and attn_output.device == hidden_states.device
+        and attn_output.dtype == hidden_states.dtype
+        and type(attn_output) in (torch.Tensor, nn.Parameter)
+    ):
+        return _apply_fused_frozen_base_lora_linear(attn_output, *o_spec), attn_weights
     return (
         _apply_maybe_fused_lora_linear(
             attn_mod.o_proj.linear, attn_output, autocast_dtype=ac_dtype, checked_fsdp_groups=checked_fsdp_groups

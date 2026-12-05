@@ -14,7 +14,7 @@ import triton.language as tl
 from torch.autograd.function import once_differentiable
 
 from halo.env import env_flag
-from halo.kernels.triton_launch import launch_triton_kernel, try_launch_triton_cached
+from halo.kernels.triton_launch import launch_triton_kernel, try_direct_launch
 
 _RCP_LN2 = tl.constexpr(1.4426950408889634)
 _SUPPORTED_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
@@ -396,25 +396,45 @@ def _inkling2_attn_fwd_kernel(
     k0 = k_start
     if HAS_FAR:
         far_end = tl.minimum(q0 - extent - BLOCK_N_FAR + 2, k_end)
-        first_q_max = tl.load(first_base + k_end - 1) if not HAS_PAD_MASK else seq_len
-        while k0 < far_end:
-            offs_n = k0 + tl.arange(0, BLOCK_N_FAR)
-            k_off = offs_n[:, None].to(tl.int64) * stride_kl + offs_d[None, :]
-            v_off = offs_n[:, None].to(tl.int64) * stride_vl + offs_d[None, :]
-            if EVEN_D:
-                k = tl.load(k_base + k_off)
-                v = tl.load(v_base + v_off)
-            else:
-                k = tl.load(k_base + k_off, mask=d_in[None, :], other=0.0)
-                v = tl.load(v_base + v_off, mask=d_in[None, :], other=0.0)
+        if not HAS_PAD_MASK:
+            first_q_max = tl.load(first_base + k_end - 1)
+            fast_far_block = (k0 >= first_q_max) & (scale_log2 > 0.0)
+        else:
+            fast_far_block = False
+        if fast_far_block:
+            while k0 < far_end:
+                offs_n = k0 + tl.arange(0, BLOCK_N_FAR)
+                k_off = offs_n[:, None].to(tl.int64) * stride_kl + offs_d[None, :]
+                v_off = offs_n[:, None].to(tl.int64) * stride_vl + offs_d[None, :]
+                if EVEN_D:
+                    k = tl.load(k_base + k_off)
+                    v = tl.load(v_base + v_off)
+                else:
+                    k = tl.load(k_base + k_off, mask=d_in[None, :], other=0.0)
+                    v = tl.load(v_base + v_off, mask=d_in[None, :], other=0.0)
 
-            qk = tl.dot(q, tl.trans(k), input_precision=INPUT_PRECISION)
-            use_fast_far = ((k0 >= first_q_max) & (scale_log2 > 0.0)) if not HAS_PAD_MASK else False
-            if use_fast_far:
+                qk = tl.dot(q, tl.trans(k), input_precision=INPUT_PRECISION)
                 m_ij = tl.maximum(m_i, tl.max(qk, axis=1) * scale_log2)
                 alpha = tl.math.exp2(m_i - m_ij)
                 p = tl.math.exp2(qk * scale_log2 - m_ij[:, None])
-            else:
+                l_i = l_i * alpha + tl.sum(p, axis=1)
+                acc = acc * alpha[:, None]
+                acc = tl.dot(p.to(v.dtype), v, acc=acc, input_precision=INPUT_PRECISION)
+                m_i = m_ij
+                k0 += BLOCK_N_FAR
+        else:
+            while k0 < far_end:
+                offs_n = k0 + tl.arange(0, BLOCK_N_FAR)
+                k_off = offs_n[:, None].to(tl.int64) * stride_kl + offs_d[None, :]
+                v_off = offs_n[:, None].to(tl.int64) * stride_vl + offs_d[None, :]
+                if EVEN_D:
+                    k = tl.load(k_base + k_off)
+                    v = tl.load(v_base + v_off)
+                else:
+                    k = tl.load(k_base + k_off, mask=d_in[None, :], other=0.0)
+                    v = tl.load(v_base + v_off, mask=d_in[None, :], other=0.0)
+
+                qk = tl.dot(q, tl.trans(k), input_precision=INPUT_PRECISION)
                 if EVEN_L:
                     valid_pair = offs_n[None, :] >= first_q[:, None]
                 else:
@@ -426,11 +446,11 @@ def _inkling2_attn_fwd_kernel(
                 m_ij = tl.maximum(m_i, tl.max(s_log2, axis=1))
                 alpha = tl.math.exp2(m_i - m_ij)
                 p = tl.math.exp2(s_log2 - m_ij[:, None])
-            l_i = l_i * alpha + tl.sum(p, axis=1)
-            acc = acc * alpha[:, None]
-            acc = tl.dot(p.to(v.dtype), v, acc=acc, input_precision=INPUT_PRECISION)
-            m_i = m_ij
-            k0 += BLOCK_N_FAR
+                l_i = l_i * alpha + tl.sum(p, axis=1)
+                acc = acc * alpha[:, None]
+                acc = tl.dot(p.to(v.dtype), v, acc=acc, input_precision=INPUT_PRECISION)
+                m_i = m_ij
+                k0 += BLOCK_N_FAR
 
     # Near keys: overlap 0 <= q - k < extent and/or causal diagonal.
     if not HAS_FAR and not HAS_PAD_MASK:
@@ -807,24 +827,43 @@ def _inkling2_attn_bwd_dq_dbias_kernel(
     if HAS_FAR:
         far_end = tl.minimum(q0 - extent - BLOCK_N_FAR + 2, k_end)
         if COMPUTE_DQ:
-            first_q_max = tl.load(first_base + k_end - 1) if not HAS_PAD_MASK else seq_len
-            while k0 < far_end:
-                offs_n = k0 + tl.arange(0, BLOCK_N_FAR)
-                k_off = offs_n[:, None].to(tl.int64) * stride_kl + offs_d[None, :]
-                v_off = offs_n[:, None].to(tl.int64) * stride_vl + offs_d[None, :]
-                if EVEN_D:
-                    k = tl.load(k_base + k_off)
-                    v = tl.load(v_base + v_off)
-                else:
-                    k = tl.load(k_base + k_off, mask=d_in[None, :], other=0.0)
-                    v = tl.load(v_base + v_off, mask=d_in[None, :], other=0.0)
+            if not HAS_PAD_MASK:
+                first_q_max = tl.load(first_base + k_end - 1)
+                fast_far_block = k0 >= first_q_max
+            else:
+                fast_far_block = False
+            if fast_far_block:
+                while k0 < far_end:
+                    offs_n = k0 + tl.arange(0, BLOCK_N_FAR)
+                    k_off = offs_n[:, None].to(tl.int64) * stride_kl + offs_d[None, :]
+                    v_off = offs_n[:, None].to(tl.int64) * stride_vl + offs_d[None, :]
+                    if EVEN_D:
+                        k = tl.load(k_base + k_off)
+                        v = tl.load(v_base + v_off)
+                    else:
+                        k = tl.load(k_base + k_off, mask=d_in[None, :], other=0.0)
+                        v = tl.load(v_base + v_off, mask=d_in[None, :], other=0.0)
 
-                qk = tl.dot(q, tl.trans(k), input_precision=INPUT_PRECISION)
-                dp = tl.dot(do, tl.trans(v), input_precision=INPUT_PRECISION)
-                use_fast_far = (k0 >= first_q_max) if not HAS_PAD_MASK else False
-                if use_fast_far:
+                    qk = tl.dot(q, tl.trans(k), input_precision=INPUT_PRECISION)
+                    dp = tl.dot(do, tl.trans(v), input_precision=INPUT_PRECISION)
                     p = tl.math.exp2(qk * scale_log2 - lse_log2[:, None])
-                else:
+                    ds = p * (dp - delta[:, None])
+                    dq = tl.dot(ds.to(k.dtype), k, acc=dq, input_precision=INPUT_PRECISION)
+                    k0 += BLOCK_N_FAR
+            else:
+                while k0 < far_end:
+                    offs_n = k0 + tl.arange(0, BLOCK_N_FAR)
+                    k_off = offs_n[:, None].to(tl.int64) * stride_kl + offs_d[None, :]
+                    v_off = offs_n[:, None].to(tl.int64) * stride_vl + offs_d[None, :]
+                    if EVEN_D:
+                        k = tl.load(k_base + k_off)
+                        v = tl.load(v_base + v_off)
+                    else:
+                        k = tl.load(k_base + k_off, mask=d_in[None, :], other=0.0)
+                        v = tl.load(v_base + v_off, mask=d_in[None, :], other=0.0)
+
+                    qk = tl.dot(q, tl.trans(k), input_precision=INPUT_PRECISION)
+                    dp = tl.dot(do, tl.trans(v), input_precision=INPUT_PRECISION)
                     if EVEN_L:
                         valid_pair = offs_n[None, :] >= first_q[:, None]
                     else:
@@ -833,9 +872,9 @@ def _inkling2_attn_bwd_dq_dbias_kernel(
                         valid_k = tl.load(valid_base + offs_n) > 0
                         valid_pair = valid_pair & valid_k[None, :]
                     p = tl.math.exp2(tl.where(valid_pair, qk * scale_log2 - lse_log2[:, None], float("-inf")))
-                ds = p * (dp - delta[:, None])
-                dq = tl.dot(ds.to(k.dtype), k, acc=dq, input_precision=INPUT_PRECISION)
-                k0 += BLOCK_N_FAR
+                    ds = p * (dp - delta[:, None])
+                    dq = tl.dot(ds.to(k.dtype), k, acc=dq, input_precision=INPUT_PRECISION)
+                    k0 += BLOCK_N_FAR
         elif far_end > k0:
             steps = (far_end - k0 + BLOCK_N_FAR - 1) // BLOCK_N_FAR
             k0 = k0 + steps * BLOCK_N_FAR
@@ -865,10 +904,11 @@ def _inkling2_attn_bwd_dq_dbias_kernel(
 
         dist = offs_m[:, None] - offs_n[None, :]
         ge0 = dist >= 0
-        in_ext = dist < extent
         if EVEN_L:
+            store_mask = ge0 & (dist < extent)
             valid_pair = ge0 & (offs_n[None, :] >= first_q[:, None])
         else:
+            store_mask = q_in[:, None] & ge0 & (dist < extent)
             valid_pair = q_in[:, None] & ge0 & (offs_n[None, :] >= first_q[:, None])
         if HAS_PAD_MASK:
             if EVEN_L:
@@ -877,10 +917,8 @@ def _inkling2_attn_bwd_dq_dbias_kernel(
                 valid_k = tl.load(valid_base + offs_n, mask=k_in, other=0) > 0
             valid_pair = valid_pair & valid_k[None, :]
 
-        # Issue bias load in input dtype BEFORE both WGMMAs to overlap HBM latency with qk and dp TensorCore math.
-        bias_mask = valid_pair & in_ext
-        bias_ptrs = bias_row_ptrs - offs_n[None, :].to(tl.int64)
-        bias = tl.load(bias_ptrs, mask=bias_mask, other=0.0)
+        # Issue bias load in input dtype BEFORE both WGMMAs without keeping 64-bit bias_ptrs live across qk/dp WGMMAs.
+        bias = tl.load(bias_row_ptrs - offs_n[None, :].to(tl.int64), mask=valid_pair & store_mask, other=0.0)
 
         qk = tl.dot(q, tl.trans(k), input_precision=INPUT_PRECISION)
         dp = tl.dot(do, tl.trans(v), input_precision=INPUT_PRECISION)
@@ -892,15 +930,18 @@ def _inkling2_attn_bwd_dq_dbias_kernel(
         if COMPUTE_DBIAS:
             # Each (b, h, q, q - k) maps 1-to-1 to a unique (b, h, q, k): plain coalesced store, zero atomics.
             # Under store_mask (dist < extent), p=exp2(-inf)=0 wherever valid_pair is False so ds is already 0.
-            if EVEN_L:  # noqa: SIM108
-                store_mask = ge0 & in_ext
-            else:
-                store_mask = q_in[:, None] & ge0 & in_ext
             if IN_PLACE_DBIAS:
-                tl.store(bias_ptrs, ds.to(bias_ptr.dtype.element_ty), mask=store_mask)
+                tl.store(
+                    bias_row_ptrs - offs_n[None, :].to(tl.int64),
+                    ds.to(bias_ptr.dtype.element_ty),
+                    mask=store_mask,
+                )
             else:
-                dbias_ptrs = dbias_row_ptrs - offs_n[None, :].to(tl.int64)
-                tl.store(dbias_ptrs, ds.to(dbias_ptr.dtype.element_ty), mask=store_mask)
+                tl.store(
+                    dbias_row_ptrs - offs_n[None, :].to(tl.int64),
+                    ds.to(dbias_ptr.dtype.element_ty),
+                    mask=store_mask,
+                )
         if COMPUTE_DQ:
             dq = tl.dot(ds.to(k.dtype), k, acc=dq, input_precision=INPUT_PRECISION)
         k0 += BLOCK_N
@@ -1424,7 +1465,8 @@ def _launch_fwd_chunk(
     g_buf = gate if gate is not None else out
     lse_buf = lse_log2 if lse_log2 is not None else out
     valid_buf = valid if valid is not None else first
-    grid = (batch * heads, triton.cdiv(seq_len, fwd_bm))
+    gx = batch * heads
+    gy = triton.cdiv(seq_len, fwd_bm)
     sq0, sq1, sq2, _ = query.stride()
     sk0, sk1, sk2, _ = key.stride()
     sv0, sv1, sv2, _ = value.stride()
@@ -1520,10 +1562,10 @@ def _launch_fwd_chunk(
         so2,
         sl0,
     )
-    if not try_launch_triton_cached(_inkling2_attn_fwd_kernel, grid, cache_key, dev_idx, align_or, runtime_args):
+    if not try_direct_launch(_inkling2_attn_fwd_kernel, gx, gy, 1, cache_key, dev_idx, align_or, runtime_args):
         launch_triton_kernel(
             _inkling2_attn_fwd_kernel,
-            grid,
+            (gx, gy),
             cache_key,
             dev_idx,
             align_or,
@@ -1562,7 +1604,8 @@ def _launch_bwd_preprocess_chunk(
     batch, seq_len, heads, head_dim = out.shape
     prep_bm, prep_warps = _resolve_bwd_preprocess_config(head_dim_padded)
     even_l = seq_len % prep_bm == 0
-    grid_q = (batch * heads, triton.cdiv(seq_len, prep_bm))
+    gx = batch * heads
+    gy = triton.cdiv(seq_len, prep_bm)
     ds_buf = grad_sinks if grad_sinks is not None else sinks_3d
     g_buf = gate if gate is not None else out
     da_buf = grad_attn_out if grad_attn_out is not None else grad_out
@@ -1650,12 +1693,12 @@ def _launch_bwd_preprocess_chunk(
         sl0,
         sd0,
     )
-    if not try_launch_triton_cached(
-        _inkling2_attn_bwd_preprocess_kernel, grid_q, cache_key, dev_idx, align_or, runtime_args
+    if not try_direct_launch(
+        _inkling2_attn_bwd_preprocess_kernel, gx, gy, 1, cache_key, dev_idx, align_or, runtime_args
     ):
         launch_triton_kernel(
             _inkling2_attn_bwd_preprocess_kernel,
-            grid_q,
+            (gx, gy),
             cache_key,
             dev_idx,
             align_or,
@@ -1708,7 +1751,8 @@ def _launch_bwd_dq_chunk(
         and grad_bias.stride() == position_bias.stride()
     )
     valid_buf = valid if valid is not None else first
-    grid_q = (batch * heads, triton.cdiv(seq_len, dq_bm))
+    gx = batch * heads
+    gy = triton.cdiv(seq_len, dq_bm)
     sq0, sq1, sq2, _ = query.stride()
     sk0, sk1, sk2, _ = key.stride()
     sv0, sv1, sv2, _ = value.stride()
@@ -1830,12 +1874,12 @@ def _launch_bwd_dq_chunk(
         sdb1,
         sdb2,
     )
-    if not try_launch_triton_cached(
-        _inkling2_attn_bwd_dq_dbias_kernel, grid_q, cache_key, dev_idx, align_or, runtime_args
+    if not try_direct_launch(
+        _inkling2_attn_bwd_dq_dbias_kernel, gx, gy, 1, cache_key, dev_idx, align_or, runtime_args
     ):
         launch_triton_kernel(
             _inkling2_attn_bwd_dq_dbias_kernel,
-            grid_q,
+            (gx, gy),
             cache_key,
             dev_idx,
             align_or,
@@ -1929,8 +1973,9 @@ def _launch_bwd_dkv_chunk(
         stride_dvs = 0
         stride_dvb, stride_dvh, stride_dvl = dv_buf.stride(0), dv_buf.stride(1), dv_buf.stride(2)
 
-    swap_grid = (not has_far) and (batch * kv_heads * split_g <= 65535)
-    grid_kv = (num_kv_blocks, batch * kv_heads * split_g) if swap_grid else (batch * kv_heads * split_g, num_kv_blocks)
+    bkvg = batch * kv_heads * split_g
+    swap_grid = (not has_far) and (bkvg <= 65535)
+    gx_kv, gy_kv = (num_kv_blocks, bkvg) if swap_grid else (bkvg, num_kv_blocks)
     valid_buf = valid if valid is not None else first
     sq0, sq1, sq2, _ = query.stride()
     sk0, sk1, sk2, _ = key.stride()
@@ -2073,10 +2118,10 @@ def _launch_bwd_dkv_chunk(
         stride_dvh,
         stride_dvl,
     )
-    if not try_launch_triton_cached(_inkling2_attn_bwd_dkv_kernel, grid_kv, dkv_key, dev_idx, align_or, dkv_args):
+    if not try_direct_launch(_inkling2_attn_bwd_dkv_kernel, gx_kv, gy_kv, 1, dkv_key, dev_idx, align_or, dkv_args):
         launch_triton_kernel(
             _inkling2_attn_bwd_dkv_kernel,
-            grid_kv,
+            (gx_kv, gy_kv),
             dkv_key,
             dev_idx,
             align_or,
@@ -2103,7 +2148,8 @@ def _launch_bwd_dkv_chunk(
         sum_even_l = seq_len % sum_bl == 0
         out_k = grad_k if need_dk else key
         out_v = grad_v if need_dv else value
-        grid_sum = (batch * kv_heads, triton.cdiv(seq_len, sum_bl))
+        gx_sum = batch * kv_heads
+        gy_sum = triton.cdiv(seq_len, sum_bl)
         ok0, ok1, ok2 = out_k.stride(0), out_k.stride(1), out_k.stride(2)
         ov0, ov1, ov2 = out_v.stride(0), out_v.stride(1), out_v.stride(2)
         sum_int_or = (
@@ -2167,10 +2213,12 @@ def _launch_bwd_dkv_chunk(
             ov1,
             ov2,
         )
-        if not try_launch_triton_cached(_sum_split_g_cast_kernel, grid_sum, sum_key, dev_idx, sum_align_or, sum_args):
+        if not try_direct_launch(
+            _sum_split_g_cast_kernel, gx_sum, gy_sum, 1, sum_key, dev_idx, sum_align_or, sum_args
+        ):
             launch_triton_kernel(
                 _sum_split_g_cast_kernel,
-                grid_sum,
+                (gx_sum, gy_sum),
                 sum_key,
                 dev_idx,
                 sum_align_or,

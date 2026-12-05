@@ -7,7 +7,7 @@ import torch
 import triton
 import triton.language as tl
 
-from halo.kernels.triton_launch import launch_triton_kernel, try_launch_triton_cached
+from halo.kernels.triton_launch import launch_triton_kernel, try_direct_launch
 
 MAX_FUSED_ROUTING_EXPERTS = 512
 MAX_FUSED_ROUTING_TOP_K = 16
@@ -274,7 +274,7 @@ def _launch_moe_routing_fwd(
             float(norm_eps),
             float(routed_scaling_factor),
         )
-        if not try_launch_triton_cached(_moe_routing_fwd_kernel, (n_tokens,), fwd_key, dev_idx, align_or, fwd_args):
+        if not try_direct_launch(_moe_routing_fwd_kernel, n_tokens, 1, 1, fwd_key, dev_idx, align_or, fwd_args):
             launch_triton_kernel(
                 _moe_routing_fwd_kernel,
                 (n_tokens,),
@@ -379,7 +379,7 @@ class _FusedMoERouting(torch.autograd.Function):
                 ctx.norm_eps,
                 ctx.routed_scaling_factor,
             )
-            if not try_launch_triton_cached(_moe_routing_bwd_kernel, (n_tokens,), bwd_key, dev_idx, align_or, bwd_args):
+            if not try_direct_launch(_moe_routing_bwd_kernel, n_tokens, 1, 1, bwd_key, dev_idx, align_or, bwd_args):
                 launch_triton_kernel(
                     _moe_routing_bwd_kernel,
                     (n_tokens,),

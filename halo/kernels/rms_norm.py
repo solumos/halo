@@ -11,7 +11,7 @@ import triton.language as tl
 from torch.autograd.function import once_differentiable
 
 from halo.env import env_flag
-from halo.kernels.triton_launch import launch_triton_kernel
+from halo.kernels.triton_launch import launch_triton_kernel, try_direct_launch
 
 _MAX_FUSED_HIDDEN = 8192
 _NARROW_256_MAX = 256
@@ -588,16 +588,21 @@ def _reduce_dw_part(dw_part: torch.Tensor, out_dtype: torch.dtype) -> torch.Tens
         return row0 if row0.dtype == out_dtype else row0.to(out_dtype)
     out = torch.empty((width,), device=dw_part.device, dtype=out_dtype)
     block_w = min(128, max(32, triton.next_power_of_2(width)))
+    gx = triton.cdiv(width, block_w)
     dev_idx = (dw_part.device.index or 0) if dw_part.device.type == "cuda" else -1
-    launch_triton_kernel(
-        _reduce_dw_part_kernel,
-        (triton.cdiv(width, block_w),),
-        (_reduce_dw_part_kernel, dev_idx, dw_part.dtype, out_dtype, width),
-        dev_idx,
-        (dw_part.data_ptr() | out.data_ptr()) & 15,
-        (dw_part, out, n_ctas, width),
-        {"BLOCK_R": 32, "BLOCK_W": block_w, "EVEN_W": (width % block_w) == 0, "num_warps": 4},
-    )
+    key = (_reduce_dw_part_kernel, dev_idx, dw_part.dtype, out_dtype, width)
+    align_or = (dw_part.data_ptr() | out.data_ptr()) & 15
+    args = (dw_part, out, n_ctas, width)
+    if not try_direct_launch(_reduce_dw_part_kernel, gx, 1, 1, key, dev_idx, align_or, args):
+        launch_triton_kernel(
+            _reduce_dw_part_kernel,
+            (gx,),
+            key,
+            dev_idx,
+            align_or,
+            args,
+            {"BLOCK_R": 32, "BLOCK_W": block_w, "EVEN_W": (width % block_w) == 0, "num_warps": 4},
+        )
     return out
 
 
@@ -696,64 +701,71 @@ def _rms_norm_fwd(
     align_or = (x2d.data_ptr() | w.data_ptr() | y.data_ptr() | rstd.data_ptr()) & 15
     eps_f = float(eps)
     if block_m == 1:
-        launch_triton_kernel(
+        key = (
             _rms_norm_fwd_1d_kernel,
-            (n_rows,),
-            (
+            dev_idx,
+            x2d.dtype,
+            w.dtype,
+            out_dtype,
+            rstd.dtype,
+            x_row_stride,
+            hidden,
+            llama_cast,
+            offset_one,
+            save_rstd,
+        )
+        args = (x2d, w, y, rstd, x_row_stride, hidden, eps_f)
+        if not try_direct_launch(_rms_norm_fwd_1d_kernel, n_rows, 1, 1, key, dev_idx, align_or, args):
+            launch_triton_kernel(
                 _rms_norm_fwd_1d_kernel,
+                (n_rows,),
+                key,
                 dev_idx,
-                x2d.dtype,
-                w.dtype,
-                out_dtype,
-                rstd.dtype,
-                x_row_stride,
-                hidden,
-                llama_cast,
-                offset_one,
-                save_rstd,
-            ),
-            dev_idx,
-            align_or,
-            (x2d, w, y, rstd, x_row_stride, hidden, eps_f),
-            {
-                "BLOCK_H": block_h,
-                "EVEN_H": hidden == block_h,
-                "LLAMA_CAST": llama_cast,
-                "OFFSET_ONE": offset_one,
-                "SAVE_RSTD": save_rstd,
-                "num_warps": num_warps,
-            },
-        )
+                align_or,
+                args,
+                {
+                    "BLOCK_H": block_h,
+                    "EVEN_H": hidden == block_h,
+                    "LLAMA_CAST": llama_cast,
+                    "OFFSET_ONE": offset_one,
+                    "SAVE_RSTD": save_rstd,
+                    "num_warps": num_warps,
+                },
+            )
     else:
-        launch_triton_kernel(
+        gx = triton.cdiv(n_rows, block_m)
+        key = (
             _rms_norm_fwd_2d_kernel,
-            (triton.cdiv(n_rows, block_m),),
-            (
-                _rms_norm_fwd_2d_kernel,
-                dev_idx,
-                x2d.dtype,
-                w.dtype,
-                out_dtype,
-                rstd.dtype,
-                x_row_stride,
-                hidden,
-                llama_cast,
-                offset_one,
-                save_rstd,
-            ),
             dev_idx,
-            align_or,
-            (x2d, w, y, rstd, n_rows, x_row_stride, hidden, eps_f),
-            {
-                "BLOCK_M": block_m,
-                "BLOCK_H": block_h,
-                "EVEN_H": hidden == block_h,
-                "LLAMA_CAST": llama_cast,
-                "OFFSET_ONE": offset_one,
-                "SAVE_RSTD": save_rstd,
-                "num_warps": num_warps,
-            },
+            x2d.dtype,
+            w.dtype,
+            out_dtype,
+            rstd.dtype,
+            x_row_stride,
+            hidden,
+            llama_cast,
+            offset_one,
+            save_rstd,
         )
+        args = (x2d, w, y, rstd, n_rows, x_row_stride, hidden, eps_f)
+        if not try_direct_launch(_rms_norm_fwd_2d_kernel, gx, 1, 1, key, dev_idx, align_or, args):
+            launch_triton_kernel(
+                _rms_norm_fwd_2d_kernel,
+                (gx,),
+                key,
+                dev_idx,
+                align_or,
+                args,
+                {
+                    "BLOCK_M": block_m,
+                    "BLOCK_H": block_h,
+                    "EVEN_H": hidden == block_h,
+                    "LLAMA_CAST": llama_cast,
+                    "OFFSET_ONE": offset_one,
+                    "SAVE_RSTD": save_rstd,
+                    "num_warps": num_warps,
+                },
+            )
     return y.view(shape), x2d, w, (rstd if save_rstd else None), x_row_stride
 
 
@@ -799,90 +811,96 @@ class _FusedRMSNorm(torch.autograd.Function):
             dy2d.data_ptr() | x2d.data_ptr() | w.data_ptr() | rstd.data_ptr() | dx.data_ptr() | dw_part.data_ptr()
         ) & 15
         if block_m == 1:
-            launch_triton_kernel(
+            key = (
                 _rms_norm_bwd_1d_kernel,
-                (n_ctas,),
-                (
+                dev_idx,
+                dy2d.dtype,
+                dy2d.dtype,
+                x2d.dtype,
+                w.dtype,
+                dx.dtype,
+                dw_part.dtype,
+                dy_row_stride,
+                dy_row_stride,
+                x_row_stride,
+                hidden,
+                ctx.llama_cast,
+                ctx.offset_one,
+                False,
+                compute_dx,
+                compute_dw,
+            )
+            args = (
+                dy2d,
+                dy2d,
+                x2d,
+                w,
+                rstd,
+                dx,
+                dw_part,
+                n_rows,
+                dy_row_stride,
+                dy_row_stride,
+                x_row_stride,
+                hidden,
+                rows_per_cta,
+            )
+            if not try_direct_launch(_rms_norm_bwd_1d_kernel, n_ctas, 1, 1, key, dev_idx, align_or, args):
+                launch_triton_kernel(
                     _rms_norm_bwd_1d_kernel,
+                    (n_ctas,),
+                    key,
                     dev_idx,
-                    dy2d.dtype,
-                    dy2d.dtype,
-                    x2d.dtype,
-                    w.dtype,
-                    dx.dtype,
-                    dw_part.dtype,
-                    dy_row_stride,
-                    dy_row_stride,
-                    x_row_stride,
-                    hidden,
-                    ctx.llama_cast,
-                    ctx.offset_one,
-                    False,
-                    compute_dx,
-                    compute_dw,
-                ),
-                dev_idx,
-                align_or,
-                (
-                    dy2d,
-                    dy2d,
-                    x2d,
-                    w,
-                    rstd,
-                    dx,
-                    dw_part,
-                    n_rows,
-                    dy_row_stride,
-                    dy_row_stride,
-                    x_row_stride,
-                    hidden,
-                    rows_per_cta,
-                ),
-                {
-                    "BLOCK_H": block_h,
-                    "EVEN_H": hidden == block_h,
-                    "LLAMA_CAST": ctx.llama_cast,
-                    "OFFSET_ONE": ctx.offset_one,
-                    "HAS_D_RES": False,
-                    "COMPUTE_DX": compute_dx,
-                    "COMPUTE_DW": compute_dw,
-                    "num_warps": num_warps,
-                },
-            )
+                    align_or,
+                    args,
+                    {
+                        "BLOCK_H": block_h,
+                        "EVEN_H": hidden == block_h,
+                        "LLAMA_CAST": ctx.llama_cast,
+                        "OFFSET_ONE": ctx.offset_one,
+                        "HAS_D_RES": False,
+                        "COMPUTE_DX": compute_dx,
+                        "COMPUTE_DW": compute_dw,
+                        "num_warps": num_warps,
+                    },
+                )
         else:
-            launch_triton_kernel(
+            key = (
                 _rms_norm_bwd_2d_kernel,
-                (n_ctas,),
-                (
-                    _rms_norm_bwd_2d_kernel,
-                    dev_idx,
-                    dy2d.dtype,
-                    x2d.dtype,
-                    w.dtype,
-                    dx.dtype,
-                    dw_part.dtype,
-                    dy_row_stride,
-                    x_row_stride,
-                    hidden,
-                    ctx.llama_cast,
-                    ctx.offset_one,
-                    compute_dx,
-                    compute_dw,
-                ),
                 dev_idx,
-                align_or,
-                (dy2d, x2d, w, rstd, dx, dw_part, n_rows, dy_row_stride, x_row_stride, hidden, rows_per_cta),
-                {
-                    "BLOCK_M": block_m,
-                    "BLOCK_H": block_h,
-                    "EVEN_H": hidden == block_h,
-                    "LLAMA_CAST": ctx.llama_cast,
-                    "OFFSET_ONE": ctx.offset_one,
-                    "COMPUTE_DX": compute_dx,
-                    "COMPUTE_DW": compute_dw,
-                    "num_warps": num_warps,
-                },
+                dy2d.dtype,
+                x2d.dtype,
+                w.dtype,
+                dx.dtype,
+                dw_part.dtype,
+                dy_row_stride,
+                x_row_stride,
+                hidden,
+                ctx.llama_cast,
+                ctx.offset_one,
+                compute_dx,
+                compute_dw,
             )
+            args = (dy2d, x2d, w, rstd, dx, dw_part, n_rows, dy_row_stride, x_row_stride, hidden, rows_per_cta)
+            if not try_direct_launch(_rms_norm_bwd_2d_kernel, n_ctas, 1, 1, key, dev_idx, align_or, args):
+                launch_triton_kernel(
+                    _rms_norm_bwd_2d_kernel,
+                    (n_ctas,),
+                    key,
+                    dev_idx,
+                    align_or,
+                    args,
+                    {
+                        "BLOCK_M": block_m,
+                        "BLOCK_H": block_h,
+                        "EVEN_H": hidden == block_h,
+                        "LLAMA_CAST": ctx.llama_cast,
+                        "OFFSET_ONE": ctx.offset_one,
+                        "COMPUTE_DX": compute_dx,
+                        "COMPUTE_DW": compute_dw,
+                        "num_warps": num_warps,
+                    },
+                )
         out_dx = dx.view(grad_out.shape) if compute_dx else None
         out_dw = _reduce_dw_part(dw_part, w.dtype) if compute_dw else None
         return out_dx, out_dw, None, None, None, None
@@ -921,25 +939,28 @@ def _residual_add_llama_rms_norm_fwd(
         | norm_out.data_ptr()
         | rstd.data_ptr()
     ) & 15
-    launch_triton_kernel(
+    key = (
         _residual_add_llama_rms_norm_fwd_kernel,
-        (n_rows,),
-        (
-            _residual_add_llama_rms_norm_fwd_kernel,
-            dev_idx,
-            res_c.dtype,
-            delta_c.dtype,
-            w.dtype,
-            out_dtype,
-            rstd.dtype,
-            hidden,
-            save_rstd,
-        ),
         dev_idx,
-        align_or,
-        (res_c, delta_c, w, res_out, norm_out, rstd, hidden, float(eps)),
-        {"BLOCK_H": block_h, "EVEN_H": hidden == block_h, "SAVE_RSTD": save_rstd, "num_warps": num_warps},
+        res_c.dtype,
+        delta_c.dtype,
+        w.dtype,
+        out_dtype,
+        rstd.dtype,
+        hidden,
+        save_rstd,
     )
+    args = (res_c, delta_c, w, res_out, norm_out, rstd, hidden, float(eps))
+    if not try_direct_launch(_residual_add_llama_rms_norm_fwd_kernel, n_rows, 1, 1, key, dev_idx, align_or, args):
+        launch_triton_kernel(
+            _residual_add_llama_rms_norm_fwd_kernel,
+            (n_rows,),
+            key,
+            dev_idx,
+            align_or,
+            args,
+            {"BLOCK_H": block_h, "EVEN_H": hidden == block_h, "SAVE_RSTD": save_rstd, "num_warps": num_warps},
+        )
     return res_out, norm_out, w, (rstd if save_rstd else None)
 
 
@@ -998,56 +1019,59 @@ class _ResidualAddLlamaRmsNorm(torch.autograd.Function):
             | dx.data_ptr()
             | dw_part.data_ptr()
         ) & 15
-        launch_triton_kernel(
+        key = (
             _rms_norm_bwd_1d_kernel,
-            (n_ctas,),
-            (
-                _rms_norm_bwd_1d_kernel,
-                dev_idx,
-                dy2d.dtype,
-                dres2d.dtype,
-                x2d.dtype,
-                w.dtype,
-                dx.dtype,
-                dw_part.dtype,
-                dy_row_stride,
-                dres_row_stride,
-                hidden,
-                hidden,
-                True,
-                False,
-                has_d_res,
-                compute_dx,
-                compute_dw,
-            ),
             dev_idx,
-            align_or,
-            (
-                dy2d,
-                dres2d,
-                x2d,
-                w,
-                rstd,
-                dx,
-                dw_part,
-                n_rows,
-                dy_row_stride,
-                dres_row_stride,
-                hidden,
-                hidden,
-                rows_per_cta,
-            ),
-            {
-                "BLOCK_H": block_h,
-                "EVEN_H": hidden == block_h,
-                "LLAMA_CAST": True,
-                "OFFSET_ONE": False,
-                "HAS_D_RES": has_d_res,
-                "COMPUTE_DX": compute_dx,
-                "COMPUTE_DW": compute_dw,
-                "num_warps": num_warps,
-            },
+            dy2d.dtype,
+            dres2d.dtype,
+            x2d.dtype,
+            w.dtype,
+            dx.dtype,
+            dw_part.dtype,
+            dy_row_stride,
+            dres_row_stride,
+            hidden,
+            hidden,
+            True,
+            False,
+            has_d_res,
+            compute_dx,
+            compute_dw,
         )
+        args = (
+            dy2d,
+            dres2d,
+            x2d,
+            w,
+            rstd,
+            dx,
+            dw_part,
+            n_rows,
+            dy_row_stride,
+            dres_row_stride,
+            hidden,
+            hidden,
+            rows_per_cta,
+        )
+        if not try_direct_launch(_rms_norm_bwd_1d_kernel, n_ctas, 1, 1, key, dev_idx, align_or, args):
+            launch_triton_kernel(
+                _rms_norm_bwd_1d_kernel,
+                (n_ctas,),
+                key,
+                dev_idx,
+                align_or,
+                args,
+                {
+                    "BLOCK_H": block_h,
+                    "EVEN_H": hidden == block_h,
+                    "LLAMA_CAST": True,
+                    "OFFSET_ONE": False,
+                    "HAS_D_RES": has_d_res,
+                    "COMPUTE_DX": compute_dx,
+                    "COMPUTE_DW": compute_dw,
+                    "num_warps": num_warps,
+                },
+            )
         d_total = dx.view(res_out.shape) if compute_dx else None
         out_dw = _reduce_dw_part(dw_part, w.dtype) if compute_dw else None
         return (
@@ -1104,53 +1128,56 @@ def _dual_llama_rms_norm_split_fwd(
         | rstd_q.data_ptr()
         | rstd_kv.data_ptr()
     ) & 15
-    launch_triton_kernel(
+    key = (
         _dual_llama_rms_norm_split_fwd_kernel,
-        (n_rows,),
-        (
-            _dual_llama_rms_norm_split_fwd_kernel,
-            dev_idx,
-            x2d.dtype,
-            w_q.dtype,
-            w_kv.dtype,
-            out_q_dtype,
-            out_kv_dtype,
-            rstd_q.dtype,
-            x_row_stride,
-            d_q,
-            d_kv,
-            d_rot,
-            save_rstd,
-        ),
         dev_idx,
-        align_or,
-        (
-            x2d,
-            w_q,
-            w_kv,
-            y_q,
-            y_kv,
-            y_rot,
-            rstd_q,
-            rstd_kv,
-            x_row_stride,
-            d_q,
-            d_kv,
-            d_rot,
-            float(eps_q),
-            float(eps_kv),
-        ),
-        {
-            "BLOCK_Q": block_q,
-            "BLOCK_KV": block_kv,
-            "BLOCK_ROT": block_rot,
-            "EVEN_Q": d_q == block_q,
-            "EVEN_KV": d_kv == block_kv,
-            "EVEN_ROT": d_rot == block_rot,
-            "SAVE_RSTD": save_rstd,
-            "num_warps": num_warps,
-        },
+        x2d.dtype,
+        w_q.dtype,
+        w_kv.dtype,
+        out_q_dtype,
+        out_kv_dtype,
+        rstd_q.dtype,
+        x_row_stride,
+        d_q,
+        d_kv,
+        d_rot,
+        save_rstd,
     )
+    args = (
+        x2d,
+        w_q,
+        w_kv,
+        y_q,
+        y_kv,
+        y_rot,
+        rstd_q,
+        rstd_kv,
+        x_row_stride,
+        d_q,
+        d_kv,
+        d_rot,
+        float(eps_q),
+        float(eps_kv),
+    )
+    if not try_direct_launch(_dual_llama_rms_norm_split_fwd_kernel, n_rows, 1, 1, key, dev_idx, align_or, args):
+        launch_triton_kernel(
+            _dual_llama_rms_norm_split_fwd_kernel,
+            (n_rows,),
+            key,
+            dev_idx,
+            align_or,
+            args,
+            {
+                "BLOCK_Q": block_q,
+                "BLOCK_KV": block_kv,
+                "BLOCK_ROT": block_rot,
+                "EVEN_Q": d_q == block_q,
+                "EVEN_KV": d_kv == block_kv,
+                "EVEN_ROT": d_rot == block_rot,
+                "SAVE_RSTD": save_rstd,
+                "num_warps": num_warps,
+            },
+        )
     return y_q, y_kv, y_rot, (rstd_q if save_rstd else None), (rstd_kv if save_rstd else None)
 
 
@@ -1222,73 +1249,76 @@ class _DualLlamaRmsNormSplit(torch.autograd.Function):
             | dx.data_ptr()
             | dw_part.data_ptr()
         ) & 15
-        launch_triton_kernel(
+        key = (
             _dual_llama_rms_norm_split_bwd_kernel,
-            (n_ctas,),
-            (
-                _dual_llama_rms_norm_split_bwd_kernel,
-                dev_idx,
-                dy_q2d.dtype,
-                dy_kv2d.dtype,
-                dy_rot2d.dtype,
-                x2d.dtype,
-                wq.dtype,
-                wkv.dtype,
-                dx.dtype,
-                dw_part.dtype,
-                dy_q_stride,
-                dy_kv_stride,
-                dy_rot_stride,
-                ctx.x_row_stride,
-                d_q,
-                d_kv,
-                d_rot,
-                has_dq,
-                has_dkv,
-                has_drot,
-                compute_dx,
-                compute_dw_q,
-                compute_dw_kv,
-            ),
             dev_idx,
-            align_or,
-            (
-                dy_q2d,
-                dy_kv2d,
-                dy_rot2d,
-                x2d,
-                wq,
-                wkv,
-                rstd_q,
-                rstd_kv,
-                dx,
-                dw_part,
-                n_rows,
-                dy_q_stride,
-                dy_kv_stride,
-                dy_rot_stride,
-                ctx.x_row_stride,
-                d_q,
-                d_kv,
-                d_rot,
-                rows_per_cta,
-            ),
-            {
-                "BLOCK_Q": block_q,
-                "BLOCK_KV": block_kv,
-                "BLOCK_ROT": block_rot,
-                "EVEN_Q": d_q == block_q,
-                "EVEN_KV": d_kv == block_kv,
-                "EVEN_ROT": d_rot == block_rot,
-                "HAS_DQ": has_dq,
-                "HAS_DKV": has_dkv,
-                "HAS_DROT": has_drot,
-                "COMPUTE_DX": compute_dx,
-                "COMPUTE_DW_Q": compute_dw_q,
-                "COMPUTE_DW_KV": compute_dw_kv,
-                "num_warps": num_warps,
-            },
+            dy_q2d.dtype,
+            dy_kv2d.dtype,
+            dy_rot2d.dtype,
+            x2d.dtype,
+            wq.dtype,
+            wkv.dtype,
+            dx.dtype,
+            dw_part.dtype,
+            dy_q_stride,
+            dy_kv_stride,
+            dy_rot_stride,
+            ctx.x_row_stride,
+            d_q,
+            d_kv,
+            d_rot,
+            has_dq,
+            has_dkv,
+            has_drot,
+            compute_dx,
+            compute_dw_q,
+            compute_dw_kv,
         )
+        args = (
+            dy_q2d,
+            dy_kv2d,
+            dy_rot2d,
+            x2d,
+            wq,
+            wkv,
+            rstd_q,
+            rstd_kv,
+            dx,
+            dw_part,
+            n_rows,
+            dy_q_stride,
+            dy_kv_stride,
+            dy_rot_stride,
+            ctx.x_row_stride,
+            d_q,
+            d_kv,
+            d_rot,
+            rows_per_cta,
+        )
+        if not try_direct_launch(_dual_llama_rms_norm_split_bwd_kernel, n_ctas, 1, 1, key, dev_idx, align_or, args):
+            launch_triton_kernel(
+                _dual_llama_rms_norm_split_bwd_kernel,
+                (n_ctas,),
+                key,
+                dev_idx,
+                align_or,
+                args,
+                {
+                    "BLOCK_Q": block_q,
+                    "BLOCK_KV": block_kv,
+                    "BLOCK_ROT": block_rot,
+                    "EVEN_Q": d_q == block_q,
+                    "EVEN_KV": d_kv == block_kv,
+                    "EVEN_ROT": d_rot == block_rot,
+                    "HAS_DQ": has_dq,
+                    "HAS_DKV": has_dkv,
+                    "HAS_DROT": has_drot,
+                    "COMPUTE_DX": compute_dx,
+                    "COMPUTE_DW_Q": compute_dw_q,
+                    "COMPUTE_DW_KV": compute_dw_kv,
+                    "num_warps": num_warps,
+                },
+            )
         out_dx = dx.view(ctx.in_shape) if compute_dx else None
         out_dw_q: torch.Tensor | None = None
         out_dw_kv: torch.Tensor | None = None

@@ -14,7 +14,7 @@ from torch.autograd.function import once_differentiable
 from triton.language.extra.libdevice import tanh as _exact_tanh
 
 from halo.kernels.fused_glu import GluCombine, fused_glu_enabled
-from halo.kernels.triton_launch import launch_triton_kernel, try_launch_triton_cached
+from halo.kernels.triton_launch import launch_triton_kernel, try_direct_launch
 
 _SUPPORTED_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 _SIGMOID_BLOCK = 2048
@@ -27,13 +27,14 @@ def _fast_tanh(x):
     )
 
 
-def _glu_launch(n_rows: int, cols: int) -> tuple[tuple[int, int], int, int, int, bool]:
+def _glu_launch(n_rows: int, cols: int) -> tuple[int, int, int, int, int, bool]:
     """Keyed on width alone so load-time warmup compiles the binary full dispatches run. ``TILE_R=4, BLOCK_M=256`` at
     ``num_warps=4`` assigns one warp per 256-col row (8 bf16 elements/thread = 128-bit coalesced loads/stores) and
     divides Inkling 2's 2304 intermediate width evenly (``EVEN_W=True``, zero masked tail lanes)."""
     block_m, tile_r, rows = 256, 4, 2
     return (
-        (triton.cdiv(n_rows, tile_r * rows), triton.cdiv(cols, block_m)),
+        triton.cdiv(n_rows, tile_r * rows),
+        triton.cdiv(cols, block_m),
         block_m,
         tile_r,
         rows,
@@ -84,9 +85,23 @@ def _softcapped_swiglu_fwd_kernel(
 ):
     row0 = tl.program_id(0).to(tl.int64) * (TILE_R * ROWS)
     col = tl.program_id(1).to(tl.int64) * BLOCK_M + tl.arange(0, BLOCK_M)
-    col_mask = col < cols
     r_offs = tl.arange(0, TILE_R)
     cap_prod = gate_softcap * up_softcap
+    if EVEN_W and row0 + TILE_R * ROWS <= n_rows:
+        for step in tl.static_range(ROWS):
+            rows = row0 + step * TILE_R + r_offs
+            g = tl.load(g_ptr + rows[:, None] * stride_g + col[None, :], eviction_policy="evict_first").to(tl.float32)
+            u = tl.load(u_ptr + rows[:, None] * stride_u + col[None, :], eviction_policy="evict_first").to(tl.float32)
+            tg = _fast_tanh(g * inv_gate_softcap) if USE_FAST_TANH else _exact_tanh(g * inv_gate_softcap)
+            tu = _fast_tanh(u * inv_up_softcap) if USE_FAST_TANH else _exact_tanh(u * inv_up_softcap)
+            out = (tg * cap_prod) * tl.sigmoid(g) * tu
+            tl.store(
+                o_ptr + rows[:, None] * stride_o + col[None, :],
+                out.to(o_ptr.dtype.element_ty),
+                eviction_policy="evict_first",
+            )
+        return
+    col_mask = col < cols
     for step in tl.static_range(ROWS):
         rows = row0 + step * TILE_R + r_offs
         row_mask = rows < n_rows
@@ -142,8 +157,37 @@ def _softcapped_swiglu_bwd_kernel(
 ):
     row0 = tl.program_id(0).to(tl.int64) * (TILE_R * ROWS)
     col = tl.program_id(1).to(tl.int64) * BLOCK_M + tl.arange(0, BLOCK_M)
-    col_mask = col < cols
     r_offs = tl.arange(0, TILE_R)
+    if EVEN_W and row0 + TILE_R * ROWS <= n_rows:
+        for step in tl.static_range(ROWS):
+            rows = row0 + step * TILE_R + r_offs
+            g = tl.load(g_ptr + rows[:, None] * stride_g + col[None, :], eviction_policy="evict_first").to(tl.float32)
+            u = tl.load(u_ptr + rows[:, None] * stride_u + col[None, :], eviction_policy="evict_first").to(tl.float32)
+            dy = tl.load(dy_ptr + rows[:, None] * stride_dy + col[None, :], eviction_policy="evict_first").to(
+                tl.float32
+            )
+            tg = _fast_tanh(g * inv_gate_softcap) if USE_FAST_TANH else _exact_tanh(g * inv_gate_softcap)
+            sg = tl.sigmoid(g)
+            tu = _fast_tanh(u * inv_up_softcap) if USE_FAST_TANH else _exact_tanh(u * inv_up_softcap)
+            dy_sg = dy * sg
+            g_capped = tg * gate_softcap
+            if WRITE_G:
+                u_capped = tu * up_softcap
+                dg = (dy_sg * u_capped) * ((1.0 - tg * tg) + g_capped * (1.0 - sg))
+                tl.store(
+                    dg_ptr + rows[:, None] * stride_dg + col[None, :],
+                    dg.to(dg_ptr.dtype.element_ty),
+                    eviction_policy="evict_first",
+                )
+            if WRITE_U:
+                du = (dy_sg * g_capped) * (1.0 - tu * tu)
+                tl.store(
+                    du_ptr + rows[:, None] * stride_du + col[None, :],
+                    du.to(du_ptr.dtype.element_ty),
+                    eviction_policy="evict_first",
+                )
+        return
+    col_mask = col < cols
     for step in tl.static_range(ROWS):
         rows = row0 + step * TILE_R + r_offs
         row_mask = rows < n_rows
@@ -241,7 +285,7 @@ def _launch_softcapped_swiglu_fwd(
     n_rows, cols = g2d.shape
     out = torch.empty((n_rows, cols), dtype=g2d.dtype, device=g2d.device)
     if n_rows > 0 and cols > 0:
-        grid, block_m, tile_r, rows, even_w = _glu_launch(n_rows, cols)
+        gx, gy, block_m, tile_r, rows, even_w = _glu_launch(n_rows, cols)
         out_stride = out.stride(0)
         dev_idx = g2d.device.index if g2d.device.type == "cuda" else -1
         use_fast_tanh = g2d.dtype != torch.float32
@@ -274,10 +318,10 @@ def _launch_softcapped_swiglu_fwd(
             1.0 / gate_softcap,
             1.0 / up_softcap,
         )
-        if not try_launch_triton_cached(_softcapped_swiglu_fwd_kernel, grid, key, dev_idx, align_or, args):
+        if not try_direct_launch(_softcapped_swiglu_fwd_kernel, gx, gy, 1, key, dev_idx, align_or, args):
             launch_triton_kernel(
                 _softcapped_swiglu_fwd_kernel,
-                grid,
+                (gx, gy),
                 key,
                 dev_idx,
                 align_or,
@@ -313,7 +357,7 @@ def _launch_softcapped_swiglu_bwd(
 ) -> None:
     n_rows, cols = g2d.shape
     if n_rows > 0 and cols > 0:
-        grid, block_m, tile_r, rows, even_w = _glu_launch(n_rows, cols)
+        gx, gy, block_m, tile_r, rows, even_w = _glu_launch(n_rows, cols)
         dev_idx = g2d.device.index if g2d.device.type == "cuda" else -1
         use_fast_tanh = g2d.dtype != torch.float32
         align_or = (
@@ -366,10 +410,10 @@ def _launch_softcapped_swiglu_bwd(
             1.0 / gate_softcap,
             1.0 / up_softcap,
         )
-        if not try_launch_triton_cached(_softcapped_swiglu_bwd_kernel, grid, key, dev_idx, align_or, args):
+        if not try_direct_launch(_softcapped_swiglu_bwd_kernel, gx, gy, 1, key, dev_idx, align_or, args):
             launch_triton_kernel(
                 _softcapped_swiglu_bwd_kernel,
-                grid,
+                (gx, gy),
                 key,
                 dev_idx,
                 align_or,

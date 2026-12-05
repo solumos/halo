@@ -909,10 +909,10 @@ def test_prefetched_bank_does_not_double_count_extra_alloc_and_no_grad_bypasses_
             observed.append((observe_peak, extra_alloc_bytes))
 
         monkeypatch.setattr(frozen_bank, "_observe_and_evict_persistent", record_observe)
-        monkeypatch.setattr(frozen_bank, "_lookup_persistent_weight", lambda _b, _dt: None)
-        monkeypatch.setattr(frozen_bank, "_pop_prefetched_weight", lambda _b, _dt: w_ref)
-        monkeypatch.setattr(frozen_bank, "_maybe_store_persistent_weight", lambda _b, _w, _dt: None)
-        monkeypatch.setattr(frozen_bank, "_pop_chained_prefetch_bank", lambda _b, _dt: None)
+        monkeypatch.setattr(frozen_bank, "_lookup_persistent_weight", lambda _b, _dt, **_kw: None)
+        monkeypatch.setattr(frozen_bank, "_pop_prefetched_weight", lambda _b, _dt, **_kw: w_ref)
+        monkeypatch.setattr(frozen_bank, "_maybe_store_persistent_weight", lambda _b, _w, _dt, **_kw: None)
+        monkeypatch.setattr(frozen_bank, "_pop_chained_prefetch_bank", lambda _b, _dt, **_kw: None)
         monkeypatch.setattr(
             frozen_bank, "_bank_completed_steps", lambda _b, _dt: frozen_bank._PERSISTENT_CACHE_MIN_COMPLETED_STEPS - 1
         )

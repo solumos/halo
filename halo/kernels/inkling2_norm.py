@@ -9,7 +9,7 @@ import triton
 import triton.language as tl
 from torch.autograd.function import once_differentiable
 
-from halo.kernels.triton_launch import launch_triton_kernel, try_launch_triton_cached
+from halo.kernels.triton_launch import launch_triton_kernel, try_direct_launch
 
 _SUPPORTED_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 _MAX_HEAD_DIM = 1024
@@ -122,15 +122,22 @@ def _l2_clip_fwd_kernel(
     """Fused ``(scale *) -> L2Clip -> (log_scale *)`` over ``[B, L, H, D]``, optionally emitting ``[B, H, L, D]``."""
     # Vary head fastest (blockIdx.x) so all heads of the same token tile share hot L2 cache lines on [B, L, H, D].
     head = tl.program_id(0).to(tl.int64)
-    tok_off = tl.program_id(1).to(tl.int64) * BLOCK_R + tl.arange(0, BLOCK_R)
+    tok0 = tl.program_id(1).to(tl.int64) * BLOCK_R
+    tok_off = tok0 + tl.arange(0, BLOCK_R)
     cols = tl.arange(0, BLOCK_D)
+    full_tile = EVEN_D and (tok0 + BLOCK_R <= n_tokens)
     tok_mask = tok_off < n_tokens
     col_mask = cols < dim
     mask = tok_mask[:, None] if EVEN_D else (tok_mask[:, None] & col_mask[None, :])
 
     row_idx = tok_off * num_heads + head
     # Sub-128B head rows (e.g. rel_bias D=16 bf16 = 32B) share cache lines across sibling head CTAs; avoid evicting them.
-    if EVICT_STREAMING:
+    if full_tile:
+        if EVICT_STREAMING:
+            x = tl.load(x_ptr + row_idx[:, None] * dim + cols[None, :], eviction_policy="evict_first").to(tl.float32)
+        else:
+            x = tl.load(x_ptr + row_idx[:, None] * dim + cols[None, :]).to(tl.float32)
+    elif EVICT_STREAMING:
         x = tl.load(
             x_ptr + row_idx[:, None] * dim + cols[None, :], mask=mask, other=0.0, eviction_policy="evict_first"
         ).to(tl.float32)
@@ -148,7 +155,10 @@ def _l2_clip_fwd_kernel(
     norm = tl.sqrt(tl.sum(u * u, axis=1))
     if SAVE_NORM:
         # Layout [num_heads, n_tokens] keeps stores coalesced across tok_off instead of striding by num_heads.
-        tl.store(norm_ptr + head * n_tokens + tok_off, norm, mask=tok_mask, eviction_policy="evict_first")
+        if full_tile:
+            tl.store(norm_ptr + head * n_tokens + tok_off, norm, eviction_policy="evict_first")
+        else:
+            tl.store(norm_ptr + head * n_tokens + tok_off, norm, mask=tok_mask, eviction_policy="evict_first")
     clip = tl.minimum(threshold / (norm + _L2_CLIP_EPS), 1.0)
     y = u * clip[:, None]
     if HAS_MULTI_BATCH:
@@ -160,7 +170,10 @@ def _l2_clip_fwd_kernel(
     if HAS_LOG_SCALE:
         # Match upstream's bf16 cast between l2_clip and log_scale in registers.
         y = y.to(out_ptr.dtype.element_ty).to(tl.float32)
-        pos = tl.load(pos_ptr + b * pos_batch_stride + t * pos_seq_stride, mask=tok_mask, other=0).to(tl.float32)
+        if full_tile:
+            pos = tl.load(pos_ptr + b * pos_batch_stride + t * pos_seq_stride).to(tl.float32)
+        else:
+            pos = tl.load(pos_ptr + b * pos_batch_stride + t * pos_seq_stride, mask=tok_mask, other=0).to(tl.float32)
         inv_n_floor = 1.0 / n_floor
         ratio = tl.maximum((pos + 1.0) * inv_n_floor, 1.0)
         tau = 1.0 + (alpha * _LN2) * tl.log2(ratio)
@@ -169,7 +182,16 @@ def _l2_clip_fwd_kernel(
         out_row = (b * num_heads + head) * seq_len + t
     else:
         out_row = row_idx
-    if EVICT_STREAMING:
+    if full_tile:
+        if EVICT_STREAMING:
+            tl.store(
+                out_ptr + out_row[:, None] * dim + cols[None, :],
+                y.to(out_ptr.dtype.element_ty),
+                eviction_policy="evict_first",
+            )
+        else:
+            tl.store(out_ptr + out_row[:, None] * dim + cols[None, :], y.to(out_ptr.dtype.element_ty))
+    elif EVICT_STREAMING:
         tl.store(
             out_ptr + out_row[:, None] * dim + cols[None, :],
             y.to(out_ptr.dtype.element_ty),
@@ -436,7 +458,7 @@ def _launch_l2_clip_fwd(
     block_d = triton.next_power_of_2(max(dim, 16))
     block_r = _block_rows(block_d)
     if n_tokens > 0 and num_heads > 0 and dim > 0:
-        grid = (num_heads, triton.cdiv(n_tokens, block_r))
+        gy = triton.cdiv(n_tokens, block_r)
         scale_arg = scale_c if has_scale else x
         pos_arg = pos if has_log_scale else x
         evict_streaming = dim * x.element_size() >= 128
@@ -481,10 +503,10 @@ def _launch_l2_clip_fwd(
             alpha,
             n_floor,
         )
-        if not try_launch_triton_cached(_l2_clip_fwd_kernel, grid, key, dev_idx, align_or, args):
+        if not try_direct_launch(_l2_clip_fwd_kernel, num_heads, gy, 1, key, dev_idx, align_or, args):
             launch_triton_kernel(
                 _l2_clip_fwd_kernel,
-                grid,
+                (num_heads, gy),
                 key,
                 dev_idx,
                 align_or,
@@ -568,7 +590,6 @@ class _FusedL2Clip(torch.autograd.Function):
             else None
         )
         if n_tokens > 0 and num_heads > 0 and dim > 0:
-            grid = (num_heads, num_blocks)
             bwd_warps = 8 if ctx.block_d >= 128 else 4
             norm_arg = norm_buf if from_out else x_or_out
             scale_arg = scale_c if has_scale else x_or_out
@@ -635,10 +656,10 @@ class _FusedL2Clip(torch.autograd.Function):
                 ctx.alpha,
                 ctx.n_floor,
             )
-            if not try_launch_triton_cached(_l2_clip_bwd_kernel, grid, key, dev_idx, align_or, args):
+            if not try_direct_launch(_l2_clip_bwd_kernel, num_heads, num_blocks, 1, key, dev_idx, align_or, args):
                 launch_triton_kernel(
                     _l2_clip_bwd_kernel,
-                    grid,
+                    (num_heads, num_blocks),
                     key,
                     dev_idx,
                     align_or,

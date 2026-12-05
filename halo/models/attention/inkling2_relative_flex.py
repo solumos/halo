@@ -82,9 +82,9 @@ def is_text_only_input_ids_active() -> bool:
 
 
 @contextlib.contextmanager
-def scoped_mask_probe(probe: tuple[int, int, torch.Tensor, torch.cuda.Event] | None) -> Iterator[None]:
-    """Scope an async side-stream ``(attention_mask == 1).all()`` probe strictly to a single ``self.model(...)`` call
-    so recycled pinned ring slots can never outlive that forward."""
+def scoped_mask_probe(probe: tuple | None) -> Iterator[None]:
+    """Scope an async side-stream ``(attention_mask == 1).all()`` (and optional position-restart) probe strictly to a
+    single ``self.model(...)`` call so recycled pinned ring slots can never outlive that forward."""
     prev = getattr(_mask_probe_tls, "probe", None)
     _mask_probe_tls.probe = probe
     try:
@@ -93,17 +93,42 @@ def scoped_mask_probe(probe: tuple[int, int, torch.Tensor, torch.cuda.Event] | N
         _mask_probe_tls.probe = prev
 
 
-def consume_mask_probe(attention_mask: torch.Tensor) -> bool | None:
-    """Consume the scoped async all-ones mask probe if it matches ``attention_mask`` and its version; else None."""
+def has_active_mask_probe(attention_mask: torch.Tensor | None) -> bool:
+    """Whether an unconsumed async side-stream mask probe matches ``attention_mask`` and its version."""
+    probe = getattr(_mask_probe_tls, "probe", None)
+    if probe is None or attention_mask is None:
+        return False
+    return probe[0] == id(attention_mask) and probe[1] == attention_mask._version
+
+
+def consume_mask_and_pos_probe(
+    attention_mask: torch.Tensor, position_ids: torch.Tensor | None = None
+) -> tuple[bool | None, bool | None]:
+    """Consume the scoped async mask (and optional position-restart) probe if it matches ``attention_mask`` and its
+    version; returns ``(all_ones, has_pos_restart)`` where either element may be ``None`` if unavailable."""
     probe = getattr(_mask_probe_tls, "probe", None)
     if probe is None:
-        return None
-    mask_id, mask_ver, host_slot, done_event = probe
+        return None, None
+    if len(probe) == 4:
+        mask_id, mask_ver, host_slot, done_event = probe
+        pos_id = pos_ver = 0
+    else:
+        mask_id, mask_ver, pos_id, pos_ver, host_slot, done_event = probe
     if mask_id != id(attention_mask) or mask_ver != attention_mask._version:
-        return None
+        return None, None
     _mask_probe_tls.probe = None
     done_event.synchronize()
-    return bool(host_slot[0].item())
+    all_ones = bool(host_slot[0].item())
+    pos_restarts: bool | None = None
+    if pos_id != 0 and position_ids is not None and id(position_ids) == pos_id and position_ids._version == pos_ver:
+        pos_restarts = bool(host_slot[1].item())
+    return all_ones, pos_restarts
+
+
+def consume_mask_probe(attention_mask: torch.Tensor) -> bool | None:
+    """Consume the scoped async all-ones mask probe if it matches ``attention_mask`` and its version; else None."""
+    all_ones, _ = consume_mask_and_pos_probe(attention_mask, None)
+    return all_ones
 
 
 # Backward tiles of the 16-bit head_dim-128 kernels: the defaults, with a score_mod reading a captured tensor, exceed
