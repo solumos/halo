@@ -362,43 +362,53 @@ def _launch_residual_fused_bwd(
 
 
 @triton.jit
+def _split_fold(a0, a1, SPLIT_R: tl.constexpr, BLOCK_H1: tl.constexpr):
+    """Fold ``(BLOCK_H,) + (BLOCK_H1,)`` locally in registers into one ``(BLOCK_H1,)`` accumulator."""
+    return tl.sum(tl.reshape(a0, (SPLIT_R, BLOCK_H1)), axis=0) + a1
+
+
+@triton.jit
+def _reduce_folded4(fa, fb, fc, fd):
+    """Reduce four ``(BLOCK_H1,)`` folded accumulators in one cross-warp ``tl.sum``."""
+    s_ab, s_cd = tl.split(tl.sum(tl.join(tl.join(fa, fb), tl.join(fc, fd)), axis=0))
+    sa, sb = tl.split(s_ab)
+    sc, sd = tl.split(s_cd)
+    return sa, sb, sc, sd
+
+
+@triton.jit
 def _split_sum1(a0, a1, SPLIT_R: tl.constexpr, BLOCK_H1: tl.constexpr):
     """Fold ``(BLOCK_H,) + (BLOCK_H1,)`` locally in registers before one cross-warp reduction."""
-    return tl.sum(tl.sum(tl.reshape(a0, (SPLIT_R, BLOCK_H1)), axis=0) + a1, axis=0)
+    return tl.sum(_split_fold(a0, a1, SPLIT_R, BLOCK_H1), axis=0)
 
 
 @triton.jit
 def _split_sum2(a0, a1, b0, b1, SPLIT_R: tl.constexpr, BLOCK_H1: tl.constexpr):
     """Fold two split vectors locally in registers and reduce both in one cross-warp ``tl.sum``."""
-    fa = tl.sum(tl.reshape(a0, (SPLIT_R, BLOCK_H1)), axis=0) + a1
-    fb = tl.sum(tl.reshape(b0, (SPLIT_R, BLOCK_H1)), axis=0) + b1
+    fa = _split_fold(a0, a1, SPLIT_R, BLOCK_H1)
+    fb = _split_fold(b0, b1, SPLIT_R, BLOCK_H1)
     return tl.split(tl.sum(tl.join(fa, fb), axis=0))
 
 
 @triton.jit
 def _split_sum3(a0, a1, b0, b1, c0, c1, SPLIT_R: tl.constexpr, BLOCK_H1: tl.constexpr):
     """Fold three split vectors locally in registers and reduce all three in one cross-warp ``tl.sum``."""
-    fa = tl.sum(tl.reshape(a0, (SPLIT_R, BLOCK_H1)), axis=0) + a1
-    fb = tl.sum(tl.reshape(b0, (SPLIT_R, BLOCK_H1)), axis=0) + b1
-    fc = tl.sum(tl.reshape(c0, (SPLIT_R, BLOCK_H1)), axis=0) + c1
+    fa = _split_fold(a0, a1, SPLIT_R, BLOCK_H1)
+    fb = _split_fold(b0, b1, SPLIT_R, BLOCK_H1)
+    fc = _split_fold(c0, c1, SPLIT_R, BLOCK_H1)
     fz = tl.zeros((BLOCK_H1,), dtype=tl.float32)
-    s_ab, s_cd = tl.split(tl.sum(tl.join(tl.join(fa, fb), tl.join(fc, fz)), axis=0))
-    sa, sb = tl.split(s_ab)
-    sc, _ = tl.split(s_cd)
+    sa, sb, sc, _ = _reduce_folded4(fa, fb, fc, fz)
     return sa, sb, sc
 
 
 @triton.jit
 def _split_sum4(a0, a1, b0, b1, c0, c1, d0, d1, SPLIT_R: tl.constexpr, BLOCK_H1: tl.constexpr):
     """Fold four split vectors locally in registers and reduce all four in one cross-warp ``tl.sum``."""
-    fa = tl.sum(tl.reshape(a0, (SPLIT_R, BLOCK_H1)), axis=0) + a1
-    fb = tl.sum(tl.reshape(b0, (SPLIT_R, BLOCK_H1)), axis=0) + b1
-    fc = tl.sum(tl.reshape(c0, (SPLIT_R, BLOCK_H1)), axis=0) + c1
-    fd = tl.sum(tl.reshape(d0, (SPLIT_R, BLOCK_H1)), axis=0) + d1
-    s_ab, s_cd = tl.split(tl.sum(tl.join(tl.join(fa, fb), tl.join(fc, fd)), axis=0))
-    sa, sb = tl.split(s_ab)
-    sc, sd = tl.split(s_cd)
-    return sa, sb, sc, sd
+    fa = _split_fold(a0, a1, SPLIT_R, BLOCK_H1)
+    fb = _split_fold(b0, b1, SPLIT_R, BLOCK_H1)
+    fc = _split_fold(c0, c1, SPLIT_R, BLOCK_H1)
+    fd = _split_fold(d0, d1, SPLIT_R, BLOCK_H1)
+    return _reduce_folded4(fa, fb, fc, fd)
 
 
 @triton.jit(do_not_specialize=["num_rows", "num_blocks", "block_row_stride"])
@@ -470,35 +480,56 @@ def _residual_fused_fwd_kernel(
             qv1 = tl.load(queries_ptr + cols1).to(tl.float32)
             xp0 = tl.load(partial_ptr + p_off + cols0).to(tl.float32)
             xp1 = tl.load(partial_ptr + p_off + cols1).to(tl.float32)
-            sq_p, dot_p = _split_sum2(xp0 * xp0, xp1 * xp1, xp0 * qv0, xp1 * qv1, SPLIT_R, BLOCK_H1)
+            fp_sq = _split_fold(xp0 * xp0, xp1 * xp1, SPLIT_R, BLOCK_H1)
+            fp_dot = _split_fold(xp0 * qv0, xp1 * qv1, SPLIT_R, BLOCK_H1)
+            z_fold = tl.zeros((BLOCK_H1,), dtype=tl.float32)
             if num_blocks > 0:
                 x0 = tl.load(b0_ptr + b_off + cols0).to(tl.float32)
                 x1 = tl.load(b0_ptr + b_off + cols1).to(tl.float32)
-                sq0, dot0 = _split_sum2(x0 * x0, x1 * x1, x0 * qv0, x1 * qv1, SPLIT_R, BLOCK_H1)
+                f0_sq = _split_fold(x0 * x0, x1 * x1, SPLIT_R, BLOCK_H1)
+                f0_dot = _split_fold(x0 * qv0, x1 * qv1, SPLIT_R, BLOCK_H1)
+                sq_p, dot_p, sq0, dot0 = _reduce_folded4(fp_sq, fp_dot, f0_sq, f0_dot)
+            else:
+                sq_p, dot_p = tl.split(tl.sum(tl.join(fp_sq, fp_dot), axis=0))
             if num_blocks > 1:
                 x0 = tl.load(b1_ptr + b_off + cols0).to(tl.float32)
                 x1 = tl.load(b1_ptr + b_off + cols1).to(tl.float32)
-                sq1, dot1 = _split_sum2(x0 * x0, x1 * x1, x0 * qv0, x1 * qv1, SPLIT_R, BLOCK_H1)
-            if num_blocks > 2:
-                x0 = tl.load(b2_ptr + b_off + cols0).to(tl.float32)
-                x1 = tl.load(b2_ptr + b_off + cols1).to(tl.float32)
-                sq2, dot2 = _split_sum2(x0 * x0, x1 * x1, x0 * qv0, x1 * qv1, SPLIT_R, BLOCK_H1)
+                f1_sq = _split_fold(x0 * x0, x1 * x1, SPLIT_R, BLOCK_H1)
+                f1_dot = _split_fold(x0 * qv0, x1 * qv1, SPLIT_R, BLOCK_H1)
+                f2_sq = z_fold
+                f2_dot = z_fold
+                if num_blocks > 2:
+                    x0 = tl.load(b2_ptr + b_off + cols0).to(tl.float32)
+                    x1 = tl.load(b2_ptr + b_off + cols1).to(tl.float32)
+                    f2_sq = _split_fold(x0 * x0, x1 * x1, SPLIT_R, BLOCK_H1)
+                    f2_dot = _split_fold(x0 * qv0, x1 * qv1, SPLIT_R, BLOCK_H1)
+                sq1, dot1, sq2, dot2 = _reduce_folded4(f1_sq, f1_dot, f2_sq, f2_dot)
             if num_blocks > 3:
                 x0 = tl.load(b3_ptr + b_off + cols0).to(tl.float32)
                 x1 = tl.load(b3_ptr + b_off + cols1).to(tl.float32)
-                sq3, dot3 = _split_sum2(x0 * x0, x1 * x1, x0 * qv0, x1 * qv1, SPLIT_R, BLOCK_H1)
-            if num_blocks > 4:
-                x0 = tl.load(b4_ptr + b_off + cols0).to(tl.float32)
-                x1 = tl.load(b4_ptr + b_off + cols1).to(tl.float32)
-                sq4, dot4 = _split_sum2(x0 * x0, x1 * x1, x0 * qv0, x1 * qv1, SPLIT_R, BLOCK_H1)
+                f3_sq = _split_fold(x0 * x0, x1 * x1, SPLIT_R, BLOCK_H1)
+                f3_dot = _split_fold(x0 * qv0, x1 * qv1, SPLIT_R, BLOCK_H1)
+                f4_sq = z_fold
+                f4_dot = z_fold
+                if num_blocks > 4:
+                    x0 = tl.load(b4_ptr + b_off + cols0).to(tl.float32)
+                    x1 = tl.load(b4_ptr + b_off + cols1).to(tl.float32)
+                    f4_sq = _split_fold(x0 * x0, x1 * x1, SPLIT_R, BLOCK_H1)
+                    f4_dot = _split_fold(x0 * qv0, x1 * qv1, SPLIT_R, BLOCK_H1)
+                sq3, dot3, sq4, dot4 = _reduce_folded4(f3_sq, f3_dot, f4_sq, f4_dot)
             if num_blocks > 5:
                 x0 = tl.load(b5_ptr + b_off + cols0).to(tl.float32)
                 x1 = tl.load(b5_ptr + b_off + cols1).to(tl.float32)
-                sq5, dot5 = _split_sum2(x0 * x0, x1 * x1, x0 * qv0, x1 * qv1, SPLIT_R, BLOCK_H1)
-            if num_blocks > 6:
-                x0 = tl.load(b6_ptr + b_off + cols0).to(tl.float32)
-                x1 = tl.load(b6_ptr + b_off + cols1).to(tl.float32)
-                sq6, dot6 = _split_sum2(x0 * x0, x1 * x1, x0 * qv0, x1 * qv1, SPLIT_R, BLOCK_H1)
+                f5_sq = _split_fold(x0 * x0, x1 * x1, SPLIT_R, BLOCK_H1)
+                f5_dot = _split_fold(x0 * qv0, x1 * qv1, SPLIT_R, BLOCK_H1)
+                f6_sq = z_fold
+                f6_dot = z_fold
+                if num_blocks > 6:
+                    x0 = tl.load(b6_ptr + b_off + cols0).to(tl.float32)
+                    x1 = tl.load(b6_ptr + b_off + cols1).to(tl.float32)
+                    f6_sq = _split_fold(x0 * x0, x1 * x1, SPLIT_R, BLOCK_H1)
+                    f6_dot = _split_fold(x0 * qv0, x1 * qv1, SPLIT_R, BLOCK_H1)
+                sq5, dot5, sq6, dot6 = _reduce_folded4(f5_sq, f5_dot, f6_sq, f6_dot)
             if num_blocks > 7:
                 x0 = tl.load(b7_ptr + b_off + cols0).to(tl.float32)
                 x1 = tl.load(b7_ptr + b_off + cols1).to(tl.float32)
@@ -1652,77 +1683,73 @@ def _residual_fused_bwd_kernel(
             else:
                 dy0 = tl.load(grad_out_ptr + p_off + cols0, eviction_policy="evict_first").to(tl.float32)
                 dy1 = tl.load(grad_out_ptr + p_off + cols1, eviction_policy="evict_first").to(tl.float32)
-            dwp = _split_sum1(dy0 * xp0, dy1 * xp1, SPLIT_R, BLOCK_H1) * rstd_p
+            z_fold = tl.zeros((BLOCK_H1,), dtype=tl.float32)
+            fp = _split_fold(dy0 * xp0, dy1 * xp1, SPLIT_R, BLOCK_H1)
+            f0 = z_fold
+            f1 = z_fold
+            f2 = z_fold
             if num_blocks > 0:
-                dw0 = (
-                    _split_sum1(
-                        dy0 * tl.load(b0_ptr + b_off + cols0).to(tl.float32),
-                        dy1 * tl.load(b0_ptr + b_off + cols1).to(tl.float32),
-                        SPLIT_R,
-                        BLOCK_H1,
-                    )
-                    * rstd0
+                f0 = _split_fold(
+                    dy0 * tl.load(b0_ptr + b_off + cols0).to(tl.float32),
+                    dy1 * tl.load(b0_ptr + b_off + cols1).to(tl.float32),
+                    SPLIT_R,
+                    BLOCK_H1,
                 )
             if num_blocks > 1:
-                dw1 = (
-                    _split_sum1(
-                        dy0 * tl.load(b1_ptr + b_off + cols0).to(tl.float32),
-                        dy1 * tl.load(b1_ptr + b_off + cols1).to(tl.float32),
-                        SPLIT_R,
-                        BLOCK_H1,
-                    )
-                    * rstd1
+                f1 = _split_fold(
+                    dy0 * tl.load(b1_ptr + b_off + cols0).to(tl.float32),
+                    dy1 * tl.load(b1_ptr + b_off + cols1).to(tl.float32),
+                    SPLIT_R,
+                    BLOCK_H1,
                 )
             if num_blocks > 2:
-                dw2 = (
-                    _split_sum1(
-                        dy0 * tl.load(b2_ptr + b_off + cols0).to(tl.float32),
-                        dy1 * tl.load(b2_ptr + b_off + cols1).to(tl.float32),
-                        SPLIT_R,
-                        BLOCK_H1,
-                    )
-                    * rstd2
+                f2 = _split_fold(
+                    dy0 * tl.load(b2_ptr + b_off + cols0).to(tl.float32),
+                    dy1 * tl.load(b2_ptr + b_off + cols1).to(tl.float32),
+                    SPLIT_R,
+                    BLOCK_H1,
                 )
+            dwp_s, dw0_s, dw1_s, dw2_s = _reduce_folded4(fp, f0, f1, f2)
+            dwp = dwp_s * rstd_p
+            dw0 = dw0_s * rstd0
+            dw1 = dw1_s * rstd1
+            dw2 = dw2_s * rstd2
             if num_blocks > 3:
-                dw3 = (
-                    _split_sum1(
-                        dy0 * tl.load(b3_ptr + b_off + cols0).to(tl.float32),
-                        dy1 * tl.load(b3_ptr + b_off + cols1).to(tl.float32),
-                        SPLIT_R,
-                        BLOCK_H1,
-                    )
-                    * rstd3
+                f3 = _split_fold(
+                    dy0 * tl.load(b3_ptr + b_off + cols0).to(tl.float32),
+                    dy1 * tl.load(b3_ptr + b_off + cols1).to(tl.float32),
+                    SPLIT_R,
+                    BLOCK_H1,
                 )
-            if num_blocks > 4:
-                dw4 = (
-                    _split_sum1(
+                f4 = z_fold
+                f5 = z_fold
+                f6 = z_fold
+                if num_blocks > 4:
+                    f4 = _split_fold(
                         dy0 * tl.load(b4_ptr + b_off + cols0).to(tl.float32),
                         dy1 * tl.load(b4_ptr + b_off + cols1).to(tl.float32),
                         SPLIT_R,
                         BLOCK_H1,
                     )
-                    * rstd4
-                )
-            if num_blocks > 5:
-                dw5 = (
-                    _split_sum1(
+                if num_blocks > 5:
+                    f5 = _split_fold(
                         dy0 * tl.load(b5_ptr + b_off + cols0).to(tl.float32),
                         dy1 * tl.load(b5_ptr + b_off + cols1).to(tl.float32),
                         SPLIT_R,
                         BLOCK_H1,
                     )
-                    * rstd5
-                )
-            if num_blocks > 6:
-                dw6 = (
-                    _split_sum1(
+                if num_blocks > 6:
+                    f6 = _split_fold(
                         dy0 * tl.load(b6_ptr + b_off + cols0).to(tl.float32),
                         dy1 * tl.load(b6_ptr + b_off + cols1).to(tl.float32),
                         SPLIT_R,
                         BLOCK_H1,
                     )
-                    * rstd6
-                )
+                dw3_s, dw4_s, dw5_s, dw6_s = _reduce_folded4(f3, f4, f5, f6)
+                dw3 = dw3_s * rstd3
+                dw4 = dw4_s * rstd4
+                dw5 = dw5_s * rstd5
+                dw6 = dw6_s * rstd6
             if num_blocks > 7:
                 dw7 = (
                     _split_sum1(
