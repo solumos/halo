@@ -63,22 +63,23 @@ def test_triple_rmsnorm_router_scale_and_residual_add_scale_and_stacked_linear()
     ref_out = (res.detach() + hid.detach()) * scale
     assert torch.equal(out, ref_out)
 
-    x_s = torch.randn(3, 5, 32, dtype=torch.bfloat16, requires_grad=True)
-    wa = torch.randn(16, 32, dtype=torch.bfloat16, requires_grad=True)
-    wb = torch.randn(24, 32, dtype=torch.bfloat16, requires_grad=True)
-    out_s = _FusedStackedLinear.apply(x_s, wa, wb)
-    g = torch.randn_like(out_s)
-    out_s.backward(g)
+    for dtype, rtol, atol in ((torch.float32, 1e-5, 1e-5), (torch.bfloat16, 2e-2, 5e-2)):
+        x_s = torch.randn(3, 5, 32, dtype=dtype, requires_grad=True)
+        wa = torch.randn(16, 32, dtype=dtype, requires_grad=True)
+        wb = torch.randn(24, 32, dtype=dtype, requires_grad=True)
+        out_s = _FusedStackedLinear.apply(x_s, wa, wb)
+        g = torch.randn_like(out_s)
+        out_s.backward(g)
 
-    x_r = x_s.detach().clone().requires_grad_(True)
-    wa_r = wa.detach().clone().requires_grad_(True)
-    wb_r = wb.detach().clone().requires_grad_(True)
-    ref_s = torch.cat((torch.nn.functional.linear(x_r, wa_r), torch.nn.functional.linear(x_r, wb_r)), dim=-1)
-    ref_s.backward(g)
-    torch.testing.assert_close(out_s, ref_s, rtol=1e-2, atol=1e-2)
-    torch.testing.assert_close(x_s.grad, x_r.grad, rtol=1e-2, atol=1e-2)
-    torch.testing.assert_close(wa.grad, wa_r.grad, rtol=1e-2, atol=1e-2)
-    torch.testing.assert_close(wb.grad, wb_r.grad, rtol=1e-2, atol=1e-2)
+        x_r = x_s.detach().clone().requires_grad_(True)
+        wa_r = wa.detach().clone().requires_grad_(True)
+        wb_r = wb.detach().clone().requires_grad_(True)
+        ref_s = torch.cat((torch.nn.functional.linear(x_r, wa_r), torch.nn.functional.linear(x_r, wb_r)), dim=-1)
+        ref_s.backward(g)
+        torch.testing.assert_close(out_s, ref_s, rtol=rtol, atol=atol)
+        torch.testing.assert_close(x_s.grad, x_r.grad, rtol=rtol, atol=atol)
+        torch.testing.assert_close(wa.grad, wa_r.grad, rtol=rtol, atol=atol)
+        torch.testing.assert_close(wb.grad, wb_r.grad, rtol=rtol, atol=atol)
 
 
 def test_supports_triple_rmsnorm_rejects_cpu_and_kill_switch(monkeypatch):

@@ -45,22 +45,6 @@ def _tile_shape(head_dim: int) -> tuple[int, int, int]:
 
 
 @triton.jit
-def _mul_rn(a, b):
-    """Non-contracting IEEE fp32 multiply matching PyTorch's CUDA elementwise kernel without FMA fusion."""
-    return tl.inline_asm_elementwise(
-        "mul.rn.f32 $0, $1, $2;", "=r,r,r", [a, b], dtype=tl.float32, is_pure=True, pack=1
-    )
-
-
-@triton.jit
-def _add_rn(a, b):
-    """Non-contracting IEEE fp32 add matching PyTorch's CUDA elementwise kernel without FMA fusion."""
-    return tl.inline_asm_elementwise(
-        "add.rn.f32 $0, $1, $2;", "=r,r,r", [a, b], dtype=tl.float32, is_pure=True, pack=1
-    )
-
-
-@triton.jit
 def _rotary_head_loop(
     x_ptr,
     out_ptr,
@@ -94,22 +78,22 @@ def _rotary_head_loop(
             x1 = tl.load(x_ptr + x_row + cols, mask=col_mask, other=0.0).to(tl.float32)
             x2 = tl.load(x_ptr + x_row + HALF_DIM + cols, mask=col_mask, other=0.0).to(tl.float32)
 
-        # Non-contracting mul.rn.f32 / add.rn.f32 prevents ptxas from fusing mul+add into fma.rn.bf16/f16, preserving
-        # bit-for-bit parity with eager (x * cos) + (rotate_half(x) * sin).
+        # Rounding each product to ``out_ty`` before summing blocks FMA contraction while preserving 128-bit vector
+        # loads/stores, matching eager ``(x * cos) + (rotate_half(x) * sin)`` bit-for-bit.
         if BACKWARD:
-            p1 = _mul_rn(x1, c1).to(out_ty)
-            q1 = _mul_rn(x2, s2).to(out_ty)
-            o1 = _add_rn(p1.to(tl.float32), q1.to(tl.float32)).to(out_ty)
-            p2 = _mul_rn(x2, c2).to(out_ty)
-            q2 = (-_mul_rn(x1, s1)).to(out_ty)
-            o2 = _add_rn(p2.to(tl.float32), q2.to(tl.float32)).to(out_ty)
+            p1 = (x1 * c1).to(out_ty)
+            q1 = (x2 * s2).to(out_ty)
+            o1 = (p1.to(tl.float32) + q1.to(tl.float32)).to(out_ty)
+            p2 = (x2 * c2).to(out_ty)
+            q2 = (-(x1 * s1)).to(out_ty)
+            o2 = (p2.to(tl.float32) + q2.to(tl.float32)).to(out_ty)
         else:
-            p1 = _mul_rn(x1, c1).to(out_ty)
-            q1 = _mul_rn(-x2, s1).to(out_ty)
-            o1 = _add_rn(p1.to(tl.float32), q1.to(tl.float32)).to(out_ty)
-            p2 = _mul_rn(x2, c2).to(out_ty)
-            q2 = _mul_rn(x1, s2).to(out_ty)
-            o2 = _add_rn(p2.to(tl.float32), q2.to(tl.float32)).to(out_ty)
+            p1 = (x1 * c1).to(out_ty)
+            q1 = ((-x2) * s1).to(out_ty)
+            o1 = (p1.to(tl.float32) + q1.to(tl.float32)).to(out_ty)
+            p2 = (x2 * c2).to(out_ty)
+            q2 = (x1 * s2).to(out_ty)
+            o2 = (p2.to(tl.float32) + q2.to(tl.float32)).to(out_ty)
 
         if EVEN_HALF:
             tl.store(out_ptr + o_row + cols, o1)
