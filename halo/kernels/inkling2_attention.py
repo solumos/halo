@@ -350,9 +350,16 @@ def _inkling2_attn_fwd_kernel(
     # Far keys: q - k >= extent and strictly causal (k < q0 < seq_len), so keys in tile are in-bounds and bias-free.
     scale_log2 = scaling * _RCP_LN2
     k0 = k_start
+    if not HAS_PAD_MASK:
+        first_q_max = tl.load(first_base + k_end - 1)
+        fast_near_lo = tl.maximum(first_q_max, q0 + BLOCK_M - extent)
+        fast_near_hi = tl.where(q0 + BLOCK_M <= seq_len, q0 + 1 - BLOCK_N, -1)
+    else:
+        first_q_max = seq_len
+        fast_near_lo = seq_len
+        fast_near_hi = -1
     if HAS_FAR:
         far_end = tl.minimum(q0 - extent - BLOCK_N_FAR + 2, k_end)
-        first_q_max = tl.load(first_base + k_end - 1) if not HAS_PAD_MASK else seq_len
         while k0 < far_end:
             offs_n = k0 + tl.arange(0, BLOCK_N_FAR)
             k_off = offs_n[:, None].to(tl.int64) * stride_kl + offs_d[None, :]
@@ -397,17 +404,23 @@ def _inkling2_attn_fwd_kernel(
             v = tl.load(v_base + v_off, mask=k_in[:, None] & d_in[None, :], other=0.0)
 
         qk = tl.dot(q, tl.trans(k), input_precision=INPUT_PRECISION)
-        dist = offs_m[:, None] - offs_n[None, :]
-        valid_pair = q_in[:, None] & k_in[None, :] & (dist >= 0) & (offs_n[None, :] >= first_q[:, None])
-        if HAS_PAD_MASK:
-            valid_k = tl.load(valid_base + offs_n, mask=k_in, other=0) > 0
-            valid_pair = valid_pair & valid_k[None, :]
+        use_fast_near = ((k0 >= fast_near_lo) & (k0 <= fast_near_hi)) if not HAS_PAD_MASK else False
+        if use_fast_near:
+            bias_ptrs = bias_row_ptrs - offs_n[None, :].to(tl.int64)
+            bias = tl.load(bias_ptrs).to(tl.float32)
+            s_log2 = qk * scale_log2 + bias * _RCP_LN2
+        else:
+            dist = offs_m[:, None] - offs_n[None, :]
+            valid_pair = q_in[:, None] & k_in[None, :] & (dist >= 0) & (offs_n[None, :] >= first_q[:, None])
+            if HAS_PAD_MASK:
+                valid_k = tl.load(valid_base + offs_n, mask=k_in, other=0) > 0
+                valid_pair = valid_pair & valid_k[None, :]
 
-        bias_mask = valid_pair & (dist < extent)
-        bias_ptrs = bias_row_ptrs - offs_n[None, :].to(tl.int64)
-        bias = tl.load(bias_ptrs, mask=bias_mask, other=0.0).to(tl.float32)
+            bias_mask = valid_pair & (dist < extent)
+            bias_ptrs = bias_row_ptrs - offs_n[None, :].to(tl.int64)
+            bias = tl.load(bias_ptrs, mask=bias_mask, other=0.0).to(tl.float32)
 
-        s_log2 = tl.where(valid_pair, qk * scale_log2 + bias * _RCP_LN2, float("-inf"))
+            s_log2 = tl.where(valid_pair, qk * scale_log2 + bias * _RCP_LN2, float("-inf"))
         m_ij = tl.maximum(m_i, tl.max(s_log2, axis=1))
         alpha = tl.math.exp2(m_i - m_ij)
         p = tl.math.exp2(s_log2 - m_ij[:, None])
@@ -683,10 +696,17 @@ def _inkling2_attn_bwd_dq_dbias_kernel(
 
     scale_log2 = scaling * _RCP_LN2
     k0 = k_start
+    if not HAS_PAD_MASK:
+        first_q_max = tl.load(first_base + k_end - 1)
+        fast_near_lo = tl.maximum(first_q_max, q0 + BLOCK_M - extent)
+        fast_near_hi = tl.where(q0 + BLOCK_M <= seq_len, q0 + 1 - BLOCK_N, -1)
+    else:
+        first_q_max = seq_len
+        fast_near_lo = seq_len
+        fast_near_hi = -1
     if HAS_FAR:
         far_end = tl.minimum(q0 - extent - BLOCK_N_FAR + 2, k_end)
         if COMPUTE_DQ:
-            first_q_max = tl.load(first_base + k_end - 1) if not HAS_PAD_MASK else seq_len
             while k0 < far_end:
                 offs_n = k0 + tl.arange(0, BLOCK_N_FAR)
                 k_off = offs_n[:, None].to(tl.int64) * stride_kl + offs_d[None, :]
@@ -734,30 +754,40 @@ def _inkling2_attn_bwd_dq_dbias_kernel(
             v = tl.load(v_base + v_off, mask=k_in[:, None] & d_in[None, :], other=0.0)
 
         qk = tl.dot(q, tl.trans(k), input_precision=INPUT_PRECISION)
-        dist = offs_m[:, None] - offs_n[None, :]
-        ge0 = dist >= 0
-        in_ext = dist < extent
-        valid_pair = q_in[:, None] & k_in[None, :] & ge0 & (offs_n[None, :] >= first_q[:, None])
-        if HAS_PAD_MASK:
-            valid_k = tl.load(valid_base + offs_n, mask=k_in, other=0) > 0
-            valid_pair = valid_pair & valid_k[None, :]
-        if COMPUTE_DBIAS:
-            store_mask = q_in[:, None] & ge0 & in_ext
-
-        bias_mask = valid_pair & in_ext
-        bias_ptrs = bias_row_ptrs - offs_n[None, :].to(tl.int64)
-        bias = tl.load(bias_ptrs, mask=bias_mask, other=0.0).to(tl.float32)
-
-        s_log2 = qk * scale_log2 + bias * _RCP_LN2
-        p = tl.math.exp2(tl.where(valid_pair, s_log2 - lse_log2[:, None], float("-inf")))
         dp = tl.dot(do, tl.trans(v), input_precision=INPUT_PRECISION)
-        ds = tl.where(valid_pair, p * (dp - delta[:, None]), 0.0)
+        use_fast_near = ((k0 >= fast_near_lo) & (k0 <= fast_near_hi)) if not HAS_PAD_MASK else False
+        if use_fast_near:
+            bias_ptrs = bias_row_ptrs - offs_n[None, :].to(tl.int64)
+            bias = tl.load(bias_ptrs).to(tl.float32)
+            p = tl.math.exp2(qk * scale_log2 + bias * _RCP_LN2 - lse_log2[:, None])
+            ds = p * (dp - delta[:, None])
+            if COMPUTE_DBIAS:
+                dbias_ptrs = dbias_row_ptrs - offs_n[None, :].to(tl.int64)
+                tl.store(dbias_ptrs, ds.to(dbias_ptr.dtype.element_ty))
+        else:
+            dist = offs_m[:, None] - offs_n[None, :]
+            ge0 = dist >= 0
+            in_ext = dist < extent
+            valid_pair = q_in[:, None] & k_in[None, :] & ge0 & (offs_n[None, :] >= first_q[:, None])
+            if HAS_PAD_MASK:
+                valid_k = tl.load(valid_base + offs_n, mask=k_in, other=0) > 0
+                valid_pair = valid_pair & valid_k[None, :]
+            if COMPUTE_DBIAS:
+                store_mask = q_in[:, None] & ge0 & in_ext
 
-        if COMPUTE_DBIAS:
-            # Each (b, h, q, q - k) maps 1-to-1 to a unique (b, h, q, k): plain coalesced store, zero atomics.
-            # Under store_mask (dist < extent), ds is already 0 wherever valid_pair is False, so no extra where needed.
-            dbias_ptrs = dbias_row_ptrs - offs_n[None, :].to(tl.int64)
-            tl.store(dbias_ptrs, ds.to(dbias_ptr.dtype.element_ty), mask=store_mask)
+            bias_mask = valid_pair & in_ext
+            bias_ptrs = bias_row_ptrs - offs_n[None, :].to(tl.int64)
+            bias = tl.load(bias_ptrs, mask=bias_mask, other=0.0).to(tl.float32)
+
+            s_log2 = qk * scale_log2 + bias * _RCP_LN2
+            p = tl.math.exp2(tl.where(valid_pair, s_log2 - lse_log2[:, None], float("-inf")))
+            ds = tl.where(valid_pair, p * (dp - delta[:, None]), 0.0)
+
+            if COMPUTE_DBIAS:
+                # Each (b, h, q, q - k) maps 1-to-1 to a unique (b, h, q, k): plain coalesced store, zero atomics.
+                # Under store_mask (dist < extent), ds is already 0 where valid_pair is False, so no extra where needed.
+                dbias_ptrs = dbias_row_ptrs - offs_n[None, :].to(tl.int64)
+                tl.store(dbias_ptrs, ds.to(dbias_ptr.dtype.element_ty), mask=store_mask)
         if COMPUTE_DQ:
             dq += tl.dot(ds.to(k.dtype), k, input_precision=INPUT_PRECISION)
         k0 += BLOCK_N
@@ -911,6 +941,12 @@ def _inkling2_attn_bwd_dkv_kernel(
     if HAS_FAR and not HAS_PAD_MASK:  # noqa: SIM102
         if (k0 + BLOCK_N <= seq_len) & (q_end > near_q_end):
             fast_far_block = tl.load(first_base + q_end - 1) <= k0
+    if not HAS_PAD_MASK:
+        fast_near_q_lo = k0 + BLOCK_N - 1
+        fast_near_q_hi = tl.where(k0 + BLOCK_N <= seq_len, tl.minimum(seq_len, k0 + extent) - BLOCK_M, -1)
+    else:
+        fast_near_q_lo = seq_len
+        fast_near_q_hi = -1
 
     for g in range(g_start, g_end):
         h = kv_h * group_size + g
@@ -935,25 +971,39 @@ def _inkling2_attn_bwd_dkv_kernel(
                 do = tl.load(do_base + do_off, mask=q_in[:, None] & d_in[None, :], other=0.0)
 
             lse_log2 = tl.load(lse_ptr + lse_base + offs_m, mask=q_in, other=0.0)
-            first_q = tl.load(first_base + offs_m, mask=q_in, other=seq_len)
             if COMPUTE_DK:
                 delta = tl.load(delta_ptr + delta_base + offs_m, mask=q_in, other=0.0)
 
             qk = tl.dot(q, tl.trans(k), input_precision=INPUT_PRECISION)
-            dist = offs_m[:, None] - offs_n[None, :]
-            valid_pair = q_in[:, None] & k_active[None, :] & (dist >= 0) & (offs_n[None, :] >= first_q[:, None])
+            if not HAS_PAD_MASK:
+                in_fast_near = (q0 >= fast_near_q_lo) & (q0 <= fast_near_q_hi)
+                first_q_tile_max = tl.load(first_base + q0 + BLOCK_M - 1, mask=in_fast_near, other=seq_len)
+                use_fast_near = in_fast_near & (first_q_tile_max <= k0)
+            else:
+                use_fast_near = False
+            if use_fast_near:
+                bias_ptrs = bias_col_base + offs_m[:, None].to(tl.int64) * stride_bq_p1
+                bias = tl.load(bias_ptrs).to(tl.float32)
+                p = tl.math.exp2(qk * scale_log2 + bias * _RCP_LN2 - lse_log2[:, None])
+            else:
+                first_q = tl.load(first_base + offs_m, mask=q_in, other=seq_len)
+                dist = offs_m[:, None] - offs_n[None, :]
+                valid_pair = q_in[:, None] & k_active[None, :] & (dist >= 0) & (offs_n[None, :] >= first_q[:, None])
 
-            bias_mask = valid_pair & (dist < extent)
-            bias_ptrs = bias_col_base + offs_m[:, None].to(tl.int64) * stride_bq_p1
-            bias = tl.load(bias_ptrs, mask=bias_mask, other=0.0).to(tl.float32)
+                bias_mask = valid_pair & (dist < extent)
+                bias_ptrs = bias_col_base + offs_m[:, None].to(tl.int64) * stride_bq_p1
+                bias = tl.load(bias_ptrs, mask=bias_mask, other=0.0).to(tl.float32)
 
-            s_log2 = qk * scale_log2 + bias * _RCP_LN2
-            p = tl.math.exp2(tl.where(valid_pair, s_log2 - lse_log2[:, None], float("-inf")))
+                s_log2 = qk * scale_log2 + bias * _RCP_LN2
+                p = tl.math.exp2(tl.where(valid_pair, s_log2 - lse_log2[:, None], float("-inf")))
             if COMPUTE_DV:
                 dv += tl.dot(tl.trans(p.to(do.dtype)), do, input_precision=INPUT_PRECISION)
             if COMPUTE_DK:
                 dp = tl.dot(do, tl.trans(v), input_precision=INPUT_PRECISION)
-                ds = tl.where(valid_pair, p * (dp - delta[:, None]), 0.0)
+                if use_fast_near:  # noqa: SIM108
+                    ds = p * (dp - delta[:, None])
+                else:
+                    ds = tl.where(p != 0.0, p * (dp - delta[:, None]), 0.0)
                 dk += tl.dot(tl.trans(ds.to(q.dtype)), q, input_precision=INPUT_PRECISION)
             q0 += BLOCK_M
 
