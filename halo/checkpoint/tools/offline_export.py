@@ -327,6 +327,9 @@ def build_streaming_checkpoint_plan(
             trust_remote_code=trust_remote_code,
             config_only=True,
         )
+        # config_only=True builds under init_empty_weights, which leaves tied weights untied until tie_weights().
+        if hasattr(shell, "tie_weights"):
+            shell.tie_weights()
         namespace = CheckpointNamespace.of(shell)
     except Exception:
         return None
