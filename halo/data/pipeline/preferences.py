@@ -2,6 +2,7 @@
 
 import contextlib
 import hashlib
+import json
 import multiprocessing
 import os
 import queue
@@ -126,6 +127,11 @@ VLM_SMPO_FEATURES = Features(
 )
 _VLM_LENGTH_BATCH_SIZE = 512
 _VLM_REWARD_RENDERED_COLUMNS = frozenset({"chosen_text", "rejected_text"})
+_TEXT_REWARD_PROCESSED_COLUMNS = frozenset({"chosen_ids", "rejected_ids"})
+_TEXT_REWARD_LEGACY_COLUMNS = frozenset({"chosen_input_ids", "rejected_input_ids"})
+_TOKENIZATION_TEMPLATE_KWARGS = frozenset(
+    {"add_special_tokens", "truncation", "max_length", "padding", "tokenize", "return_tensors", "return_dict"}
+)
 _VLM_SMPO_PREPARED_COLUMNS = frozenset(VLM_SMPO_FEATURES.keys())
 _VLM_RAW_PAIR_COLUMNS = frozenset({"chosen", "rejected"})
 
@@ -156,7 +162,22 @@ class _PrefRenderState:
     num_workers: int
 
 
+@dataclass(frozen=True)
+class _TextRewardRenderState:
+    dataset: Dataset
+    tokenizer: PreTrainedTokenizerBase
+    conversational: bool
+    has_prompt: bool
+    has_tools: bool
+    has_ctk: bool
+    use_batched_template: bool
+    eos_token: str | None
+    total_rows: int
+    num_workers: int
+
+
 _pref_fork_render_state: _PrefRenderState | None = None
+_reward_fork_render_state: _TextRewardRenderState | None = None
 
 
 def is_empty_reply(message: Mapping[str, Any]) -> bool:
@@ -1408,6 +1429,586 @@ def _pretokenize_preference_split_coordinated(
             f"the {split_name} split's keep_start cut (a prompt filling max_length={drop_max})",
         )
     return result
+
+
+def _extract_reward_template_kwargs(
+    slice_dict: Mapping[str, list[Any]], idx: int, *, has_tools: bool, has_ctk: bool
+) -> dict[str, Any]:
+    raw_tools = slice_dict["tools"][idx] if has_tools else None
+    tools = json.loads(raw_tools) if isinstance(raw_tools, str) else raw_tools
+    raw_ctk = slice_dict["chat_template_kwargs"][idx] if has_ctk else None
+    ctk = raw_ctk if isinstance(raw_ctk, Mapping) else {}
+    return {"tools": tools, **ctk}
+
+
+def _render_text_reward_slice(state: _TextRewardRenderState, start: int, end: int) -> tuple[pa.Array, pa.Array]:
+    """Render rows ``[start, end)`` into ``(chosen_text, rejected_text)`` Arrow ``large_string`` arrays."""
+    n_rows = end - start
+    if n_rows <= 0:
+        empty = pa.array([], type=pa.large_string())
+        return empty, empty
+
+    needed = ["chosen", "rejected"]
+    if state.has_prompt:
+        needed.append("prompt")
+    if state.has_tools:
+        needed.append("tools")
+    if state.has_ctk:
+        needed.append("chat_template_kwargs")
+    slice_dict = state.dataset.select_columns(needed)[start:end]
+
+    chosen_texts: list[str] = []
+    rejected_texts: list[str] = []
+
+    if not state.conversational:
+        eos = state.eos_token or ""
+        prompts = slice_dict["prompt"] if state.has_prompt else None
+        chosens = slice_dict["chosen"]
+        rejecteds = slice_dict["rejected"]
+        for idx in range(n_rows):
+            c_txt = chosens[idx]
+            r_txt = rejecteds[idx]
+            if eos and not c_txt.endswith(eos):
+                c_txt = c_txt + eos
+            if eos and not r_txt.endswith(eos):
+                r_txt = r_txt + eos
+            if prompts is not None:
+                p_txt = prompts[idx]
+                c_txt = p_txt + c_txt
+                r_txt = p_txt + r_txt
+            chosen_texts.append(c_txt)
+            rejected_texts.append(r_txt)
+    elif state.use_batched_template:
+        prompts = slice_dict["prompt"] if state.has_prompt else None
+        chosens = slice_dict["chosen"]
+        rejecteds = slice_dict["rejected"]
+        for b0 in range(0, n_rows, _PREF_RENDER_BATCH_SIZE):
+            b1 = min(n_rows, b0 + _PREF_RENDER_BATCH_SIZE)
+            m = b1 - b0
+            all_convs: list[Any] = [None] * (2 * m)
+            for j, idx in enumerate(range(b0, b1)):
+                if prompts is not None:
+                    p_msgs = prompts[idx]
+                    all_convs[j] = p_msgs + chosens[idx]
+                    all_convs[m + j] = p_msgs + rejecteds[idx]
+                else:
+                    all_convs[j] = chosens[idx]
+                    all_convs[m + j] = rejecteds[idx]
+            rendered = state.tokenizer.apply_chat_template(all_convs, tokenize=False)
+            chosen_texts.extend(rendered[:m])
+            rejected_texts.extend(rendered[m:])
+    else:
+        prompts = slice_dict["prompt"] if state.has_prompt else None
+        chosens = slice_dict["chosen"]
+        rejecteds = slice_dict["rejected"]
+        for idx in range(n_rows):
+            kw = _extract_reward_template_kwargs(slice_dict, idx, has_tools=state.has_tools, has_ctk=state.has_ctk)
+            c_msgs = (prompts[idx] + chosens[idx]) if prompts is not None else chosens[idx]
+            r_msgs = (prompts[idx] + rejecteds[idx]) if prompts is not None else rejecteds[idx]
+            chosen_texts.append(state.tokenizer.apply_chat_template(c_msgs, tokenize=False, **kw))
+            rejected_texts.append(state.tokenizer.apply_chat_template(r_msgs, tokenize=False, **kw))
+
+    return pa.array(chosen_texts, type=pa.large_string()), pa.array(rejected_texts, type=pa.large_string())
+
+
+def _reward_fork_render_worker_main(worker_id: int, out_path: str, result_queue: Any) -> None:
+    try:
+        state = _reward_fork_render_state
+        assert state is not None
+        start = (state.total_rows * worker_id) // state.num_workers
+        end = (state.total_rows * (worker_id + 1)) // state.num_workers
+        c_arr, r_arr = _render_text_reward_slice(state, start, end)
+        tbl = pa.table({"c": c_arr, "r": r_arr})
+        with pa.OSFile(out_path, "wb") as sink, pa.ipc.new_file(sink, tbl.schema) as writer:
+            writer.write_table(tbl)
+        result_queue.put((worker_id, out_path, None, None))
+    except BaseException as exc:
+        err_exc = exc if isinstance(exc, (ValueError, TypeError)) else None
+        result_queue.put((worker_id, None, err_exc, traceback.format_exc()))
+
+
+def _render_text_reward_columns(
+    split_ds: Dataset,
+    tokenizer: PreTrainedTokenizerBase,
+    *,
+    conversational: bool,
+    has_prompt: bool,
+    has_tools: bool,
+    has_ctk: bool,
+    num_proc: int,
+) -> tuple[pa.ChunkedArray, pa.ChunkedArray]:
+    global _reward_fork_render_state
+    total_rows = len(split_ds)
+    use_batched = False
+    probe_convs: list[Any] | None = None
+    probe_renders: list[str] | None = None
+    if conversational and not has_tools and not has_ctk and total_rows > 0:
+        row0 = split_ds[0]
+        probe_c = (row0["prompt"] + row0["chosen"]) if has_prompt else row0["chosen"]
+        probe_r = (row0["prompt"] + row0["rejected"]) if has_prompt else row0["rejected"]
+        try:
+            out = tokenizer.apply_chat_template([probe_c, probe_r], tokenize=False)
+            if isinstance(out, list) and len(out) == 2 and all(isinstance(s, str) for s in out):
+                use_batched = True
+                probe_convs = [probe_c, probe_r]
+                probe_renders = out
+        except Exception:
+            use_batched = False
+
+    n_workers = min(num_proc, max(1, total_rows // _PREF_RENDER_BATCH_SIZE))
+    state = _TextRewardRenderState(
+        dataset=split_ds,
+        tokenizer=tokenizer,
+        conversational=conversational,
+        has_prompt=has_prompt,
+        has_tools=has_tools,
+        has_ctk=has_ctk,
+        use_batched_template=use_batched,
+        eos_token=getattr(tokenizer, "eos_token", None),
+        total_rows=total_rows,
+        num_workers=n_workers,
+    )
+
+    if not (conversational and _can_fork_pref_render(n_workers, total_rows, tokenizer)):
+        if conversational:
+            sub_workers = min(num_proc, max(1, total_rows // _PREF_SUBPROCESS_ROWS_PER_WORKER))
+            if (
+                sub_workers > 1
+                and total_rows >= _PREF_MIN_SUBPROCESS_ROWS
+                and use_batched
+                and probe_convs is not None
+                and probe_renders is not None
+            ):
+                spec = extract_jinja_render_spec(
+                    tokenizer,
+                    sample_conversations=probe_convs,
+                    expected_renders=probe_renders,
+                    static_kwargs={},
+                )
+                needed = ["prompt", "chosen", "rejected"] if has_prompt else ["chosen", "rejected"]
+                slim_table = extract_slim_arrow_table(split_ds.select_columns(needed)) if spec is not None else None
+                if spec is not None and slim_table is not None:
+                    template_str, special_tokens = spec
+                    worker_tables = run_jinja_render_subprocesses(
+                        slim_table,
+                        {
+                            "mode": "reward",
+                            "template_str": template_str,
+                            "special_tokens": special_tokens,
+                            "has_prompt": has_prompt,
+                        },
+                        num_workers=sub_workers,
+                        scratch_dir=get_scratch_cache_dir(),
+                    )
+                    c_chunks = [c for tbl in worker_tables for c in tbl.column("c").chunks]
+                    r_chunks = [c for tbl in worker_tables for c in tbl.column("r").chunks]
+                    return (
+                        pa.chunked_array(c_chunks, type=pa.large_string()),
+                        pa.chunked_array(r_chunks, type=pa.large_string()),
+                    )
+        c_arr, r_arr = _render_text_reward_slice(state, 0, total_rows)
+        return pa.chunked_array([c_arr]), pa.chunked_array([r_arr])
+
+    with tempfile.TemporaryDirectory(prefix="halo_reward_render_", dir=get_scratch_cache_dir()) as tmp_dir:
+        ctx = multiprocessing.get_context("fork")
+        result_queue = ctx.Queue()
+        processes: list[tuple[int, Any]] = []
+        _reward_fork_render_state = state
+        try:
+            for worker_id in range(n_workers):
+                out_path = os.path.join(tmp_dir, f"w{worker_id}.arrow")
+                proc = ctx.Process(target=_reward_fork_render_worker_main, args=(worker_id, out_path, result_queue))
+                proc.start()
+                processes.append((worker_id, proc))
+
+            paths: list[str | None] = [None] * n_workers
+            received = 0
+            while received < n_workers:
+                try:
+                    wid, path, err_exc, err_tb = result_queue.get(timeout=_PREF_WORKER_POLL_SECONDS)
+                except queue.Empty:
+                    dead = [wid for wid, proc in processes if paths[wid] is None and not proc.is_alive()]
+                    if dead:
+                        raise RuntimeError(
+                            f"Reward render worker(s) {dead} exited before reporting results."
+                        ) from None
+                    continue
+                if err_tb is not None:
+                    if err_exc is not None:
+                        raise err_exc
+                    raise RuntimeError(f"Reward render worker {wid} failed:\n{err_tb}")
+                paths[wid] = path
+                received += 1
+
+            for _wid, proc in processes:
+                proc.join()
+                if proc.exitcode != 0:
+                    raise RuntimeError(f"Reward render worker exited with code {proc.exitcode}.")
+        except BaseException:
+            for _wid, proc in processes:
+                if proc.is_alive():
+                    proc.terminate()
+            for _wid, proc in processes:
+                proc.join(timeout=5)
+            raise
+        finally:
+            _reward_fork_render_state = None
+            result_queue.cancel_join_thread()
+            result_queue.close()
+
+        c_chunks = []
+        r_chunks = []
+        for path in paths:
+            assert path is not None
+            try:
+                with pa.OSFile(path, "rb") as src, pa.ipc.open_file(src) as reader:
+                    tbl = reader.read_all()
+            finally:
+                with contextlib.suppress(OSError):
+                    os.unlink(path)
+            if tbl.num_rows > 0:
+                c_chunks.extend(tbl.column("c").chunks)
+                r_chunks.extend(tbl.column("r").chunks)
+
+        if not c_chunks:
+            empty = pa.chunked_array([], type=pa.large_string())
+            return empty, empty
+        return pa.chunked_array(c_chunks), pa.chunked_array(r_chunks)
+
+
+def _is_reward_message_list(value: Any) -> bool:
+    return (
+        isinstance(value, list)
+        and bool(value)
+        and isinstance(value[0], Mapping)
+        and "role" in value[0]
+        and "content" in value[0]
+    )
+
+
+def _has_tokenization_template_kwargs(dataset: Dataset) -> bool:
+    ctk_type = dataset.data.column("chat_template_kwargs").type
+    if pa.types.is_struct(ctk_type):
+        return any(field.name in _TOKENIZATION_TEMPLATE_KWARGS for field in ctk_type)
+    return not pa.types.is_null(ctk_type)
+
+
+def _probe_text_reward_mode(
+    dataset: Dataset, tokenizer: PreTrainedTokenizerBase
+) -> tuple[bool, bool, bool, bool, bool] | None:
+    """Validate text reward row schema and tokenization parity against TRL's ``_tokenize``.
+
+    Returns ``(conversational, prepend_bos, has_prompt, has_tools, has_ctk)`` if safe, else ``None``.
+    """
+    cols = set(dataset.column_names or ())
+    if not (cols >= _VLM_RAW_PAIR_COLUMNS):
+        return None
+    if cols >= _TEXT_REWARD_PROCESSED_COLUMNS or cols >= _TEXT_REWARD_LEGACY_COLUMNS:
+        return None
+    has_prompt = "prompt" in cols
+    has_tools = "tools" in cols
+    has_ctk = "chat_template_kwargs" in cols
+    if has_ctk and _has_tokenization_template_kwargs(dataset):
+        return None
+    if len(dataset) == 0:
+        return True, False, has_prompt, has_tools, has_ctk
+
+    row0 = dataset[0]
+    c0, r0 = row0["chosen"], row0["rejected"]
+    p0 = row0.get("prompt") if has_prompt else None
+    is_conv = (
+        _is_reward_message_list(c0)
+        and _is_reward_message_list(r0)
+        and (not has_prompt or (isinstance(p0, list) and (not p0 or _is_reward_message_list(p0))))
+    )
+    is_plain = isinstance(c0, str) and isinstance(r0, str) and (not has_prompt or isinstance(p0, str))
+    if not (is_conv or is_plain):
+        return None
+    if is_plain and getattr(tokenizer, "eos_token", None) is None:
+        return None
+
+    try:
+        if is_conv:
+            kw0 = _extract_reward_template_kwargs(
+                {k: [row0[k]] for k in row0}, 0, has_tools=has_tools, has_ctk=has_ctk
+            )
+            full_c0 = (p0 + c0) if has_prompt else c0
+            full_r0 = (p0 + r0) if has_prompt else r0
+            ref_c = tokenizer.apply_chat_template(full_c0, tokenize=True, return_dict=True, **kw0)["input_ids"]
+            ref_r = tokenizer.apply_chat_template(full_r0, tokenize=True, return_dict=True, **kw0)["input_ids"]
+            str_c = tokenizer.apply_chat_template(full_c0, tokenize=False, **kw0)
+            str_r = tokenizer.apply_chat_template(full_r0, tokenize=False, **kw0)
+            got_c = tokenizer(str_c, add_special_tokens=False)["input_ids"]
+            got_r = tokenizer(str_r, add_special_tokens=False)["input_ids"]
+            if got_c != ref_c or got_r != ref_r:
+                return None
+            return True, False, has_prompt, has_tools, has_ctk
+
+        eos = tokenizer.eos_token
+        full_c0 = c0 if c0.endswith(eos) else (c0 + eos)
+        full_r0 = r0 if r0.endswith(eos) else (r0 + eos)
+        if has_prompt:
+            full_c0 = p0 + full_c0
+            full_r0 = p0 + full_r0
+        # Probe both row 0 and synthetic plain/BOS-prefixed strings so BOS-deduplicating tokenizers fall back.
+        bos_tok = getattr(tokenizer, "bos_token", None)
+        bos_id = tokenizer.bos_token_id
+        probes = [full_c0, full_r0, f"hello{eos}"]
+        if isinstance(bos_tok, str) and bos_tok:
+            probes.append(f"{bos_tok}hello{eos}")
+        refs = [tokenizer(text=txt)["input_ids"] for txt in probes]
+        raws = [tokenizer(txt, add_special_tokens=False)["input_ids"] for txt in probes]
+        if all(raw == ref for raw, ref in zip(raws, refs, strict=True)):
+            return False, False, has_prompt, False, False
+        if bos_id is not None and all([int(bos_id), *raw] == ref for raw, ref in zip(raws, refs, strict=True)):
+            return False, True, has_prompt, False, False
+        return None
+    except Exception:
+        return None
+
+
+def _pretokenize_text_reward_to_table(
+    split_ds: Dataset,
+    tokenizer: PreTrainedTokenizerBase,
+    *,
+    conversational: bool,
+    prepend_bos: bool,
+    has_prompt: bool,
+    has_tools: bool,
+    has_ctk: bool,
+    max_length: int | None,
+    num_proc: int,
+) -> tuple[pa.Table, Features]:
+    has_margin = MARGIN_COLUMN in (split_ds.column_names or ())
+    out_features_dict: dict[str, Any] = {
+        "chosen_ids": Sequence(Value("int32")),
+        "rejected_ids": Sequence(Value("int32")),
+    }
+    if has_margin:
+        out_features_dict[MARGIN_COLUMN] = (
+            split_ds.features[MARGIN_COLUMN]
+            if split_ds.features is not None and MARGIN_COLUMN in split_ds.features
+            else Features.from_arrow_schema(split_ds.data.schema)[MARGIN_COLUMN]
+        )
+    out_features = Features(out_features_dict)
+
+    total_rows = len(split_ds)
+    if total_rows == 0:
+        empty = pa.array([], type=_PREF_IDS_TYPE)
+        arrays: list[pa.Array | pa.ChunkedArray] = [empty, empty]
+        names = ["chosen_ids", "rejected_ids"]
+        if has_margin:
+            arrays.append(pa.array([], type=split_ds.data.column(MARGIN_COLUMN).type))
+            names.append(MARGIN_COLUMN)
+        return pa.Table.from_arrays(arrays, names=names), out_features
+
+    c_str_col, r_str_col = _render_text_reward_columns(
+        split_ds,
+        tokenizer,
+        conversational=conversational,
+        has_prompt=has_prompt,
+        has_tools=has_tools,
+        has_ctk=has_ctk,
+        num_proc=num_proc,
+    )
+
+    backend = find_fast_backend_tokenizer(tokenizer)
+    native_encoder = build_native_bpe_encoder(
+        backend, tokenizer_file=find_tokenizer_json_path(tokenizer), num_threads=num_proc
+    )
+    bos_arr = np.array([int(tokenizer.bos_token_id)], dtype=np.int32) if prepend_bos else None
+    length_cap = max_length if (max_length is not None and max_length >= 0) else None
+
+    c_chunks_out: list[pa.ListArray] = []
+    r_chunks_out: list[pa.ListArray] = []
+    kept_indices: list[int] = []
+
+    try:
+        for start in range(0, total_rows, _PREF_TOKENIZE_SLICE_ROWS):
+            length = min(_PREF_TOKENIZE_SLICE_ROWS, total_rows - start)
+            c_slice = c_str_col.slice(start, length)
+            r_slice = r_str_col.slice(start, length)
+            combined = pa.chunked_array([*c_slice.chunks, *r_slice.chunks])
+            enc_ids, enc_offs = _encode_strings_no_specials(
+                combined, tokenizer, backend, native_encoder, num_proc=num_proc
+            )
+
+            c_out_list: list[np.ndarray] = []
+            r_out_list: list[np.ndarray] = []
+            for j in range(length):
+                c_arr = enc_ids[enc_offs[j] : enc_offs[j + 1]]
+                r_arr = enc_ids[enc_offs[length + j] : enc_offs[length + j + 1]]
+                if bos_arr is not None:
+                    c_arr = np.concatenate((bos_arr, c_arr))
+                    r_arr = np.concatenate((bos_arr, r_arr))
+                if length_cap is not None and (len(c_arr) > length_cap or len(r_arr) > length_cap):
+                    continue
+                c_out_list.append(c_arr)
+                r_out_list.append(r_arr)
+                if length_cap is not None:
+                    kept_indices.append(start + j)
+
+            if c_out_list:
+                c_chunks_out.append(_pack_id_chunks(c_out_list))
+                r_chunks_out.append(_pack_id_chunks(r_out_list))
+    finally:
+        if native_encoder is not None:
+            native_encoder.close()
+
+    if c_chunks_out:
+        c_col = pa.chunked_array(c_chunks_out)
+        r_col = pa.chunked_array(r_chunks_out)
+    else:
+        empty = pa.chunked_array([], type=_PREF_IDS_TYPE)
+        c_col, r_col = empty, empty
+
+    out_arrays: list[pa.Array | pa.ChunkedArray] = [c_col, r_col]
+    out_names = ["chosen_ids", "rejected_ids"]
+    if has_margin:
+        src_idx_np = (
+            split_ds._indices.column(0).combine_chunks().to_numpy(zero_copy_only=False)
+            if split_ds._indices is not None
+            else None
+        )
+        if length_cap is not None and len(kept_indices) < total_rows:
+            kept_np = np.asarray(kept_indices, dtype=np.int64)
+            take_idx = pa.array(src_idx_np[kept_np] if src_idx_np is not None else kept_np)
+        elif src_idx_np is not None:
+            take_idx = pa.array(src_idx_np)
+        else:
+            take_idx = None
+        margin_col = split_ds.data.column(MARGIN_COLUMN)
+        out_arrays.append(margin_col.take(take_idx) if take_idx is not None else margin_col)
+        out_names.append(MARGIN_COLUMN)
+
+    return pa.Table.from_arrays(out_arrays, names=out_names), out_features
+
+
+def _pretokenize_text_reward_cached(
+    split_ds: Dataset,
+    split_name: str,
+    tokenizer: PreTrainedTokenizerBase,
+    *,
+    conversational: bool,
+    prepend_bos: bool,
+    has_prompt: bool,
+    has_tools: bool,
+    has_ctk: bool,
+    max_length: int | None,
+    num_proc: int,
+    cache_file_path: str | None,
+    cache_key_name: str,
+    load_from_cache_file: bool,
+) -> Dataset:
+    caching = datasets.is_caching_enabled()
+    if caching and load_from_cache_file and cache_file_path and os.path.isfile(cache_file_path):
+        return Dataset.from_file(cache_file_path, split=split_ds.split)
+
+    table, out_features = _pretokenize_text_reward_to_table(
+        split_ds,
+        tokenizer,
+        conversational=conversational,
+        prepend_bos=prepend_bos,
+        has_prompt=has_prompt,
+        has_tools=has_tools,
+        has_ctk=has_ctk,
+        max_length=max_length,
+        num_proc=num_proc,
+    )
+    if caching and cache_file_path:
+        tmp_path = f"{cache_file_path}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
+        try:
+            with ArrowWriter(path=tmp_path, features=out_features) as writer:
+                writer.write_table(table)
+                writer.finalize()
+            os.replace(tmp_path, cache_file_path)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp_path)
+            raise
+        return Dataset.from_file(cache_file_path, split=split_ds.split)
+    fingerprint = hashlib.md5(f"{cache_key_name}:{split_name}".encode()).hexdigest()
+    return Dataset(
+        InMemoryTable(table),
+        info=DatasetInfo(features=out_features),
+        split=split_ds.split,
+        fingerprint=fingerprint,
+    )
+
+
+def prepare_text_reward_dataset(
+    dataset: Dataset,
+    tokenizer: PreTrainedTokenizerBase,
+    *,
+    max_length: int | None = None,
+    num_proc: int | None = DATASET_NUM_PROC,
+    split_name: str = "train",
+) -> Dataset:
+    """COLLECTIVE: Pre-tokenize a text reward split into ``chosen_ids``/``rejected_ids`` (+ optional ``margin``)
+    via COW-fork Jinja rendering and C99 BPE so TRL's ``RewardTrainer._prepare_dataset`` skips per-row maps."""
+    local_probe = (
+        _probe_text_reward_mode(dataset, tokenizer)
+        if (
+            isinstance(dataset, Dataset)
+            and dataset._format_type is None
+            and isinstance(tokenizer, PreTrainedTokenizerBase)
+        )
+        else None
+    )
+    if not rank_consensus(local_probe is not None).all_ok:
+        return dataset
+    if not rank_consensus(len(dataset) > 0).any_ok:
+        return dataset
+    assert local_probe is not None
+    conversational, prepend_bos, has_prompt, has_tools, has_ctk = local_probe
+
+    desc = f"Rendering and tokenizing {split_name} text reward dataset"
+    cache_key_extras = {
+        "conversational": conversational,
+        "prepend_bos": prepend_bos,
+        "has_prompt": has_prompt,
+        "has_tools": has_tools,
+        "has_ctk": has_ctk,
+        "max_length": max_length,
+        "bos_token_id": getattr(tokenizer, "bos_token_id", None),
+        "eos_token": getattr(tokenizer, "eos_token", None),
+    }
+    cache_file_name = map_cache_file_name(
+        "fast_text_reward",
+        _pretokenize_text_reward_cached,
+        dataset,
+        desc,
+        {"fn_kwargs": {"tokenizer": tokenizer}},
+        cache_key_extras=cache_key_extras,
+    )
+
+    def run_fast(**operation_kwargs) -> Dataset:
+        cache_path = operation_kwargs.get("cache_file_name")
+        workers = operation_kwargs.get("num_proc") or 1
+        load_cache = bool(operation_kwargs.get("load_from_cache_file", True))
+        return _pretokenize_text_reward_cached(
+            dataset,
+            split_name,
+            tokenizer,
+            conversational=conversational,
+            prepend_bos=prepend_bos,
+            has_prompt=has_prompt,
+            has_tools=has_tools,
+            has_ctk=has_ctk,
+            max_length=max_length,
+            num_proc=workers,
+            cache_file_path=cache_path,
+            cache_key_name=cache_file_name,
+            load_from_cache_file=load_cache,
+        )
+
+    return coordinated_dataset_operation(
+        run_fast,
+        dataset=dataset,
+        operation_name=desc,
+        num_proc=num_proc,
+        cache_file_name=cache_file_name,
+    )
 
 
 def prepare_preference_datasets(

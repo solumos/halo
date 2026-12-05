@@ -23,8 +23,10 @@ from halo.models.introspection.modality import config_declares_multimodality, is
 from halo.models.upstream.seq_cls_heads import multimodal_sequence_classification_model_types
 from halo.trainers.distributed_trainer import DistributedTrainerMixin
 from halo.trainers.reward.bradley_terry import DistributedRewardTrainer
+from tests.common.models import QWEN3_0_6B
 from tests.common.repo import load_script_module
 from tests.common.tiny_models import config_only_module
+from tests.common.tokenizers import load_cached_tokenizer
 from tests.cpu.data.test_vlm_preference_collator import IMAGE_TOKEN, StubProcessor, StubTokenizer, make_row
 
 # A model id the name heuristic reads as multimodal, so the checkpoint verdict holds offline.
@@ -68,7 +70,9 @@ def _image_dataset(column: str = "images") -> DatasetDict:
     return DatasetDict({"train": split, "test": split})
 
 
-def _run_rewards(tmp_path, dataset: DatasetDict, yaml_body: str = "", processor=None, model_type: str = "gemma3"):
+def _run_rewards(
+    tmp_path, dataset: DatasetDict, yaml_body: str = "", processor=None, model_type: str = "gemma3", tokenizer=None
+):
     """Run ``rewards.py:main()`` to trainer construction.
     The processor loader is a mock, so a test can assert the text branch never builds a processor."""
     module = load_script_module("scripts/training/reward/reward_model.py", "halo_test_rewards_dispatch")
@@ -81,7 +85,7 @@ def _run_rewards(tmp_path, dataset: DatasetDict, yaml_body: str = "", processor=
         f"bf16: false\nuse_cpu: true\nmax_length: 512\n{yaml_body}"
     )
 
-    tokenizer = StubTextTokenizer()
+    tokenizer = tokenizer if tokenizer is not None else StubTextTokenizer()
     processor = processor if processor is not None else StubProcessor(StubTokenizer())
     model = nn.Module()
     model.config = CONFIG_MAPPING[model_type]()
@@ -196,6 +200,22 @@ def test_a_text_checkpoint_on_text_pairs_stays_a_text_run(tmp_path):
     captured, tokenizer, _processor, processor_loader = _run_rewards(tmp_path, _dataset(), model_type="qwen3")
     assert captured["processing_class"] is tokenizer
     processor_loader.assert_not_called()
+
+
+def test_text_reward_script_pretokenizes_with_real_tokenizer_and_respects_eos_override(tmp_path):
+    tok = load_cached_tokenizer(QWEN3_0_6B)
+    captured, *_ = _run_rewards(tmp_path, _dataset(), model_type="qwen3", tokenizer=tok)
+    for key in ("train_dataset", "eval_dataset"):
+        assert set(captured[key].column_names) == {"chosen_ids", "rejected_ids"}
+        expected_c = tok.apply_chat_template(_PROMPT + _CHOSEN, tokenize=True, return_dict=True)["input_ids"]
+        assert captured[key][0]["chosen_ids"] == expected_c
+
+    # Overriding eos_token lets TRL apply its own override before tokenizing.
+    captured_override, *_ = _run_rewards(
+        tmp_path, _dataset(), yaml_body=f"eos_token: {tok.eos_token!r}\n", model_type="qwen3", tokenizer=tok
+    )
+    assert "chosen" in captured_override["train_dataset"].column_names
+    assert "chosen_ids" not in captured_override["train_dataset"].column_names
 
 
 @pytest.mark.parametrize("column", ["prompt", "chosen", "rejected"])
