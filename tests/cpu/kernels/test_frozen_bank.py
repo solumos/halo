@@ -562,6 +562,7 @@ def test_persistent_budget_gates_sub_bank_and_admits_late_suffix(monkeypatch):
         monkeypatch.setattr(torch.cuda, "memory_allocated", lambda _d: 140 * gib)
         monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _d: (1 * gib, 141 * gib))
         monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+        monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
         assert frozen_bank.evict_persistent_for_headroom(dev, 2 * gib)
         assert frozen_bank._persistent_cache_bytes.get(0, 0) == 0
     finally:

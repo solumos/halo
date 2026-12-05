@@ -518,10 +518,10 @@ def _evict_persistent_locked(dev: int, live_free: int, target_free: int, cuda_fr
 def evict_persistent_for_headroom(device: torch.device, required_bytes: int) -> bool:
     """Proactively evict lowest-priority persistently cached frozen banks if free VRAM on ``device`` is below
     ``required_bytes`` (used before large transient allocations such as FLCE logits)."""
-    if device.type != "cuda" or required_bytes <= 0 or torch.cuda.is_current_stream_capturing():
+    if device.type != "cuda" or required_bytes <= 0:
         return False
     dev = _device_key(device)
-    if _persistent_cache_bytes.get(dev, 0) == 0:
+    if _persistent_cache_bytes.get(dev, 0) == 0 or torch.cuda.is_current_stream_capturing():
         return False
     need_empty_cache = False
     evicted = False
