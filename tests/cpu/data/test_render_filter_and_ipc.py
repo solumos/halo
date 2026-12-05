@@ -15,6 +15,7 @@ from datasets import (
     DatasetDict,
     Features,
     Image,
+    Json,
     Sequence,
     Value,
     concatenate_datasets,
@@ -180,9 +181,38 @@ def test_extract_fast_ipc_table_handles_concatenation_and_selected_datasets() ->
         assert vlm_reloaded["pixel_values"] == vlm_ds["pixel_values"]
         assert vlm_reloaded["image_grid_thw"] == vlm_ds["image_grid_thw"]
 
-        # HF Image() feature must be rejected so save_dataset_fast falls back to HF save_to_disk.
+        # Conversational list<struct> and all-null columns round-trip through parallel Arrow IPC.
+        chat_ds = Dataset.from_dict(
+            {
+                "messages": [
+                    [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "hello"}],
+                    [{"role": "user", "content": "bye"}],
+                ],
+                "null_col": [None, None],
+            },
+            features=Features(
+                {
+                    "messages": [{"role": Value("string"), "content": Value("string")}],
+                    "null_col": Value("null"),
+                }
+            ),
+        )
+        assert extract_fast_ipc_table(chat_ds) is not None
+        chat_dir = os.path.join(tmp_dir, "chat_saved")
+        save_dataset_fast(chat_ds, chat_dir, num_workers=2)
+        chat_reloaded = load_from_disk(chat_dir)
+        assert chat_reloaded["messages"] == chat_ds["messages"]
+        assert chat_reloaded["null_col"] == [None, None]
+
+        # HF Image() (top-level or nested inside a struct) and Json() must be rejected.
         img_ds = Dataset.from_dict({"img": [None]}, features=Features({"img": Image()}))
         assert extract_fast_ipc_table(img_ds) is None
+        nested_img_ds = Dataset.from_dict(
+            {"items": [[{"img": None}]]}, features=Features({"items": [{"img": Image()}]})
+        )
+        assert extract_fast_ipc_table(nested_img_ds) is None
+        json_ds = Dataset.from_dict({"payload": ['{"a": 1}']}, features=Features({"payload": Json()}))
+        assert extract_fast_ipc_table(json_ds) is None
 
 
 def test_coordinated_map_and_filter_vectorizes_rejection_filter_bit_for_bit(tmp_path, monkeypatch) -> None:

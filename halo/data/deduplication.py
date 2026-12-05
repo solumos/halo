@@ -95,8 +95,8 @@ def _deduplicate_block(embeddings: np.ndarray, similarity_threshold: float) -> n
         lims, _, indices = index.range_search(embeddings[queries], similarity_threshold)
         for position, row in enumerate(queries):
             if keep[row]:
-                neighbors = indices[lims[position] : lims[position + 1]]
-                keep[neighbors[neighbors != row]] = False
+                keep[indices[lims[position] : lims[position + 1]]] = False
+                keep[row] = True
 
     return np.flatnonzero(keep)
 
@@ -174,7 +174,9 @@ def load_dedup_input(
 
     if sample_size is not None and len(dataset) > sample_size:
         logger.info(f"Sampling {sample_size} examples from {len(dataset)} total")
-        dataset = dataset.shuffle(seed=DEDUP_SHUFFLE_SEED).select(range(sample_size))
+        dataset = dataset.shuffle(seed=DEDUP_SHUFFLE_SEED, keep_in_memory=True).select(
+            range(sample_size), keep_in_memory=True
+        )
 
     logger.info(f"Loaded dataset with {len(dataset)} examples")
     logger.info(f"Dataset columns: {dataset.column_names}")
@@ -289,7 +291,7 @@ def save_deduplicated_dataset(
 ) -> None:
     logger.info(f"Saving deduplicated dataset to: {output_path}")
 
-    deduplicated_dataset = dataset.select(unique_indices.tolist())
+    deduplicated_dataset = dataset.select(np.asarray(unique_indices, dtype=np.int64), keep_in_memory=True)
 
     if keep_fields is not None:
         columns_to_keep = set(keep_fields)

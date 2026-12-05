@@ -26,28 +26,38 @@ def _is_simple_scalar_arrow_type(dt: pa.DataType) -> bool:
         or pa.types.is_large_string(dt)
         or pa.types.is_binary(dt)
         or pa.types.is_large_binary(dt)
+        or pa.types.is_null(dt)
     )
 
 
-def _is_simple_arrow_type(dt: pa.DataType, *, max_list_depth: int = 2) -> bool:
+def _is_simple_arrow_type(dt: pa.DataType, *, max_depth: int = 4) -> bool:
     if _is_simple_scalar_arrow_type(dt):
         return True
-    if max_list_depth > 0 and (pa.types.is_list(dt) or pa.types.is_large_list(dt)):
-        return _is_simple_arrow_type(dt.value_type, max_list_depth=max_list_depth - 1)
+    if max_depth > 0:
+        if pa.types.is_list(dt) or pa.types.is_large_list(dt):
+            return _is_simple_arrow_type(dt.value_type, max_depth=max_depth - 1)
+        if pa.types.is_struct(dt):
+            return len(dt) > 0 and all(_is_simple_arrow_type(field.type, max_depth=max_depth - 1) for field in dt)
     return False
 
 
-def _is_simple_feature_dict(feat: Any) -> bool:
+def _is_simple_feature_dict(feat: Any, *, max_depth: int = 4) -> bool:
     if isinstance(feat, list):
-        return len(feat) == 1 and _is_simple_feature_dict(feat[0])
+        return max_depth > 0 and len(feat) == 1 and _is_simple_feature_dict(feat[0], max_depth=max_depth - 1)
     if not isinstance(feat, dict):
         return False
-    ftype = feat.get("_type")
-    if ftype == "Value":
-        return True
-    if ftype in ("Sequence", "List", "LargeList"):
-        return _is_simple_feature_dict(feat.get("feature"))
-    return False
+    if "_type" in feat:
+        ftype = feat["_type"]
+        if ftype == "Value":
+            return True
+        if ftype in ("Sequence", "List", "LargeList"):
+            return max_depth > 0 and _is_simple_feature_dict(feat.get("feature"), max_depth=max_depth - 1)
+        return False
+    return (
+        max_depth > 0
+        and bool(feat)
+        and all(_is_simple_feature_dict(child, max_depth=max_depth - 1) for child in feat.values())
+    )
 
 
 def extract_fast_ipc_table(dataset: Dataset) -> pa.Table | None:

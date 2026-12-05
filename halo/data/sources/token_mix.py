@@ -6,6 +6,7 @@ The mix and its held-out folders are built on every rank at once, the ranks agre
 import hashlib
 import logging
 import math
+from collections import OrderedDict
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import TypeVar
@@ -26,6 +27,8 @@ PATTERN_PERIOD = 4096
 ORDER_VERSION = 1
 _UINT64 = (1 << 64) - 1
 _FEISTEL_ROUNDS = 4
+# Bounded LRU cap for cached per-(source, pass) Feistel round-key plans so state stays O(1) in token count.
+_MAX_CACHED_PLANS = 1024
 
 _Built = TypeVar("_Built")
 
@@ -49,15 +52,14 @@ def _mix64(value: int) -> int:
     return value ^ (value >> 31)
 
 
-def keyed_permutation(index: int, size: int, key: int) -> int:
-    """Entry ``index`` of the permutation of ``range(size)`` that ``key`` picks, with no table: a 4-round Feistel
-    network on the smallest even bit width holding ``size``, applied again to a value of ``size`` or more until one
-    falls below (cycle walking; Black and Rogaway, "Ciphers with arbitrary finite domains", 2002)."""
-    if not 0 <= index < size:
-        raise IndexError(f"index {index} is outside a permutation of {size}")
+def _feistel_plan(size: int, key: int) -> tuple[int, int, tuple[int, ...]]:
     half = max(1, ((size - 1).bit_length() + 1) // 2)
     mask = (1 << half) - 1
-    round_keys = [_mix64((key + offset) & _UINT64) for offset in range(_FEISTEL_ROUNDS)]
+    round_keys = tuple(_mix64((key + offset) & _UINT64) for offset in range(_FEISTEL_ROUNDS))
+    return half, mask, round_keys
+
+
+def _apply_feistel(index: int, size: int, half: int, mask: int, round_keys: tuple[int, ...]) -> int:
     value = index
     while True:
         left, right = value >> half, value & mask
@@ -66,6 +68,16 @@ def keyed_permutation(index: int, size: int, key: int) -> int:
         value = (left << half) | right
         if value < size:
             return value
+
+
+def keyed_permutation(index: int, size: int, key: int) -> int:
+    """Entry ``index`` of the permutation of ``range(size)`` that ``key`` picks, with no table: a 4-round Feistel
+    network on the smallest even bit width holding ``size``, applied again to a value of ``size`` or more until one
+    falls below (cycle walking; Black and Rogaway, "Ciphers with arbitrary finite domains", 2002)."""
+    if not 0 <= index < size:
+        raise IndexError(f"index {index} is outside a permutation of {size}")
+    half, mask, round_keys = _feistel_plan(size, key)
+    return _apply_feistel(index, size, half, mask, round_keys)
 
 
 def _pass_key(seed: int, name: str, pass_index: int) -> int:
@@ -144,6 +156,7 @@ class TokenMix(Dataset):
                 f"Raise their weights, or drop them."
             )
         self._slot_source, self._slot_rank = _pattern(self.quotas)
+        self._feistel_plans: OrderedDict[tuple[int, int], tuple[int, int, tuple[int, ...]]] = OrderedDict()
         if is_global_main_process():
             for source, shards, quota in zip(self.sources, self.shards, self.quotas, strict=True):
                 draws = self.num_samples * quota / PATTERN_PERIOD
@@ -161,6 +174,10 @@ class TokenMix(Dataset):
         source, window = self.locate(index)
         return self.shards[source][window]
 
+    def __getstate__(self) -> dict:
+        """Pickled for spawned loader workers without the transient Feistel plan cache."""
+        return {**self.__dict__, "_feistel_plans": OrderedDict()}
+
     def locate(self, index: int) -> tuple[int, int]:
         """``(source, window)``: the source's position in ``sources`` and the window of it that sample ``index``
         reads."""
@@ -170,9 +187,17 @@ class TokenMix(Dataset):
         source = self._slot_source[slot]
         windows = self.shards[source].num_windows
         pass_index, position = divmod(cycle * self.quotas[source] + self._slot_rank[slot], windows)
-        return source, keyed_permutation(
-            position, windows, _pass_key(self.seed, self.sources[source].name, pass_index)
-        )
+        cache_key = (source, pass_index)
+        plan = self._feistel_plans.get(cache_key)
+        if plan is None:
+            plan = _feistel_plan(windows, _pass_key(self.seed, self.sources[source].name, pass_index))
+            self._feistel_plans[cache_key] = plan
+            if len(self._feistel_plans) > _MAX_CACHED_PLANS:
+                self._feistel_plans.popitem(last=False)
+        else:
+            self._feistel_plans.move_to_end(cache_key)
+        half, mask, round_keys = plan
+        return source, _apply_feistel(position, windows, half, mask, round_keys)
 
     def fingerprint(self) -> dict:
         """What decides the rows each step reads, as JSON: the order version, ``max_length``, seed and rows per step (a
