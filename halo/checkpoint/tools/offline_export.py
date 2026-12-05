@@ -50,6 +50,7 @@ from halo.checkpoint.weights_source import config_schema_source
 from halo.checkpoint.writing import sweep_after_full_save
 from halo.hardware import available_host_ram_bytes, free_disk_bytes, nearest_existing_path
 from halo.model_loading.checkpoint_coverage import from_pretrained_verified
+from halo.model_loading.checkpoint_keys import build_key_plan
 from halo.model_loading.finalization import drop_dequantized_quantization_config
 from halo.model_loading.lazy_safetensors.meta_shell import instantiate_on_meta
 from halo.model_loading.model_preparation import (
@@ -330,7 +331,8 @@ def build_streaming_checkpoint_plan(
     except Exception:
         return None
 
-    if namespace.conversions or namespace.export_conversions:
+    # Bail out when export requires weight renamings or bank unfusing (e.g. fused MoE layouts).
+    if namespace.export_conversions:
         return None
 
     # keep_vars=True preserves object identity across tied parameters (e.g. embed_tokens & lm_head).
@@ -361,6 +363,9 @@ def build_streaming_checkpoint_plan(
         return None
 
     if not stored_dtypes:
+        return None
+    plan = build_key_plan(stored_dtypes, live_state, namespace.conversions, namespace.base_model_prefix)
+    if plan.live_groups() or any(target != src for target, src in plan.live_renames().items()):
         return None
     present_tensor_ids = {id(live_state[key]) for key in stored_dtypes}
     # Bail out when two stored keys alias one tied parameter so from_pretrained + save_pretrained deduplicates them.
