@@ -23,6 +23,7 @@ from halo.checkpoint.reading import (
     detect_model_types,
     iter_checkpoint_shard_entries,
     iter_checkpoint_shards,
+    iter_checkpoint_tensors,
     read_checkpoint_config,
 )
 from halo.checkpoint.tools.compressed_tensors_layout import (
@@ -467,7 +468,12 @@ def _merged_global_scales(plan: _ExportPlan) -> dict[str, torch.Tensor]:
         shape = tuple(reader.get_slice(name).get_shape())
         if not _plan_selects_ndim(name, len(shape), plan) or len(shape) != 2 or shape[DENSE_CONTRACTION_AXIS] % block:
             continue
-        amaxes.setdefault(key, {})[name] = _on_export_device(reader.get_tensor(name)).abs().amax()
+        t = _on_export_device(reader.get_tensor(name))
+        if t.numel() == 0:
+            amaxes.setdefault(key, {})[name] = t.abs().amax()
+        else:
+            lo, hi = torch.aminmax(t)
+            amaxes.setdefault(key, {})[name] = torch.maximum(hi.abs(), lo.abs())
     shared: dict[str, torch.Tensor] = {}
     layer_amax: dict[str, float] = {}
     stepped_down: set[str] = set()
@@ -480,17 +486,16 @@ def _merged_global_scales(plan: _ExportPlan) -> dict[str, torch.Tensor]:
             if not torch.equal(own, top):
                 stepped_down.add(name)
     rounded, worst_change, worst_relative, worst_name = 0, 0.0, 0.0, None
-    for _shard, reader, name in iter_checkpoint_shard_entries(plan.input_dir):
-        if name not in stepped_down:
-            continue
-        own = _quantize(reader.get_tensor(name), plan.fmt, DENSE_CONTRACTION_AXIS)
-        served, n_rounded = _share_global_scale(own, shared[name])
-        if not n_rounded:
-            continue
-        rounded += 1
-        change = (dequantize(served).float() - dequantize(own).float()).abs().max().item()
-        if change / layer_amax[name] >= worst_relative:
-            worst_change, worst_relative, worst_name = change, change / layer_amax[name], name
+    if stepped_down:
+        for name, tensor in iter_checkpoint_tensors(plan.input_dir, predicate=stepped_down.__contains__):
+            own = _quantize(tensor, plan.fmt, DENSE_CONTRACTION_AXIS)
+            served, n_rounded = _share_global_scale(own, shared[name])
+            if not n_rounded:
+                continue
+            rounded += 1
+            change = (dequantize(served).float() - dequantize(own).float()).abs().max().item()
+            if change / layer_amax[name] >= worst_relative:
+                worst_change, worst_relative, worst_name = change, change / layer_amax[name], name
     logger.info(
         f"{len(stepped_down)} nvfp4 partitions written under their merged layer's larger global scale; {rounded} of "
         f"them round some e4m3 block scales"

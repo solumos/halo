@@ -14,7 +14,12 @@ from safetensors.torch import load_file
 from halo.checkpoint.atomic import create_staged_file, link_or_copy_file, publish_staged_file, save_safetensors_file
 from halo.checkpoint.format import SAFETENSORS_INDEX_FILE, SAFETENSORS_METADATA
 from halo.checkpoint.model_card import tag_exported_model_card
-from halo.checkpoint.reading import checkpoint_shard_files, detect_model_types, reject_partial_checkpoint
+from halo.checkpoint.reading import (
+    checkpoint_shard_files,
+    detect_model_types,
+    reject_partial_checkpoint,
+    resolve_checkpoint_weights,
+)
 from halo.checkpoint.tools.offline_export import (
     copy_checkpoint_aux_files,
     is_non_artifact_entry,
@@ -45,8 +50,22 @@ def _assert_sinks_at_min(tensors: dict[str, torch.Tensor], sink_keys: list[str],
         )
 
 
-def _sink_keys_by_shard(shards: list[str]) -> dict[str, list[str]]:
-    """``{shard path: its sink keys}`` for every shard holding one, read from the headers alone."""
+def _sink_keys_by_shard(shards: list[str], source: Path | None = None) -> dict[str, list[str]]:
+    """``{shard path: its sink keys}`` for every shard holding one, read from the index or shard headers alone."""
+    if source is not None:
+        layout = resolve_checkpoint_weights(str(source))
+        weight_map = layout.index.get("weight_map") if isinstance(layout.index, dict) else None
+        if isinstance(weight_map, dict) and layout.shard_files:
+            allowed = set(layout.shard_files)
+            by_shard: dict[str, list[str]] = {}
+            for key, shard_name in weight_map.items():
+                if shard_name in allowed and is_sink_key(key):
+                    by_shard.setdefault(shard_name, []).append(key)
+            return {
+                layout.path(shard_name): sorted(by_shard[shard_name])
+                for shard_name in layout.shard_files
+                if shard_name in by_shard
+            }
     found = {}
     for shard in shards:
         with safe_open(shard, framework="pt") as reader:
@@ -176,7 +195,7 @@ def reset_sinks(
     reject_partial_checkpoint(str(source))
     output_path = Path(output_dir) if output_dir != checkpoint_dir else source
     shards = checkpoint_shard_files(str(source))
-    sink_keys = _sink_keys_by_shard(shards)
+    sink_keys = _sink_keys_by_shard(shards, source)
     count = sum(len(keys) for keys in sink_keys.values())
     logger.info(f"Found {count} sink parameters in {len(sink_keys)} of {len(shards)} shard(s)")
 

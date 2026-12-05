@@ -223,7 +223,7 @@ class _ImageProcessorProxy:
         return getattr(self._target, name)
 
 
-def _processor_lock(processor: Any) -> threading.Lock | None:
+def _processor_lock(processor: Any) -> Any:
     try:
         with _image_processor_locks_guard:
             lock = _image_processor_locks.get(processor)
