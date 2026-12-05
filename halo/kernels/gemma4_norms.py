@@ -13,9 +13,9 @@ from halo.kernels.triton_launch import launch_triton_kernel
 
 _MAX_NORM_BLOCK_H = 8192
 _NORM_WARPS = 8
-# Below 16k tokens, ATen's 3x F.rms_norm launches faster than our Python autograd + Triton partial-reduce overhead;
-# at >=16k tokens (16k, 32k, Bmax), sharing one rstd + one 3-branch backward is ~1.6x faster (-16..24 ms/step).
-_TRIPLE_NORM_MIN_ROWS = 16384
+# Below 8k tokens, ATen's 3x F.rms_norm launches faster; from >=8k tokens (1024x8, 2048x5, 4096x2, 8192x1, 16k, 32k),
+# sharing one ATen rstd + one 3-branch backward is 1.05-1.07x faster on H200 with 0-ULP forward parity.
+_TRIPLE_NORM_MIN_ROWS = 8192
 _BWD_MAX_CTAS = 128
 _SUPPORTED_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 

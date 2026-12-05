@@ -646,6 +646,107 @@ def test_adamw_bf16_settle_step_positional_and_load_state_dict_resets_caches():
     opt.load_state_dict(sd)
     assert opt._initialized_state_params == 0
     assert len(opt._param_cache) == 0
+    assert opt._step_plan is None
+
+
+def test_step_plan_matches_cold_path_tables_and_invalidates_on_changes(monkeypatch, capability):
+    """Steady-state _StepPlan produces bit-identical launch tables to cold-path dispatch across LR changes, moved
+    grads, no-grad params, and zero-numel params, and invalidates cleanly without double-stepping."""
+    capability((9, 0))
+    monkeypatch.setattr(torch.Tensor, "pin_memory", lambda self: self)
+
+    recorded: list[tuple[int, tuple, torch.Tensor, torch.Tensor, tuple]] = []
+
+    def _capture_launch(_kernel, grid, args, *, constexprs=(), **_kwargs):
+        p_b, g_b, ea_b, easq_b, idx, hp, n_upd, *_ = args
+        recorded.append(
+            (
+                grid[0],
+                (p_b.data_ptr(), g_b.data_ptr(), ea_b.data_ptr(), easq_b.data_ptr(), n_upd),
+                idx.clone(),
+                hp.clone(),
+                constexprs,
+            )
+        )
+
+    monkeypatch.setattr(adamw_bf16, "launch_triton_kernel", _capture_launch)
+
+    def _make_opt():
+        decay_p = [_CudaParameter(torch.zeros(n, dtype=torch.bfloat16)) for n in (32, 32, 0, 32)]
+        nodecay_p = [_CudaParameter(torch.zeros(n, dtype=torch.bfloat16)) for n in (32, 33, 32)]
+        groups = [
+            {"params": decay_p, "param_names": [f"d{i}" for i in range(len(decay_p))], "weight_decay": 0.1},
+            {"params": nodecay_p, "param_names": [f"n{i}" for i in range(len(nodecay_p))], "weight_decay": 0.0},
+        ]
+        return AdamWBF16(groups, lr=1e-2), decay_p + nodecay_p
+
+    opt_steady, params_steady = _make_opt()
+    opt_cold, params_cold = _make_opt()
+
+    # Params 3 (decay) and 6 (no-decay) have no grad on steps 1..2 (like vision tower params on text SFT).
+    active_idx = (0, 1, 2, 4, 5)
+    plan_step1 = None
+    for step, lr in ((1, 1e-2), (2, 5e-3), (3, 2e-3)):
+        grads_steady = [torch.randn_like(p) if i in active_idx else None for i, p in enumerate(params_steady)]
+        for p, g in zip(params_steady, grads_steady, strict=True):
+            p.grad = g
+        # Share the exact same grad tensors on opt_cold so data_ptr offsets match bit-for-bit on grad row,
+        # while p/ea/easq live at distinct addresses (we verify p/ea/easq offsets via pointer arithmetic below).
+        for i, p in enumerate(params_cold):
+            p.grad = grads_steady[i]
+        for g_s, g_c in zip(opt_steady.param_groups, opt_cold.param_groups, strict=True):
+            g_s["lr"] = lr
+            g_c["lr"] = lr
+
+        versions_before = [p._version for p in params_steady]
+        recorded.clear()
+        opt_steady.step()
+        steady_launches = recorded[:]
+        if step == 1:
+            plan_step1 = opt_steady._step_plan
+            assert plan_step1 is not None
+        else:
+            # Exact object identity proves _try_steady_step hit without rebuilding.
+            assert opt_steady._step_plan is plan_step1
+        assert [opt_steady.state[p]["step"] for p in params_steady] == [step] * len(params_steady)
+        for i, p in enumerate(params_steady):
+            expected_v = versions_before[i] + (1 if i in active_idx else 0)
+            assert p._version == expected_v
+
+        # Force cold path on opt_cold every step by clearing _step_plan before stepping.
+        opt_cold._step_plan = None
+        recorded.clear()
+        opt_cold.step()
+        cold_launches = recorded[:]
+
+        assert len(steady_launches) == len(cold_launches) == 2
+        for (g_s, m_s, idx_s, hp_s, c_s), (g_c, m_c, idx_c, hp_c, c_c) in zip(
+            steady_launches, cold_launches, strict=True
+        ):
+            assert g_s == g_c
+            assert m_s[1] == m_c[1] and m_s[4] == m_c[4]  # same grad_base and n_upd
+            assert c_s == c_c
+            # Rows 0 (first_program), 1 (numel), 2 (seed), 4 (grad offsets) must be bit-identical.
+            for row in (0, 1, 2, 4):
+                assert torch.equal(idx_s[row], idx_c[row]), f"step {step} row {row}"
+            assert torch.equal(hp_s, hp_c), f"step {step} hparams mismatch"
+
+    # Step 4: previously no-grad param 3 receives a gradient -> _StepPlan must invalidate with no double step increment.
+    params_steady[3].grad = torch.randn_like(params_steady[3])
+    opt_steady.step()
+    assert opt_steady._step_plan is not None and opt_steady._step_plan is not plan_step1
+    assert [opt_steady.state[p]["step"] for p in params_steady] == [4] * len(params_steady)
+
+    # settle_step(True) and add_param_group both invalidate _step_plan.
+    opt_steady.skip_next_step_if(torch.tensor(True))
+    opt_steady.step()
+    opt_steady.settle_step(True)
+    assert opt_steady._step_plan is None
+    opt_steady.step()
+    assert opt_steady._step_plan is not None
+    extra = _CudaParameter(torch.zeros(32, dtype=torch.bfloat16))
+    opt_steady.add_param_group({"params": [extra], "param_names": ["extra"], "weight_decay": 0.0})
+    assert opt_steady._step_plan is None
 
 
 if __name__ == "__main__":

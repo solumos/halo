@@ -25,8 +25,8 @@ from halo.models.upstream.upstream_guard import takes_legacy_cache_names, verify
 UPSTREAM_ATTENTION_FORWARD = modeling_gemma4.Gemma4TextAttention.forward
 UPSTREAM_DECODER_LAYER_FORWARD = modeling_gemma4.Gemma4TextDecoderLayer.forward
 
-# Below 2,048 tokens, concatenating [gate_proj.weight; up_proj.weight] (~48 MB) outweighs the saved activation read.
-_FUSED_GATE_UP_MIN_ROWS = 2048
+# Measured faster on H200 from N=1,024 (1.08x) through N=10,240 (1.05x) on Gemma 4's H=2816, M=2112 dense MLP.
+_FUSED_GATE_UP_MIN_ROWS = 1024
 _GLU_MUL_ATTR = "_halo_glu_mul"
 
 _mlp_overlap_streams: dict[int, torch.cuda.Stream] = {}
