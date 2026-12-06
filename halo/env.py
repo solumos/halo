@@ -180,6 +180,11 @@ def uses_ep_fused_wire_pad() -> bool:
     return env_flag("HALO_EP_FUSED_WIRE_PAD", True)
 
 
+def uses_ep_skip_combine_replay_cache() -> bool:
+    """Whether reentrant gradient checkpointing skips retaining ``combine`` outputs on pure-residual EP families."""
+    return env_flag("HALO_EP_SKIP_COMBINE_REPLAY_CACHE", False)
+
+
 def uses_ep_slice_mm() -> bool:
     """Whether small-local-expert grouped GEMMs dispatch contiguous per-expert ``torch.mm`` slices when ``recv_counts``
     is known on host."""
