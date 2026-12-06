@@ -3,8 +3,6 @@ exact-bf16-order router scaling) and vectorized 0-ULP ``(residual + hidden) * la
 
 from __future__ import annotations
 
-import functools
-
 import torch
 import triton
 import triton.language as tl
@@ -12,6 +10,7 @@ from torch.autograd.function import once_differentiable
 from triton.language.extra.libdevice import tanh as _libdevice_tanh
 
 from halo.env import uses_gemma4_fused_layer
+from halo.hardware import device_sm_count
 from halo.kernels.triton_launch import launch_triton_kernel
 
 _MAX_NORM_BLOCK_H = 8192
@@ -30,12 +29,6 @@ _GEGLU_WARPS = 4
 _GELU_SQRT_2_OVER_PI = tl.constexpr(0.7978845608028654)
 _GELU_TANH_COEFF = tl.constexpr(0.044715)
 _SUPPORTED_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
-
-
-@functools.cache
-def _device_sm_count(device_index: int) -> int:
-    """SM count for 1-wave persistent backward launches (132 H200, 148 B200, 160 B300)."""
-    return max(1, int(torch.cuda.get_device_properties(device_index).multi_processor_count))
 
 
 def supports_triple_rmsnorm(
@@ -190,40 +183,47 @@ def _triple_rmsnorm_bwd_kernel(
         base = row * hidden
         if ALIGNED_H:
             base = tl.multiple_of(base, 8)
-        x = tl.load(x_ptr + base + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
-        rstd = tl.load(rstd_ptr + row).to(tl.float32)
-        x_hat = x * rstd
+        if HAS_DY1 or HAS_DY2 or HAS_DY3:
+            x = tl.load(x_ptr + base + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+            rstd = tl.load(rstd_ptr + row).to(tl.float32)
+            x_hat = x * rstd
 
-        g_sum = tl.zeros((BLOCK_H,), dtype=tl.float32)
-        if HAS_DY1:
-            dy1 = tl.load(dy1_ptr + base + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
-            if NEEDS_DX:
-                g_sum += dy1 * w1
-            if NEEDS_DW1:
-                dw1_acc += dy1 * x_hat
-        if HAS_DY2:
-            dy2 = tl.load(dy2_ptr + base + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
-            if NEEDS_DX:
-                g_sum += dy2 * w2
-            if NEEDS_DW2:
-                dw2_acc += dy2 * x_hat
-        if HAS_DY3:
-            dy3 = tl.load(dy3_ptr + base + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
-            if HAS_ROUTER_SCALE:
-                dy3_scaled = dy3 * r_root
+            g_sum = tl.zeros((BLOCK_H,), dtype=tl.float32)
+            if HAS_DY1:
+                dy1 = tl.load(dy1_ptr + base + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
                 if NEEDS_DX:
-                    g_sum += dy3_scaled * r_scale
-                if NEEDS_DR:
-                    dr_acc += dy3_scaled * x_hat.to(dx_ty).to(tl.float32)
-            elif NEEDS_DX:
-                g_sum += dy3
-        if NEEDS_DX:
-            dot = tl.sum(g_sum * x_hat, axis=0) * inv_h
-            dx_bf = ((g_sum - x_hat * dot) * rstd).to(dx_ty)
+                    g_sum += dy1 * w1
+                if NEEDS_DW1:
+                    dw1_acc += dy1 * x_hat
+            if HAS_DY2:
+                dy2 = tl.load(dy2_ptr + base + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+                if NEEDS_DX:
+                    g_sum += dy2 * w2
+                if NEEDS_DW2:
+                    dw2_acc += dy2 * x_hat
+            if HAS_DY3:
+                dy3 = tl.load(dy3_ptr + base + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+                if HAS_ROUTER_SCALE:
+                    dy3_scaled = dy3 * r_root
+                    if NEEDS_DX:
+                        g_sum += dy3_scaled * r_scale
+                    if NEEDS_DR:
+                        dr_acc += dy3_scaled * x_hat.to(dx_ty).to(tl.float32)
+                elif NEEDS_DX:
+                    g_sum += dy3
+            if NEEDS_DX:
+                dot = tl.sum(g_sum * x_hat, axis=0) * inv_h
+                dx_bf = ((g_sum - x_hat * dot) * rstd).to(dx_ty)
+                if HAS_DY_RES:
+                    dy_res = tl.load(dy_res_ptr + base + cols, mask=mask, other=0.0, eviction_policy="evict_first")
+                    dx_bf = (dx_bf.to(tl.float32) + dy_res.to(tl.float32)).to(dx_ty)
+                tl.store(dx_ptr + base + cols, dx_bf, mask=mask, eviction_policy="evict_first")
+        elif NEEDS_DX:
             if HAS_DY_RES:
                 dy_res = tl.load(dy_res_ptr + base + cols, mask=mask, other=0.0, eviction_policy="evict_first")
-                dx_bf = (dx_bf.to(tl.float32) + dy_res.to(tl.float32)).to(dx_ty)
-            tl.store(dx_ptr + base + cols, dx_bf, mask=mask, eviction_policy="evict_first")
+                tl.store(dx_ptr + base + cols, dy_res.to(dx_ty), mask=mask, eviction_policy="evict_first")
+            else:
+                tl.store(dx_ptr + base + cols, tl.zeros((BLOCK_H,), dtype=dx_ty), mask=mask, eviction_policy="evict_first")
 
     part_base = pid * hidden
     if ALIGNED_H:
@@ -386,7 +386,7 @@ class _TripleRMSNorm(torch.autograd.Function):
         router_scale: torch.Tensor | None,
         router_root_size: torch.Tensor | None,
         eps: float,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         x_c = x.contiguous()
         w1_c = w1.contiguous()
         w2_c = w2.contiguous()
@@ -418,13 +418,16 @@ class _TripleRMSNorm(torch.autograd.Function):
                 num_warps=_NORM_WARPS,
             )
 
+        res_skip = x_c.view(orig_shape)
+        if not ctx.needs_input_grad[0]:
+            ctx.mark_non_differentiable(res_skip)
         if any(ctx.needs_input_grad[:4]):
             ctx.save_for_backward(
                 x_2d, rstd_1d, w1_c, w2_c, r_scale_c if has_router else None, r_root_c if has_router else None
             )
             ctx.orig_shape = orig_shape
             ctx.has_router = has_router
-        return y1_2d.view(orig_shape), y2_2d.view(orig_shape), y3_2d.view(orig_shape), x_c.view(orig_shape)
+        return y1_2d.view(orig_shape), y2_2d.view(orig_shape), y3_2d.view(orig_shape), res_skip
 
     @staticmethod
     @once_differentiable
@@ -464,7 +467,7 @@ class _TripleRMSNorm(torch.autograd.Function):
 
         dx_2d = torch.empty_like(x_2d) if needs_dx else x_2d
         dev_idx = x_2d.device.index if x_2d.device.index is not None else torch.cuda.current_device()
-        n_ctas = min(_device_sm_count(dev_idx), n_rows)
+        n_ctas = min(device_sm_count(dev_idx), n_rows)
         rows_per_cta = triton.cdiv(n_rows, n_ctas)
         dw1_part = torch.empty((n_ctas, hidden), dtype=torch.float32, device=x_2d.device) if needs_dw1 else x_2d
         dw2_part = torch.empty((n_ctas, hidden), dtype=torch.float32, device=x_2d.device) if needs_dw2 else x_2d
@@ -661,9 +664,8 @@ class _FusedGeGLU(torch.autograd.Function):
     def forward(ctx, gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
         g_c = gate.contiguous()
         u_c = up.contiguous()
-        orig_shape = g_c.shape
-        width = orig_shape[-1]
-        n_rows = g_c.numel() // width
+        width = g_c.shape[-1]
+        n_rows = g_c.numel() // width if width > 0 else 0
         out = torch.empty_like(g_c)
         if n_rows > 0 and width > 0:
             grid = (triton.cdiv(n_rows, _GEGLU_ROWS), triton.cdiv(width, _GEGLU_BLOCK_M))
@@ -686,7 +688,7 @@ class _FusedGeGLU(torch.autograd.Function):
         g_c, u_c = ctx.saved_tensors
         dout_c = dout.to(g_c.dtype).contiguous()
         width = g_c.shape[-1]
-        n_rows = g_c.numel() // width
+        n_rows = g_c.numel() // width if width > 0 else 0
         dgate = torch.empty_like(g_c)
         dup = torch.empty_like(u_c)
         if n_rows > 0 and width > 0:
@@ -707,7 +709,7 @@ class _FusedGeGLUPacked(torch.autograd.Function):
         gu_c = gate_up.contiguous()
         orig_shape = gu_c.shape
         width = orig_shape[-1] // 2
-        n_rows = gu_c.numel() // (2 * width)
+        n_rows = gu_c.numel() // (2 * width) if width > 0 else 0
         out = torch.empty((*orig_shape[:-1], width), dtype=gu_c.dtype, device=gu_c.device)
         if n_rows > 0 and width > 0:
             gu_2d = gu_c.view(n_rows, 2 * width)
@@ -733,7 +735,7 @@ class _FusedGeGLUPacked(torch.autograd.Function):
         (gu_c,) = ctx.saved_tensors
         dout_c = dout.to(gu_c.dtype).contiguous()
         width = gu_c.shape[-1] // 2
-        n_rows = gu_c.numel() // (2 * width)
+        n_rows = gu_c.numel() // (2 * width) if width > 0 else 0
         dgu = torch.empty_like(gu_c)
         if n_rows > 0 and width > 0:
             gu_2d = gu_c.view(n_rows, 2 * width)
@@ -764,14 +766,27 @@ class _FusedGeGLUPacked(torch.autograd.Function):
 
 def fused_geglu(gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
     """Bit-exact ``gelu(gate, approximate='tanh') * up`` using width-matched tiles and direct Triton C-launch."""
-    if gate.is_cuda and up.is_cuda and gate.dtype == up.dtype and gate.dtype in _SUPPORTED_DTYPES:
+    if (
+        gate.is_cuda
+        and up.is_cuda
+        and gate.device == up.device
+        and gate.ndim >= 1
+        and gate.shape == up.shape
+        and gate.dtype == up.dtype
+        and gate.dtype in _SUPPORTED_DTYPES
+    ):
         return _FusedGeGLU.apply(gate, up)
     return torch.nn.functional.gelu(gate, approximate="tanh") * up
 
 
 def fused_geglu_packed(gate_up: torch.Tensor) -> torch.Tensor:
     """Bit-exact ``gelu(gate, approximate='tanh') * up`` over packed ``[gate | up]`` via direct Triton C-launch."""
-    if gate_up.is_cuda and gate_up.dtype in _SUPPORTED_DTYPES and gate_up.shape[-1] % 2 == 0:
+    if (
+        gate_up.is_cuda
+        and gate_up.ndim >= 1
+        and gate_up.dtype in _SUPPORTED_DTYPES
+        and gate_up.shape[-1] % 2 == 0
+    ):
         return _FusedGeGLUPacked.apply(gate_up)
     gate, up = gate_up.chunk(2, dim=-1)
     return torch.nn.functional.gelu(gate, approximate="tanh") * up

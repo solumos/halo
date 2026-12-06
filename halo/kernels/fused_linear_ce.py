@@ -15,6 +15,7 @@ from torch.autograd.function import once_differentiable
 from triton.language.extra.libdevice import tanh
 
 from halo.env import env_int
+from halo.hardware import device_sm_count
 from halo.kernels.fp32_matmul import mm_fp32, to_autocast_dtype
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.kernels.triton_launch import launch_triton_kernel
@@ -34,8 +35,7 @@ _NO_COMPACT_MAX_ROWS = 2048
 _CHUNK_ALIGN = 128
 _BLOCK_V = 8192
 _NUM_WARPS = 16
-# For large softcapped vocabs (e.g. Gemma 4 V=262,144), 1 persistent CTA/SM with 32 warps keeps ~90-100% of active
-# rows hot in L2 for Pass 2 while hiding SFU/HBM latency (1.42x faster on H200: 9.94 -> 7.02 ms at 8k rows).
+# For large softcapped vocabs, 1 persistent CTA/SM with 32 warps keeps active rows hot in L2 for Pass 2.
 _PERSIST_SOFTCAP_MIN_VOCAB = 65536
 _PERSIST_SOFTCAP_WARPS = 32
 _SCALE_BLOCK = 4096
@@ -169,11 +169,6 @@ def resolve_flce_chunk_rows(device: torch.device | None = None) -> int:
         if _device_total_memory_bytes(idx) >= _LARGE_VRAM_MIN_BYTES:
             return _LARGE_VRAM_FLCE_CHUNK_ROWS
     return DEFAULT_FLCE_CHUNK_ROWS
-
-
-@functools.cache
-def _device_sm_count(device_index: int) -> int:
-    return max(1, int(torch.cuda.get_device_properties(device_index).multi_processor_count))
 
 
 @triton.jit
@@ -383,6 +378,8 @@ def _chunk_ce_fwd_bwd_cuda(
     n_rows, vocab_size = logits.shape
     losses = torch.empty(n_rows, dtype=torch.float32, device=logits.device)
     correct = torch.empty(n_rows, dtype=torch.int32, device=logits.device) if return_accuracy else losses
+    if n_rows == 0:
+        return losses, (correct if return_accuracy else None)
     has_softcap = softcap is not None
     cap = float(softcap) if has_softcap else 0.0
     inv_cap = (1.0 / cap) if has_softcap else 0.0
@@ -390,7 +387,7 @@ def _chunk_ce_fwd_bwd_cuda(
     persist_softcap = has_softcap and vocab_size >= _PERSIST_SOFTCAP_MIN_VOCAB
     if persist_softcap:
         dev_idx = logits.device.index if logits.device.index is not None else torch.cuda.current_device()
-        n_ctas = min(n_rows, _device_sm_count(dev_idx))
+        n_ctas = min(n_rows, device_sm_count(dev_idx))
         num_warps = _PERSIST_SOFTCAP_WARPS
         use_fast_tanh = os.environ.get("TRITON_INTERPRET") != "1"
     else:
@@ -734,17 +731,24 @@ def warm_fused_linear_ce_kernels(
             return
         device = torch.device(f"cuda:{torch.cuda.current_device()}")
     targets = torch.zeros((1,), dtype=torch.long, device=device)
-    for vocab in (16, _BLOCK_V):
+    unit = torch.ones((), dtype=torch.float32, device=device)
+    vocabs = (16, _BLOCK_V, _PERSIST_SOFTCAP_MIN_VOCAB) if softcap is not None else (16, _BLOCK_V)
+    for vocab in vocabs:
         logits = torch.zeros((1, vocab), dtype=dtype, device=device)
         for return_acc in (False, True):
-            _chunk_ce_fwd_bwd_cuda(
-                logits, targets, softcap=softcap, ignore_index=LABEL_IGNORE_INDEX, return_accuracy=return_acc
-            )
+            for scale_arg in (None, unit):
+                _chunk_ce_fwd_bwd_cuda(
+                    logits,
+                    targets,
+                    softcap=softcap,
+                    ignore_index=LABEL_IGNORE_INDEX,
+                    return_accuracy=return_acc,
+                    grad_scale=scale_arg,
+                )
     precomp = build_label_compaction(
         labels=torch.zeros((1, _NO_COMPACT_MAX_ROWS + 1), dtype=torch.long, device=device), shift_labels=None
     )
     if precomp is not None:
         precomp.done_event.synchronize()
-    unit = torch.ones((), dtype=torch.float32, device=device)
     _scale_cast_fp32(torch.zeros((16,), dtype=torch.float32, device=device), unit, dtype)
     _scale_in_place_if_not_one(torch.zeros((16,), dtype=dtype, device=device), unit)

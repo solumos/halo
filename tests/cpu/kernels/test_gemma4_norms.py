@@ -64,6 +64,9 @@ def test_triple_rmsnorm_router_scale_and_residual_add_scale_and_stacked_linear()
     assert torch.equal(y3, r3_ref)
     assert torch.equal(res_skip, x)
     assert y1.shape == y2.shape == x.shape
+    dy_r = torch.randn_like(x)
+    (y1.sum() + y2.sum() + y3.sum() + (res_skip * dy_r).sum()).backward()
+    assert x.grad is not None and r_scale.grad is not None
 
     res = torch.randn(2, 7, 64, dtype=torch.bfloat16, requires_grad=True)
     hid = torch.randn(2, 7, 64, dtype=torch.bfloat16, requires_grad=True)
@@ -92,11 +95,21 @@ def test_triple_rmsnorm_router_scale_and_residual_add_scale_and_stacked_linear()
 
     g_in = torch.randn(3, 5, 32, dtype=torch.bfloat16, requires_grad=True)
     u_in = torch.randn(3, 5, 32, dtype=torch.bfloat16, requires_grad=True)
+    dy_g = torch.randn_like(g_in)
     y_sep = fused_geglu(g_in, u_in)
-    y_sep_ref = torch.nn.functional.gelu(g_in.detach(), approximate="tanh") * u_in.detach()
+    y_sep.backward(dy_g)
+    g_ref = g_in.detach().clone().requires_grad_(True)
+    u_ref = u_in.detach().clone().requires_grad_(True)
+    y_sep_ref = torch.nn.functional.gelu(g_ref, approximate="tanh") * u_ref
+    y_sep_ref.backward(dy_g)
     assert torch.equal(y_sep, y_sep_ref)
+    assert torch.equal(g_in.grad, g_ref.grad)
+    assert torch.equal(u_in.grad, u_ref.grad)
     gu_in = torch.cat((g_in.detach(), u_in.detach()), dim=-1).requires_grad_(True)
-    assert torch.equal(fused_geglu_packed(gu_in), y_sep_ref)
+    y_pack = fused_geglu_packed(gu_in)
+    y_pack.backward(dy_g)
+    assert torch.equal(y_pack, y_sep_ref)
+    assert torch.equal(gu_in.grad, torch.cat((g_ref.grad, u_ref.grad), dim=-1))
 
 
 def test_supports_triple_rmsnorm_rejects_cpu_and_kill_switch(monkeypatch):

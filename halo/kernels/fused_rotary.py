@@ -31,7 +31,7 @@ def supports_fused_rotary(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor)
         return False
     if x.dtype not in _SUPPORTED_DTYPES or cos.dtype != x.dtype or sin.dtype != x.dtype:
         return False
-    if x.stride(-1) != 1 or cos.stride(-1) != 1 or sin.stride(-1) != 1:
+    if x.stride(-1) != 1 or cos.stride(-1) != 1 or sin.stride(-1) != 1 or cos.stride() != sin.stride():
         return False
     return not cos.requires_grad and not sin.requires_grad
 

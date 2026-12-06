@@ -512,7 +512,6 @@ def _transpose_out_gh_to_bshd(out_gh: torch.Tensor) -> torch.Tensor:
         n_rows = batch * seq * heads
         if n_rows > 0:
             block_d = min(_DELTA_BLOCK_D, triton.next_power_of_2(dim))
-            num_warps = 2 if block_d <= 512 else 4
             launch_triton_kernel(
                 _out_gh_to_bshd_kernel,
                 (n_rows,),
@@ -522,7 +521,7 @@ def _transpose_out_gh_to_bshd(out_gh: torch.Tensor) -> torch.Tensor:
                     ("ALIGNED_D", dim % 8 == 0),
                     ("BLOCK_D", block_d),
                 ),
-                num_warps=num_warps,
+                num_warps=2,
             )
         return out
     return out_gh.permute(0, 2, 1, 3, 4).reshape(batch, seq, heads, dim).contiguous()
@@ -562,7 +561,6 @@ def _compute_delta_and_grad_gh(
         n_rows = batch * seq * heads
         if n_rows > 0:
             block_d = min(_DELTA_BLOCK_D, triton.next_power_of_2(dim))
-            num_warps = 2 if block_d <= 512 else 4
             launch_triton_kernel(
                 _attention_delta_transpose_kernel,
                 (n_rows,),
@@ -572,7 +570,7 @@ def _compute_delta_and_grad_gh(
                     ("ALIGNED_D", dim % 8 == 0),
                     ("BLOCK_D", block_d),
                 ),
-                num_warps=num_warps,
+                num_warps=2,
             )
         return delta, grad_gh
     delta = (grad_c.to(wide) * out.to(wide)).sum(-1).transpose(1, 2).contiguous()
@@ -1003,8 +1001,8 @@ def tiled_gqa_causal_attention(
     *,
     doc_ids: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Causal or packed-document GQA attention for ``[B, H, S, D]`` queries and ``[B, H_kv, S, D]`` keys/values.
-    Returns ``[B, S, H, D]``."""
+    """Causal or packed-document GQA attention for ``[B, H, S, D]`` (or pre-transposed ``[B, H_kv, S, group, D]``)
+    queries and ``[B, H_kv, S, D]`` keys/values. Returns ``[B, S, H, D]``."""
     query, key, value = to_autocast_dtype(query, key, value)
     with torch.autocast(query.device.type, enabled=False):
         return _TiledGQACausalAttention.apply(query, key, value, doc_ids, scaling)

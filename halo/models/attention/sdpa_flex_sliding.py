@@ -893,12 +893,14 @@ def uses_bshd_sliding_flash(
     kwargs: dict,
 ) -> bool:
     """Whether ``flex_sliding_attention`` will dispatch to BSHD-native Hopper FA3 or Blackwell FA4."""
+    is_causal_kw = kwargs.get("is_causal")
+    causal = getattr(module, "is_causal", False) if is_causal_kw is None else is_causal_kw
     if (
         device.type != "cuda"
         or sliding_window is None
         or seq > 4096
         or dropout
-        or not getattr(module, "is_causal", False)
+        or not causal
         or kwargs.get("output_attentions", False)
         or (
             kwargs
@@ -942,12 +944,14 @@ def uses_gh_tiled_wide(
     kwargs: dict,
 ) -> bool:
     """Whether ``flex_sliding_attention`` will dispatch directly to pure-causal ``tiled_gqa_causal_attention``."""
+    is_causal_kw = kwargs.get("is_causal")
+    causal = getattr(module, "is_causal", False) if is_causal_kw is None else is_causal_kw
     return (
         device.type == "cuda"
         and sliding_window is None
         and attention_mask is None
         and not dropout
-        and getattr(module, "is_causal", False)
+        and causal
         and not kwargs.get("output_attentions", False)
         and (
             not kwargs
@@ -988,8 +992,12 @@ def flex_sliding_attention(
     dense FlashAttention, masked causal calls on compiled FlexAttention (batched for shared ``BlockMask``), else
     ``sdpa``."""
     if query.ndim == 5:
-        scale = query.shape[-1] ** -0.5 if scaling is None else scaling
-        return tiled_gqa_causal_attention(query, key, value, scale), None
+        causal = module.is_causal if is_causal is None else is_causal
+        if not causal or attention_mask is not None or dropout or kwargs.get("output_attentions", False):
+            query = query.transpose(2, 3).reshape(query.shape[0], -1, query.shape[2], query.shape[4]).contiguous()
+        else:
+            scale = query.shape[-1] ** -0.5 if scaling is None else scaling
+            return tiled_gqa_causal_attention(query, key, value, scale), None
     is_block_mask = isinstance(attention_mask, BlockMask)
     boolean_mask = attention_mask is None or is_block_mask or attention_mask.dtype == torch.bool
     eligible = (

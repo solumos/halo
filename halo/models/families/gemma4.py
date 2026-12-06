@@ -11,7 +11,7 @@ from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 from transformers.models.gemma4 import modeling_gemma4
 
 from halo.env import uses_gemma4_fused_gate_up, uses_gemma4_fused_layer
-from halo.kernels.fused_glu import GluCombine
+from halo.kernels.fused_glu import GluCombine, fused_glu_enabled
 from halo.kernels.fused_rotary import (
     fused_rotary_bshd_to_bhsd,
     fused_rotary_qk_bshd_to_bhsd,
@@ -175,9 +175,19 @@ def _gemma4_attention_forward(
     return attn_output, attn_weights
 
 
+def _has_module_hooks(module: nn.Module) -> bool:
+    return bool(
+        module._forward_hooks
+        or module._forward_pre_hooks
+        or module._backward_hooks
+        or module._full_backward_hooks
+        or module._backward_pre_hooks
+    )
+
+
 def _run_gemma4_mlp(mlp: nn.Module, x: torch.Tensor) -> torch.Tensor:
     """Run ``Gemma4TextMLP`` with direct C-launched bit-exact GeGLU (and fused ``[gate_proj; up_proj]`` at >=4k rows)."""
-    if x.is_cuda and uses_gemma4_fused_layer():
+    if x.is_cuda and uses_gemma4_fused_layer() and fused_glu_enabled() and "forward" not in vars(mlp):
         gate = getattr(mlp, "gate_proj", None)
         up = getattr(mlp, "up_proj", None)
         combine = getattr(mlp, _GLU_MUL_ATTR, None)
@@ -191,14 +201,18 @@ def _run_gemma4_mlp(mlp: nn.Module, x: torch.Tensor) -> torch.Tensor:
             and x.dtype == gate.weight.dtype
             and gate.weight.dtype == up.weight.dtype
             and gate.weight.shape == up.weight.shape
-            and not mlp._forward_hooks
-            and not mlp._forward_pre_hooks
-            and not gate._forward_hooks
-            and not gate._forward_pre_hooks
-            and not up._forward_hooks
-            and not up._forward_pre_hooks
+            and not _has_module_hooks(mlp)
+            and not _has_module_hooks(gate)
+            and not _has_module_hooks(up)
         ):
-            if uses_gemma4_fused_gate_up() and (x.numel() // x.shape[-1]) >= _FUSED_GATE_UP_MIN_ROWS:
+            if (
+                uses_gemma4_fused_gate_up()
+                and (x.numel() // x.shape[-1]) >= _FUSED_GATE_UP_MIN_ROWS
+                and "forward" not in vars(gate)
+                and "forward" not in vars(up)
+                and type(gate.weight.data) is torch.Tensor
+                and type(up.weight.data) is torch.Tensor
+            ):
                 return mlp.down_proj(fused_geglu_packed(_FusedStackedLinear.apply(x, gate.weight, up.weight)))
             return mlp.down_proj(fused_geglu(gate(x), up(x)))
     return mlp(x)
