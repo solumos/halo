@@ -159,7 +159,7 @@ class EPMuseSparkMoELayer(EPFrozenBankMixin, EPGroupLimitedMoELayerBase):
         *,
         padded_hidden: int | None,
         down_bias: torch.Tensor | None,
-        sorted_expert_ids: torch.Tensor,
+        sorted_expert_ids: torch.Tensor | None,
         offs: torch.Tensor,
     ) -> torch.Tensor:
         y_cast = expert_out.to(output_dtype)

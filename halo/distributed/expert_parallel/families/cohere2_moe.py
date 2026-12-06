@@ -17,6 +17,7 @@ class EPCohere2MoELayer(EPSharedExpertsMoELayerBase):
 
     HF_MODULE_NAMES = ("Cohere2MoeSparseMoeBlock",)
     FAMILY = COHERE2_MOE
+    _SUPPORTS_COMBINE_REPLAY_SKIP = True
 
     # Upstream builds the shared expert only under a config flag, so an absent one is a configuration.
     _SHARED_EXPERT_REQUIRED = False

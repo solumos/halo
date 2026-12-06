@@ -16,6 +16,7 @@ class EPBailingMoELayer(EPSharedExpertsMoELayerBase):
 
     HF_MODULE_NAMES = ("BailingMoeV2SparseMoeBlock", "BailingMoeV3SparseMoeBlock")
     FAMILY = BAILING
+    _SUPPORTS_COMBINE_REPLAY_SKIP = True
 
     # Upstream builds the shared expert only under a config flag, so an absent one is a configuration.
     _SHARED_EXPERT_REQUIRED = False
