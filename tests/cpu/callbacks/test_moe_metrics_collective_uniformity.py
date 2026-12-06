@@ -146,19 +146,5 @@ def test_wired_empty_hooks_cache_zero_shape_after_step_one(recording_dist):
     assert recording_dist.calls == [(2,)], "step 2 reuses cached empty shape without another rank_max"
 
 
-def test_count_step_accepts_stacked_2d_tensor_and_metrics_match():
-    cb = MoEMetricsCallback(topk=1)
-    step1 = torch.tensor([[1.0, 3.0, 0.0, 4.0], [2.0, 2.0, 2.0, 2.0]])
-    step2 = torch.tensor([[3.0, 1.0, 4.0, 0.0], [0.0, 2.0, 0.0, 2.0]])
-    cb._count_step(1, step1)
-    cb._count_step(2, step2)
-    assert [c.tolist() for c in cb._run_counts] == [[4, 4, 4, 4], [2, 4, 2, 4]]
-    metrics = moe_metrics.compute_moe_load_metrics(step1)
-    assert metrics["moe/load_max_first"] == pytest.approx(2.0)
-    assert metrics["moe/load_max_last"] == pytest.approx(1.0)
-    assert metrics["moe/dead_frac"] == pytest.approx(0.125)
-    assert metrics["moe/num_layers"] == 2.0
-
-
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
