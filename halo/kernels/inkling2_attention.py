@@ -1223,6 +1223,7 @@ def _inkling2_attn_bwd_dq_dbias_kernel(
             steps = (far_end - k0 + BLOCK_N_FAR - 1) // BLOCK_N_FAR
             k0 = k0 + steps * BLOCK_N_FAR
 
+    k0_near = k0
     bias_row_ptrs = bias_base + offs_m[:, None].to(tl.int64) * (stride_bq + 1)
     if COMPUTE_DBIAS and not IN_PLACE_DBIAS:
         dbias_row_ptrs = dbias_base + offs_m[:, None].to(tl.int64) * (stride_dbq + 1)
