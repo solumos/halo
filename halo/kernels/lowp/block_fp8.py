@@ -25,12 +25,22 @@ def quantize_block_fp8(weight: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor
     ``[..., ceil(N/128), ceil(K/128)]`` and ``q * scale_inv`` (broadcast over blocks) reconstructs the weight. A
     dimension off the block size pads with zeros, which change no block's maximum."""
     n, k = weight.shape[-2:]
-    padded = F.pad(weight.float(), (0, -k % BLOCK, 0, -n % BLOCK))
+    pad_k = -k % BLOCK
+    pad_n = -n % BLOCK
+    padded = (
+        weight.to(torch.float32, copy=True, memory_format=torch.contiguous_format)
+        if pad_k == 0 and pad_n == 0
+        else F.pad(weight.float(), (0, pad_k, 0, pad_n))
+    )
     blocks = padded.reshape(*padded.shape[:-2], padded.shape[-2] // BLOCK, BLOCK, padded.shape[-1] // BLOCK, BLOCK)
-    amax = blocks.abs().amax(dim=(-3, -1), keepdim=True).clamp_min(_AMAX_FLOOR)
-    scale = _pow2_ceil(amax / E4M3_MAX)
-    quantized = (blocks / scale).clamp(-E4M3_MAX, E4M3_MAX).to(torch.float8_e4m3fn)
-    quantized = quantized.reshape(padded.shape)[..., :n, :k].contiguous()
+    lo, hi = torch.aminmax(blocks, dim=-1, keepdim=True)
+    amax = torch.maximum(hi.amax(dim=-3, keepdim=True).abs_(), lo.amin(dim=-3, keepdim=True).abs_()).clamp_min_(
+        _AMAX_FLOOR
+    )
+    scale = _pow2_ceil(amax.div_(E4M3_MAX))
+    # scale is an exact power of two in normal fp32 range, so mul_(1 / scale) is bit-identical to div_(scale).
+    blocks.mul_(scale.reciprocal()).clamp_(-E4M3_MAX, E4M3_MAX)
+    quantized = blocks.reshape(padded.shape)[..., :n, :k].to(torch.float8_e4m3fn).contiguous()
     return quantized, scale[..., 0, :, 0].contiguous()
 
 
