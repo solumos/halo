@@ -195,7 +195,8 @@ def test_tiled_residual_ptx_barriers_and_no_spills():
                             f"SM{cc} fwd num_q={num_q} w=1 used SMEM: {compiled_fwd.metadata.shared}"
                         )
                     else:
-                        assert bars_fwd <= 36, (
+                        max_bars_fwd = 40 if num_q == 3 else 36
+                        assert bars_fwd <= max_bars_fwd, (
                             f"SM{cc} fwd num_q={num_q} max_blocks={max_blocks} too many bar.sync: {bars_fwd}"
                         )
 

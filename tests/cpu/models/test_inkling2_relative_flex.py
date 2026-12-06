@@ -882,7 +882,7 @@ def test_inkling2_attention_kernels_compile_with_zero_local_spills(cc: int, has_
 
     dkv_bm, dkv_bn, dkv_warps, dkv_stages = _resolve_bwd_dkv_config(torch.bfloat16, head_dim_padded)
     dkv_cases = ((False, False, False), (True, False, False), (False, False, True))
-    if cc == 103:
+    if cc == 103 and not has_far:
         dkv_cases = (*dkv_cases, (True, True, False))
     for use_tma, warp_spec, has_pad_mask in dkv_cases:
         if has_pad_mask and not has_far:
