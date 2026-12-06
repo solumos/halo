@@ -44,7 +44,6 @@ from halo.data.turn_markers import resolve_eos_token_ids, tokenize_response_temp
 from halo.data.vlm_render import (
     VLM_GRID_COLUMNS,
     VLM_OUTPUT_FEATURES,
-    disable_image_decoding,
     render_vlm_training_text,
     resolve_image_token_ids,
     run_vlm_processor,
@@ -428,7 +427,9 @@ def tokenize_vlm_row(
         )
         # No truncation: cutting expanded image placeholders desyncs text from vision.
         text = render_vlm_training_text(processor, tokenizer, history, eos_token_ids)
-        result = run_vlm_processor(processor, [text], [images], padding=False, truncation=False)
+        result = run_vlm_processor(
+            processor, [text], [[image.pixels for image in images]], padding=False, truncation=False
+        )
         # Text-only rows may drop such extras, being derivable from input_ids alone.
         unsupported = set(result) - set(VLM_OUTPUT_FEATURES)
         if unsupported and images:
@@ -544,7 +545,6 @@ def tokenize_vlm_dataset(
             else None
         ),
     )
-    dataset = disable_image_decoding(dataset)
     tokenized = coordinated_map(
         dataset,
         tokenize_batch,
@@ -554,6 +554,7 @@ def tokenize_vlm_dataset(
         num_proc=resolve_map_num_proc(config.num_proc),
         remove_columns=[col for col in dataset.column_names if col not in VLM_OUTPUT_FEATURES],
         features=VLM_OUTPUT_FEATURES,
+        decode_images=False,
         # The key reads ``config`` by type alone, so every field the row reads rides here; the pixel budget lives on
         # the image processor.
         cache_key_extras={

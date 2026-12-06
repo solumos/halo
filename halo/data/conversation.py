@@ -4,6 +4,8 @@ import json
 from collections.abc import Iterator
 from typing import Any
 
+from datasets import Json, LargeList, List, Value
+
 # The image content part ``{"type": IMAGE_PART_TYPE, IMAGE_PART_PAYLOAD_KEY: <image>}`` every reader matches, or the
 # transformers chat format's spelling of its source under one of ``IMAGE_PART_SOURCE_KEYS``.
 IMAGE_PART_TYPE = "image"
@@ -15,7 +17,7 @@ UNSUPPORTED_MEDIA_PART_TYPES = frozenset(
 )
 # What a template can write as text. ``thinking`` is a real part of the assistant turn on Mistral Small 4 and Command A+,
 # whose templates render it as their reasoning block; ``None`` is a part with no type.
-TEXT_PART_TYPES = frozenset({None, "text", "thinking"})
+TEXT_PART_TYPES = (None, "text", "thinking")
 # The config knobs naming a dataset column whose per-row cell a chat template reads.
 TEMPLATE_COLUMN_KNOBS = ("tools_field", "reasoning_effort_field")
 
@@ -244,6 +246,30 @@ def fold_system_into_conversation(
     return [{"role": "system", "content": system_prompt}, *messages]
 
 
+def _is_text(feature: Any) -> bool:
+    return isinstance(feature, Value) and feature.dtype in ("string", "large_string")
+
+
+def resolve_conversation_feature(prompt: Any, system_prompt: str | None = None) -> List | LargeList:
+    """The feature of the messages :func:`as_conversation` makes of a prompt column typed ``prompt``, led by the
+    ``system_prompt`` turn :func:`fold_system_into_conversation` prepends: the column's own message list where its
+    messages hold that turn's text ``role`` and ``content``, at any length since a fixed one has no room for the turn,
+    a string's turn as text, else ``List(Json)``. A struct where one fits, since ``datasets`` writes a ``Json`` float
+    as its text rounded to ten decimal places."""
+    if _is_text(prompt):
+        return List({"role": Value("string"), "content": prompt})
+    if isinstance(prompt, (List, LargeList)):
+        message = prompt.feature
+        if not system_prompt:
+            return prompt
+        if isinstance(message, Json) or (
+            isinstance(message, dict)
+            and all(isinstance(message.get(key), Json) or _is_text(message.get(key)) for key in ("role", "content"))
+        ):
+            return type(prompt)(message)
+    return List(Json())
+
+
 def _is_missing(value: Any) -> bool:
     """``None``, ``NaN`` and ``pd.NaT`` are unequal to themselves, and ``pd.NA``'s comparison raises on ``bool()``."""
     if value is None:
@@ -267,41 +293,3 @@ def build_base_prompt(row, prompt_field: str, system_prompt: str | None) -> list
     if system_prompt:
         messages = [{"role": "system", "content": system_prompt}, *messages]
     return messages
-
-
-def _shared_message_prefix_len(a: list[dict[str, Any]], b: list[dict[str, Any]]) -> int:
-    n = 0
-    for x, y in zip(a, b, strict=False):
-        if x.get("role") != y.get("role") or x.get("content") != y.get("content"):
-            break
-        n += 1
-    return n
-
-
-def normalize_preference_row(row: dict[str, Any]) -> dict[str, Any]:
-    """``prompt`` a message list, ``chosen``/``rejected`` continuation-only lists. A string prompt becomes a user turn,
-    a repeated prompt prefix is stripped, and a missing prompt (Skywork-Reward style) is the shared leading span; a
-    continuation that is empty or does not end on an assistant turn raises as a mis-mapped dataset."""
-    chosen, rejected = row["chosen"], row["rejected"]
-    prompt = as_conversation(row.get("prompt"))
-
-    if not prompt:
-        prompt = list(chosen[: _shared_message_prefix_len(chosen, rejected)])
-        if not prompt:
-            raise ValueError(
-                "Preference row has no 'prompt' and chosen/rejected share no leading messages to extract one from."
-            )
-
-    for field in ("chosen", "rejected"):
-        completion = row[field]
-        # A completion that repeats every prompt turn is a full conversation, so strip the prefix.
-        if _shared_message_prefix_len(completion, prompt) == len(prompt):
-            completion = completion[len(prompt) :]
-        if not completion or completion[-1].get("role") != "assistant":
-            raise ValueError(
-                f"Preference row '{field}' is not an assistant continuation after prompt normalization: "
-                f"roles={[m.get('role') for m in row[field]]}"
-            )
-        row[field] = completion
-    row["prompt"] = prompt
-    return row

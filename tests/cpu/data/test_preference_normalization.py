@@ -6,9 +6,8 @@ import copy
 
 import pytest
 
-from halo.data.conversation import normalize_preference_row
 from halo.data.pipeline import preferences as prefs
-from halo.data.pipeline.preferences import render_preference_row
+from halo.data.pipeline.preferences import normalize_preference_row, render_preference_row
 
 
 class StubTokenizer:
@@ -125,7 +124,12 @@ def test_generative_prep_normalizes_hub_shapes_before_templating(monkeypatch):
     monkeypatch.setattr(prefs, "prepare_generative_row", fake_prepare)
     out = prefs._normalized_generative_row(_tulu3_row(), StubTokenizer(), max_length=8)
     assert seen["prompt"] == [{"role": "user", "content": "what is 2+2?"}]
-    assert out == {"input_ids": [1], "attention_mask": [1]}
+    assert out == {
+        "chosen": [{"role": "assistant", "content": "4"}],
+        "rejected": [{"role": "assistant", "content": "5"}],
+        "input_ids": [1],
+        "attention_mask": [1],
+    }
 
 
 if __name__ == "__main__":

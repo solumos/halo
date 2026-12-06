@@ -26,9 +26,10 @@ from halo.data.turn_markers import reject_missing_response_marker
 from halo.data.vlm_detection import VLM_RAW_IMAGE_COLUMNS, feature_carries_image
 from halo.data.vlm_render import (
     MESSAGE_FIELDS_KEY,
+    ConversationImage,
     batch_encode_no_specials,
     decode_message_fields,
-    disable_image_decoding,
+    encode_conversation_images,
     extract_conversation_images,
     render_vlm_text,
     render_vlm_training_text,
@@ -110,8 +111,7 @@ def build_vlm_history(
     *,
     system_prompt: str | None = None,
     model_supports_system_role: bool = True,
-    passthrough_raw_images: bool = False,
-) -> tuple[list[dict[str, Any]], list[Any]]:
+) -> tuple[list[dict[str, Any]], list[ConversationImage]]:
     """Shared by the runtime row map and the offline tokenizer. An empty conversation passes through; ``None`` or a
     non-JSON string raises as a malformed column."""
     conversation = resolve_json_value(raw_conversation)
@@ -124,7 +124,6 @@ def build_vlm_history(
         normalize_vlm_conversation(conversation, images),
         system_prompt=system_prompt,
         model_supports_system_role=model_supports_system_role,
-        passthrough_raw_images=passthrough_raw_images,
     )
 
 
@@ -136,8 +135,8 @@ def build_vlm_row_processor(
     reasoning_effort_field: str | None = None,
     images_field: str | None = None,
 ) -> Callable[[dict[str, Any]], dict[str, Any]]:
-    """Images extracted, the conversation reshaped into history. No tokenizer: the render runs later in
-    ``VLMDataCollator``, so output and cache key are tokenizer-independent."""
+    """Images extracted and stored by :func:`encode_conversation_images`, the conversation reshaped into history. No
+    tokenizer: the render runs later in ``VLMDataCollator``, so output and cache key are tokenizer-independent."""
 
     def process_row(row: dict[str, Any]) -> dict[str, Any]:
         history, images = build_vlm_history(
@@ -155,7 +154,7 @@ def build_vlm_row_processor(
 
         return {
             "history": history,
-            "images": images,
+            "images": encode_conversation_images(images),
             "tools_json": tools_json,
             "reasoning_effort": resolve_row_reasoning_effort(row, reasoning_effort_field),
         }
@@ -173,10 +172,8 @@ def build_vlm_batch_processor(
     tools_field: str | None = None,
     reasoning_effort_field: str | None = None,
     images_field: str | None = None,
-    *,
-    passthrough_raw_images: bool = False,
 ) -> Callable[[dict[str, list[Any]]], dict[str, list[Any]]]:
-    """Batched equivalent of :func:`build_vlm_row_processor`, preserving raw JPEG/encoded bytes when undecoded."""
+    """Batched equivalent of :func:`build_vlm_row_processor`, storing each image via :func:`encode_conversation_images`."""
 
     def process_batch(batch: dict[str, list[Any]]) -> dict[str, list[Any]]:
         raw_convs = batch[conversation_field]
@@ -196,10 +193,9 @@ def build_vlm_batch_processor(
                 raw_images[idx] if raw_images is not None else None,
                 system_prompt=system_prompt,
                 model_supports_system_role=model_supports_system_role,
-                passthrough_raw_images=passthrough_raw_images,
             )
             histories.append(history)
-            out_images.append(images)
+            out_images.append(encode_conversation_images(images))
 
             if raw_tools is not None and raw_tools[idx] is not None:
                 raw_t = raw_tools[idx]
@@ -224,8 +220,8 @@ def build_vlm_batch_processor(
 
 
 def vlm_map_features() -> datasets.Features:
-    """Pinned because inference per shard or writer batch disagrees on a mixed dataset (text-only ``content`` infers
-    ``List(struct)``, image parts ``Json``, no images ``List(null)``, no tools or level ``null``), failing a
+    """Pinned because inference per shard or writer batch disagrees on a mixed dataset (string ``content`` infers
+    ``string``, image parts ``Json``, no images ``List(null)``, no tools or level ``null``), failing a
     multiprocess map's shard alignment or a later batch's cast. A message's other keys ride as JSON text
     (:data:`~halo.data.vlm_render.MESSAGE_FIELDS_KEY`), as the struct drops any key it does not name."""
     return datasets.Features(
@@ -419,9 +415,7 @@ def prepare_vlm_dataset(
         build_vlm_row_processor is _DEFAULT_BUILD_VLM_ROW_PROCESSOR and coordinated_map is _DEFAULT_COORDINATED_MAP
     )
     process_fn = (
-        build_vlm_batch_processor(**cache_key_extras, passthrough_raw_images=True)
-        if use_batched
-        else build_vlm_row_processor(**cache_key_extras)
+        build_vlm_batch_processor(**cache_key_extras) if use_batched else build_vlm_row_processor(**cache_key_extras)
     )
     mapped = {}
     for name, split in ds.items():
@@ -429,9 +423,8 @@ def prepare_vlm_dataset(
         dropped = sorted(set(split.column_names) - set(_VLM_SIGNATURE_COLUMNS) - set(keep))
         # Split by split: the pinned schema names every output column, and splits may type a passed-through one apart.
         passed = {column: split.features[column] for column in split.column_names if column not in dropped}
-        work_split = disable_image_decoding(split) if use_batched else split
         mapped[name] = coordinated_map(
-            datasets.DatasetDict({name: work_split}),
+            datasets.DatasetDict({name: split}),
             process_fn,
             num_proc=num_proc,
             batched=use_batched,
@@ -439,6 +432,7 @@ def prepare_vlm_dataset(
             desc=desc,
             cache_key_extras=cache_key_extras,
             features=datasets.Features({**passed, **vlm_map_features()}),
+            decode_images=False,
         )[name]
     return _filter_vlm_over_length(
         datasets.DatasetDict(mapped), processor, tokenizer, max_length, num_proc, measured_history, eos_token_ids

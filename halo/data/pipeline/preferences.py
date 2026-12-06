@@ -1,4 +1,5 @@
-"""Preparation of preference corpora (DPO, SMPO, reward): row normalization, chat-template maps, SMPO's tokenizers."""
+"""Preparation of preference corpora (DPO, SMPO, reward, KTO): row normalization, chat-template maps, SMPO's
+tokenizers, and the column types TRL's reward, KTO and DPO maps write under."""
 
 import contextlib
 import hashlib
@@ -9,7 +10,7 @@ import queue
 import tempfile
 import traceback
 import uuid
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from functools import partial
 from typing import Any, Literal
@@ -18,11 +19,12 @@ import datasets
 import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
-from datasets import Dataset, DatasetInfo, Features, Sequence, Value
+from datasets import Dataset, DatasetInfo, Features, IterableDataset, Json, LargeList, List, Sequence, Value
 from datasets import Image as ImageFeature
 from datasets.arrow_writer import ArrowWriter
 from datasets.table import InMemoryTable
 from transformers import PreTrainedTokenizer, PreTrainedTokenizerBase, ProcessorMixin
+from trl.data_utils import _unpair_row, extract_prompt
 
 from halo.data.chat_render import (
     probe_tokenizer_specials,
@@ -30,11 +32,23 @@ from halo.data.chat_render import (
     resolve_template_conversation,
     supports_wire_form_arguments,
 )
-from halo.data.conversation import chat_template_kwargs, normalize_preference_row, reject_image_content
+from halo.data.conversation import (
+    as_conversation,
+    chat_template_kwargs,
+    reject_image_content,
+    resolve_conversation_feature,
+)
 from halo.data.jinja_render_worker import (
     extract_jinja_render_spec,
     extract_slim_arrow_table,
     run_jinja_render_subprocesses,
+)
+from halo.data.pipeline.column_retyping import (
+    find_agreed_feature,
+    is_castable_to,
+    is_json_exact,
+    is_null_feature,
+    retype_columns,
 )
 from halo.data.pipeline.coordinated_map import (
     DATASET_NUM_PROC,
@@ -43,7 +57,12 @@ from halo.data.pipeline.coordinated_map import (
     coordinated_map,
     get_scratch_cache_dir,
 )
-from halo.data.pipeline.map_cache_key import carry_cache_key, dataset_identity_key, map_cache_file_name
+from halo.data.pipeline.map_cache_key import (
+    carry_cache_key,
+    dataset_identity_key,
+    keyed_by_fingerprint,
+    map_cache_file_name,
+)
 from halo.data.pipeline.prompt_completion import (
     render_prompt_completions,
     render_prompt_completions_batch,
@@ -65,8 +84,9 @@ from halo.data.preprocessed.text_tokenization import (
 from halo.data.turn_markers import resolve_eos_token_ids
 from halo.data.vlm_detection import VLM_RAW_IMAGE_COLUMNS
 from halo.data.vlm_render import (
+    ConversationImage,
     batch_encode_no_specials,
-    disable_image_decoding,
+    encode_conversation_images,
     extract_conversation_images,
     render_vlm_text,
 )
@@ -77,6 +97,7 @@ from halo.runtime.consensus import (
     agree_across_ranks,
     agree_probe_across_ranks,
     rank_consensus,
+    reject_across_ranks,
     store_join_recorded_failure,
 )
 from halo.runtime.ranks import is_global_main_process
@@ -220,8 +241,24 @@ def _resolve_non_empty_reply_mask(dataset: Dataset, columns: list[str]) -> np.nd
         return np.empty(0, dtype=np.bool_)
 
     indices = dataset._indices.column(0).combine_chunks() if dataset._indices is not None else None
+    features = dataset.features or {}
     keep: np.ndarray | None = None
     for col_name in columns:
+        col_feat = features.get(col_name)
+        msg_feat = (
+            col_feat[0]
+            if isinstance(col_feat, (list, tuple)) and len(col_feat) == 1
+            else getattr(col_feat, "feature", None)
+        )
+        if isinstance(msg_feat, dict):
+            role_feat = msg_feat.get("role")
+            content_feat = msg_feat.get("content")
+            if (role_feat is not None and type(role_feat) is not Value) or (
+                content_feat is not None and type(content_feat) is not Value
+            ):
+                return None
+        elif col_feat is not None:
+            return None
         col = dataset.data.column(col_name)
         col_type = col.type
         if not (pa.types.is_list(col_type) or pa.types.is_large_list(col_type)):
@@ -357,30 +394,133 @@ def drop_empty_reply_pairs_from_splits(ds, num_proc: int | None) -> tuple[Datase
     )
 
 
+def _shared_message_prefix_len(a: list[dict[str, Any]], b: list[dict[str, Any]]) -> int:
+    n = 0
+    for x, y in zip(a, b, strict=False):
+        if x.get("role") != y.get("role") or x.get("content") != y.get("content"):
+            break
+        n += 1
+    return n
+
+
+def normalize_preference_row(row: dict[str, Any]) -> dict[str, Any]:
+    """``prompt`` a message list, ``chosen``/``rejected`` continuation-only lists. A string prompt becomes a user turn,
+    a repeated prompt prefix is stripped, and a missing prompt (Skywork-Reward style) is the shared leading span; a
+    continuation that is empty or does not end on an assistant turn raises as a mis-mapped dataset."""
+    chosen, rejected = row["chosen"], row["rejected"]
+    prompt = as_conversation(row.get("prompt"))
+
+    if not prompt:
+        prompt = list(chosen[: _shared_message_prefix_len(chosen, rejected)])
+        if not prompt:
+            raise ValueError(
+                "Preference row has no 'prompt' and chosen/rejected share no leading messages to extract one from."
+            )
+
+    for field in ("chosen", "rejected"):
+        completion = row[field]
+        # A completion that repeats every prompt turn is a full conversation, so strip the prefix.
+        if _shared_message_prefix_len(completion, prompt) == len(prompt):
+            completion = completion[len(prompt) :]
+        if not completion or completion[-1].get("role") != "assistant":
+            raise ValueError(
+                f"Preference row '{field}' is not an assistant continuation after prompt normalization: "
+                f"roles={[m.get('role') for m in row[field]]}"
+            )
+        row[field] = completion
+    row["prompt"] = prompt
+    return row
+
+
+def _contract_pair(*sides: Any, columns: tuple[str, ...]) -> dict[str, Any]:
+    """The pair whose ``columns`` hold ``sides``, as :func:`normalize_preference_row` shapes it; a pair in TRL's text
+    form, its replies strings, as stored."""
+    stored = dict(zip(columns, sides, strict=True))
+    if isinstance(stored["chosen"], str):
+        return stored
+    pair = normalize_preference_row(stored)
+    return {column: pair[column] for column in ("prompt", *_REPLY_SIDES)}
+
+
+def _is_changed_by_shaping(*sides: Any, columns: tuple[str, ...]) -> bool:
+    """Whether :func:`_contract_pair` changes the pair whose ``columns`` hold ``sides``."""
+    stored = dict(zip(columns, sides, strict=True))
+    shaped = _contract_pair(*sides, columns=columns)
+    return any(stored.get(column) != value for column, value in shaped.items())
+
+
+def normalize_preference_split(
+    dataset: Dataset | IterableDataset, split_name: str, num_proc: int | None
+) -> Dataset | IterableDataset:
+    """COLLECTIVE: ``dataset``'s message pairs as :func:`normalize_preference_row` shapes them, every other column and
+    pairs in TRL's text form as stored; an iterable split, a split no rank holds message-list replies in, or one that
+    shaping leaves unchanged on every rank, as it is. It writes ``prompt`` at ``chosen``'s type where the split holds
+    no typed prompt column, else at the type :func:`resolve_conversation_feature` gives that column, or at the one
+    :func:`find_agreed_feature` finds for it and ``chosen`` where ``chosen``'s messages do not fit it: ``datasets``
+    would type a column a map writes from each worker's rows."""
+    if not isinstance(dataset, Dataset):
+        return dataset
+    messages = isinstance(dataset.features.get("chosen"), (List, LargeList))
+    # A pre-sharded corpus holds message pairs on some ranks' shards only, and the filter and the map are collectives:
+    # a rank holding text pairs runs both, finding nothing to change.
+    if not agree_probe_across_ranks(messages, f"the {split_name} pairs", "message pairs to shape"):
+        return dataset
+    keyed = keyed_by_fingerprint(dataset)
+    columns = tuple(column for column in ("prompt", *_REPLY_SIDES) if column in dataset.column_names)
+    # A map writes a new file holding every column, the images too; this filter writes only row indices.
+    changed = coordinated_filter(
+        keyed,
+        _is_changed_by_shaping,
+        desc=f"Finding the {split_name} preference pairs to shape as a prompt and its continuations",
+        num_proc=num_proc,
+        input_columns=list(columns),
+        fn_kwargs={"columns": columns},
+    )
+    if not agree_probe_across_ranks(len(changed) > 0, f"the {split_name} pairs", "pairs to shape"):
+        return dataset
+    features = dataset.features
+    if messages:
+        chosen = features["chosen"]
+        prompt = features.get("prompt")
+        if prompt is None or is_null_feature(prompt):
+            prompt = chosen
+        else:
+            prompt = resolve_conversation_feature(prompt)
+            # A row whose prompt is missing takes chosen's lead turns.
+            if not is_castable_to(chosen, prompt):
+                prompt = find_agreed_feature([prompt, chosen]) or prompt
+        features = Features({**features, "prompt": prompt})
+    return coordinated_map(
+        keyed,
+        _contract_pair,
+        desc=f"Shaping the {split_name} preference pairs as a prompt and its continuations",
+        num_proc=num_proc,
+        input_columns=list(columns),
+        fn_kwargs={"columns": columns},
+        features=features,
+    )
+
+
 def split_vlm_preference_row(
-    features: dict[str, Any], subject: str, *, passthrough_raw_images: bool = False
-) -> tuple[list[dict[str, Any]], list, dict[str, list[dict[str, Any]]]]:
+    features: dict[str, Any], subject: str
+) -> tuple[list[dict[str, Any]], list[ConversationImage], dict[str, list[dict[str, Any]]]]:
     """Raw row to prompt history, images and completions. Images may sit only in the prompt, the one region both sides
     render identically; ``subject`` names the route in that refusal."""
     row = normalize_preference_row({key: features[key] for key in ("prompt", "chosen", "rejected") if key in features})
 
     images = next((features[column] for column in VLM_RAW_IMAGE_COLUMNS if features.get(column) is not None), None)
-    prompt_history, pil_images = extract_conversation_images(
-        normalize_vlm_conversation(row["prompt"], images), passthrough_raw_images=passthrough_raw_images
-    )
+    prompt_history, prompt_images = extract_conversation_images(normalize_vlm_conversation(row["prompt"], images))
 
     completions = {}
     for field in ("chosen", "rejected"):
-        completion_history, completion_images = extract_conversation_images(
-            row[field], passthrough_raw_images=passthrough_raw_images
-        )
+        completion_history, completion_images = extract_conversation_images(row[field])
         if completion_images:
             raise ValueError(
                 f"{subject} carries images inside the '{field}' completion — completions must be "
                 f"text-only (images belong in the prompt, which both sides share)."
             )
         completions[field] = completion_history
-    return prompt_history, pil_images, completions
+    return prompt_history, prompt_images, completions
 
 
 def vlm_preference_features(dataset: Dataset) -> Features:
@@ -394,19 +534,18 @@ def vlm_preference_features(dataset: Dataset) -> Features:
 
 
 def render_vlm_preference_row(features: dict[str, Any], processing_class: ProcessorMixin) -> dict[str, Any]:
-    """Each side chat-templated whole; images travel as PIL objects, so no pixels reach the Arrow cache."""
-    prompt_history, pil_images, completions = split_vlm_preference_row(features, "VLM preference row")
+    """Each side chat-templated whole; the images stored as :func:`encode_conversation_images` gives them, the collator
+    expanding them."""
+    prompt_history, images, completions = split_vlm_preference_row(features, "VLM preference row")
     rendered = {
         f"{field}_text": render_vlm_text(processing_class, prompt_history + history)
         for field, history in completions.items()
     }
-    return {**rendered, "images": pil_images}
+    return {**rendered, "images": encode_conversation_images(images)}
 
 
-def render_vlm_preference_batch(
-    batch: dict[str, list[Any]], processing_class: ProcessorMixin, *, passthrough_raw_images: bool = True
-) -> dict[str, list[Any]]:
-    """Batched equivalent of :func:`render_vlm_preference_row`, passing undecoded image dicts straight through."""
+def render_vlm_preference_batch(batch: dict[str, list[Any]], processing_class: ProcessorMixin) -> dict[str, list[Any]]:
+    """Batched equivalent of :func:`render_vlm_preference_row`, storing each image via :func:`encode_conversation_images`."""
     n_rows = len(batch["chosen"])
     if n_rows == 0:
         return {"chosen_text": [], "rejected_text": [], "images": []}
@@ -416,12 +555,10 @@ def render_vlm_preference_batch(
     images_out: list[list[Any]] = []
     for idx in range(n_rows):
         row = {k: batch[k][idx] for k in batch_keys}
-        prompt_history, row_images, completions = split_vlm_preference_row(
-            row, "VLM preference row", passthrough_raw_images=passthrough_raw_images
-        )
+        prompt_history, row_images, completions = split_vlm_preference_row(row, "VLM preference row")
         chosen_texts.append(render_vlm_text(processing_class, prompt_history + completions["chosen"]))
         rejected_texts.append(render_vlm_text(processing_class, prompt_history + completions["rejected"]))
-        images_out.append(row_images)
+        images_out.append(encode_conversation_images(row_images))
     return {"chosen_text": chosen_texts, "rejected_text": rejected_texts, "images": images_out}
 
 
@@ -431,7 +568,6 @@ def tokenize_vlm_preference_batch(
     *,
     max_completion_length: int | None,
     eos_token_ids: frozenset[int] = frozenset(),
-    passthrough_raw_images: bool = True,
 ) -> dict[str, list[Any]]:
     """Batched equivalent of :func:`tokenize_vlm_preference_row` with single-call fast-tokenizer encoding."""
     n_rows = len(batch["chosen"])
@@ -450,13 +586,11 @@ def tokenize_vlm_preference_batch(
     render_fn = partial(render_vlm_text, processing_class)
     for idx in range(n_rows):
         row = {k: batch[k][idx] for k in batch_keys}
-        prompt_history, row_images, completions = split_vlm_preference_row(
-            row, "VLM SMPO row", passthrough_raw_images=passthrough_raw_images
-        )
+        prompt_history, row_images, completions = split_vlm_preference_row(row, "VLM SMPO row")
         p_text, c_texts = render_prompt_completions(render_fn, prompt_history, completions.items())
         prompt_texts.append(p_text)
         comp_text_groups.append(c_texts)
-        images_out.append(row_images)
+        images_out.append(encode_conversation_images(row_images))
 
     tokenizer = resolve_tokenizer(processing_class)
     all_comp_ids, overlaps = tokenize_completions_jointly_batch(
@@ -507,16 +641,16 @@ def prepare_vlm_reward_dataset(
     so ``DistributedRewardTrainer._prepare_dataset`` short-circuits in O(1)."""
     if not isinstance(dataset, Dataset) or _VLM_REWARD_RENDERED_COLUMNS.issubset(dataset.column_names):
         return dataset
-    work_ds = disable_image_decoding(dataset)
     rendered = coordinated_map(
-        work_ds,
+        dataset,
         render_vlm_preference_batch,
         num_proc=num_proc,
         batched=True,
-        remove_columns=[column for column in work_ds.column_names if column != MARGIN_COLUMN],
+        remove_columns=[column for column in dataset.column_names if column != MARGIN_COLUMN],
         desc=f"Rendering {split_name} VLM preference dataset",
-        features=vlm_preference_features(work_ds),
-        fn_kwargs={"processing_class": processing_class, "passthrough_raw_images": True},
+        features=vlm_preference_features(dataset),
+        fn_kwargs={"processing_class": processing_class},
+        decode_images=False,
     )
     if max_length is None:
         return rendered
@@ -572,21 +706,20 @@ def prepare_vlm_smpo_dataset(
         or not _VLM_RAW_PAIR_COLUMNS.issubset(dataset.column_names)
     ):
         return dataset
-    work_ds = disable_image_decoding(dataset)
     return coordinated_map(
-        work_ds,
+        dataset,
         tokenize_vlm_preference_batch,
         num_proc=num_proc,
         batched=True,
-        remove_columns=work_ds.column_names,
+        remove_columns=dataset.column_names,
         desc=f"Tokenizing {split_name} dataset",
         features=VLM_SMPO_FEATURES,
         fn_kwargs={
             "processing_class": processing_class,
             "max_completion_length": max_completion_length,
             "eos_token_ids": eos_token_ids,
-            "passthrough_raw_images": True,
         },
+        decode_images=False,
     )
 
 
@@ -623,9 +756,9 @@ def tokenize_vlm_preference_row(
     eos_token_ids: frozenset[int] = frozenset(),
 ) -> dict[str, Any]:
     """Completions split off by the text pipeline's prefix strip and tokenized as :func:`tokenize_preference_row` does;
-    the prompt stays text plus PIL images for the collator, which refuses an over-length one, so ``max_prompt_length``
-    and ``truncation_mode`` bound nothing here."""
-    prompt_history, pil_images, completions = split_vlm_preference_row(features, "VLM SMPO row")
+    the prompt stays text plus its images (:func:`encode_conversation_images`) for the collator, which refuses an
+    over-length one, so ``max_prompt_length`` and ``truncation_mode`` bound nothing here."""
+    prompt_history, images, completions = split_vlm_preference_row(features, "VLM SMPO row")
     prompt_text, completion_texts = render_prompt_completions(
         partial(render_vlm_text, processing_class), prompt_history, completions.items()
     )
@@ -639,7 +772,7 @@ def tokenize_vlm_preference_row(
     return {
         "prompt_text": prompt_text,
         PROMPT_OVERLAP_COLUMN: prompt_overlap,
-        "images": pil_images,
+        "images": encode_conversation_images(images),
         "chosen_input_ids": chosen_ids,
         "rejected_input_ids": rejected_ids,
     }
@@ -2066,32 +2199,38 @@ def prepare_preference_datasets(
 
 
 def _normalized_generative_row(row, tokenizer, max_length, tools_field=None, reasoning_effort_field=None):
-    """Normalized first: the raw test split still carries hub shapes :func:`prepare_generative_row` cannot template."""
-    return prepare_generative_row(
-        normalize_preference_row(row),
+    """The pair's replies as continuations and its prompt tokenized for generation. Normalized first: the raw test split
+    still carries hub shapes :func:`prepare_generative_row` cannot template."""
+    # On a copy: a key set on the map's own row is written as a column, and ``datasets`` would type the ``prompt``
+    # messages from each worker's first rows.
+    pair = normalize_preference_row(dict(row))
+    tokenized = prepare_generative_row(
+        pair,
         tokenizer=tokenizer,
         max_length=max_length,
         tools_field=tools_field,
         reasoning_effort_field=reasoning_effort_field,
     )
+    return {"chosen": pair["chosen"], "rejected": pair["rejected"], **tokenized}
 
 
 def _normalized_generative_batch(batch, tokenizer, max_length, tools_field=None, reasoning_effort_field=None):
     """Batched equivalent of :func:`_normalized_generative_row`."""
     n_rows = len(batch["chosen"])
     if n_rows == 0:
-        return {}
+        return {"chosen": [], "rejected": [], "input_ids": [], "attention_mask": []}
     batch_keys = tuple(batch.keys())
     norm_rows = [normalize_preference_row({k: batch[k][idx] for k in batch_keys}) for idx in range(n_rows)]
     norm_keys = tuple(dict.fromkeys((*batch_keys, "prompt")))
     norm_batch = {k: [row.get(k) for row in norm_rows] for k in norm_keys}
-    return prepare_generative_batch(
+    tokenized = prepare_generative_batch(
         norm_batch,
         tokenizer=tokenizer,
         max_length=max_length,
         tools_field=tools_field,
         reasoning_effort_field=reasoning_effort_field,
     )
+    return {"chosen": norm_batch["chosen"], "rejected": norm_batch["rejected"], **tokenized}
 
 
 def prepare_generative_dataset(
@@ -2114,4 +2253,175 @@ def prepare_generative_dataset(
         num_proc=num_proc,
         batched=True,
         desc="Preparing dataset for generation",
+    )
+
+
+def _map_across_ranks(
+    dataset: Dataset, local: bool, split_name: str, work: str, run_map: Callable[[], Dataset]
+) -> Dataset:
+    """COLLECTIVE: ``run_map()`` where this rank's split has ``work``; ``dataset`` rewritten unchanged, in step with
+    the maps of the ranks that have, where only other ranks' splits do; else ``dataset`` as it is. A pre-sharded corpus
+    holds ``work`` on some ranks' shards only, and the map is a collective."""
+    if not agree_probe_across_ranks(local, f"the {split_name} pairs", work):
+        return dataset
+    if local:
+        return run_map()
+    return retype_columns(
+        dataset, {}, f"Rewriting the {split_name} split unchanged, in step with the ranks with {work}"
+    )
+
+
+def retype_reward_replies(dataset: Dataset | IterableDataset, split_name: str) -> Dataset | IterableDataset:
+    """COLLECTIVE: ``dataset`` with each reply column ``List(Json)`` where the prompt's messages do not fit its type
+    and JSON text holds its values exactly, across ranks as :func:`_map_across_ranks` maps; an iterable split as it is.
+    A split TRL has prepared, holding ``chosen_ids`` and ``rejected_ids``, retypes nothing. TRL's reward tokenize map
+    writes prompt plus reply into the reply column, which ``datasets`` types as the reply's feature where every value
+    fits it, else from each worker's rows."""
+    if not isinstance(dataset, Dataset):
+        return dataset
+    features, targets = dataset.features, {}
+    prompt = features.get("prompt")
+    if not {"chosen_ids", "rejected_ids"} <= set(dataset.column_names):
+        for side in _REPLY_SIDES:
+            reply = features.get(side)
+            lists = isinstance(prompt, (List, LargeList)) and isinstance(reply, (List, LargeList))
+            if lists and not is_castable_to(prompt, reply) and is_json_exact(reply):
+                targets[side] = List(Json())
+    return _map_across_ranks(
+        dataset,
+        bool(targets),
+        split_name,
+        "reply columns to retype",
+        lambda: retype_columns(
+            dataset, targets, f"Typing {list(targets)} of the {split_name} pairs to hold their prompts"
+        ),
+    )
+
+
+def _extracted_pair(chosen: Any, rejected: Any) -> dict[str, Any]:
+    """TRL's ``extract_prompt`` of one pair: the start both replies share as ``prompt``. Raises on a message pair that
+    shares no leading message, whose empty prompt TRL's preparation fails on with no word of the cause."""
+    pair = extract_prompt({"chosen": chosen, "rejected": rejected})
+    if pair["prompt"] == []:
+        raise ValueError(
+            "A chosen/rejected pair with no prompt column shares no leading message, so TRL's extract_prompt leaves "
+            "it an empty prompt, which TRL's preparation cannot tokenize. extract_prompt compares whole messages, and "
+            "replies stored under types whose keys differ share none: each message read under the wider type carries "
+            "the keys the other lacks, as None. Store a prompt column, or both replies with the same keys."
+        )
+    return pair
+
+
+def extract_preference_prompts(
+    dataset: Dataset | IterableDataset, split_name: str, num_proc: int | None
+) -> Dataset | IterableDataset:
+    """COLLECTIVE: ``dataset``'s message pairs with no prompt column split as TRL's ``extract_prompt`` splits them, the
+    messages both replies start with written to ``prompt`` at ``chosen``'s type, which holds every one of them:
+    ``datasets`` would type a column a map writes from each worker's rows. Any other split as
+    :func:`_map_across_ranks` leaves it, an iterable one as it is. Raises where a pair shares no leading message."""
+    if not isinstance(dataset, Dataset):
+        return dataset
+    features = dataset.features
+    pairs = "prompt" not in features and all(
+        isinstance(features.get(side), (List, LargeList)) for side in _REPLY_SIDES
+    )
+    return _map_across_ranks(
+        dataset,
+        pairs,
+        split_name,
+        "prompts to extract",
+        lambda: coordinated_map(
+            keyed_by_fingerprint(dataset),
+            _extracted_pair,
+            desc=f"Extracting the {split_name} preference prompts",
+            num_proc=num_proc,
+            input_columns=list(_REPLY_SIDES),
+            features=Features({**features, "prompt": features["chosen"]}),
+        ),
+    )
+
+
+def _unpaired_rows(batch: dict[str, list]) -> dict[str, list]:
+    """TRL's KTO preparation of a batch of pairs: where the rows carry no prompt, the start chosen and rejected share
+    becomes it (:func:`_extracted_pair`); then the batch's desirable rows followed by its undesirable ones."""
+    if "prompt" not in batch:
+        pairs = [_extracted_pair(*sides) for sides in zip(batch["chosen"], batch["rejected"], strict=True)]
+        batch = {**batch, **{key: [pair[key] for pair in pairs] for key in ("chosen", "rejected", "prompt")}}
+    return _unpair_row(batch)
+
+
+def _find_completion_feature(chosen: Any, rejected: Any) -> Any | None:
+    """The one feature a ``completion`` column holds both replies under exactly, or None: the one
+    :func:`find_agreed_feature` finds, ``large_string`` for text beside ``large_string`` text, else ``List(Json)`` for
+    message lists of two types that JSON text holds exactly."""
+    agreed = find_agreed_feature([chosen, rejected])
+    if agreed is not None:
+        return agreed
+    if all(isinstance(side, Value) and side.dtype in ("string", "large_string") for side in (chosen, rejected)):
+        return Value("large_string")
+    lists = all(isinstance(side, (List, LargeList)) for side in (chosen, rejected))
+    if lists and is_json_exact(chosen) and is_json_exact(rejected):
+        return List(Json())
+    return None
+
+
+def _holds_reply_pairs(dataset: Dataset) -> bool:
+    return set(_REPLY_SIDES) <= set(dataset.column_names)
+
+
+def reject_unpairable_replies(dataset: Dataset, split_name: str) -> None:
+    """COLLECTIVE: raises on every rank where a rank's ``chosen``/``rejected`` replies have no type one completion
+    column holds both under exactly (:func:`_find_completion_feature`)."""
+    reason = None
+    if _holds_reply_pairs(dataset):
+        chosen, rejected = (dataset.features[side] for side in _REPLY_SIDES)
+        if _find_completion_feature(chosen, rejected) is None:
+            reason = (
+                f"KTO unpairs each chosen/rejected pair into one completion column, and no type holds both replies "
+                f"exactly: chosen is {chosen} and rejected is {rejected}. Message lists of two types are written as "
+                "JSON text, which would change a float, bytes or date field they hold, and replies that are not both "
+                "message lists must both be text or share one type. Store both replies under one type, or that field "
+                "as text."
+            )
+    reject_across_ranks(reason, f"Unpairing the {split_name} preference pairs for KTO", ValueError)
+
+
+def _unpaired_split(dataset: Dataset, split_name: str, num_proc: int | None) -> Dataset:
+    """COLLECTIVE: the map of :func:`unpair_preference_split` over a split holding pairs."""
+    chosen, rejected = (dataset.features[side] for side in _REPLY_SIDES)
+    extras = {name: feature for name, feature in dataset.features.items() if name not in ("prompt", *_REPLY_SIDES)}
+    prompt = dataset.features.get("prompt", chosen)
+    completion = _find_completion_feature(chosen, rejected)
+    features = Features({"prompt": prompt, "completion": completion, "label": Value("bool"), **extras})
+    return coordinated_map(
+        keyed_by_fingerprint(dataset),
+        _unpaired_rows,
+        desc=f"Unpairing the {split_name} preference pairs for KTO",
+        num_proc=num_proc,
+        cache_key_extras={"num_proc": num_proc},
+        batched=True,
+        remove_columns=dataset.column_names,
+        features=features,
+    )
+
+
+def unpair_preference_split(
+    dataset: Dataset | IterableDataset, split_name: str, num_proc: int | None
+) -> Dataset | IterableDataset:
+    """COLLECTIVE: ``dataset``'s chosen/rejected pairs as TRL's KTO preparation unpairs them, the prompt at the prompt
+    column's feature (chosen's where it is extracted) and the completion at :func:`_find_completion_feature`'s; any
+    other split as :func:`_map_across_ranks` leaves it, an iterable one as it is. Raises as
+    :func:`reject_unpairable_replies` does, or where a message pair with no prompt column shares no leading message.
+    Each worker unpairs its shard batch by batch, so the order, whose neighboring rows the KL completions pair, is TRL's
+    at the worker count this rank maps with: ``num_proc``, or its ``1/LOCAL_WORLD_SIZE`` share on a pre-sharded
+    corpus's rank other than the load rank."""
+    if not isinstance(dataset, Dataset):
+        return dataset
+    reject_unpairable_replies(dataset, split_name)
+    return _map_across_ranks(
+        dataset,
+        _holds_reply_pairs(dataset),
+        split_name,
+        "pairs to unpair",
+        lambda: _unpaired_split(dataset, split_name, num_proc),
     )

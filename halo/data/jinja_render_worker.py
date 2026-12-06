@@ -209,6 +209,38 @@ def _render_chat_worker_slice(cfg: dict[str, Any], table: pa.Table, start: int, 
     )
 
 
+def _shared_message_prefix_len(a: list[dict[str, Any]], b: list[dict[str, Any]]) -> int:
+    n = 0
+    for x, y in zip(a, b, strict=False):
+        if x.get("role") != y.get("role") or x.get("content") != y.get("content"):
+            break
+        n += 1
+    return n
+
+
+def _normalize_preference_row(row: dict[str, Any]) -> dict[str, Any]:
+    chosen, rejected = row["chosen"], row["rejected"]
+    prompt = _conv.as_conversation(row.get("prompt"))
+    if not prompt:
+        prompt = list(chosen[: _shared_message_prefix_len(chosen, rejected)])
+        if not prompt:
+            raise ValueError(
+                "Preference row has no 'prompt' and chosen/rejected share no leading messages to extract one from."
+            )
+    for field in ("chosen", "rejected"):
+        completion = row[field]
+        if _shared_message_prefix_len(completion, prompt) == len(prompt):
+            completion = completion[len(prompt) :]
+        if not completion or completion[-1].get("role") != "assistant":
+            raise ValueError(
+                f"Preference row '{field}' is not an assistant continuation after prompt normalization: "
+                f"roles={[m.get('role') for m in row[field]]}"
+            )
+        row[field] = completion
+    row["prompt"] = prompt
+    return row
+
+
 def _render_pref_worker_slice(cfg: dict[str, Any], table: pa.Table, start: int, end: int) -> pa.Table:
     compiled = _compile_jinja_template(cfg["template_str"])
     render_ctx = {**_BASE_RENDER_KWARGS, **cfg["special_tokens"]}
@@ -221,7 +253,7 @@ def _render_pref_worker_slice(cfg: dict[str, Any], table: pa.Table, start: int, 
     full_chosen_texts: list[str] = []
     full_rejected_texts: list[str] = []
     for idx in range(n_rows):
-        row = _conv.normalize_preference_row({col: slice_dict[col][idx] for col in needed})
+        row = _normalize_preference_row({col: slice_dict[col][idx] for col in needed})
         for field in ("prompt", "chosen", "rejected"):
             _conv.reject_image_content(row[field], f"preference field '{field}'")
         p_msgs = row["prompt"]

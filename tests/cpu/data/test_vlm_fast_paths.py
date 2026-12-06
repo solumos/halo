@@ -407,10 +407,10 @@ def test_prepare_vlm_dataset_preserves_raw_jpeg_bytes_and_matches_row_processor(
         features=Features({"image": ImageFeature(mode="RGB")}),
     )
     assert disable_image_decoding(rgb_ds) is rgb_ds
-    with pytest.raises(ValueError, match="Unsupported image format"):
-        decode_image_part({"type": "image", "image": {"bytes": b"", "path": None}}, passthrough_raw_images=True)
-    with pytest.raises(ValueError, match="Unsupported image format"):
-        decode_image_part({"type": "image", "image": {"bytes": None, "path": ""}}, passthrough_raw_images=True)
+    with pytest.raises((ValueError, OSError)):
+        decode_image_part({"type": "image", "image": {"bytes": b"", "path": None}})
+    with pytest.raises((ValueError, OSError)):
+        decode_image_part({"type": "image", "image": {"bytes": None, "path": ""}})
 
     args = types.SimpleNamespace(
         assistant_message_template="<|im_start|>assistant\n",
@@ -427,9 +427,11 @@ def test_prepare_vlm_dataset_preserves_raw_jpeg_bytes_and_matches_row_processor(
 
     with monkeypatch.context() as mp:
         mp.setattr(
-            ImageFeature,
-            "decode_example",
-            lambda *a, **kw: (_ for _ in ()).throw(AssertionError("prepare_vlm_dataset must not decode JPEG images")),
+            Image.Image,
+            "save",
+            lambda *a, **kw: (_ for _ in ()).throw(
+                AssertionError("prepare_vlm_dataset must not re-encode clean JPEGs")
+            ),
         )
         mapped = prepare_vlm_dataset(raw_ds, args, proc, tok, 256, 1, eos_token_ids=eos_ids)
 
@@ -444,7 +446,8 @@ def test_prepare_vlm_dataset_preserves_raw_jpeg_bytes_and_matches_row_processor(
         got_row = mapped["train"][idx]
         got_hist = [{k: v for k, v in msg.items() if v is not None} for msg in got_row["history"]]
         assert got_hist == legacy_row["history"]
-        assert np.array_equal(np.asarray(got_row["images"][0]), np.asarray(legacy_row["images"][0]))
+        legacy_pil = ImageFeature().decode_example(legacy_row["images"][0])
+        assert np.array_equal(np.asarray(got_row["images"][0]), np.asarray(legacy_pil))
 
 
 def test_prepare_vlm_smpo_and_reward_preserve_jpeg_and_match_row_reference(monkeypatch, tmp_path) -> None:
@@ -481,9 +484,11 @@ def test_prepare_vlm_smpo_and_reward_preserve_jpeg_and_match_row_reference(monke
 
     with monkeypatch.context() as mp:
         mp.setattr(
-            ImageFeature,
-            "decode_example",
-            lambda *a, **kw: (_ for _ in ()).throw(AssertionError("VLM preference prep must not decode JPEG images")),
+            Image.Image,
+            "save",
+            lambda *a, **kw: (_ for _ in ()).throw(
+                AssertionError("VLM preference prep must not re-encode clean JPEGs")
+            ),
         )
         smpo_ds = prepare_vlm_smpo_dataset(
             raw_pref, proc, max_completion_length=32, eos_token_ids=eos_ids, num_proc=1, split_name="train"
@@ -514,7 +519,8 @@ def test_prepare_vlm_smpo_and_reward_preserve_jpeg_and_match_row_reference(monke
         assert got_smpo["prompt_overlap"] == ref_smpo["prompt_overlap"]
         assert got_smpo["chosen_input_ids"] == ref_smpo["chosen_input_ids"]
         assert got_smpo["rejected_input_ids"] == ref_smpo["rejected_input_ids"]
-        assert np.array_equal(np.asarray(got_smpo["images"][0]), np.asarray(ref_smpo["images"][0]))
+        ref_smpo_pil = ImageFeature().decode_example(ref_smpo["images"][0])
+        assert np.array_equal(np.asarray(got_smpo["images"][0]), np.asarray(ref_smpo_pil))
 
     for out_idx, orig_idx in enumerate((0, 1, 3)):
         ref_rew = render_vlm_preference_row(raw_pref[orig_idx], proc)
@@ -522,7 +528,8 @@ def test_prepare_vlm_smpo_and_reward_preserve_jpeg_and_match_row_reference(monke
         assert got_rew["chosen_text"] == ref_rew["chosen_text"]
         assert got_rew["rejected_text"] == ref_rew["rejected_text"]
         assert got_rew["margin"] == pytest.approx(raw_pref[orig_idx]["margin"])
-        assert np.array_equal(np.asarray(got_rew["images"][0]), np.asarray(ref_rew["images"][0]))
+        ref_rew_pil = ImageFeature().decode_example(ref_rew["images"][0])
+        assert np.array_equal(np.asarray(got_rew["images"][0]), np.asarray(ref_rew_pil))
 
 
 def test_audit_self_distill_vlm_batch_matches_row_alignment_contract() -> None:
