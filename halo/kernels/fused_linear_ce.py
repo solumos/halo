@@ -20,10 +20,10 @@ from halo.kernels.fp32_matmul import mm_fp32, to_autocast_dtype
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.kernels.triton_launch import launch_triton_kernel
 
-# 3,072 rows x 262,144 vocab is 1.5 GiB in bf16 on 80 GiB GPUs; >=120 GiB GPUs (H200/B200/B300) promote to 8,192 rows
-# (4.0 GiB), keeping completion batches up to 8,192 active rows in one single chunk without a 2.95 GiB fp32 d_weight.
+# 3,072 rows x 262,144 vocab is 1.5 GiB in bf16 on 80 GiB GPUs; >=120 GiB GPUs (H200/B200/B300) promote to 10,240 rows
+# (5.0 GiB), keeping 2048x5 completion batches in one chunk without the 2.95 GiB fp32 d_weight accumulator.
 DEFAULT_FLCE_CHUNK_ROWS = 3072
-_LARGE_VRAM_FLCE_CHUNK_ROWS = 8192
+_LARGE_VRAM_FLCE_CHUNK_ROWS = 10240
 _LARGE_VRAM_MIN_BYTES = 120 * 2**30
 # Up to 5,632 rows (2.8 GiB in bf16 at 262k vocab) avoids allocating the 2.95 GB fp32 grad_weight accumulator when a
 # default-chunk call fits in one chunk (lower peak memory than 2 chunks + fp32 accum and cuts 16 GB of HBM traffic).
@@ -32,6 +32,8 @@ _SINGLE_CHUNK_LOGITS_BUDGET_BYTES = int(2.8 * 2**30)
 # Below this row count on CUDA (when not pre-compacted asynchronously before backbone forward), projecting all rows and
 # masking ignored targets inside the CE kernel avoids a full-stream torch.nonzero GPU->CPU synchronization.
 _NO_COMPACT_MAX_ROWS = 2048
+# Async side-stream compaction before backbone forward pays off from 2048x1 (+1.8 ms on H200); 1024x1 stays uncompacted.
+_PRECOMPACT_MIN_ROWS = 1025
 _CHUNK_ALIGN = 128
 _BLOCK_V = 8192
 _NUM_WARPS = 16
@@ -102,7 +104,7 @@ def build_label_compaction(
 ) -> PrecompactedLabels | None:
     """Launch non-blocking side-stream compaction of non-ignored target indices before backbone forward."""
     src = shift_labels if shift_labels is not None else labels
-    if src is None or not src.is_cuda or src.numel() <= _NO_COMPACT_MAX_ROWS:
+    if src is None or not src.is_cuda or src.numel() < _PRECOMPACT_MIN_ROWS:
         return None
     device = src.device
     current = torch.cuda.current_stream(device)
@@ -579,8 +581,8 @@ class _CoarseChunkFusedLinearCE(torch.autograd.Function):
             (min(effective_chunk, n_active), weight_c.shape[0]), dtype=hidden.dtype, device=hidden.device
         )
 
-        loss_sum = torch.zeros((), dtype=torch.float32, device=hidden.device)
-        correct_sum = torch.zeros((), dtype=torch.int64, device=hidden.device) if return_accuracy else None
+        loss_sum: torch.Tensor | None = None
+        correct_sum: torch.Tensor | None = None
         chunk_fn = _chunk_ce_fwd_bwd_cuda if hidden.is_cuda else _chunk_ce_fwd_bwd_torch
 
         for start in range(0, n_active, effective_chunk):
@@ -599,9 +601,17 @@ class _CoarseChunkFusedLinearCE(torch.autograd.Function):
                 return_accuracy=return_accuracy,
                 grad_scale=inv_denom if fold_inv_denom else None,
             )
-            loss_sum.add_(chunk_losses.sum())
-            if correct_sum is not None and chunk_correct is not None:
-                correct_sum.add_(chunk_correct.sum(dtype=torch.int64))
+            chunk_loss_total = chunk_losses.sum()
+            if loss_sum is None:
+                loss_sum = chunk_loss_total
+            else:
+                loss_sum.add_(chunk_loss_total)
+            if return_accuracy and chunk_correct is not None:
+                chunk_correct_total = chunk_correct.sum(dtype=torch.int64)
+                if correct_sum is None:
+                    correct_sum = chunk_correct_total
+                else:
+                    correct_sum.add_(chunk_correct_total)
 
             if d_active is not None:
                 torch.mm(logits, weight_c, out=d_active[start:end])
@@ -614,6 +624,7 @@ class _CoarseChunkFusedLinearCE(torch.autograd.Function):
                 d_weight_direct = torch.mm(logits.T, h_chunk)
         del logits_buf
 
+        assert loss_sum is not None
         loss = loss_sum * inv_denom
         if correct_sum is None:
             token_accuracy = torch.zeros((), dtype=torch.float32, device=hidden.device)
@@ -746,7 +757,7 @@ def warm_fused_linear_ce_kernels(
                     grad_scale=scale_arg,
                 )
     precomp = build_label_compaction(
-        labels=torch.zeros((1, _NO_COMPACT_MAX_ROWS + 1), dtype=torch.long, device=device), shift_labels=None
+        labels=torch.zeros((1, _PRECOMPACT_MIN_ROWS), dtype=torch.long, device=device), shift_labels=None
     )
     if precomp is not None:
         precomp.done_event.synchronize()

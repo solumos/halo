@@ -36,25 +36,22 @@ _SUPPORTED_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 
 def supports_triple_rmsnorm(
     x: torch.Tensor,
-    w1: torch.Tensor,
-    w2: torch.Tensor,
+    w1: torch.Tensor | None,
+    w2: torch.Tensor | None,
     router_scale: torch.Tensor | None = None,
     router_root_size: torch.Tensor | None = None,
 ) -> bool:
     """Whether ``(x, w1, w2)`` qualifies for hybrid 0-ULP triple-RMSNorm on CUDA."""
-    if not uses_gemma4_fused_layer():
+    if not x.is_cuda or x.ndim < 1:
         return False
-    if not (x.is_cuda and w1.is_cuda and w2.is_cuda):
+    hidden = x.shape[-1]
+    if not (0 < hidden <= _MAX_NORM_BLOCK_H and x.numel() // hidden >= _TRIPLE_NORM_MIN_ROWS):
+        return False
+    if w1 is None or w2 is None or not (w1.is_cuda and w2.is_cuda) or not uses_gemma4_fused_layer():
         return False
     if x.dtype not in _SUPPORTED_DTYPES or w1.dtype != x.dtype or w2.dtype != x.dtype:
         return False
-    hidden = x.shape[-1]
-    if not (
-        0 < hidden <= _MAX_NORM_BLOCK_H
-        and x.numel() // hidden >= _TRIPLE_NORM_MIN_ROWS
-        and w1.shape == (hidden,)
-        and w2.shape == (hidden,)
-    ):
+    if not (w1.shape == (hidden,) and w2.shape == (hidden,)):
         return False
     return router_scale is None or (
         router_scale.is_cuda

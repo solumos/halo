@@ -68,9 +68,9 @@ _MULTI_TENSOR_LAUNCH_CAPABILITIES = frozenset({(9, 0), (10, 0), (10, 3), (12, 0)
 # costs about what a lone launch's program does; more would leave a launch of small tensors too few programs to fill
 # the GPU.
 _BLOCKS_PER_PROGRAM = 16
-# 64K registers over 2,048 threads, a lone tensor's launch's count. Uncapped, the per-tensor scalars a program holds
-# across its blocks take 48, and an SM fits 5 programs instead of 8.
-_ADAM_MAX_REGISTERS = 32
+# 48 regs/thread fits 5 programs/SM (40 warps/SM on SM90/SM100) without spilling per-tensor scalars to local memory
+# (+12.2% HBM bandwidth over 32 regs on H200, bit-identical).
+_ADAM_MAX_REGISTERS = 48
 # fp32 AdamW holds wider 32-bit vectors plus 4 base pointers; 64 regs fits 4 programs/SM without local-memory spills.
 _ADAM_FP32_MAX_REGISTERS = 64
 # Triton's launcher specializes an integer argument as divisible when it is a multiple of this, and a pointer
@@ -663,9 +663,10 @@ def _fill_steady_tables(
     idx_np[4, :] = g_offsets
 
     states = chunk.states
+    step0 = states[0]["step"]
+    all_same_step = all(st["step"] == step0 for st in states)
     if not chunk.is_fp32:
-        step0 = states[0]["step"]
-        if all(st["step"] == step0 for st in states):
+        if all_same_step:
             step_seed = step_seeds.get(step0)
             if step_seed is None:
                 step_seed = sr_step_seed(_SR_KEY, step0)
@@ -684,8 +685,8 @@ def _fill_steady_tables(
 
     hp_np = packed_buf[hp_start:total_elems].view(torch.float32).view(_HPARAM_ROWS, n_upd).numpy()
     for group, start, end in chunk.hparam_runs:
-        run_step = states[start]["step"]
-        if all(states[col]["step"] == run_step for col in range(start + 1, end)):
+        run_step = step0 if all_same_step else states[start]["step"]
+        if all_same_step or all(states[col]["step"] == run_step for col in range(start + 1, end)):
             beta1, beta2, step_size, bc2_sqrt, eps, wd_factor = _step_hparams(group, run_step)
             bc2_term = 1.0 / bc2_sqrt if chunk.is_fp32 else bc2_sqrt
             hparams = (beta1, beta2, step_size, bc2_term, eps, wd_factor, 1.0 - beta1, 1.0 - beta2)
@@ -1097,6 +1098,15 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                 all_states=tuple(all_states),
             )
         return loss
+
+    def zero_grad(self, set_to_none: bool = True) -> None:
+        if not set_to_none:
+            super().zero_grad(set_to_none=False)
+            return
+        for group in self.param_groups:
+            for p in group["params"]:
+                if p.grad is not None:
+                    p.grad = None
 
     def settle_step(self, skipped: bool) -> None:
         super().settle_step(skipped)

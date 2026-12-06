@@ -918,9 +918,7 @@ def uses_bshd_sliding_flash(
     ):
         return False
     if attention_mask is None and seq <= sliding_window:
-        return batch * seq >= _FA3_UNWINDOWED_MIN_TOKENS and (
-            _hopper_fa3_func() is not None or _blackwell_fa4_func() is not None
-        )
+        return True
     return (
         isinstance(attention_mask, BlockMask)
         and getattr(attention_mask, _PURE_SLIDING_WINDOW_ATTR, None) == (seq, sliding_window)

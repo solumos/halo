@@ -19,6 +19,8 @@ _MAX_CACHE_ENTRIES = 1024
 _ALIGN_MASK = 15
 
 _get_current_raw_stream = getattr(torch._C, "_cuda_getCurrentRawStream", None)
+_get_current_device = getattr(torch._C, "_cuda_getDevice", None)
+_TORCH_CURRENT_DEVICE = torch.cuda.current_device
 _triton_knobs_runtime = getattr(getattr(triton, "knobs", None), "runtime", None)
 _launch_enter_hook = getattr(_triton_knobs_runtime, "launch_enter_hook", None)
 _launch_exit_hook = getattr(_triton_knobs_runtime, "launch_exit_hook", None)
@@ -203,7 +205,7 @@ def launch_triton_kernel(
     """Launch ``kernel`` with ``grid`` and positional ``args``, hitting a cached ``CompiledKernel.run`` when safe."""
     if (
         _get_current_raw_stream is None
-        or not isinstance(kernel, JITFunction)
+        or (id(kernel) not in _kernel_meta_cache and not isinstance(kernel, JITFunction))
         or not uses_triton_direct_launch()
         or _hooks_or_debug_active(kernel)
     ):
@@ -228,7 +230,16 @@ def launch_triton_kernel(
     key = _build_cache_key(kernel, device_idx, args, meta, constexprs, num_warps, num_stages, maxnreg, num_ctas)
     entry = _direct_cache.get(key)
     if entry is not None:
-        if torch.cuda.current_device() != device_idx:
+        cur_dev = (
+            _get_current_device()
+            if (
+                _get_current_device is not None
+                and torch.cuda.is_initialized()
+                and torch.cuda.current_device is _TORCH_CURRENT_DEVICE
+            )
+            else torch.cuda.current_device()
+        )
+        if cur_dev != device_idx:
             _direct_launch_stats["fallbacks"] += 1
             return _fallback_launch(kernel, grid, args, constexprs, num_warps, num_stages, maxnreg, num_ctas)
         g0 = grid[0]
