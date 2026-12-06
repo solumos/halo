@@ -868,8 +868,14 @@ def test_defer_param_grad_scale_composes_and_reuses_steady_plan(monkeypatch, cap
     assert opt._step_plan is plan1
     assert {r[1] for r in recorded} == {0.5, 0.125}
 
-    # settle_step(skipped=False) keeps steady plan; settle_step(skipped=True) invalidates plan and param cache.
+    # settle_step(skipped=False) keeps steady plan; armed settle_step(skipped=True) invalidates plan and cache.
     opt.settle_step(False)
+    assert opt._step_plan is plan1
+    opt.skip_next_step_if(torch.tensor(True))
+    pa.grad = torch.ones_like(pa)
+    pb.grad = torch.ones_like(pb)
+    opt.defer_param_grad_scale(ep_subset, 0.25)
+    opt.step()
     assert opt._step_plan is plan1
     opt.settle_step(True)
     assert opt._step_plan is None and opt._param_cache == {}

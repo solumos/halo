@@ -156,9 +156,11 @@ def test_lce_forward_hoists_active_row_compaction_before_model_forward(monkeypat
             self.lm_head = torch.nn.Linear(8, 16, bias=False)
             self.model = _FakeBackbone()
 
-    def fake_select(target, ignore_index):
-        order.append("select_active_rows")
-        return torch.arange(256, dtype=torch.long), 256
+    sentinel = object()
+
+    def fake_launch_async(shift_labels, ignore_index):
+        order.append("launch_async_compaction")
+        return sentinel
 
     seen_precomputed = []
 
@@ -170,15 +172,16 @@ def test_lce_forward_hoists_active_row_compaction_before_model_forward(monkeypat
     monkeypatch.setattr(
         cross_entropy, "_resolve_fused_scoring", lambda model, skip, has_labels: (True, cross_entropy.HeadTransform())
     )
-    monkeypatch.setattr(cross_entropy, "_select_active_rows", fake_select)
+    monkeypatch.setattr(cross_entropy, "_launch_async_label_compaction", fake_launch_async)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
     monkeypatch.setattr(cross_entropy, "LigerForCausalLMLoss", fake_lce_loss)
     monkeypatch.setattr(cross_entropy, "resolve_cache_name", lambda fn: "past_key_values")
     lce_fwd = cross_entropy.build_lce_forward()
     m = _FakeModel()
     labels = torch.arange(512, dtype=torch.long).unsqueeze(0).as_subclass(_FakeCudaTensor)
     lce_fwd(m, labels=labels, skip_logits=True)
-    assert order == ["select_active_rows", "model", "loss"], order
-    assert seen_precomputed[0][1:] == (256, 512)
+    assert order == ["launch_async_compaction", "model", "loss"], order
+    assert seen_precomputed[0] is sentinel
 
 
 

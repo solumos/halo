@@ -791,9 +791,8 @@ class _FusedRMSNorm(torch.autograd.Function):
     def forward(
         ctx, x: torch.Tensor, weight: torch.Tensor, eps: float, llama_cast: bool, offset_one: bool
     ) -> torch.Tensor:
-        y, x2d, w, rstd, x_row_stride = _rms_norm_fwd(x, weight, eps, llama_cast, offset_one, save_rstd=True)
+        y, x2d, w, rstd, _ = _rms_norm_fwd(x, weight, eps, llama_cast, offset_one, save_rstd=True)
         ctx.save_for_backward(x2d, w, rstd)
-        ctx.x_row_stride = x_row_stride
         ctx.llama_cast = llama_cast
         ctx.offset_one = offset_one
         return y
@@ -810,7 +809,8 @@ class _FusedRMSNorm(torch.autograd.Function):
             return dx, dw, None, None, None
 
         dy2d, dy_row_stride = _as_strided_2d(grad_out)
-        x_row_stride = ctx.x_row_stride
+        # Re-derive stride on unpacked x2d: save_on_cpu activation offloading repacks strided tensors contiguously.
+        x2d, x_row_stride = _as_strided_2d(x2d)
         block_m, block_h, num_warps = _launch_shape(hidden)
         rows_per_cta, n_ctas = _bwd_grid(x2d.device, n_rows, block_m, num_warps, compute_dw)
         dx = torch.empty(grad_out.shape, device=x2d.device, dtype=x2d.dtype) if compute_dx else x2d
@@ -1232,7 +1232,6 @@ class _DualLlamaRmsNormSplit(torch.autograd.Function):
         ctx.set_materialize_grads(False)
         ctx.save_for_backward(x2d, wq, wkv, rstd_pair)
         ctx.in_shape = qkv_a.shape
-        ctx.x_row_stride = x_row_stride
         ctx.dims = (d_q, d_kv, d_rot)
         return y_q, y_kv, y_rot
 
@@ -1258,9 +1257,10 @@ class _DualLlamaRmsNormSplit(torch.autograd.Function):
 
         rstd_q = rstd_pair[0]
         rstd_kv = rstd_pair[1]
-        dy_q2d, dy_q_stride = _as_strided_2d(grad_q) if has_dq else (x2d, ctx.x_row_stride)
-        dy_kv2d, dy_kv_stride = _as_strided_2d(grad_kv) if has_dkv else (x2d, ctx.x_row_stride)
-        dy_rot2d, dy_rot_stride = _as_strided_2d(grad_rot) if has_drot else (x2d, ctx.x_row_stride)
+        x2d, x_row_stride = _as_strided_2d(x2d)
+        dy_q2d, dy_q_stride = _as_strided_2d(grad_q) if has_dq else (x2d, x_row_stride)
+        dy_kv2d, dy_kv_stride = _as_strided_2d(grad_kv) if has_dkv else (x2d, x_row_stride)
+        dy_rot2d, dy_rot_stride = _as_strided_2d(grad_rot) if has_drot else (x2d, x_row_stride)
         block_q, block_kv, block_rot, num_warps = _dual_split_launch_shape(d_q, d_kv, d_rot)
         compute_any_dw = compute_dw_q or compute_dw_kv
         # Use up to 4 CTAs/SM at >= 4k rows so narrow dual_rms (1280 cols) reaches 16 warps/SM on B300 while
@@ -1296,7 +1296,7 @@ class _DualLlamaRmsNormSplit(torch.autograd.Function):
             dy_q_stride,
             dy_kv_stride,
             dy_rot_stride,
-            ctx.x_row_stride,
+            x_row_stride,
             d_q,
             d_kv,
             d_rot,
@@ -1322,7 +1322,7 @@ class _DualLlamaRmsNormSplit(torch.autograd.Function):
             dy_q_stride,
             dy_kv_stride,
             dy_rot_stride,
-            ctx.x_row_stride,
+            x_row_stride,
             d_q,
             d_kv,
             d_rot,

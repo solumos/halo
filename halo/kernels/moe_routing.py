@@ -118,6 +118,7 @@ def _moe_routing_bwd_kernel(
     EVEN_E: tl.constexpr,
     USE_SOFTMAX: tl.constexpr,
     NORM_TOPK_PROB: tl.constexpr,
+    HAS_LOGITS: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
     row_stride = E_PAD if EVEN_E else num_experts
@@ -140,9 +141,9 @@ def _moe_routing_bwd_kernel(
 
     if USE_SOFTMAX:
         # Under normalized top-k softmax, dot = sum_k r_k * d_raw_k = dot_term * (denom - sum_r) / denom.
-        # Whenever denom == sum_r in fp32 (all rows with sum_r >= ~1.7e-13 at eps=1e-20, or eps==0), dot == 0
-        # identically and non-selected experts receive exact 0 without reading logits_ptr at all.
-        if NORM_TOPK_PROB and (denom == sum_r):
+        # Whenever HAS_LOGITS is False (norm_eps == 0.0) or denom == sum_r in fp32 (all finite rows with
+        # sum_r >= ~1.7e-13 at eps=1e-20), dot == 0 identically and we never read logits_ptr (including on NaN rows).
+        if NORM_TOPK_PROB and ((not HAS_LOGITS) or (denom == sum_r)):
             d_logits = tl.zeros([E_PAD], dtype=tl.float32)
             for k in tl.static_range(TOP_K):
                 idx_k = tl.load(topk_idx_ptr + base_k + k)
@@ -320,7 +321,8 @@ class _FusedMoERouting(torch.autograd.Function):
         grad_logits = torch.empty((n_tokens, num_experts), dtype=ctx.logits_dtype, device=grad_w_c.device)
 
         if n_tokens > 0:
-            logits_buf = saved_logits if saved_logits is not None else grad_logits
+            has_logits = saved_logits is not None
+            logits_buf = saved_logits if has_logits else grad_logits
             dev_idx = (grad_w_c.device.index or 0) if grad_w_c.device.type == "cuda" else -1
             align_or = (
                 grad_w_c.data_ptr()
@@ -339,6 +341,7 @@ class _FusedMoERouting(torch.autograd.Function):
                 ctx.top_k,
                 ctx.use_softmax,
                 ctx.norm_topk_prob,
+                has_logits,
             )
             runtime_args = (
                 grad_w_c,
@@ -367,6 +370,7 @@ class _FusedMoERouting(torch.autograd.Function):
                         "EVEN_E": num_experts == e_pad,
                         "USE_SOFTMAX": ctx.use_softmax,
                         "NORM_TOPK_PROB": ctx.norm_topk_prob,
+                        "HAS_LOGITS": has_logits,
                         "num_warps": _routing_num_warps(e_pad),
                     },
                 )
