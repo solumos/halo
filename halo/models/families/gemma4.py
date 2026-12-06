@@ -15,6 +15,7 @@ from halo.kernels.fused_glu import GluCombine
 from halo.kernels.fused_rotary import (
     fused_rotary_bshd_to_bhsd,
     fused_rotary_qk_bshd_to_bhsd,
+    fused_rotary_qk_bshd_to_gh_bhsd,
     supports_fused_rotary,
     warm_fused_rotary_kernels,
 )
@@ -23,6 +24,11 @@ from halo.kernels.gemma4_norms import (
     supports_triple_rmsnorm,
     triple_rmsnorm,
     warm_gemma4_norm_kernels,
+)
+from halo.models.attention.sdpa_flex_sliding import (
+    flex_sliding_attention,
+    uses_bshd_sliding_flash,
+    uses_gh_tiled_wide,
 )
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.kernel_warmups import register_kernel_warmup
@@ -90,6 +96,15 @@ def _gemma4_attention_forward(
     hidden_shape = (*input_shape, -1, self.head_dim)
     cos, sin = position_embeddings
 
+    impl = self.config._attn_implementation
+    if self.__dict__.get("_halo_attn_impl") == impl:
+        attention_interface = self.__dict__["_halo_attn_fn"]
+    else:
+        attention_interface = ALL_ATTENTION_FUNCTIONS.get_interface(impl, modeling_gemma4.eager_attention_forward)
+        self.__dict__["_halo_attn_impl"] = impl
+        self.__dict__["_halo_attn_fn"] = attention_interface
+
+    dropout = self.attention_dropout if self.training else 0.0
     query_states = self.q_norm(self.q_proj(hidden_states).view(hidden_shape))
 
     if self.is_kv_shared_layer:
@@ -100,7 +115,40 @@ def _gemma4_attention_forward(
         value_states = self.v_proj(hidden_states).view(hidden_shape) if self.v_proj is not None else key_states
 
         key_normed = self.k_norm(key_states)
-        query_states, key_states = fused_rotary_qk_bshd_to_bhsd(query_states, key_normed, cos, sin)
+        is_flex_sliding = attention_interface is flex_sliding_attention and cache is None and not self.store_full_length_kv
+        if is_flex_sliding and uses_gh_tiled_wide(
+            self,
+            query_states.shape[0],
+            query_states.shape[1],
+            query_states.shape[2],
+            key_normed.shape[2],
+            self.head_dim,
+            query_states.dtype,
+            query_states.device,
+            attention_mask,
+            self.sliding_window,
+            dropout,
+            kwargs,
+        ):
+            query_states, key_states = fused_rotary_qk_bshd_to_gh_bhsd(query_states, key_normed, cos, sin)
+        else:
+            emit_bshd = is_flex_sliding and uses_bshd_sliding_flash(
+                self,
+                query_states.shape[0],
+                query_states.shape[1],
+                query_states.shape[2],
+                key_normed.shape[2],
+                self.head_dim,
+                query_states.dtype,
+                query_states.device,
+                attention_mask,
+                self.sliding_window,
+                dropout,
+                kwargs,
+            )
+            query_states, key_states = fused_rotary_qk_bshd_to_bhsd(
+                query_states, key_normed, cos, sin, contiguous_bshd=emit_bshd
+            )
         value_states = self.v_norm(value_states).transpose(1, 2)
 
         if cache is not None:
@@ -109,21 +157,13 @@ def _gemma4_attention_forward(
     if self.store_full_length_kv:
         shared_kv_states[self.layer_type] = key_states, value_states
 
-    impl = self.config._attn_implementation
-    if self.__dict__.get("_halo_attn_impl") == impl:
-        attention_interface = self.__dict__["_halo_attn_fn"]
-    else:
-        attention_interface = ALL_ATTENTION_FUNCTIONS.get_interface(impl, modeling_gemma4.eager_attention_forward)
-        self.__dict__["_halo_attn_impl"] = impl
-        self.__dict__["_halo_attn_fn"] = attention_interface
-
     attn_output, attn_weights = attention_interface(
         self,
         query_states,
         key_states,
         value_states,
         attention_mask,
-        dropout=self.attention_dropout if self.training else 0.0,
+        dropout=dropout,
         scaling=self.scaling,
         sliding_window=self.sliding_window,
         **kwargs,
@@ -221,13 +261,14 @@ def _gemma4_decoder_layer_forward(
 
     residual = hidden_states
     if _can_fuse_triple_rmsnorm(self, residual):
-        mlp_in, moe_in, router_scaled = triple_rmsnorm(
+        mlp_in, moe_in, router_scaled, residual = triple_rmsnorm(
             residual,
             self.pre_feedforward_layernorm.weight,
             self.pre_feedforward_layernorm_2.weight,
             self.router.eps,
             router_scale=self.router.scale,
             router_root_size=self.router.scalar_root_size,
+            return_residual=True,
         )
         hidden_states_1 = self.post_feedforward_layernorm_1(_run_gemma4_mlp(self.mlp, mlp_in))
         _, top_k_weights, top_k_index = _router_project_and_select(

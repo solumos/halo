@@ -438,20 +438,85 @@ def _attention_delta_transpose_kernel(
         gh_base = tl.multiple_of(gh_base, 8)
     if EVEN_D:
         ds = tl.arange(0, BLOCK_D)
-        g_raw = tl.load(grad_ptr + base + ds)
-        tl.store(grad_gh_ptr + gh_base + ds, g_raw)
-        o = tl.load(out_ptr + base + ds).to(tl.float32)
+        g_raw = tl.load(grad_ptr + base + ds, eviction_policy="evict_first")
+        tl.store(grad_gh_ptr + gh_base + ds, g_raw, eviction_policy="evict_first")
+        o = tl.load(out_ptr + base + ds, eviction_policy="evict_first").to(tl.float32)
         tl.store(delta_ptr + (b * heads + h) * seq_len + s, tl.sum(g_raw.to(tl.float32) * o, axis=0))
         return
     acc = tl.zeros((BLOCK_D,), dtype=tl.float32)
     for d_start in range(0, head_dim, BLOCK_D):
         ds = d_start + tl.arange(0, BLOCK_D)
         mask = ds < head_dim
-        g_raw = tl.load(grad_ptr + base + ds, mask=mask, other=0.0)
-        tl.store(grad_gh_ptr + gh_base + ds, g_raw, mask=mask)
-        o = tl.load(out_ptr + base + ds, mask=mask, other=0.0).to(tl.float32)
+        g_raw = tl.load(grad_ptr + base + ds, mask=mask, other=0.0, eviction_policy="evict_first")
+        tl.store(grad_gh_ptr + gh_base + ds, g_raw, mask=mask, eviction_policy="evict_first")
+        o = tl.load(out_ptr + base + ds, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
         acc += g_raw.to(tl.float32) * o
     tl.store(delta_ptr + (b * heads + h) * seq_len + s, tl.sum(acc, axis=0))
+
+
+@triton.jit(do_not_specialize=["n_rows", "seq_len", "kv_heads", "group", "head_dim"])
+def _out_gh_to_bshd_kernel(
+    out_gh_ptr,
+    out_ptr,
+    n_rows,
+    seq_len,
+    kv_heads,
+    group,
+    head_dim,
+    EVEN_D: tl.constexpr,
+    ALIGNED_D: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+):
+    """Coalesced 128-bit ``[B, H_kv, S, group, D] -> [B, S, H, D]`` row copy replacing ATen's generic 5D permute."""
+    row = tl.program_id(0).to(tl.int64)
+    if row >= n_rows:
+        return
+    heads = kv_heads * group
+    h = row % heads
+    bs = row // heads
+    s = bs % seq_len
+    b = bs // seq_len
+    kv_h = h // group
+    g_local = h % group
+    base = row * head_dim
+    gh_base = (((b * kv_heads + kv_h) * seq_len + s) * group + g_local) * head_dim
+    if ALIGNED_D:
+        base = tl.multiple_of(base, 8)
+        gh_base = tl.multiple_of(gh_base, 8)
+    if EVEN_D:
+        ds = tl.arange(0, BLOCK_D)
+        vals = tl.load(out_gh_ptr + gh_base + ds, eviction_policy="evict_first")
+        tl.store(out_ptr + base + ds, vals, eviction_policy="evict_first")
+        return
+    for d_start in range(0, head_dim, BLOCK_D):
+        ds = d_start + tl.arange(0, BLOCK_D)
+        mask = ds < head_dim
+        vals = tl.load(out_gh_ptr + gh_base + ds, mask=mask, other=0.0, eviction_policy="evict_first")
+        tl.store(out_ptr + base + ds, vals, mask=mask, eviction_policy="evict_first")
+
+
+def _transpose_out_gh_to_bshd(out_gh: torch.Tensor) -> torch.Tensor:
+    batch, kv_heads, seq, group, dim = out_gh.shape
+    heads = kv_heads * group
+    if out_gh.is_cuda:
+        out = torch.empty((batch, seq, heads, dim), dtype=out_gh.dtype, device=out_gh.device)
+        n_rows = batch * seq * heads
+        if n_rows > 0:
+            block_d = min(_DELTA_BLOCK_D, triton.next_power_of_2(dim))
+            num_warps = 2 if block_d <= 512 else 4
+            launch_triton_kernel(
+                _out_gh_to_bshd_kernel,
+                (n_rows,),
+                (out_gh, out, n_rows, seq, kv_heads, group, dim),
+                constexprs=(
+                    ("EVEN_D", dim == block_d),
+                    ("ALIGNED_D", dim % 8 == 0),
+                    ("BLOCK_D", block_d),
+                ),
+                num_warps=num_warps,
+            )
+        return out
+    return out_gh.permute(0, 2, 1, 3, 4).reshape(batch, seq, heads, dim).contiguous()
 
 
 def compute_attention_delta(grad_c: torch.Tensor, out: torch.Tensor, wide: torch.dtype) -> torch.Tensor:
@@ -488,6 +553,7 @@ def _compute_delta_and_grad_gh(
         n_rows = batch * seq * heads
         if n_rows > 0:
             block_d = min(_DELTA_BLOCK_D, triton.next_power_of_2(dim))
+            num_warps = 2 if block_d <= 512 else 4
             launch_triton_kernel(
                 _attention_delta_transpose_kernel,
                 (n_rows,),
@@ -497,7 +563,7 @@ def _compute_delta_and_grad_gh(
                     ("ALIGNED_D", dim % 8 == 0),
                     ("BLOCK_D", block_d),
                 ),
-                num_warps=4,
+                num_warps=num_warps,
             )
         return delta, grad_gh
     delta = (grad_c.to(wide) * out.to(wide)).sum(-1).transpose(1, 2).contiguous()
@@ -737,14 +803,20 @@ class _TiledGQACausalAttention(torch.autograd.Function):
         doc_ids: torch.Tensor | None,
         scale: float,
     ) -> torch.Tensor:
-        batch, heads, seq, dim = query.shape
-        kv_heads = key.shape[1]
-        group = heads // kv_heads
+        query_is_gh = query.ndim == 5
+        if query_is_gh:
+            batch, kv_heads, seq, group, dim = query.shape
+            heads = kv_heads * group
+            q_gh = query.contiguous()
+        else:
+            batch, heads, seq, dim = query.shape
+            kv_heads = key.shape[1]
+            group = heads // kv_heads
+            q_gh = query.view(batch, kv_heads, group, seq, dim).transpose(2, 3).contiguous()
         records_grad = any(ctx.needs_input_grad[:3])
         wide = wide_dtype(query.dtype)
         use_tc_out_dtype = gemm_dtype(query) != torch.float32
 
-        q_gh = query.view(batch, kv_heads, group, seq, dim).transpose(2, 3).contiguous()
         k_c = key.contiguous()
         v_c = value.contiguous()
         docs_c = None if doc_ids is None else doc_ids.contiguous()
@@ -782,13 +854,14 @@ class _TiledGQACausalAttention(torch.autograd.Function):
                 out_flat.copy_(bmm_fp32(probs, v_flat).to(q_gh.dtype))
 
         del scores_buf, probs_buf
-        out = out_gh.permute(0, 2, 1, 3, 4).reshape(batch, seq, heads, dim).contiguous()
+        out = _transpose_out_gh_to_bshd(out_gh)
         del out_gh
 
         if records_grad:
             ctx.save_for_backward(q_gh, k_c, v_c, out, lse, docs_c)
             ctx.tiles = tiles
             ctx.scale = scale
+            ctx.query_is_gh = query_is_gh
         return out
 
     @staticmethod
@@ -898,11 +971,12 @@ class _TiledGQACausalAttention(torch.autograd.Function):
                     )
 
         del scores_buf, upstream_buf, probs_buf, d_scores_buf, grad_gh
-        d_q = (
-            None
-            if d_q_gh is None
-            else d_q_gh.transpose(2, 3).reshape(batch, heads, seq, dim).contiguous()
-        )
+        if d_q_gh is None:
+            d_q = None
+        elif ctx.query_is_gh:
+            d_q = d_q_gh
+        else:
+            d_q = d_q_gh.transpose(2, 3).reshape(batch, heads, seq, dim).contiguous()
         return (
             d_q,
             None if d_k is None else d_k.to(k_c.dtype),
@@ -940,6 +1014,7 @@ def warm_tiled_gqa_causal_kernels(*, dtype: torch.dtype, device: torch.device | 
     sample = torch.zeros((1, side, 1, _DELTA_BLOCK_D), dtype=dtype, device=device)
     compute_attention_delta(sample, sample, wide_dtype(dtype))
     _compute_delta_and_grad_gh(sample, sample, 1, wide_dtype(dtype))
+    _transpose_out_gh_to_bshd(torch.zeros((1, 1, side, 1, _DELTA_BLOCK_D), dtype=dtype, device=device))
     tile = _QueryTile(0, 1, 0, side)
     for doc_ids in (None, docs):
         for scale in (1.0, 0.125):

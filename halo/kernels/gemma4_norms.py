@@ -3,6 +3,8 @@ exact-bf16-order router scaling) and vectorized 0-ULP ``(residual + hidden) * la
 
 from __future__ import annotations
 
+import functools
+
 import torch
 import triton
 import triton.language as tl
@@ -16,13 +18,18 @@ _NORM_WARPS = 8
 # Below 4k tokens, ATen's F.rms_norm launches faster; from >=4k tokens (4096x1: 1.25x, 8192: 1.52x, 10240: 1.52x on
 # H200), sharing one ATen rstd + exact-order router scaling + one 3-branch backward wins with 0-ULP forward parity.
 _TRIPLE_NORM_MIN_ROWS = 4096
-_BWD_MAX_CTAS = 160
 _REDUCE_BLOCK_H = 128
 # Vectorized residual-add-scale beats ATen from >=8k tokens (8192: 1.04x, 10240: 1.26x on H200) with 0-ULP parity.
 _RES_SCALE_MIN_ROWS = 8192
 _RES_SCALE_BLOCK = 4096
 _RES_SCALE_MAX_CTAS = 4096
 _SUPPORTED_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
+
+
+@functools.cache
+def _device_sm_count(device_index: int) -> int:
+    """SM count for 1-wave persistent backward launches (132 H200, 148 B200, 160 B300)."""
+    return max(1, int(torch.cuda.get_device_properties(device_index).multi_processor_count))
 
 
 def supports_triple_rmsnorm(
@@ -131,6 +138,7 @@ def _triple_rmsnorm_bwd_kernel(
     dy1_ptr,
     dy2_ptr,
     dy3_ptr,
+    dy_res_ptr,
     dx_ptr,
     dw1_part_ptr,
     dw2_part_ptr,
@@ -141,6 +149,7 @@ def _triple_rmsnorm_bwd_kernel(
     HAS_DY1: tl.constexpr,
     HAS_DY2: tl.constexpr,
     HAS_DY3: tl.constexpr,
+    HAS_DY_RES: tl.constexpr,
     HAS_ROUTER_SCALE: tl.constexpr,
     NEEDS_DX: tl.constexpr,
     NEEDS_DW1: tl.constexpr,
@@ -204,8 +213,11 @@ def _triple_rmsnorm_bwd_kernel(
                 g_sum += dy3
         if NEEDS_DX:
             dot = tl.sum(g_sum * x_hat, axis=0) * inv_h
-            dx = (g_sum - x_hat * dot) * rstd
-            tl.store(dx_ptr + base + cols, dx.to(dx_ty), mask=mask, eviction_policy="evict_first")
+            dx_bf = ((g_sum - x_hat * dot) * rstd).to(dx_ty)
+            if HAS_DY_RES:
+                dy_res = tl.load(dy_res_ptr + base + cols, mask=mask, other=0.0, eviction_policy="evict_first")
+                dx_bf = (dx_bf.to(tl.float32) + dy_res.to(tl.float32)).to(dx_ty)
+            tl.store(dx_ptr + base + cols, dx_bf, mask=mask, eviction_policy="evict_first")
 
     part_base = pid * hidden
     if ALIGNED_H:
@@ -406,11 +418,17 @@ class _TripleRMSNorm(torch.autograd.Function):
             )
             ctx.orig_shape = orig_shape
             ctx.has_router = has_router
-        return y1_2d.view(orig_shape), y2_2d.view(orig_shape), y3_2d.view(orig_shape)
+        return y1_2d.view(orig_shape), y2_2d.view(orig_shape), y3_2d.view(orig_shape), x_c.view(orig_shape)
 
     @staticmethod
     @once_differentiable
-    def backward(ctx, dy1: torch.Tensor | None, dy2: torch.Tensor | None, dy3: torch.Tensor | None):
+    def backward(
+        ctx,
+        dy1: torch.Tensor | None,
+        dy2: torch.Tensor | None,
+        dy3: torch.Tensor | None,
+        dy_res: torch.Tensor | None,
+    ):
         x_2d, rstd_1d, w1_c, w2_c, r_scale_c, r_root_c = ctx.saved_tensors
         has_router = ctx.has_router
         needs_dx, needs_dw1, needs_dw2, needs_dr = ctx.needs_input_grad[:4]
@@ -418,6 +436,7 @@ class _TripleRMSNorm(torch.autograd.Function):
         has_dy1 = dy1 is not None
         has_dy2 = dy2 is not None
         has_dy3 = dy3 is not None
+        has_dy_res = dy_res is not None
         needs_dw1 = needs_dw1 and has_dy1
         needs_dw2 = needs_dw2 and has_dy2
         needs_dr = needs_dr and has_dy3 and has_router
@@ -435,9 +454,11 @@ class _TripleRMSNorm(torch.autograd.Function):
         dy1_2d = dy1.to(x_2d.dtype).contiguous().view(n_rows, hidden) if has_dy1 else x_2d
         dy2_2d = dy2.to(x_2d.dtype).contiguous().view(n_rows, hidden) if has_dy2 else x_2d
         dy3_2d = dy3.to(x_2d.dtype).contiguous().view(n_rows, hidden) if has_dy3 else x_2d
+        dy_res_2d = dy_res.to(x_2d.dtype).contiguous().view(n_rows, hidden) if has_dy_res else x_2d
 
         dx_2d = torch.empty_like(x_2d) if needs_dx else x_2d
-        n_ctas = min(_BWD_MAX_CTAS, n_rows)
+        dev_idx = x_2d.device.index if x_2d.device.index is not None else torch.cuda.current_device()
+        n_ctas = min(_device_sm_count(dev_idx), n_rows)
         rows_per_cta = triton.cdiv(n_rows, n_ctas)
         dw1_part = torch.empty((n_ctas, hidden), dtype=torch.float32, device=x_2d.device) if needs_dw1 else x_2d
         dw2_part = torch.empty((n_ctas, hidden), dtype=torch.float32, device=x_2d.device) if needs_dw2 else x_2d
@@ -457,6 +478,7 @@ class _TripleRMSNorm(torch.autograd.Function):
                 dy1_2d,
                 dy2_2d,
                 dy3_2d,
+                dy_res_2d,
                 dx_2d,
                 dw1_part,
                 dw2_part,
@@ -469,6 +491,7 @@ class _TripleRMSNorm(torch.autograd.Function):
                 ("HAS_DY1", has_dy1),
                 ("HAS_DY2", has_dy2),
                 ("HAS_DY3", has_dy3),
+                ("HAS_DY_RES", has_dy_res),
                 ("HAS_ROUTER_SCALE", has_router),
                 ("NEEDS_DX", needs_dx),
                 ("NEEDS_DW1", needs_dw1),
@@ -521,9 +544,11 @@ def triple_rmsnorm(
     *,
     router_scale: torch.Tensor | None = None,
     router_root_size: torch.Tensor | None = None,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    return_residual: bool = False,
+) -> tuple[torch.Tensor, ...]:
     """Compute ``(rms_norm(x, w1), rms_norm(x, w2), rms_norm(x, None)[* router_scale * router_root_size])`` sharing
-    ATen's exact ``rstd``."""
+    ATen's exact ``rstd``. When ``return_residual=True``, also returns a pass-through view of ``x`` so the caller's
+    residual-skip gradient fuses into the single backward pass."""
     has_router = router_scale is not None and router_root_size is not None
     if (
         x.is_cuda
@@ -540,14 +565,15 @@ def triple_rmsnorm(
             )
         )
     ):
-        return _TripleRMSNorm.apply(x, w1, w2, router_scale, router_root_size, eps)
+        y1, y2, y3, res_skip = _TripleRMSNorm.apply(x, w1, w2, router_scale, router_root_size, eps)
+        return (y1, y2, y3, res_skip) if return_residual else (y1, y2, y3)
     shape = (x.shape[-1],)
     y1 = torch.nn.functional.rms_norm(x, shape, w1, eps)
     y2 = torch.nn.functional.rms_norm(x, shape, w2, eps)
     y3 = torch.nn.functional.rms_norm(x, shape, None, eps)
     if has_router:
         y3 = y3 * router_scale * router_root_size
-    return y1, y2, y3
+    return (y1, y2, y3, x) if return_residual else (y1, y2, y3)
 
 
 def warm_gemma4_norm_kernels(hidden_size: int, *, dtype: torch.dtype, device: torch.device | None = None) -> None:
@@ -566,8 +592,8 @@ def warm_gemma4_norm_kernels(hidden_size: int, *, dtype: torch.dtype, device: to
     y1, y2, y3 = triple_rmsnorm(x, w1, w2, 1e-6)
     (y1.sum() + y2.sum() + y3.sum()).backward()
     x2 = torch.zeros((4, hidden_size), dtype=dtype, device=device, requires_grad=True)
-    y1b, y2b, y3b = triple_rmsnorm(x2, w1, w2, 1e-6, router_scale=rs, router_root_size=rr)
-    (y1b.sum() + y2b.sum() + y3b.sum()).backward()
+    y1b, y2b, y3b, res_b = triple_rmsnorm(x2, w1, w2, 1e-6, router_scale=rs, router_root_size=rr, return_residual=True)
+    (y1b.sum() + y2b.sum() + y3b.sum() + res_b.sum()).backward()
     r = torch.zeros((4, hidden_size), dtype=dtype, device=device, requires_grad=True)
     h = torch.zeros((4, hidden_size), dtype=dtype, device=device, requires_grad=True)
     fused_residual_add_scale(r, h, rr).sum().backward()

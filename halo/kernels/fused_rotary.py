@@ -61,6 +61,59 @@ def _add_rn(a, b):
 
 
 @triton.jit
+def _rotary_apply_row(
+    x_ptr,
+    out_ptr,
+    x_row,
+    o_row,
+    c1,
+    c2,
+    s1,
+    s2,
+    cols,
+    col_mask,
+    HALF_DIM: tl.constexpr,
+    EVEN_HALF: tl.constexpr,
+    ALIGNED: tl.constexpr,
+    BACKWARD: tl.constexpr,
+):
+    out_ty = out_ptr.dtype.element_ty
+    if ALIGNED:
+        x_row = tl.multiple_of(x_row, 8)
+        o_row = tl.multiple_of(o_row, 8)
+    if EVEN_HALF:
+        x1 = tl.load(x_ptr + x_row + cols).to(tl.float32)
+        x2 = tl.load(x_ptr + x_row + HALF_DIM + cols).to(tl.float32)
+    else:
+        x1 = tl.load(x_ptr + x_row + cols, mask=col_mask, other=0.0).to(tl.float32)
+        x2 = tl.load(x_ptr + x_row + HALF_DIM + cols, mask=col_mask, other=0.0).to(tl.float32)
+
+    # Non-contracting mul.rn.f32 / add.rn.f32 prevents ptxas from fusing mul+add into fma.rn.bf16/f16, preserving
+    # bit-for-bit parity with eager (x * cos) + (rotate_half(x) * sin).
+    if BACKWARD:
+        p1 = _mul_rn(x1, c1).to(out_ty)
+        q1 = _mul_rn(x2, s2).to(out_ty)
+        o1 = _add_rn(p1.to(tl.float32), q1.to(tl.float32)).to(out_ty)
+        p2 = _mul_rn(x2, c2).to(out_ty)
+        q2 = (-_mul_rn(x1, s1)).to(out_ty)
+        o2 = _add_rn(p2.to(tl.float32), q2.to(tl.float32)).to(out_ty)
+    else:
+        p1 = _mul_rn(x1, c1).to(out_ty)
+        q1 = _mul_rn(-x2, s1).to(out_ty)
+        o1 = _add_rn(p1.to(tl.float32), q1.to(tl.float32)).to(out_ty)
+        p2 = _mul_rn(x2, c2).to(out_ty)
+        q2 = _mul_rn(x1, s2).to(out_ty)
+        o2 = _add_rn(p2.to(tl.float32), q2.to(tl.float32)).to(out_ty)
+
+    if EVEN_HALF:
+        tl.store(out_ptr + o_row + cols, o1)
+        tl.store(out_ptr + o_row + HALF_DIM + cols, o2)
+    else:
+        tl.store(out_ptr + o_row + cols, o1, mask=col_mask)
+        tl.store(out_ptr + o_row + HALF_DIM + cols, o2, mask=col_mask)
+
+
+@triton.jit
 def _rotary_head_loop(
     x_ptr,
     out_ptr,
@@ -80,43 +133,68 @@ def _rotary_head_loop(
     ALIGNED: tl.constexpr,
     BACKWARD: tl.constexpr,
 ):
-    out_ty = out_ptr.dtype.element_ty
     for h in range(num_heads):
-        x_row = x_tok_off + h * x_sh
-        o_row = o_tok_off + h * o_sh
-        if ALIGNED:
-            x_row = tl.multiple_of(x_row, 8)
-            o_row = tl.multiple_of(o_row, 8)
-        if EVEN_HALF:
-            x1 = tl.load(x_ptr + x_row + cols).to(tl.float32)
-            x2 = tl.load(x_ptr + x_row + HALF_DIM + cols).to(tl.float32)
-        else:
-            x1 = tl.load(x_ptr + x_row + cols, mask=col_mask, other=0.0).to(tl.float32)
-            x2 = tl.load(x_ptr + x_row + HALF_DIM + cols, mask=col_mask, other=0.0).to(tl.float32)
+        _rotary_apply_row(
+            x_ptr,
+            out_ptr,
+            x_tok_off + h * x_sh,
+            o_tok_off + h * o_sh,
+            c1,
+            c2,
+            s1,
+            s2,
+            cols,
+            col_mask,
+            HALF_DIM=HALF_DIM,
+            EVEN_HALF=EVEN_HALF,
+            ALIGNED=ALIGNED,
+            BACKWARD=BACKWARD,
+        )
 
-        # Non-contracting mul.rn.f32 / add.rn.f32 prevents ptxas from fusing mul+add into fma.rn.bf16/f16, preserving
-        # bit-for-bit parity with eager (x * cos) + (rotate_half(x) * sin).
-        if BACKWARD:
-            p1 = _mul_rn(x1, c1).to(out_ty)
-            q1 = _mul_rn(x2, s2).to(out_ty)
-            o1 = _add_rn(p1.to(tl.float32), q1.to(tl.float32)).to(out_ty)
-            p2 = _mul_rn(x2, c2).to(out_ty)
-            q2 = (-_mul_rn(x1, s1)).to(out_ty)
-            o2 = _add_rn(p2.to(tl.float32), q2.to(tl.float32)).to(out_ty)
-        else:
-            p1 = _mul_rn(x1, c1).to(out_ty)
-            q1 = _mul_rn(-x2, s1).to(out_ty)
-            o1 = _add_rn(p1.to(tl.float32), q1.to(tl.float32)).to(out_ty)
-            p2 = _mul_rn(x2, c2).to(out_ty)
-            q2 = _mul_rn(x1, s2).to(out_ty)
-            o2 = _add_rn(p2.to(tl.float32), q2.to(tl.float32)).to(out_ty)
 
-        if EVEN_HALF:
-            tl.store(out_ptr + o_row + cols, o1)
-            tl.store(out_ptr + o_row + HALF_DIM + cols, o2)
-        else:
-            tl.store(out_ptr + o_row + cols, o1, mask=col_mask)
-            tl.store(out_ptr + o_row + HALF_DIM + cols, o2, mask=col_mask)
+@triton.jit
+def _rotary_gh_head_loop(
+    x_ptr,
+    out_ptr,
+    x_tok_off,
+    o_tok_off,
+    x_skv,
+    x_sg,
+    o_skv,
+    o_sg,
+    kv_heads,
+    group,
+    c1,
+    c2,
+    s1,
+    s2,
+    cols,
+    col_mask,
+    HALF_DIM: tl.constexpr,
+    EVEN_HALF: tl.constexpr,
+    ALIGNED: tl.constexpr,
+    BACKWARD: tl.constexpr,
+):
+    for kv_h in range(kv_heads):
+        x_kv = x_tok_off + kv_h * x_skv
+        o_kv = o_tok_off + kv_h * o_skv
+        for g in range(group):
+            _rotary_apply_row(
+                x_ptr,
+                out_ptr,
+                x_kv + g * x_sg,
+                o_kv + g * o_sg,
+                c1,
+                c2,
+                s1,
+                s2,
+                cols,
+                col_mask,
+                HALF_DIM=HALF_DIM,
+                EVEN_HALF=EVEN_HALF,
+                ALIGNED=ALIGNED,
+                BACKWARD=BACKWARD,
+            )
 
 
 @triton.jit(
@@ -308,6 +386,129 @@ def _rotary_qk_exact_kernel(
     )
 
 
+@triton.jit(
+    do_not_specialize=[
+        "seq_len",
+        "kv_heads",
+        "group",
+        "q_sb",
+        "q_ss",
+        "q_skv",
+        "q_sg",
+        "oq_sb",
+        "oq_ss",
+        "oq_skv",
+        "oq_sg",
+        "k_sb",
+        "k_ss",
+        "k_sh",
+        "ok_sb",
+        "ok_ss",
+        "ok_sh",
+        "cs_sb",
+        "cs_ss",
+    ]
+)
+def _rotary_qk_gh_exact_kernel(
+    q_ptr,
+    k_ptr,
+    cos_ptr,
+    sin_ptr,
+    oq_ptr,
+    ok_ptr,
+    seq_len,
+    kv_heads,
+    group,
+    q_sb,
+    q_ss,
+    q_skv,
+    q_sg,
+    oq_sb,
+    oq_ss,
+    oq_skv,
+    oq_sg,
+    k_sb,
+    k_ss,
+    k_sh,
+    ok_sb,
+    ok_ss,
+    ok_sh,
+    cs_sb,
+    cs_ss,
+    HALF_DIM: tl.constexpr,
+    BLOCK_HALF: tl.constexpr,
+    EVEN_HALF: tl.constexpr,
+    ALIGNED: tl.constexpr,
+    COS_B_IS_ONE: tl.constexpr,
+    BACKWARD: tl.constexpr,
+    RUN_Q: tl.constexpr,
+    RUN_K: tl.constexpr,
+):
+    tok = tl.program_id(0).to(tl.int64)
+    s = tok % seq_len
+    b = tok // seq_len
+    cols = tl.arange(0, BLOCK_HALF)
+    col_mask = cols < HALF_DIM
+
+    cs_off = (s * cs_ss) if COS_B_IS_ONE else (b * cs_sb + s * cs_ss)
+    if ALIGNED:
+        cs_off = tl.multiple_of(cs_off, 8)
+    if EVEN_HALF:
+        c1 = tl.load(cos_ptr + cs_off + cols).to(tl.float32)
+        c2 = tl.load(cos_ptr + cs_off + HALF_DIM + cols).to(tl.float32)
+        s1 = tl.load(sin_ptr + cs_off + cols).to(tl.float32)
+        s2 = tl.load(sin_ptr + cs_off + HALF_DIM + cols).to(tl.float32)
+    else:
+        c1 = tl.load(cos_ptr + cs_off + cols, mask=col_mask, other=0.0).to(tl.float32)
+        c2 = tl.load(cos_ptr + cs_off + HALF_DIM + cols, mask=col_mask, other=0.0).to(tl.float32)
+        s1 = tl.load(sin_ptr + cs_off + cols, mask=col_mask, other=0.0).to(tl.float32)
+        s2 = tl.load(sin_ptr + cs_off + HALF_DIM + cols, mask=col_mask, other=0.0).to(tl.float32)
+
+    if RUN_Q:
+        _rotary_gh_head_loop(
+            q_ptr,
+            oq_ptr,
+            b * q_sb + s * q_ss,
+            b * oq_sb + s * oq_ss,
+            q_skv,
+            q_sg,
+            oq_skv,
+            oq_sg,
+            kv_heads,
+            group,
+            c1,
+            c2,
+            s1,
+            s2,
+            cols,
+            col_mask,
+            HALF_DIM=HALF_DIM,
+            EVEN_HALF=EVEN_HALF,
+            ALIGNED=ALIGNED,
+            BACKWARD=BACKWARD,
+        )
+    if RUN_K:
+        _rotary_head_loop(
+            k_ptr,
+            ok_ptr,
+            b * k_sb + s * k_ss,
+            b * ok_sb + s * ok_ss,
+            k_sh,
+            ok_sh,
+            kv_heads,
+            c1,
+            c2,
+            s1,
+            s2,
+            cols,
+            col_mask,
+            HALF_DIM=HALF_DIM,
+            EVEN_HALF=EVEN_HALF,
+            ALIGNED=ALIGNED,
+            BACKWARD=BACKWARD,
+        )
+
+
 def _launch_rotary(
     x: torch.Tensor,
     cos: torch.Tensor,
@@ -450,6 +651,83 @@ def _launch_rotary_qk(
     )
 
 
+def _launch_rotary_qk_gh(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    oq: torch.Tensor,
+    ok: torch.Tensor,
+    *,
+    q_strides_bskg: tuple[int, int, int, int],
+    oq_strides_bskg: tuple[int, int, int, int],
+    k_strides_bsh: tuple[int, int, int],
+    ok_strides_bsh: tuple[int, int, int],
+    batch: int,
+    seq_len: int,
+    kv_heads: int,
+    group: int,
+    head_dim: int,
+    backward: bool,
+    run_q: bool = True,
+    run_k: bool = True,
+) -> None:
+    n_tokens = batch * seq_len
+    if n_tokens == 0:
+        return
+    half_dim, block_half, num_warps = _tile_shape(head_dim)
+    cs_sb, cs_ss = cos.stride(0), cos.stride(1)
+    aligned = (
+        half_dim % 8 == 0
+        and cs_sb % 8 == 0
+        and cs_ss % 8 == 0
+        and (not run_q or all(st % 8 == 0 for st in (*q_strides_bskg, *oq_strides_bskg)))
+        and (not run_k or all(st % 8 == 0 for st in (*k_strides_bsh, *ok_strides_bsh)))
+    )
+    launch_triton_kernel(
+        _rotary_qk_gh_exact_kernel,
+        (n_tokens,),
+        (
+            q,
+            k,
+            cos,
+            sin,
+            oq,
+            ok,
+            seq_len,
+            kv_heads,
+            group,
+            q_strides_bskg[0],
+            q_strides_bskg[1],
+            q_strides_bskg[2],
+            q_strides_bskg[3],
+            oq_strides_bskg[0],
+            oq_strides_bskg[1],
+            oq_strides_bskg[2],
+            oq_strides_bskg[3],
+            k_strides_bsh[0],
+            k_strides_bsh[1],
+            k_strides_bsh[2],
+            ok_strides_bsh[0],
+            ok_strides_bsh[1],
+            ok_strides_bsh[2],
+            cs_sb,
+            cs_ss,
+        ),
+        constexprs=(
+            ("HALF_DIM", half_dim),
+            ("BLOCK_HALF", block_half),
+            ("EVEN_HALF", half_dim == block_half),
+            ("ALIGNED", aligned),
+            ("COS_B_IS_ONE", cos.shape[0] == 1),
+            ("BACKWARD", backward),
+            ("RUN_Q", run_q),
+            ("RUN_K", run_k),
+        ),
+        num_warps=num_warps,
+    )
+
+
 class _FusedRotaryBSHDToBHSD(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
@@ -504,23 +782,39 @@ class _FusedRotaryBSHDToBHSD(torch.autograd.Function):
 class _FusedRotaryQKBSHDToBHSD(torch.autograd.Function):
     @staticmethod
     def forward(
-        ctx, q: torch.Tensor, k: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor
+        ctx,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        contiguous_bshd: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         batch, seq_len, q_heads, head_dim = q.shape
         k_heads = k.shape[2]
-        oq = torch.empty((batch, q_heads, seq_len, head_dim), dtype=q.dtype, device=q.device)
-        ok = torch.empty((batch, k_heads, seq_len, head_dim), dtype=k.dtype, device=k.device)
+        if contiguous_bshd:
+            oq_buf = torch.empty((batch, seq_len, q_heads, head_dim), dtype=q.dtype, device=q.device)
+            ok_buf = torch.empty((batch, seq_len, k_heads, head_dim), dtype=k.dtype, device=k.device)
+            oq_strides = (oq_buf.stride(0), oq_buf.stride(1), oq_buf.stride(2))
+            ok_strides = (ok_buf.stride(0), ok_buf.stride(1), ok_buf.stride(2))
+            oq = oq_buf.transpose(1, 2)
+            ok = ok_buf.transpose(1, 2)
+        else:
+            oq = torch.empty((batch, q_heads, seq_len, head_dim), dtype=q.dtype, device=q.device)
+            ok = torch.empty((batch, k_heads, seq_len, head_dim), dtype=k.dtype, device=k.device)
+            oq_buf, ok_buf = oq, ok
+            oq_strides = (oq.stride(0), oq.stride(2), oq.stride(1))
+            ok_strides = (ok.stride(0), ok.stride(2), ok.stride(1))
         _launch_rotary_qk(
             q,
             k,
             cos,
             sin,
-            oq,
-            ok,
+            oq_buf,
+            ok_buf,
             q_strides_bsh=(q.stride(0), q.stride(1), q.stride(2)),
-            oq_strides_bsh=(oq.stride(0), oq.stride(2), oq.stride(1)),
+            oq_strides_bsh=oq_strides,
             k_strides_bsh=(k.stride(0), k.stride(1), k.stride(2)),
-            ok_strides_bsh=(ok.stride(0), ok.stride(2), ok.stride(1)),
+            ok_strides_bsh=ok_strides,
             batch=batch,
             seq_len=seq_len,
             q_heads=q_heads,
@@ -540,7 +834,7 @@ class _FusedRotaryQKBSHDToBHSD(torch.autograd.Function):
         needs_q = ctx.needs_input_grad[0] and dq_out is not None
         needs_k = ctx.needs_input_grad[1] and dk_out is not None
         if not needs_q and not needs_k:
-            return None, None, None, None
+            return None, None, None, None, None
         (cos, sin) = ctx.saved_tensors
         if needs_q:
             if dq_out.dtype != ctx.q_dtype:
@@ -575,7 +869,7 @@ class _FusedRotaryQKBSHDToBHSD(torch.autograd.Function):
                 head_dim=head_dim,
                 backward=True,
             )
-            return dq, dk, None, None
+            return dq, dk, None, None, None
         dq = None
         dk = None
         if needs_q:
@@ -610,6 +904,106 @@ class _FusedRotaryQKBSHDToBHSD(torch.autograd.Function):
                 head_dim=head_dim,
                 backward=True,
             )
+        return dq, dk, None, None, None
+
+
+class _FusedRotaryQKBSHDToGHBHSD(torch.autograd.Function):
+    """Bit-exact joint Q+K RoPE writing Q directly in ``[B, H_kv, S, group, D]`` for zero-copy tiled GQA."""
+
+    @staticmethod
+    def forward(
+        ctx, q: torch.Tensor, k: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        batch, seq_len, q_heads, head_dim = q.shape
+        kv_heads = k.shape[2]
+        group = q_heads // kv_heads
+        oq_gh = torch.empty((batch, kv_heads, seq_len, group, head_dim), dtype=q.dtype, device=q.device)
+        ok = torch.empty((batch, kv_heads, seq_len, head_dim), dtype=k.dtype, device=k.device)
+        _launch_rotary_qk_gh(
+            q,
+            k,
+            cos,
+            sin,
+            oq_gh,
+            ok,
+            q_strides_bskg=(q.stride(0), q.stride(1), group * q.stride(2), q.stride(2)),
+            oq_strides_bskg=(oq_gh.stride(0), oq_gh.stride(2), oq_gh.stride(1), oq_gh.stride(3)),
+            k_strides_bsh=(k.stride(0), k.stride(1), k.stride(2)),
+            ok_strides_bsh=(ok.stride(0), ok.stride(2), ok.stride(1)),
+            batch=batch,
+            seq_len=seq_len,
+            kv_heads=kv_heads,
+            group=group,
+            head_dim=head_dim,
+            backward=False,
+        )
+        if ctx.needs_input_grad[0] or ctx.needs_input_grad[1]:
+            ctx.save_for_backward(cos, sin)
+            ctx.q_dtype = q.dtype
+            ctx.k_dtype = k.dtype
+        return oq_gh, ok
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, dq_gh: torch.Tensor | None, dk_out: torch.Tensor | None):
+        needs_q = ctx.needs_input_grad[0] and dq_gh is not None
+        needs_k = ctx.needs_input_grad[1] and dk_out is not None
+        if not needs_q and not needs_k:
+            return None, None, None, None
+        (cos, sin) = ctx.saved_tensors
+        if needs_q:
+            if dq_gh.dtype != ctx.q_dtype:
+                dq_gh = dq_gh.to(ctx.q_dtype)
+            if dq_gh.stride(-1) != 1:
+                dq_gh = dq_gh.contiguous()
+        if needs_k:
+            if dk_out.dtype != ctx.k_dtype:
+                dk_out = dk_out.to(ctx.k_dtype)
+            if dk_out.stride(-1) != 1:
+                dk_out = dk_out.contiguous()
+        if needs_q:
+            batch, kv_heads, seq_len, group, head_dim = dq_gh.shape
+            dq = torch.empty((batch, seq_len, kv_heads * group, head_dim), dtype=ctx.q_dtype, device=dq_gh.device)
+            q_strides = (dq_gh.stride(0), dq_gh.stride(2), dq_gh.stride(1), dq_gh.stride(3))
+            oq_strides = (dq.stride(0), dq.stride(1), group * dq.stride(2), dq.stride(2))
+        else:
+            batch, kv_heads, seq_len, head_dim = dk_out.shape
+            group = 1
+            dq = None
+            q_strides = (0, 0, 0, 0)
+            oq_strides = (0, 0, 0, 0)
+        if needs_k:
+            dk = torch.empty((batch, seq_len, kv_heads, head_dim), dtype=ctx.k_dtype, device=dk_out.device)
+            k_strides = (dk_out.stride(0), dk_out.stride(2), dk_out.stride(1))
+            ok_strides = (dk.stride(0), dk.stride(1), dk.stride(2))
+        else:
+            dk = None
+            k_strides = (0, 0, 0)
+            ok_strides = (0, 0, 0)
+        dummy_q = dq_gh if needs_q else dk_out
+        dummy_oq = dq if needs_q else dk
+        dummy_k = dk_out if needs_k else dq_gh
+        dummy_ok = dk if needs_k else dq
+        _launch_rotary_qk_gh(
+            dummy_q,
+            dummy_k,
+            cos,
+            sin,
+            dummy_oq,
+            dummy_ok,
+            q_strides_bskg=q_strides,
+            oq_strides_bskg=oq_strides,
+            k_strides_bsh=k_strides,
+            ok_strides_bsh=ok_strides,
+            batch=batch,
+            seq_len=seq_len,
+            kv_heads=kv_heads,
+            group=group,
+            head_dim=head_dim,
+            backward=True,
+            run_q=needs_q,
+            run_k=needs_k,
+        )
         return dq, dk, None, None
 
 
@@ -627,9 +1021,10 @@ def fused_rotary_bshd_to_bhsd(x: torch.Tensor, cos: torch.Tensor, sin: torch.Ten
 
 
 def fused_rotary_qk_bshd_to_bhsd(
-    q: torch.Tensor, k: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor
+    q: torch.Tensor, k: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, *, contiguous_bshd: bool = False
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Bit-exact joint Q+K rotary embedding on ``[B, S, H, D]`` returning contiguous ``[B, H, S, D]`` on CUDA."""
+    """Bit-exact joint Q+K rotary embedding on ``[B, S, H, D]`` returning ``[B, H, S, D]`` views (backed by contiguous
+    ``BHSD``, or contiguous ``BSHD`` when ``contiguous_bshd=True`` for FlashAttention 3/4)."""
     if (
         supports_fused_rotary(q, cos, sin)
         and supports_fused_rotary(k, cos, sin)
@@ -638,8 +1033,28 @@ def fused_rotary_qk_bshd_to_bhsd(
         and q.dtype == k.dtype
         and q.device == k.device
     ):
-        return _FusedRotaryQKBSHDToBHSD.apply(q, k, cos, sin)
+        return _FusedRotaryQKBSHDToBHSD.apply(q, k, cos, sin, contiguous_bshd)
     return fused_rotary_bshd_to_bhsd(q, cos, sin), fused_rotary_bshd_to_bhsd(k, cos, sin)
+
+
+def fused_rotary_qk_bshd_to_gh_bhsd(
+    q: torch.Tensor, k: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Bit-exact joint Q+K rotary embedding returning Q in ``[B, H_kv, S, group, D]`` and K in ``[B, H_kv, S, D]``."""
+    if (
+        supports_fused_rotary(q, cos, sin)
+        and supports_fused_rotary(k, cos, sin)
+        and q.shape[:2] == k.shape[:2]
+        and q.shape[-1] == k.shape[-1]
+        and q.shape[2] % k.shape[2] == 0
+        and q.dtype == k.dtype
+        and q.device == k.device
+    ):
+        return _FusedRotaryQKBSHDToGHBHSD.apply(q, k, cos, sin)
+    oq, ok = fused_rotary_qk_bshd_to_bhsd(q, k, cos, sin)
+    batch, q_heads, seq_len, head_dim = oq.shape
+    kv_heads = ok.shape[1]
+    return oq.view(batch, kv_heads, q_heads // kv_heads, seq_len, head_dim).transpose(2, 3).contiguous(), ok
 
 
 def warm_fused_rotary_kernels(
@@ -664,3 +1079,8 @@ def warm_fused_rotary_kernels(
             q2 = torch.zeros((2, 4, 2, head_dim), dtype=dtype, device=device, requires_grad=True)
             oq, ok = fused_rotary_qk_bshd_to_bhsd(q2, k, cos, sin)
             (oq.sum() + ok.sum()).backward()
+            if head_dim > 256:
+                q3 = torch.zeros((2, 4, 2, head_dim), dtype=dtype, device=device, requires_grad=True)
+                k3 = torch.zeros((2, 4, 1, head_dim), dtype=dtype, device=device, requires_grad=True)
+                oq_gh, ok3 = fused_rotary_qk_bshd_to_gh_bhsd(q3, k3, cos, sin)
+                (oq_gh.sum() + ok3.sum()).backward()

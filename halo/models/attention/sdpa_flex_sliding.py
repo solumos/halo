@@ -878,6 +878,99 @@ def _tiled_wide_serves(query: torch.Tensor, key: torch.Tensor) -> bool:
     )
 
 
+def uses_bshd_sliding_flash(
+    module: torch.nn.Module,
+    batch: int,
+    seq: int,
+    q_heads: int,
+    kv_heads: int,
+    head_dim: int,
+    dtype: torch.dtype,
+    device: torch.device,
+    attention_mask: torch.Tensor | BlockMask | None,
+    sliding_window: int | None,
+    dropout: float,
+    kwargs: dict,
+) -> bool:
+    """Whether ``flex_sliding_attention`` will dispatch to BSHD-native Hopper FA3 or Blackwell FA4."""
+    if (
+        device.type != "cuda"
+        or sliding_window is None
+        or seq > 4096
+        or dropout
+        or not getattr(module, "is_causal", False)
+        or kwargs.get("output_attentions", False)
+        or (
+            kwargs
+            and (
+                kwargs.get("s_aux") is not None
+                or kwargs.get("softcap") is not None
+                or kwargs.get("position_bias") is not None
+            )
+        )
+        or not _flex_widths(head_dim, head_dim)
+        or q_heads % kv_heads != 0
+        or not (dtype in (torch.bfloat16, torch.float16) or torch.is_autocast_enabled(device.type))
+        or not sliding_flash_attn_enabled()
+        or torch.are_deterministic_algorithms_enabled()
+    ):
+        return False
+    if attention_mask is None and seq <= sliding_window:
+        return batch * seq >= _FA3_UNWINDOWED_MIN_TOKENS and (
+            _hopper_fa3_func() is not None or _blackwell_fa4_func() is not None
+        )
+    return (
+        isinstance(attention_mask, BlockMask)
+        and getattr(attention_mask, _PURE_SLIDING_WINDOW_ATTR, None) == (seq, sliding_window)
+        and seq > sliding_window
+        and _hopper_fa3_func() is not None
+    )
+
+
+def uses_gh_tiled_wide(
+    module: torch.nn.Module,
+    batch: int,
+    seq: int,
+    q_heads: int,
+    kv_heads: int,
+    head_dim: int,
+    dtype: torch.dtype,
+    device: torch.device,
+    attention_mask: torch.Tensor | BlockMask | None,
+    sliding_window: int | None,
+    dropout: float,
+    kwargs: dict,
+) -> bool:
+    """Whether ``flex_sliding_attention`` will dispatch directly to pure-causal ``tiled_gqa_causal_attention``."""
+    return (
+        device.type == "cuda"
+        and sliding_window is None
+        and attention_mask is None
+        and not dropout
+        and getattr(module, "is_causal", False)
+        and not kwargs.get("output_attentions", False)
+        and (
+            not kwargs
+            or (
+                kwargs.get("s_aux") is None
+                and kwargs.get("softcap") is None
+                and kwargs.get("position_bias") is None
+            )
+        )
+        and head_dim > FLASH_MAX_HEAD_DIM
+        and q_heads % kv_heads == 0
+        and (dtype in (torch.bfloat16, torch.float16) or torch.is_autocast_enabled(device.type))
+        and tiled_wide_attn_enabled()
+        and (
+            seq >= _TILED_PREFER_OVER_MATMUL_SEQ
+            or (
+                seq >= _TILED_PREFER_OVER_MATMUL_BATCHED_SEQ
+                and batch * seq >= _TILED_PREFER_OVER_MATMUL_MIN_TOKENS
+            )
+        )
+    )
+
+
 def flex_sliding_attention(
     module: torch.nn.Module,
     query: torch.Tensor,
@@ -894,6 +987,9 @@ def flex_sliding_attention(
     non-tiled mem-efficient-only global calls within the budget on matmul attention, unmasked short sliding calls on
     dense FlashAttention, masked causal calls on compiled FlexAttention (batched for shared ``BlockMask``), else
     ``sdpa``."""
+    if query.ndim == 5:
+        scale = query.shape[-1] ** -0.5 if scaling is None else scaling
+        return tiled_gqa_causal_attention(query, key, value, scale), None
     is_block_mask = isinstance(attention_mask, BlockMask)
     boolean_mask = attention_mask is None or is_block_mask or attention_mask.dtype == torch.bool
     eligible = (
