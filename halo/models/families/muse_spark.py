@@ -13,20 +13,23 @@ from transformers.integrations import flash_attention
 from transformers.models.muse_spark import modeling_muse_spark
 
 from halo.env import env_flag
+from halo.hardware import supports_flash_attention
 from halo.kernels.muse_spark import (
     MAX_SINGLE_PASS_NORM,
     centered_rms_norm,
     input_scaled_rms_norm,
     input_scaled_rms_norm_residual_gate,
     qk_rms_norm_rope_bthd,
+    replay_input_scaled_rms_norm_residual_gate,
     residual_gate_mix,
     rms_norm_residual_gate,
     rms_norm_residual_gate_centered_norm,
     rms_norm_sigmoid_gate,
+    rms_norm_sigmoid_gate_lora_a,
     warm_muse_spark_kernels,
 )
 from halo.log import warn_once
-from halo.models.gradient_checkpointing import patch_layer_forward
+from halo.models.gradient_checkpointing import active_recompute_scope, patch_layer_forward
 from halo.models.kernel_warmups import register_kernel_warmup
 from halo.models.upstream.upstream_guard import takes_legacy_cache_names, verify_upstream_parameters
 from halo.runtime.ranks import is_global_main_process
@@ -42,9 +45,20 @@ UPSTREAM_ATTENTION_FORWARD = modeling_muse_spark.MuseSparkTextAttention.forward
 
 _SUPPORTED_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 _MAX_QK_HALF_DIM = 1024
+_FLASH_EXPLICIT_KEYS = frozenset(("is_causal", "sliding_window", "dropout", "softmax_scale", "layer_idx", "head_mask"))
 _PATCHED_ATTR = "_halo_muse_spark_patched"
 _EXPECTED_FALLBACK = "off CUDA, empty or misshapen input"
 _warned_fallbacks: set[str] = set()
+_zero_1_cache: dict[tuple[torch.device, torch.dtype], torch.Tensor] = {}
+
+
+def _cached_zero_1(device: torch.device, dtype: torch.dtype) -> torch.Tensor:
+    key = (device, dtype)
+    z = _zero_1_cache.get(key)
+    if z is None:
+        z = torch.zeros((1, 1), device=device, dtype=dtype)
+        _zero_1_cache[key] = z
+    return z
 
 
 def _resolve_lora_dtype(x: torch.Tensor, adapter_dtype: torch.dtype) -> torch.dtype:
@@ -55,6 +69,89 @@ def _resolve_lora_dtype(x: torch.Tensor, adapter_dtype: torch.dtype) -> torch.dt
         if ac in (torch.bfloat16, torch.float16):
             return ac
     return adapter_dtype
+
+
+def _supports_fp32_out_mm(device: torch.device, compute_dtype: torch.dtype, target_dtype: torch.dtype) -> bool:
+    """Direct FP32 GEMM epilogue on SM80+ CUDA avoids a bf16/fp16 -> fp32 gradient cast per LoRA matrix."""
+    return (
+        device.type == "cuda"
+        and getattr(torch.version, "hip", None) is None
+        and target_dtype == torch.float32
+        and compute_dtype in (torch.bfloat16, torch.float16)
+        and supports_flash_attention()
+    )
+
+
+def _fused_attn_proj_lora_fwd_impl(
+    x: torch.Tensor,
+    wq: torch.Tensor,
+    wk: torch.Tensor,
+    wv: torch.Tensor,
+    wg: torch.Tensor,
+    bq: torch.Tensor | None,
+    bk: torch.Tensor | None,
+    bv: torch.Tensor | None,
+    bg: torch.Tensor | None,
+    qa: torch.Tensor,
+    ka: torch.Tensor,
+    va: torch.Tensor,
+    ga: torch.Tensor,
+    qb: torch.Tensor,
+    kb: torch.Tensor,
+    vb: torch.Tensor,
+    gb: torch.Tensor,
+    scales: tuple[float, float, float, float],
+):
+    x_shape = x.shape
+    x_2d = x.reshape(-1, x_shape[-1])
+    a_param_dtype = qa.dtype
+    compute_dtype = _resolve_lora_dtype(x, a_param_dtype)
+    x_lora = x_2d if x_2d.dtype == compute_dtype else x_2d.to(compute_dtype)
+    ranks = (qa.shape[0], ka.shape[0], va.shape[0], ga.shape[0])
+    if a_param_dtype != compute_dtype:
+        a_cat = torch.empty((sum(ranks), qa.shape[1]), device=qa.device, dtype=compute_dtype)
+        torch.cat((qa, ka, va, ga), dim=0, out=a_cat)
+    else:
+        a_cat = torch.cat((qa, ka, va, ga), dim=0)
+    h_all = F.linear(x_lora, a_cat)
+    h_parts = h_all.split(ranks, dim=-1)
+
+    outs = []
+    b_cast = []
+    out_prefix = x_shape[:-1]
+    use_lora_first = x_2d.shape[0] >= 4096
+    zero_1 = _cached_zero_1(x_2d.device, x_2d.dtype) if use_lora_first else None
+    for w_base, b_base, h_i, b_w, scale_i in zip(
+        (wq, wk, wv, wg), (bq, bk, bv, bg), h_parts, (qb, kb, vb, gb), scales, strict=True
+    ):
+        b_c = b_w if b_w.dtype == compute_dtype else b_w.to(compute_dtype)
+        b_cast.append(b_c)
+        if use_lora_first and b_base is None and b_c.dtype == x_2d.dtype == w_base.dtype:
+            # Start out from write-only low-rank GEMM so the compute-bound base addmm_ epilogue hides the read.
+            out_i = (
+                torch.mm(h_i, b_c.t())
+                if scale_i == 1.0
+                else torch.addmm(zero_1, h_i, b_c.t(), beta=0.0, alpha=scale_i)
+            )
+            out_i.addmm_(x_2d, w_base.t())
+        else:
+            out_i = F.linear(x_2d, w_base, b_base)
+            if b_c.dtype == out_i.dtype:
+                out_i.addmm_(h_i, b_c.t(), beta=1.0, alpha=scale_i)
+            else:
+                out_i = out_i + (F.linear(h_i, b_c) * scale_i).to(out_i.dtype)
+        outs.append(out_i.view(*out_prefix, w_base.shape[0]))
+    return (
+        (outs[0], outs[1], outs[2], outs[3]),
+        x_lora,
+        h_all,
+        a_cat,
+        b_cast,
+        x_shape,
+        a_param_dtype,
+        compute_dtype,
+        ranks,
+    )
 
 
 class _FusedAttnProjLoRA(torch.autograd.Function):
@@ -82,33 +179,9 @@ class _FusedAttnProjLoRA(torch.autograd.Function):
         gb: torch.Tensor,
         scales: tuple[float, float, float, float],
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        x_shape = x.shape
-        x_2d = x.reshape(-1, x_shape[-1])
-        a_param_dtype = qa.dtype
-        compute_dtype = _resolve_lora_dtype(x, a_param_dtype)
-        x_lora = x_2d if x_2d.dtype == compute_dtype else x_2d.to(compute_dtype)
-        ranks = (qa.shape[0], ka.shape[0], va.shape[0], ga.shape[0])
-        a_cat = torch.cat((qa, ka, va, ga), dim=0)
-        if a_cat.dtype != compute_dtype:
-            a_cat = a_cat.to(compute_dtype)
-        h_all = F.linear(x_lora, a_cat)
-        h_parts = h_all.split(ranks, dim=-1)
-
-        outs = []
-        b_cast = []
-        out_prefix = x_shape[:-1]
-        for w_base, b_base, h_i, b_w, scale_i in zip(
-            (wq, wk, wv, wg), (bq, bk, bv, bg), h_parts, (qb, kb, vb, gb), scales, strict=True
-        ):
-            out_i = F.linear(x_2d, w_base, b_base)
-            b_c = b_w if b_w.dtype == compute_dtype else b_w.to(compute_dtype)
-            b_cast.append(b_c)
-            if b_c.dtype == out_i.dtype:
-                out_i.addmm_(h_i, b_c.t(), beta=1.0, alpha=scale_i)
-            else:
-                out_i = out_i + (F.linear(h_i, b_c) * scale_i).to(out_i.dtype)
-            outs.append(out_i.view(*out_prefix, w_base.shape[0]))
-
+        outs, x_lora, h_all, a_cat, b_cast, x_shape, a_param_dtype, compute_dtype, ranks = (
+            _fused_attn_proj_lora_fwd_impl(x, wq, wk, wv, wg, bq, bk, bv, bg, qa, ka, va, ga, qb, kb, vb, gb, scales)
+        )
         ctx.save_for_backward(x_lora, h_all, a_cat, wq, wk, wv, wg, *b_cast)
         ctx.x_shape = x_shape
         ctx.x_dtype = x.dtype
@@ -116,7 +189,7 @@ class _FusedAttnProjLoRA(torch.autograd.Function):
         ctx.compute_dtype = compute_dtype
         ctx.ranks = ranks
         ctx.scales = scales
-        return outs[0], outs[1], outs[2], outs[3]
+        return outs
 
     @staticmethod
     def backward(ctx, grad_q, grad_k, grad_v, grad_g):
@@ -144,7 +217,10 @@ class _FusedAttnProjLoRA(torch.autograd.Function):
 
         dh_cat = torch.empty_like(h_all) if need_dh else None
         d_bs: list[torch.Tensor | None] = [None, None, None, None]
-        zero_1 = x_lora.new_zeros(1, 1) if any(s != 1.0 for s in scales) else None
+        any_scaled = any(s != 1.0 for s in scales)
+        fp32_out = _supports_fp32_out_mm(x_lora.device, compute_dtype, a_param_dtype)
+        zero_1 = _cached_zero_1(x_lora.device, x_lora.dtype) if any_scaled else None
+        zero_fp32 = _cached_zero_1(x_lora.device, torch.float32) if (any_scaled and fp32_out) else None
         offset = 0
         for idx, (g_lora, b_c, h_i, r_i, scale_i) in enumerate(
             zip(grads_lora, b_weights, h_parts, ranks, scales, strict=True)
@@ -159,15 +235,25 @@ class _FusedAttnProjLoRA(torch.autograd.Function):
                     torch.addmm(zero_1, g_lora, b_c, beta=0.0, alpha=scale_i, out=dh_slice)
             offset += r_i
             if need_b[idx] and g_lora is not None:
-                if scale_i == 1.0:
-                    d_b = torch.mm(g_lora.t(), h_i)
+                if fp32_out:
+                    if scale_i == 1.0:
+                        d_b = torch.mm(g_lora.t(), h_i, out_dtype=torch.float32)
+                    else:
+                        d_b = torch.addmm(zero_fp32, g_lora.t(), h_i, beta=0.0, alpha=scale_i, out_dtype=torch.float32)
+                    d_bs[idx] = d_b
                 else:
-                    d_b = torch.addmm(zero_1, g_lora.t(), h_i, beta=0.0, alpha=scale_i)
-                d_bs[idx] = d_b if d_b.dtype == a_param_dtype else d_b.to(a_param_dtype)
+                    if scale_i == 1.0:
+                        d_b = torch.mm(g_lora.t(), h_i)
+                    else:
+                        d_b = torch.addmm(zero_1, g_lora.t(), h_i, beta=0.0, alpha=scale_i)
+                    d_bs[idx] = d_b if d_b.dtype == a_param_dtype else d_b.to(a_param_dtype)
 
         d_as: list[torch.Tensor | None] = [None, None, None, None]
         if any(need_a) and dh_cat is not None:
-            d_a_parts = torch.mm(dh_cat.t(), x_lora).split(ranks, dim=0)
+            d_a_all = (
+                torch.mm(dh_cat.t(), x_lora, out_dtype=torch.float32) if fp32_out else torch.mm(dh_cat.t(), x_lora)
+            )
+            d_a_parts = d_a_all.split(ranks, dim=0)
             for idx, req in enumerate(need_a):
                 if req:
                     part = d_a_parts[idx]
@@ -175,9 +261,9 @@ class _FusedAttnProjLoRA(torch.autograd.Function):
 
         d_x = None
         if need_x:
-            # At long context (T >= 8k), starting d_x from the bandwidth-bound LoRA GEMM (write-only) hides the d_x
-            # read inside the compute-bound base-weight addmm_ epilogues.
-            lora_first = dh_cat is not None and x_lora.shape[0] >= 8192 and compute_dtype == ctx.x_dtype
+            # At T >= 4k, starting d_x from the bandwidth-bound LoRA GEMM (write-only) hides the d_x read inside the
+            # compute-bound base-weight addmm_ epilogues.
+            lora_first = dh_cat is not None and x_lora.shape[0] >= 4096 and compute_dtype == ctx.x_dtype
             if lora_first:
                 d_x = torch.mm(dh_cat, a_cat)
             for g_i, w_i in zip(grads_2d, base_weights, strict=True):
@@ -224,6 +310,44 @@ class _FusedAttnProjLoRA(torch.autograd.Function):
         )
 
 
+def _fused_single_proj_lora_fwd_impl(
+    x: torch.Tensor,
+    w_base: torch.Tensor,
+    b_base: torch.Tensor | None,
+    a_w: torch.Tensor,
+    b_w: torch.Tensor,
+    scale: float,
+    precomputed_h: torch.Tensor | None = None,
+    precomputed_a_c: torch.Tensor | None = None,
+):
+    x_shape = x.shape
+    x_2d = x.reshape(-1, x_shape[-1])
+    a_param_dtype = a_w.dtype
+    compute_dtype = _resolve_lora_dtype(x, a_param_dtype)
+    x_lora = x_2d if x_2d.dtype == compute_dtype else x_2d.to(compute_dtype)
+    if precomputed_a_c is not None:
+        a_c = precomputed_a_c
+    elif precomputed_h is not None and not torch.is_grad_enabled():
+        a_c = a_w
+    else:
+        a_c = a_w if a_w.dtype == compute_dtype else a_w.to(compute_dtype)
+    b_c = b_w if b_w.dtype == compute_dtype else b_w.to(compute_dtype)
+    h = precomputed_h if precomputed_h is not None else F.linear(x_lora, a_c)
+    if b_base is None and x_2d.shape[0] >= 4096 and b_c.dtype == x_2d.dtype == w_base.dtype:
+        if scale == 1.0:
+            out = torch.mm(h, b_c.t())
+        else:
+            out = torch.addmm(_cached_zero_1(x_2d.device, x_2d.dtype), h, b_c.t(), beta=0.0, alpha=scale)
+        out.addmm_(x_2d, w_base.t())
+    else:
+        out = F.linear(x_2d, w_base, b_base)
+        if b_c.dtype == out.dtype:
+            out.addmm_(h, b_c.t(), beta=1.0, alpha=scale)
+        else:
+            out = out + (F.linear(h, b_c) * scale).to(out.dtype)
+    return out.view(*x_shape[:-1], w_base.shape[0]), x_lora, h, a_c, b_c, x_shape, a_param_dtype, compute_dtype
+
+
 class _FusedSingleProjLoRA(torch.autograd.Function):
     """Fused single linear + LoRA (``o_proj``) using in-place ``addmm_`` in forward and backward with zero extra
     ``[T, H]`` buffers."""
@@ -237,27 +361,19 @@ class _FusedSingleProjLoRA(torch.autograd.Function):
         a_w: torch.Tensor,
         b_w: torch.Tensor,
         scale: float,
+        precomputed_h: torch.Tensor | None = None,
+        precomputed_a_c: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        x_shape = x.shape
-        x_2d = x.reshape(-1, x_shape[-1])
-        a_param_dtype = a_w.dtype
-        compute_dtype = _resolve_lora_dtype(x, a_param_dtype)
-        x_lora = x_2d if x_2d.dtype == compute_dtype else x_2d.to(compute_dtype)
-        a_c = a_w if a_w.dtype == compute_dtype else a_w.to(compute_dtype)
-        b_c = b_w if b_w.dtype == compute_dtype else b_w.to(compute_dtype)
-        h = F.linear(x_lora, a_c)
-        out = F.linear(x_2d, w_base, b_base)
-        if b_c.dtype == out.dtype:
-            out.addmm_(h, b_c.t(), beta=1.0, alpha=scale)
-        else:
-            out = out + (F.linear(h, b_c) * scale).to(out.dtype)
+        out, x_lora, h, a_c, b_c, x_shape, a_param_dtype, compute_dtype = _fused_single_proj_lora_fwd_impl(
+            x, w_base, b_base, a_w, b_w, scale, precomputed_h, precomputed_a_c
+        )
         ctx.save_for_backward(x_lora, h, w_base, a_c, b_c)
         ctx.x_shape = x_shape
         ctx.x_dtype = x.dtype
         ctx.a_param_dtype = a_param_dtype
         ctx.compute_dtype = compute_dtype
         ctx.scale = scale
-        return out.view(*x_shape[:-1], w_base.shape[0])
+        return out
 
     @staticmethod
     def backward(ctx, grad_out: torch.Tensor):
@@ -273,40 +389,55 @@ class _FusedSingleProjLoRA(torch.autograd.Function):
         need_a = ctx.needs_input_grad[3]
         need_b = ctx.needs_input_grad[4]
 
-        zero_1 = g_lora.new_zeros(1, 1) if scale != 1.0 else None
+        fp32_out = _supports_fp32_out_mm(g_lora.device, compute_dtype, a_param_dtype)
+        zero_1 = _cached_zero_1(g_lora.device, g_lora.dtype) if scale != 1.0 else None
+        zero_fp32 = _cached_zero_1(g_lora.device, torch.float32) if (scale != 1.0 and fp32_out) else None
         dh = None
         if need_x or need_a:
             dh = torch.mm(g_lora, b_c) if scale == 1.0 else torch.addmm(zero_1, g_lora, b_c, beta=0.0, alpha=scale)
 
         d_b = None
         if need_b:
-            if scale == 1.0:
-                d_b = torch.mm(g_lora.t(), h)
+            if fp32_out:
+                if scale == 1.0:
+                    d_b = torch.mm(g_lora.t(), h, out_dtype=torch.float32)
+                else:
+                    d_b = torch.addmm(zero_fp32, g_lora.t(), h, beta=0.0, alpha=scale, out_dtype=torch.float32)
             else:
-                d_b = torch.addmm(zero_1, g_lora.t(), h, beta=0.0, alpha=scale)
-            if d_b.dtype != a_param_dtype:
-                d_b = d_b.to(a_param_dtype)
+                if scale == 1.0:
+                    d_b = torch.mm(g_lora.t(), h)
+                else:
+                    d_b = torch.addmm(zero_1, g_lora.t(), h, beta=0.0, alpha=scale)
+                if d_b.dtype != a_param_dtype:
+                    d_b = d_b.to(a_param_dtype)
 
         d_a = None
         if need_a and dh is not None:
-            d_a = torch.mm(dh.t(), x_lora)
-            if d_a.dtype != a_param_dtype:
-                d_a = d_a.to(a_param_dtype)
+            if fp32_out:
+                d_a = torch.mm(dh.t(), x_lora, out_dtype=torch.float32)
+            else:
+                d_a = torch.mm(dh.t(), x_lora)
+                if d_a.dtype != a_param_dtype:
+                    d_a = d_a.to(a_param_dtype)
 
         d_x = None
         if need_x:
             w_m = w_base if w_base.dtype == g_2d.dtype else w_base.to(g_2d.dtype)
-            d_x = torch.mm(g_2d, w_m)
-            if dh is not None:
-                if compute_dtype == d_x.dtype:
-                    d_x.addmm_(dh, a_c)
-                else:
-                    d_x.add_(torch.mm(dh, a_c).to(d_x.dtype))
+            if dh is not None and g_2d.shape[0] >= 4096 and compute_dtype == g_2d.dtype == ctx.x_dtype:
+                d_x = torch.mm(dh, a_c)
+                d_x.addmm_(g_2d, w_m)
+            else:
+                d_x = torch.mm(g_2d, w_m)
+                if dh is not None:
+                    if compute_dtype == d_x.dtype:
+                        d_x.addmm_(dh, a_c)
+                    else:
+                        d_x.add_(torch.mm(dh, a_c).to(d_x.dtype))
             if d_x.dtype != ctx.x_dtype:
                 d_x = d_x.to(ctx.x_dtype)
             d_x = d_x.view(ctx.x_shape)
 
-        return d_x, None, None, d_a, d_b, None
+        return d_x, None, None, d_a, d_b, None, None, None
 
 
 def uses_muse_spark_kernels() -> bool:
@@ -328,6 +459,17 @@ def _log_fallback(reason: str) -> None:
 def _has_hooks(module: nn.Module) -> bool:
     return bool(
         module._forward_hooks or module._forward_pre_hooks or module._backward_hooks or module._backward_pre_hooks
+    )
+
+
+def _has_non_fsdp_hooks(module: nn.Module) -> bool:
+    """Allow FSDP2's inert post-forward hook on lockstep-unsharded frozen ``base_layer`` modules while rejecting any
+    user, profiler or pre-forward/backward hook."""
+    if module._forward_pre_hooks or module._backward_hooks or module._backward_pre_hooks:
+        return True
+    return any(
+        not getattr(hook, "__module__", "").startswith("torch.distributed.fsdp")
+        for hook in module._forward_hooks.values()
     )
 
 
@@ -374,8 +516,8 @@ def _residual_gate_unfusable_reason(
     return None
 
 
-def _is_norm_fusable(module: nn.Module, x: torch.Tensor) -> bool:
-    if not uses_muse_spark_kernels():
+def _is_norm_fusable(module: nn.Module, x: torch.Tensor, *, check_env: bool = True) -> bool:
+    if check_env and not uses_muse_spark_kernels():
         return False
     reason = _norm_unfusable_reason(module, x)
     if reason is None:
@@ -384,8 +526,10 @@ def _is_norm_fusable(module: nn.Module, x: torch.Tensor) -> bool:
     return False
 
 
-def _is_residual_gate_fusable(module: nn.Module, residual: torch.Tensor, hidden_states: torch.Tensor) -> bool:
-    if not uses_muse_spark_kernels():
+def _is_residual_gate_fusable(
+    module: nn.Module, residual: torch.Tensor, hidden_states: torch.Tensor, *, check_env: bool = True
+) -> bool:
+    if check_env and not uses_muse_spark_kernels():
         return False
     reason = _residual_gate_unfusable_reason(module, residual, hidden_states)
     if reason is None:
@@ -404,29 +548,37 @@ def _is_weightless_norm_fusable(module: nn.Module, x: torch.Tensor) -> bool:
     )
 
 
-def _can_fuse_attn_residual(layer: nn.Module, residual: torch.Tensor, hidden_states: torch.Tensor) -> bool:
+def _can_fuse_attn_residual(
+    layer: nn.Module, residual: torch.Tensor, hidden_states: torch.Tensor, *, check_env: bool = True
+) -> bool:
     return (
         type(layer.post_attention_residual_gate).forward is _residual_gate_forward
         and _is_weightless_norm_fusable(layer.post_attention_layernorm, hidden_states)
-        and _is_residual_gate_fusable(layer.post_attention_residual_gate, residual, hidden_states)
+        and _is_residual_gate_fusable(layer.post_attention_residual_gate, residual, hidden_states, check_env=check_env)
     )
 
 
-def _can_fuse_attn_residual_pre_ffn(layer: nn.Module, residual: torch.Tensor, hidden_states: torch.Tensor) -> bool:
+def _can_fuse_attn_residual_pre_ffn(
+    layer: nn.Module, residual: torch.Tensor, hidden_states: torch.Tensor, *, check_env: bool = True
+) -> bool:
     return (
-        _can_fuse_attn_residual(layer, residual, hidden_states)
+        _can_fuse_attn_residual(layer, residual, hidden_states, check_env=check_env)
         and layer.post_attention_residual_gate.gate.numel() <= MAX_SINGLE_PASS_NORM
         and type(layer.pre_feedforward_layernorm).forward is _centered_rms_norm_forward
-        and _is_norm_fusable(layer.pre_feedforward_layernorm, residual)
+        and _is_norm_fusable(layer.pre_feedforward_layernorm, residual, check_env=check_env)
     )
 
 
-def _can_fuse_ffn_residual(layer: nn.Module, residual: torch.Tensor, hidden_states: torch.Tensor) -> bool:
+def _can_fuse_ffn_residual(
+    layer: nn.Module, residual: torch.Tensor, hidden_states: torch.Tensor, *, check_env: bool = True
+) -> bool:
     return (
         type(layer.post_feedforward_residual_gate).forward is _residual_gate_forward
         and type(layer.post_feedforward_layernorm).forward is _input_scaled_rms_norm_forward
-        and _is_norm_fusable(layer.post_feedforward_layernorm, hidden_states)
-        and _is_residual_gate_fusable(layer.post_feedforward_residual_gate, residual, hidden_states)
+        and _is_norm_fusable(layer.post_feedforward_layernorm, hidden_states, check_env=check_env)
+        and _is_residual_gate_fusable(
+            layer.post_feedforward_residual_gate, residual, hidden_states, check_env=check_env
+        )
     )
 
 
@@ -476,7 +628,7 @@ def _extract_fusable_lora_proj(
         or lora_a.bias is not None
         or lora_b.bias is not None
         or _has_hooks(proj)
-        or _has_hooks(base_layer)
+        or _has_non_fsdp_hooks(base_layer)
         or _has_hooks(lora_a)
         or _has_hooks(lora_b)
     ):
@@ -508,7 +660,7 @@ def _project_qkv_gate(
             q_p[2].dtype == k_p[2].dtype == v_p[2].dtype == g_p[2].dtype
             and hidden_states.dtype == q_p[0].dtype == k_p[0].dtype == v_p[0].dtype == g_p[0].dtype
         ):
-            return _FusedAttnProjLoRA.apply(
+            args = (
                 hidden_states,
                 q_p[0],
                 k_p[0],
@@ -528,6 +680,9 @@ def _project_qkv_gate(
                 g_p[3],
                 (q_p[4], k_p[4], v_p[4], g_p[4]),
             )
+            if not torch.is_grad_enabled():
+                return _fused_attn_proj_lora_fwd_impl(*args)[0]
+            return _FusedAttnProjLoRA.apply(*args)
     return (
         module.q_proj(hidden_states),
         module.k_proj(hidden_states),
@@ -541,6 +696,39 @@ def _project_single_lora(proj: nn.Module, x: torch.Tensor) -> torch.Tensor:
     if parts is not None and x.dtype == parts[0].dtype:
         return _FusedSingleProjLoRA.apply(x, *parts)
     return proj(x)
+
+
+def _project_o_norm_gate_lora(
+    o_proj: nn.Module, attn_output: torch.Tensor, gate_logits: torch.Tensor, eps: float, input_shape: tuple[int, ...]
+) -> torch.Tensor:
+    parts = _extract_fusable_lora_proj(o_proj)
+    if parts is not None and attn_output.dtype == parts[0].dtype:
+        base_w, base_b, a_w, b_w, scale = parts
+        head_dim = attn_output.shape[-1]
+        n_heads = attn_output.shape[-2]
+        rank = a_w.shape[0]
+        compute_dtype = _resolve_lora_dtype(attn_output, a_w.dtype)
+        if (
+            attn_output.is_cuda
+            and attn_output.dtype in (torch.bfloat16, torch.float16)
+            and compute_dtype == attn_output.dtype
+            and 16 <= head_dim <= 128
+            and (head_dim & (head_dim - 1)) == 0
+            and 1 <= rank <= 128
+            and n_heads * head_dim == a_w.shape[1]
+        ):
+            a_c = a_w if a_w.dtype == compute_dtype else a_w.to(compute_dtype)
+            gated, h_o = rms_norm_sigmoid_gate_lora_a(attn_output, gate_logits, a_c, eps)
+            gated_view = gated.reshape(*input_shape, -1)
+            if not torch.is_grad_enabled():
+                return _fused_single_proj_lora_fwd_impl(gated_view, base_w, base_b, a_w, b_w, scale, h_o, a_c)[0]
+            return _FusedSingleProjLoRA.apply(gated_view, base_w, base_b, a_w, b_w, scale, h_o, a_c)
+        gated = rms_norm_sigmoid_gate(attn_output, gate_logits, eps).reshape(*input_shape, -1)
+        if not torch.is_grad_enabled():
+            return _fused_single_proj_lora_fwd_impl(gated, base_w, base_b, a_w, b_w, scale)[0]
+        return _FusedSingleProjLoRA.apply(gated, base_w, base_b, a_w, b_w, scale)
+    gated = rms_norm_sigmoid_gate(attn_output, gate_logits, eps).reshape(*input_shape, -1)
+    return o_proj(gated)
 
 
 def _can_fuse_attention(
@@ -646,7 +834,7 @@ def _decoder_layer_forward(
         cache=cache,
         **kwargs,
     )
-    if _can_fuse_attn_residual_pre_ffn(self, residual, hidden_states):
+    if _can_fuse_attn_residual_pre_ffn(self, residual, hidden_states, check_env=False):
         width = self.post_attention_residual_gate.gate.numel()
         residual_out, normed_out = rms_norm_residual_gate_centered_norm(
             residual.reshape(-1, width),
@@ -660,7 +848,7 @@ def _decoder_layer_forward(
         )
         residual = residual_out.view(residual.shape)
         hidden_states = normed_out.view(residual.shape)
-    elif _can_fuse_attn_residual(self, residual, hidden_states):
+    elif _can_fuse_attn_residual(self, residual, hidden_states, check_env=False):
         width = self.post_attention_residual_gate.gate.numel()
         residual = rms_norm_residual_gate(
             residual.reshape(-1, width),
@@ -676,8 +864,31 @@ def _decoder_layer_forward(
         residual = self.post_attention_residual_gate(residual, hidden_states)
         hidden_states = self.pre_feedforward_layernorm(residual)
     hidden_states = self.mlp(hidden_states)
-    if _can_fuse_ffn_residual(self, residual, hidden_states):
+    if _can_fuse_ffn_residual(self, residual, hidden_states, check_env=False):
         width = self.post_feedforward_residual_gate.gate.numel()
+        scope = active_recompute_scope()
+        can_replay = (
+            scope is not None
+            and scope.is_reentrant
+            and not self.post_feedforward_layernorm.weight.requires_grad
+            and not self.post_feedforward_residual_gate.gate.requires_grad
+            and not _has_non_fsdp_hooks(self)
+        )
+        if can_replay and scope.is_recompute and (residual.requires_grad or hidden_states.requires_grad):
+            slot = scope.slot(self, "post_ffn_rstd")
+            saved_rstd = slot.get("rstd")
+            if saved_rstd is not None and saved_rstd.shape[0] == residual.numel() // width:
+                hidden_states = replay_input_scaled_rms_norm_residual_gate(
+                    residual.reshape(-1, width),
+                    hidden_states.reshape(-1, width),
+                    self.post_feedforward_layernorm.weight,
+                    self.post_feedforward_residual_gate.gate,
+                    saved_rstd,
+                    self.post_feedforward_residual_gate.temperature,
+                    self.post_feedforward_residual_gate.eps,
+                ).view(residual.shape)
+                return hidden_states
+        rstd_slot = scope.slot(self, "post_ffn_rstd") if (can_replay and not scope.is_recompute) else None
         hidden_states = input_scaled_rms_norm_residual_gate(
             residual.reshape(-1, width),
             hidden_states.reshape(-1, width),
@@ -686,6 +897,7 @@ def _decoder_layer_forward(
             self.post_feedforward_residual_gate.temperature,
             self.post_feedforward_residual_gate.eps,
             self.post_feedforward_layernorm.eps,
+            rstd_slot=rstd_slot,
         ).view(residual.shape)
     else:
         hidden_states = self.post_feedforward_layernorm(hidden_states)
@@ -723,7 +935,9 @@ def _attention_forward(
         sin,
         self.qk_norm.eps,
         float(self.qk_scale_factor),
+        orthogonal_rope=True,
     )
+    del q_raw, k_raw
     value_states = v_raw.view(hidden_shape)
 
     attention_interface = modeling_muse_spark.ALL_ATTENTION_FUNCTIONS.get_interface(
@@ -735,11 +949,13 @@ def _attention_forward(
         and not kwargs.get("output_attentions", False)
         and attention_interface is flash_attention.flash_attention_forward
     ):
-        flash_kwargs = dict(kwargs)
-        is_causal = flash_kwargs.pop("is_causal", None)
+        is_causal = kwargs.get("is_causal")
         is_causal = is_causal if is_causal is not None else self.is_causal
-        for explicit_key in ("sliding_window", "dropout", "softmax_scale", "layer_idx", "head_mask"):
-            flash_kwargs.pop(explicit_key, None)
+        flash_kwargs = (
+            {k: v for k, v in kwargs.items() if k not in _FLASH_EXPLICIT_KEYS}
+            if (kwargs and not _FLASH_EXPLICIT_KEYS.isdisjoint(kwargs))
+            else kwargs
+        )
         attn_output = flash_attention._flash_attention_forward(
             query_states,
             key_states,
@@ -775,8 +991,7 @@ def _attention_forward(
             **kwargs,
         )
 
-    attn_output = rms_norm_sigmoid_gate(attn_output, gate_logits, self.o_norm.eps).reshape(*input_shape, -1)
-    attn_output = _project_single_lora(self.o_proj, attn_output)
+    attn_output = _project_o_norm_gate_lora(self.o_proj, attn_output, gate_logits, self.o_norm.eps, input_shape)
     return attn_output, attn_weights
 
 

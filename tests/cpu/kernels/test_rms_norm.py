@@ -14,6 +14,7 @@ from halo.kernels.rms_norm import (
     _rms_norm_bwd_1d_kernel,
     _rms_norm_bwd_2d_kernel,
     _rms_norm_fwd_2d_kernel,
+    fused_rms_norm,
     is_narrow_rms_norm,
     supports_fused_rms_norm,
     uses_fused_rms_norm,
@@ -385,6 +386,19 @@ def test_patch_liger_rms_norm_keeps_forward_identity():
         assert liger_rms_norm_mod.LigerRMSNormFunction is patched_fn
     finally:
         liger_rms_norm_mod.LigerRMSNormFunction = orig_fn
+
+
+def test_fused_rms_norm_accepts_out_dtype():
+    """``fused_rms_norm`` honors explicit ``out_dtype`` (used by Inkling 2 fp32-to-bf16 pre-norms)."""
+    x = torch.empty((0, 64), dtype=torch.float32, requires_grad=True)
+    w = torch.ones(64, dtype=torch.float32)
+    y = fused_rms_norm(x, w, 1e-6, casting_mode="gemma", out_dtype=torch.bfloat16)
+    assert y.dtype == torch.bfloat16
+    y.sum().backward()
+    assert x.grad is not None and x.grad.dtype == torch.float32
+    with torch.no_grad():
+        y_ng = fused_rms_norm(x.detach(), w, 1e-6, casting_mode="gemma", out_dtype=torch.bfloat16)
+    assert y_ng.dtype == torch.bfloat16
 
 
 if __name__ == "__main__":

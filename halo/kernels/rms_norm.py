@@ -594,7 +594,7 @@ def _reduce_dw_part_kernel(
         tl.store(out_dw_ptr + cols, out, mask=col_mask)
 
 
-def _reduce_dw_part(dw_part: torch.Tensor, out_dtype: torch.dtype) -> torch.Tensor:
+def reduce_dw_part(dw_part: torch.Tensor, out_dtype: torch.dtype) -> torch.Tensor:
     """Sum ``dw_part [n_ctas, width]`` in fp32 and cast to ``out_dtype`` in one launch."""
     n_ctas, width = dw_part.shape
     if n_ctas == 1:
@@ -604,7 +604,7 @@ def _reduce_dw_part(dw_part: torch.Tensor, out_dtype: torch.dtype) -> torch.Tens
     block_w = 32
     gx = (width + block_w - 1) // block_w
     dev_idx = (dw_part.device.index or 0) if dw_part.device.type == "cuda" else -1
-    align_or = (dw_part.data_ptr() | out.data_ptr()) & 15
+    align_or = ((dw_part.data_ptr() | out.data_ptr()) & 15) | ((n_ctas | width) >> 31)
     cache_key = (_reduce_dw_part_kernel, dev_idx, dw_part.dtype, out_dtype, width)
     runtime_args = (dw_part, out, n_ctas, width)
     if not try_direct_launch(_reduce_dw_part_kernel, gx, 1, 1, cache_key, dev_idx, align_or, runtime_args):
@@ -703,6 +703,7 @@ def _rms_norm_fwd(
     eps: float,
     llama_cast: bool,
     offset_one: bool,
+    out_dtype: torch.dtype | None = None,
     *,
     save_rstd: bool,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None, int]:
@@ -711,7 +712,8 @@ def _rms_norm_fwd(
     x2d, x_row_stride = _as_strided_2d(x)
     w = weight if weight.is_contiguous() else weight.contiguous()
     n_rows = x2d.shape[0]
-    out_dtype = x2d.dtype if (not llama_cast or x2d.dtype == w.dtype) else torch.promote_types(x2d.dtype, w.dtype)
+    if out_dtype is None:
+        out_dtype = x2d.dtype if (not llama_cast or x2d.dtype == w.dtype) else torch.promote_types(x2d.dtype, w.dtype)
     if n_rows == 0 or hidden == 0:
         rstd = x2d.new_empty((0,), dtype=torch.float32) if save_rstd else None
         return x2d.new_empty(shape, dtype=out_dtype), x2d, w, rstd, x_row_stride
@@ -720,7 +722,9 @@ def _rms_norm_fwd(
     rstd = torch.empty((n_rows,), device=x2d.device, dtype=torch.float32) if save_rstd else x2d
     block_m, block_h, num_warps = _launch_shape(hidden)
     dev_idx = (x2d.device.index or 0) if x2d.device.type == "cuda" else -1
-    align_or = (x2d.data_ptr() | w.data_ptr() | y.data_ptr() | rstd.data_ptr()) & 15
+    align_or = ((x2d.data_ptr() | w.data_ptr() | y.data_ptr() | rstd.data_ptr()) & 15) | (
+        (n_rows | x_row_stride | hidden) >> 31
+    )
     eps_f = float(eps)
     if block_m == 1:
         cache_key = (
@@ -794,9 +798,15 @@ def _rms_norm_fwd(
 class _FusedRMSNorm(torch.autograd.Function):
     @staticmethod
     def forward(
-        ctx, x: torch.Tensor, weight: torch.Tensor, eps: float, llama_cast: bool, offset_one: bool
+        ctx,
+        x: torch.Tensor,
+        weight: torch.Tensor,
+        eps: float,
+        llama_cast: bool,
+        offset_one: bool,
+        out_dtype: torch.dtype | None = None,
     ) -> torch.Tensor:
-        y, x2d, w, rstd, _ = _rms_norm_fwd(x, weight, eps, llama_cast, offset_one, save_rstd=True)
+        y, x2d, w, rstd, _ = _rms_norm_fwd(x, weight, eps, llama_cast, offset_one, out_dtype, save_rstd=True)
         ctx.save_for_backward(x2d, w, rstd)
         ctx.llama_cast = llama_cast
         ctx.offset_one = offset_one
@@ -811,7 +821,7 @@ class _FusedRMSNorm(torch.autograd.Function):
         if n_rows == 0 or hidden == 0 or not (compute_dx or compute_dw):
             dx = torch.zeros(grad_out.shape, device=x2d.device, dtype=x2d.dtype) if compute_dx else None
             dw = torch.zeros_like(w) if compute_dw else None
-            return dx, dw, None, None, None
+            return dx, dw, None, None, None, None
 
         dy2d, dy_row_stride = _as_strided_2d(grad_out)
         # Re-derive stride on unpacked x2d: save_on_cpu activation offloading repacks strided tensors contiguously.
@@ -822,8 +832,9 @@ class _FusedRMSNorm(torch.autograd.Function):
         dw_part = torch.empty((n_ctas, hidden), device=x2d.device, dtype=torch.float32) if compute_dw else x2d
         dev_idx = (x2d.device.index or 0) if x2d.device.type == "cuda" else -1
         align_or = (
-            dy2d.data_ptr() | x2d.data_ptr() | w.data_ptr() | rstd.data_ptr() | dx.data_ptr() | dw_part.data_ptr()
-        ) & 15
+            (dy2d.data_ptr() | x2d.data_ptr() | w.data_ptr() | rstd.data_ptr() | dx.data_ptr() | dw_part.data_ptr())
+            & 15
+        ) | ((n_rows | dy_row_stride | x_row_stride | hidden | rows_per_cta) >> 31)
         if block_m == 1:
             cache_key = (
                 _rms_norm_bwd_1d_kernel,
@@ -921,8 +932,8 @@ class _FusedRMSNorm(torch.autograd.Function):
                     },
                 )
         out_dx = dx if compute_dx else None
-        out_dw = _reduce_dw_part(dw_part, w.dtype) if compute_dw else None
-        return out_dx, out_dw, None, None, None
+        out_dw = reduce_dw_part(dw_part, w.dtype) if compute_dw else None
+        return out_dx, out_dw, None, None, None, None
 
 
 def _residual_add_rms_norm_fwd(
@@ -953,13 +964,16 @@ def _residual_add_rms_norm_fwd(
     _, block_h, num_warps = _launch_shape(hidden)
     dev_idx = (res_c.device.index or 0) if res_c.device.type == "cuda" else -1
     align_or = (
-        res_c.data_ptr()
-        | delta_c.data_ptr()
-        | w.data_ptr()
-        | res_out.data_ptr()
-        | norm_out.data_ptr()
-        | rstd.data_ptr()
-    ) & 15
+        (
+            res_c.data_ptr()
+            | delta_c.data_ptr()
+            | w.data_ptr()
+            | res_out.data_ptr()
+            | norm_out.data_ptr()
+            | rstd.data_ptr()
+        )
+        & 15
+    ) | ((n_rows | hidden) >> 31)
     cache_key = (
         _residual_add_rms_norm_fwd_kernel,
         dev_idx,
@@ -1066,14 +1080,17 @@ class _ResidualAddRmsNorm(torch.autograd.Function):
         dw_part = torch.empty((n_ctas, hidden), device=x2d.device, dtype=torch.float32) if compute_dw else x2d
         dev_idx = (x2d.device.index or 0) if x2d.device.type == "cuda" else -1
         align_or = (
-            dy2d.data_ptr()
-            | dres2d.data_ptr()
-            | x2d.data_ptr()
-            | w.data_ptr()
-            | rstd.data_ptr()
-            | dx.data_ptr()
-            | dw_part.data_ptr()
-        ) & 15
+            (
+                dy2d.data_ptr()
+                | dres2d.data_ptr()
+                | x2d.data_ptr()
+                | w.data_ptr()
+                | rstd.data_ptr()
+                | dx.data_ptr()
+                | dw_part.data_ptr()
+            )
+            & 15
+        ) | ((n_rows | dy_row_stride | dres_row_stride | hidden | rows_per_cta) >> 31)
         cache_key = (
             _rms_norm_bwd_1d_kernel,
             dev_idx,
@@ -1129,7 +1146,7 @@ class _ResidualAddRmsNorm(torch.autograd.Function):
                 },
             )
         d_total = dx if compute_dx else None
-        out_dw = _reduce_dw_part(dw_part, w.dtype) if compute_dw else None
+        out_dw = reduce_dw_part(dw_part, w.dtype) if compute_dw else None
         return (
             (d_total if d_total.dtype == ctx.res_dtype else d_total.to(ctx.res_dtype))
             if (d_total is not None and ctx.needs_input_grad[0])
@@ -1187,15 +1204,18 @@ def _dual_llama_rms_norm_split_fwd(
         rstd_kv = x2d
     dev_idx = (x2d.device.index or 0) if x2d.device.type == "cuda" else -1
     align_or = (
-        x2d.data_ptr()
-        | w_q.data_ptr()
-        | w_kv.data_ptr()
-        | y_q.data_ptr()
-        | y_kv.data_ptr()
-        | y_rot.data_ptr()
-        | rstd_q.data_ptr()
-        | rstd_kv.data_ptr()
-    ) & 15
+        (
+            x2d.data_ptr()
+            | w_q.data_ptr()
+            | w_kv.data_ptr()
+            | y_q.data_ptr()
+            | y_kv.data_ptr()
+            | y_rot.data_ptr()
+            | rstd_q.data_ptr()
+            | rstd_kv.data_ptr()
+        )
+        & 15
+    ) | ((n_rows | x_row_stride | d_q | d_kv | d_rot) >> 31)
     cache_key = (
         _dual_llama_rms_norm_split_fwd_kernel,
         dev_idx,
@@ -1306,23 +1326,29 @@ class _DualLlamaRmsNormSplit(torch.autograd.Function):
         dy_rot2d, dy_rot_stride = _as_strided_2d(grad_rot) if has_drot else (x2d, x_row_stride)
         block_q, block_kv, block_rot, num_warps = _dual_split_launch_shape(d_q, d_kv, d_rot)
         compute_any_dw = compute_dw_q or compute_dw_kv
-        # Cap dual_rms at 2 CTAs/SM so dw_part stays bounded and _reduce_dw_part finishes in a few iterations.
+        # Cap dual_rms at 2 CTAs/SM so dw_part stays bounded and reduce_dw_part finishes in a few iterations.
         rows_per_cta, n_ctas = _bwd_grid(x2d.device, n_rows, 1, num_warps, compute_any_dw, max_ctas_per_sm=2)
         dx = torch.empty(ctx.in_shape, device=x2d.device, dtype=x2d.dtype) if compute_dx else x2d
         dw_part = torch.empty((n_ctas, d_q + d_kv), device=x2d.device, dtype=torch.float32) if compute_any_dw else x2d
         dev_idx = (x2d.device.index or 0) if x2d.device.type == "cuda" else -1
         align_or = (
-            dy_q2d.data_ptr()
-            | dy_kv2d.data_ptr()
-            | dy_rot2d.data_ptr()
-            | x2d.data_ptr()
-            | wq.data_ptr()
-            | wkv.data_ptr()
-            | rstd_q.data_ptr()
-            | rstd_kv.data_ptr()
-            | dx.data_ptr()
-            | dw_part.data_ptr()
-        ) & 15
+            (
+                dy_q2d.data_ptr()
+                | dy_kv2d.data_ptr()
+                | dy_rot2d.data_ptr()
+                | x2d.data_ptr()
+                | wq.data_ptr()
+                | wkv.data_ptr()
+                | rstd_q.data_ptr()
+                | rstd_kv.data_ptr()
+                | dx.data_ptr()
+                | dw_part.data_ptr()
+            )
+            & 15
+        ) | (
+            (n_rows | dy_q_stride | dy_kv_stride | dy_rot_stride | x_row_stride | d_q | d_kv | d_rot | rows_per_cta)
+            >> 31
+        )
         cache_key = (
             _dual_llama_rms_norm_split_bwd_kernel,
             dev_idx,
@@ -1400,11 +1426,11 @@ class _DualLlamaRmsNormSplit(torch.autograd.Function):
         out_dw_kv: torch.Tensor | None = None
         if compute_any_dw:
             if compute_dw_q and compute_dw_kv and wq.dtype == wkv.dtype:
-                dw_sum = _reduce_dw_part(dw_part, wq.dtype)
+                dw_sum = reduce_dw_part(dw_part, wq.dtype)
                 out_dw_q = dw_sum[:d_q]
                 out_dw_kv = dw_sum[d_q:]
             else:
-                dw_sum = _reduce_dw_part(dw_part, torch.float32)
+                dw_sum = reduce_dw_part(dw_part, torch.float32)
                 if compute_dw_q:
                     out_dw_q = dw_sum[:d_q] if wq.dtype == torch.float32 else dw_sum[:d_q].to(wq.dtype)
                 if compute_dw_kv:
@@ -1502,15 +1528,16 @@ def fused_rms_norm(
     *,
     casting_mode: str,
     offset: float = 0.0,
+    out_dtype: torch.dtype | None = None,
 ) -> torch.Tensor:
     """Single-pass Triton RMSNorm matching ``native_rms_norm_forward`` under ``casting_mode`` (``'llama'`` or
-    ``'gemma'``) and ``offset`` (``0.0`` or ``1.0``)."""
+    ``'gemma'``) and ``offset`` (``0.0`` or ``1.0``), optionally casting output to ``out_dtype``."""
     llama_cast = casting_mode == "llama"
     offset_one = offset == 1.0
     if not torch.is_grad_enabled() or not (hidden_states.requires_grad or weight.requires_grad):
-        y, *_ = _rms_norm_fwd(hidden_states, weight, eps, llama_cast, offset_one, save_rstd=False)
+        y, *_ = _rms_norm_fwd(hidden_states, weight, eps, llama_cast, offset_one, out_dtype, save_rstd=False)
         return y
-    return _FusedRMSNorm.apply(hidden_states, weight, eps, llama_cast, offset_one)
+    return _FusedRMSNorm.apply(hidden_states, weight, eps, llama_cast, offset_one, out_dtype)
 
 
 def llama_rms_norm(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:

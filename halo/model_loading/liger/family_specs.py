@@ -372,6 +372,9 @@ LIGER_FAMILY_SPECS: tuple[LigerFamilySpec, ...] = (
         rms_norm=("MuseSparkRMSNorm",),
         rms_norm_casting_mode="gemma",
         rms_norm_kernel="native",
+        causal_lm=("MuseSparkForConditionalGeneration",),
+        rope=True,
+        flce_default=True,
     ),
     # Ling / Ring 2.0 (remote code). One spec, as the linear-attention variant reuses the V2 class names. No
     # `BailingMoeV2GroupRMSNorm`: it normalizes over `hidden_size // group_norm_size`, so LigerRMSNorm would reduce the

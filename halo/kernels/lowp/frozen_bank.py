@@ -96,6 +96,7 @@ _persistent_cache_bytes: dict[int, int] = {}
 _persistent_device_peak_allocated: dict[int, int] = {}
 _persistent_device_peak_reserved: dict[int, int] = {}
 _persistent_peak_stats_reset: set[int] = set()
+_persistent_peak_reset_inflight: set[int] = set()
 _persistent_device_max_act_bytes: dict[int, int] = {}
 _persistent_device_budget: dict[int, int] = {}
 _persistent_device_usable_total: dict[int, int] = {}
@@ -113,7 +114,7 @@ _bank_sibling_key: dict[_PersistentKey, tuple[int, int, _PersistentKey]] = {}
 # Side-stream prefetch slots per CUDA device to overlap gate_up + down dequant with preceding attention, layernorm,
 # router, DeepEP dispatch, and token permute, plus an optional chained next-bank fallback.
 _PersistentKey = tuple[int, int, int, int, QuantFormat, tuple[int, ...], torch.dtype]
-_PrefetchEntry = tuple[int, int, int, int, torch.Tensor, torch.cuda.Event]
+_PrefetchEntry = tuple[int, int, int, int, torch.Tensor, torch.cuda.Event, torch.cuda.Stream]
 
 _prefetch_lock = threading.Lock()
 _prefetch_streams: dict[int, torch.cuda.Stream] = {}
@@ -651,13 +652,33 @@ def _observe_and_evict_persistent(
     dev = _device_key(device)
     if _persistent_cache_bytes.get(dev, 0) == 0 and dev in _persistent_device_budget:
         return
+    # Flush idle model-load / Step-1 warmup reserved segments once outside the lock before capturing steady-state peak.
+    if observe_peak and _persistent_cache_bytes.get(dev, 0) == 0 and dev not in _persistent_peak_stats_reset:
+        do_reset = False
+        with _persistent_cache_lock:
+            if (
+                _persistent_cache_bytes.get(dev, 0) == 0
+                and dev not in _persistent_peak_stats_reset
+                and dev not in _persistent_peak_reset_inflight
+            ):
+                _persistent_peak_reset_inflight.add(dev)
+                do_reset = True
+        if do_reset:
+            succeeded = False
+            try:
+                torch.cuda.empty_cache()
+                torch.cuda.reset_peak_memory_stats(device)
+                succeeded = True
+            finally:
+                with _persistent_cache_lock:
+                    was_inflight = dev in _persistent_peak_reset_inflight
+                    _persistent_peak_reset_inflight.discard(dev)
+                    if succeeded and was_inflight:
+                        _persistent_peak_stats_reset.add(dev)
     need_empty_cache = False
     with _persistent_cache_lock:
         if _persistent_cache_bytes.get(dev, 0) == 0:
-            if observe_peak:
-                if dev not in _persistent_peak_stats_reset:
-                    torch.cuda.reset_peak_memory_stats(device)
-                    _persistent_peak_stats_reset.add(dev)
+            if observe_peak and dev in _persistent_peak_stats_reset:
                 peak = max(
                     torch.cuda.memory_allocated(device) + extra_alloc_bytes,
                     torch.cuda.max_memory_allocated(device),
@@ -827,6 +848,7 @@ def clear_persistent_bank_cache() -> None:
         _persistent_device_peak_allocated.clear()
         _persistent_device_peak_reserved.clear()
         _persistent_peak_stats_reset.clear()
+        _persistent_peak_reset_inflight.clear()
         _persistent_device_max_act_bytes.clear()
         _persistent_device_budget.clear()
         _persistent_device_usable_total.clear()
@@ -924,9 +946,9 @@ def _launch_prefetch_banks(
         torch.empty((b.num_experts, b.out_features, b.in_features), dtype=out_dtype, device=device) for _, b in banks
     ]
     stream = _get_prefetch_stream(device)
-    for (_, bank), raw in zip(banks, raws, strict=True):
-        # Record stream ownership before kernel launch so even an exception after launch cannot free buffers in flight.
-        raw.record_stream(stream)
+    for _, bank in banks:
+        # Record stream ownership on caller-owned quantized buffers; raw output buffers stay strongly referenced in
+        # _prefetch_slots until pop/clear synchronizes alloc_stream, avoiding deferred-free CUDACachingAllocator blocks.
         bank.data.record_stream(stream)
         bank.scales.record_stream(stream)
         if bank.global_scale is not None:
@@ -935,27 +957,42 @@ def _launch_prefetch_banks(
     done_events = [_get_prefetch_event(device) for _ in banks]
     ready_event.record(compute_stream)
     stream.wait_event(ready_event)
-    with torch.cuda.stream(stream):
-        for (_, bank), raw, done_event in zip(banks, raws, done_events, strict=True):
-            dequantize_bank_triton(bank.data, bank.scales, bank.global_scale, bank.quant_format, out=raw)
-            done_event.record(stream)
-    with _persistent_cache_lock:
-        for key, bank in banks:
-            _bank_was_prefetched[key] = id(bank.data)
-    with _prefetch_lock:
-        if chained_next is not None:
-            _chained_prefetch_next[dev] = chained_next
-        slots = _prefetch_slots.setdefault(dev, {})
-        for (key, bank), raw, done_event in zip(banks, raws, done_events, strict=True):
-            global_ver = 0 if bank.global_scale is None else bank.global_scale._version
-            slots[key] = (
-                id(bank.data),
-                bank.data._version,
-                bank.scales._version,
-                global_ver,
-                raw,
-                done_event,
-            )
+    launched = False
+    replaced: list[_PrefetchEntry] = []
+    try:
+        with torch.cuda.stream(stream):
+            for (_, bank), raw, done_event in zip(banks, raws, done_events, strict=True):
+                launched = True
+                dequantize_bank_triton(bank.data, bank.scales, bank.global_scale, bank.quant_format, out=raw)
+                done_event.record(stream)
+        with _persistent_cache_lock:
+            for key, bank in banks:
+                _bank_was_prefetched[key] = id(bank.data)
+        with _prefetch_lock:
+            if chained_next is not None:
+                _chained_prefetch_next[dev] = chained_next
+            slots = _prefetch_slots.setdefault(dev, {})
+            for (key, bank), raw, done_event in zip(banks, raws, done_events, strict=True):
+                prev = slots.get(key)
+                if prev is not None:
+                    replaced.append(prev)
+                global_ver = 0 if bank.global_scale is None else bank.global_scale._version
+                slots[key] = (
+                    id(bank.data),
+                    bank.data._version,
+                    bank.scales._version,
+                    global_ver,
+                    raw,
+                    done_event,
+                    compute_stream,
+                )
+    except BaseException:
+        if launched:
+            compute_stream.wait_stream(stream)
+        raise
+    finally:
+        for entry in replaced:
+            entry[6].wait_event(entry[5])
 
 
 def try_prefetch_frozen_bank(
@@ -1115,24 +1152,33 @@ def _pop_prefetched_weight(
     if key is None:
         key = _persistent_cache_key(bank, out_dtype)
     global_ver = 0 if bank.global_scale is None else bank.global_scale._version
+    stale_entry: _PrefetchEntry | None = None
     with _prefetch_lock:
         slots = _prefetch_slots.get(dev)
         if not slots:
             return None
         entry = slots.get(key)
-        if (
-            entry is None
-            or entry[0] != id(bank.data)
-            or entry[1] != bank.data._version
-            or entry[2] != bank.scales._version
-            or entry[3] != global_ver
-        ):
+        if entry is None:
             return None
         slots.pop(key, None)
         if not slots:
             _prefetch_slots.pop(dev, None)
-    _, _, _, _, raw, done_event = entry
-    torch.cuda.current_stream(bank.data.device).wait_event(done_event)
+        if (
+            entry[0] != id(bank.data)
+            or entry[1] != bank.data._version
+            or entry[2] != bank.scales._version
+            or entry[3] != global_ver
+        ):
+            stale_entry = entry
+    if stale_entry is not None:
+        stale_entry[6].wait_event(stale_entry[5])
+        return None
+    _, _, _, _, raw, done_event, alloc_stream = entry
+    cur = torch.cuda.current_stream(bank.data.device)
+    cur.wait_event(done_event)
+    if cur != alloc_stream:
+        alloc_stream.wait_event(done_event)
+        raw.record_stream(cur)
     return raw.transpose(1, 2)
 
 
@@ -1140,14 +1186,22 @@ def clear_prefetched_frozen_bank(device: torch.device | None = None) -> None:
     """Drop any unconsumed prefetched bank and paired next-bank on ``device`` (or all devices when ``None``)."""
     if not _prefetch_slots and not _chained_prefetch_next:
         return
+    evicted: list[_PrefetchEntry | None] = []
     with _prefetch_lock:
         if device is None:
+            for slots in _prefetch_slots.values():
+                evicted.extend(slots.values())
             _prefetch_slots.clear()
             _chained_prefetch_next.clear()
         else:
             dev = _device_key(device)
-            _prefetch_slots.pop(dev, None)
+            slots = _prefetch_slots.pop(dev, None)
+            if slots:
+                evicted.extend(slots.values())
             _chained_prefetch_next.pop(dev, None)
+    for entry in evicted:
+        if entry is not None:
+            entry[6].wait_event(entry[5])
 
 
 def _run_frozen_bank_grouped_mm_fwd(
@@ -1190,17 +1244,25 @@ def _run_frozen_bank_grouped_mm_fwd(
             sib_cached = False
             if key is not None:
                 data_id = id(bank.data)
+                sib_meta = None
                 with _persistent_cache_lock:
-                    sib_meta = _bank_sibling_key.get(key)
-                    if sib_meta is not None and sib_meta[0] == data_id:
-                        sib_entry = _persistent_cache.get(sib_meta[2])
-                        sib_cached = sib_entry is not None and sib_entry.data_id == sib_meta[1]
+                    meta = _bank_sibling_key.get(key)
+                    if meta is not None and meta[0] == data_id:
+                        sib_meta = meta
+                        sib_entry = _persistent_cache.get(meta[2])
+                        sib_cached = sib_entry is not None and sib_entry.data_id == meta[1]
+                if not sib_cached and sib_meta is not None and _prefetch_slots and bank.data.is_cuda:
+                    dev = _device_key(bank.data.device)
+                    with _prefetch_lock:
+                        slots = _prefetch_slots.get(dev)
+                        pref_entry = None if not slots else slots.get(sib_meta[2])
+                        sib_cached = pref_entry is not None and pref_entry[0] == sib_meta[1]
             if _has_recompute_cache_headroom(weight, mat_a.nbytes, sibling_cached=sib_cached):
                 _store_recompute_weight(bank, weight)
         _note_recompute_fwd_proj(bank.data.device)
     # Launch a paired next-bank prefetch (e.g. down_proj) BEFORE F.grouped_mm so ready_event precedes the GEMM and
     # side-stream dequantization overlaps with gate_up_proj's compute-bound TensorCore execution. Reserve 4x
-    # out_bytes for the GEMM output + LoRA epilogue + SwiGLU while weight stays deferred-freed behind stream.
+    # out_bytes for the GEMM output + LoRA epilogue + SwiGLU alongside the live weight tensor.
     next_bank = _pop_chained_prefetch_bank(bank, out_dtype, key=key)
     if next_bank is not None and mat_a.shape[0] >= next_bank.num_experts * _CHAINED_PREFETCH_MIN_TOKENS_PER_EXPERT:
         out_bytes = mat_a.shape[0] * weight.shape[2] * mat_a.element_size()
