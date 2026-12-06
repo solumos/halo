@@ -107,13 +107,14 @@ print("INTERP_MOE_ROUTING_PASS")
         self.assertEqual(_routing_num_warps(512, use_softmax=False), 1)
         self.assertEqual(_routing_num_warps(512, use_softmax=True), 2)
         cases = (
-            (128, 4, 4, False),
-            (128, 4, 4, True),
-            (512, 8, 8, False),
+            (128, 4, 4, False, True),
+            (128, 4, 4, True, True),
+            (512, 8, 8, False, True),
+            (512, 8, 8, False, False),
         )
         for cc in (90, 100, 103):
             target = GPUTarget("cuda", cc, 32)
-            for e_pad, top_k, k_pad, use_softmax in cases:
+            for e_pad, top_k, k_pad, use_softmax, even_e in cases:
                 num_warps = _routing_num_warps(e_pad, use_softmax=use_softmax)
                 for save_for_bwd in (False, True):
                     fwd_src = ASTSource(
@@ -133,7 +134,7 @@ print("INTERP_MOE_ROUTING_PASS")
                             "TOP_K": top_k,
                             "K_PAD": k_pad,
                             "E_PAD": e_pad,
-                            "EVEN_E": True,
+                            "EVEN_E": even_e,
                             "USE_SOFTMAX": use_softmax,
                             "HAS_BIAS": True,
                             "NORM_TOPK_PROB": True,
@@ -144,6 +145,7 @@ print("INTERP_MOE_ROUTING_PASS")
                             (0,): [["tt.divisibility", 16]],
                             (1,): [["tt.divisibility", 16]],
                             (5,): [["tt.divisibility", 16]],
+                            (6,): [["tt.divisibility", 16]],
                         },
                     )
                     fwd_c = triton.compile(fwd_src, target=target, options={"num_warps": num_warps})
@@ -168,12 +170,16 @@ print("INTERP_MOE_ROUTING_PASS")
                     constexprs={
                         "TOP_K": top_k,
                         "E_PAD": e_pad,
-                        "EVEN_E": True,
+                        "EVEN_E": even_e,
                         "USE_SOFTMAX": use_softmax,
                         "HAS_SAVED_SCORES": use_softmax,
                         "NORM_TOPK_PROB": True,
                     },
-                    attrs={(3,): [["tt.divisibility", 16]], (4,): [["tt.divisibility", 16]]},
+                    attrs={
+                        (3,): [["tt.divisibility", 16]],
+                        (4,): [["tt.divisibility", 16]],
+                        (5,): [["tt.divisibility", 16]],
+                    },
                 )
                 bwd_c = triton.compile(bwd_src, target=target, options={"num_warps": num_warps})
                 bwd_ptx = bwd_c.asm["ptx"]

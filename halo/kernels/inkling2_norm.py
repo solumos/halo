@@ -560,92 +560,91 @@ def _l2_clip_multihead_bwd_kernel(
                 tl.store(dx_ptrs, dx_flat)
             else:
                 tl.store(dx_ptrs, dx_flat, mask=t_mask[:, None])
-        return
-
-    if TRANSPOSE_OUT:
-        rd_off = tl.arange(0, BLOCK_RD)
-        hr_ptrs = ((b * num_heads + h_off[:, None]) * seq_len + t0) * DIM + rd_off[None, :]
-        if full_tile:
-            dy_hr_raw = tl.load(dy_ptr + hr_ptrs, eviction_policy="evict_first")
-        else:
-            rd_mask = (rd_off < (seq_len - t0) * DIM)[None, :]
-            dy_hr_raw = tl.load(dy_ptr + hr_ptrs, mask=rd_mask, other=0.0, eviction_policy="evict_first")
-        dy3 = tl.permute(tl.reshape(dy_hr_raw, (BLOCK_H, BLOCK_R, DIM)), (1, 0, 2)).to(tl.float32)
     else:
-        row_ptrs = tok_off[:, None] * row_stride + (h0 * DIM + hd_off[None, :])
-        if full_tile:
-            dy_rh = tl.load(dy_ptr + row_ptrs, eviction_policy="evict_first").to(tl.float32)
+        if TRANSPOSE_OUT:
+            rd_off = tl.arange(0, BLOCK_RD)
+            hr_ptrs = ((b * num_heads + h_off[:, None]) * seq_len + t0) * DIM + rd_off[None, :]
+            if full_tile:
+                dy_hr_raw = tl.load(dy_ptr + hr_ptrs, eviction_policy="evict_first")
+            else:
+                rd_mask = (rd_off < (seq_len - t0) * DIM)[None, :]
+                dy_hr_raw = tl.load(dy_ptr + hr_ptrs, mask=rd_mask, other=0.0, eviction_policy="evict_first")
+            dy3 = tl.permute(tl.reshape(dy_hr_raw, (BLOCK_H, BLOCK_R, DIM)), (1, 0, 2)).to(tl.float32)
         else:
-            dy_rh = tl.load(dy_ptr + row_ptrs, mask=t_mask[:, None], other=0.0, eviction_policy="evict_first").to(
-                tl.float32
-            )
-        dy3 = tl.reshape(dy_rh, (BLOCK_R, BLOCK_H, DIM))
+            row_ptrs = tok_off[:, None] * row_stride + (h0 * DIM + hd_off[None, :])
+            if full_tile:
+                dy_rh = tl.load(dy_ptr + row_ptrs, eviction_policy="evict_first").to(tl.float32)
+            else:
+                dy_rh = tl.load(dy_ptr + row_ptrs, mask=t_mask[:, None], other=0.0, eviction_policy="evict_first").to(
+                    tl.float32
+                )
+            dy3 = tl.reshape(dy_rh, (BLOCK_R, BLOCK_H, DIM))
 
-    if FROM_OUT:
-        row_ptrs = tok_off[:, None] * row_stride + (h0 * DIM + hd_off[None, :])
-        norm_ptrs = norm_ptr + (b * num_heads + h_off[:, None]) * seq_len + t[None, :]
-        if full_tile:
-            y_rh = tl.load(x_or_out_ptr + row_ptrs, eviction_policy="evict_first").to(tl.float32)
-            norm = tl.trans(tl.load(norm_ptrs, eviction_policy="evict_first"))
+        if FROM_OUT:
+            row_ptrs = tok_off[:, None] * row_stride + (h0 * DIM + hd_off[None, :])
+            norm_ptrs = norm_ptr + (b * num_heads + h_off[:, None]) * seq_len + t[None, :]
+            if full_tile:
+                y_rh = tl.load(x_or_out_ptr + row_ptrs, eviction_policy="evict_first").to(tl.float32)
+                norm = tl.trans(tl.load(norm_ptrs, eviction_policy="evict_first"))
+            else:
+                y_rh = tl.load(
+                    x_or_out_ptr + row_ptrs, mask=t_mask[:, None], other=0.0, eviction_policy="evict_first"
+                ).to(tl.float32)
+                norm = tl.trans(tl.load(norm_ptrs, mask=t_mask[None, :], other=0.0, eviction_policy="evict_first"))
+            y3 = tl.reshape(y_rh, (BLOCK_R, BLOCK_H, DIM))
+            denom = norm + _L2_CLIP_EPS
+            raw_c = threshold / denom
+            clipped = raw_c < 1.0
+            c = tl.where(clipped, raw_c, 1.0)
+            dot = tl.sum(dy3 * y3, axis=2)
+            safe_norm = tl.maximum(norm, 1e-12)
+            inv_threshold = 1.0 / threshold
+            if HAS_LOG_SCALE:
+                tau2 = tau[:, None]
+                proj = tl.where(clipped, (dot * inv_threshold) / (safe_norm * tau2), 0.0)
+                du3 = dy3 * (tau2 * c)[:, :, None] - y3 * proj[:, :, None]
+            else:
+                proj = tl.where(clipped, (dot * inv_threshold) / safe_norm, 0.0)
+                du3 = dy3 * c[:, :, None] - y3 * proj[:, :, None]
         else:
-            y_rh = tl.load(x_or_out_ptr + row_ptrs, mask=t_mask[:, None], other=0.0, eviction_policy="evict_first").to(
-                tl.float32
-            )
-            norm = tl.trans(tl.load(norm_ptrs, mask=t_mask[None, :], other=0.0, eviction_policy="evict_first"))
-        y3 = tl.reshape(y_rh, (BLOCK_R, BLOCK_H, DIM))
-        denom = norm + _L2_CLIP_EPS
-        raw_c = threshold / denom
-        clipped = raw_c < 1.0
-        c = tl.where(clipped, raw_c, 1.0)
-        dot = tl.sum(dy3 * y3, axis=2)
-        safe_norm = tl.maximum(norm, 1e-12)
-        inv_threshold = 1.0 / threshold
-        if HAS_LOG_SCALE:
-            tau2 = tau[:, None]
-            proj = tl.where(clipped, (dot * inv_threshold) / (safe_norm * tau2), 0.0)
-            du3 = dy3 * (tau2 * c)[:, :, None] - y3 * proj[:, :, None]
-        else:
-            proj = tl.where(clipped, (dot * inv_threshold) / safe_norm, 0.0)
-            du3 = dy3 * c[:, :, None] - y3 * proj[:, :, None]
-    else:
-        row_ptrs = tok_off[:, None] * row_stride + (h0 * DIM + hd_off[None, :])
-        if full_tile:
-            x_rh = tl.load(x_or_out_ptr + row_ptrs, eviction_policy="evict_first").to(tl.float32)
-        else:
-            x_rh = tl.load(x_or_out_ptr + row_ptrs, mask=t_mask[:, None], other=0.0, eviction_policy="evict_first").to(
-                tl.float32
-            )
-        x3 = tl.reshape(x_rh, (BLOCK_R, BLOCK_H, DIM))
-        u3 = x3 * tl.reshape(s, (BLOCK_H, DIM))[None, :, :] if HAS_SCALE else x3
-        norm = tl.sqrt(tl.sum(u3 * u3, axis=2))
-        denom = norm + _L2_CLIP_EPS
-        raw_c = threshold / denom
-        clipped = raw_c < 1.0
-        c = tl.where(clipped, raw_c, 1.0)
-        dot = tl.sum(dy3 * u3, axis=2)
-        if HAS_LOG_SCALE:
-            dot = dot * tau[:, None]
-        safe_norm = tl.maximum(norm, 1e-12)
-        proj = tl.where(clipped, (c * dot) / (safe_norm * denom), 0.0)
-        du3 = dy3 * ((tau[:, None] * c) if HAS_LOG_SCALE else c)[:, :, None] - u3 * proj[:, :, None]
+            row_ptrs = tok_off[:, None] * row_stride + (h0 * DIM + hd_off[None, :])
+            if full_tile:
+                x_rh = tl.load(x_or_out_ptr + row_ptrs, eviction_policy="evict_first").to(tl.float32)
+            else:
+                x_rh = tl.load(
+                    x_or_out_ptr + row_ptrs, mask=t_mask[:, None], other=0.0, eviction_policy="evict_first"
+                ).to(tl.float32)
+            x3 = tl.reshape(x_rh, (BLOCK_R, BLOCK_H, DIM))
+            u3 = x3 * tl.reshape(s, (BLOCK_H, DIM))[None, :, :] if HAS_SCALE else x3
+            norm = tl.sqrt(tl.sum(u3 * u3, axis=2))
+            denom = norm + _L2_CLIP_EPS
+            raw_c = threshold / denom
+            clipped = raw_c < 1.0
+            c = tl.where(clipped, raw_c, 1.0)
+            dot = tl.sum(dy3 * u3, axis=2)
+            if HAS_LOG_SCALE:
+                dot = dot * tau[:, None]
+            safe_norm = tl.maximum(norm, 1e-12)
+            proj = tl.where(clipped, (c * dot) / (safe_norm * denom), 0.0)
+            du3 = dy3 * ((tau[:, None] * c) if HAS_LOG_SCALE else c)[:, :, None] - u3 * proj[:, :, None]
 
-    if WRITE_X:
-        dx_flat = tl.reshape(du3, (BLOCK_R, BLOCK_HD))
-        if HAS_SCALE:
-            dx_flat = dx_flat * s[None, :]
-        dx_ptrs = dx_ptr + tok_off[:, None] * row_stride + (h0 * DIM + hd_off[None, :])
-        if full_tile:
-            tl.store(dx_ptrs, dx_flat.to(dx_ptr.dtype.element_ty))
-        else:
-            tl.store(dx_ptrs, dx_flat.to(dx_ptr.dtype.element_ty), mask=t_mask[:, None])
-    if WRITE_SCALE and not FROM_OUT:
-        du_rh = tl.reshape(du3, (BLOCK_R, BLOCK_HD))
-        if full_tile:
-            ds = tl.sum(du_rh * x_rh, axis=0)
-        else:
-            ds = tl.sum(tl.where(t_mask[:, None], du_rh * x_rh, 0.0), axis=0)
-        num_t_blocks = tl.num_programs(1).to(tl.int64)
-        tl.store(ds_part_ptr + ((b * num_t_blocks + t_block) * num_heads + h0) * DIM + hd_off, ds)
+        if WRITE_X:
+            dx_flat = tl.reshape(du3, (BLOCK_R, BLOCK_HD))
+            if HAS_SCALE:
+                dx_flat = dx_flat * s[None, :]
+            dx_ptrs = dx_ptr + tok_off[:, None] * row_stride + (h0 * DIM + hd_off[None, :])
+            if full_tile:
+                tl.store(dx_ptrs, dx_flat.to(dx_ptr.dtype.element_ty))
+            else:
+                tl.store(dx_ptrs, dx_flat.to(dx_ptr.dtype.element_ty), mask=t_mask[:, None])
+        if WRITE_SCALE and not FROM_OUT:
+            du_rh = tl.reshape(du3, (BLOCK_R, BLOCK_HD))
+            if full_tile:
+                ds = tl.sum(du_rh * x_rh, axis=0)
+            else:
+                ds = tl.sum(tl.where(t_mask[:, None], du_rh * x_rh, 0.0), axis=0)
+            num_t_blocks = tl.num_programs(1).to(tl.int64)
+            tl.store(ds_part_ptr + ((b * num_t_blocks + t_block) * num_heads + h0) * DIM + hd_off, ds)
 
 
 def _launch_unweighted_rms_norm_fwd(

@@ -50,8 +50,8 @@ from halo.models.upstream.upstream_guard import resolve_cache_name, takes_legacy
 # Captured before any patch so the CPU / unsupported-kwarg fallback below cannot recurse.
 _TORCH_CROSS_ENTROPY = F.cross_entropy
 # Transient logits budget for sync-free FLCE: bounded <= 512 MiB when training lm_head (1024-2048-row chunks), up to
-# 1 GiB when lm_head is frozen (LoRA) and >=3 GiB VRAM is free, and gracefully stepped down to 256/128 MiB under tight
-# memory so peak-headroom runs never OOM on the final loss step.
+# 1/2/4 GiB when lm_head is frozen (LoRA) and >=3/6/12 GiB VRAM is free, and gracefully stepped down to 256/128 MiB
+# under tight memory so peak-headroom runs never OOM on the final loss step.
 _FLCE_LOGITS_BUDGET_BYTES = 512 * 1024 * 1024
 _FLCE_LOW_VRAM_BUDGET_BYTES = 256 * 1024 * 1024
 _FLCE_TIGHT_VRAM_BUDGET_BYTES = 128 * 1024 * 1024

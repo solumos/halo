@@ -18,6 +18,36 @@ _ORIG_CURRENT_DEVICE = torch.cuda.current_device
 _ORIG_CURRENT_STREAM = torch.cuda.current_stream
 _C_GET_DEVICE = getattr(torch._C, "_cuda_getDevice", None)
 _C_GET_RAW_STREAM = getattr(torch._C, "_cuda_getCurrentRawStream", None)
+_ORIG_ENTER_HOOK = getattr(_RT_KNOBS, "launch_enter_hook", None)
+_ORIG_EXIT_HOOK = getattr(_RT_KNOBS, "launch_exit_hook", None)
+_ORIG_STAGES_HOOK = getattr(_RT_KNOBS, "add_stages_inspection_hook", None)
+_enter_calls = (
+    ()
+    if _ORIG_ENTER_HOOK is None
+    else (
+        getattr(_ORIG_ENTER_HOOK, "calls", None)
+        if hasattr(_ORIG_ENTER_HOOK, "calls") and _ORIG_ENTER_HOOK.calls is not None
+        else True
+    )
+)
+_exit_calls = (
+    ()
+    if _ORIG_EXIT_HOOK is None
+    else (
+        getattr(_ORIG_EXIT_HOOK, "calls", None)
+        if hasattr(_ORIG_EXIT_HOOK, "calls") and _ORIG_EXIT_HOOK.calls is not None
+        else True
+    )
+)
+_stages_calls = (
+    ()
+    if _ORIG_STAGES_HOOK is None
+    else (
+        getattr(_ORIG_STAGES_HOOK, "calls", None)
+        if hasattr(_ORIG_STAGES_HOOK, "calls") and _ORIG_STAGES_HOOK.calls is not None
+        else True
+    )
+)
 
 
 def _current_cuda_device() -> int:
@@ -102,21 +132,19 @@ def try_direct_launch(
     rt = _RT_KNOBS
     if rt.interpret or rt.debug or _IS_COMPILING() or _COMP_KNOBS.instrumentation_mode or jit_fn.pre_run_hooks:
         return False
-    h = rt.launch_enter_hook
-    if h is not None:
-        calls = getattr(h, "calls", None)
-        if calls is None or calls:
-            return False
-    h = rt.launch_exit_hook
-    if h is not None:
-        calls = getattr(h, "calls", None)
-        if calls is None or calls:
-            return False
-    h = rt.add_stages_inspection_hook
-    if h is not None:
-        calls = getattr(h, "calls", None)
-        if calls is None or calls:
-            return False
+    if (
+        rt.launch_enter_hook is not _ORIG_ENTER_HOOK
+        or _enter_calls
+        or rt.launch_exit_hook is not _ORIG_EXIT_HOOK
+        or _exit_calls
+        or rt.add_stages_inspection_hook is not _ORIG_STAGES_HOOK
+        or _stages_calls
+    ) and (
+        _hook_is_active(rt.launch_enter_hook)
+        or _hook_is_active(rt.launch_exit_hook)
+        or _hook_is_active(rt.add_stages_inspection_hook)
+    ):
+        return False
     cur_dev = (
         _C_GET_DEVICE()
         if (_C_GET_DEVICE is not None and torch.cuda.current_device is _ORIG_CURRENT_DEVICE)
