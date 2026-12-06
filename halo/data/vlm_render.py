@@ -77,6 +77,7 @@ class ConversationImage(NamedTuple):
     pixels: Image.Image
     source: dict[str, Any] | None
 
+
 _safe_eos_suffix_cache: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
 _trailing_ws_cache: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
 _image_processor_locks: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
