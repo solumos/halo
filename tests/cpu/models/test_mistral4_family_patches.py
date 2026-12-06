@@ -225,9 +225,9 @@ def test_decoder_layer_chained_residual_matches_unchained_fwd_and_bwd(monkeypatc
     torch.manual_seed(42)
     cfg = _tiny_config(num_hidden_layers=2)
     cfg._attn_implementation = "sdpa"
-    layer0 = m4.Mistral4DecoderLayer(cfg, layer_idx=0)
-    layer1 = m4.Mistral4DecoderLayer(cfg, layer_idx=1)
-    rotary = m4.Mistral4RotaryEmbedding(cfg)
+    model = m4.Mistral4Model(cfg)
+    layer0, layer1 = model.layers[0], model.layers[1]
+    rotary = model.rotary_emb
 
     x_ref = torch.randn(2, 8, cfg.hidden_size, requires_grad=True)
     pos_ids = torch.arange(8).unsqueeze(0)

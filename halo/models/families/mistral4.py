@@ -136,10 +136,7 @@ def _norm_eps(norm: nn.Module) -> float:
 
 def _has_no_hooks(module: nn.Module) -> bool:
     return not (
-        module._forward_hooks
-        or module._forward_pre_hooks
-        or module._backward_hooks
-        or module._backward_pre_hooks
+        module._forward_hooks or module._forward_pre_hooks or module._backward_hooks or module._backward_pre_hooks
     )
 
 
@@ -224,8 +221,7 @@ def _can_fuse_kv_b_proj(
         return False
     num_heads = q_states.shape[-1] // module.qk_head_dim if q_states.ndim == 3 else q_states.shape[2]
     return (
-        w.shape[0] == num_heads * (module.qk_nope_head_dim + module.v_head_dim)
-        and w.shape[1] == kv_normed.shape[-1]
+        w.shape[0] == num_heads * (module.qk_nope_head_dim + module.v_head_dim) and w.shape[1] == kv_normed.shape[-1]
     )
 
 
@@ -387,11 +383,7 @@ def _build_forward(original):
             and not (q_states.requires_grad and q_states.is_leaf)
         )
         if _can_fuse_kv_b_proj(self, kv_normed, q_states, batch_size, seq_length):
-            zero_copy_v = (
-                direct_flash is not None
-                and self.qk_nope_head_dim % 8 == 0
-                and self.v_head_dim % 8 == 0
-            )
+            zero_copy_v = direct_flash is not None and self.qk_nope_head_dim % 8 == 0 and self.v_head_dim % 8 == 0
             query_states, key_states, value_states = mla_kv_proj_qkv_rope_scale_expand(
                 q_states,
                 kv_normed,
@@ -410,9 +402,7 @@ def _build_forward(original):
                 zero_copy_v=zero_copy_v,
             )
         else:
-            kv_b = self.kv_b_proj(kv_normed).view(
-                batch_size, seq_length, -1, self.qk_nope_head_dim + self.v_head_dim
-            )
+            kv_b = self.kv_b_proj(kv_normed).view(batch_size, seq_length, -1, self.qk_nope_head_dim + self.v_head_dim)
             # Direct dense FlashAttention reads 16B-aligned strided V views natively without copying V.
             zero_copy_v = (
                 direct_flash is not None
@@ -612,9 +602,7 @@ def _can_fuse_residual_norm(norm: nn.Module, residual: torch.Tensor, delta: torc
     return supports_residual_add_llama_rms_norm(residual, getattr(norm, "weight", None))
 
 
-def _resolve_inter_layer_chain_count(
-    model: nn.Module, layers: nn.ModuleList, hidden_states: torch.Tensor
-) -> int:
+def _resolve_inter_layer_chain_count(model: nn.Module, layers: nn.ModuleList, hidden_states: torch.Tensor) -> int:
     """Return how many checkpointed interior ``(residual, mlp_out)`` boundaries fit within the VRAM budget without
     double-counting bytes already absorbed into PyTorch's caching-allocator ``reserved`` watermark."""
     n_ckpt = (
@@ -847,9 +835,7 @@ def _build_model_forward(original):
             position_embeddings = None
 
         attn_impl = self.config._attn_implementation
-        if attn_impl in _DIRECT_FLASH_IMPLS and (
-            attention_mask is None or is_memoized_all_ones_mask(attention_mask)
-        ):
+        if attn_impl in _DIRECT_FLASH_IMPLS and (attention_mask is None or is_memoized_all_ones_mask(attention_mask)):
             causal_mask = None
         else:
             causal_mask = mistral4_modeling.create_causal_mask(
