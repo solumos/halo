@@ -5,7 +5,7 @@ from typing import Any
 
 import numpy as np
 import pyarrow as pa
-from datasets import Dataset, DatasetDict, Features, Value, concatenate_datasets
+from datasets import Dataset, DatasetDict, Value, concatenate_datasets
 
 from halo.data.pipeline.column_retyping import find_agreed_feature, is_null_feature, retype_columns
 from halo.data.render_columns import (
