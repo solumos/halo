@@ -156,6 +156,14 @@ def render_tool_round_probe(template_owner: Any, arguments: Any, *, with_tools: 
     return _render_probe(template_owner, conversation, with_tools=with_tools)
 
 
+def render_reasoning_probe(template_owner: Any) -> str | None:
+    """The chat template's text for a user turn and one reply carrying its reasoning (``reasoning_content``) beside its
+    answer; ``None`` where it raises. ``template_owner`` is the tokenizer or processor whose template renders the
+    rows."""
+    conversation = [{"role": "user", "content": "q"}, {"role": "assistant", "content": "a", "reasoning_content": "t"}]
+    return _render_probe(template_owner, conversation, with_tools=False)
+
+
 def supports_wire_form_arguments(tokenizer: PreTrainedTokenizer, *, with_tools: bool) -> bool:
     """Whether the chat template writes a tool call whose ``arguments`` is JSON text (the OpenAI wire form) as that
     text, or as it writes the mapping. False where it renders the mapping and raises on the text, as a template writing
@@ -263,6 +271,48 @@ def tokenize_rendered(tokenizer: PreTrainedTokenizer, text: str, *, for_generati
     if specials.trailing_special_ids and (for_generation or render_terminated):
         _strip_trailing_special_ids(encoded, specials.trailing_special_ids)
     return encoded
+
+
+def tokenize_rendered_batch(
+    tokenizer: PreTrainedTokenizer, texts: list[str], *, for_generation: bool = False, **tokenizer_kwargs
+) -> list[dict[str, Any]]:
+    """Batch version of :func:`tokenize_rendered`, matching per-row outputs bit-for-bit in one fast tokenizer call."""
+    if not texts:
+        return []
+    specials = probe_tokenizer_specials(tokenizer)
+    if specials.adds_leading_bos:
+        prepped = [_strip_leading_bos(text, tokenizer) for text in texts]
+        add_special_tokens = True
+    else:
+        prepped = texts
+        add_special_tokens = bool(specials.trailing_special_ids)
+
+    try:
+        batch = tokenizer(prepped, add_special_tokens=add_special_tokens, **tokenizer_kwargs)
+        batch_ids = batch["input_ids"]
+        if (
+            not isinstance(batch_ids, list)
+            or len(batch_ids) != len(texts)
+            or (batch_ids and not isinstance(batch_ids[0], list))
+        ):
+            raise TypeError("Tokenizer did not return batched list output")
+    except Exception:
+        return [
+            tokenize_rendered(tokenizer, text, for_generation=for_generation, **tokenizer_kwargs) for text in texts
+        ]
+
+    list_keys = [key for key, value in batch.items() if isinstance(value, list) and len(value) == len(texts)]
+    results: list[dict[str, Any]] = []
+    for idx, text in enumerate(texts):
+        encoded = {key: batch[key][idx] for key in list_keys}
+        if specials.trailing_special_ids:
+            render_terminated = text.rstrip().endswith(specials.trailing_special_text) and _render_terminator_survived(
+                encoded, tokenizer, specials
+            )
+            if for_generation or render_terminated:
+                _strip_trailing_special_ids(encoded, specials.trailing_special_ids)
+        results.append(encoded)
+    return results
 
 
 def has_open_final_assistant_turn(
