@@ -32,17 +32,17 @@ logger = logging.getLogger(__name__)
 
 _C_DIR = Path(__file__).parent
 _C_COMMON_UNITS: tuple[tuple[str, str], ...] = (
-    ("bpe_tables.c", "-O1"),
-    ("bpe_json.c", "-O1"),
-    ("bpe_word.c", "-O1"),
+    ("bpe_batches.c", "-O0"),
+    ("bpe_model.c", "-O0"),
     ("bpe_merges.c", "-O1"),
     ("bpe_pack.c", "-O1"),
-    ("bpe_batches.c", "-O0"),
-    ("bpe_scan.c", "-O1"),
-    ("bpe_model.c", "-O0"),
     ("bpe_stack_merge.c", "-O2"),
+    ("bpe_scan.c", "-O1"),
     ("bpe_doc.c", "-O1"),
-    ("bpe_nfc.c", "-O0"),
+    ("bpe_tables.c", "-O1"),
+    ("bpe_word.c", "-O1"),
+    ("bpe_json.c", "-O1"),
+    ("bpe_direct.c", "-O1"),
 )
 _C_UNITS: tuple[tuple[str, str], ...] = (
     ("bpe_encode.c", "-O2"),
@@ -614,7 +614,7 @@ _DEFAULT_LOAD_NATIVE_LIBRARY = _load_native_library
 
 
 def _load_native_library_for(family_key: int = 0, has_nfc: bool = True) -> ctypes.CDLL | None:
-    """Compile only the active BPE family's encoder TU (11-13 units vs 16) when ``family_key`` is known."""
+    """Compile only the active BPE family's encoder TU (12-13 units vs 16) when ``family_key`` is known."""
     if _load_native_library is not _DEFAULT_LOAD_NATIVE_LIBRARY:
         return _load_native_library()
     fam, eff_nfc = _normalize_family_cap(family_key, has_nfc)
@@ -2034,15 +2034,15 @@ def _build_with_tail_fallback(
     snapshot: tuple[dict[int, Any], bool] | None = None,
 ) -> tuple[NativeBpeEncoder, dict[str, Any]] | None:
     """Build from ``raw_json`` using the O(1) merges tail fast path, falling back to full scan if spans differ."""
-    prev_spans: tuple[int, int] | None = None
+    prev_spans: tuple[int, int, int, int] | None = None
     for allow_tail_fast in (True, False):
         parsed = _parse_json_metadata(lib, raw_json, allow_tail_fast=allow_tail_fast)
         if parsed is None:
             continue
         raw_arr, v0, v1, m0, m1, meta = parsed
-        if not allow_tail_fast and prev_spans == (m0, m1):
+        if not allow_tail_fast and prev_spans == (v0, v1, m0, m1):
             return None
-        prev_spans = (m0, m1)
+        prev_spans = (v0, v1, m0, m1)
         if backend is not None and not _backend_matches_disk_meta(backend, meta, snapshot=snapshot):
             if allow_tail_fast:
                 continue
@@ -2269,66 +2269,98 @@ def load_direct_text_tokenizer(
         return None
 
     try:
-        with pause_cyclic_gc():
-            tok_cfg = json.loads(Path(tok_cfg_path).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
-    if not isinstance(tok_cfg, dict):
-        return None
-    if "auto_map" in tok_cfg or tok_cfg.get("split_special_tokens", False):
-        return None
-    if tok_cfg.get("tokenizer_class") == "MistralCommonBackend":
-        return None
-
-    eos_token = _extract_token_str(tok_cfg.get("eos_token"))
-    pad_token = _extract_token_str(tok_cfg.get("pad_token"))
-    bos_token = _extract_token_str(tok_cfg.get("bos_token"))
-    unk_token = _extract_token_str(tok_cfg.get("unk_token"))
-    extra_specials: list[str] = []
-    for key in ("additional_special_tokens", "extra_special_tokens"):
-        raw_list = tok_cfg.get(key)
-        if isinstance(raw_list, list):
-            for item in raw_list:
-                tok_str = _extract_token_str(item)
-                if tok_str is None:
-                    return None
-                extra_specials.append(tok_str)
-    special_map_path = os.path.join(model_dir, "special_tokens_map.json")
-    if os.path.isfile(special_map_path):
-        try:
-            with pause_cyclic_gc():
-                smap = json.loads(Path(special_map_path).read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return None
-        if isinstance(smap, dict):
-            if eos_token is None:
-                eos_token = _extract_token_str(smap.get("eos_token"))
-            if pad_token is None:
-                pad_token = _extract_token_str(smap.get("pad_token"))
-            if bos_token is None:
-                bos_token = _extract_token_str(smap.get("bos_token"))
-            if unk_token is None:
-                unk_token = _extract_token_str(smap.get("unk_token"))
-            for key in ("additional_special_tokens", "extra_special_tokens"):
-                raw_list = smap.get(key)
-                if isinstance(raw_list, list):
-                    for item in raw_list:
-                        tok_str = _extract_token_str(item)
-                        if tok_str is None:
-                            return None
-                        extra_specials.append(tok_str)
-
-    if eos_token is None:
-        return None
-    if pad_token is None:
-        pad_token = eos_token
-
-    try:
-        raw_json = Path(tok_json_path).read_bytes()
+        cfg_bytes = Path(tok_cfg_path).read_bytes()
     except OSError:
         return None
 
-    built = build_native_bpe_encoder_from_json(raw_json, num_threads=num_threads)
+    # Overlap cold C99 BPE compilation with parsing tokenizer_config.json and reading full tokenizer.json.
+    lib_pool: ThreadPoolExecutor | None = None
+    lib_future: Any = None
+    try:
+        if (
+            _load_native_library is _DEFAULT_LOAD_NATIVE_LIBRARY
+            and b'"auto_map"' not in cfg_bytes
+            and b'"MistralCommonBackend"' not in cfg_bytes
+        ):
+            fam, nfc = peek_bpe_family_from_path(model_dir)
+            if fam != 0 and _find_cached_lib(*_normalize_family_cap(fam, nfc)) is None:
+                lib_pool = ThreadPoolExecutor(max_workers=1)
+                lib_future = lib_pool.submit(_load_native_library_for, fam, nfc)
+        try:
+            with pause_cyclic_gc():
+                tok_cfg = json.loads(cfg_bytes)
+        except ValueError:
+            return None
+        if not isinstance(tok_cfg, dict):
+            return None
+        if "auto_map" in tok_cfg or tok_cfg.get("split_special_tokens", False):
+            return None
+        if tok_cfg.get("tokenizer_class") == "MistralCommonBackend":
+            return None
+
+        eos_token = _extract_token_str(tok_cfg.get("eos_token"))
+        pad_token = _extract_token_str(tok_cfg.get("pad_token"))
+        bos_token = _extract_token_str(tok_cfg.get("bos_token"))
+        unk_token = _extract_token_str(tok_cfg.get("unk_token"))
+        extra_specials: list[str] = []
+        for key in ("additional_special_tokens", "extra_special_tokens"):
+            raw_list = tok_cfg.get(key)
+            if isinstance(raw_list, list):
+                for item in raw_list:
+                    tok_str = _extract_token_str(item)
+                    if tok_str is None:
+                        return None
+                    extra_specials.append(tok_str)
+        special_map_path = os.path.join(model_dir, "special_tokens_map.json")
+        if os.path.isfile(special_map_path):
+            try:
+                with pause_cyclic_gc():
+                    smap = json.loads(Path(special_map_path).read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                return None
+            if isinstance(smap, dict):
+                if eos_token is None:
+                    eos_token = _extract_token_str(smap.get("eos_token"))
+                if pad_token is None:
+                    pad_token = _extract_token_str(smap.get("pad_token"))
+                if bos_token is None:
+                    bos_token = _extract_token_str(smap.get("bos_token"))
+                if unk_token is None:
+                    unk_token = _extract_token_str(smap.get("unk_token"))
+                for key in ("additional_special_tokens", "extra_special_tokens"):
+                    raw_list = smap.get(key)
+                    if isinstance(raw_list, list):
+                        for item in raw_list:
+                            tok_str = _extract_token_str(item)
+                            if tok_str is None:
+                                return None
+                            extra_specials.append(tok_str)
+
+        if eos_token is None:
+            return None
+        if pad_token is None:
+            pad_token = eos_token
+
+        try:
+            raw_json = Path(tok_json_path).read_bytes()
+        except OSError:
+            return None
+
+        if lib_future is not None:
+            lib = lib_future.result()
+            lib_future = None
+            if lib is None:
+                return None
+            threads = num_threads if num_threads is not None else max(1, min(16, available_cpu_count()))
+            built = _build_with_tail_fallback(lib, raw_json, threads)
+        else:
+            built = build_native_bpe_encoder_from_json(raw_json, num_threads=num_threads)
+    finally:
+        if lib_future is not None:
+            with contextlib.suppress(Exception):
+                lib_future.result()
+        if lib_pool is not None:
+            lib_pool.shutdown(wait=True)
     if built is None:
         return None
     encoder, meta = built

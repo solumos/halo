@@ -176,7 +176,8 @@ typedef struct {
     int32_t    num_added_starts;
     int32_t    inline_simple_added;
     int32_t    added_1b_id[256];
-    int32_t    added_pair_head[1024];
+    int32_t    added_2b_head[1024];
+    int32_t    added_3b_head[1024];
     AddedEntry *added_entries;
     uint8_t   *added_arena;
     int32_t    num_added;
@@ -509,6 +510,10 @@ int bpe_merge_stack_ascii(const BpeModel *m, const uint8_t *word, int n, int32_t
 
 /* bpe_word.c */
 size_t bpe_sp_map_initial_symbols(const BpeModel *m, const uint8_t *word, size_t wlen, int32_t *syms);
+int bpe_direct_vocab_lookup(
+    const DirectVocabSlot *slots, uint32_t seg_mask, uint32_t seg_shift, uint32_t seg_and,
+    const uint8_t *arena, const uint8_t *key, size_t len, int32_t *out_id
+);
 int bpe_encode_word_slow(
     const BpeModel *m, BpeWorkerCache *cache, const uint8_t *word, size_t wlen, size_t avail, IdVec *out
 );
@@ -528,6 +533,9 @@ int32_t *bpe_slab_alloc_ids(BpeWorkerSlab *slab, int64_t count, int *out_from_sl
 void fbvec_free(FbVec *f);
 int fbvec_push(FbVec *f, int32_t doc, int32_t ins, int64_t b0, int64_t b1, int32_t chunk_id);
 int bpe_merge_long_ids(const BpeModel *m, const int32_t *init_ids, size_t n, IdVec *out);
+int bpe_encode_word_long(
+    const BpeModel *m, BpeWorkerCache *cache, const uint8_t *word, size_t wlen, IdVec *out
+);
 
 /* bpe_encode_sp.c */
 int bpe_encode_segment_sp(
@@ -553,7 +561,7 @@ int bpe_encode_segment_tekken(
     IdVec *out, int64_t stop_at_len, int has_nfc
 );
 
-/* bpe_nfc.c */
+/* bpe_model.c */
 int bpe_nfc_normalize_utf8(
     const uint8_t *src, size_t len, uint8_t *stack_buf, size_t stack_cap,
     uint8_t **out_buf, size_t *out_len

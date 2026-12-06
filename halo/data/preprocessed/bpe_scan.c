@@ -18,14 +18,29 @@ static inline int match_added_at(
         uint8_t b1 = s[i + 1];
         uint32_t pair = ((uint32_t)b0 << 8) | (uint32_t)b1;
         if (m->trig2_bits[pair >> 3] & (uint8_t)(1u << (pair & 7u))) {
-            uint32_t bucket = (((uint32_t)b0 * 257u) ^ (uint32_t)b1) & 1023u;
-            for (int32_t e = m->added_pair_head[bucket]; e >= 0; e = m->added_entries[e].next) {
-                uint32_t alen = m->added_entries[e].len;
-                if (alen > best_len && i + alen <= len &&
-                    memcmp(s + i, m->added_arena + m->added_entries[e].off, alen) == 0) {
-                    best_len = (size_t)alen;
-                    best_id = m->added_entries[e].id;
-                    if (!out_len) return 1;
+            if (i + 2 < len) {
+                uint8_t b2 = s[i + 2];
+                uint32_t bucket3 = (((((uint32_t)b0 * 257u) ^ (uint32_t)b1) * 257u) ^ (uint32_t)b2) & 1023u;
+                for (int32_t e = m->added_3b_head[bucket3]; e >= 0; e = m->added_entries[e].next) {
+                    uint32_t alen = m->added_entries[e].len;
+                    if (alen > best_len && i + alen <= len &&
+                        memcmp(s + i, m->added_arena + m->added_entries[e].off, alen) == 0) {
+                        best_len = (size_t)alen;
+                        best_id = m->added_entries[e].id;
+                        if (!out_len) return 1;
+                    }
+                }
+            }
+            if (best_len == 0) {
+                uint32_t bucket2 = (((uint32_t)b0 * 257u) ^ (uint32_t)b1) & 1023u;
+                for (int32_t e = m->added_2b_head[bucket2]; e >= 0; e = m->added_entries[e].next) {
+                    uint32_t off = m->added_entries[e].off;
+                    if (m->added_arena[off] == b0 && m->added_arena[off + 1] == b1) {
+                        best_len = 2u;
+                        best_id = m->added_entries[e].id;
+                        if (!out_len) return 1;
+                        break;
+                    }
                 }
             }
         }

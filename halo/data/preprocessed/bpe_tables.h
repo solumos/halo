@@ -1,6 +1,6 @@
 /*
  * Internal task descriptors and pthread table-builder prototypes shared by
- * bpe_model.c, bpe_tables.c, and bpe_merges.c.
+ * bpe_model.c, bpe_tables.c, bpe_direct.c, and bpe_merges.c.
  */
 #ifndef HALO_BPE_TABLES_H
 #define HALO_BPE_TABLES_H
@@ -116,6 +116,9 @@ typedef struct {
     uint32_t        seg_id;
 } MergeInsertTask;
 
+int bpe_radix_partition_vocab_recs(
+    RawVocabRec **recs_p, size_t count, const size_t seg_counts[16], size_t seg_off[17]
+);
 int bpe_vocab_seg_insert(
     VocabSlot *slots, uint32_t seg_mask, uint32_t seg_shift, uint32_t seg_and,
     const uint8_t *arena, uint32_t off, uint32_t len, int32_t id, uint64_t h

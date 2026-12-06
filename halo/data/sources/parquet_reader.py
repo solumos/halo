@@ -25,9 +25,9 @@ logger = logging.getLogger(__name__)
 
 _C_DIR = Path(__file__).parent
 _C_UNITS: tuple[tuple[str, str], ...] = (
-    ("parquet_reader.c", "-O0"),
-    ("parquet_pages.c", "-O1"),
     ("parquet_decode.c", "-O1"),
+    ("parquet_pages.c", "-O1"),
+    ("parquet_reader.c", "-O0"),
 )
 _H_FILES: tuple[str, ...] = ("parquet_thrift.h", "parquet_pages.h")
 _ARCH_FLAGS: tuple[str, ...] = ("-march=native",) if platform.machine() in ("x86_64", "AMD64") else ()
@@ -349,14 +349,16 @@ def _wrap_native_columns(
     return out
 
 
+def is_native_library_loaded() -> bool:
+    """Whether the native Parquet reader library is already compiled and loaded (or unavailable)."""
+    return _native_lib is not None
+
+
 def warm_parallel_parquet_reader(path: str | None = None) -> None:
     """Precompile the native C99 Parquet reader shared library when ``path`` (if given) will use it."""
     if path is not None:
         try:
             if os.path.getsize(path) < _MIN_PARALLEL_BYTES:
-                return
-            workers = max(1, available_cpu_count())
-            if pq.ParquetFile(path).metadata.num_row_groups >= max(_MIN_DELEGATE_ROW_GROUPS, workers):
                 return
         except OSError:
             return

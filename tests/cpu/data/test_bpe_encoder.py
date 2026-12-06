@@ -2234,5 +2234,84 @@ def test_inline_c99_simple_added_tokens_zero_fallbacks_and_prefix_guard(monkeypa
         ov_enc.close()
 
 
+def test_locate_fast_vocab_merges_falls_back_on_intervening_model_fields() -> None:
+    """An intervening object field between ``vocab`` and ``merges`` must not be swallowed by the O(1) tail locator."""
+    tok = _build_real_bpe_backend(_REGEX_BY_NAME["qwen3"], nfc=False)
+    raw = json.loads(tok.to_str())
+    model = raw["model"]
+    vocab = model.pop("vocab")
+    merges = model.pop("merges")
+
+    # 1. Intervening dropout + object before merges must be seen by _detect_spec (rejected), never erased.
+    dropped_model = {**model, "vocab": vocab, "dropout": 0.1, "extra": {}, "merges": merges}
+    dropped_json = json.dumps({**raw, "model": dropped_model}).encode("utf-8")
+    assert build_native_bpe_encoder_from_json(dropped_json, num_threads=2) is None
+
+    # 2. Benign intervening object before merges must fail the fast vocab parse and succeed via full-scan fallback.
+    benign_model = {**model, "vocab": vocab, "extra": {}, "merges": merges}
+    benign_json = json.dumps({**raw, "model": benign_model}).encode("utf-8")
+    built = build_native_bpe_encoder_from_json(benign_json, num_threads=2)
+    assert built is not None
+    enc, _meta = built
+    try:
+        docs = ["hello world 123", "fallback check"]
+        with enc.worker_cache() as cache:
+            got = enc.encode_arrow_array(
+                pa.array(docs, type=pa.string()),
+                tok,
+                cache,
+                eos_id=None,
+                append_eos=False,
+                truncate=False,
+                max_length=128,
+            ).to_pylist()
+        assert got == [tok.encode(d, add_special_tokens=False).ids for d in docs]
+    finally:
+        enc.close()
+
+
+def test_added_1b_2b_3b_buckets_preserve_leftmost_longest_parity(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Split 1B/2B/3B+ added-token buckets must match Rust LeftmostLongest across overlaps and string ends."""
+    tok = _build_real_bpe_backend(_REGEX_BY_NAME["o200k"], nfc=False)
+    tok.add_special_tokens(
+        [
+            AddedToken("<", special=True),
+            AddedToken("<|", special=True),
+            AddedToken("<|end|>", special=True),
+            AddedToken("<|endoftext|>", special=True),
+            *(AddedToken(f"<|reserved_{i}|>", special=True) for i in range(512)),
+        ]
+    )
+    enc = build_native_bpe_encoder(tok, num_threads=2)
+    assert enc is not None
+    try:
+
+        def _forbid_fallbacks(*_args, **_kwargs):
+            raise AssertionError("Simple 1B/2B/3B+ added tokens should emit inline in C99 without fallback")
+
+        docs = [
+            "a <|endoftext|> b <|end|> c",
+            "prefix <|foo bar <x baz <|",
+            "<|reserved_511|> <|reserved_0|> <|not_a_token|>",
+            "<",
+            "<|",
+        ]
+        with monkeypatch.context() as mp:
+            mp.setattr(enc, "_resolve_fallbacks", _forbid_fallbacks)
+            with enc.worker_cache() as cache:
+                got = enc.encode_arrow_array(
+                    pa.array(docs, type=pa.string()),
+                    tok,
+                    cache,
+                    eos_id=None,
+                    append_eos=False,
+                    truncate=False,
+                    max_length=128,
+                ).to_pylist()
+        assert got == [tok.encode(d, add_special_tokens=False).ids for d in docs]
+    finally:
+        enc.close()
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

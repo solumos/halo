@@ -8,6 +8,7 @@ import logging
 import os
 import shutil
 import sys
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -36,7 +37,12 @@ from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.preprocessed.preparation import preprocess_dataset
 from halo.data.render_columns import reject_missing_render_column
 from halo.data.sources.loading import load_dataset_from_source, split_train_test
-from halo.data.sources.parquet_reader import warm_parallel_parquet_reader
+from halo.data.sources.parquet_reader import (
+    is_native_library_loaded as is_native_parquet_library_loaded,
+)
+from halo.data.sources.parquet_reader import (
+    warm_parallel_parquet_reader,
+)
 from halo.data.sources.paths import EVAL_SPLIT_NAMES, METADATA_FILE, parse_dataset_destination, parse_s3_uri
 from halo.data.sources.s3_client import S3Client
 from halo.data.vlm_render import apply_image_pixel_bounds
@@ -66,6 +72,10 @@ _FAST_PACKING_CHECK_MODEL_TYPES = frozenset(
         "gemma4",
         "gemma4_text",
         "glm4_moe",
+        "inkling2",
+        "inkling2_loop",
+        "inkling2_loop_text",
+        "inkling2_text",
         "llama",
         "mistral",
         "mistral3",
@@ -83,6 +93,8 @@ _FAST_PACKING_CHECK_MODEL_TYPES = frozenset(
         "qwen3_moe",
     }
 )
+
+_bake_parquet_managed = threading.local()
 
 
 class _RawJsonConfig(SimpleNamespace):
@@ -180,38 +192,59 @@ def _load_hf_tokenizer(config: PreprocessingConfig) -> PreTrainedTokenizer:
 
 
 def load_tokenizer(config: PreprocessingConfig) -> PreTrainedTokenizer:
-    if (
-        AutoTokenizer is _DEFAULT_AUTO_TOKENIZER
-        and AutoTokenizer.from_pretrained == _DEFAULT_AUTO_TOKENIZER_LOAD
-        and getattr(config, "mode", None) == "text"
-        and not config.is_vlm
-        and getattr(config, "tokenizer_backend", "hf") == "hf"
-        and not (
-            getattr(config, "pad_token", None)
-            or getattr(config, "eos_token", None)
-            or getattr(config, "bos_token", None)
-            or getattr(config, "chat_template", None)
-        )
-    ):
-        direct = load_direct_text_tokenizer(
-            config.model_name_or_path,
-            num_threads=getattr(config, "num_proc", None),
-            full_tokenizer_loader=lambda: _load_hf_tokenizer(config),
-        )
-        if direct is not None:
-            logger.info(f"Loading tokenizer from {config.model_name_or_path}")
-            logger.info(f"Tokenizer vocab size: {len(direct)}")
-            logger.info(f"Pad token: {direct.pad_token}")
-            logger.info(f"EOS token: {direct.eos_token}")
-            return direct
-    logger.info(f"Loading tokenizer from {config.model_name_or_path}")
-    tokenizer = _load_hf_tokenizer(config)
+    pq_pool: ThreadPoolExecutor | None = None
+    pq_future = None
+    is_default_auto_tok = (
+        AutoTokenizer is _DEFAULT_AUTO_TOKENIZER and AutoTokenizer.from_pretrained == _DEFAULT_AUTO_TOKENIZER_LOAD
+    )
+    try:
+        if (
+            is_default_auto_tok
+            and not getattr(_bake_parquet_managed, "active", False)
+            and not is_native_parquet_library_loaded()
+            and available_cpu_count() >= 4
+        ):
+            # Standalone callers (e.g. load_tokenizer followed by load_input_dataset) overlap Parquet's 3 C99 TUs with
+            # BPE's 12-13 TUs on the same 16-core compile wave instead of paying ~60 ms serially during dataset load.
+            pq_pool = ThreadPoolExecutor(max_workers=1)
+            pq_future = pq_pool.submit(warm_parallel_parquet_reader)
+        if (
+            is_default_auto_tok
+            and getattr(config, "mode", None) == "text"
+            and not config.is_vlm
+            and getattr(config, "tokenizer_backend", "hf") == "hf"
+            and not (
+                getattr(config, "pad_token", None)
+                or getattr(config, "eos_token", None)
+                or getattr(config, "bos_token", None)
+                or getattr(config, "chat_template", None)
+            )
+        ):
+            direct = load_direct_text_tokenizer(
+                config.model_name_or_path,
+                num_threads=getattr(config, "num_proc", None),
+                full_tokenizer_loader=lambda: _load_hf_tokenizer(config),
+            )
+            if direct is not None:
+                logger.info(f"Loading tokenizer from {config.model_name_or_path}")
+                logger.info(f"Tokenizer vocab size: {len(direct)}")
+                logger.info(f"Pad token: {direct.pad_token}")
+                logger.info(f"EOS token: {direct.eos_token}")
+                return direct
+        logger.info(f"Loading tokenizer from {config.model_name_or_path}")
+        tokenizer = _load_hf_tokenizer(config)
 
-    logger.info(f"Tokenizer vocab size: {len(tokenizer)}")
-    logger.info(f"Pad token: {tokenizer.pad_token}")
-    logger.info(f"EOS token: {tokenizer.eos_token}")
+        logger.info(f"Tokenizer vocab size: {len(tokenizer)}")
+        logger.info(f"Pad token: {tokenizer.pad_token}")
+        logger.info(f"EOS token: {tokenizer.eos_token}")
 
-    return tokenizer
+        return tokenizer
+    finally:
+        if pq_future is not None:
+            with contextlib.suppress(Exception):
+                pq_future.result()
+        if pq_pool is not None:
+            pq_pool.shutdown(wait=True)
 
 
 def load_vlm_processor(config: PreprocessingConfig):
@@ -445,16 +478,16 @@ def run_dataset_preparation(args: PrepareDatasetArguments, config: Preprocessing
         # Precompile C99 libraries concurrently while AutoConfig / lock / staging run on the main thread.
         warm_pool: ThreadPoolExecutor | None = None
         warm_futures = []
-        if warm_bpe or warm_pq:
-            n_warm = (1 if warm_bpe else 0) + (1 if warm_pq else 0)
-            warm_pool = ThreadPoolExecutor(max_workers=n_warm)
-            if warm_bpe:
-                fam_key, fam_nfc = peek_bpe_family_from_path(config.model_name_or_path)
-                warm_futures.append(warm_pool.submit(warm_native_bpe_encoder, family_key=fam_key, has_nfc=fam_nfc))
-            if warm_pq:
-                warm_futures.append(warm_pool.submit(warm_parallel_parquet_reader, args.input))
-
         try:
+            if warm_bpe or warm_pq:
+                n_warm = (1 if warm_bpe else 0) + (1 if warm_pq else 0)
+                warm_pool = ThreadPoolExecutor(max_workers=n_warm)
+                if warm_pq:
+                    warm_futures.append(warm_pool.submit(warm_parallel_parquet_reader, args.input))
+                if warm_bpe:
+                    fam_key, fam_nfc = peek_bpe_family_from_path(config.model_name_or_path)
+                    warm_futures.append(warm_pool.submit(warm_native_bpe_encoder, family_key=fam_key, has_nfc=fam_nfc))
+
             if config.pack_sequences:
                 hf_config = _load_packing_check_config(config)
                 reject_unpackable_family(
@@ -514,8 +547,16 @@ def run_dataset_preparation(args: PrepareDatasetArguments, config: Preprocessing
                 # Overlap tokenizer loading and Parquet/disk decoding while pre-warmed C99 builds finish.
                 tokenizer_or_processor = None
                 try:
+
+                    def _load_tok_in_bake(cfg: PreprocessingConfig):
+                        _bake_parquet_managed.active = True
+                        try:
+                            return load_tok(cfg)
+                        finally:
+                            _bake_parquet_managed.active = False
+
                     with ThreadPoolExecutor(max_workers=2) as pool:
-                        tok_future = pool.submit(load_tok, config)
+                        tok_future = pool.submit(_load_tok_in_bake, config)
                         ds_future = pool.submit(_load_input_dataset_projected, args, projected_columns)
                         tokenizer_or_processor = tok_future.result()
                         dataset = ds_future.result()
