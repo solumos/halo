@@ -299,5 +299,109 @@ def test_decoder_layer_router_and_memoized_mask_patches(monkeypatch):
     assert indices.shape == (4, model.config.num_experts_per_tok)
 
 
+def test_gpt_oss_model_inter_layer_chaining_and_guards(monkeypatch):
+    """``patch_gpt_oss_model`` chains inter-layer ``(residual, mlp_out)`` tuples into ``input_layernorm`` and final
+    ``self.norm``, preserves ``router_logits`` capture, handles PP ``nn.Identity()`` final norm, falls back on
+    ``output_hidden_states`` / ``gradient_checkpointing`` / user hooks, and skips causal mask builders on all-ones
+    FlashAttention masks."""
+    apply_gpt_oss_patches()
+    assert getattr(gpt_oss_modeling.GptOssModel.forward, "_halo_gpt_oss_model", False) is True
+
+    model, _ = _tiny_gpt_oss("eager")
+    input_ids = torch.randint(0, 64, (2, 6))
+    attn_mask = torch.ones((2, 6), dtype=torch.long)
+
+    # Reference output with chaining disabled.
+    monkeypatch.setenv("HALO_GPTOSS_RESIDUAL_NORM", "0")
+    ref_out = model.model(input_ids=input_ids, attention_mask=attn_mask, output_router_logits=True)
+    ref_hidden = ref_out.last_hidden_state.detach().clone()
+    ref_router = tuple(r.detach().clone() for r in ref_out.router_logits)
+
+    # Enable chaining via mocked supports_residual_add_rms_norm + residual_add_rms_norm on CPU.
+    monkeypatch.setenv("HALO_GPTOSS_RESIDUAL_NORM", "1")
+    fused_calls = []
+
+    def fake_res_norm(res, delta, weight, eps, *, casting_mode="gemma", offset=0.0):
+        fused_calls.append(casting_mode)
+        out_res = res + delta
+        x_f = out_res.float()
+        rstd = torch.rsqrt(x_f.pow(2).mean(-1, keepdim=True) + eps)
+        normed = (x_f * rstd * weight.float()).to(out_res.dtype)
+        return out_res, normed
+
+    monkeypatch.setattr(gpt_oss_family, "supports_residual_add_rms_norm", lambda *a, **k: True)
+    monkeypatch.setattr(gpt_oss_family, "residual_add_rms_norm", fake_res_norm)
+
+    # 2 layers: 2 post-attn norms + 1 inter-layer input norm + 1 final model.norm = 4 fused calls.
+    out = model.model(input_ids=input_ids, attention_mask=attn_mask, output_router_logits=True)
+    assert len(fused_calls) == 4, fused_calls
+    assert isinstance(out.last_hidden_state, torch.Tensor)
+    torch.testing.assert_close(out.last_hidden_state, ref_hidden, atol=1e-5, rtol=1e-5)
+    assert len(out.router_logits) == 2
+    for got_r, ref_r in zip(out.router_logits, ref_router, strict=True):
+        torch.testing.assert_close(got_r, ref_r, atol=1e-5, rtol=1e-5)
+    out.last_hidden_state.sum().backward()
+
+    # Pipeline non-last stage replaces self.norm with nn.Identity(): last layer must return a plain Tensor (3 calls).
+    fused_calls.clear()
+    orig_norm = model.model.norm
+    model.model.norm = torch.nn.Identity()
+    try:
+        pp_out = model.model(input_ids=input_ids, attention_mask=attn_mask)
+        assert isinstance(pp_out.last_hidden_state, torch.Tensor)
+        assert len(fused_calls) == 3, fused_calls
+    finally:
+        model.model.norm = orig_norm
+
+    # output_hidden_states=True disables inter-layer tuple handoff (2 post-attn calls only) and records 3 hidden states.
+    fused_calls.clear()
+    hs_out = model.model(input_ids=input_ids, attention_mask=attn_mask, output_hidden_states=True)
+    assert len(fused_calls) == 2, fused_calls
+    assert len(hs_out.hidden_states) == 3
+
+    # gradient_checkpointing=True on any layer disables inter-layer tuple handoff.
+    fused_calls.clear()
+    model.model.layers[0].gradient_checkpointing = True
+    try:
+        model.model(input_ids=input_ids, attention_mask=attn_mask)
+        assert len(fused_calls) == 2, fused_calls
+    finally:
+        model.model.layers[0].gradient_checkpointing = False
+
+    # User forward hook on a decoder layer disables inter-layer tuple handoff.
+    fused_calls.clear()
+    hook = model.model.layers[1].register_forward_hook(lambda m, i, o: o)
+    try:
+        model.model(input_ids=input_ids, attention_mask=attn_mask)
+        assert len(fused_calls) == 2, fused_calls
+    finally:
+        hook.remove()
+
+    # FlashAttention all-ones memoized mask skips create_causal_mask and create_sliding_window_causal_mask.
+    mask_builders_called = []
+    monkeypatch.setattr(
+        gpt_oss_modeling,
+        "create_causal_mask",
+        lambda **kw: mask_builders_called.append("full") or None,
+    )
+    monkeypatch.setattr(
+        gpt_oss_modeling,
+        "create_sliding_window_causal_mask",
+        lambda **kw: mask_builders_called.append("sliding") or None,
+    )
+    fa_model, _ = _tiny_gpt_oss("flash_attention_3")
+    monkeypatch.setattr(
+        gpt_oss_modeling.ALL_ATTENTION_FUNCTIONS,
+        "get_interface",
+        lambda impl, default=None: gpt_oss_modeling.eager_attention_forward,
+    )
+    all_ones = torch.ones((2, 6), dtype=torch.long)
+    ensure_flash_mask_memo(all_ones, torch.tensor(True))
+    fa_model.model(input_ids=input_ids, attention_mask=all_ones)
+    assert mask_builders_called == []
+    fa_model.model(input_ids=input_ids, attention_mask=None)
+    assert mask_builders_called == []
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

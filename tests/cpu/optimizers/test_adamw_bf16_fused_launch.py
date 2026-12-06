@@ -649,9 +649,14 @@ def test_compiled_bf16_kernel_no_weight_decay_omits_wd_mul(target):
         divisible,
         maxnreg=_ADAM_MAX_REGISTERS,
     )
-    wd_muls = sum(1 for op in _FLOAT_OP.findall(with_wd["ptx"]) if op.startswith("mul.") and ".f32" in op)
-    no_wd_muls = sum(1 for op in _FLOAT_OP.findall(no_wd["ptx"]) if op.startswith("mul.") and ".f32" in op)
-    assert no_wd_muls < wd_muls, f"expected HAS_WEIGHT_DECAY=False to drop fp32 mul ({no_wd_muls} vs {wd_muls})"
+    wd_muls = with_wd["ttgir"].count("arith.mulf")
+    no_wd_muls = no_wd["ttgir"].count("arith.mulf")
+    assert no_wd_muls < wd_muls, f"expected HAS_WEIGHT_DECAY=False to drop arith.mulf ({no_wd_muls} vs {wd_muls})"
+    wd_table_loads = _GLOBAL_ACCESS.findall(with_wd["ptx"]).count("ld.global.b32")
+    no_wd_table_loads = _GLOBAL_ACCESS.findall(no_wd["ptx"]).count("ld.global.b32")
+    assert no_wd_table_loads < wd_table_loads, (
+        f"expected HAS_WEIGHT_DECAY=False to drop wd_factor table load ({no_wd_table_loads} vs {wd_table_loads})"
+    )
     assert "st.local" not in no_wd["ptx"] and "ld.local" not in no_wd["ptx"]
 
 

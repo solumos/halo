@@ -537,5 +537,80 @@ print("PERSIST_SOFTCAP_CE_PASS")
     assert "PERSIST_SOFTCAP_CE_PASS" in proc.stdout
 
 
+def test_softcap_scale_ce_folded_grad_scale_and_loss_divisor(monkeypatch):
+    """Folding ``logit_scale / denom`` into Pass 2 via ``HAS_GRAD_SCALE`` (both scalar and 0-D tensor pointer, plus
+    ``grad_scale=0.0``) matches exact PyTorch gradients, and ``LigerForCausalLMLoss`` forwards ``_loss_divisor`` once."""
+    script = r"""
+import torch
+import torch.nn.functional as F
+from halo.model_loading.liger.cross_entropy import _softcap_scale_ce_kernel
+
+torch.manual_seed(7)
+for n_cols, even_cols in ((48, True), (50, False)):
+    for gs_val, use_ptr in ((1.0 / 64.0, False), (1.0 / 32.0, True), (0.0, False)):
+        logits = torch.randn(5, n_cols, dtype=torch.float32)
+        y = torch.tensor([0, n_cols - 1, 17, -100, n_cols // 2], dtype=torch.int64)
+        ref_x = logits.clone().detach().requires_grad_(True)
+        ref_loss = F.cross_entropy(ref_x, y, ignore_index=-100, reduction="none")
+        (ref_loss.sum() * gs_val).backward()
+
+        x = logits.clone()
+        loss_1d = torch.empty(5, dtype=torch.float32)
+        acc_1d = torch.empty(5, dtype=torch.float32)
+        pred_1d = torch.empty(5, dtype=torch.int64)
+        gs_t = torch.tensor(gs_val, dtype=torch.float32)
+        _softcap_scale_ce_kernel[(5,)](
+            X_ptr=x,
+            X_stride=n_cols,
+            Y_ptr=y,
+            Y_stride=1,
+            loss_ptr=loss_1d,
+            loss_stride=1,
+            token_accuracy_ptr=acc_1d,
+            token_accuracy_stride=1,
+            predicted_tokens_ptr=pred_1d,
+            predicted_tokens_stride=1,
+            n_cols=n_cols,
+            valid_rows=5,
+            n_rows=5,
+            n_ctas=5,
+            ignore_index=-100,
+            softcap=0.0,
+            logit_scale=1.0,
+            inv_softcap=0.0,
+            grad_scale_ptr=gs_t if use_ptr else loss_1d,
+            grad_scale=gs_val,
+            HAS_SOFTCAP=False,
+            HAS_LOGIT_SCALE=False,
+            NO_IGNORE=False,
+            HAS_PAD_ROWS=False,
+            EVEN_COLS=even_cols,
+            RETURN_TOKEN_ACCURACY=False,
+            RETURN_PREDICTED_TOKENS=False,
+            HAS_GRADIENTS=True,
+            BLOCK_SIZE=16,
+            HAS_GRAD_SCALE=True,
+            HAS_GRAD_SCALE_PTR=use_ptr,
+        )
+        assert torch.allclose(loss_1d, ref_loss.detach(), atol=1e-5, rtol=1e-5)
+        assert torch.allclose(x, ref_x.grad, atol=1e-5, rtol=1e-5), (
+            n_cols, gs_val, use_ptr, (x - ref_x.grad).abs().max()
+        )
+print("FOLDED_GRAD_SCALE_PASS")
+"""
+    env = {**os.environ, "TRITON_INTERPRET": "1"}
+    proc = subprocess.run([sys.executable, "-c", script], env=env, capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    assert "FOLDED_GRAD_SCALE_PASS" in proc.stdout
+
+    # Fallback path divides exactly once when LigerForCausalLMLoss passes num_items_in_batch -> _loss_divisor.
+    monkeypatch.setattr(cross_entropy, "_UPSTREAM_FLCE", lambda *a, **k: torch.tensor(32.0))
+    hidden = torch.randn(1, 4, 8)
+    weight = torch.randn(16, 8)
+    labels = torch.tensor([[1, 2, 3, 4]], dtype=torch.long)
+    out_loss = cross_entropy.LigerForCausalLMLoss(hidden, weight, labels, hidden_size=8, num_items_in_batch=8)
+    assert out_loss.item() == pytest.approx(4.0)
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

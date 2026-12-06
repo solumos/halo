@@ -4,6 +4,7 @@ RMSNorm in ``GptOssDecoderLayer``, 1-warp fused ``GptOssTopKRouter``, and 1-pass
 from __future__ import annotations
 
 import functools
+import inspect
 import logging
 
 import liger_kernel.transformers.model.gpt_oss as liger_gpt_oss_modeling
@@ -35,6 +36,7 @@ logger = logging.getLogger(__name__)
 # Kept for parity tests: this module is the only one that replaces them.
 UPSTREAM_GPT_OSS_ATTENTION_FORWARD = gpt_oss_modeling.GptOssAttention.forward
 UPSTREAM_GPT_OSS_DECODER_LAYER_FORWARD = gpt_oss_modeling.GptOssDecoderLayer.forward
+UPSTREAM_GPT_OSS_MODEL_FORWARD = gpt_oss_modeling.GptOssModel.forward
 UPSTREAM_GPT_OSS_ROUTER_FORWARD = gpt_oss_modeling.GptOssTopKRouter.forward
 UPSTREAM_LOAD_BALANCING_LOSS_FUNC = gpt_oss_modeling.load_balancing_loss_func
 UPSTREAM_LIGER_LOAD_BALANCING_LOSS_FUNC = liger_gpt_oss_modeling.load_balancing_loss_func
@@ -49,6 +51,16 @@ _DECODER_LAYER_PARAMS = (
     "cache",
     "use_cache",
     "position_embeddings",
+    "kwargs",
+)
+_MODEL_PARAMS = (
+    "self",
+    "input_ids",
+    "attention_mask",
+    "position_ids",
+    "cache",
+    "inputs_embeds",
+    "use_cache",
     "kwargs",
 )
 _ROUTER_PARAMS = ("self", "hidden_states")
@@ -344,7 +356,26 @@ def _has_no_hooks(module: nn.Module) -> bool:
     )
 
 
-def _can_fuse_post_attention_norm(norm: nn.Module, residual: torch.Tensor, delta: torch.Tensor) -> bool:
+def _is_non_distributed_hook(hook) -> bool:
+    owner = getattr(hook, "__self__", None)
+    mod = getattr(owner, "__module__", None) or getattr(hook, "__module__", "")
+    return not mod.startswith("torch.distributed.")
+
+
+def _has_only_distributed_hooks(module: nn.Module) -> bool:
+    for hook_map in (
+        module._forward_hooks,
+        module._forward_pre_hooks,
+        module._backward_hooks,
+        module._backward_pre_hooks,
+    ):
+        for hook in hook_map.values():
+            if _is_non_distributed_hook(hook):
+                return False
+    return True
+
+
+def _can_fuse_gpt_oss_norm(norm: nn.Module, residual: torch.Tensor, delta: torch.Tensor) -> bool:
     if not isinstance(norm, (_UPSTREAM_GPT_OSS_RMS_NORM_CLS, gpt_oss_modeling.GptOssRMSNorm)):
         return False
     if not _has_no_hooks(norm) or residual.dtype != delta.dtype or residual.shape != delta.shape:
@@ -353,7 +384,8 @@ def _can_fuse_post_attention_norm(norm: nn.Module, residual: torch.Tensor, delta
 
 
 def patch_gpt_oss_decoder_layer() -> None:
-    """Fuse ``residual + attn_out`` with ``post_attention_layernorm`` in ``GptOssDecoderLayer`` on CUDA."""
+    """Fuse ``residual + attn_out`` with ``post_attention_layernorm`` and (when chained by ``GptOssModel``)
+    ``prev_residual + prev_mlp_out`` with ``input_layernorm`` in ``GptOssDecoderLayer`` on CUDA."""
     layer_cls = gpt_oss_modeling.GptOssDecoderLayer
     if getattr(layer_cls.forward, "_halo_residual_norm", False):
         return
@@ -364,15 +396,18 @@ def patch_gpt_oss_decoder_layer() -> None:
     @functools.wraps(original_forward)
     def forward(
         self,
-        hidden_states: torch.Tensor,
+        hidden_states: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
         attention_mask: torch.Tensor | None = None,
         position_ids: torch.LongTensor | None = None,
         cache=None,
         use_cache: bool | None = False,
         position_embeddings: tuple[torch.Tensor, torch.Tensor] | None = None,
         **kwargs,
-    ) -> torch.Tensor:
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        defer_residual_add = kwargs.pop("_defer_residual_add", False)
         if not uses_gptoss_residual_norm():
+            if isinstance(hidden_states, tuple):
+                hidden_states = hidden_states[0] + hidden_states[1]
             return original_forward(
                 self,
                 hidden_states,
@@ -383,8 +418,20 @@ def patch_gpt_oss_decoder_layer() -> None:
                 position_embeddings=position_embeddings,
                 **kwargs,
             )
-        residual = hidden_states
-        hidden_states = self.input_layernorm(hidden_states)
+        if isinstance(hidden_states, tuple):
+            prev_residual, prev_delta = hidden_states
+            in_norm = self.input_layernorm
+            if _can_fuse_gpt_oss_norm(in_norm, prev_residual, prev_delta):
+                in_eps = getattr(in_norm, "variance_epsilon", getattr(in_norm, "eps", 1e-6))
+                residual, hidden_states = residual_add_rms_norm(
+                    prev_residual, prev_delta, in_norm.weight, in_eps, casting_mode="gemma"
+                )
+            else:
+                residual = prev_residual + prev_delta
+                hidden_states = in_norm(residual)
+        else:
+            residual = hidden_states
+            hidden_states = self.input_layernorm(hidden_states)
         hidden_states, _ = self.self_attn(
             hidden_states=hidden_states,
             attention_mask=attention_mask,
@@ -395,7 +442,7 @@ def patch_gpt_oss_decoder_layer() -> None:
             **kwargs,
         )
         post_norm = self.post_attention_layernorm
-        if _can_fuse_post_attention_norm(post_norm, residual, hidden_states):
+        if _can_fuse_gpt_oss_norm(post_norm, residual, hidden_states):
             eps = getattr(post_norm, "variance_epsilon", getattr(post_norm, "eps", 1e-6))
             residual, hidden_states = residual_add_rms_norm(
                 residual, hidden_states, post_norm.weight, eps, casting_mode="gemma"
@@ -405,12 +452,151 @@ def patch_gpt_oss_decoder_layer() -> None:
             residual = hidden_states
             hidden_states = post_norm(hidden_states)
         hidden_states, _ = self.mlp(hidden_states)
+        if defer_residual_add:
+            return (residual, hidden_states)
         return residual + hidden_states
 
     forward._halo_residual_norm = True
     patch_layer_forward(layer_cls, forward)
     if is_global_main_process():
         logger.info("Patched GptOssDecoderLayer.forward to fuse residual add + Gemma RMSNorm on CUDA")
+
+
+def patch_gpt_oss_model() -> None:
+    """Bypass causal mask construction on all-ones FlashAttention masks and chain inter-layer ``(residual, mlp_out)``
+    tuples into the next layer's ``input_layernorm`` and final ``self.norm`` on CUDA."""
+    model_cls = gpt_oss_modeling.GptOssModel
+    if getattr(model_cls.forward, "_halo_gpt_oss_model", False):
+        return
+    original_forward = model_cls.forward
+    verify_upstream_parameters(original_forward, _MODEL_PARAMS, "patch_gpt_oss_model")
+    unwrapped_original = inspect.unwrap(original_forward)
+
+    @gpt_oss_modeling.merge_with_config_defaults
+    @gpt_oss_modeling.capture_outputs
+    @takes_legacy_cache_names
+    @functools.wraps(unwrapped_original)
+    def forward(
+        self,
+        input_ids: torch.LongTensor | None = None,
+        attention_mask: torch.Tensor | None = None,
+        position_ids: torch.LongTensor | None = None,
+        cache=None,
+        inputs_embeds: torch.Tensor | None = None,
+        use_cache: bool | None = None,
+        **kwargs,
+    ):
+        if (input_ids is None) ^ (inputs_embeds is not None):
+            raise ValueError("You must specify exactly one of input_ids or inputs_embeds")
+
+        if use_cache and cache is None:
+            cache = gpt_oss_modeling.DynamicCache(config=self.config)
+
+        if inputs_embeds is None:
+            inputs_embeds = self.embed_tokens(input_ids)
+
+        if position_ids is None:
+            past_seen_tokens = cache.get_seq_length() if cache is not None else 0
+            position_ids = torch.arange(inputs_embeds.shape[1], device=inputs_embeds.device) + past_seen_tokens
+            position_ids = position_ids.unsqueeze(0)
+
+        if not isinstance(causal_mask_mapping := attention_mask, dict):
+            attn_impl = self.config._attn_implementation
+            if (
+                cache is None
+                and attn_impl in _DIRECT_FLASH_IMPLS
+                and (attention_mask is None or is_memoized_all_ones_mask(attention_mask))
+            ):
+                causal_mask_mapping = {"full_attention": None, "sliding_attention": None}
+            else:
+                mask_kwargs = {
+                    "config": self.config,
+                    "inputs_embeds": inputs_embeds,
+                    "attention_mask": attention_mask,
+                    "cache": cache,
+                }
+                causal_mask_mapping = {
+                    "full_attention": gpt_oss_modeling.create_causal_mask(**mask_kwargs),
+                    "sliding_attention": gpt_oss_modeling.create_sliding_window_causal_mask(**mask_kwargs),
+                }
+
+        hidden_states = inputs_embeds
+        position_embeddings = self.rotary_emb(hidden_states, position_ids)
+
+        num_layers = len(self.layers)
+        # Probe eligibility on a zero-copy 1-D view of hidden_states so FSDP2-sharded layer weights (unsharded only
+        # inside each layer's pre-forward hook) do not falsely disable inter-layer chaining.
+        norm_probe = (
+            hidden_states.reshape(-1, hidden_states.shape[-1])[0]
+            if hidden_states.ndim >= 2 and hidden_states.numel() > 0
+            else None
+        )
+        can_chain = (
+            uses_gptoss_residual_norm()
+            and cache is None
+            and not use_cache
+            and not kwargs.get("output_hidden_states")
+            and not self.config.output_hidden_states
+            and not kwargs.get("output_attentions")
+            and not self.config.output_attentions
+            and not torch.compiler.is_compiling()
+            and num_layers > 0
+            and norm_probe is not None
+            and supports_residual_add_rms_norm(hidden_states, norm_probe, casting_mode="gemma")
+            and all(
+                isinstance(layer, gpt_oss_modeling.GptOssDecoderLayer)
+                and not getattr(layer, "gradient_checkpointing", False)
+                and getattr(layer.forward, "_halo_residual_norm", False)
+                and _has_only_distributed_hooks(layer)
+                for layer in self.layers
+            )
+        )
+        can_fuse_final = can_chain and _can_fuse_gpt_oss_norm(self.norm, hidden_states, hidden_states)
+
+        for i, decoder_layer in enumerate(self.layers):
+            layer_mask = causal_mask_mapping[self.config.layer_types[i]]
+            if can_chain and (i + 1 < num_layers or can_fuse_final):
+                hidden_states = decoder_layer(
+                    hidden_states,
+                    attention_mask=layer_mask,
+                    position_embeddings=position_embeddings,
+                    position_ids=position_ids,
+                    cache=cache,
+                    use_cache=use_cache,
+                    _defer_residual_add=True,
+                    **kwargs,
+                )
+            else:
+                hidden_states = decoder_layer(
+                    hidden_states,
+                    attention_mask=layer_mask,
+                    position_embeddings=position_embeddings,
+                    position_ids=position_ids,
+                    cache=cache,
+                    use_cache=use_cache,
+                    **kwargs,
+                )
+
+        if isinstance(hidden_states, tuple):
+            prev_residual, prev_delta = hidden_states
+            if _can_fuse_gpt_oss_norm(self.norm, prev_residual, prev_delta):
+                eps = getattr(self.norm, "variance_epsilon", getattr(self.norm, "eps", 1e-6))
+                _, hidden_states = residual_add_rms_norm(
+                    prev_residual, prev_delta, self.norm.weight, eps, casting_mode="gemma"
+                )
+            else:
+                hidden_states = self.norm(prev_residual + prev_delta)
+        else:
+            hidden_states = self.norm(hidden_states)
+        return gpt_oss_modeling.MoeModelOutputWithPast(
+            last_hidden_state=hidden_states,
+            cache=cache,
+        )
+
+    forward._halo_gpt_oss_model = True
+    patch_layer_forward(model_cls, forward)
+    if is_global_main_process():
+        logger.info("Patched GptOssModel.forward for inter-layer residual+RMSNorm chaining and Flash mask bypass")
 
 
 def patch_gpt_oss_topk_router() -> None:
@@ -446,5 +632,6 @@ def patch_gpt_oss_topk_router() -> None:
 def apply_gpt_oss_patches() -> None:
     patch_gpt_oss_attention_sinks_fast_path()
     patch_gpt_oss_decoder_layer()
+    patch_gpt_oss_model()
     patch_gpt_oss_topk_router()
     patch_gpt_oss_load_balancing_loss()

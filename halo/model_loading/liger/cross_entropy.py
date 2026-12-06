@@ -821,23 +821,35 @@ def _softcap_scale_ce_kernel(
     softcap,
     logit_scale,
     inv_softcap,
-    HAS_SOFTCAP: tl.constexpr,
-    HAS_LOGIT_SCALE: tl.constexpr,
-    NO_IGNORE: tl.constexpr,
-    HAS_PAD_ROWS: tl.constexpr,
-    EVEN_COLS: tl.constexpr,
-    RETURN_TOKEN_ACCURACY: tl.constexpr,
-    RETURN_PREDICTED_TOKENS: tl.constexpr,
-    HAS_GRADIENTS: tl.constexpr,
-    BLOCK_SIZE: tl.constexpr,
+    grad_scale_ptr=None,
+    grad_scale=1.0,
+    HAS_SOFTCAP: tl.constexpr = False,
+    HAS_LOGIT_SCALE: tl.constexpr = False,
+    NO_IGNORE: tl.constexpr = False,
+    HAS_PAD_ROWS: tl.constexpr = False,
+    EVEN_COLS: tl.constexpr = False,
+    RETURN_TOKEN_ACCURACY: tl.constexpr = False,
+    RETURN_PREDICTED_TOKENS: tl.constexpr = False,
+    HAS_GRADIENTS: tl.constexpr = True,
+    BLOCK_SIZE: tl.constexpr = 4096,
     USE_FAST_TANH: tl.constexpr = False,
     PERSIST_GRID: tl.constexpr = False,
+    HAS_GRAD_SCALE: tl.constexpr = False,
+    HAS_GRAD_SCALE_PTR: tl.constexpr = False,
 ):
     """Spill-free online-softmax cross-entropy kernel for both plain and softcapped/scaled logits
-    (``c * tanh(x * s / c)``). Omits the outer ``logit_scale`` factor from written ``d_logits`` so the caller folds it
-    once into the backward 0-D scalar ``scale``."""
+    (``c * tanh(x * s / c)``). When ``HAS_GRAD_SCALE`` is enabled, folds ``logit_scale / denom`` directly into
+    Pass 2 via a zero-FLOP ``lse2 - log2(grad_scale)`` shift so backward hits ``scale == 1.0`` with zero HBM traffic."""
     x_dtype = X_ptr.dtype.element_ty
     n_full = n_cols if EVEN_COLS else (n_cols // BLOCK_SIZE) * BLOCK_SIZE
+    if HAS_GRADIENTS and HAS_GRAD_SCALE:
+        gs = tl.load(grad_scale_ptr).to(tl.float32) if HAS_GRAD_SCALE_PTR else grad_scale
+        use_gs_shift = (gs > 0.0) & ((gs - gs) == 0.0)
+        gs_log2 = tl.log(tl.where(use_gs_shift, gs, 1.0)) * _LOG2E
+    else:
+        gs = 1.0
+        use_gs_shift = True
+        gs_log2 = 0.0
     row = tl.program_id(0).to(tl.int64)
     while row < n_rows:
         row_ptr = X_ptr + row * X_stride
@@ -958,6 +970,7 @@ def _softcap_scale_ce_kernel(
 
                 if HAS_GRADIENTS:
                     lse2 = lse * _LOG2E
+                    lse2_out = lse2 - gs_log2 if HAS_GRAD_SCALE else lse2
                     # Peel the tail tile before the unmasked reverse sweep so 96%+ of Pass 2 runs unpredicated while
                     # hitting Pass-1's tail still warm in L2. Apply target -1 inside the owning tile so no cross-warp
                     # store race can overwrite row_ptr[y].
@@ -968,15 +981,19 @@ def _softcap_scale_ce_kernel(
                         x = tl.load(row_ptr + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
                         if HAS_SOFTCAP:
                             t = _tanh_approx(x * inv_softcap) if USE_FAST_TANH else _libdevice_tanh(x * inv_softcap)
-                            p = tl.exp2(tl.fma(softcap * t, _LOG2E, -lse2))
+                            dx = tl.exp2(tl.fma(softcap * t, _LOG2E, -lse2_out))
                         elif HAS_LOGIT_SCALE:
-                            p = tl.exp2(tl.fma(x * logit_scale, _LOG2E, -lse2))
+                            dx = tl.exp2(tl.fma(x * logit_scale, _LOG2E, -lse2_out))
                         else:
-                            p = tl.exp2(tl.fma(x, _LOG2E, -lse2))
-                        if (y >= start) & (y < start + BLOCK_SIZE):  # noqa: SIM108
-                            dx = tl.where(cols == y, p - 1.0, p)
-                        else:
-                            dx = p
+                            dx = tl.exp2(tl.fma(x, _LOG2E, -lse2_out))
+                        if HAS_GRAD_SCALE:
+                            if not use_gs_shift:
+                                dx = dx * gs
+                            if (y >= start) & (y < start + BLOCK_SIZE):
+                                p_y = tl.exp2(tl.fma(x_y_eff, _LOG2E, -lse2))
+                                dx = tl.where(cols == y, (p_y - 1.0) * gs, dx)
+                        elif (y >= start) & (y < start + BLOCK_SIZE):
+                            dx = tl.where(cols == y, dx - 1.0, dx)
                         if HAS_SOFTCAP:
                             dx = dx * (1.0 - t * t)
                         tl.store(row_ptr + cols, dx.to(x_dtype), mask=mask, eviction_policy="evict_first")
@@ -986,15 +1003,19 @@ def _softcap_scale_ce_kernel(
                         x = tl.load(row_ptr + cols, eviction_policy="evict_first").to(tl.float32)
                         if HAS_SOFTCAP:
                             t = _tanh_approx(x * inv_softcap) if USE_FAST_TANH else _libdevice_tanh(x * inv_softcap)
-                            p = tl.exp2(tl.fma(softcap * t, _LOG2E, -lse2))
+                            dx = tl.exp2(tl.fma(softcap * t, _LOG2E, -lse2_out))
                         elif HAS_LOGIT_SCALE:
-                            p = tl.exp2(tl.fma(x * logit_scale, _LOG2E, -lse2))
+                            dx = tl.exp2(tl.fma(x * logit_scale, _LOG2E, -lse2_out))
                         else:
-                            p = tl.exp2(tl.fma(x, _LOG2E, -lse2))
-                        if (y >= start) & (y < start + BLOCK_SIZE):  # noqa: SIM108
-                            dx = tl.where(cols == y, p - 1.0, p)
-                        else:
-                            dx = p
+                            dx = tl.exp2(tl.fma(x, _LOG2E, -lse2_out))
+                        if HAS_GRAD_SCALE:
+                            if not use_gs_shift:
+                                dx = dx * gs
+                            if (y >= start) & (y < start + BLOCK_SIZE):
+                                p_y = tl.exp2(tl.fma(x_y_eff, _LOG2E, -lse2))
+                                dx = tl.where(cols == y, (p_y - 1.0) * gs, dx)
+                        elif (y >= start) & (y < start + BLOCK_SIZE):
+                            dx = tl.where(cols == y, dx - 1.0, dx)
                         if HAS_SOFTCAP:
                             dx = dx * (1.0 - t * t)
                         tl.store(row_ptr + cols, dx.to(x_dtype), eviction_policy="evict_first")
@@ -1060,6 +1081,7 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
         return_predicted_tokens: bool,
         logit_scale: float = 1.0,
         precomputed_active: _AsyncActiveRows | tuple[torch.Tensor | None, int | None, int] | None = None,
+        loss_divisor: torch.Tensor | float | int | None = None,
     ):
         device = hidden.device
         device_idx = device.index or 0
@@ -1118,6 +1140,8 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
             )
             ctx.ignore_index = ignore_index
             ctx.compacted = False
+            ctx.use_row_map = False
+            ctx.folded_scale = False
             ctx.all_valid = False
             ctx.n_rows = n_rows
             ctx.logit_scale = logit_scale
@@ -1231,6 +1255,51 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
             use_fast_tanh = False
         even_cols = (vocab_size % block_size) == 0
 
+        # Resolve the loss denominator before the chunk loop so bf16/fp32 runs can fold ``logit_scale / denom``
+        # directly into Pass 2 of ``_softcap_scale_ce_kernel``, letting backward hit ``scale == 1.0`` and skip the
+        # full ``[V, H]`` ``grad_weight`` scaling pass (float16 is excluded to avoid subnormal underflow).
+        valid_count_tensor: torch.Tensor | None = None
+        valid_count_scalar: float | None = None
+        if n_valid is not None:
+            valid_count_scalar = float(max(n_valid, 1))
+        elif reduction == "mean" or return_token_accuracy:
+            valid_count_tensor = (target != ignore_index).sum().clamp(min=1).to(torch.float32)
+
+        denom_scalar: float | None = None
+        denom_tensor: torch.Tensor | None = None
+        if loss_divisor is not None:
+            if isinstance(loss_divisor, (int, float)):
+                denom_scalar = float(loss_divisor)
+            else:
+                denom_tensor = loss_divisor.to(device=device, dtype=torch.float32)
+        elif reduction == "mean":
+            if valid_count_scalar is not None:
+                denom_scalar = valid_count_scalar
+            else:
+                denom_tensor = valid_count_tensor
+
+        can_fold_scale = needs_any_grad and h_mm.dtype in (torch.bfloat16, torch.float32)
+        folded_scale = False
+        has_grad_scale = False
+        has_grad_scale_ptr = False
+        grad_scale_val = 1.0
+        grad_scale_tensor: torch.Tensor | None = None
+        if can_fold_scale:
+            if denom_scalar is not None:
+                if denom_scalar > 0.0:
+                    grad_scale_val = logit_scale_f / denom_scalar
+                    has_grad_scale = grad_scale_val != 1.0
+                    folded_scale = True
+            elif denom_tensor is not None:
+                grad_scale_tensor = logit_scale_f / denom_tensor
+                has_grad_scale = True
+                has_grad_scale_ptr = True
+                folded_scale = True
+            else:
+                grad_scale_val = logit_scale_f
+                has_grad_scale = grad_scale_val != 1.0
+                folded_scale = True
+
         for start_idx in range(0, work_rows, chunk_size):
             end_idx = min(start_idx + chunk_size, work_rows)
             chunk_rows = end_idx - start_idx
@@ -1261,12 +1330,14 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
             acc_stride = acc_slice.stride(-1) if return_token_accuracy else 0
             pred_stride = pred_slice.stride(-1) if return_predicted_tokens else 0
             n_ctas = min(chunk_rows, device_sm_count(ce_dev_idx)) if persist_softcap else chunk_rows
+            gs_arg = grad_scale_tensor if has_grad_scale_ptr else loss_slice
             ce_align_or = (
                 logits_chunk.data_ptr()
                 | target_chunk.data_ptr()
                 | loss_slice.data_ptr()
                 | acc_slice.data_ptr()
                 | pred_slice.data_ptr()
+                | gs_arg.data_ptr()
             ) & 15
             ce_cache_key = (
                 _softcap_scale_ce_kernel,
@@ -1290,6 +1361,8 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
                 block_size,
                 use_fast_tanh,
                 persist_softcap,
+                has_grad_scale,
+                has_grad_scale_ptr,
                 ce_num_warps,
             )
             ce_runtime_args = (
@@ -1311,6 +1384,8 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
                 softcap_val,
                 logit_scale_f,
                 inv_softcap,
+                gs_arg,
+                grad_scale_val,
             )
             if not try_direct_launch(
                 _softcap_scale_ce_kernel,
@@ -1341,6 +1416,8 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
                         "BLOCK_SIZE": block_size,
                         "USE_FAST_TANH": use_fast_tanh,
                         "PERSIST_GRID": persist_softcap,
+                        "HAS_GRAD_SCALE": has_grad_scale,
+                        "HAS_GRAD_SCALE_PTR": has_grad_scale_ptr,
                         "num_warps": ce_num_warps,
                     },
                 )
@@ -1399,26 +1476,17 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
         if grad_input is not None and valid_rows_total < work_rows:
             grad_input = grad_input[:valid_rows_total]
 
-        valid_count: torch.Tensor | None = None
-        valid_count_scalar: float | None = None
-        if reduction == "mean":
-            if n_valid is not None:
-                valid_count = torch.full((), float(max(n_valid, 1)), dtype=torch.float32, device=device)
-            else:
-                valid_count = (target != ignore_index).sum().clamp(min=1).to(torch.float32)
-        elif return_token_accuracy:
-            if n_valid is not None:
-                valid_count_scalar = float(max(n_valid, 1))
-            else:
-                valid_count = (target != ignore_index).sum().clamp(min=1).to(torch.float32)
-
-        denom = valid_count if reduction == "mean" else None
-        loss = torch.sum(loss_1d) if denom is None else (torch.sum(loss_1d) / denom)
+        if denom_scalar is not None:
+            loss = torch.sum(loss_1d) / denom_scalar
+        elif denom_tensor is not None:
+            loss = torch.sum(loss_1d) / denom_tensor
+        else:
+            loss = torch.sum(loss_1d)
         if return_token_accuracy:
             token_accuracy = (
                 torch.sum(token_accuracy_1d) / valid_count_scalar
                 if valid_count_scalar is not None
-                else (torch.sum(token_accuracy_1d) / valid_count)
+                else (torch.sum(token_accuracy_1d) / valid_count_tensor)
             )
         else:
             token_accuracy = None
@@ -1436,6 +1504,15 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
         if grad_bias is not None and grad_bias.dtype != bias.dtype:
             grad_bias = grad_bias.to(bias.dtype)
 
+        if folded_scale:
+            saved_denom: torch.Tensor | None = None
+        elif denom_tensor is not None:
+            saved_denom = denom_tensor
+        elif denom_scalar is not None:
+            saved_denom = torch.full((), denom_scalar, dtype=torch.float32, device=device)
+        else:
+            saved_denom = None
+
         use_row_map = compacted and row_map is not None
         saved_idx_or_target = (
             ((row_map if use_row_map else active_idx) if compacted else target) if grad_input is not None else None
@@ -1444,12 +1521,13 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
             grad_input.detach() if grad_input is not None else None,
             grad_weight.detach() if grad_weight is not None else None,
             grad_bias.detach() if grad_bias is not None else None,
-            denom,
+            saved_denom,
             saved_idx_or_target,
         )
         ctx.ignore_index = ignore_index
         ctx.compacted = compacted
         ctx.use_row_map = use_row_map
+        ctx.folded_scale = folded_scale
         ctx.all_valid = all_valid
         ctx.n_rows = n_rows
         ctx.logit_scale = logit_scale
@@ -1460,7 +1538,7 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
     def backward(ctx, grad_output: torch.Tensor, _grad_acc, _grad_pred):
         grad_input, grad_weight, grad_bias, denom, idx_or_target = ctx.saved_tensors
         scale = grad_output.float() if denom is None else (grad_output.float() / denom)
-        if ctx.logit_scale != 1.0:
+        if not ctx.folded_scale and ctx.logit_scale != 1.0:
             scale = scale * ctx.logit_scale
         if grad_input is not None:
             if ctx.compacted:
@@ -1476,7 +1554,7 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
             _scale_flat_or_2d(grad_weight, scale, evict_store=True)
         if grad_bias is not None:
             grad_bias = grad_bias * scale.to(grad_bias.dtype)
-        return grad_input, grad_weight, None, grad_bias, None, None, None, None, None, None, None, None
+        return grad_input, grad_weight, None, grad_bias, None, None, None, None, None, None, None, None, None
 
 
 def _consume_stashed_precomputed_active(
@@ -1516,6 +1594,7 @@ def liger_fused_linear_cross_entropy(
     """Drop-in ``liger_fused_linear_cross_entropy`` routed through :class:`_SyncFreeFusedLinearCrossEntropy` on plain
     CUDA tensors for the standard training path."""
     precomputed_active = extra_kwargs.pop("_precomputed_active", None)
+    loss_divisor = extra_kwargs.pop("_loss_divisor", None)
     if precomputed_active is None:
         precomputed_active = _consume_stashed_precomputed_active(target)
     if _can_use_sync_free_flce(
@@ -1547,6 +1626,7 @@ def liger_fused_linear_cross_entropy(
             return_predicted_tokens,
             1.0,
             precomputed_active,
+            loss_divisor,
         )
         if return_token_accuracy or return_predicted_tokens:
             return CrossEntropyOutput(
@@ -1556,7 +1636,7 @@ def liger_fused_linear_cross_entropy(
     fallback_kwargs = dict(extra_kwargs)
     if "chunk_mem_const" in _FLCE_APPLICABLE_PARAMS:
         fallback_kwargs["chunk_mem_const"] = chunk_mem_const
-    return _UPSTREAM_FLCE(
+    out = _UPSTREAM_FLCE(
         input,
         weight,
         target,
@@ -1574,6 +1654,16 @@ def liger_fused_linear_cross_entropy(
         return_predicted_tokens=return_predicted_tokens,
         **fallback_kwargs,
     )
+    if loss_divisor is not None:
+        if isinstance(out, CrossEntropyOutput):
+            return CrossEntropyOutput(
+                loss=out.loss / loss_divisor,
+                z_loss=out.z_loss,
+                token_accuracy=out.token_accuracy,
+                predicted_tokens=out.predicted_tokens,
+            )
+        return out / loss_divisor
+    return out
 
 
 _DEFAULT_SYNC_FREE_FLCE = liger_fused_linear_cross_entropy
@@ -1614,6 +1704,18 @@ def LigerForCausalLMLoss(
     flat_hidden = hidden_states.view(-1, hidden_size)
     flat_targets = shift_labels.view(-1).to(flat_hidden.device)
     reduction = "sum" if num_items_in_batch is not None else "mean"
+    fold_divisor = (
+        num_items_in_batch
+        if (
+            (isinstance(num_items_in_batch, (int, float)) and num_items_in_batch > 0)
+            or (
+                torch.is_tensor(num_items_in_batch)
+                and num_items_in_batch.ndim == 0
+                and not num_items_in_batch.requires_grad
+            )
+        )
+        else None
+    )
     result = liger_fused_linear_cross_entropy(
         flat_hidden,
         lm_head_weight,
@@ -1624,9 +1726,10 @@ def LigerForCausalLMLoss(
         return_token_accuracy=return_token_accuracy,
         return_predicted_tokens=return_predicted_tokens,
         _precomputed_active=precomputed_active,
+        _loss_divisor=fold_divisor,
         **filtered,
     )
-    if num_items_in_batch is not None:
+    if num_items_in_batch is not None and fold_divisor is None:
         if isinstance(result, CrossEntropyOutput):
             return CrossEntropyOutput(
                 loss=result.loss / num_items_in_batch,
@@ -1808,6 +1911,10 @@ def _wrap_upstream_lce_forward(orig_forward: Callable) -> Callable:
             return orig_forward(*bound.args, **bound.kwargs)
         finally:
             _stashed_precomputed_active = prev_stashed
+
+    orig_globals = getattr(orig_forward, "__globals__", None)
+    if isinstance(orig_globals, dict) and orig_globals.get("LigerForCausalLMLoss") is _UPSTREAM_CAUSAL_LM_LOSS:
+        orig_globals["LigerForCausalLMLoss"] = LigerForCausalLMLoss
 
     setattr(hoisted_lce_forward, _UPSTREAM_LCE_HOIST_ATTR, True)
     hoisted_lce_forward.__signature__ = sig
