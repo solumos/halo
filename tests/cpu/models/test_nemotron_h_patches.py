@@ -903,12 +903,13 @@ def test_recurrent_attention_mask_memo_avoids_repeat_upstream_calls_and_tracks_v
     assert calls == 2
 
 
-def test_direct_flash_resolution_gates_single_doc_and_falls_back_on_packed_or_masked(patched, monkeypatch):
+def test_direct_flash_resolution_gates_dense_and_varlen_and_falls_back_on_masked(patched, monkeypatch):
     config = NemotronHConfig(**TINY_NEMOTRON_H_CONFIG)
     config._attn_implementation = "flash_attention_3"
     attn = _ATTN(config, layer_idx=0)
-    sentinel_fn = object()
-    monkeypatch.setattr(nemotron_h, "_direct_flash_backend", lambda impl: (sentinel_fn, True, True))
+    dense_fn = object()
+    varlen_fn = object()
+    monkeypatch.setattr(nemotron_h, "_direct_flash_backend", lambda impl: (dense_fn, varlen_fn, True, True, True))
     monkeypatch.setattr(
         nemotron_modeling.ALL_ATTENTION_FUNCTIONS,
         "get_interface",
@@ -919,32 +920,49 @@ def test_direct_flash_resolution_gates_single_doc_and_falls_back_on_packed_or_ma
         is_cuda = True
         dtype = torch.bfloat16
 
+    class _FakeCudaInt32(torch.Tensor):
+        @staticmethod
+        def __new__(cls, data):
+            return torch.Tensor._make_subclass(cls, data)
+
+        @property
+        def is_cuda(self):
+            return True
+
     hidden = _FakeCudaHidden()
     # Unmasked unpacked row -> direct BSHD flash_attn_func.
     resolved = nemotron_h._resolve_direct_flash(attn, "flash_attention_3", None, 2, 16, hidden, {"use_cache": False})
-    assert resolved is not None and resolved[0] is sentinel_fn and resolved[1]["causal"] is True
+    assert resolved is not None and resolved[0] is dense_fn and resolved[1]["causal"] is True and resolved[2] is False
 
     # Single-document B=1 varlen [0, S] -> upgrades to dense BSHD flash_attn_func.
     single_varlen = {
-        "cu_seq_lens_q": torch.tensor([0, 16], dtype=torch.int32),
-        "cu_seq_lens_k": torch.tensor([0, 16], dtype=torch.int32),
+        "cu_seq_lens_q": _FakeCudaInt32(torch.tensor([0, 16], dtype=torch.int32)),
+        "cu_seq_lens_k": _FakeCudaInt32(torch.tensor([0, 16], dtype=torch.int32)),
         "max_length_q": 16,
         "max_length_k": 16,
         "seq_idx": torch.zeros(1, 16, dtype=torch.int32),
     }
-    assert nemotron_h._resolve_direct_flash(attn, "flash_attention_3", None, 1, 16, hidden, single_varlen) is not None
+    res_single = nemotron_h._resolve_direct_flash(attn, "flash_attention_3", None, 1, 16, hidden, single_varlen)
+    assert res_single is not None and res_single[0] is dense_fn and res_single[2] is False
 
-    # Multi-document varlen -> falls back.
+    # Multi-document packed varlen -> direct BSHD flash_attn_varlen_func.
     multi_varlen = {
         **single_varlen,
-        "cu_seq_lens_q": torch.tensor([0, 8, 16], dtype=torch.int32),
-        "cu_seq_lens_k": torch.tensor([0, 8, 16], dtype=torch.int32),
+        "cu_seq_lens_q": _FakeCudaInt32(torch.tensor([0, 8, 16], dtype=torch.int32)),
+        "cu_seq_lens_k": _FakeCudaInt32(torch.tensor([0, 8, 16], dtype=torch.int32)),
         "max_length_q": 8,
         "max_length_k": 8,
     }
-    assert nemotron_h._resolve_direct_flash(attn, "flash_attention_3", None, 1, 16, hidden, multi_varlen) is None
+    res_multi = nemotron_h._resolve_direct_flash(attn, "flash_attention_3", None, 1, 16, hidden, multi_varlen)
+    assert (
+        res_multi is not None
+        and res_multi[0] is varlen_fn
+        and res_multi[2] is True
+        and res_multi[1]["max_seqlen_q"] == 8
+        and res_multi[1]["max_seqlen_k"] == 8
+    )
 
-    # seq_idx without single-doc varlen proof -> falls back.
+    # seq_idx without varlen markers -> falls back.
     assert (
         nemotron_h._resolve_direct_flash(
             attn, "flash_attention_3", None, 1, 16, hidden, {"seq_idx": torch.zeros(1, 16, dtype=torch.int32)}

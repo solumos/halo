@@ -12,12 +12,13 @@ import triton.language as tl
 from torch.autograd.function import once_differentiable
 
 from halo.env import env_flag
-from halo.kernels.triton_launch import launch_triton_kernel, try_launch_triton_cached
+from halo.kernels.triton_launch import launch_triton_kernel, try_direct_launch
 
 logger = logging.getLogger(__name__)
 
 _SUPPORTED_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
-_BLOCK = 1024
+_BLOCK = 4096
+_NUM_WARPS = 8
 _PROBE_INPUT = (-64.0, -8.0, -1.0, -0.5, -1e-3, 0.0, 1e-3, 0.5, 1.0, 8.0, 64.0)
 
 
@@ -48,38 +49,50 @@ def is_relu2_activation(act_fn: object) -> bool:
 
 @triton.jit(do_not_specialize=["n_elements"])
 def _relu2_fwd_kernel(x_ptr, out_ptr, n_elements, BLOCK: tl.constexpr):
-    pid = tl.program_id(0).to(tl.int64)
-    offs = pid * BLOCK + tl.arange(0, BLOCK)
-    mask = offs < n_elements
-    x = tl.load(x_ptr + offs, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
-    r = tl.maximum(x, 0.0)
-    tl.store(out_ptr + offs, (r * r).to(out_ptr.dtype.element_ty), mask=mask, eviction_policy="evict_first")
+    base = tl.program_id(0).to(tl.int64) * BLOCK
+    offs = base + tl.arange(0, BLOCK)
+    # Peel interior CTAs off the boundary mask so Triton keeps 128-bit vector loads/stores despite unspecialized n.
+    if base + BLOCK <= n_elements:
+        x = tl.load(x_ptr + offs, eviction_policy="evict_first").to(tl.float32)
+        r = tl.maximum(x, 0.0)
+        tl.store(out_ptr + offs, (r * r).to(out_ptr.dtype.element_ty), eviction_policy="evict_first")
+    else:
+        mask = offs < n_elements
+        x = tl.load(x_ptr + offs, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+        r = tl.maximum(x, 0.0)
+        tl.store(out_ptr + offs, (r * r).to(out_ptr.dtype.element_ty), mask=mask, eviction_policy="evict_first")
 
 
 @triton.jit(do_not_specialize=["n_elements"])
 def _relu2_bwd_kernel(dy_ptr, x_ptr, dx_ptr, n_elements, BLOCK: tl.constexpr):
-    pid = tl.program_id(0).to(tl.int64)
-    offs = pid * BLOCK + tl.arange(0, BLOCK)
-    mask = offs < n_elements
-    dy = tl.load(dy_ptr + offs, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
-    x = tl.load(x_ptr + offs, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
-    dx = tl.where(x > 0.0, 2.0 * x * dy, 0.0)
-    tl.store(dx_ptr + offs, dx.to(dx_ptr.dtype.element_ty), mask=mask, eviction_policy="evict_first")
+    base = tl.program_id(0).to(tl.int64) * BLOCK
+    offs = base + tl.arange(0, BLOCK)
+    if base + BLOCK <= n_elements:
+        dy = tl.load(dy_ptr + offs, eviction_policy="evict_first").to(tl.float32)
+        x = tl.load(x_ptr + offs, eviction_policy="evict_first").to(tl.float32)
+        dx = tl.where(x > 0.0, 2.0 * x * dy, 0.0)
+        tl.store(dx_ptr + offs, dx.to(dx_ptr.dtype.element_ty), eviction_policy="evict_first")
+    else:
+        mask = offs < n_elements
+        dy = tl.load(dy_ptr + offs, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+        x = tl.load(x_ptr + offs, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+        dx = tl.where(x > 0.0, 2.0 * x * dy, 0.0)
+        tl.store(dx_ptr + offs, dx.to(dx_ptr.dtype.element_ty), mask=mask, eviction_policy="evict_first")
 
 
 def _launch_relu2_fwd(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    x_c = x.contiguous()
+    x_c = x if x.is_contiguous() else x.contiguous()
     out = torch.empty_like(x_c)
     n = x_c.numel()
     if n > 0:
         dev_idx = x_c.device.index if x_c.is_cuda else -1
         align_or = ((x_c.data_ptr() | out.data_ptr()) & 15) | (n >> 31)
-        grid = (triton.cdiv(n, _BLOCK),)
-        key = (_relu2_fwd_kernel, dev_idx, x_c.dtype)
+        gx = triton.cdiv(n, _BLOCK)
+        key = (_relu2_fwd_kernel, dev_idx, x_c.dtype, _BLOCK, _NUM_WARPS)
         args = (x_c, out, n)
-        if not try_launch_triton_cached(_relu2_fwd_kernel, grid, key, dev_idx, align_or, args):
+        if not try_direct_launch(_relu2_fwd_kernel, gx, 1, 1, key, dev_idx, align_or, args):
             launch_triton_kernel(
-                _relu2_fwd_kernel, grid, key, dev_idx, align_or, args, {"BLOCK": _BLOCK, "num_warps": 4}
+                _relu2_fwd_kernel, (gx,), key, dev_idx, align_or, args, {"BLOCK": _BLOCK, "num_warps": _NUM_WARPS}
             )
     return x_c, out
 
@@ -95,18 +108,18 @@ class _FusedReLU2(torch.autograd.Function):
     @once_differentiable
     def backward(ctx, grad_out: torch.Tensor):
         (x_c,) = ctx.saved_tensors
-        dy_c = grad_out.contiguous()
+        dy_c = grad_out if grad_out.is_contiguous() else grad_out.contiguous()
         dx = torch.empty_like(x_c)
         n = x_c.numel()
         if n > 0:
             dev_idx = x_c.device.index if x_c.is_cuda else -1
             align_or = ((dy_c.data_ptr() | x_c.data_ptr() | dx.data_ptr()) & 15) | (n >> 31)
-            grid = (triton.cdiv(n, _BLOCK),)
-            key = (_relu2_bwd_kernel, dev_idx, x_c.dtype)
+            gx = triton.cdiv(n, _BLOCK)
+            key = (_relu2_bwd_kernel, dev_idx, x_c.dtype, _BLOCK, _NUM_WARPS)
             args = (dy_c, x_c, dx, n)
-            if not try_launch_triton_cached(_relu2_bwd_kernel, grid, key, dev_idx, align_or, args):
+            if not try_direct_launch(_relu2_bwd_kernel, gx, 1, 1, key, dev_idx, align_or, args):
                 launch_triton_kernel(
-                    _relu2_bwd_kernel, grid, key, dev_idx, align_or, args, {"BLOCK": _BLOCK, "num_warps": 4}
+                    _relu2_bwd_kernel, (gx,), key, dev_idx, align_or, args, {"BLOCK": _BLOCK, "num_warps": _NUM_WARPS}
                 )
         return dx
 
@@ -115,7 +128,12 @@ class _FusedReLU2(torch.autograd.Function):
 def fused_relu2(x: torch.Tensor) -> torch.Tensor:
     """Fused ``relu(x)^2`` on CUDA for bf16/fp16/fp32, preserving ``x.dtype``; falls back to eager off CUDA or when
     ``HALO_FUSED_RELU2=0``."""
-    if uses_fused_relu2_kernel() and type(x.data) is torch.Tensor and x.is_cuda and x.dtype in _SUPPORTED_DTYPES:
+    if (
+        x.is_cuda
+        and x.dtype in _SUPPORTED_DTYPES
+        and (type(x) is torch.Tensor or type(x.data) is torch.Tensor)
+        and uses_fused_relu2_kernel()
+    ):
         if not torch.is_grad_enabled() or not x.requires_grad:
             return _launch_relu2_fwd(x)[1]
         return _FusedReLU2.apply(x)

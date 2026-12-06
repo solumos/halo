@@ -506,7 +506,8 @@ def _packed_mamba_mixer_forward(self, hidden_states, attention_mask, kwargs):
     while running either the fused conv1d+SSD+gated-RMSNorm autograd core (unpadded rows) or packed Triton SSD."""
     batch_size, seq_len, _ = hidden_states.shape
     dtype = hidden_states.dtype
-    hidden_states = nemotron_modeling.apply_mask_to_padding_states(hidden_states, attention_mask)
+    if attention_mask is not None:
+        hidden_states = nemotron_modeling.apply_mask_to_padding_states(hidden_states, attention_mask)
     projected_states = self.in_proj(hidden_states)
     seq_idx = kwargs.get("seq_idx")
 
@@ -752,7 +753,7 @@ def _patch_mlp_relu2() -> None:
         if use_relu2 is None:
             use_relu2 = is_relu2_activation(getattr(self, "act_fn", None))
             setattr(self, _IS_RELU2_ATTR, use_relu2)
-        if use_relu2 and x.is_cuda and uses_fused_relu2_kernel():
+        if use_relu2 and x.is_cuda:
             return self.down_proj(fused_relu2(self.up_proj(x)))
         return original_forward(self, x)
 
@@ -762,16 +763,18 @@ def _patch_mlp_relu2() -> None:
 
 @functools.cache
 def _direct_flash_backend(impl: str):
-    """Cache the resolved FlashAttention callable and its supported keyword flags per implementation name."""
-    (flash_fn, *_), (process_fn, _) = flash_utils.lazy_import_flash_attention(impl)
+    """Cache the resolved dense and varlen FlashAttention callables and supported flags per implementation name."""
+    (flash_fn, varlen_fn, *_), (process_fn, _) = flash_utils.lazy_import_flash_attention(impl)
     supports = getattr(process_fn, "keywords", None)
     supports = supports.get("supports_mapping") if isinstance(supports, dict) else None
     if not isinstance(supports, dict):
         return None
     return (
         flash_fn,
+        varlen_fn,
         bool(supports.get("dropout_p")),
         bool(supports.get("deterministic")),
+        bool(supports.get("max_seqlen_q")),
     )
 
 
@@ -796,6 +799,30 @@ def _is_single_dense_varlen(kwargs: dict, batch_size: int, seq_length: int) -> b
     )
 
 
+def _extract_varlen_bounds(kwargs: dict):
+    """Return ``(cu_q, cu_k, max_q, max_k)`` when ``kwargs`` holds valid int32 CUDA varlen markers, else ``None``."""
+    cu_q = kwargs.get("cu_seq_lens_q")
+    cu_k = kwargs.get("cu_seq_lens_k")
+    max_q = kwargs.get("max_length_q")
+    max_k = kwargs.get("max_length_k")
+    if (
+        isinstance(cu_q, torch.Tensor)
+        and isinstance(cu_k, torch.Tensor)
+        and cu_q.ndim == 1
+        and cu_k.ndim == 1
+        and cu_q.numel() >= 2
+        and cu_k.numel() >= 2
+        and cu_q.dtype == torch.int32
+        and cu_k.dtype == torch.int32
+        and cu_q.is_cuda
+        and cu_k.is_cuda
+        and isinstance(max_q, int)
+        and isinstance(max_k, int)
+    ):
+        return cu_q, cu_k, max_q, max_k
+    return None
+
+
 def _resolve_direct_flash(
     module,
     attn_impl: str,
@@ -805,8 +832,8 @@ def _resolve_direct_flash(
     hidden_states: torch.Tensor,
     kwargs: dict,
 ):
-    """Return ``(flash_fn, call_kwargs)`` to call dense BSHD FlashAttention directly on unmasked single-doc rows,
-    skipping transformers' per-layer wrapper chain and six BSHD<->BHSD transposes per NoPE attention layer."""
+    """Return ``(flash_fn, call_kwargs, is_varlen)`` to call dense or varlen BSHD FlashAttention directly on unmasked
+    rows, skipping transformers' per-layer wrapper chain and six BSHD<->BHSD transposes per NoPE attention layer."""
     if (
         attention_mask is not None
         or not hidden_states.is_cuda
@@ -824,29 +851,138 @@ def _resolve_direct_flash(
                 return None
             if key in _SINGLE_DOC_VARLEN_KWARGS:
                 has_varlen_keys = True
-        if has_varlen_keys and not _is_single_dense_varlen(kwargs, batch_size, seq_length):
-            return None
-        if not has_varlen_keys and kwargs.get("seq_idx") is not None:
-            return None
     if nemotron_modeling.ALL_ATTENTION_FUNCTIONS.get_interface(attn_impl, None) is not flash_attention_forward:
-        return None
-    position_ids = kwargs.get("position_ids")
-    if not has_varlen_keys and position_ids is not None and flash_utils._is_packed_sequence(position_ids, batch_size):
         return None
     backend = _direct_flash_backend(attn_impl)
     if backend is None:
         return None
-    flash_fn, supports_dropout, supports_deterministic = backend
+    flash_fn, varlen_fn, supports_dropout, supports_deterministic, supports_max_seqlen = backend
     call_kwargs = {"causal": module.is_causal, "softmax_scale": module.scaling}
     if supports_dropout:
         call_kwargs["dropout_p"] = 0.0
     if supports_deterministic:
         call_kwargs["deterministic"] = flash_attention_deterministic()
-    return flash_fn, call_kwargs
+
+    if has_varlen_keys:
+        if _is_single_dense_varlen(kwargs, batch_size, seq_length):
+            return flash_fn, call_kwargs, False
+        bounds = _extract_varlen_bounds(kwargs)
+        if varlen_fn is None or bounds is None:
+            return None
+        cu_q, cu_k, max_q, max_k = bounds
+        call_kwargs["cu_seqlens_q"] = cu_q
+        call_kwargs["cu_seqlens_k"] = cu_k
+        if supports_max_seqlen:
+            call_kwargs["max_seqlen_q"] = max_q
+            call_kwargs["max_seqlen_k"] = max_k
+        return varlen_fn, call_kwargs, True
+
+    position_ids = kwargs.get("position_ids")
+    if position_ids is not None and flash_utils._is_packed_sequence(position_ids, batch_size):
+        if varlen_fn is None:
+            return None
+        (cu_q, cu_k), (max_q, max_k) = flash_utils.prepare_fa_kwargs_from_position_ids(position_ids)
+        call_kwargs["cu_seqlens_q"] = cu_q
+        call_kwargs["cu_seqlens_k"] = cu_k
+        if supports_max_seqlen:
+            call_kwargs["max_seqlen_q"] = max_q
+            call_kwargs["max_seqlen_k"] = max_k
+        return varlen_fn, call_kwargs, True
+
+    if kwargs.get("seq_idx") is not None:
+        return None
+    return flash_fn, call_kwargs, False
+
+
+def _try_alias_cat3_dim0_no_grad(w1: torch.Tensor, w2: torch.Tensor, w3: torch.Tensor) -> torch.Tensor | None:
+    """Zero-copy dim-0 concatenation view under ``no_grad`` when three 2-D weights sit back-to-back in FSDP2's buffer."""
+    if (
+        torch.is_grad_enabled()
+        or not (w1.is_contiguous() and w2.is_contiguous() and w3.is_contiguous())
+        or w1.ndim != 2
+        or w2.ndim != 2
+        or w3.ndim != 2
+        or w1.shape[1] != w2.shape[1]
+        or w1.shape[1] != w3.shape[1]
+        or w1.dtype != w2.dtype
+        or w1.dtype != w3.dtype
+        or w1.device != w2.device
+        or w1.device != w3.device
+    ):
+        return None
+    storage = w1.untyped_storage()
+    s_ptr = storage.data_ptr()
+    if (
+        s_ptr != w2.untyped_storage().data_ptr()
+        or s_ptr != w3.untyped_storage().data_ptr()
+        or w1.data_ptr() + w1.nbytes != w2.data_ptr()
+        or w2.data_ptr() + w2.nbytes != w3.data_ptr()
+    ):
+        return None
+    out = torch.empty((0,), dtype=w1.dtype, device=w1.device)
+    out.set_(
+        storage,
+        w1.storage_offset(),
+        (w1.shape[0] + w2.shape[0] + w3.shape[0], w1.shape[1]),
+        (w1.shape[1], 1),
+    )
+    return out
+
+
+class _FusedNoPEQKVLinear(torch.autograd.Function):
+    """Plain bias-free QKV projections whose backward folds ``d_h_q + d_h_k + d_h_v`` into two cuBLAS ``beta=1``
+    ``addmm`` epilogues, saving both ``aten::add`` kernels and two full hidden-state HBM passes per attention layer."""
+
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, w_q: torch.Tensor, w_k: torch.Tensor, w_v: torch.Tensor):
+        q = F.linear(x, w_q)
+        k = F.linear(x, w_k)
+        v = F.linear(x, w_v)
+        ctx.save_for_backward(x, w_q, w_k, w_v)
+        return q, k, v
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, dq: torch.Tensor, dk: torch.Tensor, dv: torch.Tensor):
+        x, w_q, w_k, w_v = ctx.saved_tensors
+        hidden = x.shape[-1]
+        x2d = x.reshape(-1, hidden)
+        dq2d = dq.reshape(-1, w_q.shape[0])
+        dk2d = dk.reshape(-1, w_k.shape[0])
+        dv2d = dv.reshape(-1, w_v.shape[0])
+        dx: torch.Tensor | None = None
+        if ctx.needs_input_grad[0]:
+            dx = torch.mm(dq2d, w_q)
+            torch.addmm(dx, dk2d, w_k, out=dx)
+            torch.addmm(dx, dv2d, w_v, out=dx)
+            dx = dx.view_as(x)
+        dw_q = torch.mm(dq2d.t(), x2d) if ctx.needs_input_grad[1] else None
+        dw_k = torch.mm(dk2d.t(), x2d) if ctx.needs_input_grad[2] else None
+        dw_v = torch.mm(dv2d.t(), x2d) if ctx.needs_input_grad[3] else None
+        return dx, dw_q, dw_k, dw_v
+
+
+def _can_use_fused_qkv_linear(module, hidden_states: torch.Tensor) -> bool:
+    q_proj, k_proj, v_proj = module.q_proj, module.k_proj, module.v_proj
+    return (
+        type(q_proj) is nn.Linear
+        and type(k_proj) is nn.Linear
+        and type(v_proj) is nn.Linear
+        and q_proj.bias is None
+        and k_proj.bias is None
+        and v_proj.bias is None
+        and not (_has_module_hooks(q_proj) or _has_module_hooks(k_proj) or _has_module_hooks(v_proj))
+        and q_proj.weight.dtype == hidden_states.dtype
+        and k_proj.weight.dtype == hidden_states.dtype
+        and v_proj.weight.dtype == hidden_states.dtype
+        and type(q_proj.weight.data) is torch.Tensor
+        and type(k_proj.weight.data) is torch.Tensor
+        and type(v_proj.weight.data) is torch.Tensor
+    )
 
 
 def _patch_attention_direct_flash() -> None:
-    """Direct BSHD FlashAttention for ``NemotronHAttention`` (NoPE) on unmasked single-document CUDA rows."""
+    """Direct BSHD FlashAttention (dense and packed varlen) for ``NemotronHAttention`` (NoPE) on unmasked CUDA rows."""
     attn_cls = nemotron_modeling.NemotronHAttention
     if getattr(attn_cls.forward, _FUSED_FORWARD_ATTR, False):
         return
@@ -867,11 +1003,41 @@ def _patch_attention_direct_flash() -> None:
             )
             if direct is not None:
                 input_shape = hidden_states.shape[:-1]
-                hidden_shape = (*input_shape, -1, self.head_dim)
-                query_states = self.q_proj(hidden_states).view(hidden_shape)
-                key_states = self.k_proj(hidden_states).view(hidden_shape)
-                value_states = self.v_proj(hidden_states).view(hidden_shape)
-                flash_fn, call_kwargs = direct
+                if _can_use_fused_qkv_linear(self, hidden_states):
+                    w_q, w_k, w_v = self.q_proj.weight, self.k_proj.weight, self.v_proj.weight
+                    if not torch.is_grad_enabled():
+                        w_qkv = _try_alias_cat3_dim0_no_grad(w_q, w_k, w_v)
+                        if w_qkv is not None:
+                            qkv = F.linear(hidden_states, w_qkv)
+                            dq_d, dk_d = w_q.shape[0], w_k.shape[0]
+                            q_raw = qkv[..., :dq_d]
+                            k_raw = qkv[..., dq_d : dq_d + dk_d]
+                            v_raw = qkv[..., dq_d + dk_d :]
+                        else:
+                            q_raw, k_raw, v_raw = (
+                                F.linear(hidden_states, w_q),
+                                F.linear(hidden_states, w_k),
+                                F.linear(hidden_states, w_v),
+                            )
+                    else:
+                        q_raw, k_raw, v_raw = _FusedNoPEQKVLinear.apply(hidden_states, w_q, w_k, w_v)
+                else:
+                    q_raw, k_raw, v_raw = (
+                        self.q_proj(hidden_states),
+                        self.k_proj(hidden_states),
+                        self.v_proj(hidden_states),
+                    )
+                flash_fn, call_kwargs, is_varlen = direct
+                if is_varlen:
+                    total_tokens = batch_size * seq_len
+                    query_states = q_raw.reshape(total_tokens, -1, self.head_dim)
+                    key_states = k_raw.reshape(total_tokens, -1, self.head_dim)
+                    value_states = v_raw.reshape(total_tokens, -1, self.head_dim)
+                else:
+                    hidden_shape = (*input_shape, -1, self.head_dim)
+                    query_states = q_raw.reshape(hidden_shape)
+                    key_states = k_raw.reshape(hidden_shape)
+                    value_states = v_raw.reshape(hidden_shape)
                 attn_output = flash_fn(query_states, key_states, value_states, **call_kwargs)
                 if isinstance(attn_output, tuple):
                     attn_output = attn_output[0]
@@ -1003,7 +1169,8 @@ def _warm_nemotron_h_kernels(model: nn.Module) -> None:
     for layout in sorted(norm_layouts, key=str):
         warm_grouped_gated_rmsnorm_kernels(*layout)
     for dev, x_dtype, w_dtype, hidden, eps in sorted(rms_layouts, key=str):
-        x = torch.zeros((16, hidden), device=dev, dtype=x_dtype, requires_grad=True)
+        # 32 rows ensures n_ctas >= 2 so rms_norm.reduce_dw_part compiles at startup (zero mid-run compiles).
+        x = torch.zeros((32, hidden), device=dev, dtype=x_dtype, requires_grad=True)
         w = torch.ones((hidden,), device=dev, dtype=w_dtype, requires_grad=True)
         if supports_fused_rms_norm(x, w):
             with torch.no_grad():

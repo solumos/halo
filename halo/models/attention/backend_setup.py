@@ -462,7 +462,7 @@ def patch_transformers_packed_sequence_probe() -> None:
                 and not attention_mask.is_inference()
                 and (attention_mask.dtype != torch.bool or attention_mask.device != inputs_embeds.device)
             ):
-                all_ones = _consume_async_all_ones(attention_mask)
+                all_ones = is_memoized_all_ones_mask(attention_mask)
                 key = (attention_mask._version, inputs_embeds.device)
                 memo = getattr(attention_mask, _BOOL_MASK_MEMO_ATTR, None)
                 if memo is None or memo[0] != key:

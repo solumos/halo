@@ -7,6 +7,8 @@ import torch
 import triton
 import triton.language as tl
 
+from halo.kernels.triton_launch import launch_triton_kernel, try_direct_launch
+
 _MAX_PRIVATIZED_BINS = 512
 _MIN_PRIVATIZED_BINS = 16
 _PRIVATIZED_BLOCK_N = 4096
@@ -15,7 +17,7 @@ _TRITON_OUT_DTYPES = (torch.float32, torch.int64, torch.int32)
 _TRITON_INDEX_DTYPES = (torch.int16, torch.int32, torch.int64)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["n_elements"])
 def _privatized_histogram_kernel(
     idx_ptr,
     out_ptr,
@@ -27,16 +29,20 @@ def _privatized_histogram_kernel(
 ):
     """Block-local ``tl.histogram`` reduced once per CTA into ``out_ptr``, avoiding L2 atomic contention on MoE
     expert counts without copying indices to int64 or allocating a ones tensor."""
-    pid = tl.program_id(0).to(tl.int64)
-    offs = pid * BLOCK_N + tl.arange(0, BLOCK_N)
-    mask = offs < n_elements
-    idx = tl.load(idx_ptr + offs, mask=mask, other=0).to(tl.int32)
-    counts = tl.histogram(idx, NUM_BINS, mask=mask)
+    base = tl.program_id(0).to(tl.int64) * BLOCK_N
+    offs = base + tl.arange(0, BLOCK_N)
+    if base + BLOCK_N <= n_elements:
+        idx = tl.load(idx_ptr + offs, eviction_policy="evict_first").to(tl.int32)
+        counts = tl.histogram(idx, NUM_BINS)
+    else:
+        mask = offs < n_elements
+        idx = tl.load(idx_ptr + offs, mask=mask, other=0, eviction_policy="evict_first").to(tl.int32)
+        counts = tl.histogram(idx, NUM_BINS, mask=mask)
     bins = tl.arange(0, NUM_BINS)
     tl.atomic_add(out_ptr + bins, counts.to(OUT_DTYPE), mask=bins < size)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["n_elements"])
 def _scatter_histogram_kernel(
     idx_ptr,
     weights_ptr,
@@ -47,12 +53,12 @@ def _scatter_histogram_kernel(
     OUT_DTYPE: tl.constexpr,
 ):
     """Single-pass atomic scatter-add over arbitrary integer indices with implicit unit weights when unweighted."""
-    pid = tl.program_id(0).to(tl.int64)
-    offs = pid * BLOCK_N + tl.arange(0, BLOCK_N)
+    base = tl.program_id(0).to(tl.int64) * BLOCK_N
+    offs = base + tl.arange(0, BLOCK_N)
     mask = offs < n_elements
-    idx = tl.load(idx_ptr + offs, mask=mask, other=0).to(tl.int64)
+    idx = tl.load(idx_ptr + offs, mask=mask, other=0, eviction_policy="evict_first").to(tl.int64)
     if HAS_WEIGHTS:
-        vals = tl.load(weights_ptr + offs, mask=mask, other=0).to(OUT_DTYPE)
+        vals = tl.load(weights_ptr + offs, mask=mask, other=0, eviction_policy="evict_first").to(OUT_DTYPE)
     else:
         vals = tl.full([BLOCK_N], 1, OUT_DTYPE)
     tl.atomic_add(out_ptr + idx, vals, mask=mask)
@@ -85,30 +91,40 @@ def _triton_histogram_into(
         return out
     flat = indices if indices.is_contiguous() else indices.contiguous()
     tl_dtype = _triton_dtype(out.dtype)
+    dev_idx = (flat.device.index or 0) if flat.is_cuda else -1
     if weights is None and size <= _MAX_PRIVATIZED_BINS:
         num_bins = max(_MIN_PRIVATIZED_BINS, triton.next_power_of_2(size))
-        grid = (triton.cdiv(n_elements, _PRIVATIZED_BLOCK_N),)
-        _privatized_histogram_kernel[grid](
-            flat,
-            out,
-            n_elements,
-            size,
-            BLOCK_N=_PRIVATIZED_BLOCK_N,
-            NUM_BINS=num_bins,
-            OUT_DTYPE=tl_dtype,
-        )
+        gx = triton.cdiv(n_elements, _PRIVATIZED_BLOCK_N)
+        align_or = ((flat.data_ptr() | out.data_ptr()) & 15) | (n_elements >> 31)
+        key = (_privatized_histogram_kernel, dev_idx, flat.dtype, out.dtype, size, num_bins)
+        args = (flat, out, n_elements, size)
+        if not try_direct_launch(_privatized_histogram_kernel, gx, 1, 1, key, dev_idx, align_or, args):
+            launch_triton_kernel(
+                _privatized_histogram_kernel,
+                (gx,),
+                key,
+                dev_idx,
+                align_or,
+                args,
+                {"BLOCK_N": _PRIVATIZED_BLOCK_N, "NUM_BINS": num_bins, "OUT_DTYPE": tl_dtype, "num_warps": 4},
+            )
         return out
     w_flat = flat if weights is None else (weights if weights.is_contiguous() else weights.contiguous())
-    grid = (triton.cdiv(n_elements, _SCATTER_BLOCK_N),)
-    _scatter_histogram_kernel[grid](
-        flat,
-        w_flat,
-        out,
-        n_elements,
-        BLOCK_N=_SCATTER_BLOCK_N,
-        HAS_WEIGHTS=weights is not None,
-        OUT_DTYPE=tl_dtype,
-    )
+    has_weights = weights is not None
+    gx = triton.cdiv(n_elements, _SCATTER_BLOCK_N)
+    align_or = ((flat.data_ptr() | w_flat.data_ptr() | out.data_ptr()) & 15) | (n_elements >> 31)
+    key = (_scatter_histogram_kernel, dev_idx, flat.dtype, w_flat.dtype, out.dtype, has_weights)
+    args = (flat, w_flat, out, n_elements)
+    if not try_direct_launch(_scatter_histogram_kernel, gx, 1, 1, key, dev_idx, align_or, args):
+        launch_triton_kernel(
+            _scatter_histogram_kernel,
+            (gx,),
+            key,
+            dev_idx,
+            align_or,
+            args,
+            {"BLOCK_N": _SCATTER_BLOCK_N, "HAS_WEIGHTS": has_weights, "OUT_DTYPE": tl_dtype, "num_warps": 4},
+        )
     return out
 
 

@@ -16,6 +16,8 @@ _SUPPORTED_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 _CONV_WIDTH = 4
 _BLOCK_D = 256
 _BLOCK_L_FWD = 128
+_BLOCK_L_FWD_SMALL = 64
+_SMALL_FWD_MAX_SEQLEN = 2048
 _MIN_BWD_TOKENS_PER_BLOCK = 64
 _MAX_BWD_TIME_BLOCKS = 64
 _SUPPORTED_ACTIVATIONS = (None, "silu", "swish")
@@ -399,7 +401,9 @@ def is_causal_conv1d_supported(
     """Whether the width-4 Triton causal conv1d kernel handles this CUDA layout, dtype and activation."""
     if not uses_fused_causal_conv1d_kernel():
         return False
-    if type(x.data) is not torch.Tensor or type(weight.data) is not torch.Tensor:
+    if (type(x) is not torch.Tensor and type(x.data) is not torch.Tensor) or (
+        type(weight) is not torch.Tensor and type(weight.data) is not torch.Tensor
+    ):
         return False
     if not (x.is_cuda and weight.is_cuda and x.device == weight.device):
         return False
@@ -410,7 +414,7 @@ def is_causal_conv1d_supported(
     if x.ndim != 3 or weight.ndim != 2 or weight.shape != (x.shape[2], _CONV_WIDTH):
         return False
     if bias is not None and (
-        type(bias.data) is not torch.Tensor
+        (type(bias) is not torch.Tensor and type(bias.data) is not torch.Tensor)
         or not bias.is_cuda
         or bias.device != x.device
         or bias.dtype != weight.dtype
@@ -419,7 +423,9 @@ def is_causal_conv1d_supported(
     ):
         return False
     return seq_idx is None or (
-        type(seq_idx.data) is torch.Tensor and seq_idx.device == x.device and seq_idx.shape == x.shape[:2]
+        (type(seq_idx) is torch.Tensor or type(seq_idx.data) is torch.Tensor)
+        and seq_idx.device == x.device
+        and seq_idx.shape == x.shape[:2]
     )
 
 
@@ -448,9 +454,21 @@ def causal_conv1d_fwd(
         (x_s.data_ptr() | w_c.data_ptr() | b_c.data_ptr() | seq_arg.data_ptr() | out.data_ptr()) & 15
     ) | ((seqlen | dim | stride_x_l) >> 31)
     even_d = (dim % _BLOCK_D) == 0
+    block_l = _BLOCK_L_FWD_SMALL if seqlen <= _SMALL_FWD_MAX_SEQLEN else _BLOCK_L_FWD
     gx = triton.cdiv(dim, _BLOCK_D)
-    gy = triton.cdiv(seqlen, _BLOCK_L_FWD)
-    key = (_causal_conv1d_fwd_kernel, dev_idx, x_s.dtype, w_c.dtype, b_c.dtype, even_d, has_bias, has_silu, has_seq)
+    gy = triton.cdiv(seqlen, block_l)
+    key = (
+        _causal_conv1d_fwd_kernel,
+        dev_idx,
+        x_s.dtype,
+        w_c.dtype,
+        b_c.dtype,
+        block_l,
+        even_d,
+        has_bias,
+        has_silu,
+        has_seq,
+    )
     args = (x_s, w_c, b_c, seq_arg, out, seqlen, dim, stride_x_l, dim)
     if not try_direct_launch(_causal_conv1d_fwd_kernel, gx, gy, batch, key, dev_idx, align_or, args):
         launch_triton_kernel(
@@ -462,7 +480,7 @@ def causal_conv1d_fwd(
             args,
             {
                 "BLOCK_D": _BLOCK_D,
-                "BLOCK_L": _BLOCK_L_FWD,
+                "BLOCK_L": block_l,
                 "EVEN_D": even_d,
                 "HAS_BIAS": has_bias,
                 "HAS_SILU": has_silu,
@@ -686,3 +704,10 @@ def warm_causal_conv1d_kernels(
                 causal_conv1d(x, w, b, seq, activation=activation)
             out = causal_conv1d(x, w, b, seq, activation=activation)
             out.backward(torch.zeros_like(out))
+        long_len = _SMALL_FWD_MAX_SEQLEN + 1
+        x_long = torch.zeros((1, long_len, conv_dim), device=device, dtype=x_dtype)
+        w_long = torch.zeros((conv_dim, _CONV_WIDTH), device=device, dtype=weight_dtype)
+        b_long = torch.zeros((conv_dim,), device=device, dtype=weight_dtype) if has_bias else None
+        seq_long = torch.zeros((1, long_len), device=device, dtype=torch.int32) if with_seq else None
+        with torch.no_grad():
+            causal_conv1d_fwd(x_long, w_long, b_long, seq_long, activation=activation)

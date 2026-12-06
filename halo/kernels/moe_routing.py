@@ -90,7 +90,9 @@ def _moe_routing_fwd_kernel(
     for k in tl.static_range(TOP_K):
         best_idx = tl.argmax(sel, axis=0, tie_break_left=True).to(tl.int64)
         is_best = cols == best_idx
-        if USE_SOFTMAX:
+        if USE_SOFTMAX or E_PAD <= 512:
+            # Softmax always holds scores in registers; sigmoid E_PAD <= 512 runs 1 warp (pure intra-warp shuffle,
+            # avoiding 6 global re-reads of evicted logits_ptr and 6 redundant SFU sigmoid evaluations per row).
             w_k = tl.sum(tl.where(is_best, scores, 0.0), axis=0)
         else:
             # Masked read-only scalar load avoids cross-warp reduction per slot and stays in-bounds on NaN rows.

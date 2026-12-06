@@ -10,11 +10,14 @@ import triton.language as tl
 from torch.autograd.function import once_differentiable
 
 from halo.env import env_flag
+from halo.kernels.rms_norm import reduce_dw_part
 from halo.kernels.triton_launch import launch_triton_kernel, try_direct_launch
 
 _SUPPORTED_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 _MAX_BLOCK = 1024
 _MAX_BWD_ROW_BLOCKS = 128
+_LARGE_BWD_ROW_BLOCKS = 256
+_LARGE_BWD_MIN_ROWS = 4096
 
 
 def uses_grouped_gated_rmsnorm_kernel() -> bool:
@@ -439,7 +442,8 @@ def grouped_gated_rmsnorm_bwd(
     dgate_arg = dgate if dgate is not None else dx
     dev_idx = x_2d.device.index if x_2d.is_cuda else -1
     if group_size <= _MAX_BLOCK:
-        n_row_blocks = min(n_rows, _MAX_BWD_ROW_BLOCKS)
+        max_blocks = _LARGE_BWD_ROW_BLOCKS if n_rows >= _LARGE_BWD_MIN_ROWS else _MAX_BWD_ROW_BLOCKS
+        n_row_blocks = min(n_rows, max_blocks)
         rows_per_block = triton.cdiv(n_rows, n_row_blocks)
         n_row_blocks = triton.cdiv(n_rows, rows_per_block)
         dw_part = torch.empty((n_row_blocks, hidden), device=x_2d.device, dtype=torch.float32) if needs_dw else x_2d
@@ -457,7 +461,8 @@ def grouped_gated_rmsnorm_bwd(
             & 15
         ) | ((n_rows | n_groups | group_size | gate_stride_row | dgate_stride_row) >> 31)
         even_g = group_size == block
-        bwd_warps = 1 if block <= 512 else 4
+        # Backward runs a persistent row-block grid (n_groups * n_row_blocks CTAs), so 4 warps/CTA saturates Hopper SMs.
+        bwd_warps = 4
         key = (
             _grouped_gated_rmsnorm_bwd_single_kernel,
             dev_idx,
@@ -501,7 +506,7 @@ def grouped_gated_rmsnorm_bwd(
                 {"HAS_GATE": has_gate, "EVEN_G": even_g, "NEEDS_DW": needs_dw, "BLOCK": block, "num_warps": bwd_warps},
             )
         if needs_dw:
-            dw = dw_part.sum(dim=0).to(weight_c.dtype)
+            dw = reduce_dw_part(dw_part, weight_c.dtype)
     else:
         align_or = (
             (
@@ -625,9 +630,11 @@ def is_grouped_gated_rmsnorm_supported(
     if not uses_grouped_gated_rmsnorm_kernel():
         return False
     # Exact tensor check avoids importing DTensor (L3 stays torch.distributed-free); FSDP2 unshards to Tensor.
-    if type(x.data) is not torch.Tensor or type(weight.data) is not torch.Tensor:
+    if (type(x) is not torch.Tensor and type(x.data) is not torch.Tensor) or (
+        type(weight) is not torch.Tensor and type(weight.data) is not torch.Tensor
+    ):
         return False
-    if gate is not None and type(gate.data) is not torch.Tensor:
+    if gate is not None and type(gate) is not torch.Tensor and type(gate.data) is not torch.Tensor:
         return False
     if not (x.is_cuda and weight.is_cuda) or (gate is not None and not gate.is_cuda):
         return False
@@ -655,8 +662,8 @@ def warm_grouped_gated_rmsnorm_kernels(
     if x_dtype not in _SUPPORTED_DTYPES or weight_dtype not in _SUPPORTED_DTYPES:
         return
     for weight_grad in (True, False):
-        x = torch.zeros((1, hidden_size), device=device, dtype=x_dtype, requires_grad=True)
-        gate = torch.zeros((1, hidden_size), device=device, dtype=x_dtype, requires_grad=True)
+        x = torch.zeros((32, hidden_size), device=device, dtype=x_dtype, requires_grad=True)
+        gate = torch.zeros((32, hidden_size), device=device, dtype=x_dtype, requires_grad=True)
         weight = torch.ones((hidden_size,), device=device, dtype=weight_dtype, requires_grad=weight_grad)
         with torch.no_grad():
             grouped_gated_rmsnorm(x, gate, weight, group_size, eps)

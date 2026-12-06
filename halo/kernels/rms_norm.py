@@ -594,7 +594,7 @@ def _reduce_dw_part_kernel(
         tl.store(out_dw_ptr + cols, out, mask=col_mask)
 
 
-def _reduce_dw_part(dw_part: torch.Tensor, out_dtype: torch.dtype) -> torch.Tensor:
+def reduce_dw_part(dw_part: torch.Tensor, out_dtype: torch.dtype) -> torch.Tensor:
     """Sum ``dw_part [n_ctas, width]`` in fp32 and cast to ``out_dtype`` in one launch."""
     n_ctas, width = dw_part.shape
     if n_ctas == 1:
@@ -921,7 +921,7 @@ class _FusedRMSNorm(torch.autograd.Function):
                     },
                 )
         out_dx = dx if compute_dx else None
-        out_dw = _reduce_dw_part(dw_part, w.dtype) if compute_dw else None
+        out_dw = reduce_dw_part(dw_part, w.dtype) if compute_dw else None
         return out_dx, out_dw, None, None, None
 
 
@@ -1129,7 +1129,7 @@ class _ResidualAddRmsNorm(torch.autograd.Function):
                 },
             )
         d_total = dx if compute_dx else None
-        out_dw = _reduce_dw_part(dw_part, w.dtype) if compute_dw else None
+        out_dw = reduce_dw_part(dw_part, w.dtype) if compute_dw else None
         return (
             (d_total if d_total.dtype == ctx.res_dtype else d_total.to(ctx.res_dtype))
             if (d_total is not None and ctx.needs_input_grad[0])
@@ -1400,11 +1400,11 @@ class _DualLlamaRmsNormSplit(torch.autograd.Function):
         out_dw_kv: torch.Tensor | None = None
         if compute_any_dw:
             if compute_dw_q and compute_dw_kv and wq.dtype == wkv.dtype:
-                dw_sum = _reduce_dw_part(dw_part, wq.dtype)
+                dw_sum = reduce_dw_part(dw_part, wq.dtype)
                 out_dw_q = dw_sum[:d_q]
                 out_dw_kv = dw_sum[d_q:]
             else:
-                dw_sum = _reduce_dw_part(dw_part, torch.float32)
+                dw_sum = reduce_dw_part(dw_part, torch.float32)
                 if compute_dw_q:
                     out_dw_q = dw_sum[:d_q] if wq.dtype == torch.float32 else dw_sum[:d_q].to(wq.dtype)
                 if compute_dw_kv:

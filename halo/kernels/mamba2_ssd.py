@@ -23,7 +23,7 @@ def uses_mamba2_ssd_kernel() -> bool:
 
 
 def _is_plain_cuda_tensor(tensor: torch.Tensor) -> bool:
-    return type(tensor.data) is torch.Tensor and tensor.is_cuda
+    return tensor.is_cuda and (type(tensor) is torch.Tensor or type(tensor.data) is torch.Tensor)
 
 
 def is_mamba2_ssd_supported(
