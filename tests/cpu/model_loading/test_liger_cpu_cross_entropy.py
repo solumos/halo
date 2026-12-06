@@ -227,8 +227,6 @@ for return_pred in (False, True):
         dlogits_scale_ptr=loss_1d,
         n_cols=48,
         valid_rows=8,
-        n_rows=8,
-        n_ctas=8,
         ignore_index=-100,
         softcap=0.0,
         logit_scale=1.0,
@@ -242,7 +240,6 @@ for return_pred in (False, True):
         RETURN_PREDICTED_TOKENS=return_pred,
         HAS_GRADIENTS=False,
         HAS_DLOGITS_SCALE=False,
-        PERSIST_GRID=False,
         BLOCK_SIZE=16,
     )
     assert torch.equal(acc_1d, expected), f"return_pred={return_pred}: {acc_1d.tolist()} != {expected.tolist()}"
@@ -274,12 +271,11 @@ for logit_scale in (1.0, 0.5):
     ref_dlogits = ref_x.grad / logit_scale
 
     dscale = torch.tensor(0.25, dtype=torch.float32)
-    for persist_grid in (False, True):
+    for use_dscale in (False, True):
         x = logits_full.clone()
         loss_1d = torch.full((n_valid,), -99.0, dtype=torch.float32)
         acc_1d = torch.full((n_valid,), -99.0, dtype=torch.float32)
-        gx = 3 if persist_grid else n_total
-        _softcap_scale_ce_kernel[(gx,)](
+        _softcap_scale_ce_kernel[(n_total,)](
             X_ptr=x,
             X_stride=vocab,
             Y_ptr=targets,
@@ -293,8 +289,6 @@ for logit_scale in (1.0, 0.5):
             dlogits_scale_ptr=dscale,
             n_cols=vocab,
             valid_rows=n_valid,
-            n_rows=n_total,
-            n_ctas=gx,
             ignore_index=-100,
             softcap=0.0,
             logit_scale=logit_scale,
@@ -307,23 +301,22 @@ for logit_scale in (1.0, 0.5):
             RETURN_TOKEN_ACCURACY=True,
             RETURN_PREDICTED_TOKENS=False,
             HAS_GRADIENTS=True,
-            HAS_DLOGITS_SCALE=persist_grid,
-            PERSIST_GRID=persist_grid,
+            HAS_DLOGITS_SCALE=use_dscale,
             BLOCK_SIZE=16,
         )
-        expected_dx = ref_dlogits * 0.25 if persist_grid else ref_dlogits
+        expected_dx = ref_dlogits * 0.25 if use_dscale else ref_dlogits
         assert torch.allclose(loss_1d, ref_loss, atol=1e-5, rtol=1e-5), (
             logit_scale,
-            persist_grid,
+            use_dscale,
             (loss_1d - ref_loss).abs().max(),
         )
         assert torch.allclose(x[:n_valid], expected_dx, atol=1e-5, rtol=1e-5), (
             logit_scale,
-            persist_grid,
+            use_dscale,
             (x[:n_valid] - expected_dx).abs().max(),
         )
         assert torch.equal(x[n_valid:], torch.zeros_like(x[n_valid:])), (
-            f"padded rows not zeroed (scale={logit_scale}, persist={persist_grid})"
+            f"padded rows not zeroed (scale={logit_scale}, dscale={use_dscale})"
         )
 print("SOFTCAP_CE_PAD_GRAD_PASS")
 """
@@ -356,8 +349,6 @@ def test_softcap_scale_ce_block_has_zero_local_spills(capability, has_softcap):
             "dlogits_scale_ptr": "*fp32",
             "n_cols": "i32",
             "valid_rows": "i32",
-            "n_rows": "i32",
-            "n_ctas": "i32",
             "ignore_index": "i32",
             "softcap": "fp32",
             "logit_scale": "fp32",
@@ -373,7 +364,6 @@ def test_softcap_scale_ce_block_has_zero_local_spills(capability, has_softcap):
             "RETURN_PREDICTED_TOKENS": False,
             "HAS_GRADIENTS": True,
             "HAS_DLOGITS_SCALE": True,
-            "PERSIST_GRID": True,
             "BLOCK_SIZE": block_size,
         },
     )

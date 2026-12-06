@@ -218,8 +218,9 @@ def _can_fuse_kv_b_proj(
         return False
     if torch.is_autocast_enabled() and w.dtype != torch.get_autocast_dtype("cuda"):
         return False
+    num_heads = q_states.shape[-1] // module.qk_head_dim if q_states.ndim == 3 else q_states.shape[2]
     return (
-        w.shape[0] == q_states.shape[2] * (module.qk_nope_head_dim + module.v_head_dim)
+        w.shape[0] == num_heads * (module.qk_nope_head_dim + module.v_head_dim)
         and w.shape[1] == kv_normed.shape[-1]
     )
 
@@ -366,20 +367,19 @@ def _build_forward(original):
             compressed_kv = self.kv_a_proj_with_mqa(hidden_states)
             kv_pass, k_rot = torch.split(compressed_kv, [self.kv_lora_rank, self.qk_rope_head_dim], dim=-1)
             kv_normed = self.kv_a_layernorm(kv_pass)
-        q_states = q_states.view(batch_size, seq_length, -1, self.qk_head_dim)
-
         cos, sin = position_embeddings
         beta, orig_max_pe = scale_params
         interleave = bool(self.config.rope_interleave)
         direct_flash = _resolve_direct_flash(
             self, attention_mask, position_ids, batch_size, seq_length, q_states.dtype, kwargs
         )
-        # Plain nn.Linear backward never saves its output, so in-place Q rotary skips q_nope when scale == 1.0.
-        # Under no_grad (gradient checkpointing Pass 1), non-grad tensors are leaves and safe to overwrite in place.
+        # Plain nn.Linear backward never saves its output; keeping q_states as a 3-D non-view tensor lets mark_dirty
+        # run legally on both Pass 1 (no_grad) and Pass 2 (enable_grad) inside multi-output MLA autograd functions.
         in_place_q = (
             type(q_proj_mod) is nn.Linear
             and _has_no_hooks(q_proj_mod)
             and q_states.is_contiguous()
+            and q_states._base is None
             and not (q_states.requires_grad and q_states.is_leaf)
         )
         if _can_fuse_kv_b_proj(self, kv_normed, q_states, batch_size, seq_length):
@@ -404,7 +404,6 @@ def _build_forward(original):
                 interleave=interleave,
                 in_place_q=in_place_q,
                 zero_copy_v=zero_copy_v,
-                in_place_dq=direct_flash is not None,
             )
         else:
             kv_b = self.kv_b_proj(kv_normed).view(
@@ -432,8 +431,8 @@ def _build_forward(original):
                 interleave=interleave,
                 in_place_q=in_place_q,
                 zero_copy_v=zero_copy_v,
-                in_place_dq=direct_flash is not None,
             )
+        query_states = query_states.view(batch_size, seq_length, -1, self.qk_head_dim)
         if direct_flash is not None:
             flash_fn, call_kwargs = direct_flash
             attn_output = flash_fn(query_states, key_states, value_states, **call_kwargs)
