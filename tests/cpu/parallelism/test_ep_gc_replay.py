@@ -16,7 +16,11 @@ from halo.distributed.expert_parallel.families.gpt_oss import EPGptOssMoELayer
 from halo.distributed.expert_parallel.moe_layer.compute import EPExpertComputeMixin, _ZeroExpertOutput
 from halo.distributed.expert_parallel.moe_layer.layer import EPMoELayerBase, named_ep_layers
 from halo.distributed.expert_parallel.parallelize import apply_ep_layers
-from halo.models.gradient_checkpointing import RecomputeScope, active_recompute_scope, enable_scoped_gradient_checkpointing
+from halo.models.gradient_checkpointing import (
+    RecomputeScope,
+    active_recompute_scope,
+    enable_scoped_gradient_checkpointing,
+)
 from halo.models.introspection.loops import module_calls
 from halo.models.moe.family_specs import find_moe_family_spec
 from tests.common.ep_stubs import LoopbackBackend
