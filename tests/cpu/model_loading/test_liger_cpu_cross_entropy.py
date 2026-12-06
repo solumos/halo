@@ -339,6 +339,7 @@ def test_flce_budget_h200_xl_and_stepdown(monkeypatch):
         cross_entropy._FLCE_XXL_VRAM_LOGITS_BUDGET_BYTES
     )
 
+
 def test_async_active_rows_resolve_and_scatter_ce_kernels():
     """``_AsyncActiveRows.resolve`` recycles its pinned count buffer; ``_scatter_valid_indices_kernel`` and the peeled
     reverse-Pass-2 ``_softcap_scale_ce_kernel`` match PyTorch references on even, uneven, and sub-block vocab sizes."""
