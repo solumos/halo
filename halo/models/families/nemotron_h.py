@@ -1060,7 +1060,8 @@ def _patch_recurrent_attention_mask() -> None:
 
     @torch.compiler.disable
     @functools.wraps(original)
-    def memoized(config, inputs_embeds, attention_mask, cache=None, past_key_values=None, **kwargs):
+    def memoized(config, inputs_embeds, attention_mask, cache=None, **kwargs):
+        past_key_values = kwargs.get("past_key_values")
         if (
             cache is None
             and past_key_values is None
@@ -1071,14 +1072,10 @@ def _patch_recurrent_attention_mask() -> None:
             and is_memoized_all_ones_mask(attention_mask)
         ):
             return None
-        result = original(
-            config,
-            inputs_embeds,
-            attention_mask,
-            cache=cache,
-            past_key_values=past_key_values,
-            **kwargs,
-        )
+        if cache is None and "past_key_values" in kwargs:
+            result = original(config, inputs_embeds, attention_mask, **kwargs)
+        else:
+            result = original(config, inputs_embeds, attention_mask, cache=cache, **kwargs)
         if (
             result is None
             and cache is None

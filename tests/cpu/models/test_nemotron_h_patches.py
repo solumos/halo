@@ -862,12 +862,10 @@ def test_recurrent_attention_mask_memo_avoids_repeat_upstream_calls_and_tracks_v
     calls = 0
     stock_fn = _STOCK_ATTRIBUTES[(nemotron_modeling, "create_recurrent_attention_mask")]
 
-    def spy(config, inputs_embeds, attention_mask, cache=None, past_key_values=None, **kwargs):
+    def spy(config, inputs_embeds, attention_mask, cache=None, **kwargs):
         nonlocal calls
         calls += 1
-        return stock_fn(
-            config, inputs_embeds, attention_mask, cache=cache, past_key_values=past_key_values, **kwargs
-        )
+        return stock_fn(config, inputs_embeds, attention_mask, cache=cache, **kwargs)
 
     monkeypatch.setattr(nemotron_modeling, "create_recurrent_attention_mask", spy)
     apply_nemotron_h_patches()
@@ -885,7 +883,7 @@ def test_recurrent_attention_mask_memo_avoids_repeat_upstream_calls_and_tracks_v
     mask[0, 0] = 0
     assert not is_memoized_all_ones_mask(mask)
     out = nemotron_modeling.create_recurrent_attention_mask(config, embeds, mask)
-    assert out is mask
+    assert out is not None and torch.equal(out, mask)
     assert calls == 1
 
     # Unmarked all-ones mask syncs once via upstream, then memoizes subsequent calls.
