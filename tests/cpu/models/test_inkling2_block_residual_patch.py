@@ -34,13 +34,10 @@ from halo.kernels.inkling2_norm import (
     _resolve_l2_clip_multihead_block_h,
 )
 from halo.kernels.inkling2_residual import (
-    _q_pad,
-    _residual_fused_bwd_kernel,
-    _residual_fused_fwd_kernel,
-    _residual_fused_launch,
-    _resolve_residual_cache_blocks,
+    _residual_tiled_bwd_kernel,
+    _residual_tiled_fwd_kernel,
+    _residual_tiled_launch,
     _resolve_residual_max_blocks,
-    _resolve_residual_num_warps,
 )
 from halo.models.families.inkling2 import (
     UPSTREAM_BLOCK_ATTENTION_RESIDUAL_FORWARD,
@@ -135,77 +132,73 @@ def test_apply_installs_the_residual_patch():
     assert Inkling2BlockAttentionResidual.forward is _block_attention_residual_forward
 
 
-def test_split_tile_residual_ptx_barriers_and_no_local_spills():
-    """Verify 2D-packed SPLIT_TILE (4608=4096+512) residual kernels compile cleanly on SM90/100/103 with low
-    cross-warp ``bar.sync`` counts and zero ``.local`` register spills."""
+def test_tiled_residual_ptx_barriers_and_no_spills():
+    """Verify roofline tiled residual kernels compile cleanly on SM90/100/103 with zero CUBIN spills, zero
+    ``.local`` spills, and zero ``bar.sync`` on single-warp ``3q`` kernels."""
     hidden = 4608
     for cc in (90, 100, 103):
         target = GPUTarget("cuda", cc, 32)
         for num_q in (1, 3):
-            single, split, bh, bh1, warps_fwd = _residual_fused_launch(hidden, num_q, True, backward=False)
-            assert not single and split and bh == 4096 and bh1 == 512
-            _, _, _, _, warps_bwd = _residual_fused_launch(hidden, num_q, True, backward=True)
+            use_tiled_f, split_p2, tile_f, bh, bh1, warps_fwd = _residual_tiled_launch(hidden, num_q, backward=False)
+            assert use_tiled_f
+            use_tiled_b, _, tile_b, _, _, warps_bwd = _residual_tiled_launch(hidden, num_q, backward=True)
+            assert use_tiled_b
             buckets = (1, 3, 8) if num_q == 1 else (2, 4, 8)
             for max_blocks in buckets:
-                cache_fwd = _resolve_residual_cache_blocks(
-                    max_blocks, num_q, hidden, True, True, False, torch.bfloat16, backward=False
-                )
-                eff_warps_fwd = _resolve_residual_num_warps(
-                    warps_fwd, num_q, hidden, max_blocks, cache_fwd, backward=False
-                )
-                fwd_src = ASTSource(
-                    fn=_residual_fused_fwd_kernel,
-                    signature={
-                        **{f"b{i}_ptr": "*bf16" for i in range(8)},
-                        "partial_ptr": "*fp32",
-                        "queries_ptr": "*fp32",
-                        "norm_w_ptr": "*fp32",
-                        "rstd_ptr": "*fp32",
-                        "logits_ptr": "*fp32",
-                        "weights_ptr": "*fp32",
-                        "out_rstd_ptr": "*fp32",
-                        "out_ptr": "*bf16",
-                        "num_rows": "i32",
-                        "num_blocks": "i32",
-                        "block_row_stride": "i32",
-                        "hidden": "i32",
-                        "eps": "fp32",
-                        "norm_eps": "fp32",
-                        "scale": "fp32",
-                    },
-                    constexprs={
-                        "FUSE_RMS_NORM": True,
-                        "SINGLE_TILE": False,
-                        "SAVE_STATS": True,
-                        "NUM_Q": num_q,
-                        "Q_PAD": _q_pad(num_q),
-                        "BLOCK_H": bh,
-                        "SPLIT_TILE": True,
-                        "BLOCK_H1": bh1,
-                        "MAX_BLOCKS": max_blocks,
-                        "CACHE_BLOCKS": cache_fwd,
-                    },
-                )
-                compiled_fwd = triton.compile(fwd_src, target=target, options={"num_warps": eff_warps_fwd})
-                ptx_fwd = compiled_fwd.asm["ptx"]
-                bars_fwd = ptx_fwd.count("bar.sync")
-                assert ".local" not in ptx_fwd, (
-                    f"SM{cc} fwd num_q={num_q} max_blocks={max_blocks} cache={cache_fwd} spilled to .local!"
-                )
-                assert bars_fwd <= 35, (
-                    f"SM{cc} fwd num_q={num_q} max_blocks={max_blocks} too many bar.sync: {bars_fwd}"
-                )
+                for partial_ty in ("*fp32", "*bf16"):
+                    fwd_src = ASTSource(
+                        fn=_residual_tiled_fwd_kernel,
+                        signature={
+                            **{f"b{i}_ptr": "*bf16" for i in range(8)},
+                            "partial_ptr": partial_ty,
+                            "queries_ptr": "*fp32",
+                            "norm_w_ptr": "*fp32",
+                            "rstd_ptr": "*fp32",
+                            "logits_ptr": "*fp32",
+                            "weights_ptr": "*fp32",
+                            "out_rstd_ptr": "*fp32",
+                            "out_ptr": "*bf16",
+                            "num_rows": "i32",
+                            "num_blocks": "i32",
+                            "block_row_stride": "i32",
+                            "hidden": "i32",
+                            "eps": "fp32",
+                            "norm_eps": "fp32",
+                            "scale": "fp32",
+                        },
+                        constexprs={
+                            "FUSE_RMS_NORM": True,
+                            "SAVE_STATS": True,
+                            "NUM_Q": num_q,
+                            "TILE_H": tile_f,
+                            "SPLIT_PASS2": split_p2,
+                            "BLOCK_H": bh,
+                            "BLOCK_H1": bh1,
+                            "MAX_BLOCKS": max_blocks,
+                        },
+                    )
+                    compiled_fwd = triton.compile(fwd_src, target=target, options={"num_warps": warps_fwd})
+                    ptx_fwd = compiled_fwd.asm["ptx"]
+                    bars_fwd = ptx_fwd.count("bar.sync")
+                    assert getattr(compiled_fwd, "n_spills", 0) == 0, (
+                        f"SM{cc} fwd num_q={num_q} partial={partial_ty} max_blocks={max_blocks} "
+                        f"spilled CUBIN (n_spills={compiled_fwd.n_spills}, n_regs={compiled_fwd.n_regs})!"
+                    )
+                    assert ".local" not in ptx_fwd, (
+                        f"SM{cc} fwd num_q={num_q} partial={partial_ty} max_blocks={max_blocks} spilled to .local!"
+                    )
+                    if warps_fwd == 1:
+                        assert bars_fwd == 0, f"SM{cc} fwd num_q={num_q} w=1 emitted bar.sync: {bars_fwd}"
+                        assert compiled_fwd.metadata.shared == 0, (
+                            f"SM{cc} fwd num_q={num_q} w=1 used SMEM: {compiled_fwd.metadata.shared}"
+                        )
+                    else:
+                        assert bars_fwd <= 24, (
+                            f"SM{cc} fwd num_q={num_q} max_blocks={max_blocks} too many bar.sync: {bars_fwd}"
+                        )
 
-                cache_bwd = _resolve_residual_cache_blocks(
-                    max_blocks, num_q, hidden, True, True, False, torch.bfloat16, backward=True
-                )
-                eff_warps_bwd = _resolve_residual_num_warps(
-                    warps_bwd, num_q, hidden, max_blocks, cache_bwd, backward=True
-                )
-                bwd_partial_types = ("*fp32", "*bf16") if num_q == 3 else ("*fp32",)
-                for partial_ty in bwd_partial_types:
                     bwd_src = ASTSource(
-                        fn=_residual_fused_bwd_kernel,
+                        fn=_residual_tiled_bwd_kernel,
                         signature={
                             **{f"b{i}_ptr": "*bf16" for i in range(8)},
                             "partial_ptr": partial_ty,
@@ -219,7 +212,7 @@ def test_split_tile_residual_ptx_barriers_and_no_local_spills():
                             "da_ptr": "*fp32",
                             "dnw_ptr": "*fp32",
                             **{f"dx{i}_ptr": "*bf16" for i in range(8)},
-                            "dx_partial_ptr": "*fp32",
+                            "dx_partial_ptr": partial_ty,
                             "skip_dxp_ptr": "*bf16",
                             "num_rows": "i32",
                             "num_blocks": "i32",
@@ -230,31 +223,102 @@ def test_split_tile_residual_ptx_barriers_and_no_local_spills():
                         },
                         constexprs={
                             "FUSE_RMS_NORM": True,
-                            "SINGLE_TILE": False,
                             "HAS_SKIP_DXP": True,
                             "ACCUM_DX_BLOCKS": True,
                             "SAVE_DA": False,
                             "SAVE_DNW": False,
                             "NUM_Q": num_q,
-                            "Q_PAD": _q_pad(num_q),
-                            "BLOCK_H": bh,
-                            "SPLIT_TILE": True,
-                            "BLOCK_H1": bh1,
+                            "TILE_H": tile_b,
                             "MAX_BLOCKS": max_blocks,
-                            "CACHE_BLOCKS": cache_bwd,
                         },
                     )
-                    compiled_bwd = triton.compile(bwd_src, target=target, options={"num_warps": eff_warps_bwd})
+                    compiled_bwd = triton.compile(bwd_src, target=target, options={"num_warps": warps_bwd})
                     ptx_bwd = compiled_bwd.asm["ptx"]
                     bars_bwd = ptx_bwd.count("bar.sync")
+                    assert getattr(compiled_bwd, "n_spills", 0) == 0, (
+                        f"SM{cc} bwd num_q={num_q} partial={partial_ty} max_blocks={max_blocks} "
+                        f"spilled CUBIN (n_spills={compiled_bwd.n_spills}, n_regs={compiled_bwd.n_regs})!"
+                    )
                     assert ".local" not in ptx_bwd, (
-                        f"SM{cc} bwd num_q={num_q} partial={partial_ty} max_blocks={max_blocks} "
-                        f"cache={cache_bwd} spilled to .local!"
+                        f"SM{cc} bwd num_q={num_q} partial={partial_ty} max_blocks={max_blocks} spilled to .local!"
                     )
-                    assert bars_bwd <= 40, (
-                        f"SM{cc} bwd num_q={num_q} partial={partial_ty} max_blocks={max_blocks} "
-                        f"too many bar.sync: {bars_bwd}"
-                    )
+                    if warps_bwd == 1:
+                        assert bars_bwd == 0, f"SM{cc} bwd num_q={num_q} w=1 emitted bar.sync: {bars_bwd}"
+                        assert compiled_bwd.metadata.shared == 0, (
+                            f"SM{cc} bwd num_q={num_q} w=1 used SMEM: {compiled_bwd.metadata.shared}"
+                        )
+            # Also compile unfused (FUSE_RMS_NORM=False) and full-FT (SAVE_DA/SAVE_DNW=True) at MAX_BLOCKS=8.
+            for fuse_rn, save_da, save_dnw in ((False, False, False), (True, True, True)):
+                fwd_extra = ASTSource(
+                    fn=_residual_tiled_fwd_kernel,
+                    signature={
+                        **{f"b{i}_ptr": "*bf16" for i in range(8)},
+                        "partial_ptr": "*fp32",
+                        "queries_ptr": "*fp32",
+                        "norm_w_ptr": "*fp32",
+                        "rstd_ptr": "*fp32",
+                        "logits_ptr": "*fp32",
+                        "weights_ptr": "*fp32",
+                        "out_rstd_ptr": "*fp32",
+                        "out_ptr": "*bf16" if fuse_rn else "*fp32",
+                        "num_rows": "i32",
+                        "num_blocks": "i32",
+                        "block_row_stride": "i32",
+                        "hidden": "i32",
+                        "eps": "fp32",
+                        "norm_eps": "fp32",
+                        "scale": "fp32",
+                    },
+                    constexprs={
+                        "FUSE_RMS_NORM": fuse_rn,
+                        "SAVE_STATS": True,
+                        "NUM_Q": num_q,
+                        "TILE_H": tile_f,
+                        "SPLIT_PASS2": split_p2,
+                        "BLOCK_H": bh,
+                        "BLOCK_H1": bh1,
+                        "MAX_BLOCKS": 8,
+                    },
+                )
+                c_fe = triton.compile(fwd_extra, target=target, options={"num_warps": warps_fwd})
+                assert getattr(c_fe, "n_spills", 0) == 0 and ".local" not in c_fe.asm["ptx"]
+                bwd_extra = ASTSource(
+                    fn=_residual_tiled_bwd_kernel,
+                    signature={
+                        **{f"b{i}_ptr": "*bf16" for i in range(8)},
+                        "partial_ptr": "*fp32",
+                        "queries_ptr": "*fp32",
+                        "norm_w_ptr": "*fp32",
+                        "grad_out_ptr": "*bf16" if fuse_rn else "*fp32",
+                        "rstd_ptr": "*fp32",
+                        "logits_ptr": "*fp32",
+                        "weights_ptr": "*fp32",
+                        "out_rstd_ptr": "*fp32",
+                        "da_ptr": "*fp32",
+                        "dnw_ptr": "*fp32",
+                        **{f"dx{i}_ptr": "*bf16" for i in range(8)},
+                        "dx_partial_ptr": "*fp32",
+                        "skip_dxp_ptr": "*fp32",
+                        "num_rows": "i32",
+                        "num_blocks": "i32",
+                        "block_row_stride": "i32",
+                        "write_mask": "i32",
+                        "hidden": "i32",
+                        "scale": "fp32",
+                    },
+                    constexprs={
+                        "FUSE_RMS_NORM": fuse_rn,
+                        "HAS_SKIP_DXP": False,
+                        "ACCUM_DX_BLOCKS": False,
+                        "SAVE_DA": save_da,
+                        "SAVE_DNW": save_dnw,
+                        "NUM_Q": num_q,
+                        "TILE_H": tile_b,
+                        "MAX_BLOCKS": 8,
+                    },
+                )
+                c_be = triton.compile(bwd_extra, target=target, options={"num_warps": warps_bwd})
+                assert getattr(c_be, "n_spills", 0) == 0 and ".local" not in c_be.asm["ptx"]
 
         # Static K=4 2-row unrolled conv fwd + bwd compile cleanly with zero .local spills on SM90/100/103.
         conv_fwd_src = ASTSource(
@@ -518,31 +582,24 @@ def test_split_tile_residual_ptx_barriers_and_no_local_spills():
 
 
 def test_resolve_residual_max_blocks_bucketing():
-    """Hot fused-RMSNorm SPLIT_TILE paths bucket ``num_blocks`` into ``{1,3,8}`` (1q) / ``{2,4,8}`` (3q); all
-    other paths stay on ``8``, and ``CACHE_BLOCKS`` / multi-head norm selectors obey dtype & hidden guards."""
+    """Hot fused-RMSNorm tiled paths bucket ``num_blocks`` into ``{1,3,8}`` (1q) / ``{2,4,8}`` (3q); all
+    other paths stay on ``8``, and roofline launch selectors obey alignment & hidden guards."""
     assert [_resolve_residual_max_blocks(k, 1, True, True, False) for k in range(9)] == [1, 1, 3, 3, 8, 8, 8, 8, 8]
     assert [_resolve_residual_max_blocks(k, 3, True, True, False) for k in range(9)] == [2, 2, 2, 4, 4, 8, 8, 8, 8]
     assert _resolve_residual_max_blocks(1, 1, True, True, True) == 8
     assert _resolve_residual_max_blocks(1, 1, False, True, False) == 8
     assert _resolve_residual_max_blocks(1, 1, True, False, False) == 8
     assert _resolve_residual_max_blocks(1, 2, True, True, False) == 8
-    # CACHE_BLOCKS & warp count rules
-    assert _resolve_residual_cache_blocks(1, 1, 4608, True, True, False, torch.float32, backward=False)
-    assert not _resolve_residual_cache_blocks(3, 1, 4608, True, True, False, torch.bfloat16, backward=False)
-    assert not _resolve_residual_cache_blocks(1, 1, 4608, True, True, False, torch.bfloat16, backward=True)
-    assert not _resolve_residual_cache_blocks(8, 1, 4608, True, True, False, torch.bfloat16, backward=True)
-    assert not _resolve_residual_cache_blocks(2, 3, 4608, True, True, False, torch.bfloat16, backward=False)
-    assert not _resolve_residual_cache_blocks(8, 3, 4608, True, True, False, torch.bfloat16, backward=False)
-    assert _resolve_residual_cache_blocks(2, 3, 4608, True, True, False, torch.bfloat16, backward=True)
-    assert _resolve_residual_cache_blocks(8, 3, 4608, True, True, False, torch.bfloat16, backward=True)
-    assert not _resolve_residual_cache_blocks(8, 3, 6144, True, True, False, torch.bfloat16, backward=True)
-    assert not _resolve_residual_cache_blocks(2, 3, 4608, True, True, False, torch.float32, backward=True)
-    assert _resolve_residual_num_warps(4, 3, 4608, 4, False, backward=False) == 4
-    assert _resolve_residual_num_warps(4, 3, 4608, 8, False, backward=False) == 4
-    assert _resolve_residual_num_warps(8, 3, 4608, 8, True, backward=True) == 8
-    assert _resolve_residual_num_warps(4, 1, 4608, 1, True, backward=False) == 4
-    assert _resolve_residual_num_warps(4, 1, 4608, 8, False, backward=True) == 4
-    assert _resolve_residual_num_warps(4, 1, 2304, 8, False, backward=True) == 4
+    # Roofline tiled launch selection rules
+    assert _residual_tiled_launch(4608, 1, backward=False) == (True, True, 512, 4096, 512, 4)
+    assert _residual_tiled_launch(2304, 1, backward=False) == (True, True, 256, 2048, 256, 4)
+    assert _residual_tiled_launch(4096, 1, backward=False) == (False, False, 1, 1, 1, 1)
+    assert _residual_tiled_launch(4608, 3, backward=False) == (True, False, 256, 1, 1, 1)
+    assert _residual_tiled_launch(4608, 1, backward=True) == (True, False, 512, 1, 1, 2)
+    assert _residual_tiled_launch(2304, 1, backward=True) == (True, False, 256, 1, 1, 1)
+    assert _residual_tiled_launch(4608, 3, backward=True) == (True, False, 256, 1, 1, 1)
+    assert _residual_tiled_launch(64, 1, backward=False) == (False, False, 1, 1, 1, 1)
+    assert _residual_tiled_launch(4608, 2, backward=False) == (False, False, 1, 1, 1, 1)
     # Multi-head norm selector
     assert _resolve_l2_clip_multihead_block_h(16, 48, 2) == 8
     assert _resolve_l2_clip_multihead_block_h(16, 24, 2) == 8

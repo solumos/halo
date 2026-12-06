@@ -1503,6 +1503,7 @@ def _inkling2_attn_bwd_dkv_kernel(
     kv_h = pid_bkv % kv_heads
     b = pid_bkv // kv_heads
     g_start = sg * group_chunk
+    g_end = g_start + group_chunk
 
     k0 = pid_n * BLOCK_N
     offs_n = k0 + tl.arange(0, BLOCK_N)
@@ -1580,40 +1581,37 @@ def _inkling2_attn_bwd_dkv_kernel(
             block_shape=[BLOCK_M, HEAD_DIM_PADDED],
         )
 
-    # Flatten (g, q_tile) into top-level 1D loops so the TMA/MMA pipeline spans all GQA heads in the chunk without
-    # per-head drain bubbles and without nesting warp_specialize inside an outer loop (TritonGPUHoistTMEMAlloc).
-    h_base = kv_h * group_size + g_start
-    q_b_ptr = q_ptr + b * stride_qb
-    do_b_ptr = do_ptr + b * stride_dob
-    bias_b_col_base = bias_ptr + b * stride_bb - offs_n_i64
-    lse_b_base = b * stride_lb
-    delta_b_base = b * stride_db_s
+    for g in range(g_start, g_end):
+        h = kv_h * group_size + g
+        q_base = q_ptr + b * stride_qb + h * stride_qh
+        do_base = do_ptr + b * stride_dob + h * stride_doh
+        bias_col_base = bias_ptr + b * stride_bb + h * stride_bh - offs_n_i64
+        lse_base = b * stride_lb + h * seq_len
+        delta_base = b * stride_db_s + h * seq_len
+        if USE_TMA:
+            row_base = (h * seq_len).to(tl.int32)
 
-    if PEEL_SLIDING:
-        n_int = (q_int_hi - q_int_lo) // BLOCK_M
-        if n_int > 0:
-            for flat_i in tl.range(0, group_chunk * n_int, 1, warp_specialize=WARP_SPECIALIZE):
-                g_rel = flat_i // n_int
-                q_i = q_int_lo + (flat_i - g_rel * n_int) * BLOCK_M
-                h = h_base + g_rel
+        # Near Q blocks: on sliding layers without padding and EVEN_L, peel the unmasked interior into a branch-free
+        # tl.range loop and visit both left/right boundaries in one masked while loop (skipping interior).
+        if PEEL_SLIDING:
+            for q_i in tl.range(q_int_lo, q_int_hi, BLOCK_M, warp_specialize=WARP_SPECIALIZE):
                 offs_m = q_i + tl.arange(0, BLOCK_M)
                 if USE_TMA:
-                    row_y = (h * seq_len + q_i).to(tl.int32)
-                    q = q_desc.load([row_y, 0])
-                    do = do_desc.load([row_y, 0])
+                    q = q_desc.load([row_base + q_i, 0])
+                    do = do_desc.load([row_base + q_i, 0])
                 else:
                     q_off = offs_m[:, None].to(tl.int64) * stride_ql + offs_d[None, :]
                     do_off = offs_m[:, None].to(tl.int64) * stride_dol + offs_d[None, :]
                     if EVEN_D:
-                        q = tl.load(q_b_ptr + h * stride_qh + q_off)
-                        do = tl.load(do_b_ptr + h * stride_doh + do_off)
+                        q = tl.load(q_base + q_off)
+                        do = tl.load(do_base + do_off)
                     else:
-                        q = tl.load(q_b_ptr + h * stride_qh + q_off, mask=d_in[None, :], other=0.0)
-                        do = tl.load(do_b_ptr + h * stride_doh + do_off, mask=d_in[None, :], other=0.0)
-                lse_log2 = tl.load(lse_ptr + lse_b_base + h * seq_len + offs_m)
+                        q = tl.load(q_base + q_off, mask=d_in[None, :], other=0.0)
+                        do = tl.load(do_base + do_off, mask=d_in[None, :], other=0.0)
+                lse_log2 = tl.load(lse_ptr + lse_base + offs_m)
                 if COMPUTE_DK:
-                    delta = tl.load(delta_ptr + delta_b_base + h * seq_len + offs_m)
-                bias = tl.load(bias_b_col_base + h * stride_bh + offs_m[:, None].to(tl.int64) * stride_bq_p1)
+                    delta = tl.load(delta_ptr + delta_base + offs_m)
+                bias = tl.load(bias_col_base + offs_m[:, None].to(tl.int64) * stride_bq_p1)
 
                 qk = tl.dot(q, tl.trans(k), input_precision=INPUT_PRECISION)
                 if COMPUTE_DK:
@@ -1628,43 +1626,29 @@ def _inkling2_attn_bwd_dkv_kernel(
                 if COMPUTE_DK:
                     dk = tl.dot(tl.trans(ds_cast), q, acc=dk, input_precision=INPUT_PRECISION)
 
-        q_near_hi = (
-            q_start + tl.where(near_q_end > q_start, (near_q_end - q_start + BLOCK_M - 1) // BLOCK_M, 0) * BLOCK_M
-        )
-        has_int = q_int_hi > q_int_lo
-        n_left = tl.where(has_int, (q_int_lo - q_start) // BLOCK_M, (q_near_hi - q_start) // BLOCK_M)
-        n_right = tl.where(has_int, (q_near_hi - q_int_hi) // BLOCK_M, 0)
-        n_edge = n_left + n_right
-        if n_edge > 0:
-            for flat_e in range(0, group_chunk * n_edge):
-                g_rel = flat_e // n_edge
-                e_loc = flat_e - g_rel * n_edge
-                q0 = tl.where(e_loc < n_left, q_start + e_loc * BLOCK_M, q_int_hi + (e_loc - n_left) * BLOCK_M)
-                h = h_base + g_rel
+            q0 = q_start
+            if q0 == q_int_lo:
+                q0 = q_int_hi
+            while q0 < near_q_end:
                 offs_m = q0 + tl.arange(0, BLOCK_M)
                 if USE_TMA:
-                    row_y = (h * seq_len + q0).to(tl.int32)
-                    q = q_desc.load([row_y, 0])
-                    do = do_desc.load([row_y, 0])
+                    q = q_desc.load([row_base + q0, 0])
+                    do = do_desc.load([row_base + q0, 0])
                 else:
                     q_off = offs_m[:, None].to(tl.int64) * stride_ql + offs_d[None, :]
                     do_off = offs_m[:, None].to(tl.int64) * stride_dol + offs_d[None, :]
                     if EVEN_D:
-                        q = tl.load(q_b_ptr + h * stride_qh + q_off)
-                        do = tl.load(do_b_ptr + h * stride_doh + do_off)
+                        q = tl.load(q_base + q_off)
+                        do = tl.load(do_base + do_off)
                     else:
-                        q = tl.load(q_b_ptr + h * stride_qh + q_off, mask=d_in[None, :], other=0.0)
-                        do = tl.load(do_b_ptr + h * stride_doh + do_off, mask=d_in[None, :], other=0.0)
-                lse_log2 = tl.load(lse_ptr + lse_b_base + h * seq_len + offs_m)
+                        q = tl.load(q_base + q_off, mask=d_in[None, :], other=0.0)
+                        do = tl.load(do_base + do_off, mask=d_in[None, :], other=0.0)
+                lse_log2 = tl.load(lse_ptr + lse_base + offs_m)
                 first_q = tl.load(first_base + offs_m)
                 if COMPUTE_DK:
-                    delta = tl.load(delta_ptr + delta_b_base + h * seq_len + offs_m)
+                    delta = tl.load(delta_ptr + delta_base + offs_m)
                 valid_pair = (offs_m[:, None] >= offs_n[None, :]) & (offs_n[None, :] >= first_q[:, None])
-                bias = tl.load(
-                    bias_b_col_base + h * stride_bh + offs_m[:, None].to(tl.int64) * stride_bq_p1,
-                    mask=valid_pair,
-                    other=0.0,
-                )
+                bias = tl.load(bias_col_base + offs_m[:, None].to(tl.int64) * stride_bq_p1, mask=valid_pair, other=0.0)
                 qk = tl.dot(q, tl.trans(k), input_precision=INPUT_PRECISION)
                 if COMPUTE_DK:
                     dp = tl.dot(do, tl.trans(v), input_precision=INPUT_PRECISION)
@@ -1678,90 +1662,44 @@ def _inkling2_attn_bwd_dkv_kernel(
                     dv = tl.dot(tl.trans(p_cast), do, acc=dv, input_precision=INPUT_PRECISION)
                 if COMPUTE_DK:
                     dk = tl.dot(tl.trans(ds_cast), q, acc=dk, input_precision=INPUT_PRECISION)
-    else:
-        n_near = tl.where(near_q_end > q_start, (near_q_end - q_start + BLOCK_M - 1) // BLOCK_M, 0)
-        far_q_start = q_start + n_near * BLOCK_M
-
-        # Far Q blocks (unmasked fast interior): q - k >= extent and strictly causal, so no position bias is read.
-        if HAS_FAR and not HAS_PAD_MASK:
-            n_far_full = tl.maximum(q_end - far_q_start, 0) // BLOCK_M
-            if fast_far_block and (n_far_full > 0):
-                for flat_i in tl.range(0, group_chunk * n_far_full, 1, warp_specialize=WARP_SPECIALIZE):
-                    g_rel = flat_i // n_far_full
-                    q_i = far_q_start + (flat_i - g_rel * n_far_full) * BLOCK_M
-                    h = h_base + g_rel
-                    offs_m = q_i + tl.arange(0, BLOCK_M)
-                    if USE_TMA:
-                        row_y = (h * seq_len + q_i).to(tl.int32)
-                        q = q_desc.load([row_y, 0])
-                        do = do_desc.load([row_y, 0])
-                    else:
-                        q_off = offs_m[:, None].to(tl.int64) * stride_ql + offs_d[None, :]
-                        do_off = offs_m[:, None].to(tl.int64) * stride_dol + offs_d[None, :]
-                        if EVEN_D:
-                            q = tl.load(q_b_ptr + h * stride_qh + q_off)
-                            do = tl.load(do_b_ptr + h * stride_doh + do_off)
-                        else:
-                            q = tl.load(q_b_ptr + h * stride_qh + q_off, mask=d_in[None, :], other=0.0)
-                            do = tl.load(do_b_ptr + h * stride_doh + do_off, mask=d_in[None, :], other=0.0)
-
-                    lse_log2 = tl.load(lse_ptr + lse_b_base + h * seq_len + offs_m)
-                    if COMPUTE_DK:
-                        delta = tl.load(delta_ptr + delta_b_base + h * seq_len + offs_m)
-
-                    qk = tl.dot(q, tl.trans(k), input_precision=INPUT_PRECISION)
-                    if COMPUTE_DK:
-                        dp = tl.dot(do, tl.trans(v), input_precision=INPUT_PRECISION)
-                    p = tl.math.exp2(qk * scale_log2 - lse_log2[:, None])
-                    if COMPUTE_DV:
-                        p_cast = p.to(do.dtype)
-                    if COMPUTE_DK:
-                        ds_cast = (p * (dp - delta[:, None])).to(q.dtype)
-                    if COMPUTE_DV:
-                        dv = tl.dot(tl.trans(p_cast), do, acc=dv, input_precision=INPUT_PRECISION)
-                    if COMPUTE_DK:
-                        dk = tl.dot(tl.trans(ds_cast), q, acc=dk, input_precision=INPUT_PRECISION)
-
-        if n_near > 0:
-            for flat_i in range(0, group_chunk * n_near):
-                g_rel = flat_i // n_near
-                q0 = q_start + (flat_i - g_rel * n_near) * BLOCK_M
-                h = h_base + g_rel
+                q0 += BLOCK_M
+                if q0 == q_int_lo:
+                    q0 = q_int_hi
+        else:
+            q0 = q_start
+            while q0 < near_q_end:
                 offs_m = q0 + tl.arange(0, BLOCK_M)
                 if USE_TMA:
-                    row_y = (h * seq_len + q0).to(tl.int32)
-                    q = q_desc.load([row_y, 0])
-                    do = do_desc.load([row_y, 0])
+                    q = q_desc.load([row_base + q0, 0])
+                    do = do_desc.load([row_base + q0, 0])
                 else:
                     q_off = offs_m[:, None].to(tl.int64) * stride_ql + offs_d[None, :]
                     do_off = offs_m[:, None].to(tl.int64) * stride_dol + offs_d[None, :]
                     if EVEN_L and EVEN_D:
-                        q = tl.load(q_b_ptr + h * stride_qh + q_off)
-                        do = tl.load(do_b_ptr + h * stride_doh + do_off)
+                        q = tl.load(q_base + q_off)
+                        do = tl.load(do_base + do_off)
                     elif EVEN_L:
-                        q = tl.load(q_b_ptr + h * stride_qh + q_off, mask=d_in[None, :], other=0.0)
-                        do = tl.load(do_b_ptr + h * stride_doh + do_off, mask=d_in[None, :], other=0.0)
+                        q = tl.load(q_base + q_off, mask=d_in[None, :], other=0.0)
+                        do = tl.load(do_base + do_off, mask=d_in[None, :], other=0.0)
                     else:
                         q_in = offs_m < seq_len
                         if EVEN_D:
-                            q = tl.load(q_b_ptr + h * stride_qh + q_off, mask=q_in[:, None], other=0.0)
-                            do = tl.load(do_b_ptr + h * stride_doh + do_off, mask=q_in[:, None], other=0.0)
+                            q = tl.load(q_base + q_off, mask=q_in[:, None], other=0.0)
+                            do = tl.load(do_base + do_off, mask=q_in[:, None], other=0.0)
                         else:
-                            q = tl.load(q_b_ptr + h * stride_qh + q_off, mask=q_in[:, None] & d_in[None, :], other=0.0)
-                            do = tl.load(
-                                do_b_ptr + h * stride_doh + do_off, mask=q_in[:, None] & d_in[None, :], other=0.0
-                            )
+                            q = tl.load(q_base + q_off, mask=q_in[:, None] & d_in[None, :], other=0.0)
+                            do = tl.load(do_base + do_off, mask=q_in[:, None] & d_in[None, :], other=0.0)
 
                 if EVEN_L:
-                    lse_log2 = tl.load(lse_ptr + lse_b_base + h * seq_len + offs_m)
+                    lse_log2 = tl.load(lse_ptr + lse_base + offs_m)
                     first_q = tl.load(first_base + offs_m)
                     if COMPUTE_DK:
-                        delta = tl.load(delta_ptr + delta_b_base + h * seq_len + offs_m)
+                        delta = tl.load(delta_ptr + delta_base + offs_m)
                 else:
-                    lse_log2 = tl.load(lse_ptr + lse_b_base + h * seq_len + offs_m, mask=q_in, other=0.0)
+                    lse_log2 = tl.load(lse_ptr + lse_base + offs_m, mask=q_in, other=0.0)
                     first_q = tl.load(first_base + offs_m, mask=q_in, other=seq_len)
                     if COMPUTE_DK:
-                        delta = tl.load(delta_ptr + delta_b_base + h * seq_len + offs_m, mask=q_in, other=0.0)
+                        delta = tl.load(delta_ptr + delta_base + offs_m, mask=q_in, other=0.0)
 
                 if HAS_FAR:
                     dist = offs_m[:, None] - offs_n[None, :]
@@ -1777,7 +1715,7 @@ def _inkling2_attn_bwd_dkv_kernel(
 
                 # Issue bias load in input dtype BEFORE qk WGMMA to hide HBM latency behind q/do arrival and qk math.
                 bias_mask = (valid_pair & (dist < extent)) if HAS_FAR else valid_pair
-                bias_ptrs = bias_b_col_base + h * stride_bh + offs_m[:, None].to(tl.int64) * stride_bq_p1
+                bias_ptrs = bias_col_base + offs_m[:, None].to(tl.int64) * stride_bq_p1
                 bias = tl.load(bias_ptrs, mask=bias_mask, other=0.0)
 
                 qk = tl.dot(q, tl.trans(k), input_precision=INPUT_PRECISION)
@@ -1793,133 +1731,147 @@ def _inkling2_attn_bwd_dkv_kernel(
                     dv = tl.dot(tl.trans(p_cast), do, acc=dv, input_precision=INPUT_PRECISION)
                 if COMPUTE_DK:
                     dk = tl.dot(tl.trans(ds_cast), q, acc=dk, input_precision=INPUT_PRECISION)
+                q0 += BLOCK_M
 
+        # Far Q blocks: q - k >= extent and strictly causal, so no position bias is read.
         if HAS_FAR:
             if (not HAS_PAD_MASK) and fast_far_block:
-                q_tail = far_q_start + n_far_full * BLOCK_M
-                if q_tail < q_end:
-                    for g_rel in range(0, group_chunk):
-                        h = h_base + g_rel
-                        offs_m = q_tail + tl.arange(0, BLOCK_M)
-                        if USE_TMA:
-                            row_y = (h * seq_len + q_tail).to(tl.int32)
-                            q = q_desc.load([row_y, 0])
-                            do = do_desc.load([row_y, 0])
+                # Every q < q_end satisfies first[q] <= first[q_end - 1] <= k0 <= offs_n, and every q >= q_end
+                # satisfies first[q] >= min(k0 + BLOCK_N, seq_len) > offs_n: peel full tiles so the inner loop has no
+                # branch or tl.where mask, then handle the single partial tail block after the loop.
+                q_full_end = q_end - BLOCK_M
+                for q_i in tl.range(q0, q_full_end + 1, BLOCK_M, warp_specialize=WARP_SPECIALIZE):
+                    offs_m = q_i + tl.arange(0, BLOCK_M)
+                    if USE_TMA:
+                        q = q_desc.load([row_base + q_i, 0])
+                        do = do_desc.load([row_base + q_i, 0])
+                    else:
+                        q_off = offs_m[:, None].to(tl.int64) * stride_ql + offs_d[None, :]
+                        do_off = offs_m[:, None].to(tl.int64) * stride_dol + offs_d[None, :]
+                        if EVEN_D:
+                            q = tl.load(q_base + q_off)
+                            do = tl.load(do_base + do_off)
                         else:
-                            q_off = offs_m[:, None].to(tl.int64) * stride_ql + offs_d[None, :]
-                            do_off = offs_m[:, None].to(tl.int64) * stride_dol + offs_d[None, :]
-                            if EVEN_L and EVEN_D:
-                                q = tl.load(q_b_ptr + h * stride_qh + q_off)
-                                do = tl.load(do_b_ptr + h * stride_doh + do_off)
-                            elif EVEN_L:
-                                q = tl.load(q_b_ptr + h * stride_qh + q_off, mask=d_in[None, :], other=0.0)
-                                do = tl.load(do_b_ptr + h * stride_doh + do_off, mask=d_in[None, :], other=0.0)
+                            q = tl.load(q_base + q_off, mask=d_in[None, :], other=0.0)
+                            do = tl.load(do_base + do_off, mask=d_in[None, :], other=0.0)
+
+                    lse_log2 = tl.load(lse_ptr + lse_base + offs_m)
+                    if COMPUTE_DK:
+                        delta = tl.load(delta_ptr + delta_base + offs_m)
+
+                    qk = tl.dot(q, tl.trans(k), input_precision=INPUT_PRECISION)
+                    if COMPUTE_DK:
+                        dp = tl.dot(do, tl.trans(v), input_precision=INPUT_PRECISION)
+                    p = tl.math.exp2(qk * scale_log2 - lse_log2[:, None])
+                    if COMPUTE_DV:
+                        p_cast = p.to(do.dtype)
+                    if COMPUTE_DK:
+                        ds_cast = (p * (dp - delta[:, None])).to(q.dtype)
+                    if COMPUTE_DV:
+                        dv = tl.dot(tl.trans(p_cast), do, acc=dv, input_precision=INPUT_PRECISION)
+                    if COMPUTE_DK:
+                        dk = tl.dot(tl.trans(ds_cast), q, acc=dk, input_precision=INPUT_PRECISION)
+                if q0 <= q_full_end:
+                    q0 = q0 + ((q_full_end - q0) // BLOCK_M + 1) * BLOCK_M
+                if q0 < q_end:
+                    offs_m = q0 + tl.arange(0, BLOCK_M)
+                    if USE_TMA:
+                        q = q_desc.load([row_base + q0, 0])
+                        do = do_desc.load([row_base + q0, 0])
+                    else:
+                        q_off = offs_m[:, None].to(tl.int64) * stride_ql + offs_d[None, :]
+                        do_off = offs_m[:, None].to(tl.int64) * stride_dol + offs_d[None, :]
+                        if EVEN_L and EVEN_D:
+                            q = tl.load(q_base + q_off)
+                            do = tl.load(do_base + do_off)
+                        elif EVEN_L:
+                            q = tl.load(q_base + q_off, mask=d_in[None, :], other=0.0)
+                            do = tl.load(do_base + do_off, mask=d_in[None, :], other=0.0)
+                        else:
+                            q_in = offs_m < seq_len
+                            if EVEN_D:
+                                q = tl.load(q_base + q_off, mask=q_in[:, None], other=0.0)
+                                do = tl.load(do_base + do_off, mask=q_in[:, None], other=0.0)
                             else:
-                                q_in = offs_m < seq_len
-                                if EVEN_D:
-                                    q = tl.load(q_b_ptr + h * stride_qh + q_off, mask=q_in[:, None], other=0.0)
-                                    do = tl.load(do_b_ptr + h * stride_doh + do_off, mask=q_in[:, None], other=0.0)
-                                else:
-                                    q = tl.load(
-                                        q_b_ptr + h * stride_qh + q_off,
-                                        mask=q_in[:, None] & d_in[None, :],
-                                        other=0.0,
-                                    )
-                                    do = tl.load(
-                                        do_b_ptr + h * stride_doh + do_off,
-                                        mask=q_in[:, None] & d_in[None, :],
-                                        other=0.0,
-                                    )
+                                q = tl.load(q_base + q_off, mask=q_in[:, None] & d_in[None, :], other=0.0)
+                                do = tl.load(do_base + do_off, mask=q_in[:, None] & d_in[None, :], other=0.0)
 
-                        if EVEN_L:
-                            lse_log2 = tl.load(lse_ptr + lse_b_base + h * seq_len + offs_m)
-                            if COMPUTE_DK:
-                                delta = tl.load(delta_ptr + delta_b_base + h * seq_len + offs_m)
-                        else:
-                            lse_log2 = tl.load(lse_ptr + lse_b_base + h * seq_len + offs_m, mask=q_in, other=0.0)
-                            if COMPUTE_DK:
-                                delta = tl.load(delta_ptr + delta_b_base + h * seq_len + offs_m, mask=q_in, other=0.0)
+                    if EVEN_L:
+                        lse_log2 = tl.load(lse_ptr + lse_base + offs_m)
+                        if COMPUTE_DK:
+                            delta = tl.load(delta_ptr + delta_base + offs_m)
+                    else:
+                        lse_log2 = tl.load(lse_ptr + lse_base + offs_m, mask=q_in, other=0.0)
+                        if COMPUTE_DK:
+                            delta = tl.load(delta_ptr + delta_base + offs_m, mask=q_in, other=0.0)
 
-                        qk = tl.dot(q, tl.trans(k), input_precision=INPUT_PRECISION)
-                        if COMPUTE_DK:
-                            dp = tl.dot(do, tl.trans(v), input_precision=INPUT_PRECISION)
-                        p = tl.math.exp2(
-                            tl.where(offs_m[:, None] < q_end, qk * scale_log2 - lse_log2[:, None], float("-inf"))
-                        )
-                        if COMPUTE_DV:
-                            p_cast = p.to(do.dtype)
-                        if COMPUTE_DK:
-                            ds_cast = (p * (dp - delta[:, None])).to(q.dtype)
-                        if COMPUTE_DV:
-                            dv = tl.dot(tl.trans(p_cast), do, acc=dv, input_precision=INPUT_PRECISION)
-                        if COMPUTE_DK:
-                            dk = tl.dot(tl.trans(ds_cast), q, acc=dk, input_precision=INPUT_PRECISION)
+                    qk = tl.dot(q, tl.trans(k), input_precision=INPUT_PRECISION)
+                    if COMPUTE_DK:
+                        dp = tl.dot(do, tl.trans(v), input_precision=INPUT_PRECISION)
+                    p = tl.math.exp2(
+                        tl.where(offs_m[:, None] < q_end, qk * scale_log2 - lse_log2[:, None], float("-inf"))
+                    )
+                    if COMPUTE_DV:
+                        p_cast = p.to(do.dtype)
+                    if COMPUTE_DK:
+                        ds_cast = (p * (dp - delta[:, None])).to(q.dtype)
+                    if COMPUTE_DV:
+                        dv = tl.dot(tl.trans(p_cast), do, acc=dv, input_precision=INPUT_PRECISION)
+                    if COMPUTE_DK:
+                        dk = tl.dot(tl.trans(ds_cast), q, acc=dk, input_precision=INPUT_PRECISION)
             else:
-                n_far_all = tl.where(q_end > far_q_start, (q_end - far_q_start + BLOCK_M - 1) // BLOCK_M, 0)
-                if n_far_all > 0:
-                    for flat_i in range(0, group_chunk * n_far_all):
-                        g_rel = flat_i // n_far_all
-                        q0 = far_q_start + (flat_i - g_rel * n_far_all) * BLOCK_M
-                        h = h_base + g_rel
-                        offs_m = q0 + tl.arange(0, BLOCK_M)
-                        if USE_TMA:
-                            row_y = (h * seq_len + q0).to(tl.int32)
-                            q = q_desc.load([row_y, 0])
-                            do = do_desc.load([row_y, 0])
+                while q0 < q_end:
+                    offs_m = q0 + tl.arange(0, BLOCK_M)
+                    if USE_TMA:
+                        q = q_desc.load([row_base + q0, 0])
+                        do = do_desc.load([row_base + q0, 0])
+                    else:
+                        q_off = offs_m[:, None].to(tl.int64) * stride_ql + offs_d[None, :]
+                        do_off = offs_m[:, None].to(tl.int64) * stride_dol + offs_d[None, :]
+                        if EVEN_L and EVEN_D:
+                            q = tl.load(q_base + q_off)
+                            do = tl.load(do_base + do_off)
+                        elif EVEN_L:
+                            q = tl.load(q_base + q_off, mask=d_in[None, :], other=0.0)
+                            do = tl.load(do_base + do_off, mask=d_in[None, :], other=0.0)
                         else:
-                            q_off = offs_m[:, None].to(tl.int64) * stride_ql + offs_d[None, :]
-                            do_off = offs_m[:, None].to(tl.int64) * stride_dol + offs_d[None, :]
-                            if EVEN_L and EVEN_D:
-                                q = tl.load(q_b_ptr + h * stride_qh + q_off)
-                                do = tl.load(do_b_ptr + h * stride_doh + do_off)
-                            elif EVEN_L:
-                                q = tl.load(q_b_ptr + h * stride_qh + q_off, mask=d_in[None, :], other=0.0)
-                                do = tl.load(do_b_ptr + h * stride_doh + do_off, mask=d_in[None, :], other=0.0)
+                            q_in = offs_m < seq_len
+                            if EVEN_D:
+                                q = tl.load(q_base + q_off, mask=q_in[:, None], other=0.0)
+                                do = tl.load(do_base + do_off, mask=q_in[:, None], other=0.0)
                             else:
-                                q_in = offs_m < seq_len
-                                if EVEN_D:
-                                    q = tl.load(q_b_ptr + h * stride_qh + q_off, mask=q_in[:, None], other=0.0)
-                                    do = tl.load(do_b_ptr + h * stride_doh + do_off, mask=q_in[:, None], other=0.0)
-                                else:
-                                    q = tl.load(
-                                        q_b_ptr + h * stride_qh + q_off,
-                                        mask=q_in[:, None] & d_in[None, :],
-                                        other=0.0,
-                                    )
-                                    do = tl.load(
-                                        do_b_ptr + h * stride_doh + do_off,
-                                        mask=q_in[:, None] & d_in[None, :],
-                                        other=0.0,
-                                    )
+                                q = tl.load(q_base + q_off, mask=q_in[:, None] & d_in[None, :], other=0.0)
+                                do = tl.load(do_base + do_off, mask=q_in[:, None] & d_in[None, :], other=0.0)
 
-                        if EVEN_L:
-                            lse_log2 = tl.load(lse_ptr + lse_b_base + h * seq_len + offs_m)
-                            first_q = tl.load(first_base + offs_m)
-                            if COMPUTE_DK:
-                                delta = tl.load(delta_ptr + delta_b_base + h * seq_len + offs_m)
-                            if HAS_PAD_MASK:
-                                valid_pair = k_active[None, :] & (offs_n[None, :] >= first_q[:, None])
-                            else:
-                                valid_pair = offs_n[None, :] >= first_q[:, None]
+                    if EVEN_L:
+                        lse_log2 = tl.load(lse_ptr + lse_base + offs_m)
+                        first_q = tl.load(first_base + offs_m)
+                        if COMPUTE_DK:
+                            delta = tl.load(delta_ptr + delta_base + offs_m)
+                        if HAS_PAD_MASK:
+                            valid_pair = k_active[None, :] & (offs_n[None, :] >= first_q[:, None])
                         else:
-                            lse_log2 = tl.load(lse_ptr + lse_b_base + h * seq_len + offs_m, mask=q_in, other=0.0)
-                            first_q = tl.load(first_base + offs_m, mask=q_in, other=seq_len)
-                            if COMPUTE_DK:
-                                delta = tl.load(delta_ptr + delta_b_base + h * seq_len + offs_m, mask=q_in, other=0.0)
-                            valid_pair = q_in[:, None] & k_active[None, :] & (offs_n[None, :] >= first_q[:, None])
+                            valid_pair = offs_n[None, :] >= first_q[:, None]
+                    else:
+                        lse_log2 = tl.load(lse_ptr + lse_base + offs_m, mask=q_in, other=0.0)
+                        first_q = tl.load(first_base + offs_m, mask=q_in, other=seq_len)
+                        if COMPUTE_DK:
+                            delta = tl.load(delta_ptr + delta_base + offs_m, mask=q_in, other=0.0)
+                        valid_pair = q_in[:, None] & k_active[None, :] & (offs_n[None, :] >= first_q[:, None])
 
-                        qk = tl.dot(q, tl.trans(k), input_precision=INPUT_PRECISION)
-                        if COMPUTE_DK:
-                            dp = tl.dot(do, tl.trans(v), input_precision=INPUT_PRECISION)
-                        p = tl.math.exp2(tl.where(valid_pair, qk * scale_log2 - lse_log2[:, None], float("-inf")))
-                        if COMPUTE_DV:
-                            p_cast = p.to(do.dtype)
-                        if COMPUTE_DK:
-                            ds_cast = (p * (dp - delta[:, None])).to(q.dtype)
-                        if COMPUTE_DV:
-                            dv = tl.dot(tl.trans(p_cast), do, acc=dv, input_precision=INPUT_PRECISION)
-                        if COMPUTE_DK:
-                            dk = tl.dot(tl.trans(ds_cast), q, acc=dk, input_precision=INPUT_PRECISION)
+                    qk = tl.dot(q, tl.trans(k), input_precision=INPUT_PRECISION)
+                    if COMPUTE_DK:
+                        dp = tl.dot(do, tl.trans(v), input_precision=INPUT_PRECISION)
+                    p = tl.math.exp2(tl.where(valid_pair, qk * scale_log2 - lse_log2[:, None], float("-inf")))
+                    if COMPUTE_DV:
+                        p_cast = p.to(do.dtype)
+                    if COMPUTE_DK:
+                        ds_cast = (p * (dp - delta[:, None])).to(q.dtype)
+                    if COMPUTE_DV:
+                        dv = tl.dot(tl.trans(p_cast), do, acc=dv, input_precision=INPUT_PRECISION)
+                    if COMPUTE_DK:
+                        dk = tl.dot(tl.trans(ds_cast), q, acc=dk, input_precision=INPUT_PRECISION)
+                    q0 += BLOCK_M
 
     if COMPUTE_DK:
         dk = dk * scaling
@@ -2706,8 +2658,7 @@ def _launch_bwd_dkv_chunk(
         & 15
     ) | (all_int_or >> 31)
     # Triton 3.6's TritonGPUReorderInstructions fails on bwd_dkv with warp_specialize=True on SM100/103 (two 64x128
-    # TMEM accumulators across top-level loops), so keep flat-1D + TMA enabled on SM100/103 while keeping
-    # warp_specialize on fwd and bwd_dq.
+    # TMEM accumulators), so keep nested-g + TMA on SM100/103 while keeping warp_specialize on fwd and bwd_dq.
     use_tma, warp_spec = _resolve_tma_flags(
         dev_idx,
         query.dtype,
