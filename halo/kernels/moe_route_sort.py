@@ -183,9 +183,7 @@ class _CountingSort(torch.autograd.Function):
         inv_map = torch.empty((n_rows, top_k), dtype=torch.long, device=device)
         block = {"TOP_K": top_k, "K_PAD": k_pad, "ROWS": rows, "E_PAD": e_pad}
         dev_idx = (
-            -1
-            if device.type != "cuda"
-            else (torch.cuda.current_device() if device.index is None else device.index)
+            -1 if device.type != "cuda" else (torch.cuda.current_device() if device.index is None else device.index)
         )
         hist_align = ((experts.data_ptr() | hist.data_ptr()) & 15) | ((n_rows | num_local_experts) >> 31)
         hist_key = (_histogram_kernel, dev_idx, experts.dtype, num_local_experts, top_k, k_pad, rows, e_pad)

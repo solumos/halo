@@ -217,9 +217,7 @@ class DeepEPDispatcher:
             # On the grouped-MM path at ep_size > 1 with grad enabled, Pass-2 recompute reuses Pass-1's route_sort
             # tables and never reads recv_topk_idx.
             skip_recv_idx = (
-                scope.grad_enabled
-                and getattr(owner, "ep_size", 0) > 1
-                and getattr(owner, "_use_grouped_mm", False)
+                scope.grad_enabled and getattr(owner, "ep_size", 0) > 1 and getattr(owner, "_use_grouped_mm", False)
             )
             slot.update(
                 recv_x=recv_x.detach(),
