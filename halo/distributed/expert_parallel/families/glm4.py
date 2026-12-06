@@ -14,6 +14,7 @@ class EPGlm4MoELayer(EPGroupLimitedMoELayerBase):
 
     HF_MODULE_NAMES = ("Glm4MoeLiteMoE",)
     FAMILY = GLM4
+    _SUPPORTS_COMBINE_REPLAY_SKIP = True
 
     # Remote-code revisions declare no group limiting, so those two fall through to the neutral 1. ``norm_topk_prob``
     # and ``routed_scaling_factor`` (1.8 in-library) stay required: defaulting either rescales every routed weight.

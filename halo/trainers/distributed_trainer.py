@@ -304,6 +304,15 @@ class DistributedTrainerMixin(
         self._device_mesh = None
         self._fsdp_wrapped = False
         self._param_id_caches = {}
+        self._deferred_param_cache = None
+        self._dp_averaged_ep_param_cache = None
+        self._expert_scale_opt_cache = None
+        self._grad_bucket_cache = None
+        self._norm_topology_cache = None
+        self._defer_optim_cache = None
+        self._deferred_expert_divisor_step = None
+        self._defer_router_sync_wait = False
+        self._pending_router_sync = None
         self._window_modules = []
         self._window_end_armed = True
         self._warned_empty_labels = False
@@ -555,6 +564,12 @@ class DistributedTrainerMixin(
         config = self.parallelism_config
         # FSDP2 replaces managed Parameter objects, so an id memoized pre-wrap names a dead object.
         self._param_id_caches.clear()
+        self._deferred_param_cache = None
+        self._dp_averaged_ep_param_cache = None
+        self._expert_scale_opt_cache = None
+        self._grad_bucket_cache = None
+        self._norm_topology_cache = None
+        self._defer_optim_cache = None
         self._install_grad_accum_window()
         self._install_ep_gradient_checkpointing()
         # The reference passes run under peft's disable_adapter(): it must drop the native expert adapters too,

@@ -11,6 +11,7 @@ from halo.models.moe.family_specs import MISTRAL4
 class EPMistral4MoELayer(EPGroupLimitedMoELayerBase):
     HF_MODULE_NAMES = ("Mistral4MoE",)
     FAMILY = MISTRAL4
+    _SUPPORTS_COMBINE_REPLAY_SKIP = True
     # Bypasses ``Mistral4TopkRouter.forward`` (which repeats group-limited top-k); the modeling has no aux loss.
     SEVERS_AUX_LOSS = True
     _ROUTING_SCORE_KIND = "softmax"

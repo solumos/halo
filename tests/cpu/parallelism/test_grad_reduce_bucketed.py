@@ -96,5 +96,29 @@ def test_non_contiguous_lone_grad_still_takes_the_flat_path(one_rank_group):
     torch.testing.assert_close(grad, pending.flat.view_as(grad))
 
 
+@pytest.mark.parametrize("fp32", [False, True])
+def test_async_op_defers_completion_and_matches_sync_bit_for_bit(one_rank_group, tiny_bucket, fp32):
+    """``async_op=True`` returns a completion closure that runs scatter-back and scaling across mixed dtypes."""
+    sync_grads = [
+        torch.randn(4, 4, dtype=torch.bfloat16),
+        torch.randn(3, 5, dtype=torch.float32),
+        torch.randn(2, 8, dtype=torch.bfloat16),
+        torch.randn(5, 3, dtype=torch.float32),
+    ]
+    async_grads = [g.clone() for g in sync_grads]
+    originals = [g.clone() for g in sync_grads]
+
+    reduce_grads_bucketed(sync_grads, op=dist.ReduceOp.SUM, divisor=4, fp32=fp32)
+    finish = reduce_grads_bucketed(async_grads, op=dist.ReduceOp.SUM, divisor=4, fp32=fp32, async_op=True)
+    assert callable(finish)
+    # Before finish() runs, at least the multi-tensor flat-buffered grads have not been scaled back yet.
+    assert any(not torch.equal(a, s) for a, s in zip(async_grads, sync_grads, strict=True))
+    finish()
+
+    for got, want, orig in zip(async_grads, sync_grads, originals, strict=True):
+        assert torch.equal(got, want)
+        assert not torch.equal(got, orig)
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
