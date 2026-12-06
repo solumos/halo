@@ -1,0 +1,458 @@
+"""Gemma 4 family patches: bit-exact fused Q+K Triton RoPE with layout transpose, FSDP2-safe fused ``gate_proj``+
+``up_proj`` dense MLP, hybrid 0-ULP triple-RMSNorm with exact-order router scaling, and vectorized residual-scale."""
+
+from __future__ import annotations
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torch.autograd.function import once_differentiable
+from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
+from transformers.models.gemma4 import modeling_gemma4
+
+from halo.env import uses_gemma4_fused_gate_up, uses_gemma4_fused_layer
+from halo.kernels.fused_glu import GluCombine, fused_glu_enabled
+from halo.kernels.fused_rotary import (
+    fused_rotary_bshd_to_bhsd,
+    fused_rotary_qk_bshd_to_bhsd,
+    fused_rotary_qk_bshd_to_gh_bhsd,
+    supports_fused_rotary,
+    warm_fused_rotary_kernels,
+)
+from halo.kernels.gemma4_norms import (
+    fused_geglu,
+    fused_geglu_packed,
+    fused_kv_shared_rmsnorm_bhsd,
+    fused_residual_add_scale,
+    fused_router_renorm_scale,
+    supports_triple_rmsnorm,
+    supports_triple_rmsnorm_input,
+    triple_rmsnorm,
+    warm_gemma4_norm_kernels,
+)
+from halo.models.attention.sdpa_flex_sliding import (
+    flex_sliding_attention,
+    uses_bshd_sliding_flash,
+    uses_gh_tiled_wide,
+)
+from halo.models.gradient_checkpointing import patch_layer_forward
+from halo.models.kernel_warmups import register_kernel_warmup
+from halo.models.upstream.upstream_guard import takes_legacy_cache_names, verify_upstream_parameters
+
+UPSTREAM_ATTENTION_FORWARD = modeling_gemma4.Gemma4TextAttention.forward
+UPSTREAM_DECODER_LAYER_FORWARD = modeling_gemma4.Gemma4TextDecoderLayer.forward
+
+# Measured faster on 4xH200 FSDP2 from N>=4,096 (below 4k, double-concatenating 23.8 MiB weights in fwd+bwd
+# exceeds the saved activation read on Gemma 4's H=2816, M=2112 dense MLP).
+_FUSED_GATE_UP_MIN_ROWS = 4096
+_GLU_MUL_ATTR = "_halo_glu_mul"
+
+
+class _FusedStackedLinear(torch.autograd.Function):
+    """Fused multi-output linear saving original weights rather than the concatenated buffer (FSDP2-reshard safe)."""
+
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, *weights: torch.Tensor) -> torch.Tensor:
+        w_cat = torch.cat(weights, dim=0)
+        ctx.save_for_backward(x, *weights)
+        ctx.out_sizes = tuple(w.shape[0] for w in weights)
+        return F.linear(x, w_cat)
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_out: torch.Tensor):
+        saved = ctx.saved_tensors
+        x, weights = saved[0], saved[1:]
+        dx: torch.Tensor | None = None
+        if ctx.needs_input_grad[0]:
+            w_cat = torch.cat(weights, dim=0)
+            dx = torch.matmul(grad_out, w_cat)
+            del w_cat
+        needs_w = ctx.needs_input_grad[1:]
+        if any(needs_w):
+            go_2d = grad_out.reshape(-1, grad_out.shape[-1])
+            x_2d = x.reshape(-1, x.shape[-1])
+            dw_cat = torch.mm(go_2d.T, x_2d)
+            dw_parts = dw_cat.split(ctx.out_sizes, dim=0)
+            d_weights = tuple(part if req else None for part, req in zip(dw_parts, needs_w, strict=True))
+        else:
+            d_weights = (None,) * len(weights)
+        return (dx, *d_weights)
+
+
+def _has_module_hooks(module: nn.Module) -> bool:
+    return bool(
+        module._forward_hooks
+        or module._forward_pre_hooks
+        or module._backward_hooks
+        or module._backward_pre_hooks
+    )
+
+
+def _apply_rotary_bshd_to_bhsd(states: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+    if supports_fused_rotary(states, cos, sin):
+        return fused_rotary_bshd_to_bhsd(states, cos, sin)
+    return modeling_gemma4.apply_rotary_pos_emb(states, cos, sin, unsqueeze_dim=2).transpose(1, 2)
+
+
+@takes_legacy_cache_names
+def _gemma4_attention_forward(
+    self,
+    hidden_states: torch.Tensor,
+    position_embeddings: tuple[torch.Tensor, torch.Tensor],
+    attention_mask: torch.Tensor | None,
+    shared_kv_states,
+    cache=None,
+    **kwargs,
+):
+    """Upstream ``Gemma4TextAttention.forward`` with bit-exact fused Q+K RoPE + transpose on CUDA."""
+    input_shape = hidden_states.shape[:-1]
+    hidden_shape = (*input_shape, -1, self.head_dim)
+    cos, sin = position_embeddings
+
+    impl = self.config._attn_implementation
+    if self.__dict__.get("_halo_attn_impl") == impl:
+        attention_interface = self.__dict__["_halo_attn_fn"]
+    else:
+        attention_interface = ALL_ATTENTION_FUNCTIONS.get_interface(impl, modeling_gemma4.eager_attention_forward)
+        self.__dict__["_halo_attn_impl"] = impl
+        self.__dict__["_halo_attn_fn"] = attention_interface
+
+    dropout = self.attention_dropout if self.training else 0.0
+    query_states = self.q_norm(self.q_proj(hidden_states).view(hidden_shape))
+
+    if self.is_kv_shared_layer:
+        query_states = _apply_rotary_bshd_to_bhsd(query_states, cos, sin)
+        key_states, value_states = shared_kv_states[self.layer_type]
+    else:
+        key_states = self.k_proj(hidden_states).view(hidden_shape)
+        k_weight = getattr(self.k_norm, "weight", None)
+        k_eps = getattr(self.k_norm, "eps", getattr(self.k_norm, "variance_epsilon", None))
+        v_eps = getattr(self.v_norm, "eps", getattr(self.v_norm, "variance_epsilon", None))
+        if (
+            self.v_proj is None
+            and key_states.is_cuda
+            and uses_gemma4_fused_layer()
+            and k_weight is not None
+            and k_weight.dtype == key_states.dtype
+            and type(k_weight.data) is torch.Tensor
+            and not _has_module_hooks(self.k_norm)
+            and not _has_module_hooks(self.v_norm)
+            and "forward" not in vars(self.k_norm)
+            and "forward" not in vars(self.v_norm)
+            and getattr(self.k_norm, "with_scale", True)
+            and not getattr(self.v_norm, "with_scale", True)
+            and getattr(self.v_norm, "weight", None) is None
+            and k_eps is not None
+            and k_eps == v_eps
+        ):
+            key_normed, value_states = fused_kv_shared_rmsnorm_bhsd(key_states, k_weight, k_eps)
+        else:
+            value_states = self.v_proj(hidden_states).view(hidden_shape) if self.v_proj is not None else key_states
+            key_normed = self.k_norm(key_states)
+            value_states = self.v_norm(value_states).transpose(1, 2)
+
+        is_flex_sliding = attention_interface is flex_sliding_attention and cache is None and not self.store_full_length_kv
+        if is_flex_sliding and uses_gh_tiled_wide(
+            self,
+            query_states.shape[0],
+            query_states.shape[1],
+            query_states.shape[2],
+            key_normed.shape[2],
+            self.head_dim,
+            query_states.dtype,
+            query_states.device,
+            attention_mask,
+            self.sliding_window,
+            dropout,
+            kwargs,
+        ):
+            query_states, key_states = fused_rotary_qk_bshd_to_gh_bhsd(query_states, key_normed, cos, sin)
+        else:
+            emit_bshd = is_flex_sliding and uses_bshd_sliding_flash(
+                self,
+                query_states.shape[0],
+                query_states.shape[1],
+                query_states.shape[2],
+                key_normed.shape[2],
+                self.head_dim,
+                query_states.dtype,
+                query_states.device,
+                attention_mask,
+                self.sliding_window,
+                dropout,
+                kwargs,
+            )
+            query_states, key_states = fused_rotary_qk_bshd_to_bhsd(
+                query_states, key_normed, cos, sin, contiguous_bshd=emit_bshd
+            )
+
+        if cache is not None:
+            key_states, value_states = cache.update(key_states, value_states, self.layer_idx, kwargs=kwargs)
+
+    if self.store_full_length_kv:
+        shared_kv_states[self.layer_type] = key_states, value_states
+
+    attn_output, attn_weights = attention_interface(
+        self,
+        query_states,
+        key_states,
+        value_states,
+        attention_mask,
+        dropout=dropout,
+        scaling=self.scaling,
+        sliding_window=self.sliding_window,
+        **kwargs,
+    )
+    attn_output = attn_output.reshape(*input_shape, -1).contiguous()
+    attn_output = self.o_proj(attn_output)
+    return attn_output, attn_weights
+
+
+def _run_gemma4_mlp(mlp: nn.Module, x: torch.Tensor, *, fused_layer: bool) -> torch.Tensor:
+    """Run ``Gemma4TextMLP`` with direct C-launched bit-exact GeGLU (and fused ``[gate_proj; up_proj]`` at >=4k rows)."""
+    if x.is_cuda and fused_layer and fused_glu_enabled() and "forward" not in vars(mlp):
+        gate = getattr(mlp, "gate_proj", None)
+        up = getattr(mlp, "up_proj", None)
+        combine = getattr(mlp, _GLU_MUL_ATTR, None)
+        if (
+            type(gate) is nn.Linear
+            and type(up) is nn.Linear
+            and isinstance(combine, GluCombine)
+            and combine.name == "gelu_tanh"
+            and gate.bias is None
+            and up.bias is None
+            and x.dtype == gate.weight.dtype
+            and gate.weight.dtype == up.weight.dtype
+            and gate.weight.shape == up.weight.shape
+            and not _has_module_hooks(mlp)
+            and not _has_module_hooks(gate)
+            and not _has_module_hooks(up)
+        ):
+            if (
+                uses_gemma4_fused_gate_up()
+                and (x.numel() // x.shape[-1]) >= _FUSED_GATE_UP_MIN_ROWS
+                and "forward" not in vars(gate)
+                and "forward" not in vars(up)
+                and type(gate.weight.data) is torch.Tensor
+                and type(up.weight.data) is torch.Tensor
+            ):
+                return mlp.down_proj(fused_geglu_packed(_FusedStackedLinear.apply(x, gate.weight, up.weight)))
+            return mlp.down_proj(fused_geglu(gate(x), up(x)))
+    return mlp(x)
+
+
+def _router_project_and_select(
+    router, scaled_hidden: torch.Tensor, *, fused_layer: bool
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Exact upstream ``Gemma4TextRouter`` projection and top-k selection with fused post-topk renorm + scaling."""
+    expert_scores = router.proj(scaled_hidden)
+    router_probabilities = F.softmax(expert_scores, dim=-1, dtype=torch.float32)
+    top_k_weights, top_k_index = torch.topk(router_probabilities, k=router.config.top_k_experts, dim=-1)
+    if fused_layer:
+        top_k_weights = fused_router_renorm_scale(top_k_weights, top_k_index, router.per_expert_scale)
+    else:
+        top_k_weights = top_k_weights / top_k_weights.sum(dim=-1, keepdim=True)
+        top_k_weights = top_k_weights * router.per_expert_scale[top_k_index]
+    return router_probabilities, top_k_weights, top_k_index
+
+
+def _can_fuse_triple_rmsnorm(layer, residual: torch.Tensor, *, fused_layer: bool) -> bool:
+    if not fused_layer or not layer.enable_moe_block or not supports_triple_rmsnorm_input(residual):
+        return False
+    ln1, router, ln2 = layer.pre_feedforward_layernorm, layer.router, layer.pre_feedforward_layernorm_2
+    if (
+        _has_module_hooks(ln1)
+        or _has_module_hooks(router)
+        or _has_module_hooks(ln2)
+        or "forward" in vars(ln1)
+        or "forward" in vars(router)
+        or "forward" in vars(ln2)
+        or type(router).forward is not modeling_gemma4.Gemma4TextRouter.forward
+        or not getattr(ln1, "with_scale", True)
+        or not getattr(ln2, "with_scale", True)
+    ):
+        return False
+    eps1 = getattr(ln1, "eps", getattr(ln1, "variance_epsilon", None))
+    eps2 = getattr(ln2, "eps", getattr(ln2, "variance_epsilon", None))
+    if eps1 is None or eps1 != router.eps or eps1 != eps2:
+        return False
+    return supports_triple_rmsnorm(
+        residual,
+        getattr(ln1, "weight", None),
+        getattr(ln2, "weight", None),
+        getattr(router, "scale", None),
+        getattr(router, "scalar_root_size", None),
+    )
+
+
+@takes_legacy_cache_names
+def _gemma4_decoder_layer_forward(
+    self,
+    hidden_states: torch.Tensor,
+    per_layer_input: torch.Tensor | None = None,
+    shared_kv_states=None,
+    position_embeddings: torch.Tensor | None = None,
+    attention_mask: torch.Tensor | None = None,
+    position_ids: torch.LongTensor | None = None,
+    cache=None,
+    **kwargs,
+) -> torch.Tensor:
+    """Upstream ``Gemma4TextDecoderLayer.forward`` with 0-ULP triple-RMSNorm, FSDP2-safe fused ``gate_up`` MLP,
+    and vectorized residual-add-scale."""
+    residual = hidden_states
+    hidden_states = self.input_layernorm(hidden_states)
+    hidden_states, _ = self.self_attn(
+        hidden_states=hidden_states,
+        position_embeddings=position_embeddings,
+        attention_mask=attention_mask,
+        shared_kv_states=shared_kv_states,
+        position_ids=position_ids,
+        cache=cache,
+        **kwargs,
+    )
+    hidden_states = self.post_attention_layernorm(hidden_states)
+    hidden_states = residual + hidden_states
+
+    residual = hidden_states
+    fused_layer = uses_gemma4_fused_layer()
+    if _can_fuse_triple_rmsnorm(self, residual, fused_layer=fused_layer):
+        mlp_in, moe_in, router_scaled, residual = triple_rmsnorm(
+            residual,
+            self.pre_feedforward_layernorm.weight,
+            self.pre_feedforward_layernorm_2.weight,
+            self.router.eps,
+            router_scale=self.router.scale,
+            router_root_size=self.router.scalar_root_size,
+            return_residual=True,
+        )
+        hidden_states_1 = self.post_feedforward_layernorm_1(_run_gemma4_mlp(self.mlp, mlp_in, fused_layer=fused_layer))
+        _, top_k_weights, top_k_index = _router_project_and_select(
+            self.router, router_scaled.reshape(-1, router_scaled.shape[-1]), fused_layer=fused_layer
+        )
+        hidden_states_2 = self.experts(moe_in.reshape(-1, moe_in.shape[-1]), top_k_index, top_k_weights)
+        hidden_states_2 = self.post_feedforward_layernorm_2(hidden_states_2.reshape(residual.shape))
+        hidden_states = hidden_states_1 + hidden_states_2
+    else:
+        hidden_states = self.pre_feedforward_layernorm(hidden_states)
+        hidden_states = _run_gemma4_mlp(self.mlp, hidden_states, fused_layer=fused_layer)
+
+        if self.enable_moe_block:
+            hidden_states_1 = self.post_feedforward_layernorm_1(hidden_states)
+            hidden_states_flat = residual.reshape(-1, residual.shape[-1])
+            if (
+                hidden_states_flat.is_cuda
+                and fused_layer
+                and not _has_module_hooks(self.router)
+                and "forward" not in vars(self.router)
+                and type(self.router).forward is modeling_gemma4.Gemma4TextRouter.forward
+            ):
+                router_scaled = (
+                    F.rms_norm(hidden_states_flat, (hidden_states_flat.shape[-1],), None, self.router.eps)
+                    * self.router.scale
+                    * self.router.scalar_root_size
+                )
+                _, top_k_weights, top_k_index = _router_project_and_select(
+                    self.router, router_scaled, fused_layer=fused_layer
+                )
+            else:
+                _, top_k_weights, top_k_index = self.router(hidden_states_flat)
+            hidden_states_2 = self.pre_feedforward_layernorm_2(hidden_states_flat)
+            hidden_states_2 = self.experts(hidden_states_2, top_k_index, top_k_weights)
+            hidden_states_2 = hidden_states_2.reshape(residual.shape)
+            hidden_states_2 = self.post_feedforward_layernorm_2(hidden_states_2)
+            hidden_states = hidden_states_1 + hidden_states_2
+
+    hidden_states = self.post_feedforward_layernorm(hidden_states)
+    if self.hidden_size_per_layer_input:
+        hidden_states = residual + hidden_states
+        residual = hidden_states
+        hidden_states = self.per_layer_input_gate(hidden_states)
+        hidden_states = self.act_fn(hidden_states)
+        hidden_states = hidden_states * per_layer_input
+        hidden_states = self.per_layer_projection(hidden_states)
+        hidden_states = self.post_per_layer_input_norm(hidden_states)
+        hidden_states = fused_residual_add_scale(residual, hidden_states, self.layer_scalar)
+    else:
+        hidden_states = fused_residual_add_scale(residual, hidden_states, self.layer_scalar)
+    return hidden_states
+
+
+def _warm_gemma4_kernels(model: torch.nn.Module) -> None:
+    if not torch.cuda.is_available():
+        return
+    attn_cls = modeling_gemma4.Gemma4TextAttention
+    layer_cls = modeling_gemma4.Gemma4TextDecoderLayer
+    head_dims: set[int] = set()
+    hidden_sizes: set[int] = set()
+    mlp_width: int | None = None
+    router_top_k: int | None = None
+    router_num_experts: int | None = None
+    kv_shared_head_dim: int | None = None
+    dtype: torch.dtype | None = None
+    device: torch.device | None = None
+    for module in model.modules():
+        if isinstance(module, attn_cls):
+            head_dims.add(int(module.head_dim))
+            if module.v_proj is None and kv_shared_head_dim is None:
+                kv_shared_head_dim = int(module.head_dim)
+            weight = getattr(module.q_norm, "weight", None)
+            if dtype is None and weight is not None and weight.is_cuda:
+                dtype, device = weight.dtype, weight.device
+        elif isinstance(module, layer_cls):
+            hidden_sizes.add(int(module.hidden_size))
+            if mlp_width is None:
+                gate = getattr(getattr(module, "mlp", None), "gate_proj", None)
+                if isinstance(gate, nn.Linear):
+                    mlp_width = int(gate.out_features)
+            if router_top_k is None and getattr(module, "enable_moe_block", False):
+                router = getattr(module, "router", None)
+                scale = getattr(router, "per_expert_scale", None)
+                cfg = getattr(router, "config", None)
+                if scale is not None and cfg is not None:
+                    router_top_k = int(cfg.top_k_experts)
+                    router_num_experts = int(scale.shape[0])
+    if device is not None and dtype is not None:
+        if head_dims:
+            warm_fused_rotary_kernels(tuple(head_dims), dtype=dtype, device=device)
+        for hidden_size in sorted(hidden_sizes):
+            warm_gemma4_norm_kernels(
+                hidden_size,
+                dtype=dtype,
+                device=device,
+                mlp_width=mlp_width,
+                router_top_k=router_top_k,
+                router_num_experts=router_num_experts,
+                kv_shared_head_dim=kv_shared_head_dim,
+            )
+
+
+def apply_gemma4_patches() -> None:
+    """Install Gemma 4's bit-exact fused RoPE attention and fused decoder-layer forwards. Idempotent."""
+    attn_cls = modeling_gemma4.Gemma4TextAttention
+    if attn_cls.forward is not _gemma4_attention_forward:
+        verify_upstream_parameters(
+            attn_cls.forward,
+            ("self", "hidden_states", "position_embeddings", "attention_mask", "shared_kv_states", "cache", "kwargs"),
+            "_gemma4_attention_forward",
+        )
+        patch_layer_forward(attn_cls, _gemma4_attention_forward)
+    layer_cls = modeling_gemma4.Gemma4TextDecoderLayer
+    if layer_cls.forward is not _gemma4_decoder_layer_forward:
+        verify_upstream_parameters(
+            layer_cls.forward,
+            (
+                "self",
+                "hidden_states",
+                "per_layer_input",
+                "shared_kv_states",
+                "position_embeddings",
+                "attention_mask",
+                "position_ids",
+                "cache",
+                "kwargs",
+            ),
+            "_gemma4_decoder_layer_forward",
+        )
+        patch_layer_forward(layer_cls, _gemma4_decoder_layer_forward)
+    register_kernel_warmup(_warm_gemma4_kernels)

@@ -196,6 +196,16 @@ def uses_fused_moe_routing() -> bool:
     return env_flag("HALO_FUSED_MOE_ROUTING", True)
 
 
+def uses_gemma4_fused_layer() -> bool:
+    """Whether Gemma 4 decoder layers fuse the shared-residual RMSNorms on long batches."""
+    return env_flag("HALO_FUSED_GEMMA4_LAYER", True)
+
+
+def uses_gemma4_fused_gate_up() -> bool:
+    """Whether Gemma 4 dense MLPs concatenate ``gate_proj`` and ``up_proj`` weights into one GEMM + packed GLU."""
+    return env_flag("HALO_GEMMA4_FUSED_GATE_UP", True)
+
+
 def uses_gptoss_fused_aux_loss() -> bool:
     """Whether GptOss Switch-Transformer aux loss uses the 1-pass multi-layer Triton kernel on CUDA."""
     return env_flag("HALO_GPTOSS_FUSED_AUX_LOSS", True)
