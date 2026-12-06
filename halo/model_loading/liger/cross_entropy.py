@@ -903,7 +903,14 @@ def _softcap_scale_ce_kernel(
 
     if HAS_GRADIENTS:
         d_scale = tl.load(dlogits_scale_ptr).to(tl.float32) if HAS_DLOGITS_SCALE else 1.0
-        lse2 = lse * _LOG2E
+        # Zero-FLOP Pass-2 scaling for plain/logit-scaled CE: shift lse2 by -log2(d_scale) once per row so
+        # exp2(x*log2e - lse2) produces p*d_scale with 0 extra inner-loop FMULs, and subtract d_scale at cols == y.
+        if HAS_DLOGITS_SCALE and not HAS_SOFTCAP:
+            lse2 = lse * _LOG2E - tl.log2(d_scale)
+            target_sub = d_scale
+        else:
+            lse2 = lse * _LOG2E
+            target_sub = 1.0
         n_tiles = (n_cols + BLOCK_SIZE - 1) // BLOCK_SIZE
         # Reverse tile sweep hits the tail of Pass 1 still warm in L2; streaming stores keep unread tiles resident.
         for tile_rev in range(0, n_tiles):
@@ -927,8 +934,8 @@ def _softcap_scale_ce_kernel(
                 if HAS_SOFTCAP:  # noqa: SIM108
                     dx = tl.where(cols == y, dx - (1.0 - t * t), dx)
                 else:
-                    dx = tl.where(cols == y, dx - 1.0, dx)
-            if HAS_DLOGITS_SCALE:
+                    dx = tl.where(cols == y, dx - target_sub, dx)
+            if HAS_DLOGITS_SCALE and HAS_SOFTCAP:
                 dx = dx * d_scale
             if EVEN_COLS:
                 tl.store(row_ptr + cols, dx.to(x_dtype), eviction_policy="evict_first")
@@ -1190,6 +1197,8 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
         grad_out_guess = _expected_loss_grad_output(loss_divisor is not None)
         has_dlogits_scale = (
             needs_any_grad
+            and not has_softcap
+            and logit_scale_f > 0.0
             and h_mm.dtype in (torch.bfloat16, torch.float32)
             and (denom is not None or grad_out_guess != 1.0 or logit_scale_f != 1.0)
         )
