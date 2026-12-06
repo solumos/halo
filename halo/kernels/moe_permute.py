@@ -8,6 +8,7 @@ import triton
 import triton.language as tl
 
 from halo.kernels.histogram import sync_free_bincount
+from halo.kernels.triton_launch import launch_triton_kernel, try_direct_launch
 
 _BLOCK_H = 1024
 _SEG_SUM_BLOCK_W = 128
@@ -106,32 +107,48 @@ def _gather_reduce_kernel(
     out_mask = cols < out_cols
     acc = tl.zeros((BLOCK_H,), dtype=tl.float32)
     if col_start < hidden:
-        col_mask = cols < hidden
-        for k in tl.static_range(TOP_K):
-            src_row = tl.load(inv_map_ptr + row * TOP_K + k).to(tl.int64)
-            if src_row < n_src:
-                vals_in = (
-                    tl.load(src_ptr + src_row * hidden + cols, eviction_policy="evict_first")
-                    if EVEN_H
-                    else tl.load(
+        # Both build_inv_map and _place_kernel place all valid slots (< n_src) strictly before sentinels (== n_src),
+        # so the first sentinel ends the row's reduction with zero warp divergence (row and src_row are CTA-uniform).
+        if EVEN_H or (col_start + BLOCK_H <= hidden):
+            k = 0
+            while k < TOP_K:
+                src_row = tl.load(inv_map_ptr + row * TOP_K + k).to(tl.int64)
+                if src_row < n_src:
+                    vals_in = tl.load(src_ptr + src_row * hidden + cols, eviction_policy="evict_first")
+                    vals = vals_in.to(tl.float32)
+                    if HAS_BIAS:
+                        eid = tl.load(eids_ptr + src_row).to(tl.int64)
+                        b_raw = tl.load(bias_ptr + eid * hidden + cols)
+                        b = b_raw.to(vals_in.dtype).to(tl.float32)
+                        # Match eager ``(expert_out + bias[eids])`` in input dtype before weighted accumulate.
+                        vals = (vals + b).to(vals_in.dtype).to(tl.float32)
+                    if HAS_WEIGHT:
+                        vals = vals * tl.load(weight_ptr + src_row).to(tl.float32)
+                    acc += vals
+                    k += 1
+                else:
+                    k = TOP_K
+        else:
+            col_mask = cols < hidden
+            k = 0
+            while k < TOP_K:
+                src_row = tl.load(inv_map_ptr + row * TOP_K + k).to(tl.int64)
+                if src_row < n_src:
+                    vals_in = tl.load(
                         src_ptr + src_row * hidden + cols, mask=col_mask, other=0.0, eviction_policy="evict_first"
                     )
-                )
-                vals = vals_in.to(tl.float32)
-                if HAS_BIAS:
-                    eid = tl.load(eids_ptr + src_row).to(tl.int64)
-                    b_raw = (
-                        tl.load(bias_ptr + eid * hidden + cols)
-                        if EVEN_H
-                        else tl.load(bias_ptr + eid * hidden + cols, mask=col_mask, other=0.0)
-                    )
-                    b = b_raw.to(vals_in.dtype).to(tl.float32)
-                    # Match eager ``(expert_out + bias[eids])`` in input dtype before weighted accumulate.
-                    vals = (vals + b).to(vals_in.dtype).to(tl.float32)
-                if HAS_WEIGHT:
-                    vals = vals * tl.load(weight_ptr + src_row).to(tl.float32)
-                acc += vals
-        if not EVEN_H:
+                    vals = vals_in.to(tl.float32)
+                    if HAS_BIAS:
+                        eid = tl.load(eids_ptr + src_row).to(tl.int64)
+                        b_raw = tl.load(bias_ptr + eid * hidden + cols, mask=col_mask, other=0.0)
+                        b = b_raw.to(vals_in.dtype).to(tl.float32)
+                        vals = (vals + b).to(vals_in.dtype).to(tl.float32)
+                    if HAS_WEIGHT:
+                        vals = vals * tl.load(weight_ptr + src_row).to(tl.float32)
+                    acc += vals
+                    k += 1
+                else:
+                    k = TOP_K
             acc = tl.where(col_mask, acc, 0.0)
     # Keep out_mask even when EVEN_H is True: padded out_cols (e.g. 2048 -> 2304) can be non-multiple of BLOCK_H.
     tl.store(out_ptr + row * out_cols + cols, acc, mask=out_mask, eviction_policy="evict_first")
@@ -163,7 +180,7 @@ def _weighted_unpermute_bwd_kernel(
     dot = tl.zeros((BLOCK_H,), dtype=tl.float32)
     for start in range(0, hidden, BLOCK_H):
         cols = start + tl.arange(0, BLOCK_H)
-        if EVEN_H:
+        if EVEN_H or (start + BLOCK_H <= hidden):
             grad = tl.load(grad_out_ptr + token * grad_out_stride + cols).to(tl.float32)
             tl.store(grad_expert_ptr + row * hidden + cols, grad * weight, eviction_policy="evict_first")
             if weight_grad:
@@ -218,10 +235,23 @@ def sum_by_expert_offs(
         split_k = min(_SEG_SUM_MAX_SPLITS, max(1, n_rows // max(num_experts * _SEG_SUM_TARGET_ROWS, 1)))
         # Always write fp32 partials so one compiled binary serves every split_k and bias dtype (bf16 and fp32).
         partials = torch.empty((num_experts, split_k, width), device=grad_2d.device, dtype=torch.float32)
-        grid = (num_experts, split_k, triton.cdiv(width, _SEG_SUM_BLOCK_W))
-        _segmented_sum_offs_kernel[grid](
-            grad_2d, offs_i32, partials, n_rows, width, split_k, BLOCK_W=_SEG_SUM_BLOCK_W, ROWS=_SEG_SUM_ROWS
+        gz = triton.cdiv(width, _SEG_SUM_BLOCK_W)
+        dev_idx = grad_2d.device.index if grad_2d.device.index is not None else torch.cuda.current_device()
+        align_or = ((grad_2d.data_ptr() | offs_i32.data_ptr() | partials.data_ptr()) & 15) | (
+            (n_rows | width | split_k) >> 31
         )
+        key = (_segmented_sum_offs_kernel, dev_idx, grad_2d.dtype, width, _SEG_SUM_BLOCK_W, _SEG_SUM_ROWS)
+        runtime_args = (grad_2d, offs_i32, partials, n_rows, width, split_k)
+        if not try_direct_launch(_segmented_sum_offs_kernel, num_experts, split_k, gz, key, dev_idx, align_or, runtime_args):
+            launch_triton_kernel(
+                _segmented_sum_offs_kernel,
+                (num_experts, split_k, gz),
+                key,
+                dev_idx,
+                align_or,
+                runtime_args,
+                {"BLOCK_W": _SEG_SUM_BLOCK_W, "ROWS": _SEG_SUM_ROWS},
+            )
         reduced = partials.sum(dim=1) if split_k > 1 else partials.squeeze(1)
         return reduced.to(dtype)
     out = torch.zeros((num_experts, width), device=grad_2d.device, dtype=dtype)
@@ -270,24 +300,57 @@ def _gather_reduce(
     if n_out == 0:
         return _mark_padded_wire_tensor(buf, hidden) if out_cols > hidden else buf
     src = src.contiguous()
+    has_weight = weight is not None
     has_bias = bias is not None
-    grid = (n_out, triton.cdiv(out_cols, _BLOCK_H))
-    _gather_reduce_kernel[grid](
-        src,
-        weight.contiguous() if weight is not None else src,
-        inv_map.contiguous(),
-        bias.contiguous() if has_bias else src,
-        eids.contiguous() if has_bias else inv_map,
-        buf,
-        src.shape[0],
+    weight_c = weight.contiguous() if has_weight else src
+    inv_map_c = inv_map.contiguous()
+    bias_c = bias.contiguous() if has_bias else src
+    eids_c = eids.contiguous() if has_bias else inv_map_c
+    n_src = src.shape[0]
+    gy = triton.cdiv(out_cols, _BLOCK_H)
+    dev_idx = src.device.index if src.device.index is not None else torch.cuda.current_device()
+    align_or = (
+        (
+            src.data_ptr()
+            | weight_c.data_ptr()
+            | inv_map_c.data_ptr()
+            | bias_c.data_ptr()
+            | eids_c.data_ptr()
+            | buf.data_ptr()
+        )
+        & 15
+    ) | ((n_src | hidden | out_cols) >> 31)
+    key = (
+        _gather_reduce_kernel,
+        dev_idx,
+        src.dtype,
+        weight_c.dtype,
+        inv_map_c.dtype,
+        bias_c.dtype,
+        eids_c.dtype,
         hidden,
-        out_cols,
-        TOP_K=top_k,
-        HAS_WEIGHT=weight is not None,
-        HAS_BIAS=has_bias,
-        BLOCK_H=_BLOCK_H,
-        EVEN_H=(hidden % _BLOCK_H) == 0,
+        top_k,
+        has_weight,
+        has_bias,
+        _BLOCK_H,
     )
+    runtime_args = (src, weight_c, inv_map_c, bias_c, eids_c, buf, n_src, hidden, out_cols)
+    if not try_direct_launch(_gather_reduce_kernel, n_out, gy, 1, key, dev_idx, align_or, runtime_args):
+        launch_triton_kernel(
+            _gather_reduce_kernel,
+            (n_out, gy),
+            key,
+            dev_idx,
+            align_or,
+            runtime_args,
+            {
+                "TOP_K": top_k,
+                "HAS_WEIGHT": has_weight,
+                "HAS_BIAS": has_bias,
+                "BLOCK_H": _BLOCK_H,
+                "EVEN_H": (hidden % _BLOCK_H) == 0,
+            },
+        )
     return _mark_padded_wire_tensor(buf, hidden) if out_cols > hidden else buf
 
 
@@ -432,23 +495,65 @@ class MoEWeightedUnpermute(torch.autograd.Function):
         grad_weights = torch.empty(n_sorted if ctx.weight_grad else 0, device=grad_out.device, dtype=torch.float32)
         if n_sorted:
             has_bias_bwd = ctx.has_bias and ctx.weight_grad
-            _weighted_unpermute_bwd_kernel[(n_sorted,)](
+            # Unread without the weight gradient; grad_expert has expert_out's dtype, so the binary is the same.
+            exp_buf = expert_out if ctx.weight_grad else grad_expert
+            bias_buf = bias if has_bias_bwd else grad_expert
+            eids_buf = eids if has_bias_bwd else sorted_token_idx
+            grad_out_stride = grad_out.stride(0)
+            dev_idx = grad_out.device.index if grad_out.device.index is not None else torch.cuda.current_device()
+            align_or = (
+                (
+                    grad_out.data_ptr()
+                    | exp_buf.data_ptr()
+                    | weights.data_ptr()
+                    | sorted_token_idx.data_ptr()
+                    | bias_buf.data_ptr()
+                    | eids_buf.data_ptr()
+                    | grad_expert.data_ptr()
+                    | grad_weights.data_ptr()
+                )
+                & 15
+            ) | ((hidden | grad_out_stride) >> 31)
+            key = (
+                _weighted_unpermute_bwd_kernel,
+                dev_idx,
+                grad_out.dtype,
+                exp_buf.dtype,
+                weights.dtype,
+                sorted_token_idx.dtype,
+                bias_buf.dtype,
+                eids_buf.dtype,
+                hidden,
+                has_bias_bwd,
+                _BLOCK_H,
+            )
+            runtime_args = (
                 grad_out,
-                # Unread without the weight gradient; grad_expert has expert_out's dtype, so the binary is the same.
-                expert_out if ctx.weight_grad else grad_expert,
+                exp_buf,
                 weights,
                 sorted_token_idx,
-                bias if has_bias_bwd else grad_expert,
-                eids if has_bias_bwd else sorted_token_idx,
+                bias_buf,
+                eids_buf,
                 grad_expert,
                 grad_weights,
                 hidden,
-                grad_out.stride(0),
+                grad_out_stride,
                 int(ctx.weight_grad),
-                HAS_BIAS=has_bias_bwd,
-                BLOCK_H=_BLOCK_H,
-                EVEN_H=(hidden % _BLOCK_H) == 0,
             )
+            if not try_direct_launch(_weighted_unpermute_bwd_kernel, n_sorted, 1, 1, key, dev_idx, align_or, runtime_args):
+                launch_triton_kernel(
+                    _weighted_unpermute_bwd_kernel,
+                    (n_sorted,),
+                    key,
+                    dev_idx,
+                    align_or,
+                    runtime_args,
+                    {
+                        "HAS_BIAS": has_bias_bwd,
+                        "BLOCK_H": _BLOCK_H,
+                        "EVEN_H": (hidden % _BLOCK_H) == 0,
+                    },
+                )
         grad_w = grad_weights.to(weights.dtype) if ctx.weight_grad else None
         grad_bias = (
             sum_by_expert_offs(grad_expert, offs, eids=eids, out_dtype=ctx.bias_dtype) if ctx.bias_grad else None
