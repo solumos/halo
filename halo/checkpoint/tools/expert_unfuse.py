@@ -123,22 +123,25 @@ def _assert_contiguous_gate_up(shape: torch.Size, hidden: int | None, inter: int
     )
 
 
-def _has_fused_expert_keys(ckpt_dir: str) -> bool:
-    """Whether any shard carries a fused expert tensor, from the safetensors headers alone."""
-    return any(_split_fused_key(key) is not None for _shard, _reader, key in iter_checkpoint_shard_entries(ckpt_dir))
-
-
-def _validate_fused_layouts(in_dir: str) -> None:
-    """Assert every fused ``gate_up`` is contiguous, headers only, ahead of the first write: the split streams, so a
-    refusal halfway would leave a partial directory a pipeline could mistake for a finished one."""
-    hidden, inter, model_type = _moe_dims(in_dir)
-    for _shard, reader, key in iter_checkpoint_shard_entries(in_dir):
+def _inspect_checkpoint_headers(ckpt_dir: str) -> tuple[bool, list[torch.Size], int, list[str]]:
+    """Single-pass header scan returning ``(has_fused, gate_up_shapes, largest_tensor_bytes, shard_paths)``."""
+    has_fused = False
+    gate_up_shapes: list[torch.Size] = []
+    largest_tensor = 0
+    seen_shards: dict[str, None] = {}
+    for shard, reader, key in iter_checkpoint_shard_entries(ckpt_dir):
+        seen_shards[shard] = None
+        header = reader.get_slice(key)
+        nbytes = header_nbytes(header)
+        if nbytes > largest_tensor:
+            largest_tensor = nbytes
         parsed = _split_fused_key(key)
-        if parsed is None:
-            continue
-        _prefix, splits_gate_up, is_bias = parsed
-        if splits_gate_up and not is_bias:
-            _assert_contiguous_gate_up(torch.Size(reader.get_slice(key).get_shape()), hidden, inter, model_type)
+        if parsed is not None:
+            has_fused = True
+            _prefix, splits_gate_up, is_bias = parsed
+            if splits_gate_up and not is_bias:
+                gate_up_shapes.append(torch.Size(header.get_shape()))
+    return has_fused, gate_up_shapes, largest_tensor, list(seen_shards)
 
 
 def _iter_unfused(in_dir: str, layout: tuple[str, str, str] | None):
@@ -171,20 +174,22 @@ def unfuse_checkpoint(in_dir: str, out_dir: str, max_shard_size: str = DEFAULT_M
     """Split fused expert tensors into per-expert keys under the names in the checkpoint's family spec."""
     reject_in_place_conversion(in_dir, out_dir)
 
+    # Single header pass discovers fused keys, gate/up shapes and largest tensor before any write.
+    has_fused, gate_up_shapes, largest_tensor, input_shards = _inspect_checkpoint_headers(in_dir)
+    if not input_shards:
+        input_shards = checkpoint_shard_files(in_dir)
+
     # The family gate runs last: a per-rank input must be diagnosed as one; a per-expert checkpoint needs no layout.
     layout = None
-    if _has_fused_expert_keys(in_dir):
+    if has_fused:
         layout = resolve_per_expert_layout(in_dir)
-        _validate_fused_layouts(in_dir)
+        hidden, inter, model_type = _moe_dims(in_dir)
+        for shape in gate_up_shapes:
+            _assert_contiguous_gate_up(shape, hidden, inter, model_type)
     else:
         logger.info(f"No fused expert tensors under a rewritable container spelling in {in_dir} — copying through.")
 
-    input_shards = checkpoint_shard_files(in_dir)
     # Peak RAM is about the largest bank plus its split copies, on top of staged parts; on disk about the input's size.
-    largest_tensor = max(
-        (header_nbytes(reader.get_slice(key)) for _shard, reader, key in iter_checkpoint_shard_entries(in_dir)),
-        default=0,
-    )
     with StreamingShardWriter(out_dir, max_shard_size, enabled=True) as writer:
         preflight_resource_warning(
             "unfuse_moe_experts",

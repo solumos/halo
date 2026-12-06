@@ -8,7 +8,7 @@ from transformers import ProcessorMixin
 from transformers.data.data_collator import DataCollatorMixin
 
 from halo.data.pipeline.preferences import MARGIN_COLUMN, VLM_PREFERENCE_COLUMNS
-from halo.data.vlm_render import reject_over_length_vlm_batch, run_vlm_processor
+from halo.data.vlm_render import dedup_repeated_vlm_images, reject_over_length_vlm_batch, run_vlm_processor
 
 
 @dataclass
@@ -32,7 +32,8 @@ class DataCollatorForVLMPreference(DataCollatorMixin):
         texts = [example["chosen_text"] for example in examples] + [example["rejected_text"] for example in examples]
         per_row_images = [list(example.get("images") or []) for example in examples]
 
-        batch = dict(run_vlm_processor(self.processor, texts, per_row_images + per_row_images, padding=True))
+        with dedup_repeated_vlm_images(self.processor):
+            batch = dict(run_vlm_processor(self.processor, texts, per_row_images + per_row_images, padding=True))
         # The dataset map drops rows whose text alone is over budget; this catches rows image expansion pushes over it.
         reject_over_length_vlm_batch(batch, self.max_length, "preference batch")
         if MARGIN_COLUMN in examples[0]:

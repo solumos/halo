@@ -31,7 +31,6 @@ def _moe_routing_fwd_kernel(
     topk_idx_ptr,
     raw_scores_ptr,
     topk_weights_ptr,
-    saved_scores_ptr,
     num_experts,
     norm_eps,
     routed_scaling_factor,
@@ -43,7 +42,6 @@ def _moe_routing_fwd_kernel(
     HAS_BIAS: tl.constexpr,
     NORM_TOPK_PROB: tl.constexpr,
     SAVE_FOR_BWD: tl.constexpr,
-    SAVE_SCORES: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
     row_stride = E_PAD if EVEN_E else num_experts
@@ -65,16 +63,6 @@ def _moe_routing_fwd_kernel(
         if not EVEN_E:
             exp_l = tl.where(col_mask, exp_l, 0.0)
         scores = exp_l / tl.sum(exp_l, axis=0)
-        if SAVE_SCORES:
-            if EVEN_E:
-                tl.store(saved_scores_ptr + row * row_stride + cols, scores, eviction_policy="evict_first")
-            else:
-                tl.store(
-                    saved_scores_ptr + row * row_stride + cols,
-                    scores,
-                    mask=col_mask,
-                    eviction_policy="evict_first",
-                )
     else:
         scores = tl.sigmoid(logits)
         if not EVEN_E:
@@ -129,7 +117,7 @@ def _moe_routing_bwd_kernel(
     grad_weights_ptr,
     topk_idx_ptr,
     raw_scores_ptr,
-    saved_scores_ptr,
+    logits_ptr,
     grad_logits_ptr,
     num_experts,
     norm_eps,
@@ -138,8 +126,8 @@ def _moe_routing_bwd_kernel(
     E_PAD: tl.constexpr,
     EVEN_E: tl.constexpr,
     USE_SOFTMAX: tl.constexpr,
-    HAS_SAVED_SCORES: tl.constexpr,
     NORM_TOPK_PROB: tl.constexpr,
+    HAS_LOGITS: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
     row_stride = E_PAD if EVEN_E else num_experts
@@ -148,31 +136,45 @@ def _moe_routing_bwd_kernel(
         col_mask = cols < num_experts
 
     base_k = row * TOP_K
-    denom = norm_eps
+    sum_r = 0.0
     weighted_dot = 0.0
     if NORM_TOPK_PROB:
         for k in tl.static_range(TOP_K):
             gw_k = tl.load(grad_weights_ptr + base_k + k).to(tl.float32) * routed_scaling_factor
             r_k = tl.load(raw_scores_ptr + base_k + k).to(tl.float32)
-            denom += r_k
+            sum_r += r_k
             weighted_dot += gw_k * r_k
+    denom = sum_r + norm_eps
     inv_denom = 1.0 / denom if NORM_TOPK_PROB else 1.0
     dot_term = weighted_dot * inv_denom if NORM_TOPK_PROB else 0.0
 
     if USE_SOFTMAX:
-        if HAS_SAVED_SCORES:
-            # Full-E softmax Jacobian: dL/d_logit_e = p_e * (dL/dp_e - sum_m p_m * dL/dp_m).
+        # Under normalized top-k softmax, dot = sum_k r_k * d_raw_k = dot_term * (denom - sum_r) / denom.
+        # Whenever HAS_LOGITS is False (norm_eps == 0.0) or denom == sum_r in fp32 (all finite rows with
+        # sum_r >= ~1.7e-13 at eps=1e-20), dot == 0 identically and we never read logits_ptr (including on NaN rows).
+        if NORM_TOPK_PROB and ((not HAS_LOGITS) or (denom == sum_r)):
+            d_logits = tl.zeros([E_PAD], dtype=tl.float32)
+            for k in tl.static_range(TOP_K):
+                idx_k = tl.load(topk_idx_ptr + base_k + k)
+                gw_k = tl.load(grad_weights_ptr + base_k + k).to(tl.float32) * routed_scaling_factor
+                r_k = tl.load(raw_scores_ptr + base_k + k).to(tl.float32)
+                dr_k = (gw_k - dot_term) * inv_denom
+                d_logits = tl.where(cols == idx_k, r_k * dr_k, d_logits)
+        else:
             if EVEN_E:
-                scores = tl.load(saved_scores_ptr + row * row_stride + cols, eviction_policy="evict_first").to(
-                    tl.float32
-                )
+                logits = tl.load(logits_ptr + row * row_stride + cols, eviction_policy="evict_first").to(tl.float32)
+                max_l = tl.max(logits, axis=0)
+                exp_l = tl.exp(logits - max_l)
             else:
-                scores = tl.load(
-                    saved_scores_ptr + row * row_stride + cols,
+                logits = tl.load(
+                    logits_ptr + row * row_stride + cols,
                     mask=col_mask,
-                    other=0.0,
+                    other=float("-inf"),
                     eviction_policy="evict_first",
                 ).to(tl.float32)
+                max_l = tl.max(logits, axis=0)
+                exp_l = tl.where(col_mask, tl.exp(logits - max_l), 0.0)
+            scores = exp_l / tl.sum(exp_l, axis=0)
             dot = 0.0
             d_scores = tl.zeros([E_PAD], dtype=tl.float32)
             for k in tl.static_range(TOP_K):
@@ -183,15 +185,6 @@ def _moe_routing_bwd_kernel(
                 dot += r_k * dr_k
                 d_scores = tl.where(cols == idx_k, dr_k, d_scores)
             d_logits = scores * (d_scores - dot)
-        else:
-            # Degree-0 homogeneous top-k normalized softmax (eps == 0 or no-bias eps <= 1e-12): dot == 0 identically.
-            d_logits = tl.zeros([E_PAD], dtype=tl.float32)
-            for k in tl.static_range(TOP_K):
-                idx_k = tl.load(topk_idx_ptr + base_k + k)
-                gw_k = tl.load(grad_weights_ptr + base_k + k).to(tl.float32) * routed_scaling_factor
-                r_k = tl.load(raw_scores_ptr + base_k + k).to(tl.float32)
-                dr_k = (gw_k - dot_term) * inv_denom
-                d_logits = tl.where(cols == idx_k, r_k * dr_k, d_logits)
     else:
         d_logits = tl.zeros([E_PAD], dtype=tl.float32)
         for k in tl.static_range(TOP_K):
@@ -207,11 +200,6 @@ def _moe_routing_bwd_kernel(
         tl.store(grad_logits_ptr + row * row_stride + cols, d_logits, mask=col_mask)
 
 
-def _needs_saved_softmax_scores(use_softmax: bool, has_bias: bool, norm_topk_prob: bool, norm_eps: float) -> bool:
-    """True when full-E softmax backward needs ``saved_scores`` (skip when ``dot == 0`` identically in fp32)."""
-    return use_softmax and not (norm_topk_prob and (norm_eps == 0.0 or (not has_bias and norm_eps <= 1e-12)))
-
-
 def _launch_moe_routing_fwd(
     router_logits: torch.Tensor,
     bias: torch.Tensor | None,
@@ -222,25 +210,19 @@ def _launch_moe_routing_fwd(
     routed_scaling_factor: float,
     *,
     save_for_bwd: bool,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
-    logits_c = router_logits.contiguous()
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor]:
+    logits_c = router_logits if router_logits.is_contiguous() else router_logits.contiguous()
     n_tokens, num_experts = logits_c.shape
     device = logits_c.device
     has_bias = bias is not None
-    save_scores = save_for_bwd and _needs_saved_softmax_scores(use_softmax, has_bias, norm_topk_prob, norm_eps)
 
     topk_idx = torch.empty((n_tokens, top_k), dtype=torch.long, device=device)
     topk_weights = torch.empty((n_tokens, top_k), dtype=torch.float32, device=device)
     raw_scores = torch.empty((n_tokens, top_k), dtype=torch.float32, device=device) if save_for_bwd else None
-    saved_scores = torch.empty((n_tokens, num_experts), dtype=torch.float32, device=device) if save_scores else None
 
     if n_tokens > 0:
-        e_pad = max(16, triton.next_power_of_2(num_experts))
-        k_pad = max(4, triton.next_power_of_2(top_k))
-        num_warps = _routing_num_warps(e_pad, use_softmax=use_softmax)
-        bias_c = bias.contiguous() if has_bias else logits_c
+        bias_c = (bias if bias.is_contiguous() else bias.contiguous()) if has_bias else logits_c
         raw_buf = raw_scores if raw_scores is not None else topk_weights
-        saved_buf = saved_scores if saved_scores is not None else logits_c
         dev_idx = (device.index or 0) if device.type == "cuda" else -1
         align_or = (
             logits_c.data_ptr()
@@ -248,41 +230,39 @@ def _launch_moe_routing_fwd(
             | topk_idx.data_ptr()
             | raw_buf.data_ptr()
             | topk_weights.data_ptr()
-            | saved_buf.data_ptr()
         ) & 15
-        fwd_key = (
+        cache_key = (
             _moe_routing_fwd_kernel,
             dev_idx,
             logits_c.dtype,
             bias_c.dtype,
-            saved_buf.dtype,
             num_experts,
             top_k,
             use_softmax,
             has_bias,
             norm_topk_prob,
             save_for_bwd,
-            save_scores,
         )
-        fwd_args = (
+        runtime_args = (
             logits_c,
             bias_c,
             topk_idx,
             raw_buf,
             topk_weights,
-            saved_buf,
             num_experts,
             float(norm_eps),
             float(routed_scaling_factor),
         )
-        if not try_direct_launch(_moe_routing_fwd_kernel, n_tokens, 1, 1, fwd_key, dev_idx, align_or, fwd_args):
+        if not try_direct_launch(_moe_routing_fwd_kernel, n_tokens, 1, 1, cache_key, dev_idx, align_or, runtime_args):
+            e_pad = max(16, triton.next_power_of_2(num_experts))
+            k_pad = max(4, triton.next_power_of_2(top_k))
             launch_triton_kernel(
                 _moe_routing_fwd_kernel,
                 (n_tokens,),
-                fwd_key,
+                cache_key,
                 dev_idx,
                 align_or,
-                fwd_args,
+                runtime_args,
                 {
                     "TOP_K": top_k,
                     "K_PAD": k_pad,
@@ -292,11 +272,10 @@ def _launch_moe_routing_fwd(
                     "HAS_BIAS": has_bias,
                     "NORM_TOPK_PROB": norm_topk_prob,
                     "SAVE_FOR_BWD": save_for_bwd,
-                    "SAVE_SCORES": save_scores,
-                    "num_warps": num_warps,
+                    "num_warps": _routing_num_warps(e_pad, use_softmax=use_softmax),
                 },
             )
-    return topk_idx, topk_weights, raw_scores, saved_scores
+    return topk_idx, topk_weights, raw_scores, logits_c
 
 
 class _FusedMoERouting(torch.autograd.Function):
@@ -313,7 +292,7 @@ class _FusedMoERouting(torch.autograd.Function):
         norm_eps: float,
         routed_scaling_factor: float,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        topk_idx, topk_weights, raw_scores, saved_scores = _launch_moe_routing_fwd(
+        topk_idx, topk_weights, raw_scores, logits_c = _launch_moe_routing_fwd(
             router_logits,
             bias,
             top_k,
@@ -323,11 +302,12 @@ class _FusedMoERouting(torch.autograd.Function):
             routed_scaling_factor,
             save_for_bwd=True,
         )
-        ctx.save_for_backward(topk_idx, raw_scores, saved_scores)
-        ctx.num_experts = router_logits.shape[1]
+        # Save logits_c (already allocated by router linear) only when softmax backward may need exact recompute.
+        need_logits = use_softmax and not (norm_topk_prob and norm_eps == 0.0)
+        ctx.save_for_backward(topk_idx, raw_scores, logits_c if need_logits else None)
+        ctx.num_experts = logits_c.shape[1]
         ctx.top_k = top_k
         ctx.use_softmax = use_softmax
-        ctx.has_saved_scores = saved_scores is not None
         ctx.norm_topk_prob = norm_topk_prob
         ctx.norm_eps = float(norm_eps)
         ctx.routed_scaling_factor = float(routed_scaling_factor)
@@ -341,62 +321,64 @@ class _FusedMoERouting(torch.autograd.Function):
     def backward(ctx, _idx_grad, grad_weights):
         if grad_weights is None or not ctx.needs_input_grad[0]:
             return None, None, None, None, None, None, None
-        topk_idx, raw_scores, saved_scores = ctx.saved_tensors
+        topk_idx, raw_scores, saved_logits = ctx.saved_tensors
         grad_w_c = grad_weights if grad_weights.is_contiguous() else grad_weights.contiguous()
         n_tokens = grad_w_c.shape[0]
         num_experts = ctx.num_experts
         grad_logits = torch.empty((n_tokens, num_experts), dtype=ctx.logits_dtype, device=grad_w_c.device)
 
         if n_tokens > 0:
-            e_pad = max(16, triton.next_power_of_2(num_experts))
-            num_warps = _routing_num_warps(e_pad, use_softmax=ctx.use_softmax)
-            saved_buf = saved_scores if ctx.has_saved_scores else grad_w_c
+            has_logits = saved_logits is not None
+            logits_buf = saved_logits if has_logits else grad_logits
             dev_idx = (grad_w_c.device.index or 0) if grad_w_c.device.type == "cuda" else -1
             align_or = (
                 grad_w_c.data_ptr()
                 | topk_idx.data_ptr()
                 | raw_scores.data_ptr()
-                | saved_buf.data_ptr()
+                | logits_buf.data_ptr()
                 | grad_logits.data_ptr()
             ) & 15
-            bwd_key = (
+            cache_key = (
                 _moe_routing_bwd_kernel,
                 dev_idx,
                 grad_w_c.dtype,
-                saved_buf.dtype,
+                logits_buf.dtype,
                 grad_logits.dtype,
                 num_experts,
                 ctx.top_k,
                 ctx.use_softmax,
-                ctx.has_saved_scores,
                 ctx.norm_topk_prob,
+                has_logits,
             )
-            bwd_args = (
+            runtime_args = (
                 grad_w_c,
                 topk_idx,
                 raw_scores,
-                saved_buf,
+                logits_buf,
                 grad_logits,
                 num_experts,
                 ctx.norm_eps,
                 ctx.routed_scaling_factor,
             )
-            if not try_direct_launch(_moe_routing_bwd_kernel, n_tokens, 1, 1, bwd_key, dev_idx, align_or, bwd_args):
+            if not try_direct_launch(
+                _moe_routing_bwd_kernel, n_tokens, 1, 1, cache_key, dev_idx, align_or, runtime_args
+            ):
+                e_pad = max(16, triton.next_power_of_2(num_experts))
                 launch_triton_kernel(
                     _moe_routing_bwd_kernel,
                     (n_tokens,),
-                    bwd_key,
+                    cache_key,
                     dev_idx,
                     align_or,
-                    bwd_args,
+                    runtime_args,
                     {
                         "TOP_K": ctx.top_k,
                         "E_PAD": e_pad,
                         "EVEN_E": num_experts == e_pad,
                         "USE_SOFTMAX": ctx.use_softmax,
-                        "HAS_SAVED_SCORES": ctx.has_saved_scores,
                         "NORM_TOPK_PROB": ctx.norm_topk_prob,
-                        "num_warps": num_warps,
+                        "HAS_LOGITS": has_logits,
+                        "num_warps": _routing_num_warps(e_pad, use_softmax=ctx.use_softmax),
                     },
                 )
 
@@ -458,13 +440,14 @@ def warm_moe_routing_kernels(
             norm_eps=norm_eps,
             routed_scaling_factor=routed_scaling_factor,
         )
-    _, weights = fused_moe_routing(
-        logits,
-        bias=bias,
-        top_k=top_k,
-        use_softmax=use_softmax,
-        norm_topk_prob=norm_topk_prob,
-        norm_eps=norm_eps,
-        routed_scaling_factor=routed_scaling_factor,
-    )
-    torch.autograd.grad(weights.sum(), logits)
+    with torch.enable_grad():
+        _, weights = fused_moe_routing(
+            logits,
+            bias=bias,
+            top_k=top_k,
+            use_softmax=use_softmax,
+            norm_topk_prob=norm_topk_prob,
+            norm_eps=norm_eps,
+            routed_scaling_factor=routed_scaling_factor,
+        )
+        torch.autograd.grad(weights.sum(), logits)

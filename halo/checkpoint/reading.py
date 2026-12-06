@@ -388,9 +388,36 @@ def iter_checkpoint_tensors(
     checkpoint_dir: str, predicate: Callable[[str], bool] | None = None
 ) -> Iterator[tuple[str, torch.Tensor]]:
     """Yield ``(key, tensor)`` for the keys ``predicate`` accepts, judged before the tensor is read."""
-    for _shard, reader, key in iter_checkpoint_shard_entries(checkpoint_dir):
-        if predicate is None or predicate(key):
-            yield key, reader.get_tensor(key)
+    if predicate is not None:
+        reject_partial_checkpoint(checkpoint_dir)
+        layout = resolve_checkpoint_weights(checkpoint_dir)
+        weight_map = layout.index.get("weight_map") if isinstance(layout.index, dict) else None
+        if isinstance(weight_map, dict) and layout.shard_files:
+            keys_by_shard: dict[str, list[str]] = {name: [] for name in layout.shard_files}
+            for key, shard_name in weight_map.items():
+                bucket = keys_by_shard.get(shard_name)
+                if bucket is not None:
+                    bucket.append(key)
+            for shard_name in layout.shard_files:
+                matched = [key for key in keys_by_shard[shard_name] if predicate(key)]
+                if not matched:
+                    continue
+                with safe_open(layout.path(shard_name), framework="pt") as reader:
+                    for key in matched:
+                        yield key, reader.get_tensor(key)
+            return
+        for _shard, reader, key in iter_checkpoint_shard_entries(checkpoint_dir):
+            if predicate(key):
+                yield key, reader.get_tensor(key)
+        return
+
+    shards = checkpoint_shard_files(checkpoint_dir)
+    for idx, shard in enumerate(shards):
+        if idx + 1 < len(shards):
+            advise_willneed(shards[idx + 1])
+        with safe_open(shard, framework="pt") as reader:
+            for key in reader.keys():  # noqa: SIM118 - safe_open has .keys() but is not a mapping
+                yield key, reader.get_tensor(key)
 
 
 def header_numel(header) -> int:

@@ -52,7 +52,9 @@ def cap_tests(
     large_slots = max_large_tests
     for test in tests:
         inp, out = test.get("input") or "", test.get("output") or ""
-        size = len(inp.encode("utf-8")) + len(out.encode("utf-8"))
+        size = (len(inp) if inp.isascii() else len(inp.encode("utf-8"))) + (
+            len(out) if out.isascii() else len(out.encode("utf-8"))
+        )
         if size > max_test_bytes:
             if large_slots == 0 or size > max_large_bytes:
                 continue

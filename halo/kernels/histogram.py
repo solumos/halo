@@ -159,20 +159,30 @@ def _triton_masked_histogram_into(
         mask_flat = mask_flat.view(torch.uint8)
     tl_dtype = _triton_dtype(out.dtype)
     if size <= _MAX_PRIVATIZED_BINS:
-        num_bins = max(_MIN_PRIVATIZED_BINS, triton.next_power_of_2(size))
-        grid = (triton.cdiv(n_elements, _PRIVATIZED_BLOCK_N),)
-        _privatized_repeated_masked_histogram_kernel[grid](
-            flat,
-            mask_flat,
-            out,
-            n_elements,
-            num_tokens,
+        gx = triton.cdiv(n_elements, _PRIVATIZED_BLOCK_N)
+        dev_idx = (flat.device.index or 0) if flat.device.type == "cuda" else -1
+        key = (
+            _privatized_repeated_masked_histogram_kernel,
+            dev_idx,
+            flat.dtype,
+            mask_flat.dtype,
+            out.dtype,
             top_k,
             size,
-            BLOCK_N=_PRIVATIZED_BLOCK_N,
-            NUM_BINS=num_bins,
-            OUT_DTYPE=tl_dtype,
         )
+        align_or = ((flat.data_ptr() | mask_flat.data_ptr() | out.data_ptr()) & 15) | ((n_elements | num_tokens) >> 31)
+        args = (flat, mask_flat, out, n_elements, num_tokens, top_k, size)
+        if not try_direct_launch(_privatized_repeated_masked_histogram_kernel, gx, 1, 1, key, dev_idx, align_or, args):
+            num_bins = max(_MIN_PRIVATIZED_BINS, triton.next_power_of_2(size))
+            launch_triton_kernel(
+                _privatized_repeated_masked_histogram_kernel,
+                (gx,),
+                key,
+                dev_idx,
+                align_or,
+                args,
+                {"BLOCK_N": _PRIVATIZED_BLOCK_N, "NUM_BINS": num_bins, "OUT_DTYPE": tl_dtype},
+            )
         return out
     grid = (triton.cdiv(n_elements, _SCATTER_BLOCK_N),)
     _scatter_repeated_masked_histogram_kernel[grid](
