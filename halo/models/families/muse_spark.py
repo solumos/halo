@@ -96,9 +96,11 @@ def _fused_attn_proj_lora_fwd_impl(
     compute_dtype = _resolve_lora_dtype(x, a_param_dtype)
     x_lora = x_2d if x_2d.dtype == compute_dtype else x_2d.to(compute_dtype)
     ranks = (qa.shape[0], ka.shape[0], va.shape[0], ga.shape[0])
-    a_cat = torch.cat((qa, ka, va, ga), dim=0)
-    if a_cat.dtype != compute_dtype:
-        a_cat = a_cat.to(compute_dtype)
+    if a_param_dtype != compute_dtype:
+        a_cat = torch.empty((sum(ranks), qa.shape[1]), device=qa.device, dtype=compute_dtype)
+        torch.cat((qa, ka, va, ga), dim=0, out=a_cat)
+    else:
+        a_cat = torch.cat((qa, ka, va, ga), dim=0)
     h_all = F.linear(x_lora, a_cat)
     h_parts = h_all.split(ranks, dim=-1)
 

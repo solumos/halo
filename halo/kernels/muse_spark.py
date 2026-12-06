@@ -1004,32 +1004,49 @@ def _rms_norm_sigmoid_gate_bwd_kernel(
     inv_head_dim,
     WRITE_X: tl.constexpr,
     WRITE_GATE: tl.constexpr,
+    EVEN_D: tl.constexpr,
     ROWS_PER_CTA: tl.constexpr,
     SINGLE_PASS: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     x_dtype = x_ptr.dtype.element_ty
     if SINGLE_PASS:
-        row_offs = tl.program_id(0).to(tl.int64) * ROWS_PER_CTA + tl.arange(0, ROWS_PER_CTA)
+        row_base = tl.program_id(0).to(tl.int64) * ROWS_PER_CTA
+        row_offs = row_base + tl.arange(0, ROWS_PER_CTA)
         cols = tl.arange(0, BLOCK)
-        in_row = row_offs < n_rows
-        in_col = cols < head_dim
-        mask = in_row[:, None] & in_col[None, :]
         ptrs = row_offs[:, None] * head_dim + cols[None, :]
-        rstd = tl.load(rstd_ptr + row_offs, mask=in_row, other=0.0)
-        grad = tl.load(grad_ptr + ptrs, mask=mask, other=0.0).to(tl.float32)
-        x = tl.load(x_ptr + ptrs, mask=mask, other=0.0).to(tl.float32)
-        g = tl.load(gate_ptr + ptrs, mask=mask, other=0.0).to(tl.float32)
+        if EVEN_D and row_base + ROWS_PER_CTA <= n_rows:
+            rstd = tl.load(rstd_ptr + row_offs, eviction_policy="evict_first")
+            grad = tl.load(grad_ptr + ptrs, eviction_policy="evict_first").to(tl.float32)
+            x = tl.load(x_ptr + ptrs, eviction_policy="evict_first").to(tl.float32)
+            g = tl.load(gate_ptr + ptrs, eviction_policy="evict_first").to(tl.float32)
+            sig = tl.sigmoid(g).to(x_dtype).to(tl.float32)
+            gs = grad * sig
+            if WRITE_X:
+                coeff = rstd * rstd * rstd * (tl.sum(gs * x, axis=1) * inv_head_dim)
+                dx = gs * rstd[:, None] - x * coeff[:, None]
+                tl.store(dx_ptr + ptrs, dx.to(dx_ptr.dtype.element_ty), eviction_policy="evict_first")
+            if WRITE_GATE:
+                normed = (x * rstd[:, None]).to(x_dtype).to(tl.float32)
+                dgate = gs * normed * (1.0 - sig)
+                tl.store(dgate_ptr + ptrs, dgate.to(dgate_ptr.dtype.element_ty), eviction_policy="evict_first")
+            return
+        in_row = row_offs < n_rows
+        mask = in_row[:, None] if EVEN_D else (in_row[:, None] & (cols[None, :] < head_dim))
+        rstd = tl.load(rstd_ptr + row_offs, mask=in_row, other=0.0, eviction_policy="evict_first")
+        grad = tl.load(grad_ptr + ptrs, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+        x = tl.load(x_ptr + ptrs, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+        g = tl.load(gate_ptr + ptrs, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
         sig = tl.sigmoid(g).to(x_dtype).to(tl.float32)
         gs = grad * sig
         if WRITE_X:
             coeff = rstd * rstd * rstd * (tl.sum(gs * x, axis=1) * inv_head_dim)
             dx = gs * rstd[:, None] - x * coeff[:, None]
-            tl.store(dx_ptr + ptrs, dx.to(dx_ptr.dtype.element_ty), mask=mask)
+            tl.store(dx_ptr + ptrs, dx.to(dx_ptr.dtype.element_ty), mask=mask, eviction_policy="evict_first")
         if WRITE_GATE:
             normed = (x * rstd[:, None]).to(x_dtype).to(tl.float32)
             dgate = gs * normed * (1.0 - sig)
-            tl.store(dgate_ptr + ptrs, dgate.to(dgate_ptr.dtype.element_ty), mask=mask)
+            tl.store(dgate_ptr + ptrs, dgate.to(dgate_ptr.dtype.element_ty), mask=mask, eviction_policy="evict_first")
     else:
         row = tl.program_id(0).to(tl.int64)
         if row >= n_rows:
@@ -1688,6 +1705,7 @@ def _replay_sigmoid_router_bwd_kernel(
     routed_scaling_factor,
     norm_eps,
     TOP_K: tl.constexpr,
+    EVEN_H: tl.constexpr,
     BLOCK_H: tl.constexpr,
 ):
     # Fuses sigmoid-router top-k backward + sparse top_k gather-sum over L2-resident w0+w1 ([2*E, H] bf16; w2 is
@@ -1696,7 +1714,6 @@ def _replay_sigmoid_router_bwd_kernel(
     if row >= n_rows:
         return
     h_cols = tl.program_id(1).to(tl.int64) * BLOCK_H + tl.arange(0, BLOCK_H)
-    h_mask = h_cols < hidden
     row_k = row * TOP_K
     g_base = row * grad_stride
     denom = norm_eps
@@ -1709,20 +1726,37 @@ def _replay_sigmoid_router_bwd_kernel(
     inv_denom = 1.0 / denom
     mean_term = dot * inv_denom
     acc = tl.zeros((BLOCK_H,), dtype=tl.float32)
-    for k in tl.static_range(TOP_K):
-        s_k = tl.load(raw_scores_ptr + row_k + k).to(tl.float32)
-        g_k = tl.load(grad_tw_ptr + g_base + k).to(tl.float32) * routed_scaling_factor
-        d_s = (g_k - mean_term) * inv_denom
-        d_logit = d_s * s_k * (1.0 - s_k) * output_multiplier
-        expert = tl.load(topk_idx_ptr + row_k + k).to(tl.int64)
-        w0 = tl.load(
-            w_cat3_ptr + expert * hidden + h_cols, mask=h_mask, other=0.0, eviction_policy="evict_last"
-        ).to(tl.float32)
-        w1 = tl.load(
-            w_cat3_ptr + (n_experts + expert) * hidden + h_cols, mask=h_mask, other=0.0, eviction_policy="evict_last"
-        ).to(tl.float32)
-        acc += d_logit * (w0 + w1)
-    tl.store(dx_ptr + row * hidden + h_cols, acc.to(dx_ptr.dtype.element_ty), mask=h_mask, eviction_policy="evict_first")
+    if EVEN_H:
+        for k in tl.static_range(TOP_K):
+            s_k = tl.load(raw_scores_ptr + row_k + k).to(tl.float32)
+            g_k = tl.load(grad_tw_ptr + g_base + k).to(tl.float32) * routed_scaling_factor
+            d_s = (g_k - mean_term) * inv_denom
+            d_logit = d_s * s_k * (1.0 - s_k) * output_multiplier
+            expert = tl.load(topk_idx_ptr + row_k + k).to(tl.int64)
+            w0 = tl.load(w_cat3_ptr + expert * hidden + h_cols, eviction_policy="evict_last").to(tl.float32)
+            w1 = tl.load(w_cat3_ptr + (n_experts + expert) * hidden + h_cols, eviction_policy="evict_last").to(
+                tl.float32
+            )
+            acc += d_logit * (w0 + w1)
+        tl.store(dx_ptr + row * hidden + h_cols, acc.to(dx_ptr.dtype.element_ty), eviction_policy="evict_first")
+    else:
+        h_mask = h_cols < hidden
+        for k in tl.static_range(TOP_K):
+            s_k = tl.load(raw_scores_ptr + row_k + k).to(tl.float32)
+            g_k = tl.load(grad_tw_ptr + g_base + k).to(tl.float32) * routed_scaling_factor
+            d_s = (g_k - mean_term) * inv_denom
+            d_logit = d_s * s_k * (1.0 - s_k) * output_multiplier
+            expert = tl.load(topk_idx_ptr + row_k + k).to(tl.int64)
+            w0 = tl.load(
+                w_cat3_ptr + expert * hidden + h_cols, mask=h_mask, other=0.0, eviction_policy="evict_last"
+            ).to(tl.float32)
+            w1 = tl.load(
+                w_cat3_ptr + (n_experts + expert) * hidden + h_cols, mask=h_mask, other=0.0, eviction_policy="evict_last"
+            ).to(tl.float32)
+            acc += d_logit * (w0 + w1)
+        tl.store(
+            dx_ptr + row * hidden + h_cols, acc.to(dx_ptr.dtype.element_ty), mask=h_mask, eviction_policy="evict_first"
+        )
 
 
 def _centered_rms_norm_fwd_impl(
@@ -2652,6 +2686,7 @@ class _RMSNormSigmoidGate(torch.autograd.Function):
             else:
                 block, single_pass, num_warps = _norm_launch(head_dim)
                 gx = n_rows
+            even_d = single_pass and head_dim == block
             dev_idx = (x_2d.device.index or 0) if x_2d.is_cuda else -1
             align_or = (
                 (
@@ -2673,6 +2708,7 @@ class _RMSNormSigmoidGate(torch.autograd.Function):
                 head_dim,
                 write_x,
                 write_gate,
+                even_d,
                 rows_per_cta,
                 single_pass,
                 block,
@@ -2690,6 +2726,7 @@ class _RMSNormSigmoidGate(torch.autograd.Function):
                     {
                         "WRITE_X": write_x,
                         "WRITE_GATE": write_gate,
+                        "EVEN_D": even_d,
                         "ROWS_PER_CTA": rows_per_cta,
                         "SINGLE_PASS": single_pass,
                         "BLOCK": block,
@@ -3594,6 +3631,7 @@ class _ReplayFrozenSigmoidRouter(torch.autograd.Function):
             s_2d = s.contiguous()
             block_h = 2048 if hidden >= 2048 else min(1024, triton.next_power_of_2(hidden))
             num_warps = 8 if block_h >= 2048 else 4
+            even_h = (hidden % block_h) == 0
             gy = triton.cdiv(hidden, block_h)
             dev_idx = (s_2d.device.index or 0) if s_2d.is_cuda else -1
             align_or = (
@@ -3610,6 +3648,7 @@ class _ReplayFrozenSigmoidRouter(torch.autograd.Function):
                 n_experts,
                 hidden,
                 top_k,
+                even_h,
                 block_h,
                 num_warps,
             )
@@ -3635,7 +3674,7 @@ class _ReplayFrozenSigmoidRouter(torch.autograd.Function):
                     dev_idx,
                     align_or,
                     args,
-                    {"TOP_K": top_k, "BLOCK_H": block_h, "num_warps": num_warps},
+                    {"TOP_K": top_k, "EVEN_H": even_h, "BLOCK_H": block_h, "num_warps": num_warps},
                 )
         return dx, None, None, None, None, None, None
 

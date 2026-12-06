@@ -217,5 +217,25 @@ def test_select_o_lora_split_h_policy():
     assert ms_kernels._select_o_lora_split_h(1024, 48) == 2
 
 
+def test_fused_attn_proj_lora_cat_cast_out(monkeypatch):
+    monkeypatch.setattr(family, "_resolve_lora_dtype", lambda _x, _d: torch.bfloat16)
+    x = torch.randn(2, 4, 16, dtype=torch.bfloat16)
+    wq = torch.randn(16, 16, dtype=torch.bfloat16)
+    wk = torch.randn(8, 16, dtype=torch.bfloat16)
+    wv = torch.randn(8, 16, dtype=torch.bfloat16)
+    wg = torch.randn(16, 16, dtype=torch.bfloat16)
+    qa, ka, va, ga = (torch.randn(4, 16, dtype=torch.float32) for _ in range(4))
+    qb = torch.randn(16, 4, dtype=torch.float32)
+    kb = torch.randn(8, 4, dtype=torch.float32)
+    vb = torch.randn(8, 4, dtype=torch.float32)
+    gb = torch.randn(16, 4, dtype=torch.float32)
+    outs, _, _, a_cat, _, _, _, _, _ = family._fused_attn_proj_lora_fwd_impl(
+        x, wq, wk, wv, wg, None, None, None, None, qa, ka, va, ga, qb, kb, vb, gb, (2.0, 2.0, 2.0, 2.0)
+    )
+    assert a_cat.dtype == torch.bfloat16
+    assert torch.equal(a_cat, torch.cat((qa, ka, va, ga), dim=0).to(torch.bfloat16))
+    assert len(outs) == 4 and outs[0].shape == (2, 4, 16)
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
