@@ -1,6 +1,7 @@
 """The guard on a toolkit replacement written against one upstream release (transformers, PEFT), so a release that
 moved what it replaces fails at load."""
 
+import contextlib
 import functools
 import inspect
 import weakref
@@ -39,10 +40,8 @@ def resolve_cache_name(forward) -> str:
         return cached
     parameters = inspect.signature(forward).parameters
     name = next((candidate for candidate in ("cache", *_LEGACY_CACHE_NAMES) if candidate in parameters), "cache")
-    try:
+    with contextlib.suppress(TypeError):
         _cache_name_by_fn[key] = name
-    except TypeError:
-        pass
     return name
 
 

@@ -740,7 +740,7 @@ def _mla_qkv_rope_scale_expand_bwd_kernel(
             _store_opt_mask(dk_rot_tok_ptr + HALF_ROPE + j, dk2, j_mask, EVEN_DIMS, False)
         return
 
-    if SINGLE_BATCH:
+    if SINGLE_BATCH:  # noqa: SIM108
         pos_off = token * pos_s_stride
     else:
         pos_off = batch_idx * pos_b_stride + seq_idx * pos_s_stride
