@@ -167,7 +167,7 @@ def uses_ep_skip_combine_replay_cache() -> bool:
 def uses_ep_slice_mm() -> bool:
     """Whether small-local-expert grouped GEMMs dispatch contiguous per-expert ``torch.mm`` slices when ``recv_counts``
     is known on host."""
-    return env_flag("HALO_EP_SLICE_MM", False)
+    return env_flag("HALO_EP_SLICE_MM", True)
 
 
 def uses_fused_moe_routing() -> bool:

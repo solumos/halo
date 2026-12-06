@@ -526,6 +526,8 @@ def _is_non_chaining_hook(hook) -> bool:
 
 
 def _has_only_chaining_safe_hooks(module: nn.Module) -> bool:
+    if nn.modules.module._global_forward_pre_hooks or nn.modules.module._global_forward_hooks:
+        return False
     for hook_map in (
         module._forward_hooks,
         module._forward_pre_hooks,
@@ -654,10 +656,12 @@ def _resolve_synthesized_rotary(
     inv_freq = getattr(rotary_emb, "inv_freq", None)
     can_cache = (
         not torch.compiler.is_compiling()
+        and not torch.is_inference_mode_enabled()
         and type(rotary_emb) is mistral4_modeling.Mistral4RotaryEmbedding
         and _has_no_hooks(rotary_emb)
         and isinstance(inv_freq, torch.Tensor)
         and not inv_freq.requires_grad
+        and not inv_freq.is_inference()
         and (device.type != "cuda" or not torch.cuda.is_current_stream_capturing())
     )
     key = None
@@ -690,6 +694,9 @@ def _resolve_synthesized_rotary(
         and isinstance(position_embeddings[1], torch.Tensor)
         and not position_embeddings[0].requires_grad
         and not position_embeddings[1].requires_grad
+        and not position_ids.is_inference()
+        and not position_embeddings[0].is_inference()
+        and not position_embeddings[1].is_inference()
     ):
         cos, sin = position_embeddings
         setattr(
