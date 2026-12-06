@@ -312,30 +312,6 @@ def to_rl_row(row: dict, adapter) -> dict:
     }
 
 
-def _normalize_split_batch(batch: dict[str, list], *, normalize) -> dict[str, list]:
-    """Batched wrapper around ``adapter.normalize`` preserving row-wise partial-dict update semantics."""
-    keys = tuple(batch.keys())
-    n_rows = len(batch[keys[0]]) if keys else 0
-    if n_rows == 0:
-        return {}
-    updates: dict[str, list] = {}
-    for idx in range(n_rows):
-        row = {k: batch[k][idx] for k in keys}
-        res = normalize(row)
-        if not isinstance(res, dict):
-            raise TypeError(f"adapter.normalize must return a dict, got {type(res).__name__}")
-        for k, v in res.items():
-            col = updates.get(k)
-            if col is None:
-                col = list(batch[k][:idx]) if k in batch else [None] * idx
-                updates[k] = col
-            col.append(v)
-        for k, col in updates.items():
-            if len(col) <= idx:
-                col.append(batch[k][idx] if k in batch else None)
-    return updates
-
-
 def _stage_splits(ds: DatasetDict, adapter, args: argparse.Namespace, num_proc: int | None) -> dict[str, Dataset]:
     exact, prefixes = load_exclusions(args.exclude_keys)
     tests_table = load_tests_table(args.tests_table) if args.tests_table else None
@@ -343,13 +319,7 @@ def _stage_splits(ds: DatasetDict, adapter, args: argparse.Namespace, num_proc: 
     staged = {}
     for split, split_ds in ds.items():
         if adapter.normalize is not None:
-            split_ds = split_ds.map(
-                _normalize_split_batch,
-                batched=True,
-                fn_kwargs={"normalize": adapter.normalize},
-                num_proc=num_proc,
-                desc=f"normalize[{split}]",
-            )
+            split_ds = split_ds.map(adapter.normalize, num_proc=num_proc, desc=f"normalize[{split}]")
         if exact or prefixes:
             excluded = _filter_excluded_ids(split_ds, exact, prefixes)
             report_rejected_rows(len(split_ds), len(excluded), f"exclude[{split}]")

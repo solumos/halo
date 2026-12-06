@@ -24,7 +24,6 @@ from halo.entrypoints import code_contests_regrade, code_pool_preparation
 from halo.entrypoints.code_contests_eval import build_examples, resolve_selection
 from halo.entrypoints.code_pool_preparation import (
     RATING_BANDS,
-    _normalize_split_batch,
     band_configs,
     band_of,
     carve_holdout,
@@ -510,36 +509,6 @@ def test_the_pool_reads_a_rating_only_the_adapter_derives(monkeypatch, tmp_path)
     adapter = dataclasses.replace(CODE_DATASET_ADAPTERS["codeforces"], normalize=lambda row: {"rating": 1200})
     monkeypatch.setitem(CODE_DATASET_ADAPTERS, "codeforces", adapter)
     assert _prepare(monkeypatch, tmp_path, raw, "derived", "--min_rating", "1000")["train"]["id"] == ["cf-2"]
-
-
-def test_batched_normalize_matches_rowwise_partial_updates():
-    """Partial dict updates on existing columns plus consistent new columns match row-wise HF ``Dataset.map``."""
-
-    def _sparse_normalize(row: dict) -> dict:
-        if row["id"] == "cf-0":
-            return {"rating": 900, "extra_note": "low"}
-        if row["id"] == "cf-1":
-            return {"extra_note": None}
-        return {"tags": ["dp"], "extra_note": "high"}
-
-    ds = Dataset.from_list(_ROWS)
-    expected = ds.map(_sparse_normalize)
-    got = ds.map(_normalize_split_batch, batched=True, fn_kwargs={"normalize": _sparse_normalize})
-    assert got.column_names == expected.column_names
-    assert got.to_list() == expected.to_list()
-
-    # Existing-column-only sparse updates including empty dict {} preserve untouched values identically.
-    def _existing_only(row: dict) -> dict:
-        if row["id"] == "cf-0":
-            return {"rating": 900}
-        if row["id"] == "cf-1":
-            return {}
-        return {"tags": ["math"]}
-
-    expected_ex = ds.map(_existing_only)
-    got_ex = ds.map(_normalize_split_batch, batched=True, fn_kwargs={"normalize": _existing_only})
-    assert got_ex.column_names == expected_ex.column_names
-    assert got_ex.to_list() == expected_ex.to_list()
 
 
 def test_the_pool_drops_examples_only_problems_unless_asked(monkeypatch, tmp_path):

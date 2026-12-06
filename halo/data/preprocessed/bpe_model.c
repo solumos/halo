@@ -681,7 +681,8 @@ typedef struct {
 static void team_ascii_pair_fn(int32_t tid, int32_t nt, void *ctx) {
     AsciiPairPhaseCtx *c = (AsciiPairPhaseCtx *)ctx;
     for (int32_t t = tid; t < c->m_nslices; t += nt) {
-        bpe_free_merge_segs(c->mtasks[t].seg_recs);
+        free(c->mtasks[t].recs);
+        c->mtasks[t].recs = NULL;
     }
     if (c->model->ascii_pair) {
         int r0 = (tid * 128) / nt;
@@ -692,7 +693,6 @@ static void team_ascii_pair_fn(int32_t tid, int32_t nt, void *ctx) {
 
 typedef struct {
     DirectDecodeTask *tasks;
-    VocabSliceTask   *vtasks;
     int32_t           n;
     uint8_t          *arena_dst;
 } DirectPhaseCtx;
@@ -710,7 +710,6 @@ static void team_direct_copy_fn(int32_t tid, int32_t nt, void *ctx) {
         }
         free(c->tasks[t].arena.buf);
         c->tasks[t].arena.buf = NULL;
-        bpe_free_raw_vocab_segs(c->vtasks[t].seg_recs);
     }
 }
 
@@ -935,16 +934,12 @@ BpeModel *bpe_model_create(
         for (uint32_t s = 0; s < 16u; s++) v_unique_count += itasks[s].unique_inserted;
     } else {
         for (int32_t t = 0; t < v_nslices; t++) {
-            for (int b = 0; b < 16; b++) {
-                const RawVocabRec *recs = vtasks[t].seg_recs[b];
-                size_t n = vtasks[t].seg_counts[b];
-                for (size_t i = 0; i < n; i++) {
-                    v_unique_count += (size_t)bpe_vocab_seg_insert(
-                        v_map, v_seg_mask, v_seg_shift, v_seg_and, v_arena_buf,
-                        vtasks[t].arena_base + recs[i].off, recs[i].len,
-                        recs[i].id, recs[i].hash
-                    );
-                }
+            for (size_t i = 0; i < vtasks[t].count; i++) {
+                v_unique_count += (size_t)bpe_vocab_seg_insert(
+                    v_map, v_seg_mask, v_seg_shift, v_seg_and, v_arena_buf,
+                    vtasks[t].arena_base + vtasks[t].recs[i].off, vtasks[t].recs[i].len,
+                    vtasks[t].recs[i].id, vtasks[t].recs[i].hash
+                );
             }
         }
     }
@@ -1102,7 +1097,7 @@ BpeModel *bpe_model_create(
             dtasks[t].is_sp_mode = is_sp_mode;
             dtasks[t].verify_merges = (is_sp_mode || !m->ignore_merges) ? 1 : 0;
         }
-        DirectPhaseCtx dp_ctx = {dtasks, vtasks, v_nslices, NULL};
+        DirectPhaseCtx dp_ctx = {dtasks, v_nslices, NULL};
         bpe_team_run(&team, team_direct_decode_fn, &dp_ctx);
 
         size_t d_total_arena = 0, d_count = 0;
@@ -1121,22 +1116,23 @@ BpeModel *bpe_model_create(
         if (d_err || (m->ignore_merges && d_overflow)) {
             for (int32_t t = 0; t < v_nslices; t++) {
                 free(dtasks[t].arena.buf);
-                bpe_free_raw_vocab_segs(dtasks[t].seg_recs);
+                free(dtasks[t].recs);
             }
             goto fail_all;
         }
         if (d_count == 0 || d_overflow) {
             for (int32_t t = 0; t < v_nslices; t++) {
                 free(dtasks[t].arena.buf);
-                bpe_free_raw_vocab_segs(dtasks[t].seg_recs);
-                bpe_free_raw_vocab_segs(vtasks[t].seg_recs);
+                free(dtasks[t].recs);
+                free(vtasks[t].recs);
+                vtasks[t].recs = NULL;
             }
         } else {
             m->direct_arena = (uint8_t *)malloc(d_total_arena ? d_total_arena : 1u);
             if (!m->direct_arena) {
                 for (int32_t t = 0; t < v_nslices; t++) {
                     free(dtasks[t].arena.buf);
-                    bpe_free_raw_vocab_segs(dtasks[t].seg_recs);
+                    free(dtasks[t].recs);
                 }
                 goto fail_all;
             }
@@ -1153,7 +1149,7 @@ BpeModel *bpe_model_create(
                     (size_t)d_seg_sz * 16u * sizeof(DirectVocabSlot), 0
                 );
                 if (!m->direct_vocab) {
-                    for (int32_t t = 0; t < v_nslices; t++) bpe_free_raw_vocab_segs(dtasks[t].seg_recs);
+                    for (int32_t t = 0; t < v_nslices; t++) free(dtasks[t].recs);
                     goto fail_all;
                 }
                 m->direct_seg_mask = d_seg_sz - 1u;
@@ -1176,28 +1172,26 @@ BpeModel *bpe_model_create(
                 uint32_t d_slots_n = next_pow2_u32(d_count * 2u + 64u);
                 m->direct_vocab = (DirectVocabSlot *)calloc(d_slots_n, sizeof(DirectVocabSlot));
                 if (!m->direct_vocab) {
-                    for (int32_t t = 0; t < v_nslices; t++) bpe_free_raw_vocab_segs(dtasks[t].seg_recs);
+                    for (int32_t t = 0; t < v_nslices; t++) free(dtasks[t].recs);
                     goto fail_all;
                 }
                 m->direct_seg_mask = d_slots_n - 1u;
                 m->direct_seg_shift = 0u;
                 m->direct_seg_and = 0u;
                 for (int32_t t = 0; t < v_nslices; t++) {
-                    for (int b = 0; b < 16; b++) {
-                        const RawVocabRec *recs = dtasks[t].seg_recs[b];
-                        size_t n = dtasks[t].seg_counts[b];
-                        for (size_t i = 0; i < n; i++) {
-                            bpe_direct_seg_insert(
-                                m->direct_vocab, m->direct_seg_mask, 0u, 0u, m->direct_arena,
-                                dtasks[t].arena_base + recs[i].off, recs[i].len,
-                                recs[i].id, recs[i].hash
-                            );
-                        }
+                    for (size_t i = 0; i < dtasks[t].count; i++) {
+                        bpe_direct_seg_insert(
+                            m->direct_vocab, m->direct_seg_mask, 0u, 0u, m->direct_arena,
+                            dtasks[t].arena_base + dtasks[t].recs[i].off, dtasks[t].recs[i].len,
+                            dtasks[t].recs[i].id, dtasks[t].recs[i].hash
+                        );
                     }
                 }
             }
             for (int32_t t = 0; t < v_nslices; t++) {
-                bpe_free_raw_vocab_segs(dtasks[t].seg_recs);
+                free(dtasks[t].recs);
+                free(vtasks[t].recs);
+                vtasks[t].recs = NULL;
             }
         }
     }
@@ -1211,10 +1205,10 @@ fail_all:
     bpe_team_destroy(&team);
     for (int32_t t = 0; t < v_nslices; t++) {
         free(vtasks[t].arena.buf);
-        bpe_free_raw_vocab_segs(vtasks[t].seg_recs);
+        free(vtasks[t].recs);
         free(vtasks[t].sp_cps);
     }
-    for (int32_t t = 0; t < m_nslices; t++) bpe_free_merge_segs(mtasks[t].seg_recs);
+    for (int32_t t = 0; t < m_nslices; t++) free(mtasks[t].recs);
     free(v_map);
     free(v_arena_buf);
     bpe_model_free(m);
