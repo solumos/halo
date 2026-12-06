@@ -1203,6 +1203,15 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
             if (pad_compacted_mm and active_rows > 0)
             else active_rows
         )
+        if (
+            input_requires_grad
+            and device.type == "cuda"
+            and grad_input_rows > 0
+            and not torch.cuda.is_current_stream_capturing()
+            and not torch.compiler.is_compiling()
+            and torch.cuda.get_sync_debug_mode() == 0
+        ):
+            evict_persistent_for_headroom(device, grad_input_rows * hidden_size * hidden.element_size() + (1 << 30))
         grad_input_storage = (
             torch.empty((grad_input_rows, hidden_size), dtype=hidden.dtype, device=device)
             if input_requires_grad
@@ -1264,7 +1273,8 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
             cached_free = max(0, torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device))
             can_upgrade = not weight_needs_grad and full_logits_bytes > _FLCE_LOGITS_BUDGET_BYTES
             want_large = can_upgrade and full_logits_bytes > _FLCE_FROZEN_HEAD_LOGITS_BUDGET_BYTES
-            want_xl = want_large and full_logits_bytes > _FLCE_FROZEN_HEAD_LARGE_BUDGET_BYTES
+            # Restrict the 4 GiB XL tier to custom int64-indexed CE so upstream Liger CE never reaches >= 2^31 elements.
+            want_xl = use_custom_ce and want_large and full_logits_bytes > _FLCE_FROZEN_HEAD_LARGE_BUDGET_BYTES
             min_cached = (
                 _FLCE_FROZEN_HEAD_XL_MIN_FREE_BYTES
                 if want_xl
@@ -1662,6 +1672,15 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
                     _fill_zero_or_nan(grad_bias, scale)
                 return grad_input, grad_weight, None, grad_bias, None, None, None, None, None, None, None, None, None
             if grad_input is not None and target_or_idx is not None:
+                if (
+                    device.type == "cuda"
+                    and not torch.cuda.is_current_stream_capturing()
+                    and not torch.compiler.is_compiling()
+                    and torch.cuda.get_sync_debug_mode() == 0
+                ):
+                    evict_persistent_for_headroom(
+                        device, n_rows * hidden_size * grad_input.element_size() + (512 << 20)
+                    )
                 full_grad_input = torch.empty((n_rows, hidden_size), device=device, dtype=grad_input.dtype)
                 _scatter_or_zero_rows(grad_input, full_grad_input, target_or_idx, scale, row_scale=inv_d_1d)
                 grad_input = full_grad_input

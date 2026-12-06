@@ -1590,8 +1590,7 @@ def _decoder_layer_blocks_forward(
     retry_banks: tuple[object, ...] = ()
     try:
         if cache is None:
-            if grad_enabled:
-                evict_persistent_for_headroom(prefetch_device, early_attn_headroom)
+            evict_persistent_for_headroom(prefetch_device, early_attn_headroom)
             prefetched, retry_banks, _ = _maybe_prefetch_mlp_frozen_banks(
                 self.mlp,
                 dtype,
@@ -1764,6 +1763,8 @@ def _decoder_layer_blocks_forward(
         mlp_in_needs_grad = mlp_in.requires_grad
         mlp_in_ref = [mlp_in]
         del mlp_in
+        if cache is None:
+            evict_persistent_for_headroom(prefetch_device, dispatch_headroom)
         hidden_states = self.mlp(mlp_in_ref.pop())
         if use_cross and not (fused_mlp_in and mlp_in_needs_grad and hidden_states.requires_grad):
             raise RuntimeError(

@@ -23,8 +23,8 @@ _MAX_HEAD_DIM = 256
 # keeping >=512 dKV CTAs per chunk). On CUDA with ample free VRAM, step the single-shot budget up to 800/1600/3200 MiB
 # to skip 48 backward rel @ proj recompute GEMMs (using tighter 7.5/10 GiB floors only under no_grad, where bias dies
 # before self.mlp runs, and conservative 14/22 GiB floors when grad is enabled so saved bias cannot OOM self.mlp
-# recompute), and upgrade the factorized chunk budget to 800 MiB when >=6 GiB free so 16k/32k avoid under-subscribed
-# split_g=2 chunks on 160-SM Blackwell GPUs.
+# recompute), and upgrade the factorized chunk budget to 800/1600 MiB when >=6/7.5(no_grad)-14(grad) GiB free so
+# 16k/32k avoid under-subscribed split_g=2 chunks on 160-SM Blackwell GPUs.
 _FACTORIZED_BIAS_DEFAULT_BUDGET_BYTES = 512 * 1024 * 1024
 _FACTORIZED_BIAS_BUDGET_BYTES = _FACTORIZED_BIAS_DEFAULT_BUDGET_BYTES
 _FACTORIZED_BIAS_LARGE_BUDGET_BYTES = 800 * 1024 * 1024
@@ -42,12 +42,13 @@ _DKV_TARGET_CTAS = 768
 _DKV_WAVE_EFF_THRESHOLD = 0.85
 _DKV_WAVE_EFF_TARGET = 0.90
 _TMA_MIN_BYTES = 128 * 1024
+_TRITON_ALLOC_MOD = getattr(getattr(triton, "runtime", None), "_allocation", None)
+_TRITON_NULL_ALLOC = getattr(_TRITON_ALLOC_MOD, "NullAllocator", None)
 
 _device_sm_counts: dict[int, int] = {}
 _device_ccs: dict[int, int] = {}
 _bias_usable_total: dict[int, int] = {}
 _bias_poll_count: dict[int, int] = {}
-_triton_allocator_installed = False
 
 
 def _device_sm_count(dev_idx: int) -> int:
@@ -76,11 +77,23 @@ def _alloc_triton_scratch(size: int, alignment: int, stream: int) -> torch.Tenso
     return torch.empty(size, device="cuda", dtype=torch.int8)
 
 
+def _current_triton_allocator():
+    if _TRITON_ALLOC_MOD is None:
+        return None
+    raw = getattr(_TRITON_ALLOC_MOD, "_allocator", None)
+    if raw is None:
+        return None
+    getter = getattr(raw, "get", None)
+    return getter() if callable(getter) else raw
+
+
 def _ensure_triton_allocator() -> None:
-    global _triton_allocator_installed
-    if not _triton_allocator_installed:
-        triton.set_allocator(_alloc_triton_scratch)
-        _triton_allocator_installed = True
+    cur = _current_triton_allocator()
+    if _TRITON_NULL_ALLOC is not None and cur is not None:
+        if isinstance(cur, _TRITON_NULL_ALLOC):
+            triton.set_allocator(_alloc_triton_scratch)
+        return
+    triton.set_allocator(_alloc_triton_scratch)
 
 
 def _resolve_tma_flags(
@@ -197,9 +210,16 @@ def _resolve_active_factorized_budget_bytes(device: torch.device | None) -> int:
         and device.type == "cuda"
         and _FACTORIZED_BIAS_BUDGET_BYTES >= _FACTORIZED_BIAS_DEFAULT_BUDGET_BYTES
         and not torch.cuda.is_current_stream_capturing()
-        and _has_bias_headroom(device, _FACTORIZED_BIAS_LARGE_MIN_FREE_BYTES)
     ):
-        return max(_FACTORIZED_BIAS_BUDGET_BYTES, _FACTORIZED_BIAS_LARGE_BUDGET_BYTES)
+        xl_min_free = (
+            _FACTORIZED_BIAS_XL_GRAD_MIN_FREE_BYTES
+            if torch.is_grad_enabled()
+            else _FACTORIZED_BIAS_XL_NOGRAD_MIN_FREE_BYTES
+        )
+        if _has_bias_headroom(device, xl_min_free):
+            return max(_FACTORIZED_BIAS_BUDGET_BYTES, _FACTORIZED_BIAS_XL_BUDGET_BYTES)
+        if _has_bias_headroom(device, _FACTORIZED_BIAS_LARGE_MIN_FREE_BYTES):
+            return max(_FACTORIZED_BIAS_BUDGET_BYTES, _FACTORIZED_BIAS_LARGE_BUDGET_BYTES)
     return _FACTORIZED_BIAS_BUDGET_BYTES
 
 
@@ -2506,7 +2526,7 @@ def _launch_bwd_dkv_chunk(
     extent = position_bias.shape[-1]
     num_kv_blocks = kv_q_end.shape[1]
     dkv_bm, dkv_bn, dkv_warps, dkv_stages = _resolve_bwd_dkv_config(query.dtype, head_dim_padded)
-    even_l = seq_len % dkv_bm == 0
+    even_l = (seq_len % dkv_bm == 0) and (seq_len % dkv_bn == 0)
     dev_idx = query.device.index if query.device.type == "cuda" else -1
     split_g = (
         split_g_override

@@ -1702,5 +1702,24 @@ def test_tma_flags_eligibility_and_fallback(monkeypatch):
     )
 
 
+def test_ensure_triton_allocator_reinstalls_after_null_reset():
+    """``_ensure_triton_allocator`` re-installs after an external caller (e.g. ``torch.compile``) resets it."""
+    alloc_mod = attention_kernel._TRITON_ALLOC_MOD
+    null_cls = attention_kernel._TRITON_NULL_ALLOC
+    assert alloc_mod is not None and null_cls is not None
+    orig_alloc = attention_kernel._current_triton_allocator()
+    assert orig_alloc is not None
+    try:
+        triton.set_allocator(null_cls())
+        assert isinstance(attention_kernel._current_triton_allocator(), null_cls)
+        attention_kernel._ensure_triton_allocator()
+        assert attention_kernel._current_triton_allocator() is attention_kernel._alloc_triton_scratch
+        triton.set_allocator(null_cls())
+        attention_kernel._ensure_triton_allocator()
+        assert attention_kernel._current_triton_allocator() is attention_kernel._alloc_triton_scratch
+    finally:
+        triton.set_allocator(orig_alloc)
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

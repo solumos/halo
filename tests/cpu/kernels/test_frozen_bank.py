@@ -905,7 +905,7 @@ def test_prefetched_bank_does_not_double_count_extra_alloc_and_no_grad_bypasses_
         # Simulate warmup step completed == MIN_COMPLETED_STEPS - 1 with a pre-populated prefetched weight.
         observed: list[tuple[bool, int]] = []
 
-        def record_observe(_dev, *, observe_peak=False, extra_alloc_bytes=0, act_bytes=0):
+        def record_observe(_dev, *, observe_peak=False, extra_alloc_bytes=0, act_bytes=0, **_kw):
             observed.append((observe_peak, extra_alloc_bytes))
 
         monkeypatch.setattr(frozen_bank, "_observe_and_evict_persistent", record_observe)
@@ -1100,6 +1100,58 @@ def test_high_token_oom_guards_recompute_persistent_and_dual_prefetch(monkeypatc
         monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
         # With act_bytes=4 GiB, eff_headroom = max(6, 12) = 12 GiB -> live_free 7 GiB < 0.75 * 12 GiB -> must evict!
         frozen_bank._observe_and_evict_persistent(dev, act_bytes=4 * gib)
+        assert not frozen_bank._persistent_cache
+
+        # Observation step resets CUDA peak stats once and _resolve_persistent_budget respects max_memory_allocated
+        # and max_memory_reserved (catching peaks outside frozen_bank_grouped_mm and allocator fragmentation).
+        clear_persistent_bank_cache()
+        resets = 0
+
+        def _fake_reset(_d):
+            nonlocal resets
+            resets += 1
+
+        monkeypatch.setattr(torch.cuda, "reset_peak_memory_stats", _fake_reset)
+        monkeypatch.setattr(torch.cuda, "memory_allocated", lambda _d: 180 * gib)
+        monkeypatch.setattr(torch.cuda, "memory_reserved", lambda _d: 185 * gib)
+        monkeypatch.setattr(torch.cuda, "max_memory_allocated", lambda _d: 215 * gib)
+        monkeypatch.setattr(torch.cuda, "max_memory_reserved", lambda _d: 230 * gib)
+        monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _d: (83 * gib, 268 * gib))
+        frozen_bank._observe_and_evict_persistent(dev, observe_peak=True, act_bytes=4 * gib, out_bytes=8 * gib)
+        frozen_bank._observe_and_evict_persistent(dev, observe_peak=True, act_bytes=4 * gib, out_bytes=8 * gib)
+        assert resets == 1
+        # Simulate EfficiencyCallback.on_step_begin() wiping CUDA peak stats before step k+1 budget resolution:
+        # snapshotted peak_allocated (215 GiB) and peak_reserved (230 GiB) must still govern the budget.
+        monkeypatch.setattr(torch.cuda, "max_memory_allocated", lambda _d: 90 * gib)
+        monkeypatch.setattr(torch.cuda, "max_memory_reserved", lambda _d: 95 * gib)
+        budget_true, headroom_true = frozen_bank._resolve_persistent_budget(dev)
+        # true_peak_alloc=215 + slack=10 = 225, peak_reserved=230 -> peak=230, headroom=6 -> budget=32 GiB.
+        assert headroom_true == 6 * gib
+        assert budget_true == 32 * gib
+
+        # out_bytes (down_proj 2x width) raises eviction floor to 3 * out_bytes even when act_bytes is half as large.
+        frozen_bank._persistent_cache[key] = frozen_bank._PersistentEntry(
+            data_id=id(dummy_t),
+            data_ref=weakref.ref(dummy_t),
+            scales_ref=weakref.ref(dummy_t),
+            global_ref=None,
+            data_ver=0,
+            scales_ver=0,
+            global_ver=0,
+            weight=dummy_t,
+            nbytes=2 * gib,
+            device_index=0,
+            finalizer=weakref.finalize(dummy_t, lambda: None),
+        )
+        frozen_bank._persistent_cache_bytes[0] = 2 * gib
+        frozen_bank._persistent_allowed_keys[0] = {key}
+        frozen_bank._persistent_device_headroom[0] = 6 * gib
+        frozen_bank._persistent_device_usable_total[0] = 268 * gib
+        monkeypatch.setattr(torch.cuda, "memory_allocated", lambda _d: 256 * gib)
+        monkeypatch.setattr(torch.cuda, "memory_reserved", lambda _d: 256 * gib)
+        monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _d: (12 * gib, 268 * gib))
+        # act_bytes=2 GiB (3*act=6), out_bytes=6 GiB (3*out=18 -> 0.75*18=13.5 > 12 GiB free) -> must evict!
+        frozen_bank._observe_and_evict_persistent(dev, act_bytes=2 * gib, out_bytes=6 * gib)
         assert not frozen_bank._persistent_cache
 
         # 3. Dual-bank prefetch respects dual_extra_headroom_bytes and falls back to single bank + retry_banks.
