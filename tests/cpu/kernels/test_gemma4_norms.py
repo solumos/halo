@@ -51,9 +51,12 @@ def test_triple_rmsnorm_router_scale_and_residual_add_scale_and_stacked_linear()
     w2 = torch.randn(64, dtype=torch.bfloat16, requires_grad=True)
     r_scale = torch.randn(64, dtype=torch.bfloat16, requires_grad=True)
     r_root = torch.tensor([64**-0.5], dtype=torch.bfloat16)
-    y1, y2, y3 = triple_rmsnorm(x, w1, w2, 1e-6, router_scale=r_scale, router_root_size=r_root)
+    y1, y2, y3, res_skip = triple_rmsnorm(
+        x, w1, w2, 1e-6, router_scale=r_scale, router_root_size=r_root, return_residual=True
+    )
     r3_ref = torch.nn.functional.rms_norm(x.detach(), (64,), None, 1e-6) * r_scale.detach() * r_root
     assert torch.equal(y3, r3_ref)
+    assert torch.equal(res_skip, x)
     assert y1.shape == y2.shape == x.shape
 
     res = torch.randn(2, 7, 64, dtype=torch.bfloat16, requires_grad=True)

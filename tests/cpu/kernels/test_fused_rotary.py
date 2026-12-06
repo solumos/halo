@@ -7,7 +7,12 @@ import torch
 from transformers import Gemma4ForCausalLM, Gemma4TextConfig
 from transformers.models.gemma4 import modeling_gemma4
 
-from halo.kernels.fused_rotary import fused_rotary_bshd_to_bhsd, fused_rotary_qk_bshd_to_bhsd, supports_fused_rotary
+from halo.kernels.fused_rotary import (
+    fused_rotary_bshd_to_bhsd,
+    fused_rotary_qk_bshd_to_bhsd,
+    fused_rotary_qk_bshd_to_gh_bhsd,
+    supports_fused_rotary,
+)
 from halo.models.families.gemma4 import (
     UPSTREAM_ATTENTION_FORWARD,
     UPSTREAM_DECODER_LAYER_FORWARD,
@@ -62,6 +67,17 @@ def test_fused_rotary_qk_cpu_fallback_matches_eager_bitwise():
     assert torch.equal(ok, rk)
     assert torch.equal(q.grad, q_ref.grad)
     assert torch.equal(k.grad, k_ref.grad)
+
+    q_gh = q.detach().clone().requires_grad_(True)
+    k_gh = k.detach().clone().requires_grad_(True)
+    oq_gh, ok_gh = fused_rotary_qk_bshd_to_gh_bhsd(q_gh, k_gh, cos, sin)
+    assert oq_gh.shape == (2, 2, 11, 4, 32)
+    gq_gh = gq.view(2, 2, 4, 11, 32).transpose(2, 3).contiguous()
+    (oq_gh * gq_gh).sum().add((ok_gh * gk).sum()).backward()
+    assert torch.equal(oq_gh.transpose(2, 3).reshape(2, 8, 11, 32), rq)
+    assert torch.equal(ok_gh, rk)
+    assert torch.equal(q_gh.grad, q_ref.grad)
+    assert torch.equal(k_gh.grad, k_ref.grad)
 
 
 def test_supports_fused_rotary_guards():
