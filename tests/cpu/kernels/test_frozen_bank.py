@@ -1566,6 +1566,7 @@ def test_chunked_oom_rescue_grouped_mm_fwd_and_bwd(monkeypatch):
             self._ptr = ptr
             self._version = 0
             self.is_cuda = True
+            self.device = torch.device("cuda:0")
 
         def data_ptr(self):
             return self._ptr
