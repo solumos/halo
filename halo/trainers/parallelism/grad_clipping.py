@@ -157,7 +157,9 @@ def _resolve_norm_topology(trainer) -> _NormTopologyCache:
     dispatch_group = ep_cfg.dispatch_ep_group if ep_cfg is not None else None
     pp_stage_group = getattr(trainer, "_pp_stage_group", None)
     if device_mesh is not None or not fsdp_wrapped:
-        return _NormTopologyCache(None, device_mesh, fsdp_wrapped, ep_cfg, dispatch_group, pp_stage_group, None, None, False)
+        return _NormTopologyCache(
+            None, device_mesh, fsdp_wrapped, ep_cfg, dispatch_group, pp_stage_group, None, None, False
+        )
     model = trainer._top_level_model()
     expert_ids = trainer._get_sharded_expert_param_ids()
     cache = getattr(trainer, "_norm_topology_cache", None)
@@ -234,7 +236,9 @@ def _build_grad_bucket_cache(
     return _GradBucketCache(model, trainer._device_mesh, expert_ids, tp_sharded_plain_ids, tuple(params), buckets)
 
 
-def _extract_cached_buckets(trainer, cache: _GradBucketCache, params: list[nn.Parameter]) -> dict[str, list[torch.Tensor]]:
+def _extract_cached_buckets(
+    trainer, cache: _GradBucketCache, params: list[nn.Parameter]
+) -> dict[str, list[torch.Tensor]]:
     shards: dict[str, list[torch.Tensor]] = {}
     for name in _BUCKET_NAMES:
         dt_params, plain_params = cache.buckets[name]

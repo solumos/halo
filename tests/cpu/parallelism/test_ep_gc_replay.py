@@ -303,9 +303,7 @@ def test_s3_early_release_zero_slot_fast_path_and_recv_topk_idx_skip():
     with pytest.raises(RuntimeError, match="recv_topk_idx=None"):
         loop_stub._compute_experts_loop(torch.randn(2, 4), None, torch.ones(2, 1), torch.float32, recv_counts=(1, 1))
     with pytest.raises(RuntimeError, match="recv_topk_idx=None"):
-        loop_stub._sort_tokens_for_grouped_mm(
-            torch.randn(2, 4), None, torch.ones(2, 1), recv_counts=(1, 1)
-        )
+        loop_stub._sort_tokens_for_grouped_mm(torch.randn(2, 4), None, torch.ones(2, 1), recv_counts=(1, 1))
 
 
 if __name__ == "__main__":

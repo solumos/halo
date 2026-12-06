@@ -246,7 +246,9 @@ def sum_by_expert_offs(
         )
         key = (_segmented_sum_offs_kernel, dev_idx, grad_2d.dtype, width, _SEG_SUM_BLOCK_W, _SEG_SUM_ROWS)
         runtime_args = (grad_2d, offs_i32, partials, n_rows, width, split_k)
-        if not try_direct_launch(_segmented_sum_offs_kernel, num_experts, split_k, gz, key, dev_idx, align_or, runtime_args):
+        if not try_direct_launch(
+            _segmented_sum_offs_kernel, num_experts, split_k, gz, key, dev_idx, align_or, runtime_args
+        ):
             launch_triton_kernel(
                 _segmented_sum_offs_kernel,
                 (num_experts, split_k, gz),
@@ -552,7 +554,9 @@ class MoEWeightedUnpermute(torch.autograd.Function):
                 grad_out_stride,
                 int(ctx.weight_grad),
             )
-            if not try_direct_launch(_weighted_unpermute_bwd_kernel, n_sorted, 1, 1, key, dev_idx, align_or, runtime_args):
+            if not try_direct_launch(
+                _weighted_unpermute_bwd_kernel, n_sorted, 1, 1, key, dev_idx, align_or, runtime_args
+            ):
                 launch_triton_kernel(
                     _weighted_unpermute_bwd_kernel,
                     (n_sorted,),
