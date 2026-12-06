@@ -295,6 +295,116 @@ def _scatter_or_zero_rows_kernel(
             )
 
 
+@triton.jit(do_not_specialize=["target_stride", "ignore_index"])
+def _finish_single_pass_grad_input_kernel(
+    grad_ptr,
+    grad_stride,
+    w_ptr,
+    w_stride,
+    target_ptr,
+    target_stride,
+    inv_d_ptr,
+    dy_coeff_ptr,
+    n_cols,
+    ignore_index,
+    NO_IGNORE: tl.constexpr,
+    EVEN_COLS: tl.constexpr,
+    COLS_PER_CTA: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+):
+    """Combine ``(U @ W) * inv_d + dy_coeff * W[y]`` in FP32 per active row, eliminating BF16 quantization of ``-d``
+    on column ``y`` while ``W`` is unsharded in forward."""
+    row = tl.program_id(0).to(tl.int64)
+    y_raw = tl.load(target_ptr + row * target_stride).to(tl.int64)
+    if (not NO_IGNORE) and (y_raw == ignore_index):
+        return
+    inv_d = tl.load(inv_d_ptr + row).to(tl.float32)
+    dy_c = tl.load(dy_coeff_ptr + row).to(tl.float32)
+    col_base = tl.program_id(1) * COLS_PER_CTA
+    col_end = tl.minimum(col_base + COLS_PER_CTA, n_cols)
+    g_row_ptr = grad_ptr + row * grad_stride
+    w_row_ptr = w_ptr + y_raw * w_stride
+    g_dtype = grad_ptr.dtype.element_ty
+    if EVEN_COLS:
+        for col_start in range(col_base, col_end, BLOCK_SIZE):
+            cols = col_start + tl.arange(0, BLOCK_SIZE)
+            g = tl.load(g_row_ptr + cols, eviction_policy="evict_first").to(tl.float32)
+            w = tl.load(w_row_ptr + cols, eviction_policy="evict_first").to(tl.float32)
+            tl.store(g_row_ptr + cols, (g * inv_d + dy_c * w).to(g_dtype), eviction_policy="evict_first")
+    else:
+        for col_start in range(col_base, col_end, BLOCK_SIZE):
+            cols = col_start + tl.arange(0, BLOCK_SIZE)
+            mask = cols < col_end
+            g = tl.load(g_row_ptr + cols, mask=mask, eviction_policy="evict_first").to(tl.float32)
+            w = tl.load(w_row_ptr + cols, mask=mask, eviction_policy="evict_first").to(tl.float32)
+            tl.store(g_row_ptr + cols, (g * inv_d + dy_c * w).to(g_dtype), mask=mask, eviction_policy="evict_first")
+
+
+def _finish_single_pass_grad_input(
+    grad_input: torch.Tensor,
+    weight: torch.Tensor,
+    target: torch.Tensor,
+    inv_d: torch.Tensor,
+    dy_coeff: torch.Tensor,
+    ignore_index: int,
+    *,
+    no_ignore: bool,
+) -> None:
+    n_rows, n_cols = grad_input.shape
+    if n_rows == 0 or n_cols == 0:
+        return
+    cols_per_cta, block_size, num_warps, even_cols = _resolve_row_scale_tile(n_cols)
+    gy = triton.cdiv(n_cols, cols_per_cta)
+    g_s, w_s, t_s = grad_input.stride(-2), weight.stride(-2), target.stride(-1)
+    dev_idx = grad_input.device.index if grad_input.is_cuda else -1
+    align_or = (
+        (
+            grad_input.data_ptr()
+            | weight.data_ptr()
+            | target.data_ptr()
+            | inv_d.data_ptr()
+            | dy_coeff.data_ptr()
+            | g_s
+            | w_s
+            | n_cols
+        )
+        & 15
+    ) | ((g_s | w_s | t_s | n_cols) >> 31)
+    if ignore_index < -(1 << 31) or ignore_index >= (1 << 31):
+        align_or |= 1
+    key = (
+        _finish_single_pass_grad_input_kernel,
+        dev_idx,
+        grad_input.dtype,
+        weight.dtype,
+        target.dtype,
+        inv_d.dtype,
+        dy_coeff.dtype,
+        no_ignore,
+        even_cols,
+        cols_per_cta,
+        block_size,
+        num_warps,
+    )
+    args = (grad_input, g_s, weight, w_s, target, t_s, inv_d, dy_coeff, n_cols, ignore_index)
+    if not try_direct_launch(_finish_single_pass_grad_input_kernel, n_rows, gy, 1, key, dev_idx, align_or, args):
+        launch_triton_kernel(
+            _finish_single_pass_grad_input_kernel,
+            (n_rows, gy),
+            key,
+            dev_idx,
+            align_or,
+            args,
+            {
+                "NO_IGNORE": no_ignore,
+                "EVEN_COLS": even_cols,
+                "COLS_PER_CTA": cols_per_cta,
+                "BLOCK_SIZE": block_size,
+                "num_warps": num_warps,
+            },
+        )
+
+
 def _fill_zero_or_nan(tensor: torch.Tensor, scale: torch.Tensor) -> None:
     n_elements = tensor.numel()
     if n_elements == 0:
@@ -582,7 +692,6 @@ class _SyncFreeLigerCrossEntropy(torch.autograd.Function):
         "loss_stride",
         "token_accuracy_stride",
         "predicted_tokens_stride",
-        "inv_d_stride",
         "n_cols",
         "valid_cols",
         "valid_rows",
@@ -606,7 +715,7 @@ def _softcap_scale_ce_kernel(
     predicted_tokens_ptr,
     predicted_tokens_stride,
     inv_d_ptr,
-    inv_d_stride,
+    dy_coeff_ptr,
     n_cols,
     valid_cols,
     valid_rows,
@@ -658,7 +767,8 @@ def _softcap_scale_ce_kernel(
                 if RETURN_PREDICTED_TOKENS:
                     tl.store(predicted_tokens_ptr + row * predicted_tokens_stride, -1)
                 if SINGLE_PASS_UNNORM:
-                    tl.store(inv_d_ptr + row * inv_d_stride, 1.0)
+                    tl.store(inv_d_ptr + row, 1.0)
+                    tl.store(dy_coeff_ptr + row, 0.0)
                 if HAS_GRADIENTS:
                     zeros = tl.zeros((BLOCK_SIZE,), dtype=x_dtype)
                     for start in range(0, n_cols, BLOCK_SIZE):
@@ -681,9 +791,9 @@ def _softcap_scale_ce_kernel(
                 arg_best = tl.zeros((), dtype=tl.int64)
                 if SINGLE_PASS_UNNORM:
                     # Single-pass frozen-head mode (0 < softcap <= 45, bf16/fp32, V <= 2^20): write
-                    # u_j = e_j * (1 - t_j^2) in Pass 1 (skipping column y so the post-reduction scalar write is
-                    # 100% PTX race-free without a fence), store inv_d = 1 / d for backward row scaling, and
-                    # eliminate Pass 2 completely (-33% HBM, -50% SFU).
+                    # u_j = e_j * (1 - t_j^2) for ALL j (unbranched, zero scalar race), store inv_d = 1 / d and
+                    # dy_coeff = -(1 - t_y^2), then apply (U @ W) * inv_d + dy_coeff * W[y] in exact FP32 after the
+                    # GEMM. Eliminates Pass 2 (-33% HBM, -50% SFU) AND eliminates BF16 quantization of -d on column y.
                     d_vec = tl.zeros((BLOCK_SIZE,), dtype=tl.float32)
                     if RETURN_TOKEN_ACCURACY:
                         beaten_vec = tl.zeros((BLOCK_SIZE,), dtype=tl.int1)
@@ -695,10 +805,7 @@ def _softcap_scale_ce_kernel(
                         e = tl.math.exp2(x_eff)
                         d_vec += e
                         u = (e * (1.0 - t * t)).to(x_dtype)
-                        if (y >= start) & (y < start + BLOCK_SIZE):
-                            tl.store(tile_ptr + offs, u, mask=offs != (y - start), eviction_policy="evict_first")
-                        else:
-                            tl.store(tile_ptr + offs, u, eviction_policy="evict_first")
+                        tl.store(tile_ptr + offs, u, eviction_policy="evict_first")
                         if RETURN_TOKEN_ACCURACY:
                             if start + BLOCK_SIZE <= y:
                                 tile_beaten = x_eff >= x_y_eff_log2
@@ -721,8 +828,6 @@ def _softcap_scale_ce_kernel(
                         e = tl.where(valid_mask, tl.math.exp2(x_eff), 0.0)
                         d_vec += e
                         u = (e * (1.0 - t * t)).to(x_dtype)
-                        if (y >= start) & (y < start + BLOCK_SIZE):
-                            store_mask = store_mask & (offs != (y - start))
                         tl.store(tile_ptr + offs, u, mask=store_mask, eviction_policy="evict_first")
                         if RETURN_TOKEN_ACCURACY:
                             if start + BLOCK_SIZE <= y:
@@ -741,10 +846,8 @@ def _softcap_scale_ce_kernel(
                         if RETURN_TOKEN_ACCURACY
                         else tl.full((), False, dtype=tl.int1)
                     )
-                    e_y = tl.math.exp2(x_y_eff_log2)
-                    u_y = ((e_y - d) * (1.0 - t_y * t_y)).to(x_dtype)
-                    tl.store(row_ptr + y, u_y, eviction_policy="evict_first")
-                    tl.store(inv_d_ptr + row * inv_d_stride, 1.0 / d)
+                    tl.store(inv_d_ptr + row, 1.0 / d)
+                    tl.store(dy_coeff_ptr + row, -(1.0 - t_y * t_y))
                 elif BOUNDED_SOFTCAP:
                     # |softcap_log2 * tanh(z)| <= 60 * log2(e) = 86.562; sum over <= 2^24 cols stays strictly normal
                     # in fp32 (zero overflow/subnormal risk), cutting ~50 cross-warp barriers down to 1 or 2.
@@ -1178,8 +1281,10 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
             and not bias_needs_grad
             and hidden.dtype in (torch.bfloat16, torch.float32)
             and h_mm.dtype in (torch.bfloat16, torch.float32)
+            and w_mm.stride(-1) == 1
         )
         inv_d_1d = torch.empty((active_rows,), dtype=torch.float32, device=device) if single_pass_unnorm else None
+        dy_coeff_1d = torch.empty((active_rows,), dtype=torch.float32, device=device) if single_pass_unnorm else None
         sm_major = _cuda_major(device_idx)
         is_nvidia = getattr(torch.version, "hip", None) is None
         persist_softcap = (
@@ -1231,16 +1336,17 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
             acc_slice = token_accuracy_1d[start_idx:valid_end] if return_token_accuracy else None
             pred_slice = predicted_tokens_1d[start_idx:valid_end] if return_predicted_tokens else None
             inv_d_slice = inv_d_1d[start_idx:valid_end] if inv_d_1d is not None else None
+            dy_coeff_slice = dy_coeff_1d[start_idx:valid_end] if dy_coeff_1d is not None else None
 
             acc_arg = acc_slice if return_token_accuracy else loss_slice
             pred_arg = pred_slice if return_predicted_tokens else target_chunk
             inv_d_arg = inv_d_slice if inv_d_slice is not None else loss_slice
+            dy_coeff_arg = dy_coeff_slice if dy_coeff_slice is not None else loss_slice
             x_s = logits_chunk.stride(-2)
             y_s = target_chunk.stride(-1)
             l_s = loss_slice.stride(-1)
             a_s = acc_slice.stride(-1) if return_token_accuracy else 0
             p_s = pred_slice.stride(-1) if return_predicted_tokens else 0
-            inv_d_s = inv_d_slice.stride(-1) if inv_d_slice is not None else 0
             ce_dev_idx = logits_chunk.device.index if logits_chunk.is_cuda else -1
             n_ctas = min(chunk_rows, device_sm_count(ce_dev_idx)) if persist_softcap else chunk_rows
             ce_align = (
@@ -1251,13 +1357,11 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
                     | acc_arg.data_ptr()
                     | pred_arg.data_ptr()
                     | inv_d_arg.data_ptr()
+                    | dy_coeff_arg.data_ptr()
                     | x_s
                 )
                 & 15
-            ) | (
-                (x_s | y_s | l_s | a_s | p_s | inv_d_s | vocab_size | valid_cols | chunk_valid_rows | chunk_rows | n_ctas)
-                >> 31
-            )
+            ) | ((x_s | y_s | l_s | a_s | p_s | vocab_size | valid_cols | chunk_valid_rows | chunk_rows | n_ctas) >> 31)
             if ignore_index < -(1 << 31) or ignore_index >= (1 << 31):
                 ce_align |= 1
             ce_key = (
@@ -1269,6 +1373,7 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
                 acc_arg.dtype,
                 pred_arg.dtype,
                 inv_d_arg.dtype,
+                dy_coeff_arg.dtype,
                 has_softcap,
                 bounded_softcap,
                 single_pass_unnorm,
@@ -1295,7 +1400,7 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
                 pred_arg,
                 p_s,
                 inv_d_arg,
-                inv_d_s,
+                dy_coeff_arg,
                 vocab_size,
                 valid_cols,
                 chunk_valid_rows,
@@ -1376,6 +1481,16 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
                     torch.mm(logits_chunk, w_mm, out=grad_input[start_idx:end_idx])
                 else:
                     grad_input[start_idx:end_idx] = logits_chunk @ w_mm
+                if single_pass_unnorm and chunk_valid_rows > 0:
+                    _finish_single_pass_grad_input(
+                        grad_input[start_idx:valid_end],
+                        w_mm,
+                        target_chunk,
+                        inv_d_slice,
+                        dy_coeff_slice,
+                        ignore_index,
+                        no_ignore=no_ignore,
+                    )
 
             if grad_bias is not None:
                 if start_idx == 0:
@@ -1383,7 +1498,7 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
                 else:
                     torch.add(grad_bias, logits_chunk.sum(dim=0, dtype=grad_bias.dtype), out=grad_bias)
 
-        del logits_storage, w_mm, h_mm, b_mm, work_hidden, work_target
+        del logits_storage, w_mm, h_mm, b_mm, work_hidden, work_target, inv_d_1d, dy_coeff_1d
         if grad_input is not None and active_rows < work_rows:
             grad_input = grad_input[:active_rows]
 
@@ -1445,7 +1560,7 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
             grad_bias.detach() if grad_bias is not None else None,
             denom,
             saved_idx,
-            inv_d_1d,
+            None,
         )
         ctx.ignore_index = ignore_index
         ctx.logit_scale = logit_scale
