@@ -253,9 +253,7 @@ def _launch_moe_routing_fwd(
             float(norm_eps),
             float(routed_scaling_factor),
         )
-        if not try_direct_launch(
-            _moe_routing_fwd_kernel, n_tokens, 1, 1, cache_key, dev_idx, align_or, runtime_args
-        ):
+        if not try_direct_launch(_moe_routing_fwd_kernel, n_tokens, 1, 1, cache_key, dev_idx, align_or, runtime_args):
             e_pad = max(16, triton.next_power_of_2(num_experts))
             k_pad = max(4, triton.next_power_of_2(top_k))
             launch_triton_kernel(

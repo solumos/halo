@@ -820,7 +820,11 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
         use_mm_out = _supports_mm_out(h_mm, w_mm)
         # Compacted work_hidden is freshly allocated here; reuse it in-place for grad_input after grad_weight reads it.
         reuse_work_hidden = (
-            input_requires_grad and compacted and h_mm is work_hidden and use_mm_out and work_hidden.dtype == w_mm.dtype
+            input_requires_grad
+            and compacted
+            and h_mm is work_hidden
+            and use_mm_out
+            and work_hidden.dtype == w_mm.dtype
         )
         grad_input = (
             work_hidden if reuse_work_hidden else (torch.empty_like(work_hidden) if input_requires_grad else None)

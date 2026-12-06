@@ -850,7 +850,9 @@ class _FusedRMSNorm(torch.autograd.Function):
                 hidden,
                 rows_per_cta,
             )
-            if not try_direct_launch(_rms_norm_bwd_1d_kernel, n_ctas, 1, 1, cache_key, dev_idx, align_or, runtime_args):
+            if not try_direct_launch(
+                _rms_norm_bwd_1d_kernel, n_ctas, 1, 1, cache_key, dev_idx, align_or, runtime_args
+            ):
                 launch_triton_kernel(
                     _rms_norm_bwd_1d_kernel,
                     (n_ctas,),
@@ -887,7 +889,9 @@ class _FusedRMSNorm(torch.autograd.Function):
                 compute_dw,
             )
             runtime_args = (dy2d, x2d, w, rstd, dx, dw_part, n_rows, dy_row_stride, x_row_stride, hidden, rows_per_cta)
-            if not try_direct_launch(_rms_norm_bwd_2d_kernel, n_ctas, 1, 1, cache_key, dev_idx, align_or, runtime_args):
+            if not try_direct_launch(
+                _rms_norm_bwd_2d_kernel, n_ctas, 1, 1, cache_key, dev_idx, align_or, runtime_args
+            ):
                 launch_triton_kernel(
                     _rms_norm_bwd_2d_kernel,
                     (n_ctas,),
