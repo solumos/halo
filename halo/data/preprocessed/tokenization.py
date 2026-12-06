@@ -34,7 +34,7 @@ from halo.data.conversation import (
 )
 from halo.data.pipeline.coordinated_map import coordinated_filter, coordinated_map, resolve_map_num_proc
 from halo.data.pipeline.rejected_rows import is_valid_example, report_rejected_rows
-from halo.data.pipeline.text_rows import text_render_kwargs
+from halo.data.pipeline.text_rows import build_text_row_processor, text_render_kwargs
 from halo.data.pipeline.vlm_rows import build_vlm_history
 from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.preprocessed.text_tokenization import tokenize_text_dataset
@@ -56,6 +56,7 @@ from halo.model_loading.tokenizer_setup import (
 )
 
 logger = logging.getLogger(__name__)
+_DEFAULT_COORDINATED_MAP = coordinated_map
 
 # Per-row data failures, dropped with a warning. Image errors are named rather than ``OSError``, so a full disk aborts.
 _VLM_ROW_DATA_ERRORS = (
@@ -244,7 +245,23 @@ def tokenize_dataset(
     Refuses ``reasoning_effort_field`` under a template that renders no level, as run setup does, since a run training
     the baked rows renders none of them."""
     if config.mode == "text":
-        return tokenize_text_dataset(dataset, tokenizer, config, split_name)
+        if coordinated_map is _DEFAULT_COORDINATED_MAP:
+            return tokenize_text_dataset(dataset, tokenizer, config, split_name)
+        tokenizer = resolve_tokenizer_backend(tokenizer, config.tokenizer_backend)
+        row_fn = build_text_row_processor(
+            tokenizer,
+            config.max_length,
+            text_field=config.text_field,
+            append_eos=config.append_eos,
+            truncate=not config.pack_sequences,
+        )
+        return coordinated_map(
+            dataset,
+            row_fn,
+            desc=f"tokenizing {split_name}",
+            num_proc=resolve_map_num_proc(config.num_proc),
+            remove_columns=list(dataset.column_names),
+        )
     reject_unrendered_reasoning_effort(tokenizer, config.reasoning_effort_field)
     tokenizer = resolve_tokenizer_backend(tokenizer, config.tokenizer_backend)
     if eos_token_ids is None:

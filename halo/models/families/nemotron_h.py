@@ -1475,7 +1475,7 @@ def _patch_block_and_model() -> None:
             )
 
         setattr(model_forward, _FUSED_FORWARD_ATTR, True)
-        model_cls.forward = model_forward
+        patch_layer_forward(model_cls, model_forward)
 
 
 def _warm_nemotron_h_kernels(model: nn.Module) -> None:

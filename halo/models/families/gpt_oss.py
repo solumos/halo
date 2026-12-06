@@ -616,12 +616,11 @@ def patch_gpt_oss_topk_router() -> None:
     def forward(self, hidden_states: torch.Tensor):
         if not uses_gptoss_fused_router():
             return original_forward(self, hidden_states)
-        if hidden_states.ndim != 2:
-            hidden_states = hidden_states.reshape(-1, hidden_states.shape[-1])
-        router_logits = F.linear(hidden_states, self.weight, self.bias)
-        if router_logits.shape[0] >= _MIN_FUSED_ROUTER_TOKENS and supports_fused_topk_softmax(
-            router_logits, self.top_k
-        ):
+        flat = hidden_states if hidden_states.ndim == 2 else hidden_states.reshape(-1, hidden_states.shape[-1])
+        if flat.shape[0] < _MIN_FUSED_ROUTER_TOKENS:
+            return original_forward(self, hidden_states)
+        router_logits = F.linear(flat, self.weight, self.bias)
+        if supports_fused_topk_softmax(router_logits, self.top_k):
             router_indices, router_scores = fused_topk_softmax(
                 router_logits, self.top_k, out_dtype=router_logits.dtype
             )

@@ -110,7 +110,7 @@ def _load_local_arrow(key: str, *, columns: list[str] | None = None) -> DatasetD
         if projected is not None:
             ds = ds.select_columns(projected)
             ds._fingerprint = fingerprint
-    except (OSError, pa.ArrowError, ValueError, NotImplementedError):
+    except (OSError, pa.ArrowException, ValueError, NotImplementedError):
         return None
     return DatasetDict({"train": ds})
 
@@ -170,7 +170,7 @@ def _load_local_jsonl(key: str, *, columns: list[str] | None = None) -> DatasetD
         key_id = f"jsonl:{os.path.realpath(key)}:{stat.st_size}:{stat.st_mtime_ns}:{col_sig}"
         fingerprint = hashlib.md5(key_id.encode()).hexdigest()[:16]
         ds = Dataset(InMemoryTable(table), fingerprint=fingerprint)
-    except (OSError, pa.ArrowError, ValueError, NotImplementedError):
+    except (OSError, pa.ArrowException, ValueError, NotImplementedError):
         return None
     return DatasetDict({"train": ds})
 
