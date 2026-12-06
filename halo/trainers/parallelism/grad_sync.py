@@ -121,8 +121,10 @@ def _same_param_groups(groups: list[dict], cached: tuple[tuple[nn.Parameter, ...
 
 def _find_expert_scale_optimizer(trainer, expert_params: tuple[nn.Parameter, ...]):
     """Unwrap an optimizer exposing ``defer_param_grad_scale`` that owns every param in ``expert_params``."""
-    optimizer = getattr(trainer, "optimizer", None)
-    optimizer = getattr(optimizer, "optimizer", optimizer)
+    raw_optimizer = getattr(trainer, "optimizer", None)
+    if getattr(raw_optimizer, "scaler", None) is not None:
+        return None
+    optimizer = getattr(raw_optimizer, "optimizer", raw_optimizer)
     if optimizer is None or not hasattr(optimizer, "defer_param_grad_scale"):
         return None
     groups = optimizer.param_groups
@@ -149,6 +151,8 @@ def _apply_expert_grad_divisor(trainer, expert_params: tuple[nn.Parameter, ...],
     if _is_power_of_two(divisor):
         optimizer = _find_expert_scale_optimizer(trainer, expert_params)
         if optimizer is not None:
+            if hasattr(optimizer, "clear_deferred_grad_scale"):
+                optimizer.clear_deferred_grad_scale()
             # Pass the full static tuple so AdamWBF16's steady-state plan hits O(1) identity lookup; step() skips None.
             optimizer.defer_param_grad_scale(expert_params, 1.0 / divisor)
             return divisor
@@ -188,7 +192,7 @@ def _resolve_deferred_params(
     model = trainer._top_level_model()
     expert_ids = trainer._get_sharded_expert_param_ids()
     ep_ids = trainer._get_ep_param_ids()
-    is_deferred_dp = bool(ep_cfg.is_deferred_dp)
+    is_deferred_dp = bool(getattr(ep_cfg, "is_deferred_dp", False))
     cache = getattr(trainer, "_deferred_param_cache", None)
     if (
         cache is not None

@@ -609,7 +609,7 @@ def test_glu_launch_tile_selection_and_even_width_flag():
 
 
 def test_gather_reduce_sorted_sentinel_early_exit_under_interpreter():
-    """``_gather_reduce_kernel`` exits its ``TOP_K`` loop on the first ``-1`` sentinel in ``inv_map`` and handles
+    """``_gather_reduce_kernel`` exits its ``TOP_K`` loop on the first ``n_src`` sentinel in ``inv_map`` and handles
     tokens with 0, 1, or partial valid expert slots identically to reference."""
     marker = "EARLY_EXIT_MISMATCHES:"
     probe = f"""
@@ -620,7 +620,7 @@ from halo.kernels import moe_permute
 
 torch.manual_seed(9)
 n_recv, top_k, hidden = 4, 8, 64
-# Row 0: 1 slot, Row 1: 0 slots (all -1), Row 2: 3 slots, Row 3: 2 slots; all packed left as build_inv_map emits.
+# Row 0: 1 slot, Row 1: 0 slots (all n_src), Row 2: 3 slots, Row 3: 2 slots; all packed left as build_inv_map emits.
 sorted_tok = torch.tensor([0, 2, 2, 2, 3, 3], dtype=torch.long)
 inv_map = moe_permute.build_inv_map(sorted_tok, n_recv, top_k)
 src = torch.randn((sorted_tok.numel(), hidden), dtype=torch.float32)

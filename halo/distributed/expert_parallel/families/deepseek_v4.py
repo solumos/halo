@@ -17,7 +17,6 @@ class EPDeepseekV4MoELayer(EPSharedExpertsMoELayerBase):
 
     HF_MODULE_NAMES = ("DeepseekV4SparseMoeBlock",)
     FAMILY = DEEPSEEK_V4
-    _SUPPORTS_COMBINE_REPLAY_SKIP = True
 
     # Routing is re-derived from ``gate.weight``, so ``outputs.router_logits`` stays empty under EP.
     SEVERS_AUX_LOSS = True

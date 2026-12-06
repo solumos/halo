@@ -398,7 +398,11 @@ def _glu_forward(
     stride_gbias = gate_bias.stride(0) if has_bias else 0
     stride_ubias = up_bias.stride(0) if has_bias else 0
     (gx, gy), tile = _glu_launch(n_rows, width)
-    dev_idx = gate.device.index if gate.device.index is not None else torch.cuda.current_device()
+    dev_idx = (
+        -1
+        if gate.device.type != "cuda"
+        else (torch.cuda.current_device() if gate.device.index is None else gate.device.index)
+    )
     align_or = (
         (
             gate.data_ptr()
@@ -488,7 +492,11 @@ def _glu_backward(
     stride_ubias = up_bias.stride(0) if has_bias else 0
     stride_dgate, stride_dup = dgate.stride(0), dup.stride(0)
     (gx, gy), tile = _glu_launch(n_rows, width)
-    dev_idx = gate.device.index if gate.device.index is not None else torch.cuda.current_device()
+    dev_idx = (
+        -1
+        if gate.device.type != "cuda"
+        else (torch.cuda.current_device() if gate.device.index is None else gate.device.index)
+    )
     align_or = (
         (
             gate.data_ptr()
@@ -583,7 +591,11 @@ def _glu_interleaved_forward(
     stride_gu = gate_up.stride(0)
     stride_bias = bias.stride(0) if has_bias else 0
     (gx, gy), tile = _glu_launch(n_rows, width, interleaved=True)
-    dev_idx = gate_up.device.index if gate_up.device.index is not None else torch.cuda.current_device()
+    dev_idx = (
+        -1
+        if gate_up.device.type != "cuda"
+        else (torch.cuda.current_device() if gate_up.device.index is None else gate_up.device.index)
+    )
     align_or = ((gate_up.data_ptr() | bias_buf.data_ptr() | eids_buf.data_ptr() | out.data_ptr()) & 15) | (
         (n_rows | width | stride_gu | stride_bias) >> 31
     )
@@ -655,7 +667,11 @@ def _glu_interleaved_backward(
     stride_bias = bias.stride(0) if has_bias else 0
     stride_dgu = dgate_up.stride(0)
     (gx, gy), tile = _glu_launch(n_rows, width, interleaved=True)
-    dev_idx = gate_up.device.index if gate_up.device.index is not None else torch.cuda.current_device()
+    dev_idx = (
+        -1
+        if gate_up.device.type != "cuda"
+        else (torch.cuda.current_device() if gate_up.device.index is None else gate_up.device.index)
+    )
     align_or = (
         (gate_up.data_ptr() | bias_buf.data_ptr() | eids_buf.data_ptr() | dout.data_ptr() | dgate_up.data_ptr()) & 15
     ) | ((n_rows | width | stride_gu | stride_bias | stride_dgu) >> 31)

@@ -16,7 +16,7 @@ from halo.distributed.expert_parallel.moe_layer.grad_sync import build_dp_averag
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.optimizers.adamw_bf16 import AdamWBF16
 from halo.trainers.distributed_trainer import DistributedTrainerMixin
-from halo.trainers.parallelism.grad_clipping import _same_process_group_ranks
+from halo.trainers.parallelism.grad_clipping import _same_process_group_ranks, local_grad_norm_sq
 from tests.common.parallelism import built_ep_config, make_parallelism_config, stubbed_process_groups
 
 _GS_MOD = "halo.distributed.expert_parallel.moe_layer.grad_sync"
@@ -643,7 +643,7 @@ def test_power_of_two_expert_divisor_defers_to_adamw_bf16_and_matches_eager_bit_
     # 1. Deferred path (stage_world_size=4, AdamWBF16)
     p_def = nn.Parameter(init.clone())
     p_def.grad = grad_in.clone()
-    opt_def = AdamWBF16([p_def], lr=1e-2)
+    opt_def = AdamWBF16([{"params": [p_def], "param_names": ["expert"]}], lr=1e-2)
     m_def = nn.Module()
     m_def.expert = p_def
     host_def = SimpleNamespace(
@@ -651,6 +651,7 @@ def test_power_of_two_expert_divisor_defers_to_adamw_bf16_and_matches_eager_bit_
         _ep_config=SimpleNamespace(
             sweep_reduces_across_replicas=False,
             runs_post_backward_sweep=True,
+            is_deferred_dp=False,
             expert_replica_group=None,
             stage_world_size=4,
             expert_tp_size=1,
@@ -673,15 +674,15 @@ def test_power_of_two_expert_divisor_defers_to_adamw_bf16_and_matches_eager_bit_
     DistributedTrainerMixin._run_deferred_grad_sweep(host_def)
     # Grad stays unscaled in memory; divisor is queued on AdamWBF16 and applied inside norm & step.
     assert torch.equal(p_def.grad, grad_in)
-    assert host_def._deferred_expert_grad_divisor == 4
+    assert host_def._deferred_expert_divisor_step == (host_def.state, 0, 4)
     norm_def = DistributedTrainerMixin._compute_global_grad_norm(host_def, [p_def])
     opt_def.step()
 
     # 2. Eager reference (same divisor applied eagerly before norm & step)
     p_ref = nn.Parameter(init.clone())
     p_ref.grad = grad_in.clone() / 4.0
-    opt_ref = AdamWBF16([p_ref], lr=1e-2)
-    norm_ref = p_ref.grad.float().norm()
+    opt_ref = AdamWBF16([{"params": [p_ref], "param_names": ["expert"]}], lr=1e-2)
+    norm_ref = local_grad_norm_sq([p_ref.grad], device=p_ref.device).sqrt()
     opt_ref.step()
 
     assert torch.equal(norm_def, norm_ref)
@@ -690,7 +691,7 @@ def test_power_of_two_expert_divisor_defers_to_adamw_bf16_and_matches_eager_bit_
     # 3. Non-power-of-2 divisor (stage_world_size=3) must scale eagerly even with AdamWBF16.
     p_odd = nn.Parameter(init.clone())
     p_odd.grad = grad_in.clone()
-    host_def.optimizer = AdamWBF16([p_odd], lr=1e-2)
+    host_def.optimizer = AdamWBF16([{"params": [p_odd], "param_names": ["expert"]}], lr=1e-2)
     host_def._ep_config.stage_world_size = 3
     host_def.state = SimpleNamespace(global_step=1)
     host_def._get_sharded_expert_param_ids = lambda: {id(p_odd)}
@@ -699,7 +700,7 @@ def test_power_of_two_expert_divisor_defers_to_adamw_bf16_and_matches_eager_bit_
     m_odd.expert = p_odd
     host_def._top_level_model = lambda: m_odd
     DistributedTrainerMixin._run_deferred_grad_sweep(host_def)
-    assert host_def._deferred_expert_grad_divisor == 1
+    assert host_def._deferred_expert_divisor_step is None
     assert torch.equal(p_odd.grad, (grad_in.float() / 3.0).to(torch.bfloat16))
 
 

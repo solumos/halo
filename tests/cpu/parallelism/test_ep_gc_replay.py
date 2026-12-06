@@ -252,12 +252,11 @@ def test_s3_early_release_zero_slot_fast_path_and_recv_topk_idx_skip():
     assert torch.equal(tokens.grad, torch.zeros_like(tokens))
     assert torch.equal(weights.grad, torch.zeros_like(weights))
 
-    # [S3.2] _needs_sorted_expert_ids is False on base mixin without bias, True on GptOss or with down_bias.
+    # [S3.2] _needs_sorted_expert_ids is False on base mixin, True on GptOss (overrides _grouped_expert_ffn/_grouped_down_bias).
     base_stub = EPExpertComputeMixin()
-    assert not base_stub._needs_sorted_expert_ids(None)
-    assert base_stub._needs_sorted_expert_ids(torch.zeros(2, 4))
+    assert not base_stub._needs_sorted_expert_ids()
     gptoss_stub = object.__new__(EPGptOssMoELayer)
-    assert gptoss_stub._needs_sorted_expert_ids(None)
+    assert gptoss_stub._needs_sorted_expert_ids()
 
     # [S3.1] sorted_tokens weakref dies before down_proj runs under no_grad().
     alive_at_down: list[bool] = []
