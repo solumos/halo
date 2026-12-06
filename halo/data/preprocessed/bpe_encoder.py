@@ -17,7 +17,7 @@ import tempfile
 import threading
 import unicodedata
 import uuid
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
@@ -31,32 +31,55 @@ from halo.hardware import available_cpu_count
 logger = logging.getLogger(__name__)
 
 _C_DIR = Path(__file__).parent
-_C_UNITS: tuple[tuple[str, str], ...] = (
-    ("bpe_unicode.c", "-O0"),
-    ("bpe_json.c", "-O1"),
-    ("bpe_model.c", "-O0"),
-    ("bpe_tables.c", "-O1"),
-    ("bpe_merges.c", "-O1"),
-    ("bpe_stack_merge.c", "-O1"),
-    ("bpe_word.c", "-O1"),
-    ("bpe_scan.c", "-O1"),
-    ("bpe_dfa_slow.c", "-O1"),
-    ("bpe_encode_qwen.c", "-O1"),
-    ("bpe_encode.c", "-O1"),
-    ("bpe_encode_sp.c", "-O1"),
+_C_COMMON_UNITS: tuple[tuple[str, str], ...] = (
     ("bpe_batches.c", "-O0"),
+    ("bpe_model.c", "-O0"),
+    ("bpe_merges.c", "-O1"),
     ("bpe_pack.c", "-O1"),
+    ("bpe_stack_merge.c", "-O2"),
+    ("bpe_scan.c", "-O1"),
+    ("bpe_doc.c", "-O1"),
+    ("bpe_tables.c", "-O1"),
+    ("bpe_word.c", "-O1"),
+    ("bpe_json.c", "-O1"),
+    ("bpe_direct.c", "-O1"),
 )
-_H_FILES: tuple[str, ...] = ("bpe_types.h", "bpe_cache.h", "bpe_utf8.h", "bpe_tables.h", "bpe_unicode_table.h")
+_C_UNITS: tuple[tuple[str, str], ...] = (
+    ("bpe_encode.c", "-O2"),
+    ("bpe_encode_tekken.c", "-O2"),
+    ("bpe_encode_qwen.c", "-O2"),
+    ("bpe_encode_sp.c", "-O2"),
+    ("bpe_dfa_slow.c", "-O1"),
+    *_C_COMMON_UNITS,
+)
+_H_FILES: tuple[str, ...] = (
+    "bpe_types.h",
+    "bpe_utf8.h",
+    "bpe_tables.h",
+    "bpe_bfd.h",
+    "bpe_unicode_table.h",
+    "bpe_nfc_table.h",
+)
+_CHAT_PACK_UNITS: tuple[tuple[str, str], ...] = (("bpe_pack_chat.c", "-O1"),)
+_CHAT_PACK_H_FILES: tuple[str, ...] = ("bpe_types.h", "bpe_bfd.h")
 _ARCH_FLAGS: tuple[str, ...] = ("-march=native",) if platform.machine() in ("x86_64", "AMD64") else ()
 _LINUX_LINK_FLAGS: tuple[str, ...] = ("-Wl,-Bsymbolic",) if platform.system() == "Linux" else ()
 _OPT_EXTRA_FLAGS: tuple[str, ...] = (
     (*_ARCH_FLAGS, "-fno-semantic-interposition") if platform.system() == "Linux" else _ARCH_FLAGS
 )
 
-# Encoding flags (must stay aligned with BPE_FLAG_* defines in bpe_types.h).
+_BASE_COMPILE_FLAGS: tuple[str, ...] = (
+    "-std=c99",
+    "-fno-asynchronous-unwind-tables",
+    "-fno-unwind-tables",
+    "-fno-ident",
+    "-pipe",
+    "-pthread",
+    "-fPIC",
+)
 _BPE_FLAG_SKIP_NFC = 1
 _BPE_FLAG_SKIP_ADDED = 2
+_BPE_FLAG_NO_INLINE_ADDED = 4
 _NATIVE_GAP_BATCH_SIZE = 2048
 
 # Regex mode codes (must stay aligned with BPE_REGEX_* defines in bpe_types.h).
@@ -65,6 +88,20 @@ _REGEX_LLAMA3 = 2
 _REGEX_O200K = 3
 _REGEX_TEKKEN = 4
 _REGEX_SP_REPLACE_SPACE = 5
+
+_C_FAMILY_UNITS: dict[int, tuple[tuple[str, str], ...]] = {
+    0: (
+        ("bpe_encode.c", "-O2"),
+        ("bpe_encode_tekken.c", "-O2"),
+        ("bpe_encode_qwen.c", "-O2"),
+        ("bpe_encode_sp.c", "-O2"),
+        ("bpe_dfa_slow.c", "-O1"),
+    ),
+    _REGEX_QWEN3: (("bpe_encode_qwen.c", "-O2"), ("bpe_dfa_slow.c", "-O1")),
+    _REGEX_O200K: (("bpe_encode.c", "-O2"), ("bpe_dfa_slow.c", "-O1")),
+    _REGEX_TEKKEN: (("bpe_encode_tekken.c", "-O2"), ("bpe_dfa_slow.c", "-O1")),
+    _REGEX_SP_REPLACE_SPACE: (("bpe_encode_sp.c", "-O2"),),
+}
 
 _SUPPORTED_REGEX_MODES: dict[str, int] = {
     # Qwen2 / Qwen3 / Qwen3.5
@@ -93,13 +130,21 @@ _SUPPORTED_REGEX_MODES: dict[str, int] = {
     ): _REGEX_TEKKEN,
 }
 
+_SUPPORTED_REGEX_BYTES: tuple[tuple[bytes, int], ...] = tuple(
+    (json.dumps(pattern).encode("utf-8"), _REGEX_QWEN3 if mode == _REGEX_LLAMA3 else mode)
+    for pattern, mode in _SUPPORTED_REGEX_MODES.items()
+)
+
 _FALLBACK_BATCH_SIZE = 256
 _EMPTY_IDS_ARRAY = pa.array([], type=pa.list_(pa.int32()))
 _UNSET = object()
 
-# Lazily compiled ctypes handle for the native C99 BPE library (False means compilation unavailable).
+# Lazily compiled ctypes handles for the native C99 BPE and chat-pack libraries (False means unavailable).
 _native_lib: ctypes.CDLL | None | bool = None
+_native_libs: dict[tuple[int, bool], ctypes.CDLL | bool] = {}
 _native_lib_lock = threading.Lock()
+_native_chat_pack_lib: ctypes.CDLL | None | bool = None
+_native_chat_pack_lock = threading.Lock()
 _gc_pause_lock = threading.Lock()
 _gc_pause_depth = 0
 _gc_was_enabled = False
@@ -170,6 +215,7 @@ class _BatchSlot(ctypes.Structure):
         ("pending_res", ctypes.c_void_p),
         ("fb_chunk_idx", ctypes.c_void_p),
         ("fb_global_start", ctypes.c_int32),
+        ("ids_from_slab", ctypes.c_int32),
     ]
 
 
@@ -188,6 +234,7 @@ class _BpeBatchesResult(ctypes.Structure):
         ("fb_chunk_idx", ctypes.POINTER(ctypes.c_int32)),
         ("fb_byte_start", ctypes.POINTER(ctypes.c_int64)),
         ("fb_byte_end", ctypes.POINTER(ctypes.c_int64)),
+        ("id_slabs", ctypes.c_void_p),
     ]
 
 
@@ -222,7 +269,15 @@ def _configure_signatures(lib: ctypes.CDLL) -> None:
     c_i64_p = ctypes.POINTER(ctypes.c_int64)
     c_sz_p = ctypes.POINTER(ctypes.c_size_t)
 
-    lib.bpe_locate_model_fields.argtypes = [ctypes.c_void_p, ctypes.c_size_t, c_sz_p, c_sz_p, c_sz_p, c_sz_p]
+    lib.bpe_locate_model_fields.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        c_sz_p,
+        c_sz_p,
+        c_sz_p,
+        c_sz_p,
+        ctypes.c_int,
+    ]
     lib.bpe_locate_model_fields.restype = ctypes.c_int
 
     lib.bpe_model_create.argtypes = [
@@ -235,6 +290,8 @@ def _configure_signatures(lib: ctypes.CDLL) -> None:
         ctypes.c_int32,
         ctypes.c_void_p,
         c_i32_p,
+        c_i32_p,
+        ctypes.c_int32,
         ctypes.c_int32,
         ctypes.c_int32,
         ctypes.c_int32,
@@ -320,26 +377,12 @@ def _configure_signatures(lib: ctypes.CDLL) -> None:
     ]
     lib.bpe_copy_packed_result.restype = None
 
-    lib.bpe_pack_bfd_columns.argtypes = [
-        ctypes.POINTER(ctypes.c_void_p),
-        c_i32_p,
-        ctypes.c_int32,
-        c_i32_p,
-        ctypes.c_int64,
-        ctypes.c_int32,
-        ctypes.c_int32,
-        ctypes.c_int32,
-    ]
-    lib.bpe_pack_bfd_columns.restype = ctypes.POINTER(_BpeMultiPackedResult)
-
-    lib.bpe_multi_packed_result_free.argtypes = [ctypes.POINTER(_BpeMultiPackedResult)]
-    lib.bpe_multi_packed_result_free.restype = None
-
     lib.bpe_encode_batches_mt.argtypes = [
         ctypes.c_void_p,
         ctypes.POINTER(_ArrowChunkDesc),
         ctypes.c_int32,
         ctypes.c_int64,
+        ctypes.c_int32,
         ctypes.c_int32,
         ctypes.c_int32,
         ctypes.c_int32,
@@ -360,6 +403,192 @@ def _configure_signatures(lib: ctypes.CDLL) -> None:
     lib.bpe_batches_result_free.restype = None
 
 
+def _configure_chat_pack_signatures(lib: ctypes.CDLL) -> None:
+    c_i32_p = ctypes.POINTER(ctypes.c_int32)
+    c_u8_p = ctypes.POINTER(ctypes.c_uint8)
+
+    lib.bpe_pack_bfd_columns.argtypes = [
+        ctypes.POINTER(ctypes.c_void_p),
+        c_i32_p,
+        ctypes.c_int32,
+        c_i32_p,
+        ctypes.c_int64,
+        ctypes.c_int32,
+        ctypes.c_int32,
+        ctypes.c_int32,
+    ]
+    lib.bpe_pack_bfd_columns.restype = ctypes.POINTER(_BpeMultiPackedResult)
+
+    lib.bpe_multi_packed_result_free.argtypes = [ctypes.POINTER(_BpeMultiPackedResult)]
+    lib.bpe_multi_packed_result_free.restype = None
+
+    lib.bpe_finalize_chat_ids.argtypes = [
+        c_i32_p,
+        c_i32_p,
+        ctypes.c_int32,
+        ctypes.c_int32,
+        c_i32_p,
+        ctypes.c_int32,
+        c_i32_p,
+        c_i32_p,
+    ]
+    lib.bpe_finalize_chat_ids.restype = ctypes.c_int32
+
+    lib.bpe_build_chat_labels.argtypes = [
+        c_i32_p,
+        c_i32_p,
+        ctypes.c_int32,
+        c_i32_p,
+        ctypes.c_int32,
+        c_i32_p,
+        ctypes.c_int32,
+        ctypes.c_int32,
+        ctypes.c_int32,
+        ctypes.c_int32,
+        ctypes.c_int32,
+        ctypes.c_int32,
+        ctypes.c_int32,
+        ctypes.c_int32,
+        ctypes.c_int32,
+        ctypes.c_int32,
+        ctypes.c_int32,
+        c_i32_p,
+        c_u8_p,
+    ]
+    lib.bpe_build_chat_labels.restype = ctypes.c_int32
+
+
+def _compile_and_load_so(
+    so_prefix: str,
+    units: tuple[tuple[str, str], ...],
+    headers: tuple[str, ...],
+    configure_fn: Any,
+    label: str,
+    *,
+    extra_flags: tuple[str, ...] = (),
+) -> ctypes.CDLL | None:
+    """Compile C99 units in parallel via tight-loop Popen, link, and dlopen once per digest."""
+    compiler = shutil.which("gcc") or shutil.which("cc")
+    unit_paths = [(_C_DIR / name, opt) for name, opt in units]
+    header_paths = [_C_DIR / name for name in headers]
+    if compiler is None or not all(p.is_file() for p, _ in unit_paths) or not all(p.is_file() for p in header_paths):
+        return None
+
+    hasher = hashlib.sha256()
+    for flag in (*_BASE_COMPILE_FLAGS, *_OPT_EXTRA_FLAGS, *extra_flags, *_LINUX_LINK_FLAGS, "-shared", "-Bsymbolic"):
+        hasher.update(flag.encode("ascii"))
+    for src_path, opt in unit_paths:
+        hasher.update(opt.encode("ascii"))
+        hasher.update(src_path.read_bytes())
+    for hdr_path in header_paths:
+        hasher.update(hdr_path.read_bytes())
+    digest = hasher.hexdigest()[:16]
+    so_name = f"{so_prefix}-{digest}-{platform.machine()}.so"
+    so_path = os.path.join(tempfile.gettempdir(), so_name)
+
+    loaded_lib: ctypes.CDLL | None = None
+    if not os.path.isfile(so_path):
+        prefix = f"{so_path}.{os.getpid()}.{uuid.uuid4().hex[:8]}"
+        tmp_path = f"{prefix}.tmp.so"
+        obj_paths = [f"{prefix}.{idx}.o" for idx in range(len(unit_paths))]
+
+        procs: list[subprocess.Popen[bytes]] = []
+        try:
+            for (src, opt), obj in zip(unit_paths, obj_paths, strict=True):
+                extra = _OPT_EXTRA_FLAGS if opt != "-O0" else ()
+                cmd = [compiler, *_BASE_COMPILE_FLAGS, *extra_flags, opt, *extra, "-c", str(src), "-o", obj]
+                procs.append(subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE))
+            err_msg: str | None = None
+            for proc in procs:
+                _, stderr_bytes = proc.communicate()
+                if proc.returncode != 0 and err_msg is None:
+                    err_msg = stderr_bytes.decode("utf-8", errors="replace").strip()
+            if err_msg is not None:
+                logger.debug("Skipping %s (compile failed: %s)", label, err_msg)
+                return None
+            # On Linux x86_64, `ld -shared -Bsymbolic` avoids gcc driver latency (~25 ms) and binds internal
+            # calls directly (zero PLT); verify dlopen before publishing, else fall back to gcc.
+            linker = (
+                shutil.which("ld")
+                if platform.system() == "Linux" and platform.machine() in ("x86_64", "AMD64")
+                else None
+            )
+            if linker is not None:
+                ld_res = subprocess.run(
+                    [linker, "-shared", "-Bsymbolic", *obj_paths, "-o", tmp_path],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                if ld_res.returncode == 0:
+                    try:
+                        loaded_lib = ctypes.CDLL(tmp_path)
+                    except OSError:
+                        loaded_lib = None
+                        with contextlib.suppress(OSError):
+                            os.unlink(tmp_path)
+            if loaded_lib is None:
+                link_cmd = [compiler, "-shared", "-pthread", *_LINUX_LINK_FLAGS, *obj_paths, "-o", tmp_path]
+                link_res = subprocess.run(link_cmd, capture_output=True, text=True, check=False)
+                if link_res.returncode != 0:
+                    logger.debug("Skipping %s (link failed: %s)", label, link_res.stderr.strip())
+                    return None
+            try:
+                os.replace(tmp_path, so_path)
+            except OSError:
+                if not os.path.isfile(so_path):
+                    return None
+        finally:
+            for proc in procs:
+                if proc.poll() is None:
+                    with contextlib.suppress(OSError):
+                        proc.kill()
+                with contextlib.suppress(OSError):
+                    proc.wait()
+                if proc.stderr is not None:
+                    with contextlib.suppress(OSError):
+                        proc.stderr.close()
+            for path in (*obj_paths, tmp_path):
+                with contextlib.suppress(OSError):
+                    os.unlink(path)
+
+    try:
+        lib = loaded_lib if loaded_lib is not None else ctypes.CDLL(so_path)
+        configure_fn(lib)
+    except OSError as exc:
+        logger.debug("Skipping %s (CDLL load failed: %s)", label, exc)
+        return None
+    return lib
+
+
+def _normalize_family_cap(family_key: int, has_nfc: bool) -> tuple[int, bool]:
+    if family_key == _REGEX_LLAMA3:
+        family_key = _REGEX_QWEN3
+    if family_key not in _C_FAMILY_UNITS:
+        family_key = 0
+    eff_nfc = bool(has_nfc) and family_key != _REGEX_SP_REPLACE_SPACE
+    return family_key, eff_nfc
+
+
+def _lib_supports_cap(lib: ctypes.CDLL, regex_mode: int, has_nfc: bool) -> bool:
+    req_family, req_nfc = _normalize_family_cap(regex_mode, has_nfc)
+    lib_family, lib_nfc = getattr(lib, "_halo_bpe_cap", (0, True))
+    return (lib_family == 0 or lib_family == req_family) and (lib_nfc or not req_nfc)
+
+
+def _find_cached_lib(family_key: int, eff_nfc: bool) -> ctypes.CDLL | None:
+    with _native_lib_lock:
+        snapshot = tuple(_native_libs.items())
+    for (cached_fam, cached_nfc), lib in snapshot:
+        if (
+            isinstance(lib, ctypes.CDLL)
+            and (cached_fam == 0 or cached_fam == family_key)
+            and (cached_nfc or not eff_nfc)
+        ):
+            return lib
+    return None
+
+
 def _load_native_library() -> ctypes.CDLL | None:
     """Compile and load the split C99 BPE units in parallel once per process; returns ``None`` if unavailable."""
     global _native_lib
@@ -373,109 +602,207 @@ def _load_native_library() -> ctypes.CDLL | None:
             return None
         if isinstance(_native_lib, ctypes.CDLL):
             return _native_lib
-
-        compiler = shutil.which("gcc") or shutil.which("cc")
-        unit_paths = [(_C_DIR / name, opt) for name, opt in _C_UNITS]
-        header_paths = [_C_DIR / name for name in _H_FILES]
-        if (
-            compiler is None
-            or not all(p.is_file() for p, _ in unit_paths)
-            or not all(p.is_file() for p in header_paths)
-        ):
-            _native_lib = False
-            return None
-
-        hasher = hashlib.sha256()
-        for flag in (*_OPT_EXTRA_FLAGS, *_LINUX_LINK_FLAGS):
-            hasher.update(flag.encode("ascii"))
-        for src_path, opt in unit_paths:
-            hasher.update(opt.encode("ascii"))
-            hasher.update(src_path.read_bytes())
-        for hdr_path in header_paths:
-            hasher.update(hdr_path.read_bytes())
-        digest = hasher.hexdigest()[:16]
-        so_name = f"halo-bpe-encoder-{digest}-{platform.machine()}.so"
-        so_path = os.path.join(tempfile.gettempdir(), so_name)
-
-        loaded_lib: ctypes.CDLL | None = None
-        if not os.path.isfile(so_path):
-            prefix = f"{so_path}.{os.getpid()}.{uuid.uuid4().hex[:8]}"
-            tmp_path = f"{prefix}.tmp.so"
-            obj_paths = [f"{prefix}.{idx}.o" for idx in range(len(unit_paths))]
-
-            def _compile_unit(item: tuple[Path, str, str]) -> subprocess.CompletedProcess[str]:
-                src, opt, obj = item
-                extra = _OPT_EXTRA_FLAGS if opt != "-O0" else ()
-                cmd = [compiler, "-std=c99", opt, *extra, "-pipe", "-pthread", "-fPIC", "-c", str(src), "-o", obj]
-                return subprocess.run(cmd, capture_output=True, text=True, check=False)
-
-            try:
-                tasks = [(src, opt, obj) for (src, opt), obj in zip(unit_paths, obj_paths, strict=True)]
-                with ThreadPoolExecutor(max_workers=len(tasks)) as pool:
-                    results = list(pool.map(_compile_unit, tasks))
-                failed = next((r for r in results if r.returncode != 0), None)
-                if failed is not None:
-                    logger.debug("Skipping native BPE encoder (compile failed: %s)", failed.stderr.strip())
-                    _native_lib = False
-                    return None
-                # On Linux x86_64, `ld -shared --eh-frame-hdr -Bsymbolic` avoids gcc driver latency (~25 ms) and
-                # binds internal calls directly (zero PLT); verify dlopen before publishing, else fall back to gcc.
-                linker = (
-                    shutil.which("ld")
-                    if platform.system() == "Linux" and platform.machine() in ("x86_64", "AMD64")
-                    else None
-                )
-                if linker is not None:
-                    ld_res = subprocess.run(
-                        [linker, "-shared", "--eh-frame-hdr", "-Bsymbolic", *obj_paths, "-o", tmp_path],
-                        capture_output=True,
-                        text=True,
-                        check=False,
-                    )
-                    if ld_res.returncode == 0:
-                        try:
-                            loaded_lib = ctypes.CDLL(tmp_path)
-                        except OSError:
-                            loaded_lib = None
-                            with contextlib.suppress(OSError):
-                                os.unlink(tmp_path)
-                if loaded_lib is None:
-                    link_cmd = [compiler, "-shared", "-pthread", *_LINUX_LINK_FLAGS, *obj_paths, "-o", tmp_path]
-                    link_res = subprocess.run(link_cmd, capture_output=True, text=True, check=False)
-                    if link_res.returncode != 0:
-                        logger.debug("Skipping native BPE encoder (link failed: %s)", link_res.stderr.strip())
-                        _native_lib = False
-                        return None
-                try:
-                    os.replace(tmp_path, so_path)
-                except OSError:
-                    if not os.path.isfile(so_path):
-                        _native_lib = False
-                        return None
-            finally:
-                for path in (*obj_paths, tmp_path):
-                    with contextlib.suppress(OSError):
-                        os.unlink(path)
-
-        try:
-            lib = loaded_lib if loaded_lib is not None else ctypes.CDLL(so_path)
-            _configure_signatures(lib)
-        except OSError as exc:
-            logger.debug("Skipping native BPE encoder (CDLL load failed: %s)", exc)
-            _native_lib = False
-            return None
-
-        _native_lib = lib
+        lib = _compile_and_load_so("halo-bpe-encoder", _C_UNITS, _H_FILES, _configure_signatures, "native BPE encoder")
+        if lib is not None:
+            lib._halo_bpe_cap = (0, True)
+            _native_libs[(0, True)] = lib
+        _native_lib = lib if lib is not None else False
         return lib
 
 
-def warm_native_bpe_encoder() -> None:
+_DEFAULT_LOAD_NATIVE_LIBRARY = _load_native_library
+
+
+def _load_native_library_for(family_key: int = 0, has_nfc: bool = True) -> ctypes.CDLL | None:
+    """Compile only the active BPE family's encoder TU (12-13 units vs 16) when ``family_key`` is known."""
+    if _load_native_library is not _DEFAULT_LOAD_NATIVE_LIBRARY:
+        return _load_native_library()
+    fam, eff_nfc = _normalize_family_cap(family_key, has_nfc)
+    if fam == 0 and eff_nfc:
+        return _load_native_library()
+    if _native_lib is False:
+        return None
+    cached = _find_cached_lib(fam, eff_nfc)
+    if cached is not None:
+        return cached
+    key = (fam, eff_nfc)
+    if _native_libs.get(key) is False:
+        return None
+
+    with _native_lib_lock:
+        if _native_lib is False:
+            return None
+        for (cached_fam, cached_nfc), cached_lib in _native_libs.items():
+            if (
+                isinstance(cached_lib, ctypes.CDLL)
+                and (cached_fam == 0 or cached_fam == fam)
+                and (cached_nfc or not eff_nfc)
+            ):
+                return cached_lib
+        if _native_libs.get(key) is False:
+            return None
+        family_units = _C_FAMILY_UNITS[fam]
+        units = (*family_units, *_C_COMMON_UNITS)
+        headers = _H_FILES if eff_nfc else tuple(h for h in _H_FILES if h != "bpe_nfc_table.h")
+        extra_flags = tuple(
+            flag
+            for flag in (
+                f"-DBPE_ACTIVE_FAMILY={fam}" if fam != 0 else "",
+                "-DBPE_NO_NFC" if not eff_nfc else "",
+            )
+            if flag
+        )
+        lib = _compile_and_load_so(
+            f"halo-bpe-f{fam}{'n' if eff_nfc else ''}",
+            units,
+            headers,
+            _configure_signatures,
+            f"native BPE encoder (family={fam}, nfc={int(eff_nfc)})",
+            extra_flags=extra_flags,
+        )
+        if lib is not None:
+            lib._halo_bpe_cap = key
+            _native_libs[key] = lib
+        else:
+            _native_libs[key] = False
+        return lib
+
+
+def _load_any_native_library() -> ctypes.CDLL | None:
+    """Reuse any already-compiled BPE library for family-agnostic C99 packing, else compile the full library."""
+    if _load_native_library is not _DEFAULT_LOAD_NATIVE_LIBRARY:
+        return _load_native_library()
+    with _native_lib_lock:
+        libs = tuple(_native_libs.values())
+    for lib in libs:
+        if isinstance(lib, ctypes.CDLL):
+            return lib
+    return _load_native_library()
+
+
+def peek_bpe_family_from_bytes(raw_json: bytes) -> tuple[int, bool]:
+    """Quickly detect ``(family_key, has_nfc)`` from the header before ``"model"`` (``(0, True)`` if uncertain)."""
+    model_pos = raw_json.find(b'"model"')
+    head = raw_json[:model_pos] if model_pos > 0 else raw_json[:65536]
+    has_nfc = b'"NFC"' in head
+    for pattern_bytes, family in _SUPPORTED_REGEX_BYTES:
+        if pattern_bytes in head:
+            return family, has_nfc
+    if b'"Replace"' in head and (b"\\u2581" in head or "\u2581".encode() in head):
+        return _REGEX_SP_REPLACE_SPACE, False
+    return 0, True
+
+
+def peek_bpe_family_from_path(model_dir: str) -> tuple[int, bool]:
+    """Quickly detect ``(family_key, has_nfc)`` from a local model directory's ``tokenizer.json`` prefix."""
+    tok_json_path = os.path.join(model_dir, "tokenizer.json")
+    if not os.path.isfile(tok_json_path):
+        return 0, True
+    try:
+        with open(tok_json_path, "rb") as handle:
+            prefix = handle.read(1_048_576)
+    except OSError:
+        return 0, True
+    return peek_bpe_family_from_bytes(prefix)
+
+
+def _load_native_chat_pack_library() -> ctypes.CDLL | None:
+    """Lazily compile the chat-label and multi-column BFD packing library only when those helpers are called."""
+    global _native_chat_pack_lib
+    if _native_chat_pack_lib is False:
+        return None
+    if isinstance(_native_chat_pack_lib, ctypes.CDLL):
+        return _native_chat_pack_lib
+
+    with _native_chat_pack_lock:
+        if _native_chat_pack_lib is False:
+            return None
+        if isinstance(_native_chat_pack_lib, ctypes.CDLL):
+            return _native_chat_pack_lib
+        lib = _compile_and_load_so(
+            "halo-bpe-chat-pack",
+            _CHAT_PACK_UNITS,
+            _CHAT_PACK_H_FILES,
+            _configure_chat_pack_signatures,
+            "native BPE chat packer",
+        )
+        _native_chat_pack_lib = lib if lib is not None else False
+        return lib
+
+
+def warm_native_bpe_encoder(*, family_key: int = 0, has_nfc: bool = True) -> None:
     """Precompile the native C99 BPE shared library so later tokenization pays zero compile latency."""
-    _load_native_library()
+    _load_native_library_for(family_key=family_key, has_nfc=has_nfc)
 
 
-def _detect_spec(meta: dict[str, Any]) -> tuple[int, bool, bool, list[bytes], int] | None:
-    """Return ``(regex_mode, ignore_merges, has_nfc, added_bytes, num_vocab_added)`` if ``meta`` is supported."""
+def warm_native_chat_pack() -> None:
+    """Precompile the lazy C99 multi-column BFD and chat-label shared library before threaded packing."""
+    _load_native_chat_pack_library()
+
+
+def _extract_added_tokens(
+    meta: dict[str, Any], *, has_nfc: bool, is_sp_mode: bool
+) -> tuple[list[bytes], list[int], int, int] | None:
+    """Parse ``added_tokens`` metadata into ``(added_bytes, added_ids, num_vocab_added, inline_simple_mode)``."""
+    added_bytes: list[bytes] = []
+    added_ids: list[int] = []
+    raw_aliases: list[bytes] = []
+    seen_idx: dict[bytes, int] = {}
+    any_lstrip = False
+    for entry in meta.get("added_tokens") or ():
+        content = entry.get("content") if isinstance(entry, dict) else None
+        if not isinstance(content, str) or not content:
+            return None
+        tid = entry.get("id")
+        valid_id = isinstance(tid, int) and not isinstance(tid, bool) and 0 <= tid <= 0x7FFFFFFF
+        raw = content.encode("utf-8")
+        if entry.get("lstrip"):
+            any_lstrip = True
+        is_simple = (
+            valid_id
+            and not entry.get("lstrip")
+            and not entry.get("rstrip")
+            and not entry.get("single_word")
+            and not entry.get("normalized")
+            and not (has_nfc and any(b >= 0x80 for b in raw))
+        )
+        prev_idx = seen_idx.get(raw)
+        if prev_idx is None:
+            seen_idx[raw] = len(added_bytes)
+            added_bytes.append(raw)
+            added_ids.append(tid if is_simple else -1)
+        elif not is_simple or added_ids[prev_idx] != tid:
+            added_ids[prev_idx] = -1
+        if entry.get("normalized"):
+            if is_sp_mode:
+                for alt in (content.replace("\u2581", " "), content.replace(" ", "\u2581")):
+                    raw_aliases.append(alt.encode("utf-8"))
+            elif has_nfc:
+                nfc_content = unicodedata.normalize("NFC", content)
+                # A space-spanning or rstrip normalized=True token could interact across an is_safe_boundary split.
+                if " " in nfc_content or entry.get("rstrip"):
+                    return None
+                raw_aliases.append(nfc_content.encode("utf-8"))
+
+    num_vocab_added = len(added_bytes)
+    seen_aliases: set[bytes] = set()
+    for alias in raw_aliases:
+        existing = seen_idx.get(alias)
+        if existing is not None:
+            added_ids[existing] = -1
+        elif alias not in seen_aliases:
+            seen_aliases.add(alias)
+            added_bytes.append(alias)
+            added_ids.append(-1)
+
+    inline_simple_mode = (2 if any_lstrip else 1) if any(tid >= 0 for tid in added_ids) else 0
+    return added_bytes, added_ids, num_vocab_added, inline_simple_mode
+
+
+def _detect_spec(
+    meta: dict[str, Any],
+) -> tuple[int, bool, bool, list[bytes], list[int], int, int] | None:
+    """Return ``(regex_mode, ignore_merges, has_nfc, added_bytes, added_ids, num_vocab_added, inline_simple_mode)``."""
     normalizer = meta.get("normalizer")
     model = meta.get("model")
     if not isinstance(model, dict) or model.get("type") != "BPE":
@@ -503,27 +830,11 @@ def _detect_spec(meta: dict[str, Any]) -> tuple[int, bool, bool, list[bytes], in
             return None
         if not model.get("byte_fallback") or model.get("ignore_merges", False):
             return None
-
-        added_bytes: list[bytes] = []
-        extra_aliases: list[bytes] = []
-        seen_added: set[bytes] = set()
-        for entry in meta.get("added_tokens") or ():
-            content = entry.get("content") if isinstance(entry, dict) else None
-            if not isinstance(content, str) or not content:
-                return None
-            raw = content.encode("utf-8")
-            if raw not in seen_added:
-                seen_added.add(raw)
-                added_bytes.append(raw)
-            if entry.get("normalized"):
-                for alt in (content.replace("\u2581", " "), content.replace(" ", "\u2581")):
-                    alt_b = alt.encode("utf-8")
-                    if alt_b not in seen_added:
-                        seen_added.add(alt_b)
-                        extra_aliases.append(alt_b)
-        num_vocab_added = len(added_bytes)
-        added_bytes.extend(extra_aliases)
-        return _REGEX_SP_REPLACE_SPACE, False, False, added_bytes, num_vocab_added
+        added_spec = _extract_added_tokens(meta, has_nfc=False, is_sp_mode=True)
+        if added_spec is None:
+            return None
+        added_bytes, added_ids, num_vocab_added, inline_simple_added = added_spec
+        return _REGEX_SP_REPLACE_SPACE, False, False, added_bytes, added_ids, num_vocab_added, inline_simple_added
 
     if normalizer is not None and normalizer != {"type": "NFC"}:
         return None
@@ -567,30 +878,11 @@ def _detect_spec(meta: dict[str, Any]) -> tuple[int, bool, bool, list[bytes], in
         return None
     ignore_merges = bool(model.get("ignore_merges", False))
 
-    added_bytes = []
-    extra_aliases: list[bytes] = []
-    seen_added: set[bytes] = set()
-    for entry in meta.get("added_tokens") or ():
-        content = entry.get("content") if isinstance(entry, dict) else None
-        if not isinstance(content, str) or not content:
-            return None
-        raw = content.encode("utf-8")
-        if raw not in seen_added:
-            seen_added.add(raw)
-            added_bytes.append(raw)
-        if has_nfc and entry.get("normalized"):
-            nfc_content = unicodedata.normalize("NFC", content)
-            # A space-spanning normalized=True token could straddle an is_safe_boundary split on decomposed input.
-            if " " in nfc_content:
-                return None
-            nfc_raw = nfc_content.encode("utf-8")
-            if nfc_raw not in seen_added:
-                seen_added.add(nfc_raw)
-                extra_aliases.append(nfc_raw)
-    num_vocab_added = len(added_bytes)
-    added_bytes.extend(extra_aliases)
-
-    return regex_mode, ignore_merges, has_nfc, added_bytes, num_vocab_added
+    added_spec = _extract_added_tokens(meta, has_nfc=has_nfc, is_sp_mode=False)
+    if added_spec is None:
+        return None
+    added_bytes, added_ids, num_vocab_added, inline_simple_added = added_spec
+    return regex_mode, ignore_merges, has_nfc, added_bytes, added_ids, num_vocab_added, inline_simple_added
 
 
 def _strip_large_fields(raw_json: bytes, v0: int, v1: int, m0: int, m1: int) -> bytes:
@@ -735,7 +1027,8 @@ class NativeBpeEncoder:
     def __init__(self, lib: ctypes.CDLL, model_ptr: int, fallback_plan: _FallbackPlan) -> None:
         self._lib = lib
         self._model_ptr = model_ptr
-        self._owner_pid = os.getpid()
+        self._getpid = os.getpid
+        self._owner_pid = self._getpid()
         self._vocab_size = int(lib.bpe_model_vocab_size(model_ptr))
         self._fallback_plan = fallback_plan
 
@@ -744,7 +1037,7 @@ class NativeBpeEncoder:
         return self._vocab_size
 
     def close(self) -> None:
-        if self._model_ptr and os.getpid() == self._owner_pid:
+        if self._model_ptr and self._getpid() == self._owner_pid:
             self._lib.bpe_model_free(self._model_ptr)
             self._model_ptr = 0
 
@@ -794,7 +1087,8 @@ class NativeBpeEncoder:
         c_eos_id = int(eos_id) if add_eos else -1
         c_cap = (max(0, max_length - 1) if add_eos else max(0, max_length)) if truncate else -1
 
-        res_ptr = self._lib.bpe_encode_chunk(
+        encode_flags = _BPE_FLAG_NO_INLINE_ADDED if getattr(backend, "encode_special_tokens", False) else 0
+        res_ptr = self._lib.bpe_encode_chunk_flags(
             self._model_ptr,
             cache_ptr or 0,
             data_ptr,
@@ -804,6 +1098,7 @@ class NativeBpeEncoder:
             num_docs,
             c_eos_id,
             c_cap,
+            encode_flags,
         )
         if not res_ptr:
             raise MemoryError("Native BPE chunk encoding failed.")
@@ -965,6 +1260,7 @@ class NativeBpeEncoder:
         c_cap = (max(0, max_length - 1) if add_eos else max(0, max_length)) if truncate else -1
         pack_mode = 0 if packing_strategy is None else (2 if packing_strategy == "bfd_split" else 1)
 
+        encode_flags = _BPE_FLAG_NO_INLINE_ADDED if getattr(backend, "encode_special_tokens", False) else 0
         res_ptr = self._lib.bpe_encode_batches_mt(
             self._model_ptr,
             desc_arr,
@@ -975,6 +1271,7 @@ class NativeBpeEncoder:
             c_cap,
             pack_mode,
             int(max_length),
+            encode_flags,
             int(num_threads),
         )
         if not res_ptr:
@@ -1325,7 +1622,7 @@ def pack_bfd_arrow_table(table: pa.Table, seq_length: int, *, split_overflow: bo
     """Pack a multi-column primitive-list Arrow table via C99 BFD, matching ``trl.data_utils._pack_bfd``."""
     if seq_length <= 0 or table.num_columns == 0:
         return None
-    lib = _load_native_library()
+    lib = _load_native_chat_pack_library()
     if lib is None:
         return None
 
@@ -1421,7 +1718,7 @@ def pack_bfd_list_array(ids_array: pa.ListArray, seq_length: int, *, split_overf
     values = ids_array.values
     if values.null_count != 0:
         return None
-    lib = _load_native_library()
+    lib = _load_any_native_library()
     if lib is None:
         return None
 
@@ -1490,8 +1787,125 @@ def pause_cyclic_gc():
                 gc.enable()
 
 
+def finalize_chat_ids_array(
+    in_ids: np.ndarray,
+    in_offs: np.ndarray,
+    *,
+    bos_id: int,
+    row_closer_id: np.ndarray | None,
+    max_length: int,
+) -> tuple[np.ndarray, np.ndarray] | None:
+    """Compact kept chat rows (`0 < len <= max_length`), optionally prepending ``bos_id`` and appending per-row closers."""
+    lib = _load_native_chat_pack_library()
+    if lib is None:
+        return None
+    num_rows = len(in_offs) - 1
+    if num_rows <= 0:
+        return np.empty(0, dtype=np.int32), np.zeros(1, dtype=np.int32)
+    in_ids_c = np.ascontiguousarray(in_ids, dtype=np.int32)
+    in_offs_c = np.ascontiguousarray(in_offs, dtype=np.int32)
+    closer_c: np.ndarray | None = None
+    if row_closer_id is not None:
+        closer_c = np.ascontiguousarray(row_closer_id, dtype=np.int32)
+        if len(closer_c) != num_rows:
+            raise ValueError(f"row_closer_id length ({len(closer_c)}) must match num_rows ({num_rows}).")
+    extra_per_row = (1 if bos_id >= 0 else 0) + (1 if closer_c is not None else 0)
+    max_out_ids = int(in_offs_c[num_rows]) + num_rows * extra_per_row
+    out_ids = np.empty(max(1, max_out_ids), dtype=np.int32)
+    out_offs = np.empty(num_rows + 1, dtype=np.int32)
+    c_i32_p = ctypes.POINTER(ctypes.c_int32)
+    closer_ptr = closer_c.ctypes.data_as(c_i32_p) if closer_c is not None else c_i32_p()
+    kept = int(
+        lib.bpe_finalize_chat_ids(
+            in_ids_c.ctypes.data_as(c_i32_p) if len(in_ids_c) > 0 else c_i32_p(),
+            in_offs_c.ctypes.data_as(c_i32_p),
+            num_rows,
+            int(bos_id),
+            closer_ptr,
+            int(max_length),
+            out_ids.ctypes.data_as(c_i32_p),
+            out_offs.ctypes.data_as(c_i32_p),
+        )
+    )
+    if kept < 0:
+        raise OverflowError("Finalized chat token array exceeded int32 Arrow list offsets.")
+    final_ids = int(out_offs[kept])
+    final_slice = out_ids[:final_ids]
+    if final_ids * 4 < len(out_ids) * 3:
+        final_slice = final_slice.copy()
+    return final_slice, out_offs[: kept + 1]
+
+
+def build_chat_labels_array(
+    ids: np.ndarray,
+    offs: np.ndarray,
+    *,
+    response_token_ids: list[int],
+    eos_token_ids: frozenset[int],
+    include_marker: bool,
+    eos_fallback_to_end: bool,
+    turn_opener: int | None,
+    inj_opener: int | None,
+    inj_head: int | None,
+    inj_closer: int | None,
+    ignore_index: int,
+    num_threads: int,
+    bound_by_next_start: bool = True,
+    train_on_last_assistant_only: bool = False,
+) -> tuple[np.ndarray, np.ndarray] | None:
+    """Build completion-only ``int32`` labels and per-row miss flags in C99 pthreads, bit-exact with span rules."""
+    lib = _load_native_chat_pack_library()
+    if lib is None:
+        return None
+    num_rows = len(offs) - 1
+    offs_c = np.ascontiguousarray(offs, dtype=np.int32)
+    ids_c = np.ascontiguousarray(ids, dtype=np.int32)
+    total_ids = int(offs_c[num_rows]) if num_rows > 0 else 0
+    out_labels = np.empty(total_ids, dtype=np.int32)
+    out_miss = np.zeros(max(0, num_rows), dtype=np.uint8)
+    if num_rows <= 0:
+        return out_labels, out_miss
+    if any(not (0 <= int(t) <= 0x7FFFFFFF) for t in response_token_ids):
+        return None
+    if any(not (0 <= int(t) <= 0x7FFFFFFF) for t in eos_token_ids):
+        return None
+    for opt_id in (turn_opener, inj_opener, inj_head, inj_closer):
+        if opt_id is not None and not (0 <= int(opt_id) <= 0x7FFFFFFF):
+            return None
+    resp_arr = np.ascontiguousarray(response_token_ids, dtype=np.int32)
+    eos_arr = np.ascontiguousarray(sorted(eos_token_ids), dtype=np.int32)
+    c_i32_p = ctypes.POINTER(ctypes.c_int32)
+    c_u8_p = ctypes.POINTER(ctypes.c_uint8)
+    rc = int(
+        lib.bpe_build_chat_labels(
+            ids_c.ctypes.data_as(c_i32_p) if total_ids > 0 else c_i32_p(),
+            offs_c.ctypes.data_as(c_i32_p),
+            num_rows,
+            resp_arr.ctypes.data_as(c_i32_p) if len(resp_arr) > 0 else c_i32_p(),
+            len(resp_arr),
+            eos_arr.ctypes.data_as(c_i32_p) if len(eos_arr) > 0 else c_i32_p(),
+            len(eos_arr),
+            1 if include_marker else 0,
+            1 if bound_by_next_start else 0,
+            1 if eos_fallback_to_end else 0,
+            1 if train_on_last_assistant_only else 0,
+            -1 if turn_opener is None else int(turn_opener),
+            -1 if inj_opener is None else int(inj_opener),
+            -1 if inj_head is None else int(inj_head),
+            -1 if inj_closer is None else int(inj_closer),
+            int(ignore_index),
+            int(num_threads),
+            out_labels.ctypes.data_as(c_i32_p) if total_ids > 0 else c_i32_p(),
+            out_miss.ctypes.data_as(c_u8_p),
+        )
+    )
+    if rc != 0:
+        raise MemoryError("Native C99 chat label construction failed.")
+    return out_labels, out_miss
+
+
 def _parse_json_metadata(
-    lib: ctypes.CDLL, raw_json: bytes
+    lib: ctypes.CDLL, raw_json: bytes, *, allow_tail_fast: bool = True
 ) -> tuple[np.ndarray, int, int, int, int, dict[str, Any]] | None:
     """Locate ``vocab``/``merges`` spans in C and parse the tiny stripped JSON metadata."""
     raw_arr = np.frombuffer(raw_json, dtype=np.uint8)
@@ -1506,6 +1920,7 @@ def _parse_json_metadata(
         ctypes.byref(v1),
         ctypes.byref(m0),
         ctypes.byref(m1),
+        1 if allow_tail_fast else 0,
     )
     if rc != 0:
         return None
@@ -1533,7 +1948,11 @@ def _build_from_parsed(
         spec = _detect_spec(meta)
         if spec is None:
             return None
-        regex_mode, ignore_merges, has_nfc, added_bytes, num_vocab_added = spec
+        regex_mode, ignore_merges, has_nfc, added_bytes, added_ids, num_vocab_added, inline_simple_added = spec
+        if not _lib_supports_cap(lib, regex_mode, has_nfc):
+            lib = _load_native_library_for(family_key=0, has_nfc=True)
+            if lib is None:
+                return None
 
         added_offsets = np.empty(len(added_bytes) + 1, dtype=np.int32)
         added_offsets[0] = 0
@@ -1541,9 +1960,15 @@ def _build_from_parsed(
         for idx, token_bytes in enumerate(added_bytes):
             pos += len(token_bytes)
             added_offsets[idx + 1] = pos
+        added_ids_arr = np.asarray(added_ids, dtype=np.int32)
         added_blob = b"".join(added_bytes)
         added_arr = np.frombuffer(added_blob, dtype=np.uint8)
         added_addr = int(added_arr.ctypes.data) if len(added_arr) > 0 else 0
+        added_ids_ptr = (
+            added_ids_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_int32))
+            if len(added_ids_arr) > 0
+            else ctypes.POINTER(ctypes.c_int32)()
+        )
         base_addr = int(raw_arr.ctypes.data)
 
         model_ptr = lib.bpe_model_create(
@@ -1556,8 +1981,10 @@ def _build_from_parsed(
             1 if has_nfc else 0,
             added_addr,
             added_offsets.ctypes.data_as(ctypes.POINTER(ctypes.c_int32)),
+            added_ids_ptr,
             len(added_bytes),
             num_vocab_added,
+            inline_simple_added,
             num_threads,
         )
         if not model_ptr:
@@ -1566,11 +1993,25 @@ def _build_from_parsed(
         return NativeBpeEncoder(lib, int(model_ptr), fallback_plan)
 
 
-def _backend_matches_disk_meta(backend: Any, meta: dict[str, Any]) -> bool:
+def _snapshot_backend_meta(backend: Any) -> tuple[dict[int, Any], bool] | None:
+    """Snapshot Rust backend added tokens and normalizer presence so it can overlap C compilation."""
+    try:
+        return backend.get_added_tokens_decoder(), backend.normalizer is None
+    except Exception:
+        return None
+
+
+def _backend_matches_disk_meta(
+    backend: Any, meta: dict[str, Any], *, snapshot: tuple[dict[int, Any], bool] | None = None
+) -> bool:
     """Verify an in-memory Rust ``tokenizers.Tokenizer`` has not diverged from disk ``tokenizer.json`` metadata."""
     try:
         disk_added = meta.get("added_tokens") or []
-        mem_added = backend.get_added_tokens_decoder()
+        if snapshot is not None:
+            mem_added, mem_norm_is_none = snapshot
+        else:
+            mem_added = backend.get_added_tokens_decoder()
+            mem_norm_is_none = backend.normalizer is None
         if len(mem_added) != len(disk_added):
             return False
         for entry in disk_added:
@@ -1579,27 +2020,49 @@ def _backend_matches_disk_meta(backend: Any, meta: dict[str, Any]) -> bool:
             if tok is None or tok.content != entry.get("content"):
                 return False
         disk_norm = meta.get("normalizer")
-        return (disk_norm is None) == (backend.normalizer is None)
+        return (disk_norm is None) == mem_norm_is_none
     except Exception:
         return False
+
+
+def _build_with_tail_fallback(
+    lib: ctypes.CDLL,
+    raw_json: bytes,
+    threads: int,
+    *,
+    backend: Any = None,
+    snapshot: tuple[dict[int, Any], bool] | None = None,
+) -> tuple[NativeBpeEncoder, dict[str, Any]] | None:
+    """Build from ``raw_json`` using the O(1) merges tail fast path, falling back to full scan if spans differ."""
+    prev_spans: tuple[int, int, int, int] | None = None
+    for allow_tail_fast in (True, False):
+        parsed = _parse_json_metadata(lib, raw_json, allow_tail_fast=allow_tail_fast)
+        if parsed is None:
+            continue
+        raw_arr, v0, v1, m0, m1, meta = parsed
+        if not allow_tail_fast and prev_spans == (v0, v1, m0, m1):
+            return None
+        prev_spans = (v0, v1, m0, m1)
+        if backend is not None and not _backend_matches_disk_meta(backend, meta, snapshot=snapshot):
+            if allow_tail_fast:
+                continue
+            return None
+        encoder = _build_from_parsed(lib, raw_arr, v0, v1, m0, m1, meta, threads)
+        if encoder is not None:
+            return encoder, meta
+    return None
 
 
 def build_native_bpe_encoder_from_json(
     raw_json: bytes, *, num_threads: int | None = None
 ) -> tuple[NativeBpeEncoder, dict[str, Any]] | None:
     """Build a :class:`NativeBpeEncoder` directly from raw ``tokenizer.json`` bytes and return ``(encoder, meta)``."""
-    lib = _load_native_library()
+    family_key, has_nfc = peek_bpe_family_from_bytes(raw_json)
+    lib = _load_native_library_for(family_key=family_key, has_nfc=has_nfc)
     if lib is None:
         return None
-    parsed = _parse_json_metadata(lib, raw_json)
-    if parsed is None:
-        return None
-    raw_arr, v0, v1, m0, m1, meta = parsed
     threads = num_threads if num_threads is not None else max(1, min(16, available_cpu_count()))
-    encoder = _build_from_parsed(lib, raw_arr, v0, v1, m0, m1, meta, threads)
-    if encoder is None:
-        return None
-    return encoder, meta
+    return _build_with_tail_fallback(lib, raw_json, threads)
 
 
 def build_native_bpe_encoder(
@@ -1613,39 +2076,36 @@ def build_native_bpe_encoder(
 
     # Fast path: read unmodified local tokenizer.json directly to avoid Rust->JSON serialization.
     if tokenizer_file and os.path.isfile(tokenizer_file):
-        if _native_lib is None:
+        backend_snap: tuple[dict[int, Any], bool] | None = None
+        try:
+            disk_json = Path(tokenizer_file).read_bytes()
+        except OSError:
+            disk_json = b""
+        fam, nfc = peek_bpe_family_from_bytes(disk_json) if disk_json else (0, True)
+        if _find_cached_lib(*_normalize_family_cap(fam, nfc)) is None and disk_json:
             with ThreadPoolExecutor(max_workers=2) as pool:
-                lib_future = pool.submit(_load_native_library)
-                try:
-                    disk_json = Path(tokenizer_file).read_bytes()
-                except OSError:
-                    disk_json = b""
+                lib_future = pool.submit(_load_native_library_for, fam, nfc)
+                backend_snap = _snapshot_backend_meta(backend)
                 lib = lib_future.result()
         else:
-            lib = _load_native_library()
-            try:
-                disk_json = Path(tokenizer_file).read_bytes()
-            except OSError:
-                disk_json = b""
+            lib = _load_native_library_for(family_key=fam, has_nfc=nfc)
         if lib is None:
             return None
         if disk_json:
-            parsed = _parse_json_metadata(lib, disk_json)
-            if parsed is not None and _backend_matches_disk_meta(backend, parsed[5]):
-                raw_arr, v0, v1, m0, m1, meta = parsed
-                encoder = _build_from_parsed(lib, raw_arr, v0, v1, m0, m1, meta, threads)
-                if encoder is not None:
-                    try:
-                        if encoder.vocab_size == backend.get_vocab_size(with_added_tokens=True):
-                            return encoder
-                    except Exception:
-                        pass
-                    encoder.close()
+            built = _build_with_tail_fallback(lib, disk_json, threads, backend=backend, snapshot=backend_snap)
+            if built is not None:
+                encoder, _meta = built
+                try:
+                    if encoder.vocab_size == backend.get_vocab_size(with_added_tokens=True):
+                        return encoder
+                except Exception:
+                    pass
+                encoder.close()
         try:
             raw_json = backend.to_str().encode("utf-8")
         except Exception:
             return None
-    elif _native_lib is None:
+    elif _native_lib is None and not _native_libs:
         # Overlap first-time C compilation with Rust backend JSON serialization on cold launches.
         with ThreadPoolExecutor(max_workers=2) as pool:
             lib_future = pool.submit(_load_native_library)
@@ -1657,19 +2117,17 @@ def build_native_bpe_encoder(
         if lib is None:
             return None
     else:
-        lib = _load_native_library()
-        if lib is None:
-            return None
         try:
             raw_json = backend.to_str().encode("utf-8")
         except Exception:
             return None
+        fam, nfc = peek_bpe_family_from_bytes(raw_json)
+        lib = _load_native_library_for(family_key=fam, has_nfc=nfc)
+        if lib is None:
+            return None
 
-    parsed = _parse_json_metadata(lib, raw_json)
-    if parsed is None:
-        return None
-    raw_arr, v0, v1, m0, m1, meta = parsed
-    return _build_from_parsed(lib, raw_arr, v0, v1, m0, m1, meta, threads)
+    built = _build_with_tail_fallback(lib, raw_json, threads)
+    return built[0] if built is not None else None
 
 
 def _extract_token_str(value: Any) -> str | None:
@@ -1682,16 +2140,51 @@ def _extract_token_str(value: Any) -> str | None:
     return None
 
 
+class _FullTokenizerHolder:
+    """Acyclic lazy holder for a full HF tokenizer shared by :class:`DirectTextTokenizer` and its backend."""
+
+    def __init__(self, loader: Callable[[], Any]) -> None:
+        self._loader = loader
+        self._tokenizer: Any | None = None
+        self._lock = threading.Lock()
+
+    def get(self) -> Any:
+        if self._tokenizer is not None:
+            return self._tokenizer
+        with self._lock:
+            if self._tokenizer is None:
+                self._tokenizer = self._loader()
+            return self._tokenizer
+
+
 class _LazyRustBackend:
     """Thread-safe lazy ``tokenizers.Tokenizer`` materialized from raw JSON bytes only on a rare fallback."""
 
-    def __init__(self, raw_json: bytes) -> None:
+    def __init__(self, raw_json: bytes, *, full_holder: _FullTokenizerHolder | None = None) -> None:
         self._raw_json = raw_json
+        self._full_holder = full_holder
         self._backend: Any | None = None
         self._lock = threading.Lock()
         self.padding = None
         self.truncation = None
         self.encode_special_tokens = False
+
+    def encode_batch_fast(self, texts: list[str], *, add_special_tokens: bool = False) -> Any:
+        tok = self._materialize()
+        encode_fn = getattr(tok, "encode_batch_fast", tok.encode_batch)
+        return encode_fn(texts, add_special_tokens=add_special_tokens)
+
+    def encode_batch(self, texts: list[str], *, add_special_tokens: bool = False) -> Any:
+        return self._materialize().encode_batch(texts, add_special_tokens=add_special_tokens)
+
+    def to_str(self, pretty: bool = False) -> str:
+        """Return the serialized backend JSON matching HF ``AutoTokenizer`` when a full loader was supplied."""
+        if self._full_holder is not None:
+            full_tok = self._full_holder.get()
+            full_backend = getattr(full_tok, "backend_tokenizer", None)
+            if full_backend is not None:
+                return full_backend.to_str(pretty=pretty)
+        return self._materialize().to_str(pretty=pretty)
 
     def _materialize(self) -> Any:
         if self._backend is not None:
@@ -1708,14 +2201,6 @@ class _LazyRustBackend:
                 self._backend = tok
             return self._backend
 
-    def encode_batch_fast(self, texts: list[str], *, add_special_tokens: bool = False) -> Any:
-        tok = self._materialize()
-        encode_fn = getattr(tok, "encode_batch_fast", tok.encode_batch)
-        return encode_fn(texts, add_special_tokens=add_special_tokens)
-
-    def encode_batch(self, texts: list[str], *, add_special_tokens: bool = False) -> Any:
-        return self._materialize().encode_batch(texts, add_special_tokens=add_special_tokens)
-
 
 class DirectTextTokenizer:
     """Lightweight text-only tokenizer backed by :class:`NativeBpeEncoder` and a lazy Rust fallback."""
@@ -1730,25 +2215,49 @@ class DirectTextTokenizer:
         eos_token_id: int,
         pad_token: str,
         bos_token: str | None,
+        pad_token_id: int | None = None,
+        bos_token_id: int | None = None,
+        full_tokenizer_loader: Callable[[], Any] | None = None,
     ) -> None:
         self.name_or_path = name_or_path
         self.native_encoder = native_encoder
-        self.backend_tokenizer = _LazyRustBackend(raw_json)
+        self._full_holder = _FullTokenizerHolder(full_tokenizer_loader) if full_tokenizer_loader is not None else None
+        self.backend_tokenizer = _LazyRustBackend(raw_json, full_holder=self._full_holder)
         self.eos_token = eos_token
         self.eos_token_id = eos_token_id
         self.pad_token = pad_token
+        self.pad_token_id = eos_token_id if pad_token_id is None else pad_token_id
         self.bos_token = bos_token
-        self.chat_template = None
+        self.bos_token_id = bos_token_id
+        if self._full_holder is None:
+            self.chat_template = None
         self.split_special_tokens = False
 
     def __len__(self) -> int:
         return self.native_encoder.vocab_size
 
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        if self._full_holder is None:
+            raise TypeError("DirectTextTokenizer without a full_tokenizer_loader is not callable")
+        return self._full_holder.get()(*args, **kwargs)
+
+    def __getattr__(self, name: str) -> Any:
+        if name.startswith("__") and name.endswith("__"):
+            raise AttributeError(name)
+        if self._full_holder is None:
+            raise AttributeError(f"'{type(self).__name__}' object has no attribute {name!r}")
+        return getattr(self._full_holder.get(), name)
+
     def close(self) -> None:
         self.native_encoder.close()
 
 
-def load_direct_text_tokenizer(model_dir: str, *, num_threads: int | None = None) -> DirectTextTokenizer | None:
+def load_direct_text_tokenizer(
+    model_dir: str,
+    *,
+    num_threads: int | None = None,
+    full_tokenizer_loader: Callable[[], Any] | None = None,
+) -> DirectTextTokenizer | None:
     """Load a local ByteLevel-BPE tokenizer directly from ``tokenizer.json`` for raw-text bakes, else ``None``."""
     if not os.path.isdir(model_dir):
         return None
@@ -1760,64 +2269,98 @@ def load_direct_text_tokenizer(model_dir: str, *, num_threads: int | None = None
         return None
 
     try:
-        with pause_cyclic_gc():
-            tok_cfg = json.loads(Path(tok_cfg_path).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
-    if not isinstance(tok_cfg, dict):
-        return None
-    if "auto_map" in tok_cfg or tok_cfg.get("split_special_tokens", False):
-        return None
-
-    eos_token = _extract_token_str(tok_cfg.get("eos_token"))
-    pad_token = _extract_token_str(tok_cfg.get("pad_token"))
-    bos_token = _extract_token_str(tok_cfg.get("bos_token"))
-    unk_token = _extract_token_str(tok_cfg.get("unk_token"))
-    extra_specials: list[str] = []
-    for key in ("additional_special_tokens", "extra_special_tokens"):
-        raw_list = tok_cfg.get(key)
-        if isinstance(raw_list, list):
-            for item in raw_list:
-                tok_str = _extract_token_str(item)
-                if tok_str is None:
-                    return None
-                extra_specials.append(tok_str)
-    special_map_path = os.path.join(model_dir, "special_tokens_map.json")
-    if os.path.isfile(special_map_path):
-        try:
-            with pause_cyclic_gc():
-                smap = json.loads(Path(special_map_path).read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return None
-        if isinstance(smap, dict):
-            if eos_token is None:
-                eos_token = _extract_token_str(smap.get("eos_token"))
-            if pad_token is None:
-                pad_token = _extract_token_str(smap.get("pad_token"))
-            if bos_token is None:
-                bos_token = _extract_token_str(smap.get("bos_token"))
-            if unk_token is None:
-                unk_token = _extract_token_str(smap.get("unk_token"))
-            for key in ("additional_special_tokens", "extra_special_tokens"):
-                raw_list = smap.get(key)
-                if isinstance(raw_list, list):
-                    for item in raw_list:
-                        tok_str = _extract_token_str(item)
-                        if tok_str is None:
-                            return None
-                        extra_specials.append(tok_str)
-
-    if eos_token is None:
-        return None
-    if pad_token is None:
-        pad_token = eos_token
-
-    try:
-        raw_json = Path(tok_json_path).read_bytes()
+        cfg_bytes = Path(tok_cfg_path).read_bytes()
     except OSError:
         return None
 
-    built = build_native_bpe_encoder_from_json(raw_json, num_threads=num_threads)
+    # Overlap cold C99 BPE compilation with parsing tokenizer_config.json and reading full tokenizer.json.
+    lib_pool: ThreadPoolExecutor | None = None
+    lib_future: Any = None
+    try:
+        if (
+            _load_native_library is _DEFAULT_LOAD_NATIVE_LIBRARY
+            and b'"auto_map"' not in cfg_bytes
+            and b'"MistralCommonBackend"' not in cfg_bytes
+        ):
+            fam, nfc = peek_bpe_family_from_path(model_dir)
+            if fam != 0 and _find_cached_lib(*_normalize_family_cap(fam, nfc)) is None:
+                lib_pool = ThreadPoolExecutor(max_workers=1)
+                lib_future = lib_pool.submit(_load_native_library_for, fam, nfc)
+        try:
+            with pause_cyclic_gc():
+                tok_cfg = json.loads(cfg_bytes)
+        except ValueError:
+            return None
+        if not isinstance(tok_cfg, dict):
+            return None
+        if "auto_map" in tok_cfg or tok_cfg.get("split_special_tokens", False):
+            return None
+        if tok_cfg.get("tokenizer_class") == "MistralCommonBackend":
+            return None
+
+        eos_token = _extract_token_str(tok_cfg.get("eos_token"))
+        pad_token = _extract_token_str(tok_cfg.get("pad_token"))
+        bos_token = _extract_token_str(tok_cfg.get("bos_token"))
+        unk_token = _extract_token_str(tok_cfg.get("unk_token"))
+        extra_specials: list[str] = []
+        for key in ("additional_special_tokens", "extra_special_tokens"):
+            raw_list = tok_cfg.get(key)
+            if isinstance(raw_list, list):
+                for item in raw_list:
+                    tok_str = _extract_token_str(item)
+                    if tok_str is None:
+                        return None
+                    extra_specials.append(tok_str)
+        special_map_path = os.path.join(model_dir, "special_tokens_map.json")
+        if os.path.isfile(special_map_path):
+            try:
+                with pause_cyclic_gc():
+                    smap = json.loads(Path(special_map_path).read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                return None
+            if isinstance(smap, dict):
+                if eos_token is None:
+                    eos_token = _extract_token_str(smap.get("eos_token"))
+                if pad_token is None:
+                    pad_token = _extract_token_str(smap.get("pad_token"))
+                if bos_token is None:
+                    bos_token = _extract_token_str(smap.get("bos_token"))
+                if unk_token is None:
+                    unk_token = _extract_token_str(smap.get("unk_token"))
+                for key in ("additional_special_tokens", "extra_special_tokens"):
+                    raw_list = smap.get(key)
+                    if isinstance(raw_list, list):
+                        for item in raw_list:
+                            tok_str = _extract_token_str(item)
+                            if tok_str is None:
+                                return None
+                            extra_specials.append(tok_str)
+
+        if eos_token is None:
+            return None
+        if pad_token is None:
+            pad_token = eos_token
+
+        try:
+            raw_json = Path(tok_json_path).read_bytes()
+        except OSError:
+            return None
+
+        if lib_future is not None:
+            lib = lib_future.result()
+            lib_future = None
+            if lib is None:
+                return None
+            threads = num_threads if num_threads is not None else max(1, min(16, available_cpu_count()))
+            built = _build_with_tail_fallback(lib, raw_json, threads)
+        else:
+            built = build_native_bpe_encoder_from_json(raw_json, num_threads=num_threads)
+    finally:
+        if lib_future is not None:
+            with contextlib.suppress(Exception):
+                lib_future.result()
+        if lib_pool is not None:
+            lib_pool.shutdown(wait=True)
     if built is None:
         return None
     encoder, meta = built
@@ -1852,6 +2395,8 @@ def load_direct_text_tokenizer(model_dir: str, *, num_threads: int | None = None
                 return None
 
         eos_token_id = added_by_content[eos_token]
+        pad_token_id = added_by_content[pad_token]
+        bos_token_id = added_by_content.get(bos_token) if bos_token is not None else None
 
         return DirectTextTokenizer(
             name_or_path=model_dir,
@@ -1861,4 +2406,7 @@ def load_direct_text_tokenizer(model_dir: str, *, num_threads: int | None = None
             eos_token_id=eos_token_id,
             pad_token=pad_token,
             bos_token=bos_token,
+            pad_token_id=pad_token_id,
+            bos_token_id=bos_token_id,
+            full_tokenizer_loader=full_tokenizer_loader,
         )

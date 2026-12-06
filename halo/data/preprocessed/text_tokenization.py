@@ -35,6 +35,7 @@ from halo.data.preprocessed.bpe_encoder import (
     NativeBpeEncoder,
     build_native_bpe_encoder,
     pack_bfd_list_array,
+    pause_cyclic_gc,
 )
 from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.model_loading.tokenizer_backend import GigatokenTokenizerProxy, resolve_tokenizer_backend
@@ -44,6 +45,8 @@ logger = logging.getLogger(__name__)
 
 # Documents encoded per Rust batch call inside each worker: keeps intermediate Python lists in L3 cache.
 _ENCODE_BATCH_SIZE = 256
+# Smaller batch granularity on unpacked runs balances multi-core work without altering BFD packing boundaries.
+_UNPACKED_BATCH_ROWS = 250
 # Below this row count, in-process encoding avoids process-fork overhead.
 _MIN_FORK_ROWS = 2048
 # Timeout between liveness polls while draining worker results so a killed worker never hangs the parent.
@@ -78,7 +81,7 @@ _shared_ones_len = 0
 _shared_ones_lock = threading.Lock()
 
 
-def _get_shared_ones_array(length: int) -> pa.Array:
+def get_shared_ones_array(length: int) -> pa.Array:
     """Return a zero-copy read-only ``int8`` Arrow array of ``length`` ones."""
     global _shared_ones_buf, _shared_ones_len
     if _shared_ones_buf is None or _shared_ones_len < length:
@@ -90,7 +93,7 @@ def _get_shared_ones_array(length: int) -> pa.Array:
     return pa.Array.from_buffers(pa.int8(), length, [None, _shared_ones_buf])
 
 
-def _resolve_tokenizer_json_path(tokenizer: Any) -> str | None:
+def find_tokenizer_json_path(tokenizer: Any) -> str | None:
     """Path to the local ``tokenizer.json`` backing ``tokenizer``, or ``None`` if unavailable."""
     init_kwargs = getattr(tokenizer, "init_kwargs", None)
     if isinstance(init_kwargs, dict):
@@ -105,7 +108,7 @@ def _resolve_tokenizer_json_path(tokenizer: Any) -> str | None:
     return None
 
 
-def _fast_backend_tokenizer(tokenizer: Any) -> Any | None:
+def find_fast_backend_tokenizer(tokenizer: Any) -> Any | None:
     """Underlying Rust ``tokenizers.Tokenizer`` for an unmodified HF fast tokenizer, else ``None``."""
     if isinstance(tokenizer, DirectTextTokenizer):
         return tokenizer.backend_tokenizer
@@ -128,7 +131,7 @@ def _fast_backend_tokenizer(tokenizer: Any) -> Any | None:
 
 
 @contextlib.contextmanager
-def _unpadded_untruncated(backend: Any | None):
+def unpadded_untruncated(backend: Any | None):
     """Disable padding, truncation, and special-token splitting on a Rust backend tokenizer, then restore."""
     if backend is None:
         yield
@@ -232,13 +235,13 @@ def _ids_array_to_table(
         offsets_arr = ids_array.offsets
         if int(offsets_arr[0].as_py()) == 0:
             total_vals = int(offsets_arr[-1].as_py())
-            mask_array = pa.ListArray.from_arrays(offsets_arr, _get_shared_ones_array(total_vals))
+            mask_array = pa.ListArray.from_arrays(offsets_arr, get_shared_ones_array(total_vals))
             return pa.Table.from_arrays([ids_array, mask_array], names=["input_ids", "attention_mask"])
     lengths = pc.list_value_length(ids_array).to_numpy(zero_copy_only=False)
     offsets = np.empty(len(lengths) + 1, dtype=np.int32)
     offsets[0] = 0
     np.cumsum(lengths, out=offsets[1:])
-    mask_array = pa.ListArray.from_arrays(offsets, _get_shared_ones_array(int(offsets[-1])))
+    mask_array = pa.ListArray.from_arrays(offsets, get_shared_ones_array(int(offsets[-1])))
     return pa.Table.from_arrays([ids_array, mask_array], names=["input_ids", "attention_mask"])
 
 
@@ -287,16 +290,43 @@ def _empty_output_table(*, include_attention_mask: bool, packing_strategy: str |
     return pa.Table.from_arrays([pa.array([], type=_IDS_TYPE)], names=["input_ids"])
 
 
-def _can_fork(num_proc: int, num_rows: int, tokenizer: Any) -> bool:
-    """Whether COW fork workers are safe and worthwhile for ``num_rows``."""
-    if num_proc <= 1 or num_rows < _MIN_FORK_ROWS or sys.platform != "linux":
+def _os_thread_count() -> int | None:
+    """OS thread count from ``/proc/self/status``, or ``None`` if unavailable."""
+    try:
+        with open("/proc/self/status", encoding="utf-8") as handle:
+            for line in handle:
+                if line.startswith("Threads:"):
+                    return int(line.split()[1])
+    except OSError:
+        return None
+    return None
+
+
+def is_fork_worker_safe(num_proc: int, num_rows: int, min_rows: int, tokenizer: Any) -> bool:
+    """Whether POSIX COW-fork workers are deadlock-free and worthwhile: requires single-threaded Linux with no live
+    CUDA or distributed process group, since forking with active C++/Rust/NCCL threads can deadlock in children."""
+    if num_proc <= 1 or num_rows < min_rows or sys.platform != "linux":
         return False
     if type(tokenizer) is GigatokenTokenizerProxy:
         return False
     if "fork" not in multiprocessing.get_all_start_methods():
         return False
-    # Rayon threads spawned before fork can deadlock in child processes; Halo pins TOKENIZERS_PARALLELISM=false.
-    return os.environ.get("TOKENIZERS_PARALLELISM", "false").lower() in ("false", "0", "no", "off")
+    if os.environ.get("TOKENIZERS_PARALLELISM", "false").lower() not in ("false", "0", "no", "off"):
+        return False
+    torch_mod = sys.modules.get("torch")
+    if torch_mod is not None:
+        cuda_mod = getattr(torch_mod, "cuda", None)
+        if cuda_mod is not None and cuda_mod.is_initialized():
+            return False
+        dist_mod = getattr(torch_mod, "distributed", None)
+        if dist_mod is not None and dist_mod.is_available() and dist_mod.is_initialized():
+            return False
+    return _os_thread_count() == 1
+
+
+def _can_fork(num_proc: int, num_rows: int, tokenizer: Any) -> bool:
+    """Whether COW fork workers are safe and worthwhile for ``num_rows``."""
+    return is_fork_worker_safe(num_proc, num_rows, _MIN_FORK_ROWS, tokenizer)
 
 
 def _fork_worker_main(worker_id: int, output_path: str, next_chunk: Any, result_queue: Any) -> None:
@@ -311,7 +341,7 @@ def _fork_worker_main(worker_id: int, output_path: str, next_chunk: Any, result_
         cache_ctx = (
             state.native_encoder.worker_cache() if state.native_encoder is not None else contextlib.nullcontext(None)
         )
-        with _unpadded_untruncated(state.backend), cache_ctx as cache_ptr:
+        with unpadded_untruncated(state.backend), cache_ctx as cache_ptr:
             total_rows = len(state.text_column)
             while True:
                 with next_chunk.get_lock():
@@ -358,7 +388,7 @@ def _run_in_process(state: _TextWorkState) -> tuple[pa.Table, int]:
     cache_ctx = (
         state.native_encoder.worker_cache() if state.native_encoder is not None else contextlib.nullcontext(None)
     )
-    with _unpadded_untruncated(state.backend), cache_ctx as cache_ptr:
+    with unpadded_untruncated(state.backend), cache_ctx as cache_ptr:
         for chunk_idx in range(state.num_chunks):
             start = chunk_idx * state.chunk_size
             length = min(state.chunk_size, total_rows - start)
@@ -442,7 +472,7 @@ def _can_thread_native(state: _TextWorkState, num_proc: int) -> bool:
 def _run_threaded_workers(state: _TextWorkState, num_proc: int) -> tuple[pa.Table, int]:
     """Run GIL-free native C99 pthread batch encoding (and optional C99 BFD packing) with zero-copy Arrow output."""
     assert state.native_encoder is not None
-    with _unpadded_untruncated(state.backend):
+    with unpadded_untruncated(state.backend):
         return state.native_encoder.encode_column_batches_mt(
             state.text_column,
             state.backend,
@@ -454,7 +484,7 @@ def _run_threaded_workers(state: _TextWorkState, num_proc: int) -> tuple[pa.Tabl
             packing_strategy=state.packing_strategy,
             include_attention_mask=state.include_attention_mask,
             num_threads=num_proc,
-            ones_array_fn=_get_shared_ones_array,
+            ones_array_fn=get_shared_ones_array,
         )
 
 
@@ -548,6 +578,10 @@ def _run_text_pipeline(
     logger.info(f"Tokenizing {split_name} split ({original_len} examples)...")
 
     def execute() -> Dataset:
+        with pause_cyclic_gc():
+            return _execute_paused()
+
+    def _execute_paused() -> Dataset:
         valid_texts = _extract_valid_texts(dataset, config.text_field)
         valid_count = len(valid_texts)
         if original_len == 0:
@@ -564,16 +598,16 @@ def _run_text_pipeline(
                 f"not max_length={config.max_length}. Inspect one raw example against the config."
             )
 
-        chunk_size = PACK_BATCH_ROWS
+        chunk_size = PACK_BATCH_ROWS if packing_strategy is not None else _UNPACKED_BATCH_ROWS
         num_chunks = (valid_count + chunk_size - 1) // chunk_size
-        backend = _fast_backend_tokenizer(tokenizer)
+        backend = find_fast_backend_tokenizer(tokenizer)
         if isinstance(tokenizer, DirectTextTokenizer):
             native_encoder: NativeBpeEncoder | None = tokenizer.native_encoder
             owns_encoder = False
         else:
             native_encoder = build_native_bpe_encoder(
                 backend,
-                tokenizer_file=_resolve_tokenizer_json_path(tokenizer),
+                tokenizer_file=find_tokenizer_json_path(tokenizer),
                 num_threads=num_proc,
             )
             owns_encoder = True

@@ -3,6 +3,8 @@
 import hashlib
 import json
 import os
+import threading
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from datasets import Dataset, DatasetDict, concatenate_datasets, load_from_disk
 
@@ -19,6 +21,10 @@ from halo.data.sources.s3_dataset_store import download_dataset_tree, read_contr
 from halo.log import info_logger
 
 logger = info_logger(__name__)
+
+# Bounded shard-load concurrency stays comfortably inside S3Client's 50-connection pool while saturating S3 RTTs.
+_MAX_PARALLEL_S3_SHARDS = 4
+_s3_client_init_lock = threading.Lock()
 
 
 class ShardedDatasetLoader:
@@ -105,8 +111,26 @@ class ShardedDatasetLoader:
             f"shards for {split} (shards {assigned_shards[0].id}-{assigned_shards[-1].id})"
         )
 
-        shard_datasets = [self._load_shard(shard) for shard in assigned_shards]
-        return shard_datasets[0] if len(shard_datasets) == 1 else concatenate_datasets(shard_datasets)
+        # Load shard 0 first on the calling thread so _s3_client initializes once and offline S3 latches before fan-out.
+        first_shard = self._load_shard(assigned_shards[0])
+        if len(assigned_shards) == 1:
+            return first_shard
+        if self.source_type == "s3":
+            remaining = assigned_shards[1:]
+            rest_shards: list[Dataset | None] = [None] * len(remaining)
+            workers = min(_MAX_PARALLEL_S3_SHARDS, len(remaining))
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                futures = {pool.submit(self._load_shard, shard): idx for idx, shard in enumerate(remaining)}
+                try:
+                    for fut in as_completed(futures):
+                        rest_shards[futures[fut]] = fut.result()
+                except BaseException:
+                    for pending in futures:
+                        pending.cancel()
+                    raise
+        else:
+            rest_shards = [self._load_shard(shard) for shard in assigned_shards[1:]]
+        return concatenate_datasets([first_shard, *rest_shards])
 
     def get_assigned_shards(self, split: str = "train") -> list[ShardInfo]:
         index = self._load_shard_index(split)
@@ -179,7 +203,9 @@ class ShardedDatasetLoader:
 
     def _s3(self) -> S3Client:
         if self._s3_client is None:
-            self._s3_client = S3Client(bucket=self.bucket)
+            with _s3_client_init_lock:
+                if self._s3_client is None:
+                    self._s3_client = S3Client(bucket=self.bucket)
         return self._s3_client
 
     def _shard_fingerprint(self, shard_key: str) -> str | None:
@@ -190,12 +216,15 @@ class ShardedDatasetLoader:
             # Construction is inside the guard: it resolves credentials and a region a warm-cache relaunch may lack.
             return compute_etag_fingerprint(self._s3().content_entries(shard_key))
         except Exception as e:  # any transport/credential fault, cache stays servable
-            self._s3_fingerprint_unavailable = True
-            logger.warning(
-                f"S3 unreachable for shard cache validation of s3://{self.bucket}/{shard_key} "
-                f"({type(e).__name__}: {e}); serving cached shards as-is and skipping the fingerprint "
-                f"probe for the rest of this process."
-            )
+            with _s3_client_init_lock:
+                first_failure = not self._s3_fingerprint_unavailable
+                self._s3_fingerprint_unavailable = True
+            if first_failure:
+                logger.warning(
+                    f"S3 unreachable for shard cache validation of s3://{self.bucket}/{shard_key} "
+                    f"({type(e).__name__}: {e}); serving cached shards as-is and skipping the fingerprint "
+                    f"probe for the rest of this process."
+                )
             return None
 
     def _compute_shard_assignment(self, num_shards: int) -> tuple[int, int]:
