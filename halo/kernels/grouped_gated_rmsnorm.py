@@ -112,9 +112,9 @@ def _grouped_gated_rmsnorm_fwd_kernel(
             mask = cols < group_size
             x = tl.load(x_ptr + base + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
             if HAS_GATE:
-                g = tl.load(
-                    gate_ptr + g_base + cols, mask=mask, other=0.0, eviction_policy="evict_first"
-                ).to(tl.float32)
+                g = tl.load(gate_ptr + g_base + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(
+                    tl.float32
+                )
                 u = x * (g * tl.sigmoid(g))
             else:
                 u = x
@@ -213,9 +213,9 @@ def _grouped_gated_rmsnorm_bwd_single_kernel(
             if EVEN_G:  # noqa: SIM108
                 g = tl.load(gate_ptr + g_base + cols, eviction_policy="evict_first").to(tl.float32)
             else:
-                g = tl.load(
-                    gate_ptr + g_base + cols, mask=mask, other=0.0, eviction_policy="evict_first"
-                ).to(tl.float32)
+                g = tl.load(gate_ptr + g_base + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(
+                    tl.float32
+                )
             sig = tl.sigmoid(g)
             silu_g = g * sig
             u = x * silu_g

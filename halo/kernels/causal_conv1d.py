@@ -450,9 +450,9 @@ def causal_conv1d_fwd(
 
     seq_arg, has_seq = _prepare_seq_idx(seq_idx, x_s)
     dev_idx = x_s.device.index if x_s.is_cuda else -1
-    align_or = (
-        (x_s.data_ptr() | w_c.data_ptr() | b_c.data_ptr() | seq_arg.data_ptr() | out.data_ptr()) & 15
-    ) | ((seqlen | dim | stride_x_l) >> 31)
+    align_or = ((x_s.data_ptr() | w_c.data_ptr() | b_c.data_ptr() | seq_arg.data_ptr() | out.data_ptr()) & 15) | (
+        (seqlen | dim | stride_x_l) >> 31
+    )
     even_d = (dim % _BLOCK_D) == 0
     block_l = _BLOCK_L_FWD_SMALL if seqlen <= _SMALL_FWD_MAX_SEQLEN else _BLOCK_L_FWD
     gx = triton.cdiv(dim, _BLOCK_D)
@@ -537,9 +537,7 @@ def causal_conv1d_bwd(
     n_parts = batch * n_l_blocks
 
     n_slots = 5 if compute_db else (4 if needs_dw else 0)
-    part_buf = (
-        torch.empty((n_slots, n_parts, dim), device=x_s.device, dtype=torch.float32) if n_slots > 0 else dx
-    )
+    part_buf = torch.empty((n_slots, n_parts, dim), device=x_s.device, dtype=torch.float32) if n_slots > 0 else dx
 
     seq_arg, has_seq = _prepare_seq_idx(seq_idx, x_s)
     dev_idx = x_s.device.index if x_s.is_cuda else -1
