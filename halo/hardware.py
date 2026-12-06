@@ -51,6 +51,14 @@ def device_sm_count(device_index: int) -> int:
     return max(1, int(torch.cuda.get_device_properties(device_index).multi_processor_count))
 
 
+def device_total_bytes(device: str) -> int | None:
+    """Total memory of a ``cuda:N`` device (``N`` as this process numbers its visible devices), None for any other
+    device or without CUDA."""
+    if not device.startswith("cuda") or not torch.cuda.is_available():
+        return None
+    return torch.cuda.get_device_properties(torch.device(device)).total_memory
+
+
 def is_blackwell_gpu() -> bool:
     """Data-center Blackwell (SM100+), the FA4 architecture; open-ended so a later SM keeps FA4."""
     cap = _device_capability()

@@ -92,6 +92,18 @@ _INERT_DIRECT_FLASH_KWARGS = frozenset(
 )
 _SINGLE_DOC_VARLEN_KWARGS = frozenset({"cu_seq_lens_q", "cu_seq_lens_k", "max_length_q", "max_length_k"})
 _ALLOWED_DIRECT_FLASH_KWARGS = _INERT_DIRECT_FLASH_KWARGS | _SINGLE_DOC_VARLEN_KWARGS
+# The upstream originals, read here before apply_nemotron_h_patches replaces them.
+UPSTREAM_MAMBA2_CHUNK_SCAN = nemotron_modeling.mamba2_chunk_scan
+UPSTREAM_MAMBA2_SPLIT_CONV1D_SCAN_COMBINED = nemotron_modeling.mamba2_split_conv1d_scan_combined
+UPSTREAM_CREATE_RECURRENT_ATTENTION_MASK = nemotron_modeling.create_recurrent_attention_mask
+UPSTREAM_MAMBA2_MIXER_INIT = nemotron_modeling.NemotronHMamba2Mixer.__init__
+UPSTREAM_MAMBA2_MIXER_FORWARD = nemotron_modeling.NemotronHMamba2Mixer.forward
+UPSTREAM_RMS_NORM_GATED_FORWARD = nemotron_modeling.NemotronHRMSNormGated.forward
+UPSTREAM_MLP_FORWARD = nemotron_modeling.NemotronHMLP.forward
+UPSTREAM_ATTENTION_FORWARD = nemotron_modeling.NemotronHAttention.forward
+UPSTREAM_RADIO_LAYER_SCALE_INIT = radio_modeling.RadioLayerScale.__init__
+# None on a PEFT release without it, which apply_nemotron_h_patches refuses.
+UPSTREAM_PEFT_MAMBA_TARGET_CHECK = getattr(peft_tuners_utils, "_check_lora_target_modules_mamba", None)
 
 
 class _RowLayout(NamedTuple):

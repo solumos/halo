@@ -45,9 +45,10 @@ def _decode_e2m1(code):
 
 
 # One binary per ``K``: K is a multiple of 256 so ``data_ptr`` and ``scales_ptr`` stay 16-byte aligned for every
-# expert slice (enabling 128-bit vectorized loads), while ``rows_per_expert``, ``global_ptr``, and ``offs_ptr`` vary.
+# expert slice (enabling 128-bit vectorized loads), while ``rows_per_expert``, ``rows_per_scale``, ``scale_groups``,
+# ``global_ptr``, and ``offs_ptr`` vary.
 @triton.jit(
-    do_not_specialize=["rows_per_expert", "has_offs"],
+    do_not_specialize=["rows_per_expert", "rows_per_scale", "scale_groups", "has_offs"],
     do_not_specialize_on_alignment=["global_ptr", "offs_ptr"],
 )
 def _nvfp4_bank_kernel(
@@ -57,13 +58,16 @@ def _nvfp4_bank_kernel(
     offs_ptr,
     out_ptr,
     rows_per_expert,
+    rows_per_scale,
+    scale_groups,
     has_offs,
     K: tl.constexpr,
     BLOCK_ELEMS: tl.constexpr,
     EVEN_ELEMS: tl.constexpr = False,
 ):
     """Contiguous ``BLOCK_ELEMS`` slice of flattened expert ``expert``: low nibble first, a fp8 scale per 16 elements
-    times the expert's fp32 global scale, bit-identical to eager. Skips empty experts when ``has_offs != 0``."""
+    times the fp32 global scale of the row's group (``rows_per_scale`` rows each, contiguous ``[E, G]``), bit-identical
+    to eager. Skips empty experts when ``has_offs != 0``."""
     block_id = tl.program_id(0).to(tl.int64)
     expert = tl.program_id(1).to(tl.int64)
     if has_offs != 0:
@@ -102,8 +106,14 @@ def _nvfp4_bank_kernel(
             other=0.0,
             eviction_policy="evict_first",
         ).to(tl.float32)
-    g_scale = tl.load(global_ptr + expert)
-    scales = mul_rn(scales, g_scale)
+    scales_per_group = tl.full([], K // 16, tl.int64) * rows_per_scale
+    g0 = (elem0 // 16) // scales_per_group
+    g1 = tl.minimum(((elem0 + BLOCK_ELEMS - 1) // 16) // scales_per_group, scale_groups - 1)
+    if g0 == g1:
+        scales = mul_rn(scales, tl.load(global_ptr + expert * scale_groups + g0))
+    else:
+        g_idx = tl.minimum(scale_offs // scales_per_group, scale_groups - 1)
+        scales = mul_rn(scales, tl.load(global_ptr + expert * scale_groups + g_idx))
     out = tl.reshape(mul_rn(elements, scales[:, None]), [BLOCK_ELEMS])
     out_offs = elem0 + tl.arange(0, BLOCK_ELEMS)
     if EVEN_ELEMS:
@@ -198,8 +208,9 @@ def dequantize_bank_triton(
     out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """bf16 ``[E, N, K]`` of a bank's contiguous CUDA ``data`` (``[E, N, K/2]`` nibbles or ``[E, N, K]`` e4m3) and
-    ``scales`` (one per block along ``K``); NVFP4 takes its per-expert ``global_scale`` ``[E]``. When int32 cumulative
-    token counts ``offs`` ``[E]`` are supplied, empty experts are skipped on GPU without a host sync."""
+    ``scales`` (one per block along ``K``); NVFP4 takes its ``global_scale``, ``[E]`` or ``[E, G]`` over ``G`` equal
+    row groups. When int32 cumulative token counts ``offs`` ``[E]`` are supplied, empty experts are skipped on GPU
+    without a host sync. Raises off :func:`supports_fused_dequant`."""
     if quant_format not in ("nvfp4", "mxfp8"):
         raise ValueError(f"the fused dequant takes nvfp4 or mxfp8, got {quant_format!r}")
     num_experts, rows_per_expert = data.shape[:2]
@@ -237,8 +248,14 @@ def dequantize_bank_triton(
     even_elems = is_even_dequant_bank(rows_per_expert, in_features)
     gx = triton.cdiv(rows_per_expert * in_features, _DEQUANT_BLOCK_ELEMS)
     dev_idx = data_c.device.index if data_c.device.type == "cuda" else -1
-    int_hi = (rows_per_expert | has_offs) >> 31
     if quant_format == "nvfp4":
+        scale_groups = global_scale.shape[1] if global_scale.dim() == 2 else 1
+        if scale_groups <= 0 or rows_per_expert % scale_groups != 0:
+            raise ValueError(
+                f"nvfp4 global_scale groups ({scale_groups}) must divide rows_per_expert ({rows_per_expert})"
+            )
+        rows_per_scale = rows_per_expert // scale_groups
+        int_hi = (rows_per_expert | rows_per_scale | scale_groups | has_offs) >> 31
         global_c = (
             global_scale
             if (global_scale.dtype == torch.float32 and global_scale.is_contiguous())
@@ -258,7 +275,7 @@ def dequantize_bank_triton(
             even_elems,
             _DEQUANT_NUM_WARPS,
         )
-        args = (data_c, scales_c, global_c, offs_arg, out, rows_per_expert, has_offs)
+        args = (data_c, scales_c, global_c, offs_arg, out, rows_per_expert, rows_per_scale, scale_groups, has_offs)
         if not try_direct_launch(_nvfp4_bank_kernel, gx, num_experts, 1, key, dev_idx, align_or, args):
             launch_triton_kernel(
                 _nvfp4_bank_kernel,
@@ -275,6 +292,7 @@ def dequantize_bank_triton(
                 },
             )
     else:
+        int_hi = (rows_per_expert | has_offs) >> 31
         align_or = ((data_c.data_ptr() | out.data_ptr()) & 15) | int_hi
         key = (
             _mxfp8_bank_kernel,
