@@ -9,7 +9,7 @@ import math
 import os
 import re
 from collections.abc import Callable, Iterable, Iterator
-from contextlib import ExitStack
+from contextlib import ExitStack, suppress
 from dataclasses import dataclass
 from functools import cached_property
 from typing import Any
@@ -262,6 +262,18 @@ def find_checkpoint_config(path: str) -> dict | None:
     snapshot = find_hub_snapshot(path)
     cached = None if snapshot is None else try_to_load_from_cache(snapshot[0], CONFIG_NAME, revision=snapshot[1])
     return read_checkpoint_config(os.path.dirname(cached)) if isinstance(cached, str) else None
+
+
+def advise_willneed(path: str) -> None:
+    """Best-effort Linux page-cache readahead hint for a safetensors shard."""
+    if not hasattr(os, "posix_fadvise"):
+        return
+    with suppress(OSError):
+        fd = os.open(path, os.O_RDONLY)
+        try:
+            os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_WILLNEED)
+        finally:
+            os.close(fd)
 
 
 def load_full_state_dict(checkpoint_dir: str, device: str = "cpu") -> dict[str, torch.Tensor] | None:

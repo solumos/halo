@@ -224,8 +224,10 @@ for return_pred in (False, True):
         token_accuracy_stride=1,
         predicted_tokens_ptr=pred_1d,
         predicted_tokens_stride=1,
+        dlogits_scale_ptr=loss_1d,
         n_cols=48,
         valid_rows=8,
+        n_rows=8,
         ignore_index=-100,
         softcap=0.0,
         logit_scale=1.0,
@@ -238,6 +240,8 @@ for return_pred in (False, True):
         RETURN_TOKEN_ACCURACY=True,
         RETURN_PREDICTED_TOKENS=return_pred,
         HAS_GRADIENTS=False,
+        HAS_DLOGITS_SCALE=False,
+        PERSIST_GRID=False,
         BLOCK_SIZE=16,
     )
     assert torch.equal(acc_1d, expected), f"return_pred={return_pred}: {acc_1d.tolist()} != {expected.tolist()}"
@@ -268,42 +272,57 @@ for logit_scale in (1.0, 0.5):
     ref_loss.sum().backward()
     ref_dlogits = ref_x.grad / logit_scale
 
-    x = logits_full.clone()
-    loss_1d = torch.full((n_valid,), -99.0, dtype=torch.float32)
-    acc_1d = torch.full((n_valid,), -99.0, dtype=torch.float32)
-    _softcap_scale_ce_kernel[(n_total,)](
-        X_ptr=x,
-        X_stride=vocab,
-        Y_ptr=targets,
-        Y_stride=1,
-        loss_ptr=loss_1d,
-        loss_stride=1,
-        token_accuracy_ptr=acc_1d,
-        token_accuracy_stride=1,
-        predicted_tokens_ptr=targets,
-        predicted_tokens_stride=0,
-        n_cols=vocab,
-        valid_rows=n_valid,
-        ignore_index=-100,
-        softcap=0.0,
-        logit_scale=logit_scale,
-        inv_softcap=0.0,
-        HAS_SOFTCAP=False,
-        HAS_LOGIT_SCALE=logit_scale != 1.0,
-        NO_IGNORE=True,
-        HAS_PAD_ROWS=True,
-        EVEN_COLS=False,
-        RETURN_TOKEN_ACCURACY=True,
-        RETURN_PREDICTED_TOKENS=False,
-        HAS_GRADIENTS=True,
-        BLOCK_SIZE=16,
-    )
-    assert torch.allclose(loss_1d, ref_loss, atol=1e-5, rtol=1e-5), (logit_scale, (loss_1d - ref_loss).abs().max())
-    assert torch.allclose(x[:n_valid], ref_dlogits, atol=1e-5, rtol=1e-5), (
-        logit_scale,
-        (x[:n_valid] - ref_dlogits).abs().max(),
-    )
-    assert torch.equal(x[n_valid:], torch.zeros_like(x[n_valid:])), f"padded rows not zeroed (scale={logit_scale})"
+    dscale = torch.tensor(0.25, dtype=torch.float32)
+    for persist_grid in (False, True):
+        x = logits_full.clone()
+        loss_1d = torch.full((n_valid,), -99.0, dtype=torch.float32)
+        acc_1d = torch.full((n_valid,), -99.0, dtype=torch.float32)
+        gx = 3 if persist_grid else n_total
+        _softcap_scale_ce_kernel[(gx,)](
+            X_ptr=x,
+            X_stride=vocab,
+            Y_ptr=targets,
+            Y_stride=1,
+            loss_ptr=loss_1d,
+            loss_stride=1,
+            token_accuracy_ptr=acc_1d,
+            token_accuracy_stride=1,
+            predicted_tokens_ptr=targets,
+            predicted_tokens_stride=0,
+            dlogits_scale_ptr=dscale,
+            n_cols=vocab,
+            valid_rows=n_valid,
+            n_rows=n_total,
+            ignore_index=-100,
+            softcap=0.0,
+            logit_scale=logit_scale,
+            inv_softcap=0.0,
+            HAS_SOFTCAP=False,
+            HAS_LOGIT_SCALE=logit_scale != 1.0,
+            NO_IGNORE=True,
+            HAS_PAD_ROWS=True,
+            EVEN_COLS=False,
+            RETURN_TOKEN_ACCURACY=True,
+            RETURN_PREDICTED_TOKENS=False,
+            HAS_GRADIENTS=True,
+            HAS_DLOGITS_SCALE=persist_grid,
+            PERSIST_GRID=persist_grid,
+            BLOCK_SIZE=16,
+        )
+        expected_dx = ref_dlogits * 0.25 if persist_grid else ref_dlogits
+        assert torch.allclose(loss_1d, ref_loss, atol=1e-5, rtol=1e-5), (
+            logit_scale,
+            persist_grid,
+            (loss_1d - ref_loss).abs().max(),
+        )
+        assert torch.allclose(x[:n_valid], expected_dx, atol=1e-5, rtol=1e-5), (
+            logit_scale,
+            persist_grid,
+            (x[:n_valid] - expected_dx).abs().max(),
+        )
+        assert torch.equal(x[n_valid:], torch.zeros_like(x[n_valid:])), (
+            f"padded rows not zeroed (scale={logit_scale}, persist={persist_grid})"
+        )
 print("SOFTCAP_CE_PAD_GRAD_PASS")
 """
     env = {**os.environ, "TRITON_INTERPRET": "1"}
@@ -332,8 +351,10 @@ def test_softcap_scale_ce_block_has_zero_local_spills(capability, has_softcap):
             "token_accuracy_stride": "i32",
             "predicted_tokens_ptr": "*i64",
             "predicted_tokens_stride": "i32",
+            "dlogits_scale_ptr": "*fp32",
             "n_cols": "i32",
             "valid_rows": "i32",
+            "n_rows": "i32",
             "ignore_index": "i32",
             "softcap": "fp32",
             "logit_scale": "fp32",
@@ -348,6 +369,8 @@ def test_softcap_scale_ce_block_has_zero_local_spills(capability, has_softcap):
             "RETURN_TOKEN_ACCURACY": True,
             "RETURN_PREDICTED_TOKENS": False,
             "HAS_GRADIENTS": True,
+            "HAS_DLOGITS_SCALE": True,
+            "PERSIST_GRID": True,
             "BLOCK_SIZE": block_size,
         },
     )
@@ -360,10 +383,18 @@ def test_flce_logits_budget_includes_caching_allocator_pool_and_chunk_respects_c
     """Step 2+ keeps 2 GiB B300 budget when VRAM is held in PyTorch's reserved cache, and ``_flce_chunk_size``
     never exceeds a tight VRAM cap even at ``n_rows=49152``."""
     monkeypatch.setattr(cross_entropy, "_device_total_memory", lambda _dev: 268 * 1024**3)
-    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _dev=0: (512 * 1024**2, 268 * 1024**3))
+    mem_calls = 0
+
+    def fail_if_called(_dev=0):
+        nonlocal mem_calls
+        mem_calls += 1
+        return (512 * 1024**2, 268 * 1024**3)
+
+    monkeypatch.setattr(torch.cuda, "mem_get_info", fail_if_called)
     monkeypatch.setattr(torch.cuda, "memory_reserved", lambda _dev=0: 250 * 1024**3)
     monkeypatch.setattr(torch.cuda, "memory_allocated", lambda _dev=0: 230 * 1024**3)
     assert cross_entropy._flce_logits_budget_bytes(0) == cross_entropy._FLCE_XL_VRAM_LOGITS_BUDGET_BYTES
+    assert mem_calls == 0, "lock-free cached_free fast path should avoid cuMemGetInfo ioctl when headroom suffices"
 
     # When both raw free and cached free are tight, chunk_size must strictly respect the 256/128 MiB caps.
     assert cross_entropy._flce_chunk_size(49152, 4096, 131072, 2, budget_bytes=256 * 1024**2) == 1024

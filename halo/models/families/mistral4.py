@@ -9,10 +9,12 @@ import logging
 
 import torch
 import torch.nn.functional as F
+import torch.utils.checkpoint as torch_checkpoint
 import transformers.models.mistral4.modeling_mistral4 as mistral4_modeling
 from torch import nn
 from transformers import modeling_flash_attention_utils as flash_utils
 from transformers.integrations.flash_attention import flash_attention_forward
+from transformers.modeling_outputs import MoeModelOutputWithPast
 
 from halo.env import env_flag
 from halo.kernels.mla_rotary import (
@@ -30,6 +32,7 @@ from halo.kernels.rms_norm import (
     warm_llama_rms_norm_kernels,
 )
 from halo.log import warn_once
+from halo.models.attention.backend_setup import is_memoized_all_ones_mask, mark_unpacked_position_ids
 from halo.models.attention.selection import flash_attention_deterministic
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.kernel_warmups import register_kernel_warmup
@@ -56,6 +59,12 @@ _SINGLE_DOC_VARLEN_KWARGS = frozenset({"cu_seq_lens_q", "cu_seq_lens_k", "max_le
 _ALLOWED_DIRECT_FLASH_KWARGS = _INERT_DIRECT_FLASH_KWARGS | _SINGLE_DOC_VARLEN_KWARGS
 _FORWARD_ATTR = "_halo_mistral4_mla_kernels"
 _DECODER_FORWARD_ATTR = "_halo_mistral4_residual_rms_norm"
+_MODEL_FORWARD_ATTR = "_halo_mistral4_model_forward"
+_NO_RNG_CKPT_ATTR = "_halo_mistral4_no_rng_ckpt"
+# Keep >=8 GiB unreserved margin above Step-1 peak (and >=16 GiB free headroom) before holding 2x checkpointed
+# inter-layer residual tensors; Boundary 36 (last layer -> model.norm) adds 0 VRAM and always fuses.
+_INTER_LAYER_CHAIN_STEP2_MARGIN_BYTES = 8 * 1024**3
+_INTER_LAYER_CHAIN_MIN_FREE_BYTES = 16 * 1024**3
 _EXPECTED_FALLBACK = "off CUDA, empty input, or active KV cache"
 _warned_fallbacks: set[str] = set()
 
@@ -395,6 +404,7 @@ def _build_forward(original):
                 interleave=interleave,
                 in_place_q=in_place_q,
                 zero_copy_v=zero_copy_v,
+                in_place_dq=direct_flash is not None,
             )
         else:
             kv_b = self.kv_b_proj(kv_normed).view(
@@ -422,6 +432,7 @@ def _build_forward(original):
                 interleave=interleave,
                 in_place_q=in_place_q,
                 zero_copy_v=zero_copy_v,
+                in_place_dq=direct_flash is not None,
             )
         if direct_flash is not None:
             flash_fn, call_kwargs = direct_flash
@@ -508,12 +519,124 @@ def warm_mistral4_mla(model: nn.Module) -> None:
             warm_mla_rotary_kernels(device, dtype, num_heads, d_nope, d_rope, d_v, interleave)
 
 
-def _can_fuse_post_attention_norm(norm: nn.Module, residual: torch.Tensor, delta: torch.Tensor) -> bool:
+@functools.cache
+def _device_total_memory(device_index: int) -> int:
+    return torch.cuda.get_device_properties(device_index).total_memory
+
+
+def _is_non_distributed_hook(hook) -> bool:
+    owner = getattr(hook, "__self__", None)
+    mod = getattr(owner, "__module__", None) or getattr(hook, "__module__", "")
+    return not mod.startswith("torch.distributed.")
+
+
+def _has_only_distributed_hooks(module: nn.Module) -> bool:
+    for hook_map in (
+        module._forward_hooks,
+        module._forward_pre_hooks,
+        module._backward_hooks,
+        module._backward_pre_hooks,
+    ):
+        for hook in hook_map.values():
+            if _is_non_distributed_hook(hook):
+                return False
+    return True
+
+
+def _is_rng_free_decoder_layer(layer: nn.Module) -> bool:
+    if (
+        torch.nn.modules.module._global_forward_hooks
+        or torch.nn.modules.module._global_forward_pre_hooks
+        or getattr(getattr(layer, "self_attn", None), "attention_dropout", 0.0) != 0
+        or getattr(getattr(layer, "mlp", None), "router_jitter_noise", 0.0) != 0
+    ):
+        return False
+    for mod in layer.modules():
+        if isinstance(mod, nn.modules.dropout._DropoutNd) and mod.p > 0:
+            return False
+        if getattr(mod, "stochastic_rounding", False):
+            return False
+        for hook_map in (mod._forward_hooks, mod._forward_pre_hooks):
+            for hook in hook_map.values():
+                if _is_non_distributed_hook(hook):
+                    return False
+    return True
+
+
+def _install_rng_free_ckpt(layer: nn.Module) -> None:
+    """Wrap an RNG-free decoder layer's default checkpoint callable with ``preserve_rng_state=False`` so reentrant
+    GC skips per-layer CPU/CUDA RNG state save/restore without overriding explicit caller kwargs."""
+    if torch.compiler.is_compiling() or not getattr(layer, "gradient_checkpointing", False):
+        return
+    ckpt = getattr(layer, "_gradient_checkpointing_func", None)
+    if not callable(ckpt) or getattr(ckpt, _NO_RNG_CKPT_ATTR, False):
+        return
+    inner = ckpt
+    while hasattr(inner, "__wrapped__"):
+        inner = inner.__wrapped__
+    is_default_ckpt = inner is torch_checkpoint.checkpoint or (
+        isinstance(inner, functools.partial)
+        and inner.func is torch_checkpoint.checkpoint
+        and "preserve_rng_state" not in inner.keywords
+    )
+    if not is_default_ckpt or not _is_rng_free_decoder_layer(layer):
+        return
+
+    @functools.wraps(ckpt)
+    def _ckpt_no_rng(*args, **kwargs):
+        if (
+            "preserve_rng_state" not in kwargs
+            and not torch.nn.modules.module._global_forward_hooks
+            and not torch.nn.modules.module._global_forward_pre_hooks
+            and _has_only_distributed_hooks(layer)
+        ):
+            kwargs["preserve_rng_state"] = False
+        return ckpt(*args, **kwargs)
+
+    if hasattr(ckpt, "_ep_scoped"):
+        _ckpt_no_rng._ep_scoped = ckpt._ep_scoped
+    setattr(_ckpt_no_rng, _NO_RNG_CKPT_ATTR, True)
+    layer._gradient_checkpointing_func = _ckpt_no_rng
+
+
+def _can_fuse_residual_norm(norm: nn.Module, residual: torch.Tensor, delta: torch.Tensor) -> bool:
     if not isinstance(norm, mistral4_modeling.Mistral4RMSNorm) or not getattr(norm, "with_scale", True):
         return False
     if not _has_no_hooks(norm) or residual.dtype != delta.dtype or residual.shape != delta.shape:
         return False
     return supports_residual_add_llama_rms_norm(residual, getattr(norm, "weight", None))
+
+
+def _can_chain_inter_layer_residuals(layers: nn.ModuleList, hidden_states: torch.Tensor) -> bool:
+    """True when chaining ``(residual, mlp_out)`` across interior checkpointed boundaries fits comfortably in VRAM."""
+    n_ckpt = (
+        sum(1 for layer in layers[1:] if getattr(layer, "gradient_checkpointing", False))
+        if torch.is_grad_enabled()
+        else 0
+    )
+    if n_ckpt == 0:
+        return True
+    extra_bytes = n_ckpt * hidden_states.numel() * hidden_states.element_size()
+    dev_idx = hidden_states.device.index or 0
+    try:
+        total_mem = _device_total_memory(dev_idx)
+        reserved = torch.cuda.memory_reserved(dev_idx)
+        allocated = torch.cuda.memory_allocated(dev_idx)
+    except RuntimeError:
+        return False
+    if total_mem - allocated < extra_bytes + _INTER_LAYER_CHAIN_MIN_FREE_BYTES:
+        return False
+    # On Step 1 (before optimizer/recompute peak is reserved), cap extra GC memory at 1/24 of total VRAM (12 GiB on
+    # B300 -> covers T<=32k); on Step 2+, allow up to 1/16 whenever unreserved margin above Step-1 peak exceeds 8 GiB.
+    if reserved < total_mem // 2:
+        return extra_bytes <= total_mem // 24
+    return (
+        extra_bytes <= total_mem // 24
+        or (
+            extra_bytes <= total_mem // 16
+            and (total_mem - reserved) >= extra_bytes + _INTER_LAYER_CHAIN_STEP2_MARGIN_BYTES
+        )
+    )
 
 
 def _build_decoder_forward(original):
@@ -527,9 +650,13 @@ def _build_decoder_forward(original):
         cache=None,
         use_cache: bool | None = False,
         position_embeddings: tuple[torch.Tensor, torch.Tensor] | None = None,
+        prev_mlp_out: torch.Tensor | None = None,
         **kwargs,
-    ) -> torch.Tensor:
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        return_residual_pair = kwargs.pop("_return_residual_pair", False)
         if not uses_triton_llama_rms_norm():
+            if prev_mlp_out is not None:
+                hidden_states = hidden_states + prev_mlp_out
             return original(
                 self,
                 hidden_states,
@@ -540,8 +667,18 @@ def _build_decoder_forward(original):
                 position_embeddings=position_embeddings,
                 **kwargs,
             )
-        residual = hidden_states
-        hidden_states = self.input_layernorm(hidden_states)
+        if prev_mlp_out is not None:
+            input_norm = self.input_layernorm
+            if _can_fuse_residual_norm(input_norm, hidden_states, prev_mlp_out):
+                residual, hidden_states = residual_add_llama_rms_norm(
+                    hidden_states, prev_mlp_out, input_norm.weight, _norm_eps(input_norm)
+                )
+            else:
+                residual = hidden_states + prev_mlp_out
+                hidden_states = input_norm(residual)
+        else:
+            residual = hidden_states
+            hidden_states = self.input_layernorm(hidden_states)
         hidden_states, _ = self.self_attn(
             hidden_states=hidden_states,
             attention_mask=attention_mask,
@@ -552,7 +689,7 @@ def _build_decoder_forward(original):
             **kwargs,
         )
         post_norm = self.post_attention_layernorm
-        if _can_fuse_post_attention_norm(post_norm, residual, hidden_states):
+        if _can_fuse_residual_norm(post_norm, residual, hidden_states):
             residual, hidden_states = residual_add_llama_rms_norm(
                 residual, hidden_states, post_norm.weight, _norm_eps(post_norm)
             )
@@ -561,6 +698,8 @@ def _build_decoder_forward(original):
             residual = hidden_states
             hidden_states = post_norm(hidden_states)
         hidden_states = self.mlp(hidden_states)
+        if return_residual_pair:
+            return residual, hidden_states
         return residual + hidden_states
 
     setattr(forward, _DECODER_FORWARD_ATTR, True)
@@ -568,7 +707,8 @@ def _build_decoder_forward(original):
 
 
 def patch_mistral4_decoder_layer() -> None:
-    """Idempotent. Fuse ``residual + attn_out`` with ``post_attention_layernorm`` in ``Mistral4DecoderLayer``."""
+    """Idempotent. Fuse ``residual + attn_out`` with ``post_attention_layernorm`` and chained ``prev_res + prev_mlp``
+    with ``input_layernorm`` in ``Mistral4DecoderLayer``."""
     layer_cls = mistral4_modeling.Mistral4DecoderLayer
     if getattr(layer_cls.forward, _DECODER_FORWARD_ATTR, False):
         return
@@ -589,13 +729,168 @@ def patch_mistral4_decoder_layer() -> None:
     patch_layer_forward(layer_cls, _build_decoder_forward(layer_cls.forward))
 
 
+def _build_model_forward(original):
+    @takes_legacy_cache_names
+    @functools.wraps(original)
+    def forward(
+        self,
+        input_ids: torch.LongTensor | None = None,
+        attention_mask: torch.Tensor | None = None,
+        position_ids: torch.LongTensor | None = None,
+        cache=None,
+        inputs_embeds: torch.Tensor | None = None,
+        use_cache: bool | None = None,
+        **kwargs,
+    ) -> MoeModelOutputWithPast:
+        if (
+            not uses_triton_llama_rms_norm()
+            or cache is not None
+            or use_cache
+            or kwargs.get("output_hidden_states")
+            or kwargs.get("output_attentions")
+            or kwargs.get("output_router_logits")
+            or getattr(self.config, "output_hidden_states", False)
+            or getattr(self.config, "output_attentions", False)
+            or getattr(self.config, "output_router_logits", False)
+            or (input_ids is None) ^ (inputs_embeds is not None)
+        ):
+            return original(
+                self,
+                input_ids=input_ids,
+                attention_mask=attention_mask,
+                position_ids=position_ids,
+                cache=cache,
+                inputs_embeds=inputs_embeds,
+                use_cache=use_cache,
+                **kwargs,
+            )
+
+        if inputs_embeds is None:
+            inputs_embeds = self.embed_tokens(input_ids)
+
+        if position_ids is None:
+            position_ids = torch.arange(inputs_embeds.shape[1], device=inputs_embeds.device).unsqueeze(0)
+            mark_unpacked_position_ids(position_ids)
+
+        attn_impl = self.config._attn_implementation
+        if attn_impl in _DIRECT_FLASH_IMPLS and (
+            attention_mask is None or is_memoized_all_ones_mask(attention_mask)
+        ):
+            causal_mask = None
+        else:
+            causal_mask = mistral4_modeling.create_causal_mask(
+                config=self.config,
+                inputs_embeds=inputs_embeds,
+                attention_mask=attention_mask,
+                cache=cache,
+                position_ids=position_ids,
+            )
+
+        hidden_states = inputs_embeds
+        position_embeddings = self.rotary_emb(hidden_states, position_ids)
+
+        layers = self.layers[: self.config.num_hidden_layers]
+        n_layers = len(layers)
+        grad_enabled = torch.is_grad_enabled()
+        can_chain = (
+            n_layers > 0
+            and hidden_states.is_cuda
+            and all(
+                isinstance(layer, mistral4_modeling.Mistral4DecoderLayer)
+                and getattr(type(layer).forward, _DECODER_FORWARD_ATTR, False)
+                and _has_only_distributed_hooks(layer)
+                for layer in layers
+            )
+        )
+        chain_interior = can_chain and n_layers > 1 and _can_chain_inter_layer_residuals(layers, hidden_states)
+        chain_final = can_chain and _can_fuse_residual_norm(self.norm, hidden_states, hidden_states)
+
+        prev_mlp_out: torch.Tensor | None = None
+        for layer_idx, decoder_layer in enumerate(layers):
+            if grad_enabled and getattr(decoder_layer, "gradient_checkpointing", False):
+                _install_rng_free_ckpt(decoder_layer)
+            is_last = layer_idx == n_layers - 1
+            return_pair = chain_final if is_last else chain_interior
+            if prev_mlp_out is not None:
+                # Pass prev_mlp_out as a top-level positional tensor so reentrant CheckpointFunction saves both
+                # residual inputs and propagates gradients through both branches.
+                out = decoder_layer(
+                    hidden_states,
+                    causal_mask,
+                    position_ids,
+                    cache,
+                    use_cache,
+                    position_embeddings,
+                    prev_mlp_out,
+                    _return_residual_pair=return_pair,
+                    **kwargs,
+                )
+            elif return_pair:
+                out = decoder_layer(
+                    hidden_states,
+                    position_embeddings=position_embeddings,
+                    attention_mask=causal_mask,
+                    position_ids=position_ids,
+                    cache=cache,
+                    use_cache=use_cache,
+                    _return_residual_pair=True,
+                    **kwargs,
+                )
+            else:
+                out = decoder_layer(
+                    hidden_states,
+                    position_embeddings=position_embeddings,
+                    attention_mask=causal_mask,
+                    position_ids=position_ids,
+                    cache=cache,
+                    use_cache=use_cache,
+                    **kwargs,
+                )
+            if return_pair:
+                hidden_states, prev_mlp_out = out
+            else:
+                hidden_states = out
+                prev_mlp_out = None
+
+        if prev_mlp_out is not None:
+            if _can_fuse_residual_norm(self.norm, hidden_states, prev_mlp_out):
+                _, hidden_states = residual_add_llama_rms_norm(
+                    hidden_states, prev_mlp_out, self.norm.weight, _norm_eps(self.norm)
+                )
+            else:
+                hidden_states = self.norm(hidden_states + prev_mlp_out)
+        else:
+            hidden_states = self.norm(hidden_states)
+
+        return MoeModelOutputWithPast(last_hidden_state=hidden_states, cache=cache)
+
+    setattr(forward, _MODEL_FORWARD_ATTR, True)
+    return forward
+
+
+def patch_mistral4_model() -> None:
+    """Idempotent. Install VRAM-gated inter-layer residual+RMSNorm chaining, final-norm fusion, RNG-free GC, and
+    flash mask bypass on ``Mistral4Model``."""
+    model_cls = mistral4_modeling.Mistral4Model
+    if getattr(model_cls.forward, _MODEL_FORWARD_ATTR, False):
+        return
+    verify_upstream_parameters(
+        model_cls.forward,
+        ("self", "input_ids", "attention_mask", "position_ids", "cache", "inputs_embeds", "use_cache", "kwargs"),
+        "patch_mistral4_model",
+    )
+    patch_layer_forward(model_cls, _build_model_forward(model_cls.forward))
+
+
 def _rms_norm_layouts(model: nn.Module) -> set[tuple]:
     layouts = set()
-    post_norms = {
-        module.post_attention_layernorm
-        for module in model.modules()
-        if isinstance(module, mistral4_modeling.Mistral4DecoderLayer)
-    }
+    fused_norms = set()
+    for module in model.modules():
+        if isinstance(module, mistral4_modeling.Mistral4DecoderLayer):
+            fused_norms.add(module.post_attention_layernorm)
+            fused_norms.add(module.input_layernorm)
+        elif isinstance(module, mistral4_modeling.Mistral4Model):
+            fused_norms.add(module.norm)
     for module in model.modules():
         if not isinstance(module, mistral4_modeling.Mistral4RMSNorm):
             continue
@@ -603,7 +898,7 @@ def _rms_norm_layouts(model: nn.Module) -> set[tuple]:
         if weight is None or not weight.is_cuda:
             continue
         hidden = weight.shape[0]
-        fused = module in post_norms
+        fused = module in fused_norms
         # fp32_non_ep_params holds fp32 masters while FSDP2 mixed precision casts forward weights to bf16; warm both.
         pairs = (
             ((torch.bfloat16, torch.bfloat16), (torch.bfloat16, torch.float32), (torch.float32, torch.float32))
@@ -658,8 +953,9 @@ def warm_mistral4_rms_norm(model: nn.Module) -> None:
 
 
 def apply_mistral4_patches() -> None:
-    """Install the fused Mistral4 MLA attention and residual-add RMSNorm forwards and register kernel warm-ups."""
+    """Install the fused Mistral4 MLA attention, decoder-layer, and model forwards and register kernel warm-ups."""
     patch_mistral4_attention()
     patch_mistral4_decoder_layer()
+    patch_mistral4_model()
     register_kernel_warmup(warm_mistral4_mla)
     register_kernel_warmup(warm_mistral4_rms_norm)

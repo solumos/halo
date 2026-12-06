@@ -61,8 +61,9 @@ _ROW_WD_FACTOR = tl.constexpr(5)
 # is off by that rounding over 1 - beta (1.3e-5 relative at beta2 0.999), which the bias correction does not cancel.
 _ROW_ONE_MINUS_BETA1 = tl.constexpr(6)
 _ROW_ONE_MINUS_BETA2 = tl.constexpr(7)
-# Each program binary-searches its launch's first-program row, one probe per halving: 8 probes at this cap.
-_MAX_TENSORS_PER_LAUNCH = 256
+# Each program binary-searches its launch's first-program row, one probe per halving: 9 probes at this cap so
+# 480-tensor bf16 LoRA models finish in a single Triton launch and H2D copy.
+_MAX_TENSORS_PER_LAUNCH = 512
 # FP32 launches pack up to 1024 tensors (10 binary-search probes) so 650-param fp32 models finish in one launch.
 _MAX_FP32_TENSORS_PER_LAUNCH = 1024
 _MAX_RING_TENSORS = max(_MAX_TENSORS_PER_LAUNCH, _MAX_FP32_TENSORS_PER_LAUNCH)
@@ -73,8 +74,11 @@ _MULTI_TENSOR_LAUNCH_CAPABILITIES = frozenset({(9, 0), (10, 0), (10, 3), (12, 0)
 # costs about what a lone launch's program does; more would leave a launch of small tensors too few programs to fill
 # the GPU.
 _BLOCKS_PER_PROGRAM = 16
-# FP32 params use 4 blocks/program (4096 elems = 112 KiB/CTA) for 4x more CTAs on small norms/routers and 4x less tail.
+# FP32 params use 4 blocks/program (4096 elems = 112 KiB/CTA) for 4x more CTAs on small norms/routers and 4x less tail;
+# large FP32 launches (>=64M elems) widen to 16 blocks/program to cut 10-probe binary search and CTA launch overhead 4x.
 _ADAM_FP32_BLOCKS_PER_PROGRAM = 4
+_ADAM_FP32_LARGE_LAUNCH_ELEMS = 64 * 1024 * 1024
+_ADAM_FP32_LARGE_BLOCKS_PER_PROGRAM = 16
 # 64K registers over 2,048 threads, a lone tensor's launch's count. Uncapped, the per-tensor scalars a program holds
 # across its blocks take 48, and an SM fits 5 programs instead of 8.
 _ADAM_MAX_REGISTERS = 32
@@ -593,8 +597,12 @@ def _fused_update(p: Tensor, name: str, state: dict, group: dict) -> _FusedUpdat
     return _FusedUpdate(p, tensors, hparams, seed, _divisibility(tensors))
 
 
-def _blocks_per_program(is_fp32: bool) -> int:
-    return _ADAM_FP32_BLOCKS_PER_PROGRAM if is_fp32 else _BLOCKS_PER_PROGRAM
+def _blocks_per_program(is_fp32: bool, updates: Sequence[_FusedUpdate] | None = None) -> int:
+    if not is_fp32:
+        return _BLOCKS_PER_PROGRAM
+    if updates is not None and sum(u.tensors[0].numel() for u in updates) >= _ADAM_FP32_LARGE_LAUNCH_ELEMS:
+        return _ADAM_FP32_LARGE_BLOCKS_PER_PROGRAM
+    return _ADAM_FP32_BLOCKS_PER_PROGRAM
 
 
 def _fill_packed_tables(
@@ -614,7 +622,7 @@ def _fill_packed_tables(
     p0, g0, ea0, easq0 = updates[0].tensors
     b_p, b_g, b_ea, b_easq = p0.data_ptr(), g0.data_ptr(), ea0.data_ptr(), easq0.data_ptr()
     s_p, s_g, s_ea, s_easq = p0.element_size(), g0.element_size(), ea0.element_size(), easq0.element_size()
-    per_program = SR_BLOCK_SIZE * _blocks_per_program(p0.dtype is torch.float32)
+    per_program = SR_BLOCK_SIZE * _blocks_per_program(p0.dtype is torch.float32, updates)
 
     if idx_mv is None:
         idx_mv = memoryview(packed_buf[:idx_elems].numpy())
@@ -731,7 +739,7 @@ def _launch_fused(
         HAS_GRAD_SCALE=grad_scale is not None,
         HAS_SKIP=skip is not None,
         TABLE_SIZE=table_size,
-        BLOCKS_PER_PROGRAM=_blocks_per_program(is_fp32),
+        BLOCKS_PER_PROGRAM=_blocks_per_program(is_fp32, updates),
         BLOCK_SIZE=SR_BLOCK_SIZE,
         num_warps=_ADAM_FP32_NUM_WARPS if is_fp32 else _ADAM_NUM_WARPS,
         maxnreg=_ADAM_FP32_MAX_REGISTERS if is_fp32 else _ADAM_MAX_REGISTERS,
@@ -816,7 +824,7 @@ def _build_step_plan(
         p0, g0, ea0, easq0 = updates[0].tensors
         dev = p0.device
         is_fp32 = p0.dtype is torch.float32
-        blocks_per_prog = _blocks_per_program(is_fp32)
+        blocks_per_prog = _blocks_per_program(is_fp32, updates)
         per_program = SR_BLOCK_SIZE * blocks_per_prog
         b_p, b_ea, b_easq = p0.data_ptr(), ea0.data_ptr(), easq0.data_ptr()
         s_p, s_ea, s_easq = p0.element_size(), ea0.element_size(), easq0.element_size()
@@ -885,7 +893,17 @@ def _build_step_plan(
             "maxnreg": _ADAM_FP32_MAX_REGISTERS if is_fp32 else _ADAM_MAX_REGISTERS,
             **_specialization([divisible]),
         }
-        spec_key = (dev_idx, is_fp32, table_size, p0.dtype, g0.dtype, ea0.dtype, easq0.dtype, divisible)
+        spec_key = (
+            dev_idx,
+            is_fp32,
+            table_size,
+            blocks_per_prog,
+            p0.dtype,
+            g0.dtype,
+            ea0.dtype,
+            easq0.dtype,
+            divisible,
+        )
         grad_offs_buf = np.zeros(n_upd, dtype=np.int64)
         launches.append(
             _SteadyLaunch(

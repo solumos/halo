@@ -20,6 +20,7 @@ import torch.nn as nn
 from safetensors import safe_open
 from transformers import PreTrainedModel
 
+from halo.checkpoint.reading import advise_willneed
 from halo.hardware import device_total_bytes
 from halo.log import KEY_PREVIEW_COUNT
 from halo.model_loading.checkpoint_coverage import verify_checkpoint_coverage
@@ -35,6 +36,8 @@ _PINNED_CHUNK_BYTES = 64 * 2**20
 _PINNED_SLOTS = 4
 _STAGE_THREADS = 4
 _PARALLEL_STAGE_MIN_BYTES = 8 * 2**20
+_SUBSLOT_ALIGN_BYTES = 64
+_READAHEAD_SHARDS = 2
 
 
 def _copy_byte_slice(dst: torch.Tensor, src: torch.Tensor, start: int, end: int) -> None:
@@ -53,7 +56,18 @@ class _PinnedH2DTransfer:
         self._events = [torch.cuda.Event() for _ in range(_PINNED_SLOTS)]
         self._used = [False] * _PINNED_SLOTS
         self._cursor = 0
+        self._slot_offset = 0
         self._pool = ThreadPoolExecutor(max_workers=_STAGE_THREADS)
+
+    def _advance_slot(self, stream: torch.cuda.Stream) -> None:
+        if self._slot_offset > 0:
+            self._events[self._cursor].record(stream)
+            self._used[self._cursor] = True
+            self._cursor = (self._cursor + 1) % _PINNED_SLOTS
+            self._slot_offset = 0
+        if self._used[self._cursor]:
+            self._events[self._cursor].synchronize()
+            self._used[self._cursor] = False
 
     def _stage_into(self, staged: torch.Tensor, src_chunk: torch.Tensor) -> None:
         size = src_chunk.numel()
@@ -81,19 +95,26 @@ class _PinnedH2DTransfer:
         stream = torch.cuda.current_stream(self._device)
         for offset in range(0, total, _PINNED_CHUNK_BYTES):
             size = min(_PINNED_CHUNK_BYTES, total - offset)
-            slot_idx = self._cursor
-            self._cursor = (slot_idx + 1) % _PINNED_SLOTS
-            if self._used[slot_idx]:
-                self._events[slot_idx].synchronize()
-            staged = self._slots[slot_idx][:size]
+            if self._slot_offset + size > _PINNED_CHUNK_BYTES or self._used[self._cursor]:
+                self._advance_slot(stream)
+            start = self._slot_offset
+            staged = self._slots[self._cursor][start : start + size]
             self._stage_into(staged, src_bytes[offset : offset + size])
             dst_bytes[offset : offset + size].copy_(staged, non_blocking=True)
-            self._events[slot_idx].record(stream)
-            self._used[slot_idx] = True
+            self._slot_offset = (start + size + _SUBSLOT_ALIGN_BYTES - 1) & ~(_SUBSLOT_ALIGN_BYTES - 1)
+            if self._slot_offset >= _PINNED_CHUNK_BYTES:
+                self._events[self._cursor].record(stream)
+                self._used[self._cursor] = True
+                self._cursor = (self._cursor + 1) % _PINNED_SLOTS
+                self._slot_offset = 0
         return dst
 
     def close(self) -> None:
         try:
+            if self._slot_offset > 0 and self._events:
+                self._events[self._cursor].record(torch.cuda.current_stream(self._device))
+                self._used[self._cursor] = True
+                self._slot_offset = 0
             for slot_idx, used in enumerate(self._used):
                 if used:
                     self._events[slot_idx].synchronize()
@@ -285,8 +306,15 @@ class SafetensorsWeightLoader:
                 self._handle(shard_file)
             if self._use_pinned_h2d and live:
                 self._h2d = _PinnedH2DTransfer(self._device)
+            is_param_by_key = {
+                plan.model_key: isinstance(_target_tensor(model, plan.model_key), nn.Parameter) for plan in live
+            }
+            for ahead in shard_order[:_READAHEAD_SHARDS]:
+                advise_willneed(os.path.join(self._model_path, ahead))
             expert_sharded = 0
-            for shard_file in shard_order:
+            for shard_idx, shard_file in enumerate(shard_order):
+                if shard_idx + _READAHEAD_SHARDS < len(shard_order):
+                    advise_willneed(os.path.join(self._model_path, shard_order[shard_idx + _READAHEAD_SHARDS]))
                 shard_plans = by_shard[shard_file]
                 if len(shard_plans) > 1:
                     offsets = _shard_key_offsets(os.path.join(self._model_path, shard_file))
@@ -304,11 +332,13 @@ class SafetensorsWeightLoader:
                         shard_dim=plan.shard_dim if sharded else None,
                         shard_len=plan.shard_end - plan.shard_start if sharded else None,
                     )
-                    if tensor.is_floating_point() and isinstance(_target_tensor(model, plan.model_key), nn.Parameter):
+                    if tensor.is_floating_point() and is_param_by_key[plan.model_key]:
                         reject_fp8_tensor(plan.model_key, tensor, dtype)
                         if dtype is not None:
-                            tensor = tensor.to(torch.float32 if plan.model_key in keep_fp32 else dtype)
-                    elif tensor.is_floating_point() and plan.model_key in pinned:
+                            target_dtype = torch.float32 if plan.model_key in keep_fp32 else dtype
+                            if tensor.dtype != target_dtype:
+                                tensor = tensor.to(target_dtype)
+                    elif tensor.is_floating_point() and plan.model_key in pinned and tensor.dtype != torch.float32:
                         tensor = tensor.to(torch.float32)
                     assign_tensor_to_model(model, plan.model_key, tensor)
                     expert_sharded += sharded
