@@ -125,7 +125,7 @@ def check_per_half_global_bitwise() -> None:
     """Muse Spark's banks: each half of a gate/up row reads its own global, on the whole bank and on expert slices."""
     generator = torch.Generator(device=DEV).manual_seed(4)
     experts = 5
-    for n, k, groups in SPARK_SHAPES:
+    for n, k, groups in (*SPARK_SHAPES, (8, 256, 2), (6, 256, 2)):
         data, scales, global_scale = _bank("nvfp4", experts, n, k, generator, groups=groups)
         if groups > 1:
             assert (global_scale[:, 0] != global_scale[:, 1]).all(), "premise: the halves' globals differ"

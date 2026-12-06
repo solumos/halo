@@ -416,6 +416,18 @@ def test_frozen_bank_mixin_forwards_recv_counts_for_bf16_experts(monkeypatch):
     layer._expert_base_proj(x, "gate_up_proj", offs, torch.bfloat16, recv_counts=counts)
     assert captured == [counts]
 
+    # Frozen-bank path also accepts the recv_counts keyword without raising.
+    called_frozen: list[torch.Tensor] = []
+    monkeypatch.setattr(layer, "_frozen_formats", {"gate_up_proj": "nvfp4"}, raising=False)
+    monkeypatch.setattr(layer, "build_frozen_bank", lambda attr: attr)
+    monkeypatch.setattr(
+        "halo.distributed.expert_parallel.moe_layer.frozen_banks.frozen_bank_grouped_mm",
+        lambda inp, bank, *, offs: (called_frozen.append(offs), inp)[1],
+    )
+    assert layer.has_frozen_banks
+    layer._expert_base_proj(x, "gate_up_proj", offs, torch.bfloat16, recv_counts=counts)
+    assert len(called_frozen) == 1
+
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

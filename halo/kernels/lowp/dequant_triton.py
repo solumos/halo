@@ -249,6 +249,11 @@ def dequantize_bank_triton(
     gx = triton.cdiv(rows_per_expert * in_features, _DEQUANT_BLOCK_ELEMS)
     dev_idx = data_c.device.index if data_c.device.type == "cuda" else -1
     if quant_format == "nvfp4":
+        if global_scale.dim() not in (1, 2) or global_scale.shape[0] != num_experts:
+            raise ValueError(
+                f"nvfp4 global_scale must have shape [{num_experts}] or [{num_experts}, G], "
+                f"got {list(global_scale.shape)}"
+            )
         scale_groups = global_scale.shape[1] if global_scale.dim() == 2 else 1
         if scale_groups <= 0 or rows_per_expert % scale_groups != 0:
             raise ValueError(
