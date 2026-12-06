@@ -447,9 +447,8 @@ def _has_module_hooks(module: nn.Module) -> bool:
         getattr(module, "_hf_hook", None) is not None
         or module._forward_pre_hooks
         or module._forward_hooks
+        or module._backward_pre_hooks
         or module._backward_hooks
-        or module._full_backward_hooks
-        or module._full_backward_pre_hooks
         or nn.modules.module._global_forward_pre_hooks
         or nn.modules.module._global_forward_hooks
         or nn.modules.module._global_backward_hooks
