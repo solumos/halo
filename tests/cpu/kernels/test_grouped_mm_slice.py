@@ -133,10 +133,9 @@ class TestSliceGroupedMM(unittest.TestCase):
             self.assertFalse(_can_use_slice_mm(mat_a, mat_b, counts))
         with env_pinned("HALO_EP_SLICE_MM", "1"):
             self.assertTrue(_can_use_slice_mm(mat_a, mat_b, counts))
-            # E=4 (EP8 on 32-expert MoE) engages at 8,192 sorted rows (2048x1), while E=8 needs 16,384 (4096x1).
-            self.assertTrue(_can_use_slice_mm(_FakeCudaTensor((8192, 16)), _FakeCudaTensor((4, 16, 16)), (2048,) * 4))
-            self.assertFalse(_can_use_slice_mm(_FakeCudaTensor((8192, 16)), mat_b, (1024,) * 8))
-            self.assertTrue(_can_use_slice_mm(_FakeCudaTensor((16384, 16)), mat_b, (2048,) * 8))
+            # E=4 (EP8 on 32-expert MoE) engages at 16,384 sorted rows (4096x1), while E=8 needs 32,768.
+            self.assertTrue(_can_use_slice_mm(_FakeCudaTensor((16384, 16)), _FakeCudaTensor((4, 16, 16)), (4096,) * 4))
+            self.assertFalse(_can_use_slice_mm(_FakeCudaTensor((16384, 16)), mat_b, (2048,) * 8))
             # Too few rows
             self.assertFalse(_can_use_slice_mm(_FakeCudaTensor((1024, 16)), mat_b, (128,) * 8))
             # Too many local experts
