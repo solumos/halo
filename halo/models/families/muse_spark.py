@@ -13,6 +13,7 @@ from transformers.integrations import flash_attention
 from transformers.models.muse_spark import modeling_muse_spark
 
 from halo.env import env_flag
+from halo.hardware import supports_flash_attention
 from halo.kernels.muse_spark import (
     MAX_SINGLE_PASS_NORM,
     centered_rms_norm,
@@ -68,6 +69,17 @@ def _resolve_lora_dtype(x: torch.Tensor, adapter_dtype: torch.dtype) -> torch.dt
         if ac in (torch.bfloat16, torch.float16):
             return ac
     return adapter_dtype
+
+
+def _supports_fp32_out_mm(device: torch.device, compute_dtype: torch.dtype, target_dtype: torch.dtype) -> bool:
+    """Direct FP32 GEMM epilogue on SM80+ CUDA avoids a bf16/fp16 -> fp32 gradient cast per LoRA matrix."""
+    return (
+        device.type == "cuda"
+        and getattr(torch.version, "hip", None) is None
+        and target_dtype == torch.float32
+        and compute_dtype in (torch.bfloat16, torch.float16)
+        and supports_flash_attention()
+    )
 
 
 def _fused_attn_proj_lora_fwd_impl(
@@ -197,7 +209,10 @@ class _FusedAttnProjLoRA(torch.autograd.Function):
 
         dh_cat = torch.empty_like(h_all) if need_dh else None
         d_bs: list[torch.Tensor | None] = [None, None, None, None]
-        zero_1 = _cached_zero_1(x_lora.device, x_lora.dtype) if any(s != 1.0 for s in scales) else None
+        any_scaled = any(s != 1.0 for s in scales)
+        fp32_out = _supports_fp32_out_mm(x_lora.device, compute_dtype, a_param_dtype)
+        zero_1 = _cached_zero_1(x_lora.device, x_lora.dtype) if any_scaled else None
+        zero_fp32 = _cached_zero_1(x_lora.device, torch.float32) if (any_scaled and fp32_out) else None
         offset = 0
         for idx, (g_lora, b_c, h_i, r_i, scale_i) in enumerate(
             zip(grads_lora, b_weights, h_parts, ranks, scales, strict=True)
@@ -212,15 +227,25 @@ class _FusedAttnProjLoRA(torch.autograd.Function):
                     torch.addmm(zero_1, g_lora, b_c, beta=0.0, alpha=scale_i, out=dh_slice)
             offset += r_i
             if need_b[idx] and g_lora is not None:
-                if scale_i == 1.0:
-                    d_b = torch.mm(g_lora.t(), h_i)
+                if fp32_out:
+                    if scale_i == 1.0:
+                        d_b = torch.mm(g_lora.t(), h_i, out_dtype=torch.float32)
+                    else:
+                        d_b = torch.addmm(zero_fp32, g_lora.t(), h_i, beta=0.0, alpha=scale_i, out_dtype=torch.float32)
+                    d_bs[idx] = d_b
                 else:
-                    d_b = torch.addmm(zero_1, g_lora.t(), h_i, beta=0.0, alpha=scale_i)
-                d_bs[idx] = d_b if d_b.dtype == a_param_dtype else d_b.to(a_param_dtype)
+                    if scale_i == 1.0:
+                        d_b = torch.mm(g_lora.t(), h_i)
+                    else:
+                        d_b = torch.addmm(zero_1, g_lora.t(), h_i, beta=0.0, alpha=scale_i)
+                    d_bs[idx] = d_b if d_b.dtype == a_param_dtype else d_b.to(a_param_dtype)
 
         d_as: list[torch.Tensor | None] = [None, None, None, None]
         if any(need_a) and dh_cat is not None:
-            d_a_parts = torch.mm(dh_cat.t(), x_lora).split(ranks, dim=0)
+            d_a_all = (
+                torch.mm(dh_cat.t(), x_lora, out_dtype=torch.float32) if fp32_out else torch.mm(dh_cat.t(), x_lora)
+            )
+            d_a_parts = d_a_all.split(ranks, dim=0)
             for idx, req in enumerate(need_a):
                 if req:
                     part = d_a_parts[idx]
@@ -356,25 +381,36 @@ class _FusedSingleProjLoRA(torch.autograd.Function):
         need_a = ctx.needs_input_grad[3]
         need_b = ctx.needs_input_grad[4]
 
+        fp32_out = _supports_fp32_out_mm(g_lora.device, compute_dtype, a_param_dtype)
         zero_1 = _cached_zero_1(g_lora.device, g_lora.dtype) if scale != 1.0 else None
+        zero_fp32 = _cached_zero_1(g_lora.device, torch.float32) if (scale != 1.0 and fp32_out) else None
         dh = None
         if need_x or need_a:
             dh = torch.mm(g_lora, b_c) if scale == 1.0 else torch.addmm(zero_1, g_lora, b_c, beta=0.0, alpha=scale)
 
         d_b = None
         if need_b:
-            if scale == 1.0:
-                d_b = torch.mm(g_lora.t(), h)
+            if fp32_out:
+                if scale == 1.0:
+                    d_b = torch.mm(g_lora.t(), h, out_dtype=torch.float32)
+                else:
+                    d_b = torch.addmm(zero_fp32, g_lora.t(), h, beta=0.0, alpha=scale, out_dtype=torch.float32)
             else:
-                d_b = torch.addmm(zero_1, g_lora.t(), h, beta=0.0, alpha=scale)
-            if d_b.dtype != a_param_dtype:
-                d_b = d_b.to(a_param_dtype)
+                if scale == 1.0:
+                    d_b = torch.mm(g_lora.t(), h)
+                else:
+                    d_b = torch.addmm(zero_1, g_lora.t(), h, beta=0.0, alpha=scale)
+                if d_b.dtype != a_param_dtype:
+                    d_b = d_b.to(a_param_dtype)
 
         d_a = None
         if need_a and dh is not None:
-            d_a = torch.mm(dh.t(), x_lora)
-            if d_a.dtype != a_param_dtype:
-                d_a = d_a.to(a_param_dtype)
+            if fp32_out:
+                d_a = torch.mm(dh.t(), x_lora, out_dtype=torch.float32)
+            else:
+                d_a = torch.mm(dh.t(), x_lora)
+                if d_a.dtype != a_param_dtype:
+                    d_a = d_a.to(a_param_dtype)
 
         d_x = None
         if need_x:

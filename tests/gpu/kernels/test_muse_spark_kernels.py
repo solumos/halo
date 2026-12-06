@@ -493,6 +493,55 @@ def _check_fused_attention_lora_and_bthd_flash():
                     if g_ref.norm() > 0:
                         assert fro_rel_err(results["1"][2][name], g_ref) < tol, f"{name} ({dtype}, rope={use_rope})"
 
+    # Release LoRA regime: bf16 frozen base + fp32 trainable LoRA params under CUDA bf16 autocast
+    # (exercises fused cat+cast lora_A and out_dtype=torch.float32 backward GEMMs).
+    torch.manual_seed(29)
+    cfg = MuseSparkTextConfig(
+        **{
+            **TINY_MUSE_SPARK_TEXT_CONFIG,
+            "hidden_size": 256,
+            "num_attention_heads": 8,
+            "num_key_value_heads": 2,
+            "head_dim": 32,
+        }
+    )
+    cfg._attn_implementation = "flash_attention_2"
+    base_attn = MuseSparkTextAttention(cfg, layer_idx=0).cuda().to(torch.bfloat16)
+    lora_cfg = LoraConfig(
+        r=8, lora_alpha=16, lora_dropout=0.0, target_modules=["q_proj", "k_proj", "v_proj", "gate_proj", "o_proj"]
+    )
+    peft_attn = inject_adapter_in_model(lora_cfg, base_attn).cuda()
+    for name, param in peft_attn.named_parameters():
+        is_lora = "lora_" in name
+        param.requires_grad_(is_lora)
+        with torch.no_grad():
+            if is_lora:
+                param.data = param.data.float()
+                if "lora_B" in name:
+                    param.normal_(std=0.1)
+            else:
+                param.data = param.data.to(torch.bfloat16)
+    x0 = torch.randn(2, 33, cfg.hidden_size, device="cuda", dtype=torch.bfloat16)
+    dy0 = torch.randn_like(x0)
+    half_angles = torch.randn(2, 33, cfg.head_dim // 2, device="cuda", dtype=torch.float32)
+    angles = torch.cat((half_angles, half_angles), dim=-1)
+    pos_emb = (torch.cos(angles).to(torch.bfloat16), torch.sin(angles).to(torch.bfloat16))
+    results_ac = {}
+    for mode in ("0", "1"):
+        mod = copy.deepcopy(peft_attn)
+        x = x0.detach().clone().requires_grad_(True)
+        with _knob(mode), torch.amp.autocast("cuda", dtype=torch.bfloat16):
+            out, _ = mod(x, position_embeddings=pos_emb)
+            out.backward(dy0)
+        grads = {n: p.grad.detach() for n, p in mod.named_parameters() if p.grad is not None}
+        results_ac[mode] = (out.detach(), x.grad.detach(), grads)
+    assert fro_rel_err(results_ac["1"][0], results_ac["0"][0]) < 3e-2
+    assert fro_rel_err(results_ac["1"][1], results_ac["0"][1]) < 3e-2
+    for name, g_ref in results_ac["0"][2].items():
+        assert results_ac["1"][2][name].dtype == torch.float32
+        if g_ref.norm() > 0:
+            assert fro_rel_err(results_ac["1"][2][name], g_ref) < 3e-2, f"autocast fp32 lora {name}"
+
 
 def _check_fused_post_expert_unpermute():
     """Fused ``input_scaled_rms_norm_weighted_unpermute`` matches unfused ``input_scaled_rms_norm`` +
