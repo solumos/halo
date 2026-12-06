@@ -221,7 +221,9 @@ def _causal_softmax_fwd_kernel(
                 if HAS_DOC_IDS:
                     k_doc = tl.load(doc_ids_ptr + doc_row_offset + ks, mask=ks < k_len, other=-1)
                     valid = valid & (k_doc == q_doc)
-                s = tl.load(scores_ptr + row_offset + ks, mask=valid, other=-float("inf"), eviction_policy="evict_last")
+                s = tl.load(
+                    scores_ptr + row_offset + ks, mask=valid, other=-float("inf"), eviction_policy="evict_last"
+                )
                 if not SCALE_IS_ONE:
                     s = s * scale
                     s = tl.where(valid, s, -float("inf"))
@@ -509,7 +511,9 @@ def _transpose_out_gh_to_bshd(out_gh: torch.Tensor) -> torch.Tensor:
             cache_key = ("g4_out_gh_to_bshd", dev_idx, out_gh.dtype, even_d, aligned_d, block_d)
             ptr_align = (out_gh.data_ptr() | out.data_ptr()) & 15
             runtime_args = (out_gh, out, n_rows, seq, kv_heads, group, dim)
-            if not try_direct_launch(_out_gh_to_bshd_kernel, n_rows, 1, 1, cache_key, dev_idx, ptr_align, runtime_args):
+            if not try_direct_launch(
+                _out_gh_to_bshd_kernel, n_rows, 1, 1, cache_key, dev_idx, ptr_align, runtime_args
+            ):
                 launch_triton_kernel(
                     _out_gh_to_bshd_kernel,
                     (n_rows,),
@@ -617,14 +621,19 @@ def _softmax_fwd_tile(
     k_len = tile.q_end
     heads = kv_heads * group
     if scores.is_cuda and scores.dtype == torch.float32:
-        probs = probs_out if probs_out is not None else torch.empty(scores.shape, dtype=out_dtype, device=scores.device)
+        scale = float(scale)
+        probs = (
+            probs_out if probs_out is not None else torch.empty(scores.shape, dtype=out_dtype, device=scores.device)
+        )
         n_rows = b_size * heads * q_tile
         aligned_k = k_len % 8 == 0
         scale_is_one = scale == 1.0
         dev_idx = scores.device.index if scores.device.index is not None else -1
         has_doc_ids = doc_ids is not None
         doc_dtype = doc_ids.dtype if has_doc_ids else None
-        ptr_align = (scores.data_ptr() | probs.data_ptr() | lse.data_ptr() | (doc_ids.data_ptr() if has_doc_ids else 0)) & 15
+        ptr_align = (
+            scores.data_ptr() | probs.data_ptr() | lse.data_ptr() | (doc_ids.data_ptr() if has_doc_ids else 0)
+        ) & 15
         runtime_args = (
             scores,
             probs,
@@ -707,7 +716,9 @@ def _softmax_fwd_tile(
         return probs
 
     allowed = _causal_mask_torch(tile, doc_ids, scores.device)
-    scores_bh = scores.view(b_size, kv_heads, q_tile, group, k_len).transpose(2, 3).reshape(b_size, heads, q_tile, k_len)
+    scores_bh = (
+        scores.view(b_size, kv_heads, q_tile, group, k_len).transpose(2, 3).reshape(b_size, heads, q_tile, k_len)
+    )
     masked = (scores_bh * scale).masked_fill(~allowed, float("-inf"))
     tile_lse = torch.logsumexp(masked, dim=-1)
     lse[tile.b_start : tile.b_end, :, tile.q_start : tile.q_end] = tile_lse
@@ -748,11 +759,16 @@ def _softmax_bwd_tile(
         else None
     )
     d_scores = (
-        (d_scores_out if d_scores_out is not None else torch.empty(scores.shape, dtype=out_dtype, device=scores.device))
+        (
+            d_scores_out
+            if d_scores_out is not None
+            else torch.empty(scores.shape, dtype=out_dtype, device=scores.device)
+        )
         if upstream is not None
         else None
     )
     if scores.is_cuda and scores.dtype == torch.float32:
+        scale = float(scale)
         n_rows = b_size * heads * q_tile
         block_k = min(_BWD_BLOCK_K, max(_BWD_MIN_BLOCK_K, triton.next_power_of_2(k_len)))
         num_warps = 4 if block_k <= 512 else _NUM_WARPS
@@ -831,10 +847,14 @@ def _softmax_bwd_tile(
 
     allowed = _causal_mask_torch(tile, doc_ids, scores.device)
     tile_lse = lse[tile.b_start : tile.b_end, :, tile.q_start : tile.q_end].unsqueeze(-1)
-    scores_bh = scores.view(b_size, kv_heads, q_tile, group, k_len).transpose(2, 3).reshape(b_size, heads, q_tile, k_len)
+    scores_bh = (
+        scores.view(b_size, kv_heads, q_tile, group, k_len).transpose(2, 3).reshape(b_size, heads, q_tile, k_len)
+    )
     probs_f = torch.exp(scores_bh * scale - tile_lse).masked_fill(~allowed, 0.0)
     if writes_probs:
-        out_probs = probs_f.view(b_size, kv_heads, group, q_tile, k_len).transpose(2, 3).reshape(scores.shape).to(out_dtype)
+        out_probs = (
+            probs_f.view(b_size, kv_heads, group, q_tile, k_len).transpose(2, 3).reshape(scores.shape).to(out_dtype)
+        )
         if probs is not None:
             probs.copy_(out_probs)
             out_probs = probs
@@ -848,7 +868,9 @@ def _softmax_bwd_tile(
         upstream.view(b_size, kv_heads, q_tile, group, k_len).transpose(2, 3).reshape(b_size, heads, q_tile, k_len)
     )
     d_scores_f = probs_f * (upstream_bh - tile_delta) * scale
-    out_ds = d_scores_f.view(b_size, kv_heads, group, q_tile, k_len).transpose(2, 3).reshape(scores.shape).to(out_dtype)
+    out_ds = (
+        d_scores_f.view(b_size, kv_heads, group, q_tile, k_len).transpose(2, 3).reshape(scores.shape).to(out_dtype)
+    )
     if d_scores is not None:
         d_scores.copy_(out_ds)
         out_ds = d_scores
@@ -936,9 +958,9 @@ class _TiledGQACausalAttention(torch.autograd.Function):
         out_gh = torch.empty((batch, kv_heads, seq, group, dim), dtype=q_gh.dtype, device=q_gh.device)
         lse = torch.empty((batch, heads, seq), dtype=wide, device=q_gh.device)
 
-        max_tile_elems = max(
-            (t.b_end - t.b_start) * heads * (t.q_end - t.q_start) * t.q_end for t in tiles
-        ) if tiles else 0
+        max_tile_elems = (
+            max((t.b_end - t.b_start) * heads * (t.q_end - t.q_start) * t.q_end for t in tiles) if tiles else 0
+        )
         scores_buf = torch.empty((max_tile_elems,), dtype=wide, device=q_gh.device) if max_tile_elems else None
         probs_buf = torch.empty((max_tile_elems,), dtype=q_gh.dtype, device=q_gh.device) if max_tile_elems else None
 
@@ -999,9 +1021,9 @@ class _TiledGQACausalAttention(torch.autograd.Function):
         d_v = torch.zeros(v_c.shape, dtype=wide, device=v_c.device) if needs_v else None
 
         tiles = ctx.tiles
-        max_tile_elems = max(
-            (t.b_end - t.b_start) * heads * (t.q_end - t.q_start) * t.q_end for t in tiles
-        ) if tiles else 0
+        max_tile_elems = (
+            max((t.b_end - t.b_start) * heads * (t.q_end - t.q_start) * t.q_end for t in tiles) if tiles else 0
+        )
         scores_buf = torch.empty((max_tile_elems,), dtype=wide, device=q_gh.device) if max_tile_elems else None
         upstream_buf = (
             torch.empty((max_tile_elems,), dtype=wide, device=q_gh.device)
@@ -1150,7 +1172,9 @@ def warm_tiled_gqa_causal_kernels(*, dtype: torch.dtype, device: torch.device | 
                 _FWD_BLOCK_K,
                 _NUM_WARPS,
             )
-            ptr_align = (scores.data_ptr() | probs.data_ptr() | lse.data_ptr() | (doc_ids.data_ptr() if has_doc_ids else 0)) & 15
+            ptr_align = (
+                scores.data_ptr() | probs.data_ptr() | lse.data_ptr() | (doc_ids.data_ptr() if has_doc_ids else 0)
+            ) & 15
             launch_triton_kernel(
                 _causal_softmax_fwd_kernel,
                 (side,),

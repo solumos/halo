@@ -67,13 +67,17 @@ def test_tiled_gqa_causal_attention_matches_fp64_reference(monkeypatch, packed, 
     torch.testing.assert_close(v.grad, v_ref.grad, rtol=1e-10, atol=1e-10)
 
     # 5D pre-transposed [B, H_kv, S, group, D] query input must match 4D output and gradients identically.
-    q_gh = q.detach().view(batch, kv_heads, heads // kv_heads, seq, dim).transpose(2, 3).contiguous().requires_grad_(True)
+    q_gh = (
+        q.detach().view(batch, kv_heads, heads // kv_heads, seq, dim).transpose(2, 3).contiguous().requires_grad_(True)
+    )
     k_gh = k.detach().clone().requires_grad_(True)
     v_gh = v.detach().clone().requires_grad_(True)
     out_gh = tiled_attn.tiled_gqa_causal_attention(q_gh, k_gh, v_gh, scale, doc_ids=doc_ids)
     out_gh.backward(grad)
     torch.testing.assert_close(out_gh, expected, rtol=1e-11, atol=1e-11)
-    torch.testing.assert_close(q_gh.grad.transpose(2, 3).reshape(batch, heads, seq, dim), q_ref.grad, rtol=1e-10, atol=1e-10)
+    torch.testing.assert_close(
+        q_gh.grad.transpose(2, 3).reshape(batch, heads, seq, dim), q_ref.grad, rtol=1e-10, atol=1e-10
+    )
     torch.testing.assert_close(k_gh.grad, k_ref.grad, rtol=1e-10, atol=1e-10)
     torch.testing.assert_close(v_gh.grad, v_ref.grad, rtol=1e-10, atol=1e-10)
 
