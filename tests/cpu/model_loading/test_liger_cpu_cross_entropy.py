@@ -2,6 +2,7 @@
 
 import inspect
 import os
+import re
 import subprocess
 import sys
 import types
@@ -10,8 +11,11 @@ import liger_kernel.transformers.model.gpt_oss as liger_gpt_oss_modeling
 import pytest
 import torch
 import torch.nn.functional as F
+import triton
 from liger_kernel.transformers import functional as liger_functional
 from liger_kernel.transformers.model import loss_utils as liger_loss_utils
+from triton.backends.compiler import GPUTarget
+from triton.compiler import ASTSource
 
 from halo.model_loading.liger import cross_entropy
 from halo.model_loading.liger.cross_entropy import liger_cross_entropy
@@ -218,31 +222,202 @@ for return_pred in (False, True):
         token_accuracy_stride=1,
         predicted_tokens_ptr=pred_1d,
         predicted_tokens_stride=1,
+        inv_d_ptr=loss_1d,
+        inv_d_stride=0,
+        dlogits_scale_ptr=loss_1d,
         n_cols=48,
-        valid_rows=8,
-        n_rows=8,
-        n_ctas=8,
+        valid_cols=48,
         ignore_index=-100,
         softcap=0.0,
         logit_scale=1.0,
         inv_softcap=0.0,
         HAS_SOFTCAP=False,
-        HAS_LOGIT_SCALE=False,
-        NO_IGNORE=True,
-        HAS_PAD_ROWS=False,
-        EVEN_COLS=True,
+        BOUNDED_SOFTCAP=False,
+        SINGLE_PASS_UNNORM=False,
         RETURN_TOKEN_ACCURACY=True,
         RETURN_PREDICTED_TOKENS=return_pred,
         HAS_GRADIENTS=False,
+        HAS_DLOGITS_SCALE=False,
         BLOCK_SIZE=16,
     )
     assert torch.equal(acc_1d, expected), f"return_pred={return_pred}: {acc_1d.tolist()} != {expected.tolist()}"
+
+# Verify BOUNDED_SOFTCAP=True (softcap=30.0) matches BOUNDED_SOFTCAP=False on ties, padded tail (valid_cols=44),
+# and a NaN target row across loss, grad, and token_accuracy.
+import triton
+import triton.language as tl
+from halo.model_loading.liger import cross_entropy as ce_mod
+
+@triton.jit
+def _interp_tanh(x):
+    return 2.0 * tl.sigmoid(2.0 * x.to(tl.float32)) - 1.0
+
+ce_mod._fast_tanh = _interp_tanh
+
+soft_logits = logits.clone()
+soft_logits[:, 44:] = 100.0  # padded decoy columns must be ignored!
+soft_logits[5, 44] = -5.0
+soft_logits[5, 40] = 4.0
+soft_logits[7, 16] = float("nan")  # NaN at target y must yield acc=0 and loss=NaN
+soft_targets = targets.clone()
+soft_targets[1] = -100  # ignore_index row must zero x and set inv_d=1.0
+soft_targets[2] = 43    # boundary last valid column in tail tile (valid_cols - 1)
+x_ref = soft_logits.clone()
+x_bnd = soft_logits.clone()
+x_sp = soft_logits.clone()
+loss_ref, acc_ref, pred_ref = torch.empty(8), torch.empty(8), torch.empty(8, dtype=torch.int64)
+loss_bnd, acc_bnd, pred_bnd = torch.empty(8), torch.empty(8), torch.empty(8, dtype=torch.int64)
+loss_sp, acc_sp, pred_sp, inv_d_sp = torch.empty(8), torch.empty(8), torch.empty(8, dtype=torch.int64), torch.empty(8)
+for bounded, single_pass, x_buf, l_buf, a_buf, p_buf, d_buf in (
+    (False, False, x_ref, loss_ref, acc_ref, pred_ref, loss_ref),
+    (True, False, x_bnd, loss_bnd, acc_bnd, pred_bnd, loss_bnd),
+    (True, True, x_sp, loss_sp, acc_sp, pred_sp, inv_d_sp),
+):
+    _softcap_scale_ce_kernel[(8,)](
+        X_ptr=x_buf,
+        X_stride=48,
+        Y_ptr=soft_targets,
+        Y_stride=1,
+        loss_ptr=l_buf,
+        loss_stride=1,
+        token_accuracy_ptr=a_buf,
+        token_accuracy_stride=1,
+        predicted_tokens_ptr=p_buf,
+        predicted_tokens_stride=1,
+        inv_d_ptr=d_buf,
+        inv_d_stride=1 if single_pass else 0,
+        dlogits_scale_ptr=l_buf,
+        n_cols=48,
+        valid_cols=44,
+        ignore_index=-100,
+        softcap=30.0,
+        logit_scale=1.0,
+        inv_softcap=1.0 / 30.0,
+        HAS_SOFTCAP=True,
+        BOUNDED_SOFTCAP=bounded,
+        SINGLE_PASS_UNNORM=single_pass,
+        RETURN_TOKEN_ACCURACY=True,
+        RETURN_PREDICTED_TOKENS=False,
+        HAS_GRADIENTS=True,
+        HAS_DLOGITS_SCALE=False,
+        BLOCK_SIZE=16,
+    )
+assert torch.equal(acc_bnd, acc_ref), f"{acc_bnd.tolist()} != {acc_ref.tolist()}"
+assert torch.equal(acc_sp, acc_ref), f"{acc_sp.tolist()} != {acc_ref.tolist()}"
+assert acc_bnd[7].item() == 0.0 and torch.isnan(loss_bnd[7])
+assert acc_sp[7].item() == 0.0 and torch.isnan(loss_sp[7])
+assert inv_d_sp[1].item() == 1.0 and (x_sp[1] == 0.0).all() and loss_sp[1].item() == 0.0
+torch.testing.assert_close(loss_bnd[:7], loss_ref[:7], rtol=1e-5, atol=1e-5)
+torch.testing.assert_close(loss_sp[:7], loss_ref[:7], rtol=1e-5, atol=1e-5)
+torch.testing.assert_close(x_bnd[:7], x_ref[:7], rtol=1e-5, atol=1e-5)
+torch.testing.assert_close(x_sp[:7] * inv_d_sp[:7, None], x_ref[:7], rtol=1e-5, atol=1e-5)
+assert (x_bnd[:, 44:] == 0.0).all() and (x_sp[:, 44:] == 0.0).all()
+# Verify zero-FLOP Pass-2 dlogits_scale shift (HAS_DLOGITS_SCALE=True, HAS_SOFTCAP=False) matches scaled ref.
+x_unscaled = logits.clone()
+x_prescaled = logits.clone()
+l_unscaled, a_unscaled, p_unscaled = torch.empty(8), torch.empty(8), torch.empty(8, dtype=torch.int64)
+l_prescaled, a_prescaled, p_prescaled = torch.empty(8), torch.empty(8), torch.empty(8, dtype=torch.int64)
+d_scale_t = torch.tensor(0.125, dtype=torch.float32)
+for use_dscale, x_b, l_b, a_b, p_b in (
+    (False, x_unscaled, l_unscaled, a_unscaled, p_unscaled),
+    (True, x_prescaled, l_prescaled, a_prescaled, p_prescaled),
+):
+    _softcap_scale_ce_kernel[(8,)](
+        X_ptr=x_b,
+        X_stride=48,
+        Y_ptr=targets,
+        Y_stride=1,
+        loss_ptr=l_b,
+        loss_stride=1,
+        token_accuracy_ptr=a_b,
+        token_accuracy_stride=1,
+        predicted_tokens_ptr=p_b,
+        predicted_tokens_stride=1,
+        inv_d_ptr=l_b,
+        inv_d_stride=0,
+        dlogits_scale_ptr=d_scale_t,
+        n_cols=48,
+        valid_cols=48,
+        ignore_index=-100,
+        softcap=0.0,
+        logit_scale=1.0,
+        inv_softcap=0.0,
+        HAS_SOFTCAP=False,
+        BOUNDED_SOFTCAP=False,
+        SINGLE_PASS_UNNORM=False,
+        RETURN_TOKEN_ACCURACY=True,
+        RETURN_PREDICTED_TOKENS=False,
+        HAS_GRADIENTS=True,
+        HAS_DLOGITS_SCALE=use_dscale,
+        BLOCK_SIZE=16,
+    )
+torch.testing.assert_close(l_prescaled, l_unscaled, rtol=1e-5, atol=1e-5)
+torch.testing.assert_close(x_prescaled, x_unscaled * 0.125, rtol=1e-5, atol=1e-5)
+assert torch.equal(a_prescaled, a_unscaled)
 print("SOFTCAP_CE_TIE_PASS")
 """
     env = {**os.environ, "TRITON_INTERPRET": "1"}
     proc = subprocess.run([sys.executable, "-c", script], env=env, capture_output=True, text=True, check=False)
     assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
     assert "SOFTCAP_CE_TIE_PASS" in proc.stdout
+
+
+@pytest.mark.parametrize("cc", [90, 100, 103])
+@pytest.mark.parametrize("return_acc", [False, True])
+@pytest.mark.parametrize("single_pass", [False, True])
+def test_softcap_scale_ce_bounded_ptx_zero_spills_and_low_barriers(cc: int, return_acc: bool, single_pass: bool):
+    """``BOUNDED_SOFTCAP=True`` (both 2-pass and single-pass unnormalized) compiles with zero local spills and low
+    ``bar.sync`` barriers on SM90/100/103."""
+    block_size = (
+        cross_entropy._SOFTCAP_CE_SINGLE_PASS_BLOCK_SIZE if single_pass else cross_entropy._SOFTCAP_CE_BLOCK_SIZE
+    )
+    src = ASTSource(
+        fn=cross_entropy._softcap_scale_ce_kernel,
+        signature={
+            "X_ptr": "*bf16",
+            "X_stride": "i32",
+            "Y_ptr": "*i64",
+            "Y_stride": "i32",
+            "loss_ptr": "*fp32",
+            "loss_stride": "i32",
+            "token_accuracy_ptr": "*fp32",
+            "token_accuracy_stride": "i32",
+            "predicted_tokens_ptr": "*i64",
+            "predicted_tokens_stride": "i32",
+            "inv_d_ptr": "*fp32",
+            "inv_d_stride": "i32",
+            "dlogits_scale_ptr": "*fp32",
+            "n_cols": "i32",
+            "valid_cols": "i32",
+            "ignore_index": "i32",
+            "softcap": "fp32",
+            "logit_scale": "fp32",
+            "inv_softcap": "fp32",
+        },
+        constexprs={
+            "HAS_SOFTCAP": True,
+            "BOUNDED_SOFTCAP": True,
+            "SINGLE_PASS_UNNORM": single_pass,
+            "RETURN_TOKEN_ACCURACY": return_acc,
+            "RETURN_PREDICTED_TOKENS": False,
+            "HAS_GRADIENTS": True,
+            "HAS_DLOGITS_SCALE": False,
+            "BLOCK_SIZE": block_size,
+        },
+        attrs={(0,): [["tt.divisibility", 16]], (1,): [["tt.divisibility", 16]]},
+    )
+    compiled = triton.compile(src, target=GPUTarget("cuda", cc, 32), options={"num_warps": 8})
+    ptx = compiled.asm["ptx"]
+    local_bytes = sum(int(m.group(1)) for m in re.finditer(r"\.local\s+\.align\s+\d+\s+\.b8\s+\S+\[(\d+)\]", ptx))
+    assert local_bytes == 0, (
+        f"SM{cc} bounded softcap CE single_pass={single_pass} return_acc={return_acc} spilled {local_bytes} B"
+    )
+    assert "st.local" not in ptx and "ld.local" not in ptx
+    bar_count = len(re.findall(r"\bbar\.sync\b", ptx))
+    max_bars = 6 if return_acc else 4
+    assert bar_count <= max_bars, (
+        f"SM{cc} bounded softcap CE return_acc={return_acc} emitted {bar_count} bar.sync (expected <={max_bars})"
+    )
 
 
 def test_upstream_lce_pre_forward_hoist_orders_sync_and_clears_stash(monkeypatch):
@@ -311,214 +486,227 @@ def test_upstream_lce_pre_forward_hoist_orders_sync_and_clears_stash(monkeypatch
     assert cross_entropy._stashed_precomputed_active is None
 
 
-def test_flce_budget_h200_xl_and_stepdown(monkeypatch):
-    """140+ GiB Hopper GPUs get the 4 GiB XXL / 2 GiB XL FLCE logits budget when headroom is ample, count PyTorch's
-    caching-allocator free pool on Step 2+, and step down cleanly when tight."""
-    cross_entropy._device_total_memory.cache_clear()
-    h200_total = 139 * 1024**3
-    monkeypatch.setattr(cross_entropy, "_device_total_memory", lambda idx: h200_total)
-    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda idx: 0)
-    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda idx: 0)
-    cases = [
-        (40 * 1024**3, cross_entropy._FLCE_XXL_VRAM_LOGITS_BUDGET_BYTES),
-        (10 * 1024**3, cross_entropy._FLCE_XL_VRAM_LOGITS_BUDGET_BYTES),
-        (5 * 1024**3, cross_entropy._FLCE_LARGE_VRAM_LOGITS_BUDGET_BYTES),
-        (2 * 1024**3, cross_entropy._FLCE_LOGITS_BUDGET_BYTES),
-        (1024 * 1024**2, cross_entropy._FLCE_LOW_VRAM_BUDGET_BYTES),
-        (512 * 1024**2, cross_entropy._FLCE_TIGHT_VRAM_BUDGET_BYTES),
-    ]
-    for free_bytes, expected in cases:
-        monkeypatch.setattr(torch.cuda, "mem_get_info", lambda idx, f=free_bytes: (f, h200_total))
-        assert cross_entropy._flce_logits_budget_bytes(0, weight_requires_grad=True) == expected
-
-    # Step 2+ caching-allocator free pool prevents silent collapse when raw free_mem is low.
-    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda idx: (1024 * 1024**2, h200_total))
-    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda idx: 120 * 1024**3)
-    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda idx: 95 * 1024**3)
-    assert cross_entropy._flce_logits_budget_bytes(0, weight_requires_grad=True) == (
-        cross_entropy._FLCE_XXL_VRAM_LOGITS_BUDGET_BYTES
-    )
-
-
-def test_async_active_rows_resolve_and_scatter_ce_kernels():
-    """``_AsyncActiveRows.resolve`` recycles its pinned count buffer; ``_scatter_valid_indices_kernel`` and the peeled
-    reverse-Pass-2 ``_softcap_scale_ce_kernel`` match PyTorch references on even, uneven, and sub-block vocab sizes."""
-    # _AsyncActiveRows resolve + pinned buffer pool recycling
-    synced = []
-
-    class _FakeEvent:
-        def synchronize(self):
-            synced.append(True)
-
-    out_idx = torch.tensor([1, 3, 5, 0, 0], dtype=torch.int64)
-    host_buf = torch.tensor(3, dtype=torch.int32)
-    pool = cross_entropy._active_row_pinned_pool.setdefault(99, [])
-    pool.clear()
-    handle = cross_entropy._AsyncActiveRows(
-        out_idx, host_buf, _FakeEvent(), 99, 5, torch.zeros(5, dtype=torch.int64), torch.zeros(5, dtype=torch.int32)
-    )
-    active, n_valid = handle.resolve()
-    assert synced == [True] and n_valid == 3 and torch.equal(active, torch.tensor([1, 3, 5], dtype=torch.int64))
-    assert handle.resolve() == (active, 3) and len(synced) == 1
-    assert pool == [host_buf]
-    pool.clear()
-
-    # TRITON_INTERPRET parity for _scatter_valid_indices_kernel + peeled reverse-Pass-2 _softcap_scale_ce_kernel
-    script = r"""
+def test_scatter_or_zero_rows_and_fill_zero_or_nan_interpret_parity():
+    """``_scatter_valid_indices_kernel``, 1-pass ``_scatter_or_zero_rows_kernel``, ``_scale_rows_skip_ignored_kernel``,
+    and ``_fill_zero_or_nan_kernel`` preserve exact IEEE-754 semantics across finite/0/1/Inf/NaN scales and tiles."""
+    assert cross_entropy._resolve_row_scale_tile(4608) == (16384, 512, 2, True)
+    assert cross_entropy._resolve_row_scale_tile(2304) == (16384, 256, 1, True)
+    assert cross_entropy._resolve_row_scale_tile(4096) == (16384, 1024, 4, True)
+    assert cross_entropy._resolve_row_scale_tile(4610)[3] is False
+    script = """
 import torch
-import torch.nn.functional as F
-from halo.model_loading.liger.cross_entropy import _scatter_valid_indices_kernel, _softcap_scale_ce_kernel
-
-# 1. _scatter_valid_indices_kernel matches torch.nonzero across multiple blocks.
-targets = torch.tensor([-100, 3, -100, 0, 7, 9, -100, 1, -100, 2, 4, -100, 6, 8, -100, 5, 11, -100, 13], dtype=torch.int64)
-cumsum = (targets != -100).to(torch.int32).cumsum(0)
-out_idx = torch.full_like(targets, -999)
-_scatter_valid_indices_kernel[(3,)](targets, cumsum, out_idx, targets.numel(), -100, BLOCK_SIZE=8)
-n_valid = int(cumsum[-1].item())
-expected_idx = torch.nonzero(targets != -100, as_tuple=False).squeeze(-1)
-assert n_valid == expected_idx.numel() and torch.equal(out_idx[:n_valid], expected_idx)
-
-# 2. Peeled Pass-1 + reverse Pass-2 _softcap_scale_ce_kernel on even (48), uneven (50), and sub-block (10) vocabs.
-torch.manual_seed(42)
-for n_cols, even_cols in ((48, True), (50, False), (10, False)):
-    for logit_scale in (1.0, 0.5):
-        logits = torch.randn(5, n_cols, dtype=torch.float32)
-        y = torch.tensor([0, n_cols - 1, min(16, n_cols - 1), -100, n_cols // 2], dtype=torch.int64)
-        ref_x = logits.clone().detach().requires_grad_(True)
-        eff = ref_x * logit_scale
-        ref_loss = F.cross_entropy(eff, y, ignore_index=-100, reduction="none")
-        ref_loss.sum().backward()
-
-        x = logits.clone()
-        loss_1d = torch.empty(5, dtype=torch.float32)
-        acc_1d = torch.empty(5, dtype=torch.float32)
-        pred_1d = torch.empty(5, dtype=torch.int64)
-        _softcap_scale_ce_kernel[(5,)](
-            X_ptr=x,
-            X_stride=n_cols,
-            Y_ptr=y,
-            Y_stride=1,
-            loss_ptr=loss_1d,
-            loss_stride=1,
-            token_accuracy_ptr=acc_1d,
-            token_accuracy_stride=1,
-            predicted_tokens_ptr=pred_1d,
-            predicted_tokens_stride=1,
-            n_cols=n_cols,
-            valid_rows=5,
-            n_rows=5,
-            n_ctas=5,
-            ignore_index=-100,
-            softcap=0.0,
-            logit_scale=logit_scale,
-            inv_softcap=0.0,
-            HAS_SOFTCAP=False,
-            HAS_LOGIT_SCALE=logit_scale != 1.0,
-            NO_IGNORE=False,
-            HAS_PAD_ROWS=False,
-            EVEN_COLS=even_cols,
-            RETURN_TOKEN_ACCURACY=True,
-            RETURN_PREDICTED_TOKENS=False,
-            HAS_GRADIENTS=True,
-            BLOCK_SIZE=16,
-        )
-        assert torch.allclose(loss_1d, ref_loss.detach(), atol=1e-5, rtol=1e-5), (n_cols, logit_scale, loss_1d, ref_loss)
-        # Kernel omits outer logit_scale from written d_logits (caller folds it into backward scalar scale).
-        assert torch.allclose(x * logit_scale, ref_x.grad, atol=1e-5, rtol=1e-5), (
-            n_cols,
-            logit_scale,
-            (x * logit_scale - ref_x.grad).abs().max(),
-        )
-        expected_acc = ((eff.detach().argmax(dim=-1) == y) & (y != -100)).to(torch.float32)
-        assert torch.equal(acc_1d, expected_acc), (n_cols, logit_scale, acc_1d, expected_acc)
-print("ROUND2A_FLCE_KERNELS_PASS")
-"""
-    env = {**os.environ, "TRITON_INTERPRET": "1"}
-    proc = subprocess.run([sys.executable, "-c", script], env=env, capture_output=True, text=True, check=False)
-    assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
-    assert "ROUND2A_FLCE_KERNELS_PASS" in proc.stdout
-
-
-def test_softcap_scale_ce_persistent_grid_matches_reference():
-    """Persistent grid (``n_ctas < n_rows``) processes all rows past ignored and pad rows with exact loss and grad."""
-    script = r"""
-import torch
-import torch.nn.functional as F
-import triton
-import triton.language as tl
 from halo.model_loading.liger import cross_entropy as ce_mod
-from halo.model_loading.liger.cross_entropy import _softcap_scale_ce_kernel
 
-# Triton's CPU interpreter has no stub for libdevice.tanh; supply an equivalent Triton-JIT tanh for CPU testing.
-@triton.jit
-def _interp_tanh(x):
-    e2x = tl.exp(2.0 * x)
-    return tl.where(x >= 0.0, (1.0 - tl.exp(-2.0 * x)) / (1.0 + tl.exp(-2.0 * x)), (e2x - 1.0) / (e2x + 1.0))
+# 1. _scatter_valid_indices_kernel builds both valid_idx and reverse row_to_compact (-1 for ignored).
+targets = torch.tensor([-100, 5, -100, 12, 0, -100, 9, 3], dtype=torch.int64)
+valid_mask = targets != -100
+pos = valid_mask.cumsum(0, dtype=torch.int32)
+valid_idx = torch.full((8,), -99, dtype=torch.int32)
+row_to_compact = torch.full((8,), -99, dtype=torch.int32)
+ce_mod._scatter_valid_indices_kernel[(2,)](valid_mask, pos, valid_idx, row_to_compact, 8, BLOCK_SIZE=4)
+assert valid_idx[:5].tolist() == [1, 3, 4, 6, 7]
+assert row_to_compact.tolist() == [-1, 0, -1, 1, 2, -1, 3, 4]
 
-ce_mod._libdevice_tanh = _interp_tanh
+# 2. _scatter_or_zero_rows_kernel across EVEN_COLS=True/False, HAS_ROW_SCALE=True/False, and finite/0/1/Inf/NaN scales.
+src = torch.arange(1, 5 * 18 + 1, dtype=torch.float32).reshape(5, 18)
+inv_d = torch.tensor([0.5, 0.25, 2.0, 1.5, 0.1], dtype=torch.float32)
+for n_cols, even_cols, block_size in ((16, True, 8), (18, False, 8)):
+    src_c = src[:, :n_cols].contiguous()
+    for has_rs in (False, True):
+        for scale_val in (1.0, 0.0, -2.5, float("inf"), float("-inf"), float("nan")):
+            scale_t = torch.tensor(scale_val, dtype=torch.float32)
+            # Poison destination with NaN/Inf to verify every element is overwritten.
+            dst = torch.full((8, n_cols), float("nan"), dtype=torch.float32)
+            ce_mod._scatter_or_zero_rows_kernel[(8, 1)](
+                src_c, n_cols, dst, n_cols, row_to_compact, scale_t, inv_d if has_rs else scale_t,
+                n_cols, HAS_ROW_SCALE=has_rs, EVEN_COLS=even_cols, COLS_PER_CTA=64, BLOCK_SIZE=block_size,
+            )
+            for r in range(8):
+                c = row_to_compact[r].item()
+                if c < 0:
+                    if torch.isfinite(scale_t):
+                        assert (dst[r] == 0.0).all(), (n_cols, has_rs, scale_val, r, dst[r])
+                    else:
+                        assert torch.isnan(dst[r]).all(), (n_cols, has_rs, scale_val, r, dst[r])
+                else:
+                    eff = scale_t * (inv_d[c] if has_rs else 1.0)
+                    expected = src_c[c] * eff
+                    if torch.isfinite(eff):
+                        torch.testing.assert_close(dst[r], expected, rtol=1e-6, atol=1e-6)
+                    else:
+                        assert torch.equal(torch.isnan(dst[r]), torch.isnan(expected))
+                        assert torch.equal(torch.isinf(dst[r]), torch.isinf(expected))
 
-torch.manual_seed(7)
-n_cols = 50
-n_rows = 7
-valid_rows = 6
-logits = torch.randn(n_rows, n_cols, dtype=torch.float32)
-y = torch.tensor([-100, 3, 49, -100, 0, 17], dtype=torch.int64)
-softcap = 30.0
-logit_scale = 0.5
+# 3. _fill_zero_or_nan_kernel across unmasked full CTA + masked tail CTA with poisoned buffer.
+for scale_val in (0.0, 1.0, -2.5, float("inf"), float("-inf"), float("nan")):
+    buf = torch.full((40,), float("nan"), dtype=torch.float32)
+    buf[0] = float("inf")
+    buf[1] = -3.5
+    s = torch.tensor(scale_val, dtype=torch.float32)
+    ce_mod._fill_zero_or_nan_kernel[(3,)](buf, s, 40, ELEMS_PER_CTA=16, BLOCK_SIZE=8)
+    if torch.isfinite(s):
+        assert (buf == 0.0).all()
+    else:
+        assert torch.isnan(buf).all()
 
-ref_x = logits[:valid_rows].clone().detach().requires_grad_(True)
-eff = softcap * torch.tanh(ref_x * (logit_scale / softcap))
-ref_loss = F.cross_entropy(eff, y, ignore_index=-100, reduction="none")
-ref_loss.sum().backward()
-
-x = logits.clone()
-loss_1d = torch.empty(valid_rows, dtype=torch.float32)
-acc_1d = torch.empty(valid_rows, dtype=torch.float32)
-pred_1d = torch.empty(valid_rows, dtype=torch.int64)
-_softcap_scale_ce_kernel[(2,)](
-    X_ptr=x,
-    X_stride=n_cols,
-    Y_ptr=y,
-    Y_stride=1,
-    loss_ptr=loss_1d,
-    loss_stride=1,
-    token_accuracy_ptr=acc_1d,
-    token_accuracy_stride=1,
-    predicted_tokens_ptr=pred_1d,
-    predicted_tokens_stride=1,
-    n_cols=n_cols,
-    valid_rows=valid_rows,
-    n_rows=n_rows,
-    n_ctas=2,
-    ignore_index=-100,
-    softcap=softcap,
-    logit_scale=logit_scale,
-    inv_softcap=logit_scale / softcap,
-    HAS_SOFTCAP=True,
-    HAS_LOGIT_SCALE=True,
-    NO_IGNORE=False,
-    HAS_PAD_ROWS=True,
-    EVEN_COLS=False,
-    RETURN_TOKEN_ACCURACY=True,
-    RETURN_PREDICTED_TOKENS=False,
-    HAS_GRADIENTS=True,
-    BLOCK_SIZE=16,
-    USE_FAST_TANH=False,
-    PERSIST_GRID=True,
-)
-assert torch.allclose(loss_1d, ref_loss.detach(), atol=1e-5, rtol=1e-5), (loss_1d, ref_loss)
-assert torch.allclose(x[:valid_rows] * logit_scale, ref_x.grad, atol=1e-5, rtol=1e-5), (
-    (x[:valid_rows] * logit_scale - ref_x.grad).abs().max()
-)
-assert torch.equal(x[valid_rows:], torch.zeros_like(x[valid_rows:])), "pad row must be zeroed"
-expected_acc = ((eff.detach().argmax(dim=-1) == y) & (y != -100)).to(torch.float32)
-assert torch.equal(acc_1d, expected_acc), (acc_1d, expected_acc)
-print("PERSIST_SOFTCAP_CE_PASS")
+# 4. _scale_rows_skip_ignored_kernel with EVEN_COLS=True/False and HAS_ROW_SCALE=True (including ignored row with NaN inv_d).
+inv_d_full = torch.tensor([float("nan"), 0.5, float("nan"), 0.25, 2.0, float("nan"), 1.5, 0.1], dtype=torch.float32)
+for n_cols, even_cols in ((16, True), (18, False)):
+    x_in = torch.zeros((8, n_cols), dtype=torch.float32)
+    for r in range(8):
+        if targets[r] != -100:
+            x_in[r] = float(r + 1)
+    for scale_val in (0.0, 1.0, -2.0, float("inf"), float("nan")):
+        x_buf = x_in.clone()
+        s = torch.tensor(scale_val, dtype=torch.float32)
+        ce_mod._scale_rows_skip_ignored_kernel[(8, 1)](
+            x_buf, n_cols, targets, 1, s, inv_d_full, n_cols, -100,
+            HAS_ROW_SCALE=True, EVEN_COLS=even_cols, COLS_PER_CTA=64, BLOCK_SIZE=8,
+        )
+        for r in range(8):
+            if targets[r] == -100:
+                if torch.isfinite(s):
+                    assert (x_buf[r] == 0.0).all()
+                else:
+                    assert torch.isnan(x_buf[r]).all()
+            else:
+                expected = x_in[r] * (s * inv_d_full[r])
+                if torch.isfinite(s):
+                    torch.testing.assert_close(x_buf[r], expected)
+                else:
+                    assert torch.equal(torch.isnan(x_buf[r]), torch.isnan(expected))
+                    assert torch.equal(torch.isinf(x_buf[r]), torch.isinf(expected))
+print("SCATTER_ZERO_FILL_PASS")
 """
     env = {**os.environ, "TRITON_INTERPRET": "1"}
     proc = subprocess.run([sys.executable, "-c", script], env=env, capture_output=True, text=True, check=False)
     assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
-    assert "PERSIST_SOFTCAP_CE_PASS" in proc.stdout
+    assert "SCATTER_ZERO_FILL_PASS" in proc.stdout
+
+
+@pytest.mark.parametrize("cc", [90, 100, 103])
+def test_scatter_or_zero_and_scale_rows_ptx_compile_zero_spills(cc: int):
+    """1-pass ``_scatter_or_zero_rows_kernel`` and ``_scale_rows_skip_ignored_kernel`` compile with zero local spills on
+    SM90/100/103 for Inkling 2's ``H=4608`` (``BLOCK_SIZE=512, num_warps=2, EVEN_COLS=True``)."""
+    src_scatter = ASTSource(
+        fn=cross_entropy._scatter_or_zero_rows_kernel,
+        signature={
+            "src_ptr": "*bf16",
+            "src_stride": "i32",
+            "dst_ptr": "*bf16",
+            "dst_stride": "i32",
+            "row_to_compact_ptr": "*i32",
+            "scale_ptr": "*fp32",
+            "row_scale_ptr": "*fp32",
+            "n_cols": "i32",
+        },
+        constexprs={"HAS_ROW_SCALE": True, "EVEN_COLS": True, "COLS_PER_CTA": 16384, "BLOCK_SIZE": 512},
+        attrs={(0,): [["tt.divisibility", 16]], (2,): [["tt.divisibility", 16]], (7,): [["tt.divisibility", 16]]},
+    )
+    ptx_scatter = triton.compile(src_scatter, target=GPUTarget("cuda", cc, 32), options={"num_warps": 2}).asm["ptx"]
+    assert "st.local" not in ptx_scatter and "ld.local" not in ptx_scatter
+
+    src_skip = ASTSource(
+        fn=cross_entropy._scale_rows_skip_ignored_kernel,
+        signature={
+            "x_ptr": "*bf16",
+            "x_stride": "i32",
+            "target_ptr": "*i64",
+            "target_stride": "i32",
+            "scale_ptr": "*fp32",
+            "row_scale_ptr": "*fp32",
+            "n_cols": "i32",
+            "ignore_index": "i32",
+        },
+        constexprs={"HAS_ROW_SCALE": True, "EVEN_COLS": True, "COLS_PER_CTA": 16384, "BLOCK_SIZE": 512},
+        attrs={(0,): [["tt.divisibility", 16]], (6,): [["tt.divisibility", 16]]},
+    )
+    ptx_skip = triton.compile(src_skip, target=GPUTarget("cuda", cc, 32), options={"num_warps": 2}).asm["ptx"]
+    assert "st.local" not in ptx_skip and "ld.local" not in ptx_skip
+
+
+def test_flce_all_ignored_backward_zero_and_nonfinite_scale(monkeypatch):
+    """``_SyncFreeFusedLinearCrossEntropy`` with ``n_valid == 0`` saves 6 slots matching backward's unpack and returns
+    exact zeros for finite ``grad_output`` and NaNs for non-finite ``grad_output``."""
+
+    class _FakeCudaDeviceTensor(torch.Tensor):
+        @property
+        def device(self):
+            return torch.device("cuda", 0)
+
+    monkeypatch.setattr(cross_entropy, "_COMPACT_MIN_ROWS", 4)
+    monkeypatch.setattr(cross_entropy, "_COMPACT_MIN_LOGITS", 16)
+    monkeypatch.setattr(
+        cross_entropy,
+        "_fill_zero_or_nan",
+        lambda t, s: t.fill_(0.0 if torch.isfinite(s).item() else float("nan")),
+    )
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(torch.cuda, "get_sync_debug_mode", lambda: 0)
+
+    orig_zeros = torch.zeros
+    orig_full = torch.full
+    orig_empty = torch.empty
+    for scale_val in (1.0, float("inf"), float("nan")):
+        h = torch.randn(8, 6, dtype=torch.float32).as_subclass(_FakeCudaDeviceTensor).requires_grad_(True)
+        w = torch.randn(8, 6, dtype=torch.float32).as_subclass(_FakeCudaDeviceTensor).requires_grad_(True)
+        b = torch.randn(8, dtype=torch.float32).as_subclass(_FakeCudaDeviceTensor).requires_grad_(True)
+        y = torch.full((8,), -100, dtype=torch.int64)
+        monkeypatch.setattr(torch, "zeros", lambda *a, **kw: orig_zeros(*a, **{**kw, "device": "cpu"}))
+        monkeypatch.setattr(torch, "full", lambda *a, **kw: orig_full(*a, **{**kw, "device": "cpu"}))
+        monkeypatch.setattr(torch, "empty", lambda *a, **kw: orig_empty(*a, **{**kw, "device": "cpu"}))
+        try:
+            loss, acc, pred = cross_entropy._SyncFreeFusedLinearCrossEntropy.apply(
+                h, w, y, b, -100, "mean", 30.0, None, True, True, 1.0, 8, None
+            )
+            assert loss.item() == 0.0 and acc.item() == 0.0 and (pred == -1).all()
+            loss.backward(torch.tensor(scale_val, dtype=torch.float32))
+        finally:
+            monkeypatch.setattr(torch, "zeros", orig_zeros)
+            monkeypatch.setattr(torch, "full", orig_full)
+            monkeypatch.setattr(torch, "empty", orig_empty)
+        for g in (h.grad, w.grad, b.grad):
+            assert g is not None
+            if torch.isfinite(torch.tensor(scale_val)):
+                assert (g == 0.0).all()
+            else:
+                assert torch.isnan(g).all()
+
+
+def test_flce_chunk_size_strictly_obeys_low_vram_budgets():
+    """All FLCE budget tiers (128/256/512 MiB, 1/2/4 GiB) strictly obey their byte cap even at ``T=65536..131072``."""
+    vocab, hidden, elem = 200064, 4608, 2
+    assert cross_entropy._flce_chunk_size(0, hidden, vocab, elem) == 1
+    for n_rows in (64, 21300, 32768, 42600, 65536, 131072):
+        for budget in (
+            cross_entropy._FLCE_FROZEN_HEAD_XL_BUDGET_BYTES,
+            cross_entropy._FLCE_FROZEN_HEAD_LARGE_BUDGET_BYTES,
+            cross_entropy._FLCE_FROZEN_HEAD_LOGITS_BUDGET_BYTES,
+            cross_entropy._FLCE_LOGITS_BUDGET_BYTES,
+            cross_entropy._FLCE_LOW_VRAM_BUDGET_BYTES,
+            cross_entropy._FLCE_TIGHT_VRAM_BUDGET_BYTES,
+        ):
+            chunk = cross_entropy._flce_chunk_size(n_rows, hidden, vocab, elem, budget_bytes=budget)
+            assert chunk > 0
+            assert chunk * vocab * elem <= budget, f"n_rows={n_rows} budget={budget} chunk={chunk} exceeded cap"
+    # Huge-vocab edge case where budget_rows < 128 must still stay strictly within budget.
+    huge_chunk = cross_entropy._flce_chunk_size(
+        4096, hidden, 1_000_000, elem, budget_bytes=cross_entropy._FLCE_TIGHT_VRAM_BUDGET_BYTES
+    )
+    assert 0 < huge_chunk * 1_000_000 * elem <= cross_entropy._FLCE_TIGHT_VRAM_BUDGET_BYTES
+    # Plentiful-VRAM 1/2/4 GiB frozen-head tiers stay fast (2048+ rows at 1 GiB; full 8192 rows in 1 chunk at 4 GiB).
+    assert (
+        cross_entropy._flce_chunk_size(
+            8192, hidden, vocab, elem, budget_bytes=cross_entropy._FLCE_FROZEN_HEAD_LOGITS_BUDGET_BYTES
+        )
+        >= 2048
+    )
+    assert (
+        cross_entropy._flce_chunk_size(
+            8192, hidden, vocab, elem, budget_bytes=cross_entropy._FLCE_FROZEN_HEAD_XL_BUDGET_BYTES
+        )
+        == 8192
+    )
 
 
 if __name__ == "__main__":

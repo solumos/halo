@@ -974,6 +974,7 @@ def _can_use_fused_qkv_linear(module, hidden_states: torch.Tensor) -> bool:
         and q_proj.weight.dtype == hidden_states.dtype
         and k_proj.weight.dtype == hidden_states.dtype
         and v_proj.weight.dtype == hidden_states.dtype
+        and not (torch.is_autocast_enabled() and hidden_states.dtype != torch.get_autocast_dtype("cuda"))
         and type(q_proj.weight.data) is torch.Tensor
         and type(k_proj.weight.data) is torch.Tensor
         and type(v_proj.weight.data) is torch.Tensor
