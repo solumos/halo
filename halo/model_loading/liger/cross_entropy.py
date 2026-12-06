@@ -923,7 +923,8 @@ def _softcap_scale_ce_kernel(
     if HAS_GRADIENTS:
         lse2 = lse * _LOG2E
         # Peel the tail tile before the unmasked reverse sweep so 96%+ of Pass 2 runs unpredicated while hitting
-        # Pass-1's tail still warm in L2; streaming stores keep unread tiles resident.
+        # Pass-1's tail still warm in L2; streaming stores keep unread tiles resident. Apply the target -1 inside the
+        # owning tile so no cross-warp store race can overwrite row_ptr[y].
         if not EVEN_COLS:
             start = n_full
             cols = start + tl.arange(0, BLOCK_SIZE)
@@ -931,11 +932,17 @@ def _softcap_scale_ce_kernel(
             x = tl.load(row_ptr + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
             if HAS_SOFTCAP:
                 t = _libdevice_tanh(x * inv_softcap)
-                dx = tl.exp2(tl.fma(softcap * t, _LOG2E, -lse2)) * (1.0 - t * t)
+                p = tl.exp2(tl.fma(softcap * t, _LOG2E, -lse2))
             elif HAS_LOGIT_SCALE:
-                dx = tl.exp2(tl.fma(x * logit_scale, _LOG2E, -lse2))
+                p = tl.exp2(tl.fma(x * logit_scale, _LOG2E, -lse2))
             else:
-                dx = tl.exp2(tl.fma(x, _LOG2E, -lse2))
+                p = tl.exp2(tl.fma(x, _LOG2E, -lse2))
+            if (y >= start) & (y < start + BLOCK_SIZE):  # noqa: SIM108
+                dx = tl.where(cols == y, p - 1.0, p)
+            else:
+                dx = p
+            if HAS_SOFTCAP:
+                dx = dx * (1.0 - t * t)
             tl.store(row_ptr + cols, dx.to(x_dtype), mask=mask, eviction_policy="evict_first")
         for rev_off in range(0, n_full, BLOCK_SIZE):
             start = n_full - BLOCK_SIZE - rev_off
@@ -943,18 +950,18 @@ def _softcap_scale_ce_kernel(
             x = tl.load(row_ptr + cols, eviction_policy="evict_first").to(tl.float32)
             if HAS_SOFTCAP:
                 t = _libdevice_tanh(x * inv_softcap)
-                dx = tl.exp2(tl.fma(softcap * t, _LOG2E, -lse2)) * (1.0 - t * t)
+                p = tl.exp2(tl.fma(softcap * t, _LOG2E, -lse2))
             elif HAS_LOGIT_SCALE:
-                dx = tl.exp2(tl.fma(x * logit_scale, _LOG2E, -lse2))
+                p = tl.exp2(tl.fma(x * logit_scale, _LOG2E, -lse2))
             else:
-                dx = tl.exp2(tl.fma(x, _LOG2E, -lse2))
+                p = tl.exp2(tl.fma(x, _LOG2E, -lse2))
+            if (y >= start) & (y < start + BLOCK_SIZE):  # noqa: SIM108
+                dx = tl.where(cols == y, p - 1.0, p)
+            else:
+                dx = p
+            if HAS_SOFTCAP:
+                dx = dx * (1.0 - t * t)
             tl.store(row_ptr + cols, dx.to(x_dtype), eviction_policy="evict_first")
-        p_y = tl.exp2(tl.fma(x_y_eff, _LOG2E, -lse2))
-        if HAS_SOFTCAP:  # noqa: SIM108
-            dx_y = (p_y - 1.0) * (1.0 - t_y * t_y)
-        else:
-            dx_y = p_y - 1.0
-        tl.store(row_ptr + y, dx_y.to(x_dtype), eviction_policy="evict_first")
 
 
 def _is_plain_cuda_tensor(t: torch.Tensor) -> bool:
