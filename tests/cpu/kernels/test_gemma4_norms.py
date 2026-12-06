@@ -144,6 +144,12 @@ def test_triple_rmsnorm_router_scale_and_residual_add_scale_and_stacked_linear()
     assert torch.equal(k_in.grad, k_r.grad)
     assert torch.equal(wk_in.grad, wk_r.grad)
 
+    # Mixed-dtype fallback (bf16 input + fp32 weight) and empty batch must not raise
+    wk_fp32 = torch.randn(32, dtype=torch.float32, requires_grad=True)
+    kn_mix, vn_mix = fused_kv_shared_rmsnorm_bhsd(k_in.detach(), wk_fp32, 1e-6)
+    assert kn_mix.dtype == torch.bfloat16 and vn_mix.dtype == torch.bfloat16
+    assert fused_router_renorm_scale(torch.empty(0, 8), torch.empty(0, 8, dtype=torch.long), rscale).shape == (0, 8)
+
 
 def test_supports_triple_rmsnorm_rejects_cpu_and_kill_switch(monkeypatch):
     x = torch.randn(2, 8, 64, dtype=torch.bfloat16)
@@ -166,7 +172,7 @@ def test_gemma4_decoder_layer_patch_matches_upstream_with_moe_enabled():
         global_head_dim=32,
         sliding_window=8,
         layer_types=["sliding_attention", "full_attention"],
-        attention_k_eq_v=False,
+        attention_k_eq_v=True,
         num_kv_shared_layers=0,
         hidden_size_per_layer_input=0,
         enable_moe_block=True,

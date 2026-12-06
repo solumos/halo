@@ -126,22 +126,27 @@ def _gemma4_attention_forward(
         key_states, value_states = shared_kv_states[self.layer_type]
     else:
         key_states = self.k_proj(hidden_states).view(hidden_shape)
+        k_weight = getattr(self.k_norm, "weight", None)
+        k_eps = getattr(self.k_norm, "eps", getattr(self.k_norm, "variance_epsilon", None))
+        v_eps = getattr(self.v_norm, "eps", getattr(self.v_norm, "variance_epsilon", None))
         if (
             self.v_proj is None
             and key_states.is_cuda
             and uses_gemma4_fused_layer()
+            and k_weight is not None
+            and k_weight.dtype == key_states.dtype
+            and type(k_weight.data) is torch.Tensor
             and not _has_module_hooks(self.k_norm)
             and not _has_module_hooks(self.v_norm)
             and "forward" not in vars(self.k_norm)
             and "forward" not in vars(self.v_norm)
             and getattr(self.k_norm, "with_scale", True)
-            and not getattr(self.v_norm, "with_scale", False)
-            and getattr(self.k_norm, "eps", getattr(self.k_norm, "variance_epsilon", None))
-            == getattr(self.v_norm, "eps", getattr(self.v_norm, "variance_epsilon", None))
-            and getattr(self.k_norm, "eps", getattr(self.k_norm, "variance_epsilon", None)) is not None
+            and not getattr(self.v_norm, "with_scale", True)
+            and getattr(self.v_norm, "weight", None) is None
+            and k_eps is not None
+            and k_eps == v_eps
         ):
-            kv_eps = getattr(self.k_norm, "eps", getattr(self.k_norm, "variance_epsilon", None))
-            key_normed, value_states = fused_kv_shared_rmsnorm_bhsd(key_states, self.k_norm.weight, kv_eps)
+            key_normed, value_states = fused_kv_shared_rmsnorm_bhsd(key_states, k_weight, k_eps)
         else:
             value_states = self.v_proj(hidden_states).view(hidden_shape) if self.v_proj is not None else key_states
             key_normed = self.k_norm(key_states)
@@ -255,12 +260,13 @@ def _can_fuse_triple_rmsnorm(layer, residual: torch.Tensor) -> bool:
         return False
     ln1, router, ln2 = layer.pre_feedforward_layernorm, layer.router, layer.pre_feedforward_layernorm_2
     if (
-        ln1._forward_hooks
-        or ln1._forward_pre_hooks
-        or router._forward_hooks
-        or router._forward_pre_hooks
-        or ln2._forward_hooks
-        or ln2._forward_pre_hooks
+        _has_module_hooks(ln1)
+        or _has_module_hooks(router)
+        or _has_module_hooks(ln2)
+        or "forward" in vars(ln1)
+        or "forward" in vars(router)
+        or "forward" in vars(ln2)
+        or type(router).forward is not modeling_gemma4.Gemma4TextRouter.forward
         or not getattr(ln1, "with_scale", True)
         or not getattr(ln2, "with_scale", True)
     ):
@@ -330,6 +336,7 @@ def _gemma4_decoder_layer_forward(
                 and uses_gemma4_fused_layer()
                 and not _has_module_hooks(self.router)
                 and "forward" not in vars(self.router)
+                and type(self.router).forward is modeling_gemma4.Gemma4TextRouter.forward
             ):
                 router_scaled = (
                     F.rms_norm(hidden_states_flat, (hidden_states_flat.shape[-1],), None, self.router.eps)

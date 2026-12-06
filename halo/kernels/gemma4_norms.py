@@ -1,5 +1,5 @@
-"""Fused Gemma 4 decoder-layer kernels: hybrid 0-ULP triple-RMSNorm (sharing native ATen ``rstd`` across MLP, MoE, and
-exact-bf16-order router scaling) and vectorized 0-ULP ``(residual + hidden) * layer_scalar``."""
+"""Fused Gemma 4 decoder-layer kernels: hybrid 0-ULP triple-RMSNorm, direct C-launched bit-exact GeGLU, post-topk router
+renorm+scale, shared-ATen-rstd ``k_eq_v`` norm, and vectorized 0-ULP ``(residual + hidden) * layer_scalar``."""
 
 from __future__ import annotations
 
@@ -934,11 +934,14 @@ def fused_router_renorm_scale(
         and top_k_weights.device == top_k_index.device == per_expert_scale.device
         and top_k_weights.ndim == 2
         and top_k_index.shape == top_k_weights.shape
+        and top_k_index.dtype in (torch.int64, torch.int32)
         and per_expert_scale.ndim == 1
+        and type(per_expert_scale.data) is torch.Tensor
         and top_k_weights.dtype == torch.float32
         and per_expert_scale.dtype in _SUPPORTED_DTYPES
         and 1 <= top_k_weights.shape[1] <= _ROUTER_MAX_K
         and (top_k_weights.shape[1] & (top_k_weights.shape[1] - 1)) == 0
+        and not torch.are_deterministic_algorithms_enabled()
     ):
         return _FusedRouterRenormScale.apply(top_k_weights, top_k_index, per_expert_scale)
     normed = top_k_weights / top_k_weights.sum(dim=-1, keepdim=True)
@@ -1058,7 +1061,7 @@ class _FusedKVSharedRMSNormBHSD(torch.autograd.Function):
         has_dk_in = dk_in is not None
         has_dv_in = dv_in is not None
         needs_dwk_active = needs_dwk and has_dk_in
-        if n_rows == 0 or not (needs_dk or needs_dwk_active):
+        if n_rows == 0 or not (has_dk_in or has_dv_in) or not (needs_dk or needs_dwk_active):
             return (
                 torch.zeros(ctx.shape_bshd, dtype=k_2d.dtype, device=k_2d.device) if needs_dk else None,
                 torch.zeros_like(w_c) if needs_dwk else None,
@@ -1084,7 +1087,9 @@ class _FusedKVSharedRMSNormBHSD(torch.autograd.Function):
             ),
             num_warps=2,
         )
-        dwk_out = dwk_part.sum(dim=0).to(w_c.dtype) if needs_dwk_active else (torch.zeros_like(w_c) if needs_dwk else None)
+        dwk_out = (
+            dwk_part.sum(dim=0).to(w_c.dtype) if needs_dwk_active else (torch.zeros_like(w_c) if needs_dwk else None)
+        )
         return (dk_out_2d.view(batch, seq_len, kv_heads, dim) if needs_dk else None), dwk_out, None
 
 
@@ -1099,16 +1104,18 @@ def fused_kv_shared_rmsnorm_bhsd(
         and k_bshd.ndim == 4
         and k_bshd.dtype == w_k.dtype
         and k_bshd.dtype in _SUPPORTED_DTYPES
+        and type(w_k.data) is torch.Tensor
         and w_k.shape == (k_bshd.shape[-1],)
         and 1 <= k_bshd.shape[-1] <= _KV_SHARED_MAX_D
         and (k_bshd.shape[-1] & (k_bshd.shape[-1] - 1)) == 0
     ):
         return _FusedKVSharedRMSNormBHSD.apply(k_bshd, w_k, eps)
     dim = k_bshd.shape[-1]
-    return (
-        torch.nn.functional.rms_norm(k_bshd, (dim,), w_k, eps),
-        torch.nn.functional.rms_norm(k_bshd, (dim,), None, eps).transpose(1, 2).contiguous(),
-    )
+    if k_bshd.dtype == w_k.dtype:
+        k_normed = torch.nn.functional.rms_norm(k_bshd, (dim,), w_k, eps)
+    else:
+        k_normed = torch.nn.functional.rms_norm(k_bshd.float(), (dim,), w_k.float(), eps).type_as(k_bshd)
+    return k_normed, torch.nn.functional.rms_norm(k_bshd, (dim,), None, eps).transpose(1, 2).contiguous()
 
 
 def warm_gemma4_norm_kernels(
