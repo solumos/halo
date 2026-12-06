@@ -524,13 +524,15 @@ def _device_total_memory(device_index: int) -> int:
     return torch.cuda.get_device_properties(device_index).total_memory
 
 
-def _is_non_distributed_hook(hook) -> bool:
+def _is_non_chaining_hook(hook) -> bool:
     owner = getattr(hook, "__self__", None)
     mod = getattr(owner, "__module__", None) or getattr(hook, "__module__", "")
-    return not mod.startswith("torch.distributed.")
+    # FSDP2 hooks use tree_map_only (tuple-safe), and transformers' output_capturing hook is a no-op when
+    # output_hidden_states=False (checked before chaining).
+    return not (mod.startswith("torch.distributed.") or mod == "transformers.utils.output_capturing")
 
 
-def _has_only_distributed_hooks(module: nn.Module) -> bool:
+def _has_only_chaining_safe_hooks(module: nn.Module) -> bool:
     for hook_map in (
         module._forward_hooks,
         module._forward_pre_hooks,
@@ -538,7 +540,7 @@ def _has_only_distributed_hooks(module: nn.Module) -> bool:
         module._backward_pre_hooks,
     ):
         for hook in hook_map.values():
-            if _is_non_distributed_hook(hook):
+            if _is_non_chaining_hook(hook):
                 return False
     return True
 
@@ -558,7 +560,7 @@ def _is_rng_free_decoder_layer(layer: nn.Module) -> bool:
             return False
         for hook_map in (mod._forward_hooks, mod._forward_pre_hooks):
             for hook in hook_map.values():
-                if _is_non_distributed_hook(hook):
+                if _is_non_chaining_hook(hook):
                     return False
     return True
 
@@ -588,7 +590,7 @@ def _install_rng_free_ckpt(layer: nn.Module) -> None:
             "preserve_rng_state" not in kwargs
             and not torch.nn.modules.module._global_forward_hooks
             and not torch.nn.modules.module._global_forward_pre_hooks
-            and _has_only_distributed_hooks(layer)
+            and _has_only_chaining_safe_hooks(layer)
         ):
             kwargs["preserve_rng_state"] = False
         return ckpt(*args, **kwargs)
@@ -798,7 +800,7 @@ def _build_model_forward(original):
             and all(
                 isinstance(layer, mistral4_modeling.Mistral4DecoderLayer)
                 and getattr(type(layer).forward, _DECODER_FORWARD_ATTR, False)
-                and _has_only_distributed_hooks(layer)
+                and _has_only_chaining_safe_hooks(layer)
                 for layer in layers
             )
         )
