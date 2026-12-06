@@ -485,17 +485,23 @@ def _topk_softmax_fwd_kernel(
         ).to(tl.float32)
         sel = tl.where(col_mask, logits, float("-inf"))
 
+    avail = tl.full([E_PAD], True, dtype=tl.int1) if EVEN_E else col_mask
     k_offs = tl.arange(0, K_PAD)
     k_mask = k_offs < TOP_K
     idx_vec = tl.zeros([K_PAD], dtype=tl.int64)
     val_vec = tl.full([K_PAD], float("-inf"), dtype=tl.float32)
 
     for k in tl.static_range(TOP_K):
-        best_idx = tl.argmax(sel, axis=0, tie_break_left=True).to(tl.int64)
+        max_sel = tl.max(sel, axis=0)
+        if max_sel == float("-inf"):
+            best_idx = tl.argmax(avail.to(tl.int32), axis=0, tie_break_left=True).to(tl.int64)
+        else:
+            best_idx = tl.argmax(sel, axis=0, tie_break_left=True).to(tl.int64)
         is_best = cols == best_idx
         val_k = tl.sum(tl.where(is_best, logits, 0.0), axis=0)
         idx_vec = tl.where(k_offs == k, best_idx, idx_vec)
         val_vec = tl.where(k_offs == k, val_k, val_vec)
+        avail = avail & (~is_best)
         sel = tl.where(is_best, float("-inf"), sel)
 
     max_v = tl.max(tl.where(k_mask, val_vec, float("-inf")), axis=0)
@@ -596,6 +602,7 @@ class _FusedTopKSoftmax(torch.autograd.Function):
         return topk_idx, topk_weights
 
     @staticmethod
+    @once_differentiable
     def backward(ctx, _idx_grad, grad_weights):
         if grad_weights is None or not ctx.needs_input_grad[0]:
             return None, None, None
@@ -843,7 +850,7 @@ class _FusedLoadBalancingLoss(torch.autograd.Function):
         align_or = (
             base_addr | layer_offs.data_ptr() | mask_c.data_ptr() | partials.data_ptr() | mask_partials.data_ptr()
         ) & 15
-        for t in contig[1:]:
+        for t in contig:
             align_or |= t.data_ptr() & 15
         cache_key = (
             _aux_loss_fwd_kernel,
@@ -898,6 +905,8 @@ class _FusedLoadBalancingLoss(torch.autograd.Function):
 
         c_base = (tokens_per_expert / total_rows) * float(num_experts)
         ctx.save_for_backward(c_base, layer_offs, mask_c if has_mask else None, base, *contig)
+        ctx.saved_base_ptr = base_addr
+        ctx.saved_ptrs = tuple(t.data_ptr() for t in contig)
         ctx.num_layers = num_layers
         ctx.n_tokens = n_tokens
         ctx.num_experts = num_experts
@@ -906,12 +915,21 @@ class _FusedLoadBalancingLoss(torch.autograd.Function):
         return loss
 
     @staticmethod
+    @once_differentiable
     def backward(ctx, grad_output: torch.Tensor):
         needs = ctx.needs_input_grad[2:]
         if not any(needs):
             return (None, None) + (None,) * ctx.num_layers
         c_base, layer_offs, mask_saved, base, *contig = ctx.saved_tensors
         device = base.device
+        # Recompute pointer offsets if activation offloading (save_on_cpu) unpacked tensors at new GPU addresses.
+        if base.data_ptr() != ctx.saved_base_ptr or tuple(t.data_ptr() for t in contig) != ctx.saved_ptrs:
+            base = min(contig, key=lambda t: t.data_ptr())
+            elem_size = base.element_size()
+            base_addr = base.data_ptr()
+            layer_offs = torch.tensor(
+                [(t.data_ptr() - base_addr) // elem_size for t in contig], dtype=torch.int64, device=device
+            )
         num_layers = ctx.num_layers
         n_tokens = ctx.n_tokens
         num_experts = ctx.num_experts
@@ -927,7 +945,7 @@ class _FusedLoadBalancingLoss(torch.autograd.Function):
         align_or = (
             base.data_ptr() | layer_offs.data_ptr() | mask_c.data_ptr() | c_vec.data_ptr() | grad_all.data_ptr()
         ) & 15
-        for t in contig[1:]:
+        for t in contig:
             align_or |= t.data_ptr() & 15
         cache_key = (
             _aux_loss_bwd_kernel,

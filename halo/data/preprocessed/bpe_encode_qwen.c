@@ -1,5 +1,5 @@
 /*
- * Qwen3 / Llama-3 UTF-8 pre-tokenizer DFA and segment encoder compiled at -O1 -march=native.
+ * Qwen3 / Llama-3 UTF-8 pre-tokenizer DFA and segment encoder compiled at -O2 -march=native.
  */
 #include "bpe_utf8.h"
 
@@ -8,9 +8,19 @@ static inline size_t next_pretoken_qwen3_llama3(
 ) {
     uint8_t c0 = s[p];
     if (c0 == ' ' && p + 1 < end) {
-        if (is_ascii_letter(s[p + 1])) {
+        uint8_t c1 = s[p + 1];
+        if (is_ascii_letter(c1)) {
             size_t q = scan_ascii_alpha(s, p + 2, end);
             if (__builtin_expect(q >= end || s[q] < 0x80u, 1)) return q;
+        } else if ((unsigned)(c1 - '0') <= 9u) {
+            return p + 1;
+        } else if (c1 < 0x80u && ASCII_CLASS[c1] == CC_PUNCT) {
+            size_t q = p + 2;
+            while (q < end && s[q] < 0x80u && ASCII_CLASS[s[q]] == CC_PUNCT) q++;
+            if (__builtin_expect(q >= end || s[q] < 0x80u, 1)) {
+                while (q < end && (s[q] == '\r' || s[q] == '\n')) q++;
+                return q;
+            }
         }
     } else if (is_ascii_letter(c0)) {
         size_t q = scan_ascii_alpha(s, p + 1, end);
@@ -23,14 +33,33 @@ static inline size_t next_pretoken_qwen3_llama3(
         if (__builtin_expect(taken == max_digits || q >= end || s[q] < 0x80u, 1)) return q;
     } else if (c0 < 0x80u && c0 != '\'' && ASCII_CLASS[c0] == CC_PUNCT) {
         if (p + 1 >= end || s[p + 1] == ' ') return p + 1;
-        if (is_ascii_letter(s[p + 1])) {
+        uint8_t c1 = s[p + 1];
+        if (is_ascii_letter(c1)) {
             size_t q = scan_ascii_alpha(s, p + 2, end);
             if (__builtin_expect(q >= end || s[q] < 0x80u, 1)) return q;
+        } else if (c1 < 0x80u) {
+            if (ASCII_CLASS[c1] == CC_PUNCT) {
+                size_t q = p + 2;
+                while (q < end && s[q] < 0x80u && ASCII_CLASS[s[q]] == CC_PUNCT) q++;
+                if (__builtin_expect(q >= end || s[q] < 0x80u, 1)) {
+                    while (q < end && (s[q] == '\r' || s[q] == '\n')) q++;
+                    return q;
+                }
+            } else if (c1 == '\n' || c1 == '\r') {
+                size_t q = p + 2;
+                while (q < end && (s[q] == '\r' || s[q] == '\n')) q++;
+                return q;
+            } else {
+                return p + 1;
+            }
         }
     } else if (c0 == '\n') {
         size_t q = p + 1;
         while (q < end && s[q] == '\n') q++;
         if (__builtin_expect(q >= end || (s[q] < 0x80u && !(ASCII_CLASS[s[q]] & CC_SPACE)), 1)) return q;
+    } else if (c0 == '\'') {
+        size_t clen = match_contraction(s, p, end);
+        if (clen) return p + clen;
     }
     return bpe_next_pretoken_qwen3_llama3_slow(s, p, end, max_digits, has_nfc);
 }

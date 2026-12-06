@@ -15,6 +15,7 @@ from transformers import PreTrainedTokenizerFast
 from trl.data_utils import _pack_bfd
 
 from halo.data.pipeline.text_rows import build_text_row_processor
+from halo.data.preprocessed import bpe_encoder as bpe_encoder_mod
 from halo.data.preprocessed.bpe_encoder import (
     _SUPPORTED_REGEX_MODES,
     DirectTextTokenizer,
@@ -1221,9 +1222,11 @@ def test_fast_word_cache_short_words_and_sp_sse2_boundaries() -> None:
 
 
 def test_fallback_plan_compiles_regexes_lazily(monkeypatch) -> None:
-    """Added-token fallback regexes are not compiled at model load time and compile lazily on first fallback."""
-    rust_tok = _build_real_bpe_backend(_REGEX_BY_NAME["tekken"], nfc=False)
-    rust_tok.add_special_tokens([AddedToken(f"<SPECIAL_{i}>", special=True) for i in range(32)])
+    """Added-token fallback regexes stay uncompiled for ASCII/inline-added docs and compile lazily on first fallback."""
+    rust_tok = _build_real_bpe_backend(_REGEX_BY_NAME["tekken"], nfc=True)
+    rust_tok.add_special_tokens(
+        [AddedToken(f"<SPECIAL_{i}>", special=True) for i in range(32)] + [AddedToken("<CAF\u00c9>", special=True)]
+    )
     raw_json = rust_tok.to_str().encode("utf-8")
 
     compile_calls = 0
@@ -1241,9 +1244,9 @@ def test_fallback_plan_compiles_regexes_lazily(monkeypatch) -> None:
     enc, _ = built
     lazy = _LazyRustBackend(raw_json)
     try:
-        # Plain ASCII batch triggers zero fallbacks, so regexes must stay uncompiled through load AND encode.
+        # Plain ASCII and ASCII simple added tokens resolve inline in C99, keeping fallback regexes uncompiled.
         assert compile_calls == 0
-        plain = pa.array(["hello world 123", "the quick brown fox"], type=pa.string())
+        plain = pa.array(["hello world 123", "prefix <SPECIAL_7> suffix"], type=pa.string())
         with enc.worker_cache() as cache:
             got_plain = enc.encode_arrow_array(
                 plain, lazy, cache, eos_id=None, append_eos=False, truncate=False, max_length=64
@@ -1251,20 +1254,20 @@ def test_fallback_plan_compiles_regexes_lazily(monkeypatch) -> None:
         assert got_plain == [rust_tok.encode(s, add_special_tokens=False).ids for s in plain.to_pylist()]
         assert compile_calls == 0
 
-        # A document containing an added token triggers lazy compilation once and resolves natively without Rust.
-        with_added = pa.array(["prefix <SPECIAL_7> suffix", "again <SPECIAL_12> end"], type=pa.string())
+        # Non-ASCII added token under NFC falls back to _FallbackPlan, compiling regexes once without loading Rust.
+        with_fb = pa.array(["prefix <CAF\u00c9> suffix", "again <CAF\u00c9> end"], type=pa.string())
         with enc.worker_cache() as cache:
-            got_added = enc.encode_arrow_array(
-                with_added, lazy, cache, eos_id=None, append_eos=False, truncate=False, max_length=64
+            got_fb = enc.encode_arrow_array(
+                with_fb, lazy, cache, eos_id=None, append_eos=False, truncate=False, max_length=64
             ).to_pylist()
-        assert got_added == [rust_tok.encode(s, add_special_tokens=False).ids for s in with_added.to_pylist()]
+        assert got_fb == [rust_tok.encode(s, add_special_tokens=False).ids for s in with_fb.to_pylist()]
         assert compile_calls == 2  # non_norm_re + complex_re compiled once
         assert lazy._backend is None
 
         # Subsequent fallback calls reuse the cached compiled regexes.
         with enc.worker_cache() as cache:
             _ = enc.encode_arrow_array(
-                with_added, lazy, cache, eos_id=None, append_eos=False, truncate=False, max_length=64
+                with_fb, lazy, cache, eos_id=None, append_eos=False, truncate=False, max_length=64
             )
         assert compile_calls == 2
     finally:
@@ -1348,6 +1351,964 @@ def test_verified_direct_vocab_matches_rust_when_ignore_merges_false() -> None:
         assert got[2] == [vocab[long_ok]]
         assert vocab[long_bad] not in got[3]
         assert vocab[_bl(b" world")] in got[4]
+    finally:
+        enc.close()
+
+
+def test_verified_direct_vocab_sp_bpe_matches_rust() -> None:
+    """SP-BPE merge-verified direct_vocab skips unreachable, merge-overridden, and literal-space vocab tokens."""
+    vocab: dict[str, int] = {f"<0x{b:02X}>": b for b in range(256)}
+    nid = 256
+    for ch in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.,!?-_":
+        vocab[ch] = nid
+        nid += 1
+    vocab["\u2581"] = nid
+    nid += 1
+
+    long_ok = "worldworldworldworld"  # 20 bytes (>16B direct_vocab lookup path)
+    long_bad = "xyz" * 6  # 18 bytes unreachable vocab entry
+    extra_tokens = [
+        "bc",
+        "ab",
+        "abc",
+        "\u2581ab",
+        "\u2581abc",
+        "xyz",
+        "\u2581xyz",
+        "th",
+        "the",
+        "\u2581the",
+        " the",  # literal ASCII space in vocab: must never shadow "\u2581the"
+        "wo",
+        "rl",
+        "rld",
+        "world",
+        "\u2581world",
+        "worldworld",
+        long_ok,
+        f"\u2581{long_ok}",
+        f"\u2581{long_bad}",
+        long_bad,
+    ]
+    for tok_str in extra_tokens:
+        if tok_str not in vocab:
+            vocab[tok_str] = nid
+            nid += 1
+    vocab["<unk>"] = nid
+    nid += 1
+    vocab["<eos>"] = nid
+
+    # ("b", "c") outranks ("a", "b"), so BPE("abc") -> ["a", "bc"] and BPE("▁abc") -> ["▁", "a", "bc"].
+    merges = [
+        ("b", "c"),
+        ("a", "b"),
+        ("ab", "c"),
+        ("\u2581", "ab"),
+        ("\u2581ab", "c"),
+        ("t", "h"),
+        ("th", "e"),
+        ("\u2581", "the"),
+        ("w", "o"),
+        ("r", "l"),
+        ("rl", "d"),
+        ("wo", "rld"),
+        ("world", "world"),
+        ("worldworld", "worldworld"),
+        ("\u2581", long_ok),
+        ("\u2581", "world"),
+    ]
+    backend = Tokenizer(
+        models.BPE(
+            vocab=vocab,
+            merges=merges,
+            unk_token="<unk>",
+            fuse_unk=True,
+            byte_fallback=True,
+            ignore_merges=False,
+        )
+    )
+    backend.normalizer = normalizers.Replace(" ", "\u2581")
+    backend.pre_tokenizer = pre_tokenizers.Split(" ", behavior="merged_with_previous", invert=False)
+    backend.post_processor = processors.TemplateProcessing(single="$A", pair="$A $B", special_tokens=[])
+    backend.add_special_tokens([AddedToken("<unk>", special=True), AddedToken("<eos>", special=True)])
+
+    enc = build_native_bpe_encoder(backend, num_threads=2)
+    assert enc is not None
+    try:
+        docs = [
+            "abc",
+            " abc",
+            "xyz",
+            " xyz",
+            long_ok,
+            f" {long_ok}",
+            long_bad,
+            f" {long_bad}",
+            " the world",
+            "\u2581the \u2581world",
+            f" the {long_ok} {long_bad} abc xyz the world " * 3,
+        ]
+        arr = pa.array(docs, type=pa.string())
+        with enc.worker_cache() as cache:
+            got = enc.encode_arrow_array(
+                arr, backend, cache, eos_id=None, append_eos=False, truncate=False, max_length=256
+            ).to_pylist()
+        ref = [backend.encode(d, add_special_tokens=False).ids for d in docs]
+        assert got == ref
+        assert got[0] == [vocab["a"], vocab["bc"]]
+        assert got[1] == [vocab["\u2581"], vocab["a"], vocab["bc"]]
+        assert got[2] == [vocab["x"], vocab["y"], vocab["z"]]
+        assert vocab["\u2581xyz"] not in got[3]
+        assert got[4] == [vocab[long_ok]]
+        assert got[5] == [vocab[f"\u2581{long_ok}"]]
+        assert vocab[long_bad] not in got[6]
+        assert vocab[f"\u2581{long_bad}"] not in got[7]
+        assert got[8] == [vocab["\u2581the"], vocab["\u2581world"]]
+        assert vocab[" the"] not in got[8]
+        assert got[9] == [vocab["\u2581the"], vocab["\u2581"], vocab["\u2581world"]]
+    finally:
+        enc.close()
+
+
+def test_word_cache_9_to_16_inline_way0_promotion_and_collisions() -> None:
+    """Inline 9..16B way-0 cache hits, 4-way set promotions, and evictions match Rust on ByteLevel and SP-BPE."""
+    mask64 = (1 << 64) - 1
+
+    def _short_set_id(raw: bytes) -> int:
+        padded = raw.ljust(16, b"\x00")
+        w0 = int.from_bytes(padded[:8], "little")
+        w1 = int.from_bytes(padded[8:16], "little")
+        k = (w0 ^ ((w1 * 0x9E3779B97F4A7C15) & mask64) ^ (len(raw) << 56)) & mask64
+        k = ((k ^ (k >> 33)) * 0xFF51AFD7ED558CCD) & mask64
+        k = ((k ^ (k >> 33)) * 0xC4CEB9FE1A85EC53) & mask64
+        k = (k ^ (k >> 33)) & mask64
+        return k & 0x3FFC
+
+    # Deterministically find 6 distinct 11-byte single-pretoken words that all collide in 4-way set 0.
+    colliding_stems: list[str] = []
+    for idx in range(200_000):
+        a = chr(97 + (idx // (26 * 26 * 26)) % 26)
+        b = chr(97 + (idx // (26 * 26)) % 26)
+        c = chr(97 + (idx // 26) % 26)
+        d = chr(97 + idx % 26)
+        stem = f"word{a}{b}{c}{d}xy"  # 10 letters -> " " + stem is 11B
+        if _short_set_id(f" {stem}".encode("ascii")) == 0:
+            colliding_stems.append(stem)
+            if len(colliding_stems) == 6:
+                break
+    assert len(colliding_stems) == 6
+
+    # ByteLevel (Qwen3): exercise 4-way set fill, way 1..3 promotion to way 0, inline way-0 hit, >4-way eviction,
+    # 8/9/15/16/17B boundaries, and EOF tail distances 0..17 bytes.
+    bl_vocab: dict[str, int] = {_B2U[b]: b for b in range(256)}
+    nid = 256
+    bl_words = [
+        " eightch",  # 8B (FastWordSlot)
+        " ninechar",  # 9B (WordCacheSlot inline)
+        " tencharstr",  # 11B
+        " fifteencharword",  # 16B exact upper bound of inline 9..16B fast path
+        " seventeencharword",  # 18B (>16B long cache path)
+        *[f" {s}" for s in colliding_stems],
+    ]
+    for w in bl_words:
+        bl = _bl(w.encode("utf-8"))
+        if bl not in bl_vocab:
+            bl_vocab[bl] = nid
+            nid += 1
+
+    bl_backend = Tokenizer(models.BPE(vocab=bl_vocab, merges=[], ignore_merges=True))
+    bl_backend.pre_tokenizer = pre_tokenizers.Sequence(
+        [
+            pre_tokenizers.Split(Regex(_REGEX_BY_NAME["qwen3"]), behavior="isolated", invert=False),
+            pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=False),
+        ]
+    )
+    bl_backend.decoder = decoders.ByteLevel()
+
+    bl_enc = build_native_bpe_encoder(bl_backend, num_threads=2)
+    assert bl_enc is not None
+    try:
+        w0, w1, w2, w3, w4, w5 = colliding_stems
+        docs = [
+            # Fill ways 0..3 of set 0, promote w1/w2/w3 to way 0, re-hit inline, then evict with w4/w5.
+            f" {w0} {w1} {w2} {w3} {w1} {w1} {w2} {w2} {w3} {w3} {w4} {w5} {w0} {w3} {w4} {w5}",
+            f" eightch ninechar tencharstr fifteencharword seventeencharword {w4} {w5} {w1} {w2}",
+            " ninechar fifteencharword multitokenwordx multitokenxbytes " * 3,
+        ]
+        for tail in range(0, 18):
+            docs.append(" ninechar fifteencharword " + "z" * tail)
+            docs.append(" fifteencharword" + (" " + "q" * tail if tail > 0 else ""))
+        arr = pa.array(docs, type=pa.string())
+        with bl_enc.worker_cache() as cache:
+            got = bl_enc.encode_arrow_array(
+                arr, bl_backend, cache, eos_id=None, append_eos=False, truncate=False, max_length=2048
+            ).to_pylist()
+        ref = [bl_backend.encode(d, add_special_tokens=False).ids for d in docs]
+        assert got == ref
+    finally:
+        bl_enc.close()
+
+    # SentencePiece-BPE (Gemma 4): build valid single-token merge chains for all 6 colliding 11B words + 9B/16B
+    # words so SP-BPE exercises val_len == 1 way-0 promotion, inline 9..16B fast hits, and >4-way eviction.
+    sp_vocab: dict[str, int] = {f"<0x{b:02X}>": b for b in range(256)}
+    nid = 256
+    for ch in "abcdefghijklmnopqrstuvwxyz":
+        sp_vocab[ch] = nid
+        nid += 1
+    sp_vocab["\u2581"] = nid
+    nid += 1
+    sp_merges: list[tuple[str, str]] = []
+    seen_merges: set[tuple[str, str]] = set()
+
+    def _add_sp_word(stem: str) -> None:
+        nonlocal nid
+        cur = "\u2581"
+        for ch in stem:
+            pair = (cur, ch)
+            if pair not in seen_merges:
+                seen_merges.add(pair)
+                sp_merges.append(pair)
+            cur = cur + ch
+            if cur not in sp_vocab:
+                sp_vocab[cur] = nid
+                nid += 1
+
+    for stem in ("ninechar", "fifteencharword", *colliding_stems):
+        _add_sp_word(stem)
+    sp_vocab["<unk>"] = nid
+    sp_vocab["<eos>"] = nid + 1
+
+    sp_backend = Tokenizer(
+        models.BPE(
+            vocab=sp_vocab,
+            merges=sp_merges,
+            unk_token="<unk>",
+            fuse_unk=True,
+            byte_fallback=True,
+            ignore_merges=False,
+        )
+    )
+    sp_backend.normalizer = normalizers.Replace(" ", "\u2581")
+    sp_backend.pre_tokenizer = pre_tokenizers.Split(" ", behavior="merged_with_previous", invert=False)
+    sp_backend.post_processor = processors.TemplateProcessing(single="$A", pair="$A $B", special_tokens=[])
+    sp_backend.add_special_tokens([AddedToken("<unk>", special=True), AddedToken("<eos>", special=True)])
+
+    sp_enc = build_native_bpe_encoder(sp_backend, num_threads=2)
+    assert sp_enc is not None
+    try:
+        w0, w1, w2, w3, w4, w5 = colliding_stems
+        sp_docs = [
+            f" {w0} {w1} {w2} {w3} {w1} {w1} {w2} {w2} {w3} {w3} {w4} {w5} {w0} {w3} {w4} {w5}",
+            f" ninechar fifteencharword ninechar fifteencharword {w4} {w5} {w1} {w2}",
+        ]
+        for tail in range(0, 18):
+            sp_docs.append(" ninechar fifteencharword " + "a" * tail)
+        sp_arr = pa.array(sp_docs, type=pa.string())
+        with sp_enc.worker_cache() as cache:
+            sp_got = sp_enc.encode_arrow_array(
+                sp_arr, sp_backend, cache, eos_id=None, append_eos=False, truncate=False, max_length=2048
+            ).to_pylist()
+        sp_ref = [sp_backend.encode(d, add_special_tokens=False).ids for d in sp_docs]
+        assert sp_got == sp_ref
+        # Confirm the colliding 11B SP words actually resolved to single tokens (exercising val_len == 1 way-0 path).
+        assert sp_got[0][:6] == [sp_vocab[f"\u2581{s}"] for s in (w0, w1, w2, w3, w1, w1)]
+    finally:
+        sp_enc.close()
+
+
+def test_simd_scan_many_added_starts_and_single_pass_json_locator() -> None:
+    """AVX2/SSE2 scan handles 7+ added-token start bytes and non-ASCII added tokens; JSON locator handles reordered keys."""
+    rust_tok = _build_real_bpe_backend(_REGEX_BY_NAME["qwen3"], nfc=True)
+    extra_added = [
+        AddedToken("{TOK_A}", special=True),
+        AddedToken("@TOK_B@", special=True),
+        AddedToken("#TOK_C#", special=True),
+        AddedToken("$TOK_D$", special=True),
+        AddedToken("%TOK_E%", special=True),
+        AddedToken("\u00a7UTF8\u00a7", special=True),
+    ]
+    rust_tok.add_special_tokens(extra_added)
+    raw_obj = json.loads(rust_tok.to_str())
+
+    # Reorder "model" keys so "merges" precedes "vocab" and add decoy nested keys + >64 KiB vocab entries
+    # containing escaped quotes \" and \\" to exercise multi-threaded AVX2/SSE2 quote-parity slicing.
+    model = raw_obj["model"]
+    vocab = dict(model["vocab"])
+    added_max = max((entry["id"] for entry in raw_obj.get("added_tokens", ())), default=-1)
+    next_id = max(max(vocab.values()), added_max) + 1
+    for idx in range(3000):
+        # Include literal \" and trailing \ (serializing as \\" in JSON) so quote_count_worker sees both at varied offsets.
+        suffix = "\\" if idx % 2 == 0 else '"\\'
+        key = f'tok_{idx:04d}_"a\\"{suffix}_{"x" * (idx % 13)}\\'
+        if key not in vocab:
+            vocab[key] = next_id
+            next_id += 1
+    reordered_model = {
+        "decoy": {"vocab": {"fake": 0}, "merges": ["a b"]},
+        "type": model["type"],
+        "dropout": model["dropout"],
+        "unk_token": model["unk_token"],
+        "continuing_subword_prefix": model["continuing_subword_prefix"],
+        "end_of_word_suffix": model["end_of_word_suffix"],
+        "fuse_unk": model["fuse_unk"],
+        "byte_fallback": model["byte_fallback"],
+        "ignore_merges": model["ignore_merges"],
+        "merges": model["merges"],
+        "vocab": vocab,
+    }
+    raw_obj["model"] = reordered_model
+    # Round-trip through Rust first so added_tokens IDs match len(vocab), then reorder keys with "merges" before "vocab".
+    reordered_rust = Tokenizer.from_str(json.dumps(raw_obj, ensure_ascii=False))
+    canonical = json.loads(reordered_rust.to_str())
+    cmodel = canonical["model"]
+    canonical["model"] = {
+        "decoy": {"vocab": {"fake": 0}, "merges": ["a b"]},
+        **{k: v for k, v in cmodel.items() if k not in ("vocab", "merges")},
+        "merges": cmodel["merges"],
+        "vocab": cmodel["vocab"],
+    }
+    raw_json = json.dumps(canonical, ensure_ascii=False).encode("utf-8")
+    assert len(raw_json) > 80_000
+
+    built = build_native_bpe_encoder_from_json(raw_json, num_threads=4)
+    assert built is not None
+    enc, _ = built
+    try:
+        # Place each of the 7+ distinct added-token starts at offsets 0..65 across 16B and 32B SIMD boundaries.
+        markers = [
+            "<|endoftext|>",
+            "[INST]",
+            "{TOK_A}",
+            "@TOK_B@",
+            "#TOK_C#",
+            "$TOK_D$",
+            "%TOK_E%",
+            "\u00a7UTF8\u00a7",
+        ]
+        docs: list[str] = []
+        for off in (0, 1, 15, 16, 17, 31, 32, 33, 63, 64, 65):
+            marker = markers[off % len(markers)]
+            docs.append("a" * off + marker + " the quick brown fox " + "z" * 40)
+        docs.append("no added tokens here " * 8 + "café naïve — 世界")
+        arr = pa.array(docs, type=pa.string())
+        with enc.worker_cache() as cache:
+            got = enc.encode_arrow_array(
+                arr, reordered_rust, cache, eos_id=None, append_eos=False, truncate=False, max_length=256
+            ).to_pylist()
+        ref = [reordered_rust.encode(d, add_special_tokens=False).ids for d in docs]
+        assert got == ref
+    finally:
+        enc.close()
+
+    # Also verify >8 distinct added-token starts (scalar fallback in scan_document) and SP-BPE non-ASCII added tokens.
+    rust_tok.add_special_tokens(
+        [
+            AddedToken("^TOK_F^", special=True),
+            AddedToken("&TOK_G&", special=True),
+            AddedToken("*TOK_H*", special=True),
+        ]
+    )
+    enc_many = build_native_bpe_encoder(rust_tok, num_threads=2)
+    assert enc_many is not None
+    try:
+        many_docs = [
+            "a" * 33 + "^TOK_F^ &TOK_G& *TOK_H* <" + "|endoftext|> " + "\u00a7UTF8\u00a7",
+            "plain text without any special tokens " * 5,
+        ]
+        with enc_many.worker_cache() as cache:
+            got_many = enc_many.encode_arrow_array(
+                pa.array(many_docs, type=pa.string()),
+                rust_tok,
+                cache,
+                eos_id=None,
+                append_eos=False,
+                truncate=False,
+                max_length=256,
+            ).to_pylist()
+        assert got_many == [rust_tok.encode(d, add_special_tokens=False).ids for d in many_docs]
+    finally:
+        enc_many.close()
+
+    sp_tok = _build_sentencepiece_bpe_backend(include_byte_merge=False)
+    sp_tok.add_special_tokens([AddedToken("\u00a7SP\u00a7", special=True)])
+    sp_enc = build_native_bpe_encoder(sp_tok, num_threads=2)
+    assert sp_enc is not None
+    try:
+        sp_docs = [
+            "a" * 31 + "\u00a7SP\u00a7 the world",
+            "a" * 32 + "\u00a7SP\u00a7 <|tool> end",
+        ]
+        with sp_enc.worker_cache() as cache:
+            sp_got = sp_enc.encode_arrow_array(
+                pa.array(sp_docs, type=pa.string()),
+                sp_tok,
+                cache,
+                eos_id=None,
+                append_eos=False,
+                truncate=False,
+                max_length=256,
+            ).to_pylist()
+        assert sp_got == [sp_tok.encode(d, add_special_tokens=False).ids for d in sp_docs]
+    finally:
+        sp_enc.close()
+
+
+def test_direct_vocab_255_byte_boundary_and_overflow_guards() -> None:
+    """DirectVocabSlot supports 255B tokens, rejects >255B when ignore_merges=True, and keeps ignore_merges=False native."""
+
+    def _make_tok(tok_bytes: bytes, *, ignore_merges: bool) -> Tokenizer:
+        vocab: dict[str, int] = {_B2U[b]: b for b in range(256)}
+        vocab[_bl(tok_bytes)] = 256
+        tok = Tokenizer(models.BPE(vocab=vocab, merges=[], ignore_merges=ignore_merges))
+        tok.pre_tokenizer = pre_tokenizers.Sequence(
+            [
+                pre_tokenizers.Split(Regex(_REGEX_BY_NAME["qwen3"]), behavior="isolated", invert=False),
+                pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=False),
+            ]
+        )
+        tok.decoder = decoders.ByteLevel()
+        return tok
+
+    # Exact 255B boundary with ignore_merges=True builds natively and emits the single 255B token id.
+    tok_255 = _make_tok(b"a" * 255, ignore_merges=True)
+    enc_255 = build_native_bpe_encoder(tok_255, num_threads=2)
+    assert enc_255 is not None
+    try:
+        doc = "a" * 255
+        with enc_255.worker_cache() as cache:
+            got = enc_255.encode_arrow_array(
+                pa.array([doc], type=pa.string()),
+                tok_255,
+                cache,
+                eos_id=None,
+                append_eos=False,
+                truncate=False,
+                max_length=512,
+            ).to_pylist()
+        assert got == [[256]]
+    finally:
+        enc_255.close()
+
+    # >255B token with ignore_merges=True rejects cleanly to Rust so the long token is never dropped.
+    assert build_native_bpe_encoder(_make_tok(b"a" * 260, ignore_merges=True), num_threads=2) is None
+
+    # >255B unused token with ignore_merges=False builds natively and matches Rust without tripping overflow.
+    tok_260_nm = _make_tok(b"a" * 260, ignore_merges=False)
+    enc_260 = build_native_bpe_encoder(tok_260_nm, num_threads=2)
+    assert enc_260 is not None
+    try:
+        docs = ["hello", "a" * 260]
+        with enc_260.worker_cache() as cache:
+            got = enc_260.encode_arrow_array(
+                pa.array(docs, type=pa.string()),
+                tok_260_nm,
+                cache,
+                eos_id=None,
+                append_eos=False,
+                truncate=False,
+                max_length=512,
+            ).to_pylist()
+        assert got == [tok_260_nm.encode(d, add_special_tokens=False).ids for d in docs]
+    finally:
+        enc_260.close()
+
+
+def test_two_token_inline_fast_and_word_cache_paths() -> None:
+    """2-token words in 2..8B (FastWordSlot) and 9..16B (way-0 WordCacheSlot) match Rust across ByteLevel and SP-BPE."""
+    # ByteLevel tokenizer with explicit 1-, 2-, and 3-token words covering 2..8B and 9..16B boundaries.
+    bl_vocab: dict[str, int] = {_B2U[b]: b for b in range(256)}
+    bl_merges: list[tuple[str, str]] = []
+    nid = 256
+
+    def _add_bl_chain(piece: bytes) -> int:
+        nonlocal nid
+        cur = _B2U[piece[0]]
+        for b in piece[1:]:
+            nxt = _B2U[b]
+            pair = (cur, nxt)
+            cur = cur + nxt
+            if cur not in bl_vocab:
+                bl_merges.append(pair)
+                bl_vocab[cur] = nid
+                nid += 1
+        return bl_vocab[cur]
+
+    # 2-token words: " abcd" (5B -> " ab"+"cd"), " hellow" (7B -> " hell"+"ow"),
+    # " eightch" (8B -> " eigh"+"tch"), " ninechar" (9B -> " nine"+"char"), " fifteencharword" (16B).
+    for part in (
+        b" a",
+        b"ab",
+        b" ab",
+        b"cd",
+        b" hell",
+        b"ow",
+        b" eigh",
+        b"tch",
+        b" nine",
+        b"char",
+        b" fifteen",
+        b"charword",
+    ):
+        _add_bl_chain(part)
+    # 3-token word for negative control: " twelveletter" (13B -> 3 pieces).
+    for part in (b" twel", b"vele", b"tter"):
+        _add_bl_chain(part)
+
+    bl_tok = Tokenizer(models.BPE(vocab=bl_vocab, merges=bl_merges, ignore_merges=False))
+    bl_tok.pre_tokenizer = pre_tokenizers.Sequence(
+        [
+            pre_tokenizers.Split(Regex(_REGEX_BY_NAME["qwen3"]), behavior="isolated", invert=False),
+            pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=False),
+        ]
+    )
+    bl_tok.decoder = decoders.ByteLevel()
+
+    # Confirm the test words truly split into 2 tokens (and 3 tokens for the negative controls).
+    for word in (" abcd", " hellow", " eightch", " ninechar", " fifteencharword"):
+        assert len(bl_tok.encode(word, add_special_tokens=False).ids) == 2, word
+    assert len(bl_tok.encode(" twelveletter", add_special_tokens=False).ids) == 3
+
+    bl_enc = build_native_bpe_encoder(bl_tok, num_threads=2)
+    assert bl_enc is not None
+    try:
+        docs = [
+            " abcd hellow eightch ninechar fifteencharword twelveletter"
+            " abcd hellow eightch ninechar fifteencharword twelveletter"
+            " abcd hellow eightch ninechar fifteencharword twelveletter padding",
+            " eightch abcd ninechar fifteencharword eightch abcd",
+            # Tail boundary cases where avail < 8 and avail < 16 at end of document.
+            " abcd",
+            " eightch",
+            " ninechar",
+            " fifteencharword",
+        ]
+        with bl_enc.worker_cache() as cache:
+            got = bl_enc.encode_arrow_array(
+                pa.array(docs, type=pa.string()),
+                bl_tok,
+                cache,
+                eos_id=None,
+                append_eos=False,
+                truncate=False,
+                max_length=2048,
+            ).to_pylist()
+        assert got == [bl_tok.encode(d, add_special_tokens=False).ids for d in docs]
+    finally:
+        bl_enc.close()
+
+    # SentencePiece-BPE (Gemma 4 mode) exercising the exact same 2-token FastWordSlot and 9..16B way-0 paths.
+    sp_vocab: dict[str, int] = {f"<0x{b:02X}>": b for b in range(256)}
+    sp_merges: list[tuple[str, str]] = []
+    snid = 256
+    for ch in "abcdefghijklmnopqrstuvwxyz":
+        sp_vocab[ch] = snid
+        snid += 1
+    sp_vocab["\u2581"] = snid
+    snid += 1
+    seen_sp: set[tuple[str, str]] = set()
+
+    def _add_sp_piece(piece: str) -> None:
+        nonlocal snid
+        cur = piece[0]
+        for ch in piece[1:]:
+            pair = (cur, ch)
+            if pair not in seen_sp:
+                seen_sp.add(pair)
+                sp_merges.append(pair)
+            cur = cur + ch
+            if cur not in sp_vocab:
+                sp_vocab[cur] = snid
+                snid += 1
+
+    for piece in (
+        "\u2581ab",
+        "cd",
+        "\u2581eigh",
+        "tch",
+        "\u2581nine",
+        "char",
+        "\u2581fifteen",
+        "charword",
+        "\u2581twel",
+        "vele",
+        "tter",
+    ):
+        _add_sp_piece(piece)
+    sp_vocab["<unk>"] = snid
+    sp_vocab["<eos>"] = snid + 1
+
+    sp_tok = Tokenizer(
+        models.BPE(
+            vocab=sp_vocab,
+            merges=sp_merges,
+            unk_token="<unk>",
+            fuse_unk=True,
+            byte_fallback=True,
+            ignore_merges=False,
+        )
+    )
+    sp_tok.normalizer = normalizers.Replace(" ", "\u2581")
+    sp_tok.pre_tokenizer = pre_tokenizers.Split(" ", behavior="merged_with_previous", invert=False)
+    sp_tok.post_processor = processors.TemplateProcessing(single="$A", pair="$A $B", special_tokens=[])
+    sp_tok.add_special_tokens([AddedToken("<unk>", special=True), AddedToken("<eos>", special=True)])
+
+    for word in (" abcd", " eightch", " ninechar", " fifteencharword"):
+        assert len(sp_tok.encode(word, add_special_tokens=False).ids) == 2, word
+    assert len(sp_tok.encode(" twelveletter", add_special_tokens=False).ids) == 3
+
+    sp_enc = build_native_bpe_encoder(sp_tok, num_threads=2)
+    assert sp_enc is not None
+    try:
+        sp_docs = [
+            " abcd eightch ninechar fifteencharword twelveletter"
+            " abcd eightch ninechar fifteencharword twelveletter"
+            " abcd eightch ninechar fifteencharword twelveletter padding",
+            " eightch abcd ninechar fifteencharword",
+            " abcd",
+            " eightch",
+            " ninechar",
+            " fifteencharword",
+        ]
+        with sp_enc.worker_cache() as cache:
+            sp_got = sp_enc.encode_arrow_array(
+                pa.array(sp_docs, type=pa.string()),
+                sp_tok,
+                cache,
+                eos_id=None,
+                append_eos=False,
+                truncate=False,
+                max_length=2048,
+            ).to_pylist()
+        assert sp_got == [sp_tok.encode(d, add_special_tokens=False).ids for d in sp_docs]
+    finally:
+        sp_enc.close()
+
+
+def test_inline_c99_nfc_normalizer_matches_rust_with_zero_fallbacks(monkeypatch) -> None:
+    """Inline C99 Unicode 15.0.0 NFC matches Rust bit-for-bit, emits zero fallbacks, and guards added tokens."""
+    rust_tok = _build_real_bpe_backend(_REGEX_BY_NAME["qwen3"], nfc=True)
+    # normalized=True added token ("é" = U+00E9) is matched by Rust AFTER NFC from NFD ("e\u0301").
+    rust_tok.add_tokens([AddedToken("\u00e9", special=False, normalized=True)])
+    added_e_acute_id = rust_tok.token_to_id("\u00e9")
+    assert added_e_acute_id is not None
+    enc = build_native_bpe_encoder(rust_tok, num_threads=2)
+    assert enc is not None
+    try:
+        # 1. Pure NFC-unsafe docs with NO synthesized added token ("é" avoided here): must produce 0 fallbacks!
+        nfc_docs = [
+            "Hello a\u0308 world",  # combining diaeresis
+            "Reorder a\u0323\u0302 vs a\u0302\u0323 end",  # multi-mark canonical ordering
+            "Singleton \u212b and \u03d3 ok",  # Angstrom -> A-ring, Greek ups-acute
+            "Exclusions \u0958 and \ufb1d ok",  # composition exclusions
+            "Hangul \u1100\u1161\u11a8 and \uac00\u11a8 ok",  # Hangul L+V+T and LV+T
+            "Heap path " + ("a\u0308 " * 250) + "done",  # >1024B heap path in bpe_nfc_normalize_utf8
+            "Truncate a\u0308 " + ("hello world " * 40),
+        ]
+        arr = pa.array(nfc_docs, type=pa.string())
+
+        def _forbid_fallbacks(*args, **kwargs):
+            raise AssertionError("Expected 0 fallbacks with inline C99 NFC normalizer")
+
+        # Verify zero fallbacks and exact Rust parity for both untruncated and truncated+EOS modes.
+        with monkeypatch.context() as mp:
+            mp.setattr(bpe_encoder_mod, "_encode_fallbacks", _forbid_fallbacks)
+            for truncate, max_len, eos_id in ((False, 2048, None), (True, 12, 256)):
+                with enc.worker_cache() as cache:
+                    got = enc.encode_arrow_array(
+                        arr,
+                        rust_tok,
+                        cache,
+                        eos_id=eos_id,
+                        append_eos=(eos_id is not None),
+                        truncate=truncate,
+                        max_length=max_len,
+                    ).to_pylist()
+                ref = []
+                for d in nfc_docs:
+                    ids = rust_tok.encode(d, add_special_tokens=False).ids
+                    if truncate:
+                        cap = max_len - 1 if eos_id is not None else max_len
+                        ids = ids[:cap]
+                    if eos_id is not None:
+                        ids = [*ids, eos_id]
+                    ref.append(ids)
+                assert got == ref
+
+        # 2. NFD "e\u0301" synthesizes normalized=True added token "\u00e9" after NFC: post-NFC scan must catch it.
+        synth_docs = ["cafe\u0301 au lait", "plain e\u0301 end"]
+        with enc.worker_cache() as cache:
+            got_synth = enc.encode_arrow_array(
+                pa.array(synth_docs, type=pa.string()),
+                rust_tok,
+                cache,
+                eos_id=None,
+                append_eos=False,
+                truncate=False,
+                max_length=256,
+            ).to_pylist()
+        ref_synth = [rust_tok.encode(d, add_special_tokens=False).ids for d in synth_docs]
+        assert all(added_e_acute_id in row for row in ref_synth), "control: Rust must emit added token after NFC"
+        assert got_synth == ref_synth
+    finally:
+        enc.close()
+
+
+def test_inline_c99_simple_added_tokens_zero_fallbacks_and_prefix_guard(monkeypatch) -> None:
+    """Simple added tokens (including prefix-overlapping and mixed models) emit inline in C99 with zero fallbacks."""
+    # 1. ByteLevel (Qwen3 with NFC + mixed complex tokens [INST] normalized=True and <s> lstrip=True from helper):
+    #    docs containing only simple added tokens (including prefix-overlapping "<|im_end|>" / "<|im_end|>!" and
+    #    1-byte "\x01" / "\x01!") plus NFC-unsafe gaps must emit inline in C99 with ZERO C99 fallbacks.
+    bl_tok = _build_real_bpe_backend(_REGEX_BY_NAME["qwen3"], nfc=True)
+    bl_tok.add_special_tokens(
+        [
+            AddedToken("<|im_end|>!", special=True),
+            AddedToken("\x01", special=True),
+            AddedToken("\x01!", special=True),
+            AddedToken("[/INST]", special=True),
+        ]
+    )
+    bl_enc = build_native_bpe_encoder(bl_tok, num_threads=2)
+    assert bl_enc is not None
+    try:
+        docs = [
+            "<|im_end|> hello world [/INST]",
+            "prefix a\u0308 <|im_end|>! mid \u1100\u1161\u11a8 [/INST] tail <|endoftext|>",
+            "<|endoftext|>",
+            "\x01abc\x01!xyz\x01",
+            "<|im_end|><|im_end|>![/INST]",
+            "hello <|im_end|> " + ("world " * 20),
+        ]
+        arr = pa.array(docs, type=pa.string())
+
+        def _forbid_c99_fallbacks(*args, **kwargs):
+            raise AssertionError("Expected 0 C99 fallbacks for simple added tokens")
+
+        with monkeypatch.context() as mp:
+            mp.setattr(bl_enc, "_resolve_fallbacks", _forbid_c99_fallbacks)
+            for truncate, max_len, eos_id in ((False, 2048, None), (True, 5, 256), (True, 1, 256)):
+                with bl_enc.worker_cache() as cache:
+                    got = bl_enc.encode_arrow_array(
+                        arr,
+                        bl_tok,
+                        cache,
+                        eos_id=eos_id,
+                        append_eos=(eos_id is not None),
+                        truncate=truncate,
+                        max_length=max_len,
+                    ).to_pylist()
+                ref = []
+                for d in docs:
+                    ids = bl_tok.encode(d, add_special_tokens=False).ids
+                    if truncate:
+                        cap = max_len - 1 if eos_id is not None else max_len
+                        ids = ids[:cap]
+                    if eos_id is not None:
+                        ids = [*ids, eos_id]
+                    ref.append(ids)
+                assert got == ref
+
+        # Complex tokens in the same model (lstrip=True "<s>" even past truncation cap, normalized=True "[INST]")
+        # must roll back cleanly and match Rust bit-for-bit.
+        complex_docs = [
+            "<|endoftext|>     <s> tail",
+            "[INST] hello <|im_end|> world",
+            "<|im_end|>   <s>",
+        ]
+        for truncate, max_len in ((False, 2048), (True, 3)):
+            with bl_enc.worker_cache() as cache:
+                got_c = bl_enc.encode_arrow_array(
+                    pa.array(complex_docs, type=pa.string()),
+                    bl_tok,
+                    cache,
+                    eos_id=None,
+                    append_eos=False,
+                    truncate=truncate,
+                    max_length=max_len,
+                ).to_pylist()
+            ref_c = [
+                bl_tok.encode(d, add_special_tokens=False).ids[: (max_len if truncate else None)] for d in complex_docs
+            ]
+            assert got_c == ref_c
+
+        # encode_special_tokens=True must bypass inline added emission and match Rust BPE-split output.
+        bl_tok.encode_special_tokens = True
+        try:
+            with bl_enc.worker_cache() as cache:
+                got_split = bl_enc.encode_arrow_array(
+                    pa.array(["<|im_end|> hello [/INST]"], type=pa.string()),
+                    bl_tok,
+                    cache,
+                    eos_id=None,
+                    append_eos=False,
+                    truncate=False,
+                    max_length=256,
+                ).to_pylist()
+            assert got_split == [bl_tok.encode("<|im_end|> hello [/INST]", add_special_tokens=False).ids]
+        finally:
+            bl_tok.encode_special_tokens = False
+    finally:
+        bl_enc.close()
+
+    # 2. SentencePiece-BPE (Gemma 4): simple added tokens (including prefix-overlapping) emit inline with 0 fallbacks.
+    sp_vocab: dict[str, int] = {f"<0x{b:02X}>": b for b in range(256)}
+    snid = 256
+    for ch in "abcdefghijklmnopqrstuvwxyz!":
+        sp_vocab[ch] = snid
+        snid += 1
+    sp_vocab["\u2581"] = snid
+    snid += 1
+    sp_vocab["<unk>"] = snid
+    sp_vocab["<eos>"] = snid + 1
+    sp_vocab["<eos>!"] = snid + 2
+    sp_vocab["<start_of_turn>"] = snid + 3
+    sp_tok = Tokenizer(
+        models.BPE(
+            vocab=sp_vocab,
+            merges=[],
+            unk_token="<unk>",
+            fuse_unk=True,
+            byte_fallback=True,
+            ignore_merges=False,
+        )
+    )
+    sp_tok.normalizer = normalizers.Replace(" ", "\u2581")
+    sp_tok.pre_tokenizer = pre_tokenizers.Split(" ", behavior="merged_with_previous", invert=False)
+    sp_tok.post_processor = processors.TemplateProcessing(single="$A", pair="$A $B", special_tokens=[])
+    sp_tok.add_special_tokens(
+        [
+            AddedToken("<unk>", special=True),
+            AddedToken("<eos>", special=True),
+            AddedToken("<eos>!", special=True),
+            AddedToken("<start_of_turn>", special=True),
+        ]
+    )
+    sp_enc = build_native_bpe_encoder(sp_tok, num_threads=2)
+    assert sp_enc is not None
+    try:
+        sp_docs = ["<start_of_turn>hello world<eos>!", "a <eos> b <eos>! c"]
+        with monkeypatch.context() as mp:
+            mp.setattr(sp_enc, "_resolve_fallbacks", _forbid_c99_fallbacks)
+            with sp_enc.worker_cache() as cache:
+                sp_got = sp_enc.encode_arrow_array(
+                    pa.array(sp_docs, type=pa.string()),
+                    sp_tok,
+                    cache,
+                    eos_id=None,
+                    append_eos=False,
+                    truncate=False,
+                    max_length=256,
+                ).to_pylist()
+        assert sp_got == [sp_tok.encode(d, add_special_tokens=False).ids for d in sp_docs]
+    finally:
+        sp_enc.close()
+
+    # 3. Prefix overlap between simple ("<tag>") and complex ("<tag>!", lstrip=True) must match LeftmostLongest.
+    ov_tok = _build_real_bpe_backend(_REGEX_BY_NAME["tekken"], nfc=False)
+    ov_tok.add_special_tokens([AddedToken("<tag>", special=True), AddedToken("<tag>!", special=True, lstrip=True)])
+    ov_enc = build_native_bpe_encoder(ov_tok, num_threads=2)
+    assert ov_enc is not None
+    try:
+        fb_calls = [0]
+        orig_resolve = ov_enc._resolve_fallbacks
+
+        def _count_resolve(*args, **kwargs):
+            fb_calls[0] += 1
+            return orig_resolve(*args, **kwargs)
+
+        ov_docs = ["hello <tag>! world <tag> end", "   <tag>!   <tag>x"]
+        with monkeypatch.context() as mp:
+            mp.setattr(ov_enc, "_resolve_fallbacks", _count_resolve)
+            with ov_enc.worker_cache() as cache:
+                ov_got = ov_enc.encode_arrow_array(
+                    pa.array(ov_docs, type=pa.string()),
+                    ov_tok,
+                    cache,
+                    eos_id=None,
+                    append_eos=False,
+                    truncate=False,
+                    max_length=256,
+                ).to_pylist()
+        assert fb_calls[0] > 0, "control: complex longest-match token must fall back cleanly"
+        assert ov_got == [ov_tok.encode(d, add_special_tokens=False).ids for d in ov_docs]
+    finally:
+        ov_enc.close()
+
+
+def test_locate_fast_vocab_merges_falls_back_on_intervening_model_fields() -> None:
+    """An intervening object field between ``vocab`` and ``merges`` must not be swallowed by the O(1) tail locator."""
+    tok = _build_real_bpe_backend(_REGEX_BY_NAME["qwen3"], nfc=False)
+    raw = json.loads(tok.to_str())
+    model = raw["model"]
+    vocab = model.pop("vocab")
+    merges = model.pop("merges")
+
+    # 1. Intervening dropout + object before merges must be seen by _detect_spec (rejected), never erased.
+    dropped_model = {**model, "vocab": vocab, "dropout": 0.1, "extra": {}, "merges": merges}
+    dropped_json = json.dumps({**raw, "model": dropped_model}).encode("utf-8")
+    assert build_native_bpe_encoder_from_json(dropped_json, num_threads=2) is None
+
+    # 2. Benign intervening object before merges must fail the fast vocab parse and succeed via full-scan fallback.
+    benign_model = {**model, "vocab": vocab, "extra": {}, "merges": merges}
+    benign_json = json.dumps({**raw, "model": benign_model}).encode("utf-8")
+    built = build_native_bpe_encoder_from_json(benign_json, num_threads=2)
+    assert built is not None
+    enc, _meta = built
+    try:
+        docs = ["hello world 123", "fallback check"]
+        with enc.worker_cache() as cache:
+            got = enc.encode_arrow_array(
+                pa.array(docs, type=pa.string()),
+                tok,
+                cache,
+                eos_id=None,
+                append_eos=False,
+                truncate=False,
+                max_length=128,
+            ).to_pylist()
+        assert got == [tok.encode(d, add_special_tokens=False).ids for d in docs]
+    finally:
+        enc.close()
+
+
+def test_added_1b_2b_3b_buckets_preserve_leftmost_longest_parity(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Split 1B/2B/3B+ added-token buckets must match Rust LeftmostLongest across overlaps and string ends."""
+    tok = _build_real_bpe_backend(_REGEX_BY_NAME["o200k"], nfc=False)
+    tok.add_special_tokens(
+        [
+            AddedToken("<", special=True),
+            AddedToken("<|", special=True),
+            AddedToken("<|end|>", special=True),
+            AddedToken("<|endoftext|>", special=True),
+            *(AddedToken(f"<|reserved_{i}|>", special=True) for i in range(512)),
+        ]
+    )
+    enc = build_native_bpe_encoder(tok, num_threads=2)
+    assert enc is not None
+    try:
+
+        def _forbid_fallbacks(*_args, **_kwargs):
+            raise AssertionError("Simple 1B/2B/3B+ added tokens should emit inline in C99 without fallback")
+
+        docs = [
+            "a <|endoftext|> b <|end|> c",
+            "prefix <|foo bar <x baz <|",
+            "<|reserved_511|> <|reserved_0|> <|not_a_token|>",
+            "<",
+            "<|",
+        ]
+        with monkeypatch.context() as mp:
+            mp.setattr(enc, "_resolve_fallbacks", _forbid_fallbacks)
+            with enc.worker_cache() as cache:
+                got = enc.encode_arrow_array(
+                    pa.array(docs, type=pa.string()),
+                    tok,
+                    cache,
+                    eos_id=None,
+                    append_eos=False,
+                    truncate=False,
+                    max_length=128,
+                ).to_pylist()
+        assert got == [tok.encode(d, add_special_tokens=False).ids for d in docs]
     finally:
         enc.close()
 

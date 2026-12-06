@@ -220,6 +220,8 @@ for return_pred in (False, True):
         predicted_tokens_stride=1,
         n_cols=48,
         valid_rows=8,
+        n_rows=8,
+        n_ctas=8,
         ignore_index=-100,
         softcap=0.0,
         logit_scale=1.0,
@@ -337,7 +339,6 @@ def test_flce_budget_h200_xl_and_stepdown(monkeypatch):
         cross_entropy._FLCE_XXL_VRAM_LOGITS_BUDGET_BYTES
     )
 
-
 def test_async_active_rows_resolve_and_scatter_ce_kernels():
     """``_AsyncActiveRows.resolve`` recycles its pinned count buffer; ``_scatter_valid_indices_kernel`` and the peeled
     reverse-Pass-2 ``_softcap_scale_ce_kernel`` match PyTorch references on even, uneven, and sub-block vocab sizes."""
@@ -392,7 +393,6 @@ for scale_val in (1.0, 0.25, float("nan")):
         assert torch.isnan(got).all()
     else:
         assert torch.allclose(got, ref, atol=1e-6, rtol=1e-6)
-
 # 2. Peeled Pass-1 + reverse Pass-2 _softcap_scale_ce_kernel on even (48), uneven (50), and sub-block (10) vocabs.
 torch.manual_seed(42)
 for n_cols, even_cols in ((48, True), (50, False), (10, False)):
@@ -421,6 +421,8 @@ for n_cols, even_cols in ((48, True), (50, False), (10, False)):
             predicted_tokens_stride=1,
             n_cols=n_cols,
             valid_rows=5,
+            n_rows=5,
+            n_ctas=5,
             ignore_index=-100,
             softcap=0.0,
             logit_scale=logit_scale,
@@ -450,6 +452,88 @@ print("ROUND2A_FLCE_KERNELS_PASS")
     proc = subprocess.run([sys.executable, "-c", script], env=env, capture_output=True, text=True, check=False)
     assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
     assert "ROUND2A_FLCE_KERNELS_PASS" in proc.stdout
+
+
+def test_softcap_scale_ce_persistent_grid_matches_reference():
+    """Persistent grid (``n_ctas < n_rows``) processes all rows past ignored and pad rows with exact loss and grad."""
+    script = r"""
+import torch
+import torch.nn.functional as F
+import triton
+import triton.language as tl
+from halo.model_loading.liger import cross_entropy as ce_mod
+from halo.model_loading.liger.cross_entropy import _softcap_scale_ce_kernel
+
+# Triton's CPU interpreter has no stub for libdevice.tanh; supply an equivalent Triton-JIT tanh for CPU testing.
+@triton.jit
+def _interp_tanh(x):
+    e2x = tl.exp(2.0 * x)
+    return tl.where(x >= 0.0, (1.0 - tl.exp(-2.0 * x)) / (1.0 + tl.exp(-2.0 * x)), (e2x - 1.0) / (e2x + 1.0))
+
+ce_mod._libdevice_tanh = _interp_tanh
+
+torch.manual_seed(7)
+n_cols = 50
+n_rows = 7
+valid_rows = 6
+logits = torch.randn(n_rows, n_cols, dtype=torch.float32)
+y = torch.tensor([-100, 3, 49, -100, 0, 17], dtype=torch.int64)
+softcap = 30.0
+logit_scale = 0.5
+
+ref_x = logits[:valid_rows].clone().detach().requires_grad_(True)
+eff = softcap * torch.tanh(ref_x * (logit_scale / softcap))
+ref_loss = F.cross_entropy(eff, y, ignore_index=-100, reduction="none")
+ref_loss.sum().backward()
+
+x = logits.clone()
+loss_1d = torch.empty(valid_rows, dtype=torch.float32)
+acc_1d = torch.empty(valid_rows, dtype=torch.float32)
+pred_1d = torch.empty(valid_rows, dtype=torch.int64)
+_softcap_scale_ce_kernel[(2,)](
+    X_ptr=x,
+    X_stride=n_cols,
+    Y_ptr=y,
+    Y_stride=1,
+    loss_ptr=loss_1d,
+    loss_stride=1,
+    token_accuracy_ptr=acc_1d,
+    token_accuracy_stride=1,
+    predicted_tokens_ptr=pred_1d,
+    predicted_tokens_stride=1,
+    n_cols=n_cols,
+    valid_rows=valid_rows,
+    n_rows=n_rows,
+    n_ctas=2,
+    ignore_index=-100,
+    softcap=softcap,
+    logit_scale=logit_scale,
+    inv_softcap=logit_scale / softcap,
+    HAS_SOFTCAP=True,
+    HAS_LOGIT_SCALE=True,
+    NO_IGNORE=False,
+    HAS_PAD_ROWS=True,
+    EVEN_COLS=False,
+    RETURN_TOKEN_ACCURACY=True,
+    RETURN_PREDICTED_TOKENS=False,
+    HAS_GRADIENTS=True,
+    BLOCK_SIZE=16,
+    USE_FAST_TANH=False,
+    PERSIST_GRID=True,
+)
+assert torch.allclose(loss_1d, ref_loss.detach(), atol=1e-5, rtol=1e-5), (loss_1d, ref_loss)
+assert torch.allclose(x[:valid_rows] * logit_scale, ref_x.grad, atol=1e-5, rtol=1e-5), (
+    (x[:valid_rows] * logit_scale - ref_x.grad).abs().max()
+)
+assert torch.equal(x[valid_rows:], torch.zeros_like(x[valid_rows:])), "pad row must be zeroed"
+expected_acc = ((eff.detach().argmax(dim=-1) == y) & (y != -100)).to(torch.float32)
+assert torch.equal(acc_1d, expected_acc), (acc_1d, expected_acc)
+print("PERSIST_SOFTCAP_CE_PASS")
+"""
+    env = {**os.environ, "TRITON_INTERPRET": "1"}
+    proc = subprocess.run([sys.executable, "-c", script], env=env, capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    assert "PERSIST_SOFTCAP_CE_PASS" in proc.stdout
 
 
 if __name__ == "__main__":
