@@ -406,7 +406,8 @@ def test_step_launches_full_chunks_from_each_steps_tensors(monkeypatch, capabili
     )
     monkeypatch.setattr(torch.Tensor, "pin_memory", lambda self: self)
     # Two full launches of the aligned key go out mid-step and leave it empty; the odd-sized key ends partial.
-    sizes = [32] * 250 + [33] * 5 + [0] + [32] * 262 + [33] * 5
+    first_half = _MAX_TENSORS_PER_LAUNCH - 6
+    sizes = [32] * first_half + [33] * 5 + [0] + [32] * (2 * _MAX_TENSORS_PER_LAUNCH - first_half) + [33] * 5
     params = [_CudaParameter(torch.zeros(n, dtype=torch.bfloat16)) for n in sizes]
     optimizer = AdamWBF16([(f"w{i}", p) for i, p in enumerate(params)], lr=1e-2)
 

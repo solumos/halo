@@ -5,12 +5,12 @@ from __future__ import annotations
 
 import functools
 import inspect
+import os
 import threading
 from collections.abc import Callable
 from typing import NamedTuple
 
 import torch
-import torch.distributed as dist
 import torch.nn as nn
 import torch.nn.functional as F
 import triton
@@ -999,6 +999,16 @@ def _can_use_sync_free_flce(
     )
 
 
+def _expected_loss_grad_output(has_loss_divisor: bool) -> float:
+    if not has_loss_divisor:
+        return 1.0
+    try:
+        ws = int(os.environ.get("WORLD_SIZE", "1"))
+    except ValueError:
+        ws = 1
+    return float(ws) if ws > 1 else 1.0
+
+
 class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
     """Chunked linear + Liger cross-entropy with zero CUDA→host syncs (no ``target_mask.sum().item()`` in forward and
     no ``torch.equal(grad_output, 1.0)`` in backward), Blackwell ``num_warps=8`` for bf16/fp16 CE, and HBM-bounded
@@ -1203,11 +1213,7 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
         else:
             denom = valid_count if reduction == "mean" else None
 
-        grad_out_guess = (
-            float(dist.get_world_size())
-            if (loss_divisor is not None and dist.is_available() and dist.is_initialized())
-            else 1.0
-        )
+        grad_out_guess = _expected_loss_grad_output(loss_divisor is not None)
         has_dlogits_scale = (
             needs_any_grad
             and h_mm.dtype in (torch.bfloat16, torch.float32)
