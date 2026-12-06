@@ -657,9 +657,9 @@ def _launch_rotary_qk(
         backward,
         num_warps,
     )
-    ptr_align = ((q.data_ptr() | k.data_ptr() | cos.data_ptr() | sin.data_ptr() | oq.data_ptr() | ok.data_ptr()) & 15) | (
-        max(q_strides_bsh[0], oq_strides_bsh[0], k_strides_bsh[0], ok_strides_bsh[0], cs_sb) >> 31
-    )
+    ptr_align = (
+        (q.data_ptr() | k.data_ptr() | cos.data_ptr() | sin.data_ptr() | oq.data_ptr() | ok.data_ptr()) & 15
+    ) | (max(q_strides_bsh[0], oq_strides_bsh[0], k_strides_bsh[0], ok_strides_bsh[0], cs_sb) >> 31)
     runtime_args = (
         q,
         k,
@@ -760,9 +760,9 @@ def _launch_rotary_qk_gh(
         run_k,
         num_warps,
     )
-    ptr_align = ((q.data_ptr() | k.data_ptr() | cos.data_ptr() | sin.data_ptr() | oq.data_ptr() | ok.data_ptr()) & 15) | (
-        max(q_strides_bskg[0], oq_strides_bskg[0], k_strides_bsh[0], ok_strides_bsh[0], cs_sb) >> 31
-    )
+    ptr_align = (
+        (q.data_ptr() | k.data_ptr() | cos.data_ptr() | sin.data_ptr() | oq.data_ptr() | ok.data_ptr()) & 15
+    ) | (max(q_strides_bskg[0], oq_strides_bskg[0], k_strides_bsh[0], ok_strides_bsh[0], cs_sb) >> 31)
     runtime_args = (
         q,
         k,
