@@ -862,9 +862,11 @@ def test_recurrent_attention_mask_memo_avoids_repeat_upstream_calls_and_tracks_v
     calls = 0
     stock_fn = _STOCK_ATTRIBUTES[(nemotron_modeling, "create_recurrent_attention_mask")]
 
-    def spy(config, inputs_embeds, attention_mask, cache=None, **kwargs):
+    def spy(config, inputs_embeds, attention_mask, cache=None, past_key_values=None, **kwargs):
         nonlocal calls
         calls += 1
+        if cache is None and past_key_values is not None:
+            return stock_fn(config, inputs_embeds, attention_mask, past_key_values=past_key_values, **kwargs)
         return stock_fn(config, inputs_embeds, attention_mask, cache=cache, **kwargs)
 
     monkeypatch.setattr(nemotron_modeling, "create_recurrent_attention_mask", spy)
