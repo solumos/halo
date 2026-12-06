@@ -59,6 +59,8 @@ _FLCE_LARGE_VRAM_THRESHOLD_BYTES = 135 * 1024**3
 _FLCE_XL_VRAM_LOGITS_BUDGET_BYTES = 2048 * 1024 * 1024
 _FLCE_XL_VRAM_MIN_FREE_BYTES = 6 * 1024 * 1024 * 1024
 _FLCE_XL_VRAM_THRESHOLD_BYTES = 220 * 1024**3
+_FLCE_XXL_VRAM_LOGITS_BUDGET_BYTES = 4096 * 1024 * 1024
+_FLCE_XXL_VRAM_MIN_FREE_BYTES = 20 * 1024 * 1024 * 1024
 _FLCE_COMPACT_MIN_ROWS = 256
 _FLCE_COMPACT_MAX_ACTIVE_RATIO = 0.90
 _FLCE_WORK_ROWS_ALIGN = 16
@@ -115,7 +117,9 @@ def _device_sm_count(device_index: int) -> int:
 
 def _flce_logits_budget_bytes(device_index: int, *, weight_requires_grad: bool = True) -> int:
     total_mem = _device_total_memory(device_index)
-    if not weight_requires_grad or total_mem >= _FLCE_XL_VRAM_THRESHOLD_BYTES:
+    if total_mem >= _FLCE_XL_VRAM_THRESHOLD_BYTES:
+        top_budget, top_min_free = _FLCE_XXL_VRAM_LOGITS_BUDGET_BYTES, _FLCE_XXL_VRAM_MIN_FREE_BYTES
+    elif not weight_requires_grad:
         top_budget, top_min_free = _FLCE_XL_VRAM_LOGITS_BUDGET_BYTES, _FLCE_XL_VRAM_MIN_FREE_BYTES
     elif total_mem >= _FLCE_LARGE_VRAM_THRESHOLD_BYTES:
         top_budget, top_min_free = _FLCE_LARGE_VRAM_LOGITS_BUDGET_BYTES, _FLCE_LARGE_VRAM_MIN_FREE_BYTES
@@ -141,6 +145,10 @@ def _flce_logits_budget_bytes(device_index: int, *, weight_requires_grad: bool =
         return _FLCE_LOW_VRAM_BUDGET_BYTES
     if avail_mem >= top_min_free:
         return top_budget
+    if (not weight_requires_grad or total_mem >= _FLCE_XL_VRAM_THRESHOLD_BYTES) and (
+        avail_mem >= _FLCE_XL_VRAM_MIN_FREE_BYTES
+    ):
+        return _FLCE_XL_VRAM_LOGITS_BUDGET_BYTES
     if (not weight_requires_grad or total_mem >= _FLCE_LARGE_VRAM_THRESHOLD_BYTES) and (
         avail_mem >= _FLCE_LARGE_VRAM_MIN_FREE_BYTES
     ):
@@ -905,10 +913,17 @@ def _softcap_scale_ce_kernel(
         d_scale = tl.load(dlogits_scale_ptr).to(tl.float32) if HAS_DLOGITS_SCALE else 1.0
         # Zero-FLOP Pass-2 scaling for plain/logit-scaled CE: shift lse2 by -log2(d_scale) once per row so
         # exp2(x*log2e - lse2) produces p*d_scale with 0 extra inner-loop FMULs, and subtract d_scale at cols == y.
+        # Guard non-positive or infinite d_scale so log2 never introduces spurious NaNs.
         if HAS_DLOGITS_SCALE and not HAS_SOFTCAP:
-            lse2 = lse * _LOG2E - tl.log2(d_scale)
-            target_sub = d_scale
+            use_log2_shift = (d_scale > 0.0) & (d_scale < float("inf"))
+            lse2 = tl.where(
+                use_log2_shift,
+                lse * _LOG2E - tl.log2(tl.where(use_log2_shift, d_scale, 1.0)),
+                lse * _LOG2E,
+            )
+            target_sub = tl.where(use_log2_shift, d_scale, 1.0)
         else:
+            use_log2_shift = False
             lse2 = lse * _LOG2E
             target_sub = 1.0
         n_tiles = (n_cols + BLOCK_SIZE - 1) // BLOCK_SIZE
@@ -935,8 +950,11 @@ def _softcap_scale_ce_kernel(
                     dx = tl.where(cols == y, dx - (1.0 - t * t), dx)
                 else:
                     dx = tl.where(cols == y, dx - target_sub, dx)
-            if HAS_DLOGITS_SCALE and HAS_SOFTCAP:
-                dx = dx * d_scale
+            if HAS_DLOGITS_SCALE:
+                if HAS_SOFTCAP:
+                    dx = dx * d_scale
+                elif not use_log2_shift:
+                    dx = dx * d_scale
             if EVEN_COLS:
                 tl.store(row_ptr + cols, dx.to(x_dtype), eviction_policy="evict_first")
             else:

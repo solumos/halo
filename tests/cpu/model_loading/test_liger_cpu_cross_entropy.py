@@ -384,10 +384,19 @@ def test_flce_logits_budget_includes_caching_allocator_pool_and_chunk_respects_c
         return (512 * 1024**2, 268 * 1024**3)
 
     monkeypatch.setattr(torch.cuda, "mem_get_info", fail_if_called)
-    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda _dev=0: 250 * 1024**3)
-    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda _dev=0: 230 * 1024**3)
-    assert cross_entropy._flce_logits_budget_bytes(0) == cross_entropy._FLCE_XL_VRAM_LOGITS_BUDGET_BYTES
+    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda _dev=0: 255 * 1024**3)
+    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda _dev=0: 225 * 1024**3)
+    assert cross_entropy._flce_logits_budget_bytes(0) == cross_entropy._FLCE_XXL_VRAM_LOGITS_BUDGET_BYTES
     assert mem_calls == 0, "lock-free cached_free fast path should avoid cuMemGetInfo ioctl when headroom suffices"
+
+    # Step down cleanly on B300 when headroom is between 6 GiB and 20 GiB -> 2 GiB tier, then 3..6 GiB -> 1 GiB.
+    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda _dev=0: 245 * 1024**3)
+    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda _dev=0: 235 * 1024**3)
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _dev=0: (2 * 1024**3, 268 * 1024**3))
+    assert cross_entropy._flce_logits_budget_bytes(0) == cross_entropy._FLCE_XL_VRAM_LOGITS_BUDGET_BYTES
+    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda _dev=0: 242 * 1024**3)
+    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda _dev=0: 240 * 1024**3)
+    assert cross_entropy._flce_logits_budget_bytes(0) == cross_entropy._FLCE_LARGE_VRAM_LOGITS_BUDGET_BYTES
 
     # When both raw free and cached free are tight, chunk_size must strictly respect the 256/128 MiB caps.
     assert cross_entropy._flce_chunk_size(49152, 4096, 131072, 2, budget_bytes=256 * 1024**2) == 1024

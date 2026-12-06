@@ -7,6 +7,7 @@ import functools
 import inspect
 import logging
 import os
+import threading
 
 import torch
 from transformers import PreTrainedModel, masking_utils
@@ -55,6 +56,7 @@ CUDNN_SDPA_HOPPER_ISSUE = "pytorch/pytorch#196678"
 CUDNN_SDPA_HOPPER_FIXED_VERSION = 92600
 _ASYNC_MASK_POOL_CAP = 8
 
+_async_mask_pool_lock = threading.Lock()
 _async_mask_pinned_pool: dict[int, list[torch.Tensor]] = {}
 
 
@@ -192,9 +194,10 @@ def _consume_async_flash_mask(attention_mask: torch.Tensor, version: int, kv_len
     setattr(attention_mask, _ASYNC_FLASH_MASK_ATTR, None)
     done_event.synchronize()
     is_all_ones = bool(host_flag.item())
-    pool = _async_mask_pinned_pool.setdefault(dev_idx, [])
-    if len(pool) < _ASYNC_MASK_POOL_CAP:
-        pool.append(host_flag)
+    with _async_mask_pool_lock:
+        pool = _async_mask_pinned_pool.setdefault(dev_idx, [])
+        if len(pool) < _ASYNC_MASK_POOL_CAP:
+            pool.append(host_flag)
     return is_all_ones
 
 
@@ -315,8 +318,9 @@ def start_async_flash_mask_check(attention_mask: torch.Tensor | None, side_strea
     if memo is not None and memo[0] == version and seq_len in memo[1]:
         return
     dev_idx = attention_mask.device.index or 0
-    pool = _async_mask_pinned_pool.setdefault(dev_idx, [])
-    host_flag = pool.pop() if pool else torch.empty((), dtype=torch.bool, pin_memory=True)
+    with _async_mask_pool_lock:
+        pool = _async_mask_pinned_pool.setdefault(dev_idx, [])
+        host_flag = pool.pop() if pool else torch.empty((), dtype=torch.bool, pin_memory=True)
     done_event = torch.cuda.Event()
     with torch.cuda.stream(side_stream):
         attention_mask.record_stream(side_stream)
