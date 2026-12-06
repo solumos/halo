@@ -14,6 +14,7 @@ import torch.nn as nn
 from halo.distributed.expert_parallel.config import EPConfig
 from halo.distributed.expert_parallel.moe_layer.grad_sync import build_dp_average_grad_hook
 from halo.distributed.parallelism_config import ParallelismConfig
+from halo.optimizers.adamw_bf16 import AdamWBF16
 from halo.trainers.distributed_trainer import DistributedTrainerMixin
 from halo.trainers.parallelism.grad_clipping import _same_process_group_ranks
 from tests.common.parallelism import built_ep_config, make_parallelism_config, stubbed_process_groups
@@ -630,6 +631,123 @@ def test_same_process_group_ranks_handles_default_subgroups_and_mocks():
         assert _same_process_group_ranks(pg_world, pg_world_dup)
         assert not _same_process_group_ranks(pg_world, pg_half)
         assert not _same_process_group_ranks(pg_world, object())
+
+
+def test_power_of_two_expert_divisor_defers_to_adamw_bf16_and_matches_eager_bit_for_bit():
+    """Power-of-2 expert divisor defers scaling into ``AdamWBF16`` (bit-identical update & norm), while non-power-of-2
+    and non-``AdamWBF16`` optimizers fall back to eager in-place scaling."""
+    torch.manual_seed(11)
+    init = torch.randn(4, 4, dtype=torch.bfloat16)
+    grad_in = torch.randn(4, 4, dtype=torch.bfloat16) * 4.0
+
+    # 1. Deferred path (stage_world_size=4, AdamWBF16)
+    p_def = nn.Parameter(init.clone())
+    p_def.grad = grad_in.clone()
+    opt_def = AdamWBF16([p_def], lr=1e-2)
+    m_def = nn.Module()
+    m_def.expert = p_def
+    host_def = SimpleNamespace(
+        optimizer=opt_def,
+        _ep_config=SimpleNamespace(
+            sweep_reduces_across_replicas=False,
+            runs_post_backward_sweep=True,
+            expert_replica_group=None,
+            stage_world_size=4,
+            expert_tp_size=1,
+            fp32_grad_reduce=False,
+            dispatch_ep_group=None,
+        ),
+        _pp_stage_group=None,
+        _pp_chain_group=None,
+        _device_mesh=None,
+        _fsdp_wrapped=False,
+        state=SimpleNamespace(global_step=0),
+        _get_sharded_expert_param_ids=lambda: {id(p_def)},
+        _get_ep_param_ids=lambda: {id(p_def)},
+        _tp_sharded_plain_param_ids=lambda: set(),
+        _top_level_model=lambda: m_def,
+    )
+    host_def._classify_deferred_params = MethodType(DistributedTrainerMixin._classify_deferred_params, host_def)
+    host_def._bucket_grad_shards = MethodType(DistributedTrainerMixin._bucket_grad_shards, host_def)
+
+    DistributedTrainerMixin._run_deferred_grad_sweep(host_def)
+    # Grad stays unscaled in memory; divisor is queued on AdamWBF16 and applied inside norm & step.
+    assert torch.equal(p_def.grad, grad_in)
+    assert host_def._deferred_expert_grad_divisor == 4
+    norm_def = DistributedTrainerMixin._compute_global_grad_norm(host_def, [p_def])
+    opt_def.step()
+
+    # 2. Eager reference (same divisor applied eagerly before norm & step)
+    p_ref = nn.Parameter(init.clone())
+    p_ref.grad = grad_in.clone() / 4.0
+    opt_ref = AdamWBF16([p_ref], lr=1e-2)
+    norm_ref = p_ref.grad.float().norm()
+    opt_ref.step()
+
+    assert torch.equal(norm_def, norm_ref)
+    assert torch.equal(p_def.data, p_ref.data)
+
+    # 3. Non-power-of-2 divisor (stage_world_size=3) must scale eagerly even with AdamWBF16.
+    p_odd = nn.Parameter(init.clone())
+    p_odd.grad = grad_in.clone()
+    host_def.optimizer = AdamWBF16([p_odd], lr=1e-2)
+    host_def._ep_config.stage_world_size = 3
+    host_def.state = SimpleNamespace(global_step=1)
+    host_def._get_sharded_expert_param_ids = lambda: {id(p_odd)}
+    host_def._get_ep_param_ids = lambda: {id(p_odd)}
+    m_odd = nn.Module()
+    m_odd.expert = p_odd
+    host_def._top_level_model = lambda: m_odd
+    DistributedTrainerMixin._run_deferred_grad_sweep(host_def)
+    assert host_def._deferred_expert_grad_divisor == 1
+    assert torch.equal(p_odd.grad, (grad_in.float() / 3.0).to(torch.bfloat16))
+
+
+def test_router_sync_overlaps_and_drains_before_other_bucket_and_on_error():
+    """With ``_defer_router_sync_wait=True``, the router bucket all-reduce finishes before ``buckets['other']`` norm
+    is computed, and ``try/finally`` drains any pending handle if an error occurs."""
+    events: list[str] = []
+    router = nn.Parameter(torch.zeros(4, dtype=torch.float32))
+    expert = nn.Parameter(torch.zeros(4, dtype=torch.float32))
+    router.grad = torch.full((4,), 2.0)
+    expert.grad = torch.full((4,), 3.0)
+    model = nn.Module()
+    model.router = router
+    model.expert = expert
+
+    def _finish():
+        events.append("router_wait")
+        router.grad.mul_(0.5)
+
+    host = SimpleNamespace(
+        _ep_config=SimpleNamespace(expert_tp_size=1, expert_tp_group=None, dispatch_ep_group=None),
+        _pp_stage_group=None,
+        _pp_chain_group=None,
+        _device_mesh=None,
+        _fsdp_wrapped=False,
+        _pending_router_sync=_finish,
+        _top_level_model=lambda: model,
+        _get_sharded_expert_param_ids=lambda: {id(expert)},
+        _tp_sharded_plain_param_ids=lambda: set(),
+    )
+    host._bucket_grad_shards = MethodType(DistributedTrainerMixin._bucket_grad_shards, host)
+
+    norm = DistributedTrainerMixin._compute_global_grad_norm(host, [router, expert])
+    assert events == ["router_wait"]
+    assert host._pending_router_sync is None
+    # router.grad became [1,1,1,1] (sq=4), expert.grad=[3,3,3,3] (sq=36) -> sqrt(40).
+    assert float(norm) == pytest.approx(40.0**0.5)
+
+    # Error path still drains _pending_router_sync.
+    drained: list[str] = []
+    host._pending_router_sync = lambda: drained.append("drained")
+    with (
+        patch("halo.trainers.parallelism.grad_clipping.local_grad_norm_sq", side_effect=RuntimeError("boom")),
+        pytest.raises(RuntimeError, match="boom"),
+    ):
+        DistributedTrainerMixin._compute_global_grad_norm(host, [router, expert])
+    assert drained == ["drained"]
+    assert host._pending_router_sync is None
 
 
 if __name__ == "__main__":

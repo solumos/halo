@@ -594,12 +594,52 @@ def test_new_triton_kernels_compile_offline(target):
 
 
 def test_glu_launch_tile_selection_and_even_width_flag():
-    """Non-interleaved uses 1024x4 across wide widths; interleaved caps wide tiles at 512x8 to stay spill-free."""
+    """Width-aware tile selection prefers exact divisors in {1024, 512, 256} (interleaved capped at 512 above 1024)
+    and minimizes padded lanes otherwise."""
     assert fused_glu._glu_launch(17, 2048)[1] == {"BLOCK_M": 1024, "ROWS": 4, "EVEN_W": True}
     assert fused_glu._glu_launch(17, 2880)[1] == {"BLOCK_M": 1024, "ROWS": 4, "EVEN_W": False}
     assert fused_glu._glu_launch(17, 2880, interleaved=True)[1] == {"BLOCK_M": 512, "ROWS": 8, "EVEN_W": False}
     assert fused_glu._glu_launch(17, 2048, interleaved=True)[1] == {"BLOCK_M": 512, "ROWS": 8, "EVEN_W": True}
     assert fused_glu._glu_launch(17, 1024, interleaved=True)[1] == {"BLOCK_M": 1024, "ROWS": 4, "EVEN_W": True}
+    # Non-1024-multiple model widths select exact divisors with EVEN_W=True to eliminate wasted masked lanes.
+    assert fused_glu._glu_launch(17, 768)[1] == {"BLOCK_M": 256, "ROWS": 8, "EVEN_W": True}
+    assert fused_glu._glu_launch(17, 1536)[1] == {"BLOCK_M": 512, "ROWS": 8, "EVEN_W": True}
+    assert fused_glu._glu_launch(17, 2560)[1] == {"BLOCK_M": 512, "ROWS": 8, "EVEN_W": True}
+    assert fused_glu._glu_launch(17, 3072)[1] == {"BLOCK_M": 1024, "ROWS": 4, "EVEN_W": True}
+
+
+def test_gather_reduce_sorted_sentinel_early_exit_under_interpreter():
+    """``_gather_reduce_kernel`` exits its ``TOP_K`` loop on the first ``-1`` sentinel in ``inv_map`` and handles
+    tokens with 0, 1, or partial valid expert slots identically to reference."""
+    marker = "EARLY_EXIT_MISMATCHES:"
+    probe = f"""
+import os
+os.environ["TRITON_INTERPRET"] = "1"
+import torch
+from halo.kernels import moe_permute
+
+torch.manual_seed(9)
+n_recv, top_k, hidden = 4, 8, 64
+# Row 0: 1 slot, Row 1: 0 slots (all -1), Row 2: 3 slots, Row 3: 2 slots; all packed left as build_inv_map emits.
+sorted_tok = torch.tensor([0, 2, 2, 2, 3, 3], dtype=torch.long)
+inv_map = moe_permute.build_inv_map(sorted_tok, n_recv, top_k)
+src = torch.randn((sorted_tok.numel(), hidden), dtype=torch.float32)
+wt = torch.randn((sorted_tok.numel(),), dtype=torch.float32)
+out = torch.empty((n_recv, hidden), dtype=torch.float32)
+moe_permute._gather_reduce_kernel[(n_recv, 1)](
+    src, wt, inv_map, src, sorted_tok, out, sorted_tok.numel(), hidden, hidden,
+    TOP_K=top_k, HAS_WEIGHT=True, HAS_BIAS=False, BLOCK_H=64, EVEN_H=True,
+)
+ref = torch.zeros((n_recv, hidden), dtype=torch.float32)
+ref.index_add_(0, sorted_tok, src * wt.unsqueeze(-1))
+errs = []
+if not torch.allclose(out, ref, atol=1e-5, rtol=1e-5):
+    errs.append(f"max_diff={{(out - ref).abs().max().item():.2e}}")
+if not torch.equal(out[1], torch.zeros(hidden)):
+    errs.append("zero_slot_row_nonzero")
+print({marker!r} + "|".join(errs))
+"""
+    assert probe_findings(probe, marker) == []
 
 
 def test_even_w_and_even_h_with_padded_wire_under_interpreter():
