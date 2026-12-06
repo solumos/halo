@@ -513,20 +513,33 @@ def test_the_pool_reads_a_rating_only_the_adapter_derives(monkeypatch, tmp_path)
 
 
 def test_batched_normalize_matches_rowwise_partial_updates():
-    """Sparse/varying partial dicts from ``adapter.normalize`` match row-wise HF ``Dataset.map`` semantics."""
+    """Partial dict updates on existing columns plus consistent new columns match row-wise HF ``Dataset.map``."""
 
     def _sparse_normalize(row: dict) -> dict:
         if row["id"] == "cf-0":
             return {"rating": 900, "extra_note": "low"}
         if row["id"] == "cf-1":
-            return {}
-        return {"rating": 2100}
+            return {"extra_note": None}
+        return {"tags": ["dp"], "extra_note": "high"}
 
     ds = Dataset.from_list(_ROWS)
     expected = ds.map(_sparse_normalize)
     got = ds.map(_normalize_split_batch, batched=True, fn_kwargs={"normalize": _sparse_normalize})
     assert got.column_names == expected.column_names
     assert got.to_list() == expected.to_list()
+
+    # Existing-column-only sparse updates including empty dict {} preserve untouched values identically.
+    def _existing_only(row: dict) -> dict:
+        if row["id"] == "cf-0":
+            return {"rating": 900}
+        if row["id"] == "cf-1":
+            return {}
+        return {"tags": ["math"]}
+
+    expected_ex = ds.map(_existing_only)
+    got_ex = ds.map(_normalize_split_batch, batched=True, fn_kwargs={"normalize": _existing_only})
+    assert got_ex.column_names == expected_ex.column_names
+    assert got_ex.to_list() == expected_ex.to_list()
 
 
 def test_the_pool_drops_examples_only_problems_unless_asked(monkeypatch, tmp_path):

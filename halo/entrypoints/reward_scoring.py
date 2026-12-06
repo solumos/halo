@@ -19,6 +19,7 @@ from transformers import AutoConfig, AutoModelForSequenceClassification, AutoTok
 
 from halo.checkpoint.reading import reject_partial_checkpoint
 from halo.data.chat_render import render_chat_template, resolve_template_conversation, tokenize_rendered_batch
+from halo.data.collators.tensor_padding import copy_flat_into_2d, try_flatten_int_sequences
 from halo.data.conversation import build_base_prompt, reject_image_content, resolve_system_prompt
 from halo.entrypoints.resumable_generation import assistant_turn, follow_up_messages, reject_empty_results
 from halo.inference.openai_client import build_openai_client, chat_completion
@@ -184,7 +185,12 @@ def _pad_encoded_scoring_direct(
     allowed = {"input_ids", "attention_mask"}
     has_attn = "attention_mask" in encoded[0]
     for item in encoded:
-        if not (set(item.keys()) <= allowed) or "input_ids" not in item or ("attention_mask" in item) != has_attn:
+        if (
+            not (set(item.keys()) <= allowed)
+            or "input_ids" not in item
+            or ("attention_mask" in item) != has_attn
+            or (has_attn and len(item["attention_mask"]) != len(item["input_ids"]))
+        ):
             return None
     n_rows = len(encoded)
     left_pad = padding_side == "left"
@@ -192,17 +198,37 @@ def _pad_encoded_scoring_direct(
     names = getattr(tokenizer, "model_input_names", None)
     emit_mask = has_attn or not isinstance(names, (list, tuple, set, frozenset)) or "attention_mask" in names
     attention_mask = torch.zeros((n_rows, longest), dtype=torch.long) if emit_mask else None
-    for idx, item in enumerate(encoded):
-        ids_t = torch.as_tensor(item["input_ids"], dtype=torch.long)
-        row_len = int(ids_t.shape[0])
-        lo = longest - row_len if left_pad else 0
-        hi = longest if left_pad else row_len
-        input_ids[idx, lo:hi] = ids_t
-        if attention_mask is not None:
-            if has_attn:
-                attention_mask[idx, lo:hi] = torch.as_tensor(item["attention_mask"], dtype=torch.long)
-            else:
+    id_seqs = [item["input_ids"] for item in encoded]
+    flat_ids = try_flatten_int_sequences(id_seqs) if longest > 0 else None
+    if flat_ids is not None:
+        copy_flat_into_2d(
+            flat_ids,
+            id_seqs,
+            input_ids,
+            None if has_attn else attention_mask,
+            left=left_pad,
+        )
+    else:
+        for idx, seq in enumerate(id_seqs):
+            ids_t = torch.as_tensor(seq, dtype=torch.long)
+            row_len = int(ids_t.shape[0])
+            lo = longest - row_len if left_pad else 0
+            hi = longest if left_pad else row_len
+            input_ids[idx, lo:hi] = ids_t
+            if attention_mask is not None and not has_attn:
                 attention_mask[idx, lo:hi] = 1
+    if attention_mask is not None and has_attn and longest > 0:
+        attn_seqs = [item["attention_mask"] for item in encoded]
+        flat_attn = try_flatten_int_sequences(attn_seqs)
+        if flat_attn is not None:
+            copy_flat_into_2d(flat_attn, attn_seqs, attention_mask, left=left_pad)
+        else:
+            for idx, seq in enumerate(attn_seqs):
+                attn_t = torch.as_tensor(seq, dtype=torch.long)
+                row_len = int(attn_t.shape[0])
+                lo = longest - row_len if left_pad else 0
+                hi = longest if left_pad else row_len
+                attention_mask[idx, lo:hi] = attn_t
     out: dict[str, torch.Tensor] = {"input_ids": input_ids}
     if attention_mask is not None:
         out["attention_mask"] = attention_mask
