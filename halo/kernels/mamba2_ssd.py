@@ -1803,7 +1803,7 @@ def mamba2_ssd_forward(
     bm5, bn5 = _tile_dim(chunk_size, 64), _tile_dim(headdim)
     bk5, bds5 = _tile_dim(chunk_size), _tile_dim(dstate)
     has_D = D_c is not None
-    s5_stages = 2 if is_fp32 else 1
+    s5_stages = 2
     g5 = (triton.cdiv(chunk_size, bm5) * triton.cdiv(headdim, bn5), batch * nheads, nchunks)
     k5 = (
         "mamba2_ssd_s5",
