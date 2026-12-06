@@ -33,9 +33,6 @@ _SINGLE_CHUNK_LOGITS_BUDGET_BYTES = int(2.8 * 2**30)
 # Below this row count on CUDA (when not pre-compacted asynchronously before backbone forward), projecting all rows and
 # masking ignored targets inside the CE kernel avoids a full-stream torch.nonzero GPU->CPU synchronization.
 _NO_COMPACT_MAX_ROWS = 2048
-# Async side-stream compaction before backbone forward pays off from 2048x1 (+1.8 ms on H200); 1024x1 stays
-# uncompacted.
-_PRECOMPACT_MIN_ROWS = 1025
 _CHUNK_ALIGN = 128
 _BLOCK_V = 8192
 _NUM_WARPS = 16
@@ -106,7 +103,7 @@ def build_label_compaction(
 ) -> PrecompactedLabels | None:
     """Launch non-blocking side-stream compaction of non-ignored target indices before backbone forward."""
     src = shift_labels if shift_labels is not None else labels
-    if src is None or not src.is_cuda or src.numel() < _PRECOMPACT_MIN_ROWS:
+    if src is None or not src.is_cuda or src.numel() <= _NO_COMPACT_MAX_ROWS:
         return None
     device = src.device
     current = torch.cuda.current_stream(device)
@@ -773,7 +770,7 @@ def warm_fused_linear_ce_kernels(
                     grad_scale=scale_arg,
                 )
     precomp = build_label_compaction(
-        labels=torch.zeros((1, _PRECOMPACT_MIN_ROWS), dtype=torch.long, device=device), shift_labels=None
+        labels=torch.zeros((1, _NO_COMPACT_MAX_ROWS + 1), dtype=torch.long, device=device), shift_labels=None
     )
     if precomp is not None:
         precomp.done_event.synchronize()
