@@ -532,7 +532,13 @@ def test_resolve_residual_max_blocks_bucketing():
     assert _resolve_residual_cache_blocks(8, 1, 4608, True, True, False, torch.bfloat16, backward=True)
     assert not _resolve_residual_cache_blocks(8, 1, 6144, True, True, False, torch.bfloat16, backward=True)
     assert _resolve_residual_cache_blocks(2, 3, 4608, True, True, False, torch.bfloat16, backward=False)
-    assert not _resolve_residual_cache_blocks(2, 3, 4608, True, True, False, torch.bfloat16, backward=True)
+    assert _resolve_residual_cache_blocks(8, 3, 4608, True, True, False, torch.bfloat16, backward=False)
+    assert _resolve_residual_cache_blocks(2, 3, 4608, True, True, False, torch.bfloat16, backward=True)
+    assert _resolve_residual_cache_blocks(8, 3, 4608, True, True, False, torch.bfloat16, backward=True)
+    assert not _resolve_residual_cache_blocks(2, 3, 4608, True, True, False, torch.float32, backward=True)
+    assert _resolve_residual_num_warps(4, 3, 4608, 4, True, backward=False) == 8
+    assert _resolve_residual_num_warps(4, 3, 4608, 8, True, backward=False) == 16
+    assert _resolve_residual_num_warps(8, 3, 4608, 8, True, backward=True) == 8
     assert _resolve_residual_num_warps(4, 1, 4608, 1, True, backward=False) == 4
     assert _resolve_residual_num_warps(4, 1, 4608, 1, True, backward=True) == 8
     assert _resolve_residual_num_warps(4, 1, 4608, 8, True, backward=False) == 8

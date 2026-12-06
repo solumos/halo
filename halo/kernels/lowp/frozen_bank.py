@@ -592,7 +592,7 @@ def evict_persistent_for_headroom(device: torch.device, required_bytes: int) -> 
         _persistent_cache_bytes.get(dev, 0) == 0
         or torch.cuda.is_current_stream_capturing()
         or torch.compiler.is_compiling()
-        or torch.cuda.get_sync_debug_mode() != 0
+        or (torch.cuda.is_initialized() and torch.cuda.get_sync_debug_mode() != 0)
     ):
         return False
     need_empty_cache = False
