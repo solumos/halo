@@ -54,7 +54,7 @@ _FLCE_LOW_VRAM_MIN_FREE_BYTES = 1536 * 1024 * 1024
 _FLCE_TIGHT_VRAM_MIN_FREE_BYTES = 768 * 1024 * 1024
 _FLCE_LARGE_VRAM_LOGITS_BUDGET_BYTES = 1024 * 1024 * 1024
 _FLCE_LARGE_VRAM_MIN_FREE_BYTES = 3 * 1024 * 1024 * 1024
-_FLCE_LARGE_VRAM_THRESHOLD_BYTES = 140 * 1024**3
+_FLCE_LARGE_VRAM_THRESHOLD_BYTES = 135 * 1024**3
 _FLCE_XL_VRAM_LOGITS_BUDGET_BYTES = 2048 * 1024 * 1024
 _FLCE_XL_VRAM_MIN_FREE_BYTES = 6 * 1024 * 1024 * 1024
 _FLCE_XL_VRAM_THRESHOLD_BYTES = 220 * 1024**3
@@ -412,8 +412,7 @@ def _scatter_or_zero_rows_kernel(
     col_start = tl.program_id(1).to(tl.int64) * COLS_PER_CTA
     dst_row_ptr = dst_ptr + row * dst_stride
     if compact_idx < 0:
-        zero_val = (scale - scale).to(dst_ptr.dtype.element_ty)
-        zeros = tl.full((BLOCK_SIZE,), zero_val, dtype=dst_ptr.dtype.element_ty)
+        zeros = (tl.zeros((BLOCK_SIZE,), dtype=tl.float32) + (scale - scale)).to(dst_ptr.dtype.element_ty)
         if EVEN_COLS:
             for offset in tl.static_range(0, COLS_PER_CTA, BLOCK_SIZE):
                 tl.store(dst_row_ptr + col_start + offset + tl.arange(0, BLOCK_SIZE), zeros)
@@ -902,16 +901,17 @@ def _softcap_scale_ce_kernel(
                 dx = tl.exp2(tl.fma(x * logit_scale, _LOG2E, -lse2))
             else:
                 dx = tl.exp2(tl.fma(x, _LOG2E, -lse2))
+            # Fold target subtraction inside the owning tile so each column is stored once with zero intra-CTA warp
+            # race (a post-loop scalar store to row_ptr + y races with other warps still storing the tile).
+            if (start <= y) & (y < start + BLOCK_SIZE):
+                if HAS_SOFTCAP:  # noqa: SIM108
+                    dx = tl.where(cols == y, dx - (1.0 - t * t), dx)
+                else:
+                    dx = tl.where(cols == y, dx - 1.0, dx)
             if EVEN_COLS:
                 tl.store(row_ptr + cols, dx.to(x_dtype), eviction_policy="evict_first")
             else:
                 tl.store(row_ptr + cols, dx.to(x_dtype), mask=mask, eviction_policy="evict_first")
-        p_y = tl.exp2(tl.fma(x_y_eff, _LOG2E, -lse2))
-        if HAS_SOFTCAP:  # noqa: SIM108
-            dx_y = (p_y - 1.0) * (1.0 - t_y * t_y)
-        else:
-            dx_y = p_y - 1.0
-        tl.store(row_ptr + y, dx_y.to(x_dtype), eviction_policy="evict_first")
 
 
 def _is_plain_cuda_tensor(t: torch.Tensor) -> bool:
