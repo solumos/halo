@@ -21,6 +21,7 @@ from transformers.models.radio.configuration_radio import RadioConfig
 from halo.checkpoint.tools import adapter_merge
 from halo.data.collators.collator_rules import reject_multi_document_rows
 from halo.data.collators.factory import select_data_collator
+from halo.kernels.causal_conv1d import is_causal_conv1d_supported, uses_fused_causal_conv1d_kernel
 from halo.kernels.grouped_gated_rmsnorm import is_grouped_gated_rmsnorm_supported
 from halo.kernels.mamba2_ssd import is_mamba2_ssd_supported
 from halo.kernels.relu2 import fused_relu2, is_relu2_activation
@@ -28,6 +29,7 @@ from halo.model_loading.checkpoint_coverage import from_pretrained_verified
 from halo.model_loading.lazy_safetensors.materialization import init_checkpoint_absent_modules
 from halo.model_loading.model_preparation import apply_family_patches, auto_load_model
 from halo.models import kernel_warmups
+from halo.models.attention.backend_setup import ensure_flash_mask_memo, is_memoized_all_ones_mask, mark_all_ones_mask
 from halo.models.attention.tree import resolve_tree_plan_options
 from halo.models.families import nemotron_h
 from halo.models.families.nemotron_h import apply_nemotron_h_patches
@@ -42,15 +44,18 @@ _COMPOSITE = TINY_MOE_VLM_FAMILIES["nemotron_h_omni"]
 _MIXER = nemotron_modeling.NemotronHMamba2Mixer
 _NORM_GATED = nemotron_modeling.NemotronHRMSNormGated
 _MLP = nemotron_modeling.NemotronHMLP
+_ATTN = nemotron_modeling.NemotronHAttention
 _SCALE = radio_modeling.RadioLayerScale
 # The module's attributes as a fresh process holds them; workers collect before any test runs a patch.
 _STOCK_ATTRIBUTES = {
     (nemotron_modeling, "mamba2_chunk_scan"): nemotron_modeling.mamba2_chunk_scan,
     (nemotron_modeling, "mamba2_split_conv1d_scan_combined"): nemotron_modeling.mamba2_split_conv1d_scan_combined,
+    (nemotron_modeling, "create_recurrent_attention_mask"): nemotron_modeling.create_recurrent_attention_mask,
     (_MIXER, "__init__"): _MIXER.__init__,
     (_MIXER, "forward"): _MIXER.forward,
     (_NORM_GATED, "forward"): _NORM_GATED.forward,
     (_MLP, "forward"): _MLP.forward,
+    (_ATTN, "forward"): _ATTN.forward,
     (_SCALE, "__init__"): _SCALE.__init__,
     (peft_tuners_utils, "_check_lora_target_modules_mamba"): peft_tuners_utils._check_lora_target_modules_mamba,
 }
@@ -586,19 +591,23 @@ def test_a_training_step_leaves_the_layer_scale_alone(patched):
     "owner_name",
     [
         (nemotron_modeling, "mamba2_chunk_scan"),
+        (nemotron_modeling, "create_recurrent_attention_mask"),
         (_MIXER, "__init__"),
         (_MIXER, "forward"),
         (_NORM_GATED, "forward"),
         (_MLP, "forward"),
+        (_ATTN, "forward"),
         (_SCALE, "__init__"),
         (peft_tuners_utils, "_check_lora_target_modules_mamba"),
     ],
     ids=[
         "chunk_scan",
+        "recurrent_attention_mask",
         "mixer_init",
         "mixer_forward",
         "norm_gated_forward",
         "mlp_forward",
+        "attn_forward",
         "layer_scale_init",
         "peft_mamba_check",
     ],
@@ -632,6 +641,8 @@ def test_the_patches_apply_once(stock):
         _MIXER.__init__,
         _NORM_GATED.forward,
         _MLP.forward,
+        _ATTN.forward,
+        nemotron_modeling.create_recurrent_attention_mask,
         _SCALE.__init__,
         peft_tuners_utils._check_lora_target_modules_mamba,
     )
@@ -641,6 +652,8 @@ def test_the_patches_apply_once(stock):
         _MIXER.__init__,
         _NORM_GATED.forward,
         _MLP.forward,
+        _ATTN.forward,
+        nemotron_modeling.create_recurrent_attention_mask,
         _SCALE.__init__,
         peft_tuners_utils._check_lora_target_modules_mamba,
     ) == patched
@@ -832,6 +845,119 @@ def test_mamba_mixer_forwards_legacy_cache_params_without_shadowing(patched):
     assert cache.updated_conv and cache.updated_ssm
     assert cache_legacy.updated_conv and cache_legacy.updated_ssm
     assert torch.equal(out_new, out_legacy)
+
+
+def test_causal_conv1d_cpu_and_env_gates(monkeypatch):
+    x = torch.randn(1, 8, 16)
+    w = torch.randn(16, 4)
+    b = torch.randn(16)
+    assert uses_fused_causal_conv1d_kernel()
+    assert not is_causal_conv1d_supported(x, w, b)
+    monkeypatch.setenv("HALO_FUSED_CAUSAL_CONV1D", "0")
+    assert not uses_fused_causal_conv1d_kernel()
+    assert not is_causal_conv1d_supported(x, w, b)
+
+
+def test_recurrent_attention_mask_memo_avoids_repeat_upstream_calls_and_tracks_version(stock, monkeypatch):
+    calls = 0
+    stock_fn = _STOCK_ATTRIBUTES[(nemotron_modeling, "create_recurrent_attention_mask")]
+
+    def spy(config, inputs_embeds, attention_mask, cache=None, past_key_values=None, **kwargs):
+        nonlocal calls
+        calls += 1
+        return stock_fn(
+            config, inputs_embeds, attention_mask, cache=cache, past_key_values=past_key_values, **kwargs
+        )
+
+    monkeypatch.setattr(nemotron_modeling, "create_recurrent_attention_mask", spy)
+    apply_nemotron_h_patches()
+    config = NemotronHConfig(**TINY_NEMOTRON_H_CONFIG)
+    embeds = torch.zeros(2, 8)
+    mask = torch.ones(2, 8, dtype=torch.long)
+
+    # Pre-marked all-ones mask bypasses upstream completely (0 syncs).
+    mark_all_ones_mask(mask)
+    assert is_memoized_all_ones_mask(mask)
+    assert nemotron_modeling.create_recurrent_attention_mask(config, embeds, mask) is None
+    assert calls == 0
+
+    # In-place mutation bumps _version and invalidates the memo so padded tokens are never dropped.
+    mask[0, 0] = 0
+    assert not is_memoized_all_ones_mask(mask)
+    out = nemotron_modeling.create_recurrent_attention_mask(config, embeds, mask)
+    assert out is mask
+    assert calls == 1
+
+    # Unmarked all-ones mask syncs once via upstream, then memoizes subsequent calls.
+    fresh_mask = torch.ones(2, 8, dtype=torch.long)
+    assert nemotron_modeling.create_recurrent_attention_mask(config, embeds, fresh_mask) is None
+    assert calls == 2
+    assert nemotron_modeling.create_recurrent_attention_mask(config, embeds, fresh_mask) is None
+    assert calls == 2
+
+    # ensure_flash_mask_memo also populates the all-ones memo on bool masks.
+    bool_mask = torch.ones(2, 8, dtype=torch.bool)
+    ensure_flash_mask_memo(bool_mask, torch.tensor(True))
+    assert is_memoized_all_ones_mask(bool_mask)
+    assert nemotron_modeling.create_recurrent_attention_mask(config, embeds, bool_mask) is None
+    assert calls == 2
+
+
+def test_direct_flash_resolution_gates_single_doc_and_falls_back_on_packed_or_masked(patched, monkeypatch):
+    config = NemotronHConfig(**TINY_NEMOTRON_H_CONFIG)
+    config._attn_implementation = "flash_attention_3"
+    attn = _ATTN(config, layer_idx=0)
+    sentinel_fn = object()
+    monkeypatch.setattr(nemotron_h, "_direct_flash_backend", lambda impl: (sentinel_fn, True, True))
+    monkeypatch.setattr(
+        nemotron_modeling.ALL_ATTENTION_FUNCTIONS,
+        "get_interface",
+        lambda impl, default=None: nemotron_h.flash_attention_forward if impl == "flash_attention_3" else default,
+    )
+
+    class _FakeCudaHidden:
+        is_cuda = True
+        dtype = torch.bfloat16
+
+    hidden = _FakeCudaHidden()
+    # Unmasked unpacked row -> direct BSHD flash_attn_func.
+    resolved = nemotron_h._resolve_direct_flash(attn, "flash_attention_3", None, 2, 16, hidden, {"use_cache": False})
+    assert resolved is not None and resolved[0] is sentinel_fn and resolved[1]["causal"] is True
+
+    # Single-document B=1 varlen [0, S] -> upgrades to dense BSHD flash_attn_func.
+    single_varlen = {
+        "cu_seq_lens_q": torch.tensor([0, 16], dtype=torch.int32),
+        "cu_seq_lens_k": torch.tensor([0, 16], dtype=torch.int32),
+        "max_length_q": 16,
+        "max_length_k": 16,
+        "seq_idx": torch.zeros(1, 16, dtype=torch.int32),
+    }
+    assert nemotron_h._resolve_direct_flash(attn, "flash_attention_3", None, 1, 16, hidden, single_varlen) is not None
+
+    # Multi-document varlen -> falls back.
+    multi_varlen = {
+        **single_varlen,
+        "cu_seq_lens_q": torch.tensor([0, 8, 16], dtype=torch.int32),
+        "cu_seq_lens_k": torch.tensor([0, 8, 16], dtype=torch.int32),
+        "max_length_q": 8,
+        "max_length_k": 8,
+    }
+    assert nemotron_h._resolve_direct_flash(attn, "flash_attention_3", None, 1, 16, hidden, multi_varlen) is None
+
+    # seq_idx without single-doc varlen proof -> falls back.
+    assert (
+        nemotron_h._resolve_direct_flash(
+            attn, "flash_attention_3", None, 1, 16, hidden, {"seq_idx": torch.zeros(1, 16, dtype=torch.int32)}
+        )
+        is None
+    )
+    # Non-None attention_mask, output_attentions=True, or unknown kwarg -> falls back.
+    assert nemotron_h._resolve_direct_flash(attn, "flash_attention_3", torch.ones(2, 16), 2, 16, hidden, {}) is None
+    assert (
+        nemotron_h._resolve_direct_flash(attn, "flash_attention_3", None, 2, 16, hidden, {"output_attentions": True})
+        is None
+    )
+    assert nemotron_h._resolve_direct_flash(attn, "flash_attention_3", None, 2, 16, hidden, {"custom_arg": 1}) is None
 
 
 if __name__ == "__main__":

@@ -10,6 +10,7 @@ import torch.nn.functional as F
 import triton.compiler
 from transformers.models.nemotron_h import modeling_nemotron_h as nemotron_modeling
 
+from halo.kernels.causal_conv1d import causal_conv1d, causal_conv1d_bwd, warm_causal_conv1d_kernels
 from halo.kernels.grouped_gated_rmsnorm import grouped_gated_rmsnorm, warm_grouped_gated_rmsnorm_kernels
 from halo.kernels.mamba2_ssd import mamba2_chunk_scan_ssd, mamba2_chunk_scan_ssd_packed, warm_mamba2_ssd_kernels
 from halo.kernels.relu2 import fused_relu2, warm_relu2_kernels
@@ -477,6 +478,7 @@ def test_warmups_run_cleanly(device: torch.device) -> None:
     """Load-time warmups cover novel shapes, packed int64 seq_idx, mixed fp32/bf16 params and LoRA with zero
     subsequent Triton compilations."""
     warm_mamba2_ssd_kernels(device, torch.bfloat16, 64, 64, 8, 128, 128)
+    warm_causal_conv1d_kernels(device, torch.bfloat16, torch.bfloat16, 6144, has_bias=True, activation="silu")
     warm_grouped_gated_rmsnorm_kernels(device, torch.bfloat16, torch.bfloat16, 4096, 512, 1e-5)
     warm_grouped_gated_rmsnorm_kernels(device, torch.bfloat16, torch.float32, 4096, 512, 1e-5)
     warm_relu2_kernels(device, torch.bfloat16)
@@ -536,16 +538,52 @@ def test_warmups_run_cleanly(device: torch.device) -> None:
             )
             torch.autograd.grad(out_packed, (xBC, proj, A_v, D_v, bias_v), torch.ones_like(out_packed))
 
-        # Gated norm at novel n_rows=622 with non-contiguous split gate, both bf16 and fp32 weights, full and LoRA.
+        # Gated norm at novel n_rows=622 with non-contiguous split gate, bf16/fp32 weights, full, LoRA, and no_grad.
         for w_dtype in (torch.bfloat16, torch.float32):
             for weight_grad in (True, False):
                 x = torch.randn(2, 311, 4096, device=device, dtype=torch.bfloat16, requires_grad=True)
                 proj = torch.randn(2, 311, 10304, device=device, dtype=torch.bfloat16, requires_grad=True)
                 g = proj[..., :4096]
                 w = torch.ones(4096, device=device, dtype=w_dtype, requires_grad=weight_grad)
+                with torch.no_grad():
+                    grouped_gated_rmsnorm(x, g, w, 512, 1e-5)
                 out = grouped_gated_rmsnorm(x, g, w, 512, 1e-5)
                 targets = (x, proj, w) if weight_grad else (x, proj)
                 torch.autograd.grad(out, targets, torch.ones_like(out))
+
+        # Causal conv1d + fused _CausalConv1dMamba2Core at novel shape (bf16/fp32 D/dt_bias, with/without seq_idx).
+        for with_seq in (False, True):
+            seq = _seq_idx(((100, 211), (150, 161)), device) if with_seq else None
+            for p_dtype in (torch.float32, torch.bfloat16):
+                proj = torch.randn(2, 311, 10304, device=device, dtype=torch.bfloat16, requires_grad=True)
+                cw = torch.randn(6144, 1, 4, device=device, dtype=torch.bfloat16, requires_grad=True)
+                cb = torch.randn(6144, device=device, dtype=torch.bfloat16, requires_grad=True)
+                A_log = torch.zeros(64, device=device, dtype=p_dtype, requires_grad=True)
+                D_v = torch.ones(64, device=device, dtype=p_dtype, requires_grad=True)
+                bias_v = torch.zeros(64, device=device, dtype=p_dtype, requires_grad=True)
+                nw = torch.ones(4096, device=device, dtype=torch.bfloat16, requires_grad=True)
+                out_c = nemotron_h._CausalConv1dMamba2Core.apply(
+                    proj,
+                    cw,
+                    cb,
+                    A_log,
+                    D_v,
+                    bias_v,
+                    nw,
+                    seq,
+                    4096,
+                    6144,
+                    64,
+                    64,
+                    8,
+                    128,
+                    128,
+                    (0.0, float("inf")),
+                    512,
+                    1e-5,
+                    "silu",
+                )
+                torch.autograd.grad(out_c, (proj, cw, cb, A_log, D_v, bias_v, nw), torch.ones_like(out_c))
 
         # Fused relu2 at novel shape.
         xr = torch.randn(622, 3712, device=device, dtype=torch.bfloat16, requires_grad=True)
@@ -717,6 +755,210 @@ def test_ssd_packed_xbc_bit_identical(device: torch.device) -> None:
     assert out0.shape == (batch, 0, nheads, headdim) and fin0.shape == (batch, nheads, headdim, dstate)
 
 
+def _eager_causal_conv1d_ref(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor | None,
+    seq_idx: torch.Tensor | None,
+    activation: str | None,
+) -> torch.Tensor:
+    batch, seqlen, dim = x.shape
+    x_f = x.float()
+    w_f = weight.float()
+    b_f = bias.float() if bias is not None else None
+    if seq_idx is None:
+        y = F.conv1d(x_f.transpose(1, 2), w_f.unsqueeze(1), b_f, padding=3, groups=dim)[..., :seqlen].transpose(1, 2)
+    else:
+        rows = []
+        for b in range(batch):
+            segs = seq_idx[b]
+            out_row = torch.zeros_like(x_f[b])
+            start = 0
+            while start < seqlen:
+                end = start + 1
+                while end < seqlen and segs[end] == segs[start]:
+                    end += 1
+                seg_in = x_f[b : b + 1, start:end].transpose(1, 2)
+                seg_out = F.conv1d(seg_in, w_f.unsqueeze(1), b_f, padding=3, groups=dim)[..., : end - start]
+                out_row[start:end] = seg_out[0].transpose(0, 1)
+                start = end
+            rows.append(out_row)
+        y = torch.stack(rows, dim=0)
+    if activation in ("silu", "swish"):
+        y = F.silu(y)
+    return y.to(x.dtype)
+
+
+def test_causal_conv1d_parity_and_determinism(device: torch.device) -> None:
+    """Parity, seq_idx isolation, strided dx_out, save_on_cpu, LoRA frozen weights, and bit-exact determinism."""
+    gen = torch.Generator(device=device).manual_seed(_SEED + 701)
+    for dtype, tol in ((torch.float32, _FP32_TOL), (torch.bfloat16, _BF16_FWD_TOL)):
+        for with_seq in (False, True):
+            for activation in ("silu", None):
+                for has_bias in (True, False):
+                    batch, seqlen, dim = 2, 193, 256
+                    proj_base = (torch.randn(batch, seqlen, dim + 128, generator=gen, device=device) * 0.3).to(dtype)
+                    w_base = (torch.randn(dim, 4, generator=gen, device=device) * 0.25).to(dtype)
+                    b_base = (torch.randn(dim, generator=gen, device=device) * 0.1).to(dtype) if has_bias else None
+                    dy = torch.randn(batch, seqlen, dim, generator=gen, device=device, dtype=dtype)
+                    seq = _seq_idx(((1, 63, 129), (128, 65)), device) if with_seq else None
+
+                    proj_r = proj_base.clone().requires_grad_(True)
+                    w_r = w_base.clone().requires_grad_(True)
+                    b_r = b_base.clone().requires_grad_(True) if b_base is not None else None
+                    out_r = _eager_causal_conv1d_ref(proj_r[:, :, 64 : 64 + dim], w_r, b_r, seq, activation)
+                    targets_r = (proj_r, w_r, b_r) if b_r is not None else (proj_r, w_r)
+                    grads_r = torch.autograd.grad(out_r, targets_r, dy)
+
+                    proj_t = proj_base.clone().requires_grad_(True)
+                    w_t = w_base.clone().requires_grad_(True)
+                    b_t = b_base.clone().requires_grad_(True) if b_base is not None else None
+                    out_t = causal_conv1d(proj_t[:, :, 64 : 64 + dim], w_t, b_t, seq, activation=activation)
+                    targets_t = (proj_t, w_t, b_t) if b_t is not None else (proj_t, w_t)
+                    grads_t = torch.autograd.grad(out_t, targets_t, dy)
+
+                    assert max_abs_rel_err(out_t.float(), out_r.float()) <= tol
+                    for gr, gt in zip(grads_r, grads_t, strict=True):
+                        assert fro_rel_err(gt.float(), gr.float()) <= tol
+
+    # Preallocated strided dx_out matches contiguous dx bit-for-bit, and determinism holds across repeated calls.
+    x_det = torch.randn(1, 8192, 6144, generator=gen, device=device, dtype=torch.bfloat16)
+    w_det = torch.randn(6144, 4, generator=gen, device=device, dtype=torch.bfloat16) * 0.25
+    b_det = torch.randn(6144, generator=gen, device=device, dtype=torch.bfloat16) * 0.1
+    dy_det = torch.randn_like(x_det)
+    dx_ref, dw_ref, db_ref = causal_conv1d_bwd(dy_det, x_det, w_det, b_det, None, activation="silu")
+    for _ in range(2):
+        buf = torch.empty((1, 8192, 10304), device=device, dtype=torch.bfloat16)
+        dx_s, dw_s, db_s = causal_conv1d_bwd(
+            dy_det, x_det, w_det, b_det, None, activation="silu", dx_out=buf[:, :, 4096 : 4096 + 6144]
+        )
+        assert dx_s.data_ptr() == buf[:, :, 4096 : 4096 + 6144].data_ptr()
+        assert torch.equal(dx_s, dx_ref)
+        assert torch.equal(dw_s, dw_ref)
+        assert torch.equal(db_s, db_ref)
+
+    # save_on_cpu + LoRA frozen conv weights.
+    x_cpu = x_det[:, :256].clone().requires_grad_(True)
+    w_f = w_det.clone().requires_grad_(False)
+    b_f = b_det.clone().requires_grad_(False)
+    with torch.autograd.graph.save_on_cpu():
+        y_cpu = causal_conv1d(x_cpu, w_f, b_f, None, activation="silu")
+    (gx_cpu,) = torch.autograd.grad(y_cpu, (x_cpu,), dy_det[:, :256])
+    x_gpu = x_det[:, :256].clone().requires_grad_(True)
+    y_gpu = causal_conv1d(x_gpu, w_f, b_f, None, activation="silu")
+    (gx_gpu,) = torch.autograd.grad(y_gpu, (x_gpu,), dy_det[:, :256])
+    assert torch.equal(y_cpu, y_gpu) and torch.equal(gx_cpu, gx_gpu)
+
+
+def test_fused_mamba2_core_parity(device: torch.device) -> None:
+    """Fused ``_CausalConv1dMamba2Core`` matches unfused conv1d + packed SSD + gated RMSNorm on fwd, bwd, no_grad,
+    LoRA frozen params, ``seq_idx``, and ``save_on_cpu``."""
+    gen = torch.Generator(device=device).manual_seed(_SEED + 907)
+    batch, seqlen, nheads, headdim, ngroups, dstate, chunk_size = 2, 311, 16, 32, 4, 32, 64
+    gate_dim = nheads * headdim
+    conv_dim = gate_dim + 2 * ngroups * dstate
+    proj_dim = gate_dim + conv_dim + nheads
+    group_size = gate_dim // ngroups
+
+    for with_seq in (False, True):
+        seq = _seq_idx(((100, 211), (150, 161)), device) if with_seq else None
+        proj0 = (torch.randn(batch, seqlen, proj_dim, generator=gen, device=device) * 0.25).to(torch.bfloat16)
+        cw0 = (torch.randn(conv_dim, 1, 4, generator=gen, device=device) * 0.2).to(torch.bfloat16)
+        cb0 = (torch.randn(conv_dim, generator=gen, device=device) * 0.1).to(torch.bfloat16)
+        A_log0 = torch.linspace(-1.0, 1.0, nheads, device=device, dtype=torch.float32)
+        D0 = torch.linspace(0.5, 1.5, nheads, device=device, dtype=torch.float32)
+        dt_bias0 = torch.linspace(-1.0, 1.0, nheads, device=device, dtype=torch.float32)
+        nw0 = torch.ones(gate_dim, device=device, dtype=torch.bfloat16)
+        dout = torch.randn(batch, seqlen, gate_dim, generator=gen, device=device, dtype=torch.bfloat16)
+
+        # Unfused reference
+        p_u, cw_u, cb_u, al_u, d_u, db_u, nw_u = [
+            t.clone().requires_grad_(True) for t in (proj0, cw0, cb0, A_log0, D0, dt_bias0, nw0)
+        ]
+        g_u, xbc_u, dt_u = p_u.split([gate_dim, conv_dim, nheads], dim=-1)
+        xbc_post_u = causal_conv1d(xbc_u, cw_u.squeeze(1), cb_u, seq, activation="silu")
+        scan_u = mamba2_chunk_scan_ssd_packed(
+            xbc_post_u,
+            dt_u,
+            -torch.exp(al_u.float()),
+            nheads=nheads,
+            headdim=headdim,
+            ngroups=ngroups,
+            dstate=dstate,
+            chunk_size=chunk_size,
+            D=d_u,
+            dt_bias=db_u,
+            dt_softplus=True,
+            dt_limit=(0.0, float("inf")),
+            seq_idx=seq,
+        )
+        out_u = grouped_gated_rmsnorm(scan_u.reshape(batch, seqlen, gate_dim), g_u, nw_u, group_size, 1e-5)
+        grads_u = torch.autograd.grad(out_u, (p_u, cw_u, cb_u, al_u, d_u, db_u, nw_u), dout)
+
+        # Fused core (including save_on_cpu on the seq_idx case)
+        p_f, cw_f, cb_f, al_f, d_f, db_f, nw_f = [
+            t.clone().requires_grad_(True) for t in (proj0, cw0, cb0, A_log0, D0, dt_bias0, nw0)
+        ]
+        ctx_mgr = torch.autograd.graph.save_on_cpu() if with_seq else torch.enable_grad()
+        with ctx_mgr:
+            out_f = nemotron_h._CausalConv1dMamba2Core.apply(
+                p_f,
+                cw_f,
+                cb_f,
+                al_f,
+                d_f,
+                db_f,
+                nw_f,
+                seq,
+                gate_dim,
+                conv_dim,
+                nheads,
+                headdim,
+                ngroups,
+                dstate,
+                chunk_size,
+                (0.0, float("inf")),
+                group_size,
+                1e-5,
+                "silu",
+            )
+        grads_f = torch.autograd.grad(out_f, (p_f, cw_f, cb_f, al_f, d_f, db_f, nw_f), dout)
+
+        assert torch.equal(out_f, out_u), f"fused core forward mismatch (with_seq={with_seq})"
+        names = ("d_proj", "dconv_w", "dconv_b", "dA_log", "dD", "ddt_bias", "dnorm_w")
+        for name, gu, gf in zip(names, grads_u, grads_f, strict=True):
+            if name == "dA_log":
+                assert fro_rel_err(gf.float(), gu.float()) <= 1e-5, f"{name} rel err too large"
+            else:
+                assert torch.equal(gf, gu), f"fused core grad {name} mismatch (with_seq={with_seq})"
+
+        # LoRA frozen internal params (only projected_states requires grad)
+        p_l = proj0.clone().requires_grad_(True)
+        out_l = nemotron_h._CausalConv1dMamba2Core.apply(
+            p_l,
+            cw0,
+            cb0,
+            A_log0,
+            D0,
+            dt_bias0,
+            nw0,
+            seq,
+            gate_dim,
+            conv_dim,
+            nheads,
+            headdim,
+            ngroups,
+            dstate,
+            chunk_size,
+            (0.0, float("inf")),
+            group_size,
+            1e-5,
+            "silu",
+        )
+        (dp_l,) = torch.autograd.grad(out_l, (p_l,), dout)
+        assert torch.equal(dp_l, grads_u[0]), f"fused core LoRA d_proj mismatch (with_seq={with_seq})"
+
+
 @gpu_test_main(exact_world_size=1, prefix="nemotron_h_fused_kernels")
 def run(ctx):
     configure_float32_matmul_precision()
@@ -725,6 +967,10 @@ def run(ctx):
     metrics: dict[str, float] = {}
     record_check(checks, "warmups_run_cleanly", lambda: test_warmups_run_cleanly(device))
     record_check(checks, "ssd_packed_xbc_bit_identical", lambda: test_ssd_packed_xbc_bit_identical(device))
+    record_check(
+        checks, "causal_conv1d_parity_and_determinism", lambda: test_causal_conv1d_parity_and_determinism(device)
+    )
+    record_check(checks, "fused_mamba2_core_parity", lambda: test_fused_mamba2_core_parity(device))
     record_check(checks, "ssd_fp32_shapes_and_options", lambda: test_ssd_fp32_shapes_and_options(device))
     record_check(checks, "ssd_fp32_packed_documents", lambda: test_ssd_fp32_packed_documents(device))
     record_check(

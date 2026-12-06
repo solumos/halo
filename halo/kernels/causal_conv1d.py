@@ -1,0 +1,625 @@
+"""Atomic-free width-4 depthwise causal Conv1d + SiLU Triton kernels with native ``seq_idx`` isolation.
+Operates directly on channel-last ``[B, L, D]`` views (including strided ``in_proj`` slices) without transposes,
+supporting deterministic split-reduction parameter gradients and zero-copy strided ``dx_out`` writes."""
+
+from __future__ import annotations
+
+import torch
+import triton
+import triton.language as tl
+from torch.autograd.function import once_differentiable
+
+from halo.env import env_flag
+from halo.kernels.triton_launch import launch_triton_kernel, try_launch_triton_cached
+
+_SUPPORTED_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
+_CONV_WIDTH = 4
+_BLOCK_D = 128
+_BLOCK_L_FWD = 128
+_MIN_BWD_TOKENS_PER_BLOCK = 64
+_MAX_BWD_TIME_BLOCKS = 64
+_SUPPORTED_ACTIVATIONS = (None, "silu", "swish")
+
+
+def uses_fused_causal_conv1d_kernel() -> bool:
+    """Read per call so tests and A/B runs can toggle the fused Triton causal conv1d without re-patching."""
+    return env_flag("HALO_FUSED_CAUSAL_CONV1D", True)
+
+
+def _as_channel_last_strided(tensor: torch.Tensor) -> tuple[torch.Tensor, int]:
+    """Return ``(tensor, stride_l)`` zero-copy when ``[B, L, D]`` has unit last stride and uniform batch stride."""
+    if (
+        tensor.ndim == 3
+        and tensor.stride(2) == 1
+        and (tensor.shape[0] <= 1 or tensor.stride(0) == tensor.shape[1] * tensor.stride(1))
+    ):
+        return tensor, tensor.stride(1)
+    c = tensor.contiguous()
+    return c, c.stride(1)
+
+
+def _require_channel_last_out(tensor: torch.Tensor, batch: int, seqlen: int, dim: int) -> int:
+    """Validate a preallocated ``[B, L, D]`` output buffer and return its token stride ``stride_l``."""
+    if (
+        tensor.ndim != 3
+        or tensor.shape != (batch, seqlen, dim)
+        or tensor.stride(2) != 1
+        or (batch > 1 and tensor.stride(0) != seqlen * tensor.stride(1))
+    ):
+        raise ValueError(
+            f"dx_out must have shape {(batch, seqlen, dim)} with unit last stride and uniform batch stride, "
+            f"got shape={tuple(tensor.shape)} stride={tuple(tensor.stride())}"
+        )
+    return tensor.stride(1)
+
+
+def _prepare_seq_idx(seq_idx: torch.Tensor | None, x: torch.Tensor) -> tuple[torch.Tensor, bool]:
+    if seq_idx is None:
+        return x, False
+    if seq_idx.dtype == torch.int32 and seq_idx.is_contiguous():
+        return seq_idx, True
+    return seq_idx.to(device=x.device, dtype=torch.int32).contiguous(), True
+
+
+@triton.jit(do_not_specialize=["seqlen", "dim", "stride_x_l", "stride_out_l"])
+def _causal_conv1d_fwd_kernel(
+    x_ptr,
+    w_ptr,
+    b_ptr,
+    seq_idx_ptr,
+    out_ptr,
+    seqlen,
+    dim,
+    stride_x_l,
+    stride_out_l,
+    BLOCK_D: tl.constexpr,
+    BLOCK_L: tl.constexpr,
+    HAS_BIAS: tl.constexpr,
+    HAS_SILU: tl.constexpr,
+    HAS_SEQ_IDX: tl.constexpr,
+):
+    pid_d = tl.program_id(0)
+    pid_l = tl.program_id(1)
+    pid_b = tl.program_id(2).to(tl.int64)
+
+    offs_d = pid_d * BLOCK_D + tl.arange(0, BLOCK_D)
+    mask_d = offs_d < dim
+
+    w0 = tl.load(w_ptr + offs_d * 4 + 0, mask=mask_d, other=0.0).to(tl.float32)
+    w1 = tl.load(w_ptr + offs_d * 4 + 1, mask=mask_d, other=0.0).to(tl.float32)
+    w2 = tl.load(w_ptr + offs_d * 4 + 2, mask=mask_d, other=0.0).to(tl.float32)
+    w3 = tl.load(w_ptr + offs_d * 4 + 3, mask=mask_d, other=0.0).to(tl.float32)
+    bias = tl.load(b_ptr + offs_d, mask=mask_d, other=0.0).to(tl.float32) if HAS_BIAS else 0.0
+
+    t_start = pid_l * BLOCK_L
+    t_end = tl.minimum(t_start + BLOCK_L, seqlen)
+    row_base = pid_b * seqlen
+
+    t_m3 = tl.maximum(t_start - 3, 0)
+    t_m2 = tl.maximum(t_start - 2, 0)
+    t_m1 = tl.maximum(t_start - 1, 0)
+    x_m3 = tl.load(
+        x_ptr + (row_base + t_m3) * stride_x_l + offs_d,
+        mask=(t_start >= 3) & mask_d,
+        other=0.0,
+        eviction_policy="evict_first",
+    ).to(tl.float32)
+    x_m2 = tl.load(
+        x_ptr + (row_base + t_m2) * stride_x_l + offs_d,
+        mask=(t_start >= 2) & mask_d,
+        other=0.0,
+        eviction_policy="evict_first",
+    ).to(tl.float32)
+    x_m1 = tl.load(
+        x_ptr + (row_base + t_m1) * stride_x_l + offs_d,
+        mask=(t_start >= 1) & mask_d,
+        other=0.0,
+        eviction_policy="evict_first",
+    ).to(tl.float32)
+
+    s_m3 = tl.load(seq_idx_ptr + row_base + t_m3, mask=t_start >= 3, other=0) if HAS_SEQ_IDX else 0
+    s_m2 = tl.load(seq_idx_ptr + row_base + t_m2, mask=t_start >= 2, other=0) if HAS_SEQ_IDX else 0
+    s_m1 = tl.load(seq_idx_ptr + row_base + t_m1, mask=t_start >= 1, other=0) if HAS_SEQ_IDX else 0
+
+    for t in range(t_start, t_end):
+        t64 = tl.zeros((), dtype=tl.int64) + t
+        x_0 = tl.load(
+            x_ptr + (row_base + t64) * stride_x_l + offs_d,
+            mask=mask_d,
+            other=0.0,
+            eviction_policy="evict_first",
+        ).to(tl.float32)
+        if HAS_SEQ_IDX:
+            s_0 = tl.load(seq_idx_ptr + row_base + t64)
+            v1 = (t >= 1) & (s_m1 == s_0)
+            v2 = v1 & (t >= 2) & (s_m2 == s_0)
+            v3 = v2 & (t >= 3) & (s_m3 == s_0)
+            xm1_m = tl.where(v1, x_m1, 0.0)
+            xm2_m = tl.where(v2, x_m2, 0.0)
+            xm3_m = tl.where(v3, x_m3, 0.0)
+            s_m3 = s_m2
+            s_m2 = s_m1
+            s_m1 = s_0
+        else:
+            xm1_m = x_m1
+            xm2_m = x_m2
+            xm3_m = x_m3
+
+        z = bias + w3 * x_0 + w2 * xm1_m + w1 * xm2_m + w0 * xm3_m
+        y = z * tl.sigmoid(z) if HAS_SILU else z
+        tl.store(out_ptr + (row_base + t64) * stride_out_l + offs_d, y.to(out_ptr.dtype.element_ty), mask=mask_d)
+
+        x_m3 = x_m2
+        x_m2 = x_m1
+        x_m1 = x_0
+
+
+@triton.jit(
+    do_not_specialize=[
+        "seqlen",
+        "dim",
+        "stride_x_l",
+        "stride_dy_l",
+        "stride_dx_l",
+        "tokens_per_block",
+        "n_l_blocks",
+        "n_parts",
+    ]
+)
+def _causal_conv1d_bwd_kernel(
+    dy_ptr,
+    x_ptr,
+    w_ptr,
+    b_ptr,
+    seq_idx_ptr,
+    dx_ptr,
+    part_ptr,
+    seqlen,
+    dim,
+    stride_x_l,
+    stride_dy_l,
+    stride_dx_l,
+    tokens_per_block,
+    n_l_blocks,
+    n_parts,
+    BLOCK_D: tl.constexpr,
+    HAS_BIAS: tl.constexpr,
+    HAS_SILU: tl.constexpr,
+    HAS_SEQ_IDX: tl.constexpr,
+    NEEDS_DW: tl.constexpr,
+    NEEDS_DB: tl.constexpr,
+):
+    pid_d = tl.program_id(0)
+    pid_l = tl.program_id(1)
+    pid_b = tl.program_id(2).to(tl.int64)
+
+    offs_d = pid_d * BLOCK_D + tl.arange(0, BLOCK_D)
+    mask_d = offs_d < dim
+
+    w0 = tl.load(w_ptr + offs_d * 4 + 0, mask=mask_d, other=0.0).to(tl.float32)
+    w1 = tl.load(w_ptr + offs_d * 4 + 1, mask=mask_d, other=0.0).to(tl.float32)
+    w2 = tl.load(w_ptr + offs_d * 4 + 2, mask=mask_d, other=0.0).to(tl.float32)
+    w3 = tl.load(w_ptr + offs_d * 4 + 3, mask=mask_d, other=0.0).to(tl.float32)
+    bias = tl.load(b_ptr + offs_d, mask=mask_d, other=0.0).to(tl.float32) if HAS_BIAS else 0.0
+
+    t_start = pid_l * tokens_per_block
+    t_end = tl.minimum(t_start + tokens_per_block, seqlen)
+    row_base = pid_b * seqlen
+
+    t_m3 = tl.maximum(t_start - 3, 0)
+    t_m2 = tl.maximum(t_start - 2, 0)
+    t_m1 = tl.maximum(t_start - 1, 0)
+    x_m3 = tl.load(
+        x_ptr + (row_base + t_m3) * stride_x_l + offs_d,
+        mask=(t_start >= 3) & mask_d,
+        other=0.0,
+        eviction_policy="evict_first",
+    ).to(tl.float32)
+    x_m2 = tl.load(
+        x_ptr + (row_base + t_m2) * stride_x_l + offs_d,
+        mask=(t_start >= 2) & mask_d,
+        other=0.0,
+        eviction_policy="evict_first",
+    ).to(tl.float32)
+    x_m1 = tl.load(
+        x_ptr + (row_base + t_m1) * stride_x_l + offs_d,
+        mask=(t_start >= 1) & mask_d,
+        other=0.0,
+        eviction_policy="evict_first",
+    ).to(tl.float32)
+
+    s_m3 = tl.load(seq_idx_ptr + row_base + t_m3, mask=t_start >= 3, other=0) if HAS_SEQ_IDX else 0
+    s_m2 = tl.load(seq_idx_ptr + row_base + t_m2, mask=t_start >= 2, other=0) if HAS_SEQ_IDX else 0
+    s_m1 = tl.load(seq_idx_ptr + row_base + t_m1, mask=t_start >= 1, other=0) if HAS_SEQ_IDX else 0
+
+    dx_m3 = tl.zeros((BLOCK_D,), dtype=tl.float32)
+    dx_m2 = tl.zeros((BLOCK_D,), dtype=tl.float32)
+    dx_m1 = tl.zeros((BLOCK_D,), dtype=tl.float32)
+
+    dw0 = tl.zeros((BLOCK_D,), dtype=tl.float32)
+    dw1 = tl.zeros((BLOCK_D,), dtype=tl.float32)
+    dw2 = tl.zeros((BLOCK_D,), dtype=tl.float32)
+    dw3 = tl.zeros((BLOCK_D,), dtype=tl.float32)
+    db = tl.zeros((BLOCK_D,), dtype=tl.float32)
+
+    for t in range(t_start, t_end + 3):
+        in_seq = t < seqlen
+        owned = t < t_end
+        t64 = tl.zeros((), dtype=tl.int64) + t
+        t_safe = tl.minimum(t64, seqlen - 1)
+
+        if in_seq:
+            x_0 = tl.load(
+                x_ptr + (row_base + t_safe) * stride_x_l + offs_d,
+                mask=mask_d,
+                other=0.0,
+                eviction_policy="evict_first",
+            ).to(tl.float32)
+            dy_0 = tl.load(
+                dy_ptr + (row_base + t_safe) * stride_dy_l + offs_d,
+                mask=mask_d,
+                other=0.0,
+                eviction_policy="evict_first",
+            ).to(tl.float32)
+            if HAS_SEQ_IDX:
+                s_0 = tl.load(seq_idx_ptr + row_base + t_safe)
+                v1 = (t >= 1) & (s_m1 == s_0)
+                v2 = v1 & (t >= 2) & (s_m2 == s_0)
+                v3 = v2 & (t >= 3) & (s_m3 == s_0)
+                xm1_m = tl.where(v1, x_m1, 0.0)
+                xm2_m = tl.where(v2, x_m2, 0.0)
+                xm3_m = tl.where(v3, x_m3, 0.0)
+                s_m3 = s_m2
+                s_m2 = s_m1
+                s_m1 = s_0
+            else:
+                v1 = t >= 1
+                v2 = t >= 2
+                v3 = t >= 3
+                xm1_m = x_m1
+                xm2_m = x_m2
+                xm3_m = x_m3
+
+            if HAS_SILU:
+                z = bias + w3 * x_0 + w2 * xm1_m + w1 * xm2_m + w0 * xm3_m
+                sig = tl.sigmoid(z)
+                dz = dy_0 * sig * (1.0 + z * (1.0 - sig))
+            else:
+                dz = dy_0
+
+            if NEEDS_DW:
+                dz_own = tl.where(owned, dz, 0.0)
+                dw0 += dz_own * xm3_m
+                dw1 += dz_own * xm2_m
+                dw2 += dz_own * xm1_m
+                dw3 += dz_own * x_0
+            if NEEDS_DB:
+                db += tl.where(owned, dz, 0.0)
+
+            dx_m3 += tl.where(v3, w0 * dz, 0.0)
+            dx_m2 += tl.where(v2, w1 * dz, 0.0)
+            dx_m1 += tl.where(v1, w2 * dz, 0.0)
+            dx_0 = w3 * dz
+
+            x_m3 = x_m2
+            x_m2 = x_m1
+            x_m1 = x_0
+        else:
+            dx_0 = tl.zeros((BLOCK_D,), dtype=tl.float32)
+
+        if t >= t_start + 3:
+            tl.store(
+                dx_ptr + (row_base + t64 - 3) * stride_dx_l + offs_d,
+                dx_m3.to(dx_ptr.dtype.element_ty),
+                mask=mask_d,
+            )
+
+        dx_m3 = dx_m2
+        dx_m2 = dx_m1
+        dx_m1 = dx_0
+
+    part_id = pid_b * n_l_blocks + pid_l
+    part_stride = (tl.zeros((), dtype=tl.int64) + n_parts) * dim
+    part_row = part_id * dim + offs_d
+    if NEEDS_DW:
+        tl.store(part_ptr + 0 * part_stride + part_row, dw0, mask=mask_d)
+        tl.store(part_ptr + 1 * part_stride + part_row, dw1, mask=mask_d)
+        tl.store(part_ptr + 2 * part_stride + part_row, dw2, mask=mask_d)
+        tl.store(part_ptr + 3 * part_stride + part_row, dw3, mask=mask_d)
+    if NEEDS_DB:
+        tl.store(part_ptr + 4 * part_stride + part_row, db, mask=mask_d)
+
+
+def is_causal_conv1d_supported(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor | None = None,
+    seq_idx: torch.Tensor | None = None,
+    activation: str | None = "silu",
+) -> bool:
+    """Whether the width-4 Triton causal conv1d kernel handles this CUDA layout, dtype and activation."""
+    if not uses_fused_causal_conv1d_kernel():
+        return False
+    if type(x.data) is not torch.Tensor or type(weight.data) is not torch.Tensor:
+        return False
+    if not (x.is_cuda and weight.is_cuda and x.device == weight.device):
+        return False
+    if x.dtype not in _SUPPORTED_DTYPES or weight.dtype not in _SUPPORTED_DTYPES:
+        return False
+    if activation not in _SUPPORTED_ACTIVATIONS:
+        return False
+    if x.ndim != 3 or weight.ndim != 2 or weight.shape != (x.shape[2], _CONV_WIDTH):
+        return False
+    if bias is not None:
+        if (
+            type(bias.data) is not torch.Tensor
+            or not bias.is_cuda
+            or bias.device != x.device
+            or bias.dtype != weight.dtype
+            or bias.ndim != 1
+            or bias.shape[0] != x.shape[2]
+        ):
+            return False
+    if seq_idx is not None:
+        if type(seq_idx.data) is not torch.Tensor or seq_idx.device != x.device or seq_idx.shape != x.shape[:2]:
+            return False
+    return True
+
+
+def causal_conv1d_fwd(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor | None = None,
+    seq_idx: torch.Tensor | None = None,
+    *,
+    activation: str | None = "silu",
+) -> torch.Tensor:
+    """Raw width-4 depthwise causal conv1d (+ optional SiLU) forward on channel-last ``[B, L, D]``."""
+    x_s, stride_x_l = _as_channel_last_strided(x)
+    batch, seqlen, dim = x_s.shape
+    w_c = weight.contiguous()
+    has_bias = bias is not None
+    b_c = bias.contiguous() if has_bias else w_c
+    has_silu = activation in ("silu", "swish")
+    out = torch.empty((batch, seqlen, dim), device=x_s.device, dtype=x_s.dtype)
+    if batch == 0 or seqlen == 0 or dim == 0:
+        return out
+
+    seq_arg, has_seq = _prepare_seq_idx(seq_idx, x_s)
+    dev_idx = x_s.device.index if x_s.is_cuda else -1
+    align_or = (
+        (x_s.data_ptr() | w_c.data_ptr() | b_c.data_ptr() | seq_arg.data_ptr() | out.data_ptr()) & 15
+    ) | ((seqlen | dim | stride_x_l) >> 31)
+    grid = (triton.cdiv(dim, _BLOCK_D), triton.cdiv(seqlen, _BLOCK_L_FWD), batch)
+    key = (_causal_conv1d_fwd_kernel, dev_idx, x_s.dtype, w_c.dtype, b_c.dtype, has_bias, has_silu, has_seq)
+    args = (x_s, w_c, b_c, seq_arg, out, seqlen, dim, stride_x_l, dim)
+    if not try_launch_triton_cached(_causal_conv1d_fwd_kernel, grid, key, dev_idx, align_or, args):
+        launch_triton_kernel(
+            _causal_conv1d_fwd_kernel,
+            grid,
+            key,
+            dev_idx,
+            align_or,
+            args,
+            {
+                "BLOCK_D": _BLOCK_D,
+                "BLOCK_L": _BLOCK_L_FWD,
+                "HAS_BIAS": has_bias,
+                "HAS_SILU": has_silu,
+                "HAS_SEQ_IDX": has_seq,
+                "num_warps": 4,
+            },
+        )
+    return out
+
+
+def causal_conv1d_bwd(
+    dy: torch.Tensor,
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor | None = None,
+    seq_idx: torch.Tensor | None = None,
+    *,
+    activation: str | None = "silu",
+    needs_dw: bool = True,
+    needs_db: bool = True,
+    dx_out: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
+    """Raw width-4 depthwise causal conv1d backward writing ``dx`` directly into ``dx_out`` when given and computing
+    deterministic split-reduction ``dweight``/``dbias``."""
+    x_s, stride_x_l = _as_channel_last_strided(x)
+    dy_s, stride_dy_l = _as_channel_last_strided(dy)
+    batch, seqlen, dim = x_s.shape
+    w_c = weight.contiguous()
+    has_bias = bias is not None
+    b_c = bias.contiguous() if has_bias else w_c
+    compute_db = has_bias and needs_db
+    has_silu = activation in ("silu", "swish")
+
+    if dx_out is not None:
+        if dx_out.dtype != x_s.dtype or dx_out.device != x_s.device:
+            raise ValueError(
+                f"dx_out dtype/device {(dx_out.dtype, dx_out.device)} must match x {(x_s.dtype, x_s.device)}"
+            )
+        stride_dx_l = _require_channel_last_out(dx_out, batch, seqlen, dim)
+        dx = dx_out
+    else:
+        dx = torch.empty((batch, seqlen, dim), device=x_s.device, dtype=x_s.dtype)
+        stride_dx_l = dim
+
+    if batch == 0 or seqlen == 0 or dim == 0:
+        dw = torch.zeros_like(w_c) if needs_dw else None
+        db = torch.zeros_like(b_c) if compute_db else None
+        return dx, dw, db
+
+    max_l_blocks = max(1, _MAX_BWD_TIME_BLOCKS // max(batch, 1))
+    n_l_blocks = min(triton.cdiv(seqlen, _MIN_BWD_TOKENS_PER_BLOCK), max_l_blocks)
+    tokens_per_block = triton.cdiv(seqlen, n_l_blocks)
+    n_l_blocks = triton.cdiv(seqlen, tokens_per_block)
+    n_parts = batch * n_l_blocks
+
+    n_slots = 5 if compute_db else (4 if needs_dw else 0)
+    part_buf = (
+        torch.empty((n_slots, n_parts, dim), device=x_s.device, dtype=torch.float32) if n_slots > 0 else dx
+    )
+
+    seq_arg, has_seq = _prepare_seq_idx(seq_idx, x_s)
+    dev_idx = x_s.device.index if x_s.is_cuda else -1
+    align_or = (
+        (
+            dy_s.data_ptr()
+            | x_s.data_ptr()
+            | w_c.data_ptr()
+            | b_c.data_ptr()
+            | seq_arg.data_ptr()
+            | dx.data_ptr()
+            | part_buf.data_ptr()
+        )
+        & 15
+    ) | ((seqlen | dim | stride_x_l | stride_dy_l | stride_dx_l) >> 31)
+    grid = (triton.cdiv(dim, _BLOCK_D), n_l_blocks, batch)
+    key = (
+        _causal_conv1d_bwd_kernel,
+        dev_idx,
+        x_s.dtype,
+        dy_s.dtype,
+        w_c.dtype,
+        b_c.dtype,
+        has_bias,
+        has_silu,
+        has_seq,
+        needs_dw,
+        compute_db,
+    )
+    args = (
+        dy_s,
+        x_s,
+        w_c,
+        b_c,
+        seq_arg,
+        dx,
+        part_buf,
+        seqlen,
+        dim,
+        stride_x_l,
+        stride_dy_l,
+        stride_dx_l,
+        tokens_per_block,
+        n_l_blocks,
+        n_parts,
+    )
+    if not try_launch_triton_cached(_causal_conv1d_bwd_kernel, grid, key, dev_idx, align_or, args):
+        launch_triton_kernel(
+            _causal_conv1d_bwd_kernel,
+            grid,
+            key,
+            dev_idx,
+            align_or,
+            args,
+            {
+                "BLOCK_D": _BLOCK_D,
+                "HAS_BIAS": has_bias,
+                "HAS_SILU": has_silu,
+                "HAS_SEQ_IDX": has_seq,
+                "NEEDS_DW": needs_dw,
+                "NEEDS_DB": compute_db,
+                "num_warps": 4,
+            },
+        )
+
+    dw = None
+    db = None
+    if needs_dw and compute_db:
+        reduced = part_buf[:, 0, :] if n_parts == 1 else part_buf.sum(dim=1)
+        dw = reduced[:_CONV_WIDTH].T.to(dtype=weight.dtype, memory_format=torch.contiguous_format)
+        db = reduced[_CONV_WIDTH].to(bias.dtype)
+    elif needs_dw:
+        reduced = part_buf[:, 0, :] if n_parts == 1 else part_buf.sum(dim=1)
+        dw = reduced.T.to(dtype=weight.dtype, memory_format=torch.contiguous_format)
+    elif compute_db:
+        db_part = part_buf[_CONV_WIDTH]
+        reduced_b = db_part[0] if n_parts == 1 else db_part.sum(dim=0)
+        db = reduced_b.to(bias.dtype)
+    return dx, dw, db
+
+
+class _CausalConv1dFn(torch.autograd.Function):
+    @staticmethod
+    def forward(
+        ctx,
+        x: torch.Tensor,
+        weight: torch.Tensor,
+        bias: torch.Tensor | None,
+        seq_idx: torch.Tensor | None,
+        activation: str | None,
+    ) -> torch.Tensor:
+        out = causal_conv1d_fwd(x, weight, bias, seq_idx, activation=activation)
+        ctx.save_for_backward(x, weight, bias, seq_idx)
+        ctx.activation = activation
+        return out
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_out: torch.Tensor):
+        x, weight, bias, seq_idx = ctx.saved_tensors
+        dx, dw, db = causal_conv1d_bwd(
+            grad_out,
+            x,
+            weight,
+            bias,
+            seq_idx,
+            activation=ctx.activation,
+            needs_dw=ctx.needs_input_grad[1],
+            needs_db=ctx.needs_input_grad[2],
+        )
+        return dx if ctx.needs_input_grad[0] else None, dw, db, None, None
+
+
+@torch.compiler.disable
+def causal_conv1d(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor | None = None,
+    seq_idx: torch.Tensor | None = None,
+    *,
+    activation: str | None = "silu",
+) -> torch.Tensor:
+    """Width-4 depthwise causal conv1d (+ optional SiLU) on channel-last ``[B, L, D]`` CUDA tensors."""
+    if not torch.is_grad_enabled() or not (
+        x.requires_grad or weight.requires_grad or (bias is not None and bias.requires_grad)
+    ):
+        return causal_conv1d_fwd(x, weight, bias, seq_idx, activation=activation)
+    return _CausalConv1dFn.apply(x, weight, bias, seq_idx, activation)
+
+
+def warm_causal_conv1d_kernels(
+    device: torch.device,
+    x_dtype: torch.dtype,
+    weight_dtype: torch.dtype,
+    conv_dim: int,
+    *,
+    has_bias: bool = True,
+    activation: str | None = "silu",
+) -> None:
+    """Precompile forward and backward width-4 causal conv1d kernels for both plain and ``seq_idx`` calls."""
+    if not uses_fused_causal_conv1d_kernel() or device.type != "cuda":
+        return
+    if x_dtype not in _SUPPORTED_DTYPES or weight_dtype not in _SUPPORTED_DTYPES:
+        return
+    if activation not in _SUPPORTED_ACTIVATIONS:
+        return
+    seqlen = 256
+    for with_seq in (False, True):
+        seq = torch.zeros((1, seqlen), device=device, dtype=torch.int32) if with_seq else None
+        for param_grad in (True, False):
+            x = torch.zeros((1, seqlen, conv_dim), device=device, dtype=x_dtype, requires_grad=True)
+            w = torch.zeros((conv_dim, _CONV_WIDTH), device=device, dtype=weight_dtype, requires_grad=param_grad)
+            b = (
+                torch.zeros((conv_dim,), device=device, dtype=weight_dtype, requires_grad=param_grad)
+                if has_bias
+                else None
+            )
+            with torch.no_grad():
+                causal_conv1d(x, w, b, seq, activation=activation)
+            out = causal_conv1d(x, w, b, seq, activation=activation)
+            out.backward(torch.zeros_like(out))

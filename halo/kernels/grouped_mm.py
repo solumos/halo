@@ -14,10 +14,10 @@ GROUPED_MM_STRIDE_ALIGNMENT_BYTES = 16
 # weight gradient, the weight's input width) or the output width is at most this, else a large one: two per layout.
 GROUPED_MM_SMALL_TILE_DIM = 128
 # Contiguous per-expert ``torch.mm`` beats CUTLASS grouped GEMM when few local experts each receive large slices
-# (e.g. EP8 E=4 at >=16k sorted rows, EP4 E=8 at >=32k sorted rows), where cuBLASLt picks faster tiles.
-_SLICE_MM_MAX_EXPERTS = 8
+# (e.g. EP8 E=4 at >=16k sorted rows, EP4 E=8 at >=24k, EP8 E=16 at >=49k), where cuBLASLt picks faster tiles.
+_SLICE_MM_MAX_EXPERTS = 16
 _SLICE_MM_MIN_ROWS = 16384
-_SLICE_MM_MIN_ROWS_PER_EXPERT = 4096
+_SLICE_MM_MIN_ROWS_PER_EXPERT = 3072
 
 
 def _materialize_broadcast_grad(grad_output: torch.Tensor) -> torch.Tensor:

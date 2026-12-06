@@ -7,6 +7,7 @@ import functools
 import inspect
 import logging
 import os
+import weakref
 
 import torch
 from transformers import PreTrainedModel, masking_utils
@@ -45,6 +46,8 @@ _FA4_VARLEN_SOFTCAP_ATTR = "_halo_fa4_varlen_softcap_refusal"
 _UNPAD_MEMO_ATTR = "_halo_unpad_data"
 _FLASH_MASK_MEMO_ATTR = "_halo_flash_mask"
 _BOOL_MASK_MEMO_ATTR = "_halo_bool_mask"
+_ALL_ONES_MASK_MEMO_ATTR = "_halo_all_ones_mask"
+_RAW_MASK_REF_ATTR = "_halo_raw_mask_ref"
 # On ``position_ids`` and 0-dim ``max_seqlen`` tensors, keyed on ``_version``.
 _PACKED_SEQ_MEMO_ATTR = "_halo_is_packed_sequence"
 _POSIDS_VARLEN_MEMO_ATTR = "_halo_posids_varlen"
@@ -238,8 +241,8 @@ def patch_transformers_flash_mask_memo() -> None:
 
 
 def resolve_flash_mask_check(attention_mask: torch.Tensor | None) -> tuple[torch.Tensor, torch.Tensor] | None:
-    """Launch ``bool_mask.all()`` asynchronously before a pre-model sync so ``ensure_flash_mask_memo`` can populate
-    the all-ones flash mask cache without adding a second mid-forward sync behind ``embed_tokens`` all-gather."""
+    """Launch an all-ones mask check asynchronously before a pre-model sync so ``ensure_flash_mask_memo`` can populate
+    both the flash-mask and recurrent-mask all-ones caches without a mid-forward sync behind ``embed_tokens``."""
     if (
         attention_mask is None
         or not torch.is_tensor(attention_mask)
@@ -251,19 +254,20 @@ def resolve_flash_mask_check(attention_mask: torch.Tensor | None) -> tuple[torch
     ):
         return None
     if attention_mask.dtype == torch.bool:
-        bool_mask = attention_mask
-    else:
-        key = (attention_mask._version, attention_mask.device)
-        memo = getattr(attention_mask, _BOOL_MASK_MEMO_ATTR, None)
-        if memo is None or memo[0] != key:
-            memo = (key, attention_mask.to(dtype=torch.bool))
-            setattr(attention_mask, _BOOL_MASK_MEMO_ATTR, memo)
-        bool_mask = memo[1]
-    return bool_mask, bool_mask.all()
+        return attention_mask, attention_mask.all()
+    raw_version = attention_mask._version
+    key = (raw_version, attention_mask.device)
+    memo = getattr(attention_mask, _BOOL_MASK_MEMO_ATTR, None)
+    if memo is None or memo[0] != key:
+        memo = (key, attention_mask.to(dtype=torch.bool))
+        setattr(attention_mask, _BOOL_MASK_MEMO_ATTR, memo)
+    bool_mask = memo[1]
+    setattr(bool_mask, _RAW_MASK_REF_ATTR, (raw_version, weakref.ref(attention_mask)))
+    return bool_mask, (attention_mask == 1).all()
 
 
 def ensure_flash_mask_memo(bool_mask: torch.Tensor, mask_all: torch.Tensor) -> None:
-    """Record an all-ones 2-D flash mask in ``_FLASH_MASK_MEMO_ATTR`` after ``mask_all`` has synced."""
+    """Record an all-ones 2-D mask in both flash and recurrent mask caches after ``mask_all`` has synced."""
     if bool(mask_all):
         version = bool_mask._version
         memo = getattr(bool_mask, _FLASH_MASK_MEMO_ATTR, None)
@@ -271,6 +275,26 @@ def ensure_flash_mask_memo(bool_mask: torch.Tensor, mask_all: torch.Tensor) -> N
             memo = (version, {})
             setattr(bool_mask, _FLASH_MASK_MEMO_ATTR, memo)
         memo[1][bool_mask.shape[1]] = None
+        setattr(bool_mask, _ALL_ONES_MASK_MEMO_ATTR, version)
+        raw_entry = getattr(bool_mask, _RAW_MASK_REF_ATTR, None)
+        if raw_entry is not None:
+            raw_version, raw_ref = raw_entry
+            raw_mask = raw_ref()
+            if raw_mask is not None and not raw_mask.is_inference() and raw_mask._version == raw_version:
+                setattr(raw_mask, _ALL_ONES_MASK_MEMO_ATTR, raw_version)
+
+
+def is_memoized_all_ones_mask(attention_mask: torch.Tensor | None) -> bool:
+    """True when ``attention_mask`` has already been proven all-ones at its current tensor version."""
+    if attention_mask is None or not torch.is_tensor(attention_mask) or attention_mask.is_inference():
+        return False
+    return getattr(attention_mask, _ALL_ONES_MASK_MEMO_ATTR, None) == attention_mask._version
+
+
+def mark_all_ones_mask(attention_mask: torch.Tensor) -> None:
+    """Record that ``attention_mask`` is all-ones at its current tensor version."""
+    if torch.is_tensor(attention_mask) and not attention_mask.is_inference():
+        setattr(attention_mask, _ALL_ONES_MASK_MEMO_ATTR, attention_mask._version)
 
 
 def _with_varlen_softcap_refusal(fn, varlen: bool):
