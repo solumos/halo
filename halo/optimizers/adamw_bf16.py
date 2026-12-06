@@ -1,7 +1,6 @@
 """AdamW with bf16 master weights and moments (6 B/param), stochastically rounded so a sub-ULP ``lr*step`` update
-and the non-negative second moment stay unbiased. The fused step advances ``_version`` itself, as its Triton stores
-are invisible to ATen and every reader of the counter, autograd's check on saved tensors among them, must see each
-write."""
+and the non-negative second moment stay unbiased. The fused step bumps ``_version`` itself, as its Triton stores are
+invisible to ATen and the low-precision weight cache keys on the counter."""
 
 import functools
 import logging
@@ -18,7 +17,7 @@ import triton.language as tl
 from torch import Tensor
 from torch.distributed.tensor import DTensor
 
-from halo.kernels.triton_launch import launch_triton_kernel, try_launch_triton_cached
+from halo.kernels.triton_launch import launch_triton_kernel, try_direct_launch
 from halo.optimizers.param_groups import decay_groups
 from halo.optimizers.step_skip import DeviceStepSkipMixin, write_unless_skipped
 from halo.optimizers.stochastic_rounding import (
@@ -62,8 +61,9 @@ _ROW_WD_FACTOR = tl.constexpr(5)
 # is off by that rounding over 1 - beta (1.3e-5 relative at beta2 0.999), which the bias correction does not cancel.
 _ROW_ONE_MINUS_BETA1 = tl.constexpr(6)
 _ROW_ONE_MINUS_BETA2 = tl.constexpr(7)
-# Each program binary-searches its launch's first-program row, one probe per halving: 8 probes at this cap.
-_MAX_TENSORS_PER_LAUNCH = 256
+# Each program binary-searches its launch's first-program row, one probe per halving: 9 probes at this cap so
+# 480-tensor bf16 LoRA models finish in a single Triton launch and H2D copy.
+_MAX_TENSORS_PER_LAUNCH = 512
 # FP32 launches pack up to 1024 tensors (10 binary-search probes) so 650-param fp32 models finish in one launch.
 _MAX_FP32_TENSORS_PER_LAUNCH = 1024
 _MAX_RING_TENSORS = max(_MAX_TENSORS_PER_LAUNCH, _MAX_FP32_TENSORS_PER_LAUNCH)
@@ -465,7 +465,7 @@ class _SteadyLaunch(NamedTuple):
     hp_start: int
     total_elems: int
     num_programs: int
-    entries: tuple[tuple[Tensor, Tensor, int, weakref.ref[Tensor], int, weakref.ref[Tensor], int, int, bool, int], ...]
+    entries: tuple[tuple[Tensor, Tensor, int, int, int, int, int, int, bool, int], ...]
     all_plain: bool
     all_dtensor: bool
     g_dtype: torch.dtype
@@ -478,6 +478,8 @@ class _SteadyLaunch(NamedTuple):
     group_runs: tuple[tuple[int, int, int], ...]
     param_indices_u64: np.ndarray | None
     spec_kwargs: dict[str, Any]
+    spec_key: tuple
+    slot_views: dict[int, list[tuple[Tensor, np.ndarray, np.ndarray, Tensor, Tensor, Tensor] | None]]
 
 
 class _StepPlan(NamedTuple):
@@ -488,6 +490,10 @@ class _StepPlan(NamedTuple):
     zero_numel_params: tuple[Tensor, ...]
     fused_params: list[Tensor]
     launches: tuple[_SteadyLaunch, ...]
+    state_alive: list[bool]
+    state_refs: tuple[weakref.ref[Tensor], ...]
+    has_fp32: bool
+    has_bf16: bool
 
 
 class _PinnedTableRing:
@@ -506,9 +512,13 @@ class _PinnedTableRing:
         self._host_fp32_nps = [slot.view(torch.float32).numpy() for slot in self._host_slots]
         self._cursor = 0
 
-    def next_slot(self) -> tuple[Tensor, memoryview, np.ndarray, np.ndarray, Tensor]:
+    def next_slot_index(self) -> int:
         slot = self._cursor
         self._cursor = (slot + 1) % _PINNED_RING_SLOTS
+        return slot
+
+    def next_slot(self) -> tuple[Tensor, memoryview, np.ndarray, np.ndarray, Tensor]:
+        slot = self.next_slot_index()
         return (
             self._host_slots[slot],
             self._host_mvs[slot],
@@ -516,6 +526,17 @@ class _PinnedTableRing:
             self._host_fp32_nps[slot],
             self._dev_slots[slot],
         )
+
+    def build_slot_view(
+        self, slot: int, n_upd: int, idx_elems: int, hp_start: int, total_elems: int
+    ) -> tuple[Tensor, np.ndarray, np.ndarray, Tensor, Tensor, Tensor]:
+        host_used = self._host_slots[slot][:total_elems]
+        host_i64 = self._host_i64_nps[slot]
+        host_hp = self._host_fp32_nps[slot][hp_start * 2 : total_elems * 2].reshape(_HPARAM_ROWS, n_upd)
+        dev_used = self._dev_slots[slot][:total_elems]
+        dev_index = dev_used[:idx_elems].view(_INDEX_ROWS, n_upd)
+        dev_hparams = dev_used[hp_start:].view(torch.float32).view(_HPARAM_ROWS, n_upd)
+        return host_used, host_i64, host_hp, dev_used, dev_index, dev_hparams
 
 
 def _step_hparams(group: dict, step: int) -> tuple[float, float, float, float, float, float]:
@@ -781,6 +802,12 @@ def _build_step_plan(
             flat_index[id(p)] = idx_counter
             idx_counter += 1
 
+    state_alive = [True]
+
+    def _mark_dead(_ref, flag: list[bool] = state_alive) -> None:
+        flag[0] = False
+
+    state_refs: list[weakref.ref[Tensor]] = []
     launches: list[_SteadyLaunch] = []
     for updates, group_indices, param_indices, scale_slot in recorded_launches:
         n_upd = len(updates)
@@ -804,9 +831,7 @@ def _build_step_plan(
         r5 = 5 * n_upd
         r6 = 6 * n_upd
 
-        entries: list[
-            tuple[Tensor, Tensor, int, weakref.ref[Tensor], int, weakref.ref[Tensor], int, int, bool, int]
-        ] = []
+        entries: list[tuple[Tensor, Tensor, int, int, int, int, int, int, bool, int]] = []
         any_plain = False
         any_dtensor = False
         num_programs = 0
@@ -814,6 +839,10 @@ def _build_step_plan(
             p = update.param
             p_t, _, ea_t, easq_t = update.tensors
             st = state[p]
+            ea_obj = st["exp_avg"]
+            easq_obj = st["exp_avg_sq"]
+            state_refs.append(weakref.ref(ea_obj, _mark_dead))
+            state_refs.append(weakref.ref(easq_obj, _mark_dead))
             n = p_t.numel()
             p_ptr = p_t.data_ptr()
             ea_ptr = ea_t.data_ptr()
@@ -834,9 +863,9 @@ def _build_step_plan(
                     p,
                     p_t,
                     p_ptr,
-                    weakref.ref(st["exp_avg"]),
+                    id(ea_obj),
                     ea_ptr,
-                    weakref.ref(st["exp_avg_sq"]),
+                    id(easq_obj),
                     easq_ptr,
                     n,
                     is_dt,
@@ -855,19 +884,32 @@ def _build_step_plan(
             start = end
 
         table_size = _launch_cap(dev, is_fp32)
+        dev_idx = dev.index if dev.type == "cuda" and dev.index is not None else -1
+        divisible = updates[0].divisible
         spec_kwargs: dict[str, Any] = {
             "TABLE_SIZE": table_size,
             "BLOCKS_PER_PROGRAM": blocks_per_prog,
             "BLOCK_SIZE": SR_BLOCK_SIZE,
             "num_warps": _ADAM_FP32_NUM_WARPS if is_fp32 else _ADAM_NUM_WARPS,
             "maxnreg": _ADAM_FP32_MAX_REGISTERS if is_fp32 else _ADAM_MAX_REGISTERS,
-            **_specialization([updates[0].divisible]),
+            **_specialization([divisible]),
         }
+        spec_key = (
+            dev_idx,
+            is_fp32,
+            table_size,
+            blocks_per_prog,
+            p0.dtype,
+            g0.dtype,
+            ea0.dtype,
+            easq0.dtype,
+            divisible,
+        )
         grad_offs_buf = np.zeros(n_upd, dtype=np.int64)
         launches.append(
             _SteadyLaunch(
                 device=dev,
-                device_index=dev.index if dev.type == "cuda" and dev.index is not None else -1,
+                device_index=dev_idx,
                 table_size=table_size,
                 is_fp32=is_fp32,
                 scale_slot=scale_slot,
@@ -882,15 +924,19 @@ def _build_step_plan(
                 g_dtype=g0.dtype,
                 g_elem_mask=s_g - 1,
                 g_elem_shift=s_g.bit_length() - 1,
-                g_aligned=updates[0].divisible[2],
+                g_aligned=divisible[2],
                 static_idx_np=static_idx_np,
                 grad_offs_buf=grad_offs_buf,
                 grad_offs_mv=memoryview(grad_offs_buf),
                 group_runs=tuple(runs),
                 param_indices_u64=None if is_fp32 else np.array(param_indices, dtype=np.uint64),
                 spec_kwargs=spec_kwargs,
+                spec_key=spec_key,
+                slot_views={},
             )
         )
+    has_fp32 = any(launch.is_fp32 for launch in launches)
+    has_bf16 = any(not launch.is_fp32 for launch in launches)
     return _StepPlan(
         group_params=tuple(tuple(group["params"]) for group in param_groups),
         param_scale_subsets=param_scale_subsets,
@@ -899,16 +945,20 @@ def _build_step_plan(
         zero_numel_params=tuple(zero_numel_params),
         fused_params=list(fused_params),
         launches=tuple(launches),
+        state_alive=state_alive,
+        state_refs=tuple(state_refs),
+        has_fp32=has_fp32,
+        has_bf16=has_bf16,
     )
 
 
 def _pack_steady_launch_tables(
     launch: _SteadyLaunch,
-    group_hp: Sequence[np.ndarray | None],
+    group_hp: Sequence[tuple[float, ...] | None],
     group_has_wd: Sequence[bool],
     group_step_seeds: Sequence[int],
     host_i64_np: np.ndarray,
-    fp32_np: np.ndarray,
+    hp_np: np.ndarray,
 ) -> bool:
     """Fill a steady-state launch's packed staging buffer and return whether any group has non-zero weight decay."""
     n_upd = launch.n_upd
@@ -925,12 +975,19 @@ def _pack_steady_launch_tables(
                 seed_row[start:end] = sr_first_seeds(group_step_seeds[group_idx], indices_u64[start:end])
     r4 = 4 * n_upd
     host_i64_np[r4 : r4 + n_upd] = launch.grad_offs_buf
-    hp_np = fp32_np[launch.hp_start * 2 : launch.total_elems * 2].reshape(_HPARAM_ROWS, n_upd)
     has_wd = False
     for group_idx, start, end in launch.group_runs:
         if group_has_wd[group_idx]:
             has_wd = True
-        hp_np[:, start:end] = group_hp[group_idx]
+        hp = group_hp[group_idx]
+        hp_np[0, start:end] = hp[0]
+        hp_np[1, start:end] = hp[1]
+        hp_np[2, start:end] = hp[2]
+        hp_np[3, start:end] = hp[3]
+        hp_np[4, start:end] = hp[4]
+        hp_np[5, start:end] = hp[5]
+        hp_np[6, start:end] = hp[6]
+        hp_np[7, start:end] = hp[7]
     return has_wd
 
 
@@ -1021,6 +1078,12 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
         self._step_plan = None
         self._param_cache.clear()
         super().load_state_dict(state_dict)
+
+    def settle_step(self, skipped: bool) -> None:
+        if skipped:
+            self._step_plan = None
+            self._param_cache.clear()
+        super().settle_step(skipped)
 
     def defer_grad_scale(self, scale: Tensor) -> None:
         """Multiply every gradient by ``scale`` (a device fp32 scalar) once, inside the next :meth:`step`. Each is
@@ -1374,6 +1437,9 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
         plan = self._step_plan
         if plan is None or _launch_fused is not _DEFAULT_LAUNCH_FUSED:
             return False
+        if not plan.state_alive[0]:
+            self._step_plan = None
+            return False
         if len(param_grad_scales) != len(plan.param_scale_subsets):
             self._step_plan = None
             return False
@@ -1393,33 +1459,37 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
             return False
         state = self.state
         group_steps: list[int] = []
-        group_states: list[list[dict[str, Any]]] = []
+        group_slices: list[tuple[int, int]] = []
         all_states: list[dict[str, Any]] = []
-        for group, exp_params in zip(groups, plan.group_params, strict=True):
-            g_params = group["params"]
-            if len(g_params) != len(exp_params):
-                self._step_plan = None
-                return False
-            g_step: int | None = None
-            g_sts: list[dict[str, Any]] = []
-            for p, exp_p in zip(g_params, exp_params, strict=True):
-                if p is not exp_p:
+        append_state = all_states.append
+        try:
+            for group, exp_params in zip(groups, plan.group_params, strict=True):
+                g_params = group["params"]
+                if len(g_params) != len(exp_params):
                     self._step_plan = None
                     return False
-                st = state.get(p)
-                if st is None or len(st) <= 1 or "step" not in st:
-                    self._step_plan = None
-                    return False
-                s = st["step"]
-                if g_step is None:
-                    g_step = s
-                elif s != g_step:
-                    self._step_plan = None
-                    return False
-                g_sts.append(st)
-                all_states.append(st)
-            group_steps.append(0 if g_step is None else g_step + 1)
-            group_states.append(g_sts)
+                start_idx = len(all_states)
+                g_step = -1
+                for p, exp_p in zip(g_params, exp_params, strict=True):
+                    if p is not exp_p:
+                        self._step_plan = None
+                        return False
+                    st = state[p]
+                    if len(st) <= 1:
+                        self._step_plan = None
+                        return False
+                    s = st["step"]
+                    if g_step < 0:
+                        g_step = s
+                    elif s != g_step:
+                        self._step_plan = None
+                        return False
+                    append_state(st)
+                group_steps.append(0 if g_step < 0 else g_step + 1)
+                group_slices.append((start_idx, len(all_states)))
+        except KeyError:
+            self._step_plan = None
+            return False
 
         for p in plan.no_grad_params:
             if p.grad is not None:
@@ -1432,89 +1502,192 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                 return False
 
         launch_payloads: list[tuple[Tensor, Tensor, Tensor, Tensor]] = []
-        for launch in plan.launches:
-            if _launch_cap(launch.device, launch.is_fp32) != launch.table_size:
-                self._step_plan = None
-                return False
-            g_dtype = launch.g_dtype
-            dev = launch.device
-            is_cuda_dev = dev.type == "cuda"
-            dev_idx = launch.device_index
-            g_mask = launch.g_elem_mask
-            g_shift = launch.g_elem_shift
-            g_aligned = launch.g_aligned
-            g0_local: Tensor | None = None
-            ea0_local: Tensor | None = None
-            easq0_local: Tensor | None = None
-            b_g = 0
-            grad_offs_mv = launch.grad_offs_mv
-            grad_offs_mv[0] = 0
-            all_plain = launch.all_plain
-            all_dtensor = launch.all_dtensor
-            for i, (p, p_local, p_ptr, ea_ref, ea_ptr, easq_ref, easq_ptr, numel, is_dt, flat_idx) in enumerate(
-                launch.entries
-            ):
-                g = p.grad
-                if g is None:
+        tensor_type = torch.Tensor
+        dtensor_type = DTensor
+        try:
+            for launch in plan.launches:
+                if _launch_cap(launch.device, launch.is_fp32) != launch.table_size:
                     self._step_plan = None
                     return False
-                st = all_states[flat_idx]
-                ea = st.get("exp_avg")
-                easq = st.get("exp_avg_sq")
-                if ea is not ea_ref() or easq is not easq_ref():
+                g_dtype = launch.g_dtype
+                dev = launch.device
+                is_cuda_dev = dev.type == "cuda"
+                dev_idx = launch.device_index
+                g_mask = launch.g_elem_mask
+                g_shift = launch.g_elem_shift
+                g_aligned = launch.g_aligned
+                grad_offs_mv = launch.grad_offs_mv
+                grad_offs_mv[0] = 0
+                entries = launch.entries
+                p0, p0_local, p0_ptr, ea0_id, ea0_ptr, easq0_id, easq0_ptr, numel0, is_dt0, flat_idx0 = entries[0]
+                g0 = p0.grad
+                if g0 is None:
                     self._step_plan = None
                     return False
-                if all_plain or (not all_dtensor and not is_dt):
-                    ea_local = ea
-                    easq_local = easq
-                    gl = g if type(g) is torch.Tensor else to_local(g)
-                else:
-                    if p._local_tensor is not p_local:
+                st0 = all_states[flat_idx0]
+                ea0 = st0["exp_avg"]
+                easq0 = st0["exp_avg_sq"]
+                if id(ea0) != ea0_id or id(easq0) != easq0_id:
+                    self._step_plan = None
+                    return False
+                if is_dt0:
+                    if p0._local_tensor is not p0_local:
                         self._step_plan = None
                         return False
-                    ea_local = ea._local_tensor
-                    easq_local = easq._local_tensor
-                    gl = g._local_tensor if type(g) is DTensor else to_local(g)
+                    ea0_local = ea0._local_tensor
+                    easq0_local = easq0._local_tensor
+                    g0_local = g0._local_tensor if type(g0) is dtensor_type else to_local(g0)
+                else:
+                    ea0_local = ea0
+                    easq0_local = easq0
+                    g0_local = g0 if type(g0) is tensor_type else to_local(g0)
                 if (
-                    p_local.data_ptr() != p_ptr
-                    or ea_local.data_ptr() != ea_ptr
-                    or easq_local.data_ptr() != easq_ptr
-                    or gl.dtype is not g_dtype
-                    or (gl.get_device() != dev_idx if is_cuda_dev else gl.device != dev)
-                    or gl.numel() != numel
-                    or not gl.is_contiguous()
+                    p0_local.data_ptr() != p0_ptr
+                    or ea0_local.data_ptr() != ea0_ptr
+                    or easq0_local.data_ptr() != easq0_ptr
+                    or g0_local.dtype is not g_dtype
+                    or (g0_local.get_device() != dev_idx if is_cuda_dev else g0_local.device != dev)
+                    or g0_local.numel() != numel0
+                    or not g0_local.is_contiguous()
                 ):
                     self._step_plan = None
                     return False
-                g_ptr = gl.data_ptr()
-                if ((g_ptr & 15) == 0) != g_aligned:
+                b_g = g0_local.data_ptr()
+                if ((b_g & 15) == 0) != g_aligned:
                     self._step_plan = None
                     return False
-                if i == 0:
-                    g0_local = gl
-                    ea0_local = ea_local
-                    easq0_local = easq_local
-                    b_g = g_ptr
-                else:
-                    diff = g_ptr - b_g
-                    if diff & g_mask:
-                        self._step_plan = None
-                        return False
-                    grad_offs_mv[i] = diff >> g_shift
-            launch_payloads.append((launch.entries[0][1], g0_local, ea0_local, easq0_local))
+
+                if launch.n_upd > 1:
+                    if launch.all_plain and g_aligned and is_cuda_dev:
+                        g_or = b_g
+                        for i in range(1, launch.n_upd):
+                            p, p_local, p_ptr, ea_id, ea_ptr, easq_id, easq_ptr, numel, _, flat_idx = entries[i]
+                            g = p.grad
+                            if g is None:
+                                self._step_plan = None
+                                return False
+                            st = all_states[flat_idx]
+                            ea = st["exp_avg"]
+                            easq = st["exp_avg_sq"]
+                            if id(ea) != ea_id or id(easq) != easq_id:
+                                self._step_plan = None
+                                return False
+                            gl = g if type(g) is tensor_type else to_local(g)
+                            if (
+                                p_local.data_ptr() != p_ptr
+                                or ea.data_ptr() != ea_ptr
+                                or easq.data_ptr() != easq_ptr
+                                or gl.dtype is not g_dtype
+                                or gl.get_device() != dev_idx
+                                or gl.numel() != numel
+                                or not gl.is_contiguous()
+                            ):
+                                self._step_plan = None
+                                return False
+                            g_ptr = gl.data_ptr()
+                            g_or |= g_ptr
+                            grad_offs_mv[i] = (g_ptr - b_g) >> g_shift
+                        if g_or & 15:
+                            self._step_plan = None
+                            return False
+                    elif launch.all_dtensor and g_aligned and is_cuda_dev:
+                        g_or = b_g
+                        for i in range(1, launch.n_upd):
+                            p, p_local, p_ptr, ea_id, ea_ptr, easq_id, easq_ptr, numel, _, flat_idx = entries[i]
+                            g = p.grad
+                            if g is None or p._local_tensor is not p_local:
+                                self._step_plan = None
+                                return False
+                            st = all_states[flat_idx]
+                            ea = st["exp_avg"]
+                            easq = st["exp_avg_sq"]
+                            if id(ea) != ea_id or id(easq) != easq_id:
+                                self._step_plan = None
+                                return False
+                            gl = g._local_tensor if type(g) is dtensor_type else to_local(g)
+                            if (
+                                p_local.data_ptr() != p_ptr
+                                or ea._local_tensor.data_ptr() != ea_ptr
+                                or easq._local_tensor.data_ptr() != easq_ptr
+                                or gl.dtype is not g_dtype
+                                or gl.get_device() != dev_idx
+                                or gl.numel() != numel
+                                or not gl.is_contiguous()
+                            ):
+                                self._step_plan = None
+                                return False
+                            g_ptr = gl.data_ptr()
+                            g_or |= g_ptr
+                            grad_offs_mv[i] = (g_ptr - b_g) >> g_shift
+                        if g_or & 15:
+                            self._step_plan = None
+                            return False
+                    else:
+                        g_or = b_g if g_aligned else 0
+                        for i in range(1, launch.n_upd):
+                            p, p_local, p_ptr, ea_id, ea_ptr, easq_id, easq_ptr, numel, is_dt, flat_idx = entries[i]
+                            g = p.grad
+                            if g is None:
+                                self._step_plan = None
+                                return False
+                            st = all_states[flat_idx]
+                            ea = st["exp_avg"]
+                            easq = st["exp_avg_sq"]
+                            if id(ea) != ea_id or id(easq) != easq_id:
+                                self._step_plan = None
+                                return False
+                            if is_dt:
+                                if p._local_tensor is not p_local:
+                                    self._step_plan = None
+                                    return False
+                                ea_local = ea._local_tensor
+                                easq_local = easq._local_tensor
+                                gl = g._local_tensor if type(g) is dtensor_type else to_local(g)
+                            else:
+                                ea_local = ea
+                                easq_local = easq
+                                gl = g if type(g) is tensor_type else to_local(g)
+                            if (
+                                p_local.data_ptr() != p_ptr
+                                or ea_local.data_ptr() != ea_ptr
+                                or easq_local.data_ptr() != easq_ptr
+                                or gl.dtype is not g_dtype
+                                or (gl.get_device() != dev_idx if is_cuda_dev else gl.device != dev)
+                                or gl.numel() != numel
+                                or not gl.is_contiguous()
+                            ):
+                                self._step_plan = None
+                                return False
+                            g_ptr = gl.data_ptr()
+                            if g_aligned:
+                                g_or |= g_ptr
+                                grad_offs_mv[i] = (g_ptr - b_g) >> g_shift
+                            else:
+                                diff = g_ptr - b_g
+                                if (g_ptr & 15) == 0 or (diff & g_mask):
+                                    self._step_plan = None
+                                    return False
+                                grad_offs_mv[i] = diff >> g_shift
+                        if g_aligned and (g_or & 15):
+                            self._step_plan = None
+                            return False
+                launch_payloads.append((p0_local, g0_local, ea0_local, easq0_local))
+        except KeyError:
+            self._step_plan = None
+            return False
 
         # Every check passed without side effects: commit step counts and dispatch all launches.
         skip = self._take_step_skip(groups, step_only_verified=True)
-        for g_sts, new_step in zip(group_states, group_steps, strict=True):
-            for st in g_sts:
-                st["step"] = new_step
+        for (start_idx, end_idx), new_step in zip(group_slices, group_steps, strict=True):
+            for idx in range(start_idx, end_idx):
+                all_states[idx]["step"] = new_step
 
-        group_hp_fp32: list[np.ndarray | None] = []
-        group_hp_bf16: list[np.ndarray | None] = []
+        group_hp_fp32: list[tuple[float, ...] | None] = []
+        group_hp_bf16: list[tuple[float, ...] | None] = []
         group_has_wd: list[bool] = []
         group_step_seeds: list[int] = []
-        has_fp32 = any(launch.is_fp32 for launch in plan.launches)
-        has_bf16 = any(not launch.is_fp32 for launch in plan.launches)
+        has_fp32 = plan.has_fp32
+        has_bf16 = plan.has_bf16
         for group, new_step in zip(groups, group_steps, strict=True):
             if new_step == 0:
                 group_hp_fp32.append(None)
@@ -1527,44 +1700,45 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
             omb2 = 1.0 - beta2
             group_has_wd.append(wd_factor != 1.0)
             if has_fp32:
-                group_hp_fp32.append(
-                    np.array(
-                        (beta1, beta2, step_size, 1.0 / bc2_sqrt, eps, wd_factor, omb1, omb2), dtype=np.float32
-                    ).reshape(_HPARAM_ROWS, 1)
-                )
+                group_hp_fp32.append((beta1, beta2, step_size, 1.0 / bc2_sqrt, eps, wd_factor, omb1, omb2))
             if has_bf16:
-                group_hp_bf16.append(
-                    np.array(
-                        (beta1, beta2, step_size, bc2_sqrt, eps, wd_factor, omb1, omb2), dtype=np.float32
-                    ).reshape(_HPARAM_ROWS, 1)
-                )
+                group_hp_bf16.append((beta1, beta2, step_size, bc2_sqrt, eps, wd_factor, omb1, omb2))
                 group_step_seeds.append(sr_step_seed(_SR_KEY, new_step))
 
         table_rings = self._table_rings
         slot_scale_cache: dict[tuple[torch.device, int], Tensor | None] = {}
+        has_skip = skip is not None
+        skip_ptr_align = skip.data_ptr() if has_skip else 0
         for launch, (p0_local, g0_local, ea0_local, easq0_local) in zip(plan.launches, launch_payloads, strict=True):
             n_upd = launch.n_upd
             group_hp = group_hp_fp32 if launch.is_fp32 else group_hp_bf16
             ring = self._get_table_ring(launch.device, table_rings)
             if ring is not None and n_upd <= _MAX_RING_TENSORS:
-                host_buf, _, host_i64_np, fp32_np, dev_slot = ring.next_slot()
+                ring_id = id(ring)
+                views = launch.slot_views.get(ring_id)
+                if views is None:
+                    views = [None] * _PINNED_RING_SLOTS
+                    launch.slot_views[ring_id] = views
+                slot_idx = ring.next_slot_index()
+                slot_view = views[slot_idx]
+                if slot_view is None:
+                    slot_view = ring.build_slot_view(
+                        slot_idx, n_upd, launch.idx_elems, launch.hp_start, launch.total_elems
+                    )
+                    views[slot_idx] = slot_view
+                host_used, host_i64_np, hp_np, dev_used, index, hparams = slot_view
                 has_wd = _pack_steady_launch_tables(
-                    launch, group_hp, group_has_wd, group_step_seeds, host_i64_np, fp32_np
+                    launch, group_hp, group_has_wd, group_step_seeds, host_i64_np, hp_np
                 )
-                dev_buf = dev_slot[: launch.total_elems]
-                dev_buf.copy_(host_buf[: launch.total_elems], non_blocking=True)
-                index = dev_buf[: launch.idx_elems].view(_INDEX_ROWS, n_upd)
-                hparams = dev_buf[launch.hp_start :].view(torch.float32).view(_HPARAM_ROWS, n_upd)
+                dev_used.copy_(host_used, non_blocking=True)
             else:
                 packed = torch.empty(launch.total_elems, dtype=torch.int64)
                 host_i64_np = packed.numpy()
+                hp_np = (
+                    packed[launch.hp_start : launch.total_elems].view(torch.float32).view(_HPARAM_ROWS, n_upd).numpy()
+                )
                 has_wd = _pack_steady_launch_tables(
-                    launch,
-                    group_hp,
-                    group_has_wd,
-                    group_step_seeds,
-                    host_i64_np,
-                    packed.view(torch.float32).numpy(),
+                    launch, group_hp, group_has_wd, group_step_seeds, host_i64_np, hp_np
                 )
                 index = (
                     packed[: launch.idx_elems]
@@ -1587,9 +1761,22 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                 param_scale_values,
                 slot_scale_cache,
             )
-            scale_arg = eff_scale if eff_scale is not None else g0_local
-            skip_arg = skip if skip is not None else g0_local
-            dev_idx = launch.device.index if launch.device.type == "cuda" else -1
+            has_grad_scale = eff_scale is not None
+            scale_arg = eff_scale if has_grad_scale else g0_local
+            skip_arg = skip if has_skip else g0_local
+            kernel = _adam_fp32_kernel if launch.is_fp32 else _adam_bf16_sr_kernel
+            runtime_args = (
+                p0_local,
+                g0_local,
+                ea0_local,
+                easq0_local,
+                index,
+                hparams,
+                n_upd,
+                scale_arg,
+                skip_arg,
+            )
+            dev_idx = launch.device_index
             align_or = (
                 (
                     p0_local.data_ptr()
@@ -1598,76 +1785,37 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                     | easq0_local.data_ptr()
                     | index.data_ptr()
                     | hparams.data_ptr()
-                    | scale_arg.data_ptr()
-                    | skip_arg.data_ptr()
+                    | (eff_scale.data_ptr() if has_grad_scale else 0)
+                    | skip_ptr_align
                 )
                 & 15
             ) | (n_upd >> 31)
-            k_grid = (launch.num_programs,)
-            k_args = (p0_local, g0_local, ea0_local, easq0_local, index, hparams, n_upd, scale_arg, skip_arg)
-            spec_items = tuple(launch.spec_kwargs.items())
-            if launch.is_fp32:
-                k_key = (
-                    _adam_fp32_kernel,
+            cache_key = (
+                kernel,
+                launch.spec_key,
+                has_grad_scale,
+                scale_arg.dtype,
+                has_skip,
+                skip_arg.dtype,
+                has_wd if launch.is_fp32 else False,
+            )
+            if not try_direct_launch(kernel, launch.num_programs, 1, 1, cache_key, dev_idx, align_or, runtime_args):
+                constexpr_kwargs = {
+                    "HAS_GRAD_SCALE": has_grad_scale,
+                    "HAS_SKIP": has_skip,
+                    **launch.spec_kwargs,
+                }
+                if launch.is_fp32:
+                    constexpr_kwargs["HAS_WEIGHT_DECAY"] = has_wd
+                launch_triton_kernel(
+                    kernel,
+                    (launch.num_programs,),
+                    cache_key,
                     dev_idx,
-                    p0_local.dtype,
-                    g0_local.dtype,
-                    ea0_local.dtype,
-                    easq0_local.dtype,
-                    index.dtype,
-                    hparams.dtype,
-                    scale_arg.dtype,
-                    skip_arg.dtype,
-                    eff_scale is not None,
-                    skip is not None,
-                    has_wd,
-                    spec_items,
+                    align_or,
+                    runtime_args,
+                    constexpr_kwargs,
                 )
-                if not try_launch_triton_cached(_adam_fp32_kernel, k_grid, k_key, dev_idx, align_or, k_args):
-                    launch_triton_kernel(
-                        _adam_fp32_kernel,
-                        k_grid,
-                        k_key,
-                        dev_idx,
-                        align_or,
-                        k_args,
-                        {
-                            "HAS_GRAD_SCALE": eff_scale is not None,
-                            "HAS_SKIP": skip is not None,
-                            "HAS_WEIGHT_DECAY": has_wd,
-                            **launch.spec_kwargs,
-                        },
-                    )
-            else:
-                k_key = (
-                    _adam_bf16_sr_kernel,
-                    dev_idx,
-                    p0_local.dtype,
-                    g0_local.dtype,
-                    ea0_local.dtype,
-                    easq0_local.dtype,
-                    index.dtype,
-                    hparams.dtype,
-                    scale_arg.dtype,
-                    skip_arg.dtype,
-                    eff_scale is not None,
-                    skip is not None,
-                    spec_items,
-                )
-                if not try_launch_triton_cached(_adam_bf16_sr_kernel, k_grid, k_key, dev_idx, align_or, k_args):
-                    launch_triton_kernel(
-                        _adam_bf16_sr_kernel,
-                        k_grid,
-                        k_key,
-                        dev_idx,
-                        align_or,
-                        k_args,
-                        {
-                            "HAS_GRAD_SCALE": eff_scale is not None,
-                            "HAS_SKIP": skip is not None,
-                            **launch.spec_kwargs,
-                        },
-                    )
         if plan.fused_params:
             torch.autograd.graph.increment_version(plan.fused_params)
         return True

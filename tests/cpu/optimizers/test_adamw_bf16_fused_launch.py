@@ -406,7 +406,8 @@ def test_step_launches_full_chunks_from_each_steps_tensors(monkeypatch, capabili
     )
     monkeypatch.setattr(torch.Tensor, "pin_memory", lambda self: self)
     # Two full launches of the aligned key go out mid-step and leave it empty; the odd-sized key ends partial.
-    sizes = [32] * 250 + [33] * 5 + [0] + [32] * 262 + [33] * 5
+    cap = _MAX_TENSORS_PER_LAUNCH
+    sizes = [32] * (cap - 6) + [33] * 5 + [0] + [32] * (cap + 6) + [33] * 5
     params = [_CudaParameter(torch.zeros(n, dtype=torch.bfloat16)) for n in sizes]
     optimizer = AdamWBF16([(f"w{i}", p) for i, p in enumerate(params)], lr=1e-2)
 
@@ -867,6 +868,21 @@ def test_defer_param_grad_scale_composes_and_reuses_steady_plan(monkeypatch, cap
     opt.step()
     assert opt._step_plan is plan1
     assert {r[1] for r in recorded} == {0.5, 0.125}
+
+
+def test_adamw_bf16_settle_step_skipped_clears_caches():
+    p = torch.nn.Parameter(torch.ones(16, dtype=torch.bfloat16))
+    p.grad = torch.ones_like(p)
+    opt = AdamWBF16([{"params": [p], "param_names": ["w"]}], lr=1e-2)
+    opt.step()
+    opt.skip_next_step_if(torch.tensor(True))
+    opt.step()
+    opt._param_cache[id(p)] = object()
+    opt._step_plan = object()
+    opt.settle_step(True)
+    assert opt.state[p]["step"] == 1
+    assert opt._step_plan is None
+    assert not opt._param_cache
 
 
 if __name__ == "__main__":
