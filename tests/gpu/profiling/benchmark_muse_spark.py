@@ -35,6 +35,7 @@ from halo.kernels.muse_spark import (
     rms_norm_residual_gate,
     rms_norm_residual_gate_centered_norm,
     rms_norm_sigmoid_gate,
+    rms_norm_sigmoid_gate_lora_a,
     split3_bf16_weight,
     split3_fp32_linear,
 )
@@ -129,6 +130,10 @@ def _sum_quad(fn):
 
 def _eager_o_norm_gate(post_attn, q_raw, g_raw, tokens):
     return post_attn(q_raw).reshape(1, tokens, -1) * torch.sigmoid(g_raw)
+
+
+def _o_norm_gate_lora_a_out(q_raw, g_raw, a_w, split_h):
+    return rms_norm_sigmoid_gate_lora_a(q_raw, g_raw, a_w, 1e-5, split_h=split_h)[0]
 
 
 def _eager_head(lm_head, x_h, targets):
@@ -323,6 +328,19 @@ def _bench_for_tokens(tokens: int, calls: int, modules: dict[str, nn.Module], dt
     }
     _report("o_norm+gate+o_proj_lora [T,8192]", e_og_o, f_og_o, 62)
 
+    o_a_w = attn_lora.o_proj.lora_A["default"].weight.detach().to(dtype).contiguous()
+    for split_h in (1, 2, 4, 8):
+        f_sh = _time_fwd_bwd(
+            functools.partial(_o_norm_gate_lora_a_out, q_raw, g_raw, o_a_w, split_h),
+            (q_raw, g_raw),
+            calls,
+        )
+        print(
+            f"  o_norm+gate+lora_a split_h={split_h:<2d}  fwd {f_sh['fwd_ms']:5.3f} ms  bwd {f_sh['bwd_ms']:5.3f} ms  "
+            f"tot {f_sh['fwd_ms'] + f_sh['bwd_ms']:5.3f} ms",
+            flush=True,
+        )
+
     w_router = modules["router_w"]
     w_cat3 = modules["router_w_cat3"]
     e_rtr = _time_fwd_bwd(functools.partial(_eager_fp32_router, x_h, w_router), (x_h,), calls)
@@ -349,10 +367,16 @@ def _bench_for_tokens(tokens: int, calls: int, modules: dict[str, nn.Module], dt
     f7m = _time_fwd_bwd(functools.partial(_fused_head, lm_head, x_h, masked_targets), (x_h,), max(3, calls // 3))
     _report("lm_head_softcap_50% [T,202048]", e7, f7m, 1)
 
+    odd_targets = torch.full_like(targets, -100)
+    odd_valid = (int(tokens * 0.483) | 1)
+    odd_targets[:odd_valid] = targets[:odd_valid]
+    f7o = _time_fwd_bwd(functools.partial(_fused_head, lm_head, x_h, odd_targets), (x_h,), max(3, calls // 3))
+    _report(f"lm_head_softcap_odd({odd_valid}) [T,202k]", e7, f7o, 1)
+
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--tokens", type=int, nargs="+", default=[4096, 8192])
+    parser.add_argument("--tokens", type=int, nargs="+", default=[1024, 2048, 4096, 8192])
     parser.add_argument("--calls", type=int, default=15)
     args = parser.parse_args()
 

@@ -20,6 +20,7 @@ from transformers.models.muse_spark.modeling_muse_spark import (
     MuseSparkTextInputScaledRMSNorm,
 )
 
+from halo.kernels import muse_spark as ms_kernels
 from halo.model_loading.liger import cross_entropy as liger_ce
 from halo.models import kernel_warmups
 from halo.models.families import muse_spark as family
@@ -205,6 +206,15 @@ def test_apply_muse_spark_patches_is_idempotent_on_decoder_layer():
     first_forward = MuseSparkTextDecoderLayer.forward
     family.apply_muse_spark_patches()
     assert MuseSparkTextDecoderLayer.forward is first_forward
+
+
+def test_select_o_lora_split_h_policy():
+    assert ms_kernels._select_o_lora_split_h(1024, 128) == 4
+    assert ms_kernels._select_o_lora_split_h(2048, 128) == 4
+    assert ms_kernels._select_o_lora_split_h(4096, 128) == 2
+    assert ms_kernels._select_o_lora_split_h(8192, 128) == 1
+    assert ms_kernels._select_o_lora_split_h(1024, 24) == 1
+    assert ms_kernels._select_o_lora_split_h(1024, 48) == 2
 
 
 if __name__ == "__main__":

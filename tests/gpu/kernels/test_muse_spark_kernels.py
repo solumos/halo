@@ -383,6 +383,39 @@ def _check_fused_decoder_and_attention_kernels():
             _assert_within_stock(f"{tag} dq", q_k.grad, q_e.grad, q_ref.grad, dtype)
             _assert_within_stock(f"{tag} dk", k_k.grad, k_e.grad, k_ref.grad, dtype)
 
+        # 3b. Release-head-count 2-token K-head packing (128Q/16KV, H_TILE=32 -> K_TOKS_PER_CTA=2) with odd T=37.
+        qr0 = torch.randn(1, 37, 128, 64, device="cuda", dtype=dtype)
+        kr0 = torch.randn(1, 37, 16, 64, device="cuda", dtype=dtype)
+        dqr0 = torch.randn_like(qr0)
+        dkr0 = torch.randn_like(kr0)
+        c_odd, s_odd = cos_sym[:1], sin_sym[:1]
+        qr_ref = qr0.double().requires_grad_(True)
+        kr_ref = kr0.double().requires_grad_(True)
+        qnr_ref = (qr_ref * torch.rsqrt(qr_ref.pow(2).mean(-1, keepdim=True) + 1e-5)) * 5.473
+        knr_ref = kr_ref * torch.rsqrt(kr_ref.pow(2).mean(-1, keepdim=True) + 1e-5)
+        qor_ref, kor_ref = apply_rotary_pos_emb(
+            qnr_ref.transpose(1, 2), knr_ref.transpose(1, 2), c_odd.double(), s_odd.double()
+        )
+        qor_ref, kor_ref = qor_ref.transpose(1, 2), kor_ref.transpose(1, 2)
+        torch.autograd.backward((qor_ref, kor_ref), (dqr0.double(), dkr0.double()))
+
+        qr_e = qr0.clone().requires_grad_(True)
+        kr_e = kr0.clone().requires_grad_(True)
+        qnr_e = (qr_e.float() * torch.rsqrt(qr_e.float().pow(2).mean(-1, keepdim=True) + 1e-5)).to(dtype) * 5.473
+        knr_e = (kr_e.float() * torch.rsqrt(kr_e.float().pow(2).mean(-1, keepdim=True) + 1e-5)).to(dtype)
+        qor_e, kor_e = apply_rotary_pos_emb(qnr_e.transpose(1, 2), knr_e.transpose(1, 2), c_odd, s_odd)
+        qor_e, kor_e = qor_e.transpose(1, 2), kor_e.transpose(1, 2)
+        torch.autograd.backward((qor_e, kor_e), (dqr0, dkr0))
+
+        qr_k = qr0.clone().requires_grad_(True)
+        kr_k = kr0.clone().requires_grad_(True)
+        qor_k, kor_k = qk_rms_norm_rope_bthd(qr_k, kr_k, c_odd, s_odd, 1e-5, 5.473, orthogonal_rope=True)
+        torch.autograd.backward((qor_k, kor_k), (dqr0, dkr0))
+        _assert_within_stock("qk_bthd_128x16_odd q_out", qor_k.detach(), qor_e.detach(), qor_ref.detach(), dtype)
+        _assert_within_stock("qk_bthd_128x16_odd k_out", kor_k.detach(), kor_e.detach(), kor_ref.detach(), dtype)
+        _assert_within_stock("qk_bthd_128x16_odd dq", qr_k.grad, qr_e.grad, qr_ref.grad, dtype)
+        _assert_within_stock("qk_bthd_128x16_odd dk", kr_k.grad, kr_e.grad, kr_ref.grad, dtype)
+
         a0 = torch.randn(2, 37, 16, 64, device="cuda", dtype=dtype)
         gl0 = torch.randn(2, 37, 16 * 64, device="cuda", dtype=dtype)
         da0 = torch.randn_like(a0)
@@ -871,6 +904,27 @@ def _check_flce_ignored_row_compaction():
             assert fro_rel_err(h_fus.grad, grad_ref) < 5e-3, f"n_valid={n_valid} ({reduction}) grad mismatch"
             assert torch.equal(h_fus.grad[targets == -100], torch.zeros_like(h_fus.grad[targets == -100]))
 
+    # Trainable lm_head with non-16-aligned compacted rows (1025 -> padded to 1040, crosses chunk boundary):
+    # proves HAS_PAD_ROWS + reuse_work_hidden preserve both grad_input and grad_weight.
+    targets_odd = torch.full((n_rows,), -100, device="cuda", dtype=torch.long)
+    perm_odd = torch.randperm(n_rows, device="cuda")[:1025]
+    targets_odd[perm_odd] = all_targets[perm_odd]
+    h_ref_t = h0.clone().requires_grad_(True)
+    w_ref_t = w.detach().clone().requires_grad_(True)
+    logits_ref_t = torch.tanh((F.linear(h_ref_t, w_ref_t).float() * scale) / softcap) * softcap
+    loss_ref_t = F.cross_entropy(logits_ref_t, targets_odd, ignore_index=-100, reduction="mean")
+    loss_ref_t.backward()
+
+    h_fus_t = h0.clone().requires_grad_(True)
+    w_fus_t = w.detach().clone().requires_grad_(True)
+    loss_fus_t, _, _ = _SyncFreeFusedLinearCrossEntropy.apply(
+        h_fus_t, w_fus_t, targets_odd, None, -100, "mean", softcap, torch.float32, False, False, scale
+    )
+    loss_fus_t.backward()
+    torch.testing.assert_close(loss_fus_t.detach(), loss_ref_t.detach(), rtol=2e-3, atol=2e-3)
+    assert fro_rel_err(h_fus_t.grad, h_ref_t.grad) < 5e-3, "trainable head padded-compaction grad_input mismatch"
+    assert fro_rel_err(w_fus_t.grad, w_ref_t.grad) < 5e-3, "trainable head padded-compaction grad_weight mismatch"
+
 
 def _check_pass1_and_replay_ffn_residual():
     """Pass-1 ``no_grad`` fast paths match grad-enabled outputs bit-exactly (and skip autograd/rstd work), while
@@ -911,12 +965,24 @@ def _check_pass1_and_replay_ffn_residual():
         qno_ng, kno_ng = qk_rms_norm_rope_bthd(q, k, None, None, 1e-5, 1.0)
     assert torch.equal(qno_ng, qno_g.detach()) and torch.equal(kno_ng, kno_g.detach()), "qk_nope no_grad mismatch"
 
-    g_attn = torch.randn(1, 32, 128, 64, device="cuda", dtype=torch.bfloat16)
+    g_attn = torch.randn(1, 37, 128, 64, device="cuda", dtype=torch.bfloat16)
+    q_odd = torch.randn(1, 37, 128, 64, device="cuda", dtype=torch.bfloat16)
     a_w = torch.randn(32, 8192, device="cuda", dtype=torch.bfloat16) * 0.02
-    og_g, h_g = rms_norm_sigmoid_gate_lora_a(q.clone().requires_grad_(True), g_attn.clone().requires_grad_(True), a_w, 1e-5)
-    with torch.no_grad():
-        og_ng, h_ng = rms_norm_sigmoid_gate_lora_a(q, g_attn, a_w, 1e-5)
-    assert torch.equal(og_ng, og_g.detach()) and torch.equal(h_ng, h_g.detach()), "o_norm_lora_a no_grad mismatch"
+    og_ref, h_ref = rms_norm_sigmoid_gate_lora_a(
+        q_odd.clone().requires_grad_(True), g_attn.clone().requires_grad_(True), a_w, 1e-5, split_h=1
+    )
+    for split_h in (1, 2, 4, 8):
+        q_s = q_odd.clone().requires_grad_(True)
+        g_s = g_attn.clone().requires_grad_(True)
+        og_g, h_g = rms_norm_sigmoid_gate_lora_a(q_s, g_s, a_w, 1e-5, split_h=split_h)
+        with torch.no_grad():
+            og_ng, h_ng = rms_norm_sigmoid_gate_lora_a(q_odd, g_attn, a_w, 1e-5, split_h=split_h)
+        assert torch.equal(og_ng, og_g.detach()), f"o_norm_lora_a split_h={split_h} no_grad out mismatch"
+        assert torch.equal(h_ng, h_g.detach()), f"o_norm_lora_a split_h={split_h} no_grad h mismatch"
+        assert torch.equal(og_g.detach(), og_ref.detach()), (
+            f"o_norm_lora_a split_h={split_h} out diverged from split_h=1"
+        )
+        assert fro_rel_err(h_g.detach(), h_ref.detach()) < 5e-3, f"o_norm_lora_a split_h={split_h} h diverged"
 
     w_cat3 = split3_bf16_weight(torch.randn(256, 8192, device="cuda", dtype=torch.float32) * 0.02)
     s3_g = split3_fp32_linear(x.clone().requires_grad_(True), w_cat3, 0.1767767).detach()
