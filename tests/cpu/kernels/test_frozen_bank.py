@@ -1250,5 +1250,200 @@ def test_high_token_oom_guards_recompute_persistent_and_dual_prefetch(monkeypatc
         clear_persistent_bank_cache()
 
 
+def test_prefetch_no_raw_record_stream_and_explicit_stream_sync(monkeypatch):
+    """Prefetch skips ``raw.record_stream`` (no deferred-free zombies), synchronizes ``alloc_stream`` on
+    pop/clear/stale/exception while ``raw`` is still alive, flushes idle reserved segments once before Step-2 peak
+    reset, and treats prefetched siblings as cached in recompute headroom."""
+    dev = torch.device("cuda:0")
+    clear_persistent_bank_cache()
+
+    class _Stream:
+        def __init__(self, name: str):
+            self.name = name
+            self.waited_events: list[tuple[object, bool]] = []
+            self.waited_streams: list[tuple[object, bool]] = []
+
+        def wait_event(self, ev):
+            self.waited_events.append((ev, _live_check()))
+
+        def wait_stream(self, st):
+            self.waited_streams.append((st, _live_check()))
+
+    class _Event:
+        def __init__(self):
+            self.recorded: list[object] = []
+
+        def record(self, st):
+            self.recorded.append(st)
+
+    class _FakeTensor:
+        def __init__(self, ptr: int, shape: tuple[int, ...], *, version: int = 0):
+            self.device = dev
+            self.is_cuda = True
+            self._ptr = ptr
+            self.shape = shape
+            self._version = version
+            self.recorded_streams: list[object] = []
+
+        def data_ptr(self):
+            return self._ptr
+
+        def record_stream(self, st):
+            self.recorded_streams.append(st)
+
+        def transpose(self, d0: int, d1: int):
+            return self
+
+    class _StreamCtx:
+        def __init__(self, _st):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            return False
+
+    live_refs: list[weakref.ReferenceType] = []
+
+    def _live_check() -> bool:
+        return all(r() is not None for r in live_refs)
+
+    alloc_stream = _Stream("alloc")
+    other_stream = _Stream("other")
+    prefetch_stream = _Stream("prefetch")
+    cur_stream_box = [alloc_stream]
+    created_raws: list[_FakeTensor] = []
+
+    def _fake_empty(shape, dtype=None, device=None):
+        t = _FakeTensor(9000 + len(created_raws), tuple(shape))
+        created_raws.append(t)
+        return t
+
+    def _fake_bank(ptr: int, out_f: int, in_f: int):
+        b = FrozenExpertBank.__new__(FrozenExpertBank)
+        object.__setattr__(b, "quant_format", "nvfp4")
+        object.__setattr__(b, "data", _FakeTensor(ptr, (4, out_f, in_f // 2)))
+        object.__setattr__(b, "scales", _FakeTensor(ptr + 1, (4, out_f, in_f // 16)))
+        object.__setattr__(b, "global_scale", _FakeTensor(ptr + 2, (4,)))
+        return b
+
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda _d=None: cur_stream_box[0])
+    monkeypatch.setattr(torch.cuda, "stream", lambda st: _StreamCtx(st))
+    monkeypatch.setattr(torch, "empty", _fake_empty)
+    monkeypatch.setattr(frozen_bank, "ensure_dequant_dummy_offs", lambda _d: None)
+    monkeypatch.setattr(frozen_bank, "_get_prefetch_stream", lambda _d: prefetch_stream)
+    monkeypatch.setattr(frozen_bank, "_get_prefetch_event", lambda _d: _Event())
+    monkeypatch.setattr(frozen_bank, "dequantize_bank_triton", lambda *_a, **_kw: None)
+
+    try:
+        # 1. Launch prefetch: raw.record_stream is NOT called; bank buffers ARE recorded; same-stream pop waits once.
+        b0 = _fake_bank(100, 64, 64)
+        k0 = frozen_bank._persistent_cache_key(b0, torch.bfloat16)
+        frozen_bank._launch_prefetch_banks(dev, ((k0, b0),), torch.bfloat16)
+        raw0 = created_raws[-1]
+        assert raw0.recorded_streams == []
+        assert b0.data.recorded_streams == [prefetch_stream]
+        assert b0.scales.recorded_streams == [prefetch_stream]
+        assert b0.global_scale.recorded_streams == [prefetch_stream]
+        popped = frozen_bank._pop_prefetched_weight(b0, torch.bfloat16, key=k0)
+        assert popped is raw0 and len(alloc_stream.waited_events) == 1
+
+        # 2. Cross-stream pop waits on BOTH cur and alloc_stream and calls raw.record_stream(cur).
+        frozen_bank._launch_prefetch_banks(dev, ((k0, b0),), torch.bfloat16)
+        raw1 = created_raws[-1]
+        cur_stream_box[0] = other_stream
+        popped2 = frozen_bank._pop_prefetched_weight(b0, torch.bfloat16, key=k0)
+        assert popped2 is raw1
+        assert len(other_stream.waited_events) == 1 and len(alloc_stream.waited_events) == 2
+        assert raw1.recorded_streams == [other_stream]
+        cur_stream_box[0] = alloc_stream
+
+        # 3. clear_prefetched_frozen_bank waits on alloc_stream while raw is still alive.
+        frozen_bank._launch_prefetch_banks(dev, ((k0, b0),), torch.bfloat16)
+        live_refs[:] = [weakref.ref(created_raws[-1])]
+        created_raws.clear()
+        frozen_bank.clear_prefetched_frozen_bank(dev)
+        assert len(alloc_stream.waited_events) == 3 and alloc_stream.waited_events[-1][1] is True
+
+        # 4. Stale version pop drops entry and waits on alloc_stream while raw is alive.
+        frozen_bank._launch_prefetch_banks(dev, ((k0, b0),), torch.bfloat16)
+        live_refs[:] = [weakref.ref(created_raws[-1])]
+        created_raws.clear()
+        b0.data._version = 1
+        assert frozen_bank._pop_prefetched_weight(b0, torch.bfloat16, key=k0) is None
+        assert len(alloc_stream.waited_events) == 4 and alloc_stream.waited_events[-1][1] is True
+        assert 0 not in frozen_bank._prefetch_slots
+        b0.data._version = 0
+
+        # 5. Exception on second bank dequant calls compute_stream.wait_stream(prefetch_stream) while raws are alive.
+        b1 = _fake_bank(200, 64, 32)
+        k1 = frozen_bank._persistent_cache_key(b1, torch.bfloat16)
+        deq_calls = [0]
+
+        def _fail_second(*_a, **_kw):
+            deq_calls[0] += 1
+            if deq_calls[0] == 2:
+                live_refs[:] = [weakref.ref(r) for r in created_raws]
+                created_raws.clear()
+                raise RuntimeError("boom")
+
+        monkeypatch.setattr(frozen_bank, "dequantize_bank_triton", _fail_second)
+        created_raws.clear()
+        with pytest.raises(RuntimeError, match="boom"):
+            frozen_bank._launch_prefetch_banks(dev, ((k0, b0), (k1, b1)), torch.bfloat16)
+        assert len(alloc_stream.waited_streams) == 1
+        assert alloc_stream.waited_streams[0] == (prefetch_stream, True)
+        monkeypatch.setattr(frozen_bank, "dequantize_bank_triton", lambda *_a, **_kw: None)
+
+        # 6. One-time Step-2 empty_cache() runs outside _persistent_cache_lock before reset_peak_memory_stats().
+        events: list[str] = []
+
+        def _spy_empty_cache():
+            acquired = frozen_bank._persistent_cache_lock.acquire(blocking=False)
+            assert acquired, "_persistent_cache_lock must not be held during torch.cuda.empty_cache()"
+            frozen_bank._persistent_cache_lock.release()
+            events.append("empty_cache")
+
+        monkeypatch.setattr(torch.cuda, "is_initialized", lambda: True)
+        monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+        monkeypatch.setattr(torch.cuda, "get_sync_debug_mode", lambda: 0)
+        monkeypatch.setattr(torch.cuda, "empty_cache", _spy_empty_cache)
+        monkeypatch.setattr(torch.cuda, "reset_peak_memory_stats", lambda _d: events.append("reset_peak"))
+        monkeypatch.setattr(torch.cuda, "memory_allocated", lambda _d: 100)
+        monkeypatch.setattr(torch.cuda, "max_memory_allocated", lambda _d: 200)
+        monkeypatch.setattr(torch.cuda, "max_memory_reserved", lambda _d: 300)
+        frozen_bank._observe_and_evict_persistent(dev, observe_peak=True, act_bytes=50)
+        frozen_bank._observe_and_evict_persistent(dev, observe_peak=True, act_bytes=50)
+        assert events == ["empty_cache", "reset_peak"]
+        assert 0 in frozen_bank._persistent_peak_stats_reset
+        assert 0 not in frozen_bank._persistent_peak_reset_inflight
+
+        # 7. Prefetched sibling in _prefetch_slots counts as sib_cached in _run_frozen_bank_grouped_mm_fwd.
+        frozen_bank._launch_prefetch_banks(dev, ((k1, b1),), torch.bfloat16)
+        with frozen_bank._persistent_cache_lock:
+            frozen_bank._bank_sibling_key[k0] = (id(b0.data), id(b1.data), k1)
+        sib_flags: list[bool] = []
+        monkeypatch.setattr(frozen_bank, "_current_graph_task_id", lambda: 42)
+        monkeypatch.setattr(frozen_bank, "_lookup_persistent_weight", lambda *_a, **_kw: None)
+        monkeypatch.setattr(frozen_bank, "_observe_and_evict_persistent", lambda *_a, **_kw: None)
+        monkeypatch.setattr(frozen_bank, "_note_recompute_fwd_proj", lambda _d: None)
+        monkeypatch.setattr(frozen_bank, "_pop_chained_prefetch_bank", lambda *_a, **_kw: None)
+        monkeypatch.setattr(
+            frozen_bank,
+            "_has_recompute_cache_headroom",
+            lambda _w, _act, *, sibling_cached=False: sib_flags.append(sibling_cached) or False,
+        )
+        dummy_w = torch.zeros(4, 64, 64, dtype=torch.bfloat16)
+        monkeypatch.setattr(b0, "dequantize_linear", lambda **_kw: dummy_w)
+        monkeypatch.setattr(frozen_bank.F, "grouped_mm", lambda a, w, offs=None: a)
+        frozen_bank._run_frozen_bank_grouped_mm_fwd(
+            torch.zeros(4, 64, dtype=torch.bfloat16), None, b0, need_input_grad=True
+        )
+        assert sib_flags == [True]
+    finally:
+        clear_persistent_bank_cache()
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

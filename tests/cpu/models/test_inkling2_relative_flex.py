@@ -713,6 +713,7 @@ def test_inkling2_attention_kernels_compile_with_zero_local_spills(cc: int, has_
                 "SAVE_LSE": True,
                 "EVEN_D": True,
                 "EVEN_L": True,
+                "SAME_KV_STRIDE": not use_tma,
                 "INPUT_PRECISION": "tf32",
                 "BLOCK_M": fwd_bm,
                 "BLOCK_N": fwd_bn,
@@ -818,6 +819,7 @@ def test_inkling2_attention_kernels_compile_with_zero_local_spills(cc: int, has_
                     "IN_PLACE_DBIAS": in_place_dbias,
                     "EVEN_D": True,
                     "EVEN_L": True,
+                    "SAME_KV_STRIDE": not use_tma,
                     "INPUT_PRECISION": "tf32",
                     "BLOCK_M": dq_bm,
                     "BLOCK_N": dq_bn,
@@ -935,6 +937,7 @@ def test_inkling2_attention_kernels_compile_with_zero_local_spills(cc: int, has_
                 "COMPUTE_DV": True,
                 "EVEN_D": True,
                 "EVEN_L": True,
+                "SAME_QDO_STRIDE": not use_tma,
                 "SWAP_GRID": not has_far,
                 "INPUT_PRECISION": "tf32",
                 "BLOCK_M": dkv_bm,
@@ -1554,6 +1557,63 @@ def test_overwrite_gate_retain_graph_raises_for_dense_and_factorized(monkeypatch
     out_f.sum().backward(retain_graph=True)
     with pytest.raises(RuntimeError, match="overwrite_gate=True does not support retain_graph=True"):
         out_f.sum().backward()
+
+
+def test_factorized_attention_grad_enabled_budget_inside_autograd_function(monkeypatch):
+    """Inside ``_FusedInkling2AttentionFactorized.{forward,backward}``, ``torch.is_grad_enabled()`` is ``False``, so
+    passing ``grad_enabled=save_lse`` / ``True`` keeps the 14 GiB XL grad floor active (resolving to 800 MiB at 9 GiB
+    free instead of silently upgrading to 1600 MiB)."""
+    gib = 1 << 30
+    dev = torch.device("cuda:0")
+    observed: list[tuple[str, int]] = []
+    orig_resolve = attention_kernel._resolve_active_factorized_budget_bytes
+
+    def spy_resolve(device, *, grad_enabled=None):
+        val = orig_resolve(dev, grad_enabled=grad_enabled)
+        observed.append(("fwd" if grad_enabled is not True else "bwd_or_grad", val))
+        return val
+
+    monkeypatch.setattr(attention_kernel, "_resolve_active_factorized_budget_bytes", spy_resolve)
+    monkeypatch.setattr(attention_kernel, "_launch_fwd_chunk", lambda *_a, **_kw: None)
+    monkeypatch.setattr(attention_kernel, "_launch_bwd_preprocess_chunk", lambda *_a, **_kw: None)
+    monkeypatch.setattr(attention_kernel, "_launch_bwd_dkv_chunk", lambda *_a, **_kw: None)
+    monkeypatch.setattr(attention_kernel, "_launch_bwd_dq_chunk", lambda *_a, **_kw: None)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda _d: 110 * gib)
+    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda _d: 110 * gib)
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _d: (9 * gib, 119 * gib))
+    attention_kernel._bias_usable_total.clear()
+    attention_kernel._bias_poll_count.clear()
+    attention_kernel._bias_last_poll_alloc.clear()
+    try:
+        q = torch.randn(1, 4, 8, 16, requires_grad=True)
+        k = torch.randn(1, 2, 8, 16, requires_grad=True)
+        v = torch.randn(1, 2, 8, 16, requires_grad=True)
+        rel = torch.randn(1, 4, 8, 4, requires_grad=True)
+        proj = torch.randn(4, 8, requires_grad=True)
+        sinks = torch.randn(1, 4, 8, 1, requires_grad=True)
+        first = torch.zeros(1, 8, dtype=torch.int32)
+        kv_q_end = torch.full((1, 1), 8, dtype=torch.int32)
+
+        # Autograd forward+backward at 9 GiB free must stay at 800 MiB (below 14 GiB XL grad floor).
+        out = attention_kernel._FusedInkling2AttentionFactorized.apply(
+            q, k, v, rel, proj, sinks, first, None, kv_q_end, 0.25, None, False, False
+        )
+        out.sum().backward()
+        assert len(observed) == 2
+        assert all(val == attention_kernel._FACTORIZED_BIAS_LARGE_BUDGET_BYTES for _, val in observed)
+
+        # Under no_grad (save_lse=False), 9 GiB free exceeds the 7.5 GiB XL no_grad floor -> upgrades to 1600 MiB.
+        observed.clear()
+        with torch.no_grad():
+            attention_kernel._run_inkling2_attention_factorized_fwd(
+                q, k, v, rel, proj, sinks, first, None, 0.25, None, False, save_lse=False
+            )
+        assert observed == [("fwd", attention_kernel._FACTORIZED_BIAS_XL_BUDGET_BYTES)]
+    finally:
+        attention_kernel._bias_usable_total.clear()
+        attention_kernel._bias_poll_count.clear()
+        attention_kernel._bias_last_poll_alloc.clear()
 
 
 def test_cross_layer_dx_spec_and_eligibility_guards(monkeypatch):

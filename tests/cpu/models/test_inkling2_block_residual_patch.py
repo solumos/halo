@@ -141,10 +141,12 @@ def test_tiled_residual_ptx_barriers_and_no_spills():
         for num_q in (1, 3):
             use_tiled_f, split_p2, tile_f, bh, bh1, warps_fwd = _residual_tiled_launch(hidden, num_q, backward=False)
             assert use_tiled_f
-            use_tiled_b, _, tile_b, _, _, warps_bwd = _residual_tiled_launch(hidden, num_q, backward=True)
-            assert use_tiled_b
             buckets = (1, 3, 8) if num_q == 1 else (2, 4, 8)
             for max_blocks in buckets:
+                use_tiled_b, _, tile_b, _, _, warps_bwd = _residual_tiled_launch(
+                    hidden, num_q, backward=True, max_blocks=max_blocks
+                )
+                assert use_tiled_b
                 for partial_ty in ("*fp32", "*bf16"):
                     fwd_src = ASTSource(
                         fn=_residual_tiled_fwd_kernel,
@@ -248,6 +250,10 @@ def test_tiled_residual_ptx_barriers_and_no_spills():
                             f"SM{cc} bwd num_q={num_q} w=1 used SMEM: {compiled_bwd.metadata.shared}"
                         )
             # Also compile unfused (FUSE_RMS_NORM=False) and full-FT (SAVE_DA/SAVE_DNW=True) at MAX_BLOCKS=8.
+            use_tiled_b8, _, tile_b8, _, _, warps_bwd8 = _residual_tiled_launch(
+                hidden, num_q, backward=True, max_blocks=8
+            )
+            assert use_tiled_b8
             for fuse_rn, save_da, save_dnw in ((False, False, False), (True, True, True)):
                 fwd_extra = ASTSource(
                     fn=_residual_tiled_fwd_kernel,
@@ -313,11 +319,11 @@ def test_tiled_residual_ptx_barriers_and_no_spills():
                         "SAVE_DA": save_da,
                         "SAVE_DNW": save_dnw,
                         "NUM_Q": num_q,
-                        "TILE_H": tile_b,
+                        "TILE_H": tile_b8,
                         "MAX_BLOCKS": 8,
                     },
                 )
-                c_be = triton.compile(bwd_extra, target=target, options={"num_warps": warps_bwd})
+                c_be = triton.compile(bwd_extra, target=target, options={"num_warps": warps_bwd8})
                 assert getattr(c_be, "n_spills", 0) == 0 and ".local" not in c_be.asm["ptx"]
 
         # Static K=4 2-row unrolled conv fwd + bwd compile cleanly with zero .local spills on SM90/100/103.
@@ -595,7 +601,9 @@ def test_resolve_residual_max_blocks_bucketing():
     assert _residual_tiled_launch(2304, 1, backward=False) == (True, True, 256, 2048, 256, 4)
     assert _residual_tiled_launch(4096, 1, backward=False) == (False, False, 1, 1, 1, 1)
     assert _residual_tiled_launch(4608, 3, backward=False) == (True, False, 256, 1, 1, 1)
-    assert _residual_tiled_launch(4608, 1, backward=True) == (True, False, 512, 1, 1, 2)
+    assert _residual_tiled_launch(4608, 1, backward=True, max_blocks=1) == (True, False, 512, 1, 1, 2)
+    assert _residual_tiled_launch(4608, 1, backward=True, max_blocks=3) == (True, False, 256, 1, 1, 1)
+    assert _residual_tiled_launch(4608, 1, backward=True) == (True, False, 256, 1, 1, 1)
     assert _residual_tiled_launch(2304, 1, backward=True) == (True, False, 256, 1, 1, 1)
     assert _residual_tiled_launch(4608, 3, backward=True) == (True, False, 256, 1, 1, 1)
     assert _residual_tiled_launch(64, 1, backward=False) == (False, False, 1, 1, 1, 1)
