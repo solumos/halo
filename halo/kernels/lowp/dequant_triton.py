@@ -64,6 +64,7 @@ def _nvfp4_bank_kernel(
     K: tl.constexpr,
     BLOCK_ELEMS: tl.constexpr,
     EVEN_ELEMS: tl.constexpr = False,
+    EVICT_OUT: tl.constexpr = False,
 ):
     """Contiguous ``BLOCK_ELEMS`` slice of flattened expert ``expert``: low nibble first, a fp8 scale per 16 elements
     times the fp32 global scale of the row's group (``rows_per_scale`` rows each, contiguous ``[E, G]``), bit-identical
@@ -117,7 +118,17 @@ def _nvfp4_bank_kernel(
     out = tl.reshape(mul_rn(elements, scales[:, None]), [BLOCK_ELEMS])
     out_offs = elem0 + tl.arange(0, BLOCK_ELEMS)
     if EVEN_ELEMS:
-        tl.store(out_ptr + expert_elem_base + out_offs, out.to(tl.bfloat16))
+        if EVICT_OUT:
+            tl.store(out_ptr + expert_elem_base + out_offs, out.to(tl.bfloat16), eviction_policy="evict_first")
+        else:
+            tl.store(out_ptr + expert_elem_base + out_offs, out.to(tl.bfloat16))
+    elif EVICT_OUT:
+        tl.store(
+            out_ptr + expert_elem_base + out_offs,
+            out.to(tl.bfloat16),
+            mask=out_offs < elems_per_expert,
+            eviction_policy="evict_first",
+        )
     else:
         tl.store(
             out_ptr + expert_elem_base + out_offs,
@@ -142,6 +153,7 @@ def _mxfp8_bank_kernel(
     K: tl.constexpr,
     BLOCK_ELEMS: tl.constexpr,
     EVEN_ELEMS: tl.constexpr = False,
+    EVICT_OUT: tl.constexpr = False,
 ):
     """Contiguous ``BLOCK_ELEMS`` slice of flattened expert ``expert``: e4m3 elements times an e8m0 power-of-two scale
     per 32, NaN for code 255. Skips empty experts when ``has_offs != 0``."""
@@ -178,7 +190,17 @@ def _mxfp8_bank_kernel(
     scales = tl.where(codes == _E8M0_NAN, float("nan"), pow2(codes - _E8M0_BIAS))
     out = tl.reshape(mul_rn(tl.reshape(elements, [BLOCK_ELEMS // 32, 32]), scales[:, None]), [BLOCK_ELEMS])
     if EVEN_ELEMS:
-        tl.store(out_ptr + expert_elem_base + out_offs, out.to(tl.bfloat16))
+        if EVICT_OUT:
+            tl.store(out_ptr + expert_elem_base + out_offs, out.to(tl.bfloat16), eviction_policy="evict_first")
+        else:
+            tl.store(out_ptr + expert_elem_base + out_offs, out.to(tl.bfloat16))
+    elif EVICT_OUT:
+        tl.store(
+            out_ptr + expert_elem_base + out_offs,
+            out.to(tl.bfloat16),
+            mask=elem_mask,
+            eviction_policy="evict_first",
+        )
     else:
         tl.store(
             out_ptr + expert_elem_base + out_offs,
@@ -206,6 +228,7 @@ def dequantize_bank_triton(
     *,
     offs: torch.Tensor | None = None,
     out: torch.Tensor | None = None,
+    evict_out: bool = False,
 ) -> torch.Tensor:
     """bf16 ``[E, N, K]`` of a bank's contiguous CUDA ``data`` (``[E, N, K/2]`` nibbles or ``[E, N, K]`` e4m3) and
     ``scales`` (one per block along ``K``); NVFP4 takes its ``global_scale``, ``[E]`` or ``[E, G]`` over ``G`` equal
@@ -278,6 +301,7 @@ def dequantize_bank_triton(
             in_features,
             _DEQUANT_BLOCK_ELEMS,
             even_elems,
+            evict_out,
             _DEQUANT_NUM_WARPS,
         )
         args = (data_c, scales_c, global_c, offs_arg, out, rows_per_expert, rows_per_scale, scale_groups, has_offs)
@@ -293,6 +317,7 @@ def dequantize_bank_triton(
                     "K": in_features,
                     "BLOCK_ELEMS": _DEQUANT_BLOCK_ELEMS,
                     "EVEN_ELEMS": even_elems,
+                    "EVICT_OUT": evict_out,
                     "num_warps": _DEQUANT_NUM_WARPS,
                 },
             )
@@ -309,6 +334,7 @@ def dequantize_bank_triton(
             in_features,
             _DEQUANT_BLOCK_ELEMS,
             even_elems,
+            evict_out,
             _DEQUANT_NUM_WARPS,
         )
         args = (data_c, scales_c, offs_arg, out, rows_per_expert, has_offs)
@@ -324,6 +350,7 @@ def dequantize_bank_triton(
                     "K": in_features,
                     "BLOCK_ELEMS": _DEQUANT_BLOCK_ELEMS,
                     "EVEN_ELEMS": even_elems,
+                    "EVICT_OUT": evict_out,
                     "num_warps": _DEQUANT_NUM_WARPS,
                 },
             )
