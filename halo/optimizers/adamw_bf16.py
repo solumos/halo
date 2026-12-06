@@ -61,8 +61,9 @@ _ROW_WD_FACTOR = tl.constexpr(5)
 # is off by that rounding over 1 - beta (1.3e-5 relative at beta2 0.999), which the bias correction does not cancel.
 _ROW_ONE_MINUS_BETA1 = tl.constexpr(6)
 _ROW_ONE_MINUS_BETA2 = tl.constexpr(7)
-# Each program binary-searches its launch's first-program row, one probe per halving: 8 probes at this cap.
-_MAX_TENSORS_PER_LAUNCH = 256
+# Each program binary-searches its launch's first-program row, one probe per halving: 9 probes at this cap so
+# 480-tensor bf16 LoRA models finish in a single Triton launch and H2D copy.
+_MAX_TENSORS_PER_LAUNCH = 512
 # FP32 launches pack up to 1024 tensors (10 binary-search probes) so 650-param fp32 models finish in one launch.
 _MAX_FP32_TENSORS_PER_LAUNCH = 1024
 _MAX_RING_TENSORS = max(_MAX_TENSORS_PER_LAUNCH, _MAX_FP32_TENSORS_PER_LAUNCH)
@@ -893,7 +894,17 @@ def _build_step_plan(
             "maxnreg": _ADAM_FP32_MAX_REGISTERS if is_fp32 else _ADAM_MAX_REGISTERS,
             **_specialization([divisible]),
         }
-        spec_key = (dev_idx, is_fp32, table_size, p0.dtype, g0.dtype, ea0.dtype, easq0.dtype, divisible)
+        spec_key = (
+            dev_idx,
+            is_fp32,
+            table_size,
+            blocks_per_prog,
+            p0.dtype,
+            g0.dtype,
+            ea0.dtype,
+            easq0.dtype,
+            divisible,
+        )
         grad_offs_buf = np.zeros(n_upd, dtype=np.int64)
         launches.append(
             _SteadyLaunch(
@@ -1067,6 +1078,12 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
         self._step_plan = None
         self._param_cache.clear()
         super().load_state_dict(state_dict)
+
+    def settle_step(self, skipped: bool) -> None:
+        if skipped:
+            self._step_plan = None
+            self._param_cache.clear()
+        super().settle_step(skipped)
 
     def defer_grad_scale(self, scale: Tensor) -> None:
         """Multiply every gradient by ``scale`` (a device fp32 scalar) once, inside the next :meth:`step`. Each is
@@ -1697,18 +1714,18 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
             group_hp = group_hp_fp32 if launch.is_fp32 else group_hp_bf16
             ring = self._get_table_ring(launch.device, table_rings)
             if ring is not None and n_upd <= _MAX_RING_TENSORS:
-                slot = ring.next_slot_index()
                 ring_id = id(ring)
                 views = launch.slot_views.get(ring_id)
                 if views is None:
                     views = [None] * _PINNED_RING_SLOTS
                     launch.slot_views[ring_id] = views
-                slot_view = views[slot]
+                slot_idx = ring.next_slot_index()
+                slot_view = views[slot_idx]
                 if slot_view is None:
                     slot_view = ring.build_slot_view(
-                        slot, n_upd, launch.idx_elems, launch.hp_start, launch.total_elems
+                        slot_idx, n_upd, launch.idx_elems, launch.hp_start, launch.total_elems
                     )
-                    views[slot] = slot_view
+                    views[slot_idx] = slot_view
                 host_used, host_i64_np, hp_np, dev_used, index, hparams = slot_view
                 has_wd = _pack_steady_launch_tables(
                     launch, group_hp, group_has_wd, group_step_seeds, host_i64_np, hp_np
@@ -1721,12 +1738,7 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                     packed[launch.hp_start : launch.total_elems].view(torch.float32).view(_HPARAM_ROWS, n_upd).numpy()
                 )
                 has_wd = _pack_steady_launch_tables(
-                    launch,
-                    group_hp,
-                    group_has_wd,
-                    group_step_seeds,
-                    host_i64_np,
-                    hp_np,
+                    launch, group_hp, group_has_wd, group_step_seeds, host_i64_np, hp_np
                 )
                 index = (
                     packed[: launch.idx_elems]
@@ -1766,15 +1778,18 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
             )
             dev_idx = launch.device_index
             align_or = (
-                p0_local.data_ptr()
-                | g0_local.data_ptr()
-                | ea0_local.data_ptr()
-                | easq0_local.data_ptr()
-                | index.data_ptr()
-                | hparams.data_ptr()
-                | (eff_scale.data_ptr() if has_grad_scale else 0)
-                | skip_ptr_align
-            ) & 15
+                (
+                    p0_local.data_ptr()
+                    | g0_local.data_ptr()
+                    | ea0_local.data_ptr()
+                    | easq0_local.data_ptr()
+                    | index.data_ptr()
+                    | hparams.data_ptr()
+                    | (eff_scale.data_ptr() if has_grad_scale else 0)
+                    | skip_ptr_align
+                )
+                & 15
+            ) | (n_upd >> 31)
             cache_key = (
                 kernel,
                 launch.spec_key,

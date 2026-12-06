@@ -96,6 +96,22 @@ for use_softmax in (False, True):
                         mask = torch.ones((n_tok, n_exp), dtype=torch.bool)
                         mask.scatter_(1, idx_f, False)
                         assert logits.grad[mask].abs().max().item() == 0.0
+
+# Adversarial bias test: force top-k onto tiny-prob experts so denom != sum_r triggers exact softmax recompute.
+adv_logits = torch.full((3, 16), -40.0, dtype=torch.float32)
+adv_logits[:, 0] = 0.0
+adv_logits = adv_logits.requires_grad_(True)
+adv_logits_ref = adv_logits.detach().clone().requires_grad_(True)
+adv_bias = torch.zeros((16,), dtype=torch.float32)
+adv_bias[1:5] = 2.0
+_, w_adv = fused_moe_routing(
+    adv_logits, bias=adv_bias, top_k=4, use_softmax=True, norm_topk_prob=True, norm_eps=1e-12, routed_scaling_factor=1.0
+)
+_, w_adv_ref = eager_ref(adv_logits_ref, adv_bias, 4, True, True, 1e-12, 1.0)
+gw_adv = torch.randn_like(w_adv)
+w_adv.backward(gw_adv)
+w_adv_ref.backward(gw_adv)
+torch.testing.assert_close(adv_logits.grad, adv_logits_ref.grad, rtol=1e-5, atol=1e-5)
 print("INTERP_MOE_ROUTING_PASS")
 """
         env = {**os.environ, "TRITON_INTERPRET": "1"}
@@ -123,7 +139,6 @@ print("INTERP_MOE_ROUTING_PASS")
                             "topk_idx_ptr": "*i64",
                             "raw_scores_ptr": "*fp32",
                             "topk_weights_ptr": "*fp32",
-                            "saved_scores_ptr": "*fp32",
                             "num_experts": "i32",
                             "norm_eps": "fp32",
                             "routed_scaling_factor": "fp32",
@@ -137,12 +152,10 @@ print("INTERP_MOE_ROUTING_PASS")
                             "HAS_BIAS": True,
                             "NORM_TOPK_PROB": True,
                             "SAVE_FOR_BWD": save_for_bwd,
-                            "SAVE_SCORES": save_for_bwd and use_softmax,
                         },
                         attrs={
                             (0,): [["tt.divisibility", 16]],
                             (1,): [["tt.divisibility", 16]],
-                            (5,): [["tt.divisibility", 16]],
                         },
                     )
                     fwd_c = triton.compile(fwd_src, target=target, options={"num_warps": num_warps})
@@ -158,7 +171,7 @@ print("INTERP_MOE_ROUTING_PASS")
                         "grad_weights_ptr": "*fp32",
                         "topk_idx_ptr": "*i64",
                         "raw_scores_ptr": "*fp32",
-                        "saved_scores_ptr": "*fp32",
+                        "logits_ptr": "*fp32",
                         "grad_logits_ptr": "*fp32",
                         "num_experts": "i32",
                         "norm_eps": "fp32",
@@ -169,8 +182,8 @@ print("INTERP_MOE_ROUTING_PASS")
                         "E_PAD": e_pad,
                         "EVEN_E": True,
                         "USE_SOFTMAX": use_softmax,
-                        "HAS_SAVED_SCORES": use_softmax,
                         "NORM_TOPK_PROB": True,
+                        "HAS_LOGITS": use_softmax,
                     },
                     attrs={(3,): [["tt.divisibility", 16]], (4,): [["tt.divisibility", 16]]},
                 )

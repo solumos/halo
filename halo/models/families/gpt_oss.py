@@ -52,6 +52,8 @@ _DECODER_LAYER_PARAMS = (
     "kwargs",
 )
 _ROUTER_PARAMS = ("self", "hidden_states")
+# Below 32768 tokens, GptOssTopKRouter is autograd/launch-bound and eager torch.topk + F.softmax ties or wins on H200.
+_MIN_FUSED_ROUTER_TOKENS = 32768
 _DIRECT_FLASH_IMPLS = frozenset({"flash_attention_4", "flash_attention_3", "flash_attention_2"})
 _INERT_DIRECT_FLASH_KWARGS = frozenset(
     {
@@ -414,7 +416,9 @@ def patch_gpt_oss_topk_router() -> None:
         if not uses_gptoss_fused_router():
             return original_forward(self, hidden_states)
         router_logits = F.linear(hidden_states, self.weight, self.bias)
-        if supports_fused_topk_softmax(router_logits, self.top_k):
+        if router_logits.shape[0] >= _MIN_FUSED_ROUTER_TOKENS and supports_fused_topk_softmax(
+            router_logits, self.top_k
+        ):
             router_indices, router_scores = fused_topk_softmax(
                 router_logits, self.top_k, out_dtype=router_logits.dtype
             )

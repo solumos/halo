@@ -8,7 +8,7 @@ import triton.language as tl
 
 from halo.kernels.lowp.fake_quant_triton import mul_rn, pow2
 from halo.kernels.lowp.quantization import E8M0_BIAS, E8M0_NAN
-from halo.kernels.triton_launch import launch_triton_kernel, try_launch_triton_cached
+from halo.kernels.triton_launch import launch_triton_kernel, try_direct_launch
 
 # Output elements per K-axis alignment requirement: divides 2304 and 4608 and aligns 16- and 32-element scale blocks.
 FUSED_DEQUANT_BLOCK = 256
@@ -235,7 +235,7 @@ def dequantize_bank_triton(
     data_c = data if data.is_contiguous() else data.contiguous()
     scales_c = scales if scales.is_contiguous() else scales.contiguous()
     even_elems = is_even_dequant_bank(rows_per_expert, in_features)
-    grid = (triton.cdiv(rows_per_expert * in_features, _DEQUANT_BLOCK_ELEMS), num_experts)
+    gx = triton.cdiv(rows_per_expert * in_features, _DEQUANT_BLOCK_ELEMS)
     dev_idx = data_c.device.index if data_c.device.type == "cuda" else -1
     int_hi = (rows_per_expert | has_offs) >> 31
     if quant_format == "nvfp4":
@@ -259,10 +259,10 @@ def dequantize_bank_triton(
             _DEQUANT_NUM_WARPS,
         )
         args = (data_c, scales_c, global_c, offs_arg, out, rows_per_expert, has_offs)
-        if not try_launch_triton_cached(_nvfp4_bank_kernel, grid, key, dev_idx, align_or, args):
+        if not try_direct_launch(_nvfp4_bank_kernel, gx, num_experts, 1, key, dev_idx, align_or, args):
             launch_triton_kernel(
                 _nvfp4_bank_kernel,
-                grid,
+                (gx, num_experts),
                 key,
                 dev_idx,
                 align_or,
@@ -289,10 +289,10 @@ def dequantize_bank_triton(
             _DEQUANT_NUM_WARPS,
         )
         args = (data_c, scales_c, offs_arg, out, rows_per_expert, has_offs)
-        if not try_launch_triton_cached(_mxfp8_bank_kernel, grid, key, dev_idx, align_or, args):
+        if not try_direct_launch(_mxfp8_bank_kernel, gx, num_experts, 1, key, dev_idx, align_or, args):
             launch_triton_kernel(
                 _mxfp8_bank_kernel,
-                grid,
+                (gx, num_experts),
                 key,
                 dev_idx,
                 align_or,

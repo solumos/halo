@@ -283,6 +283,7 @@ def test_decoder_layer_router_and_memoized_mask_patches(monkeypatch):
         vals, idx = torch.topk(logits, top_k, dim=-1)
         return idx, torch.nn.functional.softmax(vals, dim=-1, dtype=out_dtype or logits.dtype)
 
+    monkeypatch.setattr(gpt_oss_family, "_MIN_FUSED_ROUTER_TOKENS", 1)
     monkeypatch.setattr(gpt_oss_family, "supports_fused_topk_softmax", lambda *a, **k: True)
     monkeypatch.setattr(gpt_oss_family, "fused_topk_softmax", fake_topk_sm)
     router = layer.mlp.router
