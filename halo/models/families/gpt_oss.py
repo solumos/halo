@@ -365,6 +365,8 @@ def _is_non_chaining_hook(hook) -> bool:
 
 
 def _has_only_chaining_safe_hooks(module: nn.Module) -> bool:
+    if nn.modules.module._global_forward_pre_hooks or nn.modules.module._global_forward_hooks:
+        return False
     for hook_map in (
         module._forward_hooks,
         module._forward_pre_hooks,
@@ -614,6 +616,8 @@ def patch_gpt_oss_topk_router() -> None:
     def forward(self, hidden_states: torch.Tensor):
         if not uses_gptoss_fused_router():
             return original_forward(self, hidden_states)
+        if hidden_states.ndim != 2:
+            hidden_states = hidden_states.reshape(-1, hidden_states.shape[-1])
         router_logits = F.linear(hidden_states, self.weight, self.bias)
         if router_logits.shape[0] >= _MIN_FUSED_ROUTER_TOKENS and supports_fused_topk_softmax(
             router_logits, self.top_k
@@ -623,7 +627,7 @@ def patch_gpt_oss_topk_router() -> None:
             )
             return router_logits, router_scores, router_indices
         router_top_value, router_indices = torch.topk(router_logits, self.top_k, dim=-1)
-        router_scores = F.softmax(router_top_value, dim=1, dtype=router_top_value.dtype)
+        router_scores = F.softmax(router_top_value, dim=-1, dtype=router_top_value.dtype)
         return router_logits, router_scores, router_indices
 
     forward._halo_fused_router = True

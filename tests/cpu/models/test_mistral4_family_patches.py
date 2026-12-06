@@ -215,6 +215,17 @@ def test_synthesized_rotary_cache_hits_and_invalidates(monkeypatch):
     finally:
         h.remove()
 
+    # torch.inference_mode() must neither crash on ._version nor poison a subsequent training backward.
+    x3 = torch.randint(0, cfg.vocab_size, (2, 18))
+    with torch.inference_mode():
+        out_inf = model(input_ids=x3, use_cache=False).last_hidden_state
+    assert rotary_calls == 6
+    assert out_inf.shape == (2, 18, cfg.hidden_size)
+    model.train()
+    out_train = model(input_ids=x3, use_cache=False).last_hidden_state
+    out_train.sum().backward()
+    assert rotary_calls == 7
+
 
 def test_decoder_layer_chained_residual_matches_unchained_fwd_and_bwd(monkeypatch):
     """Verify ``Mistral4DecoderLayer`` ``prev_mlp_out`` + ``_return_residual_pair=True`` matches unchained

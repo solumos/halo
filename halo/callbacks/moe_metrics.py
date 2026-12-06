@@ -538,6 +538,9 @@ class MoEMetricsCallback(MoELoadMetricsBase):
                 else:
                     counter = counter.to(torch.float32)
                     self._counters[position] = counter
+            if counter is not None and (counter.shape[0] != width or counter.device != indices.device):
+                self._counters_buf = None
+                counter = None
             updated = accumulate_bincount(counter, indices, width, weights=weights)
             if updated is not counter:
                 self._counters[position] = updated

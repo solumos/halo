@@ -1134,6 +1134,8 @@ def _is_non_chaining_hook(hook) -> bool:
 
 
 def _has_only_chaining_safe_hooks(module: nn.Module) -> bool:
+    if nn.modules.module._global_forward_pre_hooks or nn.modules.module._global_forward_hooks:
+        return False
     for hook_map in (
         module._forward_hooks,
         module._forward_pre_hooks,
@@ -1392,10 +1394,20 @@ def _patch_block_and_model() -> None:
                     for layer in layers
                 )
             )
+            # Probe eligibility on a zero-copy 1-D view of hidden_states so FSDP2-sharded layer weights (unsharded
+            # only inside each layer's pre-forward hook) do not falsely disable inter-layer chaining.
+            norm_probe = (
+                hidden_states.reshape(-1, hidden_states.shape[-1])[0]
+                if hidden_states.ndim >= 2 and hidden_states.numel() > 0
+                else None
+            )
             chain_interior = (
                 can_chain
                 and n_layers > 1
-                and _can_fuse_residual_norm(layers[1].norm, hidden_states, hidden_states)
+                and norm_probe is not None
+                and isinstance(layers[1].norm, nemotron_modeling.NemotronHRMSNorm)
+                and not _has_module_hooks(layers[1].norm)
+                and supports_residual_add_rms_norm(hidden_states, norm_probe, casting_mode="gemma")
                 and _can_chain_inter_layer_residuals(layers, hidden_states)
             )
             chain_final = can_chain and _can_fuse_residual_norm(self.norm_f, hidden_states, hidden_states)

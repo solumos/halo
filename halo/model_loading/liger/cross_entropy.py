@@ -2487,6 +2487,12 @@ def _wrap_upstream_lce_forward(orig_forward: Callable) -> Callable:
                 arguments["shift_labels"] = shift_labels
             else:
                 arguments[var_kw_name] = {**(extra_kw or {}), "shift_labels": shift_labels}
+        elif not shift_labels.is_contiguous():
+            shift_labels = shift_labels.contiguous()
+            if has_shift_labels:
+                arguments["shift_labels"] = shift_labels
+            else:
+                arguments[var_kw_name] = {**(extra_kw or {}), "shift_labels": shift_labels}
         attention_mask = arguments.get("attention_mask") if has_attention_mask else None
         flat_targets = shift_labels.reshape(-1)
         if (
@@ -2497,7 +2503,7 @@ def _wrap_upstream_lce_forward(orig_forward: Callable) -> Callable:
         ):
             # Launch the 1-byte async flash-mask check BEFORE label compaction on the side stream so post-embed_tokens
             # never stalls behind CUB cumsum + scatter.
-            if attention_mask is not None:
+            if isinstance(attention_mask, torch.Tensor) and attention_mask.device == flat_targets.device:
                 dev = (
                     flat_targets.device.index if flat_targets.device.index is not None else torch.cuda.current_device()
                 )
@@ -2615,11 +2621,13 @@ def _unsharded_frozen_head(head: nn.Module, *, reshard_on_exit: bool) -> Iterato
     """Synchronously unshard a frozen FSDP2-sharded ``lm_head`` around CUDA FLCE and immediately reshard it before
     backward, since Liger FLCE computes ``grad_input`` inside forward and never reads the head weight in backward."""
     weight = getattr(head, "weight", None)
+    bias = getattr(head, "bias", None)
     sharded_frozen = (
         hasattr(head, "unshard")
         and hasattr(head, "reshard")
         and isinstance(weight, torch.Tensor)
         and not weight.requires_grad
+        and (bias is None or not bias.requires_grad)
     )
     if sharded_frozen:
         head.unshard()
@@ -2712,15 +2720,15 @@ def _fused_transform_causal_lm_loss(
                     )
                     loss = torch.where(denom > 0, loss / denom.clamp(min=1), loss * 0.0)
                 return loss, token_accuracy
-        loss_sum, predicted_tokens = fused_head_ce_sum(
-            model.lm_head,
-            transform,
-            flat_hidden,
-            flat_targets,
-            frozen_head=frozen_head,
-            ignore_index=ignore_index,
-            return_predicted_tokens=return_token_accuracy,
-        )
+            loss_sum, predicted_tokens = fused_head_ce_sum(
+                model.lm_head,
+                transform,
+                flat_hidden,
+                flat_targets,
+                frozen_head=frozen_head,
+                ignore_index=ignore_index,
+                return_predicted_tokens=return_token_accuracy,
+            )
     else:
         with _unsharded_frozen_head(model.lm_head, reshard_on_exit=not torch.is_grad_enabled()):
             weight, bias = transform.kept_rows(model.lm_head.weight, model.lm_head.bias)
