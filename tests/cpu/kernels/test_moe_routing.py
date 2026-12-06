@@ -179,6 +179,7 @@ print("INTERP_MOE_ROUTING_PASS")
                         "EVEN_E": True,
                         "USE_SOFTMAX": use_softmax,
                         "NORM_TOPK_PROB": True,
+                        "HAS_LOGITS": use_softmax,
                     },
                     attrs={(3,): [["tt.divisibility", 16]], (4,): [["tt.divisibility", 16]]},
                 )

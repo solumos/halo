@@ -37,6 +37,7 @@ from triton.language.extra.libdevice import tanh as _libdevice_tanh
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX, chunked_token_sum, cross_entropy_sum, logit_chunk_rows
 from halo.kernels.triton_launch import launch_triton_kernel, try_direct_launch
 from halo.models.attention.backend_setup import ensure_flash_mask_memo, resolve_flash_mask_check
+from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.head_transform import HeadTransform, resolve_head_transform, resolve_head_transform_spec
 from halo.models.introspection.config_access import get_config_field
 from halo.models.introspection.unwrapping import base_transformers_model
@@ -1432,17 +1433,18 @@ def install_upstream_lce_pre_forward_hoist(module_or_model) -> None:
     """Install the pre-forward active-row and flash-mask hoist on upstream Liger ``lce_forward`` hooks on a modeling
     module or live model. Idempotent."""
     if isinstance(module_or_model, nn.Module):
-        bound_fwd = module_or_model.forward
+        module = module_or_model
+        bound_fwd = module.forward
         func = getattr(bound_fwd, "__func__", bound_fwd)
         if getattr(func, "__module__", "").startswith("liger_kernel.") and not getattr(
             func, _UPSTREAM_LCE_HOIST_ATTR, False
         ):
             wrapped = _wrap_upstream_lce_forward(func)
             if wrapped is not func:
-                if "forward" in module_or_model.__dict__:
-                    module_or_model.forward = MethodType(wrapped, module_or_model)
+                if "forward" in module.__dict__:
+                    module.forward = MethodType(wrapped, module)
                 else:
-                    type(module_or_model).forward = wrapped
+                    patch_layer_forward(type(module), wrapped)
         return
     for attr_val in vars(module_or_model).values():
         if not isinstance(attr_val, type) or not issubclass(attr_val, nn.Module):
@@ -1451,7 +1453,7 @@ def install_upstream_lce_pre_forward_hoist(module_or_model) -> None:
         if callable(fwd) and getattr(fwd, "__module__", "").startswith("liger_kernel."):
             wrapped = _wrap_upstream_lce_forward(fwd)
             if wrapped is not fwd:
-                attr_val.forward = wrapped
+                patch_layer_forward(attr_val, wrapped)
 
 
 def _resolve_fused_scoring(model: nn.Module, skip_logits: bool | None, has_labels: bool) -> tuple[bool, HeadTransform]:
