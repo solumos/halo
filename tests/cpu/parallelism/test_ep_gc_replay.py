@@ -12,9 +12,11 @@ import pytest
 import torch
 
 from halo.distributed.expert_parallel.deepep import dispatcher as ep_dispatcher
+from halo.distributed.expert_parallel.families.gpt_oss import EPGptOssMoELayer
+from halo.distributed.expert_parallel.moe_layer.compute import EPExpertComputeMixin, _ZeroExpertOutput
 from halo.distributed.expert_parallel.moe_layer.layer import EPMoELayerBase, named_ep_layers
 from halo.distributed.expert_parallel.parallelize import apply_ep_layers
-from halo.models.gradient_checkpointing import active_recompute_scope, enable_scoped_gradient_checkpointing
+from halo.models.gradient_checkpointing import RecomputeScope, active_recompute_scope, enable_scoped_gradient_checkpointing
 from halo.models.introspection.loops import module_calls
 from halo.models.moe.family_specs import find_moe_family_spec
 from tests.common.ep_stubs import LoopbackBackend
@@ -197,6 +199,110 @@ def test_checkpointing_without_the_ep_scopes_raises_naming_the_family(name, mode
     (family_class,) = {type(layer).__name__ for _, layer in named_ep_layers(model)}
     with pytest.raises(RuntimeError, match=re.escape(f"{family_class}: training forward inside backward")):
         _loss(model, _microbatch(model, seed=1)).backward()
+
+
+@pytest.mark.parametrize("mode", CHECKPOINT_MODES)
+@pytest.mark.parametrize("name", CHECKPOINTED_FAMILIES)
+def test_combine_replay_skip_matches_reference_on_allowlisted_families_only(name, mode, monkeypatch):
+    """``HALO_EP_SKIP_COMBINE_REPLAY_CACHE=1`` drops the retained combine tensor only on reentrant GC for
+    allowlisted pure-residual families and reproduces uncheckpointed gradients bit for bit."""
+    monkeypatch.setenv("HALO_EP_SKIP_COMBINE_REPLAY_CACHE", "1")
+    reentrant = CHECKPOINT_MODES[mode]
+    model = _live_model(name, [], use_reentrant=reentrant)
+    reference = _live_model(name, [], use_reentrant=None)
+
+    seen_slots: list[tuple[bool, bool, bool]] = []
+    orig_combine = ep_dispatcher.DeepEPDispatcher.combine
+
+    def _spy_combine(self, x, topk_weights, handle, *, owner):
+        out = orig_combine(self, x, topk_weights, handle, owner=owner)
+        scope = active_recompute_scope()
+        if scope is not None and not scope.is_recompute:
+            slot = scope._slots[(id(owner), "combine")][-1]
+            seen_slots.append((owner._SUPPORTS_COMBINE_REPLAY_SKIP, "combined" in slot, "combined_meta" in slot))
+        return out
+
+    monkeypatch.setattr(ep_dispatcher.DeepEPDispatcher, "combine", _spy_combine)
+    input_ids = _microbatch(model, seed=3)
+    _loss(model, input_ids).backward()
+    _loss(reference, input_ids).backward()
+
+    assert seen_slots, f"{name}: combine never ran inside a recompute scope"
+    for supports_skip, has_tensor, has_meta in seen_slots:
+        expect_skip = reentrant and supports_skip
+        assert has_tensor is (not expect_skip), (name, mode, supports_skip, has_tensor, has_meta)
+        assert has_meta is expect_skip, (name, mode, supports_skip, has_tensor, has_meta)
+    _assert_same_gradients(model, reference, exact=not (name in _ROUNDING_UNDER_REENTRANT and mode == "reentrant"))
+
+
+def test_s3_early_release_zero_slot_fast_path_and_recv_topk_idx_skip():
+    """Exercise [S3.1] sorted_tokens weakref release before down_proj, [S3.2] sorted_expert_ids cache skip,
+    [S3.4] NaN-safe ``_ZeroExpertOutput``, and [S5.3] grouped Pass-2 ``recv_topk_idx=None`` + fail-loud guards."""
+    # [S3.4] _ZeroExpertOutput preserves autograd edges and emits exact zero grads even under NaN cotangent.
+    tokens = torch.randn(4, 8, requires_grad=True)
+    weights = torch.randn(4, 2, requires_grad=True)
+    out = _ZeroExpertOutput.apply(tokens, weights, torch.bfloat16)
+    assert out.shape == tokens.shape and out.dtype == torch.bfloat16
+    assert torch.equal(out, torch.zeros_like(out))
+    out.backward(torch.full_like(out, float("nan")))
+    assert torch.equal(tokens.grad, torch.zeros_like(tokens))
+    assert torch.equal(weights.grad, torch.zeros_like(weights))
+
+    # [S3.2] _needs_sorted_expert_ids is False on base mixin without bias, True on GptOss or with down_bias.
+    base_stub = EPExpertComputeMixin()
+    assert not base_stub._needs_sorted_expert_ids(None)
+    assert base_stub._needs_sorted_expert_ids(torch.zeros(2, 4))
+    gptoss_stub = object.__new__(EPGptOssMoELayer)
+    assert gptoss_stub._needs_sorted_expert_ids(None)
+
+    # [S3.1] sorted_tokens weakref dies before down_proj runs under no_grad().
+    alive_at_down: list[bool] = []
+    ref_holder: list[weakref.ReferenceType] = []
+
+    class _ReleaseProbe(EPExpertComputeMixin):
+        _stores_fused_glu = True
+
+        def _expert_proj(self, x, weight_attr, offs, out_dtype, *, recv_counts=None):
+            if weight_attr == "down_proj":
+                alive_at_down.append(ref_holder[0]() is not None)
+                return x
+            return torch.zeros((x.shape[0], 8))
+
+        def _glu_combine_packed(self, gate_up):
+            return gate_up[:, :4]
+
+    probe = _ReleaseProbe()
+    with torch.no_grad():
+        st = torch.randn(3, 4)
+        ref_holder.append(weakref.ref(st))
+        box = [st]
+        del st
+        probe._grouped_expert_ffn(box.pop(), torch.tensor([3], dtype=torch.int32), None, torch.float32)
+    assert alive_at_down == [False], "sorted_tokens must be freed before down_proj when not saved by autograd"
+
+    # [S5.3] grouped Pass-1 omits recv_topk_idx from dispatch replay slot; non-replay/loop fail loud on None.
+    scope = RecomputeScope(is_reentrant=True)
+    scope.grad_enabled = True
+    owner = SimpleNamespace(training=True, ep_size=2, _use_grouped_mm=True)
+    disp = object.__new__(ep_dispatcher.DeepEPDispatcher)
+    disp._noop = False
+    disp._ensure_buffer = lambda *_a, **_kw: None
+    disp.backend = SimpleNamespace(
+        dispatch_forward=lambda x, idx, w: (x.clone(), idx.clone(), w.clone(), "h0", (2, 2))
+    )
+    with scope:
+        disp.dispatch(torch.randn(4, 4), torch.zeros(4, 2, dtype=torch.int64), torch.ones(4, 2), owner=owner)
+    assert scope._slots[(id(owner), "dispatch")][0]["recv_topk_idx"] is None
+
+    loop_stub = EPExpertComputeMixin()
+    loop_stub.ep_size = 2
+    loop_stub.experts_per_rank = 2
+    with pytest.raises(RuntimeError, match="recv_topk_idx=None"):
+        loop_stub._compute_experts_loop(torch.randn(2, 4), None, torch.ones(2, 1), torch.float32, recv_counts=(1, 1))
+    with pytest.raises(RuntimeError, match="recv_topk_idx=None"):
+        loop_stub._sort_tokens_for_grouped_mm(
+            torch.randn(2, 4), None, torch.ones(2, 1), recv_counts=(1, 1)
+        )
 
 
 if __name__ == "__main__":
