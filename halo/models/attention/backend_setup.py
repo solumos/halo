@@ -273,6 +273,28 @@ def ensure_flash_mask_memo(bool_mask: torch.Tensor, mask_all: torch.Tensor) -> N
         memo[1][bool_mask.shape[1]] = None
 
 
+def is_memoized_all_ones_mask(attention_mask: torch.Tensor | None) -> bool:
+    """True when a non-floating 2-D ``attention_mask`` was already proved all-ones by ``flash_attention_mask``."""
+    if (
+        attention_mask is None
+        or not torch.is_tensor(attention_mask)
+        or attention_mask.ndim != 2
+        or attention_mask.is_floating_point()
+        or attention_mask.is_inference()
+    ):
+        return False
+    seq_len = attention_mask.shape[1]
+    candidates: list[torch.Tensor] = [attention_mask]
+    bool_memo = getattr(attention_mask, _BOOL_MASK_MEMO_ATTR, None)
+    if bool_memo is not None and bool_memo[0] == (attention_mask._version, attention_mask.device):
+        candidates.append(bool_memo[1])
+    for candidate in candidates:
+        memo = getattr(candidate, _FLASH_MASK_MEMO_ATTR, None)
+        if memo is not None and memo[0] == candidate._version and seq_len in memo[1] and memo[1][seq_len] is None:
+            return True
+    return False
+
+
 def _with_varlen_softcap_refusal(fn, varlen: bool):
     """The dense entry point, which trains a softcap, is returned as is."""
     if not varlen:

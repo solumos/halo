@@ -25,8 +25,10 @@ _MIN_SAME_DTYPE_TRITON_BYTES = 48 * 1024 * 1024
 # with grad and 16 MiB (T>=2048) under no_grad (Pass 1).
 _MIN_SAME_DTYPE_LLAMA_TRITON_BYTES = 32 * 1024 * 1024
 _MIN_SAME_DTYPE_LLAMA_NO_GRAD_BYTES = 16 * 1024 * 1024
-# Fused residual-add + RMSNorm saves a full residual R+W pass and 5+ launches, winning from T >= 1024 (8 MiB @ H=4096).
+# Fused residual-add + RMSNorm saves a full residual R+W pass and 5+ launches, winning from T >= 1024 (8 MiB @ H=4096)
+# in llama mode and T >= 8192 (40 MiB @ H=2880) in same-dtype gemma mode where C++ F.rms_norm beats Triton below 40 MiB.
 _MIN_SAME_DTYPE_RES_NORM_BYTES = 8 * 1024 * 1024
+_MIN_SAME_DTYPE_GEMMA_RES_NORM_BYTES = 40 * 1024 * 1024
 _TRITON_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 
 
@@ -126,7 +128,7 @@ def _rms_norm_fwd_2d_kernel(
 
 
 @triton.jit
-def _residual_add_llama_rms_norm_fwd_kernel(
+def _residual_add_rms_norm_fwd_kernel(
     res_ptr,
     delta_ptr,
     w_ptr,
@@ -137,9 +139,11 @@ def _residual_add_llama_rms_norm_fwd_kernel(
     eps,
     BLOCK_H: tl.constexpr,
     EVEN_H: tl.constexpr,
+    LLAMA_CAST: tl.constexpr,
+    OFFSET_ONE: tl.constexpr,
     SAVE_RSTD: tl.constexpr,
 ):
-    """Single-row fused ``res_out = res + delta`` and Llama-mode RMSNorm of ``res_out``."""
+    """Single-row fused ``res_out = res + delta`` and llama/gemma-mode RMSNorm of ``res_out``."""
     row = tl.program_id(0).to(tl.int64)
     cols = tl.arange(0, BLOCK_H)
     off = row * hidden + cols
@@ -166,11 +170,17 @@ def _residual_add_llama_rms_norm_fwd_kernel(
         w = tl.load(w_ptr + cols).to(tl.float32)
     else:
         w = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
-    normed = (x * rstd).to(x_dtype).to(tl.float32)
-    if EVEN_H:
-        tl.store(norm_out_ptr + off, (normed * w).to(y_dtype))
+    if OFFSET_ONE:
+        w = w + 1.0
+    if LLAMA_CAST:
+        normed = (x * rstd).to(x_dtype).to(tl.float32)
+        y = (normed * w).to(y_dtype)
     else:
-        tl.store(norm_out_ptr + off, (normed * w).to(y_dtype), mask=mask)
+        y = (x * rstd * w).to(x_dtype)
+    if EVEN_H:
+        tl.store(norm_out_ptr + off, y)
+    else:
+        tl.store(norm_out_ptr + off, y, mask=mask)
 
 
 @triton.jit(do_not_specialize=["n_rows", "rows_per_cta"])
@@ -915,11 +925,13 @@ class _FusedRMSNorm(torch.autograd.Function):
         return out_dx, out_dw, None, None, None
 
 
-def _residual_add_llama_rms_norm_fwd(
+def _residual_add_rms_norm_fwd(
     residual: torch.Tensor,
     delta: torch.Tensor,
     weight: torch.Tensor,
     eps: float,
+    llama_cast: bool,
+    offset_one: bool,
     *,
     save_rstd: bool,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
@@ -929,7 +941,7 @@ def _residual_add_llama_rms_norm_fwd(
     hidden = res_c.shape[-1]
     n_rows = res_c.numel() // hidden if hidden > 0 else 0
     res_dtype = res_c.dtype if res_c.dtype == delta_c.dtype else torch.promote_types(res_c.dtype, delta_c.dtype)
-    out_dtype = res_dtype if res_dtype == w.dtype else torch.promote_types(res_dtype, w.dtype)
+    out_dtype = res_dtype if (not llama_cast or res_dtype == w.dtype) else torch.promote_types(res_dtype, w.dtype)
     if n_rows == 0 or hidden == 0:
         res_out = res_c.new_empty(res_c.shape, dtype=res_dtype)
         rstd = res_c.new_empty((0,), dtype=torch.float32) if save_rstd else None
@@ -949,7 +961,7 @@ def _residual_add_llama_rms_norm_fwd(
         | rstd.data_ptr()
     ) & 15
     cache_key = (
-        _residual_add_llama_rms_norm_fwd_kernel,
+        _residual_add_rms_norm_fwd_kernel,
         dev_idx,
         res_c.dtype,
         delta_c.dtype,
@@ -957,32 +969,53 @@ def _residual_add_llama_rms_norm_fwd(
         out_dtype,
         rstd.dtype,
         hidden,
+        llama_cast,
+        offset_one,
         save_rstd,
     )
     runtime_args = (res_c, delta_c, w, res_out, norm_out, rstd, hidden, float(eps))
     if not try_direct_launch(
-        _residual_add_llama_rms_norm_fwd_kernel, n_rows, 1, 1, cache_key, dev_idx, align_or, runtime_args
+        _residual_add_rms_norm_fwd_kernel, n_rows, 1, 1, cache_key, dev_idx, align_or, runtime_args
     ):
         launch_triton_kernel(
-            _residual_add_llama_rms_norm_fwd_kernel,
+            _residual_add_rms_norm_fwd_kernel,
             (n_rows,),
             cache_key,
             dev_idx,
             align_or,
             runtime_args,
-            {"BLOCK_H": block_h, "EVEN_H": hidden == block_h, "SAVE_RSTD": save_rstd, "num_warps": num_warps},
+            {
+                "BLOCK_H": block_h,
+                "EVEN_H": hidden == block_h,
+                "LLAMA_CAST": llama_cast,
+                "OFFSET_ONE": offset_one,
+                "SAVE_RSTD": save_rstd,
+                "num_warps": num_warps,
+            },
         )
     return res_out, norm_out, w, (rstd if save_rstd else None)
 
 
-class _ResidualAddLlamaRmsNorm(torch.autograd.Function):
+class _ResidualAddRmsNorm(torch.autograd.Function):
     @staticmethod
     def forward(
-        ctx, residual: torch.Tensor, delta: torch.Tensor, weight: torch.Tensor, eps: float
+        ctx,
+        residual: torch.Tensor,
+        delta: torch.Tensor,
+        weight: torch.Tensor,
+        eps: float,
+        llama_cast: bool,
+        offset_one: bool,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        res_out, norm_out, w, rstd = _residual_add_llama_rms_norm_fwd(residual, delta, weight, eps, save_rstd=True)
+        res_out, norm_out, w, rstd = _residual_add_rms_norm_fwd(
+            residual, delta, weight, eps, llama_cast, offset_one, save_rstd=True
+        )
         ctx.set_materialize_grads(False)
         ctx.save_for_backward(res_out, w, rstd)
+        ctx.llama_cast = llama_cast
+        ctx.offset_one = offset_one
+        ctx.res_dtype = residual.dtype
+        ctx.delta_dtype = delta.dtype
         return res_out, norm_out
 
     @staticmethod
@@ -992,21 +1025,29 @@ class _ResidualAddLlamaRmsNorm(torch.autograd.Function):
         compute_dx = ctx.needs_input_grad[0] or ctx.needs_input_grad[1]
         compute_dw = ctx.needs_input_grad[2]
         if grad_norm is None:
-            return (
-                grad_res if ctx.needs_input_grad[0] else None,
-                grad_res if ctx.needs_input_grad[1] else None,
-                None,
-                None,
-            )
+            d_res = None
+            d_delta = None
+            if grad_res is not None:
+                if ctx.needs_input_grad[0]:
+                    d_res = grad_res if grad_res.dtype == ctx.res_dtype else grad_res.to(ctx.res_dtype)
+                if ctx.needs_input_grad[1]:
+                    d_delta = grad_res if grad_res.dtype == ctx.delta_dtype else grad_res.to(ctx.delta_dtype)
+            return d_res, d_delta, None, None, None, None
         hidden = res_out.shape[-1]
         n_rows = res_out.numel() // hidden if hidden > 0 else 0
         if n_rows == 0 or hidden == 0 or not (compute_dx or compute_dw):
             d_total = torch.zeros_like(res_out) if compute_dx else None
             dw = torch.zeros_like(w) if compute_dw else None
             return (
-                d_total if ctx.needs_input_grad[0] else None,
-                d_total if ctx.needs_input_grad[1] else None,
+                (d_total if d_total.dtype == ctx.res_dtype else d_total.to(ctx.res_dtype))
+                if (d_total is not None and ctx.needs_input_grad[0])
+                else None,
+                (d_total if d_total.dtype == ctx.delta_dtype else d_total.to(ctx.delta_dtype))
+                if (d_total is not None and ctx.needs_input_grad[1])
+                else None,
                 dw,
+                None,
+                None,
                 None,
             )
         dy2d, dy_row_stride = _as_strided_2d(grad_norm)
@@ -1046,8 +1087,8 @@ class _ResidualAddLlamaRmsNorm(torch.autograd.Function):
             dres_row_stride,
             hidden,
             hidden,
-            True,
-            False,
+            ctx.llama_cast,
+            ctx.offset_one,
             has_d_res,
             compute_dx,
             compute_dw,
@@ -1079,8 +1120,8 @@ class _ResidualAddLlamaRmsNorm(torch.autograd.Function):
                 {
                     "BLOCK_H": block_h,
                     "EVEN_H": hidden == block_h,
-                    "LLAMA_CAST": True,
-                    "OFFSET_ONE": False,
+                    "LLAMA_CAST": ctx.llama_cast,
+                    "OFFSET_ONE": ctx.offset_one,
                     "HAS_D_RES": has_d_res,
                     "COMPUTE_DX": compute_dx,
                     "COMPUTE_DW": compute_dw,
@@ -1090,9 +1131,15 @@ class _ResidualAddLlamaRmsNorm(torch.autograd.Function):
         d_total = dx if compute_dx else None
         out_dw = _reduce_dw_part(dw_part, w.dtype) if compute_dw else None
         return (
-            d_total if ctx.needs_input_grad[0] else None,
-            d_total if ctx.needs_input_grad[1] else None,
+            (d_total if d_total.dtype == ctx.res_dtype else d_total.to(ctx.res_dtype))
+            if (d_total is not None and ctx.needs_input_grad[0])
+            else None,
+            (d_total if d_total.dtype == ctx.delta_dtype else d_total.to(ctx.delta_dtype))
+            if (d_total is not None and ctx.needs_input_grad[1])
+            else None,
             out_dw,
+            None,
+            None,
             None,
         )
 
@@ -1417,17 +1464,35 @@ def supports_triton_llama_rms_norm(x: torch.Tensor, weight: torch.Tensor | None)
     )
 
 
-def supports_residual_add_llama_rms_norm(x: torch.Tensor, weight: torch.Tensor | None) -> bool:
-    """Whether ``(x, weight)`` should run on the fused residual-add + Llama-mode RMSNorm kernel."""
-    if not uses_triton_llama_rms_norm() or weight is None:
+def supports_residual_add_rms_norm(
+    x: torch.Tensor,
+    weight: torch.Tensor | None,
+    *,
+    casting_mode: str = "gemma",
+    min_bytes: int | None = None,
+) -> bool:
+    """Whether ``(x, weight)`` should run on the fused residual-add + RMSNorm kernel under ``casting_mode``."""
+    if weight is None:
         return False
+    if casting_mode == "llama" and not uses_triton_llama_rms_norm():
+        return False
+    threshold = (
+        min_bytes
+        if min_bytes is not None
+        else (_MIN_SAME_DTYPE_RES_NORM_BYTES if casting_mode == "llama" else _MIN_SAME_DTYPE_GEMMA_RES_NORM_BYTES)
+    )
     return (
         x.numel() > 0
         and weight.ndim == 1
         and x.shape[-1] == weight.shape[0]
         and supports_fused_rms_norm(x, weight)
-        and (weight.dtype != x.dtype or x.numel() * x.element_size() >= _MIN_SAME_DTYPE_RES_NORM_BYTES)
+        and (weight.dtype != x.dtype or x.numel() * x.element_size() >= threshold)
     )
+
+
+def supports_residual_add_llama_rms_norm(x: torch.Tensor, weight: torch.Tensor | None) -> bool:
+    """Whether ``(x, weight)`` should run on the fused residual-add + Llama-mode RMSNorm kernel."""
+    return supports_residual_add_rms_norm(x, weight, casting_mode="llama")
 
 
 def fused_rms_norm(
@@ -1453,14 +1518,31 @@ def llama_rms_norm(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.T
     return fused_rms_norm(x, weight, eps, casting_mode="llama")
 
 
+def residual_add_rms_norm(
+    residual: torch.Tensor,
+    delta: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+    *,
+    casting_mode: str = "gemma",
+    offset: float = 0.0,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Fused ``res = residual + delta`` and llama/gemma-mode RMSNorm of ``res`` in one pass; returns ``(res, norm)``."""
+    llama_cast = casting_mode == "llama"
+    offset_one = offset == 1.0
+    if not torch.is_grad_enabled() or not (residual.requires_grad or delta.requires_grad or weight.requires_grad):
+        res_out, norm_out, *_ = _residual_add_rms_norm_fwd(
+            residual, delta, weight, eps, llama_cast, offset_one, save_rstd=False
+        )
+        return res_out, norm_out
+    return _ResidualAddRmsNorm.apply(residual, delta, weight, eps, llama_cast, offset_one)
+
+
 def residual_add_llama_rms_norm(
     residual: torch.Tensor, delta: torch.Tensor, weight: torch.Tensor, eps: float
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Fused ``res = residual + delta`` and Llama-mode RMSNorm of ``res`` in one pass; returns ``(res, norm)``."""
-    if not torch.is_grad_enabled() or not (residual.requires_grad or delta.requires_grad or weight.requires_grad):
-        res_out, norm_out, *_ = _residual_add_llama_rms_norm_fwd(residual, delta, weight, eps, save_rstd=False)
-        return res_out, norm_out
-    return _ResidualAddLlamaRmsNorm.apply(residual, delta, weight, eps)
+    return residual_add_rms_norm(residual, delta, weight, eps, casting_mode="llama")
 
 
 def fused_dual_llama_rms_norm_split(

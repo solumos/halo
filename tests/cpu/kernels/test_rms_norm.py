@@ -33,6 +33,7 @@ from halo.kernels.rms_norm import (
     fused_rms_norm,
     llama_rms_norm,
     residual_add_llama_rms_norm,
+    residual_add_rms_norm,
 )
 
 findings = []
@@ -189,6 +190,54 @@ for act_dtype, w_dtype, atol, rtol, dw_tol in (
         elif not torch.allclose(wf.grad, eager_w.weight.grad, atol=dw_tol, rtol=dw_tol):
             dmax = (wf.grad.float() - eager_w.weight.grad.float()).abs().max().item()
             findings.append(f"res dw mismatch {{act_dtype}}/{{w_dtype}} mode={{mode}} max={{dmax:.4g}}")
+
+# 2b. Fused residual-add Gemma-mode RMSNorm (offset 0/1, bf16/fp32, both/norm_only/res_only).
+for act_dtype, w_dtype, offset, atol, rtol, dw_tol in (
+    (torch.float32, torch.float32, 0.0, 1e-5, 1e-5, 1e-5),
+    (torch.bfloat16, torch.bfloat16, 0.0, 2e-2, 2e-2, 5e-2),
+    (torch.bfloat16, torch.float32, 0.0, 2e-2, 2e-2, 5e-2),
+    (torch.bfloat16, torch.bfloat16, 1.0, 2e-2, 2e-2, 5e-2),
+):
+    bsz, seq, hidden = 2, 11, 48
+    r0 = (torch.randn(bsz, seq, hidden) * 2.0).to(act_dtype)
+    d0 = (torch.randn(bsz, seq, hidden) * 2.0).to(act_dtype)
+    w0 = torch.empty(hidden, dtype=w_dtype).normal_(0.0 if offset else 1.0, 0.2)
+    for mode in ("both", "norm_only", "res_only"):
+        rf, re = r0.clone().requires_grad_(True), r0.clone().requires_grad_(True)
+        df, de = d0.clone().requires_grad_(True), d0.clone().requires_grad_(True)
+        wf, we = w0.clone().requires_grad_(True), w0.clone().requires_grad_(True)
+        res_f, norm_f = residual_add_rms_norm(rf, df, wf, 1e-6, casting_mode="gemma", offset=offset)
+        res_e = re + de
+        if w_dtype != act_dtype or offset:
+            norm_e = F.rms_norm(res_e.float(), (hidden,), we.float() + offset, 1e-6).type_as(res_e)
+        else:
+            norm_e = F.rms_norm(res_e, (hidden,), we, 1e-6)
+        if norm_f.dtype != norm_e.dtype:
+            findings.append(f"gemma_res dtype {{act_dtype}}/{{w_dtype}} offset={{offset}} mode={{mode}}")
+        if not torch.allclose(res_f.detach(), res_e.detach(), atol=atol, rtol=rtol):
+            findings.append(f"gemma_res res fwd {{act_dtype}}/{{w_dtype}} offset={{offset}} mode={{mode}}")
+        if not torch.allclose(norm_f.detach(), norm_e.detach(), atol=atol, rtol=rtol):
+            findings.append(f"gemma_res norm fwd {{act_dtype}}/{{w_dtype}} offset={{offset}} mode={{mode}}")
+        dr = torch.randn_like(res_e)
+        dn = torch.randn_like(norm_e)
+        if mode == "both":
+            ((res_f * dr).sum() + (norm_f * dn).sum()).backward()
+            ((res_e * dr).sum() + (norm_e * dn).sum()).backward()
+        elif mode == "norm_only":
+            norm_f.backward(dn)
+            norm_e.backward(dn)
+        else:
+            res_f.backward(dr)
+            res_e.backward(dr)
+        if not torch.allclose(rf.grad, re.grad, atol=atol, rtol=rtol):
+            findings.append(f"gemma_res dr {{act_dtype}}/{{w_dtype}} offset={{offset}} mode={{mode}}")
+        if not torch.allclose(df.grad, de.grad, atol=atol, rtol=rtol):
+            findings.append(f"gemma_res dd {{act_dtype}}/{{w_dtype}} offset={{offset}} mode={{mode}}")
+        if mode == "res_only":
+            if wf.grad is not None:
+                findings.append(f"gemma_res unexpected dw {{act_dtype}}/{{w_dtype}}")
+        elif not torch.allclose(wf.grad, we.grad, atol=dw_tol, rtol=dw_tol):
+            findings.append(f"gemma_res dw {{act_dtype}}/{{w_dtype}} offset={{offset}} mode={{mode}}")
 
 # 3. Fused dual Llama RMSNorm + split parity (pow2/non-pow2, bf16/fp32, no_grad, partial grads, frozen, empty).
 for act_dtype, w_dtype, atol, rtol, dw_tol in (

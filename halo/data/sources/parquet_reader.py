@@ -25,16 +25,24 @@ logger = logging.getLogger(__name__)
 
 _C_DIR = Path(__file__).parent
 _C_UNITS: tuple[tuple[str, str], ...] = (
-    ("parquet_reader.c", "-O0"),
-    ("parquet_pages.c", "-O1"),
     ("parquet_decode.c", "-O1"),
-    ("parquet_thrift.c", "-O0"),
+    ("parquet_pages.c", "-O1"),
+    ("parquet_reader.c", "-O0"),
 )
 _H_FILES: tuple[str, ...] = ("parquet_thrift.h", "parquet_pages.h")
 _ARCH_FLAGS: tuple[str, ...] = ("-march=native",) if platform.machine() in ("x86_64", "AMD64") else ()
 _LINUX_LINK_FLAGS: tuple[str, ...] = ("-Wl,-Bsymbolic",) if platform.system() == "Linux" else ()
 _OPT_EXTRA_FLAGS: tuple[str, ...] = (
     (*_ARCH_FLAGS, "-fno-semantic-interposition") if platform.system() == "Linux" else _ARCH_FLAGS
+)
+_BASE_COMPILE_FLAGS: tuple[str, ...] = (
+    "-std=c99",
+    "-fno-asynchronous-unwind-tables",
+    "-fno-unwind-tables",
+    "-fno-ident",
+    "-pipe",
+    "-pthread",
+    "-fPIC",
 )
 
 _CODEC_CODES: dict[str, int] = {
@@ -44,6 +52,8 @@ _CODEC_CODES: dict[str, int] = {
 _SUPPORTED_ENCODINGS = frozenset({"PLAIN", "RLE", "RLE_DICTIONARY", "PLAIN_DICTIONARY"})
 # Below 1 MiB compressed, PyArrow's single-pass read finishes in <1 ms without thread/compile overhead.
 _MIN_PARALLEL_BYTES = 1024 * 1024
+# At or above max(16, workers) row groups, PyArrow's multi-row-group reader already saturates all CPUs.
+_MIN_DELEGATE_ROW_GROUPS = 16
 
 _native_lib: ctypes.CDLL | None | bool = None
 _native_lib_lock = threading.Lock()
@@ -141,7 +151,7 @@ def _load_native_library() -> ctypes.CDLL | None:
             return None
 
         hasher = hashlib.sha256()
-        for flag in (*_OPT_EXTRA_FLAGS, *_LINUX_LINK_FLAGS):
+        for flag in (*_BASE_COMPILE_FLAGS, *_OPT_EXTRA_FLAGS, *_LINUX_LINK_FLAGS, "-shared", "-Bsymbolic"):
             hasher.update(flag.encode("ascii"))
         for src_path, opt in unit_paths:
             hasher.update(opt.encode("ascii"))
@@ -158,19 +168,19 @@ def _load_native_library() -> ctypes.CDLL | None:
             tmp_path = f"{prefix}.tmp.so"
             obj_paths = [f"{prefix}.{idx}.o" for idx in range(len(unit_paths))]
 
-            def _compile_unit(item: tuple[Path, str, str]) -> subprocess.CompletedProcess[str]:
-                src, opt, obj = item
-                extra = _OPT_EXTRA_FLAGS if opt != "-O0" else ()
-                cmd = [compiler, "-std=c99", opt, *extra, "-pipe", "-pthread", "-fPIC", "-c", str(src), "-o", obj]
-                return subprocess.run(cmd, capture_output=True, text=True, check=False)
-
+            procs: list[subprocess.Popen[bytes]] = []
             try:
-                tasks = [(src, opt, obj) for (src, opt), obj in zip(unit_paths, obj_paths, strict=True)]
-                with ThreadPoolExecutor(max_workers=len(tasks)) as pool:
-                    results = list(pool.map(_compile_unit, tasks))
-                failed = next((r for r in results if r.returncode != 0), None)
-                if failed is not None:
-                    logger.debug("Skipping parallel Parquet reader (compile failed: %s)", failed.stderr.strip())
+                for (src, opt), obj in zip(unit_paths, obj_paths, strict=True):
+                    extra = _OPT_EXTRA_FLAGS if opt != "-O0" else ()
+                    cmd = [compiler, *_BASE_COMPILE_FLAGS, opt, *extra, "-c", str(src), "-o", obj]
+                    procs.append(subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE))
+                err_msg: str | None = None
+                for proc in procs:
+                    _, stderr_bytes = proc.communicate()
+                    if proc.returncode != 0 and err_msg is None:
+                        err_msg = stderr_bytes.decode("utf-8", errors="replace").strip()
+                if err_msg is not None:
+                    logger.debug("Skipping parallel Parquet reader (compile failed: %s)", err_msg)
                     _native_lib = False
                     return None
                 linker = (
@@ -180,7 +190,7 @@ def _load_native_library() -> ctypes.CDLL | None:
                 )
                 if linker is not None:
                     ld_res = subprocess.run(
-                        [linker, "-shared", "--eh-frame-hdr", "-Bsymbolic", *obj_paths, "-o", tmp_path],
+                        [linker, "-shared", "-Bsymbolic", *obj_paths, "-o", tmp_path],
                         capture_output=True,
                         text=True,
                         check=False,
@@ -206,6 +216,15 @@ def _load_native_library() -> ctypes.CDLL | None:
                         _native_lib = False
                         return None
             finally:
+                for proc in procs:
+                    if proc.poll() is None:
+                        with contextlib.suppress(OSError):
+                            proc.kill()
+                    with contextlib.suppress(OSError):
+                        proc.wait()
+                    if proc.stderr is not None:
+                        with contextlib.suppress(OSError):
+                            proc.stderr.close()
                 for path in (*obj_paths, tmp_path):
                     with contextlib.suppress(OSError):
                         os.unlink(path)
@@ -330,8 +349,19 @@ def _wrap_native_columns(
     return out
 
 
-def warm_parallel_parquet_reader() -> None:
-    """Precompile the native C99 Parquet reader shared library so later reads pay zero compile latency."""
+def is_native_library_loaded() -> bool:
+    """Whether the native Parquet reader library is already compiled and loaded (or unavailable)."""
+    return _native_lib is not None
+
+
+def warm_parallel_parquet_reader(path: str | None = None) -> None:
+    """Precompile the native C99 Parquet reader shared library when ``path`` (if given) will use it."""
+    if path is not None:
+        try:
+            if os.path.getsize(path) < _MIN_PARALLEL_BYTES:
+                return
+        except OSError:
+            return
     _load_native_library()
 
 
@@ -354,6 +384,12 @@ def read_parquet_table_parallel(
     file_size = os.path.getsize(path)
     if file_size < min_bytes:
         return pq.read_table(path, columns=columns)
+
+    workers = num_threads if num_threads is not None else max(1, available_cpu_count())
+    # PyArrow already parallelizes across row groups with precompiled -O3 libsnappy; only engage the C99
+    # intra-row-group page decoder when row-group count is below worker concurrency.
+    if meta.num_row_groups >= max(_MIN_DELEGATE_ROW_GROUPS, workers):
+        return pq.read_table(path, columns=columns, use_threads=True)
 
     if columns is not None:
         name_to_idx = {field.name: idx for idx, field in enumerate(arrow_schema)}
@@ -387,7 +423,6 @@ def read_parquet_table_parallel(
     if num_chunks == 0:
         return pq.read_table(path, columns=columns)
 
-    workers = num_threads if num_threads is not None else max(1, available_cpu_count())
     wants_large_arr = (ctypes.c_int32 * len(col_wants_large))(*col_wants_large)
     encoded_path = os.fsencode(path)
 

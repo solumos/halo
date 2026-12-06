@@ -19,9 +19,13 @@ from halo.distributed.expert_parallel.families.mistral4 import EPMistral4MoELaye
 from halo.distributed.expert_parallel.moe_layer.shared_experts_layer import EPGroupLimitedMoELayerBase
 from halo.env import env_pinned
 from halo.kernels.moe_routing import (
+    _aux_loss_bwd_kernel,
+    _aux_loss_fwd_kernel,
     _moe_routing_bwd_kernel,
     _moe_routing_fwd_kernel,
     _routing_num_warps,
+    _topk_softmax_bwd_kernel,
+    _topk_softmax_fwd_kernel,
 )
 
 
@@ -242,6 +246,134 @@ print("INTERP_MOE_ROUTING_PASS")
             )
         with env_pinned("HALO_FUSED_MOE_ROUTING", "0"):
             self.assertFalse(_make_stub(EPGroupLimitedMoELayerBase)._can_use_fused_routing(logits))
+
+    def test_triton_interpret_topk_softmax_and_aux_loss_parity(self) -> None:
+        """Verify 1-warp ``fused_topk_softmax`` and 1-pass ``fused_load_balancing_loss`` match PyTorch references
+        (forward + backward, ties, masked/unmasked, int/float masks, even/uneven experts) under TRITON_INTERPRET=1."""
+        script = r"""
+import torch
+import torch.nn.functional as F
+from halo.kernels.moe_routing import fused_load_balancing_loss, fused_topk_softmax
+from halo.models.families.gpt_oss import _batched_load_balancing_loss_func
+
+torch.manual_seed(7)
+# 1. fused_topk_softmax parity across even (32) and uneven (24) experts, fp32 & bf16, plus exact ties.
+for n_tok, n_exp, top_k, dtype in ((0, 32, 4, torch.float32), (9, 32, 4, torch.float32), (7, 32, 4, torch.bfloat16), (6, 24, 4, torch.float32)):
+    logits = torch.randn((n_tok, n_exp), dtype=dtype, requires_grad=True)
+    if n_tok >= 2:
+        with torch.no_grad():
+            logits[0, 3] = 5.0
+            logits[0, 11] = 5.0
+            logits[0, 20] = 5.0
+    ref_logits = logits.detach().clone().requires_grad_(True)
+    idx_f, w_f = fused_topk_softmax(logits, top_k)
+    vals_r, idx_r = torch.topk(ref_logits, top_k, dim=-1)
+    w_r = F.softmax(vals_r, dim=-1, dtype=torch.float32).to(dtype)
+    if n_tok >= 2:
+        # Row 0 has a 3-way tie at (3, 11, 20): fused kernel guarantees deterministic left tie-break.
+        assert idx_f[0, :3].tolist() == [3, 11, 20], idx_f[0].tolist()
+        assert torch.equal(idx_f[1:], idx_r[1:]), (n_tok, n_exp, idx_f[1:], idx_r[1:])
+        assert set(idx_f[0].tolist()) == set(idx_r[0].tolist())
+    else:
+        assert torch.equal(idx_f, idx_r), (n_tok, n_exp, idx_f, idx_r)
+    tol = (1e-5, 1e-5) if dtype == torch.float32 else (2e-2, 2e-2)
+    torch.testing.assert_close(w_f, w_r, rtol=tol[0], atol=tol[1])
+    if n_tok > 0:
+        gw = torch.randn_like(w_f)
+        if n_tok >= 2:
+            # Equal upstream grad across tied slots so tie-order permutation does not change expected d_logits.
+            gw[0, :3] = gw[0, 0]
+        w_f.backward(gw)
+        w_r.backward(gw)
+        torch.testing.assert_close(logits.grad, ref_logits.grad, rtol=tol[0], atol=tol[1])
+
+# 2. fused_load_balancing_loss parity (unmasked, int mask, float mask; 4 layers x 70 tokens x 32 experts).
+for mask_kind in ("none", "int", "float"):
+    for n_exp in (32, 24):
+        raw = [torch.randn((70, n_exp), dtype=torch.float32) for _ in range(4)]
+        f_inputs = tuple(t.clone().requires_grad_(True) for t in raw)
+        r_inputs = tuple(t.clone().requires_grad_(True) for t in raw)
+        if mask_kind == "none":
+            mask = None
+        elif mask_kind == "int":
+            mask = torch.ones((1, 70), dtype=torch.int64)
+            mask[0, -17:] = 0
+        else:
+            mask = torch.rand((1, 70), dtype=torch.float32)
+            mask[0, -10:] = 0.0
+        loss_f = fused_load_balancing_loss(f_inputs, 4, attention_mask=mask)
+        loss_r = _batched_load_balancing_loss_func(r_inputs, num_experts=n_exp, top_k=4, attention_mask=mask)
+        torch.testing.assert_close(loss_f, loss_r, rtol=1e-4, atol=1e-4)
+        (loss_f * 0.01).backward()
+        (loss_r * 0.01).backward()
+        for gf, gr in zip(f_inputs, r_inputs, strict=True):
+            torch.testing.assert_close(gf.grad, gr.grad, rtol=1e-4, atol=1e-4)
+print("INTERP_TOPK_AND_AUX_PASS")
+"""
+        env = {**os.environ, "TRITON_INTERPRET": "1"}
+        proc = subprocess.run([sys.executable, "-c", script], env=env, capture_output=True, text=True, check=False)
+        self.assertEqual(
+            proc.returncode, 0, f"TRITON_INTERPRET failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+        )
+        self.assertIn("INTERP_TOPK_AND_AUX_PASS", proc.stdout)
+
+    def test_offline_ptx_compile_topk_softmax_and_aux_loss_zero_spill(self) -> None:
+        """Offline SM90/100/103 PTX compile for 1-warp GptOss ``topk_softmax`` and ``aux_loss`` (E=32, K=4)."""
+        for cc in (90, 100, 103):
+            target = GPUTarget("cuda", cc, 32)
+            for fn, sig, constexprs in (
+                (
+                    _topk_softmax_fwd_kernel,
+                    {"logits_ptr": "*bf16", "topk_idx_ptr": "*i64", "topk_weights_ptr": "*bf16", "num_experts": "i32"},
+                    {"TOP_K": 4, "K_PAD": 4, "E_PAD": 32, "EVEN_E": True},
+                ),
+                (
+                    _topk_softmax_bwd_kernel,
+                    {
+                        "grad_weights_ptr": "*bf16",
+                        "topk_idx_ptr": "*i64",
+                        "topk_weights_ptr": "*bf16",
+                        "grad_logits_ptr": "*bf16",
+                        "num_experts": "i32",
+                    },
+                    {"TOP_K": 4, "E_PAD": 32, "EVEN_E": True},
+                ),
+                (
+                    _aux_loss_fwd_kernel,
+                    {
+                        "base_ptr": "*bf16",
+                        "layer_offs_ptr": "*i64",
+                        "mask_ptr": "*i64",
+                        "partials_ptr": "*fp32",
+                        "mask_partials_ptr": "*fp32",
+                        "n_tokens": "i32",
+                        "rows_per_cta": "i32",
+                        "n_ctas_per_layer": "i32",
+                        "num_experts": "i32",
+                    },
+                    {"TOP_K": 4, "E_PAD": 32, "EVEN_E": True, "HAS_MASK": False, "IS_FLOAT_MASK": False},
+                ),
+                (
+                    _aux_loss_bwd_kernel,
+                    {
+                        "base_ptr": "*bf16",
+                        "layer_offs_ptr": "*i64",
+                        "mask_ptr": "*i64",
+                        "c_vec_ptr": "*fp32",
+                        "grad_all_ptr": "*bf16",
+                        "n_tokens": "i32",
+                        "rows_per_cta": "i32",
+                        "num_experts": "i32",
+                    },
+                    {"E_PAD": 32, "EVEN_E": True, "HAS_MASK": False, "IS_FLOAT_MASK": False},
+                ),
+            ):
+                src = ASTSource(fn=fn, signature=sig, constexprs=constexprs)
+                compiled = triton.compile(src, target=target, options={"num_warps": 1})
+                ptx = compiled.asm["ptx"]
+                self.assertNotIn(".local", ptx, f"{fn.fn.__name__} spilled on sm_{cc}")
+                self.assertNotIn("bar.sync", ptx, f"{fn.fn.__name__} emitted bar.sync on sm_{cc}")
+                self.assertEqual(compiled.metadata.shared, 0, f"{fn.fn.__name__} used shmem on sm_{cc}")
 
 
 if __name__ == "__main__":
