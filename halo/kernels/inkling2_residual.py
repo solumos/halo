@@ -129,14 +129,18 @@ def _resolve_residual_cache_blocks(
     *,
     backward: bool,
 ) -> bool:
-    """Whether SPLIT_TILE holds ``b0..b{MAX_BLOCKS-1}`` in native-dtype registers across passes."""
+    """Whether SPLIT_TILE holds ``b0..b{MAX_BLOCKS-1}`` in registers across passes.
+
+    Only enabled where holding blocks does not collapse CTA occupancy: single-block ``1q`` forward (``w=4``) and
+    narrow-dtype ``3q`` backward (already ``w=8``). Multi-block ``1q`` and ``3q`` forward stay on L1/L2 re-reads at
+    ``w=4``.
+    """
     if not (split_tile and fuse_rms_norm and not save_grad_params and hidden <= 4608):
         return False
-    is_narrow = block_dtype in (torch.bfloat16, torch.float16)
     if num_q == 1:
-        return max_blocks == 1 or is_narrow
+        return (not backward) and max_blocks == 1
     if num_q == 3:
-        return is_narrow
+        return backward and block_dtype in (torch.bfloat16, torch.float16)
     return False
 
 
@@ -149,11 +153,8 @@ def _resolve_residual_num_warps(
     *,
     backward: bool,
 ) -> int:
-    if cache_blocks and hidden >= 4096:
-        if num_q == 3 and not backward and max_blocks > 4:
-            return max(base_warps, 16)
-        if num_q == 3 or max_blocks > 1 or backward:
-            return max(base_warps, 8)
+    if cache_blocks and hidden >= 4096 and num_q == 3:
+        return max(base_warps, 8)
     return base_warps
 
 

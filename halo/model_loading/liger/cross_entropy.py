@@ -1998,7 +1998,11 @@ def _wrap_upstream_lce_forward(orig_forward: Callable) -> Callable:
             or (labels is None and shift_labels is None)
         ):
             return orig_forward(self, *args, **kwargs)
-        ignore_index = kwargs.get("ignore_index", LABEL_IGNORE_INDEX)
+        ignore_index = (
+            arguments.get("ignore_index")
+            if "ignore_index" in arguments
+            else (extra_kw.get("ignore_index", LABEL_IGNORE_INDEX) if extra_kw is not None else LABEL_IGNORE_INDEX)
+        )
         target_tensor = shift_labels if shift_labels is not None else labels
         if not torch.is_tensor(target_tensor) or not target_tensor.is_cuda:
             return orig_forward(self, *args, **kwargs)

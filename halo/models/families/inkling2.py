@@ -4,6 +4,7 @@ stop at the start of each packed document, and the block and message attention r
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import inspect
 import math
@@ -14,6 +15,7 @@ from typing import NamedTuple
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+import torch.utils.checkpoint
 import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
 import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop_modeling
 from torch.autograd.function import once_differentiable
@@ -125,6 +127,8 @@ _EMPTY_MAP = MappingProxyType({})
 _DECODER_RESERVED_KWARGS = frozenset(
     ("attention_mask", "relative_distance", "conv_mask", "cache", "_detach_frozen_input", "_cross_dx_spec")
 )
+_FSDP_OWNED_IDS_CACHE_ATTR = "_halo_fsdp_owned_ids_cache"
+_NO_RNG_CKPT_ATTR = "_halo_no_rng_ckpt"
 
 
 class _CrossLayerDxSpec:
@@ -854,13 +858,48 @@ class _FusedSharedInputProjections(torch.autograd.Function):
         grad_tensors: list[torch.Tensor | None] = [None] * n_tensors
         h_slices = () if h_cat is None else ((h_cat,) if n_lora == 1 else torch.split(h_cat, lora_ranks, dim=1))
 
-        dys: list[torch.Tensor | None] = [None] * n_slots
-        active_lora_dh_slots: list[tuple[int, int, float, int, int, torch.dtype | None, bool]] = []
-        active_tiny_slots: list[int] = []
-        all_active_lora_need_a = True
-        zero: torch.Tensor | None = None
+        # Pre-count active small backward columns (LoRA dh + tiny dy) so we allocate one packed buffer up front and
+        # run grad_b and dh back-to-back per LoRA slot while dy is hot in L2 cache (zero torch.cat launches).
+        lora_dh_cols = 0
+        tiny_dx_cols = 0
+        n_small_slots = 0
         n_rows = 0
         device: torch.device | None = None
+        for idx, grad_out in enumerate(grad_outs):
+            if grad_out is None:
+                continue
+            out_f, _, _, _, rank = slot_meta[idx]
+            off = tensor_offsets[idx]
+            need_a = rank > 0 and ctx.needs_input_grad[3 + off + 1]
+            need_b = rank > 0 and ctx.needs_input_grad[3 + off + 2]
+            if not (need_x or need_a or need_b):
+                continue
+            if device is None:
+                device = grad_out.device
+                n_rows = grad_out.numel() // out_f
+            if rank > 0 and (need_a or need_x):
+                lora_dh_cols += rank
+                n_small_slots += 1
+            elif rank == 0 and need_x and idx in tiny_slot_set:
+                tiny_dx_cols += out_f
+                n_small_slots += 1
+
+        total_small_cols = lora_dh_cols + tiny_dx_cols
+        packed_small_dy = (
+            torch.empty((n_rows, total_small_cols), device=device, dtype=compute_dtype)
+            if total_small_cols > 0 and device is not None and n_small_slots > 1
+            else None
+        )
+
+        dys: list[torch.Tensor | None] = [None] * n_slots
+        active_dh: list[torch.Tensor] = []
+        active_a: list[torch.Tensor] = []
+        active_tiny_slots: list[int] = []
+        active_lora_need_a: list[tuple[int, int, torch.dtype | None]] = []
+        all_active_lora_need_a = True
+        zero: torch.Tensor | None = None
+        lora_col = 0
+        tiny_col = lora_dh_cols
         for idx, grad_out in enumerate(grad_outs):
             if grad_out is None:
                 continue
@@ -875,10 +914,6 @@ class _FusedSharedInputProjections(torch.autograd.Function):
                 dy = dy.to(compute_dtype)
             if not dy.is_contiguous():
                 dy = dy.contiguous()
-            dys[idx] = dy
-            if device is None:
-                device = dy.device
-                n_rows = dy.shape[0]
             if rank > 0:
                 pos = lora_pos[idx]
                 if need_b:
@@ -891,37 +926,30 @@ class _FusedSharedInputProjections(torch.autograd.Function):
                 if need_a or need_x:
                     if zero is None and scaling != 1.0:
                         zero = _get_zero_scalar(dy.device, compute_dtype)
-                    active_lora_dh_slots.append((idx, pos, scaling, rank, off + 1, a_dtype, need_a))
-                    if not need_a:
+                    if packed_small_dy is not None:
+                        dh = packed_small_dy[:, lora_col : lora_col + rank]
+                        _scaled_mm(dy, lora_bs[pos], scaling, zero=zero, out=dh)
+                        lora_col += rank
+                    else:
+                        dh = _scaled_mm(dy, lora_bs[pos], scaling, zero=zero)
+                    active_dh.append(dh)
+                    if need_x:
+                        active_a.append(lora_as[pos])
+                    if need_a:
+                        active_lora_need_a.append((len(active_dh) - 1, off + 1, a_dtype))
+                    else:
                         all_active_lora_need_a = False
+                if need_x:
+                    dys[idx] = dy
             elif need_x and idx in tiny_slot_set:
                 active_tiny_slots.append(idx)
-
-        # Pre-allocate one packed buffer for all small backward inputs (LoRA dh + tiny dy) so dh_a and dy_small are
-        # zero-copy views with zero torch.cat launches.
-        lora_dh_cols = sum(item[3] for item in active_lora_dh_slots)
-        tiny_dx_cols = sum(slot_meta[idx][0] for idx in active_tiny_slots) if need_x else 0
-        total_small_cols = lora_dh_cols + tiny_dx_cols
-        packed_small_dy: torch.Tensor | None = None
-        active_dh: list[torch.Tensor] = []
-        active_a: list[torch.Tensor] = []
-        active_lora_need_a: list[tuple[int, int, torch.dtype | None]] = []
-        if total_small_cols > 0 and device is not None and (len(active_lora_dh_slots) + len(active_tiny_slots)) > 1:
-            packed_small_dy = torch.empty((n_rows, total_small_cols), device=device, dtype=compute_dtype)
-        col = 0
-        for idx, pos, scaling, rank, grad_a_idx, a_dtype, need_a in active_lora_dh_slots:
-            dy = dys[idx]
-            if packed_small_dy is not None:
-                dh = packed_small_dy[:, col : col + rank]
-                _scaled_mm(dy, lora_bs[pos], scaling, zero=zero, out=dh)
-                col += rank
-            else:
-                dh = _scaled_mm(dy, lora_bs[pos], scaling, zero=zero)
-            active_dh.append(dh)
-            if need_x:
-                active_a.append(lora_as[pos])
-            if need_a:
-                active_lora_need_a.append((len(active_dh) - 1, grad_a_idx, a_dtype))
+                if packed_small_dy is not None:
+                    packed_small_dy[:, tiny_col : tiny_col + out_f].copy_(dy)
+                    tiny_col += out_f
+                else:
+                    dys[idx] = dy
+            elif need_x:
+                dys[idx] = dy
 
         if active_dh and active_lora_need_a:
             if all_active_lora_need_a:
@@ -945,10 +973,6 @@ class _FusedSharedInputProjections(torch.autograd.Function):
             w_small = None
             if total_small_cols > 0:
                 if packed_small_dy is not None:
-                    for idx in active_tiny_slots:
-                        w_out = slot_meta[idx][0]
-                        packed_small_dy[:, col : col + w_out].copy_(dys[idx])
-                        col += w_out
                     dy_small = packed_small_dy
                 else:
                     dy_small = active_dh[0] if active_dh else dys[active_tiny_slots[0]]
@@ -970,6 +994,7 @@ class _FusedSharedInputProjections(torch.autograd.Function):
                     grad_x = torch.mm(dy, ws[idx])
                 else:
                     grad_x.addmm_(dy, ws[idx])
+                dys[idx] = None
             if dy_small is not None and n_rows < _LORA_FIRST_MIN_TOKENS:
                 if grad_x is None:
                     grad_x = torch.mm(dy_small, w_small)
@@ -1445,6 +1470,79 @@ def _can_fuse_residual_site_structural(
     return True
 
 
+def _get_fsdp_owned_param_ids(param_group) -> frozenset[int]:
+    fsdp_params = getattr(param_group, "fsdp_params", ())
+    n_params = len(fsdp_params)
+    if n_params == 0:
+        return frozenset()
+    first_id = id(getattr(fsdp_params[0], "sharded_param", None))
+    last_id = id(getattr(fsdp_params[-1], "sharded_param", None))
+    cached = getattr(param_group, _FSDP_OWNED_IDS_CACHE_ATTR, None)
+    if cached is not None and cached[0] == n_params and cached[1] == first_id and cached[2] == last_id:
+        return cached[3]
+    owned_ids = frozenset(id(p.sharded_param) for p in fsdp_params if hasattr(p, "sharded_param"))
+    with contextlib.suppress(AttributeError):
+        setattr(param_group, _FSDP_OWNED_IDS_CACHE_ATTR, (n_params, first_id, last_id, owned_ids))
+    return owned_ids
+
+
+def _is_rng_free_decoder_layer(layer: nn.Module) -> bool:
+    if (
+        torch.nn.modules.module._global_forward_hooks
+        or torch.nn.modules.module._global_forward_pre_hooks
+        or getattr(getattr(layer, "self_attn", None), "attention_dropout", 0.0) != 0
+        or getattr(getattr(layer, "mlp", None), "router_jitter_noise", 0.0) != 0
+    ):
+        return False
+    for mod in layer.modules():
+        if isinstance(mod, nn.modules.dropout._DropoutNd) and mod.p > 0:
+            return False
+        if (
+            getattr(mod, "stochastic_rounding", False)
+            or _has_non_fsdp_forward_hooks(mod)
+            or _has_non_fsdp_forward_pre_hooks(mod)
+        ):
+            return False
+    return True
+
+
+def _maybe_disable_ckpt_rng_state(layer: nn.Module) -> None:
+    """Wrap an RNG-free decoder layer's default ``torch.utils.checkpoint.checkpoint`` with ``preserve_rng_state=False``
+    so reentrant GC skips 96x CPU/CUDA RNG save/restore per step without overriding explicit caller kwargs."""
+    if torch.compiler.is_compiling() or not getattr(layer, "gradient_checkpointing", False):
+        return
+    ckpt = getattr(layer, "_gradient_checkpointing_func", None)
+    if not callable(ckpt) or getattr(ckpt, _NO_RNG_CKPT_ATTR, False):
+        return
+    inner = ckpt
+    while hasattr(inner, "__wrapped__"):
+        inner = inner.__wrapped__
+    is_default_ckpt = inner is torch.utils.checkpoint.checkpoint or (
+        isinstance(inner, functools.partial)
+        and inner.func is torch.utils.checkpoint.checkpoint
+        and "preserve_rng_state" not in inner.keywords
+    )
+    if not is_default_ckpt or not _is_rng_free_decoder_layer(layer):
+        return
+
+    @functools.wraps(ckpt)
+    def _ckpt_no_rng(*args, **kwargs):
+        if (
+            "preserve_rng_state" not in kwargs
+            and not torch.nn.modules.module._global_forward_hooks
+            and not torch.nn.modules.module._global_forward_pre_hooks
+            and not _has_non_fsdp_forward_hooks(layer)
+            and not _has_non_fsdp_forward_pre_hooks(layer)
+        ):
+            kwargs["preserve_rng_state"] = False
+        return ckpt(*args, **kwargs)
+
+    if hasattr(ckpt, "_ep_scoped"):
+        _ckpt_no_rng._ep_scoped = ckpt._ep_scoped
+    setattr(_ckpt_no_rng, _NO_RNG_CKPT_ATTR, True)
+    layer._gradient_checkpointing_func = _ckpt_no_rng
+
+
 def _can_use_cross_layer_dx_accum(model: nn.Module, inputs_embeds: torch.Tensor, kwargs: dict) -> bool:
     """True when every decoder layer and ``final_input`` can accumulate ``dx_blocks`` in place across layers via one
     shared ``_CrossLayerDxSpec`` box without autograd ``InputBuffer`` duplication."""
@@ -1496,9 +1594,7 @@ def _can_use_cross_layer_dx_accum(model: nn.Module, inputs_embeds: torch.Tensor,
                     return False
             param_group = getattr(fsdp_state, "_fsdp_param_group", None)
             if param_group is not None:
-                fsdp_owned_ids = frozenset(
-                    id(p.sharded_param) for p in getattr(param_group, "fsdp_params", ()) if hasattr(p, "sharded_param")
-                )
+                fsdp_owned_ids = _get_fsdp_owned_param_ids(param_group)
         if layer.attention_input is None:
             if blocks_before > 0:
                 return False
@@ -2046,7 +2142,10 @@ def _text_model_forward(upstream):
             [None] if _can_use_cross_layer_dx_accum(self, inputs_embeds, kwargs) else None
         )
         cross_mask = 0
+        grad_enabled = torch.is_grad_enabled()
         for layer_idx, decoder_layer in enumerate(self.layers):
+            if grad_enabled and getattr(decoder_layer, "gradient_checkpointing", False):
+                _maybe_disable_ckpt_rng_state(decoder_layer)
             if blocks and blocks[-1].device != hidden_states.device:
                 blocks = [b.to(hidden_states.device) for b in blocks]
             if cross_dx_box is not None:

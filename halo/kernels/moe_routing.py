@@ -14,10 +14,10 @@ MAX_FUSED_ROUTING_EXPERTS = 512
 MAX_FUSED_ROUTING_TOP_K = 16
 
 
-def _routing_num_warps(e_pad: int, *, use_softmax: bool = True) -> int:
-    """1 warp for ``e_pad <= 128`` and sigmoid ``e_pad <= 512`` (zero ``bar.sync``, zero shared memory, full 128-bit
-    ``.v4.b32`` vectorization), 2 warps for softmax ``<= 512``."""
-    if e_pad <= 128 or (e_pad <= 512 and not use_softmax):
+def _routing_num_warps(e_pad: int, *, use_softmax: bool = True, backward: bool = False) -> int:
+    """1 warp for ``e_pad <= 128`` and sigmoid forward ``e_pad <= 512`` (zero ``bar.sync``, zero shared memory, full
+    128-bit ``.v4.b32`` vectorization); 2 warps for softmax ``<= 512`` and backward ``128 < e_pad <= 512``."""
+    if e_pad <= 128 or (e_pad <= 512 and not use_softmax and not backward):
         return 1
     if e_pad <= 512:
         return 2
@@ -272,7 +272,7 @@ def _launch_moe_routing_fwd(
                     "HAS_BIAS": has_bias,
                     "NORM_TOPK_PROB": norm_topk_prob,
                     "SAVE_FOR_BWD": save_for_bwd,
-                    "num_warps": _routing_num_warps(e_pad, use_softmax=use_softmax),
+                    "num_warps": _routing_num_warps(e_pad, use_softmax=use_softmax, backward=False),
                 },
             )
     return topk_idx, topk_weights, raw_scores, logits_c
@@ -378,7 +378,7 @@ class _FusedMoERouting(torch.autograd.Function):
                         "USE_SOFTMAX": ctx.use_softmax,
                         "NORM_TOPK_PROB": ctx.norm_topk_prob,
                         "HAS_LOGITS": has_logits,
-                        "num_warps": _routing_num_warps(e_pad, use_softmax=ctx.use_softmax),
+                        "num_warps": _routing_num_warps(e_pad, use_softmax=ctx.use_softmax, backward=True),
                     },
                 )
 

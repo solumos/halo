@@ -120,8 +120,9 @@ print("INTERP_MOE_ROUTING_PASS")
     def test_offline_ptx_compile_sm90_sm100_sm103(self) -> None:
         """Compile forward and backward routing kernels offline across Hopper (sm_90) and Blackwell (sm_100/103)
         and verify zero spills, zero bar.sync, zero shared memory, and 128-bit v4 vectorization."""
-        self.assertEqual(_routing_num_warps(512, use_softmax=False), 1)
-        self.assertEqual(_routing_num_warps(512, use_softmax=True), 2)
+        self.assertEqual(_routing_num_warps(512, use_softmax=False, backward=False), 1)
+        self.assertEqual(_routing_num_warps(512, use_softmax=False, backward=True), 2)
+        self.assertEqual(_routing_num_warps(512, use_softmax=True, backward=False), 2)
         cases = (
             (128, 4, 4, False, True),
             (128, 4, 4, True, True),
@@ -131,7 +132,8 @@ print("INTERP_MOE_ROUTING_PASS")
         for cc in (90, 100, 103):
             target = GPUTarget("cuda", cc, 32)
             for e_pad, top_k, k_pad, use_softmax, even_e in cases:
-                num_warps = _routing_num_warps(e_pad, use_softmax=use_softmax)
+                num_warps_fwd = _routing_num_warps(e_pad, use_softmax=use_softmax, backward=False)
+                num_warps_bwd = _routing_num_warps(e_pad, use_softmax=use_softmax, backward=True)
                 for save_for_bwd in (False, True):
                     fwd_src = ASTSource(
                         fn=_moe_routing_fwd_kernel,
@@ -161,7 +163,7 @@ print("INTERP_MOE_ROUTING_PASS")
                             (5,): [["tt.divisibility", 16]],
                         },
                     )
-                    fwd_c = triton.compile(fwd_src, target=target, options={"num_warps": num_warps})
+                    fwd_c = triton.compile(fwd_src, target=target, options={"num_warps": num_warps_fwd})
                     fwd_ptx = fwd_c.asm["ptx"]
                     self.assertNotIn(".local", fwd_ptx)
                     self.assertNotIn("bar.sync", fwd_ptx)
@@ -194,7 +196,7 @@ print("INTERP_MOE_ROUTING_PASS")
                         (5,): [["tt.divisibility", 16]],
                     },
                 )
-                bwd_c = triton.compile(bwd_src, target=target, options={"num_warps": num_warps})
+                bwd_c = triton.compile(bwd_src, target=target, options={"num_warps": num_warps_bwd})
                 bwd_ptx = bwd_c.asm["ptx"]
                 self.assertNotIn(".local", bwd_ptx)
                 self.assertNotIn("bar.sync", bwd_ptx)

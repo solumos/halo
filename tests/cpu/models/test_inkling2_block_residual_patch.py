@@ -528,21 +528,21 @@ def test_resolve_residual_max_blocks_bucketing():
     assert _resolve_residual_max_blocks(1, 2, True, True, False) == 8
     # CACHE_BLOCKS & warp count rules
     assert _resolve_residual_cache_blocks(1, 1, 4608, True, True, False, torch.float32, backward=False)
-    assert not _resolve_residual_cache_blocks(3, 1, 4608, True, True, False, torch.float32, backward=False)
-    assert _resolve_residual_cache_blocks(8, 1, 4608, True, True, False, torch.bfloat16, backward=True)
-    assert not _resolve_residual_cache_blocks(8, 1, 6144, True, True, False, torch.bfloat16, backward=True)
-    assert _resolve_residual_cache_blocks(2, 3, 4608, True, True, False, torch.bfloat16, backward=False)
-    assert _resolve_residual_cache_blocks(8, 3, 4608, True, True, False, torch.bfloat16, backward=False)
+    assert not _resolve_residual_cache_blocks(3, 1, 4608, True, True, False, torch.bfloat16, backward=False)
+    assert not _resolve_residual_cache_blocks(1, 1, 4608, True, True, False, torch.bfloat16, backward=True)
+    assert not _resolve_residual_cache_blocks(8, 1, 4608, True, True, False, torch.bfloat16, backward=True)
+    assert not _resolve_residual_cache_blocks(2, 3, 4608, True, True, False, torch.bfloat16, backward=False)
+    assert not _resolve_residual_cache_blocks(8, 3, 4608, True, True, False, torch.bfloat16, backward=False)
     assert _resolve_residual_cache_blocks(2, 3, 4608, True, True, False, torch.bfloat16, backward=True)
     assert _resolve_residual_cache_blocks(8, 3, 4608, True, True, False, torch.bfloat16, backward=True)
+    assert not _resolve_residual_cache_blocks(8, 3, 6144, True, True, False, torch.bfloat16, backward=True)
     assert not _resolve_residual_cache_blocks(2, 3, 4608, True, True, False, torch.float32, backward=True)
-    assert _resolve_residual_num_warps(4, 3, 4608, 4, True, backward=False) == 8
-    assert _resolve_residual_num_warps(4, 3, 4608, 8, True, backward=False) == 16
+    assert _resolve_residual_num_warps(4, 3, 4608, 4, False, backward=False) == 4
+    assert _resolve_residual_num_warps(4, 3, 4608, 8, False, backward=False) == 4
     assert _resolve_residual_num_warps(8, 3, 4608, 8, True, backward=True) == 8
     assert _resolve_residual_num_warps(4, 1, 4608, 1, True, backward=False) == 4
-    assert _resolve_residual_num_warps(4, 1, 4608, 1, True, backward=True) == 8
-    assert _resolve_residual_num_warps(4, 1, 4608, 8, True, backward=False) == 8
-    assert _resolve_residual_num_warps(4, 1, 2304, 8, True, backward=True) == 4
+    assert _resolve_residual_num_warps(4, 1, 4608, 8, False, backward=True) == 4
+    assert _resolve_residual_num_warps(4, 1, 2304, 8, False, backward=True) == 4
     # Multi-head norm selector
     assert _resolve_l2_clip_multihead_block_h(16, 48, 2) == 8
     assert _resolve_l2_clip_multihead_block_h(16, 24, 2) == 8

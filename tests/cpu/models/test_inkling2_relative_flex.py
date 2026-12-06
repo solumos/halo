@@ -5,13 +5,16 @@ rows, the family's short convolutions on packed rows, and the resolver's choice 
 from __future__ import annotations
 
 import contextlib
+import functools
 import re
 import types
 from unittest import mock
 
 import pytest
 import torch
+import torch.nn as nn
 import torch.utils._pytree as pytree
+import torch.utils.checkpoint
 import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
 import triton
 from peft import LoraConfig, inject_adapter_in_model
@@ -869,8 +872,14 @@ def test_inkling2_attention_kernels_compile_with_zero_local_spills(cc: int, has_
                 assert "cp.async.bulk.tensor" in dq_ptx, f"SM{cc} bwd_dq has_far={has_far} missing TMA instruction"
 
     dkv_bm, dkv_bn, dkv_warps, dkv_stages = _resolve_bwd_dkv_config(torch.bfloat16, head_dim_padded)
-    dkv_tma_modes = ((False, False), (True, False))
-    for use_tma, warp_spec in dkv_tma_modes:
+    dkv_cases = (
+        ((False, False, False), (True, False, False), (True, True, False), (False, False, True))
+        if cc >= 100
+        else ((False, False, False), (True, False, False), (False, False, True))
+    )
+    for use_tma, warp_spec, has_pad_mask in dkv_cases:
+        if has_pad_mask and not has_far:
+            continue
         dkv_ptx = _compile_attn_ptx(
             _inkling2_attn_bwd_dkv_kernel,
             target,
@@ -924,7 +933,7 @@ def test_inkling2_attention_kernels_compile_with_zero_local_spills(cc: int, has_
                 "stride_dvl": "i32",
             },
             constexprs={
-                "HAS_PAD_MASK": False,
+                "HAS_PAD_MASK": has_pad_mask,
                 "HAS_FAR": has_far,
                 "COMPUTE_DK": True,
                 "COMPUTE_DV": True,
@@ -1650,15 +1659,21 @@ def test_cross_layer_dx_spec_and_eligibility_guards(monkeypatch):
 
 
 def test_tma_flags_eligibility_and_fallback(monkeypatch):
-    """``_resolve_tma_flags`` enables TMA on SM90+, warp specialization on SM100+, and falls back cleanly on small
-    tensors, fp32, unaligned shapes, SM80, or explicit env overrides."""
+    """``_resolve_tma_flags`` defaults TMA+warp specialization on for SM100+, off on SM90 (overrideable via
+    ``HALO_INKLING2_ATTN_TMA``), and falls back cleanly on small tensors, fp32, unaligned shapes, or SM80."""
     monkeypatch.setattr(attention_kernel, "_ensure_triton_allocator", lambda: None)
     monkeypatch.setattr(attention_kernel, "_device_cc", lambda _d: 90)
     monkeypatch.setattr(triton.knobs.runtime, "interpret", False)
     assert attention_kernel._resolve_tma_flags(0, torch.bfloat16, 128, True, True, 512, 128, 0, 262144, True) == (
+        False,
+        False,
+    )
+    monkeypatch.setenv("HALO_INKLING2_ATTN_TMA", "1")
+    assert attention_kernel._resolve_tma_flags(0, torch.bfloat16, 128, True, True, 512, 128, 0, 262144, True) == (
         True,
         False,
     )
+    monkeypatch.delenv("HALO_INKLING2_ATTN_TMA", raising=False)
     monkeypatch.setattr(attention_kernel, "_device_cc", lambda _d: 103)
     assert attention_kernel._resolve_tma_flags(0, torch.bfloat16, 128, True, True, 512, 128, 0, 262144, True) == (
         True,
@@ -1719,6 +1734,109 @@ def test_ensure_triton_allocator_reinstalls_after_null_reset():
         assert attention_kernel._current_triton_allocator() is attention_kernel._alloc_triton_scratch
     finally:
         triton.set_allocator(orig_alloc)
+
+
+def test_estimate_free_vram_deduplicates_uncertainty_band_polls(monkeypatch):
+    """Consecutive bias-budget checks within 256 MiB of the last poll reuse the cached VRAM estimate instead of
+    issuing back-to-back ``cuMemGetInfo`` driver calls inside the uncertainty band."""
+    dev = torch.device("cuda", 0)
+    calls = 0
+    alloc_bytes = 60 << 30
+    res_bytes = 60 << 30
+    free_bytes = 10 << 30
+
+    def fake_mem_get_info(_device):
+        nonlocal calls
+        calls += 1
+        return free_bytes, 80 << 30
+
+    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda _d: alloc_bytes)
+    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda _d: res_bytes)
+    monkeypatch.setattr(torch.cuda, "mem_get_info", fake_mem_get_info)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    attention_kernel._bias_usable_total.clear()
+    attention_kernel._bias_poll_count.clear()
+    attention_kernel._bias_last_poll_alloc.clear()
+    try:
+        # Warm up past the initial 4 warmup polls so the steady-state delta cache activates.
+        for _ in range(5):
+            attention_kernel._estimate_free_vram_bytes(dev, 14 << 30)
+        assert calls == 5
+
+        # Inside the [required - 1 GiB, required + 2 GiB] band with unchanged allocation: zero extra mem_get_info polls.
+        assert attention_kernel._resolve_active_factorized_budget_bytes(dev) == (800 * 1024 * 1024)
+        assert should_factorize_relative_bias(1, 48, 16384, 1024, 2, device=dev) is True
+        assert calls == 5
+
+        # Once allocated shifts by >= 256 MiB, the next uncertainty-band check refreshes via mem_get_info.
+        alloc_bytes += 300 << 20
+        assert attention_kernel._resolve_active_factorized_budget_bytes(dev) == (800 * 1024 * 1024)
+        assert calls == 6
+    finally:
+        attention_kernel._bias_usable_total.clear()
+        attention_kernel._bias_poll_count.clear()
+        attention_kernel._bias_last_poll_alloc.clear()
+
+
+def test_maybe_disable_ckpt_rng_state_guards():
+    """``_maybe_disable_ckpt_rng_state`` injects ``preserve_rng_state=False`` only on RNG-free decoder layers and
+    never overrides explicit ``preserve_rng_state``, nonzero dropout, or non-FSDP hooks."""
+    captured: list[dict] = []
+
+    def fake_ckpt(fn, *args, **kwargs):
+        captured.append(dict(kwargs))
+        return fn(*args)
+
+    class _FakeLayer(nn.Module):
+        def __init__(self, attn_drop: float = 0.0, drop_p: float = 0.0):
+            super().__init__()
+            self.gradient_checkpointing = True
+            self.self_attn = nn.Module()
+            self.self_attn.attention_dropout = attn_drop
+            self.self_attn.drop = nn.Dropout(p=drop_p)
+            self.mlp = nn.Module()
+            self.mlp.router_jitter_noise = 0.0
+
+    # 1. RNG-free layer with scoped partial(checkpoint, use_reentrant=True) gets preserve_rng_state=False + _ep_scoped.
+    with mock.patch.object(torch.utils.checkpoint, "checkpoint", fake_ckpt):
+        base = functools.partial(torch.utils.checkpoint.checkpoint, use_reentrant=True)
+
+        @functools.wraps(base)
+        def scoped(*args, **kwargs):
+            return base(*args, **kwargs)
+
+        scoped._ep_scoped = True
+        layer = _FakeLayer(attn_drop=0.0, drop_p=0.0)
+        layer._gradient_checkpointing_func = scoped
+        inkling2_family._maybe_disable_ckpt_rng_state(layer)
+        assert getattr(layer._gradient_checkpointing_func, "_ep_scoped", False) is True
+        assert getattr(layer._gradient_checkpointing_func, inkling2_family._NO_RNG_CKPT_ATTR, False) is True
+        layer._gradient_checkpointing_func(lambda x: x, 1)
+        assert captured[-1]["preserve_rng_state"] is False
+        # Caller override wins at call time.
+        layer._gradient_checkpointing_func(lambda x: x, 1, preserve_rng_state=True)
+        assert captured[-1]["preserve_rng_state"] is True
+
+        # 2. Explicit preserve_rng_state=True in partial is refused.
+        explicit = _FakeLayer()
+        explicit._gradient_checkpointing_func = functools.partial(
+            torch.utils.checkpoint.checkpoint, use_reentrant=True, preserve_rng_state=True
+        )
+        inkling2_family._maybe_disable_ckpt_rng_state(explicit)
+        assert not getattr(explicit._gradient_checkpointing_func, inkling2_family._NO_RNG_CKPT_ATTR, False)
+
+        # 3. Nonzero attention_dropout or child Dropout(p>0) is refused.
+        for bad in (_FakeLayer(attn_drop=0.1, drop_p=0.0), _FakeLayer(attn_drop=0.0, drop_p=0.05)):
+            bad._gradient_checkpointing_func = torch.utils.checkpoint.checkpoint
+            inkling2_family._maybe_disable_ckpt_rng_state(bad)
+            assert not getattr(bad._gradient_checkpointing_func, inkling2_family._NO_RNG_CKPT_ATTR, False)
+
+        # 4. Non-FSDP forward hook is refused.
+        hooked = _FakeLayer()
+        hooked._gradient_checkpointing_func = torch.utils.checkpoint.checkpoint
+        hooked.self_attn.register_forward_hook(lambda _m, _i, o: o)
+        inkling2_family._maybe_disable_ckpt_rng_state(hooked)
+        assert not getattr(hooked._gradient_checkpointing_func, inkling2_family._NO_RNG_CKPT_ATTR, False)
 
 
 if __name__ == "__main__":
