@@ -121,7 +121,7 @@ void bpe_cache_free(BpeWorkerCache *c) {
     free(c);
 }
 
-#define BPE_SLAB_INTS ((int64_t)(8u << 20))
+#define BPE_SLAB_INTS ((int64_t)(4u << 20))
 
 int32_t *bpe_slab_alloc_ids(BpeWorkerSlab *slab, int64_t count, int *out_from_slab) {
     if (out_from_slab) *out_from_slab = 0;
@@ -1155,7 +1155,9 @@ BpeBatchesResult *bpe_encode_batches_mt(
         qsort(ordered, (size_t)res->num_batches, sizeof(BatchSizeOrder), cmp_batch_order_desc);
     }
 
-    int32_t tail_want = (pack_mode != 0 && workers > 1 && res->num_batches > workers) ? workers : 0;
+    int32_t tail_want = (pack_mode != 0 && workers > 1 && res->num_batches > workers)
+        ? ((res->num_batches < 2 * workers) ? res->num_batches : 2 * workers)
+        : 0;
     TailBatchState *tail_batches = tail_want > 0
         ? (TailBatchState *)calloc((size_t)tail_want, sizeof(TailBatchState))
         : NULL;
