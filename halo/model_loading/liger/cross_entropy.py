@@ -1925,6 +1925,20 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
         # layers and defeat direct FlashAttention dispatch.
         loss_only = {k: kwargs.pop(k) for k in _LCE_LOSS_ONLY_KWARGS if k in kwargs}
 
+        # Queue the 1-byte async flash mask check BEFORE label compaction on the side stream so Mistral4Model's
+        # post-embed_tokens check overlaps embed_tokens instead of stalling behind CUB cumsum + scatter.
+        if (
+            attention_mask is not None
+            and torch.is_tensor(attention_mask)
+            and attention_mask.device.type == "cuda"
+            and not torch.compiler.is_compiling()
+            and torch.cuda.get_sync_debug_mode() == 0
+            and not torch.cuda.is_current_stream_capturing()
+        ):
+            side = _get_compact_stream(attention_mask.device)
+            side.wait_stream(torch.cuda.current_stream(attention_mask.device))
+            start_async_flash_mask_check(attention_mask, side)
+
         # Overlap active-row label compaction on a side stream ahead of self.model() so it finishes behind the
         # decoder layers with zero pre-model stream drain or post-model sync stall.
         if (
@@ -1938,25 +1952,16 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
             ignore_index = loss_only.get("ignore_index", LABEL_IGNORE_INDEX)
             if shift_labels is None:
                 shift_labels = _shift_causal_labels(labels, ignore_index)
-            if shift_labels.is_cuda and not torch.compiler.is_compiling():
-                if (
-                    shift_labels.numel() >= _FLCE_COMPACT_MIN_ROWS
-                    and torch.cuda.get_sync_debug_mode() == 0
-                    and not torch.cuda.is_current_stream_capturing()
-                ):
-                    precompacted = _launch_async_label_compaction(shift_labels, ignore_index)
-                    if precompacted is not None:
-                        loss_only["_precomputed_active"] = precompacted
-                if (
-                    attention_mask is not None
-                    and torch.is_tensor(attention_mask)
-                    and attention_mask.device.type == "cuda"
-                    and torch.cuda.get_sync_debug_mode() == 0
-                    and not torch.cuda.is_current_stream_capturing()
-                ):
-                    side = _get_compact_stream(attention_mask.device)
-                    side.wait_stream(torch.cuda.current_stream(attention_mask.device))
-                    start_async_flash_mask_check(attention_mask, side)
+            if (
+                shift_labels.is_cuda
+                and not torch.compiler.is_compiling()
+                and shift_labels.numel() >= _FLCE_COMPACT_MIN_ROWS
+                and torch.cuda.get_sync_debug_mode() == 0
+                and not torch.cuda.is_current_stream_capturing()
+            ):
+                precompacted = _launch_async_label_compaction(shift_labels, ignore_index)
+                if precompacted is not None:
+                    loss_only["_precomputed_active"] = precompacted
 
         cache_name = resolve_cache_name(self.model.forward)
         outputs = self.model(

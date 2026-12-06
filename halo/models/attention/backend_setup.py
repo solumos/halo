@@ -293,7 +293,7 @@ def resolve_flash_mask_check(attention_mask: torch.Tensor | None) -> tuple[torch
 
 
 def start_async_flash_mask_check(attention_mask: torch.Tensor | None, side_stream: torch.cuda.Stream) -> None:
-    """Launch ``(attention_mask != 0).all()`` + 1-byte pinned D2H on ``side_stream`` so flash mask resolution after
+    """Launch ``attention_mask.all()`` + 1-byte pinned D2H on ``side_stream`` so flash mask resolution after
     ``embed_tokens`` completes with zero pre-model main-stream drain. Caller must order ``side_stream`` after
     ``attention_mask``'s producer."""
     if (
@@ -302,6 +302,7 @@ def start_async_flash_mask_check(attention_mask: torch.Tensor | None, side_strea
         or attention_mask.device.type != "cuda"
         or attention_mask.ndim != 2
         or attention_mask.is_floating_point()
+        or attention_mask.is_complex()
         or attention_mask.is_inference()
         or torch.compiler.is_compiling()
         or torch.cuda.get_sync_debug_mode() != 0
@@ -319,7 +320,7 @@ def start_async_flash_mask_check(attention_mask: torch.Tensor | None, side_strea
     done_event = torch.cuda.Event()
     with torch.cuda.stream(side_stream):
         attention_mask.record_stream(side_stream)
-        mask_all = attention_mask.all() if attention_mask.dtype == torch.bool else (attention_mask != 0).all()
+        mask_all = attention_mask.all()
         host_flag.copy_(mask_all, non_blocking=True)
         done_event.record(side_stream)
     setattr(attention_mask, _ASYNC_FLASH_MASK_ATTR, (version, seq_len, dev_idx, host_flag, done_event, mask_all))
