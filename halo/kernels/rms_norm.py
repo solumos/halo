@@ -11,7 +11,7 @@ import triton.language as tl
 from torch.autograd.function import once_differentiable
 
 from halo.env import env_flag
-from halo.kernels.triton_launch import launch_triton_kernel
+from halo.kernels.triton_launch import launch_triton_kernel, try_direct_launch
 
 _MAX_FUSED_HIDDEN = 8192
 _NARROW_256_MAX = 256
@@ -25,8 +25,10 @@ _MIN_SAME_DTYPE_TRITON_BYTES = 48 * 1024 * 1024
 # with grad and 16 MiB (T>=2048) under no_grad (Pass 1).
 _MIN_SAME_DTYPE_LLAMA_TRITON_BYTES = 32 * 1024 * 1024
 _MIN_SAME_DTYPE_LLAMA_NO_GRAD_BYTES = 16 * 1024 * 1024
-# Fused residual-add + RMSNorm saves a full residual R+W pass and 5+ launches, winning from T >= 1024 (8 MiB @ H=4096).
+# Fused residual-add + RMSNorm saves a full residual R+W pass and 5+ launches, winning from T >= 1024 (8 MiB @ H=4096)
+# in llama mode and T >= 4096 (20 MiB) in same-dtype gemma mode where C++ F.rms_norm has low small-batch overhead.
 _MIN_SAME_DTYPE_RES_NORM_BYTES = 8 * 1024 * 1024
+_MIN_SAME_DTYPE_GEMMA_RES_NORM_BYTES = 20 * 1024 * 1024
 _TRITON_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 
 
@@ -126,7 +128,7 @@ def _rms_norm_fwd_2d_kernel(
 
 
 @triton.jit
-def _residual_add_llama_rms_norm_fwd_kernel(
+def _residual_add_rms_norm_fwd_kernel(
     res_ptr,
     delta_ptr,
     w_ptr,
@@ -137,9 +139,11 @@ def _residual_add_llama_rms_norm_fwd_kernel(
     eps,
     BLOCK_H: tl.constexpr,
     EVEN_H: tl.constexpr,
+    LLAMA_CAST: tl.constexpr,
+    OFFSET_ONE: tl.constexpr,
     SAVE_RSTD: tl.constexpr,
 ):
-    """Single-row fused ``res_out = res + delta`` and Llama-mode RMSNorm of ``res_out``."""
+    """Single-row fused ``res_out = res + delta`` and llama/gemma-mode RMSNorm of ``res_out``."""
     row = tl.program_id(0).to(tl.int64)
     cols = tl.arange(0, BLOCK_H)
     off = row * hidden + cols
@@ -159,13 +163,19 @@ def _residual_add_llama_rms_norm_fwd_kernel(
     rstd = tl.math.rsqrt(tl.sum(x * x, axis=0) / hidden + eps)
     if SAVE_RSTD:
         tl.store(rstd_ptr + row, rstd)
-    normed = (x * rstd).to(x_dtype).to(tl.float32)
+    if OFFSET_ONE:
+        w = w + 1.0
+    if LLAMA_CAST:
+        normed = (x * rstd).to(x_dtype).to(tl.float32)
+        y = (normed * w).to(y_dtype)
+    else:
+        y = (x * rstd * w).to(x_dtype)
     if EVEN_H:
         tl.store(res_out_ptr + off, res_val)
-        tl.store(norm_out_ptr + off, (normed * w).to(y_dtype))
+        tl.store(norm_out_ptr + off, y)
     else:
         tl.store(res_out_ptr + off, res_val, mask=mask)
-        tl.store(norm_out_ptr + off, (normed * w).to(y_dtype), mask=mask)
+        tl.store(norm_out_ptr + off, y, mask=mask)
 
 
 @triton.jit(do_not_specialize=["n_rows", "rows_per_cta"])
@@ -588,16 +598,21 @@ def _reduce_dw_part(dw_part: torch.Tensor, out_dtype: torch.dtype) -> torch.Tens
         return row0 if row0.dtype == out_dtype else row0.to(out_dtype)
     out = torch.empty((width,), device=dw_part.device, dtype=out_dtype)
     block_w = min(128, max(32, triton.next_power_of_2(width)))
+    n_ctas_w = triton.cdiv(width, block_w)
     dev_idx = (dw_part.device.index or 0) if dw_part.device.type == "cuda" else -1
-    launch_triton_kernel(
-        _reduce_dw_part_kernel,
-        (triton.cdiv(width, block_w),),
-        (_reduce_dw_part_kernel, dev_idx, dw_part.dtype, out_dtype, width),
-        dev_idx,
-        (dw_part.data_ptr() | out.data_ptr()) & 15,
-        (dw_part, out, n_ctas, width),
-        {"BLOCK_R": 32, "BLOCK_W": block_w, "EVEN_W": (width % block_w) == 0, "num_warps": 4},
-    )
+    cache_key = (_reduce_dw_part_kernel, dev_idx, dw_part.dtype, out_dtype, width)
+    align_or = (dw_part.data_ptr() | out.data_ptr()) & 15
+    args = (dw_part, out, n_ctas, width)
+    if not try_direct_launch(_reduce_dw_part_kernel, n_ctas_w, 1, 1, cache_key, dev_idx, align_or, args):
+        launch_triton_kernel(
+            _reduce_dw_part_kernel,
+            (n_ctas_w,),
+            cache_key,
+            dev_idx,
+            align_or,
+            args,
+            {"BLOCK_R": 32, "BLOCK_W": block_w, "EVEN_W": (width % block_w) == 0, "num_warps": 4},
+        )
     return out
 
 
@@ -694,64 +709,71 @@ def _rms_norm_fwd(
     align_or = (x2d.data_ptr() | w.data_ptr() | y.data_ptr() | rstd.data_ptr()) & 15
     eps_f = float(eps)
     if block_m == 1:
-        launch_triton_kernel(
+        cache_key = (
             _rms_norm_fwd_1d_kernel,
-            (n_rows,),
-            (
+            dev_idx,
+            x2d.dtype,
+            w.dtype,
+            out_dtype,
+            rstd.dtype,
+            x_row_stride,
+            hidden,
+            llama_cast,
+            offset_one,
+            save_rstd,
+        )
+        args = (x2d, w, y, rstd, x_row_stride, hidden, eps_f)
+        if not try_direct_launch(_rms_norm_fwd_1d_kernel, n_rows, 1, 1, cache_key, dev_idx, align_or, args):
+            launch_triton_kernel(
                 _rms_norm_fwd_1d_kernel,
+                (n_rows,),
+                cache_key,
                 dev_idx,
-                x2d.dtype,
-                w.dtype,
-                out_dtype,
-                rstd.dtype,
-                x_row_stride,
-                hidden,
-                llama_cast,
-                offset_one,
-                save_rstd,
-            ),
-            dev_idx,
-            align_or,
-            (x2d, w, y, rstd, x_row_stride, hidden, eps_f),
-            {
-                "BLOCK_H": block_h,
-                "EVEN_H": hidden == block_h,
-                "LLAMA_CAST": llama_cast,
-                "OFFSET_ONE": offset_one,
-                "SAVE_RSTD": save_rstd,
-                "num_warps": num_warps,
-            },
-        )
+                align_or,
+                args,
+                {
+                    "BLOCK_H": block_h,
+                    "EVEN_H": hidden == block_h,
+                    "LLAMA_CAST": llama_cast,
+                    "OFFSET_ONE": offset_one,
+                    "SAVE_RSTD": save_rstd,
+                    "num_warps": num_warps,
+                },
+            )
     else:
-        launch_triton_kernel(
+        n_ctas_2d = triton.cdiv(n_rows, block_m)
+        cache_key = (
             _rms_norm_fwd_2d_kernel,
-            (triton.cdiv(n_rows, block_m),),
-            (
-                _rms_norm_fwd_2d_kernel,
-                dev_idx,
-                x2d.dtype,
-                w.dtype,
-                out_dtype,
-                rstd.dtype,
-                x_row_stride,
-                hidden,
-                llama_cast,
-                offset_one,
-                save_rstd,
-            ),
             dev_idx,
-            align_or,
-            (x2d, w, y, rstd, n_rows, x_row_stride, hidden, eps_f),
-            {
-                "BLOCK_M": block_m,
-                "BLOCK_H": block_h,
-                "EVEN_H": hidden == block_h,
-                "LLAMA_CAST": llama_cast,
-                "OFFSET_ONE": offset_one,
-                "SAVE_RSTD": save_rstd,
-                "num_warps": num_warps,
-            },
+            x2d.dtype,
+            w.dtype,
+            out_dtype,
+            rstd.dtype,
+            x_row_stride,
+            hidden,
+            llama_cast,
+            offset_one,
+            save_rstd,
         )
+        args = (x2d, w, y, rstd, n_rows, x_row_stride, hidden, eps_f)
+        if not try_direct_launch(_rms_norm_fwd_2d_kernel, n_ctas_2d, 1, 1, cache_key, dev_idx, align_or, args):
+            launch_triton_kernel(
+                _rms_norm_fwd_2d_kernel,
+                (n_ctas_2d,),
+                cache_key,
+                dev_idx,
+                align_or,
+                args,
+                {
+                    "BLOCK_M": block_m,
+                    "BLOCK_H": block_h,
+                    "EVEN_H": hidden == block_h,
+                    "LLAMA_CAST": llama_cast,
+                    "OFFSET_ONE": offset_one,
+                    "SAVE_RSTD": save_rstd,
+                    "num_warps": num_warps,
+                },
+            )
     return y.view(shape), x2d, w, (rstd if save_rstd else None), x_row_stride
 
 
@@ -789,100 +811,108 @@ class _FusedRMSNorm(torch.autograd.Function):
             dy2d.data_ptr() | x2d.data_ptr() | w.data_ptr() | rstd.data_ptr() | dx.data_ptr() | dw_part.data_ptr()
         ) & 15
         if block_m == 1:
-            launch_triton_kernel(
+            cache_key = (
                 _rms_norm_bwd_1d_kernel,
-                (n_ctas,),
-                (
+                dev_idx,
+                dy2d.dtype,
+                dy2d.dtype,
+                x2d.dtype,
+                w.dtype,
+                dx.dtype,
+                dw_part.dtype,
+                dy_row_stride,
+                dy_row_stride,
+                x_row_stride,
+                hidden,
+                ctx.llama_cast,
+                ctx.offset_one,
+                False,
+                compute_dx,
+                compute_dw,
+            )
+            args = (
+                dy2d,
+                dy2d,
+                x2d,
+                w,
+                rstd,
+                dx,
+                dw_part,
+                n_rows,
+                dy_row_stride,
+                dy_row_stride,
+                x_row_stride,
+                hidden,
+                rows_per_cta,
+            )
+            if not try_direct_launch(_rms_norm_bwd_1d_kernel, n_ctas, 1, 1, cache_key, dev_idx, align_or, args):
+                launch_triton_kernel(
                     _rms_norm_bwd_1d_kernel,
+                    (n_ctas,),
+                    cache_key,
                     dev_idx,
-                    dy2d.dtype,
-                    dy2d.dtype,
-                    x2d.dtype,
-                    w.dtype,
-                    dx.dtype,
-                    dw_part.dtype,
-                    dy_row_stride,
-                    dy_row_stride,
-                    x_row_stride,
-                    hidden,
-                    ctx.llama_cast,
-                    ctx.offset_one,
-                    False,
-                    compute_dx,
-                    compute_dw,
-                ),
-                dev_idx,
-                align_or,
-                (
-                    dy2d,
-                    dy2d,
-                    x2d,
-                    w,
-                    rstd,
-                    dx,
-                    dw_part,
-                    n_rows,
-                    dy_row_stride,
-                    dy_row_stride,
-                    x_row_stride,
-                    hidden,
-                    rows_per_cta,
-                ),
-                {
-                    "BLOCK_H": block_h,
-                    "EVEN_H": hidden == block_h,
-                    "LLAMA_CAST": ctx.llama_cast,
-                    "OFFSET_ONE": ctx.offset_one,
-                    "HAS_D_RES": False,
-                    "COMPUTE_DX": compute_dx,
-                    "COMPUTE_DW": compute_dw,
-                    "num_warps": num_warps,
-                },
-            )
+                    align_or,
+                    args,
+                    {
+                        "BLOCK_H": block_h,
+                        "EVEN_H": hidden == block_h,
+                        "LLAMA_CAST": ctx.llama_cast,
+                        "OFFSET_ONE": ctx.offset_one,
+                        "HAS_D_RES": False,
+                        "COMPUTE_DX": compute_dx,
+                        "COMPUTE_DW": compute_dw,
+                        "num_warps": num_warps,
+                    },
+                )
         else:
-            launch_triton_kernel(
+            cache_key = (
                 _rms_norm_bwd_2d_kernel,
-                (n_ctas,),
-                (
-                    _rms_norm_bwd_2d_kernel,
-                    dev_idx,
-                    dy2d.dtype,
-                    x2d.dtype,
-                    w.dtype,
-                    dx.dtype,
-                    dw_part.dtype,
-                    dy_row_stride,
-                    x_row_stride,
-                    hidden,
-                    ctx.llama_cast,
-                    ctx.offset_one,
-                    compute_dx,
-                    compute_dw,
-                ),
                 dev_idx,
-                align_or,
-                (dy2d, x2d, w, rstd, dx, dw_part, n_rows, dy_row_stride, x_row_stride, hidden, rows_per_cta),
-                {
-                    "BLOCK_M": block_m,
-                    "BLOCK_H": block_h,
-                    "EVEN_H": hidden == block_h,
-                    "LLAMA_CAST": ctx.llama_cast,
-                    "OFFSET_ONE": ctx.offset_one,
-                    "COMPUTE_DX": compute_dx,
-                    "COMPUTE_DW": compute_dw,
-                    "num_warps": num_warps,
-                },
+                dy2d.dtype,
+                x2d.dtype,
+                w.dtype,
+                dx.dtype,
+                dw_part.dtype,
+                dy_row_stride,
+                x_row_stride,
+                hidden,
+                ctx.llama_cast,
+                ctx.offset_one,
+                compute_dx,
+                compute_dw,
             )
+            args = (dy2d, x2d, w, rstd, dx, dw_part, n_rows, dy_row_stride, x_row_stride, hidden, rows_per_cta)
+            if not try_direct_launch(_rms_norm_bwd_2d_kernel, n_ctas, 1, 1, cache_key, dev_idx, align_or, args):
+                launch_triton_kernel(
+                    _rms_norm_bwd_2d_kernel,
+                    (n_ctas,),
+                    cache_key,
+                    dev_idx,
+                    align_or,
+                    args,
+                    {
+                        "BLOCK_M": block_m,
+                        "BLOCK_H": block_h,
+                        "EVEN_H": hidden == block_h,
+                        "LLAMA_CAST": ctx.llama_cast,
+                        "OFFSET_ONE": ctx.offset_one,
+                        "COMPUTE_DX": compute_dx,
+                        "COMPUTE_DW": compute_dw,
+                        "num_warps": num_warps,
+                    },
+                )
         out_dx = dx.view(grad_out.shape) if compute_dx else None
         out_dw = _reduce_dw_part(dw_part, w.dtype) if compute_dw else None
         return out_dx, out_dw, None, None, None
 
 
-def _residual_add_llama_rms_norm_fwd(
+def _residual_add_rms_norm_fwd(
     residual: torch.Tensor,
     delta: torch.Tensor,
     weight: torch.Tensor,
     eps: float,
+    llama_cast: bool,
+    offset_one: bool,
     *,
     save_rstd: bool,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
@@ -892,7 +922,7 @@ def _residual_add_llama_rms_norm_fwd(
     hidden = res_c.shape[-1]
     n_rows = res_c.numel() // hidden if hidden > 0 else 0
     res_dtype = res_c.dtype if res_c.dtype == delta_c.dtype else torch.promote_types(res_c.dtype, delta_c.dtype)
-    out_dtype = res_dtype if res_dtype == w.dtype else torch.promote_types(res_dtype, w.dtype)
+    out_dtype = res_dtype if (not llama_cast or res_dtype == w.dtype) else torch.promote_types(res_dtype, w.dtype)
     if n_rows == 0 or hidden == 0:
         res_out = res_c.new_empty(res_c.shape, dtype=res_dtype)
         rstd = res_c.new_empty((0,), dtype=torch.float32) if save_rstd else None
@@ -911,36 +941,60 @@ def _residual_add_llama_rms_norm_fwd(
         | norm_out.data_ptr()
         | rstd.data_ptr()
     ) & 15
-    launch_triton_kernel(
-        _residual_add_llama_rms_norm_fwd_kernel,
-        (n_rows,),
-        (
-            _residual_add_llama_rms_norm_fwd_kernel,
-            dev_idx,
-            res_c.dtype,
-            delta_c.dtype,
-            w.dtype,
-            out_dtype,
-            rstd.dtype,
-            hidden,
-            save_rstd,
-        ),
+    cache_key = (
+        _residual_add_rms_norm_fwd_kernel,
         dev_idx,
-        align_or,
-        (res_c, delta_c, w, res_out, norm_out, rstd, hidden, float(eps)),
-        {"BLOCK_H": block_h, "EVEN_H": hidden == block_h, "SAVE_RSTD": save_rstd, "num_warps": num_warps},
+        res_c.dtype,
+        delta_c.dtype,
+        w.dtype,
+        out_dtype,
+        rstd.dtype,
+        hidden,
+        llama_cast,
+        offset_one,
+        save_rstd,
     )
+    args = (res_c, delta_c, w, res_out, norm_out, rstd, hidden, float(eps))
+    if not try_direct_launch(_residual_add_rms_norm_fwd_kernel, n_rows, 1, 1, cache_key, dev_idx, align_or, args):
+        launch_triton_kernel(
+            _residual_add_rms_norm_fwd_kernel,
+            (n_rows,),
+            cache_key,
+            dev_idx,
+            align_or,
+            args,
+            {
+                "BLOCK_H": block_h,
+                "EVEN_H": hidden == block_h,
+                "LLAMA_CAST": llama_cast,
+                "OFFSET_ONE": offset_one,
+                "SAVE_RSTD": save_rstd,
+                "num_warps": num_warps,
+            },
+        )
     return res_out, norm_out, w, (rstd if save_rstd else None)
 
 
-class _ResidualAddLlamaRmsNorm(torch.autograd.Function):
+class _ResidualAddRmsNorm(torch.autograd.Function):
     @staticmethod
     def forward(
-        ctx, residual: torch.Tensor, delta: torch.Tensor, weight: torch.Tensor, eps: float
+        ctx,
+        residual: torch.Tensor,
+        delta: torch.Tensor,
+        weight: torch.Tensor,
+        eps: float,
+        llama_cast: bool,
+        offset_one: bool,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        res_out, norm_out, w, rstd = _residual_add_llama_rms_norm_fwd(residual, delta, weight, eps, save_rstd=True)
+        res_out, norm_out, w, rstd = _residual_add_rms_norm_fwd(
+            residual, delta, weight, eps, llama_cast, offset_one, save_rstd=True
+        )
         ctx.set_materialize_grads(False)
         ctx.save_for_backward(res_out, w, rstd)
+        ctx.llama_cast = llama_cast
+        ctx.offset_one = offset_one
+        ctx.res_dtype = residual.dtype
+        ctx.delta_dtype = delta.dtype
         return res_out, norm_out
 
     @staticmethod
@@ -950,21 +1004,29 @@ class _ResidualAddLlamaRmsNorm(torch.autograd.Function):
         compute_dx = ctx.needs_input_grad[0] or ctx.needs_input_grad[1]
         compute_dw = ctx.needs_input_grad[2]
         if grad_norm is None:
-            return (
-                grad_res if ctx.needs_input_grad[0] else None,
-                grad_res if ctx.needs_input_grad[1] else None,
-                None,
-                None,
-            )
+            d_res = None
+            d_delta = None
+            if grad_res is not None:
+                if ctx.needs_input_grad[0]:
+                    d_res = grad_res if grad_res.dtype == ctx.res_dtype else grad_res.to(ctx.res_dtype)
+                if ctx.needs_input_grad[1]:
+                    d_delta = grad_res if grad_res.dtype == ctx.delta_dtype else grad_res.to(ctx.delta_dtype)
+            return d_res, d_delta, None, None, None, None
         hidden = res_out.shape[-1]
         n_rows = res_out.numel() // hidden if hidden > 0 else 0
         if n_rows == 0 or hidden == 0 or not (compute_dx or compute_dw):
             d_total = torch.zeros_like(res_out) if compute_dx else None
             dw = torch.zeros_like(w) if compute_dw else None
             return (
-                d_total if ctx.needs_input_grad[0] else None,
-                d_total if ctx.needs_input_grad[1] else None,
+                (d_total if d_total.dtype == ctx.res_dtype else d_total.to(ctx.res_dtype))
+                if (d_total is not None and ctx.needs_input_grad[0])
+                else None,
+                (d_total if d_total.dtype == ctx.delta_dtype else d_total.to(ctx.delta_dtype))
+                if (d_total is not None and ctx.needs_input_grad[1])
+                else None,
                 dw,
+                None,
+                None,
                 None,
             )
         dy2d, dy_row_stride = _as_strided_2d(grad_norm)
@@ -988,62 +1050,71 @@ class _ResidualAddLlamaRmsNorm(torch.autograd.Function):
             | dx.data_ptr()
             | dw_part.data_ptr()
         ) & 15
-        launch_triton_kernel(
+        cache_key = (
             _rms_norm_bwd_1d_kernel,
-            (n_ctas,),
-            (
-                _rms_norm_bwd_1d_kernel,
-                dev_idx,
-                dy2d.dtype,
-                dres2d.dtype,
-                x2d.dtype,
-                w.dtype,
-                dx.dtype,
-                dw_part.dtype,
-                dy_row_stride,
-                dres_row_stride,
-                hidden,
-                hidden,
-                True,
-                False,
-                has_d_res,
-                compute_dx,
-                compute_dw,
-            ),
             dev_idx,
-            align_or,
-            (
-                dy2d,
-                dres2d,
-                x2d,
-                w,
-                rstd,
-                dx,
-                dw_part,
-                n_rows,
-                dy_row_stride,
-                dres_row_stride,
-                hidden,
-                hidden,
-                rows_per_cta,
-            ),
-            {
-                "BLOCK_H": block_h,
-                "EVEN_H": hidden == block_h,
-                "LLAMA_CAST": True,
-                "OFFSET_ONE": False,
-                "HAS_D_RES": has_d_res,
-                "COMPUTE_DX": compute_dx,
-                "COMPUTE_DW": compute_dw,
-                "num_warps": num_warps,
-            },
+            dy2d.dtype,
+            dres2d.dtype,
+            x2d.dtype,
+            w.dtype,
+            dx.dtype,
+            dw_part.dtype,
+            dy_row_stride,
+            dres_row_stride,
+            hidden,
+            hidden,
+            ctx.llama_cast,
+            ctx.offset_one,
+            has_d_res,
+            compute_dx,
+            compute_dw,
         )
+        args = (
+            dy2d,
+            dres2d,
+            x2d,
+            w,
+            rstd,
+            dx,
+            dw_part,
+            n_rows,
+            dy_row_stride,
+            dres_row_stride,
+            hidden,
+            hidden,
+            rows_per_cta,
+        )
+        if not try_direct_launch(_rms_norm_bwd_1d_kernel, n_ctas, 1, 1, cache_key, dev_idx, align_or, args):
+            launch_triton_kernel(
+                _rms_norm_bwd_1d_kernel,
+                (n_ctas,),
+                cache_key,
+                dev_idx,
+                align_or,
+                args,
+                {
+                    "BLOCK_H": block_h,
+                    "EVEN_H": hidden == block_h,
+                    "LLAMA_CAST": ctx.llama_cast,
+                    "OFFSET_ONE": ctx.offset_one,
+                    "HAS_D_RES": has_d_res,
+                    "COMPUTE_DX": compute_dx,
+                    "COMPUTE_DW": compute_dw,
+                    "num_warps": num_warps,
+                },
+            )
         d_total = dx.view(res_out.shape) if compute_dx else None
         out_dw = _reduce_dw_part(dw_part, w.dtype) if compute_dw else None
         return (
-            d_total if ctx.needs_input_grad[0] else None,
-            d_total if ctx.needs_input_grad[1] else None,
+            (d_total if d_total.dtype == ctx.res_dtype else d_total.to(ctx.res_dtype))
+            if (d_total is not None and ctx.needs_input_grad[0])
+            else None,
+            (d_total if d_total.dtype == ctx.delta_dtype else d_total.to(ctx.delta_dtype))
+            if (d_total is not None and ctx.needs_input_grad[1])
+            else None,
             out_dw,
+            None,
+            None,
             None,
         )
 
@@ -1348,17 +1419,35 @@ def supports_triton_llama_rms_norm(x: torch.Tensor, weight: torch.Tensor | None)
     )
 
 
-def supports_residual_add_llama_rms_norm(x: torch.Tensor, weight: torch.Tensor | None) -> bool:
-    """Whether ``(x, weight)`` should run on the fused residual-add + Llama-mode RMSNorm kernel."""
-    if not uses_triton_llama_rms_norm() or weight is None:
+def supports_residual_add_rms_norm(
+    x: torch.Tensor,
+    weight: torch.Tensor | None,
+    *,
+    casting_mode: str = "gemma",
+    min_bytes: int | None = None,
+) -> bool:
+    """Whether ``(x, weight)`` should run on the fused residual-add + RMSNorm kernel under ``casting_mode``."""
+    if weight is None:
         return False
+    if casting_mode == "llama" and not uses_triton_llama_rms_norm():
+        return False
+    threshold = (
+        min_bytes
+        if min_bytes is not None
+        else (_MIN_SAME_DTYPE_RES_NORM_BYTES if casting_mode == "llama" else _MIN_SAME_DTYPE_GEMMA_RES_NORM_BYTES)
+    )
     return (
         x.numel() > 0
         and weight.ndim == 1
         and x.shape[-1] == weight.shape[0]
         and supports_fused_rms_norm(x, weight)
-        and (weight.dtype != x.dtype or x.numel() * x.element_size() >= _MIN_SAME_DTYPE_RES_NORM_BYTES)
+        and (weight.dtype != x.dtype or x.numel() * x.element_size() >= threshold)
     )
+
+
+def supports_residual_add_llama_rms_norm(x: torch.Tensor, weight: torch.Tensor | None) -> bool:
+    """Whether ``(x, weight)`` should run on the fused residual-add + Llama-mode RMSNorm kernel."""
+    return supports_residual_add_rms_norm(x, weight, casting_mode="llama")
 
 
 def fused_rms_norm(
@@ -1384,14 +1473,31 @@ def llama_rms_norm(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.T
     return fused_rms_norm(x, weight, eps, casting_mode="llama")
 
 
+def residual_add_rms_norm(
+    residual: torch.Tensor,
+    delta: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+    *,
+    casting_mode: str = "gemma",
+    offset: float = 0.0,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Fused ``res = residual + delta`` and llama/gemma-mode RMSNorm of ``res`` in one pass; returns ``(res, norm)``."""
+    llama_cast = casting_mode == "llama"
+    offset_one = offset == 1.0
+    if not torch.is_grad_enabled() or not (residual.requires_grad or delta.requires_grad or weight.requires_grad):
+        res_out, norm_out, *_ = _residual_add_rms_norm_fwd(
+            residual, delta, weight, eps, llama_cast, offset_one, save_rstd=False
+        )
+        return res_out, norm_out
+    return _ResidualAddRmsNorm.apply(residual, delta, weight, eps, llama_cast, offset_one)
+
+
 def residual_add_llama_rms_norm(
     residual: torch.Tensor, delta: torch.Tensor, weight: torch.Tensor, eps: float
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Fused ``res = residual + delta`` and Llama-mode RMSNorm of ``res`` in one pass; returns ``(res, norm)``."""
-    if not torch.is_grad_enabled() or not (residual.requires_grad or delta.requires_grad or weight.requires_grad):
-        res_out, norm_out, *_ = _residual_add_llama_rms_norm_fwd(residual, delta, weight, eps, save_rstd=False)
-        return res_out, norm_out
-    return _ResidualAddLlamaRmsNorm.apply(residual, delta, weight, eps)
+    return residual_add_rms_norm(residual, delta, weight, eps, casting_mode="llama")
 
 
 def fused_dual_llama_rms_norm_split(

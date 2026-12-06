@@ -365,11 +365,11 @@ assert n_valid == expected_idx.numel() and torch.equal(out_idx[:n_valid], expect
 # 2. Peeled Pass-1 + reverse Pass-2 _softcap_scale_ce_kernel on even (48), uneven (50), and sub-block (10) vocabs.
 torch.manual_seed(42)
 for n_cols, even_cols in ((48, True), (50, False), (10, False)):
-    for softcap in (None, 30.0):
+    for logit_scale in (1.0, 0.5):
         logits = torch.randn(5, n_cols, dtype=torch.float32)
         y = torch.tensor([0, n_cols - 1, min(16, n_cols - 1), -100, n_cols // 2], dtype=torch.int64)
         ref_x = logits.clone().detach().requires_grad_(True)
-        eff = softcap * torch.tanh(ref_x / softcap) if softcap is not None else ref_x
+        eff = ref_x * logit_scale
         ref_loss = F.cross_entropy(eff, y, ignore_index=-100, reduction="none")
         ref_loss.sum().backward()
 
@@ -390,11 +390,11 @@ for n_cols, even_cols in ((48, True), (50, False), (10, False)):
             predicted_tokens_stride=1,
             n_cols=n_cols,
             ignore_index=-100,
-            softcap=0.0 if softcap is None else softcap,
-            logit_scale=1.0,
-            inv_softcap=0.0 if softcap is None else (1.0 / softcap),
-            HAS_SOFTCAP=softcap is not None,
-            HAS_LOGIT_SCALE=False,
+            softcap=0.0,
+            logit_scale=logit_scale,
+            inv_softcap=0.0,
+            HAS_SOFTCAP=False,
+            HAS_LOGIT_SCALE=logit_scale != 1.0,
             NO_IGNORE=False,
             EVEN_COLS=even_cols,
             RETURN_TOKEN_ACCURACY=True,
@@ -402,10 +402,15 @@ for n_cols, even_cols in ((48, True), (50, False), (10, False)):
             HAS_GRADIENTS=True,
             BLOCK_SIZE=16,
         )
-        assert torch.allclose(loss_1d, ref_loss.detach(), atol=1e-5, rtol=1e-5), (n_cols, softcap, loss_1d, ref_loss)
-        assert torch.allclose(x, ref_x.grad, atol=1e-5, rtol=1e-5), (n_cols, softcap, (x - ref_x.grad).abs().max())
+        assert torch.allclose(loss_1d, ref_loss.detach(), atol=1e-5, rtol=1e-5), (n_cols, logit_scale, loss_1d, ref_loss)
+        # Kernel omits outer logit_scale from written d_logits (caller folds it into backward scalar scale).
+        assert torch.allclose(x * logit_scale, ref_x.grad, atol=1e-5, rtol=1e-5), (
+            n_cols,
+            logit_scale,
+            (x * logit_scale - ref_x.grad).abs().max(),
+        )
         expected_acc = ((eff.detach().argmax(dim=-1) == y) & (y != -100)).to(torch.float32)
-        assert torch.equal(acc_1d, expected_acc), (n_cols, softcap, acc_1d, expected_acc)
+        assert torch.equal(acc_1d, expected_acc), (n_cols, logit_scale, acc_1d, expected_acc)
 print("ROUND2A_FLCE_KERNELS_PASS")
 """
     env = {**os.environ, "TRITON_INTERPRET": "1"}

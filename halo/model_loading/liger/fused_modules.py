@@ -117,6 +117,7 @@ class _FusedLigerRMSNormDispatch:
                 and offset == 0.0
                 and weight.dtype == hidden_states.dtype
                 and not is_narrow_rms_norm(hidden_states)
+                and not uses_fused_rms_norm(hidden_states, weight, casting_mode="gemma")
             ):
                 return torch.nn.functional.rms_norm(hidden_states, (hidden_states.shape[-1],), weight, eps)
             return fused_rms_norm(hidden_states, weight, eps, casting_mode=casting_mode, offset=offset)
@@ -144,7 +145,11 @@ def native_rms_norm_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
             return fused_rms_norm(hidden_states, weight, eps, casting_mode="llama")
         normed = torch.nn.functional.rms_norm(hidden_states, shape, None, eps)
         return normed if weight is None else weight * normed
-    if weight is not None and (weight.dtype != hidden_states.dtype or is_narrow_rms_norm(hidden_states)):
+    if weight is not None and (
+        weight.dtype != hidden_states.dtype
+        or is_narrow_rms_norm(hidden_states)
+        or uses_fused_rms_norm(hidden_states, weight, casting_mode="gemma")
+    ):
         if supports_fused_rms_norm(hidden_states, weight):
             return fused_rms_norm(hidden_states, weight, eps, casting_mode="gemma")
         if weight.dtype != hidden_states.dtype:
