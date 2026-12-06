@@ -1926,7 +1926,6 @@ def mamba2_ssd_backward(
     dev_idx = device.index if device.type == "cuda" and device.index is not None else -1
     is_fp32 = x.dtype == torch.float32
     dstate_cap = 64 if is_fp32 else 128
-    dstate_bk_cap = 64 if is_fp32 else 32
     a_is_log_i = 1 if a_is_log else 0
     dt_min_f = float(dt_limit[0])
     dt_max_f = float(dt_limit[1])
@@ -1961,11 +1960,11 @@ def mamba2_ssd_backward(
     ddt_parts = torch.empty((batch, nheads, nchunks, k_dt, chunk_size), device=device, dtype=torch.float32)
     ddA_last_parts = torch.empty((batch, nheads, nchunks, k_last), device=device, dtype=da_part_dtype)
 
-    # B1: dprev_states from off-diagonal output (BLOCK_K=32, 8 warps, 1 stage cuts H200 B1 latency ~17%)
+    # B1: dprev_states from off-diagonal output (BLOCK_K=64, 4 warps, 2 stages matches S2: 0.184 vs 0.275 ms on H200)
     dprev_states = torch.empty(prev_states.shape, device=device, dtype=torch.float32)
-    bm1, bn1, bk1 = _tile_dim(headdim), _tile_dim(dstate, dstate_cap), _tile_dim(chunk_size, dstate_bk_cap)
-    b1_warps = 4 if is_fp32 else 8
-    b1_stages = 2 if is_fp32 else 1
+    bm1, bn1, bk1 = _tile_dim(headdim), _tile_dim(dstate, dstate_cap), _tile_dim(chunk_size, 64)
+    b1_warps = 4
+    b1_stages = 2
     gb1 = (triton.cdiv(headdim, bm1) * triton.cdiv(dstate, bn1), batch * nheads, nchunks)
     kb1 = (
         "mamba2_ssd_b1",
