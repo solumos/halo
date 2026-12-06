@@ -1709,7 +1709,7 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
         if grad_weight is not None:
             _scale_flat_or_2d(grad_weight, scale)
         if grad_bias is not None:
-            grad_bias = grad_bias * scale.to(grad_bias.dtype)
+            _scale_flat_or_2d(grad_bias, scale)
         return grad_input, grad_weight, None, grad_bias, None, None, None, None, None, None, None, None, None
 
 
@@ -1852,8 +1852,8 @@ def LigerForCausalLMLoss(
         if labels.size(-1) > 0:
             shift_labels[..., :-1].copy_(labels[..., 1:])
             shift_labels[..., -1].fill_(ignore_index)
-    flat_hidden = hidden_states.view(-1, hidden_size)
-    flat_targets = shift_labels.view(-1).to(flat_hidden.device)
+    flat_hidden = hidden_states.reshape(-1, hidden_size)
+    flat_targets = shift_labels.reshape(-1).to(flat_hidden.device)
     reduction = "sum" if num_items_in_batch is not None else "mean"
     result = liger_fused_linear_cross_entropy(
         flat_hidden,

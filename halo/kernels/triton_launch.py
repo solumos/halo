@@ -73,7 +73,7 @@ def _direct_launch_allowed(jit_fn: JITFunction) -> bool:
         or _hook_is_active(rt.launch_exit_hook)
         or _hook_is_active(rt.add_stages_inspection_hook)
         or _COMP_KNOBS.instrumentation_mode
-        or jit_fn.pre_run_hooks
+        or getattr(jit_fn, "pre_run_hooks", True)
     )
 
 
@@ -130,7 +130,13 @@ def try_direct_launch(
     if entry is None:
         return False
     rt = _RT_KNOBS
-    if rt.interpret or rt.debug or _IS_COMPILING() or _COMP_KNOBS.instrumentation_mode or jit_fn.pre_run_hooks:
+    if (
+        rt.interpret
+        or rt.debug
+        or _IS_COMPILING()
+        or _COMP_KNOBS.instrumentation_mode
+        or getattr(jit_fn, "pre_run_hooks", True)
+    ):
         return False
     if (
         rt.launch_enter_hook is not _ORIG_ENTER_HOOK

@@ -958,8 +958,16 @@ def _inkling2_attn_bwd_preprocess_kernel(
             g = tl.load(g_ptrs, eviction_policy="evict_first").to(tl.float32)
         else:
             g = tl.load(g_ptrs, mask=md_mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+        if COMPUTE_DA and COMPUTE_DGATE:
+            # One exp2 + one reciprocal for both sigmoid(g) and sigmoid(-g), exact at extreme |g| and NaN-preserving.
+            e = tl.math.exp2(-tl.abs(g) * _RCP_LN2)
+            inv = 1.0 / (1.0 + e)
+            s_small = e * inv
+            g_ge0 = g >= 0.0
+            sig_pos = tl.where(g_ge0, inv, s_small)
+            sig_neg = tl.where(g_ge0, s_small, inv)
         if COMPUTE_DA:
-            da = do * tl.sigmoid(g)
+            da = do * (sig_pos if COMPUTE_DGATE else tl.sigmoid(g))
             da_ptrs = (
                 da_ptr + b * stride_dab + h * stride_dah + offs_m[:, None].to(tl.int64) * stride_dal + offs_d[None, :]
             )
@@ -968,7 +976,7 @@ def _inkling2_attn_bwd_preprocess_kernel(
             else:
                 tl.store(da_ptrs, da.to(da_ptr.dtype.element_ty), mask=md_mask)
         if COMPUTE_DGATE:
-            dg = do_o * tl.sigmoid(-g)
+            dg = do_o * (sig_neg if COMPUTE_DA else tl.sigmoid(-g))
             if IN_PLACE_DGATE:
                 if EVEN_L and EVEN_D:
                     tl.store(g_ptrs, dg.to(gate_ptr.dtype.element_ty), eviction_policy="evict_first")
@@ -1513,6 +1521,7 @@ def _inkling2_attn_bwd_dkv_kernel(
     USE_TMA: tl.constexpr = False,
     WARP_SPECIALIZE: tl.constexpr = False,
     SAME_QDO_STRIDE: tl.constexpr = False,
+    TRANSPOSE_DKV: tl.constexpr = False,
 ):
     if SWAP_GRID:
         pid_n = tl.program_id(0)
@@ -1544,7 +1553,8 @@ def _inkling2_attn_bwd_dkv_kernel(
         k = tl.load(k_ptrs, mask=k_in[:, None], other=0.0)
     else:
         k = tl.load(k_ptrs, mask=k_in[:, None] & d_in[None, :], other=0.0)
-    k_t = tl.trans(k)
+    if TRANSPOSE_DKV:
+        k_t = tl.trans(k)
     if COMPUTE_DK:
         v_ptrs = v_ptr + b * stride_vb + kv_h * stride_vh + offs_n[:, None].to(tl.int64) * stride_vl + offs_d[None, :]
         if EVEN_L and EVEN_D:
@@ -1555,7 +1565,8 @@ def _inkling2_attn_bwd_dkv_kernel(
             v = tl.load(v_ptrs, mask=k_in[:, None], other=0.0)
         else:
             v = tl.load(v_ptrs, mask=k_in[:, None] & d_in[None, :], other=0.0)
-        v_t = tl.trans(v)
+        if TRANSPOSE_DKV:
+            v_t = tl.trans(v)
 
     if HAS_PAD_MASK:
         if EVEN_L:
@@ -1575,9 +1586,14 @@ def _inkling2_attn_bwd_dkv_kernel(
     else:
         near_q_end = q_end
 
-    # Accumulate [HEAD_DIM_PADDED, BLOCK_N] ([128, 64]) so all 4 MMAs share uniform M=128 width (full SM103 tcgen05).
-    dk_t = tl.zeros([HEAD_DIM_PADDED, BLOCK_N], dtype=tl.float32)
-    dv_t = tl.zeros([HEAD_DIM_PADDED, BLOCK_N], dtype=tl.float32)
+    # On Hopper (TRANSPOSE_DKV=False), [BLOCK_N, HEAD_DIM_PADDED] keeps do/q directly as SMEM B-operands with zero
+    # p_cast/ds_cast staging; TRANSPOSE_DKV=True ([128, 64]) is reserved for Blackwell SM103 warp_specialize testing.
+    if TRANSPOSE_DKV:
+        dk = tl.zeros([HEAD_DIM_PADDED, BLOCK_N], dtype=tl.float32)
+        dv = tl.zeros([HEAD_DIM_PADDED, BLOCK_N], dtype=tl.float32)
+    else:
+        dk = tl.zeros([BLOCK_N, HEAD_DIM_PADDED], dtype=tl.float32)
+        dv = tl.zeros([BLOCK_N, HEAD_DIM_PADDED], dtype=tl.float32)
     first_base = first_ptr + b * seq_len
     offs_n_i64 = offs_n[None, :].to(tl.int64)
     stride_bq_p1 = stride_bq + 1
@@ -1645,18 +1661,24 @@ def _inkling2_attn_bwd_dkv_kernel(
                     delta = tl.load(delta_ptr + delta_base + offs_m)
                 bias = tl.load(bias_col_base + offs_m[:, None].to(tl.int64) * stride_bq_p1)
 
-                qk = tl.dot(q, k_t, input_precision=INPUT_PRECISION)
+                qk = tl.dot(q, k_t if TRANSPOSE_DKV else tl.trans(k), input_precision=INPUT_PRECISION)
                 if COMPUTE_DK:
-                    dp = tl.dot(do, v_t, input_precision=INPUT_PRECISION)
+                    dp = tl.dot(do, v_t if TRANSPOSE_DKV else tl.trans(v), input_precision=INPUT_PRECISION)
                 p = tl.math.exp2(qk * scale_log2 + (bias.to(tl.float32) * _RCP_LN2 - lse_log2[:, None]))
                 if COMPUTE_DV:
                     p_cast = p.to(do.dtype)
                 if COMPUTE_DK:
                     ds_cast = (p * (dp - delta[:, None])).to(q.dtype)
                 if COMPUTE_DV:
-                    dv_t = tl.dot(tl.trans(do), p_cast, acc=dv_t, input_precision=INPUT_PRECISION)
+                    if TRANSPOSE_DKV:
+                        dv = tl.dot(tl.trans(do), p_cast, acc=dv, input_precision=INPUT_PRECISION)
+                    else:
+                        dv = tl.dot(tl.trans(p_cast), do, acc=dv, input_precision=INPUT_PRECISION)
                 if COMPUTE_DK:
-                    dk_t = tl.dot(tl.trans(q), ds_cast, acc=dk_t, input_precision=INPUT_PRECISION)
+                    if TRANSPOSE_DKV:
+                        dk = tl.dot(tl.trans(q), ds_cast, acc=dk, input_precision=INPUT_PRECISION)
+                    else:
+                        dk = tl.dot(tl.trans(ds_cast), q, acc=dk, input_precision=INPUT_PRECISION)
 
             q0 = q_start
             if q0 == q_int_lo:
@@ -1694,9 +1716,9 @@ def _inkling2_attn_bwd_dkv_kernel(
                     bias = tl.load(
                         bias_col_base + offs_m[:, None].to(tl.int64) * stride_bq_p1, mask=valid_pair, other=0.0
                     )
-                qk = tl.dot(q, k_t, input_precision=INPUT_PRECISION)
+                qk = tl.dot(q, k_t if TRANSPOSE_DKV else tl.trans(k), input_precision=INPUT_PRECISION)
                 if COMPUTE_DK:
-                    dp = tl.dot(do, v_t, input_precision=INPUT_PRECISION)
+                    dp = tl.dot(do, v_t if TRANSPOSE_DKV else tl.trans(v), input_precision=INPUT_PRECISION)
                 s_shifted = qk * scale_log2 + (bias.to(tl.float32) * _RCP_LN2 - lse_log2[:, None])
                 p = tl.math.exp2(tl.where(valid_pair, s_shifted, float("-inf")))
                 if COMPUTE_DV:
@@ -1704,9 +1726,15 @@ def _inkling2_attn_bwd_dkv_kernel(
                 if COMPUTE_DK:
                     ds_cast = (p * (dp - delta[:, None])).to(q.dtype)
                 if COMPUTE_DV:
-                    dv_t = tl.dot(tl.trans(do), p_cast, acc=dv_t, input_precision=INPUT_PRECISION)
+                    if TRANSPOSE_DKV:
+                        dv = tl.dot(tl.trans(do), p_cast, acc=dv, input_precision=INPUT_PRECISION)
+                    else:
+                        dv = tl.dot(tl.trans(p_cast), do, acc=dv, input_precision=INPUT_PRECISION)
                 if COMPUTE_DK:
-                    dk_t = tl.dot(tl.trans(q), ds_cast, acc=dk_t, input_precision=INPUT_PRECISION)
+                    if TRANSPOSE_DKV:
+                        dk = tl.dot(tl.trans(q), ds_cast, acc=dk, input_precision=INPUT_PRECISION)
+                    else:
+                        dk = tl.dot(tl.trans(ds_cast), q, acc=dk, input_precision=INPUT_PRECISION)
                 q0 += BLOCK_M
                 if q0 == q_int_lo:
                     q0 = q_int_hi
@@ -1765,9 +1793,9 @@ def _inkling2_attn_bwd_dkv_kernel(
                 bias_ptrs = bias_col_base + offs_m[:, None].to(tl.int64) * stride_bq_p1
                 bias = tl.load(bias_ptrs, mask=bias_mask, other=0.0)
 
-                qk = tl.dot(q, k_t, input_precision=INPUT_PRECISION)
+                qk = tl.dot(q, k_t if TRANSPOSE_DKV else tl.trans(k), input_precision=INPUT_PRECISION)
                 if COMPUTE_DK:
-                    dp = tl.dot(do, v_t, input_precision=INPUT_PRECISION)
+                    dp = tl.dot(do, v_t if TRANSPOSE_DKV else tl.trans(v), input_precision=INPUT_PRECISION)
                 s_shifted = qk * scale_log2 + (bias.to(tl.float32) * _RCP_LN2 - lse_log2[:, None])
                 p = tl.math.exp2(tl.where(valid_pair, s_shifted, float("-inf")))
                 if COMPUTE_DV:
@@ -1775,9 +1803,15 @@ def _inkling2_attn_bwd_dkv_kernel(
                 if COMPUTE_DK:
                     ds_cast = (p * (dp - delta[:, None])).to(q.dtype)
                 if COMPUTE_DV:
-                    dv_t = tl.dot(tl.trans(do), p_cast, acc=dv_t, input_precision=INPUT_PRECISION)
+                    if TRANSPOSE_DKV:
+                        dv = tl.dot(tl.trans(do), p_cast, acc=dv, input_precision=INPUT_PRECISION)
+                    else:
+                        dv = tl.dot(tl.trans(p_cast), do, acc=dv, input_precision=INPUT_PRECISION)
                 if COMPUTE_DK:
-                    dk_t = tl.dot(tl.trans(q), ds_cast, acc=dk_t, input_precision=INPUT_PRECISION)
+                    if TRANSPOSE_DKV:
+                        dk = tl.dot(tl.trans(q), ds_cast, acc=dk, input_precision=INPUT_PRECISION)
+                    else:
+                        dk = tl.dot(tl.trans(ds_cast), q, acc=dk, input_precision=INPUT_PRECISION)
                 q0 += BLOCK_M
 
         # Far Q blocks: q - k >= extent and strictly causal, so no position bias is read.
@@ -1808,18 +1842,24 @@ def _inkling2_attn_bwd_dkv_kernel(
                     if COMPUTE_DK:
                         delta = tl.load(delta_ptr + delta_base + offs_m)
 
-                    qk = tl.dot(q, k_t, input_precision=INPUT_PRECISION)
+                    qk = tl.dot(q, k_t if TRANSPOSE_DKV else tl.trans(k), input_precision=INPUT_PRECISION)
                     if COMPUTE_DK:
-                        dp = tl.dot(do, v_t, input_precision=INPUT_PRECISION)
+                        dp = tl.dot(do, v_t if TRANSPOSE_DKV else tl.trans(v), input_precision=INPUT_PRECISION)
                     p = tl.math.exp2(qk * scale_log2 - lse_log2[:, None])
                     if COMPUTE_DV:
                         p_cast = p.to(do.dtype)
                     if COMPUTE_DK:
                         ds_cast = (p * (dp - delta[:, None])).to(q.dtype)
                     if COMPUTE_DV:
-                        dv_t = tl.dot(tl.trans(do), p_cast, acc=dv_t, input_precision=INPUT_PRECISION)
+                        if TRANSPOSE_DKV:
+                            dv = tl.dot(tl.trans(do), p_cast, acc=dv, input_precision=INPUT_PRECISION)
+                        else:
+                            dv = tl.dot(tl.trans(p_cast), do, acc=dv, input_precision=INPUT_PRECISION)
                     if COMPUTE_DK:
-                        dk_t = tl.dot(tl.trans(q), ds_cast, acc=dk_t, input_precision=INPUT_PRECISION)
+                        if TRANSPOSE_DKV:
+                            dk = tl.dot(tl.trans(q), ds_cast, acc=dk, input_precision=INPUT_PRECISION)
+                        else:
+                            dk = tl.dot(tl.trans(ds_cast), q, acc=dk, input_precision=INPUT_PRECISION)
                 if q0 <= q_full_end:
                     q0 = q0 + ((q_full_end - q0) // BLOCK_M + 1) * BLOCK_M
                 if q0 < q_end:
@@ -1856,9 +1896,9 @@ def _inkling2_attn_bwd_dkv_kernel(
                         if COMPUTE_DK:
                             delta = tl.load(delta_ptr + delta_base + offs_m, mask=q_in, other=0.0)
 
-                    qk = tl.dot(q, k_t, input_precision=INPUT_PRECISION)
+                    qk = tl.dot(q, k_t if TRANSPOSE_DKV else tl.trans(k), input_precision=INPUT_PRECISION)
                     if COMPUTE_DK:
-                        dp = tl.dot(do, v_t, input_precision=INPUT_PRECISION)
+                        dp = tl.dot(do, v_t if TRANSPOSE_DKV else tl.trans(v), input_precision=INPUT_PRECISION)
                     p = tl.math.exp2(
                         tl.where(offs_m[:, None] < q_end, qk * scale_log2 - lse_log2[:, None], float("-inf"))
                     )
@@ -1867,9 +1907,15 @@ def _inkling2_attn_bwd_dkv_kernel(
                     if COMPUTE_DK:
                         ds_cast = (p * (dp - delta[:, None])).to(q.dtype)
                     if COMPUTE_DV:
-                        dv_t = tl.dot(tl.trans(do), p_cast, acc=dv_t, input_precision=INPUT_PRECISION)
+                        if TRANSPOSE_DKV:
+                            dv = tl.dot(tl.trans(do), p_cast, acc=dv, input_precision=INPUT_PRECISION)
+                        else:
+                            dv = tl.dot(tl.trans(p_cast), do, acc=dv, input_precision=INPUT_PRECISION)
                     if COMPUTE_DK:
-                        dk_t = tl.dot(tl.trans(q), ds_cast, acc=dk_t, input_precision=INPUT_PRECISION)
+                        if TRANSPOSE_DKV:
+                            dk = tl.dot(tl.trans(q), ds_cast, acc=dk, input_precision=INPUT_PRECISION)
+                        else:
+                            dk = tl.dot(tl.trans(ds_cast), q, acc=dk, input_precision=INPUT_PRECISION)
             else:
                 while q0 < q_end:
                     offs_m = q0 + tl.arange(0, BLOCK_M)
@@ -1912,22 +1958,30 @@ def _inkling2_attn_bwd_dkv_kernel(
                             delta = tl.load(delta_ptr + delta_base + offs_m, mask=q_in, other=0.0)
                         valid_pair = q_in[:, None] & k_active[None, :] & (offs_n[None, :] >= first_q[:, None])
 
-                    qk = tl.dot(q, k_t, input_precision=INPUT_PRECISION)
+                    qk = tl.dot(q, k_t if TRANSPOSE_DKV else tl.trans(k), input_precision=INPUT_PRECISION)
                     if COMPUTE_DK:
-                        dp = tl.dot(do, v_t, input_precision=INPUT_PRECISION)
+                        dp = tl.dot(do, v_t if TRANSPOSE_DKV else tl.trans(v), input_precision=INPUT_PRECISION)
                     p = tl.math.exp2(tl.where(valid_pair, qk * scale_log2 - lse_log2[:, None], float("-inf")))
                     if COMPUTE_DV:
                         p_cast = p.to(do.dtype)
                     if COMPUTE_DK:
                         ds_cast = (p * (dp - delta[:, None])).to(q.dtype)
                     if COMPUTE_DV:
-                        dv_t = tl.dot(tl.trans(do), p_cast, acc=dv_t, input_precision=INPUT_PRECISION)
+                        if TRANSPOSE_DKV:
+                            dv = tl.dot(tl.trans(do), p_cast, acc=dv, input_precision=INPUT_PRECISION)
+                        else:
+                            dv = tl.dot(tl.trans(p_cast), do, acc=dv, input_precision=INPUT_PRECISION)
                     if COMPUTE_DK:
-                        dk_t = tl.dot(tl.trans(q), ds_cast, acc=dk_t, input_precision=INPUT_PRECISION)
+                        if TRANSPOSE_DKV:
+                            dk = tl.dot(tl.trans(q), ds_cast, acc=dk, input_precision=INPUT_PRECISION)
+                        else:
+                            dk = tl.dot(tl.trans(ds_cast), q, acc=dk, input_precision=INPUT_PRECISION)
                     q0 += BLOCK_M
 
     if COMPUTE_DK:
-        dk = tl.trans((dk_t * scaling).to(dk_ptr.dtype.element_ty))
+        dk_out = (dk * scaling).to(dk_ptr.dtype.element_ty)
+        if TRANSPOSE_DKV:
+            dk_out = tl.trans(dk_out)
         dk_ptrs = (
             dk_ptr
             + sg * stride_dks
@@ -1937,15 +1991,17 @@ def _inkling2_attn_bwd_dkv_kernel(
             + offs_d[None, :]
         )
         if EVEN_L and EVEN_D:
-            tl.store(dk_ptrs, dk)
+            tl.store(dk_ptrs, dk_out)
         elif EVEN_L:
-            tl.store(dk_ptrs, dk, mask=d_in[None, :])
+            tl.store(dk_ptrs, dk_out, mask=d_in[None, :])
         elif EVEN_D:
-            tl.store(dk_ptrs, dk, mask=k_in[:, None])
+            tl.store(dk_ptrs, dk_out, mask=k_in[:, None])
         else:
-            tl.store(dk_ptrs, dk, mask=k_in[:, None] & d_in[None, :])
+            tl.store(dk_ptrs, dk_out, mask=k_in[:, None] & d_in[None, :])
     if COMPUTE_DV:
-        dv = tl.trans(dv_t.to(dv_ptr.dtype.element_ty))
+        dv_out = dv.to(dv_ptr.dtype.element_ty)
+        if TRANSPOSE_DKV:
+            dv_out = tl.trans(dv_out)
         dv_ptrs = (
             dv_ptr
             + sg * stride_dvs
@@ -1955,13 +2011,13 @@ def _inkling2_attn_bwd_dkv_kernel(
             + offs_d[None, :]
         )
         if EVEN_L and EVEN_D:
-            tl.store(dv_ptrs, dv)
+            tl.store(dv_ptrs, dv_out)
         elif EVEN_L:
-            tl.store(dv_ptrs, dv, mask=d_in[None, :])
+            tl.store(dv_ptrs, dv_out, mask=d_in[None, :])
         elif EVEN_D:
-            tl.store(dv_ptrs, dv, mask=k_in[:, None])
+            tl.store(dv_ptrs, dv_out, mask=k_in[:, None])
         else:
-            tl.store(dv_ptrs, dv, mask=k_in[:, None] & d_in[None, :])
+            tl.store(dv_ptrs, dv_out, mask=k_in[:, None] & d_in[None, :])
 
 
 @triton.jit(
@@ -2739,6 +2795,7 @@ def _launch_bwd_dkv_chunk(
         allow_warp_spec=False,
     )
     same_qdo_stride = (not use_tma) and (sq2 == sdo2)
+    transpose_dkv = warp_spec or (dev_idx >= 0 and _device_cc(dev_idx) >= 100)
     dkv_key = (
         _inkling2_attn_bwd_dkv_kernel,
         dev_idx,
@@ -2768,6 +2825,7 @@ def _launch_bwd_dkv_chunk(
         use_tma,
         warp_spec,
         same_qdo_stride,
+        transpose_dkv,
         dkv_warps,
         dkv_stages,
     )
@@ -2843,6 +2901,7 @@ def _launch_bwd_dkv_chunk(
                 "USE_TMA": use_tma,
                 "WARP_SPECIALIZE": warp_spec,
                 "SAME_QDO_STRIDE": same_qdo_stride,
+                "TRANSPOSE_DKV": transpose_dkv,
                 "num_warps": dkv_warps,
                 "num_stages": dkv_stages,
             },

@@ -66,17 +66,17 @@ def _residual_tiled_launch(
     if num_q not in (1, 3) or hidden < 256 or (hidden % 256) != 0:
         return False, False, 1, 1, 1, 1
     if not backward:
-        if num_q == 1:
-            p0 = 1 << (hidden.bit_length() - 1)
-            p1 = hidden - p0
-            if hidden <= _SINGLE_TILE_MAX_H and 256 <= p1 < p0 <= 4096 and (p1 & (p1 - 1)) == 0:
-                return True, True, min(512, p1), p0, p1, 4
-            if hidden <= 4096 and (hidden & (hidden - 1)) == 0:
-                return False, False, 1, 1, 1, 1
-            return True, False, 256, 1, 1, 1
+        p0 = 1 << (hidden.bit_length() - 1)
+        p1 = hidden - p0
+        if hidden <= _SINGLE_TILE_MAX_H and 256 <= p1 < p0 <= 4096 and (p1 & (p1 - 1)) == 0:
+            return True, True, min(512, p1), p0, p1, 4 if num_q == 1 else 8
+        if num_q == 1 and hidden <= 4096 and (hidden & (hidden - 1)) == 0:
+            return False, False, 1, 1, 1, 1
         return True, False, 256, 1, 1, 1
-    if num_q == 1 and max_blocks == 1 and (hidden % 512) == 0:
-        return True, False, 512, 1, 1, 2
+    if num_q == 1:
+        if max_blocks == 1 and (hidden % 512) == 0:
+            return True, False, 512, 1, 1, 2
+        return True, False, 256, 1, 1, 4
     return True, False, 256, 1, 1, 1
 
 
@@ -379,6 +379,7 @@ def _launch_residual_fused_bwd(
         hidden, num_q, backward=True, max_blocks=max_blocks
     )
     if use_tiled:
+        hoist_acc = num_q == 1 and (tiled_warps > 1 or max_blocks == 1)
         cache_key = (
             _residual_tiled_bwd_kernel,
             dev_idx,
@@ -405,6 +406,7 @@ def _launch_residual_fused_bwd(
             num_q,
             tile_h,
             max_blocks,
+            hoist_acc,
             tiled_warps,
         )
         if not try_direct_launch(
@@ -426,6 +428,7 @@ def _launch_residual_fused_bwd(
                     "NUM_Q": num_q,
                     "TILE_H": tile_h,
                     "MAX_BLOCKS": max_blocks,
+                    "HOIST_ACC": hoist_acc,
                     "num_warps": tiled_warps,
                 },
             )
@@ -503,7 +506,7 @@ def _fwd_block_stats_1q(x_ptr, row_off, q_ptr, hidden, TILE_H: tl.constexpr):
 
 @triton.jit
 def _fwd_block_stats_3q(x_ptr, row_off, q_ptr, hidden, TILE_H: tl.constexpr):
-    """Accumulate ``(sum(x^2), sum(x * q0), sum(x * q1), sum(x * q2))`` with warp-shuffle reductions."""
+    """Accumulate ``(sum(x^2), sum(x * q0), sum(x * q1), sum(x * q2))`` with one fused reduction at the end."""
     acc_sq = tl.zeros((TILE_H,), dtype=tl.float32)
     acc_d0 = tl.zeros((TILE_H,), dtype=tl.float32)
     acc_d1 = tl.zeros((TILE_H,), dtype=tl.float32)
@@ -516,12 +519,10 @@ def _fwd_block_stats_3q(x_ptr, row_off, q_ptr, hidden, TILE_H: tl.constexpr):
         acc_d0 += x * tl.load(q_ptr + cols).to(tl.float32)
         acc_d1 += x * tl.load(q_ptr + hidden + cols).to(tl.float32)
         acc_d2 += x * tl.load(q_ptr + 2 * hidden + cols).to(tl.float32)
-    return (
-        tl.sum(acc_sq, axis=0),
-        tl.sum(acc_d0, axis=0),
-        tl.sum(acc_d1, axis=0),
-        tl.sum(acc_d2, axis=0),
-    )
+    pair0, pair1 = tl.split(tl.sum(tl.join(tl.join(acc_sq, acc_d0), tl.join(acc_d1, acc_d2)), axis=0))
+    sq, d0 = tl.split(pair0)
+    d1, d2 = tl.split(pair1)
+    return sq, d0, d1, d2
 
 
 @triton.jit(do_not_specialize=["num_rows", "num_blocks", "block_row_stride"])
@@ -838,7 +839,7 @@ def _residual_tiled_fwd_kernel(
                     tl.store(out_ptr + p_off + cols, acc.to(out_ptr.dtype.element_ty))
         return
 
-    # NUM_Q == 3: single-warp (num_warps=1) zero-barrier, zero-SMEM tiled forward.
+    # NUM_Q == 3: tiled forward (2-pass SPLIT_PASS2 at num_warps=8 when hidden=p0+p1, else 3-pass num_warps=1).
     sq_p, dp0, dp1, dp2 = _fwd_block_stats_3q(partial_ptr, p_off, queries_ptr, hidden, TILE_H)
     rstd_p = tl.rsqrt(sq_p * inv_h + eps)
     lp0, lp1, lp2 = dp0 * (rstd_p * scale), dp1 * (rstd_p * scale), dp2 * (rstd_p * scale)
@@ -1089,6 +1090,141 @@ def _residual_tiled_fwd_kernel(
     c6_0, c6_1, c6_2 = (w6_0 * rstd6, w6_1 * rstd6, w6_2 * rstd6) if MAX_BLOCKS > 6 else (z_s, z_s, z_s)
     c7_0, c7_1, c7_2 = (w7_0 * rstd7, w7_1 * rstd7, w7_2 * rstd7) if MAX_BLOCKS > 7 else (z_s, z_s, z_s)
 
+    if SPLIT_PASS2:
+        # 2-pass output for hidden = BLOCK_H + BLOCK_H1 (e.g. 4608 = 4096 + 512): holds y0..y2 in registers to fuse
+        # RMSNorm into Pass 2 and cut HBM traffic by 30% (no Pass 3 reload).
+        cols0 = tl.arange(0, BLOCK_H)
+        cols1 = BLOCK_H + tl.arange(0, BLOCK_H1)
+        xp0 = tl.load(partial_ptr + p_off + cols0, eviction_policy="evict_first").to(tl.float32)
+        y0_0, y1_0, y2_0 = cp0 * xp0, cp1 * xp0, cp2 * xp0
+        xp1 = tl.load(partial_ptr + p_off + cols1, eviction_policy="evict_first").to(tl.float32)
+        y0_1, y1_1, y2_1 = cp0 * xp1, cp1 * xp1, cp2 * xp1
+        if num_blocks > 0:
+            x0 = tl.load(b0_ptr + b_off + cols0, eviction_policy="evict_first").to(tl.float32)
+            y0_0 += c0_0 * x0
+            y1_0 += c0_1 * x0
+            y2_0 += c0_2 * x0
+            x1 = tl.load(b0_ptr + b_off + cols1, eviction_policy="evict_first").to(tl.float32)
+            y0_1 += c0_0 * x1
+            y1_1 += c0_1 * x1
+            y2_1 += c0_2 * x1
+        if num_blocks > 1:
+            x0 = tl.load(b1_ptr + b_off + cols0, eviction_policy="evict_first").to(tl.float32)
+            y0_0 += c1_0 * x0
+            y1_0 += c1_1 * x0
+            y2_0 += c1_2 * x0
+            x1 = tl.load(b1_ptr + b_off + cols1, eviction_policy="evict_first").to(tl.float32)
+            y0_1 += c1_0 * x1
+            y1_1 += c1_1 * x1
+            y2_1 += c1_2 * x1
+        if MAX_BLOCKS > 2:
+            if num_blocks > 2:
+                x0 = tl.load(b2_ptr + b_off + cols0, eviction_policy="evict_first").to(tl.float32)
+                y0_0 += c2_0 * x0
+                y1_0 += c2_1 * x0
+                y2_0 += c2_2 * x0
+                x1 = tl.load(b2_ptr + b_off + cols1, eviction_policy="evict_first").to(tl.float32)
+                y0_1 += c2_0 * x1
+                y1_1 += c2_1 * x1
+                y2_1 += c2_2 * x1
+            if num_blocks > 3:
+                x0 = tl.load(b3_ptr + b_off + cols0, eviction_policy="evict_first").to(tl.float32)
+                y0_0 += c3_0 * x0
+                y1_0 += c3_1 * x0
+                y2_0 += c3_2 * x0
+                x1 = tl.load(b3_ptr + b_off + cols1, eviction_policy="evict_first").to(tl.float32)
+                y0_1 += c3_0 * x1
+                y1_1 += c3_1 * x1
+                y2_1 += c3_2 * x1
+        if MAX_BLOCKS > 4:
+            if num_blocks > 4:
+                x0 = tl.load(b4_ptr + b_off + cols0, eviction_policy="evict_first").to(tl.float32)
+                y0_0 += c4_0 * x0
+                y1_0 += c4_1 * x0
+                y2_0 += c4_2 * x0
+                x1 = tl.load(b4_ptr + b_off + cols1, eviction_policy="evict_first").to(tl.float32)
+                y0_1 += c4_0 * x1
+                y1_1 += c4_1 * x1
+                y2_1 += c4_2 * x1
+            if num_blocks > 5:
+                x0 = tl.load(b5_ptr + b_off + cols0, eviction_policy="evict_first").to(tl.float32)
+                y0_0 += c5_0 * x0
+                y1_0 += c5_1 * x0
+                y2_0 += c5_2 * x0
+                x1 = tl.load(b5_ptr + b_off + cols1, eviction_policy="evict_first").to(tl.float32)
+                y0_1 += c5_0 * x1
+                y1_1 += c5_1 * x1
+                y2_1 += c5_2 * x1
+            if num_blocks > 6:
+                x0 = tl.load(b6_ptr + b_off + cols0, eviction_policy="evict_first").to(tl.float32)
+                y0_0 += c6_0 * x0
+                y1_0 += c6_1 * x0
+                y2_0 += c6_2 * x0
+                x1 = tl.load(b6_ptr + b_off + cols1, eviction_policy="evict_first").to(tl.float32)
+                y0_1 += c6_0 * x1
+                y1_1 += c6_1 * x1
+                y2_1 += c6_2 * x1
+            if num_blocks > 7:
+                x0 = tl.load(b7_ptr + b_off + cols0, eviction_policy="evict_first").to(tl.float32)
+                y0_0 += c7_0 * x0
+                y1_0 += c7_1 * x0
+                y2_0 += c7_2 * x0
+                x1 = tl.load(b7_ptr + b_off + cols1, eviction_policy="evict_first").to(tl.float32)
+                y0_1 += c7_0 * x1
+                y1_1 += c7_1 * x1
+                y2_1 += c7_2 * x1
+        if FUSE_RMS_NORM:
+            sq0_0, sq1_0 = tl.split(tl.sum(tl.join(y0_0 * y0_0, y1_0 * y1_0), axis=0))
+            sq2_0 = tl.sum(y2_0 * y2_0, axis=0)
+            sq0_1, sq1_1 = tl.split(tl.sum(tl.join(y0_1 * y0_1, y1_1 * y1_1), axis=0))
+            sq2_1 = tl.sum(y2_1 * y2_1, axis=0)
+            or0 = tl.rsqrt((sq0_0 + sq0_1) * inv_h + norm_eps)
+            or1 = tl.rsqrt((sq1_0 + sq1_1) * inv_h + norm_eps)
+            or2 = tl.rsqrt((sq2_0 + sq2_1) * inv_h + norm_eps)
+            if SAVE_STATS:
+                tl.store(out_rstd_ptr + row * 3 + 0, or0)
+                tl.store(out_rstd_ptr + row * 3 + 1, or1)
+                tl.store(out_rstd_ptr + row * 3 + 2, or2)
+            q_stride = num_rows.to(tl.int64) * hidden
+            o0_off = p_off
+            o1_off = q_stride + p_off
+            o2_off = 2 * q_stride + p_off
+            tl.store(
+                out_ptr + o0_off + cols0,
+                (y0_0 * or0 * tl.load(norm_w_ptr + cols0).to(tl.float32)).to(out_ptr.dtype.element_ty),
+            )
+            tl.store(
+                out_ptr + o0_off + cols1,
+                (y0_1 * or0 * tl.load(norm_w_ptr + cols1).to(tl.float32)).to(out_ptr.dtype.element_ty),
+            )
+            tl.store(
+                out_ptr + o1_off + cols0,
+                (y1_0 * or1 * tl.load(norm_w_ptr + hidden + cols0).to(tl.float32)).to(out_ptr.dtype.element_ty),
+            )
+            tl.store(
+                out_ptr + o1_off + cols1,
+                (y1_1 * or1 * tl.load(norm_w_ptr + hidden + cols1).to(tl.float32)).to(out_ptr.dtype.element_ty),
+            )
+            tl.store(
+                out_ptr + o2_off + cols0,
+                (y2_0 * or2 * tl.load(norm_w_ptr + 2 * hidden + cols0).to(tl.float32)).to(out_ptr.dtype.element_ty),
+            )
+            tl.store(
+                out_ptr + o2_off + cols1,
+                (y2_1 * or2 * tl.load(norm_w_ptr + 2 * hidden + cols1).to(tl.float32)).to(out_ptr.dtype.element_ty),
+            )
+        else:
+            o0_off = 3 * p_off
+            o1_off = o0_off + hidden
+            o2_off = o0_off + 2 * hidden
+            tl.store(out_ptr + o0_off + cols0, y0_0.to(out_ptr.dtype.element_ty))
+            tl.store(out_ptr + o0_off + cols1, y0_1.to(out_ptr.dtype.element_ty))
+            tl.store(out_ptr + o1_off + cols0, y1_0.to(out_ptr.dtype.element_ty))
+            tl.store(out_ptr + o1_off + cols1, y1_1.to(out_ptr.dtype.element_ty))
+            tl.store(out_ptr + o2_off + cols0, y2_0.to(out_ptr.dtype.element_ty))
+            tl.store(out_ptr + o2_off + cols1, y2_1.to(out_ptr.dtype.element_ty))
+        return
+
     offs = tl.arange(0, TILE_H)
     if FUSE_RMS_NORM:
         sq0_v = tl.zeros((TILE_H,), dtype=tl.float32)
@@ -1311,6 +1447,7 @@ def _residual_tiled_bwd_kernel(
     NUM_Q: tl.constexpr,
     TILE_H: tl.constexpr,
     MAX_BLOCKS: tl.constexpr,
+    HOIST_ACC: tl.constexpr = False,
 ):
     """Roofline 2-pass tiled backward for ``NUM_Q in (1, 3)`` with ``hidden % TILE_H == 0`` (zero ``stats_ptr``)."""
     row = tl.program_id(0).to(tl.int64)
@@ -1368,9 +1505,25 @@ def _residual_tiled_bwd_kernel(
             acc_gy = tl.zeros((TILE_H,), dtype=tl.float32)
             acc_gxp = tl.zeros((TILE_H,), dtype=tl.float32)
             acc_yxp = tl.zeros((TILE_H,), dtype=tl.float32)
-            if MAX_BLOCKS == 1:
+            if HOIST_ACC or MAX_BLOCKS == 1:
                 acc_gx0 = tl.zeros((TILE_H,), dtype=tl.float32)
                 acc_yx0 = tl.zeros((TILE_H,), dtype=tl.float32)
+                if MAX_BLOCKS > 1:
+                    acc_gx1 = tl.zeros((TILE_H,), dtype=tl.float32)
+                    acc_yx1 = tl.zeros((TILE_H,), dtype=tl.float32)
+                    acc_gx2 = tl.zeros((TILE_H,), dtype=tl.float32)
+                    acc_yx2 = tl.zeros((TILE_H,), dtype=tl.float32)
+                if MAX_BLOCKS > 3:
+                    acc_gx3 = tl.zeros((TILE_H,), dtype=tl.float32)
+                    acc_yx3 = tl.zeros((TILE_H,), dtype=tl.float32)
+                    acc_gx4 = tl.zeros((TILE_H,), dtype=tl.float32)
+                    acc_yx4 = tl.zeros((TILE_H,), dtype=tl.float32)
+                    acc_gx5 = tl.zeros((TILE_H,), dtype=tl.float32)
+                    acc_yx5 = tl.zeros((TILE_H,), dtype=tl.float32)
+                    acc_gx6 = tl.zeros((TILE_H,), dtype=tl.float32)
+                    acc_yx6 = tl.zeros((TILE_H,), dtype=tl.float32)
+                    acc_gx7 = tl.zeros((TILE_H,), dtype=tl.float32)
+                    acc_yx7 = tl.zeros((TILE_H,), dtype=tl.float32)
             yx0 = z_s
             yx1 = z_s
             yx2 = z_s
@@ -1419,6 +1572,40 @@ def _residual_tiled_bwd_kernel(
                     if num_blocks > 0:
                         acc_gx0 += g * x0_t
                         acc_yx0 += y * x0_t
+                elif HOIST_ACC:
+                    if num_blocks > 0:
+                        x = tl.load(b0_ptr + b_off + cols).to(tl.float32)
+                        acc_gx0 += g * x
+                        acc_yx0 += y * x
+                    if num_blocks > 1:
+                        x = tl.load(b1_ptr + b_off + cols).to(tl.float32)
+                        acc_gx1 += g * x
+                        acc_yx1 += y * x
+                    if num_blocks > 2:
+                        x = tl.load(b2_ptr + b_off + cols).to(tl.float32)
+                        acc_gx2 += g * x
+                        acc_yx2 += y * x
+                    if MAX_BLOCKS > 3:
+                        if num_blocks > 3:
+                            x = tl.load(b3_ptr + b_off + cols).to(tl.float32)
+                            acc_gx3 += g * x
+                            acc_yx3 += y * x
+                        if num_blocks > 4:
+                            x = tl.load(b4_ptr + b_off + cols).to(tl.float32)
+                            acc_gx4 += g * x
+                            acc_yx4 += y * x
+                        if num_blocks > 5:
+                            x = tl.load(b5_ptr + b_off + cols).to(tl.float32)
+                            acc_gx5 += g * x
+                            acc_yx5 += y * x
+                        if num_blocks > 6:
+                            x = tl.load(b6_ptr + b_off + cols).to(tl.float32)
+                            acc_gx6 += g * x
+                            acc_yx6 += y * x
+                        if num_blocks > 7:
+                            x = tl.load(b7_ptr + b_off + cols).to(tl.float32)
+                            acc_gx7 += g * x
+                            acc_yx7 += y * x
                 else:
                     if num_blocks > 0:
                         x = tl.load(b0_ptr + b_off + cols).to(tl.float32)
@@ -1461,11 +1648,37 @@ def _residual_tiled_bwd_kernel(
                             dg, dyx = tl.split(tl.sum(tl.join(g * x, y * x), axis=0))
                             gx7 += dg
                             yx7 += dyx
-            gy_dot = tl.sum(acc_gy, axis=0)
-            gxp, yxp = tl.split(tl.sum(tl.join(acc_gxp, acc_yxp), axis=0))
-            if MAX_BLOCKS == 1:  # noqa: SIM102
-                if num_blocks > 0:
-                    gx0, yx0 = tl.split(tl.sum(tl.join(acc_gx0, acc_yx0), axis=0))
+            if HOIST_ACC or MAX_BLOCKS == 1:
+                sp_a, sp_b = tl.split(tl.sum(tl.join(tl.join(acc_gy, acc_gxp), tl.join(acc_yxp, acc_gx0)), axis=0))
+                gy_dot, gxp = tl.split(sp_a)
+                yxp, gx0 = tl.split(sp_b)
+                if MAX_BLOCKS == 1:
+                    yx0 = tl.sum(acc_yx0, axis=0)
+                else:
+                    sp0, sp1 = tl.split(tl.sum(tl.join(tl.join(acc_yx0, acc_gx1), tl.join(acc_yx1, acc_gx2)), axis=0))
+                    yx0, gx1 = tl.split(sp0)
+                    yx1, gx2 = tl.split(sp1)
+                    if MAX_BLOCKS <= 3:
+                        yx2 = tl.sum(acc_yx2, axis=0)
+                    else:
+                        sp2, sp3 = tl.split(
+                            tl.sum(tl.join(tl.join(acc_yx2, acc_gx3), tl.join(acc_yx3, acc_gx4)), axis=0)
+                        )
+                        yx2, gx3 = tl.split(sp2)
+                        yx3, gx4 = tl.split(sp3)
+                        sp4, sp5 = tl.split(
+                            tl.sum(tl.join(tl.join(acc_yx4, acc_gx5), tl.join(acc_yx5, acc_gx6)), axis=0)
+                        )
+                        yx4, gx5 = tl.split(sp4)
+                        yx5, gx6 = tl.split(sp5)
+                        sp6, sp7 = tl.split(
+                            tl.sum(tl.join(tl.join(acc_yx6, acc_gx7), tl.join(acc_yx7, acc_yx7)), axis=0)
+                        )
+                        yx6, gx7 = tl.split(sp6)
+                        yx7, _ = tl.split(sp7)
+            else:
+                gy_dot = tl.sum(acc_gy, axis=0)
+                gxp, yxp = tl.split(tl.sum(tl.join(acc_gxp, acc_yxp), axis=0))
             c_norm = gy_dot * inv_h * out_rstd * out_rstd
             s_norm = out_rstd * c_norm
             dwp = (out_rstd * gxp - s_norm * yxp) * rstd_p
@@ -1479,29 +1692,76 @@ def _residual_tiled_bwd_kernel(
             dw7 = (out_rstd * gx7 - s_norm * yx7) * rstd7 if MAX_BLOCKS > 7 else z_s
         else:
             acc_gxp = tl.zeros((TILE_H,), dtype=tl.float32)
+            if HOIST_ACC:
+                acc_gx0 = tl.zeros((TILE_H,), dtype=tl.float32)
+                if MAX_BLOCKS > 1:
+                    acc_gx1 = tl.zeros((TILE_H,), dtype=tl.float32)
+                    acc_gx2 = tl.zeros((TILE_H,), dtype=tl.float32)
+                if MAX_BLOCKS > 3:
+                    acc_gx3 = tl.zeros((TILE_H,), dtype=tl.float32)
+                    acc_gx4 = tl.zeros((TILE_H,), dtype=tl.float32)
+                    acc_gx5 = tl.zeros((TILE_H,), dtype=tl.float32)
+                    acc_gx6 = tl.zeros((TILE_H,), dtype=tl.float32)
+                    acc_gx7 = tl.zeros((TILE_H,), dtype=tl.float32)
             for start in range(0, hidden, TILE_H):
                 cols = start + offs
                 dy = tl.load(grad_out_ptr + p_off + cols).to(tl.float32)
                 acc_gxp += dy * tl.load(partial_ptr + p_off + cols).to(tl.float32)
-                if num_blocks > 0:
-                    gx0 += tl.sum(dy * tl.load(b0_ptr + b_off + cols).to(tl.float32), axis=0)
-                if MAX_BLOCKS > 1:
-                    if num_blocks > 1:
-                        gx1 += tl.sum(dy * tl.load(b1_ptr + b_off + cols).to(tl.float32), axis=0)
-                    if num_blocks > 2:
-                        gx2 += tl.sum(dy * tl.load(b2_ptr + b_off + cols).to(tl.float32), axis=0)
-                if MAX_BLOCKS > 3:
-                    if num_blocks > 3:
-                        gx3 += tl.sum(dy * tl.load(b3_ptr + b_off + cols).to(tl.float32), axis=0)
-                    if num_blocks > 4:
-                        gx4 += tl.sum(dy * tl.load(b4_ptr + b_off + cols).to(tl.float32), axis=0)
-                    if num_blocks > 5:
-                        gx5 += tl.sum(dy * tl.load(b5_ptr + b_off + cols).to(tl.float32), axis=0)
-                    if num_blocks > 6:
-                        gx6 += tl.sum(dy * tl.load(b6_ptr + b_off + cols).to(tl.float32), axis=0)
-                    if num_blocks > 7:
-                        gx7 += tl.sum(dy * tl.load(b7_ptr + b_off + cols).to(tl.float32), axis=0)
-            dwp = tl.sum(acc_gxp, axis=0) * rstd_p
+                if HOIST_ACC:
+                    if num_blocks > 0:
+                        acc_gx0 += dy * tl.load(b0_ptr + b_off + cols).to(tl.float32)
+                    if MAX_BLOCKS > 1:
+                        if num_blocks > 1:
+                            acc_gx1 += dy * tl.load(b1_ptr + b_off + cols).to(tl.float32)
+                        if num_blocks > 2:
+                            acc_gx2 += dy * tl.load(b2_ptr + b_off + cols).to(tl.float32)
+                    if MAX_BLOCKS > 3:
+                        if num_blocks > 3:
+                            acc_gx3 += dy * tl.load(b3_ptr + b_off + cols).to(tl.float32)
+                        if num_blocks > 4:
+                            acc_gx4 += dy * tl.load(b4_ptr + b_off + cols).to(tl.float32)
+                        if num_blocks > 5:
+                            acc_gx5 += dy * tl.load(b5_ptr + b_off + cols).to(tl.float32)
+                        if num_blocks > 6:
+                            acc_gx6 += dy * tl.load(b6_ptr + b_off + cols).to(tl.float32)
+                        if num_blocks > 7:
+                            acc_gx7 += dy * tl.load(b7_ptr + b_off + cols).to(tl.float32)
+                else:
+                    if num_blocks > 0:
+                        gx0 += tl.sum(dy * tl.load(b0_ptr + b_off + cols).to(tl.float32), axis=0)
+                    if MAX_BLOCKS > 1:
+                        if num_blocks > 1:
+                            gx1 += tl.sum(dy * tl.load(b1_ptr + b_off + cols).to(tl.float32), axis=0)
+                        if num_blocks > 2:
+                            gx2 += tl.sum(dy * tl.load(b2_ptr + b_off + cols).to(tl.float32), axis=0)
+                    if MAX_BLOCKS > 3:
+                        if num_blocks > 3:
+                            gx3 += tl.sum(dy * tl.load(b3_ptr + b_off + cols).to(tl.float32), axis=0)
+                        if num_blocks > 4:
+                            gx4 += tl.sum(dy * tl.load(b4_ptr + b_off + cols).to(tl.float32), axis=0)
+                        if num_blocks > 5:
+                            gx5 += tl.sum(dy * tl.load(b5_ptr + b_off + cols).to(tl.float32), axis=0)
+                        if num_blocks > 6:
+                            gx6 += tl.sum(dy * tl.load(b6_ptr + b_off + cols).to(tl.float32), axis=0)
+                        if num_blocks > 7:
+                            gx7 += tl.sum(dy * tl.load(b7_ptr + b_off + cols).to(tl.float32), axis=0)
+            if HOIST_ACC:
+                if MAX_BLOCKS == 1:
+                    gxp, gx0 = tl.split(tl.sum(tl.join(acc_gxp, acc_gx0), axis=0))
+                else:
+                    sp0, sp1 = tl.split(tl.sum(tl.join(tl.join(acc_gxp, acc_gx0), tl.join(acc_gx1, acc_gx2)), axis=0))
+                    gxp, gx0 = tl.split(sp0)
+                    gx1, gx2 = tl.split(sp1)
+                    if MAX_BLOCKS > 3:
+                        sp2, sp3 = tl.split(
+                            tl.sum(tl.join(tl.join(acc_gx3, acc_gx4), tl.join(acc_gx5, acc_gx6)), axis=0)
+                        )
+                        gx3, gx4 = tl.split(sp2)
+                        gx5, gx6 = tl.split(sp3)
+                        gx7 = tl.sum(acc_gx7, axis=0)
+                dwp = gxp * rstd_p
+            else:
+                dwp = tl.sum(acc_gxp, axis=0) * rstd_p
             dw0 = gx0 * rstd0
             dw1 = gx1 * rstd1 if MAX_BLOCKS > 1 else z_s
             dw2 = gx2 * rstd2 if MAX_BLOCKS > 2 else z_s

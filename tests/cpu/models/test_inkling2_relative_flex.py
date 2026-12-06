@@ -628,16 +628,17 @@ def _ptx_local_bytes(ptx: str) -> int:
 
 def _compile_attn_ptx(
     kernel_fn, target: GPUTarget, signature: dict, constexprs: dict, divisible: tuple[str, ...], **options
-) -> str:
+) -> tuple[str, int]:
     names = kernel_fn.arg_names
     attrs = {(names.index(name),): [["tt.divisibility", 16]] for name in divisible}
-    asm = triton.compile(
+    compiled = triton.compile(
         ASTSource(fn=kernel_fn, signature=signature, constexprs=constexprs, attrs=attrs),
         target=target,
         options=options,
-    ).asm
+    )
+    asm = compiled.asm
     assert f'ttg.target = "cuda:{target.arch}"' in asm["ttgir"], f"not compiled for sm_{target.arch}"
-    return asm["ptx"]
+    return asm["ptx"], getattr(compiled, "n_spills", 0)
 
 
 def test_dkv_split_g_handles_b300_wave_tail_without_splitting_h200():
@@ -663,7 +664,7 @@ def test_inkling2_attention_kernels_compile_with_zero_local_spills(cc: int, has_
     )
     tma_modes = ((False, False), (True, False)) if cc < 100 else ((False, False), (True, False), (True, True))
     for use_tma, warp_spec in tma_modes:
-        fwd_ptx = _compile_attn_ptx(
+        fwd_ptx, fwd_spills = _compile_attn_ptx(
             _inkling2_attn_fwd_kernel,
             target,
             signature={
@@ -758,6 +759,10 @@ def test_inkling2_attention_kernels_compile_with_zero_local_spills(cc: int, has_
             f"SM{cc} fwd has_far={has_far} tma={use_tma} ws={warp_spec} spilled {_ptx_local_bytes(fwd_ptx)} B"
         )
         assert "st.local" not in fwd_ptx and "ld.local" not in fwd_ptx
+        if not use_tma:
+            assert fwd_spills == 0, (
+                f"SM{cc} fwd has_far={has_far} tma={use_tma} ws={warp_spec} CUBIN spilled ({fwd_spills})"
+            )
         if use_tma:
             assert "cp.async.bulk.tensor" in fwd_ptx, f"SM{cc} fwd has_far={has_far} missing TMA instruction"
 
@@ -766,7 +771,7 @@ def test_inkling2_attention_kernels_compile_with_zero_local_spills(cc: int, has_
     )
     for use_tma, warp_spec in tma_modes:
         for in_place_dbias in (False, True):
-            dq_ptx = _compile_attn_ptx(
+            dq_ptx, dq_spills = _compile_attn_ptx(
                 _inkling2_attn_bwd_dq_dbias_kernel,
                 target,
                 signature={
@@ -870,15 +875,19 @@ def test_inkling2_attention_kernels_compile_with_zero_local_spills(cc: int, has_
                 f"spilled {_ptx_local_bytes(dq_ptx)} B"
             )
             assert "st.local" not in dq_ptx and "ld.local" not in dq_ptx
+            if (not has_far) and (not use_tma):
+                assert dq_spills == 0, f"SM{cc} bwd_dq sliding in_place={in_place_dbias} CUBIN spilled ({dq_spills})"
             if use_tma:
                 assert "cp.async.bulk.tensor" in dq_ptx, f"SM{cc} bwd_dq has_far={has_far} missing TMA instruction"
 
     dkv_bm, dkv_bn, dkv_warps, dkv_stages = _resolve_bwd_dkv_config(torch.bfloat16, head_dim_padded)
     dkv_cases = ((False, False, False), (True, False, False), (False, False, True))
+    if cc == 103:
+        dkv_cases = (*dkv_cases, (True, True, False))
     for use_tma, warp_spec, has_pad_mask in dkv_cases:
         if has_pad_mask and not has_far:
             continue
-        dkv_ptx = _compile_attn_ptx(
+        dkv_ptx, dkv_spills = _compile_attn_ptx(
             _inkling2_attn_bwd_dkv_kernel,
             target,
             signature={
@@ -945,6 +954,7 @@ def test_inkling2_attention_kernels_compile_with_zero_local_spills(cc: int, has_
                 "HEAD_DIM_PADDED": head_dim_padded,
                 "USE_TMA": use_tma,
                 "WARP_SPECIALIZE": warp_spec,
+                "TRANSPOSE_DKV": warp_spec or cc >= 100,
             },
             divisible=(
                 "q_ptr",
@@ -988,6 +998,8 @@ def test_inkling2_attention_kernels_compile_with_zero_local_spills(cc: int, has_
             f"SM{cc} bwd_dkv has_far={has_far} tma={use_tma} ws={warp_spec} spilled {_ptx_local_bytes(dkv_ptx)} B"
         )
         assert "st.local" not in dkv_ptx and "ld.local" not in dkv_ptx
+        if cc == 90 and not use_tma and not has_pad_mask:
+            assert dkv_spills <= 48, f"SM90 bwd_dkv has_far={has_far} regressed CUBIN spills ({dkv_spills} > 48)!"
         if use_tma:
             assert "cp.async.bulk.tensor" in dkv_ptx, f"SM{cc} bwd_dkv has_far={has_far} missing TMA instruction"
 
