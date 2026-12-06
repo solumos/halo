@@ -173,6 +173,7 @@ def test_lce_forward_hoists_active_row_compaction_before_model_forward(monkeypat
         cross_entropy, "_resolve_fused_scoring", lambda model, skip, has_labels: (True, cross_entropy.HeadTransform())
     )
     monkeypatch.setattr(cross_entropy, "_launch_async_label_compaction", fake_launch_async)
+    monkeypatch.setattr(torch.cuda, "get_sync_debug_mode", lambda: 0)
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
     monkeypatch.setattr(cross_entropy, "LigerForCausalLMLoss", fake_lce_loss)
     monkeypatch.setattr(cross_entropy, "resolve_cache_name", lambda fn: "past_key_values")
