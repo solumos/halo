@@ -69,14 +69,16 @@ def _residual_tiled_launch(
         p0 = 1 << (hidden.bit_length() - 1)
         p1 = hidden - p0
         if hidden <= _SINGLE_TILE_MAX_H and 256 <= p1 < p0 <= 4096 and (p1 & (p1 - 1)) == 0:
-            return True, True, min(512, p1), p0, p1, 4 if num_q == 1 else 8
+            return True, True, min(512, p1), p0, p1, 4
         if num_q == 1 and hidden <= 4096 and (hidden & (hidden - 1)) == 0:
             return False, False, 1, 1, 1, 1
         return True, False, 256, 1, 1, 1
     if num_q == 1:
         if max_blocks == 1 and (hidden % 512) == 0:
-            return True, False, 512, 1, 1, 2
-        return True, False, 256, 1, 1, 4
+            return True, False, 512, 1, 1, 4
+        if max_blocks <= 3:
+            return True, False, 128, 1, 1, 1
+        return True, False, 256, 1, 1, 1
     return True, False, 256, 1, 1, 1
 
 
@@ -839,7 +841,7 @@ def _residual_tiled_fwd_kernel(
                     tl.store(out_ptr + p_off + cols, acc.to(out_ptr.dtype.element_ty))
         return
 
-    # NUM_Q == 3: tiled forward (2-pass SPLIT_PASS2 at num_warps=8 when hidden=p0+p1, else 3-pass num_warps=1).
+    # NUM_Q == 3: tiled forward (2-pass SPLIT_PASS2 at num_warps=4 when hidden=p0+p1, else 3-pass num_warps=1).
     sq_p, dp0, dp1, dp2 = _fwd_block_stats_3q(partial_ptr, p_off, queries_ptr, hidden, TILE_H)
     rstd_p = tl.rsqrt(sq_p * inv_h + eps)
     lp0, lp1, lp2 = dp0 * (rstd_p * scale), dp1 * (rstd_p * scale), dp2 * (rstd_p * scale)

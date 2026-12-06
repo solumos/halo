@@ -875,8 +875,10 @@ def test_inkling2_attention_kernels_compile_with_zero_local_spills(cc: int, has_
                 f"spilled {_ptx_local_bytes(dq_ptx)} B"
             )
             assert "st.local" not in dq_ptx and "ld.local" not in dq_ptx
-            if (not has_far) and (not use_tma):
-                assert dq_spills == 0, f"SM{cc} bwd_dq sliding in_place={in_place_dbias} CUBIN spilled ({dq_spills})"
+            if not use_tma:
+                assert dq_spills == 0, (
+                    f"SM{cc} bwd_dq has_far={has_far} in_place={in_place_dbias} CUBIN spilled ({dq_spills})"
+                )
             if use_tma:
                 assert "cp.async.bulk.tensor" in dq_ptx, f"SM{cc} bwd_dq has_far={has_far} missing TMA instruction"
 
