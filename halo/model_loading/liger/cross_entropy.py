@@ -6,6 +6,7 @@ from __future__ import annotations
 import contextlib
 import functools
 import inspect
+import math
 import os
 from collections.abc import Callable, Iterator
 
@@ -64,8 +65,10 @@ _FLCE_WORK_ROWS_ALIGN = 16
 _FLCE_APPLICABLE_PARAMS = frozenset(inspect.signature(_UPSTREAM_FLCE).parameters)
 _SCALE_BLOCK_SIZE = 4096
 _SCALE_COLS_PER_CTA = 16384
-# 8192 cols / 256 threads (num_warps=8) = 32 elems/thread, avoiding register spills under softcap on SM90/SM100/SM103.
+# 8192 cols / 256 threads (num_warps=8) = 32 elems/thread for 2-pass CE; single-pass writes gradients in Pass 1 and
+# drops to 2048 cols / 256 threads (8 elems/thread) to maximize SM occupancy on Hopper/Blackwell.
 _SOFTCAP_CE_BLOCK_SIZE = 8192
+_SOFTCAP_CE_SINGLE_PASS_BLOCK_SIZE = 2048
 # Persistent 32-warp softcap CE at V>=65536 keeps <=SM_COUNT rows in L2 so Pass 2's reverse sweep hits hot Pass-1 lines.
 _PERSIST_SOFTCAP_MIN_VOCAB = 65536
 _PERSIST_SOFTCAP_BLOCK_SIZE = 4096
@@ -109,34 +112,72 @@ def _mul_num_warps(cols: int) -> int:
     return 8 if cols <= 4096 else 16
 
 
-@triton.jit
+def _resolve_row_scale_tile(n_cols: int) -> tuple[int, int, int, bool]:
+    if n_cols >= _SCALE_BLOCK_SIZE:
+        return (
+            _SCALE_COLS_PER_CTA,
+            _SCALE_BLOCK_SIZE,
+            _mul_num_warps(_SCALE_BLOCK_SIZE),
+            (n_cols % _SCALE_BLOCK_SIZE) == 0,
+        )
+    if n_cols >= 1024 and (n_cols % 1024) == 0:
+        return _SCALE_COLS_PER_CTA, 1024, 4, True
+    if n_cols >= 512 and (n_cols % 512) == 0:
+        return _SCALE_COLS_PER_CTA, 512, 2, True
+    if n_cols >= 256 and (n_cols % 256) == 0:
+        return _SCALE_COLS_PER_CTA, 256, 1, True
+    block_size = min(1024, triton.next_power_of_2(max(n_cols, 16)))
+    return _SCALE_COLS_PER_CTA, block_size, (4 if block_size >= 1024 else 2), (n_cols % block_size) == 0
+
+
+@triton.jit(do_not_specialize=["target_stride", "ignore_index"])
 def _scale_rows_skip_ignored_kernel(
     x_ptr,
     x_stride,
     target_ptr,
     target_stride,
     scale_ptr,
+    row_scale_ptr,
     n_cols,
     ignore_index,
+    HAS_ROW_SCALE: tl.constexpr,
+    EVEN_COLS: tl.constexpr,
     COLS_PER_CTA: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
-    """Scale each 2-D row by a 0-D fp32 scalar, skipping rows whose target is ``ignore_index`` (already zeroed by
-    forward) whenever ``scale`` is finite and non-negative."""
+    """Scale each 2-D row by a 0-D fp32 scalar (and optional per-row fp32 factor), skipping rows whose target is
+    ``ignore_index`` (already zeroed by forward) whenever ``scale`` is finite and non-negative."""
     row = tl.program_id(0).to(tl.int64)
     scale = tl.load(scale_ptr).to(tl.float32)
+    if not HAS_ROW_SCALE and scale == 1.0:
+        return
     is_ignored = tl.load(target_ptr + row * target_stride) == ignore_index
     is_finite_nonneg = ((scale - scale) == 0.0) & (scale >= 0.0)
     if is_ignored & is_finite_nonneg:
         return
+    if HAS_ROW_SCALE:
+        row_scale = scale * tl.load(row_scale_ptr + row, mask=~is_ignored, other=1.0).to(tl.float32)
+    else:
+        row_scale = scale
     col_base = tl.program_id(1) * COLS_PER_CTA
     col_end = tl.minimum(col_base + COLS_PER_CTA, n_cols)
     row_ptr = x_ptr + row * x_stride
-    for col_start in range(col_base, col_end, BLOCK_SIZE):
-        cols = col_start + tl.arange(0, BLOCK_SIZE)
-        mask = cols < col_end
-        val = tl.load(row_ptr + cols, mask=mask)
-        tl.store(row_ptr + cols, (val.to(tl.float32) * scale).to(val.dtype), mask=mask)
+    if EVEN_COLS:
+        for col_start in range(col_base, col_end, BLOCK_SIZE):
+            cols = col_start + tl.arange(0, BLOCK_SIZE)
+            val = tl.load(row_ptr + cols, eviction_policy="evict_first")
+            tl.store(row_ptr + cols, (val.to(tl.float32) * row_scale).to(val.dtype), eviction_policy="evict_first")
+    else:
+        for col_start in range(col_base, col_end, BLOCK_SIZE):
+            cols = col_start + tl.arange(0, BLOCK_SIZE)
+            mask = cols < col_end
+            val = tl.load(row_ptr + cols, mask=mask, eviction_policy="evict_first")
+            tl.store(
+                row_ptr + cols,
+                (val.to(tl.float32) * row_scale).to(val.dtype),
+                mask=mask,
+                eviction_policy="evict_first",
+            )
 
 
 @triton.jit
@@ -185,65 +226,73 @@ def _fill_zero_or_nan_kernel(
 
 
 @triton.jit
-def _scale_scatter_rows_kernel(
+def _scatter_or_zero_rows_kernel(
     src_ptr,
     src_stride,
     dst_ptr,
     dst_stride,
-    idx_ptr,
+    row_to_compact_ptr,
     scale_ptr,
+    row_scale_ptr,
     n_cols,
+    HAS_ROW_SCALE: tl.constexpr,
+    EVEN_COLS: tl.constexpr,
     COLS_PER_CTA: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
-    EVEN_COLS: tl.constexpr,
 ):
-    """Scale compacted valid rows by a 0-D fp32 scalar and scatter them into disjoint destination rows."""
+    """Write every full destination row once in a single coalesced pass: ignored rows (``compact_idx < 0``) receive
+    ``scale - scale`` (0 for finite, NaN for NaN/Inf), active rows receive scaled compacted gradients."""
     row = tl.program_id(0).to(tl.int64)
-    dst_row = tl.load(idx_ptr + row).to(tl.int64)
+    compact_idx = tl.load(row_to_compact_ptr + row).to(tl.int64)
     scale = tl.load(scale_ptr).to(tl.float32)
-    is_unit = scale == 1.0
-    col_base = tl.program_id(1).to(tl.int64) * COLS_PER_CTA
-    src_row_ptr = src_ptr + row * src_stride
-    dst_row_ptr = dst_ptr + dst_row * dst_stride
+    col_base = tl.program_id(1) * COLS_PER_CTA
+    col_end = tl.minimum(col_base + COLS_PER_CTA, n_cols)
+    dst_row_ptr = dst_ptr + row * dst_stride
     dst_dtype = dst_ptr.dtype.element_ty
-    if is_unit:
+
+    if compact_idx < 0:
+        fill_vec = (tl.zeros((BLOCK_SIZE,), dtype=tl.float32) + (scale - scale)).to(dst_dtype)
         if EVEN_COLS:
-            for offset in tl.static_range(0, COLS_PER_CTA, BLOCK_SIZE):
-                cols = col_base + offset + tl.arange(0, BLOCK_SIZE)
-                tl.store(
-                    dst_row_ptr + cols,
-                    tl.load(src_row_ptr + cols, eviction_policy="evict_first").to(dst_dtype),
-                    eviction_policy="evict_first",
-                )
-            return
-        col_end = tl.minimum(col_base + COLS_PER_CTA, n_cols)
+            for col_start in range(col_base, col_end, BLOCK_SIZE):
+                tl.store(dst_row_ptr + col_start + tl.arange(0, BLOCK_SIZE), fill_vec, eviction_policy="evict_first")
+        else:
+            for col_start in range(col_base, col_end, BLOCK_SIZE):
+                cols = col_start + tl.arange(0, BLOCK_SIZE)
+                tl.store(dst_row_ptr + cols, fill_vec, mask=cols < col_end, eviction_policy="evict_first")
+        return
+
+    src_row_ptr = src_ptr + compact_idx * src_stride
+    if not HAS_ROW_SCALE and scale == 1.0:
+        if EVEN_COLS:
+            for col_start in range(col_base, col_end, BLOCK_SIZE):
+                cols = col_start + tl.arange(0, BLOCK_SIZE)
+                val = tl.load(src_row_ptr + cols, eviction_policy="evict_first")
+                tl.store(dst_row_ptr + cols, val.to(dst_dtype), eviction_policy="evict_first")
+        else:
+            for col_start in range(col_base, col_end, BLOCK_SIZE):
+                cols = col_start + tl.arange(0, BLOCK_SIZE)
+                mask = cols < col_end
+                val = tl.load(src_row_ptr + cols, mask=mask, eviction_policy="evict_first")
+                tl.store(dst_row_ptr + cols, val.to(dst_dtype), mask=mask, eviction_policy="evict_first")
+        return
+
+    row_scale = scale * tl.load(row_scale_ptr + compact_idx).to(tl.float32) if HAS_ROW_SCALE else scale
+    if EVEN_COLS:
+        for col_start in range(col_base, col_end, BLOCK_SIZE):
+            cols = col_start + tl.arange(0, BLOCK_SIZE)
+            val = tl.load(src_row_ptr + cols, eviction_policy="evict_first")
+            tl.store(dst_row_ptr + cols, (val.to(tl.float32) * row_scale).to(dst_dtype), eviction_policy="evict_first")
+    else:
         for col_start in range(col_base, col_end, BLOCK_SIZE):
             cols = col_start + tl.arange(0, BLOCK_SIZE)
             mask = cols < col_end
+            val = tl.load(src_row_ptr + cols, mask=mask, eviction_policy="evict_first")
             tl.store(
                 dst_row_ptr + cols,
-                tl.load(src_row_ptr + cols, mask=mask, eviction_policy="evict_first").to(dst_dtype),
+                (val.to(tl.float32) * row_scale).to(dst_dtype),
                 mask=mask,
                 eviction_policy="evict_first",
             )
-        return
-    if EVEN_COLS:
-        for offset in tl.static_range(0, COLS_PER_CTA, BLOCK_SIZE):
-            cols = col_base + offset + tl.arange(0, BLOCK_SIZE)
-            val = tl.load(src_row_ptr + cols, eviction_policy="evict_first")
-            tl.store(dst_row_ptr + cols, (val.to(tl.float32) * scale).to(dst_dtype), eviction_policy="evict_first")
-        return
-    col_end = tl.minimum(col_base + COLS_PER_CTA, n_cols)
-    for col_start in range(col_base, col_end, BLOCK_SIZE):
-        cols = col_start + tl.arange(0, BLOCK_SIZE)
-        mask = cols < col_end
-        val = tl.load(src_row_ptr + cols, mask=mask, eviction_policy="evict_first")
-        tl.store(
-            dst_row_ptr + cols,
-            (val.to(tl.float32) * scale).to(dst_dtype),
-            mask=mask,
-            eviction_policy="evict_first",
-        )
 
 
 def _fill_zero_or_nan(tensor: torch.Tensor, scale: torch.Tensor) -> None:
@@ -270,74 +319,105 @@ def _fill_zero_or_nan(tensor: torch.Tensor, scale: torch.Tensor) -> None:
         )
 
 
-def _scale_scatter_rows(src: torch.Tensor, dst: torch.Tensor, valid_idx: torch.Tensor, scale: torch.Tensor) -> None:
-    n_valid, n_cols = src.shape
-    if n_valid == 0 or n_cols == 0:
+def _scatter_or_zero_rows(
+    src: torch.Tensor,
+    dst: torch.Tensor,
+    row_to_compact: torch.Tensor,
+    scale: torch.Tensor,
+    *,
+    row_scale: torch.Tensor | None = None,
+) -> None:
+    n_rows, n_cols = dst.shape
+    if n_rows == 0 or n_cols == 0:
         return
-    block_size = min(_SCALE_BLOCK_SIZE, triton.next_power_of_2(n_cols))
-    cols_per_cta = _SCALE_COLS_PER_CTA if n_cols > _SCALE_BLOCK_SIZE else block_size
+    cols_per_cta, block_size, num_warps, even_cols = _resolve_row_scale_tile(n_cols)
     gy = triton.cdiv(n_cols, cols_per_cta)
-    even_cols = (n_cols % cols_per_cta) == 0
-    num_warps = _mul_num_warps(block_size)
     src_s, dst_s = src.stride(-2), dst.stride(-2)
+    has_row_scale = row_scale is not None
+    rs_arg = row_scale if has_row_scale else scale
     dev_idx = src.device.index if src.is_cuda else -1
     align_or = (
-        (src.data_ptr() | dst.data_ptr() | valid_idx.data_ptr() | scale.data_ptr() | src_s | dst_s | n_cols) & 15
+        (
+            src.data_ptr()
+            | dst.data_ptr()
+            | row_to_compact.data_ptr()
+            | scale.data_ptr()
+            | rs_arg.data_ptr()
+            | src_s
+            | dst_s
+            | n_cols
+        )
+        & 15
     ) | ((src_s | dst_s | n_cols) >> 31)
     key = (
-        _scale_scatter_rows_kernel,
+        _scatter_or_zero_rows_kernel,
         dev_idx,
         src.dtype,
         dst.dtype,
-        valid_idx.dtype,
+        row_to_compact.dtype,
         scale.dtype,
+        rs_arg.dtype,
+        has_row_scale,
+        even_cols,
         cols_per_cta,
         block_size,
-        even_cols,
         num_warps,
     )
-    args = (src, src_s, dst, dst_s, valid_idx, scale, n_cols)
-    if not try_direct_launch(_scale_scatter_rows_kernel, n_valid, gy, 1, key, dev_idx, align_or, args):
+    args = (src, src_s, dst, dst_s, row_to_compact, scale, rs_arg, n_cols)
+    if not try_direct_launch(_scatter_or_zero_rows_kernel, n_rows, gy, 1, key, dev_idx, align_or, args):
         launch_triton_kernel(
-            _scale_scatter_rows_kernel,
-            (n_valid, gy),
+            _scatter_or_zero_rows_kernel,
+            (n_rows, gy),
             key,
             dev_idx,
             align_or,
             args,
-            {"COLS_PER_CTA": cols_per_cta, "BLOCK_SIZE": block_size, "EVEN_COLS": even_cols, "num_warps": num_warps},
+            {
+                "HAS_ROW_SCALE": has_row_scale,
+                "EVEN_COLS": even_cols,
+                "COLS_PER_CTA": cols_per_cta,
+                "BLOCK_SIZE": block_size,
+                "num_warps": num_warps,
+            },
         )
 
 
 def _scale_rows_skip_ignored(
-    tensor: torch.Tensor, target: torch.Tensor, scale: torch.Tensor, ignore_index: int
+    tensor: torch.Tensor,
+    target: torch.Tensor,
+    scale: torch.Tensor,
+    ignore_index: int,
+    *,
+    row_scale: torch.Tensor | None = None,
 ) -> None:
     n_rows, n_cols = tensor.shape
     if n_rows == 0 or n_cols == 0:
         return
-    block_size = min(_SCALE_BLOCK_SIZE, triton.next_power_of_2(n_cols))
-    cols_per_cta = _SCALE_COLS_PER_CTA if n_cols > _SCALE_BLOCK_SIZE else block_size
+    cols_per_cta, block_size, num_warps, even_cols = _resolve_row_scale_tile(n_cols)
     gy = triton.cdiv(n_cols, cols_per_cta)
-    num_warps = _mul_num_warps(block_size)
     x_s, t_s = tensor.stride(-2), target.stride(-1)
+    has_row_scale = row_scale is not None
+    rs_arg = row_scale if has_row_scale else scale
     dev_idx = tensor.device.index if tensor.is_cuda else -1
     align_or = (
-        (tensor.data_ptr() | target.data_ptr() | scale.data_ptr() | x_s | n_cols) & 15
-        | int(t_s != 1)
-        | ((x_s | t_s | n_cols) >> 31)
-    )
+        (tensor.data_ptr() | target.data_ptr() | scale.data_ptr() | rs_arg.data_ptr() | x_s | n_cols) & 15
+    ) | ((x_s | t_s | n_cols) >> 31)
+    if ignore_index < -(1 << 31) or ignore_index >= (1 << 31):
+        align_or |= 1
     key = (
         _scale_rows_skip_ignored_kernel,
         dev_idx,
         tensor.dtype,
         target.dtype,
         scale.dtype,
-        ignore_index,
+        rs_arg.dtype,
+        has_row_scale,
+        even_cols,
         cols_per_cta,
         block_size,
         num_warps,
     )
-    args = (tensor, x_s, target, t_s, scale, n_cols, ignore_index)
+    args = (tensor, x_s, target, t_s, scale, rs_arg, n_cols, ignore_index)
     if not try_direct_launch(_scale_rows_skip_ignored_kernel, n_rows, gy, 1, key, dev_idx, align_or, args):
         launch_triton_kernel(
             _scale_rows_skip_ignored_kernel,
@@ -346,7 +426,13 @@ def _scale_rows_skip_ignored(
             dev_idx,
             align_or,
             args,
-            {"COLS_PER_CTA": cols_per_cta, "BLOCK_SIZE": block_size, "num_warps": num_warps},
+            {
+                "HAS_ROW_SCALE": has_row_scale,
+                "EVEN_COLS": even_cols,
+                "COLS_PER_CTA": cols_per_cta,
+                "BLOCK_SIZE": block_size,
+                "num_warps": num_warps,
+            },
         )
 
 
@@ -496,6 +582,7 @@ class _SyncFreeLigerCrossEntropy(torch.autograd.Function):
         "loss_stride",
         "token_accuracy_stride",
         "predicted_tokens_stride",
+        "inv_d_stride",
         "n_cols",
         "valid_cols",
         "valid_rows",
@@ -518,6 +605,8 @@ def _softcap_scale_ce_kernel(
     token_accuracy_stride,
     predicted_tokens_ptr,
     predicted_tokens_stride,
+    inv_d_ptr,
+    inv_d_stride,
     n_cols,
     valid_cols,
     valid_rows,
@@ -528,6 +617,8 @@ def _softcap_scale_ce_kernel(
     logit_scale,
     inv_softcap,
     HAS_SOFTCAP: tl.constexpr,
+    BOUNDED_SOFTCAP: tl.constexpr,
+    SINGLE_PASS_UNNORM: tl.constexpr,
     HAS_LOGIT_SCALE: tl.constexpr,
     NO_IGNORE: tl.constexpr,
     HAS_PAD_ROWS: tl.constexpr,
@@ -539,11 +630,13 @@ def _softcap_scale_ce_kernel(
     BLOCK_SIZE: tl.constexpr,
 ):
     """Spill-free online-softmax CE with fused ``logit_scale``, ``softcap`` (``c * tanh(x * s / c)``), optional
-    persistent L2-warm reverse sweep at large vocab, padded-row zeroing, and padded-tail masking."""
+    single-pass unnormalized gradient output (for frozen ``lm_head`` under bounded softcap), persistent L2-warm
+    reverse sweep at large vocab, padded-row zeroing, and padded-tail masking."""
     x_dtype = X_ptr.dtype.element_ty
     softcap_log2 = softcap * _LOG2E
     logit_scale_log2 = logit_scale * _LOG2E
     full_end = (valid_cols // BLOCK_SIZE) * BLOCK_SIZE
+    offs = tl.arange(0, BLOCK_SIZE)
     row = tl.program_id(0).to(tl.int64)
     while row < n_rows:
         row_ptr = X_ptr + row * X_stride
@@ -552,8 +645,9 @@ def _softcap_scale_ce_kernel(
             if HAS_GRADIENTS:
                 zeros = tl.zeros((BLOCK_SIZE,), dtype=x_dtype)
                 for start in range(0, n_cols, BLOCK_SIZE):
-                    cols = start + tl.arange(0, BLOCK_SIZE)
-                    tl.store(row_ptr + cols, zeros, mask=cols < n_cols, eviction_policy="evict_first")
+                    tl.store(
+                        row_ptr + start + offs, zeros, mask=offs < (n_cols - start), eviction_policy="evict_first"
+                    )
         else:
             y_raw = tl.load(Y_ptr + row * Y_stride).to(tl.int64)
             is_ignored = (not NO_IGNORE) and (y_raw == ignore_index)
@@ -563,85 +657,218 @@ def _softcap_scale_ce_kernel(
                     tl.store(token_accuracy_ptr + row * token_accuracy_stride, 0.0)
                 if RETURN_PREDICTED_TOKENS:
                     tl.store(predicted_tokens_ptr + row * predicted_tokens_stride, -1)
+                if SINGLE_PASS_UNNORM:
+                    tl.store(inv_d_ptr + row * inv_d_stride, 1.0)
                 if HAS_GRADIENTS:
                     zeros = tl.zeros((BLOCK_SIZE,), dtype=x_dtype)
                     for start in range(0, n_cols, BLOCK_SIZE):
-                        cols = start + tl.arange(0, BLOCK_SIZE)
-                        tl.store(row_ptr + cols, zeros, mask=cols < n_cols, eviction_policy="evict_first")
+                        tl.store(
+                            row_ptr + start + offs, zeros, mask=offs < (n_cols - start), eviction_policy="evict_first"
+                        )
             else:
                 y = y_raw.to(tl.int32)
                 x_y = tl.load(row_ptr + y).to(tl.float32)
                 if HAS_SOFTCAP:
-                    x_y_eff_log2 = softcap_log2 * _fast_tanh(x_y * inv_softcap, USE_FAST_TANH)
+                    t_y = _fast_tanh(x_y * inv_softcap, USE_FAST_TANH)
+                    x_y_eff_log2 = softcap_log2 * t_y
                 elif HAS_LOGIT_SCALE:
+                    t_y = 0.0
                     x_y_eff_log2 = x_y * logit_scale_log2
                 else:
+                    t_y = 0.0
                     x_y_eff_log2 = x_y * _LOG2E
 
-                m = -float("inf")
-                d = 0.0
                 arg_best = tl.zeros((), dtype=tl.int64)
-                y_beaten = x_y_eff_log2 != x_y_eff_log2
-                for start in range(0, full_end, BLOCK_SIZE):
-                    cols = start + tl.arange(0, BLOCK_SIZE)
-                    if PERSIST_GRID:
-                        x = tl.load(row_ptr + cols, eviction_policy="evict_last").to(tl.float32)
-                    else:
-                        x = tl.load(row_ptr + cols).to(tl.float32)
-                    if HAS_SOFTCAP:
-                        x_eff = softcap_log2 * _fast_tanh(x * inv_softcap, USE_FAST_TANH)
-                    elif HAS_LOGIT_SCALE:
-                        x_eff = x * logit_scale_log2
-                    else:
-                        x_eff = x * _LOG2E
-                    blk_max = tl.max(x_eff, axis=0)
-                    if RETURN_PREDICTED_TOKENS:
-                        if blk_max > m:
-                            arg_best = start + tl.argmax(x_eff, axis=0).to(tl.int64)
-                    elif RETURN_TOKEN_ACCURACY:
-                        if blk_max > x_y_eff_log2:
-                            y_beaten = tl.full((), True, dtype=tl.int1)
-                        elif blk_max == x_y_eff_log2:
+                if SINGLE_PASS_UNNORM:
+                    # Single-pass frozen-head mode (0 < softcap <= 45, bf16/fp32, V <= 2^20): write
+                    # u_j = e_j * (1 - t_j^2) in Pass 1 (skipping column y so the post-reduction scalar write is
+                    # 100% PTX race-free without a fence), store inv_d = 1 / d for backward row scaling, and
+                    # eliminate Pass 2 completely (-33% HBM, -50% SFU).
+                    d_vec = tl.zeros((BLOCK_SIZE,), dtype=tl.float32)
+                    if RETURN_TOKEN_ACCURACY:
+                        beaten_vec = tl.zeros((BLOCK_SIZE,), dtype=tl.int1)
+                    for start in range(0, full_end, BLOCK_SIZE):
+                        tile_ptr = row_ptr + start
+                        x = tl.load(tile_ptr + offs, eviction_policy="evict_first").to(tl.float32)
+                        t = _fast_tanh(x * inv_softcap, USE_FAST_TANH)
+                        x_eff = softcap_log2 * t
+                        e = tl.math.exp2(x_eff)
+                        d_vec += e
+                        u = (e * (1.0 - t * t)).to(x_dtype)
+                        if (y >= start) & (y < start + BLOCK_SIZE):
+                            tl.store(tile_ptr + offs, u, mask=offs != (y - start), eviction_policy="evict_first")
+                        else:
+                            tl.store(tile_ptr + offs, u, eviction_policy="evict_first")
+                        if RETURN_TOKEN_ACCURACY:
                             if start + BLOCK_SIZE <= y:
-                                y_beaten = tl.full((), True, dtype=tl.int1)
+                                tile_beaten = x_eff >= x_y_eff_log2
                             elif start < y:
-                                left_max = tl.max(tl.where(cols < y, x_eff, -float("inf")), axis=0)
-                                y_beaten = y_beaten | (left_max >= x_y_eff_log2)
-                    m_new = tl.maximum(m, blk_max)
-                    d = d * tl.math.exp2(m - m_new) + tl.sum(tl.math.exp2(x_eff - m_new), axis=0)
-                    m = m_new
-                if full_end < valid_cols:
-                    cols = full_end + tl.arange(0, BLOCK_SIZE)
-                    mask = cols < valid_cols
-                    if PERSIST_GRID:
-                        x = tl.load(row_ptr + cols, mask=mask, other=0.0, eviction_policy="evict_last").to(tl.float32)
-                    else:
-                        x = tl.load(row_ptr + cols, mask=mask, other=0.0).to(tl.float32)
-                    if HAS_SOFTCAP:
+                                tile_beaten = (x_eff > x_y_eff_log2) | (
+                                    (x_eff == x_y_eff_log2) & (offs < (y - start))
+                                )
+                            else:
+                                tile_beaten = x_eff > x_y_eff_log2
+                            beaten_vec = beaten_vec | tile_beaten
+                    for start in range(full_end, n_cols, BLOCK_SIZE):
+                        tile_ptr = row_ptr + start
+                        store_mask = offs < (n_cols - start)
+                        valid_mask = offs < (valid_cols - start)
+                        x = tl.load(
+                            tile_ptr + offs, mask=valid_mask, other=0.0, eviction_policy="evict_first"
+                        ).to(tl.float32)
+                        t = _fast_tanh(x * inv_softcap, USE_FAST_TANH)
+                        x_eff = softcap_log2 * t
+                        e = tl.where(valid_mask, tl.math.exp2(x_eff), 0.0)
+                        d_vec += e
+                        u = (e * (1.0 - t * t)).to(x_dtype)
+                        if (y >= start) & (y < start + BLOCK_SIZE):
+                            store_mask = store_mask & (offs != (y - start))
+                        tl.store(tile_ptr + offs, u, mask=store_mask, eviction_policy="evict_first")
+                        if RETURN_TOKEN_ACCURACY:
+                            if start + BLOCK_SIZE <= y:
+                                tile_beaten = valid_mask & (x_eff >= x_y_eff_log2)
+                            elif start < y:
+                                tile_beaten = valid_mask & (
+                                    (x_eff > x_y_eff_log2) | ((x_eff == x_y_eff_log2) & (offs < (y - start)))
+                                )
+                            else:
+                                tile_beaten = valid_mask & (x_eff > x_y_eff_log2)
+                            beaten_vec = beaten_vec | tile_beaten
+                    d = tl.sum(d_vec, axis=0)
+                    lse_log2 = tl.math.log2(d)
+                    y_beaten = (
+                        (x_y_eff_log2 != x_y_eff_log2) | (tl.max(beaten_vec.to(tl.int32), axis=0) != 0)
+                        if RETURN_TOKEN_ACCURACY
+                        else tl.full((), False, dtype=tl.int1)
+                    )
+                    e_y = tl.math.exp2(x_y_eff_log2)
+                    u_y = ((e_y - d) * (1.0 - t_y * t_y)).to(x_dtype)
+                    tl.store(row_ptr + y, u_y, eviction_policy="evict_first")
+                    tl.store(inv_d_ptr + row * inv_d_stride, 1.0 / d)
+                elif BOUNDED_SOFTCAP:
+                    # |softcap_log2 * tanh(z)| <= 60 * log2(e) = 86.562; sum over <= 2^24 cols stays strictly normal
+                    # in fp32 (zero overflow/subnormal risk), cutting ~50 cross-warp barriers down to 1 or 2.
+                    d_vec = tl.zeros((BLOCK_SIZE,), dtype=tl.float32)
+                    if RETURN_TOKEN_ACCURACY:
+                        beaten_vec = tl.zeros((BLOCK_SIZE,), dtype=tl.int1)
+                    for start in range(0, full_end, BLOCK_SIZE):
+                        tile_ptr = row_ptr + start
+                        if PERSIST_GRID:
+                            x = tl.load(tile_ptr + offs, eviction_policy="evict_last").to(tl.float32)
+                        elif HAS_GRADIENTS:
+                            x = tl.load(tile_ptr + offs).to(tl.float32)
+                        else:
+                            x = tl.load(tile_ptr + offs, eviction_policy="evict_first").to(tl.float32)
                         x_eff = softcap_log2 * _fast_tanh(x * inv_softcap, USE_FAST_TANH)
-                    elif HAS_LOGIT_SCALE:
-                        x_eff = x * logit_scale_log2
-                    else:
-                        x_eff = x * _LOG2E
-                    x_masked = tl.where(mask, x_eff, -float("inf"))
-                    blk_max = tl.max(x_masked, axis=0)
-                    if RETURN_PREDICTED_TOKENS:
-                        if blk_max > m:
-                            arg_best = full_end + tl.argmax(x_masked, axis=0).to(tl.int64)
-                    elif RETURN_TOKEN_ACCURACY:
-                        if blk_max > x_y_eff_log2:
-                            y_beaten = tl.full((), True, dtype=tl.int1)
-                        elif blk_max == x_y_eff_log2:
+                        d_vec += tl.math.exp2(x_eff)
+                        if RETURN_TOKEN_ACCURACY:
+                            if start + BLOCK_SIZE <= y:
+                                tile_beaten = x_eff >= x_y_eff_log2
+                            elif start < y:
+                                tile_beaten = (x_eff > x_y_eff_log2) | (
+                                    (x_eff == x_y_eff_log2) & (offs < (y - start))
+                                )
+                            else:
+                                tile_beaten = x_eff > x_y_eff_log2
+                            beaten_vec = beaten_vec | tile_beaten
+                    if full_end < valid_cols:
+                        tile_ptr = row_ptr + full_end
+                        mask = offs < (valid_cols - full_end)
+                        if PERSIST_GRID:
+                            x = tl.load(tile_ptr + offs, mask=mask, other=0.0, eviction_policy="evict_last").to(
+                                tl.float32
+                            )
+                        elif HAS_GRADIENTS:
+                            x = tl.load(tile_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+                        else:
+                            x = tl.load(tile_ptr + offs, mask=mask, other=0.0, eviction_policy="evict_first").to(
+                                tl.float32
+                            )
+                        x_eff = softcap_log2 * _fast_tanh(x * inv_softcap, USE_FAST_TANH)
+                        d_vec += tl.where(mask, tl.math.exp2(x_eff), 0.0)
+                        if RETURN_TOKEN_ACCURACY:
                             if full_end + BLOCK_SIZE <= y:
-                                y_beaten = tl.full((), True, dtype=tl.int1)
+                                tile_beaten = mask & (x_eff >= x_y_eff_log2)
                             elif full_end < y:
-                                left_max = tl.max(tl.where(cols < y, x_masked, -float("inf")), axis=0)
-                                y_beaten = y_beaten | (left_max >= x_y_eff_log2)
-                    m_new = tl.maximum(m, blk_max)
-                    d = d * tl.math.exp2(m - m_new) + tl.sum(tl.math.exp2(x_masked - m_new), axis=0)
-                    m = m_new
+                                tile_beaten = mask & (
+                                    (x_eff > x_y_eff_log2) | ((x_eff == x_y_eff_log2) & (offs < (y - full_end)))
+                                )
+                            else:
+                                tile_beaten = mask & (x_eff > x_y_eff_log2)
+                            beaten_vec = beaten_vec | tile_beaten
+                    d = tl.sum(d_vec, axis=0)
+                    lse_log2 = tl.math.log2(d)
+                    y_beaten = (
+                        (x_y_eff_log2 != x_y_eff_log2) | (tl.max(beaten_vec.to(tl.int32), axis=0) != 0)
+                        if RETURN_TOKEN_ACCURACY
+                        else tl.full((), False, dtype=tl.int1)
+                    )
+                else:
+                    m = -float("inf")
+                    d = 0.0
+                    y_beaten = x_y_eff_log2 != x_y_eff_log2
+                    for start in range(0, full_end, BLOCK_SIZE):
+                        tile_ptr = row_ptr + start
+                        if PERSIST_GRID:
+                            x = tl.load(tile_ptr + offs, eviction_policy="evict_last").to(tl.float32)
+                        else:
+                            x = tl.load(tile_ptr + offs).to(tl.float32)
+                        if HAS_SOFTCAP:
+                            x_eff = softcap_log2 * _fast_tanh(x * inv_softcap, USE_FAST_TANH)
+                        elif HAS_LOGIT_SCALE:
+                            x_eff = x * logit_scale_log2
+                        else:
+                            x_eff = x * _LOG2E
+                        blk_max = tl.max(x_eff, axis=0)
+                        if RETURN_PREDICTED_TOKENS:
+                            if blk_max > m:
+                                arg_best = start + tl.argmax(x_eff, axis=0).to(tl.int64)
+                        elif RETURN_TOKEN_ACCURACY:
+                            if blk_max > x_y_eff_log2:
+                                y_beaten = tl.full((), True, dtype=tl.int1)
+                            elif blk_max == x_y_eff_log2:
+                                if start + BLOCK_SIZE <= y:
+                                    y_beaten = tl.full((), True, dtype=tl.int1)
+                                elif start < y:
+                                    left_max = tl.max(tl.where(offs < (y - start), x_eff, -float("inf")), axis=0)
+                                    y_beaten = y_beaten | (left_max >= x_y_eff_log2)
+                        m_new = tl.maximum(m, blk_max)
+                        d = d * tl.math.exp2(m - m_new) + tl.sum(tl.math.exp2(x_eff - m_new), axis=0)
+                        m = m_new
+                    if full_end < valid_cols:
+                        tile_ptr = row_ptr + full_end
+                        mask = offs < (valid_cols - full_end)
+                        if PERSIST_GRID:
+                            x = tl.load(tile_ptr + offs, mask=mask, other=0.0, eviction_policy="evict_last").to(
+                                tl.float32
+                            )
+                        else:
+                            x = tl.load(tile_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+                        if HAS_SOFTCAP:
+                            x_eff = softcap_log2 * _fast_tanh(x * inv_softcap, USE_FAST_TANH)
+                        elif HAS_LOGIT_SCALE:
+                            x_eff = x * logit_scale_log2
+                        else:
+                            x_eff = x * _LOG2E
+                        x_masked = tl.where(mask, x_eff, -float("inf"))
+                        blk_max = tl.max(x_masked, axis=0)
+                        if RETURN_PREDICTED_TOKENS:
+                            if blk_max > m:
+                                arg_best = full_end + tl.argmax(x_masked, axis=0).to(tl.int64)
+                        elif RETURN_TOKEN_ACCURACY:
+                            if blk_max > x_y_eff_log2:
+                                y_beaten = tl.full((), True, dtype=tl.int1)
+                            elif blk_max == x_y_eff_log2:
+                                if full_end + BLOCK_SIZE <= y:
+                                    y_beaten = tl.full((), True, dtype=tl.int1)
+                                elif full_end < y:
+                                    left_max = tl.max(tl.where(offs < (y - full_end), x_masked, -float("inf")), axis=0)
+                                    y_beaten = y_beaten | (left_max >= x_y_eff_log2)
+                        m_new = tl.maximum(m, blk_max)
+                        d = d * tl.math.exp2(m - m_new) + tl.sum(tl.math.exp2(x_masked - m_new), axis=0)
+                        m = m_new
+                    lse_log2 = m + tl.math.log2(d)
 
-                lse_log2 = m + tl.math.log2(d)
                 tl.store(loss_ptr + row * loss_stride, (lse_log2 - x_y_eff_log2) * _LN2)
                 if RETURN_TOKEN_ACCURACY:
                     acc_val = (
@@ -651,42 +878,39 @@ def _softcap_scale_ce_kernel(
                 if RETURN_PREDICTED_TOKENS:
                     tl.store(predicted_tokens_ptr + row * predicted_tokens_stride, arg_best)
 
-                if HAS_GRADIENTS:
+                if HAS_GRADIENTS and not SINGLE_PASS_UNNORM:
+                    p_y = tl.math.exp2(x_y_eff_log2 - lse_log2)
+                    dx_y = (p_y - 1.0) * (1.0 - t_y * t_y) if HAS_SOFTCAP else (p_y - 1.0)
                     # Peel tail tiles before the reverse sweep so Pass 2 hits Pass-1's tail still warm in L2 while
-                    # applying target -1.0 inside the owning tile (zero cross-warp race).
+                    # injecting precomputed dx_y only on the owning tile (zero cross-warp race).
                     for start in range(full_end, n_cols, BLOCK_SIZE):
-                        cols = start + tl.arange(0, BLOCK_SIZE)
-                        store_mask = cols < n_cols
-                        valid_mask = cols < valid_cols
-                        x = tl.load(row_ptr + cols, mask=valid_mask, other=0.0, eviction_policy="evict_first").to(
-                            tl.float32
-                        )
+                        tile_ptr = row_ptr + start
+                        store_mask = offs < (n_cols - start)
+                        valid_mask = offs < (valid_cols - start)
+                        x = tl.load(
+                            tile_ptr + offs, mask=valid_mask, other=0.0, eviction_policy="evict_first"
+                        ).to(tl.float32)
                         if HAS_SOFTCAP:
                             t = _fast_tanh(x * inv_softcap, USE_FAST_TANH)
-                            p = tl.math.exp2(softcap_log2 * t - lse_log2)
-                            dx = tl.where(cols == y, p - 1.0, p) * (1.0 - t * t)
+                            dx = tl.math.exp2(softcap_log2 * t - lse_log2) * (1.0 - t * t)
                         else:
-                            p = tl.math.exp2((x * logit_scale_log2 if HAS_LOGIT_SCALE else x * _LOG2E) - lse_log2)
-                            dx = tl.where(cols == y, p - 1.0, p)
+                            dx = tl.math.exp2((x * logit_scale_log2 if HAS_LOGIT_SCALE else x * _LOG2E) - lse_log2)
+                        if (y >= start) & (y < start + BLOCK_SIZE):
+                            dx = tl.where(offs == (y - start), dx_y, dx)
                         dx = tl.where(valid_mask, dx, 0.0)
-                        tl.store(row_ptr + cols, dx.to(x_dtype), mask=store_mask, eviction_policy="evict_first")
+                        tl.store(tile_ptr + offs, dx.to(x_dtype), mask=store_mask, eviction_policy="evict_first")
                     for rev_off in range(0, full_end, BLOCK_SIZE):
                         start = full_end - BLOCK_SIZE - rev_off
-                        cols = start + tl.arange(0, BLOCK_SIZE)
-                        x = tl.load(row_ptr + cols, eviction_policy="evict_first").to(tl.float32)
-                        has_y = (start <= y) & (y < start + BLOCK_SIZE)
+                        tile_ptr = row_ptr + start
+                        x = tl.load(tile_ptr + offs, eviction_policy="evict_first").to(tl.float32)
                         if HAS_SOFTCAP:
                             t = _fast_tanh(x * inv_softcap, USE_FAST_TANH)
-                            p = tl.math.exp2(softcap_log2 * t - lse_log2)
-                            if has_y:
-                                p = tl.where(cols == y, p - 1.0, p)
-                            dx = p * (1.0 - t * t)
+                            dx = tl.math.exp2(softcap_log2 * t - lse_log2) * (1.0 - t * t)
                         else:
-                            p = tl.math.exp2((x * logit_scale_log2 if HAS_LOGIT_SCALE else x * _LOG2E) - lse_log2)
-                            if has_y:
-                                p = tl.where(cols == y, p - 1.0, p)
-                            dx = p
-                        tl.store(row_ptr + cols, dx.to(x_dtype), eviction_policy="evict_first")
+                            dx = tl.math.exp2((x * logit_scale_log2 if HAS_LOGIT_SCALE else x * _LOG2E) - lse_log2)
+                        if (y >= start) & (y < start + BLOCK_SIZE):
+                            dx = tl.where(offs == (y - start), dx_y, dx)
+                        tl.store(tile_ptr + offs, dx.to(x_dtype), eviction_policy="evict_first")
         row += n_ctas
 
 
@@ -788,7 +1012,7 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
                 predicted_tokens = (
                     torch.full((n_rows,), -1, dtype=torch.int64, device=device) if return_predicted_tokens else None
                 )
-                ctx.save_for_backward(None, None, None, None, None)
+                ctx.save_for_backward(None, None, None, None, None, None)
                 ctx.ignore_index = ignore_index
                 ctx.logit_scale = logit_scale
                 ctx.compact_meta = (
@@ -937,12 +1161,39 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
         has_softcap = softcap is not None
         has_logit_scale = logit_scale_f != 1.0
         no_ignore = valid_idx is not None
+        bounded_softcap = (
+            has_softcap
+            and 0.0 < softcap_val <= 60.0
+            and 0 < valid_cols <= 16_777_216
+            and not return_predicted_tokens
+            and math.isfinite(logit_scale_f)
+        )
+        single_pass_unnorm = (
+            bounded_softcap
+            and softcap_val <= 45.0
+            and valid_cols <= (1 << 20)
+            and needs_any_grad
+            and input_requires_grad
+            and not weight_needs_grad
+            and not bias_needs_grad
+            and hidden.dtype in (torch.bfloat16, torch.float32)
+            and h_mm.dtype in (torch.bfloat16, torch.float32)
+        )
+        inv_d_1d = torch.empty((active_rows,), dtype=torch.float32, device=device) if single_pass_unnorm else None
         sm_major = _cuda_major(device_idx)
         is_nvidia = getattr(torch.version, "hip", None) is None
         persist_softcap = (
-            has_softcap and vocab_size >= _PERSIST_SOFTCAP_MIN_VOCAB and device.type == "cuda" and is_nvidia and sm_major >= 9
+            has_softcap
+            and not single_pass_unnorm
+            and vocab_size >= _PERSIST_SOFTCAP_MIN_VOCAB
+            and device.type == "cuda"
+            and is_nvidia
+            and sm_major >= 9
         )
-        if persist_softcap:
+        if single_pass_unnorm:
+            block_size = min(_SOFTCAP_CE_SINGLE_PASS_BLOCK_SIZE, triton.next_power_of_2(vocab_size))
+            custom_num_warps = 8 if block_size >= 2048 else 4
+        elif persist_softcap:
             block_size = min(_PERSIST_SOFTCAP_BLOCK_SIZE, triton.next_power_of_2(vocab_size))
             custom_num_warps = _PERSIST_SOFTCAP_WARPS
         else:
@@ -979,14 +1230,17 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
             loss_slice = loss_1d[start_idx:valid_end]
             acc_slice = token_accuracy_1d[start_idx:valid_end] if return_token_accuracy else None
             pred_slice = predicted_tokens_1d[start_idx:valid_end] if return_predicted_tokens else None
+            inv_d_slice = inv_d_1d[start_idx:valid_end] if inv_d_1d is not None else None
 
             acc_arg = acc_slice if return_token_accuracy else loss_slice
             pred_arg = pred_slice if return_predicted_tokens else target_chunk
+            inv_d_arg = inv_d_slice if inv_d_slice is not None else loss_slice
             x_s = logits_chunk.stride(-2)
             y_s = target_chunk.stride(-1)
             l_s = loss_slice.stride(-1)
             a_s = acc_slice.stride(-1) if return_token_accuracy else 0
             p_s = pred_slice.stride(-1) if return_predicted_tokens else 0
+            inv_d_s = inv_d_slice.stride(-1) if inv_d_slice is not None else 0
             ce_dev_idx = logits_chunk.device.index if logits_chunk.is_cuda else -1
             n_ctas = min(chunk_rows, device_sm_count(ce_dev_idx)) if persist_softcap else chunk_rows
             ce_align = (
@@ -996,10 +1250,14 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
                     | loss_slice.data_ptr()
                     | acc_arg.data_ptr()
                     | pred_arg.data_ptr()
+                    | inv_d_arg.data_ptr()
                     | x_s
                 )
                 & 15
-            ) | ((x_s | y_s | l_s | a_s | p_s | vocab_size | valid_cols | chunk_valid_rows | chunk_rows | n_ctas) >> 31)
+            ) | (
+                (x_s | y_s | l_s | a_s | p_s | inv_d_s | vocab_size | valid_cols | chunk_valid_rows | chunk_rows | n_ctas)
+                >> 31
+            )
             if ignore_index < -(1 << 31) or ignore_index >= (1 << 31):
                 ce_align |= 1
             ce_key = (
@@ -1010,7 +1268,10 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
                 loss_slice.dtype,
                 acc_arg.dtype,
                 pred_arg.dtype,
+                inv_d_arg.dtype,
                 has_softcap,
+                bounded_softcap,
+                single_pass_unnorm,
                 has_logit_scale,
                 no_ignore,
                 has_pad_rows,
@@ -1033,6 +1294,8 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
                 a_s,
                 pred_arg,
                 p_s,
+                inv_d_arg,
+                inv_d_s,
                 vocab_size,
                 valid_cols,
                 chunk_valid_rows,
@@ -1055,6 +1318,8 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
                     ce_args,
                     {
                         "HAS_SOFTCAP": has_softcap,
+                        "BOUNDED_SOFTCAP": bounded_softcap,
+                        "SINGLE_PASS_UNNORM": single_pass_unnorm,
                         "HAS_LOGIT_SCALE": has_logit_scale,
                         "NO_IGNORE": no_ignore,
                         "HAS_PAD_ROWS": has_pad_rows,
@@ -1132,11 +1397,17 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
             else:
                 predicted_tokens = None
             denom = None
-            saved_idx = (
-                (valid_idx.to(torch.int32) if n_rows <= 2_000_000_000 else valid_idx)
-                if grad_input is not None
-                else None
-            )
+            if grad_input is not None:
+                idx_dtype = torch.int32 if n_rows <= 2_000_000_000 else torch.int64
+                row_to_compact = torch.full((n_rows,), -1, dtype=idx_dtype, device=device)
+                row_to_compact.scatter_(
+                    0,
+                    valid_idx if valid_idx.dtype == torch.int64 else valid_idx.to(torch.int64),
+                    torch.arange(active_rows, dtype=idx_dtype, device=device),
+                )
+                saved_idx = row_to_compact
+            else:
+                saved_idx = None
             ctx.compact_meta = (
                 n_rows,
                 hidden_size,
@@ -1174,6 +1445,7 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
             grad_bias.detach() if grad_bias is not None else None,
             denom,
             saved_idx,
+            inv_d_1d,
         )
         ctx.ignore_index = ignore_index
         ctx.logit_scale = logit_scale
@@ -1182,7 +1454,7 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
     @staticmethod
     @amp_custom_bwd
     def backward(ctx, grad_output: torch.Tensor, _grad_acc, _grad_pred):
-        grad_input, grad_weight, grad_bias, denom, target_or_idx = ctx.saved_tensors
+        grad_input, grad_weight, grad_bias, denom, target_or_idx, inv_d_1d = ctx.saved_tensors
         if ctx.compact_meta is not None:
             (
                 n_rows,
@@ -1215,8 +1487,7 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
                 return grad_input, grad_weight, None, grad_bias, None, None, None, None, None, None, None, None, None
             if grad_input is not None and target_or_idx is not None:
                 full_grad_input = torch.empty((n_rows, hidden_size), device=device, dtype=grad_input.dtype)
-                _fill_zero_or_nan(full_grad_input, scale)
-                _scale_scatter_rows(grad_input, full_grad_input, target_or_idx, scale)
+                _scatter_or_zero_rows(grad_input, full_grad_input, target_or_idx, scale, row_scale=inv_d_1d)
                 grad_input = full_grad_input
             if grad_weight is not None:
                 _scale_flat_or_2d(grad_weight, scale)
@@ -1228,7 +1499,7 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
         if ctx.logit_scale != 1.0:
             scale = scale * ctx.logit_scale
         if grad_input is not None:
-            _scale_rows_skip_ignored(grad_input, target_or_idx, scale, ctx.ignore_index)
+            _scale_rows_skip_ignored(grad_input, target_or_idx, scale, ctx.ignore_index, row_scale=inv_d_1d)
         if grad_weight is not None:
             _scale_flat_or_2d(grad_weight, scale)
         if grad_bias is not None:
