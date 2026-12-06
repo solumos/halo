@@ -67,6 +67,14 @@ _INERT_DIRECT_FLASH_KWARGS = frozenset(
         "shift_labels",
         "num_items_in_batch",
         "return_token_accuracy",
+        "return_predicted_tokens",
+        "use_token_scaling",
+        "ce_weight",
+        "lse_square_scale",
+        "label_smoothing",
+        "softcap",
+        "accum_dtype",
+        "chunk_mem_const",
         "ignore_index",
         "logits_to_keep",
     }
@@ -281,7 +289,9 @@ def patch_gpt_oss_attention_sinks_fast_path() -> None:
                 )
                 if isinstance(attn_output, tuple):
                     attn_output = attn_output[0]
-                attn_output = attn_output.reshape(*input_shape, -1).contiguous()
+                attn_output = attn_output.reshape(*input_shape, -1)
+                if not attn_output.is_contiguous():
+                    attn_output = attn_output.contiguous()
                 return self.o_proj(attn_output), None
 
         value_states = value_states.transpose(1, 2)

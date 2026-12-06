@@ -310,12 +310,16 @@ def test_upstream_lce_pre_forward_hoist_orders_sync_and_clears_stash(monkeypatch
 
 
 def test_flce_budget_h200_xl_and_stepdown(monkeypatch):
-    """141 GiB Hopper GPUs get the 2 GiB FLCE logits budget when >= 8 GiB is free and step down cleanly when tight."""
+    """141 GiB Hopper GPUs get 4 GiB FLCE logits at >= 16 GiB available (including 80% of allocator cached-free pool),
+    2 GiB at >= 8 GiB, and step down cleanly when tight."""
     cross_entropy._device_total_memory.cache_clear()
     h200_total = 141 * 1024**3
     monkeypatch.setattr(cross_entropy, "_device_total_memory", lambda idx: h200_total)
+    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda idx: 0)
+    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda idx: 0)
     cases = [
-        (40 * 1024**3, cross_entropy._FLCE_XL_VRAM_LOGITS_BUDGET_BYTES),
+        (40 * 1024**3, cross_entropy._FLCE_XXL_VRAM_LOGITS_BUDGET_BYTES),
+        (10 * 1024**3, cross_entropy._FLCE_XL_VRAM_LOGITS_BUDGET_BYTES),
         (5 * 1024**3, cross_entropy._FLCE_LARGE_VRAM_LOGITS_BUDGET_BYTES),
         (2 * 1024**3, cross_entropy._FLCE_LOGITS_BUDGET_BYTES),
         (1024 * 1024**2, cross_entropy._FLCE_LOW_VRAM_BUDGET_BYTES),
@@ -324,6 +328,14 @@ def test_flce_budget_h200_xl_and_stepdown(monkeypatch):
     for free_bytes, expected in cases:
         monkeypatch.setattr(torch.cuda, "mem_get_info", lambda idx, f=free_bytes: (f, h200_total))
         assert cross_entropy._flce_logits_budget_bytes(0, weight_requires_grad=True) == expected
+
+    # Step 2+ caching-allocator free pool prevents silent collapse when raw free_mem is low.
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda idx: (1024 * 1024**2, h200_total))
+    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda idx: 120 * 1024**3)
+    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda idx: 95 * 1024**3)
+    assert cross_entropy._flce_logits_budget_bytes(0, weight_requires_grad=True) == (
+        cross_entropy._FLCE_XXL_VRAM_LOGITS_BUDGET_BYTES
+    )
 
 
 def test_async_active_rows_resolve_and_scatter_ce_kernels():
@@ -353,16 +365,33 @@ def test_async_active_rows_resolve_and_scatter_ce_kernels():
     script = r"""
 import torch
 import torch.nn.functional as F
-from halo.model_loading.liger.cross_entropy import _scatter_valid_indices_kernel, _softcap_scale_ce_kernel
+from halo.model_loading.liger.cross_entropy import (
+    _scatter_or_zero_rows,
+    _scatter_valid_indices_kernel,
+    _softcap_scale_ce_kernel,
+)
 
-# 1. _scatter_valid_indices_kernel matches torch.nonzero across multiple blocks.
+# 1. _scatter_valid_indices_kernel matches torch.nonzero and produces exact reverse row_map for _scatter_or_zero_rows.
 targets = torch.tensor([-100, 3, -100, 0, 7, 9, -100, 1, -100, 2, 4, -100, 6, 8, -100, 5, 11, -100, 13], dtype=torch.int64)
 cumsum = (targets != -100).to(torch.int32).cumsum(0)
 out_idx = torch.full_like(targets, -999)
-_scatter_valid_indices_kernel[(3,)](targets, cumsum, out_idx, targets.numel(), -100, BLOCK_SIZE=8)
+row_map = torch.full((targets.numel(),), -999, dtype=torch.int32)
+_scatter_valid_indices_kernel[(3,)](targets, cumsum, out_idx, row_map, targets.numel(), -100, HAS_ROW_MAP=True, BLOCK_SIZE=8)
 n_valid = int(cumsum[-1].item())
 expected_idx = torch.nonzero(targets != -100, as_tuple=False).squeeze(-1)
 assert n_valid == expected_idx.numel() and torch.equal(out_idx[:n_valid], expected_idx)
+
+src = torch.randn(n_valid, 20, dtype=torch.float32)
+for scale_val in (1.0, 0.25, float("nan")):
+    scale = torch.tensor(scale_val, dtype=torch.float32)
+    got = _scatter_or_zero_rows(src, row_map, scale)
+    ref = torch.zeros(targets.numel(), 20, dtype=torch.float32)
+    ref[expected_idx] = src
+    ref = ref * scale
+    if scale_val != scale_val:
+        assert torch.isnan(got).all()
+    else:
+        assert torch.allclose(got, ref, atol=1e-6, rtol=1e-6)
 
 # 2. Peeled Pass-1 + reverse Pass-2 _softcap_scale_ce_kernel on even (48), uneven (50), and sub-block (10) vocabs.
 torch.manual_seed(42)

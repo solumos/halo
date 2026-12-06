@@ -224,7 +224,7 @@ class MoELoadMetricsBase(TrainerCallback):
                     self._run_counts_buf = buf
                     self._run_counts = [buf[i] for i in range(n_layers)]
                 stacked = per_layer.detach() if is_stacked else torch.stack(tuple(c.detach() for c in per_layer))
-                self._run_counts_buf.add_(stacked.round().to(torch.int64))
+                self._run_counts_buf.add_(stacked if stacked.dtype == torch.int64 else stacked.round().to(torch.int64))
                 return
         self._run_counts_buf = None
         if len(self._run_counts) < len(per_layer):
@@ -312,6 +312,10 @@ class MoEMetricsCallback(MoELoadMetricsBase):
         self.enable_router_logits = bool(enable_router_logits)
 
         self._counters: list[torch.Tensor | None] = []
+        self._counters_buf: torch.Tensor | None = None
+        self._reduce_buf: torch.Tensor | None = None
+        self._cpu_buf: torch.Tensor | None = None
+        self._selected_slots: list[int | None] = []
         self._hook_handles: list = []
         self._agreed_shape: tuple[int, int] | None = None
         self._wiring_declined = False
@@ -361,6 +365,9 @@ class MoEMetricsCallback(MoELoadMetricsBase):
         routers = declared_routers(model)
         if routers:
             self._counters = [None] * len(routers)
+            self._counters_buf = None
+            self._reduce_buf = None
+            self._selected_slots = [None] * len(routers)
             self._record_layer_passes(model, [router.module for router in routers])
             self._hook_handles = [
                 router.module.register_forward_hook(partial(self._router_hook, position, router))
@@ -383,8 +390,13 @@ class MoEMetricsCallback(MoELoadMetricsBase):
         if self._wiring_declined:
             return
         counters = self._counters
-        uniform_spec = _uniform_layer_spec(counters)
-        stacked_counters = torch.stack(tuple(c.detach() for c in counters)) if uniform_spec is not None else None
+        buf = self._counters_buf
+        if buf is not None and buf.shape[0] == len(counters) and len(counters) >= 2:
+            uniform_spec: tuple[int, int, torch.device] | None = (buf.shape[0], buf.shape[1], buf.device)
+            stacked_counters: torch.Tensor | None = buf.detach()
+        else:
+            uniform_spec = _uniform_layer_spec(counters)
+            stacked_counters = torch.stack(tuple(c.detach() for c in counters)) if uniform_spec is not None else None
         self._count_step(state.global_step, stacked_counters if stacked_counters is not None else counters)
         # The gate reads rank-uniform trainer state, so no rank can skip the collective below.
         if state.global_step % self.log_every_n_steps != 0:
@@ -423,7 +435,16 @@ class MoEMetricsCallback(MoELoadMetricsBase):
             return
 
         if stacked_counters is not None and stacked_counters.shape == (num_layers, max_e):
-            stacked = stacked_counters.to(dtype=torch.float32)
+            if (
+                self._reduce_buf is None
+                or self._reduce_buf.shape != (num_layers, max_e)
+                or self._reduce_buf.device != stacked_counters.device
+            ):
+                self._reduce_buf = torch.empty(
+                    (num_layers, max_e), device=stacked_counters.device, dtype=torch.float32
+                )
+            self._reduce_buf.copy_(stacked_counters)
+            stacked = self._reduce_buf
         else:
             stacked = torch.zeros(num_layers, max_e, device=device, dtype=torch.float32)
             for i, c in enumerate(counters):
@@ -435,7 +456,14 @@ class MoEMetricsCallback(MoELoadMetricsBase):
 
         # Only global rank 0 logs moe/* metrics; skipping the D2H transfer on non-main ranks avoids a per-step sync.
         if is_global_main_process():
-            self._pending = compute_moe_load_metrics(stacked, exclude_last_slot=self.exclude_last_slot)
+            if stacked.is_cuda:
+                if self._cpu_buf is None or self._cpu_buf.shape != stacked.shape:
+                    self._cpu_buf = torch.empty(stacked.shape, dtype=torch.float32, pin_memory=True)
+                self._cpu_buf.copy_(stacked)
+                metrics_in = self._cpu_buf
+            else:
+                metrics_in = stacked
+            self._pending = compute_moe_load_metrics(metrics_in, exclude_last_slot=self.exclude_last_slot)
             if self._first_log:
                 logger.info(f"MoEMetricsCallback first metrics: L={num_layers}, {self._pending}")
         self._first_log = False
@@ -454,7 +482,27 @@ class MoEMetricsCallback(MoELoadMetricsBase):
             logits = output[router.logits_index] if isinstance(output, (tuple, list)) else output
             if not isinstance(logits, torch.Tensor):
                 return
-            indices = None if router.folds_discard_slot else _selected_experts(output, router.logits_index)
+            indices = None
+            if not router.folds_discard_slot:
+                slot = self._selected_slots[position] if position < len(self._selected_slots) else None
+                if (
+                    slot is not None
+                    and isinstance(output, (tuple, list))
+                    and slot < len(output)
+                    and isinstance(output[slot], torch.Tensor)
+                ):
+                    indices = output[slot]
+                else:
+                    indices = _selected_experts(output, router.logits_index)
+                    if (
+                        indices is not None
+                        and isinstance(output, (tuple, list))
+                        and position < len(self._selected_slots)
+                    ):
+                        for idx_pos, item in enumerate(output):
+                            if item is indices:
+                                self._selected_slots[position] = idx_pos
+                                break
             if indices is None and not router.folds_discard_slot:
                 warn_once(
                     logger,
@@ -470,9 +518,30 @@ class MoEMetricsCallback(MoELoadMetricsBase):
                 )
             if indices is None:
                 indices = torch.topk(logits, self.topk, dim=-1).indices
-            self._counters[position] = accumulate_bincount(
-                self._counters[position], indices, logits.shape[-1], weights=resolve_expert_load_weights(indices)
-            )
+            width = logits.shape[-1]
+            weights = resolve_expert_load_weights(indices)
+            counter = self._counters[position]
+            if counter is None and len(self._counters) >= 2:
+                want_dtype = torch.int64 if weights is None else torch.float32
+                if self._counters_buf is None:
+                    self._counters_buf = torch.zeros(
+                        (len(self._counters), width), dtype=want_dtype, device=indices.device
+                    )
+                    self._counters = [self._counters_buf[i] for i in range(len(self._counters))]
+                    counter = self._counters[position]
+            elif counter is not None and weights is not None and counter.dtype != torch.float32:
+                # Tree-packed weighted run arrived after unweighted allocation: promote buffer to fp32.
+                if self._counters_buf is not None:
+                    self._counters_buf = self._counters_buf.to(torch.float32)
+                    self._counters = [self._counters_buf[i] for i in range(len(self._counters))]
+                    counter = self._counters[position]
+                else:
+                    counter = counter.to(torch.float32)
+                    self._counters[position] = counter
+            updated = accumulate_bincount(counter, indices, width, weights=weights)
+            if updated is not counter:
+                self._counters[position] = updated
+                self._counters_buf = None
 
     def _model_output_hook(self, module, inputs, output):
         """Fallback: per-layer logits off the model output, for a modeling declaring no router."""
@@ -495,9 +564,15 @@ class MoEMetricsCallback(MoELoadMetricsBase):
             handle.remove()
         self._hook_handles = []
         self._agreed_shape = None
+        self._counters_buf = None
+        self._reduce_buf = None
+        self._selected_slots = []
 
     def _reset_counters(self) -> None:
         """Done each optimizer step, logged or not, so each metric covers one."""
+        if self._counters_buf is not None:
+            self._counters_buf.zero_()
+            return
         active = [c for c in self._counters if c is not None]
         if len(active) > 1 and all(c.device == active[0].device for c in active[1:]):
             torch._foreach_zero_(active)

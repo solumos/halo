@@ -36,7 +36,11 @@ from triton.language.extra.libdevice import tanh as _libdevice_tanh
 
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX, chunked_token_sum, cross_entropy_sum, logit_chunk_rows
 from halo.kernels.triton_launch import launch_triton_kernel, try_direct_launch
-from halo.models.attention.backend_setup import ensure_flash_mask_memo, resolve_flash_mask_check
+from halo.models.attention.backend_setup import (
+    ensure_flash_mask_memo,
+    resolve_flash_mask_check,
+    start_async_flash_mask_check,
+)
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.head_transform import HeadTransform, resolve_head_transform, resolve_head_transform_spec
 from halo.models.introspection.config_access import get_config_field
@@ -58,6 +62,8 @@ _FLCE_LARGE_VRAM_THRESHOLD_BYTES = 140 * 1024**3
 _FLCE_XL_VRAM_LOGITS_BUDGET_BYTES = 2048 * 1024 * 1024
 _FLCE_XL_VRAM_MIN_FREE_BYTES = 8 * 1024 * 1024 * 1024
 _FLCE_XL_VRAM_THRESHOLD_BYTES = 135 * 1024**3
+_FLCE_XXL_VRAM_LOGITS_BUDGET_BYTES = 4096 * 1024 * 1024
+_FLCE_XXL_VRAM_MIN_FREE_BYTES = 16 * 1024 * 1024 * 1024
 _FLCE_FROZEN_HEAD_XL_BUDGET_BYTES = 4 * 1024 * 1024 * 1024
 _FLCE_FROZEN_HEAD_XL_MIN_FREE_BYTES = 12 * 1024 * 1024 * 1024
 _FLCE_COMPACT_MIN_ROWS = 256
@@ -93,22 +99,31 @@ def _flce_logits_budget_bytes(device_index: int, *, weight_requires_grad: bool =
     except RuntimeError:
         free_mem = None
     if free_mem is not None:
-        if free_mem < _FLCE_TIGHT_VRAM_MIN_FREE_BYTES:
+        # Include 80% of PyTorch's caching-allocator free pool so Step 2+ (after Step 1 reserves VRAM) keeps wide chunks.
+        try:
+            cached_free = max(0, torch.cuda.memory_reserved(device_index) - torch.cuda.memory_allocated(device_index))
+        except RuntimeError:
+            cached_free = 0
+        avail_mem = free_mem + (cached_free * 4) // 5
+        if avail_mem < _FLCE_TIGHT_VRAM_MIN_FREE_BYTES:
             return _FLCE_TIGHT_VRAM_BUDGET_BYTES
-        if free_mem < _FLCE_LOW_VRAM_MIN_FREE_BYTES:
+        if avail_mem < _FLCE_LOW_VRAM_MIN_FREE_BYTES:
             return _FLCE_LOW_VRAM_BUDGET_BYTES
         if not weight_requires_grad:
-            if free_mem >= _FLCE_FROZEN_HEAD_XL_MIN_FREE_BYTES:
+            if avail_mem >= _FLCE_FROZEN_HEAD_XL_MIN_FREE_BYTES:
                 return _FLCE_FROZEN_HEAD_XL_BUDGET_BYTES
-            if free_mem >= _FLCE_XL_VRAM_MIN_FREE_BYTES:
+            if avail_mem >= _FLCE_XL_VRAM_MIN_FREE_BYTES:
                 return _FLCE_XL_VRAM_LOGITS_BUDGET_BYTES
-            if free_mem >= _FLCE_LARGE_VRAM_MIN_FREE_BYTES:
+            if avail_mem >= _FLCE_LARGE_VRAM_MIN_FREE_BYTES:
                 return _FLCE_LARGE_VRAM_LOGITS_BUDGET_BYTES
             return _FLCE_LOGITS_BUDGET_BYTES
         total_mem = _device_total_memory(device_index)
-        if total_mem >= _FLCE_XL_VRAM_THRESHOLD_BYTES and free_mem >= _FLCE_XL_VRAM_MIN_FREE_BYTES:
-            return _FLCE_XL_VRAM_LOGITS_BUDGET_BYTES
-        if total_mem >= _FLCE_LARGE_VRAM_THRESHOLD_BYTES and free_mem >= _FLCE_LARGE_VRAM_MIN_FREE_BYTES:
+        if total_mem >= _FLCE_XL_VRAM_THRESHOLD_BYTES:
+            if avail_mem >= _FLCE_XXL_VRAM_MIN_FREE_BYTES:
+                return _FLCE_XXL_VRAM_LOGITS_BUDGET_BYTES
+            if avail_mem >= _FLCE_XL_VRAM_MIN_FREE_BYTES:
+                return _FLCE_XL_VRAM_LOGITS_BUDGET_BYTES
+        if total_mem >= _FLCE_LARGE_VRAM_THRESHOLD_BYTES and avail_mem >= _FLCE_LARGE_VRAM_MIN_FREE_BYTES:
             return _FLCE_LARGE_VRAM_LOGITS_BUDGET_BYTES
         return _FLCE_LOGITS_BUDGET_BYTES
     total_mem = _device_total_memory(device_index)
@@ -255,6 +270,119 @@ def _scale_scatter_rows_kernel(
         mask = cols < col_end
         val = tl.load(src_row_ptr + cols, mask=mask, eviction_policy="evict_first")
         tl.store(dst_row_ptr + cols, (val.to(tl.float32) * scale).to(val.dtype), mask=mask)
+
+
+@triton.jit
+def _scatter_or_zero_rows_kernel(
+    src_ptr,
+    src_stride,
+    dst_ptr,
+    dst_stride,
+    row_map_ptr,
+    scale_ptr,
+    n_cols,
+    COLS_PER_CTA: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+    EVEN_COLS: tl.constexpr,
+):
+    """Single-pass coalesced write of full ``grad_input``: scaled active rows from ``src[row_map[row]]`` and
+    zero (``scale - scale`` for IEEE NaN/Inf propagation) on ignored rows without pre-zeroing ``dst``."""
+    row = tl.program_id(0).to(tl.int64)
+    src_row = tl.load(row_map_ptr + row).to(tl.int64)
+    scale = tl.load(scale_ptr).to(tl.float32)
+    col_start = tl.program_id(1).to(tl.int64) * COLS_PER_CTA
+    dst_row_ptr = dst_ptr + row * dst_stride
+    dst_dtype = dst_ptr.dtype.element_ty
+    if src_row < 0:
+        zero_val = tl.full((BLOCK_SIZE,), scale - scale, dtype=tl.float32).to(dst_dtype)
+        if EVEN_COLS:
+            for offset in tl.static_range(0, COLS_PER_CTA, BLOCK_SIZE):
+                cols = col_start + offset + tl.arange(0, BLOCK_SIZE)
+                tl.store(dst_row_ptr + cols, zero_val)
+            return
+        col_end = tl.minimum(col_start + COLS_PER_CTA, n_cols)
+        for start in range(col_start, col_end, BLOCK_SIZE):
+            cols = start + tl.arange(0, BLOCK_SIZE)
+            tl.store(dst_row_ptr + cols, zero_val, mask=cols < col_end)
+        return
+    src_row_ptr = src_ptr + src_row * src_stride
+    is_unit = scale == 1.0
+    if is_unit:
+        if EVEN_COLS:
+            for offset in tl.static_range(0, COLS_PER_CTA, BLOCK_SIZE):
+                cols = col_start + offset + tl.arange(0, BLOCK_SIZE)
+                tl.store(dst_row_ptr + cols, tl.load(src_row_ptr + cols, eviction_policy="evict_first"))
+            return
+        col_end = tl.minimum(col_start + COLS_PER_CTA, n_cols)
+        for start in range(col_start, col_end, BLOCK_SIZE):
+            cols = start + tl.arange(0, BLOCK_SIZE)
+            mask = cols < col_end
+            tl.store(
+                dst_row_ptr + cols, tl.load(src_row_ptr + cols, mask=mask, eviction_policy="evict_first"), mask=mask
+            )
+        return
+    if EVEN_COLS:
+        for offset in tl.static_range(0, COLS_PER_CTA, BLOCK_SIZE):
+            cols = col_start + offset + tl.arange(0, BLOCK_SIZE)
+            val = tl.load(src_row_ptr + cols, eviction_policy="evict_first")
+            tl.store(dst_row_ptr + cols, (val.to(tl.float32) * scale).to(dst_dtype))
+        return
+    col_end = tl.minimum(col_start + COLS_PER_CTA, n_cols)
+    for start in range(col_start, col_end, BLOCK_SIZE):
+        cols = start + tl.arange(0, BLOCK_SIZE)
+        mask = cols < col_end
+        val = tl.load(src_row_ptr + cols, mask=mask, eviction_policy="evict_first")
+        tl.store(dst_row_ptr + cols, (val.to(tl.float32) * scale).to(dst_dtype), mask=mask)
+
+
+def _scatter_or_zero_rows(src: torch.Tensor, row_map: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
+    n_rows = row_map.shape[0]
+    n_cols = src.shape[1]
+    full = torch.empty((n_rows, n_cols), dtype=src.dtype, device=src.device)
+    if n_rows == 0 or n_cols == 0:
+        return full
+    block_size = min(_SCALE_BLOCK_SIZE, triton.next_power_of_2(n_cols))
+    cols_per_cta = _SCALE_COLS_PER_CTA if n_cols > _SCALE_BLOCK_SIZE else block_size
+    n_col_ctas = triton.cdiv(n_cols, cols_per_cta)
+    even_cols = (n_cols % cols_per_cta) == 0
+    num_warps = _mul_num_warps(block_size)
+    src_stride = src.stride(-2)
+    dst_stride = full.stride(-2)
+    dev_idx = (src.device.index or 0) if src.device.type == "cuda" else -1
+    align_or = (src.data_ptr() | full.data_ptr() | row_map.data_ptr() | scale.data_ptr()) & 15
+    cache_key = (
+        _scatter_or_zero_rows_kernel,
+        dev_idx,
+        src.dtype,
+        row_map.dtype,
+        scale.dtype,
+        src_stride,
+        dst_stride,
+        n_cols,
+        cols_per_cta,
+        block_size,
+        even_cols,
+        num_warps,
+    )
+    runtime_args = (src, src_stride, full, dst_stride, row_map, scale, n_cols)
+    if not try_direct_launch(
+        _scatter_or_zero_rows_kernel, n_rows, n_col_ctas, 1, cache_key, dev_idx, align_or, runtime_args
+    ):
+        launch_triton_kernel(
+            _scatter_or_zero_rows_kernel,
+            (n_rows, n_col_ctas),
+            cache_key,
+            dev_idx,
+            align_or,
+            runtime_args,
+            {
+                "COLS_PER_CTA": cols_per_cta,
+                "BLOCK_SIZE": block_size,
+                "EVEN_COLS": even_cols,
+                "num_warps": num_warps,
+            },
+        )
+    return full
 
 
 def _scale_and_scatter_rows(
@@ -417,14 +545,11 @@ def _supports_mm_out(x: torch.Tensor, weight: torch.Tensor) -> bool:
 def _flce_chunk_size(
     n_rows: int, hidden: int, vocab: int, elem_size: int, budget_bytes: int = _FLCE_LOGITS_BUDGET_BYTES
 ) -> int:
-    inc_factor = triton.cdiv(vocab, hidden)
-    base = triton.next_power_of_2(triton.cdiv(n_rows, inc_factor))
     budget_rows = max(1, budget_bytes // max(1, vocab * elem_size))
     aligned_budget = (budget_rows // 128) * 128 if budget_rows >= 128 else budget_rows
-    max_chunk = max(base, aligned_budget)
-    if max_chunk >= n_rows:
+    if aligned_budget >= n_rows:
         return n_rows
-    n_chunks = triton.cdiv(n_rows, max_chunk)
+    n_chunks = triton.cdiv(n_rows, aligned_budget)
     balanced = triton.cdiv(n_rows, n_chunks)
     return min(n_rows, triton.cdiv(balanced, 128) * 128 if balanced >= 128 else balanced)
 
@@ -434,24 +559,38 @@ def _scatter_valid_indices_kernel(
     target_ptr,
     cumsum_ptr,
     out_ptr,
+    row_map_ptr,
     n_rows,
     ignore_index,
+    HAS_ROW_MAP: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
-    """Write each non-ignored row index to ``out[cumsum[row] - 1]`` without a host sync."""
+    """Write each non-ignored row index to ``out[cumsum[row] - 1]`` and optionally the reverse ``row_map``."""
     offs = tl.program_id(0).to(tl.int64) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     mask = offs < n_rows
     t = tl.load(target_ptr + offs, mask=mask, other=ignore_index)
     valid = mask & (t != ignore_index)
     pos = tl.load(cumsum_ptr + offs, mask=valid, other=1).to(tl.int64) - 1
     tl.store(out_ptr + pos, offs, mask=valid)
+    if HAS_ROW_MAP:
+        tl.store(row_map_ptr + offs, tl.where(valid, pos.to(tl.int32), -1), mask=mask)
 
 
 class _AsyncActiveRows:
     """In-flight side-stream active-row compaction started before the backbone so ``resolve()`` reads the already
     completed pinned count without draining the backbone queue."""
 
-    __slots__ = ("_out_idx", "_host_buf", "_done_event", "_dev_idx", "n_rows", "_flat", "_cumsum", "_resolved")
+    __slots__ = (
+        "_out_idx",
+        "row_map",
+        "_host_buf",
+        "_done_event",
+        "_dev_idx",
+        "n_rows",
+        "_flat",
+        "_cumsum",
+        "_resolved",
+    )
 
     def __init__(
         self,
@@ -462,8 +601,10 @@ class _AsyncActiveRows:
         n_rows: int,
         flat: torch.Tensor,
         cumsum: torch.Tensor,
+        row_map: torch.Tensor | None = None,
     ):
         self._out_idx = out_idx
+        self.row_map = row_map
         self._host_buf = host_buf
         self._done_event = done_event
         self._dev_idx = dev_idx
@@ -497,32 +638,44 @@ def _select_active_rows(target: torch.Tensor, ignore_index: int) -> tuple[torch.
     return active_idx, active_idx.size(0)
 
 
-def _start_async_active_rows(target: torch.Tensor, ignore_index: int) -> _AsyncActiveRows | None:
-    """Launch active-row index compaction on a per-device side stream with an async 4-byte pinned D2H count."""
-    n_rows = target.size(0)
+def _start_async_active_rows(
+    target: torch.Tensor,
+    ignore_index: int,
+    *,
+    attention_mask: torch.Tensor | None = None,
+) -> _AsyncActiveRows | None:
+    """Launch async flash-mask check and active-row index compaction on a per-device side stream."""
     if (
-        n_rows < _FLCE_COMPACT_MIN_ROWS
-        or target.device.type != "cuda"
+        target.device.type != "cuda"
         or torch.cuda.get_sync_debug_mode() != 0
         or torch.cuda.is_current_stream_capturing()
     ):
+        return None
+    n_rows = target.size(0)
+    want_compact = n_rows >= _FLCE_COMPACT_MIN_ROWS
+    if not want_compact and attention_mask is None:
         return None
     dev_idx = target.device.index or 0
     side = _active_row_streams.get(dev_idx)
     if side is None:
         side = torch.cuda.Stream(device=target.device)
         _active_row_streams[dev_idx] = side
+    ready_event = torch.cuda.Event()
+    ready_event.record(torch.cuda.current_stream(target.device))
+    side.wait_event(ready_event)
+    if attention_mask is not None:
+        start_async_flash_mask_check(attention_mask, side)
+    if not want_compact:
+        return None
     pool = _active_row_pinned_pool.setdefault(dev_idx, [])
     host_buf = pool.pop() if pool else torch.empty((), dtype=torch.int32, pin_memory=True)
-    ready_event = torch.cuda.Event()
     done_event = torch.cuda.Event()
-    ready_event.record(torch.cuda.current_stream(target.device))
     flat = target if target.is_contiguous() else target.contiguous()
     with torch.cuda.stream(side):
-        side.wait_event(ready_event)
         flat.record_stream(side)
         cumsum = (flat != ignore_index).to(torch.int32).cumsum(0)
         out_idx = torch.empty(n_rows, dtype=torch.int64, device=target.device)
+        row_map = torch.empty(n_rows, dtype=torch.int32, device=target.device)
         n_ctas = triton.cdiv(n_rows, _SCATTER_IDX_BLOCK_SIZE)
         cache_key = (
             _scatter_valid_indices_kernel,
@@ -530,10 +683,13 @@ def _start_async_active_rows(target: torch.Tensor, ignore_index: int) -> _AsyncA
             flat.dtype,
             (ignore_index & 15) == 0,
             ignore_index == 1,
+            True,
             _SCATTER_IDX_BLOCK_SIZE,
         )
-        align_or = ((flat.data_ptr() | cumsum.data_ptr() | out_idx.data_ptr()) & 15) | (n_rows >> 31)
-        args = (flat, cumsum, out_idx, n_rows, ignore_index)
+        align_or = ((flat.data_ptr() | cumsum.data_ptr() | out_idx.data_ptr() | row_map.data_ptr()) & 15) | (
+            n_rows >> 31
+        )
+        args = (flat, cumsum, out_idx, row_map, n_rows, ignore_index)
         if not try_direct_launch(_scatter_valid_indices_kernel, n_ctas, 1, 1, cache_key, dev_idx, align_or, args):
             launch_triton_kernel(
                 _scatter_valid_indices_kernel,
@@ -542,11 +698,11 @@ def _start_async_active_rows(target: torch.Tensor, ignore_index: int) -> _AsyncA
                 dev_idx,
                 align_or,
                 args,
-                {"BLOCK_SIZE": _SCATTER_IDX_BLOCK_SIZE, "num_warps": 4},
+                {"HAS_ROW_MAP": True, "BLOCK_SIZE": _SCATTER_IDX_BLOCK_SIZE, "num_warps": 4},
             )
         host_buf.copy_(cumsum[-1], non_blocking=True)
         done_event.record(side)
-    return _AsyncActiveRows(out_idx, host_buf, done_event, dev_idx, n_rows, flat, cumsum)
+    return _AsyncActiveRows(out_idx, host_buf, done_event, dev_idx, n_rows, flat, cumsum, row_map=row_map)
 
 
 class _SyncFreeLigerCrossEntropy(torch.autograd.Function):
@@ -766,16 +922,13 @@ def _softcap_scale_ce_kernel(
 
     if HAS_GRADIENTS:
         lse2 = lse * _LOG2E
-        n_tiles = (n_cols + BLOCK_SIZE - 1) // BLOCK_SIZE
-        # Reverse tile sweep hits the tail of Pass 1 still warm in L2; streaming stores keep unread tiles resident.
-        for tile_rev in range(0, n_tiles):
-            start = (n_tiles - 1 - tile_rev) * BLOCK_SIZE
+        # Peel the tail tile before the unmasked reverse sweep so 96%+ of Pass 2 runs unpredicated while hitting
+        # Pass-1's tail still warm in L2; streaming stores keep unread tiles resident.
+        if not EVEN_COLS:
+            start = n_full
             cols = start + tl.arange(0, BLOCK_SIZE)
-            if EVEN_COLS:
-                x = tl.load(row_ptr + cols, eviction_policy="evict_first").to(tl.float32)
-            else:
-                mask = cols < n_cols
-                x = tl.load(row_ptr + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+            mask = cols < n_cols
+            x = tl.load(row_ptr + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
             if HAS_SOFTCAP:
                 t = _libdevice_tanh(x * inv_softcap)
                 dx = tl.exp2(tl.fma(softcap * t, _LOG2E, -lse2)) * (1.0 - t * t)
@@ -783,10 +936,19 @@ def _softcap_scale_ce_kernel(
                 dx = tl.exp2(tl.fma(x * logit_scale, _LOG2E, -lse2))
             else:
                 dx = tl.exp2(tl.fma(x, _LOG2E, -lse2))
-            if EVEN_COLS:
-                tl.store(row_ptr + cols, dx.to(x_dtype), eviction_policy="evict_first")
+            tl.store(row_ptr + cols, dx.to(x_dtype), mask=mask, eviction_policy="evict_first")
+        for rev_off in range(0, n_full, BLOCK_SIZE):
+            start = n_full - BLOCK_SIZE - rev_off
+            cols = start + tl.arange(0, BLOCK_SIZE)
+            x = tl.load(row_ptr + cols, eviction_policy="evict_first").to(tl.float32)
+            if HAS_SOFTCAP:
+                t = _libdevice_tanh(x * inv_softcap)
+                dx = tl.exp2(tl.fma(softcap * t, _LOG2E, -lse2)) * (1.0 - t * t)
+            elif HAS_LOGIT_SCALE:
+                dx = tl.exp2(tl.fma(x * logit_scale, _LOG2E, -lse2))
             else:
-                tl.store(row_ptr + cols, dx.to(x_dtype), mask=mask, eviction_policy="evict_first")
+                dx = tl.exp2(tl.fma(x, _LOG2E, -lse2))
+            tl.store(row_ptr + cols, dx.to(x_dtype), eviction_policy="evict_first")
         p_y = tl.exp2(tl.fma(x_y_eff, _LOG2E, -lse2))
         if HAS_SOFTCAP:  # noqa: SIM108
             dx_y = (p_y - 1.0) * (1.0 - t_y * t_y)
@@ -867,10 +1029,14 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
         bias_needs_grad = bias is not None and bias.requires_grad
         needs_any_grad = input_requires_grad or weight_needs_grad or bias_needs_grad
 
+        row_map: torch.Tensor | None = None
         if isinstance(precomputed_active, _AsyncActiveRows) and precomputed_active.n_rows == n_rows:
             active_idx, n_valid = precomputed_active.resolve()
+            row_map = precomputed_active.row_map
             if active_idx.device != device:
                 active_idx = active_idx.to(device, non_blocking=True)
+                if row_map is not None:
+                    row_map = row_map.to(device, non_blocking=True)
         elif isinstance(precomputed_active, tuple) and precomputed_active[2] == n_rows:
             active_idx, n_valid, _ = precomputed_active
             if active_idx is not None and active_idx.device != device:
@@ -1198,7 +1364,10 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
         if grad_bias is not None and grad_bias.dtype != bias.dtype:
             grad_bias = grad_bias.to(bias.dtype)
 
-        saved_idx_or_target = (active_idx if compacted else target) if grad_input is not None else None
+        use_row_map = compacted and row_map is not None
+        saved_idx_or_target = (
+            ((row_map if use_row_map else active_idx) if compacted else target) if grad_input is not None else None
+        )
         ctx.save_for_backward(
             grad_input.detach() if grad_input is not None else None,
             grad_weight.detach() if grad_weight is not None else None,
@@ -1208,6 +1377,7 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
         )
         ctx.ignore_index = ignore_index
         ctx.compacted = compacted
+        ctx.use_row_map = use_row_map
         ctx.all_valid = all_valid
         ctx.n_rows = n_rows
         ctx.logit_scale = logit_scale
@@ -1222,7 +1392,10 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
             scale = scale * ctx.logit_scale
         if grad_input is not None:
             if ctx.compacted:
-                grad_input = _scale_and_scatter_rows(grad_input, idx_or_target, scale, ctx.n_rows)
+                if ctx.use_row_map:
+                    grad_input = _scatter_or_zero_rows(grad_input, idx_or_target, scale)
+                else:
+                    grad_input = _scale_and_scatter_rows(grad_input, idx_or_target, scale, ctx.n_rows)
             elif ctx.all_valid:
                 _scale_flat_or_2d(grad_input, scale)
             else:
@@ -1541,7 +1714,7 @@ def _wrap_upstream_lce_forward(orig_forward: Callable) -> Callable:
         flat_targets = shift_labels.reshape(-1)
         payload: _AsyncActiveRows | tuple[torch.Tensor | None, int | None, int] | None
         if flat_targets.device.type == "cuda":
-            payload = _start_async_active_rows(flat_targets, ignore_index)
+            payload = _start_async_active_rows(flat_targets, ignore_index, attention_mask=attention_mask)
         else:
             flash_mask_check = resolve_flash_mask_check(attention_mask)
             active_idx, n_valid = _select_active_rows(flat_targets, ignore_index)
@@ -1822,7 +1995,7 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
             if shift_labels.is_cuda:
                 flat_targets = shift_labels.reshape(-1)
                 if flat_targets.device.type == "cuda":
-                    async_active = _start_async_active_rows(flat_targets, ignore_index)
+                    async_active = _start_async_active_rows(flat_targets, ignore_index, attention_mask=attention_mask)
                     if async_active is not None:
                         loss_only["_precomputed_active"] = async_active
                 else:

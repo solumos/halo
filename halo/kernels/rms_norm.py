@@ -149,27 +149,26 @@ def _residual_add_rms_norm_fwd_kernel(
     off = row * hidden + cols
     x_dtype = res_out_ptr.dtype.element_ty
     y_dtype = norm_out_ptr.dtype.element_ty
+    inv_hidden = (1.0 / BLOCK_H) if EVEN_H else (1.0 / hidden)
     if EVEN_H:
         r = tl.load(res_ptr + off, eviction_policy="evict_first").to(tl.float32)
         d = tl.load(delta_ptr + off, eviction_policy="evict_first").to(tl.float32)
+        w = tl.load(w_ptr + cols).to(tl.float32)
     else:
         mask = cols < hidden
         r = tl.load(res_ptr + off, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
         d = tl.load(delta_ptr + off, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+        w = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
     res_val = (r + d).to(x_dtype)
-    # Store res_out immediately before tl.sum to free registers and overlap the write with the reduction.
+    # Store res_out with evict_first before tl.sum to overlap the write with reduction while keeping norm_out L2-hot.
     if EVEN_H:
-        tl.store(res_out_ptr + off, res_val)
+        tl.store(res_out_ptr + off, res_val, eviction_policy="evict_first")
     else:
-        tl.store(res_out_ptr + off, res_val, mask=mask)
+        tl.store(res_out_ptr + off, res_val, mask=mask, eviction_policy="evict_first")
     x = res_val.to(tl.float32)
-    rstd = tl.math.rsqrt(tl.sum(x * x, axis=0) / hidden + eps)
+    rstd = tl.math.rsqrt(tl.sum(x * x, axis=0) * inv_hidden + eps)
     if SAVE_RSTD:
         tl.store(rstd_ptr + row, rstd)
-    if EVEN_H:  # noqa: SIM108
-        w = tl.load(w_ptr + cols).to(tl.float32)
-    else:
-        w = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
     if OFFSET_ONE:
         w = w + 1.0
     if LLAMA_CAST:
@@ -217,6 +216,7 @@ def _rms_norm_bwd_1d_kernel(
     if OFFSET_ONE:
         w = w + 1.0
     dw_acc = tl.zeros([BLOCK_H], dtype=tl.float32)
+    inv_hidden = (1.0 / BLOCK_H) if EVEN_H else (1.0 / hidden)
     start_row = pid * rows_per_cta
     end_row = tl.minimum(start_row + rows_per_cta, n_rows)
     for row in range(start_row, end_row):
@@ -246,7 +246,7 @@ def _rms_norm_bwd_1d_kernel(
         if COMPUTE_DX:
             m = dy * w
             dot = tl.sum(m * x, axis=0)
-            dx = (rstd * (m - x * (rstd * rstd * dot / hidden))).to(x_raw.dtype)
+            dx = (rstd * (m - x * (rstd * rstd * dot * inv_hidden))).to(x_raw.dtype)
             if HAS_D_RES:
                 dx = (dx.to(tl.float32) + dres_raw.to(tl.float32)).to(x_raw.dtype)
             if EVEN_H:
@@ -600,11 +600,11 @@ def _reduce_dw_part(dw_part: torch.Tensor, out_dtype: torch.dtype) -> torch.Tens
         row0 = dw_part[0]
         return row0 if row0.dtype == out_dtype else row0.to(out_dtype)
     out = torch.empty((width,), device=dw_part.device, dtype=out_dtype)
-    block_w = 32
+    block_w, num_warps = (16, 2) if width >= 1024 else (32, 4)
     gx = (width + block_w - 1) // block_w
     dev_idx = (dw_part.device.index or 0) if dw_part.device.type == "cuda" else -1
     align_or = (dw_part.data_ptr() | out.data_ptr()) & 15
-    cache_key = (_reduce_dw_part_kernel, dev_idx, dw_part.dtype, out_dtype, width)
+    cache_key = (_reduce_dw_part_kernel, dev_idx, dw_part.dtype, out_dtype, width, block_w, num_warps)
     runtime_args = (dw_part, out, n_ctas, width)
     if not try_direct_launch(_reduce_dw_part_kernel, gx, 1, 1, cache_key, dev_idx, align_or, runtime_args):
         launch_triton_kernel(
@@ -614,7 +614,7 @@ def _reduce_dw_part(dw_part: torch.Tensor, out_dtype: torch.dtype) -> torch.Tens
             dev_idx,
             align_or,
             runtime_args,
-            {"BLOCK_R": 64, "BLOCK_W": block_w, "EVEN_W": (width % block_w) == 0, "num_warps": 4},
+            {"BLOCK_R": 64, "BLOCK_W": block_w, "EVEN_W": (width % block_w) == 0, "num_warps": num_warps},
         )
     return out
 
