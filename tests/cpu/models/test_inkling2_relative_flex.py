@@ -1739,7 +1739,7 @@ def test_estimate_free_vram_deduplicates_uncertainty_band_polls(monkeypatch):
     calls = 0
     alloc_bytes = 60 << 30
     res_bytes = 60 << 30
-    free_bytes = 10 << 30
+    free_bytes = (27 << 30) // 2  # 13.5 GiB: inside the 14 GiB XL uncertainty band [13 GiB, 16 GiB]
 
     def fake_mem_get_info(_device):
         nonlocal calls
