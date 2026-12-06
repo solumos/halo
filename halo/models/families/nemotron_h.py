@@ -10,6 +10,7 @@ from typing import NamedTuple
 import peft.tuners.tuners_utils as peft_tuners_utils
 import torch
 import torch.nn.functional as F
+import torch.utils.checkpoint as torch_checkpoint
 import transformers.models.nemotron_h.modeling_nemotron_h as nemotron_modeling
 import transformers.models.nemotron_h_omni.modeling_nemotron_h_omni as omni_modeling
 import transformers.models.radio.modeling_radio as radio_modeling
@@ -45,15 +46,24 @@ from halo.kernels.mamba2_ssd import (
     warm_mamba2_ssd_kernels,
 )
 from halo.kernels.relu2 import fused_relu2, is_relu2_activation, uses_fused_relu2_kernel, warm_relu2_kernels
-from halo.kernels.rms_norm import fused_rms_norm, supports_fused_rms_norm
-from halo.models.attention.backend_setup import is_memoized_all_ones_mask, mark_all_ones_mask
+from halo.kernels.rms_norm import (
+    fused_rms_norm,
+    residual_add_rms_norm,
+    supports_fused_rms_norm,
+    supports_residual_add_rms_norm,
+)
+from halo.models.attention.backend_setup import (
+    is_memoized_all_ones_mask,
+    mark_all_ones_mask,
+    mark_unpacked_position_ids,
+)
 from halo.models.attention.selection import flash_attention_deterministic
 from halo.models.attention.tensor_memo import TensorMemo
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.kernel_warmups import register_kernel_warmup
 from halo.models.row_documents import row_documents
 from halo.models.upstream.conversion_overrides import NEMOTRON_H_COMPOSITE_CLASS
-from halo.models.upstream.upstream_guard import verify_upstream_parameters
+from halo.models.upstream.upstream_guard import takes_legacy_cache_names, verify_upstream_parameters
 from halo.runtime.ranks import is_global_main_process
 
 logger = logging.getLogger(__name__)
@@ -62,7 +72,11 @@ logger = logging.getLogger(__name__)
 # is mostly the scan's own, so a row of them gains from sharing, and a skewed row pays the longest for every member.
 _MAX_PADDED_AREA = 1.25
 _FUSED_FORWARD_ATTR = "_halo_nemotron_h_fused"
+_NO_RNG_CKPT_ATTR = "_halo_nemotron_h_no_rng_ckpt"
 _IS_RELU2_ATTR = "_halo_nemotron_h_is_relu2"
+_INTER_LAYER_CHAIN_STEP1_MIN_FREE_BYTES = 24 * 1024**3
+_INTER_LAYER_CHAIN_MIN_FREE_BYTES = 16 * 1024**3
+_INTER_LAYER_CHAIN_STEP2_MARGIN_BYTES = 12 * 1024**3
 _WARM_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 _DIRECT_FLASH_IMPLS = frozenset({"flash_attention_4", "flash_attention_3", "flash_attention_2"})
 _INERT_DIRECT_FLASH_KWARGS = frozenset(
@@ -101,6 +115,8 @@ UPSTREAM_MAMBA2_MIXER_FORWARD = nemotron_modeling.NemotronHMamba2Mixer.forward
 UPSTREAM_RMS_NORM_GATED_FORWARD = nemotron_modeling.NemotronHRMSNormGated.forward
 UPSTREAM_MLP_FORWARD = nemotron_modeling.NemotronHMLP.forward
 UPSTREAM_ATTENTION_FORWARD = nemotron_modeling.NemotronHAttention.forward
+UPSTREAM_BLOCK_FORWARD = nemotron_modeling.NemotronHBlock.forward
+UPSTREAM_MODEL_FORWARD = nemotron_modeling.NemotronHModel.forward
 UPSTREAM_RADIO_LAYER_SCALE_INIT = radio_modeling.RadioLayerScale.__init__
 # None on a PEFT release without it, which apply_nemotron_h_patches refuses.
 UPSTREAM_PEFT_MAMBA_TARGET_CHECK = getattr(peft_tuners_utils, "_check_lora_target_modules_mamba", None)
@@ -1104,6 +1120,352 @@ def _patch_recurrent_attention_mask() -> None:
     nemotron_modeling.create_recurrent_attention_mask = memoized
 
 
+@functools.cache
+def _device_total_memory(device_index: int) -> int:
+    return torch.cuda.get_device_properties(device_index).total_memory
+
+
+def _is_non_chaining_hook(hook) -> bool:
+    owner = getattr(hook, "__self__", None)
+    mod = getattr(owner, "__module__", None) or getattr(hook, "__module__", "")
+    # FSDP2 hooks use tree_map_only (tuple-safe), and transformers' output_capturing hook is a no-op when
+    # output_hidden_states / output_attentions / output_router_logits are False (verified before chaining).
+    return not (mod.startswith("torch.distributed.") or mod == "transformers.utils.output_capturing")
+
+
+def _has_only_chaining_safe_hooks(module: nn.Module) -> bool:
+    for hook_map in (
+        module._forward_hooks,
+        module._forward_pre_hooks,
+        module._backward_hooks,
+        module._backward_pre_hooks,
+    ):
+        for hook in hook_map.values():
+            if _is_non_chaining_hook(hook):
+                return False
+    return True
+
+
+def _is_rng_free_block(block: nn.Module) -> bool:
+    if torch.nn.modules.module._global_forward_hooks or torch.nn.modules.module._global_forward_pre_hooks:
+        return False
+    mixer = getattr(block, "mixer", None)
+    if getattr(mixer, "attention_dropout", 0.0) != 0 or getattr(mixer, "router_jitter_noise", 0.0) != 0:
+        return False
+    for mod in block.modules():
+        if isinstance(mod, nn.modules.dropout._DropoutNd) and mod.p > 0:
+            return False
+        if getattr(mod, "stochastic_rounding", False):
+            return False
+        for hook_map in (mod._forward_hooks, mod._forward_pre_hooks):
+            for hook in hook_map.values():
+                if _is_non_chaining_hook(hook):
+                    return False
+    return True
+
+
+def _install_rng_free_ckpt(block: nn.Module) -> None:
+    """Wrap an RNG-free ``NemotronHBlock``'s default checkpoint callable with ``preserve_rng_state=False`` so
+    reentrant GC skips 104 per-step CPU/CUDA RNG state saves/restores without overriding explicit caller kwargs."""
+    if torch.compiler.is_compiling() or not getattr(block, "gradient_checkpointing", False):
+        return
+    ckpt = getattr(block, "_gradient_checkpointing_func", None)
+    if not callable(ckpt) or getattr(ckpt, _NO_RNG_CKPT_ATTR, False):
+        return
+    inner = ckpt
+    while hasattr(inner, "__wrapped__"):
+        inner = inner.__wrapped__
+    is_default_ckpt = inner is torch_checkpoint.checkpoint or (
+        isinstance(inner, functools.partial)
+        and inner.func is torch_checkpoint.checkpoint
+        and "preserve_rng_state" not in inner.keywords
+    )
+    if not is_default_ckpt or not _is_rng_free_block(block):
+        return
+
+    @functools.wraps(ckpt)
+    def _ckpt_no_rng(*args, **kwargs):
+        if (
+            "preserve_rng_state" not in kwargs
+            and not torch.nn.modules.module._global_forward_hooks
+            and not torch.nn.modules.module._global_forward_pre_hooks
+            and _has_only_chaining_safe_hooks(block)
+        ):
+            kwargs["preserve_rng_state"] = False
+        return ckpt(*args, **kwargs)
+
+    if hasattr(ckpt, "_ep_scoped"):
+        _ckpt_no_rng._ep_scoped = ckpt._ep_scoped
+    setattr(_ckpt_no_rng, _NO_RNG_CKPT_ATTR, True)
+    block._gradient_checkpointing_func = _ckpt_no_rng
+
+
+def _can_fuse_residual_norm(norm: nn.Module, residual: torch.Tensor, delta: torch.Tensor) -> bool:
+    if not isinstance(norm, nemotron_modeling.NemotronHRMSNorm):
+        return False
+    weight = getattr(norm, "weight", None)
+    if (
+        weight is None
+        or _has_module_hooks(norm)
+        or residual.dtype != delta.dtype
+        or residual.dtype != weight.dtype
+        or residual.shape != delta.shape
+    ):
+        return False
+    return supports_residual_add_rms_norm(residual, weight, casting_mode="gemma")
+
+
+def _can_chain_inter_layer_residuals(layers: nn.ModuleList, hidden_states: torch.Tensor) -> bool:
+    """True when chaining ``(residual, mixer_out)`` across interior checkpointed boundaries fits comfortably in VRAM."""
+    n_ckpt = (
+        sum(1 for layer in layers[1:] if getattr(layer, "gradient_checkpointing", False))
+        if torch.is_grad_enabled()
+        else 0
+    )
+    if n_ckpt == 0:
+        return True
+    extra_bytes = n_ckpt * hidden_states.numel() * hidden_states.element_size()
+    dev_idx = hidden_states.device.index or 0
+    try:
+        total_mem = _device_total_memory(dev_idx)
+        reserved = torch.cuda.memory_reserved(dev_idx)
+        allocated = torch.cuda.memory_allocated(dev_idx)
+    except RuntimeError:
+        return False
+    if total_mem - allocated < extra_bytes + _INTER_LAYER_CHAIN_MIN_FREE_BYTES:
+        return False
+    if extra_bytes > total_mem // 10:
+        return False
+    if reserved < total_mem // 2:
+        return (total_mem - allocated) >= extra_bytes + _INTER_LAYER_CHAIN_STEP1_MIN_FREE_BYTES
+    return (total_mem - reserved) >= extra_bytes + _INTER_LAYER_CHAIN_STEP2_MARGIN_BYTES
+
+
+def _patch_block_and_model() -> None:
+    """Fuse chained ``prev_res + prev_mixer_out`` with ``NemotronHBlock.norm`` and ``NemotronHModel.norm_f``,
+    install ``preserve_rng_state=False`` on RNG-free checkpointed blocks, and skip redundant mask creation."""
+    block_cls = nemotron_modeling.NemotronHBlock
+    if not getattr(block_cls.forward, _FUSED_FORWARD_ATTR, False):
+        orig_block_forward = block_cls.forward
+
+        @takes_legacy_cache_names
+        @functools.wraps(orig_block_forward)
+        def block_forward(
+            self,
+            hidden_states,
+            cache=None,
+            attention_mask=None,
+            position_ids=None,
+            use_cache=False,
+            prev_mixer_out=None,
+            **kwargs,
+        ):
+            return_residual_pair = kwargs.pop("_return_residual_pair", False)
+            if prev_mixer_out is not None:
+                if _can_fuse_residual_norm(self.norm, hidden_states, prev_mixer_out):
+                    residual, hidden_states = residual_add_rms_norm(
+                        hidden_states,
+                        prev_mixer_out,
+                        self.norm.weight,
+                        self.norm.variance_epsilon,
+                        casting_mode="gemma",
+                    )
+                else:
+                    residual = hidden_states + prev_mixer_out
+                    norm_dtype = self.norm.weight.dtype
+                    hidden_states = self.norm(
+                        residual if residual.dtype == norm_dtype else residual.to(dtype=norm_dtype)
+                    )
+            else:
+                residual = hidden_states
+                norm_dtype = self.norm.weight.dtype
+                hidden_states = self.norm(
+                    hidden_states if hidden_states.dtype == norm_dtype else hidden_states.to(dtype=norm_dtype)
+                )
+
+            if self.block_type == "linear_attention":
+                hidden_states = self.mixer(
+                    hidden_states,
+                    cache=cache,
+                    attention_mask=attention_mask,
+                    **kwargs,
+                )
+            elif self.block_type == "full_attention":
+                hidden_states, _ = self.mixer(
+                    hidden_states=hidden_states,
+                    cache=cache,
+                    attention_mask=attention_mask,
+                    position_ids=position_ids,
+                    use_cache=use_cache,
+                    **kwargs,
+                )
+            else:
+                hidden_states = self.mixer(hidden_states)
+
+            if return_residual_pair:
+                return residual, hidden_states
+            return residual + hidden_states
+
+        setattr(block_forward, _FUSED_FORWARD_ATTR, True)
+        patch_layer_forward(block_cls, block_forward)
+
+    model_cls = nemotron_modeling.NemotronHModel
+    if not getattr(model_cls.forward, _FUSED_FORWARD_ATTR, False):
+        orig_model_forward = model_cls.forward
+
+        @takes_legacy_cache_names
+        @functools.wraps(orig_model_forward)
+        def model_forward(
+            self,
+            input_ids=None,
+            inputs_embeds=None,
+            position_ids=None,
+            cache=None,
+            use_cache=None,
+            attention_mask=None,
+            **kwargs,
+        ):
+            effective_use_cache = getattr(self.config, "use_cache", False) if use_cache is None else use_cache
+            return_dict = kwargs.get("return_dict")
+            effective_return_dict = getattr(self.config, "return_dict", True) if return_dict is None else return_dict
+            if (
+                cache is not None
+                or effective_use_cache
+                or not effective_return_dict
+                or isinstance(attention_mask, dict)
+                or kwargs.get("output_hidden_states")
+                or kwargs.get("output_attentions")
+                or kwargs.get("output_router_logits")
+                or getattr(self.config, "output_hidden_states", False)
+                or getattr(self.config, "output_attentions", False)
+                or getattr(self.config, "output_router_logits", False)
+                or (input_ids is None) ^ (inputs_embeds is not None)
+                or torch.compiler.is_compiling()
+            ):
+                return orig_model_forward(
+                    self,
+                    input_ids=input_ids,
+                    inputs_embeds=inputs_embeds,
+                    position_ids=position_ids,
+                    cache=cache,
+                    use_cache=use_cache,
+                    attention_mask=attention_mask,
+                    **kwargs,
+                )
+
+            if inputs_embeds is None:
+                inputs_embeds = self.embeddings(input_ids)
+            hidden_states = inputs_embeds
+
+            if position_ids is None:
+                position_ids = torch.arange(hidden_states.shape[1], device=hidden_states.device).unsqueeze(0)
+                mark_unpacked_position_ids(position_ids)
+
+            attn_impl = getattr(self.config, "_attn_implementation", None)
+            if attn_impl in _DIRECT_FLASH_IMPLS and (
+                attention_mask is None or is_memoized_all_ones_mask(attention_mask)
+            ):
+                causal_mask_mapping = {"full_attention": None, "linear_attention": None}
+            else:
+                mask_kwargs = {
+                    "config": self.config,
+                    "inputs_embeds": inputs_embeds,
+                    "attention_mask": attention_mask,
+                    "cache": cache,
+                    "position_ids": position_ids,
+                }
+                causal_mask_mapping = {
+                    "full_attention": nemotron_modeling.create_causal_mask(**mask_kwargs),
+                    "linear_attention": nemotron_modeling.create_recurrent_attention_mask(**mask_kwargs),
+                }
+
+            layers = self.layers
+            n_layers = len(layers)
+            grad_enabled = torch.is_grad_enabled()
+            can_chain = (
+                n_layers > 0
+                and hidden_states.is_cuda
+                and all(
+                    isinstance(layer, nemotron_modeling.NemotronHBlock)
+                    and getattr(type(layer).forward, _FUSED_FORWARD_ATTR, False)
+                    and _has_only_chaining_safe_hooks(layer)
+                    for layer in layers
+                )
+            )
+            chain_interior = (
+                can_chain
+                and n_layers > 1
+                and _can_fuse_residual_norm(layers[1].norm, hidden_states, hidden_states)
+                and _can_chain_inter_layer_residuals(layers, hidden_states)
+            )
+            chain_final = can_chain and _can_fuse_residual_norm(self.norm_f, hidden_states, hidden_states)
+
+            prev_mixer_out: torch.Tensor | None = None
+            for layer_idx, mixer_block in enumerate(layers):
+                if grad_enabled and getattr(mixer_block, "gradient_checkpointing", False):
+                    _install_rng_free_ckpt(mixer_block)
+                is_last = layer_idx == n_layers - 1
+                return_pair = chain_final if is_last else chain_interior
+                layer_mask = causal_mask_mapping.get(mixer_block.block_type)
+                if prev_mixer_out is not None:
+                    # Pass prev_mixer_out positionally so reentrant CheckpointFunction saves and differentiates both.
+                    out = mixer_block(
+                        hidden_states,
+                        cache,
+                        layer_mask,
+                        position_ids,
+                        False,
+                        prev_mixer_out,
+                        _return_residual_pair=return_pair,
+                        **kwargs,
+                    )
+                elif return_pair:
+                    out = mixer_block(
+                        hidden_states,
+                        attention_mask=layer_mask,
+                        position_ids=position_ids,
+                        cache=cache,
+                        use_cache=False,
+                        _return_residual_pair=True,
+                        **kwargs,
+                    )
+                else:
+                    out = mixer_block(
+                        hidden_states,
+                        attention_mask=layer_mask,
+                        position_ids=position_ids,
+                        cache=cache,
+                        use_cache=False,
+                        **kwargs,
+                    )
+                if return_pair:
+                    hidden_states, prev_mixer_out = out
+                else:
+                    hidden_states, prev_mixer_out = out, None
+
+            if prev_mixer_out is not None:
+                if _can_fuse_residual_norm(self.norm_f, hidden_states, prev_mixer_out):
+                    _, hidden_states = residual_add_rms_norm(
+                        hidden_states,
+                        prev_mixer_out,
+                        self.norm_f.weight,
+                        self.norm_f.variance_epsilon,
+                        casting_mode="gemma",
+                    )
+                else:
+                    hidden_states = self.norm_f(hidden_states + prev_mixer_out)
+            else:
+                hidden_states = self.norm_f(hidden_states)
+
+            return nemotron_modeling.MoeModelOutputWithPast(
+                last_hidden_state=hidden_states,
+                cache=None,
+            )
+
+        setattr(model_forward, _FUSED_FORWARD_ATTR, True)
+        model_cls.forward = model_forward
+
+
 def _warm_nemotron_h_kernels(model: nn.Module) -> None:
     """Compile Mamba-2 SSD, causal conv1d, grouped gated RMSNorm, large gemma RMSNorm, and ``relu2`` Triton kernels
     for every CUDA layout ``model`` holds. Rank-local, no collective."""
@@ -1186,6 +1548,15 @@ def _warm_nemotron_h_kernels(model: nn.Module) -> None:
                 fused_rms_norm(x, w, eps, casting_mode="gemma")
             out = fused_rms_norm(x, w, eps, casting_mode="gemma")
             torch.autograd.grad(out, (x, w), torch.ones_like(out))
+            if x_dtype == w_dtype:
+                r = torch.zeros((32, hidden), device=dev, dtype=x_dtype, requires_grad=True)
+                d = torch.zeros((32, hidden), device=dev, dtype=x_dtype, requires_grad=True)
+                with torch.no_grad():
+                    residual_add_rms_norm(r, d, w, eps, casting_mode="gemma")
+                res_out, norm_out = residual_add_rms_norm(r, d, w, eps, casting_mode="gemma")
+                torch.autograd.grad(res_out.sum() + norm_out.sum(), (r, d, w))
+                _, norm_only = residual_add_rms_norm(r, d, w, eps, casting_mode="gemma")
+                torch.autograd.grad(norm_only.sum(), (r, d, w))
     for device, dtype in sorted(relu2_layouts, key=str):
         warm_relu2_kernels(device, dtype)
 
@@ -1254,6 +1625,16 @@ def apply_nemotron_h_patches() -> None:
         ("config", "inputs_embeds", "attention_mask", "cache", "past_key_values", "kwargs"),
         patch,
     )
+    verify_upstream_parameters(
+        nemotron_modeling.NemotronHBlock.forward,
+        ("self", "hidden_states", "cache", "attention_mask", "position_ids", "use_cache", "kwargs"),
+        patch,
+    )
+    verify_upstream_parameters(
+        nemotron_modeling.NemotronHModel.forward,
+        ("self", "input_ids", "inputs_embeds", "position_ids", "cache", "use_cache", "attention_mask", "kwargs"),
+        patch,
+    )
     verify_upstream_parameters(radio_modeling.RadioLayerScale.__init__, ("self", "config"), patch)
     peft_mamba_check = _require_peft_mamba_target_check()
     verify_upstream_parameters(peft_mamba_check, ("peft_config", "model", "target_name"), patch)
@@ -1264,6 +1645,7 @@ def apply_nemotron_h_patches() -> None:
     _patch_mlp_relu2()
     _patch_attention_direct_flash()
     _patch_recurrent_attention_mask()
+    _patch_block_and_model()
     _patch_radio_layer_scale()
     _patch_peft_mamba_target_check(peft_mamba_check)
     register_kernel_warmup(_warm_nemotron_h_kernels)

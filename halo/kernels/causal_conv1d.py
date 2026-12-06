@@ -15,6 +15,7 @@ from halo.kernels.triton_launch import launch_triton_kernel, try_direct_launch
 _SUPPORTED_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 _CONV_WIDTH = 4
 _BLOCK_D = 256
+_REDUCE_BLOCK_D = 128
 _BLOCK_L_FWD = 128
 _BLOCK_L_FWD_SMALL = 64
 _SMALL_FWD_MAX_SEQLEN = 2048
@@ -429,6 +430,69 @@ def is_causal_conv1d_supported(
     )
 
 
+@triton.jit(do_not_specialize=["n_parts", "dim", "row_stride"])
+def _causal_conv1d_reduce_dw_db_kernel(
+    part_ptr,
+    dw_ptr,
+    db_ptr,
+    n_parts,
+    dim,
+    row_stride,
+    BLOCK_D: tl.constexpr,
+    EVEN_D: tl.constexpr,
+    NEEDS_DW: tl.constexpr,
+    NEEDS_DB: tl.constexpr,
+):
+    """Fused partial-buffer reduction + transpose + cast producing contiguous ``dw [D, 4]`` and ``db [D]`` in one pass."""
+    pid_d = tl.program_id(0).to(tl.int64)
+    offs_d = pid_d * BLOCK_D + tl.arange(0, BLOCK_D)
+    mask_d = offs_d < dim
+    if NEEDS_DW:
+        a0 = tl.zeros([BLOCK_D], dtype=tl.float32)
+        a1 = tl.zeros([BLOCK_D], dtype=tl.float32)
+        a2 = tl.zeros([BLOCK_D], dtype=tl.float32)
+        a3 = tl.zeros([BLOCK_D], dtype=tl.float32)
+    if NEEDS_DB:
+        ab = tl.zeros([BLOCK_D], dtype=tl.float32)
+    for p in range(0, n_parts):
+        col_off = p * dim + offs_d
+        if NEEDS_DW:
+            if EVEN_D:
+                a0 += tl.load(part_ptr + col_off)
+                a1 += tl.load(part_ptr + row_stride + col_off)
+                a2 += tl.load(part_ptr + 2 * row_stride + col_off)
+                a3 += tl.load(part_ptr + 3 * row_stride + col_off)
+            else:
+                a0 += tl.load(part_ptr + col_off, mask=mask_d, other=0.0)
+                a1 += tl.load(part_ptr + row_stride + col_off, mask=mask_d, other=0.0)
+                a2 += tl.load(part_ptr + 2 * row_stride + col_off, mask=mask_d, other=0.0)
+                a3 += tl.load(part_ptr + 3 * row_stride + col_off, mask=mask_d, other=0.0)
+        if NEEDS_DB:
+            if EVEN_D:
+                ab += tl.load(part_ptr + 4 * row_stride + col_off)
+            else:
+                ab += tl.load(part_ptr + 4 * row_stride + col_off, mask=mask_d, other=0.0)
+    if NEEDS_DW:
+        dw_dtype = dw_ptr.dtype.element_ty
+        base_dw = offs_d * 4
+        if EVEN_D:
+            tl.store(dw_ptr + base_dw + 0, a0.to(dw_dtype))
+            tl.store(dw_ptr + base_dw + 1, a1.to(dw_dtype))
+            tl.store(dw_ptr + base_dw + 2, a2.to(dw_dtype))
+            tl.store(dw_ptr + base_dw + 3, a3.to(dw_dtype))
+        else:
+            tl.store(dw_ptr + base_dw + 0, a0.to(dw_dtype), mask=mask_d)
+            tl.store(dw_ptr + base_dw + 1, a1.to(dw_dtype), mask=mask_d)
+            tl.store(dw_ptr + base_dw + 2, a2.to(dw_dtype), mask=mask_d)
+            tl.store(dw_ptr + base_dw + 3, a3.to(dw_dtype), mask=mask_d)
+    if NEEDS_DB:
+        db_dtype = db_ptr.dtype.element_ty
+        if EVEN_D:
+            tl.store(db_ptr + offs_d, ab.to(db_dtype))
+        else:
+            tl.store(db_ptr + offs_d, ab.to(db_dtype), mask=mask_d)
+
+
 def causal_conv1d_fwd(
     x: torch.Tensor,
     weight: torch.Tensor,
@@ -606,19 +670,43 @@ def causal_conv1d_bwd(
             },
         )
 
-    dw = None
-    db = None
-    if needs_dw and compute_db:
-        reduced = part_buf[:, 0, :] if n_parts == 1 else part_buf.sum(dim=1)
-        dw = reduced[:_CONV_WIDTH].T.to(dtype=weight.dtype, memory_format=torch.contiguous_format)
-        db = reduced[_CONV_WIDTH].to(bias.dtype)
-    elif needs_dw:
-        reduced = part_buf[:, 0, :] if n_parts == 1 else part_buf.sum(dim=1)
-        dw = reduced.T.to(dtype=weight.dtype, memory_format=torch.contiguous_format)
-    elif compute_db:
-        db_part = part_buf[_CONV_WIDTH]
-        reduced_b = db_part[0] if n_parts == 1 else db_part.sum(dim=0)
-        db = reduced_b.to(bias.dtype)
+    dw = torch.empty((dim, _CONV_WIDTH), device=x_s.device, dtype=w_c.dtype) if needs_dw else None
+    db = torch.empty((dim,), device=x_s.device, dtype=b_c.dtype) if compute_db else None
+    if needs_dw or compute_db:
+        dw_arg = dw if dw is not None else part_buf
+        db_arg = db if db is not None else part_buf
+        even_rd = (dim % _REDUCE_BLOCK_D) == 0
+        gx_rd = triton.cdiv(dim, _REDUCE_BLOCK_D)
+        row_stride = n_parts * dim
+        rd_align = ((part_buf.data_ptr() | dw_arg.data_ptr() | db_arg.data_ptr()) & 15) | (
+            (n_parts | dim | row_stride) >> 31
+        )
+        rd_key = (
+            _causal_conv1d_reduce_dw_db_kernel,
+            dev_idx,
+            dw_arg.dtype,
+            db_arg.dtype,
+            even_rd,
+            needs_dw,
+            compute_db,
+        )
+        rd_args = (part_buf, dw_arg, db_arg, n_parts, dim, row_stride)
+        if not try_direct_launch(_causal_conv1d_reduce_dw_db_kernel, gx_rd, 1, 1, rd_key, dev_idx, rd_align, rd_args):
+            launch_triton_kernel(
+                _causal_conv1d_reduce_dw_db_kernel,
+                (gx_rd,),
+                rd_key,
+                dev_idx,
+                rd_align,
+                rd_args,
+                {
+                    "BLOCK_D": _REDUCE_BLOCK_D,
+                    "EVEN_D": even_rd,
+                    "NEEDS_DW": needs_dw,
+                    "NEEDS_DB": compute_db,
+                    "num_warps": 4,
+                },
+            )
     return dx, dw, db
 
 
