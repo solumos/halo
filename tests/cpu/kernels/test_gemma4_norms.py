@@ -11,7 +11,9 @@ from transformers.models.gemma4 import modeling_gemma4
 from halo.kernels.gemma4_norms import (
     fused_geglu,
     fused_geglu_packed,
+    fused_kv_shared_rmsnorm_bhsd,
     fused_residual_add_scale,
+    fused_router_renorm_scale,
     supports_triple_rmsnorm,
     triple_rmsnorm,
 )
@@ -110,6 +112,37 @@ def test_triple_rmsnorm_router_scale_and_residual_add_scale_and_stacked_linear()
     y_pack.backward(dy_g)
     assert torch.equal(y_pack, y_sep_ref)
     assert torch.equal(gu_in.grad, torch.cat((g_ref.grad, u_ref.grad), dim=-1))
+
+    # Fused post-topk router renorm + per-expert scale CPU fallback parity
+    rw = torch.softmax(torch.randn(16, 8, dtype=torch.float32), dim=-1).requires_grad_(True)
+    ri = torch.randint(0, 32, (16, 8), dtype=torch.long)
+    rscale = torch.randn(32, dtype=torch.bfloat16, requires_grad=True)
+    drw = torch.randn(16, 8, dtype=torch.float32)
+    ry = fused_router_renorm_scale(rw, ri, rscale)
+    ry.backward(drw)
+    rw_r = rw.detach().clone().requires_grad_(True)
+    rscale_r = rscale.detach().clone().requires_grad_(True)
+    ry_r = (rw_r / rw_r.sum(dim=-1, keepdim=True)) * rscale_r[ri]
+    ry_r.backward(drw)
+    assert torch.equal(ry, ry_r)
+    assert torch.equal(rw.grad, rw_r.grad)
+    assert torch.equal(rscale.grad, rscale_r.grad)
+
+    # Shared k_norm + v_norm->BHSD CPU fallback parity
+    k_in = torch.randn(2, 7, 2, 32, dtype=torch.bfloat16, requires_grad=True)
+    wk_in = torch.randn(32, dtype=torch.bfloat16, requires_grad=True)
+    kn_o, vn_o = fused_kv_shared_rmsnorm_bhsd(k_in, wk_in, 1e-6)
+    dkn_o, dvn_o = torch.randn_like(kn_o), torch.randn_like(vn_o)
+    torch.autograd.backward((kn_o, vn_o), (dkn_o, dvn_o))
+    k_r = k_in.detach().clone().requires_grad_(True)
+    wk_r = wk_in.detach().clone().requires_grad_(True)
+    kn_r = torch.nn.functional.rms_norm(k_r, (32,), wk_r, 1e-6)
+    vn_r = torch.nn.functional.rms_norm(k_r, (32,), None, 1e-6).transpose(1, 2).contiguous()
+    torch.autograd.backward((kn_r, vn_r), (dkn_o, dvn_o))
+    assert torch.equal(kn_o, kn_r)
+    assert torch.equal(vn_o, vn_r)
+    assert torch.equal(k_in.grad, k_r.grad)
+    assert torch.equal(wk_in.grad, wk_r.grad)
 
 
 def test_supports_triple_rmsnorm_rejects_cpu_and_kill_switch(monkeypatch):

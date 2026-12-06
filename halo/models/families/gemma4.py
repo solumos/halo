@@ -22,7 +22,9 @@ from halo.kernels.fused_rotary import (
 from halo.kernels.gemma4_norms import (
     fused_geglu,
     fused_geglu_packed,
+    fused_kv_shared_rmsnorm_bhsd,
     fused_residual_add_scale,
+    fused_router_renorm_scale,
     supports_triple_rmsnorm,
     triple_rmsnorm,
     warm_gemma4_norm_kernels,
@@ -77,6 +79,16 @@ class _FusedStackedLinear(torch.autograd.Function):
         return (dx, *d_weights)
 
 
+def _has_module_hooks(module: nn.Module) -> bool:
+    return bool(
+        module._forward_hooks
+        or module._forward_pre_hooks
+        or module._backward_hooks
+        or module._full_backward_hooks
+        or module._backward_pre_hooks
+    )
+
+
 def _apply_rotary_bshd_to_bhsd(states: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
     if supports_fused_rotary(states, cos, sin):
         return fused_rotary_bshd_to_bhsd(states, cos, sin)
@@ -114,9 +126,27 @@ def _gemma4_attention_forward(
         key_states, value_states = shared_kv_states[self.layer_type]
     else:
         key_states = self.k_proj(hidden_states).view(hidden_shape)
-        value_states = self.v_proj(hidden_states).view(hidden_shape) if self.v_proj is not None else key_states
+        if (
+            self.v_proj is None
+            and key_states.is_cuda
+            and uses_gemma4_fused_layer()
+            and not _has_module_hooks(self.k_norm)
+            and not _has_module_hooks(self.v_norm)
+            and "forward" not in vars(self.k_norm)
+            and "forward" not in vars(self.v_norm)
+            and getattr(self.k_norm, "with_scale", True)
+            and not getattr(self.v_norm, "with_scale", False)
+            and getattr(self.k_norm, "eps", getattr(self.k_norm, "variance_epsilon", None))
+            == getattr(self.v_norm, "eps", getattr(self.v_norm, "variance_epsilon", None))
+            and getattr(self.k_norm, "eps", getattr(self.k_norm, "variance_epsilon", None)) is not None
+        ):
+            kv_eps = getattr(self.k_norm, "eps", getattr(self.k_norm, "variance_epsilon", None))
+            key_normed, value_states = fused_kv_shared_rmsnorm_bhsd(key_states, self.k_norm.weight, kv_eps)
+        else:
+            value_states = self.v_proj(hidden_states).view(hidden_shape) if self.v_proj is not None else key_states
+            key_normed = self.k_norm(key_states)
+            value_states = self.v_norm(value_states).transpose(1, 2)
 
-        key_normed = self.k_norm(key_states)
         is_flex_sliding = attention_interface is flex_sliding_attention and cache is None and not self.store_full_length_kv
         if is_flex_sliding and uses_gh_tiled_wide(
             self,
@@ -151,7 +181,6 @@ def _gemma4_attention_forward(
             query_states, key_states = fused_rotary_qk_bshd_to_bhsd(
                 query_states, key_normed, cos, sin, contiguous_bshd=emit_bshd
             )
-        value_states = self.v_norm(value_states).transpose(1, 2)
 
         if cache is not None:
             key_states, value_states = cache.update(key_states, value_states, self.layer_idx, kwargs=kwargs)
@@ -173,16 +202,6 @@ def _gemma4_attention_forward(
     attn_output = attn_output.reshape(*input_shape, -1).contiguous()
     attn_output = self.o_proj(attn_output)
     return attn_output, attn_weights
-
-
-def _has_module_hooks(module: nn.Module) -> bool:
-    return bool(
-        module._forward_hooks
-        or module._forward_pre_hooks
-        or module._backward_hooks
-        or module._full_backward_hooks
-        or module._backward_pre_hooks
-    )
 
 
 def _run_gemma4_mlp(mlp: nn.Module, x: torch.Tensor) -> torch.Tensor:
@@ -219,12 +238,15 @@ def _run_gemma4_mlp(mlp: nn.Module, x: torch.Tensor) -> torch.Tensor:
 
 
 def _router_project_and_select(router, scaled_hidden: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Exact upstream ``Gemma4TextRouter`` projection and top-k selection from pre-scaled hidden states."""
+    """Exact upstream ``Gemma4TextRouter`` projection and top-k selection with fused post-topk renorm + scaling."""
     expert_scores = router.proj(scaled_hidden)
     router_probabilities = F.softmax(expert_scores, dim=-1, dtype=torch.float32)
     top_k_weights, top_k_index = torch.topk(router_probabilities, k=router.config.top_k_experts, dim=-1)
-    top_k_weights = top_k_weights / top_k_weights.sum(dim=-1, keepdim=True)
-    top_k_weights = top_k_weights * router.per_expert_scale[top_k_index]
+    if uses_gemma4_fused_layer():
+        top_k_weights = fused_router_renorm_scale(top_k_weights, top_k_index, router.per_expert_scale)
+    else:
+        top_k_weights = top_k_weights / top_k_weights.sum(dim=-1, keepdim=True)
+        top_k_weights = top_k_weights * router.per_expert_scale[top_k_index]
     return router_probabilities, top_k_weights, top_k_index
 
 
@@ -303,7 +325,20 @@ def _gemma4_decoder_layer_forward(
         if self.enable_moe_block:
             hidden_states_1 = self.post_feedforward_layernorm_1(hidden_states)
             hidden_states_flat = residual.reshape(-1, residual.shape[-1])
-            _, top_k_weights, top_k_index = self.router(hidden_states_flat)
+            if (
+                hidden_states_flat.is_cuda
+                and uses_gemma4_fused_layer()
+                and not _has_module_hooks(self.router)
+                and "forward" not in vars(self.router)
+            ):
+                router_scaled = (
+                    F.rms_norm(hidden_states_flat, (hidden_states_flat.shape[-1],), None, self.router.eps)
+                    * self.router.scale
+                    * self.router.scalar_root_size
+                )
+                _, top_k_weights, top_k_index = _router_project_and_select(self.router, router_scaled)
+            else:
+                _, top_k_weights, top_k_index = self.router(hidden_states_flat)
             hidden_states_2 = self.pre_feedforward_layernorm_2(hidden_states_flat)
             hidden_states_2 = self.experts(hidden_states_2, top_k_index, top_k_weights)
             hidden_states_2 = hidden_states_2.reshape(residual.shape)
@@ -333,11 +368,16 @@ def _warm_gemma4_kernels(model: torch.nn.Module) -> None:
     head_dims: set[int] = set()
     hidden_sizes: set[int] = set()
     mlp_width: int | None = None
+    router_top_k: int | None = None
+    router_num_experts: int | None = None
+    kv_shared_head_dim: int | None = None
     dtype: torch.dtype | None = None
     device: torch.device | None = None
     for module in model.modules():
         if isinstance(module, attn_cls):
             head_dims.add(int(module.head_dim))
+            if module.v_proj is None and kv_shared_head_dim is None:
+                kv_shared_head_dim = int(module.head_dim)
             weight = getattr(module.q_norm, "weight", None)
             if dtype is None and weight is not None and weight.is_cuda:
                 dtype, device = weight.dtype, weight.device
@@ -347,11 +387,26 @@ def _warm_gemma4_kernels(model: torch.nn.Module) -> None:
                 gate = getattr(getattr(module, "mlp", None), "gate_proj", None)
                 if isinstance(gate, nn.Linear):
                     mlp_width = int(gate.out_features)
+            if router_top_k is None and getattr(module, "enable_moe_block", False):
+                router = getattr(module, "router", None)
+                scale = getattr(router, "per_expert_scale", None)
+                cfg = getattr(router, "config", None)
+                if scale is not None and cfg is not None:
+                    router_top_k = int(cfg.top_k_experts)
+                    router_num_experts = int(scale.shape[0])
     if device is not None and dtype is not None:
         if head_dims:
             warm_fused_rotary_kernels(tuple(head_dims), dtype=dtype, device=device)
         for hidden_size in sorted(hidden_sizes):
-            warm_gemma4_norm_kernels(hidden_size, dtype=dtype, device=device, mlp_width=mlp_width)
+            warm_gemma4_norm_kernels(
+                hidden_size,
+                dtype=dtype,
+                device=device,
+                mlp_width=mlp_width,
+                router_top_k=router_top_k,
+                router_num_experts=router_num_experts,
+                kv_shared_head_dim=kv_shared_head_dim,
+            )
 
 
 def apply_gemma4_patches() -> None:

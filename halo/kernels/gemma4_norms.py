@@ -26,6 +26,9 @@ _RES_SCALE_MAX_CTAS = 4096
 _GEGLU_BLOCK_M = 256
 _GEGLU_ROWS = 8
 _GEGLU_WARPS = 4
+_ROUTER_ROWS = 64
+_ROUTER_MAX_K = 64
+_KV_SHARED_MAX_D = 1024
 _GELU_SQRT_2_OVER_PI = tl.constexpr(0.7978845608028654)
 _GELU_TANH_COEFF = tl.constexpr(0.044715)
 _SUPPORTED_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
@@ -792,14 +795,333 @@ def fused_geglu_packed(gate_up: torch.Tensor) -> torch.Tensor:
     return torch.nn.functional.gelu(gate, approximate="tanh") * up
 
 
+@triton.jit(do_not_specialize=["n_rows"])
+def _router_renorm_scale_fwd_kernel(
+    w_ptr,
+    idx_ptr,
+    scale_ptr,
+    out_ptr,
+    n_rows,
+    ROWS: tl.constexpr,
+    K: tl.constexpr,
+):
+    """Bit-exact ``(w / w.sum(-1, keepdim=True)) * scale[idx]`` in fp32 using ``div_rn``."""
+    r0 = tl.program_id(0).to(tl.int64) * ROWS
+    rows = r0 + tl.arange(0, ROWS)
+    ks = tl.arange(0, K)
+    rmask = rows < n_rows
+    offs = rows[:, None] * K + ks[None, :]
+    w = tl.load(w_ptr + offs, mask=rmask[:, None], other=0.0).to(tl.float32)
+    idx = tl.load(idx_ptr + offs, mask=rmask[:, None], other=0).to(tl.int64)
+    sc = tl.load(scale_ptr + idx, mask=rmask[:, None], other=0.0).to(tl.float32)
+    sum_w = tl.sum(w, axis=1)[:, None]
+    out = tl.math.div_rn(w, sum_w) * sc
+    tl.store(out_ptr + offs, out, mask=rmask[:, None])
+
+
+@triton.jit(do_not_specialize=["n_rows", "rows_per_cta"])
+def _router_renorm_scale_bwd_kernel(
+    w_ptr,
+    idx_ptr,
+    scale_ptr,
+    dout_ptr,
+    dw_ptr,
+    dscale_fp32_ptr,
+    n_rows,
+    rows_per_cta,
+    NEEDS_DW: tl.constexpr,
+    NEEDS_DSCALE: tl.constexpr,
+    ROWS: tl.constexpr,
+    K: tl.constexpr,
+):
+    """Fused backward for post-topk router renorm + per-expert scale with fp32 atomic accumulation for ``dscale``."""
+    pid = tl.program_id(0).to(tl.int64)
+    start = pid * rows_per_cta
+    end = tl.minimum(start + rows_per_cta, n_rows)
+    ks = tl.arange(0, K)
+    r = start
+    while r < end:
+        rows = r + tl.arange(0, ROWS)
+        rmask = rows < end
+        offs = rows[:, None] * K + ks[None, :]
+        w = tl.load(w_ptr + offs, mask=rmask[:, None], other=0.0).to(tl.float32)
+        idx = tl.load(idx_ptr + offs, mask=rmask[:, None], other=0).to(tl.int64)
+        dy = tl.load(dout_ptr + offs, mask=rmask[:, None], other=0.0).to(tl.float32)
+        sum_w = tl.sum(w, axis=1)[:, None]
+        safe_sum = tl.where(rmask[:, None], sum_w, 1.0)
+        normed = tl.math.div_rn(w, safe_sum)
+        if NEEDS_DW:
+            sc = tl.load(scale_ptr + idx, mask=rmask[:, None], other=0.0).to(tl.float32)
+            d_normed = dy * sc
+            dot = tl.sum(d_normed * normed, axis=1)[:, None]
+            dw = tl.math.div_rn(d_normed - dot, safe_sum)
+            tl.store(dw_ptr + offs, dw, mask=rmask[:, None])
+        if NEEDS_DSCALE:
+            tl.atomic_add(dscale_fp32_ptr + idx, dy * normed, mask=rmask[:, None])
+        r += ROWS
+
+
+class _FusedRouterRenormScale(torch.autograd.Function):
+    @staticmethod
+    def forward(
+        ctx, top_k_weights: torch.Tensor, top_k_index: torch.Tensor, per_expert_scale: torch.Tensor
+    ) -> torch.Tensor:
+        w_c = top_k_weights.contiguous()
+        idx_c = top_k_index.contiguous()
+        scale_c = per_expert_scale.contiguous()
+        n_rows, k = w_c.shape
+        out = torch.empty_like(w_c)
+        if n_rows > 0:
+            launch_triton_kernel(
+                _router_renorm_scale_fwd_kernel,
+                (triton.cdiv(n_rows, _ROUTER_ROWS),),
+                (w_c, idx_c, scale_c, out, n_rows),
+                constexprs=(("ROWS", _ROUTER_ROWS), ("K", k)),
+                num_warps=4,
+            )
+        if ctx.needs_input_grad[0] or ctx.needs_input_grad[2]:
+            ctx.save_for_backward(w_c, idx_c, scale_c)
+        return out
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, dout: torch.Tensor):
+        needs_dw = ctx.needs_input_grad[0]
+        needs_dscale = ctx.needs_input_grad[2]
+        if not (needs_dw or needs_dscale):
+            return None, None, None
+        w_c, idx_c, scale_c = ctx.saved_tensors
+        n_rows, k = w_c.shape
+        if n_rows == 0:
+            return (
+                torch.zeros_like(w_c) if needs_dw else None,
+                None,
+                torch.zeros_like(scale_c) if needs_dscale else None,
+            )
+        dout_c = dout.to(torch.float32).contiguous()
+        dw = torch.empty_like(w_c) if needs_dw else w_c
+        dscale_fp32 = torch.zeros(scale_c.shape, dtype=torch.float32, device=scale_c.device) if needs_dscale else w_c
+        dev_idx = w_c.device.index if w_c.device.index is not None else torch.cuda.current_device()
+        n_ctas = min(device_sm_count(dev_idx), triton.cdiv(n_rows, _ROUTER_ROWS))
+        rows_per_cta = triton.cdiv(n_rows, n_ctas)
+        launch_triton_kernel(
+            _router_renorm_scale_bwd_kernel,
+            (n_ctas,),
+            (w_c, idx_c, scale_c, dout_c, dw, dscale_fp32, n_rows, rows_per_cta),
+            constexprs=(
+                ("NEEDS_DW", needs_dw),
+                ("NEEDS_DSCALE", needs_dscale),
+                ("ROWS", _ROUTER_ROWS),
+                ("K", k),
+            ),
+            num_warps=4,
+        )
+        return (
+            dw if needs_dw else None,
+            None,
+            dscale_fp32.to(scale_c.dtype) if needs_dscale else None,
+        )
+
+
+def fused_router_renorm_scale(
+    top_k_weights: torch.Tensor, top_k_index: torch.Tensor, per_expert_scale: torch.Tensor
+) -> torch.Tensor:
+    """Fused post-topk ``(w / w.sum(-1, keepdim=True)) * per_expert_scale[top_k_index]`` without altering routing."""
+    if (
+        top_k_weights.is_cuda
+        and top_k_index.is_cuda
+        and per_expert_scale.is_cuda
+        and top_k_weights.device == top_k_index.device == per_expert_scale.device
+        and top_k_weights.ndim == 2
+        and top_k_index.shape == top_k_weights.shape
+        and per_expert_scale.ndim == 1
+        and top_k_weights.dtype == torch.float32
+        and per_expert_scale.dtype in _SUPPORTED_DTYPES
+        and 1 <= top_k_weights.shape[1] <= _ROUTER_MAX_K
+        and (top_k_weights.shape[1] & (top_k_weights.shape[1] - 1)) == 0
+    ):
+        return _FusedRouterRenormScale.apply(top_k_weights, top_k_index, per_expert_scale)
+    normed = top_k_weights / top_k_weights.sum(dim=-1, keepdim=True)
+    return normed * per_expert_scale[top_k_index]
+
+
+@triton.jit(do_not_specialize=["n_rows", "seq_len", "kv_heads"])
+def _v_norm_to_bhsd_fwd_kernel(
+    k_ptr,
+    rstd_ptr,
+    v_out_ptr,
+    n_rows,
+    seq_len,
+    kv_heads,
+    D: tl.constexpr,
+):
+    """Weightless ``v_norm(k)`` reusing ATen's exact ``rstd`` and writing contiguous ``[B, H_kv, S, D]``."""
+    row = tl.program_id(0).to(tl.int64)
+    if row >= n_rows:
+        return
+    h = row % kv_heads
+    bs = row // kv_heads
+    s = bs % seq_len
+    b = bs // seq_len
+    ds = tl.arange(0, D)
+    k = tl.load(k_ptr + row * D + ds, eviction_policy="evict_first").to(tl.float32)
+    rstd = tl.load(rstd_ptr + row).to(tl.float32)
+    v_off = ((b * kv_heads + h) * seq_len + s) * D
+    tl.store(v_out_ptr + v_off + ds, (k * rstd).to(v_out_ptr.dtype.element_ty), eviction_policy="evict_first")
+
+
+@triton.jit(do_not_specialize=["n_rows", "seq_len", "kv_heads", "rows_per_cta"])
+def _kv_shared_rmsnorm_bwd_kernel(
+    k_ptr,
+    rstd_ptr,
+    wk_ptr,
+    dk_in_ptr,
+    dv_bhsd_ptr,
+    dk_out_ptr,
+    dwk_part_ptr,
+    n_rows,
+    seq_len,
+    kv_heads,
+    rows_per_cta,
+    HAS_DK_IN: tl.constexpr,
+    HAS_DV_IN: tl.constexpr,
+    NEEDS_DK: tl.constexpr,
+    NEEDS_DWK: tl.constexpr,
+    D: tl.constexpr,
+):
+    """Fused backward for shared ``k_norm`` (weighted BSHD) + ``v_norm`` (weightless BHSD) on ``k_eq_v`` layers."""
+    pid = tl.program_id(0).to(tl.int64)
+    ds = tl.arange(0, D)
+    inv_d = 1.0 / D
+    wk = tl.load(wk_ptr + ds).to(tl.float32) if (HAS_DK_IN and NEEDS_DK) else 0.0
+    dwk = tl.zeros((D,), dtype=tl.float32)
+    r0 = pid * rows_per_cta
+    r1 = tl.minimum(r0 + rows_per_cta, n_rows)
+    for row in range(r0, r1):
+        k = tl.load(k_ptr + row * D + ds, eviction_policy="evict_first").to(tl.float32)
+        rstd = tl.load(rstd_ptr + row).to(tl.float32)
+        x_hat = k * rstd
+        g_sum = tl.zeros((D,), dtype=tl.float32)
+        if HAS_DK_IN:
+            dk_in = tl.load(dk_in_ptr + row * D + ds, eviction_policy="evict_first").to(tl.float32)
+            if NEEDS_DK:
+                g_sum += dk_in * wk
+            if NEEDS_DWK:
+                dwk += dk_in * x_hat
+        if HAS_DV_IN and NEEDS_DK:
+            h = row % kv_heads
+            bs = row // kv_heads
+            s = bs % seq_len
+            b = bs // seq_len
+            v_off = ((b * kv_heads + h) * seq_len + s) * D
+            dv_in = tl.load(dv_bhsd_ptr + v_off + ds, eviction_policy="evict_first").to(tl.float32)
+            g_sum += dv_in
+        if NEEDS_DK:
+            dot = tl.sum(g_sum * x_hat, axis=0) * inv_d
+            dk = (g_sum - x_hat * dot) * rstd
+            tl.store(dk_out_ptr + row * D + ds, dk.to(dk_out_ptr.dtype.element_ty), eviction_policy="evict_first")
+    if NEEDS_DWK:
+        tl.store(dwk_part_ptr + pid * D + ds, dwk)
+
+
+class _FusedKVSharedRMSNormBHSD(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, k_bshd: torch.Tensor, w_k: torch.Tensor, eps: float) -> tuple[torch.Tensor, torch.Tensor]:
+        k_c = k_bshd.contiguous()
+        w_c = w_k.contiguous()
+        batch, seq_len, kv_heads, dim = k_c.shape
+        n_rows = batch * seq_len * kv_heads
+        k_2d = k_c.view(n_rows, dim)
+        k_norm_2d, rstd = torch.ops.aten._fused_rms_norm(k_2d, (dim,), w_c, eps)
+        rstd_1d = rstd.reshape(n_rows)
+        v_bhsd = torch.empty((batch, kv_heads, seq_len, dim), dtype=k_c.dtype, device=k_c.device)
+        if n_rows > 0:
+            launch_triton_kernel(
+                _v_norm_to_bhsd_fwd_kernel,
+                (n_rows,),
+                (k_2d, rstd_1d, v_bhsd, n_rows, seq_len, kv_heads),
+                constexprs=(("D", dim),),
+                num_warps=2,
+            )
+        if ctx.needs_input_grad[0] or ctx.needs_input_grad[1]:
+            ctx.save_for_backward(k_2d, rstd_1d, w_c)
+            ctx.shape_bshd = (batch, seq_len, kv_heads, dim)
+        return k_norm_2d.view(batch, seq_len, kv_heads, dim), v_bhsd
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, dk_in: torch.Tensor | None, dv_in: torch.Tensor | None):
+        needs_dk, needs_dwk = ctx.needs_input_grad[0], ctx.needs_input_grad[1]
+        k_2d, rstd_1d, w_c = ctx.saved_tensors
+        batch, seq_len, kv_heads, dim = ctx.shape_bshd
+        n_rows = batch * seq_len * kv_heads
+        has_dk_in = dk_in is not None
+        has_dv_in = dv_in is not None
+        needs_dwk_active = needs_dwk and has_dk_in
+        if n_rows == 0 or not (needs_dk or needs_dwk_active):
+            return (
+                torch.zeros(ctx.shape_bshd, dtype=k_2d.dtype, device=k_2d.device) if needs_dk else None,
+                torch.zeros_like(w_c) if needs_dwk else None,
+                None,
+            )
+        dk_in_2d = dk_in.to(k_2d.dtype).contiguous().view(n_rows, dim) if has_dk_in else k_2d
+        dv_in_c = dv_in.to(k_2d.dtype).contiguous() if has_dv_in else k_2d
+        dk_out_2d = torch.empty_like(k_2d) if needs_dk else k_2d
+        dev_idx = k_2d.device.index if k_2d.device.index is not None else torch.cuda.current_device()
+        n_ctas = min(device_sm_count(dev_idx), n_rows)
+        rows_per_cta = triton.cdiv(n_rows, n_ctas)
+        dwk_part = torch.empty((n_ctas, dim), dtype=torch.float32, device=k_2d.device) if needs_dwk_active else k_2d
+        launch_triton_kernel(
+            _kv_shared_rmsnorm_bwd_kernel,
+            (n_ctas,),
+            (k_2d, rstd_1d, w_c, dk_in_2d, dv_in_c, dk_out_2d, dwk_part, n_rows, seq_len, kv_heads, rows_per_cta),
+            constexprs=(
+                ("HAS_DK_IN", has_dk_in),
+                ("HAS_DV_IN", has_dv_in),
+                ("NEEDS_DK", needs_dk),
+                ("NEEDS_DWK", needs_dwk_active),
+                ("D", dim),
+            ),
+            num_warps=2,
+        )
+        dwk_out = dwk_part.sum(dim=0).to(w_c.dtype) if needs_dwk_active else (torch.zeros_like(w_c) if needs_dwk else None)
+        return (dk_out_2d.view(batch, seq_len, kv_heads, dim) if needs_dk else None), dwk_out, None
+
+
+def fused_kv_shared_rmsnorm_bhsd(
+    k_bshd: torch.Tensor, w_k: torch.Tensor, eps: float
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Shared-ATen-``rstd`` ``(k_norm(k), v_norm(k).transpose(1, 2).contiguous())`` for ``k_eq_v`` global layers."""
+    if (
+        k_bshd.is_cuda
+        and w_k.is_cuda
+        and k_bshd.device == w_k.device
+        and k_bshd.ndim == 4
+        and k_bshd.dtype == w_k.dtype
+        and k_bshd.dtype in _SUPPORTED_DTYPES
+        and w_k.shape == (k_bshd.shape[-1],)
+        and 1 <= k_bshd.shape[-1] <= _KV_SHARED_MAX_D
+        and (k_bshd.shape[-1] & (k_bshd.shape[-1] - 1)) == 0
+    ):
+        return _FusedKVSharedRMSNormBHSD.apply(k_bshd, w_k, eps)
+    dim = k_bshd.shape[-1]
+    return (
+        torch.nn.functional.rms_norm(k_bshd, (dim,), w_k, eps),
+        torch.nn.functional.rms_norm(k_bshd, (dim,), None, eps).transpose(1, 2).contiguous(),
+    )
+
+
 def warm_gemma4_norm_kernels(
     hidden_size: int,
     *,
     dtype: torch.dtype,
     device: torch.device | None = None,
     mlp_width: int | None = None,
+    router_top_k: int | None = None,
+    router_num_experts: int | None = None,
+    kv_shared_head_dim: int | None = None,
 ) -> None:
-    """Compile Gemma 4 norm, GeGLU, and residual-add-scale kernels at load so no rank compiles mid-step."""
+    """Compile Gemma 4 norm, GeGLU, router, and residual-add-scale kernels at load so no rank compiles mid-step."""
     if device is None:
         if not torch.cuda.is_available():
             return
@@ -825,3 +1147,13 @@ def warm_gemma4_norm_kernels(
         fused_geglu(g, u).sum().backward()
         gu = torch.zeros((4, 2 * mlp_width), dtype=dtype, device=device, requires_grad=True)
         fused_geglu_packed(gu).sum().backward()
+    if router_top_k is not None and router_num_experts is not None and 1 <= router_top_k <= _ROUTER_MAX_K:
+        rw = torch.ones((4, router_top_k), dtype=torch.float32, device=device, requires_grad=True)
+        ri = torch.zeros((4, router_top_k), dtype=torch.long, device=device)
+        rscale = torch.ones((router_num_experts,), dtype=dtype, device=device, requires_grad=True)
+        fused_router_renorm_scale(rw, ri, rscale).sum().backward()
+    if kv_shared_head_dim is not None and 1 <= kv_shared_head_dim <= _KV_SHARED_MAX_D:
+        k_s = torch.zeros((1, 4, 2, kv_shared_head_dim), dtype=dtype, device=device, requires_grad=True)
+        wk_s = torch.ones((kv_shared_head_dim,), dtype=dtype, device=device, requires_grad=True)
+        kn_s, vn_s = fused_kv_shared_rmsnorm_bhsd(k_s, wk_s, 1e-6)
+        (kn_s.sum() + vn_s.sum()).backward()
