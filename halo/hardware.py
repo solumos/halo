@@ -45,18 +45,18 @@ def current_device() -> torch.device:
     return torch.device("cuda", torch.cuda.current_device()) if torch.cuda.is_available() else torch.device("cpu")
 
 
+@functools.cache
+def device_sm_count(device_index: int) -> int:
+    """SM count for CUDA device ``device_index``, cached for persistent kernel grid sizing."""
+    return max(1, int(torch.cuda.get_device_properties(device_index).multi_processor_count))
+
+
 def device_total_bytes(device: str) -> int | None:
     """Total memory of a ``cuda:N`` device (``N`` as this process numbers its visible devices), None for any other
     device or without CUDA."""
     if not device.startswith("cuda") or not torch.cuda.is_available():
         return None
     return torch.cuda.get_device_properties(torch.device(device)).total_memory
-
-
-@functools.cache
-def device_sm_count(device_index: int) -> int:
-    """SM count for CUDA device ``device_index``, cached for persistent kernel grid sizing."""
-    return max(1, int(torch.cuda.get_device_properties(device_index).multi_processor_count))
 
 
 def is_blackwell_gpu() -> bool:

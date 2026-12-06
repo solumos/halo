@@ -7,6 +7,7 @@ import logging
 import os
 import shutil
 from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from halo.checkpoint.atomic import link_or_copy_file
 from halo.checkpoint.format import PP_STAGE_PART_RE, TRAINER_STATE_FILE
@@ -20,6 +21,8 @@ from halo.checkpoint.tools.offline_export import (
 from halo.checkpoint.writing import write_merged_index
 
 logger = logging.getLogger(__name__)
+
+_MAX_COPY_WORKERS = 4
 
 
 def _saved_step(input_dir: str) -> int | None:
@@ -80,8 +83,22 @@ def merge_pp_stage_parts(input_dirs: Sequence[str], output_dir: str) -> None:
 
     os.makedirs(output_dir, exist_ok=True)
     copy_checkpoint_aux_files(input_dirs[0], output_dir, carried=resume_sources)
-    for part, source in sources.items():
-        shutil.copy2(os.path.join(source, part), os.path.join(output_dir, part))
+    if len(sources) <= 1:
+        for part, source in sources.items():
+            shutil.copy2(os.path.join(source, part), os.path.join(output_dir, part))
+    else:
+        with ThreadPoolExecutor(max_workers=min(_MAX_COPY_WORKERS, len(sources))) as pool:
+            futures = [
+                pool.submit(shutil.copy2, os.path.join(source, part), os.path.join(output_dir, part))
+                for part, source in sources.items()
+            ]
+            try:
+                for fut in as_completed(futures):
+                    fut.result()
+            except BaseException:
+                for fut in futures:
+                    fut.cancel()
+                raise
     for name, source in resume_sources.items():
         link_or_copy_file(os.path.join(source, name), os.path.join(output_dir, name))
     write_merged_index(output_dir, index["weight_map"], index.get("metadata", {}))

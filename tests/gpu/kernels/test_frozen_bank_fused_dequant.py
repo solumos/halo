@@ -6,14 +6,21 @@ same kernel with their own scales, on the binaries the warm-up compiles; and it 
 the fused one on Spark's banks at EP8 and EP4."""
 
 import torch
+import torch.nn.functional as F
 
+from halo.kernels.lowp import frozen_bank
 from halo.kernels.lowp.dequant_triton import (
     _mxfp8_bank_kernel,
     _nvfp4_bank_kernel,
     dequantize_bank_triton,
     supports_fused_dequant,
 )
-from halo.kernels.lowp.frozen_bank import FrozenExpertBank, warm_fused_dequant_kernels
+from halo.kernels.lowp.frozen_bank import (
+    FrozenExpertBank,
+    clear_persistent_bank_cache,
+    frozen_bank_grouped_mm,
+    warm_fused_dequant_kernels,
+)
 from halo.kernels.lowp.quantization import FORMAT_BLOCK_SIZE, BlockScaledTensor, dequantize
 from tests.common.harness import gpu_test_main, record_check
 from tests.common.rank_log import log
@@ -118,7 +125,7 @@ def check_per_half_global_bitwise() -> None:
     """Muse Spark's banks: each half of a gate/up row reads its own global, on the whole bank and on expert slices."""
     generator = torch.Generator(device=DEV).manual_seed(4)
     experts = 5
-    for n, k, groups in SPARK_SHAPES:
+    for n, k, groups in (*SPARK_SHAPES, (8, 256, 2), (6, 256, 2)):
         data, scales, global_scale = _bank("nvfp4", experts, n, k, generator, groups=groups)
         if groups > 1:
             assert (global_scale[:, 0] != global_scale[:, 1]).all(), "premise: the halves' globals differ"
@@ -199,6 +206,149 @@ def check_speed() -> None:
     assert times["fused"] < times["eager"], "the fused dequant is slower than eager"
 
 
+def _finite_bank(quant_format: str, experts: int, n: int, k: int, generator: torch.Generator) -> FrozenExpertBank:
+    """Finite random bank with realistic scale distributions for GEMM numerical parity and speed checks."""
+    block = FORMAT_BLOCK_SIZE[quant_format]
+    if quant_format == "nvfp4":
+        data = torch.randint(0, 256, (experts, n, k // 2), dtype=torch.uint8, device=DEV, generator=generator)
+        scales = (torch.rand((experts, n, k // block), device=DEV, generator=generator) * 3.0 + 0.25).to(
+            torch.float8_e4m3fn
+        )
+        global_scale = torch.rand(experts, device=DEV, generator=generator) * 0.01 + 0.002
+        return FrozenExpertBank("nvfp4", data, scales, global_scale)
+    values = (torch.randn((experts, n, k), device=DEV, generator=generator) * 20).clamp(-448, 448)
+    data = values.to(torch.float8_e4m3fn)
+    scales = torch.randint(118, 127, (experts, n, k // block), dtype=torch.uint8, device=DEV, generator=generator)
+    return FrozenExpertBank("mxfp8", data, scales)
+
+
+def check_recompute_reuse() -> None:
+    """Under CUDA reentrant checkpointing, Pass 2 recompute keeps the dequantized bf16 weight for the immediate
+    backward, cutting CUDA dequant launches from 3 to 2 while matching eager bit-for-bit."""
+    generator = torch.Generator(device=DEV).manual_seed(17)
+    experts = 4
+    n, k = 512, 512
+    bank = _finite_bank("nvfp4", experts, n, k, generator)
+    rows_per_expert = 64
+    total_tokens = experts * rows_per_expert
+    offs = torch.arange(1, experts + 1, dtype=torch.int32, device=DEV) * rows_per_expert
+    x = (torch.randn((total_tokens, k), device=DEV, generator=generator) * 0.25).to(torch.bfloat16)
+    dy = (torch.randn((total_tokens, n), device=DEV, generator=generator) * 0.25).to(torch.bfloat16)
+
+    weight = bank.dequantize_linear().transpose(1, 2)
+    x_ref = x.clone().requires_grad_(True)
+    out_ref = F.grouped_mm(x_ref, weight, offs=offs)
+    out_ref.backward(dy)
+
+    dequant_calls = 0
+    original = frozen_bank.dequantize_bank_triton
+
+    def counted(*args, **kwargs):
+        nonlocal dequant_calls
+        dequant_calls += 1
+        return original(*args, **kwargs)
+
+    frozen_bank.dequantize_bank_triton = counted
+    try:
+        x_gc = x.clone().requires_grad_(True)
+        out_gc = torch.utils.checkpoint.checkpoint(
+            lambda t: frozen_bank_grouped_mm(t, bank, offs=offs), x_gc, use_reentrant=True
+        )
+        assert dequant_calls == 1, f"expected 1 Pass-1 dequant, got {dequant_calls}"
+        out_gc.backward(dy)
+        assert dequant_calls == 2, f"expected 2 total dequants (Pass 1 + recompute reuse), got {dequant_calls}"
+    finally:
+        frozen_bank.dequantize_bank_triton = original
+
+    torch.testing.assert_close(out_gc, out_ref, rtol=0, atol=0)
+    torch.testing.assert_close(x_gc.grad, x_ref.grad, rtol=0, atol=0)
+    log("  [recompute_reuse] CUDA reentrant GC: 2 dequants (down from 3), bit-identical fwd + bwd")
+
+
+def check_persistent_cache() -> None:
+    """Across multi-step CUDA training with spare VRAM, warmup steps run uncached (2 dequants/step via recompute
+    reuse), the next step pins the dequantized weight (1 dequant), and the following step runs with 0 dequants while
+    staying bitwise identical."""
+    clear_persistent_bank_cache()
+    generator = torch.Generator(device=DEV).manual_seed(29)
+    experts = 4
+    n, k = 512, 512
+    bank = _finite_bank("nvfp4", experts, n, k, generator)
+    rows_per_expert = 64
+    total_tokens = experts * rows_per_expert
+    offs = torch.arange(1, experts + 1, dtype=torch.int32, device=DEV) * rows_per_expert
+    x = (torch.randn((total_tokens, k), device=DEV, generator=generator) * 0.25).to(torch.bfloat16)
+    dy = (torch.randn((total_tokens, n), device=DEV, generator=generator) * 0.25).to(torch.bfloat16)
+
+    weight = bank.dequantize_linear().transpose(1, 2)
+    x_ref = x.clone().requires_grad_(True)
+    out_ref = F.grouped_mm(x_ref, weight, offs=offs)
+    out_ref.backward(dy)
+
+    dequant_calls = 0
+    original = frozen_bank.dequantize_bank_triton
+
+    def counted(*args, **kwargs):
+        nonlocal dequant_calls
+        dequant_calls += 1
+        return original(*args, **kwargs)
+
+    warmup_steps = frozen_bank._PERSISTENT_CACHE_MIN_COMPLETED_STEPS
+    frozen_bank.dequantize_bank_triton = counted
+    schedule = []
+    try:
+        for _step in range(warmup_steps + 2):
+            dequant_calls = 0
+            x_gc = x.clone().requires_grad_(True)
+            out_gc = torch.utils.checkpoint.checkpoint(
+                lambda t: frozen_bank_grouped_mm(t, bank, offs=offs), x_gc, use_reentrant=True
+            )
+            out_gc.backward(dy)
+            torch.testing.assert_close(out_gc, out_ref, rtol=0, atol=0)
+            torch.testing.assert_close(x_gc.grad, x_ref.grad, rtol=0, atol=0)
+            schedule.append(dequant_calls)
+    finally:
+        frozen_bank.dequantize_bank_triton = original
+        clear_persistent_bank_cache()
+
+    expected = [2] * warmup_steps + [1, 0]
+    assert schedule == expected, f"expected CUDA dequant schedule {expected}, got {schedule}"
+    log(f"  [persistent_cache] CUDA multi-step GC dequant schedule: {schedule} (bit-identical fwd + bwd)")
+
+
+def check_dead_expert_skip() -> None:
+    """Passing ``offs`` with empty experts (including expert 0) matches dense ``F.grouped_mm`` bit-for-bit in
+    forward and backward across both NVFP4 and MXFP8 without compiling an extra binary."""
+    clear_persistent_bank_cache()
+    generator = torch.Generator(device=DEV).manual_seed(37)
+    n, k = 512, 512
+    counts = (0, 48, 0, 32, 0, 16)
+    offs = torch.tensor(counts, dtype=torch.int32, device=DEV).cumsum(0, dtype=torch.int32)
+    total_tokens = sum(counts)
+    x = (torch.randn((total_tokens, k), device=DEV, generator=generator) * 0.25).to(torch.bfloat16)
+    dy = (torch.randn((total_tokens, n), device=DEV, generator=generator) * 0.25).to(torch.bfloat16)
+
+    for quant_format in ("nvfp4", "mxfp8"):
+        bank = _finite_bank(quant_format, len(counts), n, k, generator)
+        weight_full = bank.dequantize_linear().transpose(1, 2)
+        x_ref = x.clone().requires_grad_(True)
+        out_ref = F.grouped_mm(x_ref, weight_full, offs=offs)
+        out_ref.backward(dy)
+
+        # Warm on one expert with offs=None, then verify offs!=None adds zero binaries.
+        warm_fused_dequant_kernels([bank])
+        before = _compiled_binaries()
+        x_got = x.clone().requires_grad_(True)
+        out_got = frozen_bank_grouped_mm(x_got, bank, offs=offs)
+        out_got.backward(dy)
+        after = _compiled_binaries()
+        assert after == before, f"{quant_format}: offs!=None compiled {after - before} extra binaries"
+        torch.testing.assert_close(out_got, out_ref, rtol=0, atol=0)
+        torch.testing.assert_close(x_got.grad, x_ref.grad, rtol=0, atol=0)
+    clear_persistent_bank_cache()
+    log("  [dead_expert_skip] NVFP4 & MXFP8 with empty experts (incl. e=0): bitwise exact fwd+bwd, 0 extra binaries")
+
+
 def check_spark_speed(metrics: dict[str, float]) -> None:
     """One layer's banks at EP8 and EP4: gate/up and down, fused, as one expert GEMM's forward dequantizes them."""
     generator = torch.Generator(device=DEV).manual_seed(5)
@@ -234,6 +384,9 @@ def run(ctx) -> dict:
     record_check(checks, "per_half_global_bitwise", check_per_half_global_bitwise)
     record_check(checks, "warm_up_leaves_no_compile", check_warm_up_leaves_no_compile)
     record_check(checks, "speed", check_speed)
+    record_check(checks, "recompute_reuse", check_recompute_reuse)
+    record_check(checks, "persistent_cache", check_persistent_cache)
+    record_check(checks, "dead_expert_skip", check_dead_expert_skip)
     record_check(checks, "spark_speed", lambda: check_spark_speed(metrics))
     return {"checks": checks, "metrics": metrics}
 

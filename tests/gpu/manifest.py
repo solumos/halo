@@ -504,6 +504,9 @@ MANIFEST: dict[str, TestSpec] = {
     "kernels/test_nemotron_mamba_mixer.py": TestSpec(
         nproc=1, markers=("gpu", "core", "1gpu", "nemotron"), timeout=900
     ),
+    "kernels/test_nemotron_h_fused_kernels.py": TestSpec(
+        nproc=1, markers=("gpu", "core", "1gpu", "nemotron"), timeout=900
+    ),
     # 900s: FA4 JIT-compiles the 16:1 and head_dim-80 kernels per form, forward and backward, causal and flipped.
     "kernels/test_nemotron_attention_kernels.py": TestSpec(
         nproc=1, markers=("gpu", "core", "1gpu", "nemotron"), timeout=900
@@ -613,6 +616,7 @@ MANIFEST: dict[str, TestSpec] = {
     "kernels/test_expert_gemm.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=600),
     "kernels/test_grouped_mm_empty_groups.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu", "moe"), timeout=600),
     "kernels/test_liger_family_kernels.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=900),
+    "kernels/test_muse_spark_kernels.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu", "muse"), timeout=900),
     "kernels/test_liger_routed_experts.py": TestSpec(
         nproc=1, markers=("gpu", "core", "1gpu", "moe", "qwen3"), timeout=600
     ),

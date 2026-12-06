@@ -53,13 +53,21 @@ def _materialized_device(tensor: torch.Tensor | None) -> torch.device:
 
 
 def _apply_recomputed_rope(
-    module: nn.Module, prefix: str, inv_freq: torch.Tensor, scaling: float, *, mirror_twin: bool, create_scaling: bool
+    module: nn.Module,
+    prefix: str,
+    inv_freq: torch.Tensor,
+    scaling: float,
+    *,
+    mirror_twin: bool,
+    create_scaling: bool,
+    target_device: torch.device | str | None = None,
 ) -> None:
     """Install a recomputed rotary table in fp32. The twin goes in by plain assignment, as ``register_buffer`` rejects
     the twin a transformers-4 rotary keeps as a plain attribute. ``mirror_twin`` aliases the live table;
     ``create_scaling`` installs a scaling the module never declared (per-layer-type only)."""
     name = f"{prefix}inv_freq"
-    inv_freq = inv_freq.float().to(_materialized_device(getattr(module, name, None)))
+    device = target_device if target_device is not None else _materialized_device(getattr(module, name, None))
+    inv_freq = inv_freq.float().to(device)
     # Keep the declared persistence: a remote-code family may ship ``inv_freq`` in its checkpoints.
     persistent = name in module._buffers and name not in module._non_persistent_buffers_set
     module.register_buffer(name, inv_freq, persistent=persistent)
@@ -86,12 +94,23 @@ def _unfixable(module: nn.Module, name: str, reason: str) -> int:
     return 0
 
 
-def _fix_layer_type_inv_freq(module: nn.Module, module_name: str, layer_type: str, rope_init_fn) -> bool:
+def _fix_layer_type_inv_freq(
+    module: nn.Module,
+    module_name: str,
+    layer_type: str,
+    rope_init_fn,
+    *,
+    target_device: torch.device | str | None = None,
+    meta_nonpersistent_only: bool = False,
+) -> bool:
     """Recompute one per-layer-type rotary's table; returns whether it did. A layer type with no buffer beside it does
     not rotate (a null ``rope_parameters`` entry, as in Laguna and Gemma 4), and building a table would invent
     state."""
     buf_name = f"{layer_type}_inv_freq"
-    if getattr(module, buf_name, None) is None:
+    existing = getattr(module, buf_name, None)
+    if existing is None:
+        return False
+    if meta_nonpersistent_only and not (existing.is_meta and buf_name in module._non_persistent_buffers_set):
         return False
     # The layer-type-resolved view, as the module's own __init__ uses: the raw config raises
     # AmbiguousGlobalPerLayerAttributeError on Gemma4's sliding leg and sizes the global one off the wrong head_dim.
@@ -99,7 +118,17 @@ def _fix_layer_type_inv_freq(module: nn.Module, module_name: str, layer_type: st
     with contextlib.suppress(AttributeError, ValueError):
         config = config.per_layer_config[layer_type]
     inv_freq, scaling = rope_init_fn(config, layer_type=layer_type)
-    _apply_recomputed_rope(module, f"{layer_type}_", inv_freq, scaling, mirror_twin=False, create_scaling=True)
+    if meta_nonpersistent_only and inv_freq.shape != existing.shape:
+        return False
+    _apply_recomputed_rope(
+        module,
+        f"{layer_type}_",
+        inv_freq,
+        scaling,
+        mirror_twin=False,
+        create_scaling=True,
+        target_device=target_device,
+    )
     # Stat-free: reading inv_freq.min()/.max() would force a device sync per layer on every rank.
     logger.debug(f"Fixed {buf_name} for {module_name} (rope_type={module.rope_type.get(layer_type)})")
     return True
@@ -110,30 +139,74 @@ def _own_rope_init_fn(module: nn.Module, rope_type: str) -> Callable | None:
     return getattr(module, f"compute_{rope_type}_rope_parameters", None)
 
 
-def _resolve_rope_init_fn(module: nn.Module, layer_type: str) -> Callable:
+def _resolve_rope_init_fn(module: nn.Module, layer_type: str) -> Callable | None:
     rope_type = module.rope_type.get(layer_type, "default")
-    return _own_rope_init_fn(module, rope_type) or ROPE_INIT_FUNCTIONS[rope_type]
+    if not isinstance(rope_type, str):
+        return None
+    return _own_rope_init_fn(module, rope_type) or ROPE_INIT_FUNCTIONS.get(rope_type)
 
 
-def _fix_per_layer_type_rope(module: nn.Module, name: str) -> int | None:
+def _fix_per_layer_type_rope(
+    module: nn.Module,
+    name: str,
+    *,
+    target_device: torch.device | str | None = None,
+    warn_unfixable: bool = True,
+    meta_nonpersistent_only: bool = False,
+) -> int | None:
     """Every rotated layer type of a rotary keying inv_freq by layer type, claimed off ``rope_init_fns`` or
     ``layer_types`` plus a dict ``rope_type``."""
     if hasattr(module, "rope_init_fns"):
-        init_fns = module.rope_init_fns.items()
+        pairs = list(module.rope_init_fns.items())
     elif hasattr(module, "layer_types") and isinstance(getattr(module, "rope_type", None), dict):
-        init_fns = ((layer_type, _resolve_rope_init_fn(module, layer_type)) for layer_type in module.layer_types)
+        pairs = []
+        for layer_type in module.layer_types:
+            buf_name = f"{layer_type}_inv_freq"
+            existing = getattr(module, buf_name, None)
+            if existing is None:
+                continue
+            if meta_nonpersistent_only and not (existing.is_meta and buf_name in module._non_persistent_buffers_set):
+                continue
+            fn = _resolve_rope_init_fn(module, layer_type)
+            if fn is None:
+                if meta_nonpersistent_only:
+                    continue
+                raise KeyError(module.rope_type.get(layer_type, "default"))
+            pairs.append((layer_type, fn))
     else:
         return None
     if getattr(module, "config", None) is None:
-        return _unfixable(module, name, "the module carries no config to size its rotary tables from")
-    return sum(_fix_layer_type_inv_freq(module, name, layer_type, fn) for layer_type, fn in init_fns)
+        return (
+            _unfixable(module, name, "the module carries no config to size its rotary tables from")
+            if warn_unfixable
+            else 0
+        )
+    return sum(
+        _fix_layer_type_inv_freq(
+            module,
+            name,
+            layer_type,
+            fn,
+            target_device=target_device,
+            meta_nonpersistent_only=meta_nonpersistent_only,
+        )
+        for layer_type, fn in pairs
+    )
 
 
-def _fix_single_inv_freq_rope(module: nn.Module, name: str) -> int | None:
+def _fix_single_inv_freq_rope(
+    module: nn.Module,
+    name: str,
+    *,
+    target_device: torch.device | str | None = None,
+    warn_unfixable: bool = True,
+    meta_nonpersistent_only: bool = False,
+) -> int | None:
     """The ordinary single-``inv_freq`` rotary: every layout the fixers above do not claim."""
-    if getattr(module, "inv_freq", None) is None:
+    existing = getattr(module, "inv_freq", None)
+    if existing is None:
         # Rotaries share no base class, so the class name is the signal; it only decides the warning.
-        if "rotary" in type(module).__name__.lower():
+        if warn_unfixable and "rotary" in type(module).__name__.lower():
             warn_once(
                 logger,
                 _warned_unfixed,
@@ -146,9 +219,13 @@ def _fix_single_inv_freq_rope(module: nn.Module, name: str) -> int | None:
                 f"once per rotary class; every layer of this family is affected.",
             )
         return None
+    if meta_nonpersistent_only and not (existing.is_meta and "inv_freq" in module._non_persistent_buffers_set):
+        return None
 
     config = getattr(module, "config", None)
     rope_type = getattr(module, "rope_type", "default")
+    if not isinstance(rope_type, str):
+        return _unfixable(module, name, f"unrecognized rope_type={rope_type}") if warn_unfixable else 0
     own_init_fn = _own_rope_init_fn(module, rope_type)
 
     if config is not None and (own_init_fn is not None or rope_type == "default" or rope_type in ROPE_INIT_FUNCTIONS):
@@ -158,13 +235,18 @@ def _fix_single_inv_freq_rope(module: nn.Module, name: str) -> int | None:
             inv_freq, scaling = init_fn(config)
             how = f"recomputed via the module's own {rope_type} init in float32"
         else:
-            inv_freq, scaling = ROPE_INIT_FUNCTIONS[rope_type](config, _materialized_device(module.inv_freq))
+            dev = target_device if target_device is not None else _materialized_device(existing)
+            inv_freq, scaling = ROPE_INIT_FUNCTIONS[rope_type](config, dev)
             how = f"recomputed via ROPE_INIT_FUNCTIONS[{rope_type}] in float32"
-        _apply_recomputed_rope(module, "", inv_freq, scaling, mirror_twin=True, create_scaling=False)
+        if meta_nonpersistent_only and inv_freq.shape != existing.shape:
+            return 0
+        _apply_recomputed_rope(
+            module, "", inv_freq, scaling, mirror_twin=True, create_scaling=False, target_device=target_device
+        )
         logger.debug(f"Fixed inv_freq for {name}: {how}")
         return 1
 
-    return _unfixable(module, name, f"no config or unrecognized rope_type={rope_type}")
+    return _unfixable(module, name, f"no config or unrecognized rope_type={rope_type}") if warn_unfixable else 0
 
 
 def _get_alibi_slopes(n: int) -> list[float]:
@@ -188,34 +270,72 @@ def is_lightning_attention(module: nn.Module) -> bool:
     return hasattr(module, "slope") and hasattr(module, "layer_idx") and hasattr(module, "num_heads")
 
 
-def _fix_alibi_slope(module: nn.Module, name: str) -> int | None:
+def _fix_alibi_slope(
+    module: nn.Module,
+    name: str,
+    *,
+    target_device: torch.device | str | None = None,
+    warn_unfixable: bool = True,
+    meta_nonpersistent_only: bool = False,
+) -> int | None:
     """Bailing MoE Lightning-Attention-2 decay slopes, derived from ctor args nothing stores."""
     if not is_lightning_attention(module):
         return None
+    existing = getattr(module, "slope", None)
+    if meta_nonpersistent_only and (
+        existing is None or not existing.is_meta or "slope" not in module._non_persistent_buffers_set
+    ):
+        return None
     num_hidden_layers = getattr(getattr(module, "config", None), "num_hidden_layers", None)
     if num_hidden_layers is None:
-        return _unfixable(module, name, "no config num_hidden_layers to derive the decay slopes from")
+        return (
+            _unfixable(module, name, "no config num_hidden_layers to derive the decay slopes from")
+            if warn_unfixable
+            else 0
+        )
 
     num_heads = module.num_heads
     layer_idx = module.layer_idx
 
     slopes = torch.tensor(_get_alibi_slopes(num_heads), dtype=torch.float)
     new_slope = -slopes * (1 - (layer_idx - 1) / (num_hidden_layers - 1) + 1e-5)
-    # Resolve device off a real materialized tensor, not module.slope (still on meta in the lazy path).
-    materialized = next(
-        (t for t in itertools.chain(module.parameters(), module.buffers()) if t.device.type != "meta"),
-        None,
-    )
-    module.register_buffer("slope", new_slope.to(_materialized_device(materialized)), persistent=False)
+    if meta_nonpersistent_only and new_slope.shape != existing.shape:
+        return 0
+    if target_device is not None:
+        device = target_device
+    else:
+        # Resolve device off a real materialized tensor, not module.slope (still on meta in the lazy path).
+        materialized = next(
+            (t for t in itertools.chain(module.parameters(), module.buffers()) if t.device.type != "meta"),
+            None,
+        )
+        device = _materialized_device(materialized)
+    module.register_buffer("slope", new_slope.to(device), persistent=False)
     logger.debug(f"Fixed slope for {name}: layer_idx={layer_idx}")
     return 1
 
 
-def _fix_embed_scale(module: nn.Module, name: str) -> int | None:
+def _fix_embed_scale(
+    module: nn.Module,
+    name: str,
+    *,
+    target_device: torch.device | str | None = None,
+    warn_unfixable: bool = True,
+    meta_nonpersistent_only: bool = False,
+) -> int | None:
     """A scaled embedding's ``embed_scale``, which Gemma-lineage classes derive from ``scalar_embed_scale``."""
+    del warn_unfixable
     if not hasattr(module, "scalar_embed_scale") or "embed_scale" not in module._buffers:
         return None
-    embed_scale = torch.tensor(module.scalar_embed_scale, device=_materialized_device(module.weight))
+    existing = module._buffers["embed_scale"]
+    if meta_nonpersistent_only and (
+        existing is None or not existing.is_meta or "embed_scale" not in module._non_persistent_buffers_set
+    ):
+        return None
+    device = target_device if target_device is not None else _materialized_device(module.weight)
+    embed_scale = torch.tensor(module.scalar_embed_scale, device=device)
+    if meta_nonpersistent_only and embed_scale.shape != existing.shape:
+        return 0
     module.register_buffer("embed_scale", embed_scale, persistent=False)
     logger.debug(f"Fixed embed_scale for {name}: scalar={module.scalar_embed_scale:.4g}")
     return 1
@@ -251,3 +371,21 @@ def _walk_and_fix(model: nn.Module, fixers: Sequence[tuple[str, Sequence[_Fixer]
 def apply_buffer_repairs(model: nn.Module) -> None:
     """Recompute, in one walk, every buffer the fixer chains cover, each group reported once."""
     _walk_and_fix(model, (_ROTARY_FIXERS, _NON_PERSISTENT_FIXERS))
+
+
+def repair_meta_nonpersistent_buffers(model: nn.Module, *, device: torch.device | str = "cpu") -> int:
+    """Recompute standard non-persistent meta buffers locally on ``device`` without constructing a twin model."""
+    repaired = 0
+    for name, module in model.named_modules():
+        non_persistent = module._non_persistent_buffers_set
+        if not any(
+            buf is not None and buf.is_meta and attr in non_persistent for attr, buf in module._buffers.items()
+        ):
+            continue
+        for _, chain in (_ROTARY_FIXERS, _NON_PERSISTENT_FIXERS):
+            for fixer in chain:
+                fixed = fixer(module, name, target_device=device, warn_unfixable=False, meta_nonpersistent_only=True)
+                if fixed is not None:
+                    repaired += fixed
+                    break
+    return repaired

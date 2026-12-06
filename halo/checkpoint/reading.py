@@ -9,7 +9,7 @@ import math
 import os
 import re
 from collections.abc import Callable, Iterable, Iterator
-from contextlib import ExitStack
+from contextlib import ExitStack, suppress
 from dataclasses import dataclass
 from functools import cached_property
 from typing import Any
@@ -264,6 +264,18 @@ def find_checkpoint_config(path: str) -> dict | None:
     return read_checkpoint_config(os.path.dirname(cached)) if isinstance(cached, str) else None
 
 
+def advise_willneed(path: str) -> None:
+    """Best-effort Linux page-cache readahead hint for a safetensors shard."""
+    if not hasattr(os, "posix_fadvise"):
+        return
+    with suppress(OSError):
+        fd = os.open(path, os.O_RDONLY)
+        try:
+            os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_WILLNEED)
+        finally:
+            os.close(fd)
+
+
 def load_full_state_dict(checkpoint_dir: str, device: str = "cpu") -> dict[str, torch.Tensor] | None:
     """A gathered checkpoint as one state dict, ``None`` without one; raises on a per-rank EP save or torn index."""
     index_path = os.path.join(checkpoint_dir, SAFETENSORS_INDEX_FILE)
@@ -285,9 +297,10 @@ def load_full_state_dict(checkpoint_dir: str, device: str = "cpu") -> dict[str, 
                 f"Resume from a complete checkpoint."
             )
     if layout.shard_files:
+        st_device = str(device) if isinstance(device, torch.device) else device
         state_dict: dict[str, torch.Tensor] = {}
         for shard_file in layout.shard_files:
-            state_dict.update(_safetensors_load_file(layout.path(shard_file), device=device))
+            state_dict.update(_safetensors_load_file(layout.path(shard_file), device=st_device))
         return state_dict
     if layout.legacy_bin is not None:
         return torch.load(layout.path(layout.legacy_bin), map_location=device, weights_only=True)
@@ -375,9 +388,36 @@ def iter_checkpoint_tensors(
     checkpoint_dir: str, predicate: Callable[[str], bool] | None = None
 ) -> Iterator[tuple[str, torch.Tensor]]:
     """Yield ``(key, tensor)`` for the keys ``predicate`` accepts, judged before the tensor is read."""
-    for _shard, reader, key in iter_checkpoint_shard_entries(checkpoint_dir):
-        if predicate is None or predicate(key):
-            yield key, reader.get_tensor(key)
+    if predicate is not None:
+        reject_partial_checkpoint(checkpoint_dir)
+        layout = resolve_checkpoint_weights(checkpoint_dir)
+        weight_map = layout.index.get("weight_map") if isinstance(layout.index, dict) else None
+        if isinstance(weight_map, dict) and layout.shard_files:
+            keys_by_shard: dict[str, list[str]] = {name: [] for name in layout.shard_files}
+            for key, shard_name in weight_map.items():
+                bucket = keys_by_shard.get(shard_name)
+                if bucket is not None:
+                    bucket.append(key)
+            for shard_name in layout.shard_files:
+                matched = [key for key in keys_by_shard[shard_name] if predicate(key)]
+                if not matched:
+                    continue
+                with safe_open(layout.path(shard_name), framework="pt") as reader:
+                    for key in matched:
+                        yield key, reader.get_tensor(key)
+            return
+        for _shard, reader, key in iter_checkpoint_shard_entries(checkpoint_dir):
+            if predicate(key):
+                yield key, reader.get_tensor(key)
+        return
+
+    shards = checkpoint_shard_files(checkpoint_dir)
+    for idx, shard in enumerate(shards):
+        if idx + 1 < len(shards):
+            advise_willneed(shards[idx + 1])
+        with safe_open(shard, framework="pt") as reader:
+            for key in reader.keys():  # noqa: SIM118 - safe_open has .keys() but is not a mapping
+                yield key, reader.get_tensor(key)
 
 
 def header_numel(header) -> int:

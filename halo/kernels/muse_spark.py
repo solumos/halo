@@ -232,7 +232,9 @@ def _centered_rms_norm_bwd_kernel(
             tl.store(dx_ptr + base + cols, (gs * rstd - x * coeff).to(dx_dtype), eviction_policy="evict_first")
         else:
             in_col = cols < hidden
-            grad = tl.load(grad_ptr + base + cols, mask=in_col, other=0.0, eviction_policy="evict_first").to(tl.float32)
+            grad = tl.load(grad_ptr + base + cols, mask=in_col, other=0.0, eviction_policy="evict_first").to(
+                tl.float32
+            )
             x = tl.load(x_ptr + base + cols, mask=in_col, other=0.0, eviction_policy="evict_first").to(tl.float32)
             scale = _load_centered_scale(weight_ptr, cols, in_col, False)
             gs = grad * scale
@@ -256,7 +258,9 @@ def _centered_rms_norm_bwd_kernel(
         for start in range(0, hidden, BLOCK):
             cols = start + tl.arange(0, BLOCK)
             in_col = cols < hidden
-            grad = tl.load(grad_ptr + base + cols, mask=in_col, other=0.0, eviction_policy="evict_first").to(tl.float32)
+            grad = tl.load(grad_ptr + base + cols, mask=in_col, other=0.0, eviction_policy="evict_first").to(
+                tl.float32
+            )
             x = tl.load(x_ptr + base + cols, mask=in_col, other=0.0, eviction_policy="evict_first").to(tl.float32)
             scale = _load_centered_scale(weight_ptr, cols, in_col, False)
             dx = grad * scale * rstd - x * coeff
@@ -797,12 +801,12 @@ def _input_scaled_rms_norm_residual_gate_bwd_kernel(
                 z = (x * scale).to(x_dtype).to(tl.float32)
                 coeff = rstd * rstd * rstd * (tl.sum(gb * z, axis=0) * inv_hidden)
                 dz = gb * rstd - z * coeff
-                tl.store(
-                    dx_ptr + base + cols, (dz * scale).to(dx_ptr.dtype.element_ty), eviction_policy="evict_first"
-                )
+                tl.store(dx_ptr + base + cols, (dz * scale).to(dx_ptr.dtype.element_ty), eviction_policy="evict_first")
         else:
             in_col = cols < hidden
-            grad = tl.load(grad_ptr + base + cols, mask=in_col, other=0.0, eviction_policy="evict_first").to(tl.float32)
+            grad = tl.load(grad_ptr + base + cols, mask=in_col, other=0.0, eviction_policy="evict_first").to(
+                tl.float32
+            )
             alpha, beta = _load_residual_coeffs(gate_ptr, cols, in_col, temperature, gate_eps, False)
             if WRITE_RES:
                 tl.store(
@@ -841,7 +845,9 @@ def _input_scaled_rms_norm_residual_gate_bwd_kernel(
         for start in range(0, hidden, BLOCK):
             cols = start + tl.arange(0, BLOCK)
             in_col = cols < hidden
-            grad = tl.load(grad_ptr + base + cols, mask=in_col, other=0.0, eviction_policy="evict_first").to(tl.float32)
+            grad = tl.load(grad_ptr + base + cols, mask=in_col, other=0.0, eviction_policy="evict_first").to(
+                tl.float32
+            )
             alpha, beta = _load_residual_coeffs(gate_ptr, cols, in_col, temperature, gate_eps, False)
             if WRITE_RES:
                 tl.store(
@@ -1584,9 +1590,9 @@ def _input_scaled_norm_unpermute_fwd_kernel(
         for k in tl.static_range(TOP_K):
             src_row = tl.load(inv_map_ptr + row * TOP_K + k).to(tl.int64)
             if src_row < n_src:
-                y = tl.load(y_raw_ptr + src_row * hidden + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(
-                    tl.float32
-                )
+                y = tl.load(
+                    y_raw_ptr + src_row * hidden + cols, mask=mask, other=0.0, eviction_policy="evict_first"
+                ).to(tl.float32)
                 z = (y * scale).to(y_dtype).to(tl.float32)
                 rstd = tl.rsqrt(tl.sum(z * z, axis=0) * inv_hidden + eps)
                 tl.store(rstd_ptr + src_row, rstd, eviction_policy="evict_first")
@@ -1687,7 +1693,9 @@ def _split3_sum_scale_kernel(
             v2 = tl.load(
                 out3_ptr + base3 + 2 * n_experts + cols, mask=col_mask, other=0.0, eviction_policy="evict_first"
             )
-            tl.store(out_ptr + row * n_experts + cols, (v0 + v1 + v2) * scale, mask=col_mask, eviction_policy="evict_first")
+            tl.store(
+                out_ptr + row * n_experts + cols, (v0 + v1 + v2) * scale, mask=col_mask, eviction_policy="evict_first"
+            )
 
 
 @triton.jit(do_not_specialize=["n_rows", "grad_stride"])
@@ -1751,7 +1759,10 @@ def _replay_sigmoid_router_bwd_kernel(
                 w_cat3_ptr + expert * hidden + h_cols, mask=h_mask, other=0.0, eviction_policy="evict_last"
             ).to(tl.float32)
             w1 = tl.load(
-                w_cat3_ptr + (n_experts + expert) * hidden + h_cols, mask=h_mask, other=0.0, eviction_policy="evict_last"
+                w_cat3_ptr + (n_experts + expert) * hidden + h_cols,
+                mask=h_mask,
+                other=0.0,
+                eviction_policy="evict_last",
             ).to(tl.float32)
             acc += d_logit * (w0 + w1)
         tl.store(
@@ -2777,14 +2788,7 @@ def _rms_norm_sigmoid_gate_lora_a_fwd_impl(
     rstd_arg = rstd if rstd is not None else x_2d
     dev_idx = (x_2d.device.index or 0) if x_2d.is_cuda else -1
     align_or = (
-        (
-            x_2d.data_ptr()
-            | g_2d.data_ptr()
-            | a_2d.data_ptr()
-            | out.data_ptr()
-            | h_buf.data_ptr()
-            | rstd_arg.data_ptr()
-        )
+        (x_2d.data_ptr() | g_2d.data_ptr() | a_2d.data_ptr() | out.data_ptr() | h_buf.data_ptr() | rstd_arg.data_ptr())
         & 15
     ) | ((n_heads | hidden | rank) >> 31)
     key = (
@@ -3152,7 +3156,9 @@ class _QKRMSNormRopeBTHD(torch.autograd.Function):
                     ctx.q_scale,
                     inv_q_scale,
                 )
-                if not try_direct_launch(_qk_rms_norm_nope_bthd_bwd_kernel, n_ctas, 1, 1, key, dev_idx, align_or, args):
+                if not try_direct_launch(
+                    _qk_rms_norm_nope_bthd_bwd_kernel, n_ctas, 1, 1, key, dev_idx, align_or, args
+                ):
                     launch_triton_kernel(
                         _qk_rms_norm_nope_bthd_bwd_kernel,
                         (n_ctas,),
@@ -3275,7 +3281,9 @@ class _QKRMSNormRopeBTHD(torch.autograd.Function):
                     ctx.q_scale,
                     inv_q_scale,
                 )
-                if not try_direct_launch(_qk_rms_norm_rope_bthd_bwd_kernel, n_ctas, 1, 1, key, dev_idx, align_or, args):
+                if not try_direct_launch(
+                    _qk_rms_norm_rope_bthd_bwd_kernel, n_ctas, 1, 1, key, dev_idx, align_or, args
+                ):
                     launch_triton_kernel(
                         _qk_rms_norm_rope_bthd_bwd_kernel,
                         (n_ctas,),
@@ -3853,7 +3861,9 @@ def qk_rms_norm_rope_bthd(
     ``[B, T, H, D]`` layout. When ``orthogonal_rope=True`` (standard duplicated-halves RoPE), saves ``(q_out, k_out)``
     already held by FlashAttention instead of ``(q, k)``, cutting Pass-2 activation memory."""
     if not torch.is_grad_enabled():
-        _, _, q_out, k_out, _, _, _, _, _ = _qk_rms_norm_rope_bthd_fwd_impl(q, k, cos, sin, eps, q_scale, write_rstd=False)
+        _, _, q_out, k_out, _, _, _, _, _ = _qk_rms_norm_rope_bthd_fwd_impl(
+            q, k, cos, sin, eps, q_scale, write_rstd=False
+        )
         return q_out, k_out
     return _QKRMSNormRopeBTHD.apply(q, k, cos, sin, eps, q_scale, orthogonal_rope)
 

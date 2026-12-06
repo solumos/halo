@@ -7,13 +7,14 @@ halo/models/upstream/seq_cls_heads.py registers Gemma 4, MoE Qwen3.5/3.6 and Mus
 load. CP is not supported (the score head pools the complete sequence). PP admits a multimodal checkpoint only without
 images."""
 
-from transformers import AutoModelForSequenceClassification
+from transformers import AutoModelForSequenceClassification, PreTrainedTokenizerBase
 from trl import RewardConfig
 
 from halo.config_validation import reject_unsupported_args
 from halo.configs.parallelism_arguments import ParallelismArguments
 from halo.configs.reward import RewardScriptArguments
 from halo.configs.script_arguments import ModelArguments
+from halo.data.collators.preference import DirectDataCollatorForRewardPreference
 from halo.data.conversation import reject_image_content
 from halo.data.pipeline.coordinated_map import resolve_map_num_proc
 from halo.data.pipeline.preferences import drop_empty_reply_pairs_from_splits
@@ -129,12 +130,30 @@ def main():
 
     callbacks = configure_balancing_and_build_callbacks(args, reward_config, model, context)
 
+    pad_token_id = getattr(tokenizer, "pad_token_id", None)
+    data_collator = (
+        DirectDataCollatorForRewardPreference(
+            pad_token_id=pad_token_id,
+            pad_to_multiple_of=reward_config.pad_to_multiple_of,
+        )
+        if (
+            not is_vlm
+            and isinstance(tokenizer, PreTrainedTokenizerBase)
+            and getattr(reward_config, "pad_token", None) in (None, getattr(tokenizer, "pad_token", None))
+            and not getattr(reward_config, "padding_free", False)
+            and isinstance(pad_token_id, int)
+            and not isinstance(pad_token_id, bool)
+        )
+        else None
+    )
+
     trainer = DistributedRewardTrainer(
         model=model,
         processing_class=processing_class,
         args=reward_config,
         train_dataset=train_dataset,
         eval_dataset=eval_dataset,
+        data_collator=data_collator,
         peft_config=peft_config,
         callbacks=callbacks,
         **distributed_trainer_kwargs(args, parallelism_config, dataset_presharded=dataset_presharded),

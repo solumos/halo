@@ -46,25 +46,33 @@ def test_int64_offsets_are_normalized_and_grads_keep_input_dtype():
     assert mat_b.grad is not None and mat_b.grad.dtype == torch.bfloat16
 
 
-def test_frozen_weight_does_not_save_input_activations():
-    """Under LoRA with frozen expert weights, saving mat_a would retain [N_sorted, H] per MoE layer unnecessarily."""
+def test_frozen_operand_is_not_saved_for_backward():
     mat_a, mat_b, offs = _inputs()
-    mat_b = mat_b.detach().requires_grad_(False)
-    saved: list[torch.Tensor] = []
-
-    def _pack(tensor):
-        saved.append(tensor)
-        return tensor
-
-    with torch.autograd.graph.saved_tensors_hooks(_pack, lambda t: t):
-        out = grouped_mm(mat_a, mat_b, offs=offs)
-    assert all(tensor is not mat_a for tensor in saved), "mat_a was saved even though mat_b is frozen"
-    assert any(tensor is mat_b for tensor in saved), "mat_b must still be saved to compute mat_a.grad"
-    out.float().sum().backward()
-
     ref_a = mat_a.detach().clone().requires_grad_(True)
-    _reference_grouped_mm(ref_a, mat_b, offs=offs.to(torch.int32)).float().sum().backward()
-    assert mat_a.grad is not None and torch.equal(mat_a.grad, ref_a.grad)
+    ref_b = mat_b.detach().clone().requires_grad_(True)
+    grouped_mm(ref_a, ref_b, offs=offs).float().sum().backward()
+
+    # Frozen weights (LoRA): mat_a is never read in backward and must not be pinned.
+    frozen_b = mat_b.detach().clone().requires_grad_(False)
+    live_a = mat_a.detach().clone().requires_grad_(True)
+    saved: list[int] = []
+    with torch.autograd.graph.saved_tensors_hooks(lambda t: (saved.append(t.data_ptr()), t)[1], lambda t: t):
+        out = grouped_mm(live_a, frozen_b, offs=offs)
+    assert live_a.data_ptr() not in saved, "mat_a was saved even though mat_b is frozen"
+    assert frozen_b.data_ptr() in saved
+    out.float().sum().backward()
+    assert torch.equal(live_a.grad, ref_a.grad)
+
+    # Frozen activations: mat_b is never read in backward and must not be pinned.
+    frozen_a = mat_a.detach().clone().requires_grad_(False)
+    live_b = mat_b.detach().clone().requires_grad_(True)
+    saved.clear()
+    with torch.autograd.graph.saved_tensors_hooks(lambda t: (saved.append(t.data_ptr()), t)[1], lambda t: t):
+        out = grouped_mm(frozen_a, live_b, offs=offs)
+    assert live_b.data_ptr() not in saved, "mat_b was saved even though mat_a is frozen"
+    assert frozen_a.data_ptr() in saved
+    out.float().sum().backward()
+    assert torch.equal(live_b.grad, ref_b.grad)
 
 
 if __name__ == "__main__":

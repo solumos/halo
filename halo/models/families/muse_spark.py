@@ -141,7 +141,17 @@ def _fused_attn_proj_lora_fwd_impl(
             else:
                 out_i = out_i + (F.linear(h_i, b_c) * scale_i).to(out_i.dtype)
         outs.append(out_i.view(*out_prefix, w_base.shape[0]))
-    return (outs[0], outs[1], outs[2], outs[3]), x_lora, h_all, a_cat, b_cast, x_shape, a_param_dtype, compute_dtype, ranks
+    return (
+        (outs[0], outs[1], outs[2], outs[3]),
+        x_lora,
+        h_all,
+        a_cat,
+        b_cast,
+        x_shape,
+        a_param_dtype,
+        compute_dtype,
+        ranks,
+    )
 
 
 class _FusedAttnProjLoRA(torch.autograd.Function):
@@ -170,9 +180,7 @@ class _FusedAttnProjLoRA(torch.autograd.Function):
         scales: tuple[float, float, float, float],
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         outs, x_lora, h_all, a_cat, b_cast, x_shape, a_param_dtype, compute_dtype, ranks = (
-            _fused_attn_proj_lora_fwd_impl(
-                x, wq, wk, wv, wg, bq, bk, bv, bg, qa, ka, va, ga, qb, kb, vb, gb, scales
-            )
+            _fused_attn_proj_lora_fwd_impl(x, wq, wk, wv, wg, bq, bk, bv, bg, qa, ka, va, ga, qb, kb, vb, gb, scales)
         )
         ctx.save_for_backward(x_lora, h_all, a_cat, wq, wk, wv, wg, *b_cast)
         ctx.x_shape = x_shape
@@ -546,9 +554,7 @@ def _can_fuse_attn_residual(
     return (
         type(layer.post_attention_residual_gate).forward is _residual_gate_forward
         and _is_weightless_norm_fusable(layer.post_attention_layernorm, hidden_states)
-        and _is_residual_gate_fusable(
-            layer.post_attention_residual_gate, residual, hidden_states, check_env=check_env
-        )
+        and _is_residual_gate_fusable(layer.post_attention_residual_gate, residual, hidden_states, check_env=check_env)
     )
 
 

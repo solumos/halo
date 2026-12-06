@@ -17,10 +17,13 @@ from halo.configs.parallelism_arguments import reject_frozen_experts_without_pef
 from halo.distributed.expert_parallel.families.inkling2 import EPInkling2MoELayer
 from halo.distributed.expert_parallel.families.roster import ep_layer_classes, frozen_bank_families
 from halo.entrypoints import script
+from halo.kernels.fused_glu import GluCombine
+from halo.kernels.inkling2_glu import SoftcappedSwiGLUCombine
 from halo.kernels.lowp.spec import LowpSpec
 from halo.model_loading.parallel import whole_model
 from halo.model_loading.parallel.load_rules import reject_unsupported_model
 from halo.models.attention.gpt_oss_sinks import SinksPolicy
+from halo.models.families.inkling2 import apply_inkling2_patches
 from halo.models.moe.expert_lora_spec import ExpertLoraSpec
 from halo.models.moe.family_specs import (
     INKLING2,
@@ -370,6 +373,60 @@ def test_another_family_is_refused_from_its_config_before_the_load():
 @pytest.mark.parametrize("config_class", [Inkling2TextConfig, Inkling2Config])
 def test_inkling2_passes_the_config_time_family_gate(config_class):
     _reject_unsupported_model(config_class())
+
+
+def test_patched_softcapped_swiglu_latches_packed_glu_combine():
+    apply_inkling2_patches()
+    block = _block(torch.float32)
+    layer = EPInkling2MoELayer(block, single_process_ep_config(E))
+    assert isinstance(layer._fused_glu_mul, GluCombine)
+    assert isinstance(layer._fused_glu_mul, SoftcappedSwiGLUCombine)
+    assert layer._glu_combine_name() == "softcapped_swiglu"
+    x = torch.randn(4, 2 * M)
+    g, u = x.chunk(2, dim=-1)
+    torch.testing.assert_close(layer._glu_combine_packed(x), block.experts.act_fn(g, u), rtol=0, atol=0)
+
+    # A hook on a softcap submodule falls back to the upstream forward instead of bypassing hooks.
+    seen = []
+    handle = block.experts.act_fn.gate_softcap.register_forward_hook(lambda _m, _i, _o: seen.append(True))
+    try:
+        assert not isinstance(block.experts.act_fn.forward, GluCombine)
+        block.experts.act_fn(g, u)
+        assert seen == [True]
+    finally:
+        handle.remove()
+
+
+def test_frozen_bank_mixin_forwards_recv_counts_for_bf16_experts(monkeypatch):
+    """When ``has_frozen_banks`` is False, ``EPFrozenBankMixin._expert_base_proj`` forwards ``recv_counts`` to
+    ``EPMoELayerBase._expert_base_proj`` instead of raising TypeError or dropping it."""
+    block = _block(torch.bfloat16)
+    layer = EPInkling2MoELayer(block, single_process_ep_config(E))
+    assert not layer.has_frozen_banks
+    captured: list[tuple[int, ...] | None] = []
+
+    def _spy_grouped_mm(x, w, *, offs, recv_counts=None):
+        captured.append(recv_counts)
+        return torch.zeros((x.shape[0], w.shape[2]), dtype=x.dtype, device=x.device)
+
+    monkeypatch.setattr(layer, "_grouped_mm", _spy_grouped_mm)
+    x = torch.zeros((4, H), dtype=torch.bfloat16)
+    offs = torch.tensor([1, 2, 3, 4], dtype=torch.int32)
+    counts = (1, 1, 1, 1)
+    layer._expert_base_proj(x, "gate_up_proj", offs, torch.bfloat16, recv_counts=counts)
+    assert captured == [counts]
+
+    # Frozen-bank path also accepts the recv_counts keyword without raising.
+    called_frozen: list[torch.Tensor] = []
+    monkeypatch.setattr(layer, "_frozen_formats", {"gate_up_proj": "nvfp4"}, raising=False)
+    monkeypatch.setattr(layer, "build_frozen_bank", lambda attr: attr)
+    monkeypatch.setattr(
+        "halo.distributed.expert_parallel.moe_layer.frozen_banks.frozen_bank_grouped_mm",
+        lambda inp, bank, *, offs: (called_frozen.append(offs), inp)[1],
+    )
+    assert layer.has_frozen_banks
+    layer._expert_base_proj(x, "gate_up_proj", offs, torch.bfloat16, recv_counts=counts)
+    assert len(called_frozen) == 1
 
 
 if __name__ == "__main__":

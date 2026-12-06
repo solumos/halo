@@ -188,5 +188,24 @@ def test_load_dataset_from_source_uses_parallel_parquet_reader(tmp_path) -> None
     assert set(ds_missing["train"].column_names) == {"id", "text"}
 
 
+def test_parallel_reader_delegates_many_row_groups_to_pyarrow(tmp_path, monkeypatch) -> None:
+    """Files with >= max(16, workers) row groups delegate to PyArrow's multi-row-group reader without C99 overhead."""
+    table = pa.table({"text": [f"rg-row-{i}" for i in range(64)]})
+    path = str(tmp_path / "many_rgs.parquet")
+    pq.write_table(table, path, compression="SNAPPY", row_group_size=2)  # 32 row groups
+
+    calls: list[dict] = []
+    real_read_table = pq.read_table
+
+    def _spy_read_table(p, **kwargs):
+        calls.append(kwargs)
+        return real_read_table(p, **kwargs)
+
+    monkeypatch.setattr(parquet_reader_mod.pq, "read_table", _spy_read_table)
+    got = read_parquet_table_parallel(path, columns=["text"], min_bytes=0, num_threads=4)
+    _assert_table_identical(got, real_read_table(path, columns=["text"]))
+    assert calls == [{"columns": ["text"], "use_threads": True}]
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

@@ -149,6 +149,15 @@ class _ExpertLayer:
         if not self.pending:
             self.deltas = None
         # The gather's own arithmetic, so a merge-on-save and this agree bit for bit.
+        if (
+            delta.is_contiguous()
+            and delta._base is None
+            and delta.dtype == torch.float32
+            and base.dtype != torch.float64
+            and base.shape == delta.shape
+        ):
+            delta.add_(base)
+            return delta.to(base.dtype)
         return (base.float() + delta).to(base.dtype)
 
 
@@ -232,19 +241,39 @@ def _lora_layer(config: dict, module: str, adapter: _LinearAdapter, weight: torc
 
 def _linear_folds(config: dict, module: str, adapter: _LinearAdapter) -> dict[str, Fold]:
     """``{base key: fold}`` for one module's weight, and its bias where the adapter trained one."""
+    alpha, use_rslora, use_dora = _linear_scalars(config, module)
+    r = adapter.a.shape[0]
+    scaling = alpha / math.sqrt(r) if use_rslora else alpha / r
 
-    def fold_weight(weight: torch.Tensor) -> torch.Tensor:
-        layer = _lora_layer(config, module, adapter, weight, None)
-        return lora_folded(layer.get_base_layer().weight, [layer])
+    if use_dora:
+
+        def fold_weight(weight: torch.Tensor) -> torch.Tensor:
+            layer = _lora_layer(config, module, adapter, weight, None)
+            return lora_folded(layer.get_base_layer().weight, [layer])
+
+    else:
+
+        @torch.no_grad()
+        def fold_weight(weight: torch.Tensor) -> torch.Tensor:
+            delta = torch.mm(adapter.b, adapter.a).mul_(scaling)
+            # Matches PEFT Linear.get_delta_weight + lora_folded's in-place addition without mutating caller inputs.
+            if weight.dtype == torch.float32:
+                return delta.add_(weight)
+            folded = weight.detach().clone()
+            folded += delta
+            return folded
 
     folds = {f"{module}.weight": fold_weight}
     if adapter.b_bias is not None:
 
+        @torch.no_grad()
         def fold_bias(bias: torch.Tensor) -> torch.Tensor:
-            # Never read: only the bias folds, and an unwritten allocation costs no memory.
-            shell = torch.empty(bias.shape[0], adapter.a.shape[1])
-            layer = _lora_layer(config, module, adapter, shell, bias)
-            return lora_folded(layer.get_base_layer().bias, [layer])
+            delta = adapter.b_bias * scaling
+            if bias.dtype == torch.float32:
+                return delta.add_(bias)
+            folded = bias.detach().clone()
+            folded += delta
+            return folded
 
         folds[f"{module}.bias"] = fold_bias
     return folds

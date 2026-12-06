@@ -1,14 +1,12 @@
 /*
- * Shared ByteLevel-BPE UTF-8 character classifier, contraction matcher, and fast-path word emitter
- * used by bpe_encode_qwen.c, bpe_encode.c, and bpe_scan.c.
+ * Shared ByteLevel-BPE and SentencePiece-BPE UTF-8 classifier, contraction matcher, and fast-path
+ * word emitter used by bpe_encode_qwen.c, bpe_encode.c, bpe_encode_tekken.c, bpe_encode_sp.c,
+ * bpe_scan.c, and bpe_doc.c.
  */
 #ifndef HALO_BPE_UTF8_H
 #define HALO_BPE_UTF8_H
 
 #include "bpe_types.h"
-#ifdef __SSE2__
-#include <emmintrin.h>
-#endif
 
 #define CC_UPPER        1u
 #define CC_LOWER        2u
@@ -75,15 +73,17 @@ static inline size_t decode_cls(const uint8_t *s, size_t p, size_t end, int has_
 static inline uint8_t tolower_ascii(uint8_t c) { return (c >= 'A' && c <= 'Z') ? (uint8_t)(c + 32) : c; }
 
 static inline size_t scan_ascii_alpha(const uint8_t *s, size_t q, size_t end) {
-#ifdef __SSE2__
-    const __m128i v20 = _mm_set1_epi8(0x20);
-    const __m128i v31 = _mm_set1_epi8(31);
-    const __m128i vlim = _mm_set1_epi8((char)-102);
+#ifdef HALO_BPE_SSE2
+    const bpe_v16u v20 = bpe_v16u_splat(0x20u);
+    const bpe_v16u v31 = bpe_v16u_splat(31u);
+    const bpe_v16s vlim = bpe_v16s_splat(-102);
     while (q + 16 <= end) {
-        __m128i v = _mm_loadu_si128((const __m128i *)(s + q));
-        __m128i shifted = _mm_add_epi8(_mm_or_si128(v, v20), v31);
-        int non_alpha = _mm_movemask_epi8(_mm_cmplt_epi8(shifted, vlim)) ^ 0xFFFF;
-        if (__builtin_expect(non_alpha != 0, 1)) return q + (size_t)__builtin_ctz((unsigned)non_alpha);
+        bpe_v16u v;
+        memcpy(&v, s + q, 16);
+        bpe_v16s shifted = (bpe_v16s)((v | v20) + v31);
+        bpe_v16c cmp = (bpe_v16c)(shifted < vlim);
+        unsigned non_alpha = bpe_v16_movemask(cmp) ^ 0xFFFFu;
+        if (__builtin_expect(non_alpha != 0u, 1)) return q + (size_t)__builtin_ctz(non_alpha);
         q += 16;
     }
 #endif
@@ -92,14 +92,16 @@ static inline size_t scan_ascii_alpha(const uint8_t *s, size_t q, size_t end) {
 }
 
 static inline size_t scan_ascii_lower(const uint8_t *s, size_t q, size_t end) {
-#ifdef __SSE2__
-    const __m128i v31 = _mm_set1_epi8(31);
-    const __m128i vlim = _mm_set1_epi8((char)-102);
+#ifdef HALO_BPE_SSE2
+    const bpe_v16u v31 = bpe_v16u_splat(31u);
+    const bpe_v16s vlim = bpe_v16s_splat(-102);
     while (q + 16 <= end) {
-        __m128i v = _mm_loadu_si128((const __m128i *)(s + q));
-        __m128i shifted = _mm_add_epi8(v, v31);
-        int non_lower = _mm_movemask_epi8(_mm_cmplt_epi8(shifted, vlim)) ^ 0xFFFF;
-        if (__builtin_expect(non_lower != 0, 1)) return q + (size_t)__builtin_ctz((unsigned)non_lower);
+        bpe_v16u v;
+        memcpy(&v, s + q, 16);
+        bpe_v16s shifted = (bpe_v16s)(v + v31);
+        bpe_v16c cmp = (bpe_v16c)(shifted < vlim);
+        unsigned non_lower = bpe_v16_movemask(cmp) ^ 0xFFFFu;
+        if (__builtin_expect(non_lower != 0u, 1)) return q + (size_t)__builtin_ctz(non_lower);
         q += 16;
     }
 #endif
@@ -108,14 +110,16 @@ static inline size_t scan_ascii_lower(const uint8_t *s, size_t q, size_t end) {
 }
 
 static inline size_t scan_ascii_upper(const uint8_t *s, size_t q, size_t end) {
-#ifdef __SSE2__
-    const __m128i v63 = _mm_set1_epi8(63);
-    const __m128i vlim = _mm_set1_epi8((char)-102);
+#ifdef HALO_BPE_SSE2
+    const bpe_v16u v63 = bpe_v16u_splat(63u);
+    const bpe_v16s vlim = bpe_v16s_splat(-102);
     while (q + 16 <= end) {
-        __m128i v = _mm_loadu_si128((const __m128i *)(s + q));
-        __m128i shifted = _mm_add_epi8(v, v63);
-        int non_upper = _mm_movemask_epi8(_mm_cmplt_epi8(shifted, vlim)) ^ 0xFFFF;
-        if (__builtin_expect(non_upper != 0, 1)) return q + (size_t)__builtin_ctz((unsigned)non_upper);
+        bpe_v16u v;
+        memcpy(&v, s + q, 16);
+        bpe_v16s shifted = (bpe_v16s)(v + v63);
+        bpe_v16c cmp = (bpe_v16c)(shifted < vlim);
+        unsigned non_upper = bpe_v16_movemask(cmp) ^ 0xFFFFu;
+        if (__builtin_expect(non_upper != 0u, 1)) return q + (size_t)__builtin_ctz(non_upper);
         q += 16;
     }
 #endif
@@ -135,25 +139,43 @@ static inline size_t match_contraction(const uint8_t *s, size_t p, size_t end) {
     return 0;
 }
 
-static inline int emit_pretoken_fast(
+/* Shared ByteLevel-BPE and SentencePiece-BPE inline fast-cache (2..8B 1/2-token) and
+ * way-0 WordCacheSlot (9..16B 1/2/3-token) emitter. Caller handles wlen == 1 first so wlen >= 2. */
+static inline int emit_pretoken_fast_cached(
     const BpeModel *m, BpeWorkerCache *cache, const uint8_t *s, size_t p, size_t q, size_t end,
     IdVec *out, int32_t **wp_ptr
 ) {
     size_t wlen = q - p;
     int32_t *wp = *wp_ptr;
-    if (wlen == 1u) {
-        *wp++ = m->byte_to_id[s[p]];
-        *wp_ptr = wp;
-        return 0;
-    }
     if (__builtin_expect(wlen <= 8u && end - p >= 8u, 1)) {
         uint64_t a;
         memcpy(&a, s + p, 8);
         uint64_t w0 = a & FAST_LEN_MASK[wlen];
         const FastWordSlot *fsl = &cache->fast[fast_cache_index(w0, wlen)];
-        if (__builtin_expect(fsl->k0 == w0 && fsl->key_len == (uint32_t)wlen, 1)) {
-            *wp++ = fsl->val;
-            *wp_ptr = wp;
+        uint32_t meta = fsl->meta;
+        if (__builtin_expect(fsl->k0 == w0 && (meta >> FAST_META_LEN_SHIFT) == (uint32_t)wlen, 1)) {
+            /* Callers reserve >= (end - start) ids and every pretoken emits <= wlen ids, so wp[1] is in bounds. */
+            wp[0] = (int32_t)(meta & FAST_META_VAL0_MASK);
+            wp[1] = fsl->val1;
+            *wp_ptr = wp + 1u + ((meta >> FAST_META_PAIR_SHIFT) & 1u);
+            return 0;
+        }
+    } else if (__builtin_expect(wlen > 8u && wlen <= 16u && end - p >= 16u, 1)) {
+        uint64_t w0, w1;
+        memcpy(&w0, s + p, 8);
+        memcpy(&w1, s + p + 8, 8);
+        w1 &= FAST_LEN_MASK[wlen - 8u];
+        uint64_t h = hash_u64(w0 ^ (w1 * 0x9e3779b97f4a7c15ULL) ^ ((uint64_t)wlen << 56));
+        const WordCacheSlot *sl = &cache->slots[(uint32_t)h & WORD_CACHE_SET_MASK];
+        if (__builtin_expect(
+                sl->k0 == w0 && sl->k1 == w1 && sl->key_len == (uint16_t)wlen &&
+                (unsigned)(sl->val_len - 1u) <= 2u, 1
+            )) {
+            /* wlen >= 9 and callers reserve >= (end - start) ids, so wp[0..2] are strictly in bounds. */
+            wp[0] = sl->val0;
+            wp[1] = sl->val1;
+            wp[2] = sl->val2;
+            *wp_ptr = wp + sl->val_len;
             return 0;
         }
     }
@@ -161,6 +183,17 @@ static inline int emit_pretoken_fast(
     if (bpe_encode_word_slow(m, cache, s + p, wlen, end - p, out) != 0) return -1;
     *wp_ptr = out->data + out->len;
     return 0;
+}
+
+static inline int emit_pretoken_fast(
+    const BpeModel *m, BpeWorkerCache *cache, const uint8_t *s, size_t p, size_t q, size_t end,
+    IdVec *out, int32_t **wp_ptr
+) {
+    if (q - p == 1u) {
+        *(*wp_ptr)++ = m->byte_to_id[s[p]];
+        return 0;
+    }
+    return emit_pretoken_fast_cached(m, cache, s, p, q, end, out, wp_ptr);
 }
 
 #endif

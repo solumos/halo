@@ -4,6 +4,7 @@ from collections.abc import Mapping
 from typing import Any
 
 import numpy as np
+import pyarrow as pa
 from datasets import Dataset, DatasetDict, Value, concatenate_datasets
 
 from halo.data.pipeline.column_retyping import find_agreed_feature, is_null_feature, retype_columns
@@ -74,7 +75,7 @@ def _subset_split(dataset: Dataset, dataset_ratio: float | None, seed: int) -> D
         return dataset
 
     indices = np.random.default_rng(seed).choice(len(dataset), int(dataset_ratio * len(dataset)), replace=False)
-    return dataset.select(indices)
+    return dataset.select(indices, keep_in_memory=True)
 
 
 def subset_dataset_dict(dataset: DatasetDict, dataset_ratio: float | None, seed: int) -> DatasetDict:
@@ -161,7 +162,7 @@ def _null_column(dataset: Dataset, column: str, feature) -> Dataset:
     if column in dataset.column_names:
         dataset = dataset.remove_columns(column)
     # Cast from Arrow's null type: Arrow builds no array of a ``Json`` feature from Python None values.
-    return dataset.add_column(column, [None] * len(dataset)).cast_column(column, feature)
+    return dataset.add_column(column, pa.nulls(len(dataset), type=pa.null())).cast_column(column, feature)
 
 
 def _pin_declared_columns(
