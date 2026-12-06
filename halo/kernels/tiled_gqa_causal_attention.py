@@ -26,6 +26,7 @@ _BWD_MIN_BLOCK_K = 256
 _BWD_BLOCK_K = 2048
 _DELTA_BLOCK_D = 512
 _NUM_WARPS = 8
+_LOG2E = tl.constexpr(1.4426950408889634)
 
 
 class _QueryTile(NamedTuple):
@@ -138,12 +139,14 @@ def _causal_softmax_fwd_single_pass_kernel(
         s = s * scale
         s = tl.where(valid, s, -float("inf"))
     m_i = tl.max(s, axis=0)
-    e = tl.where(valid, tl.exp(s - m_i), 0.0)
+    m2 = m_i * _LOG2E
+    e = tl.where(valid, tl.exp2(tl.fma(s, _LOG2E, -m2)), 0.0)
     d_i = tl.sum(e, axis=0)
+    inv_d = 1.0 / d_i
     lse = m_i + tl.log(d_i)
     lse_idx = ((b_start + b_local) * heads + h_local) * seq_len + q_pos
     tl.store(lse_ptr + lse_idx, lse)
-    tl.store(probs_ptr + row_offset + ks, e / d_i, mask=in_bounds)
+    tl.store(probs_ptr + row_offset + ks, e * inv_d, mask=in_bounds)
 
 
 @triton.jit(
@@ -214,7 +217,10 @@ def _causal_softmax_fwd_kernel(
                     s = s * scale
                 block_max = tl.max(s, axis=0)
                 new_max = tl.maximum(m_i, block_max)
-                d_i = tl.where(d_i == 0.0, 0.0, d_i * tl.exp(m_i - new_max)) + tl.sum(tl.exp(s - new_max), axis=0)
+                m2_new = new_max * _LOG2E
+                d_i = tl.where(d_i == 0.0, 0.0, d_i * tl.exp2((m_i - new_max) * _LOG2E)) + tl.sum(
+                    tl.exp2(tl.fma(s, _LOG2E, -m2_new)), axis=0
+                )
                 m_i = new_max
             else:
                 valid = ks <= q_pos
@@ -229,12 +235,14 @@ def _causal_softmax_fwd_kernel(
                 new_max = tl.maximum(m_i, block_max)
                 # An all-masked K block (earlier packed document) leaves new_max == -inf; avoid (-inf) - (-inf) = NaN.
                 safe_max = tl.where(new_max > -float("inf"), new_max, 0.0)
-                d_i = tl.where(d_i == 0.0, 0.0, d_i * tl.exp(m_i - safe_max)) + tl.sum(
-                    tl.where(valid, tl.exp(s - safe_max), 0.0), axis=0
+                m2_safe = safe_max * _LOG2E
+                d_i = tl.where(d_i == 0.0, 0.0, d_i * tl.exp2((m_i - safe_max) * _LOG2E)) + tl.sum(
+                    tl.where(valid, tl.exp2(tl.fma(s, _LOG2E, -m2_safe)), 0.0), axis=0
                 )
                 m_i = new_max
 
     lse = m_i + tl.log(d_i)
+    lse2 = lse * _LOG2E
     lse_idx = ((b_start + b_local) * heads + h_local) * seq_len + q_pos
     tl.store(lse_ptr + lse_idx, lse)
 
@@ -244,7 +252,7 @@ def _causal_softmax_fwd_kernel(
             s = tl.load(scores_ptr + row_offset + ks, eviction_policy="evict_first")
             if not SCALE_IS_ONE:
                 s = s * scale
-            tl.store(probs_ptr + row_offset + ks, tl.exp(s - lse), eviction_policy="evict_first")
+            tl.store(probs_ptr + row_offset + ks, tl.exp2(tl.fma(s, _LOG2E, -lse2)), eviction_policy="evict_first")
         else:
             in_bounds = ks < k_len
             if k_start <= q_pos:
@@ -255,7 +263,7 @@ def _causal_softmax_fwd_kernel(
                 s = tl.load(scores_ptr + row_offset + ks, mask=valid, other=0.0, eviction_policy="evict_first")
                 if not SCALE_IS_ONE:
                     s = s * scale
-                p = tl.where(valid, tl.exp(s - lse), 0.0)
+                p = tl.where(valid, tl.exp2(tl.fma(s, _LOG2E, -lse2)), 0.0)
                 tl.store(probs_ptr + row_offset + ks, p, mask=in_bounds, eviction_policy="evict_first")
             else:
                 tl.store(probs_ptr + row_offset + ks, 0.0, mask=in_bounds, eviction_policy="evict_first")
@@ -327,20 +335,21 @@ def _causal_softmax_bwd_kernel(
     h_local = kv_h * group + g_local
     lse_idx = ((b_start + b_local) * heads + h_local) * seq_len + q_pos
     lse = tl.load(lse_ptr + lse_idx)
+    lse2 = lse * _LOG2E
 
     if not HAS_DOC_IDS and (k_start + BLOCK_K) <= (q_pos + 1):
         scores = tl.load(scores_ptr + offsets, eviction_policy="evict_first")
         scaled = scores if SCALE_IS_ONE else scores * scale
-        probs = tl.exp(scaled - lse)
+        probs = tl.exp2(tl.fma(scaled, _LOG2E, -lse2))
         if HAS_PROBS:
-            tl.store(probs_ptr + offsets, probs)
+            tl.store(probs_ptr + offsets, probs, eviction_policy="evict_first")
         if HAS_D_SCORES:
             upstream = tl.load(upstream_ptr + offsets, eviction_policy="evict_first").to(tl.float32)
             delta = tl.load(delta_ptr + lse_idx)
             ds = probs * (upstream - delta)
             if not SCALE_IS_ONE:
                 ds = ds * scale
-            tl.store(d_scores_ptr + offsets, ds)
+            tl.store(d_scores_ptr + offsets, ds, eviction_policy="evict_last")
         return
 
     in_bounds = ks < k_len
@@ -353,17 +362,17 @@ def _causal_softmax_bwd_kernel(
 
     scores = tl.load(scores_ptr + offsets, mask=valid, other=0.0, eviction_policy="evict_first")
     scaled = scores if SCALE_IS_ONE else scores * scale
-    probs = tl.where(valid, tl.exp(scaled - lse), 0.0)
+    probs = tl.where(valid, tl.exp2(tl.fma(scaled, _LOG2E, -lse2)), 0.0)
 
     if HAS_PROBS:
-        tl.store(probs_ptr + offsets, probs, mask=in_bounds)
+        tl.store(probs_ptr + offsets, probs, mask=in_bounds, eviction_policy="evict_first")
     if HAS_D_SCORES:
         upstream = tl.load(upstream_ptr + offsets, mask=valid, other=0.0, eviction_policy="evict_first").to(tl.float32)
         delta = tl.load(delta_ptr + lse_idx)
         ds = probs * (upstream - delta)
         if not SCALE_IS_ONE:
             ds = ds * scale
-        tl.store(d_scores_ptr + offsets, ds, mask=in_bounds)
+        tl.store(d_scores_ptr + offsets, ds, mask=in_bounds, eviction_policy="evict_last")
 
 
 @triton.jit(do_not_specialize=["n_rows", "seq_len", "heads", "head_dim"])
@@ -606,7 +615,7 @@ def _softmax_fwd_tile(
         scale_is_one = scale == 1.0
         if k_len <= _FWD_SINGLE_PASS_MAX_K:
             block_k = max(128, triton.next_power_of_2(k_len))
-            num_warps = 16 if block_k >= 4096 else _NUM_WARPS
+            num_warps = 4 if block_k <= 512 else (_NUM_WARPS if block_k <= 4096 else 16)
             launch_triton_kernel(
                 _causal_softmax_fwd_single_pass_kernel,
                 (n_rows,),

@@ -9,6 +9,7 @@ import torch
 import triton
 import triton.language as tl
 from torch.autograd.function import once_differentiable
+from triton.language.extra.libdevice import tanh as _libdevice_tanh
 
 from halo.env import uses_gemma4_fused_layer
 from halo.kernels.triton_launch import launch_triton_kernel
@@ -23,6 +24,11 @@ _REDUCE_BLOCK_H = 128
 _RES_SCALE_MIN_ROWS = 8192
 _RES_SCALE_BLOCK = 4096
 _RES_SCALE_MAX_CTAS = 4096
+_GEGLU_BLOCK_M = 256
+_GEGLU_ROWS = 8
+_GEGLU_WARPS = 4
+_GELU_SQRT_2_OVER_PI = tl.constexpr(0.7978845608028654)
+_GELU_TANH_COEFF = tl.constexpr(0.044715)
 _SUPPORTED_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 
 
@@ -576,8 +582,209 @@ def triple_rmsnorm(
     return (y1, y2, y3, x) if return_residual else (y1, y2, y3)
 
 
-def warm_gemma4_norm_kernels(hidden_size: int, *, dtype: torch.dtype, device: torch.device | None = None) -> None:
-    """Compile Gemma 4 norm and residual-add-scale kernels at load so no rank compiles mid-step."""
+@triton.jit(do_not_specialize=["n_rows", "width", "gate_stride", "up_stride", "out_stride"])
+def _geglu_fwd_kernel(
+    gate_ptr,
+    up_ptr,
+    out_ptr,
+    n_rows,
+    width,
+    gate_stride,
+    up_stride,
+    out_stride,
+    BLOCK_M: tl.constexpr,
+    ROWS: tl.constexpr,
+    EVEN_W: tl.constexpr,
+):
+    """Bit-exact tanh-GELU GLU forward using ``libdevice.tanh`` and width-matched tiles via direct C-launch."""
+    r0 = tl.program_id(0).to(tl.int64) * ROWS
+    c0 = tl.program_id(1) * BLOCK_M
+    rows = r0 + tl.arange(0, ROWS)
+    cols = c0 + tl.arange(0, BLOCK_M)
+    r_mask = rows < n_rows
+    mask = r_mask[:, None] if EVEN_W else (r_mask[:, None] & (cols[None, :] < width))
+    g = tl.load(gate_ptr + rows[:, None] * gate_stride + cols[None, :], mask=mask, other=0.0, eviction_policy="evict_first").to(
+        tl.float32
+    )
+    u = tl.load(up_ptr + rows[:, None] * up_stride + cols[None, :], mask=mask, other=0.0, eviction_policy="evict_first").to(
+        tl.float32
+    )
+    t = _libdevice_tanh(_GELU_SQRT_2_OVER_PI * (g + _GELU_TANH_COEFF * g * g * g))
+    y = 0.5 * g * (1.0 + t) * u
+    tl.store(out_ptr + rows[:, None] * out_stride + cols[None, :], y, mask=mask, eviction_policy="evict_first")
+
+
+@triton.jit(do_not_specialize=["n_rows", "width", "gate_stride", "up_stride", "dout_stride", "dgate_stride", "dup_stride"])
+def _geglu_bwd_kernel(
+    gate_ptr,
+    up_ptr,
+    dout_ptr,
+    dgate_ptr,
+    dup_ptr,
+    n_rows,
+    width,
+    gate_stride,
+    up_stride,
+    dout_stride,
+    dgate_stride,
+    dup_stride,
+    BLOCK_M: tl.constexpr,
+    ROWS: tl.constexpr,
+    EVEN_W: tl.constexpr,
+):
+    """Bit-exact tanh-GELU GLU backward matching ``GluCombine.gelu_tanh`` via direct C-launch."""
+    r0 = tl.program_id(0).to(tl.int64) * ROWS
+    c0 = tl.program_id(1) * BLOCK_M
+    rows = r0 + tl.arange(0, ROWS)
+    cols = c0 + tl.arange(0, BLOCK_M)
+    r_mask = rows < n_rows
+    mask = r_mask[:, None] if EVEN_W else (r_mask[:, None] & (cols[None, :] < width))
+    g = tl.load(gate_ptr + rows[:, None] * gate_stride + cols[None, :], mask=mask, other=0.0, eviction_policy="evict_first").to(
+        tl.float32
+    )
+    u = tl.load(up_ptr + rows[:, None] * up_stride + cols[None, :], mask=mask, other=0.0, eviction_policy="evict_first").to(
+        tl.float32
+    )
+    dy = tl.load(
+        dout_ptr + rows[:, None] * dout_stride + cols[None, :], mask=mask, other=0.0, eviction_policy="evict_first"
+    ).to(tl.float32)
+    t = _libdevice_tanh(_GELU_SQRT_2_OVER_PI * (g + _GELU_TANH_COEFF * g * g * g))
+    act = 0.5 * g * (1.0 + t)
+    inner_grad = _GELU_SQRT_2_OVER_PI * (1.0 + 3.0 * _GELU_TANH_COEFF * (g * g))
+    dact = 0.5 * (1.0 + t) + 0.5 * g * (1.0 - t * t) * inner_grad
+    tl.store(dgate_ptr + rows[:, None] * dgate_stride + cols[None, :], dy * u * dact, mask=mask, eviction_policy="evict_first")
+    tl.store(dup_ptr + rows[:, None] * dup_stride + cols[None, :], dy * act, mask=mask, eviction_policy="evict_first")
+
+
+class _FusedGeGLU(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
+        g_c = gate.contiguous()
+        u_c = up.contiguous()
+        orig_shape = g_c.shape
+        width = orig_shape[-1]
+        n_rows = g_c.numel() // width
+        out = torch.empty_like(g_c)
+        if n_rows > 0 and width > 0:
+            grid = (triton.cdiv(n_rows, _GEGLU_ROWS), triton.cdiv(width, _GEGLU_BLOCK_M))
+            launch_triton_kernel(
+                _geglu_fwd_kernel,
+                grid,
+                (g_c, u_c, out, n_rows, width, width, width, width),
+                constexprs=(("BLOCK_M", _GEGLU_BLOCK_M), ("ROWS", _GEGLU_ROWS), ("EVEN_W", width % _GEGLU_BLOCK_M == 0)),
+                num_warps=_GEGLU_WARPS,
+            )
+        if ctx.needs_input_grad[0] or ctx.needs_input_grad[1]:
+            ctx.save_for_backward(g_c, u_c)
+        return out
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, dout: torch.Tensor):
+        if not (ctx.needs_input_grad[0] or ctx.needs_input_grad[1]):
+            return None, None
+        g_c, u_c = ctx.saved_tensors
+        dout_c = dout.to(g_c.dtype).contiguous()
+        width = g_c.shape[-1]
+        n_rows = g_c.numel() // width
+        dgate = torch.empty_like(g_c)
+        dup = torch.empty_like(u_c)
+        if n_rows > 0 and width > 0:
+            grid = (triton.cdiv(n_rows, _GEGLU_ROWS), triton.cdiv(width, _GEGLU_BLOCK_M))
+            launch_triton_kernel(
+                _geglu_bwd_kernel,
+                grid,
+                (g_c, u_c, dout_c, dgate, dup, n_rows, width, width, width, width, width, width),
+                constexprs=(("BLOCK_M", _GEGLU_BLOCK_M), ("ROWS", _GEGLU_ROWS), ("EVEN_W", width % _GEGLU_BLOCK_M == 0)),
+                num_warps=_GEGLU_WARPS,
+            )
+        return (dgate if ctx.needs_input_grad[0] else None), (dup if ctx.needs_input_grad[1] else None)
+
+
+class _FusedGeGLUPacked(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, gate_up: torch.Tensor) -> torch.Tensor:
+        gu_c = gate_up.contiguous()
+        orig_shape = gu_c.shape
+        width = orig_shape[-1] // 2
+        n_rows = gu_c.numel() // (2 * width)
+        out = torch.empty((*orig_shape[:-1], width), dtype=gu_c.dtype, device=gu_c.device)
+        if n_rows > 0 and width > 0:
+            gu_2d = gu_c.view(n_rows, 2 * width)
+            gate_v = gu_2d[:, :width]
+            up_v = gu_2d[:, width:]
+            grid = (triton.cdiv(n_rows, _GEGLU_ROWS), triton.cdiv(width, _GEGLU_BLOCK_M))
+            launch_triton_kernel(
+                _geglu_fwd_kernel,
+                grid,
+                (gate_v, up_v, out, n_rows, width, 2 * width, 2 * width, width),
+                constexprs=(("BLOCK_M", _GEGLU_BLOCK_M), ("ROWS", _GEGLU_ROWS), ("EVEN_W", width % _GEGLU_BLOCK_M == 0)),
+                num_warps=_GEGLU_WARPS,
+            )
+        if ctx.needs_input_grad[0]:
+            ctx.save_for_backward(gu_c)
+        return out
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, dout: torch.Tensor):
+        if not ctx.needs_input_grad[0]:
+            return None
+        (gu_c,) = ctx.saved_tensors
+        dout_c = dout.to(gu_c.dtype).contiguous()
+        width = gu_c.shape[-1] // 2
+        n_rows = gu_c.numel() // (2 * width)
+        dgu = torch.empty_like(gu_c)
+        if n_rows > 0 and width > 0:
+            gu_2d = gu_c.view(n_rows, 2 * width)
+            dgu_2d = dgu.view(n_rows, 2 * width)
+            grid = (triton.cdiv(n_rows, _GEGLU_ROWS), triton.cdiv(width, _GEGLU_BLOCK_M))
+            launch_triton_kernel(
+                _geglu_bwd_kernel,
+                grid,
+                (
+                    gu_2d[:, :width],
+                    gu_2d[:, width:],
+                    dout_c,
+                    dgu_2d[:, :width],
+                    dgu_2d[:, width:],
+                    n_rows,
+                    width,
+                    2 * width,
+                    2 * width,
+                    width,
+                    2 * width,
+                    2 * width,
+                ),
+                constexprs=(("BLOCK_M", _GEGLU_BLOCK_M), ("ROWS", _GEGLU_ROWS), ("EVEN_W", width % _GEGLU_BLOCK_M == 0)),
+                num_warps=_GEGLU_WARPS,
+            )
+        return dgu
+
+
+def fused_geglu(gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
+    """Bit-exact ``gelu(gate, approximate='tanh') * up`` using width-matched tiles and direct Triton C-launch."""
+    if gate.is_cuda and up.is_cuda and gate.dtype == up.dtype and gate.dtype in _SUPPORTED_DTYPES:
+        return _FusedGeGLU.apply(gate, up)
+    return torch.nn.functional.gelu(gate, approximate="tanh") * up
+
+
+def fused_geglu_packed(gate_up: torch.Tensor) -> torch.Tensor:
+    """Bit-exact ``gelu(gate, approximate='tanh') * up`` over packed ``[gate | up]`` via direct Triton C-launch."""
+    if gate_up.is_cuda and gate_up.dtype in _SUPPORTED_DTYPES and gate_up.shape[-1] % 2 == 0:
+        return _FusedGeGLUPacked.apply(gate_up)
+    gate, up = gate_up.chunk(2, dim=-1)
+    return torch.nn.functional.gelu(gate, approximate="tanh") * up
+
+
+def warm_gemma4_norm_kernels(
+    hidden_size: int,
+    *,
+    dtype: torch.dtype,
+    device: torch.device | None = None,
+    mlp_width: int | None = None,
+) -> None:
+    """Compile Gemma 4 norm, GeGLU, and residual-add-scale kernels at load so no rank compiles mid-step."""
     if device is None:
         if not torch.cuda.is_available():
             return
@@ -597,3 +804,9 @@ def warm_gemma4_norm_kernels(hidden_size: int, *, dtype: torch.dtype, device: to
     r = torch.zeros((4, hidden_size), dtype=dtype, device=device, requires_grad=True)
     h = torch.zeros((4, hidden_size), dtype=dtype, device=device, requires_grad=True)
     fused_residual_add_scale(r, h, rr).sum().backward()
+    if mlp_width is not None and mlp_width > 0:
+        g = torch.zeros((4, mlp_width), dtype=dtype, device=device, requires_grad=True)
+        u = torch.zeros((4, mlp_width), dtype=dtype, device=device, requires_grad=True)
+        fused_geglu(g, u).sum().backward()
+        gu = torch.zeros((4, 2 * mlp_width), dtype=dtype, device=device, requires_grad=True)
+        fused_geglu_packed(gu).sum().backward()

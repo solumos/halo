@@ -8,7 +8,13 @@ import torch
 from transformers import Gemma4ForCausalLM, Gemma4TextConfig
 from transformers.models.gemma4 import modeling_gemma4
 
-from halo.kernels.gemma4_norms import fused_residual_add_scale, supports_triple_rmsnorm, triple_rmsnorm
+from halo.kernels.gemma4_norms import (
+    fused_geglu,
+    fused_geglu_packed,
+    fused_residual_add_scale,
+    supports_triple_rmsnorm,
+    triple_rmsnorm,
+)
 from halo.models.families.gemma4 import (
     UPSTREAM_ATTENTION_FORWARD,
     UPSTREAM_DECODER_LAYER_FORWARD,
@@ -83,6 +89,14 @@ def test_triple_rmsnorm_router_scale_and_residual_add_scale_and_stacked_linear()
         torch.testing.assert_close(x_s.grad, x_r.grad, rtol=rtol, atol=atol)
         torch.testing.assert_close(wa.grad, wa_r.grad, rtol=rtol, atol=atol)
         torch.testing.assert_close(wb.grad, wb_r.grad, rtol=rtol, atol=atol)
+
+    g_in = torch.randn(3, 5, 32, dtype=torch.bfloat16, requires_grad=True)
+    u_in = torch.randn(3, 5, 32, dtype=torch.bfloat16, requires_grad=True)
+    y_sep = fused_geglu(g_in, u_in)
+    y_sep_ref = torch.nn.functional.gelu(g_in.detach(), approximate="tanh") * u_in.detach()
+    assert torch.equal(y_sep, y_sep_ref)
+    gu_in = torch.cat((g_in.detach(), u_in.detach()), dim=-1).requires_grad_(True)
+    assert torch.equal(fused_geglu_packed(gu_in), y_sep_ref)
 
 
 def test_supports_triple_rmsnorm_rejects_cpu_and_kill_switch(monkeypatch):

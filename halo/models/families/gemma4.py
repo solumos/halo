@@ -10,7 +10,7 @@ from torch.autograd.function import once_differentiable
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 from transformers.models.gemma4 import modeling_gemma4
 
-from halo.env import uses_gemma4_fused_gate_up
+from halo.env import uses_gemma4_fused_gate_up, uses_gemma4_fused_layer
 from halo.kernels.fused_glu import GluCombine
 from halo.kernels.fused_rotary import (
     fused_rotary_bshd_to_bhsd,
@@ -20,6 +20,8 @@ from halo.kernels.fused_rotary import (
     warm_fused_rotary_kernels,
 )
 from halo.kernels.gemma4_norms import (
+    fused_geglu,
+    fused_geglu_packed,
     fused_residual_add_scale,
     supports_triple_rmsnorm,
     triple_rmsnorm,
@@ -174,8 +176,8 @@ def _gemma4_attention_forward(
 
 
 def _run_gemma4_mlp(mlp: nn.Module, x: torch.Tensor) -> torch.Tensor:
-    """Run ``Gemma4TextMLP`` with fused ``[gate_proj; up_proj]`` + ``GluCombine.packed`` on large CUDA batches."""
-    if x.is_cuda and uses_gemma4_fused_gate_up() and (x.numel() // x.shape[-1]) >= _FUSED_GATE_UP_MIN_ROWS:
+    """Run ``Gemma4TextMLP`` with direct C-launched bit-exact GeGLU (and fused ``[gate_proj; up_proj]`` at >=4k rows)."""
+    if x.is_cuda and uses_gemma4_fused_layer():
         gate = getattr(mlp, "gate_proj", None)
         up = getattr(mlp, "up_proj", None)
         combine = getattr(mlp, _GLU_MUL_ATTR, None)
@@ -183,6 +185,7 @@ def _run_gemma4_mlp(mlp: nn.Module, x: torch.Tensor) -> torch.Tensor:
             type(gate) is nn.Linear
             and type(up) is nn.Linear
             and isinstance(combine, GluCombine)
+            and combine.name == "gelu_tanh"
             and gate.bias is None
             and up.bias is None
             and x.dtype == gate.weight.dtype
@@ -195,7 +198,9 @@ def _run_gemma4_mlp(mlp: nn.Module, x: torch.Tensor) -> torch.Tensor:
             and not up._forward_hooks
             and not up._forward_pre_hooks
         ):
-            return mlp.down_proj(combine.packed(_FusedStackedLinear.apply(x, gate.weight, up.weight)))
+            if uses_gemma4_fused_gate_up() and (x.numel() // x.shape[-1]) >= _FUSED_GATE_UP_MIN_ROWS:
+                return mlp.down_proj(fused_geglu_packed(_FusedStackedLinear.apply(x, gate.weight, up.weight)))
+            return mlp.down_proj(fused_geglu(gate(x), up(x)))
     return mlp(x)
 
 
@@ -313,6 +318,7 @@ def _warm_gemma4_kernels(model: torch.nn.Module) -> None:
     layer_cls = modeling_gemma4.Gemma4TextDecoderLayer
     head_dims: set[int] = set()
     hidden_sizes: set[int] = set()
+    mlp_width: int | None = None
     dtype: torch.dtype | None = None
     device: torch.device | None = None
     for module in model.modules():
@@ -323,11 +329,15 @@ def _warm_gemma4_kernels(model: torch.nn.Module) -> None:
                 dtype, device = weight.dtype, weight.device
         elif isinstance(module, layer_cls):
             hidden_sizes.add(int(module.hidden_size))
+            if mlp_width is None:
+                gate = getattr(getattr(module, "mlp", None), "gate_proj", None)
+                if isinstance(gate, nn.Linear):
+                    mlp_width = int(gate.out_features)
     if device is not None and dtype is not None:
         if head_dims:
             warm_fused_rotary_kernels(tuple(head_dims), dtype=dtype, device=device)
         for hidden_size in sorted(hidden_sizes):
-            warm_gemma4_norm_kernels(hidden_size, dtype=dtype, device=device)
+            warm_gemma4_norm_kernels(hidden_size, dtype=dtype, device=device, mlp_width=mlp_width)
 
 
 def apply_gemma4_patches() -> None:
