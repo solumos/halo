@@ -311,9 +311,9 @@ def test_gpt_oss_model_inter_layer_chaining_and_guards(monkeypatch):
     input_ids = torch.randint(0, 64, (2, 6))
     attn_mask = torch.ones((2, 6), dtype=torch.long)
 
-    # Reference output with chaining disabled.
+    # Reference output with chaining disabled (training mode: use_cache=False).
     monkeypatch.setenv("HALO_GPTOSS_RESIDUAL_NORM", "0")
-    ref_out = model.model(input_ids=input_ids, attention_mask=attn_mask, output_router_logits=True)
+    ref_out = model.model(input_ids=input_ids, attention_mask=attn_mask, use_cache=False, output_router_logits=True)
     ref_hidden = ref_out.last_hidden_state.detach().clone()
     ref_router = tuple(r.detach().clone() for r in ref_out.router_logits)
 
@@ -333,7 +333,7 @@ def test_gpt_oss_model_inter_layer_chaining_and_guards(monkeypatch):
     monkeypatch.setattr(gpt_oss_family, "residual_add_rms_norm", fake_res_norm)
 
     # 2 layers: 2 post-attn norms + 1 inter-layer input norm + 1 final model.norm = 4 fused calls.
-    out = model.model(input_ids=input_ids, attention_mask=attn_mask, output_router_logits=True)
+    out = model.model(input_ids=input_ids, attention_mask=attn_mask, use_cache=False, output_router_logits=True)
     assert len(fused_calls) == 4, fused_calls
     assert isinstance(out.last_hidden_state, torch.Tensor)
     torch.testing.assert_close(out.last_hidden_state, ref_hidden, atol=1e-5, rtol=1e-5)
@@ -342,12 +342,17 @@ def test_gpt_oss_model_inter_layer_chaining_and_guards(monkeypatch):
         torch.testing.assert_close(got_r, ref_r, atol=1e-5, rtol=1e-5)
     out.last_hidden_state.sum().backward()
 
+    # use_cache=True disables inter-layer tuple chaining cleanly (2 post-attn calls only).
+    fused_calls.clear()
+    model.model(input_ids=input_ids, attention_mask=attn_mask, use_cache=True)
+    assert len(fused_calls) == 2, fused_calls
+
     # Pipeline non-last stage replaces self.norm with nn.Identity(): last layer must return a plain Tensor (3 calls).
     fused_calls.clear()
     orig_norm = model.model.norm
     model.model.norm = torch.nn.Identity()
     try:
-        pp_out = model.model(input_ids=input_ids, attention_mask=attn_mask)
+        pp_out = model.model(input_ids=input_ids, attention_mask=attn_mask, use_cache=False)
         assert isinstance(pp_out.last_hidden_state, torch.Tensor)
         assert len(fused_calls) == 3, fused_calls
     finally:
@@ -355,7 +360,7 @@ def test_gpt_oss_model_inter_layer_chaining_and_guards(monkeypatch):
 
     # output_hidden_states=True disables inter-layer tuple handoff (2 post-attn calls only) and records 3 hidden states.
     fused_calls.clear()
-    hs_out = model.model(input_ids=input_ids, attention_mask=attn_mask, output_hidden_states=True)
+    hs_out = model.model(input_ids=input_ids, attention_mask=attn_mask, use_cache=False, output_hidden_states=True)
     assert len(fused_calls) == 2, fused_calls
     assert len(hs_out.hidden_states) == 3
 
@@ -363,7 +368,7 @@ def test_gpt_oss_model_inter_layer_chaining_and_guards(monkeypatch):
     fused_calls.clear()
     model.model.layers[0].gradient_checkpointing = True
     try:
-        model.model(input_ids=input_ids, attention_mask=attn_mask)
+        model.model(input_ids=input_ids, attention_mask=attn_mask, use_cache=False)
         assert len(fused_calls) == 2, fused_calls
     finally:
         model.model.layers[0].gradient_checkpointing = False
@@ -372,7 +377,7 @@ def test_gpt_oss_model_inter_layer_chaining_and_guards(monkeypatch):
     fused_calls.clear()
     hook = model.model.layers[1].register_forward_hook(lambda m, i, o: o)
     try:
-        model.model(input_ids=input_ids, attention_mask=attn_mask)
+        model.model(input_ids=input_ids, attention_mask=attn_mask, use_cache=False)
         assert len(fused_calls) == 2, fused_calls
     finally:
         hook.remove()
@@ -397,9 +402,9 @@ def test_gpt_oss_model_inter_layer_chaining_and_guards(monkeypatch):
     )
     all_ones = torch.ones((2, 6), dtype=torch.long)
     ensure_flash_mask_memo(all_ones, torch.tensor(True))
-    fa_model.model(input_ids=input_ids, attention_mask=all_ones)
+    fa_model.model(input_ids=input_ids, attention_mask=all_ones, use_cache=False)
     assert mask_builders_called == []
-    fa_model.model(input_ids=input_ids, attention_mask=None)
+    fa_model.model(input_ids=input_ids, attention_mask=None, use_cache=False)
     assert mask_builders_called == []
 
 
