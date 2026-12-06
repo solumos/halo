@@ -44,11 +44,11 @@ def _head_tile(head_dim: int, max_heads: int = 0) -> int:
 
 
 def _select_o_lora_split_h(n_tokens: int, n_heads: int, block_m: int = 16) -> int:
-    """Split heads across CTAs when token count alone under-saturates SMs (T <= 4096 at BLOCK_M=16)."""
+    """Split heads across CTAs to reach ~1024 CTAs (6-8 CTAs/SM on H200/B300): SPLIT_H=4 at T<=4096, 2 at T>4096."""
     m_ctas = triton.cdiv(n_tokens, block_m)
-    if m_ctas >= 512 or n_heads < 32:
+    if n_heads < 32:
         return 1
-    want = 4 if m_ctas <= 128 else 2
+    want = 4 if m_ctas <= 256 else 2
     while want > 1 and (n_heads % want != 0 or n_heads // want < 16):
         want //= 2
     return want

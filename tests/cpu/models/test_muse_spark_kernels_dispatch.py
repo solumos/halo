@@ -211,8 +211,8 @@ def test_apply_muse_spark_patches_is_idempotent_on_decoder_layer():
 def test_select_o_lora_split_h_policy():
     assert ms_kernels._select_o_lora_split_h(1024, 128) == 4
     assert ms_kernels._select_o_lora_split_h(2048, 128) == 4
-    assert ms_kernels._select_o_lora_split_h(4096, 128) == 2
-    assert ms_kernels._select_o_lora_split_h(8192, 128) == 1
+    assert ms_kernels._select_o_lora_split_h(4096, 128) == 4
+    assert ms_kernels._select_o_lora_split_h(8192, 128) == 2
     assert ms_kernels._select_o_lora_split_h(1024, 24) == 1
     assert ms_kernels._select_o_lora_split_h(1024, 48) == 2
 
