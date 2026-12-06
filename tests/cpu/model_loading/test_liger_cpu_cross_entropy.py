@@ -410,9 +410,22 @@ def test_lce_forward_strips_use_token_scaling_and_loss_kwargs_before_model(monke
     seen_loss_kwargs: list[dict] = []
 
     class _InnerModel:
-        def forward(self, input_ids=None, attention_mask=None, position_ids=None, inputs_embeds=None, use_cache=None, cache=None, **kwargs):
+        def forward(
+            self,
+            input_ids=None,
+            attention_mask=None,
+            position_ids=None,
+            inputs_embeds=None,
+            use_cache=None,
+            cache=None,
+            **kwargs,
+        ):
             seen_model_kwargs.append(dict(kwargs))
-            return type("Out", (), {"last_hidden_state": torch.zeros(1, 4, 8), "cache": None, "hidden_states": None, "attentions": None})()
+            return type(
+                "Out",
+                (),
+                {"last_hidden_state": torch.zeros(1, 4, 8), "cache": None, "hidden_states": None, "attentions": None},
+            )()
 
         __call__ = forward
 
