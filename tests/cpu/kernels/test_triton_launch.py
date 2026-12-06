@@ -120,27 +120,29 @@ def test_direct_launch_caches_on_aligned_hit_and_bypasses_on_unaligned_or_hooks(
     triton_launch.launch_triton_kernel(fake_jit, (0, 2), key, 0, 0, (t0, 4096), {"BLOCK_H": 4096, "EVEN_H": True})
     assert len(calls) == 5
 
-    # try_launch_triton_cached hits directly without constexpr_kwargs.
+    # try_direct_launch and try_launch_triton_cached hit directly without constexpr_kwargs.
+    assert triton_launch.try_direct_launch(fake_jit, 16, 2, 1, key, 0, 0, (t0, 4096))
+    assert len(calls) == 6 and calls[5][0] == "c_launch" and calls[5][1][:3] == (16, 2, 1)
     assert triton_launch.try_launch_triton_cached(fake_jit, (16,), key, 0, 0, (t0, 4096))
-    assert len(calls) == 6 and calls[5][0] == "c_launch"
+    assert len(calls) == 7 and calls[6][0] == "c_launch"
 
     # Clearing Triton's device_caches or its binary dict invalidates the cached direct launcher cleanly.
     fake_jit.device_caches.clear()
-    assert not triton_launch.try_launch_triton_cached(fake_jit, (16,), key, 0, 0, (t0, 4096))
+    assert not triton_launch.try_direct_launch(fake_jit, 16, 1, 1, key, 0, 0, (t0, 4096))
     triton_launch.launch_triton_kernel(fake_jit, (16,), key, 0, 0, (t0, 4096), {"BLOCK_H": 4096, "EVEN_H": True})
-    assert len(calls) == 7 and calls[6][0] == "jit_fallback"
+    assert len(calls) == 8 and calls[7][0] == "jit_fallback"
     assert triton_launch.try_launch_triton_cached(fake_jit, (16,), key, 0, 0, (t0, 4096))
-    assert len(calls) == 8 and calls[7][0] == "c_launch"
+    assert len(calls) == 9 and calls[8][0] == "c_launch"
 
     fake_jit.device_caches[0][0].clear()
     assert not triton_launch.try_launch_triton_cached(fake_jit, (16,), key, 0, 0, (t0, 4096))
     triton_launch.launch_triton_kernel(fake_jit, (16,), key, 0, 0, (t0, 4096), {"BLOCK_H": 4096, "EVEN_H": True})
-    assert len(calls) == 9 and calls[8][0] == "jit_fallback"
+    assert len(calls) == 10 and calls[9][0] == "jit_fallback"
 
     # Clearing the cache forces a JIT miss again.
     triton_launch.clear_triton_launch_cache()
     triton_launch.launch_triton_kernel(fake_jit, (32,), key, 0, 0, (t0, 4096), {"BLOCK_H": 4096, "EVEN_H": True})
-    assert len(calls) == 10 and calls[9][0] == "jit_fallback"
+    assert len(calls) == 11 and calls[10][0] == "jit_fallback"
     triton_launch.clear_triton_launch_cache()
 
 

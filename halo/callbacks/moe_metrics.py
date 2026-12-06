@@ -383,7 +383,9 @@ class MoEMetricsCallback(MoELoadMetricsBase):
         if self._wiring_declined:
             return
         counters = self._counters
-        self._count_step(state.global_step, counters)
+        uniform_spec = _uniform_layer_spec(counters)
+        stacked_counters = torch.stack(tuple(c.detach() for c in counters)) if uniform_spec is not None else None
+        self._count_step(state.global_step, stacked_counters if stacked_counters is not None else counters)
         # The gate reads rank-uniform trainer state, so no rank can skip the collective below.
         if state.global_step % self.log_every_n_steps != 0:
             self._reset_counters()
@@ -392,14 +394,17 @@ class MoEMetricsCallback(MoELoadMetricsBase):
         # Rank-uniform: a rank whose hook captured nothing still joins with the same shape or its peers hang, and on
         # its CUDA device since NCCL rejects CPU tensors. Once wired hooks agree on a shape (including (0, 0) on a
         # real training step where routing bypasses the HF routers), reuse it to avoid a per-step all-reduce + sync.
-        active = [c for c in counters if c is not None]
-        device = active[0].device if active else current_device()
+        if uniform_spec is not None:
+            active_len, active_max_e, device = uniform_spec
+        else:
+            active = [c for c in counters if c is not None]
+            device = active[0].device if active else current_device()
+            active_len = len(counters)
+            active_max_e = max((c.shape[0] for c in active), default=0)
         if self._agreed_shape is not None:
             num_layers, max_e = self._agreed_shape
         else:
-            num_layers, max_e = rank_max(
-                [len(counters), max((c.shape[0] for c in active), default=0)], group=self.reduce_group
-            )
+            num_layers, max_e = rank_max([active_len, active_max_e], group=self.reduce_group)
             if self._hook_handles and ((num_layers > 0 and max_e > 0) or state.global_step >= 1):
                 self._agreed_shape = (num_layers, max_e)
 
@@ -417,10 +422,8 @@ class MoEMetricsCallback(MoELoadMetricsBase):
                     )
             return
 
-        if len(counters) == num_layers and all(
-            c is not None and c.shape == (max_e,) and c.device == device for c in counters
-        ):
-            stacked = torch.stack(counters).to(dtype=torch.float32)
+        if stacked_counters is not None and stacked_counters.shape == (num_layers, max_e):
+            stacked = stacked_counters.to(dtype=torch.float32)
         else:
             stacked = torch.zeros(num_layers, max_e, device=device, dtype=torch.float32)
             for i, c in enumerate(counters):

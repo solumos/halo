@@ -307,5 +307,112 @@ def test_upstream_lce_pre_forward_hoist_orders_sync_and_clears_stash(monkeypatch
     assert cross_entropy._stashed_precomputed_active is None
 
 
+def test_flce_budget_h200_xl_and_stepdown(monkeypatch):
+    """141 GiB Hopper GPUs get the 2 GiB FLCE logits budget when >= 8 GiB is free and step down cleanly when tight."""
+    cross_entropy._device_total_memory.cache_clear()
+    h200_total = 141 * 1024**3
+    monkeypatch.setattr(cross_entropy, "_device_total_memory", lambda idx: h200_total)
+    cases = [
+        (40 * 1024**3, cross_entropy._FLCE_XL_VRAM_LOGITS_BUDGET_BYTES),
+        (5 * 1024**3, cross_entropy._FLCE_LARGE_VRAM_LOGITS_BUDGET_BYTES),
+        (2 * 1024**3, cross_entropy._FLCE_LOGITS_BUDGET_BYTES),
+        (1024 * 1024**2, cross_entropy._FLCE_LOW_VRAM_BUDGET_BYTES),
+        (512 * 1024**2, cross_entropy._FLCE_TIGHT_VRAM_BUDGET_BYTES),
+    ]
+    for free_bytes, expected in cases:
+        monkeypatch.setattr(torch.cuda, "mem_get_info", lambda idx, f=free_bytes: (f, h200_total))
+        assert cross_entropy._flce_logits_budget_bytes(0, weight_requires_grad=True) == expected
+
+
+def test_async_active_rows_resolve_and_scatter_ce_kernels():
+    """``_AsyncActiveRows.resolve`` recycles its pinned count buffer; ``_scatter_valid_indices_kernel`` and the peeled
+    reverse-Pass-2 ``_softcap_scale_ce_kernel`` match PyTorch references on even, uneven, and sub-block vocab sizes."""
+    # _AsyncActiveRows resolve + pinned buffer pool recycling
+    synced = []
+
+    class _FakeEvent:
+        def synchronize(self):
+            synced.append(True)
+
+    out_idx = torch.tensor([1, 3, 5, 0, 0], dtype=torch.int64)
+    host_buf = torch.tensor(3, dtype=torch.int32)
+    pool = cross_entropy._active_row_pinned_pool.setdefault(99, [])
+    pool.clear()
+    handle = cross_entropy._AsyncActiveRows(
+        out_idx, host_buf, _FakeEvent(), 99, 5, torch.zeros(5, dtype=torch.int64), torch.zeros(5, dtype=torch.int32)
+    )
+    active, n_valid = handle.resolve()
+    assert synced == [True] and n_valid == 3 and torch.equal(active, torch.tensor([1, 3, 5], dtype=torch.int64))
+    assert handle.resolve() == (active, 3) and len(synced) == 1
+    assert pool == [host_buf]
+    pool.clear()
+
+    # TRITON_INTERPRET parity for _scatter_valid_indices_kernel + peeled reverse-Pass-2 _softcap_scale_ce_kernel
+    script = r"""
+import torch
+import torch.nn.functional as F
+from halo.model_loading.liger.cross_entropy import _scatter_valid_indices_kernel, _softcap_scale_ce_kernel
+
+# 1. _scatter_valid_indices_kernel matches torch.nonzero across multiple blocks.
+targets = torch.tensor([-100, 3, -100, 0, 7, 9, -100, 1, -100, 2, 4, -100, 6, 8, -100, 5, 11, -100, 13], dtype=torch.int64)
+cumsum = (targets != -100).to(torch.int32).cumsum(0)
+out_idx = torch.full_like(targets, -999)
+_scatter_valid_indices_kernel[(3,)](targets, cumsum, out_idx, targets.numel(), -100, BLOCK_SIZE=8)
+n_valid = int(cumsum[-1].item())
+expected_idx = torch.nonzero(targets != -100, as_tuple=False).squeeze(-1)
+assert n_valid == expected_idx.numel() and torch.equal(out_idx[:n_valid], expected_idx)
+
+# 2. Peeled Pass-1 + reverse Pass-2 _softcap_scale_ce_kernel on even (48), uneven (50), and sub-block (10) vocabs.
+torch.manual_seed(42)
+for n_cols, even_cols in ((48, True), (50, False), (10, False)):
+    for softcap in (None, 30.0):
+        logits = torch.randn(5, n_cols, dtype=torch.float32)
+        y = torch.tensor([0, n_cols - 1, min(16, n_cols - 1), -100, n_cols // 2], dtype=torch.int64)
+        ref_x = logits.clone().detach().requires_grad_(True)
+        eff = softcap * torch.tanh(ref_x / softcap) if softcap is not None else ref_x
+        ref_loss = F.cross_entropy(eff, y, ignore_index=-100, reduction="none")
+        ref_loss.sum().backward()
+
+        x = logits.clone()
+        loss_1d = torch.empty(5, dtype=torch.float32)
+        acc_1d = torch.empty(5, dtype=torch.float32)
+        pred_1d = torch.empty(5, dtype=torch.int64)
+        _softcap_scale_ce_kernel[(5,)](
+            X_ptr=x,
+            X_stride=n_cols,
+            Y_ptr=y,
+            Y_stride=1,
+            loss_ptr=loss_1d,
+            loss_stride=1,
+            token_accuracy_ptr=acc_1d,
+            token_accuracy_stride=1,
+            predicted_tokens_ptr=pred_1d,
+            predicted_tokens_stride=1,
+            n_cols=n_cols,
+            ignore_index=-100,
+            softcap=0.0 if softcap is None else softcap,
+            logit_scale=1.0,
+            inv_softcap=0.0 if softcap is None else (1.0 / softcap),
+            HAS_SOFTCAP=softcap is not None,
+            HAS_LOGIT_SCALE=False,
+            NO_IGNORE=False,
+            EVEN_COLS=even_cols,
+            RETURN_TOKEN_ACCURACY=True,
+            RETURN_PREDICTED_TOKENS=False,
+            HAS_GRADIENTS=True,
+            BLOCK_SIZE=16,
+        )
+        assert torch.allclose(loss_1d, ref_loss.detach(), atol=1e-5, rtol=1e-5), (n_cols, softcap, loss_1d, ref_loss)
+        assert torch.allclose(x, ref_x.grad, atol=1e-5, rtol=1e-5), (n_cols, softcap, (x - ref_x.grad).abs().max())
+        expected_acc = ((eff.detach().argmax(dim=-1) == y) & (y != -100)).to(torch.float32)
+        assert torch.equal(acc_1d, expected_acc), (n_cols, softcap, acc_1d, expected_acc)
+print("ROUND2A_FLCE_KERNELS_PASS")
+"""
+    env = {**os.environ, "TRITON_INTERPRET": "1"}
+    proc = subprocess.run([sys.executable, "-c", script], env=env, capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    assert "ROUND2A_FLCE_KERNELS_PASS" in proc.stdout
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
