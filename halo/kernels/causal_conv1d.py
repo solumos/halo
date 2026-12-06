@@ -350,19 +350,19 @@ def is_causal_conv1d_supported(
         return False
     if x.ndim != 3 or weight.ndim != 2 or weight.shape != (x.shape[2], _CONV_WIDTH):
         return False
-    if bias is not None:
-        if (
-            type(bias.data) is not torch.Tensor
-            or not bias.is_cuda
-            or bias.device != x.device
-            or bias.dtype != weight.dtype
-            or bias.ndim != 1
-            or bias.shape[0] != x.shape[2]
-        ):
-            return False
-    if seq_idx is not None:
-        if type(seq_idx.data) is not torch.Tensor or seq_idx.device != x.device or seq_idx.shape != x.shape[:2]:
-            return False
+    if bias is not None and (
+        type(bias.data) is not torch.Tensor
+        or not bias.is_cuda
+        or bias.device != x.device
+        or bias.dtype != weight.dtype
+        or bias.ndim != 1
+        or bias.shape[0] != x.shape[2]
+    ):
+        return False
+    if seq_idx is not None and (
+        type(seq_idx.data) is not torch.Tensor or seq_idx.device != x.device or seq_idx.shape != x.shape[:2]
+    ):
+        return False
     return True
 
 

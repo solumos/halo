@@ -215,7 +215,7 @@ def _chunk_cumsum_fwd_kernel(
 
     A_raw = tl.load(A_ptr + offs_h, mask=mask_h, other=0.0).to(tl.float32)
     A_val = tl.where(a_is_log != 0, -tl.exp(tl.where(a_is_log != 0, A_raw, 0.0)), A_raw)
-    if IS_FP32:
+    if IS_FP32:  # noqa: SIM108
         dA = (dt_val * A_val[:, None]).to(tl.float64)
     else:
         # Store dA_cs in base-2 log units so downstream decay sites use native single-op exp2.
@@ -1445,7 +1445,7 @@ def _chunk_cumsum_bwd_kernel(
 
     ddt = tl.zeros((BLOCK_H, Q_PAD), dtype=tl.float32)
     for k in tl.static_range(K_DT):
-        if k < K_DT_B3:
+        if k < K_DT_B3:  # noqa: SIM108
             dt_mask = mask_hq & (offs_q[None, :] < (k + 1) * BLOCK_Q3)
         else:
             dt_mask = mask_hq
@@ -1520,7 +1520,6 @@ def mamba2_ssd_forward(
     is_fp32 = x.dtype == torch.float32
     stages = 2 if is_fp32 else 3
     dstate_cap = 64 if is_fp32 else 128
-    dstate_bk_cap = 64 if is_fp32 else 32
 
     x, x_sl = _ensure_token_strided(x)
     dt_raw, dt_sl = _ensure_token_strided(dt_raw)
