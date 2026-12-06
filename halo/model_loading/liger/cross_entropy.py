@@ -951,7 +951,7 @@ def _softcap_scale_ce_kernel(
                 else:
                     dx = tl.where(cols == y, dx - target_sub, dx)
             if HAS_DLOGITS_SCALE:
-                if HAS_SOFTCAP:
+                if HAS_SOFTCAP:  # noqa: SIM114
                     dx = dx * d_scale
                 elif not use_log2_shift:
                     dx = dx * d_scale
