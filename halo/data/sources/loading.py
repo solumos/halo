@@ -139,9 +139,8 @@ def _has_nullable_struct_child(array: pa.Array | pa.ChunkedArray) -> bool:
             pa.types.is_list(chunk.type)
             or pa.types.is_large_list(chunk.type)
             or pa.types.is_fixed_size_list(chunk.type)
-        ):
-            if _has_nullable_struct_child(chunk.values):
-                return True
+        ) and _has_nullable_struct_child(chunk.values):
+            return True
     return False
 
 
