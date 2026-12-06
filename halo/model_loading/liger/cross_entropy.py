@@ -41,7 +41,11 @@ from transformers.loss import loss_utils
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX, chunked_token_sum, cross_entropy_sum, logit_chunk_rows
 from halo.kernels.lowp.frozen_bank import evict_persistent_for_headroom
 from halo.kernels.triton_launch import launch_triton_kernel, try_direct_launch
-from halo.models.attention.backend_setup import ensure_flash_mask_memo, resolve_flash_mask_check
+from halo.models.attention.backend_setup import (
+    ensure_flash_mask_memo,
+    resolve_flash_mask_check,
+    start_async_flash_mask_check,
+)
 from halo.models.attention.inkling2_relative_flex import scoped_mask_probe, scoped_text_only_input_ids
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.head_transform import HeadTransform, resolve_head_transform, resolve_head_transform_spec
@@ -67,6 +71,11 @@ _FLCE_FROZEN_HEAD_XL_BUDGET_BYTES = 4 * 1024 * 1024 * 1024
 _FLCE_FROZEN_HEAD_XL_MIN_FREE_BYTES = 12 * 1024 * 1024 * 1024
 _FLCE_LARGE_VRAM_LOGITS_BUDGET_BYTES = 1024 * 1024 * 1024
 _FLCE_XL_VRAM_LOGITS_BUDGET_BYTES = 2048 * 1024 * 1024
+_FLCE_XXL_VRAM_LOGITS_BUDGET_BYTES = 4096 * 1024 * 1024
+_FLCE_TRAINED_LARGE_VRAM_THRESHOLD_BYTES = 135 * 1024**3
+_FLCE_TRAINED_LARGE_MIN_FREE_BYTES = 3 * 1024 * 1024 * 1024
+_FLCE_TRAINED_XL_MIN_FREE_BYTES = 8 * 1024 * 1024 * 1024
+_FLCE_TRAINED_XXL_MIN_FREE_BYTES = 20 * 1024 * 1024 * 1024
 _FLCE_APPLICABLE_PARAMS = frozenset(inspect.signature(_UPSTREAM_FLCE).parameters)
 _SCALE_BLOCK_SIZE = 4096
 _SCALE_COLS_PER_CTA = 16384
@@ -89,7 +98,7 @@ _UPSTREAM_LCE_HOIST_ATTR = "_halo_upstream_lce_hoist"
 
 # Single-step handoff from an upstream Liger ``lce_forward`` pre-forward hoist into ``liger_fused_linear_cross_entropy``,
 # keyed on ``(data_ptr, numel, device)`` and cleared in ``finally`` so a stale entry can never match another tensor.
-_stashed_precomputed_active: tuple[int, int, torch.device, torch.Tensor | None, int | None] | None = None
+_stashed_precomputed_active: tuple[int, int, torch.device, object, int | None] | None = None
 _compact_lock = threading.Lock()
 _compact_streams: dict[int, torch.cuda.Stream] = {}
 _compact_host_rings: dict[int, list[tuple[torch.Tensor, torch.cuda.Event, bool]]] = {}
@@ -276,6 +285,11 @@ def _fast_tanh(x):
     return tl.inline_asm_elementwise(
         "tanh.approx.f32 $0, $1;", "=f,f", [x.to(tl.float32)], dtype=tl.float32, is_pure=True, pack=1
     )
+
+
+@functools.cache
+def _device_total_memory(device_index: int) -> int:
+    return torch.cuda.get_device_properties(device_index).total_memory
 
 
 @functools.cache
@@ -1566,25 +1580,37 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
             and torch.cuda.get_sync_debug_mode() == 0
         ):
             cached_free = max(0, torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device))
-            can_upgrade = not weight_needs_grad and full_logits_bytes > _FLCE_LOGITS_BUDGET_BYTES
-            want_large = can_upgrade and full_logits_bytes > _FLCE_FROZEN_HEAD_LOGITS_BUDGET_BYTES
-            # Restrict the 4 GiB XL tier to custom int64-indexed CE so upstream Liger CE never reaches >= 2^31 elements.
-            want_xl = use_custom_ce and want_large and full_logits_bytes > _FLCE_FROZEN_HEAD_LARGE_BUDGET_BYTES
-            min_cached = (
-                _FLCE_FROZEN_HEAD_XL_MIN_FREE_BYTES
-                if want_xl
-                else (
-                    _FLCE_FROZEN_HEAD_LARGE_MIN_FREE_BYTES
-                    if want_large
-                    else (_FLCE_FROZEN_HEAD_MIN_FREE_BYTES if can_upgrade else _FLCE_LOW_VRAM_MIN_FREE_BYTES)
+            if not weight_needs_grad:
+                can_upgrade = full_logits_bytes > _FLCE_LOGITS_BUDGET_BYTES
+                up_med_budget, up_med_min = _FLCE_FROZEN_HEAD_LOGITS_BUDGET_BYTES, _FLCE_FROZEN_HEAD_MIN_FREE_BYTES
+                up_large_budget, up_large_min = (
+                    _FLCE_FROZEN_HEAD_LARGE_BUDGET_BYTES,
+                    _FLCE_FROZEN_HEAD_LARGE_MIN_FREE_BYTES,
                 )
+                up_xl_budget, up_xl_min = _FLCE_FROZEN_HEAD_XL_BUDGET_BYTES, _FLCE_FROZEN_HEAD_XL_MIN_FREE_BYTES
+            else:
+                device_idx = device.index if device.index is not None else torch.cuda.current_device()
+                can_upgrade = (
+                    full_logits_bytes > _FLCE_LOGITS_BUDGET_BYTES
+                    and _device_total_memory(device_idx) >= _FLCE_TRAINED_LARGE_VRAM_THRESHOLD_BYTES
+                )
+                up_med_budget, up_med_min = _FLCE_LARGE_VRAM_LOGITS_BUDGET_BYTES, _FLCE_TRAINED_LARGE_MIN_FREE_BYTES
+                up_large_budget, up_large_min = _FLCE_XL_VRAM_LOGITS_BUDGET_BYTES, _FLCE_TRAINED_XL_MIN_FREE_BYTES
+                up_xl_budget, up_xl_min = _FLCE_XXL_VRAM_LOGITS_BUDGET_BYTES, _FLCE_TRAINED_XXL_MIN_FREE_BYTES
+            want_large = can_upgrade and full_logits_bytes > up_med_budget
+            # Restrict the 4 GiB XL tier to custom int64-indexed CE so upstream Liger CE never reaches >= 2^31 elements.
+            want_xl = use_custom_ce and want_large and full_logits_bytes > up_large_budget
+            min_cached = (
+                up_xl_min
+                if want_xl
+                else (up_large_min if want_large else (up_med_min if can_upgrade else _FLCE_LOW_VRAM_MIN_FREE_BYTES))
             )
-            if want_xl and cached_free >= _FLCE_FROZEN_HEAD_XL_MIN_FREE_BYTES:
-                logits_budget = _FLCE_FROZEN_HEAD_XL_BUDGET_BYTES
-            elif want_large and not want_xl and cached_free >= _FLCE_FROZEN_HEAD_LARGE_MIN_FREE_BYTES:
-                logits_budget = _FLCE_FROZEN_HEAD_LARGE_BUDGET_BYTES
-            elif can_upgrade and not want_large and cached_free >= _FLCE_FROZEN_HEAD_MIN_FREE_BYTES:
-                logits_budget = _FLCE_FROZEN_HEAD_LOGITS_BUDGET_BYTES
+            if want_xl and cached_free >= up_xl_min:
+                logits_budget = up_xl_budget
+            elif want_large and not want_xl and cached_free >= up_large_min:
+                logits_budget = up_large_budget
+            elif can_upgrade and not want_large and cached_free >= up_med_min:
+                logits_budget = up_med_budget
             elif cached_free < min_cached:
                 cuda_free, _ = torch.cuda.mem_get_info(device)
                 live_free = cached_free + cuda_free
@@ -1598,12 +1624,12 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
                     cached_free = max(0, torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device))
                     cuda_free, _ = torch.cuda.mem_get_info(device)
                     live_free = cached_free + cuda_free
-                if want_xl and not evicted and live_free >= _FLCE_FROZEN_HEAD_XL_MIN_FREE_BYTES:
-                    logits_budget = _FLCE_FROZEN_HEAD_XL_BUDGET_BYTES
-                elif want_large and not evicted and live_free >= _FLCE_FROZEN_HEAD_LARGE_MIN_FREE_BYTES:
-                    logits_budget = _FLCE_FROZEN_HEAD_LARGE_BUDGET_BYTES
-                elif can_upgrade and not evicted and live_free >= _FLCE_FROZEN_HEAD_MIN_FREE_BYTES:
-                    logits_budget = _FLCE_FROZEN_HEAD_LOGITS_BUDGET_BYTES
+                if want_xl and not evicted and live_free >= up_xl_min:
+                    logits_budget = up_xl_budget
+                elif want_large and not evicted and live_free >= up_large_min:
+                    logits_budget = up_large_budget
+                elif can_upgrade and not evicted and live_free >= up_med_min:
+                    logits_budget = up_med_budget
                 elif live_free < _FLCE_TIGHT_VRAM_MIN_FREE_BYTES:
                     logits_budget = _FLCE_TIGHT_VRAM_BUDGET_BYTES
                 elif live_free < _FLCE_LOW_VRAM_MIN_FREE_BYTES:
@@ -2125,15 +2151,17 @@ def _select_active_rows(target: torch.Tensor, ignore_index: int) -> tuple[torch.
 
 def _consume_stashed_precomputed_active(
     target: torch.Tensor,
-) -> tuple[torch.Tensor | None, int | None, int] | None:
+) -> _PrecompactedLabels | tuple[torch.Tensor | None, int | None, int] | None:
     global _stashed_precomputed_active
     stashed = _stashed_precomputed_active
     if stashed is None:
         return None
-    ptr, numel, dev, active_idx, n_valid = stashed
+    ptr, numel, dev, active_or_pre, n_valid = stashed
     if target.data_ptr() == ptr and target.numel() == numel and target.device == dev:
         _stashed_precomputed_active = None
-        return active_idx, n_valid, numel
+        if isinstance(active_or_pre, _PrecompactedLabels):
+            return active_or_pre
+        return active_or_pre, n_valid, numel
     return None
 
 
@@ -2417,6 +2445,12 @@ def _wrap_upstream_lce_forward(orig_forward: Callable) -> Callable:
     has_logits_to_keep = "logits_to_keep" in params
     has_attention_mask = "attention_mask" in params
 
+    # Upgrade delegated upstream Liger lce_forward's module-global LigerForCausalLMLoss to Halo's sync-free version
+    # so num_items_in_batch forwards into zero-FLOP Pass-2 grad-scale folding and avoids per-step inspect.signature.
+    orig_globals = getattr(orig_forward, "__globals__", None)
+    if isinstance(orig_globals, dict) and orig_globals.get("LigerForCausalLMLoss") is _UPSTREAM_CAUSAL_LM_LOSS:
+        orig_globals["LigerForCausalLMLoss"] = LigerForCausalLMLoss
+
     @functools.wraps(orig_forward)
     def hoisted_lce_forward(self, *args, **kwargs):
         global _stashed_precomputed_active
@@ -2454,8 +2488,44 @@ def _wrap_upstream_lce_forward(orig_forward: Callable) -> Callable:
             else:
                 arguments[var_kw_name] = {**(extra_kw or {}), "shift_labels": shift_labels}
         attention_mask = arguments.get("attention_mask") if has_attention_mask else None
-        flash_mask_check = resolve_flash_mask_check(attention_mask)
         flat_targets = shift_labels.reshape(-1)
+        if (
+            flat_targets.device.type == "cuda"
+            and not torch.cuda.is_current_stream_capturing()
+            and not torch.compiler.is_compiling()
+            and torch.cuda.get_sync_debug_mode() == 0
+        ):
+            # Launch the 1-byte async flash-mask check BEFORE label compaction on the side stream so post-embed_tokens
+            # never stalls behind CUB cumsum + scatter.
+            if attention_mask is not None:
+                dev = (
+                    flat_targets.device.index if flat_targets.device.index is not None else torch.cuda.current_device()
+                )
+                with _compact_lock:
+                    side = _compact_streams.get(dev)
+                    if side is None:
+                        side = torch.cuda.Stream(device=flat_targets.device)
+                        _compact_streams[dev] = side
+                side.wait_stream(torch.cuda.current_stream(flat_targets.device))
+                start_async_flash_mask_check(attention_mask, side)
+            precompacted: _PrecompactedLabels | None = None
+            if flat_targets.numel() >= _COMPACT_MIN_ROWS:
+                precompacted = _launch_async_label_compaction(shift_labels, ignore_index)
+            if precompacted is None:
+                return orig_forward(*bound.args, **bound.kwargs)
+            prev_stashed = _stashed_precomputed_active
+            _stashed_precomputed_active = (
+                flat_targets.data_ptr(),
+                flat_targets.numel(),
+                flat_targets.device,
+                precompacted,
+                None,
+            )
+            try:
+                return orig_forward(*bound.args, **bound.kwargs)
+            finally:
+                _stashed_precomputed_active = prev_stashed
+        flash_mask_check = resolve_flash_mask_check(attention_mask)
         active_idx, n_valid = _select_active_rows(flat_targets, ignore_index)
         if n_valid is None:
             return orig_forward(*bound.args, **bound.kwargs)

@@ -61,6 +61,8 @@ _FORWARD_ATTR = "_halo_mistral4_mla_kernels"
 _DECODER_FORWARD_ATTR = "_halo_mistral4_residual_rms_norm"
 _MODEL_FORWARD_ATTR = "_halo_mistral4_model_forward"
 _NO_RNG_CKPT_ATTR = "_halo_mistral4_no_rng_ckpt"
+_CHAIN_PEAK_BYTES_ATTR = "_halo_mistral4_chain_peak_bytes"
+_ROTARY_CACHE_ATTR = "_halo_mistral4_rotary_cache"
 # Keep >=8 GiB unreserved margin above Step-1 peak (and >=16 GiB free headroom) before holding 2x checkpointed
 # inter-layer residual tensors; Boundary 36 (last layer -> model.norm) adds 0 VRAM and always fuses.
 _INTER_LAYER_CHAIN_STEP2_MARGIN_BYTES = 8 * 1024**3
@@ -205,6 +207,7 @@ def _can_fuse_kv_b_proj(
     if (
         type(w) not in (torch.Tensor, nn.Parameter)
         or hasattr(w, "_local_tensor")
+        or type(w.data) is not torch.Tensor
         or not w.is_cuda
         or not kv_normed.is_cuda
         or not w.is_contiguous()
@@ -599,33 +602,102 @@ def _can_fuse_residual_norm(norm: nn.Module, residual: torch.Tensor, delta: torc
     return supports_residual_add_llama_rms_norm(residual, getattr(norm, "weight", None))
 
 
-def _can_chain_inter_layer_residuals(layers: nn.ModuleList, hidden_states: torch.Tensor) -> bool:
-    """True when chaining ``(residual, mlp_out)`` across interior checkpointed boundaries fits comfortably in VRAM."""
+def _resolve_inter_layer_chain_count(model: nn.Module, layers: nn.ModuleList, hidden_states: torch.Tensor) -> int:
+    """Return how many checkpointed interior ``(residual, mlp_out)`` boundaries fit within the VRAM budget without
+    double-counting bytes already absorbed into PyTorch's caching-allocator ``reserved`` watermark."""
     n_ckpt = (
         sum(1 for layer in layers[1:] if getattr(layer, "gradient_checkpointing", False))
         if torch.is_grad_enabled()
         else 0
     )
     if n_ckpt == 0:
-        return True
-    extra_bytes = n_ckpt * hidden_states.numel() * hidden_states.element_size()
+        return max(0, len(layers) - 1)
+    layer_bytes = hidden_states.numel() * hidden_states.element_size()
+    if layer_bytes <= 0:
+        return n_ckpt
     dev_idx = hidden_states.device.index or 0
     try:
         total_mem = _device_total_memory(dev_idx)
         reserved = torch.cuda.memory_reserved(dev_idx)
         allocated = torch.cuda.memory_allocated(dev_idx)
     except RuntimeError:
-        return False
-    if total_mem - allocated < extra_bytes + _INTER_LAYER_CHAIN_MIN_FREE_BYTES:
-        return False
-    # On Step 1 (before optimizer/recompute peak is reserved), cap extra GC memory at 1/24 of total VRAM (12 GiB on
-    # B300 -> covers T<=32k); on Step 2+, allow up to 1/16 whenever unreserved margin above Step-1 peak exceeds 8 GiB.
+        return 0
+    alloc_budget = total_mem - allocated - _INTER_LAYER_CHAIN_MIN_FREE_BYTES
+    if alloc_budget < layer_bytes:
+        return 0
+    prev_peak = getattr(model, _CHAIN_PEAK_BYTES_ATTR, 0)
+    # On Step 1 (before optimizer/recompute peak is reserved), cap extra GC memory at 1/24 of total VRAM so partial
+    # chaining still activates even at T=49k; on Step 2+, credit prev_peak already inside ``reserved`` and allow up
+    # to 1/16 while maintaining >=8 GiB unreserved margin above peak.
     if reserved < total_mem // 2:
-        return extra_bytes <= total_mem // 24
-    return extra_bytes <= total_mem // 24 or (
-        extra_bytes <= total_mem // 16
-        and (total_mem - reserved) >= extra_bytes + _INTER_LAYER_CHAIN_STEP2_MARGIN_BYTES
+        cap = total_mem // 24
+    else:
+        unreserved_budget = prev_peak + (total_mem - reserved) - _INTER_LAYER_CHAIN_STEP2_MARGIN_BYTES
+        cap = min(total_mem // 16, max(0, unreserved_budget))
+    safe_budget = min(alloc_budget, cap)
+    n_chain = min(n_ckpt, safe_budget // layer_bytes)
+    chosen_bytes = n_chain * layer_bytes
+    if chosen_bytes > prev_peak:
+        setattr(model, _CHAIN_PEAK_BYTES_ATTR, chosen_bytes)
+    return n_chain
+
+
+def _resolve_synthesized_rotary(
+    model: nn.Module, inputs_embeds: torch.Tensor
+) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
+    """Return ``(position_ids, (cos, sin))`` for ``position_ids=None``, caching the last ``(seq_len, device, dtype)``
+    entry when ``rotary_emb`` is an unhooked ``Mistral4RotaryEmbedding`` with immutable ``inv_freq``."""
+    seq_len = inputs_embeds.shape[1]
+    device = inputs_embeds.device
+    dtype = inputs_embeds.dtype
+    rotary_emb = model.rotary_emb
+    inv_freq = getattr(rotary_emb, "inv_freq", None)
+    can_cache = (
+        not torch.compiler.is_compiling()
+        and type(rotary_emb) is mistral4_modeling.Mistral4RotaryEmbedding
+        and _has_no_hooks(rotary_emb)
+        and isinstance(inv_freq, torch.Tensor)
+        and not inv_freq.requires_grad
+        and (device.type != "cuda" or not torch.cuda.is_current_stream_capturing())
     )
+    key = None
+    if can_cache:
+        key = (
+            seq_len,
+            device,
+            dtype,
+            inv_freq.data_ptr(),
+            inv_freq._version,
+            getattr(rotary_emb, "attention_scaling", None),
+        )
+        cached = getattr(model, _ROTARY_CACHE_ATTR, None)
+        if cached is not None and cached[0] == key:
+            _, pos_ids, pos_ver, cos, cos_ver, sin, sin_ver = cached
+            if pos_ids._version == pos_ver and cos._version == cos_ver and sin._version == sin_ver:
+                return pos_ids, (cos, sin)
+
+    position_ids = torch.arange(seq_len, device=device).unsqueeze(0)
+    mark_unpacked_position_ids(position_ids)
+    position_embeddings = rotary_emb(inputs_embeds, position_ids)
+    if (
+        can_cache
+        and getattr(rotary_emb, "inv_freq", None) is inv_freq
+        and inv_freq.data_ptr() == key[3]
+        and inv_freq._version == key[4]
+        and isinstance(position_embeddings, tuple)
+        and len(position_embeddings) == 2
+        and isinstance(position_embeddings[0], torch.Tensor)
+        and isinstance(position_embeddings[1], torch.Tensor)
+        and not position_embeddings[0].requires_grad
+        and not position_embeddings[1].requires_grad
+    ):
+        cos, sin = position_embeddings
+        setattr(
+            model,
+            _ROTARY_CACHE_ATTR,
+            (key, position_ids, position_ids._version, cos, cos._version, sin, sin._version),
+        )
+    return position_ids, position_embeddings
 
 
 def _build_decoder_forward(original):
@@ -758,8 +830,9 @@ def _build_model_forward(original):
             inputs_embeds = self.embed_tokens(input_ids)
 
         if position_ids is None:
-            position_ids = torch.arange(inputs_embeds.shape[1], device=inputs_embeds.device).unsqueeze(0)
-            mark_unpacked_position_ids(position_ids)
+            position_ids, position_embeddings = _resolve_synthesized_rotary(self, inputs_embeds)
+        else:
+            position_embeddings = None
 
         attn_impl = self.config._attn_implementation
         if attn_impl in _DIRECT_FLASH_IMPLS and (attention_mask is None or is_memoized_all_ones_mask(attention_mask)):
@@ -774,7 +847,8 @@ def _build_model_forward(original):
             )
 
         hidden_states = inputs_embeds
-        position_embeddings = self.rotary_emb(hidden_states, position_ids)
+        if position_embeddings is None:
+            position_embeddings = self.rotary_emb(hidden_states, position_ids)
 
         layers = self.layers[: self.config.num_hidden_layers]
         n_layers = len(layers)
@@ -789,15 +863,26 @@ def _build_model_forward(original):
                 for layer in layers
             )
         )
-        chain_interior = can_chain and n_layers > 1 and _can_chain_inter_layer_residuals(layers, hidden_states)
+        max_ckpt_chains = (
+            _resolve_inter_layer_chain_count(self, layers, hidden_states) if can_chain and n_layers > 1 else 0
+        )
         chain_final = can_chain and _can_fuse_residual_norm(self.norm, hidden_states, hidden_states)
 
         prev_mlp_out: torch.Tensor | None = None
+        ckpt_chained = 0
         for layer_idx, decoder_layer in enumerate(layers):
             if grad_enabled and getattr(decoder_layer, "gradient_checkpointing", False):
                 _install_rng_free_ckpt(decoder_layer)
             is_last = layer_idx == n_layers - 1
-            return_pair = chain_final if is_last else chain_interior
+            if is_last:
+                return_pair = chain_final
+            elif can_chain:
+                next_is_ckpt = grad_enabled and getattr(layers[layer_idx + 1], "gradient_checkpointing", False)
+                return_pair = (not next_is_ckpt) or (ckpt_chained < max_ckpt_chains)
+                if return_pair and next_is_ckpt:
+                    ckpt_chained += 1
+            else:
+                return_pair = False
             if prev_mlp_out is not None:
                 # Pass prev_mlp_out as a top-level positional tensor so reentrant CheckpointFunction saves both
                 # residual inputs and propagates gradients through both branches.

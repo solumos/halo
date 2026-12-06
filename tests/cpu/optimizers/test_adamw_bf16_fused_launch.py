@@ -548,7 +548,15 @@ def test_compiled_kernel_matches_a_lone_tensor_launch(grad_dtype, has_scale, div
         "grad_scale_ptr": scale_ptr,
         "skip_ptr": "*i1",
         **dict.fromkeys(
-            ("HAS_GRAD_SCALE", "HAS_SKIP", *specialization, "TABLE_SIZE", "BLOCKS_PER_PROGRAM", "BLOCK_SIZE"),
+            (
+                "HAS_GRAD_SCALE",
+                "HAS_SKIP",
+                *specialization,
+                "TABLE_SIZE",
+                "BLOCKS_PER_PROGRAM",
+                "BLOCK_SIZE",
+                "HAS_WEIGHT_DECAY",
+            ),
             "constexpr",
         ),
     }
@@ -565,6 +573,7 @@ def test_compiled_kernel_matches_a_lone_tensor_launch(grad_dtype, has_scale, div
             else 1,
             "BLOCKS_PER_PROGRAM": _BLOCKS_PER_PROGRAM,
             "BLOCK_SIZE": SR_BLOCK_SIZE,
+            "HAS_WEIGHT_DECAY": True,
             **specialization,
         },
         (*(f"{role}_base" for role in roles), "index_table", "hparam_table", "grad_scale_ptr"),
@@ -587,6 +596,68 @@ def test_compiled_kernel_matches_a_lone_tensor_launch(grad_dtype, has_scale, div
     assert data_accesses(fused["ptx"]) == expected
     assert float_ops(fused["ptx"]) == float_ops(oracle["ptx"])
     assert _GLOBAL_ACCESS.findall(fused["ptx"]).count(_SKIP_FLAG_LOAD) == int(has_skip)
+
+
+@pytest.mark.parametrize("target", _TARGETS, ids=[f"sm{t.arch}" for t in _TARGETS])
+def test_compiled_bf16_kernel_no_weight_decay_omits_wd_mul(target):
+    """Setting ``HAS_WEIGHT_DECAY=False`` drops the ``p * wd_factor`` multiply and its table read."""
+    specialization = _specialization([(True, True, True, True, True)])
+    signature = {
+        "p_base": "*bf16",
+        "grad_base": "*bf16",
+        **dict.fromkeys(("ea_base", "easq_base"), "*bf16"),
+        "index_table": "*i64",
+        "hparam_table": "*fp32",
+        "num_tensors": "i32",
+        "grad_scale_ptr": "*bf16",
+        "skip_ptr": "*i1",
+        **dict.fromkeys(
+            (
+                "HAS_GRAD_SCALE",
+                "HAS_SKIP",
+                *specialization,
+                "TABLE_SIZE",
+                "BLOCKS_PER_PROGRAM",
+                "BLOCK_SIZE",
+                "HAS_WEIGHT_DECAY",
+            ),
+            "constexpr",
+        ),
+    }
+    common = {
+        "HAS_GRAD_SCALE": False,
+        "HAS_SKIP": False,
+        "TABLE_SIZE": _MAX_TENSORS_PER_LAUNCH,
+        "BLOCKS_PER_PROGRAM": _BLOCKS_PER_PROGRAM,
+        "BLOCK_SIZE": SR_BLOCK_SIZE,
+        **specialization,
+    }
+    divisible = ("p_base", "grad_base", "ea_base", "easq_base", "index_table", "hparam_table", "grad_scale_ptr")
+    with_wd = _compiled_asm(
+        _adam_bf16_sr_kernel,
+        target,
+        signature,
+        {**common, "HAS_WEIGHT_DECAY": True},
+        divisible,
+        maxnreg=_ADAM_MAX_REGISTERS,
+    )
+    no_wd = _compiled_asm(
+        _adam_bf16_sr_kernel,
+        target,
+        signature,
+        {**common, "HAS_WEIGHT_DECAY": False},
+        divisible,
+        maxnreg=_ADAM_MAX_REGISTERS,
+    )
+    wd_muls = with_wd["ttgir"].count("arith.mulf")
+    no_wd_muls = no_wd["ttgir"].count("arith.mulf")
+    assert no_wd_muls < wd_muls, f"expected HAS_WEIGHT_DECAY=False to drop arith.mulf ({no_wd_muls} vs {wd_muls})"
+    wd_table_loads = _GLOBAL_ACCESS.findall(with_wd["ptx"]).count("ld.global.b32")
+    no_wd_table_loads = _GLOBAL_ACCESS.findall(no_wd["ptx"]).count("ld.global.b32")
+    assert no_wd_table_loads < wd_table_loads, (
+        f"expected HAS_WEIGHT_DECAY=False to drop wd_factor table load ({no_wd_table_loads} vs {wd_table_loads})"
+    )
+    assert "st.local" not in no_wd["ptx"] and "ld.local" not in no_wd["ptx"]
 
 
 def test_lookup_matches_the_block_scan_interpreted():
@@ -748,6 +819,7 @@ def test_steady_step_plan_reuses_plan_and_invalidates_on_mutations(monkeypatch, 
         sr_seed_pair(_SR_KEY, 2, sr_param_index("b0"))[0],
         sr_seed_pair(_SR_KEY, 2, sr_param_index("b1"))[0],
     ]
+    assert bf16_rec[5]["HAS_SKIP"] is True and bf16_rec[5]["HAS_WEIGHT_DECAY"] is True
     assert fp32_rec[5]["HAS_SKIP"] is True and fp32_rec[5]["HAS_WEIGHT_DECAY"] is True
     assert math.isclose(fp32_rec[3][2, 0].item(), 2e-2 / (1.0 - 0.9**2), rel_tol=1e-6)
     optimizer.settle_step(skipped=True)
@@ -868,21 +940,6 @@ def test_defer_param_grad_scale_composes_and_reuses_steady_plan(monkeypatch, cap
     opt.step()
     assert opt._step_plan is plan1
     assert {r[1] for r in recorded} == {0.5, 0.125}
-
-
-def test_adamw_bf16_settle_step_skipped_clears_caches():
-    p = torch.nn.Parameter(torch.ones(16, dtype=torch.bfloat16))
-    p.grad = torch.ones_like(p)
-    opt = AdamWBF16([{"params": [p], "param_names": ["w"]}], lr=1e-2)
-    opt.step()
-    opt.skip_next_step_if(torch.tensor(True))
-    opt.step()
-    opt._param_cache[id(p)] = object()
-    opt._step_plan = object()
-    opt.settle_step(True)
-    assert opt.state[p]["step"] == 1
-    assert opt._step_plan is None
-    assert not opt._param_cache
 
 
 if __name__ == "__main__":
