@@ -2705,6 +2705,9 @@ def _launch_bwd_dkv_chunk(
         )
         & 15
     ) | (all_int_or >> 31)
+    # Triton 3.6's TritonGPUReorderInstructions fails on bwd_dkv with warp_specialize=True on SM100/103 (two 64x128
+    # TMEM accumulators across top-level loops), so keep flat-1D + TMA enabled on SM100/103 while keeping
+    # warp_specialize on fwd and bwd_dq.
     use_tma, warp_spec = _resolve_tma_flags(
         dev_idx,
         query.dtype,
@@ -2722,7 +2725,7 @@ def _launch_bwd_dkv_chunk(
         and sq1 == seq_len * sq2
         and sdo1 == seq_len * sdo2
         and heads * seq_len < (1 << 31),
-        allow_warp_spec=True,
+        allow_warp_spec=False,
     )
     dkv_key = (
         _inkling2_attn_bwd_dkv_kernel,

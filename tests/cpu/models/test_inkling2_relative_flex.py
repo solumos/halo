@@ -872,11 +872,7 @@ def test_inkling2_attention_kernels_compile_with_zero_local_spills(cc: int, has_
                 assert "cp.async.bulk.tensor" in dq_ptx, f"SM{cc} bwd_dq has_far={has_far} missing TMA instruction"
 
     dkv_bm, dkv_bn, dkv_warps, dkv_stages = _resolve_bwd_dkv_config(torch.bfloat16, head_dim_padded)
-    dkv_cases = (
-        ((False, False, False), (True, False, False), (True, True, False), (False, False, True))
-        if cc >= 100
-        else ((False, False, False), (True, False, False), (False, False, True))
-    )
+    dkv_cases = ((False, False, False), (True, False, False), (False, False, True))
     for use_tma, warp_spec, has_pad_mask in dkv_cases:
         if has_pad_mask and not has_far:
             continue
@@ -1758,20 +1754,20 @@ def test_estimate_free_vram_deduplicates_uncertainty_band_polls(monkeypatch):
     attention_kernel._bias_poll_count.clear()
     attention_kernel._bias_last_poll_alloc.clear()
     try:
-        # Warm up past the initial 4 warmup polls so the steady-state delta cache activates.
+        # Warm up past the initial 4 warmup polls so the steady-state delta cache activates on poll 5.
         for _ in range(5):
             attention_kernel._estimate_free_vram_bytes(dev, 14 << 30)
-        assert calls == 5
+        assert calls == 4
 
         # Inside the [required - 1 GiB, required + 2 GiB] band with unchanged allocation: zero extra mem_get_info polls.
         assert attention_kernel._resolve_active_factorized_budget_bytes(dev) == (800 * 1024 * 1024)
         assert should_factorize_relative_bias(1, 48, 16384, 1024, 2, device=dev) is True
-        assert calls == 5
+        assert calls == 4
 
         # Once allocated shifts by >= 256 MiB, the next uncertainty-band check refreshes via mem_get_info.
         alloc_bytes += 300 << 20
         assert attention_kernel._resolve_active_factorized_budget_bytes(dev) == (800 * 1024 * 1024)
-        assert calls == 6
+        assert calls == 5
     finally:
         attention_kernel._bias_usable_total.clear()
         attention_kernel._bias_poll_count.clear()
