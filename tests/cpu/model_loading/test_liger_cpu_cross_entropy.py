@@ -312,7 +312,7 @@ def test_upstream_lce_pre_forward_hoist_orders_sync_and_clears_stash(monkeypatch
 
 
 def test_flce_budget_h200_xl_and_stepdown(monkeypatch):
-    """141 GiB Hopper GPUs get 4 GiB FLCE logits at >= 16 GiB available (including 80% of allocator cached-free pool),
+    """141 GiB Hopper GPUs get 4 GiB FLCE logits at >= 20 GiB available (including 80% of allocator cached-free pool),
     2 GiB at >= 8 GiB, and step down cleanly when tight."""
     cross_entropy._device_total_memory.cache_clear()
     h200_total = 141 * 1024**3
@@ -321,6 +321,7 @@ def test_flce_budget_h200_xl_and_stepdown(monkeypatch):
     monkeypatch.setattr(torch.cuda, "memory_allocated", lambda idx: 0)
     cases = [
         (40 * 1024**3, cross_entropy._FLCE_XXL_VRAM_LOGITS_BUDGET_BYTES),
+        (18 * 1024**3, cross_entropy._FLCE_XL_VRAM_LOGITS_BUDGET_BYTES),
         (10 * 1024**3, cross_entropy._FLCE_XL_VRAM_LOGITS_BUDGET_BYTES),
         (5 * 1024**3, cross_entropy._FLCE_LARGE_VRAM_LOGITS_BUDGET_BYTES),
         (2 * 1024**3, cross_entropy._FLCE_LOGITS_BUDGET_BYTES),
