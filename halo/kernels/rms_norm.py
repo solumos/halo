@@ -11,6 +11,7 @@ import triton.language as tl
 from torch.autograd.function import once_differentiable
 
 from halo.env import env_flag
+from halo.hardware import device_sm_count
 from halo.kernels.triton_launch import launch_triton_kernel, try_direct_launch
 
 _MAX_FUSED_HIDDEN = 8192
@@ -619,9 +620,8 @@ def _reduce_dw_part(dw_part: torch.Tensor, out_dtype: torch.dtype) -> torch.Tens
     return out
 
 
-@functools.cache
 def _sm_count(device_index: int) -> int:
-    return torch.cuda.get_device_properties(device_index).multi_processor_count
+    return device_sm_count(device_index)
 
 
 def _as_strided_2d(x: torch.Tensor) -> tuple[torch.Tensor, int]:

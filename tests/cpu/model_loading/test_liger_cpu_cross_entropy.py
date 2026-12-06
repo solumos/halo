@@ -432,7 +432,18 @@ def test_softcap_scale_ce_persistent_grid_matches_reference():
     script = r"""
 import torch
 import torch.nn.functional as F
+import triton
+import triton.language as tl
+from halo.model_loading.liger import cross_entropy as ce_mod
 from halo.model_loading.liger.cross_entropy import _softcap_scale_ce_kernel
+
+# Triton's CPU interpreter has no stub for libdevice.tanh; supply an equivalent Triton-JIT tanh for CPU testing.
+@triton.jit
+def _interp_tanh(x):
+    e2x = tl.exp(2.0 * x)
+    return tl.where(x >= 0.0, (1.0 - tl.exp(-2.0 * x)) / (1.0 + tl.exp(-2.0 * x)), (e2x - 1.0) / (e2x + 1.0))
+
+ce_mod._libdevice_tanh = _interp_tanh
 
 torch.manual_seed(7)
 n_cols = 50

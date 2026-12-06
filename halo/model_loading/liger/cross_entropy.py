@@ -434,7 +434,7 @@ def _flce_chunk_size(
     return min(n_rows, triton.cdiv(balanced, 128) * 128 if balanced >= 128 else balanced)
 
 
-@triton.jit(do_not_specialize=["n_rows"])
+@triton.jit(do_not_specialize=["n_rows", "ignore_index"])
 def _scatter_valid_indices_kernel(
     target_ptr,
     cumsum_ptr,
@@ -510,6 +510,7 @@ def _start_async_active_rows(target: torch.Tensor, ignore_index: int) -> _AsyncA
         or target.device.type != "cuda"
         or torch.cuda.get_sync_debug_mode() != 0
         or torch.cuda.is_current_stream_capturing()
+        or torch.compiler.is_compiling()
     ):
         return None
     dev_idx = target.device.index or 0
@@ -519,22 +520,23 @@ def _start_async_active_rows(target: torch.Tensor, ignore_index: int) -> _AsyncA
         _active_row_streams[dev_idx] = side
     pool = _active_row_pinned_pool.setdefault(dev_idx, [])
     host_buf = pool.pop() if pool else torch.empty((), dtype=torch.int32, pin_memory=True)
+    flat = target if target.is_contiguous() else target.contiguous()
+    # Allocate out_idx on the compute stream so caching-allocator lifetime covers forward index_select and backward
+    # scatter without risking early reuse by subsequent side-stream launches.
+    out_idx = torch.empty(n_rows, dtype=torch.int64, device=target.device)
     ready_event = torch.cuda.Event()
     done_event = torch.cuda.Event()
     ready_event.record(torch.cuda.current_stream(target.device))
-    flat = target if target.is_contiguous() else target.contiguous()
     with torch.cuda.stream(side):
         side.wait_event(ready_event)
         flat.record_stream(side)
+        out_idx.record_stream(side)
         cumsum = (flat != ignore_index).to(torch.int32).cumsum(0)
-        out_idx = torch.empty(n_rows, dtype=torch.int64, device=target.device)
         n_ctas = triton.cdiv(n_rows, _SCATTER_IDX_BLOCK_SIZE)
         cache_key = (
             _scatter_valid_indices_kernel,
             dev_idx,
             flat.dtype,
-            (ignore_index & 15) == 0,
-            ignore_index == 1,
             _SCATTER_IDX_BLOCK_SIZE,
         )
         align_or = ((flat.data_ptr() | cumsum.data_ptr() | out_idx.data_ptr()) & 15) | (n_rows >> 31)
@@ -1034,7 +1036,11 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
         sm_major = _cuda_major(device_idx) if device.type == "cuda" else 0
         ce_dev_idx = device_idx if device.type == "cuda" else -1
         persist_softcap = (
-            has_softcap and vocab_size >= _PERSIST_SOFTCAP_MIN_VOCAB and device.type == "cuda" and sm_major >= 9
+            has_softcap
+            and vocab_size >= _PERSIST_SOFTCAP_MIN_VOCAB
+            and device.type == "cuda"
+            and getattr(torch.version, "hip", None) is None
+            and sm_major >= 9
         )
         if persist_softcap:
             block_size = min(_PERSIST_SOFTCAP_BLOCK_SIZE, triton.next_power_of_2(vocab_size))
@@ -1861,7 +1867,7 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
         loss_only = {k: kwargs.pop(k) for k in ("num_items_in_batch", "return_token_accuracy") if k in kwargs}
 
         # Hoist shift_labels + async side-stream active-row compaction before self.model() so large batches overlap
-        # compaction with the entire backbone and small batches (<=2048 rows) skip compaction with zero host sync.
+        # compaction with the entire backbone and small batches (<256 rows) skip compaction with zero host sync.
         if (
             skip_logits
             and isinstance(logits_to_keep, int)

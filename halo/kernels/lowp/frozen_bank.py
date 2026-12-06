@@ -540,7 +540,8 @@ def _resolve_persistent_budget(device: torch.device) -> tuple[int, int]:
             peak = max(steady_peak, cur_alloc) + slack
     else:
         peak = max(torch.cuda.max_memory_reserved(device), reserved)
-    budget = max(0, usable_total - peak - headroom)
+    cached_bytes = _persistent_cache_bytes.get(dev, 0)
+    budget = max(0, usable_total - max(0, peak - cached_bytes) - headroom)
     min_bank_bytes = _device_min_registered_bank_bytes_locked(dev)
     if min_bank_bytes > 0 and budget < min_bank_bytes:
         budget = 0
@@ -638,7 +639,14 @@ def _observe_and_evict_persistent(
     """Track steady-state non-cache peak allocated VRAM during the final warmup step, refresh usable VRAM periodically
     to detect non-PyTorch CUDA allocations, and evict lowest-priority cached banks immediately if live free VRAM dips
     below the eviction threshold."""
-    if device.type != "cuda":
+    if (
+        device.type != "cuda"
+        or torch.compiler.is_compiling()
+        or (
+            torch.cuda.is_initialized()
+            and (torch.cuda.is_current_stream_capturing() or torch.cuda.get_sync_debug_mode() != 0)
+        )
+    ):
         return
     dev = _device_key(device)
     if _persistent_cache_bytes.get(dev, 0) == 0 and dev in _persistent_device_budget:
@@ -734,10 +742,17 @@ def _may_persist_bank(bank: FrozenExpertBank, out_dtype: torch.dtype, *, key: _P
 
 
 def _maybe_store_persistent_weight(
-    bank: FrozenExpertBank, weight: torch.Tensor, out_dtype: torch.dtype, *, key: _PersistentKey | None = None
+    bank: FrozenExpertBank,
+    weight: torch.Tensor,
+    out_dtype: torch.dtype,
+    *,
+    key: _PersistentKey | None = None,
+    allow_pin: bool = True,
 ) -> None:
     """Pin ``weight`` in the persistent bank cache once warmup transitions have completed and budget allows."""
-    if not _uses_persistent_bank_cache():
+    if not _uses_persistent_bank_cache() or torch.compiler.is_compiling():
+        return
+    if bank.data.is_cuda and torch.cuda.is_initialized() and torch.cuda.is_current_stream_capturing():
         return
     if key is None:
         key = _persistent_cache_key(bank, out_dtype)
@@ -772,7 +787,7 @@ def _maybe_store_persistent_weight(
             _bank_registered_bytes[key] = nbytes
             if not prev[2]:
                 _bank_step_state[key] = (data_id, completed, True)
-        if completed < _PERSISTENT_CACHE_MIN_COMPLETED_STEPS or key in _persistent_cache:
+        if not allow_pin or completed < _PERSISTENT_CACHE_MIN_COMPLETED_STEPS or key in _persistent_cache:
             return
         budget, headroom = _resolve_persistent_budget(bank.data.device)
         allowed = _persistent_allowed_keys.get(dev)
@@ -1160,13 +1175,14 @@ def _run_frozen_bank_grouped_mm_fwd(
         act_bytes=mat_a.nbytes,
         out_bytes=mat_a.shape[0] * bank.out_features * mat_a.element_size(),
     )
+    dequant_offs: torch.Tensor | None = None
     if weight is None:
         can_persist = not in_backward and _may_persist_bank(bank, out_dtype, key=key)
         dequant_offs = None if (can_persist or offs is None or not bank.data.is_cuda) else offs
         raw = bank.dequantize_linear(offs=dequant_offs) if dequant_offs is not None else bank.dequantize_linear()
         weight = raw.to(out_dtype).transpose(1, 2)
     if not from_persistent and not in_backward:
-        _maybe_store_persistent_weight(bank, weight, out_dtype, key=key)
+        _maybe_store_persistent_weight(bank, weight, out_dtype, key=key, allow_pin=dequant_offs is None)
     # During checkpoint recompute inside backward, this layer's backward runs next: hold the weight in a bounded
     # slot (covering both reentrant and non-reentrant checkpoints) so backward skips a 3rd dequantization.
     if in_backward and need_input_grad:
