@@ -1435,7 +1435,7 @@ def test_prefetch_no_raw_record_stream_and_explicit_stream_sync(monkeypatch):
             lambda _w, _act, *, sibling_cached=False: sib_flags.append(sibling_cached) or False,
         )
         dummy_w = torch.zeros(4, 64, 64, dtype=torch.bfloat16)
-        monkeypatch.setattr(b0, "dequantize_linear", lambda **_kw: dummy_w)
+        monkeypatch.setattr(FrozenExpertBank, "dequantize_linear", lambda _self, **_kw: dummy_w)
         monkeypatch.setattr(frozen_bank.F, "grouped_mm", lambda a, w, offs=None: a)
         frozen_bank._run_frozen_bank_grouped_mm_fwd(
             torch.zeros(4, 64, dtype=torch.bfloat16), None, b0, need_input_grad=True
