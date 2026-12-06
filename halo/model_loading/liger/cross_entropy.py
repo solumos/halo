@@ -1284,9 +1284,7 @@ def _single_pass_softcap_ce_kernel(
             if start + BLOCK_SIZE <= y:
                 tile_beaten = valid_mask & (x_eff >= x_y_eff_log2)
             elif start < y:
-                tile_beaten = valid_mask & (
-                    (x_eff > x_y_eff_log2) | ((x_eff == x_y_eff_log2) & (offs < (y - start)))
-                )
+                tile_beaten = valid_mask & ((x_eff > x_y_eff_log2) | ((x_eff == x_y_eff_log2) & (offs < (y - start))))
             else:
                 tile_beaten = valid_mask & (x_eff > x_y_eff_log2)
             beaten_vec = beaten_vec | tile_beaten
