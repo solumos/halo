@@ -4,6 +4,7 @@
  */
 #define _DEFAULT_SOURCE
 #include "bpe_types.h"
+#include <limits.h>
 #include <pthread.h>
 #ifdef __linux__
 #include <sys/mman.h>
@@ -14,12 +15,22 @@ static void *alloc_batch_ids(size_t nbytes) {
 #if defined(__linux__) && defined(MADV_HUGEPAGE)
     if (nbytes >= (2u << 20)) {
         void *ptr = NULL;
-        if (posix_memalign(&ptr, 65536u, nbytes) != 0) return NULL;
+        if (posix_memalign(&ptr, 2u << 20, nbytes) != 0) return NULL;
         (void)madvise(ptr, nbytes, MADV_HUGEPAGE);
         return ptr;
     }
 #endif
     return malloc(nbytes);
+}
+
+static int bpe_init_worker_attr(pthread_attr_t *attr) {
+    if (pthread_attr_init(attr) != 0) return 0;
+    size_t stack_sz = 512u * 1024u;
+#ifdef PTHREAD_STACK_MIN
+    if (stack_sz < (size_t)PTHREAD_STACK_MIN) stack_sz = (size_t)PTHREAD_STACK_MIN;
+#endif
+    (void)pthread_attr_setstacksize(attr, stack_sz);
+    return 1;
 }
 
 /* ---------------------- IdVec, FbVec & WordCache lifecycle --------------- */
@@ -1182,10 +1193,13 @@ BpeBatchesResult *bpe_encode_batches_mt(
         batch_encode_worker(&ctx);
     } else {
         pthread_t tids[64];
+        pthread_attr_t attr;
+        int has_attr = bpe_init_worker_attr(&attr);
         int32_t spawned = 0;
         for (int32_t w = 0; w < workers - 1; w++) {
-            if (pthread_create(&tids[spawned], NULL, batch_encode_worker, &ctx) == 0) spawned++;
+            if (pthread_create(&tids[spawned], has_attr ? &attr : NULL, batch_encode_worker, &ctx) == 0) spawned++;
         }
+        if (has_attr) pthread_attr_destroy(&attr);
         batch_encode_worker(&ctx);
         for (int32_t w = 0; w < spawned; w++) pthread_join(tids[w], NULL);
     }
@@ -1347,10 +1361,13 @@ int32_t bpe_finalize_batches_mt(BpeBatchesResult *res, const int32_t *fb_ids, co
         batch_finalize_worker(&ctx);
     } else {
         pthread_t tids[64];
+        pthread_attr_t attr;
+        int has_attr = bpe_init_worker_attr(&attr);
         int32_t spawned = 0;
         for (int32_t w = 0; w < workers - 1; w++) {
-            if (pthread_create(&tids[spawned], NULL, batch_finalize_worker, &ctx) == 0) spawned++;
+            if (pthread_create(&tids[spawned], has_attr ? &attr : NULL, batch_finalize_worker, &ctx) == 0) spawned++;
         }
+        if (has_attr) pthread_attr_destroy(&attr);
         batch_finalize_worker(&ctx);
         for (int32_t w = 0; w < spawned; w++) pthread_join(tids[w], NULL);
     }
