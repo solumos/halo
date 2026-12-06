@@ -182,7 +182,11 @@ class _CountingSort(torch.autograd.Function):
         sorted_expert_ids = torch.empty(n_valid, dtype=experts.dtype, device=device)
         inv_map = torch.empty((n_rows, top_k), dtype=torch.long, device=device)
         block = {"TOP_K": top_k, "K_PAD": k_pad, "ROWS": rows, "E_PAD": e_pad}
-        dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+        dev_idx = (
+            -1
+            if device.type != "cuda"
+            else (torch.cuda.current_device() if device.index is None else device.index)
+        )
         hist_align = ((experts.data_ptr() | hist.data_ptr()) & 15) | ((n_rows | num_local_experts) >> 31)
         hist_key = (_histogram_kernel, dev_idx, experts.dtype, num_local_experts, top_k, k_pad, rows, e_pad)
         hist_args = (experts, hist, n_rows, num_local_experts)
@@ -292,7 +296,9 @@ class _ReplaySortedWeights(torch.autograd.Function):
                 n_slots = dest.numel()
                 gx = triton.cdiv(n_slots, _SCATTER_BLOCK)
                 dev_idx = (
-                    weights_c.device.index if weights_c.device.index is not None else torch.cuda.current_device()
+                    -1
+                    if weights_c.device.type != "cuda"
+                    else (torch.cuda.current_device() if weights_c.device.index is None else weights_c.device.index)
                 )
                 align_or = ((weights_c.data_ptr() | dest.data_ptr() | sorted_weights.data_ptr()) & 15) | (
                     (n_slots | n_valid) >> 31

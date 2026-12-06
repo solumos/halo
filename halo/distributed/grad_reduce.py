@@ -208,8 +208,8 @@ def reduce_grads_bucketed(
 
         def _finish() -> None:
             with torch.profiler.record_function("grad_sync.reduce_bucketed.finish"):
-                for pending in inflight:
-                    _finish_flat_chunk(pending, divisor=divisor)
+                while inflight:
+                    _finish_flat_chunk(inflight.pop(0), divisor=divisor)
 
         return _finish
 

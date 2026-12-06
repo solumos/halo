@@ -306,12 +306,8 @@ class EPExpertComputeMixin:
     ) -> torch.Tensor:
         """Sort -> :meth:`_grouped_expert_ffn` under autocast -> weighted unpermute. ``F.grouped_mm`` does not autocast,
         so the FFN casts its weights to ``output_dtype``."""
-        down_bias = self._grouped_down_bias(output_dtype)
-        keep_expert_ids = self._needs_sorted_expert_ids(down_bias)
         sorted_tokens, offs, sorted_token_idx, sorted_weights, sorted_expert_ids, inv_map = (
-            self._sort_tokens_for_grouped_mm(
-                tokens, experts, weights, recv_counts=recv_counts, keep_expert_ids=keep_expert_ids
-            )
+            self._sort_tokens_for_grouped_mm(tokens, experts, weights, recv_counts=recv_counts)
         )
         # Drop this frame's reference before _grouped_expert_ffn enters so sorted_tokens frees after the up-proj
         # whenever autograd does not retain it (Pass-1 no_grad or frozen-base LoRA).
@@ -324,6 +320,7 @@ class EPExpertComputeMixin:
             )
 
         padded_hidden = _wire_padded_hidden(self, expert_out.shape[-1])
+        down_bias = self._grouped_down_bias(output_dtype)
         return self._post_expert_and_unpermute(
             expert_out,
             sorted_weights,
@@ -368,11 +365,11 @@ class EPExpertComputeMixin:
         """Optional ``[E_local, H]`` down-projection bias fused into :class:`MoEWeightedUnpermute`."""
         return None
 
-    def _needs_sorted_expert_ids(self, down_bias: torch.Tensor | None) -> bool:
+    def _needs_sorted_expert_ids(self) -> bool:
         """Whether ``_grouped_expert_ffn`` or ``MoEWeightedUnpermute`` reads ``sorted_expert_ids``."""
         return (
-            down_bias is not None
-            or type(self)._grouped_expert_ffn is not EPExpertComputeMixin._grouped_expert_ffn
+            type(self)._grouped_expert_ffn is not EPExpertComputeMixin._grouped_expert_ffn
+            or type(self)._grouped_down_bias is not EPExpertComputeMixin._grouped_down_bias
         )
 
     def _grouped_expert_ffn(
@@ -409,7 +406,6 @@ class EPExpertComputeMixin:
         weights: torch.Tensor,
         *,
         recv_counts: tuple[int, ...] | None,
-        keep_expert_ids: bool = True,
     ):
         """``(sorted_tokens, offs, sorted_token_idx, sorted_weights, sorted_expert_ids, inv_map)`` over the valid local
         assignments; DeepEP's -1 padding is dropped (it would misalign the groups). At ``ep_size > 1`` the host-side
@@ -429,7 +425,7 @@ class EPExpertComputeMixin:
                 sorted_token_idx, sorted_weights, sorted_expert_ids, offs, inv_map, dest = (
                     sort_routing_by_expert_with_replay(experts, weights, self.experts_per_rank, counts)
                 )
-                cached_eids = sorted_expert_ids if keep_expert_ids else None
+                cached_eids = sorted_expert_ids if self._needs_sorted_expert_ids() else None
                 cache["tables"] = (sorted_token_idx, cached_eids, offs, inv_map, dest, sorted_weights.shape[0])
             else:
                 tables = cache.get("tables")

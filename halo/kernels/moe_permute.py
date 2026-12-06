@@ -236,7 +236,11 @@ def sum_by_expert_offs(
         # Always write fp32 partials so one compiled binary serves every split_k and bias dtype (bf16 and fp32).
         partials = torch.empty((num_experts, split_k, width), device=grad_2d.device, dtype=torch.float32)
         gz = triton.cdiv(width, _SEG_SUM_BLOCK_W)
-        dev_idx = grad_2d.device.index if grad_2d.device.index is not None else torch.cuda.current_device()
+        dev_idx = (
+            -1
+            if grad_2d.device.type != "cuda"
+            else (torch.cuda.current_device() if grad_2d.device.index is None else grad_2d.device.index)
+        )
         align_or = ((grad_2d.data_ptr() | offs_i32.data_ptr() | partials.data_ptr()) & 15) | (
             (n_rows | width | split_k) >> 31
         )
@@ -308,7 +312,11 @@ def _gather_reduce(
     eids_c = eids.contiguous() if has_bias else inv_map_c
     n_src = src.shape[0]
     gy = triton.cdiv(out_cols, _BLOCK_H)
-    dev_idx = src.device.index if src.device.index is not None else torch.cuda.current_device()
+    dev_idx = (
+        -1
+        if src.device.type != "cuda"
+        else (torch.cuda.current_device() if src.device.index is None else src.device.index)
+    )
     align_or = (
         (
             src.data_ptr()
@@ -500,7 +508,11 @@ class MoEWeightedUnpermute(torch.autograd.Function):
             bias_buf = bias if has_bias_bwd else grad_expert
             eids_buf = eids if has_bias_bwd else sorted_token_idx
             grad_out_stride = grad_out.stride(0)
-            dev_idx = grad_out.device.index if grad_out.device.index is not None else torch.cuda.current_device()
+            dev_idx = (
+                -1
+                if grad_out.device.type != "cuda"
+                else (torch.cuda.current_device() if grad_out.device.index is None else grad_out.device.index)
+            )
             align_or = (
                 (
                     grad_out.data_ptr()

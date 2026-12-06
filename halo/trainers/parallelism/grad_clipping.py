@@ -280,8 +280,10 @@ def _bucket_grad_shards_cached(trainer, params: list[nn.Parameter]) -> dict[str,
 
 
 def _resolve_deferring_optimizer(trainer, params: list[nn.Parameter]):
-    optimizer = getattr(trainer, "optimizer", None)
-    optimizer = getattr(optimizer, "optimizer", optimizer)  # accelerate's AcceleratedOptimizer wrapper
+    raw_optimizer = getattr(trainer, "optimizer", None)
+    if getattr(raw_optimizer, "scaler", None) is not None:
+        return None
+    optimizer = getattr(raw_optimizer, "optimizer", raw_optimizer)  # accelerate's AcceleratedOptimizer wrapper
     if optimizer is None or not hasattr(optimizer, "defer_grad_scale"):
         return None
     groups = optimizer.param_groups
@@ -392,33 +394,40 @@ class GradientClippingMixin:
         pending_sync = getattr(self, "_pending_router_sync", None)
         if pending_sync is not None:
             self._pending_router_sync = None
-        expert_divisor = _get_deferred_expert_divisor(self)
-        expert_scale = 1.0 / expert_divisor if expert_divisor > 1 else 1.0
-        topo = _resolve_norm_topology(self)
-        buckets = self._bucket_grad_shards(params)
+        try:
+            expert_divisor = _get_deferred_expert_divisor(self)
+            expert_scale = 1.0 / expert_divisor if expert_divisor > 1 else 1.0
+            topo = _resolve_norm_topology(self)
+            buckets = self._bucket_grad_shards(params)
 
-        # Compute local norms for buckets disjoint from ``other`` while any async router all-reduce is in flight.
-        tp_sq: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
-        fsdp_group: dist.ProcessGroup | None = topo.fsdp_group
-        fsdp_norm_sq: torch.Tensor | None = None
-        if self._device_mesh is not None:
-            tp_sq = (
-                local_grad_norm_sq(buckets["tp1d"], device=device),
-                local_grad_norm_sq(buckets["tp2d"], device=device),
-                local_grad_norm_sq(buckets["dp"], device=device),
+            # Compute local norms for buckets disjoint from ``other`` while any async router all-reduce is in flight.
+            tp_sq: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
+            fsdp_group: dist.ProcessGroup | None = topo.fsdp_group
+            fsdp_norm_sq: torch.Tensor | None = None
+            if self._device_mesh is not None:
+                tp_sq = (
+                    local_grad_norm_sq(buckets["tp1d"], device=device),
+                    local_grad_norm_sq(buckets["tp2d"], device=device),
+                    local_grad_norm_sq(buckets["dp"], device=device),
+                )
+            elif self._fsdp_wrapped:
+                fsdp_norm_sq = local_grad_norm_sq(buckets["fsdp_full"], device=device)
+
+            # The EP config holds the expert groups; a dense TP run has none and no expert bucket.
+            ep_cfg = self._ep_config
+            expert_norm_sq = (
+                local_grad_norm_sq(buckets["expert"], device=device, scale=expert_scale)
+                if ep_cfg is not None
+                else None
             )
-        elif self._fsdp_wrapped:
-            fsdp_norm_sq = local_grad_norm_sq(buckets["fsdp_full"], device=device)
 
-        # The EP config holds the expert groups; a dense TP run has none and no expert bucket.
-        ep_cfg = self._ep_config
-        expert_norm_sq = (
-            local_grad_norm_sq(buckets["expert"], device=device, scale=expert_scale) if ep_cfg is not None else None
-        )
-
-        # Finish async router/replicated reduce before reading ``other`` grads or launching norm collectives.
-        if pending_sync is not None:
-            pending_sync()
+            # Finish async router/replicated reduce before reading ``other`` grads or launching norm collectives.
+            if pending_sync is not None:
+                finish_sync, pending_sync = pending_sync, None
+                finish_sync()
+        finally:
+            if pending_sync is not None:
+                pending_sync()
 
         total_norm_sq = local_grad_norm_sq(buckets["other"], device=device)
         if tp_sq is not None:
