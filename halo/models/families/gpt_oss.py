@@ -356,13 +356,15 @@ def _has_no_hooks(module: nn.Module) -> bool:
     )
 
 
-def _is_non_distributed_hook(hook) -> bool:
+def _is_non_chaining_hook(hook) -> bool:
     owner = getattr(hook, "__self__", None)
     mod = getattr(owner, "__module__", None) or getattr(hook, "__module__", "")
-    return not mod.startswith("torch.distributed.")
+    # FSDP2 hooks use tree_map_only (tuple-safe), and transformers' output_capturing hook is a no-op when
+    # output_hidden_states=False (checked by can_chain).
+    return not (mod.startswith("torch.distributed.") or mod == "transformers.utils.output_capturing")
 
 
-def _has_only_distributed_hooks(module: nn.Module) -> bool:
+def _has_only_chaining_safe_hooks(module: nn.Module) -> bool:
     for hook_map in (
         module._forward_hooks,
         module._forward_pre_hooks,
@@ -370,7 +372,7 @@ def _has_only_distributed_hooks(module: nn.Module) -> bool:
         module._backward_pre_hooks,
     ):
         for hook in hook_map.values():
-            if _is_non_distributed_hook(hook):
+            if _is_non_chaining_hook(hook):
                 return False
     return True
 
@@ -548,7 +550,7 @@ def patch_gpt_oss_model() -> None:
                 isinstance(layer, gpt_oss_modeling.GptOssDecoderLayer)
                 and not getattr(layer, "gradient_checkpointing", False)
                 and getattr(layer.forward, "_halo_residual_norm", False)
-                and _has_only_distributed_hooks(layer)
+                and _has_only_chaining_safe_hooks(layer)
                 for layer in self.layers
             )
         )
