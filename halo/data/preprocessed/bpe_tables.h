@@ -32,11 +32,10 @@ typedef struct {
     size_t         end;
     int32_t        is_sp_mode;
     ByteBuf        arena;
-    RawVocabRec   *recs;
-    size_t         count;
-    size_t         cap;
+    RawVocabRec   *seg_recs[16];
     size_t         seg_counts[16];
-    size_t         seg_off[17];
+    size_t         seg_caps[16];
+    size_t         count;
     SpCpRec       *sp_cps;
     size_t         sp_cp_count;
     size_t         sp_cp_cap;
@@ -64,10 +63,10 @@ typedef struct {
     int32_t               is_sp_mode;
     int32_t               verify_merges;
     ByteBuf               arena;
-    RawVocabRec          *recs;
-    size_t                count;
+    RawVocabRec          *seg_recs[16];
     size_t                seg_counts[16];
-    size_t                seg_off[17];
+    size_t                seg_caps[16];
+    size_t                count;
     uint32_t              arena_base;
     int                   too_long;
     int                   err;
@@ -96,12 +95,11 @@ typedef struct {
     int32_t          is_sp_mode;
     uint8_t          sp_u_left[256];
     uint64_t         sp_cross[128][2];
-    MergeRec        *recs;
-    size_t           count;
-    size_t           cap;
-    uint32_t         entries_total;
+    MergeRec        *seg_recs[16];
     size_t           seg_counts[16];
-    size_t           seg_off[17];
+    size_t           seg_caps[16];
+    size_t           count;
+    uint32_t         entries_total;
     uint32_t         rank_base;
     int              err;
 } MergeSliceTask;
@@ -116,9 +114,62 @@ typedef struct {
     uint32_t        seg_id;
 } MergeInsertTask;
 
-int bpe_radix_partition_vocab_recs(
-    RawVocabRec **recs_p, size_t count, const size_t seg_counts[16], size_t seg_off[17]
-);
+static inline void bpe_free_raw_vocab_segs(RawVocabRec *segs[16]) {
+    for (int s = 0; s < 16; s++) {
+        free(segs[s]);
+        segs[s] = NULL;
+    }
+}
+
+static inline void bpe_free_merge_segs(MergeRec *segs[16]) {
+    for (int s = 0; s < 16; s++) {
+        free(segs[s]);
+        segs[s] = NULL;
+    }
+}
+
+static inline int bpe_push_raw_vocab_seg(
+    RawVocabRec *segs[16], size_t counts[16], size_t caps[16], size_t init_cap,
+    uint32_t off, uint32_t len, int32_t id, uint64_t h
+) {
+    uint32_t seg = (uint32_t)(h >> 60) & 15u;
+    size_t n = counts[seg];
+    if (__builtin_expect(n == caps[seg], 0)) {
+        size_t ncap = caps[seg] ? caps[seg] * 2u : init_cap;
+        RawVocabRec *nr = (RawVocabRec *)realloc(segs[seg], ncap * sizeof(RawVocabRec));
+        if (!nr) return -1;
+        segs[seg] = nr;
+        caps[seg] = ncap;
+    }
+    segs[seg][n].off = off;
+    segs[seg][n].len = len;
+    segs[seg][n].id = id;
+    segs[seg][n].hash = h;
+    counts[seg] = n + 1u;
+    return 0;
+}
+
+static inline int bpe_push_merge_seg(
+    MergeRec *segs[16], size_t counts[16], size_t caps[16], size_t init_cap,
+    uint64_t key, uint64_t h, uint32_t rank, int32_t merged
+) {
+    uint32_t seg = (uint32_t)(h >> 60) & 15u;
+    size_t n = counts[seg];
+    if (__builtin_expect(n == caps[seg], 0)) {
+        size_t ncap = caps[seg] ? caps[seg] * 2u : init_cap;
+        MergeRec *nr = (MergeRec *)realloc(segs[seg], ncap * sizeof(MergeRec));
+        if (!nr) return -1;
+        segs[seg] = nr;
+        caps[seg] = ncap;
+    }
+    segs[seg][n].key = key;
+    segs[seg][n].hash = h;
+    segs[seg][n].rank = rank;
+    segs[seg][n].merged = merged;
+    counts[seg] = n + 1u;
+    return 0;
+}
+
 int bpe_vocab_seg_insert(
     VocabSlot *slots, uint32_t seg_mask, uint32_t seg_shift, uint32_t seg_and,
     const uint8_t *arena, uint32_t off, uint32_t len, int32_t id, uint64_t h

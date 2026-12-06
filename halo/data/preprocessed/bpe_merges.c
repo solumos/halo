@@ -16,9 +16,7 @@ void *bpe_merge_parse_worker(void *arg) {
     const uint8_t *s = t->json;
     size_t pos = t->start;
     size_t end = t->end;
-    t->cap = (end - pos) / 10 + 256;
-    t->recs = (MergeRec *)malloc(t->cap * sizeof(MergeRec));
-    if (!t->recs) { t->err = -1; return NULL; }
+    size_t init_cap = ((end - pos) / 10u + 256u) / 16u + 32u;
     ByteBuf sc1 = {0}, sc2 = {0}, combined = {0};
     uint32_t local_rank = 0;
 
@@ -103,21 +101,16 @@ void *bpe_merge_parse_worker(void *arg) {
                     t->sp_cross[a_idx][b_idx >> 6] |= (1ULL << (b_idx & 63));
                 }
             }
-            if (t->count == t->cap) {
-                size_t ncap = t->cap * 2;
-                MergeRec *nm = (MergeRec *)realloc(t->recs, ncap * sizeof(MergeRec));
-                if (!nm) { t->err = -1; break; }
-                t->recs = nm;
-                t->cap = ncap;
-            }
             uint64_t k = ((uint64_t)(uint32_t)id1 << 32) | (uint32_t)id2;
             uint64_t h = hash_u64(k);
-            t->recs[t->count].key = k;
-            t->recs[t->count].hash = h;
-            t->recs[t->count].rank = local_rank;
-            t->recs[t->count].merged = id12;
+            if (bpe_push_merge_seg(
+                    t->seg_recs, t->seg_counts, t->seg_caps, init_cap,
+                    k, h, local_rank, id12
+                ) != 0) {
+                t->err = -1;
+                break;
+            }
             t->count++;
-            t->seg_counts[(uint32_t)(h >> 60)]++;
         }
         local_rank++;
 
@@ -130,26 +123,6 @@ void *bpe_merge_parse_worker(void *arg) {
     free(sc1.buf);
     free(sc2.buf);
     free(combined.buf);
-    if (t->err == 0) {
-        size_t cur[16];
-        size_t acc = 0;
-        for (int seg = 0; seg < 16; seg++) {
-            t->seg_off[seg] = acc;
-            cur[seg] = acc;
-            acc += t->seg_counts[seg];
-        }
-        t->seg_off[16] = acc;
-        if (t->count > 0) {
-            MergeRec *sorted = (MergeRec *)malloc(t->count * sizeof(MergeRec));
-            if (!sorted) { t->err = -1; return NULL; }
-            for (size_t i = 0; i < t->count; i++) {
-                uint32_t seg = (uint32_t)(t->recs[i].hash >> 60) & 15u;
-                sorted[cur[seg]++] = t->recs[i];
-            }
-            free(t->recs);
-            t->recs = sorted;
-        }
-    }
     return NULL;
 }
 
@@ -162,31 +135,35 @@ void *bpe_merge_insert_worker(void *arg) {
     memset(t->merges + base, 0xFF, (size_t)seg_sz * sizeof(MergeSlot));
 
     int segmented = (t->seg_and == 15u);
+    uint32_t b_lo = segmented ? seg : 0u;
+    uint32_t b_hi = segmented ? (seg + 1u) : 16u;
     for (int32_t s = 0; s < t->num_slices; s++) {
         MergeSliceTask *sl = &t->slices[s];
         uint32_t rbase = sl->rank_base;
-        size_t i0 = segmented ? sl->seg_off[seg] : 0u;
-        size_t i1 = segmented ? sl->seg_off[seg + 1] : sl->count;
-        for (size_t i = i0; i < i1; i++) {
-            uint64_t k = sl->recs[i].key;
-            uint32_t pos = (uint32_t)sl->recs[i].hash & t->seg_mask;
-            uint32_t rank = rbase + sl->recs[i].rank;
-            for (;;) {
-                MergeSlot *ms = &t->merges[base + pos];
-                if (ms->key == MERGE_EMPTY_KEY) {
-                    ms->key = k;
-                    ms->rank = rank;
-                    ms->merged = sl->recs[i].merged;
-                    break;
-                }
-                if (ms->key == k) {
-                    if (rank < ms->rank) {
+        for (uint32_t b = b_lo; b < b_hi; b++) {
+            const MergeRec *recs = sl->seg_recs[b];
+            size_t n = sl->seg_counts[b];
+            for (size_t i = 0; i < n; i++) {
+                uint64_t k = recs[i].key;
+                uint32_t pos = (uint32_t)recs[i].hash & t->seg_mask;
+                uint32_t rank = rbase + recs[i].rank;
+                for (;;) {
+                    MergeSlot *ms = &t->merges[base + pos];
+                    if (ms->key == MERGE_EMPTY_KEY) {
+                        ms->key = k;
                         ms->rank = rank;
-                        ms->merged = sl->recs[i].merged;
+                        ms->merged = recs[i].merged;
+                        break;
                     }
-                    break;
+                    if (ms->key == k) {
+                        if (rank < ms->rank) {
+                            ms->rank = rank;
+                            ms->merged = recs[i].merged;
+                        }
+                        break;
+                    }
+                    pos = (pos + 1u) & t->seg_mask;
                 }
-                pos = (pos + 1u) & t->seg_mask;
             }
         }
     }

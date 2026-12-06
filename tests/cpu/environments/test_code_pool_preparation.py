@@ -517,10 +517,10 @@ def test_batched_normalize_matches_rowwise_partial_updates():
 
     def _sparse_normalize(row: dict) -> dict:
         if row["id"] == "cf-0":
-            return {"rating": 900}
+            return {"rating": 900, "extra_note": "low"}
         if row["id"] == "cf-1":
             return {}
-        return {"rating": 2100, "extra_note": "high"}
+        return {"rating": 2100}
 
     ds = Dataset.from_list(_ROWS)
     expected = ds.map(_sparse_normalize)
