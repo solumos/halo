@@ -8,10 +8,12 @@
 static void *aligned_alloc_arrow(size_t nbytes) {
     void *ptr = NULL;
     size_t alloc_sz = nbytes ? nbytes : 64u;
-    size_t align = (alloc_sz >= (2u << 20)) ? 65536u : 64u;
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+    size_t align = (alloc_sz >= (2u << 20)) ? (2u << 20) : 64u;
     if (posix_memalign(&ptr, align, alloc_sz) != 0) return NULL;
-#ifdef MADV_HUGEPAGE
     if (alloc_sz >= (2u << 20)) (void)madvise(ptr, alloc_sz, MADV_HUGEPAGE);
+#else
+    if (posix_memalign(&ptr, 64u, alloc_sz) != 0) return NULL;
 #endif
     return ptr;
 }

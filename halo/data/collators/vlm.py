@@ -163,7 +163,7 @@ def _stacked_vision_tensors(examples: list[dict[str, Any]]) -> dict[str, torch.T
         if ex.get("pixel_values") is not None
     ]
     if pixel_views:
-        # For Qwen-VL pixel_values are already flattened per image: copy fp16 views directly into one fp32 buffer.
+        # For Qwen-VL pixel_values are already flattened per image; stack as fp16 then cast once.
         if any(view.ndim < 1 for view in pixel_views):
             raise ValueError("PreprocessedVLMDataCollator: pixel_values_shape must have at least 1 dimension.")
         tail_shape = pixel_views[0].shape[1:]
@@ -173,14 +173,15 @@ def _stacked_vision_tensors(examples: list[dict[str, Any]]) -> dict[str, torch.T
                 f"{[tuple(view.shape) for view in pixel_views]}"
             )
         total_rows = sum(view.shape[0] for view in pixel_views)
-        stacked = torch.empty((total_rows, *tail_shape), dtype=torch.float32)
-        stacked_np = stacked.numpy()
+        # Copy fp16 views into a contiguous fp16 tensor (pure memcpy), then SIMD-cast fp16 -> fp32 in PyTorch.
+        fp16_buf = torch.empty((total_rows, *tail_shape), dtype=torch.float16)
+        fp16_np = fp16_buf.numpy()
         cursor = 0
         for view in pixel_views:
             n_rows = view.shape[0]
-            stacked_np[cursor : cursor + n_rows] = view
+            fp16_np[cursor : cursor + n_rows] = view
             cursor += n_rows
-        tensors["pixel_values"] = stacked
+        tensors["pixel_values"] = fp16_buf.to(torch.float32)
     for column in VLM_GRID_COLUMNS:
         grids = []
         for ex in examples:
@@ -233,9 +234,10 @@ class PreprocessedVLMDataCollator:
                     f"PreprocessedVLMDataCollator: row {idx} has mismatched lengths "
                     f"(input_ids={row_len}, attention_mask={len(ex['attention_mask'])}, labels={len(ex['labels'])})."
                 )
-            input_ids[idx, :row_len] = torch.as_tensor(ex["input_ids"], dtype=torch.long)
-            attention_mask[idx, :row_len] = torch.as_tensor(ex["attention_mask"], dtype=torch.long)
-            labels[idx, :row_len] = torch.as_tensor(ex["labels"], dtype=torch.long)
+            if row_len > 0:
+                input_ids[idx, :row_len] = torch.as_tensor(ex["input_ids"], dtype=torch.long)
+                attention_mask[idx, :row_len] = torch.as_tensor(ex["attention_mask"], dtype=torch.long)
+                labels[idx, :row_len] = torch.as_tensor(ex["labels"], dtype=torch.long)
         batch: dict[str, torch.Tensor] = {
             "input_ids": input_ids,
             "attention_mask": attention_mask,

@@ -470,7 +470,12 @@ def run_dataset_preparation(args: PrepareDatasetArguments, config: Preprocessing
     is_raw_text = getattr(config, "mode", None) == "text" and not config.is_vlm
     is_raw_chat = getattr(config, "mode", None) == "chat" and not config.is_vlm
     warm_bpe = not args.dry_run and (is_raw_text or is_raw_chat) and getattr(config, "tokenizer_backend", "hf") == "hf"
-    warm_pq = not args.dry_run and args.input.lower().endswith(".parquet") and os.path.isfile(args.input)
+    warm_pq = (
+        not args.dry_run
+        and not is_native_parquet_library_loaded()
+        and args.input.lower().endswith(".parquet")
+        and os.path.isfile(args.input)
+    )
 
     # Raw-text bakes operate on acyclic C99/Arrow buffers; pause cyclic GC before AutoConfig and precompilation
     # so large pre-existing Gen-2 graphs (e.g. MistralCommonBackend) do not trigger stop-the-world sweeps.
