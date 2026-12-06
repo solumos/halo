@@ -10,6 +10,7 @@ import triton.language as tl
 
 from halo.kernels.histogram import sync_free_bincount
 from halo.kernels.moe_permute import build_inv_map
+from halo.kernels.triton_launch import launch_triton_kernel, try_direct_launch
 
 # Whole rows of the padded top_k, so every slot of a row lands in the one program that builds its ``inv_map``.
 _BLOCK_SLOTS = 1024
@@ -181,13 +182,58 @@ class _CountingSort(torch.autograd.Function):
         sorted_expert_ids = torch.empty(n_valid, dtype=experts.dtype, device=device)
         inv_map = torch.empty((n_rows, top_k), dtype=torch.long, device=device)
         block = {"TOP_K": top_k, "K_PAD": k_pad, "ROWS": rows, "E_PAD": e_pad}
-        _histogram_kernel[(n_blocks,)](experts, hist, n_rows, num_local_experts, **block)
-        _scan_kernel[(1,)](
-            hist, offs, shift, ok, n_blocks, num_local_experts, n_valid, E_PAD=e_pad, CHUNK=max(1, _SCAN_TILE // e_pad)
+        dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+        hist_align = ((experts.data_ptr() | hist.data_ptr()) & 15) | ((n_rows | num_local_experts) >> 31)
+        hist_key = (_histogram_kernel, dev_idx, experts.dtype, num_local_experts, top_k, k_pad, rows, e_pad)
+        hist_args = (experts, hist, n_rows, num_local_experts)
+        if not try_direct_launch(_histogram_kernel, n_blocks, 1, 1, hist_key, dev_idx, hist_align, hist_args):
+            launch_triton_kernel(_histogram_kernel, (n_blocks,), hist_key, dev_idx, hist_align, hist_args, block)
+
+        scan_chunk = max(1, _SCAN_TILE // e_pad)
+        scan_align = ((hist.data_ptr() | offs.data_ptr() | shift.data_ptr() | ok.data_ptr()) & 15) | (
+            (n_blocks | num_local_experts | n_valid) >> 31
         )
+        scan_key = (_scan_kernel, dev_idx, num_local_experts, e_pad, scan_chunk)
+        scan_args = (hist, offs, shift, ok, n_blocks, num_local_experts, n_valid)
+        if not try_direct_launch(_scan_kernel, 1, 1, 1, scan_key, dev_idx, scan_align, scan_args):
+            launch_triton_kernel(
+                _scan_kernel,
+                (1,),
+                scan_key,
+                dev_idx,
+                scan_align,
+                scan_args,
+                {"E_PAD": e_pad, "CHUNK": scan_chunk},
+            )
         # Before the placement, as a wrong total would write past the outputs the counts sized or leave them short.
         torch._assert_async(ok, NONLOCAL_EXPERT_ID_MESSAGE if counts is None else RECEIVE_COUNTS_DISAGREE)
-        _place_kernel[(n_blocks,)](
+
+        place_align = (
+            (
+                experts.data_ptr()
+                | weights.data_ptr()
+                | shift.data_ptr()
+                | dest.data_ptr()
+                | sorted_token_idx.data_ptr()
+                | sorted_weights.data_ptr()
+                | sorted_expert_ids.data_ptr()
+                | inv_map.data_ptr()
+            )
+            & 15
+        ) | ((n_rows | num_local_experts | n_valid) >> 31)
+        place_key = (
+            _place_kernel,
+            dev_idx,
+            experts.dtype,
+            weights.dtype,
+            num_local_experts,
+            top_k,
+            k_pad,
+            rows,
+            e_pad,
+            _LANE_BITS,
+        )
+        place_args = (
             experts,
             weights,
             shift,
@@ -199,9 +245,17 @@ class _CountingSort(torch.autograd.Function):
             n_rows,
             num_local_experts,
             n_valid,
-            LANE_BITS=_LANE_BITS,
-            **block,
         )
+        if not try_direct_launch(_place_kernel, n_blocks, 1, 1, place_key, dev_idx, place_align, place_args):
+            launch_triton_kernel(
+                _place_kernel,
+                (n_blocks,),
+                place_key,
+                dev_idx,
+                place_align,
+                place_args,
+                {"LANE_BITS": _LANE_BITS, **block},
+            )
         ctx.save_for_backward(dest)
         ctx.weights_shape = weights.shape
         ctx.num_inputs = len(ctx.needs_input_grad)
@@ -236,9 +290,27 @@ class _ReplaySortedWeights(torch.autograd.Function):
         if n_valid > 0 and dest.numel() > 0:
             if weights_c.is_cuda:
                 n_slots = dest.numel()
-                _scatter_sorted_weights_kernel[(triton.cdiv(n_slots, _SCATTER_BLOCK),)](
-                    weights_c, dest, sorted_weights, n_slots, n_valid, BLOCK=_SCATTER_BLOCK
+                gx = triton.cdiv(n_slots, _SCATTER_BLOCK)
+                dev_idx = (
+                    weights_c.device.index if weights_c.device.index is not None else torch.cuda.current_device()
                 )
+                align_or = ((weights_c.data_ptr() | dest.data_ptr() | sorted_weights.data_ptr()) & 15) | (
+                    (n_slots | n_valid) >> 31
+                )
+                key = (_scatter_sorted_weights_kernel, dev_idx, weights_c.dtype, dest.dtype, _SCATTER_BLOCK)
+                runtime_args = (weights_c, dest, sorted_weights, n_slots, n_valid)
+                if not try_direct_launch(
+                    _scatter_sorted_weights_kernel, gx, 1, 1, key, dev_idx, align_or, runtime_args
+                ):
+                    launch_triton_kernel(
+                        _scatter_sorted_weights_kernel,
+                        (gx,),
+                        key,
+                        dev_idx,
+                        align_or,
+                        runtime_args,
+                        {"BLOCK": _SCATTER_BLOCK},
+                    )
             else:
                 flat = weights_c.reshape(-1)
                 valid = dest < n_valid
