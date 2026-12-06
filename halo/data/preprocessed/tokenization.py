@@ -2,42 +2,30 @@
 
 import functools
 import logging
+from collections.abc import Callable
 from typing import Any
 
 import torch
-from datasets import Dataset, Features, Sequence, Value
+from datasets import Dataset, Features
 from jinja2 import TemplateError
 from PIL import UnidentifiedImageError
 from PIL.Image import DecompressionBombError
 from transformers import AutoConfig, PreTrainedTokenizer
 
-from halo.data.chat_render import (
-    close_final_assistant_turn,
-    probe_tokenizer_specials,
-    render_conversation,
-    tokenize_rendered_batch,
-)
 from halo.data.completion_spans import (
     PACKED_SPAN_POLICY,
     PADDED_SPAN_POLICY,
     SpanBounds,
-    build_span_labels,
     build_training_labels,
+    mask_batch_to_completion_spans,
     resolve_span_bounds,
-    resolve_spans_or_warn,
 )
-from halo.data.conversation import (
-    TEMPLATE_COLUMN_KNOBS,
-    reject_unsupported_media_parts,
-    resolve_json_value,
-    resolve_row_tools,
-)
+from halo.data.conversation import TEMPLATE_COLUMN_KNOBS, reject_unsupported_media_parts, resolve_json_value
 from halo.data.pipeline.coordinated_map import coordinated_filter, coordinated_map, resolve_map_num_proc
 from halo.data.pipeline.rejected_rows import is_valid_example, report_rejected_rows
-from halo.data.pipeline.text_rows import text_render_kwargs
+from halo.data.pipeline.text_rows import build_chat_row_processor, build_text_row_processor, text_render_kwargs
 from halo.data.pipeline.vlm_rows import build_vlm_history
 from halo.data.preprocessed.metadata import PreprocessingConfig
-from halo.data.preprocessed.text_tokenization import tokenize_text_dataset
 from halo.data.turn_markers import resolve_eos_token_ids, tokenize_response_template
 from halo.data.vlm_render import (
     VLM_GRID_COLUMNS,
@@ -71,7 +59,6 @@ _VLM_ROW_DATA_ERRORS = (
 
 # Rows the fully-masked-labels refusal probes at each end of a baked split.
 _LABEL_PROBE_ROWS = 64
-_CHAT_BATCH_SIZE = 512
 
 
 def _completion_only_labels(
@@ -86,24 +73,20 @@ def _completion_only_labels(
 ) -> list[int]:
     """By the span rule every runtime collator labels through, so a baked row masks exactly like an untouched one;
     ``span_policy`` is that collator's, ``extra_ignore_token_ids`` (image tokens) are masked on top."""
-    if not input_ids:
-        return []
-    spans = resolve_spans_or_warn(
-        input_ids,
+    ids = torch.tensor(input_ids, dtype=torch.long).unsqueeze(0)
+    batch = {"input_ids": ids, "labels": ids.clone()}
+    batch = mask_batch_to_completion_spans(
+        batch,
         response_token_ids,
         eos_token_ids,
         train_on_last_assistant_only=False,
-        span_policy=span_policy,
         response_prompt_template=assistant_template,
         tokenizer=tokenizer,
-        row_label="example 0",
+        span_policy=span_policy,
+        extra_ignore_token_ids=extra_ignore_token_ids,
         span_bounds=span_bounds,
     )
-    labels = build_span_labels(input_ids, input_ids, spans)
-    if extra_ignore_token_ids:
-        ignore_set = frozenset(extra_ignore_token_ids)
-        labels = [LABEL_IGNORE_INDEX if tid in ignore_set else tid for tid in labels]
-    return labels
+    return batch["labels"][0].tolist()
 
 
 def resolve_label_eos_token_ids(config: PreprocessingConfig, tokenizer: PreTrainedTokenizer) -> frozenset[int]:
@@ -169,67 +152,66 @@ def _reject_fully_masked_labels(tokenized: Dataset, split_name: str) -> None:
         )
 
 
-def _tokenize_chat_batch(
-    batch: dict[str, list[Any]],
-    *,
-    tokenizer: PreTrainedTokenizer,
-    max_length: int,
-    eos_token_ids: frozenset[int],
-    render_kwargs: dict[str, Any],
-    base_cols: tuple[str, ...],
-    train_on_completions_only: bool,
-    assistant_template: str | None,
-    response_token_ids: list[int] | None,
-    span_bounds: SpanBounds | None,
-    span_policy: dict[str, bool],
-) -> dict[str, list[Any]]:
-    """Fused batched chat render, tokenize, length filter, and completion-only label bake for one Arrow batch."""
-    conv_field = render_kwargs["conversation_field"]
-    raw_convs = batch[conv_field]
-    n_rows = len(raw_convs)
-    out: dict[str, list[Any]] = {col: [] for col in base_cols}
-    if train_on_completions_only:
-        out["labels"] = []
-    if n_rows == 0:
-        return out
-
-    tools_field = render_kwargs.get("tools_field")
-    effort_field = render_kwargs.get("reasoning_effort_field")
-    row_fields = [f for f in (conv_field, tools_field, effort_field) if f and f in batch]
-
-    conversations: list[list[dict[str, Any]]] = []
-    rendered_texts: list[str] = []
-    with_tools_flags: list[bool] = []
-    for idx in range(n_rows):
-        row = {f: batch[f][idx] for f in row_fields}
-        conv = resolve_json_value(raw_convs[idx])
-        conversations.append(conv)
-        rendered_texts.append(render_conversation(tokenizer, conv, row, **render_kwargs))
-        with_tools_flags.append(resolve_row_tools(row, tools_field) is not None)
-
-    encoded_rows = tokenize_rendered_batch(tokenizer, rendered_texts, truncation=False, padding=False)
-    for idx, encoded in enumerate(encoded_rows):
-        close_final_assistant_turn(
-            encoded, conversations[idx], tokenizer, eos_token_ids, with_tools=with_tools_flags[idx]
+def _row_processor(
+    config: PreprocessingConfig, tokenizer: PreTrainedTokenizer, eos_token_ids: frozenset[int] | None
+) -> Callable:
+    """A packed raw-text artifact leaves the overflow to the strategy."""
+    if config.mode == "text":
+        return build_text_row_processor(
+            tokenizer=tokenizer,
+            max_length=config.max_length,
+            text_field=config.text_field,
+            append_eos=config.append_eos,
+            truncate=not config.pack_sequences,
         )
-        input_ids = encoded["input_ids"]
-        if not input_ids or len(input_ids) > max_length:
-            continue
-        for col in base_cols:
-            out[col].append(encoded[col])
-        if train_on_completions_only:
-            out["labels"].append(
-                _completion_only_labels(
-                    input_ids,
-                    tokenizer,
-                    assistant_template,
-                    response_token_ids,
-                    eos_token_ids=eos_token_ids,
-                    span_bounds=span_bounds,
-                    span_policy=span_policy,
-                )
+    return build_chat_row_processor(
+        tokenizer=tokenizer,
+        max_length=config.max_length,
+        add_generation_prompt=False,
+        eos_token_ids=eos_token_ids,
+        **text_render_kwargs(config),
+    )
+
+
+def _bake_labels(
+    tokenized: Dataset,
+    tokenizer: PreTrainedTokenizer,
+    config: PreprocessingConfig,
+    split_name: str,
+    eos_token_ids: frozenset[int] | None,
+) -> Dataset:
+    """Baked for good (the artifact's collators only pad): completion-only under the span policy of the collator that
+    would have masked them, else none. Stored at ``input_ids``' integer width, which inference would widen."""
+    if not config.train_on_completions_only:
+        return tokenized
+    marker = config.assistant_message_template
+    response_token_ids = tokenize_response_template(marker, tokenizer)
+    span_bounds = resolve_span_bounds(tokenizer, marker, eos_token_ids)
+    span_policy = PACKED_SPAN_POLICY if config.pack_sequences else PADDED_SPAN_POLICY
+    return coordinated_map(
+        tokenized,
+        lambda x: {
+            "labels": _completion_only_labels(
+                x["input_ids"],
+                tokenizer,
+                marker,
+                response_token_ids,
+                eos_token_ids=eos_token_ids,
+                span_bounds=span_bounds,
+                span_policy=span_policy,
             )
-    return out
+        },
+        desc=f"masking completions in {split_name}",
+        num_proc=resolve_map_num_proc(config.num_proc),
+        features=Features({**tokenized.features, "labels": tokenized.features["input_ids"]}),
+        # Two artifacts of one corpus can differ by the span policy alone.
+        cache_key_extras={
+            "completion_only": True,
+            "assistant_template": marker,
+            "eos_token_ids": sorted(eos_token_ids),
+            "span_policy": span_policy,
+        },
+    )
 
 
 def tokenize_dataset(
@@ -243,76 +225,32 @@ def tokenize_dataset(
     """Input_ids and attention_mask, plus labels under ``train_on_completions_only``; resolves unset terminators.
     Refuses ``reasoning_effort_field`` under a template that renders no level, as run setup does, since a run training
     the baked rows renders none of them."""
-    if config.mode == "text":
-        return tokenize_text_dataset(dataset, tokenizer, config, split_name)
     reject_unrendered_reasoning_effort(tokenizer, config.reasoning_effort_field)
     tokenizer = resolve_tokenizer_backend(tokenizer, config.tokenizer_backend)
-    if eos_token_ids is None:
+    if config.mode != "text" and eos_token_ids is None:
         eos_token_ids = resolve_label_eos_token_ids(config, tokenizer)
 
-    probe_tokenizer_specials(tokenizer)
-    sample_enc = tokenize_rendered_batch(tokenizer, [""], truncation=False, padding=False)[0]
-    base_cols = tuple(k for k, v in sample_enc.items() if isinstance(v, list))
-    if "input_ids" not in base_cols:
-        base_cols = ("input_ids", "attention_mask")
-
-    render_kwargs = text_render_kwargs(config)
-    marker = config.assistant_message_template
-    span_policy = PACKED_SPAN_POLICY if config.pack_sequences else PADDED_SPAN_POLICY
-    response_token_ids = tokenize_response_template(marker, tokenizer) if config.train_on_completions_only else None
-    span_bounds = resolve_span_bounds(tokenizer, marker, eos_token_ids) if config.train_on_completions_only else None
-
-    out_features_dict: dict[str, Any] = {
-        col: Sequence(Value("int8" if col == "attention_mask" else "int32")) for col in base_cols
-    }
-    if config.train_on_completions_only:
-        out_features_dict["labels"] = out_features_dict["input_ids"]
-
-    original_len = len(dataset)
-    logger.info(f"Tokenizing {split_name} split ({original_len} examples)...")
-    batch_fn = functools.partial(
-        _tokenize_chat_batch,
-        tokenizer=tokenizer,
-        max_length=config.max_length,
-        eos_token_ids=eos_token_ids,
-        render_kwargs=render_kwargs,
-        base_cols=base_cols,
-        train_on_completions_only=config.train_on_completions_only,
-        assistant_template=marker,
-        response_token_ids=response_token_ids,
-        span_bounds=span_bounds,
-        span_policy=span_policy,
-    )
+    logger.info(f"Tokenizing {split_name} split ({len(dataset)} examples)...")
     tokenized = coordinated_map(
         dataset,
-        batch_fn,
-        batched=True,
-        batch_size=_CHAT_BATCH_SIZE,
+        _row_processor(config, tokenizer, eos_token_ids),
         desc=f"tokenizing {split_name}",
         num_proc=resolve_map_num_proc(config.num_proc),
         # Every source column goes, as at runtime: a source `labels` column would otherwise be baked as targets.
         remove_columns=list(dataset.column_names),
-        features=Features(out_features_dict),
-        cache_key_extras={
-            "max_length": config.max_length,
-            "render_kwargs": render_kwargs,
-            "eos_token_ids": sorted(eos_token_ids),
-            "train_on_completions_only": config.train_on_completions_only,
-            "assistant_template": marker if config.train_on_completions_only else None,
-            "span_policy": span_policy if config.train_on_completions_only else None,
-        },
     )
-    filtered_len = len(tokenized)
-    if original_len > 0 and filtered_len == 0:
-        raise ValueError(
-            f"Every example in the '{split_name}' split was dropped during tokenization "
-            f"({original_len} → 0). The usual cause is a wrong field name (check conversation_field / text_field) "
-            f"or an assistant_message_template that does not match the rendered assistant turn, "
-            f"not max_length={config.max_length}. Inspect one raw example against the config."
-        )
-    report_rejected_rows(
-        original_len, filtered_len, f"tokenization of '{split_name}' (rows over max_length={config.max_length})"
+    tokenized = _drop_rejected_rows(
+        tokenized,
+        config,
+        split_name,
+        stage="tokenization",
+        cause=(
+            "a wrong field name (check conversation_field / text_field) or an "
+            "assistant_message_template that does not match the rendered assistant turn"
+        ),
+        context=f"tokenization of '{split_name}' (rows over max_length={config.max_length})",
     )
+    tokenized = _bake_labels(tokenized, tokenizer, config, split_name, eos_token_ids)
     _reject_fully_masked_labels(tokenized, split_name)
     return tokenized
 

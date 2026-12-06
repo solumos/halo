@@ -4,8 +4,6 @@ argument: one compile per stream dtype and count serves every row count."""
 
 from __future__ import annotations
 
-import functools
-
 import torch
 import torch.nn.functional as F
 import triton
@@ -14,26 +12,14 @@ from torch.autograd.function import once_differentiable
 
 from halo.kernels.hyper_connection import inject_streams, require_shape
 
-# Single-pass norm block ceiling (<=4096 reads x once) and mix 2-D tile ceiling.
-_MAX_NORM_BLOCK = 4096
-_MAX_MIX_BLOCK = 512
+# One program's columns, a power of two as ``tl.arange`` takes.
+_MAX_BLOCK = 512
+# Rows whose fp32 products the norm weight's gradient holds at once.
+_WEIGHT_GRAD_ROWS = 4096
 
 
-@functools.cache
-def _sm_count(device_index: int) -> int:
-    return torch.cuda.get_device_properties(device_index).multi_processor_count
-
-
-def _norm_block(hidden: int) -> int:
-    return max(32, min(_MAX_NORM_BLOCK, triton.next_power_of_2(hidden)))
-
-
-def _mix_block(hidden: int) -> int:
-    return min(_MAX_MIX_BLOCK, triton.next_power_of_2(hidden))
-
-
-def _norm_warps(block: int) -> int:
-    return 4 if block <= 1024 else 8
+def _block(hidden: int) -> int:
+    return min(_MAX_BLOCK, triton.next_power_of_2(hidden))
 
 
 def _require_streams(features: int, streams: int) -> None:
@@ -46,15 +32,6 @@ def _norm_fwd_kernel(x_ptr, weight_ptr, out_ptr, rstd_ptr, streams, hidden, eps,
     group = tl.program_id(0).to(tl.int64)
     base = group * hidden
     weight_base = (group % streams) * hidden
-    if hidden <= BLOCK:
-        cols = tl.arange(0, BLOCK)
-        in_col = cols < hidden
-        x = tl.load(x_ptr + base + cols, mask=in_col, other=0.0).to(tl.float32)
-        rstd = tl.rsqrt(tl.sum(x * x, axis=0) / hidden + eps)
-        tl.store(rstd_ptr + group, rstd)
-        weight = tl.load(weight_ptr + weight_base + cols, mask=in_col, other=0.0).to(tl.float32)
-        tl.store(out_ptr + base + cols, ((x * rstd) * (1.0 + weight)).to(out_ptr.dtype.element_ty), mask=in_col)
-        return
     squares = tl.zeros((BLOCK,), dtype=tl.float32)
     for start in range(0, hidden, BLOCK):
         cols = start + tl.arange(0, BLOCK)
@@ -70,77 +47,30 @@ def _norm_fwd_kernel(x_ptr, weight_ptr, out_ptr, rstd_ptr, streams, hidden, eps,
         tl.store(out_ptr + base + cols, ((x * rstd) * (1.0 + weight)).to(out_ptr.dtype.element_ty), mask=in_col)
 
 
-@triton.jit(do_not_specialize=["n_rows", "rows_per_cta"])
-def _norm_bwd_kernel(
-    grad_ptr,
-    x_ptr,
-    weight_ptr,
-    rstd_ptr,
-    dx_ptr,
-    dw_part_ptr,
-    n_rows,
-    rows_per_cta,
-    streams,
-    hidden,
-    BLOCK: tl.constexpr,
-):
-    # With y = r * x * (1 + w) and r = rsqrt(mean(x^2) + eps): dx = r * dy * (1 + w) - x * r^3 * mean(dy * (1 + w) * x),
-    # and dw = sum_row(dy * x * r). Partitioned per stream so each CTA accumulates dw_part with no atomics.
-    pid = tl.program_id(0).to(tl.int64)
-    stream = pid % streams
-    cta_idx = pid // streams
-    weight_base = stream * hidden
-    start_row = cta_idx * rows_per_cta
-    end_row = tl.minimum(start_row + rows_per_cta, n_rows)
-
-    if hidden <= BLOCK:
-        cols = tl.arange(0, BLOCK)
+@triton.jit
+def _norm_bwd_kernel(grad_ptr, x_ptr, weight_ptr, rstd_ptr, dx_ptr, streams, hidden, BLOCK: tl.constexpr):
+    # With y = r * x * (1 + w) and r = rsqrt(mean(x^2) + eps): dx = r * dy * (1 + w) - x * r^3 * mean(dy * (1 + w) * x).
+    group = tl.program_id(0).to(tl.int64)
+    base = group * hidden
+    weight_base = (group % streams) * hidden
+    rstd = tl.load(rstd_ptr + group)
+    dot = tl.zeros((BLOCK,), dtype=tl.float32)
+    for start in range(0, hidden, BLOCK):
+        cols = start + tl.arange(0, BLOCK)
         in_col = cols < hidden
-        w_plus_1 = 1.0 + tl.load(weight_ptr + weight_base + cols, mask=in_col, other=0.0).to(tl.float32)
-        dw_acc = tl.zeros((BLOCK,), dtype=tl.float32)
-        for row in range(start_row, end_row):
-            group = row * streams + stream
-            base = group * hidden
-            rstd = tl.load(rstd_ptr + group)
-            grad = tl.load(grad_ptr + base + cols, mask=in_col, other=0.0).to(tl.float32)
-            x = tl.load(x_ptr + base + cols, mask=in_col, other=0.0).to(tl.float32)
-            if dw_part_ptr is not None:
-                dw_acc += grad * (x * rstd)
-            if dx_ptr is not None:
-                gw = grad * w_plus_1
-                coefficient = rstd * rstd * rstd * tl.sum(gw * x, axis=0) / hidden
-                dx = gw * rstd - x * coefficient
-                tl.store(dx_ptr + base + cols, dx.to(dx_ptr.dtype.element_ty), mask=in_col)
-        if dw_part_ptr is not None:
-            tl.store(dw_part_ptr + pid * hidden + cols, dw_acc, mask=in_col)
-        return
-
-    for row in range(start_row, end_row):
-        group = row * streams + stream
-        base = group * hidden
-        rstd = tl.load(rstd_ptr + group)
-        dot = tl.zeros((BLOCK,), dtype=tl.float32)
-        if dx_ptr is not None:
-            for start in range(0, hidden, BLOCK):
-                cols = start + tl.arange(0, BLOCK)
-                in_col = cols < hidden
-                grad = tl.load(grad_ptr + base + cols, mask=in_col, other=0.0).to(tl.float32)
-                x = tl.load(x_ptr + base + cols, mask=in_col, other=0.0).to(tl.float32)
-                weight = tl.load(weight_ptr + weight_base + cols, mask=in_col, other=0.0).to(tl.float32)
-                dot += grad * (1.0 + weight) * x
-        coefficient = rstd * rstd * rstd * tl.sum(dot, axis=0) / hidden
-        for start in range(0, hidden, BLOCK):
-            cols = start + tl.arange(0, BLOCK)
-            in_col = cols < hidden
-            grad = tl.load(grad_ptr + base + cols, mask=in_col, other=0.0).to(tl.float32)
-            x = tl.load(x_ptr + base + cols, mask=in_col, other=0.0).to(tl.float32)
-            if dw_part_ptr is not None:
-                dw_prev = tl.load(dw_part_ptr + pid * hidden + cols, mask=in_col & (row > start_row), other=0.0)
-                tl.store(dw_part_ptr + pid * hidden + cols, dw_prev + grad * (x * rstd), mask=in_col)
-            if dx_ptr is not None:
-                weight = tl.load(weight_ptr + weight_base + cols, mask=in_col, other=0.0).to(tl.float32)
-                dx = grad * (1.0 + weight) * rstd - x * coefficient
-                tl.store(dx_ptr + base + cols, dx.to(dx_ptr.dtype.element_ty), mask=in_col)
+        grad = tl.load(grad_ptr + base + cols, mask=in_col, other=0.0).to(tl.float32)
+        x = tl.load(x_ptr + base + cols, mask=in_col, other=0.0).to(tl.float32)
+        weight = tl.load(weight_ptr + weight_base + cols, mask=in_col, other=0.0).to(tl.float32)
+        dot += grad * (1.0 + weight) * x
+    coefficient = rstd * rstd * rstd * tl.sum(dot, axis=0) / hidden
+    for start in range(0, hidden, BLOCK):
+        cols = start + tl.arange(0, BLOCK)
+        in_col = cols < hidden
+        grad = tl.load(grad_ptr + base + cols, mask=in_col, other=0.0).to(tl.float32)
+        x = tl.load(x_ptr + base + cols, mask=in_col, other=0.0).to(tl.float32)
+        weight = tl.load(weight_ptr + weight_base + cols, mask=in_col, other=0.0).to(tl.float32)
+        dx = grad * (1.0 + weight) * rstd - x * coefficient
+        tl.store(dx_ptr + base + cols, dx.to(dx_ptr.dtype.element_ty), mask=in_col)
 
 
 @triton.jit
@@ -188,10 +118,7 @@ class _GroupedRMSNorm(torch.autograd.Function):
         hidden = weight.numel() // streams
         out = torch.empty_like(x)
         rstd = torch.empty(x.shape[0] * streams, device=x.device, dtype=torch.float32)
-        block = _norm_block(hidden)
-        _norm_fwd_kernel[(rstd.numel(),)](
-            x, weight, out, rstd, streams, hidden, eps, BLOCK=block, num_warps=_norm_warps(block)
-        )
+        _norm_fwd_kernel[(rstd.numel(),)](x, weight, out, rstd, streams, hidden, eps, BLOCK=_block(hidden))
         ctx.save_for_backward(x, weight, rstd)
         ctx.streams = streams
         return out
@@ -201,42 +128,19 @@ class _GroupedRMSNorm(torch.autograd.Function):
     def backward(ctx, grad_out: torch.Tensor):
         x, weight, rstd = ctx.saved_tensors
         streams = ctx.streams
-        n_rows = x.shape[0]
         hidden = weight.numel() // streams
-        need_dx, need_dw = ctx.needs_input_grad[0], ctx.needs_input_grad[1]
-        if n_rows == 0 or not (need_dx or need_dw):
-            dx = torch.zeros_like(x) if need_dx else None
-            dw = torch.zeros_like(weight) if need_dw else None
-            return dx, dw, None, None
-
         grad_out = grad_out.contiguous()
-        block = _norm_block(hidden)
-        dx = torch.empty_like(x) if need_dx else None
-        if need_dw:
-            sm_count = _sm_count(x.device.index or 0) if x.is_cuda else 1
-            ctas_per_stream = min(n_rows, max(1, (sm_count * 4) // streams))
-            rows_per_cta = triton.cdiv(n_rows, ctas_per_stream)
-            ctas_per_stream = triton.cdiv(n_rows, rows_per_cta)
-            dw_part = torch.empty((ctas_per_stream, streams, hidden), device=x.device, dtype=torch.float32)
-        else:
-            ctas_per_stream = n_rows
-            rows_per_cta = 1
-            dw_part = None
-        _norm_bwd_kernel[(ctas_per_stream * streams,)](
-            grad_out,
-            x,
-            weight,
-            rstd,
-            dx,
-            dw_part,
-            n_rows,
-            rows_per_cta,
-            streams,
-            hidden,
-            BLOCK=block,
-            num_warps=_norm_warps(block),
-        )
-        dweight = dw_part.sum(dim=0).reshape(weight.shape).to(weight.dtype) if dw_part is not None else None
+        dx = torch.empty_like(x)
+        _norm_bwd_kernel[(rstd.numel(),)](grad_out, x, weight, rstd, dx, streams, hidden, BLOCK=_block(hidden))
+        dweight = None
+        if ctx.needs_input_grad[1]:
+            dweight = torch.zeros(streams, hidden, device=x.device, dtype=torch.float32)
+            for start in range(0, x.shape[0], _WEIGHT_GRAD_ROWS):
+                stop = start + _WEIGHT_GRAD_ROWS
+                normalized = x[start:stop].float().view(-1, streams, hidden)
+                normalized = normalized * rstd[start * streams : stop * streams].view(-1, streams, 1)
+                dweight += (grad_out[start:stop].float().view(-1, streams, hidden) * normalized).sum(0)
+            dweight = dweight.reshape(weight.shape).to(weight.dtype)
         return dx, dweight, None, None
 
 
@@ -252,9 +156,10 @@ class _GateMix(torch.autograd.Function):
         hidden = w_up.shape[0] // streams
         up = F.linear(F.silu(down / streams), w_up)
         mixed = torch.empty(normed.shape[0], hidden, device=normed.device, dtype=normed.dtype)
-        block = _mix_block(hidden)
-        grid = (normed.shape[0], triton.cdiv(hidden, block))
-        _mix_fwd_kernel[grid](up, normed, mixed, streams, hidden, S_PAD=triton.next_power_of_2(streams), BLOCK=block)
+        grid = (normed.shape[0], triton.cdiv(hidden, _block(hidden)))
+        _mix_fwd_kernel[grid](
+            up, normed, mixed, streams, hidden, S_PAD=triton.next_power_of_2(streams), BLOCK=_block(hidden)
+        )
         ctx.save_for_backward(normed, down, w_up)
         ctx.streams = streams
         return mixed
@@ -269,11 +174,10 @@ class _GateMix(torch.autograd.Function):
         activation = F.silu(scaled)
         up = F.linear(activation, w_up)
         dup, dnormed = torch.empty_like(up), torch.empty_like(normed)
-        block = _mix_block(hidden)
-        grid = (normed.shape[0], triton.cdiv(hidden, block))
+        grid = (normed.shape[0], triton.cdiv(hidden, _block(hidden)))
         _mix_bwd_kernel[grid](
             up, normed, grad_out.contiguous(), dup, dnormed, streams, hidden,
-            S_PAD=triton.next_power_of_2(streams), BLOCK=block,
+            S_PAD=triton.next_power_of_2(streams), BLOCK=_block(hidden),
         )  # fmt: skip
         ddown = dw_up = None
         if ctx.needs_input_grad[1]:
