@@ -33,7 +33,7 @@ and is clean to grouped-GEMM reduction noise.
 - The shared rope head. `kv_a_proj_with_mqa` produces one rotary K vector broadcast to all heads. The broadcast is materialized before the Ulysses all-to-all so the head-dim scatter has a contiguous tensor.
 - The llama-4 position scale. transformers' own `get_llama_4_attn_scale` multiplies Q after RoPE, in `_apply_rotary` on the local chunk before the all-to-all, read off the `position_ids` the decoder hands the attention. A `rope_parameters` without `llama_4_scaling_beta` or `original_max_position_embeddings` is refused at construction rather than trained unscaled.
 
-RoPE follows `config.rope_interleave`: rotate-half (`apply_rotary_pos_emb`) or interleaved pairs (`apply_rotary_pos_emb_interleave`).
+RoPE follows `config.rope_interleave`: rotate-half (`apply_rotary_pos_emb`) or interleaved pairs (`apply_rotary_pos_emb_interleave`). On CUDA without an active KV cache, `apply_mistral4_patches` runs MLA Q-RoPE + llama-4 scaling and KV-RoPE + head expansion on fused BSHD Triton kernels (`halo/kernels/mla_rotary.py`); set `HALO_MISTRAL4_MLA_KERNELS=0` to restore upstream's eager forward.
 
 ## TP
 
@@ -55,9 +55,7 @@ On save, gate/up shards are all-gathered, concatenated back into contiguous halv
 
 Liger upstream ships no `mistral4` applier; Halo covers `mistral4` from its own spec in `halo/model_loading/liger/family_specs.py`. A `mistral3` checkpoint resolves through its text tower: this spec for a `mistral4` tower, upstream's `mistral` applier for a Mistral Small 3.x one.
 
-With `use_liger_kernel: true` it swaps `Mistral4RMSNorm` for Liger's fused RMSNorm and `Mistral4MLP` for Halo's fused SwiGLU, routes cross-entropy through Liger, and offers the fused loss on `Mistral4ForCausalLM` for text-only checkpoints (off by default).
-
-`mistral3` checkpoints load as `Mistral3ForConditionalGeneration`, whose own head runs, so the Liger dispatch forces the fused loss off for them and keeps CE ([Liger Kernels](../optimization/liger-kernels.md#fused-loss-under-a-multimodal-wrapper)).
+With `use_liger_kernel: true` it swaps `Mistral4RMSNorm` for `native_rms_norm_forward` (`rms_norm_kernel="native"`, backed on CUDA by the single-pass Triton Llama-mode RMSNorm in `halo/kernels/rms_norm.py`, plus fused `residual + attn_out` + `post_attention_layernorm` in `Mistral4DecoderLayer`; set `HALO_TRITON_LLAMA_RMS_NORM=0` to fall back to `F.rms_norm`), swaps `Mistral4MLP` for Halo's fused SwiGLU, and enables sync-free fused linear cross-entropy (`flce_default=True`, 512 MiB / 1024 MiB on >=140 GiB GPUs 128-aligned balanced chunks with hoisted `fp32_non_ep_params` weight cast and active-row compaction for ignored labels) on both `Mistral4ForCausalLM` and the `Mistral3ForConditionalGeneration` wrapper head (`WRAPPER_CAUSAL_LM_HEADS`).
 
 RoPE stays unfused, as Liger's `liger_rotary_pos_emb` does not model YaRN with the llama-4 logarithmic scale. The spec leaves `rope` off, and `rope: true` in `liger_kernel_config` raises `NotImplementedError`.
 

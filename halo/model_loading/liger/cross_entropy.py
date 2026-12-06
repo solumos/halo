@@ -41,6 +41,7 @@ from halo.kernels.logprobs import LABEL_IGNORE_INDEX, chunked_token_sum, cross_e
 from halo.kernels.lowp.frozen_bank import evict_persistent_for_headroom
 from halo.kernels.triton_launch import launch_triton_kernel, try_direct_launch
 from halo.models.attention.backend_setup import ensure_flash_mask_memo, resolve_flash_mask_check
+from halo.models.attention.inkling2_relative_flex import scoped_mask_probe, scoped_text_only_input_ids
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.head_transform import HeadTransform, resolve_head_transform, resolve_head_transform_spec
 from halo.models.introspection.config_access import get_config_field
@@ -92,6 +93,8 @@ _compact_lock = threading.Lock()
 _compact_streams: dict[int, torch.cuda.Stream] = {}
 _compact_host_rings: dict[int, list[tuple[torch.Tensor, torch.cuda.Event, bool]]] = {}
 _compact_ring_cursor: dict[int, int] = {}
+_mask_probe_rings: dict[int, list[tuple[torch.Tensor, torch.cuda.Event, bool]]] = {}
+_mask_probe_cursor: dict[int, int] = {}
 
 
 class _PrecompactedLabels(NamedTuple):
@@ -118,6 +121,58 @@ def _scatter_valid_indices_kernel(mask_ptr, pos_ptr, out_ptr, row_to_compact_ptr
         tl.where(valid, compact, -1).to(row_to_compact_ptr.dtype.element_ty),
         mask=in_bounds,
     )
+
+
+def _launch_async_mask_probe(
+    attention_mask: torch.Tensor | None, position_ids: torch.Tensor | None = None
+) -> tuple[int, int, int, int, torch.Tensor, torch.cuda.Event] | None:
+    """Overlap ``(attention_mask == 1).all()`` (and optional ``position_ids`` restart check) D2H readback on the
+    compaction side stream ahead of ``embed_tokens``."""
+    if not isinstance(attention_mask, torch.Tensor) or attention_mask.ndim != 2 or not attention_mask.is_cuda:
+        return None
+    device = attention_mask.device
+    dev = device.index if device.index is not None else torch.cuda.current_device()
+    with _compact_lock:
+        side = _compact_streams.get(dev)
+        if side is None:
+            side = torch.cuda.Stream(device=device)
+            _compact_streams[dev] = side
+        ring = _mask_probe_rings.get(dev)
+        if ring is None:
+            ring = [
+                (torch.empty((2,), dtype=torch.bool, pin_memory=True), torch.cuda.Event(), False)
+                for _ in range(_COMPACT_RING_SIZE)
+            ]
+            _mask_probe_rings[dev] = ring
+        cursor = _mask_probe_cursor.get(dev, 0)
+        _mask_probe_cursor[dev] = (cursor + 1) % _COMPACT_RING_SIZE
+        host_slot, done_event, was_recorded = ring[cursor]
+    if was_recorded:
+        done_event.synchronize()
+    probe_pos = (
+        isinstance(position_ids, torch.Tensor)
+        and position_ids.is_cuda
+        and position_ids.device == device
+        and position_ids.ndim >= 2
+        and position_ids.shape[-1] > 1
+    )
+    current = torch.cuda.current_stream(device)
+    side.wait_stream(current)
+    attention_mask.record_stream(side)
+    if probe_pos:
+        position_ids.record_stream(side)
+    with torch.cuda.stream(side):
+        if probe_pos:
+            packed = torch.stack(((attention_mask == 1).all(), (position_ids[..., 1:] == 0).any()))
+            host_slot.copy_(packed, non_blocking=True)
+        else:
+            host_slot[:1].copy_((attention_mask == 1).all().unsqueeze(0), non_blocking=True)
+        done_event.record(side)
+    with _compact_lock:
+        ring[cursor] = (host_slot, done_event, True)
+    pos_id = id(position_ids) if probe_pos else 0
+    pos_ver = position_ids._version if probe_pos else 0
+    return id(attention_mask), attention_mask._version, pos_id, pos_ver, host_slot, done_event
 
 
 def _launch_async_label_compaction(shift_labels: torch.Tensor, ignore_index: int) -> _PrecompactedLabels:
@@ -2396,6 +2451,7 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
         # Hoist label shifting + active-row nonzero (and async flash-mask check) BEFORE self.model(...) so neither sync
         # drains the backbone forward pipeline or stalls behind embed_tokens all-gather.
         precomputed_active: tuple[torch.Tensor, int] | None = None
+        mask_probe: tuple[int, int, int, int, torch.Tensor, torch.cuda.Event] | None = None
         if (
             skip_logits
             and isinstance(logits_to_keep, int)
@@ -2423,6 +2479,9 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
                     and torch.cuda.get_sync_debug_mode() == 0
                     and not torch.cuda.is_current_stream_capturing()
                 ):
+                    # Launch the tiny mask/position probe FIRST on the side stream so it never waits behind
+                    # shift_labels + cumsum/scatter compaction when consumed right after embed_tokens.
+                    mask_probe = _launch_async_mask_probe(attention_mask, position_ids)
                     vocab_est = int(self.lm_head.weight.shape[0]) if hasattr(self, "lm_head") else 0
                     n_label_rows = src_labels.numel()
                     if n_label_rows >= _COMPACT_MIN_ROWS and n_label_rows * vocab_est >= _COMPACT_MIN_LOGITS:
@@ -2433,15 +2492,22 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
                         precomputed_active = _launch_async_label_compaction(shift_labels, ignore_idx)
 
         cache_name = resolve_cache_name(self.model.forward)
-        outputs = self.model(
-            input_ids=input_ids,
-            attention_mask=attention_mask,
-            position_ids=position_ids,
-            inputs_embeds=inputs_embeds,
-            use_cache=use_cache,
-            **{cache_name: cache},
-            **kwargs,
+        text_only_input_ids = (
+            input_ids is not None
+            and inputs_embeds is None
+            and kwargs.get("pixel_values") is None
+            and kwargs.get("pixel_values_videos") is None
         )
+        with scoped_text_only_input_ids(text_only_input_ids), scoped_mask_probe(mask_probe):
+            outputs = self.model(
+                input_ids=input_ids,
+                attention_mask=attention_mask,
+                position_ids=position_ids,
+                inputs_embeds=inputs_embeds,
+                use_cache=use_cache,
+                **{cache_name: cache},
+                **kwargs,
+            )
 
         slice_indices = slice(-logits_to_keep, None) if isinstance(logits_to_keep, int) else logits_to_keep
         kept_hidden_states = outputs.last_hidden_state[:, slice_indices, :]

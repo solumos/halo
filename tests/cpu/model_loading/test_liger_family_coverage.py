@@ -57,6 +57,11 @@ UNDECLARABLE_NORMS = {
     # No parity test covers the swap. The loaders cast the fp32-pinned weight to the run dtype, where the eager norm
     # returns the input dtype as Liger's kernel does.
     "deepseek_v4": {"DeepseekV4RMSNorm"},
+    # No GPU row has compared the kernel with the eager norms yet, so the spec declares no role.
+    "muse_glimmer": {"MuseGlimmerRMSNorm", "MuseGlimmerTextCenteredRMSNorm"},
+    # It adds `1 + w` in the weight's dtype before the fp32 multiply, where Liger's Gemma mode adds it in fp32: a bf16
+    # weight rounds differently.
+    "muse_spark": {"MuseSparkTextCenteredRMSNorm"},
 }
 
 # A clamp, trained output scale or differently named projection means the fused kernel would not compute what the
@@ -343,7 +348,14 @@ def _declared_head_attributes(spec, head_class_name: str) -> set[str]:
     """Specs resolve by class name, so a bare class of that name stands in for the native or remote head."""
     head_class = type(head_class_name, (), {})
     transform = resolve_head_transform_spec(head_class).transform(CONFIG_MAPPING[spec.model_types[0]]())
-    return {"logit_scale"} if transform.logit_scale is not None else set()
+    allowed: set[str] = set()
+    if transform.logit_scale is not None:
+        allowed.add("logit_scale")
+    if transform.softcap is not None:
+        allowed |= {"tanh", "float", "final_logit_softcapping", "logit_softcap"}
+    if transform.vocab_size is not None:
+        allowed |= {"unpadded_vocab_size", "text_config"}
+    return allowed
 
 
 def test_declared_heads_do_nothing_the_fused_loss_would_drop(subtests):
@@ -399,8 +411,12 @@ def test_the_router_logits_probe_really_keys_on_that_parameter_name():
 
 
 def _head_casts_logits_to_fp32(forward: ast.FunctionDef) -> bool:
-    head = next(stmt for stmt in forward.body if "lm_head" in _self_attributes(stmt))
-    return any(isinstance(node, ast.Attribute) and node.attr == "float" for node in ast.walk(head))
+    body = forward.body
+    head = next(i for i, stmt in enumerate(body) if "lm_head" in _self_attributes(stmt))
+    loss = next(i for i, stmt in enumerate(body) if "loss_function" in _self_attributes(stmt))
+    return any(
+        isinstance(node, ast.Attribute) and node.attr == "float" for stmt in body[head:loss] for node in ast.walk(stmt)
+    )
 
 
 def test_a_head_casting_its_logits_declares_it(subtests):

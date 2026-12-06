@@ -18,18 +18,20 @@ from halo.kernels.lowp.frozen_bank import (
     frozen_bank_grouped_mm,
     warm_fused_dequant_kernels,
 )
+from tests.common.repo import probe_findings
 
 # e2m1 codes 0..15, low nibble first: what the Inkling 2 release, and every engine serving it, decodes.
 _E2M1 = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0)
 _NVFP4_DENOMINATOR = 448.0 * 6.0
 
 
-def _random_nvfp4_bank(experts: int, n: int, k: int, seed: int = 0) -> FrozenExpertBank:
+def _random_nvfp4_bank(experts: int, n: int, k: int, seed: int = 0, *, groups: int = 0) -> FrozenExpertBank:
+    """A global scale per expert, or with ``groups`` one per expert and row group, ``[E, groups]``."""
     generator = torch.Generator().manual_seed(seed)
     data = torch.randint(0, 256, (experts, n, k // 2), dtype=torch.uint8, generator=generator)
     # Positive, finite e4m3 block scales spread over several binades.
     scales = (torch.rand((experts, n, k // 16), generator=generator) * 4 + 0.25).to(torch.float8_e4m3fn)
-    amax = torch.rand((experts,), generator=generator) * 3 + 0.5
+    amax = torch.rand((experts, groups) if groups else (experts,), generator=generator) * 3 + 0.5
     return FrozenExpertBank("nvfp4", data, scales, amax / _NVFP4_DENOMINATOR)
 
 
@@ -41,12 +43,17 @@ def _random_mxfp8_bank(experts: int, n: int, k: int, seed: int = 0) -> FrozenExp
 
 
 def _reference_nvfp4(bank: FrozenExpertBank) -> torch.Tensor:
-    """The release arithmetic written out: code x e4m3 block scale x amax / denominator, rounded once to bf16."""
+    """The release arithmetic written out: code x e4m3 block scale x the global scale of the row's expert and group
+    (group ``n // (N / G)``), rounded once to bf16."""
     lut = torch.tensor(_E2M1)
     codes = torch.stack([bank.data & 15, bank.data >> 4], dim=-1).long().flatten(-2)
     values = lut[codes]
     block = bank.scales.float().repeat_interleave(16, dim=-1)
-    return (values * block * bank.global_scale.view(-1, 1, 1)).to(torch.bfloat16)
+    per_expert = bank.global_scale.reshape(bank.num_experts, -1)
+    rows = torch.arange(bank.out_features)
+    per_row = per_expert[:, rows // (bank.out_features // per_expert.shape[1])]
+    # Block scale times global first, then the element, as ModelOpt's dequantize and every engine multiply them.
+    return (values * (block * per_row[:, :, None])).to(torch.bfloat16)
 
 
 def _reference_mxfp8(bank: FrozenExpertBank) -> torch.Tensor:
@@ -80,6 +87,34 @@ def test_nvfp4_global_scale_is_per_expert():
     torch.testing.assert_close(scaled[1], base[1] * 2, rtol=0, atol=0)
 
 
+def test_a_per_half_global_dequantizes_as_the_release_arithmetic():
+    """Muse Spark's fused gate/up: one global scale per expert and half, column 0 the gate rows, column 1 the up."""
+    bank = _random_nvfp4_bank(experts=5, n=8, k=64, groups=2)
+    assert not torch.equal(bank.global_scale[:, 0], bank.global_scale[:, 1]), "premise: the halves differ"
+    torch.testing.assert_close(bank.dequantize_linear(), _reference_nvfp4(bank), rtol=0, atol=0)
+    torch.testing.assert_close(bank.dequantize_linear(1, 4), _reference_nvfp4(bank)[1:4], rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(("column", "scaled_rows"), [(0, slice(0, 4)), (1, slice(4, 8))], ids=["gate", "up"])
+def test_each_global_column_scales_only_its_own_half(column, scaled_rows):
+    bank = _random_nvfp4_bank(experts=3, n=8, k=32, groups=2)
+    factor = torch.ones(2)
+    factor[column] = 2.0
+    scaled = FrozenExpertBank("nvfp4", bank.data, bank.scales, bank.global_scale * factor)
+    base, moved = bank.dequantize_linear().float(), scaled.dequantize_linear().float()
+    kept_rows = slice(4, 8) if column == 0 else slice(0, 4)
+    assert base[:, scaled_rows].abs().max() > 0
+    torch.testing.assert_close(moved[:, scaled_rows], base[:, scaled_rows] * 2, rtol=0, atol=0)
+    torch.testing.assert_close(moved[:, kept_rows], base[:, kept_rows], rtol=0, atol=0)
+
+
+def test_a_one_column_global_dequantizes_as_the_per_expert_one_bit_for_bit():
+    """Inkling 2's ``[E]`` and ``[E, 1]`` are one arithmetic."""
+    bank = _random_nvfp4_bank(experts=6, n=8, k=64)
+    column = FrozenExpertBank("nvfp4", bank.data, bank.scales, bank.global_scale[:, None])
+    assert torch.equal(column.dequantize_linear().view(torch.int16), bank.dequantize_linear().view(torch.int16))
+
+
 def test_mxfp8_dequantization_matches_the_release_arithmetic():
     bank = _random_mxfp8_bank(experts=5, n=8, k=96)
     torch.testing.assert_close(bank.dequantize_linear(), _reference_mxfp8(bank), rtol=0, atol=0)
@@ -104,8 +139,30 @@ def test_chunked_dequantization_equals_one_pass():
             "nvfp4", torch.zeros(2, 4, 16, dtype=torch.uint8), torch.zeros(2, 4, 2), torch.ones(3)
         ),
         lambda: FrozenExpertBank("mxfp4", torch.zeros(2, 4, 16, dtype=torch.uint8), torch.zeros(2, 4, 1), None),
+        lambda: FrozenExpertBank(
+            "nvfp4", torch.zeros(2, 4, 16, dtype=torch.uint8), torch.zeros(2, 4, 2), torch.ones(2, 3)
+        ),
+        lambda: FrozenExpertBank(
+            "nvfp4", torch.zeros(2, 4, 16, dtype=torch.uint8), torch.zeros(2, 4, 2), torch.ones(2, 0)
+        ),
+        lambda: FrozenExpertBank(
+            "nvfp4", torch.zeros(2, 4, 16, dtype=torch.uint8), torch.zeros(2, 4, 2), torch.ones(3, 2)
+        ),
+        lambda: FrozenExpertBank(
+            "nvfp4", torch.zeros(2, 4, 16, dtype=torch.uint8), torch.zeros(2, 4, 2), torch.ones(2, 2, 1)
+        ),
     ],
-    ids=["nvfp4-no-global", "mxfp8-with-global", "scale-grid", "global-count", "unknown-format"],
+    ids=[
+        "nvfp4-no-global",
+        "mxfp8-with-global",
+        "scale-grid",
+        "global-count",
+        "unknown-format",
+        "groups-not-dividing-rows",
+        "no-groups",
+        "grouped-global-count",
+        "global-rank-3",
+    ],
 )
 def test_malformed_banks_are_refused(bad):
     with pytest.raises(ValueError):
@@ -160,7 +217,15 @@ def test_the_fused_launcher_refuses_a_bank_its_predicate_rejects(in_features):
         dequantize_bank_triton(bank.data, bank.scales, bank.global_scale, "nvfp4")
 
 
-@pytest.mark.parametrize("make_bank", [_random_nvfp4_bank, _random_mxfp8_bank], ids=["nvfp4", "mxfp8"])
+def _random_per_half_nvfp4_bank(experts: int, n: int, k: int) -> FrozenExpertBank:
+    return _random_nvfp4_bank(experts, n, k, groups=2)
+
+
+@pytest.mark.parametrize(
+    "make_bank",
+    [_random_nvfp4_bank, _random_per_half_nvfp4_bank, _random_mxfp8_bank],
+    ids=["nvfp4", "nvfp4-per-half", "mxfp8"],
+)
 def test_a_cuda_bank_hands_the_fused_kernel_its_expert_slices(make_bank, fused_launches):
     """Experts ``[2, 5)`` reach the kernel with their own rows of data, block scales and global scale."""
     plain = make_bank(6, 4, FUSED_DEQUANT_BLOCK)
@@ -226,7 +291,7 @@ def test_the_warm_up_launches_one_expert_per_format_and_width(fused_launches):
     (
         (dequant_triton._mxfp8_bank_kernel, "scales_ptr", "do_not_specialize_on_alignment"),
         (dequant_triton._nvfp4_bank_kernel, "global_ptr", "do_not_specialize_on_alignment"),
-        (dequant_triton._nvfp4_bank_kernel, "rows_per_expert", "do_not_specialize"),
+        (dequant_triton._nvfp4_bank_kernel, "rows_per_scale", "do_not_specialize"),
     ),
 )
 def test_a_one_expert_slice_runs_the_binary_its_bank_warmed(kernel, argument, setting):
@@ -235,6 +300,21 @@ def test_a_one_expert_slice_runs_the_binary_its_bank_warmed(kernel, argument, se
     a one-row expert hands in a count of 1; unspecialized, each runs the binary the warm-up compiled."""
     params = {param.name: param for param in kernel.params}
     assert getattr(params[argument], setting)
+
+
+_INTERPRETED_MARKER = "DEQUANT_MISMATCHES:"
+_INTERPRETED_PROBE = f"""
+import os
+os.environ["TRITON_INTERPRET"] = "1"
+from tests.common.dequant_kernel_reference import interpreted_dequant_findings
+print({_INTERPRETED_MARKER!r} + "|".join(interpreted_dequant_findings()))
+"""
+
+
+def test_the_kernel_reads_each_rows_global_from_its_group():
+    """The launcher and the kernel source under Triton's interpreter, in a fresh process: a per-expert global, one
+    column, Spark's two halves and four groups, whole banks and expert slices, against the written-out arithmetic."""
+    assert probe_findings(_INTERPRETED_PROBE, _INTERPRETED_MARKER) == []
 
 
 def _grouped_inputs(bank: FrozenExpertBank, rows_per_expert: tuple[int, ...]):
@@ -1247,6 +1327,201 @@ def test_high_token_oom_guards_recompute_persistent_and_dual_prefetch(monkeypatc
             frozen_bank._recompute_callbacks_queued.discard(901)
             frozen_bank._recompute_fwd_depth.clear()
             frozen_bank._recompute_fwd_task_id.clear()
+        clear_persistent_bank_cache()
+
+
+def test_prefetch_no_raw_record_stream_and_explicit_stream_sync(monkeypatch):
+    """Prefetch skips ``raw.record_stream`` (no deferred-free zombies), synchronizes ``alloc_stream`` on
+    pop/clear/stale/exception while ``raw`` is still alive, flushes idle reserved segments once before Step-2 peak
+    reset, and treats prefetched siblings as cached in recompute headroom."""
+    dev = torch.device("cuda:0")
+    clear_persistent_bank_cache()
+
+    class _Stream:
+        def __init__(self, name: str):
+            self.name = name
+            self.waited_events: list[tuple[object, bool]] = []
+            self.waited_streams: list[tuple[object, bool]] = []
+
+        def wait_event(self, ev):
+            self.waited_events.append((ev, _live_check()))
+
+        def wait_stream(self, st):
+            self.waited_streams.append((st, _live_check()))
+
+    class _Event:
+        def __init__(self):
+            self.recorded: list[object] = []
+
+        def record(self, st):
+            self.recorded.append(st)
+
+    class _FakeTensor:
+        def __init__(self, ptr: int, shape: tuple[int, ...], *, version: int = 0):
+            self.device = dev
+            self.is_cuda = True
+            self._ptr = ptr
+            self.shape = shape
+            self._version = version
+            self.recorded_streams: list[object] = []
+
+        def data_ptr(self):
+            return self._ptr
+
+        def record_stream(self, st):
+            self.recorded_streams.append(st)
+
+        def transpose(self, d0: int, d1: int):
+            return self
+
+    class _StreamCtx:
+        def __init__(self, _st):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            return False
+
+    live_refs: list[weakref.ReferenceType] = []
+
+    def _live_check() -> bool:
+        return all(r() is not None for r in live_refs)
+
+    alloc_stream = _Stream("alloc")
+    other_stream = _Stream("other")
+    prefetch_stream = _Stream("prefetch")
+    cur_stream_box = [alloc_stream]
+    created_raws: list[_FakeTensor] = []
+
+    def _fake_empty(shape, dtype=None, device=None):
+        t = _FakeTensor(9000 + len(created_raws), tuple(shape))
+        created_raws.append(t)
+        return t
+
+    def _fake_bank(ptr: int, out_f: int, in_f: int):
+        b = FrozenExpertBank.__new__(FrozenExpertBank)
+        object.__setattr__(b, "quant_format", "nvfp4")
+        object.__setattr__(b, "data", _FakeTensor(ptr, (4, out_f, in_f // 2)))
+        object.__setattr__(b, "scales", _FakeTensor(ptr + 1, (4, out_f, in_f // 16)))
+        object.__setattr__(b, "global_scale", _FakeTensor(ptr + 2, (4,)))
+        return b
+
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda _d=None: cur_stream_box[0])
+    monkeypatch.setattr(torch.cuda, "stream", lambda st: _StreamCtx(st))
+    monkeypatch.setattr(torch, "empty", _fake_empty)
+    monkeypatch.setattr(frozen_bank, "ensure_dequant_dummy_offs", lambda _d: None)
+    monkeypatch.setattr(frozen_bank, "_get_prefetch_stream", lambda _d: prefetch_stream)
+    monkeypatch.setattr(frozen_bank, "_get_prefetch_event", lambda _d: _Event())
+    monkeypatch.setattr(frozen_bank, "dequantize_bank_triton", lambda *_a, **_kw: None)
+
+    try:
+        # 1. Launch prefetch: raw.record_stream is NOT called; bank buffers ARE recorded; same-stream pop waits once.
+        b0 = _fake_bank(100, 64, 64)
+        k0 = frozen_bank._persistent_cache_key(b0, torch.bfloat16)
+        frozen_bank._launch_prefetch_banks(dev, ((k0, b0),), torch.bfloat16)
+        raw0 = created_raws[-1]
+        assert raw0.recorded_streams == []
+        assert b0.data.recorded_streams == [prefetch_stream]
+        assert b0.scales.recorded_streams == [prefetch_stream]
+        assert b0.global_scale.recorded_streams == [prefetch_stream]
+        popped = frozen_bank._pop_prefetched_weight(b0, torch.bfloat16, key=k0)
+        assert popped is raw0 and len(alloc_stream.waited_events) == 1
+
+        # 2. Cross-stream pop waits on BOTH cur and alloc_stream and calls raw.record_stream(cur).
+        frozen_bank._launch_prefetch_banks(dev, ((k0, b0),), torch.bfloat16)
+        raw1 = created_raws[-1]
+        cur_stream_box[0] = other_stream
+        popped2 = frozen_bank._pop_prefetched_weight(b0, torch.bfloat16, key=k0)
+        assert popped2 is raw1
+        assert len(other_stream.waited_events) == 1 and len(alloc_stream.waited_events) == 2
+        assert raw1.recorded_streams == [other_stream]
+        cur_stream_box[0] = alloc_stream
+
+        # 3. clear_prefetched_frozen_bank waits on alloc_stream while raw is still alive.
+        frozen_bank._launch_prefetch_banks(dev, ((k0, b0),), torch.bfloat16)
+        live_refs[:] = [weakref.ref(created_raws[-1])]
+        created_raws.clear()
+        frozen_bank.clear_prefetched_frozen_bank(dev)
+        assert len(alloc_stream.waited_events) == 3 and alloc_stream.waited_events[-1][1] is True
+
+        # 4. Stale version pop drops entry and waits on alloc_stream while raw is alive.
+        frozen_bank._launch_prefetch_banks(dev, ((k0, b0),), torch.bfloat16)
+        live_refs[:] = [weakref.ref(created_raws[-1])]
+        created_raws.clear()
+        b0.data._version = 1
+        assert frozen_bank._pop_prefetched_weight(b0, torch.bfloat16, key=k0) is None
+        assert len(alloc_stream.waited_events) == 4 and alloc_stream.waited_events[-1][1] is True
+        assert 0 not in frozen_bank._prefetch_slots
+        b0.data._version = 0
+
+        # 5. Exception on second bank dequant calls compute_stream.wait_stream(prefetch_stream) while raws are alive.
+        b1 = _fake_bank(200, 64, 32)
+        k1 = frozen_bank._persistent_cache_key(b1, torch.bfloat16)
+        deq_calls = [0]
+
+        def _fail_second(*_a, **_kw):
+            deq_calls[0] += 1
+            if deq_calls[0] == 2:
+                live_refs[:] = [weakref.ref(r) for r in created_raws]
+                created_raws.clear()
+                raise RuntimeError("boom")
+
+        monkeypatch.setattr(frozen_bank, "dequantize_bank_triton", _fail_second)
+        created_raws.clear()
+        with pytest.raises(RuntimeError, match="boom"):
+            frozen_bank._launch_prefetch_banks(dev, ((k0, b0), (k1, b1)), torch.bfloat16)
+        assert len(alloc_stream.waited_streams) == 1
+        assert alloc_stream.waited_streams[0] == (prefetch_stream, True)
+        monkeypatch.setattr(frozen_bank, "dequantize_bank_triton", lambda *_a, **_kw: None)
+
+        # 6. One-time Step-2 empty_cache() runs outside _persistent_cache_lock before reset_peak_memory_stats().
+        events: list[str] = []
+
+        def _spy_empty_cache():
+            acquired = frozen_bank._persistent_cache_lock.acquire(blocking=False)
+            assert acquired, "_persistent_cache_lock must not be held during torch.cuda.empty_cache()"
+            frozen_bank._persistent_cache_lock.release()
+            events.append("empty_cache")
+
+        monkeypatch.setattr(torch.cuda, "is_initialized", lambda: True)
+        monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+        monkeypatch.setattr(torch.cuda, "get_sync_debug_mode", lambda: 0)
+        monkeypatch.setattr(torch.cuda, "empty_cache", _spy_empty_cache)
+        monkeypatch.setattr(torch.cuda, "reset_peak_memory_stats", lambda _d: events.append("reset_peak"))
+        monkeypatch.setattr(torch.cuda, "memory_allocated", lambda _d: 100)
+        monkeypatch.setattr(torch.cuda, "max_memory_allocated", lambda _d: 200)
+        monkeypatch.setattr(torch.cuda, "max_memory_reserved", lambda _d: 300)
+        frozen_bank._observe_and_evict_persistent(dev, observe_peak=True, act_bytes=50)
+        frozen_bank._observe_and_evict_persistent(dev, observe_peak=True, act_bytes=50)
+        assert events == ["empty_cache", "reset_peak"]
+        assert 0 in frozen_bank._persistent_peak_stats_reset
+        assert 0 not in frozen_bank._persistent_peak_reset_inflight
+
+        # 7. Prefetched sibling in _prefetch_slots counts as sib_cached in _run_frozen_bank_grouped_mm_fwd.
+        frozen_bank._launch_prefetch_banks(dev, ((k1, b1),), torch.bfloat16)
+        with frozen_bank._persistent_cache_lock:
+            frozen_bank._bank_sibling_key[k0] = (id(b0.data), id(b1.data), k1)
+        sib_flags: list[bool] = []
+        monkeypatch.setattr(frozen_bank, "_current_graph_task_id", lambda: 42)
+        monkeypatch.setattr(frozen_bank, "_lookup_persistent_weight", lambda *_a, **_kw: None)
+        monkeypatch.setattr(frozen_bank, "_observe_and_evict_persistent", lambda *_a, **_kw: None)
+        monkeypatch.setattr(frozen_bank, "_note_recompute_fwd_proj", lambda _d: None)
+        monkeypatch.setattr(frozen_bank, "_pop_chained_prefetch_bank", lambda *_a, **_kw: None)
+        monkeypatch.setattr(
+            frozen_bank,
+            "_has_recompute_cache_headroom",
+            lambda _w, _act, *, sibling_cached=False: sib_flags.append(sibling_cached) or False,
+        )
+        dummy_w = torch.zeros(4, 64, 64, dtype=torch.bfloat16)
+        monkeypatch.setattr(FrozenExpertBank, "dequantize_linear", lambda _self, **_kw: dummy_w)
+        monkeypatch.setattr(frozen_bank.F, "grouped_mm", lambda a, w, offs=None: a)
+        frozen_bank._run_frozen_bank_grouped_mm_fwd(
+            torch.zeros(4, 64, dtype=torch.bfloat16), None, b0, need_input_grad=True
+        )
+        assert sib_flags == [True]
+    finally:
         clear_persistent_bank_cache()
 
 

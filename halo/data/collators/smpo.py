@@ -5,10 +5,8 @@ from dataclasses import dataclass
 from typing import Any
 
 import torch
-import torch.nn.functional as F
 from transformers import ProcessorMixin
 from transformers.data.data_collator import DataCollatorMixin
-from trl.trainer.utils import pad
 
 from halo.data.chat_render import lacks_emitted_bos
 from halo.data.completion_spans import completion_labels
@@ -22,29 +20,62 @@ _PREFERENCE_BATCH_KEYS = frozenset(
 )
 
 
+def _pad_tensors_left(tensors: list[torch.Tensor], pad_value: int) -> torch.Tensor:
+    max_len = max(tensor.size(0) for tensor in tensors)
+    first = tensors[0]
+    out = first.new_full((len(tensors), max_len, *first.shape[1:]), pad_value)
+    for row_idx, tensor in enumerate(tensors):
+        length = tensor.size(0)
+        if length > 0:
+            out[row_idx, max_len - length :] = tensor
+    return out
+
+
+def _pad_sequences_with_mask(seqs: list[Any], pad_value: int, *, left: bool) -> tuple[torch.Tensor, torch.Tensor]:
+    batch_size = len(seqs)
+    max_len = max((len(seq) for seq in seqs), default=0)
+    first_tensor = next((seq for seq in seqs if isinstance(seq, torch.Tensor)), None)
+    dtype = first_tensor.dtype if first_tensor is not None else (torch.long if max_len > 0 else torch.float32)
+    ids = torch.full((batch_size, max_len), pad_value, dtype=dtype)
+    mask = torch.zeros((batch_size, max_len), dtype=dtype)
+    for row_idx, seq in enumerate(seqs):
+        length = len(seq)
+        if length == 0:
+            continue
+        row_t = seq if isinstance(seq, torch.Tensor) else torch.as_tensor(seq, dtype=dtype)
+        if left:
+            start = max_len - length
+            ids[row_idx, start:] = row_t
+            mask[row_idx, start:] = 1
+        else:
+            ids[row_idx, :length] = row_t
+            mask[row_idx, :length] = 1
+    return ids, mask
+
+
 @dataclass
 class DataCollatorForSMPO(DataCollatorMixin):
     pad_token_id: int
     return_tensors: str = "pt"
 
     def torch_call(self, examples: list[dict[str, Any]]) -> dict[str, Any]:
-        prompt_input_ids = [torch.tensor(ex["prompt_input_ids"]) for ex in examples]
-        prompt_attention_mask = [torch.ones_like(ids) for ids in prompt_input_ids]
-        chosen_input_ids = [torch.tensor(ex["chosen_input_ids"]) for ex in examples]
-        chosen_attention_mask = [torch.ones_like(ids) for ids in chosen_input_ids]
-        rejected_input_ids = [torch.tensor(ex["rejected_input_ids"]) for ex in examples]
-        rejected_attention_mask = [torch.ones_like(ids) for ids in rejected_input_ids]
-
-        output = {
-            "prompt_input_ids": pad(prompt_input_ids, padding_value=self.pad_token_id, padding_side="left"),
-            "prompt_attention_mask": pad(prompt_attention_mask, padding_value=0, padding_side="left"),
-            "chosen_input_ids": pad(chosen_input_ids, padding_value=self.pad_token_id),
-            "chosen_attention_mask": pad(chosen_attention_mask, padding_value=0),
-            "rejected_input_ids": pad(rejected_input_ids, padding_value=self.pad_token_id),
-            "rejected_attention_mask": pad(rejected_attention_mask, padding_value=0),
+        prompt_ids, prompt_mask = _pad_sequences_with_mask(
+            [ex["prompt_input_ids"] for ex in examples], self.pad_token_id, left=True
+        )
+        chosen_ids, chosen_mask = _pad_sequences_with_mask(
+            [ex["chosen_input_ids"] for ex in examples], self.pad_token_id, left=False
+        )
+        rejected_ids, rejected_mask = _pad_sequences_with_mask(
+            [ex["rejected_input_ids"] for ex in examples], self.pad_token_id, left=False
+        )
+        return {
+            "prompt_input_ids": prompt_ids,
+            "prompt_attention_mask": prompt_mask,
+            "chosen_input_ids": chosen_ids,
+            "chosen_attention_mask": chosen_mask,
+            "rejected_input_ids": rejected_ids,
+            "rejected_attention_mask": rejected_mask,
         }
-
-        return output
 
 
 @dataclass
@@ -102,17 +133,24 @@ class DataCollatorForVLMSMPO(DataCollatorForSMPO):
             if key not in ("input_ids", "attention_mask") and key not in SEQUENCE_ALIGNED_VISION_KEYS:
                 output[key] = value
         for key, values in sequence_features.items():
-            output[key] = pad(values, padding_value=0, padding_side="left")
+            output[key] = _pad_tensors_left(values, pad_value=0)
         return output
 
 
-def _flush_rows_left(attention_mask: torch.Tensor, *tensors: torch.Tensor) -> tuple[torch.Tensor, ...]:
-    """Roll each row left by its leading-pad count; ``tensors`` move with the mask, which returns first. Unlike TRL's
-    ``flush_left`` no column is truncated, so nothing is read back from the device."""
-    width = attention_mask.size(1)
-    leading_pads = (attention_mask.cumsum(dim=1) == 0).sum(dim=1, keepdim=True)
-    index = (torch.arange(width, device=attention_mask.device) + leading_pads) % width
-    return tuple(tensor.gather(1, index) for tensor in (attention_mask, *tensors))
+def _gather_flushed(
+    src: torch.Tensor,
+    index: torch.Tensor,
+    *,
+    raw_width: int,
+    total_width: int,
+    fill: int,
+) -> torch.Tensor:
+    """Gather rows left-flushed by ``index``, directly into a CP-padded buffer when ``total_width > raw_width``."""
+    if total_width == raw_width:
+        return src.gather(1, index)
+    dst = src.new_full((src.size(0), total_width), fill)
+    torch.gather(src, 1, index, out=dst[:, :raw_width])
+    return dst
 
 
 def concatenate_pairs(batch: dict[str, torch.Tensor], pad_token_id: int, cp_size: int = 1) -> dict[str, torch.Tensor]:
@@ -120,68 +158,74 @@ def concatenate_pairs(batch: dict[str, torch.Tensor], pad_token_id: int, cp_size
     tokens' positions: attention reading absolute positions (Mistral4's llama-4 query scale) or cutting KV windows at
     fixed indices (DeepSeek-V4's compressors) scores a padded row as unpadded, and mask-ignoring CP attention never
     reaches a pad from a real token. Under CP rows are then right-padded to a multiple of ``cp_size``."""
-    max_completion_len = max(
-        batch["chosen_input_ids"].shape[1],
-        batch["rejected_input_ids"].shape[1],
-    )
+    prompt_ids = batch["prompt_input_ids"]
+    prompt_mask = batch["prompt_attention_mask"]
+    chosen_ids = batch["chosen_input_ids"]
+    chosen_mask = batch["chosen_attention_mask"]
+    rejected_ids = batch["rejected_input_ids"]
+    rejected_mask = batch["rejected_attention_mask"]
 
-    def _pad(t: torch.Tensor, fill: int) -> torch.Tensor:
-        return F.pad(t, (0, max_completion_len - t.shape[1]), value=fill)
+    batch_size, prompt_len = prompt_ids.shape
+    chosen_len = chosen_ids.shape[1]
+    rejected_len = rejected_ids.shape[1]
+    max_completion_len = max(chosen_len, rejected_len)
+    raw_width = prompt_len + max_completion_len
+    tail = -raw_width % cp_size if cp_size > 1 else 0
+    total_width = raw_width + tail
+    rows = 2 * batch_size
 
-    chosen_padded = _pad(batch["chosen_input_ids"], pad_token_id)
-    rejected_padded = _pad(batch["rejected_input_ids"], pad_token_id)
-    chosen_mask = _pad(batch["chosen_attention_mask"], 0)
-    rejected_mask = _pad(batch["rejected_attention_mask"], 0)
+    full_ids = prompt_ids.new_full((rows, raw_width), pad_token_id)
+    if prompt_len:
+        full_ids[:batch_size, :prompt_len] = prompt_ids
+        full_ids[batch_size:, :prompt_len] = prompt_ids
+    if chosen_len:
+        full_ids[:batch_size, prompt_len : prompt_len + chosen_len] = chosen_ids
+    if rejected_len:
+        full_ids[batch_size:, prompt_len : prompt_len + rejected_len] = rejected_ids
 
-    batch_size = batch["prompt_input_ids"].shape[0]
+    full_mask = prompt_mask.new_zeros((rows, raw_width))
+    if prompt_len:
+        full_mask[:batch_size, :prompt_len] = prompt_mask
+        full_mask[batch_size:, :prompt_len] = prompt_mask
+    if chosen_len:
+        full_mask[:batch_size, prompt_len : prompt_len + chosen_len] = chosen_mask
+    if rejected_len:
+        full_mask[batch_size:, prompt_len : prompt_len + rejected_len] = rejected_mask
 
-    chosen_full_ids = torch.cat([batch["prompt_input_ids"], chosen_padded], dim=1)
-    rejected_full_ids = torch.cat([batch["prompt_input_ids"], rejected_padded], dim=1)
-    chosen_full_mask = torch.cat([batch["prompt_attention_mask"], chosen_mask], dim=1)
-    rejected_full_mask = torch.cat([batch["prompt_attention_mask"], rejected_mask], dim=1)
+    full_labels = prompt_ids.new_full((rows, raw_width), LABEL_IGNORE_INDEX)
+    if chosen_len:
+        full_labels[:batch_size, prompt_len : prompt_len + chosen_len] = completion_labels(chosen_ids, chosen_mask)
+    if rejected_len:
+        full_labels[batch_size:, prompt_len : prompt_len + rejected_len] = completion_labels(
+            rejected_ids, rejected_mask
+        )
 
-    chosen_labels = torch.cat(
-        [
-            torch.full_like(batch["prompt_input_ids"], LABEL_IGNORE_INDEX),
-            completion_labels(chosen_padded, chosen_mask),
-        ],
-        dim=1,
-    )
-    rejected_labels = torch.cat(
-        [
-            torch.full_like(batch["prompt_input_ids"], LABEL_IGNORE_INDEX),
-            completion_labels(rejected_padded, rejected_mask),
-        ],
-        dim=1,
-    )
+    # Flush each row left by its leading-pad count without truncating columns, avoiding any device-to-host sync.
+    leading_pads = (full_mask.cumsum(dim=1) == 0).sum(dim=1, keepdim=True)
+    index = (torch.arange(raw_width, device=full_mask.device) + leading_pads) % raw_width
 
-    output = {
-        "input_ids": torch.cat([chosen_full_ids, rejected_full_ids], dim=0),
-        "attention_mask": torch.cat([chosen_full_mask, rejected_full_mask], dim=0),
-        "labels": torch.cat([chosen_labels, rejected_labels], dim=0),
+    output: dict[str, Any] = {
+        "input_ids": _gather_flushed(full_ids, index, raw_width=raw_width, total_width=total_width, fill=pad_token_id),
+        "attention_mask": _gather_flushed(full_mask, index, raw_width=raw_width, total_width=total_width, fill=0),
+        "labels": _gather_flushed(
+            full_labels, index, raw_width=raw_width, total_width=total_width, fill=LABEL_IGNORE_INDEX
+        ),
         "num_chosen": batch_size,
     }
 
     # The rejected rows repeat the same prompts, so vision tensors need an identical second copy;
-    # sequence-aligned token types must first extend over the completion region to stay 1:1.
+    # sequence-aligned token types must first extend over the completion region and flush with the mask.
     for key, value in batch.items():
         if key in _PREFERENCE_BATCH_KEYS:
             continue
         if key in SEQUENCE_ALIGNED_VISION_KEYS:
-            value = F.pad(value, (0, max_completion_len), value=0)
-        output[key] = torch.cat([value, value], dim=0)
-
-    flushed = [
-        "attention_mask",
-        "input_ids",
-        "labels",
-        *(key for key in SEQUENCE_ALIGNED_VISION_KEYS if key in output),
-    ]
-    output.update(zip(flushed, _flush_rows_left(*(output[key] for key in flushed)), strict=True))
-    if cp_size > 1:
-        fills = {"input_ids": pad_token_id, "labels": LABEL_IGNORE_INDEX}
-        tail = -output["attention_mask"].size(1) % cp_size
-        for key in flushed:
-            output[key] = F.pad(output[key], (0, tail), value=fills.get(key, 0))
+            aligned = value.new_zeros((rows, raw_width))
+            width = value.size(1)
+            if width:
+                aligned[:batch_size, :width] = value
+                aligned[batch_size:, :width] = value
+            output[key] = _gather_flushed(aligned, index, raw_width=raw_width, total_width=total_width, fill=0)
+        else:
+            output[key] = torch.cat([value, value], dim=0)
 
     return output

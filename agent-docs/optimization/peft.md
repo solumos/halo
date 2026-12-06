@@ -9,7 +9,8 @@ Dense Qwen3.5/3.6 hybrid CP2 SFT rejects adapters and quantized weights ([dense 
 Under EP, LoRA targets both attention (via PEFT) and the MoE experts (via native grouped adapters).
 
 Offline GRPO under CP is full fine-tuning only and rejects every adapter shape; SFT and SMPO keep
-their CP adapter support. Most other configurations take it. The embedding trainer
+their CP adapter support. Most other configurations take it; a random-weight SFT run (`init_from_scratch`)
+does not ([Pre-training](../training-methods/pretraining.md#random-initialization)). The embedding trainer
 accepts LoRA and DoRA, not QLoRA ([Embedding — PEFT / LoRA](../training-methods/embedding.md#peft--lora)).
 
 ## Supported methods
@@ -147,15 +148,14 @@ routes them to native grouped-LoRA built inside each EP layer (`_init_expert_lor
 | `lora_target_modules` entry | Requests |
 |---|---|
 | `gate_proj` / `up_proj` / `down_proj` | that logical projection |
-| `gate_proj_gmm` / `up_proj_gmm` | the same, in the grouped-GEMM storage spelling |
+| `gate_proj_gmm` / `up_proj_gmm` | legacy grouped-GEMM storage spelling (retained for offline merge compatibility) |
 | `gate_up_proj` | the fused gate+up projection |
 | `experts` / `mlp.experts` | all three expert projections |
 
 Requests are logical; what gets built follows the family's storage. One adapter is created per stored
 3-D expert tensor that any requested projection touches.
 
-On a family that stores the fused `gate_up_proj` — every family except Qwen3, Bailing, Nemotron-H and
-grouped-GEMM GptOss (below) — asking for `gate_proj` alone adapts the whole `[E, H, 2M]` tensor: gate and up
+On a family that stores the fused `gate_up_proj` — every family except Qwen3, Bailing, and Nemotron-H (and ETP-sharded GptOss) — asking for `gate_proj` alone adapts the whole `[E, H, 2M]` tensor: gate and up
 share one rank-`r` subspace. On the separate-storage layouts it adapts gate alone, with its own rank `r`.
 Nemotron-H's experts store `up_proj` and `down_proj` only, so a gate-only request builds no adapter and raises
 (`reject_unrealized_expert_lora`).
@@ -166,9 +166,7 @@ activation dtype, bf16 at the narrowest, whatever the experts are stored in; the
 other rank as it builds the adapters, where the first expert matmul would otherwise fail with
 `strides should be multiple of 16 bytes`.
 
-GptOss picks its layout at runtime: with grouped-GEMM (SM90+, the default) it stores
-`gate_proj_gmm`/`up_proj_gmm` separately, without it a fused interleaved tensor. The same YAML therefore
-yields a different adapter, and resume across that switch is refused.
+GptOss stores fused interleaved `gate_up_proj` on both grouped-GEMM and loop paths outside ETP (splitting into `gate_proj`/`up_proj` only when `expert_tp_size > 1`), so switching `use_grouped_gemm` keeps the same adapter layout. Pre-existing `gate_proj_gmm`/`up_proj_gmm` checkpoints are still supported by offline merge (`merge_peft_adapters.py`).
 
 The peel is name-based, not module-based. `gate_proj`/`up_proj`/`down_proj` also spell the plain
 `nn.Linear` MLPs of a hybrid MoE, its dense prefix layers (`first_k_dense_replace`) and shared experts, and
@@ -423,32 +421,39 @@ Some models tie their output head to their input embedding (`tie_word_embeddings
 among them. On such a model an adapter on `lm_head` or `embed_tokens` makes training compute the two halves with
 different weights. A LoRA on the head computes the input with `W` and the head with `W + s·B·A`; a
 `modules_to_save` copy of one half replaces only that half. Training, saving and resuming such a run work as for
-any adapter. The shared tensor matters where the trained policy is written out as one model:
+any adapter.
+
+PEFT's `ensure_weight_tying` gives both halves one `modules_to_save` copy, so they still compute with one weight. Only
+a `LoraConfig` handed to the trainer sets it; the `lora_*` fields never do. Every adapter save writes that copy under
+each half's key, which PEFT's load requires, and the resume restores it as one tensor. The shared tensor matters where
+the trained policy is written out as one model:
 
 - The in-memory merge (`merge_peft_adapters.py`) writes the policy untied. It gives the head its own copy of `W`
   before the fold, writes `tie_word_embeddings: false` on every config level that declares it, saves both tensors
   and logs that it did so. The merged checkpoint reloads in transformers with the trained logits. An adapter that
-  leaves the pair alone merges tied, and so does PEFT's `ensure_weight_tying`, which hands both halves one
-  `modules_to_save` copy.
+  leaves the pair alone merges tied, and so does one copy both halves share.
 - The weight sync of online and async GRPO refuses any adapter on either half at construction, a `modules_to_save`
   copy included, since a server launched from the checkpoint holds the pair as one tensor
   ([Rollout Servers → Construction gates](../infrastructure/rollout-servers.md#construction-gates)).
 - The out-of-place fold (`lora_fold_targets`) refuses a LoRA on either half, since it writes the shared tensor once
   and both halves would carry the delta, so neither the merged save nor the weight sync writes such an adapter. A
   `modules_to_save` copy of either half needs no fold: the merged save writes each half under its own key and writes
-  the config untied ([Checkpoints](../reference/checkpoints.md#exported-configjson)).
-- The [streaming merge](#streaming-merge) refuses an adapter on either half, since it keeps the base's key set and
-  config. It reads the tie as `from_pretrained` does: the config ties the pair, and the base does not store both
-  halves under keys of their own with different values. On a composite the flag counts at the root, which transformers
-  reads, and at the text level, which vLLM reads, not on a vision tower. A config that says tied over two different
-  stored tensors loads untied, and an adapter on either half merges there. Where the meta device cannot build the
-  base's class, no shell shows which tensors the tie joins, so over a config that ties the pair the merge refuses any
-  adapter that rewrites a dense tensor. A dense adapter merges in memory instead.
+  the config untied ([Checkpoints](../reference/checkpoints.md#exported-configjson)). One copy both halves share is
+  written once, under `embed_tokens.weight`, with the config tied.
+- The [streaming merge](#streaming-merge) refuses an adapter on either half, one copy both halves share included,
+  since it keeps the base's key set and config. It reads the tie as `from_pretrained` does: the config ties the pair,
+  and the base does not store both halves under keys of their own with different values. On a composite the flag
+  counts at the root, which transformers reads, and at the text level, which vLLM reads, not on a vision tower. A
+  config that says tied over two different stored tensors loads untied, and an adapter on either half merges there.
+  Where the meta device cannot build the base's class, no shell shows which tensors the tie joins, so over a config
+  that ties the pair the merge refuses any adapter that rewrites a dense tensor. A dense adapter merges in memory
+  instead.
 - A run with native expert LoRA and a LoRA on either half has no export at all: the in-memory merge refuses expert
   LoRA, and the streaming merge and the merged save refuse the LoRA on the tied half. Construction refuses it,
-  whatever `merge_expert_lora_on_save` says (`reject_unexportable_tied_embedding_lora`). Such a run takes the half as
-  a full copy (`lora_modules_to_save: [lm_head]`) with `merge_expert_lora_on_save: true`, whose merged save writes
-  the pair untied, or leaves it out.
+  whatever `merge_expert_lora_on_save` says (`reject_unexportable_tied_embedding_lora`). When a full copy splits the
+  pair (`lora_modules_to_save: [lm_head]` or `[embed_tokens]`), construction requires `merge_expert_lora_on_save: true`.
+  The merged save writes the pair untied. One copy both halves share (`ensure_weight_tying`) requires the flag too,
+  and its merged save writes the pair tied.
 - SMPO, offline GRPO and teacher distillation, handed a `PeftModel` together with a new `peft_config`, merge the
   held adapter before the new wrap (`build_peft_model`). A held adapter on either half, a `modules_to_save` copy
   included, raises there, since `merge_and_unload` would fold it into the shared tensor: merge it with
@@ -683,9 +688,9 @@ The tool resolves everything it rewrites against the base before the first write
 - embedding LoRA, or a `training_provenance.json` recording neutralized GptOss sinks over a base that stores no
   sink tensor;
 - a tensor the base stores packed (a non-float stored dtype, such as NVFP4 nibbles or MXFP8 bytes): a delta folded
-  into the stored values gives no weight ([Inkling 2](../models/inkling2.md#frozen-quantized-experts)). An adapter
-  over a quantized base merges when every tensor it rewrites is stored as a float, as an attention adapter over
-  gpt-oss's MXFP4 release is;
+  into the stored values gives no weight ([Frozen expert banks](low-precision-moe-kernels.md#frozen-expert-banks)). An
+  adapter over a quantized base merges when every tensor it rewrites is stored as a float, as an attention adapter over
+  gpt-oss's MXFP4 release or Muse Spark's NVFP4 release is;
 - a balancing sidecar naming a module the base lacks, at another expert count, or in a config-gated slot the base
   does not build (LFM-2 under `use_expert_bias: false`).
 

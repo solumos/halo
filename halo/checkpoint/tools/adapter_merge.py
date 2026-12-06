@@ -46,7 +46,13 @@ from halo.checkpoint.tools.offline_export import (
     save_full_checkpoint,
 )
 from halo.log import KEY_PREVIEW_COUNT
-from halo.model_loading.model_preparation import apply_family_patches
+from halo.model_loading.lazy_safetensors.meta_shell import instantiate_on_meta
+from halo.model_loading.model_preparation import (
+    apply_family_patches,
+    resolve_auto_model_class,
+    resolve_build_config,
+    resolve_text_only_config,
+)
 from halo.model_loading.tokenizer_setup import (
     grow_vocabulary,
     load_processing_class,
@@ -111,6 +117,36 @@ def _reject_wrapper_targets(model: PreTrainedModel, adapter_dir: str) -> None:
     )
 
 
+def _probe_text_only_wrapper_name(base_model_path: str, paths: set[str], *, trust_remote_code: bool) -> str | None:
+    """Return the multimodal wrapper class name when a 0-byte meta probe proves ``paths`` live only on the text-only
+    sibling, avoiding a full multimodal load just to discard it and reload text-only."""
+    if not paths or not os.path.isfile(os.path.join(base_model_path, "config.json")):
+        return None
+    try:
+        config = resolve_build_config(base_model_path, revision=None, trust_remote_code=trust_remote_code)
+        wrapper_cls = resolve_auto_model_class(config, text_only=False)
+        text_cls = resolve_auto_model_class(config, text_only=True)
+        if wrapper_cls is text_cls:
+            return None
+        wrapper_shell = instantiate_on_meta(
+            base_model_path, wrapper_cls, config, trust_remote_code=trust_remote_code, config_only=True
+        )
+        absent = _paths_absent_from(wrapper_shell, paths)
+        if not absent:
+            return None
+        if inkling2_pre_524_adapter_reason(getattr(config, "model_type", None), absent):
+            return None
+        text_config = resolve_text_only_config(config)
+        text_shell = instantiate_on_meta(
+            base_model_path, text_cls, text_config, trust_remote_code=trust_remote_code, config_only=True
+        )
+        if _paths_absent_from(text_shell, paths):
+            return None
+        return type(wrapper_shell).__name__
+    except Exception:
+        return None
+
+
 def load_base_for_adapter(
     adapter_dir: str,
     base_model_path: str,
@@ -118,11 +154,27 @@ def load_base_for_adapter(
     *,
     excuse_task_head: bool,
     log,
+    trust_remote_code: bool = False,
 ) -> _AdapterBaseModel:
     """The base loaded through the class the adapter's keys address, since an adapter tensor keyed to no live module
     applies to nothing, which ``PeftModel.from_pretrained`` only warns about. A key set neither class carries raises,
     and so does a LoRA key on a module that holds its weight in a child."""
     paths = adapter_module_paths(adapter_dir)
+    probed_wrapper = _probe_text_only_wrapper_name(base_model_path, paths, trust_remote_code=trust_remote_code)
+    if probed_wrapper is not None:
+        try:
+            text_only_model = load_base_model(base_model_path, excuse_task_head=excuse_task_head, text_only=True)
+        except ValueError:
+            pass
+        else:
+            if not _paths_absent_from(text_only_model, paths):
+                _reject_wrapper_targets(text_only_model, adapter_dir)
+                log(
+                    f"The adapter addresses the text-only class of {probed_wrapper}; reading the base as "
+                    f"{type(text_only_model).__name__}."
+                )
+                return _AdapterBaseModel(text_only_model, text_only=True)
+            del text_only_model
     base_model = load_base_model(base_model_path, excuse_task_head=excuse_task_head)
     absent = _paths_absent_from(base_model, paths)
     if not absent:
@@ -375,6 +427,7 @@ def merge_adapter_into_base(
         partial(load_base_model, revision=revision),
         excuse_task_head=bool(getattr(peft_config, "modules_to_save", None)),
         log=log,
+        trust_remote_code=trust_remote_code,
     )
     adapter_processor = load_processing_class(adapter_dir, trust_remote_code=trust_remote_code)
     base_processor = load_processing_class(base_model_path, trust_remote_code=trust_remote_code, revision=revision)

@@ -8,9 +8,14 @@ import logging
 import random
 from pathlib import Path
 
-from datasets import Dataset, DatasetDict, disable_caching, load_dataset
+import numpy as np
+import pyarrow as pa
+import pyarrow.compute as pc
+from datasets import Dataset, DatasetDict, Features, disable_caching, load_dataset
+from datasets.table import InMemoryTable
 
 from halo.configs.script_arguments import DEFAULT_ANSWER_FIELD
+from halo.data.arrow_ipc import FAST_IPC_MAX_SHARDS, save_dataset_dict_fast
 from halo.data.pipeline.coordinated_map import resolve_map_num_proc
 from halo.data.pipeline.rejected_rows import report_rejected_rows
 from halo.environments.sandbox.factory import build_sandbox
@@ -21,6 +26,7 @@ from halo.environments.tasks.coding.contest_datasets import (
 )
 from halo.environments.tasks.coding.suite_compaction import parquet_parts
 from halo.environments.tasks.coding.verdicts import build_verdict
+from halo.hardware import available_cpu_count
 
 logger = logging.getLogger(__name__)
 
@@ -72,9 +78,20 @@ def excluded_by(problem_id: str, exact: set[str], prefixes: tuple[str, ...]) -> 
     return problem_id in exact or problem_id.startswith(prefixes)
 
 
+def _filter_excluded_ids(split: Dataset, exact: set[str], prefixes: tuple[str, ...]) -> Dataset:
+    """Drop rows whose ``id`` matches ``exact`` or ``prefixes`` by reading only the id column."""
+    if not exact and not prefixes or len(split) == 0:
+        return split
+    raw_ids = split["id"] if "id" in split.column_names else [""] * len(split)
+    keep = [i for i, raw_id in enumerate(raw_ids) if not excluded_by(str(raw_id or ""), exact, prefixes)]
+    if len(keep) == len(split):
+        return split
+    return split.select(np.asarray(keep, dtype=np.int64), keep_in_memory=True)
+
+
 def drop_listed_rows(split: Dataset, path: str, num_proc: int | None = None) -> Dataset:
     exact, prefixes = load_exclusions(path)
-    kept = split.filter(lambda row: not excluded_by(str(row.get("id") or ""), exact, prefixes), num_proc=num_proc)
+    kept = _filter_excluded_ids(split, exact, prefixes)
     report_rejected_rows(len(split), len(kept), f"drop {path}")
     return kept
 
@@ -91,13 +108,83 @@ def load_tests_table(path: str) -> tuple[Dataset, dict[str, int]]:
     return table, index
 
 
+def _as_arrow_table(dataset: Dataset) -> pa.Table | None:
+    """Extract ``dataset`` as a flat ``pa.Table`` respecting ``_indices``, or ``None`` if formatted/ineligible."""
+    if dataset._format_type is not None or dataset._format_kwargs or dataset._format_columns is not None:
+        return None
+    table = getattr(dataset.data, "table", None)
+    if not isinstance(table, pa.Table):
+        schema = getattr(dataset.data, "schema", None)
+        num_cols = getattr(dataset.data, "num_columns", None)
+        if isinstance(schema, pa.Schema) and isinstance(num_cols, int) and hasattr(dataset.data, "column"):
+            table = pa.Table.from_arrays([dataset.data.column(i) for i in range(num_cols)], schema=schema)
+        else:
+            return None
+    if dataset._indices is not None:
+        try:
+            table = table.take(dataset._indices.column(0).combine_chunks())
+        except (pa.ArrowInvalid, pa.ArrowCapacityError):
+            return None
+    return table if table.num_rows == len(dataset) else None
+
+
+def _join_split_arrow(split_ds: Dataset, table: Dataset, index: dict[str, int]) -> Dataset | None:
+    """Vectorized PyArrow gather for ``join_suites``, avoiding per-row ``table[position]`` Python lookups."""
+    if (
+        table._format_type is not None
+        or table._format_kwargs
+        or table._format_columns is not None
+        or "tests" not in table.column_names
+        or "checker" not in table.column_names
+    ):
+        return None
+    src_table = _as_arrow_table(split_ds)
+    if src_table is None:
+        return None
+    raw_ids = src_table.column("id").to_pylist() if "id" in src_table.column_names else [None] * len(split_ds)
+    if table._indices is not None:
+        table_idx = table._indices.column(0).combine_chunks().to_pylist()
+        pos_list = [table_idx[p] if (p := index.get(rid or "")) is not None else None for rid in raw_ids]
+    else:
+        pos_list = [index.get(rid or "") for rid in raw_ids]
+    positions = pa.array(pos_list, type=pa.int64())
+    try:
+        tests_col = table.data.column("tests").take(positions)
+        checker_col = table.data.column("checker").take(positions)
+    except (pa.ArrowInvalid, pa.ArrowCapacityError):
+        return None
+    for col_name in (JOINED_TESTS_FIELD, JOINED_CHECKER_FIELD):
+        if col_name in src_table.column_names:
+            src_table = src_table.drop([col_name])
+    joined_table = src_table.append_column(JOINED_TESTS_FIELD, tests_col).append_column(
+        JOINED_CHECKER_FIELD, checker_col
+    )
+    # Strip stale pre-join b"huggingface" schema metadata so Dataset.__init__ neither mismatches features nor reuses the old fingerprint.
+    meta = {k: v for k, v in (joined_table.schema.metadata or {}).items() if k != b"huggingface"}
+    joined_table = joined_table.replace_schema_metadata(meta or None)
+    info = split_ds.info.copy()
+    if info.features is not None:
+        features = info.features.copy()
+        inferred = Features.from_arrow_schema(
+            pa.schema([joined_table.schema.field(JOINED_TESTS_FIELD), joined_table.schema.field(JOINED_CHECKER_FIELD)])
+        )
+        src_features = table.info.features or {}
+        features[JOINED_TESTS_FIELD] = src_features.get("tests", inferred[JOINED_TESTS_FIELD])
+        features[JOINED_CHECKER_FIELD] = src_features.get("checker", inferred[JOINED_CHECKER_FIELD])
+        info.features = Features({name: features[name] for name in joined_table.column_names})
+    return Dataset(InMemoryTable(joined_table), info=info, split=split_ds.split)
+
+
 def join_suites(splits: dict[str, Dataset], table: Dataset, index: dict[str, int]) -> dict[str, Dataset]:
     """Join and log matches. A table may cover some splits only; one matching no row of any split is the wrong table,
     or keys spelled otherwise than the ids, and exits before any filtering."""
     joined: dict[str, Dataset] = {}
     for split, split_ds in splits.items():
-        # Single process: the join indexes a memory-mapped table, and forked workers would copy it.
-        joined[split] = split_ds.map(join_tests, fn_kwargs={"table": table, "index": index})
+        fast = _join_split_arrow(split_ds, table, index)
+        # Fallback: single process, since forked workers would copy the memory-mapped table.
+        joined[split] = (
+            fast if fast is not None else split_ds.map(join_tests, fn_kwargs={"table": table, "index": index})
+        )
     matched = {split: len(ds) - ds.data.column(JOINED_TESTS_FIELD).null_count for split, ds in joined.items()}
     if not any(matched.values()):
         raise SystemExit("no row of any split matched a key of the tests table; the id spellings differ")
@@ -173,9 +260,43 @@ def carve_holdout(train: Dataset, per_band: int, seed: int = HOLDOUT_SEED) -> tu
 def band_configs(prepared: DatasetDict) -> dict[str, DatasetDict]:
     """``full`` plus one per rating band, every one over the same test split."""
     configs = {_FULL_CONFIG: prepared}
-    for name, (low, high) in RATING_BANDS.items():
-        band_train = prepared["train"].filter(lambda row, low=low, high=high: low <= (row["rating"] or 0) <= high)
-        configs[name] = DatasetDict({"train": band_train, "test": prepared["test"]})
+    train = prepared["train"]
+    if "rating" not in train.column_names:
+        for name in RATING_BANDS:
+            configs[name] = DatasetDict({"train": train, "test": prepared["test"]})
+        return configs
+    rating_col: pa.ChunkedArray | None = None
+    if train._format_type is None and not train._format_kwargs and train._format_columns is None:
+        raw_col = train.data.column("rating")
+        if pa.types.is_integer(raw_col.type) or pa.types.is_floating(raw_col.type):
+            if train._indices is not None:
+                raw_col = raw_col.take(train._indices.column(0).combine_chunks())
+            rating_col = raw_col
+    if rating_col is not None:
+        for name, (low, high) in RATING_BANDS.items():
+            mask = pc.fill_null(
+                pc.and_(pc.greater_equal(rating_col, low), pc.less_equal(rating_col, high)),
+                False,
+            )
+            indices = np.flatnonzero(mask.to_numpy(zero_copy_only=False))
+            configs[name] = DatasetDict(
+                {"train": train.select(indices, keep_in_memory=True), "test": prepared["test"]}
+            )
+        return configs
+    band_indices: dict[str, list[int]] = {name: [] for name in RATING_BANDS}
+    for idx, raw_rating in enumerate(train["rating"]):
+        if raw_rating is None:
+            continue
+        for name, (low, high) in RATING_BANDS.items():
+            if low <= raw_rating <= high:
+                band_indices[name].append(idx)
+    for name in RATING_BANDS:
+        configs[name] = DatasetDict(
+            {
+                "train": train.select(np.asarray(band_indices[name], dtype=np.int64), keep_in_memory=True),
+                "test": prepared["test"],
+            }
+        )
     return configs
 
 
@@ -200,11 +321,7 @@ def _stage_splits(ds: DatasetDict, adapter, args: argparse.Namespace, num_proc: 
         if adapter.normalize is not None:
             split_ds = split_ds.map(adapter.normalize, num_proc=num_proc, desc=f"normalize[{split}]")
         if exact or prefixes:
-            excluded = split_ds.filter(
-                lambda row: not excluded_by(str(row.get("id") or ""), exact, prefixes),
-                num_proc=num_proc,
-                desc=f"exclude[{split}]",
-            )
+            excluded = _filter_excluded_ids(split_ds, exact, prefixes)
             report_rejected_rows(len(split_ds), len(excluded), f"exclude[{split}]")
             split_ds = excluded
         staged[split] = split_ds
@@ -213,29 +330,113 @@ def _stage_splits(ds: DatasetDict, adapter, args: argparse.Namespace, num_proc: 
     return staged
 
 
+def _classify_split_batch(
+    batch: dict[str, list],
+    *,
+    adapter,
+    min_rating: int | None,
+    max_rating: int | None,
+    filter_examples_only: bool,
+) -> dict[str, list[int]]:
+    """Batched drop-reason classifier returning only an int64 column (0=keep, 1=filter, 2=examples_only)."""
+    keys = tuple(batch.keys())
+    n_rows = len(batch[keys[0]]) if keys else 0
+    drop_reasons: list[int] = []
+    for idx in range(n_rows):
+        row = {k: batch[k][idx] for k in keys}
+        if not keep_row(row, adapter, min_rating, max_rating):
+            drop_reasons.append(1)
+        elif filter_examples_only and adapter.is_examples_only(row):
+            drop_reasons.append(2)
+        else:
+            drop_reasons.append(0)
+    return {"_halo_drop_reason": drop_reasons}
+
+
+def _format_rl_batch(batch: dict[str, list], *, adapter) -> dict[str, list]:
+    """Batched wrapper around :func:`to_rl_row` avoiding per-row datasets.map Python dispatch overhead."""
+    keys = tuple(batch.keys())
+    n_rows = len(batch[keys[0]]) if keys else 0
+    ids: list[str] = []
+    prompts: list[str] = []
+    answers: list[str] = []
+    ratings: list = []
+    tags: list = []
+    for idx in range(n_rows):
+        rl = to_rl_row({k: batch[k][idx] for k in keys}, adapter)
+        ids.append(rl["id"])
+        prompts.append(rl["prompt"])
+        answers.append(rl[DEFAULT_ANSWER_FIELD])
+        ratings.append(rl["rating"])
+        tags.append(rl["tags"])
+    return {
+        "id": ids,
+        "prompt": prompts,
+        DEFAULT_ANSWER_FIELD: answers,
+        "rating": ratings,
+        "tags": tags,
+    }
+
+
 def _prepare_split(split: str, split_ds: Dataset, adapter, args: argparse.Namespace, num_proc: int | None) -> Dataset:
     """One staged split filtered, formatted as RL rows and passed through the suite checks, each drop reported."""
-    keep_kwargs = {"adapter": adapter, "min_rating": args.min_rating, "max_rating": args.max_rating}
-    kept = split_ds.filter(keep_row, fn_kwargs=keep_kwargs, num_proc=num_proc, desc=f"filter[{split}]")
-    report_rejected_rows(len(split_ds), len(kept), f"filter[{split}]")
-    if adapter.examples_only is not None and not args.include_examples_only:
-        graded = kept.filter(
-            lambda row: not adapter.is_examples_only(row), num_proc=num_proc, desc=f"examples_only[{split}]"
+    filter_examples = adapter.examples_only is not None and not args.include_examples_only
+    n_input = len(split_ds)
+    if n_input == 0:
+        report_rejected_rows(0, 0, f"filter[{split}]")
+        if filter_examples:
+            logger.info(
+                "  %s: left out %d problems graded only on their statement's examples (--include_examples_only "
+                "keeps them)",
+                split,
+                0,
+            )
+        kept = split_ds
+    else:
+        classified = split_ds.map(
+            _classify_split_batch,
+            batched=True,
+            fn_kwargs={
+                "adapter": adapter,
+                "min_rating": args.min_rating,
+                "max_rating": args.max_rating,
+                "filter_examples_only": filter_examples,
+            },
+            num_proc=num_proc,
+            remove_columns=split_ds.column_names,
+            desc=f"filter[{split}]",
         )
-        logger.info(
-            "  %s: left out %d problems graded only on their statement's examples (--include_examples_only "
-            "keeps them)",
-            split,
-            len(kept) - len(graded),
+        reasons_np = classified.data.column("_halo_drop_reason").combine_chunks().to_numpy(zero_copy_only=False)
+        n_filter_drop = int(np.count_nonzero(reasons_np == 1))
+        report_rejected_rows(n_input, n_input - n_filter_drop, f"filter[{split}]")
+        if filter_examples:
+            n_examples_drop = int(np.count_nonzero(reasons_np == 2))
+            logger.info(
+                "  %s: left out %d problems graded only on their statement's examples (--include_examples_only "
+                "keeps them)",
+                split,
+                n_examples_drop,
+            )
+        keep_idx = np.flatnonzero(reasons_np == 0)
+        kept = split_ds if len(keep_idx) == n_input else split_ds.select(keep_idx, keep_in_memory=True)
+
+    if len(kept) == 0:
+        mapped = kept.map(
+            to_rl_row,
+            fn_kwargs={"adapter": adapter},
+            num_proc=None,
+            remove_columns=kept.column_names,
+            desc=f"format[{split}]",
         )
-        kept = graded
-    mapped = kept.map(
-        to_rl_row,
-        fn_kwargs={"adapter": adapter},
-        num_proc=num_proc,
-        remove_columns=kept.column_names,
-        desc=f"format[{split}]",
-    )
+    else:
+        mapped = kept.map(
+            _format_rl_batch,
+            batched=True,
+            fn_kwargs={"adapter": adapter},
+            num_proc=num_proc,
+            remove_columns=kept.column_names,
+            desc=f"format[{split}]",
+        )
     if args.verify_checkers:
         sound = mapped.filter(checker_is_sound, num_proc=num_proc, desc=f"verify[{split}]")
         report_rejected_rows(len(mapped), len(sound), f"verify[{split}]")
@@ -269,7 +470,9 @@ def _settle_train_and_test(
 def _publish(prepared: DatasetDict, args: argparse.Namespace) -> None:
     """Save and/or push, as one config or as the full config plus one per rating band."""
     if args.output_dir:
-        prepared.save_to_disk(args.output_dir)
+        save_dataset_dict_fast(
+            prepared, args.output_dir, num_workers=min(FAST_IPC_MAX_SHARDS, max(1, available_cpu_count()))
+        )
         logger.info("Saved to %s", args.output_dir)
     if args.push_to_hub:
         if args.push_bands:

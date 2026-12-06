@@ -2,18 +2,27 @@
 rows, and save the patched checkpoint as a new base (optionally with a chat template and neutralized sinks)."""
 
 import logging
+import os
 
 import torch
+from safetensors import safe_open
 from transformers import PreTrainedModel, PreTrainedTokenizer
 
 from halo.checkpoint.format import DEFAULT_MAX_SHARD_SIZE
-from halo.checkpoint.reading import reject_partial_checkpoint
+from halo.checkpoint.reading import advise_willneed, reject_partial_checkpoint
 from halo.checkpoint.tools.offline_export import (
+    build_streaming_checkpoint_plan,
     carried_mtp_tail,
+    copy_checkpoint_aux_files,
+    finalize_streaming_checkpoint,
+    normalize_shard_size_str,
     preflight_model_load_resources,
+    preflight_resource_warning,
     reject_in_place_conversion,
+    resolve_streaming_target_dtypes,
     save_full_checkpoint,
 )
+from halo.checkpoint.writing import StreamingShardWriter
 from halo.model_loading.dtype import DTYPE_BY_NAME
 from halo.model_loading.model_preparation import auto_load_model
 from halo.model_loading.tokenizer_setup import (
@@ -24,9 +33,17 @@ from halo.model_loading.tokenizer_setup import (
     resolve_tokenizer,
     set_run_chat_template,
 )
-from halo.models.attention.gpt_oss_sinks import SinksPolicy, apply_sinks_policy, stamped_sinks_policy
+from halo.models.attention.gpt_oss_sinks import (
+    SinksPolicy,
+    apply_sinks_policy,
+    is_sink_key,
+    neutralized_sink_value,
+    stamped_sinks_policy,
+)
+from halo.models.introspection.module_tree import embedding_module
 
 logger = logging.getLogger(__name__)
+_DEFAULT_AUTO_LOAD_MODEL = auto_load_model
 
 
 def filter_patterns_needing_multiple_tokens(
@@ -109,6 +126,136 @@ def add_tokens_to_model(
     return num_added
 
 
+def _find_param_keys(model: PreTrainedModel, target_param: torch.nn.Parameter) -> list[str]:
+    return [name for name, param in model.named_parameters(remove_duplicate=False) if param is target_param]
+
+
+def _grow_embedding_tensor(weight: torch.Tensor, *, original_vocab_size: int, new_vocab_size: int) -> torch.Tensor:
+    with torch.no_grad():
+        avg = weight[:original_vocab_size].mean(dim=0)
+        if new_vocab_size > weight.shape[0]:
+            grown = torch.empty((new_vocab_size, weight.shape[1]), dtype=weight.dtype, device=weight.device)
+            grown[: weight.shape[0]] = weight
+            grown[original_vocab_size:new_vocab_size] = avg
+            return grown
+        patched = weight.clone()
+        patched[original_vocab_size:new_vocab_size] = avg
+        return patched
+
+
+def _try_patch_vocabulary_streaming(
+    model_id: str,
+    output_dir: str,
+    *,
+    processing_class,
+    tokenizer: PreTrainedTokenizer,
+    patterns: list[str],
+    reset_sinks: bool,
+    target_dtype: torch.dtype,
+    device_map: str | None,
+    max_shard_size: str,
+    trust_remote_code: bool,
+) -> bool:
+    """Stream local safetensors shards, growing embeddings and/or neutralizing sinks without a full model load."""
+    shard_size_str = normalize_shard_size_str(max_shard_size)
+    if device_map is not None or shard_size_str is None or auto_load_model is not _DEFAULT_AUTO_LOAD_MODEL:
+        return False
+    plan = build_streaming_checkpoint_plan(
+        model_id, task="causal_lm", target_dtype=target_dtype, trust_remote_code=trust_remote_code
+    )
+    if plan is None:
+        return False
+
+    shell = plan.shell
+    original_vocab_size = len(tokenizer)
+    patterns_to_add = filter_patterns_needing_multiple_tokens(tokenizer, patterns) if patterns else []
+
+    emb_keys: set[str] = set()
+    current_embedding_size = 0
+    if patterns_to_add:
+        in_emb = embedding_module(shell, "input")
+        out_emb = embedding_module(shell, "output")
+        if in_emb is None or out_emb is None or getattr(out_emb, "bias", None) is not None:
+            return False
+        in_keys = [k for k in _find_param_keys(shell, in_emb.weight) if k in plan.stored_dtypes]
+        out_keys = [k for k in _find_param_keys(shell, out_emb.weight) if k in plan.stored_dtypes]
+        if not in_keys:
+            return False
+        current_embedding_size = plan.stored_shapes[in_keys[0]][0]
+        if original_vocab_size > current_embedding_size:
+            return False
+        emb_keys.update(in_keys)
+        if out_emb.weight is not in_emb.weight:
+            if not out_keys or plan.stored_shapes[out_keys[0]][0] != current_embedding_size:
+                return False
+            emb_keys.update(out_keys)
+        else:
+            emb_keys.update(out_keys)
+
+    if reset_sinks:
+        apply_sinks_policy(shell, shell.config, policy=SinksPolicy.NEUTRALIZED)
+        if stamped_sinks_policy(shell) is None:
+            raise ValueError(
+                f"--reset_sinks was requested, but {model_id} (model_type="
+                f"{shell.config.model_type!r}) carries no attention sinks — nothing was reset and the "
+                f"saved checkpoint would be identical. Drop --reset_sinks; it applies to sink-carrying "
+                f"families (gpt-oss)."
+            )
+        if not any(is_sink_key(key) for key in plan.stored_dtypes):
+            return False
+
+    new_vocab_size = original_vocab_size
+    if patterns_to_add:
+        new_tokens = [text for text, _ in patterns_to_add]
+        num_added = tokenizer.add_tokens(new_tokens)
+        new_vocab_size = len(tokenizer)
+        logger.info(
+            f"Added {num_added} new tokens to tokenizer ({original_vocab_size} -> {new_vocab_size}); "
+            f"streaming embedding patch across {len(plan.shards)} shard(s)..."
+        )
+        if new_vocab_size > current_embedding_size:
+            grow_vocabulary(shell, new_vocab_size, mean_resizing=False)
+
+    target_dtypes = resolve_streaming_target_dtypes(shell)
+
+    os.makedirs(output_dir, exist_ok=True)
+    with StreamingShardWriter(output_dir, shard_size_str, enabled=True) as writer:
+        preflight_resource_warning(
+            "patch_vocab",
+            output_dir,
+            disk_bytes=plan.source_bytes,
+            ram_bytes=min(plan.source_bytes, writer.max_resident_bytes),
+        )
+        copy_checkpoint_aux_files(model_id, output_dir, include_resume_sidecars=False)
+        for idx, (shard, keys) in enumerate(plan.shard_keys):
+            if idx + 1 < len(plan.shard_keys):
+                advise_willneed(plan.shard_keys[idx + 1][0])
+            with safe_open(shard, framework="pt", device="cpu") as reader:
+                for key in keys:
+                    tensor = reader.get_tensor(key)
+                    want_dtype = target_dtypes[key]
+                    if tensor.is_floating_point() and tensor.dtype != want_dtype:
+                        tensor = tensor.to(want_dtype)
+                    if key in emb_keys and new_vocab_size > original_vocab_size:
+                        tensor = _grow_embedding_tensor(
+                            tensor, original_vocab_size=original_vocab_size, new_vocab_size=new_vocab_size
+                        )
+                    if reset_sinks and is_sink_key(key):
+                        tensor = tensor.clone()
+                        tensor.fill_(neutralized_sink_value(tensor.dtype))
+                    writer.add(key, tensor)
+        writer.close_as_hf_checkpoint()
+
+    finalize_streaming_checkpoint(
+        shell,
+        output_dir,
+        target_dtype=target_dtype,
+        processing_class=processing_class,
+        source_dir=model_id,
+    )
+    return True
+
+
 def patch_vocabulary(
     model_id: str,
     output_dir: str,
@@ -126,8 +273,6 @@ def patch_vocabulary(
     # An in-place patch has no undo, and a per-rank source would load random experts while the save looked complete.
     reject_in_place_conversion(model_id, output_dir)
     reject_partial_checkpoint(model_id)
-    # Without --device_map the whole model lands in host RAM; the output is about the source's size on disk.
-    preflight_model_load_resources(model_id, output_dir, tool="patch_vocab", device_map=device_map)
 
     logger.info("PATCH VOCABULARY SCRIPT")
     logger.info(f"Model: {model_id}")
@@ -149,13 +294,32 @@ def patch_vocabulary(
         set_run_chat_template(tokenizer, load_chat_template(chat_template))
         adopt_tokenizer_chat_template(processing_class)
 
+    target_dtype = DTYPE_BY_NAME[dtype]
+    if _try_patch_vocabulary_streaming(
+        model_id,
+        output_dir,
+        processing_class=processing_class,
+        tokenizer=tokenizer,
+        patterns=patterns,
+        reset_sinks=reset_sinks,
+        target_dtype=target_dtype,
+        device_map=device_map,
+        max_shard_size=max_shard_size,
+        trust_remote_code=trust_remote_code,
+    ):
+        logger.info("DONE!")
+        return
+
+    # Without --device_map the whole model lands in host RAM; the output is about the source's size on disk.
+    preflight_model_load_resources(model_id, output_dir, tool="patch_vocab", device_map=device_map)
+
     # The widest Auto* class (AutoModelForCausalLM would drop a vision tower), through the coverage gate, or a
     # truncated source would be saved as a complete-looking patch.
     logger.info("Loading model...")
     model = auto_load_model(
         model_id,
         trust_remote_code=trust_remote_code,
-        dtype=DTYPE_BY_NAME[dtype],
+        dtype=target_dtype,
         device_map=device_map,
     )
     logger.info(f"Loaded model class: {type(model).__name__} (model_type={model.config.model_type})")

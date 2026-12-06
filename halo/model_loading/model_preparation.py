@@ -35,6 +35,7 @@ from halo.models.attention.dsa_indexer import patch_glm5_next_indexer
 from halo.models.attention.gpt_oss_sinks import SinksPolicy, apply_sinks_policy
 from halo.models.attention.masked_matmul import dsa_matmul_enabled, install_glm5_next_masked_matmul
 from halo.models.attention.prefix_lm import apply_prefix_lm_causal_decoder
+from halo.models.attention.rotary import apply_fused_rotary_patches
 from halo.models.attention.sdpa_flex_sliding import resolve_flex_sliding_attn_implementation
 from halo.models.attention.selection import (
     fa4_varlen_refusal,
@@ -42,7 +43,10 @@ from halo.models.attention.selection import (
     is_flash_attn_implementation,
     verify_live_sinks_carried,
 )
+from halo.models.families.gpt_oss import apply_gpt_oss_patches
 from halo.models.families.inkling2 import apply_inkling2_patches
+from halo.models.families.mistral4 import apply_mistral4_patches
+from halo.models.families.muse_spark import apply_muse_spark_patches
 from halo.models.families.nemotron_h import apply_nemotron_h_patches
 from halo.models.families.qwen4_exp.forwards import apply_qwen4_exp_patches, verify_qwen4_exp_patched
 from halo.models.families.zaya import apply_zaya_patches
@@ -191,6 +195,10 @@ def apply_family_patches(model_config, attn_implementation: str | None) -> str |
         patch_transformers_flash_unpad_memo()
         patch_transformers_flash_posids_memo()
         patch_transformers_flash_varlen_int_seqlen()
+    # Else FA3/FA4 run their sink kernels on neutralized sinks and load_balancing_loss_func runs per-layer loops
+    # (or Liger's F.one_hot) on every step.
+    if model_type_matches(model_config, "gpt_oss"):
+        apply_gpt_oss_patches()
     # Load recording for the native balancing buffer, the GC refusal, and the packed-document plumbing
     # its model forward lacks (it never passes position_ids down to attention or the CCA convs).
     if model_type_matches(model_config, "zaya"):
@@ -198,6 +206,12 @@ def apply_family_patches(model_config, attn_implementation: str | None) -> str |
     # Else its router matmuls fp32 hidden states against the weight the run dtype cast to bf16.
     if model_type_matches(model_config, "inkling2"):
         apply_inkling2_patches()
+    # Else Mistral4Attention runs eager split/cat/expand RoPE and llama-4 scale across separate kernels per layer.
+    if model_type_matches(model_config, "mistral4"):
+        apply_mistral4_patches()
+    # Else its residual gates, which transformers keeps in fp32, mix the residual stream in bf16 after the run dtype cast.
+    if model_type_matches(model_config, "muse_spark"):
+        apply_muse_spark_patches()
     # Else packed documents cross the Mamba scan, autocast runs its fp32 body in bf16, the trainer clamps a time step
     # no engine clamps, and Radio's layer scale trains a value no engine reads.
     if model_type_matches(model_config, "nemotron_h"):
@@ -216,6 +230,8 @@ def apply_family_patches(model_config, attn_implementation: str | None) -> str |
     # Else each hyper-connection and its mix launch some 450 kernels a forward and backward, most of them on a Sinkhorn
     # matrix of 64 bytes a token, and copy the residual streams into fp32 several times over.
     apply_hyper_connection_patches(model_config)
+    # Else Gemma 4, Qwen3.5, Qwen3-Next, Zaya and Laguna run eager 7-kernel rotate_half + cat RoPE on every layer.
+    apply_fused_rotary_patches(model_config)
     # Else a softcapped batch that unpads reaches FA4's varlen kernels.
     if attn_implementation == "flash_attention_4" and fa4_varlen_refusal(model_config):
         install_fa4_varlen_softcap_refusal()
