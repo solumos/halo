@@ -3,7 +3,8 @@
 from collections.abc import Mapping
 
 import numpy as np
-from datasets import Dataset, DatasetDict, Value, concatenate_datasets
+import pyarrow as pa
+from datasets import Dataset, DatasetDict, Features, Value, concatenate_datasets
 
 from halo.data.render_columns import (
     drop_empty_conversation_rows,
@@ -72,7 +73,7 @@ def _subset_split(dataset: Dataset, dataset_ratio: float | None, seed: int) -> D
         return dataset
 
     indices = np.random.default_rng(seed).choice(len(dataset), int(dataset_ratio * len(dataset)), replace=False)
-    return dataset.select(indices)
+    return dataset.select(indices, keep_in_memory=True)
 
 
 def subset_dataset_dict(dataset: DatasetDict, dataset_ratio: float | None, seed: int) -> DatasetDict:
@@ -129,7 +130,8 @@ def _null_column(dataset: Dataset, column: str, feature) -> Dataset:
     """``dataset`` with ``column`` all null at ``feature``, in place of any it holds."""
     if column in dataset.column_names:
         dataset = dataset.remove_columns(column)
-    return dataset.add_column(column, [None] * len(dataset), feature=feature)
+    pa_type = Features({column: feature}).arrow_schema.field(0).type
+    return dataset.add_column(column, pa.nulls(len(dataset), type=pa_type), feature=feature)
 
 
 def _pin_declared_columns(

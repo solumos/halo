@@ -41,8 +41,6 @@ _GLU_MUL_ATTR = "_halo_glu_mul"
 # whichever upstream declares. The kernel follows the module's own activation, not the spelling.
 GLU_FLAGS = ("swiglu", "geglu")
 
-# Above 128 MiB on same-dtype bf16/fp16 gemma inputs, single-pass Triton beats F.rms_norm bwd (~1.20-1.23x on H200).
-_LARGE_GEMMA_TRITON_BYTES = 128 * 1024 * 1024
 # The gates `fla`'s fused gated norm implements. Its kernel dispatches on the string with no else
 # branch, so a value it does not know applies no gate at all.
 _FLA_GATE_ACTIVATIONS = frozenset({"swish", "silu", "sigmoid"})
@@ -119,6 +117,7 @@ class _FusedLigerRMSNormDispatch:
                 and offset == 0.0
                 and weight.dtype == hidden_states.dtype
                 and not is_narrow_rms_norm(hidden_states)
+                and not uses_fused_rms_norm(hidden_states, weight, casting_mode="gemma")
             ):
                 return torch.nn.functional.rms_norm(hidden_states, (hidden_states.shape[-1],), weight, eps)
             return fused_rms_norm(hidden_states, weight, eps, casting_mode=casting_mode, offset=offset)
@@ -149,7 +148,7 @@ def native_rms_norm_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
     if weight is not None and (
         weight.dtype != hidden_states.dtype
         or is_narrow_rms_norm(hidden_states)
-        or hidden_states.numel() * hidden_states.element_size() >= _LARGE_GEMMA_TRITON_BYTES
+        or uses_fused_rms_norm(hidden_states, weight, casting_mode="gemma")
     ):
         if supports_fused_rms_norm(hidden_states, weight):
             return fused_rms_norm(hidden_states, weight, eps, casting_mode="gemma")

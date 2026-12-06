@@ -10,11 +10,11 @@ import triton.language as tl
 from torch.autograd.function import once_differentiable
 
 from halo.env import env_flag
-from halo.kernels.triton_launch import launch_triton_kernel, try_launch_triton_cached
+from halo.kernels.triton_launch import launch_triton_kernel, try_direct_launch
 
 _SUPPORTED_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 _CONV_WIDTH = 4
-_BLOCK_D = 128
+_BLOCK_D = 256
 _BLOCK_L_FWD = 128
 _MIN_BWD_TOKENS_PER_BLOCK = 64
 _MAX_BWD_TIME_BLOCKS = 64
@@ -74,6 +74,7 @@ def _causal_conv1d_fwd_kernel(
     stride_out_l,
     BLOCK_D: tl.constexpr,
     BLOCK_L: tl.constexpr,
+    EVEN_D: tl.constexpr,
     HAS_BIAS: tl.constexpr,
     HAS_SILU: tl.constexpr,
     HAS_SEQ_IDX: tl.constexpr,
@@ -83,39 +84,35 @@ def _causal_conv1d_fwd_kernel(
     pid_b = tl.program_id(2).to(tl.int64)
 
     offs_d = pid_d * BLOCK_D + tl.arange(0, BLOCK_D)
-    mask_d = offs_d < dim
-
-    w0 = tl.load(w_ptr + offs_d * 4 + 0, mask=mask_d, other=0.0).to(tl.float32)
-    w1 = tl.load(w_ptr + offs_d * 4 + 1, mask=mask_d, other=0.0).to(tl.float32)
-    w2 = tl.load(w_ptr + offs_d * 4 + 2, mask=mask_d, other=0.0).to(tl.float32)
-    w3 = tl.load(w_ptr + offs_d * 4 + 3, mask=mask_d, other=0.0).to(tl.float32)
-    bias = tl.load(b_ptr + offs_d, mask=mask_d, other=0.0).to(tl.float32) if HAS_BIAS else 0.0
+    if EVEN_D:
+        w0 = tl.load(w_ptr + offs_d * 4 + 0).to(tl.float32)
+        w1 = tl.load(w_ptr + offs_d * 4 + 1).to(tl.float32)
+        w2 = tl.load(w_ptr + offs_d * 4 + 2).to(tl.float32)
+        w3 = tl.load(w_ptr + offs_d * 4 + 3).to(tl.float32)
+        bias = tl.load(b_ptr + offs_d).to(tl.float32) if HAS_BIAS else 0.0
+    else:
+        mask_d = offs_d < dim
+        w0 = tl.load(w_ptr + offs_d * 4 + 0, mask=mask_d, other=0.0).to(tl.float32)
+        w1 = tl.load(w_ptr + offs_d * 4 + 1, mask=mask_d, other=0.0).to(tl.float32)
+        w2 = tl.load(w_ptr + offs_d * 4 + 2, mask=mask_d, other=0.0).to(tl.float32)
+        w3 = tl.load(w_ptr + offs_d * 4 + 3, mask=mask_d, other=0.0).to(tl.float32)
+        bias = tl.load(b_ptr + offs_d, mask=mask_d, other=0.0).to(tl.float32) if HAS_BIAS else 0.0
 
     t_start = pid_l * BLOCK_L
     t_end = tl.minimum(t_start + BLOCK_L, seqlen)
     row_base = pid_b * seqlen
+    x_row_ptr = x_ptr + row_base * stride_x_l + offs_d
+    out_row_ptr = out_ptr + row_base * stride_out_l + offs_d
 
     t_m3 = tl.maximum(t_start - 3, 0)
     t_m2 = tl.maximum(t_start - 2, 0)
     t_m1 = tl.maximum(t_start - 1, 0)
-    x_m3 = tl.load(
-        x_ptr + (row_base + t_m3) * stride_x_l + offs_d,
-        mask=(t_start >= 3) & mask_d,
-        other=0.0,
-        eviction_policy="evict_first",
-    ).to(tl.float32)
-    x_m2 = tl.load(
-        x_ptr + (row_base + t_m2) * stride_x_l + offs_d,
-        mask=(t_start >= 2) & mask_d,
-        other=0.0,
-        eviction_policy="evict_first",
-    ).to(tl.float32)
-    x_m1 = tl.load(
-        x_ptr + (row_base + t_m1) * stride_x_l + offs_d,
-        mask=(t_start >= 1) & mask_d,
-        other=0.0,
-        eviction_policy="evict_first",
-    ).to(tl.float32)
+    m3 = (t_start >= 3) if EVEN_D else ((t_start >= 3) & mask_d)
+    m2 = (t_start >= 2) if EVEN_D else ((t_start >= 2) & mask_d)
+    m1 = (t_start >= 1) if EVEN_D else ((t_start >= 1) & mask_d)
+    x_m3 = tl.load(x_row_ptr + t_m3 * stride_x_l, mask=m3, other=0.0, eviction_policy="evict_first").to(tl.float32)
+    x_m2 = tl.load(x_row_ptr + t_m2 * stride_x_l, mask=m2, other=0.0, eviction_policy="evict_first").to(tl.float32)
+    x_m1 = tl.load(x_row_ptr + t_m1 * stride_x_l, mask=m1, other=0.0, eviction_policy="evict_first").to(tl.float32)
 
     s_m3 = tl.load(seq_idx_ptr + row_base + t_m3, mask=t_start >= 3, other=0) if HAS_SEQ_IDX else 0
     s_m2 = tl.load(seq_idx_ptr + row_base + t_m2, mask=t_start >= 2, other=0) if HAS_SEQ_IDX else 0
@@ -123,12 +120,12 @@ def _causal_conv1d_fwd_kernel(
 
     for t in range(t_start, t_end):
         t64 = tl.zeros((), dtype=tl.int64) + t
-        x_0 = tl.load(
-            x_ptr + (row_base + t64) * stride_x_l + offs_d,
-            mask=mask_d,
-            other=0.0,
-            eviction_policy="evict_first",
-        ).to(tl.float32)
+        if EVEN_D:  # noqa: SIM108
+            x_0 = tl.load(x_row_ptr + t64 * stride_x_l, eviction_policy="evict_first").to(tl.float32)
+        else:
+            x_0 = tl.load(x_row_ptr + t64 * stride_x_l, mask=mask_d, other=0.0, eviction_policy="evict_first").to(
+                tl.float32
+            )
         if HAS_SEQ_IDX:
             s_0 = tl.load(seq_idx_ptr + row_base + t64)
             v1 = (t >= 1) & (s_m1 == s_0)
@@ -147,7 +144,10 @@ def _causal_conv1d_fwd_kernel(
 
         z = bias + w3 * x_0 + w2 * xm1_m + w1 * xm2_m + w0 * xm3_m
         y = z * tl.sigmoid(z) if HAS_SILU else z
-        tl.store(out_ptr + (row_base + t64) * stride_out_l + offs_d, y.to(out_ptr.dtype.element_ty), mask=mask_d)
+        if EVEN_D:
+            tl.store(out_row_ptr + t64 * stride_out_l, y.to(out_ptr.dtype.element_ty))
+        else:
+            tl.store(out_row_ptr + t64 * stride_out_l, y.to(out_ptr.dtype.element_ty), mask=mask_d)
 
         x_m3 = x_m2
         x_m2 = x_m1
@@ -183,6 +183,7 @@ def _causal_conv1d_bwd_kernel(
     n_l_blocks,
     n_parts,
     BLOCK_D: tl.constexpr,
+    EVEN_D: tl.constexpr,
     HAS_BIAS: tl.constexpr,
     HAS_SILU: tl.constexpr,
     HAS_SEQ_IDX: tl.constexpr,
@@ -194,39 +195,36 @@ def _causal_conv1d_bwd_kernel(
     pid_b = tl.program_id(2).to(tl.int64)
 
     offs_d = pid_d * BLOCK_D + tl.arange(0, BLOCK_D)
-    mask_d = offs_d < dim
-
-    w0 = tl.load(w_ptr + offs_d * 4 + 0, mask=mask_d, other=0.0).to(tl.float32)
-    w1 = tl.load(w_ptr + offs_d * 4 + 1, mask=mask_d, other=0.0).to(tl.float32)
-    w2 = tl.load(w_ptr + offs_d * 4 + 2, mask=mask_d, other=0.0).to(tl.float32)
-    w3 = tl.load(w_ptr + offs_d * 4 + 3, mask=mask_d, other=0.0).to(tl.float32)
-    bias = tl.load(b_ptr + offs_d, mask=mask_d, other=0.0).to(tl.float32) if HAS_BIAS else 0.0
+    if EVEN_D:
+        w0 = tl.load(w_ptr + offs_d * 4 + 0).to(tl.float32)
+        w1 = tl.load(w_ptr + offs_d * 4 + 1).to(tl.float32)
+        w2 = tl.load(w_ptr + offs_d * 4 + 2).to(tl.float32)
+        w3 = tl.load(w_ptr + offs_d * 4 + 3).to(tl.float32)
+        bias = tl.load(b_ptr + offs_d).to(tl.float32) if HAS_BIAS else 0.0
+    else:
+        mask_d = offs_d < dim
+        w0 = tl.load(w_ptr + offs_d * 4 + 0, mask=mask_d, other=0.0).to(tl.float32)
+        w1 = tl.load(w_ptr + offs_d * 4 + 1, mask=mask_d, other=0.0).to(tl.float32)
+        w2 = tl.load(w_ptr + offs_d * 4 + 2, mask=mask_d, other=0.0).to(tl.float32)
+        w3 = tl.load(w_ptr + offs_d * 4 + 3, mask=mask_d, other=0.0).to(tl.float32)
+        bias = tl.load(b_ptr + offs_d, mask=mask_d, other=0.0).to(tl.float32) if HAS_BIAS else 0.0
 
     t_start = pid_l * tokens_per_block
     t_end = tl.minimum(t_start + tokens_per_block, seqlen)
     row_base = pid_b * seqlen
+    x_row_ptr = x_ptr + row_base * stride_x_l + offs_d
+    dy_row_ptr = dy_ptr + row_base * stride_dy_l + offs_d
+    dx_row_ptr = dx_ptr + row_base * stride_dx_l + offs_d
 
     t_m3 = tl.maximum(t_start - 3, 0)
     t_m2 = tl.maximum(t_start - 2, 0)
     t_m1 = tl.maximum(t_start - 1, 0)
-    x_m3 = tl.load(
-        x_ptr + (row_base + t_m3) * stride_x_l + offs_d,
-        mask=(t_start >= 3) & mask_d,
-        other=0.0,
-        eviction_policy="evict_first",
-    ).to(tl.float32)
-    x_m2 = tl.load(
-        x_ptr + (row_base + t_m2) * stride_x_l + offs_d,
-        mask=(t_start >= 2) & mask_d,
-        other=0.0,
-        eviction_policy="evict_first",
-    ).to(tl.float32)
-    x_m1 = tl.load(
-        x_ptr + (row_base + t_m1) * stride_x_l + offs_d,
-        mask=(t_start >= 1) & mask_d,
-        other=0.0,
-        eviction_policy="evict_first",
-    ).to(tl.float32)
+    m3 = (t_start >= 3) if EVEN_D else ((t_start >= 3) & mask_d)
+    m2 = (t_start >= 2) if EVEN_D else ((t_start >= 2) & mask_d)
+    m1 = (t_start >= 1) if EVEN_D else ((t_start >= 1) & mask_d)
+    x_m3 = tl.load(x_row_ptr + t_m3 * stride_x_l, mask=m3, other=0.0, eviction_policy="evict_first").to(tl.float32)
+    x_m2 = tl.load(x_row_ptr + t_m2 * stride_x_l, mask=m2, other=0.0, eviction_policy="evict_first").to(tl.float32)
+    x_m1 = tl.load(x_row_ptr + t_m1 * stride_x_l, mask=m1, other=0.0, eviction_policy="evict_first").to(tl.float32)
 
     s_m3 = tl.load(seq_idx_ptr + row_base + t_m3, mask=t_start >= 3, other=0) if HAS_SEQ_IDX else 0
     s_m2 = tl.load(seq_idx_ptr + row_base + t_m2, mask=t_start >= 2, other=0) if HAS_SEQ_IDX else 0
@@ -242,27 +240,89 @@ def _causal_conv1d_bwd_kernel(
     dw3 = tl.zeros((BLOCK_D,), dtype=tl.float32)
     db = tl.zeros((BLOCK_D,), dtype=tl.float32)
 
-    for t in range(t_start, t_end + 3):
-        in_seq = t < seqlen
-        owned = t < t_end
+    # Main owned-token loop: every t in [t_start, t_end) is in-bounds and owned (no in_seq / owned / t_safe masks).
+    for t in range(t_start, t_end):
         t64 = tl.zeros((), dtype=tl.int64) + t
-        t_safe = tl.minimum(t64, seqlen - 1)
+        if EVEN_D:
+            x_0 = tl.load(x_row_ptr + t64 * stride_x_l, eviction_policy="evict_first").to(tl.float32)
+            dy_0 = tl.load(dy_row_ptr + t64 * stride_dy_l, eviction_policy="evict_first").to(tl.float32)
+        else:
+            x_0 = tl.load(x_row_ptr + t64 * stride_x_l, mask=mask_d, other=0.0, eviction_policy="evict_first").to(
+                tl.float32
+            )
+            dy_0 = tl.load(dy_row_ptr + t64 * stride_dy_l, mask=mask_d, other=0.0, eviction_policy="evict_first").to(
+                tl.float32
+            )
+        if HAS_SEQ_IDX:
+            s_0 = tl.load(seq_idx_ptr + row_base + t64)
+            v1 = (t >= 1) & (s_m1 == s_0)
+            v2 = v1 & (t >= 2) & (s_m2 == s_0)
+            v3 = v2 & (t >= 3) & (s_m3 == s_0)
+            xm1_m = tl.where(v1, x_m1, 0.0)
+            xm2_m = tl.where(v2, x_m2, 0.0)
+            xm3_m = tl.where(v3, x_m3, 0.0)
+            s_m3 = s_m2
+            s_m2 = s_m1
+            s_m1 = s_0
+        else:
+            v1 = t >= 1
+            v2 = t >= 2
+            v3 = t >= 3
+            xm1_m = x_m1
+            xm2_m = x_m2
+            xm3_m = x_m3
 
-        if in_seq:
-            x_0 = tl.load(
-                x_ptr + (row_base + t_safe) * stride_x_l + offs_d,
-                mask=mask_d,
-                other=0.0,
-                eviction_policy="evict_first",
-            ).to(tl.float32)
-            dy_0 = tl.load(
-                dy_ptr + (row_base + t_safe) * stride_dy_l + offs_d,
-                mask=mask_d,
-                other=0.0,
-                eviction_policy="evict_first",
-            ).to(tl.float32)
+        if HAS_SILU:
+            z = bias + w3 * x_0 + w2 * xm1_m + w1 * xm2_m + w0 * xm3_m
+            sig = tl.sigmoid(z)
+            dz = dy_0 * sig * (1.0 + z * (1.0 - sig))
+        else:
+            dz = dy_0
+
+        if NEEDS_DW:
+            dw0 += dz * xm3_m
+            dw1 += dz * xm2_m
+            dw2 += dz * xm1_m
+            dw3 += dz * x_0
+        if NEEDS_DB:
+            db += dz
+
+        dx_m3 += tl.where(v3, w0 * dz, 0.0)
+        dx_m2 += tl.where(v2, w1 * dz, 0.0)
+        dx_m1 += tl.where(v1, w2 * dz, 0.0)
+        dx_0 = w3 * dz
+
+        x_m3 = x_m2
+        x_m2 = x_m1
+        x_m1 = x_0
+
+        if t >= t_start + 3:
+            if EVEN_D:
+                tl.store(dx_row_ptr + (t64 - 3) * stride_dx_l, dx_m3.to(dx_ptr.dtype.element_ty))
+            else:
+                tl.store(dx_row_ptr + (t64 - 3) * stride_dx_l, dx_m3.to(dx_ptr.dtype.element_ty), mask=mask_d)
+
+        dx_m3 = dx_m2
+        dx_m2 = dx_m1
+        dx_m1 = dx_0
+
+    # 3-token lookahead epilogue: propagates tail dx contributions into [t_end-3..t_end-1] without touching dw/db.
+    for e in tl.static_range(3):
+        t = t_end + e
+        t64 = tl.zeros((), dtype=tl.int64) + t
+        if t < seqlen:
+            if EVEN_D:
+                x_0 = tl.load(x_row_ptr + t64 * stride_x_l, eviction_policy="evict_first").to(tl.float32)
+                dy_0 = tl.load(dy_row_ptr + t64 * stride_dy_l, eviction_policy="evict_first").to(tl.float32)
+            else:
+                x_0 = tl.load(x_row_ptr + t64 * stride_x_l, mask=mask_d, other=0.0, eviction_policy="evict_first").to(
+                    tl.float32
+                )
+                dy_0 = tl.load(
+                    dy_row_ptr + t64 * stride_dy_l, mask=mask_d, other=0.0, eviction_policy="evict_first"
+                ).to(tl.float32)
             if HAS_SEQ_IDX:
-                s_0 = tl.load(seq_idx_ptr + row_base + t_safe)
+                s_0 = tl.load(seq_idx_ptr + row_base + t64)
                 v1 = (t >= 1) & (s_m1 == s_0)
                 v2 = v1 & (t >= 2) & (s_m2 == s_0)
                 v3 = v2 & (t >= 3) & (s_m3 == s_0)
@@ -287,15 +347,6 @@ def _causal_conv1d_bwd_kernel(
             else:
                 dz = dy_0
 
-            if NEEDS_DW:
-                dz_own = tl.where(owned, dz, 0.0)
-                dw0 += dz_own * xm3_m
-                dw1 += dz_own * xm2_m
-                dw2 += dz_own * xm1_m
-                dw3 += dz_own * x_0
-            if NEEDS_DB:
-                db += tl.where(owned, dz, 0.0)
-
             dx_m3 += tl.where(v3, w0 * dz, 0.0)
             dx_m2 += tl.where(v2, w1 * dz, 0.0)
             dx_m1 += tl.where(v1, w2 * dz, 0.0)
@@ -308,11 +359,10 @@ def _causal_conv1d_bwd_kernel(
             dx_0 = tl.zeros((BLOCK_D,), dtype=tl.float32)
 
         if t >= t_start + 3:
-            tl.store(
-                dx_ptr + (row_base + t64 - 3) * stride_dx_l + offs_d,
-                dx_m3.to(dx_ptr.dtype.element_ty),
-                mask=mask_d,
-            )
+            if EVEN_D:
+                tl.store(dx_row_ptr + (t64 - 3) * stride_dx_l, dx_m3.to(dx_ptr.dtype.element_ty))
+            else:
+                tl.store(dx_row_ptr + (t64 - 3) * stride_dx_l, dx_m3.to(dx_ptr.dtype.element_ty), mask=mask_d)
 
         dx_m3 = dx_m2
         dx_m2 = dx_m1
@@ -322,12 +372,21 @@ def _causal_conv1d_bwd_kernel(
     part_stride = (tl.zeros((), dtype=tl.int64) + n_parts) * dim
     part_row = part_id * dim + offs_d
     if NEEDS_DW:
-        tl.store(part_ptr + 0 * part_stride + part_row, dw0, mask=mask_d)
-        tl.store(part_ptr + 1 * part_stride + part_row, dw1, mask=mask_d)
-        tl.store(part_ptr + 2 * part_stride + part_row, dw2, mask=mask_d)
-        tl.store(part_ptr + 3 * part_stride + part_row, dw3, mask=mask_d)
+        if EVEN_D:
+            tl.store(part_ptr + 0 * part_stride + part_row, dw0)
+            tl.store(part_ptr + 1 * part_stride + part_row, dw1)
+            tl.store(part_ptr + 2 * part_stride + part_row, dw2)
+            tl.store(part_ptr + 3 * part_stride + part_row, dw3)
+        else:
+            tl.store(part_ptr + 0 * part_stride + part_row, dw0, mask=mask_d)
+            tl.store(part_ptr + 1 * part_stride + part_row, dw1, mask=mask_d)
+            tl.store(part_ptr + 2 * part_stride + part_row, dw2, mask=mask_d)
+            tl.store(part_ptr + 3 * part_stride + part_row, dw3, mask=mask_d)
     if NEEDS_DB:
-        tl.store(part_ptr + 4 * part_stride + part_row, db, mask=mask_d)
+        if EVEN_D:
+            tl.store(part_ptr + 4 * part_stride + part_row, db)
+        else:
+            tl.store(part_ptr + 4 * part_stride + part_row, db, mask=mask_d)
 
 
 def is_causal_conv1d_supported(
@@ -359,11 +418,9 @@ def is_causal_conv1d_supported(
         or bias.shape[0] != x.shape[2]
     ):
         return False
-    if seq_idx is not None and (
-        type(seq_idx.data) is not torch.Tensor or seq_idx.device != x.device or seq_idx.shape != x.shape[:2]
-    ):
-        return False
-    return True
+    return seq_idx is None or (
+        type(seq_idx.data) is torch.Tensor and seq_idx.device == x.device and seq_idx.shape == x.shape[:2]
+    )
 
 
 def causal_conv1d_fwd(
@@ -390,13 +447,15 @@ def causal_conv1d_fwd(
     align_or = (
         (x_s.data_ptr() | w_c.data_ptr() | b_c.data_ptr() | seq_arg.data_ptr() | out.data_ptr()) & 15
     ) | ((seqlen | dim | stride_x_l) >> 31)
-    grid = (triton.cdiv(dim, _BLOCK_D), triton.cdiv(seqlen, _BLOCK_L_FWD), batch)
-    key = (_causal_conv1d_fwd_kernel, dev_idx, x_s.dtype, w_c.dtype, b_c.dtype, has_bias, has_silu, has_seq)
+    even_d = (dim % _BLOCK_D) == 0
+    gx = triton.cdiv(dim, _BLOCK_D)
+    gy = triton.cdiv(seqlen, _BLOCK_L_FWD)
+    key = (_causal_conv1d_fwd_kernel, dev_idx, x_s.dtype, w_c.dtype, b_c.dtype, even_d, has_bias, has_silu, has_seq)
     args = (x_s, w_c, b_c, seq_arg, out, seqlen, dim, stride_x_l, dim)
-    if not try_launch_triton_cached(_causal_conv1d_fwd_kernel, grid, key, dev_idx, align_or, args):
+    if not try_direct_launch(_causal_conv1d_fwd_kernel, gx, gy, batch, key, dev_idx, align_or, args):
         launch_triton_kernel(
             _causal_conv1d_fwd_kernel,
-            grid,
+            (gx, gy, batch),
             key,
             dev_idx,
             align_or,
@@ -404,6 +463,7 @@ def causal_conv1d_fwd(
             {
                 "BLOCK_D": _BLOCK_D,
                 "BLOCK_L": _BLOCK_L_FWD,
+                "EVEN_D": even_d,
                 "HAS_BIAS": has_bias,
                 "HAS_SILU": has_silu,
                 "HAS_SEQ_IDX": has_seq,
@@ -477,7 +537,8 @@ def causal_conv1d_bwd(
         )
         & 15
     ) | ((seqlen | dim | stride_x_l | stride_dy_l | stride_dx_l) >> 31)
-    grid = (triton.cdiv(dim, _BLOCK_D), n_l_blocks, batch)
+    even_d = (dim % _BLOCK_D) == 0
+    gx = triton.cdiv(dim, _BLOCK_D)
     key = (
         _causal_conv1d_bwd_kernel,
         dev_idx,
@@ -485,6 +546,7 @@ def causal_conv1d_bwd(
         dy_s.dtype,
         w_c.dtype,
         b_c.dtype,
+        even_d,
         has_bias,
         has_silu,
         has_seq,
@@ -508,16 +570,17 @@ def causal_conv1d_bwd(
         n_l_blocks,
         n_parts,
     )
-    if not try_launch_triton_cached(_causal_conv1d_bwd_kernel, grid, key, dev_idx, align_or, args):
+    if not try_direct_launch(_causal_conv1d_bwd_kernel, gx, n_l_blocks, batch, key, dev_idx, align_or, args):
         launch_triton_kernel(
             _causal_conv1d_bwd_kernel,
-            grid,
+            (gx, n_l_blocks, batch),
             key,
             dev_idx,
             align_or,
             args,
             {
                 "BLOCK_D": _BLOCK_D,
+                "EVEN_D": even_d,
                 "HAS_BIAS": has_bias,
                 "HAS_SILU": has_silu,
                 "HAS_SEQ_IDX": has_seq,

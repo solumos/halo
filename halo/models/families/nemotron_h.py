@@ -346,10 +346,10 @@ class _CausalConv1dMamba2Core(torch.autograd.Function):
             x, dt_in, A_log, B, C, chunk_size, D, dt_bias, None, True, dt_limit, seq_idx, False, a_is_log=True
         )
         scan_out_flat = scan_out.view(batch, seqlen, gate_dim)
-        norm_out, rstd = grouped_gated_rmsnorm_fwd(
+        norm_out, scan_out_2d, gate_s, norm_w_c, rstd = grouped_gated_rmsnorm_fwd(
             scan_out_flat, gate, norm_weight, group_size, norm_eps, save_rstd=True
         )
-        ctx.save_for_backward(gate, xbc_in, scan_out_flat, rstd, conv_weight, conv_bias, norm_weight, *ssd_saved)
+        ctx.save_for_backward(gate_s, xbc_in, scan_out_2d, rstd, conv_weight, conv_bias, norm_w_c, *ssd_saved)
         ctx.gate_dim = gate_dim
         ctx.conv_dim = conv_dim
         ctx.proj_dim = proj_dim
@@ -369,21 +369,21 @@ class _CausalConv1dMamba2Core(torch.autograd.Function):
     @once_differentiable
     def backward(ctx, grad_output: torch.Tensor):
         saved = ctx.saved_tensors
-        gate, xbc_in, scan_out_flat, rstd, conv_weight, conv_bias, norm_weight = saved[:7]
+        gate_s, xbc_in, scan_out_2d, rstd, conv_weight, conv_bias, norm_w_c = saved[:7]
         ssd_saved = saved[7:]
-        batch, seqlen = scan_out_flat.shape[0], scan_out_flat.shape[1]
+        batch, seqlen = grad_output.shape[0], grad_output.shape[1]
         gate_dim, conv_dim, proj_dim = ctx.gate_dim, ctx.conv_dim, ctx.proj_dim
 
-        d_proj = torch.empty((batch, seqlen, proj_dim), device=scan_out_flat.device, dtype=ctx.proj_dtype)
+        d_proj = torch.empty((batch, seqlen, proj_dim), device=scan_out_2d.device, dtype=ctx.proj_dtype)
         dgate_view = d_proj[:, :, :gate_dim]
         dxbc_in_view = d_proj[:, :, gate_dim : gate_dim + conv_dim]
         ddt_view = d_proj[:, :, gate_dim + conv_dim :]
 
         dscan_flat, _, dnorm_w = grouped_gated_rmsnorm_bwd(
             grad_output,
-            scan_out_flat,
-            gate,
-            norm_weight,
+            scan_out_2d,
+            gate_s,
+            norm_w_c,
             rstd,
             ctx.group_size,
             needs_dw=ctx.needs_input_grad[6],
@@ -544,7 +544,7 @@ def _packed_mamba_mixer_forward(self, hidden_states, attention_mask, kwargs):
                     False,
                     a_is_log=True,
                 )
-                norm_out, _ = grouped_gated_rmsnorm_fwd(
+                norm_out, _, _, _, _ = grouped_gated_rmsnorm_fwd(
                     scan_out.view(batch_size, seq_len, gate_dim),
                     gate,
                     self.norm.weight,

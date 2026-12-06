@@ -13,6 +13,11 @@ logger = logging.getLogger(__name__)
 
 _TRUE_VALUES = {"1", "true", "yes", "on"}
 _FALSE_VALUES = {"0", "false", "no", "off"}
+_ORIG_ENVIRON = os.environ
+_ENVIRON_DATA = getattr(_ORIG_ENVIRON, "_data", None)
+_ENVIRON_KEY_IS_BYTES = (
+    isinstance(_ENVIRON_DATA, dict) and bool(_ENVIRON_DATA) and isinstance(next(iter(_ENVIRON_DATA)), bytes)
+)
 
 DEFAULT_NCCL_TIMEOUT_MINUTES = 30
 # Past this fraction of the NCCL watchdog, a rollout straggler leaves the cancelled rank too little margin to unwind.
@@ -24,6 +29,7 @@ DEFAULT_FS_PROBE_TIMEOUT_SECONDS = 60
 
 # Per name, as some flags are read on every call.
 _warned_flags: set[str] = set()
+_flag_key_bytes: dict[str, bytes] = {}
 
 
 def _is_set(raw: str | None) -> TypeGuard[str]:
@@ -45,13 +51,27 @@ def parse_flag(raw: str) -> bool | None:
 def env_flag(name: str, default: bool = False) -> bool:
     """Boolean env var, any case: ``1/true/yes/on`` → True, ``0/false/no/off`` → False, unset → ``default``. Any other
     value warns once per name and falls back to ``default``, so a typo cannot flip a default-on knob off."""
-    raw = os.environ.get(name)
-    if raw is None:
-        return default
-    if raw == "1":
-        return True
-    if raw == "0":
-        return False
+    if _ENVIRON_KEY_IS_BYTES and os.environ is _ORIG_ENVIRON:
+        key_b = _flag_key_bytes.get(name)
+        if key_b is None:
+            key_b = os.fsencode(name)
+            _flag_key_bytes[name] = key_b
+        raw_b = _ENVIRON_DATA.get(key_b)
+        if raw_b is None:
+            return default
+        if raw_b == b"1":
+            return True
+        if raw_b == b"0":
+            return False
+        raw: str | None = os.fsdecode(raw_b)
+    else:
+        raw = os.environ.get(name)
+        if raw is None:
+            return default
+        if raw == "1":
+            return True
+        if raw == "0":
+            return False
     if not _is_set(raw):
         return default
     value = parse_flag(raw)

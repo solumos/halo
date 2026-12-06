@@ -12,12 +12,14 @@ import torch
 from halo.env import env_pinned
 from halo.kernels.expert_gemm import expert_gemm
 from halo.kernels.grouped_mm import (
+    _HYBRID_SLICE_MM_MAX_ROWS,
     _SLICE_MM_MAX_EXPERTS,
     _SLICE_MM_MIN_ROWS,
     _SLICE_MM_MIN_ROWS_PER_EXPERT,
     _can_use_slice_mm,
     _slice_grouped_mm_forward,
     _SliceGroupedMMFunction,
+    _uses_hybrid_slice_mm,
 )
 from halo.kernels.lowp.spec import LowpSpec
 
@@ -166,6 +168,20 @@ class TestSliceGroupedMM(unittest.TestCase):
             ):
                 expert_gemm(a, b, offs=offs, lowp=lowp, recv_counts=(2, 2))
             self.assertNotIn("recv_counts", mock_gmm.call_args.kwargs)
+
+    def test_hybrid_slice_mm_gating(self) -> None:
+        class _FakeCudaTensor:
+            def __init__(self, shape: tuple[int, ...]):
+                self.shape = shape
+
+        offs = torch.tensor([1], dtype=torch.int32)
+        # E=16 below 131072 rows uses hybrid (grouped_mm fwd + slice bwd); >= 131072 uses full slice.
+        self.assertTrue(_uses_hybrid_slice_mm(_FakeCudaTensor((49152, 16)), (3072,) * 16, offs))
+        self.assertTrue(_uses_hybrid_slice_mm(_FakeCudaTensor((98304, 16)), (6144,) * 16, offs))
+        self.assertFalse(_uses_hybrid_slice_mm(_FakeCudaTensor((_HYBRID_SLICE_MM_MAX_ROWS, 16)), (8192,) * 16, offs))
+        # E <= 8 always uses full slice, and offs=None falls back to full slice.
+        self.assertFalse(_uses_hybrid_slice_mm(_FakeCudaTensor((49152, 16)), (6144,) * 8, offs))
+        self.assertFalse(_uses_hybrid_slice_mm(_FakeCudaTensor((49152, 16)), (3072,) * 16, None))
 
 
 if __name__ == "__main__":

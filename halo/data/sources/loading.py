@@ -5,7 +5,11 @@ import os
 import pickle
 from collections.abc import Mapping
 
+import pyarrow as pa
+import pyarrow.json as pa_json
+import pyarrow.parquet as pq
 from datasets import Dataset, DatasetDict, concatenate_datasets, load_dataset, load_from_disk
+from datasets.table import InMemoryTable, MemoryMappedTable
 
 from halo.data.pipeline.coordinated_map import datasets_cache_dir, run_load_rank_first
 from halo.data.pipeline.map_cache_key import stamp_cache_key
@@ -18,6 +22,7 @@ from halo.data.render_columns import (
     resolve_declared_render_columns,
 )
 from halo.data.sources.corpus import build_corpus, placeholder_test_split, resolve_dataset_ratios, subset_dataset_dict
+from halo.data.sources.parquet_reader import read_parquet_table_parallel
 from halo.data.sources.paths import (
     DATA_FILE_BUILDERS,
     METADATA_FILE,
@@ -34,6 +39,7 @@ from halo.data.sources.paths import (
 from halo.data.sources.replica_identity import reject_divergent_replicas
 from halo.data.sources.s3_dataset_store import load_dataset_from_s3_uri, share_control_files
 from halo.data.sources.sharded_dataset import ShardedDatasetLoader
+from halo.hardware import available_host_ram_bytes
 from halo.log import info_logger
 from halo.runtime.collectives import combine_across_ranks
 from halo.runtime.consensus import (
@@ -44,7 +50,7 @@ from halo.runtime.consensus import (
     store_join_recorded_failure,
 )
 from halo.runtime.filesystem import agree_input_probe_across_ranks, is_fs_load_rank, is_input_shared_filesystem
-from halo.runtime.ranks import get_node_rank, is_global_main_process
+from halo.runtime.ranks import get_local_world_size, get_node_rank, is_global_main_process
 
 # INFO: this module's lines are the run's only record of what data actually loaded.
 logger = info_logger(__name__)
@@ -57,8 +63,98 @@ _DEFAULT_DATA_SEED = 42
 # Separates the ``conversation`` fallback from a declared column, the only one worth failing on.
 _UNDECLARED = object()
 
+# A local Parquet file whose uncompressed bytes stay below 1 / divisor of available host RAM reads directly into
+# memory via PyArrow, skipping HF datasets' redundant full-file Arrow cache copy on disk.
+_LOCAL_PARQUET_RAM_DIVISOR = 8
+# JSONL expands in memory during parse, so keep a stricter RAM budget and use 16 MiB blocks for long lines.
+_LOCAL_JSONL_RAM_DIVISOR = 16
+_LOCAL_JSONL_BLOCK_BYTES = 16 * 1024 * 1024
 
-def load_dataset_from_source(path: str) -> Dataset | DatasetDict:
+
+def _load_local_parquet(key: str, *, columns: list[str] | None = None) -> DatasetDict | None:
+    """Read a local Parquet file directly into an in-memory ``DatasetDict`` when it fits safely in host RAM, else
+    ``None`` so the caller falls back to disk-backed ``load_dataset``."""
+    if not os.path.isfile(key):
+        return None
+    available_ram = available_host_ram_bytes()
+    if available_ram is None:
+        return None
+    parquet_file = pq.ParquetFile(key)
+    metadata = parquet_file.metadata
+    uncompressed = sum(metadata.row_group(i).total_byte_size for i in range(metadata.num_row_groups))
+    if uncompressed >= available_ram // _LOCAL_PARQUET_RAM_DIVISOR:
+        return None
+    schema_names = set(parquet_file.schema_arrow.names)
+    projected = columns if (columns and all(col in schema_names for col in columns)) else None
+    table = read_parquet_table_parallel(key, parquet_file=parquet_file, columns=projected)
+    stat = os.stat(key)
+    col_sig = ",".join(projected) if projected is not None else "*"
+    key_id = f"parquet:{os.path.realpath(key)}:{stat.st_size}:{stat.st_mtime_ns}:{col_sig}"
+    fingerprint = hashlib.md5(key_id.encode()).hexdigest()[:16]
+    return DatasetDict({"train": Dataset(InMemoryTable(table), fingerprint=fingerprint)})
+
+
+def _load_local_arrow(key: str, *, columns: list[str] | None = None) -> DatasetDict | None:
+    """Zero-copy mmap a local Arrow IPC stream file directly without copying it into ``HF_DATASETS_CACHE``."""
+    if not os.path.isfile(key):
+        return None
+    abs_key = os.path.abspath(key)
+    try:
+        mm_table = MemoryMappedTable.from_file(abs_key)
+        stat = os.stat(abs_key)
+        projected = columns if (columns and all(col in mm_table.column_names for col in columns)) else None
+        col_sig = ",".join(projected) if projected is not None else "*"
+        key_id = f"arrow:{os.path.realpath(abs_key)}:{stat.st_size}:{stat.st_mtime_ns}:{col_sig}"
+        fingerprint = hashlib.md5(key_id.encode()).hexdigest()[:16]
+        ds = Dataset(mm_table, fingerprint=fingerprint)
+        if projected is not None:
+            ds = ds.select_columns(projected)
+            ds._fingerprint = fingerprint
+    except (OSError, pa.ArrowError, ValueError, NotImplementedError):
+        return None
+    return DatasetDict({"train": ds})
+
+
+def _has_temporal_type(dt: pa.DataType) -> bool:
+    if pa.types.is_timestamp(dt) or pa.types.is_date(dt) or pa.types.is_time(dt):
+        return True
+    if pa.types.is_list(dt) or pa.types.is_large_list(dt) or pa.types.is_fixed_size_list(dt):
+        return _has_temporal_type(dt.value_type)
+    if pa.types.is_struct(dt):
+        return any(_has_temporal_type(field.type) for field in dt)
+    return False
+
+
+def _load_local_jsonl(key: str, *, columns: list[str] | None = None) -> DatasetDict | None:
+    """Read a local ``.jsonl`` file directly via multi-threaded PyArrow when it fits in RAM, skipping HF cache copy."""
+    if not key.lower().endswith(".jsonl") or not os.path.isfile(key):
+        return None
+    available_ram = available_host_ram_bytes()
+    if available_ram is None:
+        return None
+    stat = os.stat(key)
+    per_rank_budget = available_ram // (_LOCAL_JSONL_RAM_DIVISOR * max(1, get_local_world_size()))
+    if stat.st_size == 0 or stat.st_size >= per_rank_budget:
+        return None
+    try:
+        block_size = min(_LOCAL_JSONL_BLOCK_BYTES, max(65536, stat.st_size + 1))
+        read_opts = pa_json.ReadOptions(use_threads=True, block_size=block_size)
+        table = pa_json.read_json(key, read_options=read_opts)
+        if table.num_rows == 0 or any(_has_temporal_type(field.type) for field in table.schema):
+            return None
+        projected = columns if (columns and all(col in table.column_names for col in columns)) else None
+        if projected is not None:
+            table = table.select(projected)
+        col_sig = ",".join(projected) if projected is not None else "*"
+        key_id = f"jsonl:{os.path.realpath(key)}:{stat.st_size}:{stat.st_mtime_ns}:{col_sig}"
+        fingerprint = hashlib.md5(key_id.encode()).hexdigest()[:16]
+        ds = Dataset(InMemoryTable(table), fingerprint=fingerprint)
+    except (OSError, pa.ArrowError, ValueError, NotImplementedError):
+        return None
+    return DatasetDict({"train": ds})
+
+
+def load_dataset_from_source(path: str, *, columns: list[str] | None = None) -> Dataset | DatasetDict:
     """S3 URI, Hub (``id:config`` suffix) or local path, auto-detected."""
     source_type, _bucket, key = parse_dataset_source(path)
 
@@ -90,6 +186,18 @@ def load_dataset_from_source(path: str) -> Dataset | DatasetDict:
         if is_global_main_process():
             logger.info(f"Loading dataset from local {'file' if builder else 'path'}: {key}")
         try:
+            if builder == "parquet":
+                loaded_fast = _load_local_parquet(key, columns=columns)
+                if loaded_fast is not None:
+                    return loaded_fast
+            elif builder == "arrow":
+                loaded_fast = _load_local_arrow(key, columns=columns)
+                if loaded_fast is not None:
+                    return loaded_fast
+            elif builder == "json":
+                loaded_fast = _load_local_jsonl(key, columns=columns)
+                if loaded_fast is not None:
+                    return loaded_fast
             if builder is not None:
                 return load_dataset(builder, data_files=key, keep_in_memory=False)
             return load_from_disk(key, keep_in_memory=False)
