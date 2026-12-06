@@ -337,6 +337,9 @@ def _render_all_rows(
                     proc.terminate()
             for _wid, proc in processes:
                 proc.join(timeout=5)
+                if proc.is_alive():
+                    proc.kill()
+                    proc.join()
             raise
         finally:
             _fork_render_state = None

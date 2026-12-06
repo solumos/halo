@@ -930,7 +930,7 @@ def _pref_fork_render_worker_main(worker_id: int, out_path: str, result_queue: A
         with pa.OSFile(out_path, "wb") as sink, pa.ipc.new_file(sink, table.schema) as writer:
             writer.write_table(table)
         result_queue.put((worker_id, out_path, None, None))
-    except Exception as exc:
+    except BaseException as exc:
         tb = traceback.format_exc()
         try:
             result_queue.put((worker_id, None, exc, tb))
@@ -1075,6 +1075,9 @@ def _render_pref_columns(
                     proc.terminate()
             for _wid, proc in processes:
                 proc.join(timeout=5)
+                if proc.is_alive():
+                    proc.kill()
+                    proc.join()
             raise
         finally:
             _pref_fork_render_state = None
@@ -1278,94 +1281,97 @@ def _pretokenize_preference_split_to_table(
     native_encoder = build_native_bpe_encoder(
         backend, tokenizer_file=find_tokenizer_json_path(tokenizer), num_threads=num_proc
     )
+    try:
+        specials = probe_tokenizer_specials(tokenizer)
+        bos_id = tokenizer.bos_token_id
+        prepend_bos = specials.adds_leading_bos and bos_id is not None
+        bos_arr = np.array([int(bos_id)], dtype=np.int32) if prepend_bos else None
 
-    specials = probe_tokenizer_specials(tokenizer)
-    bos_id = tokenizer.bos_token_id
-    prepend_bos = specials.adds_leading_bos and bos_id is not None
-    bos_arr = np.array([int(bos_id)], dtype=np.int32) if prepend_bos else None
-
-    eos_id = tokenizer.eos_token_id
-    eos_arr = np.array([int(eos_id)], dtype=np.int32) if eos_id is not None else None
-    resolved_eos = (
-        pretokenize.eos_token_ids
-        if pretokenize.eos_token_ids is not None
-        else resolve_eos_token_ids(tokenizer, pretokenize.model_config, pretokenize.generation_config)
-    )
-    terminators = resolved_eos or (frozenset({int(eos_id)}) if eos_id is not None else frozenset())
-    non_ws_cache: dict[int, bool] = {}
-
-    prompt_cap = pretokenize.max_prompt_length if is_bounded_length(pretokenize.max_prompt_length) else None
-    comp_cap = pretokenize.max_completion_length if is_bounded_length(pretokenize.max_completion_length) else None
-    keep_start = pretokenize.truncation_mode == "keep_start"
-    drop_cap = pretokenize.drop_full_prompt_max_length
-
-    p_chunks_out: list[pa.ListArray] = []
-    c_chunks_out: list[pa.ListArray] = []
-    r_chunks_out: list[pa.ListArray] = []
-    kept_indices: list[int] = []
-
-    for start in range(0, total_rows, _PREF_TOKENIZE_SLICE_ROWS):
-        length = min(_PREF_TOKENIZE_SLICE_ROWS, total_rows - start)
-        p_slice = p_str_col.slice(start, length)
-        fc_slice = fc_str_col.slice(start, length)
-        fr_slice = fr_str_col.slice(start, length)
-
-        combined = pa.chunked_array([*p_slice.chunks, *fc_slice.chunks, *fr_slice.chunks])
-        enc_ids, enc_offs = _encode_strings_no_specials(
-            combined, tokenizer, backend, native_encoder, num_proc=num_proc
+        eos_id = tokenizer.eos_token_id
+        eos_arr = np.array([int(eos_id)], dtype=np.int32) if eos_id is not None else None
+        resolved_eos = (
+            pretokenize.eos_token_ids
+            if pretokenize.eos_token_ids is not None
+            else resolve_eos_token_ids(tokenizer, pretokenize.model_config, pretokenize.generation_config)
         )
+        terminators = resolved_eos or (frozenset({int(eos_id)}) if eos_id is not None else frozenset())
+        non_ws_cache: dict[int, bool] = {}
 
-        p_out_list: list[np.ndarray] = []
-        c_out_list: list[np.ndarray] = []
-        r_out_list: list[np.ndarray] = []
+        prompt_cap = pretokenize.max_prompt_length if is_bounded_length(pretokenize.max_prompt_length) else None
+        comp_cap = pretokenize.max_completion_length if is_bounded_length(pretokenize.max_completion_length) else None
+        keep_start = pretokenize.truncation_mode == "keep_start"
+        drop_cap = pretokenize.drop_full_prompt_max_length
 
-        for j in range(length):
-            p_arr = enc_ids[enc_offs[j] : enc_offs[j + 1]]
-            fc_arr = enc_ids[enc_offs[length + j] : enc_offs[length + j + 1]]
-            fr_arr = enc_ids[enc_offs[2 * length + j] : enc_offs[2 * length + j + 1]]
+        p_chunks_out: list[pa.ListArray] = []
+        c_chunks_out: list[pa.ListArray] = []
+        r_chunks_out: list[pa.ListArray] = []
+        kept_indices: list[int] = []
 
-            plen = len(p_arr)
-            split_idx = plen
-            if plen > 0 and (
-                len(fc_arr) < plen
-                or len(fr_arr) < plen
-                or not np.array_equal(fc_arr[:plen], p_arr)
-                or not np.array_equal(fr_arr[:plen], p_arr)
-            ):
-                split_idx = plen - 1
+        for start in range(0, total_rows, _PREF_TOKENIZE_SLICE_ROWS):
+            length = min(_PREF_TOKENIZE_SLICE_ROWS, total_rows - start)
+            p_slice = p_str_col.slice(start, length)
+            fc_slice = fc_str_col.slice(start, length)
+            fr_slice = fr_str_col.slice(start, length)
 
-            prompt_ids = p_arr[:split_idx]
-            chosen_ids = fc_arr[split_idx:]
-            rejected_ids = fr_arr[split_idx:]
+            combined = pa.chunked_array([*p_slice.chunks, *fc_slice.chunks, *fr_slice.chunks])
+            enc_ids, enc_offs = _encode_strings_no_specials(
+                combined, tokenizer, backend, native_encoder, num_proc=num_proc
+            )
 
-            if bos_arr is not None and (len(prompt_ids) == 0 or int(prompt_ids[0]) != int(bos_arr[0])):
-                prompt_ids = np.concatenate((bos_arr, prompt_ids))
-            if prompt_cap is not None and len(prompt_ids) > prompt_cap:
-                prompt_ids = prompt_ids[:prompt_cap] if keep_start else prompt_ids[-prompt_cap:]
-            if drop_cap is not None and len(prompt_ids) >= drop_cap:
-                continue
+            p_out_list: list[np.ndarray] = []
+            c_out_list: list[np.ndarray] = []
+            r_out_list: list[np.ndarray] = []
 
-            if eos_arr is not None:
-                if _lacks_terminator_cached(chosen_ids, tokenizer, terminators, non_ws_cache):
-                    chosen_ids = np.concatenate((chosen_ids, eos_arr))
-                if _lacks_terminator_cached(rejected_ids, tokenizer, terminators, non_ws_cache):
-                    rejected_ids = np.concatenate((rejected_ids, eos_arr))
-            if comp_cap is not None:
-                if len(chosen_ids) > comp_cap:
-                    chosen_ids = chosen_ids[:comp_cap]
-                if len(rejected_ids) > comp_cap:
-                    rejected_ids = rejected_ids[:comp_cap]
+            for j in range(length):
+                p_arr = enc_ids[enc_offs[j] : enc_offs[j + 1]]
+                fc_arr = enc_ids[enc_offs[length + j] : enc_offs[length + j + 1]]
+                fr_arr = enc_ids[enc_offs[2 * length + j] : enc_offs[2 * length + j + 1]]
 
-            p_out_list.append(prompt_ids)
-            c_out_list.append(chosen_ids)
-            r_out_list.append(rejected_ids)
-            if drop_cap is not None:
-                kept_indices.append(start + j)
+                plen = len(p_arr)
+                split_idx = plen
+                if plen > 0 and (
+                    len(fc_arr) < plen
+                    or len(fr_arr) < plen
+                    or not np.array_equal(fc_arr[:plen], p_arr)
+                    or not np.array_equal(fr_arr[:plen], p_arr)
+                ):
+                    split_idx = plen - 1
 
-        if p_out_list:
-            p_chunks_out.append(_pack_id_chunks(p_out_list))
-            c_chunks_out.append(_pack_id_chunks(c_out_list))
-            r_chunks_out.append(_pack_id_chunks(r_out_list))
+                prompt_ids = p_arr[:split_idx]
+                chosen_ids = fc_arr[split_idx:]
+                rejected_ids = fr_arr[split_idx:]
+
+                if bos_arr is not None and (len(prompt_ids) == 0 or int(prompt_ids[0]) != int(bos_arr[0])):
+                    prompt_ids = np.concatenate((bos_arr, prompt_ids))
+                if prompt_cap is not None and len(prompt_ids) > prompt_cap:
+                    prompt_ids = prompt_ids[:prompt_cap] if keep_start else prompt_ids[-prompt_cap:]
+                if drop_cap is not None and len(prompt_ids) >= drop_cap:
+                    continue
+
+                if eos_arr is not None:
+                    if _lacks_terminator_cached(chosen_ids, tokenizer, terminators, non_ws_cache):
+                        chosen_ids = np.concatenate((chosen_ids, eos_arr))
+                    if _lacks_terminator_cached(rejected_ids, tokenizer, terminators, non_ws_cache):
+                        rejected_ids = np.concatenate((rejected_ids, eos_arr))
+                if comp_cap is not None:
+                    if len(chosen_ids) > comp_cap:
+                        chosen_ids = chosen_ids[:comp_cap]
+                    if len(rejected_ids) > comp_cap:
+                        rejected_ids = rejected_ids[:comp_cap]
+
+                p_out_list.append(prompt_ids)
+                c_out_list.append(chosen_ids)
+                r_out_list.append(rejected_ids)
+                if drop_cap is not None:
+                    kept_indices.append(start + j)
+
+            if p_out_list:
+                p_chunks_out.append(_pack_id_chunks(p_out_list))
+                c_chunks_out.append(_pack_id_chunks(c_out_list))
+                r_chunks_out.append(_pack_id_chunks(r_out_list))
+    finally:
+        if native_encoder is not None:
+            native_encoder.close()
 
     kept_count = len(kept_indices) if drop_cap is not None else total_rows
     if pretokenize.mode == "dpo" and kept_count == 0:
@@ -1551,10 +1557,27 @@ def _pretokenize_preference_split_coordinated(
         num_proc=num_proc,
         cache_file_name=cache_file_name,
     )
-    if (
-        resolved_cfg.drop_full_prompt_max_length is not None
-        and _PREF_MODE_COLUMNS[resolved_cfg.mode][0] in result.column_names
-    ):
+    has_tokenized = _PREF_MODE_COLUMNS[resolved_cfg.mode][0] in result.column_names
+    if resolved_cfg.mode == "dpo":
+        all_tokenized = rank_consensus(has_tokenized).all_ok
+        all_fallback = rank_consensus(not has_tokenized).all_ok
+        if not all_tokenized and not all_fallback:
+            # A pre-sharded rank with 0 kept rows under keep_start fell back to rendered strings;
+            # match that form across every rank so DistributedDPOTrainer._prepare_dataset agrees.
+            result = coordinated_map(
+                split_ds,
+                partial(
+                    render_preference_batch,
+                    tokenizer=tokenizer,
+                    tools_field=tools_field,
+                    reasoning_effort_field=reasoning_effort_field,
+                ),
+                desc=f"Applying chat template to {split_name} dataset",
+                num_proc=num_proc,
+                batched=True,
+            )
+            has_tokenized = False
+    if resolved_cfg.drop_full_prompt_max_length is not None and has_tokenized:
         drop_max = resolved_cfg.drop_full_prompt_max_length
         report_rejected_rows(
             before,
@@ -1783,6 +1806,9 @@ def _render_text_reward_columns(
                     proc.terminate()
             for _wid, proc in processes:
                 proc.join(timeout=5)
+                if proc.is_alive():
+                    proc.kill()
+                    proc.join()
             raise
         finally:
             _reward_fork_render_state = None

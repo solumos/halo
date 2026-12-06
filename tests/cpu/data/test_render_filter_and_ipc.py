@@ -409,5 +409,16 @@ def test_direct_local_arrow_and_jsonl_loading_and_parallel_s3_shards(tmp_path, m
         loader.load_split("train")
 
 
+def test_filter_empty_conversations_falls_back_on_json_feature():
+    """Arrow-string ``Json()`` columns encode ``[]`` and ``None`` as non-empty JSON text; fast path must fall back."""
+    ds = Dataset.from_dict(
+        {"messages": [[{"role": "user", "content": "hi"}], [], None, [{"role": "user", "content": "ok"}]]},
+        features=Features({"messages": Json()}),
+    )
+    filtered = filter_empty_conversations(ds, "messages", "train")
+    assert len(filtered) == 2
+    assert [row["messages"][0]["content"] for row in filtered] == ["hi", "ok"]
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
