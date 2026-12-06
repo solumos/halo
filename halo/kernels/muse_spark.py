@@ -1274,9 +1274,9 @@ def _qk_rms_norm_rope_bthd_fwd_kernel(
                 cos_base = ((b % cos_batch) * seq_len + t) * head_dim
             else:
                 cos_base = tok * head_dim
-            c1, c2, s1, s2 = _load_rope_1d(cos_ptr, sin_ptr, cos_base, cols, half_dim, EVEN_HALF)
-            out1 = (y1_f * c1 - y2_f * s1).to(out_dtype)
-            out2 = (y2_f * c2 + y1_f * s2).to(out_dtype)
+            qc1, qc2, qs1, qs2 = _load_rope_1d(cos_ptr, sin_ptr, cos_base, cols, half_dim, EVEN_HALF)
+            out1 = (y1_f * qc1 - y2_f * qs1).to(out_dtype)
+            out2 = (y2_f * qc2 + y1_f * qs2).to(out_dtype)
         else:
             out1 = y1
             out2 = y2
@@ -1288,57 +1288,57 @@ def _qk_rms_norm_rope_bthd_fwd_kernel(
             mask = in_h[:, None] if EVEN_HALF else (in_h[:, None] & (cols[None, :] < half_dim))
             tl.store(q_out_ptr + base + cols[None, :], out1, mask=mask, eviction_policy="evict_first")
             tl.store(q_out_ptr + base + half_dim + cols[None, :], out2, mask=mask, eviction_policy="evict_first")
+        return
+    k_pid = pid - q_total_ctas
+    if K_TOKS_PER_CTA > 1:
+        k_row_offs = k_pid * H_TILE + tl.arange(0, H_TILE)
+        k_in_h = k_row_offs < n_k_rows
+        k_base = k_row_offs[:, None] * head_dim
+        k_rstd_offs = n_q_rows + k_row_offs
     else:
-        k_pid = pid - q_total_ctas
+        k_tok_s = k_pid // k_ctas
+        k_h_blk = k_pid % k_ctas
+        k_h_offs = k_h_blk * H_TILE + tl.arange(0, H_TILE)
+        k_in_h = k_h_offs < n_k_heads
+        k_base = (k_tok_s * n_k_heads + k_h_offs[:, None]) * head_dim
+        k_rstd_offs = n_q_rows + k_tok_s * n_k_heads + k_h_offs
+    k_mask = k_in_h[:, None] if EVEN_HALF else (k_in_h[:, None] & (cols[None, :] < half_dim))
+    kx1 = tl.load(k_ptr + k_base + cols[None, :], mask=k_mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+    kx2 = tl.load(k_ptr + k_base + half_dim + cols[None, :], mask=k_mask, other=0.0, eviction_policy="evict_first").to(
+        tl.float32
+    )
+    k_rstd = tl.rsqrt(tl.sum(kx1 * kx1 + kx2 * kx2, axis=1) * inv_head_dim + eps)
+    if WRITE_RSTD:
+        tl.store(rstd_ptr + k_rstd_offs, k_rstd, mask=k_in_h, eviction_policy="evict_first")
+    ky1 = (kx1 * k_rstd[:, None]).to(out_dtype)
+    ky2 = (kx2 * k_rstd[:, None]).to(out_dtype)
+    if APPLY_ROPE:
+        ky1_f = ky1.to(tl.float32)
+        ky2_f = ky2.to(tl.float32)
         if K_TOKS_PER_CTA > 1:
-            k_row_offs = k_pid * H_TILE + tl.arange(0, H_TILE)
-            in_h = k_row_offs < n_k_rows
-            base = k_row_offs[:, None] * head_dim
-            rstd_offs = n_q_rows + k_row_offs
-        else:
-            tok = k_pid // k_ctas
-            h_blk = k_pid % k_ctas
-            h_offs = h_blk * H_TILE + tl.arange(0, H_TILE)
-            in_h = h_offs < n_k_heads
-            base = (tok * n_k_heads + h_offs[:, None]) * head_dim
-            rstd_offs = n_q_rows + tok * n_k_heads + h_offs
-        mask = in_h[:, None] if EVEN_HALF else (in_h[:, None] & (cols[None, :] < half_dim))
-        x1 = tl.load(k_ptr + base + cols[None, :], mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
-        x2 = tl.load(k_ptr + base + half_dim + cols[None, :], mask=mask, other=0.0, eviction_policy="evict_first").to(
-            tl.float32
-        )
-        rstd = tl.rsqrt(tl.sum(x1 * x1 + x2 * x2, axis=1) * inv_head_dim + eps)
-        if WRITE_RSTD:
-            tl.store(rstd_ptr + rstd_offs, rstd, mask=in_h, eviction_policy="evict_first")
-        y1 = (x1 * rstd[:, None]).to(out_dtype)
-        y2 = (x2 * rstd[:, None]).to(out_dtype)
-        if APPLY_ROPE:
-            y1_f = y1.to(tl.float32)
-            y2_f = y2.to(tl.float32)
-            if K_TOKS_PER_CTA > 1:
-                k_tok = k_row_offs // n_k_heads
-                if COS_BROADCAST:
-                    b = k_tok // seq_len
-                    t = k_tok % seq_len
-                    cos_base = ((b % cos_batch) * seq_len + t) * head_dim
-                else:
-                    cos_base = k_tok * head_dim
-                c1, c2, s1, s2 = _load_rope_2d(cos_ptr, sin_ptr, cos_base, cols, half_dim, mask)
+            k_tok = k_row_offs // n_k_heads
+            if COS_BROADCAST:
+                kb = k_tok // seq_len
+                kt = k_tok % seq_len
+                k_cos_base = ((kb % cos_batch) * seq_len + kt) * head_dim
             else:
-                if COS_BROADCAST:
-                    b = tok // seq_len
-                    t = tok % seq_len
-                    cos_base = ((b % cos_batch) * seq_len + t) * head_dim
-                else:
-                    cos_base = tok * head_dim
-                c1, c2, s1, s2 = _load_rope_1d(cos_ptr, sin_ptr, cos_base, cols, half_dim, EVEN_HALF)
-            out1 = (y1_f * c1 - y2_f * s1).to(out_dtype)
-            out2 = (y2_f * c2 + y1_f * s2).to(out_dtype)
+                k_cos_base = k_tok * head_dim
+            kc1, kc2, ks1, ks2 = _load_rope_2d(cos_ptr, sin_ptr, k_cos_base, cols, half_dim, k_mask)
         else:
-            out1 = y1
-            out2 = y2
-        tl.store(k_out_ptr + base + cols[None, :], out1, mask=mask, eviction_policy="evict_first")
-        tl.store(k_out_ptr + base + half_dim + cols[None, :], out2, mask=mask, eviction_policy="evict_first")
+            if COS_BROADCAST:
+                kb = k_tok_s // seq_len
+                kt = k_tok_s % seq_len
+                k_cos_base = ((kb % cos_batch) * seq_len + kt) * head_dim
+            else:
+                k_cos_base = k_tok_s * head_dim
+            kc1, kc2, ks1, ks2 = _load_rope_1d(cos_ptr, sin_ptr, k_cos_base, cols, half_dim, EVEN_HALF)
+        k_out1 = (ky1_f * kc1 - ky2_f * ks1).to(out_dtype)
+        k_out2 = (ky2_f * kc2 + ky1_f * ks2).to(out_dtype)
+    else:
+        k_out1 = ky1
+        k_out2 = ky2
+    tl.store(k_out_ptr + k_base + cols[None, :], k_out1, mask=k_mask, eviction_policy="evict_first")
+    tl.store(k_out_ptr + k_base + half_dim + cols[None, :], k_out2, mask=k_mask, eviction_policy="evict_first")
 
 
 @triton.jit(do_not_specialize=["n_ctas", "q_total_ctas", "n_q_rows", "n_k_rows", "seq_len", "cos_batch"])
@@ -1424,9 +1424,9 @@ def _qk_rms_norm_rope_bthd_bwd_kernel(
                     cos_base = ((b % cos_batch) * seq_len + t) * head_dim
                 else:
                     cos_base = tok * head_dim
-                c1, c2, s1, s2 = _load_rope_1d(cos_ptr, sin_ptr, cos_base, cols, half_dim, EVEN_HALF)
-                dx1 = ((du1 * c1 + du2 * s2) * rstd[:, None]).to(dx_dtype)
-                dx2 = ((du2 * c2 - du1 * s1) * rstd[:, None]).to(dx_dtype)
+                qc1, qc2, qs1, qs2 = _load_rope_1d(cos_ptr, sin_ptr, cos_base, cols, half_dim, EVEN_HALF)
+                dx1 = ((du1 * qc1 + du2 * qs2) * rstd[:, None]).to(dx_dtype)
+                dx2 = ((du2 * qc2 - du1 * qs1) * rstd[:, None]).to(dx_dtype)
             else:
                 dx1 = (du1 * rstd[:, None]).to(dx_dtype)
                 dx2 = (du2 * rstd[:, None]).to(dx_dtype)
@@ -1438,9 +1438,9 @@ def _qk_rms_norm_rope_bthd_bwd_kernel(
                     cos_base = ((b % cos_batch) * seq_len + t) * head_dim
                 else:
                     cos_base = tok * head_dim
-                c1, c2, s1, s2 = _load_rope_1d(cos_ptr, sin_ptr, cos_base, cols, half_dim, EVEN_HALF)
-                dy1 = (g1 * c1 + g2 * s2) * q_scale
-                dy2 = (g2 * c2 - g1 * s1) * q_scale
+                qc1, qc2, qs1, qs2 = _load_rope_1d(cos_ptr, sin_ptr, cos_base, cols, half_dim, EVEN_HALF)
+                dy1 = (g1 * qc1 + g2 * qs2) * q_scale
+                dy2 = (g2 * qc2 - g1 * qs1) * q_scale
             else:
                 dy1 = g1 * q_scale
                 dy2 = g2 * q_scale
@@ -1455,90 +1455,90 @@ def _qk_rms_norm_rope_bthd_bwd_kernel(
             mask = in_h[:, None] if EVEN_HALF else (in_h[:, None] & (cols[None, :] < half_dim))
             tl.store(dq_ptr + base + cols[None, :], dx1, mask=mask, eviction_policy="evict_first")
             tl.store(dq_ptr + base + half_dim + cols[None, :], dx2, mask=mask, eviction_policy="evict_first")
+        return
+    if not WRITE_K:
+        return
+    k_pid = pid - q_total_ctas
+    if K_TOKS_PER_CTA > 1:
+        k_row_offs = k_pid * H_TILE + tl.arange(0, H_TILE)
+        k_in_h = k_row_offs < n_k_rows
+        k_base = k_row_offs[:, None] * head_dim
+        k_rstd_offs = n_q_rows + k_row_offs
     else:
-        if not WRITE_K:
-            return
-        k_pid = pid - q_total_ctas
-        if K_TOKS_PER_CTA > 1:
-            k_row_offs = k_pid * H_TILE + tl.arange(0, H_TILE)
-            in_h = k_row_offs < n_k_rows
-            base = k_row_offs[:, None] * head_dim
-            rstd_offs = n_q_rows + k_row_offs
-        else:
-            tok = k_pid // k_ctas
-            h_blk = k_pid % k_ctas
-            h_offs = h_blk * H_TILE + tl.arange(0, H_TILE)
-            in_h = h_offs < n_k_heads
-            base = (tok * n_k_heads + h_offs[:, None]) * head_dim
-            rstd_offs = n_q_rows + tok * n_k_heads + h_offs
-        mask = in_h[:, None] if EVEN_HALF else (in_h[:, None] & (cols[None, :] < half_dim))
-        g1 = tl.load(grad_k_ptr + base + cols[None, :], mask=mask, other=0.0, eviction_policy="evict_first").to(
-            tl.float32
-        )
-        g2 = tl.load(
-            grad_k_ptr + base + half_dim + cols[None, :], mask=mask, other=0.0, eviction_policy="evict_first"
-        ).to(tl.float32)
-        x1 = tl.load(k_ptr + base + cols[None, :], mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
-        x2 = tl.load(k_ptr + base + half_dim + cols[None, :], mask=mask, other=0.0, eviction_policy="evict_first").to(
-            tl.float32
-        )
-        rstd = tl.load(rstd_ptr + rstd_offs, mask=in_h, other=0.0, eviction_policy="evict_first")
-        if USE_OUT:
-            mean_gu = tl.sum(g1 * x1 + g2 * x2, axis=1) * inv_head_dim
-            du1 = g1 - x1 * mean_gu[:, None]
-            du2 = g2 - x2 * mean_gu[:, None]
-            if APPLY_ROPE:
-                if K_TOKS_PER_CTA > 1:
-                    k_tok = k_row_offs // n_k_heads
-                    if COS_BROADCAST:
-                        b = k_tok // seq_len
-                        t = k_tok % seq_len
-                        cos_base = ((b % cos_batch) * seq_len + t) * head_dim
-                    else:
-                        cos_base = k_tok * head_dim
-                    c1, c2, s1, s2 = _load_rope_2d(cos_ptr, sin_ptr, cos_base, cols, half_dim, mask)
+        k_tok_s = k_pid // k_ctas
+        k_h_blk = k_pid % k_ctas
+        k_h_offs = k_h_blk * H_TILE + tl.arange(0, H_TILE)
+        k_in_h = k_h_offs < n_k_heads
+        k_base = (k_tok_s * n_k_heads + k_h_offs[:, None]) * head_dim
+        k_rstd_offs = n_q_rows + k_tok_s * n_k_heads + k_h_offs
+    k_mask = k_in_h[:, None] if EVEN_HALF else (k_in_h[:, None] & (cols[None, :] < half_dim))
+    kg1 = tl.load(grad_k_ptr + k_base + cols[None, :], mask=k_mask, other=0.0, eviction_policy="evict_first").to(
+        tl.float32
+    )
+    kg2 = tl.load(
+        grad_k_ptr + k_base + half_dim + cols[None, :], mask=k_mask, other=0.0, eviction_policy="evict_first"
+    ).to(tl.float32)
+    kx1 = tl.load(k_ptr + k_base + cols[None, :], mask=k_mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+    kx2 = tl.load(k_ptr + k_base + half_dim + cols[None, :], mask=k_mask, other=0.0, eviction_policy="evict_first").to(
+        tl.float32
+    )
+    k_rstd = tl.load(rstd_ptr + k_rstd_offs, mask=k_in_h, other=0.0, eviction_policy="evict_first")
+    if USE_OUT:
+        k_mean_gu = tl.sum(kg1 * kx1 + kg2 * kx2, axis=1) * inv_head_dim
+        k_du1 = kg1 - kx1 * k_mean_gu[:, None]
+        k_du2 = kg2 - kx2 * k_mean_gu[:, None]
+        if APPLY_ROPE:
+            if K_TOKS_PER_CTA > 1:
+                k_tok = k_row_offs // n_k_heads
+                if COS_BROADCAST:
+                    kb = k_tok // seq_len
+                    kt = k_tok % seq_len
+                    k_cos_base = ((kb % cos_batch) * seq_len + kt) * head_dim
                 else:
-                    if COS_BROADCAST:
-                        b = tok // seq_len
-                        t = tok % seq_len
-                        cos_base = ((b % cos_batch) * seq_len + t) * head_dim
-                    else:
-                        cos_base = tok * head_dim
-                    c1, c2, s1, s2 = _load_rope_1d(cos_ptr, sin_ptr, cos_base, cols, half_dim, EVEN_HALF)
-                dx1 = ((du1 * c1 + du2 * s2) * rstd[:, None]).to(dx_dtype)
-                dx2 = ((du2 * c2 - du1 * s1) * rstd[:, None]).to(dx_dtype)
+                    k_cos_base = k_tok * head_dim
+                kc1, kc2, ks1, ks2 = _load_rope_2d(cos_ptr, sin_ptr, k_cos_base, cols, half_dim, k_mask)
             else:
-                dx1 = (du1 * rstd[:, None]).to(dx_dtype)
-                dx2 = (du2 * rstd[:, None]).to(dx_dtype)
-        else:
-            if APPLY_ROPE:
-                if K_TOKS_PER_CTA > 1:
-                    k_tok = k_row_offs // n_k_heads
-                    if COS_BROADCAST:
-                        b = k_tok // seq_len
-                        t = k_tok % seq_len
-                        cos_base = ((b % cos_batch) * seq_len + t) * head_dim
-                    else:
-                        cos_base = k_tok * head_dim
-                    c1, c2, s1, s2 = _load_rope_2d(cos_ptr, sin_ptr, cos_base, cols, half_dim, mask)
+                if COS_BROADCAST:
+                    kb = k_tok_s // seq_len
+                    kt = k_tok_s % seq_len
+                    k_cos_base = ((kb % cos_batch) * seq_len + kt) * head_dim
                 else:
-                    if COS_BROADCAST:
-                        b = tok // seq_len
-                        t = tok % seq_len
-                        cos_base = ((b % cos_batch) * seq_len + t) * head_dim
-                    else:
-                        cos_base = tok * head_dim
-                    c1, c2, s1, s2 = _load_rope_1d(cos_ptr, sin_ptr, cos_base, cols, half_dim, EVEN_HALF)
-                dy1 = g1 * c1 + g2 * s2
-                dy2 = g2 * c2 - g1 * s1
+                    k_cos_base = k_tok_s * head_dim
+                kc1, kc2, ks1, ks2 = _load_rope_1d(cos_ptr, sin_ptr, k_cos_base, cols, half_dim, EVEN_HALF)
+            k_dx1 = ((k_du1 * kc1 + k_du2 * ks2) * k_rstd[:, None]).to(dx_dtype)
+            k_dx2 = ((k_du2 * kc2 - k_du1 * ks1) * k_rstd[:, None]).to(dx_dtype)
+        else:
+            k_dx1 = (k_du1 * k_rstd[:, None]).to(dx_dtype)
+            k_dx2 = (k_du2 * k_rstd[:, None]).to(dx_dtype)
+    else:
+        if APPLY_ROPE:
+            if K_TOKS_PER_CTA > 1:
+                k_tok = k_row_offs // n_k_heads
+                if COS_BROADCAST:
+                    kb = k_tok // seq_len
+                    kt = k_tok % seq_len
+                    k_cos_base = ((kb % cos_batch) * seq_len + kt) * head_dim
+                else:
+                    k_cos_base = k_tok * head_dim
+                kc1, kc2, ks1, ks2 = _load_rope_2d(cos_ptr, sin_ptr, k_cos_base, cols, half_dim, k_mask)
             else:
-                dy1 = g1
-                dy2 = g2
-            coeff = rstd * rstd * rstd * (tl.sum(dy1 * x1 + dy2 * x2, axis=1) * inv_head_dim)
-            dx1 = (dy1 * rstd[:, None] - x1 * coeff[:, None]).to(dx_dtype)
-            dx2 = (dy2 * rstd[:, None] - x2 * coeff[:, None]).to(dx_dtype)
-        tl.store(dk_ptr + base + cols[None, :], dx1, mask=mask, eviction_policy="evict_first")
-        tl.store(dk_ptr + base + half_dim + cols[None, :], dx2, mask=mask, eviction_policy="evict_first")
+                if COS_BROADCAST:
+                    kb = k_tok_s // seq_len
+                    kt = k_tok_s % seq_len
+                    k_cos_base = ((kb % cos_batch) * seq_len + kt) * head_dim
+                else:
+                    k_cos_base = k_tok_s * head_dim
+                kc1, kc2, ks1, ks2 = _load_rope_1d(cos_ptr, sin_ptr, k_cos_base, cols, half_dim, EVEN_HALF)
+            k_dy1 = kg1 * kc1 + kg2 * ks2
+            k_dy2 = kg2 * kc2 - kg1 * ks1
+        else:
+            k_dy1 = kg1
+            k_dy2 = kg2
+        k_coeff = k_rstd * k_rstd * k_rstd * (tl.sum(k_dy1 * kx1 + k_dy2 * kx2, axis=1) * inv_head_dim)
+        k_dx1 = (k_dy1 * k_rstd[:, None] - kx1 * k_coeff[:, None]).to(dx_dtype)
+        k_dx2 = (k_dy2 * k_rstd[:, None] - kx2 * k_coeff[:, None]).to(dx_dtype)
+    tl.store(dk_ptr + k_base + cols[None, :], k_dx1, mask=k_mask, eviction_policy="evict_first")
+    tl.store(dk_ptr + k_base + half_dim + cols[None, :], k_dx2, mask=k_mask, eviction_policy="evict_first")
 
 
 @triton.jit(do_not_specialize=["n_src"])

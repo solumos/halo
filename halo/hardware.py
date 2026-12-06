@@ -1,6 +1,7 @@
 """Host and accelerator facts. Kernel predicates read compute capability; the FLOPS table is keyed by SKU name, because
 peaks differ within one architecture."""
 
+import functools
 import logging
 import math
 import os
@@ -50,6 +51,12 @@ def device_total_bytes(device: str) -> int | None:
     if not device.startswith("cuda") or not torch.cuda.is_available():
         return None
     return torch.cuda.get_device_properties(torch.device(device)).total_memory
+
+
+@functools.cache
+def device_sm_count(device_index: int) -> int:
+    """SM count for CUDA device ``device_index``, cached for persistent kernel grid sizing."""
+    return max(1, int(torch.cuda.get_device_properties(device_index).multi_processor_count))
 
 
 def is_blackwell_gpu() -> bool:

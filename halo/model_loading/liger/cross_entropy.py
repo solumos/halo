@@ -35,6 +35,7 @@ from liger_kernel.transformers.model.output_classes import LigerMoeCausalLMOutpu
 from transformers.loss import loss_utils
 from triton.language.extra.libdevice import tanh as _libdevice_tanh
 
+from halo.hardware import device_sm_count
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX, chunked_token_sum, cross_entropy_sum, logit_chunk_rows
 from halo.kernels.triton_launch import launch_triton_kernel, try_direct_launch
 from halo.models.attention.backend_setup import ensure_flash_mask_memo, resolve_flash_mask_check
@@ -65,6 +66,10 @@ _SCALE_BLOCK_SIZE = 4096
 _SCALE_COLS_PER_CTA = 16384
 # 8192 cols / 256 threads (num_warps=8) = 32 elems/thread, avoiding register spills under softcap on SM90/SM100/SM103.
 _SOFTCAP_CE_BLOCK_SIZE = 8192
+# Persistent 32-warp softcap CE at V>=65536 keeps <=SM_COUNT rows in L2 so Pass 2's reverse sweep hits hot Pass-1 lines.
+_PERSIST_SOFTCAP_MIN_VOCAB = 65536
+_PERSIST_SOFTCAP_BLOCK_SIZE = 4096
+_PERSIST_SOFTCAP_WARPS = 32
 _VOCAB_ALIGN = 64
 _LOG2E = tl.constexpr(1.4426950408889634)
 _LN2 = tl.constexpr(0.6931471805599453)
@@ -494,6 +499,8 @@ class _SyncFreeLigerCrossEntropy(torch.autograd.Function):
         "n_cols",
         "valid_cols",
         "valid_rows",
+        "n_rows",
+        "n_ctas",
         "ignore_index",
         "softcap",
         "logit_scale",
@@ -514,6 +521,8 @@ def _softcap_scale_ce_kernel(
     n_cols,
     valid_cols,
     valid_rows,
+    n_rows,
+    n_ctas,
     ignore_index,
     softcap,
     logit_scale,
@@ -523,146 +532,162 @@ def _softcap_scale_ce_kernel(
     NO_IGNORE: tl.constexpr,
     HAS_PAD_ROWS: tl.constexpr,
     USE_FAST_TANH: tl.constexpr,
+    PERSIST_GRID: tl.constexpr,
     RETURN_TOKEN_ACCURACY: tl.constexpr,
     RETURN_PREDICTED_TOKENS: tl.constexpr,
     HAS_GRADIENTS: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
     """Spill-free online-softmax CE with fused ``logit_scale``, ``softcap`` (``c * tanh(x * s / c)``), optional
-    padded-row zeroing (for 16-row Tensor Core GEMM alignment), and optional padded-tail masking."""
-    row = tl.program_id(0).to(tl.int64)
-    row_ptr = X_ptr + row * X_stride
+    persistent L2-warm reverse sweep at large vocab, padded-row zeroing, and padded-tail masking."""
     x_dtype = X_ptr.dtype.element_ty
-    if HAS_PAD_ROWS:  # noqa: SIM102
-        if row >= valid_rows:
+    softcap_log2 = softcap * _LOG2E
+    logit_scale_log2 = logit_scale * _LOG2E
+    full_end = (valid_cols // BLOCK_SIZE) * BLOCK_SIZE
+    row = tl.program_id(0).to(tl.int64)
+    while row < n_rows:
+        row_ptr = X_ptr + row * X_stride
+        is_pad = HAS_PAD_ROWS and (row >= valid_rows)
+        if is_pad:
             if HAS_GRADIENTS:
                 zeros = tl.zeros((BLOCK_SIZE,), dtype=x_dtype)
                 for start in range(0, n_cols, BLOCK_SIZE):
                     cols = start + tl.arange(0, BLOCK_SIZE)
                     tl.store(row_ptr + cols, zeros, mask=cols < n_cols, eviction_policy="evict_first")
-            return
-    y_raw = tl.load(Y_ptr + row * Y_stride).to(tl.int64)
-    if not NO_IGNORE and y_raw == ignore_index:
-        tl.store(loss_ptr + row * loss_stride, 0.0)
-        if RETURN_TOKEN_ACCURACY:
-            tl.store(token_accuracy_ptr + row * token_accuracy_stride, 0.0)
-        if RETURN_PREDICTED_TOKENS:
-            tl.store(predicted_tokens_ptr + row * predicted_tokens_stride, -1)
-        if HAS_GRADIENTS:
-            zeros = tl.zeros((BLOCK_SIZE,), dtype=x_dtype)
-            for start in range(0, n_cols, BLOCK_SIZE):
-                cols = start + tl.arange(0, BLOCK_SIZE)
-                tl.store(row_ptr + cols, zeros, mask=cols < n_cols, eviction_policy="evict_first")
-        return
-    y = y_raw.to(tl.int32)
-
-    softcap_log2 = softcap * _LOG2E
-    logit_scale_log2 = logit_scale * _LOG2E
-    x_y = tl.load(row_ptr + y).to(tl.float32)
-    if HAS_SOFTCAP:
-        x_y_eff_log2 = softcap_log2 * _fast_tanh(x_y * inv_softcap, USE_FAST_TANH)
-    elif HAS_LOGIT_SCALE:
-        x_y_eff_log2 = x_y * logit_scale_log2
-    else:
-        x_y_eff_log2 = x_y * _LOG2E
-
-    m = -float("inf")
-    d = 0.0
-    arg_best = tl.zeros((), dtype=tl.int64)
-    y_beaten = x_y_eff_log2 != x_y_eff_log2
-    full_end = (valid_cols // BLOCK_SIZE) * BLOCK_SIZE
-    for start in range(0, full_end, BLOCK_SIZE):
-        cols = start + tl.arange(0, BLOCK_SIZE)
-        x = tl.load(row_ptr + cols).to(tl.float32)
-        if HAS_SOFTCAP:
-            x_eff = softcap_log2 * _fast_tanh(x * inv_softcap, USE_FAST_TANH)
-        elif HAS_LOGIT_SCALE:
-            x_eff = x * logit_scale_log2
         else:
-            x_eff = x * _LOG2E
-        blk_max = tl.max(x_eff, axis=0)
-        if RETURN_PREDICTED_TOKENS:
-            if blk_max > m:
-                arg_best = start + tl.argmax(x_eff, axis=0).to(tl.int64)
-        elif RETURN_TOKEN_ACCURACY:
-            if blk_max > x_y_eff_log2:
-                y_beaten = tl.full((), True, dtype=tl.int1)
-            elif blk_max == x_y_eff_log2:
-                if start + BLOCK_SIZE <= y:
-                    y_beaten = tl.full((), True, dtype=tl.int1)
-                elif start < y:
-                    left_max = tl.max(tl.where(cols < y, x_eff, -float("inf")), axis=0)
-                    y_beaten = y_beaten | (left_max >= x_y_eff_log2)
-        m_new = tl.maximum(m, blk_max)
-        d = d * tl.math.exp2(m - m_new) + tl.sum(tl.math.exp2(x_eff - m_new), axis=0)
-        m = m_new
-    if full_end < valid_cols:
-        cols = full_end + tl.arange(0, BLOCK_SIZE)
-        mask = cols < valid_cols
-        x = tl.load(row_ptr + cols, mask=mask, other=0.0).to(tl.float32)
-        if HAS_SOFTCAP:
-            x_eff = softcap_log2 * _fast_tanh(x * inv_softcap, USE_FAST_TANH)
-        elif HAS_LOGIT_SCALE:
-            x_eff = x * logit_scale_log2
-        else:
-            x_eff = x * _LOG2E
-        x_masked = tl.where(mask, x_eff, -float("inf"))
-        blk_max = tl.max(x_masked, axis=0)
-        if RETURN_PREDICTED_TOKENS:
-            if blk_max > m:
-                arg_best = full_end + tl.argmax(x_masked, axis=0).to(tl.int64)
-        elif RETURN_TOKEN_ACCURACY:
-            if blk_max > x_y_eff_log2:
-                y_beaten = tl.full((), True, dtype=tl.int1)
-            elif blk_max == x_y_eff_log2:
-                if full_end + BLOCK_SIZE <= y:
-                    y_beaten = tl.full((), True, dtype=tl.int1)
-                elif full_end < y:
-                    left_max = tl.max(tl.where(cols < y, x_masked, -float("inf")), axis=0)
-                    y_beaten = y_beaten | (left_max >= x_y_eff_log2)
-        m_new = tl.maximum(m, blk_max)
-        d = d * tl.math.exp2(m - m_new) + tl.sum(tl.math.exp2(x_masked - m_new), axis=0)
-        m = m_new
-
-    lse_log2 = m + tl.math.log2(d)
-    tl.store(loss_ptr + row * loss_stride, (lse_log2 - x_y_eff_log2) * _LN2)
-    if RETURN_TOKEN_ACCURACY:
-        acc_val = tl.where(arg_best == y, 1.0, 0.0) if RETURN_PREDICTED_TOKENS else tl.where(y_beaten, 0.0, 1.0)
-        tl.store(token_accuracy_ptr + row * token_accuracy_stride, acc_val)
-    if RETURN_PREDICTED_TOKENS:
-        tl.store(predicted_tokens_ptr + row * predicted_tokens_stride, arg_best)
-
-    if HAS_GRADIENTS:
-        for start in range(0, full_end, BLOCK_SIZE):
-            cols = start + tl.arange(0, BLOCK_SIZE)
-            x = tl.load(row_ptr + cols, eviction_policy="evict_first").to(tl.float32)
-            has_y = (start <= y) & (y < start + BLOCK_SIZE)
-            if HAS_SOFTCAP:
-                t = _fast_tanh(x * inv_softcap, USE_FAST_TANH)
-                p = tl.math.exp2(softcap_log2 * t - lse_log2)
-                if has_y:
-                    p = tl.where(cols == y, p - 1.0, p)
-                dx = p * (1.0 - t * t)
+            y_raw = tl.load(Y_ptr + row * Y_stride).to(tl.int64)
+            is_ignored = (not NO_IGNORE) and (y_raw == ignore_index)
+            if is_ignored:
+                tl.store(loss_ptr + row * loss_stride, 0.0)
+                if RETURN_TOKEN_ACCURACY:
+                    tl.store(token_accuracy_ptr + row * token_accuracy_stride, 0.0)
+                if RETURN_PREDICTED_TOKENS:
+                    tl.store(predicted_tokens_ptr + row * predicted_tokens_stride, -1)
+                if HAS_GRADIENTS:
+                    zeros = tl.zeros((BLOCK_SIZE,), dtype=x_dtype)
+                    for start in range(0, n_cols, BLOCK_SIZE):
+                        cols = start + tl.arange(0, BLOCK_SIZE)
+                        tl.store(row_ptr + cols, zeros, mask=cols < n_cols, eviction_policy="evict_first")
             else:
-                p = tl.math.exp2((x * logit_scale_log2 if HAS_LOGIT_SCALE else x * _LOG2E) - lse_log2)
-                if has_y:
-                    p = tl.where(cols == y, p - 1.0, p)
-                dx = p
-            tl.store(row_ptr + cols, dx.to(x_dtype), eviction_policy="evict_first")
-        for start in range(full_end, n_cols, BLOCK_SIZE):
-            cols = start + tl.arange(0, BLOCK_SIZE)
-            store_mask = cols < n_cols
-            valid_mask = cols < valid_cols
-            x = tl.load(row_ptr + cols, mask=valid_mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
-            if HAS_SOFTCAP:
-                t = _fast_tanh(x * inv_softcap, USE_FAST_TANH)
-                p = tl.math.exp2(softcap_log2 * t - lse_log2)
-                dx = tl.where(cols == y, p - 1.0, p) * (1.0 - t * t)
-            else:
-                p = tl.math.exp2((x * logit_scale_log2 if HAS_LOGIT_SCALE else x * _LOG2E) - lse_log2)
-                dx = tl.where(cols == y, p - 1.0, p)
-            dx = tl.where(valid_mask, dx, 0.0)
-            tl.store(row_ptr + cols, dx.to(x_dtype), mask=store_mask, eviction_policy="evict_first")
+                y = y_raw.to(tl.int32)
+                x_y = tl.load(row_ptr + y).to(tl.float32)
+                if HAS_SOFTCAP:
+                    x_y_eff_log2 = softcap_log2 * _fast_tanh(x_y * inv_softcap, USE_FAST_TANH)
+                elif HAS_LOGIT_SCALE:
+                    x_y_eff_log2 = x_y * logit_scale_log2
+                else:
+                    x_y_eff_log2 = x_y * _LOG2E
+
+                m = -float("inf")
+                d = 0.0
+                arg_best = tl.zeros((), dtype=tl.int64)
+                y_beaten = x_y_eff_log2 != x_y_eff_log2
+                for start in range(0, full_end, BLOCK_SIZE):
+                    cols = start + tl.arange(0, BLOCK_SIZE)
+                    if PERSIST_GRID:
+                        x = tl.load(row_ptr + cols, eviction_policy="evict_last").to(tl.float32)
+                    else:
+                        x = tl.load(row_ptr + cols).to(tl.float32)
+                    if HAS_SOFTCAP:
+                        x_eff = softcap_log2 * _fast_tanh(x * inv_softcap, USE_FAST_TANH)
+                    elif HAS_LOGIT_SCALE:
+                        x_eff = x * logit_scale_log2
+                    else:
+                        x_eff = x * _LOG2E
+                    blk_max = tl.max(x_eff, axis=0)
+                    if RETURN_PREDICTED_TOKENS:
+                        if blk_max > m:
+                            arg_best = start + tl.argmax(x_eff, axis=0).to(tl.int64)
+                    elif RETURN_TOKEN_ACCURACY:
+                        if blk_max > x_y_eff_log2:
+                            y_beaten = tl.full((), True, dtype=tl.int1)
+                        elif blk_max == x_y_eff_log2:
+                            if start + BLOCK_SIZE <= y:
+                                y_beaten = tl.full((), True, dtype=tl.int1)
+                            elif start < y:
+                                left_max = tl.max(tl.where(cols < y, x_eff, -float("inf")), axis=0)
+                                y_beaten = y_beaten | (left_max >= x_y_eff_log2)
+                    m_new = tl.maximum(m, blk_max)
+                    d = d * tl.math.exp2(m - m_new) + tl.sum(tl.math.exp2(x_eff - m_new), axis=0)
+                    m = m_new
+                if full_end < valid_cols:
+                    cols = full_end + tl.arange(0, BLOCK_SIZE)
+                    mask = cols < valid_cols
+                    if PERSIST_GRID:
+                        x = tl.load(row_ptr + cols, mask=mask, other=0.0, eviction_policy="evict_last").to(tl.float32)
+                    else:
+                        x = tl.load(row_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+                    if HAS_SOFTCAP:
+                        x_eff = softcap_log2 * _fast_tanh(x * inv_softcap, USE_FAST_TANH)
+                    elif HAS_LOGIT_SCALE:
+                        x_eff = x * logit_scale_log2
+                    else:
+                        x_eff = x * _LOG2E
+                    x_masked = tl.where(mask, x_eff, -float("inf"))
+                    blk_max = tl.max(x_masked, axis=0)
+                    if RETURN_PREDICTED_TOKENS:
+                        if blk_max > m:
+                            arg_best = full_end + tl.argmax(x_masked, axis=0).to(tl.int64)
+                    elif RETURN_TOKEN_ACCURACY:
+                        if blk_max > x_y_eff_log2:
+                            y_beaten = tl.full((), True, dtype=tl.int1)
+                        elif blk_max == x_y_eff_log2:
+                            if full_end + BLOCK_SIZE <= y:
+                                y_beaten = tl.full((), True, dtype=tl.int1)
+                            elif full_end < y:
+                                left_max = tl.max(tl.where(cols < y, x_masked, -float("inf")), axis=0)
+                                y_beaten = y_beaten | (left_max >= x_y_eff_log2)
+                    m_new = tl.maximum(m, blk_max)
+                    d = d * tl.math.exp2(m - m_new) + tl.sum(tl.math.exp2(x_masked - m_new), axis=0)
+                    m = m_new
+
+                lse_log2 = m + tl.math.log2(d)
+                tl.store(loss_ptr + row * loss_stride, (lse_log2 - x_y_eff_log2) * _LN2)
+                if RETURN_TOKEN_ACCURACY:
+                    acc_val = (
+                        tl.where(arg_best == y, 1.0, 0.0) if RETURN_PREDICTED_TOKENS else tl.where(y_beaten, 0.0, 1.0)
+                    )
+                    tl.store(token_accuracy_ptr + row * token_accuracy_stride, acc_val)
+                if RETURN_PREDICTED_TOKENS:
+                    tl.store(predicted_tokens_ptr + row * predicted_tokens_stride, arg_best)
+
+                if HAS_GRADIENTS:
+                    # Peel tail tiles before the reverse sweep so Pass 2 hits Pass-1's tail still warm in L2 while
+                    # applying target -1.0 inside the owning tile (zero cross-warp race).
+                    for start in range(full_end, n_cols, BLOCK_SIZE):
+                        cols = start + tl.arange(0, BLOCK_SIZE)
+                        store_mask = cols < n_cols
+                        valid_mask = cols < valid_cols
+                        x = tl.load(row_ptr + cols, mask=valid_mask, other=0.0, eviction_policy="evict_first").to(
+                            tl.float32
+                        )
+                        if HAS_SOFTCAP:
+                            t = _fast_tanh(x * inv_softcap, USE_FAST_TANH)
+                            p = tl.math.exp2(softcap_log2 * t - lse_log2)
+                            dx = tl.where(cols == y, p - 1.0, p) * (1.0 - t * t)
+                        else:
+                            p = tl.math.exp2((x * logit_scale_log2 if HAS_LOGIT_SCALE else x * _LOG2E) - lse_log2)
+                            dx = tl.where(cols == y, p - 1.0, p)
+                        dx = tl.where(valid_mask, dx, 0.0)
+                        tl.store(row_ptr + cols, dx.to(x_dtype), mask=store_mask, eviction_policy="evict_first")
+                    for rev_off in range(0, full_end, BLOCK_SIZE):
+                        start = full_end - BLOCK_SIZE - rev_off
+                        cols = start + tl.arange(0, BLOCK_SIZE)
+                        x = tl.load(row_ptr + cols, eviction_policy="evict_first").to(tl.float32)
+                        has_y = (start <= y) & (y < start + BLOCK_SIZE)
+                        if HAS_SOFTCAP:
+                            t = _fast_tanh(x * inv_softcap, USE_FAST_TANH)
+                            p = tl.math.exp2(softcap_log2 * t - lse_log2)
+                            if has_y:
+                                p = tl.where(cols == y, p - 1.0, p)
+                            dx = p * (1.0 - t * t)
+                        else:
+                            p = tl.math.exp2((x * logit_scale_log2 if HAS_LOGIT_SCALE else x * _LOG2E) - lse_log2)
+                            if has_y:
+                                p = tl.where(cols == y, p - 1.0, p)
+                            dx = p
+                        tl.store(row_ptr + cols, dx.to(x_dtype), eviction_policy="evict_first")
+        row += n_ctas
 
 
 def _is_plain_cuda_tensor(t: torch.Tensor) -> bool:
@@ -906,8 +931,6 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
             if use_mm_out and (b_mm is None or b_mm.dtype == h_mm.dtype)
             else None
         )
-        block_size = min(_SOFTCAP_CE_BLOCK_SIZE, triton.next_power_of_2(vocab_size))
-        custom_num_warps = 8 if block_size >= 4096 else 4
         softcap_val = 0.0 if softcap is None else float(softcap)
         logit_scale_f = float(logit_scale)
         inv_softcap = (logit_scale_f / softcap_val) if softcap is not None else 0.0
@@ -915,8 +938,21 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
         has_logit_scale = logit_scale_f != 1.0
         no_ignore = valid_idx is not None
         sm_major = _cuda_major(device_idx)
+        is_nvidia = getattr(torch.version, "hip", None) is None
+        persist_softcap = (
+            has_softcap and vocab_size >= _PERSIST_SOFTCAP_MIN_VOCAB and device.type == "cuda" and is_nvidia and sm_major >= 9
+        )
+        if persist_softcap:
+            block_size = min(_PERSIST_SOFTCAP_BLOCK_SIZE, triton.next_power_of_2(vocab_size))
+            custom_num_warps = _PERSIST_SOFTCAP_WARPS
+        else:
+            block_size = min(_SOFTCAP_CE_BLOCK_SIZE, triton.next_power_of_2(vocab_size))
+            custom_num_warps = 8 if block_size >= 4096 else 4
         use_fast_tanh = (
-            sm_major >= 8 and getattr(torch.version, "hip", None) is None and os.environ.get("TRITON_INTERPRET") != "1"
+            sm_major >= 8
+            and is_nvidia
+            and not triton.knobs.runtime.interpret
+            and os.environ.get("TRITON_INTERPRET") != "1"
         )
 
         for start_idx in range(0, work_rows, chunk_size):
@@ -952,6 +988,7 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
             a_s = acc_slice.stride(-1) if return_token_accuracy else 0
             p_s = pred_slice.stride(-1) if return_predicted_tokens else 0
             ce_dev_idx = logits_chunk.device.index if logits_chunk.is_cuda else -1
+            n_ctas = min(chunk_rows, device_sm_count(ce_dev_idx)) if persist_softcap else chunk_rows
             ce_align = (
                 (
                     logits_chunk.data_ptr()
@@ -962,7 +999,7 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
                     | x_s
                 )
                 & 15
-            ) | ((x_s | y_s | l_s | a_s | p_s | vocab_size | valid_cols | chunk_valid_rows) >> 31)
+            ) | ((x_s | y_s | l_s | a_s | p_s | vocab_size | valid_cols | chunk_valid_rows | chunk_rows | n_ctas) >> 31)
             if ignore_index < -(1 << 31) or ignore_index >= (1 << 31):
                 ce_align |= 1
             ce_key = (
@@ -978,6 +1015,7 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
                 no_ignore,
                 has_pad_rows,
                 use_fast_tanh,
+                persist_softcap,
                 return_token_accuracy,
                 return_predicted_tokens,
                 needs_any_grad,
@@ -998,17 +1036,19 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
                 vocab_size,
                 valid_cols,
                 chunk_valid_rows,
+                chunk_rows,
+                n_ctas,
                 ignore_index,
                 softcap_val,
                 logit_scale_f,
                 inv_softcap,
             )
             if not try_direct_launch(
-                _softcap_scale_ce_kernel, chunk_rows, 1, 1, ce_key, ce_dev_idx, ce_align, ce_args
+                _softcap_scale_ce_kernel, n_ctas, 1, 1, ce_key, ce_dev_idx, ce_align, ce_args
             ):
                 launch_triton_kernel(
                     _softcap_scale_ce_kernel,
-                    (chunk_rows,),
+                    (n_ctas,),
                     ce_key,
                     ce_dev_idx,
                     ce_align,
@@ -1019,6 +1059,7 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
                         "NO_IGNORE": no_ignore,
                         "HAS_PAD_ROWS": has_pad_rows,
                         "USE_FAST_TANH": use_fast_tanh,
+                        "PERSIST_GRID": persist_softcap,
                         "RETURN_TOKEN_ACCURACY": return_token_accuracy,
                         "RETURN_PREDICTED_TOKENS": return_predicted_tokens,
                         "HAS_GRADIENTS": needs_any_grad,
