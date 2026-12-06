@@ -256,11 +256,20 @@ for n_tok, n_exp, top_k, dtype in ((0, 32, 4, torch.float32), (9, 32, 4, torch.f
     idx_f, w_f = fused_topk_softmax(logits, top_k)
     vals_r, idx_r = torch.topk(ref_logits, top_k, dim=-1)
     w_r = F.softmax(vals_r, dim=-1, dtype=torch.float32).to(dtype)
-    assert torch.equal(idx_f, idx_r), (n_tok, n_exp, idx_f, idx_r)
+    if n_tok >= 2:
+        # Row 0 has a 3-way tie at (3, 11, 20): fused kernel guarantees deterministic left tie-break.
+        assert idx_f[0, :3].tolist() == [3, 11, 20], idx_f[0].tolist()
+        assert torch.equal(idx_f[1:], idx_r[1:]), (n_tok, n_exp, idx_f[1:], idx_r[1:])
+        assert set(idx_f[0].tolist()) == set(idx_r[0].tolist())
+    else:
+        assert torch.equal(idx_f, idx_r), (n_tok, n_exp, idx_f, idx_r)
     tol = (1e-5, 1e-5) if dtype == torch.float32 else (2e-2, 2e-2)
     torch.testing.assert_close(w_f, w_r, rtol=tol[0], atol=tol[1])
     if n_tok > 0:
         gw = torch.randn_like(w_f)
+        if n_tok >= 2:
+            # Equal upstream grad across tied slots so tie-order permutation does not change expected d_logits.
+            gw[0, :3] = gw[0, 0]
         w_f.backward(gw)
         w_r.backward(gw)
         torch.testing.assert_close(logits.grad, ref_logits.grad, rtol=tol[0], atol=tol[1])

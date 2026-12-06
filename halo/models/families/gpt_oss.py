@@ -1,5 +1,5 @@
-"""Toolkit patches for upstream GptOss modeling: drop neutralized sinks from FA3/FA4 ``s_aux`` onto the sink-less
-kernel, and batch ``load_balancing_loss_func`` across layers for both transformers and Liger without ``F.one_hot``."""
+"""Toolkit patches for upstream GptOss modeling: neutralized-sink FA3/FA4 fast path, fused residual-add + Gemma
+RMSNorm in ``GptOssDecoderLayer``, 1-warp fused ``GptOssTopKRouter``, and 1-pass multi-layer aux load-balancing loss."""
 
 from __future__ import annotations
 
@@ -8,12 +8,22 @@ import logging
 
 import liger_kernel.transformers.model.gpt_oss as liger_gpt_oss_modeling
 import torch
+import torch.nn as nn
 import torch.nn.functional as F
 import transformers.models.gpt_oss.modeling_gpt_oss as gpt_oss_modeling
 from transformers import modeling_flash_attention_utils as flash_utils
 from transformers.integrations.flash_attention import flash_attention_forward
 
+from halo.env import uses_gptoss_fused_aux_loss, uses_gptoss_fused_router, uses_gptoss_residual_norm
 from halo.kernels.histogram import sync_free_bincount, sync_free_masked_bincount
+from halo.kernels.moe_routing import (
+    fused_load_balancing_loss,
+    fused_topk_softmax,
+    supports_fused_load_balancing_loss,
+    supports_fused_topk_softmax,
+)
+from halo.kernels.rms_norm import residual_add_rms_norm, supports_residual_add_rms_norm
+from halo.models.attention.backend_setup import is_memoized_all_ones_mask
 from halo.models.attention.gpt_oss_sinks import FLASH_SINK_ATTN_IMPLEMENTATIONS, SKIP_FLASH_SINKS_ATTR
 from halo.models.attention.selection import flash_attention_deterministic
 from halo.models.gradient_checkpointing import patch_layer_forward
@@ -24,10 +34,24 @@ logger = logging.getLogger(__name__)
 
 # Kept for parity tests: this module is the only one that replaces them.
 UPSTREAM_GPT_OSS_ATTENTION_FORWARD = gpt_oss_modeling.GptOssAttention.forward
+UPSTREAM_GPT_OSS_DECODER_LAYER_FORWARD = gpt_oss_modeling.GptOssDecoderLayer.forward
+UPSTREAM_GPT_OSS_ROUTER_FORWARD = gpt_oss_modeling.GptOssTopKRouter.forward
 UPSTREAM_LOAD_BALANCING_LOSS_FUNC = gpt_oss_modeling.load_balancing_loss_func
 UPSTREAM_LIGER_LOAD_BALANCING_LOSS_FUNC = liger_gpt_oss_modeling.load_balancing_loss_func
+_UPSTREAM_GPT_OSS_RMS_NORM_CLS = gpt_oss_modeling.GptOssRMSNorm
 
 _LOAD_BALANCING_PARAMS = ("gate_logits", "num_experts", "top_k", "attention_mask")
+_DECODER_LAYER_PARAMS = (
+    "self",
+    "hidden_states",
+    "attention_mask",
+    "position_ids",
+    "cache",
+    "use_cache",
+    "position_embeddings",
+    "kwargs",
+)
+_ROUTER_PARAMS = ("self", "hidden_states")
 _DIRECT_FLASH_IMPLS = frozenset({"flash_attention_4", "flash_attention_3", "flash_attention_2"})
 _INERT_DIRECT_FLASH_KWARGS = frozenset(
     {
@@ -157,17 +181,33 @@ def _batched_load_balancing_loss_func(
     if num_experts is None:
         num_experts = gate_logits[0].shape[-1]
 
+    effective_mask = attention_mask
+    if effective_mask is not None and is_memoized_all_ones_mask(effective_mask):
+        num_tokens = effective_mask.numel()
+        total_logit_rows = sum(layer_gate.shape[0] for layer_gate in gate_logits)
+        if total_logit_rows != num_layers * num_tokens:
+            raise ValueError(
+                f"attention_mask has {num_tokens} tokens, but {num_layers} gate_logits layers total "
+                f"{total_logit_rows} rows (expected {num_layers * num_tokens})."
+            )
+        effective_mask = None
+
+    if uses_gptoss_fused_aux_loss() and supports_fused_load_balancing_loss(
+        gate_logits, num_experts, top_k, effective_mask
+    ):
+        return fused_load_balancing_loss(gate_logits, top_k, attention_mask=effective_mask)
+
     concatenated = torch.cat([layer_gate.to(compute_device) for layer_gate in gate_logits], dim=0)
     routing_weights = F.softmax(concatenated, dim=-1)
 
-    if attention_mask is None:
+    if effective_mask is None:
         with torch.no_grad():
             _, selected_experts = torch.topk(routing_weights, top_k, dim=-1)
             tokens_per_expert_sum = sync_free_bincount(selected_experts.reshape(-1), num_experts, dtype=torch.float32)
         router_prob_sum = routing_weights.sum(dim=0, dtype=torch.float32)
         total_rows: float | torch.Tensor = float(routing_weights.shape[0])
     else:
-        mask_dev = attention_mask.reshape(-1).to(device=compute_device)
+        mask_dev = effective_mask.reshape(-1).to(device=compute_device)
         num_tokens = mask_dev.numel()
         if routing_weights.shape[0] != num_layers * num_tokens:
             raise ValueError(
@@ -286,6 +326,111 @@ def patch_gpt_oss_load_balancing_loss() -> None:
         logger.info("Patched GptOss load_balancing_loss_func (transformers + Liger) with batched sync-free kernel")
 
 
+def _has_no_hooks(module: nn.Module) -> bool:
+    return not (
+        module._forward_hooks or module._forward_pre_hooks or module._backward_hooks or module._backward_pre_hooks
+    )
+
+
+def _can_fuse_post_attention_norm(norm: nn.Module, residual: torch.Tensor, delta: torch.Tensor) -> bool:
+    if not isinstance(norm, (_UPSTREAM_GPT_OSS_RMS_NORM_CLS, gpt_oss_modeling.GptOssRMSNorm)):
+        return False
+    if not _has_no_hooks(norm) or residual.dtype != delta.dtype or residual.shape != delta.shape:
+        return False
+    return supports_residual_add_rms_norm(residual, getattr(norm, "weight", None), casting_mode="gemma")
+
+
+def patch_gpt_oss_decoder_layer() -> None:
+    """Fuse ``residual + attn_out`` with ``post_attention_layernorm`` in ``GptOssDecoderLayer`` on CUDA."""
+    layer_cls = gpt_oss_modeling.GptOssDecoderLayer
+    if getattr(layer_cls.forward, "_halo_residual_norm", False):
+        return
+    original_forward = layer_cls.forward
+    verify_upstream_parameters(original_forward, _DECODER_LAYER_PARAMS, "patch_gpt_oss_decoder_layer")
+
+    @takes_legacy_cache_names
+    @functools.wraps(original_forward)
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        attention_mask: torch.Tensor | None = None,
+        position_ids: torch.LongTensor | None = None,
+        cache=None,
+        use_cache: bool | None = False,
+        position_embeddings: tuple[torch.Tensor, torch.Tensor] | None = None,
+        **kwargs,
+    ) -> torch.Tensor:
+        if not uses_gptoss_residual_norm():
+            return original_forward(
+                self,
+                hidden_states,
+                attention_mask=attention_mask,
+                position_ids=position_ids,
+                cache=cache,
+                use_cache=use_cache,
+                position_embeddings=position_embeddings,
+                **kwargs,
+            )
+        residual = hidden_states
+        hidden_states = self.input_layernorm(hidden_states)
+        hidden_states, _ = self.self_attn(
+            hidden_states=hidden_states,
+            attention_mask=attention_mask,
+            position_ids=position_ids,
+            cache=cache,
+            use_cache=use_cache,
+            position_embeddings=position_embeddings,
+            **kwargs,
+        )
+        post_norm = self.post_attention_layernorm
+        if _can_fuse_post_attention_norm(post_norm, residual, hidden_states):
+            eps = getattr(post_norm, "variance_epsilon", getattr(post_norm, "eps", 1e-6))
+            residual, hidden_states = residual_add_rms_norm(
+                residual, hidden_states, post_norm.weight, eps, casting_mode="gemma"
+            )
+        else:
+            hidden_states = residual + hidden_states
+            residual = hidden_states
+            hidden_states = post_norm(hidden_states)
+        hidden_states, _ = self.mlp(hidden_states)
+        return residual + hidden_states
+
+    forward._halo_residual_norm = True
+    patch_layer_forward(layer_cls, forward)
+    if is_global_main_process():
+        logger.info("Patched GptOssDecoderLayer.forward to fuse residual add + Gemma RMSNorm on CUDA")
+
+
+def patch_gpt_oss_topk_router() -> None:
+    """Fuse ``GptOssTopKRouter``'s ``topk`` + ``softmax`` into the 1-warp Triton kernel on CUDA."""
+    router_cls = gpt_oss_modeling.GptOssTopKRouter
+    if getattr(router_cls.forward, "_halo_fused_router", False):
+        return
+    original_forward = router_cls.forward
+    verify_upstream_parameters(original_forward, _ROUTER_PARAMS, "patch_gpt_oss_topk_router")
+
+    @functools.wraps(original_forward)
+    def forward(self, hidden_states: torch.Tensor):
+        if not uses_gptoss_fused_router():
+            return original_forward(self, hidden_states)
+        router_logits = F.linear(hidden_states, self.weight, self.bias)
+        if supports_fused_topk_softmax(router_logits, self.top_k):
+            router_indices, router_scores = fused_topk_softmax(
+                router_logits, self.top_k, out_dtype=router_logits.dtype
+            )
+            return router_logits, router_scores, router_indices
+        router_top_value, router_indices = torch.topk(router_logits, self.top_k, dim=-1)
+        router_scores = F.softmax(router_top_value, dim=1, dtype=router_top_value.dtype)
+        return router_logits, router_scores, router_indices
+
+    forward._halo_fused_router = True
+    patch_layer_forward(router_cls, forward)
+    if is_global_main_process():
+        logger.info("Patched GptOssTopKRouter.forward with 1-warp fused Triton topk + softmax")
+
+
 def apply_gpt_oss_patches() -> None:
     patch_gpt_oss_attention_sinks_fast_path()
+    patch_gpt_oss_decoder_layer()
+    patch_gpt_oss_topk_router()
     patch_gpt_oss_load_balancing_loss()

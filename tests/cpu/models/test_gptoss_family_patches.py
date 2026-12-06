@@ -11,6 +11,7 @@ import transformers.models.gpt_oss.modeling_gpt_oss as gpt_oss_modeling
 from transformers import GptOssConfig, GptOssForCausalLM
 from transformers.integrations.flash_attention import flash_attention_forward
 
+from halo.models.attention.backend_setup import ensure_flash_mask_memo, is_memoized_all_ones_mask
 from halo.models.attention.gpt_oss_sinks import SKIP_FLASH_SINKS_ATTR, SinksPolicy, apply_sinks_policy
 from halo.models.families import gpt_oss as gpt_oss_family
 from halo.models.families.gpt_oss import (
@@ -230,6 +231,66 @@ def test_direct_flash_resolution_and_sliding_window_guards(monkeypatch):
         "max_length_k": 32,
     }
     assert gpt_oss_family._resolve_direct_flash(attn, "flash_attention_3", None, 1, 64, q_cuda, multi_doc) is None
+
+
+def test_decoder_layer_router_and_memoized_mask_patches(monkeypatch):
+    """``apply_gpt_oss_patches`` wires ``GptOssDecoderLayer`` residual-norm fusion, ``GptOssTopKRouter`` fusion, and
+    the memoized all-ones mask bypass cleanly and idempotently."""
+    apply_gpt_oss_patches()
+    assert getattr(gpt_oss_modeling.GptOssDecoderLayer.forward, "_halo_residual_norm", False) is True
+    assert getattr(gpt_oss_modeling.GptOssTopKRouter.forward, "_halo_fused_router", False) is True
+
+    # Memoized all-ones mask bypasses mask path for non-floating 2-D masks and rejects float masks.
+    mask_int = torch.ones((1, 8), dtype=torch.long)
+    assert not is_memoized_all_ones_mask(mask_int)
+    ensure_flash_mask_memo(mask_int, torch.tensor(True))
+    assert is_memoized_all_ones_mask(mask_int)
+    mask_float = torch.ones((1, 8), dtype=torch.float32)
+    ensure_flash_mask_memo(mask_float, torch.tensor(True))
+    assert not is_memoized_all_ones_mask(mask_float)
+
+    # Decoder layer forward routes through residual_add_rms_norm when eligible and falls back when hooks exist.
+    model, _ = _tiny_gpt_oss("eager")
+    layer = model.model.layers[0]
+    called = []
+
+    def fake_res_norm(res, delta, weight, eps, *, casting_mode="gemma", offset=0.0):
+        called.append((casting_mode, offset))
+        out_res = res + delta
+        return out_res, torch.nn.functional.rms_norm(out_res, (out_res.shape[-1],), weight, eps)
+
+    monkeypatch.setattr(gpt_oss_family, "supports_residual_add_rms_norm", lambda *a, **k: True)
+    monkeypatch.setattr(gpt_oss_family, "residual_add_rms_norm", fake_res_norm)
+    x = torch.randn(1, 4, model.config.hidden_size)
+    cos = torch.ones(1, 4, model.config.head_dim // 2)
+    sin = torch.zeros(1, 4, model.config.head_dim // 2)
+    layer(x, position_embeddings=(cos, sin))
+    assert called == [("gemma", 0.0)]
+
+    # Adding a hook on post_attention_layernorm disables the fused bypass.
+    handle = layer.post_attention_layernorm.register_forward_hook(lambda m, i, o: o)
+    try:
+        layer(x, position_embeddings=(cos, sin))
+        assert len(called) == 1
+    finally:
+        handle.remove()
+
+    # Router forward routes through fused_topk_softmax when eligible.
+    router_called = []
+
+    def fake_topk_sm(logits, top_k, *, out_dtype=None):
+        router_called.append((logits.shape, top_k, out_dtype))
+        vals, idx = torch.topk(logits, top_k, dim=-1)
+        return idx, torch.nn.functional.softmax(vals, dim=-1, dtype=out_dtype or logits.dtype)
+
+    monkeypatch.setattr(gpt_oss_family, "supports_fused_topk_softmax", lambda *a, **k: True)
+    monkeypatch.setattr(gpt_oss_family, "fused_topk_softmax", fake_topk_sm)
+    router = layer.mlp.router
+    logits, scores, indices = router(torch.randn(4, model.config.hidden_size))
+    assert router_called == [((4, model.config.num_local_experts), model.config.num_experts_per_tok, torch.float32)]
+    assert logits.shape == (4, model.config.num_local_experts)
+    assert scores.shape == (4, model.config.num_experts_per_tok)
+    assert indices.shape == (4, model.config.num_experts_per_tok)
 
 
 if __name__ == "__main__":

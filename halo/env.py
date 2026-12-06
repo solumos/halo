@@ -150,6 +150,21 @@ def uses_fused_moe_routing() -> bool:
     return env_flag("HALO_FUSED_MOE_ROUTING", True)
 
 
+def uses_gptoss_fused_aux_loss() -> bool:
+    """Whether GptOss Switch-Transformer aux loss uses the 1-pass multi-layer Triton kernel on CUDA."""
+    return env_flag("HALO_GPTOSS_FUSED_AUX_LOSS", True)
+
+
+def uses_gptoss_fused_router() -> bool:
+    """Whether ``GptOssTopKRouter`` fuses ``topk`` + ``softmax`` in the 1-warp Triton kernel on CUDA."""
+    return env_flag("HALO_GPTOSS_FUSED_ROUTER", True)
+
+
+def uses_gptoss_residual_norm() -> bool:
+    """Whether ``GptOssDecoderLayer`` fuses ``residual + attn_out`` with ``post_attention_layernorm`` on CUDA."""
+    return env_flag("HALO_GPTOSS_RESIDUAL_NORM", True)
+
+
 def uses_fsdp_forward_prefetch() -> bool:
     """Whether FSDP2 chains consecutive non-looped trunk shard units with depth-1 forward prefetch."""
     return env_flag("HALO_FSDP_FORWARD_PREFETCH", True)
