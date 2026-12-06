@@ -352,5 +352,93 @@ def test_softcap_scale_ce_block_has_zero_local_spills(capability, has_softcap):
     assert ".local" not in ptx, f"SM{capability} _softcap_scale_ce_kernel (softcap={has_softcap}) spilled to .local"
 
 
+def test_flce_logits_budget_includes_caching_allocator_pool_and_chunk_respects_cap(monkeypatch):
+    """Step 2+ keeps 2 GiB B300 budget when VRAM is held in PyTorch's reserved cache, and ``_flce_chunk_size``
+    never exceeds a tight VRAM cap even at ``n_rows=49152``."""
+    monkeypatch.setattr(cross_entropy, "_device_total_memory", lambda _dev: 268 * 1024**3)
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _dev=0: (512 * 1024**2, 268 * 1024**3))
+    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda _dev=0: 250 * 1024**3)
+    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda _dev=0: 230 * 1024**3)
+    assert cross_entropy._flce_logits_budget_bytes(0) == cross_entropy._FLCE_XL_VRAM_LOGITS_BUDGET_BYTES
+
+    # When both raw free and cached free are tight, chunk_size must strictly respect the 256/128 MiB caps.
+    assert cross_entropy._flce_chunk_size(49152, 4096, 131072, 2, budget_bytes=256 * 1024**2) == 1024
+    assert cross_entropy._flce_chunk_size(49152, 4096, 131072, 2, budget_bytes=128 * 1024**2) == 512
+
+
+def test_lce_forward_strips_use_token_scaling_and_loss_kwargs_before_model(monkeypatch):
+    """``lce_forward`` pops ``use_token_scaling`` and all loss-only kwargs before calling ``self.model()`` so
+    attention layers never reject direct FlashAttention dispatch due to leaked loss kwargs."""
+    seen_model_kwargs: list[dict] = []
+    seen_loss_kwargs: list[dict] = []
+
+    class _InnerModel:
+        def forward(self, input_ids=None, attention_mask=None, position_ids=None, inputs_embeds=None, use_cache=None, cache=None, **kwargs):
+            seen_model_kwargs.append(dict(kwargs))
+            return type("Out", (), {"last_hidden_state": torch.zeros(1, 4, 8), "cache": None, "hidden_states": None, "attentions": None})()
+
+        __call__ = forward
+
+    class _OuterModel:
+        def __init__(self):
+            self.model = _InnerModel()
+            self.config = type("Cfg", (), {"model_type": "mistral4", "output_router_logits": False})()
+            self.lm_head = torch.nn.Linear(8, 16, bias=False)
+
+    def _fake_fused_loss(_self, _transform, _hidden, _labels, _shift_labels, loss_kwargs):
+        seen_loss_kwargs.append(dict(loss_kwargs))
+        return torch.tensor(0.0), torch.tensor(1.0)
+
+    monkeypatch.setattr(cross_entropy, "_fused_causal_lm_loss", _fake_fused_loss)
+    lce_fwd = cross_entropy.build_lce_forward()
+    outer = _OuterModel()
+    lce_fwd(
+        outer,
+        input_ids=torch.zeros(1, 4, dtype=torch.long),
+        labels=torch.zeros(1, 4, dtype=torch.long),
+        skip_logits=True,
+        use_token_scaling=False,
+        return_token_accuracy=True,
+        num_items_in_batch=4,
+    )
+    assert len(seen_model_kwargs) == 1 and "use_token_scaling" not in seen_model_kwargs[0]
+    assert "num_items_in_batch" not in seen_model_kwargs[0] and "return_token_accuracy" not in seen_model_kwargs[0]
+    assert seen_loss_kwargs[0]["use_token_scaling"] is False
+    assert seen_loss_kwargs[0]["num_items_in_batch"] == 4
+
+
+def test_scatter_or_zero_rows_matches_reference_including_nan_scale():
+    """Single-pass ``_scatter_or_zero_rows`` writes active rows scaled and ignored rows as ``scale - scale``
+    (exact 0 for finite scale, NaN for NaN/Inf scale)."""
+    script = r"""
+import torch
+from halo.model_loading.liger.cross_entropy import _scatter_or_zero_rows
+
+torch.manual_seed(3)
+src = torch.randn(4, 32, dtype=torch.bfloat16)
+row_to_compact = torch.tensor([-1, 0, -1, 1, 2, -1, 3, -1], dtype=torch.int32)
+for scale_val in (1.0, 0.25, float("nan")):
+    scale = torch.tensor(scale_val, dtype=torch.float32)
+    out = _scatter_or_zero_rows(src, row_to_compact, scale, 8)
+    for r, c in enumerate(row_to_compact.tolist()):
+        if c < 0:
+            if torch.isnan(scale):
+                assert torch.isnan(out[r]).all(), f"row {r} should be NaN"
+            else:
+                assert torch.equal(out[r], torch.zeros_like(out[r])), f"row {r} should be zero"
+        else:
+            expected = (src[c].float() * scale).to(src.dtype)
+            if torch.isnan(scale):
+                assert torch.isnan(out[r]).all()
+            else:
+                assert torch.equal(out[r], expected), f"row {r} mismatch"
+print("SCATTER_OR_ZERO_PASS")
+"""
+    env = {**os.environ, "TRITON_INTERPRET": "1"}
+    proc = subprocess.run([sys.executable, "-c", script], env=env, capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    assert "SCATTER_OR_ZERO_PASS" in proc.stdout
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

@@ -465,8 +465,8 @@ class _SteadyLaunch(NamedTuple):
     total_elems: int
     num_programs: int
     entries: tuple[tuple[Tensor, Tensor, int, int, int, int, int, int, bool, int], ...]
-    all_plain: bool
-    all_dtensor: bool
+    plain_tail: tuple[tuple[int, Tensor, Tensor, int, int, int, int, int, int, int], ...]
+    dtensor_tail: tuple[tuple[int, Tensor, Tensor, int, int, int, int, int, int, int], ...]
     g_dtype: torch.dtype
     g_elem_mask: int
     g_elem_shift: int
@@ -831,8 +831,8 @@ def _build_step_plan(
         r6 = 6 * n_upd
 
         entries: list[tuple[Tensor, Tensor, int, int, int, int, int, int, bool, int]] = []
-        any_plain = False
-        any_dtensor = False
+        plain_tail: list[tuple[int, Tensor, Tensor, int, int, int, int, int, int, int]] = []
+        dtensor_tail: list[tuple[int, Tensor, Tensor, int, int, int, int, int, int, int]] = []
         num_programs = 0
         for col, update in enumerate(updates):
             p = update.param
@@ -853,24 +853,16 @@ def _build_step_plan(
             idx_mv[r6 + col] = (easq_ptr - b_easq) // s_easq
             num_programs += (n + per_program - 1) // per_program
             is_dt = p_t is not p
-            if is_dt:
-                any_dtensor = True
-            else:
-                any_plain = True
-            entries.append(
-                (
-                    p,
-                    p_t,
-                    p_ptr,
-                    id(ea_obj),
-                    ea_ptr,
-                    id(easq_obj),
-                    easq_ptr,
-                    n,
-                    is_dt,
-                    flat_index[id(p)],
-                )
-            )
+            ea_id = id(ea_obj)
+            easq_id = id(easq_obj)
+            f_idx = flat_index[id(p)]
+            entries.append((p, p_t, p_ptr, ea_id, ea_ptr, easq_id, easq_ptr, n, is_dt, f_idx))
+            if col > 0:
+                tail_entry = (col, p, p_t, p_ptr, ea_id, ea_ptr, easq_id, easq_ptr, n, f_idx)
+                if is_dt:
+                    dtensor_tail.append(tail_entry)
+                else:
+                    plain_tail.append(tail_entry)
 
         runs: list[tuple[int, int, int]] = []
         start = 0
@@ -908,8 +900,8 @@ def _build_step_plan(
                 total_elems=total_elems,
                 num_programs=num_programs,
                 entries=tuple(entries),
-                all_plain=not any_dtensor,
-                all_dtensor=not any_plain,
+                plain_tail=tuple(plain_tail),
+                dtensor_tail=tuple(dtensor_tail),
                 g_dtype=g0.dtype,
                 g_elem_mask=s_g - 1,
                 g_elem_shift=s_g.bit_length() - 1,
@@ -1067,6 +1059,12 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
         self._step_plan = None
         self._param_cache.clear()
         super().load_state_dict(state_dict)
+
+    def settle_step(self, skipped: bool) -> None:
+        if skipped:
+            self._step_plan = None
+            self._param_cache.clear()
+        super().settle_step(skipped)
 
     def defer_grad_scale(self, scale: Tensor) -> None:
         """Multiply every gradient by ``scale`` (a device fp32 scalar) once, inside the next :meth:`step`. Each is
@@ -1541,10 +1539,9 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                     return False
 
                 if launch.n_upd > 1:
-                    if launch.all_plain and g_aligned and is_cuda_dev:
+                    if g_aligned and is_cuda_dev:
                         g_or = b_g
-                        for i in range(1, launch.n_upd):
-                            p, p_local, p_ptr, ea_id, ea_ptr, easq_id, easq_ptr, numel, _, flat_idx = entries[i]
+                        for i, p, p_local, p_ptr, ea_id, ea_ptr, easq_id, easq_ptr, numel, flat_idx in launch.plain_tail:
                             g = p.grad
                             if g is None:
                                 self._step_plan = None
@@ -1570,13 +1567,7 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                             g_ptr = gl.data_ptr()
                             g_or |= g_ptr
                             grad_offs_mv[i] = (g_ptr - b_g) >> g_shift
-                        if g_or & 15:
-                            self._step_plan = None
-                            return False
-                    elif launch.all_dtensor and g_aligned and is_cuda_dev:
-                        g_or = b_g
-                        for i in range(1, launch.n_upd):
-                            p, p_local, p_ptr, ea_id, ea_ptr, easq_id, easq_ptr, numel, _, flat_idx = entries[i]
+                        for i, p, p_local, p_ptr, ea_id, ea_ptr, easq_id, easq_ptr, numel, flat_idx in launch.dtensor_tail:
                             g = p.grad
                             if g is None or p._local_tensor is not p_local:
                                 self._step_plan = None
@@ -1766,15 +1757,18 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
             )
             dev_idx = launch.device_index
             align_or = (
-                p0_local.data_ptr()
-                | g0_local.data_ptr()
-                | ea0_local.data_ptr()
-                | easq0_local.data_ptr()
-                | index.data_ptr()
-                | hparams.data_ptr()
-                | (eff_scale.data_ptr() if has_grad_scale else 0)
-                | skip_ptr_align
-            ) & 15
+                (
+                    p0_local.data_ptr()
+                    | g0_local.data_ptr()
+                    | ea0_local.data_ptr()
+                    | easq0_local.data_ptr()
+                    | index.data_ptr()
+                    | hparams.data_ptr()
+                    | (eff_scale.data_ptr() if has_grad_scale else 0)
+                    | skip_ptr_align
+                )
+                & 15
+            ) | (n_upd >> 31)
             cache_key = (
                 kernel,
                 launch.spec_key,

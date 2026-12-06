@@ -430,10 +430,10 @@ class MoEMetricsCallback(MoELoadMetricsBase):
         if get_global_world_size() > 1:
             dist.all_reduce(stacked, op=dist.ReduceOp.SUM, group=self.reduce_group)
 
-        self._pending = compute_moe_load_metrics(stacked, exclude_last_slot=self.exclude_last_slot)
-
-        if self._first_log and is_global_main_process():
-            logger.info(f"MoEMetricsCallback first metrics: L={num_layers}, {self._pending}")
+        if is_global_main_process():
+            self._pending = compute_moe_load_metrics(stacked, exclude_last_slot=self.exclude_last_slot)
+            if self._first_log:
+                logger.info(f"MoEMetricsCallback first metrics: L={num_layers}, {self._pending}")
         self._first_log = False
         self._reset_counters()
 

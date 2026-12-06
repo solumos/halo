@@ -6,12 +6,16 @@ from __future__ import annotations
 
 import pytest
 import torch
+import triton
 from liger_kernel.transformers import LigerRMSNorm
 from liger_kernel.transformers import rms_norm as liger_rms_norm_mod
 from transformers.models.mistral4.modeling_mistral4 import Mistral4DecoderLayer
+from triton.backends.compiler import GPUTarget
+from triton.compiler import ASTSource
 
 from halo.kernels.rms_norm import (
     _dual_llama_rms_norm_split_bwd_kernel,
+    _dual_llama_rms_norm_split_fwd_kernel,
     _rms_norm_bwd_1d_kernel,
     _rms_norm_bwd_2d_kernel,
     _rms_norm_fwd_2d_kernel,
@@ -351,6 +355,44 @@ def test_patch_mistral4_decoder_layer_is_idempotent():
         assert Mistral4DecoderLayer.forward is patched
     finally:
         Mistral4DecoderLayer.forward = original_forward
+
+
+@pytest.mark.parametrize("capability", [90, 100, 103])
+def test_dual_rms_fwd_one_warp_has_zero_spills_and_zero_barriers(capability):
+    """Mistral 4 ``dual_rms`` forward (1024/256/64) compiles at ``num_warps=1`` with 0 ``.local`` spills and 0
+    ``bar.sync`` instructions on SM90/100/103."""
+    src = ASTSource(
+        fn=_dual_llama_rms_norm_split_fwd_kernel,
+        signature={
+            "x_ptr": "*bf16",
+            "wq_ptr": "*bf16",
+            "wkv_ptr": "*bf16",
+            "yq_ptr": "*bf16",
+            "ykv_ptr": "*bf16",
+            "yrot_ptr": "*bf16",
+            "rstd_q_ptr": "*fp32",
+            "rstd_kv_ptr": "*fp32",
+            "x_row_stride": "i32",
+            "d_q": "i32",
+            "d_kv": "i32",
+            "d_rot": "i32",
+            "eps_q": "fp32",
+            "eps_kv": "fp32",
+        },
+        constexprs={
+            "BLOCK_Q": 1024,
+            "BLOCK_KV": 256,
+            "BLOCK_ROT": 64,
+            "EVEN_Q": True,
+            "EVEN_KV": True,
+            "EVEN_ROT": True,
+            "SAVE_RSTD": True,
+        },
+    )
+    compiled = triton.compile(src, target=GPUTarget("cuda", capability, 64), options={"num_warps": 1})
+    ptx = compiled.asm["ptx"]
+    assert ".local" not in ptx, f"SM{capability} 1-warp dual_rms fwd spilled to .local"
+    assert "bar.sync" not in ptx, f"SM{capability} 1-warp dual_rms fwd emitted bar.sync"
 
 
 if __name__ == "__main__":

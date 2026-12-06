@@ -47,7 +47,7 @@ class _FakeJit:
         self._compiled = compiled
         self._calls = calls
         self._tail = constexpr_tail
-        self.device_caches = {0: (None, None, None, None, self._binder)}
+        self.device_caches = {0: ({"k": compiled}, None, None, None, self._binder)}
 
     def _binder(self, *args, **kwargs):
         bound = {f"a{i}": v for i, v in enumerate(args)}
@@ -114,6 +114,11 @@ def test_direct_launch_caches_on_aligned_hit_and_bypasses_on_unaligned_or_hooks(
     assert triton_launch.try_direct_launch(fake_jit, 64, 2, 1, key, 0, 0, (t0, 4096)) is True
     assert len(calls) == 6 and calls[5][0] == "c_launch" and calls[5][1][:3] == (64, 2, 1)
     assert triton_launch.try_direct_launch(fake_jit, 64, 1, 1, key, 0, 4, (t0, 4096)) is False
+
+    # Clearing the Triton ``bins`` dict in place invalidates and evicts the cached direct launch entry.
+    fake_jit.device_caches[0][0].clear()
+    assert triton_launch.try_direct_launch(fake_jit, 64, 1, 1, key, 0, 0, (t0, 4096)) is False
+    assert key not in triton_launch._compiled_launches
 
     # A mock launcher lacking ``pre_run_hooks`` (e.g. optimizer unit-test recorder) falls back cleanly.
     mock_calls: list = []

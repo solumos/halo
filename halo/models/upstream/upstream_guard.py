@@ -3,8 +3,11 @@ moved what it replaces fails at load."""
 
 import functools
 import inspect
+import weakref
 
 _LEGACY_CACHE_NAMES = ("past_key_values", "cache_params")
+
+_cache_name_by_fn: weakref.WeakKeyDictionary[object, str] = weakref.WeakKeyDictionary()
 
 
 def takes_legacy_cache_names(forward):
@@ -27,8 +30,20 @@ def takes_legacy_cache_names(forward):
 def resolve_cache_name(forward) -> str:
     """The keyword ``forward`` takes a cache under, and returns it under: ``cache`` on a forward transformers ships, else
     the legacy name a remote-code forward declares. A forward declaring none takes ``cache`` through ``**kwargs``."""
+    key = getattr(forward, "__func__", forward)
+    try:
+        cached = _cache_name_by_fn.get(key)
+    except TypeError:
+        cached = None
+    if cached is not None:
+        return cached
     parameters = inspect.signature(forward).parameters
-    return next((name for name in ("cache", *_LEGACY_CACHE_NAMES) if name in parameters), "cache")
+    name = next((candidate for candidate in ("cache", *_LEGACY_CACHE_NAMES) if candidate in parameters), "cache")
+    try:
+        _cache_name_by_fn[key] = name
+    except TypeError:
+        pass
+    return name
 
 
 def verify_upstream_parameters(function, expected: tuple[str, ...], patch: str) -> None:

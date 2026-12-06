@@ -14,10 +14,41 @@ _DEFAULT_CURRENT_STREAM = torch.cuda.current_stream
 _DEFAULT_CURRENT_DEVICE = torch.cuda.current_device
 _GET_RAW_STREAM = getattr(torch._C, "_cuda_getCurrentRawStream", None)
 _GET_DEVICE = getattr(torch._C, "_cuda_getDevice", None)
+_IS_COMPILING = torch.compiler.is_compiling
 _TRITON_RT_KNOBS = triton.knobs.runtime
 _TRITON_COMP_KNOBS = triton.knobs.compilation
+_ORIG_ENTER_HOOK = getattr(_TRITON_RT_KNOBS, "launch_enter_hook", None)
+_ORIG_EXIT_HOOK = getattr(_TRITON_RT_KNOBS, "launch_exit_hook", None)
+_ORIG_STAGES_HOOK = getattr(_TRITON_RT_KNOBS, "add_stages_inspection_hook", None)
 
 _compiled_launches: dict[tuple, tuple] = {}
+_enter_calls = (
+    ()
+    if _ORIG_ENTER_HOOK is None
+    else (
+        getattr(_ORIG_ENTER_HOOK, "calls", None)
+        if hasattr(_ORIG_ENTER_HOOK, "calls") and _ORIG_ENTER_HOOK.calls is not None
+        else True
+    )
+)
+_exit_calls = (
+    ()
+    if _ORIG_EXIT_HOOK is None
+    else (
+        getattr(_ORIG_EXIT_HOOK, "calls", None)
+        if hasattr(_ORIG_EXIT_HOOK, "calls") and _ORIG_EXIT_HOOK.calls is not None
+        else True
+    )
+)
+_stages_calls = (
+    ()
+    if _ORIG_STAGES_HOOK is None
+    else (
+        getattr(_ORIG_STAGES_HOOK, "calls", None)
+        if hasattr(_ORIG_STAGES_HOOK, "calls") and _ORIG_STAGES_HOOK.calls is not None
+        else True
+    )
+)
 
 
 def _hook_is_active(hook) -> bool:
@@ -32,6 +63,7 @@ def _direct_launch_allowed(jit_fn: JITFunction) -> bool:
     return not (
         rt.interpret
         or rt.debug
+        or _IS_COMPILING()
         or _hook_is_active(rt.launch_enter_hook)
         or _hook_is_active(rt.launch_exit_hook)
         or _hook_is_active(rt.add_stages_inspection_hook)
@@ -43,7 +75,13 @@ def _direct_launch_allowed(jit_fn: JITFunction) -> bool:
 def _globals_are_immutable(jit_fn: JITFunction) -> bool:
     if not jit_fn.used_global_vals:
         return True
-    return all(isinstance(val, (JITFunction, tl.constexpr)) for val, _ in jit_fn.used_global_vals.values())
+    return all(
+        isinstance(val, (JITFunction, tl.constexpr))
+        or bool(getattr(val, "__triton_builtin__", False))
+        or bool(getattr(val, "_triton_builtin", False))
+        or bool(getattr(val, "is_builtin", False))
+        for val, _ in jit_fn.used_global_vals.values()
+    )
 
 
 def _bound_prefix_matches(bound_vals: tuple, runtime_args: tuple) -> bool:
@@ -58,6 +96,12 @@ def _bound_prefix_matches(bound_vals: tuple, runtime_args: tuple) -> bool:
     return True
 
 
+def _evict_stale_device_cache(cached_dev_cache: object) -> None:
+    stale = [k for k, v in _compiled_launches.items() if v[-1] is cached_dev_cache]
+    for k in stale:
+        _compiled_launches.pop(k, None)
+
+
 def clear_triton_launch_cache() -> None:
     """Drop all cached direct-launch handles (for tests)."""
     _compiled_launches.clear()
@@ -65,7 +109,10 @@ def clear_triton_launch_cache() -> None:
 
 def _device_cache_live(jit_fn: JITFunction, device_index: int, cached_device_cache: object) -> bool:
     device_caches = getattr(jit_fn, "device_caches", None)
-    return device_caches is not None and device_caches.get(device_index) is cached_device_cache
+    if device_caches is None or device_caches.get(device_index) is not cached_device_cache:
+        return False
+    bins = cached_device_cache[0] if isinstance(cached_device_cache, (tuple, list)) and cached_device_cache else None
+    return bins is None or bool(bins)
 
 
 def try_direct_launch(
@@ -89,21 +136,34 @@ def try_direct_launch(
     if (
         rt.interpret
         or rt.debug
+        or _IS_COMPILING()
         or _TRITON_COMP_KNOBS.instrumentation_mode
         or getattr(jit_fn, "pre_run_hooks", True)
     ):
         return False
-    for hook in (rt.launch_enter_hook, rt.launch_exit_hook, rt.add_stages_inspection_hook):
-        if hook is not None:
-            calls = getattr(hook, "calls", None)
-            if calls is None or calls:
-                return False
+    if (
+        rt.launch_enter_hook is not _ORIG_ENTER_HOOK
+        or _enter_calls
+        or rt.launch_exit_hook is not _ORIG_EXIT_HOOK
+        or _exit_calls
+        or rt.add_stages_inspection_hook is not _ORIG_STAGES_HOOK
+        or _stages_calls
+    ) and (
+        _hook_is_active(rt.launch_enter_hook)
+        or _hook_is_active(rt.launch_exit_hook)
+        or _hook_is_active(rt.add_stages_inspection_hook)
+    ):
+        return False
     cur_dev = (
         _GET_DEVICE()
         if (_GET_DEVICE is not None and torch.cuda.current_device is _DEFAULT_CURRENT_DEVICE)
         else torch.cuda.current_device()
     )
-    if device_index != cur_dev or not _device_cache_live(jit_fn, device_index, entry[-1]):
+    if device_index != cur_dev:
+        return False
+    cached_dev = entry[-1]
+    if not _device_cache_live(jit_fn, device_index, cached_dev):
+        _evict_stale_device_cache(cached_dev)
         return False
     if gx <= 0 or gy <= 0 or gz <= 0:
         return True

@@ -337,5 +337,56 @@ def test_resolve_direct_flash_accepts_inert_and_single_doc_varlen_kwargs(monkeyp
     )
 
 
+def test_mla_kv_proj_fused_backward_matches_eager_for_single_and_multi_batch():
+    """Fused ``mla_kv_proj_qkv_rope_scale_expand`` matches eager ``F.linear`` + ``mla_qkv_rope_scale_expand``
+    for both ``B=1`` (``SINGLE_BATCH=True``) and ``B=2`` (``SINGLE_BATCH=False``) without copying ``dv``."""
+    probe = r"""
+import os
+os.environ["TRITON_INTERPRET"] = "1"
+import torch
+import torch.nn.functional as F
+from halo.kernels.mla_rotary import mla_kv_proj_qkv_rope_scale_expand, mla_qkv_rope_scale_expand
+
+torch.manual_seed(11)
+H, d_nope, d_rope, d_v, kv_rank = 8, 16, 16, 32, 24
+for bsz in (1, 2):
+    S = 5
+    q_ref = torch.randn(bsz, S, H, d_nope + d_rope, dtype=torch.bfloat16, requires_grad=True)
+    kv_ref = torch.randn(bsz, S, kv_rank, dtype=torch.bfloat16, requires_grad=True)
+    w_ref = torch.randn(H * (d_nope + d_v), kv_rank, dtype=torch.bfloat16, requires_grad=True)
+    kr_ref = torch.randn(bsz, S, d_rope, dtype=torch.bfloat16, requires_grad=True)
+    cos = torch.randn(bsz, S, d_rope, dtype=torch.bfloat16)
+    sin = torch.randn(bsz, S, d_rope, dtype=torch.bfloat16)
+    pos = torch.arange(S, dtype=torch.long).unsqueeze(0).expand(bsz, S).contiguous()
+
+    kv_b_ref = F.linear(kv_ref, w_ref).view(bsz, S, H, d_nope + d_v)
+    oq_r, ok_r, ov_r = mla_qkv_rope_scale_expand(
+        q_ref, kv_b_ref, kr_ref, cos, sin, pos,
+        d_nope=d_nope, d_rope=d_rope, d_v=d_v, beta=0.1, orig_max_pe=16384, interleave=True,
+    )
+    gq, gk, gv = torch.randn_like(oq_r), torch.randn_like(ok_r), torch.randn_like(ov_r)
+    ((oq_r * gq).sum() + (ok_r * gk).sum() + (ov_r * gv).sum()).backward()
+
+    q_f = q_ref.detach().clone().requires_grad_(True)
+    kv_f = kv_ref.detach().clone().requires_grad_(True)
+    w_f = w_ref.detach().clone().requires_grad_(True)
+    kr_f = kr_ref.detach().clone().requires_grad_(True)
+    oq_f, ok_f, ov_f = mla_kv_proj_qkv_rope_scale_expand(
+        q_f + 0, kv_f, w_f, kr_f, cos, sin, pos,
+        d_nope=d_nope, d_rope=d_rope, d_v=d_v, beta=0.1, orig_max_pe=16384, interleave=True,
+        in_place_q=True, zero_copy_v=True,
+    )
+    ((oq_f * gq).sum() + (ok_f * gk).sum() + (ov_f * gv).sum()).backward()
+
+    assert torch.equal(oq_f, oq_r) and torch.equal(ok_f, ok_r) and torch.equal(ov_f, ov_r)
+    assert torch.allclose(q_f.grad, q_ref.grad, atol=1e-2, rtol=1e-2)
+    assert torch.allclose(kv_f.grad, kv_ref.grad, atol=2e-2, rtol=2e-2)
+    assert torch.allclose(w_f.grad, w_ref.grad, atol=2e-2, rtol=2e-2)
+    assert torch.allclose(kr_f.grad, kr_ref.grad, atol=1e-2, rtol=1e-2)
+print("MLA_KV_PROJ_FUSED_PASS")
+"""
+    assert probe_findings(probe, "MLA_KV_PROJ_FUSED_PASS") == []
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

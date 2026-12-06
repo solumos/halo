@@ -15,7 +15,11 @@ from transformers import modeling_flash_attention_utils as flash_utils
 from transformers.integrations.flash_attention import flash_attention_forward
 
 from halo.env import env_flag
-from halo.kernels.mla_rotary import mla_qkv_rope_scale_expand, warm_mla_rotary_kernels
+from halo.kernels.mla_rotary import (
+    mla_kv_proj_qkv_rope_scale_expand,
+    mla_qkv_rope_scale_expand,
+    warm_mla_rotary_kernels,
+)
 from halo.kernels.rms_norm import (
     fused_dual_llama_rms_norm_split,
     residual_add_llama_rms_norm,
@@ -36,6 +40,7 @@ logger = logging.getLogger(__name__)
 
 _SUPPORTED_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 _MIN_FUSED_QKV_A_TOKENS = 1024
+_MIN_FUSED_KV_B_TOKENS = 4096
 _DIRECT_FLASH_IMPLS = frozenset({"flash_attention_4", "flash_attention_3", "flash_attention_2"})
 _INERT_DIRECT_FLASH_KWARGS = frozenset(
     {
@@ -178,6 +183,35 @@ def _can_fuse_qkv_a_norms(module: nn.Module, qkv_a: torch.Tensor) -> bool:
         and w_kv.shape[0] == d_kv
         and supports_fused_rms_norm(qkv_a, w_q)
         and supports_fused_rms_norm(qkv_a, w_kv)
+    )
+
+
+def _can_fuse_kv_b_proj(
+    module, kv_normed: torch.Tensor, q_states: torch.Tensor, batch_size: int, seq_length: int
+) -> bool:
+    """True when ``kv_b_proj`` can fuse with MLA backward to eliminate the ``dv`` packing copy into ``dkv_b``."""
+    if batch_size * seq_length < _MIN_FUSED_KV_B_TOKENS or not torch.is_grad_enabled():
+        return False
+    kv_b_proj = module.kv_b_proj
+    if type(kv_b_proj) is not nn.Linear or kv_b_proj.bias is not None or not _has_no_hooks(kv_b_proj):
+        return False
+    w = kv_b_proj.weight
+    if (
+        type(w) is not torch.Tensor
+        or not w.is_cuda
+        or not kv_normed.is_cuda
+        or not w.is_contiguous()
+        or not kv_normed.is_contiguous()
+        or w.dtype != kv_normed.dtype
+        or w.dtype != q_states.dtype
+        or w.dtype not in _SUPPORTED_DTYPES
+    ):
+        return False
+    if torch.is_autocast_enabled() and w.dtype != torch.get_autocast_dtype("cuda"):
+        return False
+    return (
+        w.shape[0] == q_states.shape[2] * (module.qk_nope_head_dim + module.v_head_dim)
+        and w.shape[1] == kv_normed.shape[-1]
     )
 
 
@@ -324,9 +358,6 @@ def _build_forward(original):
             kv_pass, k_rot = torch.split(compressed_kv, [self.kv_lora_rank, self.qk_rope_head_dim], dim=-1)
             kv_normed = self.kv_a_layernorm(kv_pass)
         q_states = q_states.view(batch_size, seq_length, -1, self.qk_head_dim)
-        kv_b = self.kv_b_proj(kv_normed).view(
-            batch_size, seq_length, -1, self.qk_nope_head_dim + self.v_head_dim
-        )
 
         cos, sin = position_embeddings
         beta, orig_max_pe = scale_params
@@ -342,30 +373,56 @@ def _build_forward(original):
             and q_states.is_contiguous()
             and not (q_states.requires_grad and q_states.is_leaf)
         )
-        # Direct dense FlashAttention reads 16B-aligned strided V views natively without copying V.
-        zero_copy_v = (
-            direct_flash is not None
-            and kv_b.is_contiguous()
-            and self.qk_nope_head_dim % 8 == 0
-            and self.v_head_dim % 8 == 0
-        )
-
-        query_states, key_states, value_states = mla_qkv_rope_scale_expand(
-            q_states,
-            kv_b,
-            k_rot,
-            cos,
-            sin,
-            position_ids,
-            d_nope=self.qk_nope_head_dim,
-            d_rope=self.qk_rope_head_dim,
-            d_v=self.v_head_dim,
-            beta=beta,
-            orig_max_pe=orig_max_pe,
-            interleave=interleave,
-            in_place_q=in_place_q,
-            zero_copy_v=zero_copy_v,
-        )
+        if _can_fuse_kv_b_proj(self, kv_normed, q_states, batch_size, seq_length):
+            zero_copy_v = (
+                direct_flash is not None
+                and self.qk_nope_head_dim % 8 == 0
+                and self.v_head_dim % 8 == 0
+            )
+            query_states, key_states, value_states = mla_kv_proj_qkv_rope_scale_expand(
+                q_states,
+                kv_normed,
+                self.kv_b_proj.weight,
+                k_rot,
+                cos,
+                sin,
+                position_ids,
+                d_nope=self.qk_nope_head_dim,
+                d_rope=self.qk_rope_head_dim,
+                d_v=self.v_head_dim,
+                beta=beta,
+                orig_max_pe=orig_max_pe,
+                interleave=interleave,
+                in_place_q=in_place_q,
+                zero_copy_v=zero_copy_v,
+            )
+        else:
+            kv_b = self.kv_b_proj(kv_normed).view(
+                batch_size, seq_length, -1, self.qk_nope_head_dim + self.v_head_dim
+            )
+            # Direct dense FlashAttention reads 16B-aligned strided V views natively without copying V.
+            zero_copy_v = (
+                direct_flash is not None
+                and kv_b.is_contiguous()
+                and self.qk_nope_head_dim % 8 == 0
+                and self.v_head_dim % 8 == 0
+            )
+            query_states, key_states, value_states = mla_qkv_rope_scale_expand(
+                q_states,
+                kv_b,
+                k_rot,
+                cos,
+                sin,
+                position_ids,
+                d_nope=self.qk_nope_head_dim,
+                d_rope=self.qk_rope_head_dim,
+                d_v=self.v_head_dim,
+                beta=beta,
+                orig_max_pe=orig_max_pe,
+                interleave=interleave,
+                in_place_q=in_place_q,
+                zero_copy_v=zero_copy_v,
+            )
         if direct_flash is not None:
             flash_fn, call_kwargs = direct_flash
             attn_output = flash_fn(query_states, key_states, value_states, **call_kwargs)
