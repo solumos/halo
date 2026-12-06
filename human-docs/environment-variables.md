@@ -89,6 +89,8 @@ the default.
   - `HALO_QSA_KERNEL=off`: the QSA layers of Qwen3.8-Flash-Next, which go back
     to tiled SDPA.
   - `HALO_GATED_RESIDUAL_KERNELS=0`: the gated residuals of Qwen3.8-Flash-Next.
+  - `HALO_MAMBA2_SSD_KERNEL=0`, `HALO_GROUPED_GATED_RMSNORM=0`, `HALO_FUSED_RELU2=0`:
+    the Nemotron-H Mamba-2 SSD scan, grouped gated RMSNorm and `relu2` kernels.
   - `HALO_FLEX_SLIDING=0` on every rank: FlexAttention on SDPA runs of
     sliding-window models such as Gemma 4 and Step-3.7. A `full_determinism`
     run of such a model on more than one GPU needs it too.

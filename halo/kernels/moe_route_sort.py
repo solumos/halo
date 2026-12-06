@@ -16,6 +16,7 @@ _BLOCK_SLOTS = 1024
 _LANE_BITS = (_BLOCK_SLOTS - 1).bit_length()
 # Elements of one scan tile, blocks x padded local experts.
 _SCAN_TILE = 2048
+_SCATTER_BLOCK = 1024
 RECEIVE_COUNTS_DISAGREE = "DeepEP receive counts disagree with the received expert ids"
 # At ep_size 1 no dispatch pads, so an id outside the local range came from the routing itself.
 NONLOCAL_EXPERT_ID_MESSAGE = (
@@ -103,12 +104,19 @@ def _place_kernel(
 ):
     lane, slot, exists, expert, local = _block_slots(experts_ptr, n_rows, n_local, TOP_K, K_PAD, ROWS)
     pid = tl.program_id(0).to(tl.int64)
-    # The block's slots by expert, in slot order within one: (expert, lane) packed in one int64 and sorted, the
-    # non-local slots keyed past every expert. A sorted lane's position is its index ``lane``.
-    key = tl.where(local, expert, n_local).to(tl.int64)
-    packed = tl.sort((key << LANE_BITS) | lane.to(tl.int64))
-    s_key = packed >> LANE_BITS
-    s_lane = packed - (s_key << LANE_BITS)
+    # The block's slots by expert, in slot order within one: (expert, lane) packed and sorted, the non-local slots
+    # keyed past every expert. Use int32 bitonic sort whenever every local expert plus sentinel fits below the sign
+    # bit (E_PAD <= 2**(30 - LANE_BITS)), halving sort register/shuffle pressure with zero overflow risk.
+    if E_PAD <= (1 << (30 - LANE_BITS)):
+        key32 = tl.where(local, expert, n_local).to(tl.int32)
+        packed32 = tl.sort((key32 << LANE_BITS) | lane.to(tl.int32))
+        s_key = (packed32 >> LANE_BITS).to(tl.int64)
+        s_lane = (packed32 & ((1 << LANE_BITS) - 1)).to(tl.int64)
+    else:
+        key = tl.where(local, expert, n_local).to(tl.int64)
+        packed = tl.sort((key << LANE_BITS) | lane.to(tl.int64))
+        s_key = packed >> LANE_BITS
+        s_lane = packed - (s_key << LANE_BITS)
     s_local = s_key < n_local
     shift = tl.load(shift_ptr + pid * E_PAD + s_key, mask=s_local, other=0).to(tl.int64)
     s_dest = tl.where(s_local, shift + lane, n_valid)
@@ -125,12 +133,35 @@ def _place_kernel(
     tl.store(inv_map_ptr + tl.reshape(slot, ROWS, K_PAD), row_dest, mask=tl.reshape(exists, ROWS, K_PAD))
 
 
+@triton.jit(do_not_specialize=["n_slots", "n_valid"])
+def _scatter_sorted_weights_kernel(
+    weights_ptr,
+    dest_ptr,
+    sorted_weight_ptr,
+    n_slots,
+    n_valid,
+    BLOCK: tl.constexpr,
+):
+    # Pass-2 GC replay: every local slot's dest[slot] is unique in [0, n_valid); remote slots hold n_valid and skip.
+    idx = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    in_bounds = idx < n_slots
+    d = tl.load(dest_ptr + idx, mask=in_bounds, other=n_valid).to(tl.int64)
+    valid = in_bounds & (d < n_valid)
+    w = tl.load(weights_ptr + idx, mask=valid, other=0.0)
+    tl.store(sorted_weight_ptr + d, w, mask=valid)
+
+
 class _CountingSort(torch.autograd.Function):
     """Only the gate weights carry a gradient, each slot's read back at its sorted position."""
 
     @staticmethod
     def forward(
-        ctx, weights: torch.Tensor, experts: torch.Tensor, num_local_experts: int, counts: tuple[int, ...] | None
+        ctx,
+        weights: torch.Tensor,
+        experts: torch.Tensor,
+        num_local_experts: int,
+        counts: tuple[int, ...] | None,
+        return_dest: bool = False,
     ):
         n_rows, top_k = experts.shape
         device = experts.device
@@ -173,20 +204,56 @@ class _CountingSort(torch.autograd.Function):
         )
         ctx.save_for_backward(dest)
         ctx.weights_shape = weights.shape
+        ctx.num_inputs = len(ctx.needs_input_grad)
+        if return_dest:
+            ctx.mark_non_differentiable(sorted_token_idx, sorted_expert_ids, offs, inv_map, dest)
+            ctx.set_materialize_grads(False)
+            return sorted_token_idx, sorted_weights, sorted_expert_ids, offs, inv_map, dest
         ctx.mark_non_differentiable(sorted_token_idx, sorted_expert_ids, offs, inv_map)
         # The integer outputs take no gradient; materialized, each would cost a zero-fill in every backward.
         ctx.set_materialize_grads(False)
         return sorted_token_idx, sorted_weights, sorted_expert_ids, offs, inv_map
 
     @staticmethod
-    def backward(ctx, _token_grad, sorted_weights_grad, _expert_grad, _offs_grad, _inv_map_grad):
+    def backward(ctx, _token_grad, sorted_weights_grad, _expert_grad, _offs_grad, _inv_map_grad, _dest_grad=None):
         if sorted_weights_grad is None:
-            return None, None, None, None
+            return (None,) * ctx.num_inputs
         (dest,) = ctx.saved_tensors
         # The zero padded on at n_valid is every non-local slot's gradient. gather, as index_select takes a separate
         # kernel for an index of up to 16 rows: one kernel at every receive size, loaded by the warm-up.
         grad = F.pad(sorted_weights_grad, (0, 1)).gather(0, dest)
-        return grad.view(ctx.weights_shape), None, None, None
+        return (grad.view(ctx.weights_shape), None, None, None, None)[: ctx.num_inputs]
+
+
+class _ReplaySortedWeights(torch.autograd.Function):
+    """Pass-2 GC replay of ``sorted_weights`` from live ``weights`` and Pass-1's ``dest`` map. Saves the same single
+    ``dest`` tensor as :class:`_CountingSort`, keeping saved-tensor counts identical under non-reentrant GC."""
+
+    @staticmethod
+    def forward(ctx, weights: torch.Tensor, dest: torch.Tensor, n_valid: int) -> torch.Tensor:
+        weights_c = weights.contiguous()
+        sorted_weights = torch.empty(n_valid, dtype=weights_c.dtype, device=weights_c.device)
+        if n_valid > 0 and dest.numel() > 0:
+            if weights_c.is_cuda:
+                n_slots = dest.numel()
+                _scatter_sorted_weights_kernel[(triton.cdiv(n_slots, _SCATTER_BLOCK),)](
+                    weights_c, dest, sorted_weights, n_slots, n_valid, BLOCK=_SCATTER_BLOCK
+                )
+            else:
+                flat = weights_c.reshape(-1)
+                valid = dest < n_valid
+                sorted_weights[dest[valid].long()] = flat[valid]
+        ctx.save_for_backward(dest)
+        ctx.weights_shape = weights.shape
+        return sorted_weights
+
+    @staticmethod
+    def backward(ctx, sorted_weights_grad: torch.Tensor):
+        if sorted_weights_grad is None:
+            return None, None, None
+        (dest,) = ctx.saved_tensors
+        grad = F.pad(sorted_weights_grad, (0, 1)).gather(0, dest)
+        return grad.view(ctx.weights_shape), None, None
 
 
 # Eager under torch.compile, as its kernels are already fused and, traced, the host counts would become graph inputs
@@ -198,25 +265,40 @@ def _counting_sort(
     return _CountingSort.apply(weights, experts, num_local_experts, counts)
 
 
-def _argsort_routing(
+@torch.compiler.disable
+def _counting_sort_with_dest(
     experts: torch.Tensor, weights: torch.Tensor, num_local_experts: int, counts: tuple[int, ...] | None
+):
+    return _CountingSort.apply(weights, experts, num_local_experts, counts, True)
+
+
+def _argsort_routing(
+    experts: torch.Tensor,
+    weights: torch.Tensor,
+    num_local_experts: int,
+    counts: tuple[int, ...] | None,
+    *,
+    return_dest: bool = False,
 ):
     """``counts`` sizes the compaction, None when every id is local."""
     n_rows, top_k = experts.shape
     flat_experts = experts.reshape(-1)
-    flat_weights = weights.reshape(-1)
+    flat_weights = None if return_dest else weights.reshape(-1)
     flat_token_idx = torch.arange(n_rows, device=experts.device).unsqueeze(1).expand(-1, top_k).reshape(-1)
     valid = (flat_experts >= 0) & (flat_experts < num_local_experts)
     if counts is None:
         # An id outside the range would be sorted in as an expert of its own, misaligning the groups.
         torch._assert_async(valid.all(), NONLOCAL_EXPERT_ID_MESSAGE)
+        valid_idx = None
+        num_valid = n_rows * top_k
     else:
         num_valid = sum(counts)
         # A count that disagrees with the received ids would silently truncate or -1-pad the compaction.
         torch._assert_async(valid.sum() == num_valid, RECEIVE_COUNTS_DISAGREE)
         valid_idx = torch.nonzero_static(valid, size=num_valid).squeeze(1)
         flat_experts = flat_experts[valid_idx]
-        flat_weights = flat_weights[valid_idx]
+        if flat_weights is not None:
+            flat_weights = flat_weights[valid_idx]
         flat_token_idx = flat_token_idx[valid_idx]
     order = torch.argsort(flat_experts, stable=True)
     sorted_expert_ids = flat_experts[order]
@@ -224,7 +306,26 @@ def _argsort_routing(
     # unique_consecutive(return_counts=True) would size its output from the run count.
     offs = torch.cumsum(sync_free_bincount(sorted_expert_ids, num_local_experts, dtype=torch.long), 0).to(torch.int32)
     inv_map = build_inv_map(sorted_token_idx, n_rows, top_k)
-    return sorted_token_idx, flat_weights[order], sorted_expert_ids, offs, inv_map
+    if not return_dest:
+        return sorted_token_idx, flat_weights[order], sorted_expert_ids, offs, inv_map
+    dest = torch.full((n_rows * top_k,), num_valid, dtype=torch.int32, device=experts.device)
+    src_slots = order if valid_idx is None else valid_idx[order]
+    dest[src_slots] = torch.arange(num_valid, dtype=torch.int32, device=experts.device)
+    # Route weights through _ReplaySortedWeights so CPU Pass 1 saves the same single `dest` tensor as Pass 2
+    # (matching CUDA _CountingSort under non-reentrant checkpointing).
+    return (
+        sorted_token_idx,
+        _ReplaySortedWeights.apply(weights, dest, num_valid),
+        sorted_expert_ids,
+        offs,
+        inv_map,
+        dest,
+    )
+
+
+def _validate_counts(counts: tuple[int, ...] | None, num_local_experts: int) -> None:
+    if counts is not None and len(counts) != num_local_experts:
+        raise ValueError(f"{len(counts)} receive counts for {num_local_experts} local experts")
 
 
 def sort_routing_by_expert(
@@ -236,11 +337,27 @@ def sort_routing_by_expert(
     take only unspecialized launch scalars, so one compile serves every receive, where the torch argsort picks kernels
     by slot count. A per-sort copy of the counts would stage through a pinned host block and grow the pinned pool. Both
     paths return the same integers in the same order."""
-    if counts is not None and len(counts) != num_local_experts:
-        raise ValueError(f"{len(counts)} receive counts for {num_local_experts} local experts")
+    _validate_counts(counts, num_local_experts)
     if experts.is_cuda:
         return _counting_sort(experts, weights, num_local_experts, counts)
     return _argsort_routing(experts, weights, num_local_experts, counts)
+
+
+def sort_routing_by_expert_with_replay(
+    experts: torch.Tensor, weights: torch.Tensor, num_local_experts: int, counts: tuple[int, ...] | None
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Like :func:`sort_routing_by_expert`, also returning the int32 ``dest`` scatter map so a checkpoint recompute can
+    gather live ``weights`` via :func:`replay_sorted_weights` without re-running the histogram/scan/place sort."""
+    _validate_counts(counts, num_local_experts)
+    if experts.is_cuda:
+        return _counting_sort_with_dest(experts, weights, num_local_experts, counts)
+    return _argsort_routing(experts, weights, num_local_experts, counts, return_dest=True)
+
+
+@torch.compiler.disable
+def replay_sorted_weights(weights: torch.Tensor, dest: torch.Tensor, n_valid: int) -> torch.Tensor:
+    """Gather ``sorted_weights`` from live ``weights`` using Pass-1's ``dest`` map while preserving weight gradients."""
+    return _ReplaySortedWeights.apply(weights, dest, n_valid)
 
 
 def warm_route_sort_kernels(top_k: int, num_local_experts: int, device: torch.device) -> None:
@@ -252,3 +369,6 @@ def warm_route_sort_kernels(top_k: int, num_local_experts: int, device: torch.de
     counts = (top_k,) + (0,) * (num_local_experts - 1)
     sorted_weights = sort_routing_by_expert(experts, weights, num_local_experts, counts)[1]
     torch.autograd.grad(sorted_weights.sum(), weights)
+    dest = torch.arange(top_k, dtype=torch.int32, device=device)
+    replayed = replay_sorted_weights(weights, dest, top_k)
+    torch.autograd.grad(replayed.sum(), weights)

@@ -6,6 +6,7 @@ from __future__ import annotations
 import functools
 import inspect
 from collections.abc import Callable
+from types import MethodType
 
 import torch
 import torch.nn as nn
@@ -31,8 +32,11 @@ from liger_kernel.transformers.model.loss_utils import (
 )
 from liger_kernel.transformers.model.output_classes import LigerMoeCausalLMOutputWithPast
 from transformers.loss import loss_utils
+from triton.language.extra.libdevice import tanh as _libdevice_tanh
 
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX, chunked_token_sum, cross_entropy_sum, logit_chunk_rows
+from halo.kernels.triton_launch import launch_triton_kernel
+from halo.models.attention.backend_setup import ensure_flash_mask_memo, resolve_flash_mask_check
 from halo.models.head_transform import HeadTransform, resolve_head_transform, resolve_head_transform_spec
 from halo.models.introspection.config_access import get_config_field
 from halo.models.introspection.unwrapping import base_transformers_model
@@ -40,12 +44,67 @@ from halo.models.upstream.upstream_guard import resolve_cache_name, takes_legacy
 
 # Captured before any patch so the CPU / unsupported-kwarg fallback below cannot recurse.
 _TORCH_CROSS_ENTROPY = F.cross_entropy
-# Transient logits budget for sync-free FLCE: bounded <= 512 MiB so 131k-262k vocabularies run 1024-2048-row chunks
-# (8-16x fewer grad_weight HBM passes than upstream's chunk_mem_const=1 while staying <=0.5 GiB transient peak).
+# Transient logits budget for sync-free FLCE: up to 1 GiB (2 GiB when lm_head is frozen on roomy GPUs) when VRAM
+# headroom is ample, stepping down to 256/128 MiB under tight memory so peak-headroom runs never OOM at the loss step.
 _FLCE_LOGITS_BUDGET_BYTES = 512 * 1024 * 1024
+_FLCE_LOW_VRAM_BUDGET_BYTES = 256 * 1024 * 1024
+_FLCE_TIGHT_VRAM_BUDGET_BYTES = 128 * 1024 * 1024
+_FLCE_LOW_VRAM_MIN_FREE_BYTES = 1536 * 1024 * 1024
+_FLCE_TIGHT_VRAM_MIN_FREE_BYTES = 768 * 1024 * 1024
+_FLCE_LARGE_VRAM_LOGITS_BUDGET_BYTES = 1024 * 1024 * 1024
+_FLCE_LARGE_VRAM_MIN_FREE_BYTES = 3 * 1024 * 1024 * 1024
+_FLCE_LARGE_VRAM_THRESHOLD_BYTES = 140 * 1024**3
+_FLCE_XL_VRAM_LOGITS_BUDGET_BYTES = 2048 * 1024 * 1024
+_FLCE_XL_VRAM_MIN_FREE_BYTES = 6 * 1024 * 1024 * 1024
+_FLCE_XL_VRAM_THRESHOLD_BYTES = 220 * 1024**3
+_FLCE_COMPACT_MIN_ROWS = 256
+_FLCE_COMPACT_MAX_ACTIVE_RATIO = 0.90
 _FLCE_APPLICABLE_PARAMS = frozenset(inspect.signature(_UPSTREAM_FLCE).parameters)
 _SCALE_BLOCK_SIZE = 4096
 _SCALE_COLS_PER_CTA = 16384
+# 8192 cols / 256 threads (num_warps=8) = 32 elems/thread, avoiding register spills under softcap on SM90/SM100/SM103.
+_SOFTCAP_CE_BLOCK_SIZE = 8192
+_LOG2E = tl.constexpr(1.4426950408889634)
+_UPSTREAM_LCE_HOIST_ATTR = "_halo_upstream_lce_hoist"
+
+# Single-step handoff from an upstream Liger ``lce_forward`` pre-forward hoist into ``liger_fused_linear_cross_entropy``,
+# keyed on ``(data_ptr, numel, device)`` and cleared in ``finally`` so a stale entry can never match another tensor.
+_stashed_precomputed_active: tuple[int, int, torch.device, torch.Tensor | None, int | None] | None = None
+
+
+@functools.cache
+def _device_total_memory(device_index: int) -> int:
+    return torch.cuda.get_device_properties(device_index).total_memory
+
+
+def _flce_logits_budget_bytes(device_index: int, *, weight_requires_grad: bool = True) -> int:
+    try:
+        free_mem, _ = torch.cuda.mem_get_info(device_index)
+    except RuntimeError:
+        free_mem = None
+    if free_mem is not None:
+        if free_mem < _FLCE_TIGHT_VRAM_MIN_FREE_BYTES:
+            return _FLCE_TIGHT_VRAM_BUDGET_BYTES
+        if free_mem < _FLCE_LOW_VRAM_MIN_FREE_BYTES:
+            return _FLCE_LOW_VRAM_BUDGET_BYTES
+        if not weight_requires_grad:
+            if free_mem >= _FLCE_XL_VRAM_MIN_FREE_BYTES:
+                return _FLCE_XL_VRAM_LOGITS_BUDGET_BYTES
+            if free_mem >= _FLCE_LARGE_VRAM_MIN_FREE_BYTES:
+                return _FLCE_LARGE_VRAM_LOGITS_BUDGET_BYTES
+            return _FLCE_LOGITS_BUDGET_BYTES
+        total_mem = _device_total_memory(device_index)
+        if total_mem >= _FLCE_XL_VRAM_THRESHOLD_BYTES and free_mem >= _FLCE_XL_VRAM_MIN_FREE_BYTES:
+            return _FLCE_XL_VRAM_LOGITS_BUDGET_BYTES
+        if total_mem >= _FLCE_LARGE_VRAM_THRESHOLD_BYTES and free_mem >= _FLCE_LARGE_VRAM_MIN_FREE_BYTES:
+            return _FLCE_LARGE_VRAM_LOGITS_BUDGET_BYTES
+        return _FLCE_LOGITS_BUDGET_BYTES
+    total_mem = _device_total_memory(device_index)
+    if total_mem >= _FLCE_XL_VRAM_THRESHOLD_BYTES:
+        return _FLCE_XL_VRAM_LOGITS_BUDGET_BYTES
+    if total_mem >= _FLCE_LARGE_VRAM_THRESHOLD_BYTES:
+        return _FLCE_LARGE_VRAM_LOGITS_BUDGET_BYTES
+    return _FLCE_LOGITS_BUDGET_BYTES
 
 
 @functools.cache
@@ -99,7 +158,7 @@ def _scale_rows_skip_ignored_kernel(
         tl.store(row_ptr + cols, (val.to(tl.float32) * scale).to(val.dtype), mask=mask)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["n_elements"])
 def _scale_flat_kernel(
     x_ptr,
     scale_ptr,
@@ -114,8 +173,76 @@ def _scale_flat_kernel(
     for start in range(base, end, BLOCK_SIZE):
         offs = start + tl.arange(0, BLOCK_SIZE)
         mask = offs < end
-        val = tl.load(x_ptr + offs, mask=mask)
+        val = tl.load(x_ptr + offs, mask=mask, eviction_policy="evict_first")
         tl.store(x_ptr + offs, (val.to(tl.float32) * scale).to(val.dtype), mask=mask)
+
+
+@triton.jit
+def _scale_scatter_rows_kernel(
+    src_ptr,
+    src_stride,
+    dst_ptr,
+    dst_stride,
+    idx_ptr,
+    scale_ptr,
+    n_cols,
+    COLS_PER_CTA: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+):
+    """Read compacted active rows, scale by a 0-D fp32 scalar, and scatter into a zeroed full ``grad_input``."""
+    row = tl.program_id(0).to(tl.int64)
+    dst_row = tl.load(idx_ptr + row).to(tl.int64)
+    scale = tl.load(scale_ptr).to(tl.float32)
+    col_start = tl.program_id(1).to(tl.int64) * COLS_PER_CTA
+    col_end = tl.minimum(col_start + COLS_PER_CTA, n_cols)
+    src_row_ptr = src_ptr + row * src_stride
+    dst_row_ptr = dst_ptr + dst_row * dst_stride
+    for start in range(col_start, col_end, BLOCK_SIZE):
+        cols = start + tl.arange(0, BLOCK_SIZE)
+        mask = cols < col_end
+        val = tl.load(src_row_ptr + cols, mask=mask, eviction_policy="evict_first")
+        tl.store(dst_row_ptr + cols, (val.to(tl.float32) * scale).to(val.dtype), mask=mask)
+
+
+def _scale_and_scatter_rows(
+    src: torch.Tensor, active_idx: torch.Tensor, scale: torch.Tensor, n_rows: int
+) -> torch.Tensor:
+    n_active, n_cols = src.shape
+    full = torch.zeros((n_rows, n_cols), dtype=src.dtype, device=src.device)
+    if n_active == 0 or n_cols == 0:
+        return full
+    block_size = min(_SCALE_BLOCK_SIZE, triton.next_power_of_2(n_cols))
+    cols_per_cta = _SCALE_COLS_PER_CTA if n_cols > _SCALE_BLOCK_SIZE else block_size
+    n_col_ctas = triton.cdiv(n_cols, cols_per_cta)
+    n_warps = _mul_num_warps(block_size)
+    src_stride = src.stride(-2)
+    full_stride = full.stride(-2)
+    dev_idx = (src.device.index or 0) if src.device.type == "cuda" else -1
+    launch_triton_kernel(
+        _scale_scatter_rows_kernel,
+        (n_active, n_col_ctas),
+        (
+            _scale_scatter_rows_kernel,
+            dev_idx,
+            src.dtype,
+            active_idx.dtype,
+            scale.dtype,
+            (src_stride & 15) == 0,
+            src_stride == 1,
+            (full_stride & 15) == 0,
+            full_stride == 1,
+            (n_cols & 15) == 0,
+            n_cols == 1,
+            cols_per_cta,
+            block_size,
+            n_warps,
+        ),
+        dev_idx,
+        (src.data_ptr() | full.data_ptr() | active_idx.data_ptr() | scale.data_ptr()) & 15,
+        (src, src_stride, full, full_stride, active_idx, scale, n_cols),
+        {"COLS_PER_CTA": cols_per_cta, "BLOCK_SIZE": block_size, "num_warps": n_warps},
+    )
+    return full
 
 
 def _scale_rows_skip_ignored(
@@ -148,13 +275,16 @@ def _scale_flat_or_2d(tensor: torch.Tensor, scale: torch.Tensor) -> None:
         n_elements = tensor.numel()
         block_size = min(_SCALE_BLOCK_SIZE, triton.next_power_of_2(n_elements))
         elems_per_cta = _SCALE_COLS_PER_CTA if n_elements > _SCALE_BLOCK_SIZE else block_size
-        _scale_flat_kernel[(triton.cdiv(n_elements, elems_per_cta),)](
-            tensor,
-            scale,
-            n_elements,
-            ELEMS_PER_CTA=elems_per_cta,
-            BLOCK_SIZE=block_size,
-            num_warps=_mul_num_warps(block_size),
+        n_warps = _mul_num_warps(block_size)
+        dev_idx = (tensor.device.index or 0) if tensor.device.type == "cuda" else -1
+        launch_triton_kernel(
+            _scale_flat_kernel,
+            (triton.cdiv(n_elements, elems_per_cta),),
+            (_scale_flat_kernel, dev_idx, tensor.dtype, scale.dtype, elems_per_cta, block_size, n_warps),
+            dev_idx,
+            ((tensor.data_ptr() | scale.data_ptr()) & 15) | (n_elements >> 31),
+            (tensor, scale, n_elements),
+            {"ELEMS_PER_CTA": elems_per_cta, "BLOCK_SIZE": block_size, "num_warps": n_warps},
         )
         return
     rows, cols = tensor.shape
@@ -183,10 +313,12 @@ def _supports_mm_out(x: torch.Tensor, weight: torch.Tensor) -> bool:
     return True
 
 
-def _flce_chunk_size(n_rows: int, hidden: int, vocab: int, elem_size: int) -> int:
+def _flce_chunk_size(
+    n_rows: int, hidden: int, vocab: int, elem_size: int, budget_bytes: int = _FLCE_LOGITS_BUDGET_BYTES
+) -> int:
     inc_factor = triton.cdiv(vocab, hidden)
     base = triton.next_power_of_2(triton.cdiv(n_rows, inc_factor))
-    budget_rows = max(1, _FLCE_LOGITS_BUDGET_BYTES // max(1, vocab * elem_size))
+    budget_rows = max(1, budget_bytes // max(1, vocab * elem_size))
     aligned_budget = (budget_rows // 128) * 128 if budget_rows >= 128 else budget_rows
     max_chunk = max(base, aligned_budget)
     if max_chunk >= n_rows:
@@ -194,6 +326,17 @@ def _flce_chunk_size(n_rows: int, hidden: int, vocab: int, elem_size: int) -> in
     n_chunks = triton.cdiv(n_rows, max_chunk)
     balanced = triton.cdiv(n_rows, n_chunks)
     return min(n_rows, triton.cdiv(balanced, 128) * 128 if balanced >= 128 else balanced)
+
+
+def _select_active_rows(target: torch.Tensor, ignore_index: int) -> tuple[torch.Tensor | None, int | None]:
+    """Return ``(active_idx, n_valid)`` when active-row compaction is allowed, else ``(None, None)`` to stay
+    strictly sync-free (under ``set_sync_debug_mode``, CUDA graph capture, or small batches)."""
+    if target.size(0) < _FLCE_COMPACT_MIN_ROWS:
+        return None, None
+    if target.is_cuda and (torch.cuda.get_sync_debug_mode() != 0 or torch.cuda.is_current_stream_capturing()):
+        return None, None
+    active_idx = torch.nonzero(target != ignore_index, as_tuple=False).squeeze(-1)
+    return active_idx, active_idx.size(0)
 
 
 class _SyncFreeLigerCrossEntropy(torch.autograd.Function):
@@ -271,6 +414,180 @@ class _SyncFreeLigerCrossEntropy(torch.autograd.Function):
         return grad_logits, None, None, None
 
 
+@triton.jit
+def _softcap_scale_ce_kernel(
+    X_ptr,
+    X_stride,
+    Y_ptr,
+    Y_stride,
+    loss_ptr,
+    loss_stride,
+    token_accuracy_ptr,
+    token_accuracy_stride,
+    predicted_tokens_ptr,
+    predicted_tokens_stride,
+    n_cols,
+    ignore_index,
+    softcap,
+    logit_scale,
+    inv_softcap,
+    HAS_SOFTCAP: tl.constexpr,
+    HAS_LOGIT_SCALE: tl.constexpr,
+    NO_IGNORE: tl.constexpr,
+    EVEN_COLS: tl.constexpr,
+    RETURN_TOKEN_ACCURACY: tl.constexpr,
+    RETURN_PREDICTED_TOKENS: tl.constexpr,
+    HAS_GRADIENTS: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+):
+    """Spill-free online-softmax cross-entropy kernel for both plain and softcapped/scaled logits
+    (``c * tanh(x * s / c)``). Omits the outer ``logit_scale`` factor from written ``d_logits`` so the caller folds it
+    once into the backward 0-D scalar ``scale``."""
+    row = tl.program_id(0).to(tl.int64)
+    row_ptr = X_ptr + row * X_stride
+    x_dtype = X_ptr.dtype.element_ty
+    y = tl.load(Y_ptr + row * Y_stride).to(tl.int32)
+    if not NO_IGNORE:  # noqa: SIM102
+        if y == ignore_index:
+            tl.store(loss_ptr + row * loss_stride, 0.0)
+            if RETURN_TOKEN_ACCURACY:
+                tl.store(token_accuracy_ptr + row * token_accuracy_stride, 0.0)
+            if RETURN_PREDICTED_TOKENS:
+                tl.store(predicted_tokens_ptr + row * predicted_tokens_stride, -1)
+            if HAS_GRADIENTS:
+                zeros = tl.zeros((BLOCK_SIZE,), dtype=x_dtype)
+                for start in range(0, n_cols, BLOCK_SIZE):
+                    cols = start + tl.arange(0, BLOCK_SIZE)
+                    if EVEN_COLS:
+                        tl.store(row_ptr + cols, zeros)
+                    else:
+                        tl.store(row_ptr + cols, zeros, mask=cols < n_cols)
+            return
+
+    x_y = tl.load(row_ptr + y).to(tl.float32)
+    if HAS_SOFTCAP:
+        x_y_eff = softcap * _libdevice_tanh(x_y * inv_softcap)
+    elif HAS_LOGIT_SCALE:
+        x_y_eff = x_y * logit_scale
+    else:
+        x_y_eff = x_y
+
+    m = -float("inf")
+    d = 0.0
+    if RETURN_PREDICTED_TOKENS:
+        arg_best = tl.zeros((), dtype=tl.int32)
+    elif RETURN_TOKEN_ACCURACY:
+        # A NaN target logit cannot satisfy either comparison below; mark it beaten so accuracy stays 0.0.
+        y_beaten = tl.where(x_y_eff != x_y_eff, 1, 0).to(tl.int32)
+    for start in range(0, n_cols, BLOCK_SIZE):
+        cols = start + tl.arange(0, BLOCK_SIZE)
+        if EVEN_COLS:
+            x = tl.load(row_ptr + cols).to(tl.float32)
+            if HAS_SOFTCAP:
+                x_masked = softcap * _libdevice_tanh(x * inv_softcap)
+            elif HAS_LOGIT_SCALE:
+                x_masked = x * logit_scale
+            else:
+                x_masked = x
+        else:
+            mask = cols < n_cols
+            x = tl.load(row_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+            if HAS_SOFTCAP:
+                x_eff = softcap * _libdevice_tanh(x * inv_softcap)
+            elif HAS_LOGIT_SCALE:
+                x_eff = x * logit_scale
+            else:
+                x_eff = x
+            x_masked = tl.where(mask, x_eff, -float("inf"))
+        blk_max = tl.max(x_masked, axis=0)
+        if RETURN_PREDICTED_TOKENS:  # noqa: SIM102
+            if blk_max > m:
+                arg_best = start + tl.argmax(x_masked, axis=0).to(tl.int32)
+        elif RETURN_TOKEN_ACCURACY:
+            if (blk_max > x_y_eff) | ((blk_max == x_y_eff) & (start + BLOCK_SIZE <= y)):
+                y_beaten = tl.full((), 1, dtype=tl.int32)
+            elif (blk_max == x_y_eff) & (start < y):
+                tie_left = tl.max(tl.where(cols < y, x_masked, -float("inf")), axis=0)
+                y_beaten = tl.where(tie_left >= x_y_eff, 1, y_beaten)
+        m_new = tl.maximum(m, blk_max)
+        m2_new = m_new * _LOG2E
+        d = d * tl.exp2((m - m_new) * _LOG2E) + tl.sum(tl.exp2(tl.fma(x_masked, _LOG2E, -m2_new)), axis=0)
+        m = m_new
+
+    lse = m + tl.log(d)
+    tl.store(loss_ptr + row * loss_stride, lse - x_y_eff)
+    if RETURN_TOKEN_ACCURACY:
+        is_correct = (arg_best == y) if RETURN_PREDICTED_TOKENS else (y_beaten == 0)
+        tl.store(token_accuracy_ptr + row * token_accuracy_stride, tl.where(is_correct, 1.0, 0.0))
+    if RETURN_PREDICTED_TOKENS:
+        tl.store(predicted_tokens_ptr + row * predicted_tokens_stride, arg_best.to(tl.int64))
+
+    if HAS_GRADIENTS:
+        lse2 = lse * _LOG2E
+        for start in range(0, n_cols, BLOCK_SIZE):
+            cols = start + tl.arange(0, BLOCK_SIZE)
+            if EVEN_COLS:
+                x = tl.load(row_ptr + cols, eviction_policy="evict_first").to(tl.float32)
+            else:
+                mask = cols < n_cols
+                x = tl.load(row_ptr + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+            if HAS_SOFTCAP:
+                t = _libdevice_tanh(x * inv_softcap)
+                p = tl.exp2(tl.fma(softcap * t, _LOG2E, -lse2))
+            elif HAS_LOGIT_SCALE:
+                p = tl.exp2(tl.fma(x * logit_scale, _LOG2E, -lse2))
+            else:
+                p = tl.exp2(tl.fma(x, _LOG2E, -lse2))
+            if (y >= start) & (y < start + BLOCK_SIZE):  # noqa: SIM108
+                dx = tl.where(cols == y, p - 1.0, p)
+            else:
+                dx = p
+            if HAS_SOFTCAP:
+                dx = dx * (1.0 - t * t)
+            if EVEN_COLS:
+                tl.store(row_ptr + cols, dx.to(x_dtype))
+            else:
+                tl.store(row_ptr + cols, dx.to(x_dtype), mask=mask)
+
+
+def _is_plain_cuda_tensor(t: torch.Tensor) -> bool:
+    return t.is_cuda and type(t) in (torch.Tensor, nn.Parameter) and not hasattr(t, "_local_tensor")
+
+
+def _can_use_sync_free_flce(
+    input: torch.Tensor,
+    weight: torch.Tensor,
+    target: torch.Tensor,
+    bias: torch.Tensor | None,
+    *,
+    ce_weight: torch.Tensor | None = None,
+    lse_square_scale: float = 0.0,
+    label_smoothing: float = 0.0,
+    reduction: str = "mean",
+    return_z_loss: bool = False,
+    use_token_scaling: bool = False,
+    extra_kwargs: dict | None = None,
+) -> bool:
+    return (
+        _is_plain_cuda_tensor(input)
+        and _is_plain_cuda_tensor(weight)
+        and target.is_cuda
+        and (bias is None or _is_plain_cuda_tensor(bias))
+        and input.dim() == 2
+        and weight.dim() == 2
+        and target.dim() == 1
+        and target.dtype in (torch.int64, torch.int32)
+        and input.size(0) > 0
+        and ce_weight is None
+        and lse_square_scale == 0.0
+        and label_smoothing == 0.0
+        and reduction in ("sum", "mean")
+        and not return_z_loss
+        and not use_token_scaling
+        and not extra_kwargs
+    )
+
+
 class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
     """Chunked linear + Liger cross-entropy with zero CUDA→host syncs (no ``target_mask.sum().item()`` in forward and
     no ``torch.equal(grad_output, 1.0)`` in backward), Blackwell ``num_warps=8`` for bf16/fp16 CE, and HBM-bounded
@@ -290,13 +607,13 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
         accum_dtype: torch.dtype | None,
         return_token_accuracy: bool,
         return_predicted_tokens: bool,
+        logit_scale: float = 1.0,
+        precomputed_active: tuple[torch.Tensor | None, int | None, int] | None = None,
     ):
         device = hidden.device
         device_idx = device.index or 0
         n_rows, hidden_size = hidden.shape
         vocab_size = weight.shape[0]
-        if hidden.stride(-1) != 1:
-            hidden = hidden.contiguous()
         if target.stride(-1) != 1:
             target = target.contiguous()
 
@@ -305,7 +622,90 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
         bias_needs_grad = bias is not None and bias.requires_grad
         needs_any_grad = input_requires_grad or weight_needs_grad or bias_needs_grad
 
-        grad_input = torch.empty_like(hidden) if input_requires_grad else None
+        if precomputed_active is not None and precomputed_active[2] == n_rows:
+            active_idx, n_valid, _ = precomputed_active
+            if active_idx is not None and active_idx.device != device:
+                active_idx = active_idx.to(device, non_blocking=True)
+        else:
+            active_idx, n_valid = _select_active_rows(target, ignore_index)
+        compacted = active_idx is not None and 0 < n_valid < int(n_rows * _FLCE_COMPACT_MAX_ACTIVE_RATIO)
+        all_ignored = n_valid == 0
+        all_valid = n_valid is not None and n_valid == n_rows
+
+        if n_rows == 0 or all_ignored:
+            grad_input = torch.zeros_like(hidden) if input_requires_grad else None
+            grad_weight = (
+                torch.zeros_like(weight, dtype=weight.dtype, device=device)
+                if (weight_needs_grad and needs_any_grad)
+                else None
+            )
+            grad_bias = (
+                torch.zeros_like(bias, dtype=bias.dtype, device=device)
+                if (bias_needs_grad and needs_any_grad)
+                else None
+            )
+            denom = torch.ones((), dtype=torch.float32, device=device) if reduction == "mean" else None
+            loss = torch.zeros((), dtype=torch.float32, device=device)
+            token_accuracy = torch.zeros((), dtype=torch.float32, device=device) if return_token_accuracy else None
+            predicted_tokens = (
+                torch.full((n_rows,), -1, dtype=torch.int64, device=device) if return_predicted_tokens else None
+            )
+            ctx.save_for_backward(
+                grad_input.detach() if grad_input is not None else None,
+                grad_weight.detach() if grad_weight is not None else None,
+                grad_bias.detach() if grad_bias is not None else None,
+                denom,
+                target if grad_input is not None else None,
+            )
+            ctx.ignore_index = ignore_index
+            ctx.compacted = False
+            ctx.all_valid = False
+            ctx.n_rows = n_rows
+            ctx.logit_scale = logit_scale
+            return loss, token_accuracy, predicted_tokens
+
+        if compacted:
+            work_hidden = hidden.index_select(0, active_idx)
+            work_target = target.index_select(0, active_idx)
+            work_rows = n_valid
+        else:
+            work_hidden = hidden if hidden.stride(-1) == 1 else hidden.contiguous()
+            work_target = target
+            work_rows = n_rows
+
+        # Under CUDA autocast with fp32 master weights (fp32_non_ep_params), cast once before the chunk loop instead of
+        # re-casting the full [V, H] weight twice per chunk.
+        if (
+            torch.is_autocast_enabled()
+            and device.type == "cuda"
+            and (compute_dtype := torch.get_autocast_dtype("cuda")) in (torch.float16, torch.bfloat16)
+            and work_hidden.dtype in (torch.float16, torch.bfloat16, torch.float32)
+            and weight.dtype in (torch.float16, torch.bfloat16, torch.float32)
+        ):
+            w_mm = weight if weight.dtype == compute_dtype else weight.to(compute_dtype)
+            h_mm = work_hidden if work_hidden.dtype == compute_dtype else work_hidden.to(compute_dtype)
+            b_mm = bias if (bias is None or bias.dtype == compute_dtype) else bias.to(compute_dtype)
+        else:
+            w_mm, h_mm, b_mm = weight, work_hidden, bias
+
+        budget_bytes = (
+            _flce_logits_budget_bytes(device_idx, weight_requires_grad=weight_needs_grad)
+            if device.type == "cuda"
+            else _FLCE_LOGITS_BUDGET_BYTES
+        )
+        chunk_size = _flce_chunk_size(work_rows, hidden_size, vocab_size, h_mm.element_size(), budget_bytes)
+        use_mm_out = _supports_mm_out(h_mm, w_mm)
+        # Compacted work_hidden is freshly allocated here; reuse it in-place for grad_input after grad_weight reads it.
+        reuse_work_hidden = (
+            input_requires_grad
+            and compacted
+            and h_mm is work_hidden
+            and use_mm_out
+            and work_hidden.dtype == w_mm.dtype
+        )
+        grad_input = (
+            work_hidden if reuse_work_hidden else (torch.empty_like(work_hidden) if input_requires_grad else None)
+        )
         grad_weight = (
             torch.empty_like(weight, dtype=accum_dtype or weight.dtype, device=device)
             if (weight_needs_grad and needs_any_grad)
@@ -316,45 +716,30 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
             if (bias_needs_grad and needs_any_grad)
             else None
         )
-        if n_rows == 0:
-            if grad_weight is not None:
-                grad_weight.zero_()
-            if grad_bias is not None:
-                grad_bias.zero_()
 
-        loss_1d = torch.zeros(n_rows, dtype=torch.float32, device=device)
-        token_accuracy_1d = torch.zeros(n_rows, dtype=torch.float32, device=device) if return_token_accuracy else None
-        predicted_tokens_1d = (
-            torch.full((n_rows,), -1, dtype=torch.int64, device=device) if return_predicted_tokens else None
+        loss_1d = torch.empty(work_rows, dtype=torch.float32, device=device)
+        token_accuracy_1d = (
+            torch.empty(work_rows, dtype=torch.float32, device=device) if return_token_accuracy else None
         )
-
-        # Under CUDA autocast with fp32 master weights (fp32_non_ep_params), cast once before the chunk loop instead of
-        # re-casting the full [V, H] weight twice per chunk.
-        if (
-            torch.is_autocast_enabled()
-            and device.type == "cuda"
-            and (compute_dtype := torch.get_autocast_dtype("cuda")) in (torch.float16, torch.bfloat16)
-            and hidden.dtype in (torch.float16, torch.bfloat16, torch.float32)
-            and weight.dtype in (torch.float16, torch.bfloat16, torch.float32)
-        ):
-            w_mm = weight if weight.dtype == compute_dtype else weight.to(compute_dtype)
-            h_mm = hidden if hidden.dtype == compute_dtype else hidden.to(compute_dtype)
-            b_mm = bias if (bias is None or bias.dtype == compute_dtype) else bias.to(compute_dtype)
-        else:
-            w_mm, h_mm, b_mm = weight, hidden, bias
-
-        chunk_size = _flce_chunk_size(n_rows, hidden_size, vocab_size, h_mm.element_size())
-        use_mm_out = _supports_mm_out(h_mm, w_mm)
+        predicted_tokens_work = (
+            torch.full((work_rows,), -1, dtype=torch.int64, device=device) if return_predicted_tokens else None
+        )
         logits_storage = (
             torch.empty((chunk_size, vocab_size), dtype=h_mm.dtype, device=device)
             if use_mm_out and (b_mm is None or b_mm.dtype == h_mm.dtype)
             else None
         )
-        block_size = min(MAX_FUSED_SIZE, triton.next_power_of_2(vocab_size))
-        sm_major = _cuda_major(device_idx)
+        block_size = min(_SOFTCAP_CE_BLOCK_SIZE, triton.next_power_of_2(vocab_size))
+        ce_num_warps = 8 if block_size >= 4096 else 4
+        softcap_val = 0.0 if softcap is None else float(softcap)
+        inv_softcap = (logit_scale / softcap_val) if softcap is not None else 0.0
+        has_logit_scale = logit_scale != 1.0
+        no_ignore = compacted or all_valid
+        even_cols = (vocab_size % block_size) == 0
+        sm_major = _cuda_major(device_idx) if device.type == "cuda" else 0
 
-        for start_idx in range(0, n_rows, chunk_size):
-            end_idx = min(start_idx + chunk_size, n_rows)
+        for start_idx in range(0, work_rows, chunk_size):
+            end_idx = min(start_idx + chunk_size, work_rows)
             hidden_chunk = h_mm[start_idx:end_idx]
             if logits_storage is not None:
                 logits_chunk = logits_storage[: end_idx - start_idx]
@@ -369,49 +754,83 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
                 if not logits_chunk.is_contiguous():
                     logits_chunk = logits_chunk.contiguous()
 
-            target_chunk = target[start_idx:end_idx]
+            target_chunk = work_target[start_idx:end_idx]
             loss_slice = loss_1d[start_idx:end_idx]
             acc_slice = token_accuracy_1d[start_idx:end_idx] if return_token_accuracy else None
-            pred_slice = predicted_tokens_1d[start_idx:end_idx] if return_predicted_tokens else None
-            ce_num_warps = _ce_num_warps(device_idx, logits_chunk.element_size())
+            pred_slice = predicted_tokens_work[start_idx:end_idx] if return_predicted_tokens else None
 
-            liger_cross_entropy_kernel[(end_idx - start_idx,)](
-                X_ptr=logits_chunk,
-                X_stride=logits_chunk.stride(-2),
-                Y_ptr=target_chunk,
-                Y_stride=target_chunk.stride(-1),
-                weight_ptr=None,
-                loss_ptr=loss_slice,
-                z_loss_ptr=None,
-                loss_stride=loss_slice.stride(-1),
-                token_accuracy_ptr=acc_slice,
-                token_accuracy_stride=acc_slice.stride(-1) if return_token_accuracy else 0,
-                predicted_tokens_ptr=pred_slice,
-                predicted_tokens_stride=pred_slice.stride(-1) if return_predicted_tokens else 0,
-                n_cols=vocab_size,
-                n_non_ignore=1,
-                sum_non_ignore_weight=1,
-                ignore_index=ignore_index,
-                weight_sum=0.0,
-                lse_square_scale=0.0,
-                label_smoothing=0.0,
-                reduction="sum",
-                softcap=softcap,
-                RETURN_Z_LOSS=False,
-                RETURN_TOKEN_ACCURACY=return_token_accuracy,
-                RETURN_PREDICTED_TOKENS=return_predicted_tokens,
-                BLOCK_SIZE=block_size,
-                HAS_WEIGHT=False,
-                HAS_SOFTCAPPING=softcap is not None,
-                HAS_GRADIENTS=needs_any_grad,
-                num_warps=ce_num_warps,
+            x_stride = logits_chunk.stride(-2)
+            y_stride = target_chunk.stride(-1)
+            loss_stride = loss_slice.stride(-1)
+            acc_stride = acc_slice.stride(-1) if return_token_accuracy else 0
+            pred_stride = pred_slice.stride(-1) if return_predicted_tokens else 0
+            ce_dev_idx = device_idx if device.type == "cuda" else -1
+            ce_align_or = (
+                logits_chunk.data_ptr()
+                | target_chunk.data_ptr()
+                | loss_slice.data_ptr()
+                | (acc_slice.data_ptr() if acc_slice is not None else 0)
+                | (pred_slice.data_ptr() if pred_slice is not None else 0)
+            ) & 15
+            launch_triton_kernel(
+                _softcap_scale_ce_kernel,
+                (end_idx - start_idx,),
+                (
+                    _softcap_scale_ce_kernel,
+                    ce_dev_idx,
+                    logits_chunk.dtype,
+                    target_chunk.dtype,
+                    (x_stride & 15) == 0,
+                    x_stride == 1,
+                    y_stride == 1,
+                    loss_stride == 1,
+                    acc_stride == 1,
+                    pred_stride == 1,
+                    (vocab_size & 15) == 0,
+                    vocab_size == 1,
+                    (ignore_index & 15) == 0,
+                    ignore_index == 1,
+                    softcap is not None,
+                    has_logit_scale,
+                    no_ignore,
+                    even_cols,
+                    return_token_accuracy,
+                    return_predicted_tokens,
+                    needs_any_grad,
+                    block_size,
+                    ce_num_warps,
+                ),
+                ce_dev_idx,
+                ce_align_or,
+                (
+                    logits_chunk,
+                    x_stride,
+                    target_chunk,
+                    y_stride,
+                    loss_slice,
+                    loss_stride,
+                    acc_slice,
+                    acc_stride,
+                    pred_slice,
+                    pred_stride,
+                    vocab_size,
+                    ignore_index,
+                    softcap_val,
+                    logit_scale,
+                    inv_softcap,
+                ),
+                {
+                    "HAS_SOFTCAP": softcap is not None,
+                    "HAS_LOGIT_SCALE": has_logit_scale,
+                    "NO_IGNORE": no_ignore,
+                    "EVEN_COLS": even_cols,
+                    "RETURN_TOKEN_ACCURACY": return_token_accuracy,
+                    "RETURN_PREDICTED_TOKENS": return_predicted_tokens,
+                    "HAS_GRADIENTS": needs_any_grad,
+                    "BLOCK_SIZE": block_size,
+                    "num_warps": ce_num_warps,
+                },
             )
-
-            if input_requires_grad:
-                if use_mm_out and logits_chunk.dtype == grad_input.dtype:
-                    torch.mm(logits_chunk, w_mm, out=grad_input[start_idx:end_idx])
-                else:
-                    grad_input[start_idx:end_idx] = logits_chunk @ w_mm
 
             if grad_weight is not None:
                 grad_logits_t = logits_chunk.t()
@@ -451,50 +870,105 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
                     else:
                         grad_weight.add_(prod)
 
+            if input_requires_grad:
+                if use_mm_out and logits_chunk.dtype == grad_input.dtype:
+                    torch.mm(logits_chunk, w_mm, out=grad_input[start_idx:end_idx])
+                else:
+                    grad_input[start_idx:end_idx] = logits_chunk @ w_mm
+
             if grad_bias is not None:
                 if start_idx == 0:
                     torch.sum(logits_chunk, dim=0, dtype=grad_bias.dtype, out=grad_bias)
                 else:
                     torch.add(grad_bias, logits_chunk.sum(dim=0, dtype=grad_bias.dtype), out=grad_bias)
 
-        del logits_storage, w_mm, h_mm, b_mm
+        del logits_storage, w_mm, h_mm, b_mm, work_hidden, work_target
 
         valid_count: torch.Tensor | None = None
-        if reduction == "mean" or return_token_accuracy:
-            valid_count = (target != ignore_index).sum().clamp(min=1).to(torch.float32)
+        valid_count_scalar: float | None = None
+        if reduction == "mean":
+            if n_valid is not None:
+                valid_count = torch.full((), float(max(n_valid, 1)), dtype=torch.float32, device=device)
+            else:
+                valid_count = (target != ignore_index).sum().clamp(min=1).to(torch.float32)
+        elif return_token_accuracy:
+            if n_valid is not None:
+                valid_count_scalar = float(max(n_valid, 1))
+            else:
+                valid_count = (target != ignore_index).sum().clamp(min=1).to(torch.float32)
 
         denom = valid_count if reduction == "mean" else None
         loss = torch.sum(loss_1d) if denom is None else (torch.sum(loss_1d) / denom)
-        token_accuracy = (torch.sum(token_accuracy_1d) / valid_count) if return_token_accuracy else None
-        predicted_tokens = predicted_tokens_1d if return_predicted_tokens else None
+        if return_token_accuracy:
+            token_accuracy = (
+                torch.sum(token_accuracy_1d) / valid_count_scalar
+                if valid_count_scalar is not None
+                else (torch.sum(token_accuracy_1d) / valid_count)
+            )
+        else:
+            token_accuracy = None
+        if return_predicted_tokens:
+            if compacted:
+                predicted_tokens = torch.full((n_rows,), -1, dtype=torch.int64, device=device)
+                predicted_tokens.index_copy_(0, active_idx, predicted_tokens_work)
+            else:
+                predicted_tokens = predicted_tokens_work
+        else:
+            predicted_tokens = None
 
         if grad_weight is not None and grad_weight.dtype != weight.dtype:
             grad_weight = grad_weight.to(weight.dtype)
         if grad_bias is not None and grad_bias.dtype != bias.dtype:
             grad_bias = grad_bias.to(bias.dtype)
 
+        saved_idx_or_target = (active_idx if compacted else target) if grad_input is not None else None
         ctx.save_for_backward(
             grad_input.detach() if grad_input is not None else None,
             grad_weight.detach() if grad_weight is not None else None,
             grad_bias.detach() if grad_bias is not None else None,
             denom,
-            target if grad_input is not None else None,
+            saved_idx_or_target,
         )
         ctx.ignore_index = ignore_index
+        ctx.compacted = compacted
+        ctx.all_valid = all_valid
+        ctx.n_rows = n_rows
+        ctx.logit_scale = logit_scale
         return loss, token_accuracy, predicted_tokens
 
     @staticmethod
     @amp_custom_bwd
     def backward(ctx, grad_output: torch.Tensor, _grad_acc, _grad_pred):
-        grad_input, grad_weight, grad_bias, denom, target = ctx.saved_tensors
+        grad_input, grad_weight, grad_bias, denom, idx_or_target = ctx.saved_tensors
         scale = grad_output.float() if denom is None else (grad_output.float() / denom)
+        if ctx.logit_scale != 1.0:
+            scale = scale * ctx.logit_scale
         if grad_input is not None:
-            _scale_rows_skip_ignored(grad_input, target, scale, ctx.ignore_index)
+            if ctx.compacted:
+                grad_input = _scale_and_scatter_rows(grad_input, idx_or_target, scale, ctx.n_rows)
+            elif ctx.all_valid:
+                _scale_flat_or_2d(grad_input, scale)
+            else:
+                _scale_rows_skip_ignored(grad_input, idx_or_target, scale, ctx.ignore_index)
         if grad_weight is not None:
             _scale_flat_or_2d(grad_weight, scale)
         if grad_bias is not None:
             grad_bias = grad_bias * scale.to(grad_bias.dtype)
-        return grad_input, grad_weight, None, grad_bias, None, None, None, None, None, None
+        return grad_input, grad_weight, None, grad_bias, None, None, None, None, None, None, None, None
+
+
+def _consume_stashed_precomputed_active(
+    target: torch.Tensor,
+) -> tuple[torch.Tensor | None, int | None, int] | None:
+    global _stashed_precomputed_active
+    stashed = _stashed_precomputed_active
+    if stashed is None:
+        return None
+    ptr, numel, dev, active_idx, n_valid = stashed
+    if target.data_ptr() == ptr and target.numel() == numel and target.device == dev:
+        _stashed_precomputed_active = None
+        return active_idx, n_valid, numel
+    return None
 
 
 @functools.wraps(_UPSTREAM_FLCE)
@@ -519,25 +993,21 @@ def liger_fused_linear_cross_entropy(
 ):
     """Drop-in ``liger_fused_linear_cross_entropy`` routed through :class:`_SyncFreeFusedLinearCrossEntropy` on plain
     CUDA tensors for the standard training path."""
-    if (
-        input.is_cuda
-        and weight.is_cuda
-        and target.is_cuda
-        and (bias is None or (bias.is_cuda and type(bias) in (torch.Tensor, nn.Parameter)))
-        and type(input) is torch.Tensor
-        and type(weight) in (torch.Tensor, nn.Parameter)
-        and input.dim() == 2
-        and weight.dim() == 2
-        and target.dim() == 1
-        and target.dtype in (torch.int64, torch.int32)
-        and input.size(0) > 0
-        and ce_weight is None
-        and lse_square_scale == 0.0
-        and label_smoothing == 0.0
-        and reduction in ("sum", "mean")
-        and not return_z_loss
-        and not use_token_scaling
-        and not extra_kwargs
+    precomputed_active = extra_kwargs.pop("_precomputed_active", None)
+    if precomputed_active is None:
+        precomputed_active = _consume_stashed_precomputed_active(target)
+    if _can_use_sync_free_flce(
+        input,
+        weight,
+        target,
+        bias,
+        ce_weight=ce_weight,
+        lse_square_scale=lse_square_scale,
+        label_smoothing=label_smoothing,
+        reduction=reduction,
+        return_z_loss=return_z_loss,
+        use_token_scaling=use_token_scaling,
+        extra_kwargs=extra_kwargs,
     ):
         hidden = input if torch.is_grad_enabled() else input.detach()
         w = weight if torch.is_grad_enabled() else weight.detach()
@@ -553,6 +1023,8 @@ def liger_fused_linear_cross_entropy(
             accum_dtype,
             return_token_accuracy,
             return_predicted_tokens,
+            1.0,
+            precomputed_active,
         )
         if return_token_accuracy or return_predicted_tokens:
             return CrossEntropyOutput(
@@ -582,6 +1054,17 @@ def liger_fused_linear_cross_entropy(
     )
 
 
+_DEFAULT_SYNC_FREE_FLCE = liger_fused_linear_cross_entropy
+
+
+def _shift_causal_labels(labels: torch.Tensor, ignore_index: int) -> torch.Tensor:
+    shift_labels = torch.empty_like(labels)
+    if labels.size(-1) > 0:
+        shift_labels[..., :-1].copy_(labels[..., 1:])
+        shift_labels[..., -1].fill_(ignore_index)
+    return shift_labels
+
+
 @functools.wraps(_UPSTREAM_CAUSAL_LM_LOSS)
 def LigerForCausalLMLoss(
     hidden_states,
@@ -597,6 +1080,7 @@ def LigerForCausalLMLoss(
     **kwargs,
 ):
     """Sync-free ``LigerForCausalLMLoss`` routing through :func:`liger_fused_linear_cross_entropy`."""
+    precomputed_active = kwargs.pop("_precomputed_active", None)
     filtered = {
         k: v
         for k, v in kwargs.items()
@@ -604,10 +1088,7 @@ def LigerForCausalLMLoss(
         and k not in ("ignore_index", "reduction", "softcap", "return_token_accuracy", "return_predicted_tokens")
     }
     if shift_labels is None:
-        shift_labels = torch.empty_like(labels)
-        if labels.size(-1) > 0:
-            shift_labels[..., :-1].copy_(labels[..., 1:])
-            shift_labels[..., -1].fill_(ignore_index)
+        shift_labels = _shift_causal_labels(labels, ignore_index)
     flat_hidden = hidden_states.view(-1, hidden_size)
     flat_targets = shift_labels.view(-1).to(flat_hidden.device)
     reduction = "sum" if num_items_in_batch is not None else "mean"
@@ -620,6 +1101,7 @@ def LigerForCausalLMLoss(
         softcap=final_logit_softcapping,
         return_token_accuracy=return_token_accuracy,
         return_predicted_tokens=return_predicted_tokens,
+        _precomputed_active=precomputed_active,
         **filtered,
     )
     if num_items_in_batch is not None:
@@ -727,6 +1209,105 @@ def patch_liger_fused_linear_cross_entropy() -> None:
     liger_loss_utils.F = _LIGER_LOSS_UTILS_F
 
 
+def _wrap_upstream_lce_forward(orig_forward: Callable) -> Callable:
+    """Wrap an upstream Liger ``lce_forward`` to hoist ``_shift_causal_labels``, ``resolve_flash_mask_check``, and
+    ``_select_active_rows`` before the backbone runs, avoiding a mid-forward mask sync and end-of-forward queue drain."""
+    if getattr(orig_forward, _UPSTREAM_LCE_HOIST_ATTR, False):
+        return orig_forward
+    sig = inspect.signature(orig_forward)
+    params = sig.parameters
+    has_shift_labels = "shift_labels" in params
+    var_kw_name = next((n for n, p in params.items() if p.kind is inspect.Parameter.VAR_KEYWORD), None)
+    if "labels" not in params or not (has_shift_labels or var_kw_name is not None):
+        return orig_forward
+    has_skip_logits = "skip_logits" in params
+    has_logits_to_keep = "logits_to_keep" in params
+    has_attention_mask = "attention_mask" in params
+
+    @functools.wraps(orig_forward)
+    def hoisted_lce_forward(self, *args, **kwargs):
+        global _stashed_precomputed_active
+        if not self.training:
+            return orig_forward(self, *args, **kwargs)
+        bound = sig.bind_partial(self, *args, **kwargs)
+        arguments = bound.arguments
+        skip_logits = arguments.get("skip_logits") if has_skip_logits else None
+        logits_to_keep = arguments.get("logits_to_keep", 0) if has_logits_to_keep else 0
+        labels = arguments.get("labels")
+        extra_kw = arguments.get(var_kw_name) if var_kw_name is not None else None
+        shift_labels = (
+            arguments.get("shift_labels")
+            if has_shift_labels
+            else (extra_kw.get("shift_labels") if extra_kw is not None else None)
+        )
+        if (
+            skip_logits is False
+            or not (isinstance(logits_to_keep, int) and logits_to_keep == 0)
+            or (labels is None and shift_labels is None)
+        ):
+            return orig_forward(self, *args, **kwargs)
+        ignore_index = kwargs.get("ignore_index", LABEL_IGNORE_INDEX)
+        target_tensor = shift_labels if shift_labels is not None else labels
+        if not torch.is_tensor(target_tensor) or not target_tensor.is_cuda:
+            return orig_forward(self, *args, **kwargs)
+        if shift_labels is None:
+            shift_labels = _shift_causal_labels(labels, ignore_index)
+            if has_shift_labels:
+                arguments["shift_labels"] = shift_labels
+            else:
+                arguments[var_kw_name] = {**(extra_kw or {}), "shift_labels": shift_labels}
+        attention_mask = arguments.get("attention_mask") if has_attention_mask else None
+        flash_mask_check = resolve_flash_mask_check(attention_mask)
+        flat_targets = shift_labels.reshape(-1)
+        active_idx, n_valid = _select_active_rows(flat_targets, ignore_index)
+        if n_valid is None:
+            return orig_forward(*bound.args, **bound.kwargs)
+        if flash_mask_check is not None:
+            ensure_flash_mask_memo(*flash_mask_check)
+        prev_stashed = _stashed_precomputed_active
+        _stashed_precomputed_active = (
+            flat_targets.data_ptr(),
+            flat_targets.numel(),
+            flat_targets.device,
+            active_idx,
+            n_valid,
+        )
+        try:
+            return orig_forward(*bound.args, **bound.kwargs)
+        finally:
+            _stashed_precomputed_active = prev_stashed
+
+    setattr(hoisted_lce_forward, _UPSTREAM_LCE_HOIST_ATTR, True)
+    hoisted_lce_forward.__signature__ = sig
+    return hoisted_lce_forward
+
+
+def install_upstream_lce_pre_forward_hoist(module_or_model) -> None:
+    """Install the pre-forward active-row and flash-mask hoist on upstream Liger ``lce_forward`` hooks on a modeling
+    module or live model. Idempotent."""
+    if isinstance(module_or_model, nn.Module):
+        bound_fwd = module_or_model.forward
+        func = getattr(bound_fwd, "__func__", bound_fwd)
+        if getattr(func, "__module__", "").startswith("liger_kernel.") and not getattr(
+            func, _UPSTREAM_LCE_HOIST_ATTR, False
+        ):
+            wrapped = _wrap_upstream_lce_forward(func)
+            if wrapped is not func:
+                if "forward" in module_or_model.__dict__:
+                    module_or_model.forward = MethodType(wrapped, module_or_model)
+                else:
+                    type(module_or_model).forward = wrapped
+        return
+    for attr_val in vars(module_or_model).values():
+        if not isinstance(attr_val, type) or not issubclass(attr_val, nn.Module):
+            continue
+        fwd = attr_val.__dict__.get("forward")
+        if callable(fwd) and getattr(fwd, "__module__", "").startswith("liger_kernel."):
+            wrapped = _wrap_upstream_lce_forward(fwd)
+            if wrapped is not fwd:
+                attr_val.forward = wrapped
+
+
 def _resolve_fused_scoring(model: nn.Module, skip_logits: bool | None, has_labels: bool) -> tuple[bool, HeadTransform]:
     """Whether a forward scores through the fused loss (unset, a training forward with labels does), and the family's
     head transform; checked before the backbone runs."""
@@ -734,14 +1315,13 @@ def _resolve_fused_scoring(model: nn.Module, skip_logits: bool | None, has_label
         raise ValueError("skip_logits is True, but labels and shift_labels are None")
     if skip_logits is None:
         skip_logits = model.training and has_labels
+    # PEFT wrappers (LoRA or modules_to_save) on lm_head cannot be bypassed through raw lm_head.weight without
+    # crashing or dropping the adapter delta; fall back to the unfused head path.
+    if skip_logits and (
+        not isinstance(model.lm_head, nn.Linear) or type(model.lm_head).forward is not nn.Linear.forward
+    ):
+        skip_logits = False
     transform = resolve_head_transform_spec(type(model)).transform(model.config)
-    if skip_logits and (transform.softcap is not None or transform.vocab_size is not None):
-        raise ValueError(
-            f"Liger fused_linear_cross_entropy cannot reproduce the head of {type(model).__name__} "
-            f"({transform}): the fused loss contracts the hidden states with lm_head.weight directly, "
-            f"so a softcap or a vocabulary cut would be dropped. Set fused_linear_cross_entropy: false "
-            f"in liger_kernel_config."
-        )
     return skip_logits, transform
 
 
@@ -762,10 +1342,123 @@ def _resolve_router_logits_flag(model: nn.Module, explicit: bool | None, router_
     return True if requested else None
 
 
-def _fused_causal_lm_loss(
-    model: nn.Module, transform, hidden_states: torch.Tensor, labels, shift_labels, kwargs: dict
+def _fused_transform_causal_lm_loss(
+    model: nn.Module, transform: HeadTransform, hidden_states: torch.Tensor, labels, shift_labels, kwargs: dict
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
-    """The fused loss and token accuracy over the kept hidden states, the logit scale folded onto them."""
+    """Fused linear cross-entropy for a head with ``softcap`` or ``vocab_size`` truncation via
+    :func:`fused_head_ce_sum` on CUDA (or chunked torch logits on CPU)."""
+    if transform.logit_scale is not None and getattr(model.lm_head, "bias", None) is not None:
+        raise ValueError(
+            f"Liger fused_linear_cross_entropy folds logit_scale onto the hidden states, but "
+            f"{type(model).__name__} carries an lm_head bias — the fused loss would silently "
+            f"differ from the unfused one. Set fused_linear_cross_entropy: false for this "
+            f"checkpoint."
+        )
+    ignore_index = kwargs.get("ignore_index", LABEL_IGNORE_INDEX)
+    if shift_labels is None:
+        shift_labels = torch.empty_like(labels)
+        if labels.shape[-1] > 1:
+            shift_labels[..., :-1].copy_(labels[..., 1:])
+        if labels.shape[-1] > 0:
+            shift_labels[..., -1].fill_(ignore_index)
+    else:
+        shift_labels = shift_labels.contiguous()
+
+    flat_hidden = hidden_states.reshape(-1, hidden_states.shape[-1])
+    flat_targets = shift_labels.reshape(-1).to(flat_hidden.device)
+    num_items_in_batch = kwargs.get("num_items_in_batch")
+    return_token_accuracy = bool(kwargs.get("return_token_accuracy", False))
+    frozen_head = (not torch.is_grad_enabled()) or (
+        not model.lm_head.weight.requires_grad and (model.lm_head.bias is None or not model.lm_head.bias.requires_grad)
+    )
+
+    if flat_hidden.is_cuda and flat_targets.numel() > 0:
+        reduction = "sum" if num_items_in_batch is not None else "mean"
+        weight, bias = transform.kept_rows(model.lm_head.weight, model.lm_head.bias)
+        if frozen_head:
+            weight, bias = weight.detach(), None if bias is None else bias.detach()
+        scaled_hidden = transform.scale_hidden(flat_hidden)
+        if liger_fused_linear_cross_entropy is _DEFAULT_SYNC_FREE_FLCE and _can_use_sync_free_flce(
+            scaled_hidden, weight, flat_targets, bias, reduction=reduction
+        ):
+            hidden_in = scaled_hidden if torch.is_grad_enabled() else scaled_hidden.detach()
+            w_in = weight if torch.is_grad_enabled() else weight.detach()
+            b_in = bias if (bias is None or torch.is_grad_enabled()) else bias.detach()
+            loss, token_accuracy, _ = _SyncFreeFusedLinearCrossEntropy.apply(
+                hidden_in,
+                w_in,
+                flat_targets,
+                b_in,
+                ignore_index,
+                reduction,
+                transform.softcap,
+                torch.float32,
+                return_token_accuracy,
+                False,
+                1.0 if transform.logit_scale is None else float(transform.logit_scale),
+            )
+            if num_items_in_batch is not None:
+                denom = (
+                    num_items_in_batch.to(device=loss.device, dtype=loss.dtype)
+                    if torch.is_tensor(num_items_in_batch)
+                    else float(num_items_in_batch)
+                )
+                loss = loss / denom
+            return loss, token_accuracy
+        loss_sum, predicted_tokens = fused_head_ce_sum(
+            model.lm_head,
+            transform,
+            flat_hidden,
+            flat_targets,
+            frozen_head=frozen_head,
+            ignore_index=ignore_index,
+            return_predicted_tokens=return_token_accuracy,
+        )
+    else:
+        weight, bias = transform.kept_rows(model.lm_head.weight, model.lm_head.bias)
+        if frozen_head:
+            weight, bias = weight.detach(), None if bias is None else bias.detach()
+        logits = F.linear(transform.scale_hidden(flat_hidden), weight, bias)
+        logits = transform.scale_logits(logits.float())
+        loss_sum = F.cross_entropy(logits, flat_targets, ignore_index=ignore_index, reduction="sum")
+        predicted_tokens = logits.detach().argmax(dim=-1) if return_token_accuracy else None
+
+    valid_count: torch.Tensor | None = None
+    valid_mask: torch.Tensor | None = None
+    if num_items_in_batch is not None:
+        denom = (
+            num_items_in_batch.to(device=loss_sum.device, dtype=loss_sum.dtype)
+            if torch.is_tensor(num_items_in_batch)
+            else float(num_items_in_batch)
+        )
+        loss = loss_sum / denom
+    else:
+        valid_mask = flat_targets != ignore_index
+        valid_count = valid_mask.sum()
+        loss = torch.where(
+            valid_count > 0, loss_sum / valid_count.clamp(min=1).to(dtype=loss_sum.dtype), loss_sum * 0.0
+        )
+
+    token_accuracy = None
+    if return_token_accuracy and predicted_tokens is not None:
+        if valid_mask is None:
+            valid_mask = flat_targets != ignore_index
+            valid_count = valid_mask.sum()
+        correct = ((predicted_tokens == flat_targets) & valid_mask).sum()
+        token_accuracy = torch.where(
+            valid_count > 0,
+            correct.to(torch.float32) / valid_count.clamp(min=1).to(torch.float32),
+            torch.zeros((), device=loss_sum.device, dtype=torch.float32),
+        )
+    return loss, token_accuracy
+
+
+def _fused_causal_lm_loss(
+    model: nn.Module, transform: HeadTransform, hidden_states: torch.Tensor, labels, shift_labels, kwargs: dict
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """The fused loss and token accuracy over the kept hidden states, applying ``transform``."""
+    if transform.softcap is not None or transform.vocab_size is not None:
+        return _fused_transform_causal_lm_loss(model, transform, hidden_states, labels, shift_labels, kwargs)
     if getattr(model.lm_head, "bias", None) is not None:
         raise ValueError(
             f"Liger fused_linear_cross_entropy computes logits from lm_head.weight alone, but "
@@ -793,11 +1486,10 @@ def _fused_causal_lm_loss(
 
 
 def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool = False) -> Callable:
-    """A fused-loss ``forward`` applying the family's head transform. A logit scale folds onto the hidden states
-    (``(s·h) @ Wᵀ == s·(h @ Wᵀ)``), bit-exact in bf16 for power-of-two scales; a softcap or vocabulary cut is refused.
-    ``router_aux_loss_in_head`` refuses ``output_router_logits``, since nothing would add that term to the
-    objective. ``fp32_logits`` casts the logits of a forward that returns them, as the family's own head does. The
-    backbone takes and returns the cache under the name its forward declares, since remote code keeps the legacy one."""
+    """A fused-loss ``forward`` applying the family's head transform, including softcap and vocabulary truncation via
+    :func:`fused_head_ce_sum`. ``router_aux_loss_in_head`` refuses ``output_router_logits``, since nothing would add
+    that term to the objective. ``fp32_logits`` casts the logits of a forward that returns them before softcap, as the
+    family's own head does."""
 
     @takes_legacy_cache_names
     def lce_forward(
@@ -824,6 +1516,30 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
         if router_logits_flag is not None:
             kwargs["output_router_logits"] = router_logits_flag
 
+        loss_only = {k: kwargs.pop(k) for k in ("num_items_in_batch", "return_token_accuracy") if k in kwargs}
+
+        # Hoist shift_labels + active-row nonzero (and async flash-mask check) before self.model() so neither sync
+        # drains the 36-layer forward queue or stalls behind embed_tokens all-gather.
+        if (
+            skip_logits
+            and isinstance(logits_to_keep, int)
+            and logits_to_keep == 0
+            and transform.softcap is None
+            and transform.vocab_size is None
+            and (labels is not None or shift_labels is not None)
+        ):
+            ignore_index = kwargs.get("ignore_index", LABEL_IGNORE_INDEX)
+            if shift_labels is None:
+                shift_labels = _shift_causal_labels(labels, ignore_index)
+            if shift_labels.is_cuda:
+                flash_mask_check = resolve_flash_mask_check(attention_mask)
+                flat_targets = shift_labels.reshape(-1)
+                active_idx, n_valid = _select_active_rows(flat_targets, ignore_index)
+                if n_valid is not None:
+                    loss_only["_precomputed_active"] = (active_idx, n_valid, flat_targets.size(0))
+                    if flash_mask_check is not None:
+                        ensure_flash_mask_memo(*flash_mask_check)
+
         cache_name = resolve_cache_name(self.model.forward)
         outputs = self.model(
             input_ids=input_ids,
@@ -837,33 +1553,84 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
 
         slice_indices = slice(-logits_to_keep, None) if isinstance(logits_to_keep, int) else logits_to_keep
         kept_hidden_states = outputs.last_hidden_state[:, slice_indices, :]
+        loss_kwargs = {**kwargs, **loss_only}
         logits = loss = token_accuracy = None
         if skip_logits:
             loss, token_accuracy = _fused_causal_lm_loss(
-                self, transform, kept_hidden_states, labels, shift_labels, kwargs
+                self, transform, kept_hidden_states, labels, shift_labels, loss_kwargs
             )
         else:
-            logits = transform.project(self.lm_head, kept_hidden_states)
             if fp32_logits:
-                logits = logits.float()
+                logits = self.lm_head(transform.scale_hidden(kept_hidden_states))
+                if transform.vocab_size is not None:
+                    logits = logits[..., : transform.vocab_size]
+                logits = transform.scale_logits(logits.float())
+            else:
+                logits = transform.project(self.lm_head, kept_hidden_states)
             if labels is not None or shift_labels is not None:
+                unfused_loss_kwargs = {k: v for k, v in loss_kwargs.items() if k != "return_token_accuracy"}
                 loss = self.loss_function(
-                    logits=logits, labels=labels, shift_labels=shift_labels, vocab_size=logits.shape[-1], **kwargs
+                    logits=logits,
+                    labels=labels,
+                    shift_labels=shift_labels,
+                    vocab_size=logits.shape[-1],
+                    **unfused_loss_kwargs,
                 )
 
+        output_kwargs = {
+            "loss": loss,
+            "aux_loss": None,
+            "logits": logits,
+            "cache": getattr(outputs, cache_name),
+            "hidden_states": outputs.hidden_states,
+            "attentions": outputs.attentions,
+            "router_logits": getattr(outputs, "router_logits", None),
+        }
         # Liger's own output class: TRL reads token_accuracy off it whenever use_liger_kernel is on.
-        return LigerMoeCausalLMOutputWithPast(
-            loss=loss,
-            aux_loss=None,
-            token_accuracy=token_accuracy,
-            logits=logits,
-            cache=getattr(outputs, cache_name),
-            hidden_states=outputs.hidden_states,
-            attentions=outputs.attentions,
-            router_logits=getattr(outputs, "router_logits", None),
-        )
+        if not hasattr(outputs, "image_outputs"):
+            return LigerMoeCausalLMOutputWithPast(token_accuracy=token_accuracy, **output_kwargs)
+        result = LigerMoeCausalLMOutputWithPast(token_accuracy=token_accuracy, **output_kwargs)
+        result.image_outputs = outputs.image_outputs
+        return result
 
     return lce_forward
+
+
+def build_wrapper_lce_forward(
+    orig_forward: Callable,
+    router_aux_loss_in_head: bool = False,
+    fp32_logits: bool = False,
+) -> Callable:
+    """Wrap :func:`build_lce_forward` while keeping ``orig_forward``'s parameters (such as ``pixel_values`` and
+    ``image_sizes``) plus ``skip_logits`` in ``inspect.signature`` and preserving this module on ``__module__``."""
+    orig_sig = inspect.signature(orig_forward)
+    lce_forward = build_lce_forward(router_aux_loss_in_head, fp32_logits)
+    params = list(orig_sig.parameters.values())
+    if "skip_logits" not in orig_sig.parameters:
+        skip_param = inspect.Parameter("skip_logits", inspect.Parameter.KEYWORD_ONLY, default=None)
+        if params and params[-1].kind is inspect.Parameter.VAR_KEYWORD:
+            params.insert(-1, skip_param)
+        else:
+            params.append(skip_param)
+    wrapper_sig = orig_sig.replace(parameters=params)
+
+    @takes_legacy_cache_names
+    def wrapper_lce_forward(self, *args, **kwargs):
+        skip_logits = kwargs.pop("skip_logits", None)
+        bound = orig_sig.bind(self, *args, **kwargs)
+        bound.apply_defaults()
+        call_kwargs = {}
+        for name, value in bound.arguments.items():
+            if name == "self":
+                continue
+            if orig_sig.parameters[name].kind is inspect.Parameter.VAR_KEYWORD:
+                call_kwargs.update(value)
+            else:
+                call_kwargs[name] = value
+        return lce_forward(self, skip_logits=skip_logits, **call_kwargs)
+
+    wrapper_lce_forward.__signature__ = wrapper_sig
+    return wrapper_lce_forward
 
 
 class FusedHeadLossUnavailable(ValueError):
@@ -877,6 +1644,7 @@ def fused_head_ce_sum(
     targets: torch.Tensor,
     *,
     frozen_head: bool = False,
+    ignore_index: int = LABEL_IGNORE_INDEX,
     return_predicted_tokens: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """The fp32 cross-entropy summed over the rows of ``hidden`` under ``transform.project(head, hidden)``, and each
@@ -888,15 +1656,34 @@ def fused_head_ce_sum(
     weight, bias = transform.kept_rows(head.weight, head.bias)
     if frozen_head:
         weight, bias = weight.detach(), None if bias is None else bias.detach()
-    fused_hidden = transform.scale_hidden(hidden)
-    if transform.logit_scale is not None:
-        fused_hidden = fused_hidden * transform.logit_scale
+    scaled_hidden = transform.scale_hidden(hidden)
+    if liger_fused_linear_cross_entropy is _DEFAULT_SYNC_FREE_FLCE and _can_use_sync_free_flce(
+        scaled_hidden, weight, targets, bias, reduction="sum"
+    ):
+        hidden_in = scaled_hidden if torch.is_grad_enabled() else scaled_hidden.detach()
+        w_in = weight if torch.is_grad_enabled() else weight.detach()
+        b_in = bias if (bias is None or torch.is_grad_enabled()) else bias.detach()
+        loss, _, predicted_tokens = _SyncFreeFusedLinearCrossEntropy.apply(
+            hidden_in,
+            w_in,
+            targets,
+            b_in,
+            ignore_index,
+            "sum",
+            transform.softcap,
+            torch.float32,
+            False,
+            return_predicted_tokens,
+            1.0 if transform.logit_scale is None else float(transform.logit_scale),
+        )
+        return loss, predicted_tokens
+    fused_hidden = scaled_hidden * transform.logit_scale if transform.logit_scale is not None else scaled_hidden
     result = liger_fused_linear_cross_entropy(
         fused_hidden,
         weight,
         targets,
         bias,
-        ignore_index=LABEL_IGNORE_INDEX,
+        ignore_index=ignore_index,
         reduction="sum",
         softcap=transform.softcap,
         accum_dtype=torch.float32,

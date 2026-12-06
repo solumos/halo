@@ -18,7 +18,14 @@ from halo.kernels.lowp.deepgemm import warm_fp8_wgrad
 from halo.kernels.lowp.frozen_bank import FrozenExpertBank
 from halo.kernels.lowp.spec import LowpSpec
 from halo.kernels.moe_permute import MoEGatherPermute, MoEWeightedUnpermute, warm_permute_kernels
-from halo.kernels.moe_route_sort import RECEIVE_COUNTS_DISAGREE, sort_routing_by_expert, warm_route_sort_kernels
+from halo.kernels.moe_route_sort import (
+    RECEIVE_COUNTS_DISAGREE,
+    replay_sorted_weights,
+    sort_routing_by_expert,
+    sort_routing_by_expert_with_replay,
+    warm_route_sort_kernels,
+)
+from halo.models.gradient_checkpointing import active_recompute_scope
 from halo.models.moe.expert_layout import ExpertLayoutKind
 from halo.runtime.ranks import is_global_main_process
 
@@ -182,7 +189,14 @@ class EPExpertComputeMixin:
                     self._warm_expert_gemm(device, dtype, hidden)
                     warm_route_sort_kernels(top_k, self.experts_per_rank, device)
                     warm_permute_kernels(
-                        _WARMUP_TOKENS, hidden, top_k, device, dtype, _wire_padded_hidden(self, hidden)
+                        _WARMUP_TOKENS,
+                        hidden,
+                        top_k,
+                        device,
+                        dtype,
+                        _wire_padded_hidden(self, hidden),
+                        num_experts=self.experts_per_rank,
+                        with_bias=self._grouped_down_bias(dtype) is not None,
                     )
                 if dispatched:
                     gate_up = torch.zeros((_WARMUP_TOKENS, width), device=device, dtype=dtype, requires_grad=True)
@@ -261,20 +275,55 @@ class EPExpertComputeMixin:
         )
 
         with torch.amp.autocast("cuda", dtype=output_dtype):
-            expert_out = self._grouped_expert_ffn(sorted_tokens, offs, sorted_expert_ids, output_dtype)
+            expert_out = self._grouped_expert_ffn(
+                sorted_tokens, offs, sorted_expert_ids, output_dtype, recv_counts=recv_counts
+            )
 
         padded_hidden = _wire_padded_hidden(self, expert_out.shape[-1])
-        if padded_hidden is not None:
-            return MoEWeightedUnpermute.apply(
-                expert_out.to(output_dtype).contiguous(),
-                sorted_weights.to(output_dtype),
-                sorted_token_idx,
-                inv_map,
-                padded_hidden,
-            )
-        return MoEWeightedUnpermute.apply(
-            expert_out.to(output_dtype).contiguous(), sorted_weights.to(output_dtype), sorted_token_idx, inv_map
+        down_bias = self._grouped_down_bias(output_dtype)
+        return self._post_expert_and_unpermute(
+            expert_out,
+            sorted_weights,
+            sorted_token_idx,
+            inv_map,
+            output_dtype,
+            padded_hidden=padded_hidden,
+            down_bias=down_bias,
+            sorted_expert_ids=sorted_expert_ids,
+            offs=offs,
         )
+
+    def _post_expert_ffn(self, expert_out: torch.Tensor) -> torch.Tensor:
+        """Optional per-token transform between the expert FFN and weighted unpermute (e.g. Muse Spark's
+        ``post_expert_norm``). Runs on both the grouped and per-expert loop paths."""
+        return expert_out
+
+    def _post_expert_and_unpermute(
+        self,
+        expert_out: torch.Tensor,
+        sorted_weights: torch.Tensor,
+        sorted_token_idx: torch.Tensor,
+        inv_map: torch.Tensor,
+        output_dtype: torch.dtype,
+        *,
+        padded_hidden: int | None,
+        down_bias: torch.Tensor | None,
+        sorted_expert_ids: torch.Tensor,
+        offs: torch.Tensor,
+    ) -> torch.Tensor:
+        expert_out_c = self._post_expert_ffn(expert_out).to(output_dtype).contiguous()
+        weights_c = sorted_weights.to(output_dtype)
+        if down_bias is not None:
+            return MoEWeightedUnpermute.apply(
+                expert_out_c, weights_c, sorted_token_idx, inv_map, padded_hidden, down_bias, sorted_expert_ids, offs
+            )
+        if padded_hidden is not None:
+            return MoEWeightedUnpermute.apply(expert_out_c, weights_c, sorted_token_idx, inv_map, padded_hidden)
+        return MoEWeightedUnpermute.apply(expert_out_c, weights_c, sorted_token_idx, inv_map)
+
+    def _grouped_down_bias(self, out_dtype: torch.dtype) -> torch.Tensor | None:
+        """Optional ``[E_local, H]`` down-projection bias fused into :class:`MoEWeightedUnpermute`."""
+        return None
 
     def _grouped_expert_ffn(
         self,
@@ -282,9 +331,13 @@ class EPExpertComputeMixin:
         offs: torch.Tensor,
         sorted_expert_ids: torch.Tensor,
         output_dtype: torch.dtype,
+        *,
+        recv_counts: tuple[int, ...] | None = None,
     ) -> torch.Tensor:
         """The expert FFN over tokens sorted by expert; ``offs`` are their int32 group ends."""
-        return self._glu_ffn(sorted_tokens, lambda x, attr: self._expert_proj(x, attr, offs, output_dtype))
+        return self._glu_ffn(
+            sorted_tokens, lambda x, attr: self._expert_proj(x, attr, offs, output_dtype, recv_counts=recv_counts)
+        )
 
     def _require_recv_counts(self, recv_counts: tuple[int, ...] | None) -> tuple[int, ...]:
         """``recv_counts`` when it holds one count per local expert; at ``ep_size > 1`` it sizes the index reads."""
@@ -307,9 +360,29 @@ class EPExpertComputeMixin:
         assignments; DeepEP's -1 padding is dropped (it would misalign the groups). At ``ep_size > 1`` the host-side
         counts size the sort, so it reads nothing back from the device."""
         counts = self._require_recv_counts(recv_counts) if self.ep_size > 1 else None
-        sorted_token_idx, sorted_weights, sorted_expert_ids, offs, inv_map = sort_routing_by_expert(
-            experts, weights, self.experts_per_rank, counts
-        )
+        # At ep_size > 1 DeepEP's ReplayDispatchFunction replays Pass-1's exact recv_topk_idx and recv_counts, so
+        # Pass-2 GC can reuse Pass-1's integer sort tables and gather live weights directly. At ep_size == 1 routing
+        # recomputes and near-tie flips would mispair Pass-1 tables with Pass-2 weights, so never replay at ep1.
+        scope = active_recompute_scope() if self.ep_size > 1 else None
+        if scope is not None and scope.grad_enabled:
+            cache = scope.slot(self, "route_sort")
+            if not scope.is_recompute:
+                sorted_token_idx, sorted_weights, sorted_expert_ids, offs, inv_map, dest = (
+                    sort_routing_by_expert_with_replay(experts, weights, self.experts_per_rank, counts)
+                )
+                cache["tables"] = (sorted_token_idx, sorted_expert_ids, offs, inv_map, dest, sorted_weights.shape[0])
+            else:
+                tables = cache.get("tables")
+                if tables is None:
+                    raise RuntimeError(
+                        f"{type(self).__name__}: checkpoint recompute reached route_sort with no cached Pass-1 tables."
+                    )
+                sorted_token_idx, sorted_expert_ids, offs, inv_map, dest, n_valid = tables
+                sorted_weights = replay_sorted_weights(weights, dest, n_valid)
+        else:
+            sorted_token_idx, sorted_weights, sorted_expert_ids, offs, inv_map = sort_routing_by_expert(
+                experts, weights, self.experts_per_rank, counts
+            )
         # Atomic-free in both directions: the bf16 ``index_add_`` of the default gather backward and the
         # scatter-back is a CAS-loop atomic, ~1.5 ms per call on the gpt-oss-20b ep8 shape.
         padded_hidden = _wire_padded_hidden(self, tokens.shape[-1])
@@ -320,10 +393,16 @@ class EPExpertComputeMixin:
         return sorted_tokens, offs, sorted_token_idx, sorted_weights, sorted_expert_ids, inv_map
 
     def _expert_proj(
-        self, x: torch.Tensor, weight_attr: str, offs: torch.Tensor, out_dtype: torch.dtype
+        self,
+        x: torch.Tensor,
+        weight_attr: str,
+        offs: torch.Tensor,
+        out_dtype: torch.dtype,
+        *,
+        recv_counts: tuple[int, ...] | None = None,
     ) -> torch.Tensor:
         """Grouped-GEMM expert projection ``x @ W[weight_attr]``, plus the LoRA delta where it is adapted."""
-        out = self._expert_base_proj(x, weight_attr, offs, out_dtype)
+        out = self._expert_base_proj(x, weight_attr, offs, out_dtype, recv_counts=recv_counts)
         if self._expert_adapters_enabled and weight_attr in self._expert_lora_attrs:
             # Adapters stay bf16 under lowp: block-scaling along rank r is unrepresentable (r < block size).
             lora_a = getattr(self, f"{weight_attr}_lora_A").to(out_dtype)
@@ -333,10 +412,16 @@ class EPExpertComputeMixin:
         return out
 
     def _expert_base_proj(
-        self, x: torch.Tensor, weight_attr: str, offs: torch.Tensor, out_dtype: torch.dtype
+        self,
+        x: torch.Tensor,
+        weight_attr: str,
+        offs: torch.Tensor,
+        out_dtype: torch.dtype,
+        *,
+        recv_counts: tuple[int, ...] | None = None,
     ) -> torch.Tensor:
         """``x @ W[weight_attr]`` over the base weight alone; a layer whose base is no parameter overrides it."""
-        return self._grouped_mm(x, getattr(self, weight_attr).to(out_dtype), offs=offs)
+        return self._grouped_mm(x, getattr(self, weight_attr).to(out_dtype), offs=offs, recv_counts=recv_counts)
 
     def _grouped_mm(
         self,
@@ -345,15 +430,17 @@ class EPExpertComputeMixin:
         *,
         offs: torch.Tensor | None = None,
         lowp: bool = True,
+        recv_counts: tuple[int, ...] | None = None,
     ) -> torch.Tensor:
         """Grouped GEMM at this layer's quantization format; ``lowp=False`` keeps bf16 (the LoRA adapters).
-        Expert biases go through ``MoEExpertBiasGather``, never a fused bias."""
+        Expert biases are fused into the GLU / ``MoEWeightedUnpermute`` kernels, never the GEMM itself."""
         return expert_gemm(
             mat_a,
             mat_b,
             offs=offs,
             lowp=self._lowp if lowp else None,
             weight_cacheable=self._lowp_weight_cacheable,
+            recv_counts=recv_counts,
         )
 
     def _compute_experts_loop(
@@ -392,7 +479,7 @@ class EPExpertComputeMixin:
         return output
 
     def _expert_forward(self, idx: int, x: torch.Tensor) -> torch.Tensor:
-        return self._glu_ffn(x, lambda t, attr: self._expert_proj_single(idx, t, attr))
+        return self._post_expert_ffn(self._glu_ffn(x, lambda t, attr: self._expert_proj_single(idx, t, attr)))
 
     @property
     def _stores_fused_glu(self) -> bool:

@@ -6,7 +6,9 @@ import collections
 import math
 import re
 import types
+import weakref
 
+import numpy as np
 import pytest
 import torch
 import torch.nn as nn
@@ -17,9 +19,13 @@ from triton.runtime.jit import create_function_from_signature, native_specialize
 
 from halo.optimizers import adamw_bf16
 from halo.optimizers.adamw_bf16 import (
+    _ADAM_FP32_BLOCKS_PER_PROGRAM,
+    _ADAM_FP32_MAX_REGISTERS,
+    _ADAM_FP32_NUM_WARPS,
     _ADAM_MAX_REGISTERS,
     _ADAM_NUM_WARPS,
     _BLOCKS_PER_PROGRAM,
+    _MAX_FP32_TENSORS_PER_LAUNCH,
     _MAX_TENSORS_PER_LAUNCH,
     _MULTI_TENSOR_LAUNCH_CAPABILITIES,
     _ROLE_ROWS,
@@ -29,16 +35,25 @@ from halo.optimizers.adamw_bf16 import (
     _SR_KEY,
     AdamWBF16,
     _adam_bf16_sr_kernel,
+    _adam_fp32_kernel,
     _divisibility,
     _fused_update,
     _FusedUpdate,
+    _launch_cap,
     _launch_fused,
     _launch_tables,
     _specialization,
     _tensors_per_launch,
     adamw_bf16_optimizer_from_args,
 )
-from halo.optimizers.stochastic_rounding import SR_BLOCK_SIZE, sr_param_index, sr_seed_pair
+from halo.optimizers.stochastic_rounding import (
+    SR_BLOCK_SIZE,
+    sr_first_seed,
+    sr_first_seeds,
+    sr_param_index,
+    sr_seed_pair,
+    sr_step_seed,
+)
 from tests.common.adamw_bf16_reference import _per_parameter_kernel
 from tests.common.repo import probe_findings
 
@@ -595,6 +610,58 @@ def test_fused_fp32_kernel_matches_eager_step_interpreted():
     assert probe_findings(_FP32_PROBE, _FP32_MARKER) == []
 
 
+@pytest.mark.parametrize("grad_ty", ["*fp32", "*bf16"], ids=["gfp32", "gbf16"])
+@pytest.mark.parametrize("has_weight_decay", [False, True], ids=["wd0", "wd"])
+@pytest.mark.parametrize("target", [GPUTarget("cuda", 90, 32), GPUTarget("cuda", 100, 32)], ids=["sm90", "sm100"])
+def test_compiled_fp32_kernel_vectorizes_without_spills(target, has_weight_decay, grad_ty):
+    """Aligned fp32 AdamW compiles to 128-bit v4 global accesses with zero local-memory register spills."""
+    specialization = _specialization([(True, True, True, True, True)])
+    signature = {
+        "p_base": "*fp32",
+        "grad_base": grad_ty,
+        "ea_base": "*fp32",
+        "easq_base": "*fp32",
+        "index_table": "*i64",
+        "hparam_table": "*fp32",
+        "num_tensors": "i32",
+        "grad_scale_ptr": "*fp32",
+        "skip_ptr": "*i1",
+        **dict.fromkeys(
+            (
+                "HAS_GRAD_SCALE",
+                "HAS_SKIP",
+                "HAS_WEIGHT_DECAY",
+                *specialization,
+                "TABLE_SIZE",
+                "BLOCKS_PER_PROGRAM",
+                "BLOCK_SIZE",
+            ),
+            "constexpr",
+        ),
+    }
+    asm = _compiled_asm(
+        _adam_fp32_kernel,
+        target,
+        signature,
+        {
+            "HAS_GRAD_SCALE": True,
+            "HAS_SKIP": True,
+            "HAS_WEIGHT_DECAY": has_weight_decay,
+            "TABLE_SIZE": _MAX_FP32_TENSORS_PER_LAUNCH,
+            "BLOCKS_PER_PROGRAM": _ADAM_FP32_BLOCKS_PER_PROGRAM,
+            "BLOCK_SIZE": SR_BLOCK_SIZE,
+            **specialization,
+        },
+        ("p_base", "grad_base", "ea_base", "easq_base", "index_table", "hparam_table", "grad_scale_ptr"),
+        num_warps=_ADAM_FP32_NUM_WARPS,
+        maxnreg=_ADAM_FP32_MAX_REGISTERS,
+    )
+    ptx = asm["ptx"]
+    assert re.search(r"ld\.global[\w.:]*\.v4\.b32", ptx), "expected vectorized v4.b32 global loads"
+    assert re.search(r"st\.global[\w.:]*\.v4\.b32", ptx), "expected vectorized v4.b32 global stores"
+    assert "st.local" not in ptx and "ld.local" not in ptx, "fp32 AdamW spilled registers to local memory"
+
+
 def test_step_routes_cuda_fp32_and_bf16_params_to_separate_fused_launches(monkeypatch, capability):
     capability((9, 0))
     launches = []
@@ -614,6 +681,207 @@ def test_step_routes_cuda_fp32_and_bf16_params_to_separate_fused_launches(monkey
     optimizer.step()
     assert sorted(launches, key=len) == [[torch.bfloat16] * 3, [torch.float32] * 4]
     assert [p._version for p in all_params] == [v + 1 for v in versions]
+
+
+def test_sr_first_seeds_matches_scalar_sr_first_seed():
+    indices = [sr_param_index(f"layer.{i}.weight") for i in range(256)]
+    indices_u64 = np.array(indices, dtype=np.uint64)
+    for step in (1, 7, 1024):
+        step_seed = sr_step_seed(_SR_KEY, step)
+        expected = [sr_first_seed(step_seed, idx) for idx in indices]
+        assert sr_first_seeds(step_seed, indices_u64).tolist() == expected
+
+
+def test_steady_step_plan_reuses_plan_and_invalidates_on_mutations(monkeypatch, capability):
+    """Steady-state stepping reuses static tables across moved grads/LR changes, rolls back skipped steps, leaks no
+    state on clear/load, and falls back cleanly on alignment or missing-grad mutations."""
+    capability((10, 0))
+    monkeypatch.setattr(torch.Tensor, "pin_memory", lambda self: self)
+    recorded = []
+
+    class _Recorder:
+        def __init__(self, tag: str):
+            self.tag = tag
+
+        def __getitem__(self, grid):
+            def launch(*args, **kwargs):
+                recorded.append((self.tag, grid, args[4].clone(), args[5].clone(), args[6], dict(kwargs)))
+
+            return launch
+
+    monkeypatch.setattr(adamw_bf16, "_adam_bf16_sr_kernel", _Recorder("bf16"))
+    monkeypatch.setattr(adamw_bf16, "_adam_fp32_kernel", _Recorder("fp32"))
+
+    p_bf16_a = _CudaParameter(torch.zeros(32, dtype=torch.bfloat16))
+    p_bf16_b = _CudaParameter(torch.zeros(32, dtype=torch.bfloat16))
+    p_fp32_a = _CudaParameter(torch.zeros(32, dtype=torch.float32))
+    p_fp32_b = _CudaParameter(torch.zeros(32, dtype=torch.float32))
+    p_empty = _CudaParameter(torch.zeros(0, dtype=torch.float32))
+    params = [p_bf16_a, p_bf16_b, p_fp32_a, p_fp32_b, p_empty]
+    groups = [
+        {"params": [p_bf16_a, p_fp32_a, p_empty], "param_names": ["b0", "f0", "e0"], "weight_decay": 0.1},
+        {"params": [p_bf16_b, p_fp32_b], "param_names": ["b1", "f1"], "weight_decay": 0.0},
+    ]
+    optimizer = AdamWBF16(groups, lr=1e-2)
+
+    for p in params:
+        p.grad = torch.ones_like(p)
+    optimizer.step()
+    plan1 = optimizer._step_plan
+    assert plan1 is not None and len(recorded) == 2
+
+    # Step 2: move every grad to a new buffer, change LR, and arm a skip flag -> reuses plan1 with O(1) skip.
+    recorded.clear()
+    new_grads = [torch.ones_like(p) for p in params]
+    for p, g in zip(params, new_grads, strict=True):
+        p.grad = g
+    optimizer.param_groups[0]["lr"] = 2e-2
+    optimizer.skip_next_step_if(torch.tensor(True))
+    optimizer.step()
+    assert optimizer._step_plan is plan1
+    assert optimizer._state_before_step is None and optimizer._step_only_groups is not None
+    assert len(recorded) == 2
+    bf16_rec = next(r for r in recorded if r[0] == "bf16")
+    fp32_rec = next(r for r in recorded if r[0] == "fp32")
+    assert bf16_rec[2].tolist()[_ROW_SEED] == [
+        sr_seed_pair(_SR_KEY, 2, sr_param_index("b0"))[0],
+        sr_seed_pair(_SR_KEY, 2, sr_param_index("b1"))[0],
+    ]
+    assert fp32_rec[5]["HAS_SKIP"] is True and fp32_rec[5]["HAS_WEIGHT_DECAY"] is True
+    assert math.isclose(fp32_rec[3][2, 0].item(), 2e-2 / (1.0 - 0.9**2), rel_tol=1e-6)
+    optimizer.settle_step(skipped=True)
+    assert all(optimizer.state[p]["step"] == 1 for p in params)
+
+    # Step 3: unaligned grad breaks alignment invariant -> invalidates plan1 and rebuilds cleanly.
+    unaligned_buf = torch.ones(64, dtype=torch.bfloat16)
+    p_bf16_b.grad = unaligned_buf.narrow(0, 1, 32)
+    optimizer.step()
+    assert optimizer._step_plan is not None and optimizer._step_plan is not plan1
+    assert all(optimizer.state[p]["step"] == 2 for p in params)
+
+    # Step 4: missing grad rebuilds a steady plan tracking no_grad_params (e.g. text-only VLM steps where vision
+    # weights have grad=None), reuses it while grad stays None, and invalidates when grad reappears.
+    p_fp32_b.grad = None
+    optimizer.step()
+    plan3 = optimizer._step_plan
+    assert plan3 is not None and plan3 is not plan1 and plan3.no_grad_params == (p_fp32_b,)
+    assert all(optimizer.state[p]["step"] == 3 for p in params)
+
+    optimizer.step()
+    assert optimizer._step_plan is plan3
+    assert all(optimizer.state[p]["step"] == 4 for p in params)
+
+    # Clearing state releases old tensors immediately (no strong refs in _step_plan or _param_cache).
+    p_fp32_b.grad = torch.ones_like(p_fp32_b)
+    optimizer.step()
+    assert optimizer._step_plan is not None and optimizer._step_plan is not plan3
+    assert optimizer._step_plan.no_grad_params == ()
+    assert all(optimizer.state[p]["step"] == 5 for p in params)
+    old_ea = weakref.ref(optimizer.state[p_fp32_a]["exp_avg"])
+    optimizer.state.clear()
+    assert old_ea() is None
+
+
+def test_defer_param_grad_scale_composes_and_reuses_steady_plan(monkeypatch, capability):
+    """Per-subset deferred scaling composes multiplicatively with global clip scale, preserves O(1) steady-plan
+    reuse across value changes, clears on zero_grad/clear_deferred_grad_scale, and fails loud on unknown params."""
+    # Vectorized in-place sr_first_seeds stays bit-exact against scalar sr_first_seed.
+    step_seed = sr_step_seed(_SR_KEY, 7)
+    idxs = [sr_param_index(f"layer.{i}.weight") for i in range(16)]
+    got_seeds = sr_first_seeds(step_seed, np.array(idxs, dtype=np.uint64)).tolist()
+    assert got_seeds == [sr_first_seed(step_seed, idx) for idx in idxs]
+
+    capability((10, 0))
+    assert _launch_cap(torch.device("cuda", 0), True) == _MAX_FP32_TENSORS_PER_LAUNCH
+    assert _launch_cap(torch.device("cuda", 0), False) == _MAX_TENSORS_PER_LAUNCH
+
+    # 1. Numerical parity on CPU eager path: subset 1/8 + global clip (both call orders) matches in-place pre-scale.
+    torch.manual_seed(0)
+    p_non_ep_a = torch.nn.Parameter(torch.randn(32, dtype=torch.float32))
+    p_ep_a = torch.nn.Parameter(torch.randn(32, dtype=torch.float32))
+    p_non_ep_b = torch.nn.Parameter(p_non_ep_a.detach().clone())
+    p_ep_b = torch.nn.Parameter(p_ep_a.detach().clone())
+    opt_a = AdamWBF16([{"params": [p_non_ep_a, p_ep_a], "param_names": ["n", "e"]}], lr=1e-2, use_triton=False)
+    opt_b = AdamWBF16([{"params": [p_non_ep_b, p_ep_b], "param_names": ["n", "e"]}], lr=1e-2, use_triton=False)
+
+    g_non_ep = torch.randn(32, dtype=torch.float32)
+    g_ep = torch.randn(32, dtype=torch.float32)
+    clip = torch.tensor(0.375, dtype=torch.float32)
+    for order in (0, 1):
+        p_non_ep_a.grad = g_non_ep.clone()
+        p_ep_a.grad = g_ep.clone()
+        p_non_ep_b.grad = g_non_ep.clone() * clip
+        p_ep_b.grad = (g_ep.clone() * 0.125) * clip
+        if order == 0:
+            opt_a.defer_param_grad_scale((p_ep_a,), 0.125)
+            opt_a.defer_grad_scale(clip)
+        else:
+            opt_a.defer_grad_scale(clip)
+            opt_a.defer_param_grad_scale((p_ep_a,), 0.125)
+        opt_a.step()
+        opt_b.step()
+        assert torch.equal(p_non_ep_a.detach(), p_non_ep_b.detach())
+        assert torch.equal(p_ep_a.detach(), p_ep_b.detach())
+
+    # Unknown param fails loud; zero_grad clears deferred scales.
+    stranger = torch.nn.Parameter(torch.zeros(16, dtype=torch.float32))
+    opt_a.defer_param_grad_scale((stranger,), 0.125)
+    with pytest.raises(ValueError, match="not owned"):
+        opt_a.step()
+    opt_a.defer_param_grad_scale((p_ep_a,), 0.125)
+    opt_a.zero_grad()
+    assert opt_a._grad_scale is None and not opt_a._param_grad_scales
+
+    # 2. Steady-state CUDA launch partitioning by scale_slot & O(1) reuse when scale values change.
+    monkeypatch.setattr(torch.Tensor, "pin_memory", lambda self: self)
+    recorded = []
+
+    class _Rec:
+        def __getitem__(self, grid):
+            def launch(*args, **kwargs):
+                recorded.append((args[6], args[7].item() if kwargs["HAS_GRAD_SCALE"] else None, dict(kwargs)))
+
+            return launch
+
+    monkeypatch.setattr(adamw_bf16, "_adam_fp32_kernel", _Rec())
+    pa = _CudaParameter(torch.zeros(32, dtype=torch.float32))
+    pb = _CudaParameter(torch.zeros(32, dtype=torch.float32))
+    ep_subset = (pb,)
+    opt = AdamWBF16([{"params": [pa, pb], "param_names": ["a", "b"]}], lr=1e-2)
+    pa.grad = torch.ones_like(pa)
+    pb.grad = torch.ones_like(pb)
+    opt.defer_param_grad_scale(ep_subset, 0.125)
+    opt.step()
+    plan1 = opt._step_plan
+    assert plan1 is not None and len(recorded) == 2
+    assert {r[1] for r in recorded} == {None, 0.125}
+    assert {r[2]["TABLE_SIZE"] for r in recorded} == {_MAX_FP32_TENSORS_PER_LAUNCH}
+    assert {r[2]["BLOCKS_PER_PROGRAM"] for r in recorded} == {_ADAM_FP32_BLOCKS_PER_PROGRAM}
+
+    # Step 2: same tuple identity with different clip + subset value reuses plan1 without rebuilding.
+    recorded.clear()
+    pa.grad = torch.ones_like(pa)
+    pb.grad = torch.ones_like(pb)
+    opt.defer_param_grad_scale(ep_subset, 0.25)
+    opt.defer_grad_scale(torch.tensor(0.5))
+    opt.step()
+    assert opt._step_plan is plan1
+    assert {r[1] for r in recorded} == {0.5, 0.125}
+
+
+def test_adamw_bf16_settle_step_skipped_clears_caches():
+    p = torch.nn.Parameter(torch.ones(16, dtype=torch.bfloat16))
+    p.grad = torch.ones_like(p)
+    opt = AdamWBF16([{"params": [p], "param_names": ["w"]}], lr=1e-2)
+    opt.step()
+    opt.skip_next_step_if(torch.tensor(True))
+    opt.step()
+    opt._param_cache[id(p)] = object()
+    opt._step_plan = object()
+    opt.settle_step(True)
+    assert opt.state[p]["step"] == 1
+    assert opt._step_plan is None
+    assert not opt._param_cache
 
 
 if __name__ == "__main__":

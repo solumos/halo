@@ -357,3 +357,9 @@ LIGER_FAMILY_SPECS: tuple[LigerFamilySpec, ...] = (
         glu_mlp=("BailingMoeV3MLP",),
     ),
 )
+
+# Composite wrappers whose `*ForConditionalGeneration.forward` runs `self.model(...) -> lm_head -> loss_function`
+# directly with no extra post-head terms, so `build_wrapper_lce_forward` can patch the wrapper head itself.
+WRAPPER_CAUSAL_LM_HEADS: dict[str, tuple[str, str]] = {
+    "mistral3": ("transformers.models.mistral3.modeling_mistral3", "Mistral3ForConditionalGeneration"),
+}
