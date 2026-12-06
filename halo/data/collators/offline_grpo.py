@@ -5,6 +5,11 @@ from typing import Any
 
 import torch
 
+from halo.data.collators.tensor_padding import (
+    copy_flat_into_2d,
+    try_flatten_float_sequences,
+    try_flatten_int_sequences,
+)
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.log import info_logger
 from halo.runtime.ranks import is_global_main_process
@@ -80,25 +85,46 @@ class OfflineGRPODataCollatorWithPadding:
         completion_attention_mask = torch.zeros((batch_size, max_comp_len), dtype=torch.long)
         ref_logps = torch.zeros((batch_size, max_comp_len), dtype=torch.float32) if has_ref_logps else None
 
-        for i in range(batch_size):
-            prompt = prompts[i]
-            p_len = len(prompt)
-            if p_len:
-                p_start = max_prompt_len - p_len
-                prompt_input_ids[i, p_start:] = torch.as_tensor(prompt, dtype=torch.long)
-                prompt_attention_mask[i, p_start:] = 1
+        flat_prompts = try_flatten_int_sequences(prompts) if max_prompt_len > 0 else None
+        if flat_prompts is not None:
+            copy_flat_into_2d(flat_prompts, prompts, prompt_input_ids, prompt_attention_mask, left=True)
+        else:
+            for i, prompt in enumerate(prompts):
+                p_len = len(prompt)
+                if p_len:
+                    p_start = max_prompt_len - p_len
+                    prompt_input_ids[i, p_start:] = torch.as_tensor(prompt, dtype=torch.long)
+                    prompt_attention_mask[i, p_start:] = 1
 
-            comp = completions[i]
-            c_len = len(comp)
-            completion_input_ids[i, :c_len] = torch.as_tensor(comp, dtype=torch.long)
-            # A substituted row is masked out: the pad token stands in for a completion the policy never
-            # produced, so training it would reinforce that token at this row's advantage.
-            if not substituted[i]:
-                completion_attention_mask[i, :c_len] = 1
-            if ref_logps is not None:
-                values = features[i][REF_PER_TOKEN_LOGPS_COLUMN]
-                if len(values):
-                    ref_logps[i, : len(values)] = torch.as_tensor(values, dtype=torch.float32)
+        flat_comps = try_flatten_int_sequences(completions) if max_comp_len > 0 else None
+        if flat_comps is not None:
+            offset = 0
+            for i, comp in enumerate(completions):
+                c_len = len(comp)
+                completion_input_ids[i, :c_len] = flat_comps[offset : offset + c_len]
+                offset += c_len
+                # A substituted row is masked out: the pad token stands in for a completion the policy never
+                # produced, so training it would reinforce that token at this row's advantage.
+                if not substituted[i]:
+                    completion_attention_mask[i, :c_len] = 1
+        else:
+            for i, comp in enumerate(completions):
+                c_len = len(comp)
+                completion_input_ids[i, :c_len] = torch.as_tensor(comp, dtype=torch.long)
+                # A substituted row is masked out: the pad token stands in for a completion the policy never
+                # produced, so training it would reinforce that token at this row's advantage.
+                if not substituted[i]:
+                    completion_attention_mask[i, :c_len] = 1
+
+        if ref_logps is not None:
+            ref_seqs = [row[REF_PER_TOKEN_LOGPS_COLUMN] for row in features]
+            flat_refs = try_flatten_float_sequences(ref_seqs)
+            if flat_refs is not None:
+                copy_flat_into_2d(flat_refs, ref_seqs, ref_logps, left=False)
+            else:
+                for i, values in enumerate(ref_seqs):
+                    if len(values):
+                        ref_logps[i, : len(values)] = torch.as_tensor(values, dtype=torch.float32)
 
         output = {
             "prompt_input_ids": prompt_input_ids,
@@ -136,22 +162,45 @@ class OfflineGRPOCPDataCollatorWithPadding:
         target_rows = torch.full_like(token_rows, LABEL_IGNORE_INDEX)
         reference_rows = torch.zeros((batch_size, width), dtype=torch.float32) if has_reference else None
 
-        for index, row in enumerate(features):
-            prompt = row["prompt_input_ids"]
-            completion = row["completion_input_ids"]
+        prompts = [row["prompt_input_ids"] for row in features]
+        completions = [row["completion_input_ids"] for row in features]
+        flat_prompts = try_flatten_int_sequences(prompts)
+        flat_comps = try_flatten_int_sequences(completions)
+        ref_seqs = [row[REF_PER_TOKEN_LOGPS_COLUMN] for row in features] if reference_rows is not None else None
+        flat_refs = try_flatten_float_sequences(ref_seqs) if ref_seqs is not None else None
+
+        p_off = 0
+        c_off = 0
+        r_off = 0
+        for index in range(batch_size):
+            prompt = prompts[index]
+            completion = completions[index]
             p_len = len(prompt)
             c_len = len(completion)
             if p_len:
-                token_rows[index, :p_len] = torch.as_tensor(prompt, dtype=torch.long)
+                if flat_prompts is not None:
+                    token_rows[index, :p_len] = flat_prompts[p_off : p_off + p_len]
+                    p_off += p_len
+                else:
+                    token_rows[index, :p_len] = torch.as_tensor(prompt, dtype=torch.long)
                 attention[index, :p_len] = 1
             if c_len:
-                comp_t = torch.as_tensor(completion, dtype=torch.long)
+                if flat_comps is not None:
+                    comp_t = flat_comps[c_off : c_off + c_len]
+                    c_off += c_len
+                else:
+                    comp_t = torch.as_tensor(completion, dtype=torch.long)
                 token_rows[index, p_len : p_len + c_len] = comp_t
                 target_rows[index, p_len : p_len + c_len] = comp_t
                 attention[index, p_len : p_len + c_len] = 1
-                if reference_rows is not None:
-                    values = row[REF_PER_TOKEN_LOGPS_COLUMN]
-                    reference_rows[index, p_len : p_len + c_len] = torch.as_tensor(values, dtype=torch.float32)
+                if reference_rows is not None and ref_seqs is not None:
+                    if flat_refs is not None:
+                        reference_rows[index, p_len : p_len + c_len] = flat_refs[r_off : r_off + c_len]
+                        r_off += c_len
+                    else:
+                        reference_rows[index, p_len : p_len + c_len] = torch.as_tensor(
+                            ref_seqs[index], dtype=torch.float32
+                        )
 
         output = {
             "input_ids": token_rows,

@@ -8,6 +8,12 @@ import torch
 from transformers import DataCollatorForLanguageModeling, PreTrainedTokenizerBase
 from trl.trainer.sft_trainer import DataCollatorForLanguageModeling as TRLDataCollatorForLanguageModeling
 
+from halo.data.collators.tensor_padding import (
+    copy_flat_into_2d,
+    is_cpu_long_1d,
+    is_plain_int_seq,
+    try_flatten_int_sequences,
+)
 from halo.data.completion_spans import mask_batch_to_completion_spans, resolve_span_bounds
 from halo.data.turn_markers import resolve_eos_token_ids, tokenize_response_template, warn_if_pad_equals_eos
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
@@ -25,18 +31,32 @@ def _should_emit_attention_mask(tokenizer: PreTrainedTokenizerBase) -> bool:
 def _coerce_fast_1d_long(value: Any) -> torch.Tensor | None:
     """Convert a non-empty 1D CPU integer tensor or plain Python ``int`` sequence to ``torch.long``, else ``None``."""
     if isinstance(value, torch.Tensor):
-        if value.ndim != 1 or value.device.type != "cpu" or value.dtype != torch.long or value.shape[0] <= 0:
-            return None
-        return value
-    if not isinstance(value, (list, tuple)) or not value or type(value[0]) is not int:
+        if is_cpu_long_1d(value) and value.shape[0] > 0:
+            return value
+        return None
+    if not is_plain_int_seq(value) or not value:
         return None
     try:
-        tensor = torch.as_tensor(value, dtype=torch.long)
+        tensor = torch.as_tensor(value)
     except (TypeError, ValueError, RuntimeError):
         return None
-    if tensor.ndim != 1 or tensor.shape[0] != len(value):
+    if tensor.ndim != 1 or tensor.dtype != torch.long or tensor.shape[0] != len(value):
         return None
     return tensor
+
+
+def _resolve_column_1d(raw_rows: list[Any], all_plain: bool) -> tuple[torch.Tensor | None, list[torch.Tensor] | None]:
+    """Convert a batch column once via flat buffer when all rows are plain lists, else per-row."""
+    if all_plain:
+        flat = try_flatten_int_sequences(raw_rows)
+        return (flat, None) if flat is not None else (None, None)
+    tensors: list[torch.Tensor] = []
+    for raw in raw_rows:
+        t = _coerce_fast_1d_long(raw)
+        if t is None:
+            return None, None
+        tensors.append(t)
+    return None, tensors
 
 
 def _try_collate_padded_direct(
@@ -68,31 +88,60 @@ def _try_collate_padded_direct(
     allowed_keys = _FAST_PADDED_WITH_LABELS_KEYS if has_precomputed else _FAST_PADDED_KEYS
     has_attn = "attention_mask" in first
 
-    id_rows: list[torch.Tensor] = []
-    attn_rows: list[torch.Tensor] = []
-    label_rows: list[torch.Tensor] = []
+    raw_ids: list[Any] = []
+    raw_attn: list[Any] = []
+    raw_labels: list[Any] = []
+    ids_plain = True
+    attn_plain = True
+    labels_plain = True
+    width = 0
     for ex in examples:
         if not isinstance(ex, Mapping) or "input_ids" not in ex or not (set(ex.keys()) <= allowed_keys):
             return None
         if ("labels" in ex) != has_precomputed or ("attention_mask" in ex) != has_attn:
             return None
-        ids_t = _coerce_fast_1d_long(ex["input_ids"])
-        if ids_t is None:
+        ids_v = ex["input_ids"]
+        p_ids = is_plain_int_seq(ids_v)
+        if not (p_ids or is_cpu_long_1d(ids_v)):
             return None
-        row_len = int(ids_t.shape[0])
+        row_len = len(ids_v)
+        if row_len <= 0:
+            return None
+        ids_plain = ids_plain and p_ids
+        if row_len > width:
+            width = row_len
         if has_attn:
-            attn_t = _coerce_fast_1d_long(ex["attention_mask"])
-            if attn_t is None or int(attn_t.shape[0]) != row_len:
+            attn_v = ex["attention_mask"]
+            p_attn = is_plain_int_seq(attn_v)
+            if not (p_attn or is_cpu_long_1d(attn_v)) or len(attn_v) != row_len:
                 return None
-            attn_rows.append(attn_t)
+            attn_plain = attn_plain and p_attn
+            raw_attn.append(attn_v)
         if has_precomputed:
-            lbl_t = _coerce_fast_1d_long(ex["labels"])
-            if lbl_t is None or int(lbl_t.shape[0]) != row_len:
+            lbl_v = ex["labels"]
+            p_lbl = is_plain_int_seq(lbl_v)
+            if not (p_lbl or is_cpu_long_1d(lbl_v)) or len(lbl_v) != row_len:
                 return None
-            label_rows.append(lbl_t)
-        id_rows.append(ids_t)
+            labels_plain = labels_plain and p_lbl
+            raw_labels.append(lbl_v)
+        raw_ids.append(ids_v)
 
-    width = max(int(t.shape[0]) for t in id_rows)
+    flat_ids, id_rows = _resolve_column_1d(raw_ids, ids_plain)
+    if flat_ids is None and id_rows is None:
+        return None
+    flat_attn: torch.Tensor | None = None
+    attn_rows: list[torch.Tensor] | None = None
+    if has_attn:
+        flat_attn, attn_rows = _resolve_column_1d(raw_attn, attn_plain)
+        if flat_attn is None and attn_rows is None:
+            return None
+    flat_labels: torch.Tensor | None = None
+    label_rows: list[torch.Tensor] | None = None
+    if has_precomputed:
+        flat_labels, label_rows = _resolve_column_1d(raw_labels, labels_plain)
+        if flat_labels is None and label_rows is None:
+            return None
+
     if pad_to_multiple_of is not None:
         rem = width % pad_to_multiple_of
         if rem:
@@ -110,21 +159,49 @@ def _try_collate_padded_direct(
         else torch.empty((n_rows, width), dtype=torch.long)
     )
 
-    for i, row_ids_t in enumerate(id_rows):
-        row_len = int(row_ids_t.shape[0])
-        lo = width - row_len if left_pad else 0
-        hi = width if left_pad else row_len
-        input_ids[i, lo:hi] = row_ids_t
-        if attention_mask is not None:
-            if has_attn:
-                attention_mask[i, lo:hi] = attn_rows[i]
-            else:
+    if flat_ids is not None:
+        copy_flat_into_2d(
+            flat_ids,
+            raw_ids,
+            input_ids,
+            None if has_attn else attention_mask,
+            left=left_pad,
+        )
+        if build_labels and not has_precomputed:
+            copy_flat_into_2d(flat_ids, raw_ids, labels, left=left_pad)
+    else:
+        assert id_rows is not None
+        for i, row_ids_t in enumerate(id_rows):
+            row_len = int(row_ids_t.shape[0])
+            lo = width - row_len if left_pad else 0
+            hi = width if left_pad else row_len
+            input_ids[i, lo:hi] = row_ids_t
+            if attention_mask is not None and not has_attn:
                 attention_mask[i, lo:hi] = 1
-        if build_labels:
-            if has_precomputed:
-                labels[i, lo:hi] = label_rows[i]
-            else:
+            if build_labels and not has_precomputed:
                 labels[i, lo:hi] = row_ids_t
+
+    if attention_mask is not None and has_attn:
+        if flat_attn is not None:
+            copy_flat_into_2d(flat_attn, raw_attn, attention_mask, left=left_pad)
+        else:
+            assert attn_rows is not None
+            for i, row_attn_t in enumerate(attn_rows):
+                row_len = int(row_attn_t.shape[0])
+                lo = width - row_len if left_pad else 0
+                hi = width if left_pad else row_len
+                attention_mask[i, lo:hi] = row_attn_t
+
+    if build_labels and has_precomputed:
+        if flat_labels is not None:
+            copy_flat_into_2d(flat_labels, raw_labels, labels, left=left_pad)
+        else:
+            assert label_rows is not None
+            for i, row_lbl_t in enumerate(label_rows):
+                row_len = int(row_lbl_t.shape[0])
+                lo = width - row_len if left_pad else 0
+                hi = width if left_pad else row_len
+                labels[i, lo:hi] = row_lbl_t
 
     if build_labels and not has_precomputed:
         eos_id = tokenizer.eos_token_id
@@ -220,8 +297,13 @@ def _try_collate_trl_lm_direct(
     has_precomputed = "labels" in first
     has_attn = "attention_mask" in first
 
-    id_rows: list[torch.Tensor] = []
-    label_rows: list[torch.Tensor] = []
+    raw_ids: list[Any] = []
+    raw_attn: list[Any] = []
+    raw_labels: list[Any] = []
+    ids_plain = True
+    attn_plain = True
+    labels_plain = True
+    width = 0
     for ex in examples:
         if (
             not isinstance(ex, Mapping)
@@ -231,22 +313,53 @@ def _try_collate_trl_lm_direct(
             return None
         if ("labels" in ex) != has_precomputed or ("attention_mask" in ex) != has_attn:
             return None
-        ids_t = _coerce_fast_1d_long(ex["input_ids"])
-        if ids_t is None:
+        ids_v = ex["input_ids"]
+        p_ids = is_plain_int_seq(ids_v)
+        if not (p_ids or is_cpu_long_1d(ids_v)):
             return None
-        row_len = int(ids_t.shape[0])
+        row_len = len(ids_v)
+        if row_len <= 0:
+            return None
+        ids_plain = ids_plain and p_ids
+        if row_len > width:
+            width = row_len
         if has_attn:
-            attn_t = _coerce_fast_1d_long(ex["attention_mask"])
-            if attn_t is None or int(attn_t.shape[0]) != row_len or not bool((attn_t == 1).all()):
+            attn_v = ex["attention_mask"]
+            p_attn = is_plain_int_seq(attn_v)
+            if not (p_attn or is_cpu_long_1d(attn_v)) or len(attn_v) != row_len:
                 return None
+            attn_plain = attn_plain and p_attn
+            raw_attn.append(attn_v)
         if has_precomputed:
-            lbl_t = _coerce_fast_1d_long(ex["labels"])
-            if lbl_t is None or int(lbl_t.shape[0]) != row_len:
+            lbl_v = ex["labels"]
+            p_lbl = is_plain_int_seq(lbl_v)
+            if not (p_lbl or is_cpu_long_1d(lbl_v)) or len(lbl_v) != row_len:
                 return None
-            label_rows.append(lbl_t)
-        id_rows.append(ids_t)
+            labels_plain = labels_plain and p_lbl
+            raw_labels.append(lbl_v)
+        raw_ids.append(ids_v)
 
-    width = max(int(t.shape[0]) for t in id_rows)
+    if has_attn:
+        flat_attn, attn_rows = _resolve_column_1d(raw_attn, attn_plain)
+        if flat_attn is not None:
+            if not bool((flat_attn == 1).all()):
+                return None
+        elif attn_rows is not None:
+            if any(not bool((t == 1).all()) for t in attn_rows):
+                return None
+        else:
+            return None
+
+    flat_ids, id_rows = _resolve_column_1d(raw_ids, ids_plain)
+    if flat_ids is None and id_rows is None:
+        return None
+    flat_labels: torch.Tensor | None = None
+    label_rows: list[torch.Tensor] | None = None
+    if has_precomputed:
+        flat_labels, label_rows = _resolve_column_1d(raw_labels, labels_plain)
+        if flat_labels is None and label_rows is None:
+            return None
+
     if pad_to_multiple_of is not None:
         rem = width % pad_to_multiple_of
         if rem:
@@ -256,11 +369,25 @@ def _try_collate_trl_lm_direct(
     input_ids = torch.full((n_rows, width), pad_token_id, dtype=torch.long)
     attention_mask = torch.zeros((n_rows, width), dtype=torch.long)
     labels = torch.full((n_rows, width), LABEL_IGNORE_INDEX, dtype=torch.long)
-    for i, row_ids_t in enumerate(id_rows):
-        row_len = int(row_ids_t.shape[0])
-        input_ids[i, :row_len] = row_ids_t
-        attention_mask[i, :row_len] = 1
-        labels[i, :row_len] = label_rows[i] if has_precomputed else row_ids_t
+    if flat_ids is not None:
+        copy_flat_into_2d(flat_ids, raw_ids, input_ids, attention_mask, left=False)
+        if not has_precomputed:
+            copy_flat_into_2d(flat_ids, raw_ids, labels, left=False)
+    else:
+        assert id_rows is not None
+        for i, row_ids_t in enumerate(id_rows):
+            row_len = int(row_ids_t.shape[0])
+            input_ids[i, :row_len] = row_ids_t
+            attention_mask[i, :row_len] = 1
+            if not has_precomputed:
+                labels[i, :row_len] = row_ids_t
+    if has_precomputed:
+        if flat_labels is not None:
+            copy_flat_into_2d(flat_labels, raw_labels, labels, left=False)
+        else:
+            assert label_rows is not None
+            for i, row_lbl_t in enumerate(label_rows):
+                labels[i, : int(row_lbl_t.shape[0])] = row_lbl_t
 
     return {"input_ids": input_ids, "attention_mask": attention_mask, "labels": labels}
 

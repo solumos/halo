@@ -141,6 +141,29 @@ def test_predicate_skips_opening_unmatched_shards_in_indexed_checkpoint(tmp_path
     assert [name for kind, name in events if kind == "open"] == [_SHARD_B]
 
 
+def test_predicate_advises_only_next_matched_shard(tmp_path, monkeypatch):
+    """Predicate lookahead calls advise_willneed only on subsequent matched shards, never skipped shards."""
+    root = tmp_path / "three_shards"
+    root.mkdir()
+    s1, s2, s3 = (
+        "model-00001-of-00003.safetensors",
+        "model-00002-of-00003.safetensors",
+        "model-00003-of-00003.safetensors",
+    )
+    save_file({"a.weight": torch.ones(2)}, str(root / s1))
+    save_file({"skip.weight": torch.ones(2)}, str(root / s2))
+    save_file({"b.weight": torch.ones(2)}, str(root / s3))
+    (root / "model.safetensors.index.json").write_text(
+        json.dumps({"metadata": {}, "weight_map": {"a.weight": s1, "skip.weight": s2, "b.weight": s3}})
+    )
+    advised: list[str] = []
+    monkeypatch.setattr(reading, "advise_willneed", lambda path: advised.append(Path(path).name))
+
+    got = dict(iter_checkpoint_tensors(str(root), predicate=lambda k: not k.startswith("skip.")))
+    assert sorted(got) == ["a.weight", "b.weight"]
+    assert advised == [s3]
+
+
 def test_each_shard_is_opened_only_while_the_walk_is_on_it(tmp_path, monkeypatch):
     """The tools walk checkpoints far larger than host RAM."""
     root = _sharded_checkpoint(tmp_path)

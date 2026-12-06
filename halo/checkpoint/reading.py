@@ -398,11 +398,15 @@ def iter_checkpoint_tensors(
                 bucket = keys_by_shard.get(shard_name)
                 if bucket is not None:
                     bucket.append(key)
-            for shard_name in layout.shard_files:
-                matched = [key for key in keys_by_shard[shard_name] if predicate(key)]
-                if not matched:
-                    continue
-                with safe_open(layout.path(shard_name), framework="pt") as reader:
+            matched_shards = [
+                (layout.path(shard_name), matched)
+                for shard_name in layout.shard_files
+                if (matched := [key for key in keys_by_shard[shard_name] if predicate(key)])
+            ]
+            for idx, (shard_path, matched) in enumerate(matched_shards):
+                if idx + 1 < len(matched_shards):
+                    advise_willneed(matched_shards[idx + 1][0])
+                with safe_open(shard_path, framework="pt") as reader:
                     for key in matched:
                         yield key, reader.get_tensor(key)
             return

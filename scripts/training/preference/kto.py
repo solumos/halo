@@ -12,6 +12,7 @@ from halo.config_validation import reject_unsupported_args
 from halo.configs.parallelism_arguments import ParallelismArguments
 from halo.configs.preference import KTOScriptArguments
 from halo.configs.script_arguments import ModelArguments
+from halo.data.collators.preference import DirectDataCollatorForUnpairedPreference
 from halo.data.conversation import template_column_kwargs
 from halo.data.pipeline.map_cache_key import carry_cache_key
 from halo.data.render_columns import (
@@ -128,6 +129,23 @@ def main():
 
     barrier()
 
+    pad_token_id = getattr(models.tokenizer, "pad_token_id", None)
+    data_collator = (
+        DirectDataCollatorForUnpairedPreference(
+            pad_token_id=pad_token_id,
+            max_length=kto_config.max_length,
+            pad_to_multiple_of=getattr(kto_config, "pad_to_multiple_of", None),
+        )
+        if (
+            not is_vlm_data
+            and getattr(kto_config, "pad_token", None) is None
+            and not getattr(kto_config, "padding_free", False)
+            and isinstance(pad_token_id, int)
+            and not isinstance(pad_token_id, bool)
+        )
+        else None
+    )
+
     trainer = DistributedKTOTrainer(
         model=models.model,
         args=kto_config,
@@ -135,6 +153,7 @@ def main():
         train_dataset=train_dataset,
         eval_dataset=eval_dataset,
         processing_class=models.processing_class,
+        data_collator=data_collator,
         peft_config=models.peft_config,
         callbacks=callbacks,
         resume_checkpoint=context.resume_checkpoint,

@@ -1,4 +1,4 @@
-"""Direct single-pass preallocated preference collators subclassing TRL's DPO and reward preference collators."""
+"""Direct single-pass preallocated preference collators subclassing TRL's DPO, KTO, and reward preference collators."""
 
 from __future__ import annotations
 
@@ -8,22 +8,10 @@ from typing import Any
 
 import torch
 from trl.trainer.dpo_trainer import DataCollatorForPreference as TRLDPODataCollatorForPreference
+from trl.trainer.kto_trainer import DataCollatorForUnpairedPreference as TRLDataCollatorForUnpairedPreference
 from trl.trainer.reward_trainer import DataCollatorForPreference as TRLRewardDataCollatorForPreference
 
-
-def _is_plain_int_seq(value: Any) -> bool:
-    if isinstance(value, (list, tuple)):
-        return not value or type(value[0]) is int
-    return False
-
-
-def _is_cpu_long_1d(value: Any) -> bool:
-    return (
-        isinstance(value, torch.Tensor)
-        and value.ndim == 1
-        and value.device.type == "cpu"
-        and value.dtype == torch.long
-    )
+from halo.data.collators.tensor_padding import is_cpu_long_1d, is_plain_int_seq
 
 
 def _is_valid_pad_multiple(pad_to_multiple_of: int | None) -> bool:
@@ -112,9 +100,9 @@ class DirectDataCollatorForDPOPreference(TRLDPODataCollatorForPreference):
                     return None
                 p_seq = ex["prompt_ids"]
                 c_seq = ex[side_key]
-                p_plain = _is_plain_int_seq(p_seq)
-                c_plain = _is_plain_int_seq(c_seq)
-                if not (p_plain or _is_cpu_long_1d(p_seq)) or not (c_plain or _is_cpu_long_1d(c_seq)):
+                p_plain = is_plain_int_seq(p_seq)
+                c_plain = is_plain_int_seq(c_seq)
+                if not (p_plain or is_cpu_long_1d(p_seq)) or not (c_plain or is_cpu_long_1d(c_seq)):
                     return None
                 if not (p_plain and c_plain):
                     all_plain_lists = False
@@ -229,8 +217,8 @@ class DirectDataCollatorForRewardPreference(TRLRewardDataCollatorForPreference):
                 if not isinstance(ex, Mapping) or side_key not in ex:
                     return None
                 seq = ex[side_key]
-                plain = _is_plain_int_seq(seq)
-                if not (plain or _is_cpu_long_1d(seq)):
+                plain = is_plain_int_seq(seq)
+                if not (plain or is_cpu_long_1d(seq)):
                     return None
                 if not plain:
                     all_plain_lists = False
@@ -284,4 +272,135 @@ class DirectDataCollatorForRewardPreference(TRLRewardDataCollatorForPreference):
         }
         if "margin" in examples[0]:
             output["margin"] = torch.tensor([ex["margin"] for ex in examples], dtype=torch.float)
+        return output
+
+
+@dataclass
+class DirectDataCollatorForUnpairedPreference(TRLDataCollatorForUnpairedPreference):
+    """Single-pass preallocated drop-in replacement for TRL's ``kto_trainer.DataCollatorForUnpairedPreference``.
+
+    Avoids per-row list concatenations, Python mask list allocations, per-row ``torch.tensor`` / ``torch.ones``
+    allocations, and up to six ``trl.trainer.utils.pad`` passes when ``KL_completion_ids`` is present. Falls back
+    to ``super().torch_call`` on non-standard inputs or edge configs.
+    """
+
+    def torch_call(self, examples: list[dict[str, Any]]) -> dict[str, Any]:
+        batch = self._try_collate_direct(examples)
+        if batch is not None:
+            return batch
+        return super().torch_call(examples)
+
+    def _try_collate_direct(self, examples: list[dict[str, Any]]) -> dict[str, Any] | None:
+        if (
+            self.return_tensors != "pt"
+            or not examples
+            or not isinstance(self.pad_token_id, int)
+            or isinstance(self.pad_token_id, bool)
+            or not _is_valid_pad_multiple(self.pad_to_multiple_of)
+        ):
+            return None
+        max_length = self.max_length
+        if max_length is not None and (
+            not isinstance(max_length, int) or isinstance(max_length, bool) or max_length <= 0
+        ):
+            return None
+        first = examples[0]
+        if not isinstance(first, Mapping):
+            return None
+
+        has_ref = "ref_logps" in first
+        has_ref_kl = "ref_KL_logps" in first
+        for ex in examples:
+            if not isinstance(ex, Mapping) or "label" not in ex:
+                return None
+            if (has_ref and "ref_logps" not in ex) or (has_ref_kl and "ref_KL_logps" not in ex):
+                return None
+
+        n_examples = len(examples)
+        output: dict[str, Any] = {}
+        for prefix, ids_key in (("", "completion_ids"), ("KL_", "KL_completion_ids")):
+            if ids_key not in first:
+                continue
+            all_plain_lists = True
+            rows_meta: list[tuple[Any, Any, int, int]] = []
+            max_len = 0
+            for ex in examples:
+                if "prompt_ids" not in ex or ids_key not in ex:
+                    return None
+                p_seq = ex["prompt_ids"]
+                c_seq = ex[ids_key]
+                p_plain = is_plain_int_seq(p_seq)
+                c_plain = is_plain_int_seq(c_seq)
+                if not (p_plain or is_cpu_long_1d(p_seq)) or not (c_plain or is_cpu_long_1d(c_seq)):
+                    return None
+                if not (p_plain and c_plain):
+                    all_plain_lists = False
+                p_len = len(p_seq)
+                c_len = len(c_seq)
+                if max_length is None:
+                    p_kept, c_kept = p_len, c_len
+                else:
+                    p_kept = min(p_len, max_length)
+                    c_kept = min(c_len, max_length - p_kept)
+                row_len = p_kept + c_kept
+                if row_len > max_len:
+                    max_len = row_len
+                rows_meta.append((p_seq, c_seq, p_kept, c_kept))
+
+            if max_len == 0:
+                return None
+
+            width = _round_width(max_len, self.pad_to_multiple_of)
+            input_ids = torch.full((n_examples, width), self.pad_token_id, dtype=torch.long)
+            attention_mask = torch.zeros((n_examples, width), dtype=torch.long)
+            completion_mask = torch.zeros((n_examples, width), dtype=torch.long)
+
+            if all_plain_lists:
+                flat_ids: list[int] = []
+                for p_seq, c_seq, p_kept, c_kept in rows_meta:
+                    if p_kept > 0:
+                        flat_ids.extend(p_seq[:p_kept])
+                    if c_kept > 0:
+                        flat_ids.extend(c_seq[:c_kept])
+                try:
+                    flat_t = torch.tensor(flat_ids)
+                except (TypeError, ValueError, RuntimeError):
+                    return None
+                if flat_t.ndim != 1 or flat_t.dtype != torch.long or flat_t.shape[0] != len(flat_ids):
+                    return None
+                offset = 0
+                for row_idx, (_p_seq, _c_seq, p_kept, c_kept) in enumerate(rows_meta):
+                    row_len = p_kept + c_kept
+                    if row_len > 0:
+                        input_ids[row_idx, :row_len] = flat_t[offset : offset + row_len]
+                        attention_mask[row_idx, :row_len] = 1
+                        if c_kept > 0:
+                            completion_mask[row_idx, p_kept:row_len] = 1
+                        offset += row_len
+            else:
+                for row_idx, (p_seq, c_seq, p_kept, c_kept) in enumerate(rows_meta):
+                    row_len = p_kept + c_kept
+                    if p_kept > 0:
+                        p_t = _coerce_strict_1d_long(p_seq[:p_kept], p_kept)
+                        if p_t is None:
+                            return None
+                        input_ids[row_idx, :p_kept] = p_t
+                    if c_kept > 0:
+                        c_t = _coerce_strict_1d_long(c_seq[:c_kept], c_kept)
+                        if c_t is None:
+                            return None
+                        input_ids[row_idx, p_kept:row_len] = c_t
+                        completion_mask[row_idx, p_kept:row_len] = 1
+                    if row_len > 0:
+                        attention_mask[row_idx, :row_len] = 1
+
+            output[f"{prefix}input_ids"] = input_ids
+            output[f"{prefix}attention_mask"] = attention_mask
+            output[f"{prefix}completion_mask"] = completion_mask
+
+        if has_ref:
+            output["ref_logps"] = torch.tensor([ex["ref_logps"] for ex in examples])
+        if has_ref_kl:
+            output["ref_KL_logps"] = torch.tensor([ex["ref_KL_logps"] for ex in examples])
+        output["label"] = torch.tensor([ex["label"] for ex in examples])
         return output

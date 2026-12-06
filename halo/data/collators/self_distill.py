@@ -15,6 +15,7 @@ from halo.data.chat_render import (
     tokenize_rendered_batch,
     tokenize_training_conversation,
 )
+from halo.data.collators.tensor_padding import copy_flat_into_2d, try_flatten_int_sequences
 from halo.data.collators.vlm import VLMDataCollator
 from halo.data.completion_spans import (
     SELF_DISTILL_SPAN_POLICY,
@@ -263,24 +264,33 @@ class SelfDistillTextCollator(SelfDistillBranchMixin):
         id_key = f"{prefix}input_ids"
         label_key = f"{prefix}labels"
         batch_size = len(rows)
-        max_len = max((len(row[id_key]) for row in rows), default=0)
-        max_label_len = max((len(row[label_key]) for row in rows), default=0)
+        id_seqs = [row[id_key] for row in rows]
+        label_seqs = [row[label_key] for row in rows]
+        max_len = max((len(seq) for seq in id_seqs), default=0)
+        max_label_len = max((len(seq) for seq in label_seqs), default=0)
 
         input_ids = torch.full((batch_size, max_len), self.tokenizer.pad_token_id, dtype=torch.long)
         attention_mask = torch.zeros((batch_size, max_len), dtype=torch.long)
         labels = torch.full((batch_size, max_label_len), LABEL_IGNORE_INDEX, dtype=torch.long)
-        for i, row in enumerate(rows):
-            ids = row[id_key]
-            length = len(ids)
-            if length:
-                start = max_len - length if left else 0
-                input_ids[i, start : start + length] = torch.as_tensor(ids, dtype=torch.long)
-                attention_mask[i, start : start + length] = 1
-            lbl = row[label_key]
-            lbl_len = len(lbl)
-            if lbl_len:
-                lbl_start = max_label_len - lbl_len if left else 0
-                labels[i, lbl_start : lbl_start + lbl_len] = torch.as_tensor(lbl, dtype=torch.long)
+        flat_ids = try_flatten_int_sequences(id_seqs) if max_len > 0 else None
+        if flat_ids is not None:
+            copy_flat_into_2d(flat_ids, id_seqs, input_ids, attention_mask, left=left)
+        else:
+            for i, ids in enumerate(id_seqs):
+                length = len(ids)
+                if length:
+                    start = max_len - length if left else 0
+                    input_ids[i, start : start + length] = torch.as_tensor(ids, dtype=torch.long)
+                    attention_mask[i, start : start + length] = 1
+        flat_labels = try_flatten_int_sequences(label_seqs) if max_label_len > 0 else None
+        if flat_labels is not None:
+            copy_flat_into_2d(flat_labels, label_seqs, labels, left=left)
+        else:
+            for i, lbl in enumerate(label_seqs):
+                lbl_len = len(lbl)
+                if lbl_len:
+                    lbl_start = max_label_len - lbl_len if left else 0
+                    labels[i, lbl_start : lbl_start + lbl_len] = torch.as_tensor(lbl, dtype=torch.long)
         return {
             id_key: input_ids,
             f"{prefix}attention_mask": attention_mask,

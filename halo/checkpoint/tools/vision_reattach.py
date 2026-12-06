@@ -8,12 +8,15 @@ import json
 import logging
 import os
 import shutil
+from collections.abc import Iterable
+from concurrent.futures import ThreadPoolExecutor
 
+from safetensors import safe_open
 from transformers import AutoConfig
 
 from halo.checkpoint.config_export import finalize_exported_config
 from halo.checkpoint.format import DEFAULT_MAX_SHARD_SIZE, PROCESSOR_FILES
-from halo.checkpoint.reading import checkpoint_shard_files, iter_checkpoint_shard_entries, iter_checkpoint_tensors
+from halo.checkpoint.reading import checkpoint_shard_files, iter_checkpoint_tensors
 from halo.checkpoint.tools.offline_export import (
     copy_checkpoint_aux_files,
     preflight_resource_warning,
@@ -21,11 +24,35 @@ from halo.checkpoint.tools.offline_export import (
     resolve_checkpoint_source,
 )
 from halo.checkpoint.writing import StreamingShardWriter
+from halo.hardware import available_cpu_count
 from halo.model_loading.model_preparation import declared_load_ignores
 from halo.models.moe.family_specs import CompositeTextLayout, composite_text_layout, find_moe_family_spec
 from halo.models.mtp.spec import find_mtp_head_spec, stored_tail_keys
 
 logger = logging.getLogger(__name__)
+
+_PARALLEL_HEADER_MIN_SHARDS = 4
+_MAX_HEADER_WORKERS = 8
+
+
+def _read_shard_shapes(shard_path: str) -> dict[str, list[int]]:
+    with safe_open(shard_path, framework="pt") as reader:
+        return {key: reader.get_slice(key).get_shape() for key in reader.keys()}  # noqa: SIM118
+
+
+def _read_checkpoint_shapes(shards: list[str]) -> dict[str, list[int]]:
+    """Read every tensor's shape across ``shards`` in one header-only pass, preserving shard order."""
+    workers = min(len(shards), _MAX_HEADER_WORKERS, available_cpu_count())
+    if len(shards) < _PARALLEL_HEADER_MIN_SHARDS or workers <= 1:
+        shapes: dict[str, list[int]] = {}
+        for shard_path in shards:
+            shapes.update(_read_shard_shapes(shard_path))
+        return shapes
+    shapes = {}
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        for shard_shapes in pool.map(_read_shard_shapes, shards):
+            shapes.update(shard_shapes)
+    return shapes
 
 
 def _require_text_only_export(input_dir: str, trust_remote_code: bool) -> AutoConfig:
@@ -43,13 +70,18 @@ def _require_text_only_export(input_dir: str, trust_remote_code: bool) -> AutoCo
 
 
 def _require_text_tower_keys(
-    input_dir: str, model_type: str, base_text_children: set[str], layout: CompositeTextLayout, trained_tail: set[str]
+    input_dir: str,
+    input_keys: Iterable[str],
+    model_type: str,
+    base_text_children: set[str],
+    layout: CompositeTextLayout,
+    trained_tail: set[str],
 ) -> None:
     """Refuse an export whose keys are not the text-only layout its config declares; a key naming no module of the
     base's text tower lands on no wrapper slot and reloads random-initialized. Header-only."""
     misplaced = [
         key
-        for _shard, _reader, key in iter_checkpoint_shard_entries(input_dir)
+        for key in input_keys
         if key not in trained_tail
         and not key.startswith(layout.head)
         and not (key.startswith(layout.tower) and key[len(layout.tower) :].split(".", 1)[0] in base_text_children)
@@ -72,13 +104,18 @@ def _require_text_tower_keys(
 
 
 def _require_the_bases_tower_shape(
-    input_dir: str, base_dir: str, base_shapes: dict[str, list[int]], vocab_size: int, layout: CompositeTextLayout
+    input_dir: str,
+    input_shapes: dict[str, list[int]],
+    base_dir: str,
+    base_shapes: dict[str, list[int]],
+    vocab_size: int,
+    layout: CompositeTextLayout,
 ) -> None:
     """Refuse a base of another size in the same family: what streams back from it was built against its own tower, so
     its vision projector or MTP tail would land beside a text tower of another width. A grown vocabulary moves only the
     rows of its embedding and head. Header-only."""
-    for _shard, reader, key in iter_checkpoint_shard_entries(input_dir):
-        shape, base_shape = reader.get_slice(key).get_shape(), base_shapes.get(layout.to_composite_key(key))
+    for key, shape in input_shapes.items():
+        base_shape = base_shapes.get(layout.to_composite_key(key))
         grown = base_shape is not None and shape[1:] == base_shape[1:] and shape[0] == vocab_size
         if base_shape is not None and shape != base_shape and not grown:
             raise ValueError(
@@ -133,14 +170,11 @@ def reattach_vision_tower(
     # Header-only, ahead of the output directory. The export supersedes the base's text tower only under the wrapper
     # prefix; a base keeping a vendor namespace would be carried whole beside the trained tower, two towers colliding
     # on load.
-    base_shapes = {
-        key: reader.get_slice(key).get_shape() for _shard, reader, key in iter_checkpoint_shard_entries(base_dir)
-    }
+    base_shapes = _read_checkpoint_shapes(base_shards)
+    input_shapes = _read_checkpoint_shapes(input_shards)
     # Both classes: Nemotron-H's composite names no tail where its text class does.
     load_ignores = (*declared_load_ignores(composite), *declared_load_ignores(text_config))
-    trained_tail = set(
-        stored_tail_keys((key for _shard, _reader, key in iter_checkpoint_shard_entries(input_dir)), load_ignores)
-    )
+    trained_tail = set(stored_tail_keys(input_shapes, load_ignores))
     base_tail = stored_tail_keys(base_shapes, load_ignores)
     superseded = {key for key in base_shapes if key.startswith((layout.composite_tower, layout.composite_head))}
     if trained_tail:
@@ -161,8 +195,8 @@ def reattach_vision_tower(
             f"the base checkpoint ({base_dir}) contributes no non-text tensors — nothing to "
             f"re-attach. Its weight layout does not match the expected multimodal wrapper."
         )
-    _require_text_tower_keys(input_dir, text_config.model_type, base_text_children, layout, trained_tail)
-    _require_the_bases_tower_shape(input_dir, base_dir, base_shapes, text_config.vocab_size, layout)
+    _require_text_tower_keys(input_dir, input_shapes, text_config.model_type, base_text_children, layout, trained_tail)
+    _require_the_bases_tower_shape(input_dir, input_shapes, base_dir, base_shapes, text_config.vocab_size, layout)
 
     with StreamingShardWriter(output_dir, max_shard_size, enabled=True) as writer:
         preflight_resource_warning(

@@ -1,4 +1,4 @@
-"""CPU parity tests for direct preallocated tensor collation across SMPO, DPO, Reward, Offline GRPO, and Self-Distill."""
+"""CPU parity tests for direct preallocated tensor collation across SMPO, DPO, KTO, Reward, Offline GRPO, and Self-Distill."""
 
 from __future__ import annotations
 
@@ -13,20 +13,28 @@ from tokenizers.models import WordLevel
 from tokenizers.pre_tokenizers import Whitespace
 from transformers import PreTrainedTokenizerFast
 from trl.trainer.dpo_trainer import DataCollatorForPreference as TRLDPODataCollatorForPreference
+from trl.trainer.kto_trainer import DataCollatorForUnpairedPreference as TRLDataCollatorForUnpairedPreference
 from trl.trainer.reward_trainer import DataCollatorForPreference as TRLRewardDataCollatorForPreference
 from trl.trainer.sft_trainer import DataCollatorForLanguageModeling as TRLDataCollatorForLanguageModeling
 from trl.trainer.utils import pad
 
+from halo.data.collators.classification import ClassificationDataCollatorWithPadding
 from halo.data.collators.offline_grpo import (
     REF_PER_TOKEN_LOGPS_COLUMN,
     OfflineGRPOCPDataCollatorWithPadding,
     OfflineGRPODataCollatorWithPadding,
 )
 from halo.data.collators.packing import DataCollatorForCompletionOnlyLMWithPacking, DataCollatorWithPacking
-from halo.data.collators.padded import DataCollatorForLanguageModelingWithVarlen, _try_collate_trl_lm_direct
+from halo.data.collators.padded import (
+    DataCollatorForCausalLMWithPadding,
+    DataCollatorForLanguageModelingWithVarlen,
+    _try_collate_padded_direct,
+    _try_collate_trl_lm_direct,
+)
 from halo.data.collators.preference import (
     DirectDataCollatorForDPOPreference,
     DirectDataCollatorForRewardPreference,
+    DirectDataCollatorForUnpairedPreference,
 )
 from halo.data.collators.self_distill import SelfDistillTextCollator
 from halo.data.collators.smpo import DataCollatorForSMPO
@@ -518,6 +526,160 @@ def test_direct_reward_preference_collator_matches_trl_parent_bit_for_bit(pad_to
     for key in expected:
         assert got[key].dtype == expected[key].dtype, f"dtype mismatch on {key}"
         assert torch.equal(got[key], expected[key]), f"value mismatch on {key}"
+
+
+@pytest.mark.parametrize("with_kl", [False, True])
+@pytest.mark.parametrize("max_length", [None, 3, 6])
+@pytest.mark.parametrize("pad_to_multiple_of", [None, 4])
+@pytest.mark.parametrize("with_ref", [False, True])
+@pytest.mark.parametrize("as_tensors", [False, True])
+def test_direct_unpaired_kto_collator_matches_trl_parent_bit_for_bit(
+    with_kl, max_length, pad_to_multiple_of, with_ref, as_tensors
+):
+    raw = [
+        {"prompt_ids": [], "completion_ids": [], "label": True},
+        {"prompt_ids": [1, 2, 3], "completion_ids": [4, 5], "label": False},
+        {"prompt_ids": [6, 7], "completion_ids": [8, 9, 10, 11], "label": True},
+    ]
+    if with_kl:
+        kl_comps = [[12, 13, 14], [15], []]
+        for ex, kl in zip(raw, kl_comps, strict=True):
+            ex["KL_completion_ids"] = kl
+    if with_ref:
+        for idx, ex in enumerate(raw):
+            ex["ref_logps"] = -0.5 * (idx + 1)
+            if with_kl:
+                ex["ref_KL_logps"] = -0.25 * (idx + 1)
+    examples = (
+        [
+            {
+                **ex,
+                "prompt_ids": torch.tensor(ex["prompt_ids"], dtype=torch.long),
+                "completion_ids": torch.tensor(ex["completion_ids"], dtype=torch.long),
+                **({"KL_completion_ids": torch.tensor(ex["KL_completion_ids"], dtype=torch.long)} if with_kl else {}),
+            }
+            for ex in raw
+        ]
+        if as_tensors
+        else raw
+    )
+    direct = DirectDataCollatorForUnpairedPreference(
+        pad_token_id=99, max_length=max_length, pad_to_multiple_of=pad_to_multiple_of
+    )
+    ref = TRLDataCollatorForUnpairedPreference(
+        pad_token_id=99, max_length=max_length, pad_to_multiple_of=pad_to_multiple_of
+    )
+
+    assert direct._try_collate_direct(examples) is not None
+    got = direct(examples)
+    expected = ref(raw)
+    assert set(got) == set(expected)
+    for key in expected:
+        assert got[key].dtype == expected[key].dtype, f"dtype mismatch on {key}"
+        assert torch.equal(got[key], expected[key]), f"value mismatch on {key}"
+
+    # Float-in-list and all-empty (max_len == 0) rows fall back cleanly to TRL parent.
+    kto_float = [{"prompt_ids": [1, 2.5], "completion_ids": [3], "label": True}]
+    assert direct._try_collate_direct(kto_float) is None
+    assert torch.equal(direct(kto_float)["input_ids"], ref(kto_float)["input_ids"])
+
+    kto_empty = [{"prompt_ids": [], "completion_ids": [], "label": False}]
+    assert direct._try_collate_direct(kto_empty) is None
+    got_empty, exp_empty = direct(kto_empty), ref(kto_empty)
+    for key in exp_empty:
+        assert got_empty[key].dtype == exp_empty[key].dtype and torch.equal(got_empty[key], exp_empty[key])
+
+    # Mixed tensor + list row takes the per-row tensor path and matches TRL parent bit-for-bit.
+    kto_mixed = [
+        {"prompt_ids": torch.tensor([1, 2], dtype=torch.long), "completion_ids": [3, 4], "label": True},
+        {"prompt_ids": [5], "completion_ids": torch.tensor([6, 7, 8], dtype=torch.long), "label": False},
+    ]
+    kto_mixed_lists = [
+        {"prompt_ids": [1, 2], "completion_ids": [3, 4], "label": True},
+        {"prompt_ids": [5], "completion_ids": [6, 7, 8], "label": False},
+    ]
+    assert direct._try_collate_direct(kto_mixed) is not None
+    got_mixed, exp_mixed = direct(kto_mixed), ref(kto_mixed_lists)
+    for key in exp_mixed:
+        assert got_mixed[key].dtype == exp_mixed[key].dtype and torch.equal(got_mixed[key], exp_mixed[key])
+
+
+def test_flat_buffer_padding_parity_and_non_int_fallback():
+    """Flat-buffer fast paths match per-row tensor collation and fall back cleanly on float lists."""
+    # 1. SMPO all-plain-lists vs tensor inputs
+    smpo = DataCollatorForSMPO(pad_token_id=0)
+    smpo_plain = [
+        {"prompt_input_ids": [1, 2], "chosen_input_ids": [10, 11, 12], "rejected_input_ids": []},
+        {"prompt_input_ids": [3, 4, 5], "chosen_input_ids": [13], "rejected_input_ids": [20, 21]},
+    ]
+    smpo_tensors = [{k: torch.tensor(v, dtype=torch.long) for k, v in ex.items()} for ex in smpo_plain]
+    got_plain = smpo(smpo_plain)
+    got_tensors = smpo(smpo_tensors)
+    for k in got_plain:
+        assert got_plain[k].dtype == got_tensors[k].dtype and torch.equal(got_plain[k], got_tensors[k])
+
+    # 2. Classification & Padded LM float-in-list fallback (must not silently truncate floats to int64)
+    vocab = {"<pad>": 0, "<eos>": 1, "a": 2, "b": 3, "c": 4}
+    tok = PreTrainedTokenizerFast(
+        tokenizer_object=RustTokenizer(WordLevel(vocab=vocab, unk_token="<eos>")),
+        pad_token="<pad>",
+        eos_token="<eos>",
+    )
+    cls_col = ClassificationDataCollatorWithPadding(tokenizer=tok, pad_to_multiple_of=4)
+    cls_plain = [{"input_ids": [2, 3], "label": 1}, {"input_ids": [2, 3, 4], "label": 0}]
+    cls_tens = [{"input_ids": torch.tensor([2, 3]), "label": 1}, {"input_ids": torch.tensor([2, 3, 4]), "label": 0}]
+    assert cls_col._try_collate_direct(cls_plain) is not None
+    got_c1, got_c2 = cls_col(cls_plain), cls_col(cls_tens)
+    for k in got_c1:
+        assert torch.equal(got_c1[k], got_c2[k])
+    assert cls_col._try_collate_direct([{"input_ids": [2, 3.5], "label": 1}]) is None
+
+    for pside in ("right", "left"):
+        tok.padding_side = pside
+        padded_col = DataCollatorForCausalLMWithPadding(tokenizer=tok, mlm=False, pad_to_multiple_of=4)
+        p_plain = [{"input_ids": [2, 3], "labels": [-100, 3]}, {"input_ids": [2, 3, 4], "labels": [-100, -100, 4]}]
+        p_tens = [{k: torch.tensor(v) for k, v in ex.items()} for ex in p_plain]
+        assert (
+            _try_collate_padded_direct(
+                p_plain,
+                tok,
+                mlm=False,
+                return_tensors="pt",
+                pad_to_multiple_of=4,
+                preserve_precomputed_labels=True,
+                build_labels=True,
+            )
+            is not None
+        )
+        got_p1, got_p2 = padded_col(p_plain), padded_col(p_tens)
+        for k in got_p1:
+            assert torch.equal(got_p1[k], got_p2[k])
+        assert (
+            _try_collate_padded_direct(
+                [{"input_ids": [2, 3.5]}],
+                tok,
+                mlm=False,
+                return_tensors="pt",
+                pad_to_multiple_of=None,
+                preserve_precomputed_labels=True,
+                build_labels=True,
+            )
+            is None
+        )
+    tok.padding_side = "right"
+
+    # 3. TRL varlen collator with non-1 attention_mask falls back cleanly to super()
+    assert (
+        _try_collate_trl_lm_direct(
+            [{"input_ids": [2, 3], "attention_mask": [1, 0]}],
+            pad_token_id=0,
+            pad_to_multiple_of=None,
+            padding_free=False,
+            return_tensors="pt",
+            return_position_ids=False,
+        )
+        is None
+    )
 
 
 if __name__ == "__main__":
