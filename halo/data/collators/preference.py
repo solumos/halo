@@ -11,7 +11,35 @@ from trl.trainer.dpo_trainer import DataCollatorForPreference as TRLDPODataColla
 from trl.trainer.kto_trainer import DataCollatorForUnpairedPreference as TRLDataCollatorForUnpairedPreference
 from trl.trainer.reward_trainer import DataCollatorForPreference as TRLRewardDataCollatorForPreference
 
-from halo.data.collators.tensor_padding import is_cpu_long_1d, is_plain_int_seq
+
+def _is_plain_int_seq(value: Any) -> bool:
+    if isinstance(value, (list, tuple)):
+        return not value or type(value[0]) is int
+    return False
+
+
+def _is_cpu_long_1d(value: Any) -> bool:
+    return (
+        isinstance(value, torch.Tensor)
+        and value.ndim == 1
+        and value.device.type == "cpu"
+        and value.dtype == torch.long
+    )
+
+
+def _coerce_1d_int64(seq: Any, expected_len: int) -> torch.Tensor | None:
+    """Convert ``seq`` with explicit ``dtype=torch.long`` (matching TRL's ``dtype=torch.int64`` without type scan)."""
+    if isinstance(seq, torch.Tensor):
+        if seq.ndim == 1 and seq.device.type == "cpu" and seq.dtype == torch.long and seq.shape[0] == expected_len:
+            return seq
+        return None
+    try:
+        tensor = torch.as_tensor(seq, dtype=torch.long)
+    except (TypeError, ValueError, RuntimeError):
+        return None
+    if tensor.ndim != 1 or tensor.shape[0] != expected_len:
+        return None
+    return tensor
 
 
 def _is_valid_pad_multiple(pad_to_multiple_of: int | None) -> bool:
@@ -100,9 +128,9 @@ class DirectDataCollatorForDPOPreference(TRLDPODataCollatorForPreference):
                     return None
                 p_seq = ex["prompt_ids"]
                 c_seq = ex[side_key]
-                p_plain = is_plain_int_seq(p_seq)
-                c_plain = is_plain_int_seq(c_seq)
-                if not (p_plain or is_cpu_long_1d(p_seq)) or not (c_plain or is_cpu_long_1d(c_seq)):
+                p_plain = _is_plain_int_seq(p_seq)
+                c_plain = _is_plain_int_seq(c_seq)
+                if not (p_plain or _is_cpu_long_1d(p_seq)) or not (c_plain or _is_cpu_long_1d(c_seq)):
                     return None
                 if not (p_plain and c_plain):
                     all_plain_lists = False
@@ -217,8 +245,8 @@ class DirectDataCollatorForRewardPreference(TRLRewardDataCollatorForPreference):
                 if not isinstance(ex, Mapping) or side_key not in ex:
                     return None
                 seq = ex[side_key]
-                plain = is_plain_int_seq(seq)
-                if not (plain or is_cpu_long_1d(seq)):
+                plain = _is_plain_int_seq(seq)
+                if not (plain or _is_cpu_long_1d(seq)):
                     return None
                 if not plain:
                     all_plain_lists = False
@@ -321,20 +349,17 @@ class DirectDataCollatorForUnpairedPreference(TRLDataCollatorForUnpairedPreferen
         for prefix, ids_key in (("", "completion_ids"), ("KL_", "KL_completion_ids")):
             if ids_key not in first:
                 continue
-            all_plain_lists = True
-            rows_meta: list[tuple[Any, Any, int, int]] = []
+            rows_meta: list[tuple[Any, Any, int, int, int, int]] = []
             max_len = 0
             for ex in examples:
                 if "prompt_ids" not in ex or ids_key not in ex:
                     return None
                 p_seq = ex["prompt_ids"]
                 c_seq = ex[ids_key]
-                p_plain = is_plain_int_seq(p_seq)
-                c_plain = is_plain_int_seq(c_seq)
-                if not (p_plain or is_cpu_long_1d(p_seq)) or not (c_plain or is_cpu_long_1d(c_seq)):
+                p_plain = _is_plain_int_seq(p_seq)
+                c_plain = _is_plain_int_seq(c_seq)
+                if not (p_plain or _is_cpu_long_1d(p_seq)) or not (c_plain or _is_cpu_long_1d(c_seq)):
                     return None
-                if not (p_plain and c_plain):
-                    all_plain_lists = False
                 p_len = len(p_seq)
                 c_len = len(c_seq)
                 if max_length is None:
@@ -345,7 +370,7 @@ class DirectDataCollatorForUnpairedPreference(TRLDataCollatorForUnpairedPreferen
                 row_len = p_kept + c_kept
                 if row_len > max_len:
                     max_len = row_len
-                rows_meta.append((p_seq, c_seq, p_kept, c_kept))
+                rows_meta.append((p_seq, c_seq, p_len, p_kept, c_len, c_kept))
 
             if max_len == 0:
                 return None
@@ -355,44 +380,21 @@ class DirectDataCollatorForUnpairedPreference(TRLDataCollatorForUnpairedPreferen
             attention_mask = torch.zeros((n_examples, width), dtype=torch.long)
             completion_mask = torch.zeros((n_examples, width), dtype=torch.long)
 
-            if all_plain_lists:
-                flat_ids: list[int] = []
-                for p_seq, c_seq, p_kept, c_kept in rows_meta:
-                    if p_kept > 0:
-                        flat_ids.extend(p_seq[:p_kept])
-                    if c_kept > 0:
-                        flat_ids.extend(c_seq[:c_kept])
-                try:
-                    flat_t = torch.tensor(flat_ids)
-                except (TypeError, ValueError, RuntimeError):
-                    return None
-                if flat_t.ndim != 1 or flat_t.dtype != torch.long or flat_t.shape[0] != len(flat_ids):
-                    return None
-                offset = 0
-                for row_idx, (_p_seq, _c_seq, p_kept, c_kept) in enumerate(rows_meta):
-                    row_len = p_kept + c_kept
-                    if row_len > 0:
-                        input_ids[row_idx, :row_len] = flat_t[offset : offset + row_len]
-                        attention_mask[row_idx, :row_len] = 1
-                        if c_kept > 0:
-                            completion_mask[row_idx, p_kept:row_len] = 1
-                        offset += row_len
-            else:
-                for row_idx, (p_seq, c_seq, p_kept, c_kept) in enumerate(rows_meta):
-                    row_len = p_kept + c_kept
-                    if p_kept > 0:
-                        p_t = _coerce_strict_1d_long(p_seq[:p_kept], p_kept)
-                        if p_t is None:
-                            return None
-                        input_ids[row_idx, :p_kept] = p_t
-                    if c_kept > 0:
-                        c_t = _coerce_strict_1d_long(c_seq[:c_kept], c_kept)
-                        if c_t is None:
-                            return None
-                        input_ids[row_idx, p_kept:row_len] = c_t
-                        completion_mask[row_idx, p_kept:row_len] = 1
-                    if row_len > 0:
-                        attention_mask[row_idx, :row_len] = 1
+            for row_idx, (p_seq, c_seq, p_len, p_kept, c_len, c_kept) in enumerate(rows_meta):
+                row_len = p_kept + c_kept
+                if p_kept > 0:
+                    p_t = _coerce_1d_int64(p_seq if p_kept == p_len else p_seq[:p_kept], p_kept)
+                    if p_t is None:
+                        return None
+                    input_ids[row_idx, :p_kept] = p_t
+                if c_kept > 0:
+                    c_t = _coerce_1d_int64(c_seq if c_kept == c_len else c_seq[:c_kept], c_kept)
+                    if c_t is None:
+                        return None
+                    input_ids[row_idx, p_kept:row_len] = c_t
+                    completion_mask[row_idx, p_kept:row_len] = 1
+                if row_len > 0:
+                    attention_mask[row_idx, :row_len] = 1
 
             output[f"{prefix}input_ids"] = input_ids
             output[f"{prefix}attention_mask"] = attention_mask

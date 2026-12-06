@@ -9,7 +9,6 @@ from transformers import ProcessorMixin
 from transformers.data.data_collator import DataCollatorMixin
 
 from halo.data.chat_render import lacks_emitted_bos
-from halo.data.collators.tensor_padding import copy_flat_into_2d, try_flatten_int_sequences
 from halo.data.completion_spans import completion_labels
 from halo.data.pipeline.preferences import PROMPT_OVERLAP_COLUMN
 from halo.data.vlm_render import SEQUENCE_ALIGNED_VISION_KEYS, run_vlm_processor
@@ -39,13 +38,6 @@ def _pad_sequences_with_mask(seqs: list[Any], pad_value: int, *, left: bool) -> 
     dtype = first_tensor.dtype if first_tensor is not None else (torch.long if max_len > 0 else torch.float32)
     ids = torch.full((batch_size, max_len), pad_value, dtype=dtype)
     mask = torch.zeros((batch_size, max_len), dtype=dtype)
-    if max_len == 0:
-        return ids, mask
-    if first_tensor is None:
-        flat_t = try_flatten_int_sequences(seqs)
-        if flat_t is not None:
-            copy_flat_into_2d(flat_t, seqs, ids, mask, left=left)
-            return ids, mask
     for row_idx, seq in enumerate(seqs):
         length = len(seq)
         if length == 0:

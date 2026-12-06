@@ -14,7 +14,6 @@ from transformers import DataCollatorForLanguageModeling, PreTrainedTokenizerBas
 from transformers.data.data_collator import DefaultDataCollator
 
 from halo.data.collators.padded import collate_preserving_precomputed_labels
-from halo.data.collators.tensor_padding import copy_flat_into_2d, try_flatten_int_sequences
 from halo.data.completion_spans import (
     PACKED_SPAN_POLICY,
     SpanBounds,
@@ -313,25 +312,16 @@ class DataCollatorWithPacking(DataCollatorForLanguageModeling):
             return None
 
         if self.flatten_to_single_row:
-            raw_ids = [ex["input_ids"] for ex in examples]
-            flat_ids = (
-                try_flatten_int_sequences(raw_ids)
-                if all(raw_len == rlen for raw_len, rlen in zip(raw_lengths, row_lengths, strict=True))
-                else None
-            )
-            if flat_ids is not None and int(flat_ids.shape[0]) == total:
-                input_ids = flat_ids.unsqueeze(0)
-                ids_1d = flat_ids
-            else:
-                input_ids = torch.empty((1, total), dtype=torch.long)
-                ids_1d = input_ids[0]
-                cursor = 0
-                for seq, rlen in zip(raw_ids, row_lengths, strict=True):
-                    row_t = torch.as_tensor(seq, dtype=torch.long)
-                    ids_1d[cursor : cursor + rlen] = row_t[:rlen]
-                    cursor += rlen
+            input_ids = torch.empty((1, total), dtype=torch.long)
             position_ids = torch.empty((1, total), dtype=torch.long)
+            ids_1d = input_ids[0]
             pos_1d = position_ids[0]
+
+            cursor = 0
+            for ex, rlen in zip(examples, row_lengths, strict=True):
+                row_t = torch.as_tensor(ex["input_ids"], dtype=torch.long)
+                ids_1d[cursor : cursor + rlen] = row_t[:rlen]
+                cursor += rlen
 
             doc_offs = np.empty(len(all_doc_lens) + 1, dtype=np.int32)
             doc_offs[0] = 0
@@ -357,27 +347,15 @@ class DataCollatorWithPacking(DataCollatorForLanguageModeling):
                     return None
                 labels = masked_1d.unsqueeze(0)
             else:
+                labels = torch.empty((1, total), dtype=torch.long)
+                lbl_1d = labels[0]
                 if has_precomputed:
-                    raw_labels = [ex["labels"] for ex in examples]
-                    flat_lbl = (
-                        try_flatten_int_sequences(raw_labels)
-                        if all(len(lbl) == rlen for lbl, rlen in zip(raw_labels, row_lengths, strict=True))
-                        else None
-                    )
-                    if flat_lbl is not None and int(flat_lbl.shape[0]) == total:
-                        labels = flat_lbl.unsqueeze(0)
-                        lbl_1d = flat_lbl
-                    else:
-                        labels = torch.empty((1, total), dtype=torch.long)
-                        lbl_1d = labels[0]
-                        cursor = 0
-                        for lbl, rlen in zip(raw_labels, row_lengths, strict=True):
-                            lbl_t = torch.as_tensor(lbl, dtype=torch.long)
-                            lbl_1d[cursor : cursor + rlen] = lbl_t[:rlen]
-                            cursor += rlen
+                    cursor = 0
+                    for ex, rlen in zip(examples, row_lengths, strict=True):
+                        lbl_t = torch.as_tensor(ex["labels"], dtype=torch.long)
+                        lbl_1d[cursor : cursor + rlen] = lbl_t[:rlen]
+                        cursor += rlen
                 else:
-                    labels = torch.empty((1, total), dtype=torch.long)
-                    lbl_1d = labels[0]
                     lbl_1d.copy_(ids_1d)
                     if pad_id is not None and pad_id != self.tokenizer.eos_token_id:
                         lbl_1d[lbl_1d == pad_id] = LABEL_IGNORE_INDEX
@@ -396,14 +374,8 @@ class DataCollatorWithPacking(DataCollatorForLanguageModeling):
         n_rows = len(examples)
         input_ids = torch.full((n_rows, width), pad_id, dtype=torch.long)
         position_ids = torch.empty((n_rows, width), dtype=torch.long)
-        raw_ids = [ex["input_ids"] for ex in examples]
-        flat_ids = try_flatten_int_sequences(raw_ids)
-        if flat_ids is not None:
-            copy_flat_into_2d(flat_ids, raw_ids, input_ids, left=False)
-        else:
-            for i, (seq, raw_len) in enumerate(zip(raw_ids, raw_lengths, strict=True)):
-                input_ids[i, :raw_len] = torch.as_tensor(seq, dtype=torch.long)
-        for i, ex in enumerate(examples):
+        for i, (ex, raw_len) in enumerate(zip(examples, raw_lengths, strict=True)):
+            input_ids[i, :raw_len] = torch.as_tensor(ex["input_ids"], dtype=torch.long)
             offset = 0
             for doc_len in ex["seq_lengths"]:
                 position_ids[i, offset : offset + doc_len] = _get_shared_arange(doc_len)
@@ -442,13 +414,8 @@ class DataCollatorWithPacking(DataCollatorForLanguageModeling):
                 labels[i, :rlen] = masked_1d[cursor : cursor + rlen]
                 cursor += rlen
         elif has_precomputed:
-            raw_labels = [ex["labels"] for ex in examples]
-            flat_lbl = try_flatten_int_sequences(raw_labels)
-            if flat_lbl is not None:
-                copy_flat_into_2d(flat_lbl, raw_labels, labels, left=False)
-            else:
-                for i, (lbl, raw_len) in enumerate(zip(raw_labels, raw_lengths, strict=True)):
-                    labels[i, :raw_len] = torch.as_tensor(lbl, dtype=torch.long)
+            for i, (ex, raw_len) in enumerate(zip(examples, raw_lengths, strict=True)):
+                labels[i, :raw_len] = torch.as_tensor(ex["labels"], dtype=torch.long)
             labels[position_ids == 0] = LABEL_IGNORE_INDEX
         else:
             for i, raw_len in enumerate(raw_lengths):
@@ -588,24 +555,15 @@ class DataCollatorWithFlattening(DefaultDataCollator):
                     or (is_completion and not is_labels_provided and bool(self.response_token_ids))
                 )
             ):
-                raw_ids = [sample["input_ids"] for sample in features]
-                flat_ids = try_flatten_int_sequences(raw_ids)
-                if flat_ids is not None and int(flat_ids.shape[0]) == total:
-                    input_ids = flat_ids.unsqueeze(0)
-                    ids_1d = flat_ids
-                else:
-                    input_ids = torch.empty((1, total), dtype=torch.long)
-                    ids_1d = input_ids[0]
-                    cursor = 0
-                    for seq, doc_len in zip(raw_ids, lens, strict=True):
-                        ids_1d[cursor : cursor + doc_len] = torch.as_tensor(seq, dtype=torch.long)
-                        cursor += doc_len
+                input_ids = torch.empty((1, total), dtype=torch.long)
                 position_ids = torch.empty((1, total), dtype=torch.long)
+                ids_1d = input_ids[0]
                 pos_1d = position_ids[0]
                 doc_offs = np.empty(len(lens) + 1, dtype=np.int32)
                 doc_offs[0] = 0
                 cursor = 0
-                for idx, doc_len in enumerate(lens):
+                for idx, (sample, doc_len) in enumerate(zip(features, lens, strict=True)):
+                    ids_1d[cursor : cursor + doc_len] = torch.as_tensor(sample["input_ids"], dtype=torch.long)
                     pos_1d[cursor : cursor + doc_len] = _get_shared_arange(doc_len)
                     cursor += doc_len
                     doc_offs[idx + 1] = cursor
@@ -625,22 +583,14 @@ class DataCollatorWithFlattening(DefaultDataCollator):
                     )
                     labels_t = masked_1d.unsqueeze(0) if masked_1d is not None else None
                 else:
+                    labels_t = torch.empty((1, total), dtype=torch.long)
+                    lbl_1d = labels_t[0]
                     if is_labels_provided:
-                        raw_labels = [sample["labels"] for sample in features]
-                        flat_lbl = try_flatten_int_sequences(raw_labels)
-                        if flat_lbl is not None and int(flat_lbl.shape[0]) == total:
-                            labels_t = flat_lbl.unsqueeze(0)
-                            lbl_1d = flat_lbl
-                        else:
-                            labels_t = torch.empty((1, total), dtype=torch.long)
-                            lbl_1d = labels_t[0]
-                            cursor = 0
-                            for lbl, doc_len in zip(raw_labels, lens, strict=True):
-                                lbl_1d[cursor : cursor + doc_len] = torch.as_tensor(lbl, dtype=torch.long)
-                                cursor += doc_len
+                        cursor = 0
+                        for sample, doc_len in zip(features, lens, strict=True):
+                            lbl_1d[cursor : cursor + doc_len] = torch.as_tensor(sample["labels"], dtype=torch.long)
+                            cursor += doc_len
                     else:
-                        labels_t = torch.empty((1, total), dtype=torch.long)
-                        lbl_1d = labels_t[0]
                         lbl_1d.copy_(ids_1d)
                     lbl_1d[torch.from_numpy(doc_offs[:-1].astype(np.int64))] = LABEL_IGNORE_INDEX
 

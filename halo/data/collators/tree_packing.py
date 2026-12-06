@@ -7,7 +7,6 @@ import torch
 from transformers import PreTrainedTokenizerBase
 
 from halo.data.collators.packing import DataCollatorWithPacking
-from halo.data.collators.tensor_padding import try_flatten_int_sequences
 from halo.data.tree_layout import DEPTH_COLUMN, POSITION_COLUMN, TRAINED_COLUMN
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.models.attention.tree_plan import (
@@ -59,29 +58,8 @@ class DataCollatorWithTreePacking(DataCollatorWithPacking):
             if len(examples) == 1:
                 tensor = _to_1d_tensor(examples[0][name], dtype)
                 return tensor.clone() if isinstance(examples[0][name], torch.Tensor) else tensor
-            if not examples:
-                return torch.empty(0, dtype=dtype)
-            raw = [example[name] for example in examples]
-            if dtype == torch.long:
-                flat = try_flatten_int_sequences(raw)
-                if flat is not None:
-                    return flat
-            elif dtype == torch.bool and all(
-                isinstance(seq, (list, tuple)) and (not seq or type(seq[0]) is bool) for seq in raw
-            ):
-                flat_b: list[bool] = []
-                for seq in raw:
-                    if seq:
-                        flat_b.extend(seq)
-                if flat_b:
-                    try:
-                        tensor = torch.tensor(flat_b, dtype=torch.bool)
-                        if tensor.ndim == 1 and tensor.shape[0] == len(flat_b):
-                            return tensor
-                    except (TypeError, ValueError, RuntimeError):
-                        pass
-            parts = [_to_1d_tensor(value, dtype) for value in raw]
-            return torch.cat(parts, dim=0)
+            parts = [_to_1d_tensor(example[name], dtype) for example in examples]
+            return torch.cat(parts, dim=0) if parts else torch.empty(0, dtype=dtype)
 
         input_ids, position_ids = column("input_ids", torch.long), column(POSITION_COLUMN, torch.long)
         trained = column(TRAINED_COLUMN, torch.bool)

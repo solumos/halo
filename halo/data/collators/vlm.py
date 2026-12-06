@@ -8,7 +8,6 @@ from typing import Any
 import numpy as np
 import torch
 
-from halo.data.collators.tensor_padding import copy_flat_into_2d, try_flatten_int_sequences
 from halo.data.completion_spans import (
     PADDED_SPAN_POLICY,
     build_training_labels,
@@ -231,29 +230,20 @@ class PreprocessedVLMDataCollator:
                 f"with a smaller max_length to reduce it.",
             )
         n_rows = len(examples)
-        id_seqs = [ex["input_ids"] for ex in examples]
-        attn_seqs = [ex["attention_mask"] for ex in examples]
-        label_seqs = [ex["labels"] for ex in examples]
-        for idx in range(n_rows):
-            row_len = len(id_seqs[idx])
-            if len(attn_seqs[idx]) != row_len or len(label_seqs[idx]) != row_len:
-                raise ValueError(
-                    f"PreprocessedVLMDataCollator: row {idx} has mismatched lengths "
-                    f"(input_ids={row_len}, attention_mask={len(attn_seqs[idx])}, labels={len(label_seqs[idx])})."
-                )
         input_ids = torch.full((n_rows, max_len), self.pad_token_id, dtype=torch.long)
         attention_mask = torch.zeros((n_rows, max_len), dtype=torch.long)
         labels = torch.full((n_rows, max_len), LABEL_IGNORE_INDEX, dtype=torch.long)
-        if max_len > 0:
-            for seqs, dst in ((id_seqs, input_ids), (attn_seqs, attention_mask), (label_seqs, labels)):
-                flat_t = try_flatten_int_sequences(seqs)
-                if flat_t is not None:
-                    copy_flat_into_2d(flat_t, seqs, dst, left=False)
-                else:
-                    for idx, seq in enumerate(seqs):
-                        row_len = len(seq)
-                        if row_len > 0:
-                            dst[idx, :row_len] = torch.as_tensor(seq, dtype=torch.long)
+        for idx, ex in enumerate(examples):
+            row_len = len(ex["input_ids"])
+            if len(ex["attention_mask"]) != row_len or len(ex["labels"]) != row_len:
+                raise ValueError(
+                    f"PreprocessedVLMDataCollator: row {idx} has mismatched lengths "
+                    f"(input_ids={row_len}, attention_mask={len(ex['attention_mask'])}, labels={len(ex['labels'])})."
+                )
+            if row_len > 0:
+                input_ids[idx, :row_len] = torch.as_tensor(ex["input_ids"], dtype=torch.long)
+                attention_mask[idx, :row_len] = torch.as_tensor(ex["attention_mask"], dtype=torch.long)
+                labels[idx, :row_len] = torch.as_tensor(ex["labels"], dtype=torch.long)
         batch: dict[str, torch.Tensor] = {
             "input_ids": input_ids,
             "attention_mask": attention_mask,
