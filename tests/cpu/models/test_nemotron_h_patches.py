@@ -1027,7 +1027,9 @@ def test_block_chaining_pair_roundtrip_matches_unfused_under_reentrant_gc(patche
         if prev is not None:
             res = blk(h, None, None, pos, False, prev, _return_residual_pair=ret_pair)
         else:
-            res = blk(h, attention_mask=None, position_ids=pos, cache=None, use_cache=False, _return_residual_pair=True)
+            res = blk(
+                h, attention_mask=None, position_ids=pos, cache=None, use_cache=False, _return_residual_pair=True
+            )
         if ret_pair:
             h, prev = res
         else:
