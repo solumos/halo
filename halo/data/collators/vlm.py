@@ -156,7 +156,6 @@ class VLMDataCollator:
             eos_token_ids=self.eos_token_ids,
             span_policy=self._COMPLETION_SPAN_POLICY,
             span_bounds=self.span_bounds,
-            response_token_ids=self.response_token_ids,
         )
 
 
