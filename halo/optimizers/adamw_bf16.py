@@ -888,7 +888,13 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
     def zero_grad(self, set_to_none: bool = True) -> None:
         # A scale deferred for gradients that are being discarded must not reach the next step's.
         self._grad_scale = None
-        super().zero_grad(set_to_none=set_to_none)
+        if not set_to_none:
+            super().zero_grad(set_to_none=False)
+            return
+        for group in self.param_groups:
+            for p in group["params"]:
+                if p.grad is not None:
+                    p.grad = None
 
     @torch.no_grad()
     def step(self, closure=None):
@@ -1098,15 +1104,6 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                 all_states=tuple(all_states),
             )
         return loss
-
-    def zero_grad(self, set_to_none: bool = True) -> None:
-        if not set_to_none:
-            super().zero_grad(set_to_none=False)
-            return
-        for group in self.param_groups:
-            for p in group["params"]:
-                if p.grad is not None:
-                    p.grad = None
 
     def settle_step(self, skipped: bool) -> None:
         super().settle_step(skipped)

@@ -6,6 +6,7 @@ is encountered."""
 
 from __future__ import annotations
 
+import weakref
 from collections.abc import Callable
 from typing import Any, NamedTuple
 
@@ -30,6 +31,7 @@ _TENSOR_TYPE = torch.Tensor
 
 
 class _KernelMeta(NamedTuple):
+    kernel_ref: weakref.ReferenceType[Any]
     pos_names: tuple[str, ...]
     skip_val_spec: tuple[bool, ...]
     skip_align_spec: tuple[bool, ...]
@@ -60,22 +62,33 @@ def get_direct_launch_stats() -> dict[str, int]:
     return dict(_direct_launch_stats)
 
 
+def _evict_kernel(kid: int) -> None:
+    _kernel_meta_cache.pop(kid, None)
+    stale = [k for k in _direct_cache if k[0] == kid]
+    for k in stale:
+        _direct_cache.pop(k, None)
+
+
 def _get_kernel_meta(kernel: JITFunction, n_pos: int) -> _KernelMeta:
     kid = id(kernel)
     meta = _kernel_meta_cache.get(kid)
-    if meta is not None and len(meta.pos_names) == n_pos:
+    if meta is not None and meta.kernel_ref() is kernel and len(meta.pos_names) == n_pos:
         return meta
     arg_names = tuple(kernel.arg_names[:n_pos])
     raw_dns = getattr(kernel, "do_not_specialize", ()) or ()
     dns_names = {arg_names[x] if isinstance(x, int) and x < n_pos else x for x in raw_dns}
     raw_dns_align = getattr(kernel, "do_not_specialize_on_alignment", ()) or ()
     dns_align_names = {arg_names[x] if isinstance(x, int) and x < n_pos else x for x in raw_dns_align}
+    need_finalize = meta is None or meta.kernel_ref() is not kernel
     meta = _KernelMeta(
+        kernel_ref=weakref.ref(kernel),
         pos_names=arg_names,
         skip_val_spec=tuple(name in dns_names for name in arg_names),
         skip_align_spec=tuple(name in dns_align_names for name in arg_names),
     )
     _kernel_meta_cache[kid] = meta
+    if need_finalize:
+        weakref.finalize(kernel, _evict_kernel, kid)
     return meta
 
 
@@ -203,9 +216,11 @@ def launch_triton_kernel(
     num_ctas: int | None = None,
 ):
     """Launch ``kernel`` with ``grid`` and positional ``args``, hitting a cached ``CompiledKernel.run`` when safe."""
+    cached_meta = _kernel_meta_cache.get(id(kernel))
+    is_known_jit = cached_meta is not None and cached_meta.kernel_ref() is kernel
     if (
         _get_current_raw_stream is None
-        or (id(kernel) not in _kernel_meta_cache and not isinstance(kernel, JITFunction))
+        or (not is_known_jit and not isinstance(kernel, JITFunction))
         or not uses_triton_direct_launch()
         or _hooks_or_debug_active(kernel)
     ):

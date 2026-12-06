@@ -892,7 +892,8 @@ def uses_bshd_sliding_flash(
     dropout: float,
     kwargs: dict,
 ) -> bool:
-    """Whether ``flex_sliding_attention`` will dispatch to BSHD-native Hopper FA3 or Blackwell FA4."""
+    """Whether ``flex_sliding_attention`` will dispatch to BSHD-native FlashAttention (Hopper FA3, Blackwell FA4, or
+    short-sequence PyTorch ``SDPBackend.FLASH_ATTENTION``)."""
     is_causal_kw = kwargs.get("is_causal")
     causal = getattr(module, "is_causal", False) if is_causal_kw is None else is_causal_kw
     if (

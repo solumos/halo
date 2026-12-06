@@ -34,6 +34,14 @@ _GELU_TANH_COEFF = tl.constexpr(0.044715)
 _SUPPORTED_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 
 
+def supports_triple_rmsnorm_input(x: torch.Tensor) -> bool:
+    """Fast shape/device/dtype gate for ``triple_rmsnorm`` before inspecting module attributes or weights."""
+    if not x.is_cuda or x.ndim < 1 or x.dtype not in _SUPPORTED_DTYPES:
+        return False
+    hidden = x.shape[-1]
+    return 0 < hidden <= _MAX_NORM_BLOCK_H and x.numel() // hidden >= _TRIPLE_NORM_MIN_ROWS
+
+
 def supports_triple_rmsnorm(
     x: torch.Tensor,
     w1: torch.Tensor | None,
@@ -42,14 +50,12 @@ def supports_triple_rmsnorm(
     router_root_size: torch.Tensor | None = None,
 ) -> bool:
     """Whether ``(x, w1, w2)`` qualifies for hybrid 0-ULP triple-RMSNorm on CUDA."""
-    if not x.is_cuda or x.ndim < 1:
+    if not supports_triple_rmsnorm_input(x):
         return False
     hidden = x.shape[-1]
-    if not (0 < hidden <= _MAX_NORM_BLOCK_H and x.numel() // hidden >= _TRIPLE_NORM_MIN_ROWS):
-        return False
     if w1 is None or w2 is None or not (w1.is_cuda and w2.is_cuda) or not uses_gemma4_fused_layer():
         return False
-    if x.dtype not in _SUPPORTED_DTYPES or w1.dtype != x.dtype or w2.dtype != x.dtype:
+    if w1.dtype != x.dtype or w2.dtype != x.dtype:
         return False
     if not (w1.shape == (hidden,) and w2.shape == (hidden,)):
         return False

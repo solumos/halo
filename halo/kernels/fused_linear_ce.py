@@ -24,6 +24,7 @@ from halo.kernels.triton_launch import launch_triton_kernel
 # (5.0 GiB), keeping 2048x5 completion batches in one chunk without the 2.95 GiB fp32 d_weight accumulator.
 DEFAULT_FLCE_CHUNK_ROWS = 3072
 _LARGE_VRAM_FLCE_CHUNK_ROWS = 10240
+_LARGE_VRAM_LOGITS_BUDGET_BYTES = 5 * 2**30
 _LARGE_VRAM_MIN_BYTES = 120 * 2**30
 # Up to 5,632 rows (2.8 GiB in bf16 at 262k vocab) avoids allocating the 2.95 GB fp32 grad_weight accumulator when a
 # default-chunk call fits in one chunk (lower peak memory than 2 chunks + fp32 accum and cuts 16 GB of HBM traffic).
@@ -32,7 +33,8 @@ _SINGLE_CHUNK_LOGITS_BUDGET_BYTES = int(2.8 * 2**30)
 # Below this row count on CUDA (when not pre-compacted asynchronously before backbone forward), projecting all rows and
 # masking ignored targets inside the CE kernel avoids a full-stream torch.nonzero GPU->CPU synchronization.
 _NO_COMPACT_MAX_ROWS = 2048
-# Async side-stream compaction before backbone forward pays off from 2048x1 (+1.8 ms on H200); 1024x1 stays uncompacted.
+# Async side-stream compaction before backbone forward pays off from 2048x1 (+1.8 ms on H200); 1024x1 stays
+# uncompacted.
 _PRECOMPACT_MIN_ROWS = 1025
 _CHUNK_ALIGN = 128
 _BLOCK_V = 8192
@@ -140,7 +142,20 @@ def build_label_compaction(
     )
 
 
-def _plan_chunk_rows(n_valid: int, max_chunk_rows: int, vocab_size: int, elem_bytes: int, allow_single: bool) -> int:
+def _plan_chunk_rows(
+    n_valid: int,
+    max_chunk_rows: int,
+    vocab_size: int,
+    elem_bytes: int,
+    allow_single: bool,
+    *,
+    cap_large_vram_budget: bool = False,
+) -> int:
+    if cap_large_vram_budget and vocab_size > 0 and elem_bytes > 0:
+        budget_rows = _LARGE_VRAM_LOGITS_BUDGET_BYTES // (vocab_size * elem_bytes)
+        if budget_rows >= _CHUNK_ALIGN:
+            budget_rows = (budget_rows // _CHUNK_ALIGN) * _CHUNK_ALIGN
+        max_chunk_rows = min(max_chunk_rows, max(budget_rows, _CHUNK_ALIGN))
     if (
         allow_single
         and n_valid <= _SINGLE_CHUNK_MAX_ROWS
@@ -567,6 +582,7 @@ class _CoarseChunkFusedLinearCE(torch.autograd.Function):
             weight_c.shape[0],
             hidden.element_size(),
             allow_single=chunk_rows == DEFAULT_FLCE_CHUNK_ROWS and weight.dtype != torch.float16,
+            cap_large_vram_budget=chunk_rows == _LARGE_VRAM_FLCE_CHUNK_ROWS,
         )
         num_chunks = (n_active + effective_chunk - 1) // effective_chunk
         use_fp32_wgrad = needs_weight and (num_chunks > 1 or weight.dtype == torch.float16)

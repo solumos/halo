@@ -26,6 +26,7 @@ from halo.kernels.gemma4_norms import (
     fused_residual_add_scale,
     fused_router_renorm_scale,
     supports_triple_rmsnorm,
+    supports_triple_rmsnorm_input,
     triple_rmsnorm,
     warm_gemma4_norm_kernels,
 )
@@ -257,11 +258,9 @@ def _router_project_and_select(
 
 
 def _can_fuse_triple_rmsnorm(layer, residual: torch.Tensor, *, fused_layer: bool) -> bool:
-    if not fused_layer or not layer.enable_moe_block:
+    if not fused_layer or not layer.enable_moe_block or not supports_triple_rmsnorm_input(residual):
         return False
     ln1, router, ln2 = layer.pre_feedforward_layernorm, layer.router, layer.pre_feedforward_layernorm_2
-    if not supports_triple_rmsnorm(residual, ln1.weight, ln2.weight, router.scale, router.scalar_root_size):
-        return False
     if (
         _has_module_hooks(ln1)
         or _has_module_hooks(router)
@@ -276,7 +275,15 @@ def _can_fuse_triple_rmsnorm(layer, residual: torch.Tensor, *, fused_layer: bool
         return False
     eps1 = getattr(ln1, "eps", getattr(ln1, "variance_epsilon", None))
     eps2 = getattr(ln2, "eps", getattr(ln2, "variance_epsilon", None))
-    return eps1 is not None and eps1 == router.eps and eps1 == eps2
+    if eps1 is None or eps1 != router.eps or eps1 != eps2:
+        return False
+    return supports_triple_rmsnorm(
+        residual,
+        getattr(ln1, "weight", None),
+        getattr(ln2, "weight", None),
+        getattr(router, "scale", None),
+        getattr(router, "scalar_root_size", None),
+    )
 
 
 @takes_legacy_cache_names
