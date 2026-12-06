@@ -827,10 +827,9 @@ def _blackwell_fa4_func():
 @functools.cache
 def _supports_wide_flash_sdpa() -> bool:
     """Whether PyTorch's flash SDPA supports ``head_dim > 192`` backward (>99 KiB shared memory per block)."""
-    return (
-        torch.cuda.is_available()
-        and torch.cuda.get_device_properties().shared_memory_per_block_optin > _COMPACT_SHARED_MEMORY_BYTES
-    )
+    if not torch.cuda.is_available():
+        return True
+    return torch.cuda.get_device_properties().shared_memory_per_block_optin > _COMPACT_SHARED_MEMORY_BYTES
 
 
 def _flash_sliding_attention(
