@@ -963,7 +963,9 @@ def _launch_prefetch_banks(
         with torch.cuda.stream(stream):
             for (_, bank), raw, done_event in zip(banks, raws, done_events, strict=True):
                 launched = True
-                dequantize_bank_triton(bank.data, bank.scales, bank.global_scale, bank.quant_format, out=raw)
+                dequantize_bank_triton(
+                    bank.data, bank.scales, bank.global_scale, bank.quant_format, out=raw, evict_out=True
+                )
                 done_event.record(stream)
         with _persistent_cache_lock:
             for key, bank in banks:
@@ -1204,6 +1206,93 @@ def clear_prefetched_frozen_bank(device: torch.device | None = None) -> None:
             entry[6].wait_event(entry[5])
 
 
+_CHUNKED_RESCUE_MIN_EXPERTS = 8
+_CHUNKED_RESCUE_DEFAULT_CHUNKS = 4
+_CHUNKED_RESCUE_ULTRA_CHUNKS = 8
+_CHUNKED_RESCUE_HEADROOM_FLOOR_BYTES = 512 * 1024 * 1024
+_CHUNKED_RESCUE_CHUNK_FLOOR_BYTES = 256 * 1024 * 1024
+
+
+def _can_chunk_frozen_bank_mm(mat_a: torch.Tensor, offs: torch.Tensor | None, bank: FrozenExpertBank) -> bool:
+    return (
+        offs is not None
+        and mat_a.ndim == 2
+        and bank.num_experts >= _CHUNKED_RESCUE_MIN_EXPERTS
+        and bank.data.is_cuda
+        and not torch.cuda.is_current_stream_capturing()
+        and not torch.compiler.is_compiling()
+        and torch.cuda.get_sync_debug_mode() == 0
+    )
+
+
+def _release_caches_for_oom(device: torch.device) -> None:
+    clear_prefetched_frozen_bank(device)
+    with _recompute_cache_lock:
+        _recompute_cache.clear()
+    evict_persistent_for_headroom(device, 1 << 60)
+    torch.cuda.empty_cache()
+
+
+def _chunked_frozen_bank_grouped_mm(
+    mat_a: torch.Tensor,
+    offs: torch.Tensor,
+    bank: FrozenExpertBank,
+    *,
+    transpose_weight: bool,
+    num_chunks: int = _CHUNKED_RESCUE_DEFAULT_CHUNKS,
+) -> torch.Tensor:
+    """Tight-VRAM OOM-rescue grouped matmul: dequantizes ``bank`` in ``num_chunks`` expert slices into one reusable
+    buffer (cutting transient bank VRAM by 4x-8x) with a single small D2H boundary sync."""
+    out_cols = bank.out_features if transpose_weight else bank.in_features
+    if mat_a.shape[0] == 0:
+        return torch.empty((0, out_cols), dtype=mat_a.dtype, device=mat_a.device)
+    mat_a_c = mat_a.contiguous() if (0 in mat_a.stride() or mat_a.stride(-1) != 1) else mat_a
+    num_experts = bank.num_experts
+    step = max(1, (num_experts + num_chunks - 1) // num_chunks)
+    ranges = [(e0, min(num_experts, e0 + step)) for e0 in range(0, num_experts, step)]
+    end_idx = torch.tensor([e1 - 1 for _, e1 in ranges], device=offs.device, dtype=torch.long)
+    bounds = offs.index_select(0, end_idx).tolist()
+    out = torch.empty((mat_a_c.shape[0], out_cols), dtype=mat_a_c.dtype, device=mat_a_c.device)
+    use_fused = supports_fused_dequant(bank.data, bank.in_features)
+    raw_buf = (
+        torch.empty((step, bank.out_features, bank.in_features), dtype=torch.bfloat16, device=bank.data.device)
+        if use_fused
+        else None
+    )
+    tok0 = 0
+    for (e0, e1), tok1 in zip(ranges, bounds, strict=True):
+        if tok1 <= tok0:
+            tok0 = tok1
+            continue
+        chunk_offs = offs[e0:e1] - tok0
+        if raw_buf is not None:
+            raw_slice = raw_buf[: e1 - e0]
+            gs_slice = None if bank.global_scale is None else bank.global_scale[e0:e1]
+            dequantize_bank_triton(
+                bank.data[e0:e1],
+                bank.scales[e0:e1],
+                gs_slice,
+                bank.quant_format,
+                offs=chunk_offs,
+                out=raw_slice,
+            )
+        else:
+            raw_slice = bank.dequantize_linear(e0, e1, offs=chunk_offs)
+        w_chunk = raw_slice.to(mat_a_c.dtype)
+        if transpose_weight:
+            w_chunk = w_chunk.transpose(1, 2)
+        out[tok0:tok1] = F.grouped_mm(mat_a_c[tok0:tok1], w_chunk, offs=chunk_offs)
+        tok0 = tok1
+    if tok0 < mat_a_c.shape[0]:
+        out[tok0:].zero_()
+    return out
+
+
+def _choose_rescue_chunks(device: torch.device, bank_bytes: int, out_bytes: int) -> int:
+    need_4 = (bank_bytes // _CHUNKED_RESCUE_DEFAULT_CHUNKS) + out_bytes + _CHUNKED_RESCUE_CHUNK_FLOOR_BYTES
+    return _CHUNKED_RESCUE_DEFAULT_CHUNKS if _has_cuda_headroom(device, need_4) else _CHUNKED_RESCUE_ULTRA_CHUNKS
+
+
 def _run_frozen_bank_grouped_mm_fwd(
     mat_a: torch.Tensor, offs: torch.Tensor | None, bank: FrozenExpertBank, *, need_input_grad: bool
 ) -> torch.Tensor:
@@ -1218,23 +1307,58 @@ def _run_frozen_bank_grouped_mm_fwd(
         weight = _pop_prefetched_weight(bank, out_dtype, key=key)
     observe_peak = False
     extra_alloc = 0
+    bank_bytes = bank.num_experts * bank.out_features * bank.in_features * mat_a.element_size()
+    out_bytes = mat_a.shape[0] * bank.out_features * mat_a.element_size()
     if bank.data.is_cuda and _persistent_cache_bytes.get(_device_key(bank.data.device), 0) == 0:
         observe_peak = _bank_completed_steps(bank, out_dtype) == _PERSISTENT_CACHE_MIN_COMPLETED_STEPS - 1
         if observe_peak and weight is None:
-            extra_alloc = bank.num_experts * bank.out_features * bank.in_features * mat_a.element_size()
+            extra_alloc = bank_bytes
     _observe_and_evict_persistent(
         bank.data.device,
         observe_peak=observe_peak,
         extra_alloc_bytes=extra_alloc,
         act_bytes=mat_a.nbytes,
-        out_bytes=mat_a.shape[0] * bank.out_features * mat_a.element_size(),
+        out_bytes=out_bytes,
     )
     dequant_offs: torch.Tensor | None = None
     if weight is None:
+        can_chunk = _can_chunk_frozen_bank_mm(mat_a, offs, bank)
+        if can_chunk:
+            need_full = bank_bytes + out_bytes + _CHUNKED_RESCUE_HEADROOM_FLOOR_BYTES
+            if not _has_cuda_headroom(bank.data.device, need_full):
+                evict_persistent_for_headroom(bank.data.device, need_full)
+                if not _has_cuda_headroom(bank.data.device, need_full):
+                    if in_backward and need_input_grad:
+                        _note_recompute_fwd_proj(bank.data.device)
+                    _pop_chained_prefetch_bank(bank, out_dtype, key=key)
+                    return _chunked_frozen_bank_grouped_mm(
+                        mat_a,
+                        offs,
+                        bank,
+                        transpose_weight=True,
+                        num_chunks=_choose_rescue_chunks(bank.data.device, bank_bytes, out_bytes),
+                    )
         can_persist = not in_backward and _may_persist_bank(bank, out_dtype, key=key)
         dequant_offs = None if (can_persist or offs is None or not bank.data.is_cuda) else offs
-        raw = bank.dequantize_linear(offs=dequant_offs) if dequant_offs is not None else bank.dequantize_linear()
-        weight = raw.to(out_dtype).transpose(1, 2)
+        raw: torch.Tensor | None = None
+        try:
+            raw = bank.dequantize_linear(offs=dequant_offs) if dequant_offs is not None else bank.dequantize_linear()
+            weight = raw.to(out_dtype).transpose(1, 2)
+        except torch.cuda.OutOfMemoryError:
+            raw = None
+            if not can_chunk:
+                raise
+            _release_caches_for_oom(bank.data.device)
+            if in_backward and need_input_grad:
+                _note_recompute_fwd_proj(bank.data.device)
+            _pop_chained_prefetch_bank(bank, out_dtype, key=key)
+            return _chunked_frozen_bank_grouped_mm(
+                mat_a,
+                offs,
+                bank,
+                transpose_weight=True,
+                num_chunks=_choose_rescue_chunks(bank.data.device, bank_bytes, out_bytes),
+            )
     if not from_persistent and not in_backward:
         _maybe_store_persistent_weight(bank, weight, out_dtype, key=key, allow_pin=dequant_offs is None)
     # During checkpoint recompute inside backward, this layer's backward runs next: hold the weight in a bounded
@@ -1303,13 +1427,46 @@ class _FrozenBankGroupedMM(Function):
         else:
             weight = _lookup_persistent_weight(ctx.bank, grad_output.dtype)
             if weight is None:
-                dequant_offs = offs if (offs is not None and ctx.bank.data.is_cuda) else None
-                raw = (
-                    ctx.bank.dequantize_linear(offs=dequant_offs)
-                    if dequant_offs is not None
-                    else ctx.bank.dequantize_linear()
+                bank_bytes = (
+                    ctx.bank.num_experts * ctx.bank.out_features * ctx.bank.in_features * grad_output.element_size()
                 )
-                weight = raw.to(grad_output.dtype).transpose(1, 2)
+                bwd_out_bytes = grad_output.shape[0] * ctx.bank.in_features * grad_output.element_size()
+                can_chunk = _can_chunk_frozen_bank_mm(grad_output, offs, ctx.bank)
+                if can_chunk:
+                    need_full = bank_bytes + bwd_out_bytes + _CHUNKED_RESCUE_HEADROOM_FLOOR_BYTES
+                    if not _has_cuda_headroom(ctx.bank.data.device, need_full):
+                        evict_persistent_for_headroom(ctx.bank.data.device, need_full)
+                        if not _has_cuda_headroom(ctx.bank.data.device, need_full):
+                            grad_a = _chunked_frozen_bank_grouped_mm(
+                                grad_output,
+                                offs,
+                                ctx.bank,
+                                transpose_weight=False,
+                                num_chunks=_choose_rescue_chunks(ctx.bank.data.device, bank_bytes, bwd_out_bytes),
+                            )
+                            return grad_a, None, None
+                dequant_offs = offs if (offs is not None and ctx.bank.data.is_cuda) else None
+                raw_bwd: torch.Tensor | None = None
+                try:
+                    raw_bwd = (
+                        ctx.bank.dequantize_linear(offs=dequant_offs)
+                        if dequant_offs is not None
+                        else ctx.bank.dequantize_linear()
+                    )
+                    weight = raw_bwd.to(grad_output.dtype).transpose(1, 2)
+                except torch.cuda.OutOfMemoryError:
+                    raw_bwd = None
+                    if not can_chunk:
+                        raise
+                    _release_caches_for_oom(ctx.bank.data.device)
+                    grad_a = _chunked_frozen_bank_grouped_mm(
+                        grad_output,
+                        offs,
+                        ctx.bank,
+                        transpose_weight=False,
+                        num_chunks=_choose_rescue_chunks(ctx.bank.data.device, bank_bytes, bwd_out_bytes),
+                    )
+                    return grad_a, None, None
         grad_a, _ = grouped_mm_grads(None, weight, grad_output, offs, needs_a=True, needs_b=False)
         return grad_a, None, None
 

@@ -1445,5 +1445,149 @@ def test_prefetch_no_raw_record_stream_and_explicit_stream_sync(monkeypatch):
         clear_persistent_bank_cache()
 
 
+def test_chunked_oom_rescue_grouped_mm_fwd_and_bwd(monkeypatch):
+    """Tight-VRAM chunked OOM-rescue matches full-bank forward and backward exactly across empty/non-empty chunks,
+    triggers proactively under low headroom or reactively on ``OutOfMemoryError``, and passes ``evict_out=True`` on
+    prefetch."""
+    torch.manual_seed(11)
+    num_experts, out_f, in_f = 12, 16, 32
+    full_w = torch.randn(num_experts, out_f, in_f, dtype=torch.bfloat16)
+    # Sparse counts including an all-empty middle chunk (experts 3..5) and a padded tail row.
+    counts = (2, 0, 3, 0, 0, 0, 1, 4, 0, 0, 2, 1)
+    offs = torch.tensor(counts, dtype=torch.int32).cumsum(0, dtype=torch.int32)
+    total_toks = int(offs[-1].item())
+    mat_a = torch.randn(total_toks + 1, in_f, dtype=torch.bfloat16)
+    grad_out = torch.randn(total_toks + 1, out_f, dtype=torch.bfloat16)
+
+    def _cpu_grouped_mm(a, w, *, offs):
+        out = torch.zeros((a.shape[0], w.shape[2]), dtype=a.dtype)
+        prev = 0
+        for e, end in enumerate(offs.tolist()):
+            if end > prev:
+                out[prev:end] = a[prev:end] @ w[e]
+            prev = end
+        return out
+
+    class _MockBank(FrozenExpertBank):
+        def dequantize_linear(self, start=0, end=None, *, offs=None):
+            stop = num_experts if end is None else end
+            return full_w[start:stop]
+
+    bank = _MockBank.__new__(_MockBank)
+    object.__setattr__(bank, "quant_format", "nvfp4")
+    object.__setattr__(bank, "data", torch.zeros(num_experts, out_f, in_f // 2, dtype=torch.uint8))
+    object.__setattr__(bank, "scales", torch.zeros(num_experts, out_f, in_f // 16, dtype=torch.uint8))
+    object.__setattr__(bank, "global_scale", torch.ones(num_experts, dtype=torch.float32))
+
+    monkeypatch.setattr(frozen_bank.F, "grouped_mm", _cpu_grouped_mm)
+    monkeypatch.setattr(frozen_bank, "supports_fused_dequant", lambda *_a, **_kw: False)
+
+    ref_fwd = _cpu_grouped_mm(mat_a, full_w.transpose(1, 2), offs=offs)
+    got_fwd = frozen_bank._chunked_frozen_bank_grouped_mm(mat_a, offs, bank, transpose_weight=True, num_chunks=4)
+    torch.testing.assert_close(got_fwd, ref_fwd, rtol=0, atol=0)
+
+    ref_bwd = _cpu_grouped_mm(grad_out, full_w, offs=offs)
+    got_bwd = frozen_bank._chunked_frozen_bank_grouped_mm(grad_out, offs, bank, transpose_weight=False, num_chunks=4)
+    torch.testing.assert_close(got_bwd, ref_bwd, rtol=0, atol=0)
+
+    # Reactive OutOfMemoryError rescue in _run_frozen_bank_grouped_mm_fwd releases caches and falls back to chunked.
+    released: list[object] = []
+    monkeypatch.setattr(frozen_bank, "_can_chunk_frozen_bank_mm", lambda *_a, **_kw: True)
+    monkeypatch.setattr(frozen_bank, "_has_cuda_headroom", lambda *_a, **_kw: True)
+    monkeypatch.setattr(frozen_bank, "_release_caches_for_oom", lambda d: released.append(d))
+    monkeypatch.setattr(frozen_bank, "_observe_and_evict_persistent", lambda *_a, **_kw: None)
+    monkeypatch.setattr(frozen_bank, "_lookup_persistent_weight", lambda *_a, **_kw: None)
+    monkeypatch.setattr(frozen_bank, "_pop_prefetched_weight", lambda *_a, **_kw: None)
+    monkeypatch.setattr(frozen_bank, "_pop_chained_prefetch_bank", lambda *_a, **_kw: None)
+
+    orig_deq = _MockBank.dequantize_linear
+
+    def _oom_on_full(self, start=0, end=None, *, offs=None):
+        if start == 0 and end is None:
+            raise torch.cuda.OutOfMemoryError("simulated OOM")
+        return orig_deq(self, start, end, offs=offs)
+
+    monkeypatch.setattr(_MockBank, "dequantize_linear", _oom_on_full)
+    rescued = frozen_bank._run_frozen_bank_grouped_mm_fwd(mat_a, offs, bank, need_input_grad=False)
+    assert len(released) == 1
+    torch.testing.assert_close(rescued, ref_fwd, rtol=0, atol=0)
+
+    # Proactive low-headroom trigger evicts persistent cache and falls back to chunked without calling full dequant.
+    evicted: list[int] = []
+    full_calls: list[int] = []
+    monkeypatch.setattr(frozen_bank, "_has_cuda_headroom", lambda *_a, **_kw: False)
+    monkeypatch.setattr(frozen_bank, "evict_persistent_for_headroom", lambda _d, req: evicted.append(req) or False)
+
+    def _track_full(self, start=0, end=None, *, offs=None):
+        if start == 0 and end is None:
+            full_calls.append(1)
+        return orig_deq(self, start, end, offs=offs)
+
+    monkeypatch.setattr(_MockBank, "dequantize_linear", _track_full)
+    proactive = frozen_bank._run_frozen_bank_grouped_mm_fwd(mat_a, offs, bank, need_input_grad=False)
+    assert len(evicted) == 1 and full_calls == []
+    torch.testing.assert_close(proactive, ref_fwd, rtol=0, atol=0)
+
+    # Verify _launch_prefetch_banks forwards evict_out=True to dequantize_bank_triton.
+    evict_flags: list[bool] = []
+    monkeypatch.setattr(
+        frozen_bank,
+        "dequantize_bank_triton",
+        lambda *_a, evict_out=False, **_kw: evict_flags.append(evict_out),
+    )
+
+    class _DummyStream:
+        def wait_event(self, _e):
+            pass
+
+        def wait_stream(self, _s):
+            pass
+
+    class _DummyEvent:
+        def record(self, _s):
+            pass
+
+    class _DummyCtx:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            return False
+
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda _d=None: _DummyStream())
+    monkeypatch.setattr(torch.cuda, "stream", lambda _s: _DummyCtx())
+    monkeypatch.setattr(frozen_bank, "ensure_dequant_dummy_offs", lambda _d: None)
+    monkeypatch.setattr(frozen_bank, "_get_prefetch_stream", lambda _d: _DummyStream())
+    monkeypatch.setattr(frozen_bank, "_get_prefetch_event", lambda _d: _DummyEvent())
+
+    class _PrefBuf:
+        def __init__(self, shape, ptr):
+            self.shape = shape
+            self._ptr = ptr
+            self._version = 0
+            self.is_cuda = True
+
+        def data_ptr(self):
+            return self._ptr
+
+        def record_stream(self, _s):
+            pass
+
+    pref_bank = FrozenExpertBank.__new__(FrozenExpertBank)
+    object.__setattr__(pref_bank, "quant_format", "nvfp4")
+    object.__setattr__(pref_bank, "data", _PrefBuf((4, 16, 16), 1001))
+    object.__setattr__(pref_bank, "scales", _PrefBuf((4, 16, 2), 1002))
+    object.__setattr__(pref_bank, "global_scale", _PrefBuf((4,), 1003))
+    orig_empty = torch.empty
+    monkeypatch.setattr(torch, "empty", lambda shape, dtype=None, device=None: orig_empty(shape, dtype=dtype))
+    try:
+        dev = torch.device("cuda:0")
+        k_p = frozen_bank._persistent_cache_key(pref_bank, torch.bfloat16)
+        frozen_bank._launch_prefetch_banks(dev, ((k_p, pref_bank),), torch.bfloat16)
+        assert evict_flags == [True]
+    finally:
+        clear_persistent_bank_cache()
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
