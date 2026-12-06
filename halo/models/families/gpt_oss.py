@@ -24,7 +24,7 @@ from halo.kernels.moe_routing import (
     supports_fused_topk_softmax,
 )
 from halo.kernels.rms_norm import residual_add_rms_norm, supports_residual_add_rms_norm
-from halo.models.attention.backend_setup import is_memoized_all_ones_mask
+from halo.models.attention.backend_setup import is_memoized_all_ones_mask, mark_unpacked_position_ids
 from halo.models.attention.gpt_oss_sinks import FLASH_SINK_ATTN_IMPLEMENTATIONS, SKIP_FLASH_SINKS_ATTR
 from halo.models.attention.selection import flash_attention_deterministic
 from halo.models.gradient_checkpointing import patch_layer_forward
@@ -499,6 +499,7 @@ def patch_gpt_oss_model() -> None:
             past_seen_tokens = cache.get_seq_length() if cache is not None else 0
             position_ids = torch.arange(inputs_embeds.shape[1], device=inputs_embeds.device) + past_seen_tokens
             position_ids = position_ids.unsqueeze(0)
+            mark_unpacked_position_ids(position_ids)
 
         if not isinstance(causal_mask_mapping := attention_mask, dict):
             attn_impl = self.config._attn_implementation

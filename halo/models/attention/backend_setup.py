@@ -93,6 +93,13 @@ def patch_transformers_flash_varlen_int_seqlen() -> None:
     flash_utils._process_flash_attention_kwargs = wrapped
 
 
+def mark_unpacked_position_ids(position_ids: torch.Tensor) -> None:
+    """Record that a freshly synthesized contiguous ``[1, S]`` ``position_ids`` tensor is not a packed sequence so
+    layer 0's ``_is_packed_sequence`` check skips its CUDA-to-host sync."""
+    if not position_ids.is_inference() and position_ids.ndim == 2 and position_ids.shape[0] == 1:
+        setattr(position_ids, _PACKED_SEQ_MEMO_ATTR, ((position_ids._version, 1), False))
+
+
 def patch_transformers_flash_posids_memo() -> None:
     """Memoize ``_is_packed_sequence`` and ``prepare_fa_kwargs_from_position_ids`` on ``position_ids`` (keyed on
     ``_version``) so every attention layer and checkpoint recompute avoid per-layer device syncs."""
