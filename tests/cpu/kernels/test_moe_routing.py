@@ -267,7 +267,7 @@ print("INTERP_MOE_ROUTING_PASS")
 import torch
 import torch.nn.functional as F
 from halo.kernels.moe_routing import fused_load_balancing_loss, fused_topk_softmax
-from halo.models.families.gpt_oss import _batched_load_balancing_loss_func
+from transformers.models.gpt_oss.modeling_gpt_oss import load_balancing_loss_func as _batched_load_balancing_loss_func
 
 torch.manual_seed(7)
 # 1. fused_topk_softmax parity across even (32) and uneven (24) experts, fp32 & bf16, plus exact ties.
