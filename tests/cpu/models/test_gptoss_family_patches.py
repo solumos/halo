@@ -366,12 +366,12 @@ def test_gpt_oss_model_inter_layer_chaining_and_guards(monkeypatch):
 
     # gradient_checkpointing=True on any layer disables inter-layer tuple handoff.
     fused_calls.clear()
-    model.model.layers[0].gradient_checkpointing = True
+    model.gradient_checkpointing_enable()
     try:
         model.model(input_ids=input_ids, attention_mask=attn_mask, use_cache=False)
         assert len(fused_calls) == 2, fused_calls
     finally:
-        model.model.layers[0].gradient_checkpointing = False
+        model.gradient_checkpointing_disable()
 
     # User forward hook on a decoder layer disables inter-layer tuple handoff.
     fused_calls.clear()
