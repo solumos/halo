@@ -12,7 +12,9 @@ from halo.config_validation import reject_unsupported_args
 from halo.configs.parallelism_arguments import ParallelismArguments
 from halo.configs.preference import DPOScriptArguments
 from halo.configs.script_arguments import ModelArguments
+from halo.data.collators.preference import DirectDataCollatorForDPOPreference
 from halo.data.conversation import template_column_kwargs
+from halo.data.pipeline.preferences import PreferencePretokenizeConfig
 from halo.data.render_columns import alias_images_column
 from halo.data.vlm_detection import reject_unsupported_media_across_ranks
 from halo.entrypoints.data_setup import (
@@ -71,6 +73,21 @@ def main():
     tokenizer = models.tokenizer
 
     apply_text_path_padding_side(tokenizer, is_vlm_data)
+    pretokenize = (
+        None
+        if is_vlm_data
+        else PreferencePretokenizeConfig(
+            mode="dpo",
+            model_config=getattr(models.model, "config", None),
+            generation_config=getattr(models.model, "generation_config", None),
+            truncation_mode=dpo_config.truncation_mode,
+            drop_full_prompt_max_length=(
+                dpo_config.max_length
+                if dpo_config.max_length is not None and dpo_config.truncation_mode == "keep_start"
+                else None
+            ),
+        )
+    )
     train_dataset, eval_dataset, generate_callback = prepare_script_preference_data(
         args,
         dpo_config,
@@ -78,6 +95,7 @@ def main():
         tokenizer,
         is_vlm_data=is_vlm_data,
         generation_max_prompt_length=args.generation_max_prompt_length,
+        pretokenize=pretokenize,
     )
 
     callbacks = configure_balancing_and_build_callbacks(
@@ -86,6 +104,24 @@ def main():
 
     barrier()
 
+    pad_token_id = getattr(tokenizer, "pad_token_id", None)
+    data_collator = (
+        DirectDataCollatorForDPOPreference(
+            pad_token_id=pad_token_id,
+            max_length=dpo_config.max_length,
+            truncation_mode=dpo_config.truncation_mode,
+            pad_to_multiple_of=dpo_config.pad_to_multiple_of,
+        )
+        if (
+            not is_vlm_data
+            and getattr(dpo_config, "pad_token", None) is None
+            and not getattr(dpo_config, "padding_free", False)
+            and isinstance(pad_token_id, int)
+            and not isinstance(pad_token_id, bool)
+        )
+        else None
+    )
+
     trainer = DistributedDPOTrainer(
         model=models.model,
         args=dpo_config,
@@ -93,6 +129,7 @@ def main():
         train_dataset=train_dataset,
         eval_dataset=eval_dataset,
         processing_class=models.processing_class,
+        data_collator=data_collator,
         peft_config=models.peft_config,
         callbacks=callbacks,
         resume_checkpoint=context.resume_checkpoint,

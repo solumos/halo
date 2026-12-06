@@ -149,6 +149,15 @@ class _ExpertLayer:
         if not self.pending:
             self.deltas = None
         # The gather's own arithmetic, so a merge-on-save and this agree bit for bit.
+        if (
+            delta.is_contiguous()
+            and delta._base is None
+            and delta.dtype == torch.float32
+            and base.dtype != torch.float64
+            and base.shape == delta.shape
+        ):
+            delta.add_(base)
+            return delta.to(base.dtype)
         return (base.float() + delta).to(base.dtype)
 
 
@@ -246,9 +255,12 @@ def _linear_folds(config: dict, module: str, adapter: _LinearAdapter) -> dict[st
 
         @torch.no_grad()
         def fold_weight(weight: torch.Tensor) -> torch.Tensor:
+            delta = torch.mm(adapter.b, adapter.a).mul_(scaling)
+            # Matches PEFT Linear.get_delta_weight + lora_folded's in-place addition without mutating caller inputs.
+            if weight.dtype == torch.float32:
+                return delta.add_(weight)
             folded = weight.detach().clone()
-            # Matches PEFT Linear.get_delta_weight + lora_folded's in-place addition without building a LoraLinear shell.
-            folded += torch.mm(adapter.b, adapter.a).mul_(scaling)
+            folded += delta
             return folded
 
     folds = {f"{module}.weight": fold_weight}
@@ -256,8 +268,11 @@ def _linear_folds(config: dict, module: str, adapter: _LinearAdapter) -> dict[st
 
         @torch.no_grad()
         def fold_bias(bias: torch.Tensor) -> torch.Tensor:
+            delta = adapter.b_bias * scaling
+            if bias.dtype == torch.float32:
+                return delta.add_(bias)
             folded = bias.detach().clone()
-            folded += adapter.b_bias * scaling
+            folded += delta
             return folded
 
         folds[f"{module}.bias"] = fold_bias

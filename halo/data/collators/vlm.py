@@ -14,7 +14,11 @@ from halo.data.completion_spans import (
     reject_untrainable_completions,
     resolve_span_bounds,
 )
-from halo.data.turn_markers import reject_missing_response_marker, resolve_eos_token_ids
+from halo.data.turn_markers import (
+    reject_missing_response_marker,
+    resolve_eos_token_ids,
+    tokenize_response_template,
+)
 from halo.data.vlm_render import (
     VLM_GRID_COLUMNS,
     VLM_OUTPUT_FEATURES,
@@ -72,8 +76,11 @@ class VLMDataCollator:
         self.response_prompt_template = response_prompt_template
         self.train_on_completions_only = train_on_completions_only
         self.eos_token_ids = resolve_eos_token_ids(tokenizer, model_config, generation_config)
+        self.response_token_ids = (
+            tokenize_response_template(response_prompt_template, tokenizer) if train_on_completions_only else None
+        )
         self.span_bounds = (
-            resolve_span_bounds(tokenizer, response_prompt_template, self.eos_token_ids, template_owner=processor)
+            resolve_span_bounds(tokenizer, self.response_token_ids, self.eos_token_ids, template_owner=processor)
             if train_on_completions_only
             else None
         )
@@ -149,22 +156,37 @@ class VLMDataCollator:
             eos_token_ids=self.eos_token_ids,
             span_policy=self._COMPLETION_SPAN_POLICY,
             span_bounds=self.span_bounds,
+            response_token_ids=self.response_token_ids,
         )
 
 
 def _stacked_vision_tensors(examples: list[dict[str, Any]]) -> dict[str, torch.Tensor]:
     """Concatenated over every image-carrying row, in order (a mixed batch has text-only rows)."""
     tensors = {}
-    pixel_values = [
-        torch.from_numpy(
-            np.frombuffer(ex["pixel_values"], dtype=np.float16).reshape(ex["pixel_values_shape"]).astype(np.float32)
-        )
+    pixel_views = [
+        np.frombuffer(ex["pixel_values"], dtype=np.float16).reshape(ex["pixel_values_shape"])
         for ex in examples
         if ex.get("pixel_values") is not None
     ]
-    if pixel_values:
-        # For Qwen-VL pixel_values are already flattened per image.
-        tensors["pixel_values"] = torch.cat(pixel_values, dim=0)
+    if pixel_views:
+        # For Qwen-VL pixel_values are already flattened per image: copy fp16 views directly into one fp32 buffer.
+        if any(view.ndim < 1 for view in pixel_views):
+            raise ValueError("PreprocessedVLMDataCollator: pixel_values_shape must have at least 1 dimension.")
+        tail_shape = pixel_views[0].shape[1:]
+        if any(view.shape[1:] != tail_shape for view in pixel_views[1:]):
+            raise RuntimeError(
+                f"PreprocessedVLMDataCollator: mismatched pixel_values trailing shapes "
+                f"{[tuple(view.shape) for view in pixel_views]}"
+            )
+        total_rows = sum(view.shape[0] for view in pixel_views)
+        stacked = torch.empty((total_rows, *tail_shape), dtype=torch.float32)
+        stacked_np = stacked.numpy()
+        cursor = 0
+        for view in pixel_views:
+            n_rows = view.shape[0]
+            stacked_np[cursor : cursor + n_rows] = view
+            cursor += n_rows
+        tensors["pixel_values"] = stacked
     for column in VLM_GRID_COLUMNS:
         grids = []
         for ex in examples:
@@ -206,12 +228,24 @@ class PreprocessedVLMDataCollator:
                 f"tokens from pixel_values); it is used at its preprocessed length. Re-run preparation "
                 f"with a smaller max_length to reduce it.",
             )
-        pads = [max_len - len(ex["input_ids"]) for ex in examples]
-        batch = {
-            key: torch.tensor(
-                [ex[key] + [fill] * pad for ex, pad in zip(examples, pads, strict=True)], dtype=torch.long
-            )
-            for key, fill in (("input_ids", self.pad_token_id), ("attention_mask", 0), ("labels", LABEL_IGNORE_INDEX))
+        n_rows = len(examples)
+        input_ids = torch.full((n_rows, max_len), self.pad_token_id, dtype=torch.long)
+        attention_mask = torch.zeros((n_rows, max_len), dtype=torch.long)
+        labels = torch.full((n_rows, max_len), LABEL_IGNORE_INDEX, dtype=torch.long)
+        for idx, ex in enumerate(examples):
+            row_len = len(ex["input_ids"])
+            if len(ex["attention_mask"]) != row_len or len(ex["labels"]) != row_len:
+                raise ValueError(
+                    f"PreprocessedVLMDataCollator: row {idx} has mismatched lengths "
+                    f"(input_ids={row_len}, attention_mask={len(ex['attention_mask'])}, labels={len(ex['labels'])})."
+                )
+            input_ids[idx, :row_len] = torch.as_tensor(ex["input_ids"], dtype=torch.long)
+            attention_mask[idx, :row_len] = torch.as_tensor(ex["attention_mask"], dtype=torch.long)
+            labels[idx, :row_len] = torch.as_tensor(ex["labels"], dtype=torch.long)
+        batch: dict[str, torch.Tensor] = {
+            "input_ids": input_ids,
+            "attention_mask": attention_mask,
+            "labels": labels,
         }
         batch.update(_stacked_vision_tensors(examples))
         return batch

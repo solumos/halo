@@ -171,31 +171,17 @@ class TokenShards(Dataset):
         return self.num_windows
 
     def __getitem__(self, index: int) -> dict[str, list[int]]:
-        if not 0 <= index < self.num_windows:
-            raise IndexError(f"window {index} is outside the {self.num_windows} windows of {self.folder}")
-        file_index = int(np.searchsorted(self._window_starts, index, side="right")) - 1
-        file = self.files[file_index]
-        begin = (index - int(self._window_starts[file_index])) * self.max_length
-        end = begin + self.max_length
-        handle, ends = self._open(file.name)
-        dtype = TOKEN_DTYPES[file.token_bytes]
-        # Positional reads of the window: a map would fault in the device's whole read-ahead around each cold row.
-        # A read cut short by an I/O error returns what it read, so only a read of nothing is the end of the file.
-        size, offset, data = self.max_length * dtype.itemsize, begin * dtype.itemsize, b""
-        while len(data) < size:
-            chunk = os.pread(handle.fileno(), size - len(data), offset + len(data))
-            if not chunk:
-                raise OSError(
-                    f"Token file {self.folder / file.name} ends before window {index}, which the scan found whole: "
-                    f"the folder changed while the run read it. Restore the folder as it was at startup, or start a "
-                    f"new run."
-                )
-            data += chunk
-        tokens = np.frombuffer(data, dtype=dtype)
-        inside = ends[np.searchsorted(ends, np.uint64(begin), "right") : np.searchsorted(ends, np.uint64(end), "left")]
-        cuts = np.concatenate(([begin], inside.astype(np.int64), [end]))
-        ids = tokens.astype(np.int64).tolist()
-        return {"input_ids": ids, "labels": list(ids), "seq_lengths": np.diff(cuts).tolist()}
+        tokens, inside, begin, end = self._read_window_raw(index)
+        ids = tokens.tolist()
+        if inside.size == 0:
+            seq_lengths = [self.max_length]
+        else:
+            cuts = np.empty(inside.size + 2, dtype=np.int64)
+            cuts[0] = begin
+            cuts[1:-1] = inside
+            cuts[-1] = end
+            seq_lengths = np.diff(cuts).tolist()
+        return {"input_ids": ids, "labels": ids.copy(), "seq_lengths": seq_lengths}
 
     def __getstate__(self) -> dict:
         """Pickled for a spawned loader worker without its open files, which the worker opens itself."""
@@ -216,22 +202,66 @@ class TokenShards(Dataset):
         does, while one file rewritten alone can pass."""
         hasher = hashlib.blake2b(digest_size=8)
         for index in self._sampled_windows():
-            row = self[index]
-            hasher.update(np.asarray(row["input_ids"], dtype="<u8").tobytes())
-            hasher.update(np.asarray(row["seq_lengths"], dtype="<u8").tobytes())
+            tokens, inside, begin, end = self._read_window_raw(index)
+            hasher.update(tokens.astype("<u8").tobytes())
+            if inside.size == 0:
+                hasher.update(np.array([self.max_length], dtype="<u8").tobytes())
+            else:
+                cuts = np.empty(inside.size + 2, dtype="<u8")
+                cuts[0] = begin
+                cuts[1:-1] = inside
+                cuts[-1] = end
+                hasher.update(np.diff(cuts).tobytes())
         return hasher.hexdigest()
 
     def verify_token_ids_below(self, vocab_size: int) -> None:
         """Raise on a sampled window holding an id the model's embedding has no row for, which the first step that
         draws it would index past."""
         for index in self._sampled_windows():
-            highest = max(self[index]["input_ids"])
+            tokens, _, _, _ = self._read_window_raw(index)
+            highest = int(tokens.max())
             if highest >= vocab_size:
                 raise ValueError(
                     f"Token source folder {self.folder}: window {index} holds token id {highest}, past the model's "
                     f"vocabulary of {vocab_size}, so it was tokenized for another model (its metadata names "
                     f"{self.files[0].tokenizer!r}). Re-tokenize it with the model's tokenizer."
                 )
+
+    def _read_window_raw(self, index: int) -> tuple[np.ndarray, np.ndarray, int, int]:
+        """Read window ``index`` directly into a raw token buffer and its interior document-end slice."""
+        if not 0 <= index < self.num_windows:
+            raise IndexError(f"window {index} is outside the {self.num_windows} windows of {self.folder}")
+        file_index = int(np.searchsorted(self._window_starts, index, side="right")) - 1
+        file = self.files[file_index]
+        begin = (index - int(self._window_starts[file_index])) * self.max_length
+        end = begin + self.max_length
+        handle, ends = self._open(file.name)
+        dtype = TOKEN_DTYPES[file.token_bytes]
+        # Positional reads of the window: a map would fault in the device's whole read-ahead around each cold row.
+        # A read cut short by an I/O error returns what it read, so only a read of nothing is the end of the file.
+        size, offset = self.max_length * dtype.itemsize, begin * dtype.itemsize
+        fd = handle.fileno()
+        data = os.pread(fd, size, offset)
+        if len(data) < size:
+            parts: list[bytes] = []
+            read_bytes = 0
+            chunk = data
+            while read_bytes < size:
+                if not chunk:
+                    raise OSError(
+                        f"Token file {self.folder / file.name} ends before window {index}, which the scan found whole: "
+                        f"the folder changed while the run read it. Restore the folder as it was at startup, or start "
+                        f"a new run."
+                    )
+                parts.append(chunk)
+                read_bytes += len(chunk)
+                if read_bytes < size:
+                    chunk = os.pread(fd, size - read_bytes, offset + read_bytes)
+            data = b"".join(parts)
+        tokens = np.frombuffer(data, dtype=dtype)
+        lo = int(np.searchsorted(ends, np.uint64(begin), "right"))
+        hi = int(np.searchsorted(ends, np.uint64(end), "left"))
+        return tokens, ends[lo:hi], begin, end
 
     def _sampled_windows(self) -> list[int]:
         last = self.num_windows - 1
