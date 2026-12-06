@@ -35,6 +35,7 @@ from halo.distributed.expert_parallel.deepep.settings import (
 from halo.env import env_flag
 from halo.kernels.moe_permute import unwrap_padded_wire_tensor
 from halo.log import warn_once
+from halo.runtime.collectives import collective_side_stream
 from halo.runtime.consensus import rank_consensus
 from halo.runtime.ranks import get_local_world_size, has_process_group, is_global_main_process
 
@@ -48,6 +49,9 @@ _warned_env: set = set()
 # Keys apart the private per-layer arenas built when sharing is off.
 _arena_serial = itertools.count()
 _deepep_env_configured = False
+# Per-device (pinned host, CUDA) 1-element int64 scratch pair for side-stream capacity MAX without stalling the
+# default compute stream.
+_capacity_scratch: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
 
 
 @lru_cache(maxsize=1)
@@ -350,9 +354,34 @@ class _ElasticBackend(DeepEPBackend):
                     f"HALO_EP_CAPACITY_DEDUP=0 to size every layer with its own all-reduce."
                 )
             return cached
-        cap = torch.tensor([num_tokens], device="cuda", dtype=torch.int64)
-        dist.all_reduce(cap, op=dist.ReduceOp.MAX, group=d.dispatch_group)
-        needed = ep_dispatch_capacity(int(cap.item()))
+        side = (
+            collective_side_stream()
+            if isinstance(d.dispatch_group, dist.ProcessGroup)
+            and dist.get_backend(d.dispatch_group).lower() == dist.Backend.NCCL
+            else None
+        )
+        if side is not None:
+            dev = side.device.index
+            pair = _capacity_scratch.get(dev)
+            if pair is None:
+                pair = (
+                    torch.empty(1, dtype=torch.int64, pin_memory=True),
+                    torch.empty(1, device=side.device, dtype=torch.int64),
+                )
+                _capacity_scratch[dev] = pair
+            host_buf, dev_buf = pair
+            host_buf[0] = num_tokens
+            with torch.cuda.stream(side):
+                dev_buf.copy_(host_buf, non_blocking=True)
+                dist.all_reduce(dev_buf, op=dist.ReduceOp.MAX, group=d.dispatch_group)
+                host_buf.copy_(dev_buf, non_blocking=True)
+            side.synchronize()
+            max_tokens = int(host_buf[0].item())
+        else:
+            cap = torch.tensor([num_tokens], device="cuda", dtype=torch.int64)
+            dist.all_reduce(cap, op=dist.ReduceOp.MAX, group=d.dispatch_group)
+            max_tokens = int(cap.item())
+        needed = ep_dispatch_capacity(max_tokens)
         if EP_CAPACITY_DEDUP:
             capacity_scope.store(d.dispatch_group, gid, num_topk, needed)
         return needed

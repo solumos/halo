@@ -16,6 +16,7 @@ class EPGlm5NextMoELayer(EPGroupLimitedMoELayerBase):
 
     HF_MODULE_NAMES = ("Glm5NextTextMoE",)
     FAMILY = GLM5_NEXT
+    _SUPPORTS_COMBINE_REPLAY_SKIP = True
 
     # ``SEVERS_AUX_LOSS`` stays False: ``_router_logits`` calls the real ``Glm5NextTextTopkRouter``, so
     # ``outputs.router_logits`` still populates and the aux loss keeps working under EP.

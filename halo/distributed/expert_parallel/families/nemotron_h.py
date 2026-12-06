@@ -58,7 +58,11 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
             return self.act_fn(tokens)
 
     def _glu_ffn(self, x: torch.Tensor, proj: Callable[[torch.Tensor, str], torch.Tensor]) -> torch.Tensor:
-        return proj(self._expert_activation(proj(x, "up_proj")), "down_proj")
+        up = proj(x, "up_proj")
+        del x
+        act = self._expert_activation(up)
+        del up
+        return proj(act, "down_proj")
 
     def _glu_combine_name(self) -> str:
         return "none (gateless)"
