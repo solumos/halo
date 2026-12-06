@@ -28,7 +28,10 @@ _dummy_offs_by_device: dict[int, torch.Tensor] = {}
 
 def ensure_dequant_dummy_offs(device: torch.device) -> torch.Tensor:
     """Return (allocating once on the caller's stream) the 1-element dummy ``offs`` tensor for ``device``."""
-    dev = device.index if device.index is not None else torch.cuda.current_device()
+    if device.type != "cuda":
+        dev = -1
+    else:
+        dev = device.index if device.index is not None else torch.cuda.current_device()
     buf = _dummy_offs_by_device.get(dev)
     if buf is None:
         buf = torch.empty((1,), dtype=torch.int32, device=device)

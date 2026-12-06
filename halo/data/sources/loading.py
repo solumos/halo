@@ -125,6 +125,26 @@ def _has_temporal_type(dt: pa.DataType) -> bool:
     return False
 
 
+def _has_nullable_struct_child(array: pa.Array | pa.ChunkedArray) -> bool:
+    """Whether any nested Arrow struct holds a null child value (absent JSON keys across rows, which HF's JSON
+    builder types as ``Json()`` to preserve per-row keys rather than padding absent keys with ``None``)."""
+    chunks = array.chunks if isinstance(array, pa.ChunkedArray) else (array,)
+    for chunk in chunks:
+        if pa.types.is_struct(chunk.type):
+            for idx in range(chunk.type.num_fields):
+                child = chunk.field(idx)
+                if child.null_count > 0 or _has_nullable_struct_child(child):
+                    return True
+        elif (
+            pa.types.is_list(chunk.type)
+            or pa.types.is_large_list(chunk.type)
+            or pa.types.is_fixed_size_list(chunk.type)
+        ):
+            if _has_nullable_struct_child(chunk.values):
+                return True
+    return False
+
+
 def _load_local_jsonl(key: str, *, columns: list[str] | None = None) -> DatasetDict | None:
     """Read a local ``.jsonl`` file directly via multi-threaded PyArrow when it fits in RAM, skipping HF cache copy."""
     if not key.lower().endswith(".jsonl") or not os.path.isfile(key):
@@ -141,6 +161,8 @@ def _load_local_jsonl(key: str, *, columns: list[str] | None = None) -> DatasetD
         read_opts = pa_json.ReadOptions(use_threads=True, block_size=block_size)
         table = pa_json.read_json(key, read_options=read_opts)
         if table.num_rows == 0 or any(_has_temporal_type(field.type) for field in table.schema):
+            return None
+        if any(_has_nullable_struct_child(table.column(i)) for i in range(table.num_columns)):
             return None
         projected = columns if (columns and all(col in table.column_names for col in columns)) else None
         if projected is not None:
