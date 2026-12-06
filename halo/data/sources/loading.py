@@ -134,7 +134,7 @@ def _has_nullable_struct_child(array: pa.Array | pa.ChunkedArray) -> bool:
         if pa.types.is_struct(chunk.type):
             for idx in range(chunk.type.num_fields):
                 child = chunk.field(idx)
-                if child.null_count > 0 or _has_nullable_struct_child(child):
+                if pa.types.is_null(child.type) or child.null_count > 0 or _has_nullable_struct_child(child):
                     return True
         elif (
             pa.types.is_list(chunk.type)

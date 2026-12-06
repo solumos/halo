@@ -294,7 +294,7 @@ The filter covers DPO, SMPO and reward modeling, text and image rows alike. A re
 
 On `allenai/llama-3.1-tulu-3-8b-preference-mixture` the filter drops 940 of 272,898 pairs (25 chosen, 915 rejected). A checkpoint trained on a dataset with such pairs resumes on fewer rows and skips batches by index, so it continues on other rows than its run would have. How a `precompute_ref_log_probs` resume treats a changed row count: [DPO → Resuming a precompute run](../training-methods/preference/dpo.md#resuming-a-precompute-run).
 
-Completions are rendered as `template(prompt + completion)` minus the rendered-prompt prefix, so strict chat templates (Qwen3.5) work and `prompt + chosen` always reconstructs the full conversation exactly. Text DPO and SMPO tokenize those strings themselves, each completion closed by the model's own turn terminator ([DPO → Text rows](../training-methods/preference/dpo.md#text-rows)).
+Completions are rendered as `template(prompt + completion)` minus the rendered-prompt prefix, so strict chat templates (Qwen3.5) work and `prompt + chosen` always reconstructs the full conversation exactly. Text DPO and SMPO pre-tokenize those pairs during dataset preparation (`PreferencePretokenizeConfig` in `halo/data/pipeline/preferences.py`), each completion closed by the model's own turn terminator ([DPO → Text rows](../training-methods/preference/dpo.md#text-rows)).
 
 - DPO requires a reference model ([DPO → Reference model](../training-methods/preference/dpo.md#reference-model)).
 - SMPO is reference-model-free. Its VLM mode (any multimodal model; the trainer normalizes rows itself, so hub-shape

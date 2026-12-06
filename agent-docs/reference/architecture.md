@@ -71,6 +71,8 @@ Leaf modules keep those imports one-way, each holding a contract several layers 
 | `halo/checkpoint/parallel/disk_budget.py` | the training save's disk bill (the rotation peak of checkpoints, estimated from the config) against the free space of the output volume, refused on every rank at trainer construction |
 | `halo/checkpoint/parallel/resume_source.py` | which checkpoint a run resumes from (the newest complete on every rank, incomplete ones moved out of rotation's sight) and which weights its policy is built from |
 | `halo/data/preprocessed/shard_index.py` | the torch-free `shard_index.json` contract and the stamped-sidecar writer both halves of a preprocessed artifact use |
+| `halo/data/arrow_ipc.py` | parallel Arrow IPC stream writer for primitive, binary, and nested-list columns shared by preprocessed writes, `coordinated_dataset_transform`, and code-pool publishing |
+| `halo/data/jinja_render_worker.py` | zero-torch standalone Jinja2 subprocess renderer shared by `chat_tokenization.py` and `preferences.py` when COW fork is unsafe |
 | `halo/data/conversation.py` | conversation shaping the text and VLM renders share: JSON columns, the image-part spelling, system-prompt folding and the template kwargs |
 | `halo/data/chat_render.py` | the text chat render and the tokenization of rendered text, with probe-based special-token ownership; the text twin of `vlm_render.py` |
 | `halo/data/vlm_render.py` | the VLM chat render, the processor call, the over-length refusal, image decoding and the placeholder token ids; one render for the batch and the offline bake, so both tokenize a row identically |

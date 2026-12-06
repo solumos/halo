@@ -10,8 +10,8 @@ from halo.configs.script_arguments import ModelArguments
 from halo.data.chat_render import render_chat_template
 from halo.data.conversation import chat_template_kwargs, reject_image_content, template_column_kwargs
 from halo.data.pipeline.coordinated_map import coordinated_map, resolve_map_num_proc
-from halo.data.pipeline.prompt_completion import render_prompt_completions
-from halo.data.pipeline.text_rows import prepare_generative_row
+from halo.data.pipeline.prompt_completion import render_prompt_completions, render_prompt_completions_batch
+from halo.data.pipeline.text_rows import prepare_generative_batch
 from halo.data.render_columns import render_column_checks_across_ranks
 from halo.data.vlm_detection import reject_image_columns
 from halo.entrypoints.data_setup import load_script_datasets, log_script_dataset_examples
@@ -51,6 +51,35 @@ def render_offline_grpo_row(row, tokenizer, tools_field: str | None, reasoning_e
         [("completions", completion) for completion in row["completions"]],
     )
     return row
+
+
+def render_offline_grpo_batch(batch, tokenizer, tools_field: str | None, reasoning_effort_field: str | None):
+    n_rows = len(batch["prompt"])
+    if n_rows == 0:
+        return {"prompt": [], "completions": []}
+    prompts = batch["prompt"]
+    completions_col = batch["completions"]
+    for prompt, completions in zip(prompts, completions_col, strict=True):
+        reject_image_content(prompt, "offline GRPO field 'prompt'")
+        for completion in completions:
+            reject_image_content(completion, "offline GRPO field 'completions'")
+    comp_groups = [[("completions", comp) for comp in completions] for completions in completions_col]
+    template_kwargs_list = None
+    if tools_field or reasoning_effort_field:
+        batch_keys = tuple(batch.keys())
+        template_kwargs_list = [
+            chat_template_kwargs(
+                {k: batch[k][idx] for k in batch_keys},
+                interleaved_thinking=False,
+                tools_field=tools_field,
+                reasoning_effort_field=reasoning_effort_field,
+            )
+            for idx in range(n_rows)
+        ]
+    prompt_texts, completion_texts = render_prompt_completions_batch(
+        tokenizer, prompts, comp_groups, template_kwargs_list=template_kwargs_list
+    )
+    return {"prompt": prompt_texts, "completions": completion_texts}
 
 
 def _load_kl_reference(
@@ -153,8 +182,9 @@ def main():
 
     ds_processed = coordinated_map(
         ds,
-        partial(render_offline_grpo_row, tokenizer=tokenizer, **template_column_kwargs(args)),
+        partial(render_offline_grpo_batch, tokenizer=tokenizer, **template_column_kwargs(args)),
         desc="Applying chat templates",
+        batched=True,
         **map_kwargs,
     )
 
@@ -163,12 +193,13 @@ def main():
         coordinated_map(
             ds["test"],
             partial(
-                prepare_generative_row,
+                prepare_generative_batch,
                 tokenizer=tokenizer,
                 max_length=offline_grpo_config.max_prompt_length,
                 **template_column_kwargs(args),
             ),
             desc="Preparing generation dataset",
+            batched=True,
             **map_kwargs,
         )
         if args.generate_eval_examples

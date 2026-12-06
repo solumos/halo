@@ -3,13 +3,16 @@
 from collections.abc import Mapping
 from contextlib import AbstractContextManager, nullcontext
 
+import numpy as np
+import pyarrow as pa
+import pyarrow.compute as pc
 from datasets import Dataset, DatasetDict
 
 from halo.data.pipeline.coordinated_map import coordinated_filter
 from halo.data.pipeline.map_cache_key import carry_cache_key, stamp_cache_key
 from halo.data.sources.paths import TRAIN_TEST_SPLITS, eval_split_name
 from halo.data.vlm_detection import VLM_RAW_IMAGE_COLUMNS
-from halo.runtime.consensus import barrier_on_exit
+from halo.runtime.consensus import barrier_on_exit, rank_consensus
 
 
 def _rendered_splits(dataset: DatasetDict) -> list[str]:
@@ -55,16 +58,51 @@ def render_column_checks_across_ranks(path: str, *, sharded: bool) -> AbstractCo
     return barrier_on_exit(f"The render-column check of dataset {path}") if sharded else nullcontext()
 
 
+def _resolve_non_empty_mask(dataset: Dataset, conversation_field: str) -> pa.Array | None:
+    """Boolean mask of non-null, non-empty ``conversation_field`` rows via PyArrow C++ SIMD, else ``None``."""
+    col = dataset.data.column(conversation_field)
+    col_type = col.type
+    if pa.types.is_list(col_type) or pa.types.is_large_list(col_type):
+        valid = pc.fill_null(pc.greater(pc.list_value_length(col), 0), False)
+    elif pa.types.is_fixed_size_list(col_type):
+        valid = pc.is_valid(col) if col_type.list_size > 0 else pa.array(np.zeros(len(col), dtype=np.bool_))
+    elif pa.types.is_string(col_type) or pa.types.is_large_string(col_type):
+        valid = pc.fill_null(pc.greater(pc.binary_length(col), 0), False)
+    else:
+        return None
+    combined = valid.combine_chunks() if isinstance(valid, pa.ChunkedArray) else valid
+    if dataset._indices is not None:
+        indices = dataset._indices.column(0).combine_chunks()
+        combined = combined.take(indices)
+    return combined
+
+
 def filter_empty_conversations(dataset: Dataset, conversation_field: str, split_name: str) -> Dataset:
     """A no-op when the field is absent; ``split_name`` keeps the train and test filter caches apart."""
     if conversation_field not in dataset.column_names:
         return dataset
 
+    # Unstamped, the cache name reads the file paths and row count, which an in-place re-save keeps.
+    stamp_cache_key(dataset, dataset._fingerprint)
+    n_rows = len(dataset)
+    valid_mask = _resolve_non_empty_mask(dataset, conversation_field) if n_rows > 0 else None
+    local_fast = (n_rows == 0) or (valid_mask is not None and len(valid_mask) == n_rows)
+    if rank_consensus(local_fast).all_ok:
+        if n_rows == 0:
+            return dataset
+        kept_count = int(pc.sum(valid_mask).as_py() or 0)
+        if kept_count == n_rows:
+            return dataset
+        keep_indices = np.flatnonzero(valid_mask.to_numpy(zero_copy_only=False))
+        return carry_cache_key(
+            dataset,
+            dataset.select(keep_indices, keep_in_memory=True),
+            f"filter_empty:{conversation_field}:{split_name}",
+        )
+
     def has_valid_conversation(example):
         return example[conversation_field] is not None and len(example[conversation_field]) > 0
 
-    # Unstamped, the cache name reads the file paths and row count, which an in-place re-save keeps.
-    stamp_cache_key(dataset, dataset._fingerprint)
     # num_proc=None avoids spawning processes during the distributed loading phase.
     return coordinated_filter(
         dataset,

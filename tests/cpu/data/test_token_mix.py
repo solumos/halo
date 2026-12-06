@@ -10,6 +10,7 @@ import datetime
 import json
 import logging
 import math
+import pickle
 import resource
 import shutil
 from unittest import mock
@@ -323,6 +324,16 @@ def test_each_source_logs_the_share_of_its_tokens_its_windows_hold(folders, capl
 
 def test_the_stream_matches_its_golden():
     assert render() == GOLDEN_PATH.read_text(encoding="utf-8")
+
+
+def test_feistel_plan_cache_is_bounded_and_cleared_on_pickle(folders, monkeypatch):
+    monkeypatch.setattr(token_mix, "_MAX_CACHED_PLANS", 2)
+    mix = _mix(folders, NATURAL, num_steps=4 * PATTERN_PERIOD)
+    expected = [mix.locate(i) for i in range(0, len(mix), 13)]
+    assert len(mix._feistel_plans) <= 2
+    restored = pickle.loads(pickle.dumps(mix))
+    assert len(restored._feistel_plans) == 0
+    assert [restored.locate(i) for i in range(0, len(restored), 13)] == expected
 
 
 def _rank_worker(rank: int, case: str, paths: list[str], out: str) -> None:
