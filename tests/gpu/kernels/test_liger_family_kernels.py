@@ -8,7 +8,9 @@ not be the stock module. Cohere's ``logit_scale`` fold is exact only because ``(
 
 import importlib
 import inspect
+import os
 import time
+from unittest.mock import patch
 
 import torch
 from liger_kernel.transformers.swiglu import LigerExperts
@@ -17,6 +19,7 @@ from transformers.models.auto.configuration_auto import CONFIG_MAPPING
 
 from halo.distributed.expert_parallel.config import EPConfig
 from halo.distributed.expert_parallel.parallelize import apply_ep_layers
+from halo.model_loading.liger import cross_entropy as ce_mod
 from halo.model_loading.liger.cross_entropy import (
     _SyncFreeFusedLinearCrossEntropy,
     liger_fused_linear_cross_entropy,
@@ -553,6 +556,162 @@ def _check_flce_ignored_row_compaction(device) -> None:
     log("  flce_ignored_row_compaction (50%/100% ignored, mean/sum, softcap/plain, NaN grad, y_beaten ties): PASS")
 
 
+def _check_flce_single_pass_trained_head(device) -> None:
+    """Single-pass trained-head softcap FLCE matches the 2-pass softcap path across Zipfian/correlated hot-token
+    targets, padded ``valid_vocab``, uncompacted NaN-on-ignored rows, multi-chunk accumulation, pre-scale folding
+    (``loss_divisor`` / ``WORLD_SIZE > 1`` / non-unit & zero ``grad_output`` / ``logit_scale``), CUDA autocast with
+    fp32 master weights, ``int32`` targets, weight-only grad, bf16 non-swamping fallback, and deterministic mode."""
+    torch.manual_seed(SEED + 17)
+    n_rows, hidden, vocab = 640, 256, 32768
+    x0 = torch.randn(n_rows, hidden, device=device, dtype=torch.bfloat16)
+    w0 = torch.randn(vocab, hidden, device=device, dtype=torch.bfloat16) * 0.02
+    # Zipfian hot-token targets (~20% token 0) + ~33% ignored rows to stress both index_add_ and compaction.
+    y0 = torch.randint(0, vocab, (n_rows,), device=device, dtype=torch.int64)
+    y0[::5] = 0
+    y0[::3] = -100
+
+    def _run_compare(
+        x_in,
+        w_in,
+        target,
+        *,
+        req_x=True,
+        reduction="mean",
+        accum_dtype=torch.float32,
+        logit_scale=1.0,
+        valid_vocab=None,
+        loss_divisor=None,
+        grad_val=1.0,
+        force_uncompacted=False,
+        budget_bytes=None,
+        use_autocast=False,
+        rtol=2e-2,
+        atol=2e-2,
+    ):
+        results = {}
+        orig_budget = ce_mod._FLCE_LOGITS_BUDGET_BYTES
+        prev_debug = torch.cuda.get_sync_debug_mode()
+        try:
+            if budget_bytes is not None:
+                ce_mod._FLCE_LOGITS_BUDGET_BYTES = budget_bytes
+            if force_uncompacted:
+                torch.cuda.set_sync_debug_mode("warn")
+            # return_predicted_tokens=True forces the 2-pass _softcap_scale_ce_kernel reference.
+            for mode_name, ret_pred in (("two_pass", True), ("single_pass", False)):
+                x = x_in.clone().requires_grad_(req_x)
+                w = w_in.clone().requires_grad_(True)
+                with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_autocast):
+                    loss, acc, _ = _SyncFreeFusedLinearCrossEntropy.apply(
+                        x,
+                        w,
+                        target,
+                        None,
+                        -100,
+                        reduction,
+                        30.0,
+                        accum_dtype,
+                        True,
+                        ret_pred,
+                        logit_scale,
+                        valid_vocab,
+                        None,
+                        loss_divisor,
+                    )
+                loss.backward(torch.tensor(grad_val, device=device, dtype=loss.dtype))
+                results[mode_name] = (
+                    loss.detach(),
+                    acc.detach(),
+                    None if x.grad is None else x.grad.detach(),
+                    w.grad.detach(),
+                )
+        finally:
+            ce_mod._FLCE_LOGITS_BUDGET_BYTES = orig_budget
+            torch.cuda.set_sync_debug_mode(prev_debug)
+        ref, got = results["two_pass"], results["single_pass"]
+        torch.testing.assert_close(got[0], ref[0], rtol=1e-4, atol=1e-4)
+        torch.testing.assert_close(got[1], ref[1], rtol=1e-5, atol=1e-5)
+        if torch.isnan(torch.tensor(grad_val)):
+            if req_x:
+                assert torch.isnan(got[2]).all()
+            assert torch.isnan(got[3]).all()
+        else:
+            if req_x:
+                torch.testing.assert_close(got[2], ref[2], rtol=rtol, atol=atol)
+            torch.testing.assert_close(got[3], ref[3], rtol=rtol, atol=atol)
+
+    # Compacted fp32 accum + loss_divisor + WORLD_SIZE > 1 + non-unit/zero/NaN grad_output + logit_scale.
+    _run_compare(x0, w0, y0, reduction="mean", grad_val=1.0)
+    _run_compare(x0, w0, y0, reduction="mean", grad_val=0.0)
+    with patch.dict(os.environ, {"WORLD_SIZE": "8"}):
+        _run_compare(x0, w0, y0, reduction="sum", loss_divisor=torch.tensor(400.0, device=device), grad_val=8.0)
+        _run_compare(x0, w0, y0, reduction="sum", loss_divisor=torch.tensor(400.0, device=device), grad_val=2.5)
+    _run_compare(x0, w0, y0, reduction="mean", logit_scale=0.5, grad_val=1.0)
+    _run_compare(x0, w0, y0, reduction="mean", grad_val=float("nan"))
+    # Padded-tail valid_vocab truncation (e.g. Inkling 2).
+    y_trunc = y0.clone()
+    y_trunc = torch.where(y_trunc >= 30000, y_trunc % 30000, y_trunc)
+    _run_compare(x0, w0, y_trunc, valid_vocab=30000)
+    # Correlated non-zero-mean hidden states with 420 active hits on token 0: catches bf16 index_add_ swamping.
+    x_hot = torch.randn(n_rows, hidden, device=device, dtype=torch.bfloat16) * 0.2 + 1.0
+    y_hot = torch.zeros((n_rows,), device=device, dtype=torch.int64)
+    y_hot[420:] = torch.randint(1, vocab, (n_rows - 420,), device=device, dtype=torch.int64)
+    _run_compare(x_hot, w0, y_hot, accum_dtype=torch.float32, rtol=1e-2, atol=1e-2)
+    # accum_dtype=None with bf16 weights must stay on 2-pass and also match without swamping.
+    _run_compare(x_hot, w0, y_hot, accum_dtype=None, rtol=1e-2, atol=1e-2)
+    # CUDA autocast with fp32 master weights (weight.dtype=fp32, hidden.dtype=bf16, accum_dtype=None -> fp32).
+    _run_compare(x0, w0.float(), y0, accum_dtype=None, use_autocast=True, rtol=1e-2, atol=1e-2)
+    # Multi-chunk accumulation (forces 3 chunks over 640 rows).
+    _run_compare(x0, w0, y0, reduction="mean", budget_bytes=256 * vocab * 2)
+    # Weight-only grad + int32 targets.
+    _run_compare(x0, w0, y0.to(torch.int32), req_x=False, reduction="mean")
+    # Uncompacted parity against 2-pass.
+    _run_compare(x0, w0, y0, force_uncompacted=True)
+    # Uncompacted with NaN in hidden on an ignored row: single-pass must zero ignored hidden rows so neither
+    # U.T @ H_scaled nor index_add_ pollutes grad_weight[0] or active grad_input rows with 0 * NaN.
+    x_zero = x0.clone()
+    x_zero[0].zero_()
+    x_nan = x0.clone()
+    x_nan[0].fill_(float("nan"))
+    y_nan = y0.clone()
+    y_nan[0] = -100
+    prev_debug = torch.cuda.get_sync_debug_mode()
+    torch.cuda.set_sync_debug_mode("warn")
+    try:
+        xz = x_zero.clone().requires_grad_(True)
+        wz = w0.clone().requires_grad_(True)
+        loss_z = liger_fused_linear_cross_entropy(
+            xz, wz, y_nan, ignore_index=-100, reduction="mean", softcap=30.0, accum_dtype=torch.float32
+        )
+        loss_z.backward()
+        xn = x_nan.clone().requires_grad_(True)
+        wn = w0.clone().requires_grad_(True)
+        loss_n = liger_fused_linear_cross_entropy(
+            xn, wn, y_nan, ignore_index=-100, reduction="mean", softcap=30.0, accum_dtype=torch.float32
+        )
+        loss_n.backward()
+    finally:
+        torch.cuda.set_sync_debug_mode(prev_debug)
+    assert torch.isfinite(wn.grad).all(), "NaN on ignored hidden row polluted grad_weight"
+    assert torch.isfinite(xn.grad[1:]).all(), "NaN on ignored hidden row polluted active grad_input"
+    torch.testing.assert_close(wn.grad, wz.grad, rtol=1e-2, atol=1e-2)
+    # FP32 inputs (high-precision check).
+    _run_compare(x0.float(), w0.float(), y0, accum_dtype=None, rtol=1e-4, atol=1e-4)
+    # Deterministic mode must fall back cleanly to 2-pass without index_add_ RuntimeError.
+    prev_det = torch.are_deterministic_algorithms_enabled()
+    try:
+        torch.use_deterministic_algorithms(True)
+        x_det = x0[:64].clone().requires_grad_(True)
+        w_det = w0.clone().requires_grad_(True)
+        loss_det = liger_fused_linear_cross_entropy(
+            x_det, w_det, y0[:64], ignore_index=-100, reduction="mean", softcap=30.0, accum_dtype=torch.float32
+        )
+        loss_det.backward()
+        assert torch.isfinite(x_det.grad).all() and torch.isfinite(w_det.grad).all()
+    finally:
+        torch.use_deterministic_algorithms(prev_det)
+    log("  flce_single_pass_trained_head (hot-token, valid_vocab, autocast, pre-scale, NaN-ignored, det): PASS")
+
+
 @gpu_test_main(min_world_size=1, prefix="test_liger_family_kernels")
 def run(ctx) -> dict:
     checks: dict[str, bool] = {}
@@ -563,6 +722,7 @@ def run(ctx) -> dict:
 
     log("\n--- fused head (whole model) ---")
     record_check(checks, "flce_ignored_row_compaction", lambda: _check_flce_ignored_row_compaction(ctx.device))
+    record_check(checks, "flce_single_pass_trained_head", lambda: _check_flce_single_pass_trained_head(ctx.device))
     for model_type, tiny_config in FUSED_HEAD_FAMILIES.items():
         record_check(
             checks,
