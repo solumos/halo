@@ -14,6 +14,8 @@ from torch.autograd.function import once_differentiable
 from halo.kernels.triton_launch import launch_triton_kernel, try_direct_launch
 
 MAX_SINGLE_PASS_NORM = 8192
+MAX_SWIGLU_LORA_RANK = 128
+SWIGLU_LORA_K_ALIGN = 64
 _MAX_WEIGHT_GRAD_BLOCKS = 256
 _SOFTCAP_BLOCK = 4096
 # Verified against upstream MuseGlimmerTextCenteredRMSNorm; updated if upstream casts weight before adding 1.0.
@@ -430,6 +432,138 @@ def _scale_softcap_bwd_kernel(dy_ptr, y_ptr, dx_ptr, n_elem, inv_softcap, logit_
     t = y * inv_softcap
     dx = dy * (1.0 - t * t) * logit_scale
     tl.store(dx_ptr + offs, dx.to(dx_ptr.dtype.element_ty), mask=mask, eviction_policy="evict_first")
+
+
+@triton.jit(do_not_specialize=["n_rows", "k_tiles_per_split"])
+def _silu_mul_lora_a_fwd_kernel(
+    g_ptr,
+    u_ptr,
+    a_ptr,
+    act_ptr,
+    h_out_ptr,
+    n_rows,
+    cols,
+    rank,
+    k_tiles_per_split,
+    n_k_tiles,
+    SPLIT_K: tl.constexpr,
+    EVEN_R: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    BLOCK_R: tl.constexpr,
+):
+    pid_m = tl.program_id(0).to(tl.int64)
+    pid_k = tl.program_id(1).to(tl.int64)
+    m_offs = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    m_mask = m_offs < n_rows
+    r_offs = tl.arange(0, BLOCK_R).to(tl.int64)
+    r_mask = r_offs < rank
+    k_start = pid_k * k_tiles_per_split
+    k_end = tl.minimum(k_start + k_tiles_per_split, n_k_tiles)
+    act_dtype = act_ptr.dtype.element_ty
+    h_acc = tl.zeros((BLOCK_M, BLOCK_R), dtype=tl.float32)
+    row_base = m_offs[:, None] * cols
+    for k_tile in range(k_start, k_end):
+        k_offs = k_tile * BLOCK_K + tl.arange(0, BLOCK_K)
+        ptrs = row_base + k_offs[None, :]
+        g = tl.load(g_ptr + ptrs, mask=m_mask[:, None], other=0.0, eviction_policy="evict_first").to(tl.float32)
+        u = tl.load(u_ptr + ptrs, mask=m_mask[:, None], other=0.0, eviction_policy="evict_first").to(tl.float32)
+        act_low = ((g * tl.sigmoid(g)) * u).to(act_dtype)
+        tl.store(act_ptr + ptrs, act_low, mask=m_mask[:, None], eviction_policy="evict_first")
+        a_ptrs = r_offs[:, None] * cols + k_offs[None, :]
+        a_tile = (tl.load(a_ptr + a_ptrs) if EVEN_R else tl.load(a_ptr + a_ptrs, mask=r_mask[:, None], other=0.0)).to(
+            act_dtype
+        )
+        h_acc = tl.dot(act_low, tl.trans(a_tile), acc=h_acc)
+    out_ptrs = (pid_k * n_rows + m_offs)[:, None] * rank + r_offs[None, :]
+    out_mask = m_mask[:, None] if EVEN_R else (m_mask[:, None] & r_mask[None, :])
+    if SPLIT_K == 1:
+        tl.store(h_out_ptr + out_ptrs, h_acc.to(h_out_ptr.dtype.element_ty), mask=out_mask)
+    else:
+        tl.store(h_out_ptr + out_ptrs, h_acc, mask=out_mask)
+
+
+@triton.jit(do_not_specialize=["n_rows", "rows_per_split"])
+def _silu_mul_bwd_lora_kernel(
+    g_ptr,
+    u_ptr,
+    dact_base_ptr,
+    dh_ptr,
+    a_ptr,
+    dg_ptr,
+    du_ptr,
+    da_out_ptr,
+    n_rows,
+    cols,
+    rank,
+    rows_per_split,
+    HAS_DACT_BASE: tl.constexpr,
+    WRITE_GATE: tl.constexpr,
+    WRITE_UP: tl.constexpr,
+    WRITE_A: tl.constexpr,
+    SPLIT_T: tl.constexpr,
+    EVEN_R: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    BLOCK_R: tl.constexpr,
+):
+    pid_k = tl.program_id(0).to(tl.int64)
+    pid_t = tl.program_id(1).to(tl.int64)
+    k_offs = pid_k * BLOCK_K + tl.arange(0, BLOCK_K)
+    r_offs = tl.arange(0, BLOCK_R).to(tl.int64)
+    r_mask = r_offs < rank
+    act_dtype = g_ptr.dtype.element_ty
+    a_ptrs = r_offs[:, None] * cols + k_offs[None, :]
+    a_tile = (tl.load(a_ptr + a_ptrs) if EVEN_R else tl.load(a_ptr + a_ptrs, mask=r_mask[:, None], other=0.0)).to(
+        act_dtype
+    )
+    t_start = pid_t * rows_per_split
+    t_end = tl.minimum(t_start + rows_per_split, n_rows)
+    da_acc = tl.zeros((BLOCK_R, BLOCK_K), dtype=tl.float32)
+    for row_base in range(t_start, t_end, BLOCK_M):
+        m_offs = row_base + tl.arange(0, BLOCK_M)
+        m_mask = m_offs < t_end
+        dh_mask = m_mask[:, None] if EVEN_R else (m_mask[:, None] & r_mask[None, :])
+        dh_tile = tl.load(dh_ptr + m_offs[:, None] * rank + r_offs[None, :], mask=dh_mask, other=0.0).to(act_dtype)
+        ptrs = m_offs[:, None] * cols + k_offs[None, :]
+        g = tl.load(g_ptr + ptrs, mask=m_mask[:, None], other=0.0, eviction_policy="evict_first").to(tl.float32)
+        u = tl.load(u_ptr + ptrs, mask=m_mask[:, None], other=0.0, eviction_policy="evict_first").to(tl.float32)
+        sig = tl.sigmoid(g)
+        silu_g = g * sig
+        if WRITE_A:
+            act_low = (silu_g * u).to(act_dtype)
+            da_acc = tl.dot(tl.trans(dh_tile), act_low, acc=da_acc)
+        if WRITE_GATE or WRITE_UP:
+            dout = tl.dot(dh_tile, a_tile)
+            if HAS_DACT_BASE:
+                dout += tl.load(
+                    dact_base_ptr + ptrs, mask=m_mask[:, None], other=0.0, eviction_policy="evict_first"
+                ).to(tl.float32)
+            if WRITE_GATE:
+                dgate = dout * u * sig * (1.0 + g * (1.0 - sig))
+                tl.store(
+                    dg_ptr + ptrs,
+                    dgate.to(dg_ptr.dtype.element_ty),
+                    mask=m_mask[:, None],
+                    eviction_policy="evict_first",
+                )
+            if WRITE_UP:
+                dup = dout * silu_g
+                tl.store(
+                    du_ptr + ptrs, dup.to(du_ptr.dtype.element_ty), mask=m_mask[:, None], eviction_policy="evict_first"
+                )
+    if WRITE_A:
+        da_ptrs = (pid_t * rank + r_offs)[:, None] * cols + k_offs[None, :]
+        if SPLIT_T == 1:
+            if EVEN_R:
+                tl.store(da_out_ptr + da_ptrs, da_acc.to(da_out_ptr.dtype.element_ty))
+            else:
+                tl.store(da_out_ptr + da_ptrs, da_acc.to(da_out_ptr.dtype.element_ty), mask=r_mask[:, None])
+        else:
+            if EVEN_R:
+                tl.store(da_out_ptr + da_ptrs, da_acc)
+            else:
+                tl.store(da_out_ptr + da_ptrs, da_acc, mask=r_mask[:, None])
 
 
 def _centered_norm_res_add_fwd_impl(
@@ -935,6 +1069,199 @@ def fused_scale_softcap(
     if not torch.is_grad_enabled():
         return _scale_softcap_fwd_impl(logits, logit_scale, softcap, inplace=inplace)
     return _FusedScaleSoftcap.apply(logits, logit_scale, softcap, inplace)
+
+
+def silu_mul_lora_a_fwd(
+    gate_2d: torch.Tensor, up_2d: torch.Tensor, a_w: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Fused ``act = silu(gate) * up`` and ``h = act @ a_w.T`` in one HBM pass over ``[T, M]`` (``M % 64 == 0``)."""
+    gate_2d = gate_2d.contiguous()
+    up_2d = up_2d.contiguous()
+    a_w = a_w.contiguous()
+    n_rows, cols = gate_2d.shape
+    rank = a_w.shape[0]
+    if cols <= 0 or cols % SWIGLU_LORA_K_ALIGN != 0 or rank < 1 or rank > MAX_SWIGLU_LORA_RANK:
+        raise ValueError(
+            f"silu_mul_lora_a_fwd requires cols > 0 divisible by {SWIGLU_LORA_K_ALIGN} and "
+            f"1 <= rank <= {MAX_SWIGLU_LORA_RANK}, got cols={cols}, rank={rank}"
+        )
+    act = torch.empty_like(gate_2d)
+    if n_rows == 0:
+        return act, torch.empty((0, rank), device=gate_2d.device, dtype=gate_2d.dtype)
+    block_m = 32 if n_rows <= 2048 else 64
+    num_warps = 4 if block_m == 32 else 8
+    block_k = SWIGLU_LORA_K_ALIGN
+    block_r = max(16, triton.next_power_of_2(rank))
+    even_r = rank == block_r
+    n_k_tiles = cols // block_k
+    m_blocks = triton.cdiv(n_rows, block_m)
+    split_k = max(1, min(8, n_k_tiles, triton.cdiv(384, max(1, m_blocks))))
+    k_tiles_per_split = triton.cdiv(n_k_tiles, split_k)
+    split_k = triton.cdiv(n_k_tiles, k_tiles_per_split)
+    h_buf = (
+        torch.empty((n_rows, rank), device=gate_2d.device, dtype=gate_2d.dtype)
+        if split_k == 1
+        else torch.empty((split_k, n_rows, rank), device=gate_2d.device, dtype=torch.float32)
+    )
+    dev_idx = (gate_2d.device.index or 0) if gate_2d.is_cuda else -1
+    align_or = ((gate_2d.data_ptr() | up_2d.data_ptr() | a_w.data_ptr() | act.data_ptr() | h_buf.data_ptr()) & 15) | (
+        (n_rows | cols | rank | k_tiles_per_split | n_k_tiles) >> 31
+    )
+    key = (
+        _silu_mul_lora_a_fwd_kernel,
+        dev_idx,
+        gate_2d.dtype,
+        up_2d.dtype,
+        a_w.dtype,
+        h_buf.dtype,
+        cols,
+        rank,
+        split_k,
+        even_r,
+        block_m,
+        block_k,
+        block_r,
+        num_warps,
+    )
+    args = (gate_2d, up_2d, a_w, act, h_buf, n_rows, cols, rank, k_tiles_per_split, n_k_tiles)
+    if not try_direct_launch(_silu_mul_lora_a_fwd_kernel, m_blocks, split_k, 1, key, dev_idx, align_or, args):
+        launch_triton_kernel(
+            _silu_mul_lora_a_fwd_kernel,
+            (m_blocks, split_k),
+            key,
+            dev_idx,
+            align_or,
+            args,
+            {
+                "SPLIT_K": split_k,
+                "EVEN_R": even_r,
+                "BLOCK_M": block_m,
+                "BLOCK_K": block_k,
+                "BLOCK_R": block_r,
+                "num_warps": num_warps,
+            },
+        )
+    h = h_buf if split_k == 1 else h_buf.sum(dim=0).to(gate_2d.dtype)
+    return act, h
+
+
+def silu_mul_bwd_lora(
+    gate_2d: torch.Tensor,
+    up_2d: torch.Tensor,
+    dact_base_2d: torch.Tensor | None,
+    dh_2d: torch.Tensor,
+    a_w: torch.Tensor,
+    *,
+    write_gate: bool,
+    write_up: bool,
+    write_a: bool,
+    a_param_dtype: torch.dtype,
+) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
+    """Single-pass fused SwiGLU backward + ``d_act_lora = dh @ a_w`` + ``d_a = dh.T @ silu_mul(gate, up)``."""
+    gate_2d = gate_2d.contiguous()
+    up_2d = up_2d.contiguous()
+    dh_2d = dh_2d.contiguous()
+    a_w = a_w.contiguous()
+    if dact_base_2d is not None:
+        dact_base_2d = dact_base_2d.contiguous()
+    n_rows, cols = gate_2d.shape
+    rank = a_w.shape[0]
+    if cols <= 0 or cols % SWIGLU_LORA_K_ALIGN != 0 or rank < 1 or rank > MAX_SWIGLU_LORA_RANK:
+        raise ValueError(
+            f"silu_mul_bwd_lora requires cols > 0 divisible by {SWIGLU_LORA_K_ALIGN} and "
+            f"1 <= rank <= {MAX_SWIGLU_LORA_RANK}, got cols={cols}, rank={rank}"
+        )
+    dg = torch.empty_like(gate_2d) if write_gate else None
+    du = torch.empty_like(up_2d) if write_up else None
+    da: torch.Tensor | None = None
+    if n_rows == 0:
+        if write_a:
+            da = torch.zeros((rank, cols), device=gate_2d.device, dtype=a_param_dtype)
+        return dg, du, da
+    if not (write_gate or write_up or write_a):
+        return None, None, None
+    block_m = 32 if n_rows < 2048 else 64
+    num_warps = 4 if block_m == 32 else 8
+    block_k = SWIGLU_LORA_K_ALIGN
+    block_r = max(16, triton.next_power_of_2(rank))
+    even_r = rank == block_r
+    k_blocks = cols // block_k
+    split_t = 1 if n_rows <= 1024 else (2 if n_rows <= 4096 else 4)
+    rows_per_split = triton.cdiv(n_rows, split_t)
+    split_t = triton.cdiv(n_rows, rows_per_split)
+    has_base = dact_base_2d is not None
+    base_arg = dact_base_2d if has_base else gate_2d
+    dg_arg = dg if dg is not None else gate_2d
+    du_arg = du if du is not None else up_2d
+    if write_a:
+        da_buf = (
+            torch.empty((rank, cols), device=gate_2d.device, dtype=a_param_dtype)
+            if split_t == 1
+            else torch.empty((split_t, rank, cols), device=gate_2d.device, dtype=torch.float32)
+        )
+    else:
+        da_buf = gate_2d
+    dev_idx = (gate_2d.device.index or 0) if gate_2d.is_cuda else -1
+    align_or = (
+        (
+            gate_2d.data_ptr()
+            | up_2d.data_ptr()
+            | base_arg.data_ptr()
+            | dh_2d.data_ptr()
+            | a_w.data_ptr()
+            | dg_arg.data_ptr()
+            | du_arg.data_ptr()
+            | da_buf.data_ptr()
+        )
+        & 15
+    ) | ((n_rows | cols | rank | rows_per_split) >> 31)
+    key = (
+        _silu_mul_bwd_lora_kernel,
+        dev_idx,
+        gate_2d.dtype,
+        up_2d.dtype,
+        base_arg.dtype,
+        dh_2d.dtype,
+        a_w.dtype,
+        da_buf.dtype,
+        cols,
+        rank,
+        has_base,
+        write_gate,
+        write_up,
+        write_a,
+        split_t,
+        even_r,
+        block_m,
+        block_k,
+        block_r,
+        num_warps,
+    )
+    args = (gate_2d, up_2d, base_arg, dh_2d, a_w, dg_arg, du_arg, da_buf, n_rows, cols, rank, rows_per_split)
+    if not try_direct_launch(_silu_mul_bwd_lora_kernel, k_blocks, split_t, 1, key, dev_idx, align_or, args):
+        launch_triton_kernel(
+            _silu_mul_bwd_lora_kernel,
+            (k_blocks, split_t),
+            key,
+            dev_idx,
+            align_or,
+            args,
+            {
+                "HAS_DACT_BASE": has_base,
+                "WRITE_GATE": write_gate,
+                "WRITE_UP": write_up,
+                "WRITE_A": write_a,
+                "SPLIT_T": split_t,
+                "EVEN_R": even_r,
+                "BLOCK_M": block_m,
+                "BLOCK_K": block_k,
+                "BLOCK_R": block_r,
+                "num_warps": num_warps,
+            },
+        )
+    if write_a:
+        da = da_buf if split_t == 1 else da_buf.sum(dim=0).to(a_param_dtype)
+    return dg, du, da
 
 
 def build_muse_glimmer_warmup_units(

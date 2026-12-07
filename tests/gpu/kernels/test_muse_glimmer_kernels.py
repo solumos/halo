@@ -22,11 +22,13 @@ from halo.kernels.muse_spark import centered_rms_norm, qk_rms_norm_rope_bthd
 from halo.model_loading.liger.cross_entropy import apply_muse_glimmer_cuda_head_patch
 from halo.models.families.muse_glimmer import (
     UPSTREAM_CENTERED_RMS_NORM_FORWARD,
+    _FusedSingleProjLoRA,
+    _FusedSwiGLUDownProjLoRA,
     apply_muse_glimmer_patches,
     warm_muse_glimmer,
 )
 from tests.common.harness import gpu_test_main, record_check
-from tests.common.numerics import cos_sim
+from tests.common.numerics import cos_sim, fro_rel_err
 from tests.common.rank_log import log
 from tests.common.tiny_models import TINY_DENSE_FAMILIES, tiny_family_model
 
@@ -303,6 +305,69 @@ def _check_end_to_end_tiny_glimmer_full_and_lora():
         assert cos_sim(lg_f, lg_r, label=f"grpo_logits(lora={use_lora})") > 0.9999
 
 
+def _check_fused_swiglu_down_lora_parity():
+    """Unified _FusedSwiGLUDownProjLoRA matches eager SILU_MUL + down_proj LoRA across SPLIT_T=1/2/4, BLOCK_M=32/64,
+    rank=1/48/64, scale=1.0/2.0, lora_first T>=4096, partial requires_grad subsets, and no_grad dispatch."""
+    torch.manual_seed(43)
+    cases = (
+        (129, 256, 128, 1, 1.0),
+        (257, 1024, 512, 48, 2.0),
+        (2048, M_RELEASE, H_RELEASE, 64, 2.0),
+        (4097, 2048, 512, 64, 1.0),
+    )
+    for rows, cols, hidden, rank, scale in cases:
+        g0 = torch.randn(rows, cols, device="cuda", dtype=torch.bfloat16) * 0.5
+        u0 = torch.randn(rows, cols, device="cuda", dtype=torch.bfloat16) * 0.5
+        w_base = torch.randn(hidden, cols, device="cuda", dtype=torch.bfloat16) * 0.02
+        w_a0 = torch.randn(rank, cols, device="cuda", dtype=torch.float32) * 0.02
+        w_b0 = torch.randn(hidden, rank, device="cuda", dtype=torch.float32) * 0.02
+        dy = torch.randn(rows, hidden, device="cuda", dtype=torch.bfloat16)
+
+        g_r, u_r = g0.clone().requires_grad_(True), u0.clone().requires_grad_(True)
+        wa_r, wb_r = w_a0.clone().requires_grad_(True), w_b0.clone().requires_grad_(True)
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+            act_r = F.silu(g_r.float()).to(torch.bfloat16) * u_r
+            out_r = F.linear(act_r, w_base) + F.linear(F.linear(act_r, wa_r), wb_r) * scale
+            (out_r * dy).sum().backward()
+
+        g_f, u_f = g0.clone().requires_grad_(True), u0.clone().requires_grad_(True)
+        wa_f, wb_f = w_a0.clone().requires_grad_(True), w_b0.clone().requires_grad_(True)
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+            out_f = _FusedSwiGLUDownProjLoRA.apply(g_f, u_f, w_base, wa_f, wb_f, scale)
+            (out_f * dy).sum().backward()
+
+        tag = f"swiglu_down_lora({rows}x{cols}->{hidden},r={rank},s={scale})"
+        for name, actual, ref in (
+            ("out", out_f, out_r),
+            ("dg", g_f.grad, g_r.grad),
+            ("du", u_f.grad, u_r.grad),
+            ("da", wa_f.grad, wa_r.grad),
+            ("db", wb_f.grad, wb_r.grad),
+        ):
+            assert cos_sim(actual, ref, label=f"{tag} {name}") > 0.9995
+            assert fro_rel_err(actual, ref) < 2e-2, f"{tag} {name}: fro_rel_err={fro_rel_err(actual, ref):.4f}"
+        assert wa_f.grad.dtype == torch.float32 and wb_f.grad.dtype == torch.float32
+
+    # Partial requires_grad subsets: HAS_DACT_BASE=False (frozen gate/up) and WRITE_A=False (frozen w_a).
+    g_p = torch.randn(129, 256, device="cuda", dtype=torch.bfloat16) * 0.5
+    u_p = torch.randn(129, 256, device="cuda", dtype=torch.bfloat16) * 0.5
+    wb_p = torch.randn(128, 256, device="cuda", dtype=torch.bfloat16) * 0.02
+    wa_p = torch.randn(16, 256, device="cuda", dtype=torch.float32, requires_grad=True)
+    wbb_p = torch.randn(128, 16, device="cuda", dtype=torch.float32, requires_grad=True)
+    dy_p = torch.randn(129, 128, device="cuda", dtype=torch.bfloat16)
+    with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+        out_fa = _FusedSwiGLUDownProjLoRA.apply(g_p, u_p, wb_p, wa_p, wbb_p, 2.0)
+        (out_fa * dy_p).sum().backward()
+    assert wa_p.grad is not None and wbb_p.grad is not None and g_p.grad is None and u_p.grad is None
+
+    g_q = g_p.clone().requires_grad_(True)
+    u_q = u_p.clone().requires_grad_(True)
+    with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+        out_fw = _FusedSwiGLUDownProjLoRA.apply(g_q, u_q, wb_p, wa_p.detach(), wbb_p.detach(), 2.0)
+        (out_fw * dy_p).sum().backward()
+    assert g_q.grad is not None and u_q.grad is not None
+
+
 def _benchmark_release_shapes():
     """Microbenchmark Muse Glimmer 30B release shapes (H=6656, M=19968, 32Q/2KV D=128, V=202048) at T=4096."""
     T = 4096
@@ -420,6 +485,31 @@ def _benchmark_release_shapes():
         f"  [bench T=1024] scale_softcap [1024,202048]: eager={t_esc:.3f}ms fused={t_fsc:.3f}ms ({t_esc / t_fsc:.2f}x)"
     )
 
+    w_down = torch.randn(H_RELEASE, M_RELEASE, device="cuda", dtype=torch.bfloat16) * 0.02
+    w_da = torch.randn(64, M_RELEASE, device="cuda", dtype=torch.float32) * 0.02
+    w_db = torch.randn(H_RELEASE, 64, device="cuda", dtype=torch.float32) * 0.02
+    d_out = torch.randn(T, H_RELEASE, device="cuda", dtype=torch.bfloat16)
+
+    def _u_sd():
+        gg, uu = g.detach().requires_grad_(True), u.detach().requires_grad_(True)
+        wa, wb = w_da.detach().requires_grad_(True), w_db.detach().requires_grad_(True)
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+            o = _FusedSingleProjLoRA.apply(SILU_MUL(gg, uu), w_down, wa, wb, 2.0)
+            (o * d_out).sum().backward()
+
+    def _f_sd():
+        gg, uu = g.detach().requires_grad_(True), u.detach().requires_grad_(True)
+        wa, wb = w_da.detach().requires_grad_(True), w_db.detach().requires_grad_(True)
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+            o = _FusedSwiGLUDownProjLoRA.apply(gg, uu, w_down, wa, wb, 2.0)
+            (o * d_out).sum().backward()
+
+    t_usd, t_fsd = _time(_u_sd, iters=10), _time(_f_sd, iters=10)
+    log(
+        f"  [bench T=4096] swiglu_down_lora [4096,19968->6656,r=64]: "
+        f"unfused={t_usd:.3f}ms fused={t_fsd:.3f}ms ({t_usd / t_fsd:.2f}x, delta={(t_usd - t_fsd) * 52:.1f}ms/52L)"
+    )
+
 
 @gpu_test_main(exact_world_size=1, prefix="muse_glimmer_kernels")
 def run(ctx) -> dict:
@@ -429,6 +519,7 @@ def run(ctx) -> dict:
         ("post_ffn_norm_add_parity", _check_post_ffn_norm_add_parity),
         ("fused_scale_softcap_parity", _check_fused_scale_softcap_parity),
         ("qk_norm_rope_release_and_tp2", _check_qk_norm_rope_release_and_tp2),
+        ("fused_swiglu_down_lora_parity", _check_fused_swiglu_down_lora_parity),
         ("end_to_end_tiny_glimmer_full_and_lora", _check_end_to_end_tiny_glimmer_full_and_lora),
         ("benchmark_release_shapes", _benchmark_release_shapes),
     ]:

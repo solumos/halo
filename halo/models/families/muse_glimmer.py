@@ -25,9 +25,13 @@ from halo.kernels.inkling2_glu import (
 )
 from halo.kernels.muse_glimmer import (
     MAX_SINGLE_PASS_NORM,
+    MAX_SWIGLU_LORA_RANK,
+    SWIGLU_LORA_K_ALIGN,
     build_muse_glimmer_warmup_units,
     centered_rms_norm_residual_add,
     centered_rms_norm_residual_add_centered_rms_norm,
+    silu_mul_bwd_lora,
+    silu_mul_lora_a_fwd,
 )
 from halo.kernels.muse_spark import centered_rms_norm, qk_rms_norm_rope_bthd
 from halo.models.attention.backend_setup import resolve_direct_flash_call
@@ -48,6 +52,8 @@ _MAX_QK_HALF_DIM = 1024
 _FUSED_ATTN_STACK_MIN_ROWS = 4096
 # MLP gate+up weights are 532 MiB combined at H=6656, M=19968; stacking only pays off once activation traffic dominates.
 _FUSED_MLP_STACK_MIN_ROWS = 16384
+# Below 2048 rows, act [T, 19968] fits in L2 so cuBLAS lora_A matches fused fwd; backward still fuses at every T.
+_SWIGLU_LORA_FWD_MIN_ROWS = 2048
 _FLASH_EXPLICIT_KEYS = frozenset(("is_causal", "sliding_window", "dropout", "softmax_scale", "layer_idx", "head_mask"))
 _PATCHED_ATTR = "_halo_muse_glimmer_patched"
 
@@ -519,6 +525,156 @@ class _FusedSingleProjLoRA(torch.autograd.Function):
         return dx, None, d_a, d_b, None
 
 
+class _FusedSwiGLUDownProjLoRA(torch.autograd.Function):
+    """Unified ``down_proj(silu(gate) * up)`` with single-adapter frozen-base LoRA: fuses ``silu_mul + lora_A`` in
+    forward at ``T >= 2048``, drops saving ``act [T, M]`` for backward, keeps ``g_c @ w_base`` as a pure ``beta=0``
+    cuBLAS GEMM, and fuses ``d_act_lora + d_a + silu_mul_bwd`` in one Triton pass."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        gate: torch.Tensor,
+        up: torch.Tensor,
+        w_base: torch.Tensor,
+        w_a: torch.Tensor,
+        w_b: torch.Tensor,
+        scale: float,
+    ) -> torch.Tensor:
+        g_shape = gate.shape
+        cols = g_shape[-1]
+        a_param_dtype = w_a.dtype
+        compute_dtype = _resolve_lora_dtype(gate, a_param_dtype)
+        if gate.dtype != compute_dtype or up.dtype != compute_dtype:
+            raise ValueError(
+                f"_FusedSwiGLUDownProjLoRA requires gate/up dtype ({gate.dtype}/{up.dtype}) to match resolved "
+                f"LoRA compute_dtype ({compute_dtype})"
+            )
+        g_2d = gate.reshape(-1, cols).contiguous()
+        u_2d = up.reshape(-1, cols).contiguous()
+        a_c = (w_a if w_a.dtype == compute_dtype else w_a.to(compute_dtype)).contiguous()
+        b_c = w_b if w_b.dtype == compute_dtype else w_b.to(compute_dtype)
+        if g_2d.shape[0] >= _SWIGLU_LORA_FWD_MIN_ROWS:
+            act, h = silu_mul_lora_a_fwd(g_2d, u_2d, a_c)
+        else:
+            act = SILU_MUL(g_2d, u_2d)
+            h = F.linear(act, a_c)
+            if h.dtype != compute_dtype:
+                h = h.to(compute_dtype)
+        if g_2d.shape[0] >= _FUSED_ATTN_STACK_MIN_ROWS and b_c.dtype == act.dtype == w_base.dtype:
+            zero_1 = _cached_zero_1(act.device, act.dtype)
+            out = torch.mm(h, b_c.t()) if scale == 1.0 else torch.addmm(zero_1, h, b_c.t(), beta=0.0, alpha=scale)
+            out.addmm_(act, w_base.t())
+        else:
+            out = F.linear(act, w_base)
+            if b_c.dtype == out.dtype:
+                out.addmm_(h, b_c.t(), beta=1.0, alpha=scale)
+            else:
+                out = out + (F.linear(h, b_c) * scale).to(out.dtype)
+        ctx.save_for_backward(g_2d, u_2d, h, a_c, w_base, b_c)
+        ctx.g_shape = g_shape
+        ctx.a_param_dtype = a_param_dtype
+        ctx.compute_dtype = compute_dtype
+        ctx.scale = scale
+        return out.view(*g_shape[:-1], w_base.shape[0])
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_out: torch.Tensor):
+        g_2d, u_2d, h, a_c, w_base, b_c = ctx.saved_tensors
+        compute_dtype = ctx.compute_dtype
+        a_param_dtype = ctx.a_param_dtype
+        scale = ctx.scale
+        need_g, need_u, _, need_a, need_b, _ = ctx.needs_input_grad
+        if not (need_g or need_u or need_a or need_b):
+            return None, None, None, None, None, None
+
+        go_2d = grad_out.reshape(-1, w_base.shape[0])
+        if 0 in go_2d.stride():
+            go_2d = go_2d.contiguous()
+        go_lora = go_2d if go_2d.dtype == compute_dtype else go_2d.to(compute_dtype)
+
+        fp32_out = _supports_fp32_out_mm(g_2d.device, compute_dtype, a_param_dtype)
+        zero_1 = _cached_zero_1(g_2d.device, compute_dtype) if scale != 1.0 else None
+        zero_fp32 = _cached_zero_1(g_2d.device, torch.float32) if (scale != 1.0 and fp32_out) else None
+
+        d_b = None
+        if need_b:
+            if fp32_out:
+                d_b = (
+                    torch.mm(go_lora.t(), h, out_dtype=torch.float32)
+                    if scale == 1.0
+                    else torch.addmm(zero_fp32, go_lora.t(), h, beta=0.0, alpha=scale, out_dtype=torch.float32)
+                )
+            else:
+                d_b = (
+                    torch.mm(go_lora.t(), h)
+                    if scale == 1.0
+                    else torch.addmm(zero_1, go_lora.t(), h, beta=0.0, alpha=scale)
+                )
+                if d_b.dtype != a_param_dtype:
+                    d_b = d_b.to(a_param_dtype)
+
+        dg = du = d_a = None
+        if need_g or need_u or need_a:
+            dh = (
+                torch.mm(go_lora, b_c) if scale == 1.0 else torch.addmm(zero_1, go_lora, b_c, beta=0.0, alpha=scale)
+            ).contiguous()
+            dact_base = None
+            if need_g or need_u:
+                go_c = go_2d if go_2d.dtype == w_base.dtype else go_2d.to(w_base.dtype)
+                dact_base = torch.mm(go_c, w_base).contiguous()
+            dg_2d, du_2d, d_a = silu_mul_bwd_lora(
+                g_2d,
+                u_2d,
+                dact_base,
+                dh,
+                a_c,
+                write_gate=need_g,
+                write_up=need_u,
+                write_a=need_a,
+                a_param_dtype=a_param_dtype,
+            )
+            if dg_2d is not None:
+                dg = dg_2d.view(ctx.g_shape)
+            if du_2d is not None:
+                du = du_2d.view(ctx.g_shape)
+        return dg, du, None, d_a, d_b, None
+
+
+def _project_swiglu_down_lora(proj: nn.Module, gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
+    if gate.is_cuda and gate.numel() > 0 and gate.shape == up.shape and gate.dtype == up.dtype:
+        info = _extract_fusable_lora_proj(proj)
+        if info is not None and info[1] is None:
+            w_base, _, w_a, w_b, scale = info
+            compute_dtype = _resolve_lora_dtype(gate, w_a.dtype)
+            cols = gate.shape[-1]
+            rank = w_a.shape[0]
+            if (
+                gate.dtype == compute_dtype
+                and compute_dtype in (torch.bfloat16, torch.float16)
+                and cols % SWIGLU_LORA_K_ALIGN == 0
+                and 1 <= rank <= MAX_SWIGLU_LORA_RANK
+            ):
+                if not torch.is_grad_enabled():
+                    g_2d = gate.reshape(-1, cols).contiguous()
+                    u_2d = up.reshape(-1, cols).contiguous()
+                    a_c = (w_a if w_a.dtype == compute_dtype else w_a.to(compute_dtype)).contiguous()
+                    b_c = w_b if w_b.dtype == compute_dtype else w_b.to(compute_dtype)
+                    if g_2d.shape[0] >= _SWIGLU_LORA_FWD_MIN_ROWS:
+                        act, h = silu_mul_lora_a_fwd(g_2d, u_2d, a_c)
+                    else:
+                        act = SILU_MUL(g_2d, u_2d)
+                        h = F.linear(act, a_c)
+                    out = F.linear(act, w_base)
+                    if b_c.dtype == out.dtype:
+                        out.addmm_(h, b_c.t(), beta=1.0, alpha=scale)
+                    else:
+                        out = out + (F.linear(h, b_c) * scale).to(out.dtype)
+                    return out.view(*gate.shape[:-1], w_base.shape[0])
+                return _FusedSwiGLUDownProjLoRA.apply(gate, up, w_base, w_a, w_b, scale)
+    return _project_single_lora(proj, SILU_MUL(gate, up))
+
+
 def _project_single_lora(proj: nn.Module, x: torch.Tensor) -> torch.Tensor:
     if not x.is_cuda or x.numel() == 0:
         return proj(x)
@@ -680,8 +836,7 @@ def _mlp_forward(self, x: torch.Tensor) -> torch.Tensor:
 
     lora_outs = _project_multi_lora((self.gate_proj, self.up_proj), x)
     if lora_outs is not None:
-        act = SILU_MUL(lora_outs[0], lora_outs[1])
-        return _project_single_lora(self.down_proj, act)
+        return _project_swiglu_down_lora(self.down_proj, lora_outs[0], lora_outs[1])
     if (
         _can_stack_linears(x, (self.gate_proj, self.up_proj), min_rows=_FUSED_MLP_STACK_MIN_ROWS)
         and self.gate_proj.weight.shape == self.up_proj.weight.shape
