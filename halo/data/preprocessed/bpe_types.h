@@ -520,6 +520,11 @@ int bpe_parse_json_string_view(
 int bpe_parse_json_int32(const uint8_t *s, size_t len, size_t *pos, int32_t *out);
 size_t bpe_count_unescaped_quotes(const uint8_t *s, size_t start, size_t end);
 size_t bpe_find_entry_sync(const uint8_t *s, size_t start, size_t end, uint8_t entry_marker, int ins);
+int bpe_locate_model_fields(
+    const uint8_t *json, size_t json_len,
+    size_t *vocab_start, size_t *vocab_end, size_t *merges_start, size_t *merges_end,
+    int allow_tail_fast
+);
 
 /* bpe_stack_merge.c */
 int bpe_merge_stack_ids(const BpeModel *m, int32_t *syms, int n);
@@ -550,9 +555,6 @@ int32_t *bpe_slab_alloc_ids(BpeWorkerSlab *slab, int64_t count, int *out_from_sl
 void fbvec_free(FbVec *f);
 int fbvec_push(FbVec *f, int32_t doc, int32_t ins, int64_t b0, int64_t b1, int32_t chunk_id);
 int bpe_merge_long_ids(const BpeModel *m, const int32_t *init_ids, size_t n, IdVec *out);
-int bpe_encode_word_long(
-    const BpeModel *m, BpeWorkerCache *cache, const uint8_t *word, size_t wlen, IdVec *out
-);
 
 /* bpe_encode_sp.c */
 int bpe_encode_segment_sp(
@@ -626,8 +628,8 @@ int bpe_build_chat_labels(
     const int32_t *resp, int32_t resp_len, const int32_t *eos, int32_t n_eos,
     int32_t include_marker, int32_t bound_by_next_start, int32_t eos_fallback_to_end,
     int32_t last_assistant_only, int32_t turn_opener,
-    int32_t inj_opener, int32_t inj_head, int32_t inj_closer, int32_t ignore_index,
-    int32_t num_threads, int32_t *out_labels, uint8_t *out_miss
+    int32_t inj_opener, int32_t inj_head, int32_t inj_closer, int32_t segment_closer,
+    int32_t ignore_index, int32_t num_threads, int32_t *out_labels, uint8_t *out_miss
 );
 
 #endif

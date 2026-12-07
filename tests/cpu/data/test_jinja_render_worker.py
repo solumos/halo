@@ -8,11 +8,12 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-from datasets import ClassLabel, Dataset, Features
+from datasets import ClassLabel, Dataset, Features, Json, List, Value
 from tokenizers import Tokenizer, models, pre_tokenizers
 from transformers import PreTrainedTokenizerFast
 
 from halo.data import jinja_render_worker as worker_mod
+from halo.data.chat_render import render_generation_prompts_batch
 from halo.data.pipeline import preferences as pref_mod
 from halo.data.pipeline import prompt_completion as pc_mod
 from halo.data.preprocessed import chat_tokenization as chat_mod
@@ -413,6 +414,135 @@ def test_jinja_subprocess_offline_grpo_render_matches_batched_and_preserves_colu
     prefix_bad_tok.chat_template = "{{ messages | length }}:{% for m in messages %}{{ m['content'] }}{% endfor %}"
     with pytest.raises(ValueError, match="prefix invariant"):
         pc_mod.render_offline_grpo_split_fast(ds, prefix_bad_tok, num_workers=2)
+
+
+def test_jinja_subprocess_rlvr_online_matches_batched_and_filters_budget(monkeypatch) -> None:
+    """RLVR Online zero-torch subprocess rendering matches render_generation_prompts_batch bit-for-bit across
+    string and message-list prompts, Muse Glimmer template, system prompt, and max_prompt_length filtering."""
+    repo_root = Path(__file__).resolve().parents[3]
+    muse_glimmer_template = (repo_root / "jinja-templates/muse-glimmer/muse-glimmer-reasoning-effort.jinja").read_text(
+        encoding="utf-8"
+    )
+    n_rows = 560
+    sys_prompt = "Be concise."
+    questions = [f"Question {i}: " + ("Explain topic " * (60 if i in (7, 300, 559) else 1)) for i in range(n_rows)]
+    answers = [str(i) for i in range(n_rows)]
+    str_ds = Dataset.from_dict({"question": questions, "answer": answers})
+    conv_ds = Dataset.from_dict(
+        {
+            "prompt": [[{"role": "user", "content": q}] for q in questions],
+            "answer": answers,
+        }
+    )
+    conv_feat = List({"role": Value("string"), "content": Value("string")})
+    out_features = Features({"prompt": Value("string"), "conversation": conv_feat, "answer": Value("string")})
+
+    for tpl in (_CHAT_TEMPLATE, muse_glimmer_template):
+        tokenizer = _build_local_chat_tokenizer()
+        tokenizer.chat_template = tpl
+        for ds_in, p_field in ((str_ds, "question"), (conv_ds, "prompt")):
+            ref_msgs = [[{"role": "system", "content": sys_prompt}, {"role": "user", "content": q}] for q in questions]
+            ref_prompts = render_generation_prompts_batch(tokenizer, ref_msgs, max_prompt_length=80)
+            expected_prompts = [p for p in ref_prompts if p is not None and p.strip()]
+            expected_convs = [m for p, m in zip(ref_prompts, ref_msgs, strict=True) if p is not None and p.strip()]
+            expected_ans = [a for p, a in zip(ref_prompts, answers, strict=True) if p is not None and p.strip()]
+            assert len(expected_prompts) == n_rows - 3
+
+            called = {"count": 0}
+            real_run = worker_mod.run_jinja_render_subprocesses
+
+            def _spy(*args, _real=real_run, _called=called, **kwargs):
+                _called["count"] += 1
+                return _real(*args, **kwargs)
+
+            monkeypatch.setattr(pc_mod, "run_jinja_render_subprocesses", _spy)
+            out_ds = pc_mod.render_rlvr_online_split_fast(
+                ds_in,
+                tokenizer,
+                features=out_features,
+                prompt_field=p_field,
+                answer_field="answer",
+                system_prompt=sys_prompt,
+                max_prompt_length=80,
+                num_workers=2,
+            )
+            assert out_ds is not None
+            assert called["count"] == 1
+            assert out_ds.features == out_features
+            assert out_ds["prompt"] == expected_prompts
+            assert out_ds["conversation"] == expected_convs
+            assert out_ds["answer"] == expected_ans
+
+    # Edge cases: fixed reasoning_effort, random fallback, Json-feature fallback, missing/int answer, 0 kept rows.
+    glimmer_tok = _build_local_chat_tokenizer()
+    glimmer_tok.chat_template = muse_glimmer_template
+    assert (
+        pc_mod.render_rlvr_online_split_fast(
+            str_ds,
+            glimmer_tok,
+            features=out_features,
+            prompt_field="question",
+            reasoning_effort="random",
+            num_workers=2,
+        )
+        is None
+    )
+    json_features = Features({"prompt": Value("string"), "conversation": List(Json()), "answer": Value("string")})
+    assert (
+        pc_mod.render_rlvr_online_split_fast(
+            str_ds, glimmer_tok, features=json_features, prompt_field="question", num_workers=2
+        )
+        is None
+    )
+    no_ans_ds = Dataset.from_dict(
+        {"question": [f"Question {i}" for i in range(n_rows)], "ans_int": list(range(n_rows))}
+    )
+    low_out = pc_mod.render_rlvr_online_split_fast(
+        no_ans_ds,
+        glimmer_tok,
+        features=out_features,
+        prompt_field="question",
+        answer_field="ans_int",
+        reasoning_effort="low",
+        max_prompt_length=80,
+        num_workers=2,
+    )
+    assert low_out is not None
+    assert len(low_out) == n_rows
+    assert low_out["answer"][:3] == ["0", "1", "2"]
+    assert all("Reasoning strength: low" in p for p in low_out["prompt"][:3])
+
+    empty_out = pc_mod.render_rlvr_online_split_fast(
+        str_ds,
+        glimmer_tok,
+        features=out_features,
+        prompt_field="question",
+        max_prompt_length=1,
+        num_workers=2,
+    )
+    assert empty_out is not None
+    assert len(empty_out) == 0
+    assert empty_out.features == out_features
+
+    # Error propagation: image content part in a later worker slice surfaces ValueError.
+    tokenizer_plain = _build_local_chat_tokenizer()
+    bad_prompts = [[{"role": "user", "content": [{"type": "text", "text": f"ok {i}"}]}] for i in range(560)]
+    bad_prompts[-1] = [{"role": "user", "content": [{"type": "image", "image": "img.png"}]}]
+    bad_ds = Dataset.from_dict({"prompt": bad_prompts, "answer": ["0"] * 560})
+    bad_features = Features(
+        {"prompt": Value("string"), "conversation": bad_ds.features["prompt"], "answer": Value("string")}
+    )
+    with pytest.raises(ValueError, match="image content part"):
+        pc_mod.render_rlvr_online_split_fast(
+            bad_ds,
+            tokenizer_plain,
+            features=bad_features,
+            prompt_field="prompt",
+            answer_field="answer",
+            system_prompt=None,
+            max_prompt_length=64,
+            num_workers=2,
+        )
 
 
 if __name__ == "__main__":

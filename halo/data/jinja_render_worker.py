@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import datetime
+import hashlib
 import importlib.util
 import json
 import os
@@ -34,6 +35,7 @@ else:
 _FLAG_LAST_ASSISTANT = 1
 _FLAG_LAST_TOOL_CALL = 2
 _WORKER_SCRIPT = str(Path(__file__).resolve())
+_worker_source_digest: str | None = None
 _SPECIAL_TOKEN_ATTRS = ("bos_token", "eos_token", "pad_token", "unk_token", "sep_token", "cls_token", "mask_token")
 _BASE_RENDER_KWARGS: dict[str, Any] = {
     "tools": None,
@@ -151,26 +153,60 @@ def extract_jinja_render_spec(
     return template_str, specials
 
 
-def extract_slim_arrow_table(dataset: Any) -> pa.Table | None:
-    """Extract a plain ``pa.Table`` from ``dataset`` only when features are plain and row-0 decoding matches."""
+def worker_source_digest() -> str:
+    """Stable SHA-256 digest of this worker script so dataset caches invalidate when worker logic changes."""
+    global _worker_source_digest
+    if _worker_source_digest is None:
+        _worker_source_digest = hashlib.sha256(Path(_WORKER_SCRIPT).read_bytes()).hexdigest()[:16]
+    return _worker_source_digest
+
+
+def _resolve_backing_arrow_table(dataset: Any) -> pa.Table | None:
     if getattr(dataset, "_format_type", None) is not None or getattr(dataset, "_format_kwargs", None):
         return None
-    n_rows = len(dataset)
-    if n_rows == 0:
+    if len(dataset) == 0:
         return None
     features = getattr(getattr(dataset, "info", None), "features", None)
-    if features is None:
-        return None
-    if not all(_is_plain_feature_dict(f) for f in features.to_dict().values()):
+    if features is None or not all(_is_plain_feature_dict(f) for f in features.to_dict().values()):
         return None
     table = getattr(dataset.data, "table", None)
-    if not isinstance(table, pa.Table):
-        schema = getattr(dataset.data, "schema", None)
-        num_cols = getattr(dataset.data, "num_columns", None)
-        if isinstance(schema, pa.Schema) and isinstance(num_cols, int) and hasattr(dataset.data, "column"):
-            table = pa.Table.from_arrays([dataset.data.column(i) for i in range(num_cols)], schema=schema)
+    if isinstance(table, pa.Table):
+        return table
+    schema = getattr(dataset.data, "schema", None)
+    num_cols = getattr(dataset.data, "num_columns", None)
+    if isinstance(schema, pa.Schema) and isinstance(num_cols, int) and hasattr(dataset.data, "column"):
+        return pa.Table.from_arrays([dataset.data.column(i) for i in range(num_cols)], schema=schema)
+    return None
+
+
+def has_plain_arrow_backing(dataset: Any) -> bool:
+    """True when ``dataset`` has plain Arrow features and row-0 matches without materializing ``table.take(indices)``."""
+    table = _resolve_backing_arrow_table(dataset)
+    if table is None:
+        return False
+    n_rows = len(dataset)
+    try:
+        indices = getattr(dataset, "_indices", None)
+        if indices is not None:
+            idx_col = indices.column(0)
+            if len(idx_col) != n_rows:
+                return False
+            row0_table = table.take(idx_col.slice(0, 1))
         else:
-            return None
+            if table.num_rows != n_rows:
+                return False
+            row0_table = table.slice(0, 1)
+        return row0_table.to_pydict() == dataset[0:1]
+    except Exception:
+        return False
+
+
+def extract_slim_arrow_table(dataset: Any) -> pa.Table | None:
+    """Extract a plain ``pa.Table`` from ``dataset`` only when features are plain and row-0 decoding matches."""
+    table = _resolve_backing_arrow_table(dataset)
+    if table is None:
+        return None
+    n_rows = len(dataset)
     try:
         indices = getattr(dataset, "_indices", None)
         if indices is not None:
@@ -364,6 +400,39 @@ def _render_offline_grpo_worker_slice(cfg: dict[str, Any], table: pa.Table, star
     )
 
 
+def _render_rlvr_online_worker_slice(cfg: dict[str, Any], table: pa.Table, start: int, end: int) -> pa.Table:
+    compiled = _compile_jinja_template(cfg["template_str"])
+    render_ctx = {
+        **_BASE_RENDER_KWARGS,
+        **cfg["special_tokens"],
+        **cfg["static_kwargs"],
+        "add_generation_prompt": True,
+    }
+    prompt_field = cfg["prompt_field"]
+    system_prompt = cfg["system_prompt"]
+    strip_bos = cfg["strip_bos_token"]
+    strip_bos_len = len(strip_bos) if strip_bos else 0
+    wire_form_ok = cfg["wire_form_ok"]
+
+    n_rows = end - start
+    raw_prompts = table.slice(start, n_rows).column(prompt_field).to_pylist()
+    rendered: list[str] = []
+    for raw_prompt in raw_prompts:
+        prompt_data = _conv.as_conversation(raw_prompt)
+        if not isinstance(prompt_data, list):
+            raise ValueError(f"Invalid prompt format: {type(prompt_data)}")
+        messages = _conv.fold_system_into_conversation(
+            list(prompt_data), system_prompt, model_supports_system_role=True
+        )
+        _conv.reject_image_content(messages, "generation prompt")
+        prepped = _resolve_worker_conversation(messages, wire_form_ok=wire_form_ok)
+        text = compiled.render(messages=prepped, **render_ctx)
+        if strip_bos and text.startswith(strip_bos):
+            text = text[strip_bos_len:]
+        rendered.append(text)
+    return pa.table({"prompt": pa.array(rendered, type=pa.large_string())})
+
+
 def _reraise_worker_error(worker_id: int, err_path: str, stderr_text: str) -> None:
     if os.path.exists(err_path):
         with open(err_path, "rb") as handle:
@@ -454,6 +523,8 @@ def _worker_entrypoint(cfg_path: str, worker_id: int, out_path: str) -> None:
                 out_table = _render_reward_worker_slice(cfg, table, start, end)
             elif cfg["mode"] == "offline_grpo":
                 out_table = _render_offline_grpo_worker_slice(cfg, table, start, end)
+            elif cfg["mode"] == "rlvr_online":
+                out_table = _render_rlvr_online_worker_slice(cfg, table, start, end)
             else:
                 raise ValueError(f"Unknown Jinja worker mode: {cfg['mode']!r}")
         with pa.OSFile(out_path, "wb") as sink, pa.ipc.new_file(sink, out_table.schema) as writer:

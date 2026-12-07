@@ -746,24 +746,21 @@ def tokenize_chat_split_to_table(
             assert response_token_ids is not None
             sb = span_bounds or SpanBounds()
             inj = sb.injected_block
-            built_labels = (
-                None
-                if sb.segment_closer is not None
-                else build_chat_labels_array(
-                    final_ids,
-                    final_offs,
-                    response_token_ids=response_token_ids,
-                    eos_token_ids=eos_token_ids,
-                    include_marker=bool(eff_policy.get("include_marker", True)),
-                    bound_by_next_start=bool(eff_policy.get("bound_by_next_start", True)),
-                    eos_fallback_to_end=bool(eff_policy.get("eos_fallback_to_end", False)),
-                    turn_opener=sb.turn_opener,
-                    inj_opener=inj.opener if inj is not None else None,
-                    inj_head=inj.head if inj is not None else None,
-                    inj_closer=inj.closer if inj is not None else None,
-                    ignore_index=LABEL_IGNORE_INDEX,
-                    num_threads=num_proc,
-                )
+            built_labels = build_chat_labels_array(
+                final_ids,
+                final_offs,
+                response_token_ids=response_token_ids,
+                eos_token_ids=eos_token_ids,
+                include_marker=bool(eff_policy.get("include_marker", True)),
+                bound_by_next_start=bool(eff_policy.get("bound_by_next_start", True)),
+                eos_fallback_to_end=bool(eff_policy.get("eos_fallback_to_end", False)),
+                turn_opener=sb.turn_opener,
+                inj_opener=inj.opener if inj is not None else None,
+                inj_head=inj.head if inj is not None else None,
+                inj_closer=inj.closer if inj is not None else None,
+                segment_closer=sb.segment_closer,
+                ignore_index=LABEL_IGNORE_INDEX,
+                num_threads=num_proc,
             )
             if built_labels is None:
                 labels_np = _build_python_chat_labels(

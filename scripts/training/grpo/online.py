@@ -18,8 +18,19 @@ from halo.data.conversation import (
     resolve_conversation_feature,
     template_column_kwargs,
 )
-from halo.data.pipeline.coordinated_map import coordinated_map_and_filter
-from halo.data.pipeline.rejected_rows import blank_conversation
+from halo.data.jinja_render_worker import worker_source_digest
+from halo.data.pipeline.coordinated_map import (
+    DATASET_NUM_PROC,
+    coordinated_dataset_transform,
+    coordinated_map_and_filter,
+    get_scratch_cache_dir,
+)
+from halo.data.pipeline.map_cache_key import function_cache_id
+from halo.data.pipeline.prompt_completion import (
+    render_rlvr_online_split_from_spec,
+    resolve_rlvr_online_subprocess_spec,
+)
+from halo.data.pipeline.rejected_rows import blank_conversation, report_rejected_rows
 from halo.data.render_columns import reject_missing_render_column, render_column_checks_across_ranks
 from halo.data.sources.paths import TRAIN_TEST_SPLITS
 from halo.data.vlm_detection import reject_image_columns
@@ -41,7 +52,7 @@ from halo.entrypoints.script import (
     with_distributed_teardown,
 )
 from halo.environments.episodes.reasoning_effort import resolve_reasoning_effort
-from halo.environments.rollout_config import VLLM_BACKEND
+from halo.environments.rollout_config import RANDOM_REASONING_EFFORT, VLLM_BACKEND
 from halo.kernels.selective_log_softmax import scoped_fused_selective_log_softmax
 from halo.model_loading.dtype import resolve_training_dtype
 from halo.model_loading.parallel.frozen_models import (
@@ -59,6 +70,7 @@ from halo.models.moe.family_specs import llama_4_query_scale_start
 from halo.rewards.graders.verifiable import RLVR_GRADERS
 from halo.rewards.trl_reward_functions import ScorerRewardFunction, build_trl_reward_functions
 from halo.runtime.collectives import barrier
+from halo.runtime.consensus import rank_consensus
 from halo.trainers.distillation.sdpg import DistributedSDPGTrainer
 from halo.trainers.grpo.online import DistributedOnlineGRPOTrainer
 from halo.trainers.grpo.rollout.engine_preflight import (
@@ -178,17 +190,78 @@ def rlvr_map_features(args: OnlineGRPOScriptArguments, features: Features) -> Fe
     return Features({"prompt": Value("string"), "conversation": conversation, "answer": Value("string")})
 
 
-def process_dataset(args: OnlineGRPOScriptArguments, tokenizer, ds):
+_DEFAULT_COORDINATED_MAP_AND_FILTER = coordinated_map_and_filter
+
+
+def process_dataset(args: OnlineGRPOScriptArguments, tokenizer, ds, *, dataset_presharded: bool = False):
     """COLLECTIVE: the train and test splits' rows as :func:`build_rlvr_batch_fn` renders them, in the columns of
     :func:`rlvr_map_features` alone, the rows over ``max_prompt_length`` dropped. A split the run does not read is
     left out: it may lack the prompt column."""
     process_for_rlvr = build_rlvr_batch_fn(args, tokenizer)
+    tpl_kwargs = template_column_kwargs(args)
+    can_try_subprocess = (
+        coordinated_map_and_filter is _DEFAULT_COORDINATED_MAP_AND_FILTER
+        and not dataset_presharded
+        and args.reasoning_effort != RANDOM_REASONING_EFFORT
+    )
     processed = {}
     for name in TRAIN_TEST_SPLITS:
         if name not in ds:
             continue
         split = ds[name]
         features = rlvr_map_features(args, split.features)
+        spec = (
+            resolve_rlvr_online_subprocess_spec(
+                split,
+                tokenizer,
+                features=features,
+                prompt_field=args.prompt_field,
+                system_prompt=args.system_prompt,
+                reasoning_effort=args.reasoning_effort,
+                num_workers=DATASET_NUM_PROC,
+                **tpl_kwargs,
+            )
+            if can_try_subprocess
+            else None
+        )
+        if can_try_subprocess and rank_consensus(spec is not None).all_ok:
+            assert spec is not None
+            template_str, special_tokens, _ = spec
+            cache_extras = {
+                "split": name,
+                "tokenizer": tokenizer,
+                "chat_template": template_str,
+                "special_tokens": special_tokens,
+                "system_prompt": args.system_prompt,
+                **tpl_kwargs,
+                "prompt_field": args.prompt_field,
+                "answer_field": args.answer_field,
+                "max_prompt_length": args.max_prompt_length,
+                "reasoning_effort": args.reasoning_effort,
+                "features": features,
+                "render_fn": function_cache_id(render_rlvr_online_split_from_spec),
+                "worker_digest": worker_source_digest(),
+            }
+            rendered_split = coordinated_dataset_transform(
+                split,
+                lambda s=split, sp=spec, f=features: render_rlvr_online_split_from_spec(
+                    s,
+                    tokenizer,
+                    sp,
+                    features=f,
+                    prompt_field=args.prompt_field,
+                    answer_field=args.answer_field,
+                    system_prompt=args.system_prompt,
+                    max_prompt_length=args.max_prompt_length,
+                    reasoning_effort=args.reasoning_effort,
+                    scratch_dir=get_scratch_cache_dir(),
+                ),
+                f"rlvr_online_render_{name}",
+                cache_extras,
+            )
+            report_rejected_rows(len(split), len(rendered_split), "processing (checked via prompt)")
+            processed[name] = rendered_split
+            continue
         # Split by split: the pinned schema names every output column, at the type its own split's prompt holds.
         processed[name] = coordinated_map_and_filter(
             DatasetDict({name: split}),
@@ -199,7 +272,7 @@ def process_dataset(args: OnlineGRPOScriptArguments, tokenizer, ds):
             batched=True,
             cache_key_extras={
                 "system_prompt": args.system_prompt,
-                **template_column_kwargs(args),
+                **tpl_kwargs,
                 "prompt_field": args.prompt_field,
                 "answer_field": args.answer_field,
                 "max_prompt_length": args.max_prompt_length,
@@ -336,7 +409,7 @@ def main():
     peft_config = configure_adapter_training(args, model, model_config, "CAUSAL_LM")
     log_model_info(model, tokenizer)
 
-    processed_ds = process_dataset(args, tokenizer, ds)
+    processed_ds = process_dataset(args, tokenizer, ds, dataset_presharded=dataset_presharded)
 
     train_dataset = processed_ds["train"]
     eval_dataset = processed_ds.get("test", None)

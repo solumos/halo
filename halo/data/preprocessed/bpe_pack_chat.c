@@ -154,6 +154,7 @@ typedef struct {
     int32_t inj_opener;
     int32_t inj_head;
     int32_t inj_closer;
+    int32_t segment_closer;
     int32_t ignore_index;
     int32_t *out_labels;
     uint8_t *out_miss;
@@ -210,6 +211,7 @@ static void *chat_labels_worker(void *arg) {
     int32_t inj_opener = t->inj_opener;
     int32_t inj_head = t->inj_head;
     int32_t inj_closer = t->inj_closer;
+    int32_t seg_closer = t->segment_closer;
     int32_t ignore_index = t->ignore_index;
     int32_t *out_labels = t->out_labels;
     uint8_t *out_miss = t->out_miss;
@@ -312,7 +314,9 @@ static void *chat_labels_worker(void *arg) {
                     if (is_eos_tok(seq[k], eos, n_eos)) { has_any_eos = 1; break; }
                 }
             }
-            int32_t j_start = last_only ? (n_markers - 1) : 0;
+            int32_t j_start = (last_only && seg_closer < 0) ? (n_markers - 1) : 0;
+            int continues = 0;
+            int32_t cur_sp_s = 0;
             for (int32_t j = j_start; j < n_markers; j++) {
                 int32_t start = markers[j];
                 int32_t next_start = (j + 1 < n_markers) ? markers[j + 1] : n;
@@ -325,7 +329,9 @@ static void *chat_labels_worker(void *arg) {
                         if (is_eos_tok(seq[k], eos, n_eos)) { end = k; break; }
                     }
                 }
-                emit_chat_span(seq, lbl, start + offset, end, last_only, &any_valid_end, &last_sp_s, &last_sp_e);
+                int32_t span_s = continues ? cur_sp_s : (start + offset);
+                cur_sp_s = span_s;
+                emit_chat_span(seq, lbl, span_s, end, last_only, &any_valid_end, &last_sp_s, &last_sp_e);
 
                 int32_t stop = end;
                 while (inj_opener >= 0 && stop != -1 && seq[stop] == inj_opener) {
@@ -351,6 +357,21 @@ static void *chat_labels_worker(void *arg) {
                     }
                     emit_chat_span(seq, lbl, resume, stop, last_only, &any_valid_end, &last_sp_s, &last_sp_e);
                 }
+
+                continues = 0;
+                if (end == -1 && seg_closer >= 0 && upper == next_start && next_start < n) {
+                    int32_t content_start = start + m;
+                    if (upper - 1 >= content_start && seq[upper - 1] == seg_closer) {
+                        int opens = (start == 0 || is_eos_tok(seq[start - 1], eos, n_eos) || seq[start - 1] == seg_closer);
+                        if (opens) {
+                            int has_earlier = 0;
+                            for (int32_t k = content_start; k < upper - 1; k++) {
+                                if (seq[k] == seg_closer) { has_earlier = 1; break; }
+                            }
+                            if (!has_earlier) continues = 1;
+                        }
+                    }
+                }
             }
         }
         if (last_only) {
@@ -372,8 +393,8 @@ int bpe_build_chat_labels(
     const int32_t *resp, int32_t resp_len, const int32_t *eos, int32_t n_eos,
     int32_t include_marker, int32_t bound_by_next_start, int32_t eos_fallback_to_end,
     int32_t last_assistant_only, int32_t turn_opener,
-    int32_t inj_opener, int32_t inj_head, int32_t inj_closer, int32_t ignore_index,
-    int32_t num_threads, int32_t *out_labels, uint8_t *out_miss
+    int32_t inj_opener, int32_t inj_head, int32_t inj_closer, int32_t segment_closer,
+    int32_t ignore_index, int32_t num_threads, int32_t *out_labels, uint8_t *out_miss
 ) {
     if (num_rows <= 0) return 0;
     int32_t threads = num_threads > 1 ? num_threads : 1;
@@ -401,6 +422,7 @@ int bpe_build_chat_labels(
         tasks[t].inj_opener = inj_opener;
         tasks[t].inj_head = inj_head;
         tasks[t].inj_closer = inj_closer;
+        tasks[t].segment_closer = segment_closer;
         tasks[t].ignore_index = ignore_index;
         tasks[t].out_labels = out_labels;
         tasks[t].out_miss = out_miss;

@@ -453,6 +453,7 @@ def _configure_chat_pack_signatures(lib: ctypes.CDLL) -> None:
         ctypes.c_int32,
         ctypes.c_int32,
         ctypes.c_int32,
+        ctypes.c_int32,
         c_i32_p,
         c_u8_p,
     ]
@@ -1908,6 +1909,7 @@ def build_chat_labels_array(
     num_threads: int,
     bound_by_next_start: bool = True,
     train_on_last_assistant_only: bool = False,
+    segment_closer: int | None = None,
 ) -> tuple[np.ndarray, np.ndarray] | None:
     """Build completion-only ``int32`` labels and per-row miss flags in C99 pthreads, bit-exact with span rules."""
     lib = _load_native_chat_pack_library()
@@ -1925,7 +1927,7 @@ def build_chat_labels_array(
         return None
     if any(not (0 <= int(t) <= 0x7FFFFFFF) for t in eos_token_ids):
         return None
-    for opt_id in (turn_opener, inj_opener, inj_head, inj_closer):
+    for opt_id in (turn_opener, inj_opener, inj_head, inj_closer, segment_closer):
         if opt_id is not None and not (0 <= int(opt_id) <= 0x7FFFFFFF):
             return None
     resp_arr = np.ascontiguousarray(response_token_ids, dtype=np.int32)
@@ -1949,6 +1951,7 @@ def build_chat_labels_array(
             -1 if inj_opener is None else int(inj_opener),
             -1 if inj_head is None else int(inj_head),
             -1 if inj_closer is None else int(inj_closer),
+            -1 if segment_closer is None else int(segment_closer),
             int(ignore_index),
             int(num_threads),
             out_labels.ctypes.data_as(c_i32_p) if total_ids > 0 else c_i32_p(),

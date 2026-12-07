@@ -456,6 +456,89 @@ def test_c99_chat_labels_matches_python_spans_with_injected_blocks_and_misses() 
                     assert int(got_miss[idx]) == expected_miss, f"Miss row {idx} resp={resp} policy={eff_policy}"
 
 
+def test_c99_chat_labels_segment_closer_matches_python_bit_for_bit() -> None:
+    """C99 bpe_build_chat_labels matches Python resolve_completion_spans bit-for-bit with segment_closer (<|eom|>)."""
+    turn_opener = 10
+    seg_closer = 18
+    inj = InjectedBlock(opener=20, head=21, closer=22)
+    eos_ids = frozenset({19, 20})
+    for seg_closer in (18, 10, 19):
+        span_bounds = SpanBounds(turn_opener=turn_opener, injected_block=inj, segment_closer=seg_closer)
+        for resp in ([10, 11, 12], [10], [10, 10]):
+            base_seqs = [
+                # 2-segment assistant turn (reasoning -> <|eom|> -> final answer -> <|eot|>).
+                [10, 5, 1, 19, *resp, 3, 4, seg_closer, *resp, 6, 7, 19],
+                # 3-segment turn (reasoning -> <|eom|> -> tool call -> <|eom|> -> answer -> <|eot|>).
+                [*resp, 3, seg_closer, *resp, 4, 5, seg_closer, *resp, 6, 19],
+                # Multi-turn: turn 1 complete, turn 2 has 3 segments (exercises last_assistant_only=True chain start).
+                [10, 5, 1, 19, *resp, 2, 19, 10, 5, 2, 19, *resp, 3, seg_closer, *resp, 4, seg_closer, *resp, 7, 19],
+                # Multi-turn: turn 1 complete, turn 2 has 2 segments where segment 2 is truncated (no EOS).
+                [10, 5, 1, 19, *resp, 2, 19, 10, 5, 2, 19, *resp, 3, seg_closer, *resp, 4, 5],
+                # Marker inside text (does not open a message) must NOT merge with following segment.
+                [10, 5, 1, 2, *resp, 3, seg_closer, *resp, 6, 7, 19],
+                # Earlier segment_closer inside segment content must NOT merge.
+                [10, 5, 1, 19, *resp, 3, seg_closer, 4, seg_closer, *resp, 6, 7, 19],
+                # Segment continuation ending in an injected block that resumes.
+                [10, 5, 1, 19, *resp, 3, seg_closer, *resp, 4, 20, 40, 22, 50, 51, 19],
+                # No EOS anywhere in sequence (exercises eos_fallback_to_end=True across continued segments).
+                [*resp, 3, 4, seg_closer, *resp, 6, 7],
+                # Segment closer immediately after response marker (upper - 1 == content_start).
+                [*resp, seg_closer, *resp, 6, 19],
+                # Adjacent / overlapping markers with zero tokens between them.
+                [10, 10, 10, 6, 19],
+            ]
+            seqs = base_seqs * 30  # 300 rows exercises multi-threaded pthreads path.
+            flat_ids = np.asarray([t for s in seqs for t in s], dtype=np.int32)
+            offs = np.empty(len(seqs) + 1, dtype=np.int32)
+            offs[0] = 0
+            np.cumsum([len(s) for s in seqs], out=offs[1:])
+
+            for policy in (PADDED_SPAN_POLICY, PACKED_SPAN_POLICY):
+                for include_marker in (True, False):
+                    for last_only in (False, True):
+                        eff_policy = {**policy, "include_marker": include_marker}
+                        got_labels, got_miss = build_chat_labels_array(
+                            flat_ids,
+                            offs,
+                            response_token_ids=resp,
+                            eos_token_ids=eos_ids,
+                            include_marker=include_marker,
+                            bound_by_next_start=eff_policy["bound_by_next_start"],
+                            eos_fallback_to_end=eff_policy["eos_fallback_to_end"],
+                            train_on_last_assistant_only=last_only,
+                            turn_opener=turn_opener,
+                            inj_opener=inj.opener,
+                            inj_head=inj.head,
+                            inj_closer=inj.closer,
+                            segment_closer=seg_closer,
+                            ignore_index=LABEL_IGNORE_INDEX,
+                            num_threads=4,
+                        )
+                        for idx, seq in enumerate(seqs):
+                            s0, s1 = int(offs[idx]), int(offs[idx + 1])
+                            starts, ends = resolve_completion_spans(
+                                seq,
+                                resp,
+                                eos_ids,
+                                train_on_last_assistant_only=last_only,
+                                span_bounds=span_bounds,
+                                **eff_policy,
+                            )
+                            matched = bool(starts)
+                            if not matched or all(e == -1 for e in ends):
+                                expected_lbl = [LABEL_IGNORE_INDEX] * len(seq)
+                                expected_miss = 2 if matched else 1
+                            else:
+                                expected_lbl = build_span_labels(seq, seq, (starts, ends))
+                                expected_miss = 0
+                            assert got_labels[s0:s1].tolist() == expected_lbl, (
+                                f"Row {idx} seg={seg_closer} resp={resp} policy={eff_policy} last_only={last_only}"
+                            )
+                            assert int(got_miss[idx]) == expected_miss, (
+                                f"Miss row {idx} seg={seg_closer} resp={resp} policy={eff_policy} last_only={last_only}"
+                            )
+
+
 def test_c99_finalize_chat_ids_and_span_miss_warning() -> None:
     """finalize_chat_ids_array prepends BOS, appends closers, filters max_length, and chat path warns on misses."""
     in_ids = np.asarray([1, 2, 3, 4, 5, 6, 7], dtype=np.int32)
