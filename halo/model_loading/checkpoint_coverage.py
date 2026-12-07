@@ -309,6 +309,9 @@ def _try_fast_sharded_cpu_load(model_class, model_name_or_path: str | None, kwar
     try:
         with init_empty_weights(include_buffers=False):
             model = concrete_cls._from_config(config, **build_kwargs)
+        # ``init_empty_weights`` wraps ``register_parameter`` with ``param.to("meta")``, breaking meta-tensor identity
+        # between tied weights (e.g. ``lm_head.weight`` / ``embed_tokens.weight``); re-tie on meta before checking keys.
+        model.tie_weights()
     except Exception:
         return None
 
@@ -323,6 +326,10 @@ def _try_fast_sharded_cpu_load(model_class, model_name_or_path: str | None, kwar
     aliases_by_id: dict[int, list[str]] = defaultdict(list)
     for key, tensor in state.items():
         aliases_by_id[id(tensor)].append(key)
+    # Transformers 5 honors distinct saved weights even when ``tie_word_embeddings=True`` if both keys exist in
+    # ``weight_map``; fall back to stock ``from_pretrained`` rather than tying them to one tensor.
+    if any(sum(k in weight_map for k in aliases) > 1 for aliases in aliases_by_id.values()):
+        return None
     covered_ids = {id(tensor) for key, tensor in state.items() if key in weight_map}
     if any(key not in weight_map and id(tensor) not in covered_ids for key, tensor in state.items()):
         return None
@@ -386,6 +393,17 @@ def _try_fast_sharded_cpu_load(model_class, model_name_or_path: str | None, kwar
     if local_world > 1 and len(active_shards) > 1:
         shift = (local_rank * len(active_shards)) // local_world
         active_shards = active_shards[shift:] + active_shards[:shift]
+    # When more local ranks share fewer shards (e.g. 8 ranks on 2-shard Muse Glimmer 30B), rotate each shard's
+    # sorted item list by sub-shard rank index so peers read distinct byte ranges concurrently.
+    peers_per_shard = max(1, (local_world + max(1, len(active_shards)) - 1) // max(1, len(active_shards)))
+    sub_rank = local_rank % peers_per_shard
+
+    def _ordered_shard_items(shard: str):
+        items = sorted(by_shard[shard], key=lambda it: it[4])
+        if peers_per_shard > 1 and len(items) > peers_per_shard:
+            item_shift = (sub_rank * len(items)) // peers_per_shard
+            return items[item_shift:] + items[:item_shift]
+        return items
 
     workers = min(_MAX_CPU_PREAD_WORKERS, max(2, available_cpu_count() // local_world))
 
@@ -413,7 +431,7 @@ def _try_fast_sharded_cpu_load(model_class, model_name_or_path: str | None, kwar
                     shard_path = os.path.join(local_dir, shard)
                     if advise_pool is not None and idx + 1 < len(active_shards):
                         advise_pool.submit(advise_willneed, os.path.join(local_dir, active_shards[idx + 1]))
-                    items = sorted(by_shard[shard], key=lambda it: it[4])
+                    items = _ordered_shard_items(shard)
                     fd = os.open(shard_path, os.O_RDONLY)
                     try:
                         for keys, src_dtype, target_dtype, shape, abs_off, _nbytes, is_param, req_grad in items:
@@ -452,7 +470,7 @@ def _try_fast_sharded_cpu_load(model_class, model_name_or_path: str | None, kwar
                     shard_path = os.path.join(local_dir, shard)
                     if advise_pool is not None and idx + 1 < len(active_shards):
                         advise_pool.submit(advise_willneed, os.path.join(local_dir, active_shards[idx + 1]))
-                    items = sorted(by_shard[shard], key=lambda it: it[4])
+                    items = _ordered_shard_items(shard)
                     fd = os.open(shard_path, os.O_RDONLY)
                     futures = []
                     try:

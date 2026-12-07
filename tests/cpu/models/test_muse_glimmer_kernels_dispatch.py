@@ -7,7 +7,7 @@ from __future__ import annotations
 import copy
 import inspect
 import re
-from types import SimpleNamespace
+from types import MethodType, SimpleNamespace
 
 import pytest
 import torch
@@ -470,14 +470,17 @@ def test_warmup_hints_scope_prunes_fa4_varlen_and_vision_and_unpad_scatter_parit
     assert any(not k.causal for k in cute_all.compiled)
 
     cute_scoped = install_compile_counting_cute(monkeypatch)
-    with warmup_hints_scope(use_peft=True, lora_rank=64, has_images=False, needs_varlen=False):
+    with warmup_hints_scope(use_peft=True, lora_rank=64, has_images=False, needs_varlen=False, needs_no_grad=False):
         assert current_warmup_hints().use_peft is True
         assert current_warmup_hints().lora_rank == 64
+        assert current_warmup_hints().needs_no_grad is False
         warm_fa4_kernels(model, dtype=torch.bfloat16, device=torch.device("cpu"))
     assert current_warmup_hints().use_peft is None
     assert cute_scoped.compiled
     assert not any(k.varlen for k in cute_scoped.compiled)
     assert not any(not k.causal for k in cute_scoped.compiled)
+    assert not any(not k.backward and not k.lse for k in cute_scoped.compiled)
+    assert any(not k.backward and not k.lse for k in cute_all.compiled)
 
     # _UnpadScatter forward + backward and gather_unpad_rotary exactness on left/right padded masks.
     torch.manual_seed(23)
@@ -571,6 +574,106 @@ def test_tp_sharded_full_head_guard_and_parallel_shard_open(tmp_path):
     plans_bad = [WeightPlan(WeightAction.REPLICATE, wmap_bad[k], k, k) for k in expected]
     with pytest.raises(FileNotFoundError):
         SafetensorsWeightLoader(str(tmp_path), wmap_bad, device="cpu").load_into_model(_M(), plans_bad)
+
+
+def test_extract_tp_colwise_group_accepts_local_linears_and_rejects_unsafe():
+    """_extract_tp_colwise_group accepts bias-free, hook-free, ungathered 1-D Shard(0) local_linears colwise linears
+    sharing one TP group, and rejects gathered, hooked, biased, 2-D FSDP+TP, mismatched-group, or plain linears."""
+
+    class Shard:
+        def __init__(self, dim: int):
+            self.dim = dim
+
+    class Replicate:
+        pass
+
+    class _FakeGroup:
+        pass
+
+    class _FakeMesh:
+        def __init__(self, group, *, ndim: int = 1, size: int = 2):
+            self._group = group
+            self.ndim = ndim
+            self._size = size
+
+        def size(self) -> int:
+            return self._size
+
+        def get_group(self):
+            return self._group
+
+    class _FakeDTensorWeight(torch.Tensor):
+        @staticmethod
+        def __new__(cls, local: torch.Tensor, mesh, placements):
+            obj = torch.Tensor._make_subclass(cls, local, require_grad=local.requires_grad)
+            obj._local_tensor = local
+            obj.device_mesh = mesh
+            obj.placements = placements
+            return obj
+
+        def to_local(self) -> torch.Tensor:
+            return self._local_tensor
+
+    class _FakeCudaInput:
+        is_cuda = True
+        dtype = torch.bfloat16
+
+    class _FakeSumGrad:
+        @staticmethod
+        def apply(x, group):
+            return x
+
+    def _make_fake_local_fwd():
+        # Match local_linears.py's module name + SumGradAcrossGroup global contract without importing torch.distributed.
+        ns = {"SumGradAcrossGroup": _FakeSumGrad}
+        exec("def forward(linear, x):\n    return x\n", ns)
+        fn = ns["forward"]
+        fn.__module__ = "halo.distributed.tensor_parallel.local_linears"
+        return fn
+
+    g1, g2 = _FakeGroup(), _FakeGroup()
+    m1 = _FakeMesh(g1, ndim=1, size=2)
+    m2 = _FakeMesh(g2, ndim=1, size=2)
+    m2d = _FakeMesh(g1, ndim=2, size=2)
+    fwd_fn = _make_fake_local_fwd()
+
+    shard0 = (Shard(0),)
+
+    def _build_proj(mesh=m1, placements=shard0, *, shard_size=2, bias=False, local_fwd=True):
+        lin = nn.Linear(8, 4, bias=bias, dtype=torch.bfloat16)
+        local = lin.weight.detach().clone().requires_grad_(True)
+        lin._parameters["weight"] = _FakeDTensorWeight(local, mesh, placements)
+        if local_fwd:
+            lin.forward = MethodType(fwd_fn, lin)
+        if shard_size is not None:
+            setattr(lin, TP_OUTPUT_SHARD_SIZE_ATTR, shard_size)
+        return lin, local
+
+    x_cuda = _FakeCudaInput()
+    p1, l1 = _build_proj()
+    p2, l2 = _build_proj()
+    res = family._extract_tp_colwise_group(x_cuda, (p1, p2))
+    assert res is not None
+    sg, grp, lws = res
+    assert sg is _FakeSumGrad and grp is g1 and len(lws) == 2 and lws[0] is l1 and lws[1] is l2
+
+    # Rejects CPU input, gathered colwise (shard_size=1), bias, hooks, 2-D FSDP+TP mesh, Shard(1)/Replicate,
+    # mismatched TP group, mismatched mesh size, and non-local_linears forward.
+    assert family._extract_tp_colwise_group(torch.zeros(2, 8, dtype=torch.bfloat16), (p1, p2)) is None
+    assert family._extract_tp_colwise_group(x_cuda, (p1, _build_proj(shard_size=1)[0])) is None
+    assert family._extract_tp_colwise_group(x_cuda, (p1, _build_proj(bias=True)[0])) is None
+    assert family._extract_tp_colwise_group(x_cuda, (p1, _build_proj(mesh=m2d)[0])) is None
+    assert family._extract_tp_colwise_group(x_cuda, (p1, _build_proj(placements=(Shard(1),))[0])) is None
+    assert family._extract_tp_colwise_group(x_cuda, (p1, _build_proj(placements=(Replicate(),))[0])) is None
+    assert family._extract_tp_colwise_group(x_cuda, (p1, _build_proj(mesh=m2)[0])) is None
+    assert family._extract_tp_colwise_group(x_cuda, (p1, _build_proj(mesh=_FakeMesh(g1, size=4))[0])) is None
+    assert family._extract_tp_colwise_group(x_cuda, (p1, _build_proj(local_fwd=False)[0])) is None
+
+    h = p2.register_forward_hook(lambda _m, _i, o: o)
+    try:
+        assert family._extract_tp_colwise_group(x_cuda, (p1, p2)) is None
+    finally:
+        h.remove()
 
 
 if __name__ == "__main__":

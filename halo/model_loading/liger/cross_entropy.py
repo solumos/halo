@@ -45,7 +45,12 @@ from transformers.models.muse_spark import modeling_muse_spark
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX, chunked_token_sum, cross_entropy_sum, logit_chunk_rows
 from halo.kernels.lowp.frozen_bank import evict_persistent_for_headroom
 from halo.kernels.muse_glimmer import fused_scale_softcap, scatter_active_rows
-from halo.kernels.selective_log_softmax import register_zero_padded_logits, warm_selective_log_softmax_kernels
+from halo.kernels.selective_log_softmax import (
+    build_compact_logits,
+    is_compact_full_logits_enabled,
+    register_zero_padded_logits,
+    warm_selective_log_softmax_kernels,
+)
 from halo.kernels.triton_launch import launch_triton_kernel, try_direct_launch
 from halo.models.attention.backend_setup import (
     ensure_flash_mask_memo,
@@ -62,6 +67,7 @@ from halo.models.head_transform import HeadTransform, resolve_head_transform, re
 from halo.models.introspection.config_access import get_config_field
 from halo.models.introspection.unwrapping import base_transformers_model
 from halo.models.kernel_warmups import current_warmup_hints, register_kernel_warmup
+from halo.models.moe.config_fields import has_routed_experts
 from halo.models.upstream.upstream_guard import resolve_cache_name, takes_legacy_cache_names
 
 # Captured before any patch so the CPU / unsupported-kwarg fallback below cannot recurse.
@@ -3680,10 +3686,26 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
                 else:
                     logits = transform.scale_logits(raw_logits)
                 if use_active_head_compact:
-                    logits = scatter_active_rows(logits, active_idx, inv_idx, total_kept_rows).view(
-                        kept_hidden_states.shape[0], kept_hidden_states.shape[1], -1
-                    )
-                    register_zero_padded_logits(logits, kept_mask)
+                    if (
+                        labels is None
+                        and shift_labels is None
+                        and not use_cache
+                        and cache is None
+                        and is_compact_full_logits_enabled()
+                        and logits.is_cuda
+                        and logits.ndim == 2
+                    ):
+                        logits = build_compact_logits(
+                            logits,
+                            active_idx,
+                            inv_idx.view(kept_hidden_states.shape[0], kept_hidden_states.shape[1]),
+                            scatter_fn=scatter_active_rows,
+                        )
+                    else:
+                        logits = scatter_active_rows(logits, active_idx, inv_idx, total_kept_rows).view(
+                            kept_hidden_states.shape[0], kept_hidden_states.shape[1], -1
+                        )
+                        register_zero_padded_logits(logits, kept_mask)
             else:
                 unpad_info.clear()
                 logits = transform.project(self.lm_head, kept_hidden_states)
@@ -4061,10 +4083,11 @@ def warm_softcap_ce_kernels(model: nn.Module) -> None:
     if vocab_size < 1:
         return
     units: list[Callable[[], None]] = []
+    warm_no_grad = (hints.needs_no_grad is not False) or has_routed_experts(getattr(base, "config", None))
     if hints.needs_full_logits is True and hints.uses_head_ce is False:
 
-        def _warm_selective_lsm(dev=device, dt=dtype, v=vocab_size):
-            warm_selective_log_softmax_kernels(dev, dt, v)
+        def _warm_selective_lsm(dev=device, dt=dtype, v=vocab_size, wng=warm_no_grad):
+            warm_selective_log_softmax_kernels(dev, dt, v, warm_no_grad=wng)
 
         units.append(_warm_selective_lsm)
 
@@ -4080,52 +4103,74 @@ def warm_softcap_ce_kernels(model: nn.Module) -> None:
     logit_scale = 1.0 if transform.logit_scale is None else float(transform.logit_scale)
     can_single_pass = softcap <= 45.0 and vocab_size <= (1 << 20) and dtype in (torch.bfloat16, torch.float32)
     warm_ce = hints.uses_head_ce is not False
-    warm_frozen = warm_ce and hints.use_peft is not False and can_single_pass
-    warm_trainable = warm_ce and (hints.use_peft is not True or not can_single_pass)
-    if warm_frozen:
-        v_sp = min(_SOFTCAP_CE_SINGLE_PASS_BLOCK_SIZE, triton.next_power_of_2(vocab_size))
+    is_tp_head = _is_tp_sharded_full_head(head)
+    acc_choices = (False,) if hints.return_token_accuracy is False else (False, True)
 
-        def _warm_single_pass(v=v_sp, sc=softcap, ls=logit_scale, dev=device, dt=dtype):
-            x = torch.zeros((4, 64), device=dev, dtype=dt, requires_grad=True)
-            wt = torch.zeros((v, 64), device=dev, dtype=dt)
-            y = torch.tensor([-100, 0, min(1, v - 1), min(2, v - 1)], device=dev, dtype=torch.long)
-            for ret_acc in (False, True):
-                loss, _, _ = _SyncFreeFusedLinearCrossEntropy.apply(
-                    x, wt, y, None, LABEL_IGNORE_INDEX, "mean", sc, torch.float32, ret_acc, False, ls
-                )
-                torch.autograd.grad(loss, (x,))
+    if warm_ce and is_tp_head:
+        v_tp = min(_SOFTCAP_CE_BLOCK_SIZE, triton.next_power_of_2(vocab_size))
 
-        units.append(_warm_single_pass)
+        def _warm_tp_inplace(v=v_tp, sc=softcap, ls=logit_scale, dev=device, dt=dtype, accs=acc_choices):
+            y = torch.tensor([LABEL_IGNORE_INDEX, 0, min(1, v - 1), min(2, v - 1)], device=dev, dtype=torch.long)
+            for ret_acc in accs:
+                for compute_grad in (True, False):
+                    z = torch.zeros((4, v), device=dev, dtype=dt, requires_grad=compute_grad)
+                    loss_sum, _ = _FusedSoftcapCEInplace.apply(z, y, ls, sc, LABEL_IGNORE_INDEX, ret_acc, compute_grad)
+                    if compute_grad:
+                        torch.autograd.grad(loss_sum, (z,))
 
-    if warm_trainable:
-        v_bd = min(_SOFTCAP_CE_BLOCK_SIZE, triton.next_power_of_2(vocab_size))
+        units.append(_warm_tp_inplace)
+    else:
+        warm_frozen = warm_ce and hints.use_peft is not False and can_single_pass
+        warm_trainable = warm_ce and (hints.use_peft is not True or not can_single_pass)
+        if warm_frozen:
+            v_sp = min(_SOFTCAP_CE_SINGLE_PASS_BLOCK_SIZE, triton.next_power_of_2(vocab_size))
 
-        def _warm_bounded(v=v_bd, sc=softcap, ls=logit_scale, dev=device, dt=dtype):
-            x = torch.zeros((4, 64), device=dev, dtype=dt, requires_grad=True)
-            wt = torch.zeros((v, 64), device=dev, dtype=dt, requires_grad=True)
-            y = torch.tensor([-100, 0, min(1, v - 1), min(2, v - 1)], device=dev, dtype=torch.long)
-            for reduction, ret_acc, ret_pred in (
-                ("mean", False, False),
-                ("mean", True, False),
-                ("sum", False, True),
-            ):
-                loss, _, _ = _SyncFreeFusedLinearCrossEntropy.apply(
-                    x, wt, y, None, LABEL_IGNORE_INDEX, reduction, sc, torch.float32, ret_acc, ret_pred, ls
-                )
-                torch.autograd.grad(loss, (x, wt))
+            def _warm_single_pass(v=v_sp, sc=softcap, ls=logit_scale, dev=device, dt=dtype, accs=acc_choices):
+                x = torch.zeros((4, 64), device=dev, dtype=dt, requires_grad=True)
+                wt = torch.zeros((v, 64), device=dev, dtype=dt)
+                y = torch.tensor([-100, 0, min(1, v - 1), min(2, v - 1)], device=dev, dtype=torch.long)
+                for ret_acc in accs:
+                    loss, _, _ = _SyncFreeFusedLinearCrossEntropy.apply(
+                        x, wt, y, None, LABEL_IGNORE_INDEX, "mean", sc, torch.float32, ret_acc, False, ls
+                    )
+                    torch.autograd.grad(loss, (x,))
 
-        units.append(_warm_bounded)
+            units.append(_warm_single_pass)
+
+        if warm_trainable:
+            v_bd = min(_SOFTCAP_CE_BLOCK_SIZE, triton.next_power_of_2(vocab_size))
+
+            def _warm_bounded(v=v_bd, sc=softcap, ls=logit_scale, dev=device, dt=dtype, accs=acc_choices):
+                x = torch.zeros((4, 64), device=dev, dtype=dt, requires_grad=True)
+                wt = torch.zeros((v, 64), device=dev, dtype=dt, requires_grad=True)
+                y = torch.tensor([-100, 0, min(1, v - 1), min(2, v - 1)], device=dev, dtype=torch.long)
+                combos = [("mean", False, False), ("sum", False, True)]
+                if True in accs:
+                    combos.append(("mean", True, False))
+                for reduction, ret_acc, ret_pred in combos:
+                    loss, _, _ = _SyncFreeFusedLinearCrossEntropy.apply(
+                        x, wt, y, None, LABEL_IGNORE_INDEX, reduction, sc, torch.float32, ret_acc, ret_pred, ls
+                    )
+                    torch.autograd.grad(loss, (x, wt))
+
+            units.append(_warm_bounded)
 
     if logit_scale != 1.0 and hints.needs_full_logits is not False:
 
-        def _warm_scale_softcap(sc=softcap, ls=logit_scale, dev=device, dt=dtype):
+        def _warm_scale_softcap(sc=softcap, ls=logit_scale, dev=device, dt=dtype, wng=warm_no_grad):
             z = torch.zeros((2, 64), device=dev, dtype=dt, requires_grad=True)
             out = fused_scale_softcap(z, ls, sc, inplace=False)
             torch.autograd.grad(out.sum(), (z,))
             z2 = torch.zeros((2, 64), device=dev, dtype=dt, requires_grad=True)
             out2 = fused_scale_softcap(z2 * 1.0, ls, sc, inplace=True)
             torch.autograd.grad(out2.sum(), (z2,))
-            _build_active_row_maps_sync_free(torch.tensor([True, False], device=dev), 1)
+            if wng:
+                with torch.no_grad():
+                    fused_scale_softcap(z.detach(), ls, sc, inplace=False)
+            active_idx, inv_idx = _build_active_row_maps_sync_free(torch.tensor([True, False], device=dev), 1)
+            src = torch.zeros((1, 64), device=dev, dtype=dt, requires_grad=True)
+            out_s = scatter_active_rows(src, active_idx, inv_idx, 2)
+            torch.autograd.grad(out_s.sum(), (src,))
 
         units.append(_warm_scale_softcap)
 

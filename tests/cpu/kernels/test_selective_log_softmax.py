@@ -6,6 +6,9 @@ from __future__ import annotations
 
 import pytest
 import torch
+import torch.nn.functional as F
+from torch.utils import _pytree as torch_pytree
+from transformers.modeling_outputs import CausalLMOutputWithPast
 from trl.trainer import grpo_trainer as trl_grpo_mod
 from trl.trainer import utils as trl_utils
 from trl.trainer.utils import selective_log_softmax as trl_selective_log_softmax
@@ -65,6 +68,90 @@ def test_scoped_binding_rebinds_trainer_and_restores_on_exception(monkeypatch):
         assert trl_grpo_mod.selective_log_softmax is not trl_selective_log_softmax
         assert trl_utils.selective_log_softmax is trl_selective_log_softmax
     assert trl_grpo_mod.selective_log_softmax is trl_selective_log_softmax
+
+
+def test_compact_logits_slicing_pytree_materialization_and_scope(monkeypatch):
+    """_CompactLogits slices O(1) without scattering, exposes _compact as its sole pytree leaf (for FSDP2
+    post-forward hooks and Halo lockstep backward cleanup), transparently materializes on non-slice ops, and
+    scoped_compact_full_logits resets cleanly even on exception."""
+    monkeypatch.setenv("HALO_FUSED_SELECTIVE_LOG_SOFTMAX", "1")
+    assert not slsm.is_compact_full_logits_enabled()
+    with slsm.scoped_compact_full_logits():
+        assert slsm.is_compact_full_logits_enabled()
+        monkeypatch.setenv("HALO_FUSED_SELECTIVE_LOG_SOFTMAX", "0")
+        assert not slsm.is_compact_full_logits_enabled()
+        monkeypatch.setenv("HALO_FUSED_SELECTIVE_LOG_SOFTMAX", "1")
+    assert not slsm.is_compact_full_logits_enabled()
+
+    with pytest.raises(RuntimeError, match="compact-boom"):
+        with slsm.scoped_compact_full_logits():
+            assert slsm.is_compact_full_logits_enabled()
+            raise RuntimeError("compact-boom")
+    assert not slsm.is_compact_full_logits_enabled()
+
+    torch.manual_seed(11)
+    bsz, full_seq, vocab = 2, 9, 17
+    mask = torch.tensor(
+        [[1, 1, 1, 1, 1, 0, 0, 0, 0], [0, 0, 1, 1, 1, 1, 1, 1, 1]],
+        dtype=torch.bool,
+    )
+    active_idx = torch.nonzero(mask.reshape(-1), as_tuple=False).flatten()
+    inv_idx = torch.full((bsz * full_seq,), -1, dtype=torch.int32)
+    inv_idx[active_idx] = torch.arange(active_idx.numel(), dtype=torch.int32)
+    compact = torch.randn(active_idx.numel(), vocab, dtype=torch.float32, requires_grad=True)
+
+    scatter_calls = 0
+
+    def _cpu_scatter(src: torch.Tensor, a_idx: torch.Tensor, _inv: torch.Tensor, total: int) -> torch.Tensor:
+        nonlocal scatter_calls
+        scatter_calls += 1
+        out = src.new_zeros((total, src.shape[-1]))
+        out[a_idx] = src
+        return out
+
+    wrapped = slsm.build_compact_logits(compact, active_idx, inv_idx.view(bsz, full_seq), scatter_fn=_cpu_scatter)
+    assert wrapped.shape == (bsz, full_seq, vocab)
+    assert wrapped.size(1) == full_seq and wrapped.numel() == bsz * full_seq * vocab
+    assert wrapped.dtype == torch.float32 and wrapped.requires_grad
+
+    # O(1) chained sequence slices and detach() must never trigger scatter_fn.
+    s1 = wrapped[:, :-1, :]
+    s2 = s1[:, -6:]
+    assert isinstance(s2, slsm._CompactLogits)
+    assert s2.shape == (bsz, 6, vocab)
+    assert s2._t_start == 2 and s2._t_end == 8
+    assert isinstance(s2.detach(), slsm._CompactLogits) and not s2.detach().requires_grad
+    empty_s = s2[:, 5:2, :]
+    assert isinstance(empty_s, slsm._CompactLogits) and empty_s.shape == (bsz, 0, vocab)
+    assert scatter_calls == 0
+
+    # PyTorch pytree integration (used by FSDP2 post-forward and Halo _attach_backward_cleanup):
+    # _compact must be the sole Tensor leaf inside CausalLMOutputWithPast, and tree_map must preserve _CompactLogits.
+    out_obj = CausalLMOutputWithPast(logits=wrapped)
+    leaves = torch_pytree.tree_leaves(out_obj)
+    assert len(leaves) == 1 and leaves[0] is compact
+    mapped = torch_pytree.tree_map(lambda t: t * 2.0, out_obj)
+    assert isinstance(mapped.logits, slsm._CompactLogits)
+    assert scatter_calls == 0
+
+    # Transparent materialization on torch functions, tensor methods, arithmetic, and CPU selective_log_softmax.
+    dense_ref = torch.zeros(bsz * full_seq, vocab)
+    dense_ref[active_idx] = compact.detach()
+    dense_slice = dense_ref.view(bsz, full_seq, vocab)[:, 2:8, :]
+
+    assert torch.allclose(s2 + 1.0, dense_slice + 1.0)
+    assert torch.allclose(s2.float(), dense_slice)
+    assert torch.allclose(F.log_softmax(s2, dim=-1), F.log_softmax(dense_slice, dim=-1))
+    assert scatter_calls == 3
+
+    # Backward through materialized CPU fallback reaches compact cleanly with exact zero grad outside the slice.
+    idx = torch.randint(0, vocab, (bsz, 6), dtype=torch.long)
+    logps = slsm.fused_selective_log_softmax(s2, idx)
+    logps.sum().backward()
+    assert compact.grad is not None
+    t_coords = active_idx % full_seq
+    outside = (t_coords < 2) | (t_coords >= 8)
+    assert outside.any() and not compact.grad[outside].any()
 
 
 if __name__ == "__main__":

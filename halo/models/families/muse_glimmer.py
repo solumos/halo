@@ -44,6 +44,7 @@ from halo.models.attention.backend_setup import (
     resolve_direct_flash_call,
     scatter_unpad_hidden,
 )
+from halo.models.attention.layout import TP_OUTPUT_SHARD_SIZE_ATTR
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.kernel_warmups import current_warmup_hints, register_kernel_warmup
 from halo.models.upstream.upstream_guard import takes_legacy_cache_names, verify_upstream_parameters
@@ -754,6 +755,57 @@ def _project_multi_lora(
     return _FusedMultiProjLoRA.apply(x, scales, len(frozen_w), *base_w, *lora_a, *lora_b, *frozen_w)
 
 
+def _extract_tp_colwise_group(
+    x: torch.Tensor, projs: tuple[nn.Module, ...]
+) -> tuple[object, object, tuple[torch.Tensor, ...]] | None:
+    """When every projection in ``projs`` is a bias-free, hook-free, ungathered colwise TP linear installed by
+    ``local_linears`` on the same 1-D TP mesh (already FSDP2-unsharded), return ``(sum_grad_cls, tp_group,
+    local_weights)`` so the caller runs one shared backward AllReduce instead of one per projection."""
+    if not x.is_cuda or torch.is_autocast_enabled("cuda") or torch.compiler.is_compiling():
+        return None
+    tp_group = None
+    sum_grad_cls = None
+    local_weights: list[torch.Tensor] = []
+    for p in projs:
+        shard_size = getattr(p, TP_OUTPUT_SHARD_SIZE_ATTR, 1)
+        if type(p) is not nn.Linear or p.bias is not None or _has_any_hooks(p) or shard_size <= 1:
+            return None
+        fwd = vars(p).get("forward")
+        fn = getattr(fwd, "__func__", None)
+        if fn is None or getattr(fn, "__module__", "") != "halo.distributed.tensor_parallel.local_linears":
+            return None
+        sg = fn.__globals__.get("SumGradAcrossGroup")
+        if sg is None or not hasattr(sg, "apply"):
+            return None
+        w = p.weight
+        w_mesh = getattr(w, "device_mesh", None)
+        placements = getattr(w, "placements", None)
+        if (
+            not hasattr(w, "_local_tensor")
+            or not hasattr(w, "to_local")
+            or not w.is_cuda
+            or w_mesh is None
+            or w_mesh.ndim != 1
+            or w_mesh.size() != shard_size
+            or placements is None
+            or len(placements) != 1
+            or type(placements[0]).__name__ != "Shard"
+            or getattr(placements[0], "dim", None) != 0
+            or w.dtype != x.dtype
+        ):
+            return None
+        group = w_mesh.get_group()
+        if tp_group is None:
+            tp_group = group
+            sum_grad_cls = sg
+        elif group is not tp_group or sg is not sum_grad_cls:
+            return None
+        local_weights.append(w.to_local())
+    if tp_group is None or sum_grad_cls is None:
+        return None
+    return sum_grad_cls, tp_group, tuple(local_weights)
+
+
 def _can_stack_linears(x: torch.Tensor, projs: tuple[nn.Module, ...], *, min_rows: int) -> bool:
     """True when plain bias-free CUDA linears can share one stacked GEMM (FSDP2-reshard safe, TP-safe)."""
     if not x.is_cuda or (x.numel() // x.shape[-1]) < min_rows or torch.is_autocast_enabled("cuda"):
@@ -830,6 +882,14 @@ def _mlp_forward(self, x: torch.Tensor) -> torch.Tensor:
     ):
         packed = _FusedStackedLinear.apply(x, self.gate_proj.weight, self.up_proj.weight)
         return self.down_proj(_SILU_MUL.packed(packed))
+    tp_mlp = _extract_tp_colwise_group(x, (self.gate_proj, self.up_proj))
+    if tp_mlp is not None:
+        sum_grad_cls, tp_group, (lw_gate, lw_up) = tp_mlp
+        x_tp = sum_grad_cls.apply(x, tp_group)
+        if (x_tp.numel() // x_tp.shape[-1]) >= _FUSED_MLP_STACK_MIN_ROWS and lw_gate.shape == lw_up.shape:
+            packed = _FusedStackedLinear.apply(x_tp, lw_gate, lw_up)
+            return self.down_proj(_SILU_MUL.packed(packed))
+        return self.down_proj(_SILU_MUL(F.linear(x_tp, lw_gate), F.linear(x_tp, lw_up)))
     gate = self.gate_proj(x)
     up = self.up_proj(x)
     if gate.dtype in _SUPPORTED_DTYPES and up.dtype == gate.dtype:
@@ -896,6 +956,14 @@ def _project_attn_qkv_gate(
         weights = (module.q_proj.weight, module.k_proj.weight, module.v_proj.weight, module.gate_proj.weight)
         packed = _FusedStackedLinear.apply(hidden_states, *weights)
         return packed.split(tuple(w.shape[0] for w in weights), dim=-1)
+    tp_attn = _extract_tp_colwise_group(hidden_states, (module.q_proj, module.k_proj, module.v_proj, module.gate_proj))
+    if tp_attn is not None:
+        sum_grad_cls, tp_group, local_weights = tp_attn
+        x_tp = sum_grad_cls.apply(hidden_states, tp_group)
+        if (x_tp.numel() // x_tp.shape[-1]) >= _FUSED_ATTN_STACK_MIN_ROWS:
+            packed = _FusedStackedLinear.apply(x_tp, *local_weights)
+            return packed.split(tuple(w.shape[0] for w in local_weights), dim=-1)
+        return tuple(F.linear(x_tp, lw) for lw in local_weights)
     return (
         module.q_proj(hidden_states),
         module.k_proj(hidden_states),
@@ -1737,6 +1805,10 @@ def warm_muse_glimmer(model: nn.Module) -> None:
                 if n_q > 0 and n_k > 0:
                     _bucket(dev, q_w.dtype)[3].add((n_q, n_k, module.head_dim, float(module.qk_norm.eps)))
 
+    warm_no_grad = hints.needs_no_grad is not False
+    # Under run-scoped WarmupHints, warm_softcap_ce_kernels already warms fused_scale_softcap when needed; skip the
+    # duplicate compile here while keeping standalone warm_muse_glimmer calls self-contained.
+    warm_softcap = hints.needs_full_logits is None
     units = []
     for (device, dtype), (sandwich, post_res, centered, attn_heads, flags) in sorted(by_device.items(), key=str):
         if hints.use_peft is True:
@@ -1756,13 +1828,16 @@ def warm_muse_glimmer(model: nn.Module) -> None:
                 post_res,
                 warm_trainable=warm_train,
                 warm_frozen=warm_frozen,
-                warm_softcap=(hints.needs_full_logits is not False),
+                warm_softcap=warm_softcap,
+                warm_no_grad=warm_no_grad,
             )
         )
         for hidden, eps in sorted(centered):
             if hidden <= MAX_SINGLE_PASS_NORM:
 
-                def _warm_centered(h=hidden, e=eps, dev=device, dt=dtype, wt=warm_train, wf=warm_frozen):
+                def _warm_centered(
+                    h=hidden, e=eps, dev=device, dt=dtype, wt=warm_train, wf=warm_frozen, wng=warm_no_grad
+                ):
                     x = torch.zeros(1, h, device=dev, dtype=dt, requires_grad=True)
                     w = torch.zeros(h, device=dev, dtype=dt, requires_grad=True)
                     if wt:
@@ -1771,14 +1846,15 @@ def warm_muse_glimmer(model: nn.Module) -> None:
                     if wf:
                         out_f = centered_rms_norm(x, w.detach(), e)
                         torch.autograd.grad(out_f, (x,), torch.ones_like(out_f))
-                    with torch.no_grad():
-                        centered_rms_norm(x, w, e)
+                    if wng:
+                        with torch.no_grad():
+                            centered_rms_norm(x, w, e)
 
                 units.append(_warm_centered)
         rope_batches = (1,) if hints.max_batch_size == 1 else (1, 2)
         for n_q, n_k, hd, eps in sorted(attn_heads):
 
-            def _warm_rope(nq=n_q, nk=n_k, d=hd, e=eps, dev=device, dt=dtype, batches=rope_batches):
+            def _warm_rope(nq=n_q, nk=n_k, d=hd, e=eps, dev=device, dt=dtype, batches=rope_batches, wng=warm_no_grad):
                 cos = torch.ones(1, 1, d, device=dev, dtype=dt)
                 sin = torch.zeros(1, 1, d, device=dev, dtype=dt)
                 for batch in batches:
@@ -1786,16 +1862,18 @@ def warm_muse_glimmer(model: nn.Module) -> None:
                     k = torch.zeros(batch, 1, nk, d, device=dev, dtype=dt, requires_grad=True)
                     qo, ko = qk_rms_norm_rope_bthd(q, k, cos, sin, e, 1.0, orthogonal_rope=True)
                     torch.autograd.grad((qo, ko), (q, k), (torch.ones_like(qo), torch.ones_like(ko)))
-                    with torch.no_grad():
-                        qk_rms_norm_rope_bthd(q, k, cos, sin, e, 1.0, orthogonal_rope=True)
+                    if wng:
+                        with torch.no_grad():
+                            qk_rms_norm_rope_bthd(q, k, cos, sin, e, 1.0, orthogonal_rope=True)
 
-            def _warm_nope(nq=n_q, nk=n_k, d=hd, e=eps, dev=device, dt=dtype):
+            def _warm_nope(nq=n_q, nk=n_k, d=hd, e=eps, dev=device, dt=dtype, wng=warm_no_grad):
                 q = torch.zeros(1, 1, nq, d, device=dev, dtype=dt, requires_grad=True)
                 k = torch.zeros(1, 1, nk, d, device=dev, dtype=dt, requires_grad=True)
                 qn, kn = qk_rms_norm_rope_bthd(q, k, None, None, e, 1.0)
                 torch.autograd.grad((qn, kn), (q, k), (torch.ones_like(qn), torch.ones_like(kn)))
-                with torch.no_grad():
-                    qk_rms_norm_rope_bthd(q, k, None, None, e, 1.0)
+                if wng:
+                    with torch.no_grad():
+                        qk_rms_norm_rope_bthd(q, k, None, None, e, 1.0)
 
             units.extend((_warm_rope, _warm_nope))
     for unit in _rotated_for_local_rank(units):

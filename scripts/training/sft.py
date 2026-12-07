@@ -450,6 +450,10 @@ def main():
         sft_config.per_device_train_batch_size,
         getattr(sft_config, "per_device_eval_batch_size", 1) if sft_eval_enabled else 1,
     )
+    sft_use_reentrant = bool((sft_config.gradient_checkpointing_kwargs or {}).get("use_reentrant", True)) or (
+        not parallelism_config.is_pp_mode and (parallelism_config.has_ep_group or parallelism_config.is_cp_mode)
+    )
+    sft_needs_no_grad = bool(sft_eval_enabled or (sft_config.gradient_checkpointing and sft_use_reentrant))
     with warmup_hints_scope(
         use_peft=None if (model_config.use_peft and has_modules_to_save) else bool(model_config.use_peft),
         lora_rank=int(model_config.lora_r) if model_config.use_peft else None,
@@ -459,6 +463,8 @@ def main():
         needs_full_logits=None if (sft_eval_enabled and not getattr(sft_config, "use_liger_kernel", False)) else False,
         max_seq_len=sft_config.max_length,
         max_batch_size=sft_max_bsz,
+        needs_no_grad=sft_needs_no_grad,
+        return_token_accuracy=bool(getattr(sft_config, "use_liger_kernel", False)),
     ):
         policy = load_policy_model(
             context,

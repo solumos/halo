@@ -33,6 +33,7 @@ from halo.models.attention.selection import (
     flash_kernel,
 )
 from halo.models.kernel_warmups import current_warmup_hints
+from halo.models.moe.config_fields import has_routed_experts
 from halo.models.moe.family_specs import find_moe_family_spec_for_config
 from halo.runtime.ranks import is_global_main_process
 
@@ -918,6 +919,7 @@ def warm_fa4_kernels(model: PreTrainedModel, *, dtype: torch.dtype, device: torc
                 out = call(q, k, v)
                 (out[0] if isinstance(out, tuple) else out).sum().backward()
 
+        warm_no_grad_enabled = (hints.needs_no_grad is not False) or has_routed_experts(getattr(model, "config", None))
         units: list[functools.partial] = []
 
         def _enqueue_rows(heads, kv_heads, head_dim, *, varlen=True, causal=True, window=None, **kw) -> int:
@@ -947,7 +949,7 @@ def warm_fa4_kernels(model: PreTrainedModel, *, dtype: torch.dtype, device: torc
                             causal=causal,
                             varlen_len=None,
                             choice=choice,
-                            warm_no_grad=(idx == 0),
+                            warm_no_grad=(idx == 0 and warm_no_grad_enabled),
                             kw=kw,
                         )
                     )
@@ -963,7 +965,7 @@ def warm_fa4_kernels(model: PreTrainedModel, *, dtype: torch.dtype, device: torc
                                 causal=causal,
                                 varlen_len=length,
                                 choice=choice,
-                                warm_no_grad=(idx == 0),
+                                warm_no_grad=(idx == 0 and warm_no_grad_enabled),
                                 kw=kw,
                             )
                         )

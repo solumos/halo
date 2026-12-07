@@ -1364,6 +1364,7 @@ def build_muse_glimmer_warmup_units(
     warm_trainable: bool = True,
     warm_frozen: bool = True,
     warm_softcap: bool = True,
+    warm_no_grad: bool = True,
 ) -> list:
     """Return rank-local warm-up callables for Muse Glimmer's Triton kernels (caller may combine & rotate)."""
     units = []
@@ -1371,7 +1372,7 @@ def build_muse_glimmer_warmup_units(
         if hidden > MAX_SINGLE_PASS_NORM:
             continue
 
-        def _warm_sandwich(h=hidden, e1=eps1, e2=eps2, wt=warm_trainable, wf=warm_frozen):
+        def _warm_sandwich(h=hidden, e1=eps1, e2=eps2, wt=warm_trainable, wf=warm_frozen, wng=warm_no_grad):
             res = torch.zeros(1, h, device=device, dtype=dtype, requires_grad=True)
             x = torch.zeros(1, h, device=device, dtype=dtype, requires_grad=True)
             w1 = torch.zeros(h, device=device, dtype=weight_dtype, requires_grad=True)
@@ -1386,8 +1387,9 @@ def build_muse_glimmer_warmup_units(
                     res.detach(), x, w1.detach(), w2.detach(), e1, e2
                 )
                 torch.autograd.grad((r_l0, n_l0), (x,), (torch.ones_like(r_l0), torch.ones_like(n_l0)))
-            with torch.no_grad():
-                centered_rms_norm_residual_add_centered_rms_norm(res, x, w1, w2, e1, e2)
+            if wng:
+                with torch.no_grad():
+                    centered_rms_norm_residual_add_centered_rms_norm(res, x, w1, w2, e1, e2)
 
         units.append(_warm_sandwich)
 
@@ -1395,7 +1397,7 @@ def build_muse_glimmer_warmup_units(
         if hidden > MAX_SINGLE_PASS_NORM:
             continue
 
-        def _warm_post_res(h=hidden, e=eps, wt=warm_trainable, wf=warm_frozen):
+        def _warm_post_res(h=hidden, e=eps, wt=warm_trainable, wf=warm_frozen, wng=warm_no_grad):
             res = torch.zeros(1, h, device=device, dtype=dtype, requires_grad=True)
             x = torch.zeros(1, h, device=device, dtype=dtype, requires_grad=True)
             w = torch.zeros(h, device=device, dtype=weight_dtype, requires_grad=True)
@@ -1405,19 +1407,21 @@ def build_muse_glimmer_warmup_units(
             if wf:
                 o_f = centered_rms_norm_residual_add(res, x, w.detach(), e)
                 torch.autograd.grad(o_f, (res, x), torch.ones_like(o_f))
-            with torch.no_grad():
-                centered_rms_norm_residual_add(res, x, w, e)
+            if wng:
+                with torch.no_grad():
+                    centered_rms_norm_residual_add(res, x, w, e)
 
         units.append(_warm_post_res)
 
     if warm_softcap:
 
-        def _warm_sc():
+        def _warm_sc(wng=warm_no_grad):
             x = torch.zeros(1, 64, device=device, dtype=dtype, requires_grad=True)
             y = fused_scale_softcap(x, 0.2, 20.0)
             torch.autograd.grad(y, (x,), torch.ones_like(y))
-            with torch.no_grad():
-                fused_scale_softcap(x, 0.2, 20.0)
+            if wng:
+                with torch.no_grad():
+                    fused_scale_softcap(x, 0.2, 20.0)
             a_idx = torch.zeros(1, device=device, dtype=torch.int64)
             inv = torch.tensor([0, -1], device=device, dtype=torch.int32)
             with torch.no_grad():
@@ -1438,6 +1442,7 @@ def warm_muse_glimmer_kernels(
     warm_trainable: bool = True,
     warm_frozen: bool = True,
     warm_softcap: bool = True,
+    warm_no_grad: bool = True,
 ) -> None:
     """Compile reachable Muse Glimmer Triton kernels on one synthetic row. Rank-local; rotates by ``LOCAL_RANK``."""
     units = build_muse_glimmer_warmup_units(
@@ -1449,6 +1454,7 @@ def warm_muse_glimmer_kernels(
         warm_trainable=warm_trainable,
         warm_frozen=warm_frozen,
         warm_softcap=warm_softcap,
+        warm_no_grad=warm_no_grad,
     )
     for unit in _rotated_for_local_rank(units):
         unit()

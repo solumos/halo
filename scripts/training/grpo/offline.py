@@ -1,6 +1,7 @@
 #!/usr/bin/env python
 """Distributed offline GRPO: group-relative policy optimization over pre-computed completions and rewards."""
 
+from contextlib import nullcontext
 from functools import partial
 
 from halo.callbacks.generate_examples import GenerateExamplesCallback
@@ -31,7 +32,8 @@ from halo.entrypoints.script import (
     run_trainer,
     with_distributed_teardown,
 )
-from halo.kernels.selective_log_softmax import scoped_fused_selective_log_softmax
+from halo.env import is_accelerate_fsdp_launch, is_accelerate_launch
+from halo.kernels.selective_log_softmax import scoped_compact_full_logits, scoped_fused_selective_log_softmax
 from halo.model_loading.parallel.frozen_models import load_frozen_reference_model
 from halo.model_loading.parallel.peft_setup import configure_adapter_training, wraps_in_peft_model
 from halo.models.kernel_warmups import warmup_hints_scope
@@ -174,6 +176,14 @@ def main():
         and not parallelism_config.is_cp_mode
         and not parallelism_config.is_pp_mode
     )
+    grpo_use_reentrant = bool(
+        (offline_grpo_config.gradient_checkpointing_kwargs or {}).get("use_reentrant", True)
+    ) or (not parallelism_config.is_pp_mode and (parallelism_config.has_ep_group or parallelism_config.is_cp_mode))
+    grpo_needs_no_grad = bool(
+        grpo_eval_enabled
+        or offline_grpo_config.kl_beta != 0.0
+        or (offline_grpo_config.gradient_checkpointing and grpo_use_reentrant)
+    )
     with warmup_hints_scope(
         use_peft=None if (model_config.use_peft and has_modules_to_save) else bool(model_config.use_peft),
         lora_rank=int(model_config.lora_r) if model_config.use_peft else None,
@@ -183,6 +193,7 @@ def main():
         needs_full_logits=grpo_full_logits,
         max_seq_len=grpo_max_seq,
         max_batch_size=grpo_max_bsz,
+        needs_no_grad=grpo_needs_no_grad,
     ):
         model, tokenizer = load_model_and_tokenizer(
             context, offline_grpo_config, model_config, args, attn_default=requested_attn
@@ -262,20 +273,25 @@ def main():
     barrier()
 
     export_processor = load_export_processor(model_config, args, tokenizer)
-    trainer = OfflineGRPOTrainer(
-        model=model,
-        args=offline_grpo_config,
-        train_dataset=train_dataset,
-        eval_dataset=eval_dataset,
-        processing_class=tokenizer,
-        peft_config=peft_config,
-        ref_model=ref_model,
-        callbacks=callbacks,
-        resume_checkpoint=context.resume_checkpoint,
-        **distributed_trainer_kwargs(args, parallelism_config, dataset_presharded=dataset_presharded),
+    # Plain DDP traverses outputs by isinstance(..., torch.Tensor) rather than pytree; keep dense logits on DDP.
+    is_ddp_launch = (
+        is_accelerate_launch() and not is_accelerate_fsdp_launch() and not parallelism_config.has_custom_parallelism
     )
-    trainer.export_processing_class = export_processor
-    with scoped_fused_selective_log_softmax(OfflineGRPOTrainer._get_per_token_logps):
+    compact_ctx = nullcontext() if is_ddp_launch else scoped_compact_full_logits()
+    with scoped_fused_selective_log_softmax(OfflineGRPOTrainer._get_per_token_logps), compact_ctx:
+        trainer = OfflineGRPOTrainer(
+            model=model,
+            args=offline_grpo_config,
+            train_dataset=train_dataset,
+            eval_dataset=eval_dataset,
+            processing_class=tokenizer,
+            peft_config=peft_config,
+            ref_model=ref_model,
+            callbacks=callbacks,
+            resume_checkpoint=context.resume_checkpoint,
+            **distributed_trainer_kwargs(args, parallelism_config, dataset_presharded=dataset_presharded),
+        )
+        trainer.export_processing_class = export_processor
         run_trainer(trainer, context, method_name="Offline GRPO")
 
 

@@ -355,6 +355,7 @@ class SafetensorsWeightLoader:
         read_is_default = type(self)._read is SafetensorsWeightLoader._read and "_read" not in self.__dict__
         use_direct_pread = self._use_pinned_h2d and hasattr(os, "preadv") and hasattr(os, "pread") and read_is_default
         shard_fds: dict[str, int] = {}
+        advise_pool: ThreadPoolExecutor | None = None
         try:
             # Open every plan-named shard before any read so a missing shard fails immediately; parallelize across
             # shards so cold filesystem metadata opens overlap while errors still raise in sorted shard order.
@@ -391,26 +392,29 @@ class SafetensorsWeightLoader:
                 self._h2d = PinnedH2DTransfer(self._device, stage_threads=_stage_worker_count())
             shard_headers: dict[str, tuple[int, dict[str, tuple[str, tuple[int, ...], int, int]]]] = {}
 
-            def _advise_shard(name: str) -> None:
+            def _advise_ranges(name: str) -> tuple[str, int | None, list[tuple[int, int]]]:
                 path = os.path.join(self._model_path, name)
-                fd = shard_fds.get(name)
+                fd_local = shard_fds.get(name)
                 header_entry = shard_headers.get(name)
                 if header_entry is None:
-                    header_entry = _shard_header_meta(path, fd=fd)
+                    header_entry = _shard_header_meta(path, fd=fd_local)
                     shard_headers[name] = header_entry
                 data_start, meta_map = header_entry
                 spans = {k: (v[2], v[3]) for k, v in meta_map.items()}
-                ranges = _shard_readahead_ranges(data_start, spans, by_shard[name])
-                if fd is not None:
-                    advise_willneed(path, ranges=ranges, fd=fd)
+                return path, fd_local, _shard_readahead_ranges(data_start, spans, by_shard[name])
+
+            def _advise_shard(name: str) -> None:
+                path, fd_local, ranges = _advise_ranges(name)
+                if fd_local is not None:
+                    advise_willneed(path, ranges=ranges, fd=fd_local)
                 else:
                     advise_willneed(path, ranges=ranges)
 
-            for ahead in shard_order[:_READAHEAD_SHARDS]:
-                _advise_shard(ahead)
             expert_sharded = 0
             cpu_workers = min(_MAX_LOAD_WORKERS, _stage_worker_count(), len(live))
             if torch.device(self._device).type == "cpu" and cpu_workers > 1 and read_is_default:
+                for ahead in shard_order[:_READAHEAD_SHARDS]:
+                    _advise_shard(ahead)
                 ordered: list[WeightPlan] = []
                 shard_index_by_name = {name: idx for idx, name in enumerate(shard_order)}
                 advised_up_to = min(len(shard_order), _READAHEAD_SHARDS)
@@ -475,9 +479,28 @@ class SafetensorsWeightLoader:
                 else:
                     pool.shutdown(wait=True)
             else:
+                pending_advise: dict[str, Future[None]] = {}
+                if use_direct_pread and len(shard_order) > 1:
+                    advise_pool = ThreadPoolExecutor(max_workers=1)
+
+                def _submit_advise(name: str) -> None:
+                    if advise_pool is not None:
+                        # Parse header on main thread (tiny metadata) and offload blocking posix_fadvise to background.
+                        path, fd_local, ranges = _advise_ranges(name)
+                        if fd_local is not None:
+                            pending_advise[name] = advise_pool.submit(
+                                advise_willneed, path, ranges=ranges, fd=fd_local
+                            )
+                        else:
+                            pending_advise[name] = advise_pool.submit(advise_willneed, path, ranges=ranges)
+                    else:
+                        _advise_shard(name)
+
+                for ahead in shard_order[:_READAHEAD_SHARDS]:
+                    _submit_advise(ahead)
                 for shard_idx, shard_file in enumerate(shard_order):
                     if shard_idx + _READAHEAD_SHARDS < len(shard_order):
-                        _advise_shard(shard_order[shard_idx + _READAHEAD_SHARDS])
+                        _submit_advise(shard_order[shard_idx + _READAHEAD_SHARDS])
                     shard_plans = by_shard[shard_file]
                     header_entry = shard_headers.pop(shard_file, None)
                     fd = shard_fds.get(shard_file)
@@ -509,6 +532,9 @@ class SafetensorsWeightLoader:
                         expert_sharded += _install(plan, tensor, already_cast=already_cast)
                     if shard_file not in fanin_shards:
                         self._handles.pop(shard_file, None)
+                    adv_fut = pending_advise.pop(shard_file, None)
+                    if adv_fut is not None:
+                        adv_fut.result()
                     closed_fd = shard_fds.pop(shard_file, None)
                     if closed_fd is not None:
                         with suppress(OSError):
@@ -516,15 +542,19 @@ class SafetensorsWeightLoader:
             logger.info(f"Loaded {len(live)} parameters ({expert_sharded} expert-sharded) to device={self._device}")
         finally:
             try:
-                if self._h2d is not None:
-                    self._h2d.close()
+                if advise_pool is not None:
+                    advise_pool.shutdown(wait=True, cancel_futures=True)
             finally:
-                self._h2d = None
-                self._handles.clear()
-                for raw_fd in shard_fds.values():
-                    with suppress(OSError):
-                        os.close(raw_fd)
-                shard_fds.clear()
+                try:
+                    if self._h2d is not None:
+                        self._h2d.close()
+                finally:
+                    self._h2d = None
+                    self._handles.clear()
+                    for raw_fd in shard_fds.values():
+                        with suppress(OSError):
+                            os.close(raw_fd)
+                    shard_fds.clear()
 
     def _try_direct_pread(
         self,

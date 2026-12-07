@@ -23,8 +23,10 @@ from halo.kernels.muse_glimmer import (
 )
 from halo.kernels.muse_spark import centered_rms_norm, qk_rms_norm_rope_bthd
 from halo.kernels.selective_log_softmax import (
+    build_compact_logits,
     fused_selective_log_softmax,
     register_zero_padded_logits,
+    scoped_compact_full_logits,
     warm_selective_log_softmax_kernels,
 )
 from halo.model_loading.liger import cross_entropy as liger_ce
@@ -641,6 +643,34 @@ def _check_whole_backbone_unpad_and_bounded_pred_tokens():
             floor = 0.97 if name.endswith("embed_tokens.weight") else 0.98
             assert c > floor, f"unpad grpo {name}: cos={c:.6f} < {floor}"
 
+    # Wave 14A zero-scatter _CompactLogits under scoped_compact_full_logits(): full model returns _CompactLogits
+    # (no full [B, L, V] scatter), slices O(1), and matches uncompacted GRPO loss + gradients.
+    m_fus_c = copy.deepcopy(m_ref)
+    m_fus_c.zero_grad(set_to_none=True)
+    prev_env3 = os.environ.get("HALO_MUSE_GLIMMER_KERNELS")
+    try:
+        os.environ["HALO_MUSE_GLIMMER_KERNELS"] = "1"
+        with scoped_compact_full_logits():
+            raw_out = m_fus_c(input_ids=ids, attention_mask=mask, logits_to_keep=65, use_cache=False).logits
+            assert isinstance(raw_out, slsm_mod._CompactLogits), f"expected _CompactLogits, got {type(raw_out)}"
+            lg_fc = raw_out[:, :-1, :][:, -64:]
+            assert isinstance(lg_fc, slsm_mod._CompactLogits)
+            loss_fc = (fused_selective_log_softmax(lg_fc, ids[:, 64:]) * comp_mask).sum()
+            loss_fc.backward()
+    finally:
+        if prev_env3 is None:
+            os.environ.pop("HALO_MUSE_GLIMMER_KERNELS", None)
+        else:
+            os.environ["HALO_MUSE_GLIMMER_KERNELS"] = prev_env3
+    loss_c_rel = abs(loss_fc.item() - loss_fg.item()) / max(abs(loss_fg.item()), 1e-6)
+    assert loss_c_rel < 2e-3, f"compact logits GRPO loss drift: {loss_c_rel:.4e}"
+    fg_params = dict(m_fus_g.named_parameters())
+    for name, p_c in m_fus_c.named_parameters():
+        p_g = fg_params[name]
+        if p_g.grad is not None and p_g.grad.float().norm() > 1e-4:
+            c = cos_sim(p_c.grad, p_g.grad, label=f"compact grpo {name}")
+            assert c > 0.999, f"compact grpo {name}: cos={c:.6f}"
+
 
 def _check_scatter_active_rows_and_tp_softcap_ce():
     """Verify Wave 12B sync-free active-row map + single-write scatter_active_rows AND _tp_chunked_softcap_ce_loss
@@ -718,6 +748,28 @@ def _check_scatter_active_rows_and_tp_softcap_ce():
             assert cos_sim(head_f.weight.grad, head_r.weight.grad, label=f"tp_ce_{mode}_{dtype} dw") > min_cos
 
         # Empty-supervised batch (n_active == 0) must still call lm_head once and return exact zero loss/grad.
+        # Also exercise warm_softcap_ce_kernels on a real Muse Glimmer model with a TP-sharded head to verify
+        # _warm_tp_inplace's exact _FusedSoftcapCEInplace.apply signature.
+        m_tp = tiny_family_model(TINY_DENSE_FAMILIES["muse_glimmer"]).to(device="cuda", dtype=dtype)
+        tp_head = m_tp.get_output_embeddings()
+        tp_dt = dtype
+
+        class _FakeTPWeight:
+            is_cuda = True
+            is_meta = False
+            ndim = 2
+            shape = tp_head.weight.shape
+            device = tp_head.weight.device
+            dtype = tp_dt
+            _local_tensor = torch.empty(
+                (tp_head.weight.shape[0] // 2, tp_head.weight.shape[1]), device="cuda", dtype=tp_dt
+            )
+            device_mesh = type("_M", (), {"mesh_dim_names": ("tp",)})()
+
+        tp_head._parameters["weight"] = _FakeTPWeight()
+        tp_head.forward = lambda x: x
+        assert liger_ce._is_tp_sharded_full_head(tp_head)
+        warm_softcap_ce_kernels(m_tp)
         head_z = copy.deepcopy(head_base)
         head_calls = 0
         orig_head_fwd = head_z.forward
@@ -946,12 +998,75 @@ def _check_fused_selective_log_softmax():
         assert not x_rm_f.grad[:, :-1, :][rm == 0].any()
         assert fro_rel_err(x_rm_f.grad, x_rm_r.grad) < tol_bwd
 
+        # Wave 14A zero-scatter _CompactLogits: double slice ([:, :-1, :][:, -12:]) leaves both leading and trailing
+        # active rows outside the slice (must receive exact 0 grad), matches scattered TRL fwd/bwd, and runs
+        # deterministically under torch.use_deterministic_algorithms(True).
+        active_c = torch.zeros(2, 17, device="cuda", dtype=torch.bool)
+        active_c[0, 1:17] = True  # leading active col 1..4 sliced off + trailing col 16 sliced off
+        active_c[1, 3:12] = True
+        a_idx, inv_c = liger_ce._build_active_row_maps_sync_free(active_c.reshape(-1), int(active_c.sum().item()))
+        c_src_data = torch.randn(a_idx.numel(), v_size, device="cuda", dtype=dtype) * 2.0
+        idx_c = torch.randint(0, v_size, (2, 12), device="cuda", dtype=torch.long)
+        cot_c = torch.randn(2, 12, device="cuda", dtype=dtype) * active_c[:, :-1][:, -12:].to(dtype)
+
+        c_ref = c_src_data.clone().requires_grad_(True)
+        full_ref = scatter_active_rows(c_ref, a_idx, inv_c, active_c.numel()).view(2, 17, v_size)
+        out_c_ref = trl_selective_log_softmax(full_ref[:, :-1, :][:, -12:], idx_c)
+        (out_c_ref * cot_c).sum().backward()
+
+        c_fus = c_src_data.clone().requires_grad_(True)
+        scatter_calls = 0
+
+        def _forbid_scatter(*a, **kw):
+            nonlocal scatter_calls
+            scatter_calls += 1
+            return scatter_active_rows(*a, **kw)
+
+        prev_det = torch.are_deterministic_algorithms_enabled()
+        prev_warn = torch.is_deterministic_algorithms_warn_only_enabled()
+        torch.use_deterministic_algorithms(True)
+        try:
+            wrapped = build_compact_logits(c_fus, a_idx, inv_c.view(2, 17), scatter_fn=_forbid_scatter)
+            sliced_c = wrapped[:, :-1, :][:, -12:]
+            out_c_fus = fused_selective_log_softmax(sliced_c, idx_c)
+            (out_c_fus * cot_c).sum().backward()
+            with torch.no_grad():
+                out_c_ng = fused_selective_log_softmax(sliced_c.detach(), idx_c)
+        finally:
+            torch.use_deterministic_algorithms(prev_det, warn_only=prev_warn)
+
+        assert scatter_calls == 0, f"compact selective_log_softmax unexpectedly materialized ({scatter_calls})"
+        assert (out_c_fus.float() - out_c_ref.float()).abs().max().item() < tol_fwd, f"compact fwd ({dtype})"
+        assert (out_c_ng.float() - out_c_ref.float()).abs().max().item() < tol_fwd, f"compact no_grad ({dtype})"
+        assert fro_rel_err(c_fus.grad, c_ref.grad) < tol_bwd, f"compact bwd ({dtype})"
+        # Active positions outside [4, 16) in batch 0 (cols 1, 2, 3, 16) must have exact zero gradient.
+        t_coords = a_idx % 17
+        outside = (t_coords < 4) | (t_coords >= 16)
+        assert outside.any() and not c_fus.grad[outside].any()
+
+        # Verify HAS_ROW_MASK=True in both _compact_selective_log_softmax_{fwd,bwd}_kernel.
+        rm_c = active_c[:, :-1][:, -12:].long()
+        rm_c[:, 0::3] = 0
+        c_rm_r = c_src_data.clone().requires_grad_(True)
+        full_rm_r = scatter_active_rows(c_rm_r, a_idx, inv_c, active_c.numel()).view(2, 17, v_size)
+        out_crm_r = trl_selective_log_softmax(full_rm_r[:, :-1, :][:, -12:], idx_c, row_mask=rm_c)
+        out_crm_r.sum().backward()
+
+        c_rm_f = c_src_data.clone().requires_grad_(True)
+        w_rm = build_compact_logits(c_rm_f, a_idx, inv_c.view(2, 17), scatter_fn=_forbid_scatter)
+        out_crm_f = fused_selective_log_softmax(w_rm[:, :-1, :][:, -12:], idx_c, row_mask=rm_c)
+        out_crm_f.sum().backward()
+        assert torch.equal(out_crm_f[rm_c == 0], torch.zeros_like(out_crm_f[rm_c == 0]))
+        assert (out_crm_f.float() - out_crm_r.float()).abs().max().item() < tol_fwd, f"compact rm fwd ({dtype})"
+        assert fro_rel_err(c_rm_f.grad, c_rm_r.grad) < tol_bwd, f"compact rm bwd ({dtype})"
+
     # Release-shape Offline GRPO benchmark: B=8, T=768, V=202048, ~50% padding.
     b_g, t_g = 8, 768
-    lg_bench = torch.randn(b_g, t_g + 1, V_RELEASE, device="cuda", dtype=torch.bfloat16)
     act_bench = torch.zeros(b_g, t_g + 1, device="cuda", dtype=torch.bool)
     act_bench[:, : t_g // 2] = True
-    lg_bench = lg_bench.masked_fill(~act_bench.unsqueeze(-1), 0.0)
+    a_idx_b, inv_b = liger_ce._build_active_row_maps_sync_free(act_bench.reshape(-1), int(act_bench.sum().item()))
+    compact_bench = torch.randn(a_idx_b.numel(), V_RELEASE, device="cuda", dtype=torch.bfloat16)
+    lg_bench = scatter_active_rows(compact_bench, a_idx_b, inv_b, act_bench.numel()).view(b_g, t_g + 1, V_RELEASE)
     idx_bench = torch.randint(0, V_RELEASE, (b_g, t_g), device="cuda", dtype=torch.long)
     cot_bench = torch.randn(b_g, t_g, device="cuda", dtype=torch.bfloat16) * act_bench[:, :-1].to(torch.bfloat16)
 
@@ -979,11 +1094,19 @@ def _check_fused_selective_log_softmax():
         out = fused_selective_log_softmax(x[:, :-1, :], idx_bench)
         (out * cot_bench).sum().backward()
 
+    def _run_compact():
+        c = compact_bench.detach().requires_grad_(True)
+        w = build_compact_logits(c, a_idx_b, inv_b.view(b_g, t_g + 1), scatter_fn=scatter_active_rows)
+        out = fused_selective_log_softmax(w[:, :-1, :], idx_bench)
+        (out * cot_bench).sum().backward()
+
     t_trl, m_trl = _time_slsm(_run_trl)
     t_fus, m_fus = _time_slsm(_run_fused)
+    t_cmp, m_cmp = _time_slsm(_run_compact)
     log(
         f"  [bench GRPO 8x768x202048 50%pad] selective_log_softmax: "
-        f"trl={t_trl:.2f}ms ({m_trl:.0f}MiB) fused={t_fus:.2f}ms ({m_fus:.0f}MiB) ({t_trl / t_fus:.2f}x)"
+        f"trl={t_trl:.2f}ms ({m_trl:.0f}MiB) fused={t_fus:.2f}ms ({m_fus:.0f}MiB) "
+        f"compact={t_cmp:.2f}ms ({m_cmp:.0f}MiB) (vs_trl={t_trl / t_cmp:.2f}x)"
     )
 
 
