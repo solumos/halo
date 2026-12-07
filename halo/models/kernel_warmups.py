@@ -23,6 +23,10 @@ class WarmupHints:
     lora_rank: int | None = None
     has_images: bool | None = None
     needs_varlen: bool | None = None
+    uses_head_ce: bool | None = None
+    needs_full_logits: bool | None = None
+    max_seq_len: int | None = None
+    max_batch_size: int | None = None
 
 
 _DEFAULT_WARMUP_HINTS = WarmupHints()
@@ -42,10 +46,23 @@ def warmup_hints_scope(
     lora_rank: int | None = None,
     has_images: bool | None = None,
     needs_varlen: bool | None = None,
+    uses_head_ce: bool | None = None,
+    needs_full_logits: bool | None = None,
+    max_seq_len: int | None = None,
+    max_batch_size: int | None = None,
 ) -> Iterator[None]:
     """Scope warm-up hints around model loading so rank-rotated load-time warm-ups skip unreachable variants."""
     token = _warmup_hints.set(
-        WarmupHints(use_peft=use_peft, lora_rank=lora_rank, has_images=has_images, needs_varlen=needs_varlen)
+        WarmupHints(
+            use_peft=use_peft,
+            lora_rank=lora_rank,
+            has_images=has_images,
+            needs_varlen=needs_varlen,
+            uses_head_ce=uses_head_ce,
+            needs_full_logits=needs_full_logits,
+            max_seq_len=max_seq_len,
+            max_batch_size=max_batch_size,
+        )
     )
     try:
         yield

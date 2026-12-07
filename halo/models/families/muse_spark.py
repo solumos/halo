@@ -18,6 +18,7 @@ from transformers.models.muse_spark import modeling_muse_spark
 from halo.env import env_flag
 from halo.hardware import supports_flash_attention
 from halo.kernels.muse_spark import (
+    MAX_FUSED_POST_EXPERT_HIDDEN,
     MAX_SINGLE_PASS_NORM,
     centered_rms_norm,
     input_scaled_rms_norm,
@@ -45,6 +46,8 @@ from halo.runtime.ranks import is_global_main_process
 logger = logging.getLogger(__name__)
 
 # The forwards transformers ships, before apply_muse_spark_patches replaces them.
+_UPSTREAM_RMS_NORM_CLS = modeling_muse_spark.MuseSparkRMSNorm
+UPSTREAM_RMS_NORM_FORWARD = _UPSTREAM_RMS_NORM_CLS.forward
 UPSTREAM_RESIDUAL_GATE_FORWARD = modeling_muse_spark.MuseSparkResidualGate.forward
 UPSTREAM_CENTERED_RMS_NORM_FORWARD = modeling_muse_spark.MuseSparkTextCenteredRMSNorm.forward
 UPSTREAM_INPUT_SCALED_RMS_NORM_FORWARD = modeling_muse_spark.MuseSparkTextInputScaledRMSNorm.forward
@@ -789,6 +792,24 @@ def _residual_gate_eager_fp32(self, residual: torch.Tensor, hidden_states: torch
     return (alpha * residual + beta * hidden_states).to(residual.dtype)
 
 
+def _rms_norm_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+    """``MuseSparkRMSNorm`` (weightless ``embed_norm``/``qk_norm``/``post_attn_norm`` and weighted
+    ``pre_expert_norm``/``model.norm``) via PyTorch's native ``F.rms_norm`` on CUDA."""
+    if (
+        uses_muse_spark_kernels()
+        and hidden_states.is_cuda
+        and hidden_states.numel() > 0
+        and hidden_states.dtype in _SUPPORTED_DTYPES
+        and not _has_non_fsdp_hooks(self)
+    ):
+        weight = getattr(self, "weight", None) if getattr(self, "with_scale", True) else None
+        if weight is None:
+            return F.rms_norm(hidden_states, (hidden_states.shape[-1],), None, self.eps)
+        if _is_plain_tensor(weight) and weight.is_cuda and weight.dtype == hidden_states.dtype:
+            return F.rms_norm(hidden_states, (hidden_states.shape[-1],), weight, self.eps)
+    return UPSTREAM_RMS_NORM_FORWARD(self, hidden_states)
+
+
 def _residual_gate_forward(self, residual: torch.Tensor, hidden_states: torch.Tensor) -> torch.Tensor:
     if not _is_residual_gate_fusable(self, residual, hidden_states):
         return _residual_gate_eager_fp32(self, residual, hidden_states)
@@ -1294,12 +1315,19 @@ def warm_muse_spark(model: nn.Module) -> None:
     if not uses_muse_spark_kernels() or not torch.cuda.is_available():
         return
     hints = current_warmup_hints()
-    allow_cpu_staged = hints.use_peft is not None or hints.has_images is not None or hints.needs_varlen is not None
+    allow_cpu_staged = (
+        hints.use_peft is not None
+        or hints.has_images is not None
+        or hints.needs_varlen is not None
+        or hints.uses_head_ce is not None
+        or hints.needs_full_logits is not None
+    )
     default_dev: torch.device | None = None
-    by_device: dict[tuple[torch.device, torch.dtype], tuple[set, set, set, set, set, set, set]] = {}
+    by_device: dict[tuple[torch.device, torch.dtype], tuple[set, set, set, set, set, set, set, set]] = {}
+    ep_routers_by_device: dict[torch.device, set[tuple[int, int, int]]] = {}
 
     def _bucket(device: torch.device, dtype: torch.dtype):
-        return by_device.setdefault((device, dtype), (set(), set(), set(), set(), set(), set(), set()))
+        return by_device.setdefault((device, dtype), (set(), set(), set(), set(), set(), set(), set(), set()))
 
     def _target_dev(tensor: torch.Tensor) -> torch.device | None:
         nonlocal default_dev
@@ -1391,6 +1419,51 @@ def warm_muse_spark(model: nn.Module) -> None:
                 n_k = k_weight.shape[0] // (module.head_dim * tp_size)
                 if n_q > 0 and n_k > 0:
                     _bucket(dev, q_weight.dtype)[5].add((n_q, n_k, module.head_dim, float(module.qk_norm.eps)))
+        else:
+            # Duck-type EP MuseSpark MoE layers without importing halo.distributed: their experts container holds
+            # post_expert_norm as a ModuleDict entry and fuses it into post-expert unpermute rather than calling it
+            # standalone, and their frozen fp32 gate runs the split-3 router kernels.
+            experts = getattr(module, "experts", None)
+            if isinstance(experts, nn.ModuleDict) and "post_expert_norm" in experts:
+                pen = experts["post_expert_norm"]
+                pen_w = getattr(pen, "weight", None)
+                top_k = getattr(module, "top_k", None)
+                pre_proj_w = getattr(getattr(module, "pre_expert_proj", None), "weight", None)
+                act_dtype = (
+                    pre_proj_w.dtype
+                    if (pre_proj_w is not None and not pre_proj_w.is_meta and pre_proj_w.dtype in _SUPPORTED_DTYPES)
+                    else (pen_w.dtype if pen_w is not None else None)
+                )
+                if (
+                    isinstance(pen, modeling_muse_spark.MuseSparkTextInputScaledRMSNorm)
+                    and pen_w is not None
+                    and not pen_w.is_meta
+                    and pen_w.dtype in _SUPPORTED_DTYPES
+                    and act_dtype in _SUPPORTED_DTYPES
+                    and _is_plain_tensor(pen_w)
+                    and isinstance(top_k, int)
+                    and top_k > 0
+                    and pen_w.numel() <= MAX_FUSED_POST_EXPERT_HIDDEN
+                    and (dev := _target_dev(pen_w)) is not None
+                ):
+                    if getattr(module, "_use_grouped_mm", False):
+                        fused_submodules.add(id(pen))
+                    _bucket(dev, act_dtype)[7].add((pen_w.numel(), top_k, float(pen.eps), pen_w.dtype))
+                gate = getattr(module, "gate", None)
+                gw = getattr(gate, "weight", None)
+                if (
+                    gw is not None
+                    and not gw.is_meta
+                    and gw.ndim == 2
+                    and gw.dtype == torch.float32
+                    and _is_plain_tensor(gw)
+                    and gw.shape[0] <= 1024
+                    and (hints.use_peft is True or not gw.requires_grad)
+                    and isinstance(top_k, int)
+                    and top_k > 0
+                    and (dev := _target_dev(gw)) is not None
+                ):
+                    ep_routers_by_device.setdefault(dev, set()).add((int(gw.shape[0]), int(gw.shape[1]), top_k))
 
     for module in model.modules():
         if id(module) in fused_submodules:
@@ -1419,9 +1492,16 @@ def warm_muse_spark(model: nn.Module) -> None:
                 and (dev := _target_dev(param)) is not None
             ):
                 _bucket(dev, param.dtype)[2].add((param.numel(), float(module.temperature), float(module.eps)))
-    for (device, dtype), (centered, input_scaled, residual, attn_res, ffn_res, attn_heads, attn_res_pre_ffn) in sorted(
-        by_device.items(), key=str
-    ):
+    for (device, dtype), (
+        centered,
+        input_scaled,
+        residual,
+        attn_res,
+        ffn_res,
+        attn_heads,
+        attn_res_pre_ffn,
+        ep_unpermute,
+    ) in sorted(by_device.items(), key=str):
         if hints.use_peft is True:
             warm_trainable, warm_frozen = False, True
         elif hints.use_peft is False:
@@ -1455,6 +1535,7 @@ def warm_muse_spark(model: nn.Module) -> None:
             )
             warm_trainable = has_trainable_norm or not has_frozen_norm
             warm_frozen = has_frozen_norm or not has_trainable_norm
+        ep_routers = ep_routers_by_device.pop(device, set()) if dtype == torch.bfloat16 else frozenset()
         warm_muse_spark_kernels(
             device,
             dtype,
@@ -1466,14 +1547,24 @@ def warm_muse_spark(model: nn.Module) -> None:
             ffn_res,
             attn_heads,
             attn_res_pre_ffn,
+            ep_unpermute_layouts=ep_unpermute,
+            ep_router_layouts=ep_routers,
             warm_trainable=warm_trainable,
             warm_frozen=warm_frozen,
             lora_rank=hints.lora_rank or 32,
+            max_seq_len=hints.max_seq_len,
+            max_batch_size=hints.max_batch_size,
         )
 
 
 def apply_muse_spark_patches() -> None:
     """Idempotent."""
+    rms = _UPSTREAM_RMS_NORM_CLS
+    if not getattr(rms.forward, _PATCHED_ATTR, False):
+        verify_upstream_parameters(rms.forward, ("self", "hidden_states"), "_rms_norm_forward")
+        setattr(_rms_norm_forward, _PATCHED_ATTR, True)
+        patch_layer_forward(rms, _rms_norm_forward)
+
     gate = modeling_muse_spark.MuseSparkResidualGate
     if not getattr(gate.forward, _PATCHED_ATTR, False):
         verify_upstream_parameters(gate.forward, ("self", "residual", "hidden_states"), "_residual_gate_forward")

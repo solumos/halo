@@ -22,6 +22,7 @@ from transformers.utils import CONFIG_NAME
 from halo.checkpoint.format import ADAPTER_CONFIG_FILE, index_declares_ep_shards
 from halo.checkpoint.reading import (
     SAFETENSORS_DTYPES,
+    PinnedH2DTransfer,
     advise_willneed,
     has_libc_pread,
     parse_safetensors_header,
@@ -193,19 +194,62 @@ def _resolve_fast_cpu_load_dtype(raw_dtype, config) -> torch.dtype | None:
     return _coerce_torch_dtype(raw_dtype)
 
 
+def _resolve_single_device_map(device_map) -> tuple[torch.device, dict | None] | None:
+    """Resolve ``device_map`` to ``(target_device, hf_device_map)`` when it targets a single CPU or CUDA device;
+    returns ``None`` for multi-device / ``"auto"`` / unsupported maps so stock ``from_pretrained`` handles them."""
+    if device_map is None:
+        return torch.device("cpu"), None
+    if device_map == "cpu" or device_map == torch.device("cpu"):
+        return torch.device("cpu"), {"": "cpu"}
+    if isinstance(device_map, dict):
+        if list(device_map.keys()) != [""]:
+            return None
+        val = device_map[""]
+        if val == "cpu" or val == torch.device("cpu"):
+            return torch.device("cpu"), {"": "cpu"}
+        if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
+            return torch.device(f"cuda:{val}"), {"": val}
+        if isinstance(val, str) and val.startswith("cuda"):
+            try:
+                dev = torch.device(val)
+            except (RuntimeError, ValueError):
+                return None
+            return (dev, {"": val}) if dev.type == "cuda" else None
+        if isinstance(val, torch.device) and val.type == "cuda":
+            return val, {"": val}
+        return None
+    if isinstance(device_map, str) and device_map.startswith("cuda"):
+        try:
+            dev = torch.device(device_map)
+        except (RuntimeError, ValueError):
+            return None
+        return (dev, {"": device_map}) if dev.type == "cuda" else None
+    if isinstance(device_map, torch.device) and device_map.type == "cuda":
+        return device_map, {"": device_map}
+    return None
+
+
 def _try_fast_sharded_cpu_load(model_class, model_name_or_path: str | None, kwargs: dict) -> PreTrainedModel | None:
-    """Direct multi-threaded ``libc.pread`` safetensors loader for complete local sharded checkpoints on CPU.
-    Returns ``None`` on any non-trivial case (missing keys, conversion mappings, FP8, remote code, GPU device_map) so
-    :func:`from_pretrained_verified` falls back seamlessly to ``model_class.from_pretrained``."""
+    """Direct multi-threaded ``libc.pread`` safetensors loader for complete local sharded checkpoints on CPU or a
+    single CUDA device (using quad-buffered 64 MiB pinned DMA + rank-rotated shards + async ``advise_willneed``).
+    Returns ``None`` on any non-trivial case (missing keys, conversion mappings, FP8, remote code, multi-device
+    ``device_map``) so :func:`from_pretrained_verified` falls back seamlessly to ``model_class.from_pretrained``."""
+    resolved_dev = _resolve_single_device_map(kwargs.get("device_map"))
     if (
-        not has_libc_pread()
+        resolved_dev is None
+        or not has_libc_pread()
         or not isinstance(model_name_or_path, str)
         or not _is_stock_from_pretrained(model_class)
         or not (kwargs.keys() <= _FAST_CPU_LOAD_ALLOWED_KWARGS)
-        or kwargs.get("device_map") not in (None, "cpu")
         or kwargs.get("low_cpu_mem_usage") is False
     ):
         return None
+    target_device, hf_device_map = resolved_dev
+    if target_device.type == "cuda":
+        if not torch.cuda.is_available():
+            return None
+        if target_device.index is None:
+            target_device = torch.device("cuda", torch.cuda.current_device())
     local_dir = resolve_cached_sharded_dir(
         model_name_or_path,
         revision=kwargs.get("revision"),
@@ -284,11 +328,23 @@ def _try_fast_sharded_cpu_load(model_class, model_name_or_path: str | None, kwar
         return None
 
     headers = {}
-    for shard in shard_names:
-        hdr = parse_safetensors_header(os.path.join(local_dir, shard))
-        if hdr is None:
-            return None
-        headers[shard] = hdr
+    if len(shard_names) > 1:
+        with ThreadPoolExecutor(max_workers=min(_MAX_CPU_PREAD_WORKERS, len(shard_names))) as hdr_pool:
+            hdr_futs = [
+                (shard, hdr_pool.submit(parse_safetensors_header, os.path.join(local_dir, shard)))
+                for shard in shard_names
+            ]
+            for shard, fut in hdr_futs:
+                hdr = fut.result()
+                if hdr is None:
+                    return None
+                headers[shard] = hdr
+    else:
+        for shard in shard_names:
+            hdr = parse_safetensors_header(os.path.join(local_dir, shard))
+            if hdr is None:
+                return None
+            headers[shard] = hdr
 
     by_shard: dict[str, list[tuple[list[str], torch.dtype, torch.dtype, tuple[int, ...], int, int, bool, bool]]] = (
         defaultdict(list)
@@ -333,55 +389,94 @@ def _try_fast_sharded_cpu_load(model_class, model_name_or_path: str | None, kwar
 
     workers = min(_MAX_CPU_PREAD_WORKERS, max(2, available_cpu_count() // local_world))
 
-    def _read_one(fd: int, item):
-        keys, src_dtype, target_dtype, shape, abs_off, nbytes, is_param, req_grad = item
-        raw = torch.empty(shape, dtype=src_dtype, device="cpu")
-        if nbytes > 0:
-            pread_into_ptr(fd, raw.data_ptr(), nbytes, abs_off)
-        if src_dtype != target_dtype:
-            raw = raw.to(dtype=target_dtype)
-        return keys, raw, is_param, req_grad
+    def _install_loaded(keys: list[str], tensor: torch.Tensor, is_param: bool, req_grad: bool) -> None:
+        value: nn.Parameter | torch.Tensor
+        if is_param:
+            value = nn.Parameter(tensor, requires_grad=req_grad)
+            value._is_hf_initialized = True
+        else:
+            value = tensor
+        for key in keys:
+            parent_path, _, attr = key.rpartition(".")
+            parent = model.get_submodule(parent_path) if parent_path else model
+            if is_param:
+                parent._parameters[attr] = value
+            else:
+                parent._buffers[attr] = value
 
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        for idx, shard in enumerate(active_shards):
-            shard_path = os.path.join(local_dir, shard)
-            if idx + 1 < len(active_shards):
-                advise_willneed(os.path.join(local_dir, active_shards[idx + 1]))
-            items = sorted(by_shard[shard], key=lambda it: it[4])
-            fd = os.open(shard_path, os.O_RDONLY)
-            futures = []
+    advise_pool = ThreadPoolExecutor(max_workers=1) if len(active_shards) > 1 else None
+    try:
+        if target_device.type == "cuda":
+            h2d = PinnedH2DTransfer(target_device, stage_threads=workers)
             try:
-                futures = [pool.submit(_read_one, fd, item) for item in items]
-                for fut in futures:
-                    keys, tensor, is_param, req_grad = fut.result()
-                    value: nn.Parameter | torch.Tensor
-                    if is_param:
-                        value = nn.Parameter(tensor, requires_grad=req_grad)
-                        value._is_hf_initialized = True
-                    else:
-                        value = tensor
-                    for key in keys:
-                        parent_path, _, attr = key.rpartition(".")
-                        parent = model.get_submodule(parent_path) if parent_path else model
-                        if is_param:
-                            parent._parameters[attr] = value
-                        else:
-                            parent._buffers[attr] = value
+                for idx, shard in enumerate(active_shards):
+                    shard_path = os.path.join(local_dir, shard)
+                    if advise_pool is not None and idx + 1 < len(active_shards):
+                        advise_pool.submit(advise_willneed, os.path.join(local_dir, active_shards[idx + 1]))
+                    items = sorted(by_shard[shard], key=lambda it: it[4])
+                    fd = os.open(shard_path, os.O_RDONLY)
+                    try:
+                        for keys, src_dtype, target_dtype, shape, abs_off, _nbytes, is_param, req_grad in items:
+                            tensor = h2d.pread_to_cuda(fd, abs_off, shape, src_dtype, target_dtype)
+                            _install_loaded(keys, tensor, is_param, req_grad)
+                    finally:
+                        os.close(fd)
             finally:
-                if futures:
-                    wait(futures)
-                os.close(fd)
+                h2d.close()
+            moved_buffers: dict[int, torch.Tensor] = {}
+            for mod in model.modules():
+                for buf_name, buf in list(mod._buffers.items()):
+                    if buf is not None and not buf.is_meta and buf.device != target_device:
+                        moved = moved_buffers.get(id(buf))
+                        if moved is None:
+                            moved = buf.to(device=target_device)
+                            moved_buffers[id(buf)] = moved
+                        mod._buffers[buf_name] = moved
+                if moved_buffers:
+                    for attr_name, attr_val in list(mod.__dict__.items()):
+                        if isinstance(attr_val, torch.Tensor) and id(attr_val) in moved_buffers:
+                            mod.__dict__[attr_name] = moved_buffers[id(attr_val)]
+        else:
+
+            def _read_one(fd: int, item):
+                keys, src_dtype, target_dtype, shape, abs_off, nbytes, is_param, req_grad = item
+                raw = torch.empty(shape, dtype=src_dtype, device="cpu")
+                if nbytes > 0:
+                    pread_into_ptr(fd, raw.data_ptr(), nbytes, abs_off)
+                if src_dtype != target_dtype:
+                    raw = raw.to(dtype=target_dtype)
+                return keys, raw, is_param, req_grad
+
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                for idx, shard in enumerate(active_shards):
+                    shard_path = os.path.join(local_dir, shard)
+                    if advise_pool is not None and idx + 1 < len(active_shards):
+                        advise_pool.submit(advise_willneed, os.path.join(local_dir, active_shards[idx + 1]))
+                    items = sorted(by_shard[shard], key=lambda it: it[4])
+                    fd = os.open(shard_path, os.O_RDONLY)
+                    futures = []
+                    try:
+                        futures = [pool.submit(_read_one, fd, item) for item in items]
+                        for fut in futures:
+                            _install_loaded(*fut.result())
+                    finally:
+                        if futures:
+                            wait(futures)
+                        os.close(fd)
+    finally:
+        if advise_pool is not None:
+            advise_pool.shutdown(wait=True, cancel_futures=True)
 
     model.tie_weights()
-    if any(t.is_meta for t in model.state_dict().values()):
+    if any(t.is_meta for t in model.state_dict().values()) or any(b.is_meta for b in model.buffers()):
         return None
     model.name_or_path = model_name_or_path
     if config_was_none or not getattr(model.config, "_name_or_path", None):
         model.config._name_or_path = model_name_or_path
     if os.path.isfile(os.path.join(local_dir, "generation_config.json")):
         model.generation_config = GenerationConfig.from_pretrained(local_dir, local_files_only=True)
-    if kwargs.get("device_map") == "cpu":
-        model.hf_device_map = {"": "cpu"}
+    if hf_device_map is not None:
+        model.hf_device_map = hf_device_map
     if config_was_none:
         drop_toolkit_stamps(model.config)
     model.eval()

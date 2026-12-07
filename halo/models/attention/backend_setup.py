@@ -773,7 +773,12 @@ def warm_fa4_kernels(model: PreTrainedModel, *, dtype: torch.dtype, device: torc
             raise ValueError(f"{type(model).__name__} holds no attention module to read the kernel geometry from")
         if device is None:
             device = torch.device(f"cuda:{torch.cuda.current_device()}")
-        longest_window = max((w for ws in windows.values() for w in ws if w), default=0)
+        hints = current_warmup_hints()
+        max_seq_len = hints.max_seq_len
+        longest_window = max(
+            (w for ws in windows.values() for w in ws if w and (max_seq_len is None or max_seq_len > w)),
+            default=0,
+        )
         seq_len = max(WARMUP_MIN_SEQ_LEN, longest_window + _WARMUP_WINDOW_MARGIN)
         sinks = uses_gpt_oss_sinks(config)
         deterministic = flash_attention_deterministic()
@@ -806,7 +811,7 @@ def warm_fa4_kernels(model: PreTrainedModel, *, dtype: torch.dtype, device: torc
 
         units: list[functools.partial] = []
 
-        def _enqueue_rows(heads, kv_heads, head_dim, *, varlen=True, causal=True, **kw) -> int:
+        def _enqueue_rows(heads, kv_heads, head_dim, *, varlen=True, causal=True, window=None, **kw) -> int:
             """Queue dense and varlen warm-up units at each warm-up length; returns the variant count."""
             # Only a frozen learnable sink goes through FA4's sink path (which rejects pack_gqa); a trainable sink
             # calls _with_sink_grad, which strips learnable_sink and runs sink-less FA4 with pack_gqa enabled.
@@ -814,8 +819,15 @@ def warm_fa4_kernels(model: PreTrainedModel, *, dtype: torch.dtype, device: torc
             has_frozen_sink = sink is not None and not sink.requires_grad
             packable = _fa4_bwd_packable(heads, kv_heads, head_dim, has_sink=has_frozen_sink)
             choices = pack_choices if packable else (pack_choices[0],)
+            # Any sequence of <= 128 tokens has seq_len <= window whenever window >= 128, so FA4 strips window_size
+            # and dispatches the windowless single-block kernel instead; warming length=128 with that window is dead.
+            lengths = (
+                (seq_len,)
+                if window is not None and window >= _FA4_QUERY_TILE_ROWS
+                else (seq_len, _FA4_QUERY_TILE_ROWS)
+            )
             calls = 0
-            for length in (seq_len, _FA4_QUERY_TILE_ROWS):
+            for length in lengths:
                 for idx, choice in enumerate(choices):
                     units.append(
                         functools.partial(
@@ -852,7 +864,6 @@ def warm_fa4_kernels(model: PreTrainedModel, *, dtype: torch.dtype, device: torc
         # Geometry x sink x full/sliding x length x dense/varlen; a missed variant compiles mid-run. A sinks model calls
         # FA4 with its frozen sink, sink-less under a trained sink's rescale (whose backward takes the LSE's gradient),
         # and sink-less under Ulysses: no sink, a frozen one and a trained one.
-        hints = current_warmup_hints()
         allow_varlen = hints.needs_varlen is not False
         sink_grads = (None, False, True) if sinks else (None,)
         variants = 0
@@ -864,9 +875,16 @@ def warm_fa4_kernels(model: PreTrainedModel, *, dtype: torch.dtype, device: torc
                         heads, device=device, dtype=dtype, requires_grad=sink_grad
                     )
                 for window in sorted(layer_windows, key=lambda w: w or 0):
+                    if window is not None and max_seq_len is not None and max_seq_len <= window:
+                        continue
                     kwargs = {**layer_kwargs, **({"window_size": (window - 1, window - 1)} if window else {})}
                     variants += _enqueue_rows(
-                        heads, kv_heads, head_dim, varlen=(not softcap) and allow_varlen, **kwargs
+                        heads,
+                        kv_heads,
+                        head_dim,
+                        varlen=(not softcap) and allow_varlen,
+                        window=window,
+                        **kwargs,
                     )
         # One image reaches the dense call and several the varlen one, each image alone; skip families whose image
         # rows are refused and runs scoped to text-only inputs, as their non-causal vision/audio towers never run.

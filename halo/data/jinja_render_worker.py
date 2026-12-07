@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any
 
 import jinja2
+import jinja2.ext
 import numpy as np
 import pyarrow as pa
 from jinja2.sandbox import ImmutableSandboxedEnvironment
@@ -60,12 +61,24 @@ def _strftime_now(fmt: str) -> str:
     return datetime.datetime.now().strftime(fmt)
 
 
+class _GenerationBlockExtension(jinja2.ext.Extension):
+    """Scoped passthrough for HuggingFace's ``{% generation %}...{% endgeneration %}`` tag (used by Muse Spark and
+    LFM2 templates) so standalone ``tokenize=False`` Jinja workers match ``tokenizer.apply_chat_template`` bit-for-bit."""
+
+    tags = {"generation"}
+
+    def parse(self, parser):
+        lineno = next(parser.stream).lineno
+        body = parser.parse_statements(("name:endgeneration",), drop_needle=True)
+        return jinja2.nodes.Scope(body, lineno=lineno)
+
+
 def _compile_jinja_template(template_str: str) -> jinja2.Template:
     """Compile a HF chat template with ``transformers``'s sandboxed Jinja2 environment."""
     env = ImmutableSandboxedEnvironment(
         trim_blocks=True,
         lstrip_blocks=True,
-        extensions=["jinja2.ext.loopcontrols"],
+        extensions=["jinja2.ext.loopcontrols", _GenerationBlockExtension],
     )
     env.filters["tojson"] = _tojson
     env.globals["raise_exception"] = _raise_exception

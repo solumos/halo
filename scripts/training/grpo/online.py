@@ -49,6 +49,7 @@ from halo.model_loading.parallel.frozen_models import (
 from halo.model_loading.parallel.model_source import probe_checkpoint
 from halo.model_loading.parallel.peft_setup import configure_adapter_training
 from halo.models.introspection.config_access import config_model_types
+from halo.models.kernel_warmups import warmup_hints_scope
 from halo.models.moe.config_fields import has_routed_experts
 from halo.models.moe.family_specs import llama_4_query_scale_start
 from halo.rewards.graders.verifiable import RLVR_GRADERS
@@ -269,7 +270,40 @@ def main():
         checkpoint_config=checkpoint_config,
     )
     reject_unfit_on_policy_reference(model_config, grpo_config, parallelism_config)
-    model, tokenizer = load_model_and_tokenizer(context, grpo_config, model_config, args, attn_default=requested_attn)
+    prompt_plus_comp = (
+        int(args.max_prompt_length) + int(grpo_config.max_completion_length)
+        if args.max_prompt_length is not None and grpo_config.max_completion_length is not None
+        else None
+    )
+    online_max_seq_len = (
+        None
+        if args.use_sdpg
+        else (
+            max(int(args.packed_microbatch_tokens), prompt_plus_comp)
+            if args.packed_microbatch_tokens is not None and prompt_plus_comp is not None
+            else prompt_plus_comp
+        )
+    )
+    online_eval_enabled = getattr(grpo_config, "eval_strategy", "no") != "no"
+    online_max_bsz = max(
+        int(grpo_config.per_device_train_batch_size),
+        int(getattr(grpo_config, "per_device_eval_batch_size", 1)) if online_eval_enabled else 1,
+        2 if args.packed_microbatch_tokens is not None else 1,
+    )
+    has_modules_to_save = bool(getattr(model_config, "lora_modules_to_save", None))
+    with warmup_hints_scope(
+        use_peft=None if (model_config.use_peft and has_modules_to_save) else bool(model_config.use_peft),
+        lora_rank=int(model_config.lora_r) if model_config.use_peft else None,
+        has_images=False,
+        needs_varlen=True,
+        uses_head_ce=False,
+        needs_full_logits=not bool(args.use_chunked_grpo_logprobs),
+        max_seq_len=online_max_seq_len,
+        max_batch_size=online_max_bsz,
+    ):
+        model, tokenizer = load_model_and_tokenizer(
+            context, grpo_config, model_config, args, attn_default=requested_attn
+        )
 
     # max_completion_length is the generation budget here (TRL passes it to vLLM), so it is an explicit
     # hyperparameter; max_prompt_length is a dataset filter (rows over it are dropped, not truncated).

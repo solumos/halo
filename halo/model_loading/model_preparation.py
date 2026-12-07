@@ -21,7 +21,10 @@ from transformers.models.auto.modeling_auto import (
 import halo.models.upstream.seq_cls_heads  # noqa: F401  registers the heads before any Auto* class resolves
 from halo.checkpoint.model_card import HUB_TAGS
 from halo.model_loading.checkpoint_coverage import from_pretrained_verified, reject_adapter_directory
-from halo.model_loading.liger.cross_entropy import apply_muse_glimmer_cuda_head_patch
+from halo.model_loading.liger.cross_entropy import (
+    apply_muse_glimmer_cuda_head_patch,
+    apply_muse_spark_cuda_head_patch,
+)
 from halo.model_loading.liger.dispatch import LIGER_CP_FUSED_LOSS_ATTR
 from halo.model_loading.remote_code import apply_remote_code_compat_shims
 from halo.models.attention.backend_setup import (
@@ -51,7 +54,7 @@ from halo.models.families.gpt_oss import apply_gpt_oss_patches
 from halo.models.families.inkling2 import apply_inkling2_patches
 from halo.models.families.mistral4 import apply_mistral4_patches
 from halo.models.families.muse_glimmer import apply_muse_glimmer_patches, uses_muse_glimmer_kernels
-from halo.models.families.muse_spark import apply_muse_spark_patches
+from halo.models.families.muse_spark import apply_muse_spark_patches, uses_muse_spark_kernels
 from halo.models.families.nemotron_h import apply_nemotron_h_patches
 from halo.models.families.qwen4_exp.forwards import apply_qwen4_exp_patches, verify_qwen4_exp_patched
 from halo.models.families.zaya import apply_zaya_patches
@@ -232,6 +235,9 @@ def apply_family_patches(model_config, attn_implementation: str | None) -> str |
     # Else its residual gates, which transformers keeps in fp32, mix the residual stream in bf16 after the run dtype cast.
     if model_type_matches(model_config, "muse_spark"):
         apply_muse_spark_patches()
+        apply_muse_spark_cuda_head_patch()
+        if torch.cuda.is_available() and uses_muse_spark_kernels():
+            set_config_field_run_scoped(model_config, LIGER_CP_FUSED_LOSS_ATTR, True)
     # Else packed documents cross the Mamba scan, autocast runs its fp32 body in bf16, the trainer clamps a time step
     # no engine clamps, and Radio's layer scale trains a value no engine reads.
     if model_type_matches(model_config, "nemotron_h"):

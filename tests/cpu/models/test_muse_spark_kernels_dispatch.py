@@ -17,6 +17,7 @@ from transformers.models.muse_spark import modeling_muse_spark
 from transformers.models.muse_spark.configuration_muse_spark import MuseSparkTextConfig
 from transformers.models.muse_spark.modeling_muse_spark import (
     MuseSparkResidualGate,
+    MuseSparkRMSNorm,
     MuseSparkTextAttention,
     MuseSparkTextCenteredRMSNorm,
     MuseSparkTextDecoderLayer,
@@ -24,12 +25,13 @@ from transformers.models.muse_spark.modeling_muse_spark import (
     MuseSparkTextModel,
 )
 
+from halo.checkpoint.reading import parse_safetensors_header
 from halo.kernels import muse_spark as ms_kernels
 from halo.model_loading.lazy_safetensors.materialization import (
     WeightAction,
     WeightPlan,
-    _parse_shard_header,
-    _plan_byte_range,
+    _shard_header_meta,
+    _shard_readahead_ranges,
 )
 from halo.models import kernel_warmups
 from halo.models.attention.backend_setup import (
@@ -41,6 +43,7 @@ from halo.models.attention.backend_setup import (
 from halo.models.attention.gpt_oss_sinks import SinksPolicy, apply_sinks_policy
 from halo.models.families import muse_spark as family
 from halo.models.gradient_checkpointing import active_recompute_scope, scoped_checkpoint_func
+from halo.models.kernel_warmups import warmup_hints_scope
 from tests.common.attention_stubs import install_compile_counting_cute
 from tests.common.models import TINY_MUSE_SPARK_TEXT_CONFIG
 from tests.common.tiny_models import TINY_MOE_FAMILIES, tiny_family_model
@@ -398,30 +401,79 @@ def test_fa4_warmup_skips_unreachable_muse_spark_towers_and_rotates_by_local_ran
 
 
 def test_safetensors_header_byte_range_matches_direct_pread_layout(tmp_path):
-    """Direct byte-range parsing handles whole tensors and dim-0 expert slices and declines dim-1 slices."""
+    """Safetensors header parsing and slice-exact readahead ranges match on-disk expert slices."""
     experts = torch.arange(8 * 4 * 6, dtype=torch.bfloat16).reshape(8, 4, 6)
     bias = torch.randn(12, dtype=torch.float32)
     shard = tmp_path / "shard.safetensors"
     save_file({"experts": experts, "bias": bias}, str(shard))
 
-    header = _parse_shard_header(str(shard))
+    header = parse_safetensors_header(str(shard))
     assert header is not None
-    whole = _plan_byte_range(header, "bias", WeightPlan(WeightAction.REPLICATE, "shard.safetensors", "bias", "bias"))
-    assert whole is not None and whole[1] == bias.numel() * 4
+    assert "bias" in header.entries and "experts" in header.entries
+    bias_entry = header.entries["bias"]
+    assert bias_entry[3] - bias_entry[2] == bias.numel() * 4
 
+    data_start, meta_map = _shard_header_meta(str(shard))
+    spans = {k: (v[2], v[3]) for k, v in meta_map.items()}
     dim0_plan = WeightPlan(
-        WeightAction.EXPERT_SHARD, "shard.safetensors", "experts", "experts", shard_dim=0, shard_start=2, shard_end=5
+        WeightAction.EXPERT_SHARD,
+        "shard.safetensors",
+        "experts",
+        "experts",
+        shard_dim=0,
+        shard_start=2,
+        shard_end=5,
+        shard_total=8,
     )
-    dim0_rng = _plan_byte_range(header, "experts", dim0_plan)
-    assert dim0_rng is not None and dim0_rng[1] == 3 * 4 * 6 * 2
-    raw = shard.read_bytes()[dim0_rng[0] : dim0_rng[0] + dim0_rng[1]]
+    ranges = _shard_readahead_ranges(data_start, spans, [dim0_plan])
+    assert ranges is not None and len(ranges) == 1
+    off, nbytes = ranges[0]
+    assert nbytes == 3 * 4 * 6 * 2
+    raw = shard.read_bytes()[off : off + nbytes]
     got = torch.frombuffer(bytearray(raw), dtype=torch.bfloat16).reshape(3, 4, 6)
     assert torch.equal(got, experts[2:5])
 
-    dim1_plan = WeightPlan(
-        WeightAction.EXPERT_SHARD, "shard.safetensors", "experts", "experts", shard_dim=1, shard_start=1, shard_end=3
-    )
-    assert _plan_byte_range(header, "experts", dim1_plan) is None
+
+def test_muse_spark_rms_norm_patch_and_fa4_window_pruning(monkeypatch):
+    """``MuseSparkRMSNorm`` patches idempotently with exact CPU fallback, and ``warm_fa4_kernels`` prunes
+    unreachable ``window >= 128`` single-block compiles and windows ``>= max_seq_len``."""
+    family.apply_muse_spark_patches()
+    first_rms_fwd = MuseSparkRMSNorm.forward
+    family.apply_muse_spark_patches()
+    assert MuseSparkRMSNorm.forward is first_rms_fwd
+
+    torch.manual_seed(11)
+    x = torch.randn(2, 6, 32, dtype=torch.bfloat16)
+    for with_scale in (False, True):
+        norm = MuseSparkRMSNorm(32 if with_scale else None, eps=1e-6, with_scale=with_scale).to(torch.bfloat16)
+        if with_scale:
+            with torch.no_grad():
+                norm.weight.normal_(std=0.2)
+        monkeypatch.setenv(KNOB, "1")
+        out_on = norm(x)
+        monkeypatch.setenv(KNOB, "0")
+        out_off = norm(x)
+        ref = family.UPSTREAM_RMS_NORM_FORWARD(norm, x)
+        assert torch.equal(out_on, ref)
+        assert torch.equal(out_off, ref)
+
+    # Muse Spark sliding_window=2048 >= 128: single-block (length=128) with window is unreachable and skipped;
+    # max_seq_len=2048 skips the sliding-window family completely.
+    model = tiny_family_model(TINY_MOE_FAMILIES["muse_spark"], overrides={"sliding_window": 256}).to(torch.bfloat16)
+    model.config._attn_implementation = "flash_attention_4"
+    monkeypatch.setenv("LOCAL_RANK", "0")
+    monkeypatch.setenv("LOCAL_WORLD_SIZE", "1")
+
+    cute_all = install_compile_counting_cute(monkeypatch)
+    warm_fa4_kernels(model, dtype=torch.bfloat16, device=torch.device("cpu"))
+    assert any(key.window and not key.single_block for key in cute_all.compiled)
+    assert not any(key.window and key.single_block for key in cute_all.compiled)
+
+    cute_short = install_compile_counting_cute(monkeypatch)
+    with warmup_hints_scope(max_seq_len=256):
+        warm_fa4_kernels(model, dtype=torch.bfloat16, device=torch.device("cpu"))
+    assert cute_short.compiled
+    assert not any(key.window for key in cute_short.compiled)
 
 
 if __name__ == "__main__":

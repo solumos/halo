@@ -4048,9 +4048,13 @@ def warm_muse_spark_kernels(
     attn_head_layouts: set[tuple[int, int, int, float]] = frozenset(),
     fused_attn_res_pre_ffn_layouts: set[tuple[int, float, float, float, float]] = frozenset(),
     *,
+    ep_unpermute_layouts: set[tuple] | frozenset[tuple] = frozenset(),
+    ep_router_layouts: set[tuple[int, int, int]] | frozenset[tuple[int, int, int]] = frozenset(),
     warm_trainable: bool = True,
     warm_frozen: bool = True,
     lora_rank: int = 32,
+    max_seq_len: int | None = None,
+    max_batch_size: int | None = None,
 ) -> None:
     """Compile every reachable Muse Spark Triton kernel forward and backward on one synthetic row. Rank-local; units
     are split finely and rotated by ``LOCAL_RANK`` so ranks sharing ``TRITON_CACHE_DIR`` compile distinct kernels in
@@ -4172,10 +4176,11 @@ def warm_muse_spark_kernels(
 
         units.append(_warm_ffn_res)
 
+    rope_batches = (1,) if max_batch_size == 1 else (1, 2)
     for n_q_heads, n_k_heads, head_dim, eps in sorted(attn_head_layouts):
         # Split COS_BROADCAST=False (batch=1), COS_BROADCAST=True (batch=2), NoPE, o_gate bwd, and each o_lora split_h
         # into separate rank-rotated units so 8 GPUs compile them in parallel instead of serially on one rank.
-        for batch in (1, 2):
+        for batch in rope_batches:
 
             def _warm_qk_rope_b(b=batch, nq=n_q_heads, nk=n_k_heads, hd=head_dim, e=eps):
                 cos = torch.ones(1, 1, hd, device=device, dtype=dtype)
@@ -4197,21 +4202,31 @@ def warm_muse_spark_kernels(
             with torch.no_grad():
                 qk_rms_norm_rope_bthd(q, k, None, None, e, 1.0)
 
+        units.append(_warm_qk_nope)
+
         def _warm_o_gate_base(nq=n_q_heads, hd=head_dim, e=eps):
             q = torch.zeros(1, 1, nq, hd, device=device, dtype=dtype, requires_grad=True)
             g = torch.zeros(1, 1, nq, hd, device=device, dtype=dtype, requires_grad=True)
             og_out = rms_norm_sigmoid_gate(q, g, e)
             torch.autograd.grad(og_out, (q, g), torch.ones_like(og_out))
 
-        units.extend((_warm_qk_nope, _warm_o_gate_base))
-        if (
+        units.append(_warm_o_gate_base)
+
+        can_o_lora = (
             warm_frozen
             and dtype in (torch.bfloat16, torch.float16)
             and 16 <= head_dim <= 128
             and (head_dim & (head_dim - 1)) == 0
             and 1 <= lora_rank <= 128
-        ):
-            splits = sorted({_select_o_lora_split_h(1024, n_q_heads), _select_o_lora_split_h(8192, n_q_heads)})
+        )
+        if can_o_lora:
+            max_tokens = (
+                max_seq_len * max_batch_size if (max_seq_len is not None and max_batch_size is not None) else None
+            )
+            if max_tokens is not None and max_tokens <= 4096:
+                splits = [_select_o_lora_split_h(max_tokens, n_q_heads)]
+            else:
+                splits = sorted({_select_o_lora_split_h(1024, n_q_heads), _select_o_lora_split_h(8192, n_q_heads)})
             for split_h in splits:
 
                 def _warm_o_lora_split(sh=split_h, nq=n_q_heads, hd=head_dim, e=eps, r=lora_rank):
@@ -4223,6 +4238,22 @@ def warm_muse_spark_kernels(
                         rms_norm_sigmoid_gate_lora_a(q, g, a_w, e, split_h=sh)
 
                 units.append(_warm_o_lora_split)
+
+    for entry in sorted(ep_unpermute_layouts, key=str):
+        hidden, top_k, eps = entry[0], entry[1], entry[2]
+        pen_w_dtype = entry[3] if len(entry) >= 4 else weight_dtype
+
+        def _warm_ep_unperm(h=hidden, k=top_k, e=eps, w_dt=pen_w_dtype):
+            warm_post_expert_unpermute(h, k, device, dtype, w_dt, e)
+
+        units.append(_warm_ep_unperm)
+
+    for num_experts, hidden, top_k in sorted(ep_router_layouts):
+
+        def _warm_ep_router(ne=num_experts, h=hidden, k=top_k):
+            warm_split3_router(ne, h, device, top_k=k)
+
+        units.append(_warm_ep_router)
 
     for unit in _rotated_for_local_rank(units):
         unit()

@@ -15,11 +15,18 @@ import torch.nn.functional as F
 from peft import LoraConfig, inject_adapter_in_model
 from safetensors.torch import save_file
 from torch.utils.checkpoint import checkpoint
-from transformers import MuseSparkConfig, MuseSparkForConditionalGeneration
+from transformers import (
+    AutoModelForCausalLM,
+    MuseSparkConfig,
+    MuseSparkForConditionalGeneration,
+    Qwen3Config,
+    Qwen3ForCausalLM,
+)
 from transformers.models.muse_spark.configuration_muse_spark import MuseSparkTextConfig
 from transformers.models.muse_spark.modeling_muse_spark import (
     MuseSparkMoE,
     MuseSparkResidualGate,
+    MuseSparkRMSNorm,
     MuseSparkTextAttention,
     MuseSparkTextCenteredRMSNorm,
     MuseSparkTextInputScaledRMSNorm,
@@ -50,10 +57,12 @@ from halo.kernels.muse_spark import (
     split3_bf16_weight,
     split3_fp32_linear,
 )
+from halo.model_loading.checkpoint_coverage import from_pretrained_verified
 from halo.model_loading.lazy_safetensors.materialization import SafetensorsWeightLoader, WeightAction, WeightPlan
-from halo.model_loading.liger.cross_entropy import _SyncFreeFusedLinearCrossEntropy
+from halo.model_loading.liger.cross_entropy import _SyncFreeFusedLinearCrossEntropy, apply_muse_spark_cuda_head_patch
 from halo.model_loading.liger.family_specs import LIGER_FAMILY_SPECS
 from halo.model_loading.liger.fused_modules import apply_fused_modules_to_model
+from halo.models.families import muse_spark as ms_family
 from halo.models.families.muse_spark import apply_muse_spark_patches, warm_muse_spark
 from halo.models.gradient_checkpointing import scoped_checkpoint_func
 from tests.common.harness import gpu_test_main, record_check
@@ -64,6 +73,7 @@ from tests.common.models import (
     TINY_MUSE_SPARK_VISION_CONFIG,
 )
 from tests.common.numerics import fro_rel_err
+from tests.common.tiny_models import TINY_MOE_FAMILIES, tiny_family_model
 
 KNOB = "HALO_MUSE_SPARK_KERNELS"
 FLOORS = {torch.float32: 2e-6, torch.bfloat16: 3e-3}
@@ -1138,6 +1148,100 @@ def _check_pass1_and_replay_ffn_residual():
     assert torch.equal(x_rep.grad, x_ref.grad), "post_ffn_res replay d_x mismatch"
 
 
+def _check_wave13a_rms_norm_cuda_head_and_direct_cuda_load():
+    """Verify Wave 13A: native ``F.rms_norm`` on ``MuseSparkRMSNorm`` (weighted & weightless), CUDA-only
+    ``apply_muse_spark_cuda_head_patch()`` (SFT labels + GRPO labels=None), and direct-to-CUDA
+    ``from_pretrained_verified(..., device_map={"": 0})`` bit-exact parity vs stock HF."""
+    # 1. MuseSparkRMSNorm (with_scale=False and with_scale=True) fwd & bwd parity on CUDA.
+    torch.manual_seed(91)
+    for with_scale in (False, True):
+        for dtype in (torch.bfloat16, torch.float32):
+            norm = MuseSparkRMSNorm(8192 if with_scale else None, eps=1e-6, with_scale=with_scale).cuda().to(dtype)
+            if with_scale:
+                with torch.no_grad():
+                    norm.weight.normal_(std=0.2)
+            x0 = torch.randn(4, 16, 8192, device="cuda", dtype=dtype)
+            dy = torch.randn_like(x0)
+
+            x_r = x0.clone().requires_grad_(True)
+            with _knob("0"):
+                y_r = norm(x_r)
+                y_r.backward(dy)
+            dw_r = norm.weight.grad.clone() if with_scale else None
+            norm.zero_grad(set_to_none=True)
+
+            x_f = x0.clone().requires_grad_(True)
+            with _knob("1"):
+                y_f = norm(x_f)
+                y_f.backward(dy)
+            dw_f = norm.weight.grad.clone() if with_scale else None
+
+            tol = 2e-3 if dtype == torch.bfloat16 else 1e-5
+            assert fro_rel_err(y_f.detach(), y_r.detach()) < tol, (
+                f"MuseSparkRMSNorm fwd mismatch ({with_scale}, {dtype})"
+            )
+            assert fro_rel_err(x_f.grad, x_r.grad) < tol, f"MuseSparkRMSNorm dx mismatch ({with_scale}, {dtype})"
+            if with_scale:
+                assert fro_rel_err(dw_f, dw_r) < tol, f"MuseSparkRMSNorm dw mismatch ({dtype})"
+
+    # 2. apply_muse_spark_cuda_head_patch(): SFT (labels) + GRPO (labels=None) parity on CUDA.
+    apply_muse_spark_cuda_head_patch()
+    torch.manual_seed(92)
+    m_base = tiny_family_model(TINY_MOE_FAMILIES["muse_spark"]).cuda().to(torch.bfloat16).train()
+    m_ref = copy.deepcopy(m_base)
+    vocab = m_base.config.text_config.vocab_size
+    ids = torch.randint(0, vocab, (2, 16), device="cuda")
+    labels = ids.clone()
+    labels[:, :4] = -100
+
+    with _knob("0"):
+        out_r = m_ref(input_ids=ids, labels=labels, use_cache=False)
+        out_r.loss.backward()
+    with _knob("1"):
+        out_f = m_base(input_ids=ids, labels=labels, use_cache=False)
+        out_f.loss.backward()
+    assert out_f.logits is None, "apply_muse_spark_cuda_head_patch should skip full logits on CUDA SFT"
+    rel_loss = abs(out_f.loss.item() - out_r.loss.item()) / max(abs(out_r.loss.item()), 1e-6)
+    assert rel_loss < 5e-3, f"MuseSpark CUDA head patch loss drift: {rel_loss:.4e}"
+    with torch.no_grad():
+        with _knob("0"):
+            lg_r = m_ref(input_ids=ids, use_cache=False).logits
+        with _knob("1"):
+            lg_f = m_base(input_ids=ids, use_cache=False).logits
+    assert lg_f is not None and fro_rel_err(lg_f, lg_r) < 5e-3
+
+    # 3. Direct-to-CUDA fast sharded loader matches stock HF from_pretrained bit-for-bit on device_map={"": 0}.
+    torch.manual_seed(93)
+    qcfg = Qwen3Config(
+        vocab_size=64,
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=8,
+        tie_word_embeddings=True,
+    )
+    src = Qwen3ForCausalLM(qcfg).to(torch.bfloat16)
+    with tempfile.TemporaryDirectory() as tmpdir:
+        src.save_pretrained(tmpdir, max_shard_size="16KB")
+        m_fast = from_pretrained_verified(
+            AutoModelForCausalLM, tmpdir, dtype=torch.bfloat16, device_map={"": 0}, local_files_only=True
+        )
+        m_stock = AutoModelForCausalLM.from_pretrained(
+            tmpdir, dtype=torch.bfloat16, device_map={"": 0}, local_files_only=True
+        )
+        assert getattr(m_fast, "hf_device_map", None) == {"": 0}
+        assert m_fast.lm_head.weight.data_ptr() == m_fast.model.embed_tokens.weight.data_ptr()
+        stock_sd = m_stock.state_dict()
+        for k, v in m_fast.state_dict().items():
+            assert v.device.type == "cuda" and v.device.index == 0, f"{k} stranded on {v.device}"
+            assert torch.equal(v, stock_sd[k]), f"direct CUDA load mismatch on {k}"
+        for name, buf in m_fast.named_buffers():
+            assert buf.device.type == "cuda" and buf.device.index == 0, f"buffer {name} on {buf.device}"
+    assert ms_family.UPSTREAM_RMS_NORM_FORWARD is not None
+
+
 @gpu_test_main(exact_world_size=1, prefix="muse_spark_kernels", partial_state=False)
 def run(ctx) -> dict:
     apply_muse_spark_patches()
@@ -1165,6 +1269,11 @@ def run(ctx) -> dict:
     record_check(checks, "muse_spark_flce_cuda", _check_muse_spark_flce_cuda)
     record_check(checks, "flce_ignored_row_compaction", _check_flce_ignored_row_compaction)
     record_check(checks, "pass1_and_replay_ffn_residual", _check_pass1_and_replay_ffn_residual)
+    record_check(
+        checks,
+        "wave13a_rms_norm_cuda_head_and_direct_cuda_load",
+        _check_wave13a_rms_norm_cuda_head_and_direct_cuda_load,
+    )
     return {"checks": checks}
 
 

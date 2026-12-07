@@ -159,11 +159,29 @@ def main():
         or (grpo_eval_enabled and getattr(offline_grpo_config, "per_device_eval_batch_size", 1) > 1)
     )
     has_modules_to_save = bool(getattr(model_config, "lora_modules_to_save", None))
+    grpo_max_seq = (
+        int(offline_grpo_config.max_prompt_length) + int(offline_grpo_config.max_completion_length)
+        if (offline_grpo_config.max_prompt_length and offline_grpo_config.max_completion_length)
+        else None
+    )
+    grpo_max_bsz = max(
+        offline_grpo_config.per_device_train_batch_size,
+        getattr(offline_grpo_config, "per_device_eval_batch_size", 1) if grpo_eval_enabled else 1,
+    )
+    grpo_full_logits = (
+        not bool(offline_grpo_config.use_chunked_grpo_logprobs)
+        and not parallelism_config.is_cp_mode
+        and not parallelism_config.is_pp_mode
+    )
     with warmup_hints_scope(
         use_peft=None if (model_config.use_peft and has_modules_to_save) else bool(model_config.use_peft),
         lora_rank=int(model_config.lora_r) if model_config.use_peft else None,
         has_images=False,
         needs_varlen=grpo_needs_varlen,
+        uses_head_ce=False,
+        needs_full_logits=grpo_full_logits,
+        max_seq_len=grpo_max_seq,
+        max_batch_size=grpo_max_bsz,
     ):
         model, tokenizer = load_model_and_tokenizer(
             context, offline_grpo_config, model_config, args, attn_default=requested_attn

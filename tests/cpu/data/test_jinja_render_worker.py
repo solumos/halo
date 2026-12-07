@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import threading
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -275,6 +276,62 @@ def test_extract_slim_arrow_table_rejects_non_plain_features() -> None:
     """Non-plain HF decoding features (ClassLabel, Image) are rejected by extract_slim_arrow_table."""
     cls_ds = Dataset.from_dict({"label": [0, 1]}, features=Features({"label": ClassLabel(names=["a", "b"])}))
     assert worker_mod.extract_slim_arrow_table(cls_ds) is None
+
+
+def test_jinja_subprocess_renders_muse_spark_generation_tag_template(monkeypatch) -> None:
+    """The standalone Jinja worker compiles HF ``{% generation %}`` blocks (used by Muse Spark's template)
+    identically to transformers' ``apply_chat_template`` instead of failing over to single-core Python."""
+    template_path = Path(__file__).resolve().parents[3] / "jinja-templates/muse-spark/muse-spark-fixed-date.jinja"
+    template_str = template_path.read_text(encoding="utf-8")
+    tokenizer = _build_local_chat_tokenizer()
+    tokenizer.chat_template = template_str
+
+    # Direct template compilation in the worker must succeed without TemplateSyntaxError.
+    compiled = worker_mod._compile_jinja_template(template_str)
+    assert compiled is not None
+
+    rows = [
+        [
+            {"role": "user", "content": f"Question {i}: what is {i}?"},
+            {"role": "assistant", "content": f"The answer is {i}."},
+        ]
+        for i in range(64)
+    ]
+    ds = Dataset.from_dict({"messages": rows})
+    render_kwargs = {
+        "conversation_field": "messages",
+        "system_prompt": None,
+        "model_supports_system_role": True,
+        "interleaved_thinking": False,
+        "tools_field": None,
+        "reasoning_effort_field": None,
+    }
+    ref_texts, ref_flags = chat_mod._render_all_rows(ds, tokenizer, render_kwargs, strip_bos_token=None, num_proc=1)
+
+    called = {"count": 0}
+    real_run = worker_mod.run_jinja_render_subprocesses
+
+    def _spy(*args, **kwargs):
+        called["count"] += 1
+        return real_run(*args, **kwargs)
+
+    monkeypatch.setattr(chat_mod, "run_jinja_render_subprocesses", _spy)
+    monkeypatch.setattr(chat_mod, "_MIN_SUBPROCESS_ROWS", 16)
+    monkeypatch.setattr(chat_mod, "_SUBPROCESS_ROWS_PER_WORKER", 16)
+    stop = threading.Event()
+    bg = threading.Thread(target=stop.wait, daemon=True)
+    bg.start()
+    try:
+        sub_texts, sub_flags = chat_mod._render_all_rows(
+            ds, tokenizer, render_kwargs, strip_bos_token=None, num_proc=2
+        )
+    finally:
+        stop.set()
+        bg.join(timeout=2)
+
+    assert called["count"] == 1
+    assert sub_texts.to_pylist() == ref_texts.to_pylist()
+    assert np.array_equal(sub_flags, ref_flags)
 
 
 if __name__ == "__main__":

@@ -1722,7 +1722,13 @@ def warm_muse_glimmer(model: nn.Module) -> None:
     if not uses_muse_glimmer_kernels() or not torch.cuda.is_available():
         return
     hints = current_warmup_hints()
-    allow_cpu_staged = hints.use_peft is not None or hints.has_images is not None or hints.needs_varlen is not None
+    allow_cpu_staged = (
+        hints.use_peft is not None
+        or hints.has_images is not None
+        or hints.needs_varlen is not None
+        or hints.uses_head_ce is not None
+        or hints.needs_full_logits is not None
+    )
     default_dev: torch.device | None = None
     by_device: dict[tuple[torch.device, torch.dtype], tuple[set, set, set, set, list[bool]]] = {}
 
@@ -1824,6 +1830,7 @@ def warm_muse_glimmer(model: nn.Module) -> None:
                 post_res,
                 warm_trainable=warm_train,
                 warm_frozen=warm_frozen,
+                warm_softcap=(hints.needs_full_logits is not False),
             )
         )
         for hidden, eps in sorted(centered):
@@ -1842,12 +1849,13 @@ def warm_muse_glimmer(model: nn.Module) -> None:
                         centered_rms_norm(x, w, e)
 
                 units.append(_warm_centered)
+        rope_batches = (1,) if hints.max_batch_size == 1 else (1, 2)
         for n_q, n_k, hd, eps in sorted(attn_heads):
 
-            def _warm_rope(nq=n_q, nk=n_k, d=hd, e=eps, dev=device, dt=dtype):
+            def _warm_rope(nq=n_q, nk=n_k, d=hd, e=eps, dev=device, dt=dtype, batches=rope_batches):
                 cos = torch.ones(1, 1, d, device=dev, dtype=dt)
                 sin = torch.zeros(1, 1, d, device=dev, dtype=dt)
-                for batch in (1, 2):
+                for batch in batches:
                     q = torch.zeros(batch, 1, nq, d, device=dev, dtype=dt, requires_grad=True)
                     k = torch.zeros(batch, 1, nk, d, device=dev, dtype=dt, requires_grad=True)
                     qo, ko = qk_rms_norm_rope_bthd(q, k, cos, sin, e, 1.0, orthogonal_rope=True)

@@ -446,11 +446,19 @@ def main():
         )
     )
     has_modules_to_save = bool(getattr(model_config, "lora_modules_to_save", None))
+    sft_max_bsz = max(
+        sft_config.per_device_train_batch_size,
+        getattr(sft_config, "per_device_eval_batch_size", 1) if sft_eval_enabled else 1,
+    )
     with warmup_hints_scope(
         use_peft=None if (model_config.use_peft and has_modules_to_save) else bool(model_config.use_peft),
         lora_rank=int(model_config.lora_r) if model_config.use_peft else None,
         has_images=bool(is_vlm),
         needs_varlen=sft_needs_varlen,
+        uses_head_ce=True,
+        needs_full_logits=None if (sft_eval_enabled and not getattr(sft_config, "use_liger_kernel", False)) else False,
+        max_seq_len=sft_config.max_length,
+        max_batch_size=sft_max_bsz,
     ):
         policy = load_policy_model(
             context,

@@ -23,7 +23,7 @@ import torch.nn as nn
 from safetensors import safe_open
 from transformers import PreTrainedModel
 
-from halo.checkpoint.reading import advise_willneed
+from halo.checkpoint.reading import PinnedH2DTransfer, advise_willneed, pread_into_buffer
 from halo.hardware import available_cpu_count, device_total_bytes
 from halo.log import KEY_PREVIEW_COUNT
 from halo.model_loading.checkpoint_coverage import verify_checkpoint_coverage
@@ -34,13 +34,8 @@ from halo.models.introspection.param_roles import fp32_pinned_names
 logger = logging.getLogger(__name__)
 _MAX_LOAD_WORKERS = 8
 
-# Quad-buffered pinned host staging for CUDA safetensors loads: 4 x 64 MiB overlaps multi-threaded preadv / memcpy
-# with PCIe DMA while avoiding small-tensor synchronization bubbles (256 MiB pinned host RAM/rank).
-_PINNED_CHUNK_BYTES = 64 * 2**20
-_PINNED_SLOTS = 4
 _STAGE_THREADS = 8
 _PARALLEL_STAGE_MIN_BYTES = 8 * 2**20
-_SUBSLOT_ALIGN_BYTES = 64
 _READAHEAD_SHARDS = 2
 _READAHEAD_COALESCE_GAP_BYTES = 256 * 2**10
 _MAX_SAFETENSORS_HEADER_BYTES = 100 * 2**20
@@ -68,171 +63,10 @@ def _stage_worker_count() -> int:
     return max(1, min(_STAGE_THREADS, cpus // local_world))
 
 
-def _copy_byte_slice(dst: torch.Tensor, src: torch.Tensor, start: int, end: int) -> None:
-    dst[start:end].copy_(src[start:end])
-
-
-def _pread_exact(fd: int, mv: memoryview, file_base: int, start: int, end: int) -> None:
-    pos = start
-    while pos < end:
-        read_n = os.preadv(fd, (mv[pos:end],), file_base + pos)
-        if read_n <= 0:
-            raise OSError(f"Short preadv at offset {file_base + pos} (got {read_n}, remaining {end - pos})")
-        pos += read_n
-
-
 def _pread_into_buffer(
     fd: int, dst_bytes: torch.Tensor, file_off: int, pool: ThreadPoolExecutor | None, workers: int
 ) -> None:
-    size = dst_bytes.numel()
-    mv = memoryview(dst_bytes.numpy())
-    if size < _PARALLEL_STAGE_MIN_BYTES or workers <= 1 or pool is None:
-        _pread_exact(fd, mv, file_off, 0, size)
-        return
-    stripe = (size + workers - 1) // workers
-    futures = [
-        pool.submit(_pread_exact, fd, mv, file_off, start, min(start + stripe, size))
-        for start in range(0, size, stripe)
-    ]
-    first_err: BaseException | None = None
-    for fut in futures:
-        try:
-            fut.result()
-        except BaseException as exc:
-            if first_err is None:
-                first_err = exc
-    if first_err is not None:
-        raise first_err
-
-
-class _PinnedH2DTransfer:
-    """Multi-buffered pinned-memory streamer for CUDA safetensors loads: reads directly via parallel ``os.preadv``
-    into quad-buffered pinned slots (zero mmap page-fault storm) and stream-casts dtype changes through one 64 MiB
-    GPU scratch buffer without allocating transient full-tensor BF16 copies."""
-
-    def __init__(self, device: str):
-        self._device = torch.device(device)
-        self._slots = [
-            torch.empty(_PINNED_CHUNK_BYTES, dtype=torch.uint8, pin_memory=True) for _ in range(_PINNED_SLOTS)
-        ]
-        self._events = [torch.cuda.Event() for _ in range(_PINNED_SLOTS)]
-        self._used = [False] * _PINNED_SLOTS
-        self._cursor = 0
-        self._slot_offset = 0
-        self._cast_scratch: torch.Tensor | None = None
-        self._workers = _stage_worker_count()
-        self._pool = ThreadPoolExecutor(max_workers=self._workers)
-
-    def _advance_slot(self, stream: torch.cuda.Stream) -> None:
-        if self._slot_offset > 0:
-            self._events[self._cursor].record(stream)
-            self._used[self._cursor] = True
-            self._cursor = (self._cursor + 1) % _PINNED_SLOTS
-            self._slot_offset = 0
-        if self._used[self._cursor]:
-            self._events[self._cursor].synchronize()
-            self._used[self._cursor] = False
-
-    def _reserve_slot(self, size: int, stream: torch.cuda.Stream) -> tuple[int, torch.Tensor]:
-        if self._slot_offset + size > _PINNED_CHUNK_BYTES or self._used[self._cursor]:
-            self._advance_slot(stream)
-        start = self._slot_offset
-        return start, self._slots[self._cursor][start : start + size]
-
-    def _commit_slot(self, start: int, size: int, stream: torch.cuda.Stream) -> None:
-        self._slot_offset = (start + size + _SUBSLOT_ALIGN_BYTES - 1) & ~(_SUBSLOT_ALIGN_BYTES - 1)
-        if self._slot_offset >= _PINNED_CHUNK_BYTES:
-            self._events[self._cursor].record(stream)
-            self._used[self._cursor] = True
-            self._cursor = (self._cursor + 1) % _PINNED_SLOTS
-            self._slot_offset = 0
-
-    def _stage_into(self, staged: torch.Tensor, src_chunk: torch.Tensor) -> None:
-        size = src_chunk.numel()
-        if size < _PARALLEL_STAGE_MIN_BYTES or self._workers <= 1:
-            staged.copy_(src_chunk)
-            return
-        stripe = (size + self._workers - 1) // self._workers
-        futures = [
-            self._pool.submit(_copy_byte_slice, staged, src_chunk, start, min(start + stripe, size))
-            for start in range(0, size, stripe)
-        ]
-        for fut in futures:
-            fut.result()
-
-    def copy(self, tensor: torch.Tensor) -> torch.Tensor:
-        if tensor.device.type != "cpu":
-            return tensor
-        if tensor.numel() == 0:
-            return torch.empty(tensor.shape, dtype=tensor.dtype, device=self._device)
-        src = tensor if tensor.is_contiguous() else tensor.contiguous()
-        src_bytes = src.reshape(-1).view(torch.uint8)
-        total = src_bytes.numel()
-        dst = torch.empty(src.shape, dtype=src.dtype, device=self._device)
-        dst_bytes = dst.reshape(-1).view(torch.uint8)
-        stream = torch.cuda.current_stream(self._device)
-        for offset in range(0, total, _PINNED_CHUNK_BYTES):
-            size = min(_PINNED_CHUNK_BYTES, total - offset)
-            start, staged = self._reserve_slot(size, stream)
-            self._stage_into(staged, src_bytes[offset : offset + size])
-            dst_bytes[offset : offset + size].copy_(staged, non_blocking=True)
-            self._commit_slot(start, size, stream)
-        return dst
-
-    def pread_to_cuda(
-        self,
-        fd: int,
-        file_off: int,
-        shape: tuple[int, ...],
-        src_dtype: torch.dtype,
-        dst_dtype: torch.dtype,
-    ) -> torch.Tensor:
-        numel = math.prod(shape)
-        if numel == 0:
-            return torch.empty(shape, dtype=dst_dtype, device=self._device)
-        elem_bytes = src_dtype.itemsize
-        stream = torch.cuda.current_stream(self._device)
-        dst = torch.empty(shape, dtype=dst_dtype, device=self._device)
-        if dst_dtype == src_dtype:
-            total_bytes = numel * elem_bytes
-            dst_bytes = dst.reshape(-1).view(torch.uint8)
-            for offset in range(0, total_bytes, _PINNED_CHUNK_BYTES):
-                size = min(_PINNED_CHUNK_BYTES, total_bytes - offset)
-                start, staged = self._reserve_slot(size, stream)
-                _pread_into_buffer(fd, staged, file_off + offset, self._pool, self._workers)
-                dst_bytes[offset : offset + size].copy_(staged, non_blocking=True)
-                self._commit_slot(start, size, stream)
-            return dst
-        if self._cast_scratch is None:
-            self._cast_scratch = torch.empty(_PINNED_CHUNK_BYTES, dtype=torch.uint8, device=self._device)
-        dst_flat = dst.reshape(-1)
-        chunk_max_elems = _PINNED_CHUNK_BYTES // elem_bytes
-        for elem_off in range(0, numel, chunk_max_elems):
-            chunk_elems = min(chunk_max_elems, numel - elem_off)
-            chunk_bytes = chunk_elems * elem_bytes
-            start, staged = self._reserve_slot(chunk_bytes, stream)
-            _pread_into_buffer(fd, staged, file_off + elem_off * elem_bytes, self._pool, self._workers)
-            scratch_bytes = self._cast_scratch[:chunk_bytes]
-            scratch_bytes.copy_(staged, non_blocking=True)
-            dst_flat[elem_off : elem_off + chunk_elems].copy_(scratch_bytes.view(src_dtype))
-            self._commit_slot(start, chunk_bytes, stream)
-        return dst
-
-    def close(self) -> None:
-        try:
-            if self._slot_offset > 0 and self._events:
-                self._events[self._cursor].record(torch.cuda.current_stream(self._device))
-                self._used[self._cursor] = True
-                self._slot_offset = 0
-            for slot_idx, used in enumerate(self._used):
-                if used:
-                    self._events[slot_idx].synchronize()
-        finally:
-            self._pool.shutdown(wait=True)
-            self._cast_scratch = None
-            self._slots.clear()
-            self._events.clear()
-            self._used.clear()
+    pread_into_buffer(fd, dst_bytes, file_off, pool, workers, parallel_min_bytes=_PARALLEL_STAGE_MIN_BYTES)
 
 
 def _shard_header_meta(
@@ -465,7 +299,7 @@ class SafetensorsWeightLoader:
         self._device = device
         self._use_pinned_h2d = device.startswith("cuda") and torch.cuda.is_available()
         self._open_device = "cpu" if self._use_pinned_h2d else device
-        self._h2d: _PinnedH2DTransfer | None = None
+        self._h2d: PinnedH2DTransfer | None = None
         self._handles: dict = {}
         self._handle_lock = threading.Lock()
 
@@ -554,7 +388,7 @@ class SafetensorsWeightLoader:
                     for shard_file in sorted_shards:
                         self._handle(shard_file)
             if self._use_pinned_h2d and live:
-                self._h2d = _PinnedH2DTransfer(self._device)
+                self._h2d = PinnedH2DTransfer(self._device, stage_threads=_stage_worker_count())
             shard_headers: dict[str, tuple[int, dict[str, tuple[str, tuple[int, ...], int, int]]]] = {}
 
             def _advise_shard(name: str) -> None:

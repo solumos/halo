@@ -40,6 +40,7 @@ from liger_kernel.transformers.model.output_classes import LigerMoeCausalLMOutpu
 from torch.autograd.function import once_differentiable
 from transformers.loss import loss_utils
 from transformers.models.muse_glimmer import modeling_muse_glimmer
+from transformers.models.muse_spark import modeling_muse_spark
 
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX, chunked_token_sum, cross_entropy_sum, logit_chunk_rows
 from halo.kernels.lowp.frozen_bank import evict_persistent_for_headroom
@@ -53,6 +54,7 @@ from halo.models.attention.backend_setup import (
 from halo.models.attention.inkling2_relative_flex import scoped_mask_probe, scoped_text_only_input_ids
 from halo.models.attention.layout import TP_OUTPUT_SHARD_SIZE_ATTR
 from halo.models.families.muse_glimmer import scoped_unpad_logits_to_keep, uses_muse_glimmer_kernels
+from halo.models.families.muse_spark import uses_muse_spark_kernels
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.head_transform import HeadTransform, resolve_head_transform, resolve_head_transform_spec
 from halo.models.introspection.config_access import get_config_field
@@ -61,6 +63,8 @@ from halo.models.kernel_warmups import current_warmup_hints, register_kernel_war
 from halo.models.upstream.upstream_guard import resolve_cache_name, takes_legacy_cache_names
 
 # Captured before any patch so the CPU / unsupported-kwarg fallback below cannot recurse.
+_UPSTREAM_MUSE_GLIMMER_FORWARD = modeling_muse_glimmer.MuseGlimmerForConditionalGeneration.forward
+_UPSTREAM_MUSE_SPARK_FORWARD = modeling_muse_spark.MuseSparkForConditionalGeneration.forward
 _TORCH_CROSS_ENTROPY = F.cross_entropy
 # Transient logits budget for sync-free FLCE: bounded <= 512 MiB by default (1/2/5 GiB on >=120 GiB GPUs with
 # >=3/8/20 GiB free when training lm_head; 1/2/4/8 GiB with >=3/6/12/24 GiB free when lm_head is frozen under LoRA),
@@ -3571,18 +3575,21 @@ def build_wrapper_lce_forward(
 
 
 _MUSE_GLIMMER_CUDA_HEAD_PATCHED_ATTR = "_halo_muse_glimmer_cuda_head_patched"
+_MUSE_SPARK_CUDA_HEAD_PATCHED_ATTR = "_halo_muse_spark_cuda_head_patched"
 
 
-def build_cuda_only_wrapper_lce_forward(orig_forward: Callable) -> Callable:
+def build_cuda_only_wrapper_lce_forward(
+    orig_forward: Callable, *, enabled_fn: Callable[[], bool] = uses_muse_glimmer_kernels
+) -> Callable:
     """CUDA-only wrapper around :func:`build_wrapper_lce_forward`: runs sync-free FLCE (and fused scale+softcap when
     ``labels is None``) on CUDA even when ``use_liger_kernel: false``, including full-width TP-sharded heads via
-    chunked in-place softcap CE, falling back to ``orig_forward`` on CPU, when ``HALO_MUSE_GLIMMER_KERNELS=0``, or
+    chunked in-place softcap CE, falling back to ``orig_forward`` on CPU, when ``enabled_fn()`` is False, or
     when ``lm_head`` is PEFT-wrapped or unsupported."""
     lce_forward = build_wrapper_lce_forward(orig_forward)
 
     @functools.wraps(orig_forward)
     def cuda_wrapper_lce_forward(self, *args, **kwargs):
-        if not uses_muse_glimmer_kernels():
+        if not enabled_fn():
             return orig_forward(self, *args, **kwargs)
         head = getattr(self, "lm_head", None)
         w = getattr(head, "weight", None)
@@ -3625,10 +3632,28 @@ def apply_muse_glimmer_cuda_head_patch() -> None:
     ``MuseGlimmerForConditionalGeneration``."""
     register_kernel_warmup(warm_softcap_ce_kernels)
     cls = modeling_muse_glimmer.MuseGlimmerForConditionalGeneration
-    if getattr(cls.forward, _MUSE_GLIMMER_CUDA_HEAD_PATCHED_ATTR, False):
+    if (
+        getattr(cls.forward, _MUSE_GLIMMER_CUDA_HEAD_PATCHED_ATTR, False)
+        or getattr(cls.forward, "__module__", "") == __name__
+    ):
         return
-    wrapped = build_cuda_only_wrapper_lce_forward(cls.forward)
+    wrapped = build_cuda_only_wrapper_lce_forward(_UPSTREAM_MUSE_GLIMMER_FORWARD, enabled_fn=uses_muse_glimmer_kernels)
     setattr(wrapped, _MUSE_GLIMMER_CUDA_HEAD_PATCHED_ATTR, True)
+    patch_layer_forward(cls, wrapped)
+
+
+def apply_muse_spark_cuda_head_patch() -> None:
+    """Idempotently install the CUDA-only fused head loss / scale+softcap wrapper on
+    ``MuseSparkForConditionalGeneration``."""
+    register_kernel_warmup(warm_softcap_ce_kernels)
+    cls = modeling_muse_spark.MuseSparkForConditionalGeneration
+    if (
+        getattr(cls.forward, _MUSE_SPARK_CUDA_HEAD_PATCHED_ATTR, False)
+        or getattr(cls.forward, "__module__", "") == __name__
+    ):
+        return
+    wrapped = build_cuda_only_wrapper_lce_forward(_UPSTREAM_MUSE_SPARK_FORWARD, enabled_fn=uses_muse_spark_kernels)
+    setattr(wrapped, _MUSE_SPARK_CUDA_HEAD_PATCHED_ATTR, True)
     patch_layer_forward(cls, wrapped)
 
 
@@ -3807,7 +3832,13 @@ def warm_softcap_ce_kernels(model: nn.Module) -> None:
     if w is None or w.is_meta or w.ndim != 2 or w.dtype not in (torch.bfloat16, torch.float16, torch.float32):
         return
     hints = current_warmup_hints()
-    allow_cpu_staged = hints.use_peft is not None or hints.has_images is not None or hints.needs_varlen is not None
+    allow_cpu_staged = (
+        hints.use_peft is not None
+        or hints.has_images is not None
+        or hints.needs_varlen is not None
+        or hints.uses_head_ce is not None
+        or hints.needs_full_logits is not None
+    )
     if not w.is_cuda and not allow_cpu_staged:
         return
     device = w.device if w.is_cuda else torch.device(f"cuda:{torch.cuda.current_device()}")
@@ -3818,8 +3849,9 @@ def warm_softcap_ce_kernels(model: nn.Module) -> None:
     softcap = float(transform.softcap)
     logit_scale = 1.0 if transform.logit_scale is None else float(transform.logit_scale)
     can_single_pass = softcap <= 45.0 and vocab_size <= (1 << 20) and dtype in (torch.bfloat16, torch.float32)
-    warm_frozen = hints.use_peft is not False and can_single_pass
-    warm_trainable = hints.use_peft is not True or not can_single_pass
+    warm_ce = hints.uses_head_ce is not False
+    warm_frozen = warm_ce and hints.use_peft is not False and can_single_pass
+    warm_trainable = warm_ce and (hints.use_peft is not True or not can_single_pass)
 
     units: list[Callable[[], None]] = []
     if warm_frozen:
@@ -3856,7 +3888,7 @@ def warm_softcap_ce_kernels(model: nn.Module) -> None:
 
         units.append(_warm_bounded)
 
-    if logit_scale != 1.0:
+    if logit_scale != 1.0 and hints.needs_full_logits is not False:
 
         def _warm_scale_softcap(sc=softcap, ls=logit_scale, dev=device, dt=dtype):
             z = torch.zeros((2, 64), device=dev, dtype=dt, requires_grad=True)
