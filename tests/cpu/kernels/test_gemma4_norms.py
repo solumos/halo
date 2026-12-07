@@ -20,7 +20,10 @@ from halo.kernels.gemma4_norms import (
 from halo.models.families.gemma4 import (
     UPSTREAM_ATTENTION_FORWARD,
     UPSTREAM_DECODER_LAYER_FORWARD,
+    _can_alias_cat2_dim0,
+    _FusedMultiProjLinear,
     _FusedStackedLinear,
+    _try_alias_cat2_dim0_no_grad,
     apply_gemma4_patches,
 )
 
@@ -203,6 +206,64 @@ def test_gemma4_decoder_layer_patch_matches_upstream_with_moe_enabled():
     for (n, p_ref), (_, p_cand) in zip(ref_model.named_parameters(), cand_model.named_parameters(), strict=True):
         if p_ref.grad is not None:
             assert torch.equal(p_cand.grad, p_ref.grad), f"grad mismatch on {n}"
+
+
+def test_fused_stacked_linear_zero_copy_alias_and_fallback():
+    torch.manual_seed(7)
+    buf = torch.randn(32, 24, dtype=torch.float32)
+    w1_alias = buf[:16].detach().requires_grad_(True)
+    w2_alias = buf[16:].detach().requires_grad_(True)
+    assert _can_alias_cat2_dim0(w1_alias, w2_alias)
+    with torch.no_grad():
+        view = _try_alias_cat2_dim0_no_grad(w1_alias, w2_alias)
+    assert view is not None and view.data_ptr() == buf.data_ptr()
+    assert _try_alias_cat2_dim0_no_grad(w1_alias, w2_alias) is None  # refuses under grad_enabled
+
+    w1_sep = w1_alias.detach().clone().requires_grad_(True)
+    w2_sep = w2_alias.detach().clone().requires_grad_(True)
+    assert not _can_alias_cat2_dim0(w1_sep, w2_sep)
+
+    x1 = torch.randn(2, 5, 24, dtype=torch.float32, requires_grad=True)
+    x2 = x1.detach().clone().requires_grad_(True)
+    go = torch.randn(2, 5, 32, dtype=torch.float32)
+
+    out_alias = _FusedStackedLinear.apply(x1, w1_alias, w2_alias)
+    out_sep = _FusedStackedLinear.apply(x2, w1_sep, w2_sep)
+    assert torch.equal(out_alias, out_sep)
+    out_alias.backward(go)
+    out_sep.backward(go)
+    assert torch.equal(x1.grad, x2.grad)
+    assert torch.equal(w1_alias.grad, w1_sep.grad)
+    assert torch.equal(w2_alias.grad, w2_sep.grad)
+
+
+def test_fused_multi_proj_linear_qkv_and_qk_parity():
+    torch.manual_seed(11)
+    for out_dims in ((16, 8, 8), (16, 8)):
+        x_ref = torch.randn(2, 6, 24, dtype=torch.float32, requires_grad=True)
+        x_got = x_ref.detach().clone().requires_grad_(True)
+        ws_ref = [torch.randn(d, 24, dtype=torch.float32, requires_grad=True) for d in out_dims]
+        ws_got = [w.detach().clone().requires_grad_(True) for w in ws_ref]
+
+        outs_ref = tuple(torch.nn.functional.linear(x_ref, w) for w in ws_ref)
+        outs_got = _FusedMultiProjLinear.apply(x_got, *ws_got)
+        for o_ref, o_got in zip(outs_ref, outs_got, strict=True):
+            assert torch.equal(o_ref, o_got)
+
+        gs = [torch.randn_like(o) for o in outs_ref]
+        torch.autograd.backward(outs_ref, gs)
+        torch.autograd.backward(outs_got, gs)
+        torch.testing.assert_close(x_got.grad, x_ref.grad, rtol=1e-5, atol=1e-5)
+        for w_ref, w_got in zip(ws_ref, ws_got, strict=True):
+            torch.testing.assert_close(w_got.grad, w_ref.grad, rtol=1e-5, atol=1e-5)
+
+    # Partial None grad (only first output receives grad) and frozen weight.
+    x_p = torch.randn(2, 4, 16, dtype=torch.float32, requires_grad=True)
+    w_a = torch.randn(8, 16, dtype=torch.float32, requires_grad=True)
+    w_b = torch.randn(8, 16, dtype=torch.float32, requires_grad=False)
+    oa, _ = _FusedMultiProjLinear.apply(x_p, w_a, w_b)
+    oa.sum().backward()
+    assert x_p.grad is not None and w_a.grad is not None and w_b.grad is None
 
 
 if __name__ == "__main__":

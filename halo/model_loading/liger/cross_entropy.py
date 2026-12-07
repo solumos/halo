@@ -74,6 +74,9 @@ _FLCE_FROZEN_HEAD_XXL_MIN_FREE_BYTES = 24 * 1024 * 1024 * 1024
 _FLCE_LARGE_VRAM_LOGITS_BUDGET_BYTES = 1024 * 1024 * 1024
 _FLCE_XL_VRAM_LOGITS_BUDGET_BYTES = 2048 * 1024 * 1024
 _FLCE_XXL_VRAM_LOGITS_BUDGET_BYTES = 5 * 1024 * 1024 * 1024
+_FLCE_TRAINED_B300_VRAM_THRESHOLD_BYTES = 200 * 1024**3
+_FLCE_TRAINED_B300_LOGITS_BUDGET_BYTES = 8 * 1024 * 1024 * 1024
+_FLCE_TRAINED_B300_MIN_FREE_BYTES = 24 * 1024 * 1024 * 1024
 _FLCE_TRAINED_LARGE_VRAM_THRESHOLD_BYTES = 120 * 1024**3
 _FLCE_TRAINED_LARGE_MIN_FREE_BYTES = 3 * 1024 * 1024 * 1024
 _FLCE_TRAINED_XL_MIN_FREE_BYTES = 8 * 1024 * 1024 * 1024
@@ -89,7 +92,9 @@ _VOCAB_ALIGN = 64
 _LOG2E = tl.constexpr(1.4426950408889634)
 _LN2 = tl.constexpr(0.6931471805599453)
 # Compact ignore_index rows only on large-vocab CUDA workloads where skipping >=10% of rows dwarfs 1 nonzero sync.
+# Trained-head softcap models skip compaction at <=2048 rows to avoid multi-rank event-sync skew on short batches.
 _COMPACT_MIN_ROWS = 256
+_TRAINED_SOFTCAP_COMPACT_MIN_ROWS = 2049
 _FLCE_COMPACT_MIN_ROWS = _COMPACT_MIN_ROWS
 _COMPACT_MIN_LOGITS = 32_000_000
 _COMPACT_MAX_KEEP_RATIO = 0.90
@@ -329,6 +334,8 @@ def _resolve_row_scale_tile(n_cols: int) -> tuple[int, int, int, bool]:
         return _SCALE_COLS_PER_CTA, 1024, 4, True
     if n_cols >= 512 and (n_cols % 512) == 0:
         return _SCALE_COLS_PER_CTA, 512, 2, True
+    if n_cols >= 1024 and (n_cols % 256) == 0:
+        return _SCALE_COLS_PER_CTA, 1024, 4, False
     if n_cols >= 256 and (n_cols % 256) == 0:
         return _SCALE_COLS_PER_CTA, 256, 1, True
     block_size = min(1024, triton.next_power_of_2(max(n_cols, 16)))
@@ -1531,9 +1538,12 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
         # called from build_lce_forward) lets us skip forward/CE/dX GEMMs on all ignored rows.
         valid_idx: torch.Tensor | None = None
         row_to_compact: torch.Tensor | None = None
+        compact_min_rows = (
+            _TRAINED_SOFTCAP_COMPACT_MIN_ROWS if (softcap is not None and weight_needs_grad) else _COMPACT_MIN_ROWS
+        )
         if (
             device.type == "cuda"
-            and n_rows >= _COMPACT_MIN_ROWS
+            and n_rows >= compact_min_rows
             and n_rows * vocab_size >= _COMPACT_MIN_LOGITS
             and not torch.cuda.is_current_stream_capturing()
             and not torch.compiler.is_compiling()
@@ -1731,14 +1741,21 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
                 up_xxl_budget, up_xxl_min = _FLCE_FROZEN_HEAD_XXL_BUDGET_BYTES, _FLCE_FROZEN_HEAD_XXL_MIN_FREE_BYTES
             else:
                 device_idx = device.index if device.index is not None else torch.cuda.current_device()
+                total_mem = _device_total_memory(device_idx)
                 can_upgrade = (
                     full_logits_bytes > _FLCE_LOGITS_BUDGET_BYTES
-                    and _device_total_memory(device_idx) >= _FLCE_TRAINED_LARGE_VRAM_THRESHOLD_BYTES
+                    and total_mem >= _FLCE_TRAINED_LARGE_VRAM_THRESHOLD_BYTES
                 )
                 up_med_budget, up_med_min = _FLCE_LARGE_VRAM_LOGITS_BUDGET_BYTES, _FLCE_TRAINED_LARGE_MIN_FREE_BYTES
                 up_large_budget, up_large_min = _FLCE_XL_VRAM_LOGITS_BUDGET_BYTES, _FLCE_TRAINED_XL_MIN_FREE_BYTES
                 up_xl_budget, up_xl_min = _FLCE_XXL_VRAM_LOGITS_BUDGET_BYTES, _FLCE_TRAINED_XXL_MIN_FREE_BYTES
-                up_xxl_budget, up_xxl_min = 0, 0
+                if total_mem >= _FLCE_TRAINED_B300_VRAM_THRESHOLD_BYTES:
+                    up_xxl_budget, up_xxl_min = (
+                        _FLCE_TRAINED_B300_LOGITS_BUDGET_BYTES,
+                        _FLCE_TRAINED_B300_MIN_FREE_BYTES,
+                    )
+                else:
+                    up_xxl_budget, up_xxl_min = 0, 0
             want_large = can_upgrade and full_logits_bytes > up_med_budget
             # Restrict >=4 GiB XL/XXL tiers to custom int64-indexed CE so upstream Liger CE never hits >= 2^31 elems.
             want_xl = use_custom_ce and want_large and full_logits_bytes > up_large_budget
@@ -3107,8 +3124,14 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
                     # shift_labels + cumsum/scatter compaction when consumed right after embed_tokens.
                     mask_probe = _launch_async_mask_probe(attention_mask, position_ids)
                     vocab_est = int(self.lm_head.weight.shape[0]) if hasattr(self, "lm_head") else 0
+                    lm_head_trainable = hasattr(self, "lm_head") and self.lm_head.weight.requires_grad
+                    compact_min_rows = (
+                        _TRAINED_SOFTCAP_COMPACT_MIN_ROWS
+                        if (transform.softcap is not None and lm_head_trainable)
+                        else _COMPACT_MIN_ROWS
+                    )
                     n_label_rows = src_labels.numel()
-                    if n_label_rows >= _COMPACT_MIN_ROWS and n_label_rows * vocab_est >= _COMPACT_MIN_LOGITS:
+                    if n_label_rows >= compact_min_rows and n_label_rows * vocab_est >= _COMPACT_MIN_LOGITS:
                         if shift_labels is None:
                             shift_labels = _shift_causal_labels(labels, ignore_idx)
                         else:

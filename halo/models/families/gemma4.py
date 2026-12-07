@@ -49,15 +49,50 @@ _GLU_MUL_ATTR = "_halo_glu_mul"
 _PATCHED_ATTR = "_halo_gemma4_patched"
 
 
+def _can_alias_cat2_dim0(w1: torch.Tensor, w2: torch.Tensor) -> bool:
+    """Whether two 2-D weights sit back-to-back in storage so dim-0 concatenation is a zero-copy view."""
+    return (
+        w1.numel() > 0
+        and w2.numel() > 0
+        and w1.is_contiguous()
+        and w2.is_contiguous()
+        and w1.ndim == 2
+        and w2.ndim == 2
+        and w1.shape[1] == w2.shape[1]
+        and w1.dtype == w2.dtype
+        and w1.device == w2.device
+        and w1.untyped_storage().data_ptr() == w2.untyped_storage().data_ptr()
+        and w1.data_ptr() + w1.nbytes == w2.data_ptr()
+    )
+
+
+def _try_alias_cat2_dim0_no_grad(w1: torch.Tensor, w2: torch.Tensor) -> torch.Tensor | None:
+    """Zero-copy dim-0 concatenation view under ``no_grad`` when two 2-D weights sit back-to-back in FSDP2 storage."""
+    if torch.is_grad_enabled() or not _can_alias_cat2_dim0(w1, w2):
+        return None
+    out = torch.empty((0,), dtype=w1.dtype, device=w1.device)
+    out.set_(
+        w1.untyped_storage(),
+        w1.storage_offset(),
+        (w1.shape[0] + w2.shape[0], w1.shape[1]),
+        (w1.shape[1], 1),
+    )
+    return out
+
+
 class _FusedStackedLinear(torch.autograd.Function):
     """Fused multi-output linear saving original weights rather than the concatenated buffer (FSDP2-reshard safe)."""
 
     @staticmethod
     def forward(ctx, x: torch.Tensor, *weights: torch.Tensor) -> torch.Tensor:
-        w_cat = torch.cat(weights, dim=0)
+        w_cat = _try_alias_cat2_dim0_no_grad(*weights) if len(weights) == 2 else None
+        if w_cat is None:
+            w_cat = torch.cat(weights, dim=0)
         ctx.save_for_backward(x, *weights)
         ctx.out_sizes = tuple(w.shape[0] for w in weights)
-        return F.linear(x, w_cat)
+        out = F.linear(x, w_cat)
+        del w_cat
+        return out
 
     @staticmethod
     @once_differentiable
@@ -68,7 +103,9 @@ class _FusedStackedLinear(torch.autograd.Function):
             grad_out = grad_out.to(x.dtype)
         dx: torch.Tensor | None = None
         if ctx.needs_input_grad[0]:
-            w_cat = torch.cat(weights, dim=0)
+            w_cat = _try_alias_cat2_dim0_no_grad(*weights) if len(weights) == 2 else None
+            if w_cat is None:
+                w_cat = torch.cat(weights, dim=0)
             dx = torch.matmul(grad_out, w_cat)
             del w_cat
         needs_w = ctx.needs_input_grad[1:]
@@ -83,9 +120,60 @@ class _FusedStackedLinear(torch.autograd.Function):
         return (dx, *d_weights)
 
 
+class _FusedMultiProjLinear(torch.autograd.Function):
+    """Separate bias-free linear projections whose backward folds input gradients with ``beta=1`` ``addmm``."""
+
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, *weights: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        ctx.save_for_backward(x, *weights)
+        return tuple(F.linear(x, w) for w in weights)
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, *grads: torch.Tensor | None):
+        saved = ctx.saved_tensors
+        x, weights = saved[0], saved[1:]
+        x2d = x.reshape(-1, x.shape[-1])
+        dx: torch.Tensor | None = None
+        needs_x = ctx.needs_input_grad[0]
+        d_weights: list[torch.Tensor | None] = []
+        for grad, w, needs_w in zip(grads, weights, ctx.needs_input_grad[1:], strict=True):
+            if grad is None:
+                d_weights.append(None)
+                continue
+            if grad.dtype != x.dtype:
+                grad = grad.to(x.dtype)
+            g2d = grad.reshape(-1, w.shape[0])
+            if needs_x:
+                if dx is None:
+                    dx = torch.mm(g2d, w)
+                else:
+                    torch.addmm(dx, g2d, w, out=dx)
+            d_weights.append(torch.mm(g2d.t(), x2d) if needs_w else None)
+        if dx is not None:
+            dx = dx.view_as(x)
+        return (dx, *d_weights)
+
+
 def _has_module_hooks(module: nn.Module) -> bool:
     return bool(
         module._forward_hooks or module._forward_pre_hooks or module._backward_hooks or module._backward_pre_hooks
+    )
+
+
+def _can_use_fused_projs(x: torch.Tensor, *projs: nn.Module) -> bool:
+    if not x.is_cuda:
+        return False
+    if torch.is_autocast_enabled(x.device.type) and x.dtype != torch.get_autocast_dtype(x.device.type):
+        return False
+    return all(
+        type(p) is nn.Linear
+        and p.bias is None
+        and "forward" not in vars(p)
+        and not _has_module_hooks(p)
+        and p.weight.dtype == x.dtype
+        and type(p.weight.data) is torch.Tensor
+        for p in projs
     )
 
 
@@ -119,38 +207,63 @@ def _gemma4_attention_forward(
         self.__dict__["_halo_attn_fn"] = attention_interface
 
     dropout = self.attention_dropout if self.training else 0.0
-    query_states = self.q_norm(self.q_proj(hidden_states).view(hidden_shape))
 
     if self.is_kv_shared_layer:
+        query_states = self.q_norm(self.q_proj(hidden_states).view(hidden_shape))
         query_states = _apply_rotary_bshd_to_bhsd(query_states, cos, sin)
         key_states, value_states = shared_kv_states[self.layer_type]
     else:
-        key_states = self.k_proj(hidden_states).view(hidden_shape)
-        k_weight = getattr(self.k_norm, "weight", None)
-        k_eps = getattr(self.k_norm, "eps", getattr(self.k_norm, "variance_epsilon", None))
-        v_eps = getattr(self.v_norm, "eps", getattr(self.v_norm, "variance_epsilon", None))
+        fused_layer = uses_gemma4_fused_layer()
         if (
-            self.v_proj is None
-            and key_states.is_cuda
-            and uses_gemma4_fused_layer()
-            and k_weight is not None
-            and k_weight.dtype == key_states.dtype
-            and type(k_weight.data) is torch.Tensor
-            and not _has_module_hooks(self.k_norm)
-            and not _has_module_hooks(self.v_norm)
-            and "forward" not in vars(self.k_norm)
-            and "forward" not in vars(self.v_norm)
-            and getattr(self.k_norm, "with_scale", True)
-            and not getattr(self.v_norm, "with_scale", True)
-            and getattr(self.v_norm, "weight", None) is None
-            and k_eps is not None
-            and k_eps == v_eps
+            self.v_proj is not None
+            and fused_layer
+            and _can_use_fused_projs(hidden_states, self.q_proj, self.k_proj, self.v_proj)
         ):
-            key_normed, value_states = fused_kv_shared_rmsnorm_bhsd(key_states, k_weight, k_eps)
+            q_raw, k_raw, v_raw = _FusedMultiProjLinear.apply(
+                hidden_states, self.q_proj.weight, self.k_proj.weight, self.v_proj.weight
+            )
+            query_states = self.q_norm(q_raw.view(hidden_shape))
+            key_normed = self.k_norm(k_raw.view(hidden_shape))
+            value_states = self.v_norm(v_raw.view(hidden_shape)).transpose(1, 2)
         else:
-            value_states = self.v_proj(hidden_states).view(hidden_shape) if self.v_proj is not None else key_states
-            key_normed = self.k_norm(key_states)
-            value_states = self.v_norm(value_states).transpose(1, 2)
+            if (
+                self.v_proj is None
+                and fused_layer
+                and _can_use_fused_projs(hidden_states, self.q_proj, self.k_proj)
+            ):
+                q_raw, k_raw = _FusedMultiProjLinear.apply(hidden_states, self.q_proj.weight, self.k_proj.weight)
+                query_states = self.q_norm(q_raw.view(hidden_shape))
+                key_states = k_raw.view(hidden_shape)
+            else:
+                query_states = self.q_norm(self.q_proj(hidden_states).view(hidden_shape))
+                key_states = self.k_proj(hidden_states).view(hidden_shape)
+            k_weight = getattr(self.k_norm, "weight", None)
+            k_eps = getattr(self.k_norm, "eps", getattr(self.k_norm, "variance_epsilon", None))
+            v_eps = getattr(self.v_norm, "eps", getattr(self.v_norm, "variance_epsilon", None))
+            if (
+                self.v_proj is None
+                and key_states.is_cuda
+                and fused_layer
+                and k_weight is not None
+                and k_weight.dtype == key_states.dtype
+                and type(k_weight.data) is torch.Tensor
+                and not _has_module_hooks(self.k_norm)
+                and not _has_module_hooks(self.v_norm)
+                and "forward" not in vars(self.k_norm)
+                and "forward" not in vars(self.v_norm)
+                and getattr(self.k_norm, "with_scale", True)
+                and not getattr(self.v_norm, "with_scale", True)
+                and getattr(self.v_norm, "weight", None) is None
+                and k_eps is not None
+                and k_eps == v_eps
+            ):
+                key_normed, value_states = fused_kv_shared_rmsnorm_bhsd(key_states, k_weight, k_eps)
+            else:
+                value_states = (
+                    self.v_proj(hidden_states).view(hidden_shape) if self.v_proj is not None else key_states
+                )
+                key_normed = self.k_norm(key_states)
+                value_states = self.v_norm(value_states).transpose(1, 2)
 
         is_flex_sliding = (
             attention_interface is flex_sliding_attention and cache is None and not self.store_full_length_kv
@@ -234,7 +347,10 @@ def _run_gemma4_mlp(mlp: nn.Module, x: torch.Tensor, *, fused_layer: bool) -> to
             if (
                 uses_gemma4_fused_gate_up()
                 and not torch.is_autocast_enabled(x.device.type)
-                and (x.numel() // x.shape[-1]) >= _FUSED_GATE_UP_MIN_ROWS
+                and (
+                    _can_alias_cat2_dim0(gate.weight, up.weight)
+                    or (x.numel() // x.shape[-1]) >= _FUSED_GATE_UP_MIN_ROWS
+                )
                 and "forward" not in vars(gate)
                 and "forward" not in vars(up)
                 and type(gate.weight.data) is torch.Tensor

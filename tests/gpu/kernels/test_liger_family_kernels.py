@@ -590,12 +590,15 @@ def _check_flce_single_pass_trained_head(device) -> None:
     ):
         results = {}
         orig_budget = ce_mod._FLCE_LOGITS_BUDGET_BYTES
+        orig_compact_min = ce_mod._TRAINED_SOFTCAP_COMPACT_MIN_ROWS
         prev_debug = torch.cuda.get_sync_debug_mode()
         try:
             if budget_bytes is not None:
                 ce_mod._FLCE_LOGITS_BUDGET_BYTES = budget_bytes
             if force_uncompacted:
                 torch.cuda.set_sync_debug_mode("warn")
+            else:
+                ce_mod._TRAINED_SOFTCAP_COMPACT_MIN_ROWS = 256
             # return_predicted_tokens=True forces the 2-pass _softcap_scale_ce_kernel reference.
             for mode_name, ret_pred in (("two_pass", True), ("single_pass", False)):
                 x = x_in.clone().requires_grad_(req_x)
@@ -626,6 +629,7 @@ def _check_flce_single_pass_trained_head(device) -> None:
                 )
         finally:
             ce_mod._FLCE_LOGITS_BUDGET_BYTES = orig_budget
+            ce_mod._TRAINED_SOFTCAP_COMPACT_MIN_ROWS = orig_compact_min
             torch.cuda.set_sync_debug_mode(prev_debug)
         ref, got = results["two_pass"], results["single_pass"]
         torch.testing.assert_close(got[0], ref[0], rtol=1e-4, atol=1e-4)
@@ -709,6 +713,8 @@ def _check_flce_single_pass_trained_head(device) -> None:
         assert torch.isfinite(x_det.grad).all() and torch.isfinite(w_det.grad).all()
     finally:
         torch.use_deterministic_algorithms(prev_det)
+    # Verify H=2816 (11*256) uses 4-warp 1024-wide row-scale tile rather than 1-warp 256.
+    assert ce_mod._resolve_row_scale_tile(2816) == (ce_mod._SCALE_COLS_PER_CTA, 1024, 4, False)
     log("  flce_single_pass_trained_head (hot-token, valid_vocab, autocast, pre-scale, NaN-ignored, det): PASS")
 
 
