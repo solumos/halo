@@ -368,7 +368,7 @@ def _bench_for_tokens(tokens: int, calls: int, modules: dict[str, nn.Module], dt
     _report("lm_head_softcap_50% [T,202048]", e7, f7m, 1)
 
     odd_targets = torch.full_like(targets, -100)
-    odd_valid = (int(tokens * 0.483) | 1)
+    odd_valid = int(tokens * 0.483) | 1
     odd_targets[:odd_valid] = targets[:odd_valid]
     f7o = _time_fwd_bwd(functools.partial(_fused_head, lm_head, x_h, odd_targets), (x_h,), max(3, calls // 3))
     _report(f"lm_head_softcap_odd({odd_valid}) [T,202k]", e7, f7o, 1)

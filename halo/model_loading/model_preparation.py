@@ -4,6 +4,7 @@ policies every loaded model takes."""
 import logging
 import os
 
+import torch
 from transformers import (
     AutoConfig,
     AutoModelForCausalLM,
@@ -20,6 +21,8 @@ from transformers.models.auto.modeling_auto import (
 import halo.models.upstream.seq_cls_heads  # noqa: F401  registers the heads before any Auto* class resolves
 from halo.checkpoint.model_card import HUB_TAGS
 from halo.model_loading.checkpoint_coverage import from_pretrained_verified, reject_adapter_directory
+from halo.model_loading.liger.cross_entropy import apply_muse_glimmer_cuda_head_patch
+from halo.model_loading.liger.dispatch import LIGER_CP_FUSED_LOSS_ATTR
 from halo.model_loading.remote_code import apply_remote_code_compat_shims
 from halo.models.attention.backend_setup import (
     ensure_cudnn_sdpa_off_on_affected_hopper,
@@ -47,12 +50,18 @@ from halo.models.families.gemma4 import apply_gemma4_patches
 from halo.models.families.gpt_oss import apply_gpt_oss_patches
 from halo.models.families.inkling2 import apply_inkling2_patches
 from halo.models.families.mistral4 import apply_mistral4_patches
+from halo.models.families.muse_glimmer import apply_muse_glimmer_patches, uses_muse_glimmer_kernels
 from halo.models.families.muse_spark import apply_muse_spark_patches
 from halo.models.families.nemotron_h import apply_nemotron_h_patches
 from halo.models.families.qwen4_exp.forwards import apply_qwen4_exp_patches, verify_qwen4_exp_patched
 from halo.models.families.zaya import apply_zaya_patches
 from halo.models.hyper_connections import apply_hyper_connection_patches
-from halo.models.introspection.config_access import drop_toolkit_stamps, model_type_matches, narrow_to_text_config
+from halo.models.introspection.config_access import (
+    drop_toolkit_stamps,
+    model_type_matches,
+    narrow_to_text_config,
+    set_config_field_run_scoped,
+)
 from halo.models.introspection.model_classes import auto_map_references, mapped_model_class
 from halo.models.moe.family_specs import find_moe_family_spec
 from halo.runtime.ranks import is_global_main_process
@@ -213,6 +222,13 @@ def apply_family_patches(model_config, attn_implementation: str | None) -> str |
     # Else Mistral4Attention runs eager split/cat/expand RoPE and llama-4 scale across separate kernels per layer.
     if model_type_matches(model_config, "mistral4"):
         apply_mistral4_patches()
+    # Else its 52 decoder layers run eager (1+w) sandwich norms, eager QK-norm+scale, eager sigmoid gate, eager
+    # SwiGLU and materialize the full [B, S, 202048] logits plane when use_liger_kernel is false.
+    if model_type_matches(model_config, "muse_glimmer"):
+        apply_muse_glimmer_patches()
+        apply_muse_glimmer_cuda_head_patch()
+        if torch.cuda.is_available() and uses_muse_glimmer_kernels():
+            set_config_field_run_scoped(model_config, LIGER_CP_FUSED_LOSS_ATTR, True)
     # Else its residual gates, which transformers keeps in fp32, mix the residual stream in bf16 after the run dtype cast.
     if model_type_matches(model_config, "muse_spark"):
         apply_muse_spark_patches()

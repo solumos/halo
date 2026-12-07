@@ -1,0 +1,383 @@
+#!/usr/bin/env python
+"""CUDA numerical parity and release-shape microbenchmark for Muse Glimmer's fused Triton kernels and patches."""
+
+from __future__ import annotations
+
+import copy
+import os
+
+import torch
+import torch.nn.functional as F
+from peft import LoraConfig, get_peft_model
+from transformers.models.muse_glimmer.modeling_muse_glimmer import MuseGlimmerTextCenteredRMSNorm
+
+from halo.kernels.fused_glu import SILU_MUL
+from halo.kernels.inkling2_glu import fused_sigmoid_gate_mul
+from halo.kernels.muse_glimmer import (
+    centered_rms_norm_residual_add,
+    centered_rms_norm_residual_add_centered_rms_norm,
+    fused_scale_softcap,
+)
+from halo.kernels.muse_spark import centered_rms_norm, qk_rms_norm_rope_bthd
+from halo.model_loading.liger.cross_entropy import apply_muse_glimmer_cuda_head_patch
+from halo.models.families.muse_glimmer import (
+    UPSTREAM_CENTERED_RMS_NORM_FORWARD,
+    apply_muse_glimmer_patches,
+    warm_muse_glimmer,
+)
+from tests.common.harness import gpu_test_main, record_check
+from tests.common.numerics import cos_sim
+from tests.common.rank_log import log
+from tests.common.tiny_models import TINY_DENSE_FAMILIES, tiny_family_model
+
+H_RELEASE = 6656
+M_RELEASE = 19968
+V_RELEASE = 202048
+Q_SCALE = 3.87
+LOGIT_SCALE = 0.19611613513818404
+SOFTCAP = 20.0
+
+
+def _eager_centered_rms_norm(x: torch.Tensor, w: torch.Tensor, eps: float) -> torch.Tensor:
+    mod = MuseGlimmerTextCenteredRMSNorm(x.shape[-1], eps=eps).to(device=x.device, dtype=w.dtype)
+    del mod._parameters["weight"]
+    mod.__dict__["weight"] = w
+    return UPSTREAM_CENTERED_RMS_NORM_FORWARD(mod, x)
+
+
+def _check_sandwich_norm_parity():
+    """Fused 3-op post_attn_norm + res_add + pre_ffn_norm matches upstream at H=6656 (eps1=1e-8, eps2=1e-5)."""
+    torch.manual_seed(11)
+    rows = 257
+    for dtype in (torch.bfloat16, torch.float32):
+        atol = 3e-2 if dtype == torch.bfloat16 else 2e-5
+        rtol = 2e-2 if dtype == torch.bfloat16 else 2e-5
+        for frozen_w in (False, True):
+            res0 = torch.randn(rows, H_RELEASE, device="cuda", dtype=dtype)
+            x0 = torch.randn(rows, H_RELEASE, device="cuda", dtype=dtype)
+            w1_0 = torch.randn(H_RELEASE, device="cuda", dtype=dtype) * 0.1
+            w2_0 = torch.randn(H_RELEASE, device="cuda", dtype=dtype) * 0.1
+            gr = torch.randn_like(res0)
+            gn = torch.randn_like(x0)
+
+            res_r = res0.clone().requires_grad_(True)
+            x_r = x0.clone().requires_grad_(True)
+            w1_r = w1_0.clone().requires_grad_(not frozen_w)
+            w2_r = w2_0.clone().requires_grad_(not frozen_w)
+            n1_r = _eager_centered_rms_norm(x_r, w1_r, 1e-8)
+            ro_r = res_r + n1_r
+            no_r = _eager_centered_rms_norm(ro_r, w2_r, 1e-5)
+            (ro_r * gr + no_r * gn).sum().backward()
+
+            res_f = res0.clone().requires_grad_(True)
+            x_f = x0.clone().requires_grad_(True)
+            w1_f = w1_0.clone().requires_grad_(not frozen_w)
+            w2_f = w2_0.clone().requires_grad_(not frozen_w)
+            ro_f, no_f = centered_rms_norm_residual_add_centered_rms_norm(res_f, x_f, w1_f, w2_f, 1e-8, 1e-5)
+            (ro_f * gr + no_f * gn).sum().backward()
+
+            torch.testing.assert_close(ro_f, ro_r, atol=atol, rtol=rtol)
+            torch.testing.assert_close(no_f, no_r, atol=atol, rtol=rtol)
+            assert cos_sim(res_f.grad, res_r.grad, label="sandwich dres") > 0.9999
+            assert cos_sim(x_f.grad, x_r.grad, label="sandwich dx") > 0.9999
+            if not frozen_w:
+                assert cos_sim(w1_f.grad, w1_r.grad, label="sandwich dw1") > 0.9999
+                assert cos_sim(w2_f.grad, w2_r.grad, label="sandwich dw2") > 0.9999
+            with torch.no_grad():
+                ro_ng, no_ng = centered_rms_norm_residual_add_centered_rms_norm(res0, x0, w1_0, w2_0, 1e-8, 1e-5)
+            torch.testing.assert_close(ro_ng, ro_f.detach(), atol=0.0, rtol=0.0)
+            torch.testing.assert_close(no_ng, no_f.detach(), atol=0.0, rtol=0.0)
+
+
+def _check_post_ffn_norm_add_parity():
+    """Fused 2-op post_ffn_norm + res_add matches upstream at H=6656 (eps=1e-8)."""
+    torch.manual_seed(17)
+    rows = 257
+    for dtype in (torch.bfloat16, torch.float32):
+        atol = 3e-2 if dtype == torch.bfloat16 else 2e-5
+        rtol = 2e-2 if dtype == torch.bfloat16 else 2e-5
+        for frozen_w in (False, True):
+            res0 = torch.randn(rows, H_RELEASE, device="cuda", dtype=dtype)
+            x0 = torch.randn(rows, H_RELEASE, device="cuda", dtype=dtype)
+            w0 = torch.randn(H_RELEASE, device="cuda", dtype=dtype) * 0.1
+            dy = torch.randn_like(res0)
+
+            res_r = res0.clone().requires_grad_(True)
+            x_r = x0.clone().requires_grad_(True)
+            w_r = w0.clone().requires_grad_(not frozen_w)
+            o_r = res_r + _eager_centered_rms_norm(x_r, w_r, 1e-8)
+            (o_r * dy).sum().backward()
+
+            res_f = res0.clone().requires_grad_(True)
+            x_f = x0.clone().requires_grad_(True)
+            w_f = w0.clone().requires_grad_(not frozen_w)
+            o_f = centered_rms_norm_residual_add(res_f, x_f, w_f, 1e-8)
+            (o_f * dy).sum().backward()
+
+            torch.testing.assert_close(o_f, o_r, atol=atol, rtol=rtol)
+            assert torch.equal(res_f.grad, res_r.grad)
+            assert cos_sim(x_f.grad, x_r.grad, label="post_ffn dx") > 0.9999
+            if not frozen_w:
+                assert cos_sim(w_f.grad, w_r.grad, label="post_ffn dw") > 0.9999
+            with torch.no_grad():
+                o_ng = centered_rms_norm_residual_add(res0, x0, w0, 1e-8)
+                n_standalone = centered_rms_norm(x0, w0, 1e-5)
+                n_ref = _eager_centered_rms_norm(x0, w0, 1e-5)
+            torch.testing.assert_close(o_ng, o_f.detach(), atol=0.0, rtol=0.0)
+            torch.testing.assert_close(n_standalone, n_ref, atol=atol, rtol=rtol)
+
+
+def _check_fused_scale_softcap_parity():
+    """Fused scale+softcap kernel matches eager 20*tanh(raw*s/20) fwd+bwd at release V=202048."""
+    torch.manual_seed(23)
+    for dtype in (torch.bfloat16, torch.float32):
+        raw0 = torch.randn(32, V_RELEASE, device="cuda", dtype=dtype) * 8.0
+        dy = torch.randn_like(raw0)
+
+        raw_r = raw0.clone().requires_grad_(True)
+        scaled_r = raw_r.float() * LOGIT_SCALE
+        y_r = (torch.tanh(scaled_r / SOFTCAP) * SOFTCAP).to(dtype)
+        (y_r * dy).sum().backward()
+
+        raw_f = raw0.clone().requires_grad_(True)
+        y_f = fused_scale_softcap(raw_f, LOGIT_SCALE, SOFTCAP)
+        (y_f * dy).sum().backward()
+
+        atol = 2e-2 if dtype == torch.bfloat16 else 1e-4
+        rtol = 1e-2 if dtype == torch.bfloat16 else 1e-4
+        torch.testing.assert_close(y_f, y_r, atol=atol, rtol=rtol)
+        assert cos_sim(raw_f.grad, raw_r.grad, label="scale_softcap dx") > 0.9999
+
+
+def _check_qk_norm_rope_release_and_tp2():
+    """Reused qk_rms_norm_rope_bthd matches eager at Muse Glimmer release (32Q/2KV) and TP=2 (16Q/1KV), D=128."""
+    torch.manual_seed(29)
+    for n_q, n_k in ((32, 2), (16, 1)):
+        for apply_rope in (True, False):
+            q0 = torch.randn(2, 129, n_q, 128, device="cuda", dtype=torch.bfloat16)
+            k0 = torch.randn(2, 129, n_k, 128, device="cuda", dtype=torch.bfloat16)
+            angles = torch.randn(2, 129, 64, device="cuda", dtype=torch.float32)
+            cos = torch.cat([angles.cos(), angles.cos()], dim=-1).to(torch.bfloat16) if apply_rope else None
+            sin = torch.cat([angles.sin(), angles.sin()], dim=-1).to(torch.bfloat16) if apply_rope else None
+            gq, gk = torch.randn_like(q0), torch.randn_like(k0)
+
+            q_r, k_r = q0.clone().requires_grad_(True), k0.clone().requires_grad_(True)
+            qn_r = F.rms_norm(q_r, (128,), None, 1e-5) * Q_SCALE
+            kn_r = F.rms_norm(k_r, (128,), None, 1e-5)
+            if apply_rope:
+                c, s = cos.unsqueeze(2), sin.unsqueeze(2)
+                q_half = torch.cat((-qn_r[..., 64:], qn_r[..., :64]), dim=-1)
+                k_half = torch.cat((-kn_r[..., 64:], kn_r[..., :64]), dim=-1)
+                qo_r = (qn_r.float() * c.float() + q_half.float() * s.float()).to(torch.bfloat16)
+                ko_r = (kn_r.float() * c.float() + k_half.float() * s.float()).to(torch.bfloat16)
+            else:
+                qo_r, ko_r = qn_r, kn_r
+            (qo_r * gq).sum().backward()
+            (ko_r * gk).sum().backward()
+
+            q_f, k_f = q0.clone().requires_grad_(True), k0.clone().requires_grad_(True)
+            qo_f, ko_f = qk_rms_norm_rope_bthd(q_f, k_f, cos, sin, 1e-5, Q_SCALE, orthogonal_rope=True)
+            ((qo_f * gq).sum() + (ko_f * gk).sum()).backward()
+
+            assert cos_sim(qo_f, qo_r, label=f"qk({n_q},{n_k},rope={apply_rope}) qo") > 0.9999
+            assert cos_sim(ko_f, ko_r, label=f"qk({n_q},{n_k},rope={apply_rope}) ko") > 0.9999
+            assert cos_sim(q_f.grad, q_r.grad, label=f"qk({n_q},{n_k},rope={apply_rope}) dq") > 0.9995
+            assert cos_sim(k_f.grad, k_r.grad, label=f"qk({n_q},{n_k},rope={apply_rope}) dk") > 0.9995
+
+
+def _check_end_to_end_tiny_glimmer_full_and_lora():
+    """End-to-end CUDA parity for tiny MuseGlimmerForConditionalGeneration (full FT + 7-proj LoRA with frozen
+    self_attn.gate_proj), verifying loss, gradients, and FLCE logits=None."""
+    apply_muse_glimmer_patches()
+    apply_muse_glimmer_cuda_head_patch()
+    torch.manual_seed(37)
+    base_model = tiny_family_model(TINY_DENSE_FAMILIES["muse_glimmer"]).to(device="cuda", dtype=torch.bfloat16).train()
+    base_model.config._attn_implementation = "sdpa"
+    base_model.config.text_config._attn_implementation = "sdpa"
+    warm_muse_glimmer(base_model)
+
+    vocab = base_model.config.text_config.vocab_size
+    ids = torch.randint(0, vocab, (2, 32), device="cuda")
+    labels = ids.clone()
+    labels[:, :12] = -100
+
+    for use_lora in (False, True):
+        m_ref = copy.deepcopy(base_model)
+        m_fus = copy.deepcopy(base_model)
+        if use_lora:
+            regex = (
+                r".*language_model\.layers\.\d+\."
+                r"(self_attn\.(q_proj|k_proj|v_proj|o_proj)|mlp\.(gate_proj|up_proj|down_proj))"
+            )
+            lcfg = LoraConfig(r=4, lora_alpha=8, lora_dropout=0.0, target_modules=regex)
+            m_ref = get_peft_model(m_ref, lcfg)
+            m_fus = copy.deepcopy(m_ref)
+            for m in (m_ref, m_fus):
+                for n, p in m.named_parameters():
+                    if ".lora_B." in n:
+                        with torch.no_grad():
+                            p.normal_(std=0.05)
+
+        os.environ["HALO_MUSE_GLIMMER_KERNELS"] = "0"
+        out_r = m_ref(input_ids=ids, labels=labels, use_cache=False)
+        out_r.loss.backward()
+
+        os.environ["HALO_MUSE_GLIMMER_KERNELS"] = "1"
+        out_f = m_fus(input_ids=ids, labels=labels, use_cache=False)
+        out_f.loss.backward()
+
+        assert out_r.logits is not None and out_f.logits is None, "CUDA head patch must run FLCE with logits=None"
+        loss_rel = abs(out_f.loss.item() - out_r.loss.item()) / max(abs(out_r.loss.item()), 1e-6)
+        log(
+            f"  tiny glimmer (lora={use_lora}): loss_ref={out_r.loss.item():.5f} "
+            f"loss_fus={out_f.loss.item():.5f} rel={loss_rel:.2e}"
+        )
+        assert loss_rel < 3e-3, f"loss mismatch: {loss_rel}"
+
+        ref_params = dict(m_ref.named_parameters())
+        checked = 0
+        for name, p_f in m_fus.named_parameters():
+            p_r = ref_params[name]
+            if p_r.grad is None:
+                assert p_f.grad is None, name
+                continue
+            assert p_f.grad is not None, name
+            if p_r.grad.float().norm() > 1e-4:
+                c = cos_sim(p_f.grad, p_r.grad, label=name)
+                assert c > 0.995, f"{name}: cos={c:.6f}"
+                checked += 1
+        assert checked > 0
+
+        # Also verify the Offline GRPO labels=None path (logits_to_keep + fused_scale_softcap).
+        m_ref.zero_grad(set_to_none=True)
+        m_fus.zero_grad(set_to_none=True)
+        os.environ["HALO_MUSE_GLIMMER_KERNELS"] = "0"
+        lg_r = m_ref(input_ids=ids, logits_to_keep=16, use_cache=False).logits
+        os.environ["HALO_MUSE_GLIMMER_KERNELS"] = "1"
+        lg_f = m_fus(input_ids=ids, logits_to_keep=16, use_cache=False).logits
+        assert lg_f is not None and lg_f.shape == lg_r.shape
+        assert cos_sim(lg_f, lg_r, label=f"grpo_logits(lora={use_lora})") > 0.9999
+
+
+def _benchmark_release_shapes():
+    """Microbenchmark Muse Glimmer 30B release shapes (H=6656, M=19968, 32Q/2KV D=128, V=202048) at T=4096."""
+    T = 4096
+
+    def _time(fn, iters=15):
+        for _ in range(3):
+            fn()
+        torch.cuda.synchronize()
+        s = torch.cuda.Event(enable_timing=True)
+        e = torch.cuda.Event(enable_timing=True)
+        s.record()
+        for _ in range(iters):
+            fn()
+        e.record()
+        torch.cuda.synchronize()
+        return s.elapsed_time(e) / iters
+
+    res = torch.randn(T, H_RELEASE, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    x = torch.randn(T, H_RELEASE, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    w1 = torch.randn(H_RELEASE, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    w2 = torch.randn(H_RELEASE, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    gr, gn = torch.randn_like(res), torch.randn_like(x)
+
+    def _e_sand():
+        r = res.detach().requires_grad_(True)
+        xi = x.detach().requires_grad_(True)
+        a = w1.detach().requires_grad_(True)
+        b = w2.detach().requires_grad_(True)
+        ro = r + _eager_centered_rms_norm(xi, a, 1e-8)
+        no = _eager_centered_rms_norm(ro, b, 1e-5)
+        (ro * gr + no * gn).sum().backward()
+
+    def _f_sand():
+        r = res.detach().requires_grad_(True)
+        xi = x.detach().requires_grad_(True)
+        a = w1.detach().requires_grad_(True)
+        b = w2.detach().requires_grad_(True)
+        ro, no = centered_rms_norm_residual_add_centered_rms_norm(r, xi, a, b, 1e-8, 1e-5)
+        (ro * gr + no * gn).sum().backward()
+
+    t_es, t_fs = _time(_e_sand), _time(_f_sand)
+    log(f"  [bench T=4096] sandwich_3op [4096,6656]: eager={t_es:.3f}ms fused={t_fs:.3f}ms ({t_es / t_fs:.2f}x)")
+
+    def _e_post():
+        r, xi, a = res.detach().requires_grad_(True), x.detach().requires_grad_(True), w1.detach().requires_grad_(True)
+        o = r + _eager_centered_rms_norm(xi, a, 1e-8)
+        (o * gr).sum().backward()
+
+    def _f_post():
+        r, xi, a = res.detach().requires_grad_(True), x.detach().requires_grad_(True), w1.detach().requires_grad_(True)
+        o = centered_rms_norm_residual_add(r, xi, a, 1e-8)
+        (o * gr).sum().backward()
+
+    t_ep, t_fp = _time(_e_post), _time(_f_post)
+    log(f"  [bench T=4096] post_ffn_add [4096,6656]: eager={t_ep:.3f}ms fused={t_fp:.3f}ms ({t_ep / t_fp:.2f}x)")
+
+    g = torch.randn(T, M_RELEASE, device="cuda", dtype=torch.bfloat16)
+    u = torch.randn(T, M_RELEASE, device="cuda", dtype=torch.bfloat16)
+    dm = torch.randn_like(g)
+
+    def _e_glu():
+        gg, uu = g.detach().requires_grad_(True), u.detach().requires_grad_(True)
+        (F.silu(gg) * uu * dm).sum().backward()
+
+    def _f_glu():
+        gg, uu = g.detach().requires_grad_(True), u.detach().requires_grad_(True)
+        (SILU_MUL(gg, uu) * dm).sum().backward()
+
+    t_eg, t_fg = _time(_e_glu), _time(_f_glu)
+    log(f"  [bench T=4096] swiglu [4096,19968]: eager={t_eg:.3f}ms fused={t_fg:.3f}ms ({t_eg / t_fg:.2f}x)")
+
+    ao = torch.randn(T, 4096, device="cuda", dtype=torch.bfloat16)
+    gl = torch.randn(T, 4096, device="cuda", dtype=torch.bfloat16)
+    dao = torch.randn_like(ao)
+
+    def _e_sg():
+        a, b = ao.detach().requires_grad_(True), gl.detach().requires_grad_(True)
+        (a * torch.sigmoid(b) * dao).sum().backward()
+
+    def _f_sg():
+        a, b = ao.detach().requires_grad_(True), gl.detach().requires_grad_(True)
+        (fused_sigmoid_gate_mul(a, b) * dao).sum().backward()
+
+    t_esg, t_fsg = _time(_e_sg), _time(_f_sg)
+    log(f"  [bench T=4096] sigmoid_gate [4096,4096]: eager={t_esg:.3f}ms fused={t_fsg:.3f}ms ({t_esg / t_fsg:.2f}x)")
+
+    raw = torch.randn(1024, V_RELEASE, device="cuda", dtype=torch.bfloat16)
+    draw = torch.randn_like(raw)
+
+    def _e_sc():
+        r = raw.detach().requires_grad_(True)
+        y = torch.tanh((r * LOGIT_SCALE) / SOFTCAP) * SOFTCAP
+        (y * draw).sum().backward()
+
+    def _f_sc():
+        r = raw.detach().requires_grad_(True)
+        y = fused_scale_softcap(r, LOGIT_SCALE, SOFTCAP)
+        (y * draw).sum().backward()
+
+    t_esc, t_fsc = _time(_e_sc, iters=10), _time(_f_sc, iters=10)
+    log(
+        f"  [bench T=1024] scale_softcap [1024,202048]: eager={t_esc:.3f}ms fused={t_fsc:.3f}ms ({t_esc / t_fsc:.2f}x)"
+    )
+
+
+@gpu_test_main(exact_world_size=1, prefix="muse_glimmer_kernels")
+def run(ctx) -> dict:
+    checks: dict[str, bool] = {}
+    for name, fn in [
+        ("sandwich_norm_parity", _check_sandwich_norm_parity),
+        ("post_ffn_norm_add_parity", _check_post_ffn_norm_add_parity),
+        ("fused_scale_softcap_parity", _check_fused_scale_softcap_parity),
+        ("qk_norm_rope_release_and_tp2", _check_qk_norm_rope_release_and_tp2),
+        ("end_to_end_tiny_glimmer_full_and_lora", _check_end_to_end_tiny_glimmer_full_and_lora),
+        ("benchmark_release_shapes", _benchmark_release_shapes),
+    ]:
+        record_check(checks, name, fn)
+    return {"checks": checks}
+
+
+if __name__ == "__main__":
+    run()

@@ -122,12 +122,7 @@ def _parse_shard_header(shard_path: str) -> _ShardHeader | None:
         offsets = meta.get("data_offsets")
         dtype_name = meta.get("dtype")
         shape = meta.get("shape")
-        if (
-            isinstance(dtype_name, str)
-            and isinstance(shape, list)
-            and isinstance(offsets, list)
-            and len(offsets) == 2
-        ):
+        if isinstance(dtype_name, str) and isinstance(shape, list) and isinstance(offsets, list) and len(offsets) == 2:
             entries[key] = (dtype_name, tuple(int(d) for d in shape), int(offsets[0]), int(offsets[1]))
     return _ShardHeader(data_base=8 + header_len, entries=entries)
 
@@ -650,11 +645,7 @@ class SafetensorsWeightLoader:
         if entry is None:
             return None
         dtype_name, shape, _, _ = entry
-        if (
-            plan.action == WeightAction.EXPERT_SHARD
-            and plan.shard_total
-            and shape[plan.shard_dim] != plan.shard_total
-        ):
+        if plan.action == WeightAction.EXPERT_SHARD and plan.shard_total and shape[plan.shard_dim] != plan.shard_total:
             raise RuntimeError(
                 f"Lazy load: checkpoint key {disk_key!r} holds {shape[plan.shard_dim]} "
                 f"experts on dim {plan.shard_dim}, but the config declares {plan.shard_total}. "

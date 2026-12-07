@@ -37,9 +37,11 @@ from liger_kernel.transformers.model.loss_utils import (
 )
 from liger_kernel.transformers.model.output_classes import LigerMoeCausalLMOutputWithPast
 from transformers.loss import loss_utils
+from transformers.models.muse_glimmer import modeling_muse_glimmer
 
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX, chunked_token_sum, cross_entropy_sum, logit_chunk_rows
 from halo.kernels.lowp.frozen_bank import evict_persistent_for_headroom
+from halo.kernels.muse_glimmer import fused_scale_softcap
 from halo.kernels.triton_launch import launch_triton_kernel, try_direct_launch
 from halo.models.attention.backend_setup import (
     ensure_flash_mask_memo,
@@ -47,6 +49,7 @@ from halo.models.attention.backend_setup import (
     start_async_flash_mask_check,
 )
 from halo.models.attention.inkling2_relative_flex import scoped_mask_probe, scoped_text_only_input_ids
+from halo.models.families.muse_glimmer import uses_muse_glimmer_kernels
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.head_transform import HeadTransform, resolve_head_transform, resolve_head_transform_spec
 from halo.models.introspection.config_access import get_config_field
@@ -2952,6 +2955,16 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
                 if transform.vocab_size is not None:
                     logits = logits[..., : transform.vocab_size]
                 logits = transform.scale_logits(logits.float())
+            elif (
+                kept_hidden_states.is_cuda
+                and transform.logit_scale is not None
+                and transform.softcap is not None
+                and transform.vocab_size is None
+                and transform.hidden_scale is None
+            ):
+                logits = fused_scale_softcap(
+                    self.lm_head(kept_hidden_states), transform.logit_scale, transform.softcap
+                )
             else:
                 logits = transform.project(self.lm_head, kept_hidden_states)
             if labels is not None or shift_labels is not None:
@@ -3059,6 +3072,48 @@ def build_wrapper_lce_forward(
 
     wrapper_lce_forward.__signature__ = wrapper_sig
     return wrapper_lce_forward
+
+
+_MUSE_GLIMMER_CUDA_HEAD_PATCHED_ATTR = "_halo_muse_glimmer_cuda_head_patched"
+
+
+def build_cuda_only_wrapper_lce_forward(orig_forward: Callable) -> Callable:
+    """CUDA-only wrapper around :func:`build_wrapper_lce_forward`: runs sync-free FLCE (and fused scale+softcap when
+    ``labels is None``) on CUDA even when ``use_liger_kernel: false``, falling back to ``orig_forward`` on CPU, when
+    ``HALO_MUSE_GLIMMER_KERNELS=0``, or when ``lm_head`` is PEFT-wrapped or TP-sharded."""
+    lce_forward = build_wrapper_lce_forward(orig_forward)
+
+    @functools.wraps(orig_forward)
+    def cuda_wrapper_lce_forward(self, *args, **kwargs):
+        if not uses_muse_glimmer_kernels():
+            return orig_forward(self, *args, **kwargs)
+        head = getattr(self, "lm_head", None)
+        w = getattr(head, "weight", None)
+        is_tp_sharded = w is not None and hasattr(w, "_local_tensor") and not hasattr(head, "unshard")
+        if (
+            head is None
+            or not isinstance(head, nn.Linear)
+            or hasattr(head, "base_layer")
+            or w is None
+            or not w.is_cuda
+            or is_tp_sharded
+        ):
+            return orig_forward(self, *args, **kwargs)
+        return lce_forward(self, *args, **kwargs)
+
+    cuda_wrapper_lce_forward.__signature__ = lce_forward.__signature__
+    return cuda_wrapper_lce_forward
+
+
+def apply_muse_glimmer_cuda_head_patch() -> None:
+    """Idempotently install the CUDA-only fused head loss / scale+softcap wrapper on
+    ``MuseGlimmerForConditionalGeneration``."""
+    cls = modeling_muse_glimmer.MuseGlimmerForConditionalGeneration
+    if getattr(cls.forward, _MUSE_GLIMMER_CUDA_HEAD_PATCHED_ATTR, False):
+        return
+    wrapped = build_cuda_only_wrapper_lce_forward(cls.forward)
+    setattr(wrapped, _MUSE_GLIMMER_CUDA_HEAD_PATCHED_ATTR, True)
+    patch_layer_forward(cls, wrapped)
 
 
 class FusedHeadLossUnavailable(ValueError):
