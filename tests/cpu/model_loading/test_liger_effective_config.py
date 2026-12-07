@@ -14,14 +14,21 @@ from liger_kernel.transformers.auto_model import MODEL_TYPE_TO_APPLY_LIGER_FN
 from transformers import AutoConfig
 from transformers.loss import loss_utils
 from transformers.models.auto.configuration_auto import CONFIG_MAPPING
+from transformers.models.gemma4.modeling_gemma4 import Gemma4ForConditionalGeneration
+from transformers.models.mistral3.modeling_mistral3 import Mistral3ForConditionalGeneration
 from transformers.utils import CONFIG_NAME
 
 from halo.checkpoint.config_export import save_model_config
 from halo.model_loading.liger import dispatch
 from halo.model_loading.liger.applier import LigerApplier
-from halo.model_loading.liger.cross_entropy import _TORCH_CROSS_ENTROPY, liger_cross_entropy
+from halo.model_loading.liger.cross_entropy import (
+    _TORCH_CROSS_ENTROPY,
+    build_wrapper_lce_forward,
+    liger_cross_entropy,
+)
 from halo.model_loading.liger.dispatch import finalize_liger_after_direct_load
-from halo.model_loading.liger.family_specs import LIGER_FAMILY_SPECS
+from halo.model_loading.liger.family_specs import LIGER_FAMILY_SPECS, WRAPPER_CAUSAL_LM_HEADS
+from halo.model_loading.liger.fused_modules import apply_wrapper_lce_head
 from halo.models.attention.gpt_oss_sinks import RESOLVED_SINKS_RESET_ATTR, SinksPolicy
 from halo.models.attention.selection import select_supported_attn_implementation
 from halo.models.introspection.config_access import (
@@ -33,7 +40,13 @@ from halo.models.introspection.config_access import (
 from halo.models.moe.family_specs import find_moe_family_spec_for_config
 from tests.common.liger_appliers import liger_applier
 from tests.common.prefix_lm import tiny_paligemma_config, tiny_paligemma_processor
-from tests.common.tiny_models import TINY_DENSE_FAMILY, TINY_MOE_FAMILIES, TINY_QWEN3_VL_FAMILY, tiny_family_model
+from tests.common.tiny_models import (
+    TINY_DENSE_FAMILY,
+    TINY_MOE_FAMILIES,
+    TINY_MOE_VLM_FAMILIES,
+    TINY_QWEN3_VL_FAMILY,
+    tiny_family_model,
+)
 
 _PRE_LOAD_STAMPS = (dispatch.LIGER_APPLIED_CONFIG_ATTR, dispatch.LIGER_CP_FUSED_LOSS_ATTR, RESOLVED_SINKS_RESET_ATTR)
 
@@ -111,12 +124,13 @@ def test_flce_is_never_applied_through_a_multimodal_wrappers_text_tower(monkeypa
 
 
 def test_a_wrapper_upstream_registers_still_resolves_to_its_towers_toolkit_applier(monkeypatch):
-    """An upstream wrapper applier never overrides a toolkit-owned tower applier when only the tower is registered."""
+    """liger-kernel's `gemma4` applier runs its swaps over classes the `gemma4_text` spec takes over, so it is never
+    called."""
     upstream_wrapper = _RecordingApplier()
     tower = _RecordingApplier()
-    monkeypatch.setitem(MODEL_TYPE_TO_APPLY_LIGER_FN, "wrapper_of_toolkit_tower", upstream_wrapper)
-    monkeypatch.setitem(dispatch._TOOLKIT_LIGER_APPLIERS, "toolkit_tower", tower)
-    applied = dispatch.apply_liger_kernel(_wrapper_config("wrapper_of_toolkit_tower", "toolkit_tower"), None)
+    monkeypatch.setitem(MODEL_TYPE_TO_APPLY_LIGER_FN, "gemma4", upstream_wrapper)
+    monkeypatch.setitem(dispatch._TOOLKIT_LIGER_APPLIERS, "gemma4_text", tower)
+    applied = dispatch.apply_liger_kernel(_wrapper_config("gemma4", "gemma4_text"), None)
     assert tower.calls == [applied]
     assert upstream_wrapper.calls == [], "upstream's wrapper applier ran over the toolkit-owned tower"
 
@@ -317,8 +331,8 @@ def test_the_family_spec_lookup_resolves_through_the_text_config():
 def test_user_requested_flce_yields_the_defaulted_cross_entropy(monkeypatch):
     """Every applier asserts against the defaulted cross_entropy, a flag the user never set."""
     applier = _RecordingApplier()
-    monkeypatch.setitem(dispatch._TOOLKIT_LIGER_APPLIERS, "mistral4", applier)
-    config = types.SimpleNamespace(model_type="mistral4", text_config=None)
+    monkeypatch.setitem(dispatch._TOOLKIT_LIGER_APPLIERS, "laguna", applier)
+    config = types.SimpleNamespace(model_type="laguna", text_config=None)
     applied = dispatch.apply_liger_kernel(config, {"fused_linear_cross_entropy": True})
     assert applied["fused_linear_cross_entropy"] is True
     assert applied["cross_entropy"] is False
@@ -327,10 +341,116 @@ def test_user_requested_flce_yields_the_defaulted_cross_entropy(monkeypatch):
 
 def test_cross_entropy_default_stays_on_without_an_flce_request(monkeypatch):
     applier = _RecordingApplier()
-    monkeypatch.setitem(dispatch._TOOLKIT_LIGER_APPLIERS, "mistral4", applier)
-    config = types.SimpleNamespace(model_type="mistral4", text_config=None)
+    monkeypatch.setitem(dispatch._TOOLKIT_LIGER_APPLIERS, "laguna", applier)
+    config = types.SimpleNamespace(model_type="laguna", text_config=None)
     applied = dispatch.apply_liger_kernel(config, None)
     assert applied["cross_entropy"] is True and applied["fused_linear_cross_entropy"] is False
+
+
+def test_wrapper_lce_head_preserves_multimodal_signature_and_image_outputs():
+    """Patching ``Mistral3ForConditionalGeneration`` keeps VLM args visible, is idempotent, and keeps image outputs."""
+    original_forward = Mistral3ForConditionalGeneration.forward
+    mistral4_spec = next(spec for spec in LIGER_FAMILY_SPECS if "mistral4" in spec.model_types)
+    try:
+        apply_wrapper_lce_head(WRAPPER_CAUSAL_LM_HEADS["mistral3"], mistral4_spec)
+        patched = Mistral3ForConditionalGeneration.forward
+        apply_wrapper_lce_head(WRAPPER_CAUSAL_LM_HEADS["mistral3"], mistral4_spec)
+        assert Mistral3ForConditionalGeneration.forward is patched
+        params = inspect.signature(patched).parameters
+        for expected in ("pixel_values", "image_sizes", "mm_encoder_outputs", "skip_logits"):
+            assert expected in params
+        assert "liger" in patched.__module__
+    finally:
+        Mistral3ForConditionalGeneration.forward = original_forward
+
+    original_gemma4 = Gemma4ForConditionalGeneration.forward
+    gemma4_spec = next(spec for spec in LIGER_FAMILY_SPECS if "gemma4_text" in spec.model_types)
+    try:
+        apply_wrapper_lce_head(WRAPPER_CAUSAL_LM_HEADS["gemma4"], gemma4_spec)
+        patched_gemma4 = Gemma4ForConditionalGeneration.forward
+        apply_wrapper_lce_head(WRAPPER_CAUSAL_LM_HEADS["gemma4"], gemma4_spec)
+        assert Gemma4ForConditionalGeneration.forward is patched_gemma4
+        gemma4_params = inspect.signature(patched_gemma4).parameters
+        for expected in ("pixel_values", "skip_logits"):
+            assert expected in gemma4_params
+        assert "liger" in patched_gemma4.__module__
+
+        # Numerical forward/backward parity on a tiny Gemma4ForConditionalGeneration (with final_logit_softcapping).
+        torch.manual_seed(0)
+        model = tiny_family_model(TINY_MOE_VLM_FAMILIES["gemma4"], overrides={"final_logit_softcapping": 30.0})
+        model.train()
+        vocab = model.config.text_config.vocab_size
+        input_ids = torch.randint(0, vocab, (2, 6))
+        labels = input_ids.clone()
+        labels[:, :2] = -100
+
+        ref_out = original_gemma4(model, input_ids=input_ids, labels=labels)
+        ref_out.loss.backward()
+        ref_head_grad = model.lm_head.weight.grad.detach().clone()
+        model.zero_grad(set_to_none=True)
+
+        fused_out = model(input_ids=input_ids, labels=labels, skip_logits=True)
+        assert fused_out.logits is None
+        fused_out.loss.backward()
+        fused_head_grad = model.lm_head.weight.grad.detach().clone()
+        model.zero_grad(set_to_none=True)
+
+        torch.testing.assert_close(fused_out.loss, ref_out.loss, rtol=1e-5, atol=1e-5)
+        torch.testing.assert_close(fused_head_grad, ref_head_grad, rtol=1e-4, atol=1e-4)
+
+        unfused_out = model(input_ids=input_ids, labels=labels, skip_logits=False)
+        torch.testing.assert_close(unfused_out.logits, ref_out.logits, rtol=1e-5, atol=1e-5)
+        torch.testing.assert_close(unfused_out.loss, ref_out.loss, rtol=1e-5, atol=1e-5)
+    finally:
+        Gemma4ForConditionalGeneration.forward = original_gemma4
+
+    captured = {}
+
+    class _FakeBackbone:
+        def forward(self, input_ids=None, pixel_values=None, cache=None, **kwargs):
+            captured["input_ids"] = input_ids
+            captured["pixel_values"] = pixel_values
+            return types.SimpleNamespace(
+                last_hidden_state=torch.zeros((1, 2, 4)),
+                cache=cache,
+                hidden_states=None,
+                attentions=None,
+                image_outputs="img_out",
+            )
+
+        __call__ = forward
+
+    class _FakeWrapper:
+        training = False
+        config = types.SimpleNamespace(model_type="mistral3")
+        model = _FakeBackbone()
+        lm_head = torch.nn.Linear(4, 8, bias=False)
+
+        def forward(
+            self,
+            input_ids=None,
+            pixel_values=None,
+            attention_mask=None,
+            position_ids=None,
+            cache=None,
+            inputs_embeds=None,
+            labels=None,
+            use_cache=None,
+            logits_to_keep=0,
+            image_sizes=None,
+            mm_encoder_outputs=None,
+            **kwargs,
+        ):
+            raise AssertionError("unpatched")
+
+    wrapper = _FakeWrapper()
+    wrapped = build_wrapper_lce_forward(_FakeWrapper.forward)
+    ids = torch.tensor([[1, 2]])
+    pixels = torch.zeros((1, 3, 2, 2))
+    out = wrapped(wrapper, ids, pixels)
+    assert captured["input_ids"] is ids and captured["pixel_values"] is pixels
+    assert out.image_outputs == "img_out"
+    assert out.logits.shape == (1, 2, 8)
 
 
 def test_user_setting_both_loss_kernels_is_refused_by_name(monkeypatch):
@@ -461,9 +581,9 @@ def test_an_export_carries_no_run_scoped_halo_keys(monkeypatch, tmp_path, family
 
 
 def test_the_large_vocab_families_still_default_to_flce(subtests):
-    """Losing the default silently puts GLM-4.7-Flash, DeepSeek-V4, Zaya and Gemma 4 back on the full ``[seq, vocab]``
-    logits plane."""
-    for model_type in ["deepseek_v4", "gemma4", "gemma4_text", "glm4_moe_lite", "zaya"]:
+    """Losing the default silently puts GLM-4.7-Flash, DeepSeek-V4, Zaya, GPT-OSS and Gemma 4 back on the full
+    ``[seq, vocab]`` logits plane."""
+    for model_type in ["deepseek_v4", "gemma4_text", "glm4_moe_lite", "gpt_oss", "zaya"]:
         with subtests.test(model_type):
             defaults = dispatch._PER_MODEL_DEFAULTS[model_type]
             assert defaults == {"cross_entropy": False, "fused_linear_cross_entropy": True}
@@ -563,12 +683,13 @@ def test_finalize_turns_the_withheld_roles_off_for_trls_reapplication():
     assert training_config.liger_kernel_config == {**applied, "rms_norm": False}
     assert model.config._halo_liger_applied_config == applied, "the effective record must not change"
 
-    # Gemma 4 owns every role on the toolkit spec, so HF's upstream re-application receives every role off.
+    # Through a wrapper's text config too: Gemma 4's dense GeGLU, norms, and wrapper head are the toolkit's.
     wrapper = _wrapper_config("gemma4", "gemma4_text")
-    gemma_applied = {"rope": False, "cross_entropy": False, "fused_linear_cross_entropy": True, "swiglu": True}
-    reapplied = dispatch.trl_reapplication_config(wrapper, gemma_applied)
+    geglu_applied = {"rope": False, "cross_entropy": False, "fused_linear_cross_entropy": True, "geglu": True}
+    reapplied = dispatch.trl_reapplication_config(wrapper, geglu_applied)
     assert reapplied["geglu"] is False and reapplied["rms_norm"] is False
     assert reapplied["fused_linear_cross_entropy"] is False
+    assert not any(reapplied.values())
     assert dispatch.trl_reapplication_config(_zaya_like_config(), applied) == applied
 
 

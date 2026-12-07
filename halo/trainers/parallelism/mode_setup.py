@@ -13,6 +13,7 @@ from transformers.utils.output_capturing import _CAN_RECORD_REGISTRY
 from halo.distributed.context_parallel.ulysses_model import UlyssesModel, find_ulysses_model
 from halo.distributed.fsdp import IdentityParamSet, apply_fsdp2_for_dp, apply_fsdp2_for_tp
 from halo.distributed.mesh import tp_local_rank
+from halo.env import uses_fsdp_shard_frozen
 from halo.log import KEY_PREVIEW_COUNT
 from halo.model_loading.dtype import has_packed_quantized_params, resolve_training_dtype
 from halo.models.introspection.unwrapping import find_peft_model
@@ -189,6 +190,11 @@ class ModeSetupMixin:
     def _find_cp_wrapper(self) -> UlyssesModel | None:
         return find_ulysses_model(self._top_level_model())
 
+    def _uses_lockstep_frozen_sharding(self) -> bool:
+        """PP 1F1B keeps multiple microbatches in flight across backward exits; disable lockstep frozen sharding."""
+        config = self.parallelism_config
+        return not config.fsdp_reshard_after_forward and not config.is_pp_mode and uses_fsdp_shard_frozen()
+
     def _apply_tp_fsdp2(self) -> None:
         """Pure TP (DP=1) skips FSDP. Over the top level, since ``lm_head`` must sit under FSDP for its DP sync."""
         config = self.parallelism_config
@@ -199,6 +205,7 @@ class ModeSetupMixin:
             fp32_reduce=config.fsdp_reduces_in_fp32,
             dp_size=config.data_parallel_size,
             reshard_after_forward=config.fsdp_reshard_after_forward,
+            shard_frozen=self._uses_lockstep_frozen_sharding(),
         )
 
     def _apply_ep_fsdp2(self) -> None:
@@ -226,6 +233,7 @@ class ModeSetupMixin:
             dp_size=config.data_parallel_size,
             ignored_params=self._fsdp_excluded_params(),
             reshard_after_forward=config.fsdp_reshard_after_forward,
+            shard_frozen=self._uses_lockstep_frozen_sharding(),
         )
 
     def _apply_cp_fsdp2(self) -> None:
@@ -288,6 +296,7 @@ class ModeSetupMixin:
             dp_replicate_size=dp_replicate_size,
             # No expert is distributed, so whatever the wrap leaves out is a whole copy on every DP rank.
             ignored_params_replicated=config.ep_group_size == 1,
+            shard_frozen=self._uses_lockstep_frozen_sharding(),
         ):
             self._fsdp_wrapped = True
 

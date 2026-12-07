@@ -163,7 +163,7 @@ class _GroupedPathLayer(StubEPLayerBase):
         self._use_grouped_mm = True
         self.expert_scale = torch.tensor([1.0, 2.0, 3.0], dtype=torch.float64)
 
-    def _grouped_expert_ffn(self, sorted_tokens, offs, sorted_expert_ids, output_dtype):
+    def _grouped_expert_ffn(self, sorted_tokens, offs, sorted_expert_ids, output_dtype, *, recv_counts=None):
         return sorted_tokens * self.expert_scale[sorted_expert_ids, None]
 
 

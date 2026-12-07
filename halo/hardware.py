@@ -20,26 +20,25 @@ _CGROUP_ROOT = "/sys/fs/cgroup"
 _PROC_SELF_CGROUP = "/proc/self/cgroup"
 
 
-# Captured at import so monkeypatched test stubs bypass the cached device-capability lookup.
-_ORIG_CUDA_IS_AVAILABLE = torch.cuda.is_available
-_ORIG_CUDA_GET_DEVICE_CAPABILITY = torch.cuda.get_device_capability
-_cached_device_capability: tuple[int, int] | None = None
-_device_capability_probed = False
+_TORCH_CUDA_IS_AVAILABLE = torch.cuda.is_available
+_TORCH_GET_DEVICE_CAPABILITY = torch.cuda.get_device_capability
+_device_capability_cache: dict[int, tuple[int, int]] = {}
 
 
 def _device_capability() -> tuple[int, int] | None:
-    global _cached_device_capability, _device_capability_probed
+    if not torch.cuda.is_available():
+        return None
     if (
-        torch.cuda.is_available is _ORIG_CUDA_IS_AVAILABLE
-        and torch.cuda.get_device_capability is _ORIG_CUDA_GET_DEVICE_CAPABILITY
+        torch.cuda.is_available is not _TORCH_CUDA_IS_AVAILABLE
+        or torch.cuda.get_device_capability is not _TORCH_GET_DEVICE_CAPABILITY
     ):
-        if not _device_capability_probed:
-            _cached_device_capability = (
-                torch.cuda.get_device_capability() if torch.cuda.is_available() else None
-            )
-            _device_capability_probed = True
-        return _cached_device_capability
-    return torch.cuda.get_device_capability() if torch.cuda.is_available() else None
+        return torch.cuda.get_device_capability()
+    dev = torch.cuda.current_device()
+    cap = _device_capability_cache.get(dev)
+    if cap is None:
+        cap = torch.cuda.get_device_capability(dev)
+        _device_capability_cache[dev] = cap
+    return cap
 
 
 def current_device() -> torch.device:
@@ -48,8 +47,16 @@ def current_device() -> torch.device:
 
 @functools.cache
 def device_sm_count(device_index: int) -> int:
-    """SM count for CUDA device ``device_index`` (cached for 1-wave persistent kernel sizing)."""
+    """SM count for CUDA device ``device_index``, cached for persistent kernel grid sizing."""
     return max(1, int(torch.cuda.get_device_properties(device_index).multi_processor_count))
+
+
+def device_total_bytes(device: str) -> int | None:
+    """Total memory of a ``cuda:N`` device (``N`` as this process numbers its visible devices), None for any other
+    device or without CUDA."""
+    if not device.startswith("cuda") or not torch.cuda.is_available():
+        return None
+    return torch.cuda.get_device_properties(torch.device(device)).total_memory
 
 
 def is_blackwell_gpu() -> bool:
@@ -74,7 +81,10 @@ def supports_grouped_mm() -> bool:
     """SM90+ compute capability. A failing read propagates: the answer picks the expert weight layout, and a rank
     answering differently from its peers would hang the expert all-gather."""
     cap = _device_capability()
-    return cap is not None and (cap[0] * 10 + cap[1]) >= 90
+    if cap is None:
+        return False
+    major, minor = cap
+    return (major * 10 + minor) >= 90
 
 
 @dataclass(frozen=True)

@@ -44,6 +44,7 @@ _LLAMA_RMS_NORM_BODY = (
 # Wrappers carry no decoder classes; their text tower may be either sibling, or the wrapper runs its own head
 # (Qwen3.8-Flash-Next), so pinning one to a spec would be wrong.
 RESOLVED_THROUGH_TEXT_CONFIG = {
+    "gemma4": "gemma4_text",
     "lfm2_vl": "lfm2",
     "cohere2_vision": "cohere2",
     "mistral3": "mistral4",
@@ -346,14 +347,14 @@ def test_the_glu_check_rejects_a_scaled_or_clamped_body():
 def _declared_head_attributes(spec, head_class_name: str) -> set[str]:
     """Specs resolve by class name, so a bare class of that name stands in for the native or remote head."""
     head_class = type(head_class_name, (), {})
-    config = CONFIG_MAPPING[spec.model_types[0]]()
-    transform = resolve_head_transform_spec(head_class).transform(config)
+    transform = resolve_head_transform_spec(head_class).transform(CONFIG_MAPPING[spec.model_types[0]]())
     allowed: set[str] = set()
     if transform.logit_scale is not None:
         allowed.add("logit_scale")
-    text = config.get_text_config() if hasattr(config, "get_text_config") else config
-    if transform.softcap is not None or hasattr(text, "final_logit_softcapping"):
-        allowed.add("tanh")
+    if transform.softcap is not None:
+        allowed |= {"tanh", "float", "final_logit_softcapping", "logit_softcap"}
+    if transform.vocab_size is not None:
+        allowed |= {"unpadded_vocab_size", "text_config"}
     return allowed
 
 
@@ -410,8 +411,12 @@ def test_the_router_logits_probe_really_keys_on_that_parameter_name():
 
 
 def _head_casts_logits_to_fp32(forward: ast.FunctionDef) -> bool:
-    head = next(stmt for stmt in forward.body if "lm_head" in _self_attributes(stmt))
-    return any(isinstance(node, ast.Attribute) and node.attr == "float" for node in ast.walk(head))
+    body = forward.body
+    head = next(i for i, stmt in enumerate(body) if "lm_head" in _self_attributes(stmt))
+    loss = next(i for i, stmt in enumerate(body) if "loss_function" in _self_attributes(stmt))
+    return any(
+        isinstance(node, ast.Attribute) and node.attr == "float" for stmt in body[head:loss] for node in ast.walk(stmt)
+    )
 
 
 def test_a_head_casting_its_logits_declares_it(subtests):

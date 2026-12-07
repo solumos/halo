@@ -2,18 +2,27 @@
 
 import logging
 import os
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
 from typing import Any
 
 from datasets import Dataset, DatasetDict
 
+from halo.data.arrow_ipc import (
+    FAST_IPC_MAX_SHARDS,
+    extract_fast_ipc_table,
+    save_dataset_dict_fast,
+    write_arrow_ipc_split,
+)
 from halo.data.chat_render import resolve_final_turn_closers
 from halo.data.pipeline.coordinated_map import coordinated_pack, resolve_map_num_proc
 from halo.data.preprocessed.metadata import PreprocessedDatasetMetadata, PreprocessingConfig, is_chat_bake
 from halo.data.preprocessed.shard_index import SHARD_INDEX_FILE, ShardIndex, ShardInfo, write_stamped_sidecar
+from halo.data.preprocessed.text_tokenization import can_fuse_text_pack, tokenize_and_pack_text_dataset
 from halo.data.preprocessed.tokenization import resolve_label_eos_token_ids, tokenize_dataset, tokenize_vlm_dataset
 from halo.data.sources.paths import METADATA_FILE, eval_split_name
 from halo.data.vlm_detection import carried_image_columns
+from halo.hardware import available_cpu_count
 from halo.model_loading.tokenizer_setup import resolve_tokenizer
 
 logger = logging.getLogger(__name__)
@@ -38,30 +47,50 @@ def shard_dataset(
 
     logger.info(f"Sharding {split_name} into {num_shards} shards...")
 
+    specs: list[tuple[int, int, int]] = []
     for shard_id in range(num_shards):
         shard_size = base_shard_size + (1 if shard_id < remainder else 0)
-        end_idx = start_idx + shard_size
-
         if shard_size == 0:
             continue
+        specs.append((shard_id, start_idx, shard_size))
+        start_idx += shard_size
 
-        shard_folder = os.path.join(shard_dir, f"shard_{shard_id:04d}")
-        dataset.select(range(start_idx, end_idx)).save_to_disk(shard_folder)
-        byte_size = sum(os.path.getsize(os.path.join(shard_folder, f)) for f in os.listdir(shard_folder))
+    fast_table = extract_fast_ipc_table(dataset)
+    if fast_table is not None and specs:
+        workers = min(FAST_IPC_MAX_SHARDS, max(1, available_cpu_count()), len(specs))
 
-        shards.append(
-            ShardInfo(
-                id=shard_id,
-                path=f"{split_name}/shard_{shard_id:04d}",
-                num_examples=shard_size,
-                byte_size=byte_size,
+        def _write_shard(spec: tuple[int, int, int]) -> ShardInfo:
+            sid, s0, slen = spec
+            shard_folder = os.path.join(shard_dir, f"shard_{sid:04d}")
+            byte_size = write_arrow_ipc_split(
+                fast_table.slice(s0, slen),
+                dataset,
+                shard_folder,
+                num_workers=1,
+                fingerprint=f"{dataset._fingerprint}_shard_{sid}",
             )
-        )
+            return ShardInfo(id=sid, path=f"{split_name}/shard_{sid:04d}", num_examples=slen, byte_size=byte_size)
 
-        start_idx = end_idx
-
-        if (shard_id + 1) % 10 == 0:
-            logger.info(f"  Created {shard_id + 1}/{num_shards} shards")
+        if workers == 1:
+            shards = [_write_shard(spec) for spec in specs]
+        else:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                shards = list(pool.map(_write_shard, specs))
+    else:
+        for shard_id, s0, shard_size in specs:
+            shard_folder = os.path.join(shard_dir, f"shard_{shard_id:04d}")
+            dataset.select(range(s0, s0 + shard_size)).save_to_disk(shard_folder)
+            byte_size = sum(os.path.getsize(os.path.join(shard_folder, f)) for f in os.listdir(shard_folder))
+            shards.append(
+                ShardInfo(
+                    id=shard_id,
+                    path=f"{split_name}/shard_{shard_id:04d}",
+                    num_examples=shard_size,
+                    byte_size=byte_size,
+                )
+            )
+            if (shard_id + 1) % 10 == 0:
+                logger.info(f"  Created {shard_id + 1}/{num_shards} shards")
 
     logger.info(f"Created {len(shards)} shards for {split_name}")
 
@@ -129,6 +158,9 @@ def _tokenize_splits(
     for split, split_data in splits.items():
         if split_data is None:
             continue
+        if can_fuse_text_pack(config, tokenizer_or_processor):
+            tokenized[split] = tokenize_and_pack_text_dataset(split_data, tokenizer_or_processor, config, split)
+            continue
         rows = tokenize(split_data, tokenizer_or_processor, config, split, eos_token_ids=eos_token_ids)
         if config.pack_sequences:
             rows = coordinated_pack(
@@ -176,7 +208,8 @@ def _write_artifact(
         _warn_on_shard_count_ceiling(shard_indices, config.num_shards)
     else:
         # No shard index: every rank loads the whole dataset and its DataLoader splits by DP rank, at any DP size.
-        DatasetDict(splits).save_to_disk(output_dir)
+        workers = min(FAST_IPC_MAX_SHARDS, max(1, config.num_proc or available_cpu_count()))
+        save_dataset_dict_fast(splits, output_dir, num_workers=workers)
 
     write_stamped_sidecar(os.path.join(output_dir, METADATA_FILE), metadata)
     logger.info(f"Saved metadata to {os.path.join(output_dir, METADATA_FILE)}")

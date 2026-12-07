@@ -46,6 +46,7 @@ UPSTREAM_DECODER_LAYER_FORWARD = modeling_gemma4.Gemma4TextDecoderLayer.forward
 # exceeds the saved activation read on Gemma 4's H=2816, M=2112 dense MLP).
 _FUSED_GATE_UP_MIN_ROWS = 4096
 _GLU_MUL_ATTR = "_halo_glu_mul"
+_PATCHED_ATTR = "_halo_gemma4_patched"
 
 
 class _FusedStackedLinear(torch.autograd.Function):
@@ -63,6 +64,8 @@ class _FusedStackedLinear(torch.autograd.Function):
     def backward(ctx, grad_out: torch.Tensor):
         saved = ctx.saved_tensors
         x, weights = saved[0], saved[1:]
+        if grad_out.dtype != x.dtype:
+            grad_out = grad_out.to(x.dtype)
         dx: torch.Tensor | None = None
         if ctx.needs_input_grad[0]:
             w_cat = torch.cat(weights, dim=0)
@@ -82,10 +85,7 @@ class _FusedStackedLinear(torch.autograd.Function):
 
 def _has_module_hooks(module: nn.Module) -> bool:
     return bool(
-        module._forward_hooks
-        or module._forward_pre_hooks
-        or module._backward_hooks
-        or module._backward_pre_hooks
+        module._forward_hooks or module._forward_pre_hooks or module._backward_hooks or module._backward_pre_hooks
     )
 
 
@@ -152,7 +152,9 @@ def _gemma4_attention_forward(
             key_normed = self.k_norm(key_states)
             value_states = self.v_norm(value_states).transpose(1, 2)
 
-        is_flex_sliding = attention_interface is flex_sliding_attention and cache is None and not self.store_full_length_kv
+        is_flex_sliding = (
+            attention_interface is flex_sliding_attention and cache is None and not self.store_full_length_kv
+        )
         if is_flex_sliding and uses_gh_tiled_wide(
             self,
             query_states.shape[0],
@@ -231,6 +233,7 @@ def _run_gemma4_mlp(mlp: nn.Module, x: torch.Tensor, *, fused_layer: bool) -> to
         ):
             if (
                 uses_gemma4_fused_gate_up()
+                and not torch.is_autocast_enabled(x.device.type)
                 and (x.numel() // x.shape[-1]) >= _FUSED_GATE_UP_MIN_ROWS
                 and "forward" not in vars(gate)
                 and "forward" not in vars(up)
@@ -430,15 +433,16 @@ def _warm_gemma4_kernels(model: torch.nn.Module) -> None:
 def apply_gemma4_patches() -> None:
     """Install Gemma 4's bit-exact fused RoPE attention and fused decoder-layer forwards. Idempotent."""
     attn_cls = modeling_gemma4.Gemma4TextAttention
-    if attn_cls.forward is not _gemma4_attention_forward:
+    if not getattr(attn_cls.forward, _PATCHED_ATTR, False):
         verify_upstream_parameters(
             attn_cls.forward,
             ("self", "hidden_states", "position_embeddings", "attention_mask", "shared_kv_states", "cache", "kwargs"),
             "_gemma4_attention_forward",
         )
+        setattr(_gemma4_attention_forward, _PATCHED_ATTR, True)
         patch_layer_forward(attn_cls, _gemma4_attention_forward)
     layer_cls = modeling_gemma4.Gemma4TextDecoderLayer
-    if layer_cls.forward is not _gemma4_decoder_layer_forward:
+    if not getattr(layer_cls.forward, _PATCHED_ATTR, False):
         verify_upstream_parameters(
             layer_cls.forward,
             (
@@ -454,5 +458,6 @@ def apply_gemma4_patches() -> None:
             ),
             "_gemma4_decoder_layer_forward",
         )
+        setattr(_gemma4_decoder_layer_forward, _PATCHED_ATTR, True)
         patch_layer_forward(layer_cls, _gemma4_decoder_layer_forward)
     register_kernel_warmup(_warm_gemma4_kernels)

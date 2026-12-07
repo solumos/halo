@@ -64,6 +64,10 @@ class Fp8RolloutPlan:
         spec = find_moe_family_spec_for_config(config)
         return cls(text_config(config).num_hidden_layers, spec.expert_layout.per_expert_keys)
 
+    def quantizes(self, name: str, tensor: torch.Tensor) -> bool:
+        """Whether ``expand`` quantizes ``(name, tensor)`` rather than passing it through unchanged."""
+        return self._is_fused_bank(name, tensor) or self._is_projection(name, tensor)
+
     def expand(self, name: str, tensor: torch.Tensor) -> Iterator[tuple[str, torch.Tensor]]:
         """``(name, tensor)`` as the server stores it: a selected projection as its fp8 weight and ``_scale_inv``, a
         fused expert bank as those pairs per expert, anything else as it came."""

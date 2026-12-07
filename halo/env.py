@@ -24,6 +24,14 @@ DEFAULT_FS_PROBE_TIMEOUT_SECONDS = 60
 
 # Per name, as some flags are read on every call.
 _warned_flags: set[str] = set()
+_orig_environ = os.environ
+_environ_data = getattr(os.environ, "_data", None)
+if not isinstance(_environ_data, dict):
+    _environ_data = None
+_encode_env_key = getattr(os.environ, "encodekey", os.fsencode)
+_decode_env_val = getattr(os.environ, "decodevalue", os.fsdecode)
+_flag_encoded_keys: dict[str, bytes | str] = {}
+_flag_cache: dict[tuple[str, bool], tuple[bytes | str | None, bool]] = {}
 
 
 def _is_set(raw: str | None) -> TypeGuard[str]:
@@ -45,8 +53,47 @@ def parse_flag(raw: str) -> bool | None:
 def env_flag(name: str, default: bool = False) -> bool:
     """Boolean env var, any case: ``1/true/yes/on`` → True, ``0/false/no/off`` → False, unset → ``default``. Any other
     value warns once per name and falls back to ``default``, so a typo cannot flip a default-on knob off."""
+    if _environ_data is not None and os.environ is _orig_environ:
+        key_b = _flag_encoded_keys.get(name)
+        if key_b is None:
+            key_b = _encode_env_key(name)
+            _flag_encoded_keys[name] = key_b
+        raw_b = _environ_data.get(key_b)
+        cache_key = (name, default)
+        cached = _flag_cache.get(cache_key)
+        if cached is not None and cached[0] == raw_b:
+            return cached[1]
+        if raw_b is None:
+            val = default
+        elif raw_b in (b"1", "1"):
+            val = True
+        elif raw_b in (b"0", "0"):
+            val = False
+        else:
+            raw = _decode_env_val(raw_b) if isinstance(raw_b, bytes) else raw_b
+            if not _is_set(raw):
+                val = default
+            else:
+                parsed = parse_flag(raw)
+                if parsed is not None:
+                    val = parsed
+                else:
+                    if name not in _warned_flags:
+                        _warned_flags.add(name)
+                        logger.warning(
+                            f"Ignoring invalid {name}={raw!r} (expected 1/true/yes/on or 0/false/no/off); using {default}."
+                        )
+                    return default
+        _flag_cache[cache_key] = (raw_b, val)
+        return val
     raw = os.environ.get(name)
-    if raw is None or not _is_set(raw):
+    if raw is None:
+        return default
+    if raw == "1":
+        return True
+    if raw == "0":
+        return False
+    if not _is_set(raw):
         return default
     value = parse_flag(raw)
     if value is not None:
@@ -133,14 +180,20 @@ def uses_ep_fused_wire_pad() -> bool:
     return env_flag("HALO_EP_FUSED_WIRE_PAD", True)
 
 
-def uses_fsdp_forward_prefetch() -> bool:
-    """Whether FSDP2 chains consecutive non-looped trunk shard units with depth-1 forward prefetch."""
-    return env_flag("HALO_FSDP_FORWARD_PREFETCH", True)
+def uses_ep_skip_combine_replay_cache() -> bool:
+    """Whether reentrant gradient checkpointing skips retaining ``combine`` outputs on pure-residual EP families."""
+    return env_flag("HALO_EP_SKIP_COMBINE_REPLAY_CACHE", False)
 
 
-def uses_triton_direct_launch() -> bool:
-    """Whether cached Triton kernels invoke ``CompiledKernel.run`` directly to bypass Python JIT dispatch."""
-    return env_flag("HALO_TRITON_DIRECT_LAUNCH", True)
+def uses_ep_slice_mm() -> bool:
+    """Whether small-local-expert grouped GEMMs dispatch contiguous per-expert ``torch.mm`` slices when ``recv_counts``
+    is known on host."""
+    return env_flag("HALO_EP_SLICE_MM", True)
+
+
+def uses_fused_moe_routing() -> bool:
+    """Whether single-group ``EPGroupLimitedMoELayerBase`` routing uses the fused Triton kernel on CUDA."""
+    return env_flag("HALO_FUSED_MOE_ROUTING", True)
 
 
 def uses_gemma4_fused_layer() -> bool:
@@ -151,6 +204,32 @@ def uses_gemma4_fused_layer() -> bool:
 def uses_gemma4_fused_gate_up() -> bool:
     """Whether Gemma 4 dense MLPs concatenate ``gate_proj`` and ``up_proj`` weights into one GEMM + packed GLU."""
     return env_flag("HALO_GEMMA4_FUSED_GATE_UP", True)
+
+
+def uses_gptoss_fused_aux_loss() -> bool:
+    """Whether GptOss Switch-Transformer aux loss uses the 1-pass multi-layer Triton kernel on CUDA."""
+    return env_flag("HALO_GPTOSS_FUSED_AUX_LOSS", True)
+
+
+def uses_gptoss_fused_router() -> bool:
+    """Whether ``GptOssTopKRouter`` fuses ``topk`` + ``softmax`` in the 1-warp Triton kernel on CUDA."""
+    return env_flag("HALO_GPTOSS_FUSED_ROUTER", True)
+
+
+def uses_gptoss_residual_norm() -> bool:
+    """Whether ``GptOssDecoderLayer`` fuses ``residual + attn_out`` with ``post_attention_layernorm`` on CUDA."""
+    return env_flag("HALO_GPTOSS_RESIDUAL_NORM", True)
+
+
+def uses_fsdp_forward_prefetch() -> bool:
+    """Whether FSDP2 chains consecutive non-looped trunk shard units with depth-1 forward prefetch."""
+    return env_flag("HALO_FSDP_FORWARD_PREFETCH", True)
+
+
+def uses_fsdp_shard_frozen() -> bool:
+    """Whether ZeRO-2 (``fsdp_reshard_after_forward=False``) shards large frozen non-EP modules (non-tied
+    ``embed_tokens`` and per-layer LoRA ``base_layer`` groups) with lockstep resharding."""
+    return env_flag("HALO_FSDP_SHARD_FROZEN", True)
 
 
 def watchdog_bounded_seconds() -> float:

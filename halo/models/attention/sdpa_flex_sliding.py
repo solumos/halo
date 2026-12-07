@@ -16,7 +16,7 @@ from transformers.masking_utils import ALL_MASK_ATTENTION_FUNCTIONS, sdpa_mask
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
 from halo.env import env_flag
-from halo.hardware import is_blackwell_gpu, is_hopper_gpu
+from halo.hardware import is_hopper_gpu
 from halo.kernels.fp32_matmul import bmm_fp32, to_autocast_dtype
 from halo.kernels.tiled_gqa_causal_attention import (
     tiled_gqa_causal_attention,
@@ -43,8 +43,8 @@ _SAVED_BYTES_PER_SCORE = 6
 # 16 heads at 4,096 tokens per row; past it a global layer moves to mem-efficient SDPA.
 MATMUL_GLOBAL_BUDGET_BYTES = 2 * 2**30
 
-# Tuned on Gemma 4's head_dim-256 sliding layers on SM100+. A length-dependent choice would be a guard the compiled
-# kernel recompiles on.
+# Tuned on Gemma 4's head_dim-256 sliding layers on SM100 (compute capability 10.x). A length-dependent choice would be
+# a guard the compiled kernel recompiles on.
 _SM100_SLIDING_KERNEL_OPTIONS = {
     "BLOCK_M": 128,
     "BLOCK_N": 64,
@@ -54,6 +54,21 @@ _SM100_SLIDING_KERNEL_OPTIONS = {
     "BLOCK_N2": 32,
     "num_warps": 8,
     "num_stages": 2,
+}
+# The 99 KiB of shared memory per block of compute capability 8.6, 8.9 and 12.x, which neither SM100's tiles nor
+# FlexAttention's defaults fit at head_dim 256; these do: torch's own SM120 forward tiles and a 32-wide backward.
+_COMPACT_SHARED_MEMORY_BYTES = 99 * 1024
+_COMPACT_SLIDING_KERNEL_OPTIONS = {
+    "BLOCK_M": 32,
+    "BLOCK_N": 64,
+    "fwd_num_warps": 4,
+    "fwd_num_stages": 2,
+    "BLOCK_M1": 32,
+    "BLOCK_N1": 32,
+    "BLOCK_M2": 32,
+    "BLOCK_N2": 32,
+    "bwd_num_warps": 8,
+    "bwd_num_stages": 2,
 }
 _TUNED_HEAD_DIM = 256
 
@@ -497,6 +512,29 @@ def flex_sliding_mask(batch_size: int, q_length: int, kv_length: int, **kwargs) 
     return sdpa_mask(batch_size=batch_size, q_length=q_length, kv_length=kv_length, **kwargs)
 
 
+def _resolve_sliding_kernel_options(query: torch.Tensor) -> dict | None:
+    """The tiles of a 16-bit head_dim-256 call on this process's GPU, ``None`` for FlexAttention's defaults, which fit
+    above 99 KiB of shared memory per block (SM80, SM90). Raises ``RuntimeError`` on a GPU with less than 99 KiB."""
+    if (
+        query.dtype not in (torch.bfloat16, torch.float16)
+        or query.shape[-1] != _TUNED_HEAD_DIM
+        or not torch.cuda.is_available()
+    ):
+        return None
+    if torch.cuda.get_device_capability()[0] == 10:
+        return _SM100_SLIDING_KERNEL_OPTIONS
+    shared_memory = torch.cuda.get_device_properties().shared_memory_per_block_optin
+    if shared_memory > _COMPACT_SHARED_MEMORY_BYTES:
+        return None
+    if shared_memory < _COMPACT_SHARED_MEMORY_BYTES:
+        raise RuntimeError(
+            f"{SDPA_FLEX_SLIDING}: this GPU allows {shared_memory} B of shared memory per block, under the "
+            f"{_COMPACT_SHARED_MEMORY_BYTES} B its smallest FlexAttention tiles at head_dim {_TUNED_HEAD_DIM} are "
+            "sized for. Set HALO_FLEX_SLIDING=0 to run these layers on plain SDPA."
+        )
+    return _COMPACT_SLIDING_KERNEL_OPTIONS
+
+
 def _block_sparse_attention(
     query: torch.Tensor,
     key: torch.Tensor,
@@ -512,10 +550,7 @@ def _block_sparse_attention(
     if records_grad:
         # A frozen input joins as a detached leaf, so the graph never depends on which projections train.
         query, key, value = (t if t.requires_grad else t.detach().requires_grad_() for t in (query, key, value))
-    tuned = (
-        query.dtype in (torch.bfloat16, torch.float16) and query.shape[-1] == _TUNED_HEAD_DIM and is_blackwell_gpu()
-    )
-    kernel_options = _SM100_SLIDING_KERNEL_OPTIONS if tuned else None
+    kernel_options = _resolve_sliding_kernel_options(query)
     enable_gqa = query.shape[1] != key.shape[1]
     if isinstance(block_masks, BlockMask):
         kernel = _compiled_flex if query.shape[0] == 1 else _compiled_flex_batched
@@ -720,9 +755,9 @@ def _flex_serves(
     compiles for the module, so no call compiles mid-run."""
     if isinstance(attention_mask, BlockMask):
         q_len, kv_len = query.shape[-2], key.shape[-2]
-        shape_ok = (
-            q_len == kv_len
-            and attention_mask.seq_lengths == (q_len + _pad_to_tile(q_len), kv_len + _pad_to_tile(kv_len))
+        shape_ok = q_len == kv_len and attention_mask.seq_lengths == (
+            q_len + _pad_to_tile(q_len),
+            kv_len + _pad_to_tile(kv_len),
         )
     else:
         shape_ok = attention_mask is not None and attention_mask.shape == (
@@ -781,12 +816,20 @@ def _hopper_fa3_func():
 
 @functools.cache
 def _blackwell_fa4_func():
-    if not is_blackwell_gpu():
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 10:
         return None
     try:
         return flash_kernel("flash_attention_4", varlen=False)
     except ImportError:
         return None
+
+
+@functools.cache
+def _supports_wide_flash_sdpa() -> bool:
+    """Whether PyTorch's flash SDPA supports ``head_dim > 192`` backward (>99 KiB shared memory per block)."""
+    if not torch.cuda.is_available():
+        return True
+    return torch.cuda.get_device_properties().shared_memory_per_block_optin > _COMPACT_SHARED_MEMORY_BYTES
 
 
 def _flash_sliding_attention(
@@ -825,9 +868,7 @@ def _flash_sliding_attention(
 
     enable_gqa = query.shape[1] != key.shape[1]
     with sdpa_kernel([SDPBackend.FLASH_ATTENTION]), torch.autocast(query.device.type, enabled=False):
-        out = F.scaled_dot_product_attention(
-            query, key, value, is_causal=True, scale=scale, enable_gqa=enable_gqa
-        )
+        out = F.scaled_dot_product_attention(query, key, value, is_causal=True, scale=scale, enable_gqa=enable_gqa)
     return out.transpose(1, 2).contiguous()
 
 
@@ -856,7 +897,14 @@ def _flash_sliding_window(
         return False, None
     seq = query.shape[-2]
     if attention_mask is None and seq <= sliding_window:
-        return True, None
+        if query.shape[-1] <= 192 or _supports_wide_flash_sdpa():
+            return True, None
+        n_tokens = query.shape[0] * seq
+        if _hopper_fa3_func() is not None and n_tokens >= _FA3_UNWINDOWED_MIN_TOKENS:
+            return True, None
+        if _blackwell_fa4_func() is not None and n_tokens >= _FA3_UNWINDOWED_MIN_TOKENS:
+            return True, None
+        return False, None
     if (
         isinstance(attention_mask, BlockMask)
         and getattr(attention_mask, _PURE_SLIDING_WINDOW_ATTR, None) == (seq, sliding_window)
@@ -919,7 +967,12 @@ def uses_bshd_sliding_flash(
     ):
         return False
     if attention_mask is None and seq <= sliding_window:
-        return True
+        if head_dim <= 192 or _supports_wide_flash_sdpa():
+            return True
+        n_tokens = batch * seq
+        return n_tokens >= _FA3_UNWINDOWED_MIN_TOKENS and (
+            _hopper_fa3_func() is not None or _blackwell_fa4_func() is not None
+        )
     return (
         isinstance(attention_mask, BlockMask)
         and getattr(attention_mask, _PURE_SLIDING_WINDOW_ATTR, None) == (seq, sliding_window)
@@ -954,11 +1007,7 @@ def uses_gh_tiled_wide(
         and not kwargs.get("output_attentions", False)
         and (
             not kwargs
-            or (
-                kwargs.get("s_aux") is None
-                and kwargs.get("softcap") is None
-                and kwargs.get("position_bias") is None
-            )
+            or (kwargs.get("s_aux") is None and kwargs.get("softcap") is None and kwargs.get("position_bias") is None)
         )
         and head_dim > FLASH_MAX_HEAD_DIM
         and q_heads % kv_heads == 0
@@ -966,10 +1015,7 @@ def uses_gh_tiled_wide(
         and tiled_wide_attn_enabled()
         and (
             seq >= _TILED_PREFER_OVER_MATMUL_SEQ
-            or (
-                seq >= _TILED_PREFER_OVER_MATMUL_BATCHED_SEQ
-                and batch * seq >= _TILED_PREFER_OVER_MATMUL_MIN_TOKENS
-            )
+            or (seq >= _TILED_PREFER_OVER_MATMUL_BATCHED_SEQ and batch * seq >= _TILED_PREFER_OVER_MATMUL_MIN_TOKENS)
         )
     )
 
@@ -1005,7 +1051,10 @@ def flex_sliding_attention(
         and not kwargs.get("output_attentions", False)
         and boolean_mask
         and getattr(module, "is_causal", False)
-        and (not kwargs or (kwargs.get("s_aux") is None and kwargs.get("softcap") is None and kwargs.get("position_bias") is None))
+        and (
+            not kwargs
+            or (kwargs.get("s_aux") is None and kwargs.get("softcap") is None and kwargs.get("position_bias") is None)
+        )
     )
     mem_efficient_only = (
         eligible
@@ -1172,7 +1221,10 @@ def warm_flex_sliding_kernels(
                     (fa4_batch, call.kv_heads, fa4_seq, call.head_dim), device=device, dtype=dtype, requires_grad=True
                 )
                 v = torch.zeros(
-                    (fa4_batch, call.kv_heads, fa4_seq, call.v_head_dim), device=device, dtype=dtype, requires_grad=True
+                    (fa4_batch, call.kv_heads, fa4_seq, call.v_head_dim),
+                    device=device,
+                    dtype=dtype,
+                    requires_grad=True,
                 )
                 scale = call.head_dim**-0.5 if call.scaling is None else call.scaling
                 _flash_sliding_attention(q, k, v, scale, None).sum().backward()

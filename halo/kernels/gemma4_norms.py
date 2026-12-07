@@ -11,7 +11,7 @@ from triton.language.extra.libdevice import tanh as _libdevice_tanh
 
 from halo.env import uses_gemma4_fused_layer
 from halo.hardware import device_sm_count
-from halo.kernels.triton_launch import launch_triton_kernel
+from halo.kernels.triton_launch import launch_triton_kernel, try_direct_launch
 
 _MAX_NORM_BLOCK_H = 8192
 _NORM_WARPS = 8
@@ -53,7 +53,14 @@ def supports_triple_rmsnorm(
     if not supports_triple_rmsnorm_input(x):
         return False
     hidden = x.shape[-1]
-    if w1 is None or w2 is None or not (w1.is_cuda and w2.is_cuda) or not uses_gemma4_fused_layer():
+    if (
+        w1 is None
+        or w2 is None
+        or not (w1.is_cuda and w2.is_cuda)
+        or type(w1.data) is not torch.Tensor
+        or type(w2.data) is not torch.Tensor
+        or not uses_gemma4_fused_layer()
+    ):
         return False
     if w1.dtype != x.dtype or w2.dtype != x.dtype:
         return False
@@ -61,10 +68,13 @@ def supports_triple_rmsnorm(
         return False
     return router_scale is None or (
         router_scale.is_cuda
+        and type(router_scale.data) is torch.Tensor
         and router_scale.dtype == x.dtype
         and router_scale.shape == (hidden,)
         and isinstance(router_root_size, torch.Tensor)
         and router_root_size.is_cuda
+        and type(router_root_size.data) is torch.Tensor
+        and not router_root_size.requires_grad
         and router_root_size.numel() == 1
         and router_root_size.dtype == x.dtype
     )
@@ -196,19 +206,25 @@ def _triple_rmsnorm_bwd_kernel(
 
             g_sum = tl.zeros((BLOCK_H,), dtype=tl.float32)
             if HAS_DY1:
-                dy1 = tl.load(dy1_ptr + base + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+                dy1 = tl.load(dy1_ptr + base + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(
+                    tl.float32
+                )
                 if NEEDS_DX:
                     g_sum += dy1 * w1
                 if NEEDS_DW1:
                     dw1_acc += dy1 * x_hat
             if HAS_DY2:
-                dy2 = tl.load(dy2_ptr + base + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+                dy2 = tl.load(dy2_ptr + base + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(
+                    tl.float32
+                )
                 if NEEDS_DX:
                     g_sum += dy2 * w2
                 if NEEDS_DW2:
                     dw2_acc += dy2 * x_hat
             if HAS_DY3:
-                dy3 = tl.load(dy3_ptr + base + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+                dy3 = tl.load(dy3_ptr + base + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(
+                    tl.float32
+                )
                 if HAS_ROUTER_SCALE:
                     dy3_scaled = dy3 * r_root
                     if NEEDS_DX:
@@ -229,7 +245,9 @@ def _triple_rmsnorm_bwd_kernel(
                 dy_res = tl.load(dy_res_ptr + base + cols, mask=mask, other=0.0, eviction_policy="evict_first")
                 tl.store(dx_ptr + base + cols, dy_res.to(dx_ty), mask=mask, eviction_policy="evict_first")
             else:
-                tl.store(dx_ptr + base + cols, tl.zeros((BLOCK_H,), dtype=dx_ty), mask=mask, eviction_policy="evict_first")
+                tl.store(
+                    dx_ptr + base + cols, tl.zeros((BLOCK_H,), dtype=dx_ty), mask=mask, eviction_policy="evict_first"
+                )
 
     part_base = pid * hidden
     if ALIGNED_H:
@@ -343,13 +361,23 @@ class _FusedResidualAddScale(torch.autograd.Function):
         n_elements = res_c.numel()
         if n_elements > 0:
             n_ctas = min(triton.cdiv(n_elements, _RES_SCALE_BLOCK), _RES_SCALE_MAX_CTAS)
-            launch_triton_kernel(
-                _residual_add_scale_fwd_kernel,
-                (n_ctas,),
-                (res_c, hid_c, scale, out, n_elements, n_ctas * _RES_SCALE_BLOCK),
-                constexprs=(("ALIGNED", n_elements % 8 == 0), ("BLOCK", _RES_SCALE_BLOCK)),
-                num_warps=_NORM_WARPS,
-            )
+            dev_idx = res_c.device.index if res_c.is_cuda and res_c.device.index is not None else -1
+            aligned = n_elements % 8 == 0
+            cache_key = ("g4_res_add_scale", dev_idx, res_c.dtype, scale.dtype, aligned, n_elements >= (1 << 31))
+            ptr_align = (res_c.data_ptr() | hid_c.data_ptr() | scale.data_ptr() | out.data_ptr()) & 15
+            runtime_args = (res_c, hid_c, scale, out, n_elements, n_ctas * _RES_SCALE_BLOCK)
+            if not try_direct_launch(
+                _residual_add_scale_fwd_kernel, n_ctas, 1, 1, cache_key, dev_idx, ptr_align, runtime_args
+            ):
+                launch_triton_kernel(
+                    _residual_add_scale_fwd_kernel,
+                    (n_ctas,),
+                    cache_key,
+                    dev_idx,
+                    ptr_align,
+                    runtime_args,
+                    {"ALIGNED": aligned, "BLOCK": _RES_SCALE_BLOCK, "num_warps": _NORM_WARPS},
+                )
         ctx.save_for_backward(scale)
         return out
 
@@ -365,13 +393,21 @@ class _FusedResidualAddScale(torch.autograd.Function):
         n_elements = g_c.numel()
         if n_elements > 0:
             n_ctas = min(triton.cdiv(n_elements, _RES_SCALE_BLOCK), _RES_SCALE_MAX_CTAS)
-            launch_triton_kernel(
-                _scale_bwd_kernel,
-                (n_ctas,),
-                (g_c, scale, out, n_elements, n_ctas * _RES_SCALE_BLOCK),
-                constexprs=(("ALIGNED", n_elements % 8 == 0), ("BLOCK", _RES_SCALE_BLOCK)),
-                num_warps=_NORM_WARPS,
-            )
+            dev_idx = g_c.device.index if g_c.is_cuda and g_c.device.index is not None else -1
+            aligned = n_elements % 8 == 0
+            cache_key = ("g4_scale_bwd", dev_idx, g_c.dtype, scale.dtype, aligned, n_elements >= (1 << 31))
+            ptr_align = (g_c.data_ptr() | scale.data_ptr() | out.data_ptr()) & 15
+            runtime_args = (g_c, scale, out, n_elements, n_ctas * _RES_SCALE_BLOCK)
+            if not try_direct_launch(_scale_bwd_kernel, n_ctas, 1, 1, cache_key, dev_idx, ptr_align, runtime_args):
+                launch_triton_kernel(
+                    _scale_bwd_kernel,
+                    (n_ctas,),
+                    cache_key,
+                    dev_idx,
+                    ptr_align,
+                    runtime_args,
+                    {"ALIGNED": aligned, "BLOCK": _RES_SCALE_BLOCK, "num_warps": _NORM_WARPS},
+                )
         return (out if need_res else None), (out if need_hid else None), None
 
 
@@ -412,17 +448,47 @@ class _TripleRMSNorm(torch.autograd.Function):
 
         if n_rows > 0:
             block_h = max(128, triton.next_power_of_2(hidden))
-            launch_triton_kernel(
-                _dual_rms_scale_fwd_kernel,
-                (n_rows,),
-                (x_2d, rstd_1d, w2_c, r_scale_c, r_root_c, y2_2d, y3_2d, n_rows, hidden),
-                constexprs=(
-                    ("HAS_ROUTER_SCALE", has_router),
-                    ("ALIGNED_H", hidden % 8 == 0),
-                    ("BLOCK_H", block_h),
-                ),
-                num_warps=_NORM_WARPS,
+            dev_idx = x_2d.device.index if x_2d.is_cuda and x_2d.device.index is not None else -1
+            aligned_h = hidden % 8 == 0
+            cache_key = (
+                "g4_dual_rms",
+                dev_idx,
+                x_2d.dtype,
+                rstd_1d.dtype,
+                w2_c.dtype,
+                r_scale_c.dtype,
+                r_root_c.dtype,
+                has_router,
+                aligned_h,
+                block_h,
             )
+            ptr_align = (
+                x_2d.data_ptr()
+                | rstd_1d.data_ptr()
+                | w2_c.data_ptr()
+                | r_scale_c.data_ptr()
+                | r_root_c.data_ptr()
+                | y2_2d.data_ptr()
+                | y3_2d.data_ptr()
+            ) & 15
+            runtime_args = (x_2d, rstd_1d, w2_c, r_scale_c, r_root_c, y2_2d, y3_2d, n_rows, hidden)
+            if not try_direct_launch(
+                _dual_rms_scale_fwd_kernel, n_rows, 1, 1, cache_key, dev_idx, ptr_align, runtime_args
+            ):
+                launch_triton_kernel(
+                    _dual_rms_scale_fwd_kernel,
+                    (n_rows,),
+                    cache_key,
+                    dev_idx,
+                    ptr_align,
+                    runtime_args,
+                    {
+                        "HAS_ROUTER_SCALE": has_router,
+                        "ALIGNED_H": aligned_h,
+                        "BLOCK_H": block_h,
+                        "num_warps": _NORM_WARPS,
+                    },
+                )
 
         res_skip = x_c.view(orig_shape)
         if not ctx.needs_input_grad[0]:
@@ -472,82 +538,162 @@ class _TripleRMSNorm(torch.autograd.Function):
         dy_res_2d = dy_res.to(x_2d.dtype).contiguous().view(n_rows, hidden) if has_dy_res else x_2d
 
         dx_2d = torch.empty_like(x_2d) if needs_dx else x_2d
-        dev_idx = x_2d.device.index if x_2d.device.index is not None else torch.cuda.current_device()
-        n_ctas = min(device_sm_count(dev_idx), n_rows)
+        if x_2d.is_cuda:
+            bwd_dev_idx = x_2d.device.index if x_2d.device.index is not None else torch.cuda.current_device()
+            sm_count = device_sm_count(bwd_dev_idx)
+        else:
+            bwd_dev_idx = -1
+            sm_count = 1
+        n_ctas = min(sm_count, n_rows)
         rows_per_cta = triton.cdiv(n_rows, n_ctas)
         dw1_part = torch.empty((n_ctas, hidden), dtype=torch.float32, device=x_2d.device) if needs_dw1 else x_2d
         dw2_part = torch.empty((n_ctas, hidden), dtype=torch.float32, device=x_2d.device) if needs_dw2 else x_2d
         dr_part = torch.empty((n_ctas, hidden), dtype=torch.float32, device=x_2d.device) if needs_dr else x_2d
 
         block_h = max(128, triton.next_power_of_2(hidden))
-        launch_triton_kernel(
-            _triple_rmsnorm_bwd_kernel,
-            (n_ctas,),
-            (
-                x_2d,
-                rstd_1d,
-                w1_c,
-                w2_c,
-                r_scale_c if has_router else w2_c,
-                r_root_c if has_router else w2_c,
-                dy1_2d,
-                dy2_2d,
-                dy3_2d,
-                dy_res_2d,
-                dx_2d,
-                dw1_part,
-                dw2_part,
-                dr_part,
-                n_rows,
-                hidden,
-                rows_per_cta,
-            ),
-            constexprs=(
-                ("HAS_DY1", has_dy1),
-                ("HAS_DY2", has_dy2),
-                ("HAS_DY3", has_dy3),
-                ("HAS_DY_RES", has_dy_res),
-                ("HAS_ROUTER_SCALE", has_router),
-                ("NEEDS_DX", needs_dx),
-                ("NEEDS_DW1", needs_dw1),
-                ("NEEDS_DW2", needs_dw2),
-                ("NEEDS_DR", needs_dr),
-                ("ALIGNED_H", hidden % 8 == 0),
-                ("BLOCK_H", block_h),
-            ),
-            num_warps=_NORM_WARPS,
+        r_scale_arg = r_scale_c if has_router else w2_c
+        r_root_arg = r_root_c if has_router else w2_c
+        aligned_h = hidden % 8 == 0
+        cache_key = (
+            "g4_triple_bwd",
+            bwd_dev_idx,
+            x_2d.dtype,
+            rstd_1d.dtype,
+            w1_c.dtype,
+            w2_c.dtype,
+            r_scale_arg.dtype,
+            r_root_arg.dtype,
+            dw1_part.dtype,
+            dw2_part.dtype,
+            dr_part.dtype,
+            has_dy1,
+            has_dy2,
+            has_dy3,
+            has_dy_res,
+            has_router,
+            needs_dx,
+            needs_dw1,
+            needs_dw2,
+            needs_dr,
+            aligned_h,
+            block_h,
         )
+        ptr_align = (
+            x_2d.data_ptr()
+            | rstd_1d.data_ptr()
+            | w1_c.data_ptr()
+            | w2_c.data_ptr()
+            | r_scale_arg.data_ptr()
+            | r_root_arg.data_ptr()
+            | dy1_2d.data_ptr()
+            | dy2_2d.data_ptr()
+            | dy3_2d.data_ptr()
+            | dy_res_2d.data_ptr()
+            | dx_2d.data_ptr()
+            | dw1_part.data_ptr()
+            | dw2_part.data_ptr()
+            | dr_part.data_ptr()
+        ) & 15
+        runtime_args = (
+            x_2d,
+            rstd_1d,
+            w1_c,
+            w2_c,
+            r_scale_arg,
+            r_root_arg,
+            dy1_2d,
+            dy2_2d,
+            dy3_2d,
+            dy_res_2d,
+            dx_2d,
+            dw1_part,
+            dw2_part,
+            dr_part,
+            n_rows,
+            hidden,
+            rows_per_cta,
+        )
+        if not try_direct_launch(
+            _triple_rmsnorm_bwd_kernel, n_ctas, 1, 1, cache_key, bwd_dev_idx, ptr_align, runtime_args
+        ):
+            launch_triton_kernel(
+                _triple_rmsnorm_bwd_kernel,
+                (n_ctas,),
+                cache_key,
+                bwd_dev_idx,
+                ptr_align,
+                runtime_args,
+                {
+                    "HAS_DY1": has_dy1,
+                    "HAS_DY2": has_dy2,
+                    "HAS_DY3": has_dy3,
+                    "HAS_DY_RES": has_dy_res,
+                    "HAS_ROUTER_SCALE": has_router,
+                    "NEEDS_DX": needs_dx,
+                    "NEEDS_DW1": needs_dw1,
+                    "NEEDS_DW2": needs_dw2,
+                    "NEEDS_DR": needs_dr,
+                    "ALIGNED_H": aligned_h,
+                    "BLOCK_H": block_h,
+                    "num_warps": _NORM_WARPS,
+                },
+            )
 
         dx_out = dx_2d.view(ctx.orig_shape) if needs_dx else None
-        dw1_out = torch.empty_like(w1_c) if needs_dw1 else (torch.zeros_like(w1_c) if ctx.needs_input_grad[1] else None)
-        dw2_out = torch.empty_like(w2_c) if needs_dw2 else (torch.zeros_like(w2_c) if ctx.needs_input_grad[2] else None)
+        dw1_out = (
+            torch.empty_like(w1_c) if needs_dw1 else (torch.zeros_like(w1_c) if ctx.needs_input_grad[1] else None)
+        )
+        dw2_out = (
+            torch.empty_like(w2_c) if needs_dw2 else (torch.zeros_like(w2_c) if ctx.needs_input_grad[2] else None)
+        )
         dr_out = (
             torch.empty_like(r_scale_c)
             if needs_dr
             else (torch.zeros_like(r_scale_c) if (has_router and ctx.needs_input_grad[3]) else None)
         )
         if needs_dw1 or needs_dw2 or needs_dr:
-            launch_triton_kernel(
-                _reduce_partials_kernel,
-                (triton.cdiv(hidden, _REDUCE_BLOCK_H),),
-                (
-                    dw1_part,
-                    dw2_part,
-                    dr_part,
-                    dw1_out if needs_dw1 else w1_c,
-                    dw2_out if needs_dw2 else w2_c,
-                    dr_out if needs_dr else w2_c,
-                    n_ctas,
-                    hidden,
-                ),
-                constexprs=(
-                    ("NEEDS_DW1", needs_dw1),
-                    ("NEEDS_DW2", needs_dw2),
-                    ("NEEDS_DR", needs_dr),
-                    ("BLOCK_C", _REDUCE_BLOCK_H),
-                ),
-                num_warps=4,
+            dw1_dst = dw1_out if needs_dw1 else w1_c
+            dw2_dst = dw2_out if needs_dw2 else w2_c
+            dr_dst = dr_out if needs_dr else w2_c
+            red_gx = triton.cdiv(hidden, _REDUCE_BLOCK_H)
+            red_key = (
+                "g4_reduce_part",
+                bwd_dev_idx,
+                dw1_part.dtype,
+                dw2_part.dtype,
+                dr_part.dtype,
+                dw1_dst.dtype,
+                dw2_dst.dtype,
+                dr_dst.dtype,
+                needs_dw1,
+                needs_dw2,
+                needs_dr,
             )
+            red_align = (
+                dw1_part.data_ptr()
+                | dw2_part.data_ptr()
+                | dr_part.data_ptr()
+                | dw1_dst.data_ptr()
+                | dw2_dst.data_ptr()
+                | dr_dst.data_ptr()
+            ) & 15
+            red_args = (dw1_part, dw2_part, dr_part, dw1_dst, dw2_dst, dr_dst, n_ctas, hidden)
+            if not try_direct_launch(_reduce_partials_kernel, red_gx, 1, 1, red_key, bwd_dev_idx, red_align, red_args):
+                launch_triton_kernel(
+                    _reduce_partials_kernel,
+                    (red_gx,),
+                    red_key,
+                    bwd_dev_idx,
+                    red_align,
+                    red_args,
+                    {
+                        "NEEDS_DW1": needs_dw1,
+                        "NEEDS_DW2": needs_dw2,
+                        "NEEDS_DR": needs_dr,
+                        "BLOCK_C": _REDUCE_BLOCK_H,
+                        "num_warps": 4,
+                    },
+                )
         return dx_out, dw1_out, dw2_out, dr_out, None, None
 
 
@@ -612,18 +758,20 @@ def _geglu_fwd_kernel(
     cols = c0 + tl.arange(0, BLOCK_M)
     r_mask = rows < n_rows
     mask = r_mask[:, None] if EVEN_W else (r_mask[:, None] & (cols[None, :] < width))
-    g = tl.load(gate_ptr + rows[:, None] * gate_stride + cols[None, :], mask=mask, other=0.0, eviction_policy="evict_first").to(
-        tl.float32
-    )
-    u = tl.load(up_ptr + rows[:, None] * up_stride + cols[None, :], mask=mask, other=0.0, eviction_policy="evict_first").to(
-        tl.float32
-    )
+    g = tl.load(
+        gate_ptr + rows[:, None] * gate_stride + cols[None, :], mask=mask, other=0.0, eviction_policy="evict_first"
+    ).to(tl.float32)
+    u = tl.load(
+        up_ptr + rows[:, None] * up_stride + cols[None, :], mask=mask, other=0.0, eviction_policy="evict_first"
+    ).to(tl.float32)
     t = _libdevice_tanh(_GELU_SQRT_2_OVER_PI * (g + _GELU_TANH_COEFF * g * g * g))
     y = 0.5 * g * (1.0 + t) * u
     tl.store(out_ptr + rows[:, None] * out_stride + cols[None, :], y, mask=mask, eviction_policy="evict_first")
 
 
-@triton.jit(do_not_specialize=["n_rows", "width", "gate_stride", "up_stride", "dout_stride", "dgate_stride", "dup_stride"])
+@triton.jit(
+    do_not_specialize=["n_rows", "width", "gate_stride", "up_stride", "dout_stride", "dgate_stride", "dup_stride"]
+)
 def _geglu_bwd_kernel(
     gate_ptr,
     up_ptr,
@@ -648,12 +796,12 @@ def _geglu_bwd_kernel(
     cols = c0 + tl.arange(0, BLOCK_M)
     r_mask = rows < n_rows
     mask = r_mask[:, None] if EVEN_W else (r_mask[:, None] & (cols[None, :] < width))
-    g = tl.load(gate_ptr + rows[:, None] * gate_stride + cols[None, :], mask=mask, other=0.0, eviction_policy="evict_first").to(
-        tl.float32
-    )
-    u = tl.load(up_ptr + rows[:, None] * up_stride + cols[None, :], mask=mask, other=0.0, eviction_policy="evict_first").to(
-        tl.float32
-    )
+    g = tl.load(
+        gate_ptr + rows[:, None] * gate_stride + cols[None, :], mask=mask, other=0.0, eviction_policy="evict_first"
+    ).to(tl.float32)
+    u = tl.load(
+        up_ptr + rows[:, None] * up_stride + cols[None, :], mask=mask, other=0.0, eviction_policy="evict_first"
+    ).to(tl.float32)
     dy = tl.load(
         dout_ptr + rows[:, None] * dout_stride + cols[None, :], mask=mask, other=0.0, eviction_policy="evict_first"
     ).to(tl.float32)
@@ -661,7 +809,12 @@ def _geglu_bwd_kernel(
     act = 0.5 * g * (1.0 + t)
     inner_grad = _GELU_SQRT_2_OVER_PI * (1.0 + 3.0 * _GELU_TANH_COEFF * (g * g))
     dact = 0.5 * (1.0 + t) + 0.5 * g * (1.0 - t * t) * inner_grad
-    tl.store(dgate_ptr + rows[:, None] * dgate_stride + cols[None, :], dy * u * dact, mask=mask, eviction_policy="evict_first")
+    tl.store(
+        dgate_ptr + rows[:, None] * dgate_stride + cols[None, :],
+        dy * u * dact,
+        mask=mask,
+        eviction_policy="evict_first",
+    )
     tl.store(dup_ptr + rows[:, None] * dup_stride + cols[None, :], dy * act, mask=mask, eviction_policy="evict_first")
 
 
@@ -674,14 +827,23 @@ class _FusedGeGLU(torch.autograd.Function):
         n_rows = g_c.numel() // width if width > 0 else 0
         out = torch.empty_like(g_c)
         if n_rows > 0 and width > 0:
-            grid = (triton.cdiv(n_rows, _GEGLU_ROWS), triton.cdiv(width, _GEGLU_BLOCK_M))
-            launch_triton_kernel(
-                _geglu_fwd_kernel,
-                grid,
-                (g_c, u_c, out, n_rows, width, width, width, width),
-                constexprs=(("BLOCK_M", _GEGLU_BLOCK_M), ("ROWS", _GEGLU_ROWS), ("EVEN_W", width % _GEGLU_BLOCK_M == 0)),
-                num_warps=_GEGLU_WARPS,
-            )
+            gx = triton.cdiv(n_rows, _GEGLU_ROWS)
+            gy = triton.cdiv(width, _GEGLU_BLOCK_M)
+            dev_idx = g_c.device.index if g_c.is_cuda and g_c.device.index is not None else -1
+            even_w = width % _GEGLU_BLOCK_M == 0
+            cache_key = ("g4_geglu_fwd", dev_idx, g_c.dtype, u_c.dtype, even_w)
+            ptr_align = (g_c.data_ptr() | u_c.data_ptr() | out.data_ptr()) & 15
+            runtime_args = (g_c, u_c, out, n_rows, width, width, width, width)
+            if not try_direct_launch(_geglu_fwd_kernel, gx, gy, 1, cache_key, dev_idx, ptr_align, runtime_args):
+                launch_triton_kernel(
+                    _geglu_fwd_kernel,
+                    (gx, gy),
+                    cache_key,
+                    dev_idx,
+                    ptr_align,
+                    runtime_args,
+                    {"BLOCK_M": _GEGLU_BLOCK_M, "ROWS": _GEGLU_ROWS, "EVEN_W": even_w, "num_warps": _GEGLU_WARPS},
+                )
         if ctx.needs_input_grad[0] or ctx.needs_input_grad[1]:
             ctx.save_for_backward(g_c, u_c)
         return out
@@ -698,14 +860,23 @@ class _FusedGeGLU(torch.autograd.Function):
         dgate = torch.empty_like(g_c)
         dup = torch.empty_like(u_c)
         if n_rows > 0 and width > 0:
-            grid = (triton.cdiv(n_rows, _GEGLU_ROWS), triton.cdiv(width, _GEGLU_BLOCK_M))
-            launch_triton_kernel(
-                _geglu_bwd_kernel,
-                grid,
-                (g_c, u_c, dout_c, dgate, dup, n_rows, width, width, width, width, width, width),
-                constexprs=(("BLOCK_M", _GEGLU_BLOCK_M), ("ROWS", _GEGLU_ROWS), ("EVEN_W", width % _GEGLU_BLOCK_M == 0)),
-                num_warps=_GEGLU_WARPS,
-            )
+            gx = triton.cdiv(n_rows, _GEGLU_ROWS)
+            gy = triton.cdiv(width, _GEGLU_BLOCK_M)
+            dev_idx = g_c.device.index if g_c.is_cuda and g_c.device.index is not None else -1
+            even_w = width % _GEGLU_BLOCK_M == 0
+            cache_key = ("g4_geglu_bwd", dev_idx, g_c.dtype, u_c.dtype, even_w)
+            ptr_align = (g_c.data_ptr() | u_c.data_ptr() | dout_c.data_ptr() | dgate.data_ptr() | dup.data_ptr()) & 15
+            runtime_args = (g_c, u_c, dout_c, dgate, dup, n_rows, width, width, width, width, width, width)
+            if not try_direct_launch(_geglu_bwd_kernel, gx, gy, 1, cache_key, dev_idx, ptr_align, runtime_args):
+                launch_triton_kernel(
+                    _geglu_bwd_kernel,
+                    (gx, gy),
+                    cache_key,
+                    dev_idx,
+                    ptr_align,
+                    runtime_args,
+                    {"BLOCK_M": _GEGLU_BLOCK_M, "ROWS": _GEGLU_ROWS, "EVEN_W": even_w, "num_warps": _GEGLU_WARPS},
+                )
         return (dgate if ctx.needs_input_grad[0] else None), (dup if ctx.needs_input_grad[1] else None)
 
 
@@ -721,14 +892,23 @@ class _FusedGeGLUPacked(torch.autograd.Function):
             gu_2d = gu_c.view(n_rows, 2 * width)
             gate_v = gu_2d[:, :width]
             up_v = gu_2d[:, width:]
-            grid = (triton.cdiv(n_rows, _GEGLU_ROWS), triton.cdiv(width, _GEGLU_BLOCK_M))
-            launch_triton_kernel(
-                _geglu_fwd_kernel,
-                grid,
-                (gate_v, up_v, out, n_rows, width, 2 * width, 2 * width, width),
-                constexprs=(("BLOCK_M", _GEGLU_BLOCK_M), ("ROWS", _GEGLU_ROWS), ("EVEN_W", width % _GEGLU_BLOCK_M == 0)),
-                num_warps=_GEGLU_WARPS,
-            )
+            gx = triton.cdiv(n_rows, _GEGLU_ROWS)
+            gy = triton.cdiv(width, _GEGLU_BLOCK_M)
+            dev_idx = gu_c.device.index if gu_c.is_cuda and gu_c.device.index is not None else -1
+            even_w = width % _GEGLU_BLOCK_M == 0
+            cache_key = ("g4_geglu_fwd", dev_idx, gu_c.dtype, gu_c.dtype, even_w)
+            ptr_align = (gate_v.data_ptr() | up_v.data_ptr() | out.data_ptr()) & 15
+            runtime_args = (gate_v, up_v, out, n_rows, width, 2 * width, 2 * width, width)
+            if not try_direct_launch(_geglu_fwd_kernel, gx, gy, 1, cache_key, dev_idx, ptr_align, runtime_args):
+                launch_triton_kernel(
+                    _geglu_fwd_kernel,
+                    (gx, gy),
+                    cache_key,
+                    dev_idx,
+                    ptr_align,
+                    runtime_args,
+                    {"BLOCK_M": _GEGLU_BLOCK_M, "ROWS": _GEGLU_ROWS, "EVEN_W": even_w, "num_warps": _GEGLU_WARPS},
+                )
         if ctx.needs_input_grad[0]:
             ctx.save_for_backward(gu_c)
         return out
@@ -746,27 +926,42 @@ class _FusedGeGLUPacked(torch.autograd.Function):
         if n_rows > 0 and width > 0:
             gu_2d = gu_c.view(n_rows, 2 * width)
             dgu_2d = dgu.view(n_rows, 2 * width)
-            grid = (triton.cdiv(n_rows, _GEGLU_ROWS), triton.cdiv(width, _GEGLU_BLOCK_M))
-            launch_triton_kernel(
-                _geglu_bwd_kernel,
-                grid,
-                (
-                    gu_2d[:, :width],
-                    gu_2d[:, width:],
-                    dout_c,
-                    dgu_2d[:, :width],
-                    dgu_2d[:, width:],
-                    n_rows,
-                    width,
-                    2 * width,
-                    2 * width,
-                    width,
-                    2 * width,
-                    2 * width,
-                ),
-                constexprs=(("BLOCK_M", _GEGLU_BLOCK_M), ("ROWS", _GEGLU_ROWS), ("EVEN_W", width % _GEGLU_BLOCK_M == 0)),
-                num_warps=_GEGLU_WARPS,
+            gate_v = gu_2d[:, :width]
+            up_v = gu_2d[:, width:]
+            dgate_v = dgu_2d[:, :width]
+            dup_v = dgu_2d[:, width:]
+            gx = triton.cdiv(n_rows, _GEGLU_ROWS)
+            gy = triton.cdiv(width, _GEGLU_BLOCK_M)
+            dev_idx = gu_c.device.index if gu_c.is_cuda and gu_c.device.index is not None else -1
+            even_w = width % _GEGLU_BLOCK_M == 0
+            cache_key = ("g4_geglu_bwd", dev_idx, gu_c.dtype, gu_c.dtype, even_w)
+            ptr_align = (
+                gate_v.data_ptr() | up_v.data_ptr() | dout_c.data_ptr() | dgate_v.data_ptr() | dup_v.data_ptr()
+            ) & 15
+            runtime_args = (
+                gate_v,
+                up_v,
+                dout_c,
+                dgate_v,
+                dup_v,
+                n_rows,
+                width,
+                2 * width,
+                2 * width,
+                width,
+                2 * width,
+                2 * width,
             )
+            if not try_direct_launch(_geglu_bwd_kernel, gx, gy, 1, cache_key, dev_idx, ptr_align, runtime_args):
+                launch_triton_kernel(
+                    _geglu_bwd_kernel,
+                    (gx, gy),
+                    cache_key,
+                    dev_idx,
+                    ptr_align,
+                    runtime_args,
+                    {"BLOCK_M": _GEGLU_BLOCK_M, "ROWS": _GEGLU_ROWS, "EVEN_W": even_w, "num_warps": _GEGLU_WARPS},
+                )
         return dgu
 
 
@@ -775,6 +970,8 @@ def fused_geglu(gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
     if (
         gate.is_cuda
         and up.is_cuda
+        and type(gate) is torch.Tensor
+        and type(up) is torch.Tensor
         and gate.device == up.device
         and gate.ndim >= 1
         and gate.shape == up.shape
@@ -789,6 +986,7 @@ def fused_geglu_packed(gate_up: torch.Tensor) -> torch.Tensor:
     """Bit-exact ``gelu(gate, approximate='tanh') * up`` over packed ``[gate | up]`` via direct Triton C-launch."""
     if (
         gate_up.is_cuda
+        and type(gate_up) is torch.Tensor
         and gate_up.ndim >= 1
         and gate_up.dtype in _SUPPORTED_DTYPES
         and gate_up.shape[-1] % 2 == 0
@@ -875,13 +1073,23 @@ class _FusedRouterRenormScale(torch.autograd.Function):
         n_rows, k = w_c.shape
         out = torch.empty_like(w_c)
         if n_rows > 0:
-            launch_triton_kernel(
-                _router_renorm_scale_fwd_kernel,
-                (triton.cdiv(n_rows, _ROUTER_ROWS),),
-                (w_c, idx_c, scale_c, out, n_rows),
-                constexprs=(("ROWS", _ROUTER_ROWS), ("K", k)),
-                num_warps=4,
-            )
+            gx = triton.cdiv(n_rows, _ROUTER_ROWS)
+            dev_idx = w_c.device.index if w_c.is_cuda and w_c.device.index is not None else -1
+            cache_key = ("g4_router_fwd", dev_idx, w_c.dtype, idx_c.dtype, scale_c.dtype, k)
+            ptr_align = (w_c.data_ptr() | idx_c.data_ptr() | scale_c.data_ptr() | out.data_ptr()) & 15
+            runtime_args = (w_c, idx_c, scale_c, out, n_rows)
+            if not try_direct_launch(
+                _router_renorm_scale_fwd_kernel, gx, 1, 1, cache_key, dev_idx, ptr_align, runtime_args
+            ):
+                launch_triton_kernel(
+                    _router_renorm_scale_fwd_kernel,
+                    (gx,),
+                    cache_key,
+                    dev_idx,
+                    ptr_align,
+                    runtime_args,
+                    {"ROWS": _ROUTER_ROWS, "K": k, "num_warps": 4},
+                )
         if ctx.needs_input_grad[0] or ctx.needs_input_grad[2]:
             ctx.save_for_backward(w_c, idx_c, scale_c)
         return out
@@ -904,21 +1112,47 @@ class _FusedRouterRenormScale(torch.autograd.Function):
         dout_c = dout.to(torch.float32).contiguous()
         dw = torch.empty_like(w_c) if needs_dw else w_c
         dscale_fp32 = torch.zeros(scale_c.shape, dtype=torch.float32, device=scale_c.device) if needs_dscale else w_c
-        dev_idx = w_c.device.index if w_c.device.index is not None else torch.cuda.current_device()
-        n_ctas = min(device_sm_count(dev_idx), triton.cdiv(n_rows, _ROUTER_ROWS))
+        if w_c.is_cuda:
+            bwd_dev_idx = w_c.device.index if w_c.device.index is not None else torch.cuda.current_device()
+            sm_count = device_sm_count(bwd_dev_idx)
+        else:
+            bwd_dev_idx = -1
+            sm_count = 1
+        n_ctas = min(sm_count, triton.cdiv(n_rows, _ROUTER_ROWS))
         rows_per_cta = triton.cdiv(n_rows, n_ctas)
-        launch_triton_kernel(
-            _router_renorm_scale_bwd_kernel,
-            (n_ctas,),
-            (w_c, idx_c, scale_c, dout_c, dw, dscale_fp32, n_rows, rows_per_cta),
-            constexprs=(
-                ("NEEDS_DW", needs_dw),
-                ("NEEDS_DSCALE", needs_dscale),
-                ("ROWS", _ROUTER_ROWS),
-                ("K", k),
-            ),
-            num_warps=4,
+        cache_key = (
+            "g4_router_bwd",
+            bwd_dev_idx,
+            w_c.dtype,
+            idx_c.dtype,
+            scale_c.dtype,
+            dw.dtype,
+            dscale_fp32.dtype,
+            needs_dw,
+            needs_dscale,
+            k,
         )
+        ptr_align = (
+            w_c.data_ptr()
+            | idx_c.data_ptr()
+            | scale_c.data_ptr()
+            | dout_c.data_ptr()
+            | dw.data_ptr()
+            | dscale_fp32.data_ptr()
+        ) & 15
+        runtime_args = (w_c, idx_c, scale_c, dout_c, dw, dscale_fp32, n_rows, rows_per_cta)
+        if not try_direct_launch(
+            _router_renorm_scale_bwd_kernel, n_ctas, 1, 1, cache_key, bwd_dev_idx, ptr_align, runtime_args
+        ):
+            launch_triton_kernel(
+                _router_renorm_scale_bwd_kernel,
+                (n_ctas,),
+                cache_key,
+                bwd_dev_idx,
+                ptr_align,
+                runtime_args,
+                {"NEEDS_DW": needs_dw, "NEEDS_DSCALE": needs_dscale, "ROWS": _ROUTER_ROWS, "K": k, "num_warps": 4},
+            )
         return (
             dw if needs_dw else None,
             None,
@@ -1042,13 +1276,22 @@ class _FusedKVSharedRMSNormBHSD(torch.autograd.Function):
         rstd_1d = rstd.reshape(n_rows)
         v_bhsd = torch.empty((batch, kv_heads, seq_len, dim), dtype=k_c.dtype, device=k_c.device)
         if n_rows > 0:
-            launch_triton_kernel(
-                _v_norm_to_bhsd_fwd_kernel,
-                (n_rows,),
-                (k_2d, rstd_1d, v_bhsd, n_rows, seq_len, kv_heads),
-                constexprs=(("D", dim),),
-                num_warps=2,
-            )
+            dev_idx = k_2d.device.index if k_2d.is_cuda and k_2d.device.index is not None else -1
+            cache_key = ("g4_v_norm_bhsd", dev_idx, k_2d.dtype, rstd_1d.dtype, dim)
+            ptr_align = (k_2d.data_ptr() | rstd_1d.data_ptr() | v_bhsd.data_ptr()) & 15
+            runtime_args = (k_2d, rstd_1d, v_bhsd, n_rows, seq_len, kv_heads)
+            if not try_direct_launch(
+                _v_norm_to_bhsd_fwd_kernel, n_rows, 1, 1, cache_key, dev_idx, ptr_align, runtime_args
+            ):
+                launch_triton_kernel(
+                    _v_norm_to_bhsd_fwd_kernel,
+                    (n_rows,),
+                    cache_key,
+                    dev_idx,
+                    ptr_align,
+                    runtime_args,
+                    {"D": dim, "num_warps": 2},
+                )
         if ctx.needs_input_grad[0] or ctx.needs_input_grad[1]:
             ctx.save_for_backward(k_2d, rstd_1d, w_c)
             ctx.shape_bshd = (batch, seq_len, kv_heads, dim)
@@ -1073,23 +1316,69 @@ class _FusedKVSharedRMSNormBHSD(torch.autograd.Function):
         dk_in_2d = dk_in.to(k_2d.dtype).contiguous().view(n_rows, dim) if has_dk_in else k_2d
         dv_in_c = dv_in.to(k_2d.dtype).contiguous() if has_dv_in else k_2d
         dk_out_2d = torch.empty_like(k_2d) if needs_dk else k_2d
-        dev_idx = k_2d.device.index if k_2d.device.index is not None else torch.cuda.current_device()
-        n_ctas = min(device_sm_count(dev_idx), n_rows)
+        if k_2d.is_cuda:
+            bwd_dev_idx = k_2d.device.index if k_2d.device.index is not None else torch.cuda.current_device()
+            sm_count = device_sm_count(bwd_dev_idx)
+        else:
+            bwd_dev_idx = -1
+            sm_count = 1
+        n_ctas = min(sm_count, n_rows)
         rows_per_cta = triton.cdiv(n_rows, n_ctas)
         dwk_part = torch.empty((n_ctas, dim), dtype=torch.float32, device=k_2d.device) if needs_dwk_active else k_2d
-        launch_triton_kernel(
-            _kv_shared_rmsnorm_bwd_kernel,
-            (n_ctas,),
-            (k_2d, rstd_1d, w_c, dk_in_2d, dv_in_c, dk_out_2d, dwk_part, n_rows, seq_len, kv_heads, rows_per_cta),
-            constexprs=(
-                ("HAS_DK_IN", has_dk_in),
-                ("HAS_DV_IN", has_dv_in),
-                ("NEEDS_DK", needs_dk),
-                ("NEEDS_DWK", needs_dwk_active),
-                ("D", dim),
-            ),
-            num_warps=2,
+        cache_key = (
+            "g4_kv_shared_bwd",
+            bwd_dev_idx,
+            k_2d.dtype,
+            rstd_1d.dtype,
+            w_c.dtype,
+            dwk_part.dtype,
+            has_dk_in,
+            has_dv_in,
+            needs_dk,
+            needs_dwk_active,
+            dim,
         )
+        ptr_align = (
+            k_2d.data_ptr()
+            | rstd_1d.data_ptr()
+            | w_c.data_ptr()
+            | dk_in_2d.data_ptr()
+            | dv_in_c.data_ptr()
+            | dk_out_2d.data_ptr()
+            | dwk_part.data_ptr()
+        ) & 15
+        runtime_args = (
+            k_2d,
+            rstd_1d,
+            w_c,
+            dk_in_2d,
+            dv_in_c,
+            dk_out_2d,
+            dwk_part,
+            n_rows,
+            seq_len,
+            kv_heads,
+            rows_per_cta,
+        )
+        if not try_direct_launch(
+            _kv_shared_rmsnorm_bwd_kernel, n_ctas, 1, 1, cache_key, bwd_dev_idx, ptr_align, runtime_args
+        ):
+            launch_triton_kernel(
+                _kv_shared_rmsnorm_bwd_kernel,
+                (n_ctas,),
+                cache_key,
+                bwd_dev_idx,
+                ptr_align,
+                runtime_args,
+                {
+                    "HAS_DK_IN": has_dk_in,
+                    "HAS_DV_IN": has_dv_in,
+                    "NEEDS_DK": needs_dk,
+                    "NEEDS_DWK": needs_dwk_active,
+                    "D": dim,
+                    "num_warps": 2,
+                },
+            )
         dwk_out = (
             dwk_part.sum(dim=0).to(w_c.dtype) if needs_dwk_active else (torch.zeros_like(w_c) if needs_dwk else None)
         )
@@ -1150,7 +1439,10 @@ def warm_gemma4_norm_kernels(
     (y1b.sum() + y2b.sum() + y3b.sum() + res_b.sum()).backward()
     r = torch.zeros((4, hidden_size), dtype=dtype, device=device, requires_grad=True)
     h = torch.zeros((4, hidden_size), dtype=dtype, device=device, requires_grad=True)
-    fused_residual_add_scale(r, h, rr).sum().backward()
+    if uses_gemma4_fused_layer():
+        _FusedResidualAddScale.apply(r, h, rr).sum().backward()
+    else:
+        fused_residual_add_scale(r, h, rr).sum().backward()
     if mlp_width is not None and mlp_width > 0:
         g = torch.zeros((4, mlp_width), dtype=dtype, device=device, requires_grad=True)
         u = torch.zeros((4, mlp_width), dtype=dtype, device=device, requires_grad=True)

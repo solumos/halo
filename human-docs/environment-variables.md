@@ -96,6 +96,8 @@ the default.
     layers of `sdpa_flex_sliding` models, which go back to SDPA or FlexAttention.
   - `HALO_TILED_WIDE_ATTN=0`: query-tiled GQA attention on wide-head global
     layers such as Gemma 4, which go back to matmul or mem-efficient SDPA.
+  - `HALO_FUSED_GEMMA4_LAYER=0` / `HALO_GEMMA4_FUSED_GATE_UP=0`: Gemma 4's
+    fused decoder-layer norms and stacked dense `gate_proj`/`up_proj` GEMM.
 - **A weight sync that raises naming `HALO_WEIGHT_SYNC_CHUNK_MB`:** set it above the
   held size the message states, as Step-3.7 Flash needs under `fp32_non_ep_params`
   (`1536`).

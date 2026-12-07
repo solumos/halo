@@ -10,7 +10,7 @@ import triton
 import triton.language as tl
 from torch.autograd.function import once_differentiable
 
-from halo.kernels.triton_launch import launch_triton_kernel
+from halo.kernels.triton_launch import launch_triton_kernel, try_direct_launch
 
 _MAX_HEAD_DIM = 512
 _SUPPORTED_DTYPES = (torch.bfloat16, torch.float16)
@@ -539,35 +539,61 @@ def _launch_rotary(
         and cs_sb % 8 == 0
         and cs_ss % 8 == 0
     )
-    launch_triton_kernel(
-        _rotary_exact_kernel,
-        (n_tokens,),
-        (
-            x,
-            cos,
-            sin,
-            out,
-            seq_len,
-            num_heads,
-            x_strides_bsh[0],
-            x_strides_bsh[1],
-            x_strides_bsh[2],
-            o_strides_bsh[0],
-            o_strides_bsh[1],
-            o_strides_bsh[2],
-            cs_sb,
-            cs_ss,
-        ),
-        constexprs=(
-            ("HALF_DIM", half_dim),
-            ("BLOCK_HALF", block_half),
-            ("EVEN_HALF", half_dim == block_half),
-            ("ALIGNED", aligned),
-            ("COS_B_IS_ONE", cos.shape[0] == 1),
-            ("BACKWARD", backward),
-        ),
-        num_warps=num_warps,
+    dev_idx = x.device.index if x.is_cuda and x.device.index is not None else -1
+    cos_b_is_one = cos.shape[0] == 1
+    even_half = half_dim == block_half
+    cache_key = (
+        "g4_rotary",
+        dev_idx,
+        x.dtype,
+        cos.dtype,
+        sin.dtype,
+        out.dtype,
+        half_dim,
+        block_half,
+        even_half,
+        aligned,
+        cos_b_is_one,
+        backward,
+        num_warps,
     )
+    ptr_align = ((x.data_ptr() | cos.data_ptr() | sin.data_ptr() | out.data_ptr()) & 15) | (
+        max(x_strides_bsh[0], o_strides_bsh[0], cs_sb) >> 31
+    )
+    runtime_args = (
+        x,
+        cos,
+        sin,
+        out,
+        seq_len,
+        num_heads,
+        x_strides_bsh[0],
+        x_strides_bsh[1],
+        x_strides_bsh[2],
+        o_strides_bsh[0],
+        o_strides_bsh[1],
+        o_strides_bsh[2],
+        cs_sb,
+        cs_ss,
+    )
+    if not try_direct_launch(_rotary_exact_kernel, n_tokens, 1, 1, cache_key, dev_idx, ptr_align, runtime_args):
+        launch_triton_kernel(
+            _rotary_exact_kernel,
+            (n_tokens,),
+            cache_key,
+            dev_idx,
+            ptr_align,
+            runtime_args,
+            {
+                "HALF_DIM": half_dim,
+                "BLOCK_HALF": block_half,
+                "EVEN_HALF": even_half,
+                "ALIGNED": aligned,
+                "COS_B_IS_ONE": cos_b_is_one,
+                "BACKWARD": backward,
+                "num_warps": num_warps,
+            },
+        )
 
 
 def _launch_rotary_qk(
@@ -611,44 +637,72 @@ def _launch_rotary_qk(
         and cs_sb % 8 == 0
         and cs_ss % 8 == 0
     )
-    launch_triton_kernel(
-        _rotary_qk_exact_kernel,
-        (n_tokens,),
-        (
-            q,
-            k,
-            cos,
-            sin,
-            oq,
-            ok,
-            seq_len,
-            q_heads,
-            k_heads,
-            q_strides_bsh[0],
-            q_strides_bsh[1],
-            q_strides_bsh[2],
-            oq_strides_bsh[0],
-            oq_strides_bsh[1],
-            oq_strides_bsh[2],
-            k_strides_bsh[0],
-            k_strides_bsh[1],
-            k_strides_bsh[2],
-            ok_strides_bsh[0],
-            ok_strides_bsh[1],
-            ok_strides_bsh[2],
-            cs_sb,
-            cs_ss,
-        ),
-        constexprs=(
-            ("HALF_DIM", half_dim),
-            ("BLOCK_HALF", block_half),
-            ("EVEN_HALF", half_dim == block_half),
-            ("ALIGNED", aligned),
-            ("COS_B_IS_ONE", cos.shape[0] == 1),
-            ("BACKWARD", backward),
-        ),
-        num_warps=num_warps,
+    dev_idx = q.device.index if q.is_cuda and q.device.index is not None else -1
+    cos_b_is_one = cos.shape[0] == 1
+    even_half = half_dim == block_half
+    cache_key = (
+        "g4_rotary_qk",
+        dev_idx,
+        q.dtype,
+        k.dtype,
+        cos.dtype,
+        sin.dtype,
+        oq.dtype,
+        ok.dtype,
+        half_dim,
+        block_half,
+        even_half,
+        aligned,
+        cos_b_is_one,
+        backward,
+        num_warps,
     )
+    ptr_align = (
+        (q.data_ptr() | k.data_ptr() | cos.data_ptr() | sin.data_ptr() | oq.data_ptr() | ok.data_ptr()) & 15
+    ) | (max(q_strides_bsh[0], oq_strides_bsh[0], k_strides_bsh[0], ok_strides_bsh[0], cs_sb) >> 31)
+    runtime_args = (
+        q,
+        k,
+        cos,
+        sin,
+        oq,
+        ok,
+        seq_len,
+        q_heads,
+        k_heads,
+        q_strides_bsh[0],
+        q_strides_bsh[1],
+        q_strides_bsh[2],
+        oq_strides_bsh[0],
+        oq_strides_bsh[1],
+        oq_strides_bsh[2],
+        k_strides_bsh[0],
+        k_strides_bsh[1],
+        k_strides_bsh[2],
+        ok_strides_bsh[0],
+        ok_strides_bsh[1],
+        ok_strides_bsh[2],
+        cs_sb,
+        cs_ss,
+    )
+    if not try_direct_launch(_rotary_qk_exact_kernel, n_tokens, 1, 1, cache_key, dev_idx, ptr_align, runtime_args):
+        launch_triton_kernel(
+            _rotary_qk_exact_kernel,
+            (n_tokens,),
+            cache_key,
+            dev_idx,
+            ptr_align,
+            runtime_args,
+            {
+                "HALF_DIM": half_dim,
+                "BLOCK_HALF": block_half,
+                "EVEN_HALF": even_half,
+                "ALIGNED": aligned,
+                "COS_B_IS_ONE": cos_b_is_one,
+                "BACKWARD": backward,
+                "num_warps": num_warps,
+            },
+        )
 
 
 def _launch_rotary_qk_gh(
@@ -684,48 +738,78 @@ def _launch_rotary_qk_gh(
         and (not run_q or all(st % 8 == 0 for st in (*q_strides_bskg, *oq_strides_bskg)))
         and (not run_k or all(st % 8 == 0 for st in (*k_strides_bsh, *ok_strides_bsh)))
     )
-    launch_triton_kernel(
-        _rotary_qk_gh_exact_kernel,
-        (n_tokens,),
-        (
-            q,
-            k,
-            cos,
-            sin,
-            oq,
-            ok,
-            seq_len,
-            kv_heads,
-            group,
-            q_strides_bskg[0],
-            q_strides_bskg[1],
-            q_strides_bskg[2],
-            q_strides_bskg[3],
-            oq_strides_bskg[0],
-            oq_strides_bskg[1],
-            oq_strides_bskg[2],
-            oq_strides_bskg[3],
-            k_strides_bsh[0],
-            k_strides_bsh[1],
-            k_strides_bsh[2],
-            ok_strides_bsh[0],
-            ok_strides_bsh[1],
-            ok_strides_bsh[2],
-            cs_sb,
-            cs_ss,
-        ),
-        constexprs=(
-            ("HALF_DIM", half_dim),
-            ("BLOCK_HALF", block_half),
-            ("EVEN_HALF", half_dim == block_half),
-            ("ALIGNED", aligned),
-            ("COS_B_IS_ONE", cos.shape[0] == 1),
-            ("BACKWARD", backward),
-            ("RUN_Q", run_q),
-            ("RUN_K", run_k),
-        ),
-        num_warps=num_warps,
+    dev_idx = q.device.index if q.is_cuda and q.device.index is not None else -1
+    cos_b_is_one = cos.shape[0] == 1
+    even_half = half_dim == block_half
+    cache_key = (
+        "g4_rotary_qk_gh",
+        dev_idx,
+        q.dtype,
+        k.dtype,
+        cos.dtype,
+        sin.dtype,
+        oq.dtype,
+        ok.dtype,
+        half_dim,
+        block_half,
+        even_half,
+        aligned,
+        cos_b_is_one,
+        backward,
+        run_q,
+        run_k,
+        num_warps,
     )
+    ptr_align = (
+        (q.data_ptr() | k.data_ptr() | cos.data_ptr() | sin.data_ptr() | oq.data_ptr() | ok.data_ptr()) & 15
+    ) | (max(q_strides_bskg[0], oq_strides_bskg[0], k_strides_bsh[0], ok_strides_bsh[0], cs_sb) >> 31)
+    runtime_args = (
+        q,
+        k,
+        cos,
+        sin,
+        oq,
+        ok,
+        seq_len,
+        kv_heads,
+        group,
+        q_strides_bskg[0],
+        q_strides_bskg[1],
+        q_strides_bskg[2],
+        q_strides_bskg[3],
+        oq_strides_bskg[0],
+        oq_strides_bskg[1],
+        oq_strides_bskg[2],
+        oq_strides_bskg[3],
+        k_strides_bsh[0],
+        k_strides_bsh[1],
+        k_strides_bsh[2],
+        ok_strides_bsh[0],
+        ok_strides_bsh[1],
+        ok_strides_bsh[2],
+        cs_sb,
+        cs_ss,
+    )
+    if not try_direct_launch(_rotary_qk_gh_exact_kernel, n_tokens, 1, 1, cache_key, dev_idx, ptr_align, runtime_args):
+        launch_triton_kernel(
+            _rotary_qk_gh_exact_kernel,
+            (n_tokens,),
+            cache_key,
+            dev_idx,
+            ptr_align,
+            runtime_args,
+            {
+                "HALF_DIM": half_dim,
+                "BLOCK_HALF": block_half,
+                "EVEN_HALF": even_half,
+                "ALIGNED": aligned,
+                "COS_B_IS_ONE": cos_b_is_one,
+                "BACKWARD": backward,
+                "RUN_Q": run_q,
+                "RUN_K": run_k,
+                "num_warps": num_warps,
+            },
+        )
 
 
 class _FusedRotaryBSHDToBHSD(torch.autograd.Function):

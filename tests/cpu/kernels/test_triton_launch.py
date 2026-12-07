@@ -1,6 +1,4 @@
-#!/usr/bin/env python
-"""CPU tests for the bit-exact Triton direct C-launcher cache (specialization keys, alignment isolation, constexpr
-filtering, hook/kill-switch fallbacks)."""
+"""CPU unit tests for ``halo/kernels/triton_launch.py`` direct ``CompiledKernel`` caching and safety fallbacks."""
 
 from __future__ import annotations
 
@@ -8,138 +6,199 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+import triton
+from triton.compiler import CompiledKernel
 
 from halo.kernels import triton_launch
 
 
-class _FakeTensor(torch.Tensor):
-    @staticmethod
-    def __new__(cls, ptr: int, dtype: torch.dtype = torch.bfloat16, device_index: int = 0):
-        t = torch.empty(1, dtype=dtype).as_subclass(cls)
-        t._fake_ptr = ptr
-        t._fake_device_index = device_index
-        return t
+class _FakeCudaLauncher:
+    global_scratch_size = 0
+    profile_scratch_size = 0
+    launch_cooperative_grid = False
+    launch_pdl = True
+    arg_annotations = ("*bf16", "i32")
+    kernel_signature = "fake_sig"
+
+    def __init__(self, calls: list) -> None:
+        self._calls = calls
+
+    def launch(self, *args) -> None:
+        self._calls.append(("c_launch", args))
+
+
+class _FakeCompiledKernel(CompiledKernel):
+    """Subclass of ``CompiledKernel`` so ``isinstance`` passes without CUDA driver initialization."""
+
+    def __init__(self, run_obj) -> None:
+        self.function = 0xDEADBEEF
+        self.packed_metadata = ("meta",)
+        self._run_obj = run_obj
 
     @property
-    def is_cuda(self) -> bool:
-        return True
-
-    @property
-    def device(self) -> torch.device:
-        return torch.device("cuda", self._fake_device_index)
-
-    def data_ptr(self) -> int:
-        return self._fake_ptr
+    def run(self):
+        return self._run_obj
 
 
-class _FakeJITKernel(triton_launch.JITFunction):
-    def __init__(self, arg_names: tuple[str, ...], do_not_specialize: tuple[str, ...] = ()):
-        self.arg_names = list(arg_names)
-        self.do_not_specialize = list(do_not_specialize)
-        self.do_not_specialize_on_alignment = []
-        self.pre_run_hooks = []
-        self.jit_calls: list[tuple] = []
-        self.c_run_calls: list[tuple] = []
+class _FakeJit:
+    def __init__(self, compiled: _FakeCompiledKernel, calls: list, *, constexpr_tail: tuple = (128, True)) -> None:
+        self.pre_run_hooks: list = []
+        self.used_global_vals: dict = {}
+        self._compiled = compiled
+        self._calls = calls
+        self._tail = constexpr_tail
+        self.device_caches = {0: ({"bin": compiled}, None, None, None, self._binder)}
+
+    def _binder(self, *args, **kwargs):
+        bound = {f"a{i}": v for i, v in enumerate(args)}
+        for j, v in enumerate(self._tail):
+            bound[f"c{j}"] = v
+        return bound, [], {}
 
     def __getitem__(self, grid):
         def _invoke(*args, **kwargs):
-            self.jit_calls.append((grid, args, kwargs))
-            sig = {}
-            for name, arg in zip(self.arg_names, args, strict=False):
-                if arg is None:
-                    continue  # Triton may omit None args from src.signature entirely
-                if isinstance(arg, int) and not isinstance(arg, bool) and name not in self.do_not_specialize and arg == 1:
-                    sig[name] = "constexpr"
-                else:
-                    sig[name] = "runtime"
-            fn_token = f"cu_fn_{len(self.jit_calls)}"
-            meta_token = f"meta_{len(self.jit_calls)}"
-
-            def _c_run(*c_args):
-                self.c_run_calls.append(c_args)
-
-            return SimpleNamespace(
-                run=_c_run,
-                function=fn_token,
-                packed_metadata=meta_token,
-                src=SimpleNamespace(signature=sig),
-                metadata=SimpleNamespace(tensormaps_info=()),
-            )
+            self._calls.append(("jit_fallback", grid, args, kwargs))
+            if 0 not in self.device_caches:
+                self.device_caches[0] = ({"bin": self._compiled}, None, None, None, self._binder)
+            elif not self.device_caches[0][0]:
+                self.device_caches[0][0]["bin"] = self._compiled
+            return self._compiled
 
         return _invoke
 
 
-def test_direct_launch_hits_cache_and_filters_none_constexpr(monkeypatch):
-    triton_launch.reset_direct_launch_cache()
-    monkeypatch.setattr(triton_launch, "_get_current_raw_stream", lambda dev: 0x1000 + dev)
+def test_direct_launch_caches_on_aligned_hit_and_bypasses_on_unaligned_or_hooks(monkeypatch):
+    triton_launch.clear_triton_launch_cache()
+    calls: list = []
+    fake_launcher = _FakeCudaLauncher(calls)
+    fake_kernel = _FakeCompiledKernel(fake_launcher)
+    fake_jit = _FakeJit(fake_kernel, calls, constexpr_tail=(4096, True))
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
-    monkeypatch.delenv("HALO_TRITON_DIRECT_LAUNCH", raising=False)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda dev: SimpleNamespace(cuda_stream=777))
 
-    kernel = _FakeJITKernel(("x_ptr", "opt_ptr", "n_rows"), do_not_specialize=("n_rows",))
-    x = _FakeTensor(0x100, torch.bfloat16)
+    t0 = torch.zeros(16, dtype=torch.bfloat16)
+    key = (fake_jit, 0, torch.bfloat16, 4096)
 
-    # First call: miss -> JIT compiles & populates direct cache.
-    triton_launch.launch_triton_kernel(kernel, (8, 2), (x, None, 128), constexprs=(("BLOCK", 64),), num_warps=4)
-    assert len(kernel.jit_calls) == 1
-    assert len(kernel.c_run_calls) == 0
+    # Call 1 (miss): runs standard JIT path and populates direct C launcher cache.
+    triton_launch.launch_triton_kernel(fake_jit, (8, 2), key, 0, 0, (t0, 4096), {"BLOCK_H": 4096, "EVEN_H": True})
+    assert len(calls) == 1 and calls[0][0] == "jit_fallback"
 
-    # Second call with same specialization & different n_rows: cache hit -> c_run passes all non-constexpr args verbatim.
-    triton_launch.launch_triton_kernel(kernel, (16, 3), (x, None, 256), constexprs=(("BLOCK", 64),), num_warps=4)
-    assert len(kernel.jit_calls) == 1
-    assert len(kernel.c_run_calls) == 1
-    g0, g1, g2, stream, fn, packed, lmeta, enter_h, exit_h, *rargs = kernel.c_run_calls[0]
-    assert (g0, g1, g2, stream, fn, packed) == (16, 3, 1, 0x1000, "cu_fn_1", "meta_1")
-    assert (lmeta, enter_h, exit_h) == (None, None, None)
-    assert rargs == [x, None, 256]
+    # Call 2 (hit): bypasses JIT binder and calls C launcher directly with trailing constexprs.
+    triton_launch.launch_triton_kernel(fake_jit, (16, 3), key, 0, 0, (t0, 4096), {"BLOCK_H": 4096, "EVEN_H": True})
+    assert len(calls) == 2 and calls[1][0] == "c_launch"
+    c_args = calls[1][1]
+    assert c_args[:6] == (16, 3, 1, 777, 0xDEADBEEF, False)
+    assert c_args[-1] == (t0, 4096, 4096, True)
 
-    stats = triton_launch.get_direct_launch_stats()
-    assert stats["misses"] == 1 and stats["hits"] == 1
+    # Unaligned pointers must bypass cache and run full JIT path.
+    triton_launch.launch_triton_kernel(fake_jit, (16,), key, 0, 4, (t0, 4096), {"BLOCK_H": 4096, "EVEN_H": True})
+    assert len(calls) == 3 and calls[2][0] == "jit_fallback"
+
+    # Adding a hook to Triton's HookChain OR replacing the hook attribute must bypass cache cleanly.
+    hook = lambda *a: None  # noqa: E731
+    if hasattr(triton.knobs.runtime.launch_enter_hook, "add"):
+        triton.knobs.runtime.launch_enter_hook.add(hook)
+        try:
+            triton_launch.launch_triton_kernel(
+                fake_jit, (16,), key, 0, 0, (t0, 4096), {"BLOCK_H": 4096, "EVEN_H": True}
+            )
+            assert len(calls) == 4 and calls[3][0] == "jit_fallback"
+        finally:
+            triton.knobs.runtime.launch_enter_hook.remove(hook)
+    else:
+        monkeypatch.setattr(triton.knobs.runtime, "launch_enter_hook", hook)
+        triton_launch.launch_triton_kernel(fake_jit, (16,), key, 0, 0, (t0, 4096), {"BLOCK_H": 4096, "EVEN_H": True})
+        assert len(calls) == 4 and calls[3][0] == "jit_fallback"
+
+    # Removing the hook restores the direct C launcher fast path.
+    triton_launch.launch_triton_kernel(fake_jit, (32,), key, 0, 0, (t0, 4096), {"BLOCK_H": 4096, "EVEN_H": True})
+    assert len(calls) == 5 and calls[4][0] == "c_launch"
+
+    # Zero grid dimension returns early without calling C launcher.
+    triton_launch.launch_triton_kernel(fake_jit, (0, 2), key, 0, 0, (t0, 4096), {"BLOCK_H": 4096, "EVEN_H": True})
+    assert len(calls) == 5
+
+    # try_launch_triton_cached hits directly without constexpr_kwargs.
+    assert triton_launch.try_launch_triton_cached(fake_jit, (16,), key, 0, 0, (t0, 4096))
+    assert len(calls) == 6 and calls[5][0] == "c_launch"
+
+    # Clearing Triton's device_caches or its binary dict invalidates the cached direct launcher cleanly.
+    fake_jit.device_caches.clear()
+    assert not triton_launch.try_launch_triton_cached(fake_jit, (16,), key, 0, 0, (t0, 4096))
+    triton_launch.launch_triton_kernel(fake_jit, (16,), key, 0, 0, (t0, 4096), {"BLOCK_H": 4096, "EVEN_H": True})
+    assert len(calls) == 7 and calls[6][0] == "jit_fallback"
+    assert triton_launch.try_launch_triton_cached(fake_jit, (16,), key, 0, 0, (t0, 4096))
+    assert len(calls) == 8 and calls[7][0] == "c_launch"
+
+    fake_jit.device_caches[0][0].clear()
+    assert not triton_launch.try_launch_triton_cached(fake_jit, (16,), key, 0, 0, (t0, 4096))
+    triton_launch.launch_triton_kernel(fake_jit, (16,), key, 0, 0, (t0, 4096), {"BLOCK_H": 4096, "EVEN_H": True})
+    assert len(calls) == 9 and calls[8][0] == "jit_fallback"
+
+    # Clearing the cache forces a JIT miss again.
+    triton_launch.clear_triton_launch_cache()
+    triton_launch.launch_triton_kernel(fake_jit, (32,), key, 0, 0, (t0, 4096), {"BLOCK_H": 4096, "EVEN_H": True})
+    assert len(calls) == 10 and calls[9][0] == "jit_fallback"
+    triton_launch.clear_triton_launch_cache()
 
 
-def test_direct_launch_isolates_tensor_alignment(monkeypatch):
-    triton_launch.reset_direct_launch_cache()
-    monkeypatch.setattr(triton_launch, "_get_current_raw_stream", lambda dev: 0x2000)
+def test_direct_launch_fallback_paths_and_safety_guards(monkeypatch):
+    triton_launch.clear_triton_launch_cache()
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda dev: SimpleNamespace(cuda_stream=777))
+    t0 = torch.zeros(16, dtype=torch.bfloat16)
 
-    kernel = _FakeJITKernel(("x_ptr", "n_rows"), do_not_specialize=("n_rows",))
-    aligned = _FakeTensor(0x100, torch.bfloat16)
-    unaligned = _FakeTensor(0x102, torch.bfloat16)
+    # Scratch-using launcher falls back to the generic `run(...)` cached path (entry[0] == False).
+    calls: list = []
 
-    triton_launch.launch_triton_kernel(kernel, (4,), (aligned, 64))
-    triton_launch.launch_triton_kernel(kernel, (4,), (unaligned, 64))
-    assert len(kernel.jit_calls) == 2  # distinct compilation for misaligned pointer
+    class _ScratchRun:
+        global_scratch_size = 64
+        profile_scratch_size = 0
 
-    triton_launch.launch_triton_kernel(kernel, (4,), (aligned, 128))
-    triton_launch.launch_triton_kernel(kernel, (4,), (unaligned, 128))
-    assert len(kernel.jit_calls) == 2
-    assert kernel.c_run_calls[0][4] == "cu_fn_1"
-    assert kernel.c_run_calls[1][4] == "cu_fn_2"
+        def launch(self, *args) -> None:
+            calls.append(("c_launch", args))
 
+        def __call__(self, *args) -> None:
+            calls.append(("run_call", args))
 
-def test_direct_launch_respects_kill_switch_and_hooks(monkeypatch):
-    triton_launch.reset_direct_launch_cache()
-    monkeypatch.setattr(triton_launch, "_get_current_raw_stream", lambda dev: 0x3000)
-    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    scratch_jit = _FakeJit(_FakeCompiledKernel(_ScratchRun()), calls, constexpr_tail=(128,))
+    key_scratch = (scratch_jit, 0)
+    triton_launch.launch_triton_kernel(scratch_jit, (4,), key_scratch, 0, 0, (t0, 16), {"BLOCK": 128})
+    triton_launch.launch_triton_kernel(scratch_jit, (8,), key_scratch, 0, 0, (t0, 16), {"BLOCK": 128})
+    assert [c[0] for c in calls] == ["jit_fallback", "run_call"]
 
-    kernel = _FakeJITKernel(("x_ptr",), do_not_specialize=())
-    x = _FakeTensor(0x100, torch.bfloat16)
+    # Wrong device index / CPU (-1) / interpret / pre_run_hooks / mutable globals all refuse caching or bypass.
+    calls2: list = []
+    jit2 = _FakeJit(_FakeCompiledKernel(_FakeCudaLauncher(calls2)), calls2, constexpr_tail=(128,))
+    triton_launch.launch_triton_kernel(jit2, (4,), (jit2, -1), -1, 0, (t0, 16), {"BLOCK": 128})
+    triton_launch.launch_triton_kernel(jit2, (4,), (jit2, 1), 1, 0, (t0, 16), {"BLOCK": 128})
+    assert all(c[0] == "jit_fallback" for c in calls2)
+    assert (jit2, -1) not in triton_launch._compiled_launches and (jit2, 1) not in triton_launch._compiled_launches
 
-    # Populate cache first.
-    triton_launch.launch_triton_kernel(kernel, (4,), (x,))
-    assert len(kernel.jit_calls) == 1
+    jit2.used_global_vals = {"MUTABLE": (42, None)}
+    triton_launch.launch_triton_kernel(jit2, (4,), (jit2, 0), 0, 0, (t0, 16), {"BLOCK": 128})
+    assert (jit2, 0) not in triton_launch._compiled_launches
 
-    # Kill switch bypasses cache.
-    monkeypatch.setenv("HALO_TRITON_DIRECT_LAUNCH", "0")
-    triton_launch.launch_triton_kernel(kernel, (4,), (x,))
-    assert len(kernel.jit_calls) == 2
-    assert len(kernel.c_run_calls) == 0
+    jit2.used_global_vals = {"BUILTIN": (SimpleNamespace(__triton_builtin__=True), None)}
+    triton_launch.launch_triton_kernel(jit2, (4,), (jit2, 0), 0, 0, (t0, 16), {"BLOCK": 128})
+    assert (jit2, 0) in triton_launch._compiled_launches
 
-    # Active pre_run_hooks bypasses cache even when enabled.
-    monkeypatch.setenv("HALO_TRITON_DIRECT_LAUNCH", "1")
-    kernel.pre_run_hooks.append(lambda *a, **k: None)
-    triton_launch.launch_triton_kernel(kernel, (4,), (x,))
-    assert len(kernel.jit_calls) == 3
-    assert len(kernel.c_run_calls) == 0
+    jit2.pre_run_hooks.append(lambda *a, **k: None)
+    triton_launch.launch_triton_kernel(jit2, (4,), (jit2, 0), 0, 0, (t0, 16), {"BLOCK": 128})
+    assert calls2[-1][0] == "jit_fallback"
+    jit2.pre_run_hooks.clear()
+
+    monkeypatch.setattr(triton.knobs.runtime, "interpret", True)
+    triton_launch.launch_triton_kernel(jit2, (4,), (jit2, 0), 0, 0, (t0, 16), {"BLOCK": 128})
+    assert calls2[-1][0] == "jit_fallback"
+    monkeypatch.setattr(triton.knobs.runtime, "interpret", False)
+
+    assert not triton_launch._bound_prefix_matches((t0, 1.0), (t0, 1))
+    assert triton_launch._bound_prefix_matches((t0, 1, 128), (t0, 1))
+    triton_launch.clear_triton_launch_cache()
 
 
 if __name__ == "__main__":

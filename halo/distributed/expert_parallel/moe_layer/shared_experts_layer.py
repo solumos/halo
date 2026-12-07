@@ -3,11 +3,19 @@
 from __future__ import annotations
 
 from functools import partial
+from typing import Literal
 
 import torch
 import torch.nn as nn
 
 from halo.distributed.expert_parallel.moe_layer.layer import EPMoELayerBase
+from halo.env import uses_fused_moe_routing
+from halo.kernels.moe_routing import (
+    MAX_FUSED_ROUTING_EXPERTS,
+    MAX_FUSED_ROUTING_TOP_K,
+    fused_moe_routing,
+    warm_moe_routing_kernels,
+)
 
 
 class EPSharedExpertsMoELayerBase(EPMoELayerBase):
@@ -65,6 +73,7 @@ class EPGroupLimitedMoELayerBase(EPSharedExpertsMoELayerBase):
     # ``norm_topk_prob``). Any other absence is an upstream rename, where the neutral default would be a wrong live
     # value (routed scaling 1.0 instead of the block's 2.5), so resolution raises.
     _OPTIONAL_ROUTING_KNOBS: tuple[str, ...] = ()
+    _ROUTING_SCORE_KIND: Literal["sigmoid", "softmax"] = "sigmoid"
 
     def _adopt_routing(self, original_layer: nn.Module) -> None:
         """Resolve the knobs :meth:`_group_limited_topk` reads off the block, its router, then its config; a knob
@@ -107,13 +116,73 @@ class EPGroupLimitedMoELayerBase(EPSharedExpertsMoELayerBase):
         )
 
     def _routing_scores(self, router_logits: torch.Tensor) -> torch.Tensor:
-        """Scores selection and gate weights both read: sigmoid, the DeepSeek-V3 form (Mistral4 uses softmax)."""
+        """Scores selection and gate weights both read: sigmoid (DeepSeek-V3 form) or softmax (Mistral4)."""
+        if self._ROUTING_SCORE_KIND == "softmax":
+            return router_logits.softmax(dim=-1)
         return router_logits.sigmoid()
+
+    def _can_use_fused_routing(self, router_logits: torch.Tensor) -> bool:
+        return (
+            uses_fused_moe_routing()
+            and router_logits.is_cuda
+            and router_logits.ndim == 2
+            and not hasattr(router_logits, "_local_tensor")
+            and self.n_group == 1
+            and self._forced_topk_indices is None
+            and not torch.are_deterministic_algorithms_enabled()
+            and self.num_experts <= MAX_FUSED_ROUTING_EXPERTS
+            and self.top_k <= MAX_FUSED_ROUTING_TOP_K
+            and type(self)._routing_scores is EPGroupLimitedMoELayerBase._routing_scores
+        )
 
     def route_tokens_to_experts(self, router_logits: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """Select on the biased scores; weights read the unbiased ones."""
+        if self._can_use_fused_routing(router_logits):
+            bias = self._resolve_selection_bias(router_logits)
+            if bias is None or (
+                bias.ndim == 1 and bias.shape[0] == self.num_experts and not hasattr(bias, "_local_tensor")
+            ):
+                return fused_moe_routing(
+                    router_logits,
+                    bias=bias,
+                    top_k=self.top_k,
+                    use_softmax=self._ROUTING_SCORE_KIND == "softmax",
+                    norm_topk_prob=bool(self.norm_topk_prob),
+                    norm_eps=self._TOPK_WEIGHT_NORM_EPS,
+                    routed_scaling_factor=self.routed_scaling_factor,
+                )
         scores = self._routing_scores(router_logits)
         return self._group_limited_topk(self._selection_scores(scores), scores)
+
+    def _warm_expert_kernels(self, device: torch.device, dtype: torch.dtype, hidden: int, top_k: int) -> None:
+        was_warmed = self._expert_kernels_warmed
+        super()._warm_expert_kernels(device, dtype, hidden, top_k)
+        if (
+            not was_warmed
+            and self._expert_kernels_warmed
+            and uses_fused_moe_routing()
+            and device.type == "cuda"
+            and self.n_group == 1
+            and type(self)._routing_scores is EPGroupLimitedMoELayerBase._routing_scores
+        ):
+            ref = torch.empty((1,), device=device, dtype=torch.float32)
+            bias = self._resolve_selection_bias(ref)
+            with (
+                torch.inference_mode(False),
+                torch.enable_grad(),
+                torch.autograd.graph.saved_tensors_hooks(lambda t: t, lambda t: t),
+            ):
+                warm_moe_routing_kernels(
+                    self.num_experts,
+                    top_k,
+                    device,
+                    use_softmax=self._ROUTING_SCORE_KIND == "softmax",
+                    has_bias=bias is not None,
+                    bias_dtype=bias.dtype if bias is not None else torch.float32,
+                    norm_topk_prob=bool(self.norm_topk_prob),
+                    norm_eps=self._TOPK_WEIGHT_NORM_EPS,
+                    routed_scaling_factor=self.routed_scaling_factor,
+                )
 
     def _group_limited_topk(
         self, scores_for_select: torch.Tensor, gate_scores: torch.Tensor

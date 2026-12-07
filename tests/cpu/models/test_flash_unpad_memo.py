@@ -1,15 +1,21 @@
 """``patch_transformers_flash_unpad_memo``: a padded batch on a flash backend derives its unpad set once per mask kind
 per forward and none on checkpoint recompute, with logits and gradients bitwise equal to transformers' derivation."""
 
+import functools
 import inspect
 from dataclasses import dataclass
 
 import pytest
 import torch
+from transformers import masking_utils
 from transformers import modeling_flash_attention_utils as flash_utils
 
 from halo.model_loading import model_preparation
-from halo.models.attention.backend_setup import patch_transformers_flash_unpad_memo
+from halo.models.attention.backend_setup import (
+    patch_transformers_flash_mask_memo,
+    patch_transformers_flash_unpad_memo,
+    patch_transformers_packed_sequence_probe,
+)
 from halo.models.gradient_checkpointing import enable_scoped_gradient_checkpointing
 from tests.common.packed_flash_varlen import AttentionHostReads, ReferenceFlash, hide_kernels
 from tests.common.tiny_models import TINY_DENSE_ATTENTION_FAMILIES, TINY_DENSE_FAMILY, tiny_family_model
@@ -47,6 +53,22 @@ def flash_path(monkeypatch) -> FlashPath:
     """Reference kernels bound into transformers' flash path, its unpad derivation counted beneath any later memo."""
     for name in _FLASH_STATE:
         monkeypatch.setattr(flash_utils, name, getattr(flash_utils, name))
+    monkeypatch.setattr(masking_utils, "flash_attention_mask", masking_utils.flash_attention_mask)
+    monkeypatch.setattr(masking_utils, "_preprocess_mask_arguments", masking_utils._preprocess_mask_arguments)
+    if getattr(masking_utils._preprocess_mask_arguments, "_halo_packed_probe_skip", False):
+        masking_utils._preprocess_mask_arguments = inspect.unwrap(masking_utils._preprocess_mask_arguments)
+    monkeypatch.setattr(
+        masking_utils.ALL_MASK_ATTENTION_FUNCTIONS,
+        "_global_mapping",
+        dict(masking_utils.ALL_MASK_ATTENTION_FUNCTIONS._global_mapping),
+    )
+    if getattr(masking_utils.flash_attention_mask, "_halo_flash_mask_memo", False):
+        orig_mask_fn = inspect.unwrap(masking_utils.flash_attention_mask)
+        masking_utils.flash_attention_mask = orig_mask_fn
+        mapping = masking_utils.ALL_MASK_ATTENTION_FUNCTIONS._global_mapping
+        for impl, registered in list(mapping.items()):
+            if getattr(registered, "_halo_flash_mask_memo", False):
+                mapping[impl] = orig_mask_fn
     path = FlashPath(ReferenceFlash())
     flash_utils._loaded_implementation = FA2
     flash_utils._flash_fn = path.kernels.dense
@@ -173,6 +195,69 @@ def test_every_flash_load_installs_the_memo(flash_path, monkeypatch, attn_implem
     monkeypatch.setattr(model_preparation, "patch_transformers_flash_varlen_int_seqlen", lambda: None)
     model_preparation.apply_family_patches(tiny_family_model(TINY_DENSE_FAMILY).config, attn_implementation)
     assert getattr(flash_utils._get_unpad_data, "_halo_unpad_memo", False) is installs
+    assert getattr(masking_utils.flash_attention_mask, "_halo_flash_mask_memo", False) is installs
+    if installs:
+        assert masking_utils.ALL_MASK_ATTENTION_FUNCTIONS[attn_implementation] is masking_utils.flash_attention_mask
+
+
+def test_flash_mask_memo_deduplicates_hybrid_mask_checks_and_invalidates_on_mutation(flash_path):
+    """``patch_transformers_flash_mask_memo`` caches by ``(_version, kv_length)`` and keeps the global mapping
+    identical to ``masking_utils.flash_attention_mask`` so ``patch_transformers_packed_sequence_probe`` still fires."""
+    orig = masking_utils.flash_attention_mask
+    calls = 0
+
+    @functools.wraps(orig)
+    def counted(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return orig(*args, **kwargs)
+
+    masking_utils.flash_attention_mask = counted
+    mapping = masking_utils.ALL_MASK_ATTENTION_FUNCTIONS._global_mapping
+    for impl in ("flash_attention_2", "flash_attention_3", "flash_attention_4"):
+        mapping[impl] = counted
+
+    patch_transformers_flash_mask_memo()
+    assert mapping["flash_attention_2"] is masking_utils.flash_attention_mask
+
+    mask_ones = torch.ones(2, 8, dtype=torch.bool)
+    assert masking_utils.flash_attention_mask(2, 8, 8, attention_mask=mask_ones) is None
+    assert masking_utils.flash_attention_mask(2, 8, 8, attention_mask=mask_ones) is None
+    assert calls == 1
+
+    # In-place mutation bumps _version and invalidates the cached None.
+    mask_ones[1, 6:] = False
+    first = masking_utils.flash_attention_mask(2, 8, 8, attention_mask=mask_ones)
+    second = masking_utils.flash_attention_mask(2, 8, 8, attention_mask=mask_ones)
+    assert first is second and first is not None and calls == 2
+
+    # Different kv_length caches independently.
+    sliced = masking_utils.flash_attention_mask(2, 4, 4, attention_mask=mask_ones)
+    assert sliced.shape == (2, 4) and calls == 3
+
+    # Inference tensors never cache.
+    with torch.inference_mode():
+        inf_mask = torch.ones(2, 8, dtype=torch.bool)
+        assert masking_utils.flash_attention_mask(2, 8, 8, attention_mask=inf_mask) is None
+        assert masking_utils.flash_attention_mask(2, 8, 8, attention_mask=inf_mask) is None
+    assert calls == 5
+
+
+@pytest.mark.parametrize("reentrant", [True, False], ids=["reentrant", "non_reentrant"])
+def test_hybrid_full_and_sliding_shares_one_flash_mask_and_unpad_derivation(flash_path, reentrant):
+    """With the flash-mask memo and bool-cast memo installed, Gemma 2's full and sliding layers share a single
+    all-ones check and a single unpad derivation (3 host reads instead of 6) with bitwise-equal logits and grads."""
+    tiny, _ = _FAMILIES["gemma2"]
+    base = _step(flash_path, tiny, layers=4, reentrant=reentrant)
+    patch_transformers_packed_sequence_probe()
+    patch_transformers_flash_mask_memo()
+    patch_transformers_flash_unpad_memo()
+    memo = _step(flash_path, tiny, layers=4, reentrant=reentrant)
+    assert (memo.forward_derivations, memo.recompute_derivations) == (1, 0), memo
+    assert len(memo.forward_reads) == _MASK_CHECK_READS + _DERIVATION_READS, memo.forward_reads
+    assert torch.equal(memo.logits, base.logits)
+    assert memo.grads.keys() == base.grads.keys()
+    assert all(torch.equal(memo.grads[name], grad) for name, grad in base.grads.items())
 
 
 if __name__ == "__main__":

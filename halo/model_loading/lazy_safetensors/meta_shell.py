@@ -12,8 +12,10 @@ from accelerate import init_empty_weights
 from transformers import PreTrainedModel
 from transformers.dynamic_module_utils import get_class_from_dynamic_module
 
+from halo.model_loading.buffer_repair import repair_meta_nonpersistent_buffers
 from halo.model_loading.dtype import resolve_load_dtype
 from halo.model_loading.model_preparation import find_generation_config
+from halo.models.attention.selection import resolve_build_attn_implementation
 from halo.models.introspection.param_roles import fp32_pin_matches
 
 logger = logging.getLogger(__name__)
@@ -69,7 +71,7 @@ def _instantiate_from_config_on_meta(model_class, config, dtype, trust_remote_co
     since ``from_config`` hands anything else to ``__init__``."""
     kwargs: dict = {"dtype": dtype}
     if "attn_implementation" in model_kwargs:
-        kwargs["attn_implementation"] = model_kwargs["attn_implementation"]
+        kwargs["attn_implementation"] = resolve_build_attn_implementation(config, model_kwargs["attn_implementation"])
     dropped = sorted(set(model_kwargs) - set(kwargs))
     if dropped:
         logger.info(f"Config-only meta shell for {model_class.__name__} ignores load-only kwargs: {dropped}")
@@ -130,8 +132,8 @@ def config_only_parameter_bytes(
 def _materialize_nonpersistent_buffers_from_config_twin(
     model: nn.Module, model_class, config, dtype, trust_remote_code: bool, **model_kwargs
 ) -> None:
-    """Graft the non-persistent buffers ``device_map="meta"`` strands from a config-only twin, whose buffers are real;
-    one the twin cannot supply is named by the trainer's meta-buffer gate."""
+    """Materialize non-persistent meta buffers locally first, building a config-only twin only if any remain stranded."""
+    repaired_locally = repair_meta_nonpersistent_buffers(model, device="cpu")
     stranded = [
         (module_name, attr)
         for module_name, module in model.named_modules()
@@ -139,6 +141,11 @@ def _materialize_nonpersistent_buffers_from_config_twin(
         if buf is not None and buf.is_meta and attr in module._non_persistent_buffers_set
     ]
     if not stranded:
+        if repaired_locally:
+            logger.info(
+                f"Materialized {repaired_locally} non-persistent buffer(s) locally on {type(model).__name__} "
+                f"(skipped full config twin)"
+            )
         return
     twin = _instantiate_from_config_on_meta(model_class, config, dtype, trust_remote_code, **model_kwargs)
     grafted = 0
@@ -169,6 +176,10 @@ def instantiate_on_meta(
     naming shards this filesystem lacks (a per-node pipeline save)."""
     model_class = _resolve_remote_code_class(model_class, config, trust_remote_code, model_kwargs.get("revision"))
     dtype = resolve_load_dtype(dtype, config)
+    if "attn_implementation" in model_kwargs:
+        model_kwargs["attn_implementation"] = resolve_build_attn_implementation(
+            config, model_kwargs["attn_implementation"]
+        )
     if not config_only:
         try:
             model = model_class.from_pretrained(

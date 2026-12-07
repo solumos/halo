@@ -1,6 +1,6 @@
-"""Toolkit patches for upstream Nemotron-H and its Radio vision tower: the Mamba scan rewritten per group and per
-document, and the two values no serving engine reads the way upstream's trainer does. Idempotent; a moved upstream
-signature fails loud. The composite's head accessors, which change no forward, are set at import."""
+"""Toolkit patches for upstream Nemotron-H and its Radio vision tower: the Mamba scan (Triton SSD on CUDA, per-group
+and per-document eager fallback), fused grouped gated RMSNorm and ``relu2``, and the two values no serving engine reads
+the way upstream's trainer does. Idempotent; a moved upstream signature fails loud."""
 
 import functools
 import logging
@@ -10,16 +10,60 @@ from typing import NamedTuple
 import peft.tuners.tuners_utils as peft_tuners_utils
 import torch
 import torch.nn.functional as F
+import torch.utils.checkpoint as torch_checkpoint
 import transformers.models.nemotron_h.modeling_nemotron_h as nemotron_modeling
 import transformers.models.nemotron_h_omni.modeling_nemotron_h_omni as omni_modeling
 import transformers.models.radio.modeling_radio as radio_modeling
 from torch import nn
+from torch.autograd.function import once_differentiable
+from transformers import modeling_flash_attention_utils as flash_utils
+from transformers.integrations.flash_attention import flash_attention_forward
 
+from halo.kernels.causal_conv1d import (
+    causal_conv1d,
+    causal_conv1d_bwd,
+    causal_conv1d_fwd,
+    is_causal_conv1d_supported,
+    uses_fused_causal_conv1d_kernel,
+    warm_causal_conv1d_kernels,
+)
+from halo.kernels.grouped_gated_rmsnorm import (
+    grouped_gated_rmsnorm,
+    grouped_gated_rmsnorm_bwd,
+    grouped_gated_rmsnorm_fwd,
+    is_grouped_gated_rmsnorm_supported,
+    uses_grouped_gated_rmsnorm_kernel,
+    warm_grouped_gated_rmsnorm_kernels,
+)
+from halo.kernels.mamba2_ssd import (
+    is_mamba2_ssd_packed_supported,
+    is_mamba2_ssd_supported,
+    mamba2_chunk_scan_ssd,
+    mamba2_chunk_scan_ssd_packed,
+    mamba2_ssd_backward,
+    mamba2_ssd_forward,
+    uses_mamba2_ssd_kernel,
+    warm_mamba2_ssd_kernels,
+)
+from halo.kernels.relu2 import fused_relu2, is_relu2_activation, uses_fused_relu2_kernel, warm_relu2_kernels
+from halo.kernels.rms_norm import (
+    fused_rms_norm,
+    residual_add_rms_norm,
+    supports_fused_rms_norm,
+    supports_residual_add_rms_norm,
+)
+from halo.models.attention.backend_setup import (
+    is_memoized_all_ones_mask,
+    mark_all_ones_mask,
+    mark_unpacked_position_ids,
+)
+from halo.models.attention.selection import flash_attention_deterministic
 from halo.models.attention.tensor_memo import TensorMemo
 from halo.models.gradient_checkpointing import patch_layer_forward
+from halo.models.kernel_warmups import register_kernel_warmup
 from halo.models.row_documents import row_documents
 from halo.models.upstream.conversion_overrides import NEMOTRON_H_COMPOSITE_CLASS
-from halo.models.upstream.upstream_guard import verify_upstream_parameters
+from halo.models.upstream.upstream_guard import takes_legacy_cache_names, verify_upstream_parameters
 from halo.runtime.ranks import is_global_main_process
 
 logger = logging.getLogger(__name__)
@@ -27,6 +71,55 @@ logger = logging.getLogger(__name__)
 # Documents share a scan while the padded batch they make costs at most this over their tokens. A short document's cost
 # is mostly the scan's own, so a row of them gains from sharing, and a skewed row pays the longest for every member.
 _MAX_PADDED_AREA = 1.25
+_FUSED_FORWARD_ATTR = "_halo_nemotron_h_fused"
+_NO_RNG_CKPT_ATTR = "_halo_nemotron_h_no_rng_ckpt"
+_IS_RELU2_ATTR = "_halo_nemotron_h_is_relu2"
+_INTER_LAYER_CHAIN_STEP1_MIN_FREE_BYTES = 24 * 1024**3
+_INTER_LAYER_CHAIN_MIN_FREE_BYTES = 16 * 1024**3
+_INTER_LAYER_CHAIN_STEP2_MARGIN_BYTES = 12 * 1024**3
+_WARM_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
+_DIRECT_FLASH_IMPLS = frozenset({"flash_attention_4", "flash_attention_3", "flash_attention_2"})
+_INERT_DIRECT_FLASH_KWARGS = frozenset(
+    {
+        "use_cache",
+        "cache_position",
+        "position_ids",
+        "seq_idx",
+        "output_attentions",
+        "output_hidden_states",
+        "output_router_logits",
+        "return_dict",
+        "shift_labels",
+        "num_items_in_batch",
+        "return_token_accuracy",
+        "return_predicted_tokens",
+        "use_token_scaling",
+        "ce_weight",
+        "lse_square_scale",
+        "label_smoothing",
+        "softcap",
+        "accum_dtype",
+        "chunk_mem_const",
+        "ignore_index",
+        "logits_to_keep",
+    }
+)
+_SINGLE_DOC_VARLEN_KWARGS = frozenset({"cu_seq_lens_q", "cu_seq_lens_k", "max_length_q", "max_length_k"})
+_ALLOWED_DIRECT_FLASH_KWARGS = _INERT_DIRECT_FLASH_KWARGS | _SINGLE_DOC_VARLEN_KWARGS
+# The upstream originals, read here before apply_nemotron_h_patches replaces them.
+UPSTREAM_MAMBA2_CHUNK_SCAN = nemotron_modeling.mamba2_chunk_scan
+UPSTREAM_MAMBA2_SPLIT_CONV1D_SCAN_COMBINED = nemotron_modeling.mamba2_split_conv1d_scan_combined
+UPSTREAM_CREATE_RECURRENT_ATTENTION_MASK = nemotron_modeling.create_recurrent_attention_mask
+UPSTREAM_MAMBA2_MIXER_INIT = nemotron_modeling.NemotronHMamba2Mixer.__init__
+UPSTREAM_MAMBA2_MIXER_FORWARD = nemotron_modeling.NemotronHMamba2Mixer.forward
+UPSTREAM_RMS_NORM_GATED_FORWARD = nemotron_modeling.NemotronHRMSNormGated.forward
+UPSTREAM_MLP_FORWARD = nemotron_modeling.NemotronHMLP.forward
+UPSTREAM_ATTENTION_FORWARD = nemotron_modeling.NemotronHAttention.forward
+UPSTREAM_BLOCK_FORWARD = nemotron_modeling.NemotronHBlock.forward
+UPSTREAM_MODEL_FORWARD = nemotron_modeling.NemotronHModel.forward
+UPSTREAM_RADIO_LAYER_SCALE_INIT = radio_modeling.RadioLayerScale.__init__
+# None on a PEFT release without it, which apply_nemotron_h_patches refuses.
+UPSTREAM_PEFT_MAMBA_TARGET_CHECK = getattr(peft_tuners_utils, "_check_lora_target_modules_mamba", None)
 
 
 class _RowLayout(NamedTuple):
@@ -182,6 +275,40 @@ def _document_chunk_scan(
         "dt_limit": dt_limit,
     }
     with torch.autocast(hidden_states.device.type, enabled=False):
+        if is_mamba2_ssd_supported(
+            hidden_states,
+            dt,
+            A,
+            B,
+            C,
+            chunk_size,
+            D=D,
+            dt_bias=dt_bias,
+            initial_states=initial_states,
+            seq_idx=seq_idx,
+        ):
+            if seq_idx is not None and (initial_states is not None or return_final_states):
+                layout = _row_layout(seq_idx)
+                if sum(map(len, layout.lengths_per_row)) > hidden_states.shape[0]:
+                    raise ValueError(
+                        "A row holding several documents has no one state to carry through a cache; seq_idx marks "
+                        "training rows, which take none."
+                    )
+            return mamba2_chunk_scan_ssd(
+                hidden_states,
+                dt,
+                A,
+                B,
+                C,
+                chunk_size=chunk_size,
+                D=D,
+                dt_bias=dt_bias,
+                initial_states=initial_states,
+                dt_softplus=dt_softplus,
+                dt_limit=dt_limit,
+                return_final_states=return_final_states,
+                seq_idx=seq_idx,
+            )
         layout = None if seq_idx is None else _row_layout(seq_idx)
         if layout is not None and sum(map(len, layout.lengths_per_row)) > hidden_states.shape[0]:
             if initial_states is not None or return_final_states:
@@ -202,6 +329,352 @@ def _no_fused_scan(*_args, **_kwargs) -> None:
     return None
 
 
+class _CausalConv1dMamba2Core(torch.autograd.Function):
+    """Fused autograd core over ``projected_states`` -> ``causal_conv1d + silu`` -> ``mamba2_ssd`` ->
+    ``grouped_gated_rmsnorm``. Keeps ``in_proj`` and ``out_proj`` outside for LoRA while writing ``dgate``, ``dxbc``
+    and ``ddt`` directly into one contiguous ``d_proj`` buffer without ``SplitWithSizesBackward0``."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        projected_states: torch.Tensor,
+        conv_weight: torch.Tensor,
+        conv_bias: torch.Tensor | None,
+        A_log: torch.Tensor,
+        D: torch.Tensor | None,
+        dt_bias: torch.Tensor | None,
+        norm_weight: torch.Tensor,
+        seq_idx: torch.Tensor | None,
+        gate_dim: int,
+        conv_dim: int,
+        nheads: int,
+        headdim: int,
+        ngroups: int,
+        dstate: int,
+        chunk_size: int,
+        dt_limit: tuple[float, float],
+        group_size: int,
+        norm_eps: float,
+        activation: str | None,
+    ) -> torch.Tensor:
+        if projected_states.stride(-1) != 1:
+            projected_states = projected_states.contiguous()
+        batch, seqlen, proj_dim = projected_states.shape
+        gate = projected_states[:, :, :gate_dim]
+        xbc_in = projected_states[:, :, gate_dim : gate_dim + conv_dim]
+        dt_in = projected_states[:, :, gate_dim + conv_dim :]
+
+        xbc_post = causal_conv1d_fwd(xbc_in, conv_weight.squeeze(1), conv_bias, seq_idx, activation=activation)
+        hp = nheads * headdim
+        gn = ngroups * dstate
+        x = xbc_post[:, :, :hp].view(batch, seqlen, nheads, headdim)
+        B = xbc_post[:, :, hp : hp + gn].view(batch, seqlen, ngroups, dstate)
+        C = xbc_post[:, :, hp + gn :].view(batch, seqlen, ngroups, dstate)
+        scan_out, _, ssd_saved = mamba2_ssd_forward(
+            x, dt_in, A_log, B, C, chunk_size, D, dt_bias, None, True, dt_limit, seq_idx, False, a_is_log=True
+        )
+        scan_out_flat = scan_out.view(batch, seqlen, gate_dim)
+        norm_out, scan_out_2d, gate_s, norm_w_c, rstd = grouped_gated_rmsnorm_fwd(
+            scan_out_flat, gate, norm_weight, group_size, norm_eps, save_rstd=True
+        )
+        ctx.save_for_backward(gate_s, xbc_in, scan_out_2d, rstd, conv_weight, conv_bias, norm_w_c, *ssd_saved)
+        ctx.gate_dim = gate_dim
+        ctx.conv_dim = conv_dim
+        ctx.proj_dim = proj_dim
+        ctx.proj_dtype = projected_states.dtype
+        ctx.chunk_size = chunk_size
+        ctx.dt_limit = dt_limit
+        ctx.group_size = group_size
+        ctx.activation = activation
+        ctx.nheads = nheads
+        ctx.headdim = headdim
+        ctx.A_log_dtype = A_log.dtype
+        ctx.D_dtype = D.dtype if D is not None else None
+        ctx.dt_bias_dtype = dt_bias.dtype if dt_bias is not None else None
+        return norm_out
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_output: torch.Tensor):
+        saved = ctx.saved_tensors
+        gate_s, xbc_in, scan_out_2d, rstd, conv_weight, conv_bias, norm_w_c = saved[:7]
+        ssd_saved = saved[7:]
+        batch, seqlen = grad_output.shape[0], grad_output.shape[1]
+        gate_dim, conv_dim, proj_dim = ctx.gate_dim, ctx.conv_dim, ctx.proj_dim
+
+        d_proj = torch.empty((batch, seqlen, proj_dim), device=scan_out_2d.device, dtype=ctx.proj_dtype)
+        dgate_view = d_proj[:, :, :gate_dim]
+        dxbc_in_view = d_proj[:, :, gate_dim : gate_dim + conv_dim]
+        ddt_view = d_proj[:, :, gate_dim + conv_dim :]
+
+        dscan_flat, _, dnorm_w = grouped_gated_rmsnorm_bwd(
+            grad_output,
+            scan_out_2d,
+            gate_s,
+            norm_w_c,
+            rstd,
+            ctx.group_size,
+            needs_dw=ctx.needs_input_grad[6],
+            dgate_out=dgate_view,
+        )
+        dxbc_post, _, dA_log, dD, ddt_bias, _ = mamba2_ssd_backward(
+            dscan_flat.view(batch, seqlen, ctx.nheads, ctx.headdim),
+            None,
+            ssd_saved,
+            ctx.chunk_size,
+            True,
+            ctx.dt_limit,
+            False,
+            None,
+            ctx.A_log_dtype,
+            ctx.D_dtype,
+            ctx.dt_bias_dtype,
+            packed_dxbc=True,
+            ddt_out=ddt_view,
+            a_is_log=True,
+        )
+        del dscan_flat
+        seq_c = ssd_saved[7]
+        _, dconv_w2d, dconv_b = causal_conv1d_bwd(
+            dxbc_post,
+            xbc_in,
+            conv_weight.squeeze(1),
+            conv_bias,
+            seq_c,
+            activation=ctx.activation,
+            needs_dw=ctx.needs_input_grad[1],
+            needs_db=conv_bias is not None and ctx.needs_input_grad[2],
+            dx_out=dxbc_in_view,
+        )
+        dconv_w = dconv_w2d.unsqueeze(1) if dconv_w2d is not None else None
+        return (
+            d_proj if ctx.needs_input_grad[0] else None,
+            dconv_w,
+            dconv_b,
+            dA_log if ctx.needs_input_grad[3] else None,
+            dD if ctx.needs_input_grad[4] else None,
+            ddt_bias if ctx.needs_input_grad[5] else None,
+            dnorm_w,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+
+
+def _has_module_hooks(module: nn.Module) -> bool:
+    return bool(
+        getattr(module, "_hf_hook", None) is not None
+        or module._forward_pre_hooks
+        or module._forward_hooks
+        or module._backward_pre_hooks
+        or module._backward_hooks
+        or nn.modules.module._global_forward_pre_hooks
+        or nn.modules.module._global_forward_hooks
+        or nn.modules.module._global_backward_hooks
+        or nn.modules.module._global_backward_pre_hooks
+    )
+
+
+def _can_use_fused_mamba_core(
+    mixer,
+    projected_states: torch.Tensor,
+    attention_mask: torch.Tensor | None,
+    seq_idx: torch.Tensor | None,
+) -> bool:
+    if attention_mask is not None or projected_states.ndim != 3 or projected_states.shape[1] == 0:
+        return False
+    gate_dim = mixer.intermediate_size
+    conv_dim = mixer.conv_dim
+    nheads = mixer.num_heads
+    if (
+        projected_states.shape[-1] != gate_dim + conv_dim + nheads
+        or gate_dim != nheads * mixer.head_dim
+        or conv_dim != gate_dim + 2 * mixer.n_groups * mixer.ssm_state_size
+    ):
+        return False
+    if mixer.conv1d.groups != conv_dim or mixer.conv1d.padding != (mixer.conv1d.kernel_size[0] - 1,):
+        return False
+    if not isinstance(mixer.norm, nemotron_modeling.NemotronHRMSNormGated) or _has_module_hooks(mixer.norm):
+        return False
+    gate = projected_states[:, :, :gate_dim]
+    xbc_in = projected_states[:, :, gate_dim : gate_dim + conv_dim]
+    dt_in = projected_states[:, :, gate_dim + conv_dim :]
+    conv_w = mixer.conv1d.weight.squeeze(1)
+    return (
+        is_causal_conv1d_supported(xbc_in, conv_w, mixer.conv1d.bias, seq_idx, activation=mixer.activation)
+        and is_mamba2_ssd_packed_supported(
+            xbc_in,
+            dt_in,
+            mixer.A_log,
+            nheads,
+            mixer.head_dim,
+            mixer.n_groups,
+            mixer.ssm_state_size,
+            mixer.chunk_size,
+            D=mixer.D,
+            dt_bias=mixer.dt_bias,
+            seq_idx=seq_idx,
+        )
+        and is_grouped_gated_rmsnorm_supported(gate, gate, mixer.norm.weight, mixer.norm.group_size)
+    )
+
+
+def _packed_mamba_mixer_forward(self, hidden_states, attention_mask, kwargs):
+    """Training fast path for ``NemotronHMamba2Mixer`` on CUDA: keeps ``in_proj`` and ``out_proj`` intact for LoRA
+    while running either the fused conv1d+SSD+gated-RMSNorm autograd core (unpadded rows) or packed Triton SSD."""
+    batch_size, seq_len, _ = hidden_states.shape
+    dtype = hidden_states.dtype
+    if attention_mask is not None:
+        hidden_states = nemotron_modeling.apply_mask_to_padding_states(hidden_states, attention_mask)
+    projected_states = self.in_proj(hidden_states)
+    seq_idx = kwargs.get("seq_idx")
+
+    if _can_use_fused_mamba_core(self, projected_states, attention_mask, seq_idx):
+        gate_dim = self.intermediate_size
+        conv_dim = self.conv_dim
+        with torch.autocast(projected_states.device.type, enabled=False):
+            if not torch.is_grad_enabled():
+                if projected_states.stride(-1) != 1:
+                    projected_states = projected_states.contiguous()
+                gate = projected_states[:, :, :gate_dim]
+                xbc_in = projected_states[:, :, gate_dim : gate_dim + conv_dim]
+                dt_in = projected_states[:, :, gate_dim + conv_dim :]
+                xbc_post = causal_conv1d_fwd(
+                    xbc_in, self.conv1d.weight.squeeze(1), self.conv1d.bias, seq_idx, activation=self.activation
+                )
+                hp = self.num_heads * self.head_dim
+                gn = self.n_groups * self.ssm_state_size
+                x = xbc_post[:, :, :hp].view(batch_size, seq_len, self.num_heads, self.head_dim)
+                B = xbc_post[:, :, hp : hp + gn].view(batch_size, seq_len, self.n_groups, self.ssm_state_size)
+                C = xbc_post[:, :, hp + gn :].view(batch_size, seq_len, self.n_groups, self.ssm_state_size)
+                scan_out, _, _ = mamba2_ssd_forward(
+                    x,
+                    dt_in,
+                    self.A_log,
+                    B,
+                    C,
+                    self.chunk_size,
+                    self.D,
+                    self.dt_bias,
+                    None,
+                    True,
+                    self.time_step_limit,
+                    seq_idx,
+                    False,
+                    a_is_log=True,
+                )
+                norm_out, _, _, _, _ = grouped_gated_rmsnorm_fwd(
+                    scan_out.view(batch_size, seq_len, gate_dim),
+                    gate,
+                    self.norm.weight,
+                    self.norm.group_size,
+                    self.norm.variance_epsilon,
+                    save_rstd=False,
+                )
+            else:
+                norm_out = _CausalConv1dMamba2Core.apply(
+                    projected_states,
+                    self.conv1d.weight,
+                    self.conv1d.bias,
+                    self.A_log,
+                    self.D,
+                    self.dt_bias,
+                    self.norm.weight,
+                    seq_idx,
+                    gate_dim,
+                    conv_dim,
+                    self.num_heads,
+                    self.head_dim,
+                    self.n_groups,
+                    self.ssm_state_size,
+                    self.chunk_size,
+                    self.time_step_limit,
+                    self.norm.group_size,
+                    self.norm.variance_epsilon,
+                    self.activation,
+                )
+        return self.out_proj(norm_out.to(dtype))
+
+    A = -torch.exp(self.A_log.float())
+    gate, hidden_states_B_C, dt = projected_states.split(
+        [self.intermediate_size, self.conv_dim, self.num_heads], dim=-1
+    )
+    conv_w = self.conv1d.weight.squeeze(1)
+    if is_causal_conv1d_supported(hidden_states_B_C, conv_w, self.conv1d.bias, seq_idx, activation=self.activation):
+        with torch.autocast(hidden_states_B_C.device.type, enabled=False):
+            hidden_states_B_C = causal_conv1d(
+                hidden_states_B_C, conv_w, self.conv1d.bias, seq_idx, activation=self.activation
+            )
+    else:
+        hidden_states_B_C = nemotron_modeling.causal_conv1d_fn(
+            hidden_states_B_C.transpose(1, 2),
+            conv_w,
+            self.conv1d.bias,
+            activation=self.activation,
+            **kwargs,
+        ).transpose(1, 2)
+    hidden_states_B_C = nemotron_modeling.apply_mask_to_padding_states(hidden_states_B_C, attention_mask)
+    if is_mamba2_ssd_packed_supported(
+        hidden_states_B_C,
+        dt,
+        A,
+        self.num_heads,
+        self.head_dim,
+        self.n_groups,
+        self.ssm_state_size,
+        self.chunk_size,
+        D=self.D,
+        dt_bias=self.dt_bias,
+        seq_idx=seq_idx,
+    ):
+        with torch.autocast(hidden_states_B_C.device.type, enabled=False):
+            scan_output = mamba2_chunk_scan_ssd_packed(
+                hidden_states_B_C,
+                dt,
+                A,
+                nheads=self.num_heads,
+                headdim=self.head_dim,
+                ngroups=self.n_groups,
+                dstate=self.ssm_state_size,
+                chunk_size=self.chunk_size,
+                D=self.D,
+                dt_bias=self.dt_bias,
+                dt_softplus=True,
+                dt_limit=self.time_step_limit,
+                return_final_states=False,
+                seq_idx=seq_idx,
+            )
+    else:
+        gn = self.n_groups * self.ssm_state_size
+        x_part, b_part, c_part = torch.split(hidden_states_B_C, [self.intermediate_size, gn, gn], dim=-1)
+        scan_output = _document_chunk_scan(
+            x_part.view(batch_size, seq_len, self.num_heads, self.head_dim),
+            dt,
+            A,
+            b_part.view(batch_size, seq_len, self.n_groups, self.ssm_state_size),
+            c_part.view(batch_size, seq_len, self.n_groups, self.ssm_state_size),
+            chunk_size=self.chunk_size,
+            D=self.D,
+            dt_bias=self.dt_bias,
+            initial_states=None,
+            dt_softplus=True,
+            dt_limit=self.time_step_limit,
+            return_final_states=False,
+            **kwargs,
+        )
+    scan_output = self.norm(scan_output.reshape(batch_size, seq_len, -1), gate)
+    return self.out_proj(scan_output.to(dtype))
+
+
 def _patch_mamba_mixer() -> None:
     mixer_cls = nemotron_modeling.NemotronHMamba2Mixer
     original_init, original_forward = mixer_cls.__init__, mixer_cls.forward
@@ -213,13 +686,26 @@ def _patch_mamba_mixer() -> None:
         self.time_step_limit = tuple(config.time_step_limit)
 
     @functools.wraps(original_forward)
-    def forward(self, *args, **kwargs):
+    def forward(self, hidden_states, cache=None, attention_mask=None, **kwargs):
         if not isinstance(self.conv1d, nn.Conv1d):
             raise TypeError(
                 f"Nemotron-H's Mamba mixer reads conv1d.weight directly, so the {type(self.conv1d).__name__} on it "
                 f"would be bypassed. Leave conv1d out of lora_target_modules; in_proj and out_proj take adapters."
             )
-        return original_forward(self, *args, **kwargs)
+        if (
+            cache is None
+            and "cache_params" not in kwargs
+            and not hasattr(self.conv1d, "_hf_hook")
+            and nemotron_modeling.mamba2_chunk_scan is _document_chunk_scan
+            and nemotron_modeling.mamba2_split_conv1d_scan_combined is _no_fused_scan
+            and uses_mamba2_ssd_kernel()
+            and hidden_states.is_cuda
+            and hidden_states.dtype in _WARM_DTYPES
+        ):
+            return _packed_mamba_mixer_forward(self, hidden_states, attention_mask, kwargs)
+        if cache is None and "cache_params" in kwargs:
+            return original_forward(self, hidden_states, attention_mask=attention_mask, **kwargs)
+        return original_forward(self, hidden_states, cache=cache, attention_mask=attention_mask, **kwargs)
 
     mixer_cls.__init__ = __init__
     patch_layer_forward(mixer_cls, forward)
@@ -261,6 +747,830 @@ def _patch_radio_layer_scale() -> None:
         self.register_buffer("lambda1", self._parameters.pop("lambda1").data)
 
     scale_cls.__init__ = __init__
+
+
+def _patch_gated_rms_norm() -> None:
+    """Fused per-group gated RMSNorm for ``NemotronHRMSNormGated`` on CUDA; falls back to upstream off CUDA, on
+    DTensor weights, or when ``HALO_GROUPED_GATED_RMSNORM=0``."""
+    norm_cls = nemotron_modeling.NemotronHRMSNormGated
+    if getattr(norm_cls.forward, _FUSED_FORWARD_ATTR, False):
+        return
+    original_forward = norm_cls.forward
+
+    @functools.wraps(original_forward)
+    def forward(self, hidden_states, gate=None):
+        if is_grouped_gated_rmsnorm_supported(hidden_states, gate, self.weight, self.group_size):
+            return grouped_gated_rmsnorm(hidden_states, gate, self.weight, self.group_size, self.variance_epsilon)
+        return original_forward(self, hidden_states, gate)
+
+    setattr(forward, _FUSED_FORWARD_ATTR, True)
+    patch_layer_forward(norm_cls, forward)
+
+
+def _patch_mlp_relu2() -> None:
+    """Fused ``relu2`` for ``NemotronHMLP`` (shared expert and dense MLP blocks) on CUDA."""
+    mlp_cls = nemotron_modeling.NemotronHMLP
+    if getattr(mlp_cls.forward, _FUSED_FORWARD_ATTR, False):
+        return
+    original_forward = mlp_cls.forward
+
+    @functools.wraps(original_forward)
+    def forward(self, x):
+        use_relu2 = getattr(self, _IS_RELU2_ATTR, None)
+        if use_relu2 is None:
+            use_relu2 = is_relu2_activation(getattr(self, "act_fn", None))
+            setattr(self, _IS_RELU2_ATTR, use_relu2)
+        if use_relu2 and x.is_cuda:
+            return self.down_proj(fused_relu2(self.up_proj(x)))
+        return original_forward(self, x)
+
+    setattr(forward, _FUSED_FORWARD_ATTR, True)
+    patch_layer_forward(mlp_cls, forward)
+
+
+@functools.cache
+def _direct_flash_backend(impl: str):
+    """Cache the resolved dense and varlen FlashAttention callables and supported flags per implementation name."""
+    (flash_fn, varlen_fn, *_), (process_fn, _) = flash_utils.lazy_import_flash_attention(impl)
+    supports = getattr(process_fn, "keywords", None)
+    supports = supports.get("supports_mapping") if isinstance(supports, dict) else None
+    if not isinstance(supports, dict):
+        return None
+    return (
+        flash_fn,
+        varlen_fn,
+        bool(supports.get("dropout_p")),
+        bool(supports.get("deterministic")),
+        bool(supports.get("max_seqlen_q")),
+    )
+
+
+def _is_single_dense_varlen(kwargs: dict, batch_size: int, seq_length: int) -> bool:
+    """True when ``kwargs`` carries Halo's single-row ``[0, seq_length]`` varlen markers for an unpacked B=1 batch."""
+    cu_q = kwargs.get("cu_seq_lens_q")
+    cu_k = kwargs.get("cu_seq_lens_k")
+    max_q = kwargs.get("max_length_q")
+    max_k = kwargs.get("max_length_k")
+    return (
+        batch_size == 1
+        and isinstance(cu_q, torch.Tensor)
+        and isinstance(cu_k, torch.Tensor)
+        and cu_q.ndim == 1
+        and cu_q.numel() == 2
+        and cu_k.ndim == 1
+        and cu_k.numel() == 2
+        and isinstance(max_q, int)
+        and isinstance(max_k, int)
+        and max_q == seq_length
+        and max_k == seq_length
+    )
+
+
+def _extract_varlen_bounds(kwargs: dict):
+    """Return ``(cu_q, cu_k, max_q, max_k)`` when ``kwargs`` holds valid int32 CUDA varlen markers, else ``None``."""
+    cu_q = kwargs.get("cu_seq_lens_q")
+    cu_k = kwargs.get("cu_seq_lens_k")
+    max_q = kwargs.get("max_length_q")
+    max_k = kwargs.get("max_length_k")
+    if (
+        isinstance(cu_q, torch.Tensor)
+        and isinstance(cu_k, torch.Tensor)
+        and cu_q.ndim == 1
+        and cu_k.ndim == 1
+        and cu_q.numel() >= 2
+        and cu_k.numel() >= 2
+        and cu_q.dtype == torch.int32
+        and cu_k.dtype == torch.int32
+        and cu_q.is_cuda
+        and cu_k.is_cuda
+        and isinstance(max_q, int)
+        and isinstance(max_k, int)
+    ):
+        return cu_q, cu_k, max_q, max_k
+    return None
+
+
+def _resolve_direct_flash(
+    module,
+    attn_impl: str,
+    attention_mask: torch.Tensor | None,
+    batch_size: int,
+    seq_length: int,
+    hidden_states: torch.Tensor,
+    kwargs: dict,
+):
+    """Return ``(flash_fn, call_kwargs, is_varlen)`` to call dense or varlen BSHD FlashAttention directly on unmasked
+    rows, skipping transformers' per-layer wrapper chain and six BSHD<->BHSD transposes per NoPE attention layer."""
+    if (
+        attention_mask is not None
+        or not hidden_states.is_cuda
+        or hidden_states.dtype not in (torch.bfloat16, torch.float16)
+        or (module.training and module.attention_dropout != 0.0)
+        or attn_impl not in _DIRECT_FLASH_IMPLS
+    ):
+        return None
+    has_varlen_keys = False
+    if kwargs:
+        if kwargs.get("output_attentions"):
+            return None
+        for key in kwargs:
+            if key not in _ALLOWED_DIRECT_FLASH_KWARGS:
+                return None
+            if key in _SINGLE_DOC_VARLEN_KWARGS:
+                has_varlen_keys = True
+    if nemotron_modeling.ALL_ATTENTION_FUNCTIONS.get_interface(attn_impl, None) is not flash_attention_forward:
+        return None
+    backend = _direct_flash_backend(attn_impl)
+    if backend is None:
+        return None
+    flash_fn, varlen_fn, supports_dropout, supports_deterministic, supports_max_seqlen = backend
+    call_kwargs = {"causal": module.is_causal, "softmax_scale": module.scaling}
+    if supports_dropout:
+        call_kwargs["dropout_p"] = 0.0
+    if supports_deterministic:
+        call_kwargs["deterministic"] = flash_attention_deterministic()
+
+    if has_varlen_keys:
+        if _is_single_dense_varlen(kwargs, batch_size, seq_length):
+            return flash_fn, call_kwargs, False
+        bounds = _extract_varlen_bounds(kwargs)
+        if varlen_fn is None or bounds is None:
+            return None
+        cu_q, cu_k, max_q, max_k = bounds
+        call_kwargs["cu_seqlens_q"] = cu_q
+        call_kwargs["cu_seqlens_k"] = cu_k
+        if supports_max_seqlen:
+            call_kwargs["max_seqlen_q"] = max_q
+            call_kwargs["max_seqlen_k"] = max_k
+        return varlen_fn, call_kwargs, True
+
+    position_ids = kwargs.get("position_ids")
+    if position_ids is not None and flash_utils._is_packed_sequence(position_ids, batch_size):
+        if varlen_fn is None:
+            return None
+        (cu_q, cu_k), (max_q, max_k) = flash_utils.prepare_fa_kwargs_from_position_ids(position_ids)
+        call_kwargs["cu_seqlens_q"] = cu_q
+        call_kwargs["cu_seqlens_k"] = cu_k
+        if supports_max_seqlen:
+            call_kwargs["max_seqlen_q"] = max_q
+            call_kwargs["max_seqlen_k"] = max_k
+        return varlen_fn, call_kwargs, True
+
+    if kwargs.get("seq_idx") is not None:
+        return None
+    return flash_fn, call_kwargs, False
+
+
+def _try_alias_cat3_dim0_no_grad(w1: torch.Tensor, w2: torch.Tensor, w3: torch.Tensor) -> torch.Tensor | None:
+    """Zero-copy dim-0 concatenation view under ``no_grad`` when three 2-D weights sit back-to-back in FSDP2's buffer."""
+    if (
+        torch.is_grad_enabled()
+        or not (w1.is_contiguous() and w2.is_contiguous() and w3.is_contiguous())
+        or w1.ndim != 2
+        or w2.ndim != 2
+        or w3.ndim != 2
+        or w1.shape[1] != w2.shape[1]
+        or w1.shape[1] != w3.shape[1]
+        or w1.dtype != w2.dtype
+        or w1.dtype != w3.dtype
+        or w1.device != w2.device
+        or w1.device != w3.device
+    ):
+        return None
+    storage = w1.untyped_storage()
+    s_ptr = storage.data_ptr()
+    if (
+        s_ptr != w2.untyped_storage().data_ptr()
+        or s_ptr != w3.untyped_storage().data_ptr()
+        or w1.data_ptr() + w1.nbytes != w2.data_ptr()
+        or w2.data_ptr() + w2.nbytes != w3.data_ptr()
+    ):
+        return None
+    out = torch.empty((0,), dtype=w1.dtype, device=w1.device)
+    out.set_(
+        storage,
+        w1.storage_offset(),
+        (w1.shape[0] + w2.shape[0] + w3.shape[0], w1.shape[1]),
+        (w1.shape[1], 1),
+    )
+    return out
+
+
+class _FusedNoPEQKVLinear(torch.autograd.Function):
+    """Plain bias-free QKV projections whose backward folds ``d_h_q + d_h_k + d_h_v`` into two cuBLAS ``beta=1``
+    ``addmm`` epilogues, saving both ``aten::add`` kernels and two full hidden-state HBM passes per attention layer."""
+
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, w_q: torch.Tensor, w_k: torch.Tensor, w_v: torch.Tensor):
+        q = F.linear(x, w_q)
+        k = F.linear(x, w_k)
+        v = F.linear(x, w_v)
+        ctx.save_for_backward(x, w_q, w_k, w_v)
+        return q, k, v
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, dq: torch.Tensor, dk: torch.Tensor, dv: torch.Tensor):
+        x, w_q, w_k, w_v = ctx.saved_tensors
+        hidden = x.shape[-1]
+        x2d = x.reshape(-1, hidden)
+        dq2d = dq.reshape(-1, w_q.shape[0])
+        dk2d = dk.reshape(-1, w_k.shape[0])
+        dv2d = dv.reshape(-1, w_v.shape[0])
+        dx: torch.Tensor | None = None
+        if ctx.needs_input_grad[0]:
+            dx = torch.mm(dq2d, w_q)
+            torch.addmm(dx, dk2d, w_k, out=dx)
+            torch.addmm(dx, dv2d, w_v, out=dx)
+            dx = dx.view_as(x)
+        dw_q = torch.mm(dq2d.t(), x2d) if ctx.needs_input_grad[1] else None
+        dw_k = torch.mm(dk2d.t(), x2d) if ctx.needs_input_grad[2] else None
+        dw_v = torch.mm(dv2d.t(), x2d) if ctx.needs_input_grad[3] else None
+        return dx, dw_q, dw_k, dw_v
+
+
+def _can_use_fused_qkv_linear(module, hidden_states: torch.Tensor) -> bool:
+    q_proj, k_proj, v_proj = module.q_proj, module.k_proj, module.v_proj
+    return (
+        type(q_proj) is nn.Linear
+        and type(k_proj) is nn.Linear
+        and type(v_proj) is nn.Linear
+        and q_proj.bias is None
+        and k_proj.bias is None
+        and v_proj.bias is None
+        and not (_has_module_hooks(q_proj) or _has_module_hooks(k_proj) or _has_module_hooks(v_proj))
+        and q_proj.weight.dtype == hidden_states.dtype
+        and k_proj.weight.dtype == hidden_states.dtype
+        and v_proj.weight.dtype == hidden_states.dtype
+        and not (torch.is_autocast_enabled() and hidden_states.dtype != torch.get_autocast_dtype("cuda"))
+        and type(q_proj.weight.data) is torch.Tensor
+        and type(k_proj.weight.data) is torch.Tensor
+        and type(v_proj.weight.data) is torch.Tensor
+    )
+
+
+def _patch_attention_direct_flash() -> None:
+    """Direct BSHD FlashAttention (dense and packed varlen) for ``NemotronHAttention`` (NoPE) on unmasked CUDA rows."""
+    attn_cls = nemotron_modeling.NemotronHAttention
+    if getattr(attn_cls.forward, _FUSED_FORWARD_ATTR, False):
+        return
+    original_forward = attn_cls.forward
+
+    @functools.wraps(original_forward)
+    def forward(self, hidden_states, attention_mask=None, cache=None, **kwargs):
+        if cache is None and "past_key_values" not in kwargs:
+            batch_size, seq_len = hidden_states.shape[:2]
+            direct = _resolve_direct_flash(
+                self,
+                self.config._attn_implementation,
+                attention_mask,
+                batch_size,
+                seq_len,
+                hidden_states,
+                kwargs,
+            )
+            if direct is not None:
+                input_shape = hidden_states.shape[:-1]
+                if _can_use_fused_qkv_linear(self, hidden_states):
+                    w_q, w_k, w_v = self.q_proj.weight, self.k_proj.weight, self.v_proj.weight
+                    if not torch.is_grad_enabled():
+                        w_qkv = _try_alias_cat3_dim0_no_grad(w_q, w_k, w_v)
+                        if w_qkv is not None:
+                            qkv = F.linear(hidden_states, w_qkv)
+                            dq_d, dk_d = w_q.shape[0], w_k.shape[0]
+                            q_raw = qkv[..., :dq_d]
+                            k_raw = qkv[..., dq_d : dq_d + dk_d]
+                            v_raw = qkv[..., dq_d + dk_d :]
+                        else:
+                            q_raw, k_raw, v_raw = (
+                                F.linear(hidden_states, w_q),
+                                F.linear(hidden_states, w_k),
+                                F.linear(hidden_states, w_v),
+                            )
+                    else:
+                        q_raw, k_raw, v_raw = _FusedNoPEQKVLinear.apply(hidden_states, w_q, w_k, w_v)
+                else:
+                    q_raw, k_raw, v_raw = (
+                        self.q_proj(hidden_states),
+                        self.k_proj(hidden_states),
+                        self.v_proj(hidden_states),
+                    )
+                flash_fn, call_kwargs, is_varlen = direct
+                if is_varlen:
+                    total_tokens = batch_size * seq_len
+                    query_states = q_raw.reshape(total_tokens, -1, self.head_dim)
+                    key_states = k_raw.reshape(total_tokens, -1, self.head_dim)
+                    value_states = v_raw.reshape(total_tokens, -1, self.head_dim)
+                else:
+                    hidden_shape = (*input_shape, -1, self.head_dim)
+                    query_states = q_raw.reshape(hidden_shape)
+                    key_states = k_raw.reshape(hidden_shape)
+                    value_states = v_raw.reshape(hidden_shape)
+                attn_output = flash_fn(query_states, key_states, value_states, **call_kwargs)
+                if isinstance(attn_output, tuple):
+                    attn_output = attn_output[0]
+                attn_output = attn_output.reshape(*input_shape, -1)
+                if not attn_output.is_contiguous():
+                    attn_output = attn_output.contiguous()
+                return self.o_proj(attn_output), None
+        return original_forward(self, hidden_states, attention_mask=attention_mask, cache=cache, **kwargs)
+
+    setattr(forward, _FUSED_FORWARD_ATTR, True)
+    patch_layer_forward(attn_cls, forward)
+
+
+def _patch_recurrent_attention_mask() -> None:
+    """Memoize ``create_recurrent_attention_mask`` on all-ones 2-D masks so ``NemotronHModel.forward`` does not run an
+    unmemoized ``torch.all(attention_mask == 1)`` sync behind the ``embeddings`` FSDP2 all-gather."""
+    original = nemotron_modeling.create_recurrent_attention_mask
+    if getattr(original, _FUSED_FORWARD_ATTR, False):
+        return
+
+    @torch.compiler.disable
+    @functools.wraps(original)
+    def memoized(config, inputs_embeds, attention_mask, cache=None, **kwargs):
+        past_key_values = kwargs.get("past_key_values")
+        if (
+            cache is None
+            and past_key_values is None
+            and attention_mask is not None
+            and torch.is_tensor(attention_mask)
+            and attention_mask.ndim == 2
+            and attention_mask.shape[1] == inputs_embeds.shape[1]
+            and is_memoized_all_ones_mask(attention_mask)
+        ):
+            return None
+        if cache is None and "past_key_values" in kwargs:
+            result = original(config, inputs_embeds, attention_mask, **kwargs)
+        else:
+            result = original(config, inputs_embeds, attention_mask, cache=cache, **kwargs)
+        if (
+            result is None
+            and cache is None
+            and past_key_values is None
+            and attention_mask is not None
+            and torch.is_tensor(attention_mask)
+            and attention_mask.ndim == 2
+            and attention_mask.shape[1] == inputs_embeds.shape[1]
+        ):
+            mark_all_ones_mask(attention_mask)
+        return result
+
+    setattr(memoized, _FUSED_FORWARD_ATTR, True)
+    nemotron_modeling.create_recurrent_attention_mask = memoized
+
+
+@functools.cache
+def _device_total_memory(device_index: int) -> int:
+    return torch.cuda.get_device_properties(device_index).total_memory
+
+
+def _is_non_chaining_hook(hook) -> bool:
+    owner = getattr(hook, "__self__", None)
+    mod = getattr(owner, "__module__", None) or getattr(hook, "__module__", "")
+    # FSDP2 hooks use tree_map_only (tuple-safe), and transformers' output_capturing hook is a no-op when
+    # output_hidden_states / output_attentions / output_router_logits are False (verified before chaining).
+    return not (mod.startswith("torch.distributed.") or mod == "transformers.utils.output_capturing")
+
+
+def _has_only_chaining_safe_hooks(module: nn.Module) -> bool:
+    if nn.modules.module._global_forward_pre_hooks or nn.modules.module._global_forward_hooks:
+        return False
+    for hook_map in (
+        module._forward_hooks,
+        module._forward_pre_hooks,
+        module._backward_hooks,
+        module._backward_pre_hooks,
+    ):
+        for hook in hook_map.values():
+            if _is_non_chaining_hook(hook):
+                return False
+    return True
+
+
+def _is_rng_free_block(block: nn.Module) -> bool:
+    if torch.nn.modules.module._global_forward_hooks or torch.nn.modules.module._global_forward_pre_hooks:
+        return False
+    mixer = getattr(block, "mixer", None)
+    if getattr(mixer, "attention_dropout", 0.0) != 0 or getattr(mixer, "router_jitter_noise", 0.0) != 0:
+        return False
+    for mod in block.modules():
+        if isinstance(mod, nn.modules.dropout._DropoutNd) and mod.p > 0:
+            return False
+        if getattr(mod, "stochastic_rounding", False):
+            return False
+        for hook_map in (mod._forward_hooks, mod._forward_pre_hooks):
+            for hook in hook_map.values():
+                if _is_non_chaining_hook(hook):
+                    return False
+    return True
+
+
+def _install_rng_free_ckpt(block: nn.Module) -> None:
+    """Wrap an RNG-free ``NemotronHBlock``'s default checkpoint callable with ``preserve_rng_state=False`` so
+    reentrant GC skips 104 per-step CPU/CUDA RNG state saves/restores without overriding explicit caller kwargs."""
+    if torch.compiler.is_compiling() or not getattr(block, "gradient_checkpointing", False):
+        return
+    ckpt = getattr(block, "_gradient_checkpointing_func", None)
+    if not callable(ckpt) or getattr(ckpt, _NO_RNG_CKPT_ATTR, False):
+        return
+    inner = ckpt
+    while hasattr(inner, "__wrapped__"):
+        inner = inner.__wrapped__
+    is_default_ckpt = inner is torch_checkpoint.checkpoint or (
+        isinstance(inner, functools.partial)
+        and inner.func is torch_checkpoint.checkpoint
+        and "preserve_rng_state" not in inner.keywords
+    )
+    if not is_default_ckpt or not _is_rng_free_block(block):
+        return
+
+    @functools.wraps(ckpt)
+    def _ckpt_no_rng(*args, **kwargs):
+        if (
+            "preserve_rng_state" not in kwargs
+            and not torch.nn.modules.module._global_forward_hooks
+            and not torch.nn.modules.module._global_forward_pre_hooks
+            and _has_only_chaining_safe_hooks(block)
+        ):
+            kwargs["preserve_rng_state"] = False
+        return ckpt(*args, **kwargs)
+
+    if hasattr(ckpt, "_ep_scoped"):
+        _ckpt_no_rng._ep_scoped = ckpt._ep_scoped
+    setattr(_ckpt_no_rng, _NO_RNG_CKPT_ATTR, True)
+    block._gradient_checkpointing_func = _ckpt_no_rng
+
+
+def _can_fuse_residual_norm(norm: nn.Module, residual: torch.Tensor, delta: torch.Tensor) -> bool:
+    if not isinstance(norm, nemotron_modeling.NemotronHRMSNorm):
+        return False
+    weight = getattr(norm, "weight", None)
+    if (
+        weight is None
+        or _has_module_hooks(norm)
+        or residual.dtype != delta.dtype
+        or residual.dtype != weight.dtype
+        or residual.shape != delta.shape
+    ):
+        return False
+    return supports_residual_add_rms_norm(residual, weight, casting_mode="gemma")
+
+
+def _can_chain_inter_layer_residuals(layers: nn.ModuleList, hidden_states: torch.Tensor) -> bool:
+    """True when chaining ``(residual, mixer_out)`` across interior checkpointed boundaries fits comfortably in VRAM."""
+    n_ckpt = (
+        sum(1 for layer in layers[1:] if getattr(layer, "gradient_checkpointing", False))
+        if torch.is_grad_enabled()
+        else 0
+    )
+    if n_ckpt == 0:
+        return True
+    extra_bytes = n_ckpt * hidden_states.numel() * hidden_states.element_size()
+    dev_idx = hidden_states.device.index or 0
+    try:
+        total_mem = _device_total_memory(dev_idx)
+        reserved = torch.cuda.memory_reserved(dev_idx)
+        allocated = torch.cuda.memory_allocated(dev_idx)
+    except RuntimeError:
+        return False
+    if total_mem - allocated < extra_bytes + _INTER_LAYER_CHAIN_MIN_FREE_BYTES:
+        return False
+    if extra_bytes > total_mem // 10:
+        return False
+    if reserved < total_mem // 2:
+        return (total_mem - allocated) >= extra_bytes + _INTER_LAYER_CHAIN_STEP1_MIN_FREE_BYTES
+    return (total_mem - reserved) >= extra_bytes + _INTER_LAYER_CHAIN_STEP2_MARGIN_BYTES
+
+
+def _patch_block_and_model() -> None:
+    """Fuse chained ``prev_res + prev_mixer_out`` with ``NemotronHBlock.norm`` and ``NemotronHModel.norm_f``,
+    install ``preserve_rng_state=False`` on RNG-free checkpointed blocks, and skip redundant mask creation."""
+    block_cls = nemotron_modeling.NemotronHBlock
+    if not getattr(block_cls.forward, _FUSED_FORWARD_ATTR, False):
+        orig_block_forward = block_cls.forward
+
+        @takes_legacy_cache_names
+        @functools.wraps(orig_block_forward)
+        def block_forward(
+            self,
+            hidden_states,
+            cache=None,
+            attention_mask=None,
+            position_ids=None,
+            use_cache=False,
+            prev_mixer_out=None,
+            **kwargs,
+        ):
+            return_residual_pair = kwargs.pop("_return_residual_pair", False)
+            if prev_mixer_out is not None:
+                if _can_fuse_residual_norm(self.norm, hidden_states, prev_mixer_out):
+                    residual, hidden_states = residual_add_rms_norm(
+                        hidden_states,
+                        prev_mixer_out,
+                        self.norm.weight,
+                        self.norm.variance_epsilon,
+                        casting_mode="gemma",
+                    )
+                else:
+                    residual = hidden_states + prev_mixer_out
+                    norm_dtype = self.norm.weight.dtype
+                    hidden_states = self.norm(
+                        residual if residual.dtype == norm_dtype else residual.to(dtype=norm_dtype)
+                    )
+            else:
+                residual = hidden_states
+                norm_dtype = self.norm.weight.dtype
+                hidden_states = self.norm(
+                    hidden_states if hidden_states.dtype == norm_dtype else hidden_states.to(dtype=norm_dtype)
+                )
+
+            if self.block_type == "linear_attention":
+                hidden_states = self.mixer(
+                    hidden_states,
+                    cache=cache,
+                    attention_mask=attention_mask,
+                    **kwargs,
+                )
+            elif self.block_type == "full_attention":
+                hidden_states, _ = self.mixer(
+                    hidden_states=hidden_states,
+                    cache=cache,
+                    attention_mask=attention_mask,
+                    position_ids=position_ids,
+                    use_cache=use_cache,
+                    **kwargs,
+                )
+            else:
+                hidden_states = self.mixer(hidden_states)
+
+            if return_residual_pair:
+                return residual, hidden_states
+            return residual + hidden_states
+
+        setattr(block_forward, _FUSED_FORWARD_ATTR, True)
+        patch_layer_forward(block_cls, block_forward)
+
+    model_cls = nemotron_modeling.NemotronHModel
+    if not getattr(model_cls.forward, _FUSED_FORWARD_ATTR, False):
+        orig_model_forward = model_cls.forward
+
+        @takes_legacy_cache_names
+        @functools.wraps(orig_model_forward)
+        def model_forward(
+            self,
+            input_ids=None,
+            inputs_embeds=None,
+            position_ids=None,
+            cache=None,
+            use_cache=None,
+            attention_mask=None,
+            **kwargs,
+        ):
+            effective_use_cache = getattr(self.config, "use_cache", False) if use_cache is None else use_cache
+            return_dict = kwargs.get("return_dict")
+            effective_return_dict = getattr(self.config, "return_dict", True) if return_dict is None else return_dict
+            if (
+                cache is not None
+                or effective_use_cache
+                or not effective_return_dict
+                or isinstance(attention_mask, dict)
+                or kwargs.get("output_hidden_states")
+                or kwargs.get("output_attentions")
+                or kwargs.get("output_router_logits")
+                or getattr(self.config, "output_hidden_states", False)
+                or getattr(self.config, "output_attentions", False)
+                or getattr(self.config, "output_router_logits", False)
+                or (input_ids is None) ^ (inputs_embeds is not None)
+                or torch.compiler.is_compiling()
+            ):
+                return orig_model_forward(
+                    self,
+                    input_ids=input_ids,
+                    inputs_embeds=inputs_embeds,
+                    position_ids=position_ids,
+                    cache=cache,
+                    use_cache=use_cache,
+                    attention_mask=attention_mask,
+                    **kwargs,
+                )
+
+            if inputs_embeds is None:
+                inputs_embeds = self.embeddings(input_ids)
+            hidden_states = inputs_embeds
+
+            if position_ids is None:
+                position_ids = torch.arange(hidden_states.shape[1], device=hidden_states.device).unsqueeze(0)
+                mark_unpacked_position_ids(position_ids)
+
+            attn_impl = getattr(self.config, "_attn_implementation", None)
+            if attn_impl in _DIRECT_FLASH_IMPLS and (
+                attention_mask is None or is_memoized_all_ones_mask(attention_mask)
+            ):
+                causal_mask_mapping = {"full_attention": None, "linear_attention": None}
+            else:
+                mask_kwargs = {
+                    "config": self.config,
+                    "inputs_embeds": inputs_embeds,
+                    "attention_mask": attention_mask,
+                    "cache": cache,
+                    "position_ids": position_ids,
+                }
+                causal_mask_mapping = {
+                    "full_attention": nemotron_modeling.create_causal_mask(**mask_kwargs),
+                    "linear_attention": nemotron_modeling.create_recurrent_attention_mask(**mask_kwargs),
+                }
+
+            layers = self.layers
+            n_layers = len(layers)
+            grad_enabled = torch.is_grad_enabled()
+            can_chain = (
+                n_layers > 0
+                and hidden_states.is_cuda
+                and all(
+                    isinstance(layer, nemotron_modeling.NemotronHBlock)
+                    and getattr(type(layer).forward, _FUSED_FORWARD_ATTR, False)
+                    and _has_only_chaining_safe_hooks(layer)
+                    for layer in layers
+                )
+            )
+            # Probe eligibility on a zero-copy 1-D view of hidden_states so FSDP2-sharded layer weights (unsharded
+            # only inside each layer's pre-forward hook) do not falsely disable inter-layer chaining.
+            norm_probe = (
+                hidden_states.reshape(-1, hidden_states.shape[-1])[0]
+                if hidden_states.ndim >= 2 and hidden_states.numel() > 0
+                else None
+            )
+            chain_interior = (
+                can_chain
+                and n_layers > 1
+                and norm_probe is not None
+                and isinstance(layers[1].norm, nemotron_modeling.NemotronHRMSNorm)
+                and not _has_module_hooks(layers[1].norm)
+                and supports_residual_add_rms_norm(hidden_states, norm_probe, casting_mode="gemma")
+                and _can_chain_inter_layer_residuals(layers, hidden_states)
+            )
+            chain_final = can_chain and _can_fuse_residual_norm(self.norm_f, hidden_states, hidden_states)
+
+            prev_mixer_out: torch.Tensor | None = None
+            for layer_idx, mixer_block in enumerate(layers):
+                if grad_enabled and getattr(mixer_block, "gradient_checkpointing", False):
+                    _install_rng_free_ckpt(mixer_block)
+                is_last = layer_idx == n_layers - 1
+                return_pair = chain_final if is_last else chain_interior
+                layer_mask = causal_mask_mapping.get(mixer_block.block_type)
+                if prev_mixer_out is not None:
+                    # Pass prev_mixer_out positionally so reentrant CheckpointFunction saves and differentiates both.
+                    out = mixer_block(
+                        hidden_states,
+                        cache,
+                        layer_mask,
+                        position_ids,
+                        False,
+                        prev_mixer_out,
+                        _return_residual_pair=return_pair,
+                        **kwargs,
+                    )
+                elif return_pair:
+                    out = mixer_block(
+                        hidden_states,
+                        attention_mask=layer_mask,
+                        position_ids=position_ids,
+                        cache=cache,
+                        use_cache=False,
+                        _return_residual_pair=True,
+                        **kwargs,
+                    )
+                else:
+                    out = mixer_block(
+                        hidden_states,
+                        attention_mask=layer_mask,
+                        position_ids=position_ids,
+                        cache=cache,
+                        use_cache=False,
+                        **kwargs,
+                    )
+                if return_pair:
+                    hidden_states, prev_mixer_out = out
+                else:
+                    hidden_states, prev_mixer_out = out, None
+
+            if prev_mixer_out is not None:
+                if _can_fuse_residual_norm(self.norm_f, hidden_states, prev_mixer_out):
+                    _, hidden_states = residual_add_rms_norm(
+                        hidden_states,
+                        prev_mixer_out,
+                        self.norm_f.weight,
+                        self.norm_f.variance_epsilon,
+                        casting_mode="gemma",
+                    )
+                else:
+                    hidden_states = self.norm_f(hidden_states + prev_mixer_out)
+            else:
+                hidden_states = self.norm_f(hidden_states)
+
+            return nemotron_modeling.MoeModelOutputWithPast(
+                last_hidden_state=hidden_states,
+                cache=None,
+            )
+
+        setattr(model_forward, _FUSED_FORWARD_ATTR, True)
+        patch_layer_forward(model_cls, model_forward)
+
+
+def _warm_nemotron_h_kernels(model: nn.Module) -> None:
+    """Compile Mamba-2 SSD, causal conv1d, grouped gated RMSNorm, large gemma RMSNorm, and ``relu2`` Triton kernels
+    for every CUDA layout ``model`` holds. Rank-local, no collective."""
+    if not torch.cuda.is_available():
+        return
+    mixer_cls = nemotron_modeling.NemotronHMamba2Mixer
+    norm_cls = nemotron_modeling.NemotronHRMSNormGated
+    rms_cls = nemotron_modeling.NemotronHRMSNorm
+    mlp_cls = nemotron_modeling.NemotronHMLP
+
+    ssd_layouts: set[tuple] = set()
+    conv_layouts: set[tuple] = set()
+    norm_layouts: set[tuple] = set()
+    rms_layouts: set[tuple] = set()
+    relu2_layouts: set[tuple] = set()
+
+    bf16_ok = torch.cuda.is_bf16_supported()
+    for module in model.modules():
+        if isinstance(module, mixer_cls):
+            dev = module.conv1d.weight.device
+            dtype = module.conv1d.weight.dtype
+            if dev.type == "cuda" and dtype in _WARM_DTYPES:
+                if uses_mamba2_ssd_kernel():
+                    dims = (
+                        module.num_heads,
+                        module.head_dim,
+                        module.n_groups,
+                        module.ssm_state_size,
+                        module.chunk_size,
+                    )
+                    ssd_layouts.add((dev, dtype, *dims))
+                    if dtype == torch.float32 and bf16_ok:
+                        ssd_layouts.add((dev, torch.bfloat16, *dims))
+                if uses_fused_causal_conv1d_kernel():
+                    has_bias = module.conv1d.bias is not None
+                    conv_layouts.add((dev, dtype, dtype, module.conv_dim, has_bias, module.activation))
+                    if dtype == torch.float32 and bf16_ok:
+                        conv_layouts.add((dev, torch.bfloat16, dtype, module.conv_dim, has_bias, module.activation))
+                        conv_layouts.add(
+                            (dev, torch.bfloat16, torch.bfloat16, module.conv_dim, has_bias, module.activation)
+                        )
+        elif isinstance(module, norm_cls) and uses_grouped_gated_rmsnorm_kernel():
+            dev = module.weight.device
+            w_dtype = module.weight.dtype
+            if dev.type == "cuda" and w_dtype in _WARM_DTYPES:
+                norm_dims = (module.weight.shape[0], module.group_size, module.variance_epsilon)
+                norm_layouts.add((dev, w_dtype, w_dtype, *norm_dims))
+                if w_dtype == torch.float32 and bf16_ok:
+                    norm_layouts.add((dev, torch.bfloat16, w_dtype, *norm_dims))
+                    norm_layouts.add((dev, torch.bfloat16, torch.bfloat16, *norm_dims))
+        elif isinstance(module, rms_cls):
+            dev = module.weight.device
+            w_dtype = module.weight.dtype
+            if dev.type == "cuda" and w_dtype in _WARM_DTYPES:
+                rms_dims = (module.weight.shape[0], module.variance_epsilon)
+                rms_layouts.add((dev, w_dtype, w_dtype, *rms_dims))
+                if w_dtype == torch.float32 and bf16_ok:
+                    rms_layouts.add((dev, torch.bfloat16, w_dtype, *rms_dims))
+                    rms_layouts.add((dev, torch.bfloat16, torch.bfloat16, *rms_dims))
+        elif isinstance(module, mlp_cls) and uses_fused_relu2_kernel():
+            dev = module.up_proj.weight.device
+            dtype = module.up_proj.weight.dtype
+            if dev.type == "cuda" and dtype in _WARM_DTYPES and is_relu2_activation(getattr(module, "act_fn", None)):
+                relu2_layouts.add((dev, dtype))
+                if dtype == torch.float32 and bf16_ok:
+                    relu2_layouts.add((dev, torch.bfloat16))
+
+    for layout in sorted(ssd_layouts, key=str):
+        warm_mamba2_ssd_kernels(*layout)
+    for dev, x_dtype, w_dtype, conv_dim, has_bias, activation in sorted(conv_layouts, key=str):
+        warm_causal_conv1d_kernels(dev, x_dtype, w_dtype, conv_dim, has_bias=has_bias, activation=activation)
+    for layout in sorted(norm_layouts, key=str):
+        warm_grouped_gated_rmsnorm_kernels(*layout)
+    for dev, x_dtype, w_dtype, hidden, eps in sorted(rms_layouts, key=str):
+        # 32 rows ensures n_ctas >= 2 so rms_norm.reduce_dw_part compiles at startup (zero mid-run compiles).
+        x = torch.zeros((32, hidden), device=dev, dtype=x_dtype, requires_grad=True)
+        w = torch.ones((hidden,), device=dev, dtype=w_dtype, requires_grad=True)
+        if supports_fused_rms_norm(x, w):
+            with torch.no_grad():
+                fused_rms_norm(x, w, eps, casting_mode="gemma")
+            out = fused_rms_norm(x, w, eps, casting_mode="gemma")
+            torch.autograd.grad(out, (x, w), torch.ones_like(out))
+            if x_dtype == w_dtype:
+                r = torch.zeros((32, hidden), device=dev, dtype=x_dtype, requires_grad=True)
+                d = torch.zeros((32, hidden), device=dev, dtype=x_dtype, requires_grad=True)
+                with torch.no_grad():
+                    residual_add_rms_norm(r, d, w, eps, casting_mode="gemma")
+                res_out, norm_out = residual_add_rms_norm(r, d, w, eps, casting_mode="gemma")
+                torch.autograd.grad(res_out.sum() + norm_out.sum(), (r, d, w))
+                _, norm_only = residual_add_rms_norm(r, d, w, eps, casting_mode="gemma")
+                torch.autograd.grad(norm_only.sum(), (r, d, w))
+    for device, dtype in sorted(relu2_layouts, key=str):
+        warm_relu2_kernels(device, dtype)
 
 
 def _composite_output_embeddings(self) -> nn.Module:
@@ -313,16 +1623,47 @@ def apply_nemotron_h_patches() -> None:
     verify_upstream_parameters(
         mixer_cls.forward, ("self", "hidden_states", "cache", "attention_mask", "kwargs"), patch
     )
+    verify_upstream_parameters(
+        nemotron_modeling.NemotronHRMSNormGated.forward, ("self", "hidden_states", "gate"), patch
+    )
+    verify_upstream_parameters(nemotron_modeling.NemotronHMLP.forward, ("self", "x"), patch)
+    verify_upstream_parameters(
+        nemotron_modeling.NemotronHAttention.forward,
+        ("self", "hidden_states", "attention_mask", "cache", "kwargs"),
+        patch,
+    )
+    verify_upstream_parameters(
+        nemotron_modeling.create_recurrent_attention_mask,
+        ("config", "inputs_embeds", "attention_mask", "cache", "past_key_values", "kwargs"),
+        patch,
+    )
+    verify_upstream_parameters(
+        nemotron_modeling.NemotronHBlock.forward,
+        ("self", "hidden_states", "cache", "attention_mask", "position_ids", "use_cache", "kwargs"),
+        patch,
+    )
+    verify_upstream_parameters(
+        nemotron_modeling.NemotronHModel.forward,
+        ("self", "input_ids", "inputs_embeds", "position_ids", "cache", "use_cache", "attention_mask", "kwargs"),
+        patch,
+    )
     verify_upstream_parameters(radio_modeling.RadioLayerScale.__init__, ("self", "config"), patch)
     peft_mamba_check = _require_peft_mamba_target_check()
     verify_upstream_parameters(peft_mamba_check, ("peft_config", "model", "target_name"), patch)
     nemotron_modeling.mamba2_chunk_scan = _document_chunk_scan
     nemotron_modeling.mamba2_split_conv1d_scan_combined = _no_fused_scan
     _patch_mamba_mixer()
+    _patch_gated_rms_norm()
+    _patch_mlp_relu2()
+    _patch_attention_direct_flash()
+    _patch_recurrent_attention_mask()
+    _patch_block_and_model()
     _patch_radio_layer_scale()
     _patch_peft_mamba_target_check(peft_mamba_check)
+    register_kernel_warmup(_warm_nemotron_h_kernels)
     if is_global_main_process():
         logger.info(
-            "Patched Nemotron-H's Mamba scan per group and document, its time-step limit, Radio's lambda1, and PEFT's "
+            "Patched Nemotron-H's Mamba scan (fused conv1d+SSD+gated-RMSNorm on CUDA), grouped gated RMSNorm, relu2 "
+            "MLP, direct BSHD FlashAttention, memoized recurrent mask, time-step limit, Radio's lambda1, and PEFT's "
             "Mamba target check to admit out_proj"
         )

@@ -13,7 +13,7 @@ import triton.language as tl
 from torch.autograd.function import once_differentiable
 
 from halo.kernels.fp32_matmul import bmm_fp32, gemm_dtype, to_autocast_dtype, wide_dtype
-from halo.kernels.triton_launch import launch_triton_kernel
+from halo.kernels.triton_launch import launch_triton_kernel, try_direct_launch
 
 # 128M fp32 scores (512 MiB transient, freed per tile) halves tile count and K/V re-reads at 16k-32k while keeping
 # every batched GEMM compute-bound across Hopper and Blackwell.
@@ -221,7 +221,9 @@ def _causal_softmax_fwd_kernel(
                 if HAS_DOC_IDS:
                     k_doc = tl.load(doc_ids_ptr + doc_row_offset + ks, mask=ks < k_len, other=-1)
                     valid = valid & (k_doc == q_doc)
-                s = tl.load(scores_ptr + row_offset + ks, mask=valid, other=-float("inf"), eviction_policy="evict_last")
+                s = tl.load(
+                    scores_ptr + row_offset + ks, mask=valid, other=-float("inf"), eviction_policy="evict_last"
+                )
                 if not SCALE_IS_ONE:
                     s = s * scale
                     s = tl.where(valid, s, -float("inf"))
@@ -503,17 +505,24 @@ def _transpose_out_gh_to_bshd(out_gh: torch.Tensor) -> torch.Tensor:
         n_rows = batch * seq * heads
         if n_rows > 0:
             block_d = min(_DELTA_BLOCK_D, triton.next_power_of_2(dim))
-            launch_triton_kernel(
-                _out_gh_to_bshd_kernel,
-                (n_rows,),
-                (out_gh, out, n_rows, seq, kv_heads, group, dim),
-                constexprs=(
-                    ("EVEN_D", dim == block_d),
-                    ("ALIGNED_D", dim % 8 == 0),
-                    ("BLOCK_D", block_d),
-                ),
-                num_warps=2,
-            )
+            dev_idx = out_gh.device.index if out_gh.device.index is not None else -1
+            even_d = dim == block_d
+            aligned_d = dim % 8 == 0
+            cache_key = ("g4_out_gh_to_bshd", dev_idx, out_gh.dtype, even_d, aligned_d, block_d)
+            ptr_align = (out_gh.data_ptr() | out.data_ptr()) & 15
+            runtime_args = (out_gh, out, n_rows, seq, kv_heads, group, dim)
+            if not try_direct_launch(
+                _out_gh_to_bshd_kernel, n_rows, 1, 1, cache_key, dev_idx, ptr_align, runtime_args
+            ):
+                launch_triton_kernel(
+                    _out_gh_to_bshd_kernel,
+                    (n_rows,),
+                    cache_key,
+                    dev_idx,
+                    ptr_align,
+                    runtime_args,
+                    {"EVEN_D": even_d, "ALIGNED_D": aligned_d, "BLOCK_D": block_d, "num_warps": 2},
+                )
         return out
     return out_gh.permute(0, 2, 1, 3, 4).reshape(batch, seq, heads, dim).contiguous()
 
@@ -526,17 +535,24 @@ def compute_attention_delta(grad_c: torch.Tensor, out: torch.Tensor, wide: torch
         n_rows = batch * seq * heads
         if n_rows > 0:
             block_d = min(_DELTA_BLOCK_D, triton.next_power_of_2(dim))
-            launch_triton_kernel(
-                _attention_delta_kernel,
-                (n_rows,),
-                (grad_c, out, delta, n_rows, seq, heads, dim),
-                constexprs=(
-                    ("EVEN_D", dim == block_d),
-                    ("ALIGNED_D", dim % 8 == 0),
-                    ("BLOCK_D", block_d),
-                ),
-                num_warps=4,
-            )
+            dev_idx = out.device.index if out.device.index is not None else -1
+            even_d = dim == block_d
+            aligned_d = dim % 8 == 0
+            cache_key = ("g4_attn_delta", dev_idx, grad_c.dtype, out.dtype, even_d, aligned_d, block_d)
+            ptr_align = (grad_c.data_ptr() | out.data_ptr() | delta.data_ptr()) & 15
+            runtime_args = (grad_c, out, delta, n_rows, seq, heads, dim)
+            if not try_direct_launch(
+                _attention_delta_kernel, n_rows, 1, 1, cache_key, dev_idx, ptr_align, runtime_args
+            ):
+                launch_triton_kernel(
+                    _attention_delta_kernel,
+                    (n_rows,),
+                    cache_key,
+                    dev_idx,
+                    ptr_align,
+                    runtime_args,
+                    {"EVEN_D": even_d, "ALIGNED_D": aligned_d, "BLOCK_D": block_d, "num_warps": 4},
+                )
         return delta
     return (grad_c.to(wide) * out.to(wide)).sum(-1).transpose(1, 2).contiguous()
 
@@ -552,17 +568,24 @@ def _compute_delta_and_grad_gh(
         n_rows = batch * seq * heads
         if n_rows > 0:
             block_d = min(_DELTA_BLOCK_D, triton.next_power_of_2(dim))
-            launch_triton_kernel(
-                _attention_delta_transpose_kernel,
-                (n_rows,),
-                (grad_c, out, delta, grad_gh, n_rows, seq, kv_heads, group, dim),
-                constexprs=(
-                    ("EVEN_D", dim == block_d),
-                    ("ALIGNED_D", dim % 8 == 0),
-                    ("BLOCK_D", block_d),
-                ),
-                num_warps=2,
-            )
+            dev_idx = out.device.index if out.device.index is not None else -1
+            even_d = dim == block_d
+            aligned_d = dim % 8 == 0
+            cache_key = ("g4_attn_delta_t", dev_idx, grad_c.dtype, out.dtype, even_d, aligned_d, block_d)
+            ptr_align = (grad_c.data_ptr() | out.data_ptr() | delta.data_ptr() | grad_gh.data_ptr()) & 15
+            runtime_args = (grad_c, out, delta, grad_gh, n_rows, seq, kv_heads, group, dim)
+            if not try_direct_launch(
+                _attention_delta_transpose_kernel, n_rows, 1, 1, cache_key, dev_idx, ptr_align, runtime_args
+            ):
+                launch_triton_kernel(
+                    _attention_delta_transpose_kernel,
+                    (n_rows,),
+                    cache_key,
+                    dev_idx,
+                    ptr_align,
+                    runtime_args,
+                    {"EVEN_D": even_d, "ALIGNED_D": aligned_d, "BLOCK_D": block_d, "num_warps": 2},
+                )
         return delta, grad_gh
     delta = (grad_c.to(wide) * out.to(wide)).sum(-1).transpose(1, 2).contiguous()
     grad_gh = grad_c.view(batch, seq, kv_heads, group, dim).permute(0, 2, 1, 3, 4).contiguous()
@@ -598,42 +621,104 @@ def _softmax_fwd_tile(
     k_len = tile.q_end
     heads = kv_heads * group
     if scores.is_cuda and scores.dtype == torch.float32:
-        probs = probs_out if probs_out is not None else torch.empty(scores.shape, dtype=out_dtype, device=scores.device)
+        scale = float(scale)
+        probs = (
+            probs_out if probs_out is not None else torch.empty(scores.shape, dtype=out_dtype, device=scores.device)
+        )
         n_rows = b_size * heads * q_tile
         aligned_k = k_len % 8 == 0
         scale_is_one = scale == 1.0
+        dev_idx = scores.device.index if scores.device.index is not None else -1
+        has_doc_ids = doc_ids is not None
+        doc_dtype = doc_ids.dtype if has_doc_ids else None
+        ptr_align = (
+            scores.data_ptr() | probs.data_ptr() | lse.data_ptr() | (doc_ids.data_ptr() if has_doc_ids else 0)
+        ) & 15
+        runtime_args = (
+            scores,
+            probs,
+            lse,
+            doc_ids,
+            n_rows,
+            kv_heads,
+            group,
+            q_tile,
+            k_len,
+            tile.q_start,
+            tile.b_start,
+            seq,
+            scale,
+        )
         if k_len <= _FWD_SINGLE_PASS_MAX_K:
             block_k = max(128, triton.next_power_of_2(k_len))
             num_warps = 4 if block_k <= 512 else (_NUM_WARPS if block_k <= 4096 else 16)
-            launch_triton_kernel(
-                _causal_softmax_fwd_single_pass_kernel,
-                (n_rows,),
-                (scores, probs, lse, doc_ids, n_rows, kv_heads, group, q_tile, k_len, tile.q_start, tile.b_start, seq, scale),
-                constexprs=(
-                    ("HAS_DOC_IDS", doc_ids is not None),
-                    ("SCALE_IS_ONE", scale_is_one),
-                    ("ALIGNED_K", aligned_k),
-                    ("BLOCK_K", block_k),
-                ),
-                num_warps=num_warps,
+            cache_key = (
+                "g4_sm_fwd_1p",
+                dev_idx,
+                probs.dtype,
+                lse.dtype,
+                doc_dtype,
+                has_doc_ids,
+                scale_is_one,
+                aligned_k,
+                block_k,
+                num_warps,
             )
+            if not try_direct_launch(
+                _causal_softmax_fwd_single_pass_kernel, n_rows, 1, 1, cache_key, dev_idx, ptr_align, runtime_args
+            ):
+                launch_triton_kernel(
+                    _causal_softmax_fwd_single_pass_kernel,
+                    (n_rows,),
+                    cache_key,
+                    dev_idx,
+                    ptr_align,
+                    runtime_args,
+                    {
+                        "HAS_DOC_IDS": has_doc_ids,
+                        "SCALE_IS_ONE": scale_is_one,
+                        "ALIGNED_K": aligned_k,
+                        "BLOCK_K": block_k,
+                        "num_warps": num_warps,
+                    },
+                )
             return probs
-        launch_triton_kernel(
-            _causal_softmax_fwd_kernel,
-            (n_rows,),
-            (scores, probs, lse, doc_ids, n_rows, kv_heads, group, q_tile, k_len, tile.q_start, tile.b_start, seq, scale),
-            constexprs=(
-                ("HAS_DOC_IDS", doc_ids is not None),
-                ("SCALE_IS_ONE", scale_is_one),
-                ("ALIGNED_K", aligned_k),
-                ("BLOCK_K", _FWD_BLOCK_K),
-            ),
-            num_warps=_NUM_WARPS,
+        cache_key = (
+            "g4_sm_fwd",
+            dev_idx,
+            probs.dtype,
+            lse.dtype,
+            doc_dtype,
+            has_doc_ids,
+            scale_is_one,
+            aligned_k,
+            _FWD_BLOCK_K,
+            _NUM_WARPS,
         )
+        if not try_direct_launch(
+            _causal_softmax_fwd_kernel, n_rows, 1, 1, cache_key, dev_idx, ptr_align, runtime_args
+        ):
+            launch_triton_kernel(
+                _causal_softmax_fwd_kernel,
+                (n_rows,),
+                cache_key,
+                dev_idx,
+                ptr_align,
+                runtime_args,
+                {
+                    "HAS_DOC_IDS": has_doc_ids,
+                    "SCALE_IS_ONE": scale_is_one,
+                    "ALIGNED_K": aligned_k,
+                    "BLOCK_K": _FWD_BLOCK_K,
+                    "num_warps": _NUM_WARPS,
+                },
+            )
         return probs
 
     allowed = _causal_mask_torch(tile, doc_ids, scores.device)
-    scores_bh = scores.view(b_size, kv_heads, q_tile, group, k_len).transpose(2, 3).reshape(b_size, heads, q_tile, k_len)
+    scores_bh = (
+        scores.view(b_size, kv_heads, q_tile, group, k_len).transpose(2, 3).reshape(b_size, heads, q_tile, k_len)
+    )
     masked = (scores_bh * scale).masked_fill(~allowed, float("-inf"))
     tile_lse = torch.logsumexp(masked, dim=-1)
     lse[tile.b_start : tile.b_end, :, tile.q_start : tile.q_end] = tile_lse
@@ -674,54 +759,102 @@ def _softmax_bwd_tile(
         else None
     )
     d_scores = (
-        (d_scores_out if d_scores_out is not None else torch.empty(scores.shape, dtype=out_dtype, device=scores.device))
+        (
+            d_scores_out
+            if d_scores_out is not None
+            else torch.empty(scores.shape, dtype=out_dtype, device=scores.device)
+        )
         if upstream is not None
         else None
     )
     if scores.is_cuda and scores.dtype == torch.float32:
+        scale = float(scale)
         n_rows = b_size * heads * q_tile
         block_k = min(_BWD_BLOCK_K, max(_BWD_MIN_BLOCK_K, triton.next_power_of_2(k_len)))
         num_warps = 4 if block_k <= 512 else _NUM_WARPS
-        grid = (n_rows, triton.cdiv(k_len, block_k))
-        launch_triton_kernel(
-            _causal_softmax_bwd_kernel,
-            grid,
-            (
-                scores,
-                upstream,
-                lse,
-                delta,
-                doc_ids,
-                probs,
-                d_scores,
-                n_rows,
-                kv_heads,
-                group,
-                q_tile,
-                k_len,
-                tile.q_start,
-                tile.b_start,
-                seq,
-                scale,
-            ),
-            constexprs=(
-                ("HAS_DOC_IDS", doc_ids is not None),
-                ("HAS_PROBS", probs is not None),
-                ("HAS_D_SCORES", d_scores is not None),
-                ("SCALE_IS_ONE", scale == 1.0),
-                ("ALIGNED_K", k_len % 8 == 0),
-                ("BLOCK_K", block_k),
-            ),
-            num_warps=num_warps,
+        dev_idx = scores.device.index if scores.device.index is not None else -1
+        gy = triton.cdiv(k_len, block_k)
+        has_doc_ids = doc_ids is not None
+        has_probs = probs is not None
+        has_d_scores = d_scores is not None
+        scale_is_one = scale == 1.0
+        aligned_k = k_len % 8 == 0
+        cache_key = (
+            "g4_sm_bwd",
+            dev_idx,
+            upstream.dtype if upstream is not None else None,
+            lse.dtype,
+            delta.dtype if delta is not None else None,
+            doc_ids.dtype if has_doc_ids else None,
+            probs.dtype if has_probs else None,
+            d_scores.dtype if has_d_scores else None,
+            has_doc_ids,
+            has_probs,
+            has_d_scores,
+            scale_is_one,
+            aligned_k,
+            block_k,
+            num_warps,
         )
+        ptr_align = (
+            scores.data_ptr()
+            | (upstream.data_ptr() if upstream is not None else 0)
+            | lse.data_ptr()
+            | (delta.data_ptr() if delta is not None else 0)
+            | (doc_ids.data_ptr() if has_doc_ids else 0)
+            | (probs.data_ptr() if has_probs else 0)
+            | (d_scores.data_ptr() if has_d_scores else 0)
+        ) & 15
+        runtime_args = (
+            scores,
+            upstream,
+            lse,
+            delta,
+            doc_ids,
+            probs,
+            d_scores,
+            n_rows,
+            kv_heads,
+            group,
+            q_tile,
+            k_len,
+            tile.q_start,
+            tile.b_start,
+            seq,
+            scale,
+        )
+        if not try_direct_launch(
+            _causal_softmax_bwd_kernel, n_rows, gy, 1, cache_key, dev_idx, ptr_align, runtime_args
+        ):
+            launch_triton_kernel(
+                _causal_softmax_bwd_kernel,
+                (n_rows, gy),
+                cache_key,
+                dev_idx,
+                ptr_align,
+                runtime_args,
+                {
+                    "HAS_DOC_IDS": has_doc_ids,
+                    "HAS_PROBS": has_probs,
+                    "HAS_D_SCORES": has_d_scores,
+                    "SCALE_IS_ONE": scale_is_one,
+                    "ALIGNED_K": aligned_k,
+                    "BLOCK_K": block_k,
+                    "num_warps": num_warps,
+                },
+            )
         return probs, d_scores
 
     allowed = _causal_mask_torch(tile, doc_ids, scores.device)
     tile_lse = lse[tile.b_start : tile.b_end, :, tile.q_start : tile.q_end].unsqueeze(-1)
-    scores_bh = scores.view(b_size, kv_heads, q_tile, group, k_len).transpose(2, 3).reshape(b_size, heads, q_tile, k_len)
+    scores_bh = (
+        scores.view(b_size, kv_heads, q_tile, group, k_len).transpose(2, 3).reshape(b_size, heads, q_tile, k_len)
+    )
     probs_f = torch.exp(scores_bh * scale - tile_lse).masked_fill(~allowed, 0.0)
     if writes_probs:
-        out_probs = probs_f.view(b_size, kv_heads, group, q_tile, k_len).transpose(2, 3).reshape(scores.shape).to(out_dtype)
+        out_probs = (
+            probs_f.view(b_size, kv_heads, group, q_tile, k_len).transpose(2, 3).reshape(scores.shape).to(out_dtype)
+        )
         if probs is not None:
             probs.copy_(out_probs)
             out_probs = probs
@@ -735,7 +868,9 @@ def _softmax_bwd_tile(
         upstream.view(b_size, kv_heads, q_tile, group, k_len).transpose(2, 3).reshape(b_size, heads, q_tile, k_len)
     )
     d_scores_f = probs_f * (upstream_bh - tile_delta) * scale
-    out_ds = d_scores_f.view(b_size, kv_heads, group, q_tile, k_len).transpose(2, 3).reshape(scores.shape).to(out_dtype)
+    out_ds = (
+        d_scores_f.view(b_size, kv_heads, group, q_tile, k_len).transpose(2, 3).reshape(scores.shape).to(out_dtype)
+    )
     if d_scores is not None:
         d_scores.copy_(out_ds)
         out_ds = d_scores
@@ -823,9 +958,9 @@ class _TiledGQACausalAttention(torch.autograd.Function):
         out_gh = torch.empty((batch, kv_heads, seq, group, dim), dtype=q_gh.dtype, device=q_gh.device)
         lse = torch.empty((batch, heads, seq), dtype=wide, device=q_gh.device)
 
-        max_tile_elems = max(
-            (t.b_end - t.b_start) * heads * (t.q_end - t.q_start) * t.q_end for t in tiles
-        ) if tiles else 0
+        max_tile_elems = (
+            max((t.b_end - t.b_start) * heads * (t.q_end - t.q_start) * t.q_end for t in tiles) if tiles else 0
+        )
         scores_buf = torch.empty((max_tile_elems,), dtype=wide, device=q_gh.device) if max_tile_elems else None
         probs_buf = torch.empty((max_tile_elems,), dtype=q_gh.dtype, device=q_gh.device) if max_tile_elems else None
 
@@ -886,9 +1021,9 @@ class _TiledGQACausalAttention(torch.autograd.Function):
         d_v = torch.zeros(v_c.shape, dtype=wide, device=v_c.device) if needs_v else None
 
         tiles = ctx.tiles
-        max_tile_elems = max(
-            (t.b_end - t.b_start) * heads * (t.q_end - t.q_start) * t.q_end for t in tiles
-        ) if tiles else 0
+        max_tile_elems = (
+            max((t.b_end - t.b_start) * heads * (t.q_end - t.q_start) * t.q_end for t in tiles) if tiles else 0
+        )
         scores_buf = torch.empty((max_tile_elems,), dtype=wide, device=q_gh.device) if max_tile_elems else None
         upstream_buf = (
             torch.empty((max_tile_elems,), dtype=wide, device=q_gh.device)
@@ -1022,15 +1157,36 @@ def warm_tiled_gqa_causal_kernels(*, dtype: torch.dtype, device: torch.device | 
             _softmax_bwd_tile(scores, None, lse, None, doc_ids, tile, 1, 1, side, scale, True, dtype)
             # Also warm the 2-pass forward kernel (used when k_len > _FWD_SINGLE_PASS_MAX_K, e.g. 32k).
             probs = torch.empty(scores.shape, dtype=dtype, device=device)
+            dev_idx = scores.device.index if scores.device.index is not None else -1
+            has_doc_ids = doc_ids is not None
+            scale_is_one = scale == 1.0
+            cache_key = (
+                "g4_sm_fwd",
+                dev_idx,
+                probs.dtype,
+                lse.dtype,
+                doc_ids.dtype if has_doc_ids else None,
+                has_doc_ids,
+                scale_is_one,
+                True,
+                _FWD_BLOCK_K,
+                _NUM_WARPS,
+            )
+            ptr_align = (
+                scores.data_ptr() | probs.data_ptr() | lse.data_ptr() | (doc_ids.data_ptr() if has_doc_ids else 0)
+            ) & 15
             launch_triton_kernel(
                 _causal_softmax_fwd_kernel,
                 (side,),
+                cache_key,
+                dev_idx,
+                ptr_align,
                 (scores, probs, lse, doc_ids, side, 1, 1, side, side, 0, 0, side, scale),
-                constexprs=(
-                    ("HAS_DOC_IDS", doc_ids is not None),
-                    ("SCALE_IS_ONE", scale == 1.0),
-                    ("ALIGNED_K", True),
-                    ("BLOCK_K", _FWD_BLOCK_K),
-                ),
-                num_warps=_NUM_WARPS,
+                {
+                    "HAS_DOC_IDS": has_doc_ids,
+                    "SCALE_IS_ONE": scale_is_one,
+                    "ALIGNED_K": True,
+                    "BLOCK_K": _FWD_BLOCK_K,
+                    "num_warps": _NUM_WARPS,
+                },
             )

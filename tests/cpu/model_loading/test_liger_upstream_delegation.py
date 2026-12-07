@@ -29,6 +29,7 @@ EXPECTED_DELEGATING_TYPES = {
     "qwen3_next",
     "qwen3_moe",
     "gpt_oss",
+    "gemma4_text",
 }
 
 QWEN3_NEXT_MODELING = "transformers.models.qwen3_next.modeling_qwen3_next"
@@ -71,18 +72,16 @@ def test_the_delegating_families_resolve_on_the_toolkit_branch():
 
 
 def test_the_taken_over_roles_are_declared_where_upstreams_variant_is_wrong():
-    """Upstream's llama-cast norm miscasts ``GptOssRMSNorm`` and its Qwen ``swiglu`` also swaps the routed experts;
-    Gemma 4 owns every role directly on the toolkit spec (native norm, fused GeGLU, softcapped FLCE)."""
+    """Upstream's llama-cast norm miscasts ``GptOssRMSNorm``, its ``geglu`` would be force-stripped under EP, and
+    its Qwen ``swiglu`` also swaps the routed experts."""
     by_type = {spec.model_types[0]: spec for spec in DELEGATING_SPECS}
     assert by_type["gpt_oss"].upstream_off == ("rms_norm",)
     assert by_type["gpt_oss"].rms_norm == ("GptOssRMSNorm",) and by_type["gpt_oss"].rms_norm_casting_mode == "gemma"
-    gemma4_spec = next(spec for spec in LIGER_FAMILY_SPECS if "gemma4" in spec.model_types)
-    assert gemma4_spec.rms_norm == ("Gemma4RMSNorm",)
-    assert gemma4_spec.rms_norm_kernel == "native"
-    assert gemma4_spec.glu_mlp == ("Gemma4TextMLP",)
-    assert gemma4_spec.causal_lm == ("Gemma4ForCausalLM", "Gemma4ForConditionalGeneration")
-    assert gemma4_spec.flce_default is True
-    assert {"gemma4", "gemma4_text"} <= dispatch._TOOLKIT_GLU_SURVIVES_EP
+    assert by_type["gemma4_text"].upstream_off == ("geglu", "rms_norm")
+    assert by_type["gemma4_text"].rms_norm == ("Gemma4RMSNorm",)
+    assert by_type["gemma4_text"].rms_norm_kernel == "native"
+    assert by_type["gemma4_text"].glu_mlp == ("Gemma4TextMLP",)
+    assert "gemma4_text" in dispatch._TOOLKIT_GLU_SURVIVES_EP
     for model_type in ("qwen3_5_moe", "qwen3_next"):
         assert by_type[model_type].upstream_off == ("swiglu",)
 
@@ -113,10 +112,10 @@ def test_a_delegating_applier_offers_upstreams_knobs_with_the_toolkit_loss_conve
     parameters = inspect.signature(applier).parameters
     upstream = inspect.signature(applier.upstream).parameters
     assert set(parameters) == set(upstream)
-    # Liger defaults to FLCE on / CE off; the toolkit's are the reverse, because CE keeps the logits every metric
-    # reads.
-    assert parameters["cross_entropy"].default is True
-    assert parameters["fused_linear_cross_entropy"].default is False
+    # Liger defaults to FLCE on / CE off; the toolkit reverses that unless the family declares flce_default=True
+    # for a large vocabulary (e.g. gpt_oss at 201k tokens or gemma4_text at 262k tokens).
+    assert parameters["cross_entropy"].default is (not spec.flce_default)
+    assert parameters["fused_linear_cross_entropy"].default is spec.flce_default
     for name in set(upstream) - {"cross_entropy", "fused_linear_cross_entropy", "model"}:
         assert parameters[name].default == upstream[name].default, f"{name} default drifted from upstream's"
 

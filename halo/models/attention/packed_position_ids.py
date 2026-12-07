@@ -21,6 +21,7 @@ class FlashInterfaceViewBase(ABC):
 
     def __init__(self, inner):
         self._inner = inner
+        self._wrapped: dict = {}
 
     @abstractmethod
     def wrap_flash_interface(self, fn):
@@ -30,7 +31,11 @@ class FlashInterfaceViewBase(ABC):
         fn = self._inner.get_interface(impl, *args, **kwargs)
         if not isinstance(impl, str) or "flash" not in impl:
             return fn
-        return self.wrap_flash_interface(fn)
+        wrapped = self._wrapped.get(fn)
+        if wrapped is None:
+            wrapped = self.wrap_flash_interface(fn)
+            self._wrapped[fn] = wrapped
+        return wrapped
 
     def __getattr__(self, name):
         return getattr(self._inner, name)
@@ -75,12 +80,25 @@ def install_position_ids_stash(owner_cls, stash_targets) -> bool:
     if is_position_ids_stash_installed(owner_cls):
         return False
     original_forward = owner_cls.forward
-    signature = inspect.signature(original_forward)
+    params = list(inspect.signature(original_forward).parameters.values())
+    pos_idx: int | None = None
+    default_pos_ids = None
+    for idx, param in enumerate(params[1:]):
+        if param.name == "position_ids":
+            if param.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD):
+                pos_idx = idx
+            if param.default is not inspect.Parameter.empty:
+                default_pos_ids = param.default
+            break
 
     @functools.wraps(original_forward)
     def forward(self, *args, **kwargs):
-        bound = signature.bind(self, *args, **kwargs)
-        position_ids = bound.arguments.get("position_ids")
+        if "position_ids" in kwargs:
+            position_ids = kwargs["position_ids"]
+        elif pos_idx is not None and pos_idx < len(args):
+            position_ids = args[pos_idx]
+        else:
+            position_ids = default_pos_ids
         targets = stash_targets(self)
         for target in targets:
             setattr(target, _STASH_ATTR, position_ids)

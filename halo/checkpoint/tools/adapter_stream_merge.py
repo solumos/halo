@@ -149,6 +149,15 @@ class _ExpertLayer:
         if not self.pending:
             self.deltas = None
         # The gather's own arithmetic, so a merge-on-save and this agree bit for bit.
+        if (
+            delta.is_contiguous()
+            and delta._base is None
+            and delta.dtype == torch.float32
+            and base.dtype != torch.float64
+            and base.shape == delta.shape
+        ):
+            delta.add_(base)
+            return delta.to(base.dtype)
         return (base.float() + delta).to(base.dtype)
 
 
@@ -232,19 +241,39 @@ def _lora_layer(config: dict, module: str, adapter: _LinearAdapter, weight: torc
 
 def _linear_folds(config: dict, module: str, adapter: _LinearAdapter) -> dict[str, Fold]:
     """``{base key: fold}`` for one module's weight, and its bias where the adapter trained one."""
+    alpha, use_rslora, use_dora = _linear_scalars(config, module)
+    r = adapter.a.shape[0]
+    scaling = alpha / math.sqrt(r) if use_rslora else alpha / r
 
-    def fold_weight(weight: torch.Tensor) -> torch.Tensor:
-        layer = _lora_layer(config, module, adapter, weight, None)
-        return lora_folded(layer.get_base_layer().weight, [layer])
+    if use_dora:
+
+        def fold_weight(weight: torch.Tensor) -> torch.Tensor:
+            layer = _lora_layer(config, module, adapter, weight, None)
+            return lora_folded(layer.get_base_layer().weight, [layer])
+
+    else:
+
+        @torch.no_grad()
+        def fold_weight(weight: torch.Tensor) -> torch.Tensor:
+            delta = torch.mm(adapter.b, adapter.a).mul_(scaling)
+            # Matches PEFT Linear.get_delta_weight + lora_folded's in-place addition without mutating caller inputs.
+            if weight.dtype == torch.float32:
+                return delta.add_(weight)
+            folded = weight.detach().clone()
+            folded += delta
+            return folded
 
     folds = {f"{module}.weight": fold_weight}
     if adapter.b_bias is not None:
 
+        @torch.no_grad()
         def fold_bias(bias: torch.Tensor) -> torch.Tensor:
-            # Never read: only the bias folds, and an unwritten allocation costs no memory.
-            shell = torch.empty(bias.shape[0], adapter.a.shape[1])
-            layer = _lora_layer(config, module, adapter, shell, bias)
-            return lora_folded(layer.get_base_layer().bias, [layer])
+            delta = adapter.b_bias * scaling
+            if bias.dtype == torch.float32:
+                return delta.add_(bias)
+            folded = bias.detach().clone()
+            folded += delta
+            return folded
 
         folds[f"{module}.bias"] = fold_bias
     return folds
@@ -276,15 +305,16 @@ class _MergePlan:
 
 
 def _unmergeable_remedy(holds_expert_lora: bool) -> str:
-    """Where an adapter the streaming merge refuses folds instead. The in-memory merge writes a tied embedding pair
-    untied but drops native expert deltas, and ``merge_expert_lora_on_save`` refuses a LoRA on either half of the
+    """Where an adapter the streaming merge refuses folds instead. The in-memory merge writes a split tied embedding
+    pair untied but drops native expert deltas, and ``merge_expert_lora_on_save`` refuses a LoRA on either half of the
     pair."""
     if holds_expert_lora:
         return (
             "an adapter holding native expert LoRA has no in-memory merge, which would drop its expert deltas: train "
-            "with merge_expert_lora_on_save: true, whose gathered save folds both halves and writes a tied embedding "
-            "pair untied. That flag refuses a LoRA on either half of a tied pair, so list such a half in "
-            "lora_modules_to_save instead of lora_target_modules, or leave it out"
+            "with merge_expert_lora_on_save: true, whose gathered save folds both halves, writing a copy of one half "
+            "of a tied embedding pair untied and one copy both halves share tied. That flag refuses a LoRA on either "
+            "half of a tied pair, so list such a half in lora_modules_to_save instead of lora_target_modules, or "
+            "leave it out"
         )
     return "a dense adapter merges in memory with merge_peft_adapters.py without --streaming"
 
@@ -557,8 +587,9 @@ def _plan_merge(adapter_dir: str, config: dict, base_dir: str, trust_remote_code
     if tied_rewrites:
         raise ValueError(
             f"The adapter at {adapter_dir} rewrites {tied_rewrites}, which the base at {base_dir} ties to another "
-            f"tensor (tie_word_embeddings): the run computed the two with different weights, and the streaming merge, "
-            f"which keeps the base's keys and config, would write one weight for both; {remedy}."
+            f"tensor (tie_word_embeddings). The streaming merge keeps the base's keys and config, which hold one "
+            f"tensor for both halves, so it refuses a rewrite of either half, whether the run computed the two with "
+            f"different weights or from one copy both share (ensure_weight_tying); {remedy}."
         )
     neutralizes_sinks = _has_neutralized_sinks(adapter_dir)
     sinks = {key for key in base if is_sink_key(key)} if neutralizes_sinks else set()
