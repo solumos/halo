@@ -20,6 +20,7 @@ from halo.kernels.rms_norm import (
     fused_rms_norm,
     is_narrow_rms_norm,
     supports_fused_rms_norm,
+    supports_residual_add_rms_norm,
     uses_fused_rms_norm,
 )
 from halo.model_loading.liger.fused_modules import patch_liger_rms_norm
@@ -449,6 +450,18 @@ def test_dual_rms_bwd_hoisted_loads_has_zero_spills(capability):
     compiled = triton.compile(src, target=GPUTarget("cuda", capability, 32), options={"num_warps": 4})
     ptx = compiled.asm["ptx"]
     assert ".local" not in ptx, f"SM{capability} hoisted dual_rms bwd spilled to .local"
+
+
+def test_supports_residual_add_rms_norm_gemma_threshold(monkeypatch):
+    """Same-dtype Gemma residual+RMSNorm engages at >= 20 MiB (T=4096 @ H=2880) and skips T<=2048."""
+    monkeypatch.setattr("halo.kernels.rms_norm.supports_fused_rms_norm", lambda x, w: True)
+    w_bf16 = torch.empty(2880, dtype=torch.bfloat16, device="meta")
+    w_fp32 = torch.empty(2880, dtype=torch.float32, device="meta")
+    x_2k = torch.empty(1, 2048, 2880, dtype=torch.bfloat16, device="meta")
+    x_4k = torch.empty(1, 4096, 2880, dtype=torch.bfloat16, device="meta")
+    assert not supports_residual_add_rms_norm(x_2k, w_bf16, casting_mode="gemma")
+    assert supports_residual_add_rms_norm(x_4k, w_bf16, casting_mode="gemma")
+    assert supports_residual_add_rms_norm(x_2k, w_fp32, casting_mode="gemma")
 
 
 if __name__ == "__main__":
