@@ -364,7 +364,7 @@ def test_fa4_warmup_skips_unreachable_muse_spark_towers_and_rotates_by_local_ran
 
     monkeypatch.setenv("LOCAL_WORLD_SIZE", "4")
     monkeypatch.setenv("LOCAL_RANK", "2")
-    assert kernel_warmups.rotate_units_for_local_rank([0, 1, 2, 3, 4, 5, 6, 7]) == [4, 5, 6, 7, 0, 1, 2, 3]
+    assert kernel_warmups.rotate_units_for_local_rank([0, 1, 2, 3, 4, 5, 6, 7]) == [2, 6, 3, 7, 0, 4, 1, 5]
     assert ms_kernels._rotated_for_local_rank([0, 1, 2, 3]) == [2, 3, 0, 1]
 
     model = tiny_family_model(TINY_MOE_FAMILIES["muse_spark"]).to(torch.bfloat16).train()

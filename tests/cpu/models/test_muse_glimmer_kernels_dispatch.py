@@ -517,7 +517,9 @@ def test_warmup_hints_scope_prunes_fa4_varlen_and_vision_and_unpad_scatter_parit
     cot_sel = torch.randn_like(selected)
     (selected * cot_sel).sum().backward()
     expected_grad = torch.zeros_like(x)
-    expected_grad[:, tail_start:, :].reshape(6, 8)[kept_mask] = cot_sel
+    tail_grad = torch.zeros((2, keep_tail, 8), dtype=x.dtype)
+    tail_grad.reshape(6, 8)[kept_mask] = cot_sel
+    expected_grad[:, tail_start:, :] = tail_grad
     assert torch.equal(x_p.grad, expected_grad)
     with backend_setup.scoped_unpad_logits_to_keep(3, allow_packed_tail=True) as info:
         assert backend_setup.is_packed_unpad_tail_allowed() is True
