@@ -382,14 +382,14 @@ def test_fa4_warmup_skips_unreachable_muse_spark_towers_and_rotates_by_local_ran
     assert cute_r2.calls[0] != cute_r0.calls[0]
 
     # Trainable sinks strip learnable_sink inside _with_sink_grad and still run pack_gqa=0/1.
+    monkeypatch.setenv("LOCAL_RANK", "0")
+    monkeypatch.setenv("LOCAL_WORLD_SIZE", "1")
+    cute_sinks = install_compile_counting_cute(monkeypatch)
     gpt_model = tiny_family_model(TINY_MOE_FAMILIES["gpt_oss"]).to(torch.bfloat16).train()
     apply_sinks_policy(
         gpt_model, gpt_model.config, policy=SinksPolicy.TRAINABLE, attn_implementation="flash_attention_4"
     )
     gpt_model.config._attn_implementation = "flash_attention_4"
-    monkeypatch.setenv("LOCAL_RANK", "0")
-    monkeypatch.setenv("LOCAL_WORLD_SIZE", "1")
-    cute_sinks = install_compile_counting_cute(monkeypatch)
     warm_fa4_kernels(gpt_model, dtype=torch.bfloat16, device=torch.device("cpu"))
     dlse_packed = {key.packed_kv_heads for key in cute_sinks.compiled if key.backward and key.dlse}
     assert 0 in dlse_packed and any(h > 0 for h in dlse_packed)
