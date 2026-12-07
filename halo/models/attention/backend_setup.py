@@ -8,6 +8,7 @@ import inspect
 import logging
 import os
 import threading
+import weakref
 
 import torch
 from transformers import PreTrainedModel, masking_utils
@@ -47,7 +48,10 @@ _FA4_VARLEN_SOFTCAP_ATTR = "_halo_fa4_varlen_softcap_refusal"
 _UNPAD_MEMO_ATTR = "_halo_unpad_data"
 _FLASH_MASK_MEMO_ATTR = "_halo_flash_mask"
 _BOOL_MASK_MEMO_ATTR = "_halo_bool_mask"
+_ALL_ONES_MASK_MEMO_ATTR = "_halo_all_ones_mask"
+_RAW_MASK_REF_ATTR = "_halo_raw_mask_ref"
 _ASYNC_FLASH_MASK_ATTR = "_halo_async_flash_mask"
+_ASYNC_MASK_POOL_CAP = 8
 # On ``position_ids`` and 0-dim ``max_seqlen`` tensors, keyed on ``_version``.
 _PACKED_SEQ_MEMO_ATTR = "_halo_is_packed_sequence"
 _POSIDS_VARLEN_MEMO_ATTR = "_halo_posids_varlen"
@@ -55,10 +59,41 @@ _INT_SEQLEN_MEMO_ATTR = "_halo_int_seqlen_val"
 CUDNN_SDPA_HOPPER_ISSUE = "pytorch/pytorch#196678"
 # The cuDNN whose SM90 SDPA backward is fixed, as ``torch.backends.cudnn.version()`` spells 9.26.0.
 CUDNN_SDPA_HOPPER_FIXED_VERSION = 92600
-_ASYNC_MASK_POOL_CAP = 8
 
 _async_mask_pool_lock = threading.Lock()
 _async_mask_pinned_pool: dict[int, list[torch.Tensor]] = {}
+
+
+def _consume_async_all_ones(attention_mask: torch.Tensor) -> bool | None:
+    """Finish a pending side-stream all-ones probe on ``attention_mask`` without draining the main stream.
+    Records both positive and negative flash-mask results (when all-nonzero was proved) and returns whether the mask
+    is all-ones, or ``None`` when no matching probe was pending."""
+    version = attention_mask._version
+    async_probe = getattr(attention_mask, _ASYNC_FLASH_MASK_ATTR, None)
+    if async_probe is None or async_probe[0] != version:
+        return None
+    _, seq_len, dev_idx, host_flag, done_event, _ = async_probe
+    setattr(attention_mask, _ASYNC_FLASH_MASK_ATTR, None)
+    done_event.synchronize()
+    if host_flag.numel() == 2:
+        is_all_ones = bool(host_flag[0].item())
+        is_all_nonzero: bool | None = bool(host_flag[1].item())
+    else:
+        is_all_ones = bool(host_flag.item())
+        is_all_nonzero = is_all_ones if (attention_mask.dtype == torch.bool or is_all_ones) else None
+    with _async_mask_pool_lock:
+        pool = _async_mask_pinned_pool.setdefault(dev_idx, [])
+        if host_flag.numel() == 2 and host_flag.is_pinned() and len(pool) < _ASYNC_MASK_POOL_CAP:
+            pool.append(host_flag)
+    if is_all_ones:
+        setattr(attention_mask, _ALL_ONES_MASK_MEMO_ATTR, version)
+    if is_all_nonzero is not None and attention_mask.ndim == 2 and attention_mask.shape[1] == seq_len:
+        memo = getattr(attention_mask, _FLASH_MASK_MEMO_ATTR, None)
+        if memo is None or memo[0] != version:
+            memo = (version, {})
+            setattr(attention_mask, _FLASH_MASK_MEMO_ATTR, memo)
+        memo[1][seq_len] = None if is_all_nonzero else attention_mask
+    return is_all_ones
 
 
 def _cached_int_scalar(tensor: torch.Tensor) -> int:
@@ -186,22 +221,6 @@ def patch_transformers_flash_unpad_memo() -> None:
     flash_utils._get_unpad_data = memoized
 
 
-def _consume_async_flash_mask(attention_mask: torch.Tensor, version: int, kv_length: int) -> bool | None:
-    """Resolve an in-flight side-stream all-ones check for ``attention_mask`` if its version and length match."""
-    async_probe = getattr(attention_mask, _ASYNC_FLASH_MASK_ATTR, None)
-    if async_probe is None or async_probe[0] != version or async_probe[1] != kv_length:
-        return None
-    _, _, dev_idx, host_flag, done_event, _ = async_probe
-    setattr(attention_mask, _ASYNC_FLASH_MASK_ATTR, None)
-    done_event.synchronize()
-    is_all_ones = bool(host_flag.item())
-    with _async_mask_pool_lock:
-        pool = _async_mask_pinned_pool.setdefault(dev_idx, [])
-        if len(pool) < _ASYNC_MASK_POOL_CAP:
-            pool.append(host_flag)
-    return is_all_ones
-
-
 def patch_transformers_flash_mask_memo() -> None:
     """Memoize ``masking_utils.flash_attention_mask`` on ``attention_mask`` (keyed on ``(_version, kv_length)``) so a
     hybrid model alternating full and sliding-window layers avoids repeating the all-ones device sync and hands
@@ -247,13 +266,9 @@ def patch_transformers_flash_mask_memo() -> None:
             setattr(attention_mask, _FLASH_MASK_MEMO_ATTR, memo)
         cache = memo[1]
         if kv_length not in cache:
-            is_all_ones = _consume_async_flash_mask(attention_mask, version, kv_length)
-            if is_all_ones is True:
-                cache[kv_length] = None
-                return None
-            if is_all_ones is False and attention_mask.ndim == 2 and attention_mask.shape[1] == kv_length:
-                cache[kv_length] = attention_mask
-                return attention_mask
+            _consume_async_all_ones(attention_mask)
+            if kv_length in cache:
+                return cache[kv_length]
             cache[kv_length] = fn(
                 batch_size,
                 q_length,
@@ -275,67 +290,79 @@ def patch_transformers_flash_mask_memo() -> None:
 
 
 def resolve_flash_mask_check(attention_mask: torch.Tensor | None) -> tuple[torch.Tensor, torch.Tensor] | None:
-    """Launch ``bool_mask.all()`` asynchronously before a pre-model sync so ``ensure_flash_mask_memo`` can populate
-    the all-ones flash mask cache without adding a second mid-forward sync behind ``embed_tokens`` all-gather."""
+    """Launch an all-ones mask check asynchronously before a pre-model sync so ``ensure_flash_mask_memo`` can populate
+    both the flash-mask and recurrent-mask all-ones caches without a mid-forward sync behind ``embed_tokens``."""
     if (
         attention_mask is None
         or not torch.is_tensor(attention_mask)
         or not attention_mask.is_cuda
         or attention_mask.ndim != 2
+        or attention_mask.is_floating_point()
         or attention_mask.is_inference()
         or torch.cuda.get_sync_debug_mode() != 0
         or torch.cuda.is_current_stream_capturing()
+        or torch.compiler.is_compiling()
     ):
         return None
     if attention_mask.dtype == torch.bool:
-        bool_mask = attention_mask
-    else:
-        key = (attention_mask._version, attention_mask.device)
-        memo = getattr(attention_mask, _BOOL_MASK_MEMO_ATTR, None)
-        if memo is None or memo[0] != key:
-            memo = (key, attention_mask.to(dtype=torch.bool))
-            setattr(attention_mask, _BOOL_MASK_MEMO_ATTR, memo)
-        bool_mask = memo[1]
-    return bool_mask, bool_mask.all()
+        return attention_mask, attention_mask.all()
+    raw_version = attention_mask._version
+    key = (raw_version, attention_mask.device)
+    memo = getattr(attention_mask, _BOOL_MASK_MEMO_ATTR, None)
+    if memo is None or memo[0] != key:
+        memo = (key, attention_mask.to(dtype=torch.bool))
+        setattr(attention_mask, _BOOL_MASK_MEMO_ATTR, memo)
+    bool_mask = memo[1]
+    setattr(bool_mask, _RAW_MASK_REF_ATTR, (raw_version, weakref.ref(attention_mask)))
+    return bool_mask, (attention_mask == 1).all()
 
 
 def start_async_flash_mask_check(attention_mask: torch.Tensor | None, side_stream: torch.cuda.Stream) -> None:
-    """Launch ``attention_mask.all()`` + 1-byte pinned D2H on ``side_stream`` so flash mask resolution after
-    ``embed_tokens`` completes with zero pre-model main-stream drain. Caller must order ``side_stream`` after
-    ``attention_mask``'s producer."""
+    """Launch ``((attention_mask == 1).all(), attention_mask.all())`` + 2-byte pinned D2H on ``side_stream`` so both
+    :func:`patch_transformers_flash_mask_memo` and ``create_recurrent_attention_mask`` resolve masks after
+    ``embed_tokens`` with zero main-stream drain."""
     if (
         attention_mask is None
         or not torch.is_tensor(attention_mask)
         or attention_mask.device.type != "cuda"
         or attention_mask.ndim != 2
         or attention_mask.is_floating_point()
-        or attention_mask.is_complex()
         or attention_mask.is_inference()
-        or torch.compiler.is_compiling()
         or torch.cuda.get_sync_debug_mode() != 0
         or torch.cuda.is_current_stream_capturing()
+        or torch.compiler.is_compiling()
     ):
         return
     version = attention_mask._version
     seq_len = attention_mask.shape[1]
+    if getattr(attention_mask, _ALL_ONES_MASK_MEMO_ATTR, None) == version:
+        return
     memo = getattr(attention_mask, _FLASH_MASK_MEMO_ATTR, None)
     if memo is not None and memo[0] == version and seq_len in memo[1]:
+        return
+    existing_probe = getattr(attention_mask, _ASYNC_FLASH_MASK_ATTR, None)
+    if existing_probe is not None and existing_probe[0] == version:
         return
     dev_idx = attention_mask.device.index or 0
     with _async_mask_pool_lock:
         pool = _async_mask_pinned_pool.setdefault(dev_idx, [])
-        host_flag = pool.pop() if pool else torch.empty((), dtype=torch.bool, pin_memory=True)
+        host_flags = pool.pop() if pool else torch.empty((2,), dtype=torch.bool, pin_memory=True)
     done_event = torch.cuda.Event()
+    side_stream.wait_stream(torch.cuda.current_stream(attention_mask.device))
     with torch.cuda.stream(side_stream):
         attention_mask.record_stream(side_stream)
-        mask_all = attention_mask.all()
-        host_flag.copy_(mask_all, non_blocking=True)
+        if attention_mask.dtype == torch.bool:
+            mask_all = attention_mask.all()
+            dev_flags = torch.stack((mask_all, mask_all))
+        else:
+            dev_flags = torch.stack(((attention_mask == 1).all(), attention_mask.all()))
+        host_flags.copy_(dev_flags, non_blocking=True)
         done_event.record(side_stream)
-    setattr(attention_mask, _ASYNC_FLASH_MASK_ATTR, (version, seq_len, dev_idx, host_flag, done_event, mask_all))
+    setattr(attention_mask, _ASYNC_FLASH_MASK_ATTR, (version, seq_len, dev_idx, host_flags, done_event, dev_flags))
 
 
 def ensure_flash_mask_memo(bool_mask: torch.Tensor, mask_all: torch.Tensor) -> None:
-    """Record an all-ones 2-D flash mask in ``_FLASH_MASK_MEMO_ATTR`` after ``mask_all`` has synced."""
+    """Record an all-ones 2-D mask in both flash and recurrent mask caches after ``mask_all`` has synced."""
     if bool(mask_all):
         version = bool_mask._version
         memo = getattr(bool_mask, _FLASH_MASK_MEMO_ATTR, None)
@@ -343,6 +370,13 @@ def ensure_flash_mask_memo(bool_mask: torch.Tensor, mask_all: torch.Tensor) -> N
             memo = (version, {})
             setattr(bool_mask, _FLASH_MASK_MEMO_ATTR, memo)
         memo[1][bool_mask.shape[1]] = None
+        setattr(bool_mask, _ALL_ONES_MASK_MEMO_ATTR, version)
+        raw_entry = getattr(bool_mask, _RAW_MASK_REF_ATTR, None)
+        if raw_entry is not None:
+            raw_version, raw_ref = raw_entry
+            raw_mask = raw_ref()
+            if raw_mask is not None and not raw_mask.is_inference() and raw_mask._version == raw_version:
+                setattr(raw_mask, _ALL_ONES_MASK_MEMO_ATTR, raw_version)
 
 
 def is_memoized_all_ones_mask(attention_mask: torch.Tensor | None) -> bool:
@@ -356,25 +390,21 @@ def is_memoized_all_ones_mask(attention_mask: torch.Tensor | None) -> bool:
         or attention_mask.is_inference()
     ):
         return False
-    seq_len = attention_mask.shape[1]
     version = attention_mask._version
-    candidates: list[torch.Tensor] = [attention_mask]
-    bool_memo = getattr(attention_mask, _BOOL_MASK_MEMO_ATTR, None)
-    if bool_memo is not None and bool_memo[0] == (version, attention_mask.device):
-        candidates.append(bool_memo[1])
-    for candidate in candidates:
-        memo = getattr(candidate, _FLASH_MASK_MEMO_ATTR, None)
-        if memo is not None and memo[0] == candidate._version and seq_len in memo[1] and memo[1][seq_len] is None:
-            return True
-    is_all_ones = _consume_async_flash_mask(attention_mask, version, seq_len)
-    if is_all_ones is not None:
+    if getattr(attention_mask, _ALL_ONES_MASK_MEMO_ATTR, None) == version:
+        return True
+    if attention_mask.dtype == torch.bool:
+        seq_len = attention_mask.shape[1]
         memo = getattr(attention_mask, _FLASH_MASK_MEMO_ATTR, None)
-        if memo is None or memo[0] != version:
-            memo = (version, {})
-            setattr(attention_mask, _FLASH_MASK_MEMO_ATTR, memo)
-        memo[1][seq_len] = None if is_all_ones else attention_mask
-        return is_all_ones
-    return False
+        if memo is not None and memo[0] == version and seq_len in memo[1] and memo[1][seq_len] is None:
+            return True
+    return _consume_async_all_ones(attention_mask) is True
+
+
+def mark_all_ones_mask(attention_mask: torch.Tensor) -> None:
+    """Record that ``attention_mask`` is all-ones at its current tensor version."""
+    if torch.is_tensor(attention_mask) and not attention_mask.is_inference():
+        setattr(attention_mask, _ALL_ONES_MASK_MEMO_ATTR, attention_mask._version)
 
 
 def _with_varlen_softcap_refusal(fn, varlen: bool):
@@ -477,12 +507,32 @@ def patch_transformers_packed_sequence_probe() -> None:
                 and not attention_mask.is_inference()
                 and (attention_mask.dtype != torch.bool or attention_mask.device != inputs_embeds.device)
             ):
-                key = (attention_mask._version, inputs_embeds.device)
+                all_ones = is_memoized_all_ones_mask(attention_mask)
+                raw_version = attention_mask._version
+                seq_len = attention_mask.shape[1]
+                raw_flash_memo = getattr(attention_mask, _FLASH_MASK_MEMO_ATTR, None)
+                raw_has_flash_entry = (
+                    raw_flash_memo is not None and raw_flash_memo[0] == raw_version and seq_len in raw_flash_memo[1]
+                )
+                key = (raw_version, inputs_embeds.device)
                 memo = getattr(attention_mask, _BOOL_MASK_MEMO_ATTR, None)
                 if memo is None or memo[0] != key:
                     memo = (key, attention_mask.to(device=inputs_embeds.device, dtype=torch.bool))
                     setattr(attention_mask, _BOOL_MASK_MEMO_ATTR, memo)
-                attention_mask = memo[1]
+                bool_mask = memo[1]
+                if all_ones or raw_has_flash_entry:
+                    b_ver = bool_mask._version
+                    f_memo = getattr(bool_mask, _FLASH_MASK_MEMO_ATTR, None)
+                    if f_memo is None or f_memo[0] != b_ver:
+                        f_memo = (b_ver, {})
+                        setattr(bool_mask, _FLASH_MASK_MEMO_ATTR, f_memo)
+                    if all_ones or (raw_has_flash_entry and raw_flash_memo[1][seq_len] is None):
+                        f_memo[1][seq_len] = None
+                    elif raw_has_flash_entry and raw_flash_memo[1][seq_len] is attention_mask:
+                        f_memo[1][seq_len] = bool_mask
+                    if all_ones:
+                        setattr(bool_mask, _ALL_ONES_MASK_MEMO_ATTR, b_ver)
+                attention_mask = bool_mask
         return fn(config, inputs_embeds, attention_mask, cache, position_ids, layer_idx, encoder_hidden_states)
 
     expected, found = inspect.signature(preprocess).parameters, inspect.signature(fn).parameters

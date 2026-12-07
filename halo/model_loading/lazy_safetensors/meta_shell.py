@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import inspect
 import logging
 import os
@@ -15,6 +16,8 @@ from transformers.dynamic_module_utils import get_class_from_dynamic_module
 
 from halo.model_loading.dtype import resolve_load_dtype
 from halo.model_loading.model_preparation import find_generation_config
+from halo.models.introspection.config_access import config_sources
+from halo.models.introspection.model_classes import mapped_model_class
 from halo.models.introspection.param_roles import fp32_pin_matches
 
 logger = logging.getLogger(__name__)
@@ -83,7 +86,7 @@ def _instantiate_from_config_on_meta(model_class, config, dtype, trust_remote_co
         factory = model_class._from_config
     try:
         with init_empty_weights(include_buffers=False):
-            model = factory(config, **kwargs)
+            model = factory(copy.deepcopy(config), **kwargs)
     except Exception as e:
         if isinstance(e, ValueError) and any(
             frame.name == _ATTN_IMPLEMENTATION_CHECK for frame in traceback.extract_tb(e.__traceback__)
@@ -97,6 +100,10 @@ def _instantiate_from_config_on_meta(model_class, config, dtype, trust_remote_co
         raise MetaShellBuildError(
             f"Could not build a config-only meta-device shell for {model_class.__name__} ({type(e).__name__}: {e})."
         ) from e
+    # init_empty_weights intercepts register_parameter and breaks weight tying performed inside __init__/post_init;
+    # re-tie outside the context so tied shells share one meta Parameter just like from_pretrained(device_map="meta").
+    if hasattr(model, "tie_weights"):
+        model.tie_weights()
     _apply_fp32_dtype_plan(model, dtype)
     return model
 
@@ -165,6 +172,7 @@ def _try_graft_from_leaf_module(model: nn.Module, module_name: str, attrs: list[
     if (
         isinstance(module, PreTrainedModel)
         or next(module.parameters(), None) is not None
+        or next(module.children(), None) is not None
         or getattr(module, "layer_idx", None) is not None
     ):
         return attrs
@@ -278,6 +286,24 @@ def _materialize_nonpersistent_buffers_from_config_twin(
     )
 
 
+def _has_quantization_config(config) -> bool:
+    """True when ``config`` or any nested sub-config (text, vision, audio, etc.) declares ``quantization_config``."""
+    stack = list(config_sources(config))
+    seen: set[int] = set()
+    while stack:
+        level = stack.pop()
+        if level is None or id(level) in seen:
+            continue
+        seen.add(id(level))
+        if getattr(level, "quantization_config", None) is not None:
+            return True
+        for name in getattr(level, "sub_configs", None) or ():
+            sub = getattr(level, name, None)
+            if sub is not None:
+                stack.append(sub)
+    return False
+
+
 def _supports_config_only_meta_shell(
     model_name_or_path: str,
     model_class,
@@ -285,22 +311,26 @@ def _supports_config_only_meta_shell(
     trust_remote_code: bool,
     model_kwargs: dict,
 ) -> bool:
-    """True for a local sharded unquantized safetensors checkpoint whose class uses standard HF loading, so
+    """True for a local sharded unquantized safetensors checkpoint whose concrete class uses standard HF loading, so
     building the meta shell from ``config`` skips opening every shard and stranding non-persistent buffers."""
     if (
         trust_remote_code
-        or getattr(config, "quantization_config", None) is not None
+        or _has_quantization_config(config)
         or not os.path.isdir(model_name_or_path)
         or not os.path.isfile(os.path.join(model_name_or_path, "model.safetensors.index.json"))
         or (set(model_kwargs) - {"attn_implementation", "revision"})
     ):
         return False
     if getattr(model_class, "from_config", None) is not None:
-        return getattr(model_class, "__module__", "").startswith("transformers.")
+        if not getattr(model_class, "__module__", "").startswith("transformers."):
+            return False
+        concrete = mapped_model_class(config, model_class)
+    else:
+        concrete = model_class
     return (
-        isinstance(model_class, type)
-        and issubclass(model_class, PreTrainedModel)
-        and getattr(model_class.from_pretrained, "__func__", None) is PreTrainedModel.from_pretrained.__func__
+        isinstance(concrete, type)
+        and issubclass(concrete, PreTrainedModel)
+        and getattr(concrete.from_pretrained, "__func__", None) is PreTrainedModel.from_pretrained.__func__
     )
 
 
@@ -326,21 +356,24 @@ def instantiate_on_meta(
     """Instantiate on meta at the run's ``dtype``. Local sharded unquantized checkpoints with standard HF classes
     build directly from ``config`` (skipping shard opens and buffer grafting); other checkpoints try
     ``from_pretrained(device_map="meta")`` first and fall back to ``config`` on failure."""
-    model_class = _resolve_remote_code_class(model_class, config, trust_remote_code, model_kwargs.get("revision"))
+    revision = model_kwargs.get("revision")
+    model_class = _resolve_remote_code_class(model_class, config, trust_remote_code, revision)
     dtype = resolve_load_dtype(dtype, config)
     if not config_only and _supports_config_only_meta_shell(
         model_name_or_path, model_class, config, trust_remote_code, model_kwargs
     ):
+        config_kwargs = {k: v for k, v in model_kwargs.items() if k != "revision"}
         try:
-            model = _instantiate_from_config_on_meta(model_class, config, dtype, trust_remote_code, **model_kwargs)
+            model = _instantiate_from_config_on_meta(model_class, config, dtype, trust_remote_code, **config_kwargs)
         except MetaShellBuildError as e:
             logger.warning(
                 f"Config-only meta shell fast path failed for {model_class.__name__} ({e}); "
                 f"falling back to from_pretrained(device_map='meta')."
             )
         else:
+            model.eval()
             _apply_shell_path_metadata(model, model_name_or_path)
-            _restore_checkpoint_generation_config(model, model_name_or_path, model_kwargs.get("revision"))
+            _restore_checkpoint_generation_config(model, model_name_or_path, revision)
             return model
     if not config_only:
         try:
@@ -363,6 +396,7 @@ def instantiate_on_meta(
             )
             return model
     model = _instantiate_from_config_on_meta(model_class, config, dtype, trust_remote_code, **model_kwargs)
+    model.eval()
     _apply_shell_path_metadata(model, model_name_or_path)
-    _restore_checkpoint_generation_config(model, model_name_or_path, model_kwargs.get("revision"))
+    _restore_checkpoint_generation_config(model, model_name_or_path, revision)
     return model

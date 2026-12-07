@@ -1,6 +1,8 @@
 """How the EP/PP lazy loaders build their meta-device shell. It carries the run's dtype, and the fallback builds from
 config alone: ``from_pretrained`` under a meta context still streams the checkpoint into host RAM."""
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 from transformers import (
@@ -332,7 +334,8 @@ def test_ancestor_config_leaf_graft_skips_sub_twin_build(monkeypatch):
 
 def test_sharded_local_checkpoint_skips_from_pretrained_meta_load(monkeypatch, tmp_path, config):
     """A local sharded unquantized safetensors checkpoint builds its meta shell directly from config without
-    calling ``from_pretrained(device_map='meta')``, keeping real buffers and ``name_or_path`` metadata."""
+    calling ``from_pretrained(device_map='meta')``, keeping real buffers, ``name_or_path``, and caller config
+    immutability, while refusing concrete classes that override ``from_pretrained`` or carry nested quant configs."""
     torch.manual_seed(0)
     GptOssForCausalLM(config).to(torch.bfloat16).save_pretrained(
         tmp_path, safe_serialization=True, max_shard_size="1KB"
@@ -343,13 +346,62 @@ def test_sharded_local_checkpoint_skips_from_pretrained_meta_load(monkeypatch, t
         raise AssertionError("from_pretrained must not run for a local sharded unquantized checkpoint")
 
     monkeypatch.setattr(AutoModelForCausalLM, "from_pretrained", forbid_from_pretrained)
+    orig_attn = getattr(config, "_attn_implementation", None)
     shell = instantiate_on_meta(
-        str(tmp_path), AutoModelForCausalLM, config, dtype=torch.bfloat16, trust_remote_code=False
+        str(tmp_path),
+        AutoModelForCausalLM,
+        config,
+        dtype=torch.bfloat16,
+        trust_remote_code=False,
+        attn_implementation="eager",
+        revision="main",
     )
     assert all(p.is_meta for p in shell.parameters())
     assert all(not b.is_meta for b in shell.buffers())
+    assert not shell.training
     assert shell.name_or_path == str(tmp_path)
     assert shell.config._name_or_path == str(tmp_path)
+    assert getattr(config, "_attn_implementation", None) == orig_attn
+
+    # Tied-embedding sharded checkpoint must preserve shared input/output embedding Parameter identity on meta.
+    tied_dir = tmp_path / "tied"
+    tied_cfg = LlamaConfig(
+        hidden_size=16,
+        intermediate_size=32,
+        num_hidden_layers=1,
+        num_attention_heads=2,
+        num_key_value_heads=2,
+        vocab_size=32,
+        tie_word_embeddings=True,
+        dtype=torch.bfloat16,
+    )
+    LlamaForCausalLM(tied_cfg).to(torch.bfloat16).save_pretrained(
+        tied_dir, safe_serialization=True, max_shard_size="1KB"
+    )
+    tied_shell = instantiate_on_meta(
+        str(tied_dir), AutoModelForCausalLM, tied_cfg, dtype=torch.bfloat16, trust_remote_code=False
+    )
+    assert tied_shell.get_output_embeddings().weight is tied_shell.get_input_embeddings().weight
+
+    # Concrete class overriding from_pretrained must NOT take the config-only shortcut.
+    class _CustomLoadModel(GptOssForCausalLM):
+        @classmethod
+        def from_pretrained(cls, *args, **kwargs):
+            return super().from_pretrained(*args, **kwargs)
+
+    monkeypatch.setattr(meta_shell, "mapped_model_class", lambda cfg, *cls: _CustomLoadModel)
+    assert not meta_shell._supports_config_only_meta_shell(str(tmp_path), AutoModelForCausalLM, config, False, {})
+
+    # Composite config with nested quantization_config (on text or non-text sub-config) must NOT take shortcut.
+    nested_quant = SimpleNamespace(
+        get_text_config=lambda: SimpleNamespace(quantization_config={"quant_method": "fp8"})
+    )
+    assert not meta_shell._supports_config_only_meta_shell(str(tmp_path), GptOssForCausalLM, nested_quant, False, {})
+    vision_quant = SimpleNamespace(
+        sub_configs={"vision_config": object},
+        vision_config=SimpleNamespace(quantization_config={"quant_method": "fp8"}),
+    )
+    assert not meta_shell._supports_config_only_meta_shell(str(tmp_path), GptOssForCausalLM, vision_quant, False, {})
 
 
 if __name__ == "__main__":

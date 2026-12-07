@@ -261,9 +261,10 @@ def test_hybrid_full_and_sliding_shares_one_flash_mask_and_unpad_derivation(flas
     assert all(torch.equal(memo.grads[name], grad) for name, grad in base.grads.items())
 
 
-def test_async_flash_mask_negative_result_is_memoized_without_resync(flash_path):
-    """When ``is_memoized_all_ones_mask`` consumes a False async probe on a padded batch, it caches the negative
-    result so the subsequent ``flash_attention_mask`` call does not run a second ``all()`` check."""
+def test_async_flash_mask_negative_result_propagates_to_bool_mask_and_guards_nonbinary_ints(flash_path):
+    """Consuming a negative 2-flag async probe caches the negative flash-mask result on both the raw int64 mask and
+    the cached bool cast through ``create_causal_mask``, while a non-binary all-nonzero int mask ``[1, 2]`` caches
+    ``None`` (all-nonzero) instead of a false negative."""
     orig = masking_utils.flash_attention_mask
     calls = 0
 
@@ -274,18 +275,60 @@ def test_async_flash_mask_negative_result_is_memoized_without_resync(flash_path)
         return orig(*args, **kwargs)
 
     masking_utils.flash_attention_mask = counted
+    masking_utils.ALL_MASK_ATTENTION_FUNCTIONS._global_mapping[FA2] = counted
     patch_transformers_flash_mask_memo()
+    patch_transformers_packed_sequence_probe()
 
     class _FakeDoneEvent:
         def synchronize(self) -> None:
             pass
 
+    cfg = type("Cfg", (), {"_attn_implementation": FA2, "sliding_window": None})()
+    embeds = torch.zeros(2, 4, 8)
+    pos_ids = torch.arange(4).unsqueeze(0).expand(2, 4)
+
+    # Negative control: an unprobed padded int64 mask reaches counted flash_attention_mask once.
+    unprobed = torch.tensor([[1, 1, 1, 0], [1, 1, 0, 0]], dtype=torch.long)
+    masking_utils.create_causal_mask(
+        config=cfg, inputs_embeds=embeds, attention_mask=unprobed, cache=None, position_ids=pos_ids
+    )
+    assert calls == 1, f"negative control must hit counted flash_attention_mask once, got {calls}"
+
+    # 1. Padded int64 mask with 2-flag [all_ones=False, all_nonzero=False] -> propagates negative memo onto bool_mask.
     padded = torch.tensor([[1, 1, 1, 0], [1, 1, 0, 0]], dtype=torch.long)
-    padded._halo_async_flash_mask = (padded._version, 4, 0, torch.tensor(False), _FakeDoneEvent(), None)
+    padded._halo_async_flash_mask = (
+        padded._version,
+        4,
+        0,
+        torch.tensor([False, False], dtype=torch.bool),
+        _FakeDoneEvent(),
+        None,
+    )
     assert is_memoized_all_ones_mask(padded) is False
-    out = masking_utils.flash_attention_mask(2, 4, 4, attention_mask=padded)
-    assert out is padded
-    assert calls == 0, f"expected negative memo hit with 0 upstream calls, got {calls}"
+    out = masking_utils.create_causal_mask(
+        config=cfg, inputs_embeds=embeds, attention_mask=padded, cache=None, position_ids=pos_ids
+    )
+    assert torch.is_tensor(out) and out.dtype == torch.bool and torch.equal(out, padded.bool())
+    assert calls == 1, f"expected negative memo propagation with 0 extra upstream calls, got {calls - 1}"
+
+    # 2. Non-binary all-nonzero int64 mask [[1, 2, 1, 1]] has [all_ones=False, all_nonzero=True]:
+    # is_memoized_all_ones_mask stays False before and after create_causal_mask, yet flash_attention_mask returns None.
+    nonbinary = torch.tensor([[1, 2, 1, 1], [1, 1, 1, 1]], dtype=torch.long)
+    nonbinary._halo_async_flash_mask = (
+        nonbinary._version,
+        4,
+        0,
+        torch.tensor([False, True], dtype=torch.bool),
+        _FakeDoneEvent(),
+        None,
+    )
+    assert is_memoized_all_ones_mask(nonbinary) is False
+    out_nb = masking_utils.create_causal_mask(
+        config=cfg, inputs_embeds=embeds, attention_mask=nonbinary, cache=None, position_ids=pos_ids
+    )
+    assert out_nb is None
+    assert is_memoized_all_ones_mask(nonbinary) is False
+    assert calls == 1, f"expected all-nonzero memo hit with 0 extra upstream calls, got {calls - 1}"
 
 
 if __name__ == "__main__":
