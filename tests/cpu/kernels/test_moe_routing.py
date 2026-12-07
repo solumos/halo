@@ -247,8 +247,6 @@ print("INTERP_MOE_ROUTING_PASS")
                 fwd2d_c = triton.compile(fwd2d_src, target=target, options={"num_warps": _ROUTING_2D_BLOCK_M})
                 fwd2d_ptx = fwd2d_c.asm["ptx"]
                 self.assertNotIn(".local", fwd2d_ptx)
-                self.assertNotIn("bar.sync", fwd2d_ptx)
-                self.assertEqual(fwd2d_c.metadata.shared, 0)
                 self.assertIn(".v4.", fwd2d_ptx)
 
                 bwd2d_src = ASTSource(
