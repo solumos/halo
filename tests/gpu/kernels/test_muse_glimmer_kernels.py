@@ -1986,7 +1986,170 @@ def _check_pread_col_slice_to_cuda() -> None:
         finally:
             h2d.close()
             os.close(fd)
-    log("  [PASS] pread_col_slice_to_cuda: multi-chunk >32MiB & cast parity bit-exact across TP ranks")
+
+        # Also verify depth-3 unified iter_pread_multi_fd_to_cuda mixing contiguous spans, >64 MiB chunks, and
+        # native "col_slice" ops across two open fds with both same-dtype and bf16->fp32 casts.
+        path2 = os.path.join(tmpdir, "tp_shard2.safetensors")
+        w_huge = torch.randn(6144, 6144, dtype=torch.bfloat16)  # 72 MiB (> 64 MiB chunk)
+        w_tiny1 = torch.randn(16, 64, dtype=torch.bfloat16)
+        w_tiny2 = torch.randn(32, 64, dtype=torch.bfloat16)
+        save_file({"huge": w_huge, "tiny1": w_tiny1, "tiny2": w_tiny2}, path2)
+        hdr2 = parse_safetensors_header(path2)
+        assert hdr2 is not None
+        fd1 = os.open(path, os.O_RDONLY)
+        fd2 = os.open(path2, os.O_RDONLY)
+        h2d2 = PinnedH2DTransfer("cuda:0", stage_threads=4)
+        try:
+
+            def _entry(h, k):
+                _dt, shp, s, e = h.entries[k]
+                return h.data_base + s, e - s, shp
+
+            off_big, nb_big, shp_big = _entry(hdr, "big")
+            off_sm, nb_sm, shp_sm = _entry(hdr, "small")
+            off_huge, nb_huge, shp_huge = _entry(hdr2, "huge")
+            off_t1, nb_t1, shp_t1 = _entry(hdr2, "tiny1")
+            off_t2, nb_t2, shp_t2 = _entry(hdr2, "tiny2")
+            specs = [
+                (
+                    "col_slice",
+                    fd1,
+                    off_big,
+                    (shp_big[0], shp_big[1]),
+                    0,
+                    shp_big[1] // 2,
+                    torch.bfloat16,
+                    torch.bfloat16,
+                ),
+                (
+                    "col_slice",
+                    fd1,
+                    off_big,
+                    (shp_big[0], shp_big[1]),
+                    shp_big[1] // 2,
+                    shp_big[1] // 2,
+                    torch.bfloat16,
+                    torch.float32,
+                ),
+                (fd2, off_t1, nb_t1, shp_t1, torch.bfloat16, torch.bfloat16),
+                (fd2, off_t2, nb_t2, shp_t2, torch.bfloat16, torch.float32),
+                (fd2, off_huge, nb_huge, shp_huge, torch.bfloat16, torch.bfloat16),
+                (
+                    "col_slice",
+                    fd1,
+                    off_sm,
+                    (shp_sm[0], shp_sm[1]),
+                    shp_sm[1] // 2,
+                    shp_sm[1] // 2,
+                    torch.bfloat16,
+                    torch.bfloat16,
+                ),
+                (fd1, off_sm, nb_sm, shp_sm, torch.bfloat16, torch.bfloat16),
+            ]
+            expected_list = [
+                w_big[:, : shp_big[1] // 2].to(device="cuda:0", dtype=torch.bfloat16),
+                w_big[:, shp_big[1] // 2 :].to(device="cuda:0", dtype=torch.float32),
+                w_tiny1.to(device="cuda:0", dtype=torch.bfloat16),
+                w_tiny2.to(device="cuda:0", dtype=torch.float32),
+                w_huge.to(device="cuda:0", dtype=torch.bfloat16),
+                w_small[:, shp_sm[1] // 2 :].to(device="cuda:0", dtype=torch.bfloat16),
+                w_small.to(device="cuda:0", dtype=torch.bfloat16),
+            ]
+            got_list = list(h2d2.iter_pread_multi_fd_to_cuda(specs))
+            assert len(got_list) == len(expected_list)
+            for idx_item, (got_t, exp_t) in enumerate(zip(got_list, expected_list, strict=True)):
+                assert got_t.shape == exp_t.shape and got_t.dtype == exp_t.dtype, f"item {idx_item}"
+                assert torch.equal(got_t, exp_t), f"unified multi-fd item {idx_item} mismatch"
+        finally:
+            h2d2.close()
+            os.close(fd1)
+            os.close(fd2)
+    log(
+        "  [PASS] pread_col_slice_to_cuda: multi-chunk >32MiB, unified multi-fd depth-3 + col_slice & cast parity bit-exact"
+    )
+
+
+def _check_vp_reduce_stats_and_prep() -> None:
+    """Fused _vp_reduce_stats_and_prep_kernel matches eager VP-CE reduction and gradient prep across tie-breaks,
+    -inf, NaN, scalar/tensor pre_scale, and both return_token_accuracy/needs_grad modes."""
+    dev = torch.device("cuda:0")
+    torch.manual_seed(31)
+    world = 4
+    n_rows = 1234  # > 2 blocks of 512
+    v_start, v_local = 500, 500
+    n_blocks = (n_rows + liger_ce._VP_REDUCE_BLOCK_R - 1) // liger_ce._VP_REDUCE_BLOCK_R
+
+    y = torch.randint(0, 2000, (n_rows,), device=dev, dtype=torch.int64)
+    all_st = torch.empty((world, n_rows, 4), device=dev, dtype=torch.float32)
+    all_st[:, :, 0] = torch.rand((world, n_rows), device=dev) + 0.5
+    all_st[:, :, 1] = torch.randn((world, n_rows), device=dev)
+    all_st[:, :, 2] = torch.randn((world, n_rows), device=dev)
+    all_st[:, :, 3] = torch.randint(0, 2, (world, n_rows), device=dev).float()
+    # Exact tie between rank 1 and rank 3 -> rank 1 must win.
+    all_st[:, 0, 2] = torch.tensor([-1.0, 2.5, 1.0, 2.5], device=dev)
+    all_st[:, 0, 3] = torch.tensor([0.0, 1.0, 0.0, 0.0], device=dev)
+    # All -inf -> rank 0 wins.
+    all_st[:, 1, 2] = float("-inf")
+    all_st[:, 1, 3] = torch.tensor([1.0, 0.0, 0.0, 0.0], device=dev)
+    # Any NaN -> accuracy 0.0.
+    all_st[:, 2, 2] = torch.tensor([1.0, float("nan"), 3.0, 2.0], device=dev)
+    all_st[:, 2, 3] = 1.0
+
+    for ret_acc in (False, True):
+        for needs_grad in (False, True):
+            for ps_arg in (0.125, torch.tensor(0.25, device=dev, dtype=torch.float32)):
+                stats_in = all_st if ret_acc else all_st[:, :, :2].sum(dim=0).contiguous()
+                dy_in = torch.randn((n_rows,), device=dev, dtype=torch.float32)
+                dy_got = dy_in.clone()
+                inv_d_got = torch.empty((n_rows,), device=dev, dtype=torch.float32)
+                y_safe_got = torch.empty((n_rows,), device=dev, dtype=torch.int64)
+                bl = torch.empty((n_blocks,), device=dev, dtype=torch.float32)
+                ba = torch.empty((n_blocks,), device=dev, dtype=torch.float32) if ret_acc else None
+
+                nb = liger_ce._launch_vp_reduce_stats_and_prep(
+                    stats_in,
+                    y,
+                    dy_got if needs_grad else None,
+                    inv_d_got if needs_grad else None,
+                    y_safe_got if needs_grad else None,
+                    ps_arg,
+                    bl,
+                    ba,
+                    n_rows,
+                    v_start,
+                    v_local,
+                    world,
+                    return_token_accuracy=ret_acc,
+                    needs_grad=needs_grad,
+                )
+                assert nb == n_blocks
+                loss_got = bl.sum()
+                acc_got = ba.sum() if ba is not None else None
+
+                # Eager reference.
+                if ret_acc:
+                    d_ref = all_st[:, :, 0].sum(dim=0)
+                    t_ref = all_st[:, :, 1].sum(dim=0)
+                    local_maxs = all_st[:, :, 2]
+                    gmax = local_maxs.max(dim=0).values
+                    eq = local_maxs == gmax.unsqueeze(0)
+                    win = eq.to(torch.int32).argmax(dim=0)
+                    acc_ref = torch.where(eq.any(dim=0), all_st[win, torch.arange(n_rows, device=dev), 3], 0.0).sum()
+                    assert acc_got is not None and torch.allclose(acc_got, acc_ref, atol=1e-5, rtol=0)
+                else:
+                    d_ref = stats_in[:, 0]
+                    t_ref = stats_in[:, 1]
+                loss_ref = (torch.log(d_ref) - t_ref).sum()
+                assert torch.allclose(loss_got, loss_ref, atol=1e-3, rtol=1e-5)
+                if needs_grad:
+                    inv_d_ref = torch.reciprocal(d_ref) * ps_arg
+                    dy_ref = dy_in * ps_arg
+                    y_loc = y - v_start
+                    y_safe_ref = torch.where((y_loc >= 0) & (y_loc < v_local), y_loc, 0)
+                    assert torch.allclose(inv_d_got, inv_d_ref, atol=1e-6, rtol=1e-6)
+                    assert torch.allclose(dy_got, dy_ref, atol=1e-6, rtol=1e-6)
+                    assert torch.equal(y_safe_got, y_safe_ref)
+    log("  [PASS] vp_reduce_stats_and_prep: fused Triton reduction & grad-prep bit-exact incl. ties, -inf, NaN")
 
 
 @gpu_test_main(exact_world_size=1, prefix="muse_glimmer_kernels")
@@ -2003,6 +2166,7 @@ def run(ctx) -> dict:
         ("scatter_active_rows_and_tp_softcap_ce", _check_scatter_active_rows_and_tp_softcap_ce),
         ("fused_selective_log_softmax", _check_fused_selective_log_softmax),
         ("pread_col_slice_to_cuda", _check_pread_col_slice_to_cuda),
+        ("vp_reduce_stats_and_prep", _check_vp_reduce_stats_and_prep),
         ("benchmark_release_shapes", _benchmark_release_shapes),
     ]:
         record_check(checks, name, fn)

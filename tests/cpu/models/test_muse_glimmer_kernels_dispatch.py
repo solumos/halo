@@ -38,7 +38,9 @@ from halo.model_loading.liger.cross_entropy import (
 from halo.models import head_transform, kernel_warmups
 from halo.models.attention import backend_setup
 from halo.models.attention.backend_setup import mark_all_ones_mask, warm_fa4_kernels
+from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX
 from halo.models.attention.layout import TP_OUTPUT_SHARD_SIZE_ATTR
+from halo.models.attention.sdpa_flex_sliding import SDPA_FLEX_SLIDING
 from halo.models.families import muse_glimmer as family
 from halo.models.gradient_checkpointing import scoped_checkpoint_func
 from halo.models.head_transform import HeadTransform
@@ -410,14 +412,14 @@ def test_fast_sharded_cpu_load_and_meta_shell_match_stock(tmp_path, monkeypatch)
     # instantiate_on_meta must take the config-only fast path on sharded native checkpoints without scanning shards,
     # keeping parameters and persistent buffers on meta while materializing non-persistent buffers.
     skipped = []
-    orig_skip = meta_shell._can_skip_sharded_meta_from_pretrained
+    orig_skip = meta_shell._supports_config_only_meta_shell
 
     def _spy_skip(*args, **kwargs):
         res = orig_skip(*args, **kwargs)
         skipped.append(res)
         return res
 
-    monkeypatch.setattr(meta_shell, "_can_skip_sharded_meta_from_pretrained", _spy_skip)
+    monkeypatch.setattr(meta_shell, "_supports_config_only_meta_shell", _spy_skip)
     shell = instantiate_on_meta(
         str(tmp_path),
         MuseGlimmerForConditionalGeneration,
@@ -974,6 +976,97 @@ def test_zero_copy_storage_aliasing_and_fused_multi_proj_linear_parity():
     (r1 * g1).sum().backward()
     assert torch.allclose(o1, r1, atol=1e-5, rtol=1e-5)
     assert torch.allclose(x_frz.grad, x_frz_ref.grad, atol=1e-5, rtol=1e-5)
+
+
+def test_wave24_intra_fsdp_chain_unpad_hooks_and_inkling_probe_gate():
+    """Intra-FSDP2-unit chaining allows trainable norms inside one shared FSDPParamGroup on dynamically subclassed
+    FSDP2 layers while refusing cross-unit, reshard-after-forward, split-norm, or non-FSDP-hooked boundaries;
+    scoped_unpad_logits_to_keep propagates verified_hooks_root; and _uses_async_mask_probe gates mask probes strictly
+    to Inkling2 and Gemma-4 sliding flex attention."""
+    family.apply_muse_glimmer_patches()
+    model = tiny_family_model(TINY_DENSE_FAMILIES["muse_glimmer"]).to(torch.bfloat16)
+    lm = model.model.language_model
+    l0, l1, l2 = lm.layers[0], lm.layers[1], lm.layers[2]
+
+    # Simulate PyTorch FSDP2's dynamic subclassing (FSDPMuseGlimmerTextDecoderLayer).
+    fsdp_layer_cls = type("FSDPMuseGlimmerTextDecoderLayer", (MuseGlimmerTextDecoderLayer,), {})
+    l0.__class__ = fsdp_layer_cls
+    l1.__class__ = fsdp_layer_cls
+    l2.__class__ = fsdp_layer_cls
+
+    shared_group = SimpleNamespace(modules=(l0, l1), _reshard_after_forward=False)
+    shared_state = SimpleNamespace(_fsdp_param_group=shared_group)
+    other_state = SimpleNamespace(_fsdp_param_group=SimpleNamespace(modules=(l2,), _reshard_after_forward=False))
+
+    l0._get_fsdp_state = lambda: shared_state
+    l1._get_fsdp_state = lambda: shared_state
+    l2._get_fsdp_state = lambda: other_state
+    assert family._same_fsdp_param_group(l0, l1) is True
+    assert family._same_fsdp_param_group(l1, l2) is False
+
+    # Verify _can_chain_boundary accepts FSDP2-subclassed layers with trainable norms and halo.distributed.fsdp hooks.
+    h_dim = l0.post_feedforward_layernorm.weight.shape[0]
+    fake_cuda = SimpleNamespace(is_cuda=True, device=torch.device("cuda:0"), dtype=torch.bfloat16, shape=(1, 4, h_dim))
+    orig_pw, orig_nw = l0.post_feedforward_layernorm._parameters["weight"], l1.input_layernorm._parameters["weight"]
+    fake_w = SimpleNamespace(
+        is_cuda=True, device=torch.device("cuda:0"), dtype=torch.bfloat16, ndim=1, shape=(h_dim,), requires_grad=True
+    )
+    l0.post_feedforward_layernorm.__dict__["weight"] = fake_w
+    l1.input_layernorm.__dict__["weight"] = fake_w
+    try:
+
+        def _halo_fsdp_hook(*_a, **_k):
+            return None
+
+        _halo_fsdp_hook.__module__ = "halo.distributed.fsdp"
+        h_handle = l0.register_forward_pre_hook(_halo_fsdp_hook)
+        try:
+            assert family._is_fsdp_hook(_halo_fsdp_hook) is True
+            assert family._can_chain_boundary(l0, l1, fake_cuda) is True
+            assert family._can_chain_boundary(l1, l2, fake_cuda) is False
+
+            # reshard_after_forward=True refuses intra-unit chaining.
+            shared_group._reshard_after_forward = True
+            assert family._can_chain_boundary(l0, l1, fake_cuda) is False
+            shared_group._reshard_after_forward = False
+
+            # Non-FSDP user hook refuses chaining.
+            def _user_hook(*_a, **_k):
+                return None
+
+            _user_hook.__module__ = "my_custom_profiler"
+            assert family._is_fsdp_hook(_user_hook) is False
+            u_handle = l1.register_forward_pre_hook(_user_hook)
+            try:
+                assert family._can_chain_boundary(l0, l1, fake_cuda) is False
+            finally:
+                u_handle.remove()
+        finally:
+            h_handle.remove()
+    finally:
+        l0.post_feedforward_layernorm.__dict__.pop("weight", None)
+        l1.input_layernorm.__dict__.pop("weight", None)
+        l0.post_feedforward_layernorm._parameters["weight"] = orig_pw
+        l1.input_layernorm._parameters["weight"] = orig_nw
+
+    # scoped_unpad_logits_to_keep propagates verified_hooks_root to both root and root.language_model.
+    assert backend_setup.is_unpad_subtree_hooks_verified(lm) is False
+    with backend_setup.scoped_unpad_logits_to_keep(4, allow_packed_tail=True, verified_hooks_root=model.model):
+        assert backend_setup.is_unpad_subtree_hooks_verified(model.model) is True
+        assert backend_setup.is_unpad_subtree_hooks_verified(lm) is True
+        assert backend_setup.is_unpad_subtree_hooks_verified(l0) is False
+    assert backend_setup.is_unpad_subtree_hooks_verified(lm) is False
+
+    # _uses_async_mask_probe rejects Muse Glimmer FA2/SDPA and accepts Inkling2 and Gemma-4 sliding flex.
+    assert liger_ce._uses_async_mask_probe(model) is False
+    fake_ink = SimpleNamespace(
+        config=SimpleNamespace(text_config=SimpleNamespace(_attn_implementation=INKLING2_RELATIVE_FLEX))
+    )
+    fake_gemma = SimpleNamespace(
+        config=SimpleNamespace(text_config=SimpleNamespace(_attn_implementation=SDPA_FLEX_SLIDING))
+    )
+    assert liger_ce._uses_async_mask_probe(fake_ink) is True
+    assert liger_ce._uses_async_mask_probe(fake_gemma) is True
 
 
 if __name__ == "__main__":

@@ -80,24 +80,39 @@ _async_mask_pinned_pool: dict[int, list[torch.Tensor]] = {}
 _async_unpad_pinned_pool: dict[int, list[torch.Tensor]] = {}
 _unpad_logits_to_keep: ContextVar[int] = ContextVar("_halo_unpad_logits_to_keep", default=0)
 _unpad_allow_packed_tail: ContextVar[bool] = ContextVar("_halo_unpad_allow_packed_tail", default=False)
+_unpad_verified_hooks_root: ContextVar[nn.Module | None] = ContextVar("_halo_unpad_verified_hooks_root", default=None)
 _unpad_result_info: ContextVar[dict | None] = ContextVar("_halo_unpad_result_info", default=None)
 
 
 @contextmanager
-def scoped_unpad_logits_to_keep(logits_to_keep: int, *, allow_packed_tail: bool = False) -> Iterator[dict]:
+def scoped_unpad_logits_to_keep(
+    logits_to_keep: int,
+    *,
+    allow_packed_tail: bool = False,
+    verified_hooks_root: nn.Module | None = None,
+) -> Iterator[dict]:
     """Scope ``logits_to_keep`` from the causal LM head wrapper so whole-backbone Flash unpadding can verify the first
     kept predicting position is active across every row on left-padded batches (e.g. Offline GRPO) and report the
     zero-padded or packed output metadata back to the head wrapper with zero extra syncs."""
     info: dict = {}
     t_keep = _unpad_logits_to_keep.set(int(logits_to_keep))
     t_packed = _unpad_allow_packed_tail.set(bool(allow_packed_tail))
+    t_root = _unpad_verified_hooks_root.set(verified_hooks_root)
     t_info = _unpad_result_info.set(info)
     try:
         yield info
     finally:
         _unpad_result_info.reset(t_info)
+        _unpad_verified_hooks_root.reset(t_root)
         _unpad_allow_packed_tail.reset(t_packed)
         _unpad_logits_to_keep.reset(t_keep)
+
+
+def is_unpad_subtree_hooks_verified(module: nn.Module) -> bool:
+    """True when the enclosing head wrapper already verified :func:`has_only_unpad_safe_subtree_hooks` on ``module``
+    or its parent VLM wrapper (``root.language_model is module``)."""
+    root = _unpad_verified_hooks_root.get()
+    return root is not None and (root is module or getattr(root, "language_model", None) is module)
 
 
 def get_unpad_logits_to_keep() -> int:

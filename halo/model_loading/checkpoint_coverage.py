@@ -735,30 +735,21 @@ def _try_fast_sharded_cpu_load(model_class, model_name_or_path: str | None, kwar
                         for local_idx, (shard, fd) in enumerate(zip(win_shards, open_fds, strict=True)):
                             for item in _ordered_shard_items(shard):
                                 if item[8][0] == "shard1":
-                                    _flush_pending(contig_items, contig_specs, _advance_win_advise)
-                                    _advance_win_advise(local_idx)
-                                    (
-                                        keys,
-                                        src_dtype,
-                                        target_dtype,
-                                        shape,
-                                        abs_off,
-                                        _nbytes,
-                                        is_param,
-                                        req_grad,
-                                        tp_spec,
-                                    ) = item
+                                    shape = item[3]
                                     local_cols = shape[1] // tp_size
-                                    col_tensor = h2d.pread_col_slice_to_cuda(
-                                        fd,
-                                        abs_off,
-                                        (shape[0], shape[1]),
-                                        tp_rank * local_cols,
-                                        local_cols,
-                                        src_dtype,
-                                        target_dtype,
+                                    contig_items.append((local_idx, item))
+                                    contig_specs.append(
+                                        (
+                                            "col_slice",
+                                            fd,
+                                            item[4],
+                                            (shape[0], shape[1]),
+                                            tp_rank * local_cols,
+                                            local_cols,
+                                            item[1],
+                                            item[2],
+                                        )
                                     )
-                                    _install_loaded(keys, col_tensor, is_param, req_grad, shape, tp_spec)
                                 else:
                                     read_off, read_bytes, read_shape = _resolve_contiguous_read(item)
                                     contig_items.append((local_idx, item))

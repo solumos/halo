@@ -6,15 +6,26 @@
 
 /* ---------------------- Inline L2-resident word-cache helpers ------------ */
 
-static inline void fast_cache_put(
+static inline int fast_cache_put(
     BpeWorkerCache *cache, uint64_t w0, size_t wlen, int32_t val0, int32_t val1, int n
 ) {
-    if (wlen < 2u || wlen > 8u || (unsigned)(n - 1) > 1u) return;
-    if (val0 < 0 || (uint32_t)val0 > FAST_META_VAL0_MASK) return;
-    FastWordSlot *fsl = &cache->fast[fast_cache_index(w0, wlen)];
+    if (wlen < 2u || wlen > 8u || (unsigned)(n - 1) > 1u) return 0;
+    if (val0 < 0 || (uint32_t)val0 > FAST_META_VAL0_MASK) return 0;
+    FastWordSlot *set = &cache->fast[fast_cache_index(w0, wlen)];
+    uint32_t want_len = (uint32_t)wlen;
+    uint32_t target = (uint32_t)(w0 ^ (w0 >> 17)) & 3u;
+    for (uint32_t w = 0u; w < 4u; w++) {
+        uint32_t l = set[w].meta >> FAST_META_LEN_SHIFT;
+        if (l == 0u || (l == want_len && set[w].k0 == w0)) {
+            target = w;
+            break;
+        }
+    }
+    FastWordSlot *fsl = &set[target];
     fsl->k0 = w0;
-    fsl->meta = ((uint32_t)wlen << FAST_META_LEN_SHIFT) | (n == 2 ? FAST_META_PAIR_BIT : 0u) | (uint32_t)val0;
+    fsl->meta = (want_len << FAST_META_LEN_SHIFT) | (n == 2 ? FAST_META_PAIR_BIT : 0u) | (uint32_t)val0;
     fsl->val1 = (n == 2) ? val1 : 0;
+    return 1;
 }
 
 static inline void load_short_key16(
@@ -228,10 +239,14 @@ int bpe_encode_word_slow(
     memcpy(out->data + out->len, syms, (size_t)n * sizeof(int32_t));
     out->len += (int64_t)n;
     if (cache != NULL) {
+        int stored_fast = 0;
         if (wlen <= 8u && (unsigned)(n - 1) <= 1u) {
-            fast_cache_put(cache, w0, wlen, syms[0], n == 2 ? syms[1] : 0, n);
+            stored_fast = fast_cache_put(cache, w0, wlen, syms[0], n == 2 ? syms[1] : 0, n);
         }
-        word_cache_put_short(cache, w0, w1, h32, slot_idx, wlen, syms, n);
+        /* Keep ways 2..3 of cache->slots exclusive to 9..16B overflow, 3+-token short words, and 17..64B long words. */
+        if (!stored_fast) {
+            word_cache_put_short(cache, w0, w1, h32, slot_idx, wlen, syms, n);
+        }
     }
     return 0;
 }

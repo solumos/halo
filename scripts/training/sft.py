@@ -673,6 +673,14 @@ def main():
                 )
                 else None
             ),
+            per_row_position_ids=(
+                True
+                if (
+                    (_packs_rows(sft_config, metadata) or sft_config.padding_free)
+                    and (not sft_eval_enabled or bool(getattr(sft_config, "eval_packing", False)))
+                )
+                else None
+            ),
         ),
     ):
         policy = load_policy_model(

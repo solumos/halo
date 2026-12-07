@@ -79,9 +79,10 @@ static inline unsigned bpe_v32_movemask(bpe_v32c v) {
 
 #define MERGE_EMPTY_KEY UINT64_MAX
 
-/* Per-worker L2-hot direct-mapped short-word cache (512 KiB) + 4-way set-associative word cache (512 KiB). */
+/* Per-worker 64B-aligned 4-way set-associative short-word cache (512 KiB) + 4-way word cache (512 KiB). */
 #define FAST_CACHE_BITS     15u
 #define FAST_CACHE_SLOTS    (1u << FAST_CACHE_BITS)
+#define FAST_CACHE_SET_MASK (FAST_CACHE_SLOTS - 4u)
 #define WORD_CACHE_SLOTS    16384u
 #define WORD_CACHE_MASK     (WORD_CACHE_SLOTS - 1u)
 #define WORD_CACHE_SET_MASK (WORD_CACHE_MASK & ~3u)
@@ -106,17 +107,20 @@ typedef struct {
     int32_t  merged;
 } MergeSlot;
 
-/* 16-byte vocab slot (4 slots per 64B cache line; hash_tag == 0 marks an empty slot). */
+/* 16-byte vocab slot (4 slots per 64B cache line; meta == 0 marks an empty slot).
+ * For 1..8B keys: meta = len (1..8), data = raw zero-padded key bytes (zero v_arena dereference).
+ * For len == 0 or len > 8: meta = 0x80000000 | tag31, data = (off << 32) | len. */
 typedef struct {
-    uint32_t hash_tag;
-    uint32_t off;
-    uint32_t len;
+    uint64_t data;
+    uint32_t meta;
     int32_t  id;
 } VocabSlot;
 
-/* 16-byte direct-vocab slot (4 slots per 64B cache line; off in high 24 bits, len <= 255 in low 8 bits). */
+/* 16-byte direct-vocab slot (4 slots per 64B cache line; off_len == 0 marks an empty slot).
+ * For 1..8B keys: off_len = len (1..8), data = raw zero-padded key bytes (zero d_arena dereference).
+ * For 9..255B keys: off_len = (off << 8) | len, data = 64-bit hash. */
 typedef struct {
-    uint64_t hash;
+    uint64_t data;
     uint32_t off_len;
     int32_t  id;
 } DirectVocabSlot;
@@ -402,21 +406,69 @@ static inline uint64_t hash_bytes(const uint8_t *p, size_t len) {
     return h | 1ULL; /* reserve 0 for empty slot */
 }
 
-static inline uint32_t vocab_hash_tag(uint64_t h) {
-    return (uint32_t)(h >> 16) | 1u;
+static inline uint64_t bpe_load_u64_zpad(const uint8_t *p, size_t len) {
+    if (len == 8u) {
+        uint64_t v;
+        memcpy(&v, p, 8);
+        return v;
+    }
+    uint64_t v = 0;
+    if (len >= 4u) {
+        uint32_t lo;
+        memcpy(&lo, p, 4);
+        v = (uint64_t)lo;
+        size_t rem = len - 4u;
+        if (rem == 0u) return v;
+        uint32_t hi = 0;
+        if (rem >= 2u) {
+            uint16_t h16;
+            memcpy(&h16, p + 4, 2);
+            hi = (uint32_t)h16;
+            if (rem == 3u) hi |= ((uint32_t)p[6]) << 16;
+        } else {
+            hi = (uint32_t)p[4];
+        }
+        return v | ((uint64_t)hi << 32);
+    }
+    if (len >= 2u) {
+        uint16_t lo16;
+        memcpy(&lo16, p, 2);
+        v = (uint64_t)lo16;
+        if (len == 3u) v |= ((uint64_t)p[2]) << 16;
+        return v;
+    }
+    return (len == 1u) ? (uint64_t)p[0] : 0ULL;
+}
+
+static inline uint32_t vocab_long_tag(uint64_t h) {
+    return 0x80000000u | ((uint32_t)(h >> 16) & 0x7FFFFFFFu);
 }
 
 static inline int vocab_seg_lookup_h(
     const VocabSlot *slots, uint32_t seg_mask, uint32_t seg_shift, uint32_t seg_and,
     const uint8_t *arena, const uint8_t *key, size_t len, uint64_t h, int32_t *out_id
 ) {
-    uint32_t tag = vocab_hash_tag(h);
     uint32_t base = ((uint32_t)(h >> 60) & seg_and) << seg_shift;
     uint32_t pos = (uint32_t)h & seg_mask;
+    if (__builtin_expect(len >= 1u && len <= 8u, 1)) {
+        uint32_t want_meta = (uint32_t)len;
+        uint64_t k64 = bpe_load_u64_zpad(key, len);
+        for (;;) {
+            const VocabSlot *sl = &slots[base + pos];
+            if (sl->meta == 0u) return 0;
+            if (sl->meta == want_meta && sl->data == k64) {
+                *out_id = sl->id;
+                return 1;
+            }
+            pos = (pos + 1u) & seg_mask;
+        }
+    }
+    uint32_t tag = vocab_long_tag(h);
+    uint32_t len32 = (uint32_t)len;
     for (;;) {
         const VocabSlot *sl = &slots[base + pos];
-        if (sl->hash_tag == 0u) return 0;
-        if (sl->hash_tag == tag && sl->len == (uint32_t)len && memcmp(arena + sl->off, key, len) == 0) {
+        if (sl->meta == 0u) return 0;
+        if (sl->meta == tag && (uint32_t)sl->data == len32 && memcmp(arena + (sl->data >> 32), key, len) == 0) {
             *out_id = sl->id;
             return 1;
         }
@@ -484,15 +536,13 @@ static const uint64_t FAST_LEN_MASK[9] = {
 };
 
 static inline uint32_t fast_cache_index(uint64_t w0, size_t wlen) {
-    uint64_t mixed = (w0 + (uint64_t)wlen) * 0x9e3779b97f4a7c15ULL;
-    return (uint32_t)(mixed >> (64u - FAST_CACHE_BITS));
+    uint64_t mixed = (w0 ^ ((uint64_t)wlen << 56)) * 0x9e3779b97f4a7c15ULL;
+    return (uint32_t)(mixed >> (64u - FAST_CACHE_BITS)) & FAST_CACHE_SET_MASK;
 }
 
-static inline int merge_lookup(
-    const BpeModel *m, int32_t left, int32_t right, uint32_t *out_rank, int32_t *out_merged
+static inline int merge_lookup_h(
+    const BpeModel *m, uint64_t k, uint64_t h, uint32_t *out_rank, int32_t *out_merged
 ) {
-    uint64_t k = ((uint64_t)(uint32_t)left << 32) | (uint32_t)right;
-    uint64_t h = hash_u64(k);
     uint32_t base = ((uint32_t)(h >> 60) & m->merge_seg_and) << m->merge_seg_shift;
     uint32_t pos = (uint32_t)h & m->merge_seg_mask;
     for (;;) {
@@ -506,6 +556,13 @@ static inline int merge_lookup(
         }
         pos = (pos + 1u) & m->merge_seg_mask;
     }
+}
+
+static inline int merge_lookup(
+    const BpeModel *m, int32_t left, int32_t right, uint32_t *out_rank, int32_t *out_merged
+) {
+    uint64_t k = ((uint64_t)(uint32_t)left << 32) | (uint32_t)right;
+    return merge_lookup_h(m, k, hash_u64(k), out_rank, out_merged);
 }
 
 void bpe_cache_reset(BpeWorkerCache *c);

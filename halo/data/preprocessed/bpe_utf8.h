@@ -139,73 +139,148 @@ static inline size_t match_contraction(const uint8_t *s, size_t p, size_t end) {
     return 0;
 }
 
-/* Shared ByteLevel-BPE and SentencePiece-BPE inline fast-cache (2..8B 1/2-token) and
- * way-0 WordCacheSlot (9..16B 1/2/3-token) emitter. Caller handles wlen == 1 first so wlen >= 2. */
-static inline int emit_pretoken_fast_cached(
-    const BpeModel *m, BpeWorkerCache *cache, const uint8_t *s, size_t p, size_t q, size_t end,
-    IdVec *out, int32_t **wp_ptr
+/* Shared ByteLevel-BPE and SentencePiece-BPE 4-way same-cache-line fast-cache (2..8B 1/2-token) and
+ * 2-way same-cache-line WordCacheSlot (9..16B 1/2/3-token) lookahead emitter. */
+typedef struct {
+    size_t   p;
+    size_t   q;
+    uint64_t w0;
+    uint64_t w1;
+    uint32_t idx;
+    uint8_t  kind; /* 0=1B, 1=fast4(2..8B), 2=slots2(9..16B), 3=slow, 4=2B ASCII ascii_pair */
+} PretokLookahead8;
+
+static inline void pretok8_fill_one(
+    const BpeModel *m, const BpeWorkerCache *cache, const uint8_t *s, size_t p, size_t q, size_t end,
+    int use_ascii_pair, PretokLookahead8 *dst
 ) {
     size_t wlen = q - p;
-    int32_t *wp = *wp_ptr;
-    if (__builtin_expect(wlen <= 8u && end - p >= 8u, 1)) {
+    dst->p = p;
+    dst->q = q;
+    if (wlen == 1u) {
+        dst->kind = 0u;
+    } else if (wlen == 2u && use_ascii_pair && ((s[p] | s[p + 1]) < 0x80u)) {
+        uint32_t idx = ((uint32_t)s[p] << 7) | (uint32_t)s[p + 1];
+        dst->idx = idx;
+        dst->kind = 4u;
+        __builtin_prefetch(&m->ascii_pair[idx], 0, 3);
+    } else if (__builtin_expect(wlen <= 8u && end - p >= 8u, 1)) {
         uint64_t a;
         memcpy(&a, s + p, 8);
         uint64_t w0 = a & FAST_LEN_MASK[wlen];
-        const FastWordSlot *fsl = &cache->fast[fast_cache_index(w0, wlen)];
-        uint32_t meta = fsl->meta;
-        if (__builtin_expect(fsl->k0 == w0 && (meta >> FAST_META_LEN_SHIFT) == (uint32_t)wlen, 1)) {
-            /* Callers reserve >= (end - start) ids and every pretoken emits <= wlen ids, so wp[1] is in bounds. */
-            wp[0] = (int32_t)(meta & FAST_META_VAL0_MASK);
-            wp[1] = fsl->val1;
-            *wp_ptr = wp + 1u + ((meta >> FAST_META_PAIR_SHIFT) & 1u);
-            return 0;
-        }
-    } else if (__builtin_expect(wlen > 8u && wlen <= 16u && end - p >= 16u, 1)) {
+        uint32_t idx = fast_cache_index(w0, wlen);
+        dst->w0 = w0;
+        dst->idx = idx;
+        dst->kind = 1u;
+        __builtin_prefetch(&cache->fast[idx], 0, 3);
+    } else if (__builtin_expect(wlen <= 16u && end - p >= 16u, 1)) {
         uint64_t w0, w1;
         memcpy(&w0, s + p, 8);
         memcpy(&w1, s + p + 8, 8);
         w1 &= FAST_LEN_MASK[wlen - 8u];
         uint64_t h = hash_u64(w0 ^ (w1 * 0x9e3779b97f4a7c15ULL) ^ ((uint64_t)wlen << 56));
-        /* Ways 0 and 1 are 32B each at a 128B-aligned set base, sharing a single 64B cache line (0 extra misses). */
-        const WordCacheSlot *sl = &cache->slots[(uint32_t)h & WORD_CACHE_SET_MASK];
-        if (__builtin_expect(
-                sl->k0 == w0 && sl->k1 == w1 && sl->key_len == (uint16_t)wlen &&
-                (unsigned)(sl->val_len - 1u) <= 2u, 1
-            )) {
-            /* wlen >= 9 and callers reserve >= (end - start) ids, so wp[0..2] are strictly in bounds. */
-            wp[0] = sl->val0;
-            wp[1] = sl->val1;
-            wp[2] = sl->val2;
-            *wp_ptr = wp + sl->val_len;
-            return 0;
-        }
-        const WordCacheSlot *sl1 = sl + 1;
-        if (__builtin_expect(
-                sl1->k0 == w0 && sl1->k1 == w1 && sl1->key_len == (uint16_t)wlen &&
-                (unsigned)(sl1->val_len - 1u) <= 2u, 1
-            )) {
-            wp[0] = sl1->val0;
-            wp[1] = sl1->val1;
-            wp[2] = sl1->val2;
-            *wp_ptr = wp + sl1->val_len;
-            return 0;
-        }
+        uint32_t idx = (uint32_t)h & WORD_CACHE_SET_MASK;
+        dst->w0 = w0;
+        dst->w1 = w1;
+        dst->idx = idx;
+        dst->kind = 2u;
+        __builtin_prefetch(&cache->slots[idx], 0, 3);
+    } else {
+        dst->kind = 3u;
     }
-    out->len = (int64_t)(wp - out->data);
-    if (bpe_encode_word_slow(m, cache, s + p, wlen, end - p, out) != 0) return -1;
-    *wp_ptr = out->data + out->len;
-    return 0;
 }
 
-static inline int emit_pretoken_fast(
-    const BpeModel *m, BpeWorkerCache *cache, const uint8_t *s, size_t p, size_t q, size_t end,
-    IdVec *out, int32_t **wp_ptr
+static inline int pretok8_emit_batch(
+    const BpeModel *m, BpeWorkerCache *cache, const uint8_t *s, size_t end,
+    const PretokLookahead8 *batch, int n, int is_sp, int64_t stop_at_len,
+    IdVec *out, int32_t **wp_ptr, int32_t **wp_end_ptr, int *stopped
 ) {
-    if (q - p == 1u) {
-        *(*wp_ptr)++ = m->byte_to_id[s[p]];
-        return 0;
+    int32_t *wp = *wp_ptr;
+    int32_t *wp_end = *wp_end_ptr;
+    if (__builtin_expect((wp_end - wp) < 32, 0)) {
+        out->len = (int64_t)(wp - out->data);
+        if (idvec_reserve(out, 256) != 0) return -1;
+        wp = out->data + out->len;
+        wp_end = out->data + out->cap;
     }
-    return emit_pretoken_fast_cached(m, cache, s, p, q, end, out, wp_ptr);
+    for (int k = 0; k < n; k++) {
+        if (__builtin_expect(stop_at_len >= 0 && (int64_t)(wp - out->data) >= stop_at_len, 0)) {
+            *stopped = 1;
+            break;
+        }
+        uint8_t kind = batch[k].kind;
+        size_t bp = batch[k].p;
+        size_t wlen = batch[k].q - bp;
+        if (kind == 0u) {
+            uint8_t c = s[bp];
+            *wp++ = is_sp ? (c < 0x80u ? m->sp_ascii_to_id[c] : m->sp_byte_to_id[c]) : m->byte_to_id[c];
+            continue;
+        }
+        if (kind == 4u) {
+            AsciiPairMerge ap = m->ascii_pair[batch[k].idx];
+            if (ap.rank != UINT32_MAX) {
+                *wp++ = ap.merged;
+            } else {
+                const int32_t *lut = is_sp ? m->sp_ascii_to_id : m->byte_to_id;
+                wp[0] = lut[s[bp]];
+                wp[1] = lut[s[bp + 1]];
+                wp += 2;
+            }
+            continue;
+        }
+        if (kind == 1u) {
+            const FastWordSlot *set = &cache->fast[batch[k].idx];
+            uint64_t w0 = batch[k].w0;
+            uint32_t want_len = (uint32_t)wlen;
+            int hit = 0;
+            for (uint32_t w = 0u; w < 4u; w++) {
+                uint32_t meta = set[w].meta;
+                if (set[w].k0 == w0 && (meta >> FAST_META_LEN_SHIFT) == want_len) {
+                    wp[0] = (int32_t)(meta & FAST_META_VAL0_MASK);
+                    wp[1] = set[w].val1;
+                    wp += 1u + ((meta >> FAST_META_PAIR_SHIFT) & 1u);
+                    hit = 1;
+                    break;
+                }
+            }
+            if (__builtin_expect(hit, 1)) continue;
+        } else if (kind == 2u) {
+            const WordCacheSlot *sl = &cache->slots[batch[k].idx];
+            if (__builtin_expect(
+                    sl->k0 == batch[k].w0 && sl->k1 == batch[k].w1 && sl->key_len == (uint16_t)wlen &&
+                    (unsigned)(sl->val_len - 1u) <= 2u, 1
+                )) {
+                wp[0] = sl->val0;
+                wp[1] = sl->val1;
+                wp[2] = sl->val2;
+                wp += sl->val_len;
+                continue;
+            }
+            const WordCacheSlot *sl1 = sl + 1;
+            if (__builtin_expect(
+                    sl1->k0 == batch[k].w0 && sl1->k1 == batch[k].w1 && sl1->key_len == (uint16_t)wlen &&
+                    (unsigned)(sl1->val_len - 1u) <= 2u, 1
+                )) {
+                wp[0] = sl1->val0;
+                wp[1] = sl1->val1;
+                wp[2] = sl1->val2;
+                wp += sl1->val_len;
+                continue;
+            }
+        }
+        out->len = (int64_t)(wp - out->data);
+        if (bpe_encode_word_slow(m, cache, s + bp, wlen, end - bp, out) != 0) return -1;
+        wp = out->data + out->len;
+        wp_end = out->data + out->cap;
+        if (__builtin_expect((wp_end - wp) < 32 && k + 1 < n, 0)) {
+            if (idvec_reserve(out, 256) != 0) return -1;
+            wp = out->data + out->len;
+            wp_end = out->data + out->cap;
+        }
+    }
+    *wp_ptr = wp;
+    *wp_end_ptr = wp_end;
+    return 0;
 }
 
 #endif

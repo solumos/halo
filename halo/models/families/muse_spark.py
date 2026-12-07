@@ -45,6 +45,7 @@ from halo.models.attention.backend_setup import (
     has_only_unpad_safe_subtree_hooks,
     is_memoized_all_ones_mask,
     is_packed_unpad_tail_allowed,
+    is_unpad_subtree_hooks_verified,
     mark_all_ones_mask,
     mark_unpacked_position_ids,
     record_unpad_result,
@@ -1292,6 +1293,7 @@ def _build_model_forward(original):
         layer_kwargs = kwargs
         layer_position_ids = position_ids
 
+        hooks_preverified = is_unpad_subtree_hooks_verified(self)
         if isinstance(attention_mask, dict):
             causal_mask_mapping = attention_mask
         elif self.config._attn_implementation in _DIRECT_FLASH_IMPLS and (
@@ -1323,10 +1325,10 @@ def _build_model_forward(original):
             and not torch.cuda.is_current_stream_capturing()
             and n_layers > 0
             and isinstance(self.norm, (_UPSTREAM_RMS_NORM_CLS, modeling_muse_spark.MuseSparkRMSNorm, nn.Identity))
-            and not _has_non_fsdp_hooks(self.norm)
+            and (hooks_preverified or not _has_non_fsdp_hooks(self.norm))
             and all(
                 type(layer.self_attn) is modeling_muse_spark.MuseSparkTextAttention
-                and has_only_unpad_safe_subtree_hooks(layer)
+                and (hooks_preverified or has_only_unpad_safe_subtree_hooks(layer))
                 and getattr(layer.mlp, "_forced_topk_indices", None) is None
                 and not getattr(layer.mlp, "_capture_routing", False)
                 for layer in layers
@@ -1687,6 +1689,7 @@ def _collect_muse_spark_warmup_units(model: nn.Module) -> list[Callable[[], None
                 lora_rank=hints.lora_rank or 32,
                 max_seq_len=hints.max_seq_len,
                 max_batch_size=hints.max_batch_size,
+                per_row_position_ids=hints.per_row_position_ids,
             )
         )
     return units

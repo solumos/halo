@@ -67,8 +67,13 @@ from halo.models.attention.backend_setup import (
     start_async_flash_mask_check,
     start_async_unpad_stats_check,
 )
-from halo.models.attention.inkling2_relative_flex import scoped_mask_probe, scoped_text_only_input_ids
+from halo.models.attention.inkling2_relative_flex import (
+    INKLING2_RELATIVE_FLEX,
+    scoped_mask_probe,
+    scoped_text_only_input_ids,
+)
 from halo.models.attention.layout import TP_OUTPUT_SHARD_SIZE_ATTR
+from halo.models.attention.sdpa_flex_sliding import SDPA_FLEX_SLIDING
 from halo.models.families.muse_glimmer import uses_muse_glimmer_kernels
 from halo.models.families.muse_spark import uses_muse_spark_kernels
 from halo.models.gradient_checkpointing import patch_layer_forward
@@ -150,6 +155,22 @@ _compact_host_rings: dict[int, list[tuple[torch.Tensor, torch.cuda.Event, bool]]
 _compact_ring_cursor: dict[int, int] = {}
 _mask_probe_rings: dict[int, list[tuple[torch.Tensor, torch.cuda.Event, bool]]] = {}
 _mask_probe_cursor: dict[int, int] = {}
+_flce_budget_cache: dict[tuple, tuple[int, int, int]] = {}
+_flce_budget_probe_count: dict[tuple, int] = {}
+
+
+_ASYNC_MASK_PROBE_IMPLS = frozenset({INKLING2_RELATIVE_FLEX, SDPA_FLEX_SLIDING})
+
+
+def _uses_async_mask_probe(model: nn.Module) -> bool:
+    cfg = getattr(model, "config", None)
+    if cfg is None:
+        return False
+    text_cfg = getattr(cfg, "text_config", cfg)
+    return (
+        getattr(text_cfg, "_attn_implementation", None) in _ASYNC_MASK_PROBE_IMPLS
+        or getattr(cfg, "_attn_implementation", None) in _ASYNC_MASK_PROBE_IMPLS
+    )
 
 
 class _PrecompactedLabels(NamedTuple):
@@ -1851,7 +1872,9 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
             and not torch.compiler.is_compiling()
             and torch.cuda.get_sync_debug_mode() == 0
         ):
-            cached_free = max(0, torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device))
+            cur_alloc = torch.cuda.memory_allocated(device)
+            cur_reserved = torch.cuda.memory_reserved(device)
+            cached_free = max(0, cur_reserved - cur_alloc)
             if not weight_needs_grad:
                 can_upgrade = full_logits_bytes > _FLCE_LOGITS_BUDGET_BYTES
                 up_med_budget, up_med_min = _FLCE_FROZEN_HEAD_LOGITS_BUDGET_BYTES, _FLCE_FROZEN_HEAD_MIN_FREE_BYTES
@@ -1899,30 +1922,66 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
             elif can_upgrade and not want_large and cached_free >= up_med_min:
                 logits_budget = up_med_budget
             elif cached_free < min_cached:
-                cuda_free, _ = torch.cuda.mem_get_info(device)
-                live_free = cached_free + cuda_free
-                evicted = False
-                # Step FLCE down to 256 MiB before evicting a 1.9-3.8 GiB persistent frozen expert bank; only evict
-                # when free VRAM drops below _FLCE_TIGHT_VRAM_MIN_FREE_BYTES (768 MiB).
-                if live_free < _FLCE_TIGHT_VRAM_MIN_FREE_BYTES and evict_persistent_for_headroom(
-                    device, _FLCE_TIGHT_VRAM_MIN_FREE_BYTES
+                dev_idx_flce = device.index if device.index is not None else torch.cuda.current_device()
+                flce_key = (
+                    dev_idx_flce,
+                    full_logits_bytes,
+                    hidden_size,
+                    vocab_size,
+                    h_mm.element_size(),
+                    weight_needs_grad,
+                    use_custom_ce,
+                    can_upgrade,
+                    want_large,
+                    want_xl,
+                    want_xxl,
+                )
+                cached_entry = _flce_budget_cache.get(flce_key)
+                if (
+                    cached_entry is not None
+                    and cur_alloc <= cached_entry[1] + (1 << 30)
+                    and cur_reserved <= cached_entry[2] + (1 << 30)
                 ):
-                    evicted = True
-                    cached_free = max(0, torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device))
+                    logits_budget = cached_entry[0]
+                else:
                     cuda_free, _ = torch.cuda.mem_get_info(device)
                     live_free = cached_free + cuda_free
-                if want_xxl and not evicted and live_free >= up_xxl_min:
-                    logits_budget = up_xxl_budget
-                elif want_xl and not evicted and live_free >= up_xl_min:
-                    logits_budget = up_xl_budget
-                elif want_large and not evicted and live_free >= up_large_min:
-                    logits_budget = up_large_budget
-                elif can_upgrade and not evicted and live_free >= up_med_min:
-                    logits_budget = up_med_budget
-                elif live_free < _FLCE_TIGHT_VRAM_MIN_FREE_BYTES:
-                    logits_budget = _FLCE_TIGHT_VRAM_BUDGET_BYTES
-                elif live_free < _FLCE_LOW_VRAM_MIN_FREE_BYTES:
-                    logits_budget = _FLCE_LOW_VRAM_BUDGET_BYTES
+                    evicted = False
+                    # Step FLCE down to 256 MiB before evicting a 1.9-3.8 GiB persistent frozen expert bank; only evict
+                    # when free VRAM drops below _FLCE_TIGHT_VRAM_MIN_FREE_BYTES (768 MiB).
+                    if live_free < _FLCE_TIGHT_VRAM_MIN_FREE_BYTES and evict_persistent_for_headroom(
+                        device, _FLCE_TIGHT_VRAM_MIN_FREE_BYTES
+                    ):
+                        evicted = True
+                        cur_alloc = torch.cuda.memory_allocated(device)
+                        cur_reserved = torch.cuda.memory_reserved(device)
+                        cached_free = max(0, cur_reserved - cur_alloc)
+                        cuda_free, _ = torch.cuda.mem_get_info(device)
+                        live_free = cached_free + cuda_free
+                    selected_min = _FLCE_LOW_VRAM_MIN_FREE_BYTES
+                    if want_xxl and not evicted and live_free >= up_xxl_min:
+                        logits_budget = up_xxl_budget
+                        selected_min = up_xxl_min
+                    elif want_xl and not evicted and live_free >= up_xl_min:
+                        logits_budget = up_xl_budget
+                        selected_min = up_xl_min
+                    elif want_large and not evicted and live_free >= up_large_min:
+                        logits_budget = up_large_budget
+                        selected_min = up_large_min
+                    elif can_upgrade and not evicted and live_free >= up_med_min:
+                        logits_budget = up_med_budget
+                        selected_min = up_med_min
+                    elif live_free < _FLCE_TIGHT_VRAM_MIN_FREE_BYTES:
+                        logits_budget = _FLCE_TIGHT_VRAM_BUDGET_BYTES
+                    elif live_free < _FLCE_LOW_VRAM_MIN_FREE_BYTES:
+                        logits_budget = _FLCE_LOW_VRAM_BUDGET_BYTES
+                    seen_flce = _flce_budget_probe_count.get(flce_key, 0) + 1
+                    if len(_flce_budget_probe_count) >= _VP_BUDGET_CACHE_CAP:
+                        _flce_budget_probe_count.clear()
+                        _flce_budget_cache.clear()
+                    _flce_budget_probe_count[flce_key] = seen_flce
+                    if seen_flce >= 2 and not evicted and live_free >= selected_min + (2 << 30):
+                        _flce_budget_cache[flce_key] = (logits_budget, cur_alloc, cur_reserved)
 
         chunk_size = _flce_chunk_size(
             active_rows, hidden_size, vocab_size, h_mm.element_size(), budget_bytes=logits_budget
@@ -3380,6 +3439,172 @@ def _launch_vp_single_pass_softcap_ce(
         )
 
 
+@triton.jit(do_not_specialize=["n_rows", "stride_w", "v_start", "v_local", "world", "pre_scale_val"])
+def _vp_reduce_stats_and_prep_kernel(
+    stats_ptr,
+    y_ptr,
+    dy_ptr,
+    inv_d_ptr,
+    y_safe_ptr,
+    pre_scale_ptr,
+    block_loss_ptr,
+    block_acc_ptr,
+    n_rows,
+    stride_w,
+    v_start,
+    v_local,
+    world,
+    pre_scale_val,
+    RETURN_ACC: tl.constexpr,
+    NEEDS_GRAD: tl.constexpr,
+    HAS_PRE_SCALE_PTR: tl.constexpr,
+    BLOCK_R: tl.constexpr,
+):
+    """Fused per-chunk VP-CE stats reduction (loss + exact smallest-rank-tie-break accuracy) and gradient prep
+    (``inv_d``, scaled ``dy``, and ``int64`` ``y_safe``) replacing 12-23 eager ops per chunk."""
+    pid = tl.program_id(0).to(tl.int64)
+    offs = pid * BLOCK_R + tl.arange(0, BLOCK_R)
+    mask = offs < n_rows
+    offs64 = offs.to(tl.int64)
+
+    if RETURN_ACC:
+        d_global = tl.zeros([BLOCK_R], dtype=tl.float32)
+        tgt_global = tl.zeros([BLOCK_R], dtype=tl.float32)
+        best_max = tl.full([BLOCK_R], -float("inf"), dtype=tl.float32)
+        best_acc = tl.zeros([BLOCK_R], dtype=tl.float32)
+        has_valid = tl.zeros([BLOCK_R], dtype=tl.int1)
+        any_nan = tl.zeros([BLOCK_R], dtype=tl.int1)
+        for w in range(world):
+            base = offs64 * 4 + tl.cast(w, tl.int64) * stride_w
+            d_w = tl.load(stats_ptr + base, mask=mask, other=0.0)
+            t_w = tl.load(stats_ptr + base + 1, mask=mask, other=0.0)
+            m_w = tl.load(stats_ptr + base + 2, mask=mask, other=-float("inf"))
+            a_w = tl.load(stats_ptr + base + 3, mask=mask, other=0.0)
+            d_global += d_w
+            tgt_global += t_w
+            is_nan = m_w != m_w
+            any_nan = any_nan | is_nan
+            is_valid = ~is_nan
+            take = is_valid & ((~has_valid) | (m_w > best_max))
+            best_max = tl.where(take, m_w, best_max)
+            best_acc = tl.where(take, a_w, best_acc)
+            has_valid = has_valid | is_valid
+        row_acc = tl.where(mask & has_valid & (~any_nan), best_acc, 0.0)
+        tl.store(block_acc_ptr + pid, tl.sum(row_acc, axis=0))
+    else:
+        base = offs64 * 2
+        d_global = tl.load(stats_ptr + base, mask=mask, other=1.0)
+        tgt_global = tl.load(stats_ptr + base + 1, mask=mask, other=0.0)
+
+    row_loss = tl.where(mask, tl.log(d_global) - tgt_global, 0.0)
+    tl.store(block_loss_ptr + pid, tl.sum(row_loss, axis=0))
+
+    if NEEDS_GRAD:
+        ps = tl.load(pre_scale_ptr).to(tl.float32) if HAS_PRE_SCALE_PTR else pre_scale_val
+        inv_d = (1.0 / d_global) * ps
+        tl.store(inv_d_ptr + offs64, inv_d, mask=mask)
+        dy = tl.load(dy_ptr + offs64, mask=mask, other=0.0) * ps
+        tl.store(dy_ptr + offs64, dy, mask=mask)
+        y_local = tl.load(y_ptr + offs64, mask=mask, other=0).to(tl.int64) - v_start
+        owns = (y_local >= 0) & (y_local < v_local)
+        y_safe = tl.where(owns, y_local, 0)
+        tl.store(y_safe_ptr + offs64, y_safe, mask=mask)
+
+
+_VP_REDUCE_BLOCK_R = 512
+
+
+def _launch_vp_reduce_stats_and_prep(
+    stats_t: torch.Tensor,
+    y_c: torch.Tensor,
+    dy_c: torch.Tensor | None,
+    inv_d_out: torch.Tensor | None,
+    y_safe_out: torch.Tensor | None,
+    pre_scale: torch.Tensor | float,
+    block_loss: torch.Tensor,
+    block_acc: torch.Tensor | None,
+    n_rows: int,
+    v_start: int,
+    v_local: int,
+    world: int,
+    *,
+    return_token_accuracy: bool,
+    needs_grad: bool,
+) -> int:
+    n_blocks = triton.cdiv(n_rows, _VP_REDUCE_BLOCK_R)
+    has_ps_ptr = torch.is_tensor(pre_scale)
+    ps_ptr_arg = pre_scale if has_ps_ptr else block_loss
+    ps_val = 0.0 if has_ps_ptr else float(pre_scale)
+    dy_arg = dy_c if (needs_grad and dy_c is not None) else block_loss
+    inv_d_arg = inv_d_out if (needs_grad and inv_d_out is not None) else block_loss
+    y_safe_arg = y_safe_out if (needs_grad and y_safe_out is not None) else y_c
+    acc_arg = block_acc if (return_token_accuracy and block_acc is not None) else block_loss
+    stride_w = n_rows * 4
+    dev_idx = stats_t.device.index if stats_t.is_cuda else -1
+    align_or = (
+        (
+            stats_t.data_ptr()
+            | y_c.data_ptr()
+            | dy_arg.data_ptr()
+            | inv_d_arg.data_ptr()
+            | y_safe_arg.data_ptr()
+            | ps_ptr_arg.data_ptr()
+            | block_loss.data_ptr()
+            | acc_arg.data_ptr()
+        )
+        & 15
+    ) | ((n_rows | stride_w | v_local | world) >> 31)
+    if v_start < -(1 << 31) or v_start >= (1 << 31):
+        align_or |= 1
+    key = (
+        _vp_reduce_stats_and_prep_kernel,
+        dev_idx,
+        stats_t.dtype,
+        y_c.dtype,
+        dy_arg.dtype,
+        inv_d_arg.dtype,
+        y_safe_arg.dtype,
+        ps_ptr_arg.dtype,
+        return_token_accuracy,
+        needs_grad,
+        has_ps_ptr,
+        _VP_REDUCE_BLOCK_R,
+    )
+    args = (
+        stats_t,
+        y_c,
+        dy_arg,
+        inv_d_arg,
+        y_safe_arg,
+        ps_ptr_arg,
+        block_loss,
+        acc_arg,
+        n_rows,
+        stride_w,
+        int(v_start),
+        int(v_local),
+        int(world),
+        ps_val,
+    )
+    if not try_direct_launch(_vp_reduce_stats_and_prep_kernel, n_blocks, 1, 1, key, dev_idx, align_or, args):
+        launch_triton_kernel(
+            _vp_reduce_stats_and_prep_kernel,
+            (n_blocks,),
+            key,
+            dev_idx,
+            align_or,
+            args,
+            {
+                "RETURN_ACC": return_token_accuracy,
+                "NEEDS_GRAD": needs_grad,
+                "HAS_PRE_SCALE_PTR": has_ps_ptr,
+                "BLOCK_R": _VP_REDUCE_BLOCK_R,
+                "num_warps": 4,
+            },
+        )
+    return n_blocks
+
+
 def _extract_tp_vocab_parallel_head(head: nn.Module | None):
     """Extract ``(dist, group, rank, world, w_local)`` from a bias-free, 1-D ``Shard(0)`` ``local_linears`` TP
     ``lm_head`` without importing ``torch.distributed``; returns ``None`` if any precondition is unmet."""
@@ -3570,8 +3795,14 @@ class _FusedVocabParallelSoftcapCE(torch.autograd.Function):
             if return_token_accuracy
             else None
         )
-        row_arange = torch.arange(chunk_rows, device=device) if return_token_accuracy else None
+        max_reduce_blocks = triton.cdiv(chunk_rows, _VP_REDUCE_BLOCK_R)
+        block_loss_storage = torch.empty((max_reduce_blocks,), dtype=torch.float32, device=device)
+        block_acc_storage = (
+            torch.empty((max_reduce_blocks,), dtype=torch.float32, device=device) if return_token_accuracy else None
+        )
         dy_coeff_storage = torch.empty((chunk_rows,), dtype=torch.float32, device=device) if needs_grad else None
+        inv_d_storage = torch.empty((chunk_rows,), dtype=torch.float32, device=device) if needs_grad else None
+        y_safe_storage = torch.empty((chunk_rows,), dtype=torch.int64, device=device) if needs_grad else None
         grad_input = torch.empty((n_active, hidden_size), dtype=h_act.dtype, device=device) if h_needs_grad else None
 
         sm_major = _cuda_major(device.index if device.index is not None else torch.cuda.current_device())
@@ -3629,28 +3860,42 @@ class _FusedVocabParallelSoftcapCE(torch.autograd.Function):
                 if return_token_accuracy:
                     all_st = all_stats_storage[: world * c_rows * stat_cols].view(world, c_rows, stat_cols)
                     dist_mod.all_gather_into_tensor(all_st, stats_c, group=group)
-                    d_global = all_st[:, :, 0].sum(dim=0)
-                    tgt_global = all_st[:, :, 1].sum(dim=0)
-                    local_maxs = all_st[:, :, 2]
-                    global_max = local_maxs.max(dim=0).values
-                    eq_max = local_maxs == global_max.unsqueeze(0)
-                    win_rank = eq_max.to(torch.int32).argmax(dim=0)
-                    acc_sum = (
-                        acc_sum + torch.where(eq_max.any(dim=0), all_st[win_rank, row_arange[:c_rows], 3], 0.0).sum()
-                    )
+                    stats_for_reduce = all_st
                 else:
                     dist_mod.all_reduce(stats_c, op=dist_mod.ReduceOp.SUM, group=group)
-                    d_global = stats_c[:, 0]
-                    tgt_global = stats_c[:, 1]
-                loss_sum = loss_sum + (torch.log(d_global) - tgt_global).sum()
+                    stats_for_reduce = stats_c
+
+                inv_d = inv_d_storage[:c_rows] if inv_d_storage is not None else None
+                y_safe = y_safe_storage[:c_rows] if y_safe_storage is not None else None
+                n_red_blocks = _launch_vp_reduce_stats_and_prep(
+                    stats_for_reduce,
+                    y_c,
+                    dy_c,
+                    inv_d,
+                    y_safe,
+                    pre_scale,
+                    block_loss_storage,
+                    block_acc_storage,
+                    c_rows,
+                    v_start,
+                    v_local,
+                    world,
+                    return_token_accuracy=return_token_accuracy,
+                    needs_grad=needs_grad,
+                )
+                if n_red_blocks == 1:
+                    loss_sum = loss_sum + block_loss_storage[0]
+                    if acc_sum is not None:
+                        assert block_acc_storage is not None
+                        acc_sum = acc_sum + block_acc_storage[0]
+                else:
+                    loss_sum = loss_sum + block_loss_storage[:n_red_blocks].sum()
+                    if acc_sum is not None:
+                        assert block_acc_storage is not None
+                        acc_sum = acc_sum + block_acc_storage[:n_red_blocks].sum()
 
                 if needs_grad:
-                    inv_d = torch.reciprocal(d_global) * pre_scale
-                    assert dy_c is not None
-                    dy_c.mul_(pre_scale)
-                    y_local_raw = y_c - v_start
-                    owns_y = (y_local_raw >= 0) & (y_local_raw < v_local)
-                    y_safe = torch.where(owns_y, y_local_raw, 0)
+                    assert dy_c is not None and inv_d is not None and y_safe is not None
                     if grad_input is not None:
                         gi_c = grad_input[start:end]
                         if z_c.dtype == gi_c.dtype:
@@ -3684,14 +3929,17 @@ class _FusedVocabParallelSoftcapCE(torch.autograd.Function):
                                 grad_weight_accum.copy_(prod)
                             else:
                                 grad_weight_accum.add_(prod)
-                        y_idx = y_safe if y_safe.dtype == torch.int64 else y_safe.to(torch.int64)
-                        grad_weight_accum.index_add_(0, y_idx, ht_c)
+                        grad_weight_accum.index_add_(0, y_safe, ht_c)
 
         del (
             z_storage,
             stats_storage,
             all_stats_storage,
+            block_loss_storage,
+            block_acc_storage,
             dy_coeff_storage,
+            inv_d_storage,
+            y_safe_storage,
             h_scaled_storage,
             h_target_storage,
             w_mm,
@@ -4184,7 +4432,8 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
                                 side = torch.cuda.Stream(device=src_labels.device)
                                 _compact_streams[dev] = side
                         start_async_flash_mask_check(attention_mask, side)
-                    mask_probe = _launch_async_mask_probe(attention_mask, position_ids)
+                    if _uses_async_mask_probe(self):
+                        mask_probe = _launch_async_mask_probe(attention_mask, position_ids)
                     vocab_est = int(self.lm_head.weight.shape[0]) if hasattr(self, "lm_head") else 0
                     lm_head_trainable = (
                         torch.is_grad_enabled() and hasattr(self, "lm_head") and self.lm_head.weight.requires_grad
@@ -4233,7 +4482,8 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
                     else 0
                 )
                 start_async_unpad_stats_check(attention_mask, unpad_keep_probe, side)
-            mask_probe = _launch_async_mask_probe(attention_mask, position_ids)
+            if _uses_async_mask_probe(self):
+                mask_probe = _launch_async_mask_probe(attention_mask, position_ids)
 
         cache_name = resolve_cache_name(self.model.forward)
         text_only_input_ids = (
@@ -4283,7 +4533,11 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
         with (
             scoped_text_only_input_ids(text_only_input_ids),
             scoped_mask_probe(mask_probe),
-            scoped_unpad_logits_to_keep(unpad_keep, allow_packed_tail=allow_packed_tail) as unpad_info,
+            scoped_unpad_logits_to_keep(
+                unpad_keep,
+                allow_packed_tail=allow_packed_tail,
+                verified_hooks_root=self.model if allow_packed_tail else None,
+            ) as unpad_info,
         ):
             outputs = self.model(
                 input_ids=input_ids,
@@ -4972,7 +5226,52 @@ def _collect_softcap_ce_warmup_units(model: nn.Module) -> list[Callable[[], None
                             return_token_accuracy=ra,
                         )
 
+                    _warm_vp_one._halo_warmup_weight = 10
                     units.append(_warm_vp_one)
+
+                    def _warm_vp_reduce_one(v=v_vp, dev=device, ra=ret_acc, hg=has_g, tp=tp_size):
+                        st = torch.ones((tp, 4, 4) if ra else (4, 2), device=dev, dtype=torch.float32)
+                        y = torch.tensor([0, 1, 2, v + 1], device=dev, dtype=torch.long)
+                        dy_c = torch.full((4,), -1.0, device=dev, dtype=torch.float32) if hg else None
+                        inv_d = torch.empty((4,), device=dev, dtype=torch.float32) if hg else None
+                        y_safe = torch.empty((4,), device=dev, dtype=torch.int64) if hg else None
+                        bl = torch.empty((1,), device=dev, dtype=torch.float32)
+                        ba = torch.empty((1,), device=dev, dtype=torch.float32) if ra else None
+                        _launch_vp_reduce_stats_and_prep(
+                            st,
+                            y,
+                            dy_c,
+                            inv_d,
+                            y_safe,
+                            torch.ones((), device=dev, dtype=torch.float32),
+                            bl,
+                            ba,
+                            4,
+                            0,
+                            v,
+                            tp,
+                            return_token_accuracy=ra,
+                            needs_grad=hg,
+                        )
+                        _launch_vp_reduce_stats_and_prep(
+                            st,
+                            y,
+                            dy_c,
+                            inv_d,
+                            y_safe,
+                            1.0,
+                            bl,
+                            ba,
+                            4,
+                            0,
+                            v,
+                            tp,
+                            return_token_accuracy=ra,
+                            needs_grad=hg,
+                        )
+
+                    _warm_vp_reduce_one._halo_warmup_weight = 5
+                    units.append(_warm_vp_reduce_one)
 
             def _warm_vp_finish_gi(h=h_warm, dev=device, dt=dtype):
                 gi = torch.zeros((4, h), device=dev, dtype=dt)
@@ -4982,6 +5281,8 @@ def _collect_softcap_ce_warmup_units(model: nn.Module) -> list[Callable[[], None
                 dy_z = torch.tensor([-1.0, 0.0, -1.0, 0.0], device=dev, dtype=torch.float32)
                 _finish_single_pass_grad_input(gi, w, y_s, inv_d, dy_z, LABEL_IGNORE_INDEX, no_ignore=True)
 
+            _warm_vp_finish_gi._halo_warmup_weight = 4
+
             def _warm_vp_scale_dw(h=h_warm, dev=device, dt=dtype):
                 gi = torch.zeros((4, h), device=dev, dtype=dt)
                 y_s = torch.zeros((4,), device=dev, dtype=torch.long)
@@ -4990,6 +5291,8 @@ def _collect_softcap_ce_warmup_units(model: nn.Module) -> list[Callable[[], None
                 hs = torch.empty((4, h), device=dev, dtype=dt)
                 ht = torch.empty((4, h), device=dev, dtype=torch.float32)
                 _scale_hidden_for_single_pass_dw(gi, hs, ht, y_s, inv_d, dy_z, LABEL_IGNORE_INDEX, no_ignore=True)
+
+            _warm_vp_scale_dw._halo_warmup_weight = 4
 
             def _warm_vp_scale_flat(dev=device, dt=dtype):
                 _scale_flat_or_2d(
@@ -5016,6 +5319,7 @@ def _collect_softcap_ce_warmup_units(model: nn.Module) -> list[Callable[[], None
                     if cg:
                         torch.autograd.grad(loss_sum, (z,))
 
+                _warm_tp_inplace_one._halo_warmup_weight = 10
                 units.append(_warm_tp_inplace_one)
     else:
         warm_frozen = warm_ce and hints.use_peft is not False and can_single_pass
@@ -5036,6 +5340,7 @@ def _collect_softcap_ce_warmup_units(model: nn.Module) -> list[Callable[[], None
                     )
                     torch.autograd.grad(loss, (x,))
 
+                _warm_single_pass_one._halo_warmup_weight = 10
                 units.append(_warm_single_pass_one)
 
             # Directly warm the compacted (no_ignore=True) single-pass finish + scatter kernels at head.in_features,
@@ -5047,6 +5352,8 @@ def _collect_softcap_ce_warmup_units(model: nn.Module) -> list[Callable[[], None
                 inv_d = torch.ones((2,), device=dev, dtype=torch.float32)
                 dy_z = torch.full((2,), -1.0, device=dev, dtype=torch.float32)
                 _finish_single_pass_grad_input(gi, w_tiny, y_s, inv_d, dy_z, LABEL_IGNORE_INDEX, no_ignore=True)
+
+            _warm_sp_finish_gi._halo_warmup_weight = 4
 
             def _warm_sp_scatter_rows(h=h_warm, dev=device, dt=dtype):
                 gi = torch.zeros((2, h), device=dev, dtype=dt)
@@ -5061,7 +5368,17 @@ def _collect_softcap_ce_warmup_units(model: nn.Module) -> list[Callable[[], None
             units.extend((_warm_sp_finish_gi, _warm_sp_scatter_rows))
 
         if warm_trainable:
-            v_bd = min(_SOFTCAP_CE_BLOCK_SIZE, triton.next_power_of_2(vocab_size))
+            v_bd_cap = (
+                _SOFTCAP_CE_SINGLE_PASS_BLOCK_SIZE
+                if (
+                    can_single_pass
+                    and softcap <= 35.0
+                    and getattr(head, "bias", None) is None
+                    and not torch.are_deterministic_algorithms_enabled()
+                )
+                else _SOFTCAP_CE_BLOCK_SIZE
+            )
+            v_bd = min(v_bd_cap, triton.next_power_of_2(vocab_size))
             if hints.is_cp_mode is True:
                 combos = [("sum", False, True)]
             elif hints.is_cp_mode is False:
@@ -5093,6 +5410,7 @@ def _collect_softcap_ce_warmup_units(model: nn.Module) -> list[Callable[[], None
                     )
                     torch.autograd.grad(loss, (x, wt))
 
+                _warm_bounded_one._halo_warmup_weight = 10
                 units.append(_warm_bounded_one)
 
             def _warm_bd_finish_gi(h=h_warm, dev=device, dt=dtype):
@@ -5103,6 +5421,8 @@ def _collect_softcap_ce_warmup_units(model: nn.Module) -> list[Callable[[], None
                 dy_z = torch.full((2,), -1.0, device=dev, dtype=torch.float32)
                 _finish_single_pass_grad_input(gi, w_tiny, y_s, inv_d, dy_z, LABEL_IGNORE_INDEX, no_ignore=True)
 
+            _warm_bd_finish_gi._halo_warmup_weight = 4
+
             def _warm_bd_scale_dw(h=h_warm, dev=device, dt=dtype):
                 gi = torch.zeros((2, h), device=dev, dtype=dt)
                 y_s = torch.tensor([0, 1], device=dev, dtype=torch.long)
@@ -5111,6 +5431,8 @@ def _collect_softcap_ce_warmup_units(model: nn.Module) -> list[Callable[[], None
                 hs = torch.empty((2, h), device=dev, dtype=dt)
                 ht = torch.empty((2, h), device=dev, dtype=torch.float32)
                 _scale_hidden_for_single_pass_dw(gi, hs, ht, y_s, inv_d, dy_z, LABEL_IGNORE_INDEX, no_ignore=True)
+
+            _warm_bd_scale_dw._halo_warmup_weight = 4
 
             def _warm_bd_scatter_rows(h=h_warm, dev=device, dt=dtype):
                 gi = torch.zeros((2, h), device=dev, dtype=dt)
@@ -5128,7 +5450,7 @@ def _collect_softcap_ce_warmup_units(model: nn.Module) -> list[Callable[[], None
 
         def _warm_async_label_compact(dev=device):
             pre = _launch_async_label_compaction(
-                torch.tensor([-100, 0, 1, -100], device=dev, dtype=torch.long), LABEL_IGNORE_INDEX
+                torch.tensor([-100, 0, 1, -1], device=dev, dtype=torch.long), LABEL_IGNORE_INDEX
             )
             pre.done_event.synchronize()
 
@@ -5149,6 +5471,7 @@ def _collect_softcap_ce_warmup_units(model: nn.Module) -> list[Callable[[], None
                     with torch.no_grad():
                         fused_scale_softcap(z.detach(), ls, sc, inplace=False)
 
+            _warm_scale_softcap._halo_warmup_weight = 6
             units.append(_warm_scale_softcap)
 
         def _warm_scatter_active(dev=device, dt=dtype, only_maps=compact_deferred):

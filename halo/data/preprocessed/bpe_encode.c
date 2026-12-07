@@ -133,103 +133,27 @@ static inline size_t next_pretoken_o200k(const uint8_t *s, size_t p, size_t end,
     return bpe_next_pretoken_o200k_tekken_slow(s, p, end, 1, 3, has_nfc);
 }
 
-typedef struct {
-    size_t p;
-    size_t q;
-    uint64_t w0;
-    uint64_t w1;
-    uint32_t idx;
-    uint8_t kind;
-} PretokLookahead8;
-
 int bpe_encode_segment_o200k(
     const BpeModel *m, BpeWorkerCache *cache, const uint8_t *s, size_t start, size_t end,
     IdVec *out, int64_t stop_at_len, int has_nfc
 ) {
     size_t p = start;
-    if (__builtin_expect(stop_at_len < 0 && cache != NULL, 1)) {
-        if (idvec_reserve(out, (int64_t)(end - start)) != 0) return -1;
+    if (__builtin_expect(cache != NULL, 1)) {
+        int use_ap = (!m->ignore_merges && m->ascii_pair != NULL);
         int32_t *wp = out->data + out->len;
+        int32_t *wp_end = out->data + out->cap;
         PretokLookahead8 batch[8];
-        while (p < end) {
+        int stopped = 0;
+        while (p < end && !stopped) {
+            if (stop_at_len >= 0 && (int64_t)(wp - out->data) >= stop_at_len) break;
             int n = 0;
             for (; n < 8 && p < end; n++) {
                 size_t q = next_pretoken_o200k(s, p, end, has_nfc);
-                size_t wlen = q - p;
-                batch[n].p = p;
-                batch[n].q = q;
-                if (wlen == 1u) {
-                    batch[n].kind = 0u;
-                } else if (__builtin_expect(wlen <= 8u && end - p >= 8u, 1)) {
-                    uint64_t a;
-                    memcpy(&a, s + p, 8);
-                    uint64_t w0 = a & FAST_LEN_MASK[wlen];
-                    uint32_t idx = fast_cache_index(w0, wlen);
-                    batch[n].w0 = w0;
-                    batch[n].idx = idx;
-                    batch[n].kind = 1u;
-                    __builtin_prefetch(&cache->fast[idx], 0, 3);
-                } else if (__builtin_expect(wlen <= 16u && end - p >= 16u, 1)) {
-                    uint64_t w0, w1;
-                    memcpy(&w0, s + p, 8);
-                    memcpy(&w1, s + p + 8, 8);
-                    w1 &= FAST_LEN_MASK[wlen - 8u];
-                    uint64_t h = hash_u64(w0 ^ (w1 * 0x9e3779b97f4a7c15ULL) ^ ((uint64_t)wlen << 56));
-                    uint32_t idx = (uint32_t)h & WORD_CACHE_SET_MASK;
-                    batch[n].w0 = w0;
-                    batch[n].w1 = w1;
-                    batch[n].idx = idx;
-                    batch[n].kind = 2u;
-                    __builtin_prefetch(&cache->slots[idx], 0, 3);
-                } else {
-                    batch[n].kind = 3u;
-                }
+                pretok8_fill_one(m, cache, s, p, q, end, use_ap, &batch[n]);
                 p = q;
             }
-            for (int k = 0; k < n; k++) {
-                uint8_t kind = batch[k].kind;
-                size_t bp = batch[k].p;
-                size_t wlen = batch[k].q - bp;
-                if (kind == 0u) {
-                    *wp++ = m->byte_to_id[s[bp]];
-                    continue;
-                }
-                if (kind == 1u) {
-                    const FastWordSlot *fsl = &cache->fast[batch[k].idx];
-                    uint32_t meta = fsl->meta;
-                    if (__builtin_expect(fsl->k0 == batch[k].w0 && (meta >> FAST_META_LEN_SHIFT) == (uint32_t)wlen, 1)) {
-                        wp[0] = (int32_t)(meta & FAST_META_VAL0_MASK);
-                        wp[1] = fsl->val1;
-                        wp += 1u + ((meta >> FAST_META_PAIR_SHIFT) & 1u);
-                        continue;
-                    }
-                } else if (kind == 2u) {
-                    const WordCacheSlot *sl = &cache->slots[batch[k].idx];
-                    if (__builtin_expect(
-                            sl->k0 == batch[k].w0 && sl->k1 == batch[k].w1 && sl->key_len == (uint16_t)wlen &&
-                            (unsigned)(sl->val_len - 1u) <= 2u, 1
-                        )) {
-                        wp[0] = sl->val0;
-                        wp[1] = sl->val1;
-                        wp[2] = sl->val2;
-                        wp += sl->val_len;
-                        continue;
-                    }
-                    const WordCacheSlot *sl1 = sl + 1;
-                    if (__builtin_expect(
-                            sl1->k0 == batch[k].w0 && sl1->k1 == batch[k].w1 && sl1->key_len == (uint16_t)wlen &&
-                            (unsigned)(sl1->val_len - 1u) <= 2u, 1
-                        )) {
-                        wp[0] = sl1->val0;
-                        wp[1] = sl1->val1;
-                        wp[2] = sl1->val2;
-                        wp += sl1->val_len;
-                        continue;
-                    }
-                }
-                out->len = (int64_t)(wp - out->data);
-                if (bpe_encode_word_slow(m, cache, s + bp, wlen, end - bp, out) != 0) return -1;
-                wp = out->data + out->len;
+            if (pretok8_emit_batch(m, cache, s, end, batch, n, 0, stop_at_len, out, &wp, &wp_end, &stopped) != 0) {
+                return -1;
             }
         }
         out->len = (int64_t)(wp - out->data);

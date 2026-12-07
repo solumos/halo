@@ -41,6 +41,7 @@ from halo.models.attention.backend_setup import (
     has_only_unpad_safe_subtree_hooks,
     is_memoized_all_ones_mask,
     is_packed_unpad_tail_allowed,
+    is_unpad_subtree_hooks_verified,
     mark_all_ones_mask,
     mark_unpacked_position_ids,
     record_unpad_result,
@@ -109,8 +110,13 @@ def _is_plain_tensor(tensor: torch.Tensor) -> bool:
 
 
 def _is_fsdp_hook(hook) -> bool:
-    mod = getattr(hook, "__module__", None) or getattr(type(hook), "__module__", "")
-    return isinstance(mod, str) and mod.startswith("torch.distributed.fsdp")
+    owner = getattr(hook, "__self__", None)
+    mod = (
+        getattr(owner, "__module__", None)
+        or getattr(hook, "__module__", None)
+        or getattr(type(hook), "__module__", "")
+    )
+    return isinstance(mod, str) and mod.startswith(("torch.distributed.fsdp", "halo.distributed.fsdp"))
 
 
 def _has_non_fsdp_hooks(module: nn.Module) -> bool:
@@ -1384,15 +1390,40 @@ def _resolve_inter_layer_chain_count(model: nn.Module, layers: nn.ModuleList, hi
     return n_chain
 
 
+def _same_fsdp_param_group(prev_layer: nn.Module, next_layer: nn.Module) -> bool:
+    """True when ``prev_layer`` and ``next_layer`` belong to the exact same FSDP2 ``FSDPParamGroup`` (duck-typed via
+    ``_get_fsdp_state``, zero ``torch.distributed`` imports) without inter-layer resharding, so both layers unshard
+    and reduce-scatter together."""
+    get_prev = getattr(prev_layer, "_get_fsdp_state", None)
+    get_next = getattr(next_layer, "_get_fsdp_state", None)
+    if not (callable(get_prev) and callable(get_next)):
+        return False
+    prev_state = get_prev()
+    next_state = get_next()
+    if prev_state is None or prev_state is not next_state:
+        return False
+    group = getattr(prev_state, "_fsdp_param_group", None)
+    if group is None or getattr(group, "_reshard_after_forward", False):
+        return False
+    modules = getattr(group, "modules", None)
+    return isinstance(modules, (tuple, list)) and prev_layer in modules and next_layer in modules
+
+
 def _can_chain_boundary(prev_layer: nn.Module, next_layer: nn.Module, hidden_states: torch.Tensor) -> bool:
-    """True when ``prev_layer.post_feedforward_layernorm`` (frozen, plain, hook-free) + residual add can fuse with
-    ``next_layer.input_layernorm`` inside ``next_layer`` without crossing an FSDP2 unit or weight-grad boundary."""
+    """True when ``prev_layer.post_feedforward_layernorm`` + residual add can fuse with ``next_layer.input_layernorm``
+    inside ``next_layer`` without crossing an FSDP2 unit boundary: allowed for unhooked frozen plain norms (LoRA /
+    1-GPU) or for two layers sharing one FSDP2 ``FSDPParamGroup`` (26/51 boundaries at ``LAYERS_PER_UNIT=2``)."""
+    layer_cls = modeling_muse_glimmer.MuseGlimmerTextDecoderLayer
     if (
-        type(prev_layer) is not modeling_muse_glimmer.MuseGlimmerTextDecoderLayer
-        or type(next_layer) is not modeling_muse_glimmer.MuseGlimmerTextDecoderLayer
-        or not getattr(type(prev_layer).forward, _PATCHED_ATTR, False)
-        or not _has_no_layer_hooks(prev_layer)
-        or not _has_no_layer_hooks(next_layer)
+        not isinstance(prev_layer, layer_cls)
+        or not isinstance(next_layer, layer_cls)
+        or type(prev_layer).forward is not layer_cls.forward
+        or type(next_layer).forward is not layer_cls.forward
+        or not getattr(layer_cls.forward, _PATCHED_ATTR, False)
+        or nn.modules.module._global_forward_pre_hooks
+        or nn.modules.module._global_forward_hooks
+        or nn.modules.module._global_backward_pre_hooks
+        or nn.modules.module._global_backward_hooks
     ):
         return False
     post_ffn = prev_layer.post_feedforward_layernorm
@@ -1402,28 +1433,37 @@ def _can_chain_boundary(prev_layer: nn.Module, next_layer: nn.Module, hidden_sta
         or type(next_in) is not modeling_muse_glimmer.MuseGlimmerTextCenteredRMSNorm
         or _has_any_hooks(post_ffn)
         or _has_any_hooks(next_in)
+        or hasattr(post_ffn, "_get_fsdp_state")
+        or hasattr(next_in, "_get_fsdp_state")
     ):
         return False
     pw = getattr(post_ffn, "weight", None)
     nw = getattr(next_in, "weight", None)
+    if (
+        pw is None
+        or nw is None
+        or not pw.is_cuda
+        or not nw.is_cuda
+        or pw.device != hidden_states.device
+        or nw.device != hidden_states.device
+        or pw.dtype != nw.dtype
+        or pw.dtype not in _SUPPORTED_DTYPES
+        or hidden_states.dtype not in _SUPPORTED_DTYPES
+        or pw.ndim != 1
+        or nw.ndim != 1
+        or pw.shape != nw.shape
+        or pw.shape[0] != hidden_states.shape[-1]
+        or pw.shape[0] > MAX_SINGLE_PASS_NORM
+    ):
+        return False
+    if _same_fsdp_param_group(prev_layer, next_layer):
+        return not _has_non_fsdp_hooks(prev_layer) and not _has_non_fsdp_hooks(next_layer)
     return (
-        pw is not None
-        and nw is not None
-        and not pw.requires_grad
-        and pw.is_cuda
-        and nw.is_cuda
-        and pw.device == hidden_states.device
-        and nw.device == hidden_states.device
+        not pw.requires_grad
+        and _has_no_layer_hooks(prev_layer)
+        and _has_no_layer_hooks(next_layer)
         and _is_plain_tensor(pw)
         and _is_plain_tensor(nw)
-        and pw.dtype == nw.dtype
-        and pw.dtype in _SUPPORTED_DTYPES
-        and hidden_states.dtype in _SUPPORTED_DTYPES
-        and pw.ndim == 1
-        and nw.ndim == 1
-        and pw.shape == nw.shape
-        and pw.shape[0] == hidden_states.shape[-1]
-        and pw.shape[0] <= MAX_SINGLE_PASS_NORM
     )
 
 
@@ -1689,6 +1729,7 @@ def _build_model_forward(original):
         layer_kwargs = kwargs
         layer_position_ids = position_ids
 
+        hooks_preverified = is_unpad_subtree_hooks_verified(self)
         if isinstance(attention_mask, dict):
             causal_mask_mapping = attention_mask
         elif self.config._attn_implementation in _DIRECT_FLASH_IMPLS and (
@@ -1719,10 +1760,10 @@ def _build_model_forward(original):
             and not torch.cuda.is_current_stream_capturing()
             and n_layers > 0
             and isinstance(self.norm, (modeling_muse_glimmer.MuseGlimmerRMSNorm, nn.Identity))
-            and not _has_non_fsdp_hooks(self.norm)
+            and (hooks_preverified or not _has_non_fsdp_hooks(self.norm))
             and all(
                 type(layer.self_attn) is modeling_muse_glimmer.MuseGlimmerTextAttention
-                and has_only_unpad_safe_subtree_hooks(layer)
+                and (hooks_preverified or has_only_unpad_safe_subtree_hooks(layer))
                 for layer in layers
             )
             and (
@@ -2014,6 +2055,7 @@ def _collect_muse_glimmer_warmup_units(model: nn.Module) -> list[Callable[[], No
                         out = centered_rms_norm(x, w, e)
                         torch.autograd.grad(out, (x, w), torch.ones_like(out))
 
+                    _warm_centered_train._halo_warmup_weight = 6
                     units.append(_warm_centered_train)
                 if warm_frozen:
 
@@ -2023,6 +2065,7 @@ def _collect_muse_glimmer_warmup_units(model: nn.Module) -> list[Callable[[], No
                         out_f = centered_rms_norm(x, w, e)
                         torch.autograd.grad(out_f, (x,), torch.ones_like(out_f))
 
+                    _warm_centered_frozen._halo_warmup_weight = 6
                     units.append(_warm_centered_frozen)
                 if warm_no_grad:
 
@@ -2032,8 +2075,9 @@ def _collect_muse_glimmer_warmup_units(model: nn.Module) -> list[Callable[[], No
                         with torch.no_grad():
                             centered_rms_norm(x, w, e)
 
+                    _warm_centered_ng._halo_warmup_weight = 4
                     units.append(_warm_centered_ng)
-        rope_batches = (1,) if hints.max_batch_size == 1 else (1, 2)
+        rope_batches = (1,) if (hints.max_batch_size == 1 or hints.per_row_position_ids is True) else (1, 2)
         for n_q, n_k, hd, eps in sorted(attn_heads):
             for batch in rope_batches:
 
@@ -2045,6 +2089,7 @@ def _collect_muse_glimmer_warmup_units(model: nn.Module) -> list[Callable[[], No
                     qo, ko = qk_rms_norm_rope_bthd(q, k, cos, sin, e, 1.0, orthogonal_rope=True)
                     torch.autograd.grad((qo, ko), (q, k), (torch.ones_like(qo), torch.ones_like(ko)))
 
+                _warm_rope_b._halo_warmup_weight = 10
                 units.append(_warm_rope_b)
                 if warm_no_grad:
 
@@ -2056,6 +2101,7 @@ def _collect_muse_glimmer_warmup_units(model: nn.Module) -> list[Callable[[], No
                         with torch.no_grad():
                             qk_rms_norm_rope_bthd(q, k, cos, sin, e, 1.0, orthogonal_rope=True)
 
+                    _warm_rope_b_ng._halo_warmup_weight = 6
                     units.append(_warm_rope_b_ng)
 
             def _warm_nope(nq=n_q, nk=n_k, d=hd, e=eps, dev=device, dt=dtype):
@@ -2064,6 +2110,7 @@ def _collect_muse_glimmer_warmup_units(model: nn.Module) -> list[Callable[[], No
                 qn, kn = qk_rms_norm_rope_bthd(q, k, None, None, e, 1.0)
                 torch.autograd.grad((qn, kn), (q, k), (torch.ones_like(qn), torch.ones_like(kn)))
 
+            _warm_nope._halo_warmup_weight = 9
             units.append(_warm_nope)
             if warm_no_grad:
 
@@ -2073,6 +2120,7 @@ def _collect_muse_glimmer_warmup_units(model: nn.Module) -> list[Callable[[], No
                     with torch.no_grad():
                         qk_rms_norm_rope_bthd(q, k, None, None, e, 1.0)
 
+                _warm_nope_ng._halo_warmup_weight = 5
                 units.append(_warm_nope_ng)
     return units
 

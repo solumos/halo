@@ -379,7 +379,7 @@ int pq_parse_page_header(const uint8_t *buf, size_t len, size_t *pos, ParsedPage
 static int pq_parse_page_header_fd(int fd, size_t limit, size_t *file_pos, ParsedPageHeader *h) {
     if (*file_pos >= limit) return -1;
     size_t remain = limit - *file_pos;
-    uint8_t stack_buf[4096];
+    uint8_t stack_buf[512];
     size_t want = remain < sizeof(stack_buf) ? remain : sizeof(stack_buf);
     if (pq_pread_full(fd, stack_buf, want, *file_pos) != 0) return -1;
     size_t local_pos = 0;
@@ -390,7 +390,7 @@ static int pq_parse_page_header_fd(int fd, size_t limit, size_t *file_pos, Parse
     if (want == remain) return -1;
     const size_t max_hdr_cap = 16u * 1024u * 1024u;
     size_t max_want = remain < max_hdr_cap ? remain : max_hdr_cap;
-    size_t cap = 8192u;
+    size_t cap = 4096u;
     while (want < max_want) {
         size_t next_want = max_want < cap ? max_want : cap;
         uint8_t *heap_buf = (uint8_t *)malloc(next_want);

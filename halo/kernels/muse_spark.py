@@ -4169,6 +4169,7 @@ def build_muse_spark_warmup_units(
     lora_rank: int = 32,
     max_seq_len: int | None = None,
     max_batch_size: int | None = None,
+    per_row_position_ids: bool | None = None,
 ) -> list[Callable[[], None]]:
     """Build atomic Muse Spark Triton warm-up units so callers can pool and rank-rotate them across modules."""
     units: list[Callable[[], None]] = []
@@ -4393,7 +4394,7 @@ def build_muse_spark_warmup_units(
             _warm_ffn_res_ng_slot._halo_warmup_weight = 5
             units.append(_warm_ffn_res_ng_slot)
 
-    rope_batches = (1,) if max_batch_size == 1 else (1, 2)
+    rope_batches = (1,) if (max_batch_size == 1 or per_row_position_ids is True) else (1, 2)
     for n_q_heads, n_k_heads, head_dim, eps in sorted(attn_head_layouts):
         # Split COS_BROADCAST=False (batch=1), COS_BROADCAST=True (batch=2), NoPE, no_grad, o_gate bwd, and each
         # o_lora split_h into atomic units so multi-rank flock coordination compiles them in parallel.
@@ -4407,6 +4408,7 @@ def build_muse_spark_warmup_units(
                 q_out_o, k_out_o = qk_rms_norm_rope_bthd(q, k, cos, sin, e, 1.0, orthogonal_rope=True)
                 torch.autograd.grad((q_out_o, k_out_o), (q, k), (torch.ones_like(q_out_o), torch.ones_like(k_out_o)))
 
+            _warm_qk_rope_b._halo_warmup_weight = 10
             units.append(_warm_qk_rope_b)
             if warm_no_grad:
 
@@ -4418,6 +4420,7 @@ def build_muse_spark_warmup_units(
                     with torch.no_grad():
                         qk_rms_norm_rope_bthd(q, k, cos, sin, e, 1.0, orthogonal_rope=True)
 
+                _warm_qk_rope_b_ng._halo_warmup_weight = 6
                 units.append(_warm_qk_rope_b_ng)
 
         def _warm_qk_nope(nq=n_q_heads, nk=n_k_heads, hd=head_dim, e=eps):
@@ -4426,6 +4429,7 @@ def build_muse_spark_warmup_units(
             q_nope, k_nope = qk_rms_norm_rope_bthd(q, k, None, None, e, 1.0)
             torch.autograd.grad((q_nope, k_nope), (q, k), (torch.ones_like(q_nope), torch.ones_like(k_nope)))
 
+        _warm_qk_nope._halo_warmup_weight = 9
         units.append(_warm_qk_nope)
         if warm_no_grad:
 
@@ -4435,6 +4439,7 @@ def build_muse_spark_warmup_units(
                 with torch.no_grad():
                     qk_rms_norm_rope_bthd(q, k, None, None, e, 1.0)
 
+            _warm_qk_nope_ng._halo_warmup_weight = 5
             units.append(_warm_qk_nope_ng)
 
         can_o_lora = (
@@ -4452,6 +4457,7 @@ def build_muse_spark_warmup_units(
                 og_out = rms_norm_sigmoid_gate(q, g, e)
                 torch.autograd.grad(og_out, (q, g), torch.ones_like(og_out))
 
+            _warm_o_gate_base._halo_warmup_weight = 8
             units.append(_warm_o_gate_base)
         if can_o_lora:
             max_tokens = (
@@ -4478,6 +4484,7 @@ def build_muse_spark_warmup_units(
                     if do_bwd:
                         torch.autograd.grad(out_o, (q, g), torch.ones_like(out_o))
 
+                _warm_o_lora_split._halo_warmup_weight = 9
                 units.append(_warm_o_lora_split)
                 if warm_no_grad:
 
@@ -4488,6 +4495,7 @@ def build_muse_spark_warmup_units(
                         with torch.no_grad():
                             rms_norm_sigmoid_gate_lora_a(q, g, a_w, e, split_h=sh)
 
+                    _warm_o_lora_split_ng._halo_warmup_weight = 5
                     units.append(_warm_o_lora_split_ng)
 
     for entry in sorted(ep_unpermute_layouts, key=str):
@@ -4573,6 +4581,7 @@ def warm_muse_spark_kernels(
     lora_rank: int = 32,
     max_seq_len: int | None = None,
     max_batch_size: int | None = None,
+    per_row_position_ids: bool | None = None,
 ) -> None:
     """Compile every reachable Muse Spark Triton kernel forward and backward on one synthetic row. Rank-local; units
     are split finely and rotated by ``LOCAL_RANK`` so ranks sharing ``TRITON_CACHE_DIR`` compile distinct kernels in
@@ -4599,6 +4608,7 @@ def warm_muse_spark_kernels(
         lora_rank=lora_rank,
         max_seq_len=max_seq_len,
         max_batch_size=max_batch_size,
+        per_row_position_ids=per_row_position_ids,
     )
     for unit in _rotated_for_local_rank(units):
         unit()

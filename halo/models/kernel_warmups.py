@@ -44,6 +44,7 @@ class WarmupHints:
     compact_full_logits: bool | None = None
     input_requires_grad: bool | None = None
     reentrant_lora_no_eval: bool | None = None
+    per_row_position_ids: bool | None = None
 
 
 @dataclass(frozen=True)
@@ -93,6 +94,7 @@ def warmup_hints_scope(
     compact_full_logits: bool | None = None,
     input_requires_grad: bool | None = None,
     reentrant_lora_no_eval: bool | None = None,
+    per_row_position_ids: bool | None = None,
 ) -> Iterator[None]:
     """Scope warm-up hints around model loading so rank-rotated load-time warm-ups skip unreachable variants."""
     token = _warmup_hints.set(
@@ -111,6 +113,7 @@ def warmup_hints_scope(
             compact_full_logits=compact_full_logits,
             input_requires_grad=input_requires_grad,
             reentrant_lora_no_eval=reentrant_lora_no_eval,
+            per_row_position_ids=per_row_position_ids,
         )
     )
     try:

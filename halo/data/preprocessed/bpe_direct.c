@@ -77,18 +77,36 @@ void bpe_direct_seg_insert(
     DirectVocabSlot *slots, uint32_t seg_mask, uint32_t seg_shift, uint32_t seg_and,
     const uint8_t *arena, uint32_t off, uint32_t len, int32_t id, uint64_t h
 ) {
+    if (len == 0u || len > 255u) return;
     uint32_t base = ((uint32_t)(h >> 60) & seg_and) << seg_shift;
     uint32_t pos = (uint32_t)h & seg_mask;
+    if (__builtin_expect(len <= 8u, 1)) {
+        uint64_t k64 = bpe_load_u64_zpad(arena + off, (size_t)len);
+        for (;;) {
+            DirectVocabSlot *sl = &slots[base + pos];
+            if (sl->off_len == 0u) {
+                sl->data = k64;
+                sl->off_len = len;
+                sl->id = id;
+                return;
+            }
+            if (sl->off_len == len && sl->data == k64) {
+                sl->id = id;
+                return;
+            }
+            pos = (pos + 1u) & seg_mask;
+        }
+    }
     uint32_t off_len = (off << 8) | len;
     for (;;) {
         DirectVocabSlot *sl = &slots[base + pos];
-        if (sl->hash == 0) {
-            sl->hash = h;
+        if (sl->off_len == 0u) {
+            sl->data = h;
             sl->off_len = off_len;
             sl->id = id;
             return;
         }
-        if (sl->hash == h && (sl->off_len & 0xFFu) == len &&
+        if (sl->data == h && (sl->off_len & 0xFFu) == len &&
             memcmp(arena + (sl->off_len >> 8), arena + off, len) == 0) {
             sl->id = id;
             return;
@@ -219,14 +237,28 @@ int bpe_direct_vocab_lookup(
     const DirectVocabSlot *slots, uint32_t seg_mask, uint32_t seg_shift, uint32_t seg_and,
     const uint8_t *arena, const uint8_t *key, size_t len, int32_t *out_id
 ) {
-    if (len > 255u) return 0;
+    if (len == 0u || len > 255u) return 0;
     uint64_t h = hash_bytes(key, len);
     uint32_t base = ((uint32_t)(h >> 60) & seg_and) << seg_shift;
     uint32_t pos = (uint32_t)h & seg_mask;
+    if (__builtin_expect(len <= 8u, 1)) {
+        uint32_t want_len = (uint32_t)len;
+        uint64_t k64 = bpe_load_u64_zpad(key, len);
+        for (;;) {
+            const DirectVocabSlot *sl = &slots[base + pos];
+            if (sl->off_len == 0u) return 0;
+            if (sl->off_len == want_len && sl->data == k64) {
+                *out_id = sl->id;
+                return 1;
+            }
+            pos = (pos + 1u) & seg_mask;
+        }
+    }
+    uint32_t want_len = (uint32_t)len;
     for (;;) {
         const DirectVocabSlot *sl = &slots[base + pos];
-        if (sl->hash == 0) return 0;
-        if (sl->hash == h && (sl->off_len & 0xFFu) == (uint32_t)len &&
+        if (sl->off_len == 0u) return 0;
+        if (sl->data == h && (sl->off_len & 0xFFu) == want_len &&
             memcmp(arena + (sl->off_len >> 8), key, len) == 0) {
             *out_id = sl->id;
             return 1;
