@@ -7,10 +7,12 @@ from __future__ import annotations
 import copy
 import inspect
 import re
+from types import SimpleNamespace
 
 import pytest
 import torch
 from peft import LoraConfig, inject_adapter_in_model
+from safetensors.torch import save_file
 from torch import nn
 from transformers import AutoModelForImageTextToText
 from transformers.models.muse_glimmer import modeling_muse_glimmer
@@ -26,13 +28,16 @@ from transformers.models.muse_glimmer.modeling_muse_glimmer import (
 from halo.model_loading import checkpoint_coverage
 from halo.model_loading.checkpoint_coverage import from_pretrained_verified
 from halo.model_loading.lazy_safetensors import meta_shell
+from halo.model_loading.lazy_safetensors.materialization import SafetensorsWeightLoader, WeightAction, WeightPlan
 from halo.model_loading.lazy_safetensors.meta_shell import instantiate_on_meta
+from halo.model_loading.liger import cross_entropy as liger_ce
 from halo.model_loading.liger.cross_entropy import (
     apply_muse_glimmer_cuda_head_patch,
     fused_head_ce_sum,
 )
 from halo.models import head_transform, kernel_warmups
 from halo.models.attention.backend_setup import mark_all_ones_mask, warm_fa4_kernels
+from halo.models.attention.layout import TP_OUTPUT_SHARD_SIZE_ATTR
 from halo.models.families import muse_glimmer as family
 from halo.models.gradient_checkpointing import scoped_checkpoint_func
 from halo.models.head_transform import HeadTransform
@@ -491,6 +496,80 @@ def test_warmup_hints_scope_prunes_fa4_varlen_and_vision_and_unpad_scatter_parit
     cos_u, sin_u = family._gather_unpad_rotary((cos, sin), indices, 2, 6)
     assert cos_u.shape == (1, int(mask.sum()), 4)
     assert torch.equal(cos_u[0, 0], cos[0, 2]) and torch.equal(sin_u[0, 3], sin[0, 0])
+
+
+def test_tp_sharded_full_head_guard_and_parallel_shard_open(tmp_path):
+    """_is_tp_sharded_full_head accepts only full-width TP-sharded hook-free nn.Linear heads; SafetensorsWeightLoader
+    parallelizes multi-shard opening and fails fast on missing shards."""
+
+    class _FakeCudaTPWeight:
+        is_cuda = True
+        _local_tensor = torch.empty(4, 8)
+        device_mesh = SimpleNamespace(mesh_dim_names=("dp", "tp"))
+
+    class _FakeCudaDPWeight:
+        is_cuda = True
+        _local_tensor = torch.empty(4, 8)
+        device_mesh = SimpleNamespace(mesh_dim_names=("dp",))
+
+    head = nn.Linear(8, 8, bias=False)
+    assert not liger_ce._is_tp_sharded_full_head(head)
+    head._parameters["weight"] = _FakeCudaTPWeight()
+    # Without Halo's local forward installed on the instance, a DTensor linear must be rejected.
+    assert not liger_ce._is_tp_sharded_full_head(head)
+    head.forward = lambda x: x
+    assert liger_ce._is_tp_sharded_full_head(head)
+
+    # Plain FSDP2 ("dp",) DTensor without a "tp" mesh dim must be rejected.
+    head._parameters["weight"] = _FakeCudaDPWeight()
+    assert not liger_ce._is_tp_sharded_full_head(head)
+    head._parameters["weight"] = _FakeCudaTPWeight()
+    assert liger_ce._is_tp_sharded_full_head(head)
+
+    # Sharded-output (non-gather) TP linear must be rejected.
+    setattr(head, TP_OUTPUT_SHARD_SIZE_ATTR, 2)
+    assert not liger_ce._is_tp_sharded_full_head(head)
+    delattr(head, TP_OUTPUT_SHARD_SIZE_ATTR)
+    assert liger_ce._is_tp_sharded_full_head(head)
+
+    # FSDP2-wrapped, hooked (forward or backward), or PEFT-wrapped head must be rejected.
+    head.unshard = lambda: None
+    assert not liger_ce._is_tp_sharded_full_head(head)
+    delattr(head, "unshard")
+    h = head.register_forward_hook(lambda _m, _i, o: o)
+    assert not liger_ce._is_tp_sharded_full_head(head)
+    h.remove()
+    hb = head.register_full_backward_hook(lambda _m, _gi, _go: None)
+    assert not liger_ce._is_tp_sharded_full_head(head)
+    hb.remove()
+    head.base_layer = nn.Linear(8, 8, bias=False)
+    assert not liger_ce._is_tp_sharded_full_head(head)
+
+    # Multi-shard parallel open on CPU loads bit-exact tensors across 4 shards and fails fast when a shard is missing.
+    torch.manual_seed(31)
+    expected = {f"w{i}": torch.randn(4, 8, dtype=torch.bfloat16) for i in range(4)}
+    wmap = {}
+    for i, (k, t) in enumerate(expected.items()):
+        sf = f"shard_{i}.safetensors"
+        save_file({k: t}, str(tmp_path / sf))
+        wmap[k] = sf
+
+    class _M(nn.Module):
+        def __init__(self):
+            super().__init__()
+            for k, t in expected.items():
+                setattr(self, k, nn.Parameter(torch.empty(t.shape, device="meta", dtype=t.dtype)))
+
+    m = _M()
+    plans = [WeightPlan(WeightAction.REPLICATE, wmap[k], k, k) for k in expected]
+    SafetensorsWeightLoader(str(tmp_path), wmap, device="cpu").load_into_model(m, plans, dtype=torch.bfloat16)
+    for k, t in expected.items():
+        assert torch.equal(getattr(m, k).data, t)
+
+    wmap_bad = {**wmap, "w3": "missing_shard.safetensors"}
+    plans_bad = [WeightPlan(WeightAction.REPLICATE, wmap_bad[k], k, k) for k in expected]
+    with pytest.raises(FileNotFoundError):
+        SafetensorsWeightLoader(str(tmp_path), wmap_bad, device="cpu").load_into_model(_M(), plans_bad)
 
 
 if __name__ == "__main__":

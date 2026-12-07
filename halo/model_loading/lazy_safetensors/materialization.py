@@ -45,6 +45,7 @@ _PINNED_CHUNK_BYTES = 64 * 2**20
 _PINNED_SLOTS = 4
 _PINNED_SLOT_ALIGN = 64
 _STAGE_THREADS = 4
+_MAX_STAGE_THREADS = 8
 _PARALLEL_STAGE_MIN_BYTES = 8 * 2**20
 _FADVISE_MERGE_GAP_BYTES = 2**20
 
@@ -111,8 +112,9 @@ class _PinnedH2DTransfer:
     """Multi-buffered pinned-memory streamer for transferring CPU slices or direct ``libc.pread`` ranges to CUDA.
     Small tensors pack sequentially into a shared 64 MiB pinned slot to avoid per-tensor event synchronization bubbles."""
 
-    def __init__(self, device: str):
+    def __init__(self, device: str, *, stage_threads: int = _STAGE_THREADS):
         self._device = torch.device(device)
+        self._stage_threads = max(1, int(stage_threads))
         self._slots = [
             torch.empty(_PINNED_CHUNK_BYTES, dtype=torch.uint8, pin_memory=True) for _ in range(_PINNED_SLOTS)
         ]
@@ -120,7 +122,7 @@ class _PinnedH2DTransfer:
         self._used = [False] * _PINNED_SLOTS
         self._cursor = 0
         self._slot_pos = 0
-        self._pool = ThreadPoolExecutor(max_workers=_STAGE_THREADS)
+        self._pool = ThreadPoolExecutor(max_workers=self._stage_threads)
 
     def _reserve_slot_slice(self, size: int, stream: torch.cuda.Stream) -> tuple[int, int]:
         if self._slot_pos > 0 and self._slot_pos + size > _PINNED_CHUNK_BYTES:
@@ -145,10 +147,10 @@ class _PinnedH2DTransfer:
 
     def _stage_into(self, staged: torch.Tensor, src_chunk: torch.Tensor) -> None:
         size = src_chunk.numel()
-        if size < _PARALLEL_STAGE_MIN_BYTES or _STAGE_THREADS <= 1:
+        if size < _PARALLEL_STAGE_MIN_BYTES or self._stage_threads <= 1:
             staged.copy_(src_chunk)
             return
-        stripe = (size + _STAGE_THREADS - 1) // _STAGE_THREADS
+        stripe = (size + self._stage_threads - 1) // self._stage_threads
         futures = [
             self._pool.submit(_copy_byte_slice, staged, src_chunk, start, min(start + stripe, size))
             for start in range(0, size, stripe)
@@ -158,10 +160,10 @@ class _PinnedH2DTransfer:
 
     def _stage_pread(self, staged: torch.Tensor, fd: int, file_offset: int, size: int) -> None:
         dst_ptr = staged.data_ptr()
-        if size < _PARALLEL_STAGE_MIN_BYTES or _STAGE_THREADS <= 1:
+        if size < _PARALLEL_STAGE_MIN_BYTES or self._stage_threads <= 1:
             _pread_into_ptr(fd, dst_ptr, size, file_offset)
             return
-        stripe = (size + _STAGE_THREADS - 1) // _STAGE_THREADS
+        stripe = (size + self._stage_threads - 1) // self._stage_threads
         futures = [
             self._pool.submit(_pread_into_ptr, fd, dst_ptr + start, min(stripe, size - start), file_offset + start)
             for start in range(0, size, stripe)
@@ -435,22 +437,38 @@ class SafetensorsWeightLoader:
                 shard_plans, key=lambda p: header.entries[p.disk_key][2] if p.disk_key in header.entries else 0
             )
 
+        advise_pool: ThreadPoolExecutor | None = None
         try:
-            # Open every plan-named shard before any read so a missing or corrupt shard fails immediately.
-            for shard_file in sorted(by_shard):
+            # Open every plan-named shard before allocating pinned host staging so a missing or corrupt shard fails
+            # immediately without pinning 256 MiB; parallelize blocking open/header I/O across shards while checking
+            # results in deterministic sorted order.
+            def _open_shard(shard_file: str) -> None:
                 if self._use_pread_cuda:
                     self._open_fd(shard_file)
                     if self._shard_header(shard_file) is None:
                         self._handle(shard_file)
                 else:
                     self._handle(shard_file)
-            if self._use_pinned_h2d and live:
-                self._h2d = _PinnedH2DTransfer(self._device)
-            expert_sharded = 0
+
+            sorted_shards = sorted(by_shard)
+            if len(sorted_shards) > 1:
+                with ThreadPoolExecutor(max_workers=min(_MAX_LOAD_WORKERS, len(sorted_shards))) as open_pool:
+                    open_futs = [open_pool.submit(_open_shard, sf) for sf in sorted_shards]
+                    for fut in open_futs:
+                        fut.result()
+            else:
+                for shard_file in sorted_shards:
+                    _open_shard(shard_file)
+
             try:
                 local_world = max(1, int(os.environ.get("LOCAL_WORLD_SIZE") or "1"))
             except ValueError:
                 local_world = 1
+            stage_threads = min(_MAX_STAGE_THREADS, max(2, available_cpu_count() // local_world))
+            if self._use_pinned_h2d and live:
+                self._h2d = _PinnedH2DTransfer(self._device, stage_threads=stage_threads)
+
+            expert_sharded = 0
             cpu_workers = min(_MAX_LOAD_WORKERS, max(1, available_cpu_count() // local_world), len(live))
             if torch.device(self._device).type == "cpu" and cpu_workers > 1:
                 ordered: list[WeightPlan] = []
@@ -503,69 +521,82 @@ class SafetensorsWeightLoader:
                 else:
                     pool.shutdown(wait=True)
             else:
+                pending_advise: dict[str, Future[None]] = {}
+                if shard_order:
+                    advise_pool = ThreadPoolExecutor(max_workers=1)
                 for shard_idx, shard_file in enumerate(shard_order):
                     shard_plans = _sort_shard_plans(shard_file, by_shard[shard_file])
-                    if shard_idx == 0:
-                        _advise_shard(shard_file, shard_plans)
-                    if shard_idx + 1 < len(shard_order):
+                    if shard_idx == 0 and advise_pool is not None:
+                        pending_advise[shard_file] = advise_pool.submit(_advise_shard, shard_file, shard_plans)
+                    if shard_idx + 1 < len(shard_order) and advise_pool is not None:
                         nxt_shard = shard_order[shard_idx + 1]
-                        _advise_shard(nxt_shard, by_shard[nxt_shard])
+                        pending_advise[nxt_shard] = advise_pool.submit(_advise_shard, nxt_shard, by_shard[nxt_shard])
                     for plan in shard_plans:
                         # Ops act on non-shard dims (asserted at planning), so the ranged reads stay valid.
                         expert_sharded += _install(plan, materialize_weight_plan(plan, self._read))
                     if shard_file not in fanin_shards:
+                        adv_fut = pending_advise.pop(shard_file, None)
+                        if adv_fut is not None:
+                            adv_fut.result()
                         self._close_shard(shard_file)
             logger.info(f"Loaded {len(live)} parameters ({expert_sharded} expert-sharded) to device={self._device}")
         finally:
             try:
-                if self._h2d is not None:
-                    self._h2d.close()
+                if advise_pool is not None:
+                    advise_pool.shutdown(wait=True, cancel_futures=True)
             finally:
-                self._h2d = None
-                self._handles.clear()
-                self._headers.clear()
-                for fd in self._fds.values():
-                    with suppress(OSError):
-                        os.close(fd)
-                self._fds.clear()
+                try:
+                    if self._h2d is not None:
+                        self._h2d.close()
+                finally:
+                    self._h2d = None
+                    self._handles.clear()
+                    self._headers.clear()
+                    for fd in self._fds.values():
+                        with suppress(OSError):
+                            os.close(fd)
+                    self._fds.clear()
 
     def _open_fd(self, shard_file: str) -> int:
-        fd = self._fds.get(shard_file)
-        if fd is not None:
-            return fd
         with self._handle_lock:
             fd = self._fds.get(shard_file)
-            if fd is None:
-                fd = self._fds[shard_file] = os.open(os.path.join(self._model_path, shard_file), os.O_RDONLY)
+        if fd is not None:
             return fd
+        new_fd = os.open(os.path.join(self._model_path, shard_file), os.O_RDONLY)
+        with self._handle_lock:
+            existing = self._fds.get(shard_file)
+            if existing is None:
+                self._fds[shard_file] = new_fd
+                return new_fd
+        with suppress(OSError):
+            os.close(new_fd)
+        return existing
 
     def _shard_header(self, shard_file: str) -> _ShardHeader | None:
-        if shard_file in self._headers:
-            return self._headers[shard_file]
         with self._handle_lock:
-            if shard_file not in self._headers:
-                self._headers[shard_file] = _parse_shard_header(os.path.join(self._model_path, shard_file))
-            return self._headers[shard_file]
+            if shard_file in self._headers:
+                return self._headers[shard_file]
+        parsed = _parse_shard_header(os.path.join(self._model_path, shard_file))
+        with self._handle_lock:
+            return self._headers.setdefault(shard_file, parsed)
 
     def _close_shard(self, shard_file: str) -> None:
-        self._handles.pop(shard_file, None)
-        self._headers.pop(shard_file, None)
-        fd = self._fds.pop(shard_file, None)
+        with self._handle_lock:
+            self._handles.pop(shard_file, None)
+            self._headers.pop(shard_file, None)
+            fd = self._fds.pop(shard_file, None)
         if fd is not None:
             with suppress(OSError):
                 os.close(fd)
 
     def _handle(self, shard_file: str):
-        handle = self._handles.get(shard_file)
-        if handle is not None:
-            return handle
         with self._handle_lock:
             handle = self._handles.get(shard_file)
-            if handle is None:
-                handle = self._handles[shard_file] = safe_open(
-                    os.path.join(self._model_path, shard_file), framework="pt", device=self._open_device
-                )
+        if handle is not None:
             return handle
+        opened = safe_open(os.path.join(self._model_path, shard_file), framework="pt", device=self._open_device)
+        with self._handle_lock:
+            return self._handles.setdefault(shard_file, opened)
 
     def _try_pread_cuda(self, shard_file: str, disk_key: str, plan: WeightPlan) -> torch.Tensor | None:
         if self._h2d is None or not self._use_pread_cuda:

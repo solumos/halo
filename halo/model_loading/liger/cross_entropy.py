@@ -16,6 +16,7 @@ from typing import NamedTuple
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+import torch.utils.checkpoint as torch_checkpoint
 import triton
 import triton.language as tl
 from liger_kernel.ops.cross_entropy import MAX_FUSED_SIZE, element_mul_kernel, liger_cross_entropy_kernel
@@ -36,12 +37,13 @@ from liger_kernel.transformers.model.loss_utils import (
     unpack_cross_entropy_result,
 )
 from liger_kernel.transformers.model.output_classes import LigerMoeCausalLMOutputWithPast
+from torch.autograd.function import once_differentiable
 from transformers.loss import loss_utils
 from transformers.models.muse_glimmer import modeling_muse_glimmer
 
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX, chunked_token_sum, cross_entropy_sum, logit_chunk_rows
 from halo.kernels.lowp.frozen_bank import evict_persistent_for_headroom
-from halo.kernels.muse_glimmer import fused_scale_softcap
+from halo.kernels.muse_glimmer import fused_scale_softcap, scatter_active_rows
 from halo.kernels.triton_launch import launch_triton_kernel, try_direct_launch
 from halo.models.attention.backend_setup import (
     ensure_flash_mask_memo,
@@ -49,6 +51,7 @@ from halo.models.attention.backend_setup import (
     start_async_flash_mask_check,
 )
 from halo.models.attention.inkling2_relative_flex import scoped_mask_probe, scoped_text_only_input_ids
+from halo.models.attention.layout import TP_OUTPUT_SHARD_SIZE_ATTR
 from halo.models.families.muse_glimmer import scoped_unpad_logits_to_keep, uses_muse_glimmer_kernels
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.head_transform import HeadTransform, resolve_head_transform, resolve_head_transform_spec
@@ -97,6 +100,9 @@ _COMPACT_MIN_ROWS = 256
 _FLCE_COMPACT_MIN_ROWS = _COMPACT_MIN_ROWS
 _COMPACT_MIN_LOGITS = 32_000_000
 _COMPACT_MAX_KEEP_RATIO = 0.90
+_FULL_LOGITS_COMPACT_MAX_KEEP_RATIO = 0.85
+_TP_DIRECT_LOGITS_BUDGET_BYTES = 1024 * 1024 * 1024
+_TP_CHUNK_LOGITS_BUDGET_BYTES = 256 * 1024 * 1024
 _FLCE_WORK_ROWS_ALIGN = 64
 _COMPACT_SCATTER_BLOCK = 1024
 _COMPACT_RING_SIZE = 4
@@ -2712,6 +2718,315 @@ def _aligned_kept_rows(
     return kept_w, kept_b, None
 
 
+def _build_active_row_maps_sync_free(mask_flat: torch.Tensor, n_active: int) -> tuple[torch.Tensor, torch.Tensor]:
+    """Build ``(active_idx [n_active], inv_idx [n_rows])`` from a 1-D CUDA bool mask whose active count is already
+    known, with zero CUDA->CPU syncs."""
+    n_rows = mask_flat.numel()
+    mask_u8 = mask_flat.contiguous().to(dtype=torch.uint8)
+    pos = torch.cumsum(mask_u8, dim=0, dtype=torch.int32)
+    active_idx = torch.empty((n_active,), dtype=torch.int64, device=mask_flat.device)
+    inv_idx = torch.empty((n_rows,), dtype=torch.int32, device=mask_flat.device)
+    if n_rows > 0:
+        grid = (triton.cdiv(n_rows, _COMPACT_SCATTER_BLOCK),)
+        _scatter_valid_indices_kernel[grid](
+            mask_u8, pos, active_idx, inv_idx, n_rows, BLOCK_SIZE=_COMPACT_SCATTER_BLOCK
+        )
+    return active_idx, inv_idx
+
+
+class _FusedSoftcapCEInplace(torch.autograd.Function):
+    """In-place softcap+scale cross-entropy over freshly projected 2-D CUDA logits ``[N, V]`` (used on TP-sharded
+    full-width heads where ``lm_head`` owns the TP all-gather and backward reduction). Overwrites ``raw_logits`` in
+    place with ``d(loss_sum)/d(raw_logits) / logit_scale`` when ``raw_logits.requires_grad and compute_grad`` is True;
+    runs 1-pass forward-only without mutating ``raw_logits`` otherwise."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        raw_logits: torch.Tensor,
+        target: torch.Tensor,
+        logit_scale: float,
+        softcap: float,
+        ignore_index: int,
+        return_token_accuracy: bool,
+        compute_grad: bool = True,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        logits = raw_logits if raw_logits.is_contiguous() else raw_logits.contiguous()
+        tgt = target if target.is_contiguous() else target.contiguous()
+        n_rows, vocab_size = logits.shape
+        device = logits.device
+        needs_grad = logits.requires_grad
+        write_grad = needs_grad and compute_grad
+        alloc = torch.empty if (n_rows > 0 and vocab_size > 0) else torch.zeros
+        loss_1d = alloc((n_rows,), dtype=torch.float32, device=device)
+        acc_1d = alloc((n_rows,), dtype=torch.float32, device=device) if return_token_accuracy else None
+        if n_rows > 0 and vocab_size > 0:
+            bounded_softcap = (
+                0.0 < softcap <= 60.0
+                and logits.dtype in (torch.bfloat16, torch.float32)
+                and vocab_size <= 16_777_216
+                and math.isfinite(logit_scale)
+            )
+            block_size = min(_SOFTCAP_CE_BLOCK_SIZE, triton.next_power_of_2(vocab_size))
+            num_warps = 8 if block_size >= 4096 else 4
+            acc_arg = acc_1d if acc_1d is not None else loss_1d
+            x_s = logits.stride(-2)
+            y_s = tgt.stride(-1)
+            l_s = loss_1d.stride(-1)
+            a_s = acc_1d.stride(-1) if acc_1d is not None else 0
+            dev_idx = device.index if logits.is_cuda else -1
+            align_or = ((logits.data_ptr() | tgt.data_ptr() | loss_1d.data_ptr() | acc_arg.data_ptr() | x_s) & 15) | (
+                (x_s | y_s | l_s | a_s | vocab_size) >> 31
+            )
+            if ignore_index < -(1 << 31) or ignore_index >= (1 << 31):
+                align_or |= 1
+            ce_key = (
+                _softcap_scale_ce_kernel,
+                dev_idx,
+                logits.dtype,
+                tgt.dtype,
+                loss_1d.dtype,
+                acc_arg.dtype,
+                tgt.dtype,
+                loss_1d.dtype,
+                loss_1d.dtype,
+                True,
+                bounded_softcap,
+                False,
+                return_token_accuracy,
+                False,
+                write_grad,
+                False,
+                block_size,
+                num_warps,
+            )
+            ce_args = (
+                logits,
+                x_s,
+                tgt,
+                y_s,
+                loss_1d,
+                l_s,
+                acc_arg,
+                a_s,
+                tgt,
+                0,
+                loss_1d,
+                0,
+                loss_1d,
+                vocab_size,
+                vocab_size,
+                ignore_index,
+                float(softcap),
+                float(logit_scale),
+                float(logit_scale) / float(softcap),
+            )
+            if not try_direct_launch(_softcap_scale_ce_kernel, n_rows, 1, 1, ce_key, dev_idx, align_or, ce_args):
+                launch_triton_kernel(
+                    _softcap_scale_ce_kernel,
+                    (n_rows,),
+                    ce_key,
+                    dev_idx,
+                    align_or,
+                    ce_args,
+                    {
+                        "HAS_SOFTCAP": True,
+                        "BOUNDED_SOFTCAP": bounded_softcap,
+                        "SINGLE_PASS_UNNORM": False,
+                        "RETURN_TOKEN_ACCURACY": return_token_accuracy,
+                        "RETURN_PREDICTED_TOKENS": False,
+                        "HAS_GRADIENTS": write_grad,
+                        "HAS_DLOGITS_SCALE": False,
+                        "BLOCK_SIZE": block_size,
+                        "num_warps": num_warps,
+                    },
+                )
+        if needs_grad:
+            ctx.save_for_backward(logits.detach(), tgt)
+        ctx.logit_scale = float(logit_scale)
+        ctx.ignore_index = ignore_index
+        loss_sum = loss_1d.sum()
+        acc_sum = acc_1d.sum() if acc_1d is not None else None
+        if acc_sum is not None:
+            ctx.mark_non_differentiable(acc_sum)
+        return loss_sum, acc_sum
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_loss: torch.Tensor, _grad_acc: torch.Tensor | None):
+        if not ctx.needs_input_grad[0]:
+            return None, None, None, None, None, None, None
+        grad_logits, target = ctx.saved_tensors
+        scale = grad_loss.float() * ctx.logit_scale
+        _scale_rows_skip_ignored(grad_logits, target, scale, ctx.ignore_index)
+        return grad_logits, None, None, None, None, None, None
+
+
+def _has_no_non_fsdp_head_hooks(head: nn.Module) -> bool:
+    if nn.modules.module._global_forward_hooks or nn.modules.module._global_forward_pre_hooks:
+        return False
+    for table in (
+        head._forward_hooks,
+        head._forward_pre_hooks,
+        head._backward_hooks,
+        head._backward_pre_hooks,
+    ):
+        for hook in table.values():
+            mod = getattr(hook, "__module__", None) or getattr(type(hook), "__module__", "")
+            if not (isinstance(mod, str) and mod.startswith("torch.distributed.fsdp")):
+                return False
+    return True
+
+
+def _is_tp_sharded_full_head(head: nn.Module | None) -> bool:
+    """True when ``head`` is a TP-sharded ``nn.Linear`` with Halo's local full-width forward installed (e.g.
+    ``colwise_gather_output``), outside its own FSDP2 unit, with no PEFT wrapper or custom module hooks."""
+    if (
+        head is None
+        or not isinstance(head, nn.Linear)
+        or type(head).forward is not nn.Linear.forward
+        or "forward" not in vars(head)
+        or hasattr(head, "base_layer")
+        or hasattr(head, TP_OUTPUT_SHARD_SIZE_ATTR)
+        or hasattr(head, "unshard")
+        or nn.modules.module._global_forward_hooks
+        or nn.modules.module._global_forward_pre_hooks
+        or head._forward_hooks
+        or head._forward_pre_hooks
+        or head._backward_hooks
+        or head._backward_pre_hooks
+    ):
+        return False
+    w = getattr(head, "weight", None)
+    if w is None or not w.is_cuda or getattr(w, "_local_tensor", None) is None:
+        return False
+    mesh_dims = getattr(getattr(w, "device_mesh", None), "mesh_dim_names", None) or ()
+    return "tp" in mesh_dims
+
+
+def _tp_chunked_softcap_ce_loss(
+    model: nn.Module,
+    transform: HeadTransform,
+    flat_hidden: torch.Tensor,
+    flat_targets: torch.Tensor,
+    ignore_index: int,
+    num_items_in_batch,
+    return_token_accuracy: bool,
+    precomputed_active,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Compacted, bounded-VRAM softcap+scale CE for a TP-sharded full-width ``lm_head`` (zero ``torch.distributed``
+    imports: ``model.lm_head`` owns the TP all-gather and backward all-reduce). Uses a single direct in-place pass up
+    to 1 GiB of active logits (zero recompute) and 256 MiB checkpointed chunks above that."""
+    device = flat_hidden.device
+    n_rows = flat_targets.numel()
+    scaled_hidden = transform.scale_hidden(flat_hidden)
+    active_idx: torch.Tensor | None = None
+    n_active: int | None = None
+    if n_rows == 0:
+        n_active = 0
+    else:
+        if isinstance(precomputed_active, _PrecompactedLabels):
+            consumed = _consume_async_precompacted(precomputed_active, n_rows, ignore_index, device)
+            if consumed is not None:
+                active_idx, n_active, _ = consumed
+        if n_active is None:
+            active_idx = torch.nonzero(flat_targets != ignore_index, as_tuple=True)[0]
+            n_active = int(active_idx.shape[0])
+
+    logit_scale = 1.0 if transform.logit_scale is None else float(transform.logit_scale)
+    softcap = float(transform.softcap)
+    if n_active == 0:
+        # Keep TP collectives in lockstep on empty-supervised microbatches with a 1-row zero-weighted pass; guard
+        # against fp16 overflow or non-finite pad hidden states producing Inf * 0 = NaN.
+        if scaled_hidden.shape[0] > 0:
+            dummy = model.lm_head(scaled_hidden[:1])
+            loss_sum = dummy.nan_to_num(0.0, 0.0, 0.0).sum(dtype=torch.float32) * 0.0
+        else:
+            loss_sum = torch.zeros((), device=device, dtype=torch.float32)
+        acc_sum = torch.zeros((), device=device, dtype=torch.float32) if return_token_accuracy else None
+    else:
+        if n_active < n_rows:
+            h_act = scaled_hidden.index_select(0, active_idx)
+            y_act = flat_targets.index_select(0, active_idx)
+        else:
+            h_act = scaled_hidden
+            y_act = flat_targets
+        vocab_size = int(model.lm_head.out_features)
+        elem_size = h_act.element_size()
+        active_logits_bytes = n_active * vocab_size * elem_size
+        if torch.is_grad_enabled() and active_logits_bytes <= _TP_DIRECT_LOGITS_BUDGET_BYTES:
+            raw = model.lm_head(h_act)
+            loss_sum, acc_sum = _FusedSoftcapCEInplace.apply(
+                raw, y_act, logit_scale, softcap, ignore_index, return_token_accuracy, True
+            )
+        else:
+            chunk_rows = _flce_chunk_size(
+                n_active, h_act.shape[-1], vocab_size, elem_size, budget_bytes=_TP_CHUNK_LOGITS_BUDGET_BYTES
+            )
+            loss_sum = torch.zeros((), device=device, dtype=torch.float32)
+            acc_sum = torch.zeros((), device=device, dtype=torch.float32) if return_token_accuracy else None
+            # Under use_reentrant=False, initial forward runs with grad enabled; skip Pass-2 CE gradient writes in
+            # initial forward (keeping saved-tensor count balanced) and skip token_accuracy during recompute.
+            in_recompute = [False]
+
+            @contextlib.contextmanager
+            def _fwd_ctx():
+                in_recompute[0] = False
+                yield
+
+            @contextlib.contextmanager
+            def _recomp_ctx():
+                in_recompute[0] = True
+                try:
+                    yield
+                finally:
+                    in_recompute[0] = False
+
+            def _tp_chunk_step(h_c: torch.Tensor, y_c: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+                raw_c = model.lm_head(h_c)
+                compute_grad = in_recompute[0]
+                want_acc = return_token_accuracy and not in_recompute[0]
+                lc, ac = _FusedSoftcapCEInplace.apply(
+                    raw_c, y_c, logit_scale, softcap, ignore_index, want_acc, compute_grad
+                )
+                return lc, (ac if ac is not None else lc.detach())
+
+            for start in range(0, n_active, chunk_rows):
+                end = min(start + chunk_rows, n_active)
+                h_c = h_act[start:end]
+                y_c = y_act[start:end]
+                if torch.is_grad_enabled():
+                    lc, ac = torch_checkpoint.checkpoint(
+                        _tp_chunk_step,
+                        h_c,
+                        y_c,
+                        use_reentrant=False,
+                        preserve_rng_state=False,
+                        context_fn=lambda: (_fwd_ctx(), _recomp_ctx()),
+                    )
+                else:
+                    lc, ac = _tp_chunk_step(h_c, y_c)
+                loss_sum = loss_sum + lc
+                if acc_sum is not None:
+                    acc_sum = acc_sum + ac.detach()
+
+    if num_items_in_batch is not None:
+        denom = (
+            num_items_in_batch.to(device=loss_sum.device, dtype=loss_sum.dtype)
+            if torch.is_tensor(num_items_in_batch)
+            else torch.tensor(float(num_items_in_batch), device=loss_sum.device, dtype=loss_sum.dtype)
+        )
+        loss = torch.where(denom > 0, loss_sum / denom.clamp(min=1), loss_sum * 0.0)
+    else:
+        loss = loss_sum / float(max(n_active, 1)) if n_active > 0 else loss_sum * 0.0
+    token_accuracy = None
+    if return_token_accuracy and acc_sum is not None:
+        token_accuracy = (
+            acc_sum.detach() / float(n_active) if n_active > 0 else torch.zeros((), device=device, dtype=torch.float32)
+        )
+    return loss, token_accuracy
+
+
 def _fused_transform_causal_lm_loss(
     model: nn.Module,
     transform: HeadTransform,
@@ -2741,6 +3056,25 @@ def _fused_transform_causal_lm_loss(
     frozen_head = (not torch.is_grad_enabled()) or (
         not model.lm_head.weight.requires_grad and (model.lm_head.bias is None or not model.lm_head.bias.requires_grad)
     )
+
+    if (
+        flat_hidden.is_cuda
+        and transform.softcap is not None
+        and transform.vocab_size is None
+        and _is_tp_sharded_full_head(model.lm_head)
+        and not torch.compiler.is_compiling()
+        and not torch.cuda.is_current_stream_capturing()
+    ):
+        return _tp_chunked_softcap_ce_loss(
+            model,
+            transform,
+            flat_hidden,
+            flat_targets,
+            ignore_index,
+            num_items_in_batch,
+            return_token_accuracy,
+            precomputed_active,
+        )
 
     if flat_hidden.is_cuda and flat_targets.numel() > 0:
         reduction = "sum" if num_items_in_batch is not None else "mean"
@@ -3011,7 +3345,7 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
         with (
             scoped_text_only_input_ids(text_only_input_ids),
             scoped_mask_probe(mask_probe),
-            scoped_unpad_logits_to_keep(unpad_keep),
+            scoped_unpad_logits_to_keep(unpad_keep) as unpad_info,
         ):
             outputs = self.model(
                 input_ids=input_ids,
@@ -3030,6 +3364,7 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
         loss_kwargs = {**kwargs, **loss_only}
         logits = loss = token_accuracy = None
         if skip_logits:
+            unpad_info.clear()
             loss, token_accuracy = _fused_causal_lm_loss(
                 self,
                 transform,
@@ -3041,6 +3376,7 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
             )
         else:
             if fp32_logits:
+                unpad_info.clear()
                 logits = self.lm_head(transform.scale_hidden(kept_hidden_states))
                 if transform.vocab_size is not None:
                     logits = logits[..., : transform.vocab_size]
@@ -3052,7 +3388,39 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
                 and transform.vocab_size is None
                 and transform.hidden_scale is None
             ):
-                raw_logits = self.lm_head(kept_hidden_states)
+                unpad_hidden = unpad_info.pop("hidden", None)
+                unpad_mask_bool = unpad_info.pop("mask_bool", None)
+                unpad_keep_tail = unpad_info.pop("keep_tail", None)
+                n_kept_active = unpad_info.pop("n_kept_active", 0)
+                unpad_info.clear()
+                no_custom_head_hooks = _has_no_non_fsdp_head_hooks(self.lm_head)
+                head_w = getattr(self.lm_head, "weight", None)
+                head_returns_plain = (head_w is not None and not hasattr(head_w, "_local_tensor")) or (
+                    _is_tp_sharded_full_head(self.lm_head)
+                )
+                total_kept_rows = kept_hidden_states.shape[0] * kept_hidden_states.shape[1]
+                use_active_head_compact = (
+                    unpad_hidden is outputs.last_hidden_state
+                    and unpad_mask_bool is not None
+                    and isinstance(logits_to_keep, int)
+                    and logits_to_keep == unpad_keep_tail
+                    and getattr(self.lm_head, "bias", None) is None
+                    and isinstance(self.lm_head, nn.Linear)
+                    and type(self.lm_head).forward is nn.Linear.forward
+                    and not hasattr(self.lm_head, "base_layer")
+                    and head_returns_plain
+                    and no_custom_head_hooks
+                    and not torch.compiler.is_compiling()
+                    and not torch.cuda.is_current_stream_capturing()
+                    and 0 < n_kept_active <= int(_FULL_LOGITS_COMPACT_MAX_KEEP_RATIO * total_kept_rows)
+                )
+                if use_active_head_compact:
+                    kept_mask_flat = unpad_mask_bool[:, slice_indices].reshape(-1)
+                    active_idx, inv_idx = _build_active_row_maps_sync_free(kept_mask_flat, n_kept_active)
+                    h_active = kept_hidden_states.reshape(total_kept_rows, -1).index_select(0, active_idx)
+                    raw_logits = self.lm_head(h_active)
+                else:
+                    raw_logits = self.lm_head(kept_hidden_states)
                 if (
                     raw_logits.is_cuda
                     and not hasattr(raw_logits, "_local_tensor")
@@ -3074,19 +3442,19 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
                                 )
                             )
                         )
-                        and not any(
-                            not (getattr(h, "__module__", None) or getattr(type(h), "__module__", "")).startswith(
-                                "torch.distributed.fsdp"
-                            )
-                            for h in self.lm_head._forward_hooks.values()
-                        )
+                        and no_custom_head_hooks
                     )
                     logits = fused_scale_softcap(
                         raw_logits, transform.logit_scale, transform.softcap, inplace=can_inplace
                     )
                 else:
                     logits = transform.scale_logits(raw_logits)
+                if use_active_head_compact:
+                    logits = scatter_active_rows(logits, active_idx, inv_idx, total_kept_rows).view(
+                        kept_hidden_states.shape[0], kept_hidden_states.shape[1], -1
+                    )
             else:
+                unpad_info.clear()
                 logits = transform.project(self.lm_head, kept_hidden_states)
             if labels is not None or shift_labels is not None:
                 unfused_loss_kwargs = {k: v for k, v in loss_kwargs.items() if k != "return_token_accuracy"}
@@ -3200,8 +3568,9 @@ _MUSE_GLIMMER_CUDA_HEAD_PATCHED_ATTR = "_halo_muse_glimmer_cuda_head_patched"
 
 def build_cuda_only_wrapper_lce_forward(orig_forward: Callable) -> Callable:
     """CUDA-only wrapper around :func:`build_wrapper_lce_forward`: runs sync-free FLCE (and fused scale+softcap when
-    ``labels is None``) on CUDA even when ``use_liger_kernel: false``, falling back to ``orig_forward`` on CPU, when
-    ``HALO_MUSE_GLIMMER_KERNELS=0``, or when ``lm_head`` is PEFT-wrapped or TP-sharded."""
+    ``labels is None``) on CUDA even when ``use_liger_kernel: false``, including full-width TP-sharded heads via
+    chunked in-place softcap CE, falling back to ``orig_forward`` on CPU, when ``HALO_MUSE_GLIMMER_KERNELS=0``, or
+    when ``lm_head`` is PEFT-wrapped or unsupported."""
     lce_forward = build_wrapper_lce_forward(orig_forward)
 
     @functools.wraps(orig_forward)
@@ -3210,18 +3579,32 @@ def build_cuda_only_wrapper_lce_forward(orig_forward: Callable) -> Callable:
             return orig_forward(self, *args, **kwargs)
         head = getattr(self, "lm_head", None)
         w = getattr(head, "weight", None)
+        is_dtensor_w = w is not None and getattr(w, "_local_tensor", None) is not None
         mesh_dims = getattr(getattr(w, "device_mesh", None), "mesh_dim_names", None) or ()
-        is_tp_sharded = (
-            w is not None and hasattr(w, "_local_tensor") and ("tp" in mesh_dims or not hasattr(head, "unshard"))
+        is_non_fsdp_dtensor = is_dtensor_w and ("tp" in mesh_dims or not hasattr(head, "unshard"))
+        can_use_tp_head = (
+            is_dtensor_w
+            and _is_tp_sharded_full_head(head)
+            and not torch.compiler.is_compiling()
+            and not torch.cuda.is_current_stream_capturing()
+            and not kwargs.get("use_token_scaling", False)
         )
+        if can_use_tp_head:
+            try:
+                t_check = resolve_head_transform(self)
+            except (TypeError, ValueError):
+                can_use_tp_head = False
+            else:
+                if t_check.softcap is None or t_check.vocab_size is not None:
+                    can_use_tp_head = False
         if (
             head is None
             or not isinstance(head, nn.Linear)
-            or "forward" in vars(head)
+            or ("forward" in vars(head) and not can_use_tp_head)
             or hasattr(head, "base_layer")
             or w is None
             or not w.is_cuda
-            or is_tp_sharded
+            or (is_non_fsdp_dtensor and not can_use_tp_head)
         ):
             return orig_forward(self, *args, **kwargs)
         return lce_forward(self, *args, **kwargs)
@@ -3475,6 +3858,7 @@ def warm_softcap_ce_kernels(model: nn.Module) -> None:
             z2 = torch.zeros((2, 64), device=dev, dtype=dt, requires_grad=True)
             out2 = fused_scale_softcap(z2 * 1.0, ls, sc, inplace=True)
             torch.autograd.grad(out2.sum(), (z2,))
+            _build_active_row_maps_sync_free(torch.tensor([True, False], device=dev), 1)
 
         units.append(_warm_scale_softcap)
 

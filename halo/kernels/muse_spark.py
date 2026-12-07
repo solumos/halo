@@ -25,6 +25,7 @@ MAX_FUSED_POST_EXPERT_HIDDEN = 4096
 _WEIGHT_GRAD_ROWS = 4096
 # Cap partial-sum CTAs for single-pass Triton weight-grad reductions (256 * 8192 * 4B = 8 MiB, L2-resident).
 _MAX_WEIGHT_GRAD_BLOCKS = 256
+_LOG2E = tl.constexpr(1.4426950408889634)
 
 _warmed_split3_router: set[tuple[int, int, str, int | None, int]] = set()
 _warmed_post_expert_unpermute: set[tuple[int, int, str, int | None, torch.dtype, torch.dtype]] = set()
@@ -128,13 +129,20 @@ def _load_centered_scale(weight_ptr, cols, mask, EVEN_H: tl.constexpr = False):
 
 @triton.jit
 def _load_residual_coeffs(gate_ptr, cols, mask, temperature, gate_eps, EVEN_H: tl.constexpr = False):
+    inv_temp = 1.0 / temperature
     w = (
         tl.load(gate_ptr + cols, eviction_policy="evict_last")
         if EVEN_H
         else tl.load(gate_ptr + cols, mask=mask, other=0.0, eviction_policy="evict_last")
-    ).to(tl.float32) / temperature
-    beta = tl.sigmoid(w)
-    alpha = tl.sqrt(tl.maximum(tl.sigmoid(-w) * (1.0 + beta), gate_eps))
+    ).to(tl.float32) * inv_temp
+    # Compute sigmoid(w) and sigmoid(-w) from a single overflow-free exp2(-|w| * log2(e)) and one reciprocal.
+    e = tl.math.exp2(-tl.abs(w) * _LOG2E)
+    hi = 1.0 / (1.0 + e)
+    lo = e * hi
+    non_neg = w >= 0.0
+    beta = tl.where(non_neg, hi, lo)
+    sig_neg = tl.where(non_neg, lo, hi)
+    alpha = tl.sqrt(tl.maximum(sig_neg * (1.0 + beta), gate_eps))
     return alpha, beta
 
 

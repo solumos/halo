@@ -74,17 +74,22 @@ _WHOLE_BACKBONE_UNPAD_MAX_KEEP_RATIO = 0.90
 
 _zero_1_cache: dict[tuple[torch.device, torch.dtype], torch.Tensor] = {}
 _unpad_logits_to_keep: ContextVar[int] = ContextVar("_halo_muse_glimmer_unpad_logits_to_keep", default=0)
+_unpad_result_info: ContextVar[dict | None] = ContextVar("_halo_muse_glimmer_unpad_result_info", default=None)
 
 
 @contextmanager
-def scoped_unpad_logits_to_keep(logits_to_keep: int) -> Iterator[None]:
+def scoped_unpad_logits_to_keep(logits_to_keep: int) -> Iterator[dict]:
     """Scope ``logits_to_keep`` from the causal LM head wrapper so whole-backbone Flash unpadding can verify the first
-    kept predicting position is active across every row on left-padded batches (e.g. Offline GRPO)."""
-    token = _unpad_logits_to_keep.set(int(logits_to_keep))
+    kept predicting position is active across every row on left-padded batches (e.g. Offline GRPO) and report the
+    zero-padded output metadata back to the head wrapper with zero extra syncs."""
+    info: dict = {}
+    t_keep = _unpad_logits_to_keep.set(int(logits_to_keep))
+    t_info = _unpad_result_info.set(info)
     try:
-        yield
+        yield info
     finally:
-        _unpad_logits_to_keep.reset(token)
+        _unpad_result_info.reset(t_info)
+        _unpad_logits_to_keep.reset(t_keep)
 
 
 def _rotated_for_local_rank(items: list) -> list:
@@ -1517,6 +1522,9 @@ def _build_model_forward(original):
         grad_enabled = torch.is_grad_enabled()
 
         unpad_indices: torch.Tensor | None = None
+        unpad_mask_bool: torch.Tensor | None = None
+        unpad_keep_tail = 0
+        unpad_kept_active = 0
         orig_bsz, orig_seq = hidden_states.shape[0], hidden_states.shape[1]
         layer_kwargs = kwargs
         layer_position_ids = position_ids
@@ -1562,16 +1570,22 @@ def _build_model_forward(original):
                 or (position_ids.ndim == 2 and not flash_utils._is_packed_sequence(position_ids, orig_bsz))
             )
         ):
-            # One 16-byte D2H read checks all-ones (dense bypass), padding ratio, and left-pad safety (either pure
+            # One 20-byte D2H read checks all-ones (dense bypass), padding ratio, left-pad safety (either pure
             # right-padding where col 0 is active on every row, or Offline GRPO logits_to_keep where the first kept
-            # predicting position is active on every row so no mask==0 position ever predicts a supervised token).
+            # predicting position is active on every row so no mask==0 position ever predicts a supervised token), and
+            # active row count within the kept tail for sync-free head compaction.
             mask_bool = attention_mask.bool()
             seqlens = mask_bool.sum(dim=1, dtype=torch.int32)
             keep_tail = _unpad_logits_to_keep.get()
             safe_col = (orig_seq - keep_tail) if (0 < keep_tail <= orig_seq) else 0
             safe_pad_flag = mask_bool[:, safe_col].all().to(torch.int32)
-            n_real, max_seqlen, min_seqlen, safe_pad = torch.stack(
-                (seqlens.sum(dtype=torch.int32), seqlens.max(), seqlens.min(), safe_pad_flag)
+            kept_active_t = (
+                mask_bool[:, -keep_tail:].sum(dtype=torch.int32)
+                if (0 < keep_tail <= orig_seq)
+                else seqlens.sum(dtype=torch.int32)
+            )
+            n_real, max_seqlen, min_seqlen, safe_pad, n_kept_active = torch.stack(
+                (seqlens.sum(dtype=torch.int32), seqlens.max(), seqlens.min(), safe_pad_flag, kept_active_t)
             ).tolist()
             total_tokens = orig_bsz * orig_seq
             if n_real == total_tokens:
@@ -1583,6 +1597,9 @@ def _build_model_forward(original):
                 if position_embeddings is None:
                     position_embeddings = self.rotary_emb(hidden_states, position_ids)
                 unpad_indices = torch.nonzero(mask_bool.reshape(-1), as_tuple=False).flatten()
+                unpad_mask_bool = mask_bool
+                unpad_keep_tail = keep_tail
+                unpad_kept_active = n_kept_active
                 cu_seqlens = F.pad(torch.cumsum(seqlens, dim=0, dtype=torch.int32), (1, 0))
                 hidden_states = (
                     hidden_states.reshape(total_tokens, hidden_states.shape[-1])
@@ -1688,6 +1705,12 @@ def _build_model_forward(original):
         hidden_states = self.norm(hidden_states)
         if unpad_indices is not None:
             hidden_states = _UnpadScatter.apply(hidden_states, unpad_indices, orig_bsz, orig_seq)
+            info = _unpad_result_info.get()
+            if info is not None and unpad_mask_bool is not None:
+                info["hidden"] = hidden_states
+                info["mask_bool"] = unpad_mask_bool
+                info["keep_tail"] = unpad_keep_tail
+                info["n_kept_active"] = unpad_kept_active
         return BaseModelOutputWithPast(last_hidden_state=hidden_states, cache=cache)
 
     setattr(forward, _MODEL_FORWARD_ATTR, True)

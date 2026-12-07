@@ -18,6 +18,7 @@ MAX_SWIGLU_LORA_RANK = 128
 SWIGLU_LORA_K_ALIGN = 64
 _MAX_WEIGHT_GRAD_BLOCKS = 256
 _SOFTCAP_BLOCK = 4096
+_SCATTER_ROWS_BLOCK = 4096
 # Verified against upstream MuseGlimmerTextCenteredRMSNorm: `output * (1.0 + self.weight.float())`.
 _CENTERED_ADD_IN_WEIGHT_DTYPE = False
 
@@ -1060,6 +1061,95 @@ def centered_rms_norm_residual_add_centered_rms_norm(
     return _CenteredRMSNormResidualAddCenteredNorm.apply(residual, x, post_weight, pre_weight, norm1_eps, norm2_eps)
 
 
+@triton.jit(do_not_specialize=["n_rows", "n_cols"])
+def _scatter_active_rows_kernel(
+    src_ptr,
+    inv_idx_ptr,
+    out_ptr,
+    n_rows,
+    n_cols,
+    BLOCK: tl.constexpr,
+):
+    """Single-write row scatter: copies ``src[inv_idx[r]]`` when ``inv_idx[r] >= 0``, else writes exact zeros."""
+    row = tl.program_id(0).to(tl.int64)
+    if row >= n_rows:
+        return
+    src_row = tl.load(inv_idx_ptr + row).to(tl.int64)
+    dst_base = out_ptr + row * n_cols
+    offs = tl.arange(0, BLOCK)
+    out_dtype = out_ptr.dtype.element_ty
+    if src_row >= 0:
+        src_base = src_ptr + src_row * n_cols
+        for start in range(0, n_cols, BLOCK):
+            col = start + offs
+            m = col < n_cols
+            v = tl.load(src_base + col, mask=m, eviction_policy="evict_first")
+            tl.store(dst_base + col, v, mask=m, eviction_policy="evict_first")
+    else:
+        zeros = tl.zeros((BLOCK,), dtype=out_dtype)
+        for start in range(0, n_cols, BLOCK):
+            col = start + offs
+            tl.store(dst_base + col, zeros, mask=col < n_cols, eviction_policy="evict_first")
+
+
+def _scatter_active_rows_fwd_impl(src_2d: torch.Tensor, inv_idx: torch.Tensor, total_rows: int) -> torch.Tensor:
+    src_c = src_2d.contiguous()
+    inv_c = inv_idx.contiguous()
+    n_cols = src_c.shape[-1]
+    if not src_c.is_cuda:
+        out = torch.zeros((total_rows, n_cols), device=src_c.device, dtype=src_c.dtype)
+        active = inv_c >= 0
+        if active.any():
+            out[active] = src_c[inv_c[active].long()]
+        return out
+    out = torch.empty((total_rows, n_cols), device=src_c.device, dtype=src_c.dtype)
+    if total_rows > 0 and n_cols > 0:
+        dev_idx = (src_c.device.index or 0) if src_c.is_cuda else -1
+        align_or = ((src_c.data_ptr() | inv_c.data_ptr() | out.data_ptr()) & 15) | ((total_rows | n_cols) >> 31)
+        key = (_scatter_active_rows_kernel, dev_idx, src_c.dtype, inv_c.dtype, _SCATTER_ROWS_BLOCK)
+        args = (src_c, inv_c, out, total_rows, n_cols)
+        if not try_direct_launch(_scatter_active_rows_kernel, total_rows, 1, 1, key, dev_idx, align_or, args):
+            launch_triton_kernel(
+                _scatter_active_rows_kernel,
+                (total_rows,),
+                key,
+                dev_idx,
+                align_or,
+                args,
+                {"BLOCK": _SCATTER_ROWS_BLOCK, "num_warps": 8},
+            )
+    return out
+
+
+class _ScatterActiveRows(torch.autograd.Function):
+    @staticmethod
+    def forward(
+        ctx, src_2d: torch.Tensor, active_idx: torch.Tensor, inv_idx: torch.Tensor, total_rows: int
+    ) -> torch.Tensor:
+        ctx.save_for_backward(active_idx)
+        return _scatter_active_rows_fwd_impl(src_2d, inv_idx, total_rows)
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_out: torch.Tensor):
+        if not ctx.needs_input_grad[0]:
+            return None, None, None, None
+        (active_idx,) = ctx.saved_tensors
+        grad_src = grad_out.reshape(-1, grad_out.shape[-1]).index_select(0, active_idx)
+        return grad_src, None, None, None
+
+
+@torch.compiler.disable
+def scatter_active_rows(
+    src_2d: torch.Tensor, active_idx: torch.Tensor, inv_idx: torch.Tensor, total_rows: int
+) -> torch.Tensor:
+    """Scatter compacted 2-D active rows ``[N_act, V]`` into ``[total_rows, V]`` with single-write zero-fill in
+    forward and direct ``index_select`` gather in backward."""
+    if not torch.is_grad_enabled():
+        return _scatter_active_rows_fwd_impl(src_2d, inv_idx, total_rows)
+    return _ScatterActiveRows.apply(src_2d, active_idx, inv_idx, total_rows)
+
+
 @torch.compiler.disable
 def fused_scale_softcap(
     logits: torch.Tensor, logit_scale: float, softcap: float, *, inplace: bool = False
@@ -1328,6 +1418,10 @@ def build_muse_glimmer_warmup_units(
             torch.autograd.grad(y, (x,), torch.ones_like(y))
             with torch.no_grad():
                 fused_scale_softcap(x, 0.2, 20.0)
+            a_idx = torch.zeros(1, device=device, dtype=torch.int64)
+            inv = torch.tensor([0, -1], device=device, dtype=torch.int32)
+            with torch.no_grad():
+                scatter_active_rows(x, a_idx, inv, 2)
 
         units.append(_warm_sc)
 
