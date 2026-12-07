@@ -27,9 +27,9 @@ _MIN_SAME_DTYPE_TRITON_BYTES = 48 * 1024 * 1024
 _MIN_SAME_DTYPE_LLAMA_TRITON_BYTES = 32 * 1024 * 1024
 _MIN_SAME_DTYPE_LLAMA_NO_GRAD_BYTES = 16 * 1024 * 1024
 # Fused residual-add + RMSNorm saves a full residual R+W pass and 5+ launches, winning from T >= 1024 (8 MiB @ H=4096)
-# in llama mode and T >= 8192 (40 MiB @ H=2880) in same-dtype gemma mode where host autograd overhead dominates below 40 MiB.
+# in llama mode and T >= 4096 (22.5 MiB @ H=2880) in same-dtype gemma mode where native fp32 wins below 20 MiB.
 _MIN_SAME_DTYPE_RES_NORM_BYTES = 8 * 1024 * 1024
-_MIN_SAME_DTYPE_GEMMA_RES_NORM_BYTES = 40 * 1024 * 1024
+_MIN_SAME_DTYPE_GEMMA_RES_NORM_BYTES = 20 * 1024 * 1024
 _TRITON_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 
 

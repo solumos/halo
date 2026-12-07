@@ -13,12 +13,15 @@ GROUPED_MM_STRIDE_ALIGNMENT_BYTES = 16
 # torch's bf16 grouped GEMM (GroupMM.cu, SM 9.x and 10.x) takes a small CUTLASS tile where the rows per group (for the
 # weight gradient, the weight's input width) or the output width is at most this, else a large one: two per layout.
 GROUPED_MM_SMALL_TILE_DIM = 128
-# Contiguous per-expert ``torch.mm`` beats CUTLASS grouped GEMM when few local experts each receive large slices
-# (e.g. EP8 E=4 at >=16k sorted rows, EP4 E=8 at >=24k, EP8 E=16 at >=49k), where cuBLASLt picks faster tiles.
+# Contiguous per-expert ``torch.mm`` beats CUTLASS grouped GEMM when few local experts receive enough rows
+# (wide EP8 E<=4 at >=4096 sorted rows, EP4 E=8 at >=24576, EP8 E=16 at >=49152), where cuBLASLt picks faster tiles.
 # For 8 < E <= 16 below 131072 rows (8k-16k seq), F.grouped_mm wins forward while slice torch.mm wins backward.
 _SLICE_MM_MAX_EXPERTS = 16
 _SLICE_MM_MIN_ROWS = 16384
 _SLICE_MM_MIN_ROWS_PER_EXPERT = 3072
+_SLICE_MM_FEW_EXPERTS_MAX = 4
+_SLICE_MM_FEW_EXPERTS_MIN_ROWS = 4096
+_SLICE_MM_FEW_EXPERTS_MIN_WIDTH = 1024
 _HYBRID_SLICE_MM_MIN_EXPERTS = 9
 _HYBRID_SLICE_MM_MAX_ROWS = 131072
 
@@ -201,7 +204,10 @@ def _can_use_slice_mm(mat_a: torch.Tensor, mat_b: torch.Tensor, recv_counts: tup
     ):
         return False
     n_experts = len(recv_counts)
-    min_rows = max(_SLICE_MM_MIN_ROWS, _SLICE_MM_MIN_ROWS_PER_EXPERT * n_experts)
+    if n_experts <= _SLICE_MM_FEW_EXPERTS_MAX and mat_b.shape[-1] >= _SLICE_MM_FEW_EXPERTS_MIN_WIDTH:
+        min_rows = _SLICE_MM_FEW_EXPERTS_MIN_ROWS
+    else:
+        min_rows = max(_SLICE_MM_MIN_ROWS, _SLICE_MM_MIN_ROWS_PER_EXPERT * n_experts)
     return (
         n_experts == mat_b.shape[0]
         and n_experts <= _SLICE_MM_MAX_EXPERTS

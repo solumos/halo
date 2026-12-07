@@ -135,8 +135,19 @@ class TestSliceGroupedMM(unittest.TestCase):
             self.assertFalse(_can_use_slice_mm(mat_a, mat_b, counts))
         with env_pinned("HALO_EP_SLICE_MM", "1"):
             self.assertTrue(_can_use_slice_mm(mat_a, mat_b, counts))
-            # E=4 (EP8 on 32-expert MoE) engages at 16,384 sorted rows; E=16 (EP8 on 128-expert MoE) needs 49,152.
+            # E=4 wide experts (EP8 on gpt-oss-20b, N>=1024) engage at 4,096 sorted rows; narrow E=4 needs 16,384;
+            # E=8 (EP4) needs 24,576; E=16 (EP8 on 128-expert MoE) needs 49,152.
+            self.assertTrue(
+                _can_use_slice_mm(_FakeCudaTensor((4096, 2880)), _FakeCudaTensor((4, 2880, 2880)), (1024,) * 4)
+            )
+            self.assertFalse(
+                _can_use_slice_mm(_FakeCudaTensor((2048, 2880)), _FakeCudaTensor((4, 2880, 2880)), (512,) * 4)
+            )
+            self.assertFalse(_can_use_slice_mm(_FakeCudaTensor((4096, 16)), _FakeCudaTensor((4, 16, 16)), (1024,) * 4))
             self.assertTrue(_can_use_slice_mm(_FakeCudaTensor((16384, 16)), _FakeCudaTensor((4, 16, 16)), (4096,) * 4))
+            self.assertFalse(
+                _can_use_slice_mm(_FakeCudaTensor((16384, 2880)), _FakeCudaTensor((8, 2880, 2880)), (2048,) * 8)
+            )
             self.assertFalse(_can_use_slice_mm(_FakeCudaTensor((16384, 16)), mat_b, (1024,) * _SLICE_MM_MAX_EXPERTS))
             # Too few rows
             self.assertFalse(_can_use_slice_mm(_FakeCudaTensor((1024, 16)), mat_b, (64,) * _SLICE_MM_MAX_EXPERTS))
