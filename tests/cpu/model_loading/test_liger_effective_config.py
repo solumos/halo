@@ -14,6 +14,7 @@ from liger_kernel.transformers.auto_model import MODEL_TYPE_TO_APPLY_LIGER_FN
 from transformers import AutoConfig
 from transformers.loss import loss_utils
 from transformers.models.auto.configuration_auto import CONFIG_MAPPING
+from transformers.models.gemma4.modeling_gemma4 import Gemma4ForConditionalGeneration
 from transformers.models.mistral3.modeling_mistral3 import Mistral3ForConditionalGeneration
 from transformers.utils import CONFIG_NAME
 
@@ -356,6 +357,20 @@ def test_wrapper_lce_head_preserves_multimodal_signature_and_image_outputs():
     finally:
         Mistral3ForConditionalGeneration.forward = original_forward
 
+    original_gemma4 = Gemma4ForConditionalGeneration.forward
+    gemma4_spec = next(spec for spec in LIGER_FAMILY_SPECS if "gemma4_text" in spec.model_types)
+    try:
+        apply_wrapper_lce_head(WRAPPER_CAUSAL_LM_HEADS["gemma4"], gemma4_spec)
+        patched_gemma4 = Gemma4ForConditionalGeneration.forward
+        apply_wrapper_lce_head(WRAPPER_CAUSAL_LM_HEADS["gemma4"], gemma4_spec)
+        assert Gemma4ForConditionalGeneration.forward is patched_gemma4
+        gemma4_params = inspect.signature(patched_gemma4).parameters
+        for expected in ("pixel_values", "skip_logits"):
+            assert expected in gemma4_params
+        assert "liger" in patched_gemma4.__module__
+    finally:
+        Gemma4ForConditionalGeneration.forward = original_gemma4
+
     captured = {}
 
     class _FakeBackbone:
@@ -533,9 +548,9 @@ def test_an_export_carries_no_run_scoped_halo_keys(monkeypatch, tmp_path, family
 
 
 def test_the_large_vocab_families_still_default_to_flce(subtests):
-    """Losing the default silently puts GLM-4.7-Flash, DeepSeek-V4 and Zaya back on the full ``[seq, vocab]`` logits
-    plane."""
-    for model_type in ["deepseek_v4", "glm4_moe_lite", "zaya"]:
+    """Losing the default silently puts GLM-4.7-Flash, DeepSeek-V4, Zaya, GPT-OSS and Gemma 4 back on the full
+    ``[seq, vocab]`` logits plane."""
+    for model_type in ["deepseek_v4", "gemma4_text", "glm4_moe_lite", "gpt_oss", "zaya"]:
         with subtests.test(model_type):
             defaults = dispatch._PER_MODEL_DEFAULTS[model_type]
             assert defaults == {"cross_entropy": False, "fused_linear_cross_entropy": True}
@@ -635,12 +650,13 @@ def test_finalize_turns_the_withheld_roles_off_for_trls_reapplication():
     assert training_config.liger_kernel_config == {**applied, "rms_norm": False}
     assert model.config._halo_liger_applied_config == applied, "the effective record must not change"
 
-    # Through a wrapper's text config too: Gemma 4's dense GeGLU and its norms are the toolkit's.
+    # Through a wrapper's text config too: Gemma 4's dense GeGLU, norms, and wrapper head are the toolkit's.
     wrapper = _wrapper_config("gemma4", "gemma4_text")
     geglu_applied = {"rope": False, "cross_entropy": False, "fused_linear_cross_entropy": True, "geglu": True}
     reapplied = dispatch.trl_reapplication_config(wrapper, geglu_applied)
     assert reapplied["geglu"] is False and reapplied["rms_norm"] is False
-    assert {flag for flag, on in reapplied.items() if on} == {"fused_linear_cross_entropy"}
+    assert reapplied["fused_linear_cross_entropy"] is False
+    assert not any(reapplied.values())
     assert dispatch.trl_reapplication_config(_zaya_like_config(), applied) == applied
 
 

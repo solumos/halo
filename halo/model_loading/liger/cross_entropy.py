@@ -69,10 +69,12 @@ _FLCE_FROZEN_HEAD_LARGE_BUDGET_BYTES = 2 * 1024 * 1024 * 1024
 _FLCE_FROZEN_HEAD_LARGE_MIN_FREE_BYTES = 6 * 1024 * 1024 * 1024
 _FLCE_FROZEN_HEAD_XL_BUDGET_BYTES = 4 * 1024 * 1024 * 1024
 _FLCE_FROZEN_HEAD_XL_MIN_FREE_BYTES = 12 * 1024 * 1024 * 1024
+_FLCE_FROZEN_HEAD_XXL_BUDGET_BYTES = 8 * 1024 * 1024 * 1024
+_FLCE_FROZEN_HEAD_XXL_MIN_FREE_BYTES = 24 * 1024 * 1024 * 1024
 _FLCE_LARGE_VRAM_LOGITS_BUDGET_BYTES = 1024 * 1024 * 1024
 _FLCE_XL_VRAM_LOGITS_BUDGET_BYTES = 2048 * 1024 * 1024
-_FLCE_XXL_VRAM_LOGITS_BUDGET_BYTES = 4096 * 1024 * 1024
-_FLCE_TRAINED_LARGE_VRAM_THRESHOLD_BYTES = 135 * 1024**3
+_FLCE_XXL_VRAM_LOGITS_BUDGET_BYTES = 5 * 1024 * 1024 * 1024
+_FLCE_TRAINED_LARGE_VRAM_THRESHOLD_BYTES = 120 * 1024**3
 _FLCE_TRAINED_LARGE_MIN_FREE_BYTES = 3 * 1024 * 1024 * 1024
 _FLCE_TRAINED_XL_MIN_FREE_BYTES = 8 * 1024 * 1024 * 1024
 _FLCE_TRAINED_XXL_MIN_FREE_BYTES = 20 * 1024 * 1024 * 1024
@@ -994,9 +996,9 @@ def _softcap_scale_ce_kernel(
             d_vec += e
             u = (e * (1.0 - t * t)).to(x_dtype)
             if (y >= start) & (y < start + BLOCK_SIZE):
-                tl.store(tile_ptr + offs, u, mask=offs != (y - start), eviction_policy="evict_first")
+                tl.store(tile_ptr + offs, u, mask=offs != (y - start))
             else:
-                tl.store(tile_ptr + offs, u, eviction_policy="evict_first")
+                tl.store(tile_ptr + offs, u)
             if RETURN_TOKEN_ACCURACY:
                 if start + BLOCK_SIZE <= y:
                     tile_beaten = x_eff >= x_y_eff_log2
@@ -1017,7 +1019,7 @@ def _softcap_scale_ce_kernel(
             u = (e * (1.0 - t * t)).to(x_dtype)
             if (y >= start) & (y < start + BLOCK_SIZE):
                 store_mask = store_mask & (offs != (y - start))
-            tl.store(tile_ptr + offs, u, mask=store_mask, eviction_policy="evict_first")
+            tl.store(tile_ptr + offs, u, mask=store_mask)
             if RETURN_TOKEN_ACCURACY:
                 if start + BLOCK_SIZE <= y:
                     tile_beaten = valid_mask & (x_eff >= x_y_eff_log2)
@@ -1037,7 +1039,7 @@ def _softcap_scale_ce_kernel(
         )
         e_y = tl.math.exp2(x_y_eff_log2)
         u_y = ((e_y - d) * (1.0 - t_y * t_y)).to(x_dtype)
-        tl.store(row_ptr + y, u_y, eviction_policy="evict_first")
+        tl.store(row_ptr + y, u_y)
         tl.store(inv_d_ptr + row * inv_d_stride, 1.0 / d)
     elif BOUNDED_SOFTCAP:
         # |softcap_log2 * tanh(z)| <= 60 * log2(e) = 86.562; sum over <= 2^24 cols lies in [2^-86.56, 2^110.56],
@@ -1586,6 +1588,7 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
                     _FLCE_FROZEN_HEAD_LARGE_MIN_FREE_BYTES,
                 )
                 up_xl_budget, up_xl_min = _FLCE_FROZEN_HEAD_XL_BUDGET_BYTES, _FLCE_FROZEN_HEAD_XL_MIN_FREE_BYTES
+                up_xxl_budget, up_xxl_min = _FLCE_FROZEN_HEAD_XXL_BUDGET_BYTES, _FLCE_FROZEN_HEAD_XXL_MIN_FREE_BYTES
             else:
                 device_idx = device.index if device.index is not None else torch.cuda.current_device()
                 can_upgrade = (
@@ -1595,15 +1598,23 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
                 up_med_budget, up_med_min = _FLCE_LARGE_VRAM_LOGITS_BUDGET_BYTES, _FLCE_TRAINED_LARGE_MIN_FREE_BYTES
                 up_large_budget, up_large_min = _FLCE_XL_VRAM_LOGITS_BUDGET_BYTES, _FLCE_TRAINED_XL_MIN_FREE_BYTES
                 up_xl_budget, up_xl_min = _FLCE_XXL_VRAM_LOGITS_BUDGET_BYTES, _FLCE_TRAINED_XXL_MIN_FREE_BYTES
+                up_xxl_budget, up_xxl_min = 0, 0
             want_large = can_upgrade and full_logits_bytes > up_med_budget
-            # Restrict the 4 GiB XL tier to custom int64-indexed CE so upstream Liger CE never reaches >= 2^31 elements.
+            # Restrict >=4 GiB XL/XXL tiers to custom int64-indexed CE so upstream Liger CE never hits >= 2^31 elems.
             want_xl = use_custom_ce and want_large and full_logits_bytes > up_large_budget
+            want_xxl = want_xl and up_xxl_budget > 0 and full_logits_bytes > up_xl_budget
             min_cached = (
-                up_xl_min
-                if want_xl
-                else (up_large_min if want_large else (up_med_min if can_upgrade else _FLCE_LOW_VRAM_MIN_FREE_BYTES))
+                up_xxl_min
+                if want_xxl
+                else (
+                    up_xl_min
+                    if want_xl
+                    else (up_large_min if want_large else (up_med_min if can_upgrade else _FLCE_LOW_VRAM_MIN_FREE_BYTES))
+                )
             )
-            if want_xl and cached_free >= up_xl_min:
+            if want_xxl and cached_free >= up_xxl_min:
+                logits_budget = up_xxl_budget
+            elif want_xl and not want_xxl and cached_free >= up_xl_min:
                 logits_budget = up_xl_budget
             elif want_large and not want_xl and cached_free >= up_large_min:
                 logits_budget = up_large_budget
@@ -1622,7 +1633,9 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
                     cached_free = max(0, torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device))
                     cuda_free, _ = torch.cuda.mem_get_info(device)
                     live_free = cached_free + cuda_free
-                if want_xl and not evicted and live_free >= up_xl_min:
+                if want_xxl and not evicted and live_free >= up_xxl_min:
+                    logits_budget = up_xxl_budget
+                elif want_xl and not evicted and live_free >= up_xl_min:
                     logits_budget = up_xl_budget
                 elif want_large and not evicted and live_free >= up_large_min:
                     logits_budget = up_large_budget
