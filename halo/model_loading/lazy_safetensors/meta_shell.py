@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import inspect
 import logging
 import os
@@ -12,13 +13,14 @@ import torch.nn as nn
 from accelerate import init_empty_weights
 from transformers import PreTrainedModel
 from transformers.dynamic_module_utils import get_class_from_dynamic_module
-from transformers.models.auto.auto_factory import _BaseAutoModelClass
 
 from halo.checkpoint.reading import resolve_cached_sharded_dir
 from halo.model_loading.buffer_repair import repair_meta_nonpersistent_buffers
 from halo.model_loading.dtype import resolve_load_dtype
 from halo.model_loading.model_preparation import find_generation_config
 from halo.models.attention.selection import resolve_build_attn_implementation
+from halo.models.introspection.config_access import config_sources
+from halo.models.introspection.model_classes import mapped_model_class
 from halo.models.introspection.param_roles import fp32_pin_matches
 
 logger = logging.getLogger(__name__)
@@ -87,7 +89,7 @@ def _instantiate_from_config_on_meta(model_class, config, dtype, trust_remote_co
         factory = model_class._from_config
     try:
         with init_empty_weights(include_buffers=False):
-            model = factory(config, **kwargs)
+            model = factory(copy.deepcopy(config), **kwargs)
     except Exception as e:
         if isinstance(e, ValueError) and any(
             frame.name == _ATTN_IMPLEMENTATION_CHECK for frame in traceback.extract_tb(e.__traceback__)
@@ -101,6 +103,10 @@ def _instantiate_from_config_on_meta(model_class, config, dtype, trust_remote_co
         raise MetaShellBuildError(
             f"Could not build a config-only meta-device shell for {model_class.__name__} ({type(e).__name__}: {e})."
         ) from e
+    # init_empty_weights intercepts register_parameter and breaks weight tying performed inside __init__/post_init;
+    # re-tie outside the context so tied shells share one meta Parameter just like from_pretrained(device_map="meta").
+    if hasattr(model, "tie_weights"):
+        model.tie_weights()
     _apply_fp32_dtype_plan(model, dtype)
     # Persistent buffers come from the checkpoint; move them back to meta so stranded_on_meta still catches a missed
     # buffer and large persistent tables allocate no CPU RAM, while non-persistent buffers stay real.
@@ -296,49 +302,68 @@ def _materialize_nonpersistent_buffers_from_config_twin(
     )
 
 
-_FAST_META_SHELL_KWARGS = frozenset({"attn_implementation", "revision", "local_files_only"})
-_STOCK_PRETRAINED_FROM_PRETRAINED_CODE = PreTrainedModel.from_pretrained.__func__.__code__
-_STOCK_AUTO_FROM_PRETRAINED_CODE = _BaseAutoModelClass.from_pretrained.__func__.__code__
+def _has_quantization_config(config) -> bool:
+    """True when ``config`` or any nested sub-config (text, vision, audio, etc.) declares ``quantization_config``."""
+    stack = list(config_sources(config))
+    seen: set[int] = set()
+    while stack:
+        level = stack.pop()
+        if level is None or id(level) in seen:
+            continue
+        seen.add(id(level))
+        if getattr(level, "quantization_config", None) is not None:
+            return True
+        for name in getattr(level, "sub_configs", None) or ():
+            sub = getattr(level, name, None)
+            if sub is not None:
+                stack.append(sub)
+    return False
 
 
-def _is_stock_from_pretrained(model_class) -> bool:
-    fn = getattr(model_class, "from_pretrained", None)
-    code = getattr(getattr(fn, "__func__", None), "__code__", None)
-    if code is _STOCK_PRETRAINED_FROM_PRETRAINED_CODE:
-        return True
-    return (
-        isinstance(model_class, type)
-        and issubclass(model_class, _BaseAutoModelClass)
-        and code is _STOCK_AUTO_FROM_PRETRAINED_CODE
-    )
-
-
-def _can_skip_sharded_meta_from_pretrained(model_name_or_path: str, model_class, config, model_kwargs: dict) -> bool:
-    """True when a locally cached sharded native checkpoint can build its meta shell straight from ``config`` without
-    ``from_pretrained(device_map='meta')`` opening and scanning every shard header."""
+def _supports_config_only_meta_shell(
+    model_name_or_path: str,
+    model_class,
+    config,
+    trust_remote_code: bool,
+    model_kwargs: dict,
+) -> bool:
+    """True for a local or cached sharded unquantized safetensors checkpoint whose concrete class uses standard HF
+    loading, so building the meta shell from ``config`` skips opening every shard and stranding non-persistent
+    buffers."""
     if (
-        not isinstance(model_name_or_path, str)
-        or not _is_stock_from_pretrained(model_class)
+        (trust_remote_code and bool(getattr(config, "auto_map", None)))
+        or _has_quantization_config(config)
+        or not isinstance(model_name_or_path, str)
         or resolve_cached_sharded_dir(
             model_name_or_path,
             revision=model_kwargs.get("revision"),
             local_files_only=bool(model_kwargs.get("local_files_only", False)),
         )
         is None
-        or getattr(config, "auto_map", None)
-        or getattr(config, "quantization_config", None) is not None
-        or not (model_kwargs.keys() <= _FAST_META_SHELL_KWARGS)
+        or (set(model_kwargs) - {"attn_implementation", "revision", "local_files_only"})
     ):
         return False
-    concrete_cls = model_class
-    mapping = getattr(model_class, "_model_mapping", None)
-    if mapping is not None:
-        if type(config) not in mapping:
+    if getattr(model_class, "from_config", None) is not None:
+        if not getattr(model_class, "__module__", "").startswith("transformers."):
             return False
-        concrete_cls = mapping[type(config)]
-    return _is_stock_from_pretrained(concrete_cls) and not getattr(
-        concrete_cls, "_checkpoint_conversion_mapping", None
+        concrete = mapped_model_class(config, model_class)
+    else:
+        concrete = model_class
+    return (
+        isinstance(concrete, type)
+        and issubclass(concrete, PreTrainedModel)
+        and getattr(concrete.from_pretrained, "__func__", None) is PreTrainedModel.from_pretrained.__func__
+        and not getattr(concrete, "_checkpoint_conversion_mapping", None)
     )
+
+
+def _apply_shell_path_metadata(model: nn.Module, model_name_or_path: str) -> None:
+    """Match ``from_pretrained``'s ``name_or_path`` attributes on a config-built shell."""
+    if os.path.isdir(model_name_or_path):
+        model.name_or_path = model_name_or_path
+        cfg = getattr(model, "config", None)
+        if cfg is not None and not getattr(cfg, "_name_or_path", ""):
+            cfg._name_or_path = model_name_or_path
 
 
 def instantiate_on_meta(
@@ -351,19 +376,33 @@ def instantiate_on_meta(
     config_only: bool = False,
     **model_kwargs,
 ) -> nn.Module:
-    """Instantiate on meta at the run's ``dtype``. ``from_pretrained(device_map="meta")`` first (weight tying, custom
-    init); a config-only build when that fails (GLM4's non-Parameter attrs), on sharded native checkpoints with no
-    conversion mapping, or under ``config_only``, for an index naming shards this filesystem lacks (a per-node
-    pipeline save)."""
-    model_class = _resolve_remote_code_class(model_class, config, trust_remote_code, model_kwargs.get("revision"))
+    """Instantiate on meta at the run's ``dtype``. Local or cached sharded unquantized checkpoints with standard HF
+    classes build directly from ``config`` (skipping shard opens and buffer grafting); other checkpoints try
+    ``from_pretrained(device_map="meta")`` first and fall back to ``config`` on failure."""
+    revision = model_kwargs.get("revision")
+    model_class = _resolve_remote_code_class(model_class, config, trust_remote_code, revision)
     dtype = resolve_load_dtype(dtype, config)
     if "attn_implementation" in model_kwargs:
         model_kwargs["attn_implementation"] = resolve_build_attn_implementation(
             config, model_kwargs["attn_implementation"]
         )
-    if not config_only and not _can_skip_sharded_meta_from_pretrained(
-        model_name_or_path, model_class, config, model_kwargs
+    if not config_only and _supports_config_only_meta_shell(
+        model_name_or_path, model_class, config, trust_remote_code, model_kwargs
     ):
+        config_kwargs = {k: v for k, v in model_kwargs.items() if k not in ("revision", "local_files_only")}
+        try:
+            model = _instantiate_from_config_on_meta(model_class, config, dtype, trust_remote_code, **config_kwargs)
+        except MetaShellBuildError as e:
+            logger.warning(
+                f"Config-only meta shell fast path failed for {model_class.__name__} ({e}); "
+                f"falling back to from_pretrained(device_map='meta')."
+            )
+        else:
+            model.eval()
+            _apply_shell_path_metadata(model, model_name_or_path)
+            _restore_checkpoint_generation_config(model, model_name_or_path, revision)
+            return model
+    if not config_only:
         try:
             model = model_class.from_pretrained(
                 model_name_or_path,
@@ -383,6 +422,8 @@ def instantiate_on_meta(
                 model, model_class, config, dtype, trust_remote_code, **model_kwargs
             )
             return model
-    model = _instantiate_from_config_on_meta(model_class, config, dtype, trust_remote_code, **model_kwargs)
-    _restore_checkpoint_generation_config(model, model_name_or_path, model_kwargs.get("revision"))
+    config_kwargs = {k: v for k, v in model_kwargs.items() if k not in ("revision", "local_files_only")}
+    model = _instantiate_from_config_on_meta(model_class, config, dtype, trust_remote_code, **config_kwargs)
+    _apply_shell_path_metadata(model, model_name_or_path)
+    _restore_checkpoint_generation_config(model, model_name_or_path, revision)
     return model

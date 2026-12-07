@@ -162,11 +162,8 @@ def _moe_routing_bwd_kernel(
         weighted_dot = 0.0
         if NORM_TOPK_PROB:
             for k in tl.static_range(TOP_K):
-                gw_k = (
-                    tl.load(grad_weights_ptr + base_k + k, eviction_policy="evict_first").to(tl.float32)
-                    * routed_scaling_factor
-                )
-                r_k = tl.load(raw_scores_ptr + base_k + k, eviction_policy="evict_first").to(tl.float32)
+                gw_k = tl.load(grad_weights_ptr + base_k + k).to(tl.float32) * routed_scaling_factor
+                r_k = tl.load(raw_scores_ptr + base_k + k).to(tl.float32)
                 sum_r += r_k
                 weighted_dot += gw_k * r_k
         denom = sum_r + norm_eps
