@@ -61,11 +61,11 @@ _FLCE_XL_VRAM_MIN_FREE_BYTES = 6 * 1024 * 1024 * 1024
 _FLCE_XL_VRAM_THRESHOLD_BYTES = 220 * 1024**3
 _FLCE_XXL_VRAM_LOGITS_BUDGET_BYTES = 4096 * 1024 * 1024
 _FLCE_XXL_VRAM_MIN_FREE_BYTES = 16 * 1024 * 1024 * 1024
-_FLCE_MAX_VRAM_LOGITS_BUDGET_BYTES = 7 * 1024 * 1024 * 1024
+_FLCE_MAX_VRAM_LOGITS_BUDGET_BYTES = 8 * 1024 * 1024 * 1024
 _FLCE_MAX_VRAM_MIN_FREE_BYTES = 24 * 1024 * 1024 * 1024
 _FLCE_COMPACT_MIN_ROWS = 256
 _FLCE_COMPACT_MAX_ACTIVE_RATIO = 0.90
-_FLCE_WORK_ROWS_ALIGN = 16
+_FLCE_WORK_ROWS_ALIGN = 64
 _FLCE_APPLICABLE_PARAMS = frozenset(inspect.signature(_UPSTREAM_FLCE).parameters)
 _SCALE_BLOCK_SIZE = 4096
 _SCALE_COLS_PER_CTA = 16384
@@ -693,7 +693,8 @@ def _flce_chunk_size(
     n_rows: int, hidden: int, vocab: int, elem_size: int, budget_bytes: int = _FLCE_LOGITS_BUDGET_BYTES
 ) -> int:
     del hidden
-    budget_rows = max(1, budget_bytes // max(1, vocab * elem_size))
+    max_u32_rows = ((1 << 32) - 1) // max(1, vocab)
+    budget_rows = max(1, min(budget_bytes // max(1, vocab * elem_size), max_u32_rows))
     aligned_budget = (budget_rows // 128) * 128 if budget_rows >= 128 else budget_rows
     if aligned_budget >= n_rows:
         return n_rows

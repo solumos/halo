@@ -61,9 +61,9 @@ _ROW_WD_FACTOR = tl.constexpr(5)
 # is off by that rounding over 1 - beta (1.3e-5 relative at beta2 0.999), which the bias correction does not cancel.
 _ROW_ONE_MINUS_BETA1 = tl.constexpr(6)
 _ROW_ONE_MINUS_BETA2 = tl.constexpr(7)
-# Each program binary-searches its launch's first-program row, one probe per halving: 9 probes at this cap so
-# 480-tensor bf16 LoRA models finish in a single Triton launch and H2D copy.
-_MAX_TENSORS_PER_LAUNCH = 512
+# Each program binary-searches its launch's first-program row, one probe per halving: 10 probes at this cap so
+# 500-600-tensor bf16 models finish in a single Triton launch and H2D copy.
+_MAX_TENSORS_PER_LAUNCH = 1024
 # FP32 launches pack up to 1024 tensors (10 binary-search probes) so 650-param fp32 models finish in one launch.
 _MAX_FP32_TENSORS_PER_LAUNCH = 1024
 _MAX_RING_TENSORS = max(_MAX_TENSORS_PER_LAUNCH, _MAX_FP32_TENSORS_PER_LAUNCH)

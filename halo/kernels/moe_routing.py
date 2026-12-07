@@ -12,6 +12,18 @@ from halo.kernels.triton_launch import launch_triton_kernel, try_direct_launch
 
 MAX_FUSED_ROUTING_EXPERTS = 512
 MAX_FUSED_ROUTING_TOP_K = 16
+# Optional override for A/B benchmarks (None = auto: 8 rows/CTA at >=16k, 4 at >=4k, 1 below 4k).
+_routing_rows_per_cta_override: int | None = None
+
+
+def _routing_rows_per_cta(n_tokens: int) -> int:
+    if _routing_rows_per_cta_override is not None:
+        return _routing_rows_per_cta_override
+    if n_tokens >= 16384:
+        return 8
+    if n_tokens >= 4096:
+        return 4
+    return 1
 
 
 def _routing_num_warps(e_pad: int) -> int:
@@ -23,13 +35,15 @@ def _routing_num_warps(e_pad: int) -> int:
     return 4
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["n_tokens", "rows_per_cta"])
 def _moe_routing_fwd_kernel(
     logits_ptr,
     bias_ptr,
     topk_idx_ptr,
     raw_scores_ptr,
     topk_weights_ptr,
+    n_tokens,
+    rows_per_cta,
     norm_eps,
     routed_scaling_factor,
     NUM_EXPERTS: tl.constexpr,
@@ -42,74 +56,81 @@ def _moe_routing_fwd_kernel(
     NORM_TOPK_PROB: tl.constexpr,
     SAVE_FOR_BWD: tl.constexpr,
 ):
-    row = tl.program_id(0).to(tl.int64)
+    pid = tl.program_id(0).to(tl.int64)
     row_stride: tl.constexpr = E_PAD if EVEN_E else NUM_EXPERTS
     cols = tl.arange(0, E_PAD)
-    if EVEN_E:
-        logits = tl.load(logits_ptr + row * row_stride + cols, eviction_policy="evict_first").to(tl.float32)
-    else:
+    if not EVEN_E:
         col_mask = cols < NUM_EXPERTS
-        logits = tl.load(
-            logits_ptr + row * row_stride + cols,
-            mask=col_mask,
-            other=float("-inf"),
-            eviction_policy="evict_first",
-        ).to(tl.float32)
-
-    if USE_SOFTMAX:
-        max_l = tl.max(logits, axis=0)
-        exp_l = tl.exp(logits - max_l)
-        if not EVEN_E:
-            exp_l = tl.where(col_mask, exp_l, 0.0)
-        scores = exp_l / tl.sum(exp_l, axis=0)
-    else:
-        scores = tl.sigmoid(logits)
-        if not EVEN_E:
-            scores = tl.where(col_mask, scores, 0.0)
-
     if HAS_BIAS:
         if EVEN_E:
             bias = tl.load(bias_ptr + cols).to(tl.float32)
-            sel = scores + bias
         else:
             bias = tl.load(bias_ptr + cols, mask=col_mask, other=0.0).to(tl.float32)
-            sel = tl.where(col_mask, scores + bias, float("-inf"))
-    else:
-        sel = scores if EVEN_E else tl.where(col_mask, scores, float("-inf"))
-
     k_offs = tl.arange(0, K_PAD)
     k_mask = k_offs < TOP_K
-    idx_vec = tl.zeros([K_PAD], dtype=tl.int64)
-    raw_vec = tl.zeros([K_PAD], dtype=tl.float32)
 
-    for k in tl.static_range(TOP_K):
-        best_idx = tl.argmax(sel, axis=0, tie_break_left=True).to(tl.int64)
-        is_best = cols == best_idx
-        w_k = tl.sum(tl.where(is_best, scores, 0.0), axis=0)
-        idx_vec = tl.where(k_offs == k, best_idx, idx_vec)
-        raw_vec = tl.where(k_offs == k, w_k, raw_vec)
-        sel = tl.where(is_best, float("-inf"), sel)
+    start_row = pid * rows_per_cta
+    end_row = tl.minimum(start_row + rows_per_cta, n_tokens)
+    for row in range(start_row, end_row):
+        if EVEN_E:
+            logits = tl.load(logits_ptr + row * row_stride + cols, eviction_policy="evict_first").to(tl.float32)
+        else:
+            logits = tl.load(
+                logits_ptr + row * row_stride + cols,
+                mask=col_mask,
+                other=float("-inf"),
+                eviction_policy="evict_first",
+            ).to(tl.float32)
 
-    if NORM_TOPK_PROB:
-        denom = tl.sum(tl.where(k_mask, raw_vec, 0.0), axis=0) + norm_eps
-        out_w = (raw_vec / denom) * routed_scaling_factor
-    else:
-        out_w = raw_vec * routed_scaling_factor
+        if USE_SOFTMAX:
+            max_l = tl.max(logits, axis=0)
+            exp_l = tl.exp(logits - max_l)
+            if not EVEN_E:
+                exp_l = tl.where(col_mask, exp_l, 0.0)
+            scores = exp_l / tl.sum(exp_l, axis=0)
+        else:
+            scores = tl.sigmoid(logits)
+            if not EVEN_E:
+                scores = tl.where(col_mask, scores, 0.0)
 
-    base_k = row * TOP_K + k_offs
-    tl.store(topk_idx_ptr + base_k, idx_vec, mask=k_mask)
-    if SAVE_FOR_BWD:
-        tl.store(raw_scores_ptr + base_k, raw_vec, mask=k_mask)
-    tl.store(topk_weights_ptr + base_k, out_w, mask=k_mask)
+        if HAS_BIAS:
+            sel = (scores + bias) if EVEN_E else tl.where(col_mask, scores + bias, float("-inf"))
+        else:
+            sel = scores if EVEN_E else tl.where(col_mask, scores, float("-inf"))
+
+        idx_vec = tl.zeros([K_PAD], dtype=tl.int64)
+        raw_vec = tl.zeros([K_PAD], dtype=tl.float32)
+
+        for k in tl.static_range(TOP_K):
+            best_idx = tl.argmax(sel, axis=0, tie_break_left=True).to(tl.int64)
+            is_best = cols == best_idx
+            w_k = tl.sum(tl.where(is_best, scores, 0.0), axis=0)
+            idx_vec = tl.where(k_offs == k, best_idx, idx_vec)
+            raw_vec = tl.where(k_offs == k, w_k, raw_vec)
+            sel = tl.where(is_best, float("-inf"), sel)
+
+        if NORM_TOPK_PROB:
+            denom = tl.sum(tl.where(k_mask, raw_vec, 0.0), axis=0) + norm_eps
+            out_w = (raw_vec / denom) * routed_scaling_factor
+        else:
+            out_w = raw_vec * routed_scaling_factor
+
+        base_k = row * TOP_K + k_offs
+        tl.store(topk_idx_ptr + base_k, idx_vec, mask=k_mask)
+        if SAVE_FOR_BWD:
+            tl.store(raw_scores_ptr + base_k, raw_vec, mask=k_mask)
+        tl.store(topk_weights_ptr + base_k, out_w, mask=k_mask)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["n_tokens", "rows_per_cta"])
 def _moe_routing_bwd_kernel(
     grad_weights_ptr,
     topk_idx_ptr,
     raw_scores_ptr,
     logits_ptr,
     grad_logits_ptr,
+    n_tokens,
+    rows_per_cta,
     norm_eps,
     routed_scaling_factor,
     NUM_EXPERTS: tl.constexpr,
@@ -120,75 +141,92 @@ def _moe_routing_bwd_kernel(
     NORM_TOPK_PROB: tl.constexpr,
     HAS_LOGITS: tl.constexpr,
 ):
-    row = tl.program_id(0).to(tl.int64)
+    pid = tl.program_id(0).to(tl.int64)
     row_stride: tl.constexpr = E_PAD if EVEN_E else NUM_EXPERTS
     cols = tl.arange(0, E_PAD)
     if not EVEN_E:
         col_mask = cols < NUM_EXPERTS
 
-    base_k = row * TOP_K
-    sum_r = 0.0
-    weighted_dot = 0.0
-    if NORM_TOPK_PROB:
-        for k in tl.static_range(TOP_K):
-            gw_k = tl.load(grad_weights_ptr + base_k + k).to(tl.float32) * routed_scaling_factor
-            r_k = tl.load(raw_scores_ptr + base_k + k).to(tl.float32)
-            sum_r += r_k
-            weighted_dot += gw_k * r_k
-    denom = sum_r + norm_eps
-    inv_denom = 1.0 / denom if NORM_TOPK_PROB else 1.0
-    dot_term = weighted_dot * inv_denom if NORM_TOPK_PROB else 0.0
+    start_row = pid * rows_per_cta
+    end_row = tl.minimum(start_row + rows_per_cta, n_tokens)
+    for row in range(start_row, end_row):
+        base_k = row * TOP_K
+        sum_r = 0.0
+        weighted_dot = 0.0
+        if NORM_TOPK_PROB:
+            for k in tl.static_range(TOP_K):
+                gw_k = (
+                    tl.load(grad_weights_ptr + base_k + k, eviction_policy="evict_first").to(tl.float32)
+                    * routed_scaling_factor
+                )
+                r_k = tl.load(raw_scores_ptr + base_k + k, eviction_policy="evict_first").to(tl.float32)
+                sum_r += r_k
+                weighted_dot += gw_k * r_k
+        denom = sum_r + norm_eps
+        inv_denom = 1.0 / denom if NORM_TOPK_PROB else 1.0
+        dot_term = weighted_dot * inv_denom if NORM_TOPK_PROB else 0.0
 
-    if USE_SOFTMAX:
-        # Under normalized top-k softmax, dot = sum_k r_k * d_raw_k = dot_term * (denom - sum_r) / denom.
-        # Whenever HAS_LOGITS is False (norm_eps == 0.0) or denom == sum_r in fp32 (all finite rows with
-        # sum_r >= ~1.7e-13 at eps=1e-20), dot == 0 identically and we never read logits_ptr (including on NaN rows).
-        if NORM_TOPK_PROB and ((not HAS_LOGITS) or (denom == sum_r)):
+        if USE_SOFTMAX:
+            # Under normalized top-k softmax, dot = sum_k r_k * d_raw_k = dot_term * (denom - sum_r) / denom.
+            # Whenever HAS_LOGITS is False (norm_eps == 0.0) or denom == sum_r in fp32 (all finite rows with
+            # sum_r >= ~1.7e-13 at eps=1e-20), dot == 0 identically and we never read logits_ptr (including NaN rows).
+            if NORM_TOPK_PROB and ((not HAS_LOGITS) or (denom == sum_r)):
+                d_logits = tl.zeros([E_PAD], dtype=tl.float32)
+                for k in tl.static_range(TOP_K):
+                    idx_k = tl.load(topk_idx_ptr + base_k + k, eviction_policy="evict_first")
+                    gw_k = (
+                        tl.load(grad_weights_ptr + base_k + k, eviction_policy="evict_first").to(tl.float32)
+                        * routed_scaling_factor
+                    )
+                    r_k = tl.load(raw_scores_ptr + base_k + k, eviction_policy="evict_first").to(tl.float32)
+                    dr_k = (gw_k - dot_term) * inv_denom
+                    d_logits = tl.where(cols == idx_k, r_k * dr_k, d_logits)
+            else:
+                if EVEN_E:
+                    logits = tl.load(
+                        logits_ptr + row * row_stride + cols, eviction_policy="evict_first"
+                    ).to(tl.float32)
+                    max_l = tl.max(logits, axis=0)
+                    exp_l = tl.exp(logits - max_l)
+                else:
+                    logits = tl.load(
+                        logits_ptr + row * row_stride + cols,
+                        mask=col_mask,
+                        other=float("-inf"),
+                        eviction_policy="evict_first",
+                    ).to(tl.float32)
+                    max_l = tl.max(logits, axis=0)
+                    exp_l = tl.where(col_mask, tl.exp(logits - max_l), 0.0)
+                scores = exp_l / tl.sum(exp_l, axis=0)
+                dot = 0.0
+                d_scores = tl.zeros([E_PAD], dtype=tl.float32)
+                for k in tl.static_range(TOP_K):
+                    idx_k = tl.load(topk_idx_ptr + base_k + k, eviction_policy="evict_first")
+                    gw_k = (
+                        tl.load(grad_weights_ptr + base_k + k, eviction_policy="evict_first").to(tl.float32)
+                        * routed_scaling_factor
+                    )
+                    r_k = tl.load(raw_scores_ptr + base_k + k, eviction_policy="evict_first").to(tl.float32)
+                    dr_k = (gw_k - dot_term) * inv_denom if NORM_TOPK_PROB else gw_k
+                    dot += r_k * dr_k
+                    d_scores = tl.where(cols == idx_k, dr_k, d_scores)
+                d_logits = scores * (d_scores - dot)
+        else:
             d_logits = tl.zeros([E_PAD], dtype=tl.float32)
             for k in tl.static_range(TOP_K):
-                idx_k = tl.load(topk_idx_ptr + base_k + k)
-                gw_k = tl.load(grad_weights_ptr + base_k + k).to(tl.float32) * routed_scaling_factor
-                r_k = tl.load(raw_scores_ptr + base_k + k).to(tl.float32)
-                dr_k = (gw_k - dot_term) * inv_denom
-                d_logits = tl.where(cols == idx_k, r_k * dr_k, d_logits)
-        else:
-            if EVEN_E:
-                logits = tl.load(logits_ptr + row * row_stride + cols, eviction_policy="evict_first").to(tl.float32)
-                max_l = tl.max(logits, axis=0)
-                exp_l = tl.exp(logits - max_l)
-            else:
-                logits = tl.load(
-                    logits_ptr + row * row_stride + cols,
-                    mask=col_mask,
-                    other=float("-inf"),
-                    eviction_policy="evict_first",
-                ).to(tl.float32)
-                max_l = tl.max(logits, axis=0)
-                exp_l = tl.where(col_mask, tl.exp(logits - max_l), 0.0)
-            scores = exp_l / tl.sum(exp_l, axis=0)
-            dot = 0.0
-            d_scores = tl.zeros([E_PAD], dtype=tl.float32)
-            for k in tl.static_range(TOP_K):
-                idx_k = tl.load(topk_idx_ptr + base_k + k)
-                gw_k = tl.load(grad_weights_ptr + base_k + k).to(tl.float32) * routed_scaling_factor
-                r_k = tl.load(raw_scores_ptr + base_k + k).to(tl.float32)
+                idx_k = tl.load(topk_idx_ptr + base_k + k, eviction_policy="evict_first")
+                gw_k = (
+                    tl.load(grad_weights_ptr + base_k + k, eviction_policy="evict_first").to(tl.float32)
+                    * routed_scaling_factor
+                )
+                r_k = tl.load(raw_scores_ptr + base_k + k, eviction_policy="evict_first").to(tl.float32)
                 dr_k = (gw_k - dot_term) * inv_denom if NORM_TOPK_PROB else gw_k
-                dot += r_k * dr_k
-                d_scores = tl.where(cols == idx_k, dr_k, d_scores)
-            d_logits = scores * (d_scores - dot)
-    else:
-        d_logits = tl.zeros([E_PAD], dtype=tl.float32)
-        for k in tl.static_range(TOP_K):
-            idx_k = tl.load(topk_idx_ptr + base_k + k)
-            gw_k = tl.load(grad_weights_ptr + base_k + k).to(tl.float32) * routed_scaling_factor
-            r_k = tl.load(raw_scores_ptr + base_k + k).to(tl.float32)
-            dr_k = (gw_k - dot_term) * inv_denom if NORM_TOPK_PROB else gw_k
-            d_logits = tl.where(cols == idx_k, dr_k * r_k * (1.0 - r_k), d_logits)
+                d_logits = tl.where(cols == idx_k, dr_k * r_k * (1.0 - r_k), d_logits)
 
-    if EVEN_E:
-        tl.store(grad_logits_ptr + row * row_stride + cols, d_logits)
-    else:
-        tl.store(grad_logits_ptr + row * row_stride + cols, d_logits, mask=col_mask)
+        if EVEN_E:
+            tl.store(grad_logits_ptr + row * row_stride + cols, d_logits)
+        else:
+            tl.store(grad_logits_ptr + row * row_stride + cols, d_logits, mask=col_mask)
 
 
 def _launch_moe_routing_fwd(
@@ -234,21 +272,25 @@ def _launch_moe_routing_fwd(
             norm_topk_prob,
             save_for_bwd,
         )
+        rows_per_cta = _routing_rows_per_cta(n_tokens)
+        n_ctas = (n_tokens + rows_per_cta - 1) // rows_per_cta
         runtime_args = (
             logits_c,
             bias_c,
             topk_idx,
             raw_buf,
             topk_weights,
+            n_tokens,
+            rows_per_cta,
             float(norm_eps),
             float(routed_scaling_factor),
         )
-        if not try_direct_launch(_moe_routing_fwd_kernel, n_tokens, 1, 1, cache_key, dev_idx, align_or, runtime_args):
+        if not try_direct_launch(_moe_routing_fwd_kernel, n_ctas, 1, 1, cache_key, dev_idx, align_or, runtime_args):
             e_pad = max(16, triton.next_power_of_2(num_experts))
             k_pad = max(4, triton.next_power_of_2(top_k))
             launch_triton_kernel(
                 _moe_routing_fwd_kernel,
-                (n_tokens,),
+                (n_ctas,),
                 cache_key,
                 dev_idx,
                 align_or,
@@ -341,22 +383,26 @@ class _FusedMoERouting(torch.autograd.Function):
                 ctx.norm_topk_prob,
                 has_logits,
             )
+            rows_per_cta = _routing_rows_per_cta(n_tokens)
+            n_ctas = (n_tokens + rows_per_cta - 1) // rows_per_cta
             runtime_args = (
                 grad_w_c,
                 topk_idx,
                 raw_scores,
                 logits_buf,
                 grad_logits,
+                n_tokens,
+                rows_per_cta,
                 ctx.norm_eps,
                 ctx.routed_scaling_factor,
             )
             if not try_direct_launch(
-                _moe_routing_bwd_kernel, n_tokens, 1, 1, cache_key, dev_idx, align_or, runtime_args
+                _moe_routing_bwd_kernel, n_ctas, 1, 1, cache_key, dev_idx, align_or, runtime_args
             ):
                 e_pad = max(16, triton.next_power_of_2(num_experts))
                 launch_triton_kernel(
                     _moe_routing_bwd_kernel,
-                    (n_tokens,),
+                    (n_ctas,),
                     cache_key,
                     dev_idx,
                     align_or,

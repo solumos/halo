@@ -394,6 +394,11 @@ def test_flce_logits_budget_includes_caching_allocator_pool_and_chunk_respects_c
         )
         == 24576
     )
+    # 8 GiB at V=131072 would yield 32768 rows (32768 * 131072 == 2^32 exact uint32 wrap); guard caps strictly < 2^32.
+    chunk_8g = cross_entropy._flce_chunk_size(
+        49152, 4096, 131072, 2, budget_bytes=cross_entropy._FLCE_MAX_VRAM_LOGITS_BUDGET_BYTES
+    )
+    assert chunk_8g * 131072 < (1 << 32) and chunk_8g >= 24576
 
     # Step down cleanly on B300: 16..24 GiB -> 4 GiB, 6..16 GiB -> 2 GiB, 3..6 GiB -> 1 GiB.
     monkeypatch.setattr(torch.cuda, "memory_reserved", lambda _dev=0: 245 * 1024**3)

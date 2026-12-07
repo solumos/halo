@@ -326,6 +326,7 @@ def test_uses_fused_rms_norm_gates_on_l2_size_and_mixed_dtype():
         (_residual_add_llama_rms_norm_fwd_kernel, ("n_rows", "rows_per_cta")),
         (_rms_norm_bwd_1d_kernel, ("n_rows", "rows_per_cta")),
         (_rms_norm_bwd_2d_kernel, ("n_rows", "rows_per_cta")),
+        (_dual_llama_rms_norm_split_fwd_kernel, ("n_rows", "rows_per_cta")),
         (_dual_llama_rms_norm_split_bwd_kernel, ("n_rows", "rows_per_cta")),
     ):
         params = {param.name: param for param in kernel.params}
@@ -374,10 +375,12 @@ def test_dual_rms_fwd_one_warp_has_zero_spills_and_zero_barriers(capability):
             "yrot_ptr": "*bf16",
             "rstd_q_ptr": "*fp32",
             "rstd_kv_ptr": "*fp32",
+            "n_rows": "i32",
             "x_row_stride": "i32",
             "d_q": "i32",
             "d_kv": "i32",
             "d_rot": "i32",
+            "rows_per_cta": "i32",
             "eps_q": "fp32",
             "eps_kv": "fp32",
         },
@@ -442,6 +445,41 @@ def test_dual_rms_bwd_hoisted_loads_has_zero_spills(capability):
     compiled = triton.compile(src, target=GPUTarget("cuda", capability, 64), options={"num_warps": 4})
     ptx = compiled.asm["ptx"]
     assert ".local" not in ptx, f"SM{capability} hoisted dual_rms bwd spilled to .local"
+
+
+@pytest.mark.parametrize("capability", [90, 100, 103])
+def test_residual_rms_bwd_16w_maxnreg64_has_zero_spills(capability):
+    """Mistral 4 residual-add RMSNorm backward (``H=4096, HAS_D_RES=True, 16w, maxnreg=64``) compiles with 0 ``.local``
+    spills on SM90/100/103 so 2 CTAs/SM (32 warps/SM) run concurrently."""
+    src = ASTSource(
+        fn=_rms_norm_bwd_1d_kernel,
+        signature={
+            "dy_ptr": "*bf16",
+            "dres_ptr": "*bf16",
+            "x_ptr": "*bf16",
+            "w_ptr": "*bf16",
+            "rstd_ptr": "*fp32",
+            "dx_ptr": "*bf16",
+            "dw_part_ptr": "*fp32",
+            "n_rows": "i32",
+            "dy_row_stride": "i32",
+            "dres_row_stride": "i32",
+            "x_row_stride": "i32",
+            "hidden": "i32",
+            "rows_per_cta": "i32",
+        },
+        constexprs={
+            "BLOCK_H": 4096,
+            "EVEN_H": True,
+            "LLAMA_CAST": True,
+            "OFFSET_ONE": False,
+            "HAS_D_RES": True,
+            "COMPUTE_DX": True,
+            "COMPUTE_DW": True,
+        },
+    )
+    compiled = triton.compile(src, target=GPUTarget("cuda", capability, 64), options={"num_warps": 16, "maxnreg": 64})
+    assert ".local" not in compiled.asm["ptx"], f"SM{capability} 16w/64reg residual_rms bwd spilled to .local"
 
 
 if __name__ == "__main__":
