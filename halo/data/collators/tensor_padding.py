@@ -7,6 +7,8 @@ from typing import Any
 
 import torch
 
+_CPU_INT_DTYPES = (torch.int64, torch.int32, torch.int16, torch.int8, torch.uint8)
+
 
 def is_plain_int_seq(value: Any) -> bool:
     """True for a Python list or tuple that is empty or starts with an exact ``int`` (excluding ``bool``)."""
@@ -20,9 +22,6 @@ def is_plain_float_seq(value: Any) -> bool:
     if isinstance(value, (list, tuple)):
         return not value or type(value[0]) in (float, int)
     return False
-
-
-_CPU_INT_DTYPES = (torch.int64, torch.int32, torch.int16, torch.int8, torch.uint8)
 
 
 def is_cpu_long_1d(value: Any) -> bool:

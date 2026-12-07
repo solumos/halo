@@ -862,6 +862,7 @@ class _FusedRMSNorm(torch.autograd.Function):
                 compute_dx,
                 compute_dw,
                 num_warps,
+                None,
             )
             runtime_args = (
                 dy2d,
@@ -1047,10 +1048,10 @@ class _ResidualAddLlamaRmsNorm(torch.autograd.Function):
         x2d = res_out
         _, block_h, base_warps = _launch_shape(hidden)
         has_d_res = grad_res is not None
-        # At H >= 4096, 16 warps with maxnreg=64 halves per-thread elements (16 -> 8) and guarantees 2 CTAs/SM
-        # (32 warps/SM) on Hopper/Blackwell instead of cliff-dropping to 1 CTA/SM above 64 regs/thread.
+        # At H == 4096 (8 elems/thread at 16w), maxnreg=64 guarantees 2 CTAs/SM (32 warps/SM) on Hopper/Blackwell
+        # instead of cliff-dropping to 1 CTA/SM above 64 regs/thread. Leave H > 4096 uncapped (16 elems/thread).
         bwd_warps = 16 if (has_d_res and block_h >= 4096) else base_warps
-        bwd_maxnreg = 64 if (bwd_warps == 16 and block_h >= 4096) else None
+        bwd_maxnreg = 64 if (bwd_warps == 16 and block_h == 4096) else None
         rows_per_cta, n_ctas = _bwd_grid(x2d.device, n_rows, 1, bwd_warps, compute_dw)
         dx = torch.empty(res_out.shape, device=x2d.device, dtype=x2d.dtype) if compute_dx else x2d
         dw_part = torch.empty((n_ctas, hidden), device=x2d.device, dtype=torch.float32) if compute_dw else x2d
@@ -1083,6 +1084,7 @@ class _ResidualAddLlamaRmsNorm(torch.autograd.Function):
             compute_dx,
             compute_dw,
             bwd_warps,
+            bwd_maxnreg,
         )
         runtime_args = (
             dy2d,

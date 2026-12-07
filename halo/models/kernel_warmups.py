@@ -3,6 +3,7 @@ compiles mid-run."""
 
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 
 import torch
@@ -22,28 +23,29 @@ class KernelWarmupScope:
     batch_size: int | None = None
     min_tokens: int | None = None
     max_tokens: int | None = None
+    seq_len_is_pow2: bool | None = None
 
 
 _DEFAULT_WARMUP_SCOPE = KernelWarmupScope()
-_active_warmup_scope: KernelWarmupScope = _DEFAULT_WARMUP_SCOPE
+_active_warmup_scope: ContextVar[KernelWarmupScope] = ContextVar(
+    "halo_kernel_warmup_scope", default=_DEFAULT_WARMUP_SCOPE
+)
 _warmups: list[KernelWarmup] = []
 
 
 def active_kernel_warmup_scope() -> KernelWarmupScope:
     """Return the active load-time warmup scope (defaults to warming every variant)."""
-    return _active_warmup_scope
+    return _active_warmup_scope.get()
 
 
 @contextmanager
 def kernel_warmup_scope(scope: KernelWarmupScope) -> Iterator[None]:
     """Pin ``scope`` for load-time kernel warmups run inside this block, restoring the prior scope on exit."""
-    global _active_warmup_scope
-    previous = _active_warmup_scope
-    _active_warmup_scope = scope
+    token = _active_warmup_scope.set(scope)
     try:
         yield
     finally:
-        _active_warmup_scope = previous
+        _active_warmup_scope.reset(token)
 
 
 def register_kernel_warmup(warmup: KernelWarmup) -> None:

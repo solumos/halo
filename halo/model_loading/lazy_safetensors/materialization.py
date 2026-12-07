@@ -108,7 +108,7 @@ def _pread_into_buffer(
 
 class _PinnedH2DTransfer:
     """Multi-buffered pinned-memory streamer for CUDA safetensors loads: reads directly via parallel ``os.preadv``
-    into quad-buffered pinned slots (zero mmap page-fault storm) and stream-casts dtype changes through one 64 MiB
+    into quad-buffered pinned slots (zero mmap page-fault storm) and stream-casts dtype changes through one 32 MiB
     GPU scratch buffer without allocating transient full-tensor BF16 copies."""
 
     def __init__(self, device: str):
@@ -232,6 +232,8 @@ class _PinnedH2DTransfer:
         finally:
             self._pool.shutdown(wait=True)
             self._cast_scratch = None
+            self._slots = []
+            self._backing = None
             self._slots.clear()
             self._events.clear()
             self._used.clear()

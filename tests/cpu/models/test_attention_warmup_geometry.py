@@ -37,7 +37,6 @@ from halo.distributed.context_parallel.ulysses_attention import UlyssesAttention
 from halo.distributed.context_parallel.ulysses_model import apply_ulysses_attention
 from halo.models.attention import sdpa_flex_sliding
 from halo.models.attention.backend_setup import FA4_BWD_PACK_GQA_ENV, WARMUP_MIN_SEQ_LEN, warm_fa4_kernels
-from halo.models.kernel_warmups import KernelWarmupScope, kernel_warmup_scope
 from halo.models.attention.gpt_oss_sinks import SinksPolicy, apply_sinks_policy
 from halo.models.attention.layout import AttentionCall, attention_calls, non_causal_attention_calls
 from halo.models.attention.sdpa_flex_sliding import (
@@ -45,6 +44,7 @@ from halo.models.attention.sdpa_flex_sliding import (
     register_flex_sliding_attention,
     warm_flex_sliding_kernels,
 )
+from halo.models.kernel_warmups import KernelWarmupScope, kernel_warmup_scope
 from tests.common.attention_stubs import PACKED_ROWS, CompileCountingCute, install_compile_counting_cute
 from tests.common.flex_sliding import FLEX_ROWS, flex_layers, flex_sliding_on_cpu, no_device_check, train_row
 from tests.common.models import (

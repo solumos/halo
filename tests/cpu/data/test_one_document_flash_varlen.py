@@ -420,10 +420,23 @@ def test_direct_varlen_collator_handles_arrow_int_tensors_and_equal_width():
             assert b_tensor[key].dtype == torch.long
             assert torch.equal(b_tensor[key], b_list[key])
         if count == 1:
+            assert b_tensor["labels"].data_ptr() != tensor_rows[0]["labels"].data_ptr()
             assert torch.equal(b_tensor["cu_seq_lens_q"], torch.tensor([0, 4], dtype=torch.int32))
             assert b_tensor["max_length_q"] == 4
         else:
             assert not any(key in b_tensor for key in VARLEN_KEYS)
+
+    # Fallback path (0 in attention_mask) still promotes narrow Arrow int tensors to torch.long.
+    fallback_row = [
+        {
+            "input_ids": torch.tensor([11, 12, 13, 0], dtype=torch.int32),
+            "attention_mask": torch.tensor([1, 1, 1, 0], dtype=torch.int8),
+            "labels": torch.tensor([-100, 12, 13, -100], dtype=torch.int32),
+        }
+    ]
+    b_fb = collator(fallback_row)
+    for key in ("input_ids", "attention_mask", "labels"):
+        assert b_fb[key].dtype == torch.long
 
 
 if __name__ == "__main__":

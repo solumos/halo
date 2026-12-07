@@ -300,9 +300,9 @@ def test_ancestor_config_leaf_graft_skips_sub_twin_build(monkeypatch):
     non-persistent buffers via the owning ancestor ``PreTrainedModel.config`` without constructing a sub-twin."""
 
     class _NoSelfConfigRotary(torch.nn.Module):
-        def __init__(self, cfg):
+        def __init__(self, config):
             super().__init__()
-            self.register_buffer("inv_freq", torch.arange(cfg.hidden_size, dtype=torch.float32), persistent=False)
+            self.register_buffer("inv_freq", torch.arange(config.hidden_size, dtype=torch.float32), persistent=False)
 
     class _SubTower(PreTrainedModel):
         config_class = GptOssConfig

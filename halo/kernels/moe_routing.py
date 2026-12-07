@@ -18,7 +18,7 @@ _routing_rows_per_cta_override: int | None = None
 
 def _routing_rows_per_cta(n_tokens: int) -> int:
     if _routing_rows_per_cta_override is not None:
-        return _routing_rows_per_cta_override
+        return max(1, _routing_rows_per_cta_override)
     if n_tokens >= 16384:
         return 8
     if n_tokens >= 4096:

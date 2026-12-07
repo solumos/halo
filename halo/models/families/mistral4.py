@@ -505,6 +505,12 @@ def _mla_layouts(model: nn.Module) -> set[tuple]:
             and module.qk_nope_head_dim % 8 == 0
             and module.v_head_dim % 8 == 0
         )
+        can_fuse_kv_b = (
+            type(module.kv_b_proj) is nn.Linear
+            and module.kv_b_proj.bias is None
+            and not hasattr(weight, "_local_tensor")
+            and _has_no_hooks(module.kv_b_proj)
+        )
         for compute_dtype in dtypes:
             layouts.add(
                 (
@@ -516,6 +522,7 @@ def _mla_layouts(model: nn.Module) -> set[tuple]:
                     module.v_head_dim,
                     bool(module.config.rope_interleave),
                     always_zero_copy_v,
+                    can_fuse_kv_b,
                 )
             )
     return layouts
@@ -533,9 +540,9 @@ def warm_mistral4_mla(model: nn.Module) -> None:
         batch_sizes = (2,)
     else:
         batch_sizes = (1, 2)
-    warm_unfused = scope.min_tokens is None or scope.min_tokens < _MIN_FUSED_KV_B_TOKENS
-    warm_fused = scope.max_tokens is None or scope.max_tokens >= _MIN_FUSED_KV_B_TOKENS
-    for device, dtype, num_heads, d_nope, d_rope, d_v, interleave, always_zero_copy_v in sorted(
+    scope_unfused = scope.min_tokens is None or scope.min_tokens < _MIN_FUSED_KV_B_TOKENS
+    scope_fused = scope.max_tokens is None or scope.max_tokens >= _MIN_FUSED_KV_B_TOKENS
+    for device, dtype, num_heads, d_nope, d_rope, d_v, interleave, always_zero_copy_v, can_fuse_kv_b in sorted(
         _mla_layouts(model), key=str
     ):
         if dtype in _SUPPORTED_DTYPES and d_rope > 0 and d_rope % 2 == 0 and d_nope > 0 and d_v > 0:
@@ -549,8 +556,9 @@ def warm_mistral4_mla(model: nn.Module) -> None:
                 interleave,
                 batch_sizes=batch_sizes,
                 zero_copy_v_choices=(True,) if always_zero_copy_v else (False, True),
-                warm_unfused=warm_unfused,
-                warm_fused=warm_fused,
+                warm_unfused=scope_unfused or not can_fuse_kv_b,
+                warm_fused=scope_fused and can_fuse_kv_b,
+                seq_len_is_pow2=scope.seq_len_is_pow2,
             )
 
 

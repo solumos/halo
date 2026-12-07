@@ -306,11 +306,11 @@ def _resolve_column_1d_int(
 
 
 def _stack_equal_width_long(rows: list[torch.Tensor], width: int) -> torch.Tensor:
-    """Stack equal-width 1D CPU integer tensors into ``[B, width]`` ``torch.long`` without redundant Python loops."""
+    """Stack equal-width 1D CPU integer tensors into fresh contiguous ``[B, width]`` ``torch.long`` storage."""
     n_rows = len(rows)
     if n_rows == 1:
-        row0 = rows[0]
-        return (row0 if row0.dtype == torch.long else row0.to(torch.long)).unsqueeze(0)
+        # Always copy so B=1 outputs never alias caller inputs or read-only Arrow mmap backing buffers.
+        return rows[0].to(torch.long, copy=True).unsqueeze(0)
     if all(t.dtype == torch.long for t in rows):
         return torch.stack(rows)
     out = torch.empty((n_rows, width), dtype=torch.long)
@@ -481,6 +481,10 @@ class DataCollatorForLanguageModelingWithVarlen(TRLDataCollatorForLanguageModeli
         )
         if direct is None:
             batch = super().torch_call(examples)
+            for key in ("input_ids", "attention_mask", "labels"):
+                val = batch.get(key)
+                if isinstance(val, torch.Tensor) and val.dtype != torch.long and not val.is_floating_point():
+                    batch[key] = val.to(torch.long)
             batch.update(single_row_varlen_kwargs(batch))
             return batch
         batch, all_ones_full = direct

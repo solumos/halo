@@ -25,6 +25,7 @@ from halo.data.collators.collator_rules import (
     resolve_multi_document_mode,
 )
 from halo.data.collators.factory import select_data_collator
+from halo.data.collators.padded import DataCollatorForLanguageModelingWithVarlen
 from halo.data.collators.tree_packing import DataCollatorWithTreePacking
 from halo.data.collators.vlm import PreprocessedVLMDataCollator
 from halo.data.pipeline.coordinated_map import coordinated_map_and_filter, coordinated_pack, resolve_map_num_proc
@@ -81,6 +82,7 @@ from halo.models.attention.tree import (
     resolve_tree_full_form,
     resolve_tree_plan_options,
 )
+from halo.models.families.mistral4 import uses_mistral4_mla_kernels
 from halo.models.kernel_warmups import KernelWarmupScope, kernel_warmup_scope
 from halo.runtime.collectives import barrier, collective_device
 from halo.runtime.consensus import agree_probe_across_ranks
@@ -318,7 +320,8 @@ def _resolve_sft_warmup_scope(
     metadata: PreprocessedDatasetMetadata | None,
     args: SFTScriptArguments,
     sft_config: SFTConfig,
-    model_config,
+    model_config: ModelArguments,
+    checkpoint_config,
     parallelism_config,
     context,
     *,
@@ -327,17 +330,22 @@ def _resolve_sft_warmup_scope(
 ) -> KernelWarmupScope:
     """Build a rank-uniform warmup scope skipping FA4/Triton variants this SFT run cannot execute."""
     warm_non_causal = is_vlm
-    fsdp_bf16_params = (
+    uses_fsdp2_bf16 = (
         resolve_training_dtype(sft_config) == torch.bfloat16
         and context.world_size > 1
         and not parallelism_config.is_pp_mode
+        and not (parallelism_config.is_tp_mode and parallelism_config.data_parallel_size <= 1)
         and not is_accelerate_launch()
+        and not model_config.use_peft
+        and resolve_quantization_config(model_config, sft_config) is None
+        and args.mtp_head_request is None
     )
     warm_short_rows = True
     warm_varlen = True
     batch_size: int | None = None
     min_tokens: int | None = None
     max_tokens: int | None = None
+    seq_len_is_pow2: bool | None = None
 
     can_scope_rows = (
         is_preprocessed
@@ -347,37 +355,63 @@ def _resolve_sft_warmup_scope(
         and not _packs_rows(sft_config, metadata)
         and not sft_config.padding_free
         and str(sft_config.eval_strategy) in ("no", "IntervalStrategy.NO")
+        and not getattr(sft_config, "eval_on_start", False)
+        and not args.gates_mtp_acceptance
     )
     if can_scope_rows:
         train_split = ds.get("train") if isinstance(ds, Mapping) else None
         bounds = _arrow_input_id_length_bounds(train_split) if train_split is not None else None
         local_min, local_max = bounds if bounds is not None else (0, 0)
+        local_rows = len(train_split) if train_split is not None else 0
         if dist.is_initialized() and context.world_size > 1:
-            t = torch.tensor([-local_min, local_max], dtype=torch.int64, device=collective_device())
+            t = torch.tensor([-local_min, local_max, -local_rows], dtype=torch.int64, device=collective_device())
             dist.all_reduce(t, op=dist.ReduceOp.MAX)
-            global_min, global_max = int(-t[0].item()), int(t[1].item())
+            global_min, global_max, global_min_rows = int(-t[0].item()), int(t[1].item()), int(-t[2].item())
         else:
-            global_min, global_max = local_min, local_max
+            global_min, global_max, global_min_rows = local_min, local_max, local_rows
         if global_min > 128:
             warm_short_rows = False
-        pad_mult = getattr(sft_config, "pad_to_multiple_of", None)
+        pad_mult = (
+            parallelism_config.cp_size
+            if parallelism_config.is_cp_mode
+            else getattr(sft_config, "pad_to_multiple_of", None)
+        )
         if global_min > 0 and global_min == global_max and (pad_mult is None or global_min % pad_mult == 0):
-            batch_size = int(sft_config.per_device_train_batch_size)
-            min_tokens = batch_size * global_min
-            max_tokens = min_tokens
-            text_cfg = getattr(model_config, "text_config", model_config)
-            text_model_type = getattr(text_cfg, "model_type", None)
-            if batch_size > 1 or text_model_type == "mistral4":
-                warm_varlen = False
+            bsz = int(sft_config.per_device_train_batch_size)
+            cp_size = max(1, int(getattr(parallelism_config, "cp_size", 1)))
+            local_seq = global_min // cp_size
+            seq_len_is_pow2 = local_seq > 0 and (local_seq & (local_seq - 1)) == 0
+            max_steps = int(getattr(sft_config, "max_steps", -1) or -1)
+            grad_accum = max(1, int(getattr(sft_config, "gradient_accumulation_steps", 1) or 1))
+            no_partial_batch = (
+                bsz == 1
+                or bool(getattr(sft_config, "dataloader_drop_last", False))
+                or (max_steps > 0 and global_min_rows >= max_steps * bsz * grad_accum)
+            )
+            if no_partial_batch:
+                batch_size = bsz
+                min_tokens = bsz * local_seq
+                max_tokens = min_tokens
+                text_cfg = getattr(checkpoint_config, "text_config", checkpoint_config)
+                text_model_type = getattr(text_cfg, "model_type", None)
+                mistral4_direct_b1 = (
+                    text_model_type == "mistral4"
+                    and uses_mistral4_mla_kernels()
+                    and not parallelism_config.is_cp_mode
+                    and float(getattr(text_cfg, "attention_dropout", 0.0) or 0.0) == 0.0
+                )
+                if bsz > 1 or mistral4_direct_b1:
+                    warm_varlen = False
 
     return KernelWarmupScope(
         warm_non_causal=warm_non_causal,
         warm_short_rows=warm_short_rows,
         warm_varlen=warm_varlen,
-        fsdp_bf16_params=fsdp_bf16_params,
+        fsdp_bf16_params=uses_fsdp2_bf16,
         batch_size=batch_size,
         min_tokens=min_tokens,
         max_tokens=max_tokens,
+        seq_len_is_pow2=seq_len_is_pow2,
     )
 
 
@@ -395,7 +429,10 @@ def _enable_arrow_torch_format_if_int_columns(dataset):
     for col in cols:
         field = schema.field(col)
         ftype = field.type
-        if not (pa.types.is_list(ftype) or pa.types.is_large_list(ftype)) or not pa.types.is_integer(ftype.value_type):
+        if not (pa.types.is_list(ftype) or pa.types.is_large_list(ftype)):
+            return dataset
+        vtype = ftype.value_type
+        if not (pa.types.is_signed_integer(vtype) or pa.types.is_uint8(vtype)):
             return dataset
     return dataset.with_format("torch")
 
@@ -541,6 +578,7 @@ def main():
         args,
         sft_config,
         model_config,
+        checkpoint_config,
         parallelism_config,
         context,
         is_vlm=is_vlm,
@@ -623,6 +661,7 @@ def main():
         and not is_vlm
         and not args.tree_packing
         and not _packs_rows(sft_config, metadata)
+        and type(collator) is DataCollatorForLanguageModelingWithVarlen
     ):
         train_dataset = _enable_arrow_torch_format_if_int_columns(train_dataset)
 

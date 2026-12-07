@@ -1991,57 +1991,68 @@ def warm_mla_rotary_kernels(
     zero_copy_v_choices: tuple[bool, ...] = (False, True),
     warm_unfused: bool = True,
     warm_fused: bool = True,
+    seq_len_is_pow2: bool | None = None,
 ) -> None:
-    """Compile forward and backward MLA rotary kernels for one token so no training step triggers JIT. Rank-local."""
+    """Compile forward and backward MLA rotary kernels for tiny inputs so no training step triggers JIT. Rank-local."""
     with torch.cuda.device(device), torch.enable_grad():
         for bsz in batch_sizes:
-            kv_b = torch.zeros(bsz, 1, num_heads, d_nope + d_v, device=device, dtype=dtype, requires_grad=True)
-            k_rot = torch.zeros(bsz, 1, d_rope, device=device, dtype=dtype, requires_grad=True)
-            cos = torch.ones(bsz, 1, d_rope, device=device, dtype=dtype)
-            sin = torch.zeros(bsz, 1, d_rope, device=device, dtype=dtype)
-            pos = torch.zeros(bsz, 1, device=device, dtype=torch.long)
-            q_shape = (bsz, 1, num_heads, d_nope + d_rope)
-            if warm_unfused:
-                for zero_copy_v in zero_copy_v_choices:
-                    q_base = torch.zeros(q_shape, device=device, dtype=dtype, requires_grad=True)
-                    q_in = q_base + 0
-                    q_out, k_out, v_out = mla_qkv_rope_scale_expand(
-                        q_in,
-                        kv_b,
-                        k_rot,
-                        cos,
-                        sin,
-                        pos,
-                        d_nope=d_nope,
-                        d_rope=d_rope,
-                        d_v=d_v,
-                        beta=0.1,
-                        orig_max_pe=16384,
-                        interleave=interleave,
-                        in_place_q=True,
-                        zero_copy_v=zero_copy_v,
+            if bsz == 1 or seq_len_is_pow2 is True:
+                seq_lens: tuple[int, ...] = (1,)
+            elif seq_len_is_pow2 is False:
+                seq_lens = (3,)
+            else:
+                seq_lens = (1, 3)
+            for seq_len in seq_lens:
+                kv_b = torch.zeros(bsz, seq_len, num_heads, d_nope + d_v, device=device, dtype=dtype, requires_grad=True)
+                k_rot = torch.zeros(bsz, seq_len, d_rope, device=device, dtype=dtype, requires_grad=True)
+                cos = torch.ones(bsz, seq_len, d_rope, device=device, dtype=dtype)
+                sin = torch.zeros(bsz, seq_len, d_rope, device=device, dtype=dtype)
+                pos = torch.zeros(bsz, seq_len, device=device, dtype=torch.long)
+                q_shape = (bsz, seq_len, num_heads, d_nope + d_rope)
+                if warm_unfused:
+                    for zero_copy_v in zero_copy_v_choices:
+                        q_base = torch.zeros(q_shape, device=device, dtype=dtype, requires_grad=True)
+                        q_in = q_base + 0
+                        q_out, k_out, v_out = mla_qkv_rope_scale_expand(
+                            q_in,
+                            kv_b,
+                            k_rot,
+                            cos,
+                            sin,
+                            pos,
+                            d_nope=d_nope,
+                            d_rope=d_rope,
+                            d_v=d_v,
+                            beta=0.1,
+                            orig_max_pe=16384,
+                            interleave=interleave,
+                            in_place_q=True,
+                            zero_copy_v=zero_copy_v,
+                        )
+                        loss = q_out.sum() + k_out.sum() + v_out.sum()
+                        torch.autograd.grad(loss, (q_base, kv_b, k_rot))
+                if warm_fused:
+                    kv_normed = torch.zeros(bsz, seq_len, 16, device=device, dtype=dtype, requires_grad=True)
+                    w_kv_b = torch.zeros(
+                        num_heads * (d_nope + d_v), 16, device=device, dtype=dtype, requires_grad=True
                     )
-                    loss = q_out.sum() + k_out.sum() + v_out.sum()
-                    torch.autograd.grad(loss, (q_base, kv_b, k_rot))
-            if warm_fused:
-                kv_normed = torch.zeros(bsz, 1, 16, device=device, dtype=dtype, requires_grad=True)
-                w_kv_b = torch.zeros(num_heads * (d_nope + d_v), 16, device=device, dtype=dtype, requires_grad=True)
-                q_base = torch.zeros(q_shape, device=device, dtype=dtype, requires_grad=True)
-                q_out, k_out, v_out = mla_kv_proj_qkv_rope_scale_expand(
-                    q_base + 0,
-                    kv_normed,
-                    w_kv_b,
-                    k_rot,
-                    cos,
-                    sin,
-                    pos,
-                    d_nope=d_nope,
-                    d_rope=d_rope,
-                    d_v=d_v,
-                    beta=0.1,
-                    orig_max_pe=16384,
-                    interleave=interleave,
-                    in_place_q=True,
-                    zero_copy_v=True,
-                )
-                torch.autograd.grad(q_out.sum() + k_out.sum() + v_out.sum(), (q_base, kv_normed, w_kv_b, k_rot))
+                    for zero_copy_v in zero_copy_v_choices:
+                        q_base = torch.zeros(q_shape, device=device, dtype=dtype, requires_grad=True)
+                        q_out, k_out, v_out = mla_kv_proj_qkv_rope_scale_expand(
+                            q_base + 0,
+                            kv_normed,
+                            w_kv_b,
+                            k_rot,
+                            cos,
+                            sin,
+                            pos,
+                            d_nope=d_nope,
+                            d_rope=d_rope,
+                            d_v=d_v,
+                            beta=0.1,
+                            orig_max_pe=16384,
+                            interleave=interleave,
+                            in_place_q=True,
+                            zero_copy_v=zero_copy_v,
+                        )
+                        torch.autograd.grad(q_out.sum() + k_out.sum() + v_out.sum(), (q_base, kv_normed, w_kv_b, k_rot))
