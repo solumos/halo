@@ -151,21 +151,23 @@ _FAST_CPU_LOAD_ALLOWED_KWARGS = frozenset(
     }
 )
 _MAX_CPU_PREAD_WORKERS = 8
-# Captured at import time so monkeypatches on PreTrainedModel / AutoModel.from_pretrained always bypass the fast path.
-_STOCK_PRETRAINED_FROM_PRETRAINED = PreTrainedModel.from_pretrained.__func__
-_STOCK_AUTO_FROM_PRETRAINED = _BaseAutoModelClass.from_pretrained.__func__
+# Captured at import time so monkeypatches on PreTrainedModel / AutoModel.from_pretrained always bypass the fast path;
+# compare ``__code__`` because transformers' ``auto_class_update`` clones ``_BaseAutoModelClass.from_pretrained`` via
+# ``copy_func`` per concrete Auto class while keeping the same code object.
+_STOCK_PRETRAINED_FROM_PRETRAINED_CODE = PreTrainedModel.from_pretrained.__func__.__code__
+_STOCK_AUTO_FROM_PRETRAINED_CODE = _BaseAutoModelClass.from_pretrained.__func__.__code__
 
 
 def _is_stock_from_pretrained(model_class) -> bool:
     """True when ``model_class.from_pretrained`` is stock transformers (not a test stub or custom override)."""
     fn = getattr(model_class, "from_pretrained", None)
-    func = getattr(fn, "__func__", None)
-    if func is _STOCK_PRETRAINED_FROM_PRETRAINED:
+    code = getattr(getattr(fn, "__func__", None), "__code__", None)
+    if code is _STOCK_PRETRAINED_FROM_PRETRAINED_CODE:
         return True
     return (
         isinstance(model_class, type)
         and issubclass(model_class, _BaseAutoModelClass)
-        and func is _STOCK_AUTO_FROM_PRETRAINED
+        and code is _STOCK_AUTO_FROM_PRETRAINED_CODE
     )
 
 

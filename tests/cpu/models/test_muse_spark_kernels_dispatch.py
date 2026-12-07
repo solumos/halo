@@ -4,6 +4,7 @@ non-CUDA/hook/DTensor fallbacks, and load-time warmup registration."""
 
 from __future__ import annotations
 
+import copy
 from functools import partial
 
 import pytest
@@ -12,6 +13,7 @@ from peft import LoraConfig, inject_adapter_in_model
 from safetensors.torch import save_file
 from torch import nn
 from torch.utils.checkpoint import checkpoint
+from transformers.models.muse_spark import modeling_muse_spark
 from transformers.models.muse_spark.configuration_muse_spark import MuseSparkTextConfig
 from transformers.models.muse_spark.modeling_muse_spark import (
     MuseSparkResidualGate,
@@ -19,6 +21,7 @@ from transformers.models.muse_spark.modeling_muse_spark import (
     MuseSparkTextCenteredRMSNorm,
     MuseSparkTextDecoderLayer,
     MuseSparkTextInputScaledRMSNorm,
+    MuseSparkTextModel,
 )
 
 from halo.kernels import muse_spark as ms_kernels
@@ -29,7 +32,13 @@ from halo.model_loading.lazy_safetensors.materialization import (
     _plan_byte_range,
 )
 from halo.models import kernel_warmups
-from halo.models.attention.backend_setup import _fa4_bwd_packable, _rotated_for_local_rank, warm_fa4_kernels
+from halo.models.attention.backend_setup import (
+    _fa4_bwd_packable,
+    _rotated_for_local_rank,
+    mark_all_ones_mask,
+    warm_fa4_kernels,
+)
+from halo.models.attention.gpt_oss_sinks import SinksPolicy, apply_sinks_policy
 from halo.models.families import muse_spark as family
 from halo.models.gradient_checkpointing import active_recompute_scope, scoped_checkpoint_func
 from tests.common.attention_stubs import install_compile_counting_cute
@@ -190,11 +199,126 @@ def test_recompute_scope_grad_enabled_distinguishes_reentrant_pass1():
 
 
 def test_apply_muse_spark_patches_is_idempotent_on_decoder_layer():
-    """Calling apply_muse_spark_patches() twice must not re-wrap MuseSparkTextDecoderLayer.forward."""
+    """Calling apply_muse_spark_patches() twice must not re-wrap MuseSparkTextDecoderLayer/Model.forward."""
     family.apply_muse_spark_patches()
     first_forward = MuseSparkTextDecoderLayer.forward
+    first_model_forward = MuseSparkTextModel.forward
     family.apply_muse_spark_patches()
     assert MuseSparkTextDecoderLayer.forward is first_forward
+    assert MuseSparkTextModel.forward is first_model_forward
+
+
+def test_muse_spark_text_model_forward_bypass_rotary_and_rng_free_ckpt(monkeypatch):
+    """Patched MuseSparkTextModel.forward caches synthesized rotary, bypasses causal+sliding mask builders on
+    memoized all-ones Flash masks, and installs RNG-free GC cleanly with _ep_scoped and deterministic FSDP hooks."""
+    family.apply_muse_spark_patches()
+    monkeypatch.setenv(KNOB, "1")
+    torch.manual_seed(19)
+    model = tiny_family_model(TINY_MOE_FAMILIES["muse_spark"]).float().train()
+    backbone = model.model.language_model
+    vocab = model.config.text_config.vocab_size
+    ids = torch.randint(0, vocab, (2, 10))
+    labels = ids.clone()
+
+    rotary_calls = 0
+    orig_rotary = backbone.rotary_emb.forward
+
+    def _count_rotary(*args, **kwargs):
+        nonlocal rotary_calls
+        rotary_calls += 1
+        return orig_rotary(*args, **kwargs)
+
+    monkeypatch.setattr(backbone.rotary_emb, "forward", _count_rotary)
+    with torch.no_grad():
+        out1 = backbone(input_ids=ids, use_cache=False)
+        out2 = backbone(input_ids=ids, use_cache=False)
+    assert rotary_calls == 1
+    assert torch.equal(out1.last_hidden_state, out2.last_hidden_state)
+    with torch.no_grad():
+        backbone(input_ids=ids[:, :6], use_cache=False)
+    assert rotary_calls == 2
+
+    orig_impl = backbone.config._attn_implementation
+    backbone.config._attn_implementation = "flash_attention_4"
+    mask_calls = 0
+
+    def _count_mask(**_kw):
+        nonlocal mask_calls
+        mask_calls += 1
+        return None
+
+    monkeypatch.setattr(modeling_muse_spark, "create_causal_mask", _count_mask)
+    monkeypatch.setattr(modeling_muse_spark, "create_sliding_window_causal_mask", _count_mask)
+    seen_masks = []
+    for layer in backbone.layers:
+        monkeypatch.setattr(
+            layer,
+            "forward",
+            lambda hs, *a, attention_mask=None, **kw: (seen_masks.append(attention_mask), hs)[1],
+        )
+    all_ones = torch.ones_like(ids)
+    mark_all_ones_mask(all_ones)
+    with torch.no_grad():
+        backbone(input_ids=ids, attention_mask=all_ones, use_cache=False)
+    assert mask_calls == 0
+    assert seen_masks == [None] * len(backbone.layers)
+
+    padded = torch.ones_like(ids)
+    padded[0, -1] = 0
+    with torch.no_grad():
+        backbone(input_ids=ids, attention_mask=padded, use_cache=False)
+    assert mask_calls == 2
+    backbone.config._attn_implementation = orig_impl
+    monkeypatch.undo()
+    monkeypatch.setenv(KNOB, "1")
+
+    # RNG-free GC preserves _ep_scoped, tolerates deterministic halo.distributed.fsdp hooks, and matches knob=0.
+    m_on = tiny_family_model(TINY_MOE_FAMILIES["muse_spark"]).float().train()
+    m_off = copy.deepcopy(m_on)
+    m_on.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": True})
+    m_off.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": True})
+
+    def _fake_fsdp_hook(_m, _i, o):
+        return o
+
+    _fake_fsdp_hook.__module__ = "halo.distributed.fsdp"
+    fsdp_handles = []
+    for layer in m_on.model.language_model.layers:
+        layer._gradient_checkpointing_func = scoped_checkpoint_func(layer._gradient_checkpointing_func)
+        fsdp_handles.append(layer.register_forward_hook(_fake_fsdp_hook))
+    try:
+        monkeypatch.setenv(KNOB, "0")
+        ref_out = m_off(input_ids=ids, labels=labels, use_cache=False)
+        ref_out.loss.backward()
+
+        monkeypatch.setenv(KNOB, "1")
+        got_out = m_on(input_ids=ids, labels=labels, use_cache=False)
+        got_out.loss.backward()
+    finally:
+        for h in fsdp_handles:
+            h.remove()
+
+    for layer in m_on.model.language_model.layers:
+        assert getattr(layer._gradient_checkpointing_func, family._NO_RNG_CKPT_ATTR, False) is True
+        assert getattr(layer._gradient_checkpointing_func, "_ep_scoped", False) is True
+    assert torch.equal(got_out.loss, ref_out.loss)
+    ref_grads = dict(m_off.named_parameters())
+    for name, param in m_on.named_parameters():
+        if ref_grads[name].grad is None:
+            assert param.grad is None, name
+        else:
+            assert torch.equal(param.grad, ref_grads[name].grad), name
+
+    # Non-deterministic user hook must decline RNG-free GC.
+    m_hook = tiny_family_model(TINY_MOE_FAMILIES["muse_spark"]).float().train()
+    m_hook.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": True})
+    l0 = m_hook.model.language_model.layers[0]
+    h = l0.register_forward_hook(lambda _m, _i, o: o)
+    try:
+        family._install_rng_free_ckpt(l0)
+        assert getattr(l0._gradient_checkpointing_func, family._NO_RNG_CKPT_ATTR, False) is False
+    finally:
+        h.remove()
 
 
 def test_select_o_lora_split_h_policy():
@@ -258,12 +382,15 @@ def test_fa4_warmup_skips_unreachable_muse_spark_towers_and_rotates_by_local_ran
     assert cute_r2.calls[0] != cute_r0.calls[0]
 
     # Trainable sinks strip learnable_sink inside _with_sink_grad and still run pack_gqa=0/1.
-    model.config.text_config.model_type = "gpt_oss"
-    model.config.model_type = "gpt_oss"
+    gpt_model = tiny_family_model(TINY_MOE_FAMILIES["gpt_oss"]).to(torch.bfloat16).train()
+    apply_sinks_policy(
+        gpt_model, gpt_model.config, policy=SinksPolicy.TRAINABLE, attn_implementation="flash_attention_4"
+    )
+    gpt_model.config._attn_implementation = "flash_attention_4"
     monkeypatch.setenv("LOCAL_RANK", "0")
     monkeypatch.setenv("LOCAL_WORLD_SIZE", "1")
     cute_sinks = install_compile_counting_cute(monkeypatch)
-    warm_fa4_kernels(model, dtype=torch.bfloat16, device=torch.device("cpu"))
+    warm_fa4_kernels(gpt_model, dtype=torch.bfloat16, device=torch.device("cpu"))
     dlse_packed = {key.packed_kv_heads for key in cute_sinks.compiled if key.backward and key.dlse}
     assert 0 in dlse_packed and any(h > 0 for h in dlse_packed)
 

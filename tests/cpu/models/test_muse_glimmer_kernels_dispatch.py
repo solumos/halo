@@ -6,18 +6,21 @@ from __future__ import annotations
 
 import copy
 import inspect
+import re
 
 import pytest
 import torch
 from peft import LoraConfig, inject_adapter_in_model
 from torch import nn
 from transformers import AutoModelForImageTextToText
+from transformers.models.muse_glimmer import modeling_muse_glimmer
 from transformers.models.muse_glimmer.configuration_muse_glimmer import MuseGlimmerTextConfig
 from transformers.models.muse_glimmer.modeling_muse_glimmer import (
     MuseGlimmerForConditionalGeneration,
     MuseGlimmerTextAttention,
     MuseGlimmerTextDecoderLayer,
     MuseGlimmerTextMLP,
+    MuseGlimmerTextModel,
 )
 
 from halo.model_loading import checkpoint_coverage
@@ -25,12 +28,14 @@ from halo.model_loading.checkpoint_coverage import from_pretrained_verified
 from halo.model_loading.lazy_safetensors import meta_shell
 from halo.model_loading.lazy_safetensors.meta_shell import instantiate_on_meta
 from halo.model_loading.liger.cross_entropy import (
-    HeadTransform,
     apply_muse_glimmer_cuda_head_patch,
     fused_head_ce_sum,
 )
 from halo.models import head_transform, kernel_warmups
+from halo.models.attention.backend_setup import mark_all_ones_mask
 from halo.models.families import muse_glimmer as family
+from halo.models.gradient_checkpointing import scoped_checkpoint_func
+from halo.models.head_transform import HeadTransform
 from tests.common.models import TINY_MUSE_GLIMMER_TEXT_CONFIG
 from tests.common.tiny_models import TINY_DENSE_FAMILIES, tiny_family_model
 
@@ -40,8 +45,10 @@ KNOB = "HALO_MUSE_GLIMMER_KERNELS"
 def test_apply_patches_is_idempotent_and_registers_warmup():
     family.apply_muse_glimmer_patches()
     first_layer_fwd = MuseGlimmerTextDecoderLayer.forward
+    first_model_fwd = MuseGlimmerTextModel.forward
     family.apply_muse_glimmer_patches()
     assert MuseGlimmerTextDecoderLayer.forward is first_layer_fwd
+    assert MuseGlimmerTextModel.forward is first_model_fwd
     assert family.warm_muse_glimmer in kernel_warmups._warmups
 
     apply_muse_glimmer_cuda_head_patch()
@@ -50,6 +57,134 @@ def test_apply_patches_is_idempotent_and_registers_warmup():
     assert MuseGlimmerForConditionalGeneration.forward is first_head_fwd
     params = inspect.signature(MuseGlimmerForConditionalGeneration.forward).parameters
     assert "skip_logits" in params and "pixel_values" in params
+
+
+def test_muse_glimmer_text_model_forward_bypass_rotary_rng_free_and_pp_regex(monkeypatch):
+    """Patched MuseGlimmerTextModel.forward preserves PP's config-subscript contract, caches synthesized rotary,
+    bypasses causal+sliding mask builders on memoized all-ones Flash masks, and installs RNG-free GC safely."""
+    family.apply_muse_glimmer_patches()
+    monkeypatch.setenv(KNOB, "1")
+
+    # PP contract: inspect.getsource on both the bound class method and our builder must only subscript layer_types
+    # and layer_rope_theta on config.
+    pat = re.compile(r"config\.(\w+)\[")
+    assert set(pat.findall(inspect.getsource(MuseGlimmerTextModel.forward))) == {"layer_types", "layer_rope_theta"}
+    assert set(pat.findall(inspect.getsource(family._build_model_forward))) == {"layer_types", "layer_rope_theta"}
+
+    torch.manual_seed(17)
+    model = tiny_family_model(TINY_DENSE_FAMILIES["muse_glimmer"]).float().train()
+    backbone = model.model.language_model
+    vocab = model.config.text_config.vocab_size
+    ids = torch.randint(0, vocab, (2, 10))
+    labels = ids.clone()
+
+    # Synthesized rotary cache hits on repeated same-shape calls when position_ids=None.
+    rotary_calls = 0
+    orig_rotary = backbone.rotary_emb.forward
+
+    def _count_rotary(*args, **kwargs):
+        nonlocal rotary_calls
+        rotary_calls += 1
+        return orig_rotary(*args, **kwargs)
+
+    monkeypatch.setattr(backbone.rotary_emb, "forward", _count_rotary)
+    with torch.no_grad():
+        out1 = backbone(input_ids=ids, use_cache=False)
+        out2 = backbone(input_ids=ids, use_cache=False)
+    assert rotary_calls == 1
+    assert torch.equal(out1.last_hidden_state, out2.last_hidden_state)
+    with torch.no_grad():
+        backbone(input_ids=ids[:, :6], use_cache=False)
+    assert rotary_calls == 2
+
+    # All-ones FlashAttention mask bypass skips create_causal_mask + create_sliding_window_causal_mask.
+    orig_impl = backbone.config._attn_implementation
+    backbone.config._attn_implementation = "flash_attention_4"
+    mask_calls = 0
+
+    def _forbid_mask(**_kw):
+        nonlocal mask_calls
+        mask_calls += 1
+        return None
+
+    monkeypatch.setattr(modeling_muse_glimmer, "create_causal_mask", _forbid_mask)
+    monkeypatch.setattr(modeling_muse_glimmer, "create_sliding_window_causal_mask", _forbid_mask)
+    orig_layer_fwds = [layer.forward for layer in backbone.layers]
+    seen_masks = []
+    for layer in backbone.layers:
+        monkeypatch.setattr(
+            layer,
+            "forward",
+            lambda hs, *a, attention_mask=None, **kw: (seen_masks.append(attention_mask), hs)[1],
+        )
+    all_ones = torch.ones_like(ids)
+    mark_all_ones_mask(all_ones)
+    with torch.no_grad():
+        backbone(input_ids=ids, attention_mask=all_ones, use_cache=False)
+    assert mask_calls == 0
+    assert seen_masks == [None] * len(backbone.layers)
+
+    # Padded mask (not all-ones) must still invoke both upstream mask builders.
+    padded = torch.ones_like(ids)
+    padded[0, -1] = 0
+    with torch.no_grad():
+        backbone(input_ids=ids, attention_mask=padded, use_cache=False)
+    assert mask_calls == 2
+    for layer, orig_fwd in zip(backbone.layers, orig_layer_fwds, strict=True):
+        monkeypatch.setattr(layer, "forward", orig_fwd)
+    backbone.config._attn_implementation = orig_impl
+    monkeypatch.undo()
+    monkeypatch.setenv(KNOB, "1")
+
+    # RNG-free GC installs on clean layers, preserves _ep_scoped, and declines dropout or non-deterministic hooks.
+    for reentrant in (True, False):
+        m_on = tiny_family_model(TINY_DENSE_FAMILIES["muse_glimmer"]).float().train()
+        m_off = copy.deepcopy(m_on)
+        m_on.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": reentrant})
+        m_off.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": reentrant})
+        for layer in m_on.model.language_model.layers:
+            layer._gradient_checkpointing_func = scoped_checkpoint_func(layer._gradient_checkpointing_func)
+
+        monkeypatch.setenv(KNOB, "0")
+        ref_out = m_off(input_ids=ids, labels=labels, use_cache=False)
+        ref_out.loss.backward()
+
+        monkeypatch.setenv(KNOB, "1")
+        got_out = m_on(input_ids=ids, labels=labels, use_cache=False)
+        got_out.loss.backward()
+
+        for layer in m_on.model.language_model.layers:
+            assert getattr(layer._gradient_checkpointing_func, family._NO_RNG_CKPT_ATTR, False) is True
+            assert getattr(layer._gradient_checkpointing_func, "_ep_scoped", False) is True
+        assert torch.equal(got_out.loss, ref_out.loss)
+        ref_grads = dict(m_off.named_parameters())
+        for name, param in m_on.named_parameters():
+            if ref_grads[name].grad is None:
+                assert param.grad is None, name
+            else:
+                assert torch.equal(param.grad, ref_grads[name].grad), name
+
+    # Dropout or non-deterministic forward hook must prevent RNG-free GC wrapping.
+    m_drop = tiny_family_model(TINY_DENSE_FAMILIES["muse_glimmer"]).float().train()
+    m_drop.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": True})
+    l0 = m_drop.model.language_model.layers[0]
+    l0.self_attn.attention_dropout = 0.1
+    family._install_rng_free_ckpt(l0)
+    assert getattr(l0._gradient_checkpointing_func, family._NO_RNG_CKPT_ATTR, False) is False
+
+    l1 = m_drop.model.language_model.layers[1]
+    h = l1.register_forward_hook(lambda _m, _i, o: o)
+    try:
+        family._install_rng_free_ckpt(l1)
+        assert getattr(l1._gradient_checkpointing_func, family._NO_RNG_CKPT_ATTR, False) is False
+    finally:
+        h.remove()
+
+    # _can_chain_boundary rejects trainable post_ffn weights and FSDP-subclassed layers.
+    dummy_x = torch.zeros(1, 4, m_drop.config.text_config.hidden_size)
+    assert family._can_chain_boundary(l0, l1, dummy_x) is False
+    l0.post_feedforward_layernorm.weight.requires_grad_(False)
+    assert family._can_chain_boundary(l0, l1, dummy_x) is False  # CPU tensor rejected
 
 
 def test_knob_toggles_and_cpu_falls_back_exact(monkeypatch):

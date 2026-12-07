@@ -4,12 +4,15 @@ to eager PyTorch off CUDA or where a kernel cannot run."""
 
 from __future__ import annotations
 
+import functools
 import logging
 
 import torch
 import torch.nn.functional as F
+import torch.utils.checkpoint as torch_checkpoint
 from torch import nn
 from transformers.integrations import flash_attention
+from transformers.modeling_outputs import MoeModelOutputWithPast
 from transformers.models.muse_spark import modeling_muse_spark
 
 from halo.env import env_flag
@@ -29,7 +32,11 @@ from halo.kernels.muse_spark import (
     warm_muse_spark_kernels,
 )
 from halo.log import warn_once
-from halo.models.attention.backend_setup import resolve_direct_flash_call
+from halo.models.attention.backend_setup import (
+    is_memoized_all_ones_mask,
+    mark_unpacked_position_ids,
+    resolve_direct_flash_call,
+)
 from halo.models.gradient_checkpointing import active_recompute_scope, patch_layer_forward
 from halo.models.kernel_warmups import register_kernel_warmup
 from halo.models.upstream.upstream_guard import takes_legacy_cache_names, verify_upstream_parameters
@@ -43,11 +50,16 @@ UPSTREAM_CENTERED_RMS_NORM_FORWARD = modeling_muse_spark.MuseSparkTextCenteredRM
 UPSTREAM_INPUT_SCALED_RMS_NORM_FORWARD = modeling_muse_spark.MuseSparkTextInputScaledRMSNorm.forward
 UPSTREAM_DECODER_LAYER_FORWARD = modeling_muse_spark.MuseSparkTextDecoderLayer.forward
 UPSTREAM_ATTENTION_FORWARD = modeling_muse_spark.MuseSparkTextAttention.forward
+UPSTREAM_MODEL_FORWARD = modeling_muse_spark.MuseSparkTextModel.forward
 
 _SUPPORTED_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 _MAX_QK_HALF_DIM = 1024
 _FLASH_EXPLICIT_KEYS = frozenset(("is_causal", "sliding_window", "dropout", "softmax_scale", "layer_idx", "head_mask"))
+_DIRECT_FLASH_IMPLS = frozenset({"flash_attention_4", "flash_attention_3", "flash_attention_2"})
 _PATCHED_ATTR = "_halo_muse_spark_patched"
+_MODEL_FORWARD_ATTR = "_halo_muse_spark_model_forward"
+_NO_RNG_CKPT_ATTR = "_halo_muse_spark_no_rng_ckpt"
+_ROTARY_CACHE_ATTR = "_halo_muse_spark_rotary_cache"
 _EXPECTED_FALLBACK = "off CUDA, empty or misshapen input"
 _warned_fallbacks: set[str] = set()
 _zero_1_cache: dict[tuple[torch.device, torch.dtype], torch.Tensor] = {}
@@ -1021,6 +1033,253 @@ def _attention_forward(
     return attn_output, attn_weights
 
 
+def _hook_module_name(hook) -> str:
+    owner = getattr(hook, "__self__", None)
+    mod = getattr(owner, "__module__", None) or getattr(hook, "__module__", "")
+    return mod if isinstance(mod, str) else ""
+
+
+def _is_deterministic_hook(hook) -> bool:
+    mod = _hook_module_name(hook)
+    return (
+        mod.startswith(("torch.distributed.", "halo.distributed.fsdp")) or mod == "transformers.utils.output_capturing"
+    )
+
+
+def _has_only_deterministic_hooks(module: nn.Module) -> bool:
+    if nn.modules.module._global_forward_pre_hooks or nn.modules.module._global_forward_hooks:
+        return False
+    for table in (
+        module._forward_hooks,
+        module._forward_pre_hooks,
+        module._backward_hooks,
+        module._backward_pre_hooks,
+    ):
+        for hook in table.values():
+            if not _is_deterministic_hook(hook):
+                return False
+    return True
+
+
+def _is_rng_free_decoder_layer(layer: nn.Module) -> bool:
+    if (
+        nn.modules.module._global_forward_hooks
+        or nn.modules.module._global_forward_pre_hooks
+        or getattr(getattr(layer, "self_attn", None), "attention_dropout", 0.0) != 0
+        or getattr(getattr(layer, "mlp", None), "router_jitter_noise", 0.0) != 0
+    ):
+        return False
+    for mod in layer.modules():
+        if isinstance(mod, nn.modules.dropout._DropoutNd) and mod.p > 0:
+            return False
+        if getattr(mod, "stochastic_rounding", False):
+            return False
+        for table in (mod._forward_hooks, mod._forward_pre_hooks):
+            for hook in table.values():
+                if not _is_deterministic_hook(hook):
+                    return False
+    return True
+
+
+def _install_rng_free_ckpt(layer: nn.Module) -> None:
+    """Wrap an RNG-free decoder layer's default checkpoint callable with ``preserve_rng_state=False`` so GC skips
+    per-layer CPU/CUDA RNG state save/restore while keeping ``_ep_scoped`` and ``__wrapped__`` intact."""
+    if torch.compiler.is_compiling() or not getattr(layer, "gradient_checkpointing", False):
+        return
+    ckpt = getattr(layer, "_gradient_checkpointing_func", None)
+    if not callable(ckpt) or getattr(ckpt, _NO_RNG_CKPT_ATTR, False):
+        return
+    inner = ckpt
+    while hasattr(inner, "__wrapped__"):
+        inner = inner.__wrapped__
+    is_default_ckpt = inner is torch_checkpoint.checkpoint or (
+        isinstance(inner, functools.partial)
+        and inner.func is torch_checkpoint.checkpoint
+        and "preserve_rng_state" not in inner.keywords
+    )
+    if not is_default_ckpt or not _is_rng_free_decoder_layer(layer):
+        return
+
+    @functools.wraps(ckpt)
+    def _ckpt_no_rng(*args, **kwargs):
+        if (
+            "preserve_rng_state" not in kwargs
+            and not nn.modules.module._global_forward_hooks
+            and not nn.modules.module._global_forward_pre_hooks
+            and _has_only_deterministic_hooks(layer)
+        ):
+            kwargs["preserve_rng_state"] = False
+        return ckpt(*args, **kwargs)
+
+    if hasattr(ckpt, "_ep_scoped"):
+        _ckpt_no_rng._ep_scoped = ckpt._ep_scoped
+    setattr(_ckpt_no_rng, _NO_RNG_CKPT_ATTR, True)
+    layer._gradient_checkpointing_func = _ckpt_no_rng
+
+
+def _resolve_synthesized_rotary(
+    model: nn.Module, inputs_embeds: torch.Tensor
+) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
+    """Return ``(position_ids, (cos, sin))`` for ``position_ids=None``, caching the last ``(seq_len, device, dtype)``
+    entry when ``rotary_emb`` is an unhooked ``MuseSparkTextRotaryEmbedding`` with immutable ``inv_freq``."""
+    seq_len = inputs_embeds.shape[1]
+    device = inputs_embeds.device
+    dtype = inputs_embeds.dtype
+    rotary_emb = model.rotary_emb
+    inv_freq = getattr(rotary_emb, "inv_freq", None)
+    can_cache = (
+        not torch.compiler.is_compiling()
+        and not torch.is_inference_mode_enabled()
+        and type(rotary_emb) is modeling_muse_spark.MuseSparkTextRotaryEmbedding
+        and getattr(rotary_emb, "rope_type", "default") != "dynamic"
+        and not _has_hooks(rotary_emb)
+        and isinstance(inv_freq, torch.Tensor)
+        and not inv_freq.requires_grad
+        and not inv_freq.is_inference()
+        and (device.type != "cuda" or not torch.cuda.is_current_stream_capturing())
+    )
+    key = None
+    if can_cache:
+        key = (
+            seq_len,
+            device,
+            dtype,
+            inv_freq.data_ptr(),
+            inv_freq._version,
+            getattr(rotary_emb, "attention_scaling", None),
+        )
+        cached = getattr(model, _ROTARY_CACHE_ATTR, None)
+        if cached is not None and cached[0] == key:
+            _, pos_ids, pos_ver, cos, cos_ver, sin, sin_ver = cached
+            if pos_ids._version == pos_ver and cos._version == cos_ver and sin._version == sin_ver:
+                return pos_ids, (cos, sin)
+
+    position_ids = torch.arange(seq_len, device=device).unsqueeze(0)
+    mark_unpacked_position_ids(position_ids)
+    position_embeddings = rotary_emb(inputs_embeds, position_ids)
+    if (
+        can_cache
+        and getattr(rotary_emb, "inv_freq", None) is inv_freq
+        and inv_freq.data_ptr() == key[3]
+        and inv_freq._version == key[4]
+        and isinstance(position_embeddings, tuple)
+        and len(position_embeddings) == 2
+        and isinstance(position_embeddings[0], torch.Tensor)
+        and isinstance(position_embeddings[1], torch.Tensor)
+        and not position_embeddings[0].requires_grad
+        and not position_embeddings[1].requires_grad
+        and not position_ids.is_inference()
+        and not position_embeddings[0].is_inference()
+        and not position_embeddings[1].is_inference()
+    ):
+        cos, sin = position_embeddings
+        setattr(
+            model,
+            _ROTARY_CACHE_ATTR,
+            (key, position_ids, position_ids._version, cos, cos._version, sin, sin._version),
+        )
+    return position_ids, position_embeddings
+
+
+def _build_model_forward(original):
+    @takes_legacy_cache_names
+    @functools.wraps(original)
+    def forward(
+        self,
+        input_ids: torch.LongTensor | None = None,
+        attention_mask: torch.Tensor | None = None,
+        position_ids: torch.LongTensor | None = None,
+        cache=None,
+        inputs_embeds: torch.Tensor | None = None,
+        use_cache: bool | None = None,
+        **kwargs,
+    ) -> MoeModelOutputWithPast:
+        use_cache_eff = bool(getattr(self.config, "use_cache", False)) if use_cache is None else bool(use_cache)
+        if (
+            not uses_muse_spark_kernels()
+            or cache is not None
+            or use_cache_eff
+            or kwargs.get("output_hidden_states")
+            or kwargs.get("output_attentions")
+            or kwargs.get("output_router_logits")
+            or kwargs.get("return_dict") is False
+            or not getattr(self.config, "use_return_dict", True)
+            or getattr(self.config, "output_hidden_states", False)
+            or getattr(self.config, "output_attentions", False)
+            or getattr(self.config, "output_router_logits", False)
+            or (input_ids is None) ^ (inputs_embeds is not None)
+        ):
+            return original(
+                self,
+                input_ids=input_ids,
+                attention_mask=attention_mask,
+                position_ids=position_ids,
+                cache=cache,
+                inputs_embeds=inputs_embeds,
+                use_cache=use_cache,
+                **kwargs,
+            )
+
+        for key in ("return_dict", "output_hidden_states", "output_attentions", "output_router_logits"):
+            kwargs.pop(key, None)
+
+        if inputs_embeds is None:
+            inputs_embeds = self.embed_tokens(input_ids)
+
+        if position_ids is None:
+            position_ids, position_embeddings = _resolve_synthesized_rotary(self, inputs_embeds)
+        else:
+            position_embeddings = None
+
+        if isinstance(attention_mask, dict):
+            causal_mask_mapping = attention_mask
+        elif self.config._attn_implementation in _DIRECT_FLASH_IMPLS and (
+            attention_mask is None
+            or (
+                torch.is_tensor(attention_mask)
+                and attention_mask.ndim == 2
+                and attention_mask.shape == inputs_embeds.shape[:2]
+                and is_memoized_all_ones_mask(attention_mask)
+            )
+        ):
+            causal_mask_mapping = {"full_attention": None, "sliding_attention": None}
+        else:
+            mask_kwargs = {
+                "config": self.config,
+                "inputs_embeds": inputs_embeds,
+                "attention_mask": attention_mask,
+                "cache": cache,
+                "position_ids": position_ids,
+            }
+            causal_mask_mapping = {
+                "full_attention": modeling_muse_spark.create_causal_mask(**mask_kwargs),
+                "sliding_attention": modeling_muse_spark.create_sliding_window_causal_mask(**mask_kwargs),
+            }
+
+        hidden_states = inputs_embeds
+        if position_embeddings is None:
+            position_embeddings = self.rotary_emb(hidden_states, position_ids)
+
+        grad_enabled = torch.is_grad_enabled()
+        for i, decoder_layer in enumerate(self.layers[: self.config.num_hidden_layers]):
+            if grad_enabled and getattr(decoder_layer, "gradient_checkpointing", False):
+                _install_rng_free_ckpt(decoder_layer)
+            hidden_states = decoder_layer(
+                hidden_states,
+                attention_mask=causal_mask_mapping[self.config.layer_types[i]],
+                position_embeddings=position_embeddings if self.config.layer_rope_theta[i] else None,
+                position_ids=position_ids,
+                cache=cache,
+                **kwargs,
+            )
+
+        hidden_states = self.norm(hidden_states)
+        return MoeModelOutputWithPast(last_hidden_state=hidden_states, cache=cache)
+
+    setattr(forward, _MODEL_FORWARD_ATTR, True)
+    return forward
+
+
 def warm_muse_spark(model: nn.Module) -> None:
     """Compile every reachable Muse Spark Triton kernel that ``model``'s CUDA modules will launch, so no step compiles
     mid-run. Rank-local, no collective; a no-op with the knob off."""
@@ -1208,5 +1467,14 @@ def apply_muse_spark_patches() -> None:
         )
         setattr(_attention_forward, _PATCHED_ATTR, True)
         patch_layer_forward(attn, _attention_forward)
+
+    model_cls = modeling_muse_spark.MuseSparkTextModel
+    if not getattr(model_cls.forward, _MODEL_FORWARD_ATTR, False):
+        verify_upstream_parameters(
+            model_cls.forward,
+            ("self", "input_ids", "attention_mask", "position_ids", "cache", "inputs_embeds", "use_cache", "kwargs"),
+            "_model_forward",
+        )
+        patch_layer_forward(model_cls, _build_model_forward(model_cls.forward))
 
     register_kernel_warmup(warm_muse_spark)

@@ -171,19 +171,19 @@ def _materialize_nonpersistent_buffers_from_config_twin(
 
 
 _FAST_META_SHELL_KWARGS = frozenset({"attn_implementation", "revision", "local_files_only"})
-_STOCK_PRETRAINED_FROM_PRETRAINED = PreTrainedModel.from_pretrained.__func__
-_STOCK_AUTO_FROM_PRETRAINED = _BaseAutoModelClass.from_pretrained.__func__
+_STOCK_PRETRAINED_FROM_PRETRAINED_CODE = PreTrainedModel.from_pretrained.__func__.__code__
+_STOCK_AUTO_FROM_PRETRAINED_CODE = _BaseAutoModelClass.from_pretrained.__func__.__code__
 
 
 def _is_stock_from_pretrained(model_class) -> bool:
     fn = getattr(model_class, "from_pretrained", None)
-    func = getattr(fn, "__func__", None)
-    if func is _STOCK_PRETRAINED_FROM_PRETRAINED:
+    code = getattr(getattr(fn, "__func__", None), "__code__", None)
+    if code is _STOCK_PRETRAINED_FROM_PRETRAINED_CODE:
         return True
     return (
         isinstance(model_class, type)
         and issubclass(model_class, _BaseAutoModelClass)
-        and func is _STOCK_AUTO_FROM_PRETRAINED
+        and code is _STOCK_AUTO_FROM_PRETRAINED_CODE
     )
 
 

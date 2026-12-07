@@ -5,14 +5,17 @@ LoRA. Unsupported calls fall back cleanly to upstream's forwards."""
 
 from __future__ import annotations
 
+import functools
 import logging
 import os
 
 import torch
 import torch.nn.functional as F
+import torch.utils.checkpoint as torch_checkpoint
 from torch import nn
 from torch.autograd.function import once_differentiable
 from transformers.integrations import flash_attention
+from transformers.modeling_outputs import BaseModelOutputWithPast
 from transformers.models.muse_glimmer import modeling_muse_glimmer
 
 from halo.env import env_flag
@@ -34,7 +37,11 @@ from halo.kernels.muse_glimmer import (
     silu_mul_lora_a_fwd,
 )
 from halo.kernels.muse_spark import centered_rms_norm, qk_rms_norm_rope_bthd
-from halo.models.attention.backend_setup import resolve_direct_flash_call
+from halo.models.attention.backend_setup import (
+    is_memoized_all_ones_mask,
+    mark_unpacked_position_ids,
+    resolve_direct_flash_call,
+)
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.kernel_warmups import register_kernel_warmup
 from halo.models.upstream.upstream_guard import takes_legacy_cache_names, verify_upstream_parameters
@@ -46,6 +53,7 @@ UPSTREAM_CENTERED_RMS_NORM_FORWARD = modeling_muse_glimmer.MuseGlimmerTextCenter
 UPSTREAM_MLP_FORWARD = modeling_muse_glimmer.MuseGlimmerTextMLP.forward
 UPSTREAM_ATTENTION_FORWARD = modeling_muse_glimmer.MuseGlimmerTextAttention.forward
 UPSTREAM_DECODER_LAYER_FORWARD = modeling_muse_glimmer.MuseGlimmerTextDecoderLayer.forward
+UPSTREAM_MODEL_FORWARD = modeling_muse_glimmer.MuseGlimmerTextModel.forward
 
 _SUPPORTED_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 _SILU_MUL = GluCombine.silu()
@@ -56,7 +64,14 @@ _FUSED_MLP_STACK_MIN_ROWS = 16384
 # Below 2048 rows, act [T, 19968] fits in L2 so cuBLAS lora_A matches fused fwd; backward still fuses at every T.
 _SWIGLU_LORA_FWD_MIN_ROWS = 2048
 _FLASH_EXPLICIT_KEYS = frozenset(("is_causal", "sliding_window", "dropout", "softmax_scale", "layer_idx", "head_mask"))
+_DIRECT_FLASH_IMPLS = frozenset({"flash_attention_4", "flash_attention_3", "flash_attention_2"})
 _PATCHED_ATTR = "_halo_muse_glimmer_patched"
+_MODEL_FORWARD_ATTR = "_halo_muse_glimmer_model_forward"
+_NO_RNG_CKPT_ATTR = "_halo_muse_glimmer_no_rng_ckpt"
+_CHAIN_PEAK_BYTES_ATTR = "_halo_muse_glimmer_chain_peak_bytes"
+_ROTARY_CACHE_ATTR = "_halo_muse_glimmer_rotary_cache"
+_INTER_LAYER_CHAIN_STEP2_MARGIN_BYTES = 8 * 1024**3
+_INTER_LAYER_CHAIN_MIN_FREE_BYTES = 16 * 1024**3
 
 _zero_1_cache: dict[tuple[torch.device, torch.dtype], torch.Tensor] = {}
 
@@ -1042,6 +1057,246 @@ def _attention_forward(
     return attn_output, attn_weights
 
 
+@functools.cache
+def _device_total_memory(device_index: int) -> int:
+    return torch.cuda.get_device_properties(device_index).total_memory
+
+
+def _hook_module_name(hook) -> str:
+    owner = getattr(hook, "__self__", None)
+    mod = getattr(owner, "__module__", None) or getattr(hook, "__module__", "")
+    return mod if isinstance(mod, str) else ""
+
+
+def _is_deterministic_hook(hook) -> bool:
+    mod = _hook_module_name(hook)
+    return (
+        mod.startswith(("torch.distributed.", "halo.distributed.fsdp")) or mod == "transformers.utils.output_capturing"
+    )
+
+
+def _has_only_deterministic_hooks(module: nn.Module) -> bool:
+    if nn.modules.module._global_forward_pre_hooks or nn.modules.module._global_forward_hooks:
+        return False
+    for table in (
+        module._forward_hooks,
+        module._forward_pre_hooks,
+        module._backward_hooks,
+        module._backward_pre_hooks,
+    ):
+        for hook in table.values():
+            if not _is_deterministic_hook(hook):
+                return False
+    return True
+
+
+def _has_no_layer_hooks(module: nn.Module) -> bool:
+    return not (
+        nn.modules.module._global_forward_pre_hooks
+        or nn.modules.module._global_forward_hooks
+        or _has_any_hooks(module)
+    )
+
+
+def _is_rng_free_decoder_layer(layer: nn.Module) -> bool:
+    if (
+        nn.modules.module._global_forward_hooks
+        or nn.modules.module._global_forward_pre_hooks
+        or getattr(getattr(layer, "self_attn", None), "attention_dropout", 0.0) != 0
+    ):
+        return False
+    for mod in layer.modules():
+        if isinstance(mod, nn.modules.dropout._DropoutNd) and mod.p > 0:
+            return False
+        if getattr(mod, "stochastic_rounding", False):
+            return False
+        for table in (mod._forward_hooks, mod._forward_pre_hooks):
+            for hook in table.values():
+                if not _is_deterministic_hook(hook):
+                    return False
+    return True
+
+
+def _install_rng_free_ckpt(layer: nn.Module) -> None:
+    """Wrap an RNG-free decoder layer's default checkpoint callable with ``preserve_rng_state=False`` so GC skips
+    per-layer CPU/CUDA RNG state save/restore without overriding explicit caller kwargs."""
+    if torch.compiler.is_compiling() or not getattr(layer, "gradient_checkpointing", False):
+        return
+    ckpt = getattr(layer, "_gradient_checkpointing_func", None)
+    if not callable(ckpt) or getattr(ckpt, _NO_RNG_CKPT_ATTR, False):
+        return
+    inner = ckpt
+    while hasattr(inner, "__wrapped__"):
+        inner = inner.__wrapped__
+    is_default_ckpt = inner is torch_checkpoint.checkpoint or (
+        isinstance(inner, functools.partial)
+        and inner.func is torch_checkpoint.checkpoint
+        and "preserve_rng_state" not in inner.keywords
+    )
+    if not is_default_ckpt or not _is_rng_free_decoder_layer(layer):
+        return
+
+    @functools.wraps(ckpt)
+    def _ckpt_no_rng(*args, **kwargs):
+        if (
+            "preserve_rng_state" not in kwargs
+            and not nn.modules.module._global_forward_hooks
+            and not nn.modules.module._global_forward_pre_hooks
+            and _has_only_deterministic_hooks(layer)
+        ):
+            kwargs["preserve_rng_state"] = False
+        return ckpt(*args, **kwargs)
+
+    if hasattr(ckpt, "_ep_scoped"):
+        _ckpt_no_rng._ep_scoped = ckpt._ep_scoped
+    setattr(_ckpt_no_rng, _NO_RNG_CKPT_ATTR, True)
+    layer._gradient_checkpointing_func = _ckpt_no_rng
+
+
+def _resolve_inter_layer_chain_count(model: nn.Module, layers: nn.ModuleList, hidden_states: torch.Tensor) -> int:
+    """Return how many checkpointed interior ``(residual, mlp_out)`` boundaries fit within the VRAM budget without
+    double-counting bytes already absorbed into PyTorch's caching-allocator ``reserved`` watermark."""
+    n_ckpt = (
+        sum(1 for layer in layers[1:] if getattr(layer, "gradient_checkpointing", False))
+        if torch.is_grad_enabled()
+        else 0
+    )
+    if n_ckpt == 0:
+        return max(0, len(layers) - 1)
+    layer_bytes = hidden_states.numel() * hidden_states.element_size()
+    if layer_bytes <= 0:
+        return n_ckpt
+    dev_idx = hidden_states.device.index or 0
+    try:
+        total_mem = _device_total_memory(dev_idx)
+        reserved = torch.cuda.memory_reserved(dev_idx)
+        allocated = torch.cuda.memory_allocated(dev_idx)
+    except RuntimeError:
+        return 0
+    alloc_budget = total_mem - allocated - _INTER_LAYER_CHAIN_MIN_FREE_BYTES
+    if alloc_budget < layer_bytes:
+        return 0
+    prev_peak = getattr(model, _CHAIN_PEAK_BYTES_ATTR, 0)
+    if reserved < total_mem // 2:
+        cap = total_mem // 24
+    else:
+        unreserved_budget = prev_peak + (total_mem - reserved) - _INTER_LAYER_CHAIN_STEP2_MARGIN_BYTES
+        cap = min(total_mem // 16, max(0, unreserved_budget))
+    safe_budget = min(alloc_budget, cap)
+    n_chain = min(n_ckpt, safe_budget // layer_bytes)
+    chosen_bytes = n_chain * layer_bytes
+    if chosen_bytes > prev_peak:
+        setattr(model, _CHAIN_PEAK_BYTES_ATTR, chosen_bytes)
+    return n_chain
+
+
+def _can_chain_boundary(prev_layer: nn.Module, next_layer: nn.Module, hidden_states: torch.Tensor) -> bool:
+    """True when ``prev_layer.post_feedforward_layernorm`` (frozen, plain, hook-free) + residual add can fuse with
+    ``next_layer.input_layernorm`` inside ``next_layer`` without crossing an FSDP2 unit or weight-grad boundary."""
+    if (
+        type(prev_layer) is not modeling_muse_glimmer.MuseGlimmerTextDecoderLayer
+        or type(next_layer) is not modeling_muse_glimmer.MuseGlimmerTextDecoderLayer
+        or not getattr(type(prev_layer).forward, _PATCHED_ATTR, False)
+        or not _has_no_layer_hooks(prev_layer)
+        or not _has_no_layer_hooks(next_layer)
+    ):
+        return False
+    post_ffn = prev_layer.post_feedforward_layernorm
+    next_in = next_layer.input_layernorm
+    if (
+        type(post_ffn) is not modeling_muse_glimmer.MuseGlimmerTextCenteredRMSNorm
+        or type(next_in) is not modeling_muse_glimmer.MuseGlimmerTextCenteredRMSNorm
+        or _has_any_hooks(post_ffn)
+        or _has_any_hooks(next_in)
+    ):
+        return False
+    pw = getattr(post_ffn, "weight", None)
+    nw = getattr(next_in, "weight", None)
+    return (
+        pw is not None
+        and nw is not None
+        and not pw.requires_grad
+        and pw.is_cuda
+        and nw.is_cuda
+        and pw.device == hidden_states.device
+        and nw.device == hidden_states.device
+        and _is_plain_tensor(pw)
+        and _is_plain_tensor(nw)
+        and pw.dtype == nw.dtype
+        and pw.dtype in _SUPPORTED_DTYPES
+        and hidden_states.dtype in _SUPPORTED_DTYPES
+        and pw.ndim == 1
+        and nw.ndim == 1
+        and pw.shape == nw.shape
+        and pw.shape[0] == hidden_states.shape[-1]
+        and pw.shape[0] <= MAX_SINGLE_PASS_NORM
+    )
+
+
+def _resolve_synthesized_rotary(
+    model: nn.Module, inputs_embeds: torch.Tensor
+) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
+    """Return ``(position_ids, (cos, sin))`` for ``position_ids=None``, caching the last ``(seq_len, device, dtype)``
+    entry when ``rotary_emb`` is an unhooked ``MuseGlimmerTextRotaryEmbedding`` with immutable ``inv_freq``."""
+    seq_len = inputs_embeds.shape[1]
+    device = inputs_embeds.device
+    dtype = inputs_embeds.dtype
+    rotary_emb = model.rotary_emb
+    inv_freq = getattr(rotary_emb, "inv_freq", None)
+    can_cache = (
+        not torch.compiler.is_compiling()
+        and not torch.is_inference_mode_enabled()
+        and type(rotary_emb) is modeling_muse_glimmer.MuseGlimmerTextRotaryEmbedding
+        and getattr(rotary_emb, "rope_type", "default") != "dynamic"
+        and not _has_any_hooks(rotary_emb)
+        and isinstance(inv_freq, torch.Tensor)
+        and not inv_freq.requires_grad
+        and not inv_freq.is_inference()
+        and (device.type != "cuda" or not torch.cuda.is_current_stream_capturing())
+    )
+    key = None
+    if can_cache:
+        key = (
+            seq_len,
+            device,
+            dtype,
+            inv_freq.data_ptr(),
+            inv_freq._version,
+            getattr(rotary_emb, "attention_scaling", None),
+        )
+        cached = getattr(model, _ROTARY_CACHE_ATTR, None)
+        if cached is not None and cached[0] == key:
+            _, pos_ids, pos_ver, cos, cos_ver, sin, sin_ver = cached
+            if pos_ids._version == pos_ver and cos._version == cos_ver and sin._version == sin_ver:
+                return pos_ids, (cos, sin)
+
+    position_ids = torch.arange(seq_len, device=device).unsqueeze(0)
+    mark_unpacked_position_ids(position_ids)
+    position_embeddings = rotary_emb(inputs_embeds, position_ids)
+    if (
+        can_cache
+        and getattr(rotary_emb, "inv_freq", None) is inv_freq
+        and inv_freq.data_ptr() == key[3]
+        and inv_freq._version == key[4]
+        and isinstance(position_embeddings, tuple)
+        and len(position_embeddings) == 2
+        and isinstance(position_embeddings[0], torch.Tensor)
+        and isinstance(position_embeddings[1], torch.Tensor)
+        and not position_embeddings[0].requires_grad
+        and not position_embeddings[1].requires_grad
+        and not position_ids.is_inference()
+        and not position_embeddings[0].is_inference()
+        and not position_embeddings[1].is_inference()
+    ):
+        cos, sin = position_embeddings
+        setattr(
+            model,
+            _ROTARY_CACHE_ATTR,
+            (key, position_ids, position_ids._version, cos, cos._version, sin, sin._version),
+        )
+    return position_ids, position_embeddings
+
+
 @takes_legacy_cache_names
 def _decoder_layer_forward(
     self,
@@ -1050,11 +1305,29 @@ def _decoder_layer_forward(
     attention_mask: torch.Tensor | None = None,
     position_ids: torch.LongTensor | None = None,
     cache=None,
+    prev_mlp_out: torch.Tensor | None = None,
     **kwargs,
-) -> torch.Tensor:
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+    return_residual_pair = kwargs.pop("_return_residual_pair", False)
+    prev_post_ffn_norm = kwargs.pop("_prev_post_ffn_norm", None)
     if not uses_muse_glimmer_kernels() or not hidden_states.is_cuda or hidden_states.numel() == 0:
-        return UPSTREAM_DECODER_LAYER_FORWARD(
-            self,
+        if prev_mlp_out is not None:
+            hidden_states = hidden_states + (
+                prev_post_ffn_norm(prev_mlp_out) if prev_post_ffn_norm is not None else prev_mlp_out
+            )
+        if not return_residual_pair:
+            return UPSTREAM_DECODER_LAYER_FORWARD(
+                self,
+                hidden_states=hidden_states,
+                position_embeddings=position_embeddings,
+                attention_mask=attention_mask,
+                position_ids=position_ids,
+                cache=cache,
+                **kwargs,
+            )
+        residual = hidden_states
+        hidden_states = self.input_layernorm(hidden_states)
+        hidden_states, _ = self.self_attn(
             hidden_states=hidden_states,
             position_embeddings=position_embeddings,
             attention_mask=attention_mask,
@@ -1062,8 +1335,38 @@ def _decoder_layer_forward(
             cache=cache,
             **kwargs,
         )
-    residual = hidden_states
-    hidden_states = self.input_layernorm(hidden_states)
+        hidden_states = self.post_attention_layernorm(hidden_states)
+        residual = residual + hidden_states
+        hidden_states = self.pre_feedforward_layernorm(residual)
+        hidden_states = self.mlp(hidden_states)
+        return residual, hidden_states
+    if prev_mlp_out is not None and prev_post_ffn_norm is not None:
+        input_norm = self.input_layernorm
+        if (
+            isinstance(input_norm, modeling_muse_glimmer.MuseGlimmerTextCenteredRMSNorm)
+            and _is_centered_norm_fusable(prev_post_ffn_norm, prev_mlp_out)
+            and _is_centered_norm_fusable(input_norm, hidden_states)
+            and prev_post_ffn_norm.weight.dtype == input_norm.weight.dtype
+            and hidden_states.dtype == prev_mlp_out.dtype
+            and hidden_states.shape == prev_mlp_out.shape
+        ):
+            width = input_norm.weight.numel()
+            res_out, norm_out = centered_rms_norm_residual_add_centered_rms_norm(
+                hidden_states.reshape(-1, width),
+                prev_mlp_out.reshape(-1, width),
+                prev_post_ffn_norm.weight,
+                input_norm.weight,
+                float(prev_post_ffn_norm.eps),
+                float(input_norm.eps),
+            )
+            residual = res_out.view(hidden_states.shape)
+            hidden_states = norm_out.view(hidden_states.shape)
+        else:
+            residual = hidden_states + prev_post_ffn_norm(prev_mlp_out)
+            hidden_states = input_norm(residual)
+    else:
+        residual = hidden_states
+        hidden_states = self.input_layernorm(hidden_states)
     hidden_states, _ = self.self_attn(
         hidden_states=hidden_states,
         position_embeddings=position_embeddings,
@@ -1100,6 +1403,8 @@ def _decoder_layer_forward(
         hidden_states = pre_ffn(residual)
 
     hidden_states = self.mlp(hidden_states)
+    if return_residual_pair:
+        return residual, hidden_states
     post_ffn = self.post_feedforward_layernorm
     if (
         isinstance(post_ffn, modeling_muse_glimmer.MuseGlimmerTextCenteredRMSNorm)
@@ -1118,6 +1423,151 @@ def _decoder_layer_forward(
         hidden_states = post_ffn(hidden_states)
         hidden_states = residual + hidden_states
     return hidden_states
+
+
+def _build_model_forward(original):
+    @takes_legacy_cache_names
+    @functools.wraps(original)
+    def forward(
+        self,
+        input_ids: torch.LongTensor | None = None,
+        attention_mask: torch.Tensor | None = None,
+        position_ids: torch.LongTensor | None = None,
+        cache=None,
+        inputs_embeds: torch.Tensor | None = None,
+        use_cache: bool | None = None,
+        **kwargs,
+    ) -> BaseModelOutputWithPast:
+        use_cache_eff = bool(getattr(self.config, "use_cache", False)) if use_cache is None else bool(use_cache)
+        if (
+            not uses_muse_glimmer_kernels()
+            or cache is not None
+            or use_cache_eff
+            or kwargs.get("output_hidden_states")
+            or kwargs.get("output_attentions")
+            or kwargs.get("return_dict") is False
+            or not getattr(self.config, "use_return_dict", True)
+            or getattr(self.config, "output_hidden_states", False)
+            or getattr(self.config, "output_attentions", False)
+            or (input_ids is None) ^ (inputs_embeds is not None)
+        ):
+            return original(
+                self,
+                input_ids=input_ids,
+                attention_mask=attention_mask,
+                position_ids=position_ids,
+                cache=cache,
+                inputs_embeds=inputs_embeds,
+                use_cache=use_cache,
+                **kwargs,
+            )
+
+        for key in ("return_dict", "output_hidden_states", "output_attentions"):
+            kwargs.pop(key, None)
+
+        if inputs_embeds is None:
+            inputs_embeds = self.embed_tokens(input_ids)
+
+        if position_ids is None:
+            position_ids, position_embeddings = _resolve_synthesized_rotary(self, inputs_embeds)
+        else:
+            position_embeddings = None
+
+        if isinstance(attention_mask, dict):
+            causal_mask_mapping = attention_mask
+        elif self.config._attn_implementation in _DIRECT_FLASH_IMPLS and (
+            attention_mask is None
+            or (
+                torch.is_tensor(attention_mask)
+                and attention_mask.ndim == 2
+                and attention_mask.shape == inputs_embeds.shape[:2]
+                and is_memoized_all_ones_mask(attention_mask)
+            )
+        ):
+            causal_mask_mapping = {"full_attention": None, "sliding_attention": None}
+        else:
+            mask_kwargs = {
+                "config": self.config,
+                "inputs_embeds": inputs_embeds,
+                "attention_mask": attention_mask,
+                "cache": cache,
+                "position_ids": position_ids,
+            }
+            causal_mask_mapping = {
+                "full_attention": modeling_muse_glimmer.create_causal_mask(**mask_kwargs),
+                "sliding_attention": modeling_muse_glimmer.create_sliding_window_causal_mask(**mask_kwargs),
+            }
+
+        hidden_states = inputs_embeds
+        if position_embeddings is None:
+            position_embeddings = self.rotary_emb(hidden_states, position_ids)
+
+        layers = self.layers[: self.config.num_hidden_layers]
+        n_layers = len(layers)
+        grad_enabled = torch.is_grad_enabled()
+        can_chain_any = n_layers > 1 and hidden_states.is_cuda and hidden_states.numel() > 0
+        max_ckpt_chains = _resolve_inter_layer_chain_count(self, layers, hidden_states) if can_chain_any else 0
+
+        prev_mlp_out: torch.Tensor | None = None
+        prev_post_ffn_norm: nn.Module | None = None
+        ckpt_chained = 0
+        for i, decoder_layer in enumerate(layers):
+            if grad_enabled and getattr(decoder_layer, "gradient_checkpointing", False):
+                _install_rng_free_ckpt(decoder_layer)
+            layer_mask = causal_mask_mapping[self.config.layer_types[i]]
+            layer_pos_emb = position_embeddings if self.config.layer_rope_theta[i] else None
+            return_pair = False
+            if can_chain_any and i < n_layers - 1 and _can_chain_boundary(decoder_layer, layers[i + 1], hidden_states):
+                next_is_ckpt = grad_enabled and getattr(layers[i + 1], "gradient_checkpointing", False)
+                return_pair = (not next_is_ckpt) or (ckpt_chained < max_ckpt_chains)
+                if return_pair and next_is_ckpt:
+                    ckpt_chained += 1
+            if prev_mlp_out is not None:
+                # Pass prev_mlp_out as a top-level positional tensor so reentrant CheckpointFunction saves both
+                # residual inputs and propagates gradients through both branches.
+                out = decoder_layer(
+                    hidden_states,
+                    layer_pos_emb,
+                    layer_mask,
+                    position_ids,
+                    cache,
+                    prev_mlp_out,
+                    _return_residual_pair=return_pair,
+                    _prev_post_ffn_norm=prev_post_ffn_norm,
+                    **kwargs,
+                )
+            elif return_pair:
+                out = decoder_layer(
+                    hidden_states,
+                    attention_mask=layer_mask,
+                    position_embeddings=layer_pos_emb,
+                    position_ids=position_ids,
+                    cache=cache,
+                    _return_residual_pair=True,
+                    **kwargs,
+                )
+            else:
+                out = decoder_layer(
+                    hidden_states,
+                    attention_mask=layer_mask,
+                    position_embeddings=layer_pos_emb,
+                    position_ids=position_ids,
+                    cache=cache,
+                    **kwargs,
+                )
+            if return_pair:
+                hidden_states, prev_mlp_out = out
+                prev_post_ffn_norm = decoder_layer.post_feedforward_layernorm
+            else:
+                hidden_states = out
+                prev_mlp_out = None
+                prev_post_ffn_norm = None
+
+        hidden_states = self.norm(hidden_states)
+        return BaseModelOutputWithPast(last_hidden_state=hidden_states, cache=cache)
+
+    setattr(forward, _MODEL_FORWARD_ATTR, True)
+    return forward
 
 
 def warm_muse_glimmer(model: nn.Module) -> None:
@@ -1276,5 +1726,14 @@ def apply_muse_glimmer_patches() -> None:
         )
         setattr(_decoder_layer_forward, _PATCHED_ATTR, True)
         patch_layer_forward(layer, _decoder_layer_forward)
+
+    model_cls = modeling_muse_glimmer.MuseGlimmerTextModel
+    if not getattr(model_cls.forward, _MODEL_FORWARD_ATTR, False):
+        verify_upstream_parameters(
+            model_cls.forward,
+            ("self", "input_ids", "attention_mask", "position_ids", "cache", "inputs_embeds", "use_cache", "kwargs"),
+            "_model_forward",
+        )
+        patch_layer_forward(model_cls, _build_model_forward(model_cls.forward))
 
     register_kernel_warmup(warm_muse_glimmer)

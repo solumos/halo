@@ -20,6 +20,7 @@ from halo.kernels.muse_glimmer import (
 )
 from halo.kernels.muse_spark import centered_rms_norm, qk_rms_norm_rope_bthd
 from halo.model_loading.liger.cross_entropy import apply_muse_glimmer_cuda_head_patch
+from halo.models.families import muse_glimmer as glimmer_family
 from halo.models.families.muse_glimmer import (
     UPSTREAM_CENTERED_RMS_NORM_FORWARD,
     _FusedSingleProjLoRA,
@@ -234,7 +235,8 @@ def _check_qk_norm_rope_release_and_tp2():
 
 def _check_end_to_end_tiny_glimmer_full_and_lora():
     """End-to-end CUDA parity for tiny MuseGlimmerForConditionalGeneration (full FT + 7-proj LoRA with frozen
-    self_attn.gate_proj), verifying loss, gradients, and FLCE logits=None."""
+    self_attn.gate_proj), across no-GC, reentrant GC, and non-reentrant GC, verifying inter-layer chaining,
+    RNG-free GC installation, loss, gradients, and FLCE logits=None."""
     apply_muse_glimmer_patches()
     apply_muse_glimmer_cuda_head_patch()
     torch.manual_seed(37)
@@ -247,63 +249,108 @@ def _check_end_to_end_tiny_glimmer_full_and_lora():
     ids = torch.randint(0, vocab, (2, 32), device="cuda")
     labels = ids.clone()
     labels[:, :12] = -100
+    n_layers = len(base_model.model.language_model.layers)
 
-    for use_lora in (False, True):
-        m_ref = copy.deepcopy(base_model)
-        m_fus = copy.deepcopy(base_model)
-        if use_lora:
-            regex = (
-                r".*language_model\.layers\.\d+\."
-                r"(self_attn\.(q_proj|k_proj|v_proj|o_proj)|mlp\.(gate_proj|up_proj|down_proj))"
-            )
-            lcfg = LoraConfig(r=4, lora_alpha=8, lora_dropout=0.0, target_modules=regex)
-            m_ref = get_peft_model(m_ref, lcfg)
-            m_fus = copy.deepcopy(m_ref)
-            for m in (m_ref, m_fus):
-                for n, p in m.named_parameters():
-                    if ".lora_B." in n:
-                        with torch.no_grad():
-                            p.normal_(std=0.05)
+    prev_env = os.environ.get("HALO_MUSE_GLIMMER_KERNELS")
+    try:
+        for use_lora in (False, True):
+            for gc_reentrant in (None, True, False):
+                m_ref = copy.deepcopy(base_model)
+                m_fus = copy.deepcopy(base_model)
+                if use_lora:
+                    regex = (
+                        r".*language_model\.layers\.\d+\."
+                        r"(self_attn\.(q_proj|k_proj|v_proj|o_proj)|mlp\.(gate_proj|up_proj|down_proj))"
+                    )
+                    lcfg = LoraConfig(r=4, lora_alpha=8, lora_dropout=0.0, target_modules=regex)
+                    m_ref = get_peft_model(m_ref, lcfg)
+                    m_fus = copy.deepcopy(m_ref)
+                    for m in (m_ref, m_fus):
+                        for n, p in m.named_parameters():
+                            if ".lora_B." in n:
+                                with torch.no_grad():
+                                    p.normal_(std=0.05)
+                if gc_reentrant is not None:
+                    for m in (m_ref, m_fus):
+                        m.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": gc_reentrant})
+                        if use_lora and gc_reentrant:
+                            m.enable_input_require_grads()
 
-        os.environ["HALO_MUSE_GLIMMER_KERNELS"] = "0"
-        out_r = m_ref(input_ids=ids, labels=labels, use_cache=False)
-        out_r.loss.backward()
+                os.environ["HALO_MUSE_GLIMMER_KERNELS"] = "0"
+                out_r = m_ref(input_ids=ids, labels=labels, use_cache=False)
+                out_r.loss.backward()
 
-        os.environ["HALO_MUSE_GLIMMER_KERNELS"] = "1"
-        out_f = m_fus(input_ids=ids, labels=labels, use_cache=False)
-        out_f.loss.backward()
+                sandwich_calls = 0
+                orig_sandwich = glimmer_family.centered_rms_norm_residual_add_centered_rms_norm
 
-        assert out_r.logits is not None and out_f.logits is None, "CUDA head patch must run FLCE with logits=None"
-        loss_rel = abs(out_f.loss.item() - out_r.loss.item()) / max(abs(out_r.loss.item()), 1e-6)
-        log(
-            f"  tiny glimmer (lora={use_lora}): loss_ref={out_r.loss.item():.5f} "
-            f"loss_fus={out_f.loss.item():.5f} rel={loss_rel:.2e}"
-        )
-        assert loss_rel < 3e-3, f"loss mismatch: {loss_rel}"
+                def _counting_sandwich(*args, **kwargs):
+                    nonlocal sandwich_calls
+                    sandwich_calls += 1
+                    return orig_sandwich(*args, **kwargs)
 
-        ref_params = dict(m_ref.named_parameters())
-        checked = 0
-        for name, p_f in m_fus.named_parameters():
-            p_r = ref_params[name]
-            if p_r.grad is None:
-                assert p_f.grad is None, name
-                continue
-            assert p_f.grad is not None, name
-            if p_r.grad.float().norm() > 1e-4:
-                c = cos_sim(p_f.grad, p_r.grad, label=name)
-                assert c > 0.995, f"{name}: cos={c:.6f}"
-                checked += 1
-        assert checked > 0
+                glimmer_family.centered_rms_norm_residual_add_centered_rms_norm = _counting_sandwich
+                try:
+                    os.environ["HALO_MUSE_GLIMMER_KERNELS"] = "1"
+                    out_f = m_fus(input_ids=ids, labels=labels, use_cache=False)
+                    out_f.loss.backward()
+                finally:
+                    glimmer_family.centered_rms_norm_residual_add_centered_rms_norm = orig_sandwich
 
-        # Also verify the Offline GRPO labels=None path (logits_to_keep + fused_scale_softcap).
-        m_ref.zero_grad(set_to_none=True)
-        m_fus.zero_grad(set_to_none=True)
-        os.environ["HALO_MUSE_GLIMMER_KERNELS"] = "0"
-        lg_r = m_ref(input_ids=ids, logits_to_keep=16, use_cache=False).logits
-        os.environ["HALO_MUSE_GLIMMER_KERNELS"] = "1"
-        lg_f = m_fus(input_ids=ids, logits_to_keep=16, use_cache=False).logits
-        assert lg_f is not None and lg_f.shape == lg_r.shape
-        assert cos_sim(lg_f, lg_r, label=f"grpo_logits(lora={use_lora})") > 0.9999
+                passes = 2 if gc_reentrant is not None else 1
+                total_mem = torch.cuda.get_device_properties(0).total_memory
+                if not use_lora:
+                    assert sandwich_calls == passes * n_layers, (
+                        f"lora=False gc={gc_reentrant}: sandwich_calls={sandwich_calls}, expected={passes * n_layers}"
+                    )
+                elif total_mem > 20 * 1024**3 or gc_reentrant is None:
+                    expected_sandwich = passes * (2 * n_layers - 1)
+                    assert sandwich_calls == expected_sandwich, (
+                        f"lora=True gc={gc_reentrant}: sandwich_calls={sandwich_calls}, expected={expected_sandwich}"
+                    )
+                backbone_f = m_fus.base_model.model.model.language_model if use_lora else m_fus.model.language_model
+                if gc_reentrant is not None:
+                    for layer in backbone_f.layers:
+                        assert getattr(layer._gradient_checkpointing_func, glimmer_family._NO_RNG_CKPT_ATTR, False)
+
+                assert out_r.logits is not None and out_f.logits is None, (
+                    "CUDA head patch must run FLCE with logits=None"
+                )
+                loss_rel = abs(out_f.loss.item() - out_r.loss.item()) / max(abs(out_r.loss.item()), 1e-6)
+                log(
+                    f"  tiny glimmer (lora={use_lora}, gc={gc_reentrant}): loss_ref={out_r.loss.item():.5f} "
+                    f"loss_fus={out_f.loss.item():.5f} rel={loss_rel:.2e} sandwich={sandwich_calls}"
+                )
+                assert loss_rel < 3e-3, f"loss mismatch: {loss_rel}"
+
+                ref_params = dict(m_ref.named_parameters())
+                checked = 0
+                for name, p_f in m_fus.named_parameters():
+                    p_r = ref_params[name]
+                    if p_r.grad is None:
+                        assert p_f.grad is None, name
+                        continue
+                    assert p_f.grad is not None, name
+                    if p_r.grad.float().norm() > 1e-4:
+                        c = cos_sim(p_f.grad, p_r.grad, label=name)
+                        assert c > 0.995, f"{name}: cos={c:.6f}"
+                        checked += 1
+                assert checked > 0
+
+                if gc_reentrant is None:
+                    # Also verify the Offline GRPO labels=None path (logits_to_keep + fused_scale_softcap).
+                    m_ref.zero_grad(set_to_none=True)
+                    m_fus.zero_grad(set_to_none=True)
+                    os.environ["HALO_MUSE_GLIMMER_KERNELS"] = "0"
+                    lg_r = m_ref(input_ids=ids, logits_to_keep=16, use_cache=False).logits
+                    os.environ["HALO_MUSE_GLIMMER_KERNELS"] = "1"
+                    lg_f = m_fus(input_ids=ids, logits_to_keep=16, use_cache=False).logits
+                    assert lg_f is not None and lg_f.shape == lg_r.shape
+                    assert cos_sim(lg_f, lg_r, label=f"grpo_logits(lora={use_lora})") > 0.9999
+    finally:
+        if prev_env is None:
+            os.environ.pop("HALO_MUSE_GLIMMER_KERNELS", None)
+        else:
+            os.environ["HALO_MUSE_GLIMMER_KERNELS"] = prev_env
 
 
 def _check_fused_swiglu_down_lora_parity():
