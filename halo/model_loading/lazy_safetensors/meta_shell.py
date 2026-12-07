@@ -129,7 +129,7 @@ def config_only_parameter_bytes(
 
 def _try_graft_from_leaf_module(model: nn.Module, module_name: str, attrs: list[str]) -> list[str]:
     """Rebuild a parameterless config-backed leaf module (e.g. a rotary embedding) on CPU to materialize its
-    non-persistent buffers without constructing a second full model shell; returns any ``attrs`` still stranded."""
+    non-persistent buffers without constructing a second model shell; returns any ``attrs`` still stranded."""
     module = model.get_submodule(module_name)
     if (
         isinstance(module, PreTrainedModel)
@@ -138,6 +138,15 @@ def _try_graft_from_leaf_module(model: nn.Module, module_name: str, attrs: list[
     ):
         return attrs
     sub_config = getattr(module, "config", None)
+    if sub_config is None and module_name:
+        # Some leaf rotary modules (e.g. PixtralRotaryEmbedding) take the owning sub-model's config in __init__
+        # without storing self.config; walk up to the nearest ancestor PreTrainedModel config before building a twin.
+        parts = module_name.split(".")
+        for depth in range(len(parts) - 1, 0, -1):
+            anc = model.get_submodule(".".join(parts[:depth]))
+            if isinstance(anc, PreTrainedModel) and getattr(anc, "config", None) is not None:
+                sub_config = anc.config
+                break
     if sub_config is None:
         return attrs
     try:

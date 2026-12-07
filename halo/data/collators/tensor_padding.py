@@ -22,6 +22,9 @@ def is_plain_float_seq(value: Any) -> bool:
     return False
 
 
+_CPU_INT_DTYPES = (torch.int64, torch.int32, torch.int16, torch.int8, torch.uint8)
+
+
 def is_cpu_long_1d(value: Any) -> bool:
     """True for a 1D CPU ``torch.long`` tensor."""
     return (
@@ -32,12 +35,31 @@ def is_cpu_long_1d(value: Any) -> bool:
     )
 
 
+def is_cpu_int_1d(value: Any) -> bool:
+    """True for a 1D CPU non-bool integer tensor (e.g. Arrow ``int8``/``int32``/``int64`` columns)."""
+    return (
+        isinstance(value, torch.Tensor)
+        and value.ndim == 1
+        and value.device.type == "cpu"
+        and value.dtype in _CPU_INT_DTYPES
+    )
+
+
 def try_flatten_int_sequences(seqs: Sequence[Any]) -> torch.Tensor | None:
     """Concatenate plain Python integer sequences into one 1D ``torch.long`` tensor without forced truncation.
 
     Returns ``None`` if any row is not a plain integer sequence, total length is 0, or PyTorch does not infer
     a 1D ``torch.long`` tensor of exact concatenated length.
     """
+    if len(seqs) == 1:
+        seq0 = seqs[0]
+        if not is_plain_int_seq(seq0) or not seq0:
+            return None
+        try:
+            tensor = torch.tensor(seq0)
+        except (TypeError, ValueError, RuntimeError):
+            return None
+        return tensor if tensor.ndim == 1 and tensor.dtype == torch.long and tensor.shape[0] == len(seq0) else None
     flat: list[int] = []
     for seq in seqs:
         if not is_plain_int_seq(seq):

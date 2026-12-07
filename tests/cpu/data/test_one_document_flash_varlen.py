@@ -397,5 +397,34 @@ def test_the_suites_and_benchmarks_build_the_sft_scripts_collator(mode, expected
         assert collator.pad_to_multiple_of == (cp_size if cp_size > 1 else sft_config.pad_to_multiple_of)
 
 
+def test_direct_varlen_collator_handles_arrow_int_tensors_and_equal_width():
+    """Arrow ``with_format("torch")`` int8/int32/int64 1D tensors collate bit-identically to plain Python lists."""
+    collator = _collator(_config("flash_attention_4"), completion_only=False, packing=False)
+    list_rows = [
+        {"input_ids": [11, 12, 13, 14], "attention_mask": [1, 1, 1, 1], "labels": [-100, -100, 13, 14]},
+        {"input_ids": [21, 22, 23, 24], "attention_mask": [1, 1, 1, 1], "labels": [-100, 22, 23, 24]},
+    ]
+    tensor_rows = [
+        {
+            "input_ids": torch.tensor(r["input_ids"], dtype=torch.int32),
+            "attention_mask": torch.tensor(r["attention_mask"], dtype=torch.int8),
+            "labels": torch.tensor(r["labels"], dtype=torch.int64),
+        }
+        for r in list_rows
+    ]
+    for count in (1, 2):
+        b_list = collator(list_rows[:count])
+        b_tensor = collator(tensor_rows[:count])
+        assert set(b_list) == set(b_tensor)
+        for key in ("input_ids", "attention_mask", "labels"):
+            assert b_tensor[key].dtype == torch.long
+            assert torch.equal(b_tensor[key], b_list[key])
+        if count == 1:
+            assert torch.equal(b_tensor["cu_seq_lens_q"], torch.tensor([0, 4], dtype=torch.int32))
+            assert b_tensor["max_length_q"] == 4
+        else:
+            assert not any(key in b_tensor for key in VARLEN_KEYS)
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

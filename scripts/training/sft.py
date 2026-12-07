@@ -2,7 +2,12 @@
 """Distributed SFT (text or VLM): the model class follows the checkpoint, the data path the run."""
 
 import logging
+from collections.abc import Mapping
 
+import pyarrow as pa
+import pyarrow.compute as pc
+import torch
+import torch.distributed as dist
 from trl import SFTConfig
 
 from halo.callbacks.generate_examples import GenerateExamplesCallback
@@ -62,6 +67,7 @@ from halo.entrypoints.script import (
     run_trainer,
     with_distributed_teardown,
 )
+from halo.env import is_accelerate_launch
 from halo.model_loading.dtype import resolve_quantization_config, resolve_training_dtype
 from halo.model_loading.parallel.loader import resolve_policy_attn_implementation
 from halo.model_loading.parallel.model_source import probe_checkpoint
@@ -75,7 +81,8 @@ from halo.models.attention.tree import (
     resolve_tree_full_form,
     resolve_tree_plan_options,
 )
-from halo.runtime.collectives import barrier
+from halo.models.kernel_warmups import KernelWarmupScope, kernel_warmup_scope
+from halo.runtime.collectives import barrier, collective_device
 from halo.runtime.consensus import agree_probe_across_ranks
 from halo.runtime.ranks import is_global_main_process
 from halo.trainers.sft import DistributedSFTTrainer
@@ -291,6 +298,108 @@ def _prepare_vlm_data(
     return ds["train"], ds["test"], None, collator
 
 
+def _arrow_input_id_length_bounds(train_split) -> tuple[int, int] | None:
+    """Return ``(min_len, max_len)`` of ``input_ids`` from an Arrow-backed dataset split in C++, or ``None``."""
+    data = getattr(train_split, "data", None)
+    if data is None or not hasattr(data, "column"):
+        return None
+    try:
+        lengths = pc.list_value_length(data.column("input_ids"))
+        bounds = pc.min_max(lengths).as_py()
+    except Exception:
+        return None
+    if not isinstance(bounds, dict) or bounds.get("min") is None or bounds.get("max") is None:
+        return None
+    return int(bounds["min"]), int(bounds["max"])
+
+
+def _resolve_sft_warmup_scope(
+    ds,
+    metadata: PreprocessedDatasetMetadata | None,
+    args: SFTScriptArguments,
+    sft_config: SFTConfig,
+    model_config,
+    parallelism_config,
+    context,
+    *,
+    is_vlm: bool,
+    is_preprocessed: bool,
+) -> KernelWarmupScope:
+    """Build a rank-uniform warmup scope skipping FA4/Triton variants this SFT run cannot execute."""
+    warm_non_causal = is_vlm
+    fsdp_bf16_params = (
+        resolve_training_dtype(sft_config) == torch.bfloat16
+        and context.world_size > 1
+        and not parallelism_config.is_pp_mode
+        and not is_accelerate_launch()
+    )
+    warm_short_rows = True
+    warm_varlen = True
+    batch_size: int | None = None
+    min_tokens: int | None = None
+    max_tokens: int | None = None
+
+    can_scope_rows = (
+        is_preprocessed
+        and metadata is not None
+        and not is_vlm
+        and not args.tree_packing
+        and not _packs_rows(sft_config, metadata)
+        and not sft_config.padding_free
+        and str(sft_config.eval_strategy) in ("no", "IntervalStrategy.NO")
+    )
+    if can_scope_rows:
+        train_split = ds.get("train") if isinstance(ds, Mapping) else None
+        bounds = _arrow_input_id_length_bounds(train_split) if train_split is not None else None
+        local_min, local_max = bounds if bounds is not None else (0, 0)
+        if dist.is_initialized() and context.world_size > 1:
+            t = torch.tensor([-local_min, local_max], dtype=torch.int64, device=collective_device())
+            dist.all_reduce(t, op=dist.ReduceOp.MAX)
+            global_min, global_max = int(-t[0].item()), int(t[1].item())
+        else:
+            global_min, global_max = local_min, local_max
+        if global_min > 128:
+            warm_short_rows = False
+        pad_mult = getattr(sft_config, "pad_to_multiple_of", None)
+        if global_min > 0 and global_min == global_max and (pad_mult is None or global_min % pad_mult == 0):
+            batch_size = int(sft_config.per_device_train_batch_size)
+            min_tokens = batch_size * global_min
+            max_tokens = min_tokens
+            text_cfg = getattr(model_config, "text_config", model_config)
+            text_model_type = getattr(text_cfg, "model_type", None)
+            if batch_size > 1 or text_model_type == "mistral4":
+                warm_varlen = False
+
+    return KernelWarmupScope(
+        warm_non_causal=warm_non_causal,
+        warm_short_rows=warm_short_rows,
+        warm_varlen=warm_varlen,
+        fsdp_bf16_params=fsdp_bf16_params,
+        batch_size=batch_size,
+        min_tokens=min_tokens,
+        max_tokens=max_tokens,
+    )
+
+
+def _enable_arrow_torch_format_if_int_columns(dataset):
+    """Switch an Arrow-backed integer-only dataset to zero-boxing ``torch`` format to skip Python list boxing."""
+    data = getattr(dataset, "data", None)
+    cols = getattr(dataset, "column_names", None)
+    if data is None or not cols or not hasattr(dataset, "with_format"):
+        return dataset
+    if not (set(cols) <= {"input_ids", "attention_mask", "labels"}):
+        return dataset
+    schema = getattr(data, "schema", None)
+    if schema is None:
+        return dataset
+    for col in cols:
+        field = schema.field(col)
+        ftype = field.type
+        if not (pa.types.is_list(ftype) or pa.types.is_large_list(ftype)) or not pa.types.is_integer(ftype.value_type):
+            return dataset
+    return dataset.with_format("torch")
+
+
 def main():
     args, sft_config, model_config, dist_args = parse_script_args(
         SFTScriptArguments, SFTConfig, ModelArguments, ParallelismArguments
@@ -426,16 +535,28 @@ def main():
             model_config, sft_config, packing=_packs_rows(sft_config, metadata), **rows_plan
         ).attn_default
 
-    policy = load_policy_model(
-        context,
+    warmup_scope = _resolve_sft_warmup_scope(
+        ds,
+        metadata,
+        args,
         sft_config,
         model_config,
-        args,
-        vlm_run=is_vlm,
-        attn_default=attn_default,
-        init_from_scratch=dist_args.init_from_scratch,
-        mtp_head=args.mtp_head_request,
+        parallelism_config,
+        context,
+        is_vlm=is_vlm,
+        is_preprocessed=is_preprocessed,
     )
+    with kernel_warmup_scope(warmup_scope):
+        policy = load_policy_model(
+            context,
+            sft_config,
+            model_config,
+            args,
+            vlm_run=is_vlm,
+            attn_default=attn_default,
+            init_from_scratch=dist_args.init_from_scratch,
+            mtp_head=args.mtp_head_request,
+        )
     model = policy.model
     if is_vlm:
         mark_processor_rendered_rows(policy.tokenizer)
@@ -496,6 +617,14 @@ def main():
     log_script_dataset_examples(
         {"train": train_dataset, "test": eval_dataset, "generate": generate_dataset}, tokenizer, args, sft_config
     )
+    if (
+        is_preprocessed
+        and metadata is not None
+        and not is_vlm
+        and not args.tree_packing
+        and not _packs_rows(sft_config, metadata)
+    ):
+        train_dataset = _enable_arrow_torch_format_if_int_columns(train_dataset)
 
     generate_callback = GenerateExamplesCallback.from_config(args, sft_config, generate_dataset, tokenizer)
     if generate_callback is None and args.generate_eval_examples and is_global_main_process():

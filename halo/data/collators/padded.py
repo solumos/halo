@@ -10,6 +10,7 @@ from trl.trainer.sft_trainer import DataCollatorForLanguageModeling as TRLDataCo
 
 from halo.data.collators.tensor_padding import (
     copy_flat_into_2d,
+    is_cpu_int_1d,
     is_cpu_long_1d,
     is_plain_int_seq,
     try_flatten_int_sequences,
@@ -271,6 +272,53 @@ class DataCollatorForCompletionOnlyLM(DataCollatorForLanguageModeling):
         return batch
 
 
+def _coerce_fast_1d_int(value: Any) -> torch.Tensor | None:
+    """Convert a non-empty 1D CPU integer tensor or plain Python ``int`` sequence to a 1D CPU int tensor."""
+    if isinstance(value, torch.Tensor):
+        if is_cpu_int_1d(value) and value.shape[0] > 0:
+            return value
+        return None
+    if not is_plain_int_seq(value) or not value:
+        return None
+    try:
+        tensor = torch.as_tensor(value)
+    except (TypeError, ValueError, RuntimeError):
+        return None
+    if tensor.ndim != 1 or tensor.dtype != torch.long or tensor.shape[0] != len(value):
+        return None
+    return tensor
+
+
+def _resolve_column_1d_int(
+    raw_rows: list[Any], all_plain: bool
+) -> tuple[torch.Tensor | None, list[torch.Tensor] | None]:
+    """Convert a batch column once via flat buffer when all rows are plain lists, else per-row CPU int tensors."""
+    if all_plain:
+        flat = try_flatten_int_sequences(raw_rows)
+        return (flat, None) if flat is not None else (None, None)
+    tensors: list[torch.Tensor] = []
+    for raw in raw_rows:
+        t = _coerce_fast_1d_int(raw)
+        if t is None:
+            return None, None
+        tensors.append(t)
+    return None, tensors
+
+
+def _stack_equal_width_long(rows: list[torch.Tensor], width: int) -> torch.Tensor:
+    """Stack equal-width 1D CPU integer tensors into ``[B, width]`` ``torch.long`` without redundant Python loops."""
+    n_rows = len(rows)
+    if n_rows == 1:
+        row0 = rows[0]
+        return (row0 if row0.dtype == torch.long else row0.to(torch.long)).unsqueeze(0)
+    if all(t.dtype == torch.long for t in rows):
+        return torch.stack(rows)
+    out = torch.empty((n_rows, width), dtype=torch.long)
+    for i, row_t in enumerate(rows):
+        out[i] = row_t
+    return out
+
+
 def _try_collate_trl_lm_direct(
     examples: list[Any],
     *,
@@ -279,9 +327,9 @@ def _try_collate_trl_lm_direct(
     padding_free: bool,
     return_tensors: str,
     return_position_ids: bool,
-) -> dict[str, Any] | None:
+) -> tuple[dict[str, Any], bool] | None:
     """Direct preallocated right-padding matching TRL's ``DataCollatorForLanguageModeling`` when no special masks
-    or padding-free flattening apply."""
+    or padding-free flattening apply. Returns ``(batch, all_ones_full_width)``."""
     if padding_free or return_position_ids or return_tensors != "pt" or not examples:
         return None
     if not isinstance(pad_token_id, int) or isinstance(pad_token_id, bool):
@@ -304,6 +352,8 @@ def _try_collate_trl_lm_direct(
     attn_plain = True
     labels_plain = True
     width = 0
+    first_len = -1
+    all_equal = True
     for ex in examples:
         if (
             not isinstance(ex, Mapping)
@@ -315,32 +365,37 @@ def _try_collate_trl_lm_direct(
             return None
         ids_v = ex["input_ids"]
         p_ids = is_plain_int_seq(ids_v)
-        if not (p_ids or is_cpu_long_1d(ids_v)):
+        if not (p_ids or is_cpu_int_1d(ids_v)):
             return None
         row_len = len(ids_v)
         if row_len <= 0:
             return None
+        if first_len < 0:
+            first_len = row_len
+        elif row_len != first_len:
+            all_equal = False
         ids_plain = ids_plain and p_ids
         if row_len > width:
             width = row_len
         if has_attn:
             attn_v = ex["attention_mask"]
             p_attn = is_plain_int_seq(attn_v)
-            if not (p_attn or is_cpu_long_1d(attn_v)) or len(attn_v) != row_len:
+            if not (p_attn or is_cpu_int_1d(attn_v)) or len(attn_v) != row_len:
                 return None
             attn_plain = attn_plain and p_attn
             raw_attn.append(attn_v)
         if has_precomputed:
             lbl_v = ex["labels"]
             p_lbl = is_plain_int_seq(lbl_v)
-            if not (p_lbl or is_cpu_long_1d(lbl_v)) or len(lbl_v) != row_len:
+            if not (p_lbl or is_cpu_int_1d(lbl_v)) or len(lbl_v) != row_len:
                 return None
             labels_plain = labels_plain and p_lbl
             raw_labels.append(lbl_v)
         raw_ids.append(ids_v)
 
+    flat_attn: torch.Tensor | None = None
     if has_attn:
-        flat_attn, attn_rows = _resolve_column_1d(raw_attn, attn_plain)
+        flat_attn, attn_rows = _resolve_column_1d_int(raw_attn, attn_plain)
         if flat_attn is not None:
             if not bool((flat_attn == 1).all()):
                 return None
@@ -350,13 +405,13 @@ def _try_collate_trl_lm_direct(
         else:
             return None
 
-    flat_ids, id_rows = _resolve_column_1d(raw_ids, ids_plain)
+    flat_ids, id_rows = _resolve_column_1d_int(raw_ids, ids_plain)
     if flat_ids is None and id_rows is None:
         return None
     flat_labels: torch.Tensor | None = None
     label_rows: list[torch.Tensor] | None = None
     if has_precomputed:
-        flat_labels, label_rows = _resolve_column_1d(raw_labels, labels_plain)
+        flat_labels, label_rows = _resolve_column_1d_int(raw_labels, labels_plain)
         if flat_labels is None and label_rows is None:
             return None
 
@@ -364,8 +419,24 @@ def _try_collate_trl_lm_direct(
         rem = width % pad_to_multiple_of
         if rem:
             width += pad_to_multiple_of - rem
+            all_equal = False
 
     n_rows = len(examples)
+    if all_equal:
+        input_ids = flat_ids.view(n_rows, width) if flat_ids is not None else _stack_equal_width_long(id_rows, width)
+        attention_mask = (
+            flat_attn.view(n_rows, width) if flat_attn is not None else torch.ones((n_rows, width), dtype=torch.long)
+        )
+        if has_precomputed:
+            labels = (
+                flat_labels.view(n_rows, width)
+                if flat_labels is not None
+                else _stack_equal_width_long(label_rows, width)
+            )
+        else:
+            labels = input_ids.clone()
+        return {"input_ids": input_ids, "attention_mask": attention_mask, "labels": labels}, True
+
     input_ids = torch.full((n_rows, width), pad_token_id, dtype=torch.long)
     attention_mask = torch.zeros((n_rows, width), dtype=torch.long)
     labels = torch.full((n_rows, width), LABEL_IGNORE_INDEX, dtype=torch.long)
@@ -389,14 +460,14 @@ def _try_collate_trl_lm_direct(
             for i, row_lbl_t in enumerate(label_rows):
                 labels[i, : int(row_lbl_t.shape[0])] = row_lbl_t
 
-    return {"input_ids": input_ids, "attention_mask": attention_mask, "labels": labels}
+    return {"input_ids": input_ids, "attention_mask": attention_mask, "labels": labels}, False
 
 
 class DataCollatorForLanguageModelingWithVarlen(TRLDataCollatorForLanguageModeling):
     """TRL's SFT collator, handing a one-document batch its varlen set."""
 
     def torch_call(self, examples: list[dict[str, Any]]) -> dict[str, Any]:
-        batch = (
+        direct = (
             _try_collate_trl_lm_direct(
                 examples,
                 pad_token_id=self.pad_token_id,
@@ -408,9 +479,20 @@ class DataCollatorForLanguageModelingWithVarlen(TRLDataCollatorForLanguageModeli
             if type(self) is DataCollatorForLanguageModelingWithVarlen
             else None
         )
-        if batch is None:
+        if direct is None:
             batch = super().torch_call(examples)
-        batch.update(single_row_varlen_kwargs(batch))
+            batch.update(single_row_varlen_kwargs(batch))
+            return batch
+        batch, all_ones_full = direct
+        if all_ones_full and batch["input_ids"].shape[0] == 1:
+            seq_len = int(batch["input_ids"].shape[1])
+            cu = torch.tensor([0, seq_len], dtype=torch.int32)
+            batch["cu_seq_lens_q"] = cu
+            batch["cu_seq_lens_k"] = cu.clone()
+            batch["max_length_q"] = seq_len
+            batch["max_length_k"] = seq_len
+        elif not all_ones_full:
+            batch.update(single_row_varlen_kwargs(batch))
         return batch
 
 

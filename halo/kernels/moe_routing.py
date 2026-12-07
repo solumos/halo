@@ -183,9 +183,9 @@ def _moe_routing_bwd_kernel(
                     d_logits = tl.where(cols == idx_k, r_k * dr_k, d_logits)
             else:
                 if EVEN_E:
-                    logits = tl.load(
-                        logits_ptr + row * row_stride + cols, eviction_policy="evict_first"
-                    ).to(tl.float32)
+                    logits = tl.load(logits_ptr + row * row_stride + cols, eviction_policy="evict_first").to(
+                        tl.float32
+                    )
                     max_l = tl.max(logits, axis=0)
                     exp_l = tl.exp(logits - max_l)
                 else:

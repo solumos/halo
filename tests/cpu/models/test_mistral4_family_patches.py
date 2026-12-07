@@ -324,6 +324,14 @@ def test_warmup_layouts_skip_pure_fp32_and_dual_norms_on_bf16_config(monkeypatch
         (layout[1], layout[2]) for layout in mistral4_family._rms_norm_layouts(model_fp32)
     }
 
+    # Scoped FSDP2 bf16 runs skip unused (bf16, fp32) mixed-dtype norm warmups.
+    rms_fsdp = mistral4_family._rms_norm_layouts(model_bf16, fsdp_bf16_params=True)
+    assert {(layout[1], layout[2]) for layout in rms_fsdp} == {(torch.bfloat16, torch.bfloat16)}
+    dual_fsdp = mistral4_family._dual_qkv_a_norm_layouts(model_bf16, fsdp_bf16_params=True)
+    assert {(layout[1], layout[2], layout[3]) for layout in dual_fsdp} == {
+        (torch.bfloat16, torch.bfloat16, torch.bfloat16)
+    }
+
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
