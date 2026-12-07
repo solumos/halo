@@ -264,16 +264,23 @@ def find_checkpoint_config(path: str) -> dict | None:
     return read_checkpoint_config(os.path.dirname(cached)) if isinstance(cached, str) else None
 
 
-def advise_willneed(path: str) -> None:
-    """Best-effort Linux page-cache readahead hint for a safetensors shard."""
+def advise_willneed(path: str, ranges: Iterable[tuple[int, int]] | None = None, *, fd: int | None = None) -> None:
+    """Best-effort Linux page-cache readahead hint for a shard (whole file or ``(offset, length)`` slices)."""
     if not hasattr(os, "posix_fadvise"):
         return
     with suppress(OSError):
-        fd = os.open(path, os.O_RDONLY)
+        owned_fd = fd is None
+        raw_fd = os.open(path, os.O_RDONLY) if owned_fd else fd
         try:
-            os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_WILLNEED)
+            if ranges is None:
+                os.posix_fadvise(raw_fd, 0, 0, os.POSIX_FADV_WILLNEED)
+            else:
+                for offset, length in ranges:
+                    if length > 0:
+                        os.posix_fadvise(raw_fd, offset, length, os.POSIX_FADV_WILLNEED)
         finally:
-            os.close(fd)
+            if owned_fd:
+                os.close(raw_fd)
 
 
 def load_full_state_dict(checkpoint_dir: str, device: str = "cpu") -> dict[str, torch.Tensor] | None:
