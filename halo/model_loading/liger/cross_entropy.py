@@ -81,10 +81,13 @@ _FLCE_FROZEN_HEAD_XXL_MIN_FREE_BYTES = 24 * 1024 * 1024 * 1024
 _FLCE_LARGE_VRAM_LOGITS_BUDGET_BYTES = 1024 * 1024 * 1024
 _FLCE_XL_VRAM_LOGITS_BUDGET_BYTES = 2048 * 1024 * 1024
 _FLCE_XXL_VRAM_LOGITS_BUDGET_BYTES = 5 * 1024 * 1024 * 1024
+_FLCE_MAX_VRAM_LOGITS_BUDGET_BYTES = 7 * 1024 * 1024 * 1024
 _FLCE_TRAINED_LARGE_VRAM_THRESHOLD_BYTES = 120 * 1024**3
+_FLCE_TRAINED_MAX_VRAM_THRESHOLD_BYTES = 220 * 1024**3
 _FLCE_TRAINED_LARGE_MIN_FREE_BYTES = 3 * 1024 * 1024 * 1024
 _FLCE_TRAINED_XL_MIN_FREE_BYTES = 8 * 1024 * 1024 * 1024
 _FLCE_TRAINED_XXL_MIN_FREE_BYTES = 20 * 1024 * 1024 * 1024
+_FLCE_TRAINED_MAX_MIN_FREE_BYTES = 24 * 1024 * 1024 * 1024
 _FLCE_APPLICABLE_PARAMS = frozenset(inspect.signature(_UPSTREAM_FLCE).parameters)
 _SCALE_BLOCK_SIZE = 4096
 _SCALE_COLS_PER_CTA = 16384
@@ -1646,14 +1649,18 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
                 up_xxl_budget, up_xxl_min = _FLCE_FROZEN_HEAD_XXL_BUDGET_BYTES, _FLCE_FROZEN_HEAD_XXL_MIN_FREE_BYTES
             else:
                 device_idx = device.index if device.index is not None else torch.cuda.current_device()
+                total_mem = _device_total_memory(device_idx)
                 can_upgrade = (
                     full_logits_bytes > _FLCE_LOGITS_BUDGET_BYTES
-                    and _device_total_memory(device_idx) >= _FLCE_TRAINED_LARGE_VRAM_THRESHOLD_BYTES
+                    and total_mem >= _FLCE_TRAINED_LARGE_VRAM_THRESHOLD_BYTES
                 )
                 up_med_budget, up_med_min = _FLCE_LARGE_VRAM_LOGITS_BUDGET_BYTES, _FLCE_TRAINED_LARGE_MIN_FREE_BYTES
                 up_large_budget, up_large_min = _FLCE_XL_VRAM_LOGITS_BUDGET_BYTES, _FLCE_TRAINED_XL_MIN_FREE_BYTES
                 up_xl_budget, up_xl_min = _FLCE_XXL_VRAM_LOGITS_BUDGET_BYTES, _FLCE_TRAINED_XXL_MIN_FREE_BYTES
-                up_xxl_budget, up_xxl_min = 0, 0
+                if total_mem >= _FLCE_TRAINED_MAX_VRAM_THRESHOLD_BYTES:
+                    up_xxl_budget, up_xxl_min = _FLCE_MAX_VRAM_LOGITS_BUDGET_BYTES, _FLCE_TRAINED_MAX_MIN_FREE_BYTES
+                else:
+                    up_xxl_budget, up_xxl_min = 0, 0
             want_large = can_upgrade and full_logits_bytes > up_med_budget
             # Restrict >=4 GiB XL/XXL tiers to custom int64-indexed CE so upstream Liger CE never hits >= 2^31 elems.
             want_xl = use_custom_ce and want_large and full_logits_bytes > up_large_budget

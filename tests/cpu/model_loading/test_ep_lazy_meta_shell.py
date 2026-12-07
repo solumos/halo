@@ -1,8 +1,11 @@
 """How the EP/PP lazy loaders build their meta-device shell. It carries the run's dtype, and the fallback builds from
 config alone: ``from_pretrained`` under a meta context still streams the checkpoint into host RAM."""
 
+from types import SimpleNamespace
+
 import pytest
 import torch
+import torch.nn as nn
 from transformers import AutoModelForCausalLM, GptOssConfig, GptOssForCausalLM, LlamaConfig, LlamaForCausalLM
 
 from halo.model_loading.lazy_safetensors import meta_shell
@@ -273,6 +276,91 @@ def test_the_remote_modeling_class_comes_from_the_runs_revision(monkeypatch, con
     assert resolved is GptOssForCausalLM
     assert fetched["repo"] == "org/remote-moe"
     assert fetched.get("revision") == PINNED_COMMIT, f"modeling file fetched off the run's revision: {fetched}"
+
+
+def test_config_backed_rotary_materializes_without_full_twin_build(monkeypatch, checkpoint, config):
+    """A standard model whose stranded non-persistent buffers belong to config-backed leaf modules (like rotary
+    embeddings) materializes them directly without constructing a second full config-only twin."""
+
+    def forbid_twin(*args, **kwargs):
+        raise AssertionError("_instantiate_from_config_on_meta should not run when leaf rebuild suffices")
+
+    monkeypatch.setattr(meta_shell, "_instantiate_from_config_on_meta", forbid_twin)
+    model = instantiate_on_meta(checkpoint, GptOssForCausalLM, config, dtype=torch.bfloat16, trust_remote_code=False)
+    assert all(p.is_meta for p in model.parameters())
+    assert all(not b.is_meta for b in model.buffers())
+
+
+def test_meta_shell_tier2_leaf_and_tier3_subtower_graft_without_root_twin(monkeypatch):
+    """Tier 2 rebuilds a non-rotary config-backed leaf on CPU without calling ``_instantiate_from_config_on_meta``;
+    Tier 3 rebuilds only a sub-``PreTrainedModel`` tower (not the root model) for ctor-arg non-persistent buffers."""
+
+    class _LeafWithBuf(nn.Module):
+        def __init__(self, cfg):
+            super().__init__()
+            self.config = cfg
+            self.register_buffer("table", torch.arange(4, dtype=torch.float32), persistent=False)
+
+    class _RootLeaf(nn.Module):
+        def __init__(self, cfg):
+            super().__init__()
+            self.leaf = _LeafWithBuf(cfg)
+
+    orig_inst = meta_shell._instantiate_from_config_on_meta
+    leaf_cfg = SimpleNamespace(tag="leaf")
+    root_leaf = _RootLeaf(leaf_cfg)
+    root_leaf.leaf._buffers["table"] = torch.empty(4, dtype=torch.float32, device="meta")
+    monkeypatch.setattr(
+        meta_shell,
+        "_instantiate_from_config_on_meta",
+        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("Tier 2 should not build any config twin")),
+    )
+    meta_shell._materialize_nonpersistent_buffers_from_config_twin(
+        root_leaf, _RootLeaf, leaf_cfg, torch.bfloat16, False
+    )
+    assert not root_leaf.leaf.table.is_meta
+    assert torch.equal(root_leaf.leaf.table, torch.arange(4, dtype=torch.float32))
+
+    # Tier 3: ctor-arg buffer inside a sub-PreTrainedModel tower -> rebuilds ONLY the tower, never the root class.
+    class _CtorArgBuf(nn.Module):
+        def __init__(self, width: int):
+            super().__init__()
+            self.register_buffer("grid", torch.ones(width, dtype=torch.float32) * 3.0, persistent=False)
+
+    class _SubTower(LlamaForCausalLM):
+        def __init__(self, cfg):
+            super().__init__(cfg)
+            self.pos = _CtorArgBuf(4)
+
+    class _CompositeRoot(nn.Module):
+        def __init__(self, tower_cfg):
+            super().__init__()
+            self.vision_tower = _SubTower(tower_cfg)
+
+    tower_cfg = LlamaConfig(
+        hidden_size=16,
+        intermediate_size=32,
+        num_hidden_layers=1,
+        num_attention_heads=2,
+        num_key_value_heads=2,
+        vocab_size=32,
+    )
+    composite = _CompositeRoot(tower_cfg)
+    composite.vision_tower.pos._buffers["grid"] = torch.empty(4, dtype=torch.float32, device="meta")
+    built_classes: list[type] = []
+
+    def _recording_inst(cls, cfg, dt, trc, **kw):
+        built_classes.append(cls)
+        assert cls is _SubTower, f"Expected sub-tower twin, got {cls}"
+        return orig_inst(cls, cfg, dt, trc, **kw)
+
+    monkeypatch.setattr(meta_shell, "_instantiate_from_config_on_meta", _recording_inst)
+    meta_shell._materialize_nonpersistent_buffers_from_config_twin(
+        composite, _CompositeRoot, tower_cfg, torch.bfloat16, False
+    )
+    assert built_classes == [_SubTower]
+    assert not composite.vision_tower.pos.grid.is_meta
+    assert torch.equal(composite.vision_tower.pos.grid, torch.ones(4, dtype=torch.float32) * 3.0)
 
 
 if __name__ == "__main__":
