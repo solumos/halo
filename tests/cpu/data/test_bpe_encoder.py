@@ -28,7 +28,11 @@ from halo.data.preprocessed.bpe_encoder import (
     pack_bfd_list_array,
 )
 from halo.data.preprocessed.metadata import PreprocessingConfig
-from halo.data.preprocessed.text_tokenization import tokenize_and_pack_text_dataset, tokenize_text_dataset
+from halo.data.preprocessed.text_tokenization import (
+    is_fork_worker_safe,
+    tokenize_and_pack_text_dataset,
+    tokenize_text_dataset,
+)
 
 _REGEX_BY_NAME = dict(zip(("qwen3", "llama3", "o200k", "tekken"), _SUPPORTED_REGEX_MODES.keys(), strict=True))
 
@@ -2311,6 +2315,146 @@ def test_added_1b_2b_3b_buckets_preserve_leftmost_longest_parity(monkeypatch: py
         assert got == [tok.encode(d, add_special_tokens=False).ids for d in docs]
     finally:
         enc.close()
+
+
+def test_split_builder_runtime_so_cold_warm_and_partial_cache(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Two-stage builder/runtime .so split must handle cold, warm, and partial-cache states without leaking temp files."""
+    tok = _build_real_bpe_backend(_REGEX_BY_NAME["qwen3"], nfc=True)
+    raw_json = tok.to_str().encode("utf-8")
+    docs = ["hello world 123", "caf\u0065\u0301 test", "split builder runtime parity"]
+    expected = [tok.encode(d, add_special_tokens=False).ids for d in docs]
+
+    def _run_case(case_dir, *, pre_delete: str | None = None) -> None:
+        case_dir.mkdir(exist_ok=True)
+        with monkeypatch.context() as mp:
+            mp.setattr(bpe_encoder_mod.tempfile, "gettempdir", lambda: str(case_dir))
+            mp.setattr(bpe_encoder_mod, "_native_lib", None)
+            mp.setattr(bpe_encoder_mod, "_native_libs", {})
+            if pre_delete is not None:
+                for p in list(case_dir.glob(f"*-{pre_delete}-*.so")):
+                    p.unlink()
+            built = build_native_bpe_encoder_from_json(raw_json, num_threads=2)
+            assert built is not None
+            enc, _meta = built
+            try:
+                table, kept = enc.encode_column_batches_mt(
+                    pa.array(docs, type=pa.string()),
+                    tok,
+                    batch_size=2,
+                    eos_id=None,
+                    append_eos=False,
+                    truncate=False,
+                    max_length=128,
+                    packing_strategy=None,
+                    include_attention_mask=False,
+                    num_threads=2,
+                )
+                assert kept == len(docs)
+                assert table["input_ids"].to_pylist() == expected
+            finally:
+                enc.close()
+        leftovers = [p.name for p in case_dir.iterdir() if p.name.endswith((".o", ".tmp.so"))]
+        assert leftovers == [], f"Leaked temporary build files: {leftovers}"
+        builder_sos = list(case_dir.glob("*-b-*.so"))
+        runtime_sos = list(case_dir.glob("*-r-*.so"))
+        assert len(builder_sos) == 1 and len(runtime_sos) == 1
+
+    shared_dir = tmp_path / "split_cache"
+    _run_case(shared_dir)  # Cold: both missing
+    _run_case(shared_dir)  # Warm: both present
+    _run_case(shared_dir, pre_delete="r")  # Partial: builder present, runtime missing
+    _run_case(shared_dir, pre_delete="b")  # Partial: runtime present, builder missing
+
+
+def test_split_builder_runtime_so_specialized_families_and_failure_eviction(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Specialized family splits (0, qwen3 no-NFC, o200k, tekken, sp) must match Rust; runtime failure must not poison cache."""
+    cases = [
+        ("family0", _build_real_bpe_backend(_REGEX_BY_NAME["qwen3"], nfc=True), True),
+        ("qwen3_no_nfc", _build_real_bpe_backend(_REGEX_BY_NAME["qwen3"], nfc=False), False),
+        ("o200k", _build_real_bpe_backend(_REGEX_BY_NAME["o200k"], nfc=False), False),
+        ("tekken", _build_real_bpe_backend(_REGEX_BY_NAME["tekken"], nfc=False), False),
+        ("sp", _build_sentencepiece_bpe_backend(), False),
+    ]
+    docs = ["hello world 123", "Test, punctuation! 42", "split family check"]
+
+    for name, tok, use_full_family0 in cases:
+        case_dir = tmp_path / name
+        case_dir.mkdir()
+        raw_json = tok.to_str().encode("utf-8")
+        expected = [tok.encode(d, add_special_tokens=False).ids for d in docs]
+        with monkeypatch.context() as mp:
+            mp.setattr(bpe_encoder_mod.tempfile, "gettempdir", lambda d=case_dir: str(d))
+            mp.setattr(bpe_encoder_mod, "_native_lib", None)
+            mp.setattr(bpe_encoder_mod, "_native_libs", {})
+            if use_full_family0:
+                enc = build_native_bpe_encoder(tok, num_threads=2)
+                assert enc is not None, f"Failed split build for {name}"
+            else:
+                built = build_native_bpe_encoder_from_json(raw_json, num_threads=2)
+                assert built is not None, f"Failed split build for {name}"
+                enc, _meta = built
+            try:
+                table, kept = enc.encode_column_batches_mt(
+                    pa.array(docs, type=pa.string()),
+                    tok,
+                    batch_size=2,
+                    eos_id=None,
+                    append_eos=False,
+                    truncate=False,
+                    max_length=128,
+                    packing_strategy=None,
+                    include_attention_mask=False,
+                    num_threads=2,
+                )
+                assert kept == len(docs)
+                assert table["input_ids"].to_pylist() == expected
+            finally:
+                enc.close()
+        assert [p.name for p in case_dir.iterdir() if p.name.endswith((".o", ".tmp.so"))] == []
+
+    # Runtime link failure must evict the failed handle so subsequent builds cleanly return None instead of poisoning.
+    fail_dir = tmp_path / "runtime_fail"
+    fail_dir.mkdir()
+    tok = _build_real_bpe_backend(_REGEX_BY_NAME["qwen3"], nfc=False)
+    raw_json = tok.to_str().encode("utf-8")
+    real_link = bpe_encoder_mod._link_and_load_so
+
+    def _fail_runtime_link(compiler, obj_paths, so_path, tmp_so, configure_fn, label):
+        if "runtime" in label:
+            return None, False, "simulated runtime link failure"
+        return real_link(compiler, obj_paths, so_path, tmp_so, configure_fn, label)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(bpe_encoder_mod.tempfile, "gettempdir", lambda: str(fail_dir))
+        mp.setattr(bpe_encoder_mod, "_native_lib", None)
+        mp.setattr(bpe_encoder_mod, "_native_libs", {})
+        mp.setattr(bpe_encoder_mod, "_link_and_load_so", _fail_runtime_link)
+        built = build_native_bpe_encoder_from_json(raw_json, num_threads=2)
+        assert built is not None
+        enc, _meta = built
+        try:
+            with pytest.raises(RuntimeError, match="simulated runtime link failure"):
+                with enc.worker_cache():
+                    pass
+        finally:
+            enc.close()
+        # Failed handle was evicted to False -> subsequent call cleanly falls back (returns None) without raising.
+        assert build_native_bpe_encoder_from_json(raw_json, num_threads=2) is None
+        assert bpe_encoder_mod._active_split_handles == set()
+
+    # is_fork_worker_safe() must drain a live background runtime build started by warm_native_bpe_encoder().
+    fork_dir = tmp_path / "fork_drain"
+    fork_dir.mkdir()
+    with monkeypatch.context() as mp:
+        mp.setattr(bpe_encoder_mod.tempfile, "gettempdir", lambda: str(fork_dir))
+        mp.setattr(bpe_encoder_mod, "_native_lib", None)
+        mp.setattr(bpe_encoder_mod, "_native_libs", {})
+        mp.setenv("TOKENIZERS_PARALLELISM", "false")
+        bpe_encoder_mod.warm_native_bpe_encoder(family_key=1, has_nfc=False, wait_runtime=False)
+        is_fork_worker_safe(2, 4096, 2048, tok)
+        assert bpe_encoder_mod._active_split_handles == set()
 
 
 if __name__ == "__main__":

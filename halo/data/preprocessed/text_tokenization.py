@@ -36,6 +36,7 @@ from halo.data.preprocessed.bpe_encoder import (
     build_native_bpe_encoder,
     pack_bfd_list_array,
     pause_cyclic_gc,
+    wait_pending_native_bpe_runtime,
 )
 from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.model_loading.tokenizer_backend import GigatokenTokenizerProxy, resolve_tokenizer_backend
@@ -344,6 +345,8 @@ def is_fork_worker_safe(num_proc: int, num_rows: int, min_rows: int, tokenizer: 
         dist_mod = getattr(torch_mod, "distributed", None)
         if dist_mod is not None and dist_mod.is_available() and dist_mod.is_initialized():
             return False
+    # Drain any background BPE runtime compile/link thread before checking Threads == 1 for POSIX fork safety.
+    wait_pending_native_bpe_runtime()
     return _os_thread_count() == 1
 
 

@@ -3,6 +3,16 @@
  */
 #include "bpe_tables.h"
 
+#ifdef __GNUC__
+__attribute__((noinline))
+#endif
+static int merges_vocab_lookup(
+    const MergeSliceTask *t, const uint8_t *p, size_t len, uint64_t h, int32_t *out_id
+) {
+    return vocab_seg_lookup_h(t->v_map, t->v_seg_mask, t->v_seg_shift, t->v_seg_and, t->v_arena, p, len, h, out_id);
+}
+
+#if !defined(BPE_ACTIVE_FAMILY) || BPE_ACTIVE_FAMILY == 5
 static inline int is_sp_byte_token(const uint8_t *p, size_t len) {
     if (len != 6u || p[0] != '<' || p[1] != '0' || p[2] != 'x' || p[5] != '>') return 0;
     uint8_t h0 = p[3], h1 = p[4];
@@ -10,6 +20,7 @@ static inline int is_sp_byte_token(const uint8_t *p, size_t len) {
     int ok1 = (h1 >= '0' && h1 <= '9') || (h1 >= 'A' && h1 <= 'F');
     return ok0 && ok1;
 }
+#endif
 
 void *bpe_merge_parse_worker(void *arg) {
     MergeSliceTask *t = (MergeSliceTask *)arg;
@@ -74,11 +85,10 @@ void *bpe_merge_parse_worker(void *arg) {
         __builtin_prefetch(&t->v_map[(((uint32_t)(h12 >> 60) & t->v_seg_and) << t->v_seg_shift) + ((uint32_t)h12 & t->v_seg_mask)], 0, 0);
 #endif
         int32_t id1 = -1, id2 = -1, id12 = -1;
-        if (vocab_seg_lookup_h(t->v_map, t->v_seg_mask, t->v_seg_shift, t->v_seg_and, t->v_arena, p1, l1, h1, &id1) &&
-            vocab_seg_lookup_h(t->v_map, t->v_seg_mask, t->v_seg_shift, t->v_seg_and, t->v_arena, p2, l2, h2, &id2) &&
-            vocab_seg_lookup_h(
-                t->v_map, t->v_seg_mask, t->v_seg_shift, t->v_seg_and, t->v_arena, cbuf, l1 + l2, h12, &id12
-            )) {
+        if (merges_vocab_lookup(t, p1, l1, h1, &id1) &&
+            merges_vocab_lookup(t, p2, l2, h2, &id2) &&
+            merges_vocab_lookup(t, cbuf, l1 + l2, h12, &id12)) {
+#if !defined(BPE_ACTIVE_FAMILY) || BPE_ACTIVE_FAMILY == 5
             if (t->is_sp_mode) {
                 if (is_sp_byte_token(p1, l1) || is_sp_byte_token(p2, l2)) {
                     t->err = -2;
@@ -103,6 +113,7 @@ void *bpe_merge_parse_worker(void *arg) {
                     t->sp_cross[a_idx][b_idx >> 6] |= (1ULL << (b_idx & 63));
                 }
             }
+#endif
             if (t->count == t->cap) {
                 size_t ncap = t->cap * 2;
                 MergeRec *nm = (MergeRec *)realloc(t->recs, ncap * sizeof(MergeRec));

@@ -458,6 +458,29 @@ static inline size_t decode_utf8_cp(const uint8_t *s, size_t p, size_t end, uint
     return 0;
 }
 
+static inline size_t bpe_encode_utf8(uint32_t cp, uint8_t *dst) {
+    if (cp <= 0x7Fu) {
+        dst[0] = (uint8_t)cp;
+        return 1;
+    }
+    if (cp <= 0x7FFu) {
+        dst[0] = (uint8_t)(0xC0u | (cp >> 6));
+        dst[1] = (uint8_t)(0x80u | (cp & 0x3Fu));
+        return 2;
+    }
+    if (cp <= 0xFFFFu) {
+        dst[0] = (uint8_t)(0xE0u | (cp >> 12));
+        dst[1] = (uint8_t)(0x80u | ((cp >> 6) & 0x3Fu));
+        dst[2] = (uint8_t)(0x80u | (cp & 0x3Fu));
+        return 3;
+    }
+    dst[0] = (uint8_t)(0xF0u | (cp >> 18));
+    dst[1] = (uint8_t)(0x80u | ((cp >> 12) & 0x3Fu));
+    dst[2] = (uint8_t)(0x80u | ((cp >> 6) & 0x3Fu));
+    dst[3] = (uint8_t)(0x80u | (cp & 0x3Fu));
+    return 4;
+}
+
 /* Cross-unit prototypes. */
 int idvec_grow(IdVec *v, int64_t extra);
 
@@ -507,7 +530,6 @@ void bpe_cache_reset(BpeWorkerCache *c);
 
 /* bpe_json.c */
 int bpe_bytebuf_reserve(ByteBuf *b, size_t extra);
-size_t bpe_encode_utf8(uint32_t cp, uint8_t *dst);
 int bpe_parse_json_string(const uint8_t *s, size_t len, size_t *pos, ByteBuf *out);
 int bpe_parse_json_string_view(
     const uint8_t *s, size_t len, size_t *pos, const uint8_t **out_ptr, size_t *out_len, ByteBuf *scratch
@@ -519,9 +541,9 @@ size_t bpe_find_entry_sync(const uint8_t *s, size_t start, size_t end, uint8_t e
 /* bpe_stack_merge.c */
 int bpe_merge_stack_ids(const BpeModel *m, int32_t *syms, int n);
 int bpe_merge_stack_ascii(const BpeModel *m, const uint8_t *word, int n, int32_t *syms);
+size_t bpe_sp_map_initial_symbols(const BpeModel *m, const uint8_t *word, size_t wlen, int32_t *syms);
 
 /* bpe_word.c */
-size_t bpe_sp_map_initial_symbols(const BpeModel *m, const uint8_t *word, size_t wlen, int32_t *syms);
 int bpe_direct_vocab_lookup(
     const DirectVocabSlot *slots, uint32_t seg_mask, uint32_t seg_shift, uint32_t seg_and,
     const uint8_t *arena, const uint8_t *key, size_t len, int32_t *out_id
@@ -538,16 +560,23 @@ size_t bpe_next_pretoken_o200k_tekken_slow(
     const uint8_t *s, size_t p, size_t end, int allow_contraction, int max_digits, int has_nfc
 );
 
-/* bpe_batches.c */
+/* bpe_chunk.c */
 BpeWorkerCache *bpe_cache_create(void);
 void bpe_cache_free(BpeWorkerCache *c);
-int32_t *bpe_slab_alloc_ids(BpeWorkerSlab *slab, int64_t count, int *out_from_slab);
 void fbvec_free(FbVec *f);
 int fbvec_push(FbVec *f, int32_t doc, int32_t ins, int64_t b0, int64_t b1, int32_t chunk_id);
 int bpe_merge_long_ids(const BpeModel *m, const int32_t *init_ids, size_t n, IdVec *out);
 int bpe_encode_word_long(
     const BpeModel *m, BpeWorkerCache *cache, const uint8_t *word, size_t wlen, IdVec *out
 );
+void bpe_chunk_result_free(BpeChunkResult *res);
+int32_t bpe_splice_fallbacks(
+    const BpeChunkResult *res, const int32_t *fb_ids, const int32_t *fb_id_offsets,
+    int32_t eos_id, int32_t cap, int32_t *out_ids, int32_t *out_offsets, int64_t *out_num_ids
+);
+
+/* bpe_batches.c */
+int32_t *bpe_slab_alloc_ids(BpeWorkerSlab *slab, int64_t count, int *out_from_slab);
 
 /* bpe_encode_sp.c */
 int bpe_encode_segment_sp(

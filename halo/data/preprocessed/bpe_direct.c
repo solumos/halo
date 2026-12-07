@@ -1,8 +1,7 @@
 /*
- * Parallel pthread workers for direct-vocab hash tables plus Unicode 15.0.0 General Category tables.
+ * Parallel pthread workers for direct-vocab hash tables.
  */
 #include "bpe_tables.h"
-#include "bpe_unicode_table.h"
 
 #if !defined(BPE_ACTIVE_FAMILY) || BPE_ACTIVE_FAMILY != 5
 static int decode_bytelevel_bytes(
