@@ -125,7 +125,7 @@ def _rms_norm_fwd_2d_kernel(
     tl.store(y_ptr + rows[:, None] * hidden + cols[None, :], y, mask=mask)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["n_rows", "rows_per_cta"])
 def _residual_add_llama_rms_norm_fwd_kernel(
     res_ptr,
     delta_ptr,
@@ -133,44 +133,51 @@ def _residual_add_llama_rms_norm_fwd_kernel(
     res_out_ptr,
     norm_out_ptr,
     rstd_ptr,
+    n_rows,
     hidden,
+    rows_per_cta,
     eps,
     BLOCK_H: tl.constexpr,
     EVEN_H: tl.constexpr,
     SAVE_RSTD: tl.constexpr,
 ):
-    """Single-row fused ``res_out = res + delta`` and Llama-mode RMSNorm of ``res_out``."""
-    row = tl.program_id(0).to(tl.int64)
+    """Multi-row fused ``res_out = res + delta`` and Llama-mode RMSNorm of ``res_out`` with hoisted ``w``."""
+    pid = tl.program_id(0).to(tl.int64)
     cols = tl.arange(0, BLOCK_H)
-    off = row * hidden + cols
     x_dtype = res_out_ptr.dtype.element_ty
     y_dtype = norm_out_ptr.dtype.element_ty
+    inv_hidden = 1.0 / BLOCK_H if EVEN_H else (1.0 / hidden)
     if EVEN_H:
-        r = tl.load(res_ptr + off, eviction_policy="evict_first").to(tl.float32)
-        d = tl.load(delta_ptr + off, eviction_policy="evict_first").to(tl.float32)
-    else:
-        mask = cols < hidden
-        r = tl.load(res_ptr + off, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
-        d = tl.load(delta_ptr + off, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
-    res_val = (r + d).to(x_dtype)
-    # Store cold res_out with evict_first so hot norm_out stays L2-resident for the immediate downstream GEMM,
-    # and issue both before tl.sum so the write and weight fetch overlap with the reduction barrier.
-    if EVEN_H:
-        tl.store(res_out_ptr + off, res_val, eviction_policy="evict_first")
         w = tl.load(w_ptr + cols).to(tl.float32)
     else:
-        tl.store(res_out_ptr + off, res_val, mask=mask, eviction_policy="evict_first")
+        mask = cols < hidden
         w = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
-    x = res_val.to(tl.float32)
-    inv_hidden = 1.0 / BLOCK_H if EVEN_H else (1.0 / hidden)
-    rstd = tl.math.rsqrt(tl.sum(x * x, axis=0) * inv_hidden + eps)
-    if SAVE_RSTD:
-        tl.store(rstd_ptr + row, rstd)
-    normed = (x * rstd).to(x_dtype).to(tl.float32)
-    if EVEN_H:
-        tl.store(norm_out_ptr + off, (normed * w).to(y_dtype))
-    else:
-        tl.store(norm_out_ptr + off, (normed * w).to(y_dtype), mask=mask)
+    start_row = pid * rows_per_cta
+    end_row = tl.minimum(start_row + rows_per_cta, n_rows)
+    for row in range(start_row, end_row):
+        off = row * hidden + cols
+        if EVEN_H:
+            r = tl.load(res_ptr + off, eviction_policy="evict_first").to(tl.float32)
+            d = tl.load(delta_ptr + off, eviction_policy="evict_first").to(tl.float32)
+        else:
+            r = tl.load(res_ptr + off, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+            d = tl.load(delta_ptr + off, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+        res_val = (r + d).to(x_dtype)
+        # Store cold res_out with evict_first so hot norm_out stays L2-resident for the immediate downstream GEMM,
+        # and issue before tl.sum so the write overlaps with the reduction barrier.
+        if EVEN_H:
+            tl.store(res_out_ptr + off, res_val, eviction_policy="evict_first")
+        else:
+            tl.store(res_out_ptr + off, res_val, mask=mask, eviction_policy="evict_first")
+        x = res_val.to(tl.float32)
+        rstd = tl.math.rsqrt(tl.sum(x * x, axis=0) * inv_hidden + eps)
+        if SAVE_RSTD:
+            tl.store(rstd_ptr + row, rstd)
+        normed = (x * rstd).to(x_dtype).to(tl.float32)
+        if EVEN_H:
+            tl.store(norm_out_ptr + off, (normed * w).to(y_dtype))
+        else:
+            tl.store(norm_out_ptr + off, (normed * w).to(y_dtype), mask=mask)
 
 
 @triton.jit(do_not_specialize=["n_rows", "rows_per_cta"])
@@ -976,13 +983,15 @@ def _residual_add_llama_rms_norm_fwd(
         hidden,
         save_rstd,
     )
-    runtime_args = (res_c, delta_c, w, res_out, norm_out, rstd, hidden, float(eps))
+    rows_per_cta = 4 if n_rows >= 4096 else 1
+    n_ctas = triton.cdiv(n_rows, rows_per_cta)
+    runtime_args = (res_c, delta_c, w, res_out, norm_out, rstd, n_rows, hidden, rows_per_cta, float(eps))
     if not try_direct_launch(
-        _residual_add_llama_rms_norm_fwd_kernel, n_rows, 1, 1, cache_key, dev_idx, align_or, runtime_args
+        _residual_add_llama_rms_norm_fwd_kernel, n_ctas, 1, 1, cache_key, dev_idx, align_or, runtime_args
     ):
         launch_triton_kernel(
             _residual_add_llama_rms_norm_fwd_kernel,
-            (n_rows,),
+            (n_ctas,),
             cache_key,
             dev_idx,
             align_or,

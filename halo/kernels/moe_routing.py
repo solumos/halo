@@ -12,6 +12,11 @@ from halo.kernels.triton_launch import launch_triton_kernel, try_direct_launch
 
 MAX_FUSED_ROUTING_EXPERTS = 512
 MAX_FUSED_ROUTING_TOP_K = 16
+# 4 rows/CTA at 4 warps/CTA (1 warp/row for E<=128) lifts B300 occupancy from 32 to 64 warps/SM, cuts CTA count and
+# bias reloads 4x, and coalesces topk_idx/raw_scores/topk_weights into full cache-line transfers.
+_ROUTING_2D_BLOCK_M = 4
+_ROUTING_2D_MAX_E_PAD = 128
+_ROUTING_2D_MIN_TOKENS = 256
 
 
 def _routing_num_warps(e_pad: int) -> int:
@@ -191,6 +196,185 @@ def _moe_routing_bwd_kernel(
         tl.store(grad_logits_ptr + row * row_stride + cols, d_logits, mask=col_mask)
 
 
+@triton.jit(do_not_specialize=["n_tokens"])
+def _moe_routing_fwd_2d_kernel(
+    logits_ptr,
+    bias_ptr,
+    topk_idx_ptr,
+    raw_scores_ptr,
+    topk_weights_ptr,
+    n_tokens,
+    norm_eps,
+    routed_scaling_factor,
+    BLOCK_M: tl.constexpr,
+    NUM_EXPERTS: tl.constexpr,
+    TOP_K: tl.constexpr,
+    K_PAD: tl.constexpr,
+    E_PAD: tl.constexpr,
+    EVEN_E: tl.constexpr,
+    USE_SOFTMAX: tl.constexpr,
+    HAS_BIAS: tl.constexpr,
+    NORM_TOPK_PROB: tl.constexpr,
+    SAVE_FOR_BWD: tl.constexpr,
+):
+    rows = tl.program_id(0).to(tl.int64) * BLOCK_M + tl.arange(0, BLOCK_M)
+    row_mask = rows < n_tokens
+    row_stride: tl.constexpr = E_PAD if EVEN_E else NUM_EXPERTS
+    cols = tl.arange(0, E_PAD)
+    if EVEN_E:
+        load_mask = row_mask[:, None]
+    else:
+        col_mask = cols < NUM_EXPERTS
+        load_mask = row_mask[:, None] & col_mask[None, :]
+    logits = tl.load(
+        logits_ptr + rows[:, None] * row_stride + cols[None, :],
+        mask=load_mask,
+        other=float("-inf"),
+        eviction_policy="evict_first",
+    ).to(tl.float32)
+
+    if USE_SOFTMAX:
+        max_l = tl.max(logits, axis=1)[:, None]
+        exp_l = tl.exp(logits - max_l)
+        if not EVEN_E:
+            exp_l = tl.where(col_mask[None, :], exp_l, 0.0)
+        scores = exp_l / tl.sum(exp_l, axis=1)[:, None]
+    else:
+        scores = tl.sigmoid(logits)
+        if not EVEN_E:
+            scores = tl.where(col_mask[None, :], scores, 0.0)
+
+    if HAS_BIAS:
+        if EVEN_E:
+            bias = tl.load(bias_ptr + cols).to(tl.float32)
+            sel = scores + bias[None, :]
+        else:
+            bias = tl.load(bias_ptr + cols, mask=col_mask, other=0.0).to(tl.float32)
+            sel = tl.where(col_mask[None, :], scores + bias[None, :], float("-inf"))
+    else:
+        sel = scores if EVEN_E else tl.where(col_mask[None, :], scores, float("-inf"))
+
+    k_offs = tl.arange(0, K_PAD)
+    k_mask = k_offs < TOP_K
+    idx_vec = tl.zeros([BLOCK_M, K_PAD], dtype=tl.int64)
+    raw_vec = tl.zeros([BLOCK_M, K_PAD], dtype=tl.float32)
+
+    for k in tl.static_range(TOP_K):
+        best_idx = tl.argmax(sel, axis=1, tie_break_left=True).to(tl.int64)
+        is_best = cols[None, :] == best_idx[:, None]
+        w_k = tl.sum(tl.where(is_best, scores, 0.0), axis=1)
+        idx_vec = tl.where(k_offs[None, :] == k, best_idx[:, None], idx_vec)
+        raw_vec = tl.where(k_offs[None, :] == k, w_k[:, None], raw_vec)
+        sel = tl.where(is_best, float("-inf"), sel)
+
+    if NORM_TOPK_PROB:
+        denom = tl.sum(tl.where(k_mask[None, :], raw_vec, 0.0), axis=1)[:, None] + norm_eps
+        out_w = (raw_vec / denom) * routed_scaling_factor
+    else:
+        out_w = raw_vec * routed_scaling_factor
+
+    base_k = rows[:, None] * TOP_K + k_offs[None, :]
+    store_k_mask = row_mask[:, None] & k_mask[None, :]
+    tl.store(topk_idx_ptr + base_k, idx_vec, mask=store_k_mask)
+    if SAVE_FOR_BWD:
+        tl.store(raw_scores_ptr + base_k, raw_vec, mask=store_k_mask)
+    tl.store(topk_weights_ptr + base_k, out_w, mask=store_k_mask)
+
+
+@triton.jit(do_not_specialize=["n_tokens"])
+def _moe_routing_bwd_2d_kernel(
+    grad_weights_ptr,
+    topk_idx_ptr,
+    raw_scores_ptr,
+    logits_ptr,
+    grad_logits_ptr,
+    n_tokens,
+    norm_eps,
+    routed_scaling_factor,
+    BLOCK_M: tl.constexpr,
+    NUM_EXPERTS: tl.constexpr,
+    TOP_K: tl.constexpr,
+    K_PAD: tl.constexpr,
+    E_PAD: tl.constexpr,
+    EVEN_E: tl.constexpr,
+    USE_SOFTMAX: tl.constexpr,
+    NORM_TOPK_PROB: tl.constexpr,
+    HAS_LOGITS: tl.constexpr,
+):
+    rows = tl.program_id(0).to(tl.int64) * BLOCK_M + tl.arange(0, BLOCK_M)
+    row_mask = rows < n_tokens
+    row_stride: tl.constexpr = E_PAD if EVEN_E else NUM_EXPERTS
+    cols = tl.arange(0, E_PAD)
+    if EVEN_E:
+        store_mask = row_mask[:, None]
+    else:
+        col_mask = cols < NUM_EXPERTS
+        store_mask = row_mask[:, None] & col_mask[None, :]
+
+    k_offs = tl.arange(0, K_PAD)
+    k_mask = k_offs < TOP_K
+    rk_mask = row_mask[:, None] & k_mask[None, :]
+    base_k = rows[:, None] * TOP_K + k_offs[None, :]
+    gw = tl.load(grad_weights_ptr + base_k, mask=rk_mask, other=0.0).to(tl.float32) * routed_scaling_factor
+    r = tl.load(raw_scores_ptr + base_k, mask=rk_mask, other=0.0).to(tl.float32)
+    idx = tl.load(topk_idx_ptr + base_k, mask=rk_mask, other=-1).to(tl.int32)
+
+    if NORM_TOPK_PROB:
+        sum_r = tl.sum(r, axis=1)
+        weighted_dot = tl.sum(gw * r, axis=1)
+        denom = sum_r + norm_eps
+        inv_denom = 1.0 / denom
+        dot_term = weighted_dot * inv_denom
+        dr = (gw - dot_term[:, None]) * inv_denom[:, None]
+    else:
+        sum_r = tl.zeros([BLOCK_M], dtype=tl.float32)
+        denom = sum_r + norm_eps
+        dr = gw
+
+    if USE_SOFTMAX:
+        fast_softmax = NORM_TOPK_PROB and (
+            (not HAS_LOGITS) or (tl.min(tl.where(row_mask, (denom == sum_r).to(tl.int32), 1), axis=0) != 0)
+        )
+        if fast_softmax:
+            scatter_vals = r * dr
+            d_logits = tl.zeros([BLOCK_M, E_PAD], dtype=tl.float32)
+            for k in tl.static_range(TOP_K):
+                k_sel = k_offs[None, :] == k
+                idx_k = tl.sum(tl.where(k_sel, idx, 0), axis=1)
+                val_k = tl.sum(tl.where(k_sel, scatter_vals, 0.0), axis=1)
+                d_logits = tl.where(cols[None, :] == idx_k[:, None], val_k[:, None], d_logits)
+        else:
+            logits = tl.load(
+                logits_ptr + rows[:, None] * row_stride + cols[None, :],
+                mask=store_mask,
+                other=float("-inf"),
+                eviction_policy="evict_first",
+            ).to(tl.float32)
+            max_l = tl.max(logits, axis=1)[:, None]
+            exp_l = tl.exp(logits - max_l)
+            if not EVEN_E:
+                exp_l = tl.where(col_mask[None, :], exp_l, 0.0)
+            scores = exp_l / tl.sum(exp_l, axis=1)[:, None]
+            dot = tl.sum(tl.where(k_mask[None, :], r * dr, 0.0), axis=1)[:, None]
+            d_scores = tl.zeros([BLOCK_M, E_PAD], dtype=tl.float32)
+            for k in tl.static_range(TOP_K):
+                k_sel = k_offs[None, :] == k
+                idx_k = tl.sum(tl.where(k_sel, idx, 0), axis=1)
+                val_k = tl.sum(tl.where(k_sel, dr, 0.0), axis=1)
+                d_scores = tl.where(cols[None, :] == idx_k[:, None], val_k[:, None], d_scores)
+            d_logits = scores * (d_scores - dot)
+    else:
+        scatter_vals = dr * r * (1.0 - r)
+        d_logits = tl.zeros([BLOCK_M, E_PAD], dtype=tl.float32)
+        for k in tl.static_range(TOP_K):
+            k_sel = k_offs[None, :] == k
+            idx_k = tl.sum(tl.where(k_sel, idx, 0), axis=1)
+            val_k = tl.sum(tl.where(k_sel, scatter_vals, 0.0), axis=1)
+            d_logits = tl.where(cols[None, :] == idx_k[:, None], val_k[:, None], d_logits)
+
+    tl.store(grad_logits_ptr + rows[:, None] * row_stride + cols[None, :], d_logits, mask=store_mask)
+
+
 def _launch_moe_routing_fwd(
     router_logits: torch.Tensor,
     bias: torch.Tensor | None,
@@ -222,50 +406,103 @@ def _launch_moe_routing_fwd(
             | raw_buf.data_ptr()
             | topk_weights.data_ptr()
         ) & 15
-        cache_key = (
-            _moe_routing_fwd_kernel,
-            dev_idx,
-            logits_c.dtype,
-            bias_c.dtype,
-            num_experts,
-            top_k,
-            use_softmax,
-            has_bias,
-            norm_topk_prob,
-            save_for_bwd,
-        )
-        runtime_args = (
-            logits_c,
-            bias_c,
-            topk_idx,
-            raw_buf,
-            topk_weights,
-            float(norm_eps),
-            float(routed_scaling_factor),
-        )
-        if not try_direct_launch(_moe_routing_fwd_kernel, n_tokens, 1, 1, cache_key, dev_idx, align_or, runtime_args):
-            e_pad = max(16, triton.next_power_of_2(num_experts))
-            k_pad = max(4, triton.next_power_of_2(top_k))
-            launch_triton_kernel(
-                _moe_routing_fwd_kernel,
-                (n_tokens,),
-                cache_key,
+        e_pad = max(16, triton.next_power_of_2(num_experts))
+        use_2d = e_pad <= _ROUTING_2D_MAX_E_PAD and n_tokens >= _ROUTING_2D_MIN_TOKENS
+        if use_2d:
+            n_ctas = triton.cdiv(n_tokens, _ROUTING_2D_BLOCK_M)
+            cache_key = (
+                _moe_routing_fwd_2d_kernel,
                 dev_idx,
-                align_or,
-                runtime_args,
-                {
-                    "NUM_EXPERTS": num_experts,
-                    "TOP_K": top_k,
-                    "K_PAD": k_pad,
-                    "E_PAD": e_pad,
-                    "EVEN_E": num_experts == e_pad,
-                    "USE_SOFTMAX": use_softmax,
-                    "HAS_BIAS": has_bias,
-                    "NORM_TOPK_PROB": norm_topk_prob,
-                    "SAVE_FOR_BWD": save_for_bwd,
-                    "num_warps": _routing_num_warps(e_pad),
-                },
+                logits_c.dtype,
+                bias_c.dtype,
+                num_experts,
+                top_k,
+                use_softmax,
+                has_bias,
+                norm_topk_prob,
+                save_for_bwd,
             )
+            runtime_args = (
+                logits_c,
+                bias_c,
+                topk_idx,
+                raw_buf,
+                topk_weights,
+                n_tokens,
+                float(norm_eps),
+                float(routed_scaling_factor),
+            )
+            if not try_direct_launch(
+                _moe_routing_fwd_2d_kernel, n_ctas, 1, 1, cache_key, dev_idx, align_or, runtime_args
+            ):
+                k_pad = max(4, triton.next_power_of_2(top_k))
+                launch_triton_kernel(
+                    _moe_routing_fwd_2d_kernel,
+                    (n_ctas,),
+                    cache_key,
+                    dev_idx,
+                    align_or,
+                    runtime_args,
+                    {
+                        "BLOCK_M": _ROUTING_2D_BLOCK_M,
+                        "NUM_EXPERTS": num_experts,
+                        "TOP_K": top_k,
+                        "K_PAD": k_pad,
+                        "E_PAD": e_pad,
+                        "EVEN_E": num_experts == e_pad,
+                        "USE_SOFTMAX": use_softmax,
+                        "HAS_BIAS": has_bias,
+                        "NORM_TOPK_PROB": norm_topk_prob,
+                        "SAVE_FOR_BWD": save_for_bwd,
+                        "num_warps": _ROUTING_2D_BLOCK_M,
+                    },
+                )
+        else:
+            cache_key = (
+                _moe_routing_fwd_kernel,
+                dev_idx,
+                logits_c.dtype,
+                bias_c.dtype,
+                num_experts,
+                top_k,
+                use_softmax,
+                has_bias,
+                norm_topk_prob,
+                save_for_bwd,
+            )
+            runtime_args = (
+                logits_c,
+                bias_c,
+                topk_idx,
+                raw_buf,
+                topk_weights,
+                float(norm_eps),
+                float(routed_scaling_factor),
+            )
+            if not try_direct_launch(
+                _moe_routing_fwd_kernel, n_tokens, 1, 1, cache_key, dev_idx, align_or, runtime_args
+            ):
+                k_pad = max(4, triton.next_power_of_2(top_k))
+                launch_triton_kernel(
+                    _moe_routing_fwd_kernel,
+                    (n_tokens,),
+                    cache_key,
+                    dev_idx,
+                    align_or,
+                    runtime_args,
+                    {
+                        "NUM_EXPERTS": num_experts,
+                        "TOP_K": top_k,
+                        "K_PAD": k_pad,
+                        "E_PAD": e_pad,
+                        "EVEN_E": num_experts == e_pad,
+                        "USE_SOFTMAX": use_softmax,
+                        "HAS_BIAS": has_bias,
+                        "NORM_TOPK_PROB": norm_topk_prob,
+                        "SAVE_FOR_BWD": save_for_bwd,
+                        "num_warps": _routing_num_warps(e_pad),
+                    },
+                )
     return topk_idx, topk_weights, raw_scores, logits_c
 
 
@@ -329,49 +566,99 @@ class _FusedMoERouting(torch.autograd.Function):
                 | logits_buf.data_ptr()
                 | grad_logits.data_ptr()
             ) & 15
-            cache_key = (
-                _moe_routing_bwd_kernel,
-                dev_idx,
-                grad_w_c.dtype,
-                logits_buf.dtype,
-                grad_logits.dtype,
-                num_experts,
-                ctx.top_k,
-                ctx.use_softmax,
-                ctx.norm_topk_prob,
-                has_logits,
-            )
-            runtime_args = (
-                grad_w_c,
-                topk_idx,
-                raw_scores,
-                logits_buf,
-                grad_logits,
-                ctx.norm_eps,
-                ctx.routed_scaling_factor,
-            )
-            if not try_direct_launch(
-                _moe_routing_bwd_kernel, n_tokens, 1, 1, cache_key, dev_idx, align_or, runtime_args
-            ):
-                e_pad = max(16, triton.next_power_of_2(num_experts))
-                launch_triton_kernel(
-                    _moe_routing_bwd_kernel,
-                    (n_tokens,),
-                    cache_key,
+            e_pad = max(16, triton.next_power_of_2(num_experts))
+            use_2d = e_pad <= _ROUTING_2D_MAX_E_PAD and n_tokens >= _ROUTING_2D_MIN_TOKENS
+            if use_2d:
+                n_ctas = triton.cdiv(n_tokens, _ROUTING_2D_BLOCK_M)
+                cache_key = (
+                    _moe_routing_bwd_2d_kernel,
                     dev_idx,
-                    align_or,
-                    runtime_args,
-                    {
-                        "NUM_EXPERTS": num_experts,
-                        "TOP_K": ctx.top_k,
-                        "E_PAD": e_pad,
-                        "EVEN_E": num_experts == e_pad,
-                        "USE_SOFTMAX": ctx.use_softmax,
-                        "NORM_TOPK_PROB": ctx.norm_topk_prob,
-                        "HAS_LOGITS": has_logits,
-                        "num_warps": _routing_num_warps(e_pad),
-                    },
+                    grad_w_c.dtype,
+                    logits_buf.dtype,
+                    grad_logits.dtype,
+                    num_experts,
+                    ctx.top_k,
+                    ctx.use_softmax,
+                    ctx.norm_topk_prob,
+                    has_logits,
                 )
+                runtime_args = (
+                    grad_w_c,
+                    topk_idx,
+                    raw_scores,
+                    logits_buf,
+                    grad_logits,
+                    n_tokens,
+                    ctx.norm_eps,
+                    ctx.routed_scaling_factor,
+                )
+                if not try_direct_launch(
+                    _moe_routing_bwd_2d_kernel, n_ctas, 1, 1, cache_key, dev_idx, align_or, runtime_args
+                ):
+                    k_pad = max(4, triton.next_power_of_2(ctx.top_k))
+                    launch_triton_kernel(
+                        _moe_routing_bwd_2d_kernel,
+                        (n_ctas,),
+                        cache_key,
+                        dev_idx,
+                        align_or,
+                        runtime_args,
+                        {
+                            "BLOCK_M": _ROUTING_2D_BLOCK_M,
+                            "NUM_EXPERTS": num_experts,
+                            "TOP_K": ctx.top_k,
+                            "K_PAD": k_pad,
+                            "E_PAD": e_pad,
+                            "EVEN_E": num_experts == e_pad,
+                            "USE_SOFTMAX": ctx.use_softmax,
+                            "NORM_TOPK_PROB": ctx.norm_topk_prob,
+                            "HAS_LOGITS": has_logits,
+                            "num_warps": _ROUTING_2D_BLOCK_M,
+                        },
+                    )
+            else:
+                cache_key = (
+                    _moe_routing_bwd_kernel,
+                    dev_idx,
+                    grad_w_c.dtype,
+                    logits_buf.dtype,
+                    grad_logits.dtype,
+                    num_experts,
+                    ctx.top_k,
+                    ctx.use_softmax,
+                    ctx.norm_topk_prob,
+                    has_logits,
+                )
+                runtime_args = (
+                    grad_w_c,
+                    topk_idx,
+                    raw_scores,
+                    logits_buf,
+                    grad_logits,
+                    ctx.norm_eps,
+                    ctx.routed_scaling_factor,
+                )
+                if not try_direct_launch(
+                    _moe_routing_bwd_kernel, n_tokens, 1, 1, cache_key, dev_idx, align_or, runtime_args
+                ):
+                    launch_triton_kernel(
+                        _moe_routing_bwd_kernel,
+                        (n_tokens,),
+                        cache_key,
+                        dev_idx,
+                        align_or,
+                        runtime_args,
+                        {
+                            "NUM_EXPERTS": num_experts,
+                            "TOP_K": ctx.top_k,
+                            "E_PAD": e_pad,
+                            "EVEN_E": num_experts == e_pad,
+                            "USE_SOFTMAX": ctx.use_softmax,
+                            "NORM_TOPK_PROB": ctx.norm_topk_prob,
+                            "HAS_LOGITS": has_logits,
+                            "num_warps": _routing_num_warps(e_pad),
+                        },
+                    )
 
         return grad_logits, None, None, None, None, None, None
 
@@ -419,7 +706,9 @@ def warm_moe_routing_kernels(
     """Compile the fused routing forward (no-grad Pass 1 + grad Pass 2) and backward kernels before first dispatch."""
     if device.type != "cuda" or num_experts > MAX_FUSED_ROUTING_EXPERTS or top_k > MAX_FUSED_ROUTING_TOP_K:
         return
-    logits = torch.zeros((1, num_experts), dtype=torch.float32, device=device, requires_grad=True)
+    e_pad = max(16, triton.next_power_of_2(num_experts))
+    warm_rows = _ROUTING_2D_MIN_TOKENS if e_pad <= _ROUTING_2D_MAX_E_PAD else 1
+    logits = torch.zeros((warm_rows, num_experts), dtype=torch.float32, device=device, requires_grad=True)
     bias = torch.zeros((num_experts,), dtype=bias_dtype, device=device) if has_bias else None
     with torch.no_grad():
         fused_moe_routing(

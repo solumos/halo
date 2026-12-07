@@ -16,6 +16,7 @@ from triton.compiler import ASTSource
 from halo.kernels.rms_norm import (
     _dual_llama_rms_norm_split_bwd_kernel,
     _dual_llama_rms_norm_split_fwd_kernel,
+    _residual_add_llama_rms_norm_fwd_kernel,
     _rms_norm_bwd_1d_kernel,
     _rms_norm_bwd_2d_kernel,
     _rms_norm_fwd_2d_kernel,
@@ -322,6 +323,7 @@ def test_uses_fused_rms_norm_gates_on_l2_size_and_mixed_dtype():
     # Warm-up kernels must leave n_rows and rows_per_cta unspecialized so training steps never recompile.
     for kernel, names in (
         (_rms_norm_fwd_2d_kernel, ("n_rows",)),
+        (_residual_add_llama_rms_norm_fwd_kernel, ("n_rows", "rows_per_cta")),
         (_rms_norm_bwd_1d_kernel, ("n_rows", "rows_per_cta")),
         (_rms_norm_bwd_2d_kernel, ("n_rows", "rows_per_cta")),
         (_dual_llama_rms_norm_split_bwd_kernel, ("n_rows", "rows_per_cta")),

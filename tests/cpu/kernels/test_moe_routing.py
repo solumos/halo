@@ -19,7 +19,10 @@ from halo.distributed.expert_parallel.families.mistral4 import EPMistral4MoELaye
 from halo.distributed.expert_parallel.moe_layer.shared_experts_layer import EPGroupLimitedMoELayerBase
 from halo.env import env_pinned
 from halo.kernels.moe_routing import (
+    _ROUTING_2D_BLOCK_M,
+    _moe_routing_bwd_2d_kernel,
     _moe_routing_bwd_kernel,
+    _moe_routing_fwd_2d_kernel,
     _moe_routing_fwd_kernel,
     _routing_num_warps,
 )
@@ -108,6 +111,30 @@ gw_adv = torch.randn_like(w_adv)
 w_adv.backward(gw_adv)
 w_adv_ref.backward(gw_adv)
 torch.testing.assert_close(adv_logits.grad, adv_logits_ref.grad, rtol=1e-5, atol=1e-5)
+# Also exercise the 2D multi-row kernels on non-multiple-of-4 token counts and adversarial tiny-prob rows.
+import halo.kernels.moe_routing as mr
+mr._ROUTING_2D_MIN_TOKENS = 1
+for use_softmax in (False, True):
+    for norm_topk_prob, eps in ((True, 0.0), (True, 1e-20), (False, 0.0)):
+        logits2 = torch.randn((7, 16), dtype=torch.float32, requires_grad=True)
+        logits2_ref = logits2.detach().clone().requires_grad_(True)
+        bias2 = torch.randn((16,), dtype=torch.float32) * 0.25
+        idx2, w2 = fused_moe_routing(
+            logits2, bias=bias2, top_k=4, use_softmax=use_softmax, norm_topk_prob=norm_topk_prob, norm_eps=eps, routed_scaling_factor=1.5
+        )
+        idx2_r, w2_r = eager_ref(logits2_ref, bias2, 4, use_softmax, norm_topk_prob, eps, 1.5)
+        assert torch.equal(idx2, idx2_r), f"2d idx mismatch: sm={use_softmax}"
+        torch.testing.assert_close(w2, w2_r, rtol=1e-5, atol=1e-5)
+        gw2 = torch.randn_like(w2)
+        w2.backward(gw2)
+        w2_r.backward(gw2)
+        torch.testing.assert_close(logits2.grad, logits2_ref.grad, rtol=1e-5, atol=1e-5)
+adv2 = adv_logits.detach().clone().requires_grad_(True)
+_, w_adv2 = fused_moe_routing(
+    adv2, bias=adv_bias, top_k=4, use_softmax=True, norm_topk_prob=True, norm_eps=1e-12, routed_scaling_factor=1.0
+)
+w_adv2.backward(gw_adv)
+torch.testing.assert_close(adv2.grad, adv_logits_ref.grad, rtol=1e-5, atol=1e-5)
 print("INTERP_MOE_ROUTING_PASS")
 """
         env = {**os.environ, "TRITON_INTERPRET": "1"}
@@ -189,6 +216,68 @@ print("INTERP_MOE_ROUTING_PASS")
                 self.assertNotIn("bar.sync", bwd_ptx)
                 self.assertEqual(bwd_c.metadata.shared, 0)
                 self.assertIn(".v4.", bwd_ptx)
+
+                # 2D multi-row (BLOCK_M=4, 4 warps) fwd & bwd: zero spills on SM90/100/103, zero bar.sync in fwd.
+                fwd2d_src = ASTSource(
+                    fn=_moe_routing_fwd_2d_kernel,
+                    signature={
+                        "logits_ptr": "*fp32",
+                        "bias_ptr": "*fp32",
+                        "topk_idx_ptr": "*i64",
+                        "raw_scores_ptr": "*fp32",
+                        "topk_weights_ptr": "*fp32",
+                        "n_tokens": "i32",
+                        "norm_eps": "fp32",
+                        "routed_scaling_factor": "fp32",
+                    },
+                    constexprs={
+                        "BLOCK_M": _ROUTING_2D_BLOCK_M,
+                        "NUM_EXPERTS": 128,
+                        "TOP_K": 4,
+                        "K_PAD": k_pad,
+                        "E_PAD": e_pad,
+                        "EVEN_E": True,
+                        "USE_SOFTMAX": use_softmax,
+                        "HAS_BIAS": True,
+                        "NORM_TOPK_PROB": True,
+                        "SAVE_FOR_BWD": True,
+                    },
+                    attrs={(0,): [["tt.divisibility", 16]], (1,): [["tt.divisibility", 16]]},
+                )
+                fwd2d_c = triton.compile(fwd2d_src, target=target, options={"num_warps": _ROUTING_2D_BLOCK_M})
+                fwd2d_ptx = fwd2d_c.asm["ptx"]
+                self.assertNotIn(".local", fwd2d_ptx)
+                self.assertNotIn("bar.sync", fwd2d_ptx)
+                self.assertEqual(fwd2d_c.metadata.shared, 0)
+                self.assertIn(".v4.", fwd2d_ptx)
+
+                bwd2d_src = ASTSource(
+                    fn=_moe_routing_bwd_2d_kernel,
+                    signature={
+                        "grad_weights_ptr": "*fp32",
+                        "topk_idx_ptr": "*i64",
+                        "raw_scores_ptr": "*fp32",
+                        "logits_ptr": "*fp32",
+                        "grad_logits_ptr": "*fp32",
+                        "n_tokens": "i32",
+                        "norm_eps": "fp32",
+                        "routed_scaling_factor": "fp32",
+                    },
+                    constexprs={
+                        "BLOCK_M": _ROUTING_2D_BLOCK_M,
+                        "NUM_EXPERTS": 128,
+                        "TOP_K": 4,
+                        "K_PAD": k_pad,
+                        "E_PAD": e_pad,
+                        "EVEN_E": True,
+                        "USE_SOFTMAX": use_softmax,
+                        "NORM_TOPK_PROB": True,
+                        "HAS_LOGITS": use_softmax,
+                    },
+                    attrs={(3,): [["tt.divisibility", 16]], (4,): [["tt.divisibility", 16]]},
+                )
+                bwd2d_c = triton.compile(bwd2d_src, target=target, options={"num_warps": _ROUTING_2D_BLOCK_M})
+                self.assertNotIn(".local", bwd2d_c.asm["ptx"])
 
     def test_group_limited_fallback_guards_and_mistral4_score_kind(self) -> None:
         self.assertEqual(EPGroupLimitedMoELayerBase._ROUTING_SCORE_KIND, "sigmoid")
