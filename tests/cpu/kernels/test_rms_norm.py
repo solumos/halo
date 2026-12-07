@@ -14,6 +14,7 @@ from triton.compiler import ASTSource
 
 from halo.kernels.rms_norm import (
     _dual_llama_rms_norm_split_bwd_kernel,
+    _residual_add_rms_norm_fwd_kernel,
     _rms_norm_bwd_1d_kernel,
     _rms_norm_bwd_2d_kernel,
     _rms_norm_fwd_2d_kernel,
@@ -370,6 +371,7 @@ def test_uses_fused_rms_norm_gates_on_l2_size_and_mixed_dtype():
     # Warm-up kernels must leave n_rows and rows_per_cta unspecialized so training steps never recompile.
     for kernel, names in (
         (_rms_norm_fwd_2d_kernel, ("n_rows",)),
+        (_residual_add_rms_norm_fwd_kernel, ("n_rows", "rows_per_cta")),
         (_rms_norm_bwd_1d_kernel, ("n_rows", "rows_per_cta")),
         (_rms_norm_bwd_2d_kernel, ("n_rows", "rows_per_cta")),
         (_dual_llama_rms_norm_split_bwd_kernel, ("n_rows", "rows_per_cta")),
@@ -462,6 +464,105 @@ def test_supports_residual_add_rms_norm_gemma_threshold(monkeypatch):
     assert not supports_residual_add_rms_norm(x_2k, w_bf16, casting_mode="gemma")
     assert supports_residual_add_rms_norm(x_4k, w_bf16, casting_mode="gemma")
     assert supports_residual_add_rms_norm(x_2k, w_fp32, casting_mode="gemma")
+
+
+def test_residual_add_rms_norm_multi_row_matches_eager_interpreted():
+    """Multi-row ``rows_per_cta=4`` residual+RMSNorm handles non-multiple-of-4 tails, hoisted ``OFFSET_ONE``
+    weights, ``EVEN_H=False``, and both ``llama`` and ``gemma`` modes."""
+    probe = r"""
+import os
+os.environ["TRITON_INTERPRET"] = "1"
+import torch
+import halo.kernels.rms_norm as rn
+
+torch.manual_seed(23)
+rn._RES_NORM_MULTI_ROW_MIN_ROWS = 4
+for hidden in (32, 24):
+    for casting_mode, offset in (("llama", 0.0), ("gemma", 0.0), ("gemma", 1.0)):
+        # n_rows=10 exercises two full 4-row CTAs plus a 2-row tail clamp.
+        res = torch.randn(2, 5, hidden, dtype=torch.bfloat16)
+        delta = torch.randn(2, 5, hidden, dtype=torch.bfloat16)
+        w = torch.randn(hidden, dtype=torch.float32) * 0.5
+        gr = torch.randn_like(res)
+        gn = torch.randn(2, 5, hidden, dtype=torch.float32 if casting_mode == "llama" else torch.bfloat16)
+
+        r_ref = res.clone().requires_grad_(True)
+        d_ref = delta.clone().requires_grad_(True)
+        w_ref = w.clone().requires_grad_(True)
+        res_out_ref = r_ref + d_ref
+        x_f32 = res_out_ref.to(torch.float32)
+        rstd = torch.rsqrt(x_f32.pow(2).mean(dim=-1, keepdim=True) + 1e-6)
+        w_eff = w_ref + offset
+        if casting_mode == "llama":
+            norm_ref = (x_f32 * rstd).to(res.dtype) * w_eff
+        else:
+            norm_ref = (x_f32 * rstd * w_eff).to(res.dtype)
+        torch.autograd.backward((res_out_ref, norm_ref), (gr, gn))
+
+        r_tri = res.clone().requires_grad_(True)
+        d_tri = delta.clone().requires_grad_(True)
+        w_tri = w.clone().requires_grad_(True)
+        res_out_tri, norm_tri = rn.residual_add_rms_norm(
+            r_tri, d_tri, w_tri, 1e-6, casting_mode=casting_mode, offset=offset
+        )
+        torch.autograd.backward((res_out_tri, norm_tri), (gr, gn))
+
+        assert torch.allclose(res_out_tri, res_out_ref, atol=2e-2, rtol=2e-2), (
+            f"res_out mismatch H={hidden} {casting_mode} off={offset} "
+            f"max={(res_out_tri.float() - res_out_ref.float()).abs().max().item():.4g}"
+        )
+        assert torch.allclose(norm_tri, norm_ref, atol=2e-2, rtol=2e-2), (
+            f"norm mismatch H={hidden} {casting_mode} off={offset} "
+            f"max={(norm_tri.float() - norm_ref.float()).abs().max().item():.4g}"
+        )
+        assert torch.allclose(r_tri.grad, r_ref.grad, atol=5e-2, rtol=5e-2)
+        assert torch.allclose(d_tri.grad, d_ref.grad, atol=5e-2, rtol=5e-2)
+        assert torch.allclose(w_tri.grad, w_ref.grad, atol=5e-2, rtol=5e-2)
+        with torch.no_grad():
+            res_ng, norm_ng = rn.residual_add_rms_norm(
+                res, delta, w, 1e-6, casting_mode=casting_mode, offset=offset
+            )
+        assert torch.allclose(res_ng, res_out_ref.detach(), atol=2e-2, rtol=2e-2)
+        assert torch.allclose(norm_ng, norm_ref.detach(), atol=2e-2, rtol=2e-2)
+print("RES_NORM_MULTI_ROW_PASS")
+"""
+    assert probe_findings(probe, "RES_NORM_MULTI_ROW_PASS") == []
+
+
+@pytest.mark.parametrize("capability", [90, 100, 103])
+@pytest.mark.parametrize(
+    ("block_h", "even_h", "llama_cast", "offset_one", "num_warps"),
+    [(4096, True, True, False, 8), (4096, False, False, False, 8)],
+    ids=["mistral4_h4096", "gpt_oss_h2880"],
+)
+def test_residual_add_rms_norm_fwd_sm90_sm100_sm103_zero_spills(
+    capability, block_h, even_h, llama_cast, offset_one, num_warps
+):
+    """Multi-row residual-add RMSNorm forward compiles with 0 ``.local`` spills on SM90/100/103."""
+    src = ASTSource(
+        fn=_residual_add_rms_norm_fwd_kernel,
+        signature={
+            "res_ptr": "*bf16",
+            "delta_ptr": "*bf16",
+            "w_ptr": "*fp32" if llama_cast else "*bf16",
+            "res_out_ptr": "*bf16",
+            "norm_out_ptr": "*fp32" if llama_cast else "*bf16",
+            "rstd_ptr": "*fp32",
+            "n_rows": "i32",
+            "hidden": "i32",
+            "rows_per_cta": "i32",
+            "eps": "fp32",
+        },
+        constexprs={
+            "BLOCK_H": block_h,
+            "EVEN_H": even_h,
+            "LLAMA_CAST": llama_cast,
+            "OFFSET_ONE": offset_one,
+            "SAVE_RSTD": True,
+        },
+    )
+    compiled = triton.compile(src, target=GPUTarget("cuda", capability, 32), options={"num_warps": num_warps})
+    assert ".local" not in compiled.asm["ptx"], f"SM{capability} multi-row residual_add_rms_norm spilled to .local"
 
 
 if __name__ == "__main__":

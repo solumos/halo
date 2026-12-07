@@ -16,6 +16,8 @@ from halo.kernels.triton_launch import launch_triton_kernel, try_direct_launch
 
 _Q_HEAD_TILE = 8
 _KV_HEAD_TILE = 8
+_use_unified_fwd = True
+_use_unified_bwd = True
 
 
 @triton.jit(
@@ -482,11 +484,17 @@ def _mla_qkv_rope_scale_expand_fwd_kernel(
     BLOCK_ROPE_HALF: tl.constexpr,
     BLOCK_V: tl.constexpr,
 ):
-    """Single-launch 1-D token-outer / head-tile-inner forward fusing Q rotary+llama-4 scale and KV rotary+expand in
-    BSHD layout so all head tiles of token ``t`` share L2-resident ``cos``/``sin``/``pos``/``k_rot``."""
-    pid = tl.program_id(0)
-    tile_idx = pid % N_HEAD_TILES
-    token_i32 = pid // N_HEAD_TILES
+    """Single-launch 1-D forward fusing Q rotary+llama-4 scale and KV rotary+expand in BSHD layout. With
+    ``N_HEAD_TILES == 1`` (1 CTA/token, ``HEAD_TILE == NUM_HEADS``), a single CTA loads ``cos``/``sin``/``pos``/
+    ``k_rot`` once per token with zero tile div/mod and coalesced 128-bit rotary stores."""
+    if N_HEAD_TILES == 1:
+        token_i32 = tl.program_id(0)
+        head_start = 0
+    else:
+        pid = tl.program_id(0)
+        tile_idx = pid % N_HEAD_TILES
+        token_i32 = pid // N_HEAD_TILES
+        head_start = tile_idx * HEAD_TILE
     token = token_i32.to(tl.int64)
     if SINGLE_BATCH:
         kr_row = token * kr_s_stride
@@ -500,7 +508,6 @@ def _mla_qkv_rope_scale_expand_fwd_kernel(
         cos_row = batch_idx * cos_b_stride + seq_idx * cos_s_stride
         sin_row = batch_idx * sin_b_stride + seq_idx * sin_s_stride
         pos_off = batch_idx * pos_b_stride + seq_idx * pos_s_stride
-    head_start = tile_idx * HEAD_TILE
     D_Q: tl.constexpr = D_NOPE + D_ROPE
     D_KV: tl.constexpr = D_NOPE + D_V
     HALF_ROPE: tl.constexpr = D_ROPE // 2
@@ -593,27 +600,39 @@ def _mla_qkv_rope_scale_expand_fwd_kernel(
         q_r1_out, q_r2_out = r1.to(out_dtype), r2.to(out_dtype)
     else:
         q_r1_out, q_r2_out = (r1 * scale).to(out_dtype), (r2 * scale).to(out_dtype)
-    _store_opt_mask(q_out_tok_ptr + q_rows[:, None] + D_NOPE + j[None, :], q_r1_out, j_mask_2d, EVEN_DIMS, False)
-    _store_opt_mask(
-        q_out_tok_ptr + q_rows[:, None] + D_NOPE + HALF_ROPE + j[None, :], q_r2_out, j_mask_2d, EVEN_DIMS, False
-    )
+    if EVEN_DIMS:
+        rot_cols_all = tl.arange(0, 2 * BLOCK_ROPE_HALF)
+        q_rot_out = tl.reshape(tl.permute(tl.join(q_r1_out, q_r2_out), (0, 2, 1)), (HEAD_TILE, 2 * BLOCK_ROPE_HALF))
+        tl.store(q_out_tok_ptr + q_rows[:, None] + D_NOPE + rot_cols_all[None, :], q_rot_out)
+    else:
+        _store_opt_mask(q_out_tok_ptr + q_rows[:, None] + D_NOPE + j[None, :], q_r1_out, j_mask_2d, EVEN_DIMS, False)
+        _store_opt_mask(
+            q_out_tok_ptr + q_rows[:, None] + D_NOPE + HALF_ROPE + j[None, :], q_r2_out, j_mask_2d, EVEN_DIMS, False
+        )
 
     k_nope = _load_opt_mask(kv_tok_ptr + kv_rows[:, None] + nope_off[None, :], nope_mask, EVEN_DIMS, True)
     _store_opt_mask(k_out_tok_ptr + q_rows[:, None] + nope_off[None, :], k_nope, nope_mask, EVEN_DIMS, False)
-    _store_opt_mask(
-        k_out_tok_ptr + q_rows[:, None] + D_NOPE + j[None, :],
-        tl.broadcast_to(kr1[None, :], (HEAD_TILE, BLOCK_ROPE_HALF)),
-        j_mask_2d,
-        EVEN_DIMS,
-        False,
-    )
-    _store_opt_mask(
-        k_out_tok_ptr + q_rows[:, None] + D_NOPE + HALF_ROPE + j[None, :],
-        tl.broadcast_to(kr2[None, :], (HEAD_TILE, BLOCK_ROPE_HALF)),
-        j_mask_2d,
-        EVEN_DIMS,
-        False,
-    )
+    if EVEN_DIMS:
+        kr_all = tl.reshape(tl.permute(tl.join(kr1, kr2), (1, 0)), (2 * BLOCK_ROPE_HALF,))
+        tl.store(
+            k_out_tok_ptr + q_rows[:, None] + D_NOPE + rot_cols_all[None, :],
+            tl.broadcast_to(kr_all[None, :], (HEAD_TILE, 2 * BLOCK_ROPE_HALF)),
+        )
+    else:
+        _store_opt_mask(
+            k_out_tok_ptr + q_rows[:, None] + D_NOPE + j[None, :],
+            tl.broadcast_to(kr1[None, :], (HEAD_TILE, BLOCK_ROPE_HALF)),
+            j_mask_2d,
+            EVEN_DIMS,
+            False,
+        )
+        _store_opt_mask(
+            k_out_tok_ptr + q_rows[:, None] + D_NOPE + HALF_ROPE + j[None, :],
+            tl.broadcast_to(kr2[None, :], (HEAD_TILE, BLOCK_ROPE_HALF)),
+            j_mask_2d,
+            EVEN_DIMS,
+            False,
+        )
 
     if not ZERO_COPY_V:
         v_out_tok_ptr = v_out_ptr + token_heads * D_V
@@ -669,14 +688,20 @@ def _mla_qkv_rope_scale_expand_bwd_kernel(
     BLOCK_NOPE: tl.constexpr,
     BLOCK_ROPE_HALF: tl.constexpr,
     BLOCK_V: tl.constexpr,
+    UNIFIED: tl.constexpr = False,
 ):
-    """Single-launch 1-D token-outer / role-inner backward: ``role < N_HEAD_TILES`` runs loop-free head-parallel
-    ``dq`` + ``dkv_b`` (or ``dk_nope`` alone when ``SKIP_DV_COPY`` is set so contiguous ``dv`` bypasses the copy);
-    ``role == N_HEAD_TILES`` reduces ``dk_rope`` across heads into ``dk_rot`` without atomics."""
-    N_ROLES: tl.constexpr = N_HEAD_TILES + 1
-    pid = tl.program_id(0)
-    role = pid % N_ROLES
-    token_i32 = pid // N_ROLES
+    """Single-launch 1-D backward. With ``UNIFIED=True`` (1 CTA/token, ``HEAD_TILE == NUM_HEADS``), a single CTA
+    computes ``dk_rot``, ``dq``, and ``dk_nope`` contiguously with zero role-split div/mod and 1x ``cos``/``sin``
+    loads. Otherwise ``role < N_HEAD_TILES`` runs head-parallel ``dq`` + ``dkv_b`` and ``role == N_HEAD_TILES``
+    reduces ``dk_rope`` across heads into ``dk_rot`` without atomics."""
+    if UNIFIED:
+        token_i32 = tl.program_id(0)
+        role = 0
+    else:
+        N_ROLES: tl.constexpr = N_HEAD_TILES + 1
+        pid = tl.program_id(0)
+        role = pid % N_ROLES
+        token_i32 = pid // N_ROLES
     token = token_i32.to(tl.int64)
     if SINGLE_BATCH:
         cos_row = token * cos_s_stride
@@ -707,7 +732,7 @@ def _mla_qkv_rope_scale_expand_bwd_kernel(
     token_heads = token * NUM_HEADS
     dk_tok_ptr = dk_out_ptr + token_heads * D_Q
 
-    if role == N_HEAD_TILES:
+    if UNIFIED or role == N_HEAD_TILES:
         acc1 = tl.zeros((BLOCK_ROPE_HALF,), dtype=tl.float32)
         acc2 = tl.zeros((BLOCK_ROPE_HALF,), dtype=tl.float32)
         for h_start in tl.static_range(0, NUM_HEADS, REDUCE_TILE):
@@ -738,7 +763,8 @@ def _mla_qkv_rope_scale_expand_bwd_kernel(
             dk2 = (-acc1 * s1 + acc2 * c2).to(out_dtype)
             _store_opt_mask(dk_rot_tok_ptr + j, dk1, j_mask, EVEN_DIMS, False)
             _store_opt_mask(dk_rot_tok_ptr + HALF_ROPE + j, dk2, j_mask, EVEN_DIMS, False)
-        return
+        if not UNIFIED:
+            return
 
     if SINGLE_BATCH:  # noqa: SIM108
         pos_off = token * pos_s_stride
@@ -754,16 +780,20 @@ def _mla_qkv_rope_scale_expand_bwd_kernel(
     dq_tok_ptr = dq_ptr + token_heads * D_Q
     dkv_b_tok_ptr = dkv_b_ptr + token_heads * D_KV_OUT
 
-    heads = role * HEAD_TILE + tl.arange(0, HEAD_TILE)
+    heads = tl.arange(0, HEAD_TILE) if UNIFIED else (role * HEAD_TILE + tl.arange(0, HEAD_TILE))
     h_mask = heads < NUM_HEADS
     q_rows = heads * D_Q
     kv_rows = heads * D_KV_OUT
 
+    # When SKIP_DV_COPY=True, dk_nope is consumed immediately while cold dq waits behind 4 kv_b_proj GEMMs;
+    # evict_first on dq stores keeps dk_nope resident in L2.
     nope_off = tl.arange(0, BLOCK_NOPE)
     nope_mask = h_mask[:, None] & (nope_off < D_NOPE)[None, :]
     if is_unit_scale:
         dy_nope_raw = _load_opt_mask(dq_out_tok_ptr + q_rows[:, None] + nope_off[None, :], nope_mask, EVEN_DIMS, True)
-        _store_opt_mask(dq_tok_ptr + q_rows[:, None] + nope_off[None, :], dy_nope_raw, nope_mask, EVEN_DIMS, False)
+        _store_opt_mask(
+            dq_tok_ptr + q_rows[:, None] + nope_off[None, :], dy_nope_raw, nope_mask, EVEN_DIMS, SKIP_DV_COPY
+        )
     else:
         dy_nope = _load_opt_mask(dq_out_tok_ptr + q_rows[:, None] + nope_off[None, :], nope_mask, EVEN_DIMS, True).to(
             tl.float32
@@ -773,7 +803,7 @@ def _mla_qkv_rope_scale_expand_bwd_kernel(
             (dy_nope * scale).to(out_dtype),
             nope_mask,
             EVEN_DIMS,
-            False,
+            SKIP_DV_COPY,
         )
 
     j_mask_2d = h_mask[:, None] & j_mask[None, :]
@@ -804,14 +834,14 @@ def _mla_qkv_rope_scale_expand_bwd_kernel(
         rot_mask_2d = h_mask[:, None] & rot_mask_1d[None, :]
         dq_pair = tl.reshape(tl.join(dq1, dq2), (HEAD_TILE, 2 * BLOCK_ROPE_HALF))
         _store_opt_mask(
-            dq_tok_ptr + q_rows[:, None] + D_NOPE + rot_cols[None, :], dq_pair, rot_mask_2d, EVEN_DIMS, False
+            dq_tok_ptr + q_rows[:, None] + D_NOPE + rot_cols[None, :], dq_pair, rot_mask_2d, EVEN_DIMS, SKIP_DV_COPY
         )
     else:
         dq1 = (dy1_f * c1[None, :] + dy2_f * s2[None, :]).to(out_dtype)
         dq2 = (-dy1_f * s1[None, :] + dy2_f * c2[None, :]).to(out_dtype)
-        _store_opt_mask(dq_tok_ptr + q_rows[:, None] + D_NOPE + j[None, :], dq1, j_mask_2d, EVEN_DIMS, False)
+        _store_opt_mask(dq_tok_ptr + q_rows[:, None] + D_NOPE + j[None, :], dq1, j_mask_2d, EVEN_DIMS, SKIP_DV_COPY)
         _store_opt_mask(
-            dq_tok_ptr + q_rows[:, None] + D_NOPE + HALF_ROPE + j[None, :], dq2, j_mask_2d, EVEN_DIMS, False
+            dq_tok_ptr + q_rows[:, None] + D_NOPE + HALF_ROPE + j[None, :], dq2, j_mask_2d, EVEN_DIMS, SKIP_DV_COPY
         )
 
     dk_nope = _load_opt_mask(dk_tok_ptr + q_rows[:, None] + nope_off[None, :], nope_mask, EVEN_DIMS, True)
@@ -1091,7 +1121,11 @@ def _launch_mla_qkv_fwd(
         | v_out.data_ptr()
     ) & 15
     single_batch = batch_size == 1
-    gx = batch_size * seq_len * n_head_tiles
+    use_unified_fwd = _use_unified_fwd and even_dims and num_heads in (16, 32)
+    fwd_head_tile = num_heads if use_unified_fwd else _KV_HEAD_TILE
+    fwd_n_tiles = 1 if use_unified_fwd else n_head_tiles
+    fwd_warps = 8 if (use_unified_fwd and num_heads == 32) else 4
+    gx = batch_size * seq_len * fwd_n_tiles
     cache_key = (
         _mla_qkv_rope_scale_expand_fwd_kernel,
         dev_idx,
@@ -1109,6 +1143,7 @@ def _launch_mla_qkv_fwd(
         use_in_place_q,
         use_zero_copy_v,
         single_batch,
+        use_unified_fwd,
     )
     runtime_args = (
         q_c,
@@ -1152,12 +1187,12 @@ def _launch_mla_qkv_fwd(
                 "ZERO_COPY_V": use_zero_copy_v,
                 "SINGLE_BATCH": single_batch,
                 "EVEN_DIMS": even_dims,
-                "HEAD_TILE": _KV_HEAD_TILE,
-                "N_HEAD_TILES": n_head_tiles,
+                "HEAD_TILE": fwd_head_tile,
+                "N_HEAD_TILES": fwd_n_tiles,
                 "BLOCK_NOPE": block_nope,
                 "BLOCK_ROPE_HALF": block_rope_half,
                 "BLOCK_V": block_v,
-                "num_warps": 4,
+                "num_warps": fwd_warps,
             },
         )
     return (
@@ -1212,7 +1247,11 @@ def _launch_mla_qkv_bwd_fused(
         | dk_rot.data_ptr()
     ) & 15
     single_batch = batch_size == 1
-    gx = batch_size * seq_len * (n_head_tiles + 1)
+    use_unified = _use_unified_bwd and even_dims and num_heads in (16, 32)
+    bwd_head_tile = num_heads if use_unified else _KV_HEAD_TILE
+    bwd_n_tiles = 1 if use_unified else n_head_tiles
+    bwd_warps = 8 if (use_unified and num_heads == 32) else 4
+    gx = (batch_size * seq_len) if use_unified else (batch_size * seq_len * (n_head_tiles + 1))
     cache_key = (
         _mla_qkv_rope_scale_expand_bwd_kernel,
         dev_idx,
@@ -1229,6 +1268,7 @@ def _launch_mla_qkv_bwd_fused(
         interleave,
         single_batch,
         skip_dv_copy,
+        use_unified,
     )
     runtime_args = (
         dy,
@@ -1270,13 +1310,14 @@ def _launch_mla_qkv_bwd_fused(
                 "SKIP_DV_COPY": skip_dv_copy,
                 "EVEN_DIMS": even_dims,
                 "EVEN_REDUCE": even_reduce,
-                "HEAD_TILE": _KV_HEAD_TILE,
-                "N_HEAD_TILES": n_head_tiles,
+                "HEAD_TILE": bwd_head_tile,
+                "N_HEAD_TILES": bwd_n_tiles,
                 "REDUCE_TILE": reduce_tile,
                 "BLOCK_NOPE": block_nope,
                 "BLOCK_ROPE_HALF": block_rope_half,
                 "BLOCK_V": block_v,
-                "num_warps": 4,
+                "UNIFIED": use_unified,
+                "num_warps": bwd_warps,
             },
         )
     return dq, dkv_b, dk_rot
