@@ -996,8 +996,8 @@ def _attention_forward(
 
 
 def warm_muse_spark(model: nn.Module) -> None:
-    """Compile every Muse Spark Triton kernel that ``model``'s CUDA modules will launch, so no step compiles mid-run.
-    Rank-local, no collective; a no-op with the knob off."""
+    """Compile every reachable Muse Spark Triton kernel that ``model``'s CUDA modules will launch, so no step compiles
+    mid-run. Rank-local, no collective; a no-op with the knob off."""
     if not uses_muse_spark_kernels() or not torch.cuda.is_available():
         return
     by_device: dict[tuple[torch.device, torch.dtype], tuple[set, set, set, set, set, set, set]] = {}
@@ -1005,34 +1005,22 @@ def warm_muse_spark(model: nn.Module) -> None:
     def _bucket(device: torch.device, dtype: torch.dtype):
         return by_device.setdefault((device, dtype), (set(), set(), set(), set(), set(), set(), set()))
 
+    # Identify norms and gates that decoder layers always run through a fused kernel, so standalone fallback kernels
+    # are not needlessly compiled on cold startup.
+    fused_submodules: set[int] = set()
     for module in model.modules():
-        if isinstance(module, modeling_muse_spark.MuseSparkTextCenteredRMSNorm):
-            param = module.weight
-            if param.is_cuda and param.dtype in _SUPPORTED_DTYPES and _is_plain_tensor(param):
-                _bucket(param.device, param.dtype)[0].add((param.numel(), float(module.eps)))
-        elif isinstance(module, modeling_muse_spark.MuseSparkTextInputScaledRMSNorm):
-            param = module.weight
-            if param.is_cuda and param.dtype in _SUPPORTED_DTYPES and _is_plain_tensor(param):
-                _bucket(param.device, param.dtype)[1].add((param.numel(), float(module.eps)))
-        elif isinstance(module, modeling_muse_spark.MuseSparkResidualGate):
-            param = module.gate
-            if param.is_cuda and param.dtype in _SUPPORTED_DTYPES and _is_plain_tensor(param):
-                _bucket(param.device, param.dtype)[2].add(
-                    (param.numel(), float(module.temperature), float(module.eps))
-                )
-        elif isinstance(module, modeling_muse_spark.MuseSparkTextDecoderLayer):
+        if isinstance(module, modeling_muse_spark.MuseSparkTextDecoderLayer):
             attn_gate = module.post_attention_residual_gate.gate
             if attn_gate.is_cuda and attn_gate.dtype in _SUPPORTED_DTYPES and _is_plain_tensor(attn_gate):
-                _bucket(attn_gate.device, attn_gate.dtype)[3].add(
-                    (
-                        attn_gate.numel(),
-                        float(module.post_attention_residual_gate.temperature),
-                        float(module.post_attention_residual_gate.eps),
-                        float(module.post_attention_layernorm.eps),
-                    )
-                )
+                fused_submodules.add(id(module.post_attention_residual_gate))
                 pre_w = getattr(module.pre_feedforward_layernorm, "weight", None)
-                if pre_w is not None and pre_w.is_cuda and pre_w.dtype == attn_gate.dtype and _is_plain_tensor(pre_w):
+                if (
+                    attn_gate.numel() <= MAX_SINGLE_PASS_NORM
+                    and pre_w is not None
+                    and pre_w.is_cuda
+                    and pre_w.dtype == attn_gate.dtype
+                    and _is_plain_tensor(pre_w)
+                ):
                     _bucket(attn_gate.device, attn_gate.dtype)[6].add(
                         (
                             attn_gate.numel(),
@@ -1042,8 +1030,28 @@ def warm_muse_spark(model: nn.Module) -> None:
                             float(module.pre_feedforward_layernorm.eps),
                         )
                     )
+                else:
+                    _bucket(attn_gate.device, attn_gate.dtype)[3].add(
+                        (
+                            attn_gate.numel(),
+                            float(module.post_attention_residual_gate.temperature),
+                            float(module.post_attention_residual_gate.eps),
+                            float(module.post_attention_layernorm.eps),
+                        )
+                    )
             ffn_gate = module.post_feedforward_residual_gate.gate
-            if ffn_gate.is_cuda and ffn_gate.dtype in _SUPPORTED_DTYPES and _is_plain_tensor(ffn_gate):
+            ffn_w = getattr(module.post_feedforward_layernorm, "weight", None)
+            if (
+                ffn_gate.is_cuda
+                and ffn_gate.dtype in _SUPPORTED_DTYPES
+                and _is_plain_tensor(ffn_gate)
+                and ffn_w is not None
+                and ffn_w.is_cuda
+                and ffn_w.dtype == ffn_gate.dtype
+                and _is_plain_tensor(ffn_w)
+            ):
+                fused_submodules.add(id(module.post_feedforward_residual_gate))
+                fused_submodules.add(id(module.post_feedforward_layernorm))
                 _bucket(ffn_gate.device, ffn_gate.dtype)[4].add(
                     (
                         ffn_gate.numel(),
@@ -1066,6 +1074,24 @@ def warm_muse_spark(model: nn.Module) -> None:
                 n_q = q_weight.shape[0] // module.head_dim
                 n_k = k_weight.shape[0] // module.head_dim
                 _bucket(q_weight.device, q_weight.dtype)[5].add((n_q, n_k, module.head_dim, float(module.qk_norm.eps)))
+
+    for module in model.modules():
+        if id(module) in fused_submodules:
+            continue
+        if isinstance(module, modeling_muse_spark.MuseSparkTextCenteredRMSNorm):
+            param = module.weight
+            if param.is_cuda and param.dtype in _SUPPORTED_DTYPES and _is_plain_tensor(param):
+                _bucket(param.device, param.dtype)[0].add((param.numel(), float(module.eps)))
+        elif isinstance(module, modeling_muse_spark.MuseSparkTextInputScaledRMSNorm):
+            param = module.weight
+            if param.is_cuda and param.dtype in _SUPPORTED_DTYPES and _is_plain_tensor(param):
+                _bucket(param.device, param.dtype)[1].add((param.numel(), float(module.eps)))
+        elif isinstance(module, modeling_muse_spark.MuseSparkResidualGate):
+            param = module.gate
+            if param.is_cuda and param.dtype in _SUPPORTED_DTYPES and _is_plain_tensor(param):
+                _bucket(param.device, param.dtype)[2].add(
+                    (param.numel(), float(module.temperature), float(module.eps))
+                )
     for (device, dtype), (centered, input_scaled, residual, attn_res, ffn_res, attn_heads, attn_res_pre_ffn) in sorted(
         by_device.items(), key=str
     ):

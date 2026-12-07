@@ -703,13 +703,11 @@
    "rms_norm_kernel": "liger",
    "gated_rms_norm": [],
    "glu_mlp": [],
-   "causal_lm": [
-    "MuseGlimmerForConditionalGeneration"
-   ],
+   "causal_lm": [],
    "fp32_logits": false,
    "router_aux_loss_in_head": false,
    "rope": false,
-   "flce_default": true,
+   "flce_default": false,
    "remote_classes": [],
    "delegates_to_upstream": false,
    "upstream_off": []

@@ -27,6 +27,7 @@ from halo.models.attention.selection import (
     flash_attention_deterministic,
     flash_kernel,
 )
+from halo.models.moe.family_specs import find_moe_family_spec_for_config
 from halo.runtime.ranks import is_global_main_process
 
 logger = logging.getLogger(__name__)
@@ -550,6 +551,32 @@ def _fa4_bwd_pack_gqa_choices() -> tuple[str, ...]:
     return (pinned,) if pinned in ("0", "1") else ("0", "1")
 
 
+def _fa4_bwd_packable(heads: int, kv_heads: int, head_dim: int, *, has_sink: bool) -> bool:
+    """Whether FA4's SM100 backward can pack query heads per KV head (128-row query tile, GQA, no sink, dim != 256)."""
+    if kv_heads <= 0 or heads <= kv_heads or has_sink or head_dim == 256:
+        return False
+    ratio = heads // kv_heads
+    return heads % kv_heads == 0 and 128 % ratio == 0
+
+
+def _rotated_for_local_rank(items: list) -> list:
+    """Rotate warm-up units by ``LOCAL_RANK`` so ranks sharing a JIT cache compile distinct kernels in parallel."""
+    if len(items) <= 1:
+        return items
+    try:
+        local_rank = int(os.environ.get("LOCAL_RANK", "0"))
+    except ValueError:
+        local_rank = 0
+    try:
+        local_world = int(os.environ.get("LOCAL_WORLD_SIZE", "0"))
+    except ValueError:
+        local_world = 0
+    if local_world <= 1:
+        return items
+    shift = ((local_rank % local_world) * len(items)) // local_world
+    return items[shift:] + items[:shift]
+
+
 def warm_fa4_kernels(model: PreTrainedModel, *, dtype: torch.dtype, device: torch.device | None = None) -> None:
     """Rank-local and best-effort. A first-use JIT compile on one rank lets its peers race into the next collective, so
     the caller fences every rank around it and nothing here may gate a collective. A softcapped layer warms its dense
@@ -575,35 +602,71 @@ def warm_fa4_kernels(model: PreTrainedModel, *, dtype: torch.dtype, device: torc
         sinks = uses_gpt_oss_sinks(config)
         deterministic = flash_attention_deterministic()
         pack_choices = _fa4_bwd_pack_gqa_choices()
+        dense_fn, varlen_fn = flash_kernel("flash_attention_4", varlen=False), flash_kernel("flash_attention_4")
 
-        def _warm(flash_fn, q_shape, kv_shape, *, causal=True, **kw) -> None:
+        def _run_unit(flash_fn, q_shape, kv_shape, *, causal, varlen_len, choice, warm_no_grad, kw) -> None:
             q, k, v = (torch.randn(*shape, device=device, dtype=dtype) for shape in (q_shape, kv_shape, kv_shape))
+            extra = dict(kw)
+            if varlen_len is not None:
+                cu_seqlens = torch.arange(0, 3 * varlen_len, varlen_len, device=device, dtype=torch.int32)
+                extra |= {
+                    "cu_seqlens_q": cu_seqlens,
+                    "cu_seqlens_k": cu_seqlens,
+                    "max_seqlen_q": varlen_len,
+                    "max_seqlen_k": varlen_len,
+                }
             call = functools.partial(
-                flash_fn, softmax_scale=q_shape[-1] ** -0.5, causal=causal, deterministic=deterministic, **kw
+                flash_fn, softmax_scale=q_shape[-1] ** -0.5, causal=causal, deterministic=deterministic, **extra
             )
             # Inputs needing no gradient (no_grad, frozen layers, a reentrant checkpoint's first pass) key a forward
             # that writes no log-sum-exp.
-            with torch.no_grad():
-                call(q, k, v)
+            if warm_no_grad:
+                with torch.no_grad():
+                    call(q, k, v)
             q, k, v = (t.requires_grad_() for t in (q, k, v))
-            for choice in pack_choices:
-                with env_pinned(FA4_BWD_PACK_GQA_ENV, choice):
-                    out = call(q, k, v)
-                    (out[0] if isinstance(out, tuple) else out).sum().backward()
+            with env_pinned(FA4_BWD_PACK_GQA_ENV, choice):
+                out = call(q, k, v)
+                (out[0] if isinstance(out, tuple) else out).sum().backward()
 
-        dense_fn, varlen_fn = flash_kernel("flash_attention_4", varlen=False), flash_kernel("flash_attention_4")
+        units: list[functools.partial] = []
 
-        def _warm_rows(heads, kv_heads, head_dim, *, varlen=True, **kw) -> int:
-            """A dense row and two varlen documents (a real ``cu_seqlens``) at each warm-up length; returns how many."""
+        def _enqueue_rows(heads, kv_heads, head_dim, *, varlen=True, causal=True, **kw) -> int:
+            """Queue dense and varlen warm-up units at each warm-up length; returns the variant count."""
+            has_sink = kw.get("learnable_sink") is not None
+            packable = _fa4_bwd_packable(heads, kv_heads, head_dim, has_sink=has_sink)
+            choices = pack_choices if packable else (pack_choices[0],)
             calls = 0
             for length in (seq_len, _FA4_QUERY_TILE_ROWS):
-                _warm(dense_fn, (1, length, heads, head_dim), (1, length, kv_heads, head_dim), **kw)
+                for idx, choice in enumerate(choices):
+                    units.append(
+                        functools.partial(
+                            _run_unit,
+                            dense_fn,
+                            (1, length, heads, head_dim),
+                            (1, length, kv_heads, head_dim),
+                            causal=causal,
+                            varlen_len=None,
+                            choice=choice,
+                            warm_no_grad=(idx == 0),
+                            kw=kw,
+                        )
+                    )
                 calls += 1
                 if varlen:
-                    cu_seqlens = torch.arange(0, 3 * length, length, device=device, dtype=torch.int32)
-                    bounds = {"cu_seqlens_q": cu_seqlens, "cu_seqlens_k": cu_seqlens}
-                    bounds |= {"max_seqlen_q": length, "max_seqlen_k": length}
-                    _warm(varlen_fn, (2 * length, heads, head_dim), (2 * length, kv_heads, head_dim), **bounds, **kw)
+                    for idx, choice in enumerate(choices):
+                        units.append(
+                            functools.partial(
+                                _run_unit,
+                                varlen_fn,
+                                (2 * length, heads, head_dim),
+                                (2 * length, kv_heads, head_dim),
+                                causal=causal,
+                                varlen_len=length,
+                                choice=choice,
+                                warm_no_grad=(idx == 0),
+                                kw=kw,
+                            )
+                        )
                     calls += 1
             return calls
 
@@ -621,10 +684,15 @@ def warm_fa4_kernels(model: PreTrainedModel, *, dtype: torch.dtype, device: torc
                     )
                 for window in sorted(layer_windows, key=lambda w: w or 0):
                     kwargs = {**layer_kwargs, **({"window_size": (window - 1, window - 1)} if window else {})}
-                    variants += _warm_rows(heads, kv_heads, head_dim, varlen=not softcap, **kwargs)
-        # One image reaches the dense call and several the varlen one, each image alone.
-        for heads, head_dim in sorted(non_causal_attention_calls(model, "flash_attention_4")):
-            variants += _warm_rows(heads, heads, head_dim, causal=False)
+                    variants += _enqueue_rows(heads, kv_heads, head_dim, varlen=not softcap, **kwargs)
+        # One image reaches the dense call and several the varlen one, each image alone; skip families whose image
+        # rows are refused, as their non-causal vision/audio towers never run.
+        family_spec = find_moe_family_spec_for_config(config)
+        if family_spec is None or family_spec.image_rows_refusal is None:
+            for heads, head_dim in sorted(non_causal_attention_calls(model, "flash_attention_4")):
+                variants += _enqueue_rows(heads, heads, head_dim, causal=False)
+        for unit in _rotated_for_local_rank(units):
+            unit()
         torch.cuda.synchronize()
         if is_global_main_process():
             logger.info(

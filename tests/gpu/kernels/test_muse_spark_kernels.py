@@ -848,15 +848,17 @@ def _check_route_sort_replay_and_chunked_moe():
 
 
 def _check_pinned_lazy_safetensors_loader():
-    """Shard-sorted double-buffered pinned H2D ``SafetensorsWeightLoader`` matches exact tensor values across multiple
-    shards, ``EXPERT_SHARD`` slicing, and tensors larger than one 32 MiB pinned chunk."""
+    """Direct ``libc.pread`` + bump-pointer packed quad-buffered pinned H2D ``SafetensorsWeightLoader`` matches exact
+    tensor values across large >64 MiB tensors, packed small tensors, dim-0 ``EXPERT_SHARD`` slicing (zero mmap
+    fallback), and dim-1 ``EXPERT_SHARD`` fallback."""
     torch.manual_seed(59)
     with tempfile.TemporaryDirectory() as tmpdir:
-        # 36M bf16 elements = 72 MiB (> 64 MiB quad-buffered pinned chunk) to exercise multi-threaded staging.
+        # 36M bf16 elements = 72 MiB (> 64 MiB quad-buffered pinned chunk) to exercise multi-threaded pread staging.
         big_bf16 = torch.randn(4096, 9216, dtype=torch.bfloat16)
         experts_bf16 = torch.randn(8, 64, 128, dtype=torch.bfloat16)
         router_fp32 = torch.randn(8, 128, dtype=torch.float32)
-        save_file({"big": big_bf16, "router": router_fp32}, os.path.join(tmpdir, "shard_a.safetensors"))
+        smalls = {f"small_{i}": torch.randn(37 + i, dtype=torch.bfloat16) for i in range(64)}
+        save_file({"big": big_bf16, "router": router_fp32, **smalls}, os.path.join(tmpdir, "shard_a.safetensors"))
         save_file({"experts": experts_bf16}, os.path.join(tmpdir, "shard_b.safetensors"))
 
         class _Shell(torch.nn.Module):
@@ -865,16 +867,20 @@ def _check_pinned_lazy_safetensors_loader():
                 self.big = torch.nn.Parameter(torch.empty((4096, 9216), device="meta", dtype=torch.bfloat16))
                 self.experts = torch.nn.Parameter(torch.empty((8, 64, 128), device="meta", dtype=torch.bfloat16))
                 self.router = torch.nn.Parameter(torch.empty((8, 128), device="meta", dtype=torch.float32))
+                for k, t in smalls.items():
+                    setattr(self, k, torch.nn.Parameter(torch.empty(t.shape, device="meta", dtype=torch.bfloat16)))
 
         shell = _Shell()
         weight_map = {
             "big": "shard_a.safetensors",
             "router": "shard_a.safetensors",
             "experts": "shard_b.safetensors",
+            **{k: "shard_a.safetensors" for k in smalls},
         }
         plans = [
             WeightPlan(WeightAction.REPLICATE, "shard_a.safetensors", "big", "big"),
             WeightPlan(WeightAction.REPLICATE, "shard_a.safetensors", "router", "router"),
+            *[WeightPlan(WeightAction.REPLICATE, "shard_a.safetensors", k, k) for k in smalls],
             WeightPlan(
                 WeightAction.EXPERT_SHARD,
                 "shard_b.safetensors",
@@ -887,13 +893,49 @@ def _check_pinned_lazy_safetensors_loader():
             ),
         ]
         loader = SafetensorsWeightLoader(tmpdir, weight_map, device="cuda:0")
+        opened_mmap: list[str] = []
+        orig_handle = loader._handle
+
+        def _spy_handle(shard_file: str):
+            opened_mmap.append(shard_file)
+            return orig_handle(shard_file)
+
+        loader._handle = _spy_handle
         loader.load_into_model(shell, plans, dtype=torch.bfloat16, keep_fp32=frozenset({"router"}))
 
+        assert not opened_mmap, f"direct pread path unexpectedly fell back to mmap safe_open: {opened_mmap}"
         assert shell.big.is_cuda and shell.experts.is_cuda and shell.router.is_cuda
         assert shell.router.dtype == torch.float32 and shell.big.dtype == torch.bfloat16
         assert torch.equal(shell.big.cpu(), big_bf16)
         assert torch.equal(shell.router.cpu(), router_fp32)
         assert torch.equal(shell.experts.cpu(), experts_bf16[2:6])
+        for k, ref in smalls.items():
+            got = getattr(shell, k)
+            assert got.is_cuda and torch.equal(got.cpu(), ref), k
+
+        # Also verify dim-1 EXPERT_SHARD falls back cleanly to safe_open + pinned H2D.
+        class _Dim1Shell(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.experts = torch.nn.Parameter(torch.empty((8, 64, 128), device="meta", dtype=torch.bfloat16))
+
+        dim1_shell = _Dim1Shell()
+        dim1_plans = [
+            WeightPlan(
+                WeightAction.EXPERT_SHARD,
+                "shard_b.safetensors",
+                "experts",
+                "experts",
+                shard_dim=1,
+                shard_start=16,
+                shard_end=48,
+                shard_total=64,
+            )
+        ]
+        SafetensorsWeightLoader(tmpdir, {"experts": "shard_b.safetensors"}, device="cuda:0").load_into_model(
+            dim1_shell, dim1_plans, dtype=torch.bfloat16
+        )
+        assert dim1_shell.experts.is_cuda and torch.equal(dim1_shell.experts.cpu(), experts_bf16[:, 16:48, :])
 
 
 def _check_flce_ignored_row_compaction():

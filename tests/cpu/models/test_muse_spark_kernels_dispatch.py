@@ -9,6 +9,7 @@ from functools import partial
 import pytest
 import torch
 from peft import LoraConfig, inject_adapter_in_model
+from safetensors.torch import save_file
 from torch import nn
 from torch.utils.checkpoint import checkpoint
 from transformers.models.muse_spark.configuration_muse_spark import MuseSparkTextConfig
@@ -21,10 +22,19 @@ from transformers.models.muse_spark.modeling_muse_spark import (
 )
 
 from halo.kernels import muse_spark as ms_kernels
+from halo.model_loading.lazy_safetensors.materialization import (
+    WeightAction,
+    WeightPlan,
+    _parse_shard_header,
+    _plan_byte_range,
+)
 from halo.models import kernel_warmups
+from halo.models.attention.backend_setup import _fa4_bwd_packable, _rotated_for_local_rank, warm_fa4_kernels
 from halo.models.families import muse_spark as family
 from halo.models.gradient_checkpointing import active_recompute_scope, scoped_checkpoint_func
+from tests.common.attention_stubs import install_compile_counting_cute
 from tests.common.models import TINY_MUSE_SPARK_TEXT_CONFIG
+from tests.common.tiny_models import TINY_MOE_VLM_FAMILIES, tiny_family_model
 
 KNOB = "HALO_MUSE_SPARK_KERNELS"
 
@@ -214,6 +224,65 @@ def test_fused_attn_proj_lora_cat_cast_out(monkeypatch):
     assert a_cat.dtype == torch.bfloat16
     assert torch.equal(a_cat, torch.cat((qa, ka, va, ga), dim=0).to(torch.bfloat16))
     assert len(outs) == 4 and outs[0].shape == (2, 4, 16)
+
+
+def test_fa4_warmup_skips_unreachable_muse_spark_towers_and_rotates_by_local_rank(monkeypatch):
+    """Muse Spark refuses image rows, so FA4 warmup skips its non-causal towers; rotating by LOCAL_RANK covers the
+    exact same kernel set while starting different ranks on distinct variants."""
+    assert _fa4_bwd_packable(128, 8, 128, has_sink=False) is True
+    assert _fa4_bwd_packable(16, 16, 128, has_sink=False) is False
+    assert _fa4_bwd_packable(128, 8, 128, has_sink=True) is False
+    assert _fa4_bwd_packable(128, 8, 256, has_sink=False) is False
+
+    monkeypatch.setenv("LOCAL_WORLD_SIZE", "4")
+    monkeypatch.setenv("LOCAL_RANK", "2")
+    assert _rotated_for_local_rank([0, 1, 2, 3, 4, 5, 6, 7]) == [4, 5, 6, 7, 0, 1, 2, 3]
+    assert ms_kernels._rotated_for_local_rank([0, 1, 2, 3]) == [2, 3, 0, 1]
+
+    model = tiny_family_model(TINY_MOE_VLM_FAMILIES["muse_spark"]).to(torch.bfloat16).train()
+    model.config._attn_implementation = "flash_attention_4"
+    for module in model.modules():
+        if hasattr(module, "config") and hasattr(module.config, "_attn_implementation"):
+            module.config._attn_implementation = "flash_attention_4"
+
+    monkeypatch.setenv("LOCAL_WORLD_SIZE", "4")
+    monkeypatch.setenv("LOCAL_RANK", "0")
+    cute_r0 = install_compile_counting_cute(monkeypatch)
+    warm_fa4_kernels(model, dtype=torch.bfloat16, device=torch.device("cpu"))
+    assert cute_r0.compiled and not any(not key.causal for key in cute_r0.compiled)
+
+    monkeypatch.setenv("LOCAL_RANK", "2")
+    cute_r2 = install_compile_counting_cute(monkeypatch)
+    warm_fa4_kernels(model, dtype=torch.bfloat16, device=torch.device("cpu"))
+    assert cute_r2.compiled == cute_r0.compiled
+    assert cute_r2.calls[0] != cute_r0.calls[0]
+
+
+def test_safetensors_header_byte_range_matches_direct_pread_layout(tmp_path):
+    """Direct byte-range parsing handles whole tensors and dim-0 expert slices and declines dim-1 slices."""
+    experts = torch.arange(8 * 4 * 6, dtype=torch.bfloat16).reshape(8, 4, 6)
+    bias = torch.randn(12, dtype=torch.float32)
+    shard = tmp_path / "shard.safetensors"
+    save_file({"experts": experts, "bias": bias}, str(shard))
+
+    header = _parse_shard_header(str(shard))
+    assert header is not None
+    whole = _plan_byte_range(header, "bias", WeightPlan(WeightAction.REPLICATE, "shard.safetensors", "bias", "bias"))
+    assert whole is not None and whole[1] == bias.numel() * 4
+
+    dim0_plan = WeightPlan(
+        WeightAction.EXPERT_SHARD, "shard.safetensors", "experts", "experts", shard_dim=0, shard_start=2, shard_end=5
+    )
+    dim0_rng = _plan_byte_range(header, "experts", dim0_plan)
+    assert dim0_rng is not None and dim0_rng[1] == 3 * 4 * 6 * 2
+    raw = shard.read_bytes()[dim0_rng[0] : dim0_rng[0] + dim0_rng[1]]
+    got = torch.frombuffer(bytearray(raw), dtype=torch.bfloat16).reshape(3, 4, 6)
+    assert torch.equal(got, experts[2:5])
+
+    dim1_plan = WeightPlan(
+        WeightAction.EXPERT_SHARD, "shard.safetensors", "experts", "experts", shard_dim=1, shard_start=1, shard_end=3
+    )
+    assert _plan_byte_range(header, "experts", dim1_plan) is None
 
 
 if __name__ == "__main__":
