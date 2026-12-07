@@ -4042,9 +4042,11 @@ def warm_muse_spark_kernels(
     *,
     warm_trainable: bool = True,
     warm_frozen: bool = True,
+    lora_rank: int = 32,
 ) -> None:
     """Compile every reachable Muse Spark Triton kernel forward and backward on one synthetic row. Rank-local; units
-    rotate by ``LOCAL_RANK`` so ranks sharing ``TRITON_CACHE_DIR`` compile distinct kernels in parallel."""
+    are split finely and rotated by ``LOCAL_RANK`` so ranks sharing ``TRITON_CACHE_DIR`` compile distinct kernels in
+    parallel."""
     units = []
 
     for hidden, eps in sorted(centered_layouts):
@@ -4163,18 +4165,21 @@ def warm_muse_spark_kernels(
         units.append(_warm_ffn_res)
 
     for n_q_heads, n_k_heads, head_dim, eps in sorted(attn_head_layouts):
+        # Split COS_BROADCAST=False (batch=1), COS_BROADCAST=True (batch=2), NoPE, o_gate bwd, and each o_lora split_h
+        # into separate rank-rotated units so 8 GPUs compile them in parallel instead of serially on one rank.
+        for batch in (1, 2):
 
-        def _warm_qk_rope(nq=n_q_heads, nk=n_k_heads, hd=head_dim, e=eps):
-            cos = torch.ones(1, 1, hd, device=device, dtype=dtype)
-            sin = torch.zeros(1, 1, hd, device=device, dtype=dtype)
-            # Warm both COS_BROADCAST=False (batch=1) and COS_BROADCAST=True (batch>1 with cos_batch=1).
-            for batch in (1, 2):
-                q = torch.zeros(batch, 1, nq, hd, device=device, dtype=dtype, requires_grad=True)
-                k = torch.zeros(batch, 1, nk, hd, device=device, dtype=dtype, requires_grad=True)
+            def _warm_qk_rope_b(b=batch, nq=n_q_heads, nk=n_k_heads, hd=head_dim, e=eps):
+                cos = torch.ones(1, 1, hd, device=device, dtype=dtype)
+                sin = torch.zeros(1, 1, hd, device=device, dtype=dtype)
+                q = torch.zeros(b, 1, nq, hd, device=device, dtype=dtype, requires_grad=True)
+                k = torch.zeros(b, 1, nk, hd, device=device, dtype=dtype, requires_grad=True)
                 q_out_o, k_out_o = qk_rms_norm_rope_bthd(q, k, cos, sin, e, 1.0, orthogonal_rope=True)
                 torch.autograd.grad((q_out_o, k_out_o), (q, k), (torch.ones_like(q_out_o), torch.ones_like(k_out_o)))
                 with torch.no_grad():
                     qk_rms_norm_rope_bthd(q, k, cos, sin, e, 1.0, orthogonal_rope=True)
+
+            units.append(_warm_qk_rope_b)
 
         def _warm_qk_nope(nq=n_q_heads, nk=n_k_heads, hd=head_dim, e=eps):
             q = torch.zeros(1, 1, nq, hd, device=device, dtype=dtype, requires_grad=True)
@@ -4184,21 +4189,32 @@ def warm_muse_spark_kernels(
             with torch.no_grad():
                 qk_rms_norm_rope_bthd(q, k, None, None, e, 1.0)
 
-        def _warm_o_gate(nq=n_q_heads, hd=head_dim, e=eps):
+        def _warm_o_gate_base(nq=n_q_heads, hd=head_dim, e=eps):
             q = torch.zeros(1, 1, nq, hd, device=device, dtype=dtype, requires_grad=True)
             g = torch.zeros(1, 1, nq, hd, device=device, dtype=dtype, requires_grad=True)
             og_out = rms_norm_sigmoid_gate(q, g, e)
             torch.autograd.grad(og_out, (q, g), torch.ones_like(og_out))
-            if dtype in (torch.bfloat16, torch.float16) and 16 <= hd <= 128 and (hd & (hd - 1)) == 0:
-                a_w = torch.zeros(32, nq * hd, device=device, dtype=dtype)
-                # Warm only the split_h choices _select_o_lora_split_h can emit; backward shares _RMSNormSigmoidGate's.
-                splits = sorted({_select_o_lora_split_h(1024, nq), _select_o_lora_split_h(8192, nq)})
-                for split_h in splits:
-                    rms_norm_sigmoid_gate_lora_a(q, g, a_w, e, split_h=split_h)
-                    with torch.no_grad():
-                        rms_norm_sigmoid_gate_lora_a(q, g, a_w, e, split_h=split_h)
 
-        units.extend((_warm_qk_rope, _warm_qk_nope, _warm_o_gate))
+        units.extend((_warm_qk_nope, _warm_o_gate_base))
+        if (
+            warm_frozen
+            and dtype in (torch.bfloat16, torch.float16)
+            and 16 <= head_dim <= 128
+            and (head_dim & (head_dim - 1)) == 0
+            and 1 <= lora_rank <= 128
+        ):
+            splits = sorted({_select_o_lora_split_h(1024, n_q_heads), _select_o_lora_split_h(8192, n_q_heads)})
+            for split_h in splits:
+
+                def _warm_o_lora_split(sh=split_h, nq=n_q_heads, hd=head_dim, e=eps, r=lora_rank):
+                    q = torch.zeros(1, 1, nq, hd, device=device, dtype=dtype, requires_grad=True)
+                    g = torch.zeros(1, 1, nq, hd, device=device, dtype=dtype, requires_grad=True)
+                    a_w = torch.zeros(r, nq * hd, device=device, dtype=dtype)
+                    rms_norm_sigmoid_gate_lora_a(q, g, a_w, e, split_h=sh)
+                    with torch.no_grad():
+                        rms_norm_sigmoid_gate_lora_a(q, g, a_w, e, split_h=sh)
+
+                units.append(_warm_o_lora_split)
 
     for unit in _rotated_for_local_rank(units):
         unit()

@@ -49,11 +49,12 @@ from halo.models.attention.backend_setup import (
     start_async_flash_mask_check,
 )
 from halo.models.attention.inkling2_relative_flex import scoped_mask_probe, scoped_text_only_input_ids
-from halo.models.families.muse_glimmer import uses_muse_glimmer_kernels
+from halo.models.families.muse_glimmer import scoped_unpad_logits_to_keep, uses_muse_glimmer_kernels
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.head_transform import HeadTransform, resolve_head_transform, resolve_head_transform_spec
 from halo.models.introspection.config_access import get_config_field
 from halo.models.introspection.unwrapping import base_transformers_model
+from halo.models.kernel_warmups import current_warmup_hints, register_kernel_warmup
 from halo.models.upstream.upstream_guard import resolve_cache_name, takes_legacy_cache_names
 
 # Captured before any patch so the CPU / unsupported-kwarg fallback below cannot recurse.
@@ -995,7 +996,10 @@ def _softcap_scale_ce_kernel(
         # in Pass 1 (skipping column y to keep the post-reduction scalar write 100% PTX race-free without a fence),
         # store inv_d = 1 / d for backward row scaling, and eliminate Pass 2 completely (-33% HBM, -50% SFU).
         d_vec = tl.zeros((BLOCK_SIZE,), dtype=tl.float32)
-        if RETURN_TOKEN_ACCURACY:
+        if RETURN_PREDICTED_TOKENS:
+            best_val_vec = tl.full((BLOCK_SIZE,), -float("inf"), dtype=tl.float32)
+            best_idx_vec = tl.zeros((BLOCK_SIZE,), dtype=tl.int32)
+        elif RETURN_TOKEN_ACCURACY:
             beaten_vec = tl.zeros((BLOCK_SIZE,), dtype=tl.int1)
         for start in range(0, full_end, BLOCK_SIZE):
             tile_ptr = row_ptr + start
@@ -1009,7 +1013,11 @@ def _softcap_scale_ce_kernel(
                 tl.store(tile_ptr + offs, u, mask=offs != (y - start))
             else:
                 tl.store(tile_ptr + offs, u)
-            if RETURN_TOKEN_ACCURACY:
+            if RETURN_PREDICTED_TOKENS:
+                better = x_eff > best_val_vec
+                best_val_vec = tl.where(better, x_eff, best_val_vec)
+                best_idx_vec = tl.where(better, start + offs, best_idx_vec)
+            elif RETURN_TOKEN_ACCURACY:
                 if start + BLOCK_SIZE <= y:
                     tile_beaten = x_eff >= x_y_eff_log2
                 elif start < y:
@@ -1030,7 +1038,11 @@ def _softcap_scale_ce_kernel(
             if (y >= start) & (y < start + BLOCK_SIZE):
                 store_mask = store_mask & (offs != (y - start))
             tl.store(tile_ptr + offs, u, mask=store_mask)
-            if RETURN_TOKEN_ACCURACY:
+            if RETURN_PREDICTED_TOKENS:
+                better = valid_mask & (x_eff > best_val_vec)
+                best_val_vec = tl.where(better, x_eff, best_val_vec)
+                best_idx_vec = tl.where(better, start + offs, best_idx_vec)
+            elif RETURN_TOKEN_ACCURACY:
                 if start + BLOCK_SIZE <= y:
                     tile_beaten = valid_mask & (x_eff >= x_y_eff_log2)
                 elif start < y:
@@ -1042,11 +1054,17 @@ def _softcap_scale_ce_kernel(
                 beaten_vec = beaten_vec | tile_beaten
         d = tl.sum(d_vec, axis=0)
         lse_log2 = tl.math.log2(d)
-        y_beaten = (
-            (x_y_eff_log2 != x_y_eff_log2) | (tl.max(beaten_vec.to(tl.int32), axis=0) != 0)
-            if RETURN_TOKEN_ACCURACY
-            else tl.full((), False, dtype=tl.int1)
-        )
+        if RETURN_PREDICTED_TOKENS:
+            row_max = tl.max(best_val_vec, axis=0)
+            min_idx = tl.min(tl.where(best_val_vec == row_max, best_idx_vec, 2147483647), axis=0)
+            arg_best = tl.where(row_max > -float("inf"), min_idx, 0).to(tl.int64)
+            y_beaten = tl.full((), False, dtype=tl.int1)
+        else:
+            y_beaten = (
+                (x_y_eff_log2 != x_y_eff_log2) | (tl.max(beaten_vec.to(tl.int32), axis=0) != 0)
+                if RETURN_TOKEN_ACCURACY
+                else tl.full((), False, dtype=tl.int1)
+            )
         e_y = tl.math.exp2(x_y_eff_log2)
         u_y = ((e_y - d) * (1.0 - t_y * t_y)).to(x_dtype)
         tl.store(row_ptr + y, u_y)
@@ -1055,7 +1073,10 @@ def _softcap_scale_ce_kernel(
         # |softcap_log2 * tanh(z)| <= 60 * log2(e) = 86.562; sum over <= 2^24 cols lies in [2^-86.56, 2^110.56],
         # strictly normal in fp32 (zero overflow/subnormal risk), cutting 50 cross-warp barriers down to 1 or 2.
         d_vec = tl.zeros((BLOCK_SIZE,), dtype=tl.float32)
-        if RETURN_TOKEN_ACCURACY:
+        if RETURN_PREDICTED_TOKENS:
+            best_val_vec = tl.full((BLOCK_SIZE,), -float("inf"), dtype=tl.float32)
+            best_idx_vec = tl.zeros((BLOCK_SIZE,), dtype=tl.int32)
+        elif RETURN_TOKEN_ACCURACY:
             beaten_vec = tl.zeros((BLOCK_SIZE,), dtype=tl.int1)
         for start in range(0, full_end, BLOCK_SIZE):
             tile_ptr = row_ptr + start
@@ -1066,7 +1087,11 @@ def _softcap_scale_ce_kernel(
             )
             x_eff = softcap_log2 * _fast_tanh(x * inv_softcap)
             d_vec += tl.math.exp2(x_eff)
-            if RETURN_TOKEN_ACCURACY:
+            if RETURN_PREDICTED_TOKENS:
+                better = x_eff > best_val_vec
+                best_val_vec = tl.where(better, x_eff, best_val_vec)
+                best_idx_vec = tl.where(better, start + offs, best_idx_vec)
+            elif RETURN_TOKEN_ACCURACY:
                 if start + BLOCK_SIZE <= y:
                     tile_beaten = x_eff >= x_y_eff_log2
                 elif start < y:
@@ -1084,7 +1109,11 @@ def _softcap_scale_ce_kernel(
             )
             x_eff = softcap_log2 * _fast_tanh(x * inv_softcap)
             d_vec += tl.where(mask, tl.math.exp2(x_eff), 0.0)
-            if RETURN_TOKEN_ACCURACY:
+            if RETURN_PREDICTED_TOKENS:
+                better = mask & (x_eff > best_val_vec)
+                best_val_vec = tl.where(better, x_eff, best_val_vec)
+                best_idx_vec = tl.where(better, full_end + offs, best_idx_vec)
+            elif RETURN_TOKEN_ACCURACY:
                 if full_end + BLOCK_SIZE <= y:
                     tile_beaten = mask & (x_eff >= x_y_eff_log2)
                 elif full_end < y:
@@ -1094,11 +1123,17 @@ def _softcap_scale_ce_kernel(
                 beaten_vec = beaten_vec | tile_beaten
         d = tl.sum(d_vec, axis=0)
         lse_log2 = tl.math.log2(d)
-        y_beaten = (
-            (x_y_eff_log2 != x_y_eff_log2) | (tl.max(beaten_vec.to(tl.int32), axis=0) != 0)
-            if RETURN_TOKEN_ACCURACY
-            else tl.full((), False, dtype=tl.int1)
-        )
+        if RETURN_PREDICTED_TOKENS:
+            row_max = tl.max(best_val_vec, axis=0)
+            min_idx = tl.min(tl.where(best_val_vec == row_max, best_idx_vec, 2147483647), axis=0)
+            arg_best = tl.where(row_max > -float("inf"), min_idx, 0).to(tl.int64)
+            y_beaten = tl.full((), False, dtype=tl.int1)
+        else:
+            y_beaten = (
+                (x_y_eff_log2 != x_y_eff_log2) | (tl.max(beaten_vec.to(tl.int32), axis=0) != 0)
+                if RETURN_TOKEN_ACCURACY
+                else tl.full((), False, dtype=tl.int1)
+            )
     else:
         m = -float("inf")
         d = 0.0
@@ -1149,7 +1184,11 @@ def _softcap_scale_ce_kernel(
 
     tl.store(loss_ptr + row * loss_stride, (lse_log2 - x_y_eff_log2) * _LN2)
     if RETURN_TOKEN_ACCURACY:
-        acc_val = tl.where(arg_best == y, 1.0, 0.0) if RETURN_PREDICTED_TOKENS else tl.where(y_beaten, 0.0, 1.0)
+        acc_val = (
+            tl.where((arg_best == y) & (x_y_eff_log2 == x_y_eff_log2), 1.0, 0.0)
+            if RETURN_PREDICTED_TOKENS
+            else tl.where(y_beaten, 0.0, 1.0)
+        )
         tl.store(token_accuracy_ptr + row * token_accuracy_stride, acc_val)
     if RETURN_PREDICTED_TOKENS:
         tl.store(predicted_tokens_ptr + row * predicted_tokens_stride, arg_best)
@@ -1679,11 +1718,11 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
                 softcap is not None
                 and 0.0 < softcap_val <= 60.0
                 and 0 < valid_cols <= 16_777_216
-                and not return_predicted_tokens
                 and math.isfinite(logit_scale)
             )
             single_pass_unnorm = (
                 bounded_softcap
+                and not return_predicted_tokens
                 and softcap_val <= 45.0
                 and valid_cols <= (1 << 20)
                 and needs_any_grad
@@ -2847,6 +2886,7 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
     :func:`fused_head_ce_sum`. ``router_aux_loss_in_head`` refuses ``output_router_logits``, since nothing would add
     that term to the objective. ``fp32_logits`` casts the logits of a forward that returns them before softcap, as the
     family's own head does."""
+    register_kernel_warmup(warm_softcap_ce_kernels)
 
     @takes_legacy_cache_names
     def lce_forward(
@@ -2963,7 +3003,16 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
             and kwargs.get("pixel_values") is None
             and kwargs.get("pixel_values_videos") is None
         )
-        with scoped_text_only_input_ids(text_only_input_ids), scoped_mask_probe(mask_probe):
+        unpad_keep = (
+            logits_to_keep
+            if (labels is None and shift_labels is None and isinstance(logits_to_keep, int) and logits_to_keep > 0)
+            else 0
+        )
+        with (
+            scoped_text_only_input_ids(text_only_input_ids),
+            scoped_mask_probe(mask_probe),
+            scoped_unpad_logits_to_keep(unpad_keep),
+        ):
             outputs = self.model(
                 input_ids=input_ids,
                 attention_mask=attention_mask,
@@ -3184,6 +3233,7 @@ def build_cuda_only_wrapper_lce_forward(orig_forward: Callable) -> Callable:
 def apply_muse_glimmer_cuda_head_patch() -> None:
     """Idempotently install the CUDA-only fused head loss / scale+softcap wrapper on
     ``MuseGlimmerForConditionalGeneration``."""
+    register_kernel_warmup(warm_softcap_ce_kernels)
     cls = modeling_muse_glimmer.MuseGlimmerForConditionalGeneration
     if getattr(cls.forward, _MUSE_GLIMMER_CUDA_HEAD_PATCHED_ATTR, False):
         return
@@ -3331,3 +3381,102 @@ def head_token_ce_sum(model: nn.Module, *, fused: bool) -> Callable[..., torch.T
         return chunked_token_sum(functools.partial(chunk_ce, frozen_head), hidden, targets, chunk_rows)
 
     return score
+
+
+def _rotated_flce_units(items: list) -> list:
+    if len(items) <= 1:
+        return items
+    try:
+        local_rank = int(os.environ.get("LOCAL_RANK", "0"))
+    except ValueError:
+        local_rank = 0
+    try:
+        local_world = int(os.environ.get("LOCAL_WORLD_SIZE", "0"))
+    except ValueError:
+        local_world = 0
+    if local_world <= 1:
+        return items
+    shift = ((local_rank % local_world) * len(items)) // local_world
+    return items[shift:] + items[:shift]
+
+
+def warm_softcap_ce_kernels(model: nn.Module) -> None:
+    """Rank-rotated load-time warm-up of softcapped FLCE and ``fused_scale_softcap`` Triton kernels so Step 1 does not
+    cold-compile them in lockstep across ranks. Rank-local, no collective."""
+    if not torch.cuda.is_available():
+        return
+    base = base_transformers_model(model)
+    try:
+        transform = resolve_head_transform(base)
+    except (TypeError, ValueError):
+        return
+    if transform.softcap is None or not (0.0 < float(transform.softcap) <= 60.0):
+        return
+    head = base.get_output_embeddings()
+    w = getattr(head, "weight", None)
+    if w is None or w.is_meta or w.ndim != 2 or w.dtype not in (torch.bfloat16, torch.float16, torch.float32):
+        return
+    hints = current_warmup_hints()
+    allow_cpu_staged = hints.use_peft is not None or hints.has_images is not None or hints.needs_varlen is not None
+    if not w.is_cuda and not allow_cpu_staged:
+        return
+    device = w.device if w.is_cuda else torch.device(f"cuda:{torch.cuda.current_device()}")
+    dtype = w.dtype
+    vocab_size = int(w.shape[0])
+    if vocab_size < 1:
+        return
+    softcap = float(transform.softcap)
+    logit_scale = 1.0 if transform.logit_scale is None else float(transform.logit_scale)
+    can_single_pass = softcap <= 45.0 and vocab_size <= (1 << 20) and dtype in (torch.bfloat16, torch.float32)
+    warm_frozen = hints.use_peft is not False and can_single_pass
+    warm_trainable = hints.use_peft is not True or not can_single_pass
+
+    units: list[Callable[[], None]] = []
+    if warm_frozen:
+        v_sp = min(_SOFTCAP_CE_SINGLE_PASS_BLOCK_SIZE, triton.next_power_of_2(vocab_size))
+
+        def _warm_single_pass(v=v_sp, sc=softcap, ls=logit_scale, dev=device, dt=dtype):
+            x = torch.zeros((4, 64), device=dev, dtype=dt, requires_grad=True)
+            wt = torch.zeros((v, 64), device=dev, dtype=dt)
+            y = torch.tensor([-100, 0, min(1, v - 1), min(2, v - 1)], device=dev, dtype=torch.long)
+            for ret_acc in (False, True):
+                loss, _, _ = _SyncFreeFusedLinearCrossEntropy.apply(
+                    x, wt, y, None, LABEL_IGNORE_INDEX, "mean", sc, torch.float32, ret_acc, False, ls
+                )
+                torch.autograd.grad(loss, (x,))
+
+        units.append(_warm_single_pass)
+
+    if warm_trainable:
+        v_bd = min(_SOFTCAP_CE_BLOCK_SIZE, triton.next_power_of_2(vocab_size))
+
+        def _warm_bounded(v=v_bd, sc=softcap, ls=logit_scale, dev=device, dt=dtype):
+            x = torch.zeros((4, 64), device=dev, dtype=dt, requires_grad=True)
+            wt = torch.zeros((v, 64), device=dev, dtype=dt, requires_grad=True)
+            y = torch.tensor([-100, 0, min(1, v - 1), min(2, v - 1)], device=dev, dtype=torch.long)
+            for reduction, ret_acc, ret_pred in (
+                ("mean", False, False),
+                ("mean", True, False),
+                ("sum", False, True),
+            ):
+                loss, _, _ = _SyncFreeFusedLinearCrossEntropy.apply(
+                    x, wt, y, None, LABEL_IGNORE_INDEX, reduction, sc, torch.float32, ret_acc, ret_pred, ls
+                )
+                torch.autograd.grad(loss, (x, wt))
+
+        units.append(_warm_bounded)
+
+    if logit_scale != 1.0:
+
+        def _warm_scale_softcap(sc=softcap, ls=logit_scale, dev=device, dt=dtype):
+            z = torch.zeros((2, 64), device=dev, dtype=dt, requires_grad=True)
+            out = fused_scale_softcap(z, ls, sc, inplace=False)
+            torch.autograd.grad(out.sum(), (z,))
+            z2 = torch.zeros((2, 64), device=dev, dtype=dt, requires_grad=True)
+            out2 = fused_scale_softcap(z2 * 1.0, ls, sc, inplace=True)
+            torch.autograd.grad(out2.sum(), (z2,))
+
+        units.append(_warm_scale_softcap)
+
+    for unit in _rotated_flce_units(units):
+        unit()

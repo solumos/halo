@@ -38,7 +38,7 @@ from halo.models.attention.backend_setup import (
     resolve_direct_flash_call,
 )
 from halo.models.gradient_checkpointing import active_recompute_scope, patch_layer_forward
-from halo.models.kernel_warmups import register_kernel_warmup
+from halo.models.kernel_warmups import current_warmup_hints, register_kernel_warmup
 from halo.models.upstream.upstream_guard import takes_legacy_cache_names, verify_upstream_parameters
 from halo.runtime.ranks import is_global_main_process
 
@@ -1120,8 +1120,8 @@ def _install_rng_free_ckpt(layer: nn.Module) -> None:
 def _resolve_synthesized_rotary(
     model: nn.Module, inputs_embeds: torch.Tensor
 ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
-    """Return ``(position_ids, (cos, sin))`` for ``position_ids=None``, caching the last ``(seq_len, device, dtype)``
-    entry when ``rotary_emb`` is an unhooked ``MuseSparkTextRotaryEmbedding`` with immutable ``inv_freq``."""
+    """Return ``(position_ids, (cos, sin))`` for ``position_ids=None``, caching the high-water ``(max_seq_len,
+    device, dtype)`` entry and slicing ``[:, :seq_len]`` for shorter variable-length batches."""
     seq_len = inputs_embeds.shape[1]
     device = inputs_embeds.device
     dtype = inputs_embeds.dtype
@@ -1141,7 +1141,6 @@ def _resolve_synthesized_rotary(
     key = None
     if can_cache:
         key = (
-            seq_len,
             device,
             dtype,
             inv_freq.data_ptr(),
@@ -1150,9 +1149,18 @@ def _resolve_synthesized_rotary(
         )
         cached = getattr(model, _ROTARY_CACHE_ATTR, None)
         if cached is not None and cached[0] == key:
-            _, pos_ids, pos_ver, cos, cos_ver, sin, sin_ver = cached
-            if pos_ids._version == pos_ver and cos._version == cos_ver and sin._version == sin_ver:
-                return pos_ids, (cos, sin)
+            _, cached_len, pos_ids, pos_ver, cos, cos_ver, sin, sin_ver = cached
+            if (
+                seq_len <= cached_len
+                and pos_ids._version == pos_ver
+                and cos._version == cos_ver
+                and sin._version == sin_ver
+            ):
+                if seq_len == cached_len:
+                    return pos_ids, (cos, sin)
+                pos_slice = pos_ids[:, :seq_len]
+                mark_unpacked_position_ids(pos_slice)
+                return pos_slice, (cos[:, :seq_len], sin[:, :seq_len])
 
     position_ids = torch.arange(seq_len, device=device).unsqueeze(0)
     mark_unpacked_position_ids(position_ids)
@@ -1160,8 +1168,8 @@ def _resolve_synthesized_rotary(
     if (
         can_cache
         and getattr(rotary_emb, "inv_freq", None) is inv_freq
-        and inv_freq.data_ptr() == key[3]
-        and inv_freq._version == key[4]
+        and inv_freq.data_ptr() == key[2]
+        and inv_freq._version == key[3]
         and isinstance(position_embeddings, tuple)
         and len(position_embeddings) == 2
         and isinstance(position_embeddings[0], torch.Tensor)
@@ -1176,7 +1184,7 @@ def _resolve_synthesized_rotary(
         setattr(
             model,
             _ROTARY_CACHE_ATTR,
-            (key, position_ids, position_ids._version, cos, cos._version, sin, sin._version),
+            (key, seq_len, position_ids, position_ids._version, cos, cos._version, sin, sin._version),
         )
     return position_ids, position_embeddings
 
@@ -1285,10 +1293,25 @@ def warm_muse_spark(model: nn.Module) -> None:
     mid-run. Rank-local, no collective; a no-op with the knob off."""
     if not uses_muse_spark_kernels() or not torch.cuda.is_available():
         return
+    hints = current_warmup_hints()
+    allow_cpu_staged = hints.use_peft is not None or hints.has_images is not None or hints.needs_varlen is not None
+    default_dev: torch.device | None = None
     by_device: dict[tuple[torch.device, torch.dtype], tuple[set, set, set, set, set, set, set]] = {}
 
     def _bucket(device: torch.device, dtype: torch.dtype):
         return by_device.setdefault((device, dtype), (set(), set(), set(), set(), set(), set(), set()))
+
+    def _target_dev(tensor: torch.Tensor) -> torch.device | None:
+        nonlocal default_dev
+        if tensor.is_meta:
+            return None
+        if tensor.is_cuda:
+            return tensor.device
+        if not allow_cpu_staged:
+            return None
+        if default_dev is None:
+            default_dev = torch.device(f"cuda:{torch.cuda.current_device()}")
+        return default_dev
 
     # Identify norms and gates that decoder layers always run through a fused kernel, so standalone fallback kernels
     # are not needlessly compiled on cold startup.
@@ -1296,17 +1319,21 @@ def warm_muse_spark(model: nn.Module) -> None:
     for module in model.modules():
         if isinstance(module, modeling_muse_spark.MuseSparkTextDecoderLayer):
             attn_gate = module.post_attention_residual_gate.gate
-            if attn_gate.is_cuda and attn_gate.dtype in _SUPPORTED_DTYPES and _is_plain_tensor(attn_gate):
+            if (
+                attn_gate.dtype in _SUPPORTED_DTYPES
+                and _is_plain_tensor(attn_gate)
+                and (dev := _target_dev(attn_gate)) is not None
+            ):
                 fused_submodules.add(id(module.post_attention_residual_gate))
                 pre_w = getattr(module.pre_feedforward_layernorm, "weight", None)
                 if (
                     attn_gate.numel() <= MAX_SINGLE_PASS_NORM
                     and pre_w is not None
-                    and pre_w.is_cuda
+                    and not pre_w.is_meta
                     and pre_w.dtype == attn_gate.dtype
                     and _is_plain_tensor(pre_w)
                 ):
-                    _bucket(attn_gate.device, attn_gate.dtype)[6].add(
+                    _bucket(dev, attn_gate.dtype)[6].add(
                         (
                             attn_gate.numel(),
                             float(module.post_attention_residual_gate.temperature),
@@ -1316,7 +1343,7 @@ def warm_muse_spark(model: nn.Module) -> None:
                         )
                     )
                 else:
-                    _bucket(attn_gate.device, attn_gate.dtype)[3].add(
+                    _bucket(dev, attn_gate.dtype)[3].add(
                         (
                             attn_gate.numel(),
                             float(module.post_attention_residual_gate.temperature),
@@ -1327,17 +1354,17 @@ def warm_muse_spark(model: nn.Module) -> None:
             ffn_gate = module.post_feedforward_residual_gate.gate
             ffn_w = getattr(module.post_feedforward_layernorm, "weight", None)
             if (
-                ffn_gate.is_cuda
-                and ffn_gate.dtype in _SUPPORTED_DTYPES
+                ffn_gate.dtype in _SUPPORTED_DTYPES
                 and _is_plain_tensor(ffn_gate)
                 and ffn_w is not None
-                and ffn_w.is_cuda
+                and not ffn_w.is_meta
                 and ffn_w.dtype == ffn_gate.dtype
                 and _is_plain_tensor(ffn_w)
+                and (dev := _target_dev(ffn_gate)) is not None
             ):
                 fused_submodules.add(id(module.post_feedforward_residual_gate))
                 fused_submodules.add(id(module.post_feedforward_layernorm))
-                _bucket(ffn_gate.device, ffn_gate.dtype)[4].add(
+                _bucket(dev, ffn_gate.dtype)[4].add(
                     (
                         ffn_gate.numel(),
                         float(module.post_feedforward_residual_gate.temperature),
@@ -1353,8 +1380,9 @@ def warm_muse_spark(model: nn.Module) -> None:
             if (
                 q_weight is not None
                 and k_weight is not None
-                and q_weight.is_cuda
+                and not k_weight.is_meta
                 and q_weight.dtype in _SUPPORTED_DTYPES
+                and (dev := _target_dev(q_weight)) is not None
             ):
                 mesh = getattr(q_weight, "device_mesh", None)
                 mesh_dims = getattr(mesh, "mesh_dim_names", None) or ()
@@ -1362,56 +1390,71 @@ def warm_muse_spark(model: nn.Module) -> None:
                 n_q = q_weight.shape[0] // (module.head_dim * tp_size)
                 n_k = k_weight.shape[0] // (module.head_dim * tp_size)
                 if n_q > 0 and n_k > 0:
-                    _bucket(q_weight.device, q_weight.dtype)[5].add(
-                        (n_q, n_k, module.head_dim, float(module.qk_norm.eps))
-                    )
+                    _bucket(dev, q_weight.dtype)[5].add((n_q, n_k, module.head_dim, float(module.qk_norm.eps)))
 
     for module in model.modules():
         if id(module) in fused_submodules:
             continue
         if isinstance(module, modeling_muse_spark.MuseSparkTextCenteredRMSNorm):
             param = module.weight
-            if param.is_cuda and param.dtype in _SUPPORTED_DTYPES and _is_plain_tensor(param):
-                _bucket(param.device, param.dtype)[0].add((param.numel(), float(module.eps)))
+            if (
+                param.dtype in _SUPPORTED_DTYPES
+                and _is_plain_tensor(param)
+                and (dev := _target_dev(param)) is not None
+            ):
+                _bucket(dev, param.dtype)[0].add((param.numel(), float(module.eps)))
         elif isinstance(module, modeling_muse_spark.MuseSparkTextInputScaledRMSNorm):
             param = module.weight
-            if param.is_cuda and param.dtype in _SUPPORTED_DTYPES and _is_plain_tensor(param):
-                _bucket(param.device, param.dtype)[1].add((param.numel(), float(module.eps)))
+            if (
+                param.dtype in _SUPPORTED_DTYPES
+                and _is_plain_tensor(param)
+                and (dev := _target_dev(param)) is not None
+            ):
+                _bucket(dev, param.dtype)[1].add((param.numel(), float(module.eps)))
         elif isinstance(module, modeling_muse_spark.MuseSparkResidualGate):
             param = module.gate
-            if param.is_cuda and param.dtype in _SUPPORTED_DTYPES and _is_plain_tensor(param):
-                _bucket(param.device, param.dtype)[2].add(
-                    (param.numel(), float(module.temperature), float(module.eps))
-                )
+            if (
+                param.dtype in _SUPPORTED_DTYPES
+                and _is_plain_tensor(param)
+                and (dev := _target_dev(param)) is not None
+            ):
+                _bucket(dev, param.dtype)[2].add((param.numel(), float(module.temperature), float(module.eps)))
     for (device, dtype), (centered, input_scaled, residual, attn_res, ffn_res, attn_heads, attn_res_pre_ffn) in sorted(
         by_device.items(), key=str
     ):
-        has_trainable_norm = any(
-            getattr(m, "weight", getattr(m, "gate", None)).requires_grad
-            for m in model.modules()
-            if isinstance(
-                m,
-                (
-                    modeling_muse_spark.MuseSparkTextCenteredRMSNorm,
-                    modeling_muse_spark.MuseSparkTextInputScaledRMSNorm,
-                    modeling_muse_spark.MuseSparkResidualGate,
-                ),
+        if hints.use_peft is True:
+            warm_trainable, warm_frozen = False, True
+        elif hints.use_peft is False:
+            warm_trainable, warm_frozen = True, False
+        else:
+            has_trainable_norm = any(
+                getattr(m, "weight", getattr(m, "gate", None)).requires_grad
+                for m in model.modules()
+                if isinstance(
+                    m,
+                    (
+                        modeling_muse_spark.MuseSparkTextCenteredRMSNorm,
+                        modeling_muse_spark.MuseSparkTextInputScaledRMSNorm,
+                        modeling_muse_spark.MuseSparkResidualGate,
+                    ),
+                )
+                and getattr(m, "weight", getattr(m, "gate", None)) is not None
             )
-            and getattr(m, "weight", getattr(m, "gate", None)) is not None
-        )
-        has_frozen_norm = any(
-            not getattr(m, "weight", getattr(m, "gate", None)).requires_grad
-            for m in model.modules()
-            if isinstance(
-                m,
-                (
-                    modeling_muse_spark.MuseSparkTextCenteredRMSNorm,
-                    modeling_muse_spark.MuseSparkTextInputScaledRMSNorm,
-                    modeling_muse_spark.MuseSparkResidualGate,
-                ),
+            has_frozen_norm = any(
+                not getattr(m, "weight", getattr(m, "gate", None)).requires_grad
+                for m in model.modules()
+                if isinstance(
+                    m,
+                    (
+                        modeling_muse_spark.MuseSparkTextCenteredRMSNorm,
+                        modeling_muse_spark.MuseSparkTextInputScaledRMSNorm,
+                        modeling_muse_spark.MuseSparkResidualGate,
+                    ),
+                )
+                and getattr(m, "weight", getattr(m, "gate", None)) is not None
             )
-            and getattr(m, "weight", getattr(m, "gate", None)) is not None
-        )
+            warm_trainable = has_trainable_norm or not has_frozen_norm
+            warm_frozen = has_frozen_norm or not has_trainable_norm
         warm_muse_spark_kernels(
             device,
             dtype,
@@ -1423,8 +1466,9 @@ def warm_muse_spark(model: nn.Module) -> None:
             ffn_res,
             attn_heads,
             attn_res_pre_ffn,
-            warm_trainable=has_trainable_norm or not has_frozen_norm,
-            warm_frozen=has_frozen_norm or not has_trainable_norm,
+            warm_trainable=warm_trainable,
+            warm_frozen=warm_frozen,
+            lora_rank=hints.lora_rank or 32,
         )
 
 

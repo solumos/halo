@@ -17,7 +17,7 @@ from halo.kernels.fused_glu import GluCombine, fused_glu_enabled
 from halo.kernels.triton_launch import launch_triton_kernel, try_direct_launch
 
 _SUPPORTED_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
-_SIGMOID_BLOCK = 2048
+_SIGMOID_BLOCK = 4096
 
 
 @triton.jit
@@ -720,6 +720,16 @@ def fused_sigmoid_gate_mul(attn_output: torch.Tensor, gate_logits: torch.Tensor)
     return _FusedSigmoidGateMul.apply(attn_output, gate_logits)
 
 
+def warm_sigmoid_gate_mul_kernel(device: torch.device, dtype: torch.dtype) -> None:
+    """Precompile only the fused sigmoid-gate-mul kernel (fwd + bwd) without compiling Inkling 2's softcapped SwiGLU."""
+    if device.type != "cuda" or dtype not in _SUPPORTED_DTYPES:
+        return
+    with torch.enable_grad():
+        a = torch.zeros((2, 16), device=device, dtype=dtype, requires_grad=True)
+        gl = torch.zeros((2, 16), device=device, dtype=dtype, requires_grad=True)
+        torch.autograd.grad(fused_sigmoid_gate_mul(a, gl).sum(), (a, gl))
+
+
 def warm_inkling2_glu_kernels(device: torch.device, dtype: torch.dtype) -> None:
     """Precompile Inkling 2's softcapped SwiGLU and sigmoid-gate-mul kernels (fwd + bwd) at load."""
     if device.type != "cuda" or dtype not in _SUPPORTED_DTYPES:
@@ -732,6 +742,4 @@ def warm_inkling2_glu_kernels(device: torch.device, dtype: torch.dtype) -> None:
                 torch.autograd.grad(fused_softcapped_swiglu(g, u, 4.0, 25.0).sum(), gu)
                 gu_p = torch.zeros((2, 2 * cols), device=device, dtype=dtype, requires_grad=True)
                 torch.autograd.grad(fused_packed_softcapped_swiglu(gu_p, 4.0, 25.0).sum(), gu_p)
-        a = torch.zeros((2, 16), device=device, dtype=dtype, requires_grad=True)
-        gl = torch.zeros((2, 16), device=device, dtype=dtype, requires_grad=True)
-        torch.autograd.grad(fused_sigmoid_gate_mul(a, gl).sum(), (a, gl))
+    warm_sigmoid_gate_mul_kernel(device, dtype)

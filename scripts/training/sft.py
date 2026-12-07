@@ -75,9 +75,11 @@ from halo.models.attention.tree import (
     resolve_tree_full_form,
     resolve_tree_plan_options,
 )
+from halo.models.kernel_warmups import warmup_hints_scope
 from halo.runtime.collectives import barrier
 from halo.runtime.consensus import agree_probe_across_ranks
 from halo.runtime.ranks import is_global_main_process
+from halo.trainers.construction.training_args_overrides import uses_evaluation
 from halo.trainers.sft import DistributedSFTTrainer
 from halo.trainers.sft_rules import (
     reject_unsupported_mtp_options,
@@ -427,16 +429,39 @@ def main():
             model_config, sft_config, packing=_packs_rows(sft_config, metadata), **rows_plan
         ).attn_default
 
-    policy = load_policy_model(
-        context,
-        sft_config,
-        model_config,
-        args,
-        vlm_run=is_vlm,
-        attn_default=attn_default,
-        init_from_scratch=dist_args.init_from_scratch,
-        mtp_head=args.mtp_head_request,
+    sft_eval_enabled = uses_evaluation(sft_config)
+    sft_needs_varlen = bool(
+        _packs_rows(sft_config, metadata)
+        or sft_config.padding_free
+        or token_run
+        or parallelism_config.is_pp_mode
+        or sft_config.per_device_train_batch_size > 1
+        or (getattr(sft_config, "pad_to_multiple_of", None) or 0) > 1
+        or (
+            sft_eval_enabled
+            and (
+                getattr(sft_config, "per_device_eval_batch_size", 1) > 1
+                or bool(getattr(sft_config, "eval_packing", False))
+            )
+        )
     )
+    has_modules_to_save = bool(getattr(model_config, "lora_modules_to_save", None))
+    with warmup_hints_scope(
+        use_peft=None if (model_config.use_peft and has_modules_to_save) else bool(model_config.use_peft),
+        lora_rank=int(model_config.lora_r) if model_config.use_peft else None,
+        has_images=bool(is_vlm),
+        needs_varlen=sft_needs_varlen,
+    ):
+        policy = load_policy_model(
+            context,
+            sft_config,
+            model_config,
+            args,
+            vlm_run=is_vlm,
+            attn_default=attn_default,
+            init_from_scratch=dist_args.init_from_scratch,
+            mtp_head=args.mtp_head_request,
+        )
     model = policy.model
     if is_vlm:
         mark_processor_rendered_rows(policy.tokenizer)

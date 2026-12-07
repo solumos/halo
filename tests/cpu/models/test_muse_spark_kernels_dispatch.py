@@ -232,11 +232,13 @@ def test_muse_spark_text_model_forward_bypass_rotary_and_rng_free_ckpt(monkeypat
     with torch.no_grad():
         out1 = backbone(input_ids=ids, use_cache=False)
         out2 = backbone(input_ids=ids, use_cache=False)
+        out_short = backbone(input_ids=ids[:, :6], use_cache=False)
     assert rotary_calls == 1
     assert torch.equal(out1.last_hidden_state, out2.last_hidden_state)
     with torch.no_grad():
-        backbone(input_ids=ids[:, :6], use_cache=False)
+        backbone(input_ids=torch.cat([ids, ids], dim=1), use_cache=False)
     assert rotary_calls == 2
+    assert out_short.last_hidden_state.shape == (2, 6, model.config.text_config.hidden_size)
 
     orig_impl = backbone.config._attn_implementation
     backbone.config._attn_implementation = "flash_attention_4"

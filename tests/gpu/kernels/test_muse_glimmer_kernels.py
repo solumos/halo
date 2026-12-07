@@ -19,7 +19,11 @@ from halo.kernels.muse_glimmer import (
     fused_scale_softcap,
 )
 from halo.kernels.muse_spark import centered_rms_norm, qk_rms_norm_rope_bthd
-from halo.model_loading.liger.cross_entropy import apply_muse_glimmer_cuda_head_patch
+from halo.model_loading.liger.cross_entropy import (
+    _SyncFreeFusedLinearCrossEntropy,
+    apply_muse_glimmer_cuda_head_patch,
+    warm_softcap_ce_kernels,
+)
 from halo.models.families import muse_glimmer as glimmer_family
 from halo.models.families.muse_glimmer import (
     UPSTREAM_CENTERED_RMS_NORM_FORWARD,
@@ -95,8 +99,8 @@ def _check_sandwich_norm_parity():
     # Mixed-dtype (fp32 residual, bf16 x) must return dres in residual's dtype and distinct direct-launch keys.
     res_m = torch.randn(65, H_RELEASE, device="cuda", dtype=torch.float32, requires_grad=True)
     x_m = torch.randn(65, H_RELEASE, device="cuda", dtype=torch.bfloat16, requires_grad=True)
-    w1_m = torch.randn(H_RELEASE, device="cuda", dtype=torch.bfloat16, requires_grad=True) * 0.1
-    w2_m = torch.randn(H_RELEASE, device="cuda", dtype=torch.bfloat16, requires_grad=True) * 0.1
+    w1_m = (torch.randn(H_RELEASE, device="cuda", dtype=torch.bfloat16) * 0.1).requires_grad_(True)
+    w2_m = (torch.randn(H_RELEASE, device="cuda", dtype=torch.bfloat16) * 0.1).requires_grad_(True)
     ro_m, no_m = centered_rms_norm_residual_add_centered_rms_norm(res_m, x_m, w1_m, w2_m, 1e-8, 1e-5)
     (ro_m.sum() + no_m.sum()).backward()
     assert res_m.grad.dtype == torch.float32 and x_m.grad.dtype == torch.bfloat16
@@ -187,7 +191,6 @@ def _check_fused_scale_softcap_parity():
         h_f = h_r.detach().clone().requires_grad_(True)
         w_f = w_r.detach().clone().requires_grad_(True)
         raw_lin_f = F.linear(h_f, w_f)
-        assert raw_lin_f._is_view(), "3D F.linear should produce a contiguous view"
         orig_ptr = raw_lin_f.data_ptr()
         y_lin_f = fused_scale_softcap(raw_lin_f, LOGIT_SCALE, SOFTCAP, inplace=True)
         assert y_lin_f.data_ptr() == orig_ptr, "inplace fused_scale_softcap must reuse the input logits buffer"
@@ -195,6 +198,18 @@ def _check_fused_scale_softcap_parity():
         torch.testing.assert_close(y_lin_f, y_lin_r, atol=atol, rtol=rtol)
         assert cos_sim(h_f.grad, h_r.grad, label="scale_softcap_inplace dh") > 0.9999
         assert cos_sim(w_f.grad, w_r.grad, label="scale_softcap_inplace dw") > 0.9999
+
+        # Also verify contiguous non-leaf view (e.g. mm_out.view(B, S, V)) reuses storage cleanly in-place.
+        h_v = h_r.detach().clone().requires_grad_(True)
+        w_v = w_r.detach().clone().requires_grad_(True)
+        raw_view = torch.mm(h_v.reshape(-1, 64), w_v.t()).view(2, 16, V_RELEASE)
+        assert raw_view._is_view()
+        view_ptr = raw_view.data_ptr()
+        y_view = fused_scale_softcap(raw_view, LOGIT_SCALE, SOFTCAP, inplace=True)
+        assert y_view.data_ptr() == view_ptr
+        (y_view * dy_3d).sum().backward()
+        assert cos_sim(h_v.grad, h_r.grad, label="scale_softcap_inplace_view dh") > 0.9999
+        assert cos_sim(w_v.grad, w_r.grad, label="scale_softcap_inplace_view dw") > 0.9999
 
 
 def _check_qk_norm_rope_release_and_tp2():
@@ -332,7 +347,10 @@ def _check_end_to_end_tiny_glimmer_full_and_lora():
                     assert p_f.grad is not None, name
                     if p_r.grad.float().norm() > 1e-4:
                         c = cos_sim(p_f.grad, p_r.grad, label=name)
-                        assert c > 0.995, f"{name}: cos={c:.6f}"
+                        # Tied embed_tokens/lm_head accumulates 8 layers of bf16 rounding plus 1024-way 0.196-scaled
+                        # head dW (FP32 precision is checked separately below at >0.9999).
+                        min_cos = 0.97 if name.endswith("embed_tokens.weight") else 0.995
+                        assert c > min_cos, f"{name}: cos={c:.6f} < {min_cos}"
                         checked += 1
                 assert checked > 0
 
@@ -346,6 +364,25 @@ def _check_end_to_end_tiny_glimmer_full_and_lora():
                     lg_f = m_fus(input_ids=ids, logits_to_keep=16, use_cache=False).logits
                     assert lg_f is not None and lg_f.shape == lg_r.shape
                     assert cos_sim(lg_f, lg_r, label=f"grpo_logits(lora={use_lora})") > 0.9999
+
+        # Strict FP32 end-to-end check proves zero math error on tied embed_tokens/lm_head (all params > 0.9999).
+        m32_ref = tiny_family_model(TINY_DENSE_FAMILIES["muse_glimmer"]).to(device="cuda", dtype=torch.float32).train()
+        m32_ref.config._attn_implementation = "sdpa"
+        m32_ref.config.text_config._attn_implementation = "sdpa"
+        m32_fus = copy.deepcopy(m32_ref)
+        os.environ["HALO_MUSE_GLIMMER_KERNELS"] = "0"
+        out32_r = m32_ref(input_ids=ids, labels=labels, use_cache=False)
+        out32_r.loss.backward()
+        os.environ["HALO_MUSE_GLIMMER_KERNELS"] = "1"
+        out32_f = m32_fus(input_ids=ids, labels=labels, use_cache=False)
+        out32_f.loss.backward()
+        assert abs(out32_f.loss.item() - out32_r.loss.item()) < 2e-4
+        ref32_params = dict(m32_ref.named_parameters())
+        for name, p_f in m32_fus.named_parameters():
+            p_r = ref32_params[name]
+            if p_r.grad is not None and p_r.grad.norm() > 1e-4:
+                c = cos_sim(p_f.grad, p_r.grad, label=f"fp32 {name}")
+                assert c > 0.9999, f"fp32 {name}: cos={c:.6f}"
     finally:
         if prev_env is None:
             os.environ.pop("HALO_MUSE_GLIMMER_KERNELS", None)
@@ -414,6 +451,135 @@ def _check_fused_swiglu_down_lora_parity():
         out_fw = _FusedSwiGLUDownProjLoRA.apply(g_q, u_q, wb_p, wa_p.detach(), wbb_p.detach(), 2.0)
         (out_fw * dy_p).sum().backward()
     assert g_q.grad is not None and u_q.grad is not None
+
+
+def _check_whole_backbone_unpad_and_bounded_pred_tokens():
+    """Verify whole-backbone Flash unpadding on Offline-GRPO-style left+right padded masks (with >=50% padding)
+    matches eager on every active completion logit and gradient, declines unsafe left-padded SFT labels, and
+    BOUNDED_SOFTCAP return_predicted_tokens matches torch.argmax (including exact ties) + grads."""
+    apply_muse_glimmer_patches()
+    apply_muse_glimmer_cuda_head_patch()
+    torch.manual_seed(53)
+
+    # 1) BOUNDED_SOFTCAP with return_predicted_tokens=True (CP=2 fused_head_ce_sum hot path) + exact tie-break + grads.
+    h0 = torch.randn(32, 64, device="cuda", dtype=torch.bfloat16)
+    w0 = torch.randn(10000, 64, device="cuda", dtype=torch.bfloat16) * 0.02
+    # Force an exact tie between col 17 and col 5000 on row 0 to verify smallest-index tie-break.
+    w0[17].copy_(w0[5000])
+    h0[0].copy_(w0[17] * 5.0)
+    y = torch.randint(0, 10000, (32,), device="cuda")
+    y[::5] = -100
+
+    h = h0.clone().requires_grad_(True)
+    w = w0.clone().requires_grad_(True)
+    loss_f, acc_f, pred_f = _SyncFreeFusedLinearCrossEntropy.apply(
+        h, w, y, None, -100, "sum", SOFTCAP, torch.float32, True, True, LOGIT_SCALE
+    )
+    loss_f.backward()
+
+    h_r = h0.clone().requires_grad_(True)
+    w_r = w0.clone().requires_grad_(True)
+    raw_r = F.linear(h_r, w_r).float()
+    eff_r = SOFTCAP * torch.tanh(raw_r * (LOGIT_SCALE / SOFTCAP))
+    expected_loss = F.cross_entropy(eff_r, y, ignore_index=-100, reduction="sum")
+    expected_loss.backward()
+    with torch.no_grad():
+        expected_pred = torch.where(y == -100, torch.full_like(y, -1), eff_r.argmax(dim=-1))
+        valid = y != -100
+        expected_acc = (expected_pred[valid] == y[valid]).float().mean()
+    assert torch.equal(pred_f, expected_pred), f"pred mismatch: {(pred_f != expected_pred).sum().item()} rows"
+    assert abs(loss_f.item() - expected_loss.item()) / max(abs(expected_loss.item()), 1e-6) < 2e-3
+    assert abs(acc_f.item() - expected_acc.item()) < 1e-6
+    assert cos_sim(h.grad, h_r.grad, label="bounded_pred dh") > 0.999
+    assert cos_sim(w.grad, w_r.grad, label="bounded_pred dw") > 0.999
+
+    # 2) Whole-backbone Flash unpadding on Offline GRPO layout: left-padded prompt [0..63] + right-padded completion
+    # [64..127] (~50% pad), logits_to_keep=65 (first kept pos = 63 = last real prompt token, mask[:, 63] == 1).
+    m_ref = tiny_family_model(TINY_DENSE_FAMILIES["muse_glimmer"]).to(device="cuda", dtype=torch.bfloat16).train()
+    m_ref.config._attn_implementation = "flash_attention_2"
+    m_ref.config.text_config._attn_implementation = "flash_attention_2"
+    m_fus = copy.deepcopy(m_ref)
+    warm_softcap_ce_kernels(m_fus)
+
+    vocab = m_ref.config.text_config.vocab_size
+    ids = torch.randint(0, vocab, (4, 128), device="cuda")
+    mask = torch.zeros((4, 128), device="cuda", dtype=torch.long)
+    spans = ((24, 96), (32, 92), (16, 88), (40, 100))
+    for row_idx, (lo, hi) in enumerate(spans):
+        mask[row_idx, lo:hi] = 1
+    comp_mask = mask[:, 64:].float()  # real completion positions only
+
+    prev_env = os.environ.get("HALO_MUSE_GLIMMER_KERNELS")
+    unpad_hits = 0
+    orig_scatter = glimmer_family._UnpadScatter.apply
+
+    def _counting_scatter(*args, **kwargs):
+        nonlocal unpad_hits
+        unpad_hits += 1
+        return orig_scatter(*args, **kwargs)
+
+    glimmer_family._UnpadScatter.apply = staticmethod(_counting_scatter)
+    try:
+        os.environ["HALO_MUSE_GLIMMER_KERNELS"] = "0"
+        lg_r = m_ref(input_ids=ids, attention_mask=mask, logits_to_keep=65, use_cache=False).logits[:, :-1, :]
+        loss_r = (
+            F.log_softmax(lg_r.float(), dim=-1).gather(-1, ids[:, 64:].unsqueeze(-1)).squeeze(-1) * comp_mask
+        ).sum()
+        loss_r.backward()
+
+        os.environ["HALO_MUSE_GLIMMER_KERNELS"] = "1"
+        lg_f = m_fus(input_ids=ids, attention_mask=mask, logits_to_keep=65, use_cache=False).logits[:, :-1, :]
+        loss_f2 = (
+            F.log_softmax(lg_f.float(), dim=-1).gather(-1, ids[:, 64:].unsqueeze(-1)).squeeze(-1) * comp_mask
+        ).sum()
+        loss_f2.backward()
+
+        assert unpad_hits == 1, f"expected whole-backbone Flash unpadding on Offline GRPO, got {unpad_hits}"
+
+        # Unsafe left-padded SFT (labels != -100 at first real token lo, logits_to_keep=0) must decline unpadding.
+        sft_labels = ids.masked_fill(mask == 0, -100)
+        m_fus.zero_grad(set_to_none=True)
+        out_left_sft = m_fus(input_ids=ids, attention_mask=mask, labels=sft_labels, use_cache=False)
+        out_left_sft.loss.backward()
+        assert unpad_hits == 1, f"unsafe left-padded SFT must not unpad, got {unpad_hits}"
+    finally:
+        delattr(glimmer_family._UnpadScatter, "apply")
+        if prev_env is None:
+            os.environ.pop("HALO_MUSE_GLIMMER_KERNELS", None)
+        else:
+            os.environ["HALO_MUSE_GLIMMER_KERNELS"] = prev_env
+
+    # Compare logits on all real completion predicting positions and all parameter gradients.
+    active_lg = comp_mask.bool()
+    assert cos_sim(lg_f[active_lg], lg_r[active_lg], label="unpad grpo logits") > 0.999
+    loss_rel = abs(loss_f2.item() - loss_r.item()) / max(abs(loss_r.item()), 1e-6)
+    log(
+        f"  whole_backbone_unpad [4x128, {int(mask.sum())}/512 real]: "
+        f"loss_ref={loss_r.item():.5f} loss_fus={loss_f2.item():.5f} rel={loss_rel:.2e}"
+    )
+    assert loss_rel < 3e-3, f"unpad loss mismatch: {loss_rel}"
+    ref_params = dict(m_ref.named_parameters())
+    # Re-run clean GRPO grad check without the extra SFT backward on m_fus.
+    m_fus_g = copy.deepcopy(m_ref)
+    m_fus_g.zero_grad(set_to_none=True)
+    prev_env2 = os.environ.get("HALO_MUSE_GLIMMER_KERNELS")
+    try:
+        os.environ["HALO_MUSE_GLIMMER_KERNELS"] = "1"
+        lg_fg = m_fus_g(input_ids=ids, attention_mask=mask, logits_to_keep=65, use_cache=False).logits[:, :-1, :]
+        loss_fg = (
+            F.log_softmax(lg_fg.float(), dim=-1).gather(-1, ids[:, 64:].unsqueeze(-1)).squeeze(-1) * comp_mask
+        ).sum()
+        loss_fg.backward()
+    finally:
+        if prev_env2 is None:
+            os.environ.pop("HALO_MUSE_GLIMMER_KERNELS", None)
+        else:
+            os.environ["HALO_MUSE_GLIMMER_KERNELS"] = prev_env2
+    for name, p_f in m_fus_g.named_parameters():
+        p_r = ref_params[name]
+        if p_r.grad is not None and p_r.grad.float().norm() > 1e-4:
+            c = cos_sim(p_f.grad, p_r.grad, label=f"unpad grpo {name}")
+            assert c > 0.99, f"unpad grpo {name}: cos={c:.6f} < 0.99"
 
 
 def _benchmark_release_shapes():
@@ -569,6 +735,7 @@ def run(ctx) -> dict:
         ("qk_norm_rope_release_and_tp2", _check_qk_norm_rope_release_and_tp2),
         ("fused_swiglu_down_lora_parity", _check_fused_swiglu_down_lora_parity),
         ("end_to_end_tiny_glimmer_full_and_lora", _check_end_to_end_tiny_glimmer_full_and_lora),
+        ("whole_backbone_unpad_and_bounded_pred_tokens", _check_whole_backbone_unpad_and_bounded_pred_tokens),
         ("benchmark_release_shapes", _benchmark_release_shapes),
     ]:
         record_check(checks, name, fn)

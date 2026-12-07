@@ -1,14 +1,56 @@
 """The load-time kernel warm-ups a family's patches register, run once by the post-load finalization so no kernel
 compiles mid-run."""
 
-from collections.abc import Callable
+from __future__ import annotations
+
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
 
 import torch
 from torch import nn
 
 KernelWarmup = Callable[[nn.Module], None]
 
+
+@dataclass(frozen=True)
+class WarmupHints:
+    """Run-scoped hints that narrow load-time kernel warm-ups to variants the run can execute. ``None`` keeps every
+    variant warm (unit-test and standalone default)."""
+
+    use_peft: bool | None = None
+    lora_rank: int | None = None
+    has_images: bool | None = None
+    needs_varlen: bool | None = None
+
+
+_DEFAULT_WARMUP_HINTS = WarmupHints()
 _warmups: list[KernelWarmup] = []
+_warmup_hints: ContextVar[WarmupHints] = ContextVar("_halo_warmup_hints", default=_DEFAULT_WARMUP_HINTS)
+
+
+def current_warmup_hints() -> WarmupHints:
+    """Return the active run-scoped warm-up hints."""
+    return _warmup_hints.get()
+
+
+@contextmanager
+def warmup_hints_scope(
+    *,
+    use_peft: bool | None = None,
+    lora_rank: int | None = None,
+    has_images: bool | None = None,
+    needs_varlen: bool | None = None,
+) -> Iterator[None]:
+    """Scope warm-up hints around model loading so rank-rotated load-time warm-ups skip unreachable variants."""
+    token = _warmup_hints.set(
+        WarmupHints(use_peft=use_peft, lora_rank=lora_rank, has_images=has_images, needs_varlen=needs_varlen)
+    )
+    try:
+        yield
+    finally:
+        _warmup_hints.reset(token)
 
 
 def register_kernel_warmup(warmup: KernelWarmup) -> None:

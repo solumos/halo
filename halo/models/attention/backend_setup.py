@@ -27,6 +27,7 @@ from halo.models.attention.selection import (
     flash_attention_deterministic,
     flash_kernel,
 )
+from halo.models.kernel_warmups import current_warmup_hints
 from halo.models.moe.family_specs import find_moe_family_spec_for_config
 from halo.runtime.ranks import is_global_main_process
 
@@ -851,6 +852,8 @@ def warm_fa4_kernels(model: PreTrainedModel, *, dtype: torch.dtype, device: torc
         # Geometry x sink x full/sliding x length x dense/varlen; a missed variant compiles mid-run. A sinks model calls
         # FA4 with its frozen sink, sink-less under a trained sink's rescale (whose backward takes the LSE's gradient),
         # and sink-less under Ulysses: no sink, a frozen one and a trained one.
+        hints = current_warmup_hints()
+        allow_varlen = hints.needs_varlen is not False
         sink_grads = (None, False, True) if sinks else (None,)
         variants = 0
         for (heads, kv_heads, head_dim, softcap), layer_windows in sorted(windows.items(), key=str):
@@ -862,11 +865,13 @@ def warm_fa4_kernels(model: PreTrainedModel, *, dtype: torch.dtype, device: torc
                     )
                 for window in sorted(layer_windows, key=lambda w: w or 0):
                     kwargs = {**layer_kwargs, **({"window_size": (window - 1, window - 1)} if window else {})}
-                    variants += _enqueue_rows(heads, kv_heads, head_dim, varlen=not softcap, **kwargs)
+                    variants += _enqueue_rows(
+                        heads, kv_heads, head_dim, varlen=(not softcap) and allow_varlen, **kwargs
+                    )
         # One image reaches the dense call and several the varlen one, each image alone; skip families whose image
-        # rows are refused, as their non-causal vision/audio towers never run.
+        # rows are refused and runs scoped to text-only inputs, as their non-causal vision/audio towers never run.
         family_spec = find_moe_family_spec_for_config(config)
-        if family_spec is None or family_spec.image_rows_refusal is None:
+        if hints.has_images is not False and (family_spec is None or family_spec.image_rows_refusal is None):
             for heads, head_dim in sorted(non_causal_attention_calls(model, "flash_attention_4")):
                 variants += _enqueue_rows(heads, heads, head_dim, causal=False)
         for unit in _rotated_for_local_rank(units):

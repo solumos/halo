@@ -32,10 +32,12 @@ from halo.model_loading.liger.cross_entropy import (
     fused_head_ce_sum,
 )
 from halo.models import head_transform, kernel_warmups
-from halo.models.attention.backend_setup import mark_all_ones_mask
+from halo.models.attention.backend_setup import mark_all_ones_mask, warm_fa4_kernels
 from halo.models.families import muse_glimmer as family
 from halo.models.gradient_checkpointing import scoped_checkpoint_func
 from halo.models.head_transform import HeadTransform
+from halo.models.kernel_warmups import current_warmup_hints, warmup_hints_scope
+from tests.common.attention_stubs import install_compile_counting_cute
 from tests.common.models import TINY_MUSE_GLIMMER_TEXT_CONFIG
 from tests.common.tiny_models import TINY_DENSE_FAMILIES, tiny_family_model
 
@@ -78,7 +80,7 @@ def test_muse_glimmer_text_model_forward_bypass_rotary_rng_free_and_pp_regex(mon
     ids = torch.randint(0, vocab, (2, 10))
     labels = ids.clone()
 
-    # Synthesized rotary cache hits on repeated same-shape calls when position_ids=None.
+    # Synthesized rotary cache hits on repeated same-shape AND shorter variable-length calls (prefix slice).
     rotary_calls = 0
     orig_rotary = backbone.rotary_emb.forward
 
@@ -91,11 +93,13 @@ def test_muse_glimmer_text_model_forward_bypass_rotary_rng_free_and_pp_regex(mon
     with torch.no_grad():
         out1 = backbone(input_ids=ids, use_cache=False)
         out2 = backbone(input_ids=ids, use_cache=False)
+        out_short = backbone(input_ids=ids[:, :6], use_cache=False)
     assert rotary_calls == 1
     assert torch.equal(out1.last_hidden_state, out2.last_hidden_state)
     with torch.no_grad():
-        backbone(input_ids=ids[:, :6], use_cache=False)
+        backbone(input_ids=torch.cat([ids, ids], dim=1), use_cache=False)
     assert rotary_calls == 2
+    assert out_short.last_hidden_state.shape == (2, 6, model.config.text_config.hidden_size)
 
     # All-ones FlashAttention mask bypass skips create_causal_mask + create_sliding_window_causal_mask.
     orig_impl = backbone.config._attn_implementation
@@ -442,6 +446,51 @@ def test_verify_head_transform_memoizes_verified_verdict(monkeypatch):
     second = head_transform.verify_head_transform(MuseGlimmerForConditionalGeneration, model.config)
     assert first == second
     assert calls == 1
+
+
+def test_warmup_hints_scope_prunes_fa4_varlen_and_vision_and_unpad_scatter_parity(monkeypatch):
+    """warmup_hints_scope narrows FA4 warmup to dense/text-only when requested and resets cleanly; _UnpadScatter and
+    _gather_unpad_rotary preserve exact values and gradients."""
+    assert current_warmup_hints().use_peft is None
+    model = tiny_family_model(TINY_DENSE_FAMILIES["muse_glimmer"]).to(torch.bfloat16).train()
+    model.config._attn_implementation = "flash_attention_4"
+    for mod in model.modules():
+        if hasattr(mod, "config") and hasattr(mod.config, "_attn_implementation"):
+            mod.config._attn_implementation = "flash_attention_4"
+
+    cute_all = install_compile_counting_cute(monkeypatch)
+    warm_fa4_kernels(model, dtype=torch.bfloat16, device=torch.device("cpu"))
+    assert any(k.varlen for k in cute_all.compiled)
+    assert any(not k.causal for k in cute_all.compiled)
+
+    cute_scoped = install_compile_counting_cute(monkeypatch)
+    with warmup_hints_scope(use_peft=True, lora_rank=64, has_images=False, needs_varlen=False):
+        assert current_warmup_hints().use_peft is True
+        assert current_warmup_hints().lora_rank == 64
+        warm_fa4_kernels(model, dtype=torch.bfloat16, device=torch.device("cpu"))
+    assert current_warmup_hints().use_peft is None
+    assert cute_scoped.compiled
+    assert not any(k.varlen for k in cute_scoped.compiled)
+    assert not any(not k.causal for k in cute_scoped.compiled)
+
+    # _UnpadScatter forward + backward and _gather_unpad_rotary exactness on left/right padded masks.
+    torch.manual_seed(23)
+    mask = torch.tensor([[0, 0, 1, 1, 1, 0], [1, 1, 1, 1, 0, 0]], dtype=torch.long)
+    indices = torch.nonzero(mask.reshape(-1), as_tuple=False).flatten()
+    x = torch.randn(2, 6, 8, requires_grad=True)
+    packed = x.reshape(12, 8).index_select(0, indices).unsqueeze(0)
+    scattered = family._UnpadScatter.apply(packed, indices, 2, 6)
+    expected = x * mask.unsqueeze(-1).float()
+    assert torch.equal(scattered, expected)
+    cot = torch.randn_like(scattered)
+    (scattered * cot).sum().backward()
+    assert torch.equal(x.grad, cot * mask.unsqueeze(-1).float())
+
+    cos = torch.randn(1, 6, 4)
+    sin = torch.randn(1, 6, 4)
+    cos_u, sin_u = family._gather_unpad_rotary((cos, sin), indices, 2, 6)
+    assert cos_u.shape == (1, int(mask.sum()), 4)
+    assert torch.equal(cos_u[0, 0], cos[0, 2]) and torch.equal(sin_u[0, 3], sin[0, 0])
 
 
 if __name__ == "__main__":

@@ -33,7 +33,9 @@ from halo.entrypoints.script import (
 )
 from halo.model_loading.parallel.frozen_models import load_frozen_reference_model
 from halo.model_loading.parallel.peft_setup import configure_adapter_training, wraps_in_peft_model
+from halo.models.kernel_warmups import warmup_hints_scope
 from halo.runtime.collectives import barrier
+from halo.trainers.construction.training_args_overrides import uses_evaluation
 from halo.trainers.grpo.offline.offline_rules import reject_unsupported_reference_input
 from halo.trainers.grpo.offline.trainer import OfflineGRPOTrainer
 
@@ -149,9 +151,23 @@ def main():
     requested_attn = default_padded_attn_implementation(
         model_config, sinks_reset=args.reset_sinks, context_parallel=parallelism_config.is_cp_mode
     )
-    model, tokenizer = load_model_and_tokenizer(
-        context, offline_grpo_config, model_config, args, attn_default=requested_attn
+    grpo_eval_enabled = uses_evaluation(offline_grpo_config)
+    grpo_needs_varlen = bool(
+        offline_grpo_config.per_device_train_batch_size > 1
+        or parallelism_config.is_cp_mode
+        or parallelism_config.is_pp_mode
+        or (grpo_eval_enabled and getattr(offline_grpo_config, "per_device_eval_batch_size", 1) > 1)
     )
+    has_modules_to_save = bool(getattr(model_config, "lora_modules_to_save", None))
+    with warmup_hints_scope(
+        use_peft=None if (model_config.use_peft and has_modules_to_save) else bool(model_config.use_peft),
+        lora_rank=int(model_config.lora_r) if model_config.use_peft else None,
+        has_images=False,
+        needs_varlen=grpo_needs_varlen,
+    ):
+        model, tokenizer = load_model_and_tokenizer(
+            context, offline_grpo_config, model_config, args, attn_default=requested_attn
+        )
 
     # Both budgets are truncation caps here, and either may be null ("no cap"), so the tokenizer is
     # pinned only when they jointly bound the sequence.

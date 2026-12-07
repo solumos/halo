@@ -8,12 +8,16 @@ from __future__ import annotations
 import functools
 import logging
 import os
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 
 import torch
 import torch.nn.functional as F
 import torch.utils.checkpoint as torch_checkpoint
 from torch import nn
 from torch.autograd.function import once_differentiable
+from transformers import modeling_flash_attention_utils as flash_utils
 from transformers.integrations import flash_attention
 from transformers.modeling_outputs import BaseModelOutputWithPast
 from transformers.models.muse_glimmer import modeling_muse_glimmer
@@ -24,12 +28,10 @@ from halo.kernels.fused_glu import GluCombine, fused_glu_enabled
 from halo.kernels.inkling2_glu import (
     fused_sigmoid_gate_mul,
     supports_fused_sigmoid_gate_mul,
-    warm_inkling2_glu_kernels,
+    warm_sigmoid_gate_mul_kernel,
 )
 from halo.kernels.muse_glimmer import (
     MAX_SINGLE_PASS_NORM,
-    MAX_SWIGLU_LORA_RANK,
-    SWIGLU_LORA_K_ALIGN,
     build_muse_glimmer_warmup_units,
     centered_rms_norm_residual_add,
     centered_rms_norm_residual_add_centered_rms_norm,
@@ -39,11 +41,12 @@ from halo.kernels.muse_glimmer import (
 from halo.kernels.muse_spark import centered_rms_norm, qk_rms_norm_rope_bthd
 from halo.models.attention.backend_setup import (
     is_memoized_all_ones_mask,
+    mark_all_ones_mask,
     mark_unpacked_position_ids,
     resolve_direct_flash_call,
 )
 from halo.models.gradient_checkpointing import patch_layer_forward
-from halo.models.kernel_warmups import register_kernel_warmup
+from halo.models.kernel_warmups import current_warmup_hints, register_kernel_warmup
 from halo.models.upstream.upstream_guard import takes_legacy_cache_names, verify_upstream_parameters
 
 logger = logging.getLogger(__name__)
@@ -61,7 +64,6 @@ _MAX_QK_HALF_DIM = 1024
 _FUSED_ATTN_STACK_MIN_ROWS = 4096
 # MLP gate+up weights are 532 MiB combined at H=6656, M=19968; stacking only pays off once activation traffic dominates.
 _FUSED_MLP_STACK_MIN_ROWS = 16384
-# Below 2048 rows, act [T, 19968] fits in L2 so cuBLAS lora_A matches fused fwd; backward still fuses at every T.
 _SWIGLU_LORA_FWD_MIN_ROWS = 2048
 _FLASH_EXPLICIT_KEYS = frozenset(("is_causal", "sliding_window", "dropout", "softmax_scale", "layer_idx", "head_mask"))
 _DIRECT_FLASH_IMPLS = frozenset({"flash_attention_4", "flash_attention_3", "flash_attention_2"})
@@ -72,8 +74,22 @@ _CHAIN_PEAK_BYTES_ATTR = "_halo_muse_glimmer_chain_peak_bytes"
 _ROTARY_CACHE_ATTR = "_halo_muse_glimmer_rotary_cache"
 _INTER_LAYER_CHAIN_STEP2_MARGIN_BYTES = 8 * 1024**3
 _INTER_LAYER_CHAIN_MIN_FREE_BYTES = 16 * 1024**3
+_WHOLE_BACKBONE_UNPAD_MIN_TOKENS = 256
+_WHOLE_BACKBONE_UNPAD_MAX_KEEP_RATIO = 0.90
 
 _zero_1_cache: dict[tuple[torch.device, torch.dtype], torch.Tensor] = {}
+_unpad_logits_to_keep: ContextVar[int] = ContextVar("_halo_muse_glimmer_unpad_logits_to_keep", default=0)
+
+
+@contextmanager
+def scoped_unpad_logits_to_keep(logits_to_keep: int) -> Iterator[None]:
+    """Scope ``logits_to_keep`` from the causal LM head wrapper so whole-backbone Flash unpadding can verify the first
+    kept predicting position is active across every row on left-padded batches (e.g. Offline GRPO)."""
+    token = _unpad_logits_to_keep.set(int(logits_to_keep))
+    try:
+        yield
+    finally:
+        _unpad_logits_to_keep.reset(token)
 
 
 def _rotated_for_local_rank(items: list) -> list:
@@ -657,40 +673,6 @@ class _FusedSwiGLUDownProjLoRA(torch.autograd.Function):
         return dg, du, None, d_a, d_b, None
 
 
-def _project_swiglu_down_lora(proj: nn.Module, gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
-    if gate.is_cuda and gate.numel() > 0 and gate.shape == up.shape and gate.dtype == up.dtype:
-        info = _extract_fusable_lora_proj(proj)
-        if info is not None and info[1] is None:
-            w_base, _, w_a, w_b, scale = info
-            compute_dtype = _resolve_lora_dtype(gate, w_a.dtype)
-            cols = gate.shape[-1]
-            rank = w_a.shape[0]
-            if (
-                gate.dtype == compute_dtype
-                and compute_dtype in (torch.bfloat16, torch.float16)
-                and cols % SWIGLU_LORA_K_ALIGN == 0
-                and 1 <= rank <= MAX_SWIGLU_LORA_RANK
-            ):
-                if not torch.is_grad_enabled():
-                    g_2d = gate.reshape(-1, cols).contiguous()
-                    u_2d = up.reshape(-1, cols).contiguous()
-                    a_c = (w_a if w_a.dtype == compute_dtype else w_a.to(compute_dtype)).contiguous()
-                    b_c = w_b if w_b.dtype == compute_dtype else w_b.to(compute_dtype)
-                    if g_2d.shape[0] >= _SWIGLU_LORA_FWD_MIN_ROWS:
-                        act, h = silu_mul_lora_a_fwd(g_2d, u_2d, a_c)
-                    else:
-                        act = _SILU_MUL(g_2d, u_2d)
-                        h = F.linear(act, a_c)
-                    out = F.linear(act, w_base)
-                    if b_c.dtype == out.dtype:
-                        out.addmm_(h, b_c.t(), beta=1.0, alpha=scale)
-                    else:
-                        out = out + (F.linear(h, b_c) * scale).to(out.dtype)
-                    return out.view(*gate.shape[:-1], w_base.shape[0])
-                return _FusedSwiGLUDownProjLoRA.apply(gate, up, w_base, w_a, w_b, scale)
-    return _project_single_lora(proj, _SILU_MUL(gate, up))
-
-
 def _project_single_lora(proj: nn.Module, x: torch.Tensor) -> torch.Tensor:
     if not x.is_cuda or x.numel() == 0:
         return proj(x)
@@ -856,7 +838,7 @@ def _mlp_forward(self, x: torch.Tensor) -> torch.Tensor:
 
     lora_outs = _project_multi_lora((self.gate_proj, self.up_proj), x)
     if lora_outs is not None:
-        return _project_swiglu_down_lora(self.down_proj, lora_outs[0], lora_outs[1])
+        return _project_single_lora(self.down_proj, _SILU_MUL(lora_outs[0], lora_outs[1]))
     if (
         _can_stack_linears(x, (self.gate_proj, self.up_proj), min_rows=_FUSED_MLP_STACK_MIN_ROWS)
         and self.gate_proj.weight.shape == self.up_proj.weight.shape
@@ -1090,6 +1072,24 @@ def _has_only_deterministic_hooks(module: nn.Module) -> bool:
     return True
 
 
+def _has_only_unpad_safe_subtree_hooks(module: nn.Module) -> bool:
+    """True when ``module`` and all its submodules have no global hooks and only FSDP/distributed hooks (rejecting
+    ``transformers.utils.output_capturing`` and user/profiler hooks that expect ``[B, S, H]``)."""
+    if nn.modules.module._global_forward_pre_hooks or nn.modules.module._global_forward_hooks:
+        return False
+    for sub in module.modules():
+        for table in (
+            sub._forward_hooks,
+            sub._forward_pre_hooks,
+            sub._backward_hooks,
+            sub._backward_pre_hooks,
+        ):
+            for hook in table.values():
+                if not _hook_module_name(hook).startswith(("torch.distributed.", "halo.distributed.fsdp")):
+                    return False
+    return True
+
+
 def _has_no_layer_hooks(module: nn.Module) -> bool:
     return not (
         nn.modules.module._global_forward_pre_hooks
@@ -1233,11 +1233,46 @@ def _can_chain_boundary(prev_layer: nn.Module, next_layer: nn.Module, hidden_sta
     )
 
 
+class _UnpadScatter(torch.autograd.Function):
+    """Scatter ``[1, N_real, H]`` back into ``[B, S, H]`` with zero clone in forward and direct gather in backward."""
+
+    @staticmethod
+    def forward(ctx, packed: torch.Tensor, indices: torch.Tensor, batch_size: int, seq_len: int) -> torch.Tensor:
+        ctx.save_for_backward(indices)
+        hidden = packed.shape[-1]
+        out = packed.new_zeros((batch_size * seq_len, hidden))
+        out.index_copy_(0, indices, packed.squeeze(0))
+        return out.view(batch_size, seq_len, hidden)
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_output: torch.Tensor):
+        (indices,) = ctx.saved_tensors
+        grad_packed = grad_output.reshape(-1, grad_output.shape[-1]).index_select(0, indices).unsqueeze(0)
+        return grad_packed, None, None, None
+
+
+def _gather_unpad_rotary(
+    position_embeddings: tuple[torch.Tensor, torch.Tensor],
+    indices: torch.Tensor,
+    batch_size: int,
+    seq_len: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    cos, sin = position_embeddings
+    gathered = []
+    for t in (cos, sin):
+        t3 = t.unsqueeze(0) if t.ndim == 2 else t
+        if t3.shape[0] == 1 and batch_size > 1:
+            t3 = t3.expand(batch_size, seq_len, t3.shape[-1])
+        gathered.append(t3.reshape(batch_size * seq_len, t3.shape[-1]).index_select(0, indices).unsqueeze(0))
+    return gathered[0], gathered[1]
+
+
 def _resolve_synthesized_rotary(
     model: nn.Module, inputs_embeds: torch.Tensor
 ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor]]:
-    """Return ``(position_ids, (cos, sin))`` for ``position_ids=None``, caching the last ``(seq_len, device, dtype)``
-    entry when ``rotary_emb`` is an unhooked ``MuseGlimmerTextRotaryEmbedding`` with immutable ``inv_freq``."""
+    """Return ``(position_ids, (cos, sin))`` for ``position_ids=None``, caching the high-water ``(max_seq_len,
+    device, dtype)`` entry and slicing ``[:, :seq_len]`` for shorter variable-length batches (e.g. Offline GRPO)."""
     seq_len = inputs_embeds.shape[1]
     device = inputs_embeds.device
     dtype = inputs_embeds.dtype
@@ -1257,7 +1292,6 @@ def _resolve_synthesized_rotary(
     key = None
     if can_cache:
         key = (
-            seq_len,
             device,
             dtype,
             inv_freq.data_ptr(),
@@ -1266,9 +1300,18 @@ def _resolve_synthesized_rotary(
         )
         cached = getattr(model, _ROTARY_CACHE_ATTR, None)
         if cached is not None and cached[0] == key:
-            _, pos_ids, pos_ver, cos, cos_ver, sin, sin_ver = cached
-            if pos_ids._version == pos_ver and cos._version == cos_ver and sin._version == sin_ver:
-                return pos_ids, (cos, sin)
+            _, cached_len, pos_ids, pos_ver, cos, cos_ver, sin, sin_ver = cached
+            if (
+                seq_len <= cached_len
+                and pos_ids._version == pos_ver
+                and cos._version == cos_ver
+                and sin._version == sin_ver
+            ):
+                if seq_len == cached_len:
+                    return pos_ids, (cos, sin)
+                pos_slice = pos_ids[:, :seq_len]
+                mark_unpacked_position_ids(pos_slice)
+                return pos_slice, (cos[:, :seq_len], sin[:, :seq_len])
 
     position_ids = torch.arange(seq_len, device=device).unsqueeze(0)
     mark_unpacked_position_ids(position_ids)
@@ -1276,8 +1319,8 @@ def _resolve_synthesized_rotary(
     if (
         can_cache
         and getattr(rotary_emb, "inv_freq", None) is inv_freq
-        and inv_freq.data_ptr() == key[3]
-        and inv_freq._version == key[4]
+        and inv_freq.data_ptr() == key[2]
+        and inv_freq._version == key[3]
         and isinstance(position_embeddings, tuple)
         and len(position_embeddings) == 2
         and isinstance(position_embeddings[0], torch.Tensor)
@@ -1292,7 +1335,7 @@ def _resolve_synthesized_rotary(
         setattr(
             model,
             _ROTARY_CACHE_ATTR,
-            (key, position_ids, position_ids._version, cos, cos._version, sin, sin._version),
+            (key, seq_len, position_ids, position_ids._version, cos, cos._version, sin, sin._version),
         )
     return position_ids, position_embeddings
 
@@ -1468,10 +1511,21 @@ def _build_model_forward(original):
         if inputs_embeds is None:
             inputs_embeds = self.embed_tokens(input_ids)
 
-        if position_ids is None:
+        position_ids_was_none = position_ids is None
+        if position_ids_was_none:
             position_ids, position_embeddings = _resolve_synthesized_rotary(self, inputs_embeds)
         else:
             position_embeddings = None
+
+        hidden_states = inputs_embeds
+        layers = self.layers[: self.config.num_hidden_layers]
+        n_layers = len(layers)
+        grad_enabled = torch.is_grad_enabled()
+
+        unpad_indices: torch.Tensor | None = None
+        orig_bsz, orig_seq = hidden_states.shape[0], hidden_states.shape[1]
+        layer_kwargs = kwargs
+        layer_position_ids = position_ids
 
         if isinstance(attention_mask, dict):
             causal_mask_mapping = attention_mask
@@ -1480,11 +1534,89 @@ def _build_model_forward(original):
             or (
                 torch.is_tensor(attention_mask)
                 and attention_mask.ndim == 2
-                and attention_mask.shape == inputs_embeds.shape[:2]
+                and attention_mask.shape == hidden_states.shape[:2]
                 and is_memoized_all_ones_mask(attention_mask)
             )
         ):
             causal_mask_mapping = {"full_attention": None, "sliding_attention": None}
+        elif (
+            self.config._attn_implementation in _DIRECT_FLASH_IMPLS
+            and self.training
+            and grad_enabled
+            and not torch.compiler.is_compiling()
+            and hidden_states.is_cuda
+            and hidden_states.ndim == 3
+            and orig_bsz * orig_seq >= _WHOLE_BACKBONE_UNPAD_MIN_TOKENS
+            and torch.is_tensor(attention_mask)
+            and attention_mask.is_cuda
+            and attention_mask.ndim == 2
+            and not attention_mask.is_floating_point()
+            and attention_mask.shape == (orig_bsz, orig_seq)
+            and "cu_seq_lens_q" not in kwargs
+            and "cu_seq_lens_k" not in kwargs
+            and not torch.cuda.is_current_stream_capturing()
+            and n_layers > 0
+            and isinstance(self.norm, (modeling_muse_glimmer.MuseGlimmerRMSNorm, nn.Identity))
+            and not _has_non_fsdp_hooks(self.norm)
+            and all(
+                type(layer.self_attn) is modeling_muse_glimmer.MuseGlimmerTextAttention
+                and _has_only_unpad_safe_subtree_hooks(layer)
+                for layer in layers
+            )
+            and (
+                position_ids_was_none
+                or (position_ids.ndim == 2 and not flash_utils._is_packed_sequence(position_ids, orig_bsz))
+            )
+        ):
+            # One 16-byte D2H read checks all-ones (dense bypass), padding ratio, and left-pad safety (either pure
+            # right-padding where col 0 is active on every row, or Offline GRPO logits_to_keep where the first kept
+            # predicting position is active on every row so no mask==0 position ever predicts a supervised token).
+            mask_bool = attention_mask.bool()
+            seqlens = mask_bool.sum(dim=1, dtype=torch.int32)
+            keep_tail = _unpad_logits_to_keep.get()
+            safe_col = (orig_seq - keep_tail) if (0 < keep_tail <= orig_seq) else 0
+            safe_pad_flag = mask_bool[:, safe_col].all().to(torch.int32)
+            n_real, max_seqlen, min_seqlen, safe_pad = torch.stack(
+                (seqlens.sum(dtype=torch.int32), seqlens.max(), seqlens.min(), safe_pad_flag)
+            ).tolist()
+            total_tokens = orig_bsz * orig_seq
+            if n_real == total_tokens:
+                mark_all_ones_mask(attention_mask)
+                causal_mask_mapping = {"full_attention": None, "sliding_attention": None}
+            elif (
+                safe_pad and min_seqlen > 0 and 0 < n_real <= int(_WHOLE_BACKBONE_UNPAD_MAX_KEEP_RATIO * total_tokens)
+            ):
+                if position_embeddings is None:
+                    position_embeddings = self.rotary_emb(hidden_states, position_ids)
+                unpad_indices = torch.nonzero(mask_bool.reshape(-1), as_tuple=False).flatten()
+                cu_seqlens = F.pad(torch.cumsum(seqlens, dim=0, dtype=torch.int32), (1, 0))
+                hidden_states = (
+                    hidden_states.reshape(total_tokens, hidden_states.shape[-1])
+                    .index_select(0, unpad_indices)
+                    .unsqueeze(0)
+                )
+                position_embeddings = _gather_unpad_rotary(position_embeddings, unpad_indices, orig_bsz, orig_seq)
+                layer_position_ids = None
+                layer_kwargs = {
+                    **kwargs,
+                    "cu_seq_lens_q": cu_seqlens,
+                    "cu_seq_lens_k": cu_seqlens,
+                    "max_length_q": max_seqlen,
+                    "max_length_k": max_seqlen,
+                }
+                causal_mask_mapping = {"full_attention": None, "sliding_attention": None}
+            else:
+                mask_kwargs = {
+                    "config": self.config,
+                    "inputs_embeds": inputs_embeds,
+                    "attention_mask": attention_mask,
+                    "cache": cache,
+                    "position_ids": position_ids,
+                }
+                causal_mask_mapping = {
+                    "full_attention": modeling_muse_glimmer.create_causal_mask(**mask_kwargs),
+                    "sliding_attention": modeling_muse_glimmer.create_sliding_window_causal_mask(**mask_kwargs),
+                }
         else:
             mask_kwargs = {
                 "config": self.config,
@@ -1498,13 +1630,9 @@ def _build_model_forward(original):
                 "sliding_attention": modeling_muse_glimmer.create_sliding_window_causal_mask(**mask_kwargs),
             }
 
-        hidden_states = inputs_embeds
         if position_embeddings is None:
             position_embeddings = self.rotary_emb(hidden_states, position_ids)
 
-        layers = self.layers[: self.config.num_hidden_layers]
-        n_layers = len(layers)
-        grad_enabled = torch.is_grad_enabled()
         can_chain_any = n_layers > 1 and hidden_states.is_cuda and hidden_states.numel() > 0
         max_ckpt_chains = _resolve_inter_layer_chain_count(self, layers, hidden_states) if can_chain_any else 0
 
@@ -1529,31 +1657,31 @@ def _build_model_forward(original):
                     hidden_states,
                     layer_pos_emb,
                     layer_mask,
-                    position_ids,
+                    layer_position_ids,
                     cache,
                     prev_mlp_out,
                     _return_residual_pair=return_pair,
                     _prev_post_ffn_norm=prev_post_ffn_norm,
-                    **kwargs,
+                    **layer_kwargs,
                 )
             elif return_pair:
                 out = decoder_layer(
                     hidden_states,
                     attention_mask=layer_mask,
                     position_embeddings=layer_pos_emb,
-                    position_ids=position_ids,
+                    position_ids=layer_position_ids,
                     cache=cache,
                     _return_residual_pair=True,
-                    **kwargs,
+                    **layer_kwargs,
                 )
             else:
                 out = decoder_layer(
                     hidden_states,
                     attention_mask=layer_mask,
                     position_embeddings=layer_pos_emb,
-                    position_ids=position_ids,
+                    position_ids=layer_position_ids,
                     cache=cache,
-                    **kwargs,
+                    **layer_kwargs,
                 )
             if return_pair:
                 hidden_states, prev_mlp_out = out
@@ -1564,6 +1692,8 @@ def _build_model_forward(original):
                 prev_post_ffn_norm = None
 
         hidden_states = self.norm(hidden_states)
+        if unpad_indices is not None:
+            hidden_states = _UnpadScatter.apply(hidden_states, unpad_indices, orig_bsz, orig_seq)
         return BaseModelOutputWithPast(last_hidden_state=hidden_states, cache=cache)
 
     setattr(forward, _MODEL_FORWARD_ATTR, True)
@@ -1574,10 +1704,25 @@ def warm_muse_glimmer(model: nn.Module) -> None:
     """Compile reachable Muse Glimmer Triton kernels on one synthetic row. Rank-local, no collective."""
     if not uses_muse_glimmer_kernels() or not torch.cuda.is_available():
         return
+    hints = current_warmup_hints()
+    allow_cpu_staged = hints.use_peft is not None or hints.has_images is not None or hints.needs_varlen is not None
+    default_dev: torch.device | None = None
     by_device: dict[tuple[torch.device, torch.dtype], tuple[set, set, set, set, list[bool]]] = {}
 
     def _bucket(device: torch.device, dtype: torch.dtype):
         return by_device.setdefault((device, dtype), (set(), set(), set(), set(), [False, False]))
+
+    def _target_dev(tensor: torch.Tensor) -> torch.device | None:
+        nonlocal default_dev
+        if tensor.is_meta:
+            return None
+        if tensor.is_cuda:
+            return tensor.device
+        if not allow_cpu_staged:
+            return None
+        if default_dev is None:
+            default_dev = torch.device(f"cuda:{torch.cuda.current_device()}")
+        return default_dev
 
     for module in model.modules():
         if isinstance(module, modeling_muse_glimmer.MuseGlimmerTextDecoderLayer):
@@ -1586,13 +1731,13 @@ def warm_muse_glimmer(model: nn.Module) -> None:
             if (
                 post_w is not None
                 and pre_w is not None
-                and post_w.is_cuda
                 and post_w.dtype in _SUPPORTED_DTYPES
                 and post_w.dtype == pre_w.dtype
                 and _is_plain_tensor(post_w)
                 and _is_plain_tensor(pre_w)
+                and (dev := _target_dev(post_w)) is not None
             ):
-                bkt = _bucket(post_w.device, post_w.dtype)
+                bkt = _bucket(dev, post_w.dtype)
                 bkt[0].add(
                     (
                         post_w.numel(),
@@ -1603,14 +1748,24 @@ def warm_muse_glimmer(model: nn.Module) -> None:
                 bkt[4][0] |= post_w.requires_grad or pre_w.requires_grad
                 bkt[4][1] |= (not post_w.requires_grad) and (not pre_w.requires_grad)
             ffn_w = getattr(module.post_feedforward_layernorm, "weight", None)
-            if ffn_w is not None and ffn_w.is_cuda and ffn_w.dtype in _SUPPORTED_DTYPES and _is_plain_tensor(ffn_w):
-                bkt = _bucket(ffn_w.device, ffn_w.dtype)
+            if (
+                ffn_w is not None
+                and ffn_w.dtype in _SUPPORTED_DTYPES
+                and _is_plain_tensor(ffn_w)
+                and (dev := _target_dev(ffn_w)) is not None
+            ):
+                bkt = _bucket(dev, ffn_w.dtype)
                 bkt[1].add((ffn_w.numel(), float(module.post_feedforward_layernorm.eps)))
                 bkt[4][0] |= ffn_w.requires_grad
                 bkt[4][1] |= not ffn_w.requires_grad
             in_w = getattr(module.input_layernorm, "weight", None)
-            if in_w is not None and in_w.is_cuda and in_w.dtype in _SUPPORTED_DTYPES and _is_plain_tensor(in_w):
-                bkt = _bucket(in_w.device, in_w.dtype)
+            if (
+                in_w is not None
+                and in_w.dtype in _SUPPORTED_DTYPES
+                and _is_plain_tensor(in_w)
+                and (dev := _target_dev(in_w)) is not None
+            ):
+                bkt = _bucket(dev, in_w.dtype)
                 bkt[2].add((in_w.numel(), float(module.input_layernorm.eps)))
                 bkt[4][0] |= in_w.requires_grad
                 bkt[4][1] |= not in_w.requires_grad
@@ -1619,20 +1774,30 @@ def warm_muse_glimmer(model: nn.Module) -> None:
             k_base = getattr(module.k_proj, "base_layer", module.k_proj)
             q_w = getattr(q_base, "weight", None)
             k_w = getattr(k_base, "weight", None)
-            if q_w is not None and k_w is not None and q_w.is_cuda and q_w.dtype in _SUPPORTED_DTYPES:
+            if (
+                q_w is not None
+                and k_w is not None
+                and q_w.dtype in _SUPPORTED_DTYPES
+                and (dev := _target_dev(q_w)) is not None
+            ):
                 mesh = getattr(q_w, "device_mesh", None)
                 mesh_dims = getattr(mesh, "mesh_dim_names", None) or ()
                 tp_size = mesh["tp"].size() if "tp" in mesh_dims else 1
                 n_q = q_w.shape[0] // (module.head_dim * tp_size)
                 n_k = k_w.shape[0] // (module.head_dim * tp_size)
                 if n_q > 0 and n_k > 0:
-                    _bucket(q_w.device, q_w.dtype)[3].add((n_q, n_k, module.head_dim, float(module.qk_norm.eps)))
+                    _bucket(dev, q_w.dtype)[3].add((n_q, n_k, module.head_dim, float(module.qk_norm.eps)))
 
     units = []
     for (device, dtype), (sandwich, post_res, centered, attn_heads, flags) in sorted(by_device.items(), key=str):
-        warm_train, warm_frozen = flags[0], flags[1]
-        if not (warm_train or warm_frozen):
-            warm_train = warm_frozen = True
+        if hints.use_peft is True:
+            warm_train, warm_frozen = False, True
+        elif hints.use_peft is False:
+            warm_train, warm_frozen = True, False
+        else:
+            warm_train, warm_frozen = flags[0], flags[1]
+            if not (warm_train or warm_frozen):
+                warm_train = warm_frozen = True
         units.extend(
             build_muse_glimmer_warmup_units(
                 device,
@@ -1682,7 +1847,7 @@ def warm_muse_glimmer(model: nn.Module) -> None:
                     qk_rms_norm_rope_bthd(q, k, None, None, e, 1.0)
 
             units.extend((_warm_rope, _warm_nope))
-        units.append(lambda dev=device, dt=dtype: warm_inkling2_glu_kernels(dev, dt))
+        units.append(lambda dev=device, dt=dtype: warm_sigmoid_gate_mul_kernel(dev, dt))
     for unit in _rotated_for_local_rank(units):
         unit()
 
