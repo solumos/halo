@@ -5,14 +5,17 @@ from __future__ import annotations
 
 import copy
 import os
+import tempfile
 import threading
 
 import torch
 import torch.nn.functional as F
 from peft import LoraConfig, get_peft_model
+from safetensors.torch import save_file
 from transformers.models.muse_glimmer.modeling_muse_glimmer import MuseGlimmerTextCenteredRMSNorm
 from trl.trainer.utils import selective_log_softmax as trl_selective_log_softmax
 
+from halo.checkpoint.reading import PinnedH2DTransfer, parse_safetensors_header
 from halo.kernels import muse_spark as ms_kernels
 from halo.kernels import selective_log_softmax as slsm_mod
 from halo.kernels.fused_glu import GluCombine
@@ -1413,6 +1416,43 @@ def _check_fused_selective_log_softmax():
     )
 
 
+def _check_pread_col_slice_to_cuda() -> None:
+    """PinnedH2DTransfer.pread_col_slice_to_cuda streams Shard(1) column slices bit-exact across multi-chunk >32 MiB
+    shapes, same-dtype and cast paths, and both TP ranks."""
+    torch.manual_seed(23)
+    with tempfile.TemporaryDirectory() as tmpdir:
+        path = os.path.join(tmpdir, "tp_shard1.safetensors")
+        w_big = torch.randn(4096, 6144, dtype=torch.bfloat16)  # 48 MiB (> 32 MiB chunk)
+        w_small = torch.randn(37, 128, dtype=torch.bfloat16)
+        save_file({"big": w_big, "small": w_small}, path)
+        hdr = parse_safetensors_header(path)
+        assert hdr is not None
+        fd = os.open(path, os.O_RDONLY)
+        h2d = PinnedH2DTransfer("cuda:0", stage_threads=4)
+        try:
+            for key, ref, dst_dtype in (
+                ("big", w_big, torch.bfloat16),
+                ("big", w_big, torch.float32),
+                ("small", w_small, torch.bfloat16),
+                ("small", w_small, torch.float32),
+            ):
+                _dt, shape, rel_start, _rel_end = hdr.entries[key]
+                abs_off = hdr.data_base + rel_start
+                rows, cols = shape
+                half = cols // 2
+                for rank in (0, 1):
+                    got = h2d.pread_col_slice_to_cuda(
+                        fd, abs_off, (rows, cols), rank * half, half, torch.bfloat16, dst_dtype
+                    )
+                    expected = ref[:, rank * half : (rank + 1) * half].to(device="cuda:0", dtype=dst_dtype)
+                    assert got.shape == expected.shape and got.dtype == dst_dtype
+                    assert torch.equal(got, expected), f"{key} dst={dst_dtype} rank={rank}"
+        finally:
+            h2d.close()
+            os.close(fd)
+    log("  [PASS] pread_col_slice_to_cuda: multi-chunk >32MiB & cast parity bit-exact across TP ranks")
+
+
 @gpu_test_main(exact_world_size=1, prefix="muse_glimmer_kernels")
 def run(ctx) -> dict:
     checks: dict[str, bool] = {}
@@ -1426,6 +1466,7 @@ def run(ctx) -> dict:
         ("whole_backbone_unpad_and_bounded_pred_tokens", _check_whole_backbone_unpad_and_bounded_pred_tokens),
         ("scatter_active_rows_and_tp_softcap_ce", _check_scatter_active_rows_and_tp_softcap_ce),
         ("fused_selective_log_softmax", _check_fused_selective_log_softmax),
+        ("pread_col_slice_to_cuda", _check_pread_col_slice_to_cuda),
         ("benchmark_release_shapes", _benchmark_release_shapes),
     ]:
         record_check(checks, name, fn)

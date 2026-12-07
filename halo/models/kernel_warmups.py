@@ -11,7 +11,10 @@ from dataclasses import dataclass
 import torch
 from torch import nn
 
+from halo.runtime.ranks import get_local_rank, get_local_world_size
+
 KernelWarmup = Callable[[nn.Module], None]
+KernelWarmupUnits = Callable[[nn.Module], list[Callable[[], None]]]
 
 
 @dataclass(frozen=True)
@@ -53,6 +56,7 @@ _active_warmup_scope: ContextVar[KernelWarmupScope] = ContextVar(
     "halo_kernel_warmup_scope", default=_DEFAULT_WARMUP_SCOPE
 )
 _warmups: list[KernelWarmup] = []
+_warmup_unit_collectors: list[KernelWarmupUnits] = []
 _warmup_hints: ContextVar[WarmupHints] = ContextVar("_halo_warmup_hints", default=_DEFAULT_WARMUP_HINTS)
 
 
@@ -122,9 +126,32 @@ def register_kernel_warmup(warmup: KernelWarmup) -> None:
         _warmups.append(warmup)
 
 
+def register_kernel_warmup_units(collector: KernelWarmupUnits) -> None:
+    """Idempotent. Register a rank-local collector returning atomic warm-up callables so
+    :func:`warm_registered_kernels` pools and rotates all warm-up units across ``LOCAL_RANK`` in one pass."""
+    if collector not in _warmup_unit_collectors:
+        _warmup_unit_collectors.append(collector)
+
+
+def rotate_units_for_local_rank(units: list[Callable[[], None]]) -> list[Callable[[], None]]:
+    """Rotate warm-up units by ``LOCAL_RANK`` so ranks sharing a JIT cache compile distinct kernels in parallel."""
+    if len(units) <= 1:
+        return units
+    local_world = get_local_world_size()
+    if local_world <= 1:
+        return units
+    shift = ((get_local_rank() % local_world) * len(units)) // local_world
+    return units[shift:] + units[:shift]
+
+
 def warm_registered_kernels(model: nn.Module) -> None:
     """Runs every registered warm-up with autograd on and inference mode off: a warm-up compiles the backward by
     running it, which a model loaded under ``no_grad`` or ``inference_mode`` would otherwise forbid."""
     with torch.inference_mode(False), torch.enable_grad():
+        pooled_units: list[Callable[[], None]] = []
+        for collector in _warmup_unit_collectors:
+            pooled_units.extend(collector(model))
+        for unit in rotate_units_for_local_rank(pooled_units):
+            unit()
         for warmup in _warmups:
             warmup(model)

@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import functools
 import logging
-import os
+from collections.abc import Callable
 
 import torch
 import torch.nn.functional as F
@@ -46,7 +46,11 @@ from halo.models.attention.backend_setup import (
 )
 from halo.models.attention.layout import TP_OUTPUT_SHARD_SIZE_ATTR
 from halo.models.gradient_checkpointing import patch_layer_forward
-from halo.models.kernel_warmups import current_warmup_hints, register_kernel_warmup
+from halo.models.kernel_warmups import (
+    current_warmup_hints,
+    register_kernel_warmup_units,
+    rotate_units_for_local_rank,
+)
 from halo.models.upstream.upstream_guard import takes_legacy_cache_names, verify_upstream_parameters
 
 logger = logging.getLogger(__name__)
@@ -79,25 +83,6 @@ _INTER_LAYER_CHAIN_STEP2_MARGIN_BYTES = 8 * 1024**3
 _INTER_LAYER_CHAIN_MIN_FREE_BYTES = 16 * 1024**3
 
 _zero_1_cache: dict[tuple[torch.device, torch.dtype], torch.Tensor] = {}
-
-
-def _rotated_for_local_rank(items: list) -> list:
-    """Rotate warm-up units by ``LOCAL_RANK`` so ranks sharing ``TRITON_CACHE_DIR`` compile distinct kernels in
-    parallel."""
-    if len(items) <= 1:
-        return items
-    try:
-        local_rank = int(os.environ.get("LOCAL_RANK", "0"))
-    except ValueError:
-        local_rank = 0
-    try:
-        local_world = int(os.environ.get("LOCAL_WORLD_SIZE", "0"))
-    except ValueError:
-        local_world = 0
-    if local_world <= 1:
-        return items
-    shift = ((local_rank % local_world) * len(items)) // local_world
-    return items[shift:] + items[:shift]
 
 
 def uses_muse_glimmer_kernels() -> bool:
@@ -1717,10 +1702,11 @@ def _build_model_forward(original):
     return forward
 
 
-def warm_muse_glimmer(model: nn.Module) -> None:
-    """Compile reachable Muse Glimmer Triton kernels on one synthetic row. Rank-local, no collective."""
+def _collect_muse_glimmer_warmup_units(model: nn.Module) -> list[Callable[[], None]]:
+    """Collect reachable Muse Glimmer Triton warm-up units so :func:`warm_registered_kernels` pools and rank-rotates
+    them together with head/CE warm-ups across ranks. Rank-local, no collective."""
     if not uses_muse_glimmer_kernels() or not torch.cuda.is_available():
-        return
+        return []
     hints = current_warmup_hints()
     allow_cpu_staged = (
         hints.use_peft is not None
@@ -1887,7 +1873,12 @@ def warm_muse_glimmer(model: nn.Module) -> None:
                         qk_rms_norm_rope_bthd(q, k, None, None, e, 1.0)
 
             units.append(_warm_nope)
-    for unit in _rotated_for_local_rank(units):
+    return units
+
+
+def warm_muse_glimmer(model: nn.Module) -> None:
+    """Compile reachable Muse Glimmer Triton kernels on one synthetic row. Rank-local, no collective."""
+    for unit in rotate_units_for_local_rank(_collect_muse_glimmer_warmup_units(model)):
         unit()
 
 
@@ -1940,4 +1931,4 @@ def apply_muse_glimmer_patches() -> None:
         )
         patch_layer_forward(model_cls, _build_model_forward(model_cls.forward))
 
-    register_kernel_warmup(warm_muse_glimmer)
+    register_kernel_warmup_units(_collect_muse_glimmer_warmup_units)

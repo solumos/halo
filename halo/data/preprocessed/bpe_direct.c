@@ -119,6 +119,7 @@ void *bpe_direct_decode_worker(void *arg) {
                 uint8_t hi = 0;
                 for (int j = 0; j < dlen; j++) hi |= dec_buf.buf[j];
                 if ((hi & 0x80u) == 0u && m->ascii_pair != NULL) {
+                    if (dlen == 2) continue;
                     out_n = bpe_merge_stack_ascii(m, dec_buf.buf, dlen, syms);
                 } else if (t->is_sp_mode) {
 #if !defined(BPE_ACTIVE_FAMILY) || BPE_ACTIVE_FAMILY == 5
@@ -129,8 +130,8 @@ void *bpe_direct_decode_worker(void *arg) {
                     continue;
 #endif
                 } else {
-                    for (int j = 0; j < dlen; j++) syms[j] = m->byte_to_id[dec_buf.buf[j]];
-                    out_n = bpe_merge_stack_ids(m, syms, dlen);
+                    /* Optional cache under verify_merges: skip non-ASCII tokens (halves load time & L3 footprint). */
+                    continue;
                 }
                 if (out_n != 1 || syms[0] != vs->recs[i].id) continue;
             } else if (dlen > 255) {

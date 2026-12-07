@@ -897,8 +897,7 @@ def warm_fa4_kernels(model: PreTrainedModel, *, dtype: torch.dtype, device: torc
         dense_fn = flash_kernel("flash_attention_4", varlen=False)
         varlen_fn = flash_kernel("flash_attention_4") if scope.warm_varlen else None
 
-        def _run_unit(flash_fn, q_shape, kv_shape, *, causal, varlen_len, choice, warm_no_grad, kw) -> None:
-            q, k, v = (torch.zeros(*shape, device=device, dtype=dtype) for shape in (q_shape, kv_shape, kv_shape))
+        def _build_extra(varlen_len: int | None, kw: dict) -> dict:
             extra = dict(kw)
             if varlen_len is not None:
                 cu_seqlens = torch.arange(0, 3 * varlen_len, varlen_len, device=device, dtype=torch.int32)
@@ -908,17 +907,38 @@ def warm_fa4_kernels(model: PreTrainedModel, *, dtype: torch.dtype, device: torc
                     "max_seqlen_q": varlen_len,
                     "max_seqlen_k": varlen_len,
                 }
-            call = functools.partial(
-                flash_fn, softmax_scale=q_shape[-1] ** -0.5, causal=causal, deterministic=deterministic, **extra
-            )
+            return extra
+
+        def _run_no_grad_unit(flash_fn, q_shape, kv_shape, *, causal, varlen_len, kw) -> None:
+            q, k, v = (torch.zeros(*shape, device=device, dtype=dtype) for shape in (q_shape, kv_shape, kv_shape))
             # Inputs needing no gradient (no_grad, frozen layers, a reentrant checkpoint's first pass) key a forward
-            # that writes no log-sum-exp.
-            if warm_no_grad:
-                with torch.no_grad():
-                    call(q, k, v)
-            q, k, v = (t.requires_grad_() for t in (q, k, v))
+            # that writes no log-sum-exp; kept as its own unit so multi-rank rotation compiles it concurrently with bwd.
+            with torch.no_grad():
+                flash_fn(
+                    q,
+                    k,
+                    v,
+                    softmax_scale=q_shape[-1] ** -0.5,
+                    causal=causal,
+                    deterministic=deterministic,
+                    **_build_extra(varlen_len, kw),
+                )
+
+        def _run_unit(flash_fn, q_shape, kv_shape, *, causal, varlen_len, choice, kw) -> None:
+            q, k, v = (
+                torch.zeros(*shape, device=device, dtype=dtype, requires_grad=True)
+                for shape in (q_shape, kv_shape, kv_shape)
+            )
             with env_pinned(FA4_BWD_PACK_GQA_ENV, choice):
-                out = call(q, k, v)
+                out = flash_fn(
+                    q,
+                    k,
+                    v,
+                    softmax_scale=q_shape[-1] ** -0.5,
+                    causal=causal,
+                    deterministic=deterministic,
+                    **_build_extra(varlen_len, kw),
+                )
                 (out[0] if isinstance(out, tuple) else out).sum().backward()
 
         warm_no_grad_enabled = (hints.needs_no_grad is not False) or has_routed_experts(getattr(model, "config", None))
@@ -942,7 +962,19 @@ def warm_fa4_kernels(model: PreTrainedModel, *, dtype: torch.dtype, device: torc
             use_varlen = varlen and scope.warm_varlen and varlen_fn is not None
             calls = 0
             for length in lengths:
-                for idx, choice in enumerate(choices):
+                if warm_no_grad_enabled:
+                    units.append(
+                        functools.partial(
+                            _run_no_grad_unit,
+                            dense_fn,
+                            (1, length, heads, head_dim),
+                            (1, length, kv_heads, head_dim),
+                            causal=causal,
+                            varlen_len=None,
+                            kw=kw,
+                        )
+                    )
+                for choice in choices:
                     units.append(
                         functools.partial(
                             _run_unit,
@@ -952,13 +984,24 @@ def warm_fa4_kernels(model: PreTrainedModel, *, dtype: torch.dtype, device: torc
                             causal=causal,
                             varlen_len=None,
                             choice=choice,
-                            warm_no_grad=(idx == 0 and warm_no_grad_enabled),
                             kw=kw,
                         )
                     )
                 calls += 1
                 if use_varlen:
-                    for idx, choice in enumerate(choices):
+                    if warm_no_grad_enabled:
+                        units.append(
+                            functools.partial(
+                                _run_no_grad_unit,
+                                varlen_fn,
+                                (2 * length, heads, head_dim),
+                                (2 * length, kv_heads, head_dim),
+                                causal=causal,
+                                varlen_len=length,
+                                kw=kw,
+                            )
+                        )
+                    for choice in choices:
                         units.append(
                             functools.partial(
                                 _run_unit,
@@ -968,7 +1011,6 @@ def warm_fa4_kernels(model: PreTrainedModel, *, dtype: torch.dtype, device: torc
                                 causal=causal,
                                 varlen_len=length,
                                 choice=choice,
-                                warm_no_grad=(idx == 0 and warm_no_grad_enabled),
                                 kw=kw,
                             )
                         )

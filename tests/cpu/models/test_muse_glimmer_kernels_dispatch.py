@@ -57,7 +57,7 @@ def test_apply_patches_is_idempotent_and_registers_warmup():
     family.apply_muse_glimmer_patches()
     assert MuseGlimmerTextDecoderLayer.forward is first_layer_fwd
     assert MuseGlimmerTextModel.forward is first_model_fwd
-    assert family.warm_muse_glimmer in kernel_warmups._warmups
+    assert family._collect_muse_glimmer_warmup_units in kernel_warmups._warmup_unit_collectors
 
     apply_muse_glimmer_cuda_head_patch()
     first_head_fwd = MuseGlimmerForConditionalGeneration.forward

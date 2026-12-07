@@ -237,6 +237,56 @@ class PinnedH2DTransfer:
             self._commit_slot_slice(slot_idx, chunk_bytes, stream)
         return dst
 
+    def pread_col_slice_to_cuda(
+        self,
+        fd: int,
+        file_off: int,
+        full_shape: tuple[int, int],
+        col_start: int,
+        local_cols: int,
+        src_dtype: torch.dtype,
+        dst_dtype: torch.dtype,
+    ) -> torch.Tensor:
+        """Stream column slice ``[:, col_start : col_start + local_cols]`` of a 2D tensor straight from ``fd`` into
+        CUDA through the shared 32 MiB pinned/GPU scratch without allocating the full unsharded tensor."""
+        rows, cols = full_shape
+        if rows == 0 or local_cols == 0:
+            return torch.empty((rows, local_cols), dtype=dst_dtype, device=self._device)
+        elem_bytes = src_dtype.itemsize
+        row_bytes = cols * elem_bytes
+        if row_bytes > _PINNED_CHUNK_BYTES:
+            dst = torch.empty((rows, local_cols), dtype=dst_dtype, device=self._device)
+            col_off_bytes = col_start * elem_bytes
+            for row in range(rows):
+                dst[row].copy_(
+                    self.pread_to_cuda(
+                        fd, file_off + row * row_bytes + col_off_bytes, (local_cols,), src_dtype, dst_dtype
+                    )
+                )
+            return dst
+        stream = torch.cuda.current_stream(self._device)
+        dst = torch.empty((rows, local_cols), dtype=dst_dtype, device=self._device)
+        if self._cast_scratch is None:
+            self._cast_scratch = torch.empty(_PINNED_CHUNK_BYTES, dtype=torch.uint8, device=self._device)
+        rows_per_chunk = _PINNED_CHUNK_BYTES // row_bytes
+        col_end = col_start + local_cols
+        for row0 in range(0, rows, rows_per_chunk):
+            n_rows = min(rows_per_chunk, rows - row0)
+            chunk_bytes = n_rows * row_bytes
+            slot_idx, start = self._reserve_slot_slice(chunk_bytes, stream)
+            staged = self._slots[slot_idx][start : start + chunk_bytes]
+            pread_into_buffer(fd, staged, file_off + row0 * row_bytes, self._pool, self._stage_threads)
+            issued = False
+            try:
+                scratch_bytes = self._cast_scratch[:chunk_bytes]
+                scratch_bytes.copy_(staged, non_blocking=True)
+                issued = True
+                dst[row0 : row0 + n_rows].copy_(scratch_bytes.view(src_dtype).view(n_rows, cols)[:, col_start:col_end])
+            finally:
+                if issued:
+                    self._commit_slot_slice(slot_idx, chunk_bytes, stream)
+        return dst
+
     def iter_pread_to_cuda(
         self,
         fd: int,

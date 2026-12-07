@@ -68,7 +68,11 @@ from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.head_transform import HeadTransform, resolve_head_transform, resolve_head_transform_spec
 from halo.models.introspection.config_access import get_config_field
 from halo.models.introspection.unwrapping import base_transformers_model
-from halo.models.kernel_warmups import current_warmup_hints, register_kernel_warmup
+from halo.models.kernel_warmups import (
+    current_warmup_hints,
+    register_kernel_warmup_units,
+    rotate_units_for_local_rank,
+)
 from halo.models.moe.config_fields import has_routed_experts
 from halo.models.upstream.upstream_guard import resolve_cache_name, takes_legacy_cache_names
 
@@ -4007,7 +4011,7 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
     :func:`fused_head_ce_sum`. ``router_aux_loss_in_head`` refuses ``output_router_logits``, since nothing would add
     that term to the objective. ``fp32_logits`` casts the logits of a forward that returns them before softcap, as the
     family's own head does."""
-    register_kernel_warmup(warm_softcap_ce_kernels)
+    register_kernel_warmup_units(_collect_softcap_ce_warmup_units)
 
     @takes_legacy_cache_names
     def lce_forward(
@@ -4466,7 +4470,7 @@ def build_cuda_only_wrapper_lce_forward(
 def apply_muse_glimmer_cuda_head_patch() -> None:
     """Idempotently install the CUDA-only fused head loss / scale+softcap wrapper on
     ``MuseGlimmerForConditionalGeneration``."""
-    register_kernel_warmup(warm_softcap_ce_kernels)
+    register_kernel_warmup_units(_collect_softcap_ce_warmup_units)
     cls = modeling_muse_glimmer.MuseGlimmerForConditionalGeneration
     if (
         getattr(cls.forward, _MUSE_GLIMMER_CUDA_HEAD_PATCHED_ATTR, False)
@@ -4481,7 +4485,7 @@ def apply_muse_glimmer_cuda_head_patch() -> None:
 def apply_muse_spark_cuda_head_patch() -> None:
     """Idempotently install the CUDA-only fused head loss / scale+softcap wrapper on
     ``MuseSparkForConditionalGeneration``."""
-    register_kernel_warmup(warm_softcap_ce_kernels)
+    register_kernel_warmup_units(_collect_softcap_ce_warmup_units)
     cls = modeling_muse_spark.MuseSparkForConditionalGeneration
     if (
         getattr(cls.forward, _MUSE_SPARK_CUDA_HEAD_PATCHED_ATTR, False)
@@ -4634,33 +4638,17 @@ def head_token_ce_sum(model: nn.Module, *, fused: bool) -> Callable[..., torch.T
     return score
 
 
-def _rotated_flce_units(items: list) -> list:
-    if len(items) <= 1:
-        return items
-    try:
-        local_rank = int(os.environ.get("LOCAL_RANK", "0"))
-    except ValueError:
-        local_rank = 0
-    try:
-        local_world = int(os.environ.get("LOCAL_WORLD_SIZE", "0"))
-    except ValueError:
-        local_world = 0
-    if local_world <= 1:
-        return items
-    shift = ((local_rank % local_world) * len(items)) // local_world
-    return items[shift:] + items[:shift]
-
-
-def warm_softcap_ce_kernels(model: nn.Module) -> None:
-    """Rank-rotated load-time warm-up of softcapped FLCE and ``fused_scale_softcap`` Triton kernels so Step 1 does not
-    cold-compile them in lockstep across ranks. Rank-local, no collective."""
+def _collect_softcap_ce_warmup_units(model: nn.Module) -> list[Callable[[], None]]:
+    """Collect atomic load-time warm-up units for softcapped FLCE, ``selective_log_softmax``, and
+    ``fused_scale_softcap`` so :func:`warm_registered_kernels` can pool and rank-rotate them across modules."""
     if not torch.cuda.is_available():
-        return
+        return []
     base = base_transformers_model(model)
-    head = base.get_output_embeddings()
+    get_out = getattr(base, "get_output_embeddings", None)
+    head = get_out() if callable(get_out) else None
     w = getattr(head, "weight", None)
     if w is None or w.is_meta or w.ndim != 2 or w.dtype not in (torch.bfloat16, torch.float16, torch.float32):
-        return
+        return []
     hints = current_warmup_hints()
     allow_cpu_staged = (
         hints.use_peft is not None
@@ -4670,12 +4658,12 @@ def warm_softcap_ce_kernels(model: nn.Module) -> None:
         or hints.needs_full_logits is not None
     )
     if not w.is_cuda and not allow_cpu_staged:
-        return
+        return []
     device = w.device if w.is_cuda else torch.device(f"cuda:{torch.cuda.current_device()}")
     dtype = w.dtype
     vocab_size = int(w.shape[0])
     if vocab_size < 1:
-        return
+        return []
     units: list[Callable[[], None]] = []
     warm_no_grad = (hints.needs_no_grad is not False) or has_routed_experts(getattr(base, "config", None))
     try:
@@ -4695,9 +4683,7 @@ def warm_softcap_ce_kernels(model: nn.Module) -> None:
             )
         )
     if transform is None or transform.softcap is None or not (0.0 < float(transform.softcap) <= 60.0):
-        for unit in _rotated_flce_units(units):
-            unit()
-        return
+        return units
     softcap = float(transform.softcap)
     logit_scale = 1.0 if transform.logit_scale is None else float(transform.logit_scale)
     can_single_pass = softcap <= 45.0 and vocab_size <= (1 << 20) and dtype in (torch.bfloat16, torch.float32)
@@ -4907,5 +4893,11 @@ def warm_softcap_ce_kernels(model: nn.Module) -> None:
 
         units.append(_warm_scatter_active)
 
-    for unit in _rotated_flce_units(units):
+    return units
+
+
+def warm_softcap_ce_kernels(model: nn.Module) -> None:
+    """Rank-rotated load-time warm-up of softcapped FLCE and ``fused_scale_softcap`` Triton kernels so Step 1 does not
+    cold-compile them in lockstep across ranks. Rank-local, no collective."""
+    for unit in rotate_units_for_local_rank(_collect_softcap_ce_warmup_units(model)):
         unit()

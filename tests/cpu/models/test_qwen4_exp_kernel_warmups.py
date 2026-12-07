@@ -25,6 +25,7 @@ STREAMS, HIDDEN, RANK = 3, 24, 8
 @pytest.fixture(autouse=True)
 def _registered_warmups(monkeypatch):
     monkeypatch.setattr(kernel_warmups, "_warmups", [])
+    monkeypatch.setattr(kernel_warmups, "_warmup_unit_collectors", [])
     apply_qwen4_exp_patches(tiny_qwen4_exp_text_config())
 
 
@@ -76,6 +77,7 @@ def test_the_family_patches_register_both_warmups_once():
 def test_finalizing_runs_every_registered_warmup_over_the_model(monkeypatch):
     seen = []
     monkeypatch.setattr(kernel_warmups, "_warmups", [seen.append])
+    monkeypatch.setattr(kernel_warmups, "_warmup_unit_collectors", [])
     model = torch.nn.Linear(2, 2)
     finalize_loaded_model(model)
     assert seen == [model]
