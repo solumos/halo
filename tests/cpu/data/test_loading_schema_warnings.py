@@ -68,14 +68,14 @@ def test_a_declared_column_typed_differently_across_datasets_is_refused_by_its_k
 def test_declared_column_absent_from_one_dataset_is_pinned_not_dropped(caplog):
     """A declared column only one entry carries is union-filled with nulls, and a pinned column is not lost."""
     ds_with = Dataset.from_dict({"conversation": ["a"], "tools": [[{"name": "f"}]]})
-    ds_without = Dataset.from_dict({"conversation": ["b"]})
+    ds_without = Dataset.from_dict({"conversation": ["b", "c", "d"]}).select([2, 0], keep_in_memory=True)
 
     with caplog.at_level(logging.WARNING, logger=_CORPUS_LOGGER):
         pinned = _pin_declared_columns([ds_with, ds_without], ["with", "without"], {"tools_field": "tools"})
         normalized = _normalize_dataset_schema(pinned)
 
     assert all("tools" in ds.column_names for ds in normalized)
-    assert normalized[1]["tools"] == [None]
+    assert normalized[1]["tools"] == [None, None]
     assert not [r for r in caplog.records if r.levelno >= logging.WARNING], [r.getMessage() for r in caplog.records]
 
 

@@ -274,6 +274,69 @@ def render_generation_prompt(
     return text
 
 
+def render_generation_prompts_batch(
+    tokenizer: PreTrainedTokenizer,
+    messages_list: list[list[dict[str, Any]]],
+    *,
+    max_prompt_length: int | None = None,
+    template_kwargs_list: list[dict[str, Any]] | None = None,
+) -> list[str | None]:
+    """Batch version of :func:`render_generation_prompt`, matching per-row outputs bit-for-bit."""
+    if not messages_list:
+        return []
+    if template_kwargs_list is not None and len(template_kwargs_list) != len(messages_list):
+        raise ValueError(
+            f"messages_list ({len(messages_list)}) and template_kwargs_list ({len(template_kwargs_list)}) "
+            "must have equal length"
+        )
+    for messages in messages_list:
+        reject_image_content(messages, "generation prompt")
+
+    static_kwargs: dict[str, Any] | None
+    if template_kwargs_list is None:
+        static_kwargs = {}
+    elif all(kw == template_kwargs_list[0] for kw in template_kwargs_list):
+        static_kwargs = template_kwargs_list[0]
+    else:
+        static_kwargs = None
+
+    texts: list[str] | None = None
+    if static_kwargs is not None:
+        with_tools = static_kwargs.get("tools") is not None
+        prepped = [resolve_template_conversation(tokenizer, msgs, with_tools=with_tools) for msgs in messages_list]
+        try:
+            rendered = tokenizer.apply_chat_template(
+                prepped, tokenize=False, add_generation_prompt=True, **static_kwargs
+            )
+            if (
+                isinstance(rendered, list)
+                and len(rendered) == len(prepped)
+                and all(isinstance(item, str) for item in rendered)
+            ):
+                texts = rendered
+        except Exception:
+            texts = None
+
+    if texts is None:
+        kwargs_iter = template_kwargs_list if template_kwargs_list is not None else [{} for _ in messages_list]
+        texts = [
+            render_chat_template(tokenizer, msgs, add_generation_prompt=True, **kw)
+            for msgs, kw in zip(messages_list, kwargs_iter, strict=True)
+        ]
+
+    if probe_tokenizer_specials(tokenizer).adds_leading_bos:
+        texts = [_strip_leading_bos(text, tokenizer) for text in texts]
+
+    if max_prompt_length is None:
+        return list(texts)
+
+    encoded_list = tokenize_rendered_batch(tokenizer, texts, for_generation=True, truncation=False, padding=False)
+    return [
+        text if len(encoded["input_ids"]) <= max_prompt_length else None
+        for text, encoded in zip(texts, encoded_list, strict=True)
+    ]
+
+
 def tokenize_rendered(tokenizer: PreTrainedTokenizer, text: str, *, for_generation: bool = False, **tokenizer_kwargs):
     """Tokenize so each special appears once: a post-processor prepending BOS gets the text with its rendered BOS
     stripped, any other keeps the text verbatim and adds specials only when it appends a suffix (Zaya's EOS).

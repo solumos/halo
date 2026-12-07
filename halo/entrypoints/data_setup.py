@@ -2,15 +2,21 @@
 freeze, the FSDP2 refusal of a batch holding no image), the pipeline-parallel refusal of a row holding a media
 placeholder the composite would replace, shared prepare steps and switches for TRL's dataset prep."""
 
+import contextlib
+import hashlib
 import logging
 import os
+import uuid
 from collections.abc import Callable, Mapping
 from dataclasses import replace
 from typing import Any
 
+import datasets
 import pyarrow as pa
 import pyarrow.compute as pc
-from datasets import Dataset
+from datasets import Dataset, DatasetDict, DatasetInfo, Features, Sequence, Value
+from datasets.arrow_writer import ArrowWriter
+from datasets.table import InMemoryTable
 from transformers import PreTrainedTokenizer
 
 from halo.callbacks.generate_examples import GenerateExamplesCallback
@@ -19,15 +25,23 @@ from halo.checkpoint.format import TRAINER_STATE_FILE
 from halo.config_validation import differs_from_default, reject_non_default_args, reject_unsupported_args
 from halo.data.collators.vlm import VLMDataCollator
 from halo.data.conversation import template_column_kwargs
-from halo.data.pipeline.coordinated_map import coordinated_map, resolve_map_num_proc, run_load_rank_first
+from halo.data.pipeline.coordinated_map import (
+    coordinated_dataset_operation,
+    coordinated_map_and_filter,
+    resolve_map_num_proc,
+    run_load_rank_first,
+)
+from halo.data.pipeline.map_cache_key import map_cache_file_name
 from halo.data.pipeline.preferences import (
+    PreferencePretokenizeConfig,
     drop_empty_reply_pairs_from_splits,
     prepare_generative_dataset,
     prepare_preference_datasets,
 )
 from halo.data.pipeline.rejected_rows import dataset_total_size, report_rejected_rows
-from halo.data.pipeline.text_rows import build_chat_batch_processor, text_render_kwargs
+from halo.data.pipeline.text_rows import build_chat_batch_processor, build_chat_row_processor, text_render_kwargs
 from halo.data.pipeline.vlm_rows import prepare_vlm_dataset
+from halo.data.preprocessed.chat_tokenization import supports_fast_chat_tokenizer, tokenize_chat_split_to_table
 from halo.data.sources.loading import is_presharded_dataset_load_across_ranks, load_datasets, share_s3_control_files
 from halo.data.sources.token_mix import (
     TokenMix,
@@ -57,7 +71,12 @@ from halo.models.introspection.module_tree import (
 from halo.models.introspection.unwrapping import find_peft_model, unwrap_framework_wrappers
 from halo.models.media_placeholders import media_placeholder_ids, replaces_media_placeholder_ids
 from halo.models.moe.family_specs import find_moe_family_spec_for_config
-from halo.runtime.consensus import refusal_text, reject_across_ranks, run_on_rank0_raising_everywhere
+from halo.runtime.consensus import (
+    rank_consensus,
+    refusal_text,
+    reject_across_ranks,
+    run_on_rank0_raising_everywhere,
+)
 from halo.runtime.filesystem import is_fs_save_rank
 from halo.runtime.ranks import is_global_main_process
 from halo.trainers.construction.training_args_overrides import uses_evaluation
@@ -65,6 +84,10 @@ from halo.trainers.loop.dataloaders import resolve_data_seed
 
 logger = logging.getLogger(__name__)
 
+_DEFAULT_COORDINATED_MAP_AND_FILTER = coordinated_map_and_filter
+_DEFAULT_BUILD_CHAT_ROW_PROCESSOR = build_chat_row_processor
+_DEFAULT_BUILD_CHAT_BATCH_PROCESSOR = build_chat_batch_processor
+_FAST_CHAT_FEATURES = Features({"input_ids": Sequence(Value("int32")), "attention_mask": Sequence(Value("int8"))})
 # Rows read per batch when a split is scanned for media placeholder ids.
 PLACEHOLDER_SCAN_ROWS = 4096
 
@@ -645,32 +668,138 @@ def verify_token_sources_fit_model(
         )
 
 
+def _tokenize_chat_split_cached(
+    split_ds: Dataset,
+    split_name: str,
+    tokenizer: PreTrainedTokenizer,
+    *,
+    max_length: int,
+    eos_token_ids: frozenset[int],
+    render_kwargs: dict[str, Any],
+    num_proc: int,
+    cache_file_path: str | None,
+    cache_key_name: str,
+    load_from_cache_file: bool,
+) -> Dataset:
+    """Tokenize one chat split via COW-fork + C99 BPE and reuse or atomically write ``cache_file_path``."""
+    caching = datasets.is_caching_enabled()
+    if caching and load_from_cache_file and cache_file_path and os.path.isfile(cache_file_path):
+        return Dataset.from_file(cache_file_path, split=split_ds.split)
+    table = tokenize_chat_split_to_table(
+        split_ds,
+        tokenizer,
+        max_length=max_length,
+        eos_token_ids=eos_token_ids,
+        render_kwargs=render_kwargs,
+        num_proc=num_proc,
+    )
+    if caching and cache_file_path:
+        tmp_path = f"{cache_file_path}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
+        try:
+            with ArrowWriter(path=tmp_path, features=_FAST_CHAT_FEATURES) as writer:
+                writer.write_table(table)
+                writer.finalize()
+            os.replace(tmp_path, cache_file_path)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp_path)
+            raise
+        return Dataset.from_file(cache_file_path, split=split_ds.split)
+    fingerprint = hashlib.md5(f"{cache_key_name}:{split_name}".encode()).hexdigest()
+    return Dataset(
+        InMemoryTable(table),
+        info=DatasetInfo(features=_FAST_CHAT_FEATURES),
+        split=split_ds.split,
+        fingerprint=fingerprint,
+    )
+
+
 def prepare_chat_text_split(ds, tokenizer, args, training_config, model_config, generation_config, *, desc: str):
-    """COLLECTIVE: ``(train, eval)`` chat-templated and tokenized once in batched Arrow passes; a row over
-    ``max_length`` is dropped inside the map, never truncated mid-turn, and a last assistant turn the template leaves
-    open is closed against the terminators the model and generation configs name. ``desc`` keys the map's cache."""
+    """COLLECTIVE: ``(train, eval)`` chat-templated and tokenized once; a row over ``max_length`` is dropped, never
+    truncated mid-turn, and a last assistant turn the template leaves open is closed against the terminators the model
+    and generation configs name. ``desc`` keys the map's cache."""
     render_kwargs = text_render_kwargs(args)
     eos_token_ids = resolve_eos_token_ids(tokenizer, model_config, generation_config)
-    original_size = dataset_total_size(ds)
-    ds = coordinated_map(
-        ds,
-        build_chat_batch_processor(
-            tokenizer=tokenizer, max_length=training_config.max_length, eos_token_ids=eos_token_ids, **render_kwargs
-        ),
-        batched=True,
-        batch_size=512,
-        # sorted: this list feeds the coordinated-map cache key, and set order is hash-randomized per process.
-        remove_columns=sorted(set(ds["train"].column_names)),
-        desc=desc,
-        cache_key_extras={
-            **render_kwargs,
-            "add_generation_prompt": False,
-            "eos_token_ids": sorted(eos_token_ids),
-            "max_length": training_config.max_length,
-        },
-        num_proc=resolve_map_num_proc(training_config.dataset_num_proc),
+    # sorted: this list feeds the coordinated-map cache key, and set order is hash-randomized per process.
+    remove_columns = sorted(set(ds["train"].column_names))
+    cache_key_extras = {**render_kwargs, "add_generation_prompt": False, "eos_token_ids": sorted(eos_token_ids)}
+    num_proc = resolve_map_num_proc(training_config.dataset_num_proc)
+
+    local_fast = (
+        coordinated_map_and_filter is _DEFAULT_COORDINATED_MAP_AND_FILTER
+        and build_chat_row_processor is _DEFAULT_BUILD_CHAT_ROW_PROCESSOR
+        and build_chat_batch_processor is _DEFAULT_BUILD_CHAT_BATCH_PROCESSOR
+        and isinstance(ds, DatasetDict)
+        and all(set(split.column_names) <= set(remove_columns) and split._format_type is None for split in ds.values())
     )
-    report_rejected_rows(original_size, dataset_total_size(ds), "processing (checked via input_ids)")
+    if local_fast:
+        try:
+            base_cols = tuple(
+                tokenizer("sample", truncation=True, padding=False, max_length=training_config.max_length).keys()
+            )
+            local_fast = supports_fast_chat_tokenizer(tokenizer, base_cols=base_cols)
+        except Exception:
+            local_fast = False
+
+    if rank_consensus(local_fast).all_ok:
+        original_size = dataset_total_size(ds)
+        cache_file_name = map_cache_file_name(
+            "fast_chat",
+            _tokenize_chat_split_cached,
+            ds,
+            desc,
+            {
+                "remove_columns": remove_columns,
+                "fn_kwargs": {"tokenizer": tokenizer, "max_length": training_config.max_length},
+            },
+            cache_key_extras=cache_key_extras,
+        )
+
+        def run_fast(**operation_kwargs) -> DatasetDict:
+            cache_map = operation_kwargs.get("cache_file_names") or {}
+            workers = operation_kwargs.get("num_proc") or 1
+            load_cache = bool(operation_kwargs.get("load_from_cache_file", True))
+            return DatasetDict(
+                {
+                    name: _tokenize_chat_split_cached(
+                        split_ds,
+                        name,
+                        tokenizer,
+                        max_length=training_config.max_length,
+                        eos_token_ids=eos_token_ids,
+                        render_kwargs=render_kwargs,
+                        num_proc=workers,
+                        cache_file_path=cache_map.get(name),
+                        cache_key_name=cache_file_name,
+                        load_from_cache_file=load_cache,
+                    )
+                    for name, split_ds in ds.items()
+                }
+            )
+
+        ds = coordinated_dataset_operation(
+            run_fast,
+            dataset=ds,
+            operation_name=desc,
+            num_proc=num_proc,
+            cache_file_name=cache_file_name,
+        )
+        report_rejected_rows(original_size, dataset_total_size(ds), "processing (checked via input_ids)")
+        return ds["train"], ds["test"]
+
+    use_batched = build_chat_row_processor is _DEFAULT_BUILD_CHAT_ROW_PROCESSOR
+    processor_fn = (build_chat_batch_processor if use_batched else build_chat_row_processor)(
+        tokenizer=tokenizer, max_length=training_config.max_length, eos_token_ids=eos_token_ids, **render_kwargs
+    )
+    ds = coordinated_map_and_filter(
+        ds,
+        processor_fn,
+        remove_columns=remove_columns,
+        desc=desc,
+        cache_key_extras=cache_key_extras,
+        num_proc=num_proc,
+        batched=use_batched,
+    )
     return ds["train"], ds["test"]
 
 
@@ -711,6 +840,7 @@ def prepare_script_preference_data(
     *,
     is_vlm_data: bool,
     generation_max_prompt_length: int | None,
+    pretokenize: PreferencePretokenizeConfig | None = None,
 ):
     """``(train_dataset, eval_dataset, generate_callback)``, the callback ``None`` when nothing generates. VLM rows
     pass through, after the empty-reply filter: both trainers chat-template and tokenize them themselves."""
@@ -722,8 +852,9 @@ def prepare_script_preference_data(
         train_dataset, eval_dataset = train_split, test_split
     else:
         template_columns = template_column_kwargs(args)
+        pretok_kwargs = {"pretokenize": pretokenize} if pretokenize is not None else {}
         train_dataset, eval_dataset = prepare_preference_datasets(
-            train_split, test_split, tokenizer, num_proc=num_proc, **template_columns
+            train_split, test_split, tokenizer, num_proc=num_proc, **template_columns, **pretok_kwargs
         )
         # Only when the callback will consume it: the prep tokenizes the whole test split.
         if args.generate_eval_examples:

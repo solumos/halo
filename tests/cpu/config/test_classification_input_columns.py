@@ -227,5 +227,43 @@ def test_an_unread_split_with_no_label_column_adds_no_class(classification, data
     assert classification.build_label_list(labels) == ["0", "1"]
 
 
+def test_labels_in_split_multi_label_arrow_simd_and_batched_tokenization_parity(classification):
+    """Multi-label labels_in_split uses Arrow SIMD without materializing the column and batched tokenization matches
+    tokenize_classification_row bit-for-bit."""
+    multi_ds = DatasetDict(
+        {
+            "train": Dataset.from_dict(
+                {
+                    "prompt": [_TURNS, _TURNS, _TURNS],
+                    "label": [[0, 2], [2, -1], [1]],
+                }
+            )
+        }
+    )
+    assert set(classification.labels_in_split(multi_ds, "train")) == {"0", "1", "2", "-1"}
+    # Selected slice must only report labels from the selected rows.
+    sliced = DatasetDict({"train": multi_ds["train"].select([0, 2])})
+    assert set(classification.labels_in_split(sliced, "train")) == {"0", "1", "2"}
+
+    tokenizer = word_level_tokenizer(["hello", "world", "alpha", "beta", "high"])
+    tokenizer.chat_template = "{% for m in messages %}{{ m['role'] }}:{{ m['content'] }}\n{% endfor %}"
+    rows = [
+        {"text": "hello world", "label": [0, 2]},
+        {"text": "alpha beta", "label": [1, -1]},
+    ]
+    batch = {k: [r[k] for r in rows] for k in rows[0]}
+    kwargs = {
+        "tokenizer": tokenizer,
+        "max_length": 32,
+        "label_to_id": {"0": 0, "1": 1, "2": 2},
+        "is_multi_label": True,
+        "text_field": "text",
+    }
+    got = classification.tokenize_classification_batch(batch, **kwargs)
+    refs = [classification.tokenize_classification_row(r, **kwargs) for r in rows]
+    for k in refs[0]:
+        assert got[k] == [r[k] for r in refs]
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

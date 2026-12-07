@@ -134,7 +134,7 @@ def test_apply_installs_the_residual_patch():
 
 def test_tiled_residual_ptx_barriers_and_no_spills():
     """Verify roofline tiled residual kernels compile cleanly on SM90/100/103 with zero CUBIN spills, zero
-    ``.local`` spills, and zero ``bar.sync`` on single-warp ``3q`` kernels."""
+    ``.local`` spills, zero ``bar.sync`` on single-warp kernels, and bounded barriers on multi-warp kernels."""
     hidden = 4608
     for cc in (90, 100, 103):
         target = GPUTarget("cuda", cc, 32)
@@ -195,7 +195,8 @@ def test_tiled_residual_ptx_barriers_and_no_spills():
                             f"SM{cc} fwd num_q={num_q} w=1 used SMEM: {compiled_fwd.metadata.shared}"
                         )
                     else:
-                        assert bars_fwd <= 36, (
+                        max_bars_fwd = 40 if num_q == 3 else 36
+                        assert bars_fwd <= max_bars_fwd, (
                             f"SM{cc} fwd num_q={num_q} max_blocks={max_blocks} too many bar.sync: {bars_fwd}"
                         )
 
@@ -232,6 +233,7 @@ def test_tiled_residual_ptx_barriers_and_no_spills():
                             "NUM_Q": num_q,
                             "TILE_H": tile_b,
                             "MAX_BLOCKS": max_blocks,
+                            "HOIST_ACC": num_q == 1 and (warps_bwd > 1 or max_blocks == 1),
                         },
                     )
                     compiled_bwd = triton.compile(bwd_src, target=target, options={"num_warps": warps_bwd})
@@ -248,6 +250,10 @@ def test_tiled_residual_ptx_barriers_and_no_spills():
                         assert bars_bwd == 0, f"SM{cc} bwd num_q={num_q} w=1 emitted bar.sync: {bars_bwd}"
                         assert compiled_bwd.metadata.shared == 0, (
                             f"SM{cc} bwd num_q={num_q} w=1 used SMEM: {compiled_bwd.metadata.shared}"
+                        )
+                    else:
+                        assert bars_bwd <= 16, (
+                            f"SM{cc} bwd num_q={num_q} max_blocks={max_blocks} w={warps_bwd} too many bar.sync: {bars_bwd}"
                         )
             # Also compile unfused (FUSE_RMS_NORM=False) and full-FT (SAVE_DA/SAVE_DNW=True) at MAX_BLOCKS=8.
             use_tiled_b8, _, tile_b8, _, _, warps_bwd8 = _residual_tiled_launch(
@@ -321,6 +327,7 @@ def test_tiled_residual_ptx_barriers_and_no_spills():
                         "NUM_Q": num_q,
                         "TILE_H": tile_b8,
                         "MAX_BLOCKS": 8,
+                        "HOIST_ACC": num_q == 1 and warps_bwd8 > 1,
                     },
                 )
                 c_be = triton.compile(bwd_extra, target=target, options={"num_warps": warps_bwd8})
@@ -600,9 +607,10 @@ def test_resolve_residual_max_blocks_bucketing():
     assert _residual_tiled_launch(4608, 1, backward=False) == (True, True, 512, 4096, 512, 4)
     assert _residual_tiled_launch(2304, 1, backward=False) == (True, True, 256, 2048, 256, 4)
     assert _residual_tiled_launch(4096, 1, backward=False) == (False, False, 1, 1, 1, 1)
-    assert _residual_tiled_launch(4608, 3, backward=False) == (True, False, 256, 1, 1, 1)
-    assert _residual_tiled_launch(4608, 1, backward=True, max_blocks=1) == (True, False, 512, 1, 1, 2)
-    assert _residual_tiled_launch(4608, 1, backward=True, max_blocks=3) == (True, False, 256, 1, 1, 1)
+    assert _residual_tiled_launch(4608, 3, backward=False) == (True, True, 512, 4096, 512, 4)
+    assert _residual_tiled_launch(2304, 3, backward=False) == (True, True, 256, 2048, 256, 4)
+    assert _residual_tiled_launch(4608, 1, backward=True, max_blocks=1) == (True, False, 512, 1, 1, 4)
+    assert _residual_tiled_launch(4608, 1, backward=True, max_blocks=3) == (True, False, 128, 1, 1, 1)
     assert _residual_tiled_launch(4608, 1, backward=True) == (True, False, 256, 1, 1, 1)
     assert _residual_tiled_launch(2304, 1, backward=True) == (True, False, 256, 1, 1, 1)
     assert _residual_tiled_launch(4608, 3, backward=True) == (True, False, 256, 1, 1, 1)

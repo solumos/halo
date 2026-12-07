@@ -130,7 +130,13 @@ def try_direct_launch(
     if entry is None:
         return False
     rt = _RT_KNOBS
-    if rt.interpret or rt.debug or _IS_COMPILING() or _COMP_KNOBS.instrumentation_mode or jit_fn.pre_run_hooks:
+    if (
+        rt.interpret
+        or rt.debug
+        or _IS_COMPILING()
+        or _COMP_KNOBS.instrumentation_mode
+        or getattr(jit_fn, "pre_run_hooks", True)
+    ):
         return False
     if (
         rt.launch_enter_hook is not _ORIG_ENTER_HOOK
@@ -152,12 +158,9 @@ def try_direct_launch(
     )
     if device_index != cur_dev:
         return False
+    bins = entry[-2]
     cached_dev = entry[-1]
-    if jit_fn.device_caches.get(device_index) is not cached_dev:
-        _evict_stale_device_cache(cached_dev)
-        return False
-    bins = cached_dev[0]
-    if bins is not None and not bins:
+    if jit_fn.device_caches.get(device_index) is not cached_dev or (bins is not None and not bins):
         _evict_stale_device_cache(cached_dev)
         return False
     if gx <= 0 or gy <= 0 or gz <= 0:
@@ -168,7 +171,7 @@ def try_direct_launch(
         else torch.cuda.current_stream(device_index).cuda_stream
     )
     if entry[0]:
-        _, c_launch, fn_handle, coop, pdl, packed_meta, arg_ann, k_sig, tail, _, _ = entry
+        _, c_launch, fn_handle, coop, pdl, packed_meta, arg_ann, k_sig, tail, _, _, _ = entry
         c_launch(
             gx,
             gy,
@@ -188,7 +191,7 @@ def try_direct_launch(
             runtime_args + tail if tail else runtime_args,
         )
         return True
-    _, run, fn_handle, packed_meta, tail, _, _ = entry
+    _, run, fn_handle, packed_meta, tail, _, _, _ = entry
     run(gx, gy, gz, stream, fn_handle, packed_meta, None, None, None, *runtime_args, *tail)
     return True
 
@@ -253,6 +256,7 @@ def launch_triton_kernel(
         device_cache = jit_fn.device_caches.get(device_index)
         if device_cache is None or len(device_cache) <= 4 or device_cache[4] is None:
             return
+        bins = device_cache[0] if isinstance(device_cache, (tuple, list)) and device_cache else None
         binder = device_cache[4]
         bound_args, _, _ = binder(*runtime_args, **constexpr_kwargs)
         bound_vals = tuple(bound_args.values())
@@ -280,6 +284,7 @@ def launch_triton_kernel(
                 run.kernel_signature,
                 tail,
                 kernel,
+                bins,
                 device_cache,
             )
         else:
@@ -290,5 +295,6 @@ def launch_triton_kernel(
                 kernel.packed_metadata,
                 tail,
                 kernel,
+                bins,
                 device_cache,
             )

@@ -34,12 +34,14 @@ from halo.models.attention.tree import resolve_tree_plan_options
 from halo.models.families import nemotron_h
 from halo.models.families.nemotron_h import (
     UPSTREAM_ATTENTION_FORWARD,
+    UPSTREAM_BLOCK_FORWARD,
     UPSTREAM_CREATE_RECURRENT_ATTENTION_MASK,
     UPSTREAM_MAMBA2_CHUNK_SCAN,
     UPSTREAM_MAMBA2_MIXER_FORWARD,
     UPSTREAM_MAMBA2_MIXER_INIT,
     UPSTREAM_MAMBA2_SPLIT_CONV1D_SCAN_COMBINED,
     UPSTREAM_MLP_FORWARD,
+    UPSTREAM_MODEL_FORWARD,
     UPSTREAM_PEFT_MAMBA_TARGET_CHECK,
     UPSTREAM_RADIO_LAYER_SCALE_INIT,
     UPSTREAM_RMS_NORM_GATED_FORWARD,
@@ -57,6 +59,8 @@ _MIXER = nemotron_modeling.NemotronHMamba2Mixer
 _NORM_GATED = nemotron_modeling.NemotronHRMSNormGated
 _MLP = nemotron_modeling.NemotronHMLP
 _ATTN = nemotron_modeling.NemotronHAttention
+_BLOCK = nemotron_modeling.NemotronHBlock
+_MODEL = nemotron_modeling.NemotronHModel
 _SCALE = radio_modeling.RadioLayerScale
 # Not read off the modules here: a test module collected earlier may have built a tiny Nemotron-H, which patches them.
 _STOCK_ATTRIBUTES = {
@@ -68,6 +72,8 @@ _STOCK_ATTRIBUTES = {
     (_NORM_GATED, "forward"): UPSTREAM_RMS_NORM_GATED_FORWARD,
     (_MLP, "forward"): UPSTREAM_MLP_FORWARD,
     (_ATTN, "forward"): UPSTREAM_ATTENTION_FORWARD,
+    (_BLOCK, "forward"): UPSTREAM_BLOCK_FORWARD,
+    (_MODEL, "forward"): UPSTREAM_MODEL_FORWARD,
     (_SCALE, "__init__"): UPSTREAM_RADIO_LAYER_SCALE_INIT,
     (peft_tuners_utils, "_check_lora_target_modules_mamba"): UPSTREAM_PEFT_MAMBA_TARGET_CHECK,
 }
@@ -987,6 +993,70 @@ def test_direct_flash_resolution_gates_dense_and_varlen_and_falls_back_on_masked
         is None
     )
     assert nemotron_h._resolve_direct_flash(attn, "flash_attention_3", None, 2, 16, hidden, {"custom_arg": 1}) is None
+
+
+def test_rng_free_ckpt_wraps_clean_blocks_and_skips_hooks_or_dropout(patched):
+    model = NemotronHForCausalLM(NemotronHConfig(**TINY_NEMOTRON_H_CONFIG)).train()
+    model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": True})
+    clean_block = model.model.layers[0]
+    clean_block._gradient_checkpointing_func._ep_scoped = True
+    nemotron_h._install_rng_free_ckpt(clean_block)
+    assert getattr(clean_block._gradient_checkpointing_func, nemotron_h._NO_RNG_CKPT_ATTR, False)
+    assert getattr(clean_block._gradient_checkpointing_func, "_ep_scoped", False)
+
+    hooked_block = model.model.layers[1]
+    handle = hooked_block.register_forward_hook(lambda mod, inp, out: out)
+    try:
+        nemotron_h._install_rng_free_ckpt(hooked_block)
+        assert not getattr(hooked_block._gradient_checkpointing_func, nemotron_h._NO_RNG_CKPT_ATTR, False)
+    finally:
+        handle.remove()
+
+    dropout_block = model.model.layers[2]
+    dropout_block.extra_drop = torch.nn.Dropout(p=0.1)
+    nemotron_h._install_rng_free_ckpt(dropout_block)
+    assert not getattr(dropout_block._gradient_checkpointing_func, nemotron_h._NO_RNG_CKPT_ATTR, False)
+
+
+def test_block_chaining_pair_roundtrip_matches_unfused_under_reentrant_gc(patched):
+    """Chained ``(residual, mixer_out)`` positional handoff across reentrant GC blocks matches unfused fwd+bwd."""
+    cfg = NemotronHConfig(**TINY_NEMOTRON_H_CONFIG)
+    torch.manual_seed(_SEED)
+    ref = NemotronHForCausalLM(cfg).train()
+    ref.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": True})
+    chained = NemotronHForCausalLM(cfg).train()
+    chained.load_state_dict(ref.state_dict())
+    chained.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": True})
+
+    ids = _row_ids(16)
+    out_ref = ref.model(input_ids=ids, use_cache=False).last_hidden_state
+    out_ref.sum().backward()
+
+    h = chained.model.embeddings(ids)
+    pos = torch.arange(h.shape[1]).unsqueeze(0)
+    prev = None
+    for idx, blk in enumerate(chained.model.layers):
+        ret_pair = idx < len(chained.model.layers) - 1
+        if prev is not None:
+            res = blk(h, None, None, pos, False, prev, _return_residual_pair=ret_pair)
+        else:
+            res = blk(
+                h, attention_mask=None, position_ids=pos, cache=None, use_cache=False, _return_residual_pair=True
+            )
+        if ret_pair:
+            h, prev = res
+        else:
+            h, prev = res, None
+    out_chained = chained.model.norm_f(h)
+    out_chained.sum().backward()
+
+    assert _rel(out_chained, out_ref) < _EXACT
+    for (name, p_ref), (_, p_ch) in zip(ref.named_parameters(), chained.named_parameters(), strict=True):
+        if p_ref.grad is None:
+            assert p_ch.grad is None, name
+        else:
+            assert p_ch.grad is not None, name
+            assert _rel(p_ch.grad, p_ref.grad) < _EXACT * 10, name
 
 
 if __name__ == "__main__":

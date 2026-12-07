@@ -88,7 +88,8 @@ def test_main_renders_each_rows_level(monkeypatch, tmp_path):
     splits = DatasetDict(train=Dataset.from_list([ROW]), test=Dataset.from_list([ROW]))
     tokenizer = EffortTemplateTokenizer()
 
-    def reach(dataset, function, **_kwargs):
+    def reach(dataset, function, **kwargs):
+        assert kwargs.get("batched") is True
         raise _RenderMapReached(function)
 
     stubs = {
@@ -110,7 +111,8 @@ def test_main_renders_each_rows_level(monkeypatch, tmp_path):
 
     render = reached.value.args[0]
     row = {**ROW, "completions": [list(c) for c in ROW["completions"]], "effort": "high"}
-    assert render(row)["prompt"] == "<|effort|>high<|end|><|user|>What is 2+2?<|end|>"
+    batch = {k: [v] for k, v in row.items()}
+    assert render(batch)["prompt"][0] == "<|effort|>high<|end|><|user|>What is 2+2?<|end|>"
 
 
 def test_main_generation_prompts_render_each_rows_level_and_tools(monkeypatch, tmp_path):
@@ -134,7 +136,8 @@ def test_main_generation_prompts_render_each_rows_level_and_tools(monkeypatch, t
     splits = DatasetDict(train=Dataset.from_list([row]), test=Dataset.from_list([row]))
     maps = []
 
-    def reach_the_generation_map(dataset, function, **_kwargs):
+    def reach_the_generation_map(dataset, function, **kwargs):
+        assert kwargs.get("batched") is True
         maps.append(function)
         if len(maps) == 2:
             raise _RenderMapReached(function)
@@ -157,9 +160,10 @@ def test_main_generation_prompts_render_each_rows_level_and_tools(monkeypatch, t
     with pytest.raises(_RenderMapReached) as reached:
         offline_script.main()
 
-    prompt = tokenizer.decode(reached.value.args[0](row)["input_ids"])
+    gen_fn = reached.value.args[0]
+    prompt = tokenizer.decode(gen_fn({k: [v] for k, v in row.items()})["input_ids"][0])
     assert "Reasoning: high" in prompt and "lookup_weather" in prompt
-    default = tokenizer.decode(reached.value.args[0](ROW)["input_ids"])
+    default = tokenizer.decode(gen_fn({k: [v] for k, v in ROW.items()})["input_ids"][0])
     assert "Reasoning: high" not in default and "lookup_weather" not in default
 
 

@@ -128,14 +128,14 @@ print("INTERP_MOE_ROUTING_PASS")
         self.assertEqual(_routing_num_warps(512, use_softmax=False, backward=True), 2)
         self.assertEqual(_routing_num_warps(512, use_softmax=True, backward=False), 2)
         cases = (
-            (128, 4, 4, False, True),
-            (128, 4, 4, True, True),
-            (512, 8, 8, False, True),
-            (512, 8, 8, False, False),
+            (128, 128, 4, 4, False, True),
+            (128, 128, 4, 4, True, True),
+            (512, 512, 8, 8, False, True),
+            (384, 512, 8, 8, False, False),
         )
         for cc in (90, 100, 103):
             target = GPUTarget("cuda", cc, 32)
-            for e_pad, top_k, k_pad, use_softmax, even_e in cases:
+            for num_experts, e_pad, top_k, k_pad, use_softmax, even_e in cases:
                 num_warps_fwd = _routing_num_warps(e_pad, use_softmax=use_softmax, backward=False)
                 num_warps_bwd = _routing_num_warps(e_pad, use_softmax=use_softmax, backward=True)
                 for save_for_bwd in (False, True):
@@ -147,11 +147,11 @@ print("INTERP_MOE_ROUTING_PASS")
                             "topk_idx_ptr": "*i64",
                             "raw_scores_ptr": "*fp32",
                             "topk_weights_ptr": "*fp32",
-                            "num_experts": "i32",
                             "norm_eps": "fp32",
                             "routed_scaling_factor": "fp32",
                         },
                         constexprs={
+                            "NUM_EXPERTS": num_experts,
                             "TOP_K": top_k,
                             "K_PAD": k_pad,
                             "E_PAD": e_pad,
@@ -164,7 +164,6 @@ print("INTERP_MOE_ROUTING_PASS")
                         attrs={
                             (0,): [["tt.divisibility", 16]],
                             (1,): [["tt.divisibility", 16]],
-                            (5,): [["tt.divisibility", 16]],
                         },
                     )
                     fwd_c = triton.compile(fwd_src, target=target, options={"num_warps": num_warps_fwd})
@@ -182,11 +181,11 @@ print("INTERP_MOE_ROUTING_PASS")
                         "raw_scores_ptr": "*fp32",
                         "logits_ptr": "*fp32",
                         "grad_logits_ptr": "*fp32",
-                        "num_experts": "i32",
                         "norm_eps": "fp32",
                         "routed_scaling_factor": "fp32",
                     },
                     constexprs={
+                        "NUM_EXPERTS": num_experts,
                         "TOP_K": top_k,
                         "E_PAD": e_pad,
                         "EVEN_E": even_e,
@@ -197,7 +196,6 @@ print("INTERP_MOE_ROUTING_PASS")
                     attrs={
                         (3,): [["tt.divisibility", 16]],
                         (4,): [["tt.divisibility", 16]],
-                        (5,): [["tt.divisibility", 16]],
                     },
                 )
                 bwd_c = triton.compile(bwd_src, target=target, options={"num_warps": num_warps_bwd})

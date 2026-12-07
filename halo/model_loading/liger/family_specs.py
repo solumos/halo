@@ -252,19 +252,21 @@ LIGER_FAMILY_SPECS: tuple[LigerFamilySpec, ...] = (
     # GptOss: upstream owns the rotary (half-width cos/sin, algebraically `rotate_half`) and the head, but applies the
     # llama-cast `LigerRMSNorm` to a norm multiplying its weight in fp32 before the cast back, Gemma's mode, so the
     # norm is taken over on torch's fused kernel. Upstream's `swiglu` is a no-op and the EP layer runs the clamped GLU
-    # through its own fused kernel.
+    # through its own fused kernel. 201k vocab: fuse lm_head + CE by default to avoid materializing [B, S, 201088].
     LigerFamilySpec(
         model_types=("gpt_oss",),
         modeling_module="transformers.models.gpt_oss.modeling_gpt_oss",
         rms_norm=("GptOssRMSNorm",),
         rms_norm_casting_mode="gemma",
         rms_norm_kernel="native",
+        flce_default=True,
         delegates_to_upstream=True,
         upstream_off=("rms_norm",),
     ),
     # Gemma 4: the norms (fp32 normalize and weight multiply, some weightless) take torch's fused kernel.
-    # Upstream owns the rotary (off) and the head. `geglu` is taken over for `Gemma4TextMLP`, the dense
-    # MLP beside every layer's experts: upstream's swap never checks the activation.
+    # Upstream owns the rotary (off) and the text causal-LM head; `WRAPPER_CAUSAL_LM_HEADS` covers the composite
+    # `Gemma4ForConditionalGeneration` head. `geglu` is taken over for `Gemma4TextMLP`, the dense MLP beside every
+    # layer's experts. 262k vocab: fuse lm_head + CE by default to avoid materializing [B, S, 262144].
     LigerFamilySpec(
         model_types=("gemma4_text",),
         modeling_module="transformers.models.gemma4.modeling_gemma4",
@@ -272,6 +274,7 @@ LIGER_FAMILY_SPECS: tuple[LigerFamilySpec, ...] = (
         rms_norm_casting_mode="gemma",
         rms_norm_kernel="native",
         glu_mlp=("Gemma4TextMLP",),
+        flce_default=True,
         delegates_to_upstream=True,
         upstream_off=("geglu", "rms_norm"),
     ),
@@ -404,5 +407,6 @@ LIGER_FAMILY_SPECS: tuple[LigerFamilySpec, ...] = (
 # Composite wrappers whose `*ForConditionalGeneration.forward` runs `self.model(...) -> lm_head -> loss_function`
 # directly with no extra post-head terms, so `build_wrapper_lce_forward` can patch the wrapper head itself.
 WRAPPER_CAUSAL_LM_HEADS: dict[str, tuple[str, str]] = {
+    "gemma4": ("transformers.models.gemma4.modeling_gemma4", "Gemma4ForConditionalGeneration"),
     "mistral3": ("transformers.models.mistral3.modeling_mistral3", "Mistral3ForConditionalGeneration"),
 }

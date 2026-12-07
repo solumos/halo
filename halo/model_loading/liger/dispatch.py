@@ -242,9 +242,12 @@ def trl_reapplication_config(model_config, applied: dict) -> dict:
     toolkit = _toolkit_applier(*_resolve_applier(*_liger_model_types(model_config)))
     if toolkit is None:
         return applied
-    reapplier = MODEL_TYPE_TO_APPLY_LIGER_FN.get(getattr(model_config, "model_type", None))
+    model_type = getattr(model_config, "model_type", None)
+    reapplier = MODEL_TYPE_TO_APPLY_LIGER_FN.get(model_type)
     reapplied_flags = set(inspect.signature(reapplier).parameters) - {"model"} if reapplier is not None else set()
     owned = {flag for flag in reapplied_flags if not toolkit.hands_upstream(flag)} | set(toolkit.spec.upstream_off)
+    if model_type in WRAPPER_CAUSAL_LM_HEADS:
+        owned.add("fused_linear_cross_entropy")
     return {**applied, **dict.fromkeys(sorted(owned), False)}
 
 

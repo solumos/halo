@@ -202,6 +202,12 @@ def test_model_merge_ops_do_not_mutate_fp32_inputs() -> None:
     colin = torch.tensor([3.0e38, 1.0e-8], dtype=torch.float32)
     assert torch.equal(_merge_slerp(colin, colin, 0.5), colin)
     assert torch.allclose(ta, base_orig + 0.5 * (t0_orig - base_orig) + 0.5 * (t1_orig - base_orig))
+    # Task arithmetic overflow guard on extreme finite magnitudes (neutralized GptOss sinks) across amp > 1 regimes.
+    sink = torch.tensor([-3.38953139e38, 1.5], dtype=torch.bfloat16)
+    for sink_weights in ([1.0, 1.0, 1.0], [1.5, -0.5], [0.5, -0.5], [1.0, -0.5]):
+        ta_sink = _merge_task_arithmetic(sink, [sink] * len(sink_weights), sink_weights)
+        assert torch.isfinite(ta_sink).all(), f"overflow on sink_weights={sink_weights}"
+        assert torch.allclose(ta_sink, sink.float())
     assert ties.shape == base.shape
 
     # Verify in-place TIES matches reference stacked implementation across densities and dtypes.

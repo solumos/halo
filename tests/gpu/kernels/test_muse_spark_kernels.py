@@ -990,10 +990,9 @@ def _check_flce_ignored_row_compaction():
             h_fus_v, w, targets_v, None, -100, "mean", softcap, torch.float32, True, False, scale, valid_vocab
         )
         loss_fus_v.backward(torch.tensor(2.5, device="cuda", dtype=torch.float32))
-        acc_ref_v = (
-            ((logits_ref_v.detach().argmax(dim=-1) == targets_v) & (targets_v != -100)).sum().float()
-            / (targets_v != -100).sum()
-        )
+        acc_ref_v = ((logits_ref_v.detach().argmax(dim=-1) == targets_v) & (targets_v != -100)).sum().float() / (
+            targets_v != -100
+        ).sum()
         torch.testing.assert_close(loss_fus_v.detach(), loss_ref_v.detach(), rtol=2e-3, atol=2e-3)
         torch.testing.assert_close(acc_fus_v.detach(), acc_ref_v.detach(), rtol=1e-4, atol=1e-4)
         assert fro_rel_err(h_fus_v.grad, h_ref_v.grad) < 5e-3, (
@@ -1043,7 +1042,9 @@ def _check_pass1_and_replay_ffn_residual():
     with torch.no_grad():
         qo_ng, ko_ng = qk_rms_norm_rope_bthd(q, k, cos, sin, 1e-5, 1.0, orthogonal_rope=True)
     assert torch.equal(qo_ng, qo_g.detach()) and torch.equal(ko_ng, ko_g.detach()), "qk_rope no_grad mismatch"
-    qno_g, kno_g = qk_rms_norm_rope_bthd(q.clone().requires_grad_(True), k.clone().requires_grad_(True), None, None, 1e-5, 1.0)
+    qno_g, kno_g = qk_rms_norm_rope_bthd(
+        q.clone().requires_grad_(True), k.clone().requires_grad_(True), None, None, 1e-5, 1.0
+    )
     with torch.no_grad():
         qno_ng, kno_ng = qk_rms_norm_rope_bthd(q, k, None, None, 1e-5, 1.0)
     assert torch.equal(qno_ng, qno_g.detach()) and torch.equal(kno_ng, kno_g.detach()), "qk_nope no_grad mismatch"

@@ -55,61 +55,69 @@ void *bpe_merge_parse_worker(void *arg) {
             break;
         }
 
+        uint8_t stack_comb[256];
+        uint8_t *cbuf = stack_comb;
+        if (l1 + l2 > sizeof(stack_comb)) {
+            combined.len = 0;
+            if (bpe_bytebuf_reserve(&combined, l1 + l2) != 0) { t->err = -1; break; }
+            cbuf = combined.buf;
+        }
+        memcpy(cbuf, p1, l1);
+        memcpy(cbuf + l1, p2, l2);
+
+        uint64_t h1 = hash_bytes(p1, l1);
+        uint64_t h2 = hash_bytes(p2, l2);
+        uint64_t h12 = hash_bytes(cbuf, l1 + l2);
+#if defined(__GNUC__) || defined(__clang__)
+        __builtin_prefetch(&t->v_map[(((uint32_t)(h1 >> 60) & t->v_seg_and) << t->v_seg_shift) + ((uint32_t)h1 & t->v_seg_mask)], 0, 0);
+        __builtin_prefetch(&t->v_map[(((uint32_t)(h2 >> 60) & t->v_seg_and) << t->v_seg_shift) + ((uint32_t)h2 & t->v_seg_mask)], 0, 0);
+        __builtin_prefetch(&t->v_map[(((uint32_t)(h12 >> 60) & t->v_seg_and) << t->v_seg_shift) + ((uint32_t)h12 & t->v_seg_mask)], 0, 0);
+#endif
         int32_t id1 = -1, id2 = -1, id12 = -1;
-        if (vocab_seg_lookup(t->v_map, t->v_seg_mask, t->v_seg_shift, t->v_seg_and, t->v_arena, p1, l1, &id1) &&
-            vocab_seg_lookup(t->v_map, t->v_seg_mask, t->v_seg_shift, t->v_seg_and, t->v_arena, p2, l2, &id2)) {
-            uint8_t stack_comb[256];
-            uint8_t *cbuf = stack_comb;
-            if (l1 + l2 > sizeof(stack_comb)) {
-                combined.len = 0;
-                if (bpe_bytebuf_reserve(&combined, l1 + l2) != 0) { t->err = -1; break; }
-                cbuf = combined.buf;
-            }
-            memcpy(cbuf, p1, l1);
-            memcpy(cbuf + l1, p2, l2);
-            if (vocab_seg_lookup(
-                    t->v_map, t->v_seg_mask, t->v_seg_shift, t->v_seg_and, t->v_arena, cbuf, l1 + l2, &id12
-                )) {
-                if (t->is_sp_mode) {
-                    if (is_sp_byte_token(p1, l1) || is_sp_byte_token(p2, l2)) {
-                        t->err = -2;
-                        break;
-                    }
-                    int p2_is_u = (l2 >= 3u && p2[0] == 0xE2u && p2[1] == 0x96u && p2[2] == 0x81u);
-                    if (l1 >= 1u && p2_is_u) {
-                        t->sp_u_left[p1[l1 - 1u]] = 1u;
-                    }
-                    int a_idx = -1, b_idx = -1;
-                    if (l1 >= 1u && p1[l1 - 1u] < 0x80u && p1[l1 - 1u] != ' ') {
-                        a_idx = (int)p1[l1 - 1u];
-                    } else if (l1 >= 3u && p1[l1 - 3u] == 0xE2u && p1[l1 - 2u] == 0x96u && p1[l1 - 1u] == 0x81u) {
-                        a_idx = ' ';
-                    }
-                    if (l2 >= 1u && p2[0] < 0x80u && p2[0] != ' ') {
-                        b_idx = (int)p2[0];
-                    } else if (p2_is_u) {
-                        b_idx = ' ';
-                    }
-                    if (a_idx >= 0 && b_idx >= 0) {
-                        t->sp_cross[a_idx][b_idx >> 6] |= (1ULL << (b_idx & 63));
-                    }
+        if (vocab_seg_lookup_h(t->v_map, t->v_seg_mask, t->v_seg_shift, t->v_seg_and, t->v_arena, p1, l1, h1, &id1) &&
+            vocab_seg_lookup_h(t->v_map, t->v_seg_mask, t->v_seg_shift, t->v_seg_and, t->v_arena, p2, l2, h2, &id2) &&
+            vocab_seg_lookup_h(
+                t->v_map, t->v_seg_mask, t->v_seg_shift, t->v_seg_and, t->v_arena, cbuf, l1 + l2, h12, &id12
+            )) {
+            if (t->is_sp_mode) {
+                if (is_sp_byte_token(p1, l1) || is_sp_byte_token(p2, l2)) {
+                    t->err = -2;
+                    break;
                 }
-                if (t->count == t->cap) {
-                    size_t ncap = t->cap * 2;
-                    MergeRec *nm = (MergeRec *)realloc(t->recs, ncap * sizeof(MergeRec));
-                    if (!nm) { t->err = -1; break; }
-                    t->recs = nm;
-                    t->cap = ncap;
+                int p2_is_u = (l2 >= 3u && p2[0] == 0xE2u && p2[1] == 0x96u && p2[2] == 0x81u);
+                if (l1 >= 1u && p2_is_u) {
+                    t->sp_u_left[p1[l1 - 1u]] = 1u;
                 }
-                uint64_t k = ((uint64_t)(uint32_t)id1 << 32) | (uint32_t)id2;
-                uint64_t h = hash_u64(k);
-                t->recs[t->count].key = k;
-                t->recs[t->count].hash = h;
-                t->recs[t->count].rank = local_rank;
-                t->recs[t->count].merged = id12;
-                t->count++;
-                t->seg_counts[(uint32_t)(h >> 60)]++;
+                int a_idx = -1, b_idx = -1;
+                if (l1 >= 1u && p1[l1 - 1u] < 0x80u && p1[l1 - 1u] != ' ') {
+                    a_idx = (int)p1[l1 - 1u];
+                } else if (l1 >= 3u && p1[l1 - 3u] == 0xE2u && p1[l1 - 2u] == 0x96u && p1[l1 - 1u] == 0x81u) {
+                    a_idx = ' ';
+                }
+                if (l2 >= 1u && p2[0] < 0x80u && p2[0] != ' ') {
+                    b_idx = (int)p2[0];
+                } else if (p2_is_u) {
+                    b_idx = ' ';
+                }
+                if (a_idx >= 0 && b_idx >= 0) {
+                    t->sp_cross[a_idx][b_idx >> 6] |= (1ULL << (b_idx & 63));
+                }
             }
+            if (t->count == t->cap) {
+                size_t ncap = t->cap * 2;
+                MergeRec *nm = (MergeRec *)realloc(t->recs, ncap * sizeof(MergeRec));
+                if (!nm) { t->err = -1; break; }
+                t->recs = nm;
+                t->cap = ncap;
+            }
+            uint64_t k = ((uint64_t)(uint32_t)id1 << 32) | (uint32_t)id2;
+            uint64_t h = hash_u64(k);
+            t->recs[t->count].key = k;
+            t->recs[t->count].hash = h;
+            t->recs[t->count].rank = local_rank;
+            t->recs[t->count].merged = id12;
+            t->count++;
+            t->seg_counts[(uint32_t)(h >> 60)]++;
         }
         local_rank++;
 
@@ -150,7 +158,8 @@ void *bpe_merge_insert_worker(void *arg) {
     uint32_t seg = t->seg_id;
     uint32_t seg_sz = t->seg_mask + 1u;
     uint32_t base = seg << t->seg_shift;
-    for (uint32_t i = 0; i < seg_sz; i++) t->merges[base + i].key = MERGE_EMPTY_KEY;
+    /* MERGE_EMPTY_KEY == UINT64_MAX == all 0xFF bytes; memset vectorizes empty-table init. */
+    memset(t->merges + base, 0xFF, (size_t)seg_sz * sizeof(MergeSlot));
 
     int segmented = (t->seg_and == 15u);
     for (int32_t s = 0; s < t->num_slices; s++) {

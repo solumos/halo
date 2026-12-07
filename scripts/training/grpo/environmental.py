@@ -46,7 +46,7 @@ from halo.config_validation import reject_unsupported_args
 from halo.configs.grpo_environmental import AsyncRolloutConfig, EnvironmentalGRPOScriptArguments, EnvironmentConfig
 from halo.configs.parallelism_arguments import ParallelismArguments
 from halo.configs.script_arguments import DEFAULT_ANSWER_FIELD, ModelArguments
-from halo.data.chat_render import render_generation_prompt
+from halo.data.chat_render import render_generation_prompts_batch
 from halo.data.conversation import as_conversation, resolve_conversation_feature, template_column_kwargs
 from halo.data.pipeline.coordinated_map import coordinated_map_and_filter
 from halo.data.pipeline.rejected_rows import blank_conversation
@@ -340,25 +340,34 @@ def process_dataset(args: EnvironmentalGRPOScriptArguments, tokenizer, ds):
     :func:`environment_map_features`, the rows whose prompt is no message list or renders over ``max_prompt_length``
     dropped. A split the run does not read is left out: it may lack the prompt column."""
 
-    def carried_columns(row):
-        """The copied answer, on rejected rows too, keeping every writer batch's Arrow schema identical. The context
-        fields and a row's own ``answer`` are not returned, so they are written as they loaded."""
-        source = find_answer_source(args, row)
-        return {} if source is None else {ANSWER_KEY: row[source]}
+    def process_for_grpo(batch):
+        n = len(next(iter(batch.values()))) if batch else 0
+        prompt_col = batch.get(args.prompt_field)
+        source = find_answer_source(args, batch)
+        # The copied answer, on rejected rows too, keeping every writer batch's Arrow schema identical. The context
+        # fields and a row's own ``answer`` are not returned, so they are written as they loaded.
+        carried = {} if source is None else {ANSWER_KEY: batch[source]}
+        if n == 0:
+            return {"prompt": [], **({} if source is None else {ANSWER_KEY: []})}
 
-    def rejected_row(row, messages=None):
-        return {"prompt": blank_conversation(messages), **carried_columns(row)}
-
-    def process_for_grpo(row):
-        messages = as_conversation(row.get(args.prompt_field))
-        if not isinstance(messages, list):
-            return rejected_row(row)
+        prompts: list = [None] * n
+        valid_indices: list[int] = []
+        valid_messages: list[list[dict]] = []
+        for i in range(n):
+            raw = prompt_col[i] if prompt_col is not None else None
+            messages = as_conversation(raw)
+            if not isinstance(messages, list):
+                prompts[i] = blank_conversation()
+            else:
+                valid_indices.append(i)
+                valid_messages.append(messages)
 
         # The rendered text is only the length probe; the environment replays the message list.
-        if render_generation_prompt(tokenizer, messages, max_prompt_length=args.max_prompt_length) is None:
-            return rejected_row(row, messages)
+        rendered = render_generation_prompts_batch(tokenizer, valid_messages, max_prompt_length=args.max_prompt_length)
+        for idx, messages, text in zip(valid_indices, valid_messages, rendered, strict=True):
+            prompts[idx] = blank_conversation(messages) if text is None else messages
 
-        return {"prompt": messages, **carried_columns(row)}
+        return {"prompt": prompts, **carried}
 
     processed = {}
     for name in TRAIN_TEST_SPLITS:
@@ -373,6 +382,7 @@ def process_dataset(args: EnvironmentalGRPOScriptArguments, tokenizer, ds):
             filter_field="prompt",
             remove_columns=[column for column in split.column_names if column not in features],
             desc="Processing dataset for Distributed Environmental GRPO",
+            batched=True,
             cache_key_extras={
                 "prompt_field": args.prompt_field,
                 "max_prompt_length": args.max_prompt_length,
