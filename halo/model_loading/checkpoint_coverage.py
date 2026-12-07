@@ -23,10 +23,11 @@ from halo.checkpoint.format import ADAPTER_CONFIG_FILE, index_declares_ep_shards
 from halo.checkpoint.reading import (
     SAFETENSORS_DTYPES,
     PinnedH2DTransfer,
+    advise_hugepage,
     advise_willneed,
     has_libc_pread,
     parse_safetensors_header,
-    pread_into_ptr,
+    pread_into_buffer,
     read_checkpoint_index,
     resolve_cached_sharded_dir,
 )
@@ -422,8 +423,10 @@ def _try_fast_sharded_cpu_load(model_class, model_name_or_path: str | None, kwar
             else:
                 parent._buffers[attr] = value
 
-    advise_pool = ThreadPoolExecutor(max_workers=1) if len(active_shards) > 1 else None
+    advise_pool = ThreadPoolExecutor(max_workers=1) if active_shards else None
     try:
+        if advise_pool is not None:
+            advise_pool.submit(advise_willneed, os.path.join(local_dir, active_shards[0]))
         if target_device.type == "cuda":
             h2d = PinnedH2DTransfer(target_device, stage_threads=workers)
             try:
@@ -463,7 +466,8 @@ def _try_fast_sharded_cpu_load(model_class, model_name_or_path: str | None, kwar
                 keys, src_dtype, target_dtype, shape, abs_off, nbytes, is_param, req_grad = item
                 raw = torch.empty(shape, dtype=src_dtype, device="cpu")
                 if nbytes > 0:
-                    pread_into_ptr(fd, raw.data_ptr(), nbytes, abs_off)
+                    advise_hugepage(raw.data_ptr(), nbytes)
+                    pread_into_buffer(fd, raw.reshape(-1).view(torch.uint8), abs_off, None, 1)
                 if src_dtype != target_dtype:
                     raw = raw.to(dtype=target_dtype)
                 return keys, raw, is_param, req_grad

@@ -241,15 +241,18 @@ class _FusedStackedLinear(torch.autograd.Function):
         if grad_out.dtype != x.dtype:
             grad_out = grad_out.to(x.dtype)
         dx: torch.Tensor | None = None
-        if ctx.needs_input_grad[0]:
-            w_cat = torch.cat(weights, dim=0)
-            dx = torch.matmul(grad_out, w_cat)
-            del w_cat
+        go_2d = grad_out.reshape(-1, grad_out.shape[-1])
+        if 0 in go_2d.stride():
+            go_2d = go_2d.contiguous()
+        if ctx.needs_input_grad[0] and weights:
+            # Compute dx via mm + in-place addmm_ over strided grad_out slices, avoiding a 3rd w_cat HBM copy.
+            go_parts = go_2d.split(ctx.out_sizes, dim=-1)
+            dx_2d = torch.mm(go_parts[0], weights[0])
+            for go_i, w_i in zip(go_parts[1:], weights[1:], strict=True):
+                dx_2d.addmm_(go_i, w_i)
+            dx = dx_2d.view(x.shape)
         needs_w = ctx.needs_input_grad[1:]
         if any(needs_w):
-            go_2d = grad_out.reshape(-1, grad_out.shape[-1])
-            if 0 in go_2d.stride():
-                go_2d = go_2d.contiguous()
             x_2d = x.reshape(-1, x.shape[-1])
             if 0 in x_2d.stride():
                 x_2d = x_2d.contiguous()
@@ -1789,24 +1792,27 @@ def warm_muse_glimmer(model: nn.Module) -> None:
                 bkt[2].add((in_w.numel(), float(module.input_layernorm.eps)))
                 bkt[4][0] |= in_w.requires_grad
                 bkt[4][1] |= not in_w.requires_grad
-        elif isinstance(module, modeling_muse_glimmer.MuseGlimmerTextAttention):
-            q_base = getattr(module.q_proj, "base_layer", module.q_proj)
-            k_base = getattr(module.k_proj, "base_layer", module.k_proj)
-            q_w = getattr(q_base, "weight", None)
-            k_w = getattr(k_base, "weight", None)
-            if (
-                q_w is not None
-                and k_w is not None
-                and q_w.dtype in _SUPPORTED_DTYPES
-                and (dev := _target_dev(q_w)) is not None
-            ):
-                mesh = getattr(q_w, "device_mesh", None)
-                mesh_dims = getattr(mesh, "mesh_dim_names", None) or ()
-                tp_size = mesh["tp"].size() if "tp" in mesh_dims else 1
-                n_q = q_w.shape[0] // (module.head_dim * tp_size)
-                n_k = k_w.shape[0] // (module.head_dim * tp_size)
-                if n_q > 0 and n_k > 0:
-                    _bucket(dev, q_w.dtype)[3].add((n_q, n_k, module.head_dim, float(module.qk_norm.eps)))
+            # Only warm qk_rms_norm_rope_bthd when self_attn is unwrapped MuseGlimmerTextAttention (CP=2 wraps
+            # self_attn in MuseGlimmerUlyssesAttention and never calls our BTHD QK-norm/RoPE kernel).
+            attn_mod = getattr(module, "self_attn", None)
+            if type(attn_mod) is modeling_muse_glimmer.MuseGlimmerTextAttention:
+                q_base = getattr(attn_mod.q_proj, "base_layer", attn_mod.q_proj)
+                k_base = getattr(attn_mod.k_proj, "base_layer", attn_mod.k_proj)
+                q_w = getattr(q_base, "weight", None)
+                k_w = getattr(k_base, "weight", None)
+                if (
+                    q_w is not None
+                    and k_w is not None
+                    and q_w.dtype in _SUPPORTED_DTYPES
+                    and (dev := _target_dev(q_w)) is not None
+                ):
+                    mesh = getattr(q_w, "device_mesh", None)
+                    mesh_dims = getattr(mesh, "mesh_dim_names", None) or ()
+                    tp_size = mesh["tp"].size() if "tp" in mesh_dims else 1
+                    n_q = q_w.shape[0] // (attn_mod.head_dim * tp_size)
+                    n_k = k_w.shape[0] // (attn_mod.head_dim * tp_size)
+                    if n_q > 0 and n_k > 0:
+                        _bucket(dev, q_w.dtype)[3].add((n_q, n_k, attn_mod.head_dim, float(attn_mod.qk_norm.eps)))
 
     warm_no_grad = hints.needs_no_grad is not False
     # Under run-scoped WarmupHints, warm_softcap_ce_kernels already warms fused_scale_softcap when needed; skip the
@@ -1856,18 +1862,20 @@ def warm_muse_glimmer(model: nn.Module) -> None:
                 units.append(_warm_centered)
         rope_batches = (1,) if hints.max_batch_size == 1 else (1, 2)
         for n_q, n_k, hd, eps in sorted(attn_heads):
+            for batch in rope_batches:
 
-            def _warm_rope(nq=n_q, nk=n_k, d=hd, e=eps, dev=device, dt=dtype, batches=rope_batches, wng=warm_no_grad):
-                cos = torch.ones(1, 1, d, device=dev, dtype=dt)
-                sin = torch.zeros(1, 1, d, device=dev, dtype=dt)
-                for batch in batches:
-                    q = torch.zeros(batch, 1, nq, d, device=dev, dtype=dt, requires_grad=True)
-                    k = torch.zeros(batch, 1, nk, d, device=dev, dtype=dt, requires_grad=True)
+                def _warm_rope_b(nq=n_q, nk=n_k, d=hd, e=eps, dev=device, dt=dtype, b=batch, wng=warm_no_grad):
+                    cos = torch.ones(1, 1, d, device=dev, dtype=dt)
+                    sin = torch.zeros(1, 1, d, device=dev, dtype=dt)
+                    q = torch.zeros(b, 1, nq, d, device=dev, dtype=dt, requires_grad=True)
+                    k = torch.zeros(b, 1, nk, d, device=dev, dtype=dt, requires_grad=True)
                     qo, ko = qk_rms_norm_rope_bthd(q, k, cos, sin, e, 1.0, orthogonal_rope=True)
                     torch.autograd.grad((qo, ko), (q, k), (torch.ones_like(qo), torch.ones_like(ko)))
                     if wng:
                         with torch.no_grad():
                             qk_rms_norm_rope_bthd(q, k, cos, sin, e, 1.0, orthogonal_rope=True)
+
+                units.append(_warm_rope_b)
 
             def _warm_nope(nq=n_q, nk=n_k, d=hd, e=eps, dev=device, dt=dtype, wng=warm_no_grad):
                 q = torch.zeros(1, 1, nq, d, device=dev, dtype=dt, requires_grad=True)
@@ -1878,7 +1886,7 @@ def warm_muse_glimmer(model: nn.Module) -> None:
                     with torch.no_grad():
                         qk_rms_norm_rope_bthd(q, k, None, None, e, 1.0)
 
-            units.extend((_warm_rope, _warm_nope))
+            units.append(_warm_nope)
     for unit in _rotated_for_local_rank(units):
         unit()
 

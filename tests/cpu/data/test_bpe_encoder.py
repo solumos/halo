@@ -2313,5 +2313,56 @@ def test_added_1b_2b_3b_buckets_preserve_leftmost_longest_parity(monkeypatch: py
         enc.close()
 
 
+def test_added_8p_lcp_guard_preserves_parity_with_reserved_storm(monkeypatch: pytest.MonkeyPatch) -> None:
+    """8+-byte added-token bucket split + per-bucket LCP guard must match Rust LeftmostLongest across 2,048+
+    shared-prefix reserved tokens, overlapping 1..25+-byte prefixes, partial prefix misses, and string ends."""
+    tok = _build_real_bpe_backend(_REGEX_BY_NAME["o200k"], nfc=False)
+    tok.add_special_tokens(
+        [
+            AddedToken("<", special=True),
+            AddedToken("<|", special=True),
+            AddedToken("<|r", special=True),
+            AddedToken("<|eot|>", special=True),
+            AddedToken("<|rea|>", special=True),
+            AddedToken("<|reason", special=True),
+            AddedToken("<|reasoning|>", special=True),
+            AddedToken("<|reasoning_end|>", special=True),
+            AddedToken("<|header_start|>", special=True),
+            *(AddedToken(f"<|reserved_special_token_{i}|>", special=True) for i in range(2048)),
+        ]
+    )
+    enc = build_native_bpe_encoder(tok, num_threads=2)
+    assert enc is not None
+    try:
+
+        def _forbid_fallbacks(*_args, **_kwargs):
+            raise AssertionError("Simple 8+-byte added tokens must emit inline in C99 without fallback")
+
+        docs = [
+            "<|header_start|>assistant<|reasoning|>step 1<|reasoning_end|>done<|eot|>",
+            "<|reserved_special_token_0|> mid <|reserved_special_token_1023|> end <|reserved_special_token_2047|>",
+            "<|reserved_special_token_ <|reserved_special_token_99999|> <|reservXYZ <|reason_no <|rea|> <|r",
+            "<|reasoning|><|reasoning_end|><|reason<|eot|><|<",
+            "tail trunc <|reason",
+            "tail trunc <|reserved_special_token_",
+            "short <|r|> and <|rea|> and <|eot|>",
+        ]
+        with monkeypatch.context() as mp:
+            mp.setattr(enc, "_resolve_fallbacks", _forbid_fallbacks)
+            with enc.worker_cache() as cache:
+                got = enc.encode_arrow_array(
+                    pa.array(docs, type=pa.string()),
+                    tok,
+                    cache,
+                    eos_id=None,
+                    append_eos=False,
+                    truncate=False,
+                    max_length=256,
+                ).to_pylist()
+        assert got == [tok.encode(d, add_special_tokens=False).ids for d in docs]
+    finally:
+        enc.close()
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

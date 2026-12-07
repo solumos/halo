@@ -25,6 +25,7 @@ from halo.kernels.muse_glimmer import (
 from halo.kernels.muse_spark import centered_rms_norm, qk_rms_norm_rope_bthd
 from halo.kernels.selective_log_softmax import (
     build_compact_logits,
+    build_deferred_softcap_logits,
     fused_selective_log_softmax,
     register_zero_padded_logits,
     scoped_compact_full_logits,
@@ -1010,7 +1011,9 @@ def _check_fused_selective_log_softmax():
     release V=202048 tail, ``row_mask``, zero-padded active-mask O(1) skip + version invalidation, and zero-grad
     padding rows, plus benchmark on Muse Glimmer 30B Offline GRPO shape [8, 768, 202048] (50% padding)."""
     torch.manual_seed(83)
-    warm_selective_log_softmax_kernels(torch.device("cuda"), torch.bfloat16, V_RELEASE)
+    warm_selective_log_softmax_kernels(
+        torch.device("cuda"), torch.bfloat16, V_RELEASE, softcap=SOFTCAP, logit_scale=LOGIT_SCALE
+    )
 
     for dtype, v_size in ((torch.float32, 4111), (torch.bfloat16, V_RELEASE), (torch.float16, 8201)):
         base = torch.randn(2, 17, v_size, device="cuda", dtype=dtype) * 2.0
@@ -1130,6 +1133,67 @@ def _check_fused_selective_log_softmax():
         assert (out_crm_f.float() - out_crm_r.float()).abs().max().item() < tol_fwd, f"compact rm fwd ({dtype})"
         assert fro_rel_err(c_rm_f.grad, c_rm_r.grad) < tol_bwd, f"compact rm bwd ({dtype})"
 
+        # Wave 15A fused (logit_scale, softcap) inside BOTH compact and dense selective_log_softmax:
+        # must skip fused_scale_softcap AND scatter_active_rows completely (0 transform/scatter calls) and match
+        # fused_scale_softcap + scatter + trl_selective_log_softmax across fwd, bwd, no_grad, and row_mask.
+        transform_calls = 0
+
+        def _forbid_transform(x, _s=LOGIT_SCALE, _c=SOFTCAP):
+            nonlocal transform_calls
+            transform_calls += 1
+            return fused_scale_softcap(x, _s, _c)
+
+        # 1) Compact + fused softcap (padded Offline GRPO path).
+        sc_raw_ref = c_src_data.clone().requires_grad_(True)
+        sc_full_ref = scatter_active_rows(
+            fused_scale_softcap(sc_raw_ref, LOGIT_SCALE, SOFTCAP), a_idx, inv_c, active_c.numel()
+        ).view(2, 17, v_size)
+        out_csc_ref = trl_selective_log_softmax(sc_full_ref[:, :-1, :][:, -12:], idx_c)
+        (out_csc_ref * cot_c).sum().backward()
+
+        sc_raw_fus = c_src_data.clone().requires_grad_(True)
+        w_csc = build_compact_logits(
+            sc_raw_fus,
+            a_idx,
+            inv_c.view(2, 17),
+            scatter_fn=_forbid_scatter,
+            logit_scale=LOGIT_SCALE,
+            softcap=SOFTCAP,
+            transform_fn=_forbid_transform,
+        )
+        out_csc_fus = fused_selective_log_softmax(w_csc[:, :-1, :][:, -12:], idx_c)
+        (out_csc_fus * cot_c).sum().backward()
+        with torch.no_grad():
+            out_csc_ng = fused_selective_log_softmax(w_csc.detach()[:, :-1, :][:, -12:], idx_c)
+        assert scatter_calls == 0 and transform_calls == 0, (
+            f"compact fused-softcap materialized (scatter={scatter_calls}, transform={transform_calls})"
+        )
+        assert (out_csc_fus.float() - out_csc_ref.float()).abs().max().item() < tol_fwd, f"compact sc fwd ({dtype})"
+        assert (out_csc_ng.float() - out_csc_ref.float()).abs().max().item() < tol_fwd, f"compact sc ng ({dtype})"
+        assert fro_rel_err(sc_raw_fus.grad, sc_raw_ref.grad) < tol_bwd, f"compact sc bwd ({dtype})"
+        assert not sc_raw_fus.grad[outside].any()
+
+        # 2) Dense + fused softcap (unpadded Offline GRPO path via build_deferred_softcap_logits).
+        d_raw_ref = base.clone().requires_grad_(True)
+        out_dsc_ref = trl_selective_log_softmax(
+            fused_scale_softcap(d_raw_ref[:, :-1, :], LOGIT_SCALE, SOFTCAP), idx, row_mask=rm
+        )
+        (out_dsc_ref * cot).sum().backward()
+
+        d_raw_fus = base.clone().requires_grad_(True)
+        w_dsc = build_deferred_softcap_logits(
+            d_raw_fus, logit_scale=LOGIT_SCALE, softcap=SOFTCAP, transform_fn=_forbid_transform
+        )
+        out_dsc_fus = fused_selective_log_softmax(w_dsc[:, :-1, :], idx, row_mask=rm)
+        (out_dsc_fus * cot).sum().backward()
+        with torch.no_grad():
+            out_dsc_ng = fused_selective_log_softmax(w_dsc.detach()[:, :-1, :], idx, row_mask=rm)
+        assert transform_calls == 0, f"dense fused-softcap unexpectedly called transform_fn ({transform_calls})"
+        assert torch.equal(out_dsc_fus[rm == 0], torch.zeros_like(out_dsc_fus[rm == 0]))
+        assert (out_dsc_fus.float() - out_dsc_ref.float()).abs().max().item() < tol_fwd, f"dense sc fwd ({dtype})"
+        assert (out_dsc_ng.float() - out_dsc_ref.float()).abs().max().item() < tol_fwd, f"dense sc ng ({dtype})"
+        assert fro_rel_err(d_raw_fus.grad, d_raw_ref.grad) < tol_bwd, f"dense sc bwd ({dtype})"
+
     # Release-shape Offline GRPO benchmark: B=8, T=768, V=202048, ~50% padding.
     b_g, t_g = 8, 768
     act_bench = torch.zeros(b_g, t_g + 1, device="cuda", dtype=torch.bool)
@@ -1170,13 +1234,38 @@ def _check_fused_selective_log_softmax():
         out = fused_selective_log_softmax(w[:, :-1, :], idx_bench)
         (out * cot_bench).sum().backward()
 
+    def _run_compact_softcap_split():
+        c = compact_bench.detach().requires_grad_(True)
+        c_sc = fused_scale_softcap(c, LOGIT_SCALE, SOFTCAP)
+        w = build_compact_logits(c_sc, a_idx_b, inv_b.view(b_g, t_g + 1), scatter_fn=scatter_active_rows)
+        out = fused_selective_log_softmax(w[:, :-1, :], idx_bench)
+        (out * cot_bench).sum().backward()
+
+    def _run_compact_softcap_fused():
+        c = compact_bench.detach().requires_grad_(True)
+        w = build_compact_logits(
+            c,
+            a_idx_b,
+            inv_b.view(b_g, t_g + 1),
+            scatter_fn=scatter_active_rows,
+            logit_scale=LOGIT_SCALE,
+            softcap=SOFTCAP,
+            transform_fn=lambda x: fused_scale_softcap(x, LOGIT_SCALE, SOFTCAP),
+        )
+        out = fused_selective_log_softmax(w[:, :-1, :], idx_bench)
+        (out * cot_bench).sum().backward()
+
     t_trl, m_trl = _time_slsm(_run_trl)
     t_fus, m_fus = _time_slsm(_run_fused)
     t_cmp, m_cmp = _time_slsm(_run_compact)
+    t_csc_s, m_csc_s = _time_slsm(_run_compact_softcap_split)
+    t_csc_f, m_csc_f = _time_slsm(_run_compact_softcap_fused)
     log(
         f"  [bench GRPO 8x768x202048 50%pad] selective_log_softmax: "
         f"trl={t_trl:.2f}ms ({m_trl:.0f}MiB) fused={t_fus:.2f}ms ({m_fus:.0f}MiB) "
-        f"compact={t_cmp:.2f}ms ({m_cmp:.0f}MiB) (vs_trl={t_trl / t_cmp:.2f}x)"
+        f"compact={t_cmp:.2f}ms ({m_cmp:.0f}MiB) (vs_trl={t_trl / t_cmp:.2f}x) | "
+        f"softcap_split={t_csc_s:.2f}ms ({m_csc_s:.0f}MiB) softcap_fused={t_csc_f:.2f}ms ({m_csc_f:.0f}MiB) "
+        f"(softcap_gain={t_csc_s / t_csc_f:.2f}x)"
     )
 
 

@@ -58,6 +58,7 @@ from halo.kernels.muse_spark import (
     split3_bf16_weight,
     split3_fp32_linear,
 )
+from halo.model_loading import checkpoint_coverage
 from halo.model_loading.checkpoint_coverage import from_pretrained_verified
 from halo.model_loading.lazy_safetensors.materialization import SafetensorsWeightLoader, WeightAction, WeightPlan
 from halo.model_loading.liger.cross_entropy import _SyncFreeFusedLinearCrossEntropy, apply_muse_spark_cuda_head_patch
@@ -1238,15 +1239,16 @@ def _check_wave13a_rms_norm_cuda_head_and_direct_cuda_load():
             m_stock = AutoModelForCausalLM.from_pretrained(
                 tmpdir, dtype=load_dt, device_map={"": 0}, local_files_only=True
             )
-            had_own_fp = "from_pretrained" in AutoModelForCausalLM.__dict__
-            orig_from_pretrained = AutoModelForCausalLM.__dict__.get("from_pretrained")
+            fast_hits = 0
+            orig_fast = checkpoint_coverage._try_fast_sharded_cpu_load
 
-            def _forbid_stock_fallback(*_args, **_kwargs):
-                raise AssertionError(
-                    "from_pretrained_verified fell back to stock from_pretrained on tied-weight shards"
-                )
+            def _spy_fast(*a, _orig=orig_fast, **kw):
+                nonlocal fast_hits
+                out = _orig(*a, **kw)
+                if out is not None:
+                    fast_hits += 1
+                return out
 
-            AutoModelForCausalLM.from_pretrained = classmethod(lambda cls, *a, **kw: _forbid_stock_fallback(*a, **kw))
             pread_calls = 0
             orig_pread = checkpoint_reading.pread_into_buffer
 
@@ -1255,6 +1257,7 @@ def _check_wave13a_rms_norm_cuda_head_and_direct_cuda_load():
                 pread_calls += 1
                 return _orig(*a, **kw)
 
+            checkpoint_coverage._try_fast_sharded_cpu_load = _spy_fast
             checkpoint_reading.pread_into_buffer = _counting_pread
             try:
                 m_fast = from_pretrained_verified(
@@ -1262,10 +1265,8 @@ def _check_wave13a_rms_norm_cuda_head_and_direct_cuda_load():
                 )
             finally:
                 checkpoint_reading.pread_into_buffer = orig_pread
-                if had_own_fp:
-                    AutoModelForCausalLM.from_pretrained = orig_from_pretrained
-                else:
-                    delattr(AutoModelForCausalLM, "from_pretrained")
+                checkpoint_coverage._try_fast_sharded_cpu_load = orig_fast
+            assert fast_hits == 1, "from_pretrained_verified fell back to stock from_pretrained on tied-weight shards"
             assert getattr(m_fast, "hf_device_map", None) == {"": 0}
             assert 0 < pread_calls < len(m_fast.state_dict()), (
                 f"expected span coalescing to cut pread calls ({pread_calls}) below tensor count "

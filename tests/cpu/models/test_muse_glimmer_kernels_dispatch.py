@@ -682,5 +682,54 @@ def test_extract_tp_colwise_group_accepts_local_linears_and_rejects_unsafe():
         h.remove()
 
 
+def test_ulysses_cp_skips_fa4_varlen_and_fused_stacked_linear_backward_parity(monkeypatch):
+    """CP Ulysses wrappers suppress dead FA4 varlen warmups, and _FusedStackedLinear backward (mm + addmm_, zero
+    w_cat) matches unfused F.linear across non-contiguous grad_out and mixed requires_grad."""
+    model = tiny_family_model(TINY_DENSE_FAMILIES["muse_glimmer"]).to(torch.bfloat16).train()
+    model.config._attn_implementation = "flash_attention_4"
+    for mod in model.modules():
+        if hasattr(mod, "config") and hasattr(mod.config, "_attn_implementation"):
+            mod.config._attn_implementation = "flash_attention_4"
+
+    class _DummyUlyssesAttention(nn.Module):
+        def __init__(self, inner: nn.Module):
+            super().__init__()
+            self.inner = inner
+
+    layers = model.model.language_model.layers
+    layers[0].self_attn = _DummyUlyssesAttention(layers[0].self_attn)
+    cute_cp = install_compile_counting_cute(monkeypatch)
+    warm_fa4_kernels(model, dtype=torch.bfloat16, device=torch.device("cpu"))
+    assert cute_cp.compiled
+    assert not any(k.varlen for k in cute_cp.compiled), "CP Ulysses model must skip dead FA4 varlen warmups"
+
+    # _FusedStackedLinear backward parity (zero w_cat via mm + addmm_).
+    torch.manual_seed(31)
+    for req_x in (True, False):
+        x0 = torch.randn(2, 5, 16, dtype=torch.float32)
+        ws0 = [torch.randn(d, 16, dtype=torch.float32) for d in (12, 4, 4, 12)]
+        cot_raw = torch.randn(5, 2, 32, dtype=torch.float32).transpose(0, 1)  # non-contiguous [2, 5, 32]
+        assert not cot_raw.is_contiguous()
+
+        xr = x0.clone().requires_grad_(req_x)
+        wsr = [w.clone().requires_grad_(i != 1) for i, w in enumerate(ws0)]
+        out_r = torch.cat([torch.nn.functional.linear(xr, w) for w in wsr], dim=-1)
+        (out_r * cot_raw).sum().backward()
+
+        xf = x0.clone().requires_grad_(req_x)
+        wsf = [w.clone().requires_grad_(i != 1) for i, w in enumerate(ws0)]
+        out_f = family._FusedStackedLinear.apply(xf, *wsf)
+        (out_f * cot_raw).sum().backward()
+
+        torch.testing.assert_close(out_f, out_r, rtol=1e-5, atol=1e-5)
+        if req_x:
+            torch.testing.assert_close(xf.grad, xr.grad, rtol=1e-5, atol=1e-5)
+        for wf, wr in zip(wsf, wsr, strict=True):
+            if wr.grad is None:
+                assert wf.grad is None
+            else:
+                torch.testing.assert_close(wf.grad, wr.grad, rtol=1e-5, atol=1e-5)
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

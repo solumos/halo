@@ -4313,14 +4313,6 @@ def warm_muse_spark_kernels(
 
         units.append(_warm_qk_nope)
 
-        def _warm_o_gate_base(nq=n_q_heads, hd=head_dim, e=eps):
-            q = torch.zeros(1, 1, nq, hd, device=device, dtype=dtype, requires_grad=True)
-            g = torch.zeros(1, 1, nq, hd, device=device, dtype=dtype, requires_grad=True)
-            og_out = rms_norm_sigmoid_gate(q, g, e)
-            torch.autograd.grad(og_out, (q, g), torch.ones_like(og_out))
-
-        units.append(_warm_o_gate_base)
-
         can_o_lora = (
             warm_frozen
             and dtype in (torch.bfloat16, torch.float16)
@@ -4328,6 +4320,15 @@ def warm_muse_spark_kernels(
             and (head_dim & (head_dim - 1)) == 0
             and 1 <= lora_rank <= 128
         )
+        if warm_trainable or not can_o_lora:
+
+            def _warm_o_gate_base(nq=n_q_heads, hd=head_dim, e=eps):
+                q = torch.zeros(1, 1, nq, hd, device=device, dtype=dtype, requires_grad=True)
+                g = torch.zeros(1, 1, nq, hd, device=device, dtype=dtype, requires_grad=True)
+                og_out = rms_norm_sigmoid_gate(q, g, e)
+                torch.autograd.grad(og_out, (q, g), torch.ones_like(og_out))
+
+            units.append(_warm_o_gate_base)
         if can_o_lora:
             max_tokens = (
                 max_seq_len * max_batch_size if (max_seq_len is not None and max_batch_size is not None) else None
@@ -4336,13 +4337,22 @@ def warm_muse_spark_kernels(
                 splits = [_select_o_lora_split_h(max_tokens, n_q_heads)]
             else:
                 splits = sorted({_select_o_lora_split_h(1024, n_q_heads), _select_o_lora_split_h(8192, n_q_heads)})
-            for split_h in splits:
+            for split_idx, split_h in enumerate(splits):
 
-                def _warm_o_lora_split(sh=split_h, nq=n_q_heads, hd=head_dim, e=eps, r=lora_rank):
+                def _warm_o_lora_split(
+                    sh=split_h,
+                    nq=n_q_heads,
+                    hd=head_dim,
+                    e=eps,
+                    r=lora_rank,
+                    do_bwd=(split_idx == 0 and not warm_trainable),
+                ):
                     q = torch.zeros(1, 1, nq, hd, device=device, dtype=dtype, requires_grad=True)
                     g = torch.zeros(1, 1, nq, hd, device=device, dtype=dtype, requires_grad=True)
                     a_w = torch.zeros(r, nq * hd, device=device, dtype=dtype)
-                    rms_norm_sigmoid_gate_lora_a(q, g, a_w, e, split_h=sh)
+                    out_o, _ = rms_norm_sigmoid_gate_lora_a(q, g, a_w, e, split_h=sh)
+                    if do_bwd:
+                        torch.autograd.grad(out_o, (q, g), torch.ones_like(out_o))
                     with torch.no_grad():
                         rms_norm_sigmoid_gate_lora_a(q, g, a_w, e, split_h=sh)
 

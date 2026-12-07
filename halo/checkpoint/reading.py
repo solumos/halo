@@ -8,9 +8,11 @@ import errno
 import glob
 import json
 import math
+import mmap
 import os
 import re
 import struct
+import sys
 from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, suppress
@@ -557,7 +559,33 @@ def _resolve_libc_pread():
     return fn
 
 
+def _resolve_libc_madvise():
+    if sys.platform != "linux":
+        return None
+    try:
+        fn = ctypes.CDLL(None, use_errno=False).madvise
+    except (AttributeError, OSError):
+        return None
+    fn.argtypes = (ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int)
+    fn.restype = ctypes.c_int
+    return fn
+
+
 _LIBC_PREAD = _resolve_libc_pread()
+_LIBC_MADVISE = _resolve_libc_madvise()
+_MADV_HUGEPAGE = getattr(mmap, "MADV_HUGEPAGE", None)
+_HUGEPAGE_BYTES = 2 * 2**20
+_HUGEPAGE_MIN_BYTES = 4 * 2**20
+
+
+def advise_hugepage(ptr: int, size: int) -> None:
+    """Best-effort Linux ``MADV_HUGEPAGE`` on 2 MiB-aligned interior spans of large CPU buffers (512x fewer faults)."""
+    if _LIBC_MADVISE is None or _MADV_HUGEPAGE is None or size < _HUGEPAGE_MIN_BYTES:
+        return
+    start = (ptr + _HUGEPAGE_BYTES - 1) & ~(_HUGEPAGE_BYTES - 1)
+    end = (ptr + size) & ~(_HUGEPAGE_BYTES - 1)
+    if end > start:
+        _LIBC_MADVISE(start, end - start, _MADV_HUGEPAGE)
 
 
 def has_libc_pread() -> bool:

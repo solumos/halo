@@ -154,5 +154,93 @@ def test_compact_logits_slicing_pytree_materialization_and_scope(monkeypatch):
     assert outside.any() and not compact.grad[outside].any()
 
 
+def test_deferred_softcap_and_compact_softcap_pytree_and_materialize():
+    """Wave 15A deferred softcap wrappers (both dense and compact) slice O(1) without calling transform_fn/scatter_fn,
+    preserve softcap metadata through pytree round-trips, and apply transform_fn + scatter_fn on materialization."""
+    torch.manual_seed(19)
+    bsz, full_seq, vocab = 2, 8, 19
+    scale, cap = 0.25, 15.0
+
+    def _apply_softcap(x: torch.Tensor) -> torch.Tensor:
+        return torch.tanh(x * (scale / cap)) * cap
+
+    # 1. Dense deferred softcap wrapper (inv_idx_2d is None).
+    transform_calls = 0
+
+    def _counting_transform(x: torch.Tensor) -> torch.Tensor:
+        nonlocal transform_calls
+        transform_calls += 1
+        return _apply_softcap(x)
+
+    raw = torch.randn(bsz, full_seq, vocab, dtype=torch.float32, requires_grad=True)
+    wrapped_dense = slsm.build_deferred_softcap_logits(
+        raw, logit_scale=scale, softcap=cap, transform_fn=_counting_transform
+    )
+    assert wrapped_dense.shape == (bsz, full_seq, vocab)
+    s_dense = wrapped_dense[:, :-1, :][:, -5:]
+    assert isinstance(s_dense, slsm._CompactLogits)
+    assert s_dense.shape == (bsz, 5, vocab)
+    assert s_dense._logit_scale == scale and s_dense._softcap == cap
+    assert transform_calls == 0
+
+    # Pytree flatten/unflatten must expose raw as sole leaf and preserve softcap metadata.
+    out_obj = CausalLMOutputWithPast(logits=s_dense)
+    leaves = torch_pytree.tree_leaves(out_obj)
+    assert len(leaves) == 1 and leaves[0] is raw
+    mapped = torch_pytree.tree_map(lambda t: t + 0.0, out_obj)
+    assert isinstance(mapped.logits, slsm._CompactLogits)
+    assert mapped.logits._logit_scale == scale and mapped.logits._softcap == cap
+    assert transform_calls == 0
+
+    # CPU fallback materializes via transform_fn and matches explicit softcap + selective_log_softmax fwd & bwd.
+    idx = torch.randint(0, vocab, (bsz, 5), dtype=torch.long)
+    logps_got = slsm.fused_selective_log_softmax(s_dense, idx)
+    logps_got.sum().backward()
+    assert transform_calls == 1
+    raw_ref = raw.detach().clone().requires_grad_(True)
+    logps_ref = trl_selective_log_softmax(_apply_softcap(raw_ref[:, 2:7, :]), idx)
+    logps_ref.sum().backward()
+    torch.testing.assert_close(logps_got, logps_ref, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(raw.grad, raw_ref.grad, rtol=1e-5, atol=1e-5)
+
+    # 2. Compact deferred softcap wrapper (inv_idx_2d != None): materialization transforms THEN scatters.
+    mask = torch.tensor([[1, 1, 1, 1, 0, 0, 0, 0], [0, 1, 1, 1, 1, 1, 1, 0]], dtype=torch.bool)
+    a_idx = torch.nonzero(mask.reshape(-1), as_tuple=False).flatten()
+    inv_idx = torch.full((bsz * full_seq,), -1, dtype=torch.int32)
+    inv_idx[a_idx] = torch.arange(a_idx.numel(), dtype=torch.int32)
+    c_raw = torch.randn(a_idx.numel(), vocab, dtype=torch.float32, requires_grad=True)
+    scatter_calls = 0
+
+    def _cpu_scatter(src: torch.Tensor, ai: torch.Tensor, _inv: torch.Tensor, total: int) -> torch.Tensor:
+        nonlocal scatter_calls
+        scatter_calls += 1
+        out = src.new_zeros((total, src.shape[-1]))
+        out[ai] = src
+        return out
+
+    wrapped_c = slsm.build_compact_logits(
+        c_raw,
+        a_idx,
+        inv_idx.view(bsz, full_seq),
+        scatter_fn=_cpu_scatter,
+        logit_scale=scale,
+        softcap=cap,
+        transform_fn=_counting_transform,
+    )
+    s_c = wrapped_c[:, :-1, :][:, -5:]
+    assert transform_calls == 1 and scatter_calls == 0
+    lp_c = slsm.fused_selective_log_softmax(s_c, idx)
+    lp_c.sum().backward()
+    assert transform_calls == 2 and scatter_calls == 1
+
+    c_ref = c_raw.detach().clone().requires_grad_(True)
+    full_ref = c_ref.new_zeros((bsz * full_seq, vocab))
+    full_ref[a_idx] = _apply_softcap(c_ref)
+    lp_c_ref = trl_selective_log_softmax(full_ref.view(bsz, full_seq, vocab)[:, 2:7, :], idx)
+    lp_c_ref.sum().backward()
+    torch.testing.assert_close(lp_c, lp_c_ref, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(c_raw.grad, c_ref.grad, rtol=1e-5, atol=1e-5)
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

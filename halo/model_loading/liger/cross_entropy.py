@@ -47,9 +47,10 @@ from halo.kernels.lowp.frozen_bank import evict_persistent_for_headroom
 from halo.kernels.muse_glimmer import fused_scale_softcap, scatter_active_rows
 from halo.kernels.selective_log_softmax import (
     build_compact_logits,
+    build_deferred_softcap_logits,
+    build_selective_log_softmax_warmup_units,
     is_compact_full_logits_enabled,
     register_zero_padded_logits,
-    warm_selective_log_softmax_kernels,
 )
 from halo.kernels.triton_launch import launch_triton_kernel, try_direct_launch
 from halo.models.attention.backend_setup import (
@@ -3657,55 +3658,89 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
                     raw_logits = self.lm_head(h_active)
                 else:
                     raw_logits = self.lm_head(kept_hidden_states)
-                if (
-                    raw_logits.is_cuda
+                can_defer_softcap = (
+                    labels is None
+                    and shift_labels is None
+                    and not use_cache
+                    and cache is None
+                    and is_compact_full_logits_enabled()
+                    and raw_logits.is_cuda
                     and not hasattr(raw_logits, "_local_tensor")
                     and raw_logits.dtype in (torch.bfloat16, torch.float16, torch.float32)
-                ):
-                    can_inplace = (
-                        raw_logits.is_contiguous()
-                        and (
-                            not torch.is_grad_enabled()
-                            or (
-                                not raw_logits.is_leaf
-                                and (
-                                    not raw_logits._is_view()
-                                    or (
-                                        raw_logits._base is not None
-                                        and not raw_logits._base.is_leaf
-                                        and raw_logits._base.numel() == raw_logits.numel()
+                    and transform.softcap is not None
+                    and float(transform.softcap) > 0.0
+                )
+                if can_defer_softcap and use_active_head_compact and raw_logits.ndim == 2:
+                    logits = build_compact_logits(
+                        raw_logits,
+                        active_idx,
+                        inv_idx.view(kept_hidden_states.shape[0], kept_hidden_states.shape[1]),
+                        scatter_fn=scatter_active_rows,
+                        logit_scale=transform.logit_scale,
+                        softcap=transform.softcap,
+                        transform_fn=lambda t, _ls=transform.logit_scale, _sc=transform.softcap: fused_scale_softcap(
+                            t, _ls, _sc, inplace=False
+                        ),
+                    )
+                elif can_defer_softcap and not use_active_head_compact and raw_logits.ndim == 3:
+                    logits = build_deferred_softcap_logits(
+                        raw_logits,
+                        logit_scale=transform.logit_scale,
+                        softcap=transform.softcap,
+                        transform_fn=lambda t, _ls=transform.logit_scale, _sc=transform.softcap: fused_scale_softcap(
+                            t, _ls, _sc, inplace=False
+                        ),
+                    )
+                else:
+                    if (
+                        raw_logits.is_cuda
+                        and not hasattr(raw_logits, "_local_tensor")
+                        and raw_logits.dtype in (torch.bfloat16, torch.float16, torch.float32)
+                    ):
+                        can_inplace = (
+                            raw_logits.is_contiguous()
+                            and (
+                                not torch.is_grad_enabled()
+                                or (
+                                    not raw_logits.is_leaf
+                                    and (
+                                        not raw_logits._is_view()
+                                        or (
+                                            raw_logits._base is not None
+                                            and not raw_logits._base.is_leaf
+                                            and raw_logits._base.numel() == raw_logits.numel()
+                                        )
                                     )
                                 )
                             )
+                            and no_custom_head_hooks
                         )
-                        and no_custom_head_hooks
-                    )
-                    logits = fused_scale_softcap(
-                        raw_logits, transform.logit_scale, transform.softcap, inplace=can_inplace
-                    )
-                else:
-                    logits = transform.scale_logits(raw_logits)
-                if use_active_head_compact:
-                    if (
-                        labels is None
-                        and shift_labels is None
-                        and not use_cache
-                        and cache is None
-                        and is_compact_full_logits_enabled()
-                        and logits.is_cuda
-                        and logits.ndim == 2
-                    ):
-                        logits = build_compact_logits(
-                            logits,
-                            active_idx,
-                            inv_idx.view(kept_hidden_states.shape[0], kept_hidden_states.shape[1]),
-                            scatter_fn=scatter_active_rows,
+                        logits = fused_scale_softcap(
+                            raw_logits, transform.logit_scale, transform.softcap, inplace=can_inplace
                         )
                     else:
-                        logits = scatter_active_rows(logits, active_idx, inv_idx, total_kept_rows).view(
-                            kept_hidden_states.shape[0], kept_hidden_states.shape[1], -1
-                        )
-                        register_zero_padded_logits(logits, kept_mask)
+                        logits = transform.scale_logits(raw_logits)
+                    if use_active_head_compact:
+                        if (
+                            labels is None
+                            and shift_labels is None
+                            and not use_cache
+                            and cache is None
+                            and is_compact_full_logits_enabled()
+                            and logits.is_cuda
+                            and logits.ndim == 2
+                        ):
+                            logits = build_compact_logits(
+                                logits,
+                                active_idx,
+                                inv_idx.view(kept_hidden_states.shape[0], kept_hidden_states.shape[1]),
+                                scatter_fn=scatter_active_rows,
+                            )
+                        else:
+                            logits = scatter_active_rows(logits, active_idx, inv_idx, total_kept_rows).view(
+                                kept_hidden_states.shape[0], kept_hidden_states.shape[1], -1
+                            )
+                            register_zero_padded_logits(logits, kept_mask)
             else:
                 unpad_info.clear()
                 logits = transform.project(self.lm_head, kept_hidden_states)
@@ -4084,17 +4119,21 @@ def warm_softcap_ce_kernels(model: nn.Module) -> None:
         return
     units: list[Callable[[], None]] = []
     warm_no_grad = (hints.needs_no_grad is not False) or has_routed_experts(getattr(base, "config", None))
-    if hints.needs_full_logits is True and hints.uses_head_ce is False:
-
-        def _warm_selective_lsm(dev=device, dt=dtype, v=vocab_size, wng=warm_no_grad):
-            warm_selective_log_softmax_kernels(dev, dt, v, warm_no_grad=wng)
-
-        units.append(_warm_selective_lsm)
-
     try:
         transform = resolve_head_transform(base)
     except (TypeError, ValueError):
         transform = None
+    if hints.needs_full_logits is True and hints.uses_head_ce is False:
+        units.extend(
+            build_selective_log_softmax_warmup_units(
+                device,
+                dtype,
+                vocab_size,
+                warm_no_grad=warm_no_grad,
+                softcap=transform.softcap if transform is not None else None,
+                logit_scale=transform.logit_scale if transform is not None else None,
+            )
+        )
     if transform is None or transform.softcap is None or not (0.0 < float(transform.softcap) <= 60.0):
         for unit in _rotated_flce_units(units):
             unit()
@@ -4139,21 +4178,30 @@ def warm_softcap_ce_kernels(model: nn.Module) -> None:
 
         if warm_trainable:
             v_bd = min(_SOFTCAP_CE_BLOCK_SIZE, triton.next_power_of_2(vocab_size))
+            combos = [("mean", False, False), ("sum", False, True)]
+            if True in acc_choices:
+                combos.append(("mean", True, False))
+            for reduction, ret_acc, ret_pred in combos:
 
-            def _warm_bounded(v=v_bd, sc=softcap, ls=logit_scale, dev=device, dt=dtype, accs=acc_choices):
-                x = torch.zeros((4, 64), device=dev, dtype=dt, requires_grad=True)
-                wt = torch.zeros((v, 64), device=dev, dtype=dt, requires_grad=True)
-                y = torch.tensor([-100, 0, min(1, v - 1), min(2, v - 1)], device=dev, dtype=torch.long)
-                combos = [("mean", False, False), ("sum", False, True)]
-                if True in accs:
-                    combos.append(("mean", True, False))
-                for reduction, ret_acc, ret_pred in combos:
+                def _warm_bounded_one(
+                    v=v_bd,
+                    sc=softcap,
+                    ls=logit_scale,
+                    dev=device,
+                    dt=dtype,
+                    red=reduction,
+                    ra=ret_acc,
+                    rp=ret_pred,
+                ):
+                    x = torch.zeros((4, 64), device=dev, dtype=dt, requires_grad=True)
+                    wt = torch.zeros((v, 64), device=dev, dtype=dt, requires_grad=True)
+                    y = torch.tensor([-100, 0, min(1, v - 1), min(2, v - 1)], device=dev, dtype=torch.long)
                     loss, _, _ = _SyncFreeFusedLinearCrossEntropy.apply(
-                        x, wt, y, None, LABEL_IGNORE_INDEX, reduction, sc, torch.float32, ret_acc, ret_pred, ls
+                        x, wt, y, None, LABEL_IGNORE_INDEX, red, sc, torch.float32, ra, rp, ls
                     )
                     torch.autograd.grad(loss, (x, wt))
 
-            units.append(_warm_bounded)
+                units.append(_warm_bounded_one)
 
     if logit_scale != 1.0 and hints.needs_full_logits is not False:
 
@@ -4167,12 +4215,14 @@ def warm_softcap_ce_kernels(model: nn.Module) -> None:
             if wng:
                 with torch.no_grad():
                     fused_scale_softcap(z.detach(), ls, sc, inplace=False)
+
+        def _warm_scatter_active(dev=device, dt=dtype):
             active_idx, inv_idx = _build_active_row_maps_sync_free(torch.tensor([True, False], device=dev), 1)
             src = torch.zeros((1, 64), device=dev, dtype=dt, requires_grad=True)
             out_s = scatter_active_rows(src, active_idx, inv_idx, 2)
             torch.autograd.grad(out_s.sum(), (src,))
 
-        units.append(_warm_scale_softcap)
+        units.extend((_warm_scale_softcap, _warm_scatter_active))
 
     for unit in _rotated_flce_units(units):
         unit()

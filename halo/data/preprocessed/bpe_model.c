@@ -744,6 +744,7 @@ BpeModel *bpe_model_create(
         m->added_2b_head[i] = -1;
         m->added_3b_head[i] = -1;
     }
+    for (int i = 0; i < 4096; i++) m->added_8p_head[i] = -1;
 
     int32_t threads = num_threads > 1 ? num_threads : 1;
     if (threads > 16) threads = 16;
@@ -788,7 +789,7 @@ BpeModel *bpe_model_create(
                 m->trig2_bits[pair >> 3] |= (uint8_t)(1u << (pair & 7u));
                 m->added_entries[i].next = m->added_2b_head[bucket];
                 m->added_2b_head[bucket] = i;
-            } else {
+            } else if (alen < 8u) {
                 uint8_t b1 = m->added_arena[s0 + 1];
                 uint8_t b2 = m->added_arena[s0 + 2];
                 uint32_t pair = ((uint32_t)b0 << 8) | (uint32_t)b1;
@@ -797,6 +798,28 @@ BpeModel *bpe_model_create(
                 m->trig2_bits[pair >> 3] |= (uint8_t)(1u << (pair & 7u));
                 m->added_entries[i].next = m->added_3b_head[bucket];
                 m->added_3b_head[bucket] = i;
+            } else {
+                uint8_t b1 = m->added_arena[s0 + 1];
+                uint32_t pair = ((uint32_t)b0 << 8) | (uint32_t)b1;
+                uint64_t w8;
+                memcpy(&w8, m->added_arena + s0, 8);
+                uint32_t bucket = (uint32_t)hash_u64(w8) & 4095u;
+                m->trig1[b0] |= 2u;
+                m->trig2_bits[pair >> 3] |= (uint8_t)(1u << (pair & 7u));
+                if (m->added_8p_head[bucket] < 0) {
+                    m->added_8p_lcp_off[bucket] = (uint32_t)s0;
+                    m->added_8p_lcp_len[bucket] = alen;
+                } else {
+                    uint32_t max_l = m->added_8p_lcp_len[bucket];
+                    if (alen < max_l) max_l = alen;
+                    const uint8_t *ref = m->added_arena + m->added_8p_lcp_off[bucket];
+                    const uint8_t *cur = m->added_arena + s0;
+                    uint32_t lcp = 0u;
+                    while (lcp < max_l && ref[lcp] == cur[lcp]) lcp++;
+                    m->added_8p_lcp_len[bucket] = lcp;
+                }
+                m->added_entries[i].next = m->added_8p_head[bucket];
+                m->added_8p_head[bucket] = i;
             }
         }
     }

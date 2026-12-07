@@ -179,6 +179,9 @@ typedef struct {
     int32_t    added_1b_id[256];
     int32_t    added_2b_head[1024];
     int32_t    added_3b_head[1024];
+    int32_t    added_8p_head[4096];
+    uint32_t   added_8p_lcp_off[4096];
+    uint32_t   added_8p_lcp_len[4096];
     AddedEntry *added_entries;
     uint8_t   *added_arena;
     int32_t    num_added;
