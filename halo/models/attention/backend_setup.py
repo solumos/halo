@@ -632,8 +632,11 @@ def warm_fa4_kernels(model: PreTrainedModel, *, dtype: torch.dtype, device: torc
 
         def _enqueue_rows(heads, kv_heads, head_dim, *, varlen=True, causal=True, **kw) -> int:
             """Queue dense and varlen warm-up units at each warm-up length; returns the variant count."""
-            has_sink = kw.get("learnable_sink") is not None
-            packable = _fa4_bwd_packable(heads, kv_heads, head_dim, has_sink=has_sink)
+            # Only a frozen learnable sink goes through FA4's sink path (which rejects pack_gqa); a trainable sink
+            # calls _with_sink_grad, which strips learnable_sink and runs sink-less FA4 with pack_gqa enabled.
+            sink = kw.get("learnable_sink")
+            has_frozen_sink = sink is not None and not sink.requires_grad
+            packable = _fa4_bwd_packable(heads, kv_heads, head_dim, has_sink=has_frozen_sink)
             choices = pack_choices if packable else (pack_choices[0],)
             calls = 0
             for length in (seq_len, _FA4_QUERY_TILE_ROWS):

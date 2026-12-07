@@ -443,7 +443,21 @@ def _launch_sigmoid_gate_mul_fwd(
     out = torch.empty_like(a)
     n_elem = a.numel()
     if n_elem > 0:
-        _sigmoid_gate_mul_fwd_kernel[(triton.cdiv(n_elem, _SIGMOID_BLOCK),)](a, g, out, n_elem, BLOCK=_SIGMOID_BLOCK)
+        grid_x = triton.cdiv(n_elem, _SIGMOID_BLOCK)
+        dev_idx = (a.device.index or 0) if a.is_cuda else -1
+        align_or = ((a.data_ptr() | g.data_ptr() | out.data_ptr()) & 15) | (n_elem >> 31)
+        key = (_sigmoid_gate_mul_fwd_kernel, dev_idx, a.dtype, g.dtype, _SIGMOID_BLOCK)
+        args = (a, g, out, n_elem)
+        if not try_direct_launch(_sigmoid_gate_mul_fwd_kernel, grid_x, 1, 1, key, dev_idx, align_or, args):
+            launch_triton_kernel(
+                _sigmoid_gate_mul_fwd_kernel,
+                (grid_x,),
+                key,
+                dev_idx,
+                align_or,
+                args,
+                {"BLOCK": _SIGMOID_BLOCK, "num_warps": 8},
+            )
     return out, a, g
 
 
@@ -561,17 +575,36 @@ class _FusedSigmoidGateMul(torch.autograd.Function):
         dg = torch.empty_like(g) if need_g else None
         n_elem = a.numel()
         if n_elem > 0:
-            _sigmoid_gate_mul_bwd_kernel[(triton.cdiv(n_elem, _SIGMOID_BLOCK),)](
-                a,
-                g,
-                dy,
-                da if da is not None else dy,
-                dg if dg is not None else dy,
-                n_elem,
-                WRITE_A=need_a,
-                WRITE_G=need_g,
-                BLOCK=_SIGMOID_BLOCK,
+            grid_x = triton.cdiv(n_elem, _SIGMOID_BLOCK)
+            dev_idx = (a.device.index or 0) if a.is_cuda else -1
+            da_arg = da if da is not None else dy
+            dg_arg = dg if dg is not None else dy
+            align_or = ((a.data_ptr() | g.data_ptr() | dy.data_ptr() | da_arg.data_ptr() | dg_arg.data_ptr()) & 15) | (
+                n_elem >> 31
             )
+            key = (
+                _sigmoid_gate_mul_bwd_kernel,
+                dev_idx,
+                a.dtype,
+                g.dtype,
+                dy.dtype,
+                da_arg.dtype,
+                dg_arg.dtype,
+                need_a,
+                need_g,
+                _SIGMOID_BLOCK,
+            )
+            args = (a, g, dy, da_arg, dg_arg, n_elem)
+            if not try_direct_launch(_sigmoid_gate_mul_bwd_kernel, grid_x, 1, 1, key, dev_idx, align_or, args):
+                launch_triton_kernel(
+                    _sigmoid_gate_mul_bwd_kernel,
+                    (grid_x,),
+                    key,
+                    dev_idx,
+                    align_or,
+                    args,
+                    {"WRITE_A": need_a, "WRITE_G": need_g, "BLOCK": _SIGMOID_BLOCK, "num_warps": 8},
+                )
         return da, dg
 
 

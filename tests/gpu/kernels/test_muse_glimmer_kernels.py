@@ -88,6 +88,16 @@ def _check_sandwich_norm_parity():
             torch.testing.assert_close(ro_ng, ro_f.detach(), atol=0.0, rtol=0.0)
             torch.testing.assert_close(no_ng, no_f.detach(), atol=0.0, rtol=0.0)
 
+    # Mixed-dtype (fp32 residual, bf16 x) must return dres in residual's dtype and distinct direct-launch keys.
+    res_m = torch.randn(65, H_RELEASE, device="cuda", dtype=torch.float32, requires_grad=True)
+    x_m = torch.randn(65, H_RELEASE, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    w1_m = torch.randn(H_RELEASE, device="cuda", dtype=torch.bfloat16, requires_grad=True) * 0.1
+    w2_m = torch.randn(H_RELEASE, device="cuda", dtype=torch.bfloat16, requires_grad=True) * 0.1
+    ro_m, no_m = centered_rms_norm_residual_add_centered_rms_norm(res_m, x_m, w1_m, w2_m, 1e-8, 1e-5)
+    (ro_m.sum() + no_m.sum()).backward()
+    assert res_m.grad.dtype == torch.float32 and x_m.grad.dtype == torch.bfloat16
+    assert w1_m.grad.dtype == torch.bfloat16 and w2_m.grad.dtype == torch.bfloat16
+
 
 def _check_post_ffn_norm_add_parity():
     """Fused 2-op post_ffn_norm + res_add matches upstream at H=6656 (eps=1e-8)."""
@@ -121,10 +131,23 @@ def _check_post_ffn_norm_add_parity():
                 assert cos_sim(w_f.grad, w_r.grad, label="post_ffn dw") > 0.9999
             with torch.no_grad():
                 o_ng = centered_rms_norm_residual_add(res0, x0, w0, 1e-8)
-                n_standalone = centered_rms_norm(x0, w0, 1e-5)
-                n_ref = _eager_centered_rms_norm(x0, w0, 1e-5)
             torch.testing.assert_close(o_ng, o_f.detach(), atol=0.0, rtol=0.0)
-            torch.testing.assert_close(n_standalone, n_ref, atol=atol, rtol=rtol)
+
+            # Standalone centered_rms_norm (exercises single-pass WRITE_W Triton bwd at H=6656).
+            xn_r = x0.clone().requires_grad_(True)
+            wn_r = w0.clone().requires_grad_(not frozen_w)
+            yn_r = _eager_centered_rms_norm(xn_r, wn_r, 1e-5)
+            (yn_r * dy).sum().backward()
+
+            xn_f = x0.clone().requires_grad_(True)
+            wn_f = w0.clone().requires_grad_(not frozen_w)
+            yn_f = centered_rms_norm(xn_f, wn_f, 1e-5)
+            (yn_f * dy).sum().backward()
+
+            torch.testing.assert_close(yn_f, yn_r, atol=atol, rtol=rtol)
+            assert cos_sim(xn_f.grad, xn_r.grad, label="centered dx") > 0.9999
+            if not frozen_w:
+                assert cos_sim(wn_f.grad, wn_r.grad, label="centered dw") > 0.9999
 
 
 def _check_fused_scale_softcap_parity():
@@ -314,6 +337,19 @@ def _benchmark_release_shapes():
 
     t_ep, t_fp = _time(_e_post), _time(_f_post)
     log(f"  [bench T=4096] post_ffn_add [4096,6656]: eager={t_ep:.3f}ms fused={t_fp:.3f}ms ({t_ep / t_fp:.2f}x)")
+
+    def _e_cnorm():
+        xi, a = x.detach().requires_grad_(True), w1.detach().requires_grad_(True)
+        (_eager_centered_rms_norm(xi, a, 1e-5) * gr).sum().backward()
+
+    def _f_cnorm():
+        xi, a = x.detach().requires_grad_(True), w1.detach().requires_grad_(True)
+        (centered_rms_norm(xi, a, 1e-5) * gr).sum().backward()
+
+    t_ec, t_fc = _time(_e_cnorm), _time(_f_cnorm)
+    log(
+        f"  [bench T=4096] centered_norm_trainW [4096,6656]: eager={t_ec:.3f}ms fused={t_fc:.3f}ms ({t_ec / t_fc:.2f}x)"
+    )
 
     g = torch.randn(T, M_RELEASE, device="cuda", dtype=torch.bfloat16)
     u = torch.randn(T, M_RELEASE, device="cuda", dtype=torch.bfloat16)

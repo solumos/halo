@@ -1071,9 +1071,15 @@ def warm_muse_spark(model: nn.Module) -> None:
                 and q_weight.is_cuda
                 and q_weight.dtype in _SUPPORTED_DTYPES
             ):
-                n_q = q_weight.shape[0] // module.head_dim
-                n_k = k_weight.shape[0] // module.head_dim
-                _bucket(q_weight.device, q_weight.dtype)[5].add((n_q, n_k, module.head_dim, float(module.qk_norm.eps)))
+                mesh = getattr(q_weight, "device_mesh", None)
+                mesh_dims = getattr(mesh, "mesh_dim_names", None) or ()
+                tp_size = mesh["tp"].size() if "tp" in mesh_dims else 1
+                n_q = q_weight.shape[0] // (module.head_dim * tp_size)
+                n_k = k_weight.shape[0] // (module.head_dim * tp_size)
+                if n_q > 0 and n_k > 0:
+                    _bucket(q_weight.device, q_weight.dtype)[5].add(
+                        (n_q, n_k, module.head_dim, float(module.qk_norm.eps))
+                    )
 
     for module in model.modules():
         if id(module) in fused_submodules:

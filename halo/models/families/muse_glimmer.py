@@ -6,6 +6,7 @@ LoRA. Unsupported calls fall back cleanly to upstream's forwards."""
 from __future__ import annotations
 
 import logging
+import os
 
 import torch
 import torch.nn.functional as F
@@ -43,11 +44,32 @@ UPSTREAM_DECODER_LAYER_FORWARD = modeling_muse_glimmer.MuseGlimmerTextDecoderLay
 
 _SUPPORTED_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 _MAX_QK_HALF_DIM = 1024
-_FUSED_STACKED_MIN_ROWS = 4096
+_FUSED_ATTN_STACK_MIN_ROWS = 4096
+# MLP gate+up weights are 532 MiB combined at H=6656, M=19968; stacking only pays off once activation traffic dominates.
+_FUSED_MLP_STACK_MIN_ROWS = 16384
 _FLASH_EXPLICIT_KEYS = frozenset(("is_causal", "sliding_window", "dropout", "softmax_scale", "layer_idx", "head_mask"))
 _PATCHED_ATTR = "_halo_muse_glimmer_patched"
 
 _zero_1_cache: dict[tuple[torch.device, torch.dtype], torch.Tensor] = {}
+
+
+def _rotated_for_local_rank(items: list) -> list:
+    """Rotate warm-up units by ``LOCAL_RANK`` so ranks sharing ``TRITON_CACHE_DIR`` compile distinct kernels in
+    parallel."""
+    if len(items) <= 1:
+        return items
+    try:
+        local_rank = int(os.environ.get("LOCAL_RANK", "0"))
+    except ValueError:
+        local_rank = 0
+    try:
+        local_world = int(os.environ.get("LOCAL_WORLD_SIZE", "0"))
+    except ValueError:
+        local_world = 0
+    if local_world <= 1:
+        return items
+    shift = ((local_rank % local_world) * len(items)) // local_world
+    return items[shift:] + items[:shift]
 
 
 def uses_muse_glimmer_kernels() -> bool:
@@ -198,7 +220,11 @@ class _FusedStackedLinear(torch.autograd.Function):
         needs_w = ctx.needs_input_grad[1:]
         if any(needs_w):
             go_2d = grad_out.reshape(-1, grad_out.shape[-1])
+            if 0 in go_2d.stride():
+                go_2d = go_2d.contiguous()
             x_2d = x.reshape(-1, x.shape[-1])
+            if 0 in x_2d.stride():
+                x_2d = x_2d.contiguous()
             dw_cat = torch.mm(go_2d.T, x_2d)
             dw_parts = dw_cat.split(ctx.out_sizes, dim=0)
             d_weights = tuple(part if req else None for part, req in zip(dw_parts, needs_w, strict=True))
@@ -208,15 +234,16 @@ class _FusedStackedLinear(torch.autograd.Function):
 
 
 class _FusedMultiProjLoRA(torch.autograd.Function):
-    """Fused K-way linear + single-adapter LoRA sharing one ``[sum(r), H]`` ``lora_A`` GEMM and write-only
-    ``addmm_`` with direct FP32 Tensor-Core backward epilogues."""
+    """Fused K-way linear + single-adapter LoRA (plus optional hook-free frozen sibling linears sharing ``x``) with one
+    ``[sum(r), H]`` ``lora_A`` GEMM, write-only ``addmm_``, and direct FP32 Tensor-Core backward epilogues."""
 
     @staticmethod
-    def forward(ctx, x: torch.Tensor, scales: tuple[float, ...], *tensors: torch.Tensor):
+    def forward(ctx, x: torch.Tensor, scales: tuple[float, ...], n_frozen: int, *tensors: torch.Tensor):
         k = len(scales)
         base_w = tensors[:k]
         lora_a = tensors[k : 2 * k]
         lora_b = tensors[2 * k : 3 * k]
+        frozen_w = tensors[3 * k : 3 * k + n_frozen]
         x_shape = x.shape
         x_2d = x.reshape(-1, x_shape[-1])
         a_param_dtype = lora_a[0].dtype
@@ -234,7 +261,7 @@ class _FusedMultiProjLoRA(torch.autograd.Function):
         outs = []
         b_cast = []
         out_prefix = x_shape[:-1]
-        use_lora_first = x_2d.shape[0] >= _FUSED_STACKED_MIN_ROWS
+        use_lora_first = x_2d.shape[0] >= _FUSED_ATTN_STACK_MIN_ROWS
         zero_1 = _cached_zero_1(x_2d.device, x_2d.dtype) if use_lora_first else None
         for w_base, h_i, b_w, scale_i in zip(base_w, h_parts, lora_b, scales, strict=True):
             b_c = b_w if b_w.dtype == compute_dtype else b_w.to(compute_dtype)
@@ -253,8 +280,12 @@ class _FusedMultiProjLoRA(torch.autograd.Function):
                 else:
                     out_i = out_i + (F.linear(h_i, b_c) * scale_i).to(out_i.dtype)
             outs.append(out_i.view(*out_prefix, w_base.shape[0]))
-        ctx.save_for_backward(x_lora, h_all, a_cat, *base_w, *b_cast)
+        for w_f in frozen_w:
+            x_f = x_2d if x_2d.dtype == w_f.dtype else x_2d.to(w_f.dtype)
+            outs.append(F.linear(x_f, w_f).view(*out_prefix, w_f.shape[0]))
+        ctx.save_for_backward(x_lora, h_all, a_cat, *base_w, *b_cast, *frozen_w)
         ctx.k = k
+        ctx.n_frozen = n_frozen
         ctx.x_shape = x_shape
         ctx.x_dtype = x.dtype
         ctx.a_param_dtype = a_param_dtype
@@ -267,10 +298,13 @@ class _FusedMultiProjLoRA(torch.autograd.Function):
     @once_differentiable
     def backward(ctx, *raw_grads):
         k = ctx.k
+        n_frozen = ctx.n_frozen
         saved = ctx.saved_tensors
         x_lora, h_all, a_cat = saved[0], saved[1], saved[2]
         base_weights = saved[3 : 3 + k]
         b_weights = saved[3 + k : 3 + 2 * k]
+        frozen_weights = saved[3 + 2 * k : 3 + 2 * k + n_frozen]
+        all_base_weights = (*base_weights, *frozen_weights)
         ranks = ctx.ranks
         scales = ctx.scales
         compute_dtype = ctx.compute_dtype
@@ -278,15 +312,15 @@ class _FusedMultiProjLoRA(torch.autograd.Function):
 
         grads_2d = tuple(
             None if g is None else (g_2d.contiguous() if 0 in (g_2d := g.reshape(-1, w.shape[0])).stride() else g_2d)
-            for g, w in zip(raw_grads, base_weights, strict=True)
+            for g, w in zip(raw_grads, all_base_weights, strict=True)
         )
         grads_lora = tuple(
-            None if g is None else (g if g.dtype == compute_dtype else g.to(compute_dtype)) for g in grads_2d
+            None if g is None else (g if g.dtype == compute_dtype else g.to(compute_dtype)) for g in grads_2d[:k]
         )
 
         need_x = ctx.needs_input_grad[0]
-        need_a = ctx.needs_input_grad[2 + k : 2 + 2 * k]
-        need_b = ctx.needs_input_grad[2 + 2 * k : 2 + 3 * k]
+        need_a = ctx.needs_input_grad[3 + k : 3 + 2 * k]
+        need_b = ctx.needs_input_grad[3 + 2 * k : 3 + 3 * k]
         need_dh = need_x or any(need_a)
         h_parts = h_all.split(ranks, dim=-1)
 
@@ -342,22 +376,29 @@ class _FusedMultiProjLoRA(torch.autograd.Function):
         if need_x:
             x_dtype = ctx.x_dtype
             dx_2d: torch.Tensor | None = None
-            if dh_cat is not None and x_lora.shape[0] >= _FUSED_STACKED_MIN_ROWS and compute_dtype == x_dtype:
+            if (
+                dh_cat is not None
+                and x_lora.shape[0] >= _FUSED_ATTN_STACK_MIN_ROWS
+                and compute_dtype == x_dtype
+                and all(w.dtype == compute_dtype for w in all_base_weights)
+            ):
                 dx_2d = torch.mm(dh_cat, a_cat)
-                for g_2d, w_base in zip(grads_2d, base_weights, strict=True):
+                for g_2d, w_base in zip(grads_2d, all_base_weights, strict=True):
                     if g_2d is None:
                         continue
                     g_c = g_2d if g_2d.dtype == w_base.dtype else g_2d.to(w_base.dtype)
                     dx_2d.addmm_(g_c, w_base)
             else:
-                for g_2d, w_base in zip(grads_2d, base_weights, strict=True):
+                for g_2d, w_base in zip(grads_2d, all_base_weights, strict=True):
                     if g_2d is None:
                         continue
                     g_c = g_2d if g_2d.dtype == w_base.dtype else g_2d.to(w_base.dtype)
                     if dx_2d is None:
                         dx_2d = torch.mm(g_c, w_base)
-                    else:
+                    elif w_base.dtype == dx_2d.dtype:
                         dx_2d.addmm_(g_c, w_base)
+                    else:
+                        dx_2d = dx_2d + torch.mm(g_c, w_base).to(dx_2d.dtype)
                 if dh_cat is not None:
                     if dx_2d is not None and compute_dtype == dx_2d.dtype:
                         dx_2d.addmm_(dh_cat, a_cat)
@@ -370,7 +411,7 @@ class _FusedMultiProjLoRA(torch.autograd.Function):
                 if dx_2d.dtype != x_dtype:
                     dx_2d = dx_2d.to(x_dtype)
                 dx = dx_2d.view(ctx.x_shape)
-        return (dx, None, *((None,) * k), *d_as, *d_bs)
+        return (dx, None, None, *((None,) * k), *d_as, *d_bs, *((None,) * n_frozen))
 
 
 class _FusedSingleProjLoRA(torch.autograd.Function):
@@ -393,7 +434,7 @@ class _FusedSingleProjLoRA(torch.autograd.Function):
         a_c = w_a if w_a.dtype == compute_dtype else w_a.to(compute_dtype)
         b_c = w_b if w_b.dtype == compute_dtype else w_b.to(compute_dtype)
         h = F.linear(x_lora, a_c)
-        if x_2d.shape[0] >= _FUSED_STACKED_MIN_ROWS and b_c.dtype == x_2d.dtype == w_base.dtype:
+        if x_2d.shape[0] >= _FUSED_ATTN_STACK_MIN_ROWS and b_c.dtype == x_2d.dtype == w_base.dtype:
             zero_1 = _cached_zero_1(x_2d.device, x_2d.dtype)
             out = torch.mm(h, b_c.t()) if scale == 1.0 else torch.addmm(zero_1, h, b_c.t(), beta=0.0, alpha=scale)
             out.addmm_(x_2d, w_base.t())
@@ -461,7 +502,7 @@ class _FusedSingleProjLoRA(torch.autograd.Function):
         dx = None
         if need_x:
             g_c = g_2d if g_2d.dtype == w_base.dtype else g_2d.to(w_base.dtype)
-            if dh is not None and x_lora.shape[0] >= _FUSED_STACKED_MIN_ROWS and compute_dtype == w_base.dtype:
+            if dh is not None and x_lora.shape[0] >= _FUSED_ATTN_STACK_MIN_ROWS and compute_dtype == w_base.dtype:
                 dx_2d = torch.mm(dh, a_c)
                 dx_2d.addmm_(g_c, w_base)
             else:
@@ -501,8 +542,30 @@ def _project_single_lora(proj: nn.Module, x: torch.Tensor) -> torch.Tensor:
     return _FusedSingleProjLoRA.apply(x, w_base, w_a, w_b, scale)
 
 
-def _project_multi_lora(projs: tuple[nn.Module, ...], x: torch.Tensor) -> tuple[torch.Tensor, ...] | None:
-    """Fused multi-projection LoRA when every projection in ``projs`` is a bias-free single-adapter PEFT linear."""
+def _extract_fusable_frozen_linear(proj: nn.Module) -> torch.Tensor | None:
+    """Return ``weight`` when ``proj`` is a hook-free, bias-free, frozen plain ``nn.Linear`` safe to fold into
+    :class:`_FusedMultiProjLoRA`."""
+    if (
+        type(proj) is not nn.Linear
+        or proj.bias is not None
+        or "forward" in vars(proj)
+        or _has_any_hooks(proj)
+        or proj.weight.requires_grad
+        or not _is_plain_tensor(proj.weight)
+        or proj.weight.dtype not in _SUPPORTED_DTYPES
+    ):
+        return None
+    return proj.weight
+
+
+def _project_multi_lora(
+    projs: tuple[nn.Module, ...],
+    x: torch.Tensor,
+    *,
+    frozen_projs: tuple[nn.Module, ...] = (),
+) -> tuple[torch.Tensor, ...] | None:
+    """Fused multi-projection LoRA when every projection in ``projs`` is a bias-free single-adapter PEFT linear (plus
+    optional hook-free frozen sibling linears sharing ``x``)."""
     if not x.is_cuda or x.numel() == 0:
         return None
     infos = []
@@ -513,6 +576,12 @@ def _project_multi_lora(projs: tuple[nn.Module, ...], x: torch.Tensor) -> tuple[
         infos.append(info)
     if len({info[2].dtype for info in infos}) != 1:
         return None
+    frozen_w: list[torch.Tensor] = []
+    for fp in frozen_projs:
+        w_f = _extract_fusable_frozen_linear(fp)
+        if w_f is None:
+            return None
+        frozen_w.append(w_f)
     base_w = tuple(info[0] for info in infos)
     lora_a = tuple(info[2] for info in infos)
     lora_b = tuple(info[3] for info in infos)
@@ -538,13 +607,16 @@ def _project_multi_lora(projs: tuple[nn.Module, ...], x: torch.Tensor) -> tuple[
             else:
                 out_i = out_i + (F.linear(h_i, b_c) * scale_i).to(out_i.dtype)
             outs.append(out_i.view(*x_shape[:-1], w_base.shape[0]))
+        for w_f in frozen_w:
+            x_f = x_2d if x_2d.dtype == w_f.dtype else x_2d.to(w_f.dtype)
+            outs.append(F.linear(x_f, w_f).view(*x_shape[:-1], w_f.shape[0]))
         return tuple(outs)
-    return _FusedMultiProjLoRA.apply(x, scales, *base_w, *lora_a, *lora_b)
+    return _FusedMultiProjLoRA.apply(x, scales, len(frozen_w), *base_w, *lora_a, *lora_b, *frozen_w)
 
 
-def _can_stack_linears(x: torch.Tensor, projs: tuple[nn.Module, ...]) -> bool:
+def _can_stack_linears(x: torch.Tensor, projs: tuple[nn.Module, ...], *, min_rows: int) -> bool:
     """True when plain bias-free CUDA linears can share one stacked GEMM (FSDP2-reshard safe, TP-safe)."""
-    if not x.is_cuda or (x.numel() // x.shape[-1]) < _FUSED_STACKED_MIN_ROWS or torch.is_autocast_enabled("cuda"):
+    if not x.is_cuda or (x.numel() // x.shape[-1]) < min_rows or torch.is_autocast_enabled("cuda"):
         return False
     for p in projs:
         if (
@@ -610,7 +682,7 @@ def _mlp_forward(self, x: torch.Tensor) -> torch.Tensor:
         act = SILU_MUL(lora_outs[0], lora_outs[1])
         return _project_single_lora(self.down_proj, act)
     if (
-        _can_stack_linears(x, (self.gate_proj, self.up_proj))
+        _can_stack_linears(x, (self.gate_proj, self.up_proj), min_rows=_FUSED_MLP_STACK_MIN_ROWS)
         and self.gate_proj.weight.shape == self.up_proj.weight.shape
     ):
         packed = _FusedStackedLinear.apply(x, self.gate_proj.weight, self.up_proj.weight)
@@ -619,7 +691,7 @@ def _mlp_forward(self, x: torch.Tensor) -> torch.Tensor:
     up = self.up_proj(x)
     if gate.dtype in _SUPPORTED_DTYPES and up.dtype == gate.dtype:
         return self.down_proj(SILU_MUL(gate, up))
-    return UPSTREAM_MLP_FORWARD(self, x)
+    return self.down_proj(self.act_fn(gate) * up)
 
 
 def _can_fuse_attention(
@@ -660,14 +732,24 @@ def _can_fuse_attention(
 def _project_attn_qkv_gate(
     module: nn.Module, hidden_states: torch.Tensor
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    # Support both 4-way LoRA (if gate_proj is adapted) and 3-way LoRA (release LoRA recipe leaves gate_proj frozen).
+    # Support 4-way LoRA (if gate_proj is adapted), 3-way LoRA + folded frozen gate_proj (release LoRA recipe),
+    # 3-way LoRA + hooked gate_proj fallback, and stacked plain linears.
     four = _project_multi_lora((module.q_proj, module.k_proj, module.v_proj, module.gate_proj), hidden_states)
     if four is not None:
         return four
+    three_plus_gate = _project_multi_lora(
+        (module.q_proj, module.k_proj, module.v_proj), hidden_states, frozen_projs=(module.gate_proj,)
+    )
+    if three_plus_gate is not None:
+        return three_plus_gate
     three = _project_multi_lora((module.q_proj, module.k_proj, module.v_proj), hidden_states)
     if three is not None:
         return three[0], three[1], three[2], module.gate_proj(hidden_states)
-    if _can_stack_linears(hidden_states, (module.q_proj, module.k_proj, module.v_proj, module.gate_proj)):
+    if _can_stack_linears(
+        hidden_states,
+        (module.q_proj, module.k_proj, module.v_proj, module.gate_proj),
+        min_rows=_FUSED_ATTN_STACK_MIN_ROWS,
+    ):
         weights = (module.q_proj.weight, module.k_proj.weight, module.v_proj.weight, module.gate_proj.weight)
         packed = _FusedStackedLinear.apply(hidden_states, *weights)
         return packed.split(tuple(w.shape[0] for w in weights), dim=-1)
@@ -895,35 +977,56 @@ def warm_muse_glimmer(model: nn.Module) -> None:
             q_w = getattr(q_base, "weight", None)
             k_w = getattr(k_base, "weight", None)
             if q_w is not None and k_w is not None and q_w.is_cuda and q_w.dtype in _SUPPORTED_DTYPES:
-                n_q = q_w.shape[0] // module.head_dim
-                n_k = k_w.shape[0] // module.head_dim
-                _bucket(q_w.device, q_w.dtype)[3].add((n_q, n_k, module.head_dim, float(module.qk_norm.eps)))
+                mesh = getattr(q_w, "device_mesh", None)
+                mesh_dims = getattr(mesh, "mesh_dim_names", None) or ()
+                tp_size = mesh["tp"].size() if "tp" in mesh_dims else 1
+                n_q = q_w.shape[0] // (module.head_dim * tp_size)
+                n_k = k_w.shape[0] // (module.head_dim * tp_size)
+                if n_q > 0 and n_k > 0:
+                    _bucket(q_w.device, q_w.dtype)[3].add((n_q, n_k, module.head_dim, float(module.qk_norm.eps)))
 
     for (device, dtype), (sandwich, post_res, centered, attn_heads) in sorted(by_device.items(), key=str):
         warm_muse_glimmer_kernels(device, dtype, dtype, sandwich, post_res)
+        units = []
         for hidden, eps in sorted(centered):
             if hidden <= MAX_SINGLE_PASS_NORM:
-                x = torch.zeros(1, hidden, device=device, dtype=dtype, requires_grad=True)
-                w = torch.zeros(hidden, device=device, dtype=dtype, requires_grad=True)
-                out = centered_rms_norm(x, w, eps)
-                torch.autograd.grad(out, (x, w), torch.ones_like(out))
-                out_f = centered_rms_norm(x, w.detach(), eps)
-                torch.autograd.grad(out_f, (x,), torch.ones_like(out_f))
-                with torch.no_grad():
-                    centered_rms_norm(x, w, eps)
+
+                def _warm_centered(h=hidden, e=eps, dev=device, dt=dtype):
+                    x = torch.zeros(1, h, device=dev, dtype=dt, requires_grad=True)
+                    w = torch.zeros(h, device=dev, dtype=dt, requires_grad=True)
+                    out = centered_rms_norm(x, w, e)
+                    torch.autograd.grad(out, (x, w), torch.ones_like(out))
+                    out_f = centered_rms_norm(x, w.detach(), e)
+                    torch.autograd.grad(out_f, (x,), torch.ones_like(out_f))
+                    with torch.no_grad():
+                        centered_rms_norm(x, w, e)
+
+                units.append(_warm_centered)
         for n_q, n_k, hd, eps in sorted(attn_heads):
-            q = torch.zeros(1, 1, n_q, hd, device=device, dtype=dtype, requires_grad=True)
-            k = torch.zeros(1, 1, n_k, hd, device=device, dtype=dtype, requires_grad=True)
-            cos = torch.ones(1, 1, hd, device=device, dtype=dtype)
-            sin = torch.zeros(1, 1, hd, device=device, dtype=dtype)
-            qo, ko = qk_rms_norm_rope_bthd(q, k, cos, sin, eps, 1.0, orthogonal_rope=True)
-            torch.autograd.grad((qo, ko), (q, k), (torch.ones_like(qo), torch.ones_like(ko)))
-            qn, kn = qk_rms_norm_rope_bthd(q, k, None, None, eps, 1.0)
-            torch.autograd.grad((qn, kn), (q, k), (torch.ones_like(qn), torch.ones_like(kn)))
-            with torch.no_grad():
-                qk_rms_norm_rope_bthd(q, k, cos, sin, eps, 1.0, orthogonal_rope=True)
-                qk_rms_norm_rope_bthd(q, k, None, None, eps, 1.0)
-        warm_inkling2_glu_kernels(device, dtype)
+
+            def _warm_rope(nq=n_q, nk=n_k, d=hd, e=eps, dev=device, dt=dtype):
+                cos = torch.ones(1, 1, d, device=dev, dtype=dt)
+                sin = torch.zeros(1, 1, d, device=dev, dtype=dt)
+                for batch in (1, 2):
+                    q = torch.zeros(batch, 1, nq, d, device=dev, dtype=dt, requires_grad=True)
+                    k = torch.zeros(batch, 1, nk, d, device=dev, dtype=dt, requires_grad=True)
+                    qo, ko = qk_rms_norm_rope_bthd(q, k, cos, sin, e, 1.0, orthogonal_rope=True)
+                    torch.autograd.grad((qo, ko), (q, k), (torch.ones_like(qo), torch.ones_like(ko)))
+                    with torch.no_grad():
+                        qk_rms_norm_rope_bthd(q, k, cos, sin, e, 1.0, orthogonal_rope=True)
+
+            def _warm_nope(nq=n_q, nk=n_k, d=hd, e=eps, dev=device, dt=dtype):
+                q = torch.zeros(1, 1, nq, d, device=dev, dtype=dt, requires_grad=True)
+                k = torch.zeros(1, 1, nk, d, device=dev, dtype=dt, requires_grad=True)
+                qn, kn = qk_rms_norm_rope_bthd(q, k, None, None, e, 1.0)
+                torch.autograd.grad((qn, kn), (q, k), (torch.ones_like(qn), torch.ones_like(kn)))
+                with torch.no_grad():
+                    qk_rms_norm_rope_bthd(q, k, None, None, e, 1.0)
+
+            units.extend((_warm_rope, _warm_nope))
+        units.append(lambda dev=device, dt=dtype: warm_inkling2_glu_kernels(dev, dt))
+        for unit in _rotated_for_local_rank(units):
+            unit()
 
 
 def apply_muse_glimmer_patches() -> None:

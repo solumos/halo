@@ -2903,8 +2903,21 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
                     and torch.cuda.get_sync_debug_mode() == 0
                     and not torch.cuda.is_current_stream_capturing()
                 ):
-                    # Launch the tiny mask/position probe FIRST on the side stream so it never waits behind
-                    # shift_labels + cumsum/scatter compaction when consumed right after embed_tokens.
+                    # Launch the tiny mask/position probe AND the flash-mask memo check FIRST on the side stream so
+                    # neither waits behind shift_labels + cumsum/scatter compaction when consumed right after
+                    # embed_tokens.
+                    if isinstance(attention_mask, torch.Tensor) and attention_mask.device == src_labels.device:
+                        dev = (
+                            src_labels.device.index
+                            if src_labels.device.index is not None
+                            else torch.cuda.current_device()
+                        )
+                        with _compact_lock:
+                            side = _compact_streams.get(dev)
+                            if side is None:
+                                side = torch.cuda.Stream(device=src_labels.device)
+                                _compact_streams[dev] = side
+                        start_async_flash_mask_check(attention_mask, side)
                     mask_probe = _launch_async_mask_probe(attention_mask, position_ids)
                     vocab_est = int(self.lm_head.weight.shape[0]) if hasattr(self, "lm_head") else 0
                     n_label_rows = src_labels.numel()
@@ -2962,9 +2975,15 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
                 and transform.vocab_size is None
                 and transform.hidden_scale is None
             ):
-                logits = fused_scale_softcap(
-                    self.lm_head(kept_hidden_states), transform.logit_scale, transform.softcap
-                )
+                raw_logits = self.lm_head(kept_hidden_states)
+                if (
+                    raw_logits.is_cuda
+                    and not hasattr(raw_logits, "_local_tensor")
+                    and raw_logits.dtype in (torch.bfloat16, torch.float16, torch.float32)
+                ):
+                    logits = fused_scale_softcap(raw_logits, transform.logit_scale, transform.softcap)
+                else:
+                    logits = transform.scale_logits(raw_logits)
             else:
                 logits = transform.project(self.lm_head, kept_hidden_states)
             if labels is not None or shift_labels is not None:
@@ -3089,10 +3108,14 @@ def build_cuda_only_wrapper_lce_forward(orig_forward: Callable) -> Callable:
             return orig_forward(self, *args, **kwargs)
         head = getattr(self, "lm_head", None)
         w = getattr(head, "weight", None)
-        is_tp_sharded = w is not None and hasattr(w, "_local_tensor") and not hasattr(head, "unshard")
+        mesh_dims = getattr(getattr(w, "device_mesh", None), "mesh_dim_names", None) or ()
+        is_tp_sharded = (
+            w is not None and hasattr(w, "_local_tensor") and ("tp" in mesh_dims or not hasattr(head, "unshard"))
+        )
         if (
             head is None
             or not isinstance(head, nn.Linear)
+            or "forward" in vars(head)
             or hasattr(head, "base_layer")
             or w is None
             or not w.is_cuda
@@ -3136,6 +3159,22 @@ def fused_head_ce_sum(
     the gradients in the forward, so no ``[N, V]`` logits plane exists. A logit scale needs a bias-free head; the
     softcap runs in the cross-entropy kernel. ``frozen_head`` leaves the head out of the graph, as Liger keys the weight
     gradient on the weight's ``requires_grad``."""
+    if not hidden.is_cuda and liger_fused_linear_cross_entropy is _DEFAULT_SYNC_FREE_FLCE:
+        weight, bias = transform.kept_rows(head.weight, head.bias)
+        if frozen_head:
+            weight, bias = weight.detach(), None if bias is None else bias.detach()
+        scaled_hidden = transform.scale_hidden(hidden)
+        if not torch.is_autocast_enabled() and weight.dtype != scaled_hidden.dtype:
+            weight = weight.to(scaled_hidden.dtype)
+            if bias is not None and bias.dtype != scaled_hidden.dtype:
+                bias = bias.to(scaled_hidden.dtype)
+        logits = transform.scale_logits(F.linear(scaled_hidden, weight, bias).float())
+        loss_sum = F.cross_entropy(logits, targets, ignore_index=ignore_index, reduction="sum")
+        if return_predicted_tokens:
+            preds = logits.detach().argmax(dim=-1)
+            preds = torch.where(targets == ignore_index, torch.full_like(preds, -1), preds)
+            return loss_sum, preds
+        return loss_sum, None
     weight_aligned, bias_aligned, valid_vocab = _aligned_kept_rows(transform, head.weight, head.bias)
     if frozen_head:
         weight_aligned = weight_aligned.detach()

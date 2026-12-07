@@ -23,6 +23,8 @@ _RESIDUAL_BLOCK = 1024
 MAX_FUSED_POST_EXPERT_HIDDEN = 4096
 # Rows whose fp32 products a weight/gate gradient accumulates at once.
 _WEIGHT_GRAD_ROWS = 4096
+# Cap partial-sum CTAs for single-pass Triton weight-grad reductions (256 * 8192 * 4B = 8 MiB, L2-resident).
+_MAX_WEIGHT_GRAD_BLOCKS = 256
 
 _warmed_split3_router: set[tuple[int, int, str, int | None, int]] = set()
 _warmed_post_expert_unpermute: set[tuple[int, int, str, int | None, torch.dtype, torch.dtype]] = set()
@@ -224,25 +226,63 @@ def _centered_rms_norm_fwd_kernel(
             )
 
 
-@triton.jit(do_not_specialize=["n_rows"])
+@triton.jit(do_not_specialize=["n_rows", "rows_per_block"])
 def _centered_rms_norm_bwd_kernel(
     grad_ptr,
     x_ptr,
     weight_ptr,
     rstd_ptr,
     dx_ptr,
+    dw_part_ptr,
     n_rows,
     hidden,
     inv_hidden,
+    rows_per_block,
+    WRITE_X: tl.constexpr,
+    WRITE_W: tl.constexpr,
     EVEN_H: tl.constexpr,
     SINGLE_PASS: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
-    row = tl.program_id(0).to(tl.int64)
-    if row >= n_rows:
+    pid = tl.program_id(0).to(tl.int64)
+    dx_dtype = dx_ptr.dtype.element_ty
+    if SINGLE_PASS and WRITE_W:
+        cols = tl.arange(0, BLOCK)
+        in_col = cols < hidden
+        scale = _load_centered_scale(weight_ptr, cols, None if EVEN_H else in_col, EVEN_H)
+        row_start = pid * rows_per_block
+        row_end = tl.minimum(row_start + rows_per_block, n_rows)
+        dw_acc = tl.zeros((BLOCK,), dtype=tl.float32)
+        for row in range(row_start, row_end):
+            base = row * hidden
+            rstd = tl.load(rstd_ptr + row, eviction_policy="evict_first")
+            if EVEN_H:
+                grad = tl.load(grad_ptr + base + cols, eviction_policy="evict_first").to(tl.float32)
+                x = tl.load(x_ptr + base + cols, eviction_policy="evict_first").to(tl.float32)
+            else:
+                grad = tl.load(grad_ptr + base + cols, mask=in_col, other=0.0, eviction_policy="evict_first").to(
+                    tl.float32
+                )
+                x = tl.load(x_ptr + base + cols, mask=in_col, other=0.0, eviction_policy="evict_first").to(tl.float32)
+            dw_acc += grad * (x * rstd)
+            if WRITE_X:
+                gs = grad * scale
+                coeff = rstd * rstd * rstd * (tl.sum(gs * x, axis=0) * inv_hidden)
+                dx = (gs * rstd - x * coeff).to(dx_dtype)
+                if EVEN_H:
+                    tl.store(dx_ptr + base + cols, dx, eviction_policy="evict_first")
+                else:
+                    tl.store(dx_ptr + base + cols, dx, mask=in_col, eviction_policy="evict_first")
+        if EVEN_H:
+            tl.store(dw_part_ptr + pid * hidden + cols, dw_acc, eviction_policy="evict_first")
+        else:
+            tl.store(dw_part_ptr + pid * hidden + cols, dw_acc, mask=in_col, eviction_policy="evict_first")
+        return
+
+    row = pid
+    if row >= n_rows or not WRITE_X:
         return
     base = row * hidden
-    dx_dtype = dx_ptr.dtype.element_ty
     rstd = tl.load(rstd_ptr + row)
     if SINGLE_PASS:
         cols = tl.arange(0, BLOCK)
@@ -1856,49 +1896,84 @@ class _CenteredRMSNorm(torch.autograd.Function):
         x_2d, w_1d, rstd = ctx.saved_tensors
         hidden = w_1d.numel()
         n_rows = x_2d.shape[0]
+        need_x, need_w = ctx.needs_input_grad[0], ctx.needs_input_grad[1]
+        if not (need_x or need_w):
+            return None, None, None
         grad_2d = grad_out.contiguous()
-        dx = None
-        if ctx.needs_input_grad[0]:
-            dx = torch.empty_like(x_2d)
-            block, single_pass, num_warps = _norm_launch(hidden)
-            even_h = single_pass and hidden == block
-            if n_rows > 0:
+        block, single_pass, num_warps = _norm_launch(hidden)
+        even_h = single_pass and hidden == block
+        use_triton_w = need_w and single_pass
+        dx = torch.empty_like(x_2d) if need_x else x_2d
+        dweight: torch.Tensor | None = None
+        if n_rows > 0:
+            if need_x or use_triton_w:
                 dev_idx = (x_2d.device.index or 0) if x_2d.is_cuda else -1
+                if use_triton_w:
+                    n_blocks = max(1, min(triton.cdiv(n_rows, 16), _MAX_WEIGHT_GRAD_BLOCKS, n_rows))
+                    rows_per_block = triton.cdiv(n_rows, n_blocks)
+                    n_blocks = triton.cdiv(n_rows, rows_per_block)
+                    dw_part = torch.empty((n_blocks, hidden), device=x_2d.device, dtype=torch.float32)
+                    grid_x = n_blocks
+                else:
+                    rows_per_block = 1
+                    dw_part = x_2d
+                    grid_x = n_rows
                 align_or = (
-                    (grad_2d.data_ptr() | x_2d.data_ptr() | w_1d.data_ptr() | rstd.data_ptr() | dx.data_ptr()) & 15
-                ) | (hidden >> 31)
+                    (
+                        grad_2d.data_ptr()
+                        | x_2d.data_ptr()
+                        | w_1d.data_ptr()
+                        | rstd.data_ptr()
+                        | dx.data_ptr()
+                        | dw_part.data_ptr()
+                    )
+                    & 15
+                ) | ((n_rows | hidden | rows_per_block) >> 31)
                 key = (
                     _centered_rms_norm_bwd_kernel,
                     dev_idx,
                     grad_2d.dtype,
                     x_2d.dtype,
                     w_1d.dtype,
+                    dw_part.dtype,
                     hidden,
+                    need_x,
+                    use_triton_w,
                     even_h,
                     single_pass,
                     block,
                     num_warps,
                 )
-                args = (grad_2d, x_2d, w_1d, rstd, dx, n_rows, hidden, 1.0 / hidden)
-                if not try_direct_launch(_centered_rms_norm_bwd_kernel, n_rows, 1, 1, key, dev_idx, align_or, args):
+                args = (grad_2d, x_2d, w_1d, rstd, dx, dw_part, n_rows, hidden, 1.0 / hidden, rows_per_block)
+                if not try_direct_launch(_centered_rms_norm_bwd_kernel, grid_x, 1, 1, key, dev_idx, align_or, args):
                     launch_triton_kernel(
                         _centered_rms_norm_bwd_kernel,
-                        (n_rows,),
+                        (grid_x,),
                         key,
                         dev_idx,
                         align_or,
                         args,
-                        {"EVEN_H": even_h, "SINGLE_PASS": single_pass, "BLOCK": block, "num_warps": num_warps},
+                        {
+                            "WRITE_X": need_x,
+                            "WRITE_W": use_triton_w,
+                            "EVEN_H": even_h,
+                            "SINGLE_PASS": single_pass,
+                            "BLOCK": block,
+                            "num_warps": num_warps,
+                        },
                     )
-        dweight = None
-        if ctx.needs_input_grad[1]:
-            dweight = torch.zeros(hidden, device=x_2d.device, dtype=torch.float32)
-            for start in range(0, n_rows, _WEIGHT_GRAD_ROWS):
-                stop = start + _WEIGHT_GRAD_ROWS
-                normalized = x_2d[start:stop].float() * rstd[start:stop].unsqueeze(-1)
-                dweight += (grad_2d[start:stop].float() * normalized).sum(dim=0)
-            dweight = dweight.reshape(ctx.weight_shape).to(w_1d.dtype)
-        return dx, dweight, None
+                if use_triton_w:
+                    dweight = dw_part.sum(dim=0).reshape(ctx.weight_shape).to(w_1d.dtype)
+            if need_w and not use_triton_w:
+                dw_acc = torch.zeros(hidden, device=x_2d.device, dtype=torch.float32)
+                for start in range(0, n_rows, _WEIGHT_GRAD_ROWS):
+                    stop = start + _WEIGHT_GRAD_ROWS
+                    normalized = x_2d[start:stop].float() * rstd[start:stop].unsqueeze(-1)
+                    dw_acc += (grad_2d[start:stop].float() * normalized).sum(dim=0)
+                dweight = dw_acc.reshape(ctx.weight_shape).to(w_1d.dtype)
+        elif need_w:
+            dweight = torch.zeros(ctx.weight_shape, device=x_2d.device, dtype=w_1d.dtype)
+        return (dx if need_x else None), dweight, None
 
 
 class _InputScaledRMSNorm(torch.autograd.Function):
@@ -4071,14 +4146,16 @@ def warm_muse_spark_kernels(
     for n_q_heads, n_k_heads, head_dim, eps in sorted(attn_head_layouts):
 
         def _warm_qk_rope(nq=n_q_heads, nk=n_k_heads, hd=head_dim, e=eps):
-            q = torch.zeros(1, 1, nq, hd, device=device, dtype=dtype, requires_grad=True)
-            k = torch.zeros(1, 1, nk, hd, device=device, dtype=dtype, requires_grad=True)
             cos = torch.ones(1, 1, hd, device=device, dtype=dtype)
             sin = torch.zeros(1, 1, hd, device=device, dtype=dtype)
-            q_out_o, k_out_o = qk_rms_norm_rope_bthd(q, k, cos, sin, e, 1.0, orthogonal_rope=True)
-            torch.autograd.grad((q_out_o, k_out_o), (q, k), (torch.ones_like(q_out_o), torch.ones_like(k_out_o)))
-            with torch.no_grad():
-                qk_rms_norm_rope_bthd(q, k, cos, sin, e, 1.0, orthogonal_rope=True)
+            # Warm both COS_BROADCAST=False (batch=1) and COS_BROADCAST=True (batch>1 with cos_batch=1).
+            for batch in (1, 2):
+                q = torch.zeros(batch, 1, nq, hd, device=device, dtype=dtype, requires_grad=True)
+                k = torch.zeros(batch, 1, nk, hd, device=device, dtype=dtype, requires_grad=True)
+                q_out_o, k_out_o = qk_rms_norm_rope_bthd(q, k, cos, sin, e, 1.0, orthogonal_rope=True)
+                torch.autograd.grad((q_out_o, k_out_o), (q, k), (torch.ones_like(q_out_o), torch.ones_like(k_out_o)))
+                with torch.no_grad():
+                    qk_rms_norm_rope_bthd(q, k, cos, sin, e, 1.0, orthogonal_rope=True)
 
         def _warm_qk_nope(nq=n_q_heads, nk=n_k_heads, hd=head_dim, e=eps):
             q = torch.zeros(1, 1, nq, hd, device=device, dtype=dtype, requires_grad=True)

@@ -14,7 +14,7 @@ from torch.autograd.function import once_differentiable
 from halo.kernels.triton_launch import launch_triton_kernel, try_direct_launch
 
 MAX_SINGLE_PASS_NORM = 8192
-_WEIGHT_GRAD_ROWS = 4096
+_MAX_WEIGHT_GRAD_BLOCKS = 256
 _SOFTCAP_BLOCK = 2048
 # Verified against upstream MuseGlimmerTextCenteredRMSNorm; updated if upstream casts weight before adding 1.0.
 _CENTERED_ADD_IN_WEIGHT_DTYPE = True
@@ -270,7 +270,8 @@ def _centered_norm_res_add_centered_norm_bwd_kernel(
     mask = cols < hidden
     s1 = _load_centered_scale(w1_ptr, cols, mask, EVEN_H, ADD_IN_WEIGHT_DTYPE)
     s2 = _load_centered_scale(w2_ptr, cols, mask, EVEN_H, ADD_IN_WEIGHT_DTYPE)
-    out_dtype = dx_ptr.dtype.element_ty
+    dres_dtype = dres_ptr.dtype.element_ty
+    dx_dtype = dx_ptr.dtype.element_ty
 
     if WRITE_W1 or WRITE_W2:
         row_start = pid * rows_per_block
@@ -325,11 +326,11 @@ def _centered_norm_res_add_centered_norm_bwd_kernel(
                 d_res_total = dres_o
             if WRITE_RES:
                 if EVEN_H:
-                    tl.store(dres_ptr + row_base + cols, d_res_total.to(out_dtype), eviction_policy="evict_first")
+                    tl.store(dres_ptr + row_base + cols, d_res_total.to(dres_dtype), eviction_policy="evict_first")
                 else:
                     tl.store(
                         dres_ptr + row_base + cols,
-                        d_res_total.to(out_dtype),
+                        d_res_total.to(dres_dtype),
                         mask=mask,
                         eviction_policy="evict_first",
                     )
@@ -338,7 +339,7 @@ def _centered_norm_res_add_centered_norm_bwd_kernel(
             if WRITE_X:
                 g1s1 = d_res_total * s1
                 c1 = tl.sum(g1s1 * x, axis=0) * inv_hidden * rstd1 * rstd1
-                dx = ((g1s1 - x * c1) * rstd1).to(out_dtype)
+                dx = ((g1s1 - x * c1) * rstd1).to(dx_dtype)
                 if EVEN_H:
                     tl.store(dx_ptr + row_base + cols, dx, eviction_policy="evict_first")
                 else:
@@ -398,13 +399,13 @@ def _centered_norm_res_add_centered_norm_bwd_kernel(
         d_res_total = dres_o
     if WRITE_RES:
         if EVEN_H:
-            tl.store(dres_ptr + row_base + cols, d_res_total.to(out_dtype), eviction_policy="evict_first")
+            tl.store(dres_ptr + row_base + cols, d_res_total.to(dres_dtype), eviction_policy="evict_first")
         else:
-            tl.store(dres_ptr + row_base + cols, d_res_total.to(out_dtype), mask=mask, eviction_policy="evict_first")
+            tl.store(dres_ptr + row_base + cols, d_res_total.to(dres_dtype), mask=mask, eviction_policy="evict_first")
     if WRITE_X:
         g1s1 = d_res_total * s1
         c1 = tl.sum(g1s1 * x, axis=0) * inv_hidden * rstd1 * rstd1
-        dx = ((g1s1 - x * c1) * rstd1).to(out_dtype)
+        dx = ((g1s1 - x * c1) * rstd1).to(dx_dtype)
         if EVEN_H:
             tl.store(dx_ptr + row_base + cols, dx, eviction_policy="evict_first")
         else:
@@ -458,6 +459,7 @@ def _centered_norm_res_add_fwd_impl(
             _centered_norm_res_add_fwd_kernel,
             dev_idx,
             res_2d.dtype,
+            x_2d.dtype,
             w_1d.dtype,
             rstd_arg.dtype,
             hidden,
@@ -514,8 +516,7 @@ class _CenteredRMSNormResidualAdd(torch.autograd.Function):
             block, even_h, num_warps = _norm_launch(hidden)
             dev_idx = (x_2d.device.index or 0) if x_2d.is_cuda else -1
             if need_w:
-                n_blocks = min(triton.cdiv(n_rows, 16), triton.cdiv(n_rows, _WEIGHT_GRAD_ROWS) * 16)
-                n_blocks = max(1, min(n_blocks, n_rows))
+                n_blocks = max(1, min(triton.cdiv(n_rows, 16), _MAX_WEIGHT_GRAD_BLOCKS, n_rows))
                 rows_per_block = triton.cdiv(n_rows, n_blocks)
                 n_blocks = triton.cdiv(n_rows, rows_per_block)
                 dw_part = torch.empty((n_blocks, hidden), device=x_2d.device, dtype=torch.float32)
@@ -627,6 +628,7 @@ def _centered_norm_res_add_centered_norm_fwd_impl(
             _centered_norm_res_add_centered_norm_fwd_kernel,
             dev_idx,
             res_2d.dtype,
+            x_2d.dtype,
             w1_1d.dtype,
             w2_1d.dtype,
             r1_arg.dtype,
@@ -691,6 +693,7 @@ class _CenteredRMSNormResidualAddCenteredNorm(torch.autograd.Function):
         )
         ctx.save_for_backward(x_2d, res_out_2d, w1_1d, w2_1d, rstd1, rstd2)
         ctx.x_shape = x.shape
+        ctx.res_dtype = residual.dtype
         ctx.w1_dtype = post_weight.dtype
         ctx.w2_dtype = pre_weight.dtype
         return res_out, norm_out
@@ -708,7 +711,7 @@ class _CenteredRMSNormResidualAddCenteredNorm(torch.autograd.Function):
             return None, None, None, None, None, None
         dres_o_2d = grad_res_out.contiguous().view(n_rows, hidden) if has_dres else x_2d
         dnorm_o_2d = grad_norm_out.contiguous().view(n_rows, hidden) if has_dnorm else x_2d
-        dres = torch.empty_like(x_2d) if need_res else x_2d
+        dres = torch.empty((n_rows, hidden), device=x_2d.device, dtype=ctx.res_dtype) if need_res else x_2d
         dx = torch.empty_like(x_2d) if need_x else x_2d
         dw1: torch.Tensor | None = None
         dw2: torch.Tensor | None = None
@@ -716,8 +719,7 @@ class _CenteredRMSNormResidualAddCenteredNorm(torch.autograd.Function):
             block, even_h, num_warps = _norm_launch(hidden)
             dev_idx = (x_2d.device.index or 0) if x_2d.is_cuda else -1
             if need_w1 or need_w2:
-                n_blocks = min(triton.cdiv(n_rows, 16), triton.cdiv(n_rows, _WEIGHT_GRAD_ROWS) * 16)
-                n_blocks = max(1, min(n_blocks, n_rows))
+                n_blocks = max(1, min(triton.cdiv(n_rows, 16), _MAX_WEIGHT_GRAD_BLOCKS, n_rows))
                 rows_per_block = triton.cdiv(n_rows, n_blocks)
                 n_blocks = triton.cdiv(n_rows, rows_per_block)
                 dw1_part = (
@@ -757,6 +759,7 @@ class _CenteredRMSNormResidualAddCenteredNorm(torch.autograd.Function):
                 x_2d.dtype,
                 w1_1d.dtype,
                 w2_1d.dtype,
+                dres.dtype,
                 dw1_part.dtype,
                 dw2_part.dtype,
                 hidden,

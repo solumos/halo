@@ -257,6 +257,16 @@ def test_fa4_warmup_skips_unreachable_muse_spark_towers_and_rotates_by_local_ran
     assert cute_r2.compiled == cute_r0.compiled
     assert cute_r2.calls[0] != cute_r0.calls[0]
 
+    # Trainable sinks strip learnable_sink inside _with_sink_grad and still run pack_gqa=0/1.
+    model.config.text_config.model_type = "gpt_oss"
+    model.config.model_type = "gpt_oss"
+    monkeypatch.setenv("LOCAL_RANK", "0")
+    monkeypatch.setenv("LOCAL_WORLD_SIZE", "1")
+    cute_sinks = install_compile_counting_cute(monkeypatch)
+    warm_fa4_kernels(model, dtype=torch.bfloat16, device=torch.device("cpu"))
+    dlse_packed = {key.packed_kv_heads for key in cute_sinks.compiled if key.backward and key.dlse}
+    assert 0 in dlse_packed and any(h > 0 for h in dlse_packed)
+
 
 def test_safetensors_header_byte_range_matches_direct_pread_layout(tmp_path):
     """Direct byte-range parsing handles whole tensors and dim-0 expert slices and declines dim-1 slices."""
