@@ -642,12 +642,13 @@ def _scale_hidden_for_single_pass_dw_kernel(
     n_cols,
     ignore_index,
     NO_IGNORE: tl.constexpr,
+    WRITE_TARGET: tl.constexpr,
     EVEN_COLS: tl.constexpr,
     COLS_PER_CTA: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
-    """Scale each active hidden row by ``inv_d`` and ``dy_coeff`` in one pass; zero ignored rows so ``0 * NaN``
-    never pollutes ``U.T @ H_scaled`` or ``grad_weight.index_add_``."""
+    """Scale each active hidden row by ``inv_d`` (and optionally ``dy_coeff``) in one pass; zero ignored rows so
+    ``0 * NaN`` never pollutes ``U.T @ H_scaled`` or ``grad_weight.index_add_``."""
     row = tl.program_id(0).to(tl.int64)
     col_base = tl.program_id(1) * COLS_PER_CTA
     col_end = tl.minimum(col_base + COLS_PER_CTA, n_cols)
@@ -664,36 +665,40 @@ def _scale_hidden_for_single_pass_dw_kernel(
                 for col_start in range(col_base, col_end, BLOCK_SIZE):
                     cols = col_start + tl.arange(0, BLOCK_SIZE)
                     tl.store(hs_row_ptr + cols, z_hs, eviction_policy="evict_first")
-                    tl.store(ht_row_ptr + cols, z_ht, eviction_policy="evict_first")
+                    if WRITE_TARGET:
+                        tl.store(ht_row_ptr + cols, z_ht, eviction_policy="evict_first")
             else:
                 for col_start in range(col_base, col_end, BLOCK_SIZE):
                     cols = col_start + tl.arange(0, BLOCK_SIZE)
                     mask = cols < col_end
                     tl.store(hs_row_ptr + cols, z_hs, mask=mask, eviction_policy="evict_first")
-                    tl.store(ht_row_ptr + cols, z_ht, mask=mask, eviction_policy="evict_first")
+                    if WRITE_TARGET:
+                        tl.store(ht_row_ptr + cols, z_ht, mask=mask, eviction_policy="evict_first")
             return
     inv_d = tl.load(inv_d_ptr + row).to(tl.float32)
-    dy_c = tl.load(dy_coeff_ptr + row).to(tl.float32)
+    dy_c = tl.load(dy_coeff_ptr + row).to(tl.float32) if WRITE_TARGET else 0.0
     h_row_ptr = h_ptr + row * h_stride
     if EVEN_COLS:
         for col_start in range(col_base, col_end, BLOCK_SIZE):
             cols = col_start + tl.arange(0, BLOCK_SIZE)
             h = tl.load(h_row_ptr + cols, eviction_policy="evict_first").to(tl.float32)
             tl.store(hs_row_ptr + cols, (h * inv_d).to(hs_dtype), eviction_policy="evict_first")
-            tl.store(ht_row_ptr + cols, (h * dy_c).to(ht_dtype), eviction_policy="evict_first")
+            if WRITE_TARGET:
+                tl.store(ht_row_ptr + cols, (h * dy_c).to(ht_dtype), eviction_policy="evict_first")
     else:
         for col_start in range(col_base, col_end, BLOCK_SIZE):
             cols = col_start + tl.arange(0, BLOCK_SIZE)
             mask = cols < col_end
             h = tl.load(h_row_ptr + cols, mask=mask, eviction_policy="evict_first").to(tl.float32)
             tl.store(hs_row_ptr + cols, (h * inv_d).to(hs_dtype), mask=mask, eviction_policy="evict_first")
-            tl.store(ht_row_ptr + cols, (h * dy_c).to(ht_dtype), mask=mask, eviction_policy="evict_first")
+            if WRITE_TARGET:
+                tl.store(ht_row_ptr + cols, (h * dy_c).to(ht_dtype), mask=mask, eviction_policy="evict_first")
 
 
 def _scale_hidden_for_single_pass_dw(
     hidden: torch.Tensor,
     h_scaled: torch.Tensor,
-    h_target: torch.Tensor,
+    h_target: torch.Tensor | None,
     target: torch.Tensor,
     inv_d: torch.Tensor,
     dy_coeff: torch.Tensor,
@@ -704,15 +709,17 @@ def _scale_hidden_for_single_pass_dw(
     n_rows, n_cols = hidden.shape
     if n_rows == 0 or n_cols == 0:
         return
+    write_target = h_target is not None
+    ht_arg = h_target if write_target else h_scaled
     cols_per_cta, block_size, num_warps, even_cols = _resolve_row_scale_tile(n_cols)
     gy = triton.cdiv(n_cols, cols_per_cta)
-    h_s, hs_s, ht_s, t_s = hidden.stride(-2), h_scaled.stride(-2), h_target.stride(-2), target.stride(-1)
+    h_s, hs_s, ht_s, t_s = hidden.stride(-2), h_scaled.stride(-2), ht_arg.stride(-2), target.stride(-1)
     dev_idx = hidden.device.index if hidden.is_cuda else -1
     align_or = (
         (
             hidden.data_ptr()
             | h_scaled.data_ptr()
-            | h_target.data_ptr()
+            | ht_arg.data_ptr()
             | target.data_ptr()
             | inv_d.data_ptr()
             | dy_coeff.data_ptr()
@@ -730,17 +737,18 @@ def _scale_hidden_for_single_pass_dw(
         dev_idx,
         hidden.dtype,
         h_scaled.dtype,
-        h_target.dtype,
+        ht_arg.dtype,
         target.dtype,
         inv_d.dtype,
         dy_coeff.dtype,
         no_ignore,
+        write_target,
         even_cols,
         cols_per_cta,
         block_size,
         num_warps,
     )
-    args = (hidden, h_s, h_scaled, hs_s, h_target, ht_s, target, t_s, inv_d, dy_coeff, n_cols, ignore_index)
+    args = (hidden, h_s, h_scaled, hs_s, ht_arg, ht_s, target, t_s, inv_d, dy_coeff, n_cols, ignore_index)
     if not try_direct_launch(_scale_hidden_for_single_pass_dw_kernel, n_rows, gy, 1, key, dev_idx, align_or, args):
         launch_triton_kernel(
             _scale_hidden_for_single_pass_dw_kernel,
@@ -751,11 +759,144 @@ def _scale_hidden_for_single_pass_dw(
             args,
             {
                 "NO_IGNORE": no_ignore,
+                "WRITE_TARGET": write_target,
                 "EVEN_COLS": even_cols,
                 "COLS_PER_CTA": cols_per_cta,
                 "BLOCK_SIZE": block_size,
                 "num_warps": num_warps,
             },
+        )
+
+
+@triton.jit(do_not_specialize=["n_rows", "ignore_index"])
+def _segmented_target_add_grad_weight_kernel(
+    gw_ptr,
+    gw_stride,
+    h_ptr,
+    h_stride,
+    sorted_y_ptr,
+    sort_order_ptr,
+    dy_coeff_ptr,
+    n_rows,
+    n_cols,
+    ignore_index,
+    NO_IGNORE: tl.constexpr,
+    EVEN_COLS: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+):
+    """Deterministic FP32 segmented reduction over equal-token runs in ``sorted_y``, adding each unique token's exact
+    FP32 target residual once into ``grad_weight[v]`` (eliminates BF16 atomic-add swamping and FP32 ``grad_weight``)."""
+    idx = tl.program_id(0)
+    if idx >= n_rows:
+        return
+    v = tl.load(sorted_y_ptr + idx).to(tl.int64)
+    if (not NO_IGNORE) and (v == ignore_index):
+        return
+    if idx > 0:
+        prev_v = tl.load(sorted_y_ptr + idx - 1).to(tl.int64)
+        if prev_v == v:
+            return
+    cols = tl.program_id(1) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    gw_row_ptr = gw_ptr + v * gw_stride
+    gw_dtype = gw_ptr.dtype.element_ty
+    acc = tl.zeros((BLOCK_SIZE,), dtype=tl.float32)
+    j = idx
+    if EVEN_COLS:
+        while j < n_rows:
+            cur_v = tl.load(sorted_y_ptr + j).to(tl.int64)
+            if cur_v != v:
+                j = n_rows
+            else:
+                orig_r = tl.load(sort_order_ptr + j).to(tl.int64)
+                dy_c = tl.load(dy_coeff_ptr + orig_r).to(tl.float32)
+                if dy_c != 0.0:
+                    h_val = tl.load(h_ptr + orig_r * h_stride + cols).to(tl.float32)
+                    acc += h_val * dy_c
+                j += 1
+        g = tl.load(gw_row_ptr + cols).to(tl.float32)
+        tl.store(gw_row_ptr + cols, (g + acc).to(gw_dtype))
+    else:
+        mask = cols < n_cols
+        while j < n_rows:
+            cur_v = tl.load(sorted_y_ptr + j).to(tl.int64)
+            if cur_v != v:
+                j = n_rows
+            else:
+                orig_r = tl.load(sort_order_ptr + j).to(tl.int64)
+                dy_c = tl.load(dy_coeff_ptr + orig_r).to(tl.float32)
+                if dy_c != 0.0:
+                    h_val = tl.load(h_ptr + orig_r * h_stride + cols, mask=mask, other=0.0).to(tl.float32)
+                    acc += h_val * dy_c
+                j += 1
+        g = tl.load(gw_row_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+        tl.store(gw_row_ptr + cols, (g + acc).to(gw_dtype), mask=mask)
+
+
+def _segmented_target_add_grad_weight(
+    grad_weight: torch.Tensor,
+    hidden: torch.Tensor,
+    target: torch.Tensor,
+    dy_coeff: torch.Tensor,
+    ignore_index: int,
+    *,
+    no_ignore: bool,
+) -> None:
+    n_rows, n_cols = hidden.shape
+    if n_rows == 0 or n_cols == 0:
+        return
+    if (
+        target.dtype != torch.int32
+        and grad_weight.shape[0] < (1 << 31)
+        and -(1 << 31) <= ignore_index < (1 << 31)
+    ):
+        sort_in = target.to(torch.int32)
+    else:
+        sort_in = target
+    sorted_y, sort_order = sort_in.sort()
+    block_size = min(1024, triton.next_power_of_2(max(n_cols, 16)))
+    num_warps = 4 if block_size >= 1024 else (2 if block_size >= 512 else 1)
+    even_cols = (n_cols % block_size) == 0
+    gy = triton.cdiv(n_cols, block_size)
+    gw_s, h_s = grad_weight.stride(-2), hidden.stride(-2)
+    dev_idx = grad_weight.device.index if grad_weight.is_cuda else -1
+    align_or = (
+        (
+            grad_weight.data_ptr()
+            | hidden.data_ptr()
+            | sorted_y.data_ptr()
+            | sort_order.data_ptr()
+            | dy_coeff.data_ptr()
+            | gw_s
+            | h_s
+            | n_cols
+        )
+        & 15
+    ) | ((gw_s | h_s | n_cols | n_rows) >> 31)
+    if ignore_index < -(1 << 31) or ignore_index >= (1 << 31):
+        align_or |= 1
+    key = (
+        _segmented_target_add_grad_weight_kernel,
+        dev_idx,
+        grad_weight.dtype,
+        hidden.dtype,
+        sorted_y.dtype,
+        sort_order.dtype,
+        dy_coeff.dtype,
+        no_ignore,
+        even_cols,
+        block_size,
+        num_warps,
+    )
+    args = (grad_weight, gw_s, hidden, h_s, sorted_y, sort_order, dy_coeff, n_rows, n_cols, ignore_index)
+    if not try_direct_launch(_segmented_target_add_grad_weight_kernel, n_rows, gy, 1, key, dev_idx, align_or, args):
+        launch_triton_kernel(
+            _segmented_target_add_grad_weight_kernel,
+            (n_rows, gy),
+            key,
+            dev_idx,
+            align_or,
+            args,
+            {"NO_IGNORE": no_ignore, "EVEN_COLS": even_cols, "BLOCK_SIZE": block_size, "num_warps": num_warps},
         )
 
 
@@ -1633,21 +1774,15 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
             else None
         )
         grad_input = grad_input_storage[:active_rows] if grad_input_storage is not None else None
-        grad_weight = (
-            torch.empty_like(weight, dtype=accum_dtype or weight.dtype, device=device)
-            if (weight_needs_grad and needs_any_grad)
-            else None
-        )
+        want_grad_weight = weight_needs_grad and needs_any_grad
+        gw_req_dtype = accum_dtype or weight.dtype
         grad_bias = (
             torch.empty_like(bias, dtype=accum_dtype or bias.dtype, device=device)
             if (bias_needs_grad and needs_any_grad)
             else None
         )
-        if active_rows == 0:
-            if grad_weight is not None:
-                grad_weight.zero_()
-            if grad_bias is not None:
-                grad_bias.zero_()
+        if active_rows == 0 and grad_bias is not None:
+            grad_bias.zero_()
 
         valid_count: torch.Tensor | None = None
         denom: torch.Tensor | None = None
@@ -1729,7 +1864,9 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
             and not torch.compiler.is_compiling()
             and torch.cuda.get_sync_debug_mode() == 0
         ):
-            cached_free = max(0, torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device))
+            gw_reserve = weight.numel() * gw_req_dtype.itemsize if want_grad_weight else 0
+            raw_cached_free = max(0, torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device))
+            cached_free = max(0, raw_cached_free - gw_reserve)
             if not weight_needs_grad:
                 can_upgrade = full_logits_bytes > _FLCE_LOGITS_BUDGET_BYTES
                 up_med_budget, up_med_min = _FLCE_FROZEN_HEAD_LOGITS_BUDGET_BYTES, _FLCE_FROZEN_HEAD_MIN_FREE_BYTES
@@ -1778,17 +1915,17 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
                 logits_budget = up_med_budget
             elif cached_free < min_cached:
                 cuda_free, _ = torch.cuda.mem_get_info(device)
-                live_free = cached_free + cuda_free
+                live_free = max(0, raw_cached_free + cuda_free - gw_reserve)
                 evicted = False
                 # Step FLCE down to 256 MiB before evicting a 1.9-3.8 GiB persistent frozen expert bank; only evict
                 # when free VRAM drops below _FLCE_TIGHT_VRAM_MIN_FREE_BYTES (768 MiB).
                 if live_free < _FLCE_TIGHT_VRAM_MIN_FREE_BYTES and evict_persistent_for_headroom(
-                    device, _FLCE_TIGHT_VRAM_MIN_FREE_BYTES
+                    device, _FLCE_TIGHT_VRAM_MIN_FREE_BYTES + gw_reserve
                 ):
                     evicted = True
-                    cached_free = max(0, torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device))
+                    raw_cached_free = max(0, torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device))
                     cuda_free, _ = torch.cuda.mem_get_info(device)
-                    live_free = cached_free + cuda_free
+                    live_free = max(0, raw_cached_free + cuda_free - gw_reserve)
                 if want_xxl and not evicted and live_free >= up_xxl_min:
                     logits_budget = up_xxl_budget
                 elif want_xl and not evicted and live_free >= up_xl_min:
@@ -1816,6 +1953,17 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
             if use_mm_out and (b_mm is None or b_mm.dtype == h_mm.dtype)
             else None
         )
+        sm_major = _cuda_major(device_idx) if device.type == "cuda" else 0
+        is_single_chunk = active_rows <= chunk_size
+        can_segmented_bf16_dw = (
+            want_grad_weight
+            and is_single_chunk
+            and 0 < active_rows <= (1 << 30)
+            and weight.dtype == torch.bfloat16
+            and h_mm.dtype == torch.bfloat16
+            and (b_mm is None or b_mm.dtype == torch.bfloat16)
+            and sm_major >= 8
+        )
         if use_custom_ce:
             softcap_val = 0.0 if softcap is None else float(softcap)
             inv_softcap = (logit_scale / softcap_val) if softcap is not None else 0.0
@@ -1836,7 +1984,7 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
                 and (not weight_needs_grad or not torch.are_deterministic_algorithms_enabled())
                 and hidden.dtype in (torch.bfloat16, torch.float32)
                 and h_mm.dtype in (torch.bfloat16, torch.float32)
-                and (grad_weight is None or grad_weight.dtype == torch.float32)
+                and (not want_grad_weight or gw_req_dtype == torch.float32 or can_segmented_bf16_dw)
                 and (not input_requires_grad or w_mm.stride(-1) == 1)
             )
             single_pass_pre_scale = (
@@ -1858,6 +2006,14 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
             bounded_softcap = False
             single_pass_unnorm = False
             single_pass_pre_scale = False
+        use_segmented_bf16_dw = single_pass_unnorm and can_segmented_bf16_dw
+        grad_weight = (
+            torch.empty(weight.shape, dtype=(torch.bfloat16 if use_segmented_bf16_dw else gw_req_dtype), device=device)
+            if want_grad_weight
+            else None
+        )
+        if active_rows == 0 and grad_weight is not None:
+            grad_weight.zero_()
         folded_pre_scale = has_dlogits_scale or single_pass_pre_scale
         inv_d_1d = torch.empty((active_rows,), dtype=torch.float32, device=device) if single_pass_unnorm else None
         dy_coeff_1d = torch.empty((active_rows,), dtype=torch.float32, device=device) if single_pass_unnorm else None
@@ -1868,10 +2024,9 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
         )
         h_target_storage = (
             torch.empty((chunk_size, hidden_size), dtype=grad_weight.dtype, device=device)
-            if (single_pass_unnorm and grad_weight is not None)
+            if (single_pass_unnorm and grad_weight is not None and not use_segmented_bf16_dw)
             else None
         )
-        sm_major = _cuda_major(device_idx)
 
         for start_idx in range(0, active_rows, chunk_size):
             end_idx = min(start_idx + chunk_size, active_rows)
@@ -2135,7 +2290,7 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
                 is_first = start_idx == 0
                 if single_pass_unnorm:
                     h_scaled_chunk = h_scaled_storage[:chunk_rows]
-                    h_target_chunk = h_target_storage[:chunk_rows]
+                    h_target_chunk = h_target_storage[:chunk_rows] if h_target_storage is not None else None
                     _scale_hidden_for_single_pass_dw(
                         hidden_chunk,
                         h_scaled_chunk,
@@ -2176,14 +2331,24 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
                     else:
                         grad_weight.add_(prod)
                 if single_pass_unnorm:
-                    target_idx = (
-                        target_chunk
-                        if valid_idx is not None
-                        else torch.where(target_chunk == ignore_index, 0, target_chunk)
-                    )
-                    if target_idx.dtype != torch.int64:
-                        target_idx = target_idx.to(torch.int64)
-                    grad_weight.index_add_(0, target_idx, h_target_chunk)
+                    if use_segmented_bf16_dw:
+                        _segmented_target_add_grad_weight(
+                            grad_weight,
+                            hidden_chunk,
+                            target_chunk,
+                            dy_coeff_slice,
+                            ignore_index,
+                            no_ignore=(valid_idx is not None),
+                        )
+                    else:
+                        target_idx = (
+                            target_chunk
+                            if valid_idx is not None
+                            else torch.where(target_chunk == ignore_index, 0, target_chunk)
+                        )
+                        if target_idx.dtype != torch.int64:
+                            target_idx = target_idx.to(torch.int64)
+                        grad_weight.index_add_(0, target_idx, h_target_chunk)
 
             if grad_bias is not None:
                 if start_idx == 0:

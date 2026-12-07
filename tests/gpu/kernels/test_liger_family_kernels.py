@@ -19,6 +19,7 @@ from transformers.models.auto.configuration_auto import CONFIG_MAPPING
 
 from halo.distributed.expert_parallel.config import EPConfig
 from halo.distributed.expert_parallel.parallelize import apply_ep_layers
+from halo.kernels.rms_norm import fused_rms_norm
 from halo.model_loading.liger import cross_entropy as ce_mod
 from halo.model_loading.liger.cross_entropy import (
     _SyncFreeFusedLinearCrossEntropy,
@@ -663,9 +664,28 @@ def _check_flce_single_pass_trained_head(device) -> None:
     x_hot = torch.randn(n_rows, hidden, device=device, dtype=torch.bfloat16) * 0.2 + 1.0
     y_hot = torch.zeros((n_rows,), device=device, dtype=torch.int64)
     y_hot[420:] = torch.randint(1, vocab, (n_rows - 420,), device=device, dtype=torch.int64)
-    _run_compare(x_hot, w0, y_hot, accum_dtype=torch.float32, rtol=1e-2, atol=1e-2)
-    # accum_dtype=None with bf16 weights must stay on 2-pass and also match without swamping.
-    _run_compare(x_hot, w0, y_hot, accum_dtype=None, rtol=1e-2, atol=1e-2)
+    seg_calls: list[torch.dtype] = []
+    orig_seg = ce_mod._segmented_target_add_grad_weight
+
+    def _spy_seg(gw, *args, **kwargs):
+        seg_calls.append(gw.dtype)
+        return orig_seg(gw, *args, **kwargs)
+
+    with patch.object(ce_mod, "_segmented_target_add_grad_weight", _spy_seg):
+        # Single-chunk bf16 weights (both accum_dtype=fp32 and None) take the deterministic FP32 segmented BF16 dW path.
+        _run_compare(x_hot, w0, y_hot, accum_dtype=torch.float32, rtol=1e-2, atol=1e-2)
+        _run_compare(x_hot, w0, y_hot, accum_dtype=None, rtol=1e-2, atol=1e-2)
+        # Non-power-of-two hidden > 1024 (H=1536, gy=2, EVEN_COLS=False, mirroring Gemma 4 H=2816) with hot + ignored.
+        x_wide = torch.randn(n_rows, 1536, device=device, dtype=torch.bfloat16) * 0.2 + 1.0
+        w_wide = torch.randn(4096, 1536, device=device, dtype=torch.bfloat16) * 0.05
+        y_wide = y_hot.clamp(max=4095).clone()
+        y_wide[::5] = -100
+        _run_compare(x_wide, w_wide, y_wide, accum_dtype=torch.float32, force_uncompacted=True, rtol=1e-2, atol=1e-2)
+    assert seg_calls == [torch.bfloat16, torch.bfloat16, torch.bfloat16], (
+        f"expected single-chunk BF16 segmented dW, got {seg_calls}"
+    )
+    # Multi-chunk accum_dtype=None with bf16 weights stays on 2-pass and also matches without swamping.
+    _run_compare(x_hot, w0, y_hot, accum_dtype=None, budget_bytes=256 * vocab * 2, rtol=1e-2, atol=1e-2)
     # CUDA autocast with fp32 master weights (weight.dtype=fp32, hidden.dtype=bf16, accum_dtype=None -> fp32).
     _run_compare(x0, w0.float(), y0, accum_dtype=None, use_autocast=True, rtol=1e-2, atol=1e-2)
     # Multi-chunk accumulation (forces 3 chunks over 640 rows).
@@ -721,7 +741,50 @@ def _check_flce_single_pass_trained_head(device) -> None:
         torch.use_deterministic_algorithms(prev_det, warn_only=prev_warn_only)
     # Verify H=2816 (11*256) uses 4-warp 1024-wide row-scale tile rather than 1-warp 256.
     assert ce_mod._resolve_row_scale_tile(2816) == (ce_mod._SCALE_COLS_PER_CTA, 1024, 4, False)
-    log("  flce_single_pass_trained_head (hot-token, valid_vocab, autocast, pre-scale, NaN-ignored, det): PASS")
+    log("  flce_single_pass_trained_head (segmented-bf16, hot-token, valid_vocab, autocast, NaN-ignored, det): PASS")
+
+
+def _check_hybrid_gemma_rms_norm_zero_ulp(device: torch.device) -> None:
+    """Contiguous same-dtype CUDA ``fused_rms_norm(..., casting_mode='gemma', offset=0.0)`` must match ``F.rms_norm``
+    bit-identically in forward (0-ULP) while matching backward gradients via Triton."""
+    torch.manual_seed(SEED)
+    for shape in ((1, 8, 256, 256), (1, 16, 256, 512), (2, 128, 2816)):
+        hidden = shape[-1]
+        x0 = (torch.randn(shape, device=device) * 3.0).to(torch.bfloat16)
+        w0 = torch.empty(hidden, device=device, dtype=torch.bfloat16).normal_(1.0, 0.2)
+        dy = torch.randn(shape, device=device, dtype=torch.bfloat16)
+
+        x_ref = x0.clone().requires_grad_(True)
+        w_ref = w0.clone().requires_grad_(True)
+        y_ref = torch.nn.functional.rms_norm(x_ref, (hidden,), w_ref, 1e-6)
+        y_ref.backward(dy)
+
+        x_got = x0.clone().requires_grad_(True)
+        w_got = w0.clone().requires_grad_(True)
+        y_got = fused_rms_norm(x_got, w_got, 1e-6, casting_mode="gemma", offset=0.0)
+        y_got.backward(dy)
+
+        assert torch.equal(y_got, y_ref), f"shape={shape}: forward drifted from 0-ULP F.rms_norm"
+        assert max_abs_rel_err(x_got.grad, x_ref.grad) < TOL_BF16, f"shape={shape}: dx exceeded tolerance"
+        assert max_abs_rel_err(w_got.grad, w_ref.grad) < TOL_BF16, f"shape={shape}: dw exceeded tolerance"
+
+    # no_grad and fp16 must also match F.rms_norm bit-identically in forward.
+    with torch.no_grad():
+        for dtype in (torch.bfloat16, torch.float16):
+            x_ng = (torch.randn(1, 8, 128, 256, device=device) * 2.0).to(dtype)
+            w_ng = torch.ones(256, device=device, dtype=dtype)
+            assert torch.equal(
+                fused_rms_norm(x_ng, w_ng, 1e-6, casting_mode="gemma", offset=0.0),
+                torch.nn.functional.rms_norm(x_ng, (256,), w_ng, 1e-6),
+            )
+    # Non-contiguous slice must fall back to Triton cleanly without crashing.
+    base = (torch.randn(2, 64, 320, device=device) * 2.0).to(torch.bfloat16)
+    x_nc = base[..., :256].detach().requires_grad_(True)
+    w_nc = torch.ones(256, device=device, dtype=torch.bfloat16, requires_grad=True)
+    y_nc = fused_rms_norm(x_nc, w_nc, 1e-6, casting_mode="gemma", offset=0.0)
+    y_nc.sum().backward()
+    assert torch.isfinite(y_nc).all() and torch.isfinite(x_nc.grad).all() and torch.isfinite(w_nc.grad).all()
+    log("  hybrid_gemma_rms_norm_zero_ulp (256/512/2816 0-ULP fwd + fp16/no_grad + Triton bwd + strided): PASS")
 
 
 @gpu_test_main(min_world_size=1, prefix="test_liger_family_kernels")
@@ -745,6 +808,9 @@ def run(ctx) -> dict:
         )
 
     log("\n--- RMSNorm ---")
+    record_check(
+        checks, "hybrid_gemma_rms_norm_zero_ulp", lambda: _check_hybrid_gemma_rms_norm_zero_ulp(ctx.device)
+    )
     for spec in NATIVE_SPECS:
         if spec.rms_norm:
             record_check(
