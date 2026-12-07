@@ -30,6 +30,8 @@ _MIN_SAME_DTYPE_LLAMA_NO_GRAD_BYTES = 16 * 1024 * 1024
 # in llama mode and T >= 4096 (22.5 MiB @ H=2880) in same-dtype gemma mode where native fp32 wins below 20 MiB.
 _MIN_SAME_DTYPE_RES_NORM_BYTES = 8 * 1024 * 1024
 _MIN_SAME_DTYPE_GEMMA_RES_NORM_BYTES = 20 * 1024 * 1024
+_RES_NORM_MULTI_ROW_MIN_ROWS = 4096
+_RES_NORM_ROWS_PER_CTA = 4
 _TRITON_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 
 
@@ -128,7 +130,7 @@ def _rms_norm_fwd_2d_kernel(
     tl.store(y_ptr + rows[:, None] * hidden + cols[None, :], y, mask=mask)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["n_rows", "rows_per_cta"])
 def _residual_add_rms_norm_fwd_kernel(
     res_ptr,
     delta_ptr,
@@ -136,7 +138,9 @@ def _residual_add_rms_norm_fwd_kernel(
     res_out_ptr,
     norm_out_ptr,
     rstd_ptr,
+    n_rows,
     hidden,
+    rows_per_cta,
     eps,
     BLOCK_H: tl.constexpr,
     EVEN_H: tl.constexpr,
@@ -144,43 +148,48 @@ def _residual_add_rms_norm_fwd_kernel(
     OFFSET_ONE: tl.constexpr,
     SAVE_RSTD: tl.constexpr,
 ):
-    """Single-row fused ``res_out = res + delta`` and llama/gemma-mode RMSNorm of ``res_out``."""
-    row = tl.program_id(0).to(tl.int64)
+    """Multi-row fused ``res_out = res + delta`` and llama/gemma-mode RMSNorm of ``res_out`` with hoisted ``w``."""
+    pid = tl.program_id(0).to(tl.int64)
     cols = tl.arange(0, BLOCK_H)
-    off = row * hidden + cols
     x_dtype = res_out_ptr.dtype.element_ty
     y_dtype = norm_out_ptr.dtype.element_ty
     inv_hidden = (1.0 / BLOCK_H) if EVEN_H else (1.0 / hidden)
     if EVEN_H:
-        r = tl.load(res_ptr + off, eviction_policy="evict_first").to(tl.float32)
-        d = tl.load(delta_ptr + off, eviction_policy="evict_first").to(tl.float32)
         w = tl.load(w_ptr + cols).to(tl.float32)
     else:
         mask = cols < hidden
-        r = tl.load(res_ptr + off, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
-        d = tl.load(delta_ptr + off, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
         w = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
-    res_val = (r + d).to(x_dtype)
-    # Store res_out with evict_first before tl.sum to overlap the write with reduction while keeping norm_out L2-hot.
-    if EVEN_H:
-        tl.store(res_out_ptr + off, res_val, eviction_policy="evict_first")
-    else:
-        tl.store(res_out_ptr + off, res_val, mask=mask, eviction_policy="evict_first")
-    x = res_val.to(tl.float32)
-    rstd = tl.math.rsqrt(tl.sum(x * x, axis=0) * inv_hidden + eps)
-    if SAVE_RSTD:
-        tl.store(rstd_ptr + row, rstd)
     if OFFSET_ONE:
         w = w + 1.0
-    if LLAMA_CAST:
-        normed = (x * rstd).to(x_dtype).to(tl.float32)
-        y = (normed * w).to(y_dtype)
-    else:
-        y = (x * rstd * w).to(x_dtype)
-    if EVEN_H:
-        tl.store(norm_out_ptr + off, y)
-    else:
-        tl.store(norm_out_ptr + off, y, mask=mask)
+    start_row = pid * rows_per_cta
+    end_row = tl.minimum(start_row + rows_per_cta, n_rows)
+    for row in range(start_row, end_row):
+        off = row * hidden + cols
+        if EVEN_H:
+            r = tl.load(res_ptr + off, eviction_policy="evict_first").to(tl.float32)
+            d = tl.load(delta_ptr + off, eviction_policy="evict_first").to(tl.float32)
+        else:
+            r = tl.load(res_ptr + off, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+            d = tl.load(delta_ptr + off, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+        res_val = (r + d).to(x_dtype)
+        # Store res_out with evict_first before tl.sum so the write overlaps reduction while norm_out stays L2-hot.
+        if EVEN_H:
+            tl.store(res_out_ptr + off, res_val, eviction_policy="evict_first")
+        else:
+            tl.store(res_out_ptr + off, res_val, mask=mask, eviction_policy="evict_first")
+        x = res_val.to(tl.float32)
+        rstd = tl.math.rsqrt(tl.sum(x * x, axis=0) * inv_hidden + eps)
+        if SAVE_RSTD:
+            tl.store(rstd_ptr + row, rstd)
+        if LLAMA_CAST:
+            normed = (x * rstd).to(x_dtype).to(tl.float32)
+            y = (normed * w).to(y_dtype)
+        else:
+            y = (x * rstd * w).to(x_dtype)
+        if EVEN_H:
+            tl.store(norm_out_ptr + off, y)
+        else:
+            tl.store(norm_out_ptr + off, y, mask=mask)
 
 
 @triton.jit(do_not_specialize=["n_rows", "rows_per_cta"])
@@ -978,6 +987,8 @@ def _residual_add_rms_norm_fwd(
     rstd = torch.empty((n_rows,), device=res_c.device, dtype=torch.float32) if save_rstd else res_out
     _, block_h, num_warps = _launch_shape(hidden)
     dev_idx = (res_c.device.index or 0) if res_c.device.type == "cuda" else -1
+    rows_per_cta = _RES_NORM_ROWS_PER_CTA if n_rows >= _RES_NORM_MULTI_ROW_MIN_ROWS else 1
+    n_ctas = triton.cdiv(n_rows, rows_per_cta)
     align_or = (
         (
             res_c.data_ptr()
@@ -988,7 +999,7 @@ def _residual_add_rms_norm_fwd(
             | rstd.data_ptr()
         )
         & 15
-    ) | ((n_rows | hidden) >> 31)
+    ) | ((n_rows | hidden | rows_per_cta) >> 31)
     cache_key = (
         _residual_add_rms_norm_fwd_kernel,
         dev_idx,
@@ -1002,13 +1013,13 @@ def _residual_add_rms_norm_fwd(
         offset_one,
         save_rstd,
     )
-    runtime_args = (res_c, delta_c, w, res_out, norm_out, rstd, hidden, float(eps))
+    runtime_args = (res_c, delta_c, w, res_out, norm_out, rstd, n_rows, hidden, rows_per_cta, float(eps))
     if not try_direct_launch(
-        _residual_add_rms_norm_fwd_kernel, n_rows, 1, 1, cache_key, dev_idx, align_or, runtime_args
+        _residual_add_rms_norm_fwd_kernel, n_ctas, 1, 1, cache_key, dev_idx, align_or, runtime_args
     ):
         launch_triton_kernel(
             _residual_add_rms_norm_fwd_kernel,
-            (n_rows,),
+            (n_ctas,),
             cache_key,
             dev_idx,
             align_or,

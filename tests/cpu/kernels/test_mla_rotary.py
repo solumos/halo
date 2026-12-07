@@ -6,8 +6,15 @@ from __future__ import annotations
 
 import pytest
 import torch
+import triton
 from transformers.models.mistral4.modeling_mistral4 import Mistral4Attention
+from triton.backends.compiler import GPUTarget
+from triton.compiler import ASTSource
 
+from halo.kernels.mla_rotary import (
+    _mla_qkv_rope_scale_expand_bwd_kernel,
+    _mla_qkv_rope_scale_expand_fwd_kernel,
+)
 from halo.models.families import mistral4 as mistral4_family
 from halo.models.families.mistral4 import patch_mistral4_attention
 from tests.common.repo import probe_findings
@@ -381,6 +388,179 @@ for bsz in (1, 2):
 print("MLA_KV_PROJ_FUSED_PASS")
 """
     assert probe_findings(probe, "MLA_KV_PROJ_FUSED_PASS") == []
+
+
+def test_mla_unified_fwd_bwd_matches_role_split_interpreted():
+    """Unified 1-CTA/token forward and backward (``N_HEAD_TILES=1``, ``UNIFIED=True``, coalesced rotary stores)
+    match the multi-tile path bit-for-bit across single/multi batch, interleaved/split RoPE, llama-4 scaling, and
+    ``skip_dv_copy``."""
+    probe = r"""
+import os
+os.environ["TRITON_INTERPRET"] = "1"
+import torch
+import halo.kernels.mla_rotary as mla
+
+torch.manual_seed(17)
+H, d_nope, d_rope, d_v, d_kv = 16, 16, 32, 32, 24
+assert mla._mla_qkv_launch_shape(H, d_nope, d_rope, d_v)[3] is True, "even_dims must be True to engage unified path"
+for bsz in (1, 2):
+    S = 6
+    for interleave in (True, False):
+        q = torch.randn(bsz, S, H, d_nope + d_rope, dtype=torch.bfloat16)
+        kv_b = torch.randn(bsz, S, H, d_nope + d_v, dtype=torch.bfloat16)
+        kv_pass = torch.randn(bsz, S, d_kv, dtype=torch.bfloat16)
+        w_kv_b = torch.randn(H * (d_nope + d_v), d_kv, dtype=torch.bfloat16) * 0.1
+        kr = torch.randn(bsz, S, d_rope, dtype=torch.bfloat16)
+        cos = torch.randn(bsz, S, d_rope, dtype=torch.bfloat16)
+        sin = torch.randn(bsz, S, d_rope, dtype=torch.bfloat16)
+        # Include positions >= orig_max_pe so non-unit llama-4 scaling is exercised.
+        pos = torch.arange(S, dtype=torch.long).unsqueeze(0).expand(bsz, S).contiguous()
+        gq = torch.randn(bsz, S, H, d_nope + d_rope, dtype=torch.bfloat16)
+        gk = torch.randn(bsz, S, H, d_nope + d_rope, dtype=torch.bfloat16)
+        gv = torch.randn(bsz, S, H, d_v, dtype=torch.bfloat16)
+        grads = {}
+        outs = {}
+        for unified in (False, True):
+            mla._use_unified_fwd = unified
+            mla._use_unified_bwd = unified
+            qi = q.clone().requires_grad_(True)
+            kvi = kv_b.clone().requires_grad_(True)
+            kri = kr.clone().requires_grad_(True)
+            oq, ok, ov = mla.mla_qkv_rope_scale_expand(
+                qi, kvi, kri, cos, sin, pos,
+                d_nope=d_nope, d_rope=d_rope, d_v=d_v, beta=0.1, orig_max_pe=4, interleave=interleave,
+            )
+            outs[unified] = (oq.detach(), ok.detach(), ov.detach())
+            torch.autograd.backward((oq, ok, ov), (gq, gk, gv))
+            grads[unified] = (qi.grad, kvi.grad, kri.grad)
+        for a, b in zip(outs[False], outs[True], strict=True):
+            assert torch.equal(a, b), f"unified fwd mismatch bsz={bsz} interleave={interleave}"
+        for a, b in zip(grads[False], grads[True], strict=True):
+            assert torch.equal(a, b), f"unified bwd mismatch bsz={bsz} interleave={interleave}"
+
+        # Also exercise skip_dv_copy=True, in_place_q=True, zero_copy_v=True via mla_kv_proj_qkv_rope_scale_expand.
+        outs_f, grads_f = {}, {}
+        for unified in (False, True):
+            mla._use_unified_fwd = unified
+            mla._use_unified_bwd = unified
+            qi = q.clone().requires_grad_(True)
+            kvpi = kv_pass.clone().requires_grad_(True)
+            wi = w_kv_b.clone().requires_grad_(True)
+            kri = kr.clone().requires_grad_(True)
+            oq, ok, ov = mla.mla_kv_proj_qkv_rope_scale_expand(
+                qi + 0, kvpi, wi, kri, cos, sin, pos,
+                d_nope=d_nope, d_rope=d_rope, d_v=d_v, beta=0.1, orig_max_pe=4,
+                interleave=interleave, in_place_q=True, zero_copy_v=True,
+            )
+            outs_f[unified] = (oq.detach(), ok.detach(), ov.detach())
+            torch.autograd.backward((oq, ok, ov), (gq, gk, gv))
+            grads_f[unified] = (qi.grad, kvpi.grad, wi.grad, kri.grad)
+        for a, b in zip(outs_f[False], outs_f[True], strict=True):
+            assert torch.equal(a, b), f"fused unified fwd mismatch bsz={bsz} interleave={interleave}"
+        for a, b in zip(grads_f[False], grads_f[True], strict=True):
+            assert torch.equal(a, b), f"fused unified bwd mismatch bsz={bsz} interleave={interleave}"
+print("MLA_UNIFIED_BWD_PASS")
+"""
+    assert probe_findings(probe, "MLA_UNIFIED_BWD_PASS") == []
+
+
+@pytest.mark.parametrize("capability", [90, 100, 103])
+@pytest.mark.parametrize("skip_dv_copy", [True, False], ids=["skip_dv", "copy_dv"])
+def test_mla_unified_bwd_sm90_sm100_sm103_zero_spills(capability, skip_dv_copy):
+    """Mistral 4 unified 1-CTA/token backward (``H=32, 8w``) compiles with 0 ``.local`` spills on SM90/100/103."""
+    src = ASTSource(
+        fn=_mla_qkv_rope_scale_expand_bwd_kernel,
+        signature={
+            "dq_out_ptr": "*bf16",
+            "dk_out_ptr": "*bf16",
+            "dv_out_ptr": "*bf16",
+            "cos_ptr": "*bf16",
+            "sin_ptr": "*bf16",
+            "pos_ptr": "*i64",
+            "dq_ptr": "*bf16",
+            "dkv_b_ptr": "*bf16",
+            "dk_rot_ptr": "*bf16",
+            "seq_len": "i32",
+            "cos_b_stride": "i32",
+            "cos_s_stride": "i32",
+            "sin_b_stride": "i32",
+            "sin_s_stride": "i32",
+            "pos_b_stride": "i32",
+            "pos_s_stride": "i32",
+            "beta": "fp32",
+            "orig_max_pe": "fp32",
+        },
+        constexprs={
+            "NUM_HEADS": 32,
+            "D_NOPE": 64,
+            "D_ROPE": 64,
+            "D_V": 128,
+            "INTERLEAVE": True,
+            "SINGLE_BATCH": True,
+            "SKIP_DV_COPY": skip_dv_copy,
+            "EVEN_DIMS": True,
+            "EVEN_REDUCE": True,
+            "HEAD_TILE": 32,
+            "N_HEAD_TILES": 1,
+            "REDUCE_TILE": 32,
+            "BLOCK_NOPE": 64,
+            "BLOCK_ROPE_HALF": 32,
+            "BLOCK_V": 128,
+            "UNIFIED": True,
+        },
+    )
+    compiled = triton.compile(src, target=GPUTarget("cuda", capability, 32), options={"num_warps": 8})
+    assert ".local" not in compiled.asm["ptx"], f"SM{capability} unified MLA bwd spilled to .local"
+
+
+@pytest.mark.parametrize("capability", [90, 100, 103])
+@pytest.mark.parametrize("zero_copy_v", [True, False], ids=["zero_v", "copy_v"])
+def test_mla_unified_fwd_sm90_sm100_sm103_zero_spills(capability, zero_copy_v):
+    """Mistral 4 unified 1-CTA/token forward (``H=32, 8w``) with coalesced 128-bit rotary stores compiles with 0
+    ``.local`` spills on SM90/100/103."""
+    src = ASTSource(
+        fn=_mla_qkv_rope_scale_expand_fwd_kernel,
+        signature={
+            "q_ptr": "*bf16",
+            "kv_b_ptr": "*bf16",
+            "k_rot_ptr": "*bf16",
+            "cos_ptr": "*bf16",
+            "sin_ptr": "*bf16",
+            "pos_ptr": "*i64",
+            "q_out_ptr": "*bf16",
+            "k_out_ptr": "*bf16",
+            "v_out_ptr": "*bf16",
+            "seq_len": "i32",
+            "kr_b_stride": "i32",
+            "kr_s_stride": "i32",
+            "cos_b_stride": "i32",
+            "cos_s_stride": "i32",
+            "sin_b_stride": "i32",
+            "sin_s_stride": "i32",
+            "pos_b_stride": "i32",
+            "pos_s_stride": "i32",
+            "beta": "fp32",
+            "orig_max_pe": "fp32",
+        },
+        constexprs={
+            "NUM_HEADS": 32,
+            "D_NOPE": 64,
+            "D_ROPE": 64,
+            "D_V": 128,
+            "INTERLEAVE": True,
+            "IN_PLACE_Q": True,
+            "ZERO_COPY_V": zero_copy_v,
+            "SINGLE_BATCH": True,
+            "EVEN_DIMS": True,
+            "HEAD_TILE": 32,
+            "N_HEAD_TILES": 1,
+            "BLOCK_NOPE": 64,
+            "BLOCK_ROPE_HALF": 32,
+            "BLOCK_V": 128,
+        },
+    )
+    compiled = triton.compile(src, target=GPUTarget("cuda", capability, 32), options={"num_warps": 8})
+    assert ".local" not in compiled.asm["ptx"], f"SM{capability} unified MLA fwd spilled to .local"
 
 
 if __name__ == "__main__":
