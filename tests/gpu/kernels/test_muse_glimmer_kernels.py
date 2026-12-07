@@ -12,6 +12,7 @@ from peft import LoraConfig, get_peft_model
 from transformers.models.muse_glimmer.modeling_muse_glimmer import MuseGlimmerTextCenteredRMSNorm
 from trl.trainer.utils import selective_log_softmax as trl_selective_log_softmax
 
+from halo.kernels import muse_spark as ms_kernels
 from halo.kernels import selective_log_softmax as slsm_mod
 from halo.kernels.fused_glu import GluCombine
 from halo.kernels.inkling2_glu import fused_sigmoid_gate_mul
@@ -259,6 +260,37 @@ def _check_qk_norm_rope_release_and_tp2():
             assert cos_sim(ko_f, ko_r, label=f"qk({n_q},{n_k},rope={apply_rope}) ko") > 0.9999
             assert cos_sim(q_f.grad, q_r.grad, label=f"qk({n_q},{n_k},rope={apply_rope}) dq") > 0.9995
             assert cos_sim(k_f.grad, k_r.grad, label=f"qk({n_q},{n_k},rope={apply_rope}) dk") > 0.9995
+
+            # Wave 14B zero-copy strided Q/K sliced from stacked [q, k, v, gate] (exact _FusedStackedLinear layout):
+            # verify _prepare_bthd_input does zero copy, outputs are contiguous, and bit-exact parity vs contiguous Q/K.
+            q_dim, k_dim = n_q * 128, n_k * 128
+            packed_w = q_dim + 2 * k_dim + q_dim
+            packed0 = torch.randn(2, 129, packed_w, device="cuda", dtype=torch.bfloat16)
+            for ortho in (True, False):
+                packed_s = packed0.clone().requires_grad_(True)
+                qs_raw, ks_raw, _, _ = packed_s.split((q_dim, k_dim, k_dim, q_dim), dim=-1)
+                qs_view = qs_raw.view(2, 129, n_q, 128)
+                ks_view = ks_raw.view(2, 129, n_k, 128)
+                assert not qs_view.is_contiguous() and not ks_view.is_contiguous()
+                q_prep, q_st = ms_kernels._prepare_bthd_input(qs_view)
+                k_prep, k_st = ms_kernels._prepare_bthd_input(ks_view)
+                assert q_prep.data_ptr() == qs_view.data_ptr() and q_st == packed_w
+                assert k_prep.data_ptr() == ks_view.data_ptr() and k_st == packed_w
+
+                qo_s, ko_s = qk_rms_norm_rope_bthd(qs_view, ks_view, cos, sin, 1e-5, Q_SCALE, orthogonal_rope=ortho)
+                assert qo_s.is_contiguous() and ko_s.is_contiguous()
+                ((qo_s * gq).sum() + (ko_s * gk).sum()).backward()
+
+                qc_in = qs_view.detach().contiguous().requires_grad_(True)
+                kc_in = ks_view.detach().contiguous().requires_grad_(True)
+                qo_c, ko_c = qk_rms_norm_rope_bthd(qc_in, kc_in, cos, sin, 1e-5, Q_SCALE, orthogonal_rope=ortho)
+                ((qo_c * gq).sum() + (ko_c * gk).sum()).backward()
+                assert torch.equal(qo_s, qo_c), f"strided vs contiguous qo mismatch ({n_q},{n_k},rope={apply_rope})"
+                assert torch.equal(ko_s, ko_c), f"strided vs contiguous ko mismatch ({n_q},{n_k},rope={apply_rope})"
+                dq_s, dk_s, dv_s, dg_s = packed_s.grad.split((q_dim, k_dim, k_dim, q_dim), dim=-1)
+                assert torch.equal(dq_s.view_as(qc_in), qc_in.grad)
+                assert torch.equal(dk_s.view_as(kc_in), kc_in.grad)
+                assert not dv_s.any() and not dg_s.any()
 
 
 def _check_end_to_end_tiny_glimmer_full_and_lora():
@@ -933,6 +965,44 @@ def _benchmark_release_shapes():
         f"  [bench T=4096] swiglu_down_lora [4096,19968->6656,r=64]: "
         f"unfused={t_usd:.3f}ms fused={t_fsd:.3f}ms ({t_usd / t_fsd:.2f}x, delta={(t_usd - t_fsd) * 52:.1f}ms/52L)"
     )
+
+    # Wave 14B strided Q/K zero-copy + stacked [q,k,v,gate] at T=2048, 3072, 4096.
+    wq = torch.randn(4096, H_RELEASE, device="cuda", dtype=torch.bfloat16) * 0.02
+    wk = torch.randn(256, H_RELEASE, device="cuda", dtype=torch.bfloat16) * 0.02
+    wv = torch.randn(256, H_RELEASE, device="cuda", dtype=torch.bfloat16) * 0.02
+    wg = torch.randn(4096, H_RELEASE, device="cuda", dtype=torch.bfloat16) * 0.02
+    for t_sz in (2048, 3072, 4096):
+        xt = torch.randn(1, t_sz, H_RELEASE, device="cuda", dtype=torch.bfloat16)
+        ang = torch.randn(1, t_sz, 64, device="cuda", dtype=torch.float32)
+        c_t = torch.cat([ang.cos(), ang.cos()], dim=-1).to(torch.bfloat16)
+        s_t = torch.cat([ang.sin(), ang.sin()], dim=-1).to(torch.bfloat16)
+        gq_t = torch.randn(1, t_sz, 32, 128, device="cuda", dtype=torch.bfloat16)
+        gk_t = torch.randn(1, t_sz, 2, 128, device="cuda", dtype=torch.bfloat16)
+        gv_t = torch.randn(1, t_sz, 256, device="cuda", dtype=torch.bfloat16)
+        gg_t = torch.randn(1, t_sz, 4096, device="cuda", dtype=torch.bfloat16)
+
+        def _unfused_attn(xt=xt, c_t=c_t, s_t=s_t, gq_t=gq_t, gk_t=gk_t, gv_t=gv_t, gg_t=gg_t):
+            xi = xt.detach().requires_grad_(True)
+            q, k, v, g_ = F.linear(xi, wq), F.linear(xi, wk), F.linear(xi, wv), F.linear(xi, wg)
+            qo, ko = qk_rms_norm_rope_bthd(
+                q.view(1, -1, 32, 128), k.view(1, -1, 2, 128), c_t, s_t, 1e-5, Q_SCALE, orthogonal_rope=True
+            )
+            ((qo * gq_t).sum() + (ko * gk_t).sum() + (v * gv_t).sum() + (g_ * gg_t).sum()).backward()
+
+        def _stacked_attn(xt=xt, c_t=c_t, s_t=s_t, gq_t=gq_t, gk_t=gk_t, gv_t=gv_t, gg_t=gg_t):
+            xi = xt.detach().requires_grad_(True)
+            pk = glimmer_family._FusedStackedLinear.apply(xi, wq, wk, wv, wg)
+            q, k, v, g_ = pk.split((4096, 256, 256, 4096), dim=-1)
+            qo, ko = qk_rms_norm_rope_bthd(
+                q.view(1, -1, 32, 128), k.view(1, -1, 2, 128), c_t, s_t, 1e-5, Q_SCALE, orthogonal_rope=True
+            )
+            ((qo * gq_t).sum() + (ko * gk_t).sum() + (v * gv_t).sum() + (g_ * gg_t).sum()).backward()
+
+        tu, ts = _time(_unfused_attn, iters=10), _time(_stacked_attn, iters=10)
+        log(
+            f"  [bench T={t_sz}] attn_qkvg+qk_rope: "
+            f"unfused={tu:.3f}ms stacked_zerocopy={ts:.3f}ms ({tu / ts:.2f}x, delta={(tu - ts) * 52:.1f}ms/52L)"
+        )
 
 
 def _check_fused_selective_log_softmax():

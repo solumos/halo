@@ -496,6 +496,18 @@ class SafetensorsWeightLoader:
                     else:
                         _advise_shard(name)
 
+                def _flush_direct_run(
+                    run: list[tuple[WeightPlan, tuple[int, int, tuple[int, ...], torch.dtype, torch.dtype]]],
+                    raw_fd: int | None,
+                ) -> None:
+                    nonlocal expert_sharded
+                    if not run or raw_fd is None or self._h2d is None:
+                        return
+                    specs = [spec for _, spec in run]
+                    for (run_plan, _), loaded in zip(run, self._h2d.iter_pread_to_cuda(raw_fd, specs), strict=True):
+                        expert_sharded += _install(run_plan, loaded, already_cast=True)
+                    run.clear()
+
                 for ahead in shard_order[:_READAHEAD_SHARDS]:
                     _submit_advise(ahead)
                 for shard_idx, shard_file in enumerate(shard_order):
@@ -509,11 +521,13 @@ class SafetensorsWeightLoader:
                     data_start, meta_map = header_entry if header_entry is not None else (0, {})
                     if len(shard_plans) > 1 and meta_map:
                         shard_plans = sorted(shard_plans, key=lambda p: meta_map.get(p.disk_key, ("", (), 0, 0))[2])
+                    direct_run: list[
+                        tuple[WeightPlan, tuple[int, int, tuple[int, ...], torch.dtype, torch.dtype]]
+                    ] = []
                     for plan in shard_plans:
                         is_param = is_param_by_key[plan.model_key]
-                        tensor = (
-                            self._try_direct_pread(
-                                fd,
+                        spec = (
+                            self._resolve_direct_pread_spec(
                                 data_start,
                                 meta_map,
                                 plan,
@@ -525,11 +539,14 @@ class SafetensorsWeightLoader:
                             if fd is not None
                             else None
                         )
-                        already_cast = tensor is not None
-                        if tensor is None:
-                            # Ops act on non-shard dims (asserted at planning), so the ranged reads stay valid.
-                            tensor = materialize_weight_plan(plan, self._read)
-                        expert_sharded += _install(plan, tensor, already_cast=already_cast)
+                        if spec is not None:
+                            direct_run.append((plan, spec))
+                            continue
+                        _flush_direct_run(direct_run, fd)
+                        # Ops act on non-shard dims (asserted at planning), so the ranged reads stay valid.
+                        tensor = materialize_weight_plan(plan, self._read)
+                        expert_sharded += _install(plan, tensor, already_cast=False)
+                    _flush_direct_run(direct_run, fd)
                     if shard_file not in fanin_shards:
                         self._handles.pop(shard_file, None)
                     adv_fut = pending_advise.pop(shard_file, None)
@@ -556,9 +573,8 @@ class SafetensorsWeightLoader:
                             os.close(raw_fd)
                     shard_fds.clear()
 
-    def _try_direct_pread(
+    def _resolve_direct_pread_spec(
         self,
-        fd: int,
         data_start: int,
         meta_map: dict[str, tuple[str, tuple[int, ...], int, int]],
         plan: WeightPlan,
@@ -567,9 +583,9 @@ class SafetensorsWeightLoader:
         dtype: torch.dtype | None,
         keep_fp32: frozenset[str],
         pinned: frozenset[str],
-    ) -> torch.Tensor | None:
-        """Direct parallel ``os.preadv`` + streaming GPU cast for contiguous ``REPLICATE`` / dim-0 ``EXPERT_SHARD``
-        plans without conversion ops; returns ``None`` to fall back to ``safe_open`` for anything else."""
+    ) -> tuple[int, int, tuple[int, ...], torch.dtype, torch.dtype] | None:
+        """Resolve ``(file_off, nbytes, out_shape, src_dtype, target_dtype)`` for contiguous ``REPLICATE`` / dim-0
+        ``EXPERT_SHARD`` plans without conversion ops; returns ``None`` to fall back to ``safe_open``."""
         if self._h2d is None or plan.ops:
             return None
         if plan.action == WeightAction.EXPERT_SHARD and plan.shard_dim != 0:
@@ -601,9 +617,11 @@ class SafetensorsWeightLoader:
             row_bytes = (total_bytes // shape[0]) if shape[0] else 0
             file_off = data_start + start_byte + plan.shard_start * row_bytes
             out_shape = (plan.shard_end - plan.shard_start, *shape[1:])
+            out_bytes = (plan.shard_end - plan.shard_start) * row_bytes
         else:
             file_off = data_start + start_byte
             out_shape = shape
+            out_bytes = total_bytes
         if src_dtype.is_floating_point and is_param:
             target_dtype = (
                 (torch.float32 if plan.model_key in keep_fp32 else dtype) if dtype is not None else src_dtype
@@ -612,7 +630,7 @@ class SafetensorsWeightLoader:
             target_dtype = torch.float32
         else:
             target_dtype = src_dtype
-        return self._h2d.pread_to_cuda(fd, file_off, out_shape, src_dtype, target_dtype)
+        return file_off, out_bytes, out_shape, src_dtype, target_dtype
 
     def _handle(self, shard_file: str):
         with self._handle_lock:

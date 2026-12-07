@@ -14,6 +14,7 @@ from transformers import PreTrainedTokenizerFast
 
 from halo.data import jinja_render_worker as worker_mod
 from halo.data.pipeline import preferences as pref_mod
+from halo.data.pipeline import prompt_completion as pc_mod
 from halo.data.preprocessed import chat_tokenization as chat_mod
 
 _CHAT_TEMPLATE = (
@@ -332,6 +333,81 @@ def test_jinja_subprocess_renders_muse_spark_generation_tag_template(monkeypatch
     assert called["count"] == 1
     assert sub_texts.to_pylist() == ref_texts.to_pylist()
     assert np.array_equal(sub_flags, ref_flags)
+
+
+def test_jinja_subprocess_offline_grpo_render_matches_batched_and_preserves_columns(monkeypatch) -> None:
+    """Offline GRPO zero-torch subprocess rendering matches render_prompt_completions_batch bit-for-bit across
+    both standard and ``{% generation %}`` templates, preserves extra columns, and surfaces prefix/image errors."""
+    template_path = Path(__file__).resolve().parents[3] / "jinja-templates/muse-spark/muse-spark-fixed-date.jinja"
+    muse_spark_template = template_path.read_text(encoding="utf-8")
+
+    n_rows = 560
+    prompts = [[{"role": "user", "content": f"Question {i}: what is {i}?"}] for i in range(n_rows)]
+    completions = [
+        []
+        if i == 0
+        else [
+            [{"role": "assistant", "content": f"Good {i}"}],
+            [{"role": "assistant", "content": f"Bad {i}"}],
+        ]
+        for i in range(n_rows)
+    ]
+    rewards = [[] if i == 0 else [1.0, 0.0] for i in range(n_rows)]
+    ds = Dataset.from_dict({"prompt": prompts, "completions": completions, "rewards": rewards})
+    comp_groups = [[("completions", c) for c in comps] for comps in completions]
+
+    for tpl in (_CHAT_TEMPLATE, muse_spark_template):
+        tokenizer = _build_local_chat_tokenizer()
+        tokenizer.chat_template = tpl
+        ref_prompts, ref_comps = pc_mod.render_prompt_completions_batch(tokenizer, prompts, comp_groups)
+
+        called = {"count": 0}
+        real_run = worker_mod.run_jinja_render_subprocesses
+
+        def _spy(*args, _real=real_run, _called=called, **kwargs):
+            _called["count"] += 1
+            return _real(*args, **kwargs)
+
+        monkeypatch.setattr(pc_mod, "run_jinja_render_subprocesses", _spy)
+        out_ds = pc_mod.render_offline_grpo_split_fast(ds, tokenizer, num_workers=2)
+        assert out_ds is not None
+        assert called["count"] == 1
+        assert out_ds["prompt"] == ref_prompts
+        assert out_ds["completions"] == ref_comps
+        assert out_ds["rewards"] == rewards
+        assert out_ds.features["prompt"].dtype == "string"
+
+    # Error propagation: image content part in prompt or completions, and prefix-invariant violation in worker.
+    tokenizer_plain = _build_local_chat_tokenizer()
+    bad_prompts = [[{"role": "user", "content": [{"type": "text", "text": f"ok {i}"}]}] for i in range(560)]
+    bad_prompts[-1] = [{"role": "user", "content": [{"type": "image", "image": "img.png"}]}]
+    bad_ds = Dataset.from_dict(
+        {
+            "prompt": bad_prompts,
+            "completions": [
+                [[{"role": "assistant", "content": [{"type": "text", "text": "reply"}]}]] for _ in range(560)
+            ],
+        }
+    )
+    with pytest.raises(ValueError, match="image content part"):
+        pc_mod.render_offline_grpo_split_fast(bad_ds, tokenizer_plain, num_workers=2)
+
+    bad_comps = [[[{"role": "assistant", "content": [{"type": "text", "text": "reply"}]}]] for _ in range(560)]
+    bad_comps[-1] = [[{"role": "assistant", "content": [{"type": "image", "image": "img.png"}]}]]
+    bad_comp_ds = Dataset.from_dict(
+        {
+            "prompt": [[{"role": "user", "content": [{"type": "text", "text": f"ok {i}"}]}] for i in range(560)],
+            "completions": bad_comps,
+        }
+    )
+    with pytest.raises(ValueError, match="image content part"):
+        pc_mod.render_offline_grpo_split_fast(bad_comp_ds, tokenizer_plain, num_workers=2)
+
+    # Prefix-invariant violation: template emits message count prefix so template(prompt + comp) != template(prompt)+...
+    prefix_bad_tok = _build_local_chat_tokenizer()
+    prefix_bad_tok.chat_template = "{{ messages | length }}:{% for m in messages %}{{ m['content'] }}{% endfor %}"
+    with pytest.raises(ValueError, match="prefix invariant"):
+        pc_mod.render_offline_grpo_split_fast(ds, prefix_bad_tok, num_workers=2)
 
 
 if __name__ == "__main__":

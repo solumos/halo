@@ -604,12 +604,17 @@ def test_extract_tp_colwise_group_accepts_local_linears_and_rejects_unsafe():
 
     class _FakeDTensorWeight(torch.Tensor):
         @staticmethod
-        def __new__(cls, local: torch.Tensor, mesh, placements):
+        def __new__(cls, local: torch.Tensor, mesh, placements, *, is_cuda: bool = True):
             obj = torch.Tensor._make_subclass(cls, local, require_grad=local.requires_grad)
             obj._local_tensor = local
             obj.device_mesh = mesh
             obj.placements = placements
+            obj._fake_is_cuda = is_cuda
             return obj
+
+        @property
+        def is_cuda(self) -> bool:
+            return self._fake_is_cuda
 
         def to_local(self) -> torch.Tensor:
             return self._local_tensor
@@ -639,10 +644,10 @@ def test_extract_tp_colwise_group_accepts_local_linears_and_rejects_unsafe():
 
     shard0 = (Shard(0),)
 
-    def _build_proj(mesh=m1, placements=shard0, *, shard_size=2, bias=False, local_fwd=True):
+    def _build_proj(mesh=m1, placements=shard0, *, shard_size=2, bias=False, local_fwd=True, is_cuda=True):
         lin = nn.Linear(8, 4, bias=bias, dtype=torch.bfloat16)
         local = lin.weight.detach().clone().requires_grad_(True)
-        lin._parameters["weight"] = _FakeDTensorWeight(local, mesh, placements)
+        lin._parameters["weight"] = _FakeDTensorWeight(local, mesh, placements, is_cuda=is_cuda)
         if local_fwd:
             lin.forward = MethodType(fwd_fn, lin)
         if shard_size is not None:
@@ -657,9 +662,10 @@ def test_extract_tp_colwise_group_accepts_local_linears_and_rejects_unsafe():
     sg, grp, lws = res
     assert sg is _FakeSumGrad and grp is g1 and len(lws) == 2 and lws[0] is l1 and lws[1] is l2
 
-    # Rejects CPU input, gathered colwise (shard_size=1), bias, hooks, 2-D FSDP+TP mesh, Shard(1)/Replicate,
-    # mismatched TP group, mismatched mesh size, and non-local_linears forward.
+    # Rejects CPU input, CPU weight, gathered colwise (shard_size=1), bias, hooks, 2-D FSDP+TP mesh,
+    # Shard(1)/Replicate, mismatched TP group, mismatched mesh size, and non-local_linears forward.
     assert family._extract_tp_colwise_group(torch.zeros(2, 8, dtype=torch.bfloat16), (p1, p2)) is None
+    assert family._extract_tp_colwise_group(x_cuda, (p1, _build_proj(is_cuda=False)[0])) is None
     assert family._extract_tp_colwise_group(x_cuda, (p1, _build_proj(shard_size=1)[0])) is None
     assert family._extract_tp_colwise_group(x_cuda, (p1, _build_proj(bias=True)[0])) is None
     assert family._extract_tp_colwise_group(x_cuda, (p1, _build_proj(mesh=m2d)[0])) is None

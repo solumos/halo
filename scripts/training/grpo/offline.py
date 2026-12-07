@@ -10,8 +10,19 @@ from halo.configs.parallelism_arguments import ParallelismArguments
 from halo.configs.script_arguments import ModelArguments
 from halo.data.chat_render import render_chat_template
 from halo.data.conversation import chat_template_kwargs, reject_image_content, template_column_kwargs
-from halo.data.pipeline.coordinated_map import coordinated_map, resolve_map_num_proc
-from halo.data.pipeline.prompt_completion import render_prompt_completions, render_prompt_completions_batch
+from halo.data.pipeline.coordinated_map import (
+    coordinated_dataset_transform,
+    coordinated_map,
+    get_scratch_cache_dir,
+    resolve_map_num_proc,
+)
+from halo.data.pipeline.map_cache_key import function_cache_id
+from halo.data.pipeline.prompt_completion import (
+    render_offline_grpo_split_from_spec,
+    render_prompt_completions,
+    render_prompt_completions_batch,
+    resolve_offline_grpo_subprocess_spec,
+)
 from halo.data.pipeline.text_rows import prepare_generative_batch
 from halo.data.render_columns import render_column_checks_across_ranks
 from halo.data.vlm_detection import reject_image_columns
@@ -225,14 +236,43 @@ def main():
     log_model_info(model, tokenizer)
 
     map_kwargs = {"num_proc": resolve_map_num_proc(offline_grpo_config.dataset_num_proc)}
+    tpl_kwargs = template_column_kwargs(args)
 
-    ds_processed = coordinated_map(
-        ds,
-        partial(render_offline_grpo_batch, tokenizer=tokenizer, **template_column_kwargs(args)),
-        desc="Applying chat templates",
-        batched=True,
-        **map_kwargs,
-    )
+    def _render_split(split_name: str, split_ds):
+        if split_ds is None:
+            return None
+        num_proc = map_kwargs["num_proc"]
+        spec = (
+            resolve_offline_grpo_subprocess_spec(split_ds, tokenizer, num_workers=num_proc, **tpl_kwargs)
+            if not dataset_presharded
+            else None
+        )
+        if spec is not None:
+            _, template_str, special_tokens, _ = spec
+            cache_extras = {
+                "split": split_name,
+                "tokenizer": tokenizer,
+                "chat_template": template_str,
+                "special_tokens": special_tokens,
+                "render_fn": function_cache_id(render_offline_grpo_split_from_spec),
+            }
+            return coordinated_dataset_transform(
+                split_ds,
+                lambda s=split_ds, sp=spec: render_offline_grpo_split_from_spec(
+                    s, tokenizer, sp, scratch_dir=get_scratch_cache_dir()
+                ),
+                f"offline_grpo_render_{split_name}",
+                cache_extras,
+            )
+        return coordinated_map(
+            split_ds,
+            partial(render_offline_grpo_batch, tokenizer=tokenizer, **tpl_kwargs),
+            desc="Applying chat templates",
+            batched=True,
+            **map_kwargs,
+        )
+
+    ds_processed = {split_name: _render_split(split_name, split_ds) for split_name, split_ds in ds.items()}
 
     # Only when the callback will consume it: the prep tokenizes the whole test split.
     generate_dataset = (

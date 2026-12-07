@@ -61,7 +61,10 @@ UPSTREAM_MODEL_FORWARD = modeling_muse_glimmer.MuseGlimmerTextModel.forward
 _SUPPORTED_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 _SILU_MUL = GluCombine.silu()
 _MAX_QK_HALF_DIM = 1024
-_FUSED_ATTN_STACK_MIN_ROWS = 4096
+# Stacking 4 attention projections pays off at T>=2048 now that qk_rms_norm_rope_bthd reads strided Q/K zero-copy;
+# LoRA-first addmm stays at T>=4096 (regresses at T=2048).
+_FUSED_ATTN_STACK_MIN_ROWS = 2048
+_LORA_FIRST_MIN_ROWS = 4096
 # MLP gate+up weights are 532 MiB combined at H=6656, M=19968; stacking only pays off once activation traffic dominates.
 _FUSED_MLP_STACK_MIN_ROWS = 16384
 _SWIGLU_LORA_FWD_MIN_ROWS = 2048
@@ -286,7 +289,7 @@ class _FusedMultiProjLoRA(torch.autograd.Function):
         outs = []
         b_cast = []
         out_prefix = x_shape[:-1]
-        use_lora_first = x_2d.shape[0] >= _FUSED_ATTN_STACK_MIN_ROWS
+        use_lora_first = x_2d.shape[0] >= _LORA_FIRST_MIN_ROWS
         zero_1 = _cached_zero_1(x_2d.device, x_2d.dtype) if use_lora_first else None
         for w_base, h_i, b_w, scale_i in zip(base_w, h_parts, lora_b, scales, strict=True):
             b_c = b_w if b_w.dtype == compute_dtype else b_w.to(compute_dtype)
@@ -403,7 +406,7 @@ class _FusedMultiProjLoRA(torch.autograd.Function):
             dx_2d: torch.Tensor | None = None
             if (
                 dh_cat is not None
-                and x_lora.shape[0] >= _FUSED_ATTN_STACK_MIN_ROWS
+                and x_lora.shape[0] >= _LORA_FIRST_MIN_ROWS
                 and compute_dtype == x_dtype
                 and all(w.dtype == compute_dtype for w in all_base_weights)
             ):
@@ -459,7 +462,7 @@ class _FusedSingleProjLoRA(torch.autograd.Function):
         a_c = w_a if w_a.dtype == compute_dtype else w_a.to(compute_dtype)
         b_c = w_b if w_b.dtype == compute_dtype else w_b.to(compute_dtype)
         h = F.linear(x_lora, a_c)
-        if x_2d.shape[0] >= _FUSED_ATTN_STACK_MIN_ROWS and b_c.dtype == x_2d.dtype == w_base.dtype:
+        if x_2d.shape[0] >= _LORA_FIRST_MIN_ROWS and b_c.dtype == x_2d.dtype == w_base.dtype:
             zero_1 = _cached_zero_1(x_2d.device, x_2d.dtype)
             out = torch.mm(h, b_c.t()) if scale == 1.0 else torch.addmm(zero_1, h, b_c.t(), beta=0.0, alpha=scale)
             out.addmm_(x_2d, w_base.t())
@@ -527,7 +530,7 @@ class _FusedSingleProjLoRA(torch.autograd.Function):
         dx = None
         if need_x:
             g_c = g_2d if g_2d.dtype == w_base.dtype else g_2d.to(w_base.dtype)
-            if dh is not None and x_lora.shape[0] >= _FUSED_ATTN_STACK_MIN_ROWS and compute_dtype == w_base.dtype:
+            if dh is not None and x_lora.shape[0] >= _LORA_FIRST_MIN_ROWS and compute_dtype == w_base.dtype:
                 dx_2d = torch.mm(dh, a_c)
                 dx_2d.addmm_(g_c, w_base)
             else:
@@ -578,7 +581,7 @@ class _FusedSwiGLUDownProjLoRA(torch.autograd.Function):
             h = F.linear(act, a_c)
             if h.dtype != compute_dtype:
                 h = h.to(compute_dtype)
-        if g_2d.shape[0] >= _FUSED_ATTN_STACK_MIN_ROWS and b_c.dtype == act.dtype == w_base.dtype:
+        if g_2d.shape[0] >= _LORA_FIRST_MIN_ROWS and b_c.dtype == act.dtype == w_base.dtype:
             zero_1 = _cached_zero_1(act.device, act.dtype)
             out = torch.mm(h, b_c.t()) if scale == 1.0 else torch.addmm(zero_1, h, b_c.t(), beta=0.0, alpha=scale)
             out.addmm_(act, w_base.t())

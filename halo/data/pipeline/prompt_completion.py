@@ -4,11 +4,29 @@ from collections.abc import Callable, Iterable, Sequence
 from functools import partial
 from typing import Any
 
+import pyarrow as pa
+from datasets import Dataset, DatasetInfo, List, Value
+from datasets.table import InMemoryTable
 from transformers import PreTrainedTokenizerBase
 
-from halo.data.chat_render import lacks_emitted_bos, render_chat_template, resolve_template_conversation
+from halo.data.chat_render import (
+    lacks_emitted_bos,
+    render_chat_template,
+    resolve_template_conversation,
+    supports_wire_form_arguments,
+)
+from halo.data.conversation import reject_image_content
+from halo.data.jinja_render_worker import (
+    extract_jinja_render_spec,
+    extract_slim_arrow_table,
+    run_jinja_render_subprocesses,
+)
 from halo.data.turn_markers import lacks_terminator
 from halo.models.introspection.context_window import is_bounded_length
+
+_MIN_OFFLINE_GRPO_SUBPROCESS_ROWS = 512
+_MAX_OFFLINE_GRPO_SUBPROCESS_WORKERS = 16
+_STRING_32BIT_SAFE_BYTES = 1_500_000_000
 
 
 def strip_prompt_prefix(prompt_text: str, full_text: str, field: str) -> str:
@@ -88,6 +106,133 @@ def render_prompt_completions_batch(
         prompt_texts_fb.append(p_text)
         completion_texts_fb.append(c_texts)
     return prompt_texts_fb, completion_texts_fb
+
+
+def resolve_offline_grpo_subprocess_spec(
+    split_ds: Dataset,
+    tokenizer: PreTrainedTokenizerBase,
+    *,
+    num_workers: int,
+    tools_field: str | None = None,
+    reasoning_effort_field: str | None = None,
+) -> tuple[pa.Table, str, dict[str, Any], int] | None:
+    """Validate that an offline GRPO split has plain Arrow features (no ``Json`` columns) and matches
+    ``tokenizer.apply_chat_template`` bit-for-bit on a prompt + completion probe; returns
+    ``(full_table, template_str, special_tokens, sub_workers)`` or ``None`` to fall back to ``coordinated_map``."""
+    if tools_field or reasoning_effort_field or num_workers <= 1:
+        return None
+    n_rows = len(split_ds)
+    if n_rows < _MIN_OFFLINE_GRPO_SUBPROCESS_ROWS:
+        return None
+    if "prompt" not in split_ds.column_names or "completions" not in split_ds.column_names:
+        return None
+    full_table = extract_slim_arrow_table(split_ds)
+    if full_table is None:
+        return None
+    sub_workers = min(num_workers, _MAX_OFFLINE_GRPO_SUBPROCESS_WORKERS, max(1, n_rows // 128))
+    if sub_workers <= 1:
+        return None
+
+    # Find a probe row with at least one completion so assistant-turn Jinja logic is verified before spawning workers.
+    probe_row = None
+    for row_idx in range(n_rows):
+        cand = split_ds[row_idx]
+        if cand["completions"]:
+            probe_row = cand
+            break
+    if probe_row is None:
+        return None
+    p0 = probe_row["prompt"]
+    c0_list = probe_row["completions"]
+    reject_image_content(p0, "offline GRPO field 'prompt'")
+    for comp in c0_list:
+        reject_image_content(comp, "offline GRPO field 'completions'")
+    probe_convs = [
+        resolve_template_conversation(tokenizer, p0, with_tools=False),
+        resolve_template_conversation(tokenizer, p0 + c0_list[0], with_tools=False),
+    ]
+    try:
+        probe_renders = [
+            render_chat_template(tokenizer, p0),
+            render_chat_template(tokenizer, p0 + c0_list[0]),
+        ]
+    except Exception:
+        return None
+    spec = extract_jinja_render_spec(
+        tokenizer,
+        sample_conversations=probe_convs,
+        expected_renders=probe_renders,
+        static_kwargs={},
+    )
+    if spec is None:
+        return None
+    template_str, special_tokens = spec
+    return full_table, template_str, special_tokens, sub_workers
+
+
+def render_offline_grpo_split_from_spec(
+    split_ds: Dataset,
+    tokenizer: PreTrainedTokenizerBase,
+    spec: tuple[pa.Table, str, dict[str, Any], int],
+    *,
+    scratch_dir: str | None = None,
+) -> Dataset:
+    """Execute zero-torch Jinja subprocess rendering for an offline GRPO split validated by
+    :func:`resolve_offline_grpo_subprocess_spec`."""
+    full_table, template_str, special_tokens, sub_workers = spec
+    slim_table = full_table.select(["prompt", "completions"])
+    worker_tables = run_jinja_render_subprocesses(
+        slim_table,
+        {
+            "mode": "offline_grpo",
+            "template_str": template_str,
+            "special_tokens": special_tokens,
+            "wire_form_ok": supports_wire_form_arguments(tokenizer, with_tools=False),
+        },
+        num_workers=sub_workers,
+        scratch_dir=scratch_dir,
+    )
+    prompt_col: pa.ChunkedArray = pa.chunked_array(
+        [c for tbl in worker_tables for c in tbl.column("prompt").chunks], type=pa.large_string()
+    )
+    comp_col: pa.ChunkedArray = pa.chunked_array(
+        [c for tbl in worker_tables for c in tbl.column("completions").chunks], type=pa.list_(pa.large_string())
+    )
+    if prompt_col.nbytes < _STRING_32BIT_SAFE_BYTES:
+        prompt_col = prompt_col.cast(pa.string())
+    if comp_col.nbytes < _STRING_32BIT_SAFE_BYTES:
+        comp_col = comp_col.cast(pa.list_(pa.string()))
+
+    p_idx = full_table.schema.get_field_index("prompt")
+    c_idx = full_table.schema.get_field_index("completions")
+    new_table = full_table.set_column(p_idx, "prompt", prompt_col).set_column(c_idx, "completions", comp_col)
+    features = split_ds.features.copy()
+    features["prompt"] = Value("string" if pa.types.is_string(prompt_col.type) else "large_string")
+    features["completions"] = List(Value("string" if pa.types.is_string(comp_col.type.value_type) else "large_string"))
+    return Dataset(InMemoryTable(new_table), info=DatasetInfo(features=features), split=split_ds.split)
+
+
+def render_offline_grpo_split_fast(
+    split_ds: Dataset,
+    tokenizer: PreTrainedTokenizerBase,
+    *,
+    num_workers: int,
+    tools_field: str | None = None,
+    reasoning_effort_field: str | None = None,
+    scratch_dir: str | None = None,
+) -> Dataset | None:
+    """Render an offline GRPO split's ``prompt`` and ``completions`` columns in zero-torch Jinja subprocesses when the
+    template matches ``tokenizer.apply_chat_template`` bit-for-bit on a probe row; returns ``None`` to fall back."""
+    spec = resolve_offline_grpo_subprocess_spec(
+        split_ds,
+        tokenizer,
+        num_workers=num_workers,
+        tools_field=tools_field,
+        reasoning_effort_field=reasoning_effort_field,
+    )
+    if spec is None:
+        return None
+    return render_offline_grpo_split_from_spec(split_ds, tokenizer, spec, scratch_dir=scratch_dir)
 
 
 def _split_jointly(

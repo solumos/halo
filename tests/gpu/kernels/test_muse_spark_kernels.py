@@ -33,6 +33,7 @@ from transformers.models.muse_spark.modeling_muse_spark import (
     apply_rotary_pos_emb,
 )
 
+from halo.checkpoint import reading as checkpoint_reading
 from halo.distributed.expert_parallel.config import EPConfig
 from halo.distributed.expert_parallel.families.muse_spark import EPMuseSparkMoELayer
 from halo.kernels.moe_permute import MoEWeightedUnpermute, build_inv_map
@@ -1233,33 +1234,50 @@ def _check_wave13a_rms_norm_cuda_head_and_direct_cuda_load():
     src = Qwen3ForCausalLM(qcfg).to(torch.bfloat16)
     with tempfile.TemporaryDirectory() as tmpdir:
         src.save_pretrained(tmpdir, max_shard_size="16KB")
-        m_stock = AutoModelForCausalLM.from_pretrained(
-            tmpdir, dtype=torch.bfloat16, device_map={"": 0}, local_files_only=True
-        )
-        had_own_fp = "from_pretrained" in AutoModelForCausalLM.__dict__
-        orig_from_pretrained = AutoModelForCausalLM.__dict__.get("from_pretrained")
-
-        def _forbid_stock_fallback(*_args, **_kwargs):
-            raise AssertionError("from_pretrained_verified fell back to stock from_pretrained on tied-weight shards")
-
-        AutoModelForCausalLM.from_pretrained = classmethod(lambda cls, *a, **kw: _forbid_stock_fallback(*a, **kw))
-        try:
-            m_fast = from_pretrained_verified(
-                AutoModelForCausalLM, tmpdir, dtype=torch.bfloat16, device_map={"": 0}, local_files_only=True
+        for load_dt in (torch.bfloat16, torch.float32):
+            m_stock = AutoModelForCausalLM.from_pretrained(
+                tmpdir, dtype=load_dt, device_map={"": 0}, local_files_only=True
             )
-        finally:
-            if had_own_fp:
-                AutoModelForCausalLM.from_pretrained = orig_from_pretrained
-            else:
-                delattr(AutoModelForCausalLM, "from_pretrained")
-        assert getattr(m_fast, "hf_device_map", None) == {"": 0}
-        assert m_fast.lm_head.weight.data_ptr() == m_fast.model.embed_tokens.weight.data_ptr()
-        stock_sd = m_stock.state_dict()
-        for k, v in m_fast.state_dict().items():
-            assert v.device.type == "cuda" and v.device.index == 0, f"{k} stranded on {v.device}"
-            assert torch.equal(v, stock_sd[k]), f"direct CUDA load mismatch on {k}"
-        for name, buf in m_fast.named_buffers():
-            assert buf.device.type == "cuda" and buf.device.index == 0, f"buffer {name} on {buf.device}"
+            had_own_fp = "from_pretrained" in AutoModelForCausalLM.__dict__
+            orig_from_pretrained = AutoModelForCausalLM.__dict__.get("from_pretrained")
+
+            def _forbid_stock_fallback(*_args, **_kwargs):
+                raise AssertionError(
+                    "from_pretrained_verified fell back to stock from_pretrained on tied-weight shards"
+                )
+
+            AutoModelForCausalLM.from_pretrained = classmethod(lambda cls, *a, **kw: _forbid_stock_fallback(*a, **kw))
+            pread_calls = 0
+            orig_pread = checkpoint_reading.pread_into_buffer
+
+            def _counting_pread(*a, _orig=orig_pread, **kw):
+                nonlocal pread_calls
+                pread_calls += 1
+                return _orig(*a, **kw)
+
+            checkpoint_reading.pread_into_buffer = _counting_pread
+            try:
+                m_fast = from_pretrained_verified(
+                    AutoModelForCausalLM, tmpdir, dtype=load_dt, device_map={"": 0}, local_files_only=True
+                )
+            finally:
+                checkpoint_reading.pread_into_buffer = orig_pread
+                if had_own_fp:
+                    AutoModelForCausalLM.from_pretrained = orig_from_pretrained
+                else:
+                    delattr(AutoModelForCausalLM, "from_pretrained")
+            assert getattr(m_fast, "hf_device_map", None) == {"": 0}
+            assert 0 < pread_calls < len(m_fast.state_dict()), (
+                f"expected span coalescing to cut pread calls ({pread_calls}) below tensor count "
+                f"({len(m_fast.state_dict())})"
+            )
+            assert m_fast.lm_head.weight.data_ptr() == m_fast.model.embed_tokens.weight.data_ptr()
+            stock_sd = m_stock.state_dict()
+            for k, v in m_fast.state_dict().items():
+                assert v.device.type == "cuda" and v.device.index == 0, f"{k} stranded on {v.device}"
+                assert torch.equal(v, stock_sd[k]), f"direct CUDA load mismatch ({load_dt}) on {k}"
+            for name, buf in m_fast.named_buffers():
+                assert buf.device.type == "cuda" and buf.device.index == 0, f"buffer {name} on {buf.device}"
     assert ms_family.UPSTREAM_RMS_NORM_FORWARD is not None
 
 

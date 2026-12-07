@@ -325,6 +325,45 @@ def _render_reward_worker_slice(cfg: dict[str, Any], table: pa.Table, start: int
     )
 
 
+def _render_offline_grpo_worker_slice(cfg: dict[str, Any], table: pa.Table, start: int, end: int) -> pa.Table:
+    compiled = _compile_jinja_template(cfg["template_str"])
+    render_ctx = {**_BASE_RENDER_KWARGS, **cfg["special_tokens"]}
+    wire_form_ok = cfg["wire_form_ok"]
+
+    n_rows = end - start
+    slice_dict = table.slice(start, n_rows).to_pydict()
+    prompts = slice_dict["prompt"]
+    completions_col = slice_dict["completions"]
+    prompt_texts: list[str] = []
+    completion_texts: list[list[str]] = []
+    for idx in range(n_rows):
+        p_msgs = prompts[idx]
+        comp_list = completions_col[idx]
+        _conv.reject_image_content(p_msgs, "offline GRPO field 'prompt'")
+        p_conv = _resolve_worker_conversation(p_msgs, wire_form_ok=wire_form_ok)
+        p_text = compiled.render(messages=p_conv, **render_ctx)
+        row_comps: list[str] = []
+        for comp in comp_list:
+            _conv.reject_image_content(comp, "offline GRPO field 'completions'")
+            full_conv = _resolve_worker_conversation(p_msgs + comp, wire_form_ok=wire_form_ok)
+            full_text = compiled.render(messages=full_conv, **render_ctx)
+            if not full_text.startswith(p_text):
+                raise ValueError(
+                    "Chat template broke the prefix invariant: template(prompt + completions) does not start "
+                    "with template(prompt), so the completion cannot be split off. "
+                    f"prompt head: {p_text[:120]!r} / full head: {full_text[:120]!r}"
+                )
+            row_comps.append(full_text[len(p_text) :])
+        prompt_texts.append(p_text)
+        completion_texts.append(row_comps)
+    return pa.table(
+        {
+            "prompt": pa.array(prompt_texts, type=pa.large_string()),
+            "completions": pa.array(completion_texts, type=pa.list_(pa.large_string())),
+        }
+    )
+
+
 def _reraise_worker_error(worker_id: int, err_path: str, stderr_text: str) -> None:
     if os.path.exists(err_path):
         with open(err_path, "rb") as handle:
@@ -413,6 +452,8 @@ def _worker_entrypoint(cfg_path: str, worker_id: int, out_path: str) -> None:
                 out_table = _render_pref_worker_slice(cfg, table, start, end)
             elif cfg["mode"] == "reward":
                 out_table = _render_reward_worker_slice(cfg, table, start, end)
+            elif cfg["mode"] == "offline_grpo":
+                out_table = _render_offline_grpo_worker_slice(cfg, table, start, end)
             else:
                 raise ValueError(f"Unknown Jinja worker mode: {cfg['mode']!r}")
         with pa.OSFile(out_path, "wb") as sink, pa.ipc.new_file(sink, out_table.schema) as writer:

@@ -434,9 +434,12 @@ def _try_fast_sharded_cpu_load(model_class, model_name_or_path: str | None, kwar
                     items = _ordered_shard_items(shard)
                     fd = os.open(shard_path, os.O_RDONLY)
                     try:
-                        for keys, src_dtype, target_dtype, shape, abs_off, _nbytes, is_param, req_grad in items:
-                            tensor = h2d.pread_to_cuda(fd, abs_off, shape, src_dtype, target_dtype)
-                            _install_loaded(keys, tensor, is_param, req_grad)
+                        specs = [
+                            (abs_off, nbytes, shape, src_dtype, target_dtype)
+                            for _, src_dtype, target_dtype, shape, abs_off, nbytes, _, _ in items
+                        ]
+                        for item, tensor in zip(items, h2d.iter_pread_to_cuda(fd, specs), strict=True):
+                            _install_loaded(item[0], tensor, item[6], item[7])
                     finally:
                         os.close(fd)
             finally:
