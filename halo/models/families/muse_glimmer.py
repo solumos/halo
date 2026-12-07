@@ -8,9 +8,6 @@ from __future__ import annotations
 import functools
 import logging
 import os
-from collections.abc import Iterator
-from contextlib import contextmanager
-from contextvars import ContextVar
 
 import torch
 import torch.nn.functional as F
@@ -35,10 +32,17 @@ from halo.kernels.muse_glimmer import (
 )
 from halo.kernels.muse_spark import centered_rms_norm, qk_rms_norm_rope_bthd
 from halo.models.attention.backend_setup import (
+    WHOLE_BACKBONE_UNPAD_MAX_KEEP_RATIO,
+    WHOLE_BACKBONE_UNPAD_MIN_TOKENS,
+    gather_unpad_rotary,
+    get_unpad_logits_to_keep,
+    has_only_unpad_safe_subtree_hooks,
     is_memoized_all_ones_mask,
     mark_all_ones_mask,
     mark_unpacked_position_ids,
+    record_unpad_result,
     resolve_direct_flash_call,
+    scatter_unpad_hidden,
 )
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.kernel_warmups import current_warmup_hints, register_kernel_warmup
@@ -69,27 +73,8 @@ _CHAIN_PEAK_BYTES_ATTR = "_halo_muse_glimmer_chain_peak_bytes"
 _ROTARY_CACHE_ATTR = "_halo_muse_glimmer_rotary_cache"
 _INTER_LAYER_CHAIN_STEP2_MARGIN_BYTES = 8 * 1024**3
 _INTER_LAYER_CHAIN_MIN_FREE_BYTES = 16 * 1024**3
-_WHOLE_BACKBONE_UNPAD_MIN_TOKENS = 256
-_WHOLE_BACKBONE_UNPAD_MAX_KEEP_RATIO = 0.90
 
 _zero_1_cache: dict[tuple[torch.device, torch.dtype], torch.Tensor] = {}
-_unpad_logits_to_keep: ContextVar[int] = ContextVar("_halo_muse_glimmer_unpad_logits_to_keep", default=0)
-_unpad_result_info: ContextVar[dict | None] = ContextVar("_halo_muse_glimmer_unpad_result_info", default=None)
-
-
-@contextmanager
-def scoped_unpad_logits_to_keep(logits_to_keep: int) -> Iterator[dict]:
-    """Scope ``logits_to_keep`` from the causal LM head wrapper so whole-backbone Flash unpadding can verify the first
-    kept predicting position is active across every row on left-padded batches (e.g. Offline GRPO) and report the
-    zero-padded output metadata back to the head wrapper with zero extra syncs."""
-    info: dict = {}
-    t_keep = _unpad_logits_to_keep.set(int(logits_to_keep))
-    t_info = _unpad_result_info.set(info)
-    try:
-        yield info
-    finally:
-        _unpad_result_info.reset(t_info)
-        _unpad_logits_to_keep.reset(t_keep)
 
 
 def _rotated_for_local_rank(items: list) -> list:
@@ -1071,24 +1056,6 @@ def _has_only_deterministic_hooks(module: nn.Module) -> bool:
     return True
 
 
-def _has_only_unpad_safe_subtree_hooks(module: nn.Module) -> bool:
-    """True when ``module`` and all its submodules have no global hooks and only FSDP/distributed hooks (rejecting
-    ``transformers.utils.output_capturing`` and user/profiler hooks that expect ``[B, S, H]``)."""
-    if nn.modules.module._global_forward_pre_hooks or nn.modules.module._global_forward_hooks:
-        return False
-    for sub in module.modules():
-        for table in (
-            sub._forward_hooks,
-            sub._forward_pre_hooks,
-            sub._backward_hooks,
-            sub._backward_pre_hooks,
-        ):
-            for hook in table.values():
-                if not _hook_module_name(hook).startswith(("torch.distributed.", "halo.distributed.fsdp")):
-                    return False
-    return True
-
-
 def _has_no_layer_hooks(module: nn.Module) -> bool:
     return not (
         nn.modules.module._global_forward_pre_hooks
@@ -1230,41 +1197,6 @@ def _can_chain_boundary(prev_layer: nn.Module, next_layer: nn.Module, hidden_sta
         and pw.shape[0] == hidden_states.shape[-1]
         and pw.shape[0] <= MAX_SINGLE_PASS_NORM
     )
-
-
-class _UnpadScatter(torch.autograd.Function):
-    """Scatter ``[1, N_real, H]`` back into ``[B, S, H]`` with zero clone in forward and direct gather in backward."""
-
-    @staticmethod
-    def forward(ctx, packed: torch.Tensor, indices: torch.Tensor, batch_size: int, seq_len: int) -> torch.Tensor:
-        ctx.save_for_backward(indices)
-        hidden = packed.shape[-1]
-        out = packed.new_zeros((batch_size * seq_len, hidden))
-        out.index_copy_(0, indices, packed.squeeze(0))
-        return out.view(batch_size, seq_len, hidden)
-
-    @staticmethod
-    @once_differentiable
-    def backward(ctx, grad_output: torch.Tensor):
-        (indices,) = ctx.saved_tensors
-        grad_packed = grad_output.reshape(-1, grad_output.shape[-1]).index_select(0, indices).unsqueeze(0)
-        return grad_packed, None, None, None
-
-
-def _gather_unpad_rotary(
-    position_embeddings: tuple[torch.Tensor, torch.Tensor],
-    indices: torch.Tensor,
-    batch_size: int,
-    seq_len: int,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    cos, sin = position_embeddings
-    gathered = []
-    for t in (cos, sin):
-        t3 = t.unsqueeze(0) if t.ndim == 2 else t
-        if t3.shape[0] == 1 and batch_size > 1:
-            t3 = t3.expand(batch_size, seq_len, t3.shape[-1])
-        gathered.append(t3.reshape(batch_size * seq_len, t3.shape[-1]).index_select(0, indices).unsqueeze(0))
-    return gathered[0], gathered[1]
 
 
 def _resolve_synthesized_rotary(
@@ -1548,7 +1480,7 @@ def _build_model_forward(original):
             and not torch.compiler.is_compiling()
             and hidden_states.is_cuda
             and hidden_states.ndim == 3
-            and orig_bsz * orig_seq >= _WHOLE_BACKBONE_UNPAD_MIN_TOKENS
+            and orig_bsz * orig_seq >= WHOLE_BACKBONE_UNPAD_MIN_TOKENS
             and torch.is_tensor(attention_mask)
             and attention_mask.is_cuda
             and attention_mask.ndim == 2
@@ -1562,7 +1494,7 @@ def _build_model_forward(original):
             and not _has_non_fsdp_hooks(self.norm)
             and all(
                 type(layer.self_attn) is modeling_muse_glimmer.MuseGlimmerTextAttention
-                and _has_only_unpad_safe_subtree_hooks(layer)
+                and has_only_unpad_safe_subtree_hooks(layer)
                 for layer in layers
             )
             and (
@@ -1576,7 +1508,7 @@ def _build_model_forward(original):
             # active row count within the kept tail for sync-free head compaction.
             mask_bool = attention_mask.bool()
             seqlens = mask_bool.sum(dim=1, dtype=torch.int32)
-            keep_tail = _unpad_logits_to_keep.get()
+            keep_tail = get_unpad_logits_to_keep()
             safe_col = (orig_seq - keep_tail) if (0 < keep_tail <= orig_seq) else 0
             safe_pad_flag = mask_bool[:, safe_col].all().to(torch.int32)
             kept_active_t = (
@@ -1591,9 +1523,7 @@ def _build_model_forward(original):
             if n_real == total_tokens:
                 mark_all_ones_mask(attention_mask)
                 causal_mask_mapping = {"full_attention": None, "sliding_attention": None}
-            elif (
-                safe_pad and min_seqlen > 0 and 0 < n_real <= int(_WHOLE_BACKBONE_UNPAD_MAX_KEEP_RATIO * total_tokens)
-            ):
+            elif safe_pad and min_seqlen > 0 and 0 < n_real <= int(WHOLE_BACKBONE_UNPAD_MAX_KEEP_RATIO * total_tokens):
                 if position_embeddings is None:
                     position_embeddings = self.rotary_emb(hidden_states, position_ids)
                 unpad_indices = torch.nonzero(mask_bool.reshape(-1), as_tuple=False).flatten()
@@ -1606,7 +1536,7 @@ def _build_model_forward(original):
                     .index_select(0, unpad_indices)
                     .unsqueeze(0)
                 )
-                position_embeddings = _gather_unpad_rotary(position_embeddings, unpad_indices, orig_bsz, orig_seq)
+                position_embeddings = gather_unpad_rotary(position_embeddings, unpad_indices, orig_bsz, orig_seq)
                 layer_position_ids = None
                 layer_kwargs = {
                     **kwargs,
@@ -1704,13 +1634,9 @@ def _build_model_forward(original):
 
         hidden_states = self.norm(hidden_states)
         if unpad_indices is not None:
-            hidden_states = _UnpadScatter.apply(hidden_states, unpad_indices, orig_bsz, orig_seq)
-            info = _unpad_result_info.get()
-            if info is not None and unpad_mask_bool is not None:
-                info["hidden"] = hidden_states
-                info["mask_bool"] = unpad_mask_bool
-                info["keep_tail"] = unpad_keep_tail
-                info["n_kept_active"] = unpad_kept_active
+            hidden_states = scatter_unpad_hidden(hidden_states, unpad_indices, orig_bsz, orig_seq)
+            if unpad_mask_bool is not None:
+                record_unpad_result(hidden_states, unpad_mask_bool, unpad_keep_tail, unpad_kept_active)
         return BaseModelOutputWithPast(last_hidden_state=hidden_states, cache=cache)
 
     setattr(forward, _MODEL_FORWARD_ATTR, True)

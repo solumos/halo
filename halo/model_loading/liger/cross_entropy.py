@@ -45,15 +45,17 @@ from transformers.models.muse_spark import modeling_muse_spark
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX, chunked_token_sum, cross_entropy_sum, logit_chunk_rows
 from halo.kernels.lowp.frozen_bank import evict_persistent_for_headroom
 from halo.kernels.muse_glimmer import fused_scale_softcap, scatter_active_rows
+from halo.kernels.selective_log_softmax import register_zero_padded_logits, warm_selective_log_softmax_kernels
 from halo.kernels.triton_launch import launch_triton_kernel, try_direct_launch
 from halo.models.attention.backend_setup import (
     ensure_flash_mask_memo,
     resolve_flash_mask_check,
+    scoped_unpad_logits_to_keep,
     start_async_flash_mask_check,
 )
 from halo.models.attention.inkling2_relative_flex import scoped_mask_probe, scoped_text_only_input_ids
 from halo.models.attention.layout import TP_OUTPUT_SHARD_SIZE_ATTR
-from halo.models.families.muse_glimmer import scoped_unpad_logits_to_keep, uses_muse_glimmer_kernels
+from halo.models.families.muse_glimmer import uses_muse_glimmer_kernels
 from halo.models.families.muse_spark import uses_muse_spark_kernels
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.head_transform import HeadTransform, resolve_head_transform, resolve_head_transform_spec
@@ -3426,7 +3428,8 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
                     and 0 < n_kept_active <= int(_FULL_LOGITS_COMPACT_MAX_KEEP_RATIO * total_kept_rows)
                 )
                 if use_active_head_compact:
-                    kept_mask_flat = unpad_mask_bool[:, slice_indices].reshape(-1)
+                    kept_mask = unpad_mask_bool[:, slice_indices]
+                    kept_mask_flat = kept_mask.reshape(-1)
                     active_idx, inv_idx = _build_active_row_maps_sync_free(kept_mask_flat, n_kept_active)
                     h_active = kept_hidden_states.reshape(total_kept_rows, -1).index_select(0, active_idx)
                     raw_logits = self.lm_head(h_active)
@@ -3464,6 +3467,7 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
                     logits = scatter_active_rows(logits, active_idx, inv_idx, total_kept_rows).view(
                         kept_hidden_states.shape[0], kept_hidden_states.shape[1], -1
                     )
+                    register_zero_padded_logits(logits, kept_mask)
             else:
                 unpad_info.clear()
                 logits = transform.project(self.lm_head, kept_hidden_states)
@@ -3821,12 +3825,6 @@ def warm_softcap_ce_kernels(model: nn.Module) -> None:
     if not torch.cuda.is_available():
         return
     base = base_transformers_model(model)
-    try:
-        transform = resolve_head_transform(base)
-    except (TypeError, ValueError):
-        return
-    if transform.softcap is None or not (0.0 < float(transform.softcap) <= 60.0):
-        return
     head = base.get_output_embeddings()
     w = getattr(head, "weight", None)
     if w is None or w.is_meta or w.ndim != 2 or w.dtype not in (torch.bfloat16, torch.float16, torch.float32):
@@ -3846,14 +3844,28 @@ def warm_softcap_ce_kernels(model: nn.Module) -> None:
     vocab_size = int(w.shape[0])
     if vocab_size < 1:
         return
+    units: list[Callable[[], None]] = []
+    if hints.needs_full_logits is True and hints.uses_head_ce is False:
+
+        def _warm_selective_lsm(dev=device, dt=dtype, v=vocab_size):
+            warm_selective_log_softmax_kernels(dev, dt, v)
+
+        units.append(_warm_selective_lsm)
+
+    try:
+        transform = resolve_head_transform(base)
+    except (TypeError, ValueError):
+        transform = None
+    if transform is None or transform.softcap is None or not (0.0 < float(transform.softcap) <= 60.0):
+        for unit in _rotated_flce_units(units):
+            unit()
+        return
     softcap = float(transform.softcap)
     logit_scale = 1.0 if transform.logit_scale is None else float(transform.logit_scale)
     can_single_pass = softcap <= 45.0 and vocab_size <= (1 << 20) and dtype in (torch.bfloat16, torch.float32)
     warm_ce = hints.uses_head_ce is not False
     warm_frozen = warm_ce and hints.use_peft is not False and can_single_pass
     warm_trainable = warm_ce and (hints.use_peft is not True or not can_single_pass)
-
-    units: list[Callable[[], None]] = []
     if warm_frozen:
         v_sp = min(_SOFTCAP_CE_SINGLE_PASS_BLOCK_SIZE, triton.next_power_of_2(vocab_size))
 

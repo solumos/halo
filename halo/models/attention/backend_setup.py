@@ -9,8 +9,13 @@ import logging
 import os
 import threading
 import weakref
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 
 import torch
+from torch import nn
+from torch.autograd.function import once_differentiable
 from transformers import PreTrainedModel, masking_utils
 from transformers import modeling_flash_attention_utils as flash_utils
 from transformers.integrations import sdpa_attention as _sdpa_mod
@@ -60,9 +65,113 @@ _INT_SEQLEN_MEMO_ATTR = "_halo_int_seqlen_val"
 CUDNN_SDPA_HOPPER_ISSUE = "pytorch/pytorch#196678"
 # The cuDNN whose SM90 SDPA backward is fixed, as ``torch.backends.cudnn.version()`` spells 9.26.0.
 CUDNN_SDPA_HOPPER_FIXED_VERSION = 92600
+WHOLE_BACKBONE_UNPAD_MIN_TOKENS = 256
+WHOLE_BACKBONE_UNPAD_MAX_KEEP_RATIO = 0.90
 
 _async_mask_pool_lock = threading.Lock()
 _async_mask_pinned_pool: dict[int, list[torch.Tensor]] = {}
+_unpad_logits_to_keep: ContextVar[int] = ContextVar("_halo_unpad_logits_to_keep", default=0)
+_unpad_result_info: ContextVar[dict | None] = ContextVar("_halo_unpad_result_info", default=None)
+
+
+@contextmanager
+def scoped_unpad_logits_to_keep(logits_to_keep: int) -> Iterator[dict]:
+    """Scope ``logits_to_keep`` from the causal LM head wrapper so whole-backbone Flash unpadding can verify the first
+    kept predicting position is active across every row on left-padded batches (e.g. Offline GRPO) and report the
+    zero-padded output metadata back to the head wrapper with zero extra syncs."""
+    info: dict = {}
+    t_keep = _unpad_logits_to_keep.set(int(logits_to_keep))
+    t_info = _unpad_result_info.set(info)
+    try:
+        yield info
+    finally:
+        _unpad_result_info.reset(t_info)
+        _unpad_logits_to_keep.reset(t_keep)
+
+
+def get_unpad_logits_to_keep() -> int:
+    """Active ``logits_to_keep`` scoped by the enclosing head wrapper, or ``0`` outside one."""
+    return _unpad_logits_to_keep.get()
+
+
+def record_unpad_result(hidden: torch.Tensor, mask_bool: torch.Tensor, keep_tail: int, n_kept_active: int) -> None:
+    """Publish whole-backbone unpad metadata into the active head-wrapper scope (no-op outside one)."""
+    info = _unpad_result_info.get()
+    if info is not None:
+        info["hidden"] = hidden
+        info["mask_bool"] = mask_bool
+        info["keep_tail"] = keep_tail
+        info["n_kept_active"] = n_kept_active
+
+
+class _UnpadScatter(torch.autograd.Function):
+    """Scatter ``[1, N_real, H]`` back into ``[B, S, H]`` with zero clone in forward and direct gather in backward."""
+
+    @staticmethod
+    def forward(ctx, packed: torch.Tensor, indices: torch.Tensor, batch_size: int, seq_len: int) -> torch.Tensor:
+        ctx.save_for_backward(indices)
+        hidden = packed.shape[-1]
+        out = packed.new_zeros((batch_size * seq_len, hidden))
+        out.index_copy_(0, indices, packed.squeeze(0))
+        return out.view(batch_size, seq_len, hidden)
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_output: torch.Tensor):
+        (indices,) = ctx.saved_tensors
+        grad_packed = grad_output.reshape(-1, grad_output.shape[-1]).index_select(0, indices).unsqueeze(0)
+        return grad_packed, None, None, None
+
+
+def scatter_unpad_hidden(packed: torch.Tensor, indices: torch.Tensor, batch_size: int, seq_len: int) -> torch.Tensor:
+    """Scatter unpadded ``[1, N_real, H]`` activations back into zero-padded ``[B, S, H]``."""
+    return _UnpadScatter.apply(packed, indices, batch_size, seq_len)
+
+
+def gather_unpad_rotary(
+    position_embeddings: tuple[torch.Tensor, torch.Tensor],
+    indices: torch.Tensor,
+    batch_size: int,
+    seq_len: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Gather ``(cos, sin)`` rotary embeddings onto active ``indices`` as ``[1, N_real, D]``."""
+    cos, sin = position_embeddings
+    gathered = []
+    for t in (cos, sin):
+        t3 = t.unsqueeze(0) if t.ndim == 2 else t
+        if t3.shape[0] == 1 and batch_size > 1:
+            t3 = t3.expand(batch_size, seq_len, t3.shape[-1])
+        gathered.append(t3.reshape(batch_size * seq_len, t3.shape[-1]).index_select(0, indices).unsqueeze(0))
+    return gathered[0], gathered[1]
+
+
+def has_only_unpad_safe_subtree_hooks(module: nn.Module) -> bool:
+    """True when ``module`` and all its submodules have no global hooks and only FSDP/distributed hooks (rejecting
+    ``transformers.utils.output_capturing`` and user/profiler hooks that expect ``[B, S, H]``)."""
+    if (
+        nn.modules.module._global_forward_pre_hooks
+        or nn.modules.module._global_forward_hooks
+        or nn.modules.module._global_backward_pre_hooks
+        or nn.modules.module._global_backward_hooks
+    ):
+        return False
+    for sub in module.modules():
+        for table in (
+            sub._forward_hooks,
+            sub._forward_pre_hooks,
+            sub._backward_hooks,
+            sub._backward_pre_hooks,
+        ):
+            for hook in table.values():
+                owner = getattr(hook, "__self__", None)
+                mod = (
+                    getattr(owner, "__module__", None)
+                    or getattr(hook, "__module__", None)
+                    or getattr(type(hook), "__module__", "")
+                )
+                if not (isinstance(mod, str) and mod.startswith(("torch.distributed.", "halo.distributed.fsdp"))):
+                    return False
+    return True
 
 
 def _consume_async_all_ones(attention_mask: torch.Tensor) -> bool | None:

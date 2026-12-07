@@ -42,6 +42,7 @@ from halo.entrypoints.script import (
 )
 from halo.environments.episodes.reasoning_effort import resolve_reasoning_effort
 from halo.environments.rollout_config import VLLM_BACKEND
+from halo.kernels.selective_log_softmax import scoped_fused_selective_log_softmax
 from halo.model_loading.parallel.frozen_models import (
     load_reference_model_for_on_policy_grpo,
     reject_unfit_on_policy_reference,
@@ -421,15 +422,16 @@ def main():
         **args.build_sdpg_kwargs(),
     )
     trainer.export_processing_class = export_processor
-    run_trainer(
-        trainer,
-        context,
-        method_name="RLVR Online GRPO",
-        extra_start_log=[
-            f"Reward functions: {[f.__name__ for f in reward_funcs]}",
-            f"Reward weights: {reward_weights}",
-        ],
-    )
+    with scoped_fused_selective_log_softmax(trainer_cls):
+        run_trainer(
+            trainer,
+            context,
+            method_name="RLVR Online GRPO",
+            extra_start_log=[
+                f"Reward functions: {[f.__name__ for f in reward_funcs]}",
+                f"Reward weights: {reward_weights}",
+            ],
+        )
 
 
 if __name__ == "__main__":

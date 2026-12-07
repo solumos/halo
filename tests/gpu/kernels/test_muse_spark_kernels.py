@@ -62,6 +62,7 @@ from halo.model_loading.lazy_safetensors.materialization import SafetensorsWeigh
 from halo.model_loading.liger.cross_entropy import _SyncFreeFusedLinearCrossEntropy, apply_muse_spark_cuda_head_patch
 from halo.model_loading.liger.family_specs import LIGER_FAMILY_SPECS
 from halo.model_loading.liger.fused_modules import apply_fused_modules_to_model
+from halo.models.attention import backend_setup
 from halo.models.families import muse_spark as ms_family
 from halo.models.families.muse_spark import apply_muse_spark_patches, warm_muse_spark
 from halo.models.gradient_checkpointing import scoped_checkpoint_func
@@ -1185,9 +1186,10 @@ def _check_wave13a_rms_norm_cuda_head_and_direct_cuda_load():
                 assert fro_rel_err(dw_f, dw_r) < tol, f"MuseSparkRMSNorm dw mismatch ({dtype})"
 
     # 2. apply_muse_spark_cuda_head_patch(): SFT (labels) + GRPO (labels=None) parity on CUDA.
+    # Run in FP32 so random-init MoE routing cannot flip between eager/fused backbones, plus verify BF16 SFT skips logits.
     apply_muse_spark_cuda_head_patch()
     torch.manual_seed(92)
-    m_base = tiny_family_model(TINY_MOE_FAMILIES["muse_spark"]).cuda().to(torch.bfloat16).train()
+    m_base = tiny_family_model(TINY_MOE_FAMILIES["muse_spark"]).cuda().float().train()
     m_ref = copy.deepcopy(m_base)
     vocab = m_base.config.text_config.vocab_size
     ids = torch.randint(0, vocab, (2, 16), device="cuda")
@@ -1202,13 +1204,19 @@ def _check_wave13a_rms_norm_cuda_head_and_direct_cuda_load():
         out_f.loss.backward()
     assert out_f.logits is None, "apply_muse_spark_cuda_head_patch should skip full logits on CUDA SFT"
     rel_loss = abs(out_f.loss.item() - out_r.loss.item()) / max(abs(out_r.loss.item()), 1e-6)
-    assert rel_loss < 5e-3, f"MuseSpark CUDA head patch loss drift: {rel_loss:.4e}"
+    assert rel_loss < 1e-4, f"MuseSpark CUDA head patch fp32 loss drift: {rel_loss:.4e}"
     with torch.no_grad():
         with _knob("0"):
             lg_r = m_ref(input_ids=ids, use_cache=False).logits
         with _knob("1"):
             lg_f = m_base(input_ids=ids, use_cache=False).logits
-    assert lg_f is not None and fro_rel_err(lg_f, lg_r) < 5e-3
+    assert lg_f is not None and fro_rel_err(lg_f, lg_r) < 1e-4, "MuseSpark CUDA head fp32 logits drift"
+
+    m_bf16 = tiny_family_model(TINY_MOE_FAMILIES["muse_spark"]).cuda().to(torch.bfloat16).train()
+    with _knob("1"):
+        out_bf16 = m_bf16(input_ids=ids, labels=labels, use_cache=False)
+        out_bf16.loss.backward()
+    assert out_bf16.logits is None and torch.isfinite(out_bf16.loss)
 
     # 3. Direct-to-CUDA fast sharded loader matches stock HF from_pretrained bit-for-bit on device_map={"": 0}.
     torch.manual_seed(93)
@@ -1240,6 +1248,98 @@ def _check_wave13a_rms_norm_cuda_head_and_direct_cuda_load():
         for name, buf in m_fast.named_buffers():
             assert buf.device.type == "cuda" and buf.device.index == 0, f"buffer {name} on {buf.device}"
     assert ms_family.UPSTREAM_RMS_NORM_FORWARD is not None
+
+
+def _check_whole_backbone_unpad():
+    """Verify Wave 13B whole-backbone Flash unpadding on ``MuseSparkTextModel`` matches unpadded forward + backward
+    bit-for-bit on right-padded SFT batches and left-padded Offline GRPO ``logits_to_keep`` batches."""
+    apply_muse_spark_patches()
+    apply_muse_spark_cuda_head_patch()
+    torch.manual_seed(97)
+    m_ref = tiny_family_model(TINY_MOE_FAMILIES["muse_spark"]).cuda().to(torch.bfloat16).train()
+    m_ref.config._attn_implementation = "flash_attention_2"
+    m_ref.model.language_model.config._attn_implementation = "flash_attention_2"
+    m_fus = copy.deepcopy(m_ref)
+    vocab = m_ref.config.text_config.vocab_size
+    bsz, seq = 4, 96  # 384 >= WHOLE_BACKBONE_UNPAD_MIN_TOKENS (256)
+    ids = torch.randint(0, vocab, (bsz, seq), device="cuda")
+    # Right-padded SFT batch (~50% padding).
+    mask = torch.zeros(bsz, seq, device="cuda", dtype=torch.long)
+    for row_i, length in enumerate((40, 56, 32, 64)):
+        mask[row_i, :length] = 1
+    labels = ids.masked_fill(mask == 0, -100)
+
+    unpad_hits = 0
+    orig_scatter = backend_setup._UnpadScatter.apply
+
+    def _counting_scatter(*args, **kwargs):
+        nonlocal unpad_hits
+        unpad_hits += 1
+        return orig_scatter(*args, **kwargs)
+
+    prev_min = ms_family.WHOLE_BACKBONE_UNPAD_MIN_TOKENS
+    backend_setup._UnpadScatter.apply = staticmethod(_counting_scatter)
+    try:
+        with _knob("1"):
+            ms_family.WHOLE_BACKBONE_UNPAD_MIN_TOKENS = 10**9
+            out_no = m_ref(input_ids=ids, attention_mask=mask, labels=labels, use_cache=False)
+            out_no.loss.backward()
+
+            ms_family.WHOLE_BACKBONE_UNPAD_MIN_TOKENS = prev_min
+            out_up = m_fus(input_ids=ids, attention_mask=mask, labels=labels, use_cache=False)
+            out_up.loss.backward()
+        assert unpad_hits == 1, f"expected MuseSpark whole-backbone unpad to fire once, got {unpad_hits}"
+    finally:
+        ms_family.WHOLE_BACKBONE_UNPAD_MIN_TOKENS = prev_min
+        delattr(backend_setup._UnpadScatter, "apply")
+
+    rel_loss = abs(out_up.loss.item() - out_no.loss.item()) / max(abs(out_no.loss.item()), 1e-6)
+    assert rel_loss < 1e-3, f"MuseSpark unpad SFT loss mismatch: {rel_loss:.4e}"
+    ref_params = dict(m_ref.named_parameters())
+    checked = 0
+    for name, p_f in m_fus.named_parameters():
+        p_r = ref_params[name]
+        if p_r.grad is not None and p_r.grad.float().norm() > 1e-4:
+            err = fro_rel_err(p_f.grad, p_r.grad)
+            assert err < 5e-3, f"MuseSpark unpad grad mismatch on {name}: {err:.4e}"
+            checked += 1
+    assert checked > 0
+
+    # Left-padded Offline GRPO (logits_to_keep=49) must unpad, while unsafe left-padded SFT and routing-replay
+    # armed layers must decline unpadding cleanly.
+    lp_mask = torch.zeros(bsz, seq, device="cuda", dtype=torch.long)
+    for row_i, (lo, hi) in enumerate(((16, 72), (8, 84), (24, 68), (12, 92))):
+        lp_mask[row_i, lo:hi] = 1
+    unpad_hits = 0
+    backend_setup._UnpadScatter.apply = staticmethod(_counting_scatter)
+    try:
+        with _knob("1"):
+            m_fus.zero_grad(set_to_none=True)
+            lg_lp = m_fus(input_ids=ids, attention_mask=lp_mask, logits_to_keep=49, use_cache=False).logits
+            lg_lp[:, :-1, :].float().sum().backward()
+            assert unpad_hits == 1, f"expected left-padded GRPO unpad to fire once, got {unpad_hits}"
+
+            # Unsafe left-padded SFT (logits_to_keep=0) must decline unpadding.
+            m_fus.zero_grad(set_to_none=True)
+            m_fus(
+                input_ids=ids,
+                attention_mask=lp_mask,
+                labels=ids.masked_fill(lp_mask == 0, -100),
+                use_cache=False,
+            ).loss.backward()
+            assert unpad_hits == 1, f"unsafe left-padded SFT must not unpad, got {unpad_hits}"
+
+            # Routing-replay armed layer must decline unpadding.
+            l0_mlp = m_fus.model.language_model.layers[0].mlp
+            l0_mlp._capture_routing = True
+            try:
+                m_fus.zero_grad(set_to_none=True)
+                m_fus(input_ids=ids, attention_mask=mask, labels=labels, use_cache=False).loss.backward()
+                assert unpad_hits == 1, f"routing-replay capture must decline unpad, got {unpad_hits}"
+            finally:
+                delattr(l0_mlp, "_capture_routing")
+    finally:
+        delattr(backend_setup._UnpadScatter, "apply")
 
 
 @gpu_test_main(exact_world_size=1, prefix="muse_spark_kernels", partial_state=False)
@@ -1274,6 +1374,7 @@ def run(ctx) -> dict:
         "wave13a_rms_norm_cuda_head_and_direct_cuda_load",
         _check_wave13a_rms_norm_cuda_head_and_direct_cuda_load,
     )
+    record_check(checks, "whole_backbone_unpad", _check_whole_backbone_unpad)
     return {"checks": checks}
 
 

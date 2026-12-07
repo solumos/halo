@@ -31,6 +31,7 @@ from halo.entrypoints.script import (
     run_trainer,
     with_distributed_teardown,
 )
+from halo.kernels.selective_log_softmax import scoped_fused_selective_log_softmax
 from halo.model_loading.parallel.frozen_models import load_frozen_reference_model
 from halo.model_loading.parallel.peft_setup import configure_adapter_training, wraps_in_peft_model
 from halo.models.kernel_warmups import warmup_hints_scope
@@ -274,7 +275,8 @@ def main():
         **distributed_trainer_kwargs(args, parallelism_config, dataset_presharded=dataset_presharded),
     )
     trainer.export_processing_class = export_processor
-    run_trainer(trainer, context, method_name="Offline GRPO")
+    with scoped_fused_selective_log_softmax(OfflineGRPOTrainer._get_per_token_logps):
+        run_trainer(trainer, context, method_name="Offline GRPO")
 
 
 if __name__ == "__main__":

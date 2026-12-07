@@ -1,0 +1,511 @@
+"""Fused 1-pass online-softmax Triton ``selective_log_softmax`` for full-logits GRPO: avoids allocating or saving a
+``[B, T, V]`` log-softmax plane, supports non-contiguous ``logits[:, :-1, :]`` views directly, skips known zero-padded
+rows in O(1) during forward, and skips logit reads / ``exp2`` on zero-gradient padding rows in backward."""
+
+from __future__ import annotations
+
+import contextlib
+import inspect
+import math
+import threading
+import weakref
+from collections.abc import Callable, Iterator
+
+import torch
+import torch.nn.functional as F
+import triton
+import triton.language as tl
+from torch.autograd.function import once_differentiable
+
+from halo.env import env_flag
+from halo.kernels.triton_launch import launch_triton_kernel, try_direct_launch
+
+_BLOCK_SIZE = 4096
+_NUM_WARPS = 8
+_LOG2E = 1.4426950408889634
+_SUPPORTED_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
+
+# Single-slot per-thread registry mapping the most recent zero-padded scattered logits tensor to its [B, L] active mask.
+_zero_padded_logits = threading.local()
+
+
+def uses_fused_selective_log_softmax() -> bool:
+    """Whether the fused Triton ``selective_log_softmax`` path is active."""
+    return env_flag("HALO_FUSED_SELECTIVE_LOG_SOFTMAX", True)
+
+
+def register_zero_padded_logits(logits: torch.Tensor, active_mask_2d: torch.Tensor) -> None:
+    """Record that inactive positions (``~active_mask_2d``) of ``logits`` (``[B, L, V]``) are identically zero so a
+    subsequent ``fused_selective_log_softmax`` on ``logits`` or any sequence slice skips reading those rows."""
+    if logits.ndim != 3 or active_mask_2d.ndim != 2 or active_mask_2d.shape != logits.shape[:2]:
+        return
+    if not logits.is_cuda or active_mask_2d.device != logits.device or logits.stride(-1) != 1:
+        return
+    # Weakref the root storage owner (not a transient .view() wrapper) so downstream slices like
+    # ``logits = logits[:, :-1, :]`` that drop the wrapper keep the owner alive through ``._base``.
+    owner = logits._base if logits._base is not None else logits
+    _zero_padded_logits.entry = (
+        weakref.ref(owner),
+        logits.untyped_storage().data_ptr(),
+        owner._version,
+        logits.storage_offset(),
+        tuple(logits.shape),
+        tuple(logits.stride()),
+        logits.device,
+        logits.dtype,
+        active_mask_2d,
+    )
+
+
+def _resolve_active_mask(logits: torch.Tensor) -> torch.Tensor | None:
+    """Return the aligned ``[B, T]`` bool active-row mask when ``logits`` is an unmodified view of a registered
+    zero-padded logits tensor, else ``None``."""
+    entry = getattr(_zero_padded_logits, "entry", None)
+    if entry is None or logits.ndim != 3:
+        return None
+    ref, ptr, ver, base_off, base_shape, base_stride, base_dev, base_dtype, active_mask = entry
+    base = ref()
+    if (
+        base is None
+        or base._version != ver
+        or logits._version != ver
+        or logits.device != base_dev
+        or logits.dtype != base_dtype
+        or logits.untyped_storage().data_ptr() != ptr
+        or logits.shape[0] != base_shape[0]
+        or logits.shape[2] != base_shape[2]
+        or tuple(logits.stride()) != base_stride
+    ):
+        return None
+    stride_t = base_stride[1]
+    if stride_t <= 0:
+        return None
+    off_delta = logits.storage_offset() - base_off
+    if off_delta < 0 or off_delta % stride_t != 0:
+        return None
+    t_start = off_delta // stride_t
+    t_end = t_start + logits.shape[1]
+    if t_end > base_shape[1]:
+        return None
+    return active_mask[:, t_start:t_end]
+
+
+@triton.jit(do_not_specialize=["seq_len", "stride_b", "stride_t", "vocab_size", "full_end", "log_vocab"])
+def _selective_log_softmax_fwd_kernel(
+    logits_ptr,
+    index_ptr,
+    row_mask_ptr,
+    active_mask_ptr,
+    out_ptr,
+    lse_ptr,
+    seq_len,
+    stride_b,
+    stride_t,
+    vocab_size,
+    full_end,
+    log_vocab,
+    HAS_ROW_MASK: tl.constexpr,
+    HAS_ACTIVE_MASK: tl.constexpr,
+    WRITE_LSE: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    out_dtype = out_ptr.dtype.element_ty
+    if HAS_ROW_MASK:  # noqa: SIM102
+        if tl.load(row_mask_ptr + row) == 0:
+            tl.store(out_ptr + row, tl.full((), 0.0, out_dtype))
+            if WRITE_LSE:
+                tl.store(lse_ptr + row, 0.0)
+            return
+    if HAS_ACTIVE_MASK:  # noqa: SIM102
+        if tl.load(active_mask_ptr + row) == 0:
+            neg_lv = tl.full((), 0.0, tl.float32) - log_vocab
+            tl.store(out_ptr + row, neg_lv.to(out_dtype))
+            if WRITE_LSE:
+                tl.store(lse_ptr + row, log_vocab)
+            return
+
+    b = row // seq_len
+    t = row % seq_len
+    row_ptr = logits_ptr + b * stride_b + t * stride_t
+    offs = tl.arange(0, BLOCK)
+    m = tl.full((), -float("inf"), tl.float32)
+    d = tl.full((), 0.0, tl.float32)
+    for col in range(0, full_end, BLOCK):
+        z = tl.load(row_ptr + col + offs, eviction_policy="evict_first").to(tl.float32)
+        m_cur = tl.max(z, axis=0)
+        m_new = tl.maximum(m, m_cur)
+        scale = tl.where(m == m_new, 1.0, tl.math.exp2((m - m_new) * _LOG2E))
+        z_shift = tl.where(m_new == -float("inf"), -float("inf"), z - m_new)
+        d = d * scale + tl.sum(tl.math.exp2(z_shift * _LOG2E), axis=0)
+        m = m_new
+    if full_end < vocab_size:
+        mask = (full_end + offs) < vocab_size
+        z = tl.load(row_ptr + full_end + offs, mask=mask, other=-float("inf"), eviction_policy="evict_first").to(
+            tl.float32
+        )
+        m_cur = tl.max(z, axis=0)
+        m_new = tl.maximum(m, m_cur)
+        scale = tl.where(m == m_new, 1.0, tl.math.exp2((m - m_new) * _LOG2E))
+        z_shift = tl.where(m_new == -float("inf"), -float("inf"), z - m_new)
+        d = d * scale + tl.sum(tl.math.exp2(z_shift * _LOG2E), axis=0)
+        m = m_new
+
+    lse = m + tl.log(d)
+    y = tl.load(index_ptr + row).to(tl.int64)
+    y_ok = (y >= 0) & (y < vocab_size)
+    z_y = tl.load(row_ptr + y, mask=y_ok, other=0.0).to(tl.float32)
+    tl.store(out_ptr + row, (z_y - lse).to(out_dtype))
+    if WRITE_LSE:
+        tl.store(lse_ptr + row, lse)
+
+
+@triton.jit(do_not_specialize=["seq_len", "stride_b", "stride_t", "vocab_size", "full_end"])
+def _selective_log_softmax_bwd_kernel(
+    grad_out_ptr,
+    logits_ptr,
+    index_ptr,
+    lse_ptr,
+    row_mask_ptr,
+    grad_logits_ptr,
+    seq_len,
+    stride_b,
+    stride_t,
+    vocab_size,
+    full_end,
+    HAS_ROW_MASK: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    out_dtype = grad_logits_ptr.dtype.element_ty
+    drow_ptr = grad_logits_ptr + row * vocab_size
+    offs = tl.arange(0, BLOCK)
+    g = tl.load(grad_out_ptr + row).to(tl.float32)
+    is_dead = g == 0.0
+    if HAS_ROW_MASK:
+        is_dead = is_dead | (tl.load(row_mask_ptr + row) == 0)
+    if is_dead:
+        zeros = tl.zeros((BLOCK,), dtype=out_dtype)
+        for col in range(0, full_end, BLOCK):
+            tl.store(drow_ptr + col + offs, zeros, eviction_policy="evict_first")
+        if full_end < vocab_size:
+            mask = (full_end + offs) < vocab_size
+            tl.store(drow_ptr + full_end + offs, zeros, mask=mask, eviction_policy="evict_first")
+        return
+
+    b = row // seq_len
+    t = row % seq_len
+    row_ptr = logits_ptr + b * stride_b + t * stride_t
+    lse = tl.load(lse_ptr + row)
+    y = tl.load(index_ptr + row).to(tl.int64)
+    for col in range(0, full_end, BLOCK):
+        cols = col + offs
+        z = tl.load(row_ptr + cols, eviction_policy="evict_first").to(tl.float32)
+        p = tl.math.exp2((z - lse) * _LOG2E)
+        dz = tl.where(cols == y, g - g * p, -g * p)
+        tl.store(drow_ptr + cols, dz.to(out_dtype), eviction_policy="evict_first")
+    if full_end < vocab_size:
+        cols = full_end + offs
+        mask = cols < vocab_size
+        z = tl.load(row_ptr + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+        p = tl.math.exp2((z - lse) * _LOG2E)
+        dz = tl.where(cols == y, g - g * p, -g * p)
+        tl.store(drow_ptr + cols, dz.to(out_dtype), mask=mask, eviction_policy="evict_first")
+
+
+def _select_block(vocab_size: int) -> tuple[int, int]:
+    block = min(_BLOCK_SIZE, max(64, triton.next_power_of_2(vocab_size)))
+    warps = _NUM_WARPS if block >= 1024 else 4
+    return block, warps
+
+
+def _selective_log_softmax_fwd_impl(
+    logits: torch.Tensor,
+    index: torch.Tensor,
+    row_mask: torch.Tensor | None,
+    active_mask: torch.Tensor | None,
+    *,
+    write_lse: bool,
+) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor, torch.Tensor]:
+    vocab_size = logits.shape[-1]
+    if logits.ndim == 2:
+        seq_len = logits.shape[0]
+        stride_b = 0
+        stride_t = logits.stride(0)
+        n_rows = seq_len
+    else:
+        seq_len = logits.shape[1]
+        stride_b = logits.stride(0)
+        stride_t = logits.stride(1)
+        n_rows = logits.shape[0] * seq_len
+
+    index_flat = index.contiguous().reshape(-1)
+    has_row_mask = row_mask is not None
+    row_mask_flat = (row_mask != 0).to(torch.uint8).contiguous().reshape(-1) if has_row_mask else index_flat
+    has_active_mask = active_mask is not None
+    active_mask_flat = active_mask.to(torch.uint8).contiguous().reshape(-1) if has_active_mask else index_flat
+
+    out = torch.empty(index.shape, device=logits.device, dtype=logits.dtype)
+    lse = torch.empty(n_rows, device=logits.device, dtype=torch.float32) if write_lse else None
+    lse_arg = lse if lse is not None else out
+
+    block, num_warps = _select_block(vocab_size)
+    full_end = (vocab_size // block) * block
+    log_vocab = math.log(vocab_size)
+    dev_idx = logits.device.index or 0
+    align_or = (
+        (
+            logits.data_ptr()
+            | index_flat.data_ptr()
+            | row_mask_flat.data_ptr()
+            | active_mask_flat.data_ptr()
+            | out.data_ptr()
+            | lse_arg.data_ptr()
+        )
+        & 15
+    ) | ((n_rows | vocab_size | stride_b | stride_t) >> 31)
+    key = (
+        _selective_log_softmax_fwd_kernel,
+        dev_idx,
+        logits.dtype,
+        index_flat.dtype,
+        row_mask_flat.dtype,
+        active_mask_flat.dtype,
+        lse_arg.dtype,
+        has_row_mask,
+        has_active_mask,
+        write_lse,
+        block,
+        num_warps,
+    )
+    args = (
+        logits,
+        index_flat,
+        row_mask_flat,
+        active_mask_flat,
+        out,
+        lse_arg,
+        seq_len,
+        stride_b,
+        stride_t,
+        vocab_size,
+        full_end,
+        log_vocab,
+    )
+    if not try_direct_launch(_selective_log_softmax_fwd_kernel, n_rows, 1, 1, key, dev_idx, align_or, args):
+        launch_triton_kernel(
+            _selective_log_softmax_fwd_kernel,
+            (n_rows,),
+            key,
+            dev_idx,
+            align_or,
+            args,
+            {
+                "HAS_ROW_MASK": has_row_mask,
+                "HAS_ACTIVE_MASK": has_active_mask,
+                "WRITE_LSE": write_lse,
+                "BLOCK": block,
+                "num_warps": num_warps,
+            },
+        )
+    return out, lse, index_flat, row_mask_flat
+
+
+class _FusedSelectiveLogSoftmax(torch.autograd.Function):
+    @staticmethod
+    def forward(
+        ctx,
+        logits: torch.Tensor,
+        index: torch.Tensor,
+        row_mask: torch.Tensor | None,
+        active_mask: torch.Tensor | None,
+    ) -> torch.Tensor:
+        out, lse, index_flat, row_mask_flat = _selective_log_softmax_fwd_impl(
+            logits, index, row_mask, active_mask, write_lse=True
+        )
+        ctx.save_for_backward(logits, index_flat, lse, row_mask_flat)
+        ctx.has_row_mask = row_mask is not None
+        return out
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_out: torch.Tensor):
+        logits, index_flat, lse, row_mask_flat = ctx.saved_tensors
+        has_row_mask = ctx.has_row_mask
+        vocab_size = logits.shape[-1]
+        if logits.ndim == 2:
+            seq_len = logits.shape[0]
+            stride_b = 0
+            stride_t = logits.stride(0)
+            n_rows = seq_len
+        else:
+            seq_len = logits.shape[1]
+            stride_b = logits.stride(0)
+            stride_t = logits.stride(1)
+            n_rows = logits.shape[0] * seq_len
+
+        grad_out_flat = grad_out.contiguous().reshape(-1)
+        grad_logits = torch.empty(logits.shape, device=logits.device, dtype=logits.dtype)
+        block, num_warps = _select_block(vocab_size)
+        full_end = (vocab_size // block) * block
+        dev_idx = logits.device.index or 0
+        align_or = (
+            (
+                grad_out_flat.data_ptr()
+                | logits.data_ptr()
+                | index_flat.data_ptr()
+                | lse.data_ptr()
+                | row_mask_flat.data_ptr()
+                | grad_logits.data_ptr()
+            )
+            & 15
+        ) | ((n_rows | vocab_size | stride_b | stride_t) >> 31)
+        key = (
+            _selective_log_softmax_bwd_kernel,
+            dev_idx,
+            grad_out_flat.dtype,
+            logits.dtype,
+            index_flat.dtype,
+            row_mask_flat.dtype,
+            has_row_mask,
+            block,
+            num_warps,
+        )
+        args = (
+            grad_out_flat,
+            logits,
+            index_flat,
+            lse,
+            row_mask_flat,
+            grad_logits,
+            seq_len,
+            stride_b,
+            stride_t,
+            vocab_size,
+            full_end,
+        )
+        if not try_direct_launch(_selective_log_softmax_bwd_kernel, n_rows, 1, 1, key, dev_idx, align_or, args):
+            launch_triton_kernel(
+                _selective_log_softmax_bwd_kernel,
+                (n_rows,),
+                key,
+                dev_idx,
+                align_or,
+                args,
+                {"HAS_ROW_MASK": has_row_mask, "BLOCK": block, "num_warps": num_warps},
+            )
+        return grad_logits, None, None, None
+
+
+def _fallback_selective_log_softmax(
+    logits: torch.Tensor, index: torch.Tensor, row_mask: torch.Tensor | None = None
+) -> torch.Tensor:
+    if logits.dtype in (torch.float32, torch.float64):
+        selected_logits = torch.gather(logits, dim=-1, index=index.unsqueeze(-1)).squeeze(-1)
+        logsumexp_values = torch.stack([torch.logsumexp(lg, dim=-1) for lg in logits])
+        per_token_logps = selected_logits - logsumexp_values
+    else:
+        per_token_logps = torch.stack(
+            [
+                F.log_softmax(row, dim=-1).gather(-1, idx.unsqueeze(-1)).squeeze(-1)
+                for row, idx in zip(logits, index, strict=False)
+            ]
+        )
+    if row_mask is not None:
+        per_token_logps = per_token_logps.masked_fill(row_mask == 0, 0.0)
+    return per_token_logps
+
+
+def fused_selective_log_softmax(
+    logits: torch.Tensor,
+    index: torch.Tensor,
+    row_mask: torch.Tensor | None = None,
+    *,
+    fallback: Callable[..., torch.Tensor] | None = None,
+) -> torch.Tensor:
+    """Drop-in fused Triton ``selective_log_softmax`` matching TRL's contract (compute-dtype output, optional
+    ``row_mask``), with exact fallback off CUDA or on unsupported shapes/dtypes."""
+    if (
+        uses_fused_selective_log_softmax()
+        and logits.is_cuda
+        and index.device == logits.device
+        and logits.ndim in (2, 3)
+        and index.shape == logits.shape[:-1]
+        and logits.dtype in _SUPPORTED_DTYPES
+        and index.dtype in (torch.int64, torch.int32)
+        and logits.stride(-1) == 1
+        and logits.numel() > 0
+        and logits.shape[-1] > 0
+        and not hasattr(logits, "_local_tensor")
+        and not torch.compiler.is_compiling()
+        and (row_mask is None or (row_mask.device == logits.device and row_mask.shape == index.shape))
+    ):
+        active_mask = _resolve_active_mask(logits)
+        if not (torch.is_grad_enabled() and logits.requires_grad):
+            out, _, _, _ = _selective_log_softmax_fwd_impl(logits, index, row_mask, active_mask, write_lse=False)
+            return out
+        return _FusedSelectiveLogSoftmax.apply(logits, index, row_mask, active_mask)
+    if fallback is not None:
+        return fallback(logits, index) if row_mask is None else fallback(logits, index, row_mask=row_mask)
+    return _fallback_selective_log_softmax(logits, index, row_mask=row_mask)
+
+
+def warm_selective_log_softmax_kernels(device: torch.device, dtype: torch.dtype, vocab_size: int) -> None:
+    """Compile forward and backward Triton ``selective_log_softmax`` kernels (with and without active-mask zero skip)
+    on one tiny synthetic tensor so Step 1 pays zero Triton JIT overhead. Rank-local."""
+    if not uses_fused_selective_log_softmax() or device.type != "cuda" or dtype not in _SUPPORTED_DTYPES:
+        return
+    if vocab_size < 1:
+        return
+    v_warm = min(_BLOCK_SIZE, triton.next_power_of_2(vocab_size))
+    logits = torch.zeros((1, 2, v_warm), device=device, dtype=dtype, requires_grad=True)
+    idx = torch.zeros((1, 2), device=device, dtype=torch.long)
+    out = _FusedSelectiveLogSoftmax.apply(logits, idx, None, None)
+    torch.autograd.grad(out.sum(), (logits,))
+    active = torch.tensor([[True, False]], device=device, dtype=torch.bool)
+    out_a = _FusedSelectiveLogSoftmax.apply(logits, idx, None, active)
+    torch.autograd.grad(out_a.sum(), (logits,))
+    with torch.no_grad():
+        _selective_log_softmax_fwd_impl(logits.detach(), idx, None, None, write_lse=False)
+        _selective_log_softmax_fwd_impl(logits.detach(), idx, None, active, write_lse=False)
+
+
+@contextlib.contextmanager
+def scoped_fused_selective_log_softmax(*targets: Callable | type) -> Iterator[None]:
+    """Rebind TRL's ``selective_log_softmax`` in the module globals of ``targets`` (methods, functions, or trainer
+    classes whose MRO defines ``_get_per_token_logps`` / ``_get_per_token_logps_and_entropies``) to
+    :func:`fused_selective_log_softmax` for the duration of the block, restoring unconditionally on exit."""
+    if not uses_fused_selective_log_softmax():
+        yield
+        return
+    callables: list[Callable] = []
+    for target in targets:
+        if isinstance(target, type):
+            for base in target.__mro__:
+                for attr in ("_get_per_token_logps", "_get_per_token_logps_and_entropies", "_full_logits_logps"):
+                    fn = base.__dict__.get(attr)
+                    if callable(fn):
+                        callables.append(fn)
+        else:
+            callables.append(target)
+    saved: list[tuple[dict, Callable]] = []
+    seen_ids: set[int] = set()
+    for method in callables:
+        fn = inspect.unwrap(getattr(method, "__func__", method))
+        ns = getattr(fn, "__globals__", None)
+        if not isinstance(ns, dict) or id(ns) in seen_ids:
+            continue
+        orig = ns.get("selective_log_softmax")
+        if callable(orig) and getattr(orig, "__module__", "").startswith("trl."):
+            seen_ids.add(id(ns))
+            saved.append((ns, orig))
+
+            def _bound(logits, index, row_mask=None, *, _orig=orig):
+                return fused_selective_log_softmax(logits, index, row_mask=row_mask, fallback=_orig)
+
+            ns["selective_log_softmax"] = _bound
+    try:
+        yield
+    finally:
+        for ns, orig in saved:
+            ns["selective_log_softmax"] = orig

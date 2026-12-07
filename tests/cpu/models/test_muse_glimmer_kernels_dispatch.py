@@ -36,6 +36,7 @@ from halo.model_loading.liger.cross_entropy import (
     fused_head_ce_sum,
 )
 from halo.models import head_transform, kernel_warmups
+from halo.models.attention import backend_setup
 from halo.models.attention.backend_setup import mark_all_ones_mask, warm_fa4_kernels
 from halo.models.attention.layout import TP_OUTPUT_SHARD_SIZE_ATTR
 from halo.models.families import muse_glimmer as family
@@ -478,13 +479,13 @@ def test_warmup_hints_scope_prunes_fa4_varlen_and_vision_and_unpad_scatter_parit
     assert not any(k.varlen for k in cute_scoped.compiled)
     assert not any(not k.causal for k in cute_scoped.compiled)
 
-    # _UnpadScatter forward + backward and _gather_unpad_rotary exactness on left/right padded masks.
+    # _UnpadScatter forward + backward and gather_unpad_rotary exactness on left/right padded masks.
     torch.manual_seed(23)
     mask = torch.tensor([[0, 0, 1, 1, 1, 0], [1, 1, 1, 1, 0, 0]], dtype=torch.long)
     indices = torch.nonzero(mask.reshape(-1), as_tuple=False).flatten()
     x = torch.randn(2, 6, 8, requires_grad=True)
     packed = x.reshape(12, 8).index_select(0, indices).unsqueeze(0)
-    scattered = family._UnpadScatter.apply(packed, indices, 2, 6)
+    scattered = backend_setup.scatter_unpad_hidden(packed, indices, 2, 6)
     expected = x * mask.unsqueeze(-1).float()
     assert torch.equal(scattered, expected)
     cot = torch.randn_like(scattered)
@@ -493,7 +494,7 @@ def test_warmup_hints_scope_prunes_fa4_varlen_and_vision_and_unpad_scatter_parit
 
     cos = torch.randn(1, 6, 4)
     sin = torch.randn(1, 6, 4)
-    cos_u, sin_u = family._gather_unpad_rotary((cos, sin), indices, 2, 6)
+    cos_u, sin_u = backend_setup.gather_unpad_rotary((cos, sin), indices, 2, 6)
     assert cos_u.shape == (1, int(mask.sum()), 4)
     assert torch.equal(cos_u[0, 0], cos[0, 2]) and torch.equal(sin_u[0, 3], sin[0, 0])
 

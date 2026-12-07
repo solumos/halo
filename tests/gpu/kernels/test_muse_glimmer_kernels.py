@@ -10,7 +10,9 @@ import torch
 import torch.nn.functional as F
 from peft import LoraConfig, get_peft_model
 from transformers.models.muse_glimmer.modeling_muse_glimmer import MuseGlimmerTextCenteredRMSNorm
+from trl.trainer.utils import selective_log_softmax as trl_selective_log_softmax
 
+from halo.kernels import selective_log_softmax as slsm_mod
 from halo.kernels.fused_glu import GluCombine
 from halo.kernels.inkling2_glu import fused_sigmoid_gate_mul
 from halo.kernels.muse_glimmer import (
@@ -20,12 +22,18 @@ from halo.kernels.muse_glimmer import (
     scatter_active_rows,
 )
 from halo.kernels.muse_spark import centered_rms_norm, qk_rms_norm_rope_bthd
+from halo.kernels.selective_log_softmax import (
+    fused_selective_log_softmax,
+    register_zero_padded_logits,
+    warm_selective_log_softmax_kernels,
+)
 from halo.model_loading.liger import cross_entropy as liger_ce
 from halo.model_loading.liger.cross_entropy import (
     _SyncFreeFusedLinearCrossEntropy,
     apply_muse_glimmer_cuda_head_patch,
     warm_softcap_ce_kernels,
 )
+from halo.models.attention import backend_setup
 from halo.models.families import muse_glimmer as glimmer_family
 from halo.models.families.muse_glimmer import (
     UPSTREAM_CENTERED_RMS_NORM_FORWARD,
@@ -524,7 +532,7 @@ def _check_whole_backbone_unpad_and_bounded_pred_tokens():
     prev_env = os.environ.get("HALO_MUSE_GLIMMER_KERNELS")
     unpad_hits = 0
     head_compact_hits = 0
-    orig_scatter = glimmer_family._UnpadScatter.apply
+    orig_scatter = backend_setup._UnpadScatter.apply
     orig_head_scatter = liger_ce.scatter_active_rows
 
     def _counting_scatter(*args, **kwargs):
@@ -537,7 +545,7 @@ def _check_whole_backbone_unpad_and_bounded_pred_tokens():
         head_compact_hits += 1
         return orig_head_scatter(*args, **kwargs)
 
-    glimmer_family._UnpadScatter.apply = staticmethod(_counting_scatter)
+    backend_setup._UnpadScatter.apply = staticmethod(_counting_scatter)
     liger_ce.scatter_active_rows = _counting_head_scatter
     try:
         os.environ["HALO_MUSE_GLIMMER_KERNELS"] = "0"
@@ -564,7 +572,7 @@ def _check_whole_backbone_unpad_and_bounded_pred_tokens():
         out_left_sft.loss.backward()
         assert unpad_hits == 1, f"unsafe left-padded SFT must not unpad, got {unpad_hits}"
     finally:
-        delattr(glimmer_family._UnpadScatter, "apply")
+        delattr(backend_setup._UnpadScatter, "apply")
         liger_ce.scatter_active_rows = orig_head_scatter
         if prev_env is None:
             os.environ.pop("HALO_MUSE_GLIMMER_KERNELS", None)
@@ -576,17 +584,17 @@ def _check_whole_backbone_unpad_and_bounded_pred_tokens():
     c_lg = cos_sim(lg_f[active_lg], lg_r[active_lg], label="unpad grpo logits")
     max_lg = (lg_f[active_lg] - lg_r[active_lg]).abs().max().item()
     # Also isolate unpadding alone (kernels=1 with unpad disabled via min_tokens bump) vs unpad enabled.
-    prev_min = glimmer_family._WHOLE_BACKBONE_UNPAD_MIN_TOKENS
+    prev_min = glimmer_family.WHOLE_BACKBONE_UNPAD_MIN_TOKENS
     prev_env_iso = os.environ.get("HALO_MUSE_GLIMMER_KERNELS")
     try:
-        glimmer_family._WHOLE_BACKBONE_UNPAD_MIN_TOKENS = 10**9
+        glimmer_family.WHOLE_BACKBONE_UNPAD_MIN_TOKENS = 10**9
         os.environ["HALO_MUSE_GLIMMER_KERNELS"] = "1"
         with torch.no_grad():
             lg_nounpad = m_ref(input_ids=ids, attention_mask=mask, logits_to_keep=65, use_cache=False).logits[
                 :, :-1, :
             ]
     finally:
-        glimmer_family._WHOLE_BACKBONE_UNPAD_MIN_TOKENS = prev_min
+        glimmer_family.WHOLE_BACKBONE_UNPAD_MIN_TOKENS = prev_min
         if prev_env_iso is None:
             os.environ.pop("HALO_MUSE_GLIMMER_KERNELS", None)
         else:
@@ -875,6 +883,110 @@ def _benchmark_release_shapes():
     )
 
 
+def _check_fused_selective_log_softmax():
+    """Verify Wave 13B 1-pass Triton ``fused_selective_log_softmax`` across bf16/fp16/fp32, non-contiguous slices,
+    release V=202048 tail, ``row_mask``, zero-padded active-mask O(1) skip + version invalidation, and zero-grad
+    padding rows, plus benchmark on Muse Glimmer 30B Offline GRPO shape [8, 768, 202048] (50% padding)."""
+    torch.manual_seed(83)
+    warm_selective_log_softmax_kernels(torch.device("cuda"), torch.bfloat16, V_RELEASE)
+
+    for dtype, v_size in ((torch.float32, 4111), (torch.bfloat16, V_RELEASE), (torch.float16, 8201)):
+        base = torch.randn(2, 17, v_size, device="cuda", dtype=dtype) * 2.0
+        # Zero-pad second half of rows and register active mask (simulates scatter_active_rows).
+        active = torch.ones(2, 17, device="cuda", dtype=torch.bool)
+        active[0, 9:] = False
+        active[1, 11:] = False
+        base = base.masked_fill(~active.unsqueeze(-1), 0.0)
+        idx = torch.randint(0, v_size, (2, 16), device="cuda", dtype=torch.long)
+        cot = torch.randn(2, 16, device="cuda", dtype=dtype) * active[:, :-1].to(dtype)
+
+        x_ref = base.clone().requires_grad_(True)
+        out_ref = trl_selective_log_softmax(x_ref[:, :-1, :], idx)
+        (out_ref * cot).sum().backward()
+
+        x_fus = base.clone().requires_grad_(True)
+        register_zero_padded_logits(x_fus, active)
+        out_fus = fused_selective_log_softmax(x_fus[:, :-1, :], idx)
+        (out_fus * cot).sum().backward()
+
+        tol_fwd = 2e-2 if dtype != torch.float32 else 1e-4
+        tol_bwd = 2e-2 if dtype != torch.float32 else 1e-4
+        assert out_fus.dtype == out_ref.dtype
+        assert (out_fus.float() - out_ref.float()).abs().max().item() < tol_fwd, f"fwd drift ({dtype}, V={v_size})"
+        assert fro_rel_err(x_fus.grad, x_ref.grad) < tol_bwd, f"bwd drift ({dtype}, V={v_size})"
+
+        # Verify weakref survives dropping a transient .view() wrapper (scatter_active_rows(...).view(B, L, V)
+        # followed by logits = logits[:, :-1, :]), matching OfflineGRPOTrainer._get_per_token_logps.
+        active_idx, inv_idx = liger_ce._build_active_row_maps_sync_free(active.reshape(-1), int(active.sum().item()))
+        src_act = base.reshape(-1, v_size).index_select(0, active_idx).detach().requires_grad_(True)
+        scattered_view = scatter_active_rows(src_act, active_idx, inv_idx, active.numel()).view(2, 17, v_size)
+        register_zero_padded_logits(scattered_view, active)
+        scattered_view = scattered_view[:, :-1, :]  # drops transient .view() wrapper
+        resolved_mask = slsm_mod._resolve_active_mask(scattered_view)
+        assert resolved_mask is not None and torch.equal(resolved_mask, active[:, :-1])
+
+        # In-place mutation must invalidate registered active_mask so modified inactive rows are read accurately.
+        x_mut = base.clone()
+        register_zero_padded_logits(x_mut, active)
+        x_mut.add_(1.0)
+        with torch.no_grad():
+            out_mut = fused_selective_log_softmax(x_mut[:, :-1, :], idx)
+            out_mut_ref = trl_selective_log_softmax(x_mut[:, :-1, :], idx)
+        assert (out_mut.float() - out_mut_ref.float()).abs().max().item() < tol_fwd
+
+        # row_mask zeroes masked positions and blocks their gradients.
+        rm = active[:, :-1].long()
+        x_rm_r = base.clone().requires_grad_(True)
+        o_rm_r = trl_selective_log_softmax(x_rm_r[:, :-1, :], idx, row_mask=rm)
+        o_rm_r.sum().backward()
+        x_rm_f = base.clone().requires_grad_(True)
+        o_rm_f = fused_selective_log_softmax(x_rm_f[:, :-1, :], idx, row_mask=rm)
+        o_rm_f.sum().backward()
+        assert torch.equal(o_rm_f[rm == 0], torch.zeros_like(o_rm_f[rm == 0]))
+        assert not x_rm_f.grad[:, :-1, :][rm == 0].any()
+        assert fro_rel_err(x_rm_f.grad, x_rm_r.grad) < tol_bwd
+
+    # Release-shape Offline GRPO benchmark: B=8, T=768, V=202048, ~50% padding.
+    b_g, t_g = 8, 768
+    lg_bench = torch.randn(b_g, t_g + 1, V_RELEASE, device="cuda", dtype=torch.bfloat16)
+    act_bench = torch.zeros(b_g, t_g + 1, device="cuda", dtype=torch.bool)
+    act_bench[:, : t_g // 2] = True
+    lg_bench = lg_bench.masked_fill(~act_bench.unsqueeze(-1), 0.0)
+    idx_bench = torch.randint(0, V_RELEASE, (b_g, t_g), device="cuda", dtype=torch.long)
+    cot_bench = torch.randn(b_g, t_g, device="cuda", dtype=torch.bfloat16) * act_bench[:, :-1].to(torch.bfloat16)
+
+    def _time_slsm(fn, iters=6):
+        for _ in range(2):
+            fn()
+        torch.cuda.synchronize()
+        torch.cuda.reset_peak_memory_stats()
+        s, e = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+        s.record()
+        for _ in range(iters):
+            fn()
+        e.record()
+        torch.cuda.synchronize()
+        return s.elapsed_time(e) / iters, torch.cuda.max_memory_allocated() / 2**20
+
+    def _run_trl():
+        x = lg_bench.detach().requires_grad_(True)
+        out = trl_selective_log_softmax(x[:, :-1, :], idx_bench)
+        (out * cot_bench).sum().backward()
+
+    def _run_fused():
+        x = lg_bench.detach().requires_grad_(True)
+        register_zero_padded_logits(x, act_bench)
+        out = fused_selective_log_softmax(x[:, :-1, :], idx_bench)
+        (out * cot_bench).sum().backward()
+
+    t_trl, m_trl = _time_slsm(_run_trl)
+    t_fus, m_fus = _time_slsm(_run_fused)
+    log(
+        f"  [bench GRPO 8x768x202048 50%pad] selective_log_softmax: "
+        f"trl={t_trl:.2f}ms ({m_trl:.0f}MiB) fused={t_fus:.2f}ms ({m_fus:.0f}MiB) ({t_trl / t_fus:.2f}x)"
+    )
+
+
 @gpu_test_main(exact_world_size=1, prefix="muse_glimmer_kernels")
 def run(ctx) -> dict:
     checks: dict[str, bool] = {}
@@ -887,6 +999,7 @@ def run(ctx) -> dict:
         ("end_to_end_tiny_glimmer_full_and_lora", _check_end_to_end_tiny_glimmer_full_and_lora),
         ("whole_backbone_unpad_and_bounded_pred_tokens", _check_whole_backbone_unpad_and_bounded_pred_tokens),
         ("scatter_active_rows_and_tp_softcap_ce", _check_scatter_active_rows_and_tp_softcap_ce),
+        ("fused_selective_log_softmax", _check_fused_selective_log_softmax),
         ("benchmark_release_shapes", _benchmark_release_shapes),
     ]:
         record_check(checks, name, fn)
