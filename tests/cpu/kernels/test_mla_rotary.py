@@ -11,7 +11,10 @@ from transformers.models.mistral4.modeling_mistral4 import Mistral4Attention
 from triton.backends.compiler import GPUTarget
 from triton.compiler import ASTSource
 
-from halo.kernels.mla_rotary import _mla_qkv_rope_scale_expand_bwd_kernel
+from halo.kernels.mla_rotary import (
+    _mla_qkv_rope_scale_expand_bwd_kernel,
+    _mla_qkv_rope_scale_expand_fwd_kernel,
+)
 from halo.models.families import mistral4 as mistral4_family
 from halo.models.families.mistral4 import patch_mistral4_attention
 from tests.common.repo import probe_findings
@@ -411,7 +414,9 @@ for bsz in (1, 2):
         gk = torch.randn(bsz, S, H, d_nope + d_rope, dtype=torch.bfloat16)
         gv = torch.randn(bsz, S, H, d_v, dtype=torch.bfloat16)
         grads = {}
+        outs = {}
         for unified in (False, True):
+            mla._use_unified_fwd = unified
             mla._use_unified_bwd = unified
             qi = q.clone().requires_grad_(True)
             kvi = kv_b.clone().requires_grad_(True)
@@ -420,10 +425,13 @@ for bsz in (1, 2):
                 qi, kvi, kri, cos, sin, pos,
                 d_nope=d_nope, d_rope=d_rope, d_v=d_v, beta=0.1, orig_max_pe=16384, interleave=interleave,
             )
+            outs[unified] = (oq.detach(), ok.detach(), ov.detach())
             torch.autograd.backward((oq, ok, ov), (gq, gk, gv))
             grads[unified] = (qi.grad, kvi.grad, kri.grad)
+        for a, b in zip(outs[False], outs[True], strict=True):
+            assert torch.equal(a, b), f"unified fwd mismatch bsz={bsz} interleave={interleave}"
         for a, b in zip(grads[False], grads[True], strict=True):
-            assert torch.equal(a, b), f"unified mismatch bsz={bsz} interleave={interleave}"
+            assert torch.equal(a, b), f"unified bwd mismatch bsz={bsz} interleave={interleave}"
 print("MLA_UNIFIED_BWD_PASS")
 """
     assert probe_findings(probe, "MLA_UNIFIED_BWD_PASS") == []
@@ -476,6 +484,56 @@ def test_mla_unified_bwd_sm90_sm100_sm103_zero_spills(capability, skip_dv_copy):
     )
     compiled = triton.compile(src, target=GPUTarget("cuda", capability, 64), options={"num_warps": 8})
     assert ".local" not in compiled.asm["ptx"], f"SM{capability} unified MLA bwd spilled to .local"
+
+
+@pytest.mark.parametrize("capability", [90, 100, 103])
+@pytest.mark.parametrize("zero_copy_v", [True, False], ids=["zero_v", "copy_v"])
+def test_mla_unified_fwd_sm90_sm100_sm103_zero_spills(capability, zero_copy_v):
+    """Mistral 4 unified 1-CTA/token forward (``H=32, 8w``) with coalesced 128-bit rotary stores compiles with 0
+    ``.local`` spills on SM90/100/103."""
+    src = ASTSource(
+        fn=_mla_qkv_rope_scale_expand_fwd_kernel,
+        signature={
+            "q_ptr": "*bf16",
+            "kv_b_ptr": "*bf16",
+            "k_rot_ptr": "*bf16",
+            "cos_ptr": "*bf16",
+            "sin_ptr": "*bf16",
+            "pos_ptr": "*i64",
+            "q_out_ptr": "*bf16",
+            "k_out_ptr": "*bf16",
+            "v_out_ptr": "*bf16",
+            "seq_len": "i32",
+            "kr_b_stride": "i32",
+            "kr_s_stride": "i32",
+            "cos_b_stride": "i32",
+            "cos_s_stride": "i32",
+            "sin_b_stride": "i32",
+            "sin_s_stride": "i32",
+            "pos_b_stride": "i32",
+            "pos_s_stride": "i32",
+            "beta": "fp32",
+            "orig_max_pe": "fp32",
+        },
+        constexprs={
+            "NUM_HEADS": 32,
+            "D_NOPE": 64,
+            "D_ROPE": 64,
+            "D_V": 128,
+            "INTERLEAVE": True,
+            "IN_PLACE_Q": True,
+            "ZERO_COPY_V": zero_copy_v,
+            "SINGLE_BATCH": True,
+            "EVEN_DIMS": True,
+            "HEAD_TILE": 32,
+            "N_HEAD_TILES": 1,
+            "BLOCK_NOPE": 64,
+            "BLOCK_ROPE_HALF": 32,
+            "BLOCK_V": 128,
+        },
+    )
+    compiled = triton.compile(src, target=GPUTarget("cuda", capability, 64), options={"num_warps": 8})
+    assert ".local" not in compiled.asm["ptx"], f"SM{capability} unified MLA fwd spilled to .local"
 
 
 if __name__ == "__main__":
