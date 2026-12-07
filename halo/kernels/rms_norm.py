@@ -1048,10 +1048,9 @@ class _ResidualAddLlamaRmsNorm(torch.autograd.Function):
         x2d = res_out
         _, block_h, base_warps = _launch_shape(hidden)
         has_d_res = grad_res is not None
-        # At H == 4096 (8 elems/thread at 16w), maxnreg=64 guarantees 2 CTAs/SM (32 warps/SM) on Hopper/Blackwell
-        # instead of cliff-dropping to 1 CTA/SM above 64 regs/thread. Leave H > 4096 uncapped (16 elems/thread).
+        # At H >= 4096 with HAS_D_RES=True, 16 warps halves per-thread elements (16 -> 8); holding w_raw in native
+        # dtype keeps live registers <= 64 so 2 CTAs/SM (32 warps/SM) run concurrently without capping maxnreg.
         bwd_warps = 16 if (has_d_res and block_h >= 4096) else base_warps
-        bwd_maxnreg = 64 if (bwd_warps == 16 and block_h == 4096) else None
         rows_per_cta, n_ctas = _bwd_grid(x2d.device, n_rows, 1, bwd_warps, compute_dw)
         dx = torch.empty(res_out.shape, device=x2d.device, dtype=x2d.dtype) if compute_dx else x2d
         dw_part = torch.empty((n_ctas, hidden), device=x2d.device, dtype=torch.float32) if compute_dw else x2d
@@ -1084,7 +1083,7 @@ class _ResidualAddLlamaRmsNorm(torch.autograd.Function):
             compute_dx,
             compute_dw,
             bwd_warps,
-            bwd_maxnreg,
+            None,
         )
         runtime_args = (
             dy2d,
@@ -1102,18 +1101,6 @@ class _ResidualAddLlamaRmsNorm(torch.autograd.Function):
             rows_per_cta,
         )
         if not try_direct_launch(_rms_norm_bwd_1d_kernel, n_ctas, 1, 1, cache_key, dev_idx, align_or, runtime_args):
-            launch_opts = {
-                "BLOCK_H": block_h,
-                "EVEN_H": hidden == block_h,
-                "LLAMA_CAST": True,
-                "OFFSET_ONE": False,
-                "HAS_D_RES": has_d_res,
-                "COMPUTE_DX": compute_dx,
-                "COMPUTE_DW": compute_dw,
-                "num_warps": bwd_warps,
-            }
-            if bwd_maxnreg is not None:
-                launch_opts["maxnreg"] = bwd_maxnreg
             launch_triton_kernel(
                 _rms_norm_bwd_1d_kernel,
                 (n_ctas,),
@@ -1121,7 +1108,16 @@ class _ResidualAddLlamaRmsNorm(torch.autograd.Function):
                 dev_idx,
                 align_or,
                 runtime_args,
-                launch_opts,
+                {
+                    "BLOCK_H": block_h,
+                    "EVEN_H": hidden == block_h,
+                    "LLAMA_CAST": True,
+                    "OFFSET_ONE": False,
+                    "HAS_D_RES": has_d_res,
+                    "COMPUTE_DX": compute_dx,
+                    "COMPUTE_DW": compute_dw,
+                    "num_warps": bwd_warps,
+                },
             )
         d_total = dx if compute_dx else None
         out_dw = _reduce_dw_part(dw_part, w.dtype) if compute_dw else None

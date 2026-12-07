@@ -16,10 +16,10 @@ MAX_FUSED_ROUTING_TOP_K = 16
 _routing_rows_per_cta_override: int | None = None
 
 
-def _routing_rows_per_cta(n_tokens: int) -> int:
+def _routing_rows_per_cta(n_tokens: int, *, backward: bool = False) -> int:
     if _routing_rows_per_cta_override is not None:
         return max(1, _routing_rows_per_cta_override)
-    if n_tokens >= 16384:
+    if backward and n_tokens >= 16384:
         return 8
     if n_tokens >= 4096:
         return 4
@@ -383,7 +383,7 @@ class _FusedMoERouting(torch.autograd.Function):
                 ctx.norm_topk_prob,
                 has_logits,
             )
-            rows_per_cta = _routing_rows_per_cta(n_tokens)
+            rows_per_cta = _routing_rows_per_cta(n_tokens, backward=True)
             n_ctas = (n_tokens + rows_per_cta - 1) // rows_per_cta
             runtime_args = (
                 grad_w_c,

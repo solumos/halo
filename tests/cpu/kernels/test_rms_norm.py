@@ -448,9 +448,9 @@ def test_dual_rms_bwd_hoisted_loads_has_zero_spills(capability):
 
 
 @pytest.mark.parametrize("capability", [90, 100, 103])
-def test_residual_rms_bwd_16w_maxnreg64_has_zero_spills(capability):
-    """Mistral 4 residual-add RMSNorm backward (``H=4096, HAS_D_RES=True, 16w, maxnreg=64``) compiles with 0 ``.local``
-    spills on SM90/100/103 so 2 CTAs/SM (32 warps/SM) run concurrently."""
+def test_residual_rms_bwd_16w_native_w_has_zero_spills(capability):
+    """Mistral 4 residual-add RMSNorm backward (``H=4096, HAS_D_RES=True, 16w``) with native-dtype ``w_raw`` compiles
+    with 0 ``.local`` spills on SM90/100/103."""
     src = ASTSource(
         fn=_rms_norm_bwd_1d_kernel,
         signature={
@@ -478,8 +478,8 @@ def test_residual_rms_bwd_16w_maxnreg64_has_zero_spills(capability):
             "COMPUTE_DW": True,
         },
     )
-    compiled = triton.compile(src, target=GPUTarget("cuda", capability, 64), options={"num_warps": 16, "maxnreg": 64})
-    assert ".local" not in compiled.asm["ptx"], f"SM{capability} 16w/64reg residual_rms bwd spilled to .local"
+    compiled = triton.compile(src, target=GPUTarget("cuda", capability, 64), options={"num_warps": 16})
+    assert ".local" not in compiled.asm["ptx"], f"SM{capability} 16w residual_rms bwd spilled to .local"
 
 
 if __name__ == "__main__":
