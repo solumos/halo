@@ -35,7 +35,7 @@ from halo.log import warn_once
 from halo.models.attention.backend_setup import is_memoized_all_ones_mask, mark_unpacked_position_ids
 from halo.models.attention.selection import flash_attention_deterministic
 from halo.models.gradient_checkpointing import patch_layer_forward
-from halo.models.kernel_warmups import register_kernel_warmup
+from halo.models.kernel_warmups import active_kernel_warmup_scope, register_kernel_warmup
 from halo.models.upstream.upstream_guard import takes_legacy_cache_names, verify_upstream_parameters
 from halo.runtime.ranks import is_global_main_process
 
@@ -499,7 +499,24 @@ def _mla_layouts(model: nn.Module) -> set[tuple]:
             dtypes = (torch.bfloat16,) if _is_bf16_config(module.config) else (torch.bfloat16, torch.float32)
         else:
             dtypes = (weight.dtype,)
+        impl = getattr(module.config, "_attn_implementation", None)
+        direct_flash_ok = (
+            impl in _DIRECT_FLASH_IMPLS
+            and float(getattr(module, "attention_dropout", 0.0) or 0.0) == 0.0
+            and mistral4_modeling.ALL_ATTENTION_FUNCTIONS.get_interface(impl, None) is flash_attention_forward
+            and _direct_flash_backend(impl) is not None
+            and module.qk_head_dim == module.v_head_dim
+            and module.qk_nope_head_dim % 8 == 0
+            and module.v_head_dim % 8 == 0
+        )
+        can_fuse_kv_b = (
+            type(module.kv_b_proj) is nn.Linear
+            and module.kv_b_proj.bias is None
+            and not hasattr(weight, "_local_tensor")
+            and _has_no_hooks(module.kv_b_proj)
+        )
         for compute_dtype in dtypes:
+            always_zero_copy_v = direct_flash_ok and compute_dtype in (torch.bfloat16, torch.float16)
             layouts.add(
                 (
                     weight.device,
@@ -509,6 +526,8 @@ def _mla_layouts(model: nn.Module) -> set[tuple]:
                     module.qk_rope_head_dim,
                     module.v_head_dim,
                     bool(module.config.rope_interleave),
+                    always_zero_copy_v,
+                    can_fuse_kv_b,
                 )
             )
     return layouts
@@ -519,9 +538,33 @@ def warm_mistral4_mla(model: nn.Module) -> None:
     Rank-local, no collectives; no-op with ``HALO_MISTRAL4_MLA_KERNELS=0``."""
     if not uses_mistral4_mla_kernels() or not torch.cuda.is_available():
         return
-    for device, dtype, num_heads, d_nope, d_rope, d_v, interleave in sorted(_mla_layouts(model), key=str):
+    scope = active_kernel_warmup_scope()
+    if scope.batch_size == 1:
+        batch_sizes: tuple[int, ...] = (1,)
+    elif scope.batch_size is not None and scope.batch_size > 1:
+        batch_sizes = (2,)
+    else:
+        batch_sizes = (1, 2)
+    scope_unfused = scope.min_tokens is None or scope.min_tokens < _MIN_FUSED_KV_B_TOKENS
+    scope_fused = scope.max_tokens is None or scope.max_tokens >= _MIN_FUSED_KV_B_TOKENS
+    for device, dtype, num_heads, d_nope, d_rope, d_v, interleave, always_zero_copy_v, can_fuse_kv_b in sorted(
+        _mla_layouts(model), key=str
+    ):
         if dtype in _SUPPORTED_DTYPES and d_rope > 0 and d_rope % 2 == 0 and d_nope > 0 and d_v > 0:
-            warm_mla_rotary_kernels(device, dtype, num_heads, d_nope, d_rope, d_v, interleave)
+            warm_mla_rotary_kernels(
+                device,
+                dtype,
+                num_heads,
+                d_nope,
+                d_rope,
+                d_v,
+                interleave,
+                batch_sizes=batch_sizes,
+                zero_copy_v_choices=(True,) if (always_zero_copy_v and not scope.warm_varlen) else (False, True),
+                warm_unfused=scope_unfused or not can_fuse_kv_b,
+                warm_fused=scope_fused and can_fuse_kv_b,
+                seq_len_is_pow2=scope.seq_len_is_pow2,
+            )
 
 
 @functools.cache
@@ -973,7 +1016,7 @@ def patch_mistral4_model() -> None:
     patch_layer_forward(model_cls, _build_model_forward(model_cls.forward))
 
 
-def _rms_norm_layouts(model: nn.Module) -> set[tuple]:
+def _rms_norm_layouts(model: nn.Module, *, fsdp_bf16_params: bool = False) -> set[tuple]:
     layouts = set()
     fused_norms = set()
     dual_norms = set()
@@ -998,10 +1041,12 @@ def _rms_norm_layouts(model: nn.Module) -> set[tuple]:
             continue
         hidden = weight.shape[0]
         fused = module in fused_norms
-        # fp32_non_ep_params holds fp32 masters while FSDP2 mixed precision casts forward weights to bf16; warm
-        # (bf16, bf16) + (bf16, fp32), and pure (fp32, fp32) only when the config is not bf16.
+        # fp32_non_ep_params holds fp32 masters while FSDP2 mixed precision casts forward weights to bf16; under
+        # scoped FSDP2 bf16 runs only (bf16, bf16) executes, while unscoped/DDP also warms (bf16, fp32).
         if weight.dtype == torch.float32:
-            if bf16_cfg:
+            if bf16_cfg and fsdp_bf16_params:
+                pairs: tuple[tuple[torch.dtype, torch.dtype], ...] = ((torch.bfloat16, torch.bfloat16),)
+            elif bf16_cfg:
                 pairs = ((torch.bfloat16, torch.bfloat16), (torch.bfloat16, torch.float32))
             else:
                 pairs = (
@@ -1016,7 +1061,7 @@ def _rms_norm_layouts(model: nn.Module) -> set[tuple]:
     return layouts
 
 
-def _dual_qkv_a_norm_layouts(model: nn.Module) -> set[tuple]:
+def _dual_qkv_a_norm_layouts(model: nn.Module, *, fsdp_bf16_params: bool = False) -> set[tuple]:
     layouts = set()
     for module in model.modules():
         if not isinstance(module, mistral4_modeling.Mistral4Attention) or module.q_lora_rank is None:
@@ -1026,15 +1071,22 @@ def _dual_qkv_a_norm_layouts(model: nn.Module) -> set[tuple]:
         if w_q is None or w_kv is None or not (w_q.is_cuda and w_kv.is_cuda):
             continue
         if w_q.dtype == torch.float32 or w_kv.dtype == torch.float32:
-            triples = (
-                ((torch.bfloat16, torch.bfloat16, torch.bfloat16), (torch.bfloat16, torch.float32, torch.float32))
-                if _is_bf16_config(module.config)
-                else (
+            bf16_mod = _is_bf16_config(module.config)
+            if bf16_mod and fsdp_bf16_params:
+                triples: tuple[tuple[torch.dtype, torch.dtype, torch.dtype], ...] = (
+                    (torch.bfloat16, torch.bfloat16, torch.bfloat16),
+                )
+            elif bf16_mod:
+                triples = (
+                    (torch.bfloat16, torch.bfloat16, torch.bfloat16),
+                    (torch.bfloat16, torch.float32, torch.float32),
+                )
+            else:
+                triples = (
                     (torch.bfloat16, torch.bfloat16, torch.bfloat16),
                     (torch.bfloat16, torch.float32, torch.float32),
                     (torch.float32, torch.float32, torch.float32),
                 )
-            )
         else:
             triples = ((w_q.dtype, w_q.dtype, w_kv.dtype),)
         for act_dtype, wq_dtype, wkv_dtype in triples:
@@ -1056,9 +1108,14 @@ def warm_mistral4_rms_norm(model: nn.Module) -> None:
     """Compile Triton Llama-RMSNorm, residual-add RMSNorm, and dual Q/KV-norm split kernels."""
     if not uses_triton_llama_rms_norm() or not torch.cuda.is_available():
         return
-    for device, act_dtype, weight_dtype, hidden, fused in sorted(_rms_norm_layouts(model), key=str):
+    scope = active_kernel_warmup_scope()
+    for device, act_dtype, weight_dtype, hidden, fused in sorted(
+        _rms_norm_layouts(model, fsdp_bf16_params=scope.fsdp_bf16_params), key=str
+    ):
         warm_llama_rms_norm_kernels(device, act_dtype, weight_dtype, hidden, fused_residual=fused)
-    for device, act_dtype, wq_dtype, wkv_dtype, d_q, d_kv, d_rot in sorted(_dual_qkv_a_norm_layouts(model), key=str):
+    for device, act_dtype, wq_dtype, wkv_dtype, d_q, d_kv, d_rot in sorted(
+        _dual_qkv_a_norm_layouts(model, fsdp_bf16_params=scope.fsdp_bf16_params), key=str
+    ):
         warm_dual_llama_rms_norm_split_kernels(device, act_dtype, wq_dtype, wkv_dtype, d_q, d_kv, d_rot)
 
 

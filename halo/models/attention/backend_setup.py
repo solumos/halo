@@ -27,6 +27,7 @@ from halo.models.attention.selection import (
     flash_attention_deterministic,
     flash_kernel,
 )
+from halo.models.kernel_warmups import active_kernel_warmup_scope
 from halo.runtime.ranks import is_global_main_process
 
 logger = logging.getLogger(__name__)
@@ -575,9 +576,10 @@ def warm_fa4_kernels(model: PreTrainedModel, *, dtype: torch.dtype, device: torc
         sinks = uses_gpt_oss_sinks(config)
         deterministic = flash_attention_deterministic()
         pack_choices = _fa4_bwd_pack_gqa_choices()
+        scope = active_kernel_warmup_scope()
 
         def _warm(flash_fn, q_shape, kv_shape, *, causal=True, **kw) -> None:
-            q, k, v = (torch.randn(*shape, device=device, dtype=dtype) for shape in (q_shape, kv_shape, kv_shape))
+            q, k, v = (torch.zeros(*shape, device=device, dtype=dtype) for shape in (q_shape, kv_shape, kv_shape))
             call = functools.partial(
                 flash_fn, softmax_scale=q_shape[-1] ** -0.5, causal=causal, deterministic=deterministic, **kw
             )
@@ -593,15 +595,18 @@ def warm_fa4_kernels(model: PreTrainedModel, *, dtype: torch.dtype, device: torc
                     out = call(q, k, v)
                     (out[0] if isinstance(out, tuple) else out).sum().backward()
 
-        dense_fn, varlen_fn = flash_kernel("flash_attention_4", varlen=False), flash_kernel("flash_attention_4")
+        dense_fn = flash_kernel("flash_attention_4", varlen=False)
+        varlen_fn = flash_kernel("flash_attention_4") if scope.warm_varlen else None
+        row_lengths = (seq_len, _FA4_QUERY_TILE_ROWS) if scope.warm_short_rows else (seq_len,)
 
         def _warm_rows(heads, kv_heads, head_dim, *, varlen=True, **kw) -> int:
             """A dense row and two varlen documents (a real ``cu_seqlens``) at each warm-up length; returns how many."""
             calls = 0
-            for length in (seq_len, _FA4_QUERY_TILE_ROWS):
+            use_varlen = varlen and scope.warm_varlen and varlen_fn is not None
+            for length in row_lengths:
                 _warm(dense_fn, (1, length, heads, head_dim), (1, length, kv_heads, head_dim), **kw)
                 calls += 1
-                if varlen:
+                if use_varlen:
                     cu_seqlens = torch.arange(0, 3 * length, length, device=device, dtype=torch.int32)
                     bounds = {"cu_seqlens_q": cu_seqlens, "cu_seqlens_k": cu_seqlens}
                     bounds |= {"max_seqlen_q": length, "max_seqlen_k": length}
@@ -618,15 +623,16 @@ def warm_fa4_kernels(model: PreTrainedModel, *, dtype: torch.dtype, device: torc
             for sink_grad in sink_grads:
                 layer_kwargs = {"softcap": softcap} if softcap else {}
                 if sink_grad is not None:
-                    layer_kwargs["learnable_sink"] = torch.randn(
+                    layer_kwargs["learnable_sink"] = torch.zeros(
                         heads, device=device, dtype=dtype, requires_grad=sink_grad
                     )
                 for window in sorted(layer_windows, key=lambda w: w or 0):
                     kwargs = {**layer_kwargs, **({"window_size": (window - 1, window - 1)} if window else {})}
                     variants += _warm_rows(heads, kv_heads, head_dim, varlen=not softcap, **kwargs)
-        # One image reaches the dense call and several the varlen one, each image alone.
-        for heads, head_dim in sorted(non_causal_attention_calls(model, "flash_attention_4")):
-            variants += _warm_rows(heads, heads, head_dim, causal=False)
+        # One image reaches the dense call and several the varlen one, each image alone; text-only runs skip them.
+        if scope.warm_non_causal:
+            for heads, head_dim in sorted(non_causal_attention_calls(model, "flash_attention_4")):
+                variants += _warm_rows(heads, heads, head_dim, causal=False)
         torch.cuda.synchronize()
         if is_global_main_process():
             logger.info(

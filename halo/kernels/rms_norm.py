@@ -218,13 +218,14 @@ def _rms_norm_bwd_1d_kernel(
     """Persistent-CTA 1-D backward for hidden norms (``H > 512``) and fused residual-add RMSNorm."""
     pid = tl.program_id(0).to(tl.int64)
     cols = tl.arange(0, BLOCK_H)
+    W_IS_FP32: tl.constexpr = w_ptr.dtype.element_ty == tl.float32
     if EVEN_H:
-        w = tl.load(w_ptr + cols).to(tl.float32)
+        w_raw = tl.load(w_ptr + cols)
     else:
         col_mask = cols < hidden
-        w = tl.load(w_ptr + cols, mask=col_mask, other=0.0).to(tl.float32)
-    if OFFSET_ONE:
-        w = w + 1.0
+        w_raw = tl.load(w_ptr + cols, mask=col_mask, other=0.0)
+    if W_IS_FP32 and OFFSET_ONE:
+        w_raw = w_raw + 1.0
     dw_acc = tl.zeros([BLOCK_H], dtype=tl.float32)
     inv_hidden = (1.0 / BLOCK_H) if EVEN_H else (1.0 / hidden)
     start_row = pid * rows_per_cta
@@ -254,6 +255,9 @@ def _rms_norm_bwd_1d_kernel(
             normed = (x * rstd).to(x_raw.dtype).to(tl.float32) if LLAMA_CAST else (x * rstd)
             dw_acc += dy * normed
         if COMPUTE_DX:
+            w = w_raw if W_IS_FP32 else w_raw.to(tl.float32)
+            if (not W_IS_FP32) and OFFSET_ONE:
+                w = w + 1.0
             m = dy * w
             dot = tl.sum(m * x, axis=0)
             dx = (rstd * (m - x * (rstd * rstd * dot * inv_hidden))).to(x_raw.dtype)
@@ -332,7 +336,7 @@ def _rms_norm_bwd_2d_kernel(
             tl.store(dw_part_ptr + pid * hidden + cols, dw_acc, mask=col_mask)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["n_rows", "rows_per_cta"])
 def _dual_llama_rms_norm_split_fwd_kernel(
     x_ptr,
     wq_ptr,
@@ -342,10 +346,12 @@ def _dual_llama_rms_norm_split_fwd_kernel(
     yrot_ptr,
     rstd_q_ptr,
     rstd_kv_ptr,
+    n_rows,
     x_row_stride,
     d_q,
     d_kv,
     d_rot,
+    rows_per_cta,
     eps_q,
     eps_kv,
     BLOCK_Q: tl.constexpr,
@@ -356,62 +362,67 @@ def _dual_llama_rms_norm_split_fwd_kernel(
     EVEN_ROT: tl.constexpr,
     SAVE_RSTD: tl.constexpr,
 ):
-    """Single-row fused split + dual Llama-mode RMSNorm over packed ``[q_a | kv_pass | k_rot]``."""
-    row = tl.program_id(0).to(tl.int64)
-    row_off = row * x_row_stride
-    kv_off = row_off + d_q
-    rot_off = kv_off + d_kv
-
+    """Multi-row fused split + dual Llama-mode RMSNorm over packed ``[q_a | kv_pass | k_rot]`` with hoisted weights."""
+    pid = tl.program_id(0).to(tl.int64)
     cols_q = tl.arange(0, BLOCK_Q)
     cols_kv = tl.arange(0, BLOCK_KV)
     cols_rot = tl.arange(0, BLOCK_ROT)
-    # Issue Q, KV, and ROT global loads upfront before the Q reduction so HBM latency overlaps across all three slices.
     if EVEN_Q:
-        xq_raw = tl.load(x_ptr + row_off + cols_q, eviction_policy="evict_first")
-        wq = tl.load(wq_ptr + cols_q).to(tl.float32)
+        wq_raw = tl.load(wq_ptr + cols_q)
     else:
         mask_q = cols_q < d_q
-        xq_raw = tl.load(x_ptr + row_off + cols_q, mask=mask_q, other=0.0, eviction_policy="evict_first")
-        wq = tl.load(wq_ptr + cols_q, mask=mask_q, other=0.0).to(tl.float32)
+        wq_raw = tl.load(wq_ptr + cols_q, mask=mask_q, other=0.0)
     if EVEN_KV:
-        xkv_raw = tl.load(x_ptr + kv_off + cols_kv, eviction_policy="evict_first")
-        wkv = tl.load(wkv_ptr + cols_kv).to(tl.float32)
+        wkv_raw = tl.load(wkv_ptr + cols_kv)
     else:
         mask_kv = cols_kv < d_kv
-        xkv_raw = tl.load(x_ptr + kv_off + cols_kv, mask=mask_kv, other=0.0, eviction_policy="evict_first")
-        wkv = tl.load(wkv_ptr + cols_kv, mask=mask_kv, other=0.0).to(tl.float32)
-    if EVEN_ROT:
-        rot = tl.load(x_ptr + rot_off + cols_rot, eviction_policy="evict_first")
-    else:
+        wkv_raw = tl.load(wkv_ptr + cols_kv, mask=mask_kv, other=0.0)
+    if not EVEN_ROT:
         mask_rot = cols_rot < d_rot
-        rot = tl.load(x_ptr + rot_off + cols_rot, mask=mask_rot, other=0.0, eviction_policy="evict_first")
 
-    xq = xq_raw.to(tl.float32)
     inv_dq = 1.0 / BLOCK_Q if EVEN_Q else (1.0 / d_q)
-    rstd_q = tl.math.rsqrt(tl.sum(xq * xq, axis=0) * inv_dq + eps_q)
-    if SAVE_RSTD:
-        tl.store(rstd_q_ptr + row, rstd_q)
-    yq = ((xq * rstd_q).to(xq_raw.dtype).to(tl.float32) * wq).to(yq_ptr.dtype.element_ty)
-    if EVEN_Q:
-        tl.store(yq_ptr + row * d_q + cols_q, yq)
-    else:
-        tl.store(yq_ptr + row * d_q + cols_q, yq, mask=mask_q)
-
-    xkv = xkv_raw.to(tl.float32)
     inv_dkv = 1.0 / BLOCK_KV if EVEN_KV else (1.0 / d_kv)
-    rstd_kv = tl.math.rsqrt(tl.sum(xkv * xkv, axis=0) * inv_dkv + eps_kv)
-    if SAVE_RSTD:
-        tl.store(rstd_kv_ptr + row, rstd_kv)
-    ykv = ((xkv * rstd_kv).to(xkv_raw.dtype).to(tl.float32) * wkv).to(ykv_ptr.dtype.element_ty)
-    if EVEN_KV:
-        tl.store(ykv_ptr + row * d_kv + cols_kv, ykv)
-    else:
-        tl.store(ykv_ptr + row * d_kv + cols_kv, ykv, mask=mask_kv)
+    start_row = pid * rows_per_cta
+    end_row = tl.minimum(start_row + rows_per_cta, n_rows)
+    for row in range(start_row, end_row):
+        row_off = row * x_row_stride
+        kv_off = row_off + d_q
+        rot_off = kv_off + d_kv
+        # Issue Q, KV, and ROT global loads upfront before the Q reduction so HBM latency overlaps across slices.
+        if EVEN_Q:
+            xq_raw = tl.load(x_ptr + row_off + cols_q, eviction_policy="evict_first")
+        else:
+            xq_raw = tl.load(x_ptr + row_off + cols_q, mask=mask_q, other=0.0, eviction_policy="evict_first")
+        if EVEN_KV:
+            xkv_raw = tl.load(x_ptr + kv_off + cols_kv, eviction_policy="evict_first")
+        else:
+            xkv_raw = tl.load(x_ptr + kv_off + cols_kv, mask=mask_kv, other=0.0, eviction_policy="evict_first")
+        if EVEN_ROT:
+            rot = tl.load(x_ptr + rot_off + cols_rot, eviction_policy="evict_first")
+            tl.store(yrot_ptr + row * d_rot + cols_rot, rot)
+        else:
+            rot = tl.load(x_ptr + rot_off + cols_rot, mask=mask_rot, other=0.0, eviction_policy="evict_first")
+            tl.store(yrot_ptr + row * d_rot + cols_rot, rot, mask=mask_rot)
 
-    if EVEN_ROT:
-        tl.store(yrot_ptr + row * d_rot + cols_rot, rot)
-    else:
-        tl.store(yrot_ptr + row * d_rot + cols_rot, rot, mask=mask_rot)
+        xq = xq_raw.to(tl.float32)
+        rstd_q = tl.math.rsqrt(tl.sum(xq * xq, axis=0) * inv_dq + eps_q)
+        if SAVE_RSTD:
+            tl.store(rstd_q_ptr + row, rstd_q)
+        yq = ((xq * rstd_q).to(xq_raw.dtype).to(tl.float32) * wq_raw.to(tl.float32)).to(yq_ptr.dtype.element_ty)
+        if EVEN_Q:
+            tl.store(yq_ptr + row * d_q + cols_q, yq)
+        else:
+            tl.store(yq_ptr + row * d_q + cols_q, yq, mask=mask_q)
+
+        xkv = xkv_raw.to(tl.float32)
+        rstd_kv = tl.math.rsqrt(tl.sum(xkv * xkv, axis=0) * inv_dkv + eps_kv)
+        if SAVE_RSTD:
+            tl.store(rstd_kv_ptr + row, rstd_kv)
+        ykv = ((xkv * rstd_kv).to(xkv_raw.dtype).to(tl.float32) * wkv_raw.to(tl.float32)).to(ykv_ptr.dtype.element_ty)
+        if EVEN_KV:
+            tl.store(ykv_ptr + row * d_kv + cols_kv, ykv)
+        else:
+            tl.store(ykv_ptr + row * d_kv + cols_kv, ykv, mask=mask_kv)
 
 
 @triton.jit(do_not_specialize=["n_rows", "rows_per_cta"])
@@ -509,18 +520,28 @@ def _dual_llama_rms_norm_split_bwd_kernel(
                     eviction_policy="evict_first",
                 )
             rstd_kv = tl.load(rstd_kv_ptr + row)
-        if COMPUTE_DX and HAS_DROT:
-            if EVEN_ROT:
-                drot = tl.load(dy_rot_ptr + row * dy_rot_row_stride + cols_rot, eviction_policy="evict_first").to(
-                    dx_dtype
-                )
+        if COMPUTE_DX:
+            dx_rot_off = dx_kv_off + d_kv
+            if HAS_DROT:
+                if EVEN_ROT:
+                    drot = tl.load(dy_rot_ptr + row * dy_rot_row_stride + cols_rot, eviction_policy="evict_first").to(
+                        dx_dtype
+                    )
+                    tl.store(dx_ptr + dx_rot_off + cols_rot, drot)
+                else:
+                    drot = tl.load(
+                        dy_rot_ptr + row * dy_rot_row_stride + cols_rot,
+                        mask=mask_rot,
+                        other=0.0,
+                        eviction_policy="evict_first",
+                    ).to(dx_dtype)
+                    tl.store(dx_ptr + dx_rot_off + cols_rot, drot, mask=mask_rot)
             else:
-                drot = tl.load(
-                    dy_rot_ptr + row * dy_rot_row_stride + cols_rot,
-                    mask=mask_rot,
-                    other=0.0,
-                    eviction_policy="evict_first",
-                ).to(dx_dtype)
+                zero_rot = tl.zeros([BLOCK_ROT], dtype=tl.float32).to(dx_dtype)
+                if EVEN_ROT:
+                    tl.store(dx_ptr + dx_rot_off + cols_rot, zero_rot)
+                else:
+                    tl.store(dx_ptr + dx_rot_off + cols_rot, zero_rot, mask=mask_rot)
 
         if HAS_DQ and (COMPUTE_DX or COMPUTE_DW_Q):
             xq = xq_raw.to(tl.float32)
@@ -561,20 +582,6 @@ def _dual_llama_rms_norm_split_bwd_kernel(
                 tl.store(dx_ptr + dx_kv_off + cols_kv, zero_kv)
             else:
                 tl.store(dx_ptr + dx_kv_off + cols_kv, zero_kv, mask=mask_kv)
-
-        if COMPUTE_DX:
-            dx_rot_off = dx_kv_off + d_kv
-            if HAS_DROT:
-                if EVEN_ROT:
-                    tl.store(dx_ptr + dx_rot_off + cols_rot, drot)
-                else:
-                    tl.store(dx_ptr + dx_rot_off + cols_rot, drot, mask=mask_rot)
-            else:
-                zero_rot = tl.zeros([BLOCK_ROT], dtype=tl.float32).to(dx_dtype)
-                if EVEN_ROT:
-                    tl.store(dx_ptr + dx_rot_off + cols_rot, zero_rot)
-                else:
-                    tl.store(dx_ptr + dx_rot_off + cols_rot, zero_rot, mask=mask_rot)
 
     dw_row_stride = d_q + d_kv
     if COMPUTE_DW_Q:
@@ -625,7 +632,7 @@ def reduce_dw_part(dw_part: torch.Tensor, out_dtype: torch.dtype) -> torch.Tenso
         row0 = dw_part[0]
         return row0 if row0.dtype == out_dtype else row0.to(out_dtype)
     out = torch.empty((width,), device=dw_part.device, dtype=out_dtype)
-    block_w, num_warps = (16, 2) if width >= 1024 else (32, 4)
+    block_w, num_warps = (8, 2) if 1024 <= width <= 2048 else ((16, 2) if width > 2048 else (32, 4))
     gx = (width + block_w - 1) // block_w
     dev_idx = (dw_part.device.index or 0) if dw_part.device.type == "cuda" else -1
     align_or = ((dw_part.data_ptr() | out.data_ptr()) & 15) | ((n_ctas | width) >> 31)
@@ -1229,6 +1236,8 @@ def _dual_llama_rms_norm_split_fwd(
         rstd_q = x2d
         rstd_kv = x2d
     dev_idx = (x2d.device.index or 0) if x2d.device.type == "cuda" else -1
+    rows_per_cta = 8 if n_rows >= 16384 else (4 if n_rows >= 4096 else 1)
+    n_ctas = (n_rows + rows_per_cta - 1) // rows_per_cta
     align_or = (
         (
             x2d.data_ptr()
@@ -1241,7 +1250,7 @@ def _dual_llama_rms_norm_split_fwd(
             | rstd_kv.data_ptr()
         )
         & 15
-    ) | ((n_rows | x_row_stride | d_q | d_kv | d_rot) >> 31)
+    ) | ((n_rows | x_row_stride | d_q | d_kv | d_rot | rows_per_cta) >> 31)
     cache_key = (
         _dual_llama_rms_norm_split_fwd_kernel,
         dev_idx,
@@ -1266,20 +1275,24 @@ def _dual_llama_rms_norm_split_fwd(
         y_rot,
         rstd_q,
         rstd_kv,
+        n_rows,
         x_row_stride,
         d_q,
         d_kv,
         d_rot,
+        rows_per_cta,
         float(eps_q),
         float(eps_kv),
     )
     if not try_direct_launch(
-        _dual_llama_rms_norm_split_fwd_kernel, n_rows, 1, 1, cache_key, dev_idx, align_or, runtime_args
+        _dual_llama_rms_norm_split_fwd_kernel, n_ctas, 1, 1, cache_key, dev_idx, align_or, runtime_args
     ):
-        block_q, block_kv, block_rot, num_warps = _dual_split_launch_shape(d_q, d_kv, d_rot)
+        block_q, block_kv, block_rot, bwd_warps = _dual_split_launch_shape(d_q, d_kv, d_rot)
+        # 1 warp/CTA for <= 1024 widths eliminates inter-warp SMEM bar.sync and enables 128-bit vector loads.
+        fwd_warps = 1 if max(block_q, block_kv, block_rot) <= 1024 else bwd_warps
         launch_triton_kernel(
             _dual_llama_rms_norm_split_fwd_kernel,
-            (n_rows,),
+            (n_ctas,),
             cache_key,
             dev_idx,
             align_or,
@@ -1292,7 +1305,7 @@ def _dual_llama_rms_norm_split_fwd(
                 "EVEN_KV": d_kv == block_kv,
                 "EVEN_ROT": d_rot == block_rot,
                 "SAVE_RSTD": save_rstd,
-                "num_warps": num_warps,
+                "num_warps": fwd_warps,
             },
         )
     return y_q, y_kv, y_rot, rstd_pair

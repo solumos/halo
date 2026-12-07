@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import logging
 import os
 import traceback
@@ -129,9 +130,39 @@ def config_only_parameter_bytes(
     return sum(p.numel() * p.element_size() for p in shell.parameters())
 
 
+def _is_config_only_leaf_ctor(cls: type[nn.Module]) -> bool:
+    """True when ``cls.__init__`` takes only ``(self, config)`` plus an optional ``device`` kwarg."""
+    try:
+        params = list(inspect.signature(cls.__init__).parameters.values())[1:]
+    except (TypeError, ValueError):
+        return False
+    if not params:
+        return False
+    allowed_extra = {"device"}
+    for i, param in enumerate(params):
+        if param.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD):
+            return False
+        if i == 0:
+            if param.name != "config":
+                return False
+        elif param.name not in allowed_extra or param.default is inspect.Parameter.empty:
+            return False
+    return True
+
+
+def _scalar_attrs_match(existing: nn.Module, rebuilt: nn.Module) -> bool:
+    """Verify non-tensor scalar attributes on ``existing`` match ``rebuilt`` so defaulted ctor args cannot drift."""
+    for key, val in existing.__dict__.items():
+        if key.startswith("_") or not isinstance(val, (int, float, bool, str, type(None))):
+            continue
+        if key not in rebuilt.__dict__ or rebuilt.__dict__[key] != val:
+            return False
+    return True
+
+
 def _try_graft_from_leaf_module(model: nn.Module, module_name: str, attrs: list[str]) -> list[str]:
     """Rebuild a parameterless config-backed leaf module (e.g. a rotary embedding) on CPU to materialize its
-    non-persistent buffers without constructing a second full model shell; returns any ``attrs`` still stranded."""
+    non-persistent buffers without constructing a second model shell; returns any ``attrs`` still stranded."""
     module = model.get_submodule(module_name)
     if (
         isinstance(module, PreTrainedModel)
@@ -141,11 +172,21 @@ def _try_graft_from_leaf_module(model: nn.Module, module_name: str, attrs: list[
     ):
         return attrs
     sub_config = getattr(module, "config", None)
+    used_parent_config = False
+    if sub_config is None and module_name and "." in module_name and _is_config_only_leaf_ctor(type(module)):
+        # Some leaf rotary modules (e.g. PixtralRotaryEmbedding) take their immediate owning PreTrainedModel's
+        # config in __init__(self, config) without storing self.config.
+        parent = model.get_submodule(module_name.rsplit(".", 1)[0])
+        if isinstance(parent, PreTrainedModel) and getattr(parent, "config", None) is not None:
+            sub_config = parent.config
+            used_parent_config = True
     if sub_config is None:
         return attrs
     try:
         rebuilt = type(module)(sub_config)
     except Exception:
+        return attrs
+    if used_parent_config and not _scalar_attrs_match(module, rebuilt):
         return attrs
     remaining: list[str] = []
     for attr in attrs:
