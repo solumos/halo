@@ -4266,6 +4266,20 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
                         ),
                     )
                 elif can_defer_softcap and not use_active_head_compact and raw_logits.ndim == 3:
+                    can_consume_dense = (
+                        raw_logits.requires_grad
+                        and raw_logits.is_contiguous()
+                        and not raw_logits.is_leaf
+                        and (
+                            not raw_logits._is_view()
+                            or (
+                                raw_logits._base is not None
+                                and not raw_logits._base.is_leaf
+                                and raw_logits._base.numel() == raw_logits.numel()
+                            )
+                        )
+                        and no_custom_head_hooks
+                    )
                     logits = build_deferred_softcap_logits(
                         raw_logits,
                         logit_scale=transform.logit_scale,
@@ -4273,6 +4287,7 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
                         transform_fn=lambda t, _ls=transform.logit_scale, _sc=transform.softcap: fused_scale_softcap(
                             t, _ls, _sc, inplace=False
                         ),
+                        consume_in_bwd=can_consume_dense,
                     )
                 else:
                     if (
@@ -4709,7 +4724,7 @@ def _collect_softcap_ce_warmup_units(model: nn.Module) -> list[Callable[[], None
     can_single_pass = softcap <= 45.0 and vocab_size <= (1 << 20) and dtype in (torch.bfloat16, torch.float32)
     warm_ce = hints.uses_head_ce is not False
     is_tp_head = _is_tp_sharded_full_head(head)
-    acc_choices = (False,) if hints.return_token_accuracy is False else (False, True)
+    acc_choices = (hints.return_token_accuracy,) if hints.return_token_accuracy is not None else (False, True)
 
     if warm_ce and is_tp_head:
         v_tp = min(_SOFTCAP_CE_BLOCK_SIZE, triton.next_power_of_2(vocab_size))
@@ -4783,14 +4798,15 @@ def _collect_softcap_ce_warmup_units(model: nn.Module) -> list[Callable[[], None
 
             def _warm_tp_inplace(v=v_tp, sc=softcap, ls=logit_scale, dev=device, dt=dtype, accs=acc_choices):
                 y = torch.tensor([LABEL_IGNORE_INDEX, 0, min(1, v - 1), min(2, v - 1)], device=dev, dtype=torch.long)
-                for ret_acc in accs:
-                    for compute_grad in (True, False):
-                        z = torch.zeros((4, v), device=dev, dtype=dt, requires_grad=compute_grad)
-                        loss_sum, _ = _FusedSoftcapCEInplace.apply(
-                            z, y, ls, sc, LABEL_IGNORE_INDEX, ret_acc, compute_grad
-                        )
-                        if compute_grad:
-                            torch.autograd.grad(loss_sum, (z,))
+                pairs = {(ra, cg) for ra in accs for cg in (True, False)}
+                if True in accs:
+                    # Checkpoint recompute runs want_acc=False, compute_grad=True even when return_token_accuracy=True.
+                    pairs.add((False, True))
+                for ret_acc, compute_grad in sorted(pairs):
+                    z = torch.zeros((4, v), device=dev, dtype=dt, requires_grad=compute_grad)
+                    loss_sum, _ = _FusedSoftcapCEInplace.apply(z, y, ls, sc, LABEL_IGNORE_INDEX, ret_acc, compute_grad)
+                    if compute_grad:
+                        torch.autograd.grad(loss_sum, (z,))
 
             units.append(_warm_tp_inplace)
     else:

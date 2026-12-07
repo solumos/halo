@@ -3,6 +3,25 @@
  */
 #include "bpe_utf8.h"
 
+static inline size_t scan_ascii_ws_o200k(const uint8_t *s, size_t p, size_t end, int has_nfc) {
+    size_t q = p, prev_q = p, count = 0, last_nl_end = 0;
+    while (q < end) {
+        uint8_t b = s[q];
+        if (b >= 0x80u) {
+            return bpe_next_pretoken_o200k_tekken_slow(s, p, end, 1, 3, has_nfc);
+        }
+        uint8_t cls = ASCII_CLASS[b];
+        if (!(cls & CC_SPACE)) break;
+        if (cls & CC_NL) last_nl_end = q + 1;
+        prev_q = q;
+        q++;
+        count++;
+    }
+    if (last_nl_end > 0) return last_nl_end;
+    if (q == end) return q;
+    return (count > 1) ? prev_q : q;
+}
+
 static inline size_t next_pretoken_o200k(const uint8_t *s, size_t p, size_t end, int has_nfc) {
     uint8_t c0 = s[p];
     if ((c0 == ' ' || (c0 < 0x80u && ASCII_CLASS[c0] == CC_PUNCT)) && p + 1 < end) {
@@ -65,6 +84,13 @@ static inline size_t next_pretoken_o200k(const uint8_t *s, size_t p, size_t end,
         size_t q = p + 1;
         while (q < end && s[q] == '\n') q++;
         if (__builtin_expect(q >= end || (s[q] < 0x80u && !(ASCII_CLASS[s[q]] & CC_SPACE)), 1)) return q;
+    } else if (c0 < 0x80u && (ASCII_CLASS[c0] & CC_SPACE)) {
+        if ((ASCII_CLASS[c0] & CC_NL) || p + 1 >= end || (s[p + 1] < 0x80u && !is_ascii_letter(s[p + 1]))) {
+            return scan_ascii_ws_o200k(s, p, end, has_nfc);
+        }
+    }
+    if (c0 == ' ' && p + 1 < end && s[p + 1] < 0x80u && (ASCII_CLASS[s[p + 1]] & CC_SPACE)) {
+        return scan_ascii_ws_o200k(s, p, end, has_nfc);
     }
     return bpe_next_pretoken_o200k_tekken_slow(s, p, end, 1, 3, has_nfc);
 }

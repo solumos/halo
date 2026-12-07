@@ -4162,6 +4162,7 @@ def build_muse_spark_warmup_units(
     ep_router_layouts: set[tuple[int, int, int]] | frozenset[tuple[int, int, int]] = frozenset(),
     warm_trainable: bool = True,
     warm_frozen: bool = True,
+    warm_no_grad: bool = True,
     lora_rank: int = 32,
     max_seq_len: int | None = None,
     max_batch_size: int | None = None,
@@ -4171,7 +4172,7 @@ def build_muse_spark_warmup_units(
 
     for hidden, eps in sorted(centered_layouts):
 
-        def _warm_centered(h=hidden, e=eps, wt=warm_trainable, wf=warm_frozen):
+        def _warm_centered(h=hidden, e=eps, wt=warm_trainable, wf=warm_frozen, wng=warm_no_grad):
             x = torch.zeros(1, h, device=device, dtype=dtype, requires_grad=True)
             w = torch.zeros(h, device=device, dtype=weight_dtype, requires_grad=True)
             if wt:
@@ -4180,8 +4181,9 @@ def build_muse_spark_warmup_units(
             if wf:
                 out_frozen_w = centered_rms_norm(x, w.detach(), e)
                 torch.autograd.grad(out_frozen_w, (x,), torch.ones_like(out_frozen_w))
-            with torch.no_grad():
-                centered_rms_norm(x, w, e)
+            if wng:
+                with torch.no_grad():
+                    centered_rms_norm(x, w, e)
 
         units.append(_warm_centered)
 
@@ -4238,7 +4240,14 @@ def build_muse_spark_warmup_units(
             continue
 
         def _warm_attn_res_pre_ffn(
-            h=hidden, temp=temperature, ge=gate_eps, n1=norm1_eps, n2=norm2_eps, wt=warm_trainable, wf=warm_frozen
+            h=hidden,
+            temp=temperature,
+            ge=gate_eps,
+            n1=norm1_eps,
+            n2=norm2_eps,
+            wt=warm_trainable,
+            wf=warm_frozen,
+            wng=warm_no_grad,
         ):
             res = torch.zeros(1, h, device=device, dtype=dtype, requires_grad=True)
             x = torch.zeros(1, h, device=device, dtype=dtype, requires_grad=True)
@@ -4256,14 +4265,17 @@ def build_muse_spark_warmup_units(
                     res.detach(), x, gate.detach(), pw.detach(), temp, ge, n1, n2
                 )
                 torch.autograd.grad((r_f, n_f), (x,), (torch.ones_like(r_f), torch.ones_like(n_f)))
-            with torch.no_grad():
-                rms_norm_residual_gate_centered_norm(res, x, gate, pw, temp, ge, n1, n2)
+            if wng:
+                with torch.no_grad():
+                    rms_norm_residual_gate_centered_norm(res, x, gate, pw, temp, ge, n1, n2)
 
         units.append(_warm_attn_res_pre_ffn)
 
     for hidden, temperature, gate_eps, norm_eps in sorted(fused_ffn_res_layouts):
 
-        def _warm_ffn_res(h=hidden, temp=temperature, ge=gate_eps, ne=norm_eps, wt=warm_trainable, wf=warm_frozen):
+        def _warm_ffn_res(
+            h=hidden, temp=temperature, ge=gate_eps, ne=norm_eps, wt=warm_trainable, wf=warm_frozen, wng=warm_no_grad
+        ):
             res = torch.zeros(1, h, device=device, dtype=dtype, requires_grad=True)
             x = torch.zeros(1, h, device=device, dtype=dtype, requires_grad=True)
             w = torch.zeros(h, device=device, dtype=weight_dtype, requires_grad=True)
@@ -4278,9 +4290,10 @@ def build_muse_spark_warmup_units(
                     res.detach(), x, w.detach(), gate.detach(), temp, ge, ne
                 )
                 torch.autograd.grad(out_frozen_res, (x,), torch.ones_like(out_frozen_res))
-            with torch.no_grad():
-                input_scaled_rms_norm_residual_gate(res, x, w, gate, temp, ge, ne)
-                input_scaled_rms_norm_residual_gate(res, x, w, gate, temp, ge, ne, rstd_slot={})
+            if wng:
+                with torch.no_grad():
+                    input_scaled_rms_norm_residual_gate(res, x, w, gate, temp, ge, ne)
+                    input_scaled_rms_norm_residual_gate(res, x, w, gate, temp, ge, ne, rstd_slot={})
 
         units.append(_warm_ffn_res)
 
@@ -4290,25 +4303,27 @@ def build_muse_spark_warmup_units(
         # into separate rank-rotated units so 8 GPUs compile them in parallel instead of serially on one rank.
         for batch in rope_batches:
 
-            def _warm_qk_rope_b(b=batch, nq=n_q_heads, nk=n_k_heads, hd=head_dim, e=eps):
+            def _warm_qk_rope_b(b=batch, nq=n_q_heads, nk=n_k_heads, hd=head_dim, e=eps, wng=warm_no_grad):
                 cos = torch.ones(1, 1, hd, device=device, dtype=dtype)
                 sin = torch.zeros(1, 1, hd, device=device, dtype=dtype)
                 q = torch.zeros(b, 1, nq, hd, device=device, dtype=dtype, requires_grad=True)
                 k = torch.zeros(b, 1, nk, hd, device=device, dtype=dtype, requires_grad=True)
                 q_out_o, k_out_o = qk_rms_norm_rope_bthd(q, k, cos, sin, e, 1.0, orthogonal_rope=True)
                 torch.autograd.grad((q_out_o, k_out_o), (q, k), (torch.ones_like(q_out_o), torch.ones_like(k_out_o)))
-                with torch.no_grad():
-                    qk_rms_norm_rope_bthd(q, k, cos, sin, e, 1.0, orthogonal_rope=True)
+                if wng:
+                    with torch.no_grad():
+                        qk_rms_norm_rope_bthd(q, k, cos, sin, e, 1.0, orthogonal_rope=True)
 
             units.append(_warm_qk_rope_b)
 
-        def _warm_qk_nope(nq=n_q_heads, nk=n_k_heads, hd=head_dim, e=eps):
+        def _warm_qk_nope(nq=n_q_heads, nk=n_k_heads, hd=head_dim, e=eps, wng=warm_no_grad):
             q = torch.zeros(1, 1, nq, hd, device=device, dtype=dtype, requires_grad=True)
             k = torch.zeros(1, 1, nk, hd, device=device, dtype=dtype, requires_grad=True)
             q_nope, k_nope = qk_rms_norm_rope_bthd(q, k, None, None, e, 1.0)
             torch.autograd.grad((q_nope, k_nope), (q, k), (torch.ones_like(q_nope), torch.ones_like(k_nope)))
-            with torch.no_grad():
-                qk_rms_norm_rope_bthd(q, k, None, None, e, 1.0)
+            if wng:
+                with torch.no_grad():
+                    qk_rms_norm_rope_bthd(q, k, None, None, e, 1.0)
 
         units.append(_warm_qk_nope)
 
@@ -4345,6 +4360,7 @@ def build_muse_spark_warmup_units(
                     e=eps,
                     r=lora_rank,
                     do_bwd=(split_idx == 0 and not warm_trainable),
+                    wng=warm_no_grad,
                 ):
                     q = torch.zeros(1, 1, nq, hd, device=device, dtype=dtype, requires_grad=True)
                     g = torch.zeros(1, 1, nq, hd, device=device, dtype=dtype, requires_grad=True)
@@ -4352,8 +4368,9 @@ def build_muse_spark_warmup_units(
                     out_o, _ = rms_norm_sigmoid_gate_lora_a(q, g, a_w, e, split_h=sh)
                     if do_bwd:
                         torch.autograd.grad(out_o, (q, g), torch.ones_like(out_o))
-                    with torch.no_grad():
-                        rms_norm_sigmoid_gate_lora_a(q, g, a_w, e, split_h=sh)
+                    if wng:
+                        with torch.no_grad():
+                            rms_norm_sigmoid_gate_lora_a(q, g, a_w, e, split_h=sh)
 
                 units.append(_warm_o_lora_split)
 
@@ -4392,6 +4409,7 @@ def warm_muse_spark_kernels(
     ep_router_layouts: set[tuple[int, int, int]] | frozenset[tuple[int, int, int]] = frozenset(),
     warm_trainable: bool = True,
     warm_frozen: bool = True,
+    warm_no_grad: bool = True,
     lora_rank: int = 32,
     max_seq_len: int | None = None,
     max_batch_size: int | None = None,
@@ -4414,6 +4432,7 @@ def warm_muse_spark_kernels(
         ep_router_layouts=ep_router_layouts,
         warm_trainable=warm_trainable,
         warm_frozen=warm_frozen,
+        warm_no_grad=warm_no_grad,
         lora_rank=lora_rank,
         max_seq_len=max_seq_len,
         max_batch_size=max_batch_size,

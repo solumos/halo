@@ -353,12 +353,11 @@ def _check_end_to_end_tiny_glimmer_full_and_lora():
                     )
                     lcfg = LoraConfig(r=4, lora_alpha=8, lora_dropout=0.0, target_modules=regex)
                     m_ref = get_peft_model(m_ref, lcfg)
+                    for n, p in m_ref.named_parameters():
+                        if ".lora_B." in n:
+                            with torch.no_grad():
+                                p.normal_(std=0.05)
                     m_fus = copy.deepcopy(m_ref)
-                    for m in (m_ref, m_fus):
-                        for n, p in m.named_parameters():
-                            if ".lora_B." in n:
-                                with torch.no_grad():
-                                    p.normal_(std=0.05)
                 if gc_reentrant is not None:
                     for m in (m_ref, m_fus):
                         m.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": gc_reentrant})
@@ -1341,6 +1340,88 @@ def _check_fused_selective_log_softmax():
         assert (out_dsc_ng.float() - out_dsc_ref.float()).abs().max().item() < tol_fwd, f"dense sc ng ({dtype})"
         assert fro_rel_err(d_raw_fus.grad, d_raw_ref.grad) < tol_bwd, f"dense sc bwd ({dtype})"
 
+        # 2b) Wave 19A dense deferred softcap consume_in_bwd=True on a real 3D nn.Linear output (which is a view
+        # of a fresh non-leaf matmul output): must eliminate SliceBackward0, reuse raw_logits in place (data_ptr match),
+        # match exact head + input gradients, cancel cleanly on 2nd consumer, and fail loudly on retain_graph=True.
+        head_lin = torch.nn.Linear(32, v_size, bias=False, device="cuda", dtype=dtype)
+        h3_src = torch.randn(2, 17, 32, device="cuda", dtype=dtype)
+        h3_ref = h3_src.clone().requires_grad_(True)
+        head_ref = copy.deepcopy(head_lin)
+        out_dh_ref = trl_selective_log_softmax(
+            fused_scale_softcap(head_ref(h3_ref)[:, :-1, :], LOGIT_SCALE, SOFTCAP), idx, row_mask=rm
+        )
+        (out_dh_ref * cot).sum().backward()
+
+        h3_ip = h3_src.clone().requires_grad_(True)
+        head_ip = copy.deepcopy(head_lin)
+        raw_ip = head_ip(h3_ip)
+        dh_ptrs: list[int] = []
+        raw_ip.register_hook(lambda g: dh_ptrs.append(g.data_ptr()))
+        w_dh_ip = build_deferred_softcap_logits(
+            raw_ip,
+            logit_scale=LOGIT_SCALE,
+            softcap=SOFTCAP,
+            transform_fn=_forbid_transform,
+            consume_in_bwd=True,
+        )
+        out_dh_ip = fused_selective_log_softmax(w_dh_ip[:, :-1, :], idx, row_mask=rm)
+        (out_dh_ip * cot).sum().backward()
+        assert dh_ptrs == [raw_ip.data_ptr()], f"dense deferred consume_in_bwd did not reuse raw_logits ({dtype})"
+        assert (out_dh_ip.float() - out_dh_ref.float()).abs().max().item() < tol_fwd, f"dense ip fwd ({dtype})"
+        assert fro_rel_err(h3_ip.grad, h3_ref.grad) < tol_bwd, f"dense ip dh ({dtype})"
+        assert fro_rel_err(head_ip.weight.grad, head_ref.weight.grad) < tol_bwd, f"dense ip dw ({dtype})"
+
+        # Dense retain_graph=True must fail loudly via saved-tensor version bump.
+        h3_rg = h3_src.clone().requires_grad_(True)
+        raw_rg = head_lin(h3_rg)
+        w_dh_rg = build_deferred_softcap_logits(
+            raw_rg,
+            logit_scale=LOGIT_SCALE,
+            softcap=SOFTCAP,
+            transform_fn=_forbid_transform,
+            consume_in_bwd=True,
+        )
+        dh_rg_loss = (fused_selective_log_softmax(w_dh_rg[:, :-1, :], idx, row_mask=rm) * cot).sum()
+        dh_rg_loss.backward(retain_graph=True)
+        dh_rg_raised = False
+        try:
+            dh_rg_loss.backward()
+        except RuntimeError:
+            dh_rg_raised = True
+        assert dh_rg_raised, f"expected RuntimeError on dense retain_graph=True ({dtype})"
+
+        # Dense 2-consumer must cancel inplace safely and match combined gradients.
+        idx_d2 = torch.randint(0, v_size, idx.shape, device="cuda", dtype=torch.long)
+        cot_d2 = torch.randn_like(cot)
+        h3_2r = h3_src.clone().requires_grad_(True)
+        head_2r = copy.deepcopy(head_lin)
+        raw_2r = fused_scale_softcap(head_2r(h3_2r)[:, :-1, :], LOGIT_SCALE, SOFTCAP)
+        (
+            (trl_selective_log_softmax(raw_2r, idx, row_mask=rm) * cot).sum()
+            + (trl_selective_log_softmax(raw_2r, idx_d2, row_mask=rm) * cot_d2).sum()
+        ).backward()
+
+        h3_2f = h3_src.clone().requires_grad_(True)
+        head_2f = copy.deepcopy(head_lin)
+        raw_2f = head_2f(h3_2f)
+        d2_ptrs: list[int] = []
+        raw_2f.register_hook(lambda g: d2_ptrs.append(g.data_ptr()))
+        w_d2 = build_deferred_softcap_logits(
+            raw_2f,
+            logit_scale=LOGIT_SCALE,
+            softcap=SOFTCAP,
+            transform_fn=_forbid_transform,
+            consume_in_bwd=True,
+        )
+        s_d2 = w_d2[:, :-1, :]
+        (
+            (fused_selective_log_softmax(s_d2, idx, row_mask=rm) * cot).sum()
+            + (fused_selective_log_softmax(s_d2, idx_d2, row_mask=rm) * cot_d2).sum()
+        ).backward()
+        assert d2_ptrs and all(p != raw_2f.data_ptr() for p in d2_ptrs), f"dense 2-consumer aliased ({dtype})"
+        assert fro_rel_err(h3_2f.grad, h3_2r.grad) < tol_bwd, f"dense 2-consumer dh ({dtype})"
+        assert fro_rel_err(head_2f.weight.grad, head_2r.weight.grad) < tol_bwd, f"dense 2-consumer dw ({dtype})"
+
         # 3) Wave 18B consume_in_bwd=True: single consumer reuses compact storage in-place (zero grad_compact alloc),
         # while a 2nd consumer automatically cancels in-place and produces exact combined gradients.
         ip_in = c_src_data.clone().requires_grad_(True)
@@ -1580,6 +1661,9 @@ def _check_pread_col_slice_to_cuda() -> None:
             ):
                 _dt, shape, rel_start, _rel_end = hdr.entries[key]
                 abs_off = hdr.data_base + rel_start
+                # Also verify pipelined multi-chunk pread_to_cuda (> 32 MiB) bit-exactness.
+                got_full = h2d.pread_to_cuda(fd, abs_off, shape, torch.bfloat16, dst_dtype)
+                assert torch.equal(got_full, ref.to(device="cuda:0", dtype=dst_dtype)), f"full {key} dst={dst_dtype}"
                 rows, cols = shape
                 half = cols // 2
                 for rank in (0, 1):

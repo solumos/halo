@@ -25,7 +25,7 @@ from halo.kernels.triton_launch import launch_triton_kernel, try_direct_launch
 
 _BLOCK_SIZE = 4096
 _NUM_WARPS = 8
-_LOG2E = 1.4426950408889634
+_LOG2E = tl.constexpr(1.4426950408889634)
 _SUPPORTED_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 
 # Single-slot per-thread registry mapping the most recent zero-padded scattered logits tensor to its [B, L] active mask.
@@ -237,6 +237,8 @@ def _selective_log_softmax_fwd_kernel(
         "seq_len",
         "stride_b",
         "stride_t",
+        "dstride_b",
+        "dstride_t",
         "vocab_size",
         "full_end",
         "logit_scale",
@@ -254,6 +256,8 @@ def _selective_log_softmax_bwd_kernel(
     seq_len,
     stride_b,
     stride_t,
+    dstride_b,
+    dstride_t,
     vocab_size,
     full_end,
     logit_scale,
@@ -265,7 +269,9 @@ def _selective_log_softmax_bwd_kernel(
 ):
     row = tl.program_id(0).to(tl.int64)
     out_dtype = grad_logits_ptr.dtype.element_ty
-    drow_ptr = grad_logits_ptr + row * vocab_size
+    b = row // seq_len
+    t = row % seq_len
+    drow_ptr = grad_logits_ptr + b * dstride_b + t * dstride_t
     offs = tl.arange(0, BLOCK)
     g = tl.load(grad_out_ptr + row).to(tl.float32)
     is_dead = g == 0.0
@@ -280,8 +286,6 @@ def _selective_log_softmax_bwd_kernel(
             tl.store(drow_ptr + full_end + offs, zeros, mask=mask, eviction_policy="evict_first")
         return
 
-    b = row // seq_len
-    t = row % seq_len
     row_ptr = logits_ptr + b * stride_b + t * stride_t
     lse = tl.load(lse_ptr + row)
     lse_log2 = lse * _LOG2E
@@ -294,10 +298,15 @@ def _selective_log_softmax_bwd_kernel(
         if HAS_SOFTCAP:
             th = _fast_tanh(z_raw * inv_scale_cap)
             p = tl.math.exp2(softcap_log2 * th - lse_log2)
-            dz = tl.where(cols == y, g_scale - g_scale * p, -g_scale * p) * (1.0 - th * th)
+            dz = -g_scale * p
+            if (y >= col) & (y < col + BLOCK):
+                dz = tl.where(cols == y, dz + g_scale, dz)
+            dz = dz * (1.0 - th * th)
         else:
             p = tl.math.exp2((z_raw - lse) * _LOG2E)
-            dz = tl.where(cols == y, g - g * p, -g * p)
+            dz = -g * p
+            if (y >= col) & (y < col + BLOCK):
+                dz = tl.where(cols == y, dz + g, dz)
         tl.store(drow_ptr + cols, dz.to(out_dtype), eviction_policy="evict_first")
     if full_end < vocab_size:
         cols = full_end + offs
@@ -306,10 +315,15 @@ def _selective_log_softmax_bwd_kernel(
         if HAS_SOFTCAP:
             th = _fast_tanh(z_raw * inv_scale_cap)
             p = tl.math.exp2(softcap_log2 * th - lse_log2)
-            dz = tl.where(cols == y, g_scale - g_scale * p, -g_scale * p) * (1.0 - th * th)
+            dz = -g_scale * p
+            if (y >= full_end) & (y < vocab_size):
+                dz = tl.where(cols == y, dz + g_scale, dz)
+            dz = dz * (1.0 - th * th)
         else:
             p = tl.math.exp2((z_raw - lse) * _LOG2E)
-            dz = tl.where(cols == y, g - g * p, -g * p)
+            dz = -g * p
+            if (y >= full_end) & (y < vocab_size):
+                dz = tl.where(cols == y, dz + g, dz)
         tl.store(drow_ptr + cols, dz.to(out_dtype), mask=mask, eviction_policy="evict_first")
 
 
@@ -433,9 +447,13 @@ class _FusedSelectiveLogSoftmax(torch.autograd.Function):
         logit_scale: float = 1.0,
         softcap: float = 0.0,
         has_softcap: bool = False,
+        t_start: int = 0,
+        t_end: int = -1,
+        inplace_state: _InplaceBwdState | None = None,
     ) -> torch.Tensor:
+        logits_view = logits[:, t_start:t_end, :] if t_end >= 0 else logits
         out, lse, index_flat, row_mask_flat = _selective_log_softmax_fwd_impl(
-            logits,
+            logits_view,
             index,
             row_mask,
             active_mask,
@@ -449,6 +467,11 @@ class _FusedSelectiveLogSoftmax(torch.autograd.Function):
         ctx.logit_scale = logit_scale
         ctx.softcap = softcap
         ctx.has_softcap = has_softcap
+        ctx.t_start = t_start
+        ctx.t_end = t_end
+        ctx.inplace_state = (
+            inplace_state if (inplace_state is not None and logits.data_ptr() == inplace_state.data_ptr) else None
+        )
         return out
 
     @staticmethod
@@ -459,74 +482,114 @@ class _FusedSelectiveLogSoftmax(torch.autograd.Function):
         has_softcap = ctx.has_softcap
         logit_scale = ctx.logit_scale
         softcap = ctx.softcap
+        t_start = ctx.t_start
+        t_end = ctx.t_end
         inv_scale_cap = (logit_scale / softcap) if has_softcap else 0.0
         vocab_size = logits.shape[-1]
-        if logits.ndim == 2:
-            seq_len = logits.shape[0]
-            stride_b = 0
-            stride_t = logits.stride(0)
-            n_rows = seq_len
-        else:
-            seq_len = logits.shape[1]
-            stride_b = logits.stride(0)
-            stride_t = logits.stride(1)
-            n_rows = logits.shape[0] * seq_len
-
         grad_out_flat = grad_out.contiguous().reshape(-1)
-        grad_logits = torch.empty(logits.shape, device=logits.device, dtype=logits.dtype)
-        block, num_warps = _select_block(vocab_size)
-        full_end = (vocab_size // block) * block
-        dev_idx = logits.device.index or 0
-        align_or = (
-            (
-                grad_out_flat.data_ptr()
-                | logits.data_ptr()
-                | index_flat.data_ptr()
-                | lse.data_ptr()
-                | row_mask_flat.data_ptr()
-                | grad_logits.data_ptr()
-            )
-            & 15
-        ) | ((n_rows | vocab_size | stride_b | stride_t) >> 31)
-        key = (
-            _selective_log_softmax_bwd_kernel,
-            dev_idx,
-            grad_out_flat.dtype,
-            logits.dtype,
-            index_flat.dtype,
-            row_mask_flat.dtype,
-            has_row_mask,
-            has_softcap,
-            block,
-            num_warps,
-        )
-        args = (
-            grad_out_flat,
-            logits,
-            index_flat,
-            lse,
-            row_mask_flat,
-            grad_logits,
-            seq_len,
-            stride_b,
-            stride_t,
-            vocab_size,
-            full_end,
-            logit_scale,
-            inv_scale_cap,
-            softcap,
-        )
-        if not try_direct_launch(_selective_log_softmax_bwd_kernel, n_rows, 1, 1, key, dev_idx, align_or, args):
-            launch_triton_kernel(
+
+        if t_end >= 0:
+            full_seq = logits.shape[1]
+            inplace_state = ctx.inplace_state
+            if (
+                inplace_state is not None
+                and inplace_state.allowed
+                and logits.is_contiguous()
+                and logits.data_ptr() == inplace_state.data_ptr
+            ):
+                inplace_state.allowed = False
+                inplace_state.consumed = True
+                grad_logits = logits.detach()
+                grad_logits[:0].zero_()
+            else:
+                grad_logits = torch.empty_like(logits)
+            if t_start > 0:
+                grad_logits[:, :t_start, :].zero_()
+            if t_end < full_seq:
+                grad_logits[:, t_end:, :].zero_()
+            logits_view = logits[:, t_start:t_end, :]
+            grad_view = grad_logits[:, t_start:t_end, :]
+            seq_len = logits_view.shape[1]
+            stride_b = logits_view.stride(0)
+            stride_t = logits_view.stride(1)
+            dstride_b = grad_view.stride(0)
+            dstride_t = grad_view.stride(1)
+            n_rows = logits_view.shape[0] * seq_len
+        else:
+            logits_view = logits
+            grad_logits = torch.empty(logits.shape, device=logits.device, dtype=logits.dtype)
+            grad_view = grad_logits
+            if logits.ndim == 2:
+                seq_len = logits.shape[0]
+                stride_b = 0
+                stride_t = logits.stride(0)
+                dstride_b = 0
+                dstride_t = grad_view.stride(0)
+                n_rows = seq_len
+            else:
+                seq_len = logits.shape[1]
+                stride_b = logits.stride(0)
+                stride_t = logits.stride(1)
+                dstride_b = grad_view.stride(0)
+                dstride_t = grad_view.stride(1)
+                n_rows = logits.shape[0] * seq_len
+
+        if n_rows > 0:
+            block, num_warps = _select_block(vocab_size)
+            full_end = (vocab_size // block) * block
+            dev_idx = logits.device.index or 0
+            align_or = (
+                (
+                    grad_out_flat.data_ptr()
+                    | logits_view.data_ptr()
+                    | index_flat.data_ptr()
+                    | lse.data_ptr()
+                    | row_mask_flat.data_ptr()
+                    | grad_view.data_ptr()
+                )
+                & 15
+            ) | ((n_rows | vocab_size | stride_b | stride_t | dstride_b | dstride_t) >> 31)
+            key = (
                 _selective_log_softmax_bwd_kernel,
-                (n_rows,),
-                key,
                 dev_idx,
-                align_or,
-                args,
-                {"HAS_ROW_MASK": has_row_mask, "HAS_SOFTCAP": has_softcap, "BLOCK": block, "num_warps": num_warps},
+                grad_out_flat.dtype,
+                logits_view.dtype,
+                index_flat.dtype,
+                row_mask_flat.dtype,
+                has_row_mask,
+                has_softcap,
+                block,
+                num_warps,
             )
-        return grad_logits, None, None, None, None, None, None
+            args = (
+                grad_out_flat,
+                logits_view,
+                index_flat,
+                lse,
+                row_mask_flat,
+                grad_view,
+                seq_len,
+                stride_b,
+                stride_t,
+                dstride_b,
+                dstride_t,
+                vocab_size,
+                full_end,
+                logit_scale,
+                inv_scale_cap,
+                softcap,
+            )
+            if not try_direct_launch(_selective_log_softmax_bwd_kernel, n_rows, 1, 1, key, dev_idx, align_or, args):
+                launch_triton_kernel(
+                    _selective_log_softmax_bwd_kernel,
+                    (n_rows,),
+                    key,
+                    dev_idx,
+                    align_or,
+                    args,
+                    {"HAS_ROW_MASK": has_row_mask, "HAS_SOFTCAP": has_softcap, "BLOCK": block, "num_warps": num_warps},
+                )
+        return grad_logits, None, None, None, None, None, None, None, None, None
 
 
 @triton.jit(do_not_specialize=["vocab_size", "full_end", "log_vocab", "inv_scale_cap", "softcap"])
@@ -689,10 +752,15 @@ def _compact_selective_log_softmax_bwd_kernel(
         if HAS_SOFTCAP:
             th = _fast_tanh(z_raw * inv_scale_cap)
             p = tl.math.exp2(softcap_log2 * th - lse_log2)
-            dz = tl.where(cols == y, g_scale - g_scale * p, -g_scale * p) * (1.0 - th * th)
+            dz = -g_scale * p
+            if (y >= col) & (y < col + BLOCK):
+                dz = tl.where(cols == y, dz + g_scale, dz)
+            dz = dz * (1.0 - th * th)
         else:
             p = tl.math.exp2((z_raw - lse) * _LOG2E)
-            dz = tl.where(cols == y, g - g * p, -g * p)
+            dz = -g * p
+            if (y >= col) & (y < col + BLOCK):
+                dz = tl.where(cols == y, dz + g, dz)
         tl.store(drow_ptr + cols, dz.to(out_dtype), eviction_policy="evict_first")
     if full_end < vocab_size:
         cols = full_end + offs
@@ -701,10 +769,15 @@ def _compact_selective_log_softmax_bwd_kernel(
         if HAS_SOFTCAP:
             th = _fast_tanh(z_raw * inv_scale_cap)
             p = tl.math.exp2(softcap_log2 * th - lse_log2)
-            dz = tl.where(cols == y, g_scale - g_scale * p, -g_scale * p) * (1.0 - th * th)
+            dz = -g_scale * p
+            if (y >= full_end) & (y < vocab_size):
+                dz = tl.where(cols == y, dz + g_scale, dz)
+            dz = dz * (1.0 - th * th)
         else:
             p = tl.math.exp2((z_raw - lse) * _LOG2E)
-            dz = tl.where(cols == y, g - g * p, -g * p)
+            dz = -g * p
+            if (y >= full_end) & (y < vocab_size):
+                dz = tl.where(cols == y, dz + g, dz)
         tl.store(drow_ptr + cols, dz.to(out_dtype), mask=mask, eviction_policy="evict_first")
 
 
@@ -1216,11 +1289,28 @@ def build_deferred_softcap_logits(
     logit_scale: float | None,
     softcap: float,
     transform_fn: Callable[[torch.Tensor], torch.Tensor],
+    consume_in_bwd: bool = False,
 ) -> _CompactLogits:
     """Wrap dense raw logits ``[B, L, V]`` so :func:`fused_selective_log_softmax` fuses ``(logit_scale, softcap)`` in
-    one pass without materializing intermediate transformed logits or softcap backward buffers."""
+    one pass without materializing intermediate transformed logits or softcap backward buffers. When
+    ``consume_in_bwd=True`` (fresh unaliased 3D ``nn.Linear`` output or its full-size contiguous view), single-consumer
+    backward overwrites ``raw_logits`` in place and bypasses ``SliceBackward0``."""
     if not (float(softcap) > 0.0):
         raise ValueError(f"build_deferred_softcap_logits requires softcap > 0, got {softcap!r}")
+    allow_inplace = bool(
+        consume_in_bwd
+        and raw_logits.requires_grad
+        and raw_logits.is_contiguous()
+        and not raw_logits.is_leaf
+        and (
+            not raw_logits._is_view()
+            or (
+                raw_logits._base is not None
+                and not raw_logits._base.is_leaf
+                and raw_logits._base.numel() == raw_logits.numel()
+            )
+        )
+    )
     return _CompactLogits(
         raw_logits,
         None,
@@ -1231,6 +1321,9 @@ def build_deferred_softcap_logits(
         logit_scale=logit_scale,
         softcap=softcap,
         transform_fn=transform_fn,
+        inplace_state=_InplaceBwdState(allowed=True, claimed=False, data_ptr=raw_logits.data_ptr())
+        if allow_inplace
+        else None,
     )
 
 
@@ -1284,6 +1377,12 @@ def fused_selective_log_softmax(
             and (row_mask is None or (row_mask.device == compact.device and row_mask.shape == index.shape))
         ):
             if logits._inv_idx_2d is not None and logits._active_idx is not None:
+                inplace_state = logits._inplace_state
+                if inplace_state is not None and inplace_state.consumed:
+                    raise RuntimeError(
+                        "Cannot run fused_selective_log_softmax on _CompactLogits after backward consumed its "
+                        "buffer in place."
+                    )
                 inv_slice = logits._inv_idx_2d[:, logits._t_start : logits._t_end]
                 if not (torch.is_grad_enabled() and compact.requires_grad):
                     out, _, _, _ = _compact_selective_log_softmax_fwd_impl(
@@ -1297,13 +1396,7 @@ def fused_selective_log_softmax(
                         has_softcap=has_softcap,
                     )
                     return out
-                inplace_state = logits._inplace_state
                 if inplace_state is not None:
-                    if inplace_state.consumed:
-                        raise RuntimeError(
-                            "Cannot run fused_selective_log_softmax on _CompactLogits after backward consumed its "
-                            "buffer in place."
-                        )
                     if inplace_state.claimed:
                         inplace_state.allowed = False
                         inplace_state = None
@@ -1324,8 +1417,14 @@ def fused_selective_log_softmax(
                     inplace_state,
                 )
             if compact.ndim == 3 and compact.stride(-1) == 1:
-                sliced = compact[:, logits._t_start : logits._t_end, :]
+                inplace_state = logits._inplace_state
+                if inplace_state is not None and inplace_state.consumed:
+                    raise RuntimeError(
+                        "Cannot run fused_selective_log_softmax on _CompactLogits after backward consumed its "
+                        "buffer in place."
+                    )
                 if not (torch.is_grad_enabled() and compact.requires_grad):
+                    sliced = compact[:, logits._t_start : logits._t_end, :]
                     out, _, _, _ = _selective_log_softmax_fwd_impl(
                         sliced,
                         index,
@@ -1337,8 +1436,23 @@ def fused_selective_log_softmax(
                         has_softcap=has_softcap,
                     )
                     return out
+                if inplace_state is not None:
+                    if inplace_state.claimed:
+                        inplace_state.allowed = False
+                        inplace_state = None
+                    else:
+                        inplace_state.claimed = True
                 return _FusedSelectiveLogSoftmax.apply(
-                    sliced, index, row_mask, None, logit_scale, softcap, has_softcap
+                    compact,
+                    index,
+                    row_mask,
+                    None,
+                    logit_scale,
+                    softcap,
+                    has_softcap,
+                    logits._t_start,
+                    logits._t_end,
+                    inplace_state,
                 )
         logits = logits._materialize()
     if (

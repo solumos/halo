@@ -1,5 +1,5 @@
 /*
- * AVX2/SSE2 added-token & UTF-8 document scanner compiled at -O1 -march=native.
+ * AVX2/SSE2 added-token & UTF-8 document scanner compiled at -O2 -march=native.
  */
 #include "bpe_utf8.h"
 
@@ -125,12 +125,31 @@ int bpe_scan_document(
 #if defined(HALO_BPE_AVX2)
         if (!is_sp && n_starts == 1) {
             if (use_2b_prefix) {
-                while (i + 33 <= len) {
+                int hit_2b = 0;
+                while (i + 65 <= len) {
                     bpe_v32c v0 = bpe_v32_loadu(s + i);
                     bpe_v32c v1 = bpe_v32_loadu(s + i + 1);
-                    unsigned mask = bpe_v32_movemask(v0 | ((v0 == va0) & (v1 == vb1)));
-                    if (mask != 0u) { i += (size_t)__builtin_ctz(mask); break; }
-                    i += 32;
+                    bpe_v32c w0 = bpe_v32_loadu(s + i + 32);
+                    bpe_v32c w1 = bpe_v32_loadu(s + i + 33);
+                    bpe_v32c m0 = v0 | ((v0 == va0) & (v1 == vb1));
+                    bpe_v32c m1 = w0 | ((w0 == va0) & (w1 == vb1));
+                    if (__builtin_expect(bpe_v32_movemask(m0 | m1) != 0u, 0)) {
+                        unsigned mask0 = bpe_v32_movemask(m0);
+                        if (mask0 != 0u) i += (size_t)__builtin_ctz(mask0);
+                        else i += 32 + (size_t)__builtin_ctz(bpe_v32_movemask(m1));
+                        hit_2b = 1;
+                        break;
+                    }
+                    i += 64;
+                }
+                if (!hit_2b) {
+                    while (i + 33 <= len) {
+                        bpe_v32c v0 = bpe_v32_loadu(s + i);
+                        bpe_v32c v1 = bpe_v32_loadu(s + i + 1);
+                        unsigned mask = bpe_v32_movemask(v0 | ((v0 == va0) & (v1 == vb1)));
+                        if (mask != 0u) { i += (size_t)__builtin_ctz(mask); break; }
+                        i += 32;
+                    }
                 }
             } else {
                 while (i + 32 <= len) {

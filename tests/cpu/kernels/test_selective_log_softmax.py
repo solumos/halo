@@ -334,6 +334,33 @@ def test_compact_logits_consume_in_bwd_safety_invariants():
     with pytest.raises(RuntimeError, match="consumed its buffer in place"):
         w4.detach()
 
+    # Dense build_deferred_softcap_logits accepts fresh 3D nn.Linear views (same numel as non-leaf _base),
+    # rejects leaves and partial slices, and preserves/cancels _inplace_state identically.
+    lin = torch.nn.Linear(4, vocab, bias=False)
+    h3 = torch.randn(bsz, full_seq, 4, requires_grad=True)
+    raw3 = lin(h3)
+    w_d = slsm.build_deferred_softcap_logits(
+        raw3, logit_scale=0.25, softcap=15.0, transform_fn=lambda x: x, consume_in_bwd=True
+    )
+    assert w_d._inplace_state is not None and w_d._inplace_state.allowed
+    assert w_d[:, :-1, :]._inplace_state is w_d._inplace_state
+    w_d_leaf = slsm.build_deferred_softcap_logits(
+        torch.randn(bsz, full_seq, vocab, requires_grad=True),
+        logit_scale=0.25,
+        softcap=15.0,
+        transform_fn=lambda x: x,
+        consume_in_bwd=True,
+    )
+    assert w_d_leaf._inplace_state is None
+    w_d_part = slsm.build_deferred_softcap_logits(
+        raw3[:, :-1, :].clone()[:, :2, :],
+        logit_scale=0.25,
+        softcap=15.0,
+        transform_fn=lambda x: x,
+        consume_in_bwd=True,
+    )
+    assert w_d_part._inplace_state is None
+
 
 def test_resolve_unpad_stats_cpu_parity():
     """resolve_unpad_stats returns exact (n_real, max_seqlen, min_seqlen, safe_pad, n_kept_active) across masks."""

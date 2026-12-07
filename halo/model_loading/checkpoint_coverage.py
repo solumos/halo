@@ -628,7 +628,7 @@ def _try_fast_sharded_cpu_load(model_class, model_name_or_path: str | None, kwar
 
     cpu_count = available_cpu_count()
     if target_device.type == "cuda":
-        workers = min(8, max(2, cpu_count // local_world))
+        workers = min(16 if local_world == 1 else 8, max(2, cpu_count // local_world))
     elif cpu_count >= 32:
         workers = min(_MAX_CPU_PREAD_WORKERS, max(4, cpu_count // max(1, min(local_world, 2))))
     else:
@@ -700,28 +700,30 @@ def _try_fast_sharded_cpu_load(model_class, model_name_or_path: str | None, kwar
                     items = _ordered_shard_items(shard)
                     fd = os.open(shard_path, os.O_RDONLY)
                     try:
-                        pending_items = []
-                        pending_specs = []
+                        contig_items = []
+                        contig_specs = []
+                        shard1_items = []
                         for item in items:
-                            keys, src_dtype, target_dtype, shape, abs_off, _nbytes, is_param, req_grad, tp_spec = item
-                            if tp_spec[0] == "shard1":
-                                _flush_pending(fd, pending_items, pending_specs)
-                                local_cols = shape[1] // tp_size
-                                col_tensor = h2d.pread_col_slice_to_cuda(
-                                    fd,
-                                    abs_off,
-                                    (shape[0], shape[1]),
-                                    tp_rank * local_cols,
-                                    local_cols,
-                                    src_dtype,
-                                    target_dtype,
-                                )
-                                _install_loaded(keys, col_tensor, is_param, req_grad, shape, tp_spec)
+                            if item[8][0] == "shard1":
+                                shard1_items.append(item)
                             else:
                                 read_off, read_bytes, read_shape = _resolve_contiguous_read(item)
-                                pending_items.append(item)
-                                pending_specs.append((read_off, read_bytes, read_shape, src_dtype, target_dtype))
-                        _flush_pending(fd, pending_items, pending_specs)
+                                contig_items.append(item)
+                                contig_specs.append((read_off, read_bytes, read_shape, item[1], item[2]))
+                        _flush_pending(fd, contig_items, contig_specs)
+                        for item in shard1_items:
+                            keys, src_dtype, target_dtype, shape, abs_off, _nbytes, is_param, req_grad, tp_spec = item
+                            local_cols = shape[1] // tp_size
+                            col_tensor = h2d.pread_col_slice_to_cuda(
+                                fd,
+                                abs_off,
+                                (shape[0], shape[1]),
+                                tp_rank * local_cols,
+                                local_cols,
+                                src_dtype,
+                                target_dtype,
+                            )
+                            _install_loaded(keys, col_tensor, is_param, req_grad, shape, tp_spec)
                     finally:
                         os.close(fd)
             finally:
@@ -851,7 +853,7 @@ def _try_fast_sharded_cpu_load(model_class, model_name_or_path: str | None, kwar
             advise_pool.shutdown(wait=True, cancel_futures=True)
 
     model.tie_weights()
-    if any(t.is_meta for t in model.state_dict().values()) or any(b.is_meta for b in model.buffers()):
+    if any(p.is_meta for p in model.parameters()) or any(b.is_meta for b in model.buffers()):
         return None
     if tp_mesh is not None and tp_plan is not None:
         for mod_name, module in model.named_modules():

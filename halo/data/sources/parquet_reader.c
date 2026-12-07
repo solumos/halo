@@ -354,6 +354,9 @@ ParquetReadResult *pq_read_string_columns(
     void *mapped = mmap(NULL, file_size, PROT_READ, MAP_PRIVATE, fd, 0);
     close(fd);
     if (mapped == MAP_FAILED) { res->error_code = PQ_ERR_IO; return res; }
+#if defined(POSIX_MADV_SEQUENTIAL)
+    (void)posix_madvise(mapped, file_size, POSIX_MADV_SEQUENTIAL);
+#endif
     const uint8_t *file_base = (const uint8_t *)mapped;
 
     DictTable *dicts = NULL;

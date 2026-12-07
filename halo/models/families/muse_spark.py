@@ -1661,6 +1661,7 @@ def _collect_muse_spark_warmup_units(model: nn.Module) -> list[Callable[[], None
                 ep_router_layouts=ep_routers,
                 warm_trainable=warm_trainable,
                 warm_frozen=warm_frozen,
+                warm_no_grad=hints.needs_no_grad is not False,
                 lora_rank=hints.lora_rank or 32,
                 max_seq_len=hints.max_seq_len,
                 max_batch_size=hints.max_batch_size,

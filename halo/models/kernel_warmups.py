@@ -3,10 +3,18 @@ compiles mid-run."""
 
 from __future__ import annotations
 
+import contextlib
+import hashlib
+import os
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    fcntl = None  # type: ignore[assignment]
 
 import torch
 from torch import nn
@@ -134,14 +142,112 @@ def register_kernel_warmup_units(collector: KernelWarmupUnits) -> None:
 
 
 def rotate_units_for_local_rank(units: list[Callable[[], None]]) -> list[Callable[[], None]]:
-    """Rotate warm-up units by ``LOCAL_RANK`` so ranks sharing a JIT cache compile distinct kernels in parallel."""
-    if len(units) <= 1:
+    """Order warm-up units by disjoint ``LOCAL_RANK`` stride first, then remaining units rotated by rank, so ranks
+    sharing a JIT cache compile distinct kernels in parallel without colliding when ``N <= local_world`` or
+    ``N > local_world``."""
+    n = len(units)
+    if n <= 1:
         return units
     local_world = get_local_world_size()
     if local_world <= 1:
         return units
-    shift = ((get_local_rank() % local_world) * len(units)) // local_world
-    return units[shift:] + units[:shift]
+    rank = get_local_rank() % local_world
+    primary = [units[i] for i in range(rank, n, local_world)]
+    secondary: list[Callable[[], None]] = []
+    for offset in range(1, local_world):
+        peer = (rank + offset) % local_world
+        secondary.extend(units[i] for i in range(peer, n, local_world))
+    return primary + secondary
+
+
+def run_coordinated_warmup_units(
+    units: list[Callable[[], None]] | list[tuple[str, Callable[[], None]]],
+    *,
+    cache_dir_env: str,
+    lock_prefix: str = "warmup",
+) -> None:
+    """Run warm-up units in disjoint-stride rank order, coordinating sibling ranks via non-blocking per-unit
+    ``fcntl.flock`` files inside ``os.environ[cache_dir_env]`` so two ranks never duplicate an in-flight JIT compile.
+    Zero collectives, deadlock-free (at most one lock held at a time), and gracefully falls back to unlocked
+    disjoint-stride execution on non-POSIX or unwritable cache dirs."""
+    n = len(units)
+    if n == 0:
+        return
+    keyed: list[tuple[str, Callable[[], None]]] = [
+        item if isinstance(item, tuple) else (f"{lock_prefix}-{idx}", item) for idx, item in enumerate(units)
+    ]
+    local_world = get_local_world_size()
+    if local_world <= 1:
+        for _key, fn in keyed:
+            fn()
+        return
+
+    rank = get_local_rank() % local_world
+    ordered: list[tuple[str, Callable[[], None]]] = [keyed[i] for i in range(rank, n, local_world)]
+    for offset in range(1, local_world):
+        peer = (rank + offset) % local_world
+        ordered.extend(keyed[i] for i in range(peer, n, local_world))
+
+    cache_dir = os.environ.get(cache_dir_env, "").strip()
+    lock_dir: str | None = None
+    if fcntl is not None and cache_dir:
+        candidate = os.path.join(cache_dir, ".halo_warmup_locks")
+        try:
+            os.makedirs(candidate, exist_ok=True)
+            lock_dir = candidate
+        except OSError:
+            lock_dir = None
+    if lock_dir is None:
+        for _key, fn in ordered:
+            fn()
+        return
+
+    deferred: list[tuple[str, Callable[[], None]]] = []
+    # Pass 1: claim uncontested units via LOCK_EX|LOCK_NB and compile into the shared on-disk cache; skip units
+    # currently being compiled by a sibling rank so every rank stays busy on distinct kernels.
+    for unit_key, fn in ordered:
+        digest = hashlib.sha256(unit_key.encode("utf-8")).hexdigest()[:16]
+        lock_path = os.path.join(lock_dir, f"{lock_prefix}-{digest}.lock")
+        try:
+            fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o666)
+        except OSError:
+            fn()
+            continue
+        locked = False
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            locked = True
+        except BlockingIOError:
+            deferred.append((lock_path, fn))
+        except OSError:
+            os.close(fd)
+            fd = -1
+            fn()
+        if locked:
+            try:
+                fn()
+            finally:
+                with contextlib.suppress(OSError):
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                os.close(fd)
+        elif fd >= 0:
+            os.close(fd)
+
+    # Pass 2: wait via LOCK_SH (0% CPU) until the owning sibling finishes populating the shared disk cache, then
+    # call fn() for a fast disk-cache hit to populate this rank's in-memory JIT cache.
+    for lock_path, fn in deferred:
+        try:
+            fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o666)
+        except OSError:
+            fn()
+            continue
+        try:
+            with contextlib.suppress(OSError):
+                fcntl.flock(fd, fcntl.LOCK_SH)
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+        fn()
 
 
 def warm_registered_kernels(model: nn.Module) -> None:
@@ -151,7 +257,6 @@ def warm_registered_kernels(model: nn.Module) -> None:
         pooled_units: list[Callable[[], None]] = []
         for collector in _warmup_unit_collectors:
             pooled_units.extend(collector(model))
-        for unit in rotate_units_for_local_rank(pooled_units):
-            unit()
+        run_coordinated_warmup_units(pooled_units, cache_dir_env="TRITON_CACHE_DIR", lock_prefix="triton")
         for warmup in _warmups:
             warmup(model)

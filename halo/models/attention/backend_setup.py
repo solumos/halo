@@ -32,7 +32,11 @@ from halo.models.attention.selection import (
     flash_attention_deterministic,
     flash_kernel,
 )
-from halo.models.kernel_warmups import active_kernel_warmup_scope, current_warmup_hints
+from halo.models.kernel_warmups import (
+    active_kernel_warmup_scope,
+    current_warmup_hints,
+    run_coordinated_warmup_units,
+)
 from halo.models.moe.config_fields import has_routed_experts
 from halo.models.moe.family_specs import find_moe_family_spec_for_config
 from halo.runtime.ranks import is_global_main_process
@@ -939,22 +943,68 @@ def _fa4_bwd_packable(heads: int, kv_heads: int, head_dim: int, *, has_sink: boo
     return heads % kv_heads == 0 and 128 % ratio == 0
 
 
-def _rotated_for_local_rank(items: list) -> list:
-    """Rotate warm-up units by ``LOCAL_RANK`` so ranks sharing a JIT cache compile distinct kernels in parallel."""
-    if len(items) <= 1:
-        return items
+def _resolve_fixed_shape_pack_gqa_choices(
+    pack_choices: tuple[str, ...],
+    *,
+    heads: int,
+    kv_heads: int,
+    head_dim: int,
+    causal: bool,
+    use_varlen: bool,
+    has_ulysses_cp: bool,
+    scope,
+) -> tuple[str, ...]:
+    """Narrow ``("0", "1")`` to FA4's single runtime ``pack_gqa`` choice on fixed-shape dense non-CP causal runs when
+    FA4's heuristic exposes verified keyword parameters, else keep ``pack_choices`` unchanged."""
+    if (
+        len(pack_choices) <= 1
+        or use_varlen
+        or has_ulysses_cp
+        or not causal
+        or scope.batch_size is None
+        or scope.min_tokens is None
+        or scope.max_tokens is None
+        or scope.min_tokens != scope.max_tokens
+        or scope.batch_size <= 0
+    ):
+        return pack_choices
     try:
-        local_rank = int(os.environ.get("LOCAL_RANK", "0"))
-    except ValueError:
-        local_rank = 0
-    try:
-        local_world = int(os.environ.get("LOCAL_WORLD_SIZE", "0"))
-    except ValueError:
-        local_world = 0
-    if local_world <= 1:
-        return items
-    shift = ((local_rank % local_world) * len(items)) // local_world
-    return items[shift:] + items[:shift]
+        from flash_attn.cute import interface as fa4_iface  # noqa: PLC0415
+
+        heuristic = getattr(fa4_iface, "_bwd_pack_gqa_heuristic", None)
+        if not callable(heuristic):
+            return pack_choices
+        local_seq = scope.min_tokens // scope.batch_size
+        if local_seq <= 0:
+            return pack_choices
+        sig = inspect.signature(heuristic)
+        known = {
+            "batch_size": scope.batch_size,
+            "seqlen_q": local_seq,
+            "seqlen_k": local_seq,
+            "seqlen": local_seq,
+            "num_heads": heads,
+            "nheads": heads,
+            "num_heads_kv": kv_heads,
+            "nheads_kv": kv_heads,
+            "head_dim": head_dim,
+            "headdim": head_dim,
+            "causal": causal,
+        }
+        call_kwargs: dict[str, object] = {}
+        for pname, param in sig.parameters.items():
+            if param.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD):
+                return pack_choices
+            if pname in known:
+                call_kwargs[pname] = known[pname]
+            elif param.default is inspect.Parameter.empty:
+                return pack_choices
+        choice = heuristic(**call_kwargs)
+        if isinstance(choice, bool):
+            return ("1",) if choice else ("0",)
+    except Exception:
+        return pack_choices
+    return pack_choices
 
 
 def warm_fa4_kernels(model: PreTrainedModel, *, dtype: torch.dtype, device: torch.device | None = None) -> None:
@@ -1036,7 +1086,10 @@ def warm_fa4_kernels(model: PreTrainedModel, *, dtype: torch.dtype, device: torc
                 (out[0] if isinstance(out, tuple) else out).sum().backward()
 
         warm_no_grad_enabled = (hints.needs_no_grad is not False) or has_routed_experts(getattr(model, "config", None))
-        units: list[functools.partial] = []
+        has_ulysses_cp = (hints.is_cp_mode is True) or any(
+            type(m).__name__.endswith("UlyssesAttention") for m in model.modules()
+        )
+        units: list[tuple[str, functools.partial]] = []
 
         def _enqueue_rows(heads, kv_heads, head_dim, *, varlen=True, causal=True, window=None, **kw) -> int:
             """Queue dense and varlen warm-up units at each warm-up length; returns the variant count."""
@@ -1044,8 +1097,22 @@ def warm_fa4_kernels(model: PreTrainedModel, *, dtype: torch.dtype, device: torc
             # calls _with_sink_grad, which strips learnable_sink and runs sink-less FA4 with pack_gqa enabled.
             sink = kw.get("learnable_sink")
             has_frozen_sink = sink is not None and not sink.requires_grad
+            use_varlen = varlen and scope.warm_varlen and varlen_fn is not None
             packable = _fa4_bwd_packable(heads, kv_heads, head_dim, has_sink=has_frozen_sink)
-            choices = pack_choices if packable else (pack_choices[0],)
+            choices = (
+                _resolve_fixed_shape_pack_gqa_choices(
+                    pack_choices,
+                    heads=heads,
+                    kv_heads=kv_heads,
+                    head_dim=head_dim,
+                    causal=causal,
+                    use_varlen=use_varlen,
+                    has_ulysses_cp=has_ulysses_cp,
+                    scope=scope,
+                )
+                if packable
+                else (pack_choices[0],)
+            )
             # Any sequence of <= 128 tokens has seq_len <= window whenever window >= 128, so FA4 strips window_size
             # and dispatches the windowless single-block kernel instead; warming length=128 with that window is dead.
             lengths = (
@@ -1053,60 +1120,73 @@ def warm_fa4_kernels(model: PreTrainedModel, *, dtype: torch.dtype, device: torc
                 if (not scope.warm_short_rows or (window is not None and window >= _FA4_QUERY_TILE_ROWS))
                 else (seq_len, _FA4_QUERY_TILE_ROWS)
             )
-            use_varlen = varlen and scope.warm_varlen and varlen_fn is not None
+            softcap_key = kw.get("softcap")
+            sink_key = None if sink is None else bool(sink.requires_grad)
             calls = 0
             for length in lengths:
                 # Only FA4 backward specializes on length <= 128; no_grad forward compiles once at seq_len.
                 if warm_no_grad_enabled and length == seq_len:
                     units.append(
-                        functools.partial(
-                            _run_no_grad_unit,
-                            dense_fn,
-                            (1, length, heads, head_dim),
-                            (1, length, kv_heads, head_dim),
-                            causal=causal,
-                            varlen_len=None,
-                            kw=kw,
+                        (
+                            f"dense:ng:{heads}:{kv_heads}:{head_dim}:{causal}:{window}:{softcap_key}:{sink_key}:{dtype}:{deterministic}",
+                            functools.partial(
+                                _run_no_grad_unit,
+                                dense_fn,
+                                (1, length, heads, head_dim),
+                                (1, length, kv_heads, head_dim),
+                                causal=causal,
+                                varlen_len=None,
+                                kw=kw,
+                            ),
                         )
                     )
                 for choice in choices:
                     units.append(
-                        functools.partial(
-                            _run_unit,
-                            dense_fn,
-                            (1, length, heads, head_dim),
-                            (1, length, kv_heads, head_dim),
-                            causal=causal,
-                            varlen_len=None,
-                            choice=choice,
-                            kw=kw,
+                        (
+                            f"dense:bwd:{heads}:{kv_heads}:{head_dim}:{length}:{causal}:{window}:{softcap_key}:{sink_key}:{choice}:{dtype}:{deterministic}",
+                            functools.partial(
+                                _run_unit,
+                                dense_fn,
+                                (1, length, heads, head_dim),
+                                (1, length, kv_heads, head_dim),
+                                causal=causal,
+                                varlen_len=None,
+                                choice=choice,
+                                kw=kw,
+                            ),
                         )
                     )
                 calls += 1
                 if use_varlen:
                     if warm_no_grad_enabled and length == seq_len:
                         units.append(
-                            functools.partial(
-                                _run_no_grad_unit,
-                                varlen_fn,
-                                (2 * length, heads, head_dim),
-                                (2 * length, kv_heads, head_dim),
-                                causal=causal,
-                                varlen_len=length,
-                                kw=kw,
+                            (
+                                f"varlen:ng:{heads}:{kv_heads}:{head_dim}:{causal}:{window}:{softcap_key}:{sink_key}:{dtype}:{deterministic}",
+                                functools.partial(
+                                    _run_no_grad_unit,
+                                    varlen_fn,
+                                    (2 * length, heads, head_dim),
+                                    (2 * length, kv_heads, head_dim),
+                                    causal=causal,
+                                    varlen_len=length,
+                                    kw=kw,
+                                ),
                             )
                         )
                     for choice in choices:
                         units.append(
-                            functools.partial(
-                                _run_unit,
-                                varlen_fn,
-                                (2 * length, heads, head_dim),
-                                (2 * length, kv_heads, head_dim),
-                                causal=causal,
-                                varlen_len=length,
-                                choice=choice,
-                                kw=kw,
+                            (
+                                f"varlen:bwd:{heads}:{kv_heads}:{head_dim}:{length}:{causal}:{window}:{softcap_key}:{sink_key}:{choice}:{dtype}:{deterministic}",
+                                functools.partial(
+                                    _run_unit,
+                                    varlen_fn,
+                                    (2 * length, heads, head_dim),
+                                    (2 * length, kv_heads, head_dim),
+                                    causal=causal,
+                                    varlen_len=length,
+                                    choice=choice,
+                                    kw=kw,
+                                ),
                             )
                         )
                     calls += 1
@@ -1116,9 +1196,6 @@ def warm_fa4_kernels(model: PreTrainedModel, *, dtype: torch.dtype, device: torc
         # FA4 with its frozen sink, sink-less under a trained sink's rescale (whose backward takes the LSE's gradient),
         # and sink-less under Ulysses: no sink, a frozen one and a trained one. Ulysses CP refuses packed rows and never
         # calls varlen FA4.
-        has_ulysses_cp = (hints.is_cp_mode is True) or any(
-            type(m).__name__.endswith("UlyssesAttention") for m in model.modules()
-        )
         allow_varlen = (hints.needs_varlen is not False) and not has_ulysses_cp
         sink_grads = (None, False, True) if sinks else (None,)
         variants = 0
@@ -1151,8 +1228,7 @@ def warm_fa4_kernels(model: PreTrainedModel, *, dtype: torch.dtype, device: torc
         ):
             for heads, head_dim in sorted(non_causal_attention_calls(model, "flash_attention_4")):
                 variants += _enqueue_rows(heads, heads, head_dim, causal=False)
-        for unit in _rotated_for_local_rank(units):
-            unit()
+        run_coordinated_warmup_units(units, cache_dir_env="FLASH_ATTENTION_CUTE_DSL_CACHE_DIR", lock_prefix="fa4")
         torch.cuda.synchronize()
         if is_global_main_process():
             logger.info(

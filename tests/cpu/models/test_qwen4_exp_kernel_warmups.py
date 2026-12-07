@@ -3,6 +3,9 @@
 the loaded model, and each warms the layouts read off that model's modules, in its dtypes, once per layout, skipping
 the knob off, a non-CUDA layer and a model without the layers. The kernels themselves run in ``tests/gpu/kernels``."""
 
+import threading
+import time
+
 import pytest
 import torch
 import transformers.models.qwen4_exp.modeling_qwen4_exp as qwen4_exp_modeling
@@ -160,6 +163,62 @@ def test_registered_warmups_run_with_autograd_on_and_inference_mode_off(mode):
     with mode():
         kernel_warmups.warm_registered_kernels(torch.nn.Linear(1, 1))
     assert seen[-1] == (True, False)
+
+
+def test_disjoint_stride_and_flock_coordinated_warmup_units(tmp_path, monkeypatch):
+    """Disjoint-stride rotation assigns distinct first units across ranks (both N < W and N > W), and
+    run_coordinated_warmup_units avoids duplicate concurrent compiles via non-blocking flock while ensuring every
+    rank runs every unit."""
+    monkeypatch.setattr(kernel_warmups, "get_local_world_size", lambda: 8)
+    for n_units in (4, 12):
+        firsts = []
+        for rank in range(8):
+            monkeypatch.setattr(kernel_warmups, "get_local_rank", lambda _r=rank: _r)
+            order = kernel_warmups.rotate_units_for_local_rank(list(range(n_units)))
+            assert sorted(order) == list(range(n_units))
+            firsts.append(order[0])
+        if n_units >= 8:
+            assert len(set(firsts)) == 8
+        else:
+            # Ranks 0..n_units-1 each own a distinct primary unit; all ranks still run every unit.
+            assert set(firsts[:n_units]) == set(range(n_units))
+
+    # Concurrent 4-rank flock test: each unit writes a marker on its first (slow) compile, then hits fast cache.
+    monkeypatch.setenv("TRITON_CACHE_DIR", str(tmp_path))
+    compiled_count = [0, 0, 0, 0]
+    count_lock = threading.Lock()
+    per_rank_seen: dict[int, list[int]] = {r: [] for r in range(4)}
+    rank_local = threading.local()
+    monkeypatch.setattr(kernel_warmups, "get_local_world_size", lambda: 4)
+    monkeypatch.setattr(kernel_warmups, "get_local_rank", lambda: rank_local.rank)
+
+    def _run_rank(r: int) -> None:
+        rank_local.rank = r
+        units = []
+        for idx in range(4):
+
+            def _unit(i=idx, me=r):
+                marker = tmp_path / f"compiled_{i}.bin"
+                if not marker.exists():
+                    time.sleep(0.05)
+                    marker.write_bytes(b"ok")
+                    with count_lock:
+                        compiled_count[i] += 1
+                per_rank_seen[me].append(i)
+
+            units.append((f"unit-{idx}", _unit))
+        kernel_warmups.run_coordinated_warmup_units(units, cache_dir_env="TRITON_CACHE_DIR", lock_prefix="test")
+
+    threads = [threading.Thread(target=_run_rank, args=(r,)) for r in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    # Every rank ran all 4 units, and each unit compiled strictly once (zero duplicate concurrent compiles).
+    assert compiled_count == [1, 1, 1, 1], f"expected 1 compile per unit, got {compiled_count}"
+    for r in range(4):
+        assert sorted(per_rank_seen[r]) == [0, 1, 2, 3]
 
 
 if __name__ == "__main__":

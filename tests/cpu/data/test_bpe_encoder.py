@@ -2417,5 +2417,82 @@ def test_single_2b_prefix_avx2_filter_preserves_exact_parity(monkeypatch: pytest
         enc.close()
 
 
+def test_o200k_ascii_whitespace_and_tab_word_attachment_matches_rust() -> None:
+    """O200K inline ASCII whitespace fast-path preserves exact Rust parity on tab/vtab/ff-prefixed words
+    (where ``[^\\r\\n\\p{L}\\p{N}]?\\p{L}+`` attaches the tab to the word) and multi-space/newline runs."""
+    o200k_pattern = (
+        r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+"
+        r"(?i:'s|'t|'re|'ve|'m|'ll|'d)?|"
+        r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*"
+        r"(?i:'s|'t|'re|'ve|'m|'ll|'d)?|"
+        r"\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+    )
+    # Include merges across tab/vtab/ff + ASCII letters AND multi-whitespace pairs so any wrong pretoken boundary
+    # produces distinct token IDs and fails loudly.
+    vocab: dict[str, int] = {_B2U[b]: b for b in range(256)}
+    merges: list[tuple[str, str]] = []
+    next_id = 256
+    for lb, rb in (
+        (b"\t", b"h"),
+        (b"\th", b"e"),
+        (b"\t", b"r"),
+        (b"\v", b"W"),
+        (b"\f", b"F"),
+        (b" ", b" "),
+        (b"  ", b" "),
+        (b"\t", b"\t"),
+        (b" ", b"\t"),
+        (b"\r", b"\n"),
+        (b"\n", b"\n"),
+        (b" ", b"\n"),
+        (b"\t", b"\n"),
+    ):
+        ls, rs = _bl(lb), _bl(rb)
+        for piece in (ls, rs, ls + rs):
+            if piece not in vocab:
+                vocab[piece] = next_id
+                next_id += 1
+        merges.append((ls, rs))
+    tok = Tokenizer(models.BPE(vocab=vocab, merges=merges))
+    tok.pre_tokenizer = pre_tokenizers.Sequence(
+        [
+            pre_tokenizers.Split(Regex(o200k_pattern), behavior="Isolated", invert=False),
+            pre_tokenizers.ByteLevel(add_prefix_space=False, trim_offsets=False, use_regex=False),
+        ]
+    )
+    enc = build_native_bpe_encoder(tok, num_threads=2)
+    assert enc is not None
+    try:
+        docs = [
+            "\thello",
+            "\t\treturn x\n",
+            "\vWord\fFoo",
+            "\r\n  bar",
+            "   foo",
+            "  123",
+            "  !",
+            "  é",
+            "\t123\t!  \n\t\thello's world   ",
+            " \t\n  \r\n\t  x",
+            "   ",
+            "\t",
+            "\t\t",
+            "\r\n",
+        ]
+        with enc.worker_cache() as cache:
+            got = enc.encode_arrow_array(
+                pa.array(docs, type=pa.string()),
+                tok,
+                cache,
+                eos_id=None,
+                append_eos=False,
+                truncate=False,
+                max_length=256,
+            ).to_pylist()
+        assert got == [tok.encode(d, add_special_tokens=False).ids for d in docs]
+    finally:
+        enc.close()
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

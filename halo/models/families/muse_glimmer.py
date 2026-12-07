@@ -67,9 +67,6 @@ UPSTREAM_MODEL_FORWARD = modeling_muse_glimmer.MuseGlimmerTextModel.forward
 _SUPPORTED_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 _SILU_MUL = GluCombine.silu()
 _MAX_QK_HALF_DIM = 1024
-# Stacking 4 attention projections pays off at T>=2048 now that qk_rms_norm_rope_bthd reads strided Q/K zero-copy;
-# LoRA-first addmm stays at T>=4096 (regresses at T=2048).
-_FUSED_ATTN_STACK_MIN_ROWS = 2048
 _LORA_FIRST_MIN_ROWS = 4096
 # MLP gate+up weights are 532 MiB combined at H=6656, M=19968; stacking only pays off once activation traffic dominates.
 _FUSED_MLP_STACK_MIN_ROWS = 16384
@@ -1062,26 +1059,13 @@ def _project_attn_qkv_gate(
     three = _project_multi_lora((module.q_proj, module.k_proj, module.v_proj), hidden_states)
     if three is not None:
         return three[0], three[1], three[2], module.gate_proj(hidden_states)
-    if _can_stack_linears(
-        hidden_states,
-        (module.q_proj, module.k_proj, module.v_proj, module.gate_proj),
-        min_rows=1,
-    ):
-        weights = (module.q_proj.weight, module.k_proj.weight, module.v_proj.weight, module.gate_proj.weight)
-        n_rows = hidden_states.numel() // hidden_states.shape[-1]
-        if _can_alias_cat_dim0(*weights) or n_rows >= _FUSED_ATTN_STACK_MIN_ROWS:
-            packed = _FusedStackedLinear.apply(hidden_states, *weights)
-            return packed.split(tuple(w.shape[0] for w in weights), dim=-1)
-        return _FusedMultiProjLinear.apply(hidden_states, *weights)
+    # Keep TP colwise AllReduce coalescing (cuts 4->1 backward AllReduces/layer); non-TP runs each projection
+    # directly so v_raw and gate_logits remain contiguous without split-view copies.
     tp_attn = _extract_tp_colwise_group(hidden_states, (module.q_proj, module.k_proj, module.v_proj, module.gate_proj))
     if tp_attn is not None:
         sum_grad_cls, tp_group, local_weights = tp_attn
         x_tp = sum_grad_cls.apply(hidden_states, tp_group)
-        n_rows = x_tp.numel() // x_tp.shape[-1]
-        if _can_alias_cat_dim0(*local_weights) or n_rows >= _FUSED_ATTN_STACK_MIN_ROWS:
-            packed = _FusedStackedLinear.apply(x_tp, *local_weights)
-            return packed.split(tuple(w.shape[0] for w in local_weights), dim=-1)
-        return _FusedMultiProjLinear.apply(x_tp, *local_weights)
+        return tuple(F.linear(x_tp, lw) for lw in local_weights)
     return (
         module.q_proj(hidden_states),
         module.k_proj(hidden_states),
