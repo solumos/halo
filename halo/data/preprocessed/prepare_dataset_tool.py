@@ -25,7 +25,12 @@ from transformers import AutoConfig, AutoProcessor, AutoTokenizer, PreTrainedTok
 from halo.checkpoint.atomic import DISPLACED_SUFFIX, clear_staging_path
 from halo.data.collators.collator_rules import reject_unpackable_family
 from halo.data.conversation import TEMPLATE_COLUMN_KNOBS
-from halo.data.pipeline.coordinated_map import dataset_num_proc_override, ensure_cache_dir, scratch_dataset_maps
+from halo.data.pipeline.coordinated_map import (
+    dataset_num_proc_override,
+    datasets_cache_dir,
+    get_scratch_cache_dir,
+    scratch_dataset_maps,
+)
 from halo.data.preprocessed.bpe_encoder import (
     DirectTextTokenizer,
     load_direct_text_tokenizer,
@@ -46,6 +51,7 @@ from halo.data.sources.parquet_reader import (
 from halo.data.sources.paths import EVAL_SPLIT_NAMES, METADATA_FILE, parse_dataset_destination, parse_s3_uri
 from halo.data.sources.s3_client import S3Client
 from halo.data.vlm_render import apply_image_pixel_bounds
+from halo.env import is_accelerate_launch
 from halo.hardware import available_cpu_count
 from halo.model_loading.tokenizer_setup import adopt_tokenizer_chat_template, resolve_tokenizer, set_run_chat_template
 from halo.models.segment_markers import has_dense_packing_leak
@@ -58,6 +64,17 @@ _DEFAULT_AUTO_TOKENIZER = AutoTokenizer
 _DEFAULT_AUTO_TOKENIZER_LOAD = AutoTokenizer.from_pretrained
 _DEFAULT_AUTO_CONFIG = AutoConfig
 _DEFAULT_AUTO_CONFIG_LOAD = AutoConfig.from_pretrained
+_DEFAULT_PARTIAL_STATE = PartialState
+_DIST_LAUNCHER_ENV_VARS = (
+    "WORLD_SIZE",
+    "RANK",
+    "LOCAL_RANK",
+    "SLURM_NTASKS",
+    "SLURM_STEP_NUM_TASKS",
+    "SLURM_PROCID",
+    "OMPI_COMM_WORLD_SIZE",
+    "PMI_SIZE",
+)
 # Known model_types whose PretrainedConfig.__init__ never synthesizes compressed-KV or unmarked linear-attention
 # layer_types when reading config.json directly; every other family falls back to AutoConfig.from_pretrained.
 _FAST_PACKING_CHECK_MODEL_TYPES = frozenset(
@@ -419,9 +436,19 @@ def publish_remote_output(staged: str, output_type: str, output_key: str, args: 
     shutil.rmtree(staged)
 
 
+def _has_distributed_launcher_env() -> bool:
+    """True when multi-process launcher markers, accelerate launch, or active ``torch.distributed`` is present."""
+    if is_accelerate_launch() or any(os.environ.get(var) for var in _DIST_LAUNCHER_ENV_VARS):
+        return True
+    dist_mod = sys.modules.get("torch.distributed")
+    return dist_mod is not None and bool(dist_mod.is_available() and dist_mod.is_initialized())
+
+
 def bake_scratch_path(destination: str) -> str:
     """The directory a bake holds intermediate maps in, named after the destination so a rerun reaps a killed one's."""
-    return os.path.join(ensure_cache_dir(), f"prepare-dataset-{hashlib.md5(destination.encode()).hexdigest()}")
+    cache_dir = get_scratch_cache_dir() or datasets_cache_dir()
+    os.makedirs(cache_dir, exist_ok=True)
+    return os.path.join(cache_dir, f"prepare-dataset-{hashlib.md5(destination.encode()).hexdigest()}")
 
 
 def bake(
@@ -453,13 +480,18 @@ def bake(
 def run_dataset_preparation(args: PrepareDatasetArguments, config: PreprocessingConfig) -> None:
     """Refused under a multi-process launch and while another run bakes the same output; a dry run stops after the
     summary. The destination is checked before the input loads; a local output is baked beside it and swapped in."""
-    state = PartialState()
-    if state.num_processes > 1:
-        # The publish does not coordinate: every rank would push one artifact to one S3 key, directory or Hub repo.
-        sys.exit(
-            f"prepare_dataset.py is a single-process tool but was launched with {state.num_processes} "
-            "processes. Launch it with plain python, not torchrun/accelerate."
-        )
+    if (
+        PartialState is not _DEFAULT_PARTIAL_STATE
+        or bool(getattr(PartialState, "_shared_state", None))
+        or _has_distributed_launcher_env()
+    ):
+        state = PartialState()
+        if state.num_processes > 1:
+            # The publish does not coordinate: every rank would push one artifact to one S3 key, directory or Hub repo.
+            sys.exit(
+                f"prepare_dataset.py is a single-process tool but was launched with {state.num_processes} "
+                "processes. Launch it with plain python, not torchrun/accelerate."
+            )
 
     # Output-side classification: a bare "org/name" stays local; only an explicit hf:// uploads.
     output_type, output_bucket, output_key = parse_dataset_destination(args.output)

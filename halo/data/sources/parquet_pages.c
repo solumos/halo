@@ -1,5 +1,5 @@
 /*
- * Hot-path Parquet page decoder and pthread chunk worker compiled at -O1 -march=native.
+ * Parquet page decoder and pthread chunk worker (compiled at -O0; hot Snappy loop lives in parquet_decode.c).
  */
 #define _DEFAULT_SOURCE
 #include "parquet_pages.h"
@@ -334,7 +334,8 @@ void *pq_chunk_worker(void *arg) {
         if (__atomic_load_n(&ctx->error_code, __ATOMIC_ACQUIRE) != PQ_OK) break;
         int32_t j = __atomic_fetch_add(&ctx->next_job, 1, __ATOMIC_RELAXED);
         if (j >= ctx->num_jobs) break;
-        int rc = decode_chunk_job(ctx, j, scratch);
+        int32_t jid = ctx->job_order ? ctx->job_order[j] : j;
+        int rc = decode_chunk_job(ctx, jid, scratch);
         if (rc != PQ_OK) {
             int32_t expected = PQ_OK;
             __atomic_compare_exchange_n(&ctx->error_code, &expected, rc, 0,

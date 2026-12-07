@@ -573,7 +573,7 @@ int bpe_encode_segment_tekken(
     IdVec *out, int64_t stop_at_len, int has_nfc
 );
 
-/* bpe_model.c */
+/* bpe_dfa_slow.c */
 int bpe_nfc_normalize_utf8(
     const uint8_t *src, size_t len, uint8_t *stack_buf, size_t stack_cap,
     uint8_t **out_buf, size_t *out_len

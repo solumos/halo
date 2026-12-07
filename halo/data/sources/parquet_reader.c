@@ -573,6 +573,25 @@ ParquetReadResult *pq_read_string_columns(
     res->out_chunks = (ParquetOutChunk *)calloc((size_t)num_jobs, sizeof(ParquetOutChunk));
     if (!res->out_chunks) { rc = PQ_ERR_OOM; goto cleanup; }
 
+    /* LPT dispatch: launch the largest string chunks first so tiny columns (e.g. "id") fill tail slack. */
+    int32_t *job_order = NULL;
+    if (num_jobs > 1 && num_jobs <= 512 && num_cols > 1) {
+        job_order = (int32_t *)malloc((size_t)num_jobs * sizeof(int32_t));
+        if (job_order) {
+            for (int32_t i = 0; i < num_jobs; i++) job_order[i] = i;
+            for (int32_t i = 1; i < num_jobs; i++) {
+                int32_t cur_id = job_order[i];
+                size_t cur_bytes = jobs[cur_id].est_bytes;
+                int32_t k = i - 1;
+                while (k >= 0 && jobs[job_order[k]].est_bytes < cur_bytes) {
+                    job_order[k + 1] = job_order[k];
+                    k--;
+                }
+                job_order[k + 1] = cur_id;
+            }
+        }
+    }
+
     /* Phase 2: Single-pass parallel pthread decode directly into Arrow chunk buffers. */
     if (workers > num_jobs) workers = num_jobs;
     WorkerCtx ctx;
@@ -582,6 +601,7 @@ ParquetReadResult *pq_read_string_columns(
     ctx.sorted_page_ids = sorted_page_ids;
     ctx.dicts = dicts;
     ctx.jobs = jobs;
+    ctx.job_order = job_order;
     ctx.num_jobs = num_jobs;
     ctx.max_uncomp_size = max_uncomp_size;
     ctx.out_chunks = res->out_chunks;
@@ -611,9 +631,11 @@ ParquetReadResult *pq_read_string_columns(
     }
 
     if (ctx.error_code != PQ_OK) {
+        free(job_order);
         rc = ctx.error_code;
         goto cleanup;
     }
+    free(job_order);
 
 cleanup:
     free(jobs);

@@ -156,6 +156,29 @@ def unpadded_untruncated(backend: Any | None):
             backend.encode_special_tokens = saved_encode_special
 
 
+def _all_non_empty_strings_zero_copy(column: pa.ChunkedArray | pa.Array) -> bool:
+    """Zero-copy Arrow offset-buffer check verifying every string row has length > 0 when ``null_count == 0``."""
+    if column.null_count != 0:
+        return False
+    dtype = np.int64 if pa.types.is_large_string(column.type) else np.int32
+    itemsize = np.dtype(dtype).itemsize
+    chunks = column.chunks if isinstance(column, pa.ChunkedArray) else (column,)
+    for chunk in chunks:
+        n_rows = len(chunk)
+        if n_rows == 0:
+            continue
+        bufs = chunk.buffers()
+        if len(bufs) < 2 or bufs[1] is None:
+            return False
+        need_bytes = (chunk.offset + n_rows + 1) * itemsize
+        if bufs[1].size < need_bytes:
+            return False
+        offs = np.frombuffer(bufs[1], dtype=dtype, count=n_rows + 1, offset=chunk.offset * itemsize)
+        if not bool(np.all(offs[1:] > offs[:-1])):
+            return False
+    return True
+
+
 def _extract_valid_texts(dataset: Dataset, text_field: str) -> pa.ChunkedArray | pa.Array:
     """Non-empty string rows of ``text_field`` in dataset order, honoring any selection indices."""
     column = dataset.data.column(text_field)
@@ -163,7 +186,7 @@ def _extract_valid_texts(dataset: Dataset, text_field: str) -> pa.ChunkedArray |
         indices = dataset._indices.column(0).combine_chunks()
         column = column.take(indices)
     if pa.types.is_string(column.type) or pa.types.is_large_string(column.type):
-        if len(column) == 0:
+        if len(column) == 0 or _all_non_empty_strings_zero_copy(column):
             return column
         non_empty = pc.greater(pc.binary_length(column), 0)
         valid_mask = non_empty if column.null_count == 0 else pc.and_(pc.is_valid(column), non_empty)

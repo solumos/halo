@@ -36,8 +36,8 @@ _C_COMMON_UNITS: tuple[tuple[str, str], ...] = (
     ("bpe_batches.c", "-O0"),
     ("bpe_model.c", "-O0"),
     ("bpe_merges.c", "-O1"),
-    ("bpe_pack.c", "-O1"),
-    ("bpe_stack_merge.c", "-O2"),
+    ("bpe_pack.c", "-O0"),
+    ("bpe_stack_merge.c", "-O1"),
     ("bpe_scan.c", "-O1"),
     ("bpe_doc.c", "-O1"),
     ("bpe_tables.c", "-O1"),
@@ -50,7 +50,7 @@ _C_UNITS: tuple[tuple[str, str], ...] = (
     ("bpe_encode_tekken.c", "-O2"),
     ("bpe_encode_qwen.c", "-O2"),
     ("bpe_encode_sp.c", "-O2"),
-    ("bpe_dfa_slow.c", "-O1"),
+    ("bpe_dfa_slow.c", "-O0"),
     *_C_COMMON_UNITS,
 )
 _H_FILES: tuple[str, ...] = (
@@ -64,13 +64,20 @@ _H_FILES: tuple[str, ...] = (
 _CHAT_PACK_UNITS: tuple[tuple[str, str], ...] = (("bpe_pack_chat.c", "-O1"),)
 _CHAT_PACK_H_FILES: tuple[str, ...] = ("bpe_types.h", "bpe_bfd.h")
 _ARCH_FLAGS: tuple[str, ...] = ("-march=native",) if platform.machine() in ("x86_64", "AMD64") else ()
+_X86_BASE_FLAGS: tuple[str, ...] = ("-fcf-protection=none",) if platform.machine() in ("x86_64", "AMD64") else ()
 _LINUX_LINK_FLAGS: tuple[str, ...] = ("-Wl,-Bsymbolic",) if platform.system() == "Linux" else ()
+_DIRECT_LD_FLAGS: tuple[str, ...] = ("-shared", "-Bsymbolic", "-s", "--hash-style=gnu", "--no-eh-frame-hdr")
 _OPT_EXTRA_FLAGS: tuple[str, ...] = (
     (*_ARCH_FLAGS, "-fno-semantic-interposition") if platform.system() == "Linux" else _ARCH_FLAGS
 )
 
 _BASE_COMPILE_FLAGS: tuple[str, ...] = (
     "-std=c99",
+    "-U_FORTIFY_SOURCE",
+    "-D_FORTIFY_SOURCE=0",
+    "-fno-stack-protector",
+    "-fno-stack-clash-protection",
+    *_X86_BASE_FLAGS,
     "-fno-asynchronous-unwind-tables",
     "-fno-unwind-tables",
     "-fno-ident",
@@ -96,11 +103,11 @@ _C_FAMILY_UNITS: dict[int, tuple[tuple[str, str], ...]] = {
         ("bpe_encode_tekken.c", "-O2"),
         ("bpe_encode_qwen.c", "-O2"),
         ("bpe_encode_sp.c", "-O2"),
-        ("bpe_dfa_slow.c", "-O1"),
+        ("bpe_dfa_slow.c", "-O0"),
     ),
-    _REGEX_QWEN3: (("bpe_encode_qwen.c", "-O2"), ("bpe_dfa_slow.c", "-O1")),
-    _REGEX_O200K: (("bpe_encode.c", "-O2"), ("bpe_dfa_slow.c", "-O1")),
-    _REGEX_TEKKEN: (("bpe_encode_tekken.c", "-O2"), ("bpe_dfa_slow.c", "-O1")),
+    _REGEX_QWEN3: (("bpe_encode_qwen.c", "-O2"), ("bpe_dfa_slow.c", "-O0")),
+    _REGEX_O200K: (("bpe_encode.c", "-O2"), ("bpe_dfa_slow.c", "-O0")),
+    _REGEX_TEKKEN: (("bpe_encode_tekken.c", "-O2"), ("bpe_dfa_slow.c", "-O0")),
     _REGEX_SP_REPLACE_SPACE: (("bpe_encode_sp.c", "-O2"),),
 }
 
@@ -476,7 +483,7 @@ def _compile_and_load_so(
         return None
 
     hasher = hashlib.sha256()
-    for flag in (*_BASE_COMPILE_FLAGS, *_OPT_EXTRA_FLAGS, *extra_flags, *_LINUX_LINK_FLAGS, "-shared", "-Bsymbolic"):
+    for flag in (*_BASE_COMPILE_FLAGS, *_OPT_EXTRA_FLAGS, *extra_flags, *_LINUX_LINK_FLAGS, *_DIRECT_LD_FLAGS):
         hasher.update(flag.encode("ascii"))
     for src_path, opt in unit_paths:
         hasher.update(opt.encode("ascii"))
@@ -494,6 +501,7 @@ def _compile_and_load_so(
         obj_paths = [f"{prefix}.{idx}.o" for idx in range(len(unit_paths))]
 
         procs: list[subprocess.Popen[bytes]] = []
+        replaced = False
         try:
             for (src, opt), obj in zip(unit_paths, obj_paths, strict=True):
                 extra = _OPT_EXTRA_FLAGS if opt != "-O0" else ()
@@ -507,16 +515,16 @@ def _compile_and_load_so(
             if err_msg is not None:
                 logger.debug("Skipping %s (compile failed: %s)", label, err_msg)
                 return None
-            # On Linux x86_64, `ld -shared -Bsymbolic` avoids gcc driver latency (~25 ms) and binds internal
+            # On Linux x86_64, direct `ld.gold`/`ld` avoids gcc driver latency (~25 ms) and binds internal
             # calls directly (zero PLT); verify dlopen before publishing, else fall back to gcc.
             linker = (
-                shutil.which("ld")
+                (shutil.which("ld.gold") or shutil.which("ld"))
                 if platform.system() == "Linux" and platform.machine() in ("x86_64", "AMD64")
                 else None
             )
             if linker is not None:
                 ld_res = subprocess.run(
-                    [linker, "-shared", "-Bsymbolic", *obj_paths, "-o", tmp_path],
+                    [linker, *_DIRECT_LD_FLAGS, *obj_paths, "-o", tmp_path],
                     capture_output=True,
                     text=True,
                     check=False,
@@ -536,6 +544,7 @@ def _compile_and_load_so(
                     return None
             try:
                 os.replace(tmp_path, so_path)
+                replaced = True
             except OSError:
                 if not os.path.isfile(so_path):
                     return None
@@ -549,7 +558,8 @@ def _compile_and_load_so(
                 if proc.stderr is not None:
                     with contextlib.suppress(OSError):
                         proc.stderr.close()
-            for path in (*obj_paths, tmp_path):
+            cleanup_paths = obj_paths if replaced else (*obj_paths, tmp_path)
+            for path in cleanup_paths:
                 with contextlib.suppress(OSError):
                     os.unlink(path)
 
@@ -701,7 +711,9 @@ def peek_bpe_family_from_path(model_dir: str) -> tuple[int, bool]:
         return 0, True
     try:
         with open(tok_json_path, "rb") as handle:
-            prefix = handle.read(1_048_576)
+            prefix = handle.read(65536)
+            if b'"model"' not in prefix:
+                prefix += handle.read(983040)
     except OSError:
         return 0, True
     return peek_bpe_family_from_bytes(prefix)
@@ -1333,8 +1345,8 @@ class NativeBpeEncoder:
         owner = _BatchesResultOwner(self._lib, res_ptr)
 
         if pack_mode != 0:
-            id_chunks: list[pa.Array] = []
-            len_chunks: list[pa.Array] = []
+            packed_schema = pa.schema([("input_ids", pa.list_(pa.int32())), ("seq_lengths", pa.list_(pa.int32()))])
+            packed_batches: list[pa.RecordBatch] = []
             for b in range(num_batches):
                 slot = res.batches[b]
                 nbins = int(slot.num_rows)
@@ -1354,20 +1366,21 @@ class NativeBpeEncoder:
                 vals_arr = pa.Array.from_buffers(pa.int32(), nids, [None, ids_buf])
                 sq_offs_arr = pa.Array.from_buffers(pa.int32(), nbins + 1, [None, sq_offs_buf])
                 sq_vals_arr = pa.Array.from_buffers(pa.int32(), nfrags, [None, sq_buf])
-                id_chunks.append(pa.ListArray.from_arrays(offs_arr, vals_arr))
-                len_chunks.append(pa.ListArray.from_arrays(sq_offs_arr, sq_vals_arr))
-            if not id_chunks:
+                packed_batches.append(
+                    pa.RecordBatch.from_arrays(
+                        [
+                            pa.ListArray.from_arrays(offs_arr, vals_arr),
+                            pa.ListArray.from_arrays(sq_offs_arr, sq_vals_arr),
+                        ],
+                        schema=packed_schema,
+                    )
+                )
+            if not packed_batches:
                 return (
-                    pa.Table.from_arrays([_EMPTY_IDS_ARRAY, _EMPTY_IDS_ARRAY], names=["input_ids", "seq_lengths"]),
+                    pa.Table.from_arrays([_EMPTY_IDS_ARRAY, _EMPTY_IDS_ARRAY], schema=packed_schema),
                     kept_rows,
                 )
-            return (
-                pa.Table.from_arrays(
-                    [pa.chunked_array(id_chunks), pa.chunked_array(len_chunks)],
-                    names=["input_ids", "seq_lengths"],
-                ),
-                kept_rows,
-            )
+            return pa.Table.from_batches(packed_batches, schema=packed_schema), kept_rows
 
         id_chunks = []
         mask_chunks: list[pa.Array] = []
