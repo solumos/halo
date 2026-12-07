@@ -39,6 +39,7 @@ from halo.models.introspection.config_access import (
 )
 from halo.models.moe.family_specs import find_moe_family_spec_for_config
 from tests.common.liger_appliers import liger_applier
+from tests.common.models import TINY_MOE_VLM_FAMILIES, tiny_family_model
 from tests.common.prefix_lm import tiny_paligemma_config, tiny_paligemma_processor
 from tests.common.tiny_models import TINY_DENSE_FAMILY, TINY_MOE_FAMILIES, TINY_QWEN3_VL_FAMILY, tiny_family_model
 
@@ -368,6 +369,33 @@ def test_wrapper_lce_head_preserves_multimodal_signature_and_image_outputs():
         for expected in ("pixel_values", "skip_logits"):
             assert expected in gemma4_params
         assert "liger" in patched_gemma4.__module__
+
+        # Numerical forward/backward parity on a tiny Gemma4ForConditionalGeneration (with final_logit_softcapping).
+        torch.manual_seed(0)
+        model = tiny_family_model(TINY_MOE_VLM_FAMILIES["gemma4"])
+        model.train()
+        vocab = model.config.text_config.vocab_size
+        input_ids = torch.randint(0, vocab, (2, 6))
+        labels = input_ids.clone()
+        labels[:, :2] = -100
+
+        ref_out = original_gemma4(model, input_ids=input_ids, labels=labels)
+        ref_out.loss.backward()
+        ref_head_grad = model.lm_head.weight.grad.detach().clone()
+        model.zero_grad(set_to_none=True)
+
+        fused_out = model(input_ids=input_ids, labels=labels, skip_logits=True)
+        assert fused_out.logits is None
+        fused_out.loss.backward()
+        fused_head_grad = model.lm_head.weight.grad.detach().clone()
+        model.zero_grad(set_to_none=True)
+
+        torch.testing.assert_close(fused_out.loss, ref_out.loss, rtol=1e-5, atol=1e-5)
+        torch.testing.assert_close(fused_head_grad, ref_head_grad, rtol=1e-4, atol=1e-4)
+
+        unfused_out = model(input_ids=input_ids, labels=labels, skip_logits=False)
+        torch.testing.assert_close(unfused_out.logits, ref_out.logits, rtol=1e-5, atol=1e-5)
+        torch.testing.assert_close(unfused_out.loss, ref_out.loss, rtol=1e-5, atol=1e-5)
     finally:
         Gemma4ForConditionalGeneration.forward = original_gemma4
 

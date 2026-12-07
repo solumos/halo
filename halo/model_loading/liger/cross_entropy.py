@@ -55,9 +55,9 @@ from halo.models.upstream.upstream_guard import resolve_cache_name, takes_legacy
 
 # Captured before any patch so the CPU / unsupported-kwarg fallback below cannot recurse.
 _TORCH_CROSS_ENTROPY = F.cross_entropy
-# Transient logits budget for sync-free FLCE: bounded <= 512 MiB when training lm_head (1024-2048-row chunks), up to
-# 1/2/4 GiB when lm_head is frozen (LoRA) and >=3/6/12 GiB VRAM is free, and gracefully stepped down to 256/128 MiB
-# under tight memory so peak-headroom runs never OOM on the final loss step.
+# Transient logits budget for sync-free FLCE: bounded <= 512 MiB by default (1/2/5 GiB on >=120 GiB GPUs with
+# >=3/8/20 GiB free when training lm_head; 1/2/4/8 GiB with >=3/6/12/24 GiB free when lm_head is frozen under LoRA),
+# and stepped down to 256/128 MiB under tight memory so peak-headroom runs never OOM on the final loss step.
 _FLCE_LOGITS_BUDGET_BYTES = 512 * 1024 * 1024
 _FLCE_LOW_VRAM_BUDGET_BYTES = 256 * 1024 * 1024
 _FLCE_TIGHT_VRAM_BUDGET_BYTES = 128 * 1024 * 1024
@@ -1263,7 +1263,7 @@ def _single_pass_softcap_ce_kernel(
         x_eff = softcap_log2 * t
         e = tl.math.exp2(x_eff)
         d_vec += e
-        tl.store(tile_ptr + offs, (e * (1.0 - t * t)).to(x_dtype), eviction_policy="evict_first")
+        tl.store(tile_ptr + offs, (e * (1.0 - t * t)).to(x_dtype))
         if RETURN_TOKEN_ACCURACY:
             if start + BLOCK_SIZE <= y:
                 tile_beaten = x_eff >= x_y_eff_log2
@@ -1281,7 +1281,7 @@ def _single_pass_softcap_ce_kernel(
         x_eff = softcap_log2 * t
         e = tl.where(valid_mask, tl.math.exp2(x_eff), 0.0)
         d_vec += e
-        tl.store(tile_ptr + offs, (e * (1.0 - t * t)).to(x_dtype), mask=store_mask, eviction_policy="evict_first")
+        tl.store(tile_ptr + offs, (e * (1.0 - t * t)).to(x_dtype), mask=store_mask)
         if RETURN_TOKEN_ACCURACY:
             if start + BLOCK_SIZE <= y:
                 tile_beaten = valid_mask & (x_eff >= x_y_eff_log2)
@@ -1609,7 +1609,9 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
                 else (
                     up_xl_min
                     if want_xl
-                    else (up_large_min if want_large else (up_med_min if can_upgrade else _FLCE_LOW_VRAM_MIN_FREE_BYTES))
+                    else (
+                        up_large_min if want_large else (up_med_min if can_upgrade else _FLCE_LOW_VRAM_MIN_FREE_BYTES)
+                    )
                 )
             )
             if want_xxl and cached_free >= up_xxl_min:
@@ -2791,10 +2793,17 @@ def _fused_causal_lm_loss(
     precomputed_active: tuple[torch.Tensor, int] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """The fused loss and token accuracy over the kept hidden states, applying ``transform``."""
+    use_token_scaling = bool(kwargs.get("use_token_scaling", False))
     if transform.softcap is not None or transform.vocab_size is not None:
-        return _fused_transform_causal_lm_loss(
-            model, transform, hidden_states, labels, shift_labels, kwargs, precomputed_active=precomputed_active
-        )
+        if not use_token_scaling:
+            return _fused_transform_causal_lm_loss(
+                model, transform, hidden_states, labels, shift_labels, kwargs, precomputed_active=precomputed_active
+            )
+        if transform.vocab_size is not None:
+            raise NotImplementedError(
+                "use_token_scaling (DFT loss) is not supported with truncated-vocabulary FLCE; "
+                "set fused_linear_cross_entropy: false."
+            )
     if getattr(model.lm_head, "bias", None) is not None:
         raise ValueError(
             f"Liger fused_linear_cross_entropy computes logits from lm_head.weight alone, but "
@@ -2816,6 +2825,7 @@ def _fused_causal_lm_loss(
             shift_labels=shift_labels,
             # Off the head, as a composite wrapper's `config.hidden_size` is the wrapper's.
             hidden_size=model.lm_head.weight.shape[-1],
+            final_logit_softcapping=transform.softcap,
             **kwargs,
         )
         loss, _, token_accuracy, _ = unpack_cross_entropy_result(result)
@@ -2853,7 +2863,9 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
         if router_logits_flag is not None:
             kwargs["output_router_logits"] = router_logits_flag
 
-        loss_only = {k: kwargs.pop(k) for k in ("num_items_in_batch", "return_token_accuracy") if k in kwargs}
+        loss_only = {
+            k: kwargs.pop(k) for k in ("num_items_in_batch", "return_token_accuracy", "use_token_scaling") if k in kwargs
+        }
 
         # Hoist label shifting + active-row nonzero (and async flash-mask check) BEFORE self.model(...) so neither sync
         # drains the backbone forward pipeline or stalls behind embed_tokens all-gather.
@@ -2916,6 +2928,8 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
                 **kwargs,
             )
 
+        if logits_to_keep is None:
+            logits_to_keep = 0
         slice_indices = slice(-logits_to_keep, None) if isinstance(logits_to_keep, int) else logits_to_keep
         kept_hidden_states = outputs.last_hidden_state[:, slice_indices, :]
         loss_kwargs = {**kwargs, **loss_only}
@@ -2958,10 +2972,10 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
             "attentions": outputs.attentions,
             "router_logits": getattr(outputs, "router_logits", None),
         }
-        if not hasattr(outputs, "image_outputs"):
-            return LigerMoeCausalLMOutputWithPast(token_accuracy=token_accuracy, **output_kwargs)
         result = LigerMoeCausalLMOutputWithPast(token_accuracy=token_accuracy, **output_kwargs)
-        result.image_outputs = outputs.image_outputs
+        for attr in ("image_outputs", "audio_outputs", "image_hidden_states", "audio_hidden_states"):
+            if hasattr(outputs, attr):
+                setattr(result, attr, getattr(outputs, attr))
         return result
 
     return lce_forward
