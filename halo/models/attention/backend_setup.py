@@ -248,9 +248,12 @@ def patch_transformers_flash_mask_memo() -> None:
         cache = memo[1]
         if kv_length not in cache:
             is_all_ones = _consume_async_flash_mask(attention_mask, version, kv_length)
-            if is_all_ones:
+            if is_all_ones is True:
                 cache[kv_length] = None
                 return None
+            if is_all_ones is False and attention_mask.ndim == 2 and attention_mask.shape[1] == kv_length:
+                cache[kv_length] = attention_mask
+                return attention_mask
             cache[kv_length] = fn(
                 batch_size,
                 q_length,
@@ -364,13 +367,13 @@ def is_memoized_all_ones_mask(attention_mask: torch.Tensor | None) -> bool:
         if memo is not None and memo[0] == candidate._version and seq_len in memo[1] and memo[1][seq_len] is None:
             return True
     is_all_ones = _consume_async_flash_mask(attention_mask, version, seq_len)
-    if is_all_ones:
+    if is_all_ones is not None:
         memo = getattr(attention_mask, _FLASH_MASK_MEMO_ATTR, None)
         if memo is None or memo[0] != version:
             memo = (version, {})
             setattr(attention_mask, _FLASH_MASK_MEMO_ATTR, memo)
-        memo[1][seq_len] = None
-        return True
+        memo[1][seq_len] = None if is_all_ones else attention_mask
+        return is_all_ones
     return False
 
 

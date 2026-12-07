@@ -278,6 +278,41 @@ def _materialize_nonpersistent_buffers_from_config_twin(
     )
 
 
+def _supports_config_only_meta_shell(
+    model_name_or_path: str,
+    model_class,
+    config,
+    trust_remote_code: bool,
+    model_kwargs: dict,
+) -> bool:
+    """True for a local sharded unquantized safetensors checkpoint whose class uses standard HF loading, so
+    building the meta shell from ``config`` skips opening every shard and stranding non-persistent buffers."""
+    if (
+        trust_remote_code
+        or getattr(config, "quantization_config", None) is not None
+        or not os.path.isdir(model_name_or_path)
+        or not os.path.isfile(os.path.join(model_name_or_path, "model.safetensors.index.json"))
+        or (set(model_kwargs) - {"attn_implementation", "revision"})
+    ):
+        return False
+    if getattr(model_class, "from_config", None) is not None:
+        return getattr(model_class, "__module__", "").startswith("transformers.")
+    return (
+        isinstance(model_class, type)
+        and issubclass(model_class, PreTrainedModel)
+        and getattr(model_class.from_pretrained, "__func__", None) is PreTrainedModel.from_pretrained.__func__
+    )
+
+
+def _apply_shell_path_metadata(model: nn.Module, model_name_or_path: str) -> None:
+    """Match ``from_pretrained``'s ``name_or_path`` attributes on a config-built shell."""
+    if os.path.isdir(model_name_or_path):
+        model.name_or_path = model_name_or_path
+        cfg = getattr(model, "config", None)
+        if cfg is not None and not getattr(cfg, "_name_or_path", ""):
+            cfg._name_or_path = model_name_or_path
+
+
 def instantiate_on_meta(
     model_name_or_path: str,
     model_class,
@@ -288,11 +323,25 @@ def instantiate_on_meta(
     config_only: bool = False,
     **model_kwargs,
 ) -> nn.Module:
-    """Instantiate on meta at the run's ``dtype``. ``from_pretrained(device_map="meta")`` first (weight tying, custom
-    init); a config-only build when that fails (GLM4's non-Parameter attrs) or under ``config_only``, for an index
-    naming shards this filesystem lacks (a per-node pipeline save)."""
+    """Instantiate on meta at the run's ``dtype``. Local sharded unquantized checkpoints with standard HF classes
+    build directly from ``config`` (skipping shard opens and buffer grafting); other checkpoints try
+    ``from_pretrained(device_map="meta")`` first and fall back to ``config`` on failure."""
     model_class = _resolve_remote_code_class(model_class, config, trust_remote_code, model_kwargs.get("revision"))
     dtype = resolve_load_dtype(dtype, config)
+    if not config_only and _supports_config_only_meta_shell(
+        model_name_or_path, model_class, config, trust_remote_code, model_kwargs
+    ):
+        try:
+            model = _instantiate_from_config_on_meta(model_class, config, dtype, trust_remote_code, **model_kwargs)
+        except MetaShellBuildError as e:
+            logger.warning(
+                f"Config-only meta shell fast path failed for {model_class.__name__} ({e}); "
+                f"falling back to from_pretrained(device_map='meta')."
+            )
+        else:
+            _apply_shell_path_metadata(model, model_name_or_path)
+            _restore_checkpoint_generation_config(model, model_name_or_path, model_kwargs.get("revision"))
+            return model
     if not config_only:
         try:
             model = model_class.from_pretrained(
@@ -314,5 +363,6 @@ def instantiate_on_meta(
             )
             return model
     model = _instantiate_from_config_on_meta(model_class, config, dtype, trust_remote_code, **model_kwargs)
+    _apply_shell_path_metadata(model, model_name_or_path)
     _restore_checkpoint_generation_config(model, model_name_or_path, model_kwargs.get("revision"))
     return model

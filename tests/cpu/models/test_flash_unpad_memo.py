@@ -12,6 +12,7 @@ from transformers import modeling_flash_attention_utils as flash_utils
 
 from halo.model_loading import model_preparation
 from halo.models.attention.backend_setup import (
+    is_memoized_all_ones_mask,
     patch_transformers_flash_mask_memo,
     patch_transformers_flash_unpad_memo,
     patch_transformers_packed_sequence_probe,
@@ -258,6 +259,33 @@ def test_hybrid_full_and_sliding_shares_one_flash_mask_and_unpad_derivation(flas
     assert torch.equal(memo.logits, base.logits)
     assert memo.grads.keys() == base.grads.keys()
     assert all(torch.equal(memo.grads[name], grad) for name, grad in base.grads.items())
+
+
+def test_async_flash_mask_negative_result_is_memoized_without_resync(flash_path):
+    """When ``is_memoized_all_ones_mask`` consumes a False async probe on a padded batch, it caches the negative
+    result so the subsequent ``flash_attention_mask`` call does not run a second ``all()`` check."""
+    orig = masking_utils.flash_attention_mask
+    calls = 0
+
+    @functools.wraps(orig)
+    def counted(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return orig(*args, **kwargs)
+
+    masking_utils.flash_attention_mask = counted
+    patch_transformers_flash_mask_memo()
+
+    class _FakeDoneEvent:
+        def synchronize(self) -> None:
+            pass
+
+    padded = torch.tensor([[1, 1, 1, 0], [1, 1, 0, 0]], dtype=torch.long)
+    padded._halo_async_flash_mask = (padded._version, 4, 0, torch.tensor(False), _FakeDoneEvent(), None)
+    assert is_memoized_all_ones_mask(padded) is False
+    out = masking_utils.flash_attention_mask(2, 4, 4, attention_mask=padded)
+    assert out is padded
+    assert calls == 0, f"expected negative memo hit with 0 upstream calls, got {calls}"
 
 
 if __name__ == "__main__":

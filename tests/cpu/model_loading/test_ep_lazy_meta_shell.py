@@ -330,5 +330,27 @@ def test_ancestor_config_leaf_graft_skips_sub_twin_build(monkeypatch):
     assert torch.equal(root.vision_tower.rotary.inv_freq, torch.arange(16, dtype=torch.float32))
 
 
+def test_sharded_local_checkpoint_skips_from_pretrained_meta_load(monkeypatch, tmp_path, config):
+    """A local sharded unquantized safetensors checkpoint builds its meta shell directly from config without
+    calling ``from_pretrained(device_map='meta')``, keeping real buffers and ``name_or_path`` metadata."""
+    torch.manual_seed(0)
+    GptOssForCausalLM(config).to(torch.bfloat16).save_pretrained(
+        tmp_path, safe_serialization=True, max_shard_size="1KB"
+    )
+    assert (tmp_path / "model.safetensors.index.json").is_file()
+
+    def forbid_from_pretrained(*args, **kwargs):
+        raise AssertionError("from_pretrained must not run for a local sharded unquantized checkpoint")
+
+    monkeypatch.setattr(AutoModelForCausalLM, "from_pretrained", forbid_from_pretrained)
+    shell = instantiate_on_meta(
+        str(tmp_path), AutoModelForCausalLM, config, dtype=torch.bfloat16, trust_remote_code=False
+    )
+    assert all(p.is_meta for p in shell.parameters())
+    assert all(not b.is_meta for b in shell.buffers())
+    assert shell.name_or_path == str(tmp_path)
+    assert shell.config._name_or_path == str(tmp_path)
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
