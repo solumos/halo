@@ -5,6 +5,7 @@ atomic-free (deterministic) with dynamic row/sequence counts unspecialized so va
 from __future__ import annotations
 
 import os
+from collections.abc import Callable
 
 import torch
 import triton
@@ -4145,7 +4146,7 @@ def warm_post_expert_unpermute(
     _warmed_post_expert_unpermute.add(key)
 
 
-def warm_muse_spark_kernels(
+def build_muse_spark_warmup_units(
     device: torch.device,
     dtype: torch.dtype,
     weight_dtype: torch.dtype,
@@ -4164,11 +4165,9 @@ def warm_muse_spark_kernels(
     lora_rank: int = 32,
     max_seq_len: int | None = None,
     max_batch_size: int | None = None,
-) -> None:
-    """Compile every reachable Muse Spark Triton kernel forward and backward on one synthetic row. Rank-local; units
-    are split finely and rotated by ``LOCAL_RANK`` so ranks sharing ``TRITON_CACHE_DIR`` compile distinct kernels in
-    parallel."""
-    units = []
+) -> list[Callable[[], None]]:
+    """Build atomic Muse Spark Triton warm-up units so callers can pool and rank-rotate them across modules."""
+    units: list[Callable[[], None]] = []
 
     for hidden, eps in sorted(centered_layouts):
 
@@ -4374,5 +4373,50 @@ def warm_muse_spark_kernels(
 
         units.append(_warm_ep_router)
 
+    return units
+
+
+def warm_muse_spark_kernels(
+    device: torch.device,
+    dtype: torch.dtype,
+    weight_dtype: torch.dtype,
+    centered_layouts: set[tuple[int, float]],
+    input_scaled_layouts: set[tuple[int, float]],
+    residual_layouts: set[tuple[int, float, float]],
+    fused_attn_res_layouts: set[tuple[int, float, float, float]] = frozenset(),
+    fused_ffn_res_layouts: set[tuple[int, float, float, float]] = frozenset(),
+    attn_head_layouts: set[tuple[int, int, int, float]] = frozenset(),
+    fused_attn_res_pre_ffn_layouts: set[tuple[int, float, float, float, float]] = frozenset(),
+    *,
+    ep_unpermute_layouts: set[tuple] | frozenset[tuple] = frozenset(),
+    ep_router_layouts: set[tuple[int, int, int]] | frozenset[tuple[int, int, int]] = frozenset(),
+    warm_trainable: bool = True,
+    warm_frozen: bool = True,
+    lora_rank: int = 32,
+    max_seq_len: int | None = None,
+    max_batch_size: int | None = None,
+) -> None:
+    """Compile every reachable Muse Spark Triton kernel forward and backward on one synthetic row. Rank-local; units
+    are split finely and rotated by ``LOCAL_RANK`` so ranks sharing ``TRITON_CACHE_DIR`` compile distinct kernels in
+    parallel."""
+    units = build_muse_spark_warmup_units(
+        device,
+        dtype,
+        weight_dtype,
+        centered_layouts,
+        input_scaled_layouts,
+        residual_layouts,
+        fused_attn_res_layouts,
+        fused_ffn_res_layouts,
+        attn_head_layouts,
+        fused_attn_res_pre_ffn_layouts,
+        ep_unpermute_layouts=ep_unpermute_layouts,
+        ep_router_layouts=ep_router_layouts,
+        warm_trainable=warm_trainable,
+        warm_frozen=warm_frozen,
+        lora_rank=lora_rank,
+        max_seq_len=max_seq_len,
+        max_batch_size=max_batch_size,
+    )
     for unit in _rotated_for_local_rank(units):
         unit()

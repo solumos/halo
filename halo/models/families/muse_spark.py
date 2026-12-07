@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import functools
 import logging
+from collections.abc import Callable
 
 import torch
 import torch.nn.functional as F
@@ -21,6 +22,7 @@ from halo.hardware import supports_flash_attention
 from halo.kernels.muse_spark import (
     MAX_FUSED_POST_EXPERT_HIDDEN,
     MAX_SINGLE_PASS_NORM,
+    build_muse_spark_warmup_units,
     centered_rms_norm,
     input_scaled_rms_norm,
     input_scaled_rms_norm_residual_gate,
@@ -31,7 +33,6 @@ from halo.kernels.muse_spark import (
     rms_norm_residual_gate_centered_norm,
     rms_norm_sigmoid_gate,
     rms_norm_sigmoid_gate_lora_a,
-    warm_muse_spark_kernels,
 )
 from halo.log import warn_once
 from halo.models.attention.backend_setup import (
@@ -48,7 +49,11 @@ from halo.models.attention.backend_setup import (
     scatter_unpad_hidden,
 )
 from halo.models.gradient_checkpointing import active_recompute_scope, patch_layer_forward
-from halo.models.kernel_warmups import current_warmup_hints, register_kernel_warmup
+from halo.models.kernel_warmups import (
+    current_warmup_hints,
+    register_kernel_warmup_units,
+    rotate_units_for_local_rank,
+)
 from halo.models.upstream.upstream_guard import takes_legacy_cache_names, verify_upstream_parameters
 from halo.runtime.ranks import is_global_main_process
 
@@ -1418,11 +1423,11 @@ def _build_model_forward(original):
     return forward
 
 
-def warm_muse_spark(model: nn.Module) -> None:
-    """Compile every reachable Muse Spark Triton kernel that ``model``'s CUDA modules will launch, so no step compiles
-    mid-run. Rank-local, no collective; a no-op with the knob off."""
+def _collect_muse_spark_warmup_units(model: nn.Module) -> list[Callable[[], None]]:
+    """Collect reachable Muse Spark Triton warm-up units so :func:`warm_registered_kernels` pools and rank-rotates
+    them together with head/CE warm-ups across ranks. Rank-local, no collective."""
     if not uses_muse_spark_kernels() or not torch.cuda.is_available():
-        return
+        return []
     hints = current_warmup_hints()
     allow_cpu_staged = (
         hints.use_peft is not None
@@ -1601,6 +1606,7 @@ def warm_muse_spark(model: nn.Module) -> None:
                 and (dev := _target_dev(param)) is not None
             ):
                 _bucket(dev, param.dtype)[2].add((param.numel(), float(module.temperature), float(module.eps)))
+    units: list[Callable[[], None]] = []
     for (device, dtype), (
         centered,
         input_scaled,
@@ -1645,25 +1651,35 @@ def warm_muse_spark(model: nn.Module) -> None:
             warm_trainable = has_trainable_norm or not has_frozen_norm
             warm_frozen = has_frozen_norm or not has_trainable_norm
         ep_routers = ep_routers_by_device.pop(device, set()) if dtype == torch.bfloat16 else frozenset()
-        warm_muse_spark_kernels(
-            device,
-            dtype,
-            dtype,
-            centered,
-            input_scaled,
-            residual,
-            attn_res,
-            ffn_res,
-            attn_heads,
-            attn_res_pre_ffn,
-            ep_unpermute_layouts=ep_unpermute,
-            ep_router_layouts=ep_routers,
-            warm_trainable=warm_trainable,
-            warm_frozen=warm_frozen,
-            lora_rank=hints.lora_rank or 32,
-            max_seq_len=hints.max_seq_len,
-            max_batch_size=hints.max_batch_size,
+        units.extend(
+            build_muse_spark_warmup_units(
+                device,
+                dtype,
+                dtype,
+                centered,
+                input_scaled,
+                residual,
+                attn_res,
+                ffn_res,
+                attn_heads,
+                attn_res_pre_ffn,
+                ep_unpermute_layouts=ep_unpermute,
+                ep_router_layouts=ep_routers,
+                warm_trainable=warm_trainable,
+                warm_frozen=warm_frozen,
+                lora_rank=hints.lora_rank or 32,
+                max_seq_len=hints.max_seq_len,
+                max_batch_size=hints.max_batch_size,
+            )
         )
+    return units
+
+
+def warm_muse_spark(model: nn.Module) -> None:
+    """Compile every reachable Muse Spark Triton kernel that ``model``'s CUDA modules will launch, so no step compiles
+    mid-run. Rank-local, no collective; a no-op with the knob off."""
+    for unit in rotate_units_for_local_rank(_collect_muse_spark_warmup_units(model)):
+        unit()
 
 
 def apply_muse_spark_patches() -> None:
@@ -1721,4 +1737,4 @@ def apply_muse_spark_patches() -> None:
         )
         patch_layer_forward(model_cls, _build_model_forward(model_cls.forward))
 
-    register_kernel_warmup(warm_muse_spark)
+    register_kernel_warmup_units(_collect_muse_spark_warmup_units)

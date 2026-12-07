@@ -846,7 +846,6 @@ def _try_fast_sharded_cpu_load(model_class, model_name_or_path: str | None, kwar
             style_name = _get_parameter_plan(mod_name, tp_plan, is_weight=False)
             if style_name is not None:
                 ALL_PARALLEL_STYLES[style_name].install_forward(module, tp_mesh)
-        model._tp_plan = tp_plan
         model._tp_size = tp_size
         model._device_mesh = full_device_mesh
         model._is_distributed_loading_by_transformers = True

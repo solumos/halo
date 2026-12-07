@@ -22,7 +22,12 @@ from halo.data.conversation import as_conversation, fold_system_into_conversatio
 from halo.data.jinja_render_worker import (
     extract_jinja_render_spec,
     extract_slim_arrow_table,
+    has_fast_template_renderer,
     has_plain_arrow_backing,
+    render_offline_grpo_table_in_process,
+    render_offline_grpo_table_in_process_fast,
+    render_rlvr_online_table_in_process,
+    render_rlvr_online_table_in_process_fast,
     run_jinja_render_subprocesses,
 )
 from halo.data.pipeline.map_column_types import has_json_leaves
@@ -35,6 +40,7 @@ _MIN_OFFLINE_GRPO_SUBPROCESS_ROWS = 512
 _MAX_OFFLINE_GRPO_SUBPROCESS_WORKERS = 16
 _STRING_32BIT_SAFE_BYTES = 1_500_000_000
 _ARROW_BUILD_CHUNK_ROWS = 4096
+_DEFAULT_RUN_JINJA_RENDER_SUBPROCESSES = run_jinja_render_subprocesses
 
 
 def _chunked_array_from_list(values: list[Any], pa_type: pa.DataType) -> pa.ChunkedArray:
@@ -138,18 +144,22 @@ def resolve_offline_grpo_subprocess_spec(
     """Validate that an offline GRPO split has plain Arrow features (no ``Json`` columns) and matches
     ``tokenizer.apply_chat_template`` bit-for-bit on a prompt + completion probe; returns
     ``(full_table, template_str, special_tokens, sub_workers)`` or ``None`` to fall back to ``coordinated_map``."""
-    if tools_field or reasoning_effort_field or num_workers <= 1:
+    if tools_field or reasoning_effort_field:
         return None
     n_rows = len(split_ds)
-    if n_rows < _MIN_OFFLINE_GRPO_SUBPROCESS_ROWS:
+    if n_rows == 0 or "prompt" not in split_ds.column_names or "completions" not in split_ds.column_names:
         return None
-    if "prompt" not in split_ds.column_names or "completions" not in split_ds.column_names:
+    in_proc_fast = (
+        run_jinja_render_subprocesses is _DEFAULT_RUN_JINJA_RENDER_SUBPROCESSES
+        and has_fast_template_renderer(getattr(tokenizer, "chat_template", None))
+    )
+    if not in_proc_fast and (num_workers <= 1 or n_rows < _MIN_OFFLINE_GRPO_SUBPROCESS_ROWS):
         return None
     full_table = extract_slim_arrow_table(split_ds)
     if full_table is None:
         return None
-    sub_workers = min(num_workers, _MAX_OFFLINE_GRPO_SUBPROCESS_WORKERS, max(1, n_rows // 128))
-    if sub_workers <= 1:
+    sub_workers = min(max(1, num_workers), _MAX_OFFLINE_GRPO_SUBPROCESS_WORKERS, max(1, n_rows // 128))
+    if not in_proc_fast and sub_workers <= 1:
         return None
 
     # Find a probe row with at least one completion so assistant-turn Jinja logic is verified before spawning workers.
@@ -200,17 +210,40 @@ def render_offline_grpo_split_from_spec(
     :func:`resolve_offline_grpo_subprocess_spec`."""
     full_table, template_str, special_tokens, sub_workers = spec
     slim_table = full_table.select(["prompt", "completions"])
-    worker_tables = run_jinja_render_subprocesses(
-        slim_table,
-        {
-            "mode": "offline_grpo",
-            "template_str": template_str,
-            "special_tokens": special_tokens,
-            "wire_form_ok": supports_wire_form_arguments(tokenizer, with_tools=False),
-        },
-        num_workers=sub_workers,
-        scratch_dir=scratch_dir,
+    wire_form_ok = supports_wire_form_arguments(tokenizer, with_tools=False)
+    fast_table = (
+        render_offline_grpo_table_in_process_fast(
+            slim_table,
+            template_str=template_str,
+            special_tokens=special_tokens,
+            wire_form_ok=wire_form_ok,
+        )
+        if run_jinja_render_subprocesses is _DEFAULT_RUN_JINJA_RENDER_SUBPROCESSES
+        else None
     )
+    if fast_table is not None:
+        worker_tables = [fast_table]
+    elif run_jinja_render_subprocesses is _DEFAULT_RUN_JINJA_RENDER_SUBPROCESSES and sub_workers <= 1:
+        worker_tables = [
+            render_offline_grpo_table_in_process(
+                slim_table,
+                template_str=template_str,
+                special_tokens=special_tokens,
+                wire_form_ok=wire_form_ok,
+            )
+        ]
+    else:
+        worker_tables = run_jinja_render_subprocesses(
+            slim_table,
+            {
+                "mode": "offline_grpo",
+                "template_str": template_str,
+                "special_tokens": special_tokens,
+                "wire_form_ok": wire_form_ok,
+            },
+            num_workers=max(1, sub_workers),
+            scratch_dir=scratch_dir,
+        )
     prompt_col: pa.ChunkedArray = pa.chunked_array(
         [c for tbl in worker_tables for c in tbl.column("prompt").chunks], type=pa.large_string()
     )
@@ -269,17 +302,23 @@ def resolve_rlvr_online_subprocess_spec(
     """Validate that an online RLVR split has plain Arrow features and matches ``tokenizer.apply_chat_template``
     bit-for-bit on a generation-prompt probe; returns ``(template_str, special_tokens, sub_workers)`` or ``None`` to
     fall back to ``coordinated_map_and_filter``."""
-    if tools_field or reasoning_effort_field or reasoning_effort == "random" or num_workers <= 1:
+    if tools_field or reasoning_effort_field or reasoning_effort == "random":
         return None
     n_rows = len(split_ds)
-    if n_rows < _MIN_OFFLINE_GRPO_SUBPROCESS_ROWS or prompt_field not in split_ds.column_names:
+    if n_rows == 0 or prompt_field not in split_ds.column_names:
+        return None
+    in_proc_fast = (
+        run_jinja_render_subprocesses is _DEFAULT_RUN_JINJA_RENDER_SUBPROCESSES
+        and has_fast_template_renderer(getattr(tokenizer, "chat_template", None))
+    )
+    if not in_proc_fast and (num_workers <= 1 or n_rows < _MIN_OFFLINE_GRPO_SUBPROCESS_ROWS):
         return None
     if has_json_leaves(features):
         return None
     if not has_plain_arrow_backing(split_ds):
         return None
-    sub_workers = min(num_workers, _MAX_OFFLINE_GRPO_SUBPROCESS_WORKERS, max(1, n_rows // 128))
-    if sub_workers <= 1:
+    sub_workers = min(max(1, num_workers), _MAX_OFFLINE_GRPO_SUBPROCESS_WORKERS, max(1, n_rows // 128))
+    if not in_proc_fast and sub_workers <= 1:
         return None
 
     raw_p0 = split_ds[0][prompt_field]
@@ -328,21 +367,53 @@ def render_rlvr_online_split_from_spec(
     strip_bos = tokenizer.bos_token if specials.adds_leading_bos else None
     static_kwargs: dict[str, Any] = {"reasoning_effort": reasoning_effort} if reasoning_effort is not None else {}
 
-    worker_tables = run_jinja_render_subprocesses(
-        full_table.select([prompt_field]),
-        {
-            "mode": "rlvr_online",
-            "template_str": template_str,
-            "special_tokens": special_tokens,
-            "static_kwargs": static_kwargs,
-            "prompt_field": prompt_field,
-            "system_prompt": system_prompt,
-            "strip_bos_token": strip_bos,
-            "wire_form_ok": supports_wire_form_arguments(tokenizer, with_tools=False),
-        },
-        num_workers=sub_workers,
-        scratch_dir=scratch_dir,
+    slim_table = full_table.select([prompt_field])
+    wire_form_ok = supports_wire_form_arguments(tokenizer, with_tools=False)
+    fast_table = (
+        render_rlvr_online_table_in_process_fast(
+            slim_table,
+            template_str=template_str,
+            special_tokens=special_tokens,
+            static_kwargs=static_kwargs,
+            prompt_field=prompt_field,
+            system_prompt=system_prompt,
+            strip_bos_token=strip_bos,
+            wire_form_ok=wire_form_ok,
+        )
+        if run_jinja_render_subprocesses is _DEFAULT_RUN_JINJA_RENDER_SUBPROCESSES
+        else None
     )
+    if fast_table is not None:
+        worker_tables = [fast_table]
+    elif run_jinja_render_subprocesses is _DEFAULT_RUN_JINJA_RENDER_SUBPROCESSES and sub_workers <= 1:
+        worker_tables = [
+            render_rlvr_online_table_in_process(
+                slim_table,
+                template_str=template_str,
+                special_tokens=special_tokens,
+                static_kwargs=static_kwargs,
+                prompt_field=prompt_field,
+                system_prompt=system_prompt,
+                strip_bos_token=strip_bos,
+                wire_form_ok=wire_form_ok,
+            )
+        ]
+    else:
+        worker_tables = run_jinja_render_subprocesses(
+            slim_table,
+            {
+                "mode": "rlvr_online",
+                "template_str": template_str,
+                "special_tokens": special_tokens,
+                "static_kwargs": static_kwargs,
+                "prompt_field": prompt_field,
+                "system_prompt": system_prompt,
+                "strip_bos_token": strip_bos,
+                "wire_form_ok": wire_form_ok,
+            },
+            num_workers=max(1, sub_workers),
+            scratch_dir=scratch_dir,
+        )
     all_prompts = [text for tbl in worker_tables for text in tbl.column("prompt").to_pylist()]
 
     keep_indices: list[int] = []

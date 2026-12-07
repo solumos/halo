@@ -80,6 +80,7 @@ from halo.trainers.grpo.rollout.engine_preflight import (
     verify_server_flags,
 )
 from halo.trainers.grpo.rollout.weight_push import reject_unsyncable_config
+from halo.weight_sync.parity_probe import resolve_parity_probe_mode
 
 
 def build_rlvr_row_fn(args: OnlineGRPOScriptArguments, tokenizer):
@@ -381,6 +382,28 @@ def main():
         and effective_attn == "flash_attention_4"
     )
     has_modules_to_save = bool(getattr(model_config, "lora_modules_to_save", None))
+    gc_use_reentrant = bool((grpo_config.gradient_checkpointing_kwargs or {}).get("use_reentrant", True)) or (
+        not parallelism_config.is_pp_mode and (parallelism_config.has_ep_group or parallelism_config.is_cp_mode)
+    )
+    steps_per_gen = getattr(grpo_config, "steps_per_generation", None)
+    grad_accum = getattr(grpo_config, "gradient_accumulation_steps", 1)
+    misaligned_accum = steps_per_gen is not None and steps_per_gen != grad_accum
+    unfused_vllm_is = bool(getattr(grpo_config, "vllm_importance_sampling_correction", True)) and (
+        not bool(getattr(args, "loss_forward_importance_weights", False))
+        or bool(getattr(args, "balance_token_mass", False))
+    )
+    parity_probe_active = resolve_parity_probe_mode() != "off" and not parallelism_config.is_cp_mode
+    needs_no_grad = bool(
+        online_eval_enabled
+        or float(getattr(grpo_config, "beta", 0.0) or 0.0) > 0.0
+        or int(getattr(grpo_config, "num_iterations", 1) or 1) > 1
+        or (bool(getattr(grpo_config, "gradient_checkpointing", False)) and gc_use_reentrant)
+        or misaligned_accum
+        or unfused_vllm_is
+        or parity_probe_active
+        or bool(args.use_sdpg)
+        or getattr(grpo_config, "routing_replay", None) is not None
+    )
     with warmup_hints_scope(
         use_peft=None if (model_config.use_peft and has_modules_to_save) else bool(model_config.use_peft),
         lora_rank=int(model_config.lora_r) if model_config.use_peft else None,
@@ -390,6 +413,7 @@ def main():
         needs_full_logits=not bool(args.use_chunked_grpo_logprobs),
         max_seq_len=online_max_seq_len,
         max_batch_size=1 if rows_forward_densely else online_max_bsz,
+        needs_no_grad=needs_no_grad,
     ):
         model, tokenizer = load_model_and_tokenizer(
             context, grpo_config, model_config, args, attn_default=requested_attn

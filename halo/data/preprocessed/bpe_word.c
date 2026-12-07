@@ -297,7 +297,10 @@ static int bpe_encode_word_long(
 
     int32_t syms[STACK_BPE_LIMIT];
     int n = 0;
-    if (m->direct_vocab != NULL) {
+    uint8_t hi = 0;
+    for (size_t i = 0; i < wlen; i++) hi |= word[i];
+    int is_ascii = ((hi & 0x80u) == 0u);
+    if (m->direct_vocab != NULL && (m->ignore_merges || is_sp || is_ascii)) {
         int32_t direct_id = -1;
         if (bpe_direct_vocab_lookup(
                 m->direct_vocab, m->direct_seg_mask, m->direct_seg_shift, m->direct_seg_and,
@@ -308,7 +311,9 @@ static int bpe_encode_word_long(
         }
     }
     if (n == 0) {
-        if (is_sp) {
+        if (is_ascii && m->ascii_pair != NULL) {
+            n = bpe_merge_stack_ascii(m, word, (int)wlen, syms);
+        } else if (is_sp) {
 #if !defined(BPE_ACTIVE_FAMILY) || BPE_ACTIVE_FAMILY == 5
             n = bpe_merge_stack_ids(m, syms, (int)bpe_sp_map_initial_symbols(m, word, wlen, syms));
 #else
@@ -372,7 +377,18 @@ int bpe_encode_word_slow(
     }
     int32_t syms[16];
     int n = 0;
-    if (m->direct_vocab != NULL) {
+    int is_ascii = (((w0 | w1) & 0x8080808080808080ULL) == 0ULL);
+    if (wlen == 2u && is_ascii && m->ascii_pair != NULL && !m->ignore_merges) {
+        AsciiPairMerge ap = m->ascii_pair[((uint32_t)word[0] << 7) | (uint32_t)word[1]];
+        if (ap.rank != UINT32_MAX) {
+            syms[0] = ap.merged;
+            n = 1;
+        } else {
+            syms[0] = is_sp ? m->sp_ascii_to_id[word[0]] : m->byte_to_id[word[0]];
+            syms[1] = is_sp ? m->sp_ascii_to_id[word[1]] : m->byte_to_id[word[1]];
+            n = 2;
+        }
+    } else if (m->direct_vocab != NULL && (m->ignore_merges || is_sp || (wlen >= 3u && is_ascii))) {
         int32_t direct_id = -1;
         if (bpe_direct_vocab_lookup(
                 m->direct_vocab, m->direct_seg_mask, m->direct_seg_shift, m->direct_seg_and,
@@ -383,7 +399,7 @@ int bpe_encode_word_slow(
         }
     }
     if (n == 0) {
-        if (((w0 | w1) & 0x8080808080808080ULL) == 0ULL && m->ascii_pair != NULL) {
+        if (is_ascii && m->ascii_pair != NULL) {
             n = bpe_merge_stack_ascii(m, word, (int)wlen, syms);
         } else if (is_sp) {
 #if !defined(BPE_ACTIVE_FAMILY) || BPE_ACTIVE_FAMILY == 5

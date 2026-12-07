@@ -447,9 +447,9 @@ def _resolve_worker_conversation(conv: Any, *, wire_form_ok: bool) -> Any:
 
 
 def _render_chat_worker_slice(cfg: dict[str, Any], table: pa.Table, start: int, end: int) -> pa.Table:
-    compiled = _compile_jinja_template(cfg["template_str"])
     render_ctx = {**_BASE_RENDER_KWARGS, **cfg["special_tokens"], **cfg["static_kwargs"]}
     fast_render = build_fast_template_renderer(cfg["template_str"], render_ctx)
+    compiled = None if fast_render is not None else _compile_jinja_template(cfg["template_str"])
     conv_field = cfg["conv_field"]
     system_prompt = cfg["system_prompt"]
     supports_system = cfg["supports_system"]
@@ -471,6 +471,8 @@ def _render_chat_worker_slice(cfg: dict[str, Any], table: pa.Table, start: int, 
         prepped = _resolve_worker_conversation(folded, wire_form_ok=wire_form_ok)
         text = fast_render(prepped) if fast_render is not None else None
         if text is None:
+            if compiled is None:
+                compiled = _compile_jinja_template(cfg["template_str"])
             text = compiled.render(messages=prepped, **render_ctx)
         if strip_bos and text.startswith(strip_bos):
             text = text[strip_bos_len:]
@@ -514,9 +516,9 @@ def _normalize_preference_row(row: dict[str, Any]) -> dict[str, Any]:
 
 
 def _render_pref_worker_slice(cfg: dict[str, Any], table: pa.Table, start: int, end: int) -> pa.Table:
-    compiled = _compile_jinja_template(cfg["template_str"])
     render_ctx = {**_BASE_RENDER_KWARGS, **cfg["special_tokens"]}
     fast_render = build_fast_template_renderer(cfg["template_str"], render_ctx)
+    compiled = None if fast_render is not None else _compile_jinja_template(cfg["template_str"])
     needed = cfg["needed_columns"]
     wire_form_ok = cfg["wire_form_ok"]
 
@@ -535,12 +537,18 @@ def _render_pref_worker_slice(cfg: dict[str, Any], table: pa.Table, start: int, 
         fr_conv = _resolve_worker_conversation(p_msgs + row["rejected"], wire_form_ok=wire_form_ok)
         p_text = fast_render(p_conv) if fast_render is not None else None
         if p_text is None:
+            if compiled is None:
+                compiled = _compile_jinja_template(cfg["template_str"])
             p_text = compiled.render(messages=p_conv, **render_ctx)
         fc_text = fast_render(fc_conv) if fast_render is not None else None
         if fc_text is None:
+            if compiled is None:
+                compiled = _compile_jinja_template(cfg["template_str"])
             fc_text = compiled.render(messages=fc_conv, **render_ctx)
         fr_text = fast_render(fr_conv) if fast_render is not None else None
         if fr_text is None:
+            if compiled is None:
+                compiled = _compile_jinja_template(cfg["template_str"])
             fr_text = compiled.render(messages=fr_conv, **render_ctx)
         if not fc_text.startswith(p_text):
             raise ValueError(
@@ -592,9 +600,9 @@ def _render_reward_worker_slice(cfg: dict[str, Any], table: pa.Table, start: int
 
 
 def _render_offline_grpo_worker_slice(cfg: dict[str, Any], table: pa.Table, start: int, end: int) -> pa.Table:
-    compiled = _compile_jinja_template(cfg["template_str"])
     render_ctx = {**_BASE_RENDER_KWARGS, **cfg["special_tokens"]}
     fast_render = build_fast_template_renderer(cfg["template_str"], render_ctx)
+    compiled = None if fast_render is not None else _compile_jinja_template(cfg["template_str"])
     wire_form_ok = cfg["wire_form_ok"]
 
     n_rows = end - start
@@ -610,6 +618,8 @@ def _render_offline_grpo_worker_slice(cfg: dict[str, Any], table: pa.Table, star
         p_conv = _resolve_worker_conversation(p_msgs, wire_form_ok=wire_form_ok)
         p_text = fast_render(p_conv) if fast_render is not None else None
         if p_text is None:
+            if compiled is None:
+                compiled = _compile_jinja_template(cfg["template_str"])
             p_text = compiled.render(messages=p_conv, **render_ctx)
         row_comps: list[str] = []
         for comp in comp_list:
@@ -617,6 +627,8 @@ def _render_offline_grpo_worker_slice(cfg: dict[str, Any], table: pa.Table, star
             full_conv = _resolve_worker_conversation(p_msgs + comp, wire_form_ok=wire_form_ok)
             full_text = fast_render(full_conv) if fast_render is not None else None
             if full_text is None:
+                if compiled is None:
+                    compiled = _compile_jinja_template(cfg["template_str"])
                 full_text = compiled.render(messages=full_conv, **render_ctx)
             if not full_text.startswith(p_text):
                 raise ValueError(
@@ -636,7 +648,6 @@ def _render_offline_grpo_worker_slice(cfg: dict[str, Any], table: pa.Table, star
 
 
 def _render_rlvr_online_worker_slice(cfg: dict[str, Any], table: pa.Table, start: int, end: int) -> pa.Table:
-    compiled = _compile_jinja_template(cfg["template_str"])
     render_ctx = {
         **_BASE_RENDER_KWARGS,
         **cfg["special_tokens"],
@@ -644,6 +655,7 @@ def _render_rlvr_online_worker_slice(cfg: dict[str, Any], table: pa.Table, start
         "add_generation_prompt": True,
     }
     fast_render = build_fast_template_renderer(cfg["template_str"], render_ctx)
+    compiled = None if fast_render is not None else _compile_jinja_template(cfg["template_str"])
     prompt_field = cfg["prompt_field"]
     system_prompt = cfg["system_prompt"]
     strip_bos = cfg["strip_bos_token"]
@@ -664,6 +676,8 @@ def _render_rlvr_online_worker_slice(cfg: dict[str, Any], table: pa.Table, start
         prepped = _resolve_worker_conversation(messages, wire_form_ok=wire_form_ok)
         text = fast_render(prepped) if fast_render is not None else None
         if text is None:
+            if compiled is None:
+                compiled = _compile_jinja_template(cfg["template_str"])
             text = compiled.render(messages=prepped, **render_ctx)
         if strip_bos and text.startswith(strip_bos):
             text = text[strip_bos_len:]
@@ -718,6 +732,131 @@ def render_chat_table_in_process_fast(
     )
     return pa.chunked_array(out.column("text").chunks, type=pa.large_string()), out.column("flags").to_numpy(
         zero_copy_only=False
+    )
+
+
+def render_offline_grpo_table_in_process_fast(
+    table: pa.Table,
+    *,
+    template_str: str,
+    special_tokens: dict[str, Any],
+    wire_form_ok: bool,
+) -> pa.Table | None:
+    """Render an offline GRPO Arrow table in-process when ``build_fast_template_renderer`` handles sampled rows,
+    avoiding Arrow IPC disk writes and subprocess spawns; returns ``None`` to fall back to multi-worker Jinja."""
+    render_ctx = {**_BASE_RENDER_KWARGS, **special_tokens}
+    fast_render = build_fast_template_renderer(template_str, render_ctx)
+    if fast_render is None:
+        return None
+    n_rows = table.num_rows
+    if n_rows > 0:
+        p_col = table.column("prompt")
+        c_col = table.column("completions")
+        for probe_idx in sorted({0, n_rows // 3, (2 * n_rows) // 3, n_rows - 1}):
+            p_msgs = p_col[probe_idx].as_py()
+            p_conv = _resolve_worker_conversation(p_msgs, wire_form_ok=wire_form_ok)
+            if fast_render(p_conv) is None:
+                return None
+            comps = c_col[probe_idx].as_py()
+            if comps:
+                full_conv = _resolve_worker_conversation(p_msgs + comps[0], wire_form_ok=wire_form_ok)
+                if fast_render(full_conv) is None:
+                    return None
+    return _render_offline_grpo_worker_slice(
+        {"template_str": template_str, "special_tokens": special_tokens, "wire_form_ok": wire_form_ok},
+        table,
+        0,
+        n_rows,
+    )
+
+
+def render_rlvr_online_table_in_process_fast(
+    table: pa.Table,
+    *,
+    template_str: str,
+    special_tokens: dict[str, Any],
+    static_kwargs: dict[str, Any],
+    prompt_field: str,
+    system_prompt: str | None,
+    strip_bos_token: str | None,
+    wire_form_ok: bool,
+) -> pa.Table | None:
+    """Render an online RLVR Arrow table in-process when ``build_fast_template_renderer`` handles sampled rows,
+    avoiding Arrow IPC disk writes and subprocess spawns; returns ``None`` to fall back to multi-worker Jinja."""
+    render_ctx = {**_BASE_RENDER_KWARGS, **special_tokens, **static_kwargs, "add_generation_prompt": True}
+    fast_render = build_fast_template_renderer(template_str, render_ctx)
+    if fast_render is None:
+        return None
+    n_rows = table.num_rows
+    if n_rows > 0:
+        p_col = table.column(prompt_field)
+        for probe_idx in sorted({0, n_rows // 3, (2 * n_rows) // 3, n_rows - 1}):
+            prompt_data = _conv.as_conversation(p_col[probe_idx].as_py())
+            if not isinstance(prompt_data, list):
+                return None
+            messages = _conv.fold_system_into_conversation(
+                list(prompt_data), system_prompt, model_supports_system_role=True
+            )
+            prepped = _resolve_worker_conversation(messages, wire_form_ok=wire_form_ok)
+            if fast_render(prepped) is None:
+                return None
+    return _render_rlvr_online_worker_slice(
+        {
+            "template_str": template_str,
+            "special_tokens": special_tokens,
+            "static_kwargs": static_kwargs,
+            "prompt_field": prompt_field,
+            "system_prompt": system_prompt,
+            "strip_bos_token": strip_bos_token,
+            "wire_form_ok": wire_form_ok,
+        },
+        table,
+        0,
+        n_rows,
+    )
+
+
+def render_offline_grpo_table_in_process(
+    table: pa.Table,
+    *,
+    template_str: str,
+    special_tokens: dict[str, Any],
+    wire_form_ok: bool,
+) -> pa.Table:
+    """Render an offline GRPO Arrow table in-process (fast path + lazy Jinja2 fallback) without spawning subprocesses."""
+    return _render_offline_grpo_worker_slice(
+        {"template_str": template_str, "special_tokens": special_tokens, "wire_form_ok": wire_form_ok},
+        table,
+        0,
+        table.num_rows,
+    )
+
+
+def render_rlvr_online_table_in_process(
+    table: pa.Table,
+    *,
+    template_str: str,
+    special_tokens: dict[str, Any],
+    static_kwargs: dict[str, Any],
+    prompt_field: str,
+    system_prompt: str | None,
+    strip_bos_token: str | None,
+    wire_form_ok: bool,
+) -> pa.Table:
+    """Render an online RLVR Arrow table in-process (fast path + lazy Jinja2 fallback) without spawning subprocesses."""
+    return _render_rlvr_online_worker_slice(
+        {
+            "template_str": template_str,
+            "special_tokens": special_tokens,
+            "static_kwargs": static_kwargs,
+            "prompt_field": prompt_field,
+            "system_prompt": system_prompt,
+            "strip_bos_token": strip_bos_token,
+            "wire_form_ok": wire_form_ok,
+        },
+        table,
+        0,
+        table.num_rows,
     )
 
 

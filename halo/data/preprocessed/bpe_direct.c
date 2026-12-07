@@ -27,6 +27,31 @@ static int decode_bytelevel_bytes(
     }
     return (int)out;
 }
+
+static int decode_bytelevel_ascii_only(
+    const int16_t cp_to_byte[324], const uint8_t *src, size_t src_len, uint8_t *dst, size_t dst_cap
+) {
+    size_t i = 0, out = 0;
+    while (i < src_len) {
+        if (out >= dst_cap) return -1;
+        uint32_t cp;
+        uint8_t c = src[i];
+        if (c < 0x80u) {
+            cp = c;
+            i++;
+        } else if ((c & 0xE0u) == 0xC0u && i + 1 < src_len && (src[i + 1] & 0xC0u) == 0x80u) {
+            cp = ((uint32_t)(c & 0x1Fu) << 6) | (uint32_t)(src[i + 1] & 0x3Fu);
+            i += 2;
+        } else {
+            return -1;
+        }
+        if (cp >= 324u) return -1;
+        int16_t b = cp_to_byte[cp];
+        if (b < 0 || b >= 0x80) return -1;
+        dst[out++] = (uint8_t)b;
+    }
+    return (int)out;
+}
 #endif
 
 #if !defined(BPE_ACTIVE_FAMILY) || BPE_ACTIVE_FAMILY == 5
@@ -84,6 +109,7 @@ void *bpe_direct_decode_worker(void *arg) {
         return NULL;
     }
     size_t d_count = 0;
+    int ascii_only_verify = (t->verify_merges && !t->is_sp_mode && t->model->ascii_pair != NULL);
     for (size_t i = 0; i < vs->count; i++) {
         uint32_t rlen = vs->recs[i].len;
         if (rlen == 0) continue;
@@ -96,16 +122,17 @@ void *bpe_direct_decode_worker(void *arg) {
 #if !defined(BPE_ACTIVE_FAMILY)
         dlen = t->is_sp_mode
             ? decode_sp_bytes(t->v_arena + base_off + vs->recs[i].off, rlen, dec_buf.buf, dec_buf.cap)
-            : decode_bytelevel_bytes(
+            : (ascii_only_verify ? decode_bytelevel_ascii_only : decode_bytelevel_bytes)(
                   t->cp_to_byte, t->v_arena + base_off + vs->recs[i].off, rlen, dec_buf.buf, dec_buf.cap
               );
 #elif BPE_ACTIVE_FAMILY == 5
+        (void)ascii_only_verify;
         if (t->is_sp_mode) {
             dlen = decode_sp_bytes(t->v_arena + base_off + vs->recs[i].off, rlen, dec_buf.buf, dec_buf.cap);
         }
 #else
         if (!t->is_sp_mode) {
-            dlen = decode_bytelevel_bytes(
+            dlen = (ascii_only_verify ? decode_bytelevel_ascii_only : decode_bytelevel_bytes)(
                 t->cp_to_byte, t->v_arena + base_off + vs->recs[i].off, rlen, dec_buf.buf, dec_buf.cap
             );
         }

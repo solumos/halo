@@ -623,5 +623,82 @@ def test_fast_meta_muse_template_renderers_match_jinja_bit_for_bit() -> None:
             assert fast(ts_conv) is None
 
 
+def test_in_process_fast_offline_grpo_and_rlvr_online_cover_small_splits_and_fallback() -> None:
+    """In-process pure-Python Meta Muse renderers handle small (<512-row) Offline GRPO and Online RLVR splits
+    bit-for-bit without spawning subprocesses, and return None cleanly on reasoning_content rows."""
+    repo_root = Path(__file__).resolve().parents[3]
+    spark_tpl = (repo_root / "jinja-templates/muse-spark/muse-spark-fixed-date.jinja").read_text(encoding="utf-8")
+    glimmer_tpl = (repo_root / "jinja-templates/muse-glimmer/muse-glimmer-reasoning-effort.jinja").read_text(
+        encoding="utf-8"
+    )
+    n_rows = 12  # Below _MIN_OFFLINE_GRPO_SUBPROCESS_ROWS (512): tests small-split in-process fast path.
+    prompts = [[{"role": "user", "content": f"Question {i}"}] for i in range(n_rows)]
+    completions = [
+        [[{"role": "assistant", "content": f"Good {i}"}], [{"role": "assistant", "content": f"Bad {i}"}]]
+        for i in range(n_rows)
+    ]
+    offline_ds = Dataset.from_dict({"prompt": prompts, "completions": completions})
+    comp_groups = [[("completions", c) for c in comps] for comps in completions]
+
+    questions = [f"Question {i}: Explain topic" for i in range(n_rows)]
+    answers = [str(i) for i in range(n_rows)]
+    rlvr_ds = Dataset.from_dict({"question": questions, "answer": answers})
+    conv_feat = List({"role": Value("string"), "content": Value("string")})
+    rlvr_features = Features({"prompt": Value("string"), "conversation": conv_feat, "answer": Value("string")})
+
+    for tpl in (spark_tpl, glimmer_tpl):
+        tok = _build_local_chat_tokenizer()
+        tok.chat_template = tpl
+        ref_p, ref_c = pc_mod.render_prompt_completions_batch(tok, prompts, comp_groups)
+        got_off = pc_mod.render_offline_grpo_split_fast(offline_ds, tok, num_workers=1)
+        assert got_off is not None
+        assert got_off["prompt"] == ref_p
+        assert got_off["completions"] == ref_c
+
+        ref_msgs = [[{"role": "system", "content": "Be concise."}, {"role": "user", "content": q}] for q in questions]
+        ref_gen = render_generation_prompts_batch(tok, ref_msgs, max_prompt_length=80)
+        got_rlvr = pc_mod.render_rlvr_online_split_fast(
+            rlvr_ds,
+            tok,
+            features=rlvr_features,
+            prompt_field="question",
+            answer_field="answer",
+            system_prompt="Be concise.",
+            max_prompt_length=80,
+            num_workers=1,
+        )
+        assert got_rlvr is not None
+        assert got_rlvr["prompt"] == ref_gen
+        assert got_rlvr["conversation"] == ref_msgs
+        assert got_rlvr["answer"] == answers
+
+    # Sampling probe falls back to None (multi-worker Jinja) when rows carry reasoning_content.
+    reason_ds = Dataset.from_dict(
+        {
+            "prompt": prompts,
+            "completions": [
+                [[{"role": "assistant", "content": f"Ans {i}", "reasoning_content": "step"}]] for i in range(n_rows)
+            ],
+        }
+    )
+    tbl = worker_mod.extract_slim_arrow_table(reason_ds)
+    assert tbl is not None
+    assert (
+        worker_mod.render_offline_grpo_table_in_process_fast(
+            tbl, template_str=glimmer_tpl, special_tokens={"bos_token": "<|endoftext|>"}, wire_form_ok=True
+        )
+        is None
+    )
+    # End-to-end small-split fallback renders in-process via lazy Jinja2 without spawning a 1-worker subprocess.
+    tok_glimmer = _build_local_chat_tokenizer()
+    tok_glimmer.chat_template = glimmer_tpl
+    reason_groups = [[("completions", c) for c in comps] for comps in reason_ds["completions"]]
+    ref_rp, ref_rc = pc_mod.render_prompt_completions_batch(tok_glimmer, prompts, reason_groups)
+    got_reason = pc_mod.render_offline_grpo_split_fast(reason_ds, tok_glimmer, num_workers=1)
+    assert got_reason is not None
+    assert got_reason["prompt"] == ref_rp
+    assert got_reason["completions"] == ref_rc
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

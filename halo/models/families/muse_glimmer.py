@@ -208,15 +208,63 @@ def _extract_fusable_lora_proj(
     return w_base, b_base, w_a, w_b, float(scaling_map[name])
 
 
+def _can_alias_cat_dim0(*weights: torch.Tensor) -> bool:
+    """Whether ``>= 2`` contiguous 2-D weights sit back-to-back in one storage so dim-0 cat is a zero-copy view."""
+    if len(weights) < 2 or torch.compiler.is_compiling():
+        return False
+    w0 = weights[0]
+    if not _is_plain_tensor(w0) or w0.numel() <= 0 or not w0.is_contiguous() or w0.ndim != 2:
+        return False
+    storage = w0.untyped_storage()
+    storage_ptr = storage.data_ptr()
+    in_dim = w0.shape[1]
+    dtype = w0.dtype
+    device = w0.device
+    total_numel = w0.numel()
+    expected_ptr = w0.data_ptr() + w0.nbytes
+    for w in weights[1:]:
+        if (
+            not _is_plain_tensor(w)
+            or w.numel() <= 0
+            or not w.is_contiguous()
+            or w.ndim != 2
+            or w.shape[1] != in_dim
+            or w.dtype != dtype
+            or w.device != device
+            or w.untyped_storage().data_ptr() != storage_ptr
+            or w.data_ptr() != expected_ptr
+        ):
+            return False
+        total_numel += w.numel()
+        expected_ptr += w.nbytes
+    return storage.nbytes() >= (w0.storage_offset() + total_numel) * w0.element_size()
+
+
+def _try_alias_cat_dim0_no_grad(*weights: torch.Tensor) -> torch.Tensor | None:
+    """Zero-copy dim-0 concatenation view under ``no_grad`` when 2-D weights sit back-to-back in FSDP2 storage."""
+    if torch.is_grad_enabled() or not _can_alias_cat_dim0(*weights):
+        return None
+    w0 = weights[0]
+    total_rows = sum(w.shape[0] for w in weights)
+    out = torch.empty((0,), dtype=w0.dtype, device=w0.device)
+    out.set_(w0.untyped_storage(), w0.storage_offset(), (total_rows, w0.shape[1]), (w0.shape[1], 1))
+    return out
+
+
 class _FusedStackedLinear(torch.autograd.Function):
-    """Fused multi-output linear saving original weights rather than the concatenated buffer (FSDP2-reshard safe)."""
+    """Fused multi-output linear saving original weights rather than the concatenated buffer (FSDP2-reshard safe).
+    Uses a zero-copy ``set_()`` view whenever weights sit back-to-back in FSDP2 storage."""
 
     @staticmethod
     def forward(ctx, x: torch.Tensor, *weights: torch.Tensor) -> torch.Tensor:
-        w_cat = torch.cat(weights, dim=0)
+        w_cat = _try_alias_cat_dim0_no_grad(*weights)
+        if w_cat is None:
+            w_cat = torch.cat(weights, dim=0)
         ctx.save_for_backward(x, *weights)
         ctx.out_sizes = tuple(w.shape[0] for w in weights)
-        return F.linear(x, w_cat)
+        out = F.linear(x, w_cat)
+        del w_cat
+        return out
 
     @staticmethod
     @once_differentiable
@@ -230,12 +278,17 @@ class _FusedStackedLinear(torch.autograd.Function):
         if 0 in go_2d.stride():
             go_2d = go_2d.contiguous()
         if ctx.needs_input_grad[0] and weights:
-            # Compute dx via mm + in-place addmm_ over strided grad_out slices, avoiding a 3rd w_cat HBM copy.
-            go_parts = go_2d.split(ctx.out_sizes, dim=-1)
-            dx_2d = torch.mm(go_parts[0], weights[0])
-            for go_i, w_i in zip(go_parts[1:], weights[1:], strict=True):
-                dx_2d.addmm_(go_i, w_i)
-            dx = dx_2d.view(x.shape)
+            w_cat = _try_alias_cat_dim0_no_grad(*weights)
+            if w_cat is not None:
+                dx = torch.mm(go_2d, w_cat).view(x.shape)
+                del w_cat
+            else:
+                # Compute dx via mm + in-place addmm_ over strided grad_out slices, avoiding a w_cat HBM copy.
+                go_parts = go_2d.split(ctx.out_sizes, dim=-1)
+                dx_2d = torch.mm(go_parts[0], weights[0])
+                for go_i, w_i in zip(go_parts[1:], weights[1:], strict=True):
+                    dx_2d.addmm_(go_i, w_i)
+                dx = dx_2d.view(x.shape)
         needs_w = ctx.needs_input_grad[1:]
         if any(needs_w):
             x_2d = x.reshape(-1, x.shape[-1])
@@ -246,6 +299,66 @@ class _FusedStackedLinear(torch.autograd.Function):
             d_weights = tuple(part if req else None for part, req in zip(dw_parts, needs_w, strict=True))
         else:
             d_weights = (None,) * len(weights)
+        return (dx, *d_weights)
+
+
+class _FusedMultiProjLinear(torch.autograd.Function):
+    """Multi-projection bias-free linear that zero-copy aliases any adjacent FSDP2-contiguous runs in forward and
+    accumulates ``dx`` in place with ``mm`` + ``addmm_`` in backward (zero weight copies, zero ``AddBackward0``)."""
+
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, *weights: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        ctx.save_for_backward(x, *weights)
+        outs: list[torch.Tensor] = []
+        idx = 0
+        n = len(weights)
+        while idx < n:
+            end = idx + 1
+            while end < n and _can_alias_cat_dim0(*weights[idx : end + 1]):
+                end += 1
+            if end - idx > 1:
+                run = weights[idx:end]
+                w_cat = _try_alias_cat_dim0_no_grad(*run)
+                if w_cat is not None:
+                    packed = F.linear(x, w_cat)
+                    del w_cat
+                    outs.extend(packed.split(tuple(w.shape[0] for w in run), dim=-1))
+                    idx = end
+                    continue
+            outs.append(F.linear(x, weights[idx]))
+            idx += 1
+        return tuple(outs)
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, *grads: torch.Tensor | None):
+        saved = ctx.saved_tensors
+        x, weights = saved[0], saved[1:]
+        needs_w_all = ctx.needs_input_grad[1:]
+        x_2d: torch.Tensor | None = None
+        if any(needs_w_all):
+            x_2d = x.reshape(-1, x.shape[-1])
+            if 0 in x_2d.stride():
+                x_2d = x_2d.contiguous()
+        dx_2d: torch.Tensor | None = None
+        needs_x = ctx.needs_input_grad[0]
+        d_weights: list[torch.Tensor | None] = []
+        for grad, w, needs_w in zip(grads, weights, needs_w_all, strict=True):
+            if grad is None:
+                d_weights.append(None)
+                continue
+            if grad.dtype != x.dtype:
+                grad = grad.to(x.dtype)
+            g_2d = grad.reshape(-1, w.shape[0])
+            if 0 in g_2d.stride():
+                g_2d = g_2d.contiguous()
+            if needs_x:
+                if dx_2d is None:
+                    dx_2d = torch.mm(g_2d, w)
+                else:
+                    dx_2d.addmm_(g_2d, w)
+            d_weights.append(torch.mm(g_2d.T, x_2d) if (needs_w and x_2d is not None) else None)
+        dx = dx_2d.view(x.shape) if dx_2d is not None else None
         return (dx, *d_weights)
 
 
@@ -798,8 +911,10 @@ def _extract_tp_colwise_group(
 
 
 def _can_stack_linears(x: torch.Tensor, projs: tuple[nn.Module, ...], *, min_rows: int) -> bool:
-    """True when plain bias-free CUDA linears can share one stacked GEMM (FSDP2-reshard safe, TP-safe)."""
-    if not x.is_cuda or (x.numel() // x.shape[-1]) < min_rows or torch.is_autocast_enabled("cuda"):
+    """True when plain bias-free CUDA linears can share one stacked/fused GEMM (FSDP2-reshard safe, TP-safe)."""
+    if not x.is_cuda or (x.numel() // x.shape[-1]) < min_rows:
+        return False
+    if torch.is_autocast_enabled("cuda") and x.dtype != torch.get_autocast_dtype("cuda"):
         return False
     for p in projs:
         if (
@@ -867,20 +982,26 @@ def _mlp_forward(self, x: torch.Tensor) -> torch.Tensor:
     lora_outs = _project_multi_lora((self.gate_proj, self.up_proj), x)
     if lora_outs is not None:
         return _project_single_lora(self.down_proj, _SILU_MUL(lora_outs[0], lora_outs[1]))
-    if (
-        _can_stack_linears(x, (self.gate_proj, self.up_proj), min_rows=_FUSED_MLP_STACK_MIN_ROWS)
-        and self.gate_proj.weight.shape == self.up_proj.weight.shape
-    ):
-        packed = _FusedStackedLinear.apply(x, self.gate_proj.weight, self.up_proj.weight)
-        return self.down_proj(_SILU_MUL.packed(packed))
+    if _can_stack_linears(x, (self.gate_proj, self.up_proj), min_rows=1):
+        w_gate, w_up = self.gate_proj.weight, self.up_proj.weight
+        n_rows = x.numel() // x.shape[-1]
+        if w_gate.shape == w_up.shape and (_can_alias_cat_dim0(w_gate, w_up) or n_rows >= _FUSED_MLP_STACK_MIN_ROWS):
+            packed = _FusedStackedLinear.apply(x, w_gate, w_up)
+            return self.down_proj(_SILU_MUL.packed(packed))
+        gate, up = _FusedMultiProjLinear.apply(x, w_gate, w_up)
+        return self.down_proj(_SILU_MUL(gate, up))
     tp_mlp = _extract_tp_colwise_group(x, (self.gate_proj, self.up_proj))
     if tp_mlp is not None:
         sum_grad_cls, tp_group, (lw_gate, lw_up) = tp_mlp
         x_tp = sum_grad_cls.apply(x, tp_group)
-        if (x_tp.numel() // x_tp.shape[-1]) >= _FUSED_MLP_STACK_MIN_ROWS and lw_gate.shape == lw_up.shape:
+        n_rows = x_tp.numel() // x_tp.shape[-1]
+        if lw_gate.shape == lw_up.shape and (
+            _can_alias_cat_dim0(lw_gate, lw_up) or n_rows >= _FUSED_MLP_STACK_MIN_ROWS
+        ):
             packed = _FusedStackedLinear.apply(x_tp, lw_gate, lw_up)
             return self.down_proj(_SILU_MUL.packed(packed))
-        return self.down_proj(_SILU_MUL(F.linear(x_tp, lw_gate), F.linear(x_tp, lw_up)))
+        gate, up = _FusedMultiProjLinear.apply(x_tp, lw_gate, lw_up)
+        return self.down_proj(_SILU_MUL(gate, up))
     gate = self.gate_proj(x)
     up = self.up_proj(x)
     if gate.dtype in _SUPPORTED_DTYPES and up.dtype == gate.dtype:
@@ -942,19 +1063,23 @@ def _project_attn_qkv_gate(
     if _can_stack_linears(
         hidden_states,
         (module.q_proj, module.k_proj, module.v_proj, module.gate_proj),
-        min_rows=_FUSED_ATTN_STACK_MIN_ROWS,
+        min_rows=1,
     ):
         weights = (module.q_proj.weight, module.k_proj.weight, module.v_proj.weight, module.gate_proj.weight)
-        packed = _FusedStackedLinear.apply(hidden_states, *weights)
-        return packed.split(tuple(w.shape[0] for w in weights), dim=-1)
+        n_rows = hidden_states.numel() // hidden_states.shape[-1]
+        if _can_alias_cat_dim0(*weights) or n_rows >= _FUSED_ATTN_STACK_MIN_ROWS:
+            packed = _FusedStackedLinear.apply(hidden_states, *weights)
+            return packed.split(tuple(w.shape[0] for w in weights), dim=-1)
+        return _FusedMultiProjLinear.apply(hidden_states, *weights)
     tp_attn = _extract_tp_colwise_group(hidden_states, (module.q_proj, module.k_proj, module.v_proj, module.gate_proj))
     if tp_attn is not None:
         sum_grad_cls, tp_group, local_weights = tp_attn
         x_tp = sum_grad_cls.apply(hidden_states, tp_group)
-        if (x_tp.numel() // x_tp.shape[-1]) >= _FUSED_ATTN_STACK_MIN_ROWS:
+        n_rows = x_tp.numel() // x_tp.shape[-1]
+        if _can_alias_cat_dim0(*local_weights) or n_rows >= _FUSED_ATTN_STACK_MIN_ROWS:
             packed = _FusedStackedLinear.apply(x_tp, *local_weights)
             return packed.split(tuple(w.shape[0] for w in local_weights), dim=-1)
-        return tuple(F.linear(x_tp, lw) for lw in local_weights)
+        return _FusedMultiProjLinear.apply(x_tp, *local_weights)
     return (
         module.q_proj(hidden_states),
         module.k_proj(hidden_states),

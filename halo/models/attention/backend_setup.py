@@ -962,7 +962,8 @@ def warm_fa4_kernels(model: PreTrainedModel, *, dtype: torch.dtype, device: torc
             use_varlen = varlen and scope.warm_varlen and varlen_fn is not None
             calls = 0
             for length in lengths:
-                if warm_no_grad_enabled:
+                # Only FA4 backward specializes on length <= 128; no_grad forward compiles once at seq_len.
+                if warm_no_grad_enabled and length == seq_len:
                     units.append(
                         functools.partial(
                             _run_no_grad_unit,
@@ -989,7 +990,7 @@ def warm_fa4_kernels(model: PreTrainedModel, *, dtype: torch.dtype, device: torc
                     )
                 calls += 1
                 if use_varlen:
-                    if warm_no_grad_enabled:
+                    if warm_no_grad_enabled and length == seq_len:
                         units.append(
                             functools.partial(
                                 _run_no_grad_unit,

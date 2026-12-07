@@ -858,5 +858,95 @@ def test_extract_tp_vocab_parallel_head_accepts_and_rejects():
     assert liger_ce._extract_tp_vocab_parallel_head(_build_head(mesh=_FakeMesh(grp, size=1))[0]) is None
 
 
+def test_zero_copy_storage_aliasing_and_fused_multi_proj_linear_parity():
+    """``_can_alias_cat_dim0`` / ``_try_alias_cat_dim0_no_grad`` detect contiguous back-to-back storages zero-copy,
+    and ``_FusedMultiProjLinear`` / ``_FusedStackedLinear`` match eager ``F.linear`` forward & backward on both
+    contiguous and non-contiguous weight groups."""
+    torch.manual_seed(31)
+    backing = torch.randn(48, 16, dtype=torch.float32)
+    w_q = backing[0:16].requires_grad_(True)
+    w_k = backing[16:24].requires_grad_(True)
+    w_v = backing[24:32].requires_grad_(True)
+    w_g = backing[32:48].requires_grad_(True)
+    w_sep = torch.randn(16, 16, dtype=torch.float32, requires_grad=True)
+
+    assert family._can_alias_cat_dim0(w_q, w_k, w_v, w_g)
+    assert family._can_alias_cat_dim0(w_q, w_k, w_v)
+    assert not family._can_alias_cat_dim0(w_q, w_v)
+    assert not family._can_alias_cat_dim0(w_q, w_k, w_v, w_sep)
+    # Under grad-enabled context, _try_alias_cat_dim0_no_grad refuses to alias.
+    assert family._try_alias_cat_dim0_no_grad(w_q, w_k) is None
+    with torch.no_grad():
+        aliased = family._try_alias_cat_dim0_no_grad(w_q, w_k, w_v, w_g)
+        assert aliased is not None
+        assert aliased.data_ptr() == w_q.data_ptr()
+        assert torch.equal(aliased, backing)
+
+    # Parity for both all-contiguous 4-way and mixed 3-contiguous + 1-separate groups.
+    for group in ((w_q, w_k, w_v, w_g), (w_q, w_k, w_v, w_sep)):
+        x_a = torch.randn(3, 5, 16, dtype=torch.float32, requires_grad=True)
+        x_b = x_a.detach().clone().requires_grad_(True)
+        ws_a = [w.detach().clone().requires_grad_(True) for w in group]
+        ws_b = [w.detach().clone().requires_grad_(True) for w in group]
+        # Re-back contiguous slices onto one shared flat buffer for ws_a when testing the contiguous group.
+        if group[-1] is w_g:
+            flat_a = torch.cat([w.detach() for w in ws_a], dim=0)
+            flat_b = flat_a.clone()
+            off = 0
+            ws_a, ws_b = [], []
+            for w in group:
+                r = w.shape[0]
+                ws_a.append(flat_a[off : off + r].requires_grad_(True))
+                ws_b.append(flat_b[off : off + r].requires_grad_(True))
+                off += r
+            assert family._can_alias_cat_dim0(*ws_a)
+
+        outs_fused = family._FusedMultiProjLinear.apply(x_a, *ws_a)
+        outs_ref = tuple(torch.nn.functional.linear(x_b, w) for w in ws_b)
+        g_outs = [torch.randn_like(o) for o in outs_ref]
+        sum(torch.sum(o * g) for o, g in zip(outs_fused, g_outs, strict=True)).backward()
+        sum(torch.sum(o * g) for o, g in zip(outs_ref, g_outs, strict=True)).backward()
+        for o_f, o_r in zip(outs_fused, outs_ref, strict=True):
+            assert torch.allclose(o_f, o_r, atol=1e-5, rtol=1e-5)
+        assert torch.allclose(x_a.grad, x_b.grad, atol=1e-5, rtol=1e-5)
+        for wa, wb in zip(ws_a, ws_b, strict=True):
+            assert torch.allclose(wa.grad, wb.grad, atol=1e-5, rtol=1e-5)
+
+        # Also verify _FusedStackedLinear parity (zero-copy alias when contiguous, mm+addmm_ when separated).
+        x_s1 = x_a.detach().clone().requires_grad_(True)
+        x_s2 = x_a.detach().clone().requires_grad_(True)
+        ws_s1 = [w.detach().clone().requires_grad_(True) for w in group]
+        ws_s2 = [w.detach().clone().requires_grad_(True) for w in group]
+        if group[-1] is w_g:
+            flat_s1 = torch.cat([w.detach() for w in ws_s1], dim=0)
+            off = 0
+            ws_s1 = []
+            for w in group:
+                r = w.shape[0]
+                ws_s1.append(flat_s1[off : off + r].requires_grad_(True))
+                off += r
+        packed_s1 = family._FusedStackedLinear.apply(x_s1, *ws_s1)
+        packed_s2 = torch.cat([torch.nn.functional.linear(x_s2, w) for w in ws_s2], dim=-1)
+        g_packed = torch.randn_like(packed_s2)
+        (packed_s1 * g_packed).sum().backward()
+        (packed_s2 * g_packed).sum().backward()
+        assert torch.allclose(packed_s1, packed_s2, atol=1e-5, rtol=1e-5)
+        assert torch.allclose(x_s1.grad, x_s2.grad, atol=1e-5, rtol=1e-5)
+        for wa, wb in zip(ws_s1, ws_s2, strict=True):
+            assert torch.allclose(wa.grad, wb.grad, atol=1e-5, rtol=1e-5)
+
+    # Frozen weights + unused output (grad=None) in _FusedMultiProjLinear.
+    x_frz = torch.randn(2, 4, 16, dtype=torch.float32, requires_grad=True)
+    x_frz_ref = x_frz.detach().clone().requires_grad_(True)
+    wf1, wf2 = w_q.detach(), w_sep.detach()
+    o1, _o2 = family._FusedMultiProjLinear.apply(x_frz, wf1, wf2)
+    r1 = torch.nn.functional.linear(x_frz_ref, wf1)
+    g1 = torch.randn_like(r1)
+    (o1 * g1).sum().backward()
+    (r1 * g1).sum().backward()
+    assert torch.allclose(o1, r1, atol=1e-5, rtol=1e-5)
+    assert torch.allclose(x_frz.grad, x_frz_ref.grad, atol=1e-5, rtol=1e-5)
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

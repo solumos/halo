@@ -54,7 +54,7 @@ KNOB = "HALO_MUSE_SPARK_KERNELS"
 def test_apply_patches_is_idempotent_and_registers_warmup():
     family.apply_muse_spark_patches()
     family.apply_muse_spark_patches()
-    assert family.warm_muse_spark in kernel_warmups._warmups
+    assert family._collect_muse_spark_warmup_units in kernel_warmups._warmup_unit_collectors
 
 
 def test_knob_toggles_dispatch_and_cpu_preserves_fp32_residual_gate(monkeypatch):
