@@ -51,18 +51,25 @@ _PATCHED_ATTR = "_halo_gemma4_patched"
 
 def _can_alias_cat2_dim0(w1: torch.Tensor, w2: torch.Tensor) -> bool:
     """Whether two 2-D weights sit back-to-back in storage so dim-0 concatenation is a zero-copy view."""
+    if (
+        type(w1.data) is not torch.Tensor
+        or type(w2.data) is not torch.Tensor
+        or w1.numel() <= 0
+        or w2.numel() <= 0
+        or not (w1.is_contiguous() and w2.is_contiguous())
+        or w1.ndim != 2
+        or w2.ndim != 2
+        or w1.shape[1] != w2.shape[1]
+        or w1.dtype != w2.dtype
+        or w1.device != w2.device
+    ):
+        return False
+    storage = w1.untyped_storage()
+    needed = (w1.storage_offset() + w1.numel() + w2.numel()) * w1.element_size()
     return (
-        w1.numel() > 0
-        and w2.numel() > 0
-        and w1.is_contiguous()
-        and w2.is_contiguous()
-        and w1.ndim == 2
-        and w2.ndim == 2
-        and w1.shape[1] == w2.shape[1]
-        and w1.dtype == w2.dtype
-        and w1.device == w2.device
-        and w1.untyped_storage().data_ptr() == w2.untyped_storage().data_ptr()
+        storage.data_ptr() == w2.untyped_storage().data_ptr()
         and w1.data_ptr() + w1.nbytes == w2.data_ptr()
+        and storage.nbytes() >= needed
     )
 
 
@@ -226,11 +233,7 @@ def _gemma4_attention_forward(
             key_normed = self.k_norm(k_raw.view(hidden_shape))
             value_states = self.v_norm(v_raw.view(hidden_shape)).transpose(1, 2)
         else:
-            if (
-                self.v_proj is None
-                and fused_layer
-                and _can_use_fused_projs(hidden_states, self.q_proj, self.k_proj)
-            ):
+            if self.v_proj is None and fused_layer and _can_use_fused_projs(hidden_states, self.q_proj, self.k_proj):
                 q_raw, k_raw = _FusedMultiProjLinear.apply(hidden_states, self.q_proj.weight, self.k_proj.weight)
                 query_states = self.q_norm(q_raw.view(hidden_shape))
                 key_states = k_raw.view(hidden_shape)
@@ -259,9 +262,7 @@ def _gemma4_attention_forward(
             ):
                 key_normed, value_states = fused_kv_shared_rmsnorm_bhsd(key_states, k_weight, k_eps)
             else:
-                value_states = (
-                    self.v_proj(hidden_states).view(hidden_shape) if self.v_proj is not None else key_states
-                )
+                value_states = self.v_proj(hidden_states).view(hidden_shape) if self.v_proj is not None else key_states
                 key_normed = self.k_norm(key_states)
                 value_states = self.v_norm(value_states).transpose(1, 2)
 
@@ -347,14 +348,14 @@ def _run_gemma4_mlp(mlp: nn.Module, x: torch.Tensor, *, fused_layer: bool) -> to
             if (
                 uses_gemma4_fused_gate_up()
                 and not torch.is_autocast_enabled(x.device.type)
-                and (
-                    _can_alias_cat2_dim0(gate.weight, up.weight)
-                    or (x.numel() // x.shape[-1]) >= _FUSED_GATE_UP_MIN_ROWS
-                )
                 and "forward" not in vars(gate)
                 and "forward" not in vars(up)
                 and type(gate.weight.data) is torch.Tensor
                 and type(up.weight.data) is torch.Tensor
+                and (
+                    _can_alias_cat2_dim0(gate.weight, up.weight)
+                    or (x.numel() // x.shape[-1]) >= _FUSED_GATE_UP_MIN_ROWS
+                )
             ):
                 return mlp.down_proj(fused_geglu_packed(_FusedStackedLinear.apply(x, gate.weight, up.weight)))
             return mlp.down_proj(fused_geglu(gate(x), up(x)))

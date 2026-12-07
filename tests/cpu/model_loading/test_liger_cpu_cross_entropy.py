@@ -491,7 +491,9 @@ def test_scatter_or_zero_rows_and_fill_zero_or_nan_interpret_parity():
     """``_scatter_valid_indices_kernel``, 1-pass ``_scatter_or_zero_rows_kernel``, ``_scale_rows_skip_ignored_kernel``,
     and ``_fill_zero_or_nan_kernel`` preserve exact IEEE-754 semantics across finite/0/1/Inf/NaN scales and tiles."""
     assert cross_entropy._resolve_row_scale_tile(4608) == (16384, 512, 2, True)
-    assert cross_entropy._resolve_row_scale_tile(2304) == (16384, 256, 1, True)
+    assert cross_entropy._resolve_row_scale_tile(2304) == (16384, 1024, 4, False)
+    assert cross_entropy._resolve_row_scale_tile(2816) == (16384, 1024, 4, False)
+    assert cross_entropy._resolve_row_scale_tile(768) == (16384, 256, 1, True)
     assert cross_entropy._resolve_row_scale_tile(4096) == (16384, 1024, 4, True)
     assert cross_entropy._resolve_row_scale_tile(4610)[3] is False
     script = """
@@ -636,6 +638,7 @@ def test_flce_all_ignored_backward_zero_and_nonfinite_scale(monkeypatch):
             return torch.device("cuda", 0)
 
     monkeypatch.setattr(cross_entropy, "_COMPACT_MIN_ROWS", 4)
+    monkeypatch.setattr(cross_entropy, "_TRAINED_SOFTCAP_COMPACT_MIN_ROWS", 4)
     monkeypatch.setattr(cross_entropy, "_COMPACT_MIN_LOGITS", 16)
     monkeypatch.setattr(
         cross_entropy,

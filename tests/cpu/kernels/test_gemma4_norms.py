@@ -210,14 +210,24 @@ def test_gemma4_decoder_layer_patch_matches_upstream_with_moe_enabled():
 
 def test_fused_stacked_linear_zero_copy_alias_and_fallback():
     torch.manual_seed(7)
-    buf = torch.randn(32, 24, dtype=torch.float32)
-    w1_alias = buf[:16].detach().requires_grad_(True)
-    w2_alias = buf[16:].detach().requires_grad_(True)
+    buf = torch.randn(40, 24, dtype=torch.float32)
+    # Non-zero storage_offset slice mimicking an FSDP2 flat all-gather buffer.
+    w1_alias = buf[8:24].detach().requires_grad_(True)
+    w2_alias = buf[24:40].detach().requires_grad_(True)
     assert _can_alias_cat2_dim0(w1_alias, w2_alias)
     with torch.no_grad():
         view = _try_alias_cat2_dim0_no_grad(w1_alias, w2_alias)
-    assert view is not None and view.data_ptr() == buf.data_ptr()
+    assert view is not None and view.data_ptr() == w1_alias.data_ptr()
+    assert torch.equal(view, torch.cat((w1_alias.detach(), w2_alias.detach()), dim=0))
     assert _try_alias_cat2_dim0_no_grad(w1_alias, w2_alias) is None  # refuses under grad_enabled
+
+    class _FakeDTensor(torch.Tensor):
+        def untyped_storage(self):
+            raise RuntimeError("Cannot access storage of DTensor")
+
+    w1_dt = w1_alias.detach().as_subclass(_FakeDTensor)
+    w2_dt = w2_alias.detach().as_subclass(_FakeDTensor)
+    assert not _can_alias_cat2_dim0(w1_dt, w2_dt)
 
     w1_sep = w1_alias.detach().clone().requires_grad_(True)
     w2_sep = w2_alias.detach().clone().requires_grad_(True)

@@ -1843,9 +1843,7 @@ class _SyncFreeFusedLinearCrossEntropy(torch.autograd.Function):
                 and (not input_requires_grad or w_mm.stride(-1) == 1)
             )
             single_pass_pre_scale = (
-                single_pass_unnorm
-                and logit_scale > 0.0
-                and (has_denom or grad_out_guess != 1.0 or logit_scale != 1.0)
+                single_pass_unnorm and logit_scale > 0.0 and (has_denom or grad_out_guess != 1.0 or logit_scale != 1.0)
             )
             if single_pass_pre_scale:
                 scale_num = grad_out_guess * float(logit_scale)
@@ -3124,7 +3122,9 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
                     # shift_labels + cumsum/scatter compaction when consumed right after embed_tokens.
                     mask_probe = _launch_async_mask_probe(attention_mask, position_ids)
                     vocab_est = int(self.lm_head.weight.shape[0]) if hasattr(self, "lm_head") else 0
-                    lm_head_trainable = hasattr(self, "lm_head") and self.lm_head.weight.requires_grad
+                    lm_head_trainable = (
+                        torch.is_grad_enabled() and hasattr(self, "lm_head") and self.lm_head.weight.requires_grad
+                    )
                     compact_min_rows = (
                         _TRAINED_SOFTCAP_COMPACT_MIN_ROWS
                         if (transform.softcap is not None and lm_head_trainable)
