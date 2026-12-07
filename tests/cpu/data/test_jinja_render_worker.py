@@ -338,8 +338,13 @@ def test_jinja_subprocess_renders_muse_spark_generation_tag_template(monkeypatch
 def test_jinja_subprocess_offline_grpo_render_matches_batched_and_preserves_columns(monkeypatch) -> None:
     """Offline GRPO zero-torch subprocess rendering matches render_prompt_completions_batch bit-for-bit across
     both standard and ``{% generation %}`` templates, preserves extra columns, and surfaces prefix/image errors."""
-    template_path = Path(__file__).resolve().parents[3] / "jinja-templates/muse-spark/muse-spark-fixed-date.jinja"
-    muse_spark_template = template_path.read_text(encoding="utf-8")
+    repo_root = Path(__file__).resolve().parents[3]
+    muse_spark_template = (repo_root / "jinja-templates/muse-spark/muse-spark-fixed-date.jinja").read_text(
+        encoding="utf-8"
+    )
+    muse_glimmer_template = (repo_root / "jinja-templates/muse-glimmer/muse-glimmer-reasoning-effort.jinja").read_text(
+        encoding="utf-8"
+    )
 
     n_rows = 560
     prompts = [[{"role": "user", "content": f"Question {i}: what is {i}?"}] for i in range(n_rows)]
@@ -356,7 +361,7 @@ def test_jinja_subprocess_offline_grpo_render_matches_batched_and_preserves_colu
     ds = Dataset.from_dict({"prompt": prompts, "completions": completions, "rewards": rewards})
     comp_groups = [[("completions", c) for c in comps] for comps in completions]
 
-    for tpl in (_CHAT_TEMPLATE, muse_spark_template):
+    for tpl in (_CHAT_TEMPLATE, muse_spark_template, muse_glimmer_template):
         tokenizer = _build_local_chat_tokenizer()
         tokenizer.chat_template = tpl
         ref_prompts, ref_comps = pc_mod.render_prompt_completions_batch(tokenizer, prompts, comp_groups)

@@ -98,6 +98,8 @@ int bpe_scan_document(
     int n_starts = check_added ? m->num_added_starts : 0;
     bpe_v32c va0 = bpe_v32_splat(n_starts >= 1 ? (char)m->added_starts[0] : 0);
     bpe_v32c va1 = bpe_v32_splat(n_starts >= 2 ? (char)m->added_starts[1] : 0);
+    bpe_v32c vb1 = bpe_v32_splat(m->has_single_2b_prefix ? (char)m->added_common_b1 : 0);
+    int use_2b_prefix = (n_starts == 1 && m->has_single_2b_prefix);
     bpe_v32c lut_lo = bpe_v32_splat(0);
     bpe_v32c lut_hi = bpe_v32_splat(0);
     if (n_starts >= 3) {
@@ -122,11 +124,21 @@ int bpe_scan_document(
     while (i < len) {
 #if defined(HALO_BPE_AVX2)
         if (!is_sp && n_starts == 1) {
-            while (i + 32 <= len) {
-                bpe_v32c v = bpe_v32_loadu(s + i);
-                unsigned mask = bpe_v32_movemask(v | (v == va0));
-                if (mask != 0u) { i += (size_t)__builtin_ctz(mask); break; }
-                i += 32;
+            if (use_2b_prefix) {
+                while (i + 33 <= len) {
+                    bpe_v32c v0 = bpe_v32_loadu(s + i);
+                    bpe_v32c v1 = bpe_v32_loadu(s + i + 1);
+                    unsigned mask = bpe_v32_movemask(v0 | ((v0 == va0) & (v1 == vb1)));
+                    if (mask != 0u) { i += (size_t)__builtin_ctz(mask); break; }
+                    i += 32;
+                }
+            } else {
+                while (i + 32 <= len) {
+                    bpe_v32c v = bpe_v32_loadu(s + i);
+                    unsigned mask = bpe_v32_movemask(v | (v == va0));
+                    if (mask != 0u) { i += (size_t)__builtin_ctz(mask); break; }
+                    i += 32;
+                }
             }
         } else if (!is_sp && n_starts == 2) {
             while (i + 32 <= len) {
@@ -142,11 +154,21 @@ int bpe_scan_document(
                 i += 32;
             }
         } else if (is_sp && n_starts == 1) {
-            while (i + 32 <= len) {
-                bpe_v32c v = bpe_v32_loadu(s + i);
-                unsigned mask = bpe_v32_movemask(v == va0);
-                if (mask != 0u) { i += (size_t)__builtin_ctz(mask); break; }
-                i += 32;
+            if (use_2b_prefix) {
+                while (i + 33 <= len) {
+                    bpe_v32c v0 = bpe_v32_loadu(s + i);
+                    bpe_v32c v1 = bpe_v32_loadu(s + i + 1);
+                    unsigned mask = bpe_v32_movemask((v0 == va0) & (v1 == vb1));
+                    if (mask != 0u) { i += (size_t)__builtin_ctz(mask); break; }
+                    i += 32;
+                }
+            } else {
+                while (i + 32 <= len) {
+                    bpe_v32c v = bpe_v32_loadu(s + i);
+                    unsigned mask = bpe_v32_movemask(v == va0);
+                    if (mask != 0u) { i += (size_t)__builtin_ctz(mask); break; }
+                    i += 32;
+                }
             }
         } else if (is_sp && n_starts == 2) {
             while (i + 32 <= len) {

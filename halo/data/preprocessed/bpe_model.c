@@ -757,6 +757,8 @@ BpeModel *bpe_model_create(
         if (!m->added_entries || !m->added_arena) { bpe_model_free(m); return NULL; }
         if (total_bytes > 0) memcpy(m->added_arena, added_data, (size_t)total_bytes);
         m->num_added = num_added;
+        int all_ge2 = 1;
+        int common_b1 = -1;
         for (int32_t i = 0; i < num_added; i++) {
             int32_t s0 = added_offsets[i], s1 = added_offsets[i + 1];
             if (s1 <= s0) { bpe_model_free(m); return NULL; }
@@ -779,10 +781,13 @@ BpeModel *bpe_model_create(
                 }
             }
             if (alen == 1) {
+                all_ge2 = 0;
                 m->trig1[b0] |= 1u;
                 m->added_1b_id[b0] = m->added_entries[i].id;
             } else if (alen == 2) {
                 uint8_t b1 = m->added_arena[s0 + 1];
+                if (common_b1 < 0) common_b1 = (int)b1;
+                else if (common_b1 != (int)b1) all_ge2 = 0;
                 uint32_t pair = ((uint32_t)b0 << 8) | (uint32_t)b1;
                 uint32_t bucket = (((uint32_t)b0 * 257u) ^ (uint32_t)b1) & 1023u;
                 m->trig1[b0] |= 2u;
@@ -791,6 +796,8 @@ BpeModel *bpe_model_create(
                 m->added_2b_head[bucket] = i;
             } else if (alen < 8u) {
                 uint8_t b1 = m->added_arena[s0 + 1];
+                if (common_b1 < 0) common_b1 = (int)b1;
+                else if (common_b1 != (int)b1) all_ge2 = 0;
                 uint8_t b2 = m->added_arena[s0 + 2];
                 uint32_t pair = ((uint32_t)b0 << 8) | (uint32_t)b1;
                 uint32_t bucket = (((((uint32_t)b0 * 257u) ^ (uint32_t)b1) * 257u) ^ (uint32_t)b2) & 1023u;
@@ -800,6 +807,8 @@ BpeModel *bpe_model_create(
                 m->added_3b_head[bucket] = i;
             } else {
                 uint8_t b1 = m->added_arena[s0 + 1];
+                if (common_b1 < 0) common_b1 = (int)b1;
+                else if (common_b1 != (int)b1) all_ge2 = 0;
                 uint32_t pair = ((uint32_t)b0 << 8) | (uint32_t)b1;
                 uint64_t w8;
                 memcpy(&w8, m->added_arena + s0, 8);
@@ -821,6 +830,10 @@ BpeModel *bpe_model_create(
                 m->added_entries[i].next = m->added_8p_head[bucket];
                 m->added_8p_head[bucket] = i;
             }
+        }
+        if (all_ge2 && m->num_added_starts == 1 && (is_sp_mode || !m->added_has_non_ascii) && common_b1 >= 0) {
+            m->has_single_2b_prefix = 1;
+            m->added_common_b1 = (uint8_t)common_b1;
         }
     }
 

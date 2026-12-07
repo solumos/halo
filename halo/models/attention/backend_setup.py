@@ -979,7 +979,9 @@ def warm_fa4_kernels(model: PreTrainedModel, *, dtype: torch.dtype, device: torc
         # FA4 with its frozen sink, sink-less under a trained sink's rescale (whose backward takes the LSE's gradient),
         # and sink-less under Ulysses: no sink, a frozen one and a trained one. Ulysses CP refuses packed rows and never
         # calls varlen FA4.
-        has_ulysses_cp = any(type(m).__name__.endswith("UlyssesAttention") for m in model.modules())
+        has_ulysses_cp = (hints.is_cp_mode is True) or any(
+            type(m).__name__.endswith("UlyssesAttention") for m in model.modules()
+        )
         allow_varlen = (hints.needs_varlen is not False) and not has_ulysses_cp
         sink_grads = (None, False, True) if sinks else (None,)
         variants = 0

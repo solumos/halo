@@ -21,6 +21,7 @@ from halo.data.jinja_render_worker import (
     extract_slim_arrow_table,
     run_jinja_render_subprocesses,
 )
+from halo.data.preprocessed.text_tokenization import find_fast_backend_tokenizer, unpadded_untruncated
 from halo.data.turn_markers import lacks_terminator
 from halo.models.introspection.context_window import is_bounded_length
 
@@ -286,7 +287,18 @@ def tokenize_prompt_completions(
     else:
         # Tokenizer-side, so truncation_side holds, and only under a real cap: HF cuts `max_length=None` at its max.
         completion_cap = max_completion_length if is_bounded_length(max_completion_length) else None
-        if completion_cap is None and completions and getattr(tokenizer, "is_fast", False):
+        right_trunc = getattr(tokenizer, "truncation_side", "right") == "right"
+        backend = find_fast_backend_tokenizer(tokenizer) if (completion_cap is None or right_trunc) else None
+        if backend is not None and completions:
+            encode_batch = getattr(backend, "encode_batch_fast", backend.encode_batch)
+            with unpadded_untruncated(backend):
+                encoded = encode_batch([prompt, *completions], add_special_tokens=False)
+            prompt_ids = encoded[0].ids
+            if completion_cap is None:
+                completion_ids = [enc.ids for enc in encoded[1:]]
+            else:
+                completion_ids = [enc.ids[:completion_cap] for enc in encoded[1:]]
+        elif completion_cap is None and completions and getattr(tokenizer, "is_fast", False):
             encoded = tokenizer([prompt, *completions], add_special_tokens=False)["input_ids"]
             prompt_ids, completion_ids = encoded[0], encoded[1:]
         else:

@@ -11,7 +11,6 @@ from trl.trainer.sft_trainer import DataCollatorForLanguageModeling as TRLDataCo
 from halo.data.collators.tensor_padding import (
     copy_flat_into_2d,
     is_cpu_int_1d,
-    is_cpu_long_1d,
     is_plain_int_seq,
     try_flatten_int_sequences,
 )
@@ -29,10 +28,10 @@ def _should_emit_attention_mask(tokenizer: PreTrainedTokenizerBase) -> bool:
     return not isinstance(names, (list, tuple, set, frozenset)) or "attention_mask" in names
 
 
-def _coerce_fast_1d_long(value: Any) -> torch.Tensor | None:
-    """Convert a non-empty 1D CPU integer tensor or plain Python ``int`` sequence to ``torch.long``, else ``None``."""
+def _coerce_fast_1d_int(value: Any) -> torch.Tensor | None:
+    """Convert a non-empty 1D CPU integer tensor or plain Python ``int`` sequence to a 1D CPU int tensor."""
     if isinstance(value, torch.Tensor):
-        if is_cpu_long_1d(value) and value.shape[0] > 0:
+        if is_cpu_int_1d(value) and value.shape[0] > 0:
             return value
         return None
     if not is_plain_int_seq(value) or not value:
@@ -46,14 +45,16 @@ def _coerce_fast_1d_long(value: Any) -> torch.Tensor | None:
     return tensor
 
 
-def _resolve_column_1d(raw_rows: list[Any], all_plain: bool) -> tuple[torch.Tensor | None, list[torch.Tensor] | None]:
-    """Convert a batch column once via flat buffer when all rows are plain lists, else per-row."""
+def _resolve_column_1d_int(
+    raw_rows: list[Any], all_plain: bool
+) -> tuple[torch.Tensor | None, list[torch.Tensor] | None]:
+    """Convert a batch column once via flat buffer when all rows are plain lists, else per-row CPU int tensors."""
     if all_plain:
         flat = try_flatten_int_sequences(raw_rows)
         return (flat, None) if flat is not None else (None, None)
     tensors: list[torch.Tensor] = []
     for raw in raw_rows:
-        t = _coerce_fast_1d_long(raw)
+        t = _coerce_fast_1d_int(raw)
         if t is None:
             return None, None
         tensors.append(t)
@@ -103,7 +104,7 @@ def _try_collate_padded_direct(
             return None
         ids_v = ex["input_ids"]
         p_ids = is_plain_int_seq(ids_v)
-        if not (p_ids or is_cpu_long_1d(ids_v)):
+        if not (p_ids or is_cpu_int_1d(ids_v)):
             return None
         row_len = len(ids_v)
         if row_len <= 0:
@@ -114,32 +115,32 @@ def _try_collate_padded_direct(
         if has_attn:
             attn_v = ex["attention_mask"]
             p_attn = is_plain_int_seq(attn_v)
-            if not (p_attn or is_cpu_long_1d(attn_v)) or len(attn_v) != row_len:
+            if not (p_attn or is_cpu_int_1d(attn_v)) or len(attn_v) != row_len:
                 return None
             attn_plain = attn_plain and p_attn
             raw_attn.append(attn_v)
         if has_precomputed:
             lbl_v = ex["labels"]
             p_lbl = is_plain_int_seq(lbl_v)
-            if not (p_lbl or is_cpu_long_1d(lbl_v)) or len(lbl_v) != row_len:
+            if not (p_lbl or is_cpu_int_1d(lbl_v)) or len(lbl_v) != row_len:
                 return None
             labels_plain = labels_plain and p_lbl
             raw_labels.append(lbl_v)
         raw_ids.append(ids_v)
 
-    flat_ids, id_rows = _resolve_column_1d(raw_ids, ids_plain)
+    flat_ids, id_rows = _resolve_column_1d_int(raw_ids, ids_plain)
     if flat_ids is None and id_rows is None:
         return None
     flat_attn: torch.Tensor | None = None
     attn_rows: list[torch.Tensor] | None = None
     if has_attn:
-        flat_attn, attn_rows = _resolve_column_1d(raw_attn, attn_plain)
+        flat_attn, attn_rows = _resolve_column_1d_int(raw_attn, attn_plain)
         if flat_attn is None and attn_rows is None:
             return None
     flat_labels: torch.Tensor | None = None
     label_rows: list[torch.Tensor] | None = None
     if has_precomputed:
-        flat_labels, label_rows = _resolve_column_1d(raw_labels, labels_plain)
+        flat_labels, label_rows = _resolve_column_1d_int(raw_labels, labels_plain)
         if flat_labels is None and label_rows is None:
             return None
 
@@ -270,39 +271,6 @@ class DataCollatorForCompletionOnlyLM(DataCollatorForLanguageModeling):
         if self.emit_varlen_one_document:
             batch.update(single_row_varlen_kwargs(batch))
         return batch
-
-
-def _coerce_fast_1d_int(value: Any) -> torch.Tensor | None:
-    """Convert a non-empty 1D CPU integer tensor or plain Python ``int`` sequence to a 1D CPU int tensor."""
-    if isinstance(value, torch.Tensor):
-        if is_cpu_int_1d(value) and value.shape[0] > 0:
-            return value
-        return None
-    if not is_plain_int_seq(value) or not value:
-        return None
-    try:
-        tensor = torch.as_tensor(value)
-    except (TypeError, ValueError, RuntimeError):
-        return None
-    if tensor.ndim != 1 or tensor.dtype != torch.long or tensor.shape[0] != len(value):
-        return None
-    return tensor
-
-
-def _resolve_column_1d_int(
-    raw_rows: list[Any], all_plain: bool
-) -> tuple[torch.Tensor | None, list[torch.Tensor] | None]:
-    """Convert a batch column once via flat buffer when all rows are plain lists, else per-row CPU int tensors."""
-    if all_plain:
-        flat = try_flatten_int_sequences(raw_rows)
-        return (flat, None) if flat is not None else (None, None)
-    tensors: list[torch.Tensor] = []
-    for raw in raw_rows:
-        t = _coerce_fast_1d_int(raw)
-        if t is None:
-            return None, None
-        tensors.append(t)
-    return None, tensors
 
 
 def _stack_equal_width_long(rows: list[torch.Tensor], width: int) -> torch.Tensor:
@@ -548,4 +516,9 @@ class DataCollatorForCausalLMWithPadding(DataCollatorForLanguageModeling):
             if fast is not None:
                 return fast
         examples = [dict(ex) for ex in examples]  # pop must not mutate the caller's rows
-        return collate_preserving_precomputed_labels(super().torch_call, examples, self.tokenizer)
+        batch = collate_preserving_precomputed_labels(super().torch_call, examples, self.tokenizer)
+        for key in ("input_ids", "attention_mask", "labels"):
+            val = batch.get(key)
+            if isinstance(val, torch.Tensor) and val.dtype != torch.long and not val.is_floating_point():
+                batch[key] = val.to(torch.long)
+        return batch

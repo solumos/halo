@@ -2364,5 +2364,58 @@ def test_added_8p_lcp_guard_preserves_parity_with_reserved_storm(monkeypatch: py
         enc.close()
 
 
+def test_single_2b_prefix_avx2_filter_preserves_exact_parity(monkeypatch: pytest.MonkeyPatch) -> None:
+    """When every added token shares a 2-byte prefix (e.g. ``<|`` on Meta Muse), the 2-byte AVX2 filter must skip
+    lone ``<`` bytes without missing any ``<|...`` token or non-ASCII byte across all 32-byte chunk boundaries."""
+    tok = _build_real_bpe_backend(_REGEX_BY_NAME["o200k"], nfc=False)
+    # Remove default non-'<|' added tokens by building a fresh o200k tokenizer whose added tokens all start with '<|'.
+    raw = json.loads(tok.to_str())
+    raw["added_tokens"] = []
+    tok = Tokenizer.from_str(json.dumps(raw))
+    tok.add_special_tokens(
+        [
+            AddedToken("<|eot|>", special=True),
+            AddedToken("<|reasoning|>", special=True),
+            AddedToken("<|header_start|>", special=True),
+            *(AddedToken(f"<|reserved_special_token_{i}|>", special=True) for i in range(512)),
+        ]
+    )
+    enc = build_native_bpe_encoder(tok, num_threads=2)
+    assert enc is not None
+    try:
+
+        def _forbid_fallbacks(*_args, **_kwargs):
+            raise AssertionError("Pure '<|' added tokens must run inline in C99 without fallback")
+
+        # Exercise every alignment offset 0..35 for '<|reasoning|>' (including straddling byte 31/32!) surrounded
+        # by dense '<' HTML/math noise and non-ASCII UTF-8 bytes.
+        docs = [f"{'a' * pad}<div class='x'>x < y && a <= b</div><|reasoning|>step {pad}<|eot|>" for pad in range(36)]
+        docs.extend(
+            [
+                "<" * 64 + "<|reserved_special_token_511|>" + "<" * 33,
+                "a" * 31 + "<|header_start|>café<|eot|>",
+                "a" * 30 + "é<|reasoning|>ok",
+                "a" * 32 + "<|not_a_token|><|eot|>",
+                "tail <",
+                "tail <|",
+            ]
+        )
+        with monkeypatch.context() as mp:
+            mp.setattr(enc, "_resolve_fallbacks", _forbid_fallbacks)
+            with enc.worker_cache() as cache:
+                got = enc.encode_arrow_array(
+                    pa.array(docs, type=pa.string()),
+                    tok,
+                    cache,
+                    eos_id=None,
+                    append_eos=False,
+                    truncate=False,
+                    max_length=256,
+                ).to_pylist()
+        assert got == [tok.encode(d, add_special_tokens=False).ids for d in docs]
+    finally:
+        enc.close()
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

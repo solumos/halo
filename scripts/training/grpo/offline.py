@@ -195,6 +195,11 @@ def main():
         or offline_grpo_config.kl_beta != 0.0
         or (offline_grpo_config.gradient_checkpointing and grpo_use_reentrant)
     )
+    # Plain DDP traverses outputs by isinstance(..., torch.Tensor) rather than pytree; keep dense logits on DDP.
+    is_ddp_launch = (
+        is_accelerate_launch() and not is_accelerate_fsdp_launch() and not parallelism_config.has_custom_parallelism
+    )
+    grpo_compact_logits = bool(grpo_full_logits and not is_ddp_launch)
     with warmup_hints_scope(
         use_peft=None if (model_config.use_peft and has_modules_to_save) else bool(model_config.use_peft),
         lora_rank=int(model_config.lora_r) if model_config.use_peft else None,
@@ -205,6 +210,8 @@ def main():
         max_seq_len=grpo_max_seq,
         max_batch_size=grpo_max_bsz,
         needs_no_grad=grpo_needs_no_grad,
+        is_cp_mode=bool(parallelism_config.is_cp_mode),
+        compact_full_logits=grpo_compact_logits,
     ):
         model, tokenizer = load_model_and_tokenizer(
             context, offline_grpo_config, model_config, args, attn_default=requested_attn
@@ -332,11 +339,11 @@ def main():
 
     barrier()
 
-    export_processor = load_export_processor(model_config, args, tokenizer)
-    # Plain DDP traverses outputs by isinstance(..., torch.Tensor) rather than pytree; keep dense logits on DDP.
-    is_ddp_launch = (
-        is_accelerate_launch() and not is_accelerate_fsdp_launch() and not parallelism_config.has_custom_parallelism
-    )
+    will_save = str(getattr(offline_grpo_config, "save_strategy", "no")).lower() not in (
+        "no",
+        "savestrategy.no",
+    ) or bool(getattr(offline_grpo_config, "push_to_hub", False))
+    export_processor = load_export_processor(model_config, args, tokenizer) if will_save else None
     compact_ctx = nullcontext() if is_ddp_launch else scoped_compact_full_logits()
     with scoped_fused_selective_log_softmax(OfflineGRPOTrainer._get_per_token_logps), compact_ctx:
         trainer = OfflineGRPOTrainer(

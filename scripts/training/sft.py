@@ -25,7 +25,7 @@ from halo.data.collators.collator_rules import (
     resolve_multi_document_mode,
 )
 from halo.data.collators.factory import select_data_collator
-from halo.data.collators.padded import DataCollatorForLanguageModelingWithVarlen
+from halo.data.collators.padded import DataCollatorForCausalLMWithPadding, DataCollatorForLanguageModelingWithVarlen
 from halo.data.collators.tree_packing import DataCollatorWithTreePacking
 from halo.data.collators.vlm import PreprocessedVLMDataCollator
 from halo.data.pipeline.coordinated_map import coordinated_map_and_filter, coordinated_pack, resolve_map_num_proc
@@ -83,6 +83,8 @@ from halo.models.attention.tree import (
     resolve_tree_plan_options,
 )
 from halo.models.families.mistral4 import uses_mistral4_mla_kernels
+from halo.models.families.muse_glimmer import uses_muse_glimmer_kernels
+from halo.models.families.muse_spark import uses_muse_spark_kernels
 from halo.models.kernel_warmups import KernelWarmupScope, kernel_warmup_scope, warmup_hints_scope
 from halo.runtime.collectives import barrier, collective_device
 from halo.runtime.consensus import agree_probe_across_ranks
@@ -402,13 +404,16 @@ def _resolve_sft_warmup_scope(
                 max_tokens = min_tokens
                 text_cfg = getattr(checkpoint_config, "text_config", checkpoint_config)
                 text_model_type = getattr(text_cfg, "model_type", None)
-                mistral4_direct_b1 = (
-                    text_model_type == "mistral4"
-                    and uses_mistral4_mla_kernels()
-                    and not parallelism_config.is_cp_mode
+                direct_b1_dense = (
+                    not parallelism_config.is_cp_mode
                     and float(getattr(text_cfg, "attention_dropout", 0.0) or 0.0) == 0.0
+                    and (
+                        (text_model_type == "mistral4" and uses_mistral4_mla_kernels())
+                        or (text_model_type == "muse_glimmer_text" and uses_muse_glimmer_kernels())
+                        or (text_model_type == "muse_spark_text" and uses_muse_spark_kernels())
+                    )
                 )
-                if bsz > 1 or mistral4_direct_b1:
+                if bsz > 1 or direct_b1_dense:
                     warm_varlen = False
 
     return KernelWarmupScope(
@@ -633,6 +638,7 @@ def main():
             max_batch_size=sft_max_bsz,
             needs_no_grad=sft_needs_no_grad,
             return_token_accuracy=bool(getattr(sft_config, "use_liger_kernel", False)),
+            is_cp_mode=bool(parallelism_config.is_cp_mode),
         ),
     ):
         policy = load_policy_model(
@@ -711,7 +717,7 @@ def main():
         and not is_vlm
         and not args.tree_packing
         and not _packs_rows(sft_config, metadata)
-        and type(collator) is DataCollatorForLanguageModelingWithVarlen
+        and type(collator) in (DataCollatorForLanguageModelingWithVarlen, DataCollatorForCausalLMWithPadding)
     ):
         train_dataset = _enable_arrow_torch_format_if_int_columns(train_dataset)
 

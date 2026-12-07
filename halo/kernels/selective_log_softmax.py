@@ -151,6 +151,7 @@ def _selective_log_softmax_fwd_kernel(
     HAS_ROW_MASK: tl.constexpr,
     HAS_ACTIVE_MASK: tl.constexpr,
     HAS_SOFTCAP: tl.constexpr,
+    BOUNDED_SOFTCAP: tl.constexpr,
     WRITE_LSE: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
@@ -174,37 +175,52 @@ def _selective_log_softmax_fwd_kernel(
     t = row % seq_len
     row_ptr = logits_ptr + b * stride_b + t * stride_t
     offs = tl.arange(0, BLOCK)
-    m = tl.full((), -float("inf"), tl.float32)
-    d = tl.full((), 0.0, tl.float32)
-    for col in range(0, full_end, BLOCK):
-        z = tl.load(row_ptr + col + offs, eviction_policy="evict_first").to(tl.float32)
-        if HAS_SOFTCAP:
-            z = softcap * _fast_tanh(z * inv_scale_cap)
-        m_cur = tl.max(z, axis=0)
-        m_new = tl.maximum(m, m_cur)
-        scale = tl.where(m == m_new, 1.0, tl.math.exp2((m - m_new) * _LOG2E))
-        z_shift = tl.where(m_new == -float("inf"), -float("inf"), z - m_new)
-        d = d * scale + tl.sum(tl.math.exp2(z_shift * _LOG2E), axis=0)
-        m = m_new
-    if full_end < vocab_size:
-        mask = (full_end + offs) < vocab_size
-        if HAS_SOFTCAP:
+    if BOUNDED_SOFTCAP:
+        # |softcap * tanh(z)| <= 60 -> exp2(z * log2(e)) sum over <= 2^20 cols stays strictly normal in fp32,
+        # collapsing 100 cross-warp max/sum reductions per row down to 1 single tl.sum after the loop.
+        softcap_log2 = softcap * _LOG2E
+        d_vec = tl.zeros((BLOCK,), dtype=tl.float32)
+        for col in range(0, full_end, BLOCK):
+            z = tl.load(row_ptr + col + offs, eviction_policy="evict_first").to(tl.float32)
+            d_vec += tl.math.exp2(softcap_log2 * _fast_tanh(z * inv_scale_cap))
+        if full_end < vocab_size:
+            mask = (full_end + offs) < vocab_size
             z_raw = tl.load(row_ptr + full_end + offs, mask=mask, other=0.0, eviction_policy="evict_first").to(
                 tl.float32
             )
-            z = tl.where(mask, softcap * _fast_tanh(z_raw * inv_scale_cap), -float("inf"))
-        else:
-            z = tl.load(row_ptr + full_end + offs, mask=mask, other=-float("inf"), eviction_policy="evict_first").to(
-                tl.float32
-            )
-        m_cur = tl.max(z, axis=0)
-        m_new = tl.maximum(m, m_cur)
-        scale = tl.where(m == m_new, 1.0, tl.math.exp2((m - m_new) * _LOG2E))
-        z_shift = tl.where(m_new == -float("inf"), -float("inf"), z - m_new)
-        d = d * scale + tl.sum(tl.math.exp2(z_shift * _LOG2E), axis=0)
-        m = m_new
-
-    lse = m + tl.log(d)
+            d_vec += tl.where(mask, tl.math.exp2(softcap_log2 * _fast_tanh(z_raw * inv_scale_cap)), 0.0)
+        lse = tl.log(tl.sum(d_vec, axis=0))
+    else:
+        m = tl.full((), -float("inf"), tl.float32)
+        d = tl.full((), 0.0, tl.float32)
+        for col in range(0, full_end, BLOCK):
+            z = tl.load(row_ptr + col + offs, eviction_policy="evict_first").to(tl.float32)
+            if HAS_SOFTCAP:
+                z = softcap * _fast_tanh(z * inv_scale_cap)
+            m_cur = tl.max(z, axis=0)
+            m_new = tl.maximum(m, m_cur)
+            scale = tl.where(m == m_new, 1.0, tl.math.exp2((m - m_new) * _LOG2E))
+            z_shift = tl.where(m_new == -float("inf"), -float("inf"), z - m_new)
+            d = d * scale + tl.sum(tl.math.exp2(z_shift * _LOG2E), axis=0)
+            m = m_new
+        if full_end < vocab_size:
+            mask = (full_end + offs) < vocab_size
+            if HAS_SOFTCAP:
+                z_raw = tl.load(row_ptr + full_end + offs, mask=mask, other=0.0, eviction_policy="evict_first").to(
+                    tl.float32
+                )
+                z = tl.where(mask, softcap * _fast_tanh(z_raw * inv_scale_cap), -float("inf"))
+            else:
+                z = tl.load(
+                    row_ptr + full_end + offs, mask=mask, other=-float("inf"), eviction_policy="evict_first"
+                ).to(tl.float32)
+            m_cur = tl.max(z, axis=0)
+            m_new = tl.maximum(m, m_cur)
+            scale = tl.where(m == m_new, 1.0, tl.math.exp2((m - m_new) * _LOG2E))
+            z_shift = tl.where(m_new == -float("inf"), -float("inf"), z - m_new)
+            d = d * scale + tl.sum(tl.math.exp2(z_shift * _LOG2E), axis=0)
+            m = m_new
+        lse = m + tl.log(d)
     y = tl.load(index_ptr + row).to(tl.int64)
     y_ok = (y >= 0) & (y < vocab_size)
     z_y = tl.load(row_ptr + y, mask=y_ok, other=0.0).to(tl.float32)
@@ -267,16 +283,17 @@ def _selective_log_softmax_bwd_kernel(
     t = row % seq_len
     row_ptr = logits_ptr + b * stride_b + t * stride_t
     lse = tl.load(lse_ptr + row)
+    lse_log2 = lse * _LOG2E
+    softcap_log2 = softcap * _LOG2E
+    g_scale = g * logit_scale
     y = tl.load(index_ptr + row).to(tl.int64)
     for col in range(0, full_end, BLOCK):
         cols = col + offs
         z_raw = tl.load(row_ptr + cols, eviction_policy="evict_first").to(tl.float32)
         if HAS_SOFTCAP:
             th = _fast_tanh(z_raw * inv_scale_cap)
-            z = softcap * th
-            p = tl.math.exp2((z - lse) * _LOG2E)
-            dz = tl.where(cols == y, g - g * p, -g * p)
-            dz = (dz * logit_scale) * (1.0 - th * th)
+            p = tl.math.exp2(softcap_log2 * th - lse_log2)
+            dz = tl.where(cols == y, g_scale - g_scale * p, -g_scale * p) * (1.0 - th * th)
         else:
             p = tl.math.exp2((z_raw - lse) * _LOG2E)
             dz = tl.where(cols == y, g - g * p, -g * p)
@@ -287,10 +304,8 @@ def _selective_log_softmax_bwd_kernel(
         z_raw = tl.load(row_ptr + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
         if HAS_SOFTCAP:
             th = _fast_tanh(z_raw * inv_scale_cap)
-            z = softcap * th
-            p = tl.math.exp2((z - lse) * _LOG2E)
-            dz = tl.where(cols == y, g - g * p, -g * p)
-            dz = (dz * logit_scale) * (1.0 - th * th)
+            p = tl.math.exp2(softcap_log2 * th - lse_log2)
+            dz = tl.where(cols == y, g_scale - g_scale * p, -g_scale * p) * (1.0 - th * th)
         else:
             p = tl.math.exp2((z_raw - lse) * _LOG2E)
             dz = tl.where(cols == y, g - g * p, -g * p)
@@ -340,6 +355,7 @@ def _selective_log_softmax_fwd_impl(
     full_end = (vocab_size // block) * block
     log_vocab = math.log(vocab_size)
     inv_scale_cap = (logit_scale / softcap) if has_softcap else 0.0
+    bounded_softcap = has_softcap and 0.0 < softcap <= 60.0 and vocab_size <= (1 << 20)
     dev_idx = logits.device.index or 0
     align_or = (
         (
@@ -363,6 +379,7 @@ def _selective_log_softmax_fwd_impl(
         has_row_mask,
         has_active_mask,
         has_softcap,
+        bounded_softcap,
         write_lse,
         block,
         num_warps,
@@ -395,6 +412,7 @@ def _selective_log_softmax_fwd_impl(
                 "HAS_ROW_MASK": has_row_mask,
                 "HAS_ACTIVE_MASK": has_active_mask,
                 "HAS_SOFTCAP": has_softcap,
+                "BOUNDED_SOFTCAP": bounded_softcap,
                 "WRITE_LSE": write_lse,
                 "BLOCK": block,
                 "num_warps": num_warps,
@@ -525,6 +543,7 @@ def _compact_selective_log_softmax_fwd_kernel(
     softcap,
     HAS_ROW_MASK: tl.constexpr,
     HAS_SOFTCAP: tl.constexpr,
+    BOUNDED_SOFTCAP: tl.constexpr,
     WRITE_LSE: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
@@ -546,37 +565,50 @@ def _compact_selective_log_softmax_fwd_kernel(
 
     row_ptr = compact_ptr + src_row * vocab_size
     offs = tl.arange(0, BLOCK)
-    m = tl.full((), -float("inf"), tl.float32)
-    d = tl.full((), 0.0, tl.float32)
-    for col in range(0, full_end, BLOCK):
-        z = tl.load(row_ptr + col + offs, eviction_policy="evict_first").to(tl.float32)
-        if HAS_SOFTCAP:
-            z = softcap * _fast_tanh(z * inv_scale_cap)
-        m_cur = tl.max(z, axis=0)
-        m_new = tl.maximum(m, m_cur)
-        scale = tl.where(m == m_new, 1.0, tl.math.exp2((m - m_new) * _LOG2E))
-        z_shift = tl.where(m_new == -float("inf"), -float("inf"), z - m_new)
-        d = d * scale + tl.sum(tl.math.exp2(z_shift * _LOG2E), axis=0)
-        m = m_new
-    if full_end < vocab_size:
-        mask = (full_end + offs) < vocab_size
-        if HAS_SOFTCAP:
+    if BOUNDED_SOFTCAP:
+        softcap_log2 = softcap * _LOG2E
+        d_vec = tl.zeros((BLOCK,), dtype=tl.float32)
+        for col in range(0, full_end, BLOCK):
+            z = tl.load(row_ptr + col + offs, eviction_policy="evict_first").to(tl.float32)
+            d_vec += tl.math.exp2(softcap_log2 * _fast_tanh(z * inv_scale_cap))
+        if full_end < vocab_size:
+            mask = (full_end + offs) < vocab_size
             z_raw = tl.load(row_ptr + full_end + offs, mask=mask, other=0.0, eviction_policy="evict_first").to(
                 tl.float32
             )
-            z = tl.where(mask, softcap * _fast_tanh(z_raw * inv_scale_cap), -float("inf"))
-        else:
-            z = tl.load(row_ptr + full_end + offs, mask=mask, other=-float("inf"), eviction_policy="evict_first").to(
-                tl.float32
-            )
-        m_cur = tl.max(z, axis=0)
-        m_new = tl.maximum(m, m_cur)
-        scale = tl.where(m == m_new, 1.0, tl.math.exp2((m - m_new) * _LOG2E))
-        z_shift = tl.where(m_new == -float("inf"), -float("inf"), z - m_new)
-        d = d * scale + tl.sum(tl.math.exp2(z_shift * _LOG2E), axis=0)
-        m = m_new
-
-    lse = m + tl.log(d)
+            d_vec += tl.where(mask, tl.math.exp2(softcap_log2 * _fast_tanh(z_raw * inv_scale_cap)), 0.0)
+        lse = tl.log(tl.sum(d_vec, axis=0))
+    else:
+        m = tl.full((), -float("inf"), tl.float32)
+        d = tl.full((), 0.0, tl.float32)
+        for col in range(0, full_end, BLOCK):
+            z = tl.load(row_ptr + col + offs, eviction_policy="evict_first").to(tl.float32)
+            if HAS_SOFTCAP:
+                z = softcap * _fast_tanh(z * inv_scale_cap)
+            m_cur = tl.max(z, axis=0)
+            m_new = tl.maximum(m, m_cur)
+            scale = tl.where(m == m_new, 1.0, tl.math.exp2((m - m_new) * _LOG2E))
+            z_shift = tl.where(m_new == -float("inf"), -float("inf"), z - m_new)
+            d = d * scale + tl.sum(tl.math.exp2(z_shift * _LOG2E), axis=0)
+            m = m_new
+        if full_end < vocab_size:
+            mask = (full_end + offs) < vocab_size
+            if HAS_SOFTCAP:
+                z_raw = tl.load(row_ptr + full_end + offs, mask=mask, other=0.0, eviction_policy="evict_first").to(
+                    tl.float32
+                )
+                z = tl.where(mask, softcap * _fast_tanh(z_raw * inv_scale_cap), -float("inf"))
+            else:
+                z = tl.load(
+                    row_ptr + full_end + offs, mask=mask, other=-float("inf"), eviction_policy="evict_first"
+                ).to(tl.float32)
+            m_cur = tl.max(z, axis=0)
+            m_new = tl.maximum(m, m_cur)
+            scale = tl.where(m == m_new, 1.0, tl.math.exp2((m - m_new) * _LOG2E))
+            z_shift = tl.where(m_new == -float("inf"), -float("inf"), z - m_new)
+            d = d * scale + tl.sum(tl.math.exp2(z_shift * _LOG2E), axis=0)
+            m = m_new
+        lse = m + tl.log(d)
     y = tl.load(index_ptr + row).to(tl.int64)
     y_ok = (y >= 0) & (y < vocab_size)
     z_y = tl.load(row_ptr + y, mask=y_ok, other=0.0).to(tl.float32)
@@ -646,16 +678,17 @@ def _compact_selective_log_softmax_bwd_kernel(
 
     row_ptr = compact_ptr + c_row * vocab_size
     lse = tl.load(lse_ptr + s_row)
+    lse_log2 = lse * _LOG2E
+    softcap_log2 = softcap * _LOG2E
+    g_scale = g * logit_scale
     y = tl.load(index_ptr + s_row).to(tl.int64)
     for col in range(0, full_end, BLOCK):
         cols = col + offs
         z_raw = tl.load(row_ptr + cols, eviction_policy="evict_first").to(tl.float32)
         if HAS_SOFTCAP:
             th = _fast_tanh(z_raw * inv_scale_cap)
-            z = softcap * th
-            p = tl.math.exp2((z - lse) * _LOG2E)
-            dz = tl.where(cols == y, g - g * p, -g * p)
-            dz = (dz * logit_scale) * (1.0 - th * th)
+            p = tl.math.exp2(softcap_log2 * th - lse_log2)
+            dz = tl.where(cols == y, g_scale - g_scale * p, -g_scale * p) * (1.0 - th * th)
         else:
             p = tl.math.exp2((z_raw - lse) * _LOG2E)
             dz = tl.where(cols == y, g - g * p, -g * p)
@@ -666,10 +699,8 @@ def _compact_selective_log_softmax_bwd_kernel(
         z_raw = tl.load(row_ptr + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
         if HAS_SOFTCAP:
             th = _fast_tanh(z_raw * inv_scale_cap)
-            z = softcap * th
-            p = tl.math.exp2((z - lse) * _LOG2E)
-            dz = tl.where(cols == y, g - g * p, -g * p)
-            dz = (dz * logit_scale) * (1.0 - th * th)
+            p = tl.math.exp2(softcap_log2 * th - lse_log2)
+            dz = tl.where(cols == y, g_scale - g_scale * p, -g_scale * p) * (1.0 - th * th)
         else:
             p = tl.math.exp2((z_raw - lse) * _LOG2E)
             dz = tl.where(cols == y, g - g * p, -g * p)
@@ -700,6 +731,7 @@ def _compact_selective_log_softmax_fwd_impl(
     full_end = (vocab_size // block) * block
     log_vocab = math.log(vocab_size)
     inv_scale_cap = (logit_scale / softcap) if has_softcap else 0.0
+    bounded_softcap = has_softcap and 0.0 < softcap <= 60.0 and vocab_size <= (1 << 20)
     dev_idx = compact.device.index or 0
     align_or = (
         (
@@ -722,6 +754,7 @@ def _compact_selective_log_softmax_fwd_impl(
         lse_arg.dtype,
         has_row_mask,
         has_softcap,
+        bounded_softcap,
         write_lse,
         block,
         num_warps,
@@ -750,6 +783,7 @@ def _compact_selective_log_softmax_fwd_impl(
             {
                 "HAS_ROW_MASK": has_row_mask,
                 "HAS_SOFTCAP": has_softcap,
+                "BOUNDED_SOFTCAP": bounded_softcap,
                 "WRITE_LSE": write_lse,
                 "BLOCK": block,
                 "num_warps": num_warps,
@@ -1258,6 +1292,7 @@ def build_selective_log_softmax_warmup_units(
     warm_no_grad: bool = True,
     softcap: float | None = None,
     logit_scale: float | None = None,
+    compact_only: bool = False,
 ) -> list[Callable[[], None]]:
     """Build per-variant Triton ``selective_log_softmax`` warmup units so callers can rotate them across local ranks."""
     if not uses_fused_selective_log_softmax() or device.type != "cuda" or dtype not in _SUPPORTED_DTYPES:
@@ -1322,9 +1357,10 @@ def build_selective_log_softmax_warmup_units(
 
         return _run
 
-    units.append(_warm_dense(False))
-    units.append(_warm_active())
-    units.append(_warm_compact(False))
+    if not (has_sc and compact_only):
+        units.append(_warm_dense(False))
+        units.append(_warm_active())
+        units.append(_warm_compact(False))
     if has_sc:
         units.append(_warm_dense(True))
         units.append(_warm_compact(True))

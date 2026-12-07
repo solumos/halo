@@ -173,6 +173,8 @@ typedef struct {
     uint8_t    trig2_bits[8192];
     uint8_t    added_starts[8];
     uint8_t    added_ascii_lut[16];
+    uint8_t    added_common_b1;
+    int32_t    has_single_2b_prefix;
     int32_t    added_has_non_ascii;
     int32_t    num_added_starts;
     int32_t    inline_simple_added;

@@ -1792,10 +1792,10 @@ def warm_muse_glimmer(model: nn.Module) -> None:
                 bkt[2].add((in_w.numel(), float(module.input_layernorm.eps)))
                 bkt[4][0] |= in_w.requires_grad
                 bkt[4][1] |= not in_w.requires_grad
-            # Only warm qk_rms_norm_rope_bthd when self_attn is unwrapped MuseGlimmerTextAttention (CP=2 wraps
-            # self_attn in MuseGlimmerUlyssesAttention and never calls our BTHD QK-norm/RoPE kernel).
+            # Only warm qk_rms_norm_rope_bthd when self_attn is unwrapped MuseGlimmerTextAttention and not CP=2
+            # (Ulysses CP wraps self_attn after load_whole_model and never calls our BTHD QK-norm/RoPE kernel).
             attn_mod = getattr(module, "self_attn", None)
-            if type(attn_mod) is modeling_muse_glimmer.MuseGlimmerTextAttention:
+            if hints.is_cp_mode is not True and type(attn_mod) is modeling_muse_glimmer.MuseGlimmerTextAttention:
                 q_base = getattr(attn_mod.q_proj, "base_layer", attn_mod.q_proj)
                 k_base = getattr(attn_mod.k_proj, "base_layer", attn_mod.k_proj)
                 q_w = getattr(q_base, "weight", None)

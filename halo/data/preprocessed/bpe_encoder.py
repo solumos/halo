@@ -684,13 +684,24 @@ def _load_any_native_library() -> ctypes.CDLL | None:
 def peek_bpe_family_from_bytes(raw_json: bytes | mmap.mmap) -> tuple[int, bool]:
     """Quickly detect ``(family_key, has_nfc)`` from the header before ``"model"`` (``(0, True)`` if uncertain)."""
     model_pos = raw_json.find(b'"model"')
-    head = raw_json[:model_pos] if model_pos > 0 else raw_json[:65536]
-    has_nfc = b'"NFC"' in head
-    for pattern_bytes, family in _SUPPORTED_REGEX_BYTES:
-        if pattern_bytes in head:
-            return family, has_nfc
-    if b'"Replace"' in head and (b"\\u2581" in head or "\u2581".encode() in head):
-        return _REGEX_SP_REPLACE_SPACE, False
+    # Normalizer and pre_tokenizer sit just before "model"; scan the trailing 8 KiB first so tokenizers with
+    # thousands of leading added_tokens (e.g. Meta Muse's ~426 KiB block) avoid 4x full-header scans.
+    regions = (
+        (raw_json[model_pos - 8192 : model_pos], raw_json[:model_pos])
+        if model_pos > 8192
+        else ((raw_json[:model_pos] if model_pos > 0 else raw_json[:65536]),)
+    )
+    for idx, head in enumerate(regions):
+        for pattern_bytes, family in _SUPPORTED_REGEX_BYTES:
+            if pattern_bytes in head:
+                has_nfc = (
+                    b'"NFC"' in head
+                    if (idx > 0 or model_pos <= 8192 or b'"normalizer"' in head)
+                    else b'"NFC"' in raw_json[:model_pos]
+                )
+                return family, has_nfc
+        if b'"Replace"' in head and (b"\\u2581" in head or "\u2581".encode() in head):
+            return _REGEX_SP_REPLACE_SPACE, False
     return 0, True
 
 
@@ -1046,13 +1057,36 @@ def _build_fallback_plan(meta: dict[str, Any], *, regex_mode: int, has_nfc: bool
 class NativeBpeEncoder:
     """COW-fork-safe wrapper around the compiled C99 ByteLevel-BPE tables for one fast tokenizer."""
 
-    def __init__(self, lib: ctypes.CDLL, model_ptr: int, fallback_plan: _FallbackPlan) -> None:
+    def __init__(
+        self,
+        lib: ctypes.CDLL,
+        model_ptr: int,
+        fallback_plan: _FallbackPlan | Callable[[], _FallbackPlan],
+    ) -> None:
         self._lib = lib
         self._model_ptr = model_ptr
         self._getpid = os.getpid
         self._owner_pid = self._getpid()
         self._vocab_size = int(lib.bpe_model_vocab_size(model_ptr))
-        self._fallback_plan = fallback_plan
+        if isinstance(fallback_plan, _FallbackPlan):
+            self._fallback_plan: _FallbackPlan | None = fallback_plan
+            self._fallback_plan_factory: Callable[[], _FallbackPlan] | None = None
+        else:
+            self._fallback_plan = None
+            self._fallback_plan_factory = fallback_plan
+
+    def _get_fallback_plan(self) -> _FallbackPlan:
+        plan = self._fallback_plan
+        if plan is None:
+            factory = self._fallback_plan_factory
+            if factory is None:
+                plan = self._fallback_plan
+                assert plan is not None
+                return plan
+            plan = factory()
+            self._fallback_plan = plan
+            self._fallback_plan_factory = None
+        return plan
 
     @property
     def vocab_size(self) -> int:
@@ -1511,7 +1545,7 @@ class NativeBpeEncoder:
         if getattr(backend, "encode_special_tokens", False):
             return _encode_fallbacks(backend, fb_texts, num_threads=num_threads)
 
-        plan = self._fallback_plan
+        plan = self._get_fallback_plan()
         if plan.has_unparseable_added:
             return _encode_fallbacks(backend, fb_texts, num_threads=num_threads)
         # Each entry in ``items`` is either None (needs Rust) or a list of (kind, val):
@@ -2011,8 +2045,11 @@ def _build_from_parsed(
         )
         if not model_ptr:
             return None
-        fallback_plan = _build_fallback_plan(meta, regex_mode=regex_mode, has_nfc=has_nfc)
-        return NativeBpeEncoder(lib, int(model_ptr), fallback_plan)
+        return NativeBpeEncoder(
+            lib,
+            int(model_ptr),
+            lambda m=meta, rm=regex_mode, hn=has_nfc: _build_fallback_plan(m, regex_mode=rm, has_nfc=hn),
+        )
 
 
 def _snapshot_backend_meta(backend: Any) -> tuple[dict[int, Any], bool] | None:

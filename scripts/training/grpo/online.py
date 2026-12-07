@@ -43,12 +43,15 @@ from halo.entrypoints.script import (
 from halo.environments.episodes.reasoning_effort import resolve_reasoning_effort
 from halo.environments.rollout_config import VLLM_BACKEND
 from halo.kernels.selective_log_softmax import scoped_fused_selective_log_softmax
+from halo.model_loading.dtype import resolve_training_dtype
 from halo.model_loading.parallel.frozen_models import (
     load_reference_model_for_on_policy_grpo,
     reject_unfit_on_policy_reference,
 )
 from halo.model_loading.parallel.model_source import probe_checkpoint
 from halo.model_loading.parallel.peft_setup import configure_adapter_training
+from halo.models.attention.gpt_oss_sinks import SinksPolicy
+from halo.models.attention.selection import resolve_attn_implementation
 from halo.models.introspection.config_access import config_model_types
 from halo.models.kernel_warmups import warmup_hints_scope
 from halo.models.moe.config_fields import has_routed_experts
@@ -291,16 +294,29 @@ def main():
         int(getattr(grpo_config, "per_device_eval_batch_size", 1)) if online_eval_enabled else 1,
         2 if args.packed_microbatch_tokens is not None else 1,
     )
+    # Chunked GRPO logprobs with FA4 and no packed microbatches trims each row to dense B=1 (attention_mask=None).
+    effective_attn = resolve_attn_implementation(
+        checkpoint_config,
+        requested_attn,
+        resolve_training_dtype(grpo_config),
+        sinks_policy=SinksPolicy.from_flags(reset_sinks=args.reset_sinks),
+    )
+    rows_forward_densely = bool(
+        args.use_chunked_grpo_logprobs
+        and args.packed_microbatch_tokens is None
+        and not args.use_sdpg
+        and effective_attn == "flash_attention_4"
+    )
     has_modules_to_save = bool(getattr(model_config, "lora_modules_to_save", None))
     with warmup_hints_scope(
         use_peft=None if (model_config.use_peft and has_modules_to_save) else bool(model_config.use_peft),
         lora_rank=int(model_config.lora_r) if model_config.use_peft else None,
         has_images=False,
-        needs_varlen=True,
+        needs_varlen=not rows_forward_densely,
         uses_head_ce=False,
         needs_full_logits=not bool(args.use_chunked_grpo_logprobs),
         max_seq_len=online_max_seq_len,
-        max_batch_size=online_max_bsz,
+        max_batch_size=1 if rows_forward_densely else online_max_bsz,
     ):
         model, tokenizer = load_model_and_tokenizer(
             context, grpo_config, model_config, args, attn_default=requested_attn
@@ -394,7 +410,10 @@ def main():
     barrier()
 
     callbacks = configure_balancing_and_build_callbacks(args, grpo_config, model, context)
-    export_processor = load_export_processor(model_config, args, tokenizer)
+    will_save = str(getattr(grpo_config, "save_strategy", "no")).lower() not in ("no", "savestrategy.no") or bool(
+        getattr(grpo_config, "push_to_hub", False)
+    )
+    export_processor = load_export_processor(model_config, args, tokenizer) if will_save else None
     trainer = trainer_cls(
         model=model,
         reward_funcs=reward_funcs,

@@ -110,7 +110,8 @@ def pread_into_buffer(
         if size < parallel_min_bytes or workers <= 1 or pool is None:
             _preadv_exact(fd, mv, file_off, 0, size)
             return
-        stripe = (size + workers - 1) // workers
+        raw_stripe = (size + workers - 1) // workers
+        stripe = (raw_stripe + 65535) & ~65535
         futures = [
             pool.submit(_preadv_exact, fd, mv, file_off, start, min(start + stripe, size))
             for start in range(0, size, stripe)
@@ -120,7 +121,8 @@ def pread_into_buffer(
         if size < parallel_min_bytes or workers <= 1 or pool is None:
             pread_into_ptr(fd, dst_ptr, size, file_off)
             return
-        stripe = (size + workers - 1) // workers
+        raw_stripe = (size + workers - 1) // workers
+        stripe = (raw_stripe + 65535) & ~65535
         futures = [
             pool.submit(pread_into_ptr, fd, dst_ptr + start, min(stripe, size - start), file_off + start)
             for start in range(0, size, stripe)

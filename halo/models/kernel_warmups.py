@@ -29,6 +29,8 @@ class WarmupHints:
     max_batch_size: int | None = None
     needs_no_grad: bool | None = None
     return_token_accuracy: bool | None = None
+    is_cp_mode: bool | None = None
+    compact_full_logits: bool | None = None
 
 
 @dataclass(frozen=True)
@@ -72,6 +74,8 @@ def warmup_hints_scope(
     max_batch_size: int | None = None,
     needs_no_grad: bool | None = None,
     return_token_accuracy: bool | None = None,
+    is_cp_mode: bool | None = None,
+    compact_full_logits: bool | None = None,
 ) -> Iterator[None]:
     """Scope warm-up hints around model loading so rank-rotated load-time warm-ups skip unreachable variants."""
     token = _warmup_hints.set(
@@ -86,6 +90,8 @@ def warmup_hints_scope(
             max_batch_size=max_batch_size,
             needs_no_grad=needs_no_grad,
             return_token_accuracy=return_token_accuracy,
+            is_cp_mode=is_cp_mode,
+            compact_full_logits=compact_full_logits,
         )
     )
     try:
