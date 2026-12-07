@@ -365,6 +365,7 @@ ParquetReadResult *pq_read_string_columns(
     int32_t *col_page_cur = (int32_t *)calloc((size_t)num_cols, sizeof(int32_t));
     int32_t *sorted_page_ids = NULL;
     ChunkJob *jobs = NULL;
+    int32_t *job_order = NULL;
     int32_t num_jobs = 0;
     size_t max_uncomp_size = 0;
     int32_t rc = PQ_OK;
@@ -573,6 +574,28 @@ ParquetReadResult *pq_read_string_columns(
     res->out_chunks = (ParquetOutChunk *)calloc((size_t)num_jobs, sizeof(ParquetOutChunk));
     if (!res->out_chunks) { rc = PQ_ERR_OOM; goto cleanup; }
 
+    /* LPT dispatch order (Shell sort): start largest est_bytes chunks first while preserving out_chunks[jid] order. */
+    if (num_jobs > 1 && workers > 1) {
+        job_order = (int32_t *)malloc((size_t)num_jobs * sizeof(int32_t));
+        if (job_order) {
+            for (int32_t i = 0; i < num_jobs; i++) job_order[i] = i;
+            static const int32_t gaps[] = {701, 301, 132, 57, 23, 10, 4, 1};
+            for (size_t gi = 0; gi < sizeof(gaps) / sizeof(gaps[0]); gi++) {
+                int32_t gap = gaps[gi];
+                for (int32_t i = gap; i < num_jobs; i++) {
+                    int32_t key_id = job_order[i];
+                    size_t key_bytes = jobs[key_id].est_bytes;
+                    int32_t k = i;
+                    while (k >= gap && jobs[job_order[k - gap]].est_bytes < key_bytes) {
+                        job_order[k] = job_order[k - gap];
+                        k -= gap;
+                    }
+                    job_order[k] = key_id;
+                }
+            }
+        }
+    }
+
     /* Phase 2: Single-pass parallel pthread decode directly into Arrow chunk buffers. */
     if (workers > num_jobs) workers = num_jobs;
     WorkerCtx ctx;
@@ -582,6 +605,7 @@ ParquetReadResult *pq_read_string_columns(
     ctx.sorted_page_ids = sorted_page_ids;
     ctx.dicts = dicts;
     ctx.jobs = jobs;
+    ctx.job_order = job_order;
     ctx.num_jobs = num_jobs;
     ctx.max_uncomp_size = max_uncomp_size;
     ctx.out_chunks = res->out_chunks;
@@ -616,6 +640,7 @@ ParquetReadResult *pq_read_string_columns(
     }
 
 cleanup:
+    free(job_order);
     free(jobs);
     free(sorted_page_ids);
     free(col_page_counts);

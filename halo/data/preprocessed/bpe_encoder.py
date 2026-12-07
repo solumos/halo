@@ -65,9 +65,14 @@ _CHAT_PACK_UNITS: tuple[tuple[str, str], ...] = (("bpe_pack_chat.c", "-O1"),)
 _CHAT_PACK_H_FILES: tuple[str, ...] = ("bpe_types.h", "bpe_bfd.h")
 _ARCH_FLAGS: tuple[str, ...] = ("-march=native",) if platform.machine() in ("x86_64", "AMD64") else ()
 _LINUX_LINK_FLAGS: tuple[str, ...] = ("-Wl,-Bsymbolic",) if platform.system() == "Linux" else ()
+_LINUX_X86_LD_FLAGS: tuple[str, ...] = ("-shared", "-Bsymbolic", "--hash-style=gnu", "--no-eh-frame-hdr")
 _OPT_EXTRA_FLAGS: tuple[str, ...] = (
     (*_ARCH_FLAGS, "-fno-semantic-interposition") if platform.system() == "Linux" else _ARCH_FLAGS
 )
+_LINUX_LEAN_FLAGS: tuple[str, ...] = (
+    ("-U_FORTIFY_SOURCE", "-D_FORTIFY_SOURCE=0", "-fno-stack-protector") if platform.system() == "Linux" else ()
+)
+_GCC_LINUX_LEAN_FLAGS: tuple[str, ...] = ("-fno-stack-clash-protection",) if platform.system() == "Linux" else ()
 
 _BASE_COMPILE_FLAGS: tuple[str, ...] = (
     "-std=c99",
@@ -77,6 +82,7 @@ _BASE_COMPILE_FLAGS: tuple[str, ...] = (
     "-pipe",
     "-pthread",
     "-fPIC",
+    *_LINUX_LEAN_FLAGS,
 )
 _BPE_FLAG_SKIP_NFC = 1
 _BPE_FLAG_SKIP_ADDED = 2
@@ -476,8 +482,16 @@ def _compile_and_load_so(
     if compiler is None or not all(p.is_file() for p, _ in unit_paths) or not all(p.is_file() for p in header_paths):
         return None
 
+    compiler_lean_flags = _GCC_LINUX_LEAN_FLAGS if os.path.basename(compiler).startswith("gcc") else ()
     hasher = hashlib.sha256()
-    for flag in (*_BASE_COMPILE_FLAGS, *_OPT_EXTRA_FLAGS, *extra_flags, *_LINUX_LINK_FLAGS, "-shared", "-Bsymbolic"):
+    for flag in (
+        *_BASE_COMPILE_FLAGS,
+        *compiler_lean_flags,
+        *_OPT_EXTRA_FLAGS,
+        *extra_flags,
+        *_LINUX_LINK_FLAGS,
+        *_LINUX_X86_LD_FLAGS,
+    ):
         hasher.update(flag.encode("ascii"))
     for src_path, opt in unit_paths:
         hasher.update(opt.encode("ascii"))
@@ -498,7 +512,18 @@ def _compile_and_load_so(
         try:
             for (src, opt), obj in zip(unit_paths, obj_paths, strict=True):
                 extra = _OPT_EXTRA_FLAGS if opt != "-O0" else ()
-                cmd = [compiler, *_BASE_COMPILE_FLAGS, *extra_flags, opt, *extra, "-c", str(src), "-o", obj]
+                cmd = [
+                    compiler,
+                    *_BASE_COMPILE_FLAGS,
+                    *compiler_lean_flags,
+                    *extra_flags,
+                    opt,
+                    *extra,
+                    "-c",
+                    str(src),
+                    "-o",
+                    obj,
+                ]
                 procs.append(subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE))
             err_msg: str | None = None
             for proc in procs:
@@ -508,16 +533,16 @@ def _compile_and_load_so(
             if err_msg is not None:
                 logger.debug("Skipping %s (compile failed: %s)", label, err_msg)
                 return None
-            # On Linux x86_64, `ld -shared -Bsymbolic` avoids gcc driver latency (~25 ms) and binds internal
+            # On Linux x86_64, `ld.gold`/`ld -shared -Bsymbolic` avoids gcc driver latency (~25 ms) and binds internal
             # calls directly (zero PLT); verify dlopen before publishing, else fall back to gcc.
             linker = (
-                shutil.which("ld")
+                shutil.which("ld.gold") or shutil.which("ld")
                 if platform.system() == "Linux" and platform.machine() in ("x86_64", "AMD64")
                 else None
             )
             if linker is not None:
                 ld_res = subprocess.run(
-                    [linker, "-shared", "-Bsymbolic", *obj_paths, "-o", tmp_path],
+                    [linker, *_LINUX_X86_LD_FLAGS, *obj_paths, "-o", tmp_path],
                     capture_output=True,
                     text=True,
                     check=False,

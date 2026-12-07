@@ -1341,6 +1341,131 @@ def _check_fused_selective_log_softmax():
         assert (out_dsc_ng.float() - out_dsc_ref.float()).abs().max().item() < tol_fwd, f"dense sc ng ({dtype})"
         assert fro_rel_err(d_raw_fus.grad, d_raw_ref.grad) < tol_bwd, f"dense sc bwd ({dtype})"
 
+        # 3) Wave 18B consume_in_bwd=True: single consumer reuses compact storage in-place (zero grad_compact alloc),
+        # while a 2nd consumer automatically cancels in-place and produces exact combined gradients.
+        ip_in = c_src_data.clone().requires_grad_(True)
+        ip_mid = ip_in * 1.0  # non-leaf linear-like output whose backward does not save its own output
+        captured_ip_ptrs: list[int] = []
+        ip_mid.register_hook(lambda g: captured_ip_ptrs.append(g.data_ptr()))
+        w_ip = build_compact_logits(
+            ip_mid,
+            a_idx,
+            inv_c.view(2, 17),
+            scatter_fn=_forbid_scatter,
+            logit_scale=LOGIT_SCALE,
+            softcap=SOFTCAP,
+            transform_fn=_forbid_transform,
+            consume_in_bwd=True,
+        )
+        out_ip = fused_selective_log_softmax(w_ip[:, :-1, :][:, -12:], idx_c)
+        (out_ip * cot_c).sum().backward()
+        assert captured_ip_ptrs == [ip_mid.data_ptr()], f"expected in-place grad_compact reuse ({dtype})"
+        assert (out_ip.float() - out_csc_ref.float()).abs().max().item() < tol_fwd, f"inplace sc fwd ({dtype})"
+        assert fro_rel_err(ip_in.grad, sc_raw_ref.grad) < tol_bwd, f"inplace sc bwd ({dtype})"
+        # Post-backward reads of the consumed wrapper must raise loudly instead of reading overwritten gradients.
+        for bad_call in (
+            lambda: w_ip._materialize(),
+            lambda: w_ip.detach(),
+            lambda: fused_selective_log_softmax(w_ip[:, :-1, :][:, -12:], idx_c),
+        ):
+            raised = False
+            try:
+                bad_call()
+            except RuntimeError:
+                raised = True
+            assert raised, f"expected RuntimeError on post-backward read of consumed _CompactLogits ({dtype})"
+
+        # retain_graph=True second backward must fail loudly via PyTorch's saved-tensor version check.
+        rg_in = c_src_data.clone().requires_grad_(True)
+        rg_mid = rg_in * 1.0
+        w_rg = build_compact_logits(
+            rg_mid,
+            a_idx,
+            inv_c.view(2, 17),
+            scatter_fn=_forbid_scatter,
+            logit_scale=LOGIT_SCALE,
+            softcap=SOFTCAP,
+            transform_fn=_forbid_transform,
+            consume_in_bwd=True,
+        )
+        rg_loss = (fused_selective_log_softmax(w_rg[:, :-1, :][:, -12:], idx_c) * cot_c).sum()
+        rg_loss.backward(retain_graph=True)
+        rg_raised = False
+        try:
+            rg_loss.backward()
+        except RuntimeError:
+            rg_raised = True
+        assert rg_raised, f"expected RuntimeError on retain_graph=True 2nd backward ({dtype})"
+
+        # Two consumers on the same consume_in_bwd=True wrapper must both fall back to fresh grad buffers safely.
+        idx_c2 = torch.randint(0, v_size, (2, 12), device="cuda", dtype=torch.long)
+        cot_c2 = torch.randn(2, 12, device="cuda", dtype=dtype)
+        two_ref = c_src_data.clone().requires_grad_(True)
+        two_full = scatter_active_rows(
+            fused_scale_softcap(two_ref, LOGIT_SCALE, SOFTCAP), a_idx, inv_c, active_c.numel()
+        ).view(2, 17, v_size)
+        two_loss_ref = (trl_selective_log_softmax(two_full[:, :-1, :][:, -12:], idx_c) * cot_c).sum() + (
+            trl_selective_log_softmax(two_full[:, :-1, :][:, -12:], idx_c2) * cot_c2
+        ).sum()
+        two_loss_ref.backward()
+
+        two_in = c_src_data.clone().requires_grad_(True)
+        two_mid = two_in * 1.0
+        two_ptrs: list[int] = []
+        two_mid.register_hook(lambda g: two_ptrs.append(g.data_ptr()))
+        w_two = build_compact_logits(
+            two_mid,
+            a_idx,
+            inv_c.view(2, 17),
+            scatter_fn=_forbid_scatter,
+            logit_scale=LOGIT_SCALE,
+            softcap=SOFTCAP,
+            transform_fn=_forbid_transform,
+            consume_in_bwd=True,
+        )
+        two_s = w_two[:, :-1, :][:, -12:]
+        two_loss = (fused_selective_log_softmax(two_s, idx_c) * cot_c).sum() + (
+            fused_selective_log_softmax(two_s, idx_c2) * cot_c2
+        ).sum()
+        two_loss.backward()
+        assert two_ptrs and all(p != two_mid.data_ptr() for p in two_ptrs), f"2-consumer must not alias ({dtype})"
+        assert fro_rel_err(two_in.grad, two_ref.grad) < tol_bwd, f"2-consumer sc bwd ({dtype})"
+
+    # Wave 18B async side-stream unpad stats check: use numel >= WHOLE_BACKBONE_UNPAD_MIN_TOKENS (256) so the
+    # side-stream probe actually launches, and verify int64, torch.bool, keep_tail mismatch, and in-place mutation.
+    side = torch.cuda.Stream()
+    mask_cases = (
+        (torch.ones((4, 64), dtype=torch.long), 0),
+        (torch.tensor([[1] * 40 + [0] * 24, [1] * 24 + [0] * 40] * 2, dtype=torch.long), 0),
+        (torch.tensor([[0] * 16 + [1] * 48, [0] * 16 + [1] * 32 + [0] * 16] * 2, dtype=torch.long), 48),
+        (torch.tensor([[0] * 20 + [1] * 44, [0] * 16 + [1] * 32 + [0] * 16] * 2, dtype=torch.bool), 48),
+    )
+    for mask_cpu, keep_tail in mask_cases:
+        m_cuda = mask_cpu.to("cuda")
+        ref_stats = backend_setup.resolve_unpad_stats(m_cuda, keep_tail)
+        backend_setup.start_async_unpad_stats_check(m_cuda, keep_tail, side)
+        assert hasattr(m_cuda, backend_setup._ASYNC_UNPAD_STATS_ATTR), "async unpad probe did not launch"
+        if m_cuda.dtype == torch.bool:
+            # Verify no self-reference cycle on torch.bool masks (stored_mask_bool slot must be None).
+            assert getattr(m_cuda, backend_setup._ASYNC_UNPAD_STATS_ATTR)[3] is None
+        got_stats = backend_setup.resolve_unpad_stats(m_cuda, keep_tail)
+        assert not hasattr(m_cuda, backend_setup._ASYNC_UNPAD_STATS_ATTR)
+        assert got_stats[2:] == ref_stats[2:], f"async unpad stats mismatch: {got_stats[2:]} vs {ref_stats[2:]}"
+        assert torch.equal(got_stats[0], ref_stats[0]) and torch.equal(got_stats[1], ref_stats[1])
+        # Mismatched keep_tail must ignore the stale prelaunched stats and recompute accurately.
+        backend_setup.start_async_unpad_stats_check(m_cuda, keep_tail, side)
+        assert hasattr(m_cuda, backend_setup._ASYNC_UNPAD_STATS_ATTR)
+        other_tail = 32 if keep_tail != 32 else 0
+        got_other = backend_setup.resolve_unpad_stats(m_cuda, other_tail)
+        ref_other = backend_setup.resolve_unpad_stats(m_cuda, other_tail)
+        assert got_other[2:] == ref_other[2:]
+        # In-place mutation of attention_mask after probe launch must invalidate the cached probe via _version.
+        backend_setup.start_async_unpad_stats_check(m_cuda, keep_tail, side)
+        m_cuda[0, -1] = False if m_cuda.dtype == torch.bool else 0
+        got_mut = backend_setup.resolve_unpad_stats(m_cuda, keep_tail)
+        ref_mut = backend_setup.resolve_unpad_stats(m_cuda, keep_tail)
+        assert got_mut[2:] == ref_mut[2:]
+
     # Release-shape Offline GRPO benchmark: B=8, T=768, V=202048, ~50% padding.
     b_g, t_g = 8, 768
     act_bench = torch.zeros(b_g, t_g + 1, device="cuda", dtype=torch.bool)
@@ -1402,17 +1527,34 @@ def _check_fused_selective_log_softmax():
         out = fused_selective_log_softmax(w[:, :-1, :], idx_bench)
         (out * cot_bench).sum().backward()
 
+    def _run_compact_softcap_fused_inplace():
+        c = compact_bench.clone().requires_grad_(True)
+        c_mid = c * 1.0
+        w = build_compact_logits(
+            c_mid,
+            a_idx_b,
+            inv_b.view(b_g, t_g + 1),
+            scatter_fn=scatter_active_rows,
+            logit_scale=LOGIT_SCALE,
+            softcap=SOFTCAP,
+            transform_fn=lambda x: fused_scale_softcap(x, LOGIT_SCALE, SOFTCAP),
+            consume_in_bwd=True,
+        )
+        out = fused_selective_log_softmax(w[:, :-1, :], idx_bench)
+        (out * cot_bench).sum().backward()
+
     t_trl, m_trl = _time_slsm(_run_trl)
     t_fus, m_fus = _time_slsm(_run_fused)
     t_cmp, m_cmp = _time_slsm(_run_compact)
     t_csc_s, m_csc_s = _time_slsm(_run_compact_softcap_split)
     t_csc_f, m_csc_f = _time_slsm(_run_compact_softcap_fused)
+    t_csc_ip, m_csc_ip = _time_slsm(_run_compact_softcap_fused_inplace)
     log(
         f"  [bench GRPO 8x768x202048 50%pad] selective_log_softmax: "
         f"trl={t_trl:.2f}ms ({m_trl:.0f}MiB) fused={t_fus:.2f}ms ({m_fus:.0f}MiB) "
         f"compact={t_cmp:.2f}ms ({m_cmp:.0f}MiB) (vs_trl={t_trl / t_cmp:.2f}x) | "
         f"softcap_split={t_csc_s:.2f}ms ({m_csc_s:.0f}MiB) softcap_fused={t_csc_f:.2f}ms ({m_csc_f:.0f}MiB) "
-        f"(softcap_gain={t_csc_s / t_csc_f:.2f}x)"
+        f"softcap_inplace={t_csc_ip:.2f}ms ({m_csc_ip:.0f}MiB) (softcap_gain={t_csc_s / t_csc_f:.2f}x)"
     )
 
 

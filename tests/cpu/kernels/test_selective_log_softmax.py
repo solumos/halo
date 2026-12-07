@@ -14,6 +14,7 @@ from trl.trainer import utils as trl_utils
 from trl.trainer.utils import selective_log_softmax as trl_selective_log_softmax
 
 from halo.kernels import selective_log_softmax as slsm
+from halo.models.attention import backend_setup
 from halo.trainers.grpo.offline import trainer as offline_trainer_mod
 from halo.trainers.grpo.offline.trainer import OfflineGRPOTrainer
 from halo.trainers.grpo.online import DistributedOnlineGRPOTrainer
@@ -240,6 +241,113 @@ def test_deferred_softcap_and_compact_softcap_pytree_and_materialize():
     lp_c_ref.sum().backward()
     torch.testing.assert_close(lp_c, lp_c_ref, rtol=1e-5, atol=1e-5)
     torch.testing.assert_close(c_raw.grad, c_ref.grad, rtol=1e-5, atol=1e-5)
+
+
+def test_compact_logits_consume_in_bwd_safety_invariants():
+    """consume_in_bwd=True requires a non-leaf non-view tensor, preserves its inplace state across slices and
+    identity pytree traversals, cancels on detach()/_materialize()/non-identity or non-tensor pytree maps, and
+    raises on post-backward reads after its buffer was consumed."""
+    bsz, full_seq, vocab = 2, 6, 11
+    mask = torch.tensor([[1, 1, 1, 0, 0, 0], [0, 1, 1, 1, 1, 0]], dtype=torch.bool)
+    a_idx = torch.nonzero(mask.reshape(-1), as_tuple=False).flatten()
+    inv_idx = torch.full((bsz * full_seq,), -1, dtype=torch.int32)
+    inv_idx[a_idx] = torch.arange(a_idx.numel(), dtype=torch.int32)
+
+    def _cpu_scatter(src: torch.Tensor, ai: torch.Tensor, _inv: torch.Tensor, total: int) -> torch.Tensor:
+        out = src.new_zeros((total, src.shape[-1]))
+        out[ai] = src
+        return out
+
+    # Leaf and view tensors must refuse consume_in_bwd=True so caller/base storage is never overwritten.
+    c_leaf = torch.randn(a_idx.numel(), vocab, requires_grad=True)
+    w_leaf = slsm.build_compact_logits(
+        c_leaf, a_idx, inv_idx.view(bsz, full_seq), scatter_fn=_cpu_scatter, consume_in_bwd=True
+    )
+    assert w_leaf._inplace_state is None
+    c_view = (c_leaf * 1.0).view(a_idx.numel(), vocab)
+    w_view = slsm.build_compact_logits(
+        c_view, a_idx, inv_idx.view(bsz, full_seq), scatter_fn=_cpu_scatter, consume_in_bwd=True
+    )
+    assert w_view._inplace_state is None
+
+    # Identity slice + identity pytree traversal keep inplace enabled on non-leaf non-view tensors.
+    c1 = torch.randn(a_idx.numel(), vocab, requires_grad=True) * 1.0
+    w1 = slsm.build_compact_logits(
+        c1, a_idx, inv_idx.view(bsz, full_seq), scatter_fn=_cpu_scatter, consume_in_bwd=True
+    )
+    s1 = w1[:, :-1, :]
+    assert s1._inplace_state is w1._inplace_state and w1._inplace_state is not None
+    assert w1._inplace_state.allowed and not w1._inplace_state.claimed and w1._inplace_state.data_ptr == c1.data_ptr()
+    id_mapped = torch_pytree.tree_map(lambda t: t, CausalLMOutputWithPast(logits=s1))
+    assert id_mapped.logits._inplace_state is w1._inplace_state and w1._inplace_state.allowed
+
+    # Non-tensor pytree maps (e.g. shape/device inspection) must not crash and must cancel inplace safely.
+    shapes = torch_pytree.tree_map(lambda t: t.shape, CausalLMOutputWithPast(logits=s1))
+    assert shapes.logits._compact == c1.shape
+    assert not w1._inplace_state.allowed
+
+    # Detached pytree map (same data_ptr, requires_grad=False) must cancel inplace.
+    c1d = torch.randn(a_idx.numel(), vocab, requires_grad=True) * 1.0
+    w1d = slsm.build_compact_logits(
+        c1d, a_idx, inv_idx.view(bsz, full_seq), scatter_fn=_cpu_scatter, consume_in_bwd=True
+    )
+    det_mapped = torch_pytree.tree_map(lambda t: t.detach(), CausalLMOutputWithPast(logits=w1d))
+    assert w1d._inplace_state is not None and not w1d._inplace_state.allowed
+    assert det_mapped.logits._inplace_state is None
+
+    # Non-identity pytree transform disables original and drops inplace_state on transformed copy.
+    c1s = torch.randn(a_idx.numel(), vocab, requires_grad=True) * 1.0
+    w1s = slsm.build_compact_logits(
+        c1s, a_idx, inv_idx.view(bsz, full_seq), scatter_fn=_cpu_scatter, consume_in_bwd=True
+    )
+    scaled = torch_pytree.tree_map(lambda t: t * 2.0, CausalLMOutputWithPast(logits=w1s))
+    assert w1s._inplace_state is not None and not w1s._inplace_state.allowed
+    assert scaled.logits._inplace_state is None
+
+    # detach() cancels inplace on the shared wrapper.
+    c2 = torch.randn(a_idx.numel(), vocab, requires_grad=True) * 1.0
+    w2 = slsm.build_compact_logits(
+        c2, a_idx, inv_idx.view(bsz, full_seq), scatter_fn=_cpu_scatter, consume_in_bwd=True
+    )
+    assert w2._inplace_state is not None and w2._inplace_state.allowed
+    _ = w2.detach()
+    assert not w2._inplace_state.allowed
+
+    # _materialize() cancels inplace on the shared wrapper.
+    c3 = torch.randn(a_idx.numel(), vocab, requires_grad=True) * 1.0
+    w3 = slsm.build_compact_logits(
+        c3, a_idx, inv_idx.view(bsz, full_seq), scatter_fn=_cpu_scatter, consume_in_bwd=True
+    )
+    assert w3._inplace_state is not None and w3._inplace_state.allowed
+    _ = w3._materialize()
+    assert not w3._inplace_state.allowed
+
+    # Once consumed in backward, any post-backward read or detach must fail loudly.
+    c4 = torch.randn(a_idx.numel(), vocab, requires_grad=True) * 1.0
+    w4 = slsm.build_compact_logits(
+        c4, a_idx, inv_idx.view(bsz, full_seq), scatter_fn=_cpu_scatter, consume_in_bwd=True
+    )
+    assert w4._inplace_state is not None
+    w4._inplace_state.consumed = True
+    with pytest.raises(RuntimeError, match="consumed its buffer in place"):
+        w4._materialize()
+    with pytest.raises(RuntimeError, match="consumed its buffer in place"):
+        w4.detach()
+
+
+def test_resolve_unpad_stats_cpu_parity():
+    """resolve_unpad_stats returns exact (n_real, max_seqlen, min_seqlen, safe_pad, n_kept_active) across masks."""
+    cases = [
+        (torch.ones((2, 6), dtype=torch.long), 0, (12, 6, 6, 1, 12)),
+        (torch.tensor([[1, 1, 1, 1, 0, 0], [1, 1, 0, 0, 0, 0]]), 0, (6, 4, 2, 1, 6)),
+        (torch.tensor([[0, 0, 1, 1, 1, 1], [0, 0, 1, 1, 0, 0]]), 0, (6, 4, 2, 0, 6)),
+        (torch.tensor([[0, 0, 1, 1, 1, 1], [0, 0, 1, 1, 0, 0]]), 4, (6, 4, 2, 1, 6)),
+        (torch.tensor([[0, 0, 0, 1, 1, 1], [0, 0, 1, 1, 0, 0]]), 4, (5, 3, 2, 0, 5)),
+    ]
+    for mask, keep_tail, expected in cases:
+        mask_bool, seqlens, n_real, max_s, min_s, safe_pad, n_kept = backend_setup.resolve_unpad_stats(mask, keep_tail)
+        assert mask_bool.dtype == torch.bool and seqlens.dtype == torch.int32
+        assert (n_real, max_s, min_s, safe_pad, n_kept) == expected
 
 
 if __name__ == "__main__":

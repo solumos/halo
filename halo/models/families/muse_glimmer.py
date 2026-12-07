@@ -32,6 +32,7 @@ from halo.kernels.muse_glimmer import (
 )
 from halo.kernels.muse_spark import centered_rms_norm, qk_rms_norm_rope_bthd
 from halo.models.attention.backend_setup import (
+    USES_UNPAD_STATS_ATTR,
     WHOLE_BACKBONE_UNPAD_MAX_KEEP_RATIO,
     WHOLE_BACKBONE_UNPAD_MIN_TOKENS,
     gather_unpad_rotary,
@@ -42,6 +43,7 @@ from halo.models.attention.backend_setup import (
     mark_unpacked_position_ids,
     record_unpad_result,
     resolve_direct_flash_call,
+    resolve_unpad_stats,
     scatter_unpad_hidden,
 )
 from halo.models.attention.layout import TP_OUTPUT_SHARD_SIZE_ATTR
@@ -1686,23 +1688,12 @@ def _build_model_forward(original):
                 or (position_ids.ndim == 2 and not flash_utils._is_packed_sequence(position_ids, orig_bsz))
             )
         ):
-            # One 20-byte D2H read checks all-ones (dense bypass), padding ratio, left-pad safety (either pure
-            # right-padding where col 0 is active on every row, or Offline GRPO logits_to_keep where the first kept
-            # predicting position is active on every row so no mask==0 position ever predicts a supervised token), and
-            # active row count within the kept tail for sync-free head compaction.
-            mask_bool = attention_mask.bool()
-            seqlens = mask_bool.sum(dim=1, dtype=torch.int32)
+            # One 20-byte D2H read (pre-launched on side stream by lce_forward when available) checks all-ones (dense
+            # bypass), padding ratio, left-pad safety, and active row count within the kept tail for head compaction.
             keep_tail = get_unpad_logits_to_keep()
-            safe_col = (orig_seq - keep_tail) if (0 < keep_tail <= orig_seq) else 0
-            safe_pad_flag = mask_bool[:, safe_col].all().to(torch.int32)
-            kept_active_t = (
-                mask_bool[:, -keep_tail:].sum(dtype=torch.int32)
-                if (0 < keep_tail <= orig_seq)
-                else seqlens.sum(dtype=torch.int32)
+            mask_bool, seqlens, n_real, max_seqlen, min_seqlen, safe_pad, n_kept_active = resolve_unpad_stats(
+                attention_mask, keep_tail
             )
-            n_real, max_seqlen, min_seqlen, safe_pad, n_kept_active = torch.stack(
-                (seqlens.sum(dtype=torch.int32), seqlens.max(), seqlens.min(), safe_pad_flag, kept_active_t)
-            ).tolist()
             total_tokens = orig_bsz * orig_seq
             if n_real == total_tokens:
                 mark_all_ones_mask(attention_mask)
@@ -1824,6 +1815,7 @@ def _build_model_forward(original):
         return BaseModelOutputWithPast(last_hidden_state=hidden_states, cache=cache)
 
     setattr(forward, _MODEL_FORWARD_ATTR, True)
+    setattr(forward, USES_UNPAD_STATS_ATTR, True)
     return forward
 
 

@@ -55,10 +55,12 @@ from halo.kernels.selective_log_softmax import (
 )
 from halo.kernels.triton_launch import launch_triton_kernel, try_direct_launch
 from halo.models.attention.backend_setup import (
+    USES_UNPAD_STATS_ATTR,
     ensure_flash_mask_memo,
     resolve_flash_mask_check,
     scoped_unpad_logits_to_keep,
     start_async_flash_mask_check,
+    start_async_unpad_stats_check,
 )
 from halo.models.attention.inkling2_relative_flex import scoped_mask_probe, scoped_text_only_input_ids
 from halo.models.attention.layout import TP_OUTPUT_SHARD_SIZE_ATTR
@@ -4127,6 +4129,18 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
                     side = torch.cuda.Stream(device=attention_mask.device)
                     _compact_streams[dev] = side
             start_async_flash_mask_check(attention_mask, side)
+            if self.training and torch.is_grad_enabled() and getattr(self.model.forward, USES_UNPAD_STATS_ATTR, False):
+                unpad_keep_probe = (
+                    logits_to_keep
+                    if (
+                        labels is None
+                        and shift_labels is None
+                        and isinstance(logits_to_keep, int)
+                        and logits_to_keep > 0
+                    )
+                    else 0
+                )
+                start_async_unpad_stats_check(attention_mask, unpad_keep_probe, side)
             mask_probe = _launch_async_mask_probe(attention_mask, position_ids)
 
         cache_name = resolve_cache_name(self.model.forward)
@@ -4243,6 +4257,12 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
                         softcap=transform.softcap,
                         transform_fn=lambda t, _ls=transform.logit_scale, _sc=transform.softcap: fused_scale_softcap(
                             t, _ls, _sc, inplace=False
+                        ),
+                        consume_in_bwd=bool(
+                            raw_logits.requires_grad
+                            and raw_logits.is_contiguous()
+                            and not raw_logits.is_leaf
+                            and not raw_logits._is_view()
                         ),
                     )
                 elif can_defer_softcap and not use_active_head_compact and raw_logits.ndim == 3:

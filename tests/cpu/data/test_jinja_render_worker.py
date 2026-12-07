@@ -656,7 +656,8 @@ def test_in_process_fast_offline_grpo_and_rlvr_online_cover_small_splits_and_fal
         assert got_off["completions"] == ref_c
 
         ref_msgs = [[{"role": "system", "content": "Be concise."}, {"role": "user", "content": q}] for q in questions]
-        ref_gen = render_generation_prompts_batch(tok, ref_msgs, max_prompt_length=80)
+        ref_gen = render_generation_prompts_batch(tok, ref_msgs, max_prompt_length=512)
+        assert all(p is not None for p in ref_gen)
         got_rlvr = pc_mod.render_rlvr_online_split_fast(
             rlvr_ds,
             tok,
@@ -664,13 +665,28 @@ def test_in_process_fast_offline_grpo_and_rlvr_online_cover_small_splits_and_fal
             prompt_field="question",
             answer_field="answer",
             system_prompt="Be concise.",
-            max_prompt_length=80,
+            max_prompt_length=512,
             num_workers=1,
         )
         assert got_rlvr is not None
         assert got_rlvr["prompt"] == ref_gen
         assert got_rlvr["conversation"] == ref_msgs
         assert got_rlvr["answer"] == answers
+
+        # Tight max_prompt_length must drop over-budget rows identically to render_generation_prompts_batch.
+        ref_tight = [p for p in render_generation_prompts_batch(tok, ref_msgs, max_prompt_length=5) if p is not None]
+        got_tight = pc_mod.render_rlvr_online_split_fast(
+            rlvr_ds,
+            tok,
+            features=rlvr_features,
+            prompt_field="question",
+            answer_field="answer",
+            system_prompt="Be concise.",
+            max_prompt_length=5,
+            num_workers=1,
+        )
+        assert got_tight is not None
+        assert list(got_tight["prompt"]) == ref_tight
 
     # Sampling probe falls back to None (multi-worker Jinja) when rows carry reasoning_content.
     reason_ds = Dataset.from_dict(

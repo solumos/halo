@@ -332,8 +332,9 @@ void *pq_chunk_worker(void *arg) {
 
     for (;;) {
         if (__atomic_load_n(&ctx->error_code, __ATOMIC_ACQUIRE) != PQ_OK) break;
-        int32_t j = __atomic_fetch_add(&ctx->next_job, 1, __ATOMIC_RELAXED);
-        if (j >= ctx->num_jobs) break;
+        int32_t slot = __atomic_fetch_add(&ctx->next_job, 1, __ATOMIC_RELAXED);
+        if (slot >= ctx->num_jobs) break;
+        int32_t j = ctx->job_order ? ctx->job_order[slot] : slot;
         int rc = decode_chunk_job(ctx, j, scratch);
         if (rc != PQ_OK) {
             int32_t expected = PQ_OK;

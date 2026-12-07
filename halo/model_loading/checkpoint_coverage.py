@@ -249,6 +249,18 @@ def _resolve_single_device_map(device_map) -> tuple[torch.device, dict | None] |
     return None
 
 
+def _lookup_tp_plan_style(name: str, tp_plan: dict[str, str], *, is_weight: bool) -> str | None:
+    """Look up a module or parameter name in an expanded (concrete-index) or wildcard TP plan."""
+    style = tp_plan.get(name)
+    if style is not None:
+        return style
+    if is_weight and "." in name:
+        style = tp_plan.get(name.rsplit(".", 1)[0])
+        if style is not None:
+            return style
+    return _get_parameter_plan(name, tp_plan, is_weight=is_weight)
+
+
 def _contiguous_stride(shape: tuple[int, ...]) -> tuple[int, ...]:
     if not shape:
         return ()
@@ -542,7 +554,7 @@ def _try_fast_sharded_cpu_load(model_class, model_name_or_path: str | None, kwar
         if tp_plan is not None and tp_mesh is not None:
             resolved_spec: tuple[str, tuple | None, type | None] | None = None
             for alias_key in aliases:
-                style_name = _get_parameter_plan(alias_key, tp_plan)
+                style_name = _lookup_tp_plan_style(alias_key, tp_plan, is_weight=True)
                 if style_name is None:
                     alias_spec: tuple[str, tuple | None, type | None] | None = _PLAIN_TP_SPEC
                 elif not is_param:
@@ -843,7 +855,7 @@ def _try_fast_sharded_cpu_load(model_class, model_name_or_path: str | None, kwar
         return None
     if tp_mesh is not None and tp_plan is not None:
         for mod_name, module in model.named_modules():
-            style_name = _get_parameter_plan(mod_name, tp_plan, is_weight=False)
+            style_name = _lookup_tp_plan_style(mod_name, tp_plan, is_weight=False)
             if style_name is not None:
                 ALL_PARALLEL_STYLES[style_name].install_forward(module, tp_mesh)
         model._tp_size = tp_size

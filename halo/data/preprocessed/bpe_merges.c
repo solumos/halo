@@ -3,6 +3,7 @@
  */
 #include "bpe_tables.h"
 
+#if !defined(BPE_ACTIVE_FAMILY) || BPE_ACTIVE_FAMILY == 5
 static inline int is_sp_byte_token(const uint8_t *p, size_t len) {
     if (len != 6u || p[0] != '<' || p[1] != '0' || p[2] != 'x' || p[5] != '>') return 0;
     uint8_t h0 = p[3], h1 = p[4];
@@ -10,6 +11,7 @@ static inline int is_sp_byte_token(const uint8_t *p, size_t len) {
     int ok1 = (h1 >= '0' && h1 <= '9') || (h1 >= 'A' && h1 <= 'F');
     return ok0 && ok1;
 }
+#endif
 
 void *bpe_merge_parse_worker(void *arg) {
     MergeSliceTask *t = (MergeSliceTask *)arg;
@@ -79,6 +81,7 @@ void *bpe_merge_parse_worker(void *arg) {
             vocab_seg_lookup_h(
                 t->v_map, t->v_seg_mask, t->v_seg_shift, t->v_seg_and, t->v_arena, cbuf, l1 + l2, h12, &id12
             )) {
+#if !defined(BPE_ACTIVE_FAMILY) || BPE_ACTIVE_FAMILY == 5
             if (t->is_sp_mode) {
                 if (is_sp_byte_token(p1, l1) || is_sp_byte_token(p2, l2)) {
                     t->err = -2;
@@ -103,6 +106,7 @@ void *bpe_merge_parse_worker(void *arg) {
                     t->sp_cross[a_idx][b_idx >> 6] |= (1ULL << (b_idx & 63));
                 }
             }
+#endif
             if (t->count == t->cap) {
                 size_t ncap = t->cap * 2;
                 MergeRec *nm = (MergeRec *)realloc(t->recs, ncap * sizeof(MergeRec));

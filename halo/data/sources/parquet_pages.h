@@ -96,6 +96,7 @@ typedef struct {
     const int32_t    *sorted_page_ids;
     const DictTable  *dicts;
     const ChunkJob   *jobs;
+    const int32_t    *job_order;
     int32_t           num_jobs;
     size_t            max_uncomp_size;
     ParquetOutChunk  *out_chunks;

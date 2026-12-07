@@ -58,6 +58,8 @@ _BOOL_MASK_MEMO_ATTR = "_halo_bool_mask"
 _ALL_ONES_MASK_MEMO_ATTR = "_halo_all_ones_mask"
 _RAW_MASK_REF_ATTR = "_halo_raw_mask_ref"
 _ASYNC_FLASH_MASK_ATTR = "_halo_async_flash_mask"
+_ASYNC_UNPAD_STATS_ATTR = "_halo_async_unpad_stats"
+USES_UNPAD_STATS_ATTR = "_halo_uses_unpad_stats"
 _ASYNC_MASK_POOL_CAP = 8
 # On ``position_ids`` and 0-dim ``max_seqlen`` tensors, keyed on ``_version``.
 _PACKED_SEQ_MEMO_ATTR = "_halo_is_packed_sequence"
@@ -71,6 +73,7 @@ WHOLE_BACKBONE_UNPAD_MAX_KEEP_RATIO = 0.90
 
 _async_mask_pool_lock = threading.Lock()
 _async_mask_pinned_pool: dict[int, list[torch.Tensor]] = {}
+_async_unpad_pinned_pool: dict[int, list[torch.Tensor]] = {}
 _unpad_logits_to_keep: ContextVar[int] = ContextVar("_halo_unpad_logits_to_keep", default=0)
 _unpad_result_info: ContextVar[dict | None] = ContextVar("_halo_unpad_result_info", default=None)
 
@@ -458,6 +461,97 @@ def start_async_flash_mask_check(attention_mask: torch.Tensor | None, side_strea
         host_flag.copy_(mask_all, non_blocking=True)
         done_event.record(side_stream)
     setattr(attention_mask, _ASYNC_FLASH_MASK_ATTR, (version, seq_len, dev_idx, host_flag, done_event, mask_all))
+
+
+def _compute_unpad_stats_tensors(
+    attention_mask: torch.Tensor, keep_tail: int
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Compute ``(mask_bool, seqlens, stats_5_int32)`` for whole-backbone Flash unpadding."""
+    orig_seq = attention_mask.shape[1]
+    mask_bool = attention_mask.bool()
+    seqlens = mask_bool.sum(dim=1, dtype=torch.int32)
+    safe_col = (orig_seq - keep_tail) if (0 < keep_tail <= orig_seq) else 0
+    safe_pad_flag = mask_bool[:, safe_col].all().to(torch.int32)
+    kept_active_t = (
+        mask_bool[:, -keep_tail:].sum(dtype=torch.int32)
+        if (0 < keep_tail <= orig_seq)
+        else seqlens.sum(dtype=torch.int32)
+    )
+    stats = torch.stack((seqlens.sum(dtype=torch.int32), seqlens.max(), seqlens.min(), safe_pad_flag, kept_active_t))
+    return mask_bool, seqlens, stats
+
+
+def start_async_unpad_stats_check(
+    attention_mask: torch.Tensor | None, keep_tail: int, side_stream: torch.cuda.Stream
+) -> None:
+    """Launch the 5-int32 whole-backbone unpad stat reduction + 20-byte pinned D2H copy on ``side_stream`` before
+    ``self.model(...)`` so :func:`resolve_unpad_stats` avoids draining the main CUDA stream behind ``embed_tokens``."""
+    if (
+        attention_mask is None
+        or not torch.is_tensor(attention_mask)
+        or attention_mask.device.type != "cuda"
+        or side_stream.device != attention_mask.device
+        or attention_mask.ndim != 2
+        or attention_mask.is_floating_point()
+        or attention_mask.is_inference()
+        or attention_mask.numel() < WHOLE_BACKBONE_UNPAD_MIN_TOKENS
+        or torch.cuda.get_sync_debug_mode() != 0
+        or torch.cuda.is_current_stream_capturing()
+        or torch.compiler.is_compiling()
+    ):
+        return
+    version = attention_mask._version
+    if getattr(attention_mask, _ALL_ONES_MASK_MEMO_ATTR, None) == version:
+        return
+    existing = getattr(attention_mask, _ASYNC_UNPAD_STATS_ATTR, None)
+    if existing is not None and existing[0] == version and existing[1] == keep_tail:
+        return
+    dev_idx = attention_mask.device.index or 0
+    with _async_mask_pool_lock:
+        pool = _async_unpad_pinned_pool.setdefault(dev_idx, [])
+        host_stats = pool.pop() if pool else torch.empty((5,), dtype=torch.int32, pin_memory=True)
+    done_event = torch.cuda.Event()
+    side_stream.wait_stream(torch.cuda.current_stream(attention_mask.device))
+    with torch.cuda.stream(side_stream):
+        attention_mask.record_stream(side_stream)
+        mask_bool, seqlens, stats = _compute_unpad_stats_tensors(attention_mask, keep_tail)
+        host_stats.copy_(stats, non_blocking=True)
+        done_event.record(side_stream)
+    # Avoid a self-reference cycle when attention_mask is already torch.bool (mask_bool is attention_mask).
+    stored_mask_bool = None if mask_bool is attention_mask else mask_bool
+    setattr(
+        attention_mask,
+        _ASYNC_UNPAD_STATS_ATTR,
+        (version, keep_tail, dev_idx, stored_mask_bool, seqlens, host_stats, done_event, stats),
+    )
+
+
+def resolve_unpad_stats(
+    attention_mask: torch.Tensor, keep_tail: int
+) -> tuple[torch.Tensor, torch.Tensor, int, int, int, int, int]:
+    """Return ``(mask_bool, seqlens, n_real, max_seqlen, min_seqlen, safe_pad, n_kept_active)``, consuming any
+    side-stream probe launched by :func:`start_async_unpad_stats_check` without draining the main CUDA stream."""
+    probe = getattr(attention_mask, _ASYNC_UNPAD_STATS_ATTR, None)
+    if probe is not None:
+        delattr(attention_mask, _ASYNC_UNPAD_STATS_ATTR)
+        version, probed_tail, dev_idx, stored_mask_bool, seqlens, host_stats, done_event, _stats_ref = probe
+        done_event.synchronize()
+        values = host_stats.tolist()
+        with _async_mask_pool_lock:
+            pool = _async_unpad_pinned_pool.setdefault(dev_idx, [])
+            if len(pool) < _ASYNC_MASK_POOL_CAP:
+                pool.append(host_stats)
+        if not attention_mask.is_inference() and attention_mask._version == version and probed_tail == keep_tail:
+            main_stream = torch.cuda.current_stream(attention_mask.device)
+            main_stream.wait_event(done_event)
+            mask_bool = attention_mask if stored_mask_bool is None else stored_mask_bool
+            if stored_mask_bool is not None:
+                mask_bool.record_stream(main_stream)
+            seqlens.record_stream(main_stream)
+            return mask_bool, seqlens, values[0], values[1], values[2], values[3], values[4]
+    mask_bool, seqlens, stats = _compute_unpad_stats_tensors(attention_mask, keep_tail)
+    n_real, max_seqlen, min_seqlen, safe_pad, n_kept_active = stats.tolist()
+    return mask_bool, seqlens, n_real, max_seqlen, min_seqlen, safe_pad, n_kept_active
 
 
 def ensure_flash_mask_memo(bool_mask: torch.Tensor, mask_all: torch.Tensor) -> None:

@@ -36,6 +36,7 @@ from halo.kernels.muse_spark import (
 )
 from halo.log import warn_once
 from halo.models.attention.backend_setup import (
+    USES_UNPAD_STATS_ATTR,
     WHOLE_BACKBONE_UNPAD_MAX_KEEP_RATIO,
     WHOLE_BACKBONE_UNPAD_MIN_TOKENS,
     gather_unpad_rotary,
@@ -46,6 +47,7 @@ from halo.models.attention.backend_setup import (
     mark_unpacked_position_ids,
     record_unpad_result,
     resolve_direct_flash_call,
+    resolve_unpad_stats,
     scatter_unpad_hidden,
 )
 from halo.models.gradient_checkpointing import active_recompute_scope, patch_layer_forward
@@ -1332,19 +1334,10 @@ def _build_model_forward(original):
                 or (position_ids.ndim == 2 and not flash_utils._is_packed_sequence(position_ids, orig_bsz))
             )
         ):
-            mask_bool = attention_mask.bool()
-            seqlens = mask_bool.sum(dim=1, dtype=torch.int32)
             keep_tail = get_unpad_logits_to_keep()
-            safe_col = (orig_seq - keep_tail) if (0 < keep_tail <= orig_seq) else 0
-            safe_pad_flag = mask_bool[:, safe_col].all().to(torch.int32)
-            kept_active_t = (
-                mask_bool[:, -keep_tail:].sum(dtype=torch.int32)
-                if (0 < keep_tail <= orig_seq)
-                else seqlens.sum(dtype=torch.int32)
+            mask_bool, seqlens, n_real, max_seqlen, min_seqlen, safe_pad, n_kept_active = resolve_unpad_stats(
+                attention_mask, keep_tail
             )
-            n_real, max_seqlen, min_seqlen, safe_pad, n_kept_active = torch.stack(
-                (seqlens.sum(dtype=torch.int32), seqlens.max(), seqlens.min(), safe_pad_flag, kept_active_t)
-            ).tolist()
             total_tokens = orig_bsz * orig_seq
             if n_real == total_tokens:
                 mark_all_ones_mask(attention_mask)
@@ -1420,6 +1413,7 @@ def _build_model_forward(original):
         return MoeModelOutputWithPast(last_hidden_state=hidden_states, cache=cache)
 
     setattr(forward, _MODEL_FORWARD_ATTR, True)
+    setattr(forward, USES_UNPAD_STATS_ATTR, True)
     return forward
 
 

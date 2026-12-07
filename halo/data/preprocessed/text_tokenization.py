@@ -156,6 +156,27 @@ def unpadded_untruncated(backend: Any | None):
             backend.encode_special_tokens = saved_encode_special
 
 
+def _all_string_rows_non_empty(column: pa.ChunkedArray | pa.Array) -> bool:
+    """Zero-copy NumPy offset-diff check for null-free Arrow string/large_string columns."""
+    if column.null_count != 0:
+        return False
+    is_large = pa.types.is_large_string(column.type)
+    dtype = np.int64 if is_large else np.int32
+    itemsize = 8 if is_large else 4
+    chunks = column.chunks if isinstance(column, pa.ChunkedArray) else (column,)
+    for chunk in chunks:
+        n = len(chunk)
+        if n == 0:
+            continue
+        offs_buf = chunk.buffers()[1]
+        if offs_buf is None:
+            return False
+        offs = np.frombuffer(offs_buf, dtype=dtype, count=n + 1, offset=int(chunk.offset) * itemsize)
+        if not bool(np.all(offs[1:] > offs[:-1])):
+            return False
+    return True
+
+
 def _extract_valid_texts(dataset: Dataset, text_field: str) -> pa.ChunkedArray | pa.Array:
     """Non-empty string rows of ``text_field`` in dataset order, honoring any selection indices."""
     column = dataset.data.column(text_field)
@@ -163,7 +184,7 @@ def _extract_valid_texts(dataset: Dataset, text_field: str) -> pa.ChunkedArray |
         indices = dataset._indices.column(0).combine_chunks()
         column = column.take(indices)
     if pa.types.is_string(column.type) or pa.types.is_large_string(column.type):
-        if len(column) == 0:
+        if len(column) == 0 or _all_string_rows_non_empty(column):
             return column
         non_empty = pc.greater(pc.binary_length(column), 0)
         valid_mask = non_empty if column.null_count == 0 else pc.and_(pc.is_valid(column), non_empty)

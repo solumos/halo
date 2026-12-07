@@ -11,6 +11,7 @@ import threading
 import weakref
 from collections.abc import Callable, Iterator
 from contextvars import ContextVar
+from dataclasses import dataclass
 
 import torch
 import torch.nn.functional as F
@@ -792,6 +793,16 @@ def _compact_selective_log_softmax_fwd_impl(
     return out, lse, index_flat, row_mask_flat
 
 
+@dataclass(slots=True)
+class _InplaceBwdState:
+    """Tracks single-consumer eligibility for overwriting ``_CompactLogits._compact`` in place during backward."""
+
+    allowed: bool
+    claimed: bool
+    data_ptr: int
+    consumed: bool = False
+
+
 class _FusedCompactSelectiveLogSoftmax(torch.autograd.Function):
     @staticmethod
     def forward(
@@ -807,6 +818,7 @@ class _FusedCompactSelectiveLogSoftmax(torch.autograd.Function):
         logit_scale: float = 1.0,
         softcap: float = 0.0,
         has_softcap: bool = False,
+        inplace_state: _InplaceBwdState | None = None,
     ) -> torch.Tensor:
         compact_c = compact.contiguous()
         active_c = active_idx.contiguous()
@@ -829,6 +841,13 @@ class _FusedCompactSelectiveLogSoftmax(torch.autograd.Function):
         ctx.logit_scale = logit_scale
         ctx.softcap = softcap
         ctx.has_softcap = has_softcap
+        ctx.inplace_state = (
+            inplace_state
+            if inplace_state is not None
+            and compact_c.data_ptr() == compact.data_ptr()
+            and compact_c.data_ptr() == inplace_state.data_ptr
+            else None
+        )
         return out
 
     @staticmethod
@@ -845,7 +864,21 @@ class _FusedCompactSelectiveLogSoftmax(torch.autograd.Function):
         inv_scale_cap = (logit_scale / softcap) if has_softcap else 0.0
         n_act, vocab_size = compact_c.shape
         grad_out_flat = grad_out.contiguous().reshape(-1)
-        grad_compact = torch.empty_like(compact_c)
+        inplace_state = ctx.inplace_state
+        if (
+            inplace_state is not None
+            and inplace_state.allowed
+            and compact_c.is_contiguous()
+            and compact_c.data_ptr() == inplace_state.data_ptr
+        ):
+            inplace_state.allowed = False
+            inplace_state.consumed = True
+            grad_compact = compact_c.detach()
+            # Bump compact_c._version so any retain_graph=True second backward raises PyTorch's saved-tensor
+            # version error instead of silently reading overwritten gradients as forward logits.
+            grad_compact[:0].zero_()
+        else:
+            grad_compact = torch.empty_like(compact_c)
 
         block, num_warps = _select_block(vocab_size)
         full_end = (vocab_size // block) * block
@@ -902,7 +935,7 @@ class _FusedCompactSelectiveLogSoftmax(torch.autograd.Function):
                 args,
                 {"HAS_ROW_MASK": has_row_mask, "HAS_SOFTCAP": has_softcap, "BLOCK": block, "num_warps": num_warps},
             )
-        return grad_compact, None, None, None, None, None, None, None, None, None, None
+        return grad_compact, None, None, None, None, None, None, None, None, None, None, None
 
 
 class _CompactLogits:
@@ -925,6 +958,7 @@ class _CompactLogits:
         "_logit_scale",
         "_softcap",
         "_transform_fn",
+        "_inplace_state",
     )
 
     def __init__(
@@ -938,6 +972,7 @@ class _CompactLogits:
         logit_scale: float | None = None,
         softcap: float | None = None,
         transform_fn: Callable[[torch.Tensor], torch.Tensor] | None = None,
+        inplace_state: _InplaceBwdState | None = None,
     ) -> None:
         self._compact = compact
         self._active_idx = active_idx
@@ -948,6 +983,7 @@ class _CompactLogits:
         self._logit_scale = logit_scale
         self._softcap = softcap
         self._transform_fn = transform_fn
+        self._inplace_state = inplace_state
 
     @property
     def shape(self) -> torch.Size:
@@ -991,6 +1027,10 @@ class _CompactLogits:
         return iter(self._materialize())
 
     def detach(self) -> _CompactLogits:
+        if self._inplace_state is not None:
+            if self._inplace_state.consumed:
+                raise RuntimeError("Cannot detach _CompactLogits after backward consumed its buffer in place.")
+            self._inplace_state.allowed = False
         return _CompactLogits(
             self._compact.detach(),
             self._active_idx,
@@ -1004,6 +1044,10 @@ class _CompactLogits:
         )
 
     def _materialize(self) -> torch.Tensor:
+        if self._inplace_state is not None:
+            if self._inplace_state.consumed:
+                raise RuntimeError("Cannot read _CompactLogits after backward consumed its buffer in place.")
+            self._inplace_state.allowed = False
         if self._inv_idx_2d is None:
             raw = (
                 self._compact
@@ -1043,6 +1087,7 @@ class _CompactLogits:
                 self._logit_scale,
                 self._softcap,
                 self._transform_fn,
+                self._inplace_state,
             )
         return self._materialize()[key]
 
@@ -1107,11 +1152,22 @@ def _flatten_compact_logits(obj: _CompactLogits):
         obj._logit_scale,
         obj._softcap,
         obj._transform_fn,
+        obj._inplace_state,
     )
 
 
 def _unflatten_compact_logits(children, context):
-    return _CompactLogits(children[0], *context)
+    leaf = children[0]
+    inplace_state = context[-1]
+    if inplace_state is not None and (
+        not isinstance(leaf, torch.Tensor)
+        or leaf.data_ptr() != inplace_state.data_ptr
+        or not leaf.requires_grad
+        or not leaf.is_contiguous()
+    ):
+        inplace_state.allowed = False
+        context = (*context[:-1], None)
+    return _CompactLogits(leaf, *context)
 
 
 torch_pytree.register_pytree_node(_CompactLogits, _flatten_compact_logits, _unflatten_compact_logits)
@@ -1126,8 +1182,18 @@ def build_compact_logits(
     logit_scale: float | None = None,
     softcap: float | None = None,
     transform_fn: Callable[[torch.Tensor], torch.Tensor] | None = None,
+    consume_in_bwd: bool = False,
 ) -> _CompactLogits:
-    """Wrap active-row logits ``[N_act, V]`` as a zero-scatter ``[B, L, V]`` view with optional fused softcap."""
+    """Wrap active-row logits ``[N_act, V]`` as a zero-scatter ``[B, L, V]`` view with optional fused softcap.
+    When ``consume_in_bwd=True`` (fresh unaliased non-leaf, non-view ``nn.Linear`` output), single-consumer backward
+    overwrites ``compact`` in place to save 1-2 GiB peak VRAM."""
+    allow_inplace = bool(
+        consume_in_bwd
+        and compact.requires_grad
+        and compact.is_contiguous()
+        and not compact.is_leaf
+        and not compact._is_view()
+    )
     return _CompactLogits(
         compact,
         active_idx,
@@ -1138,6 +1204,9 @@ def build_compact_logits(
         logit_scale=logit_scale,
         softcap=softcap,
         transform_fn=transform_fn,
+        inplace_state=_InplaceBwdState(allowed=True, claimed=False, data_ptr=compact.data_ptr())
+        if allow_inplace
+        else None,
     )
 
 
@@ -1228,6 +1297,18 @@ def fused_selective_log_softmax(
                         has_softcap=has_softcap,
                     )
                     return out
+                inplace_state = logits._inplace_state
+                if inplace_state is not None:
+                    if inplace_state.consumed:
+                        raise RuntimeError(
+                            "Cannot run fused_selective_log_softmax on _CompactLogits after backward consumed its "
+                            "buffer in place."
+                        )
+                    if inplace_state.claimed:
+                        inplace_state.allowed = False
+                        inplace_state = None
+                    else:
+                        inplace_state.claimed = True
                 return _FusedCompactSelectiveLogSoftmax.apply(
                     compact,
                     logits._active_idx,
@@ -1240,6 +1321,7 @@ def fused_selective_log_softmax(
                     logit_scale,
                     softcap,
                     has_softcap,
+                    inplace_state,
                 )
             if compact.ndim == 3 and compact.stride(-1) == 1:
                 sliced = compact[:, logits._t_start : logits._t_end, :]
