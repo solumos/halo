@@ -23,6 +23,7 @@ from halo.distributed.expert_parallel.moe_layer.routing import EPRoutingMixin
 from halo.distributed.grad_reduce import SumAcrossGroup, SumGradAcrossGroup
 from halo.env import env_flag
 from halo.hardware import current_device
+from halo.models.gradient_checkpointing import active_recompute_scope
 from halo.models.moe.family_specs import MoEFamilySpec
 from halo.runtime.ranks import is_global_main_process
 
@@ -54,6 +55,11 @@ class EPMoELayerBase(
     # Whether the layer adopts a container the frozen loader filled per ``FAMILY.frozen_expert_slots`` as frozen
     # quantized banks; ``roster.frozen_bank_families`` unions the families that do.
     SUPPORTS_FROZEN_BANKS: ClassVar[bool] = False
+
+    # Whether ``combine`` feeds only linear residual ops before checkpoint exit, so reentrant GC can skip caching
+    # the combine output when ``HALO_EP_SKIP_COMBINE_REPLAY_CACHE=1``. Families with post-combine norms or projections
+    # inside the checkpointed block must leave this False.
+    _SUPPORTS_COMBINE_REPLAY_SKIP: ClassVar[bool] = False
 
     # The family's checkpoint name, which becomes the export key in ``replicated_named_params``; resolved per instance
     # from ``FAMILY.shared_expert_attrs`` for a family that declares one.
@@ -290,6 +296,13 @@ class EPMoELayerBase(
             return self._dispatch_compute_combine(flat, experts, weights, input_dtype).view(*orig_shape)
 
         if _SHARED_OVERLAP_ENABLED and flat.is_cuda:
+            scope = active_recompute_scope()
+            if scope is not None and scope.is_recompute:
+                # Recompute replays cached dispatch results with no all-to-all to overlap; keep Pass-1 call order on
+                # the default stream so non-reentrant checkpointing sees identical saved-tensor and RNG order.
+                shared = shared_fn()
+                routed = self._dispatch_compute_combine(flat, experts, weights, input_dtype).view(*orig_shape)
+                return routed + shared
             idx = flat.device.index if flat.device.index is not None else torch.cuda.current_device()
             if idx not in _shared_overlap_streams:
                 _shared_overlap_streams[idx] = torch.cuda.Stream(device=idx)

@@ -15,6 +15,7 @@ from halo.data.completion_spans import (
     resolve_span_bounds,
 )
 from halo.data.turn_markers import (
+    TEXT_PROBE_CONVERSATIONS,
     reject_missing_response_marker,
     resolve_eos_token_ids,
     tokenize_response_template,
@@ -35,18 +36,12 @@ from halo.models.attention.prefix_lm import has_prefix_lm_attention, prefix_lm_t
 
 logger = logging.getLogger(__name__)
 
-# Two exchanges in the VLM render's parts form, so a template ending a turn at the next role marker (GLM) closes one.
-_PROBE_CONVERSATION = [
-    {"role": role, "content": [{"type": "text", "text": text}]}
-    for role, text in (("user", "q"), ("assistant", "a"), ("user", "q"), ("assistant", "a"))
-]
-
 
 def _reject_rendered_bos(processor, tokenizer) -> None:
     """Refuse a chat template that renders ``<bos>`` for a prefix-LM processor, which puts one after each row's
     last image itself: a row would hold two, as would every prompt the same template renders for serving."""
     bos = tokenizer.bos_token
-    if bos and bos in render_vlm_text(processor, _PROBE_CONVERSATION):
+    if bos and bos in render_vlm_text(processor, TEXT_PROBE_CONVERSATIONS[0]):
         raise ValueError(
             f"The chat template renders {bos}, which this prefix-LM (PaliGemma) processor already puts after each "
             f"row's last image, so every row would hold two. Remove the BOS from the chat template (a Gemma "
@@ -93,7 +88,7 @@ class VLMDataCollator:
         if train_on_completions_only:
             reject_untrainable_completions(
                 lambda conversation: render_vlm_text(processor, conversation),
-                (_PROBE_CONVERSATION,),
+                TEXT_PROBE_CONVERSATIONS,
                 tokenizer,
                 response_prompt_template,
                 self.eos_token_ids,
@@ -156,6 +151,7 @@ class VLMDataCollator:
             eos_token_ids=self.eos_token_ids,
             span_policy=self._COMPLETION_SPAN_POLICY,
             span_bounds=self.span_bounds,
+            response_token_ids=self.response_token_ids,
         )
 
 
@@ -168,7 +164,7 @@ def _stacked_vision_tensors(examples: list[dict[str, Any]]) -> dict[str, torch.T
         if ex.get("pixel_values") is not None
     ]
     if pixel_views:
-        # For Qwen-VL pixel_values are already flattened per image: copy fp16 views directly into one fp32 buffer.
+        # For Qwen-VL pixel_values are already flattened per image; stack as fp16 then cast once.
         if any(view.ndim < 1 for view in pixel_views):
             raise ValueError("PreprocessedVLMDataCollator: pixel_values_shape must have at least 1 dimension.")
         tail_shape = pixel_views[0].shape[1:]
@@ -178,14 +174,15 @@ def _stacked_vision_tensors(examples: list[dict[str, Any]]) -> dict[str, torch.T
                 f"{[tuple(view.shape) for view in pixel_views]}"
             )
         total_rows = sum(view.shape[0] for view in pixel_views)
-        stacked = torch.empty((total_rows, *tail_shape), dtype=torch.float32)
-        stacked_np = stacked.numpy()
+        # Copy fp16 views into a contiguous fp16 tensor (pure memcpy), then SIMD-cast fp16 -> fp32 in PyTorch.
+        fp16_buf = torch.empty((total_rows, *tail_shape), dtype=torch.float16)
+        fp16_np = fp16_buf.numpy()
         cursor = 0
         for view in pixel_views:
             n_rows = view.shape[0]
-            stacked_np[cursor : cursor + n_rows] = view
+            fp16_np[cursor : cursor + n_rows] = view
             cursor += n_rows
-        tensors["pixel_values"] = stacked
+        tensors["pixel_values"] = fp16_buf.to(torch.float32)
     for column in VLM_GRID_COLUMNS:
         grids = []
         for ex in examples:
@@ -238,9 +235,10 @@ class PreprocessedVLMDataCollator:
                     f"PreprocessedVLMDataCollator: row {idx} has mismatched lengths "
                     f"(input_ids={row_len}, attention_mask={len(ex['attention_mask'])}, labels={len(ex['labels'])})."
                 )
-            input_ids[idx, :row_len] = torch.as_tensor(ex["input_ids"], dtype=torch.long)
-            attention_mask[idx, :row_len] = torch.as_tensor(ex["attention_mask"], dtype=torch.long)
-            labels[idx, :row_len] = torch.as_tensor(ex["labels"], dtype=torch.long)
+            if row_len > 0:
+                input_ids[idx, :row_len] = torch.as_tensor(ex["input_ids"], dtype=torch.long)
+                attention_mask[idx, :row_len] = torch.as_tensor(ex["attention_mask"], dtype=torch.long)
+                labels[idx, :row_len] = torch.as_tensor(ex["labels"], dtype=torch.long)
         batch: dict[str, torch.Tensor] = {
             "input_ids": input_ids,
             "attention_mask": attention_mask,

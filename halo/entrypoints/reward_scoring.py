@@ -15,12 +15,13 @@ import torch
 from rich.console import Console
 from rich.table import Table
 from tqdm import tqdm
-from transformers import AutoConfig, AutoModelForSequenceClassification, AutoTokenizer
+from transformers import AutoConfig, AutoModelForSequenceClassification, AutoTokenizer, BatchEncoding
 
 from halo.checkpoint.reading import reject_partial_checkpoint
-from halo.data.chat_render import render_chat_template, tokenize_rendered
+from halo.data.chat_render import render_chat_template, resolve_template_conversation, tokenize_rendered_batch
 from halo.data.conversation import build_base_prompt, reject_image_content, resolve_system_prompt
 from halo.entrypoints.resumable_generation import assistant_turn, follow_up_messages, reject_empty_results
+from halo.inference.batch_requests import truncate_unfinished_line
 from halo.inference.openai_client import build_openai_client, chat_completion
 from halo.inference.response import ENGINE_CUT_FINISH_REASONS, get_finish_reason
 from halo.model_loading.checkpoint_coverage import from_pretrained_verified
@@ -83,15 +84,17 @@ def load_reward_model(
     # pin turns off the backends CPU SDPA runs on.
     build_attn_impl = apply_family_patches(config, attn_impl) if device.type == "cuda" else attn_impl
     # excuse_task_head=False: on a plain causal-LM directory the head would be random and every score noise.
+    target_dtype = DTYPE_BY_NAME[dtype]
     model = from_pretrained_verified(
         AutoModelForSequenceClassification,
         model_path,
         config=config,
         excuse_task_head=False,
+        dtype=target_dtype,
         attn_implementation=build_attn_impl,
         trust_remote_code=trust_remote_code,
     )
-    model.to(dtype=DTYPE_BY_NAME[dtype], device=device).eval()
+    model.to(dtype=target_dtype, device=device).eval()
     # After the cast: transformers 5 hands non-persistent buffers back uninitialized, and ``Module.to(dtype=...)``
     # downcasts float buffers too, so repairing first would round the fp32 rotary table to bf16.
     finalize_loaded_model(model)
@@ -169,21 +172,69 @@ def prepend_answer_context(conversation: list[dict], correct_answer: str | None)
     return [{"role": "system", "content": f"The correct final answer must be: {correct_answer}"}] + conversation
 
 
+def _pad_encoded_scoring_direct(
+    encoded: list[dict[str, Any]], tokenizer: Any, longest: int
+) -> dict[str, torch.Tensor] | None:
+    """Preallocate padded scoring tensors directly when rows hold only ``input_ids`` and optional ``attention_mask``."""
+    pad_id = getattr(tokenizer, "pad_token_id", None)
+    padding_side = getattr(tokenizer, "padding_side", "right")
+    if not isinstance(pad_id, int) or isinstance(pad_id, bool) or padding_side not in ("right", "left"):
+        return None
+    if not encoded:
+        return None
+    allowed = {"input_ids", "attention_mask"}
+    has_attn = "attention_mask" in encoded[0]
+    for item in encoded:
+        if not (set(item.keys()) <= allowed) or "input_ids" not in item or ("attention_mask" in item) != has_attn:
+            return None
+    n_rows = len(encoded)
+    left_pad = padding_side == "left"
+    input_ids = torch.full((n_rows, longest), pad_id, dtype=torch.long)
+    names = getattr(tokenizer, "model_input_names", None)
+    emit_mask = has_attn or not isinstance(names, (list, tuple, set, frozenset)) or "attention_mask" in names
+    attention_mask = torch.zeros((n_rows, longest), dtype=torch.long) if emit_mask else None
+    for idx, item in enumerate(encoded):
+        ids_t = torch.as_tensor(item["input_ids"], dtype=torch.long)
+        row_len = int(ids_t.shape[0])
+        lo = longest - row_len if left_pad else 0
+        hi = longest if left_pad else row_len
+        input_ids[idx, lo:hi] = ids_t
+        if attention_mask is not None:
+            if has_attn:
+                attention_mask[idx, lo:hi] = torch.as_tensor(item["attention_mask"], dtype=torch.long)
+            else:
+                attention_mask[idx, lo:hi] = 1
+    out: dict[str, torch.Tensor] = {"input_ids": input_ids}
+    if attention_mask is not None:
+        out["attention_mask"] = attention_mask
+    return BatchEncoding(out)
+
+
 def encode_for_scoring(tokenizer, conversations: list[list[dict]], correct_answer: str | None) -> dict:
     """Tokenize as the training rows were: render through :func:`render_chat_template`, then :func:`tokenize_rendered`,
     so BOS lands once; re-tokenizing the rendered text would double it. A conversation past ``model_max_length`` raises
     :class:`OverlongConversationError`."""
-    encoded = [
-        tokenize_rendered(
-            tokenizer, render_chat_template(tokenizer, prepend_answer_context(conv, correct_answer)), truncation=False
-        )
-        for conv in conversations
-    ]
+    prepped = [prepend_answer_context(conv, correct_answer) for conv in conversations]
+    rendered: list[str] | None = None
+    if len(prepped) > 1:
+        resolved = [resolve_template_conversation(tokenizer, conv, with_tools=False) for conv in prepped]
+        try:
+            out = tokenizer.apply_chat_template(resolved, tokenize=False, add_generation_prompt=False)
+            if isinstance(out, list) and len(out) == len(prepped) and all(isinstance(t, str) for t in out):
+                rendered = out
+        except Exception:
+            rendered = None
+    if rendered is None:
+        rendered = [render_chat_template(tokenizer, conv) for conv in prepped]
+    encoded = tokenize_rendered_batch(tokenizer, rendered, truncation=False)
     longest = max(len(item["input_ids"]) for item in encoded)
     if longest > tokenizer.model_max_length:
         raise OverlongConversationError(
             f"a conversation renders to {longest} tokens, over --rm_max_seq_len={tokenizer.model_max_length}"
         )
+    direct = _pad_encoded_scoring_direct(encoded, tokenizer, longest)
+    if direct is not None:
+        return direct
     return tokenizer.pad(encoded, padding=True, return_tensors="pt")
 
 
@@ -254,17 +305,31 @@ def load_prompts_dataframe(args) -> pd.DataFrame:
 
 def load_local_jsonl_resume(output_path: Path, id_field: str) -> tuple[set, pd.DataFrame]:
     """``(ids already written, their rows)`` for a run resuming its own JSONL output; the local twin of
-    ``load_prompts_with_resume``. The rows come back for summary statistics over the whole job."""
+    ``load_prompts_with_resume``. The rows come back for summary statistics over the whole job; a torn last line is
+    cut first, so its prompt runs again."""
     if not output_path.exists():
         return set(), pd.DataFrame()
+    truncate_unfinished_line(output_path)
     existing = read_jsonl_frame(output_path)
+    # A zero-byte file reads as a frame with no columns.
+    if existing.empty:
+        return set(), existing
     return set(existing[id_field]), existing
 
 
 def append_jsonl_record(output_path: Path, record: dict) -> None:
-    """Append one finished row. The write holds no ``await``, so coroutines sharing the loop never interleave lines."""
-    with open(output_path, "a", encoding="utf-8") as f:
-        f.write(json.dumps(record, ensure_ascii=False) + "\n")
+    """Append one finished row. The write holds no ``await``, so coroutines sharing the loop never interleave lines.
+    Raises ``RuntimeError`` on a failed write, which is not row-local: a full disk or a read-only mount fails every
+    later row, so the caller lets it stop the run."""
+    try:
+        with open(output_path, "a", encoding="utf-8") as f:
+            f.write(json.dumps(record, ensure_ascii=False) + "\n")
+    except OSError as e:
+        raise RuntimeError(
+            f"Failed to append a result to {output_path}: {e}. A write error is not row-local, so the run stops "
+            f"here instead of discarding every remaining result and exiting 0. Free the space or fix the mount and "
+            f"re-run: it resumes from the rows already written."
+        ) from e
 
 
 async def generate_and_evaluate(
@@ -309,11 +374,6 @@ async def generate_and_evaluate(
             }
             if correct_answer is not None:
                 record["target_answer"] = correct_answer
-
-            append_jsonl_record(output_path, record)
-
-            responses.append(response["content"])
-            rewards.append(reward)
         except OverlongConversationError as e:
             stats["overlong"] += 1
             logger.warning(f"Over --rm_max_seq_len for {row.get(args.id_field, '?')}: row dropped ({e})")
@@ -329,6 +389,11 @@ async def generate_and_evaluate(
             # its prompts read as complete.
             stats["failed"] += 1
             logger.warning(f"Error for {row.get(args.id_field, '?')}: {e}")
+        else:
+            # Past the per-row handlers: a failed append stops the run.
+            append_jsonl_record(output_path, record)
+            responses.append(response["content"])
+            rewards.append(reward)
 
 
 def print_statistics(responses: list, rewards: list, model_name: str):

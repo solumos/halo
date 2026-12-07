@@ -7,18 +7,19 @@ int bpe_vocab_seg_insert(
     VocabSlot *slots, uint32_t seg_mask, uint32_t seg_shift, uint32_t seg_and,
     const uint8_t *arena, uint32_t off, uint32_t len, int32_t id, uint64_t h
 ) {
+    uint32_t tag = vocab_hash_tag(h);
     uint32_t base = ((uint32_t)(h >> 60) & seg_and) << seg_shift;
     uint32_t pos = (uint32_t)h & seg_mask;
     for (;;) {
         VocabSlot *sl = &slots[base + pos];
-        if (sl->hash == 0) {
-            sl->hash = h;
+        if (sl->hash_tag == 0u) {
+            sl->hash_tag = tag;
             sl->off = off;
             sl->len = len;
             sl->id = id;
             return 1;
         }
-        if (sl->hash == h && sl->len == len && memcmp(arena + sl->off, arena + off, len) == 0) {
+        if (sl->hash_tag == tag && sl->len == len && memcmp(arena + sl->off, arena + off, len) == 0) {
             sl->id = id;
             return 0;
         }
@@ -50,11 +51,11 @@ int bpe_radix_partition_vocab_recs(
     return 0;
 }
 
-void bpe_build_ascii_pair_table(BpeModel *m) {
+void bpe_build_ascii_pair_rows(BpeModel *m, int row_start, int row_end) {
     AsciiPairMerge *tbl = m->ascii_pair;
     if (!tbl) return;
     const int32_t *a2id = (m->regex_mode == BPE_REGEX_SP_REPLACE_SPACE) ? m->sp_ascii_to_id : m->byte_to_id;
-    for (int a = 0; a < 128; a++) {
+    for (int a = row_start; a < row_end; a++) {
         int32_t id_a = a2id[a];
         AsciiPairMerge *row = tbl + (a << 7);
         for (int b = 0; b < 128; b++) {

@@ -12,9 +12,7 @@ Per-axis support: [Compatibility matrix](README.md#compatibility-matrix).
 - Routing input: pre-normalized weights from the sibling router (per-expert-scaled, not raw logits).
 - Activation: tanh-GeGLU (fused gate_up), run through the fused Triton kernel (`halo/kernels/fused_glu.py`) when the activation is the genuine `gelu_pytorch_tanh`; logged as `glu_combine=gelu_tanh`.
 - Norms: `Gemma4RMSNorm` (scaled and weightless) runs torch's fused `F.rms_norm`, which normalizes and multiplies the weight in fp32 and casts once, in Gemma's own order. The Liger spec takes the norm role from upstream with `rms_norm_kernel="native"` and `rms_norm_casting_mode="gemma"`.
-- Liger: every decoder layer keeps a dense `Gemma4TextMLP` beside its experts, which the EP layer never touches. Halo's delegating spec fuses it (`geglu`, probing the activation the same way) so it stays fused under EP, and takes the norms as above; upstream's `gemma4_text` applier serves the fused loss.
-
-    The fused loss is forced off for `Gemma4ForConditionalGeneration` checkpoints, whose own head runs ([Liger Kernels](../optimization/liger-kernels.md#fused-loss-under-a-multimodal-wrapper)).
+- Liger: every decoder layer keeps a dense `Gemma4TextMLP` beside its experts, which the EP layer never touches. Halo's delegating spec fuses it (`geglu`, probing the activation the same way) so it stays fused under EP, takes the norms as above, and enables `fused_linear_cross_entropy` by default (`flce_default=True`, 262k vocab). For `Gemma4ForConditionalGeneration` checkpoints, `WRAPPER_CAUSAL_LM_HEADS` patches the wrapper's own head through Halo's softcapped fused linear cross-entropy ([Liger Kernels](../optimization/liger-kernels.md#fused-loss-under-a-multimodal-wrapper)).
 
 - Storage: `gate_up_proj [E, H, 2M]`, `down_proj [E, M, H]` (matmul convention; the HF checkpoint is `[E, 2M, H]` / `[E, H, M]`, transposed on load). Compute via Grouped GEMM.
 
@@ -69,6 +67,8 @@ Gemma-4 26B-A4B (30 EP layers, `Gemma4ForConditionalGeneration`) trains text-onl
 
 `text_only_model` is refused for `gemma4`: transformers' CausalLM mapping names `Gemma4ForConditionalGeneration` itself, so no text-only sibling exists to drop the vision tower into (`resolve_auto_model_class`).
 
+The dense E2B and E4B checkpoints carry an audio tower beside the vision tower. Its class takes eager attention alone, so it builds on eager while the rest of the model takes the run's attention ([Flash Attention → Model-specific handling](../optimization/flash-attention.md#model-specific-handling)). The tower runs only on `input_features`, so text rows leave it idle.
+
 The DPO and SMPO configs (`examples/preference/gemma4/`, EP=8 at 4,096 tokens) keep gradient checkpointing and reserved 47 and 62 GiB per GPU over three steps at a full-length chosen/rejected pair; without it they reserved 98 and 111 GiB. The reward config (`examples/reward/gemma4/`) trains without it, reserved 96 GiB and so needs B200/B300; on 80 GB parts pass `--gradient_checkpointing=true`. The 32k SFT config keeps it.
 
 Online GRPO: `examples/grpo/online/gemma4/online-grpo-gemma4-26b-a4b-dapo-math.yaml`. Async GRPO with Environments: `examples/grpo/environmental/gemma4/vllm/` plus the `sglang/` ep1 siblings; both need `use_chunked_grpo_logprobs` for the 262k vocabulary, and the chunked sweep applies the head's `final_logit_softcapping` ([Memory and Throughput](../training-methods/async-grpo/performance.md#chunked-log-probs)). Either `rollout_backend` takes the weight sync ([Export](#export)).
@@ -89,8 +89,9 @@ Gemma 4's full-attention layers run at `global_head_dim=512`, which every FlashA
 
 On CUDA the model is then built with the attention implementation `sdpa_flex_sliding`, which the frozen reference and teacher loader picks too; how it works is in [Flash Attention](../optimization/flash-attention.md#sliding-window-and-wide-head-layers-on-sdpa). On Gemma 4 26B-A4B (one B300, `tests/gpu/profiling/benchmark_gemma4_attention.py`, fwd+bwd per layer, Blackwell image):
 
-- Sliding layers (head_dim 256, window 1,024) run compiled FlexAttention: 0.55 / 1.91 / 7.86 ms at 2,048 / 8,192 / 32,768 tokens, against 4.65 / 61.8 / 941 ms for mem-efficient SDPA with its dense mask.
-- Global layers (head_dim 512) run matmul attention while the layer's saved scores fit the 2 GiB budget (16 heads at 4,096 tokens per row): 1.86 / 6.73 ms at 2,048 / 4,096 tokens against 6.53 / 19.7 ms for mem-efficient SDPA. Past it, a packed row's global layers run mem-efficient attention over each document's own tiles, and any other row runs mem-efficient SDPA. FlexAttention only fits shared memory at head_dim 512 with its smallest tiles, and those are slower than SDPA.
+- Sliding layers (head_dim 256, window 1,024) skip dense `[B, 1, S, S]` mask construction on pure-causal unpadded CUDA rows via `flex_sliding_mask`: rows within the window (`seq <= 1,024`) pass `None` and dispatch to native FlashAttention (`HALO_SLIDING_FLASH_ATTN=1`), while longer rows return an analytic O(S) cached `BlockMask` and run Hopper FA3 or compiled batched FlexAttention (0.55 / 1.91 / 7.86 ms at 2,048 / 8,192 / 32,768 tokens on B300 against 4.65 / 61.8 / 941 ms for mem-efficient SDPA).
+- Global layers (head_dim 512) run query-tiled GQA causal attention (`halo/kernels/tiled_gqa_causal_attention.py`, `HALO_TILED_WIDE_ATTN=1`) with O(B·H·S) saved state; when disabled they fall back to matmul attention within the 2 GiB budget or mem-efficient SDPA.
+- `apply_gemma4_patches()` (`halo/models/families/gemma4.py`) installs non-contracting PTX QK fused rotary + layout conversion (`halo/kernels/fused_rotary.py`), hybrid 0-ULP decoder-layer norms / packed GeGLU / router renorm / `k_eq_v` norm (`halo/kernels/gemma4_norms.py`, `HALO_FUSED_GEMMA4_LAYER`), and stacked dense `gate_proj`/`up_proj` GEMMs (`HALO_GEMMA4_FUSED_GATE_UP`).
 - The vision tower (bidirectional) keeps SDPA. `HALO_FLEX_SLIDING=0` keeps plain SDPA for every layer.
 
 End to end, Gemma 4 26B-A4B full SFT at EP2 on 2× B300 without gradient checkpointing runs 14,980 cluster tok/s at 2,048 tokens and 16,204 at 16,384 in the [framework comparison](../optimization/throughput-benchmarks.md#full-parameter-sft-framework-comparison). Plain SDPA, measured in a separate run set, runs 11,152 and 4,124 (1.34× and 3.93× across the two sets), at 237.6 against 225.0 GiB peak at 16,384.

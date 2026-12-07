@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable
+from typing import NamedTuple
 
 import torch
 import torch.distributed as dist
@@ -45,13 +46,17 @@ def local_grad_shards(params) -> list[torch.Tensor]:
     return [g.to_local() if isinstance(g, DTensor) else g for g in (p.grad for p in params) if g is not None]
 
 
-def local_grad_norm_sq(shards: list[torch.Tensor], *, device) -> torch.Tensor:
+def local_grad_norm_sq(shards: list[torch.Tensor], *, device, scale: float = 1.0) -> torch.Tensor:
     """This rank's summed squared L2 norms, 0-dim on ``device``, accumulated in fp32 rather than the shard's bf16. An
-    empty list returns a zero, since every caller reduces the result across ranks."""
+    empty list returns a zero, since every caller reduces the result across ranks. Optional ``scale`` multiplies the
+    L2 norm in fp32 before squaring (for deferred power-of-two expert divisors without fp32 overflow)."""
     if not shards:
         return torch.zeros((), device=device, dtype=torch.float32)
     norms = torch._foreach_norm(shards, dtype=torch.float32)
-    return torch.linalg.vector_norm(torch.stack(norms)).pow(2).to(device)
+    norm = torch.linalg.vector_norm(torch.stack(norms))
+    if scale != 1.0:
+        norm = norm * scale
+    return norm.pow(2).to(device)
 
 
 def clip_coefficient(max_norm: float | torch.Tensor, total_norm: torch.Tensor) -> torch.Tensor:
@@ -97,6 +102,214 @@ def pp_clip_grad_norm(parameters, max_norm, norm_type=2) -> torch.Tensor:
     return total_norm
 
 
+_BUCKET_NAMES = ("expert", "fsdp_full", "tp1d", "tp2d", "dp", "other")
+
+
+class _NormTopologyCache(NamedTuple):
+    model: nn.Module | None
+    device_mesh: object
+    fsdp_wrapped: bool
+    ep_config: object
+    dispatch_group: object
+    pp_stage_group: object
+    expert_ids_obj: frozenset[int] | None
+    fsdp_group: dist.ProcessGroup | None
+    coalesce_fsdp_ep: bool
+
+
+class _GradBucketCache(NamedTuple):
+    model: nn.Module | None
+    device_mesh: object
+    expert_ids_obj: frozenset[int]
+    tp_sharded_plain_ids_obj: frozenset[int]
+    params: tuple[nn.Parameter, ...]
+    buckets: dict[str, tuple[tuple[nn.Parameter, ...], tuple[nn.Parameter, ...]]]
+
+
+class _DeferOptimizerCache(NamedTuple):
+    optimizer: object
+    group_params: tuple[tuple[nn.Parameter, ...], ...]
+    matched_clip_params: tuple[nn.Parameter, ...] | None
+
+
+def _same_param_tuple(params: list[nn.Parameter], expected: tuple[nn.Parameter, ...]) -> bool:
+    return len(params) == len(expected) and all(a is b for a, b in zip(params, expected, strict=True))
+
+
+def _same_optim_groups(groups: list[dict], cached: tuple[tuple[nn.Parameter, ...], ...]) -> bool:
+    if len(groups) != len(cached):
+        return False
+    return all(_same_param_tuple(group["params"], expected) for group, expected in zip(groups, cached, strict=True))
+
+
+def _get_deferred_expert_divisor(trainer) -> int:
+    marker = getattr(trainer, "_deferred_expert_divisor_step", None)
+    state = getattr(trainer, "state", None)
+    if marker is not None and state is not None and marker[0] is state and marker[1] == state.global_step:
+        return marker[2]
+    return 1
+
+
+def _resolve_norm_topology(trainer) -> _NormTopologyCache:
+    device_mesh = trainer._device_mesh
+    fsdp_wrapped = bool(trainer._fsdp_wrapped)
+    ep_cfg = trainer._ep_config
+    dispatch_group = ep_cfg.dispatch_ep_group if ep_cfg is not None else None
+    pp_stage_group = getattr(trainer, "_pp_stage_group", None)
+    if device_mesh is not None or not fsdp_wrapped:
+        return _NormTopologyCache(
+            None, device_mesh, fsdp_wrapped, ep_cfg, dispatch_group, pp_stage_group, None, None, False
+        )
+    model = trainer._top_level_model()
+    expert_ids = trainer._get_sharded_expert_param_ids()
+    cache = getattr(trainer, "_norm_topology_cache", None)
+    if (
+        cache is not None
+        and cache.model is model
+        and cache.device_mesh is device_mesh
+        and cache.fsdp_wrapped == fsdp_wrapped
+        and cache.ep_config is ep_cfg
+        and cache.dispatch_group is dispatch_group
+        and cache.pp_stage_group is pp_stage_group
+        and cache.expert_ids_obj is expert_ids
+    ):
+        return cache
+    # Off the first non-expert DTensor *parameter*, which exists in identical order on every rank
+    # (unlike the first non-None grad); without one, the stage group, never a cross-stage reduce.
+    sharded = next(
+        (p for p in model.parameters() if id(p) not in expert_ids and isinstance(p, DTensor)),
+        None,
+    )
+    fsdp_group = pp_stage_group if sharded is None else trainer._fsdp_shard_group(sharded.device_mesh)
+    coalesce = dispatch_group is not None and _same_process_group_ranks(fsdp_group, dispatch_group)
+    cache = _NormTopologyCache(
+        model, device_mesh, fsdp_wrapped, ep_cfg, dispatch_group, pp_stage_group, expert_ids, fsdp_group, coalesce
+    )
+    trainer._norm_topology_cache = cache
+    return cache
+
+
+def _bucket_grad_shards_uncached(trainer, params: list[nn.Parameter]) -> dict[str, list[torch.Tensor]]:
+    expert_ids = trainer._get_sharded_expert_param_ids()
+    tp_sharded_plain_ids = trainer._tp_sharded_plain_param_ids()
+    shards: dict[str, list[torch.Tensor]] = {name: [] for name in _BUCKET_NAMES}
+    for param in params:
+        grad = param.grad
+        if grad is None:
+            continue
+        is_dtensor = isinstance(grad, DTensor)
+        tp_disjoint = id(param) in tp_sharded_plain_ids
+        if id(param) in expert_ids:
+            bucket = "expert"
+        elif is_dtensor and trainer._device_mesh is None:
+            bucket = "fsdp_full"
+        elif is_dtensor or tp_disjoint:
+            bucket = trainer._sharded_grad_bucket(grad, tp_disjoint)
+        else:
+            bucket = "other"
+        shards[bucket].append(grad._local_tensor if is_dtensor else grad)
+    return shards
+
+
+def _build_grad_bucket_cache(
+    trainer,
+    model: nn.Module | None,
+    expert_ids: frozenset[int],
+    tp_sharded_plain_ids: frozenset[int],
+    params: list[nn.Parameter],
+) -> _GradBucketCache:
+    dt_buckets: dict[str, list[nn.Parameter]] = {name: [] for name in _BUCKET_NAMES}
+    plain_buckets: dict[str, list[nn.Parameter]] = {name: [] for name in _BUCKET_NAMES}
+    for param in params:
+        is_dtensor = isinstance(param, DTensor)
+        tp_disjoint = id(param) in tp_sharded_plain_ids
+        if id(param) in expert_ids:
+            bucket = "expert"
+        elif is_dtensor and trainer._device_mesh is None:
+            bucket = "fsdp_full"
+        elif is_dtensor or tp_disjoint:
+            bucket = trainer._sharded_grad_bucket(param, tp_disjoint)
+        else:
+            bucket = "other"
+        (dt_buckets if is_dtensor else plain_buckets)[bucket].append(param)
+    buckets = {name: (tuple(dt_buckets[name]), tuple(plain_buckets[name])) for name in _BUCKET_NAMES}
+    return _GradBucketCache(model, trainer._device_mesh, expert_ids, tp_sharded_plain_ids, tuple(params), buckets)
+
+
+def _extract_cached_buckets(
+    trainer, cache: _GradBucketCache, params: list[nn.Parameter]
+) -> dict[str, list[torch.Tensor]]:
+    shards: dict[str, list[torch.Tensor]] = {}
+    for name in _BUCKET_NAMES:
+        dt_params, plain_params = cache.buckets[name]
+        out: list[torch.Tensor] = []
+        for p in dt_params:
+            g = p.grad
+            if g is not None:
+                if type(g) is DTensor:
+                    out.append(g._local_tensor)
+                else:
+                    return _bucket_grad_shards_uncached(trainer, params)
+        for p in plain_params:
+            g = p.grad
+            if g is not None:
+                if type(g) is torch.Tensor or not isinstance(g, DTensor):
+                    out.append(g)
+                else:
+                    return _bucket_grad_shards_uncached(trainer, params)
+        shards[name] = out
+    return shards
+
+
+def _bucket_grad_shards_cached(trainer, params: list[nn.Parameter]) -> dict[str, list[torch.Tensor]]:
+    model = trainer._top_level_model() if hasattr(trainer, "_top_level_model") else None
+    expert_ids = trainer._get_sharded_expert_param_ids()
+    tp_sharded_plain_ids = trainer._tp_sharded_plain_param_ids()
+    cache = getattr(trainer, "_grad_bucket_cache", None)
+    struct_match = (
+        cache is not None
+        and cache.model is model
+        and cache.device_mesh is trainer._device_mesh
+        and cache.expert_ids_obj is expert_ids
+        and cache.tp_sharded_plain_ids_obj is tp_sharded_plain_ids
+    )
+    if struct_match and _same_param_tuple(params, cache.params):
+        return _extract_cached_buckets(trainer, cache, params)
+    if struct_match and len(params) < len(cache.params) and all(p.requires_grad for p in cache.params):
+        # Transient custom subset: run uncached without evicting the warm full-model cache.
+        return _bucket_grad_shards_uncached(trainer, params)
+    cache = _build_grad_bucket_cache(trainer, model, expert_ids, tp_sharded_plain_ids, params)
+    trainer._grad_bucket_cache = cache
+    return _extract_cached_buckets(trainer, cache, params)
+
+
+def _resolve_deferring_optimizer(trainer, params: list[nn.Parameter]):
+    raw_optimizer = getattr(trainer, "optimizer", None)
+    if getattr(raw_optimizer, "scaler", None) is not None:
+        return None
+    optimizer = getattr(raw_optimizer, "optimizer", raw_optimizer)  # accelerate's AcceleratedOptimizer wrapper
+    if optimizer is None or not hasattr(optimizer, "defer_grad_scale"):
+        return None
+    groups = optimizer.param_groups
+    cache = getattr(trainer, "_defer_optim_cache", None)
+    if cache is not None and cache.optimizer is optimizer and _same_optim_groups(groups, cache.group_params):
+        if cache.matched_clip_params is not None and _same_param_tuple(params, cache.matched_clip_params):
+            return optimizer
+        clipped = {id(p) for p in params if p.grad is not None}
+        stepped = {id(p) for gp in cache.group_params for p in gp if p.grad is not None}
+        return optimizer if clipped == stepped else None
+    group_params = tuple(tuple(group["params"]) for group in groups)
+    all_stepped_ids = {id(p) for gp in group_params for p in gp}
+    all_clipped_ids = {id(p) for p in params}
+    matched = tuple(params) if all_clipped_ids == all_stepped_ids else None
+    trainer._defer_optim_cache = _DeferOptimizerCache(optimizer, group_params, matched)
+    if matched is not None:
+        return optimizer
+    clipped = {id(p) for p in params if p.grad is not None}
+    stepped = {id(p) for gp in group_params for p in gp if p.grad is not None}
+    return optimizer if clipped == stepped else None
+
+
 class GradientClippingMixin:
     def _install_ep_clip(self) -> None:
         """A model without EP layers here skipped EP patching and its experts would drift apart silently, so it raises
@@ -111,8 +324,13 @@ class GradientClippingMixin:
         require_ep_config(self._ep_config)
 
         def sync(params: list) -> None:
-            # Before the norm, so the clip runs on fully-synced grads and matches on every rank.
-            self._run_deferred_grad_sweep()
+            # Overlap bucketed router/replicated sync with non-other norm-sq only off TP:
+            # EP+TP's _sync_tp_replicated_grads reads plain router grads immediately after.
+            self._defer_router_sync_wait = not self.parallelism_config.is_tp_mode
+            try:
+                self._run_deferred_grad_sweep()
+            finally:
+                self._defer_router_sync_wait = False
             # EP+TP: TP-average replicated grads first, else norms / the shared expert drift across the TP axis.
             if self.parallelism_config.is_tp_mode:
                 self._sync_tp_replicated_grads(self._non_expert_params(params))
@@ -148,7 +366,13 @@ class GradientClippingMixin:
             if not params:
                 return torch.tensor(0.0, device=current_device())
             sync(params)
-            global_norm = self._compute_global_grad_norm(params)
+            try:
+                global_norm = self._compute_global_grad_norm(params)
+            finally:
+                pending_sync = getattr(self, "_pending_router_sync", None)
+                if pending_sync is not None:
+                    self._pending_router_sync = None
+                    pending_sync()
             # Device-resident: reading the norm back stalls the launch queue.
             if not is_clipping_enabled(max_norm):
                 return global_norm
@@ -165,56 +389,60 @@ class GradientClippingMixin:
         """Only an optimizer exposing ``defer_grad_scale`` (AdamWBF16) whose parameters with gradients are exactly the
         clipped ones qualifies; any other set would leave a clipped parameter unclipped or scale one the clip did not
         select."""
-        optimizer = getattr(self, "optimizer", None)
-        optimizer = getattr(optimizer, "optimizer", optimizer)  # accelerate's AcceleratedOptimizer wrapper
-        if optimizer is None or not hasattr(optimizer, "defer_grad_scale"):
-            return None
-        clipped = {id(p) for p in params if p.grad is not None}
-        stepped = {id(p) for group in optimizer.param_groups for p in group["params"] if p.grad is not None}
-        return optimizer if clipped == stepped else None
+        return _resolve_deferring_optimizer(self, params)
 
     def _compute_global_grad_norm(self, params: list[nn.Parameter]) -> torch.Tensor:
         """COLLECTIVE. Each bucket reduces over the group that tiles its shards once. Every reduce is gated on config,
         never on which grads exist; under PP each is stage-scoped and the chain sum adds the disjoint stages."""
         device = current_device()
-        buckets = self._bucket_grad_shards(params)
+        pending_sync = getattr(self, "_pending_router_sync", None)
+        if pending_sync is not None:
+            self._pending_router_sync = None
+        try:
+            expert_divisor = _get_deferred_expert_divisor(self)
+            expert_scale = 1.0 / expert_divisor if expert_divisor > 1 else 1.0
+            topo = _resolve_norm_topology(self)
+            buckets = self._bucket_grad_shards(params)
+
+            # Compute local norms for buckets disjoint from ``other`` while any async router all-reduce is in flight.
+            tp_sq: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
+            fsdp_group: dist.ProcessGroup | None = topo.fsdp_group
+            fsdp_norm_sq: torch.Tensor | None = None
+            if self._device_mesh is not None:
+                tp_sq = (
+                    local_grad_norm_sq(buckets["tp1d"], device=device),
+                    local_grad_norm_sq(buckets["tp2d"], device=device),
+                    local_grad_norm_sq(buckets["dp"], device=device),
+                )
+            elif self._fsdp_wrapped:
+                fsdp_norm_sq = local_grad_norm_sq(buckets["fsdp_full"], device=device)
+
+            # The EP config holds the expert groups; a dense TP run has none and no expert bucket.
+            ep_cfg = self._ep_config
+            expert_norm_sq = (
+                local_grad_norm_sq(buckets["expert"], device=device, scale=expert_scale)
+                if ep_cfg is not None
+                else None
+            )
+
+            # Finish async router/replicated reduce before reading ``other`` grads or launching norm collectives.
+            if pending_sync is not None:
+                finish_sync, pending_sync = pending_sync, None
+                finish_sync()
+        finally:
+            if pending_sync is not None:
+                pending_sync()
+
         total_norm_sq = local_grad_norm_sq(buckets["other"], device=device)
+        if tp_sq is not None:
+            total_norm_sq = total_norm_sq + self._reduce_shard_norm_buckets(*tp_sq)
 
-        fsdp_group: dist.ProcessGroup | None = None
-        fsdp_norm_sq: torch.Tensor | None = None
-        if self._device_mesh is not None:
-            total_norm_sq = total_norm_sq + self._reduce_shard_norm_buckets(
-                local_grad_norm_sq(buckets["tp1d"], device=device),
-                local_grad_norm_sq(buckets["tp2d"], device=device),
-                local_grad_norm_sq(buckets["dp"], device=device),
-            )
-        elif self._fsdp_wrapped:
-            # Off the first non-expert DTensor *parameter*, which exists in identical order on every rank
-            # (unlike the first non-None grad); without one, the stage group, never a cross-stage reduce.
-            expert_ids = self._get_sharded_expert_param_ids()
-            sharded = next(
-                (
-                    p
-                    for p in self._top_level_model().parameters()
-                    if id(p) not in expert_ids and isinstance(p, DTensor)
-                ),
-                None,
-            )
-            fsdp_group = self._pp_stage_group if sharded is None else self._fsdp_shard_group(sharded.device_mesh)
-            fsdp_norm_sq = local_grad_norm_sq(buckets["fsdp_full"], device=device)
-
-        # The EP config holds the expert groups; a dense TP run has none and no expert bucket.
-        ep_cfg = self._ep_config
         if ep_cfg is not None:
-            expert_norm_sq = local_grad_norm_sq(buckets["expert"], device=device)
+            assert expert_norm_sq is not None
             if ep_cfg.expert_tp_size > 1 and ep_cfg.expert_tp_group is not None:
                 dist.all_reduce(expert_norm_sq, op=dist.ReduceOp.SUM, group=ep_cfg.expert_tp_group)
             dispatch_group = ep_cfg.dispatch_ep_group
-            if (
-                fsdp_norm_sq is not None
-                and dispatch_group is not None
-                and _same_process_group_ranks(fsdp_group, dispatch_group)
-            ):
+            if fsdp_norm_sq is not None and topo.coalesce_fsdp_ep and dispatch_group is not None:
                 # Same rank set (single-group EP, deferred-DP EP, PP+EP stage): coalesce both scalar SUMs into one.
                 pair = torch.stack((fsdp_norm_sq, expert_norm_sq))
                 dist.all_reduce(pair, op=dist.ReduceOp.SUM, group=dispatch_group)
@@ -237,28 +465,7 @@ class GradientClippingMixin:
     def _bucket_grad_shards(self, params: list[nn.Parameter]) -> dict[str, list[torch.Tensor]]:
         """Every bucket is declared so an empty one still joins its reduce: ``expert`` (EP/ETP-distributed shards),
         ``fsdp_full`` (EP-only / EP+CP FSDP2, no device mesh), the TP buckets, ``other`` (replicated)."""
-        expert_ids = self._get_sharded_expert_param_ids()
-        # Plain tensors the TP plan sharded by hand (GptOss sinks): disjoint slices, not replicas.
-        tp_sharded_plain_ids = self._tp_sharded_plain_param_ids()
-        shards: dict[str, list[torch.Tensor]] = {
-            name: [] for name in ("expert", "fsdp_full", "tp1d", "tp2d", "dp", "other")
-        }
-        for param in params:
-            grad = param.grad
-            if grad is None:
-                continue
-            is_dtensor = isinstance(grad, DTensor)
-            tp_disjoint = id(param) in tp_sharded_plain_ids
-            if id(param) in expert_ids:
-                bucket = "expert"
-            elif is_dtensor and self._device_mesh is None:
-                bucket = "fsdp_full"
-            elif is_dtensor or tp_disjoint:
-                bucket = self._sharded_grad_bucket(grad, tp_disjoint)
-            else:
-                bucket = "other"
-            shards[bucket].append(grad._local_tensor if is_dtensor else grad)
-        return shards
+        return _bucket_grad_shards_cached(self, params)
 
     @staticmethod
     def _sharded_grad_bucket(grad: torch.Tensor, tp_disjoint: bool) -> str:

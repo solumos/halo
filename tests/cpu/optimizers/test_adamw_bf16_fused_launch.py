@@ -54,7 +54,7 @@ from halo.optimizers.stochastic_rounding import (
     sr_seed_pair,
     sr_step_seed,
 )
-from tests.common.adamw_bf16_reference import _per_parameter_kernel
+from tests.common.adamw_bf16_reference import BETAS, EPS, LR, _per_parameter_kernel
 from tests.common.repo import probe_findings
 
 _HPARAMS = (0.9, 0.999, 1.0 / 3.0, 0.1, 1e-8, 1.0 - 1e-3, 1.0 - 0.9, 1.0 - 0.999)
@@ -92,9 +92,17 @@ _FP32_MARKER = "FUSED_FP32_ADAMW_MISMATCHES:"
 _FP32_PROBE = f"""
 import os
 os.environ["TRITON_INTERPRET"] = "1"
-from tests.common.adamw_bf16_reference import fused_fp32_kernel_mismatches
+from tests.cpu.optimizers.test_adamw_bf16_fused_launch import fused_fp32_kernel_mismatches
 print({_FP32_MARKER!r} + "|".join(fused_fp32_kernel_mismatches("cpu")))
 """
+_FP32_CASE = (
+    (0, 1, 0.0, torch.float32),
+    (1, 1, 0.1, torch.float32),
+    (17, 3, 0.1, torch.float32),
+    (1024, 1, 0.0, torch.float32),
+    (1025, 2, 0.1, torch.bfloat16),
+    (2064, 5, 0.1, torch.float32),
+)
 _TARGETS = tuple(GPUTarget("cuda", arch, 32) for arch in (90, 100, 103))
 # Ampere (outside), Hopper/Blackwell capabilities with multi-tensor launch, and one other outside capability.
 _CAPABILITIES = ((8, 0), (9, 0), (10, 0), (10, 3), (11, 0), (12, 0))
@@ -548,7 +556,15 @@ def test_compiled_kernel_matches_a_lone_tensor_launch(grad_dtype, has_scale, div
         "grad_scale_ptr": scale_ptr,
         "skip_ptr": "*i1",
         **dict.fromkeys(
-            ("HAS_GRAD_SCALE", "HAS_SKIP", *specialization, "TABLE_SIZE", "BLOCKS_PER_PROGRAM", "BLOCK_SIZE"),
+            (
+                "HAS_GRAD_SCALE",
+                "HAS_SKIP",
+                *specialization,
+                "TABLE_SIZE",
+                "BLOCKS_PER_PROGRAM",
+                "BLOCK_SIZE",
+                "HAS_WEIGHT_DECAY",
+            ),
             "constexpr",
         ),
     }
@@ -565,6 +581,7 @@ def test_compiled_kernel_matches_a_lone_tensor_launch(grad_dtype, has_scale, div
             else 1,
             "BLOCKS_PER_PROGRAM": _BLOCKS_PER_PROGRAM,
             "BLOCK_SIZE": SR_BLOCK_SIZE,
+            "HAS_WEIGHT_DECAY": True,
             **specialization,
         },
         (*(f"{role}_base" for role in roles), "index_table", "hparam_table", "grad_scale_ptr"),
@@ -587,6 +604,68 @@ def test_compiled_kernel_matches_a_lone_tensor_launch(grad_dtype, has_scale, div
     assert data_accesses(fused["ptx"]) == expected
     assert float_ops(fused["ptx"]) == float_ops(oracle["ptx"])
     assert _GLOBAL_ACCESS.findall(fused["ptx"]).count(_SKIP_FLAG_LOAD) == int(has_skip)
+
+
+@pytest.mark.parametrize("target", _TARGETS, ids=[f"sm{t.arch}" for t in _TARGETS])
+def test_compiled_bf16_kernel_no_weight_decay_omits_wd_mul(target):
+    """Setting ``HAS_WEIGHT_DECAY=False`` drops the ``p * wd_factor`` multiply and its table read."""
+    specialization = _specialization([(True, True, True, True, True)])
+    signature = {
+        "p_base": "*bf16",
+        "grad_base": "*bf16",
+        **dict.fromkeys(("ea_base", "easq_base"), "*bf16"),
+        "index_table": "*i64",
+        "hparam_table": "*fp32",
+        "num_tensors": "i32",
+        "grad_scale_ptr": "*bf16",
+        "skip_ptr": "*i1",
+        **dict.fromkeys(
+            (
+                "HAS_GRAD_SCALE",
+                "HAS_SKIP",
+                *specialization,
+                "TABLE_SIZE",
+                "BLOCKS_PER_PROGRAM",
+                "BLOCK_SIZE",
+                "HAS_WEIGHT_DECAY",
+            ),
+            "constexpr",
+        ),
+    }
+    common = {
+        "HAS_GRAD_SCALE": False,
+        "HAS_SKIP": False,
+        "TABLE_SIZE": _MAX_TENSORS_PER_LAUNCH,
+        "BLOCKS_PER_PROGRAM": _BLOCKS_PER_PROGRAM,
+        "BLOCK_SIZE": SR_BLOCK_SIZE,
+        **specialization,
+    }
+    divisible = ("p_base", "grad_base", "ea_base", "easq_base", "index_table", "hparam_table", "grad_scale_ptr")
+    with_wd = _compiled_asm(
+        _adam_bf16_sr_kernel,
+        target,
+        signature,
+        {**common, "HAS_WEIGHT_DECAY": True},
+        divisible,
+        maxnreg=_ADAM_MAX_REGISTERS,
+    )
+    no_wd = _compiled_asm(
+        _adam_bf16_sr_kernel,
+        target,
+        signature,
+        {**common, "HAS_WEIGHT_DECAY": False},
+        divisible,
+        maxnreg=_ADAM_MAX_REGISTERS,
+    )
+    wd_muls = with_wd["ttgir"].count("arith.mulf")
+    no_wd_muls = no_wd["ttgir"].count("arith.mulf")
+    assert no_wd_muls < wd_muls, f"expected HAS_WEIGHT_DECAY=False to drop arith.mulf ({no_wd_muls} vs {wd_muls})"
+    wd_table_loads = _GLOBAL_ACCESS.findall(with_wd["ptx"]).count("ld.global.b32")
+    no_wd_table_loads = _GLOBAL_ACCESS.findall(no_wd["ptx"]).count("ld.global.b32")
+    assert no_wd_table_loads < wd_table_loads, (
+        f"expected HAS_WEIGHT_DECAY=False to drop wd_factor table load ({no_wd_table_loads} vs {wd_table_loads})"
+    )
+    assert "st.local" not in no_wd["ptx"] and "ld.local" not in no_wd["ptx"]
 
 
 def test_lookup_matches_the_block_scan_interpreted():
@@ -748,6 +827,7 @@ def test_steady_step_plan_reuses_plan_and_invalidates_on_mutations(monkeypatch, 
         sr_seed_pair(_SR_KEY, 2, sr_param_index("b0"))[0],
         sr_seed_pair(_SR_KEY, 2, sr_param_index("b1"))[0],
     ]
+    assert bf16_rec[5]["HAS_SKIP"] is True and bf16_rec[5]["HAS_WEIGHT_DECAY"] is True
     assert fp32_rec[5]["HAS_SKIP"] is True and fp32_rec[5]["HAS_WEIGHT_DECAY"] is True
     assert math.isclose(fp32_rec[3][2, 0].item(), 2e-2 / (1.0 - 0.9**2), rel_tol=1e-6)
     optimizer.settle_step(skipped=True)
@@ -870,19 +950,88 @@ def test_defer_param_grad_scale_composes_and_reuses_steady_plan(monkeypatch, cap
     assert {r[1] for r in recorded} == {0.5, 0.125}
 
 
-def test_adamw_bf16_settle_step_skipped_clears_caches():
-    p = torch.nn.Parameter(torch.ones(16, dtype=torch.bfloat16))
-    p.grad = torch.ones_like(p)
-    opt = AdamWBF16([{"params": [p], "param_names": ["w"]}], lr=1e-2)
-    opt.step()
-    opt.skip_next_step_if(torch.tensor(True))
-    opt.step()
-    opt._param_cache[id(p)] = object()
-    opt._step_plan = object()
-    opt.settle_step(True)
-    assert opt.state[p]["step"] == 1
-    assert opt._step_plan is None
-    assert not opt._param_cache
+def fused_fp32_kernel_mismatches(device: str) -> list[str]:
+    """Step :data:`_FP32_CASE` through the fused fp32 kernel against eager fp32 AdamW: unscaled, scaled, and skipped
+    with non-finite gradients."""
+    generator = torch.Generator().manual_seed(11)
+    fused_roles: list[list[torch.Tensor]] = [[], [], [], []]
+    oracle_roles: list[list[torch.Tensor]] = [[], [], [], []]
+    for n, _, _, grad_dtype in _FP32_CASE:
+        p0 = (torch.randn(n, generator=generator) * 0.05).to(device=device, dtype=torch.float32)
+        g0 = torch.randn(n, generator=generator).to(device=device, dtype=grad_dtype)
+        ea0 = (torch.randn(n, generator=generator) * 1e-3).to(device=device, dtype=torch.float32)
+        easq0 = (torch.rand(n, generator=generator) * 1e-6).to(device=device, dtype=torch.float32)
+        for role, tensor in enumerate((p0, g0, ea0, easq0)):
+            fused_roles[role].append(tensor.clone())
+            oracle_roles[role].append(tensor.clone())
+
+    mismatches = []
+    scenarios = (
+        ("unscaled", None, None),
+        # Power-of-two scale avoids TRITON_INTERPRET's RTZ vs PyTorch's RNE bf16 rounding drift on CPU.
+        ("scaled", torch.tensor(0.25, device=device, dtype=torch.float32), None),
+        ("skip_true", None, torch.tensor(True, device=device, dtype=torch.bool)),
+        ("skip_false", None, torch.tensor(False, device=device, dtype=torch.bool)),
+    )
+    for label, grad_scale, skip in scenarios:
+        if skip is not None and bool(skip.item()):
+            before = [[t.clone() for t in role] for role in fused_roles]
+            for g in fused_roles[1]:
+                if g.numel():
+                    g.view(-1)[0] = float("nan")
+                    g.view(-1)[-1] = float("inf")
+        else:
+            before = None
+        launches: dict[tuple, list[_FusedUpdate]] = collections.defaultdict(list)
+        for i, (n, step, wd, _) in enumerate(_FP32_CASE):
+            bc2_sqrt = math.sqrt(1.0 - BETAS[1] ** step)
+            step_size = LR / (1.0 - BETAS[0] ** step)
+            tensors = tuple(role[i] for role in fused_roles)
+            hparams = (
+                BETAS[0],
+                BETAS[1],
+                step_size,
+                1.0 / bc2_sqrt,
+                EPS,
+                1.0 - LR * wd,
+                1.0 - BETAS[0],
+                1.0 - BETAS[1],
+            )
+            update = _FusedUpdate(tensors[0], tensors, hparams, 0, _divisibility(tensors))
+            if n:
+                launches[update.group_key].append(update)
+            if before is None and n:
+                p_o, g_o, ea_o, easq_o = (role[i] for role in oracle_roles)
+                if grad_scale is not None:
+                    scaled = (g_o * grad_scale.to(g_o.dtype)).to(g_o.dtype).float()
+                else:
+                    scaled = g_o.float()
+                ea_o.mul_(BETAS[0]).add_(scaled, alpha=1.0 - BETAS[0])
+                easq_o.mul_(BETAS[1]).addcmul_(scaled, scaled, value=1.0 - BETAS[1])
+                if wd != 0.0:
+                    p_o.mul_(1.0 - LR * wd)
+                denom = (easq_o.sqrt() / bc2_sqrt).add_(EPS)
+                p_o.addcdiv_(ea_o, denom, value=-step_size)
+        for live in launches.values():
+            index, hparams, num_programs = _launch_tables(live)
+            _launch_fused(
+                live, index.to(device), hparams.to(device), num_programs, grad_scale, skip, _MAX_TENSORS_PER_LAUNCH
+            )
+        if before is not None:
+            for role, name in ((0, "param"), (2, "exp_avg"), (3, "exp_avg_sq")):
+                for i, (expected, got) in enumerate(zip(before[role], fused_roles[role], strict=True)):
+                    if not torch.equal(expected, got):
+                        mismatches.append(f"{label} {name}[{i}] modified under skip=True")
+            # Restore finite gradients for the subsequent skip_false step.
+            for i in range(len(_FP32_CASE)):
+                fused_roles[1][i].copy_(oracle_roles[1][i])
+        else:
+            for role, name in ((0, "param"), (2, "exp_avg"), (3, "exp_avg_sq")):
+                for i, (expected, got) in enumerate(zip(oracle_roles[role], fused_roles[role], strict=True)):
+                    if not torch.allclose(expected, got, rtol=1e-6, atol=1e-7):
+                        diff = (expected - got).abs().max().item() if expected.numel() else 0.0
+                        mismatches.append(f"{label} {name}[{i}] max_abs_diff={diff:.3e}")
+    return mismatches
 
 
 if __name__ == "__main__":

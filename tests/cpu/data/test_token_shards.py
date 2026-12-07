@@ -5,6 +5,7 @@ document separator trained where the tokenizer pads with it; the empty files a t
 files held at their cap; a file cut short under the run, told apart from a read cut short; an S3 folder fetched once and
 a changed prefix refused, not replaced; and every refusal of a folder that cannot be read as written."""
 
+import hashlib
 import os
 import pickle
 import re
@@ -215,6 +216,21 @@ def test_the_content_digest_follows_the_tokens_and_boundaries_not_the_sizes(tmp_
     assert [boundaries[index]["input_ids"] for index in range(len(boundaries))] == [
         first[index]["input_ids"] for index in range(len(first))
     ]
+
+
+def test_verify_token_ids_below_and_single_doc_window_digest(tmp_path):
+    """Single-document windows match manual blake2b digest and out-of-vocab ids raise."""
+    folder = write_token_folder(tmp_path / "single", {"a.ds": [[10, 20, 30, 40, 50, 60]]}, token_bytes=2)
+    shards = TokenShards(folder, 3)
+    assert shards[0] == {"input_ids": [10, 20, 30], "labels": [10, 20, 30], "seq_lengths": [3]}
+    shards.verify_token_ids_below(61)
+    with pytest.raises(ValueError, match="holds token id 60, past the model's vocabulary of 60"):
+        shards.verify_token_ids_below(60)
+    hasher = hashlib.blake2b(digest_size=8)
+    for row in (shards[0], shards[1]):
+        hasher.update(np.asarray(row["input_ids"], dtype="<u8").tobytes())
+        hasher.update(np.asarray(row["seq_lengths"], dtype="<u8").tobytes())
+    assert shards.content_digest() == hasher.hexdigest()
 
 
 def _large_folder(tmp_path, files: int = 3, tokens: int = 1 << 18):

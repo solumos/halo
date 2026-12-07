@@ -55,7 +55,7 @@ On save, gate/up shards are all-gathered, concatenated back into contiguous halv
 
 Liger upstream ships no `mistral4` applier; Halo covers `mistral4` from its own spec in `halo/model_loading/liger/family_specs.py`. A `mistral3` checkpoint resolves through its text tower: this spec for a `mistral4` tower, upstream's `mistral` applier for a Mistral Small 3.x one.
 
-With `use_liger_kernel: true` it swaps `Mistral4RMSNorm` for torch's fused `F.rms_norm` (`rms_norm_kernel="native"`) and `Mistral4MLP` for Halo's fused SwiGLU, and enables fused linear cross-entropy (`flce_default=True`) on both `Mistral4ForCausalLM` and the `Mistral3ForConditionalGeneration` wrapper head (`WRAPPER_CAUSAL_LM_HEADS`).
+With `use_liger_kernel: true` it swaps `Mistral4RMSNorm` for `native_rms_norm_forward` (`rms_norm_kernel="native"`, backed on CUDA by the single-pass Triton Llama-mode RMSNorm in `halo/kernels/rms_norm.py`, plus fused `residual + attn_out` + `post_attention_layernorm` in `Mistral4DecoderLayer`; set `HALO_TRITON_LLAMA_RMS_NORM=0` to fall back to `F.rms_norm`), swaps `Mistral4MLP` for Halo's fused SwiGLU, and enables sync-free fused linear cross-entropy (`flce_default=True`, 512 MiB / 1024 MiB on >=140 GiB GPUs 128-aligned balanced chunks with hoisted `fp32_non_ep_params` weight cast and active-row compaction for ignored labels) on both `Mistral4ForCausalLM` and the `Mistral3ForConditionalGeneration` wrapper head (`WRAPPER_CAUSAL_LM_HEADS`).
 
 RoPE stays unfused, as Liger's `liger_rotary_pos_emb` does not model YaRN with the llama-4 logarithmic scale. The spec leaves `rope` off, and `rope: true` in `liger_kernel_config` raises `NotImplementedError`.
 

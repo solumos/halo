@@ -15,7 +15,7 @@ static inline void *alloc_pack_buf(size_t nbytes) {
 #if defined(__linux__) && defined(MADV_HUGEPAGE)
     if (nbytes >= (2u << 20)) {
         void *ptr = NULL;
-        if (posix_memalign(&ptr, 65536u, nbytes) != 0) return NULL;
+        if (posix_memalign(&ptr, 2u << 20, nbytes) != 0) return NULL;
         (void)madvise(ptr, nbytes, MADV_HUGEPAGE);
         return ptr;
     }

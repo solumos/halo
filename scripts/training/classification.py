@@ -8,15 +8,22 @@ under the wrapper layout."""
 
 import logging
 
+import pyarrow as pa
+import pyarrow.compute as pc
 import torch.distributed as dist
-from datasets import DatasetDict
+from datasets import Dataset, DatasetDict, Value
 from transformers import AutoModelForSequenceClassification
 
 from halo.config_validation import reject_non_default_args, reject_unsupported_args
 from halo.configs.classification import ClassificationConfig, ClassificationScriptArguments
 from halo.configs.parallelism_arguments import ParallelismArguments
 from halo.configs.script_arguments import ModelArguments
-from halo.data.chat_render import render_chat_template, tokenize_rendered
+from halo.data.chat_render import (
+    render_chat_template,
+    resolve_template_conversation,
+    tokenize_rendered,
+    tokenize_rendered_batch,
+)
 from halo.data.conversation import (
     chat_template_kwargs,
     reject_image_content,
@@ -55,6 +62,7 @@ logger = logging.getLogger(__name__)
 
 # A "no label" row, in the stringified form labels_in_split gives every label.
 NO_LABEL_SENTINEL = "-1"
+_LABELS_TAKE_CHUNK_ROWS = 65536
 
 # An eval split may hold a class train lacks, and a split the run never reads still counts, so the head does not change
 # shape with the eval setting.
@@ -113,6 +121,94 @@ def tokenize_classification_row(
     return tokenized
 
 
+def _is_plain_string_conversation(prompt) -> bool:
+    return isinstance(prompt, list) and all(
+        isinstance(message, dict) and isinstance(message.get("content"), str) for message in prompt
+    )
+
+
+def tokenize_classification_batch(
+    batch: dict[str, list],
+    *,
+    tokenizer,
+    max_length: int,
+    label_to_id: dict[str, int],
+    is_multi_label: bool,
+    text_field: str | None = None,
+    tools_field: str | None = None,
+    reasoning_effort_field: str | None = None,
+) -> dict[str, list]:
+    """Batched equivalent of :func:`tokenize_classification_row` using batched Jinja rendering and
+    :func:`tokenize_rendered_batch`."""
+    if "prompt" in batch:
+        n_rows = len(batch["prompt"])
+        raw_prompts = batch["prompt"]
+    elif text_field and text_field in batch:
+        n_rows = len(batch[text_field])
+        raw_prompts = None
+    else:
+        n_rows = len(next(iter(batch.values()), ()))
+        raw_prompts = None
+    if n_rows == 0:
+        return {}
+
+    raw_texts = batch[text_field] if (text_field and text_field in batch) else None
+    prompts = []
+    for idx in range(n_rows):
+        prompt = resolve_json_value(raw_prompts[idx]) if raw_prompts is not None else None
+        if prompt is None and raw_texts is not None:
+            prompt = [{"role": "user", "content": raw_texts[idx]}]
+        if not _is_plain_string_conversation(prompt):
+            reject_image_content(prompt, "classification field 'prompt'")
+        prompts.append(prompt)
+
+    texts: list[str] | None = None
+    if tools_field is None and reasoning_effort_field is None:
+        resolved = [resolve_template_conversation(tokenizer, prompt, with_tools=False) for prompt in prompts]
+        try:
+            rendered = tokenizer.apply_chat_template(resolved, tokenize=False, add_generation_prompt=False)
+            if isinstance(rendered, list) and len(rendered) == n_rows and all(isinstance(t, str) for t in rendered):
+                texts = rendered
+        except Exception:
+            texts = None
+    if texts is None:
+        batch_keys = tuple(batch.keys())
+        texts = [
+            render_chat_template(
+                tokenizer,
+                prompts[idx],
+                **chat_template_kwargs(
+                    {k: batch[k][idx] for k in batch_keys},
+                    interleaved_thinking=False,
+                    tools_field=tools_field,
+                    reasoning_effort_field=reasoning_effort_field,
+                ),
+            )
+            for idx in range(n_rows)
+        ]
+
+    encoded_batch = tokenize_rendered_batch(tokenizer, texts, truncation=True, max_length=max_length)
+    out: dict[str, list] = {key: [enc[key] for enc in encoded_batch] for key in encoded_batch[0]}
+
+    if "label" in batch:
+        if is_multi_label:
+            num_labels = len(label_to_id)
+            encoded_labels = []
+            for row_labels in batch["label"]:
+                ids = [0.0] * num_labels
+                for label in row_labels:
+                    key = str(label)
+                    if key == NO_LABEL_SENTINEL:
+                        continue
+                    ids[label_to_id[key]] = 1.0
+                encoded_labels.append(ids)
+            out["label"] = encoded_labels
+        else:
+            out["label"] = [label_to_id[str(label)] for label in batch["label"]]
+
+    return out
+
+
 def require_prompt_or_text_column(train_columns: list[str], text_field: str | None) -> None:
     """Config-time check: the failure would otherwise be a per-row ``KeyError`` in the dataset map, post-load."""
     if "prompt" in train_columns or (text_field and text_field in train_columns):
@@ -150,16 +246,63 @@ def reject_read_splits_without_labels(ds, used_splits) -> None:
     reject_across_ranks(_label_column_problem(ds, used_splits), "Checking the label column", ValueError)
 
 
+def _list_column_unique_labels_fast(split_ds: Dataset) -> list[str] | None:
+    """C++ SIMD unique values for a plain-Value multi-label list column; ``None`` falls back to Python."""
+    if not isinstance(split_ds, Dataset) or split_ds._format_type is not None:
+        return None
+    label_feat = (split_ds.features or {}).get("label")
+    elem_feat = (
+        label_feat[0]
+        if isinstance(label_feat, (list, tuple)) and len(label_feat) == 1
+        else getattr(label_feat, "feature", None)
+    )
+    if type(elem_feat) is not Value:
+        return None
+    col = split_ds.data.column("label")
+    if not (pa.types.is_list(col.type) or pa.types.is_large_list(col.type)):
+        return None
+    try:
+        seen: set[str] = set()
+        if split_ds._indices is None:
+            chunks = [col]
+        else:
+            idx_col = split_ds._indices.column(0)
+            chunks = [
+                col.take(idx_col.slice(start, _LABELS_TAKE_CHUNK_ROWS))
+                for start in range(0, len(idx_col), _LABELS_TAKE_CHUNK_ROWS)
+            ]
+        for chunk in chunks:
+            if chunk.null_count:
+                return None
+            flat = pc.list_flatten(chunk)
+            if len(flat) == 0:
+                continue
+            if pa.types.is_null(flat.type):
+                seen.add("None")
+                continue
+            if flat.null_count:
+                seen.add("None")
+            for val in pc.unique(pc.drop_null(flat)).to_pylist():
+                seen.add(str(val))
+        return list(seen)
+    except (pa.ArrowCapacityError, pa.ArrowNotImplementedError):
+        return None
+
+
 def labels_in_split(raw_dataset, split="train") -> list[str]:
     """Empty for an empty split, since a rowless rank on a pre-sharded eval split must still join the label gather, and
     for a split with no label column, which only one the run does not read gets this far with."""
-    if len(raw_dataset[split]) == 0 or "label" not in raw_dataset[split].column_names:
+    split_ds = raw_dataset[split]
+    if len(split_ds) == 0 or "label" not in split_ds.column_names:
         return []
-    if isinstance(raw_dataset[split]["label"][0], list):
-        label_list = [label for sample in raw_dataset[split]["label"] for label in sample]
+    fast_multi = _list_column_unique_labels_fast(split_ds)
+    if fast_multi is not None:
+        return fast_multi
+    if isinstance(split_ds["label"][0], list):
+        label_list = [label for sample in split_ds["label"] for label in sample]
         label_list = list(set(label_list))
     else:
-        label_list = raw_dataset[split].unique("label")
+        label_list = split_ds.unique("label")
     label_list = [str(label) for label in label_list]
     return label_list
 
@@ -299,9 +442,9 @@ def main():
     # Only the splits the run reads are tokenized; an unread one may hold rows no class id covers.
     ds = coordinated_map(
         DatasetDict({split: ds[split] for split in used_splits}),
-        tokenize_classification_row,
+        tokenize_classification_batch,
         num_proc=resolve_map_num_proc(classification_config.dataset_num_proc),
-        batched=False,
+        batched=True,
         desc="Preprocessing dataset for classification",
         fn_kwargs={
             "tokenizer": tokenizer,

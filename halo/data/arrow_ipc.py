@@ -119,17 +119,38 @@ def write_arrow_ipc_split(
         num_files = 1
 
     filenames = [f"data-{i:05d}-of-{num_files:05d}.arrow" for i in range(num_files)]
-    groups = [
-        batches[(i * len(batches)) // num_files : ((i + 1) * len(batches)) // num_files] for i in range(num_files)
-    ]
+    if num_files == 1:
+        groups = [batches]
+    else:
+        batch_bytes = [b.nbytes for b in batches]
+        rem_bytes = sum(batch_bytes)
+        groups = []
+        cursor = 0
+        n_batches = len(batches)
+        for file_idx in range(num_files):
+            rem_files = num_files - file_idx
+            if rem_files == 1:
+                groups.append(batches[cursor:])
+                break
+            target = (rem_bytes + rem_files - 1) // rem_files
+            start = cursor
+            acc = 0
+            while cursor < n_batches - (rem_files - 1):
+                acc += batch_bytes[cursor]
+                cursor += 1
+                if acc >= target:
+                    break
+            groups.append(batches[start:cursor])
+            rem_bytes = max(0, rem_bytes - acc)
 
     def _write_file(item: tuple[int, list[pa.RecordBatch]]) -> int:
         idx, group = item
         path = os.path.join(split_dir, filenames[idx])
-        with pa.OSFile(path, "wb") as sink, pa.ipc.new_stream(sink, schema) as writer:
-            for batch in group:
-                writer.write_batch(batch)
-        return os.path.getsize(path)
+        with pa.OSFile(path, "wb") as sink:
+            with pa.ipc.new_stream(sink, schema) as writer:
+                for batch in group:
+                    writer.write_batch(batch)
+            return int(sink.tell())
 
     if num_files == 1:
         total_arrow_bytes = _write_file((0, groups[0]))
@@ -165,7 +186,8 @@ def write_arrow_ipc_split(
     with open(state_path, "w", encoding="utf-8") as handle:
         json.dump(state, handle, indent=2, sort_keys=True)
 
-    return sum(os.path.getsize(os.path.join(split_dir, f)) for f in os.listdir(split_dir))
+    info_path = os.path.join(split_dir, "dataset_info.json")
+    return total_arrow_bytes + os.path.getsize(info_path) + os.path.getsize(state_path)
 
 
 def save_dataset_fast(dataset: Dataset, output_dir: str, *, num_workers: int | None = None) -> None:

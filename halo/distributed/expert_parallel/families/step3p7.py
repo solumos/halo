@@ -18,6 +18,7 @@ class EPStep3p7MoELayer(EPGroupLimitedMoELayerBase):
 
     HF_MODULE_NAMES = ("Step3p7SparseMoeBlock",)
     FAMILY = STEP3P7
+    _SUPPORTS_COMBINE_REPLAY_SKIP = True
 
     # ``Step3p7TopKRouter`` renormalizes unconditionally with no floor, and nothing declares ``norm_topk_prob`` or a
     # group knob, so the shared body runs as plain top-k. ``routed_scaling_factor``, which upstream applies to the

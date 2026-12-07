@@ -76,6 +76,11 @@ _PREFETCH_MIN_TOKENS = 64
 # Minimum routed tokens per local expert before chaining a paired next-bank prefetch ahead of ``F.grouped_mm``:
 # below this threshold the GEMM is HBM-bound rather than TensorCore-bound, so overlapping adds memory contention.
 _CHAINED_PREFETCH_MIN_TOKENS_PER_EXPERT = 1024
+_CHUNKED_RESCUE_MIN_EXPERTS = 8
+_CHUNKED_RESCUE_DEFAULT_CHUNKS = 4
+_CHUNKED_RESCUE_ULTRA_CHUNKS = 8
+_CHUNKED_RESCUE_HEADROOM_FLOOR_BYTES = 512 * 1024 * 1024
+_CHUNKED_RESCUE_CHUNK_FLOOR_BYTES = 256 * 1024 * 1024
 
 # (format, K) of the CUDA banks already reported on the eager path.
 _eager_cuda_banks_warned: set[tuple[QuantFormat, int]] = set()
@@ -142,7 +147,8 @@ class _PersistentEntry:
 @dataclass(frozen=True)
 class FrozenExpertBank:
     """``data``: ``[E, N, K/2]`` uint8 nibbles (NVFP4) or ``[E, N, K]`` e4m3 (MXFP8); ``scales``: one per block along
-    ``K``; ``global_scale``: NVFP4's fp32 per-expert scale ``[E]``."""
+    ``K``; ``global_scale``: NVFP4's fp32 scale per expert, ``[E]``, or per expert and row group, ``[E, G]``, which
+    splits each expert's ``N`` rows into ``G`` equal groups in order (a fused gate/up's two halves)."""
 
     quant_format: QuantFormat
     data: torch.Tensor
@@ -153,9 +159,20 @@ class FrozenExpertBank:
         if self.quant_format not in ("nvfp4", "mxfp8"):
             raise ValueError(f"frozen expert banks hold nvfp4 or mxfp8, got {self.quant_format!r}")
         expected_scales = (*self.data.shape[:-1], self.in_features // FORMAT_BLOCK_SIZE[self.quant_format])
-        expected_global = (self.num_experts,) if self.quant_format == "nvfp4" else None
         actual_global = None if self.global_scale is None else tuple(self.global_scale.shape)
-        if tuple(self.scales.shape) != expected_scales or actual_global != expected_global:
+        if self.quant_format == "mxfp8":
+            global_ok, expected_global = actual_global is None, "none"
+        else:
+            global_ok = (
+                actual_global is not None
+                and actual_global[:1] == (self.num_experts,)
+                and (
+                    len(actual_global) == 1
+                    or (len(actual_global) == 2 and actual_global[1] > 0 and self.out_features % actual_global[1] == 0)
+                )
+            )
+            expected_global = f"[{self.num_experts}] or [{self.num_experts}, G] with G dividing {self.out_features}"
+        if tuple(self.scales.shape) != expected_scales or not global_ok:
             raise ValueError(
                 f"{self.quant_format} bank of data {list(self.data.shape)} needs scales {list(expected_scales)} and "
                 f"global scale {expected_global}, got {list(self.scales.shape)} and {actual_global}"
@@ -218,10 +235,15 @@ class FrozenExpertBank:
                     axis=-1,
                     packed=packed,
                     pow2_scale=not packed,
-                    global_scale=None if self.global_scale is None else self.global_scale[lo:hi].view(-1, 1, 1),
+                    global_scale=None if self.global_scale is None else self._row_global_scale(lo, hi),
                 )
                 out[lo - start : hi - start] = dequantize(chunk)
         return out
+
+    def _row_global_scale(self, start: int, end: int) -> torch.Tensor:
+        """Experts ``[start, end)``'s global scale per output row, ``[E, N, 1]``, as the eager dequant broadcasts it."""
+        scale = self.global_scale[start:end].reshape(end - start, -1, 1)
+        return scale.repeat_interleave(self.out_features // scale.shape[1], dim=1)
 
 
 def warm_fused_dequant_kernels(banks: Iterable[FrozenExpertBank]) -> None:
@@ -239,15 +261,18 @@ def build_frozen_banks(
     experts: nn.Module, slots: Sequence[FrozenExpertSlot], start: int, end: int, *, already_sharded: bool
 ) -> dict[str, FrozenExpertBank]:
     """Experts ``[start, end)`` of the container the load filled per ``slots``, one bank per projection keyed by its
-    weight name; ``already_sharded`` when the container holds only this rank's experts."""
+    weight name; ``already_sharded`` when the container holds only this rank's experts. An NVFP4 bank's global scale
+    is the stored one, divided by the slot's denominator where the release stores one."""
     rows = slice(None) if already_sharded else slice(start, end)
     banks = {}
     for slot in slots:
         data, scales = experts._buffers[slot.weight], experts._buffers[slot.scale]
         global_scale = None
         if data.dtype == torch.uint8:
-            amax = experts._buffers[slot.amax][rows]
-            global_scale = (amax.float() / experts._buffers[slot.denominator].float()).contiguous()
+            global_scale = experts._buffers[slot.global_scale][rows].float()
+            if slot.global_denominator is not None:
+                global_scale = global_scale / experts._buffers[slot.global_denominator].float()
+            global_scale = global_scale.contiguous()
         quant_format = "nvfp4" if data.dtype == torch.uint8 else "mxfp8"
         banks[slot.weight] = FrozenExpertBank(
             quant_format, data[rows].contiguous(), scales[rows].contiguous(), global_scale
@@ -1204,13 +1229,6 @@ def clear_prefetched_frozen_bank(device: torch.device | None = None) -> None:
     for entry in evicted:
         if entry is not None:
             entry[6].wait_event(entry[5])
-
-
-_CHUNKED_RESCUE_MIN_EXPERTS = 8
-_CHUNKED_RESCUE_DEFAULT_CHUNKS = 4
-_CHUNKED_RESCUE_ULTRA_CHUNKS = 8
-_CHUNKED_RESCUE_HEADROOM_FLOOR_BYTES = 512 * 1024 * 1024
-_CHUNKED_RESCUE_CHUNK_FLOOR_BYTES = 256 * 1024 * 1024
 
 
 def _can_chunk_frozen_bank_mm(mat_a: torch.Tensor, offs: torch.Tensor | None, bank: FrozenExpertBank) -> bool:

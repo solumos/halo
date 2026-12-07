@@ -43,6 +43,7 @@ from halo.models.attention.selection import (
     is_flash_attn_implementation,
     verify_live_sinks_carried,
 )
+from halo.models.families.gemma4 import apply_gemma4_patches
 from halo.models.families.gpt_oss import apply_gpt_oss_patches
 from halo.models.families.inkling2 import apply_inkling2_patches
 from halo.models.families.mistral4 import apply_mistral4_patches
@@ -195,6 +196,9 @@ def apply_family_patches(model_config, attn_implementation: str | None) -> str |
         patch_transformers_flash_unpad_memo()
         patch_transformers_flash_posids_memo()
         patch_transformers_flash_varlen_int_seqlen()
+    # Else RoPE runs eager rotate_half + cat + separate transpose copies across every attention layer.
+    if model_type_matches(model_config, "gemma4"):
+        apply_gemma4_patches()
     # Else FA3/FA4 run their sink kernels on neutralized sinks and load_balancing_loss_func runs per-layer loops
     # (or Liger's F.one_hot) on every step.
     if model_type_matches(model_config, "gpt_oss"):

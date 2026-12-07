@@ -9,3 +9,5 @@ from halo.models.moe.family_specs import QWEN4_EXP
 class EPQwen4ExpMoELayer(EPQwen3NextMoELayer):
     HF_MODULE_NAMES = ("Qwen4ExpTextSparseMoeBlock",)
     FAMILY = QWEN4_EXP
+    # Overrides EPQwen3_5MoELayer: Qwen4Exp applies learned hyper-connection injection gates to the MoE output.
+    _SUPPORTS_COMBINE_REPLAY_SKIP = False

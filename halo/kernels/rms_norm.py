@@ -27,7 +27,7 @@ _MIN_SAME_DTYPE_TRITON_BYTES = 48 * 1024 * 1024
 _MIN_SAME_DTYPE_LLAMA_TRITON_BYTES = 32 * 1024 * 1024
 _MIN_SAME_DTYPE_LLAMA_NO_GRAD_BYTES = 16 * 1024 * 1024
 # Fused residual-add + RMSNorm saves a full residual R+W pass and 5+ launches, winning from T >= 1024 (8 MiB @ H=4096)
-# in llama mode and T >= 8192 (40 MiB @ H=2880) in same-dtype gemma mode where C++ F.rms_norm beats Triton below 40 MiB.
+# in llama mode and T >= 8192 (40 MiB @ H=2880) in same-dtype gemma mode where host autograd overhead dominates below 40 MiB.
 _MIN_SAME_DTYPE_RES_NORM_BYTES = 8 * 1024 * 1024
 _MIN_SAME_DTYPE_GEMMA_RES_NORM_BYTES = 40 * 1024 * 1024
 _TRITON_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
@@ -150,27 +150,26 @@ def _residual_add_rms_norm_fwd_kernel(
     off = row * hidden + cols
     x_dtype = res_out_ptr.dtype.element_ty
     y_dtype = norm_out_ptr.dtype.element_ty
+    inv_hidden = (1.0 / BLOCK_H) if EVEN_H else (1.0 / hidden)
     if EVEN_H:
         r = tl.load(res_ptr + off, eviction_policy="evict_first").to(tl.float32)
         d = tl.load(delta_ptr + off, eviction_policy="evict_first").to(tl.float32)
+        w = tl.load(w_ptr + cols).to(tl.float32)
     else:
         mask = cols < hidden
         r = tl.load(res_ptr + off, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
         d = tl.load(delta_ptr + off, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+        w = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
     res_val = (r + d).to(x_dtype)
-    # Store res_out immediately before tl.sum to free registers and overlap the write with the reduction.
+    # Store res_out with evict_first before tl.sum to overlap the write with reduction while keeping norm_out L2-hot.
     if EVEN_H:
-        tl.store(res_out_ptr + off, res_val)
+        tl.store(res_out_ptr + off, res_val, eviction_policy="evict_first")
     else:
-        tl.store(res_out_ptr + off, res_val, mask=mask)
+        tl.store(res_out_ptr + off, res_val, mask=mask, eviction_policy="evict_first")
     x = res_val.to(tl.float32)
-    rstd = tl.math.rsqrt(tl.sum(x * x, axis=0) / hidden + eps)
+    rstd = tl.math.rsqrt(tl.sum(x * x, axis=0) * inv_hidden + eps)
     if SAVE_RSTD:
         tl.store(rstd_ptr + row, rstd)
-    if EVEN_H:  # noqa: SIM108
-        w = tl.load(w_ptr + cols).to(tl.float32)
-    else:
-        w = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
     if OFFSET_ONE:
         w = w + 1.0
     if LLAMA_CAST:
@@ -218,6 +217,7 @@ def _rms_norm_bwd_1d_kernel(
     if OFFSET_ONE:
         w = w + 1.0
     dw_acc = tl.zeros([BLOCK_H], dtype=tl.float32)
+    inv_hidden = (1.0 / BLOCK_H) if EVEN_H else (1.0 / hidden)
     start_row = pid * rows_per_cta
     end_row = tl.minimum(start_row + rows_per_cta, n_rows)
     for row in range(start_row, end_row):
@@ -247,7 +247,7 @@ def _rms_norm_bwd_1d_kernel(
         if COMPUTE_DX:
             m = dy * w
             dot = tl.sum(m * x, axis=0)
-            dx = (rstd * (m - x * (rstd * rstd * dot / hidden))).to(x_raw.dtype)
+            dx = (rstd * (m - x * (rstd * rstd * dot * inv_hidden))).to(x_raw.dtype)
             if HAS_D_RES:
                 dx = (dx.to(tl.float32) + dres_raw.to(tl.float32)).to(x_raw.dtype)
             if EVEN_H:
@@ -594,14 +594,14 @@ def _reduce_dw_part_kernel(
         tl.store(out_dw_ptr + cols, out, mask=col_mask)
 
 
-def _reduce_dw_part(dw_part: torch.Tensor, out_dtype: torch.dtype) -> torch.Tensor:
+def reduce_dw_part(dw_part: torch.Tensor, out_dtype: torch.dtype) -> torch.Tensor:
     """Sum ``dw_part [n_ctas, width]`` in fp32 and cast to ``out_dtype`` in one launch."""
     n_ctas, width = dw_part.shape
     if n_ctas == 1:
         row0 = dw_part[0]
         return row0 if row0.dtype == out_dtype else row0.to(out_dtype)
     out = torch.empty((width,), device=dw_part.device, dtype=out_dtype)
-    block_w = 32
+    block_w, num_warps = (16, 2) if width >= 1024 else (32, 4)
     gx = (width + block_w - 1) // block_w
     dev_idx = (dw_part.device.index or 0) if dw_part.device.type == "cuda" else -1
     align_or = ((dw_part.data_ptr() | out.data_ptr()) & 15) | ((n_ctas | width) >> 31)
@@ -615,7 +615,7 @@ def _reduce_dw_part(dw_part: torch.Tensor, out_dtype: torch.dtype) -> torch.Tens
             dev_idx,
             align_or,
             runtime_args,
-            {"BLOCK_R": 64, "BLOCK_W": block_w, "EVEN_W": (width % block_w) == 0, "num_warps": 4},
+            {"BLOCK_R": 64, "BLOCK_W": block_w, "EVEN_W": (width % block_w) == 0, "num_warps": num_warps},
         )
     return out
 
@@ -932,7 +932,7 @@ class _FusedRMSNorm(torch.autograd.Function):
                     },
                 )
         out_dx = dx if compute_dx else None
-        out_dw = _reduce_dw_part(dw_part, w.dtype) if compute_dw else None
+        out_dw = reduce_dw_part(dw_part, w.dtype) if compute_dw else None
         return out_dx, out_dw, None, None, None, None
 
 
@@ -1146,7 +1146,7 @@ class _ResidualAddRmsNorm(torch.autograd.Function):
                 },
             )
         d_total = dx if compute_dx else None
-        out_dw = _reduce_dw_part(dw_part, w.dtype) if compute_dw else None
+        out_dw = reduce_dw_part(dw_part, w.dtype) if compute_dw else None
         return (
             (d_total if d_total.dtype == ctx.res_dtype else d_total.to(ctx.res_dtype))
             if (d_total is not None and ctx.needs_input_grad[0])
@@ -1326,7 +1326,7 @@ class _DualLlamaRmsNormSplit(torch.autograd.Function):
         dy_rot2d, dy_rot_stride = _as_strided_2d(grad_rot) if has_drot else (x2d, x_row_stride)
         block_q, block_kv, block_rot, num_warps = _dual_split_launch_shape(d_q, d_kv, d_rot)
         compute_any_dw = compute_dw_q or compute_dw_kv
-        # Cap dual_rms at 2 CTAs/SM so dw_part stays bounded and _reduce_dw_part finishes in a few iterations.
+        # Cap dual_rms at 2 CTAs/SM so dw_part stays bounded and reduce_dw_part finishes in a few iterations.
         rows_per_cta, n_ctas = _bwd_grid(x2d.device, n_rows, 1, num_warps, compute_any_dw, max_ctas_per_sm=2)
         dx = torch.empty(ctx.in_shape, device=x2d.device, dtype=x2d.dtype) if compute_dx else x2d
         dw_part = torch.empty((n_ctas, d_q + d_kv), device=x2d.device, dtype=torch.float32) if compute_any_dw else x2d
@@ -1426,11 +1426,11 @@ class _DualLlamaRmsNormSplit(torch.autograd.Function):
         out_dw_kv: torch.Tensor | None = None
         if compute_any_dw:
             if compute_dw_q and compute_dw_kv and wq.dtype == wkv.dtype:
-                dw_sum = _reduce_dw_part(dw_part, wq.dtype)
+                dw_sum = reduce_dw_part(dw_part, wq.dtype)
                 out_dw_q = dw_sum[:d_q]
                 out_dw_kv = dw_sum[d_q:]
             else:
-                dw_sum = _reduce_dw_part(dw_part, torch.float32)
+                dw_sum = reduce_dw_part(dw_part, torch.float32)
                 if compute_dw_q:
                     out_dw_q = dw_sum[:d_q] if wq.dtype == torch.float32 else dw_sum[:d_q].to(wq.dtype)
                 if compute_dw_kv:

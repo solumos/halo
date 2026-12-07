@@ -180,6 +180,11 @@ def uses_ep_fused_wire_pad() -> bool:
     return env_flag("HALO_EP_FUSED_WIRE_PAD", True)
 
 
+def uses_ep_skip_combine_replay_cache() -> bool:
+    """Whether reentrant gradient checkpointing skips retaining ``combine`` outputs on pure-residual EP families."""
+    return env_flag("HALO_EP_SKIP_COMBINE_REPLAY_CACHE", False)
+
+
 def uses_ep_slice_mm() -> bool:
     """Whether small-local-expert grouped GEMMs dispatch contiguous per-expert ``torch.mm`` slices when ``recv_counts``
     is known on host."""
@@ -189,6 +194,31 @@ def uses_ep_slice_mm() -> bool:
 def uses_fused_moe_routing() -> bool:
     """Whether single-group ``EPGroupLimitedMoELayerBase`` routing uses the fused Triton kernel on CUDA."""
     return env_flag("HALO_FUSED_MOE_ROUTING", True)
+
+
+def uses_gemma4_fused_layer() -> bool:
+    """Whether Gemma 4 decoder layers fuse the shared-residual RMSNorms on long batches."""
+    return env_flag("HALO_FUSED_GEMMA4_LAYER", True)
+
+
+def uses_gemma4_fused_gate_up() -> bool:
+    """Whether Gemma 4 dense MLPs concatenate ``gate_proj`` and ``up_proj`` weights into one GEMM + packed GLU."""
+    return env_flag("HALO_GEMMA4_FUSED_GATE_UP", True)
+
+
+def uses_gptoss_fused_aux_loss() -> bool:
+    """Whether GptOss Switch-Transformer aux loss uses the 1-pass multi-layer Triton kernel on CUDA."""
+    return env_flag("HALO_GPTOSS_FUSED_AUX_LOSS", True)
+
+
+def uses_gptoss_fused_router() -> bool:
+    """Whether ``GptOssTopKRouter`` fuses ``topk`` + ``softmax`` in the 1-warp Triton kernel on CUDA."""
+    return env_flag("HALO_GPTOSS_FUSED_ROUTER", True)
+
+
+def uses_gptoss_residual_norm() -> bool:
+    """Whether ``GptOssDecoderLayer`` fuses ``residual + attn_out`` with ``post_attention_layernorm`` on CUDA."""
+    return env_flag("HALO_GPTOSS_RESIDUAL_NORM", True)
 
 
 def uses_fsdp_forward_prefetch() -> bool:

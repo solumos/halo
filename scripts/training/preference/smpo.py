@@ -2,14 +2,17 @@
 """Distributed SMPO training (text or VLM): reference-model-free preference training. The model class follows the
 checkpoint, the data path the run, so a multimodal checkpoint on text-only pairs keeps CP, padding_free and PP.
 
-A VLM run passes raw rows through: the trainer templates them and auto-selects ``DataCollatorForVLMSMPO``. It supports
-none of CP, PP or padding_free."""
+A VLM run pre-renders and batch-tokenizes completions here without JPEG→PNG round-trips, and the trainer auto-selects
+``DataCollatorForVLMSMPO``. It supports none of CP, PP or padding_free."""
 
 from halo.config_validation import reject_non_default_args, reject_unsupported_args
 from halo.configs.parallelism_arguments import ParallelismArguments
 from halo.configs.preference import SMPOConfig, SMPOScriptArguments
 from halo.configs.script_arguments import ModelArguments
 from halo.data.conversation import template_column_kwargs
+from halo.data.pipeline.coordinated_map import resolve_map_num_proc
+from halo.data.pipeline.preferences import PreferencePretokenizeConfig, prepare_vlm_smpo_dataset
+from halo.data.turn_markers import resolve_eos_token_ids
 from halo.entrypoints.data_setup import (
     apply_vision_options,
     load_script_datasets,
@@ -60,8 +63,8 @@ def main():
         # The trainer's VLM row render (tokenize_vlm_preference_row) templates the prompt with no template column, so a
         # declared one would never reach the template.
         reject_unsupported_args("SMPO VLM mode", **template_column_kwargs(args))
-        # The VLM collator refuses an over-length prompt instead of cutting one.
-        reject_non_default_args("SMPO VLM mode", smpo_config, "truncation_mode")
+        # The VLM collator refuses an over-length prompt instead of cutting one, and does not support padding_free.
+        reject_non_default_args("SMPO VLM mode", smpo_config, "truncation_mode", "padding_free")
 
     # Padded preference takes the shared padded-workload request (dropped under live sinks and under CP).
     policy = load_policy_model(
@@ -84,8 +87,20 @@ def main():
 
     log_model_info(model, tokenizer)
 
-    # On the VLM arm the rows reach the trainer untemplated, the empty-reply pairs dropped: the trainer
-    # normalizes and chat-templates them itself, through the processor it holds as processing_class.
+    # On the VLM arm, prepare_script_preference_data drops empty replies and prepare_vlm_smpo_dataset below pre-renders
+    # prompts and batch-tokenizes completions without JPEG→PNG round-trips so SMPOTrainer._prepare_dataset skips its map.
+    if is_vlm:
+        pretokenize = None
+    else:
+        _, max_prompt_length, max_completion_length = smpo_config.resolve_length_budget()
+        pretokenize = PreferencePretokenizeConfig(
+            mode="smpo",
+            model_config=getattr(model, "config", None),
+            generation_config=getattr(model, "generation_config", None),
+            max_prompt_length=max_prompt_length,
+            max_completion_length=max_completion_length,
+            truncation_mode=smpo_config.truncation_mode,
+        )
     train_dataset, eval_dataset, generate_callback = prepare_script_preference_data(
         args,
         smpo_config,
@@ -93,7 +108,31 @@ def main():
         tokenizer,
         is_vlm_data=is_vlm,
         generation_max_prompt_length=smpo_config.max_prompt_length,
+        pretokenize=pretokenize,
     )
+    if is_vlm:
+        _, _, max_completion_length = smpo_config.resolve_length_budget()
+        vlm_eos_ids = resolve_eos_token_ids(
+            tokenizer, getattr(model, "config", None), getattr(model, "generation_config", None)
+        )
+        vlm_num_proc = resolve_map_num_proc(smpo_config.dataset_num_proc)
+        train_dataset = prepare_vlm_smpo_dataset(
+            train_dataset,
+            processing_class,
+            max_completion_length=max_completion_length,
+            eos_token_ids=vlm_eos_ids,
+            num_proc=vlm_num_proc,
+            split_name="train",
+        )
+        if eval_dataset is not None:
+            eval_dataset = prepare_vlm_smpo_dataset(
+                eval_dataset,
+                processing_class,
+                max_completion_length=max_completion_length,
+                eos_token_ids=vlm_eos_ids,
+                num_proc=vlm_num_proc,
+                split_name="eval",
+            )
 
     callbacks = configure_balancing_and_build_callbacks(
         args, smpo_config, model, context, generate_callback=generate_callback

@@ -224,6 +224,7 @@ for return_pred in (False, True):
         predicted_tokens_stride=1,
         inv_d_ptr=loss_1d,
         inv_d_stride=0,
+        dlogits_scale_ptr=loss_1d,
         n_cols=48,
         valid_cols=48,
         ignore_index=-100,
@@ -236,6 +237,7 @@ for return_pred in (False, True):
         RETURN_TOKEN_ACCURACY=True,
         RETURN_PREDICTED_TOKENS=return_pred,
         HAS_GRADIENTS=False,
+        HAS_DLOGITS_SCALE=False,
         BLOCK_SIZE=16,
     )
     assert torch.equal(acc_1d, expected), f"return_pred={return_pred}: {acc_1d.tolist()} != {expected.tolist()}"
@@ -284,6 +286,7 @@ for bounded, single_pass, x_buf, l_buf, a_buf, p_buf, d_buf in (
         predicted_tokens_stride=1,
         inv_d_ptr=d_buf,
         inv_d_stride=1 if single_pass else 0,
+        dlogits_scale_ptr=l_buf,
         n_cols=48,
         valid_cols=44,
         ignore_index=-100,
@@ -296,6 +299,7 @@ for bounded, single_pass, x_buf, l_buf, a_buf, p_buf, d_buf in (
         RETURN_TOKEN_ACCURACY=True,
         RETURN_PREDICTED_TOKENS=False,
         HAS_GRADIENTS=True,
+        HAS_DLOGITS_SCALE=False,
         BLOCK_SIZE=16,
     )
 assert torch.equal(acc_bnd, acc_ref), f"{acc_bnd.tolist()} != {acc_ref.tolist()}"
@@ -308,6 +312,48 @@ torch.testing.assert_close(loss_sp[:7], loss_ref[:7], rtol=1e-5, atol=1e-5)
 torch.testing.assert_close(x_bnd[:7], x_ref[:7], rtol=1e-5, atol=1e-5)
 torch.testing.assert_close(x_sp[:7] * inv_d_sp[:7, None], x_ref[:7], rtol=1e-5, atol=1e-5)
 assert (x_bnd[:, 44:] == 0.0).all() and (x_sp[:, 44:] == 0.0).all()
+# Verify zero-FLOP Pass-2 dlogits_scale shift (HAS_DLOGITS_SCALE=True, HAS_SOFTCAP=False) matches scaled ref.
+x_unscaled = logits.clone()
+x_prescaled = logits.clone()
+l_unscaled, a_unscaled, p_unscaled = torch.empty(8), torch.empty(8), torch.empty(8, dtype=torch.int64)
+l_prescaled, a_prescaled, p_prescaled = torch.empty(8), torch.empty(8), torch.empty(8, dtype=torch.int64)
+d_scale_t = torch.tensor(0.125, dtype=torch.float32)
+for use_dscale, x_b, l_b, a_b, p_b in (
+    (False, x_unscaled, l_unscaled, a_unscaled, p_unscaled),
+    (True, x_prescaled, l_prescaled, a_prescaled, p_prescaled),
+):
+    _softcap_scale_ce_kernel[(8,)](
+        X_ptr=x_b,
+        X_stride=48,
+        Y_ptr=targets,
+        Y_stride=1,
+        loss_ptr=l_b,
+        loss_stride=1,
+        token_accuracy_ptr=a_b,
+        token_accuracy_stride=1,
+        predicted_tokens_ptr=p_b,
+        predicted_tokens_stride=1,
+        inv_d_ptr=l_b,
+        inv_d_stride=0,
+        dlogits_scale_ptr=d_scale_t,
+        n_cols=48,
+        valid_cols=48,
+        ignore_index=-100,
+        softcap=0.0,
+        logit_scale=1.0,
+        inv_softcap=0.0,
+        HAS_SOFTCAP=False,
+        BOUNDED_SOFTCAP=False,
+        SINGLE_PASS_UNNORM=False,
+        RETURN_TOKEN_ACCURACY=True,
+        RETURN_PREDICTED_TOKENS=False,
+        HAS_GRADIENTS=True,
+        HAS_DLOGITS_SCALE=use_dscale,
+        BLOCK_SIZE=16,
+    )
+torch.testing.assert_close(l_prescaled, l_unscaled, rtol=1e-5, atol=1e-5)
+torch.testing.assert_close(x_prescaled, x_unscaled * 0.125, rtol=1e-5, atol=1e-5)
+assert torch.equal(a_prescaled, a_unscaled)
 print("SOFTCAP_CE_TIE_PASS")
 """
     env = {**os.environ, "TRITON_INTERPRET": "1"}
@@ -340,6 +386,7 @@ def test_softcap_scale_ce_bounded_ptx_zero_spills_and_low_barriers(cc: int, retu
             "predicted_tokens_stride": "i32",
             "inv_d_ptr": "*fp32",
             "inv_d_stride": "i32",
+            "dlogits_scale_ptr": "*fp32",
             "n_cols": "i32",
             "valid_cols": "i32",
             "ignore_index": "i32",
@@ -354,6 +401,7 @@ def test_softcap_scale_ce_bounded_ptx_zero_spills_and_low_barriers(cc: int, retu
             "RETURN_TOKEN_ACCURACY": return_acc,
             "RETURN_PREDICTED_TOKENS": False,
             "HAS_GRADIENTS": True,
+            "HAS_DLOGITS_SCALE": False,
             "BLOCK_SIZE": block_size,
         },
         attrs={(0,): [["tt.divisibility", 16]], (1,): [["tt.divisibility", 16]]},
@@ -409,10 +457,11 @@ def test_upstream_lce_pre_forward_hoist_orders_sync_and_clears_stash(monkeypatch
     monkeypatch.setattr(cross_entropy, "resolve_flash_mask_check", fake_resolve_mask)
     monkeypatch.setattr(cross_entropy, "ensure_flash_mask_memo", fake_ensure_memo)
 
-    # Real upstream gpt_oss lce_forward (uses **kwargs for shift_labels) must be wrappable.
+    # Real upstream gpt_oss lce_forward (uses **kwargs for shift_labels) must be wrappable and upgrade its loss helper.
     wrapped_real = cross_entropy._wrap_upstream_lce_forward(liger_gpt_oss_modeling.lce_forward)
     assert wrapped_real is not liger_gpt_oss_modeling.lce_forward
     assert getattr(wrapped_real, cross_entropy._UPSTREAM_LCE_HOIST_ATTR, False) is True
+    assert liger_gpt_oss_modeling.LigerForCausalLMLoss is cross_entropy.LigerForCausalLMLoss
 
     fake_mod = types.SimpleNamespace(_FakeUpstreamModel=_FakeUpstreamModel)
     cross_entropy.install_upstream_lce_pre_forward_hoist(fake_mod)
