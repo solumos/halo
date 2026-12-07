@@ -25,11 +25,12 @@ from halo.kernels.inkling2_glu import (
 )
 from halo.kernels.muse_glimmer import (
     MAX_SINGLE_PASS_NORM,
+    build_muse_glimmer_warmup_units,
     centered_rms_norm_residual_add,
     centered_rms_norm_residual_add_centered_rms_norm,
-    warm_muse_glimmer_kernels,
 )
 from halo.kernels.muse_spark import centered_rms_norm, qk_rms_norm_rope_bthd
+from halo.models.attention.backend_setup import resolve_direct_flash_call
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.kernel_warmups import register_kernel_warmup
 from halo.models.upstream.upstream_guard import takes_legacy_cache_names, verify_upstream_parameters
@@ -805,29 +806,54 @@ def _attention_forward(
         and not kwargs.get("output_attentions", False)
         and attention_interface is flash_attention.flash_attention_forward
     ):
-        is_causal = kwargs.get("is_causal")
-        is_causal = is_causal if is_causal is not None else self.is_causal
-        flash_kwargs = (
-            {k: v for k, v in kwargs.items() if k not in _FLASH_EXPLICIT_KEYS}
-            if (kwargs and not _FLASH_EXPLICIT_KEYS.isdisjoint(kwargs))
-            else kwargs
-        )
-        attn_output = flash_attention._flash_attention_forward(
-            query_states,
-            key_states,
-            value_states,
+        batch_size, seq_length = input_shape[0], input_shape[1]
+        direct = resolve_direct_flash_call(
+            self,
+            self.config._attn_implementation,
             attention_mask,
-            query_length=query_states.shape[1],
-            is_causal=is_causal,
-            dropout=self.attention_dropout if self.training else 0.0,
-            softmax_scale=self.scaling,
-            sliding_window=self.sliding_window,
-            use_top_left_mask=flash_attention._use_top_left_mask,
-            target_dtype=flash_attention.get_target_dtype(query_states, self),
-            attn_implementation=self.config._attn_implementation,
-            layer_idx=self.layer_idx,
-            **flash_kwargs,
+            batch_size,
+            seq_length,
+            query_states,
+            kwargs,
         )
+        if direct is not None:
+            flash_fn, call_kwargs, is_varlen = direct
+            if is_varlen:
+                total_tokens = batch_size * seq_length
+                attn_output = flash_fn(
+                    query_states.view(total_tokens, -1, self.head_dim),
+                    key_states.view(total_tokens, -1, self.head_dim),
+                    value_states.view(total_tokens, -1, self.head_dim),
+                    **call_kwargs,
+                )
+            else:
+                attn_output = flash_fn(query_states, key_states, value_states, **call_kwargs)
+            if isinstance(attn_output, tuple):
+                attn_output = attn_output[0]
+        else:
+            is_causal = kwargs.get("is_causal")
+            is_causal = is_causal if is_causal is not None else self.is_causal
+            flash_kwargs = (
+                {k: v for k, v in kwargs.items() if k not in _FLASH_EXPLICIT_KEYS}
+                if (kwargs and not _FLASH_EXPLICIT_KEYS.isdisjoint(kwargs))
+                else kwargs
+            )
+            attn_output = flash_attention._flash_attention_forward(
+                query_states,
+                key_states,
+                value_states,
+                attention_mask,
+                query_length=seq_length,
+                is_causal=is_causal,
+                dropout=self.attention_dropout if self.training else 0.0,
+                softmax_scale=self.scaling,
+                sliding_window=self.sliding_window,
+                use_top_left_mask=flash_attention._use_top_left_mask,
+                target_dtype=flash_attention.get_target_dtype(query_states, self),
+                attn_implementation=self.config._attn_implementation,
+                layer_idx=self.layer_idx,
+                **flash_kwargs,
+            )
         attn_weights = None
     else:
         query_states = query_states.transpose(1, 2)
@@ -938,10 +964,10 @@ def warm_muse_glimmer(model: nn.Module) -> None:
     """Compile reachable Muse Glimmer Triton kernels on one synthetic row. Rank-local, no collective."""
     if not uses_muse_glimmer_kernels() or not torch.cuda.is_available():
         return
-    by_device: dict[tuple[torch.device, torch.dtype], tuple[set, set, set, set]] = {}
+    by_device: dict[tuple[torch.device, torch.dtype], tuple[set, set, set, set, list[bool]]] = {}
 
     def _bucket(device: torch.device, dtype: torch.dtype):
-        return by_device.setdefault((device, dtype), (set(), set(), set(), set()))
+        return by_device.setdefault((device, dtype), (set(), set(), set(), set(), [False, False]))
 
     for module in model.modules():
         if isinstance(module, modeling_muse_glimmer.MuseGlimmerTextDecoderLayer):
@@ -956,21 +982,28 @@ def warm_muse_glimmer(model: nn.Module) -> None:
                 and _is_plain_tensor(post_w)
                 and _is_plain_tensor(pre_w)
             ):
-                _bucket(post_w.device, post_w.dtype)[0].add(
+                bkt = _bucket(post_w.device, post_w.dtype)
+                bkt[0].add(
                     (
                         post_w.numel(),
                         float(module.post_attention_layernorm.eps),
                         float(module.pre_feedforward_layernorm.eps),
                     )
                 )
+                bkt[4][0] |= post_w.requires_grad or pre_w.requires_grad
+                bkt[4][1] |= (not post_w.requires_grad) and (not pre_w.requires_grad)
             ffn_w = getattr(module.post_feedforward_layernorm, "weight", None)
             if ffn_w is not None and ffn_w.is_cuda and ffn_w.dtype in _SUPPORTED_DTYPES and _is_plain_tensor(ffn_w):
-                _bucket(ffn_w.device, ffn_w.dtype)[1].add(
-                    (ffn_w.numel(), float(module.post_feedforward_layernorm.eps))
-                )
+                bkt = _bucket(ffn_w.device, ffn_w.dtype)
+                bkt[1].add((ffn_w.numel(), float(module.post_feedforward_layernorm.eps)))
+                bkt[4][0] |= ffn_w.requires_grad
+                bkt[4][1] |= not ffn_w.requires_grad
             in_w = getattr(module.input_layernorm, "weight", None)
             if in_w is not None and in_w.is_cuda and in_w.dtype in _SUPPORTED_DTYPES and _is_plain_tensor(in_w):
-                _bucket(in_w.device, in_w.dtype)[2].add((in_w.numel(), float(module.input_layernorm.eps)))
+                bkt = _bucket(in_w.device, in_w.dtype)
+                bkt[2].add((in_w.numel(), float(module.input_layernorm.eps)))
+                bkt[4][0] |= in_w.requires_grad
+                bkt[4][1] |= not in_w.requires_grad
         elif isinstance(module, modeling_muse_glimmer.MuseGlimmerTextAttention):
             q_base = getattr(module.q_proj, "base_layer", module.q_proj)
             k_base = getattr(module.k_proj, "base_layer", module.k_proj)
@@ -985,19 +1018,34 @@ def warm_muse_glimmer(model: nn.Module) -> None:
                 if n_q > 0 and n_k > 0:
                     _bucket(q_w.device, q_w.dtype)[3].add((n_q, n_k, module.head_dim, float(module.qk_norm.eps)))
 
-    for (device, dtype), (sandwich, post_res, centered, attn_heads) in sorted(by_device.items(), key=str):
-        warm_muse_glimmer_kernels(device, dtype, dtype, sandwich, post_res)
-        units = []
+    units = []
+    for (device, dtype), (sandwich, post_res, centered, attn_heads, flags) in sorted(by_device.items(), key=str):
+        warm_train, warm_frozen = flags[0], flags[1]
+        if not (warm_train or warm_frozen):
+            warm_train = warm_frozen = True
+        units.extend(
+            build_muse_glimmer_warmup_units(
+                device,
+                dtype,
+                dtype,
+                sandwich,
+                post_res,
+                warm_trainable=warm_train,
+                warm_frozen=warm_frozen,
+            )
+        )
         for hidden, eps in sorted(centered):
             if hidden <= MAX_SINGLE_PASS_NORM:
 
-                def _warm_centered(h=hidden, e=eps, dev=device, dt=dtype):
+                def _warm_centered(h=hidden, e=eps, dev=device, dt=dtype, wt=warm_train, wf=warm_frozen):
                     x = torch.zeros(1, h, device=dev, dtype=dt, requires_grad=True)
                     w = torch.zeros(h, device=dev, dtype=dt, requires_grad=True)
-                    out = centered_rms_norm(x, w, e)
-                    torch.autograd.grad(out, (x, w), torch.ones_like(out))
-                    out_f = centered_rms_norm(x, w.detach(), e)
-                    torch.autograd.grad(out_f, (x,), torch.ones_like(out_f))
+                    if wt:
+                        out = centered_rms_norm(x, w, e)
+                        torch.autograd.grad(out, (x, w), torch.ones_like(out))
+                    if wf:
+                        out_f = centered_rms_norm(x, w.detach(), e)
+                        torch.autograd.grad(out_f, (x,), torch.ones_like(out_f))
                     with torch.no_grad():
                         centered_rms_norm(x, w, e)
 
@@ -1025,8 +1073,8 @@ def warm_muse_glimmer(model: nn.Module) -> None:
 
             units.extend((_warm_rope, _warm_nope))
         units.append(lambda dev=device, dt=dtype: warm_inkling2_glu_kernels(dev, dt))
-        for unit in _rotated_for_local_rank(units):
-            unit()
+    for unit in _rotated_for_local_rank(units):
+        unit()
 
 
 def apply_muse_glimmer_patches() -> None:

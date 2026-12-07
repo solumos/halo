@@ -139,23 +139,30 @@ def tokenize_prompt_completions(
     if joint_boundary:
         prompt_ids, _, completion_ids = _split_jointly(prompt, completions, tokenizer)
     else:
-        prompt_ids = tokenizer(prompt, add_special_tokens=False)["input_ids"]
         # Tokenizer-side, so truncation_side holds, and only under a real cap: HF cuts `max_length=None` at its max.
         completion_cap = max_completion_length if is_bounded_length(max_completion_length) else None
-        if len(completions) > 1 and getattr(tokenizer, "is_fast", False):
-            completion_ids = tokenizer(
-                list(completions),
-                truncation=completion_cap is not None,
-                max_length=completion_cap,
-                add_special_tokens=False,
-            )["input_ids"]
+        if completion_cap is None and completions and getattr(tokenizer, "is_fast", False):
+            encoded = tokenizer([prompt, *completions], add_special_tokens=False)["input_ids"]
+            prompt_ids, completion_ids = encoded[0], encoded[1:]
         else:
-            completion_ids = [
-                tokenizer(
-                    text, truncation=completion_cap is not None, max_length=completion_cap, add_special_tokens=False
+            prompt_ids = tokenizer(prompt, add_special_tokens=False)["input_ids"]
+            if len(completions) > 1 and getattr(tokenizer, "is_fast", False):
+                completion_ids = tokenizer(
+                    list(completions),
+                    truncation=completion_cap is not None,
+                    max_length=completion_cap,
+                    add_special_tokens=False,
                 )["input_ids"]
-                for text in completions
-            ]
+            else:
+                completion_ids = [
+                    tokenizer(
+                        text,
+                        truncation=completion_cap is not None,
+                        max_length=completion_cap,
+                        add_special_tokens=False,
+                    )["input_ids"]
+                    for text in completions
+                ]
 
     if lacks_emitted_bos(prompt_ids, tokenizer):
         prompt_ids = [tokenizer.bos_token_id] + prompt_ids

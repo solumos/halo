@@ -3,11 +3,14 @@ Rank coordination around these calls belongs to the caller."""
 
 from __future__ import annotations
 
+import ctypes
+import errno
 import glob
 import json
 import math
 import os
 import re
+import struct
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import ExitStack, suppress
 from dataclasses import dataclass
@@ -16,6 +19,7 @@ from typing import Any
 
 import httpx
 import torch
+from huggingface_hub import constants as hf_constants
 from huggingface_hub import get_safetensors_metadata, try_to_load_from_cache
 from huggingface_hub.errors import HfHubHTTPError, NotASafetensorsRepoError, OfflineModeIsEnabled
 from safetensors import SafetensorError, safe_open
@@ -34,6 +38,18 @@ from halo.checkpoint.format import (
 
 SAFETENSORS_FLOAT_DTYPES = frozenset({"F64", "F32", "F16", "BF16"})
 FP8_HEADER_DTYPE = "F8_E4M3"
+SAFETENSORS_DTYPES: dict[str, torch.dtype] = {
+    "BF16": torch.bfloat16,
+    "F16": torch.float16,
+    "F32": torch.float32,
+    "F64": torch.float64,
+    "I8": torch.int8,
+    "I16": torch.int16,
+    "I32": torch.int32,
+    "I64": torch.int64,
+    "U8": torch.uint8,
+    "BOOL": torch.bool,
+}
 # Sizes feed warn-only preflights, so an unknown spelling falls back to bf16-sized rather than aborting a conversion.
 _SAFETENSORS_DTYPE_BYTES = {
     **dict.fromkeys(("F64", "I64", "U64"), 8),
@@ -48,6 +64,7 @@ PER_NODE_PLACEMENT_REMEDY = (
 )
 # The cache layout a hub repo's snapshot takes: models--<org>--<name>/snapshots/<commit>.
 _HF_SNAPSHOT_PATH = re.compile(r"(?:^|/)models--(?P<repo>[^/]+)/snapshots/(?P<commit>[^/]+)(?:/|$)")
+_COMMIT_SHA_RE = re.compile(r"[0-9a-fA-F]{40}")
 
 
 @dataclass(frozen=True)
@@ -262,6 +279,92 @@ def find_checkpoint_config(path: str) -> dict | None:
     snapshot = find_hub_snapshot(path)
     cached = None if snapshot is None else try_to_load_from_cache(snapshot[0], CONFIG_NAME, revision=snapshot[1])
     return read_checkpoint_config(os.path.dirname(cached)) if isinstance(cached, str) else None
+
+
+def _resolve_libc_pread():
+    """Return Linux ``libc.pread`` bound with ``use_errno=True`` (releases GIL), or ``None`` off Linux."""
+    if os.name != "posix":
+        return None
+    try:
+        fn = ctypes.CDLL(None, use_errno=True).pread
+    except (AttributeError, OSError):
+        return None
+    fn.argtypes = (ctypes.c_int, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int64)
+    fn.restype = ctypes.c_ssize_t
+    return fn
+
+
+_LIBC_PREAD = _resolve_libc_pread()
+
+
+def has_libc_pread() -> bool:
+    """Whether direct GIL-free ``libc.pread`` is available on this platform."""
+    return _LIBC_PREAD is not None
+
+
+def pread_into_ptr(fd: int, dst_ptr: int, size: int, offset: int) -> None:
+    """Read ``size`` bytes from ``fd`` at ``offset`` straight into ``dst_ptr`` with zero intermediate copy."""
+    done = 0
+    while done < size:
+        n = _LIBC_PREAD(fd, dst_ptr + done, size - done, offset + done)
+        if n < 0:
+            err = ctypes.get_errno()
+            if err == errno.EINTR:
+                continue
+            raise OSError(err, os.strerror(err))
+        if n == 0:
+            raise EOFError(f"Unexpected EOF reading safetensors shard at offset {offset + done}")
+        done += n
+
+
+@dataclass(frozen=True)
+class SafetensorsHeader:
+    """Parsed safetensors JSON header: byte start of tensor payloads plus ``key -> (dtype, shape, start, end)``."""
+
+    data_base: int
+    entries: dict[str, tuple[str, tuple[int, ...], int, int]]
+
+
+def parse_safetensors_header(shard_path: str) -> SafetensorsHeader | None:
+    """Parse a safetensors shard header once; returns ``None`` on a malformed header so callers fall back."""
+    try:
+        with open(shard_path, "rb") as fh:
+            raw_len = fh.read(8)
+            if len(raw_len) != 8:
+                return None
+            header_len = struct.unpack("<Q", raw_len)[0]
+            header = json.loads(fh.read(header_len))
+    except (OSError, ValueError, struct.error):
+        return None
+    if not isinstance(header, dict):
+        return None
+    entries: dict[str, tuple[str, tuple[int, ...], int, int]] = {}
+    for key, meta in header.items():
+        if not isinstance(meta, dict):
+            continue
+        offsets = meta.get("data_offsets")
+        dtype_name = meta.get("dtype")
+        shape = meta.get("shape")
+        if isinstance(dtype_name, str) and isinstance(shape, list) and isinstance(offsets, list) and len(offsets) == 2:
+            entries[key] = (dtype_name, tuple(int(d) for d in shape), int(offsets[0]), int(offsets[1]))
+    return SafetensorsHeader(data_base=8 + header_len, entries=entries)
+
+
+def resolve_cached_sharded_dir(
+    model_name_or_path: str, *, revision: str | None = None, local_files_only: bool = False
+) -> str | None:
+    """Return the local directory holding ``model.safetensors.index.json`` (directly, or in the local HF cache when
+    ``local_files_only``, offline mode, or a pinned 40-char commit SHA guarantees immutability), else ``None``."""
+    if os.path.isdir(model_name_or_path):
+        return model_name_or_path if os.path.isfile(os.path.join(model_name_or_path, SAFETENSORS_INDEX_FILE)) else None
+    is_pinned = isinstance(revision, str) and bool(_COMMIT_SHA_RE.fullmatch(revision))
+    if not (local_files_only or hf_constants.HF_HUB_OFFLINE or is_pinned):
+        return None
+    with suppress(Exception):
+        cached = try_to_load_from_cache(model_name_or_path, SAFETENSORS_INDEX_FILE, revision=revision)
+        if isinstance(cached, str) and os.path.isfile(cached):
+            return os.path.dirname(cached)
+    return None
 
 
 def advise_willneed(path: str) -> None:

@@ -4039,6 +4039,9 @@ def warm_muse_spark_kernels(
     fused_ffn_res_layouts: set[tuple[int, float, float, float]] = frozenset(),
     attn_head_layouts: set[tuple[int, int, int, float]] = frozenset(),
     fused_attn_res_pre_ffn_layouts: set[tuple[int, float, float, float, float]] = frozenset(),
+    *,
+    warm_trainable: bool = True,
+    warm_frozen: bool = True,
 ) -> None:
     """Compile every reachable Muse Spark Triton kernel forward and backward on one synthetic row. Rank-local; units
     rotate by ``LOCAL_RANK`` so ranks sharing ``TRITON_CACHE_DIR`` compile distinct kernels in parallel."""
@@ -4046,13 +4049,15 @@ def warm_muse_spark_kernels(
 
     for hidden, eps in sorted(centered_layouts):
 
-        def _warm_centered(h=hidden, e=eps):
+        def _warm_centered(h=hidden, e=eps, wt=warm_trainable, wf=warm_frozen):
             x = torch.zeros(1, h, device=device, dtype=dtype, requires_grad=True)
             w = torch.zeros(h, device=device, dtype=weight_dtype, requires_grad=True)
-            out = centered_rms_norm(x, w, e)
-            torch.autograd.grad(out, (x, w), torch.ones_like(out))
-            out_frozen_w = centered_rms_norm(x, w.detach(), e)
-            torch.autograd.grad(out_frozen_w, (x,), torch.ones_like(out_frozen_w))
+            if wt:
+                out = centered_rms_norm(x, w, e)
+                torch.autograd.grad(out, (x, w), torch.ones_like(out))
+            if wf:
+                out_frozen_w = centered_rms_norm(x, w.detach(), e)
+                torch.autograd.grad(out_frozen_w, (x,), torch.ones_like(out_frozen_w))
             with torch.no_grad():
                 centered_rms_norm(x, w, e)
 
@@ -4060,43 +4065,49 @@ def warm_muse_spark_kernels(
 
     for hidden, eps in sorted(input_scaled_layouts):
 
-        def _warm_input_scaled(h=hidden, e=eps):
+        def _warm_input_scaled(h=hidden, e=eps, wt=warm_trainable, wf=warm_frozen):
             x = torch.zeros(1, h, device=device, dtype=dtype, requires_grad=True)
             w = torch.zeros(h, device=device, dtype=weight_dtype, requires_grad=True)
-            out = input_scaled_rms_norm(x, w, e)
-            torch.autograd.grad(out, (x, w), torch.ones_like(out))
-            out_frozen_w = input_scaled_rms_norm(x, w.detach(), e)
-            torch.autograd.grad(out_frozen_w, (x,), torch.ones_like(out_frozen_w))
+            if wt:
+                out = input_scaled_rms_norm(x, w, e)
+                torch.autograd.grad(out, (x, w), torch.ones_like(out))
+            if wf:
+                out_frozen_w = input_scaled_rms_norm(x, w.detach(), e)
+                torch.autograd.grad(out_frozen_w, (x,), torch.ones_like(out_frozen_w))
 
         units.append(_warm_input_scaled)
 
     for hidden, temperature, eps in sorted(residual_layouts):
 
-        def _warm_residual(h=hidden, temp=temperature, e=eps):
+        def _warm_residual(h=hidden, temp=temperature, e=eps, wt=warm_trainable, wf=warm_frozen):
             res = torch.zeros(1, h, device=device, dtype=dtype, requires_grad=True)
             hid = torch.zeros(1, h, device=device, dtype=dtype, requires_grad=True)
             gate = torch.zeros(h, device=device, dtype=weight_dtype, requires_grad=True)
-            out = residual_gate_mix(res, hid, gate, temp, e)
-            torch.autograd.grad(out, (res, hid, gate), torch.ones_like(out))
-            out_frozen_g = residual_gate_mix(res, hid, gate.detach(), temp, e)
-            torch.autograd.grad(out_frozen_g, (res, hid), torch.ones_like(out_frozen_g))
-            out_frozen_res = residual_gate_mix(res.detach(), hid, gate.detach(), temp, e)
-            torch.autograd.grad(out_frozen_res, (hid,), torch.ones_like(out_frozen_res))
+            if wt:
+                out = residual_gate_mix(res, hid, gate, temp, e)
+                torch.autograd.grad(out, (res, hid, gate), torch.ones_like(out))
+            if wf:
+                out_frozen_g = residual_gate_mix(res, hid, gate.detach(), temp, e)
+                torch.autograd.grad(out_frozen_g, (res, hid), torch.ones_like(out_frozen_g))
+                out_frozen_res = residual_gate_mix(res.detach(), hid, gate.detach(), temp, e)
+                torch.autograd.grad(out_frozen_res, (hid,), torch.ones_like(out_frozen_res))
 
         units.append(_warm_residual)
 
     for hidden, temperature, gate_eps, norm_eps in sorted(fused_attn_res_layouts):
 
-        def _warm_attn_res(h=hidden, temp=temperature, ge=gate_eps, ne=norm_eps):
+        def _warm_attn_res(h=hidden, temp=temperature, ge=gate_eps, ne=norm_eps, wt=warm_trainable, wf=warm_frozen):
             res = torch.zeros(1, h, device=device, dtype=dtype, requires_grad=True)
             x = torch.zeros(1, h, device=device, dtype=dtype, requires_grad=True)
             gate = torch.zeros(h, device=device, dtype=weight_dtype, requires_grad=True)
-            out = rms_norm_residual_gate(res, x, gate, temp, ge, ne)
-            torch.autograd.grad(out, (res, x, gate), torch.ones_like(out))
-            out_frozen_g = rms_norm_residual_gate(res, x, gate.detach(), temp, ge, ne)
-            torch.autograd.grad(out_frozen_g, (res, x), torch.ones_like(out_frozen_g))
-            out_frozen_res = rms_norm_residual_gate(res.detach(), x, gate.detach(), temp, ge, ne)
-            torch.autograd.grad(out_frozen_res, (x,), torch.ones_like(out_frozen_res))
+            if wt:
+                out = rms_norm_residual_gate(res, x, gate, temp, ge, ne)
+                torch.autograd.grad(out, (res, x, gate), torch.ones_like(out))
+            if wf:
+                out_frozen_g = rms_norm_residual_gate(res, x, gate.detach(), temp, ge, ne)
+                torch.autograd.grad(out_frozen_g, (res, x), torch.ones_like(out_frozen_g))
+                out_frozen_res = rms_norm_residual_gate(res.detach(), x, gate.detach(), temp, ge, ne)
+                torch.autograd.grad(out_frozen_res, (x,), torch.ones_like(out_frozen_res))
 
         units.append(_warm_attn_res)
 
@@ -4104,19 +4115,25 @@ def warm_muse_spark_kernels(
         if hidden > MAX_SINGLE_PASS_NORM:
             continue
 
-        def _warm_attn_res_pre_ffn(h=hidden, temp=temperature, ge=gate_eps, n1=norm1_eps, n2=norm2_eps):
+        def _warm_attn_res_pre_ffn(
+            h=hidden, temp=temperature, ge=gate_eps, n1=norm1_eps, n2=norm2_eps, wt=warm_trainable, wf=warm_frozen
+        ):
             res = torch.zeros(1, h, device=device, dtype=dtype, requires_grad=True)
             x = torch.zeros(1, h, device=device, dtype=dtype, requires_grad=True)
             gate = torch.zeros(h, device=device, dtype=weight_dtype, requires_grad=True)
             pw = torch.zeros(h, device=device, dtype=weight_dtype, requires_grad=True)
-            r_out, n_out = rms_norm_residual_gate_centered_norm(res, x, gate, pw, temp, ge, n1, n2)
-            torch.autograd.grad((r_out, n_out), (res, x, gate, pw), (torch.ones_like(r_out), torch.ones_like(n_out)))
-            r_fg, n_fg = rms_norm_residual_gate_centered_norm(res, x, gate.detach(), pw.detach(), temp, ge, n1, n2)
-            torch.autograd.grad((r_fg, n_fg), (res, x), (torch.ones_like(r_fg), torch.ones_like(n_fg)))
-            r_f, n_f = rms_norm_residual_gate_centered_norm(
-                res.detach(), x, gate.detach(), pw.detach(), temp, ge, n1, n2
-            )
-            torch.autograd.grad((r_f, n_f), (x,), (torch.ones_like(r_f), torch.ones_like(n_f)))
+            if wt:
+                r_out, n_out = rms_norm_residual_gate_centered_norm(res, x, gate, pw, temp, ge, n1, n2)
+                torch.autograd.grad(
+                    (r_out, n_out), (res, x, gate, pw), (torch.ones_like(r_out), torch.ones_like(n_out))
+                )
+            if wf:
+                r_fg, n_fg = rms_norm_residual_gate_centered_norm(res, x, gate.detach(), pw.detach(), temp, ge, n1, n2)
+                torch.autograd.grad((r_fg, n_fg), (res, x), (torch.ones_like(r_fg), torch.ones_like(n_fg)))
+                r_f, n_f = rms_norm_residual_gate_centered_norm(
+                    res.detach(), x, gate.detach(), pw.detach(), temp, ge, n1, n2
+                )
+                torch.autograd.grad((r_f, n_f), (x,), (torch.ones_like(r_f), torch.ones_like(n_f)))
             with torch.no_grad():
                 rms_norm_residual_gate_centered_norm(res, x, gate, pw, temp, ge, n1, n2)
 
@@ -4124,19 +4141,21 @@ def warm_muse_spark_kernels(
 
     for hidden, temperature, gate_eps, norm_eps in sorted(fused_ffn_res_layouts):
 
-        def _warm_ffn_res(h=hidden, temp=temperature, ge=gate_eps, ne=norm_eps):
+        def _warm_ffn_res(h=hidden, temp=temperature, ge=gate_eps, ne=norm_eps, wt=warm_trainable, wf=warm_frozen):
             res = torch.zeros(1, h, device=device, dtype=dtype, requires_grad=True)
             x = torch.zeros(1, h, device=device, dtype=dtype, requires_grad=True)
             w = torch.zeros(h, device=device, dtype=weight_dtype, requires_grad=True)
             gate = torch.zeros(h, device=device, dtype=weight_dtype, requires_grad=True)
-            out = input_scaled_rms_norm_residual_gate(res, x, w, gate, temp, ge, ne)
-            torch.autograd.grad(out, (res, x, w, gate), torch.ones_like(out))
-            out_frozen_g = input_scaled_rms_norm_residual_gate(res, x, w.detach(), gate.detach(), temp, ge, ne)
-            torch.autograd.grad(out_frozen_g, (res, x), torch.ones_like(out_frozen_g))
-            out_frozen_res = input_scaled_rms_norm_residual_gate(
-                res.detach(), x, w.detach(), gate.detach(), temp, ge, ne
-            )
-            torch.autograd.grad(out_frozen_res, (x,), torch.ones_like(out_frozen_res))
+            if wt:
+                out = input_scaled_rms_norm_residual_gate(res, x, w, gate, temp, ge, ne)
+                torch.autograd.grad(out, (res, x, w, gate), torch.ones_like(out))
+            if wf:
+                out_frozen_g = input_scaled_rms_norm_residual_gate(res, x, w.detach(), gate.detach(), temp, ge, ne)
+                torch.autograd.grad(out_frozen_g, (res, x), torch.ones_like(out_frozen_g))
+                out_frozen_res = input_scaled_rms_norm_residual_gate(
+                    res.detach(), x, w.detach(), gate.detach(), temp, ge, ne
+                )
+                torch.autograd.grad(out_frozen_res, (x,), torch.ones_like(out_frozen_res))
             with torch.no_grad():
                 input_scaled_rms_norm_residual_gate(res, x, w, gate, temp, ge, ne)
                 input_scaled_rms_norm_residual_gate(res, x, w, gate, temp, ge, ne, rstd_slot={})

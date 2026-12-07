@@ -15,7 +15,7 @@ from halo.kernels.triton_launch import launch_triton_kernel, try_direct_launch
 
 MAX_SINGLE_PASS_NORM = 8192
 _MAX_WEIGHT_GRAD_BLOCKS = 256
-_SOFTCAP_BLOCK = 2048
+_SOFTCAP_BLOCK = 4096
 # Verified against upstream MuseGlimmerTextCenteredRMSNorm; updated if upstream casts weight before adding 1.0.
 _CENTERED_ADD_IN_WEIGHT_DTYPE = True
 
@@ -834,9 +834,11 @@ class _CenteredRMSNormResidualAddCenteredNorm(torch.autograd.Function):
         )
 
 
-def _scale_softcap_fwd_impl(logits: torch.Tensor, logit_scale: float, softcap: float) -> torch.Tensor:
-    x = logits.contiguous()
-    y = torch.empty_like(x)
+def _scale_softcap_fwd_impl(
+    logits: torch.Tensor, logit_scale: float, softcap: float, *, inplace: bool = False
+) -> torch.Tensor:
+    x = logits if (inplace and logits.is_contiguous()) else logits.contiguous()
+    y = x if (inplace and x is logits) else torch.empty_like(x)
     n_elem = x.numel()
     if n_elem > 0:
         grid_x = triton.cdiv(n_elem, _SOFTCAP_BLOCK)
@@ -859,8 +861,10 @@ def _scale_softcap_fwd_impl(logits: torch.Tensor, logit_scale: float, softcap: f
 
 class _FusedScaleSoftcap(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, logits: torch.Tensor, logit_scale: float, softcap: float) -> torch.Tensor:
-        y = _scale_softcap_fwd_impl(logits, logit_scale, softcap)
+    def forward(ctx, logits: torch.Tensor, logit_scale: float, softcap: float, inplace: bool = False) -> torch.Tensor:
+        y = _scale_softcap_fwd_impl(logits, logit_scale, softcap, inplace=inplace)
+        if inplace and y is logits:
+            ctx.mark_dirty(logits)
         ctx.save_for_backward(y)
         ctx.logit_scale = logit_scale
         ctx.softcap = softcap
@@ -870,7 +874,7 @@ class _FusedScaleSoftcap(torch.autograd.Function):
     @once_differentiable
     def backward(ctx, grad_out: torch.Tensor):
         if not ctx.needs_input_grad[0]:
-            return None, None, None
+            return None, None, None, None
         (y,) = ctx.saved_tensors
         dy = grad_out.contiguous()
         dx = torch.empty_like(y)
@@ -891,7 +895,7 @@ class _FusedScaleSoftcap(torch.autograd.Function):
                     args,
                     {"BLOCK": _SOFTCAP_BLOCK, "num_warps": 8},
                 )
-        return dx, None, None
+        return dx, None, None, None
 
 
 @torch.compiler.disable
@@ -923,41 +927,48 @@ def centered_rms_norm_residual_add_centered_rms_norm(
 
 
 @torch.compiler.disable
-def fused_scale_softcap(logits: torch.Tensor, logit_scale: float, softcap: float) -> torch.Tensor:
-    """Fused ``softcap * tanh((logits * logit_scale) / softcap)`` in one pass (saves ``y`` only for backward)."""
+def fused_scale_softcap(
+    logits: torch.Tensor, logit_scale: float, softcap: float, *, inplace: bool = False
+) -> torch.Tensor:
+    """Fused ``softcap * tanh((logits * logit_scale) / softcap)`` in one pass (saves ``y`` only for backward).
+    ``inplace=True`` overwrites a freshly allocated contiguous tensor without allocating a second logits plane."""
     if not torch.is_grad_enabled():
-        return _scale_softcap_fwd_impl(logits, logit_scale, softcap)
-    return _FusedScaleSoftcap.apply(logits, logit_scale, softcap)
+        return _scale_softcap_fwd_impl(logits, logit_scale, softcap, inplace=inplace)
+    return _FusedScaleSoftcap.apply(logits, logit_scale, softcap, inplace)
 
 
-def warm_muse_glimmer_kernels(
+def build_muse_glimmer_warmup_units(
     device: torch.device,
     dtype: torch.dtype,
     weight_dtype: torch.dtype,
     sandwich_layouts: set[tuple[int, float, float]],
     post_res_layouts: set[tuple[int, float]],
     *,
+    warm_trainable: bool = True,
+    warm_frozen: bool = True,
     warm_softcap: bool = True,
-) -> None:
-    """Compile reachable Muse Glimmer Triton kernels on one synthetic row. Rank-local; rotates by ``LOCAL_RANK``."""
+) -> list:
+    """Return rank-local warm-up callables for Muse Glimmer's Triton kernels (caller may combine & rotate)."""
     units = []
     for hidden, eps1, eps2 in sorted(sandwich_layouts):
         if hidden > MAX_SINGLE_PASS_NORM:
             continue
 
-        def _warm_sandwich(h=hidden, e1=eps1, e2=eps2):
+        def _warm_sandwich(h=hidden, e1=eps1, e2=eps2, wt=warm_trainable, wf=warm_frozen):
             res = torch.zeros(1, h, device=device, dtype=dtype, requires_grad=True)
             x = torch.zeros(1, h, device=device, dtype=dtype, requires_grad=True)
             w1 = torch.zeros(h, device=device, dtype=weight_dtype, requires_grad=True)
             w2 = torch.zeros(h, device=device, dtype=weight_dtype, requires_grad=True)
-            r_o, n_o = centered_rms_norm_residual_add_centered_rms_norm(res, x, w1, w2, e1, e2)
-            torch.autograd.grad((r_o, n_o), (res, x, w1, w2), (torch.ones_like(r_o), torch.ones_like(n_o)))
-            r_f, n_f = centered_rms_norm_residual_add_centered_rms_norm(res, x, w1.detach(), w2.detach(), e1, e2)
-            torch.autograd.grad((r_f, n_f), (res, x), (torch.ones_like(r_f), torch.ones_like(n_f)))
-            r_l0, n_l0 = centered_rms_norm_residual_add_centered_rms_norm(
-                res.detach(), x, w1.detach(), w2.detach(), e1, e2
-            )
-            torch.autograd.grad((r_l0, n_l0), (x,), (torch.ones_like(r_l0), torch.ones_like(n_l0)))
+            if wt:
+                r_o, n_o = centered_rms_norm_residual_add_centered_rms_norm(res, x, w1, w2, e1, e2)
+                torch.autograd.grad((r_o, n_o), (res, x, w1, w2), (torch.ones_like(r_o), torch.ones_like(n_o)))
+            if wf:
+                r_f, n_f = centered_rms_norm_residual_add_centered_rms_norm(res, x, w1.detach(), w2.detach(), e1, e2)
+                torch.autograd.grad((r_f, n_f), (res, x), (torch.ones_like(r_f), torch.ones_like(n_f)))
+                r_l0, n_l0 = centered_rms_norm_residual_add_centered_rms_norm(
+                    res.detach(), x, w1.detach(), w2.detach(), e1, e2
+                )
+                torch.autograd.grad((r_l0, n_l0), (x,), (torch.ones_like(r_l0), torch.ones_like(n_l0)))
             with torch.no_grad():
                 centered_rms_norm_residual_add_centered_rms_norm(res, x, w1, w2, e1, e2)
 
@@ -967,14 +978,16 @@ def warm_muse_glimmer_kernels(
         if hidden > MAX_SINGLE_PASS_NORM:
             continue
 
-        def _warm_post_res(h=hidden, e=eps):
+        def _warm_post_res(h=hidden, e=eps, wt=warm_trainable, wf=warm_frozen):
             res = torch.zeros(1, h, device=device, dtype=dtype, requires_grad=True)
             x = torch.zeros(1, h, device=device, dtype=dtype, requires_grad=True)
             w = torch.zeros(h, device=device, dtype=weight_dtype, requires_grad=True)
-            o = centered_rms_norm_residual_add(res, x, w, e)
-            torch.autograd.grad(o, (res, x, w), torch.ones_like(o))
-            o_f = centered_rms_norm_residual_add(res, x, w.detach(), e)
-            torch.autograd.grad(o_f, (res, x), torch.ones_like(o_f))
+            if wt:
+                o = centered_rms_norm_residual_add(res, x, w, e)
+                torch.autograd.grad(o, (res, x, w), torch.ones_like(o))
+            if wf:
+                o_f = centered_rms_norm_residual_add(res, x, w.detach(), e)
+                torch.autograd.grad(o_f, (res, x), torch.ones_like(o_f))
             with torch.no_grad():
                 centered_rms_norm_residual_add(res, x, w, e)
 
@@ -991,5 +1004,30 @@ def warm_muse_glimmer_kernels(
 
         units.append(_warm_sc)
 
+    return units
+
+
+def warm_muse_glimmer_kernels(
+    device: torch.device,
+    dtype: torch.dtype,
+    weight_dtype: torch.dtype,
+    sandwich_layouts: set[tuple[int, float, float]],
+    post_res_layouts: set[tuple[int, float]],
+    *,
+    warm_trainable: bool = True,
+    warm_frozen: bool = True,
+    warm_softcap: bool = True,
+) -> None:
+    """Compile reachable Muse Glimmer Triton kernels on one synthetic row. Rank-local; rotates by ``LOCAL_RANK``."""
+    units = build_muse_glimmer_warmup_units(
+        device,
+        dtype,
+        weight_dtype,
+        sandwich_layouts,
+        post_res_layouts,
+        warm_trainable=warm_trainable,
+        warm_frozen=warm_frozen,
+        warm_softcap=warm_softcap,
+    )
     for unit in _rotated_for_local_rank(units):
         unit()

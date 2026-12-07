@@ -11,6 +11,7 @@ import pytest
 import torch
 from peft import LoraConfig, inject_adapter_in_model
 from torch import nn
+from transformers import AutoModelForImageTextToText
 from transformers.models.muse_glimmer.configuration_muse_glimmer import MuseGlimmerTextConfig
 from transformers.models.muse_glimmer.modeling_muse_glimmer import (
     MuseGlimmerForConditionalGeneration,
@@ -19,12 +20,16 @@ from transformers.models.muse_glimmer.modeling_muse_glimmer import (
     MuseGlimmerTextMLP,
 )
 
+from halo.model_loading import checkpoint_coverage
+from halo.model_loading.checkpoint_coverage import from_pretrained_verified
+from halo.model_loading.lazy_safetensors import meta_shell
+from halo.model_loading.lazy_safetensors.meta_shell import instantiate_on_meta
 from halo.model_loading.liger.cross_entropy import (
     HeadTransform,
     apply_muse_glimmer_cuda_head_patch,
     fused_head_ce_sum,
 )
-from halo.models import kernel_warmups
+from halo.models import head_transform, kernel_warmups
 from halo.models.families import muse_glimmer as family
 from tests.common.models import TINY_MUSE_GLIMMER_TEXT_CONFIG
 from tests.common.tiny_models import TINY_DENSE_FAMILIES, tiny_family_model
@@ -225,6 +230,83 @@ def test_fused_head_ce_sum_falls_back_cleanly_on_cpu():
     torch.testing.assert_close(got_dw, head_r.weight.grad, rtol=1e-5, atol=1e-5)
     expected_preds = torch.where(targets == -100, torch.full_like(targets, -1), logits_r.argmax(dim=-1))
     assert torch.equal(preds, expected_preds)
+
+
+def test_fast_sharded_cpu_load_and_meta_shell_match_stock(tmp_path, monkeypatch):
+    """Sharded native checkpoints load bit-identically via multi-threaded libc.pread in from_pretrained_verified and
+    skip the shard scan inside instantiate_on_meta."""
+    torch.manual_seed(13)
+    ref = tiny_family_model(TINY_DENSE_FAMILIES["muse_glimmer"]).to(torch.bfloat16).eval()
+    ref.save_pretrained(tmp_path, safe_serialization=True, max_shard_size="100KB")
+    assert (tmp_path / "model.safetensors.index.json").is_file()
+
+    fast_hits = 0
+    orig_fast = checkpoint_coverage._try_fast_sharded_cpu_load
+
+    def _spy_fast(*args, **kwargs):
+        nonlocal fast_hits
+        out = orig_fast(*args, **kwargs)
+        if out is not None:
+            fast_hits += 1
+        return out
+
+    monkeypatch.setattr(checkpoint_coverage, "_try_fast_sharded_cpu_load", _spy_fast)
+    loaded = from_pretrained_verified(AutoModelForImageTextToText, str(tmp_path), dtype=torch.bfloat16)
+    assert fast_hits == 1, "expected fast sharded libc.pread CPU load path to run"
+
+    stock = AutoModelForImageTextToText.from_pretrained(str(tmp_path), dtype=torch.bfloat16)
+    loaded_sd = loaded.state_dict()
+    stock_sd = stock.state_dict()
+    assert set(loaded_sd) == set(stock_sd)
+    for k, expected in stock_sd.items():
+        assert loaded_sd[k].dtype == expected.dtype, k
+        assert torch.equal(loaded_sd[k], expected), k
+
+    # instantiate_on_meta must take the config-only fast path on sharded native checkpoints without scanning shards,
+    # keeping parameters and persistent buffers on meta while materializing non-persistent buffers.
+    skipped = []
+    orig_skip = meta_shell._can_skip_sharded_meta_from_pretrained
+
+    def _spy_skip(*args, **kwargs):
+        res = orig_skip(*args, **kwargs)
+        skipped.append(res)
+        return res
+
+    monkeypatch.setattr(meta_shell, "_can_skip_sharded_meta_from_pretrained", _spy_skip)
+    shell = instantiate_on_meta(
+        str(tmp_path),
+        MuseGlimmerForConditionalGeneration,
+        stock.config,
+        dtype=torch.bfloat16,
+        trust_remote_code=False,
+    )
+    assert skipped == [True]
+    assert all(p.is_meta for p in shell.parameters())
+    assert all(
+        buf.is_meta
+        for mod in shell.modules()
+        for attr, buf in mod._buffers.items()
+        if buf is not None and attr not in mod._non_persistent_buffers_set
+    )
+
+
+def test_verify_head_transform_memoizes_verified_verdict(monkeypatch):
+    """Repeated verify_head_transform calls on the same class+config reuse the verified HeadTransform."""
+    model = tiny_family_model(TINY_DENSE_FAMILIES["muse_glimmer"]).eval()
+    head_transform._verified_head_transforms.clear()
+    calls = 0
+    orig_probe = head_transform._probe_logits
+
+    def _counting_probe(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return orig_probe(*args, **kwargs)
+
+    monkeypatch.setattr(head_transform, "_probe_logits", _counting_probe)
+    first = head_transform.verify_head_transform(MuseGlimmerForConditionalGeneration, model.config)
+    second = head_transform.verify_head_transform(MuseGlimmerForConditionalGeneration, model.config)
+    assert first == second
+    assert calls == 1
 
 
 if __name__ == "__main__":

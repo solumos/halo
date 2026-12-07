@@ -545,6 +545,181 @@ def patch_flex_attention_compile(reason: str):
         logger.info(f"Patched FlexAttention: disabled torch.compile wrapper ({reason})")
 
 
+_DIRECT_FLASH_IMPLS = frozenset(("flash_attention_2", "flash_attention_3", "flash_attention_4"))
+_SINGLE_DOC_VARLEN_KWARGS = frozenset(("cu_seq_lens_q", "cu_seq_lens_k", "max_length_q", "max_length_k"))
+_ALLOWED_DIRECT_FLASH_KWARGS = frozenset(
+    (
+        "position_ids",
+        "output_attentions",
+        "head_mask",
+        "is_causal",
+        "cu_seq_lens_q",
+        "cu_seq_lens_k",
+        "max_length_q",
+        "max_length_k",
+    )
+)
+
+
+@functools.cache
+def _direct_flash_backend(impl: str):
+    """Cache resolved FlashAttention dense/varlen callables and supported kwargs per implementation name."""
+    (flash_fn, varlen_fn, *_), (process_fn, _) = flash_utils.lazy_import_flash_attention(impl)
+    supports = getattr(process_fn, "keywords", None)
+    supports = supports.get("supports_mapping") if isinstance(supports, dict) else None
+    if not isinstance(supports, dict):
+        return None
+    return (
+        flash_fn,
+        varlen_fn,
+        bool(supports.get("dropout_p")),
+        bool(supports.get("deterministic")),
+        bool(supports.get("window_size")),
+        bool(supports.get("max_seqlen_q") and supports.get("max_seqlen_k")),
+    )
+
+
+def _is_single_dense_varlen(kwargs: dict, batch_size: int, seq_length: int) -> bool:
+    """True when ``kwargs`` carries Halo's single-row ``[0, seq_length]`` varlen markers for an unpacked B=1 batch."""
+    cu_q = kwargs.get("cu_seq_lens_q")
+    cu_k = kwargs.get("cu_seq_lens_k")
+    max_q = kwargs.get("max_length_q")
+    max_k = kwargs.get("max_length_k")
+    return (
+        batch_size == 1
+        and isinstance(cu_q, torch.Tensor)
+        and isinstance(cu_k, torch.Tensor)
+        and cu_q.ndim == 1
+        and cu_q.numel() == 2
+        and cu_k.ndim == 1
+        and cu_k.numel() == 2
+        and isinstance(max_q, int)
+        and isinstance(max_k, int)
+        and max_q == seq_length
+        and max_k == seq_length
+    )
+
+
+def _extract_varlen_bounds(kwargs: dict) -> tuple[torch.Tensor, torch.Tensor, int, int] | None:
+    cu_q = kwargs.get("cu_seq_lens_q")
+    cu_k = kwargs.get("cu_seq_lens_k")
+    max_q = kwargs.get("max_length_q")
+    max_k = kwargs.get("max_length_k")
+    if (
+        isinstance(cu_q, torch.Tensor)
+        and isinstance(cu_k, torch.Tensor)
+        and cu_q.ndim == 1
+        and cu_k.ndim == 1
+        and cu_q.numel() >= 2
+        and cu_k.numel() >= 2
+        and cu_q.dtype == torch.int32
+        and cu_k.dtype == torch.int32
+        and cu_q.is_cuda
+        and cu_k.is_cuda
+        and isinstance(max_q, int)
+        and isinstance(max_k, int)
+    ):
+        return cu_q, cu_k, max_q, max_k
+    return None
+
+
+def resolve_direct_flash_call(
+    module,
+    attn_impl: str,
+    attention_mask: torch.Tensor | None,
+    batch_size: int,
+    seq_length: int,
+    query_states: torch.Tensor,
+    kwargs: dict,
+):
+    """Return ``(flash_fn, call_kwargs, is_varlen)`` for direct BSHD/varlen FlashAttention dispatch on unmasked
+    contiguous inputs (including single-row ``B=1`` unpacked varlen upgrade and sliding windows), or ``None``."""
+    if (
+        attention_mask is not None
+        or not query_states.is_cuda
+        or query_states.dtype not in (torch.bfloat16, torch.float16)
+        or (module.training and getattr(module, "attention_dropout", 0.0) != 0.0)
+        or attn_impl not in _DIRECT_FLASH_IMPLS
+    ):
+        return None
+    has_varlen_keys = False
+    if kwargs:
+        if kwargs.get("output_attentions") or kwargs.get("head_mask") is not None:
+            return None
+        for key in kwargs:
+            if key not in _ALLOWED_DIRECT_FLASH_KWARGS:
+                return None
+            if key in _SINGLE_DOC_VARLEN_KWARGS:
+                has_varlen_keys = True
+    backend = _direct_flash_backend(attn_impl)
+    if backend is None:
+        return None
+    flash_fn, varlen_fn, supports_dropout, supports_deterministic, supports_window_size, supports_max_seqlen = backend
+    is_causal = kwargs.get("is_causal")
+    is_causal = bool(is_causal) if is_causal is not None else bool(getattr(module, "is_causal", True))
+    sliding_window = getattr(module, "sliding_window", None)
+    call_kwargs: dict = {"softmax_scale": module.scaling}
+    if supports_dropout:
+        call_kwargs["dropout_p"] = 0.0
+    if supports_deterministic:
+        call_kwargs["deterministic"] = flash_attention_deterministic()
+
+    def _attach_window(eff_len: int) -> bool:
+        if sliding_window is not None and eff_len > sliding_window:
+            if not supports_window_size:
+                return False
+            call_kwargs["window_size"] = (sliding_window - 1, sliding_window - 1)
+        return True
+
+    if has_varlen_keys:
+        if _is_single_dense_varlen(kwargs, batch_size, seq_length):
+            if not _attach_window(seq_length):
+                return None
+            call_kwargs["causal"] = is_causal and seq_length > 1
+            return flash_fn, call_kwargs, False
+        bounds = _extract_varlen_bounds(kwargs)
+        if varlen_fn is None or bounds is None:
+            return None
+        cu_q, cu_k, max_q, max_k = bounds
+        if not _attach_window(max_q):
+            return None
+        call_kwargs["causal"] = is_causal
+        call_kwargs["cu_seqlens_q"] = cu_q
+        call_kwargs["cu_seqlens_k"] = cu_k
+        if supports_max_seqlen:
+            call_kwargs["max_seqlen_q"] = max_q
+            call_kwargs["max_seqlen_k"] = max_k
+        return varlen_fn, call_kwargs, True
+
+    position_ids = kwargs.get("position_ids")
+    if position_ids is not None and flash_utils._is_packed_sequence(position_ids, batch_size):
+        if varlen_fn is None:
+            return None
+        (cu_q, cu_k), (max_q, max_k) = flash_utils.prepare_fa_kwargs_from_position_ids(position_ids)
+        if torch.is_tensor(max_q):
+            max_q_int = _cached_int_scalar(max_q)
+            max_k = (
+                max_q_int if max_k is max_q else (_cached_int_scalar(max_k) if torch.is_tensor(max_k) else int(max_k))
+            )
+            max_q = max_q_int
+        elif torch.is_tensor(max_k):
+            max_k = _cached_int_scalar(max_k)
+        if not _attach_window(max_q):
+            return None
+        call_kwargs["causal"] = is_causal
+        call_kwargs["cu_seqlens_q"] = cu_q
+        call_kwargs["cu_seqlens_k"] = cu_k
+        if supports_max_seqlen:
+            call_kwargs["max_seqlen_q"] = max_q
+            call_kwargs["max_seqlen_k"] = max_k
+        return varlen_fn, call_kwargs, True
+
+    if not _attach_window(seq_length):
+        return None
+    call_kwargs["causal"] = is_causal and seq_length > 1
+    return flash_fn, call_kwargs, False
+
+
 def _fa4_bwd_pack_gqa_choices() -> tuple[str, ...]:
     """Both of FA4's backward packing choices, unless the run pins one."""
     pinned = os.environ.get(FA4_BWD_PACK_GQA_ENV)

@@ -29,6 +29,7 @@ from halo.kernels.muse_spark import (
     warm_muse_spark_kernels,
 )
 from halo.log import warn_once
+from halo.models.attention.backend_setup import resolve_direct_flash_call
 from halo.models.gradient_checkpointing import active_recompute_scope, patch_layer_forward
 from halo.models.kernel_warmups import register_kernel_warmup
 from halo.models.upstream.upstream_guard import takes_legacy_cache_names, verify_upstream_parameters
@@ -949,29 +950,54 @@ def _attention_forward(
         and not kwargs.get("output_attentions", False)
         and attention_interface is flash_attention.flash_attention_forward
     ):
-        is_causal = kwargs.get("is_causal")
-        is_causal = is_causal if is_causal is not None else self.is_causal
-        flash_kwargs = (
-            {k: v for k, v in kwargs.items() if k not in _FLASH_EXPLICIT_KEYS}
-            if (kwargs and not _FLASH_EXPLICIT_KEYS.isdisjoint(kwargs))
-            else kwargs
-        )
-        attn_output = flash_attention._flash_attention_forward(
-            query_states,
-            key_states,
-            value_states,
+        batch_size, seq_length = input_shape[0], input_shape[1]
+        direct = resolve_direct_flash_call(
+            self,
+            self.config._attn_implementation,
             attention_mask,
-            query_length=query_states.shape[1],
-            is_causal=is_causal,
-            dropout=self.attention_dropout if self.training else 0.0,
-            softmax_scale=self.scaling,
-            sliding_window=self.sliding_window,
-            use_top_left_mask=flash_attention._use_top_left_mask,
-            target_dtype=flash_attention.get_target_dtype(query_states, self),
-            attn_implementation=self.config._attn_implementation,
-            layer_idx=self.layer_idx,
-            **flash_kwargs,
+            batch_size,
+            seq_length,
+            query_states,
+            kwargs,
         )
+        if direct is not None:
+            flash_fn, call_kwargs, is_varlen = direct
+            if is_varlen:
+                total_tokens = batch_size * seq_length
+                attn_output = flash_fn(
+                    query_states.view(total_tokens, -1, self.head_dim),
+                    key_states.view(total_tokens, -1, self.head_dim),
+                    value_states.view(total_tokens, -1, self.head_dim),
+                    **call_kwargs,
+                )
+            else:
+                attn_output = flash_fn(query_states, key_states, value_states, **call_kwargs)
+            if isinstance(attn_output, tuple):
+                attn_output = attn_output[0]
+        else:
+            is_causal = kwargs.get("is_causal")
+            is_causal = is_causal if is_causal is not None else self.is_causal
+            flash_kwargs = (
+                {k: v for k, v in kwargs.items() if k not in _FLASH_EXPLICIT_KEYS}
+                if (kwargs and not _FLASH_EXPLICIT_KEYS.isdisjoint(kwargs))
+                else kwargs
+            )
+            attn_output = flash_attention._flash_attention_forward(
+                query_states,
+                key_states,
+                value_states,
+                attention_mask,
+                query_length=seq_length,
+                is_causal=is_causal,
+                dropout=self.attention_dropout if self.training else 0.0,
+                softmax_scale=self.scaling,
+                sliding_window=self.sliding_window,
+                use_top_left_mask=flash_attention._use_top_left_mask,
+                target_dtype=flash_attention.get_target_dtype(query_states, self),
+                attn_implementation=self.config._attn_implementation,
+                layer_idx=self.layer_idx,
+                **flash_kwargs,
+            )
         attn_weights = None
     else:
         query_states = query_states.transpose(1, 2)
@@ -1101,6 +1127,32 @@ def warm_muse_spark(model: nn.Module) -> None:
     for (device, dtype), (centered, input_scaled, residual, attn_res, ffn_res, attn_heads, attn_res_pre_ffn) in sorted(
         by_device.items(), key=str
     ):
+        has_trainable_norm = any(
+            getattr(m, "weight", getattr(m, "gate", None)).requires_grad
+            for m in model.modules()
+            if isinstance(
+                m,
+                (
+                    modeling_muse_spark.MuseSparkTextCenteredRMSNorm,
+                    modeling_muse_spark.MuseSparkTextInputScaledRMSNorm,
+                    modeling_muse_spark.MuseSparkResidualGate,
+                ),
+            )
+            and getattr(m, "weight", getattr(m, "gate", None)) is not None
+        )
+        has_frozen_norm = any(
+            not getattr(m, "weight", getattr(m, "gate", None)).requires_grad
+            for m in model.modules()
+            if isinstance(
+                m,
+                (
+                    modeling_muse_spark.MuseSparkTextCenteredRMSNorm,
+                    modeling_muse_spark.MuseSparkTextInputScaledRMSNorm,
+                    modeling_muse_spark.MuseSparkResidualGate,
+                ),
+            )
+            and getattr(m, "weight", getattr(m, "gate", None)) is not None
+        )
         warm_muse_spark_kernels(
             device,
             dtype,
@@ -1112,6 +1164,8 @@ def warm_muse_spark(model: nn.Module) -> None:
             ffn_res,
             attn_heads,
             attn_res_pre_ffn,
+            warm_trainable=has_trainable_norm or not has_frozen_norm,
+            warm_frozen=has_frozen_norm or not has_trainable_norm,
         )
 
 

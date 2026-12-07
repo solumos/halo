@@ -143,7 +143,13 @@ def _launch_async_mask_probe(
 ) -> tuple[int, int, int, int, torch.Tensor, torch.cuda.Event] | None:
     """Overlap ``(attention_mask == 1).all()`` (and optional ``position_ids`` restart check) D2H readback on the
     compaction side stream ahead of ``embed_tokens``."""
-    if not isinstance(attention_mask, torch.Tensor) or attention_mask.ndim != 2 or not attention_mask.is_cuda:
+    if (
+        not isinstance(attention_mask, torch.Tensor)
+        or attention_mask.ndim != 2
+        or not attention_mask.is_cuda
+        or attention_mask.is_inference()
+        or torch.is_inference_mode_enabled()
+    ):
         return None
     device = attention_mask.device
     dev = device.index if device.index is not None else torch.cuda.current_device()
@@ -170,6 +176,7 @@ def _launch_async_mask_probe(
         and position_ids.device == device
         and position_ids.ndim >= 2
         and position_ids.shape[-1] > 1
+        and not position_ids.is_inference()
     )
     current = torch.cuda.current_stream(device)
     side.wait_stream(current)
@@ -2927,6 +2934,27 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
                         else:
                             shift_labels = shift_labels.contiguous()
                         precomputed_active = _launch_async_label_compaction(shift_labels, ignore_idx)
+        elif (
+            isinstance(attention_mask, torch.Tensor)
+            and attention_mask.is_cuda
+            and not attention_mask.is_inference()
+            and not torch.is_inference_mode_enabled()
+            and not torch.compiler.is_compiling()
+            and torch.cuda.get_sync_debug_mode() == 0
+            and not torch.cuda.is_current_stream_capturing()
+        ):
+            # Full-logits forwards (e.g. Offline GRPO with labels=None) also check attention_mask right after
+            # embed_tokens; launch the side-stream probe before self.model(...) so the main stream never stalls.
+            dev = (
+                attention_mask.device.index if attention_mask.device.index is not None else torch.cuda.current_device()
+            )
+            with _compact_lock:
+                side = _compact_streams.get(dev)
+                if side is None:
+                    side = torch.cuda.Stream(device=attention_mask.device)
+                    _compact_streams[dev] = side
+            start_async_flash_mask_check(attention_mask, side)
+            mask_probe = _launch_async_mask_probe(attention_mask, position_ids)
 
         cache_name = resolve_cache_name(self.model.forward)
         text_only_input_ids = (
@@ -2981,7 +3009,32 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
                     and not hasattr(raw_logits, "_local_tensor")
                     and raw_logits.dtype in (torch.bfloat16, torch.float16, torch.float32)
                 ):
-                    logits = fused_scale_softcap(raw_logits, transform.logit_scale, transform.softcap)
+                    can_inplace = (
+                        raw_logits.is_contiguous()
+                        and (
+                            not torch.is_grad_enabled()
+                            or (
+                                not raw_logits.is_leaf
+                                and (
+                                    not raw_logits._is_view()
+                                    or (
+                                        raw_logits._base is not None
+                                        and not raw_logits._base.is_leaf
+                                        and raw_logits._base.numel() == raw_logits.numel()
+                                    )
+                                )
+                            )
+                        )
+                        and not any(
+                            not (getattr(h, "__module__", None) or getattr(type(h), "__module__", "")).startswith(
+                                "torch.distributed.fsdp"
+                            )
+                            for h in self.lm_head._forward_hooks.values()
+                        )
+                    )
+                    logits = fused_scale_softcap(
+                        raw_logits, transform.logit_scale, transform.softcap, inplace=can_inplace
+                    )
                 else:
                     logits = transform.scale_logits(raw_logits)
             else:

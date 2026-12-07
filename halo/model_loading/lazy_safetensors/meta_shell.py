@@ -11,7 +11,9 @@ import torch.nn as nn
 from accelerate import init_empty_weights
 from transformers import PreTrainedModel
 from transformers.dynamic_module_utils import get_class_from_dynamic_module
+from transformers.models.auto.auto_factory import _BaseAutoModelClass
 
+from halo.checkpoint.reading import resolve_cached_sharded_dir
 from halo.model_loading.buffer_repair import repair_meta_nonpersistent_buffers
 from halo.model_loading.dtype import resolve_load_dtype
 from halo.model_loading.model_preparation import find_generation_config
@@ -99,6 +101,13 @@ def _instantiate_from_config_on_meta(model_class, config, dtype, trust_remote_co
             f"Could not build a config-only meta-device shell for {model_class.__name__} ({type(e).__name__}: {e})."
         ) from e
     _apply_fp32_dtype_plan(model, dtype)
+    # Persistent buffers come from the checkpoint; move them back to meta so stranded_on_meta still catches a missed
+    # buffer and large persistent tables allocate no CPU RAM, while non-persistent buffers stay real.
+    for module in model.modules():
+        non_persistent = module._non_persistent_buffers_set
+        for attr, buf in list(module._buffers.items()):
+            if buf is not None and not buf.is_meta and attr not in non_persistent:
+                module._buffers[attr] = buf.to("meta")
     return model
 
 
@@ -161,6 +170,51 @@ def _materialize_nonpersistent_buffers_from_config_twin(
     )
 
 
+_FAST_META_SHELL_KWARGS = frozenset({"attn_implementation", "revision", "local_files_only"})
+_STOCK_PRETRAINED_FROM_PRETRAINED = PreTrainedModel.from_pretrained.__func__
+_STOCK_AUTO_FROM_PRETRAINED = _BaseAutoModelClass.from_pretrained.__func__
+
+
+def _is_stock_from_pretrained(model_class) -> bool:
+    fn = getattr(model_class, "from_pretrained", None)
+    func = getattr(fn, "__func__", None)
+    if func is _STOCK_PRETRAINED_FROM_PRETRAINED:
+        return True
+    return (
+        isinstance(model_class, type)
+        and issubclass(model_class, _BaseAutoModelClass)
+        and func is _STOCK_AUTO_FROM_PRETRAINED
+    )
+
+
+def _can_skip_sharded_meta_from_pretrained(model_name_or_path: str, model_class, config, model_kwargs: dict) -> bool:
+    """True when a locally cached sharded native checkpoint can build its meta shell straight from ``config`` without
+    ``from_pretrained(device_map='meta')`` opening and scanning every shard header."""
+    if (
+        not isinstance(model_name_or_path, str)
+        or not _is_stock_from_pretrained(model_class)
+        or resolve_cached_sharded_dir(
+            model_name_or_path,
+            revision=model_kwargs.get("revision"),
+            local_files_only=bool(model_kwargs.get("local_files_only", False)),
+        )
+        is None
+        or getattr(config, "auto_map", None)
+        or getattr(config, "quantization_config", None) is not None
+        or not (model_kwargs.keys() <= _FAST_META_SHELL_KWARGS)
+    ):
+        return False
+    concrete_cls = model_class
+    mapping = getattr(model_class, "_model_mapping", None)
+    if mapping is not None:
+        if type(config) not in mapping:
+            return False
+        concrete_cls = mapping[type(config)]
+    return _is_stock_from_pretrained(concrete_cls) and not getattr(
+        concrete_cls, "_checkpoint_conversion_mapping", None
+    )
+
+
 def instantiate_on_meta(
     model_name_or_path: str,
     model_class,
@@ -172,15 +226,18 @@ def instantiate_on_meta(
     **model_kwargs,
 ) -> nn.Module:
     """Instantiate on meta at the run's ``dtype``. ``from_pretrained(device_map="meta")`` first (weight tying, custom
-    init); a config-only build when that fails (GLM4's non-Parameter attrs) or under ``config_only``, for an index
-    naming shards this filesystem lacks (a per-node pipeline save)."""
+    init); a config-only build when that fails (GLM4's non-Parameter attrs), on sharded native checkpoints with no
+    conversion mapping, or under ``config_only``, for an index naming shards this filesystem lacks (a per-node
+    pipeline save)."""
     model_class = _resolve_remote_code_class(model_class, config, trust_remote_code, model_kwargs.get("revision"))
     dtype = resolve_load_dtype(dtype, config)
     if "attn_implementation" in model_kwargs:
         model_kwargs["attn_implementation"] = resolve_build_attn_implementation(
             config, model_kwargs["attn_implementation"]
         )
-    if not config_only:
+    if not config_only and not _can_skip_sharded_meta_from_pretrained(
+        model_name_or_path, model_class, config, model_kwargs
+    ):
         try:
             model = model_class.from_pretrained(
                 model_name_or_path,

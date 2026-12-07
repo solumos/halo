@@ -3,14 +3,10 @@ planner's knowledge and arrives here as plans."""
 
 from __future__ import annotations
 
-import ctypes
-import errno
 import gc
-import json
 import logging
 import math
 import os
-import struct
 import threading
 from collections import defaultdict, deque
 from collections.abc import Callable, Iterable
@@ -25,7 +21,14 @@ import torch.nn as nn
 from safetensors import safe_open
 from transformers import PreTrainedModel
 
-from halo.checkpoint.reading import advise_willneed
+from halo.checkpoint.reading import (
+    SAFETENSORS_DTYPES,
+    SafetensorsHeader,
+    advise_willneed,
+    has_libc_pread,
+    parse_safetensors_header,
+    pread_into_ptr,
+)
 from halo.hardware import available_cpu_count, device_total_bytes
 from halo.log import KEY_PREVIEW_COUNT
 from halo.model_loading.checkpoint_coverage import verify_checkpoint_coverage
@@ -45,86 +48,15 @@ _STAGE_THREADS = 4
 _PARALLEL_STAGE_MIN_BYTES = 8 * 2**20
 _FADVISE_MERGE_GAP_BYTES = 2**20
 
-_SAFETENSORS_DTYPES: dict[str, torch.dtype] = {
-    "BF16": torch.bfloat16,
-    "F16": torch.float16,
-    "F32": torch.float32,
-    "F64": torch.float64,
-    "I8": torch.int8,
-    "I16": torch.int16,
-    "I32": torch.int32,
-    "I64": torch.int64,
-    "U8": torch.uint8,
-    "BOOL": torch.bool,
-}
-
-
-def _resolve_libc_pread():
-    """Return Linux ``libc.pread`` bound with ``use_errno=True`` (releases GIL), or ``None`` off Linux."""
-    if os.name != "posix":
-        return None
-    try:
-        fn = ctypes.CDLL(None, use_errno=True).pread
-    except (AttributeError, OSError):
-        return None
-    fn.argtypes = (ctypes.c_int, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int64)
-    fn.restype = ctypes.c_ssize_t
-    return fn
-
-
-_LIBC_PREAD = _resolve_libc_pread()
-
-
-def _pread_into_ptr(fd: int, dst_ptr: int, size: int, offset: int) -> None:
-    """Read ``size`` bytes from ``fd`` at ``offset`` straight into ``dst_ptr`` with zero intermediate copy."""
-    done = 0
-    while done < size:
-        n = _LIBC_PREAD(fd, dst_ptr + done, size - done, offset + done)
-        if n < 0:
-            err = ctypes.get_errno()
-            if err == errno.EINTR:
-                continue
-            raise OSError(err, os.strerror(err))
-        if n == 0:
-            raise EOFError(f"Unexpected EOF reading safetensors shard at offset {offset + done}")
-        done += n
+_SAFETENSORS_DTYPES = SAFETENSORS_DTYPES
+_ShardHeader = SafetensorsHeader
+_parse_shard_header = parse_safetensors_header
+_pread_into_ptr = pread_into_ptr
+_LIBC_PREAD = pread_into_ptr if has_libc_pread() else None
 
 
 def _copy_byte_slice(dst: torch.Tensor, src: torch.Tensor, start: int, end: int) -> None:
     dst[start:end].copy_(src[start:end])
-
-
-@dataclass(frozen=True)
-class _ShardHeader:
-    """Parsed safetensors JSON header: byte start of tensor payloads plus ``key -> (dtype, shape, start, end)``."""
-
-    data_base: int
-    entries: dict[str, tuple[str, tuple[int, ...], int, int]]
-
-
-def _parse_shard_header(shard_path: str) -> _ShardHeader | None:
-    """Parse a safetensors shard header once; returns ``None`` on a malformed header so callers fall back."""
-    try:
-        with open(shard_path, "rb") as fh:
-            raw_len = fh.read(8)
-            if len(raw_len) != 8:
-                return None
-            header_len = struct.unpack("<Q", raw_len)[0]
-            header = json.loads(fh.read(header_len))
-    except (OSError, ValueError, struct.error):
-        return None
-    if not isinstance(header, dict):
-        return None
-    entries: dict[str, tuple[str, tuple[int, ...], int, int]] = {}
-    for key, meta in header.items():
-        if not isinstance(meta, dict):
-            continue
-        offsets = meta.get("data_offsets")
-        dtype_name = meta.get("dtype")
-        shape = meta.get("shape")
-        if isinstance(dtype_name, str) and isinstance(shape, list) and isinstance(offsets, list) and len(offsets) == 2:
-            entries[key] = (dtype_name, tuple(int(d) for d in shape), int(offsets[0]), int(offsets[1]))
-    return _ShardHeader(data_base=8 + header_len, entries=entries)
 
 
 def _plan_byte_range(header: _ShardHeader, disk_key: str, plan: WeightPlan) -> tuple[int, int] | None:

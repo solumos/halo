@@ -7,19 +7,37 @@ from __future__ import annotations
 import logging
 import os
 import re
+from collections import defaultdict
 from collections.abc import Iterable, Iterator
+from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import contextmanager
 
+import torch
 import torch.nn as nn
-from transformers import PreTrainedModel
+from accelerate import init_empty_weights
+from transformers import AutoConfig, GenerationConfig, PreTrainedModel
+from transformers.models.auto.auto_factory import _BaseAutoModelClass
 from transformers.utils import CONFIG_NAME
 
-from halo.checkpoint.format import ADAPTER_CONFIG_FILE
+from halo.checkpoint.format import ADAPTER_CONFIG_FILE, index_declares_ep_shards
+from halo.checkpoint.reading import (
+    SAFETENSORS_DTYPES,
+    advise_willneed,
+    has_libc_pread,
+    parse_safetensors_header,
+    pread_into_ptr,
+    read_checkpoint_index,
+    resolve_cached_sharded_dir,
+)
 from halo.env import env_flag, env_pinned
+from halo.hardware import available_cpu_count
+from halo.model_loading.dtype import DTYPE_BY_NAME
 from halo.model_loading.remote_code import reject_untieable_list_ties
 from halo.models.attention.selection import resolve_build_attn_implementation
 from halo.models.introspection.config_access import drop_toolkit_stamps
+from halo.models.introspection.param_roles import fp32_pin_matches
 from halo.models.upstream.conversion_overrides import verify_conversion_overrides_intact
+from halo.runtime.ranks import get_local_rank, get_local_world_size
 
 logger = logging.getLogger(__name__)
 
@@ -119,6 +137,255 @@ def reject_adapter_directory(model_name_or_path: str) -> None:
     )
 
 
+_FAST_CPU_LOAD_ALLOWED_KWARGS = frozenset(
+    {
+        "config",
+        "dtype",
+        "torch_dtype",
+        "attn_implementation",
+        "trust_remote_code",
+        "revision",
+        "local_files_only",
+        "device_map",
+        "low_cpu_mem_usage",
+    }
+)
+_MAX_CPU_PREAD_WORKERS = 8
+# Captured at import time so monkeypatches on PreTrainedModel / AutoModel.from_pretrained always bypass the fast path.
+_STOCK_PRETRAINED_FROM_PRETRAINED = PreTrainedModel.from_pretrained.__func__
+_STOCK_AUTO_FROM_PRETRAINED = _BaseAutoModelClass.from_pretrained.__func__
+
+
+def _is_stock_from_pretrained(model_class) -> bool:
+    """True when ``model_class.from_pretrained`` is stock transformers (not a test stub or custom override)."""
+    fn = getattr(model_class, "from_pretrained", None)
+    func = getattr(fn, "__func__", None)
+    if func is _STOCK_PRETRAINED_FROM_PRETRAINED:
+        return True
+    return (
+        isinstance(model_class, type)
+        and issubclass(model_class, _BaseAutoModelClass)
+        and func is _STOCK_AUTO_FROM_PRETRAINED
+    )
+
+
+def _coerce_torch_dtype(value) -> torch.dtype | None:
+    if isinstance(value, torch.dtype):
+        return value
+    if isinstance(value, str):
+        resolved = DTYPE_BY_NAME.get(value) or getattr(torch, value, None)
+        if isinstance(resolved, torch.dtype):
+            return resolved
+    return None
+
+
+def _resolve_fast_cpu_load_dtype(raw_dtype, config) -> torch.dtype | None:
+    """Match stock ``from_pretrained`` dtype semantics: unset -> default dtype, ``"auto"`` -> config dtype."""
+    if raw_dtype is None:
+        return torch.get_default_dtype()
+    if raw_dtype == "auto":
+        cfg_dt = getattr(config, "dtype", None)
+        if cfg_dt is None:
+            cfg_dt = getattr(config, "torch_dtype", None)
+        return _coerce_torch_dtype(cfg_dt)
+    return _coerce_torch_dtype(raw_dtype)
+
+
+def _try_fast_sharded_cpu_load(model_class, model_name_or_path: str | None, kwargs: dict) -> PreTrainedModel | None:
+    """Direct multi-threaded ``libc.pread`` safetensors loader for complete local sharded checkpoints on CPU.
+    Returns ``None`` on any non-trivial case (missing keys, conversion mappings, FP8, remote code, GPU device_map) so
+    :func:`from_pretrained_verified` falls back seamlessly to ``model_class.from_pretrained``."""
+    if (
+        not has_libc_pread()
+        or not isinstance(model_name_or_path, str)
+        or not _is_stock_from_pretrained(model_class)
+        or not (kwargs.keys() <= _FAST_CPU_LOAD_ALLOWED_KWARGS)
+        or kwargs.get("device_map") not in (None, "cpu")
+        or kwargs.get("low_cpu_mem_usage") is False
+    ):
+        return None
+    local_dir = resolve_cached_sharded_dir(
+        model_name_or_path,
+        revision=kwargs.get("revision"),
+        local_files_only=bool(kwargs.get("local_files_only", False)),
+    )
+    if local_dir is None:
+        return None
+    try:
+        index = read_checkpoint_index(local_dir)
+    except (OSError, ValueError):
+        return None
+    if index_declares_ep_shards(index):
+        return None
+    weight_map = index.get("weight_map")
+    if not isinstance(weight_map, dict) or not weight_map:
+        return None
+    shard_names = sorted(set(weight_map.values()))
+    if any(not os.path.isfile(os.path.join(local_dir, s)) for s in shard_names):
+        return None
+
+    config = kwargs.get("config")
+    config_was_none = config is None
+    if config is None:
+        try:
+            config = AutoConfig.from_pretrained(
+                local_dir,
+                trust_remote_code=bool(kwargs.get("trust_remote_code", False)),
+                local_files_only=True,
+            )
+        except Exception:
+            return None
+        drop_toolkit_stamps(config)
+    if getattr(config, "auto_map", None) or getattr(config, "quantization_config", None) is not None:
+        return None
+
+    concrete_cls = model_class
+    mapping = getattr(model_class, "_model_mapping", None)
+    if mapping is not None:
+        if type(config) not in mapping:
+            return None
+        concrete_cls = mapping[type(config)]
+    if (
+        not isinstance(concrete_cls, type)
+        or not issubclass(concrete_cls, PreTrainedModel)
+        or not _is_stock_from_pretrained(concrete_cls)
+        or getattr(concrete_cls, "_checkpoint_conversion_mapping", None)
+    ):
+        return None
+
+    raw_dtype = kwargs.get("dtype", kwargs.get("torch_dtype"))
+    load_dtype = _resolve_fast_cpu_load_dtype(raw_dtype, config)
+    if load_dtype is None:
+        return None
+    build_kwargs: dict = {"dtype": load_dtype}
+    if "attn_implementation" in kwargs and kwargs["attn_implementation"] is not None:
+        build_kwargs["attn_implementation"] = resolve_build_attn_implementation(config, kwargs["attn_implementation"])
+    try:
+        with init_empty_weights(include_buffers=False):
+            model = concrete_cls._from_config(config, **build_kwargs)
+    except Exception:
+        return None
+
+    fp32_pins = set(
+        fp32_pin_matches((name for name, _ in model.named_parameters()), model._get_dtype_plan(load_dtype))
+    )
+    for name in fp32_pins:
+        param = model.get_parameter(name)
+        param.data = param.data.to(torch.float32)
+
+    state = model.state_dict(keep_vars=True)
+    aliases_by_id: dict[int, list[str]] = defaultdict(list)
+    for key, tensor in state.items():
+        aliases_by_id[id(tensor)].append(key)
+    covered_ids = {id(tensor) for key, tensor in state.items() if key in weight_map}
+    if any(key not in weight_map and id(tensor) not in covered_ids for key, tensor in state.items()):
+        return None
+
+    headers = {}
+    for shard in shard_names:
+        hdr = parse_safetensors_header(os.path.join(local_dir, shard))
+        if hdr is None:
+            return None
+        headers[shard] = hdr
+
+    by_shard: dict[str, list[tuple[list[str], torch.dtype, torch.dtype, tuple[int, ...], int, int, bool, bool]]] = (
+        defaultdict(list)
+    )
+    seen_ids: set[int] = set()
+    for key, tensor in state.items():
+        if key not in weight_map or id(tensor) in seen_ids:
+            continue
+        shard = weight_map[key]
+        entry = headers[shard].entries.get(key)
+        if entry is None:
+            return None
+        dtype_name, shape, rel_start, rel_end = entry
+        src_dtype = SAFETENSORS_DTYPES.get(dtype_name)
+        if src_dtype is None or shape != tuple(tensor.shape):
+            return None
+        nbytes = rel_end - rel_start
+        if nbytes != tensor.numel() * src_dtype.itemsize:
+            return None
+        seen_ids.add(id(tensor))
+        is_param = isinstance(tensor, nn.Parameter)
+        target_dtype = tensor.dtype if is_param else src_dtype
+        by_shard[shard].append(
+            (
+                aliases_by_id[id(tensor)],
+                src_dtype,
+                target_dtype,
+                shape,
+                headers[shard].data_base + rel_start,
+                nbytes,
+                is_param,
+                bool(tensor.requires_grad) if is_param else False,
+            )
+        )
+
+    local_world = max(1, get_local_world_size())
+    local_rank = get_local_rank() % local_world
+    active_shards = [s for s in shard_names if by_shard[s]]
+    if local_world > 1 and len(active_shards) > 1:
+        shift = (local_rank * len(active_shards)) // local_world
+        active_shards = active_shards[shift:] + active_shards[:shift]
+
+    workers = min(_MAX_CPU_PREAD_WORKERS, max(2, available_cpu_count() // local_world))
+
+    def _read_one(fd: int, item):
+        keys, src_dtype, target_dtype, shape, abs_off, nbytes, is_param, req_grad = item
+        raw = torch.empty(shape, dtype=src_dtype, device="cpu")
+        if nbytes > 0:
+            pread_into_ptr(fd, raw.data_ptr(), nbytes, abs_off)
+        if src_dtype != target_dtype:
+            raw = raw.to(dtype=target_dtype)
+        return keys, raw, is_param, req_grad
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        for idx, shard in enumerate(active_shards):
+            shard_path = os.path.join(local_dir, shard)
+            if idx + 1 < len(active_shards):
+                advise_willneed(os.path.join(local_dir, active_shards[idx + 1]))
+            items = sorted(by_shard[shard], key=lambda it: it[4])
+            fd = os.open(shard_path, os.O_RDONLY)
+            futures = []
+            try:
+                futures = [pool.submit(_read_one, fd, item) for item in items]
+                for fut in futures:
+                    keys, tensor, is_param, req_grad = fut.result()
+                    value: nn.Parameter | torch.Tensor
+                    if is_param:
+                        value = nn.Parameter(tensor, requires_grad=req_grad)
+                        value._is_hf_initialized = True
+                    else:
+                        value = tensor
+                    for key in keys:
+                        parent_path, _, attr = key.rpartition(".")
+                        parent = model.get_submodule(parent_path) if parent_path else model
+                        if is_param:
+                            parent._parameters[attr] = value
+                        else:
+                            parent._buffers[attr] = value
+            finally:
+                if futures:
+                    wait(futures)
+                os.close(fd)
+
+    model.tie_weights()
+    if any(t.is_meta for t in model.state_dict().values()):
+        return None
+    model.name_or_path = model_name_or_path
+    if config_was_none or not getattr(model.config, "_name_or_path", None):
+        model.config._name_or_path = model_name_or_path
+    if os.path.isfile(os.path.join(local_dir, "generation_config.json")):
+        model.generation_config = GenerationConfig.from_pretrained(local_dir, local_files_only=True)
+    if kwargs.get("device_map") == "cpu":
+        model.hf_device_map = {"": "cpu"}
+    if config_was_none:
+        drop_toolkit_stamps(model.config)
+    model.eval()
+    return model
+
+
 def from_pretrained_verified(
     model_class, model_name_or_path: str | None, *, excuse_task_head: bool = True, source: str | None = None, **kwargs
 ) -> PreTrainedModel:
@@ -133,10 +400,14 @@ def from_pretrained_verified(
         kwargs["attn_implementation"] = resolve_build_attn_implementation(
             kwargs.get("config"), kwargs["attn_implementation"]
         )
-    with full_weights_on_every_rank():
-        model, loading_info = model_class.from_pretrained(model_name_or_path, output_loading_info=True, **kwargs)
-    if kwargs.get("config") is None:
-        drop_toolkit_stamps(model.config)
+    fast_model = _try_fast_sharded_cpu_load(model_class, model_name_or_path, kwargs)
+    if fast_model is not None:
+        model, loading_info = fast_model, {"missing_keys": []}
+    else:
+        with full_weights_on_every_rank():
+            model, loading_info = model_class.from_pretrained(model_name_or_path, output_loading_info=True, **kwargs)
+        if kwargs.get("config") is None:
+            drop_toolkit_stamps(model.config)
     reject_untieable_list_ties(model)
     # Ahead of the coverage gate, which would blame the checkpoint for the keys a replaced mapping misplaced.
     verify_conversion_overrides_intact(model)

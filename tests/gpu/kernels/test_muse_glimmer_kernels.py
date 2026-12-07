@@ -171,6 +171,27 @@ def _check_fused_scale_softcap_parity():
         torch.testing.assert_close(y_f, y_r, atol=atol, rtol=rtol)
         assert cos_sim(raw_f.grad, raw_r.grad, label="scale_softcap dx") > 0.9999
 
+        # In-place fused_scale_softcap on a freshly projected 3D F.linear output (a contiguous non-leaf view of
+        # mm_out, matching real causal LM heads) saves a full logits plane.
+        h_r = torch.randn(2, 16, 64, device="cuda", dtype=dtype, requires_grad=True)
+        w_r = torch.randn(V_RELEASE, 64, device="cuda", dtype=dtype, requires_grad=True) * 0.02
+        dy_3d = dy.view(2, 16, V_RELEASE)
+        raw_lin_r = F.linear(h_r, w_r)
+        y_lin_r = (torch.tanh((raw_lin_r.float() * LOGIT_SCALE) / SOFTCAP) * SOFTCAP).to(dtype)
+        (y_lin_r * dy_3d).sum().backward()
+
+        h_f = h_r.detach().clone().requires_grad_(True)
+        w_f = w_r.detach().clone().requires_grad_(True)
+        raw_lin_f = F.linear(h_f, w_f)
+        assert raw_lin_f._is_view(), "3D F.linear should produce a contiguous view"
+        orig_ptr = raw_lin_f.data_ptr()
+        y_lin_f = fused_scale_softcap(raw_lin_f, LOGIT_SCALE, SOFTCAP, inplace=True)
+        assert y_lin_f.data_ptr() == orig_ptr, "inplace fused_scale_softcap must reuse the input logits buffer"
+        (y_lin_f * dy_3d).sum().backward()
+        torch.testing.assert_close(y_lin_f, y_lin_r, atol=atol, rtol=rtol)
+        assert cos_sim(h_f.grad, h_r.grad, label="scale_softcap_inplace dh") > 0.9999
+        assert cos_sim(w_f.grad, w_r.grad, label="scale_softcap_inplace dw") > 0.9999
+
 
 def _check_qk_norm_rope_release_and_tp2():
     """Reused qk_rms_norm_rope_bthd matches eager at Muse Glimmer release (32Q/2KV) and TP=2 (16Q/1KV), D=128."""
