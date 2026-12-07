@@ -18,8 +18,8 @@ MAX_SWIGLU_LORA_RANK = 128
 SWIGLU_LORA_K_ALIGN = 64
 _MAX_WEIGHT_GRAD_BLOCKS = 256
 _SOFTCAP_BLOCK = 4096
-# Verified against upstream MuseGlimmerTextCenteredRMSNorm; updated if upstream casts weight before adding 1.0.
-_CENTERED_ADD_IN_WEIGHT_DTYPE = True
+# Verified against upstream MuseGlimmerTextCenteredRMSNorm: `output * (1.0 + self.weight.float())`.
+_CENTERED_ADD_IN_WEIGHT_DTYPE = False
 
 
 def _norm_launch(hidden: int) -> tuple[int, bool, int]:

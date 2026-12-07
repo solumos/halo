@@ -17,7 +17,7 @@ from transformers.models.muse_glimmer import modeling_muse_glimmer
 
 from halo.env import env_flag
 from halo.hardware import supports_flash_attention
-from halo.kernels.fused_glu import SILU_MUL, fused_glu_enabled
+from halo.kernels.fused_glu import GluCombine, fused_glu_enabled
 from halo.kernels.inkling2_glu import (
     fused_sigmoid_gate_mul,
     supports_fused_sigmoid_gate_mul,
@@ -48,6 +48,7 @@ UPSTREAM_ATTENTION_FORWARD = modeling_muse_glimmer.MuseGlimmerTextAttention.forw
 UPSTREAM_DECODER_LAYER_FORWARD = modeling_muse_glimmer.MuseGlimmerTextDecoderLayer.forward
 
 _SUPPORTED_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
+_SILU_MUL = GluCombine.silu()
 _MAX_QK_HALF_DIM = 1024
 _FUSED_ATTN_STACK_MIN_ROWS = 4096
 # MLP gate+up weights are 532 MiB combined at H=6656, M=19968; stacking only pays off once activation traffic dominates.
@@ -556,7 +557,7 @@ class _FusedSwiGLUDownProjLoRA(torch.autograd.Function):
         if g_2d.shape[0] >= _SWIGLU_LORA_FWD_MIN_ROWS:
             act, h = silu_mul_lora_a_fwd(g_2d, u_2d, a_c)
         else:
-            act = SILU_MUL(g_2d, u_2d)
+            act = _SILU_MUL(g_2d, u_2d)
             h = F.linear(act, a_c)
             if h.dtype != compute_dtype:
                 h = h.to(compute_dtype)
@@ -663,7 +664,7 @@ def _project_swiglu_down_lora(proj: nn.Module, gate: torch.Tensor, up: torch.Ten
                     if g_2d.shape[0] >= _SWIGLU_LORA_FWD_MIN_ROWS:
                         act, h = silu_mul_lora_a_fwd(g_2d, u_2d, a_c)
                     else:
-                        act = SILU_MUL(g_2d, u_2d)
+                        act = _SILU_MUL(g_2d, u_2d)
                         h = F.linear(act, a_c)
                     out = F.linear(act, w_base)
                     if b_c.dtype == out.dtype:
@@ -672,7 +673,7 @@ def _project_swiglu_down_lora(proj: nn.Module, gate: torch.Tensor, up: torch.Ten
                         out = out + (F.linear(h, b_c) * scale).to(out.dtype)
                     return out.view(*gate.shape[:-1], w_base.shape[0])
                 return _FusedSwiGLUDownProjLoRA.apply(gate, up, w_base, w_a, w_b, scale)
-    return _project_single_lora(proj, SILU_MUL(gate, up))
+    return _project_single_lora(proj, _SILU_MUL(gate, up))
 
 
 def _project_single_lora(proj: nn.Module, x: torch.Tensor) -> torch.Tensor:
@@ -806,16 +807,20 @@ def _is_centered_norm_fusable(norm: nn.Module, x: torch.Tensor) -> bool:
 
 
 def _rms_norm_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-    """Weightless ``MuseGlimmerRMSNorm`` via PyTorch's fused native ``F.rms_norm`` on CUDA (helps CP=2 too)."""
+    """``MuseGlimmerRMSNorm`` (weightless ``qk_norm`` and weighted ``model.norm``) via PyTorch's native
+    ``F.rms_norm`` on CUDA (helps CP=2 too)."""
     if (
         uses_muse_glimmer_kernels()
         and hidden_states.is_cuda
         and hidden_states.numel() > 0
         and hidden_states.dtype in _SUPPORTED_DTYPES
-        and getattr(self, "weight", None) is None
         and not _has_non_fsdp_hooks(self)
     ):
-        return F.rms_norm(hidden_states, (hidden_states.shape[-1],), None, self.eps)
+        weight = getattr(self, "weight", None)
+        if weight is None:
+            return F.rms_norm(hidden_states, (hidden_states.shape[-1],), None, self.eps)
+        if _is_plain_tensor(weight) and weight.is_cuda and weight.dtype == hidden_states.dtype:
+            return F.rms_norm(hidden_states, (hidden_states.shape[-1],), weight, self.eps)
     return UPSTREAM_RMS_NORM_FORWARD(self, hidden_states)
 
 
@@ -842,11 +847,11 @@ def _mlp_forward(self, x: torch.Tensor) -> torch.Tensor:
         and self.gate_proj.weight.shape == self.up_proj.weight.shape
     ):
         packed = _FusedStackedLinear.apply(x, self.gate_proj.weight, self.up_proj.weight)
-        return self.down_proj(SILU_MUL.packed(packed))
+        return self.down_proj(_SILU_MUL.packed(packed))
     gate = self.gate_proj(x)
     up = self.up_proj(x)
     if gate.dtype in _SUPPORTED_DTYPES and up.dtype == gate.dtype:
-        return self.down_proj(SILU_MUL(gate, up))
+        return self.down_proj(_SILU_MUL(gate, up))
     return self.down_proj(self.act_fn(gate) * up)
 
 

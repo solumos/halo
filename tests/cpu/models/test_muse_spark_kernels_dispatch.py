@@ -34,7 +34,7 @@ from halo.models.families import muse_spark as family
 from halo.models.gradient_checkpointing import active_recompute_scope, scoped_checkpoint_func
 from tests.common.attention_stubs import install_compile_counting_cute
 from tests.common.models import TINY_MUSE_SPARK_TEXT_CONFIG
-from tests.common.tiny_models import TINY_MOE_VLM_FAMILIES, tiny_family_model
+from tests.common.tiny_models import TINY_MOE_FAMILIES, tiny_family_model
 
 KNOB = "HALO_MUSE_SPARK_KERNELS"
 
@@ -239,7 +239,7 @@ def test_fa4_warmup_skips_unreachable_muse_spark_towers_and_rotates_by_local_ran
     assert _rotated_for_local_rank([0, 1, 2, 3, 4, 5, 6, 7]) == [4, 5, 6, 7, 0, 1, 2, 3]
     assert ms_kernels._rotated_for_local_rank([0, 1, 2, 3]) == [2, 3, 0, 1]
 
-    model = tiny_family_model(TINY_MOE_VLM_FAMILIES["muse_spark"]).to(torch.bfloat16).train()
+    model = tiny_family_model(TINY_MOE_FAMILIES["muse_spark"]).to(torch.bfloat16).train()
     model.config._attn_implementation = "flash_attention_4"
     for module in model.modules():
         if hasattr(module, "config") and hasattr(module.config, "_attn_implementation"):

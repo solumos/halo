@@ -11,7 +11,7 @@ import torch.nn.functional as F
 from peft import LoraConfig, get_peft_model
 from transformers.models.muse_glimmer.modeling_muse_glimmer import MuseGlimmerTextCenteredRMSNorm
 
-from halo.kernels.fused_glu import SILU_MUL
+from halo.kernels.fused_glu import GluCombine
 from halo.kernels.inkling2_glu import fused_sigmoid_gate_mul
 from halo.kernels.muse_glimmer import (
     centered_rms_norm_residual_add,
@@ -38,6 +38,7 @@ V_RELEASE = 202048
 Q_SCALE = 3.87
 LOGIT_SCALE = 0.19611613513818404
 SOFTCAP = 20.0
+_SILU_MUL = GluCombine.silu()
 
 
 def _eager_centered_rms_norm(x: torch.Tensor, w: torch.Tensor, eps: float) -> torch.Tensor:
@@ -447,7 +448,7 @@ def _benchmark_release_shapes():
 
     def _f_glu():
         gg, uu = g.detach().requires_grad_(True), u.detach().requires_grad_(True)
-        (SILU_MUL(gg, uu) * dm).sum().backward()
+        (_SILU_MUL(gg, uu) * dm).sum().backward()
 
     t_eg, t_fg = _time(_e_glu), _time(_f_glu)
     log(f"  [bench T=4096] swiglu [4096,19968]: eager={t_eg:.3f}ms fused={t_fg:.3f}ms ({t_eg / t_fg:.2f}x)")
@@ -494,7 +495,7 @@ def _benchmark_release_shapes():
         gg, uu = g.detach().requires_grad_(True), u.detach().requires_grad_(True)
         wa, wb = w_da.detach().requires_grad_(True), w_db.detach().requires_grad_(True)
         with torch.amp.autocast("cuda", dtype=torch.bfloat16):
-            o = _FusedSingleProjLoRA.apply(SILU_MUL(gg, uu), w_down, wa, wb, 2.0)
+            o = _FusedSingleProjLoRA.apply(_SILU_MUL(gg, uu), w_down, wa, wb, 2.0)
             (o * d_out).sum().backward()
 
     def _f_sd():
