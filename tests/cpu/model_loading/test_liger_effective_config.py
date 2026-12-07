@@ -39,9 +39,14 @@ from halo.models.introspection.config_access import (
 )
 from halo.models.moe.family_specs import find_moe_family_spec_for_config
 from tests.common.liger_appliers import liger_applier
-from tests.common.models import TINY_MOE_VLM_FAMILIES, tiny_family_model
 from tests.common.prefix_lm import tiny_paligemma_config, tiny_paligemma_processor
-from tests.common.tiny_models import TINY_DENSE_FAMILY, TINY_MOE_FAMILIES, TINY_QWEN3_VL_FAMILY, tiny_family_model
+from tests.common.tiny_models import (
+    TINY_DENSE_FAMILY,
+    TINY_MOE_FAMILIES,
+    TINY_MOE_VLM_FAMILIES,
+    TINY_QWEN3_VL_FAMILY,
+    tiny_family_model,
+)
 
 _PRE_LOAD_STAMPS = (dispatch.LIGER_APPLIED_CONFIG_ATTR, dispatch.LIGER_CP_FUSED_LOSS_ATTR, RESOLVED_SINKS_RESET_ATTR)
 
