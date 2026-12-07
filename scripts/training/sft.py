@@ -327,6 +327,7 @@ def _resolve_sft_warmup_scope(
     *,
     is_vlm: bool,
     is_preprocessed: bool,
+    dataset_presharded: bool,
 ) -> KernelWarmupScope:
     """Build a rank-uniform warmup scope skipping FA4/Triton variants this SFT run cannot execute."""
     warm_non_causal = is_vlm
@@ -383,10 +384,15 @@ def _resolve_sft_warmup_scope(
             seq_len_is_pow2 = local_seq > 0 and (local_seq & (local_seq - 1)) == 0
             max_steps = int(getattr(sft_config, "max_steps", -1) or -1)
             grad_accum = max(1, int(getattr(sft_config, "gradient_accumulation_steps", 1) or 1))
+            per_rank_min_rows = (
+                global_min_rows
+                if dataset_presharded
+                else global_min_rows // max(1, int(getattr(parallelism_config, "data_parallel_size", 1) or 1))
+            )
             no_partial_batch = (
                 bsz == 1
                 or bool(getattr(sft_config, "dataloader_drop_last", False))
-                or (max_steps > 0 and global_min_rows >= max_steps * bsz * grad_accum)
+                or (max_steps > 0 and per_rank_min_rows >= max_steps * bsz * grad_accum)
             )
             if no_partial_batch:
                 batch_size = bsz
@@ -583,6 +589,7 @@ def main():
         context,
         is_vlm=is_vlm,
         is_preprocessed=is_preprocessed,
+        dataset_presharded=dataset_presharded,
     )
     with kernel_warmup_scope(warmup_scope):
         policy = load_policy_model(

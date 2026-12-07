@@ -499,8 +499,12 @@ def _mla_layouts(model: nn.Module) -> set[tuple]:
             dtypes = (torch.bfloat16,) if _is_bf16_config(module.config) else (torch.bfloat16, torch.float32)
         else:
             dtypes = (weight.dtype,)
-        always_zero_copy_v = (
-            getattr(module.config, "_attn_implementation", None) in _DIRECT_FLASH_IMPLS
+        impl = getattr(module.config, "_attn_implementation", None)
+        direct_flash_ok = (
+            impl in _DIRECT_FLASH_IMPLS
+            and float(getattr(module, "attention_dropout", 0.0) or 0.0) == 0.0
+            and mistral4_modeling.ALL_ATTENTION_FUNCTIONS.get_interface(impl, None) is flash_attention_forward
+            and _direct_flash_backend(impl) is not None
             and module.qk_head_dim == module.v_head_dim
             and module.qk_nope_head_dim % 8 == 0
             and module.v_head_dim % 8 == 0
@@ -512,6 +516,7 @@ def _mla_layouts(model: nn.Module) -> set[tuple]:
             and _has_no_hooks(module.kv_b_proj)
         )
         for compute_dtype in dtypes:
+            always_zero_copy_v = direct_flash_ok and compute_dtype in (torch.bfloat16, torch.float16)
             layouts.add(
                 (
                     weight.device,
