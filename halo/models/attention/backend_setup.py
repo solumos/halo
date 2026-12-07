@@ -79,21 +79,24 @@ _async_mask_pool_lock = threading.Lock()
 _async_mask_pinned_pool: dict[int, list[torch.Tensor]] = {}
 _async_unpad_pinned_pool: dict[int, list[torch.Tensor]] = {}
 _unpad_logits_to_keep: ContextVar[int] = ContextVar("_halo_unpad_logits_to_keep", default=0)
+_unpad_allow_packed_tail: ContextVar[bool] = ContextVar("_halo_unpad_allow_packed_tail", default=False)
 _unpad_result_info: ContextVar[dict | None] = ContextVar("_halo_unpad_result_info", default=None)
 
 
 @contextmanager
-def scoped_unpad_logits_to_keep(logits_to_keep: int) -> Iterator[dict]:
+def scoped_unpad_logits_to_keep(logits_to_keep: int, *, allow_packed_tail: bool = False) -> Iterator[dict]:
     """Scope ``logits_to_keep`` from the causal LM head wrapper so whole-backbone Flash unpadding can verify the first
     kept predicting position is active across every row on left-padded batches (e.g. Offline GRPO) and report the
-    zero-padded output metadata back to the head wrapper with zero extra syncs."""
+    zero-padded or packed output metadata back to the head wrapper with zero extra syncs."""
     info: dict = {}
     t_keep = _unpad_logits_to_keep.set(int(logits_to_keep))
+    t_packed = _unpad_allow_packed_tail.set(bool(allow_packed_tail))
     t_info = _unpad_result_info.set(info)
     try:
         yield info
     finally:
         _unpad_result_info.reset(t_info)
+        _unpad_allow_packed_tail.reset(t_packed)
         _unpad_logits_to_keep.reset(t_keep)
 
 
@@ -102,7 +105,21 @@ def get_unpad_logits_to_keep() -> int:
     return _unpad_logits_to_keep.get()
 
 
-def record_unpad_result(hidden: torch.Tensor, mask_bool: torch.Tensor, keep_tail: int, n_kept_active: int) -> None:
+def is_packed_unpad_tail_allowed() -> bool:
+    """True when the enclosing head wrapper can consume packed ``[1, N_real, H]`` activations directly without a
+    round-trip scatter to ``[B, S, H]``."""
+    return _unpad_allow_packed_tail.get()
+
+
+def record_unpad_result(
+    hidden: torch.Tensor,
+    mask_bool: torch.Tensor,
+    keep_tail: int,
+    n_kept_active: int,
+    *,
+    packed_indices: torch.Tensor | None = None,
+    orig_shape: tuple[int, int] | None = None,
+) -> None:
     """Publish whole-backbone unpad metadata into the active head-wrapper scope (no-op outside one)."""
     info = _unpad_result_info.get()
     if info is not None:
@@ -110,6 +127,12 @@ def record_unpad_result(hidden: torch.Tensor, mask_bool: torch.Tensor, keep_tail
         info["mask_bool"] = mask_bool
         info["keep_tail"] = keep_tail
         info["n_kept_active"] = n_kept_active
+        if packed_indices is not None and orig_shape is not None:
+            info["packed_indices"] = packed_indices
+            info["orig_shape"] = orig_shape
+        else:
+            info.pop("packed_indices", None)
+            info.pop("orig_shape", None)
 
 
 class _UnpadScatter(torch.autograd.Function):

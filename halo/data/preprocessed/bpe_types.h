@@ -623,6 +623,17 @@ int32_t bpe_finalize_chat_ids(
     int32_t bos_id, const int32_t *row_closer_id, int32_t max_length,
     int32_t *out_ids, int32_t *out_offs
 );
+int32_t bpe_plan_chat_ids_chunks(
+    const int32_t * const *chunk_offs, const int32_t *chunk_rows, int32_t num_chunks,
+    int32_t bos_id, const int32_t *row_closer_id, int32_t max_length,
+    int32_t *out_kept_rows, int64_t *out_kept_toks
+);
+int32_t bpe_fill_chat_ids_chunks_mt(
+    const int32_t * const *chunk_ids, const int32_t * const *chunk_offs,
+    const int32_t *chunk_rows, int32_t num_chunks,
+    int32_t bos_id, const int32_t *row_closer_id, int32_t max_length,
+    int32_t num_threads, int32_t *out_ids, int32_t *out_offs
+);
 int bpe_build_chat_labels(
     const int32_t *ids, const int32_t *offs, int32_t num_rows,
     const int32_t *resp, int32_t resp_len, const int32_t *eos, int32_t n_eos,

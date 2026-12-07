@@ -43,6 +43,7 @@ from halo.models.attention.backend_setup import (
     get_unpad_logits_to_keep,
     has_only_unpad_safe_subtree_hooks,
     is_memoized_all_ones_mask,
+    is_packed_unpad_tail_allowed,
     mark_all_ones_mask,
     mark_unpacked_position_ids,
     record_unpad_result,
@@ -1407,9 +1408,26 @@ def _build_model_forward(original):
 
         hidden_states = self.norm(hidden_states)
         if unpad_indices is not None:
-            hidden_states = scatter_unpad_hidden(hidden_states, unpad_indices, orig_bsz, orig_seq)
-            if unpad_mask_bool is not None:
-                record_unpad_result(hidden_states, unpad_mask_bool, unpad_keep_tail, unpad_kept_active)
+            eff_keep = min(orig_seq, unpad_keep_tail) if unpad_keep_tail > 0 else 0
+            if (
+                is_packed_unpad_tail_allowed()
+                and unpad_mask_bool is not None
+                and eff_keep > 0
+                and hidden_states.is_cuda
+                and 0 < unpad_kept_active <= int(WHOLE_BACKBONE_UNPAD_MAX_KEEP_RATIO * orig_bsz * eff_keep)
+            ):
+                record_unpad_result(
+                    hidden_states,
+                    unpad_mask_bool,
+                    unpad_keep_tail,
+                    unpad_kept_active,
+                    packed_indices=unpad_indices,
+                    orig_shape=(orig_bsz, orig_seq),
+                )
+            else:
+                hidden_states = scatter_unpad_hidden(hidden_states, unpad_indices, orig_bsz, orig_seq)
+                if unpad_mask_bool is not None:
+                    record_unpad_result(hidden_states, unpad_mask_bool, unpad_keep_tail, unpad_kept_active)
         return MoeModelOutputWithPast(last_hidden_state=hidden_states, cache=cache)
 
     setattr(forward, _MODEL_FORWARD_ATTR, True)

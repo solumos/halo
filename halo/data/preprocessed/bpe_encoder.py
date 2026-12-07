@@ -441,6 +441,33 @@ def _configure_chat_pack_signatures(lib: ctypes.CDLL) -> None:
     ]
     lib.bpe_finalize_chat_ids.restype = ctypes.c_int32
 
+    c_i32_pp = ctypes.POINTER(c_i32_p)
+    lib.bpe_plan_chat_ids_chunks.argtypes = [
+        c_i32_pp,
+        c_i32_p,
+        ctypes.c_int32,
+        ctypes.c_int32,
+        c_i32_p,
+        ctypes.c_int32,
+        c_i32_p,
+        ctypes.POINTER(ctypes.c_int64),
+    ]
+    lib.bpe_plan_chat_ids_chunks.restype = ctypes.c_int32
+
+    lib.bpe_fill_chat_ids_chunks_mt.argtypes = [
+        c_i32_pp,
+        c_i32_pp,
+        c_i32_p,
+        ctypes.c_int32,
+        ctypes.c_int32,
+        c_i32_p,
+        ctypes.c_int32,
+        ctypes.c_int32,
+        c_i32_p,
+        c_i32_p,
+    ]
+    lib.bpe_fill_chat_ids_chunks_mt.restype = ctypes.c_int32
+
     lib.bpe_build_chat_labels.argtypes = [
         c_i32_p,
         c_i32_p,
@@ -1869,6 +1896,92 @@ def pause_cyclic_gc():
                 gc.enable()
 
 
+def finalize_chat_ids_chunks(
+    chunk_ids: list[np.ndarray],
+    chunk_offs: list[np.ndarray],
+    *,
+    bos_id: int,
+    row_closer_id: np.ndarray | None,
+    max_length: int,
+    num_threads: int = 1,
+) -> tuple[np.ndarray, np.ndarray] | None:
+    """Compact kept chat rows across multiple encoded chunks in 2-pass multi-threaded C99 without concatenating."""
+    lib = _load_native_chat_pack_library()
+    if lib is None:
+        return None
+    if len(chunk_ids) != len(chunk_offs):
+        raise ValueError("chunk_ids and chunk_offs must have the same length.")
+    kept_chunks: list[tuple[np.ndarray, np.ndarray, int]] = []
+    total_rows = 0
+    for ids_arr, offs_arr in zip(chunk_ids, chunk_offs, strict=True):
+        nr = len(offs_arr) - 1
+        if nr <= 0:
+            continue
+        ids_c = np.ascontiguousarray(ids_arr, dtype=np.int32)
+        offs_c = np.ascontiguousarray(offs_arr, dtype=np.int32)
+        kept_chunks.append((ids_c, offs_c, nr))
+        total_rows += nr
+    if total_rows <= 0:
+        return np.empty(0, dtype=np.int32), np.zeros(1, dtype=np.int32)
+    closer_c: np.ndarray | None = None
+    if row_closer_id is not None:
+        closer_c = np.ascontiguousarray(row_closer_id, dtype=np.int32)
+        if len(closer_c) != total_rows:
+            raise ValueError(f"row_closer_id length ({len(closer_c)}) must match total_rows ({total_rows}).")
+
+    num_chunks = len(kept_chunks)
+    c_i32_p = ctypes.POINTER(ctypes.c_int32)
+    ids_ptrs = (c_i32_p * num_chunks)()
+    offs_ptrs = (c_i32_p * num_chunks)()
+    rows_arr = np.empty(num_chunks, dtype=np.int32)
+    for idx, (ids_c, offs_c, nr) in enumerate(kept_chunks):
+        ids_ptrs[idx] = ids_c.ctypes.data_as(c_i32_p) if len(ids_c) > 0 else c_i32_p()
+        offs_ptrs[idx] = offs_c.ctypes.data_as(c_i32_p)
+        rows_arr[idx] = nr
+    closer_ptr = closer_c.ctypes.data_as(c_i32_p) if closer_c is not None else c_i32_p()
+
+    out_kept_rows = ctypes.c_int32(0)
+    out_kept_toks = ctypes.c_int64(0)
+    c_max_length = min(int(max_length), 0x7FFFFFFF)
+    rc = int(
+        lib.bpe_plan_chat_ids_chunks(
+            offs_ptrs,
+            rows_arr.ctypes.data_as(c_i32_p),
+            num_chunks,
+            int(bos_id),
+            closer_ptr,
+            c_max_length,
+            ctypes.byref(out_kept_rows),
+            ctypes.byref(out_kept_toks),
+        )
+    )
+    if rc < 0:
+        raise OverflowError("Finalized chat token array exceeded int32 Arrow list offsets.")
+    n_kept = int(out_kept_rows.value)
+    n_toks = int(out_kept_toks.value)
+    if n_kept == 0:
+        return np.empty(0, dtype=np.int32), np.zeros(1, dtype=np.int32)
+    out_ids = np.empty(n_toks, dtype=np.int32)
+    out_offs = np.empty(n_kept + 1, dtype=np.int32)
+    filled = int(
+        lib.bpe_fill_chat_ids_chunks_mt(
+            ids_ptrs,
+            offs_ptrs,
+            rows_arr.ctypes.data_as(c_i32_p),
+            num_chunks,
+            int(bos_id),
+            closer_ptr,
+            c_max_length,
+            max(1, int(num_threads)),
+            out_ids.ctypes.data_as(c_i32_p) if n_toks > 0 else c_i32_p(),
+            out_offs.ctypes.data_as(c_i32_p),
+        )
+    )
+    if filled < 0:
+        raise OverflowError("Finalized chat token array exceeded int32 Arrow list offsets.")
+    return out_ids, out_offs
+
+
 def finalize_chat_ids_array(
     in_ids: np.ndarray,
     in_offs: np.ndarray,
@@ -1876,46 +1989,17 @@ def finalize_chat_ids_array(
     bos_id: int,
     row_closer_id: np.ndarray | None,
     max_length: int,
+    num_threads: int = 1,
 ) -> tuple[np.ndarray, np.ndarray] | None:
     """Compact kept chat rows (`0 < len <= max_length`), optionally prepending ``bos_id`` and appending per-row closers."""
-    lib = _load_native_chat_pack_library()
-    if lib is None:
-        return None
-    num_rows = len(in_offs) - 1
-    if num_rows <= 0:
-        return np.empty(0, dtype=np.int32), np.zeros(1, dtype=np.int32)
-    in_ids_c = np.ascontiguousarray(in_ids, dtype=np.int32)
-    in_offs_c = np.ascontiguousarray(in_offs, dtype=np.int32)
-    closer_c: np.ndarray | None = None
-    if row_closer_id is not None:
-        closer_c = np.ascontiguousarray(row_closer_id, dtype=np.int32)
-        if len(closer_c) != num_rows:
-            raise ValueError(f"row_closer_id length ({len(closer_c)}) must match num_rows ({num_rows}).")
-    extra_per_row = (1 if bos_id >= 0 else 0) + (1 if closer_c is not None else 0)
-    max_out_ids = int(in_offs_c[num_rows]) + num_rows * extra_per_row
-    out_ids = np.empty(max(1, max_out_ids), dtype=np.int32)
-    out_offs = np.empty(num_rows + 1, dtype=np.int32)
-    c_i32_p = ctypes.POINTER(ctypes.c_int32)
-    closer_ptr = closer_c.ctypes.data_as(c_i32_p) if closer_c is not None else c_i32_p()
-    kept = int(
-        lib.bpe_finalize_chat_ids(
-            in_ids_c.ctypes.data_as(c_i32_p) if len(in_ids_c) > 0 else c_i32_p(),
-            in_offs_c.ctypes.data_as(c_i32_p),
-            num_rows,
-            int(bos_id),
-            closer_ptr,
-            int(max_length),
-            out_ids.ctypes.data_as(c_i32_p),
-            out_offs.ctypes.data_as(c_i32_p),
-        )
+    return finalize_chat_ids_chunks(
+        [in_ids],
+        [in_offs],
+        bos_id=bos_id,
+        row_closer_id=row_closer_id,
+        max_length=max_length,
+        num_threads=num_threads,
     )
-    if kept < 0:
-        raise OverflowError("Finalized chat token array exceeded int32 Arrow list offsets.")
-    final_ids = int(out_offs[kept])
-    final_slice = out_ids[:final_ids]
-    if final_ids * 4 < len(out_ids) * 3:
-        final_slice = final_slice.copy()
-    return final_slice, out_offs[: kept + 1]
 
 
 def build_chat_labels_array(

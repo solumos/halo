@@ -56,8 +56,11 @@ from halo.kernels.selective_log_softmax import (
 from halo.kernels.triton_launch import launch_triton_kernel, try_direct_launch
 from halo.models.attention.backend_setup import (
     USES_UNPAD_STATS_ATTR,
+    WHOLE_BACKBONE_UNPAD_MAX_KEEP_RATIO,
     ensure_flash_mask_memo,
+    has_only_unpad_safe_subtree_hooks,
     resolve_flash_mask_check,
+    scatter_unpad_hidden,
     scoped_unpad_logits_to_keep,
     start_async_flash_mask_check,
     start_async_unpad_stats_check,
@@ -2988,6 +2991,34 @@ def _aligned_kept_rows(
     return kept_w, kept_b, None
 
 
+def _uses_unpad_stats(model: nn.Module) -> bool:
+    """True when ``model`` or its wrapped ``language_model`` (e.g. VLM) runs whole-backbone Flash unpadding."""
+    if getattr(model.forward, USES_UNPAD_STATS_ATTR, False):
+        return True
+    lang = getattr(model, "language_model", None)
+    return lang is not None and getattr(lang.forward, USES_UNPAD_STATS_ATTR, False)
+
+
+class _PackedKeptSelect(torch.autograd.Function):
+    """Select ``[N_kept_active, H]`` kept-tail rows directly from packed ``[1, N_real, H]`` activations in forward
+    and scatter gradients directly back to ``[1, N_real, H]`` with single-write zero-fill in backward."""
+
+    @staticmethod
+    def forward(ctx, packed: torch.Tensor, packed_sel: torch.Tensor, inv_packed: torch.Tensor) -> torch.Tensor:
+        ctx.save_for_backward(packed_sel, inv_packed)
+        ctx.n_real = packed.shape[1]
+        return packed.squeeze(0).index_select(0, packed_sel)
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_out: torch.Tensor):
+        if not ctx.needs_input_grad[0]:
+            return None, None, None
+        packed_sel, inv_packed = ctx.saved_tensors
+        grad_packed = scatter_active_rows(grad_out, packed_sel, inv_packed, ctx.n_real).unsqueeze(0)
+        return grad_packed, None, None
+
+
 def _build_active_row_maps_sync_free(mask_flat: torch.Tensor, n_active: int) -> tuple[torch.Tensor, torch.Tensor]:
     """Build ``(active_idx [n_active], inv_idx [n_rows])`` from a 1-D CUDA bool mask whose active count is already
     known, with zero CUDA->CPU syncs."""
@@ -4129,7 +4160,7 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
                     side = torch.cuda.Stream(device=attention_mask.device)
                     _compact_streams[dev] = side
             start_async_flash_mask_check(attention_mask, side)
-            if self.training and torch.is_grad_enabled() and getattr(self.model.forward, USES_UNPAD_STATS_ATTR, False):
+            if self.training and torch.is_grad_enabled() and _uses_unpad_stats(self.model):
                 unpad_keep_probe = (
                     logits_to_keep
                     if (
@@ -4149,16 +4180,49 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
             and inputs_embeds is None
             and kwargs.get("pixel_values") is None
             and kwargs.get("pixel_values_videos") is None
+            and kwargs.get("input_features") is None
+            and kwargs.get("audio_values") is None
         )
         unpad_keep = (
             logits_to_keep
             if (labels is None and shift_labels is None and isinstance(logits_to_keep, int) and logits_to_keep > 0)
             else 0
         )
+        no_custom_head_hooks = _has_no_non_fsdp_head_hooks(self.lm_head)
+        head_w = getattr(self.lm_head, "weight", None)
+        head_returns_plain = (head_w is not None and not hasattr(head_w, "_local_tensor")) or (
+            _is_tp_sharded_full_head(self.lm_head)
+        )
+        can_active_head_compact_static = (
+            not skip_logits
+            and not fp32_logits
+            and transform.logit_scale is not None
+            and transform.softcap is not None
+            and transform.vocab_size is None
+            and transform.hidden_scale is None
+            and unpad_keep > 0
+            and getattr(self.lm_head, "bias", None) is None
+            and isinstance(self.lm_head, nn.Linear)
+            and type(self.lm_head).forward is nn.Linear.forward
+            and not hasattr(self.lm_head, "base_layer")
+            and head_returns_plain
+            and no_custom_head_hooks
+            and not torch.compiler.is_compiling()
+            and not torch.cuda.is_current_stream_capturing()
+        )
+        allow_packed_tail = (
+            can_active_head_compact_static
+            and text_only_input_ids
+            and not use_cache
+            and cache is None
+            and not kwargs.get("output_hidden_states", False)
+            and not kwargs.get("output_attentions", False)
+            and has_only_unpad_safe_subtree_hooks(self.model)
+        )
         with (
             scoped_text_only_input_ids(text_only_input_ids),
             scoped_mask_probe(mask_probe),
-            scoped_unpad_logits_to_keep(unpad_keep) as unpad_info,
+            scoped_unpad_logits_to_keep(unpad_keep, allow_packed_tail=allow_packed_tail) as unpad_info,
         ):
             outputs = self.model(
                 input_ids=input_ids,
@@ -4173,11 +4237,41 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
         if logits_to_keep is None:
             logits_to_keep = 0
         slice_indices = slice(-logits_to_keep, None) if isinstance(logits_to_keep, int) else logits_to_keep
-        kept_hidden_states = outputs.last_hidden_state[:, slice_indices, :]
+        unpad_hidden = unpad_info.pop("hidden", None)
+        unpad_mask_bool = unpad_info.pop("mask_bool", None)
+        unpad_keep_tail = unpad_info.pop("keep_tail", None)
+        n_kept_active = unpad_info.pop("n_kept_active", 0)
+        unpad_packed_indices = unpad_info.pop("packed_indices", None)
+        unpad_orig_shape = unpad_info.pop("orig_shape", None)
+        unpad_info.clear()
+        packed_direct = (
+            unpad_packed_indices is not None
+            and unpad_orig_shape is not None
+            and unpad_hidden is outputs.last_hidden_state
+            and unpad_mask_bool is not None
+            and isinstance(logits_to_keep, int)
+            and logits_to_keep == unpad_keep_tail
+            and can_active_head_compact_static
+            and unpad_hidden.is_cuda
+            and 0
+            < n_kept_active
+            <= int(
+                WHOLE_BACKBONE_UNPAD_MAX_KEEP_RATIO * unpad_orig_shape[0] * min(unpad_orig_shape[1], logits_to_keep)
+            )
+        )
+        if packed_direct:
+            kept_hidden_states = unpad_hidden
+        else:
+            last_hidden = outputs.last_hidden_state
+            if unpad_packed_indices is not None and unpad_orig_shape is not None and unpad_hidden is last_hidden:
+                last_hidden = scatter_unpad_hidden(
+                    last_hidden, unpad_packed_indices, unpad_orig_shape[0], unpad_orig_shape[1]
+                )
+                unpad_hidden = last_hidden
+            kept_hidden_states = last_hidden[:, slice_indices, :]
         loss_kwargs = {**kwargs, **loss_only}
         logits = loss = token_accuracy = None
         if skip_logits:
-            unpad_info.clear()
             loss, token_accuracy = _fused_causal_lm_loss(
                 self,
                 transform,
@@ -4189,7 +4283,6 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
             )
         else:
             if fp32_logits:
-                unpad_info.clear()
                 logits = self.lm_head(transform.scale_hidden(kept_hidden_states))
                 if transform.vocab_size is not None:
                     logits = logits[..., : transform.vocab_size]
@@ -4201,40 +4294,41 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
                 and transform.vocab_size is None
                 and transform.hidden_scale is None
             ):
-                unpad_hidden = unpad_info.pop("hidden", None)
-                unpad_mask_bool = unpad_info.pop("mask_bool", None)
-                unpad_keep_tail = unpad_info.pop("keep_tail", None)
-                n_kept_active = unpad_info.pop("n_kept_active", 0)
-                unpad_info.clear()
-                no_custom_head_hooks = _has_no_non_fsdp_head_hooks(self.lm_head)
-                head_w = getattr(self.lm_head, "weight", None)
-                head_returns_plain = (head_w is not None and not hasattr(head_w, "_local_tensor")) or (
-                    _is_tp_sharded_full_head(self.lm_head)
-                )
-                total_kept_rows = kept_hidden_states.shape[0] * kept_hidden_states.shape[1]
-                use_active_head_compact = (
-                    unpad_hidden is outputs.last_hidden_state
-                    and unpad_mask_bool is not None
-                    and isinstance(logits_to_keep, int)
-                    and logits_to_keep == unpad_keep_tail
-                    and getattr(self.lm_head, "bias", None) is None
-                    and isinstance(self.lm_head, nn.Linear)
-                    and type(self.lm_head).forward is nn.Linear.forward
-                    and not hasattr(self.lm_head, "base_layer")
-                    and head_returns_plain
-                    and no_custom_head_hooks
-                    and not torch.compiler.is_compiling()
-                    and not torch.cuda.is_current_stream_capturing()
-                    and 0 < n_kept_active <= int(_FULL_LOGITS_COMPACT_MAX_KEEP_RATIO * total_kept_rows)
-                )
-                if use_active_head_compact:
-                    kept_mask = unpad_mask_bool[:, slice_indices]
-                    kept_mask_flat = kept_mask.reshape(-1)
-                    active_idx, inv_idx = _build_active_row_maps_sync_free(kept_mask_flat, n_kept_active)
-                    h_active = kept_hidden_states.reshape(total_kept_rows, -1).index_select(0, active_idx)
+                if packed_direct:
+                    orig_bsz, orig_seq = unpad_orig_shape
+                    kept_bsz = orig_bsz
+                    kept_seq = min(orig_seq, logits_to_keep)
+                    total_kept_rows = kept_bsz * kept_seq
+                    tail_start = orig_seq - kept_seq
+                    kept_mask = unpad_mask_bool[:, tail_start:]
+                    active_idx, inv_idx = _build_active_row_maps_sync_free(kept_mask.reshape(-1), n_kept_active)
+                    if n_kept_active == unpad_packed_indices.numel():
+                        h_active = unpad_hidden.squeeze(0)
+                    else:
+                        in_tail = (unpad_packed_indices % orig_seq) >= tail_start
+                        packed_sel, inv_packed = _build_active_row_maps_sync_free(in_tail, n_kept_active)
+                        h_active = _PackedKeptSelect.apply(unpad_hidden, packed_sel, inv_packed)
                     raw_logits = self.lm_head(h_active)
+                    use_active_head_compact = True
                 else:
-                    raw_logits = self.lm_head(kept_hidden_states)
+                    kept_bsz, kept_seq = kept_hidden_states.shape[0], kept_hidden_states.shape[1]
+                    total_kept_rows = kept_bsz * kept_seq
+                    use_active_head_compact = (
+                        unpad_hidden is last_hidden
+                        and unpad_mask_bool is not None
+                        and isinstance(logits_to_keep, int)
+                        and logits_to_keep == unpad_keep_tail
+                        and can_active_head_compact_static
+                        and 0 < n_kept_active <= int(_FULL_LOGITS_COMPACT_MAX_KEEP_RATIO * total_kept_rows)
+                    )
+                    if use_active_head_compact:
+                        kept_mask = unpad_mask_bool[:, slice_indices]
+                        kept_mask_flat = kept_mask.reshape(-1)
+                        active_idx, inv_idx = _build_active_row_maps_sync_free(kept_mask_flat, n_kept_active)
+                        h_active = kept_hidden_states.reshape(total_kept_rows, -1).index_select(0, active_idx)
+                        raw_logits = self.lm_head(h_active)
+                    else:
+                        raw_logits = self.lm_head(kept_hidden_states)
                 can_defer_softcap = (
                     labels is None
                     and shift_labels is None
@@ -4251,7 +4345,7 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
                     logits = build_compact_logits(
                         raw_logits,
                         active_idx,
-                        inv_idx.view(kept_hidden_states.shape[0], kept_hidden_states.shape[1]),
+                        inv_idx.view(kept_bsz, kept_seq),
                         scatter_fn=scatter_active_rows,
                         logit_scale=transform.logit_scale,
                         softcap=transform.softcap,
@@ -4331,16 +4425,15 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
                             logits = build_compact_logits(
                                 logits,
                                 active_idx,
-                                inv_idx.view(kept_hidden_states.shape[0], kept_hidden_states.shape[1]),
+                                inv_idx.view(kept_bsz, kept_seq),
                                 scatter_fn=scatter_active_rows,
                             )
                         else:
                             logits = scatter_active_rows(logits, active_idx, inv_idx, total_kept_rows).view(
-                                kept_hidden_states.shape[0], kept_hidden_states.shape[1], -1
+                                kept_bsz, kept_seq, -1
                             )
                             register_zero_padded_logits(logits, kept_mask)
             else:
-                unpad_info.clear()
                 logits = transform.project(self.lm_head, kept_hidden_states)
             if labels is not None or shift_labels is not None:
                 unfused_loss_kwargs = {k: v for k, v in loss_kwargs.items() if k != "return_token_accuracy"}
@@ -4748,93 +4841,115 @@ def _collect_softcap_ce_warmup_units(model: nn.Module) -> list[Callable[[], None
             v_local_warm = max(1, vocab_size // max(1, tp_size))
             v_vp = min(_SOFTCAP_CE_SINGLE_PASS_BLOCK_SIZE, triton.next_power_of_2(v_local_warm))
             h_warm = max(1, int(head.in_features))
+            has_g_choices = (True, False) if warm_no_grad else (True,)
+            for ret_acc in acc_choices:
+                for has_g in has_g_choices:
 
-            def _warm_vp_single_pass(
-                v=v_vp,
-                h=h_warm,
-                sc=softcap,
-                ls=logit_scale,
-                dev=device,
-                dt=dtype,
-                accs=acc_choices,
-                wng=warm_no_grad,
-            ):
-                y = torch.tensor([0, min(1, v - 1), min(2, v - 1), v + 1], device=dev, dtype=torch.long)
-                inv_sc = ls / sc
-                has_g_choices = (True, False) if wng else (True,)
-                for ret_acc in accs:
-                    stats = torch.empty((4, 4 if ret_acc else 2), device=dev, dtype=torch.float32)
-                    dy_c = torch.empty((4,), device=dev, dtype=torch.float32)
-                    for has_g in has_g_choices:
+                    def _warm_vp_one(
+                        v=v_vp,
+                        sc=softcap,
+                        ls=logit_scale,
+                        dev=device,
+                        dt=dtype,
+                        ra=ret_acc,
+                        hg=has_g,
+                    ):
+                        y = torch.tensor([0, min(1, v - 1), min(2, v - 1), v + 1], device=dev, dtype=torch.long)
+                        stats = torch.empty((4, 4 if ra else 2), device=dev, dtype=torch.float32)
+                        dy_c = torch.empty((4,), device=dev, dtype=torch.float32) if hg else None
                         z = torch.zeros((4, v), device=dev, dtype=dt)
                         _launch_vp_single_pass_softcap_ce(
                             z,
                             y,
                             stats,
-                            dy_c if has_g else None,
+                            dy_c,
                             0,
                             LABEL_IGNORE_INDEX,
                             sc,
-                            inv_sc,
-                            has_gradients=has_g,
-                            return_token_accuracy=ret_acc,
+                            ls / sc,
+                            has_gradients=hg,
+                            return_token_accuracy=ra,
                         )
+
+                    units.append(_warm_vp_one)
+
+            def _warm_vp_finish_gi(h=h_warm, dev=device, dt=dtype):
                 gi = torch.zeros((4, h), device=dev, dtype=dt)
                 w = torch.zeros((4, h), device=dev, dtype=dt)
                 y_s = torch.zeros((4,), device=dev, dtype=torch.long)
                 inv_d = torch.ones((4,), device=dev, dtype=torch.float32)
                 dy_z = torch.tensor([-1.0, 0.0, -1.0, 0.0], device=dev, dtype=torch.float32)
                 _finish_single_pass_grad_input(gi, w, y_s, inv_d, dy_z, LABEL_IGNORE_INDEX, no_ignore=True)
+
+            def _warm_vp_scale_dw(h=h_warm, dev=device, dt=dtype):
+                gi = torch.zeros((4, h), device=dev, dtype=dt)
+                y_s = torch.zeros((4,), device=dev, dtype=torch.long)
+                inv_d = torch.ones((4,), device=dev, dtype=torch.float32)
+                dy_z = torch.tensor([-1.0, 0.0, -1.0, 0.0], device=dev, dtype=torch.float32)
                 hs = torch.empty((4, h), device=dev, dtype=dt)
                 ht = torch.empty((4, h), device=dev, dtype=torch.float32)
                 _scale_hidden_for_single_pass_dw(gi, hs, ht, y_s, inv_d, dy_z, LABEL_IGNORE_INDEX, no_ignore=True)
+
+            def _warm_vp_scale_flat(dev=device, dt=dtype):
                 _scale_flat_or_2d(
                     torch.zeros((_SCALE_COLS_PER_CTA,), device=dev, dtype=dt),
                     torch.ones((), device=dev, dtype=torch.float32),
                 )
 
-            units.append(_warm_vp_single_pass)
+            units.extend((_warm_vp_finish_gi, _warm_vp_scale_dw, _warm_vp_scale_flat))
         else:
+            pairs = {(ra, cg) for ra in acc_choices for cg in (True, False)}
+            if True in acc_choices:
+                # Checkpoint recompute runs want_acc=False, compute_grad=True even when return_token_accuracy=True.
+                pairs.add((False, True))
+            for ret_acc, compute_grad in sorted(pairs):
 
-            def _warm_tp_inplace(v=v_tp, sc=softcap, ls=logit_scale, dev=device, dt=dtype, accs=acc_choices):
-                y = torch.tensor([LABEL_IGNORE_INDEX, 0, min(1, v - 1), min(2, v - 1)], device=dev, dtype=torch.long)
-                pairs = {(ra, cg) for ra in accs for cg in (True, False)}
-                if True in accs:
-                    # Checkpoint recompute runs want_acc=False, compute_grad=True even when return_token_accuracy=True.
-                    pairs.add((False, True))
-                for ret_acc, compute_grad in sorted(pairs):
-                    z = torch.zeros((4, v), device=dev, dtype=dt, requires_grad=compute_grad)
-                    loss_sum, _ = _FusedSoftcapCEInplace.apply(z, y, ls, sc, LABEL_IGNORE_INDEX, ret_acc, compute_grad)
-                    if compute_grad:
+                def _warm_tp_inplace_one(
+                    v=v_tp, sc=softcap, ls=logit_scale, dev=device, dt=dtype, ra=ret_acc, cg=compute_grad
+                ):
+                    y = torch.tensor(
+                        [LABEL_IGNORE_INDEX, 0, min(1, v - 1), min(2, v - 1)], device=dev, dtype=torch.long
+                    )
+                    z = torch.zeros((4, v), device=dev, dtype=dt, requires_grad=cg)
+                    loss_sum, _ = _FusedSoftcapCEInplace.apply(z, y, ls, sc, LABEL_IGNORE_INDEX, ra, cg)
+                    if cg:
                         torch.autograd.grad(loss_sum, (z,))
 
-            units.append(_warm_tp_inplace)
+                units.append(_warm_tp_inplace_one)
     else:
         warm_frozen = warm_ce and hints.use_peft is not False and can_single_pass
         warm_trainable = warm_ce and (hints.use_peft is not True or not can_single_pass)
         h_warm = max(1, int(head.in_features))
         if warm_frozen:
             v_sp = min(_SOFTCAP_CE_SINGLE_PASS_BLOCK_SIZE, triton.next_power_of_2(vocab_size))
+            for ret_acc in acc_choices:
 
-            def _warm_single_pass(
-                v=v_sp, h=h_warm, sc=softcap, ls=logit_scale, dev=device, dt=dtype, accs=acc_choices
-            ):
-                x = torch.zeros((4, h), device=dev, dtype=dt, requires_grad=True)
-                wt = torch.zeros((v, h), device=dev, dtype=dt)
-                y = torch.tensor([-100, 0, min(1, v - 1), -100], device=dev, dtype=torch.long)
-                for ret_acc in accs:
+                def _warm_single_pass_one(
+                    v=v_sp, h=h_warm, sc=softcap, ls=logit_scale, dev=device, dt=dtype, ra=ret_acc
+                ):
+                    x = torch.zeros((4, h), device=dev, dtype=dt, requires_grad=True)
+                    wt = torch.zeros((v, h), device=dev, dtype=dt)
+                    y = torch.tensor([-100, 0, min(1, v - 1), -100], device=dev, dtype=torch.long)
                     loss, _, _ = _SyncFreeFusedLinearCrossEntropy.apply(
-                        x, wt, y, None, LABEL_IGNORE_INDEX, "mean", sc, torch.float32, ret_acc, False, ls
+                        x, wt, y, None, LABEL_IGNORE_INDEX, "mean", sc, torch.float32, ra, False, ls
                     )
                     torch.autograd.grad(loss, (x,))
-                # Directly warm the compacted (no_ignore=True) single-pass finish + scatter kernels at head.in_features,
-                # since 4-row synthetic batches sit below _COMPACT_MIN_LOGITS and never trigger compaction inside .apply.
+
+                units.append(_warm_single_pass_one)
+
+            # Directly warm the compacted (no_ignore=True) single-pass finish + scatter kernels at head.in_features,
+            # since 4-row synthetic batches sit below _COMPACT_MIN_LOGITS and never trigger compaction inside .apply.
+            def _warm_sp_finish_gi(h=h_warm, dev=device, dt=dtype):
                 gi = torch.zeros((2, h), device=dev, dtype=dt)
                 w_tiny = torch.zeros((2, h), device=dev, dtype=dt)
                 y_s = torch.tensor([0, 1], device=dev, dtype=torch.long)
                 inv_d = torch.ones((2,), device=dev, dtype=torch.float32)
                 dy_z = torch.full((2,), -1.0, device=dev, dtype=torch.float32)
                 _finish_single_pass_grad_input(gi, w_tiny, y_s, inv_d, dy_z, LABEL_IGNORE_INDEX, no_ignore=True)
+
+            def _warm_sp_scatter_rows(h=h_warm, dev=device, dt=dtype):
+                gi = torch.zeros((2, h), device=dev, dtype=dt)
+                inv_d = torch.ones((2,), device=dev, dtype=torch.float32)
                 full_gi = torch.empty((4, h), device=dev, dtype=dt)
                 _scatter_or_zero_rows(
                     gi,
@@ -4844,7 +4959,7 @@ def _collect_softcap_ce_warmup_units(model: nn.Module) -> list[Callable[[], None
                     row_scale=inv_d,
                 )
 
-            units.append(_warm_single_pass)
+            units.extend((_warm_sp_finish_gi, _warm_sp_scatter_rows))
 
         if warm_trainable:
             v_bd = min(_SOFTCAP_CE_BLOCK_SIZE, triton.next_power_of_2(vocab_size))
@@ -4858,7 +4973,7 @@ def _collect_softcap_ce_warmup_units(model: nn.Module) -> list[Callable[[], None
                 combos = [("mean", False, False), ("sum", False, True)]
                 if True in acc_choices:
                     combos.append(("mean", True, False))
-            for combo_idx, (reduction, ret_acc, ret_pred) in enumerate(combos):
+            for reduction, ret_acc, ret_pred in combos:
 
                 def _warm_bounded_one(
                     v=v_bd,
@@ -4870,7 +4985,6 @@ def _collect_softcap_ce_warmup_units(model: nn.Module) -> list[Callable[[], None
                     red=reduction,
                     ra=ret_acc,
                     rp=ret_pred,
-                    warm_compact=(combo_idx == 0),
                 ):
                     x = torch.zeros((4, h), device=dev, dtype=dt, requires_grad=True)
                     wt = torch.zeros((v, h), device=dev, dtype=dt, requires_grad=True)
@@ -4879,31 +4993,39 @@ def _collect_softcap_ce_warmup_units(model: nn.Module) -> list[Callable[[], None
                         x, wt, y, None, LABEL_IGNORE_INDEX, red, sc, torch.float32, ra, rp, ls
                     )
                     torch.autograd.grad(loss, (x, wt))
-                    if warm_compact:
-                        gi = torch.zeros((2, h), device=dev, dtype=dt)
-                        w_tiny = torch.zeros((2, h), device=dev, dtype=dt)
-                        y_s = torch.tensor([0, 1], device=dev, dtype=torch.long)
-                        inv_d = torch.ones((2,), device=dev, dtype=torch.float32)
-                        dy_z = torch.full((2,), -1.0, device=dev, dtype=torch.float32)
-                        _finish_single_pass_grad_input(
-                            gi, w_tiny, y_s, inv_d, dy_z, LABEL_IGNORE_INDEX, no_ignore=True
-                        )
-                        hs = torch.empty((2, h), device=dev, dtype=dt)
-                        ht = torch.empty((2, h), device=dev, dtype=torch.float32)
-                        _scale_hidden_for_single_pass_dw(
-                            gi, hs, ht, y_s, inv_d, dy_z, LABEL_IGNORE_INDEX, no_ignore=True
-                        )
-                        full_gi = torch.empty((4, h), device=dev, dtype=dt)
-                        _scatter_or_zero_rows(
-                            gi,
-                            full_gi,
-                            torch.tensor([-1, 0, 1, -1], device=dev, dtype=torch.int32),
-                            torch.ones((), device=dev, dtype=torch.float32),
-                        )
 
                 units.append(_warm_bounded_one)
 
-    if logit_scale != 1.0 and hints.needs_full_logits is not False:
+            def _warm_bd_finish_gi(h=h_warm, dev=device, dt=dtype):
+                gi = torch.zeros((2, h), device=dev, dtype=dt)
+                w_tiny = torch.zeros((2, h), device=dev, dtype=dt)
+                y_s = torch.tensor([0, 1], device=dev, dtype=torch.long)
+                inv_d = torch.ones((2,), device=dev, dtype=torch.float32)
+                dy_z = torch.full((2,), -1.0, device=dev, dtype=torch.float32)
+                _finish_single_pass_grad_input(gi, w_tiny, y_s, inv_d, dy_z, LABEL_IGNORE_INDEX, no_ignore=True)
+
+            def _warm_bd_scale_dw(h=h_warm, dev=device, dt=dtype):
+                gi = torch.zeros((2, h), device=dev, dtype=dt)
+                y_s = torch.tensor([0, 1], device=dev, dtype=torch.long)
+                inv_d = torch.ones((2,), device=dev, dtype=torch.float32)
+                dy_z = torch.full((2,), -1.0, device=dev, dtype=torch.float32)
+                hs = torch.empty((2, h), device=dev, dtype=dt)
+                ht = torch.empty((2, h), device=dev, dtype=torch.float32)
+                _scale_hidden_for_single_pass_dw(gi, hs, ht, y_s, inv_d, dy_z, LABEL_IGNORE_INDEX, no_ignore=True)
+
+            def _warm_bd_scatter_rows(h=h_warm, dev=device, dt=dtype):
+                gi = torch.zeros((2, h), device=dev, dtype=dt)
+                full_gi = torch.empty((4, h), device=dev, dtype=dt)
+                _scatter_or_zero_rows(
+                    gi,
+                    full_gi,
+                    torch.tensor([-1, 0, 1, -1], device=dev, dtype=torch.int32),
+                    torch.ones((), device=dev, dtype=torch.float32),
+                )
+
+            units.extend((_warm_bd_finish_gi, _warm_bd_scale_dw, _warm_bd_scatter_rows))
+
+    if transform.logit_scale is not None and hints.needs_full_logits is not False:
         compact_deferred = hints.compact_full_logits is True and uses_fused_selective_log_softmax()
         if not compact_deferred:
 
@@ -4922,8 +5044,11 @@ def _collect_softcap_ce_warmup_units(model: nn.Module) -> list[Callable[[], None
 
         def _warm_scatter_active(dev=device, dt=dtype, only_maps=compact_deferred):
             active_idx, inv_idx = _build_active_row_maps_sync_free(torch.tensor([True, False], device=dev), 1)
-            if not only_maps:
-                src = torch.zeros((1, 64), device=dev, dtype=dt, requires_grad=True)
+            src = torch.zeros((1, 64), device=dev, dtype=dt, requires_grad=not only_maps)
+            if only_maps:
+                with torch.no_grad():
+                    scatter_active_rows(src, active_idx, inv_idx, 2)
+            else:
                 out_s = scatter_active_rows(src, active_idx, inv_idx, 2)
                 torch.autograd.grad(out_s.sum(), (src,))
 

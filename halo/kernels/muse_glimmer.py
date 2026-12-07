@@ -1438,47 +1438,81 @@ def build_muse_glimmer_warmup_units(
     for hidden, eps1, eps2 in sorted(sandwich_layouts):
         if hidden > MAX_SINGLE_PASS_NORM:
             continue
+        if warm_trainable:
 
-        def _warm_sandwich(h=hidden, e1=eps1, e2=eps2, wt=warm_trainable, wf=warm_frozen, wng=warm_no_grad):
-            res = torch.zeros(1, h, device=device, dtype=dtype, requires_grad=True)
-            x = torch.zeros(1, h, device=device, dtype=dtype, requires_grad=True)
-            w1 = torch.zeros(h, device=device, dtype=weight_dtype, requires_grad=True)
-            w2 = torch.zeros(h, device=device, dtype=weight_dtype, requires_grad=True)
-            if wt:
+            def _warm_sandwich_train(h=hidden, e1=eps1, e2=eps2):
+                res = torch.zeros(1, h, device=device, dtype=dtype, requires_grad=True)
+                x = torch.zeros(1, h, device=device, dtype=dtype, requires_grad=True)
+                w1 = torch.zeros(h, device=device, dtype=weight_dtype, requires_grad=True)
+                w2 = torch.zeros(h, device=device, dtype=weight_dtype, requires_grad=True)
                 r_o, n_o = centered_rms_norm_residual_add_centered_rms_norm(res, x, w1, w2, e1, e2)
                 torch.autograd.grad((r_o, n_o), (res, x, w1, w2), (torch.ones_like(r_o), torch.ones_like(n_o)))
-            if wf:
-                r_f, n_f = centered_rms_norm_residual_add_centered_rms_norm(res, x, w1.detach(), w2.detach(), e1, e2)
+
+            units.append(_warm_sandwich_train)
+        if warm_frozen:
+
+            def _warm_sandwich_frozen(h=hidden, e1=eps1, e2=eps2):
+                res = torch.zeros(1, h, device=device, dtype=dtype, requires_grad=True)
+                x = torch.zeros(1, h, device=device, dtype=dtype, requires_grad=True)
+                w1 = torch.zeros(h, device=device, dtype=weight_dtype)
+                w2 = torch.zeros(h, device=device, dtype=weight_dtype)
+                r_f, n_f = centered_rms_norm_residual_add_centered_rms_norm(res, x, w1, w2, e1, e2)
                 torch.autograd.grad((r_f, n_f), (res, x), (torch.ones_like(r_f), torch.ones_like(n_f)))
-                r_l0, n_l0 = centered_rms_norm_residual_add_centered_rms_norm(
-                    res.detach(), x, w1.detach(), w2.detach(), e1, e2
-                )
+
+            def _warm_sandwich_frozen_l0(h=hidden, e1=eps1, e2=eps2):
+                res = torch.zeros(1, h, device=device, dtype=dtype)
+                x = torch.zeros(1, h, device=device, dtype=dtype, requires_grad=True)
+                w1 = torch.zeros(h, device=device, dtype=weight_dtype)
+                w2 = torch.zeros(h, device=device, dtype=weight_dtype)
+                r_l0, n_l0 = centered_rms_norm_residual_add_centered_rms_norm(res, x, w1, w2, e1, e2)
                 torch.autograd.grad((r_l0, n_l0), (x,), (torch.ones_like(r_l0), torch.ones_like(n_l0)))
-            if wng:
+
+            units.extend((_warm_sandwich_frozen, _warm_sandwich_frozen_l0))
+        if warm_no_grad:
+
+            def _warm_sandwich_ng(h=hidden, e1=eps1, e2=eps2):
+                res = torch.zeros(1, h, device=device, dtype=dtype)
+                x = torch.zeros(1, h, device=device, dtype=dtype)
+                w1 = torch.zeros(h, device=device, dtype=weight_dtype)
+                w2 = torch.zeros(h, device=device, dtype=weight_dtype)
                 with torch.no_grad():
                     centered_rms_norm_residual_add_centered_rms_norm(res, x, w1, w2, e1, e2)
 
-        units.append(_warm_sandwich)
+            units.append(_warm_sandwich_ng)
 
     for hidden, eps in sorted(post_res_layouts):
         if hidden > MAX_SINGLE_PASS_NORM:
             continue
+        if warm_trainable:
 
-        def _warm_post_res(h=hidden, e=eps, wt=warm_trainable, wf=warm_frozen, wng=warm_no_grad):
-            res = torch.zeros(1, h, device=device, dtype=dtype, requires_grad=True)
-            x = torch.zeros(1, h, device=device, dtype=dtype, requires_grad=True)
-            w = torch.zeros(h, device=device, dtype=weight_dtype, requires_grad=True)
-            if wt:
+            def _warm_post_res_train(h=hidden, e=eps):
+                res = torch.zeros(1, h, device=device, dtype=dtype, requires_grad=True)
+                x = torch.zeros(1, h, device=device, dtype=dtype, requires_grad=True)
+                w = torch.zeros(h, device=device, dtype=weight_dtype, requires_grad=True)
                 o = centered_rms_norm_residual_add(res, x, w, e)
                 torch.autograd.grad(o, (res, x, w), torch.ones_like(o))
-            if wf:
-                o_f = centered_rms_norm_residual_add(res, x, w.detach(), e)
+
+            units.append(_warm_post_res_train)
+        if warm_frozen:
+
+            def _warm_post_res_frozen(h=hidden, e=eps):
+                res = torch.zeros(1, h, device=device, dtype=dtype, requires_grad=True)
+                x = torch.zeros(1, h, device=device, dtype=dtype, requires_grad=True)
+                w = torch.zeros(h, device=device, dtype=weight_dtype)
+                o_f = centered_rms_norm_residual_add(res, x, w, e)
                 torch.autograd.grad(o_f, (res, x), torch.ones_like(o_f))
-            if wng:
+
+            units.append(_warm_post_res_frozen)
+        if warm_no_grad:
+
+            def _warm_post_res_ng(h=hidden, e=eps):
+                res = torch.zeros(1, h, device=device, dtype=dtype)
+                x = torch.zeros(1, h, device=device, dtype=dtype)
+                w = torch.zeros(h, device=device, dtype=weight_dtype)
                 with torch.no_grad():
                     centered_rms_norm_residual_add(res, x, w, e)
 
-        units.append(_warm_post_res)
+            units.append(_warm_post_res_ng)
 
     if warm_softcap:
 

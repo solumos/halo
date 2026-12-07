@@ -568,22 +568,31 @@ def _check_whole_backbone_unpad_and_bounded_pred_tokens():
     comp_mask = mask[:, 64:].float()  # real completion positions only
 
     prev_env = os.environ.get("HALO_MUSE_GLIMMER_KERNELS")
-    unpad_hits = 0
+    unpad_scatter_hits = 0
+    packed_tail_hits = 0
     head_compact_hits = 0
     orig_scatter = backend_setup._UnpadScatter.apply
+    orig_packed_select = liger_ce._PackedKeptSelect.apply
     orig_head_scatter = liger_ce.scatter_active_rows
 
     def _counting_scatter(*args, **kwargs):
-        nonlocal unpad_hits
-        unpad_hits += 1
+        nonlocal unpad_scatter_hits
+        unpad_scatter_hits += 1
         return orig_scatter(*args, **kwargs)
+
+    def _counting_packed_select(*args, **kwargs):
+        nonlocal packed_tail_hits
+        packed_tail_hits += 1
+        return orig_packed_select(*args, **kwargs)
 
     def _counting_head_scatter(*args, **kwargs):
         nonlocal head_compact_hits
         head_compact_hits += 1
         return orig_head_scatter(*args, **kwargs)
 
+    assert liger_ce._uses_unpad_stats(m_fus.model), "VLM wrapper model must report USES_UNPAD_STATS_ATTR"
     backend_setup._UnpadScatter.apply = staticmethod(_counting_scatter)
+    liger_ce._PackedKeptSelect.apply = staticmethod(_counting_packed_select)
     liger_ce.scatter_active_rows = _counting_head_scatter
     try:
         os.environ["HALO_MUSE_GLIMMER_KERNELS"] = "0"
@@ -600,17 +609,23 @@ def _check_whole_backbone_unpad_and_bounded_pred_tokens():
         ).sum()
         loss_f2.backward()
 
-        assert unpad_hits == 1, f"expected whole-backbone Flash unpadding on Offline GRPO, got {unpad_hits}"
-        assert head_compact_hits == 1, f"expected active-row head compaction on Offline GRPO, got {head_compact_hits}"
+        assert unpad_scatter_hits == 0, f"packed tail path should skip _UnpadScatter, got {unpad_scatter_hits}"
+        assert packed_tail_hits == 1, f"expected direct _PackedKeptSelect on Offline GRPO, got {packed_tail_hits}"
+        assert head_compact_hits == 2, (
+            f"expected 1 forward logits scatter + 1 _PackedKeptSelect.backward scatter, got {head_compact_hits}"
+        )
 
         # Unsafe left-padded SFT (labels != -100 at first real token lo, logits_to_keep=0) must decline unpadding.
         sft_labels = ids.masked_fill(mask == 0, -100)
         m_fus.zero_grad(set_to_none=True)
         out_left_sft = m_fus(input_ids=ids, attention_mask=mask, labels=sft_labels, use_cache=False)
         out_left_sft.loss.backward()
-        assert unpad_hits == 1, f"unsafe left-padded SFT must not unpad, got {unpad_hits}"
+        assert unpad_scatter_hits == 0 and packed_tail_hits == 1, (
+            f"unsafe left-padded SFT must not unpad, got scatter={unpad_scatter_hits}, packed={packed_tail_hits}"
+        )
     finally:
         delattr(backend_setup._UnpadScatter, "apply")
+        delattr(liger_ce._PackedKeptSelect, "apply")
         liger_ce.scatter_active_rows = orig_head_scatter
         if prev_env is None:
             os.environ.pop("HALO_MUSE_GLIMMER_KERNELS", None)

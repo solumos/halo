@@ -9,6 +9,7 @@ import os
 import queue
 import tempfile
 import traceback
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any
 
@@ -52,6 +53,7 @@ from halo.data.preprocessed.bpe_encoder import (
     build_chat_labels_array,
     build_native_bpe_encoder,
     finalize_chat_ids_array,
+    finalize_chat_ids_chunks,
 )
 from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.preprocessed.text_tokenization import (
@@ -70,6 +72,7 @@ _RENDER_BATCH_SIZE = 256
 _MIN_FORK_ROWS = 512
 # Subprocess workers import Python+PyArrow+Jinja2 (~120 ms each), so only fan out on larger corpora.
 _MIN_SUBPROCESS_ROWS = 8192
+_MIN_OVERLAP_ENCODER_ROWS = _MIN_SUBPROCESS_ROWS
 _SUBPROCESS_ROWS_PER_WORKER = 2048
 _DEFAULT_RUN_JINJA_RENDER_SUBPROCESSES = run_jinja_render_subprocesses
 _WORKER_POLL_SECONDS = 0.5
@@ -409,11 +412,12 @@ def _encode_rendered_column(
     *,
     bos_id: int,
     num_proc: int,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Tokenize ``rendered_col`` into flat ``(ids_int32, offs_int32, aligned_flags)`` via C99 BPE (or Rust fallback)."""
+) -> tuple[list[np.ndarray], list[np.ndarray], np.ndarray]:
+    """Tokenize ``rendered_col`` into per-chunk ``(chunk_ids, chunk_offs, aligned_flags)`` via C99 BPE without
+    single-threaded Arrow chunk concatenation."""
     n_rows = len(rendered_col)
     if n_rows == 0:
-        return np.empty(0, dtype=np.int32), np.zeros(1, dtype=np.int32), np.empty(0, dtype=np.uint8)
+        return [], [], np.empty(0, dtype=np.uint8)
 
     byte_lens = pc.binary_length(rendered_col).combine_chunks().to_numpy(zero_copy_only=False)
     non_empty_mask = byte_lens > 0
@@ -421,7 +425,7 @@ def _encode_rendered_column(
     if not all_non_empty:
         if bos_id < 0:
             if not np.any(non_empty_mask):
-                return np.empty(0, dtype=np.int32), np.zeros(1, dtype=np.int32), np.empty(0, dtype=np.uint8)
+                return [], [], np.empty(0, dtype=np.uint8)
             rendered_col = rendered_col.filter(pa.array(non_empty_mask))
             row_flags = row_flags[non_empty_mask]
             n_rows = len(row_flags)
@@ -450,6 +454,15 @@ def _encode_rendered_column(
         total_vals = sum(len(chunk.values) for chunk in ids_chunks)
         if total_vals > _MAX_CHUNK_TOKENS:
             raise OverflowError("Encoded chat slice exceeded int32 Arrow list offsets.")
+        if all_non_empty:
+            chunk_ids: list[np.ndarray] = []
+            chunk_offs: list[np.ndarray] = []
+            for chunk in ids_chunks:
+                if len(chunk) == 0:
+                    continue
+                chunk_offs.append(chunk.offsets.to_numpy(zero_copy_only=False).astype(np.int32, copy=False))
+                chunk_ids.append(chunk.values.to_numpy(zero_copy_only=False).astype(np.int32, copy=False))
+            return chunk_ids, chunk_offs, row_flags
         ids_col = ids_chunks[0] if len(ids_chunks) == 1 else pa.concat_arrays(ids_chunks)
         enc_offs = ids_col.offsets.to_numpy(zero_copy_only=False).astype(np.int32, copy=False)
         enc_ids = ids_col.values.to_numpy(zero_copy_only=False).astype(np.int32, copy=False)
@@ -470,7 +483,7 @@ def _encode_rendered_column(
         enc_offs = np.zeros(1, dtype=np.int32)
 
     if all_non_empty:
-        return enc_ids, enc_offs, row_flags
+        return [enc_ids], [enc_offs], row_flags
 
     # Expand encoded offsets back to full row count so empty rendered strings keep rlen == 0 (for BOS-only rows).
     full_lens = np.zeros(n_rows, dtype=np.int32)
@@ -478,7 +491,36 @@ def _encode_rendered_column(
     full_offs = np.empty(n_rows + 1, dtype=np.int32)
     full_offs[0] = 0
     np.cumsum(full_lens, out=full_offs[1:])
-    return enc_ids, full_offs, row_flags
+    return [enc_ids], [full_offs], row_flags
+
+
+def _resolve_row_closers_chunks(
+    chunk_ids: list[np.ndarray],
+    chunk_offs: list[np.ndarray],
+    row_flags: np.ndarray,
+    tokenizer: PreTrainedTokenizer,
+    eos_token_ids: frozenset[int],
+    *,
+    bos_id: int,
+) -> np.ndarray | None:
+    """Per-row closer token IDs across encoded chunks without concatenating values."""
+    if not chunk_ids or tokenizer.eos_token_id is None or len(row_flags) == 0:
+        return None
+    if len(chunk_ids) == 1:
+        return _resolve_row_closers(chunk_ids[0], chunk_offs[0], row_flags, tokenizer, eos_token_ids, bos_id=bos_id)
+    row_closers: np.ndarray | None = None
+    row_base = 0
+    for c_ids, c_offs in zip(chunk_ids, chunk_offs, strict=True):
+        c_rows = len(c_offs) - 1
+        c_closers = _resolve_row_closers(
+            c_ids, c_offs, row_flags[row_base : row_base + c_rows], tokenizer, eos_token_ids, bos_id=bos_id
+        )
+        if c_closers is not None:
+            if row_closers is None:
+                row_closers = np.full(len(row_flags), -1, dtype=np.int32)
+            row_closers[row_base : row_base + c_rows] = c_closers
+        row_base += c_rows
+    return row_closers
 
 
 def _resolve_row_closers(
@@ -688,23 +730,61 @@ def tokenize_chat_split_to_table(
         encoder_box: list[NativeBpeEncoder | None],
         encoder_built: list[bool],
     ) -> pa.Table | None:
-        rendered_col, row_flags = _render_all_rows(
-            sub_ds,
-            tokenizer,
-            render_kwargs,
-            strip_bos_token=strip_bos,
-            num_proc=num_proc,
+        can_overlap_encoder = (
+            not encoder_built[0]
+            and backend is not None
+            and len(sub_ds) >= _MIN_OVERLAP_ENCODER_ROWS
+            and render_kwargs.get("tools_field") is None
+            and render_kwargs.get("reasoning_effort_field") is None
+            and run_jinja_render_subprocesses is _DEFAULT_RUN_JINJA_RENDER_SUBPROCESSES
+            and has_fast_template_renderer(getattr(tokenizer, "chat_template", None))
         )
-        # Build the native encoder lazily after the first fork-render pool joins so the parent stays
-        # single-threaded during fork.
-        if not encoder_built[0]:
-            encoder_box[0] = build_native_bpe_encoder(
-                backend,
-                tokenizer_file=find_tokenizer_json_path(tokenizer),
-                num_threads=num_proc,
+        tok_json_path = find_tokenizer_json_path(tokenizer) if can_overlap_encoder else None
+        if can_overlap_encoder and tok_json_path is not None:
+            # Overlap C99 BPE compile + vocab parse with pure-Python fast chat rendering (zero COW fork).
+            with ThreadPoolExecutor(max_workers=1) as enc_pool:
+                enc_future = enc_pool.submit(
+                    build_native_bpe_encoder,
+                    backend,
+                    tokenizer_file=tok_json_path,
+                    num_threads=num_proc,
+                )
+                render_ok = False
+                try:
+                    rendered_col, row_flags = _render_all_rows(
+                        sub_ds,
+                        tokenizer,
+                        render_kwargs,
+                        strip_bos_token=strip_bos,
+                        num_proc=num_proc,
+                    )
+                    render_ok = True
+                finally:
+                    if render_ok:
+                        encoder_box[0] = enc_future.result()
+                        encoder_built[0] = True
+                    else:
+                        with contextlib.suppress(Exception):
+                            encoder_box[0] = enc_future.result()
+                        encoder_built[0] = True
+        else:
+            rendered_col, row_flags = _render_all_rows(
+                sub_ds,
+                tokenizer,
+                render_kwargs,
+                strip_bos_token=strip_bos,
+                num_proc=num_proc,
             )
-            encoder_built[0] = True
-        raw_ids, raw_offs, aligned_flags = _encode_rendered_column(
+            # Build the native encoder lazily after the first fork-render pool joins so the parent stays
+            # single-threaded during fork.
+            if not encoder_built[0]:
+                encoder_box[0] = build_native_bpe_encoder(
+                    backend,
+                    tokenizer_file=find_tokenizer_json_path(tokenizer),
+                    num_threads=num_proc,
+                )
+                encoder_built[0] = True
+        chunk_ids, chunk_offs, aligned_flags = _encode_rendered_column(
             rendered_col,
             row_flags,
             tokenizer,
@@ -713,49 +793,72 @@ def tokenize_chat_split_to_table(
             bos_id=bos_id,
             num_proc=num_proc,
         )
-        row_closers = _resolve_row_closers(
-            raw_ids,
-            raw_offs,
+        if not chunk_ids:
+            return None
+        row_closers = _resolve_row_closers_chunks(
+            chunk_ids,
+            chunk_offs,
             aligned_flags,
             tokenizer,
             eos_token_ids,
             bos_id=bos_id,
         )
 
-        # Skip finalize copy when no BOS prepend, no turn closers, and every row is in (0, max_length].
-        raw_lens = raw_offs[1:] - raw_offs[:-1] if len(raw_offs) > 1 else np.empty(0, dtype=np.int32)
+        # Skip finalize copy when a single contiguous chunk needs no BOS/closers and every row is in (0, max_length].
+        single_chunk_lens = (
+            chunk_offs[0][1:] - chunk_offs[0][:-1]
+            if (len(chunk_ids) == 1 and len(chunk_offs[0]) > 1)
+            else np.empty(0, dtype=np.int32)
+        )
         if (
-            bos_id < 0
+            len(chunk_ids) == 1
+            and bos_id < 0
             and row_closers is None
-            and len(raw_lens) > 0
-            and int(raw_lens.min()) > 0
-            and int(raw_lens.max()) <= max_length
+            and len(single_chunk_lens) > 0
+            and int(chunk_offs[0][0]) == 0
+            and int(single_chunk_lens.min()) > 0
+            and int(single_chunk_lens.max()) <= max_length
         ):
-            final_ids, final_offs = raw_ids, raw_offs
+            final_ids, final_offs = chunk_ids[0], chunk_offs[0]
         else:
-            finalized = finalize_chat_ids_array(
-                raw_ids,
-                raw_offs,
-                bos_id=bos_id,
-                row_closer_id=row_closers,
-                max_length=max_length,
+            finalized = (
+                finalize_chat_ids_array(
+                    chunk_ids[0],
+                    chunk_offs[0],
+                    bos_id=bos_id,
+                    row_closer_id=row_closers,
+                    max_length=max_length,
+                    num_threads=num_proc,
+                )
+                if len(chunk_ids) == 1
+                else finalize_chat_ids_chunks(
+                    chunk_ids,
+                    chunk_offs,
+                    bos_id=bos_id,
+                    row_closer_id=row_closers,
+                    max_length=max_length,
+                    num_threads=num_proc,
+                )
             )
             if finalized is None:
                 kept_ids: list[np.ndarray] = []
                 kept_lens: list[int] = []
-                for i in range(len(raw_lens)):
-                    parts: list[np.ndarray] = []
-                    if bos_id >= 0:
-                        parts.append(np.array([bos_id], dtype=np.int32))
-                    s0, s1 = int(raw_offs[i]), int(raw_offs[i + 1])
-                    if s1 > s0:
-                        parts.append(raw_ids[s0:s1])
-                    if row_closers is not None and row_closers[i] >= 0:
-                        parts.append(np.array([int(row_closers[i])], dtype=np.int32))
-                    flen = sum(len(p) for p in parts)
-                    if 0 < flen <= max_length:
-                        kept_ids.append(np.concatenate(parts) if len(parts) > 1 else parts[0])
-                        kept_lens.append(flen)
+                g_row = 0
+                for c_ids, c_offs in zip(chunk_ids, chunk_offs, strict=True):
+                    for i in range(len(c_offs) - 1):
+                        parts: list[np.ndarray] = []
+                        if bos_id >= 0:
+                            parts.append(np.array([bos_id], dtype=np.int32))
+                        s0, s1 = int(c_offs[i]), int(c_offs[i + 1])
+                        if s1 > s0:
+                            parts.append(c_ids[s0:s1])
+                        if row_closers is not None and row_closers[g_row] >= 0:
+                            parts.append(np.array([int(row_closers[g_row])], dtype=np.int32))
+                        g_row += 1
+                        flen = sum(len(p) for p in parts)
+                        if 0 < flen <= max_length:
+                            kept_ids.append(np.concatenate(parts) if len(parts) > 1 else parts[0])
+                            kept_lens.append(flen)
                 if kept_ids:
                     final_ids = np.concatenate(kept_ids)
                     final_offs = np.empty(len(kept_lens) + 1, dtype=np.int32)

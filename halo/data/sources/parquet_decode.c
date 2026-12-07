@@ -4,6 +4,11 @@
  */
 #include "parquet_thrift.h"
 
+#include <pthread.h>
+
+static uint32_t crc32_sb8[8][256];
+static pthread_once_t crc32_once = PTHREAD_ONCE_INIT;
+
 static inline uint16_t read_le16(const uint8_t *p) {
     uint16_t v;
     memcpy(&v, p, 2);
@@ -14,6 +19,48 @@ static inline uint32_t read_le32(const uint8_t *p) {
     uint32_t v;
     memcpy(&v, p, 4);
     return v;
+}
+
+static void crc32_init_table(void) {
+    for (uint32_t i = 0; i < 256u; i++) {
+        uint32_t c = i;
+        for (int b = 0; b < 8; b++) {
+            c = (c & 1u) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
+        }
+        crc32_sb8[0][i] = c;
+    }
+    for (uint32_t i = 0; i < 256u; i++) {
+        uint32_t c = crc32_sb8[0][i];
+        for (int s = 1; s < 8; s++) {
+            c = crc32_sb8[0][c & 0xFFu] ^ (c >> 8);
+            crc32_sb8[s][i] = c;
+        }
+    }
+}
+
+/* Slicing-by-8 IEEE CRC-32 compiled at -O2 in parquet_decode.c. */
+uint32_t pq_crc32_ieee(const uint8_t *buf, size_t len) {
+    pthread_once(&crc32_once, crc32_init_table);
+    uint32_t c = 0xFFFFFFFFu;
+    size_t i = 0;
+    while (i + 8u <= len) {
+        uint32_t lo = read_le32(buf + i) ^ c;
+        uint32_t hi = read_le32(buf + i + 4u);
+        c = crc32_sb8[7][lo & 0xFFu]
+          ^ crc32_sb8[6][(lo >> 8) & 0xFFu]
+          ^ crc32_sb8[5][(lo >> 16) & 0xFFu]
+          ^ crc32_sb8[4][lo >> 24]
+          ^ crc32_sb8[3][hi & 0xFFu]
+          ^ crc32_sb8[2][(hi >> 8) & 0xFFu]
+          ^ crc32_sb8[1][(hi >> 16) & 0xFFu]
+          ^ crc32_sb8[0][hi >> 24];
+        i += 8u;
+    }
+    while (i < len) {
+        c = crc32_sb8[0][(c ^ buf[i]) & 0xFFu] ^ (c >> 8);
+        i++;
+    }
+    return c ^ 0xFFFFFFFFu;
 }
 
 /* ---------------------- Fast Raw Snappy Decompressor --------------------- */

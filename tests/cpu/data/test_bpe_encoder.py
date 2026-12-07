@@ -2456,7 +2456,7 @@ def test_o200k_ascii_whitespace_and_tab_word_attachment_matches_rust() -> None:
     tok = Tokenizer(models.BPE(vocab=vocab, merges=merges))
     tok.pre_tokenizer = pre_tokenizers.Sequence(
         [
-            pre_tokenizers.Split(Regex(o200k_pattern), behavior="Isolated", invert=False),
+            pre_tokenizers.Split(Regex(o200k_pattern), behavior="isolated", invert=False),
             pre_tokenizers.ByteLevel(add_prefix_space=False, trim_offsets=False, use_regex=False),
         ]
     )

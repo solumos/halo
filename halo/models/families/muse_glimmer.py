@@ -39,6 +39,7 @@ from halo.models.attention.backend_setup import (
     get_unpad_logits_to_keep,
     has_only_unpad_safe_subtree_hooks,
     is_memoized_all_ones_mask,
+    is_packed_unpad_tail_allowed,
     mark_all_ones_mask,
     mark_unpacked_position_ids,
     record_unpad_result,
@@ -1793,9 +1794,26 @@ def _build_model_forward(original):
 
         hidden_states = self.norm(hidden_states)
         if unpad_indices is not None:
-            hidden_states = scatter_unpad_hidden(hidden_states, unpad_indices, orig_bsz, orig_seq)
-            if unpad_mask_bool is not None:
-                record_unpad_result(hidden_states, unpad_mask_bool, unpad_keep_tail, unpad_kept_active)
+            eff_keep = min(orig_seq, unpad_keep_tail) if unpad_keep_tail > 0 else 0
+            if (
+                is_packed_unpad_tail_allowed()
+                and unpad_mask_bool is not None
+                and eff_keep > 0
+                and hidden_states.is_cuda
+                and 0 < unpad_kept_active <= int(WHOLE_BACKBONE_UNPAD_MAX_KEEP_RATIO * orig_bsz * eff_keep)
+            ):
+                record_unpad_result(
+                    hidden_states,
+                    unpad_mask_bool,
+                    unpad_keep_tail,
+                    unpad_kept_active,
+                    packed_indices=unpad_indices,
+                    orig_shape=(orig_bsz, orig_seq),
+                )
+            else:
+                hidden_states = scatter_unpad_hidden(hidden_states, unpad_indices, orig_bsz, orig_seq)
+                if unpad_mask_bool is not None:
+                    record_unpad_result(hidden_states, unpad_mask_bool, unpad_keep_tail, unpad_kept_active)
         return BaseModelOutputWithPast(last_hidden_state=hidden_states, cache=cache)
 
     setattr(forward, _MODEL_FORWARD_ATTR, True)
@@ -1930,50 +1948,74 @@ def _collect_muse_glimmer_warmup_units(model: nn.Module) -> list[Callable[[], No
         )
         for hidden, eps in sorted(centered):
             if hidden <= MAX_SINGLE_PASS_NORM:
+                if warm_train:
 
-                def _warm_centered(
-                    h=hidden, e=eps, dev=device, dt=dtype, wt=warm_train, wf=warm_frozen, wng=warm_no_grad
-                ):
-                    x = torch.zeros(1, h, device=dev, dtype=dt, requires_grad=True)
-                    w = torch.zeros(h, device=dev, dtype=dt, requires_grad=True)
-                    if wt:
+                    def _warm_centered_train(h=hidden, e=eps, dev=device, dt=dtype):
+                        x = torch.zeros(1, h, device=dev, dtype=dt, requires_grad=True)
+                        w = torch.zeros(h, device=dev, dtype=dt, requires_grad=True)
                         out = centered_rms_norm(x, w, e)
                         torch.autograd.grad(out, (x, w), torch.ones_like(out))
-                    if wf:
-                        out_f = centered_rms_norm(x, w.detach(), e)
+
+                    units.append(_warm_centered_train)
+                if warm_frozen:
+
+                    def _warm_centered_frozen(h=hidden, e=eps, dev=device, dt=dtype):
+                        x = torch.zeros(1, h, device=dev, dtype=dt, requires_grad=True)
+                        w = torch.zeros(h, device=dev, dtype=dt)
+                        out_f = centered_rms_norm(x, w, e)
                         torch.autograd.grad(out_f, (x,), torch.ones_like(out_f))
-                    if wng:
+
+                    units.append(_warm_centered_frozen)
+                if warm_no_grad:
+
+                    def _warm_centered_ng(h=hidden, e=eps, dev=device, dt=dtype):
+                        x = torch.zeros(1, h, device=dev, dtype=dt)
+                        w = torch.zeros(h, device=dev, dtype=dt)
                         with torch.no_grad():
                             centered_rms_norm(x, w, e)
 
-                units.append(_warm_centered)
+                    units.append(_warm_centered_ng)
         rope_batches = (1,) if hints.max_batch_size == 1 else (1, 2)
         for n_q, n_k, hd, eps in sorted(attn_heads):
             for batch in rope_batches:
 
-                def _warm_rope_b(nq=n_q, nk=n_k, d=hd, e=eps, dev=device, dt=dtype, b=batch, wng=warm_no_grad):
+                def _warm_rope_b(nq=n_q, nk=n_k, d=hd, e=eps, dev=device, dt=dtype, b=batch):
                     cos = torch.ones(1, 1, d, device=dev, dtype=dt)
                     sin = torch.zeros(1, 1, d, device=dev, dtype=dt)
                     q = torch.zeros(b, 1, nq, d, device=dev, dtype=dt, requires_grad=True)
                     k = torch.zeros(b, 1, nk, d, device=dev, dtype=dt, requires_grad=True)
                     qo, ko = qk_rms_norm_rope_bthd(q, k, cos, sin, e, 1.0, orthogonal_rope=True)
                     torch.autograd.grad((qo, ko), (q, k), (torch.ones_like(qo), torch.ones_like(ko)))
-                    if wng:
+
+                units.append(_warm_rope_b)
+                if warm_no_grad:
+
+                    def _warm_rope_b_ng(nq=n_q, nk=n_k, d=hd, e=eps, dev=device, dt=dtype, b=batch):
+                        cos = torch.ones(1, 1, d, device=dev, dtype=dt)
+                        sin = torch.zeros(1, 1, d, device=dev, dtype=dt)
+                        q = torch.zeros(b, 1, nq, d, device=dev, dtype=dt)
+                        k = torch.zeros(b, 1, nk, d, device=dev, dtype=dt)
                         with torch.no_grad():
                             qk_rms_norm_rope_bthd(q, k, cos, sin, e, 1.0, orthogonal_rope=True)
 
-                units.append(_warm_rope_b)
+                    units.append(_warm_rope_b_ng)
 
-            def _warm_nope(nq=n_q, nk=n_k, d=hd, e=eps, dev=device, dt=dtype, wng=warm_no_grad):
+            def _warm_nope(nq=n_q, nk=n_k, d=hd, e=eps, dev=device, dt=dtype):
                 q = torch.zeros(1, 1, nq, d, device=dev, dtype=dt, requires_grad=True)
                 k = torch.zeros(1, 1, nk, d, device=dev, dtype=dt, requires_grad=True)
                 qn, kn = qk_rms_norm_rope_bthd(q, k, None, None, e, 1.0)
                 torch.autograd.grad((qn, kn), (q, k), (torch.ones_like(qn), torch.ones_like(kn)))
-                if wng:
+
+            units.append(_warm_nope)
+            if warm_no_grad:
+
+                def _warm_nope_ng(nq=n_q, nk=n_k, d=hd, e=eps, dev=device, dt=dtype):
+                    q = torch.zeros(1, 1, nq, d, device=dev, dtype=dt)
+                    k = torch.zeros(1, 1, nk, d, device=dev, dtype=dt)
                     with torch.no_grad():
                         qk_rms_norm_rope_bthd(q, k, None, None, e, 1.0)
 
-            units.append(_warm_nope)
+                units.append(_warm_nope_ng)
     return units
 
 

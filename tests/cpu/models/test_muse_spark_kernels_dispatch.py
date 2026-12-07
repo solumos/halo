@@ -36,7 +36,6 @@ from halo.model_loading.lazy_safetensors.materialization import (
 from halo.models import kernel_warmups
 from halo.models.attention.backend_setup import (
     _fa4_bwd_packable,
-    _rotated_for_local_rank,
     mark_all_ones_mask,
     warm_fa4_kernels,
 )
@@ -365,7 +364,7 @@ def test_fa4_warmup_skips_unreachable_muse_spark_towers_and_rotates_by_local_ran
 
     monkeypatch.setenv("LOCAL_WORLD_SIZE", "4")
     monkeypatch.setenv("LOCAL_RANK", "2")
-    assert _rotated_for_local_rank([0, 1, 2, 3, 4, 5, 6, 7]) == [4, 5, 6, 7, 0, 1, 2, 3]
+    assert kernel_warmups.rotate_units_for_local_rank([0, 1, 2, 3, 4, 5, 6, 7]) == [4, 5, 6, 7, 0, 1, 2, 3]
     assert ms_kernels._rotated_for_local_rank([0, 1, 2, 3]) == [2, 3, 0, 1]
 
     model = tiny_family_model(TINY_MOE_FAMILIES["muse_spark"]).to(torch.bfloat16).train()

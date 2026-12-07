@@ -501,6 +501,32 @@ def test_warmup_hints_scope_prunes_fa4_varlen_and_vision_and_unpad_scatter_parit
     assert cos_u.shape == (1, int(mask.sum()), 4)
     assert torch.equal(cos_u[0, 0], cos[0, 2]) and torch.equal(sin_u[0, 3], sin[0, 0])
 
+    # _PackedKeptSelect forward + backward exactness (eliminating [B, S, H] scatter -> slice -> gather round-trip).
+    keep_tail = 3
+    tail_start = 6 - keep_tail
+    in_tail = (indices % 6) >= tail_start
+    packed_sel = torch.nonzero(in_tail, as_tuple=False).flatten()
+    inv_packed = torch.full((indices.numel(),), -1, dtype=torch.int32)
+    inv_packed[packed_sel] = torch.arange(packed_sel.numel(), dtype=torch.int32)
+    x_p = x.detach().clone().requires_grad_(True)
+    packed_p = x_p.reshape(12, 8).index_select(0, indices).unsqueeze(0)
+    selected = liger_ce._PackedKeptSelect.apply(packed_p, packed_sel, inv_packed)
+    kept_mask = mask[:, tail_start:].reshape(-1).bool()
+    expected_sel = x.detach()[:, tail_start:, :].reshape(6, 8)[kept_mask]
+    assert torch.equal(selected, expected_sel)
+    cot_sel = torch.randn_like(selected)
+    (selected * cot_sel).sum().backward()
+    expected_grad = torch.zeros_like(x)
+    expected_grad[:, tail_start:, :].reshape(6, 8)[kept_mask] = cot_sel
+    assert torch.equal(x_p.grad, expected_grad)
+    with backend_setup.scoped_unpad_logits_to_keep(3, allow_packed_tail=True) as info:
+        assert backend_setup.is_packed_unpad_tail_allowed() is True
+        backend_setup.record_unpad_result(
+            packed_p, mask.bool(), 3, int(packed_sel.numel()), packed_indices=indices, orig_shape=(2, 6)
+        )
+        assert info["packed_indices"] is indices and info["orig_shape"] == (2, 6)
+    assert backend_setup.is_packed_unpad_tail_allowed() is False
+
 
 def test_tp_sharded_full_head_guard_and_parallel_shard_open(tmp_path):
     """_is_tp_sharded_full_head accepts only full-width TP-sharded hook-free nn.Linear heads; SafetensorsWeightLoader

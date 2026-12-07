@@ -26,7 +26,12 @@ from halo.data.completion_spans import (
 from halo.data.pipeline.coordinated_map import coordinated_pack
 from halo.data.preprocessed import bpe_encoder as bpe_encoder_mod
 from halo.data.preprocessed import tokenization as tokenization_mod
-from halo.data.preprocessed.bpe_encoder import _SUPPORTED_REGEX_MODES, build_chat_labels_array, finalize_chat_ids_array
+from halo.data.preprocessed.bpe_encoder import (
+    _SUPPORTED_REGEX_MODES,
+    build_chat_labels_array,
+    finalize_chat_ids_array,
+    finalize_chat_ids_chunks,
+)
 from halo.data.preprocessed.chat_tokenization import tokenize_chat_dataset_fast
 from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.preprocessed.tokenization import tokenize_dataset
@@ -547,6 +552,61 @@ def test_c99_finalize_chat_ids_and_span_miss_warning() -> None:
     out_ids, out_offs = finalize_chat_ids_array(in_ids, in_offs, bos_id=100, row_closer_id=closers, max_length=4)
     assert out_offs.tolist() == [0, 2, 5]
     assert out_ids.tolist() == [100, 99, 100, 1, 2]
+
+    # Multi-chunk, multi-threaded finalize_chat_ids_chunks matches single-chunk finalize_chat_ids_array bit-for-bit,
+    # including empty chunks, sliced non-zero initial offsets, BOS prepend, per-row closers, and >max_length filtering.
+    rng = np.random.default_rng(7)
+    n_rows_mt = 3000
+    chunk_ids_list: list[np.ndarray] = []
+    chunk_offs_list: list[np.ndarray] = []
+    flat_ids_parts: list[np.ndarray] = []
+    flat_lens: list[int] = []
+    row_closers_mt = rng.choice([-1, -1, -1, 99, 88], size=n_rows_mt).astype(np.int32)
+    sizes = [0, 700, 0, 1100, 1200]
+    for c_idx, sz in enumerate(sizes):
+        if sz == 0:
+            chunk_ids_list.append(np.empty(0, dtype=np.int32))
+            chunk_offs_list.append(np.zeros(1, dtype=np.int32))
+            continue
+        lens = rng.integers(0, 14, size=sz, dtype=np.int32)
+        pad_prefix = 5 if c_idx == 1 else 0
+        c_offs = np.empty(sz + 1, dtype=np.int32)
+        c_offs[0] = pad_prefix
+        np.cumsum(lens, out=c_offs[1:])
+        c_offs[1:] += pad_prefix
+        c_vals = rng.integers(1, 500, size=int(c_offs[-1]), dtype=np.int32)
+        chunk_ids_list.append(c_vals)
+        chunk_offs_list.append(c_offs)
+        flat_ids_parts.append(c_vals[pad_prefix:])
+        flat_lens.extend(lens.tolist())
+    flat_in_ids = np.concatenate(flat_ids_parts)
+    flat_in_offs = np.empty(n_rows_mt + 1, dtype=np.int32)
+    flat_in_offs[0] = 0
+    np.cumsum(flat_lens, out=flat_in_offs[1:])
+    ref_ids, ref_offs = finalize_chat_ids_array(
+        flat_in_ids, flat_in_offs, bos_id=100, row_closer_id=row_closers_mt, max_length=10, num_threads=1
+    )
+    got_ids, got_offs = finalize_chat_ids_chunks(
+        chunk_ids_list, chunk_offs_list, bos_id=100, row_closer_id=row_closers_mt, max_length=10, num_threads=4
+    )
+    assert np.array_equal(got_ids, ref_ids)
+    assert np.array_equal(got_offs, ref_offs)
+    # Also verify no-BOS / no-closer, empty input, all-filtered, and >INT32_MAX max_length sentinel clamping.
+    ref_nb_ids, ref_nb_offs = finalize_chat_ids_array(
+        flat_in_ids, flat_in_offs, bos_id=-1, row_closer_id=None, max_length=10**18, num_threads=1
+    )
+    got_nb_ids, got_nb_offs = finalize_chat_ids_chunks(
+        chunk_ids_list, chunk_offs_list, bos_id=-1, row_closer_id=None, max_length=10**18, num_threads=4
+    )
+    assert np.array_equal(got_nb_ids, ref_nb_ids) and np.array_equal(got_nb_offs, ref_nb_offs)
+    empty_ids, empty_offs = finalize_chat_ids_chunks(
+        [], [], bos_id=-1, row_closer_id=None, max_length=16, num_threads=4
+    )
+    assert len(empty_ids) == 0 and empty_offs.tolist() == [0]
+    filt_ids, filt_offs = finalize_chat_ids_chunks(
+        chunk_ids_list, chunk_offs_list, bos_id=100, row_closer_id=None, max_length=0, num_threads=4
+    )
+    assert len(filt_ids) == 0 and filt_offs.tolist() == [0]
 
     tok = _build_chat_fast_tokenizer(adds_leading_bos=False)
     eos_ids = frozenset({int(tok.eos_token_id)})
